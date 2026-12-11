@@ -687,16 +687,24 @@ async function prepareGrepEngine() {
 			...(glob ? ["--glob", glob] : []),
 			...(directory ? ["--glob", "!.git/"] : []),
 		];
-		const withinRawEntryBudget = async (dirRoot: string, limit: number, signal: AbortSignal): Promise<boolean> => {
+		const withinRawEntryBudget = async (
+			dirRoot: string,
+			limit: number,
+			maxNameBytes: number,
+			signal: AbortSignal,
+		): Promise<boolean> => {
 			const stack = [dirRoot];
 			let entries = 1;
+			let nameBytes = 0;
 			try {
 				while (stack.length) {
 					signal.throwIfAborted();
 					const dir = stack.pop()!;
 					for (const entry of await fs.readdir(dir, { withFileTypes: true })) {
 						if (++entries > limit) return false;
-						if (entry.name !== ".git" && entry.isDirectory()) stack.push(path.join(dir, entry.name));
+						const full = path.join(dir, entry.name);
+						if (entry.name !== ".git" && entry.isDirectory()) stack.push(full);
+						else if (!entry.isDirectory() && (nameBytes += Buffer.byteLength(full) + 1) > maxNameBytes) return false;
 					}
 				}
 				return true;
@@ -708,14 +716,18 @@ async function prepareGrepEngine() {
 			signal.throwIfAborted();
 			const target = resolvePiToolPath(query.path || ".", cwd);
 			if (!await fs.stat(target).then((stat) => stat.isDirectory(), () => false)) return;
-			const limit = speculativeConfig().search.maxEntries;
+			const searchCfg = speculativeConfig().search;
+			const limit = searchCfg.maxEntries;
+			const maxNameBytes = searchCfg.maxResultBytes;
 			if (!limit) throw resourceBudgetError("search entry budget");
-			if (await withinRawEntryBudget(target, limit, signal)) return;
+			if (await withinRawEntryBudget(target, limit, maxNameBytes, signal)) return;
 			// Count both files and their unique unseen parent directories to match walkSearchInputs' entryLimit.
 			let entries = 1;
+			let nameBytes = 0;
+			const checkNameBytes = !query.glob;
 			const seenDirs = new Set<string>([target]);
 			let remainder = "";
-			const parsed = parseGrepGlob(query.glob, speculativeConfig().search.braceExpandMax);
+			const parsed = parseGrepGlob(query.glob, searchCfg.braceExpandMax);
 			const budgetGlob =
 				query.glob && (parsed?.negative || (parsed?.prunable && relativeFilesystemPath(cwd, target) !== undefined))
 					? query.glob
@@ -723,32 +735,35 @@ async function prepareGrepEngine() {
 			const child = spawn(executable, ["--no-config", "--hidden", ...paths(budgetGlob, true), "--files", "--null", "--", target], {
 				cwd, env: environment, signal, windowsHide: true, stdio: ["ignore", "pipe", "ignore"],
 			});
+			const exceeded = () => entries > limit || (checkNameBytes && nameBytes > maxNameBytes);
 			const recordFile = (filePath: string) => {
-				if (!filePath || entries > limit) return;
+				if (!filePath || exceeded()) return;
 				entries++;
+				if (checkNameBytes) nameBytes += Buffer.byteLength(filePath) + 1;
 				for (let dir = path.dirname(filePath); dir && dir !== path.dirname(dir) && !seenDirs.has(dir); dir = path.dirname(dir)) {
 					seenDirs.add(dir);
 					if (++entries > limit) break;
 				}
-				if (entries > limit) child.kill();
+				if (exceeded()) child.kill();
 			};
 			await new Promise<void>((resolve, reject) => {
 				child.once("error", reject);
 				child.once("close", () => resolve());
 				child.stdout.on("data", (chunk: Buffer) => {
-					if (entries > limit) return;
+					if (exceeded()) return;
 					const text = remainder + chunk.toString("utf8");
 					const parts = text.split("\0");
 					remainder = parts.pop() ?? "";
 					for (const part of parts) {
 						recordFile(part);
-						if (entries > limit) break;
+						if (exceeded()) break;
 					}
 				});
 			});
 			if (remainder) recordFile(remainder);
 			signal.throwIfAborted();
 			if (entries > limit) throw resourceBudgetError("search entry budget");
+			if (checkNameBytes && nameBytes > maxNameBytes) throw resourceBudgetError("selected name budget");
 		};
 		const search = async (cwd: string, query: GrepInput, signal: AbortSignal) => {
 			const target = resolvePiToolPath(query.path || ".", cwd);

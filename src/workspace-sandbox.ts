@@ -6228,19 +6228,65 @@ function createOverlayStructureCapture(
 				readonly listings: ReadonlyMap<string, ReadonlySet<string>>;
 		  }
 		| undefined;
+	const devicePrefix = `${device}:`;
+	const baselineSameDevice =
+		baseline.root === sandboxRoot &&
+		(() => {
+			for (const entry of baseline.entries.values()) {
+				if (entry.kind === "file" && entry.object) return entry.object.startsWith(devicePrefix);
+			}
+			return true;
+		})();
+	const sameObserved = (
+		left: FilesystemObservationEvidence | undefined,
+		right: FilesystemObservationEvidence | undefined,
+	) =>
+		left === right ||
+		(left !== undefined &&
+			right !== undefined &&
+			FILESYSTEM_OBSERVATION_FIELDS.every((field) => left[field] === right[field]));
+	const hasAliasImpact = (entry: WorkspaceStructureEntry | undefined) =>
+		entry?.kind === "file" && (entry.links > 1 || Boolean(entry.aliases?.length));
 	return async (): Promise<WorkspaceStructureSnapshot> => {
 		const retained = previous;
 		const upper = await capture.capture();
 		if (retained?.upper === upper) return retained.merged;
 		if (!upper.complete) throw new Error("OverlayFS structure frontier is incomplete");
-		const entries = new Map(
-			[...baseline.entries].map(([name, entry]) => [
-				name,
-				entry.kind === "file" && entry.object
-					? { ...entry, object: `${device}:${entry.object.split(":")[1]}` }
-					: entry,
-			]),
-		);
+		if (baselineSameDevice && upper.entries.size === 1 && upper.entries.has("")) {
+			const captured = await captureFilesystemEntry(sandboxRoot, "directory").catch((error) => {
+				if (!isMissing(error)) throw error;
+			});
+			const rootEntry = captured
+				? captureWorkspaceStructureEntry(captured, speculativeConfig().filesystem.excludes)
+				: undefined;
+			const baseRoot = baseline.entries.get("");
+			if (
+				rootEntry &&
+				baseRoot &&
+				sameStructureEntry(rootEntry, baseRoot, "change") &&
+				sameStructureEntry(rootEntry, baseRoot, "semantic") &&
+				sameObserved(
+					rootEntry.kind === "directory" ? rootEntry.observed : undefined,
+					baseRoot.kind === "directory" ? baseRoot.observed : undefined,
+				)
+			) {
+				const listings = new Map<string, ReadonlySet<string>>([
+					["", new Set(captured?.entries?.map((child) => child.name))],
+				]);
+				previous = { upper, merged: baseline, listings };
+				return baseline;
+			}
+		}
+		const entries = baselineSameDevice
+			? new Map(baseline.entries)
+			: new Map(
+					[...baseline.entries].map(([name, entry]) => [
+						name,
+						entry.kind === "file" && entry.object
+							? { ...entry, object: `${device}:${entry.object.split(":")[1]}` }
+							: entry,
+					]),
+				);
 		const refresh = new Set<string>();
 		const dirty = new Set<string>();
 		const listings = new Map<string, ReadonlySet<string>>();
@@ -6249,7 +6295,10 @@ function createOverlayStructureCapture(
 				refresh.add(name);
 				if (retained?.upper.entries.get(resource) !== entry) dirty.add(name);
 			}
+		let dirListingsChanged = false;
+		let aliasesAffected = !baselineSameDevice;
 		await mapFilesystem([...refresh], async (resource) => {
+			const prior = entries.get(resource);
 			let entry: WorkspaceStructureEntry | undefined;
 			if (retained && !dirty.has(resource)) {
 				entry = retained.merged.entries.get(resource);
@@ -6265,22 +6314,31 @@ function createOverlayStructureCapture(
 					: undefined;
 				listings.set(resource, new Set(captured?.entries?.map((child) => child.name)));
 			}
+			if (hasAliasImpact(prior) || hasAliasImpact(entry)) aliasesAffected = true;
+			if (
+				!entry ||
+				(prior?.kind === "directory" &&
+					(entry.kind !== "directory" || prior.entriesDigest !== entry.entriesDigest))
+			)
+				dirListingsChanged = true;
 			if (entry) entries.set(resource, entry);
 			else entries.delete(resource);
 		});
-		for (const name of entries.keys())
-			for (let current = name; current; current = path.dirname(current).replace(/^\.$/, "")) {
-				const names = listings.get(path.dirname(current).replace(/^\.$/, ""));
-				if (names && !names.has(path.basename(current))) {
-					entries.delete(name);
-					break;
+		if (dirListingsChanged) {
+			for (const name of entries.keys())
+				for (let current = name; current; current = path.dirname(current).replace(/^\.$/, "")) {
+					const names = listings.get(path.dirname(current).replace(/^\.$/, ""));
+					if (names && !names.has(path.basename(current))) {
+						if (hasAliasImpact(entries.get(name))) aliasesAffected = true;
+						entries.delete(name);
+						break;
+					}
 				}
-			}
-		const merged = workspaceStructureSnapshot(
-			sandboxRoot,
-			entries,
-			baseline.complete && entries.size - 1 <= speculativeConfig().filesystem.maxTreeEntries,
-		);
+		}
+		const complete = baseline.complete && entries.size - 1 <= speculativeConfig().filesystem.maxTreeEntries;
+		const merged = aliasesAffected
+			? workspaceStructureSnapshot(sandboxRoot, entries, complete)
+			: Object.freeze({ root: sandboxRoot, entries, complete });
 		previous = { upper, merged, listings };
 		return merged;
 	};

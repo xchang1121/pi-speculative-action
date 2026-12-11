@@ -105,7 +105,7 @@ export class ActorForkPlanSource {
 						}
 						deliveries.push((async () => {
 							const issued = await Promise.all(callPromises);
-							if (batch.streaming || !issued.length) return;
+							if (!issued.length || (batch.streaming && issued.length !== 1)) return;
 							void Promise.all(issued.map(async (p) => {
 								const result = await p?.run.completion;
 								return p && result?.status === "completed" ? { ...p, output: result.output } : undefined;
