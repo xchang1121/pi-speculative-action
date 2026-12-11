@@ -3947,8 +3947,11 @@ async function fingerprintDependencies(
 		return pending;
 	};
 	if (bindings) await capture(bindings.root);
-	if (!view && !providedInputs && !bindings && filesystem.isNativeFastStat) {
-		const syncEntries = new Map<string, { readonly info: BigIntStats; readonly resolvedPath?: string }>();
+	if (!providedInputs && !bindings && filesystem.isNativeFastStat) {
+		const syncEntries = new Map<
+			string,
+			{ readonly info: BigIntStats; readonly resolvedPath?: string; readonly computation?: TimelineInterval }
+		>();
 		const results = new Array<ResourceObservation & { readonly bytesRead: number; readonly filesRead: number }>(
 			dependencies.length,
 		);
@@ -3973,31 +3976,41 @@ async function fingerprintDependencies(
 					return undefined;
 				}
 			}
+			const metaScope = scope === "stat" || scope === "type" || scope === "entry" || scope === "exists";
+			if (view && !metaScope) return undefined;
 			let entry = syncEntries.get(keyPath);
 			if (!entry) {
 				try {
+					const startedAt = recordTiming ? performance.now() : 0;
 					const observed = filesystem.statWithPathSync(dependency.path, false);
 					if (!observed) return undefined;
-					entry = { info: observed.stat, resolvedPath: observed.resolvedPath };
+					const computation = recordTiming
+						? groupComputation(TimelineInterval.own(new TimelineInterval(startedAt, performance.now())))
+						: undefined;
+					entry = { info: observed.stat, resolvedPath: observed.resolvedPath, computation };
 					syncEntries.set(keyPath, entry);
 				} catch {
 					return undefined;
 				}
 			}
-			const { info, resolvedPath } = entry;
+			const { info, resolvedPath, computation } = entry;
 			if (info.isSymbolicLink() || resolvedPath === undefined) return undefined;
 			assertInside(realRoot, resolvedPath);
 			const identity = filesystemPathKey(resolvedPath);
 			let value: unknown;
 			let stamp: string;
-			if (
-				scope === "stat" ||
-				scope === "type" ||
-				scope === "entry" ||
-				scope === "exists" ||
-				((scope === "entries" || scope === "names") && !info.isDirectory())
-			) {
+			if (metaScope || ((scope === "entries" || scope === "names") && !info.isDirectory())) {
 				const size = scope === "stat" || scope === "entry" ? Number(info.size) : undefined;
+				if (view) {
+					const key = dependencyKey(dependency);
+					view.capture(dependency.path, {
+						type: info.isDirectory() ? "directory" : info.isFile() ? "file" : "special",
+						realPath: resolvedPath,
+						dependency: key,
+						computation,
+						metadata: { dependency: key, computation, size },
+					});
+				}
 				value = { type: specialFileType(info), mode: Number(info.mode), resolved: identity, size };
 				stamp = needStamp ? digest([statStamp(info), identity]) : "";
 			} else if (scope === "content" && info.isFile()) {

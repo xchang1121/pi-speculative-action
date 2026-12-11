@@ -256,6 +256,7 @@ type StatObservation = {
 	readonly fields?: readonly FilesystemObservationField[];
 	readonly atimeNs?: bigint;
 	readonly nonAtimeDigest?: Sha256Digest;
+	readonly relatimeArmed?: boolean;
 };
 function isSelfRelatimeAdvance(
 	before: Pick<StatObservation, "atimeNs" | "nonAtimeDigest">,
@@ -710,7 +711,11 @@ function nativeStatObservation(bytes: Buffer, extended: boolean): StatObservatio
 		digest: filesystemObservationDigest(values, fields),
 		...(fields.length < FILESYSTEM_OBSERVATION_FIELDS.length ? { fields } : {}),
 		...(nonAtimeFields?.length
-			? { atimeNs: values.atimeNs, nonAtimeDigest: filesystemObservationDigest(values, nonAtimeFields) }
+			? {
+					atimeNs: values.atimeNs,
+					nonAtimeDigest: filesystemObservationDigest(values, nonAtimeFields),
+					relatimeArmed: values.atimeNs <= values.mtimeNs || values.atimeNs <= values.ctimeNs,
+				}
 			: {}),
 	};
 }
@@ -753,7 +758,7 @@ export interface TraceTail extends AsyncDisposable {
 		{
 			readonly target: string;
 			readonly follow: boolean;
-			readonly stat: Pick<StatObservation, "digest" | "fields" | "atimeNs">;
+			readonly stat: Pick<StatObservation, "digest" | "fields" | "atimeNs" | "nonAtimeDigest" | "relatimeArmed">;
 		}
 	>;
 	readonly readPaths?: ReadonlySet<string>;
@@ -1380,7 +1385,8 @@ export async function observeExecution(
 	const changed = new Set<string>();
 	const metadata = new Map<
 		string,
-		Extract<ObservedProcessPath, { role: "metadata" }> & Pick<StatObservation, "atimeNs" | "nonAtimeDigest">
+		Extract<ObservedProcessPath, { role: "metadata" }> &
+			Pick<StatObservation, "atimeNs" | "nonAtimeDigest" | "relatimeArmed">
 	>();
 	const locks = new Map<string, boolean>();
 	const privateChannels = new Set<string>();
@@ -1737,13 +1743,11 @@ export async function observeExecution(
 		}
 		if (record.operands.length && !paths) incomplete.add("unresolved_pathname:" + name + ":" + pid);
 		const failure =
-			paths?.length === 1 && !writesFile(record)
-				? result === -2
+			result === -20
+				? "ENOTDIR"
+				: paths?.length === 1 && !writesFile(record) && result === -2
 					? "ENOENT"
-					: result === -20
-						? "ENOTDIR"
-						: undefined
-				: undefined;
+					: undefined;
 		if (name === "fcntl" || name === "flock" || name === "fsync" || name === "fdatasync" || name === "statfs" || name === "fstatfs") continue;
 		for (const file of paths ?? []) {
 			if (ephemeral?.has(file)) continue;
@@ -1791,6 +1795,19 @@ export async function observeExecution(
 		].flatMap((name) => [name, path.posix.dirname(name)]),
 	);
 	const metadataChanges = [...changed].filter((name) => !touched.has(name)).sort();
+	const metadataPaths: Extract<ObservedProcessPath, { role: "metadata" }>[] = [];
+	for (const { atimeNs: _a, nonAtimeDigest, relatimeArmed, ...entry } of metadata.values()) {
+		if (relatimeArmed && nonAtimeDigest && (openedPaths.has(entry.path) || listed.has(entry.path))) {
+			taints.add("clock");
+			metadataPaths.push({
+				...entry,
+				digest: nonAtimeDigest,
+				fields: (entry.fields ?? FILESYSTEM_OBSERVATION_FIELDS).filter((field) => field !== "atimeNs"),
+			});
+		} else {
+			metadataPaths.push(entry);
+		}
+	}
 	if (incomplete.size) taints.add("trace_incomplete");
 	return {
 		complete: !incomplete.size,
@@ -1801,7 +1818,7 @@ export async function observeExecution(
 				...(listed.has(name) ? { listed: true as const } : {}),
 				...(failures.get(name) ? { lookupFailure: failures.get(name)! } : {}),
 			})),
-			...[...metadata.values()].map(({ atimeNs: _a, nonAtimeDigest: _n, ...entry }) => entry),
+			...metadataPaths,
 		].sort((a, b) => a.path.localeCompare(b.path)),
 		taints: [...taints].sort(),
 		pids: [...selected.keys()],

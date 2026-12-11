@@ -72,7 +72,12 @@ const GREP_MAX_BATCH_FILES = 512;
 const ASCII_UPPER_A = 0x41;
 const ASCII_UPPER_Z = 0x5a;
 const ASCII_CASE_DELTA = 0x20;
+const ASCII_LOWER_K = 0x6b;
+const ASCII_LOWER_S = 0x73;
 const NON_ASCII_BYTE = 0x80;
+// Under Unicode simple case folding (used by ripgrep), only U+017F (ſ -> s) and U+212A (K -> k) fold into ASCII.
+const UTF8_LONG_S = Buffer.from([0xc5, 0xbf]);
+const UTF8_KELVIN = Buffer.from([0xe2, 0x84, 0xaa]);
 const GREP_PLAIN_ALTERNATION = /^[^\\.+*?()[\]{}^$|]+(?:\|[^\\.+*?()[\]{}^$|]+)*$/;
 const GREP_COMPLEX_REGEX = /[\\()[\]{}]/;
 const GREP_SIMPLE_METACHAR = /[.+*?^$]/;
@@ -159,11 +164,14 @@ function bufferMayMatchGrep(content: Buffer, filter: GrepPrefilter): boolean {
 	if (!filter.ignoreCase) {
 		return filter.branches.some((branch) => branch.every((needle) => content.includes(needle)));
 	}
-	if (filter.branches.some((branch) => branch.every((needle) => includesAsciiIgnoreCase(content, needle)))) return true;
-	for (let i = 0; i < content.length; i++) {
-		if (content[i]! >= NON_ASCII_BYTE) return true;
-	}
-	return false;
+	return filter.branches.some((branch) =>
+		branch.every(
+			(needle) =>
+				includesAsciiIgnoreCase(content, needle) ||
+				(needle.includes(ASCII_LOWER_S) && content.includes(UTF8_LONG_S)) ||
+				(needle.includes(ASCII_LOWER_K) && content.includes(UTF8_KELVIN)),
+		),
+	);
 }
 export const PI_CLOSED_SEARCH_TOOLS: readonly string[] = ["find", "grep"];
 // Pi's read resolver/sniffer are private APIs. Other versions retain observation, not assumed authority.
@@ -977,61 +985,128 @@ async function runCapturedGrep(
 	for (const [name, size] of selection.ruleInputs) charge(name, size);
 	const prefilter = compileGrepPrefilter(query.pattern, Boolean(query.literal), Boolean(query.ignoreCase));
 	let regexValidated = prefilter?.guaranteedValidRegex === true;
+	type RgSubmission = {
+		readonly candidates: readonly { readonly index: number; readonly content: Buffer }[];
+		readonly signal: AbortSignal;
+		readonly resolve: (matches: Map<string, GrepMatch[]>) => void;
+		readonly reject: (error: unknown) => void;
+	};
+	let inFlightReaders = 0;
+	const pendingRg: RgSubmission[] = [];
+	const flushPendingRg = async () => {
+		const batch = pendingRg.splice(0);
+		const active: RgSubmission[] = [];
+		for (const item of batch) {
+			if (item.signal.aborted) item.reject(item.signal.reason);
+			else active.push(item);
+		}
+		if (!active.length) return;
+		const waveCtrl = new AbortController();
+		const cleanups: (() => void)[] = [];
+		const onSignal = () => {
+			if (signal.aborted || active.every((item) => item.signal.aborted))
+				waveCtrl.abort(signal.aborted ? signal.reason : active[0]!.signal.reason);
+		};
+		signal.addEventListener("abort", onSignal, { once: true });
+		cleanups.push(() => signal.removeEventListener("abort", onSignal));
+		for (const item of active) {
+			item.signal.addEventListener("abort", onSignal, { once: true });
+			cleanups.push(() => item.signal.removeEventListener("abort", onSignal));
+		}
+		let root: string | undefined;
+		try {
+			const toWrite: { readonly name: string; readonly content: Buffer }[] = [];
+			for (let s = 0; s < active.length; s++) {
+				for (const c of active[s]!.candidates) toWrite.push({ name: `${s}_${c.index}`, content: c.content });
+			}
+			if (!toWrite.length) toWrite.push({ name: "0_0", content: Buffer.alloc(0) });
+			root = await fs.mkdtemp(path.join(engine.root, "matches-"));
+			await mapFilesystem(
+				toWrite,
+				async ({ name, content }) => {
+					waveCtrl.signal.throwIfAborted();
+					await fs.writeFile(path.join(root!, name), content);
+				},
+				waveCtrl.signal,
+			);
+			const args = ["--", query.pattern, root];
+			if (query.ignoreCase) args.unshift("--ignore-case");
+			if (query.literal) args.unshift("--fixed-strings");
+			const byFile = await engine.execute(root, args, waveCtrl.signal);
+			regexValidated = true;
+			const perSubmission = active.map(() => new Map<string, GrepMatch[]>());
+			for (const [name, rows] of byFile) {
+				const sep = name.indexOf("_");
+				if (sep > 0) {
+					const sub = perSubmission[Number(name.slice(0, sep))];
+					if (sub) sub.set(name.slice(sep + 1), rows);
+				}
+			}
+			for (let s = 0; s < active.length; s++) active[s]!.resolve(perSubmission[s]!);
+		} catch (error) {
+			for (const item of active) item.reject(error);
+		} finally {
+			for (const off of cleanups) off();
+			if (root) engine.cleanup(root);
+		}
+	};
 	const runBatch = async (
 		slice: readonly string[],
 		inputs: ToolFilesystemOperations,
 		batchSignal: AbortSignal,
 	): Promise<GrepMatch[][]> => {
-		const stats = await Promise.all(
-			slice.map((source) =>
-				source ? Promise.resolve(inputs.stat!(source, "type")) : Promise.resolve({ size: 0 }),
-			),
-		);
-		const sizes = slice.map((source, index) => {
-			batchSignal.throwIfAborted();
-			if (!source) return 0;
-			const { size } = stats[index]!;
-			if (!isSafeCount(size)) throw new Error("search input size unavailable");
-			charge(source, size);
-			return size;
-		});
-		const candidates: { index: number; content: Buffer }[] = [];
-		await mapFilesystem(
-			slice.map((source, index) => ({ source, index })),
-			async ({ source, index }) => {
-				batchSignal.throwIfAborted();
-				const content = source
-					? await inputs.readFile(source, sizes[index]! + 1)
-					: Buffer.alloc(0);
-				if (source) assert.equal(content.length, sizes[index]!, "search input size changed");
-				if (!source || !prefilter || bufferMayMatchGrep(content, prefilter)) {
-					candidates.push({ index, content });
-				}
-			},
-			batchSignal,
-		);
-		if (!candidates.length && regexValidated) return slice.map(() => []);
-		const root = await fs.mkdtemp(path.join(engine.root, "matches-"));
+		inFlightReaders++;
+		let readerDone = false;
+		const finishReader = () => {
+			if (!readerDone) {
+				readerDone = true;
+				if (--inFlightReaders === 0 && pendingRg.length) void flushPendingRg();
+			}
+		};
+		let candidates: { index: number; content: Buffer }[];
 		try {
-			const toWrite = candidates.length ? candidates : [{ index: 0, content: Buffer.alloc(0) }];
+			const stats = await Promise.all(
+				slice.map((source) =>
+					source ? Promise.resolve(inputs.stat!(source, "type")) : Promise.resolve({ size: 0 }),
+				),
+			);
+			const sizes = slice.map((source, index) => {
+				batchSignal.throwIfAborted();
+				if (!source) return 0;
+				const { size } = stats[index]!;
+				if (!isSafeCount(size)) throw new Error("search input size unavailable");
+				charge(source, size);
+				return size;
+			});
+			candidates = [];
 			await mapFilesystem(
-				toWrite,
-				async ({ index, content }) => {
+				slice.map((source, index) => ({ source, index })),
+				async ({ source, index }) => {
 					batchSignal.throwIfAborted();
-					await fs.writeFile(path.join(root, String(index)), content);
+					const content = source
+						? await inputs.readFile(source, sizes[index]! + 1)
+						: Buffer.alloc(0);
+					if (source) assert.equal(content.length, sizes[index]!, "search input size changed");
+					if (!source || !prefilter || bufferMayMatchGrep(content, prefilter)) {
+						candidates.push({ index, content });
+					}
 				},
 				batchSignal,
 			);
-			const args = ["--", query.pattern, root];
-			if (query.ignoreCase) args.unshift("--ignore-case");
-			if (query.literal) args.unshift("--fixed-strings");
-			const byFile = await engine.execute(root, args, batchSignal);
-			regexValidated = true;
-			if (!candidates.length) return slice.map(() => []);
-			return slice.map((_, index) => byFile.get(String(index)) ?? []);
-		} finally {
-			engine.cleanup(root);
+		} catch (error) {
+			finishReader();
+			throw error;
 		}
+		if (!candidates.length && regexValidated) {
+			finishReader();
+			return slice.map(() => []);
+		}
+		const pending = Promise.withResolvers<Map<string, GrepMatch[]>>();
+		pendingRg.push({ candidates, signal: batchSignal, resolve: pending.resolve, reject: pending.reject });
+		finishReader();
+		const byFile = await pending.promise;
+		if (!candidates.length) return slice.map(() => []);
+		return slice.map((_, index) => byFile.get(String(index)) ?? []);
 	};
 	const matchesForBatch = (slice: readonly string[]) => {
 		const build = async (inputs: ToolFilesystemOperations, batchSignal: AbortSignal) => {

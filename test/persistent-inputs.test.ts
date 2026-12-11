@@ -934,6 +934,7 @@ test("captured grep prefilter skips disk writes for non-matching files while pre
 	await writeFile(path.join(f.root, "miss2.txt"), "still unrelated ascii text\n");
 	await writeFile(path.join(f.root, "hit.txt"), "def get_foo_display(): pass\n");
 	await writeFile(path.join(f.root, "unicode.txt"), "temp = \u212aelvin\n");
+	await writeFile(path.join(f.root, "utf8miss.txt"), "docs — 🔥 café\n");
 	const profile = await createClosedSearchProfile(f.root);
 	const inv = profile.invocations.get("grep");
 	if (!inv?.filesystem) {
@@ -955,19 +956,23 @@ test("captured grep prefilter skips disk writes for non-matching files while pre
 		writeSpy.mockClear();
 		const regex = await run({ pattern: "get_.*_display|_get_FIELD_display", path: f.root, ignoreCase: false, literal: false });
 		expect(regex.text).toContain("hit.txt:1: def get_foo_display(): pass");
-		expect(regex.obs).toBeGreaterThanOrEqual(4);
+		expect(regex.obs).toBeGreaterThanOrEqual(5);
 		expect(writeSpy).toHaveBeenCalledTimes(1);
 
+		writeSpy.mockClear();
 		const unicode = await run({ pattern: "kelvin", path: f.root, ignoreCase: true, literal: true });
 		expect(unicode.text).toContain("unicode.txt:1:");
+		expect(writeSpy).toHaveBeenCalledTimes(1);
 
 		writeSpy.mockClear();
-		const zero = await run({ pattern: "definitely_absent_token", path: f.root, ignoreCase: false, literal: false });
+		const zero = await run({ pattern: "absent_word_one|absent_word_two", path: f.root, ignoreCase: true, literal: false });
 		expect(zero.text).toBe("No matches found");
 		expect(writeSpy).toHaveBeenCalledTimes(0);
 
 		await mkdir(path.join(f.root, "sub"), { recursive: true });
+		await mkdir(path.join(f.root, "sub2"), { recursive: true });
 		await writeFile(path.join(f.root, "sub", "nested.txt"), "needle_cross_root\n");
+		await writeFile(path.join(f.root, "sub2", "other.txt"), "needle_cross_root\n");
 		const sharedToken = await manager.capture(undefined, 1024 * 1024);
 		try {
 			writeSpy.mockClear();
@@ -986,10 +991,10 @@ test("captured grep prefilter skips disk writes for non-matching files while pre
 				callID: "grep-parent",
 				signal: new AbortController().signal,
 			});
-			expect(parentHit.result.content[0]?.type === "text" ? parentHit.result.content[0].text : "").toContain(
-				"sub/nested.txt:1: needle_cross_root",
-			);
-			expect(writeSpy).toHaveBeenCalledTimes(0);
+			const parentText = parentHit.result.content[0]?.type === "text" ? parentHit.result.content[0].text : "";
+			expect(parentText).toContain("sub/nested.txt:1: needle_cross_root");
+			expect(parentText).toContain("sub2/other.txt:1: needle_cross_root");
+			expect(writeSpy).toHaveBeenCalledTimes(1);
 		} finally {
 			await sharedToken.release();
 		}

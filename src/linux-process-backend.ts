@@ -54,6 +54,7 @@ import {
 	captureFilesystemEntry,
 	captureStableFile,
 	FILESYSTEM_METADATA_FIELDS,
+	FILESYSTEM_OBSERVATION_FIELDS,
 	filesystemMetadataDigest,
 	mountTopologyChanged,
 	filesystemObservationDigest,
@@ -2917,6 +2918,20 @@ export class LinuxProcessReuseBackend {
 										const hostStat = (observed.follow ? statSync : lstatSync)(target, { bigint: true });
 										// Monotonic host atimeNs advance is irreversible; transient fields like /proc st_nlink revert on exit.
 										if (hostStat.atimeNs > observed.stat.atimeNs) {
+											const selfOpened =
+												snap.readPaths?.has(observed.target) ||
+												snap.readPaths?.has(target) ||
+												snap.listedPaths?.has(observed.target) ||
+												snap.listedPaths?.has(target);
+											if (observed.stat.relatimeArmed && observed.stat.nonAtimeDigest && selfOpened) {
+												const nonAtimeFields = (observed.stat.fields ?? FILESYSTEM_OBSERVATION_FIELDS).filter(
+													(field) => field !== "atimeNs",
+												);
+												if (filesystemObservationDigest(hostStat, nonAtimeFields) !== observed.stat.nonAtimeDigest)
+													return `metadata_changed:${target}`;
+												driftedLiveStats.delete(statKey);
+												continue;
+											}
 											// Confirm across two consecutive polls so an immediate self-relatime second stat is not aborted.
 											if (driftedLiveStats.has(statKey)) return `metadata_changed:${target}`;
 											driftedLiveStats.add(statKey);
