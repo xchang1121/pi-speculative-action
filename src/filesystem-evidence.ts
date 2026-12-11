@@ -1054,6 +1054,27 @@ const directoryNames = new Map<
 		readonly takenAtMs: number;
 	}
 >();
+const directoryEntries = new Map<
+	string,
+	{
+		readonly entries: Awaited<ReturnType<typeof readFilesystemDirectory>>;
+		readonly takenAtMs: number;
+	}
+>();
+function cachedDirectoryEntries(stat: BigIntStats, realPath: string) {
+	const cached = stat.isDirectory() ? directoryEntries.get(fileIdentity(stat)) : undefined;
+	return cached && settledFilesystemStat(stat, cached.takenAtMs, realPath) ? cached.entries : undefined;
+}
+function rememberDirectoryEntries(
+	stat: BigIntStats,
+	entries: Awaited<ReturnType<typeof readFilesystemDirectory>>,
+	takenAtMs: number,
+): void {
+	if (!stat.isDirectory()) return;
+	directoryEntries.set(fileIdentity(stat), { entries, takenAtMs });
+	if (directoryEntries.size > speculativeConfig().filesystem.maxDigestEntries)
+		directoryEntries.delete(directoryEntries.keys().next().value!);
+}
 export const fileIdentity = (stat: BigIntStats) =>
 	`${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
 const filesystemTypes = new Map<bigint, bigint>();
@@ -1455,6 +1476,19 @@ export async function captureFilesystemDirectory<Value = undefined>(
 		const io = options.io ?? (<Result>(read: () => Promise<Result>) => read());
 		const before = options.stat ?? (await io(() => view.stat(target)));
 		if (!before.isDirectory()) throw new Error("not_directory");
+		if (!options.visit) {
+			const cached = cachedDirectoryEntries(before, target);
+			if (cached) {
+				const now = performance.now();
+				return {
+					info: before,
+					entries: cached,
+					computation: TimelineInterval.own(new TimelineInterval(now, now)),
+					value: undefined as Value,
+				};
+			}
+		}
+		const takenAtMs = Date.now();
 		const { entries, computation } = await io(async () => {
 			const startedAt = performance.now();
 			const listed = await readFilesystemDirectory(target, view);
@@ -1485,6 +1519,7 @@ export async function captureFilesystemDirectory<Value = undefined>(
 					: "entries";
 			throw new FilesystemCaptureChangedError(`directory_changed_during_capture:${target}:${reason}`);
 		}
+		rememberDirectoryEntries(info, entries, takenAtMs);
 		return { info, entries, computation, value };
 	});
 }

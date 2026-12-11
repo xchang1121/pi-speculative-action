@@ -1005,13 +1005,6 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					signal.throwIfAborted();
 					let output = view.output;
 					if (actor && entry.route.reuse === "exclusive_branch") {
-						if (effect === "workspace_mutation") {
-							this.evictRunning(
-								(other) => other !== entry && other.route.reuse === "exclusive_branch" && !other.authoritative,
-								Infinity,
-								true,
-							);
-						}
 						if (!view.validate) {
 							try {
 								const committed = await execution.output.commit();
@@ -1031,6 +1024,13 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 							for (const handleID of entry.handles) this.adoptedHandles.add(handleID);
 						}
 						await this.keepInputs(entry, execution.output, execution.toolExecution, true);
+						if (effect === "workspace_mutation") {
+							this.evictRunning(
+								(other) => other !== entry && other.route.reuse === "exclusive_branch" && !other.authoritative,
+								Infinity,
+								true,
+							);
+						}
 					} else {
 						if (actor && !view.validate) {
 							try {

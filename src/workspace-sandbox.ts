@@ -2783,6 +2783,7 @@ export class WorkspaceSandboxService {
 			input.original,
 			signal,
 			base.atimeShield,
+			(rel, liveStat) => refreshLiveOverlayAtime(input.original, input.liveOverlayCache, rel, liveStat),
 		);
 		if (signal?.aborted) return undefined;
 		const metadata = await preserveLiveOverlayMetadata(
@@ -3487,6 +3488,7 @@ export class WorkspaceSandboxService {
 					const disk = await view.stat(file).catch(ignoreMissing);
 					if (!disk?.isFile() || disk.nlink > 1n) throw LINKED_INPUT;
 				}
+				const takenAtMs = Date.now();
 				const before =
 					previous && (!workspace || previous.validationOnly)
 						? previous.before === undefined
@@ -3510,11 +3512,21 @@ export class WorkspaceSandboxService {
 						path.resolve(sourceRoot, path.relative(workspace.sandboxRoot, name)),
 					);
 				}
+				const beforeIdentity =
+					!previous &&
+					!workspace &&
+					before &&
+					"identity" in before &&
+					before.identity &&
+					settledFilesystemStat(before.identity, takenAtMs, file)
+						? fileIdentity(before.identity)
+						: undefined;
 				const captured: SandboxFileChange = previous ?? {
 					...identity,
 					validationOnly: true,
 					before: before?.content,
 					beforeMode: before?.mode,
+					...(beforeIdentity ? { beforeIdentity } : {}),
 					...(aliases ? { aliases } : {}),
 				};
 				record(key, captured);
@@ -5025,6 +5037,7 @@ async function collectPreseededOverlayStats(
 	original: ReadonlyMap<string, BigIntStats>,
 	signal?: AbortSignal,
 	shield?: LiveOverlayAtimeShield,
+	onLiveAtime?: (resource: string, stat: BigIntStats) => void,
 ): Promise<
 	| {
 			readonly stats: ReadonlyMap<bigint, BigIntStats>;
@@ -5056,7 +5069,10 @@ async function collectPreseededOverlayStats(
 				]);
 				if (ovl) {
 					bySourceIno.set(src.ino, ovl);
-					if (curSrc && sameFilesystemIdentity(src, curSrc)) liveSourcesByIno.set(src.ino, curSrc);
+					if (curSrc && sameFilesystemIdentity(src, curSrc)) {
+						liveSourcesByIno.set(src.ino, curSrc);
+						if (curSrc.atimeNs !== src.atimeNs) onLiveAtime?.(rel, curSrc);
+					}
 				}
 			}
 			if (info.isDirectory()) {
@@ -5106,7 +5122,10 @@ async function collectPreseededOverlayStats(
 				if (!src || bySourceIno.has(src.ino)) continue;
 				const curSrc = localLstat(path.join(sourceRoot, rel));
 				if (!curSrc || !sameFilesystemIdentity(src, curSrc)) continue;
-				if (curSrc.atimeNs !== src.atimeNs) liveSourcesByIno.set(src.ino, curSrc);
+				if (curSrc.atimeNs !== src.atimeNs) {
+					liveSourcesByIno.set(src.ino, curSrc);
+					onLiveAtime?.(rel, curSrc);
+				}
 				// Refresh shield atime if an earlier sandbox read triggered relatime on the shared shield lower layer.
 				if (
 					entry.shieldPath &&
@@ -5173,6 +5192,7 @@ async function preserveLiveOverlayMetadata(
 		currentRootSource && sameFilesystemIdentity(cachedRootSource, currentRootSource)
 			? currentRootSource
 			: cachedRootSource;
+	if (rootSource.atimeNs !== cachedRootSource.atimeNs) refreshLiveOverlayAtime(original, cache, "", rootSource);
 	const rootPhysKey = `${overlayDevStr}:${overlayRootStat.ino}`;
 	const extraMappings = new Map<string, [BigIntStats, BigIntStats, number]>();
 	if (native) extraMappings.set(rootPhysKey, [overlayRootStat, rootSource, dirAtimePolicy]);
