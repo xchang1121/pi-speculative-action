@@ -1333,8 +1333,17 @@ function assembleAgentExecutionHost(
 				)
 					return;
 				if (workspaceCursorInit) await workspaceCursorInit;
+				if (closed) return;
 				const before = workspaceCursor;
-				workspaceCursor = await observeResourceChanges(options.cwd).catch(() => undefined);
+				workspaceCursor = before
+					? tryObserveResourceChanges(options.cwd)
+					: await observeResourceChanges(options.cwd).catch(() => undefined);
+				if (closed) {
+					await before?.release();
+					await workspaceCursor?.release();
+					workspaceCursor = undefined;
+					return;
+				}
 				const changed = before?.manager.changesSince(before);
 				await before?.release();
 				const dirtyPaths = new Set<string>();
@@ -1847,12 +1856,14 @@ function assembleAgentExecutionHost(
 				for (const contCtrl of continuationControllers.values()) contCtrl.abort();
 				continuationControllers.clear();
 				for (const id of [...turns.keys()]) await finishTurn(id);
+				const cursorToRelease = workspaceCursor;
+				workspaceCursor = undefined;
+				await cursorToRelease?.release();
 				await maintenance;
 				await Promise.all([...unreleased].map((id) => releaseRun(id)));
 				await Promise.all(inFlight.values());
 				await session.close();
 				await Promise.all(inFlight.values());
-				await workspaceCursor?.release();
 				await pending.drain();
 				await subscriptions.publish("session_closed", { sessionID, terminal: true });
 			} finally {

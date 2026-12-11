@@ -5287,67 +5287,97 @@ async function preserveLiveOverlayMetadata(
 	const rootPhysKey = `${overlayDevStr}:${overlayRootStat.ino}`;
 	const extraMappings = new Map<string, [BigIntStats, BigIntStats, number]>();
 	if (native) extraMappings.set(rootPhysKey, [overlayRootStat, rootSource, dirAtimePolicy]);
-	const jsonParts: string[] = [];
-	if (native) jsonParts.push(serializeMetadataRow(overlayRootStat, rootSource, dirAtimePolicy));
-	const metaSlice = createEventLoopSlice(signal);
-	for (const row of cache.rowsByIno.values()) {
-		const yieldPromise = metaSlice();
-		if (yieldPromise) await yieldPromise;
-		const policy = row.isDir ? dirAtimePolicy : fileAtimePolicy;
-		const preseeded = preseededBySourceIno?.get(row.ino);
-		if (preseeded) {
-			const physKey = `${preseeded.dev}:${preseeded.ino}`;
-			if (physKey === rootPhysKey) continue;
-			const effectiveSource = liveSourcesByIno?.get(row.ino) ?? row.source;
-			if (native) {
-				extraMappings.set(physKey, [preseeded, effectiveSource, policy]);
-				jsonParts.push(serializeMetadataRow(preseeded, effectiveSource, policy));
-			}
-			continue;
-		}
-		const shielded = synthesizedShield?.bySourceIno.get(row.ino);
-		if (shielded) {
-			if (native) {
-				const liveSrc = liveSourcesByIno?.get(row.ino);
-				const srcJson = liveSrc
-					? JSON.stringify(SNAPSHOT_METADATA_FIELDS.map((field) => String(liveSrc[field])))
-					: row.srcJson;
-				if (shielded.shieldStat.ino !== overlayRootStat.ino) {
-					jsonParts.push(
-						`[["${overlayDevStr}",${shielded.midJson},"${overlayBlksizeStr}",${shielded.endJson}],${srcJson},${policy}]`,
-					);
-				}
-				// fuse-overlayfs can expose a shielded lower entry under its underlying source inode after readdir;
-				// map both (overlayDev, shieldIno) and (overlayDev, sourceIno) to the same shield physical metadata.
-				if (row.ino !== shielded.shieldStat.ino && row.ino !== overlayRootStat.ino) {
-					jsonParts.push(
-						`[["${overlayDevStr}","${row.ino}",${shielded.afterInoJson},"${overlayBlksizeStr}",${shielded.endJson}],${srcJson},${policy}]`,
-					);
-				}
-			}
-			continue;
-		}
-		if (row.ino === overlayRootStat.ino) continue;
-		if (native) {
-			jsonParts.push(
-				`[["${overlayDevStr}",${row.midJson},"${overlayBlksizeStr}",${row.endJson}],${row.srcJson},${policy}]`,
-			);
-		}
-	}
 	const image = native ? path.join(processRoot, "metadata.json") : undefined;
-	if (image) {
-		const upperStat = pinSync ? pinSync(upperRoot) : await pin!(upperRoot);
-		if (upperStat.dev !== overlayDev || upperStat.ino !== overlayRootStat.ino) {
-			const upperKey = `${upperStat.dev}:${upperStat.ino}`;
-			extraMappings.set(upperKey, [upperStat, rootSource, dirAtimePolicy]);
-			jsonParts.push(serializeMetadataRow(upperStat, rootSource, dirAtimePolicy));
+	const metaChunkLimit = WORKSPACE_SANDBOX_CACHE_POLICY.syncMaterializeAsyncChunkMaxBytes;
+	let metaFd = image
+		? openSync(image, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL, 0o600)
+		: -1;
+	let metaChunk = "";
+	let metaCount = 0;
+	const flushMeta = (force = false) => {
+		if (metaFd < 0 || (!force && metaChunk.length < metaChunkLimit)) return;
+		if (metaChunk.length) {
+			writeSync(metaFd, metaChunk, undefined, "utf8");
+			metaChunk = "";
 		}
-		const parentPhysical = pinSync ? pinSync(path.dirname(overlayRoot)) : await pin!(path.dirname(overlayRoot));
-		const parentSource = await withFilesystemReadView(undefined, (view) => view.stat(path.dirname(sourceRoot)));
-		const parentPolicy = atimePolicy(path.dirname(sourceRoot), true);
-		extraMappings.set(`${parentPhysical.dev}:${parentPhysical.ino}`, [parentPhysical, parentSource, parentPolicy]);
-		jsonParts.push(serializeMetadataRow(parentPhysical, parentSource, parentPolicy));
-		await writeFile(image, `[${jsonParts.join(",")}]`, { flag: "wx", mode: 0o600 });
+	};
+	const appendMetaRow = (row: string) => {
+		if (metaFd < 0) return;
+		metaChunk += metaCount === 0 ? `[${row}` : `,${row}`;
+		metaCount++;
+		flushMeta();
+	};
+	try {
+		if (native) appendMetaRow(serializeMetadataRow(overlayRootStat, rootSource, dirAtimePolicy));
+		const metaSlice = createEventLoopSlice(signal);
+		for (const row of cache.rowsByIno.values()) {
+			const yieldPromise = metaSlice();
+			if (yieldPromise) await yieldPromise;
+			const policy = row.isDir ? dirAtimePolicy : fileAtimePolicy;
+			const preseeded = preseededBySourceIno?.get(row.ino);
+			if (preseeded) {
+				const physKey = `${preseeded.dev}:${preseeded.ino}`;
+				if (physKey === rootPhysKey) continue;
+				const effectiveSource = liveSourcesByIno?.get(row.ino) ?? row.source;
+				if (native) {
+					extraMappings.set(physKey, [preseeded, effectiveSource, policy]);
+					appendMetaRow(serializeMetadataRow(preseeded, effectiveSource, policy));
+				}
+				continue;
+			}
+			const shielded = synthesizedShield?.bySourceIno.get(row.ino);
+			if (shielded) {
+				if (native) {
+					const liveSrc = liveSourcesByIno?.get(row.ino);
+					const srcJson = liveSrc
+						? JSON.stringify(SNAPSHOT_METADATA_FIELDS.map((field) => String(liveSrc[field])))
+						: row.srcJson;
+					if (shielded.shieldStat.ino !== overlayRootStat.ino) {
+						appendMetaRow(
+							`[["${overlayDevStr}",${shielded.midJson},"${overlayBlksizeStr}",${shielded.endJson}],${srcJson},${policy}]`,
+						);
+					}
+					// fuse-overlayfs can expose a shielded lower entry under its underlying source inode after readdir;
+					// map both (overlayDev, shieldIno) and (overlayDev, sourceIno) to the same shield physical metadata.
+					if (row.ino !== shielded.shieldStat.ino && row.ino !== overlayRootStat.ino) {
+						appendMetaRow(
+							`[["${overlayDevStr}","${row.ino}",${shielded.afterInoJson},"${overlayBlksizeStr}",${shielded.endJson}],${srcJson},${policy}]`,
+						);
+					}
+				}
+				continue;
+			}
+			if (row.ino === overlayRootStat.ino) continue;
+			if (native) {
+				appendMetaRow(
+					`[["${overlayDevStr}",${row.midJson},"${overlayBlksizeStr}",${row.endJson}],${row.srcJson},${policy}]`,
+				);
+			}
+		}
+		if (image) {
+			const upperStat = pinSync ? pinSync(upperRoot) : await pin!(upperRoot);
+			if (upperStat.dev !== overlayDev || upperStat.ino !== overlayRootStat.ino) {
+				const upperKey = `${upperStat.dev}:${upperStat.ino}`;
+				extraMappings.set(upperKey, [upperStat, rootSource, dirAtimePolicy]);
+				appendMetaRow(serializeMetadataRow(upperStat, rootSource, dirAtimePolicy));
+			}
+			const parentPhysical = pinSync ? pinSync(path.dirname(overlayRoot)) : await pin!(path.dirname(overlayRoot));
+			const parentSource = await withFilesystemReadView(undefined, (view) => view.stat(path.dirname(sourceRoot)));
+			const parentPolicy = atimePolicy(path.dirname(sourceRoot), true);
+			extraMappings.set(`${parentPhysical.dev}:${parentPhysical.ino}`, [parentPhysical, parentSource, parentPolicy]);
+			appendMetaRow(serializeMetadataRow(parentPhysical, parentSource, parentPolicy));
+			metaChunk += metaCount === 0 ? "[]" : "]";
+			flushMeta(true);
+			closeSync(metaFd);
+			metaFd = -1;
+		}
+	} catch (error) {
+		if (metaFd >= 0) {
+			try { closeSync(metaFd); } catch {}
+			metaFd = -1;
+			if (image) try { unlinkSync(image); } catch {}
+		}
+		throw error;
 	}
 	const lookupMapping = (stat: FilesystemObservationEvidence): [BigIntStats, BigIntStats, number] | undefined => {
 		const exact = extraMappings.get(`${stat.dev}:${stat.ino}`);

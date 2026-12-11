@@ -2179,6 +2179,7 @@ async function watchReadonlyFilesystem(
 		if (stopped) return stopped === "closed" ? Promise.resolve() : Promise.reject(stopped);
 		return (pending ??= (async () => {
 			while (dirty.size && !stopped) {
+				const { maxHistoryEntries: maxWatches, maxTreeEntries: maxEntries } = speculativeConfig().filesystem;
 				const roots = [...dirty]
 					.sort((a, b) => a.length - b.length)
 					.reduce<string[]>((acc, dir) => {
@@ -2188,14 +2189,19 @@ async function watchReadonlyFilesystem(
 				dirty.clear();
 				await using filesystem = await openFilesystemReadView();
 				const sourceRoot = await filesystem.realpath(root);
+				const seen = new Set<string>();
 				let scanned = 0;
 				for (const subtree of roots) {
-					const seen = new Set<string>();
+					if (stopped) break;
 					const paths = [subtree];
 					for (let cursor = 0; cursor < paths.length && !stopped; cursor++) {
 						if (scanned > 0 && scanned % WATCH_SCAN_YIELD_INTERVAL === 0)
 							await new Promise<void>((resolve) => setImmediate(resolve));
 						if (stopped) break;
+						if (scanned >= maxEntries || watched.size >= maxWatches) {
+							fail(new Error("filesystem watcher entry limit exceeded"));
+							break;
+						}
 						scanned++;
 						const target = paths[cursor];
 						let descriptor: number | undefined;
@@ -2212,6 +2218,10 @@ async function watchReadonlyFilesystem(
 								const identity = `${stat.dev}:${stat.ino}`;
 								const prior = watched.get(target);
 								if (prior?.identity !== identity) {
+									if (!prior && watched.size >= maxWatches) {
+										fail(new Error("filesystem watcher entry limit exceeded"));
+										break;
+									}
 									prior?.watcher.close();
 									const watcher = watch(`/proc/self/fd/${descriptor}`, (event, filename) => {
 										if (stopped) return;
@@ -2236,13 +2246,26 @@ async function watchReadonlyFilesystem(
 							if (descriptor !== undefined) closeSync(descriptor);
 						}
 					}
-					if (stopped) break;
-					for (const [target, entry] of watched)
-						if (containsFilesystemPath(subtree, target) && !seen.has(target)) {
-							entry.watcher.close();
-							watched.delete(target);
-						}
 				}
+				if (stopped) break;
+				const rootSet = new Set(roots);
+				const coversAll = rootSet.has(root);
+				const underRoots = (target: string) => {
+					if (coversAll) return true;
+					let cur = target;
+					while (true) {
+						if (rootSet.has(cur)) return true;
+						if (cur === root) return false;
+						const parent = path.dirname(cur);
+						if (parent === cur) return false;
+						cur = parent;
+					}
+				};
+				for (const [target, entry] of watched)
+					if (!seen.has(target) && underRoots(target)) {
+						entry.watcher.close();
+						watched.delete(target);
+					}
 				await filesystem.verify([...roots, sourceRoot]);
 			}
 			if (stopped && stopped !== "closed") throw stopped;
@@ -2853,7 +2876,9 @@ export class ResourceVersionManager {
 			if (retainBytes !== undefined) await this.assertPersistentStore();
 			if (observing) {
 				await (this.ready ??= this.startWatching());
-				await this.watcher?.settle?.();
+				await this.watcher?.settle?.().catch(() => {
+					if (this.open) this.changed(this.root, "unknown");
+				});
 			}
 			const physicalRoot = await fingerprintIO(() =>
 				withFilesystemReadView(undefined, (filesystem) => filesystem.realpath(this.root)),
@@ -2942,7 +2967,9 @@ export class ResourceVersionManager {
 			if (dependencies) await capture(dependencies);
 			if (observing) {
 				await watcherTurn();
-				await this.watcher?.settle?.();
+				await this.watcher?.settle?.().catch(() => {
+					if (this.open) this.changed(this.root, "unknown");
+				});
 			}
 			if (!this.open) throw new Error("resource_version_manager_closed");
 			const retained = view?.retained ? view : undefined;
@@ -3099,7 +3126,11 @@ export class ResourceVersionManager {
 	}
 	private changed(changedPath: string, type: ResourceEvent["type"]) {
 		if (!this.open) return;
-		if (type === "unknown") this.status = "degraded";
+		if (type === "unknown") {
+			this.status = "degraded";
+			this.watcher?.close();
+			this.watcher = undefined;
+		}
 		const absolute = path.resolve(changedPath);
 		const event = { epoch: ++this.epoch, path: absolute, type };
 		this.events.push(event);
