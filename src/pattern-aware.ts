@@ -6,13 +6,9 @@ import {
 	asRecord,
 	BoundedRecencyMap,
 	relativeFilesystemPath,
-	sha256Digest,
 	slash,
 	stableStringify,
 } from "./primitives.ts";
-import type { PredictionSettlement } from "./settlement.ts";
-
-const RULE_ID_HASH_RANGE = Object.freeze({ start: 7, end: 23 });
 
 const { defaults: patternAwareDefaults, parse: parsePatternSettings } = settingsParser(
 	DEFAULT_SPECULATIVE_CONFIG.pattern,
@@ -44,9 +40,7 @@ export type PatternAwareCandidate = {
 	readonly source: "pattern_aware";
 	readonly tool: string;
 	readonly input: Record<string, unknown>;
-	readonly patternID: string;
 	readonly actionIdentity: string;
-	readonly supportingPatternIDs: ReadonlyArray<string>;
 	readonly horizon: number;
 	readonly latestHorizon: number;
 	readonly inputCoverage?: boolean;
@@ -87,12 +81,6 @@ export function patternAwareActionSemantics(
 export const patternAwareSettings = (value: unknown): PatternAwareSettings =>
 	parsePatternSettings(asRecord(value), speculativeConfig().pattern);
 
-const eventSignature = (e: Pick<PatternAwareEventInput, "tool" | "patternIdentity" | "outcome">): string =>
-	stableStringify({ t: e.patternIdentity ?? e.tool, o: e.outcome });
-
-const ruleKey = (sourceSig: string, consumerKey: string): string =>
-	`path:${sha256Digest(`${sourceSig}\0${consumerKey}`).slice(RULE_ID_HASH_RANGE.start, RULE_ID_HASH_RANGE.end)}`;
-
 type FileConsumer = {
 	readonly key: string;
 	readonly tool: string;
@@ -102,7 +90,7 @@ type FileConsumer = {
 };
 
 type SessionState = {
-	lastEvent?: PatternAwareEventInput;
+	lastOutputPaths: readonly string[];
 	readonly readFiles: Set<string>;
 };
 
@@ -113,7 +101,6 @@ type SessionState = {
  */
 export class PatternAwareStore {
 	private readonly consumers = new Map<string, FileConsumer>();
-	private readonly feedback = new Map<string, { hits: number; misses: number }>();
 	private readonly sessions: BoundedRecencyMap<string, SessionState>;
 	private readonly settings: PatternAwareSettings;
 	private readonly actionSemantics?: PatternAwareActionSemantics;
@@ -136,8 +123,10 @@ export class PatternAwareStore {
 		if (!inputs.length) return;
 		const sessionID = inputs[0]!.sessionID;
 		let state = this.sessions.get(sessionID);
-		if (!state) this.sessions.set(sessionID, (state = { readFiles: new Set() }));
+		if (!state) this.sessions.set(sessionID, (state = { lastOutputPaths: [], readFiles: new Set() }));
 
+		const prevPaths = new Set(state.lastOutputPaths);
+		const batchPaths = new Set<string>();
 		for (const event of inputs) {
 			if (this.actionSemantics?.isMutation?.(event.tool)) state.readFiles.clear();
 			const rawPath = typeof event.input.path === "string" ? event.input.path : undefined;
@@ -145,8 +134,12 @@ export class PatternAwareStore {
 			const isObs = !this.actionSemantics?.isObservation || this.actionSemantics.isObservation(event.tool);
 			if (targetPath && isObs) state.readFiles.add(targetPath);
 
-			const prev = state.lastEvent;
-			if (event.learnTarget !== false && prev && targetPath && isObs && prev.outputPaths?.includes(targetPath)) {
+			if (
+				event.learnTarget !== false &&
+				targetPath &&
+				isObs &&
+				(prevPaths.has(targetPath) || batchPaths.has(targetPath))
+			) {
 				const hasExtra = Object.keys(event.input).some((k) => k !== "path");
 				const bareCoverage =
 					hasExtra &&
@@ -172,13 +165,11 @@ export class PatternAwareStore {
 							inputCoverage: bareCoverage,
 						});
 					}
-					const id = ruleKey(eventSignature(prev), key);
-					const stat = this.feedback.get(id);
-					if (stat && stat.hits === 0 && stat.misses > 0) stat.misses = 0;
 				}
 			}
-			state.lastEvent = event;
+			for (const p of event.outputPaths ?? []) batchPaths.add(p);
 		}
+		state.lastOutputPaths = [...batchPaths];
 	}
 
 	invalidateFiles(sessionID: string): void {
@@ -189,14 +180,6 @@ export class PatternAwareStore {
 		this.sessions.delete(sessionID);
 	}
 
-	settled(patternID: string, settlement: PredictionSettlement, served?: boolean): void {
-		if (settlement.observation !== "observed") return;
-		let stat = this.feedback.get(patternID);
-		if (!stat) this.feedback.set(patternID, (stat = { hits: 0, misses: 0 }));
-		if (served === true || settlement.match.matched) stat.hits++;
-		else stat.misses++;
-	}
-
 	predict(
 		sessionID: string,
 		schemas?: Readonly<Record<string, string>>,
@@ -204,8 +187,8 @@ export class PatternAwareStore {
 		identities?: Readonly<Record<string, string>>,
 	): PatternAwareCandidate[] {
 		const state = this.sessions.get(sessionID);
-		return state?.lastEvent
-			? this.predictAfter(state.lastEvent, state.readFiles, 0, schemas, settings, identities)
+		return state?.lastOutputPaths.length
+			? this.predictFiles(state.lastOutputPaths, state.readFiles, 0, schemas, settings, identities)
 			: [];
 	}
 
@@ -217,14 +200,23 @@ export class PatternAwareStore {
 		visitedActions?: readonly string[],
 		identities?: Readonly<Record<string, string>>,
 	): PatternAwareCandidate[] {
-		const last = events.at(-1);
-		return last
-			? this.predictAfter(last, this.sessions.get(sessionID)?.readFiles, 1, schemas, settings, identities, visitedActions)
+		const paths = new Set<string>();
+		for (const event of events) for (const p of event.outputPaths ?? []) paths.add(p);
+		return paths.size
+			? this.predictFiles(
+					[...paths],
+					this.sessions.get(sessionID)?.readFiles,
+					1,
+					schemas,
+					settings,
+					identities,
+					visitedActions,
+				)
 			: [];
 	}
 
-	private predictAfter(
-		last: PatternAwareEventInput,
+	private predictFiles(
+		outputPaths: readonly string[],
 		readFiles: ReadonlySet<string> | undefined,
 		horizon: number,
 		schemas?: Readonly<Record<string, string>>,
@@ -232,14 +224,13 @@ export class PatternAwareStore {
 		identities?: Readonly<Record<string, string>>,
 		visitedActions?: readonly string[],
 	): PatternAwareCandidate[] {
-		if (!last.outputPaths?.length || !this.consumers.size) return [];
+		if (!outputPaths.length || !this.consumers.size) return [];
 		const limit = Math.max(1, settings.maxCandidates);
-		const files = last.outputPaths
+		const files = outputPaths
 			.filter((p) => !readFiles?.has(p) && (!this.actionSemantics?.isFile || this.actionSemantics.isFile(p)))
 			.slice(0, limit);
 		if (!files.length) return [];
 
-		const sourceSig = eventSignature(last);
 		const visited = new Set(visitedActions);
 		const byAction = new Map<string, PatternAwareCandidate>();
 		for (const consumer of this.consumers.values()) {
@@ -252,9 +243,6 @@ export class PatternAwareStore {
 				identities[consumer.tool] !== consumer.patternIdentity
 			)
 				continue;
-			const id = ruleKey(sourceSig, consumer.key);
-			const stat = this.feedback.get(id);
-			if (stat && stat.hits === 0 && stat.misses > 0) continue;
 			for (const file of files) {
 				const input = { path: file };
 				const actionIdentity =
@@ -266,9 +254,7 @@ export class PatternAwareStore {
 					source: "pattern_aware",
 					tool: consumer.tool,
 					input,
-					patternID: id,
 					actionIdentity,
-					supportingPatternIDs: [id],
 					horizon,
 					latestHorizon: horizon,
 					...(consumer.inputCoverage ? { inputCoverage: true } : {}),

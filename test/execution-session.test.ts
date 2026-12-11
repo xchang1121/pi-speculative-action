@@ -536,7 +536,6 @@ test("a five-method session drives all call generators and streaming preview, in
 	store.observe({ ...fact, tool: "read", input: { path: "0.txt" } });
 	store.finishSession("0");
 	store.observe({ sessionID: "live", turnID: "previous", tool: "catalog", input: {}, outcome: "success", outputPaths: ["learned.txt"] });
-	const credit = vi.spyOn(store, "settled");
 	const host = systemHost("/virtual", [createReadTool("/virtual")], {
 		executionSession: session, patternStore: store, actorForkPlanSource: fork,
 		getSettings: () => ({
@@ -560,7 +559,9 @@ test("a five-method session drives all call generators and streaming preview, in
 		root.resolve(okCompletion(rootID, "actual"));
 		await expect.poll(() => [...calls.values()]).toContain("correct");
 		await host.execute("read", { path: "learned.txt" });
-		expect(credit).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({ match: expect.objectContaining({ matched: true }) }), true);
+		expect(host.actors.at(-1)?.settlement.matchedPredictions).toEqual(
+			expect.arrayContaining([expect.objectContaining({ source: "pattern_aware" })]),
+		);
 	} finally {
 		root.resolve({ status: "cancelled", reason: "closed" });
 		await host.dispose();
@@ -853,7 +854,7 @@ test("exclusive_branch enforces preparation/unadoptable fast-abort, in-flight jo
 		await session.close();
 	}
 });
-test("pattern_aware preheats observation file-input coverage and suppresses zero-hit rules on feedback", () => {
+test("pattern_aware preheats observation file-input coverage across multi-tool batches without heuristic suppression", () => {
 	const cwd = process.cwd();
 	const store = new PatternAwareStore(PATTERN_AWARE_DEFAULTS, patternAwareActionSemantics(PI_ACTION_SEMANTICS, cwd));
 	for (const [turn, file, extra] of [
@@ -864,10 +865,18 @@ test("pattern_aware preheats observation file-input coverage and suppresses zero
 		store.observe({ sessionID: "s1", turnID: turn + "a", tool: "bash", input: { command: "grep " + file }, outcome: "success", outputPaths: [file] });
 		store.observe({ sessionID: "s1", turnID: turn + "b", tool: "read", input: { path: file, ...extra }, outcome: "success" });
 	}
-	store.observe({ sessionID: "s1", turnID: "t4a", tool: "bash", input: { command: "grep d.ts" }, outcome: "success", outputPaths: ["d.ts"] });
-	const [cand] = store.predict("s1");
-	expect(cand).toMatchObject({ tool: "read", input: { path: "d.ts" }, inputCoverage: true, horizon: 0, depth: 1 });
-	const [afterCand] = store.predictAfterBatch("s1", [{ sessionID: "s1", turnID: "t5a", tool: "bash", input: { command: "grep e.ts" }, outcome: "success", outputPaths: ["e.ts"] }]);
+	store.observeBatch([
+		{ sessionID: "s1", turnID: "t4a", tool: "bash", input: { command: "grep d.ts" }, outcome: "success", outputPaths: ["d.ts"] },
+		{ sessionID: "s1", turnID: "t4a", tool: "grep", input: { pattern: "x" }, outcome: "success", outputPaths: ["g.ts"] },
+	]);
+	expect(store.predict("s1")).toMatchObject([
+		{ tool: "read", input: { path: "d.ts" }, inputCoverage: true, horizon: 0, depth: 1 },
+		{ tool: "read", input: { path: "g.ts" }, inputCoverage: true, horizon: 0, depth: 1 },
+	]);
+	const [afterCand] = store.predictAfterBatch("s1", [
+		{ sessionID: "s1", turnID: "t5a", tool: "bash", input: { command: "grep e.ts" }, outcome: "success", outputPaths: ["e.ts"] },
+		{ sessionID: "s1", turnID: "t5a", tool: "grep", input: { pattern: "y" }, outcome: "success" },
+	]);
 	expect(afterCand).toMatchObject({ tool: "read", input: { path: "e.ts" }, horizon: 1, latestHorizon: 1, inputCoverage: true, depth: 1 });
 	// Already-read file is not re-emitted until a mutation invalidates readFiles.
 	store.observe({ sessionID: "s1", turnID: "t5b", tool: "bash", input: { command: "grep a.ts" }, outcome: "success", outputPaths: ["a.ts"] });
@@ -875,15 +884,6 @@ test("pattern_aware preheats observation file-input coverage and suppresses zero
 	store.observe({ sessionID: "s1", turnID: "t5c", tool: "edit", input: { path: "a.ts" }, outcome: "success" });
 	store.observe({ sessionID: "s1", turnID: "t5d", tool: "bash", input: { command: "grep a.ts" }, outcome: "success", outputPaths: ["a.ts"] });
 	expect(store.predict("s1")[0]).toMatchObject({ tool: "read", input: { path: "a.ts" } });
-	// Feedback: a rule with hits stays active; a rule with zero hits and a miss is suppressed.
-	store.settled(cand!.patternID, { prediction: { id: "p1", source: "pattern_aware", proposalID: "g", actionID: "a" }, observation: "observed", actorAction: { id: "x", sequence: 1, turnID: "t" }, match: { matched: false } }, true);
-	store.settled(cand!.patternID, { prediction: { id: "m1", source: "pattern_aware", proposalID: "g", actionID: "a" }, observation: "observed", actorAction: { id: "x", sequence: 2, turnID: "t" }, match: { matched: false } }, false);
-	expect(store.predict("s1")).toHaveLength(1);
-	store.observe({ sessionID: "s1", turnID: "t6a", tool: "find", input: {}, outcome: "success", outputPaths: ["f.ts"] });
-	const [findCand] = store.predict("s1");
-	expect(findCand).toMatchObject({ tool: "read", input: { path: "f.ts" } });
-	store.settled(findCand!.patternID, { prediction: { id: "m2", source: "pattern_aware", proposalID: "g", actionID: "a" }, observation: "observed", actorAction: { id: "x", sequence: 3, turnID: "t" }, match: { matched: false } }, false);
-	expect(store.predict("s1")).toEqual([]);
 	const fork = createActorForkPlanSource();
 	fork.startTurn("t-defer");
 	fork.bindActorRequest("t-defer");

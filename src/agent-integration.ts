@@ -60,7 +60,7 @@ import type {
 } from "./settlement.ts";
 import { LocalExecutionSession } from "./runtime-engine.ts";
 import type { ExecutionCall, ExecutionSession, SpeculativeRun } from "./execution-session.ts";
-import type { CallGenerator, GeneratorTurn, Prediction } from "./call-generators.ts";
+import type { CallGenerator, CompletedCall, GeneratorTurn, Prediction } from "./call-generators.ts";
 import { cause, diagnosticAction, predictionLearning, RuntimeSubscriptions, runSourceRequest } from "./settlement.ts";
 import { PendingTasks } from "./runtime-lifecycle.ts";
 import type { ActorForkPlanSource, SelfSpeculationSettingsInput } from "./self-speculation.ts";
@@ -715,6 +715,7 @@ function assembleAgentExecutionHost(
 		GeneratorTurn,
 		Map<string, { input: string; run: Promise<SpeculativeRun<ToolSettlement> | undefined> }>
 	>();
+	const completedPreviews = new WeakMap<GeneratorTurn, Map<string, CompletedCall>>();
 	const previewWrite = new WeakMap<GeneratorTurn, Promise<string | undefined>>();
 	const controllers = new WeakMap<GeneratorTurn, AbortController>();
 	let currentSettings: SpeculativeActionSettings = {
@@ -1107,7 +1108,6 @@ function assembleAgentExecutionHost(
 			ownerTurn.signal.addEventListener("abort", retire, { once: true });
 		else retire();
 		if (predictionLearning(settlement, served).matched === false) p.refuted?.abort();
-		p.prediction.onFeedback?.(settlement, served);
 		const info = { sessionID, turnID: p.turnID, tool: p.prediction.tool, action: p.key, settlement, served };
 		void subscriptions.publish("prediction_settled", info);
 		void subscriptions.publish("prediction_feedback", {
@@ -1536,7 +1536,7 @@ function assembleAgentExecutionHost(
 			const turn = turns.get(input.turnID);
 			if (!turn || currentSettings.reuseEnabled === false || signal?.aborted) return;
 			const isMutation = actionSemantics.definition(input.tool)?.effect === "workspace_mutation";
-			const submit = () => {
+			const submit = (signature?: string) => {
 				const priorWrite = previewWrite.get(turn);
 				const nextWrite = isMutation ? Promise.withResolvers<string | undefined>() : undefined;
 				if (nextWrite) previewWrite.set(turn, nextWrite.promise);
@@ -1564,9 +1564,14 @@ function assembleAgentExecutionHost(
 								if (
 									completion.status === "completed" &&
 									!closed &&
-									!(turn.continuationSignal ?? turn.signal).aborted
-								)
-									turn.peers("actor_preview", [{ ...issued, output: completion.output }]);
+									!(turn.continuationSignal ?? turn.signal).aborted &&
+									(!input.id || previews.get(turn)?.get(input.id)?.input === signature)
+								) {
+									let batch = completedPreviews.get(turn);
+									if (!batch) completedPreviews.set(turn, (batch = new Map()));
+									batch.set(input.id ?? issued.run.runID, { ...issued, output: completion.output });
+									turn.peers("actor_preview", [...batch.values()]);
+								}
 							},
 							() => undefined,
 						);
@@ -1580,8 +1585,11 @@ function assembleAgentExecutionHost(
 			const signature = stableValueHash([input.tool, input.args]);
 			const prior = issued.get(input.id);
 			if (prior?.input === signature) return prior.run;
-			if (prior) void prior.run.then((run) => (run ? releaseRun(run.runID) : undefined), () => undefined);
-			const run = submit();
+			if (prior) {
+				completedPreviews.get(turn)?.delete(input.id);
+				void prior.run.then((run) => (run ? releaseRun(run.runID) : undefined), () => undefined);
+			}
+			const run = submit(signature);
 			issued.set(input.id, { input: signature, run });
 			return run;
 		},

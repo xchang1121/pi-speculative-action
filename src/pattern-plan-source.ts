@@ -68,7 +68,6 @@ export function createPatternPlanSource({
 
 	const emit = async (
 		turn: GeneratorTurn,
-		store: PatternAwareStore,
 		candidates: readonly PatternAwareCandidate[],
 		group: string,
 	) => {
@@ -87,9 +86,6 @@ export function createPatternPlanSource({
 					group,
 					id: patternPredictionID(c.actionIdentity, group),
 					source: "pattern_aware",
-					onFeedback: (settlement, served) => {
-						for (const support of c.supportingPatternIDs) store.settled(support, settlement, served);
-					},
 				}),
 			),
 		);
@@ -109,7 +105,7 @@ export function createPatternPlanSource({
 						stage: "source",
 						code: store.patternCount ? "no_foreground_match" : "pattern_pool_empty",
 					});
-				await emit(turn, store, candidates, "pattern:" + turn.startInput.turnID);
+				await emit(turn, candidates, "pattern:" + turn.startInput.turnID);
 				return candidates.length;
 			});
 		},
@@ -154,7 +150,7 @@ export function createPatternPlanSource({
 				calls.map((p) => p.key.key),
 				turn.data.patternIdentities,
 			);
-			await emit(turn, store, next, "pattern:peer:" + calls.map((p) => p.run.runID).join(","));
+			await emit(turn, next, "pattern:peer:" + calls.map((p) => p.run.runID).join(","));
 		},
 	};
 
@@ -194,7 +190,7 @@ export function createPatternPlanSource({
 			undefined,
 			data.patternIdentities,
 		);
-		await emit(turn, store, next, "pattern:" + consumeInput.turnID + ":after");
+		await emit(turn, next, "pattern:" + consumeInput.turnID + ":after");
 	};
 
 	const commitTurn = async (startInput: AgentStartInput, terminal?: boolean) => {

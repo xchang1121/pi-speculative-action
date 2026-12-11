@@ -3129,12 +3129,17 @@ export class WorkspaceSandboxService {
 			if (rel && rel.split(path.sep).some((seg) => excludes.includes(seg))) continue;
 			const prior = cachedBaseline.captured.entries.get(rel);
 			if (!prior) {
-				const parentRel = rel ? path.dirname(rel) : "";
-				const normalizedParent = parentRel === "." ? "" : parentRel;
-				if (cachedBaseline.captured.entries.get(normalizedParent)?.entry.kind === "directory") {
-					dirtyDirSet.add(normalizedParent);
-				} else {
-					return undefined;
+				let ancestor = rel;
+				for (;;) {
+					const parentRel = ancestor ? path.dirname(ancestor) : "";
+					ancestor = parentRel === "." ? "" : parentRel;
+					const ancestorPrior = cachedBaseline.captured.entries.get(ancestor);
+					if (ancestorPrior) {
+						if (ancestorPrior.entry.kind === "directory") dirtyDirSet.add(ancestor);
+						else return undefined;
+						break;
+					}
+					if (!ancestor) return undefined;
 				}
 			} else if (prior.entry.kind === "symlink" || prior.entry.kind === "unsupported") {
 				return undefined;

@@ -4,7 +4,6 @@ import type { ExecutionSession, SpeculativeRun } from "./execution-session.ts";
 import type { ToolSettlement } from "./execution-world.ts";
 import type {
 	MaterializedSpeculativeCandidate,
-	PredictionSettlement,
 	RuntimeTurnContext,
 	SourceRequestKind,
 } from "./settlement.ts";
@@ -30,7 +29,6 @@ export interface Prediction
 	readonly mode?: string;
 	readonly feedback?: unknown;
 	onIssued?(): void;
-	onFeedback?(settlement: PredictionSettlement, served: boolean): void;
 }
 /** Private to the generators and their learning/telemetry; only concrete calls cross the session. */
 export interface GeneratorTurn extends RuntimeTurnContext<AgentStartInput, AgentStateData> {
