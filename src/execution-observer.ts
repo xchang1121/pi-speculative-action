@@ -148,7 +148,7 @@ const syscallNames: Readonly<Record<number, string>> = Object.fromEntries(
 234 tgkill utimes
 240 mq_open
 242 mq_timedsend mq_timedreceive
-246 kexec_load
+246 kexec_load waitid
 248 add_key request_key keyctl
 257 openat mkdirat mknodat fchownat futimesat newfstatat unlinkat renameat linkat
 266 symlinkat readlinkat fchmodat faccessat
@@ -1159,6 +1159,7 @@ const LINUX_O_CREAT = 0o100;
 const LINUX_O_CREAT_EXCL = 0o300;
 const LINUX_AT_REMOVEDIR = 0x200;
 const LINUX_F_GETPIPE_SZ = 1032;
+const LINUX_P_PID = 1n;
 const EPHEMERAL_ESCAPE_CALLS = new Set([
 	"rename", "renameat", "renameat2", "link", "linkat", "symlink", "symlinkat", "mknod", "mknodat", "mount", "umount2", "move_mount",
 ]);
@@ -1439,7 +1440,10 @@ export async function observeExecution(
 		if (record.exec || name === "forked" || name === "terminated") continue;
 		if (name === "image") {
 			if (record !== byPid.get(root.pid)?.[root.start] || !options.launchPath) {
-				for (const file of record.paths ?? []) add(file, "executable");
+				for (const file of record.paths ?? []) {
+					add(file, "executable");
+					openedPaths.add(file);
+				}
 			}
 			continue;
 		}
@@ -1556,6 +1560,12 @@ export async function observeExecution(
 		if (name === "wait4" && ok && result > 0) {
 			taints.add("pid_observation");
 			if (!selected.has(result)) taints.add("ipc");
+		}
+		if (name === "waitid" && ok) {
+			taints.add("pid_observation");
+			if (args[4] && args[4] !== 0n) taints.add("clock");
+			const target = args[0] === LINUX_P_PID ? Number(BigInt.asIntN(32, args[1]!)) : 0;
+			if (target <= 0 || !selected.has(target)) taints.add("ipc");
 		}
 		if (
 			name === "uname" &&
@@ -1710,7 +1720,7 @@ export async function observeExecution(
 								record.stat.atimeNs >= before.atimeNs)
 						: before.digest === record.stat.digest);
 				if (before && !sameMetadata) {
-					if (isSelfRelatimeAdvance(before, record.stat, openedPaths.has(path))) {
+					if (isSelfRelatimeAdvance(before, record.stat, openedPaths.has(path) || listed.has(path))) {
 						taints.add("clock");
 						const nonAtimeFields = (before.fields ?? FILESYSTEM_OBSERVATION_FIELDS).filter((f) => f !== "atimeNs");
 						metadata.set(key, {

@@ -1097,7 +1097,8 @@ function assembleAgentExecutionHost(
 			} else if (
 				local &&
 				!p.after &&
-				!(ownerTurn && terminalTurns.has(ownerTurn))
+				!(ownerTurn && terminalTurns.has(ownerTurn)) &&
+				!p.refuted?.signal.aborted
 			) {
 				unreleased.delete(id);
 				local.detach(id);
@@ -1835,6 +1836,9 @@ function assembleAgentExecutionHost(
 			}
 			finalizedOutputs.set(turn, finalizedActions);
 			const turnSeq = turnSequences.get(turn);
+			const hasUnboundedFinalized = finalizedActions.some(
+				(target) => actionSemantics.effect(target) === "unbounded",
+			);
 			for (const [id, p] of [...predictions]) {
 				if (
 					turnSeq !== undefined &&
@@ -1842,7 +1846,11 @@ function assembleAgentExecutionHost(
 					!finalizedActions.some((target) => actionKeyMatch(p.key, target))
 				) {
 					p.refuted?.abort();
-					if (p.state.kind === "running") void releaseRun(id);
+					if (
+						p.state.kind === "running" &&
+						!(hasUnboundedFinalized && actionSemantics.effect(p.key) === "unbounded")
+					)
+						void releaseRun(id);
 				}
 			}
 		},

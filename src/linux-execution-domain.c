@@ -689,6 +689,7 @@ static __always_inline unsigned call_layout(unsigned long nr) {
   case __NR_socketpair:
   case __NR_close_range:
   case __NR_wait4:
+  case __NR_waitid:
   case __NR_uname:
   case __NR_sysinfo:
   case __NR_getrusage:

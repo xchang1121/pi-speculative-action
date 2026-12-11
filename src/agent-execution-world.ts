@@ -465,6 +465,7 @@ export async function evaluateResourceQuery<Output>(
 				let missing: Promise<ResourceVersionToken> | undefined;
 				let captured: ResourceVersionToken | undefined;
 				// Keep the initiating view first: it owns the query's root resolution, even when another source answers first.
+				const acceptedProofs = new Map<ResourceVersionToken["manager"], ResourceVersionToken[]>();
 				const proofs = new Map<ResourceVersionToken, Map<string, ResourceObservation>>([[version, new Map()]]);
 				const sameScope = (a: ResourceVersionToken | undefined, b: ResourceVersionToken) =>
 					!!a &&
@@ -596,10 +597,30 @@ export async function evaluateResourceQuery<Output>(
 												else proofs.set(captured!, new Map(input.observations));
 												return { ...captured!, observations: new Map(input.observations), view: undefined };
 											}
+											const buckets = acceptedProofs.get(input.manager);
+											const holder = buckets?.find(
+												(existing) =>
+													sameScope(existing, input) &&
+													![...input.observations].some(([k, obs]) => {
+														const prev = existing.observations.get(k);
+														return prev && (prev.fingerprint !== obs.fingerprint || prev.stamp !== obs.stamp);
+													}),
+											);
+											if (holder && holder.observations instanceof Map) {
+												const query = proofs.get(holder);
+												const owned = holder.observations as Map<string, ResourceObservation>;
+												for (const [key, entry] of input.observations) {
+													if (!owned.has(key)) owned.set(key, entry);
+													query?.set(key, entry);
+												}
+												return { ...holder, observations: new Map(input.observations), view: undefined };
+											}
 											const proof = tempProofLeases.adopt(
 												session ? session.retain(input) : input.manager.retain(input),
 												releaseResourceVersion,
 											);
+											if (buckets) buckets.push(proof);
+											else acceptedProofs.set(input.manager, [proof]);
 											observe(proof, undefined);
 											return proof;
 										}),

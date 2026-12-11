@@ -362,12 +362,16 @@ test("keeps lookup errno, cwd and the forked child's exit proof in one journal",
 	forkChild(102, 41);
 	finish(begin(262, 0x1021, [3, 0, 0, 0], ["regular/missing"], { inode: 41, mode: 0x4000 }, 102), -20, 102);
 	finish(begin(316, 0x3142, [-100, 0, -100, 0, 0], ["src", "regular/dst"], 0, 102), -20, 102);
-	finish(begin(262, 0x1021, [-100, 0, 0, 0], ["absent"], 0, 102), -2, 102); exit();
+	finish(begin(262, 0x1021, [-100, 0, 0, 0], ["absent"], 0, 102), -2, 102);
+	finish(begin(247, 0x1, [1, 102, 0, 4, 0], []), 0); exit();
 	const pending = await observeExecution(tail, "/tools/walk", "/work");
 	expect(pending.incompleteReasons).toContain("process_exit_unproven:102");
 	exit(102);
 	const complete = await observeExecution(tail, "/tools/walk", "/work");
 	expect(complete.complete).toBe(true);
+	expect(complete.taints).toContain("pid_observation");
+	expect(complete.taints).not.toContain("unsupported_syscall");
+	expect(complete.taints).not.toContain("ipc");
 	expect(complete.paths).toEqual(expect.arrayContaining([
 		{ path: "/work/inside/subdirectory/regular/missing", role: "input", lookupFailure: "ENOTDIR" },
 		{ path: "/work/inside/regular/dst", role: "input", lookupFailure: "ENOTDIR" },
