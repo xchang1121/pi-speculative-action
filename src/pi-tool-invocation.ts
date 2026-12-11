@@ -18,7 +18,6 @@ import {
 import assert from "node:assert/strict";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { spawn } from "node:child_process";
-import { readdirSync, writeFileSync } from "node:fs";
 import fs from "node:fs/promises";
 import { createRequire } from "node:module";
 import os from "node:os";
@@ -36,7 +35,7 @@ import {
 	type ToolInvocation,
 	type ToolSettlement,
 } from "./execution-world.ts";
-import { captureStableFile } from "./filesystem-evidence.ts";
+import { captureStableFile, mapFilesystem } from "./filesystem-evidence.ts";
 import {
 	asRecord,
 	estimateStructuredBytes,
@@ -70,6 +69,7 @@ function qualifiedPi(): boolean {
 	const { strictHostVersionCheck, hostVersions } = speculativeConfig().runtime;
 	return !strictHostVersionCheck || hostVersions.includes(VERSION);
 }
+const GREP_BATCH_POLICY = Object.freeze({ minFiles: 16, initialFiles: 128, maxFiles: 512 });
 export const PI_CLOSED_SEARCH_TOOLS: readonly string[] = ["find", "grep"];
 // Pi's read resolver/sniffer are private APIs. Other versions retain observation, not assumed authority.
 export const PI_OPERATION_TOOLS: Readonly<Record<"resources" | "workspace" | "process", readonly string[]>> =
@@ -688,13 +688,14 @@ async function prepareGrepEngine() {
 			...(glob ? ["--glob", glob] : []),
 			...(directory ? ["--glob", "!.git/"] : []),
 		];
-		const withinRawEntryBudget = (dirRoot: string, limit: number): boolean => {
+		const withinRawEntryBudget = async (dirRoot: string, limit: number, signal: AbortSignal): Promise<boolean> => {
 			const stack = [dirRoot];
 			let entries = 1;
 			try {
 				while (stack.length) {
+					signal.throwIfAborted();
 					const dir = stack.pop()!;
-					for (const entry of readdirSync(dir, { withFileTypes: true })) {
+					for (const entry of await fs.readdir(dir, { withFileTypes: true })) {
 						if (++entries > limit) return false;
 						if (entry.name !== ".git" && entry.isDirectory()) stack.push(path.join(dir, entry.name));
 					}
@@ -710,7 +711,7 @@ async function prepareGrepEngine() {
 			if (!await fs.stat(target).then((stat) => stat.isDirectory(), () => false)) return;
 			const limit = speculativeConfig().search.maxEntries;
 			if (!limit) throw resourceBudgetError("search entry budget");
-			if (withinRawEntryBudget(target, limit)) return;
+			if (await withinRawEntryBudget(target, limit, signal)) return;
 			// Count both files and their unique unseen parent directories to match walkSearchInputs' entryLimit.
 			let entries = 1;
 			const seenDirs = new Set<string>([target]);
@@ -909,19 +910,18 @@ async function runCapturedGrep(
 						charge(item.source, size);
 						return size;
 					});
-					const contents = await Promise.allSettled(
-						inputs.map(async (item, index) => {
+					await mapFilesystem(
+						inputs.map((item, index) => ({ item, index })),
+						async ({ item, index }) => {
 							scope.signal.throwIfAborted();
 							const content = item.source
 								? await item.run(() => item.inputs.readFile(item.source, sizes[index]! + 1))
 								: Buffer.alloc(0);
 							if (item.source) assert.equal(content.length, sizes[index]!, "search input size changed");
-							const stagedPath = path.join(root, String(index));
-							if (process.platform === "linux" && content.length <= 65536) writeFileSync(stagedPath, content);
-							else await fs.writeFile(stagedPath, content);
-						}),
+							await fs.writeFile(path.join(root, String(index)), content);
+						},
+						scope.signal,
 					);
-					for (const settled of contents) if (settled.status === "rejected") throw settled.reason;
 					const args = ["--", query.pattern, root];
 					if (query.ignoreCase) args.unshift("--ignore-case");
 					if (query.literal) args.unshift("--fixed-strings");
@@ -969,10 +969,12 @@ async function runCapturedGrep(
 	const matches: GrepMatch[][] = [];
 	let found = 0;
 	const names = files.length ? files : [""]; // Still run rg to validate the expression on an empty search.
-	const batchFloor = Math.min(16, limit);
+	const batchFloor = Math.min(GREP_BATCH_POLICY.minFiles, limit);
+	let batchCeiling: number = GREP_BATCH_POLICY.initialFiles;
 	while (matches.length < names.length && found < limit) {
 		active.throwIfAborted();
-		const size = Math.min(128, Math.max(batchFloor, limit - found));
+		const size = Math.min(batchCeiling, Math.max(batchFloor, limit - found));
+		batchCeiling = Math.min(GREP_BATCH_POLICY.maxFiles, batchCeiling * 2);
 		const slice = names.slice(matches.length, matches.length + size);
 		pendingLookups += slice.length;
 		const jobs = slice.map(matchesFor);

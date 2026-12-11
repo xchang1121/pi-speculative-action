@@ -58,8 +58,6 @@ interface PendingFork {
 	reasoning: string;
 	outputChunks: number;
 	lastProbedChunks: number;
-	lastProbedContentLength: number;
-	lastProbedReasoningLength: number;
 	phase: "unbound" | "ready" | "probing" | "settled";
 	attempts: number;
 	stopped: boolean;
@@ -155,8 +153,6 @@ export class ActorForkPlanSource {
 			reasoning: "",
 			outputChunks: 0,
 			lastProbedChunks: 0,
-			lastProbedContentLength: 0,
-			lastProbedReasoningLength: 0,
 			phase: "unbound",
 			attempts: 0,
 			stopped: false,
@@ -196,16 +192,9 @@ export class ActorForkPlanSource {
 	private claimProbe(pending: PendingFork): ActorProbeSnapshot | undefined {
 		if (pending.phase !== "ready" || pending.stopped || pending.outputChunks <= pending.lastProbedChunks)
 			return undefined;
-		if (
-			pending.content.length <= pending.lastProbedContentLength &&
-			!pending.reasoning.includes("\n", pending.lastProbedReasoningLength)
-		)
-			return undefined;
 		pending.phase = "probing";
 		pending.probeController = new AbortController();
 		pending.lastProbedChunks = pending.outputChunks;
-		pending.lastProbedContentLength = pending.content.length;
-		pending.lastProbedReasoningLength = pending.reasoning.length;
 		pending.attempts++;
 		return {
 			attempt: pending.attempts,

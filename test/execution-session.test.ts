@@ -879,13 +879,12 @@ test("pattern_aware learns observation resource coverage across varying slice ar
 	const fork = createActorForkPlanSource();
 	fork.startTurn("t-defer");
 	fork.bindActorRequest("t-defer");
-	// Single-slot backpressure probes after a completed reasoning line and coalesces deltas while a probe is in flight.
-	expect(fork.observeActorDelta("t-defer", { type: "thinking_delta", contentIndex: 0, delta: "Check foo.py", partial: {} as never })).toBeUndefined();
-	const first = fork.observeActorDelta("t-defer", { type: "thinking_delta", contentIndex: 0, delta: "\n", partial: {} as never });
-	expect(first).toMatchObject({ attempt: 1, outputChunks: 2, reasoning: "Check foo.py\n" });
-	expect(fork.observeActorDelta("t-defer", { type: "thinking_delta", contentIndex: 0, delta: "next step\n", partial: {} as never })).toBeUndefined();
+	// Single-slot backpressure probes immediately on delta arrival and coalesces deltas while a probe is in flight.
+	const first = fork.observeActorDelta("t-defer", { type: "thinking_delta", contentIndex: 0, delta: "Check foo.py", partial: {} as never });
+	expect(first).toMatchObject({ attempt: 1, outputChunks: 1, reasoning: "Check foo.py" });
+	expect(fork.observeActorDelta("t-defer", { type: "thinking_delta", contentIndex: 0, delta: " next step", partial: {} as never })).toBeUndefined();
 	expect(fork.finishProbe("t-defer")).toBe(false);
-	expect(fork.claimPendingProbe("t-defer")).toMatchObject({ attempt: 2, outputChunks: 3, reasoning: "Check foo.py\nnext step\n" });
+	expect(fork.claimPendingProbe("t-defer")).toMatchObject({ attempt: 2, outputChunks: 2, reasoning: "Check foo.py next step" });
 	expect(fork.finishProbe("t-defer")).toBe(false);
 	expect(fork.claimPendingProbe("t-defer")).toBeUndefined();
 });
