@@ -484,29 +484,48 @@ const EVENT_LOOP_ABORT_CHECK_MASK = 63;
 const EVENT_LOOP_YIELD_CHECK_MASK = 31;
 const EVENT_LOOP_SLICE_MS = 4;
 const yieldEventLoop = () => new Promise<void>((resolve) => setImmediate(resolve));
-const foregroundContext = new AsyncLocalStorage<true>();
+const foregroundContext = new AsyncLocalStorage<{ active: boolean }>();
 let foregroundActive = 0;
 let foregroundDrained: PromiseWithResolvers<void> | undefined;
 
-/** Prioritize foreground Actor validation/commit over background speculative slicing loops. */
-export async function withForegroundPriority<T>(fn: () => Promise<T>): Promise<T> {
-	if (foregroundContext.getStore()) return fn();
-	foregroundActive++;
-	foregroundDrained ??= Promise.withResolvers<void>();
-	try {
-		return await foregroundContext.run(true, fn);
-	} finally {
-		if (--foregroundActive === 0) {
+export function isForegroundPriority(): boolean {
+	return foregroundContext.getStore()?.active === true;
+}
+
+/** Run `fn` with a lexical foreground-priority handle so callers can bracket short prepare/commit phases without self-blocking. */
+export async function withForegroundScope<T>(fn: (setForeground: (active: boolean) => void) => Promise<T>): Promise<T> {
+	if (foregroundContext.getStore()?.active) return fn(() => {});
+	const token = { active: false };
+	const setForeground = (active: boolean) => {
+		if (token.active === active) return;
+		token.active = active;
+		if (active) {
+			foregroundActive++;
+			foregroundDrained ??= Promise.withResolvers<void>();
+		} else if (--foregroundActive === 0) {
 			const done = foregroundDrained;
 			foregroundDrained = undefined;
 			done?.resolve();
 		}
+	};
+	try {
+		return await foregroundContext.run(token, () => fn(setForeground));
+	} finally {
+		setForeground(false);
 	}
 }
 
-function waitForForegroundDrain(signal?: AbortSignal): Promise<void> {
+/** Prioritize foreground Actor validation/commit over background speculative slicing loops. */
+export function withForegroundPriority<T>(fn: () => Promise<T>): Promise<T> {
+	return withForegroundScope((setForeground) => {
+		setForeground(true);
+		return fn();
+	});
+}
+
+export function waitForForegroundDrain(signal?: AbortSignal): Promise<void> {
 	const drained = foregroundDrained?.promise;
-	if (!drained) return yieldEventLoop();
+	if (!drained) return Promise.resolve();
 	if (!signal) return drained;
 	if (signal.aborted) return Promise.reject(signal.reason);
 	return new Promise<void>((resolve, reject) => {
@@ -523,12 +542,11 @@ function waitForForegroundDrain(signal?: AbortSignal): Promise<void> {
 export function createEventLoopSlice(signal?: AbortSignal): () => Promise<void> | undefined {
 	let sliceStart = performance.now();
 	let step = 0;
-	const isForeground = foregroundContext.getStore() === true;
 	return () => {
 		const idx = step++;
 		if ((idx & EVENT_LOOP_ABORT_CHECK_MASK) === 0) signal?.throwIfAborted();
 		if (idx === 0 || (idx & EVENT_LOOP_YIELD_CHECK_MASK) !== 0) return undefined;
-		if (!isForeground && foregroundActive > 0) {
+		if (!isForegroundPriority() && foregroundActive > 0) {
 			return waitForForegroundDrain(signal).then(() => {
 				sliceStart = performance.now();
 			});

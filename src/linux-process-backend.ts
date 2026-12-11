@@ -109,6 +109,7 @@ import type { Sha256Digest } from "./primitives.ts";
 import {
 	BoundedRecencyMap,
 	containsAnyFilesystemPath,
+	createEventLoopSlice,
 	estimateStructuredBytes,
 	releaseOnce,
 	ignoreMissing,
@@ -123,6 +124,7 @@ import {
 	slash,
 	speculativeTempDir,
 	stableEqual,
+	waitForForegroundDrain,
 } from "./primitives.ts";
 import type {
 	ProcessExecutionContext,
@@ -823,6 +825,9 @@ export class LinuxProcessReuseBackend {
 		if (pending?.size) await waitForCompletion(Promise.allSettled([...pending]), signal);
 	}
 	/** The issued operation owns its launch context independently of the enclosing tool's implementation. */
+	bindingAvailable(binding: ProcessExecutionBinding): boolean {
+		return binding.available && !this.unadoptableWeakKeys.has(binding.key);
+	}
 	bindingWorkspace(binding: ProcessExecutionBinding): string {
 		return this.boundInvocation(binding, binding.scope).sourceRoot;
 	}
@@ -1292,6 +1297,7 @@ export class LinuxProcessReuseBackend {
 			}
 			const activeTrace = trace;
 			const finishObservation = async () => {
+			await waitForForegroundDrain(publishSignal);
 			const platformFingerprint = prototype?.platformFingerprint ?? (await this.resolvePlatformFingerprint());
 			const snapshotTrace = (recordedChildren.length || canAdopt) && !publishSignal.aborted ? await activeTrace.read() : undefined;
 			if (snapshotTrace) finalTraceSource = { ...activeTrace, read: () => Promise.resolve(snapshotTrace) };
@@ -1333,7 +1339,7 @@ export class LinuxProcessReuseBackend {
 				}
 				const wholeEphemeral =
 					canAdopt && output!.captureComplete !== false && writesByPid.size > 0 && snapshotTrace
-						? await verifyEphemeralPaths(findEphemeralSubtreeWrites(snapshotTrace, stableDevices), view)
+						? await verifyEphemeralPaths(await findEphemeralSubtreeWrites(snapshotTrace, stableDevices, undefined, publishSignal), view)
 						: undefined;
 				const captureWholeOutput =
 					canAdopt && output!.captureComplete !== false && (writesByPid.size === 0 || Boolean(wholeEphemeral));
@@ -1428,7 +1434,7 @@ export class LinuxProcessReuseBackend {
 								let childEphemeral: Set<string> | undefined;
 								if (hasWrites) {
 									childEphemeral = await verifyEphemeralPaths(
-										findEphemeralSubtreeWrites(snapshotTrace, stableDevices, { pid: entry.pid, start }),
+										await findEphemeralSubtreeWrites(snapshotTrace, stableDevices, { pid: entry.pid, start }, publishSignal),
 										view,
 									);
 									if (!childEphemeral) {
@@ -2766,8 +2772,8 @@ export class LinuxProcessReuseBackend {
 						let checkedWriteIndex = 0;
 						const checkedReads = new Set<string>();
 						const checkedListings = new Set<string>();
-						const seenReadAfterStat = new Set<string>();
-						const checkedReadAfterStat = new Set<string>();
+						const skippedLiveStats = new Set<string>();
+						const driftedLiveStats = new Set<string>();
 						const selfAncestors = domain?.ancestors ?? [];
 						const probeSelfUnadoptable = async (): Promise<string | undefined> => {
 							if (probeStopped || session.signal.aborted || work.signal.aborted) return undefined;
@@ -2872,14 +2878,19 @@ export class LinuxProcessReuseBackend {
 										/* Vanished private object or unreadable path is verified at seal time. */
 									}
 								}
-								for (const [statKey, observed] of snap.readAfterStat ?? []) {
-									if (checkedReadAfterStat.has(statKey)) continue;
-									if (!seenReadAfterStat.has(statKey)) {
-										seenReadAfterStat.add(statKey);
+								const liveStatsSlice = createEventLoopSlice(work.signal);
+								for (const [statKey, observed] of snap.liveObservedStats ?? []) {
+									const yieldPromise = liveStatsSlice();
+									if (yieldPromise) await yieldPromise;
+									if (skippedLiveStats.has(statKey)) continue;
+									if (
+										observed.stat.atimeNs === undefined ||
+										(observed.stat.fields && !observed.stat.fields.includes("atimeNs")) ||
+										observed.target.includes("..")
+									) {
+										skippedLiveStats.add(statKey);
 										continue;
 									}
-									checkedReadAfterStat.add(statKey);
-									if (observed.target.includes("..")) continue;
 									const target = path.posix.resolve(observed.target);
 									if (
 										snap.writtenPaths?.has(observed.target) ||
@@ -2889,18 +2900,29 @@ export class LinuxProcessReuseBackend {
 										pathContains(session.workspace.sandboxRoot, target) ||
 										pathContains(session.processRoot, target) ||
 										(session.gitDirectory && pathContains(session.gitDirectory, target))
-									)
+									) {
+										skippedLiveStats.add(statKey);
+										driftedLiveStats.delete(statKey);
 										continue;
+									}
 									try {
 										lstatSync(path.join(privateUpper(session), target), { bigint: true });
+										skippedLiveStats.add(statKey);
+										driftedLiveStats.delete(statKey);
 										continue;
 									} catch {
 										/* Not shadowed in privateUpper; compare against host inode directly. */
 									}
 									try {
 										const hostStat = (observed.follow ? statSync : lstatSync)(target, { bigint: true });
-										if (filesystemObservationDigest(hostStat, observed.stat.fields) !== observed.stat.digest)
-											return `metadata_changed:${target}`;
+										// Monotonic host atimeNs advance is irreversible; transient fields like /proc st_nlink revert on exit.
+										if (hostStat.atimeNs > observed.stat.atimeNs) {
+											// Confirm across two consecutive polls so an immediate self-relatime second stat is not aborted.
+											if (driftedLiveStats.has(statKey)) return `metadata_changed:${target}`;
+											driftedLiveStats.add(statKey);
+										} else {
+											driftedLiveStats.delete(statKey);
+										}
 									} catch {
 										/* Vanished private object or unreadable path is verified at seal time. */
 									}
@@ -3132,7 +3154,7 @@ export class LinuxProcessReuseBackend {
 						}
 						if (!domain && outputEndpoints) {
 							session.outputs.nested.delete(outputEndpoints);
-							completedObservation = verifyProcessOutput(await observe(), outcome.output);
+							completedObservation = verifyProcessOutput(await observe(), outcome.output, outcome.captureComplete !== false);
 							if (completedObservation.complete && completedObservation.output)
 								outcome = { ...outcome, output: completedObservation.output };
 						}
@@ -3912,6 +3934,7 @@ export class LinuxProcessReuseBackend {
 			const recordLearnedBinding = (prototype: ExecPrototype, durationMs: number) => {
 				if (!learning || observation!.closed || !snapshot.outputRoute) return;
 				const weakKey = processWeakKey(prototype);
+				if (this.unadoptableWeakKeys.has(weakKey)) return;
 				const bytesPrototype = byteStreamPrototype(prototype);
 				const aliasKey = bytesPrototype ? processWeakKey(bytesPrototype) : undefined;
 				const { argv, context: _context, ...invocation } = snapshot;
@@ -5424,6 +5447,7 @@ function speculativeProducerProof(ready: ReadyBackend, deniedPaths: readonly str
 function verifyProcessOutput(
 	observation: ExecutionObservation,
 	delivered: readonly BufferedOutput[],
+	captureComplete = true,
 ): ExecutionObservation {
 	const digests = (events: readonly BufferedOutput[]) => {
 		const hashes = [createHash("sha256"), createHash("sha256")];
@@ -5431,6 +5455,33 @@ function verifyProcessOutput(
 		return hashes.map((hash) => hash.digest("hex"));
 	};
 	if (observation.output && stableEqual(digests(observation.output), digests(delivered))) return observation;
+	// A complete, non-concurrent capture on at most one stream has no cross-stream interleaving ambiguity.
+	const activeStreams = new Set<1 | 2>();
+	let deliveredBytes = 0;
+	for (const event of delivered) {
+		if (event.data.length > 0) {
+			activeStreams.add(event.fd);
+			deliveredBytes += event.data.length;
+		}
+	}
+	const limits = speculativeConfig().processReuse;
+	if (
+		captureComplete &&
+		activeStreams.size <= 1 &&
+		delivered.length <= limits.maxOutputEvents &&
+		deliveredBytes <= limits.maxCapturedOutputBytes &&
+		!observation.incompleteReasons.includes("concurrent_output_order_unproven")
+	) {
+		const remainingIncomplete = observation.incompleteReasons.filter((reason) => reason !== "output_bytes_unproven");
+		const complete = remainingIncomplete.length === 0;
+		return {
+			...observation,
+			complete,
+			output: delivered,
+			incompleteReasons: remainingIncomplete,
+			taints: complete ? observation.taints.filter((taint) => taint !== "trace_incomplete") : observation.taints,
+		};
+	}
 	return {
 		...observation,
 		complete: false,

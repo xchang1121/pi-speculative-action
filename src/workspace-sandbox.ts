@@ -116,18 +116,21 @@ import {
 	execHostFile,
 	filesystemPathKey,
 	hasErrorCode,
+	isForegroundPriority,
 	isMissing,
 	isSafeCount,
 	relativeFilesystemPath,
 	sha256Digest,
 	slash,
 	speculativeTempDir,
+	waitForForegroundDrain,
 } from "./primitives.ts";
 import { nativeFilesystem } from "./process-startup.mjs";
 import type { DynamicDependency } from "./provenance-certificate.ts";
 import type { ResourceChangeSet, ResourceInput } from "./resource-version.ts";
 import {
 	computeStepInView,
+	isPriorityIO,
 	ResourceInputSession,
 	ResourceVersionManager,
 	type ResourceVersionToken,
@@ -3018,7 +3021,8 @@ export class WorkspaceSandboxService {
 		| undefined
 	> {
 		const pool = this.stagedOverlays.get(watchKey);
-		if (!pool?.length) return undefined;
+		// Reserve one pre-finalized staged overlay for priority (authoritative/preview) callers so background bursts never starve them.
+		if (!pool?.length || (pool.length <= 1 && !isPriorityIO())) return undefined;
 		while (pool.length) {
 			const staged = pool.shift()!;
 			if (!pool.length) this.stagedOverlays.delete(watchKey);
@@ -6183,6 +6187,7 @@ async function createWorkspaceTransactionDriver(
 }
 /** Remove a tree this process owns, whatever modes a command left in it: a directory without owner write or search keeps its entries. */
 const removeOwnedTree = async (target: string): Promise<void> => {
+	if (!isForegroundPriority()) await waitForForegroundDrain();
 	if (process.platform !== "win32") {
 		try {
 			await execHostFile("/bin/rm", ["-rf", "--", target], { windowsHide: true });

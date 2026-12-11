@@ -748,12 +748,12 @@ export interface TraceTail extends AsyncDisposable {
 	readonly unsafe: boolean;
 	readonly blockingTaints?: ReadonlySet<ProvenanceTaint>;
 	readonly metadataChangedPaths?: ReadonlySet<string>;
-	readonly readAfterStat?: ReadonlyMap<
+	readonly liveObservedStats?: ReadonlyMap<
 		string,
 		{
 			readonly target: string;
 			readonly follow: boolean;
-			readonly stat: Pick<StatObservation, "digest" | "fields">;
+			readonly stat: Pick<StatObservation, "digest" | "fields" | "atimeNs">;
 		}
 	>;
 	readonly readPaths?: ReadonlySet<string>;
@@ -830,17 +830,17 @@ export function traceTail(
 	const readPaths = new Set<string>();
 	const listedPaths = new Set<string>();
 	const liveStats = new Map<string, StatObservation>();
-	const liveStatsByPath = new Map<string, Map<string, { target: string; follow: boolean; stat: StatObservation }>>();
+	const liveStatsByPath = new Map<string, Set<string>>();
 	const selfRelatimeKeys = new Set<string>();
-	const readAfterStat = new Map<string, { target: string; follow: boolean; stat: StatObservation }>();
+	const liveObservedStats = new Map<string, { target: string; follow: boolean; stat: StatObservation }>();
 	const metadataChangedPaths = new Set<string>();
 	const clearPathStats = (target: string) => {
-		const entries = liveStatsByPath.get(target);
-		if (!entries) return;
-		for (const key of entries.keys()) {
+		const keys = liveStatsByPath.get(target);
+		if (!keys) return;
+		for (const key of keys) {
 			liveStats.delete(key);
 			selfRelatimeKeys.delete(key);
-			readAfterStat.delete(key);
+			liveObservedStats.delete(key);
 		}
 		liveStatsByPath.delete(target);
 	};
@@ -961,12 +961,6 @@ export function traceTail(
 				if (writtenPaths.has(target)) continue;
 				if (isListing) listedPaths.add(target);
 				else readPaths.add(target);
-				const entries = liveStatsByPath.get(target);
-				if (entries) {
-					for (const [statKey, entry] of entries) {
-						if (!selfRelatimeKeys.has(statKey) && !readAfterStat.has(statKey)) readAfterStat.set(statKey, entry);
-					}
-				}
 			}
 		}
 		unsafe ||=
@@ -1004,15 +998,16 @@ export function traceTail(
 						isSelfRelatimeAdvance(prev, record.stat, readPaths.has(target) || listedPaths.has(target));
 					if (selfRelatime) {
 						selfRelatimeKeys.add(statKey);
-						readAfterStat.delete(statKey);
+						liveObservedStats.delete(statKey);
 					} else if (prev !== undefined && prev.digest !== record.stat.digest && !selfRelatimeKeys.has(statKey)) {
 						metadataChangedPaths.add(target);
 					}
 					liveStats.set(statKey, record.stat);
 					if (!selfRelatimeKeys.has(statKey)) {
-						let byPath = liveStatsByPath.get(target);
-						if (!byPath) liveStatsByPath.set(target, (byPath = new Map()));
-						byPath.set(statKey, { target, follow, stat: record.stat });
+						let keys = liveStatsByPath.get(target);
+						if (!keys) liveStatsByPath.set(target, (keys = new Set()));
+						keys.add(statKey);
+						liveObservedStats.set(statKey, { target, follow, stat: record.stat });
 					}
 				}
 			}
@@ -1084,7 +1079,7 @@ export function traceTail(
 		seen,
 		blockingTaints,
 		metadataChangedPaths,
-		readAfterStat,
+		liveObservedStats,
 		readPaths,
 		listedPaths,
 		writtenPaths,
@@ -1170,20 +1165,27 @@ function isIgnoredDeviceTarget(target: string, stableDevices: readonly string[])
  * exclusively created, never escaped via rename/link, never touched outside the subtree, and
  * removed before exit. Caller must still confirm returned top-level paths are ENOENT on disk.
  */
-export function findEphemeralSubtreeWrites(
+export async function findEphemeralSubtreeWrites(
 	snap: TraceTail,
 	stableDevices: readonly string[],
 	execution?: { readonly pid: number; readonly start: number },
-): Set<string> | undefined {
+	signal?: AbortSignal,
+): Promise<Set<string> | undefined> {
 	const byPid = snap.index?.byPid;
 	if (!byPid) return undefined;
+	const slice = createEventLoopSlice(signal);
 	const selected = new Map<number, number>();
 	const ordered: BinaryRecord[] = [];
 	if (execution) {
 		if (!byPid.has(execution.pid)) return undefined;
 		selected.set(execution.pid, execution.start);
 		for (const [pid, start] of selected) {
-			for (const record of byPid.get(pid)?.slice(start) ?? []) {
+			const lines = byPid.get(pid);
+			if (!lines) continue;
+			for (let i = start; i < lines.length; i++) {
+				const yieldPromise = slice();
+				if (yieldPromise) await yieldPromise;
+				const record = lines[i]!;
 				if (record.child && !selected.has(record.child)) selected.set(record.child, 0);
 				if (!record.broker) ordered.push(record);
 			}
@@ -1191,12 +1193,18 @@ export function findEphemeralSubtreeWrites(
 	} else {
 		for (const [pid, lines] of byPid) {
 			selected.set(pid, 0);
-			for (const record of lines) if (!record.broker) ordered.push(record);
+			for (const record of lines) {
+				const yieldPromise = slice();
+				if (yieldPromise) await yieldPromise;
+				if (!record.broker) ordered.push(record);
+			}
 		}
 	}
 	ordered.sort((a, b) => a.order - b.order);
 	const writtenPaths = new Set<string>();
 	for (const record of ordered) {
+		const yieldPromise = slice();
+		if (yieldPromise) await yieldPromise;
 		const ok = record.result !== undefined && record.result >= 0;
 		if (!ok || !writesFile(record)) continue;
 		if (!record.paths?.length) {
@@ -1213,6 +1221,8 @@ export function findEphemeralSubtreeWrites(
 			const cutoff = selected.get(pid);
 			const end = cutoff === undefined ? lines.length : cutoff;
 			for (let i = 0; i < end; i++) {
+				const yieldPromise = slice();
+				if (yieldPromise) await yieldPromise;
 				for (const target of lines[i]!.paths ?? []) {
 					if (writtenPaths.has(target)) return undefined;
 				}
@@ -1222,6 +1232,8 @@ export function findEphemeralSubtreeWrites(
 	const states = new Map<string, "absent" | "file" | "dir">();
 	const completed = new Set<string>();
 	for (const record of ordered) {
+		const yieldPromise = slice();
+		if (yieldPromise) await yieldPromise;
 		if (record.incomplete || record.unsupported || record.pending) {
 			if (!record.paths?.length || record.paths.some((p) => writtenPaths.has(p))) return undefined;
 			continue;
@@ -1327,6 +1339,7 @@ export async function observeExecution(
 			tracedProcesses: 0,
 			incompleteReasons: [root ? "execution_trace_missing" : "target_exec_not_found"],
 		};
+	const slice = createEventLoopSlice();
 	const selected = new Map([[root.pid, root.start]]);
 	const incomplete = new Set<string>(options.previewBytes === undefined ? [] : ["preview_only"]);
 	const ordered: BinaryRecord[] = [];
@@ -1334,7 +1347,11 @@ export async function observeExecution(
 		const lines = byPid.get(pid);
 		if (!replaced.has(pid) && !lines?.some((line) => line.name === "terminated"))
 			incomplete.add("process_exit_unproven:" + pid);
-		for (const record of lines?.slice(start) ?? []) {
+		if (!lines) continue;
+		for (let i = start; i < lines.length; i++) {
+			const yieldPromise = slice();
+			if (yieldPromise) await yieldPromise;
+			const record = lines[i]!;
 			if (record.child && !selected.has(record.child)) selected.set(record.child, 0);
 			ordered.push(record);
 		}
@@ -1387,7 +1404,6 @@ export async function observeExecution(
 	const controls = new Set([options.controlledSocket, options.dispatcherSocket].filter(Boolean));
 	let controlledSocketUsed = false;
 	const streamFlags = new Map(options.outputEndpoints?.map((name, i) => [name, options.outputFlags?.[i]]));
-	const slice = createEventLoopSlice();
 	for (const record of ordered) {
 		const yieldPromise = slice();
 		if (yieldPromise) await yieldPromise;

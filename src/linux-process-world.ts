@@ -223,7 +223,8 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 			}),
 			executionMs: binding.executionMs,
 			get available() {
-				return reference.deref()?.available ?? false;
+				const current = reference.deref();
+				return current ? backend.bindingAvailable(current) : false;
 			},
 			stale: () => {
 				const current = reference.deref();
@@ -241,7 +242,7 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 		if (!operation) return undefined;
 		const issued = operations.get(operation.binding);
 		const binding = issued?.binding.deref();
-		if (!binding?.available || operation.permission.key !== issued?.permissionKey)
+		if (!binding || !backend.bindingAvailable(binding) || operation.permission.key !== issued?.permissionKey)
 			throw new Error("internal process binding is unavailable");
 		return binding;
 	};

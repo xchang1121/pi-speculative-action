@@ -17,8 +17,10 @@ import {
 	BoundedRecencyMap,
 	errorMessage,
 	execHostText,
+	isForegroundPriority,
 	resolveHostExecutable,
 	speculativeTempDir,
+	waitForForegroundDrain,
 } from "./primitives.ts";
 import { waitForCompletion } from "./runtime-lifecycle.ts";
 const OVERLAY_OPTIONS_EPOCH = "fuse-overlayfs-hardlinks-cow";
@@ -372,6 +374,7 @@ async function startLinuxOverlayfs(
 				}
 			};
 			try {
+				if (!isForegroundPriority()) await waitForForegroundDrain();
 				const normal = await unmount("normal unmount failed and required process termination", true);
 				if (normal) {
 					// After fusermount unmounts, signal foreground fuse-overlayfs so clone_fd threads wake from fuse_dev_do_read immediately.

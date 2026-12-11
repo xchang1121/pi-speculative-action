@@ -31,6 +31,7 @@ import {
 	nonNegativeFinite as finiteValue,
 	positiveCount,
 	withForegroundPriority,
+	withForegroundScope,
 } from "./primitives.ts";
 import { RuntimeLifecycleLane, waitForCompletion } from "./runtime-lifecycle.ts";
 import {
@@ -805,7 +806,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		try {
 			work.start(started);
 			this.hooks.event?.(call, id, route, "running", 0);
-			const runFork = () =>
+			const runFork = (setForeground?: (active: boolean) => void) =>
 				this.hooks.fork(
 					call,
 					key!,
@@ -820,10 +821,12 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 						onPreparationStart: () => {
 							entry.preparing = true;
 							entry.executionReadyAt = undefined;
+							setForeground?.(true);
 						},
 						onExecutionReady: () => {
 							entry.preparing = false;
 							entry.executionReadyAt ??= performance.now();
+							setForeground?.(false);
 						},
 						onUnadoptable: (reason) => {
 							if (entry.work.controller.signal.aborted) return;
@@ -846,7 +849,10 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					parent,
 				);
 			const evaluation = await TimelineInterval.measure(
-				() => (entry.authoritative ? withPriorityIO(runFork) : runFork()),
+				() =>
+					entry.authoritative
+						? withPriorityIO(() => withForegroundScope((setForeground) => runFork(setForeground)))
+						: runFork(),
 				(b) => b.computationDependencies ?? [],
 				{ id, source: "speculation" },
 			);
