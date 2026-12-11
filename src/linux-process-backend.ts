@@ -109,6 +109,7 @@ import type { Sha256Digest } from "./primitives.ts";
 import {
 	BoundedRecencyMap,
 	containsAnyFilesystemPath,
+	estimateStructuredBytes,
 	releaseOnce,
 	ignoreMissing,
 	digestObject,
@@ -306,6 +307,8 @@ export interface LinuxProcessSession {
 	readonly metrics: () => LinuxProcessReuseMetrics;
 	/** True once the session already recorded an irrecoverable whole-branch provenance failure. */
 	readonly unadoptable?: () => boolean;
+	/** Approximate in-memory size of retained top-level admission evidence for cache-budget accounting. */
+	readonly evidenceBytes?: () => number;
 	/** Seal the session's owned workspace interval before validation. */
 	readonly seal: (
 		changes: readonly SandboxWorkspaceChange[],
@@ -1924,8 +1927,25 @@ export class LinuxProcessReuseBackend {
 									}
 									return changes;
 								} finally {
-									if (session.inputs && !input.signal?.aborted)
-										await this.publishFileInputs(session.inputs, session);
+									try {
+										if (session.inputs && !input.signal?.aborted)
+											await this.publishFileInputs(session.inputs, session);
+									} finally {
+										// Release execution-time trace journals, workspace snapshots, and walk caches once sealing finishes;
+										// post-seal validation only reads topLevelEvidence, incompleteReasons, sourceMounts, and hostReads.
+										session.metadata.clear();
+										session.sealing.capture = undefined;
+										session.sealing.transaction = undefined;
+										session.hostWalk = undefined;
+										session.inputProofs = undefined;
+										session.inputs = undefined;
+										session.liveAdoptability.clear();
+										session.descendantUnadoptable.length = 0;
+										session.outputs.nested.clear();
+										for (const writer of [...session.writers]) {
+											if (writer.owner === session.token) session.writers.delete(writer);
+										}
+									}
 								}
 							}),
 						),
@@ -1939,6 +1959,8 @@ export class LinuxProcessReuseBackend {
 				executionBindings: () => orderedBindings(session.executionBindings),
 				wholeCommandObservation: () => session.wholeCommand,
 				unadoptable: () => session.incompleteReasons.size > 0,
+				evidenceBytes: () =>
+					session.sealing.topLevelEvidence ? estimateStructuredBytes(session.sealing.topLevelEvidence) : 0,
 				executor: {
 					execute: (request) =>
 						execute("tool", async () => {
@@ -2202,7 +2224,7 @@ export class LinuxProcessReuseBackend {
 				| undefined,
 			inputProofs: sharedWalk((key: string) =>
 				captureInputProof(path.join(processRoot, "private", "writes", "inputs", key)),
-			),
+			) as ((key: string) => Promise<Awaited<ReturnType<typeof captureInputProof>>>) | undefined,
 			domain,
 			metadata,
 			workspaceDomain,
@@ -5117,7 +5139,7 @@ async function privateInputImages(
 		};
 	};
 	const capture = sharedWalk(async (key: string) => {
-		const row = await session.inputProofs(key);
+		const row = await session.inputProofs!(key);
 		const { original, physical } = row;
 		const previous = privateFile(before, row.path);
 		if (previous)

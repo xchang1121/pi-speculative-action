@@ -766,7 +766,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		this.retain(owner, inputs, timing);
 	}
 	private recheckWrites(key: ActionKey, branch?: WorldBranch<Output>) {
-		if ((this.hooks.effect?.(key) ?? key.semantics?.effect) === "observation") return;
+		if ((this.hooks.effect?.(key) ?? key.semantics?.effect) === "observation" || branch?.effectFree) return;
 		this.adoptedHandles.clear();
 		const paths = (branch?.resources ?? key.resources).flatMap((value) =>
 			key.resourceRoot || path.isAbsolute(value) ? [path.resolve(key.resourceRoot ?? "", value)] : [],
@@ -1051,6 +1051,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					producerRunID: entry.id,
 					toolExecution: view.execution ?? execution.toolExecution,
 					reusedInterval: !view.execution || !!view.reused,
+					effectFree: entry.route.reuse === "shared_result" || execution.output.effectFree === true,
 				};
 			} finally {
 				this.releaseView(resultView?.resource);
@@ -1137,7 +1138,13 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 						if (ready.status !== "completed" || ready.value.status !== "completed" || !parent.entry)
 							return { status: "rejected", reason: "parent_unavailable" };
 						base = parent.entry;
-						while (base && (base.route.reuse === "shared_result" || base.phase === "adopted")) base = base.parent;
+						while (
+							base &&
+							(base.route.reuse === "shared_result" ||
+								base.phase === "adopted" ||
+								candidateBranch(base)?.effectFree === true)
+						)
+							base = base.parent;
 						if (base) {
 							pinned = base;
 							pinned.pins++;
@@ -1275,6 +1282,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 						served: !!existing,
 						reuseKind: existing && "exact",
 						producerRunID: entry.id,
+						effectFree: entry.route.reuse === "shared_result" || done.output.effectFree === true,
 					};
 				} catch (error) {
 					return {

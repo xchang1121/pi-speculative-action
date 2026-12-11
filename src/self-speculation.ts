@@ -106,9 +106,15 @@ export class ActorForkPlanSource {
 						deliveries.push((async () => {
 							const issued = await Promise.all(callPromises);
 							if (!issued.length || (batch.streaming && issued.length !== 1)) return;
-							void Promise.all(issued.map(async (p) => {
+							void Promise.all(issued.map(async (p): Promise<CompletedCall | undefined> => {
 								const result = await p?.run.completion;
-								return p && result?.status === "completed" ? { ...p, output: result.output } : undefined;
+								return p && result?.status === "completed"
+									? {
+											...p,
+											output: result.output,
+											...(result.effectFree !== undefined ? { effectFree: result.effectFree } : {}),
+										}
+									: undefined;
 							})).then((peers) => {
 								if (peers.every((p): p is CompletedCall => !!p)) turn.peers("self-speculation", peers);
 							});

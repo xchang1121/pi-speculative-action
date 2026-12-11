@@ -755,6 +755,8 @@ export type WorldOutput<Output> =
  * Backends provide idempotent commits; EffectTransaction owns validation and adoption. */
 export type WorldBranch<Output> = WorldOutput<Output> & {
 	readonly backend: string;
+	/** Proven zero workspace and external mutations when settled; allows dependent continuations to unwind to its parent. */
+	readonly effectFree?: boolean;
 	/** Observed internal work. Only successful Actor adoption makes these authoritative learning inputs. */
 	readonly operations?: readonly ExecutionOperationBinding[];
 	readonly computationDependencies?: readonly TimelineDependency[];

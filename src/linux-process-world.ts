@@ -457,6 +457,8 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 							const commit = branch.commit.bind(branch);
 							const dispose = branch.dispose?.bind(branch);
 							return Object.assign(branch, {
+								effectFree: branch.effectFree === true && !(session!.unadoptable?.() ?? false),
+								capturedBytes: branch.capturedBytes + (session!.evidenceBytes?.() ?? 0),
 								computationDependencies: session!.computationDependencies(),
 								operations: Object.freeze(
 									options.completedOnly

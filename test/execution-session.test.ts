@@ -987,3 +987,45 @@ test("authoritative preview preempts speculative slots, adopted root writes allo
 		expect(await cont.completion).toMatchObject({ status: "completed", output: "next" });
 	} finally { await session.close(); }
 });
+test("effect-free exclusive branches unwind dependent continuations to root while mutating branches preserve parent isolation", async () => {
+	let childForks = 0;
+	let nativeCalls = 0;
+	const session = new LocalExecutionSession<string>({
+		settings: () => ({ maxConcurrentActions: 4, resourceCacheMaxEntries: 16, resourceCacheMaxBytes: 1 << 20 }),
+		effect: (k) => (k.tool === "bash" ? "unbounded" : "observation"),
+		key: async (c) => PI_ACTION_SEMANTICS.buildKey(c.tool, c.input, process.cwd(), "memory", { fingerprint: exclusive.fingerprint }),
+		route: async () => exclusive,
+		authorize: async () => ({ ok: true }),
+		fork: async (c, _k, _r, id, _sig, _resources, parent) => {
+			if (c.input.command === "child") childForks++;
+			const effectFree = c.input.command !== "mutate";
+			return {
+				...capturedText(String(c.input.command), async () => String(c.input.command)),
+				effectFree,
+				checkpoint: { id, backend: exclusive.backend, lineage: id, depth: (parent?.checkpoint?.depth ?? -1) + 1 },
+			};
+		},
+		capture: async () => undefined,
+		native: async (c) => (nativeCalls++, `native:${String(c.input.command)}`),
+	});
+	try {
+		const ro1 = session.speculate({ tool: "bash", input: { command: "ro1" } });
+		const ro2 = session.speculate({ tool: "bash", input: { command: "ro2" } });
+		expect(await ro1.completion).toMatchObject({ status: "completed", effectFree: true });
+		expect(await ro2.completion).toMatchObject({ status: "completed", effectFree: true });
+		// Continuations after distinct effect-free exclusive branches unwind to root, deduplicate, and adopt out of order.
+		const c1 = session.speculate({ tool: "bash", input: { command: "child" } }, { after: ro1.runID });
+		const c2 = session.speculate({ tool: "bash", input: { command: "child" } }, { after: ro2.runID });
+		expect(await c1.completion).toMatchObject({ status: "completed", output: "child" });
+		expect(await c2.completion).toMatchObject({ status: "completed", output: "child", served: true });
+		expect(childForks).toBe(1);
+		expect(await session.execute({ tool: "bash", input: { command: "child" } })).toMatchObject({ served: true, output: "child" });
+		// A mutating exclusive branch stays isolated; its child cannot be adopted out of order without adopting the parent.
+		const mut = session.speculate({ tool: "bash", input: { command: "mutate" } });
+		expect(await mut.completion).toMatchObject({ status: "completed", effectFree: false });
+		const underMut = session.speculate({ tool: "bash", input: { command: "after-mut" } }, { after: mut.runID });
+		expect(await underMut.completion).toMatchObject({ status: "completed", output: "after-mut" });
+		expect(await session.execute({ tool: "bash", input: { command: "after-mut" } })).toMatchObject({ served: false, output: "native:after-mut" });
+		expect(nativeCalls).toBe(1);
+	} finally { await session.close(); }
+});

@@ -250,12 +250,16 @@ export function createDrafterPlanSource(
 			await issueChain;
 			if (!calls.length || !uniqueIDs || duplicateStreamedID) return 0;
 			if (runSignal.aborted) return 0;
-			const results = members.map(async (member) => {
+			const results = members.map(async (member): Promise<CompletedCall | undefined> => {
 				if (!member.issued) return;
 				const result = await member.issued.run.completion;
 				if (result.status !== "completed") return;
 				member.result = privateObservation(member.call, result.output, member.action);
-				return { ...member.issued, output: result.output };
+				return {
+					...member.issued,
+					output: result.output,
+					...(result.effectFree !== undefined ? { effectFree: result.effectFree } : {}),
+				};
 			});
 			void Promise.all(results).then((peers) => {
 				const peerSignal = turn.continuationSignal ?? turn.signal;
@@ -284,13 +288,17 @@ export function createDrafterPlanSource(
 						message,
 						members.map((m) => m.result!.message),
 					);
+					const nextAfter =
+						settled
+							.filter((item): item is CompletedCall => Boolean(item && item.effect !== "observation" && !item.effectFree))
+							.at(-1)?.run.runID ?? after;
 					await draft(
 						turn,
 						{ ...batch, context },
 						contSignal,
 						group + "/" + calls.map((c) => c.id).join(",") + "/" + depth,
 						depth + 1,
-						previousWrite ?? after,
+						nextAfter,
 						allowCascade,
 					);
 				};
@@ -372,7 +380,7 @@ export function createDrafterPlanSource(
 			if ((source !== "actor_preview" && source !== "self-speculation") || !enabled(turn) || !peers.length) return;
 			const refutedSignals = peers.map((p) => p.refuted).filter((s): s is AbortSignal => !!s);
 			if (refutedSignals.some((s) => s.aborted)) return;
-			const writers = peers.filter((p) => p.effect !== "observation");
+			const writers = peers.filter((p) => p.effect !== "observation" && !p.effectFree);
 			const calls = peers.map(({ key }, index) => ({
 				type: "toolCall" as const, id: "peer:" + index, name: key.tool, arguments: { ...key.input },
 			}));

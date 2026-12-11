@@ -1575,7 +1575,11 @@ function assembleAgentExecutionHost(
 								) {
 									let batch = completedPreviews.get(turn);
 									if (!batch) completedPreviews.set(turn, (batch = new Map()));
-									batch.set(input.id ?? issued.run.runID, { ...issued, output: completion.output });
+									batch.set(input.id ?? issued.run.runID, {
+										...issued,
+										output: completion.output,
+										...(completion.effectFree !== undefined ? { effectFree: completion.effectFree } : {}),
+									});
 									turn.peers("actor_preview", [...batch.values()]);
 								}
 							},

@@ -16,6 +16,7 @@ export interface GeneratedCall {
 }
 export interface CompletedCall extends GeneratedCall {
 	readonly output: ToolSettlement;
+	readonly effectFree?: boolean;
 }
 export interface Prediction
 	extends Pick<

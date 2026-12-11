@@ -637,6 +637,14 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 				if (activeRead === run) activeRead = undefined;
 			}
 		},
+		clear() {
+			journal.length = 0;
+			unsupportedCalls.clear();
+			calls.clear();
+			executing.clear();
+			inputs.clear();
+			inputFrames.clear();
+		},
 	};
 }
 

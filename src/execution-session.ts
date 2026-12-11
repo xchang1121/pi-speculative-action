@@ -15,6 +15,8 @@ export interface ExecuteResult<Output> {
 	readonly toolExecution: TimelineInterval;
 	/** A newly reconstructed view can itself contain reused steps. */
 	readonly reusedInterval?: boolean;
+	/** True when this completed execution was proven to have zero workspace or external mutations. */
+	readonly effectFree?: boolean;
 }
 
 export type RunCompletion<Output> =

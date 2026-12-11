@@ -2078,6 +2078,7 @@ export class WorkspaceSandboxService {
 		let reads: "available" | "claimed" | "transferred" = "available";
 		return {
 			backend,
+			effectFree: !changes.some((change) => !change.validationOnly),
 			checkpoint,
 			output: snapshot.output,
 			validate,
