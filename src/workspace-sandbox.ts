@@ -1607,7 +1607,8 @@ const WORKSPACE_SANDBOX_CACHE_POLICY = Object.freeze({
 	atimeShieldMaxFileBytes: 1024 * 1024,
 	maxAtimeShieldLayers: 32,
 	abortCheckIntervalMask: 63,
-	syncYieldIntervalMask: 1023,
+	syncYieldIntervalMask: 31,
+	syncYieldSliceMs: 4,
 	syncMaterializeDirectMaxBytes: 524288,
 	syncMaterializeAsyncChunkMaxBytes: 65536,
 });
@@ -1678,6 +1679,16 @@ const POSIX_MODE_MASK = 0o7777n;
 const POSIX_PERMISSION_MASK = 0o777n;
 const NS_PER_SECOND = 1e9;
 const yieldEventLoop = () => new Promise<void>((resolve) => setImmediate(resolve));
+function createEventLoopSlice(): () => Promise<void> | undefined {
+	let sliceStart = performance.now();
+	return () => {
+		const now = performance.now();
+		if (now - sliceStart < WORKSPACE_SANDBOX_CACHE_POLICY.syncYieldSliceMs) return undefined;
+		return yieldEventLoop().then(() => {
+			sliceStart = performance.now();
+		});
+	};
+}
 type InMemoryFileOverlay = ReadonlyMap<string, { readonly content: ContentVersion; readonly mode: number }>;
 export interface WorkspaceCheckpoint {
 	readonly token: WorldCheckpoint;
@@ -2860,8 +2871,13 @@ export class WorkspaceSandboxService {
 				let beforeSrcAtimes: Map<string, bigint> | undefined;
 				if (mounted.atimeShield?.entries.size) {
 					beforeSrcAtimes = new Map();
-					for (const rel of mounted.atimeShield.entries.keys())
+					const maybeYield = createEventLoopSlice();
+					let idx = 0;
+					for (const rel of mounted.atimeShield.entries.keys()) {
+						if (idx > 0 && (idx & WORKSPACE_SANDBOX_CACHE_POLICY.syncYieldIntervalMask) === 0) await maybeYield();
+						if ((idx++ & WORKSPACE_SANDBOX_CACHE_POLICY.abortCheckIntervalMask) === 0) signal?.throwIfAborted();
 						beforeSrcAtimes.set(rel, lstatSync(path.join(sourceRoot, rel), { bigint: true }).atimeNs);
+					}
 				}
 				const finalized = await this.finalizeLiveOverlay(
 					sourceRoot,
@@ -2890,7 +2906,11 @@ export class WorkspaceSandboxService {
 				let finalizedShieldAtimes: Map<string, readonly [bigint, bigint | undefined]> | undefined;
 				if (prefinalized && mounted.atimeShield?.entries.size && beforeSrcAtimes) {
 					finalizedShieldAtimes = new Map();
+					const maybeYield = createEventLoopSlice();
+					let idx = 0;
 					for (const [rel, entry] of mounted.atimeShield.entries) {
+						if (idx > 0 && (idx & WORKSPACE_SANDBOX_CACHE_POLICY.syncYieldIntervalMask) === 0) await maybeYield();
+						if ((idx++ & WORKSPACE_SANDBOX_CACHE_POLICY.abortCheckIntervalMask) === 0) signal?.throwIfAborted();
 						const curSrc = lstatSync(path.join(sourceRoot, rel), { bigint: true });
 						const curShield = entry.shieldPath ? lstatSync(entry.shieldPath, { bigint: true }) : undefined;
 						if (
@@ -2975,7 +2995,11 @@ export class WorkspaceSandboxService {
 						const curRoot = lstatSync(sourceRoot, { bigint: true });
 						if (curRoot.atimeNs !== staged.finalizedRootAtimeNs) finalizedFresh = false;
 						if (finalizedFresh && staged.atimeShield?.entries.size) {
+							const maybeYield = createEventLoopSlice();
+							let idx = 0;
 							for (const [rel, entry] of staged.atimeShield.entries) {
+								if (idx > 0 && (idx & WORKSPACE_SANDBOX_CACHE_POLICY.syncYieldIntervalMask) === 0) await maybeYield();
+								if ((idx++ & WORKSPACE_SANDBOX_CACHE_POLICY.abortCheckIntervalMask) === 0) signal?.throwIfAborted();
 								const expected = staged.finalizedShieldAtimes?.get(rel);
 								if (!expected) {
 									finalizedFresh = false;

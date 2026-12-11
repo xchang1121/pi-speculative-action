@@ -181,9 +181,11 @@ class CandidateStore<Entry extends CandidateStoreEntry> {
 		for (const row of candidates) {
 			const match =
 				(row.entry.key && actionKeyMatch(row.entry.key, action)) ??
-				(views?.has(row) || inputs.has(row)
-					? { kind: "inputs" as const, distance: Number.MAX_SAFE_INTEGER - range + (inputs.get(row) ?? 0) }
-					: undefined);
+				(views?.has(row)
+					? { kind: "inputs" as const, distance: Number.MAX_SAFE_INTEGER - range - 1 }
+					: inputs.has(row)
+						? { kind: "inputs" as const, distance: Number.MAX_SAFE_INTEGER - range + (inputs.get(row) ?? 0) }
+						: undefined);
 			if (match) result.push({ entry: row.entry, match, recency: row.recency });
 		}
 		return result.sort((a, b) => a.match.distance - b.match.distance || b.recency - a.recency);
