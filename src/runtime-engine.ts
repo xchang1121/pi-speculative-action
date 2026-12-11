@@ -270,6 +270,7 @@ interface Entry<Output> extends CandidateStoreEntry {
 	unadoptable?: string;
 	unadoptableAbort?: AbortController;
 	actorWaitWatch?: (signal: AbortSignal) => (() => void) | void;
+	detachedWatch?: () => void;
 	joinAborted?: boolean;
 	disposed?: boolean;
 	inputSource?: object;
@@ -461,6 +462,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			if (evicted >= limit) break;
 			if (!entry.pins && !this.hasParentUsers(entry) && (allowReferenced || !entry.handles.size) && predicate(entry)) {
 				entry.detached = false;
+				this.syncDetachedWatch(entry);
 				entry.work.controller.abort();
 				this.running.delete(entry);
 				evicted++;
@@ -672,18 +674,38 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			!entry.joinAborted
 		);
 	}
+	private syncDetachedWatch(entry: Entry<Output>) {
+		const shouldWatch =
+			Boolean(entry.detached) &&
+			entry.phase === "running" &&
+			entry.route.reuse === "exclusive_branch" &&
+			!entry.handles.size &&
+			!this.hasParentUsers(entry) &&
+			!entry.unadoptable &&
+			Boolean(entry.actorWaitWatch);
+		if (shouldWatch) {
+			if (!entry.detachedWatch) entry.detachedWatch = entry.actorWaitWatch!(entry.work.controller.signal) ?? undefined;
+		} else if (entry.detachedWatch) {
+			const stop = entry.detachedWatch;
+			entry.detachedWatch = undefined;
+			stop();
+		}
+	}
 	private attach(handle: Handle<Output>, entry: Entry<Output>) {
 		handle.entry = entry;
 		if (handle.detached) {
 			this.handles.delete(handle.id);
 			if (!entry.handles.size && this.canKeepDetached(entry)) {
 				entry.detached = true;
+				this.syncDetachedWatch(entry);
 			} else {
 				this.releaseUnreferenced(entry);
 			}
 			return;
 		}
+		entry.detached = false;
 		entry.handles.add(handle.id);
+		this.syncDetachedWatch(entry);
 	}
 	private makeEntry(
 		call: ExecutionCall,
@@ -790,6 +812,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 							onUnadoptable: (reason) => {
 								entry.unadoptable ??= reason;
 								entry.unadoptableAbort?.abort();
+								this.syncDetachedWatch(entry);
 								if (entry.detached && !entry.pins && !entry.handles.size && !this.hasParentUsers(entry)) {
 									entry.detached = false;
 									entry.work.controller.abort();
@@ -798,6 +821,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 							},
 							onActorWait: (watch) => {
 								entry.actorWaitWatch = watch;
+								this.syncDetachedWatch(entry);
 							},
 						},
 						parent,
@@ -833,6 +857,8 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			this.remove(entry);
 		} finally {
 			this.running.delete(entry);
+			entry.detached = false;
+			this.syncDetachedWatch(entry);
 			entry.inputSource = undefined;
 			inputs.release();
 		}
@@ -912,7 +938,8 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 				const waitSignal = unadoptableController
 					? AbortSignal.any([signal, unadoptableController.signal])
 					: signal;
-				const stopActorWait = exclusiveRunning ? entry.actorWaitWatch?.(waitSignal) : undefined;
+				const stopActorWait =
+					exclusiveRunning && !entry.detachedWatch ? entry.actorWaitWatch?.(waitSignal) : undefined;
 				let waiting: Awaited<ReturnType<typeof waitForCompletion<Awaited<typeof entry.work.completion>>>>;
 				try {
 					waiting = await waitForCompletion(entry.work.completion, waitSignal);
@@ -1374,6 +1401,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		entry.handles.delete(id);
 		if (keepRunning && this.canKeepDetached(entry)) {
 			entry.detached = true;
+			this.syncDetachedWatch(entry);
 			return;
 		}
 		this.releaseUnreferenced(entry);

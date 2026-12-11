@@ -8,7 +8,7 @@ import {
 	type FilesystemObservationField,
 	filesystemObservationDigest,
 } from "./filesystem-evidence.ts";
-import { type Sha256Digest, containsLogicalPath, sha256Digest, stableEqual } from "./primitives.ts";
+import { type Sha256Digest, containsLogicalPath, createEventLoopSlice, sha256Digest, stableEqual } from "./primitives.ts";
 import { forkedProcessScheduling } from "./process-context.mjs";
 import { type DependencyRole, type ProvenanceTaint } from "./provenance-certificate.ts";
 // Linux new_utsname contains six 65-byte fields, including their padding.
@@ -325,6 +325,7 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 	const epoch = Date.now() - Number(process.hrtime.bigint()) / 1e6;
 	let failure: Error | undefined;
 	let domain: bigint | undefined;
+	let activeRead: Promise<void> | undefined;
 	const complete = (id: bigint, record: BinaryRecord) => {
 		if (!record.returned || (record.notified && !record.response)) return;
 		if (
@@ -335,6 +336,265 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 			record.incomplete = "native_metadata_response_changed";
 		record.pending = false;
 		calls.delete(id);
+	};
+	const fail = (error: unknown): never => {
+		journal.length = 0;
+		unsupportedCalls.clear();
+		calls.clear();
+		executing.clear();
+		inputs.clear();
+		inputFrames.clear();
+		throw (failure = error instanceof Error ? error : new Error(String(error)));
+	};
+	const processFrame = (
+		frame: Buffer,
+		nativeBuild: ReturnType<typeof speculativeConfig>["nativeBuild"],
+		processReuse: ReturnType<typeof speculativeConfig>["processReuse"],
+	) => {
+		const owner = frame.readBigUInt64LE(0);
+		const task = frame.readBigUInt64LE(8);
+		const stamp = Number(frame.readBigUInt64LE(16)) / 1e6;
+		const id = frame.readBigUInt64LE(24);
+		const kind = Number(frame.readBigUInt64LE(32));
+		const size = frame.readUInt32LE(40);
+		const error = frame.readInt32LE(44);
+		domain ??= owner;
+		if (!id || !task || owner !== domain) throw new Error("invalid execution record envelope");
+		const body = frame.subarray(48, 48 + size);
+		const pid = Number(task & 0xffffffffn);
+		if ([10, 11, 138, 139].includes(kind)) {
+			let pendingFrame = inputFrames.get(id);
+			if (error || !size || !!pendingFrame !== ((kind & 127) === 11))
+				throw new Error("invalid native input frame");
+			if (!pendingFrame) inputFrames.set(id, (pendingFrame = { chunks: [], bytes: 0 }));
+			pendingFrame.bytes += size;
+			pendingFrame.chunks.push(Buffer.from(body));
+			if (
+				pendingFrame.bytes > nativeBuild.domainInputBytes ||
+				inputFrames.size > nativeBuild.domainInputFrames
+			)
+				throw new Error("native input record exceeds its bound");
+			if (!(kind & 128)) return;
+			const row = JSON.parse(decoder.decode(Buffer.concat(pendingFrame.chunks))) as {
+				path: string;
+				image?: string;
+				sealed?: boolean;
+				ambiguous?: boolean;
+				links?: [string, string][];
+			};
+			inputFrames.delete(id);
+			if (typeof row.path !== "string" || !path.posix.isAbsolute(row.path) || row.path.includes("\0"))
+				throw new Error("invalid native input pathname");
+			const previous = inputs.get(row.path);
+			if (row.ambiguous === true) {
+				if (previous) inputs.set(row.path, { sealed: false, links: [] });
+				return;
+			}
+			if (
+				typeof row.image !== "string" ||
+				!/^[0-9a-f]{16}$/.test(row.image) ||
+				typeof row.sealed !== "boolean" ||
+				!Array.isArray(row.links) ||
+				row.links.length > speculativeConfig().filesystem.maxSymlinkDepth ||
+				row.links.some(
+					(link) =>
+						!Array.isArray(link) ||
+						link.length !== 2 ||
+						typeof link[0] !== "string" ||
+						!path.posix.isAbsolute(link[0]) ||
+						typeof link[1] !== "string" ||
+						link.some((value) => value.includes("\0")),
+				)
+			)
+				throw new Error("invalid native input index");
+			if (!previous && inputs.size >= processReuse.maxObservedInputs)
+				throw new Error("native input index exceeds its bound");
+			const agreeing = previous?.image === row.image && stableEqual(previous.links, row.links);
+			if (agreeing && previous!.sealed === row.sealed) return;
+			inputs.set(
+				row.path,
+				previous && !agreeing
+					? { sealed: false, links: [] }
+					: { image: row.image, sealed: row.sealed, links: row.links },
+			);
+			return;
+		}
+		const append = (name: string): BinaryRecord => {
+			if (journal.length >= processReuse.maxTraceRecords) throw new Error("execution_record_limit");
+			const record: BinaryRecord = {
+				pid,
+				start: stamp,
+				order: stamp,
+				at: epoch + stamp,
+				name,
+				layout: 0,
+				args: [],
+				anchors: [],
+				operands: [],
+				resolved: [],
+			};
+			journal.push(record);
+			return record;
+		};
+		if (kind === 26 || kind === 27) {
+			if (error || size !== (kind === 26 ? 8 : 0)) throw new Error("invalid unsupported syscall record");
+			let call = unsupportedCalls.get(id);
+			if (!call) unsupportedCalls.set(id, (call = {}));
+			if (kind === 26) {
+				if (call.name) throw new Error("duplicate unsupported syscall definition");
+				const nr = body.readBigUInt64LE();
+				call.name = syscallNames[Number(nr)] ?? "syscall_" + nr;
+			}
+			append("unsupported_syscall").unsupported = call;
+			return;
+		}
+		if (kind === 24 && !error && size === 32) {
+			const record = append(body.readUInt32LE(28) ? "descriptor_write" : "descriptor_read");
+			record.anchors = [identity(body, 0)];
+			record.args = [BigInt(body.readUInt32LE(24))];
+			record.result = 0;
+			return;
+		}
+		if (kind === 13 || kind === 14 || kind === 15 || kind === 12) {
+			if (error) throw new Error("unreadable execution lifecycle record");
+			if (kind === 13 && size === 16) {
+				const event = append("forked");
+				event.child = body.readUInt32LE();
+				event.parentTgid = Number(task >> 32n);
+				event.childTgid = body.readUInt32LE(4);
+				event.sharedFiles = Boolean(body.readUInt32LE(12));
+				event.sharedFS = Boolean(body.readUInt32LE(8));
+			} else if (kind === 14 && size > 32) {
+				const event = append("image");
+				event.file = identity(body, 0);
+				event.previous = body.readUInt32LE(24);
+				event.broker = Boolean(body.readUInt32LE(28));
+				event.image = physicalName(pathname(body.subarray(32)), privateUpper);
+				event.beforeExec = executing.get(event.previous);
+				if (event.beforeExec) {
+					event.beforeExec.exec = true;
+					event.incomplete = event.beforeExec.incomplete;
+				}
+				executing.delete(event.previous);
+			} else if (kind === 15 && size === 4) {
+				append("terminated").result = body.readInt32LE();
+				executing.delete(pid);
+			} else if (kind === 12 && size === 16) {
+				const name = syscallNames[Number(body.readBigUInt64LE())];
+				if (!name) throw new Error("unknown PID observation");
+				append(name).result = Number(body.readBigInt64LE(8));
+			} else throw new Error("invalid execution lifecycle record");
+			return;
+		}
+		if (kind === 16) {
+			if (error || size !== 104 || calls.has(id)) throw new Error("invalid execution call");
+			const name = syscallNames[body.readUInt32LE()];
+			if (!name) throw new Error("unknown execution syscall " + body.readUInt32LE());
+			const record = append(name);
+			record.pending = true;
+			record.layout = body.readUInt32LE(4);
+			record.args = Array.from({ length: 6 }, (_, index) => body.readBigUInt64LE(8 + 8 * index));
+			record.anchors = [identity(body, 56), identity(body, 80)];
+			calls.set(id, record);
+			if (isExec(name)) executing.set(pid, record);
+			return;
+		}
+		const record = calls.get(id);
+		if (!record) throw new Error("execution record has no matching entry");
+		if (error) {
+			if (kind === 17 || kind === 18) {
+				record.pathErrors = (record.pathErrors ?? 0) | (1 << (kind - 17));
+				return;
+			}
+			record.incomplete = "unreadable_execution_record:" + record.name;
+			if (kind === 20 || kind === 6) {
+				record.returned = true;
+				complete(id, record);
+			}
+			return;
+		}
+		if (kind === 17 || kind === 18) {
+			record.operands[kind - 17] = pathname(body);
+			record.pathErrors = (record.pathErrors ?? 0) & ~(1 << (kind - 17));
+		} else if (kind === 23 && size > 24)
+			record.resolved.push({
+				path: physicalName(pathname(body.subarray(24)), privateUpper),
+				file: identity(body, 0),
+			});
+		else if (kind === 22 && size >= 2) {
+			record.addressFamily = body.readUInt16LE();
+			if (record.addressFamily === 1) {
+				const end = body.indexOf(0, 2);
+				record.socket = pathname(body.subarray(2, end < 0 ? size : end));
+			}
+		} else if (kind === 21) (record.output ??= []).push(Buffer.from(body));
+		else if (kind === 25 && !size && isExec(record.name))
+			record.incomplete = "exec_projection_unproven";
+		else if (
+			kind === 0 &&
+			size === 80 &&
+			body.readUInt32LE(8) === record.pid &&
+			syscallNames[body.readUInt32LE(16)] === record.name &&
+			!record.notified
+		)
+			record.notified = true;
+		else if (kind === 1 || kind === 7) {
+			const value = physicalName(pathname(body), privateUpper);
+			if (kind === 1) record.virtual = value;
+			else record.descriptorPath = value;
+		} else if (kind === 4 && size === 24 && !record.response) {
+			const flags = body.readUInt32LE(20);
+			const responseError = body.readInt32LE(16);
+			record.response =
+				flags > 1 || responseError > 0
+					? { valid: false }
+					: flags & 1
+						? { valid: true }
+						: { valid: true, expected: responseError || Number(body.readBigInt64LE(8)) };
+			complete(id, record);
+		} else if (kind === 5 || kind === 9) {
+			if (kind === 5) record.incomplete = "native_metadata_rejected";
+			else if (!record.exec) record.incomplete = "interrupted_execution_call:" + record.name;
+			record.pending = false;
+			calls.delete(id);
+		} else if (kind === 20 && size === 64 && !record.returned) {
+			record.result = Number(body.readBigInt64LE());
+			record.file = identity(body, 8);
+			record.second = identity(body, 32);
+			record.lock = body.readInt32LE(56);
+			if (record.name === "capget") record.capabilityTarget = body.readUInt32LE(60);
+			if (record.name === "ioctl" || record.name === "fcntl")
+				record.statusFlags = body.readUInt32LE(60);
+			record.returned = true;
+			record.order = stamp;
+			complete(id, record);
+		} else if (
+			kind === 6 &&
+			size >= 32 &&
+			!record.returned &&
+			syscallNames[Number(body.readBigUInt64LE())] === record.name &&
+			body.readUInt32LE(24) === size - 32
+		) {
+			record.result = Number(body.readBigInt64LE(8));
+			if (record.result === 0 && record.name === "uname") {
+				if (size !== 32 + UTSNAME_BYTES) throw new Error("invalid uname result");
+				record.utsFingerprint = sha256Digest(body.subarray(32));
+			}
+			if (record.result === 0 && isStat(record.name)) {
+				const stat = body.subarray(32);
+				const extended = record.name === "statx";
+				if (stat.length !== (extended ? 256 : 144)) throw new Error("invalid stat ABI");
+				record.stat = nativeStatObservation(stat, extended);
+				record.nullDevice =
+					((extended ? stat.readUInt16LE(28) : stat.readUInt32LE(24)) & 0xf000) === 0x2000 &&
+					(extended
+						? stat.readUInt32LE(128) === 1 && stat.readUInt32LE(132) === 3
+						: stat.readBigUInt64LE(40) === 259n);
+			}
+			record.returned = true;
+			record.order = stamp;
+			complete(id, record);
+		} else throw new Error("unexpected execution frame " + kind);
 	};
 	return {
 		journal,
@@ -347,260 +607,34 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 			if (failure) throw failure;
 			try {
 				const { nativeBuild, processReuse } = speculativeConfig();
-				for (const frame of executionFrames(read(), nativeBuild.domainEventBytes)) {
-					const owner = frame.readBigUInt64LE(0);
-					const task = frame.readBigUInt64LE(8);
-					const stamp = Number(frame.readBigUInt64LE(16)) / 1e6;
-					const id = frame.readBigUInt64LE(24);
-					const kind = Number(frame.readBigUInt64LE(32));
-					const size = frame.readUInt32LE(40);
-					const error = frame.readInt32LE(44);
-					domain ??= owner;
-					if (!id || !task || owner !== domain) throw new Error("invalid execution record envelope");
-					const body = frame.subarray(48, 48 + size);
-					const pid = Number(task & 0xffffffffn);
-					if ([10, 11, 138, 139].includes(kind)) {
-						let frame = inputFrames.get(id);
-						if (error || !size || !!frame !== ((kind & 127) === 11))
-							throw new Error("invalid native input frame");
-						if (!frame) inputFrames.set(id, (frame = { chunks: [], bytes: 0 }));
-						frame.bytes += size;
-						frame.chunks.push(Buffer.from(body));
-						if (
-							frame.bytes > speculativeConfig().nativeBuild.domainInputBytes ||
-							inputFrames.size > speculativeConfig().nativeBuild.domainInputFrames
-						)
-							throw new Error("native input record exceeds its bound");
-						if (!(kind & 128)) continue;
-						const row = JSON.parse(decoder.decode(Buffer.concat(frame.chunks))) as {
-							path: string;
-							image?: string;
-							sealed?: boolean;
-							ambiguous?: boolean;
-							links?: [string, string][];
-						};
-						inputFrames.delete(id);
-						if (typeof row.path !== "string" || !path.posix.isAbsolute(row.path) || row.path.includes("\0"))
-							throw new Error("invalid native input pathname");
-						const previous = inputs.get(row.path);
-						if (row.ambiguous === true) {
-							if (previous) inputs.set(row.path, { sealed: false, links: [] });
-							continue;
-						}
-						if (
-							typeof row.image !== "string" ||
-							!/^[0-9a-f]{16}$/.test(row.image) ||
-							typeof row.sealed !== "boolean" ||
-							!Array.isArray(row.links) ||
-							row.links.length > speculativeConfig().filesystem.maxSymlinkDepth ||
-							row.links.some(
-								(link) =>
-									!Array.isArray(link) ||
-									link.length !== 2 ||
-									typeof link[0] !== "string" ||
-									!path.posix.isAbsolute(link[0]) ||
-									typeof link[1] !== "string" ||
-									link.some((value) => value.includes("\0")),
-							)
-						)
-							throw new Error("invalid native input index");
-						if (!previous && inputs.size >= speculativeConfig().processReuse.maxObservedInputs)
-							throw new Error("native input index exceeds its bound");
-						const agreeing = previous?.image === row.image && stableEqual(previous.links, row.links);
-						if (agreeing && previous!.sealed === row.sealed) continue;
-						inputs.set(
-							row.path,
-							previous && !agreeing
-								? { sealed: false, links: [] }
-								: { image: row.image, sealed: row.sealed, links: row.links },
-						);
-						continue;
-					}
-					const append = (name: string): BinaryRecord => {
-						if (journal.length >= processReuse.maxTraceRecords) throw new Error("execution_record_limit");
-						const record: BinaryRecord = {
-							pid,
-							start: stamp,
-							order: stamp,
-							at: epoch + stamp,
-							name,
-							layout: 0,
-							args: [],
-							anchors: [],
-							operands: [],
-							resolved: [],
-						};
-						journal.push(record);
-						return record;
-					};
-					if (kind === 26 || kind === 27) {
-						if (error || size !== (kind === 26 ? 8 : 0)) throw new Error("invalid unsupported syscall record");
-						let call = unsupportedCalls.get(id);
-						if (!call) unsupportedCalls.set(id, (call = {}));
-						if (kind === 26) {
-							if (call.name) throw new Error("duplicate unsupported syscall definition");
-							const nr = body.readBigUInt64LE();
-							call.name = syscallNames[Number(nr)] ?? "syscall_" + nr;
-						}
-						append("unsupported_syscall").unsupported = call;
-						continue;
-					}
-					if (kind === 24 && !error && size === 32) {
-						const record = append(body.readUInt32LE(28) ? "descriptor_write" : "descriptor_read");
-						record.anchors = [identity(body, 0)];
-						record.args = [BigInt(body.readUInt32LE(24))];
-						record.result = 0;
-						continue;
-					}
-					if (kind === 13 || kind === 14 || kind === 15 || kind === 12) {
-						if (error) throw new Error("unreadable execution lifecycle record");
-						if (kind === 13 && size === 16) {
-							const event = append("forked");
-							event.child = body.readUInt32LE();
-							event.parentTgid = Number(task >> 32n);
-							event.childTgid = body.readUInt32LE(4);
-							event.sharedFiles = Boolean(body.readUInt32LE(12));
-							event.sharedFS = Boolean(body.readUInt32LE(8));
-						} else if (kind === 14 && size > 32) {
-							const event = append("image");
-							event.file = identity(body, 0);
-							event.previous = body.readUInt32LE(24);
-							event.broker = Boolean(body.readUInt32LE(28));
-							event.image = physicalName(pathname(body.subarray(32)), privateUpper);
-							event.beforeExec = executing.get(event.previous);
-							if (event.beforeExec) {
-								event.beforeExec.exec = true;
-								event.incomplete = event.beforeExec.incomplete;
-							}
-							executing.delete(event.previous);
-						} else if (kind === 15 && size === 4) {
-							append("terminated").result = body.readInt32LE();
-							executing.delete(pid);
-						} else if (kind === 12 && size === 16) {
-							const name = syscallNames[Number(body.readBigUInt64LE())];
-							if (!name) throw new Error("unknown PID observation");
-							append(name).result = Number(body.readBigInt64LE(8));
-						} else throw new Error("invalid execution lifecycle record");
-						continue;
-					}
-					if (kind === 16) {
-						if (error || size !== 104 || calls.has(id)) throw new Error("invalid execution call");
-						const name = syscallNames[body.readUInt32LE()];
-						if (!name) throw new Error("unknown execution syscall " + body.readUInt32LE());
-						const record = append(name);
-						record.pending = true;
-						record.layout = body.readUInt32LE(4);
-						record.args = Array.from({ length: 6 }, (_, index) => body.readBigUInt64LE(8 + 8 * index));
-						record.anchors = [identity(body, 56), identity(body, 80)];
-						calls.set(id, record);
-						if (isExec(name)) executing.set(pid, record);
-						continue;
-					}
-					const record = calls.get(id);
-					if (!record) throw new Error("execution record has no matching entry");
-					if (error) {
-						if (kind === 17 || kind === 18) {
-							record.pathErrors = (record.pathErrors ?? 0) | (1 << (kind - 17));
-							continue;
-						}
-						record.incomplete = "unreadable_execution_record:" + record.name;
-						if (kind === 20 || kind === 6) {
-							record.returned = true;
-							complete(id, record);
-						}
-						continue;
-					}
-					if (kind === 17 || kind === 18) {
-						record.operands[kind - 17] = pathname(body);
-						record.pathErrors = (record.pathErrors ?? 0) & ~(1 << (kind - 17));
-					} else if (kind === 23 && size > 24)
-						record.resolved.push({
-							path: physicalName(pathname(body.subarray(24)), privateUpper),
-							file: identity(body, 0),
-						});
-					else if (kind === 22 && size >= 2) {
-						record.addressFamily = body.readUInt16LE();
-						if (record.addressFamily === 1) {
-							const end = body.indexOf(0, 2);
-							record.socket = pathname(body.subarray(2, end < 0 ? size : end));
-						}
-					} else if (kind === 21) (record.output ??= []).push(Buffer.from(body));
-					else if (kind === 25 && !size && isExec(record.name))
-						record.incomplete = "exec_projection_unproven";
-					else if (
-						kind === 0 &&
-						size === 80 &&
-						body.readUInt32LE(8) === record.pid &&
-						syscallNames[body.readUInt32LE(16)] === record.name &&
-						!record.notified
-					)
-						record.notified = true;
-					else if (kind === 1 || kind === 7) {
-						const value = physicalName(pathname(body), privateUpper);
-						if (kind === 1) record.virtual = value;
-						else record.descriptorPath = value;
-					} else if (kind === 4 && size === 24 && !record.response) {
-						const flags = body.readUInt32LE(20);
-						const responseError = body.readInt32LE(16);
-						record.response =
-							flags > 1 || responseError > 0
-								? { valid: false }
-								: flags & 1
-									? { valid: true }
-									: { valid: true, expected: responseError || Number(body.readBigInt64LE(8)) };
-						complete(id, record);
-					} else if (kind === 5 || kind === 9) {
-						if (kind === 5) record.incomplete = "native_metadata_rejected";
-						else if (!record.exec) record.incomplete = "interrupted_execution_call:" + record.name;
-						record.pending = false;
-						calls.delete(id);
-					} else if (kind === 20 && size === 64 && !record.returned) {
-						record.result = Number(body.readBigInt64LE());
-						record.file = identity(body, 8);
-						record.second = identity(body, 32);
-						record.lock = body.readInt32LE(56);
-						if (record.name === "capget") record.capabilityTarget = body.readUInt32LE(60);
-						if (record.name === "ioctl" || record.name === "fcntl")
-							record.statusFlags = body.readUInt32LE(60);
-						record.returned = true;
-						record.order = stamp;
-						complete(id, record);
-					} else if (
-						kind === 6 &&
-						size >= 32 &&
-						!record.returned &&
-						syscallNames[Number(body.readBigUInt64LE())] === record.name &&
-						body.readUInt32LE(24) === size - 32
-					) {
-						record.result = Number(body.readBigInt64LE(8));
-						if (record.result === 0 && record.name === "uname") {
-							if (size !== 32 + UTSNAME_BYTES) throw new Error("invalid uname result");
-							record.utsFingerprint = sha256Digest(body.subarray(32));
-						}
-						if (record.result === 0 && isStat(record.name)) {
-							const stat = body.subarray(32);
-							const extended = record.name === "statx";
-							if (stat.length !== (extended ? 256 : 144)) throw new Error("invalid stat ABI");
-							record.stat = nativeStatObservation(stat, extended);
-							record.nullDevice =
-								((extended ? stat.readUInt16LE(28) : stat.readUInt32LE(24)) & 0xf000) === 0x2000 &&
-								(extended
-									? stat.readUInt32LE(128) === 1 && stat.readUInt32LE(132) === 3
-									: stat.readBigUInt64LE(40) === 259n);
-						}
-						record.returned = true;
-						record.order = stamp;
-						complete(id, record);
-					} else throw new Error("unexpected execution frame " + kind);
-				}
+				for (const frame of executionFrames(read(), nativeBuild.domainEventBytes))
+					processFrame(frame, nativeBuild, processReuse);
 			} catch (error) {
-				journal.length = 0;
-				unsupportedCalls.clear();
-				calls.clear();
-				executing.clear();
-				inputs.clear();
-				inputFrames.clear();
-				throw (failure = error instanceof Error ? error : new Error(String(error)));
+				fail(error);
+			}
+		},
+		async readAsync() {
+			while (activeRead) await activeRead;
+			if (failure) throw failure;
+			const run = (async () => {
+				try {
+					const { nativeBuild, processReuse } = speculativeConfig();
+					const chunks = [...read()];
+					const slice = createEventLoopSlice();
+					for (const frame of executionFrames(chunks, nativeBuild.domainEventBytes)) {
+						const yieldPromise = slice();
+						if (yieldPromise) await yieldPromise;
+						processFrame(frame, nativeBuild, processReuse);
+					}
+				} catch (error) {
+					fail(error);
+				}
+			})();
+			activeRead = run;
+			try {
+				await run;
+			} finally {
+				if (activeRead === run) activeRead = undefined;
 			}
 		},
 	};
@@ -942,7 +976,7 @@ export function traceTail(
 		let fresh: BinaryRecord[];
 		if (Array.isArray(source.journal)) {
 			const native = source as ReturnType<typeof executionRecords>;
-			native.read();
+			await native.readAsync();
 			fresh = native.journal.slice(offset);
 			offset = native.journal.length;
 		} else {
@@ -961,7 +995,10 @@ export function traceTail(
 		const owner = options.rootPid?.();
 		if (owner && !positions.has(owner)) positions.set(owner, 0);
 		const ready: BinaryRecord[] = [];
+		const slice = createEventLoopSlice();
 		for (const record of fresh) {
+			const yieldPromise = slice();
+			if (yieldPromise) await yieldPromise;
 			if (owner && !positions.has(record.pid)) continue;
 			if (owner && record.child) positions.set(record.child, 0);
 			if (options.launchPath) {
@@ -987,7 +1024,12 @@ export function traceTail(
 				pending.delete(record);
 				ready.push(record);
 			}
-		for (const record of ready.sort((a, b) => a.order - b.order)) consume(record);
+		ready.sort((a, b) => a.order - b.order);
+		for (const record of ready) {
+			const yieldPromise = slice();
+			if (yieldPromise) await yieldPromise;
+			consume(record);
+		}
 		return tail;
 	}
 	const tail: TraceTail = {
@@ -1282,7 +1324,10 @@ export async function observeExecution(
 	const controls = new Set([options.controlledSocket, options.dispatcherSocket].filter(Boolean));
 	let controlledSocketUsed = false;
 	const streamFlags = new Map(options.outputEndpoints?.map((name, i) => [name, options.outputFlags?.[i]]));
+	const slice = createEventLoopSlice();
 	for (const record of ordered) {
+		const yieldPromise = slice();
+		if (yieldPromise) await yieldPromise;
 		const { name, args, pid, result, anchors } = record;
 		const ok = result !== undefined && result >= 0;
 		if (record.unsupported) {

@@ -107,6 +107,7 @@ import type { LinuxOverlayfsMount, LinuxOverlayfsOptions } from "./linux-overlay
 import { LinuxOverlayfsCapabilityRegistry, mountLinuxOverlayfs } from "./linux-overlayfs.ts";
 import type { Sha256Digest } from "./primitives.ts";
 import {
+	createEventLoopSlice,
 	ignoreMissing,
 	containsFilesystemPath,
 	digestObject,
@@ -1611,9 +1612,6 @@ const WORKSPACE_SANDBOX_CACHE_POLICY = Object.freeze({
 	atimeShieldMaxTotalBytes: 128 * 1024 * 1024,
 	atimeShieldMaxFileBytes: 1024 * 1024,
 	maxAtimeShieldLayers: 32,
-	abortCheckIntervalMask: 63,
-	syncYieldIntervalMask: 31,
-	syncYieldSliceMs: 4,
 	syncMaterializeDirectMaxBytes: 524288,
 	syncMaterializeAsyncChunkMaxBytes: 65536,
 });
@@ -1683,20 +1681,6 @@ const POSIX_FILE_TYPE_MASK = 0o170000n;
 const POSIX_MODE_MASK = 0o7777n;
 const POSIX_PERMISSION_MASK = 0o777n;
 const NS_PER_SECOND = 1e9;
-const yieldEventLoop = () => new Promise<void>((resolve) => setImmediate(resolve));
-function createEventLoopSlice(signal?: AbortSignal): () => Promise<void> | undefined {
-	let sliceStart = performance.now();
-	let step = 0;
-	return () => {
-		const idx = step++;
-		if ((idx & WORKSPACE_SANDBOX_CACHE_POLICY.abortCheckIntervalMask) === 0) signal?.throwIfAborted();
-		if (idx === 0 || (idx & WORKSPACE_SANDBOX_CACHE_POLICY.syncYieldIntervalMask) !== 0) return undefined;
-		if (performance.now() - sliceStart < WORKSPACE_SANDBOX_CACHE_POLICY.syncYieldSliceMs) return undefined;
-		return yieldEventLoop().then(() => {
-			sliceStart = performance.now();
-		});
-	};
-}
 type InMemoryFileOverlay = ReadonlyMap<string, { readonly content: ContentVersion; readonly mode: number }>;
 export interface WorkspaceCheckpoint {
 	readonly token: WorldCheckpoint;

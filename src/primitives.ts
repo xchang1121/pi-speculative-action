@@ -479,6 +479,26 @@ export function execHostText(
 	);
 }
 
+const EVENT_LOOP_ABORT_CHECK_MASK = 63;
+const EVENT_LOOP_YIELD_CHECK_MASK = 31;
+const EVENT_LOOP_SLICE_MS = 4;
+const yieldEventLoop = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+/** Cooperative 4ms time-slicing helper to prevent large synchronous loops from starving the event loop. */
+export function createEventLoopSlice(signal?: AbortSignal): () => Promise<void> | undefined {
+	let sliceStart = performance.now();
+	let step = 0;
+	return () => {
+		const idx = step++;
+		if ((idx & EVENT_LOOP_ABORT_CHECK_MASK) === 0) signal?.throwIfAborted();
+		if (idx === 0 || (idx & EVENT_LOOP_YIELD_CHECK_MASK) !== 0) return undefined;
+		if (performance.now() - sliceStart < EVENT_LOOP_SLICE_MS) return undefined;
+		return yieldEventLoop().then(() => {
+			sliceStart = performance.now();
+		});
+	};
+}
+
 /** Consume a release callback before invoking it; reentrant or later calls cannot release twice. */
 export function releaseOnce<Args extends unknown[], Result>(release: (...args: Args) => Result) {
 	let callback: typeof release | undefined = release;

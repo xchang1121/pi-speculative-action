@@ -24,6 +24,7 @@ import type { ToolSettlement } from "./execution-world.ts";
 import { canonicalToolObservation } from "./execution-world.ts";
 import { immutableSnapshot, stableValueHash } from "./primitives.ts";
 import { waitForCompletion } from "./runtime-lifecycle.ts";
+const AUTHORITATIVE_PEER_BRANCH_LIMIT = 2;
 export interface DrafterBudgetSnapshot {
 	readonly requests: number;
 	readonly reportedTokens: number;
@@ -105,6 +106,7 @@ export function createDrafterPlanSource(
 		report: ((tokens: number) => void) | undefined, force?: true | string,
 		onToolCall?: (call: AgentToolCall) => void,
 		continuation?: boolean,
+		branchCount?: number,
 	) => {
 		signal.throwIfAborted();
 		const maxOutput = batch.budgetPolicy.drafterMaxOutputTokens;
@@ -116,6 +118,7 @@ export function createDrafterPlanSource(
 			cacheRetention: batch.options.cacheRetention ?? ("short" as const),
 			...(onToolCall ? { onToolCall } : {}),
 			...(continuation ? { continuation: true } : {}),
+			...(branchCount !== undefined ? { branchCount } : {}),
 		};
 		const forced = !options.reasoning && force
 			? { onPayload: forceToolChoice(options.onPayload, force === true ? undefined : force) }
@@ -173,6 +176,7 @@ export function createDrafterPlanSource(
 		after?: string,
 		allowCascade = true,
 		llmSignal?: AbortSignal,
+		branchCount = 1,
 	): Promise<void> => {
 		const requestSignal = llmSignal ? AbortSignal.any([signal, llmSignal]) : signal;
 		await turn.request("drafter", depth ? "continuation" : "proposal", requestSignal, async (reqSignal, report) => {
@@ -231,6 +235,7 @@ export function createDrafterPlanSource(
 				true,
 				enqueueCall,
 				depth > 0,
+				branchCount,
 			);
 			if (!message) {
 				await issueChain;
@@ -309,6 +314,7 @@ export function createDrafterPlanSource(
 		temperature?: number,
 		llmSignal?: AbortSignal,
 		refutedSignals?: readonly AbortSignal[],
+		branchCount = 1,
 	) => {
 		const basePeerSignal = turn.continuationSignal ?? turn.signal;
 		const peerSignal = refutedSignals?.length ? AbortSignal.any([basePeerSignal, ...refutedSignals]) : basePeerSignal;
@@ -327,8 +333,20 @@ export function createDrafterPlanSource(
 			},
 			[...results],
 		);
-		const options = temperature === undefined ? batch.options : { ...batch.options, temperature };
-		await draft(turn, { ...batch, context, options }, peerSignal, group, 1, after, true, llmSignal);
+		const branches = Math.max(1, branchCount);
+		await Promise.all(
+			Array.from({ length: branches }, (_, index) => {
+				const temp =
+					temperature !== undefined
+						? temperature
+						: branches > 1
+							? drafterRequestTemperature(index, branches, batch.budgetPolicy)
+							: batch.options.temperature;
+				const options = temp === undefined ? batch.options : { ...batch.options, temperature: temp };
+				const branchGroup = branches > 1 ? `${group}:${index}` : group;
+				return draft(turn, { ...batch, context, options }, peerSignal, branchGroup, 1, after, true, llmSignal, branches);
+			}),
+		);
 	};
 	const source: CallGenerator = {
 		async start(turn) {
@@ -345,6 +363,8 @@ export function createDrafterPlanSource(
 						"drafter:" + turn.startInput.turnID + ":" + index,
 						0, undefined,
 						true,
+						undefined,
+						count,
 					),
 				),
 			);
@@ -358,6 +378,8 @@ export function createDrafterPlanSource(
 				type: "toolCall" as const, id: "peer:" + index, name: key.tool, arguments: { ...key.input },
 			}));
 			const obs = peers.map((p, i) => privateObservation(calls[i]!, p.output, p.key));
+			const count = clampCandidateLimit(turn.settings.candidateLimit ?? DEFAULTS.candidateLimit);
+			const peerBranches = source === "actor_preview" ? Math.min(AUTHORITATIVE_PEER_BRANCH_LIMIT, count) : 1;
 			await continueFrom(
 				turn,
 				calls,
@@ -368,6 +390,7 @@ export function createDrafterPlanSource(
 				undefined,
 				undefined,
 				refutedSignals,
+				peerBranches,
 			);
 		},
 	};

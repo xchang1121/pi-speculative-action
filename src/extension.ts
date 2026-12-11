@@ -70,6 +70,7 @@ import {
 import { WorkspaceSandboxService } from "./workspace-sandbox.ts";
 const STATUS_KEY = "speculative-action";
 const ACTOR_REQUEST_ID_HEADER = "x-speculation-actor-id";
+const BRANCH_COUNT_HEADER = "x-speculation-branches";
 export type EffectiveSpeculativeActionSettings = ReturnType<typeof normalizeSpeculativeActionSettings>;
 export type SpeculativeActionMetrics = SpeculativeTraceSummary & {
 	/** Reuse on the authoritative Actor path, excluding reuse internal to speculative branches. */
@@ -265,6 +266,7 @@ async function installController(
 		search = undefined;
 		await previous?.ready.then((profile) => profile?.dispose());
 	};
+	let lastActorOrigin: string | undefined;
 	// Registry completion takes raw per-API options; Drafter options are simple (reasoning levels) like the Actor's.
 	const completeDraft: CreateSpeculativeActionHostOptions["complete"] = (model, llmContext, options) =>
 		providerRequest.run("drafter", async () => {
@@ -278,14 +280,22 @@ async function installController(
 			const auth = await registry.getApiKeyAndHeaders(model);
 			if (!provider || !auth.ok)
 				throw new Error(auth.ok ? `Unknown provider: ${model.provider}` : auth.error);
-			const { onToolCall, continuation, ...streamOptions } = options ?? {};
+			const { onToolCall, continuation, branchCount, ...streamOptions } = options ?? {};
 			const effectiveBaseUrl = auth.baseUrl ?? model.baseUrl;
-			const activeActor = !continuation ? selfSpeculation.activeActorRequest() : undefined;
-			const actorOrigin = activeActor ? originOf(activeActor.baseUrl) : undefined;
-			const actorRequestHeader =
-				activeActor && actorOrigin && actorOrigin === originOf(effectiveBaseUrl)
+			const effectiveOrigin = originOf(effectiveBaseUrl);
+			const currentActor = selfSpeculation.activeActorRequest();
+			const currentActorOrigin = currentActor ? originOf(currentActor.baseUrl) : undefined;
+			if (currentActorOrigin) lastActorOrigin = currentActorOrigin;
+			const activeActor = !continuation ? currentActor : undefined;
+			const sameGateway = Boolean(effectiveOrigin && (effectiveOrigin === currentActorOrigin || effectiveOrigin === lastActorOrigin));
+			const actorRequestHeader = {
+				...(activeActor && currentActorOrigin && currentActorOrigin === effectiveOrigin
 					? { [ACTOR_REQUEST_ID_HEADER]: activeActor.requestID }
-					: undefined;
+					: {}),
+				...(branchCount !== undefined && sameGateway
+					? { [BRANCH_COUNT_HEADER]: String(branchCount) }
+					: {}),
+			};
 			let request: Parameters<NonNullable<SpeculativeActionExtensionDependencies["onDrafterResponse"]>>[2];
 			const stream = provider.streamSimple({ ...model, baseUrl: effectiveBaseUrl }, llmContext, {
 				...streamOptions,

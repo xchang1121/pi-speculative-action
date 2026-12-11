@@ -5082,7 +5082,7 @@ async function privateInputImages(
 			: undefined;
 	});
 	const images = new Map<string, DynamicDependency[] | undefined>();
-	session.metadata.read();
+	await session.metadata.readAsync();
 	const indices = session.metadata.inputs;
 	await mapFilesystem([...needed], async (target) => {
 		const index = indices.get(target);
