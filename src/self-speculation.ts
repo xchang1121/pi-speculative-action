@@ -630,6 +630,7 @@ export class SelfSpeculationCoordinator {
 			undefined,
 			onStreamCall,
 			onAttemptReceipt,
+			true,
 		)
 			.then(() => {
 				if (this.active !== state || state.forkTask !== task) return;
@@ -1005,10 +1006,12 @@ export class SelfSpeculationCoordinator {
 		ignoreFailure?: (error: unknown) => boolean,
 		onStreamCall?: (call: ActorForkActionCall, attempt?: number) => void,
 		onAttemptReceipt?: (receipt: unknown, attempt: number) => void,
+		streamingTurnBound = false,
 	): Promise<unknown> {
 		const controller = new AbortController();
-		let timeout = setTimeout(() => controller.abort(), settings.timeoutMs);
+		let timeout: ReturnType<typeof setTimeout> | undefined = setTimeout(() => controller.abort(), settings.timeoutMs);
 		const resetTimeout = () => {
+			if (timeout === undefined) return;
 			clearTimeout(timeout);
 			timeout = setTimeout(() => controller.abort(), settings.timeoutMs);
 		};
@@ -1032,6 +1035,10 @@ export class SelfSpeculationCoordinator {
 			if (response.status === 204) return undefined;
 			const contentType = response.headers?.get("content-type") ?? "";
 			if (onStreamCall && response.body && contentType.includes("application/x-ndjson")) {
+				if (streamingTurnBound && externalSignal) {
+					clearTimeout(timeout);
+					timeout = undefined;
+				}
 				return await readForkNdjsonStream(response.body, onStreamCall, onAttemptReceipt, resetTimeout);
 			}
 			return await response.json().catch(() => undefined);
@@ -1046,7 +1053,7 @@ export class SelfSpeculationCoordinator {
 			}
 			throw error;
 		} finally {
-			clearTimeout(timeout);
+			if (timeout !== undefined) clearTimeout(timeout);
 		}
 	}
 }

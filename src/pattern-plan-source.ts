@@ -122,7 +122,7 @@ export function createPatternPlanSource({
 			const contSignal = turn.continuationSignal ?? turn.signal;
 			if (contSignal.aborted) return;
 			const store = await resolveStore();
-			if (contSignal.aborted) return;
+			if (contSignal.aborted || !store.patternCount) return;
 			let peerSeen = peerSignaturesByTurn.get(turn);
 			if (!peerSeen) peerSignaturesByTurn.set(turn, (peerSeen = new Set()));
 			const events = calls.map((p): PatternAwareEventInput => ({

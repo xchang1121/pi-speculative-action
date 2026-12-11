@@ -3391,7 +3391,7 @@ export class WorkspaceSandboxService {
 		let readVersions: ResourceVersionToken[] = [];
 		const store = (await this.storage)?.store;
 		const session = store
-			? new ResourceInputSession({ store }, speculativeConfig().runtime.resourceCacheMaxBytes)
+			? new ResourceInputSession({ store, internalCache: true }, speculativeConfig().runtime.resourceCacheMaxBytes)
 			: undefined;
 		return withFilesystemReadView(undefined, async (source) => {
 			const sourceRoot = path.resolve(context.cwd);
@@ -3690,11 +3690,13 @@ export class WorkspaceSandboxService {
 						};
 						return overlay;
 					};
+					const prepareRoot =
+						(context.action.executionContext as ToolInvocation | undefined)?.filesystemRoot ?? sourceRoot;
 					const run = () =>
 						evaluateResourceQuery(
 							undefined,
 							{ ...context, signal },
-							sourceRoot,
+							prepareRoot,
 							(captured) =>
 								transactionView(captured).prepare!(binding, key, build, async (value) => value, hint, signal),
 							PI_ACTION_SEMANTICS,

@@ -282,6 +282,7 @@ export function extractOutputRegularFiles(
 	const baseIsFile = statSync(base, { throwIfNoEntry: false })?.isFile() ?? false;
 	const baseDir = baseIsFile ? path.dirname(base) : base;
 	const files = new Set<string>();
+	const checked = new Set<string>();
 	let remaining = maxValueCharacters;
 
 	for (const block of blocks.slice(0, maxValueItems)) {
@@ -297,9 +298,13 @@ export function extractOutputRegularFiles(
 				const target = baseIsFile && name === path.basename(base) ? base : path.resolve(baseDir, name);
 				if (baseIsFile && target === base) continue;
 				const relative = relativeFilesystemPath(root, target);
-				if (!relative || !statSync(target, { throwIfNoEntry: false })?.isFile()) continue;
-				files.add(slash(relative));
-				if (files.size >= maxValueItems) return [...files];
+				if (!relative || checked.has(relative)) continue;
+				checked.add(relative);
+				if (statSync(target, { throwIfNoEntry: false })?.isFile()) {
+					files.add(slash(relative));
+					if (files.size >= maxValueItems) return [...files];
+				}
+				if (checked.size >= maxValueItems) return files.size ? [...files] : undefined;
 			}
 		}
 	}

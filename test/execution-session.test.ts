@@ -10,13 +10,14 @@ import { LocalExecutionSession } from "../src/runtime-engine.ts";
 import type { ExecutionCall, ExecutionSession, RunCompletion } from "../src/execution-session.ts";
 import { registerExecutionWorld, ToolExecutionGateway, WORKSPACE_PATH_MUTATION_EFFECTS } from "../src/execution-world.ts";
 import { RuntimeLifecycleLane } from "../src/runtime-lifecycle.ts";
-import type { SpeculativeExecutionRoute, WorldBranch, ToolSettlement } from "../src/execution-world.ts";
+import type { SpeculativeExecutionRoute, WorldBranch, ToolInvocation, ToolSettlement } from "../src/execution-world.ts";
 import { createActorForkPlanSource } from "../src/self-speculation.ts";
 import { PATTERN_AWARE_DEFAULTS, patternAwareActionSemantics, PatternAwareStore } from "../src/pattern-aware.ts";
 import { cause, zeroValidationMetrics } from "../src/settlement.ts";
 import { TimelineInterval } from "../src/task-timing.ts";
 import { resourceWorld, systemHost } from "./agent-system-fixture.ts";
 import { WorkspaceSandboxService } from "../src/workspace-sandbox.ts";
+import { createSerializablePreparationBinding } from "../src/resource-version.ts";
 import { toolUse } from "./model.ts";
 import { temporaryDirectories } from "./filesystem.ts";
 import { disposable, gated, onExit } from "./async.ts";
@@ -434,6 +435,36 @@ test("after reads private writes; only a proved Actor adoption exposes their eff
 		expect((await host.execute("read", { path: "late" })).content).toEqual([fauxText("later")]);
 		expect(parents).toHaveLength(forks);
 		expect(host.fallbacks).toEqual([]);
+
+		// Branch-scoped prepare honors invocation.filesystemRoot (e.g. captured grep checking ancestor .git above cwd).
+		const fsRoot = path.parse(cwd).root;
+		const rootProbe = createSerializablePreparationBinding({ namespace: "test.root-probe" }, (v) => typeof v === "boolean");
+		const probeInvocation: ToolInvocation = {
+			executor: "probe",
+			filesystemRoot: fsRoot,
+			filesystem: async (view) => {
+				const found = await view.prepare!(
+					rootProbe,
+					"root-git",
+					async (inputs) => ({ value: await inputs.exists!(path.join(fsRoot, ".git")), bytes: 1, dispose() {} }),
+					async (value) => value,
+				);
+				return { result: { content: [fauxText(String(found))], details: {} }, isError: false };
+			},
+		};
+		const probeAction = PI_ACTION_SEMANTICS.buildKey("read", { path: "late" }, cwd, "probe", {
+			fingerprint: "probe",
+			context: probeInvocation,
+		})!;
+		const probeBranch = await branches.speculation.execute({
+			action: probeAction, cwd, callID: "probe-root", signal: new AbortController().signal,
+			tool: readTool, toolName: "read", args: { path: "late" },
+		});
+		try {
+			expect((probeBranch.output!.result as { content: { text: string }[] }).content[0]?.text).toMatch(/^(true|false)$/);
+		} finally {
+			await probeBranch.dispose();
+		}
 	} finally {
 		await session.close();
 		await sandbox.dispose();
