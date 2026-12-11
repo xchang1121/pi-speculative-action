@@ -65,12 +65,7 @@ export const DEFAULT_SPECULATIVE_CONFIG = deepFreeze({
 	},
 	pattern: {
 		enabled: false,
-		multiStepEnabled: true,
-		maxContextLength: 4,
-		beamWidth: 4,
-		maxPredictionDepth: 6,
-		maxFutureGap: 2,
-		maxPatterns: 4096,
+		maxCandidates: 4,
 	},
 	subcomputation: {
 		exposeToControlledProcesses: false,

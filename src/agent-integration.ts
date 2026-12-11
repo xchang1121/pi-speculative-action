@@ -358,12 +358,6 @@ export interface CreateSpeculativeActionHostOptions extends DrafterModelOptions 
 	readonly executionWorlds?: readonly AgentExecutionWorld[];
 	/** Dynamic policy for speculative execution and the public Host's native route; resource observation stays independent. */
 	readonly speculativeExecutionWorldEnabled?: (backend: string) => boolean;
-	/** Optional persistence root for workspace-hashed PatternAware state. */
-	readonly patternStateDirectory?: string;
-	/** The configured owner already reserved the store directory; publication may not recreate it. */
-	readonly patternStoreReservedRoot?: boolean;
-	/** Stable logical workspace identity when physical checkout paths are ephemeral. */
-	readonly patternWorkspaceIdentity?: string;
 	/** Optional injected store, primarily for embedding and deterministic tests. */
 	readonly patternStore?: PatternAwareStore | Promise<PatternAwareStore>;
 	readonly onEvent?: (event: SpeculativeActionEvent<string>) => void | Promise<void>;
@@ -598,9 +592,6 @@ function assembleAgentExecutionHost(
 		sessionID,
 		cwd: options.cwd,
 		actionSemantics,
-		stateDirectory: options.patternStateDirectory,
-		reservedRoot: options.patternStoreReservedRoot,
-		workspaceIdentity: options.patternWorkspaceIdentity,
 		store: options.patternStore,
 	});
 	const drafterPlans = createDrafterPlanSource({

@@ -7,8 +7,8 @@ import os from "node:os";
 import path from "node:path";
 import { createWriteTool } from "@earendil-works/pi-coding-agent";
 import { expect, test } from "vitest";
-import { patternAwareSettings } from "../src/pattern-aware.ts";
 import { resolveSpeculativeConfig } from "../src/config-schema.ts";
+import { createActorForkPlanSource } from "../src/self-speculation.ts";
 import { toolSpeedup } from "../src/task-timing.ts";
 import { createLinuxProcessBenchmark, holdOwnedProcessPublication, patternProcessHost, textOutput } from "./linux-process-fixture.ts";
 
@@ -34,17 +34,30 @@ async function chainWorld(files: readonly (readonly [string, string])[], loops: 
 		const route = await fixture.prepareActorReplay();
 		const writer = createWriteTool(workspace);
 		const tools = [fixture.tool, writer];
+		const fork = createActorForkPlanSource();
 		const { host, events, start } = patternProcessHost(
 			fixture, "chain",
-			{ candidateLimit: 4, maxConcurrentActions: 4, prepareObservedOperations: true, patternAware: patternAwareSettings({ enabled: true, multiStepEnabled: false }) },
 			{
+				candidateLimit: 4,
+				maxConcurrentActions: 4,
+				prepareObservedOperations: true,
+				patternAware: { enabled: false },
+				selfSpeculation: { enabled: true, forkEnabled: true, forkActionEnabled: true, forkTransport: "sidecar" },
+			},
+			{
+				actorForkPlanSource: fork,
 				executionWorlds: [fixture.world, fixture.workspaceSandbox.createExecutionWorld()],
 				config: resolveSpeculativeConfig({ processReuse: { actorObservationMode: "provenance", replayAcceptedTaints: ["clock", "random", "pid_observation", "descriptor_observation"] } }),
 			},
 			tools,
 		);
-		const step = async (turnID: string, call: string | { readonly path: string; readonly content: string }, think: number | (() => Promise<unknown>), during?: string) => {
+		const step = async (turnID: string, call: string | { readonly path: string; readonly content: string }, think: number | (() => Promise<unknown>), during?: string, speculativeCommand?: string) => {
+			fork.startTurn(turnID);
 			await start(turnID, undefined, "chain");
+			if (speculativeCommand) {
+				fork.publish(turnID, [{ id: `fork-${turnID}`, calls: [{ id: `spec-${turnID}`, index: 0, tool: fixture.tool.name, input: { command: speculativeCommand } }] }]);
+				await expect.poll(() => events.some((e) => e.type === "candidate" && e.turnID === turnID && e.state.status === "running"), { timeout: 10_000 }).toBe(true);
+			}
 			await (typeof think === "number" ? sleep(think) : think());
 			if (during) execSync(during, { cwd: workspace, shell: "/bin/bash" });
 			const before = fixture.backend.actorMetrics();
@@ -84,11 +97,7 @@ test.skipIf(process.platform !== "linux")("reuse chain", { timeout: 3_600_000 },
 			await host.dispose();
 			await fixture.dispose();
 		});
-		for (let index = 0; index < 3; index++) {
-			await step(`learn-${index}-a`, scenario.first, 0);
-			await step(`learn-${index}-b`, scenario.next, 1500);
-		}
-		await step("measured-a", scenario.first, 0);
+		await step("measured-a", scenario.first, 0, undefined, scenario.next);
 		if (scenario.detour) await step("detour", scenario.detour, scenario.think ?? 4000);
 		const command = (scenario.actual ?? scenario.next).replace("WORKSPACE", workspace);
 		const measured = await step(

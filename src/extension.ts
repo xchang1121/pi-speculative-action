@@ -47,7 +47,6 @@ import {
 	ProcessExecutionCoordinator,
 	type ProcessRouteSnapshot,
 } from "./linux-process-world.ts";
-import { patternAwarePersistenceFile } from "./pattern-aware.ts";
 import {
 	createClosedSearchProfile,
 	createPiToolDefinitions,
@@ -68,7 +67,7 @@ import {
 	toolSpeedup,
 	type SpeculativeTraceSummary,
 } from "./task-timing.ts";
-import { resolvePatternWorkspaceIdentity, WorkspaceSandboxService } from "./workspace-sandbox.ts";
+import { WorkspaceSandboxService } from "./workspace-sandbox.ts";
 const STATUS_KEY = "speculative-action";
 const ACTOR_REQUEST_ID_HEADER = "x-speculation-actor-id";
 export type EffectiveSpeculativeActionSettings = ReturnType<typeof normalizeSpeculativeActionSettings>;
@@ -353,7 +352,6 @@ async function installController(
 		fetch: dependencies.selfSpeculationFetch,
 	});
 	const piToolSettings = loadPiToolSettings(context);
-	const patternWorkspaceIdentity = await resolvePatternWorkspaceIdentity(context.cwd);
 	const primaryExecutionWorlds = configuration.run(
 		() =>
 			dependencies.createExecutionWorlds?.({
@@ -365,11 +363,7 @@ async function installController(
 	let storeRoot =
 		configuration.current.storage.root ?? path.join(getAgentDir(), "speculative-action", "process-reuse");
 	try {
-		await Promise.all(
-			[storeRoot, path.dirname(patternAwarePersistenceFile(patternWorkspaceIdentity, getAgentDir()))].map(
-				(root) => mkdir(root, { recursive: true, mode: 0o700 }),
-			),
-		);
+		await mkdir(storeRoot, { recursive: true, mode: 0o700 });
 		storeRoot = await realpath(storeRoot);
 	} catch {
 		/* An unavailable cache cannot prevent the original tools from running. */
@@ -509,9 +503,6 @@ async function installController(
 		provenanceStore: processBackend.store,
 		speculativeExecutionWorldEnabled,
 		actorForkPlanSource: selfSpeculation.actorForkPlanSource,
-		patternStateDirectory: getAgentDir(),
-		patternStoreReservedRoot: true,
-		patternWorkspaceIdentity,
 		onEvent: (event) => {
 			currentMetrics = reduceSpeculativeTrace(currentMetrics, event);
 			renderFooter();

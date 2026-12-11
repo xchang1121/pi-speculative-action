@@ -67,7 +67,6 @@ export function patternProcessHost(
 	const events: SpeculativeActionEvent<string>[] = [];
 	const patternStore = new PatternAwareStore(
 		patternAwareSettings(settings.patternAware),
-		undefined,
 		patternAwareActionSemantics(PI_ACTION_SEMANTICS, fixture.workspace),
 	);
 	const host = createAgentExecutionHost(sessionID, {

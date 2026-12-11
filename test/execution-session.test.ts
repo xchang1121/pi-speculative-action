@@ -529,15 +529,13 @@ test("a five-method session drives all call generators and streaming preview, in
 		release: () => {}, flush: vi.fn(async () => {}), close: vi.fn(async () => {}),
 	};
 	const fork = createActorForkPlanSource();
-	const policy = { ...PATTERN_AWARE_DEFAULTS, enabled: true, maxFutureGap: 0, maxContextLength: 1, multiStepEnabled: false };
+	const policy = { ...PATTERN_AWARE_DEFAULTS, enabled: true };
 	const store = new PatternAwareStore(policy);
-	for (let i = 0; i < 8; i++) {
-		const fact = { sessionID: String(i), turnID: "learn", durationMs: 1, outcome: "success" as const };
-		store.observe({ ...fact, tool: "catalog", input: {}, outputPaths: [i + ".txt"] });
-		store.observe({ ...fact, tool: "read", input: { path: i + ".txt" } });
-		store.finishSession(String(i));
-	}
-	store.observe({ sessionID: "live", turnID: "previous", tool: "catalog", input: {}, durationMs: 1, outcome: "success", outputPaths: ["learned.txt"] });
+	const fact = { sessionID: "0", turnID: "learn", outcome: "success" as const };
+	store.observe({ ...fact, tool: "catalog", input: {}, outputPaths: ["0.txt"] });
+	store.observe({ ...fact, tool: "read", input: { path: "0.txt" } });
+	store.finishSession("0");
+	store.observe({ sessionID: "live", turnID: "previous", tool: "catalog", input: {}, outcome: "success", outputPaths: ["learned.txt"] });
 	const credit = vi.spyOn(store, "settled");
 	const host = systemHost("/virtual", [createReadTool("/virtual")], {
 		executionSession: session, patternStore: store, actorForkPlanSource: fork,
@@ -855,27 +853,37 @@ test("exclusive_branch enforces preparation/unadoptable fast-abort, in-flight jo
 		await session.close();
 	}
 });
-test("pattern_aware learns observation resource coverage across varying slice args without suppressing drafter", () => {
+test("pattern_aware preheats observation file-input coverage and suppresses zero-hit rules on feedback", () => {
 	const cwd = process.cwd();
-	const store = new PatternAwareStore(PATTERN_AWARE_DEFAULTS, undefined, patternAwareActionSemantics(PI_ACTION_SEMANTICS, cwd));
+	const store = new PatternAwareStore(PATTERN_AWARE_DEFAULTS, patternAwareActionSemantics(PI_ACTION_SEMANTICS, cwd));
 	for (const [turn, file, extra] of [
 		["t1", "a.ts", {}],
 		["t2", "b.ts", { offset: 120, limit: 60 }],
 		["t3", "c.ts", { offset: 10, limit: 50 }],
 	] as const) {
-		store.observe({ sessionID: "s1", turnID: turn + "a", tool: "bash", input: { command: "grep " + file }, outcome: "success", outputPaths: [file], durationMs: 5 });
-		store.observe({ sessionID: "s1", turnID: turn + "b", tool: "read", input: { path: file, ...extra }, outcome: "success", durationMs: 2 });
+		store.observe({ sessionID: "s1", turnID: turn + "a", tool: "bash", input: { command: "grep " + file }, outcome: "success", outputPaths: [file] });
+		store.observe({ sessionID: "s1", turnID: turn + "b", tool: "read", input: { path: file, ...extra }, outcome: "success" });
 	}
-	store.observe({ sessionID: "s1", turnID: "t4a", tool: "bash", input: { command: "grep d.ts" }, outcome: "success", outputPaths: ["d.ts"], durationMs: 5 });
+	store.observe({ sessionID: "s1", turnID: "t4a", tool: "bash", input: { command: "grep d.ts" }, outcome: "success", outputPaths: ["d.ts"] });
 	const [cand] = store.predict("s1");
-	expect(cand).toMatchObject({ tool: "read", input: { path: "d.ts" }, inputCoverage: true, horizon: 0 });
-	const [afterCand] = store.predictAfterBatch("s1", [{ sessionID: "s1", turnID: "t5a", tool: "bash", input: { command: "grep e.ts" }, outcome: "success", outputPaths: ["e.ts"], durationMs: 5 }]);
-	expect(afterCand).toMatchObject({ tool: "read", input: { path: "e.ts" }, horizon: 1, latestHorizon: 1, inputCoverage: true });
-	for (let i = 0; i < 3; i++)
-		store.settled(cand!.patternID, { prediction: { id: "p" + i, source: "pattern_aware", proposalID: "g", actionID: "a" }, observation: "observed", actorAction: { id: "x", sequence: i + 1, turnID: "t" }, match: { matched: false } }, true);
-	for (let i = 0; i < 2; i++)
-		store.settled(cand!.patternID, { prediction: { id: "m" + i, source: "pattern_aware", proposalID: "g", actionID: "a" }, observation: "observed", actorAction: { id: "x", sequence: i + 4, turnID: "t" }, match: { matched: false } }, false);
-	expect(store.predict("s1")[0]?.score).toBeGreaterThan(0);
+	expect(cand).toMatchObject({ tool: "read", input: { path: "d.ts" }, inputCoverage: true, horizon: 0, depth: 1 });
+	const [afterCand] = store.predictAfterBatch("s1", [{ sessionID: "s1", turnID: "t5a", tool: "bash", input: { command: "grep e.ts" }, outcome: "success", outputPaths: ["e.ts"] }]);
+	expect(afterCand).toMatchObject({ tool: "read", input: { path: "e.ts" }, horizon: 1, latestHorizon: 1, inputCoverage: true, depth: 1 });
+	// Already-read file is not re-emitted until a mutation invalidates readFiles.
+	store.observe({ sessionID: "s1", turnID: "t5b", tool: "bash", input: { command: "grep a.ts" }, outcome: "success", outputPaths: ["a.ts"] });
+	expect(store.predict("s1")).toEqual([]);
+	store.observe({ sessionID: "s1", turnID: "t5c", tool: "edit", input: { path: "a.ts" }, outcome: "success" });
+	store.observe({ sessionID: "s1", turnID: "t5d", tool: "bash", input: { command: "grep a.ts" }, outcome: "success", outputPaths: ["a.ts"] });
+	expect(store.predict("s1")[0]).toMatchObject({ tool: "read", input: { path: "a.ts" } });
+	// Feedback: a rule with hits stays active; a rule with zero hits and a miss is suppressed.
+	store.settled(cand!.patternID, { prediction: { id: "p1", source: "pattern_aware", proposalID: "g", actionID: "a" }, observation: "observed", actorAction: { id: "x", sequence: 1, turnID: "t" }, match: { matched: false } }, true);
+	store.settled(cand!.patternID, { prediction: { id: "m1", source: "pattern_aware", proposalID: "g", actionID: "a" }, observation: "observed", actorAction: { id: "x", sequence: 2, turnID: "t" }, match: { matched: false } }, false);
+	expect(store.predict("s1")).toHaveLength(1);
+	store.observe({ sessionID: "s1", turnID: "t6a", tool: "find", input: {}, outcome: "success", outputPaths: ["f.ts"] });
+	const [findCand] = store.predict("s1");
+	expect(findCand).toMatchObject({ tool: "read", input: { path: "f.ts" } });
+	store.settled(findCand!.patternID, { prediction: { id: "m2", source: "pattern_aware", proposalID: "g", actionID: "a" }, observation: "observed", actorAction: { id: "x", sequence: 3, turnID: "t" }, match: { matched: false } }, false);
+	expect(store.predict("s1")).toEqual([]);
 	const fork = createActorForkPlanSource();
 	fork.startTurn("t-defer");
 	fork.bindActorRequest("t-defer");
@@ -915,12 +923,12 @@ test("speculative observation preview reuses cached inputs from an earlier predi
 		expect(host.fallbacks).toEqual([]);
 	} finally { await host.dispose(); }
 });
-test("authoritative preview preempts speculative slots, adopted root writes allow post-release continuation, and pattern_aware separates templates from exact repeats", async () => {
+test("authoritative preview preempts speculative slots, adopted root writes allow post-release continuation, and pattern_aware only preheats regular observation files", async () => {
 	const store = new PatternAwareStore(PATTERN_AWARE_DEFAULTS);
-	store.observe({ sessionID: "p", turnID: "t1", tool: "grep", input: { pattern: "x" }, outputPaths: ["a.ts"], durationMs: 1, outcome: "success" });
-	store.observe({ sessionID: "p", turnID: "t2", tool: "read", input: { path: "a.ts" }, durationMs: 1, outcome: "success" });
-	store.observe({ sessionID: "p", turnID: "t3", tool: "grep", input: { pattern: "y" }, outputPaths: ["b.ts"], durationMs: 1, outcome: "success" });
-	expect(store.predict("p")[0]).toMatchObject({ tool: "read", input: { path: "b.ts" }, horizon: 0 });
+	store.observe({ sessionID: "p", turnID: "t1", tool: "grep", input: { pattern: "x" }, outputPaths: ["a.ts"], outcome: "success" });
+	store.observe({ sessionID: "p", turnID: "t2", tool: "read", input: { path: "a.ts" }, outcome: "success" });
+	store.observe({ sessionID: "p", turnID: "t3", tool: "grep", input: { pattern: "y" }, outputPaths: ["b.ts"], outcome: "success" });
+	expect(store.predict("p")[0]).toMatchObject({ tool: "read", input: { path: "b.ts" }, horizon: 0, depth: 1 });
 	const slowStarted = Promise.withResolvers<void>();
 	const session = new LocalExecutionSession<string>({
 		settings: () => ({ maxConcurrentActions: 1, resourceCacheMaxEntries: 16, resourceCacheMaxBytes: 1 << 20 }),

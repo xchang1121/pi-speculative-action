@@ -1,297 +1,165 @@
 import { statSync } from "node:fs";
 import path from "node:path";
-import type { ActionKey, ActionSemanticsRegistry } from "./action-semantics.ts";
+import type { ActionSemanticsRegistry } from "./action-semantics.ts";
 import type { AgentRuntime, AgentRuntimeEvents, AgentStartInput } from "./agent-integration.ts";
+import type { CallGenerator, CompletedCall, GeneratorTurn } from "./call-generators.ts";
 import type { ToolSettlement } from "./execution-world.ts";
 import {
-	acquirePatternAwareStore,
+	extractOutputRegularFiles,
 	patternAwareActionSemantics,
-	patternAwareAnalyzerKey,
 	patternAwareSettings,
-	projectPatternAwareObservation,
+	PatternAwareStore,
 	type PatternAwareCandidate,
 	type PatternAwareEventInput,
 	type PatternAwareSettings,
-	type PatternAwareStore,
-	type PatternAwareStoreLease,
 } from "./pattern-aware.ts";
 import { stableValueHash } from "./primitives.ts";
 import { SourceRequestSuppressed, type SpeculativeActionSettings } from "./settlement.ts";
-import { RuntimeLifecycleLane } from "./runtime-lifecycle.ts";
-import type { CallGenerator, CompletedCall, GeneratorTurn } from "./call-generators.ts";
+
 const PATTERN_ID_HASH_LENGTH = 16;
+
 export interface PatternPlanSourceController {
 	readonly source: CallGenerator;
 	readonly connect: (runtime: AgentRuntime) => () => void;
 	readonly dispose: () => Promise<void>;
 }
+
 export function createPatternPlanSource({
 	sessionID,
 	cwd,
 	actionSemantics,
-	stateDirectory,
-	reservedRoot,
-	workspaceIdentity,
 	store: providedStore,
 }: {
 	readonly sessionID: string;
 	readonly cwd: string;
 	readonly actionSemantics: ActionSemanticsRegistry;
-	readonly stateDirectory?: string;
-	readonly reservedRoot?: boolean;
-	readonly workspaceIdentity?: string;
 	readonly store?: PatternAwareStore | Promise<PatternAwareStore>;
 }): PatternPlanSourceController {
 	cwd = path.resolve(cwd);
-	const patternActionSemantics = patternAwareActionSemantics(
+	const semantics = patternAwareActionSemantics(
 		actionSemantics,
 		cwd,
-		(target) => statSync(path.resolve(cwd, target), { throwIfNoEntry: false }) !== undefined,
+		(target) => statSync(path.resolve(cwd, target), { throwIfNoEntry: false })?.isFile() === true,
 	);
-	let openedStore:
-		| {
-				readonly key: string;
-				readonly lease: Promise<PatternAwareStoreLease>;
-		  }
-		| undefined;
-	const ownedStores = new Map<string, Promise<PatternAwareStoreLease>>();
-	const lifecycle = new RuntimeLifecycleLane();
+	const defaultStore = providedStore ? undefined : new PatternAwareStore(patternAwareSettings(undefined), semantics);
+	const resolveStore = (): Promise<PatternAwareStore> => Promise.resolve(providedStore ?? defaultStore!);
 	const turns = new Map<string, Map<number, PatternAwareEventInput>>();
 	const generators = new WeakMap<AgentStartInput, GeneratorTurn>();
 	const emittedByTurn = new WeakMap<GeneratorTurn, Set<string>>();
 	const peerSignaturesByTurn = new WeakMap<GeneratorTurn, Set<string>>();
-	let analysisTail: Promise<void> = Promise.resolve();
-	const sourceSettings = (settings: SpeculativeActionSettings): PatternAwareSettings => {
-		const pattern = patternAwareSettings(settings.sourceConfig?.patternAware);
-		return pattern;
-	};
-	const resolveStore = async (patternSettings: PatternAwareSettings): Promise<PatternAwareStore> => {
-		if (providedStore) return providedStore;
-		const configurationKey = patternAwareAnalyzerKey(patternSettings);
-		if (!openedStore || openedStore.key !== configurationKey) {
-			const previous = openedStore;
-			const retained = ownedStores.get(configurationKey);
-			const opening = {
-				key: configurationKey,
-				lease: Promise.resolve().then(async () => {
-					if (previous)
-						await previous.lease.then(({ store }) => store.finishSession(sessionID)).catch(() => undefined); // Failed loading cannot poison the next analyzer.
-					return (
-						retained ??
-						acquirePatternAwareStore(
-							workspaceIdentity ?? cwd,
-							patternSettings,
-							stateDirectory,
-							patternActionSemantics,
-							reservedRoot,
-						)
-					);
-				}),
-			};
-			// Predictions retain their analyzer for late feedback, including after returning to this configuration.
-			if (!retained) ownedStores.set(configurationKey, opening.lease);
-			openedStore = opening;
-			void opening.lease.catch(() => {
-				if (ownedStores.get(configurationKey) === opening.lease) ownedStores.delete(configurationKey);
-				if (openedStore === opening) openedStore = undefined;
-			});
-		}
-		return (await openedStore.lease).store;
-	};
-	const predictionStore = async (settings: PatternAwareSettings, signal?: AbortSignal) => {
-		await analysisTail;
-		if (signal?.aborted) return;
-		const store = await resolveStore(settings);
-		return signal?.aborted ? undefined : store;
-	};
-	const flushStores = async (finish = false): Promise<void> => {
-		await analysisTail;
-		const stores = providedStore
-			? [Promise.resolve(providedStore)]
-			: [...ownedStores.values()].map(async (lease) => (await lease).store);
-		const results = await Promise.allSettled(
-			stores.map(async (pending) => {
-				const store = await pending;
-				if (finish) store.finishSession(sessionID);
-				await store.flush();
-			}),
-		);
-		const failure = results.find((result) => result.status === "rejected");
-		if (failure) throw failure.reason;
-	};
+	const sourceSettings = (settings: SpeculativeActionSettings): PatternAwareSettings =>
+		patternAwareSettings(settings.sourceConfig?.patternAware);
+
 	const eventData = (
 		tool: string,
 		input: Readonly<Record<string, unknown>>,
 		output: ToolSettlement | undefined,
-		durationMs: number,
 		patternIdentity?: string,
 	) => {
-		const facts = projectPatternAwareObservation(
-			output?.result,
-			{ tool, input, failed: output?.isError },
-			cwd,
-		);
-		const exit = output?.exitCode === undefined ? undefined : `exit:${output.exitCode}`;
+		const outputPaths = extractOutputRegularFiles(output?.result, input, cwd);
 		return {
 			tool,
 			...(patternIdentity ? { patternIdentity } : {}),
 			input: structuredClone(input),
-			durationMs,
-			...facts,
+			...(outputPaths ? { outputPaths } : {}),
 			outcome: output?.isError ? ("failure" as const) : ("success" as const),
-			...(output?.isError
-				? { errorClass: [exit, facts.errorClass].filter(Boolean).join(" ") || "failed" }
-				: {}),
-			...(typeof input.operation === "string" ? { operation: input.operation } : {}),
 		};
 	};
-	const predictedEvent = (
-		startInput: AgentStartInput,
-		key: ActionKey,
-		output: ToolSettlement,
-		durationMs: number,
-		identities?: Readonly<Record<string, string>>,
-	): PatternAwareEventInput => {
-		return {
-			sessionID: startInput.sessionID,
-			turnID: startInput.turnID,
-			...eventData(
-				key.tool,
-				key.input,
-				output,
-				durationMs,
-				identities && Object.hasOwn(identities, key.tool)
-					? identities[key.tool]
-					: key.semantics?.patternIdentity,
-			),
-			schemaHash: key.schemaHash,
-			learnTarget: false,
-		};
-	};
+
 	const emit = async (
 		turn: GeneratorTurn,
 		store: PatternAwareStore,
 		candidates: readonly PatternAwareCandidate[],
 		group: string,
-		after?: string,
 	) => {
 		let emitted = emittedByTurn.get(turn);
 		if (!emitted) emittedByTurn.set(turn, (emitted = new Set()));
-		const foreground = candidates.filter((c) => {
+		const fresh = candidates.filter((c) => {
 			if (emitted.has(c.actionIdentity)) return false;
 			emitted.add(c.actionIdentity);
 			return true;
 		});
-		if (!foreground.length) return;
+		if (!fresh.length) return;
 		await Promise.all(
-			foreground.map(async (c) => {
-				const id = patternPredictionID(c.actionIdentity, group);
-				const issued = await turn.issue(
-					{
-						...c,
-						group,
-						id,
-						source: "pattern_aware",
-						onFeedback: (settlement, served) => {
-							for (const support of c.supportingPatternIDs) store.settled(support, settlement, served);
-						},
+			fresh.map((c) =>
+				turn.issue({
+					...c,
+					group,
+					id: patternPredictionID(c.actionIdentity, group),
+					source: "pattern_aware",
+					onFeedback: (settlement, served) => {
+						for (const support of c.supportingPatternIDs) store.settled(support, settlement, served);
 					},
-					{ after },
-				);
-					if (!issued) return;
-					void issued.run.completion
-						.then(async (result) => {
-							const contSignal = turn.continuationSignal ?? turn.signal;
-							if (result.status !== "completed" || contSignal.aborted) return;
-							const policy = sourceSettings(turn.settings);
-							if (
-								!policy.multiStepEnabled ||
-								c.continuation.visitedPatternIDs.length >= policy.maxPredictionDepth
-							)
-								return;
-							const event = predictedEvent(
-								turn.startInput,
-								issued.key,
-								result.output,
-								result.toolExecution.completedAt - result.toolExecution.startedAt,
-								turn.data.patternIdentities,
-							);
-							const next = await store.continue(
-								c.continuation,
-								event,
-								turn.data.schemaHashes,
-								false,
-								policy,
-								turn.data.patternIdentities,
-							);
-							if (next.length)
-								await emit(turn, store, next, id, issued.effect === "observation" ? after : issued.run.runID);
-						})
-						.catch(() => {});
-			}),
+				}),
+			),
 		);
 	};
+
 	const source: CallGenerator = {
 		async start(turn) {
 			generators.set(turn.startInput, turn);
 			const policy = sourceSettings(turn.settings);
 			if (!turn.settings.enabled || !policy.enabled) return;
 			await turn.request("pattern_aware", "proposal", turn.signal, async () => {
-				const store = await predictionStore(policy, turn.signal);
-				if (!store) return 0;
-				const candidates = await store.predict(sessionID, turn.data.schemaHashes, policy, turn.data.patternIdentities);
+				const store = await resolveStore();
+				if (turn.signal.aborted) return 0;
+				const candidates = store.predict(sessionID, turn.data.schemaHashes, policy, turn.data.patternIdentities);
 				if (!candidates.length)
-					throw new SourceRequestSuppressed({ stage: "source",
-						code: store.patternCount ? "no_foreground_match" : "pattern_pool_empty" });
+					throw new SourceRequestSuppressed({
+						stage: "source",
+						code: store.patternCount ? "no_foreground_match" : "pattern_pool_empty",
+					});
 				await emit(turn, store, candidates, "pattern:" + turn.startInput.turnID);
 				return candidates.length;
 			});
 		},
-		async peers(turn, source, calls: readonly CompletedCall[]) {
+		async peers(turn, peerSource, calls: readonly CompletedCall[]) {
 			const policy = sourceSettings(turn.settings);
 			if (
-				(source !== "actor_preview" && source !== "self-speculation") ||
+				(peerSource !== "actor_preview" && peerSource !== "self-speculation") ||
 				!policy.enabled ||
-				!policy.multiStepEnabled ||
 				!turn.settings.enabled ||
-				!calls.length
+				!calls.length ||
+				calls.some((p) => p.effect !== "observation")
 			)
 				return;
 			const contSignal = turn.continuationSignal ?? turn.signal;
-			const store = await predictionStore(policy, contSignal);
-			if (!store) return;
+			if (contSignal.aborted) return;
+			const store = await resolveStore();
+			if (contSignal.aborted) return;
 			let peerSeen = peerSignaturesByTurn.get(turn);
 			if (!peerSeen) peerSignaturesByTurn.set(turn, (peerSeen = new Set()));
-			const events = calls.map((p) =>
-				predictedEvent(turn.startInput, p.key, p.output, 0, turn.data.patternIdentities),
-			);
-			const sig = stableValueHash(
-				events.map((e, i) => [
-					e.tool, e.patternIdentity, e.outcome, e.operation, e.errorClass,
-					e.outputPaths, e.outputLocations, calls[i]!.key.resources,
-				]),
-			);
+			const events = calls.map((p): PatternAwareEventInput => ({
+				sessionID: turn.startInput.sessionID,
+				turnID: turn.startInput.turnID,
+				...eventData(
+					p.key.tool,
+					p.key.input,
+					p.output,
+					turn.data.patternIdentities && Object.hasOwn(turn.data.patternIdentities, p.key.tool)
+						? turn.data.patternIdentities[p.key.tool]
+						: p.key.semantics?.patternIdentity,
+				),
+				schemaHash: p.key.schemaHash,
+				learnTarget: false,
+			}));
+			const sig = stableValueHash(events.map((e, i) => [e.tool, e.outcome, e.outputPaths, calls[i]!.key.resources]));
 			if (peerSeen.has(sig)) return;
 			peerSeen.add(sig);
-			const group = "pattern:peer:" + calls.map((p) => p.run.runID).join(",");
-			const next = await store.predictAfterBatch(
+			const next = store.predictAfterBatch(
 				sessionID,
 				events,
 				turn.data.schemaHashes,
 				policy,
-				{
-					visitedPatternIDs: [group],
-					visitedActions: calls.map((p) => p.key.key),
-					baseHorizon: 1,
-				},
+				calls.map((p) => p.key.key),
 				turn.data.patternIdentities,
 			);
-			const writers = calls.filter((p) => p.effect !== "observation");
-			await emit(turn, store, next, group, writers.at(-1)?.run.runID);
+			await emit(turn, store, next, "pattern:peer:" + calls.map((p) => p.run.runID).join(","));
 		},
 	};
+
 	const observe = async (event: AgentRuntimeEvents["actor_observed"]) => {
-		const { settings, data, consumeInput, action, tool, concrete, output, durationMs, order } = event;
+		const { settings, data, consumeInput, action, tool, concrete, output, order } = event;
 		const schemaHash = action?.schemaHash ?? data.schemaHashes[tool];
 		const key = consumeInput.turnID;
 		let batch = turns.get(key);
@@ -303,22 +171,22 @@ export function createPatternPlanSource({
 				tool,
 				concrete,
 				output,
-				durationMs,
 				data.patternIdentities?.[tool] ?? action?.semantics?.patternIdentity,
 			),
 			schemaHash,
 			learnTarget: data.tools.has(tool),
 		});
 		const turn = generators.get(event.startInput);
-		if (turn && actionSemantics.definition(tool)?.effect === "workspace_mutation") emittedByTurn.delete(turn);
+		const store = await resolveStore();
+		if (actionSemantics.definition(tool)?.effect === "workspace_mutation") {
+			if (turn) emittedByTurn.delete(turn);
+			store.invalidateFiles(sessionID);
+		}
 		const policy = sourceSettings(settings);
 		const contSignal = turn ? (turn.continuationSignal ?? turn.signal) : undefined;
-		if (!turn || contSignal?.aborted || !settings.enabled || !policy.enabled || !policy.multiStepEnabled)
-			return;
-		const store = await predictionStore(policy, contSignal);
-		if (!store) return;
+		if (!turn || contSignal?.aborted || !settings.enabled || !policy.enabled) return;
 		const ordered = [...batch.entries()].sort(([a], [b]) => a - b).map(([, v]) => v);
-		const next = await store.predictAfterBatch(
+		const next = store.predictAfterBatch(
 			sessionID,
 			ordered,
 			data.schemaHashes,
@@ -328,62 +196,40 @@ export function createPatternPlanSource({
 		);
 		await emit(turn, store, next, "pattern:" + consumeInput.turnID + ":after");
 	};
-	const observeTurn = (
-		startInput: AgentStartInput,
-		settings: SpeculativeActionSettings,
-		terminal?: boolean,
-	): void => {
-		if (lifecycle.sealed) return;
+
+	const commitTurn = async (startInput: AgentStartInput, terminal?: boolean) => {
 		const key = startInput.turnID;
 		const batch = turns.get(key);
 		turns.delete(key);
-		const patternSettings = sourceSettings(settings);
-		// Only a completed turn contributes its authoritative batch; entry discards any stale batch.
-		const events =
-			terminal !== undefined && batch?.size
-				? [...batch.entries()].sort(([left], [right]) => left - right).map(([, event]) => event)
-				: [];
-		const hasWork = events.length > 0 || terminal === true;
-		if (!hasWork) return;
-		analysisTail = analysisTail
-			.then(() => new Promise<void>(setImmediate))
-			.then(async () => {
-				const store = await resolveStore(patternSettings);
-				if (events.length) store.observeBatch(events);
-				if (terminal) store.finishSession(startInput.sessionID, true);
-			})
-			.catch(() => {
-				// Optional learning cannot poison later observations or the Actor lifecycle.
-			});
+		if (terminal === undefined) return;
+		const store = await resolveStore();
+		if (batch?.size) {
+			const ordered = [...batch.entries()].sort(([a], [b]) => a - b).map(([, v]) => v);
+			store.observeBatch(ordered);
+		}
+		if (terminal) store.finishSession(startInput.sessionID);
 	};
+
 	return {
 		source,
 		connect: (runtime) =>
 			runtime.subscribe({
 				actor_observed: observe,
-				turn_started: ({ startInput, settings }) => observeTurn(startInput, settings),
-				turn_finished: async ({ startInput, settings, terminal }) => {
-					observeTurn(startInput, settings, terminal);
-					if (terminal) await lifecycle.run(() => flushStores());
+				turn_started: ({ startInput }) => {
+					turns.delete(startInput.turnID);
 				},
-				session_closed: () =>
-					lifecycle.run(async () => {
-						await lifecycle.drain();
-						await flushStores(true);
-					}),
+				turn_finished: ({ startInput, terminal }) => commitTurn(startInput, terminal),
+				session_closed: async () => {
+					(await resolveStore()).finishSession(sessionID);
+				},
 			}),
-		dispose: () =>
-			lifecycle.close(async () => {
-				await analysisTail;
-				await lifecycle.drain();
-				const leases = [...ownedStores.values()];
-				ownedStores.clear();
-				openedStore = undefined;
-				turns.clear();
-				await Promise.allSettled(leases.map(async (lease) => (await lease).release()));
-			}),
+		dispose: async () => {
+			turns.clear();
+			(await resolveStore()).finishSession(sessionID);
+		},
 	};
 }
+
 function patternPredictionID(actionIdentity: string, parentActionID = "root"): string {
 	return `pattern:${stableValueHash({ actionIdentity, parentActionID }).slice(0, PATTERN_ID_HASH_LENGTH)}`;
 }
