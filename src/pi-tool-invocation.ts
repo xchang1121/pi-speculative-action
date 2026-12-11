@@ -68,7 +68,7 @@ function qualifiedPi(): boolean {
 	const { strictHostVersionCheck, hostVersions } = speculativeConfig().runtime;
 	return !strictHostVersionCheck || hostVersions.includes(VERSION);
 }
-const GREP_BATCH_POLICY = Object.freeze({ minFiles: 16, initialFiles: 128, maxFiles: 512 });
+const GREP_MAX_BATCH_FILES = 512;
 const ASCII_UPPER_A = 0x41;
 const ASCII_UPPER_Z = 0x5a;
 const ASCII_CASE_DELTA = 0x20;
@@ -1052,20 +1052,43 @@ async function runCapturedGrep(
 		};
 		if (!view.prepare || !slice.some(Boolean)) return build(view, signal).then((r) => consume(r.value));
 		const key = JSON.stringify([slice, query.pattern, !!query.ignoreCase, !!query.literal]);
-		return view.prepare(engine.matchesBinding, key, build, consume, slice.length === 1 ? slice[0] : target, signal);
+		return view.prepare(
+			engine.matchesBinding,
+			key,
+			build,
+			consume,
+			slice.length === 1 ? slice[0] : (slice[0] ? path.dirname(slice[0]) : target),
+			signal,
+		);
 	};
 	const limit = Math.max(1, query.limit ?? limits.grepLimit);
 	const matches: GrepMatch[][] = [];
 	let found = 0;
 	const names = files.length ? files : [""]; // Still run rg to validate the expression on an empty search.
-	let batchSize = Math.min(GREP_BATCH_POLICY.initialFiles, Math.max(GREP_BATCH_POLICY.minFiles, limit));
-	while (matches.length < names.length && found < limit) {
+	const batches: string[][] = [];
+	for (let i = 0; i < names.length; ) {
+		const dir = names[i] ? path.dirname(names[i]!) : "";
+		let end = i + 1;
+		while (end < names.length && end - i < GREP_MAX_BATCH_FILES && (names[end] ? path.dirname(names[end]!) : "") === dir)
+			end++;
+		batches.push(names.slice(i, end));
+		i = end;
+	}
+	for (let b = 0; b < batches.length && found < limit; ) {
 		signal.throwIfAborted();
-		const slice = names.slice(matches.length, matches.length + batchSize);
-		batchSize = Math.min(GREP_BATCH_POLICY.maxFiles, batchSize * 2);
-		for (const rows of await matchesForBatch(slice)) {
-			matches.push(rows);
-			found += rows.length;
+		const wave: string[][] = [batches[b++]!];
+		let waveFiles = wave[0]!.length;
+		if (regexValidated) {
+			while (b < batches.length && waveFiles + batches[b]!.length <= GREP_MAX_BATCH_FILES) {
+				waveFiles += batches[b]!.length;
+				wave.push(batches[b++]!);
+			}
+		}
+		for (const batchRows of await Promise.all(wave.map(matchesForBatch))) {
+			for (const rows of batchRows) {
+				matches.push(rows);
+				found += rows.length;
+			}
 		}
 	}
 	return formatGrep(query, target, directory, files, matches, (file) => readSearchInput(view, file, charge));

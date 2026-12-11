@@ -966,6 +966,34 @@ test("captured grep prefilter skips disk writes for non-matching files while pre
 		expect(zero.text).toBe("No matches found");
 		expect(writeSpy).toHaveBeenCalledTimes(0);
 
+		await mkdir(path.join(f.root, "sub"), { recursive: true });
+		await writeFile(path.join(f.root, "sub", "nested.txt"), "needle_cross_root\n");
+		const sharedToken = await manager.capture(undefined, 1024 * 1024);
+		try {
+			writeSpy.mockClear();
+			const subHit = await inv.filesystem!(sharedToken.view!, {
+				args: { pattern: "needle_cross_root", path: path.join(f.root, "sub"), limit: 5 },
+				callID: "grep-sub",
+				signal: new AbortController().signal,
+			});
+			expect(subHit.result.content[0]?.type === "text" ? subHit.result.content[0].text : "").toContain(
+				"nested.txt:1: needle_cross_root",
+			);
+			expect(writeSpy).toHaveBeenCalledTimes(1);
+			writeSpy.mockClear();
+			const parentHit = await inv.filesystem!(sharedToken.view!, {
+				args: { pattern: "needle_cross_root", path: f.root, limit: 50 },
+				callID: "grep-parent",
+				signal: new AbortController().signal,
+			});
+			expect(parentHit.result.content[0]?.type === "text" ? parentHit.result.content[0].text : "").toContain(
+				"sub/nested.txt:1: needle_cross_root",
+			);
+			expect(writeSpy).toHaveBeenCalledTimes(0);
+		} finally {
+			await sharedToken.release();
+		}
+
 		await expect(run({ pattern: "*invalid_prefix", path: f.root, ignoreCase: false, literal: false })).rejects.toThrow();
 	} finally {
 		manager.close();
