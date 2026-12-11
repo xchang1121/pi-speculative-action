@@ -1284,8 +1284,18 @@ function assembleAgentExecutionHost(
 				.track(executionGateway.prewarm(options.cwd, startInput.tools.map((tool) => tool.name)))
 				.catch(() => {});
 		}
+		if (settings.enabled && settings.reuseEnabled !== false && settings.prepareObservedOperations && !workspaceCursorInit) {
+			workspaceCursorInit = observeResourceChanges(options.cwd)
+				.then((cursor) => {
+					if (closed) return Promise.resolve(cursor.release()).catch(() => {});
+					workspaceCursor ??= cursor;
+				})
+				.catch(() => undefined);
+			void pending.track(workspaceCursorInit).catch(() => {});
+		}
 	};
 	let workspaceCursor: import("./resource-version.ts").ResourceVersionToken | undefined;
+	let workspaceCursorInit: Promise<void> | undefined;
 	let maintenance = Promise.resolve();
 	const prepareOperations = (
 		turnID: string,
@@ -1306,6 +1316,7 @@ function assembleAgentExecutionHost(
 					!remembered.size
 				)
 					return;
+				if (workspaceCursorInit) await workspaceCursorInit;
 				const before = workspaceCursor;
 				workspaceCursor = await observeResourceChanges(options.cwd).catch(() => undefined);
 				const changed = before?.manager.changesSince(before);
@@ -1351,15 +1362,19 @@ function assembleAgentExecutionHost(
 					})),
 				);
 				if (closed) return;
-				// Cancel any active prepared run whose inputs were just invalidated by this mutation.
-				for (const { entry: [id], stale } of checked) {
-					if (!stale) continue;
-					const runningId = activePreparedRuns.get(id);
-					if (runningId) {
-						activePreparedRuns.delete(id);
-						supersededPreparedRuns.add(runningId);
-						unreleased.delete(runningId);
-						local.evictRun(runningId);
+				// Cancel any active prepared run only when workspace inputs actually changed since it started.
+				const workspaceMutated = Boolean(dirtyPaths.size || changed?.uncertain || (write && !before));
+				if (workspaceMutated) {
+					for (const { entry: [id], stale } of checked) {
+						if (!stale) continue;
+						const runningId = activePreparedRuns.get(id);
+						if (runningId) {
+							activePreparedRuns.delete(id);
+							supersededPreparedRuns.add(runningId);
+							unadoptedPrepared.delete(id);
+							unreleased.delete(runningId);
+							local.evictRun(runningId);
+						}
 					}
 				}
 				const preparedCommandKeys = new Set<string>();
@@ -1402,7 +1417,7 @@ function assembleAgentExecutionHost(
 						});
 						calls.set(call, { tool, turnID, binding: { action: op }, rejections: [] });
 					}
-					const run = measured(call, () => local.speculate(call));
+					const run = measured(call, () => local.speculate(call, { background: true }));
 					unreleased.add(run.runID);
 					activePreparedRuns.set(id, run.runID);
 					unadoptedPrepared.add(id);

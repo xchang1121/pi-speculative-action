@@ -121,7 +121,9 @@ export function createResourceSnapshotExecutionWorld(
 		isolation: "resource_snapshot",
 		observation: {
 			...route,
-			inputsOnly: () => true,
+			inputsOnly: (request) =>
+				Boolean((request.executionContext as ToolInvocation | undefined)?.captureInputs) ||
+				request.effect !== "unbounded",
 			capture: async (context) => {
 				const invocation =
 					context.executionContext ?? (context.action?.executionContext as ToolInvocation | undefined);

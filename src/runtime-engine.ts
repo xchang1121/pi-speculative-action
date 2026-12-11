@@ -261,6 +261,7 @@ interface Entry<Output> extends CandidateStoreEntry {
 	phase: EntryPhase;
 	startedAt?: number;
 	detached?: boolean;
+	background?: boolean;
 	authoritative?: boolean;
 	preparing?: boolean;
 	executionReadyAt?: number;
@@ -465,8 +466,11 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		}
 		return evicted;
 	}
-	private ensureCapacity(authoritative = false): boolean {
+	private ensureCapacity(authoritative = false, background = false): boolean {
 		while (this.atCapacity() && this.evictRunning((entry) => Boolean(entry.detached) && !entry.authoritative, 1)) {}
+		if (!background) {
+			while (this.atCapacity() && this.evictRunning((entry) => Boolean(entry.background), 1, true)) {}
+		}
 		if (authoritative) {
 			while (this.atCapacity() && this.evictRunning((entry) => !entry.authoritative, 1, true)) {}
 		}
@@ -1017,9 +1021,10 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 
 	speculate(
 		call: ExecutionCall,
-		options: { after?: string; signal?: AbortSignal } = {},
+		options: { after?: string; signal?: AbortSignal; background?: boolean } = {},
 	): SpeculativeRun<Output> {
 		const authoritative = this.hooks.authoritative?.(call) === true;
+		const background = options.background === true && !authoritative;
 		const id = this.nextID();
 		const controller = new AbortController();
 		const rawParent = options.after ? this.handles.get(options.after) : undefined;
@@ -1080,7 +1085,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					if (!key) return { status: "rejected", reason: "action_not_keyable" };
 					let base: Entry<Output> | undefined;
 					if (parent) {
-						if (!parent.settled && !this.ensureCapacity(authoritative))
+						if (!parent.settled && !this.ensureCapacity(authoritative, background))
 							return { status: "rejected", reason: "concurrency_limit" };
 						const ready = await waitForCompletion(parent.completion, signal);
 						if (ready.status !== "completed" || ready.value.status !== "completed" || !parent.entry)
@@ -1137,7 +1142,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 						this.admitting.set(key.key, waiting);
 					}
 					if (
-						!this.ensureCapacity(authoritative) &&
+						!this.ensureCapacity(authoritative, background) &&
 						!this.pool.lookup(key, false).some(({ entry }) => entry.parent === base && !seen.has(entry))
 					)
 						return { status: "rejected", reason: "concurrency_limit" };
@@ -1176,16 +1181,18 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 						)?.entry;
 					let entry = existing;
 					if (!entry) {
-						if (!this.ensureCapacity(authoritative)) return { status: "rejected", reason: "concurrency_limit" };
+						if (!this.ensureCapacity(authoritative, background)) return { status: "rejected", reason: "concurrency_limit" };
 						entry = this.makeEntry(call, key, route, id);
 						entry.parent = base;
 						if (authoritative) entry.authoritative = true;
+						if (background) entry.background = true;
 						this.pool.insert(entry);
 						this.running.add(entry);
 						this.attach(handle, entry);
 						this.lifetime.track(this.run(entry, branch));
 					} else {
 						if (authoritative) entry.authoritative = true;
+						if (!background) entry.background = false;
 						this.attach(handle, entry);
 					}
 					admitted();

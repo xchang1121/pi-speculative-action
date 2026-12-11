@@ -527,6 +527,7 @@ async function installController(
 				processBackend.prewarm();
 				workspaceSandbox.prewarm(context.cwd);
 			}
+			if (currentSettings.enabled && currentSettings.selfSpeculation.enabled) selfSpeculation.prewarm();
 			const preparations = [
 				closedSearchEnabled() ? prepareSearch() : undefined,
 				Promise.resolve().then(() => host.executionWorldDiagnostics(refresh)),

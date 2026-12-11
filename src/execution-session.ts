@@ -27,7 +27,10 @@ export interface SpeculativeRun<Output> {
 }
 
 export interface ExecutionSession<Output> {
-	speculate(call: ExecutionCall, options?: { after?: string; signal?: AbortSignal }): SpeculativeRun<Output>;
+	speculate(
+		call: ExecutionCall,
+		options?: { after?: string; signal?: AbortSignal; background?: boolean },
+	): SpeculativeRun<Output>;
 	execute(call: ExecutionCall, options?: { signal?: AbortSignal }): Promise<ExecuteResult<Output>>;
 	release(runID: string): void | Promise<void>;
 	flush(): Promise<void>;

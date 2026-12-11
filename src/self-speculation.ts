@@ -485,6 +485,11 @@ export class SelfSpeculationCoordinator {
 		this.actorForkPlanSource.startTurn(turnID);
 		if (!this.capabilities.has(controlPlaneKey(settings))) this.negotiate(settings);
 	}
+	/** Negotiate control-plane capabilities before turn_1 so continuous fork starts with zero RTT overhead. */
+	prewarm(): void {
+		const settings = this.settings();
+		if (settings.enabled && !this.capabilities.has(controlPlaneKey(settings))) this.negotiate(settings);
+	}
 	/** Active Actor request ID and baseUrl for same-origin KV-prefix coalescing on root Drafters. */
 	activeActorRequest(): { readonly requestID: string; readonly baseUrl?: string } | undefined {
 		return this.active?.requestID
