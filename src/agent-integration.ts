@@ -1443,6 +1443,7 @@ function assembleAgentExecutionHost(
 									const wasSuperseded = supersededPreparedRuns.delete(run.runID);
 									const preempted =
 										wasSuperseded ||
+										completion.status === "cancelled" ||
 										(completion.status === "rejected" &&
 											(completion.reason === "concurrency_limit" ||
 												completion.reason === "actor_executing"));

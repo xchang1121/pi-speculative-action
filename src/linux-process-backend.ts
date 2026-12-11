@@ -2714,14 +2714,16 @@ export class LinuxProcessReuseBackend {
 							return false;
 						};
 						let stopLiveHandoffWatch: (() => void) | undefined;
+						let probeStopped = false;
 						let checkedWriteIndex = 0;
 						const checkedReads = new Set<string>();
 						const checkedListings = new Set<string>();
 						const selfAncestors = domain?.ancestors ?? [];
 						const probeSelfUnadoptable = async (): Promise<string | undefined> => {
-							if (session.signal.aborted || work.signal.aborted) return undefined;
+							if (probeStopped || session.signal.aborted || work.signal.aborted) return undefined;
 							try {
 								const snap = await tail.read();
+								if (probeStopped || session.signal.aborted || work.signal.aborted) return undefined;
 								const accepted = acceptedReplayTaints();
 								const blocking = [...(snap.blockingTaints ?? [])].filter((t) => !accepted.includes(t));
 								if (blocking.length) return `taint:${blocking.join(",")}`;
@@ -2822,6 +2824,13 @@ export class LinuxProcessReuseBackend {
 								}
 								return undefined;
 							} catch (error) {
+								if (
+									probeStopped ||
+									session.signal.aborted ||
+									work.signal.aborted ||
+									errorMessage(error) === "execution trace closed"
+								)
+									return undefined;
 								return `trace:${errorMessage(error)}`;
 							}
 						};
@@ -2879,6 +2888,7 @@ export class LinuxProcessReuseBackend {
 							});
 						const releaseAdvance = advancing();
 						releaseRunning = () => {
+							probeStopped = true;
 							stopLiveHandoffWatch?.();
 							stopLiveHandoffWatch = undefined;
 							session.liveAdoptability.delete(watcher);

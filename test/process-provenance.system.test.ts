@@ -385,6 +385,7 @@ linux("Actor provenance reuses execve chains, /dev/null redirects, subtrees, and
 	expect(await run("cat source.txt 2>/dev/null")).toBe("hello\n");
 	expect(fixture.backend.actorMetrics().wholeCommandHits).toBeGreaterThan(afterWholeNull.wholeCommandHits);
 	expect(await run('out=$(/usr/bin/env ./emit 2>/dev/null); printf "%s:A" "$out"')).toBe("hello:A");
+	await fixture.backend.flushActorPublications();
 	expect(await expectChild("/usr/bin/env ./emit 2>/dev/null; printf B", "/usr/bin/env")).toBe("hello\nB");
 	const beforeSubtree = fixture.backend.actorMetrics();
 	expect((await run("./script-shell check.sh; printf A")).replace(/\s+/g, "")).toBe("6A");

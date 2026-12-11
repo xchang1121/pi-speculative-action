@@ -270,7 +270,7 @@ interface Entry<Output> extends CandidateStoreEntry {
 	unadoptable?: string;
 	unadoptableAbort?: AbortController;
 	actorWaitWatch?: (signal: AbortSignal) => (() => void) | void;
-	detachedWatch?: () => void;
+	liveWatch?: () => void;
 	joinAborted?: boolean;
 	disposed?: boolean;
 	inputSource?: object;
@@ -462,7 +462,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			if (evicted >= limit) break;
 			if (!entry.pins && !this.hasParentUsers(entry) && (allowReferenced || !entry.handles.size) && predicate(entry)) {
 				entry.detached = false;
-				this.syncDetachedWatch(entry);
+				this.syncLiveWatch(entry);
 				entry.work.controller.abort();
 				this.running.delete(entry);
 				evicted++;
@@ -471,6 +471,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		return evicted;
 	}
 	private ensureCapacity(authoritative = false, background = false): boolean {
+		while (this.atCapacity() && this.evictRunning((entry) => Boolean(entry.unadoptable) && !entry.authoritative, 1, true)) {}
 		while (this.atCapacity() && this.evictRunning((entry) => Boolean(entry.detached) && !entry.authoritative, 1)) {}
 		if (!background) {
 			while (this.atCapacity() && this.evictRunning((entry) => Boolean(entry.background), 1, true)) {}
@@ -674,20 +675,17 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			!entry.joinAborted
 		);
 	}
-	private syncDetachedWatch(entry: Entry<Output>) {
+	private syncLiveWatch(entry: Entry<Output>) {
 		const shouldWatch =
-			Boolean(entry.detached) &&
 			entry.phase === "running" &&
 			entry.route.reuse === "exclusive_branch" &&
-			!entry.handles.size &&
-			!this.hasParentUsers(entry) &&
 			!entry.unadoptable &&
 			Boolean(entry.actorWaitWatch);
 		if (shouldWatch) {
-			if (!entry.detachedWatch) entry.detachedWatch = entry.actorWaitWatch!(entry.work.controller.signal) ?? undefined;
-		} else if (entry.detachedWatch) {
-			const stop = entry.detachedWatch;
-			entry.detachedWatch = undefined;
+			if (!entry.liveWatch) entry.liveWatch = entry.actorWaitWatch!(entry.work.controller.signal) ?? undefined;
+		} else if (entry.liveWatch) {
+			const stop = entry.liveWatch;
+			entry.liveWatch = undefined;
 			stop();
 		}
 	}
@@ -697,7 +695,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			this.handles.delete(handle.id);
 			if (!entry.handles.size && this.canKeepDetached(entry)) {
 				entry.detached = true;
-				this.syncDetachedWatch(entry);
+				this.syncLiveWatch(entry);
 			} else {
 				this.releaseUnreferenced(entry);
 			}
@@ -705,7 +703,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		}
 		entry.detached = false;
 		entry.handles.add(handle.id);
-		this.syncDetachedWatch(entry);
+		this.syncLiveWatch(entry);
 	}
 	private makeEntry(
 		call: ExecutionCall,
@@ -812,7 +810,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 							onUnadoptable: (reason) => {
 								entry.unadoptable ??= reason;
 								entry.unadoptableAbort?.abort();
-								this.syncDetachedWatch(entry);
+								this.syncLiveWatch(entry);
 								if (entry.detached && !entry.pins && !entry.handles.size && !this.hasParentUsers(entry)) {
 									entry.detached = false;
 									entry.work.controller.abort();
@@ -821,7 +819,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 							},
 							onActorWait: (watch) => {
 								entry.actorWaitWatch = watch;
-								this.syncDetachedWatch(entry);
+								this.syncLiveWatch(entry);
 							},
 						},
 						parent,
@@ -858,7 +856,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		} finally {
 			this.running.delete(entry);
 			entry.detached = false;
-			this.syncDetachedWatch(entry);
+			this.syncLiveWatch(entry);
 			entry.inputSource = undefined;
 			inputs.release();
 		}
@@ -932,20 +930,20 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					rejectRunning(cause("control", "preparation_incomplete"));
 					continue;
 				}
+				if (exclusiveRunning) {
+					this.evictRunning(
+						(other) => other !== entry && other.route.reuse === "exclusive_branch" && !other.authoritative,
+						Infinity,
+						true,
+					);
+				}
 				const unadoptableController = exclusiveRunning
 					? (entry.unadoptableAbort ??= new AbortController())
 					: undefined;
 				const waitSignal = unadoptableController
 					? AbortSignal.any([signal, unadoptableController.signal])
 					: signal;
-				const stopActorWait =
-					exclusiveRunning && !entry.detachedWatch ? entry.actorWaitWatch?.(waitSignal) : undefined;
-				let waiting: Awaited<ReturnType<typeof waitForCompletion<Awaited<typeof entry.work.completion>>>>;
-				try {
-					waiting = await waitForCompletion(entry.work.completion, waitSignal);
-				} finally {
-					stopActorWait?.();
-				}
+				const waiting = await waitForCompletion(entry.work.completion, waitSignal);
 				if (!signal.aborted && unadoptableController?.signal.aborted) {
 					rejectRunning(cause("freshness", "process_provenance_indeterminate", entry.unadoptable));
 					continue;
@@ -1219,6 +1217,13 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					let entry = existing;
 					if (!entry) {
 						if (options.admitSignal?.aborted) return { status: "cancelled", reason: "released" };
+						if (!background && route.reuse === "exclusive_branch") {
+							this.evictRunning(
+								(other) => Boolean(other.background) && other.route.reuse === "exclusive_branch",
+								Infinity,
+								true,
+							);
+						}
 						if (!this.ensureCapacity(authoritative, background)) return { status: "rejected", reason: "concurrency_limit" };
 						entry = this.makeEntry(call, key, route, id);
 						entry.parent = base;
@@ -1299,6 +1304,23 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 				if (!this.pool.lookup(key, false).some(({ entry }) => !seen.has(entry) && !skipped.has(entry))) break;
 			}
 			signal.throwIfAborted();
+			const nativeEffect = key && (this.hooks.effect?.(key) ?? key.semantics?.effect);
+			if (nativeEffect === "workspace_mutation") {
+				this.evictRunning(
+					(other) => other.route.reuse === "exclusive_branch" && !other.authoritative,
+					Infinity,
+					true,
+				);
+			} else if (nativeEffect === "unbounded") {
+				this.evictRunning(
+					(other) =>
+						other.route.reuse === "exclusive_branch" &&
+						!other.authoritative &&
+						Boolean(other.unadoptable),
+					Infinity,
+					true,
+				);
+			}
 			if (key) this.actorExecuting.set(key.key, (this.actorExecuting.get(key.key) ?? 0) + 1);
 			const id = this.nextID();
 			const started = performance.now();
@@ -1401,7 +1423,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		entry.handles.delete(id);
 		if (keepRunning && this.canKeepDetached(entry)) {
 			entry.detached = true;
-			this.syncDetachedWatch(entry);
+			this.syncLiveWatch(entry);
 			return;
 		}
 		this.releaseUnreferenced(entry);
@@ -1427,7 +1449,9 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 				!entry.parent &&
 				entry.route.reuse === "exclusive_branch" &&
 				(entry.startedAt ?? Infinity) < timestampMs &&
-				Boolean(entry.detached),
+				!entry.authoritative,
+			Infinity,
+			true,
 		);
 	}
 	snapshot(): SpeculativeCacheSnapshot {
