@@ -52,8 +52,7 @@ import {
 	createSerializablePreparationBinding,
 	type ToolFilesystemOperations,
 } from "./resource-version.ts";
-import { PendingTasks, SharedAbortScope } from "./runtime-lifecycle.ts";
-import { TimelineInterval } from "./task-timing.ts";
+import { PendingTasks } from "./runtime-lifecycle.ts";
 const requirePi = createRequire(import.meta.resolve("@earendil-works/pi-coding-agent"));
 const { Minimatch } = requirePi("minimatch") as {
 	Minimatch: new (
@@ -673,8 +672,8 @@ async function prepareGrepEngine() {
 			flags,
 		};
 		const matchesBinding = createSerializablePreparationBinding(
-			{ engine: identity, namespace: "pi.captured-grep" },
-			acceptsGrepMatches,
+			{ engine: identity, namespace: "pi.captured-grep-batch" },
+			acceptsGrepMatchBatch,
 		);
 		const selectionBinding = createSerializablePreparationBinding(
 			{ engine: identity, jj, namespace: "pi.search-file-selection" },
@@ -818,6 +817,10 @@ function acceptsGrepMatches(value: unknown): boolean {
 	);
 }
 
+function acceptsGrepMatchBatch(value: unknown): boolean {
+	return Array.isArray(value) && value.every(acceptsGrepMatches);
+}
+
 async function runCapturedGrep(
 	view: ToolFilesystemOperations,
 	cwd: string,
@@ -827,8 +830,6 @@ async function runCapturedGrep(
 ): Promise<ToolSettlement> {
 	const limits = speculativeConfig().search;
 	const target = resolvePiToolPath(query.path || ".", cwd);
-	const cancelled = new AbortController();
-	const active = AbortSignal.any([signal, cancelled.signal]);
 	let remaining = limits.maxInputBytes;
 	const admitted = new Map<string, number>();
 	const charge = (file: string, size: number) => {
@@ -839,9 +840,9 @@ async function runCapturedGrep(
 			admitted.set(file, size);
 		}
 	};
-	const select = async (inputs: ToolFilesystemOperations, signal: AbortSignal) => {
+	const select = async (inputs: ToolFilesystemOperations, activeSignal: AbortSignal) => {
 		const ruleInputs: [string, number][] = [];
-		const result = await walkSearchInputs(inputs, cwd, target, query.glob, signal, engine, query.pattern, ruleInputs);
+		const result = await walkSearchInputs(inputs, cwd, target, query.glob, activeSignal, engine, query.pattern, ruleInputs);
 		return result.kind === "entry_limit" ? result : { ...result, ruleInputs };
 	};
 	const directory = await Promise.resolve(view.stat!(target, "type", false)).then(
@@ -853,140 +854,90 @@ async function runCapturedGrep(
 			engine.selectionBinding,
 			JSON.stringify([cwd, target, query.glob ?? null, limits.maxEntries,
 				limits.maxInputBytes, limits.maxResultBytes, limits.braceExpandMax]),
-			async (inputs, signal) => {
-				const value = await select(inputs, signal);
+			async (inputs, activeSignal) => {
+				const value = await select(inputs, activeSignal);
 				return { value, bytes: estimateStructuredBytes(value), dispose: () => {} };
 			},
-			async (value) => value, target, active,
+			async (value) => value, target, signal,
 		)
-		: await select(view, active);
+		: await select(view, signal);
 	if (selection.kind === "entry_limit") throw resourceBudgetError("search entry budget");
 	const { files } = selection;
 	for (const [name, size] of selection.ruleInputs) charge(name, size);
-	let pending: {
-		source: string;
-		inputs: ToolFilesystemOperations;
-		signal: AbortSignal;
-		run: <T>(fn: () => T) => T;
-	}[] = [];
-	let batch: Promise<GrepMatch[][]> | undefined;
-	let pendingLookups = 0;
-	let flushWaiters: (() => void)[] = [];
-	const finishLookup = () => {
-		if (--pendingLookups <= 0) {
-			pendingLookups = 0;
-			for (const wake of flushWaiters.splice(0)) wake();
-		}
-	};
-	const enqueue = (source: string, inputs: ToolFilesystemOperations, signal: AbortSignal, onQueued?: () => void) => {
-		const run = AsyncLocalStorage.snapshot();
-		const index = pending.push({ source, inputs, signal, run }) - 1;
-		batch ??= (pendingLookups > 1
-			? new Promise<void>((resolve) => flushWaiters.push(resolve))
-			: new Promise<void>(setImmediate)
-		).then(() =>
-			TimelineInterval.collect(async () => {
-				const inputs = pending;
-				pending = [];
-				batch = undefined;
-				const root = await fs.mkdtemp(path.join(engine.root, "matches-"));
-				const scope = new SharedAbortScope();
-				const release = inputs.map((item) => scope.acquire(item.signal));
-				try {
-					const stats = await Promise.allSettled(
-						inputs.map((item) =>
-							item.source
-								? item.run(() => Promise.resolve(item.inputs.stat!(item.source, "type")))
-								: Promise.resolve({ size: 0 }),
-						),
-					);
-					const sizes = inputs.map((item, index) => {
-						scope.signal.throwIfAborted();
-						const settled = stats[index]!;
-						if (settled.status === "rejected") throw settled.reason;
-						if (!item.source) return 0;
-						const { size } = settled.value;
-						if (!isSafeCount(size)) throw new Error("search input size unavailable");
-						charge(item.source, size);
-						return size;
-					});
-					await mapFilesystem(
-						inputs.map((item, index) => ({ item, index })),
-						async ({ item, index }) => {
-							scope.signal.throwIfAborted();
-							const content = item.source
-								? await item.run(() => item.inputs.readFile(item.source, sizes[index]! + 1))
-								: Buffer.alloc(0);
-							if (item.source) assert.equal(content.length, sizes[index]!, "search input size changed");
-							await fs.writeFile(path.join(root, String(index)), content);
-						},
-						scope.signal,
-					);
-					const args = ["--", query.pattern, root];
-					if (query.ignoreCase) args.unshift("--ignore-case");
-					if (query.literal) args.unshift("--fixed-strings");
-					const byFile = await engine.execute(root, args, scope.signal);
-					return inputs.map((_, index) => byFile.get(String(index)) ?? []);
-				} finally {
-					for (const withdraw of release) withdraw();
-					engine.cleanup(root);
-				}
-			}).then((evaluation) => evaluation.output),
-		);
-		onQueued?.();
-		return batch.then((results) => {
-			signal.throwIfAborted();
-			return results[index]!;
-		});
-	};
-	const matchesFor = (source: string) => {
-		let lookupDone = false;
-		const markLookupDone = () => {
-			if (!lookupDone) {
-				lookupDone = true;
-				finishLookup();
-			}
-		};
-		const build = async (inputs: ToolFilesystemOperations, signal: AbortSignal) => {
-			const value = await enqueue(source, inputs, signal, markLookupDone);
-			return { value, bytes: estimateStructuredBytes(value), dispose: () => {} };
-		};
-		const key = JSON.stringify([source, query.pattern, !!query.ignoreCase, !!query.literal]);
-		const consume = async (rows: GrepMatch[]) => {
-			if (source && !admitted.has(source)) {
-				const { size } = await view.stat!(source, "type");
+	const runBatch = async (
+		slice: readonly string[],
+		inputs: ToolFilesystemOperations,
+		batchSignal: AbortSignal,
+	): Promise<GrepMatch[][]> => {
+		const root = await fs.mkdtemp(path.join(engine.root, "matches-"));
+		try {
+			const stats = await Promise.all(
+				slice.map((source) =>
+					source ? Promise.resolve(inputs.stat!(source, "type")) : Promise.resolve({ size: 0 }),
+				),
+			);
+			const sizes = slice.map((source, index) => {
+				batchSignal.throwIfAborted();
+				if (!source) return 0;
+				const { size } = stats[index]!;
 				if (!isSafeCount(size)) throw new Error("search input size unavailable");
 				charge(source, size);
-			}
-			return rows;
+				return size;
+			});
+			await mapFilesystem(
+				slice.map((source, index) => ({ source, index })),
+				async ({ source, index }) => {
+					batchSignal.throwIfAborted();
+					const content = source
+						? await inputs.readFile(source, sizes[index]! + 1)
+						: Buffer.alloc(0);
+					if (source) assert.equal(content.length, sizes[index]!, "search input size changed");
+					await fs.writeFile(path.join(root, String(index)), content);
+				},
+				batchSignal,
+			);
+			const args = ["--", query.pattern, root];
+			if (query.ignoreCase) args.unshift("--ignore-case");
+			if (query.literal) args.unshift("--fixed-strings");
+			const byFile = await engine.execute(root, args, batchSignal);
+			return slice.map((_, index) => byFile.get(String(index)) ?? []);
+		} finally {
+			engine.cleanup(root);
+		}
+	};
+	const matchesForBatch = (slice: readonly string[]) => {
+		const build = async (inputs: ToolFilesystemOperations, batchSignal: AbortSignal) => {
+			const value = await runBatch(slice, inputs, batchSignal);
+			return { value, bytes: estimateStructuredBytes(value), dispose: () => {} };
 		};
-		const job = source && view.prepare
-			? view.prepare(engine.matchesBinding, key, build, consume, source, active)
-			: build(view, active).then((result) => consume(result.value));
-		return job.finally(markLookupDone);
+		const consume = async (rowsByFile: GrepMatch[][]) => {
+			const uncharged = slice.filter((source) => source && !admitted.has(source));
+			if (uncharged.length) {
+				const stats = await Promise.all(uncharged.map((source) => Promise.resolve(view.stat!(source, "type"))));
+				for (let i = 0; i < uncharged.length; i++) {
+					const { size } = stats[i]!;
+					if (!isSafeCount(size)) throw new Error("search input size unavailable");
+					charge(uncharged[i]!, size);
+				}
+			}
+			return rowsByFile;
+		};
+		if (!view.prepare || !slice.some(Boolean)) return build(view, signal).then((r) => consume(r.value));
+		const key = JSON.stringify([slice, query.pattern, !!query.ignoreCase, !!query.literal]);
+		return view.prepare(engine.matchesBinding, key, build, consume, slice.length === 1 ? slice[0] : target, signal);
 	};
 	const limit = Math.max(1, query.limit ?? limits.grepLimit);
 	const matches: GrepMatch[][] = [];
 	let found = 0;
 	const names = files.length ? files : [""]; // Still run rg to validate the expression on an empty search.
-	const batchFloor = Math.min(GREP_BATCH_POLICY.minFiles, limit);
-	let batchCeiling: number = GREP_BATCH_POLICY.initialFiles;
+	let batchSize = Math.min(GREP_BATCH_POLICY.initialFiles, Math.max(GREP_BATCH_POLICY.minFiles, limit));
 	while (matches.length < names.length && found < limit) {
-		active.throwIfAborted();
-		const size = Math.min(batchCeiling, Math.max(batchFloor, limit - found));
-		batchCeiling = Math.min(GREP_BATCH_POLICY.maxFiles, batchCeiling * 2);
-		const slice = names.slice(matches.length, matches.length + size);
-		pendingLookups += slice.length;
-		const jobs = slice.map(matchesFor);
-		try {
-			for (const rows of await Promise.all(jobs)) {
-				matches.push(rows);
-				found += rows.length;
-			}
-		} catch (error) {
-			cancelled.abort(error);
-			await Promise.allSettled(jobs);
-			throw error;
+		signal.throwIfAborted();
+		const slice = names.slice(matches.length, matches.length + batchSize);
+		batchSize = Math.min(GREP_BATCH_POLICY.maxFiles, batchSize * 2);
+		for (const rows of await matchesForBatch(slice)) {
+			matches.push(rows);
+			found += rows.length;
 		}
 	}
 	return formatGrep(query, target, directory, files, matches, (file) => readSearchInput(view, file, charge));
