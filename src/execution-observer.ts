@@ -721,6 +721,7 @@ function writesFile(record: BinaryRecord) {
 	}
 	return writeCalls.has(record.name);
 }
+const OVERLAY_SEMANTIC_ERRNOS: readonly number[] = [-18, -95, -38];
 const discardDevices = new Map([["/dev/null", 3n], ["/dev/zero", 5n], ["/dev/full", 7n]]);
 const writeCalls = new Set(
 	"truncate ftruncate rename renameat renameat2 link linkat symlink symlinkat mknod mknodat unlink unlinkat mkdir mkdirat rmdir utime utimes utimensat futimesat chmod fchmod fchmodat fchmodat2 chown lchown fchown fchownat descriptor_write write writev pwrite64 pwritev pwritev2 fallocate sendfile copy_file_range splice tee mmap".split(
@@ -759,8 +760,10 @@ export function traceTail(
 		execution?: { pid: number; start: number };
 		rootPid?: () => number | undefined;
 		launchPath?: string;
+		guardFilesystemSemanticsWithin?: readonly string[];
 	} = {},
 ): TraceTail {
+	const semanticRoots = (options.guardFilesystemSemanticsWithin ?? []).map((name) => path.posix.resolve(name));
 	const positions = new Map<number, number>();
 	const files = new Map<number, BinaryRecord[]>();
 	const parents = new Map<number, number>();
@@ -829,6 +832,12 @@ export function traceTail(
 				if (value) found.push(value);
 			}
 		}
+		if (!found.length && writesFile(record) && !isOpen(record.name) && !record.operands.some(Boolean)) {
+			for (const anchor of record.anchors) {
+				const bound = names.get(objectKey(anchor) ?? "");
+				if (bound) found.push(bound);
+			}
+		}
 		if (!found.length && record.descriptorPath && filePath(record.descriptorPath))
 			found.push(record.descriptorPath);
 		return found;
@@ -893,7 +902,10 @@ export function traceTail(
 				record.unsupported ||
 				(unmodeled.has(record.name) && !(record.name === "io_uring_setup" && record.result === -1)) ||
 				fileIoctl(record) ||
-				(ok && unsafeCalls.has(record.name))
+				(ok && unsafeCalls.has(record.name)) ||
+				(semanticRoots.length > 0 &&
+					OVERLAY_SEMANTIC_ERRNOS.includes(record.result ?? 0) &&
+					Boolean(record.paths?.some((p) => semanticRoots.some((r) => containsLogicalPath(r, p)))))
 			)
 				blockingTaints.add("unsupported_syscall");
 			if (ipcCalls.has(record.name)) blockingTaints.add("ipc");
@@ -1459,7 +1471,7 @@ export async function observeExecution(
 		if (unmodeled.has(name) || fileIoctl(record)) unsupported(name);
 		if (
 			roots.length &&
-			[-18, -95, -38].includes(result ?? 0) &&
+			OVERLAY_SEMANTIC_ERRNOS.includes(result ?? 0) &&
 			paths?.some((x) => relative(x) !== undefined)
 		) {
 			unsupported(name);

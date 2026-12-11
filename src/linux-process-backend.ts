@@ -2397,7 +2397,10 @@ export class LinuxProcessReuseBackend {
 			const domain = {
 				channel: owner.channel,
 				pid: held.pid,
-				trace: traceTail(source, session.projection.toLogical(cwd), { execution: { pid: held.pid, start } }),
+				trace: traceTail(source, session.projection.toLogical(cwd), {
+					execution: { pid: held.pid, start },
+					guardFilesystemSemanticsWithin: [session.workspace.sandboxRoot, session.sourceRoot],
+				}),
 				endpoints: context.outputEndpoints,
 				scheduling: context.scheduling,
 				resume: resumed.resolve,
@@ -2645,7 +2648,11 @@ export class LinuxProcessReuseBackend {
 						let rootPid: number | undefined;
 						const tail =
 							domain?.trace ??
-							traceTail(session.metadata, logicalCwd, { rootPid: () => rootPid, launchPath });
+							traceTail(session.metadata, logicalCwd, {
+								rootPid: () => rootPid,
+								launchPath,
+								guardFilesystemSemanticsWithin: [session.workspace.sandboxRoot, session.sourceRoot],
+							});
 						const changedInput = async () => {
 							const changes = session.workspace.sourceChanges?.();
 							if (changes?.uncertain) return true;

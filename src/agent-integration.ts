@@ -804,8 +804,10 @@ function assembleAgentExecutionHost(
 	const remembered = new Map<string, { key: ActionKey; binding: ExecutionOperationBinding }>();
 	const activePreparedRuns = new Map<string, string>();
 	const supersededPreparedRuns = new Set<string>();
+	const unadoptedPrepared = new Set<string>();
 	const forgetRemembered = (id: string) => {
 		remembered.delete(id);
+		unadoptedPrepared.delete(id);
 	};
 	const remember = (
 		key: ActionKey | undefined,
@@ -818,6 +820,7 @@ function assembleAgentExecutionHost(
 			if (binding.permissionHash !== key.hash || binding.available === false || binding.fed) continue;
 			const id = JSON.stringify([key.hash, binding.identity]);
 			recordIds?.add(id);
+			unadoptedPrepared.delete(id);
 			remembered.delete(id);
 			remembered.set(id, { key, binding });
 			if (
@@ -1373,6 +1376,10 @@ function assembleAgentExecutionHost(
 					stale,
 				} of checked) {
 					if (!stale || closed || activePreparedRuns.has(id)) continue;
+					if (unadoptedPrepared.has(id)) {
+						forgetRemembered(id);
+						continue;
+					}
 					const tool = tools.find((t) => t.name === key.tool);
 					if (!tool) continue;
 					const permission = (await resolveBinding(tool.name, key.input, key.schemaHash, tool)).action;
@@ -1404,6 +1411,7 @@ function assembleAgentExecutionHost(
 					const run = measured(call, () => local.speculate(call));
 					unreleased.add(run.runID);
 					activePreparedRuns.set(id, run.runID);
+					unadoptedPrepared.add(id);
 					void pending
 						.track(
 							run.completion.then(
@@ -1411,20 +1419,20 @@ function assembleAgentExecutionHost(
 									if (activePreparedRuns.get(id) === run.runID) activePreparedRuns.delete(id);
 									void releaseRun(run.runID);
 									const wasSuperseded = supersededPreparedRuns.delete(run.runID);
-									if (
-										completion.status === "rejected" &&
-										completion.reason !== "concurrency_limit" &&
-										completion.reason !== "actor_executing" &&
-										!wasSuperseded &&
-										!closed
-									)
-										forgetRemembered(id);
+									const preempted =
+										wasSuperseded ||
+										(completion.status === "rejected" &&
+											(completion.reason === "concurrency_limit" ||
+												completion.reason === "actor_executing"));
+									if (preempted) unadoptedPrepared.delete(id);
+									else if (completion.status === "rejected" && !closed) forgetRemembered(id);
 								},
 								() => {
 									if (activePreparedRuns.get(id) === run.runID) activePreparedRuns.delete(id);
 									void releaseRun(run.runID);
 									const wasSuperseded = supersededPreparedRuns.delete(run.runID);
-									if (!wasSuperseded && !closed) forgetRemembered(id);
+									if (wasSuperseded) unadoptedPrepared.delete(id);
+									else if (!closed) forgetRemembered(id);
 								},
 							),
 						)
