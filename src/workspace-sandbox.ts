@@ -5928,6 +5928,16 @@ async function createWorkspaceTransactionDriver(
 		readonly versions: WorkspaceContentSnapshot;
 		readonly racing: readonly string[];
 	}> {
+		const settleOverlapped = async (
+			earlier: WorkspaceStructureSnapshot,
+			later: WorkspaceStructureSnapshot,
+		) => {
+			const racing = regularStructureTransitions(earlier, later);
+			regularStructureTransitions(versions.snapshot, later);
+			fenced = false;
+			versions = await retain(later, false);
+			return { versions, racing };
+		};
 		try {
 			for (let attempt = 0; attempt < speculativeConfig().filesystem.stabilityAttempts; attempt++) {
 				const current = await captureStructure();
@@ -5935,12 +5945,18 @@ async function createWorkspaceTransactionDriver(
 					return { versions, racing: [] };
 				await advanceWorkspaceChangeClock(clock, current);
 				const checkpoint = await captureStructure();
-				if (!sameWorkspaceChangeSnapshot(current, checkpoint)) continue;
+				if (!sameWorkspaceChangeSnapshot(current, checkpoint)) {
+					if (overlapped) return await settleOverlapped(current, checkpoint);
+					continue;
+				}
 				regularStructureTransitions(versions.snapshot, checkpoint);
 				fenced = false;
 				versions = await retain(checkpoint);
 				const verified = await captureStructure();
-				if (!sameWorkspaceChangeSnapshot(checkpoint, verified)) continue;
+				if (!sameWorkspaceChangeSnapshot(checkpoint, verified)) {
+					if (overlapped) return await settleOverlapped(checkpoint, verified);
+					continue;
+				}
 				fenced = true;
 				return { versions, racing: [] };
 			}
@@ -5950,12 +5966,7 @@ async function createWorkspaceTransactionDriver(
 			// A still-moving start keeps its racing names unread until their writers can prove ownership.
 			const current = await captureStructure();
 			await advanceWorkspaceChangeClock(clock, current);
-			const before = await captureStructure();
-			const racing = regularStructureTransitions(current, before);
-			regularStructureTransitions(versions.snapshot, before);
-			fenced = false;
-			versions = await retain(before, false);
-			return { versions, racing };
+			return await settleOverlapped(current, await captureStructure());
 		}
 	}
 	const abort = (capture: Capture, unchanged?: true): Promise<void> =>

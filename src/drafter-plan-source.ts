@@ -94,15 +94,11 @@ export function createDrafterPlanSource(
 	},
 ) {
 	const batches = new WeakMap<GeneratorTurn, Promise<DrafterBatch | undefined>>();
-	const turnState = new WeakMap<
-		GeneratorTurn,
-		{ rootContinuations: number; continued: Set<string> }
-	>();
-	const stateFor = (turn: GeneratorTurn) => {
-		let state = turnState.get(turn);
-		if (!state)
-			turnState.set(turn, (state = { rootContinuations: 0, continued: new Set() }));
-		return state;
+	const turnState = new WeakMap<GeneratorTurn, Set<string>>();
+	const continuedFor = (turn: GeneratorTurn) => {
+		let continued = turnState.get(turn);
+		if (!continued) turnState.set(turn, (continued = new Set()));
+		return continued;
 	};
 	const budget = input.drafterBudget ?? new DrafterTaskBudget();
 	const completeRequest = async (
@@ -275,12 +271,10 @@ export function createDrafterPlanSource(
 				const peerSignal = turn.continuationSignal ?? turn.signal;
 				if (!peerSignal.aborted && peers.every((p): p is CompletedCall => !!p)) turn.peers("drafter", peers);
 			});
-			const maxContinuations = batch.budgetPolicy.drafterMaxDepth;
-			const tState = stateFor(turn);
+			const continued = continuedFor(turn);
 			if (
 				allowCascade &&
 				depth < batch.budgetPolicy.drafterMaxDepth &&
-				tState.rootContinuations < maxContinuations &&
 				members.length > 0 &&
 				members.every((m) => Boolean(m.issued))
 			) {
@@ -305,9 +299,8 @@ export function createDrafterPlanSource(
 					const contKey = stableValueHash(
 						members.map((m) => [m.action?.key ?? m.call.name, m.result?.key ?? ""]),
 					);
-					if (tState.continued.has(contKey) || tState.rootContinuations >= maxContinuations) return;
-					tState.continued.add(contKey);
-					tState.rootContinuations++;
+					if (continued.has(contKey)) return;
+					continued.add(contKey);
 					const context = continuationContext(
 						batch.context,
 						message,
@@ -320,7 +313,7 @@ export function createDrafterPlanSource(
 						group + "/" + calls.map((c) => c.id).join(",") + "/" + depth,
 						depth + 1,
 						previousWrite ?? after,
-						false,
+						allowCascade,
 					);
 				};
 				void continueAfterActual().catch(() => {});
@@ -345,9 +338,9 @@ export function createDrafterPlanSource(
 		const peerSignal = turn.continuationSignal ?? turn.signal;
 		const batch = await prepare(turn);
 		if (!batch || peerSignal.aborted || llmSignal?.aborted || batch.budgetPolicy.drafterMaxDepth < 1) return;
-		const tState = stateFor(turn);
-		if (tState.continued.has(contKey)) return;
-		tState.continued.add(contKey);
+		const continued = continuedFor(turn);
+		if (continued.has(contKey)) return;
+		continued.add(contKey);
 		const context = continuationContext(
 			batch.context,
 			{
@@ -359,7 +352,7 @@ export function createDrafterPlanSource(
 			[...results],
 		);
 		const options = temperature === undefined ? batch.options : { ...batch.options, temperature };
-		await draft(turn, { ...batch, context, options }, peerSignal, group, 1, after, false, llmSignal);
+		await draft(turn, { ...batch, context, options }, peerSignal, group, 1, after, true, llmSignal);
 	};
 	const source: CallGenerator = {
 		async start(turn) {

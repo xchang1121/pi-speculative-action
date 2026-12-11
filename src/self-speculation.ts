@@ -5,6 +5,7 @@ import type { CallGenerator, CompletedCall, GeneratedCall } from "./call-generat
 import {
 	DEFAULT_SPECULATIVE_CONFIG,
 	speculativeConfig,
+	nonNegativeInteger,
 	nonNegativeNumber,
 	positiveMilliseconds,
 	settingsParser,
@@ -282,12 +283,17 @@ const { defaults: selfSpeculationDefaults, parse: parseSettings } = settingsPars
 	{
 		timeoutMs: positiveMilliseconds,
 		forkTemperature: nonNegativeNumber,
+		forkMaxCalls: nonNegativeInteger,
 		endpoint: httpEndpoint,
 		candidatePath: httpPath,
 		forkPath: httpPath,
 		clearPath: httpPath,
 		capabilitiesPath: httpPath,
-		forkTransport: (value) => (value === "sidecar" ? "sidecar" : "provider"),
+		forkTransport: (value, fallback) => {
+			if (value === undefined) return fallback;
+			if (value === "sidecar" || value === "provider") return value;
+			throw new RangeError(`invalid selfSpeculation.forkTransport: ${String(value)}`);
+		},
 	},
 );
 export function normalizeSelfSpeculationSettings(value: unknown): SelfSpeculationSettings {
