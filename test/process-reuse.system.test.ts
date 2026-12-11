@@ -613,3 +613,53 @@ test("a consumer can deliver verified output when a competing handoff fills the 
 	expect(hitA.output.toString()).toBe("first");
 	hitA.settle?.(true);
 });
+
+test("multi-key planner lookup shares dependency observations and fails fast across stale certificates", async () => {
+	const root = await directories.create();
+	const shared = path.join(root, "shared.txt");
+	const other = path.join(root, "other.txt");
+	await writeFile(shared, "v1");
+	await writeFile(other, "base");
+	const v1Dep = (await captureFileDependency(shared, "/work/shared.txt")).dependency;
+	const otherDep = (await captureFileDependency(other, "/work/other.txt")).dependency;
+	await writeFile(shared, "v2");
+	const v2Dep = (await captureFileDependency(shared, "/work/shared.txt")).dependency;
+	await using store = disposable(new ProvenanceCertificateStore(path.join(root, "store")));
+	const planner = new ProcessReusePlanner({ store });
+	const out1 = await store.artifacts.put("old");
+	const out2 = await store.artifacts.put("new");
+	const exactProto = { ...PROCESS_CERTIFICATE.prototype, argvDigest: sha256Digest("exact") };
+	const bytesProto = { ...PROCESS_CERTIFICATE.prototype, argvDigest: sha256Digest("bytes") };
+	const staleExact = sealProcessCertificate({
+		...PROCESS_CERTIFICATE, prototype: exactProto,
+		dependencyCertificate: { complete: true, dependencies: [v1Dep, otherDep], taints: [] },
+		result: { ...PROCESS_CERTIFICATE.result, journal: [{ kind: "output", sequence: 0, fd: 1, data: out1 }] },
+	});
+	const staleBytes = sealProcessCertificate({
+		...PROCESS_CERTIFICATE, prototype: bytesProto,
+		dependencyCertificate: { complete: true, dependencies: [v1Dep, otherDep], taints: [] },
+		result: { ...PROCESS_CERTIFICATE.result, journal: [{ kind: "output", sequence: 0, fd: 1, data: out1 }] },
+	});
+	const freshBytes = sealProcessCertificate({
+		...PROCESS_CERTIFICATE, prototype: bytesProto,
+		dependencyCertificate: { complete: true, dependencies: [v2Dep, otherDep], taints: [] },
+		result: { ...PROCESS_CERTIFICATE.result, journal: [{ kind: "output", sequence: 0, fd: 1, data: out2 }] },
+	});
+	await planner.publishCompleted(staleExact);
+	await planner.publishCompleted(freshBytes);
+	await planner.publishCompleted(staleBytes);
+	const resolvePath = (p: string) => (p === "/work/shared.txt" ? shared : p === "/work/other.txt" ? other : undefined);
+	const plan = await planner.plan({
+		weakKey: staleExact.weakKey,
+		weakKeys: [staleExact.weakKey, staleBytes.weakKey],
+		executablePath: exactProto.executablePath,
+		contract,
+		validation: { resolvePath },
+	});
+	if (plan.kind !== "completed_replay") throw new Error("expected replay across shared lookup scope");
+	await using artifacts = disposable(plan.artifacts);
+	expect(plan.weakKey).toBe(freshBytes.weakKey);
+	expect(artifacts.read(out2).toString()).toBe("new");
+	// Shared observation cache must never re-read shared.txt across staleExact, staleBytes, and freshBytes.
+	expect(plan.lookup.filesRead).toBeLessThanOrEqual(2);
+});

@@ -90,35 +90,44 @@ export type DynamicDependencyValidation = (
 type ValidatedProcessInputs = Extract<DynamicDependencyValidation, { status: "valid" }> & {
 	readonly strongKey: Sha256Digest;
 };
-/** One lookup, one projection: share current observations, never a previous certificate's validity or a previous lookup's inputs. */
-export function observeProcessInputs(
-	weakKey: Sha256Digest,
-	capture: (evidence: DynamicDependencyCertificate) => Promise<DynamicDependencyValidation | undefined>,
-	knownStrongKey?: (evidence: DynamicDependencyCertificate) => Sha256Digest | undefined,
-) {
-	const observe = sharedWalk(
-		(evidence: DynamicDependencyCertificate) =>
-			capture(evidence).then((result) =>
-				result && result.status !== "indeterminate"
-					? {
-							status: "valid" as const,
-							strongKey:
-								(result.status === "valid" ? knownStrongKey?.(evidence) : undefined) ??
-								processStrongKey(weakKey, {
-									complete: true,
-									dependencies: result.dependencies,
-									taints: [],
-								}),
-							dependencies: result.dependencies,
-							filesRead: result.filesRead,
-							bytesRead: result.bytesRead,
-						}
-					: undefined,
-			),
-		(evidence) => `${evidence.taints.join(",")}:${dependencyPathsetKey(evidence)}`,
+/** One lookup, one projection: share per-dependency observations across candidate certificates, never across lookups. */
+export async function withDependencyValidationScope<T>(
+	context: Pick<ProvenanceValidationContext, "readView" | "signal">,
+	run: (
+		validate: (
+			certificate: DynamicDependencyCertificate,
+			options?: ProvenanceValidationContext,
+		) => Promise<DynamicDependencyValidation>,
+	) => Promise<T>,
+	discard?: (result: T) => Promise<unknown>,
+): Promise<T> {
+	const borrowed = typeof context.readView === "function" ? undefined : context.readView;
+	return withFilesystemReadView(
+		borrowed,
+		async (source) => {
+			const readView = (target: string) =>
+				(typeof context.readView === "function" ? context.readView(target) : borrowed) ?? source;
+			const scope: DependencyValidationScope = {
+				source,
+				syncStats: new Map(),
+				list: sharedWalk((target) => captureFilesystemEntry(target, "directory", readView(target))),
+				observed: new Map(),
+			};
+			const result = await run((certificate, options) => {
+				const merged: ProvenanceValidationContext = { ...context, ...options };
+				if (!certificate.complete)
+					return Promise.resolve({ status: "indeterminate", reason: "trace_incomplete", filesRead: 0, bytesRead: 0 });
+				const accepted = new Set(merged.acceptedTaints ?? []);
+				const blocking = certificate.taints.filter((taint) => !accepted.has(taint));
+				if (blocking.length)
+					return Promise.resolve({ status: "indeterminate", reason: `tainted:${blocking.join(",")}`, filesRead: 0, bytesRead: 0 });
+				return validateDependenciesInView(certificate, merged, source, scope);
+			});
+			await borrowed?.verify();
+			return result;
+		},
+		discard,
 	);
-	return (evidence: DynamicDependencyCertificate) =>
-		evidence.complete ? observe(evidence) : Promise.resolve(undefined);
 }
 type DependencyField = {
 	[Kind in DynamicDependency["kind"]]: keyof DependencyOf<Kind>;
@@ -134,19 +143,39 @@ const OBSERVATION_FIELDS = [
 	"digest",
 	"exclusive",
 ] satisfies readonly DependencyField[];
+interface DependencyValidationScope {
+	readonly source: FilesystemReadView;
+	readonly syncStats: Map<string, BigIntStats | null>;
+	readonly list: ReturnType<typeof sharedWalk<Promise<Awaited<ReturnType<typeof captureFilesystemEntry>>>, string>>;
+	readonly observed: Map<string, DynamicDependency | string | undefined>;
+}
+function dependencyObservationKey(expected: DynamicDependency): string {
+	switch (expected.kind) {
+		case "file":
+			return `file\0${expected.path}\0${expected.role}\0${expected.metadataDigest !== undefined ? 1 : 0}\0${expected.aliases ? expected.aliases.join("\x1f") : ""}`;
+		case "directory":
+			return `directory\0${expected.path}\0${expected.entriesDigest !== undefined ? 1 : 0}\0${expected.metadataDigest !== undefined ? 1 : 0}\0${expected.excludedEntries ? expected.excludedEntries.join("\x1f") : ""}`;
+		case "absence":
+			return `absence\0${expected.path}\0${expected.parentEntriesDigest !== undefined ? 1 : 0}\0${expected.parentExcludedEntries ? expected.parentExcludedEntries.join("\x1f") : ""}`;
+		case "symlink":
+			return `symlink\0${expected.path}`;
+		case "metadata":
+			return `metadata\0${expected.path}\0${expected.followSymlinks ? 1 : 0}\0${expected.fields ? expected.fields.join(",") : ""}`;
+		case "lock":
+			return `lock\0${expected.path}\0${expected.exclusive ? 1 : 0}`;
+	}
+}
 /** Validate reusable dynamic evidence without requiring a persisted process result. */
 export async function validateDynamicDependencyCertificate(
 	certificate: DynamicDependencyCertificate,
 	context: ProvenanceValidationContext = {},
 ): Promise<DynamicDependencyValidation> {
 	context.signal?.throwIfAborted();
-	let filesRead = 0;
-	let bytesRead = 0;
-	const metrics = () => ({ filesRead, bytesRead });
 	const indeterminate = (reason: string): DynamicDependencyValidation => ({
 		status: "indeterminate",
 		reason,
-		...metrics(),
+		filesRead: 0,
+		bytesRead: 0,
 	});
 	if (!certificate.complete) return indeterminate("trace_incomplete");
 	const acceptedTaints = new Set(context.acceptedTaints ?? []);
@@ -155,219 +184,255 @@ export async function validateDynamicDependencyCertificate(
 	const borrowed = typeof context.readView === "function" ? undefined : context.readView;
 	return withFilesystemReadView(
 		certificate.dependencies.length ? borrowed : FilesystemReadView.ambient(),
-		async (source): Promise<DynamicDependencyValidation> => {
-			const current: DynamicDependency[] = [];
-			const changed: string[] = [];
-			// Independent observations: checked concurrently, settled in certificate order (the strong key hashes that order).
-			const expectations = isNormalizedDependencyCertificate(certificate)
-				? certificate.dependencies
-				: structuredClone(certificate.dependencies);
-			// Names missing from one directory, or its own entries, share one listing of it within a validation.
-			const readView = (target: string) =>
-				(typeof context.readView === "function" ? context.readView(target) : borrowed) ?? source;
-			const list = sharedWalk((target) => captureFilesystemEntry(target, "directory", readView(target)));
-			const checks = new Array<DynamicDependency | string | undefined>(expectations.length);
-			const fallbackIndices: number[] = [];
-			const maxBytesLimit = context.maxFileBytes ?? Infinity;
-			const maxBytes = Number.isFinite(maxBytesLimit) ? Math.max(0, maxBytesLimit) : Infinity;
-			const syncStats = new Map<string, BigIntStats>();
-			const resolvePhysical = (logicalPath: string) =>
-				context.resolvePath
-					? context.resolvePath(logicalPath)
-					: path.isAbsolute(logicalPath)
-						? path.resolve(logicalPath)
-						: undefined;
-			const matchesExpected = (observed: DynamicDependency | undefined, expected: DynamicDependency) =>
-				Boolean(observed) &&
-				!OBSERVATION_FIELDS.some((field) => Reflect.get(observed!, field) !== Reflect.get(expected, field));
-			const readStatSync = (view: FilesystemReadView, physicalPath: string, logicalPath: string, follow: boolean) => {
-				const statKey = `${follow ? 1 : 0}\0${physicalPath}`;
-				const cached = syncStats.get(statKey);
-				if (cached) return { ok: true as const, stat: cached };
-				try {
-					const observed = view.statWithPathSync(physicalPath, follow);
-					if (!observed) return undefined;
-					syncStats.set(statKey, observed.stat);
-					return { ok: true as const, stat: observed.stat };
-				} catch (error) {
-					context.signal?.throwIfAborted();
-					return {
-						ok: false as const,
-						value: missing(error) ? undefined : `validation_error:${logicalPath}:${errorMessage(error)}`,
-					};
-				}
-			};
-			const trySyncExpected = (
-				expected: DynamicDependency,
-			): { readonly value: DynamicDependency | string | undefined } | undefined => {
-				if (expected.kind === "symlink" || expected.kind === "lock") return undefined;
-				const physicalPath = resolvePhysical(expected.path);
-				if (!physicalPath) return { value: `path_unmapped:${expected.path}` };
-				const view = readView(physicalPath);
-				if (!view.isNativeFastStat) return undefined;
-				if (expected.kind === "absence" && expected.parentEntriesDigest !== undefined) return undefined;
-				if (expected.kind === "file" && expected.aliases) return undefined;
-				const st = readStatSync(view, physicalPath, expected.path, expected.kind === "metadata" ? expected.followSymlinks : false);
-				if (!st) return undefined;
-				if (!st.ok) {
-					return {
-						value: expected.kind === "absence" && st.value === undefined
-							? { kind: "absence", path: expected.path }
-							: st.value,
-					};
-				}
-				if (expected.kind === "metadata") {
-					const projected = context.projectMetadata ? context.projectMetadata(physicalPath, st.stat) : st.stat;
-					return {
-						value: {
-							kind: "metadata",
-							path: expected.path,
-							followSymlinks: expected.followSymlinks,
-							digest: filesystemObservationDigest(projected, expected.fields),
-							...(expected.fields ? { fields: expected.fields } : {}),
-						},
-					};
-				}
-				if (expected.kind === "absence") return { value: undefined };
-				if (expected.kind === "file") {
-					if (!st.stat.isFile() || Number(st.stat.size) > maxBytes) return undefined;
-					const sourceIdentity = context.liveSourceIdentity?.(physicalPath, st.stat);
-					const cached =
-						cachedCapture(st.stat, physicalPath) ??
-						(sourceIdentity && Number(sourceIdentity.size) === Number(st.stat.size)
-							? cachedCapture(sourceIdentity, expected.path)
-							: undefined);
-					if (!cached) return undefined;
-					return {
-						value: {
-							kind: "file",
-							path: expected.path,
-							role: expected.role,
-							contentDigest: `sha256:${cached.hash}`,
-							...(expected.metadataDigest !== undefined ? { metadataDigest: filesystemMetadataDigest(st.stat) } : {}),
-						},
-					};
-				}
-				if (!st.stat.isDirectory()) return undefined;
-				const listed = expected.entriesDigest !== undefined;
-				const entries = listed ? cachedDirectoryEntries(st.stat, physicalPath) : undefined;
-				if (listed && !entries) return undefined;
-				const excluded = expected.excludedEntries?.length ? new Set(expected.excludedEntries) : undefined;
-				return {
-					value: {
-						kind: "directory",
-						path: expected.path,
-						...(listed
-							? { entriesDigest: directoryEntriesDigest(excluded ? entries!.filter((e) => !excluded.has(e.name)) : entries!) }
-							: {}),
-						...(expected.metadataDigest !== undefined || !listed ? { metadataDigest: filesystemMetadataDigest(st.stat) } : {}),
-						...(listed && excluded ? { excludedEntries: Object.freeze([...excluded].sort()) } : {}),
-					},
-				};
-			};
-			for (let i = 0; i < expectations.length; i++) {
-				const expected = expectations[i]!;
-				const fast = trySyncExpected(expected);
-				if (fast) {
-					checks[i] = fast.value;
-					if (context.failFast && typeof fast.value !== "string" && !matchesExpected(fast.value, expected)) {
-						await borrowed?.verify();
-						return { status: "stale", changed: Object.freeze([expected.path]), dependencies: Object.freeze([]), ...metrics() };
-					}
-				} else {
-					fallbackIndices.push(i);
-				}
-			}
-			let fastStalePath: string | undefined;
-			if (fallbackIndices.length) {
-				await mapFilesystem(
-					fallbackIndices,
-					async (index): Promise<void> => {
-						if (fastStalePath !== undefined) return;
-						const expected = expectations[index]!;
-						let result: DynamicDependency | string | undefined;
-						try {
-							const physicalPath = resolvePhysical(expected.path);
-							if (!physicalPath) result = `path_unmapped:${expected.path}`;
-							else {
-								const view = readView(physicalPath);
-								switch (expected.kind) {
-									case "file": {
-										const captured = await captureFileDependency(physicalPath, expected.path, expected.role, {
-											includeMetadata: expected.metadataDigest !== undefined,
-											maxFileBytes: context.maxFileBytes,
-											aliases: expected.aliases,
-											resolvePath: context.resolvePath,
-											liveSourceIdentity: context.liveSourceIdentity,
-											signal: context.signal,
-											view,
-										});
-										filesRead += captured.filesRead;
-										bytesRead += captured.bytesRead;
-										result = captured.dependency;
-										break;
-									}
-									case "directory":
-										result = await captureDirectoryDependency(
-											physicalPath, expected.path, expected.metadataDigest !== undefined,
-											expected.excludedEntries, expected.entriesDigest !== undefined, list, view,
-										);
-										break;
-									case "absence":
-										result = await captureAbsenceDependency(
-											physicalPath, expected.path, expected.parentEntriesDigest !== undefined,
-											expected.parentExcludedEntries, list, view,
-										);
-										break;
-									case "symlink":
-										result = await captureSymlinkDependency(physicalPath, expected.path, view);
-										break;
-									case "metadata":
-										result = await captureMetadataDependency(
-											physicalPath, expected.path, expected.followSymlinks,
-											expected.fields, view, undefined, context.projectMetadata,
-										);
-										break;
-									case "lock":
-										result = await probeLock(physicalPath, expected.path, expected.exclusive, view);
-										break;
-								}
-							}
-						} catch (error) {
-							context.signal?.throwIfAborted();
-							result = missing(error) ? undefined : `validation_error:${expected.path}:${errorMessage(error)}`;
-						}
-						checks[index] = result;
-						if (context.failFast && typeof result !== "string" && !matchesExpected(result, expected)) {
-							fastStalePath ??= expected.path;
-						}
-					},
-					context.signal,
-				);
-			}
-			if (fastStalePath !== undefined) {
-				await borrowed?.verify();
-				return { status: "stale", changed: Object.freeze([fastStalePath]), dependencies: Object.freeze([]), ...metrics() };
-			}
-			for (const [index, observed] of checks.entries()) {
-				if (typeof observed === "string") return indeterminate(observed);
-				const expected = expectations[index]!;
-				if (observed) current.push(observed);
-				if (!matchesExpected(observed, expected)) changed.push(expected.path);
-			}
-			await borrowed?.verify();
-			return {
-				...(changed.length
-					? { status: "stale", changed: Object.freeze([...new Set(changed)]) }
-					: { status: "valid" }),
-				dependencies: Object.freeze(current),
-				...metrics(),
-			};
-		},
+		(source) => validateDependenciesInView(certificate, context, source),
 	).catch((error) => {
 		context.signal?.throwIfAborted();
 		return indeterminate(`validation_error:filesystem_view:${errorMessage(error)}`);
 	});
+}
+async function validateDependenciesInView(
+	certificate: DynamicDependencyCertificate,
+	context: ProvenanceValidationContext,
+	source: FilesystemReadView,
+	scope?: DependencyValidationScope,
+): Promise<DynamicDependencyValidation> {
+	let filesRead = 0;
+	let bytesRead = 0;
+	const metrics = () => ({ filesRead, bytesRead });
+	const borrowed = typeof context.readView === "function" ? undefined : context.readView;
+	const current: DynamicDependency[] = [];
+	const changed: string[] = [];
+	// Independent observations: checked concurrently, settled in certificate order (the strong key hashes that order).
+	const expectations = isNormalizedDependencyCertificate(certificate)
+		? certificate.dependencies
+		: structuredClone(certificate.dependencies);
+	// Names missing from one directory, or its own entries, share one listing of it within a validation.
+	const readView = (target: string) =>
+		(typeof context.readView === "function" ? context.readView(target) : borrowed) ?? source;
+	const list = scope?.list ?? sharedWalk((target) => captureFilesystemEntry(target, "directory", readView(target)));
+	const checks = new Array<DynamicDependency | string | undefined>(expectations.length);
+	const checked = scope ? new Uint8Array(expectations.length) : undefined;
+	const obsKeys = scope ? expectations.map(dependencyObservationKey) : undefined;
+	const fallbackIndices: number[] = [];
+	const maxBytesLimit = context.maxFileBytes ?? Infinity;
+	const maxBytes = Number.isFinite(maxBytesLimit) ? Math.max(0, maxBytesLimit) : Infinity;
+	const syncStats = scope?.syncStats ?? new Map<string, BigIntStats | null>();
+	const resolvePhysical = (logicalPath: string) =>
+		context.resolvePath
+			? context.resolvePath(logicalPath)
+			: path.isAbsolute(logicalPath)
+				? path.resolve(logicalPath)
+				: undefined;
+	const matchesExpected = (observed: DynamicDependency | undefined, expected: DynamicDependency) =>
+		Boolean(observed) &&
+		!OBSERVATION_FIELDS.some((field) =>
+			field === "aliases"
+				? !stableEqual(Reflect.get(observed!, field), Reflect.get(expected, field))
+				: Reflect.get(observed!, field) !== Reflect.get(expected, field),
+		);
+	const readStatSync = (view: FilesystemReadView, physicalPath: string, logicalPath: string, follow: boolean) => {
+		const statKey = `${follow ? 1 : 0}\0${physicalPath}`;
+		const cached = syncStats.get(statKey);
+		if (cached !== undefined)
+			return cached ? { ok: true as const, stat: cached } : { ok: false as const, value: undefined };
+		try {
+			const observed = view.statWithPathSync(physicalPath, follow);
+			if (!observed) return undefined;
+			syncStats.set(statKey, observed.stat);
+			return { ok: true as const, stat: observed.stat };
+		} catch (error) {
+			context.signal?.throwIfAborted();
+			if (missing(error)) {
+				syncStats.set(statKey, null);
+				return { ok: false as const, value: undefined };
+			}
+			return {
+				ok: false as const,
+				value: `validation_error:${logicalPath}:${errorMessage(error)}`,
+			};
+		}
+	};
+	const trySyncExpected = (
+		expected: DynamicDependency,
+	): { readonly value: DynamicDependency | string | undefined } | undefined => {
+		if (expected.kind === "symlink" || expected.kind === "lock") return undefined;
+		const physicalPath = resolvePhysical(expected.path);
+		if (!physicalPath) return { value: `path_unmapped:${expected.path}` };
+		const view = readView(physicalPath);
+		if (!view.isNativeFastStat) return undefined;
+		if (expected.kind === "absence" && expected.parentEntriesDigest !== undefined) return undefined;
+		if (expected.kind === "file" && expected.aliases) return undefined;
+		const st = readStatSync(view, physicalPath, expected.path, expected.kind === "metadata" ? expected.followSymlinks : false);
+		if (!st) return undefined;
+		if (!st.ok) {
+			return {
+				value: expected.kind === "absence" && st.value === undefined
+					? { kind: "absence", path: expected.path }
+					: st.value,
+			};
+		}
+		if (expected.kind === "metadata") {
+			const projected = context.projectMetadata ? context.projectMetadata(physicalPath, st.stat) : st.stat;
+			return {
+				value: {
+					kind: "metadata",
+					path: expected.path,
+					followSymlinks: expected.followSymlinks,
+					digest: filesystemObservationDigest(projected, expected.fields),
+					...(expected.fields ? { fields: expected.fields } : {}),
+				},
+			};
+		}
+		if (expected.kind === "absence") return { value: undefined };
+		if (expected.kind === "file") {
+			if (!st.stat.isFile() || Number(st.stat.size) > maxBytes) return undefined;
+			const sourceIdentity = context.liveSourceIdentity?.(physicalPath, st.stat);
+			const cached =
+				cachedCapture(st.stat, physicalPath) ??
+				(sourceIdentity && Number(sourceIdentity.size) === Number(st.stat.size)
+					? cachedCapture(sourceIdentity, expected.path)
+					: undefined);
+			if (!cached) return undefined;
+			return {
+				value: {
+					kind: "file",
+					path: expected.path,
+					role: expected.role,
+					contentDigest: `sha256:${cached.hash}`,
+					...(expected.metadataDigest !== undefined ? { metadataDigest: filesystemMetadataDigest(st.stat) } : {}),
+				},
+			};
+		}
+		if (!st.stat.isDirectory()) return undefined;
+		const listed = expected.entriesDigest !== undefined;
+		const entries = listed ? cachedDirectoryEntries(st.stat, physicalPath) : undefined;
+		if (listed && !entries) return undefined;
+		const excluded = expected.excludedEntries?.length ? new Set(expected.excludedEntries) : undefined;
+		return {
+			value: {
+				kind: "directory",
+				path: expected.path,
+				...(listed
+					? { entriesDigest: directoryEntriesDigest(excluded ? entries!.filter((e) => !excluded.has(e.name)) : entries!) }
+					: {}),
+				...(expected.metadataDigest !== undefined || !listed ? { metadataDigest: filesystemMetadataDigest(st.stat) } : {}),
+				...(listed && excluded ? { excludedEntries: Object.freeze([...excluded].sort()) } : {}),
+			},
+		};
+	};
+	if (scope && scope.observed.size) {
+		for (let i = 0; i < expectations.length; i++) {
+			const key = obsKeys![i]!;
+			if (!scope.observed.has(key)) continue;
+			const cached = scope.observed.get(key);
+			checks[i] = cached;
+			checked![i] = 1;
+			if (context.failFast && typeof cached !== "string" && !matchesExpected(cached, expectations[i]!)) {
+				return { status: "stale", changed: Object.freeze([expectations[i]!.path]), dependencies: Object.freeze([]), ...metrics() };
+			}
+		}
+	}
+	for (let i = 0; i < expectations.length; i++) {
+		if (checked?.[i]) continue;
+		const expected = expectations[i]!;
+		const fast = trySyncExpected(expected);
+		if (fast) {
+			scope?.observed.set(obsKeys![i]!, fast.value);
+			checks[i] = fast.value;
+			if (context.failFast && typeof fast.value !== "string" && !matchesExpected(fast.value, expected)) {
+				if (!scope) await borrowed?.verify();
+				return { status: "stale", changed: Object.freeze([expected.path]), dependencies: Object.freeze([]), ...metrics() };
+			}
+		} else {
+			fallbackIndices.push(i);
+		}
+	}
+	let fastStalePath: string | undefined;
+	if (fallbackIndices.length) {
+		await mapFilesystem(
+			fallbackIndices,
+			async (index): Promise<void> => {
+				if (fastStalePath !== undefined) return;
+				const expected = expectations[index]!;
+				let result: DynamicDependency | string | undefined;
+				try {
+					const physicalPath = resolvePhysical(expected.path);
+					if (!physicalPath) result = `path_unmapped:${expected.path}`;
+					else {
+						const view = readView(physicalPath);
+						switch (expected.kind) {
+							case "file": {
+								const captured = await captureFileDependency(physicalPath, expected.path, expected.role, {
+									includeMetadata: expected.metadataDigest !== undefined,
+									maxFileBytes: context.maxFileBytes,
+									aliases: expected.aliases,
+									resolvePath: context.resolvePath,
+									liveSourceIdentity: context.liveSourceIdentity,
+									signal: context.signal,
+									view,
+								});
+								filesRead += captured.filesRead;
+								bytesRead += captured.bytesRead;
+								result = captured.dependency;
+								break;
+							}
+							case "directory":
+								result = await captureDirectoryDependency(
+									physicalPath, expected.path, expected.metadataDigest !== undefined,
+									expected.excludedEntries, expected.entriesDigest !== undefined, list, view,
+								);
+								break;
+							case "absence":
+								result = await captureAbsenceDependency(
+									physicalPath, expected.path, expected.parentEntriesDigest !== undefined,
+									expected.parentExcludedEntries, list, view,
+								);
+								break;
+							case "symlink":
+								result = await captureSymlinkDependency(physicalPath, expected.path, view);
+								break;
+							case "metadata":
+								result = await captureMetadataDependency(
+									physicalPath, expected.path, expected.followSymlinks,
+									expected.fields, view, undefined, context.projectMetadata,
+								);
+								break;
+							case "lock":
+								result = await probeLock(physicalPath, expected.path, expected.exclusive, view);
+								break;
+						}
+					}
+				} catch (error) {
+					context.signal?.throwIfAborted();
+					result = missing(error) ? undefined : `validation_error:${expected.path}:${errorMessage(error)}`;
+				}
+				if (!context.signal?.aborted) scope?.observed.set(obsKeys![index]!, result);
+				checks[index] = result;
+				if (context.failFast && typeof result !== "string" && !matchesExpected(result, expected)) {
+					fastStalePath ??= expected.path;
+				}
+			},
+			context.signal,
+		);
+	}
+	if (fastStalePath !== undefined) {
+		if (!scope) await borrowed?.verify();
+		return { status: "stale", changed: Object.freeze([fastStalePath]), dependencies: Object.freeze([]), ...metrics() };
+	}
+	for (const [index, observed] of checks.entries()) {
+		if (typeof observed === "string") return { status: "indeterminate", reason: observed, ...metrics() };
+		const expected = expectations[index]!;
+		if (observed) current.push(observed);
+		if (!matchesExpected(observed, expected)) changed.push(expected.path);
+	}
+	if (!scope) await borrowed?.verify();
+	return {
+		...(changed.length
+			? { status: "stale", changed: Object.freeze([...new Set(changed)]) }
+			: { status: "valid" }),
+		dependencies: Object.freeze(current),
+		...metrics(),
+	};
 }
 /** A lock still holds as a dependency while no one holds one it would conflict with: /proc/locks lists every flock, record and
  * open-file lock by device and inode. A missing file is gone, not made. */
@@ -583,6 +648,8 @@ export interface ProcessReuseRequest {
 	readonly signal?: AbortSignal;
 	/** Static exec identity already derived from the caller's bound invocation; not replay authority. */
 	readonly weakKey: Sha256Digest;
+	/** Ordered equivalent weak keys (e.g. exact, byte-stream, silent-stderr) sharing one lookup snapshot. */
+	readonly weakKeys?: readonly Sha256Digest[];
 	/** Coarse index partition; the full weak key and current evidence still authorize reuse. */
 	readonly executablePath: string;
 	readonly contract: ReplayObservationContract;
@@ -656,9 +723,14 @@ export class ProcessReusePlanner {
 		};
 		const lookup = (): ProcessReuseLookupMetrics => Object.freeze({ ...metrics });
 		const weakKey = request.weakKey;
-		if (!isSha256Digest(weakKey)) throw new Error("invalid process weak key");
+		const weakKeys = request.weakKeys?.length ? [...new Set(request.weakKeys)] : [weakKey];
+		for (const key of weakKeys) if (!isSha256Digest(key)) throw new Error("invalid process weak key");
+		const weakKeySet = new Set(weakKeys);
 		const live = request.live
-			? [request.live.certificate].flat().filter((candidate) => candidate.weakKey === weakKey)
+			? [request.live.certificate]
+					.flat()
+					.filter((candidate) => weakKeySet.has(candidate.weakKey))
+					.sort((left, right) => weakKeys.indexOf(left.weakKey) - weakKeys.indexOf(right.weakKey))
 			: [];
 		const acceptedTaints = [
 			...new Set([
@@ -666,62 +738,93 @@ export class ProcessReusePlanner {
 				...(live.length ? request.live!.acceptedTaints : []),
 			]),
 		];
-		const certificates = live.length
-			? live
-			: this.store.candidatesByWeakKey(weakKey, request.executablePath, request.excludedCertificates, signal);
+		const store = this.store;
+		async function* storeCandidates(): AsyncGenerator<ProcessProvenanceCertificate> {
+			for (const key of weakKeys) {
+				if (!(await store.hasWeakKey(key, request.executablePath, signal))) continue;
+				yield* store.candidatesByWeakKey(key, request.executablePath, request.excludedCertificates, signal);
+			}
+		}
+		const certificates: AsyncIterable<ProcessProvenanceCertificate> | readonly ProcessProvenanceCertificate[] =
+			live.length ? live : storeCandidates();
 		const reasons = new Set<ProcessReuseMissReason>();
 		const changedDependencies = new Set<string>();
 		const indeterminateReasons = new Set<string>();
-		const knownStrongKeys = new WeakMap<DynamicDependencyCertificate, Sha256Digest>();
-		const currentInputs = observeProcessInputs(
-			weakKey,
-			async (evidence) => {
-				metrics.pathsetsValidated++;
-				const observation = await validateDynamicDependencyCertificate(evidence, {
-					...request.validation,
-					acceptedTaints,
-					signal,
-				});
-				metrics.filesRead += observation.filesRead;
-				metrics.bytesRead += observation.bytesRead;
-				if (observation.status === "stale")
-					for (const changed of observation.changed) changedDependencies.add(changed);
-				else if (observation.status === "indeterminate") indeterminateReasons.add(observation.reason);
-				return observation;
-			},
-			(evidence) => knownStrongKeys.get(evidence),
-		);
-		for await (const certificate of certificates) {
+		const borrowed = typeof request.validation?.readView === "function" ? undefined : request.validation?.readView;
+		const validateAndLoad = async (
+			certificate: ProcessProvenanceCertificate,
+			validate?: (
+				evidence: DynamicDependencyCertificate,
+				options?: ProvenanceValidationContext,
+			) => Promise<DynamicDependencyValidation>,
+		): Promise<CompletedProcessPlan | "need_scope" | undefined> => {
 			signal.throwIfAborted();
 			metrics.candidateCertificates++;
 			if (request.acceptProducer && !request.acceptProducer(certificate.producer)) {
 				reasons.add("producer_guarantee_incompatible");
-				continue;
+				return;
 			}
 			if (!certificateReplayable(certificate, acceptedTaints)) {
 				reasons.add("certificate_tainted");
-				continue;
+				return;
 			}
 			if (!contractCompatible(request.contract, certificate)) {
 				reasons.add("observation_contract_incompatible");
-				continue;
+				return;
 			}
 			metrics.eligibleCertificates++;
-			if (
-				isNormalizedCertificate(certificate) &&
-				isNormalizedDependencyCertificate(certificate.dependencyCertificate) &&
-				certificate.weakKey === weakKey
-			)
-				knownStrongKeys.set(certificate.dependencyCertificate, certificate.strongKey);
-			const validation = await currentInputs(certificate.dependencyCertificate);
-			if (!validation) {
+			const evidence = certificate.dependencyCertificate;
+			if (!evidence.complete) {
 				reasons.add("validation_indeterminate");
-				continue;
+				indeterminateReasons.add("trace_incomplete");
+				return;
 			}
-			if (certificate.strongKey !== validation.strongKey) {
+			let observation: DynamicDependencyValidation;
+			if (!evidence.dependencies.length) {
+				metrics.pathsetsValidated++;
+				observation = { status: "valid", dependencies: Object.freeze([]), filesRead: 0, bytesRead: 0 };
+			} else {
+				if (!validate) {
+					metrics.candidateCertificates--;
+					metrics.eligibleCertificates--;
+					return "need_scope";
+				}
+				metrics.pathsetsValidated++;
+				observation = await validate(evidence, { ...request.validation, acceptedTaints, signal, failFast: true });
+				metrics.filesRead += observation.filesRead;
+				metrics.bytesRead += observation.bytesRead;
+			}
+			if (observation.status === "indeterminate") {
+				reasons.add("validation_indeterminate");
+				indeterminateReasons.add(observation.reason);
+				return;
+			}
+			if (observation.status === "stale") {
+				for (const changed of observation.changed) changedDependencies.add(changed);
 				reasons.add("dependency_changed");
-				continue;
+				return;
 			}
+			const strongKey =
+				isNormalizedCertificate(certificate) &&
+				isNormalizedDependencyCertificate(evidence) &&
+				weakKeySet.has(certificate.weakKey)
+					? certificate.strongKey
+					: processStrongKey(certificate.weakKey, {
+							complete: true,
+							dependencies: observation.dependencies,
+							taints: [],
+						});
+			if (certificate.strongKey !== strongKey) {
+				reasons.add("dependency_changed");
+				return;
+			}
+			const validation: ValidatedProcessInputs = {
+				status: "valid",
+				strongKey,
+				dependencies: observation.dependencies,
+				filesRead: observation.filesRead,
+				bytesRead: observation.bytesRead,
+			};
 			let artifacts: VerifiedArtifactClosure | undefined;
 			try {
 				artifacts = await this.store.loadArtifacts(
@@ -731,7 +834,7 @@ export class ProcessReusePlanner {
 				);
 			} catch {
 				reasons.add("artifact_unreadable");
-				continue;
+				return;
 			}
 			if (signal.aborted) {
 				await artifacts?.dispose();
@@ -739,19 +842,66 @@ export class ProcessReusePlanner {
 			}
 			if (!artifacts) {
 				reasons.add("artifact_missing");
-				continue;
+				return;
 			}
 			metrics.artifactsLoaded += artifacts.artifacts;
 			metrics.artifactBytesRead += artifacts.bytes;
 			return {
 				kind: "completed_replay",
 				source: live.length ? "live" : "l2",
-				weakKey,
+				weakKey: certificate.weakKey,
 				certificate,
 				validation,
 				artifacts,
 				lookup: lookup(),
 			};
+		};
+		const iterator: AsyncIterator<ProcessProvenanceCertificate> | Iterator<ProcessProvenanceCertificate> =
+			Symbol.asyncIterator in certificates
+				? certificates[Symbol.asyncIterator]()
+				: certificates[Symbol.iterator]();
+		let pendingWithDeps: ProcessProvenanceCertificate | undefined;
+		try {
+			for (;;) {
+				const step = await iterator.next();
+				if (step.done) break;
+				const matched = await validateAndLoad(step.value);
+				if (matched === "need_scope") {
+					pendingWithDeps = step.value;
+					break;
+				}
+				if (matched) {
+					await borrowed?.verify();
+					return matched;
+				}
+			}
+			if (pendingWithDeps) {
+				const first = pendingWithDeps;
+				const scopedMatch = await withDependencyValidationScope(
+					{ readView: request.validation?.readView, signal },
+					async (validate): Promise<CompletedProcessPlan | undefined> => {
+						let current: ProcessProvenanceCertificate | undefined = first;
+						while (current) {
+							const matched = await validateAndLoad(current, validate);
+							if (matched && matched !== "need_scope") return matched;
+							const step = await iterator.next();
+							current = step.done ? undefined : step.value;
+						}
+						return undefined;
+					},
+					async (plan) => {
+						await plan?.artifacts.dispose();
+					},
+				).catch((error) => {
+					signal.throwIfAborted();
+					reasons.add("validation_indeterminate");
+					indeterminateReasons.add(`validation_error:filesystem_view:${errorMessage(error)}`);
+					return undefined;
+				});
+				if (scopedMatch) return scopedMatch;
+			}
+		} finally {
+			await iterator.return?.();
 		}
 		signal.throwIfAborted();
 		return {

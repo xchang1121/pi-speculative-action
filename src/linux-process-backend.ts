@@ -152,7 +152,7 @@ import {
 	captureAbsenceDependency,
 	captureDirectoryDependency,
 	captureMetadataDependency,
-	observeProcessInputs,
+	withDependencyValidationScope,
 	ProcessHandoffOwnership,
 	ProcessHandoffRegistry,
 	ProcessReusePlanner,
@@ -871,31 +871,31 @@ export class LinuxProcessReuseBackend {
 					),
 				];
 				const checked = new Set<Sha256Digest>();
-				for (const lookupKey of lookupKeys) {
-					const currentInputs = observeProcessInputs(lookupKey, (evidence) =>
-						TimelineInterval.collect(() =>
-							validateDynamicDependencyCertificate(
-								evidence,
-								// A recorded run suppresses repeated preparation while its inputs hold, including after failure.
-								{ acceptedTaints: evidence.taints, signal },
-							),
-						).then(
-							(result) => result.output,
-							() => undefined,
-						),
-					);
-					for (const candidates of [
-						this.handoffs.results(lookupKey, binding.scope),
-						this.store.candidatesByWeakKey(lookupKey, invocation.executable, checked, signal),
-					])
-						for await (const certificate of candidates) {
-							if (checked.has(certificate.id)) continue;
-							checked.add(certificate.id);
-							if ((await currentInputs(certificate.dependencyCertificate))?.strongKey === certificate.strongKey)
-								return false;
-						}
-				}
-				return true;
+				return withDependencyValidationScope({ signal }, async (validate) => {
+					for (const lookupKey of lookupKeys) {
+						for (const candidates of [
+							this.handoffs.results(lookupKey, binding.scope),
+							this.store.candidatesByWeakKey(lookupKey, invocation.executable, checked, signal),
+						])
+							for await (const certificate of candidates) {
+								if (checked.has(certificate.id)) continue;
+								checked.add(certificate.id);
+								const result = await TimelineInterval.collect(() =>
+									// A recorded run suppresses repeated preparation while its inputs hold, including after failure.
+									validate(certificate.dependencyCertificate, {
+										acceptedTaints: certificate.dependencyCertificate.taints,
+										signal,
+										failFast: true,
+									}),
+								).then(
+									(r) => r.output,
+									() => undefined,
+								);
+								if (result?.status === "valid") return false;
+							}
+					}
+					return true;
+				});
 			})
 			.catch(() => true);
 		return stale;
@@ -3724,16 +3724,10 @@ export class LinuxProcessReuseBackend {
 		const silent = silentStderrPrototype(prototype);
 		const silentKey = silent ? processWeakKey(silent) : undefined;
 		const keys = [exactKey, ...(bytesKey ? [bytesKey] : []), ...(silentKey ? [silentKey] : [])];
-		if (!options?.live && !(await this.store.hasAnyWeakKey(keys, prototype.executablePath, options?.signal ?? options?.session?.signal)))
-			return undefined;
-		for (const weakKey of keys) {
-			const matched = await this.plan(weakKey, prototype.executablePath, projection, accept, options);
-			if (matched) return matched;
-		}
-		return undefined;
+		return this.plan(keys, prototype.executablePath, projection, accept, options);
 	}
 	private async plan(
-		weakKey: Sha256Digest,
+		weakKeys: readonly Sha256Digest[],
 		executablePath: string,
 		projection: ExecutionPathProjection,
 		acceptProducer: (producer: ProcessProducerProof) => boolean,
@@ -3753,7 +3747,8 @@ export class LinuxProcessReuseBackend {
 			skipInitialValidate?: boolean;
 		} = {},
 	): Promise<ReadyProcessPlan | undefined> {
-		if (!live && !(await this.store.hasWeakKey(weakKey, executablePath, signal))) return;
+		if (!weakKeys.length) return;
+		if (!live && !(await this.store.hasAnyWeakKey(weakKeys, executablePath, signal))) return;
 		await using privateReads = session ? FilesystemReadView.ambient() : undefined;
 		let proof = session
 			? undefined
@@ -3763,7 +3758,8 @@ export class LinuxProcessReuseBackend {
 			const plan = (
 				await TimelineInterval.collect(() =>
 					this.planner.plan({
-						weakKey,
+						weakKey: weakKeys[0]!,
+						weakKeys,
 						executablePath,
 						acceptProducer,
 						excludedCertificates,
@@ -4516,13 +4512,20 @@ async function captureDependencies(
 	let hostWalk = session.hostWalk;
 	if (!hostWalk) {
 		const entry = sharedWalk((target: string) => captureFilesystemEntry(target, undefined, hostReads));
+		const ignoreMissingOrDenied = (error: unknown) => {
+			if (missing(error)) return undefined;
+			const code = (error as NodeJS.ErrnoException | undefined)?.code;
+			if (code === "EACCES" || code === "EPERM") return "denied" as const;
+			throw error;
+		};
 		// The pathname walk resolves links once. Qualified prefixes are shared by every terminal input in this cut.
 		const input = sharedWalk(
 			async (target: string): Promise<Awaited<ReturnType<typeof entry>> | undefined> => {
 				if (containsAnyFilesystemPath(volatilePaths, target)) return;
-				const captured = await entry(target).catch(ignoreMissing);
+				const captured = await entry(target).catch(ignoreMissingOrDenied);
 				if (
 					!captured ||
+					captured === "denied" ||
 					(captured.info.uid !== 0n && captured.info.uid !== BigInt(process.getuid?.() ?? -1)) ||
 					captured.link !== undefined ||
 					(captured.info.mode & 18n) !== 0n ||
@@ -4822,8 +4825,14 @@ async function captureDependencies(
 					: undefined;
 			const captured =
 				!physical && !containsAnyFilesystemPath(volatilePaths, next)
-					? await hostEntry(next).catch(ignoreMissing)
+					? await hostEntry(next).catch((error: unknown) => {
+							if (missing(error)) return undefined;
+							const code = (error as NodeJS.ErrnoException | undefined)?.code;
+							if (code === "EACCES" || code === "EPERM") return "denied" as const;
+							throw error;
+						})
 					: undefined;
+			if (captured === "denied") return undefined;
 			const entry = physical
 				? snapshot.entries.get(relativeFilesystemPath(snapshot.root, physical)!)
 				: captured?.link !== undefined

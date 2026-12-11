@@ -1249,7 +1249,14 @@ function assembleAgentExecutionHost(
 						lastDecision: sequenceAtStart + (prediction.latestHorizon ?? prediction.horizon ?? 0),
 					});
 				}
-				return { key, run, effect, ...(refuted ? { refuted: refuted.signal } : {}) };
+				return {
+					key,
+					input: call.input,
+					...(preview && prediction.id !== "preview" ? { callID: prediction.id } : {}),
+					run,
+					effect,
+					...(refuted ? { refuted: refuted.signal } : {}),
+				};
 			},
 			peers: (source, calls) => {
 				if (!continuationSignal.aborted)

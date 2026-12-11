@@ -551,7 +551,7 @@ test("a five-method session drives all call generators and streaming preview, in
 			expect(Object.keys(opts).every((k) => k === "after" || k === "signal")).toBe(true);
 			const name = String(call.input.path), runID = "r" + calls.size;
 			calls.set(runID, name);
-			return { runID, completion: name === "root" ? root.promise : Promise.resolve(okCompletion(runID, name)) };
+			return { runID, completion: name === "root" ? root.promise : Promise.resolve(okCompletion(runID, name === "stream" ? "s".repeat(5000) : name)) };
 		},
 		execute: vi.fn(async (call) => ({
 			output: output(String(call.input.path)), served: true, reuseKind: "exact" as const,
@@ -567,7 +567,8 @@ test("a five-method session drives all call generators and streaming preview, in
 	store.observe({ ...fact, tool: "read", input: { path: "0.txt" } });
 	store.finishSession("0");
 	store.observe({ sessionID: "live", turnID: "previous", tool: "catalog", input: {}, outcome: "success", outputPaths: ["learned.txt"] });
-	const host = systemHost("/virtual", [createReadTool("/virtual")], {
+		let peerObserved: { id?: string; args?: Record<string, unknown>; textLen?: number } | undefined;
+		const host = systemHost("/virtual", [createReadTool("/virtual")], {
 		executionSession: session, patternStore: store, actorForkPlanSource: fork,
 		getSettings: () => ({
 			enabled: true, drafterEnabled: true, candidateLimit: 1, drafterMaxDepth: 1, patternAware: policy,
@@ -576,6 +577,15 @@ test("a five-method session drives all call generators and streaming preview, in
 		complete: async (_model, context) => {
 			const fact = context.messages.findLast((m) => m.role === "toolResult");
 			if (!fact) return toolUse("read", { path: "root" }, { id: "r" });
+			if (fact.role === "toolResult" && fact.toolCallId === "call-stream-1") {
+				const prev = context.messages.findLast((m) => m.role === "assistant");
+				const tc = prev?.role === "assistant" ? prev.content.find((c) => c.type === "toolCall") : undefined;
+				peerObserved = {
+					id: fact.toolCallId,
+					args: tc?.type === "toolCall" ? tc.arguments : undefined,
+					textLen: fact.content[0]?.type === "text" ? fact.content[0].text.length : 0,
+				};
+			}
 			if (fact.role !== "toolResult" || fact.toolCallId !== "r") return fauxAssistantMessage("done");
 			return toolUse("read", { path: "correct" });
 		},
@@ -584,8 +594,9 @@ test("a five-method session drives all call generators and streaming preview, in
 		fork.startTurn("turn");
 		await host.start("turn");
 		fork.publish("turn", [{ id: "fork", calls: [{ id: "forked", index: 0, tool: "read", input: { path: "sidecar" } }] }]);
-		await host.preview("read", { path: "stream" });
+		await host.preview("read", { path: "stream" }, undefined, "call-stream-1");
 		await expect.poll(() => [...calls.values()]).toEqual(expect.arrayContaining(["root", "sidecar", "stream", "learned.txt"]));
+		await expect.poll(() => peerObserved).toEqual({ id: "call-stream-1", args: { path: "stream" }, textLen: 5000 });
 		const rootID = [...calls].find(([, p]) => p === "root")![0];
 		root.resolve(okCompletion(rootID, "actual"));
 		await expect.poll(() => [...calls.values()]).toContain("correct");

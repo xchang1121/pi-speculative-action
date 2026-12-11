@@ -18,7 +18,6 @@ import {
 	DEFAULTS,
 	drafterRequestTemperature,
 	normalizeDrafterRequestSettings,
-	speculativeConfig,
 } from "./config-schema.ts";
 import type { ToolSettlement } from "./execution-world.ts";
 import { canonicalToolObservation } from "./execution-world.ts";
@@ -396,8 +395,8 @@ export function createDrafterPlanSource(
 			const refutedSignals = peers.map((p) => p.refuted).filter((s): s is AbortSignal => !!s);
 			if (refutedSignals.some((s) => s.aborted)) return;
 			const writers = peers.filter((p) => p.effect !== "observation" && !p.effectFree);
-			const calls = peers.map(({ key }, index) => ({
-				type: "toolCall" as const, id: "peer:" + index, name: key.tool, arguments: { ...key.input },
+			const calls = peers.map(({ key, input, callID }, index) => ({
+				type: "toolCall" as const, id: callID ?? ("peer:" + index), name: key.tool, arguments: { ...(input ?? key.input) },
 			}));
 			const obs = peers.map((p, i) => privateObservation(calls[i]!, p.output, p.key));
 			const maxBranches = clampCandidateLimit(turn.settings.candidateLimit ?? DEFAULTS.candidateLimit);
@@ -450,28 +449,6 @@ const FORCED_TOOL_CHOICE: Readonly<Record<string, unknown>> = {
 	"azure-openai-responses": "required",
 	"openai-codex-responses": "required",
 };
-function truncateObservationContent(content: ToolResultMessage["content"]): ToolResultMessage["content"] {
-	let remaining = speculativeConfig().prediction.maxValueCharacters;
-	const out: ToolResultMessage["content"] = [];
-	for (const part of content) {
-		if (part.type !== "text") {
-			out.push(part);
-			continue;
-		}
-		if (remaining <= 0) break;
-		if (part.text.length <= remaining) {
-			out.push(part);
-			remaining -= part.text.length;
-		} else {
-			out.push({
-				type: "text",
-				text: `${part.text.slice(0, remaining)}\n...[truncated ${part.text.length - remaining} chars]`,
-			});
-			remaining = 0;
-		}
-	}
-	return out;
-}
 function privateObservation(
 	call: AgentToolCall,
 	output: ToolSettlement,
@@ -484,7 +461,7 @@ function privateObservation(
 			role: "toolResult",
 			toolCallId: call.id,
 			toolName: call.name,
-			content: immutableSnapshot(truncateObservationContent(content)),
+			content: immutableSnapshot(content),
 			isError: output.isError,
 			timestamp: Date.now(),
 		},

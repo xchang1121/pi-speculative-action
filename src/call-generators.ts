@@ -10,6 +10,8 @@ import type {
 
 export interface GeneratedCall {
 	readonly key: ActionKey;
+	readonly input?: Readonly<Record<string, unknown>>;
+	readonly callID?: string;
 	readonly effect: ActionEffect;
 	readonly run: SpeculativeRun<ToolSettlement>;
 	readonly refuted?: AbortSignal;
