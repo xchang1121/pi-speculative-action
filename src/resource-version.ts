@@ -37,6 +37,7 @@ import {
 } from "./content-chunks.ts";
 import {
 	cachedCapture,
+	cachedDirectoryNames,
 	captureFilesystemDirectory,
 	captureFilesystemEntry,
 	captureStableFile,
@@ -48,6 +49,7 @@ import {
 	openFilesystemReadView,
 	readFilesystemDirectory,
 	rememberCapture,
+	rememberDirectoryNames,
 	resolveFilesystemDestination,
 	sameFilesystemIdentity,
 	type StableFilesystemCapture,
@@ -3904,9 +3906,13 @@ async function fingerprintDependencies(
 			!view && !providedInputs && scope === "content" && info.isFile()
 				? cachedCapture(info, realTarget)
 				: undefined;
+		const validationCachedDir =
+			!view && !providedInputs && scope === "names" && info.isDirectory()
+				? cachedDirectoryNames(info, realTarget)
+				: undefined;
 		const cacheable = (scope === "content" && info.isFile()) || (scope === "names" && info.isDirectory());
 		const token =
-			!providedInputs && !validationCachedFile && cacheable
+			!providedInputs && !validationCachedFile && !validationCachedDir && cacheable
 				? await inputs?.({ path: target, scope }, info, realTarget)
 				: undefined;
 		const hot = token?.view?.snapshotInput(target, view);
@@ -4138,6 +4144,13 @@ async function fingerprintDependencies(
 				filesRead: children.reduce((total, child) => total + child.filesRead, 0),
 			};
 		}
+		if (validationCachedDir) {
+			return {
+				...fingerprintDirectory(info, realTarget, validationCachedDir, [], needStamp),
+				bytesRead: 0,
+				filesRead: 0,
+			};
+		}
 		if (supplied && "names" in supplied && supplied.names) {
 			retainEntry({
 				type: "directory",
@@ -4152,6 +4165,7 @@ async function fingerprintDependencies(
 				filesRead: 0,
 			};
 		}
+		const dirTakenAtMs = Date.now();
 		const directory = await captureFilesystemDirectory(target, {
 			view: filesystem,
 			stat: info,
@@ -4183,6 +4197,7 @@ async function fingerprintDependencies(
 			},
 		});
 		const { names, children } = directory.value!;
+		if (!excludes.size || scope === "names") rememberDirectoryNames(directory.info, names, dirTakenAtMs);
 		retainEntry({
 			type: "directory",
 			entries: names,

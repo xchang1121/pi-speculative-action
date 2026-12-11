@@ -1679,11 +1679,14 @@ const POSIX_MODE_MASK = 0o7777n;
 const POSIX_PERMISSION_MASK = 0o777n;
 const NS_PER_SECOND = 1e9;
 const yieldEventLoop = () => new Promise<void>((resolve) => setImmediate(resolve));
-function createEventLoopSlice(): () => Promise<void> | undefined {
+function createEventLoopSlice(signal?: AbortSignal): () => Promise<void> | undefined {
 	let sliceStart = performance.now();
+	let step = 0;
 	return () => {
-		const now = performance.now();
-		if (now - sliceStart < WORKSPACE_SANDBOX_CACHE_POLICY.syncYieldSliceMs) return undefined;
+		const idx = step++;
+		if ((idx & WORKSPACE_SANDBOX_CACHE_POLICY.abortCheckIntervalMask) === 0) signal?.throwIfAborted();
+		if (idx === 0 || (idx & WORKSPACE_SANDBOX_CACHE_POLICY.syncYieldIntervalMask) !== 0) return undefined;
+		if (performance.now() - sliceStart < WORKSPACE_SANDBOX_CACHE_POLICY.syncYieldSliceMs) return undefined;
 		return yieldEventLoop().then(() => {
 			sliceStart = performance.now();
 		});
@@ -2871,11 +2874,10 @@ export class WorkspaceSandboxService {
 				let beforeSrcAtimes: Map<string, bigint> | undefined;
 				if (mounted.atimeShield?.entries.size) {
 					beforeSrcAtimes = new Map();
-					const maybeYield = createEventLoopSlice();
-					let idx = 0;
+					const slice = createEventLoopSlice(signal);
 					for (const rel of mounted.atimeShield.entries.keys()) {
-						if (idx > 0 && (idx & WORKSPACE_SANDBOX_CACHE_POLICY.syncYieldIntervalMask) === 0) await maybeYield();
-						if ((idx++ & WORKSPACE_SANDBOX_CACHE_POLICY.abortCheckIntervalMask) === 0) signal?.throwIfAborted();
+						const yieldPromise = slice();
+						if (yieldPromise) await yieldPromise;
 						beforeSrcAtimes.set(rel, lstatSync(path.join(sourceRoot, rel), { bigint: true }).atimeNs);
 					}
 				}
@@ -2906,11 +2908,10 @@ export class WorkspaceSandboxService {
 				let finalizedShieldAtimes: Map<string, readonly [bigint, bigint | undefined]> | undefined;
 				if (prefinalized && mounted.atimeShield?.entries.size && beforeSrcAtimes) {
 					finalizedShieldAtimes = new Map();
-					const maybeYield = createEventLoopSlice();
-					let idx = 0;
+					const slice = createEventLoopSlice(signal);
 					for (const [rel, entry] of mounted.atimeShield.entries) {
-						if (idx > 0 && (idx & WORKSPACE_SANDBOX_CACHE_POLICY.syncYieldIntervalMask) === 0) await maybeYield();
-						if ((idx++ & WORKSPACE_SANDBOX_CACHE_POLICY.abortCheckIntervalMask) === 0) signal?.throwIfAborted();
+						const yieldPromise = slice();
+						if (yieldPromise) await yieldPromise;
 						const curSrc = lstatSync(path.join(sourceRoot, rel), { bigint: true });
 						const curShield = entry.shieldPath ? lstatSync(entry.shieldPath, { bigint: true }) : undefined;
 						if (
@@ -2995,11 +2996,10 @@ export class WorkspaceSandboxService {
 						const curRoot = lstatSync(sourceRoot, { bigint: true });
 						if (curRoot.atimeNs !== staged.finalizedRootAtimeNs) finalizedFresh = false;
 						if (finalizedFresh && staged.atimeShield?.entries.size) {
-							const maybeYield = createEventLoopSlice();
-							let idx = 0;
+							const slice = createEventLoopSlice(signal);
 							for (const [rel, entry] of staged.atimeShield.entries) {
-								if (idx > 0 && (idx & WORKSPACE_SANDBOX_CACHE_POLICY.syncYieldIntervalMask) === 0) await maybeYield();
-								if ((idx++ & WORKSPACE_SANDBOX_CACHE_POLICY.abortCheckIntervalMask) === 0) signal?.throwIfAborted();
+								const yieldPromise = slice();
+								if (yieldPromise) await yieldPromise;
 								const expected = staged.finalizedShieldAtimes?.get(rel);
 								if (!expected) {
 									finalizedFresh = false;
@@ -4618,10 +4618,10 @@ async function prepareLiveOverlayAtimeShield(
 		for (const ancestor of workspaceAncestors(relDir))
 			if (ancestor && !createdDirs.has(ancestor)) { mkdirSync(path.join(shieldRoot, ancestor), { recursive: true }); createdDirs.add(ancestor); }
 	};
-	for (let i = 0; i < selected.length; i++) {
-		if (i > 0 && (i & WORKSPACE_SANDBOX_CACHE_POLICY.syncYieldIntervalMask) === 0) await yieldEventLoop();
-		if ((i & WORKSPACE_SANDBOX_CACHE_POLICY.abortCheckIntervalMask) === 0) signal?.throwIfAborted();
-		const [resource, stat] = selected[i]!;
+	const shieldSlice = createEventLoopSlice(signal);
+	for (const [resource, stat] of selected) {
+		const yieldPromise = shieldSlice();
+		if (yieldPromise) await yieldPromise;
 		const forced = forcePaths?.has(resource) === true;
 		let bytes: Uint8Array | undefined, effectiveStat = stat;
 		const cached = capturedFiles.get(resource);
@@ -4670,9 +4670,10 @@ async function prepareLiveOverlayAtimeShield(
 	}
 	const sortedDirs = [...createdDirs].sort((left, right) => right.length - left.length);
 	const dirPaths: string[] = [];
-	for (let i = 0; i < sortedDirs.length; i++) {
-		if (i > 0 && (i & WORKSPACE_SANDBOX_CACHE_POLICY.syncYieldIntervalMask) === 0) await yieldEventLoop();
-		const relDir = sortedDirs[i]!;
+	const dirSlice = createEventLoopSlice(signal);
+	for (const relDir of sortedDirs) {
+		const yieldPromise = dirSlice();
+		if (yieldPromise) await yieldPromise;
 		shieldedPaths.add(relDir);
 		const dirStat = original.get(relDir);
 		if (!dirStat) continue;
@@ -4963,10 +4964,10 @@ async function collectPreseededOverlayStats(
 					return undefined;
 				}
 			};
-			let idx = 0;
+			const synthSlice = createEventLoopSlice(signal);
 			for (const rel of shield.dirPaths) {
-				if (idx > 0 && (idx & WORKSPACE_SANDBOX_CACHE_POLICY.syncYieldIntervalMask) === 0) await yieldEventLoop();
-				if ((idx++ & WORKSPACE_SANDBOX_CACHE_POLICY.abortCheckIntervalMask) === 0) signal?.throwIfAborted();
+				const yieldPromise = synthSlice();
+				if (yieldPromise) await yieldPromise;
 				const src = original.get(rel);
 				if (!src || bySourceIno.has(src.ino)) continue;
 				const curSrc = localLstat(path.join(sourceRoot, rel));
@@ -4980,10 +4981,10 @@ async function collectPreseededOverlayStats(
 					signal,
 				);
 			}
-			idx = 0;
+			const entrySlice = createEventLoopSlice(signal);
 			for (const [rel, entry] of shield.entries) {
-				if (idx > 0 && (idx & WORKSPACE_SANDBOX_CACHE_POLICY.syncYieldIntervalMask) === 0) await yieldEventLoop();
-				if ((idx++ & WORKSPACE_SANDBOX_CACHE_POLICY.abortCheckIntervalMask) === 0) signal?.throwIfAborted();
+				const yieldPromise = entrySlice();
+				if (yieldPromise) await yieldPromise;
 				const src = original.get(rel);
 				if (!src || bySourceIno.has(src.ino)) continue;
 				const curSrc = localLstat(path.join(sourceRoot, rel));
@@ -5060,10 +5061,10 @@ async function preserveLiveOverlayMetadata(
 	if (native) extraMappings.set(rootPhysKey, [overlayRootStat, rootSource, dirAtimePolicy]);
 	const jsonParts: string[] = [];
 	if (native) jsonParts.push(serializeMetadataRow(overlayRootStat, rootSource, dirAtimePolicy));
-	let i = 0;
+	const metaSlice = createEventLoopSlice(signal);
 	for (const row of cache.rowsByIno.values()) {
-		if (i > 0 && (i & WORKSPACE_SANDBOX_CACHE_POLICY.syncYieldIntervalMask) === 0) await yieldEventLoop();
-		if ((i++ & WORKSPACE_SANDBOX_CACHE_POLICY.abortCheckIntervalMask) === 0) signal?.throwIfAborted();
+		const yieldPromise = metaSlice();
+		if (yieldPromise) await yieldPromise;
 		const policy = row.isDir ? dirAtimePolicy : fileAtimePolicy;
 		const preseeded = preseededBySourceIno?.get(row.ino);
 		if (preseeded) {
@@ -5174,11 +5175,10 @@ async function synthesizeLiveOverlayStructure(
 	const overlayDevStr = String(overlayDev);
 	const overlayBlksize = overlayRootStat.blksize;
 	const entries = new Map<string, WorkspaceStructureEntry>();
-	let i = 0;
+	const structSlice = createEventLoopSlice(signal);
 	for (const [relative, baseEntry] of baseline.entries) {
-		if (i > 0 && (i & WORKSPACE_SANDBOX_CACHE_POLICY.syncYieldIntervalMask) === 0) await yieldEventLoop();
-		if ((i & WORKSPACE_SANDBOX_CACHE_POLICY.abortCheckIntervalMask) === 0) signal?.throwIfAborted();
-		i++;
+		const yieldPromise = structSlice();
+		if (yieldPromise) await yieldPromise;
 		if (relative === "") {
 			entries.set(relative, projectOverlayEntry(baseEntry, overlayRootStat));
 			continue;
@@ -5272,10 +5272,11 @@ async function preserveSnapshotMetadata(
 	};
 	const runItems = async <T>(items: readonly T[], syncFn: (item: T) => void, asyncFn: (item: T) => Promise<void>) => {
 		if (!linuxSync) return mapFilesystem(items, asyncFn, signal);
-		for (let i = 0; i < items.length; i++) {
-			if (i > 0 && (i & WORKSPACE_SANDBOX_CACHE_POLICY.syncYieldIntervalMask) === 0) await yieldEventLoop();
-			if ((i & WORKSPACE_SANDBOX_CACHE_POLICY.abortCheckIntervalMask) === 0) signal?.throwIfAborted();
-			syncFn(items[i]!);
+		const slice = createEventLoopSlice(signal);
+		for (const item of items) {
+			const yieldPromise = slice();
+			if (yieldPromise) await yieldPromise;
+			syncFn(item);
 		}
 	};
 	if (!(linuxSync && directoriesPreCreated)) {
@@ -5302,9 +5303,10 @@ async function preserveSnapshotMetadata(
 		? new Array(reversed.length)
 		: await mapFilesystem(reversed, (r) => lstat(path.join(sandboxRoot, r), { bigint: true }).catch((e) => (isMissing(e) ? undefined : Promise.reject(e))), signal);
 	if (linuxSync) {
+		const statSlice = createEventLoopSlice(signal);
 		for (let i = 0; i < reversed.length; i++) {
-			if (i > 0 && (i & WORKSPACE_SANDBOX_CACHE_POLICY.syncYieldIntervalMask) === 0) await yieldEventLoop();
-			if ((i & WORKSPACE_SANDBOX_CACHE_POLICY.abortCheckIntervalMask) === 0) signal?.throwIfAborted();
+			const yieldPromise = statSlice();
+			if (yieldPromise) await yieldPromise;
 			currentStats[i] = lstatIfPresentSync(path.join(sandboxRoot, reversed[i]!));
 		}
 	}
@@ -5359,10 +5361,10 @@ async function preserveSnapshotMetadata(
 	if (linuxSync && pinSync && !mergedRoot) {
 		rows = [];
 		const pinnedByPhysicalObj = new Map<string, BigIntStats>();
-		for (let i = 0; i < translated.length; i++) {
-			if (i > 0 && (i & WORKSPACE_SANDBOX_CACHE_POLICY.syncYieldIntervalMask) === 0) await yieldEventLoop();
-			if ((i & WORKSPACE_SANDBOX_CACHE_POLICY.abortCheckIntervalMask) === 0) signal?.throwIfAborted();
-			const [target, source] = translated[i]!;
+		const pinSlice = createEventLoopSlice(signal);
+		for (const [target, source] of translated) {
+			const yieldPromise = pinSlice();
+			if (yieldPromise) await yieldPromise;
 			if (!native && !source.isFile()) continue;
 			const physical = pinSync(target);
 			pinnedByPhysicalObj.set(`${physical.dev}:${physical.ino}`, physical);
@@ -5425,10 +5427,10 @@ async function scanSourceBaselineChanges(
 ): Promise<SourceBaselineScan> {
 	const dirtyDirs: string[] = [];
 	const dirtyFiles: string[] = [];
-	let i = 0;
+	const scanSlice = createEventLoopSlice(signal);
 	for (const [relative, { captured: prior, entry }] of captured.entries) {
-		if (i > 0 && (i & WORKSPACE_SANDBOX_CACHE_POLICY.syncYieldIntervalMask) === 0) await yieldEventLoop();
-		if ((i++ & WORKSPACE_SANDBOX_CACHE_POLICY.abortCheckIntervalMask) === 0) signal?.throwIfAborted();
+		const yieldPromise = scanSlice();
+		if (yieldPromise) await yieldPromise;
 		const fullPath = relative ? path.join(sourceRoot, relative) : sourceRoot;
 		let current: BigIntStats | undefined;
 		try { current = lstatSync(fullPath, { bigint: true }); } catch {}
@@ -6715,10 +6717,11 @@ async function materializeWorkspaceTree(
 	for (const [, level] of [...directories].sort(([a], [b]) => a - b)) {
 		signal?.throwIfAborted();
 		if (process.platform === "linux") {
-			for (let i = 0; i < level.length; i++) {
-				if (i > 0 && (i & WORKSPACE_SANDBOX_CACHE_POLICY.syncYieldIntervalMask) === 0) await yieldEventLoop();
-				if ((i & WORKSPACE_SANDBOX_CACHE_POLICY.abortCheckIntervalMask) === 0) signal?.throwIfAborted();
-				mkdirSync(level[i]!, { recursive: true });
+			const mkdirSlice = createEventLoopSlice(signal);
+			for (const target of level) {
+				const yieldPromise = mkdirSlice();
+				if (yieldPromise) await yieldPromise;
+				mkdirSync(target, { recursive: true });
 			}
 		} else {
 			await mapFilesystem(level, (target) => mkdir(target, { recursive: true }), signal);
@@ -6741,10 +6744,10 @@ async function materializeWorkspaceTree(
 	};
 	const asyncPrimaryFiles: typeof primaryFiles = [];
 	if (process.platform === "linux") {
-		for (let i = 0; i < primaryFiles.length; i++) {
-			if (i > 0 && (i & WORKSPACE_SANDBOX_CACHE_POLICY.syncYieldIntervalMask) === 0) await yieldEventLoop();
-			if ((i & WORKSPACE_SANDBOX_CACHE_POLICY.abortCheckIntervalMask) === 0) signal?.throwIfAborted();
-			const item = primaryFiles[i]!;
+		const fileSlice = createEventLoopSlice(signal);
+		for (const item of primaryFiles) {
+			const yieldPromise = fileSlice();
+			if (yieldPromise) await yieldPromise;
 			const { target, mode, content } = item;
 			if (content.byteLength <= WORKSPACE_SANDBOX_CACHE_POLICY.syncMaterializeDirectMaxBytes) {
 				const direct =

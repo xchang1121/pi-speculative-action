@@ -1047,9 +1047,27 @@ const fileDigests = new Map<
 		readonly takenAtMs: number;
 	}
 >();
+const directoryNames = new Map<
+	string,
+	{
+		readonly names: readonly string[];
+		readonly takenAtMs: number;
+	}
+>();
 export const fileIdentity = (stat: BigIntStats) =>
 	`${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
 const filesystemTypes = new Map<bigint, bigint>();
+/** A settled directory listing standing for re-reading this directory, by its kernel identity. */
+export function cachedDirectoryNames(stat: BigIntStats, realPath: string): readonly string[] | undefined {
+	const cached = stat.isDirectory() ? directoryNames.get(fileIdentity(stat)) : undefined;
+	return cached && settledFilesystemStat(stat, cached.takenAtMs, realPath) ? cached.names : undefined;
+}
+export function rememberDirectoryNames(stat: BigIntStats, names: readonly string[], takenAtMs: number): void {
+	if (!stat.isDirectory()) return;
+	directoryNames.set(fileIdentity(stat), { names, takenAtMs });
+	if (directoryNames.size > speculativeConfig().filesystem.maxDigestEntries)
+		directoryNames.delete(directoryNames.keys().next().value!);
+}
 /** A capture standing for re-reading this file, by its identity. */
 export function cachedCapture(stat: BigIntStats, realPath: string): StableFilesystemCapture | undefined {
 	const cached = stat.isFile() ? fileDigests.get(fileIdentity(stat)) : undefined;
