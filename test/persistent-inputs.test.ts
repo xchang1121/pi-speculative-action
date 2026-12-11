@@ -1004,6 +1004,13 @@ test("captured grep prefilter skips disk writes for non-matching files while pre
 			await sharedToken.release();
 		}
 
+		const g1 = PI_ACTION_SEMANTICS.buildKey("grep", { pattern: "needle", path: ".", glob: "*.go" }, f.root);
+		const g2 = PI_ACTION_SEMANTICS.buildKey("grep", { pattern: "needle", path: ".", glob: "**/*.go" }, f.root);
+		const g3 = PI_ACTION_SEMANTICS.buildKey("grep", { pattern: "needle", path: ".", glob: "**/sub/*.go" }, f.root);
+		const g4 = PI_ACTION_SEMANTICS.buildKey("grep", { pattern: "needle", path: ".", glob: "sub/*.go" }, f.root);
+		expect(g1?.key).toBe(g2?.key);
+		expect(g3?.key).not.toBe(g4?.key);
+
 		await expect(run({ pattern: "*invalid_prefix", path: f.root, ignoreCase: false, literal: false })).rejects.toThrow();
 	} finally {
 		manager.close();

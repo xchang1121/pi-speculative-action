@@ -24,6 +24,7 @@ import {
 } from "./primitives.ts";
 import { waitForCompletion } from "./runtime-lifecycle.ts";
 const OVERLAY_OPTIONS_EPOCH = "fuse-overlayfs-hardlinks-cow";
+const OVERLAY_UNMOUNT_MAX_BACKOFF_MS = 100;
 export interface LinuxOverlayfsOptions {
 	readonly overlayfsBinary?: string;
 	readonly fusermountBinary?: string;
@@ -348,6 +349,7 @@ async function startLinuxOverlayfs(
 			const isBusyError = (error: unknown) => /device or resource busy|ebusy/i.test(errorMessage(error));
 			const unmount = async (phase: string, retryBusy: boolean) => {
 				const deadline = retryBusy ? performance.now() + speculativeConfig().filesystem.overlayExitMs : 0;
+				let delay = speculativeConfig().filesystem.overlayPollMs;
 				for (;;) {
 					if (!(await mountedAsFuseOverlayfs(root))) return true;
 					try {
@@ -355,9 +357,8 @@ async function startLinuxOverlayfs(
 						return true;
 					} catch (error) {
 						if (retryBusy && isBusyError(error) && performance.now() < deadline) {
-							await new Promise<void>((resolve) =>
-								setTimeout(resolve, speculativeConfig().filesystem.overlayPollMs),
-							);
+							await new Promise<void>((resolve) => setTimeout(resolve, delay));
+							delay = Math.min(OVERLAY_UNMOUNT_MAX_BACKOFF_MS, delay * 2);
 							continue;
 						}
 						if (retryBusy && isBusyError(error)) {

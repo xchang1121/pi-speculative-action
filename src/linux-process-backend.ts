@@ -55,6 +55,7 @@ import {
 	captureStableFile,
 	FILESYSTEM_METADATA_FIELDS,
 	FILESYSTEM_OBSERVATION_FIELDS,
+	fileIdentity,
 	filesystemMetadataDigest,
 	mountTopologyChanged,
 	filesystemObservationDigest,
@@ -62,6 +63,7 @@ import {
 	hashExecutableFile,
 	mapFilesystem,
 	rememberCapture,
+	settledFilesystemStat,
 	withFilesystemReadView,
 	withRetainedFilesystemReadView,
 	sameFilesystemIdentity,
@@ -1763,6 +1765,7 @@ export class LinuxProcessReuseBackend {
 		input: Pick<ExecutionResourceContext, "onOperationAdopted" | "acceptOperationScope" | "onUnadoptable" | "onActorWait"> & {
 			readonly adoptable?: boolean;
 			readonly inputs?: ResourceObjectInputs;
+			readonly takeInputs?: () => ResourceObjectInputs | undefined;
 			readonly sourceRoot: string;
 			readonly workspace: SandboxWorkspaceContext;
 			readonly invocation: ToolProcessInvocation | ProcessExecutionBinding;
@@ -1941,8 +1944,29 @@ export class LinuxProcessReuseBackend {
 									return [...(await sealSessionEvidence(session, external)), ...external.changes];
 								} finally {
 									try {
-										if (session.inputs && !input.signal?.aborted)
-											await this.publishFileInputs(session.inputs, session);
+										if (session.inputs && !input.signal?.aborted) {
+											const files = session.inputs;
+											const owned = input.takeInputs?.();
+											if (owned) {
+												this.add(session, "fileInputHits", files.hits);
+												const publishSignal = this.actorPublicationController.signal;
+												void this.actorPublications.track(
+													waitForForegroundDrain(publishSignal)
+														.then(() =>
+															TimelineInterval.outside(() =>
+																owned.publish(undefined, publishSignal).catch(() => 0),
+															),
+														)
+														.then((count) => {
+															if (count > 0) this.add(session, "fileInputsPublished", count);
+														})
+														.catch(() => undefined)
+														.finally(() => owned[Symbol.asyncDispose]()),
+												);
+											} else {
+												await this.publishFileInputs(files, session);
+											}
+										}
 									} finally {
 										clearExecutionState();
 									}
@@ -4463,9 +4487,13 @@ async function rememberLiveWorkspaceFiles(
 					return;
 				}
 				if (files.remainingEntries <= 0 || bytes > files.remainingBytes) return;
+				const takenAtMs = Date.now();
 				const captured = await captureFileContent(physical, bytes, files.contents, { stat: ovlStat }, signal);
-				if (!sourceIdentity(captured.stat)) return;
+				const confirmedHostStat = sourceIdentity(captured.stat);
+				if (!confirmedHostStat) return;
 				if (expectedDigest && contentDigest(captured.content) !== expectedDigest) return;
+				if (settledFilesystemStat(confirmedHostStat, takenAtMs, logical))
+					rememberCapture({ identity: fileIdentity(confirmedHostStat), hash: captured.hash }, takenAtMs);
 				files.remember(logical, captured);
 			} catch {
 				signal?.throwIfAborted();
@@ -4604,6 +4632,18 @@ async function captureDependencies(
 		else dependencies.set(identity, merged);
 	};
 	// Rebase owned inputs; metadata survives unless its private object vanished within this transaction.
+	const selfOpenedOrListed = new Set<string>();
+	for (const observation of observations) {
+		for (const input of observation.paths) {
+			if (input.role === "metadata") continue;
+			const normalized = path.resolve(input.path);
+			selfOpenedOrListed.add(
+				session.projection.isWorkspacePhysical(normalized)
+					? session.projection.toLogical(normalized)
+					: normalized,
+			);
+		}
+	}
 	const changed = new Set(effects.effects.map((effect) => effect.logicalPath));
 	const checkpointWritten = new Set<string>();
 	for (const rel of session.workspace.checkpointModified?.() ?? []) {
@@ -4702,6 +4742,24 @@ async function captureDependencies(
 						return workspaceDependency(physical, dependency.path, "input");
 					}
 					return dependency;
+				}
+				if (entry?.observed && selfOpenedOrListed.has(dependency.path)) {
+					const fields = dependency.fields ?? FILESYSTEM_OBSERVATION_FIELDS;
+					if (fields.includes("atimeNs")) {
+						const projected = session.workspace.projectMetadata?.(entry.observed) ?? entry.observed;
+						if (
+							(projected.atimeNs <= projected.mtimeNs || projected.atimeNs <= projected.ctimeNs) &&
+							filesystemObservationDigest(projected, dependency.fields) === dependency.digest
+						) {
+							taints.add("clock");
+							const nonAtimeFields = fields.filter((field) => field !== "atimeNs");
+							return {
+								...dependency,
+								fields: nonAtimeFields,
+								digest: filesystemObservationDigest(projected, nonAtimeFields),
+							};
+						}
+					}
 				}
 				if (entry || !created.has(physical)) return dependency;
 				break;

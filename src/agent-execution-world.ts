@@ -347,7 +347,7 @@ export class ResourceObjectInputs {
 	get contents() {
 		return this.session.contents;
 	}
-	async publish(readView?: FilesystemReadView) {
+	async publish(readView?: FilesystemReadView, signal: AbortSignal = this.signal) {
 		if (!this.captured.size) return 0;
 		return withFilesystemReadView(readView, async (view) => {
 			await using owned = new LeaseScope();
@@ -374,7 +374,7 @@ export class ResourceObjectInputs {
 					token.view?.seal();
 					if (!(await validateResourceVersion([token], true, view)).expired) return [{ token, group }];
 				} catch {
-					this.signal.throwIfAborted();
+					signal.throwIfAborted();
 				}
 				if (group.length === 1) return [];
 				const middle = Math.ceil(group.length / 2);
@@ -383,7 +383,7 @@ export class ResourceObjectInputs {
 					...(await captureGroup(group.slice(middle))),
 				];
 			};
-			const validated = (await mapFilesystem(groups, captureGroup, this.signal)).flat();
+			const validated = (await mapFilesystem(groups, captureGroup, signal)).flat();
 			if (!validated.length) return 0;
 			const publishItem = async ({
 				token,
@@ -392,8 +392,8 @@ export class ResourceObjectInputs {
 				readonly token: ResourceVersionToken;
 				readonly group: typeof entries;
 			}): Promise<number> => {
-				if (await this.session.publish(token, this.signal, [], true)) return group.length;
-				this.signal.throwIfAborted();
+				if (await this.session.publish(token, signal, [], true)) return group.length;
+				signal.throwIfAborted();
 				if (group.length <= 1) return 0;
 				const middle = Math.ceil(group.length / 2);
 				const split = [
@@ -405,8 +405,8 @@ export class ResourceObjectInputs {
 				return count;
 			};
 			return await this.session.configuration.store.withPublication(async () => {
-				const counts = await mapFilesystem(validated, publishItem, this.signal);
-				this.signal.throwIfAborted();
+				const counts = await mapFilesystem(validated, publishItem, signal);
+				signal.throwIfAborted();
 				return counts.reduce((sum, count) => sum + count, 0);
 			});
 		});

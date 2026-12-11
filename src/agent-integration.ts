@@ -1106,6 +1106,7 @@ function assembleAgentExecutionHost(
 				void releaseRun(id);
 			}
 		};
+		// Retire before marking refutation so unrefuted running root fills detach into the cache for later turns.
 		if (ownerTurn && !ownerTurn.signal.aborted)
 			ownerTurn.signal.addEventListener("abort", retire, { once: true });
 		else retire();
@@ -1845,9 +1846,6 @@ function assembleAgentExecutionHost(
 			}
 			finalizedOutputs.set(turn, finalizedActions);
 			const turnSeq = turnSequences.get(turn);
-			const hasUnboundedFinalized = finalizedActions.some(
-				(target) => actionSemantics.effect(target) === "unbounded",
-			);
 			for (const [id, p] of [...predictions]) {
 				if (
 					turnSeq !== undefined &&
@@ -1855,11 +1853,7 @@ function assembleAgentExecutionHost(
 					!finalizedActions.some((target) => actionKeyMatch(p.key, target))
 				) {
 					p.refuted?.abort();
-					if (
-						p.state.kind === "running" &&
-						!(hasUnboundedFinalized && actionSemantics.effect(p.key) === "unbounded")
-					)
-						void releaseRun(id);
+					if (p.state.kind === "running") void releaseRun(id);
 				}
 			}
 		},

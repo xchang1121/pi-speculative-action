@@ -228,6 +228,12 @@ export function normalizeReadLimit(value: unknown): number {
 	const limit = finiteNumber(value);
 	return limit === undefined ? speculativeConfig().search.readLimit : Math.max(0, Math.floor(limit));
 }
+// In ripgrep and minimatch matchBase mode, a leading recursive glob prefix before a single path segment matches identically to that segment.
+export function canonicalGrepGlob(glob: string): string {
+	let normalized = glob;
+	while (normalized.startsWith("**/")) normalized = normalized.slice(3);
+	return normalized.length > 0 && !normalized.includes("/") && !normalized.startsWith("!") ? normalized : glob;
+}
 function canonicalPiAction(tool: string, input: unknown, cwd: string): CanonicalAction | undefined {
 	const record = asRecord(input);
 	if (!record) return undefined;
@@ -256,7 +262,7 @@ function canonicalPiAction(tool: string, input: unknown, cwd: string): Canonical
 		if (tool === "grep") {
 			if (!validOptionalInteger(record.context, 0)) return undefined;
 			Object.assign(fields, {
-				...(typeof record.glob === "string" ? { glob: record.glob } : {}),
+				...(typeof record.glob === "string" ? { glob: canonicalGrepGlob(record.glob) } : {}),
 				ignoreCase: record.ignoreCase === true,
 				literal: record.literal === true,
 				context: nonNegativeInteger(record.context, 0),

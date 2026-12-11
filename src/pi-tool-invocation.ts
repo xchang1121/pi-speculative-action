@@ -26,7 +26,7 @@ import process from "node:process";
 import { createInterface } from "node:readline";
 import type { Worker } from "node:worker_threads";
 
-import { PI_ACTION_SEMANTICS, resolvePiToolPath } from "./action-semantics.ts";
+import { canonicalGrepGlob, PI_ACTION_SEMANTICS, resolvePiToolPath } from "./action-semantics.ts";
 import { bindResourceOperation } from "./agent-execution-world.ts";
 import { speculativeConfig } from "./config-schema.ts";
 import {
@@ -1035,7 +1035,7 @@ async function runCapturedGrep(
 	const selection = view.prepare && directory
 		? await view.prepare(
 			engine.selectionBinding,
-			JSON.stringify([cwd, target, query.glob ?? null, limits.maxEntries,
+			JSON.stringify([cwd, target, query.glob ? canonicalGrepGlob(query.glob) : null, limits.maxEntries,
 				limits.maxInputBytes, limits.maxResultBytes, limits.braceExpandMax]),
 			async (inputs, activeSignal) => {
 				const value = await select(inputs, activeSignal);

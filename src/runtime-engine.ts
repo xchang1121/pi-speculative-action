@@ -528,7 +528,10 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		if (entry.pins || entry.handles.size || this.hasParentUsers(entry)) return;
 		if (entry.phase === "running") {
 			if (entry.detached && !entry.unadoptable && !entry.joinAborted) return;
-			if (this.running.has(entry)) entry.work.controller.abort();
+			if (this.running.has(entry)) {
+				entry.work.controller.abort();
+				this.running.delete(entry);
+			}
 			return;
 		}
 		if (entry.phase === "settled" && !this.isCacheRetained(entry)) {

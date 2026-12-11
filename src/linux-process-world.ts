@@ -374,7 +374,12 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 					let triedObservedOperation = false;
 					for (;;) {
 						context.onPreparationStart?.();
-						await using inputs = !parent ? backend.fileInputs(sourceRoot, context.signal, context.inputs) : undefined;
+						let inputs = !parent ? backend.fileInputs(sourceRoot, context.signal, context.inputs) : undefined;
+						const takeInputs = () => {
+							const owned = inputs;
+							inputs = undefined;
+							return owned;
+						};
 						const directories = preparation.kind === "observed" ? preparation.directories : undefined;
 						const adoptable = Boolean(operation) || backend.canAdoptProcess();
 						let session: LinuxProcessSession | undefined;
@@ -397,6 +402,7 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 												sourceRoot,
 												adoptable,
 												inputs,
+												takeInputs,
 												workspace,
 												invocation,
 												scope: context.executionScope,
@@ -536,6 +542,8 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 								lastObserved = undefined;
 								preparation = { kind: "full" };
 							}
+						} finally {
+							await inputs?.[Symbol.asyncDispose]();
 						}
 					}
 				},
