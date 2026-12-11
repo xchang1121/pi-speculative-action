@@ -261,10 +261,6 @@ export function createDrafterPlanSource(
 					...(result.effectFree !== undefined ? { effectFree: result.effectFree } : {}),
 				};
 			});
-			void Promise.all(results).then((peers) => {
-				const peerSignal = turn.continuationSignal ?? turn.signal;
-				if (!peerSignal.aborted && peers.every((p): p is CompletedCall => !!p)) turn.peers("drafter", peers);
-			});
 			const continued = continuedFor(turn);
 			if (
 				allowCascade &&
@@ -351,7 +347,7 @@ export function createDrafterPlanSource(
 							: batch.options.temperature;
 				const options = temp === undefined ? batch.options : { ...batch.options, temperature: temp };
 				const branchGroup = branches > 1 ? `${group}:${index}` : group;
-				return draft(turn, { ...batch, context, options }, peerSignal, branchGroup, 1, after, true, llmSignal, branches);
+				return draft(turn, { ...batch, context, options }, peerSignal, branchGroup, 1, after, false, llmSignal, branches);
 			}),
 		);
 	};
@@ -377,7 +373,7 @@ export function createDrafterPlanSource(
 			);
 		},
 		async peers(turn, source, peers) {
-			if ((source !== "actor_preview" && source !== "self-speculation") || !enabled(turn) || !peers.length) return;
+			if (source !== "actor_preview" || !enabled(turn) || !peers.length) return;
 			const refutedSignals = peers.map((p) => p.refuted).filter((s): s is AbortSignal => !!s);
 			if (refutedSignals.some((s) => s.aborted)) return;
 			const writers = peers.filter((p) => p.effect !== "observation" && !p.effectFree);
@@ -386,7 +382,6 @@ export function createDrafterPlanSource(
 			}));
 			const obs = peers.map((p, i) => privateObservation(calls[i]!, p.output, p.key));
 			const count = clampCandidateLimit(turn.settings.candidateLimit ?? DEFAULTS.candidateLimit);
-			const peerBranches = source === "actor_preview" ? count : 1;
 			await continueFrom(
 				turn,
 				calls,
@@ -397,7 +392,7 @@ export function createDrafterPlanSource(
 				undefined,
 				undefined,
 				refutedSignals,
-				peerBranches,
+				count,
 			);
 		},
 	};

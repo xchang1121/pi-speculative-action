@@ -1,7 +1,7 @@
 import type { Api, AssistantMessageEvent, Context, Model } from "@earendil-works/pi-ai";
 import { hash, randomUUID } from "node:crypto";
 import type { ActionKey } from "./action-semantics.ts";
-import type { CallGenerator, CompletedCall, GeneratedCall } from "./call-generators.ts";
+import type { CallGenerator, GeneratedCall } from "./call-generators.ts";
 import {
 	DEFAULT_SPECULATIVE_CONFIG,
 	speculativeConfig,
@@ -75,50 +75,30 @@ export class ActorForkPlanSource {
 			const feedback = pending.reuseFeedback;
 			await turn.request("self-speculation","proposal",turn.signal, async signal => {
 				let count = 0;
-				const deliveries: Promise<void>[] = [];
 				const issuedBySig = new Map<string, Promise<GeneratedCall | undefined>>();
+				const pendingIssues: Promise<unknown>[] = [];
 				const issueBatches = (batches: readonly ActorForkActionBatch[]) => {
 					for (const batch of batches) {
-						const callPromises: Promise<GeneratedCall | undefined>[] = [];
 						for (const call of batch.calls) {
 							const sig = stableStringify([call.tool, call.input]);
-							const existing = issuedBySig.get(sig);
-							if (existing) {
-								callPromises.push(existing);
-								continue;
-							}
+							if (issuedBySig.has(sig)) continue;
 							const promise = turn.issue(
 								{ ...call, source: "self-speculation", group: "self-speculation:" + turnID + ":" + batch.id, feedback },
 								{ signal },
 							);
 							issuedBySig.set(sig, promise);
-							void promise.then(
-								(item) => {
-									if (item) count++;
-									else if (issuedBySig.get(sig) === promise) issuedBySig.delete(sig);
-								},
-								() => {
-									if (issuedBySig.get(sig) === promise) issuedBySig.delete(sig);
-								},
+							pendingIssues.push(
+								promise.then(
+									(item) => {
+										if (item) count++;
+										else if (issuedBySig.get(sig) === promise) issuedBySig.delete(sig);
+									},
+									() => {
+										if (issuedBySig.get(sig) === promise) issuedBySig.delete(sig);
+									},
+								),
 							);
-							callPromises.push(promise);
 						}
-						deliveries.push((async () => {
-							const issued = await Promise.all(callPromises);
-							if (!issued.length || (batch.streaming && issued.length !== 1)) return;
-							void Promise.all(issued.map(async (p): Promise<CompletedCall | undefined> => {
-								const result = await p?.run.completion;
-								return p && result?.status === "completed"
-									? {
-											...p,
-											output: result.output,
-											...(result.effectFree !== undefined ? { effectFree: result.effectFree } : {}),
-										}
-									: undefined;
-							})).then((peers) => {
-								if (peers.every((p): p is CompletedCall => !!p)) turn.peers("self-speculation", peers);
-							});
-						})());
 					}
 				};
 				if (pending.queuedBatches.length) issueBatches(pending.queuedBatches.splice(0));
@@ -137,7 +117,7 @@ export class ActorForkPlanSource {
 					});
 					if (pending.onBatches === issueBatches) pending.onBatches = undefined;
 				}
-				await Promise.allSettled(deliveries);
+				await Promise.allSettled(pendingIssues);
 				return count;
 			});
 		},
