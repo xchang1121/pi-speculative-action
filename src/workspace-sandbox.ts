@@ -1712,6 +1712,7 @@ export class WorkspaceSandboxService {
 	private readonly baselineWarmups = new Map<string, Promise<void>>();
 	private readonly stagedOverlays = new Map<string, StagedLiveOverlay[]>();
 	private readonly stagingInFlight = new Map<string, number>();
+	private readonly activeStaging = new Map<string, Set<Promise<void>>>();
 	private readonly stagingControllers = new Map<string, AbortController>();
 	private readonly stagingTasks = new Set<Promise<void>>();
 	private readonly liveOverlayOptions = new Map<string, LinuxOverlayfsOptions>();
@@ -2640,16 +2641,23 @@ export class WorkspaceSandboxService {
 			this.stagingTasks.delete(tracked);
 		});
 	}
-	private invalidateStagedOverlays(watchKey: string): void {
+	private invalidateStagedOverlays(watchKey: string): Promise<void> {
 		const controller = this.stagingControllers.get(watchKey);
 		if (controller) {
 			this.stagingControllers.delete(watchKey);
 			controller.abort();
 		}
+		const pending: Promise<unknown>[] = [...(this.activeStaging.get(watchKey) ?? [])];
 		const staged = this.stagedOverlays.get(watchKey);
-		if (!staged?.length) return;
-		this.stagedOverlays.delete(watchKey);
-		for (const item of staged) this.trackBackground(item.close());
+		if (staged?.length) {
+			this.stagedOverlays.delete(watchKey);
+			for (const item of staged) {
+				const closing = item.close();
+				this.trackBackground(closing);
+				pending.push(closing);
+			}
+		}
+		return pending.length ? Promise.allSettled(pending).then(() => undefined) : Promise.resolve();
 	}
 	private sharedAtimeShield(
 		sourceRoot: string,
@@ -2980,7 +2988,17 @@ export class WorkspaceSandboxService {
 					setImmediate(() => this.scheduleStageLiveOverlay(sourceRoot, watchKey));
 			}
 		})();
-		this.trackBackground(task);
+		const tracked = task.finally(() => {
+			const group = this.activeStaging.get(watchKey);
+			if (group) {
+				group.delete(tracked);
+				if (!group.size) this.activeStaging.delete(watchKey);
+			}
+		});
+		let group = this.activeStaging.get(watchKey);
+		if (!group) this.activeStaging.set(watchKey, (group = new Set()));
+		group.add(tracked);
+		this.trackBackground(tracked);
 	}
 	private async claimStagedLiveOverlay(
 		sourceRoot: string,
@@ -3229,7 +3247,8 @@ export class WorkspaceSandboxService {
 					original = patched.original;
 					liveOverlayCache = patched.cache;
 					if (cached.resolvedAtimeShield) {
-						this.invalidateStagedOverlays(watchKey);
+						const drained = this.invalidateStagedOverlays(watchKey);
+						if (refreshed.removed.size) await waitForCompletion(drained, signal);
 						extendedShield = await extendSharedAtimeShield(
 							sourceRoot,
 							cached.resolvedAtimeShield,
@@ -3964,7 +3983,8 @@ export class WorkspaceSandboxService {
 					if (live) {
 						liveOverlayCache = patched.cache;
 						if (cachedBaseline.resolvedAtimeShield) {
-							this.invalidateStagedOverlays(watchKey);
+							const drained = this.invalidateStagedOverlays(watchKey);
+							if (refreshed.removed.size) await waitForCompletion(drained, options.signal);
 							extendedShield = await extendSharedAtimeShield(
 								sourceRoot,
 								cachedBaseline.resolvedAtimeShield,

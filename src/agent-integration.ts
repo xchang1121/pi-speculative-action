@@ -1316,6 +1316,7 @@ function assembleAgentExecutionHost(
 		write: boolean,
 		excludeIds?: ReadonlySet<string>,
 		mutatedPaths?: readonly string[],
+		continueQueue = false,
 	) => {
 		maintenance = maintenance
 			.then(async () => {
@@ -1342,7 +1343,7 @@ function assembleAgentExecutionHost(
 							dirtyPaths.add(path.resolve(p));
 					}
 				}
-				if (!write && (!changed || (!changed.uncertain && !dirtyPaths.size))) return;
+				if (!write && !continueQueue && (!changed || (!changed.uncertain && !dirtyPaths.size))) return;
 				const isWholeStale = (binding: ExecutionOperationBinding) => {
 					if (!binding.readPaths?.size || !dirtyPaths.size) return false;
 					for (const dirty of dirtyPaths) {
@@ -1390,6 +1391,7 @@ function assembleAgentExecutionHost(
 						}
 					}
 				}
+				if (activePreparedRuns.size > 0) return;
 				const preparedCommandKeys = new Set<string>();
 				for (const {
 					entry: [id, { key, binding }],
@@ -1449,6 +1451,8 @@ function assembleAgentExecutionHost(
 												completion.reason === "actor_executing"));
 									if (preempted) unadoptedPrepared.delete(id);
 									else if (completion.status === "rejected" && !closed) forgetRemembered(id);
+									if (!preempted && !closed && !activePreparedRuns.size)
+										void prepareOperations(turnID, tools, false, undefined, undefined, true);
 								},
 								() => {
 									if (activePreparedRuns.get(id) === run.runID) activePreparedRuns.delete(id);
@@ -1460,6 +1464,7 @@ function assembleAgentExecutionHost(
 							),
 						)
 						.catch(() => {});
+					break;
 				}
 			})
 			.catch(() => {});

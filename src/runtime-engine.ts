@@ -1235,12 +1235,17 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					let entry = existing;
 					if (!entry) {
 						if (options.admitSignal?.aborted) return { status: "cancelled", reason: "released" };
-						if (!background && route.reuse === "exclusive_branch") {
-							this.evictRunning(
-								(other) => Boolean(other.background) && other.route.reuse === "exclusive_branch",
-								Infinity,
-								true,
-							);
+						if (route.reuse === "exclusive_branch") {
+							if (background) {
+								if ([...this.running].some((other) => !other.background && other.route.reuse === "exclusive_branch"))
+									return { status: "rejected", reason: "concurrency_limit" };
+							} else {
+								this.evictRunning(
+									(other) => Boolean(other.background) && other.route.reuse === "exclusive_branch",
+									Infinity,
+									true,
+								);
+							}
 						}
 						if (!this.ensureCapacity(authoritative, background)) return { status: "rejected", reason: "concurrency_limit" };
 						entry = this.makeEntry(call, key, route, id);
