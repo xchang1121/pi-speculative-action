@@ -6,6 +6,8 @@ import type { ExecutionOperationAdoption, ExecutionScope } from "./execution-wor
 import { EffectCommitFailure, effectCommitFailure, snapshotExecutionScope } from "./execution-world.ts";
 import type { FilesystemObservationEvidence, FilesystemObservationField } from "./filesystem-evidence.ts";
 import {
+	cachedCapture,
+	cachedDirectoryEntries,
 	captureFileDigest,
 	captureFilesystemEntry,
 	filesystemMetadataDigest,
@@ -57,6 +59,8 @@ export interface ProvenanceValidationContext {
 	readonly maxFileBytes?: number;
 	/** Borrow only a view owned by the current execution world; other paths use this validation's source view. */
 	readonly readView?: FilesystemReadView | ((physicalPath: string) => FilesystemReadView | undefined);
+	/** Stop on the first stale dependency when the caller only needs validity, not full current evidence. */
+	readonly failFast?: boolean;
 	/** Project sandbox stat evidence to match what sandlock --metadata-image presents inside the execution world. */
 	readonly projectMetadata?: (physicalPath: string, stat: BigIntStats) => FilesystemObservationEvidence;
 	/** Map an unmodified live-overlay stat back to its host lower-inode stat for sound digest-cache lookup. */
@@ -162,84 +166,229 @@ export async function validateDynamicDependencyCertificate(
 			const readView = (target: string) =>
 				(typeof context.readView === "function" ? context.readView(target) : borrowed) ?? source;
 			const list = sharedWalk((target) => captureFilesystemEntry(target, "directory", readView(target)));
-			const checks = await mapFilesystem(
-				expectations,
-				async (expected): Promise<DynamicDependency | string | undefined> => {
+			const checks = new Array<DynamicDependency | string | undefined>(expectations.length);
+			const fallbackIndices: number[] = [];
+			const maxBytesLimit = context.maxFileBytes ?? Infinity;
+			const maxBytes = Number.isFinite(maxBytesLimit) ? Math.max(0, maxBytesLimit) : Infinity;
+			const syncStats = new Map<string, BigIntStats>();
+			const matchesExpected = (observed: DynamicDependency | undefined, expected: DynamicDependency) =>
+				Boolean(observed) &&
+				!OBSERVATION_FIELDS.some((field) => Reflect.get(observed!, field) !== Reflect.get(expected, field));
+			const trySyncExpected = (
+				expected: DynamicDependency,
+			): { readonly done: true; readonly value: DynamicDependency | string | undefined } | undefined => {
+				if (expected.kind === "symlink" || expected.kind === "lock") return undefined;
+				const physicalPath = context.resolvePath
+					? context.resolvePath(expected.path)
+					: path.isAbsolute(expected.path)
+						? path.resolve(expected.path)
+						: undefined;
+				if (!physicalPath) return { done: true, value: `path_unmapped:${expected.path}` };
+				const view = readView(physicalPath);
+				if (!view.isNativeFastStat) return undefined;
+				const follow = expected.kind === "metadata" ? expected.followSymlinks : false;
+				const statKey = `${follow ? 1 : 0}\0${physicalPath}`;
+				const readStatSync = (): { readonly ok: true; readonly stat: BigIntStats } | { readonly ok: false; readonly value: string | undefined } | undefined => {
+					const cached = syncStats.get(statKey);
+					if (cached) return { ok: true, stat: cached };
 					try {
-						const physicalPath = context.resolvePath
-							? context.resolvePath(expected.path)
-							: path.isAbsolute(expected.path)
-								? path.resolve(expected.path)
-								: undefined;
-						if (!physicalPath) return `path_unmapped:${expected.path}`;
-						const view = readView(physicalPath);
-						switch (expected.kind) {
-							case "file": {
-								const captured = await captureFileDependency(physicalPath, expected.path, expected.role, {
-									includeMetadata: expected.metadataDigest !== undefined,
-									maxFileBytes: context.maxFileBytes,
-									aliases: expected.aliases,
-									resolvePath: context.resolvePath,
-									liveSourceIdentity: context.liveSourceIdentity,
-									signal: context.signal,
-									view,
-								});
-								filesRead += captured.filesRead;
-								bytesRead += captured.bytesRead;
-								return captured.dependency;
-							}
-							case "directory":
-								return await captureDirectoryDependency(
-									physicalPath,
-									expected.path,
-									expected.metadataDigest !== undefined,
-									expected.excludedEntries,
-									expected.entriesDigest !== undefined,
-									list,
-									view,
-								);
-							case "absence":
-								return await captureAbsenceDependency(
-									physicalPath,
-									expected.path,
-									expected.parentEntriesDigest !== undefined,
-									expected.parentExcludedEntries,
-									list,
-									view,
-								);
-							case "symlink":
-								return await captureSymlinkDependency(physicalPath, expected.path, view);
-							case "metadata":
-								return await captureMetadataDependency(
-									physicalPath,
-									expected.path,
-									expected.followSymlinks,
-									expected.fields,
-									view,
-									undefined,
-									context.projectMetadata,
-								);
-							case "lock":
-								return await probeLock(physicalPath, expected.path, expected.exclusive, view);
-						}
+						const observed = view.statWithPathSync(physicalPath, follow);
+						if (!observed) return undefined;
+						syncStats.set(statKey, observed.stat);
+						return { ok: true, stat: observed.stat };
 					} catch (error) {
 						context.signal?.throwIfAborted();
-						if (missing(error)) return undefined;
-						return `validation_error:${expected.path}:${errorMessage(error)}`;
+						if (missing(error)) return { ok: false, value: undefined };
+						return { ok: false, value: `validation_error:${expected.path}:${errorMessage(error)}` };
 					}
-				},
-				context.signal,
-			);
+				};
+				if (expected.kind === "metadata") {
+					const st = readStatSync();
+					if (!st) return undefined;
+					if (!st.ok) return { done: true, value: st.value };
+					const projected = context.projectMetadata ? context.projectMetadata(physicalPath, st.stat) : st.stat;
+					return {
+						done: true,
+						value: {
+							kind: "metadata",
+							path: expected.path,
+							followSymlinks: expected.followSymlinks,
+							digest: filesystemObservationDigest(projected, expected.fields),
+							...(expected.fields ? { fields: expected.fields } : {}),
+						},
+					};
+				}
+				if (expected.kind === "absence") {
+					if (expected.parentEntriesDigest !== undefined) return undefined;
+					const st = readStatSync();
+					if (!st) return undefined;
+					if (st.ok) return { done: true, value: undefined };
+					return { done: true, value: st.value === undefined ? { kind: "absence", path: expected.path } : st.value };
+				}
+				if (expected.kind === "file") {
+					if (expected.aliases) return undefined;
+					const st = readStatSync();
+					if (!st) return undefined;
+					if (!st.ok) return { done: true, value: st.value };
+					if (!st.stat.isFile() || Number(st.stat.size) > maxBytes) return undefined;
+					const sourceIdentity = context.liveSourceIdentity?.(physicalPath, st.stat);
+					const cached =
+						cachedCapture(st.stat, physicalPath) ??
+						(sourceIdentity && Number(sourceIdentity.size) === Number(st.stat.size)
+							? cachedCapture(sourceIdentity, expected.path)
+							: undefined);
+					if (!cached) return undefined;
+					return {
+						done: true,
+						value: {
+							kind: "file",
+							path: expected.path,
+							role: expected.role,
+							contentDigest: `sha256:${cached.hash}`,
+							...(expected.metadataDigest !== undefined ? { metadataDigest: filesystemMetadataDigest(st.stat) } : {}),
+						},
+					};
+				}
+				if (expected.kind === "directory") {
+					const st = readStatSync();
+					if (!st) return undefined;
+					if (!st.ok) return { done: true, value: st.value };
+					if (!st.stat.isDirectory()) return undefined;
+					const listed = expected.entriesDigest !== undefined;
+					let entries: Awaited<ReturnType<typeof captureFilesystemEntry>>["entries"];
+					if (listed) {
+						entries = cachedDirectoryEntries(st.stat, physicalPath);
+						if (!entries) return undefined;
+					}
+					const excluded = expected.excludedEntries?.length ? new Set(expected.excludedEntries) : undefined;
+					return {
+						done: true,
+						value: {
+							kind: "directory",
+							path: expected.path,
+							...(listed
+								? {
+										entriesDigest: directoryEntriesDigest(
+											excluded ? entries!.filter((entry) => !excluded.has(entry.name)) : entries!,
+										),
+									}
+								: {}),
+							...(expected.metadataDigest !== undefined || !listed
+								? { metadataDigest: filesystemMetadataDigest(st.stat) }
+								: {}),
+							...(listed && excluded ? { excludedEntries: Object.freeze([...excluded].sort()) } : {}),
+						},
+					};
+				}
+				return undefined;
+			};
+			for (let i = 0; i < expectations.length; i++) {
+				const expected = expectations[i]!;
+				const fast = trySyncExpected(expected);
+				if (fast) {
+					checks[i] = fast.value;
+					if (context.failFast && typeof fast.value !== "string" && !matchesExpected(fast.value, expected)) {
+						await borrowed?.verify();
+						return { status: "stale", changed: Object.freeze([expected.path]), dependencies: Object.freeze([]), ...metrics() };
+					}
+				} else {
+					fallbackIndices.push(i);
+				}
+			}
+			let fastStalePath: string | undefined;
+			if (fallbackIndices.length) {
+				await mapFilesystem(
+					fallbackIndices,
+					async (index): Promise<void> => {
+						if (fastStalePath !== undefined) return;
+						const expected = expectations[index]!;
+						let result: DynamicDependency | string | undefined;
+						try {
+							const physicalPath = context.resolvePath
+								? context.resolvePath(expected.path)
+								: path.isAbsolute(expected.path)
+									? path.resolve(expected.path)
+									: undefined;
+							if (!physicalPath) result = `path_unmapped:${expected.path}`;
+							else {
+								const view = readView(physicalPath);
+								switch (expected.kind) {
+									case "file": {
+										const captured = await captureFileDependency(physicalPath, expected.path, expected.role, {
+											includeMetadata: expected.metadataDigest !== undefined,
+											maxFileBytes: context.maxFileBytes,
+											aliases: expected.aliases,
+											resolvePath: context.resolvePath,
+											liveSourceIdentity: context.liveSourceIdentity,
+											signal: context.signal,
+											view,
+										});
+										filesRead += captured.filesRead;
+										bytesRead += captured.bytesRead;
+										result = captured.dependency;
+										break;
+									}
+									case "directory":
+										result = await captureDirectoryDependency(
+											physicalPath,
+											expected.path,
+											expected.metadataDigest !== undefined,
+											expected.excludedEntries,
+											expected.entriesDigest !== undefined,
+											list,
+											view,
+										);
+										break;
+									case "absence":
+										result = await captureAbsenceDependency(
+											physicalPath,
+											expected.path,
+											expected.parentEntriesDigest !== undefined,
+											expected.parentExcludedEntries,
+											list,
+											view,
+										);
+										break;
+									case "symlink":
+										result = await captureSymlinkDependency(physicalPath, expected.path, view);
+										break;
+									case "metadata":
+										result = await captureMetadataDependency(
+											physicalPath,
+											expected.path,
+											expected.followSymlinks,
+											expected.fields,
+											view,
+											undefined,
+											context.projectMetadata,
+										);
+										break;
+									case "lock":
+										result = await probeLock(physicalPath, expected.path, expected.exclusive, view);
+										break;
+								}
+							}
+						} catch (error) {
+							context.signal?.throwIfAborted();
+							result = missing(error) ? undefined : `validation_error:${expected.path}:${errorMessage(error)}`;
+						}
+						checks[index] = result;
+						if (context.failFast && typeof result !== "string" && !matchesExpected(result, expected)) {
+							fastStalePath ??= expected.path;
+						}
+					},
+					context.signal,
+				);
+			}
+			if (fastStalePath !== undefined) {
+				await borrowed?.verify();
+				return { status: "stale", changed: Object.freeze([fastStalePath]), dependencies: Object.freeze([]), ...metrics() };
+			}
 			for (const [index, observed] of checks.entries()) {
 				if (typeof observed === "string") return indeterminate(observed);
 				const expected = expectations[index]!;
 				if (observed) current.push(observed);
-				if (
-					!observed ||
-					OBSERVATION_FIELDS.some((field) => Reflect.get(observed, field) !== Reflect.get(expected, field))
-				) {
-					changed.push(expected.path);
-				}
+				if (!matchesExpected(observed, expected)) changed.push(expected.path);
 			}
 			await borrowed?.verify();
 			return {

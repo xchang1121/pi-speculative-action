@@ -1654,7 +1654,7 @@ export class LinuxProcessReuseBackend {
 			}
 			const recheck = await validateDynamicDependencyCertificate(
 				{ complete: true, dependencies: [...extraDeps.values()], taints: [] },
-				{ signal, readView },
+				{ signal, readView, failFast: true },
 			);
 			if (recheck.status !== "valid") return undefined;
 			dependencies = [...merged.values()];
@@ -6093,7 +6093,7 @@ export async function validateTransferredProcessEvidence(
 	const blockingTaints = evidence.taints.filter((taint) => !acceptedReplayTaints().includes(taint));
 	const validation = await validateDynamicDependencyCertificate(
 		{ ...evidence, taints: blockingTaints },
-		{ maxFileBytes: speculativeConfig().filesystem.maxLogicalBytes, readView, signal },
+		{ maxFileBytes: speculativeConfig().filesystem.maxLogicalBytes, readView, signal, failFast: true },
 	);
 	const metrics = {
 		bytesRead: validation.bytesRead,

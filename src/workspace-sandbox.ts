@@ -1593,13 +1593,16 @@ function sameWorkspaceChangeSnapshot(
 	}
 	return true;
 }
+const MOUNT_ATIME_STRICT = 0;
+const MOUNT_ATIME_NONE = 1;
+const MOUNT_ATIME_RELATIME = 2;
 const NS_PER_SECOND_BIGINT = 1_000_000_000n;
 const RELATIME_DAY_SECONDS = 86_400n;
 const RELATIME_SAFETY_MARGIN_SECONDS = 60n;
 function isRelatimeDisarmed(stat: BigIntStats, policy: number, nowSec: bigint): boolean {
 	return (
-		policy === 1 ||
-		(policy === 2 &&
+		policy === MOUNT_ATIME_NONE ||
+		(policy === MOUNT_ATIME_RELATIME &&
 			stat.atimeNs > stat.mtimeNs &&
 			stat.atimeNs > stat.ctimeNs &&
 			nowSec - stat.atimeNs / NS_PER_SECOND_BIGINT < RELATIME_DAY_SECONDS - RELATIME_SAFETY_MARGIN_SECONDS)
@@ -4932,10 +4935,10 @@ export function parseMountAtimePolicy(mounts: string | undefined) {
 	return (target: string, directory: boolean) => {
 		const flags = policies.find((mount) => containsFilesystemPath(mount.root, target))?.flags ?? [];
 		return flags.includes("noatime") || flags.includes("ro") || (directory && flags.includes("nodiratime"))
-			? 1
+			? MOUNT_ATIME_NONE
 			: flags.includes("relatime")
-				? 2
-				: 0;
+				? MOUNT_ATIME_RELATIME
+				: MOUNT_ATIME_STRICT;
 	};
 }
 interface LiveOverlayMetaTemplate {
@@ -5277,7 +5280,17 @@ async function preserveLiveOverlayMetadata(
 	const fileAtimePolicy = atimePolicy(sourceRoot, false);
 	const dirAtimePolicy = atimePolicy(sourceRoot, true);
 	const cachedRootSource = original.get("")!;
-	const currentRootSource = await lstat(sourceRoot, { bigint: true }).catch(() => undefined);
+	let currentRootSource = await lstat(sourceRoot, { bigint: true }).catch(() => undefined);
+	// Disarm relatime on the workspace root before sandlock starts so a sandbox readdir does not self-invalidate the run.
+	if (
+		native &&
+		dirAtimePolicy === MOUNT_ATIME_RELATIME &&
+		currentRootSource &&
+		!isRelatimeDisarmed(currentRootSource, dirAtimePolicy, BigInt(Math.floor(Date.now() / 1000)))
+	) {
+		await readdir(overlayRoot).catch(() => undefined);
+		currentRootSource = await lstat(sourceRoot, { bigint: true }).catch(() => undefined);
+	}
 	// Refresh relatime-only atime advances on the host root so metadata projection does not replay stale checkout atime.
 	const rootSource =
 		currentRootSource && sameFilesystemIdentity(cachedRootSource, currentRootSource)

@@ -3937,15 +3937,102 @@ async function fingerprintDependencies(
 		return pending;
 	};
 	if (bindings) await capture(bindings.root);
-	return mapFilesystem(dependencies, async (dependency) => {
-		if (dependency.scope === "binding") return fingerprintBinding(dependency, filesystem);
+	if (!view && !providedInputs && !bindings && filesystem.isNativeFastStat) {
+		const syncEntries = new Map<string, { readonly info: BigIntStats; readonly resolvedPath?: string }>();
+		const results = new Array<ResourceObservation & { readonly bytesRead: number; readonly filesRead: number }>(
+			dependencies.length,
+		);
+		const fallbackIndices: number[] = [];
+		const trySync = (dependency: ResourceDependency) => {
+			const scope = dependency.scope;
+			if (scope === "binding" || scope === "tree_content" || scope === "tree_entries") return undefined;
+			const keyPath = filesystemPathKey(dependency.path);
+			if (scope === "resolution") {
+				try {
+					const observed = filesystem.statWithPathSync(dependency.path, true);
+					if (!observed?.resolvedPath) return undefined;
+					const resolved = filesystemPathKey(observed.resolvedPath);
+					return {
+						...dependency,
+						fingerprint: digest({ path: keyPath, scope, value: resolved }),
+						stamp: resolved,
+						bytesRead: 0,
+						filesRead: 0,
+					};
+				} catch {
+					return undefined;
+				}
+			}
+			let entry = syncEntries.get(keyPath);
+			if (!entry) {
+				try {
+					const observed = filesystem.statWithPathSync(dependency.path, false);
+					if (!observed) return undefined;
+					entry = { info: observed.stat, resolvedPath: observed.resolvedPath };
+					syncEntries.set(keyPath, entry);
+				} catch {
+					return undefined;
+				}
+			}
+			const { info, resolvedPath } = entry;
+			if (info.isSymbolicLink() || resolvedPath === undefined) return undefined;
+			assertInside(realRoot, resolvedPath);
+			const identity = filesystemPathKey(resolvedPath);
+			let value: unknown;
+			let stamp: string;
+			if (
+				scope === "stat" ||
+				scope === "type" ||
+				scope === "entry" ||
+				scope === "exists" ||
+				((scope === "entries" || scope === "names") && !info.isDirectory())
+			) {
+				const size = scope === "stat" || scope === "entry" ? Number(info.size) : undefined;
+				value = { type: specialFileType(info), mode: Number(info.mode), resolved: identity, size };
+				stamp = needStamp ? digest([statStamp(info), identity]) : "";
+			} else if (scope === "content" && info.isFile()) {
+				const cached = cachedCapture(info, resolvedPath);
+				if (!cached) return undefined;
+				assertInside(realRoot, cached.realPath);
+				({ value, stamp } = fingerprintFile(cached, needStamp));
+			} else if (scope === "names" && info.isDirectory()) {
+				const cached = cachedDirectoryNames(info, resolvedPath);
+				if (!cached) return undefined;
+				({ value, stamp } = fingerprintDirectory(info, resolvedPath, cached, [], needStamp));
+			} else {
+				return undefined;
+			}
+			return {
+				...dependency,
+				fingerprint: digest({ path: keyPath, scope, value }),
+				stamp,
+				bytesRead: 0,
+				filesRead: 0,
+			};
+		};
+		for (let i = 0; i < dependencies.length; i++) {
+			const fast = trySync(dependencies[i]!);
+			if (fast) results[i] = fast;
+			else fallbackIndices.push(i);
+		}
+		if (!fallbackIndices.length) return results;
+		const rest = await mapFilesystem(
+			fallbackIndices,
+			async (index) => ({ index, result: await evaluateDependency(dependencies[index]!) }),
+		);
+		for (const { index, result } of rest) results[index] = result;
+		return results;
+	}
+	return mapFilesystem(dependencies, evaluateDependency);
+	async function evaluateDependency(dependency: ResourceDependency) {
+		if (dependency.scope === "binding") return fingerprintBinding(dependency, filesystem!);
 		const key = dependencyKey(dependency);
 		if (dependency.scope === "tree_content" || dependency.scope === "tree_entries")
 			aliases.set(key, new Map());
 		const { value, ...metrics } =
 			dependency.scope === "resolution"
 				? await metaIO(async () => {
-						const resolved = filesystemPathKey(await filesystem.realpath(dependency.path));
+						const resolved = filesystemPathKey(await filesystem!.realpath(dependency.path));
 						return {
 							value: resolved,
 							stamp: resolved,
@@ -3974,7 +4061,7 @@ async function fingerprintDependencies(
 			}),
 			...metrics,
 		};
-	});
+	}
 	async function fingerprintPath(
 		target: string,
 		scope: ResourceDependency["scope"],

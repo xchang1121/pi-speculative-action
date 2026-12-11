@@ -1061,7 +1061,7 @@ const directoryEntries = new Map<
 		readonly takenAtMs: number;
 	}
 >();
-function cachedDirectoryEntries(stat: BigIntStats, realPath: string) {
+export function cachedDirectoryEntries(stat: BigIntStats, realPath: string) {
 	const cached = stat.isDirectory() ? directoryEntries.get(fileIdentity(stat)) : undefined;
 	return cached && settledFilesystemStat(stat, cached.takenAtMs, realPath) ? cached.entries : undefined;
 }
@@ -1118,14 +1118,24 @@ export function settledFilesystemStat(stat: BigIntStats, takenAtMs: number, real
 	}
 	return timestampsSettled(stat, takenAtMs, filesystemType);
 }
+let quietByFsSource: Record<string, number> | undefined;
+let quietByFsLookup: Map<bigint, number> | undefined;
+function timestampQuietForFilesystem(
+	overrides: Record<string, number>,
+	filesystemType: bigint,
+): number | undefined {
+	if (quietByFsSource !== overrides) {
+		quietByFsSource = overrides;
+		quietByFsLookup = new Map(Object.entries(overrides).map(([type, ms]) => [BigInt(type), ms]));
+	}
+	return quietByFsLookup!.get(filesystemType);
+}
 function timestampsSettled(stat: BigIntStats, takenAtMs: number, filesystemType?: bigint): boolean {
 	const settings = speculativeConfig().filesystem;
 	const override =
 		filesystemType === undefined
 			? undefined
-			: Object.entries(settings.timestampQuietByFilesystem).find(
-					([type]) => BigInt(type) === filesystemType,
-				)?.[1];
+			: timestampQuietForFilesystem(settings.timestampQuietByFilesystem, filesystemType);
 	const latest = stat.mtimeNs > stat.ctimeNs ? stat.mtimeNs : stat.ctimeNs;
 	return Number.isFinite(takenAtMs) &&
 		(BigInt(Math.floor(takenAtMs)) - BigInt(override ?? settings.timestampQuietMs)) * 1_000_000n >= latest;
