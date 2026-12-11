@@ -4571,9 +4571,9 @@ async function prepareLiveOverlayAtimeShield(
 	}
 	if (!candidates.length) return undefined;
 	candidates.sort(([, l], [, r]) =>
-		l.size !== r.size ? (l.size < r.size ? -1 : 1)
-			: l.mtimeNs !== r.mtimeNs ? (r.mtimeNs > l.mtimeNs ? 1 : -1)
-				: r.ctimeNs > l.ctimeNs ? 1 : r.ctimeNs < l.ctimeNs ? -1 : 0,
+		l.mtimeNs !== r.mtimeNs ? (r.mtimeNs > l.mtimeNs ? 1 : -1)
+			: l.ctimeNs !== r.ctimeNs ? (r.ctimeNs > l.ctimeNs ? 1 : -1)
+				: l.size < r.size ? -1 : l.size > r.size ? 1 : 0,
 	);
 	const selected: [string, BigIntStats][] = [];
 	let totalBytes = 0;

@@ -18,13 +18,13 @@ import {
 	DEFAULTS,
 	drafterRequestTemperature,
 	normalizeDrafterRequestSettings,
+	speculativeConfig,
 } from "./config-schema.ts";
 import type { ToolSettlement } from "./execution-world.ts";
 import { canonicalToolObservation } from "./execution-world.ts";
 import { immutableSnapshot, stableValueHash } from "./primitives.ts";
 import { waitForCompletion } from "./runtime-lifecycle.ts";
 import { predictionLearning } from "./settlement.ts";
-const MAX_PRIVATE_OBSERVATION_CHARS = 4096;
 export interface DrafterBudgetSnapshot {
 	readonly requests: number;
 	readonly reportedTokens: number;
@@ -424,7 +424,7 @@ const FORCED_TOOL_CHOICE: Readonly<Record<string, unknown>> = {
 	"openai-codex-responses": "required",
 };
 function truncateObservationContent(content: ToolResultMessage["content"]): ToolResultMessage["content"] {
-	let remaining = MAX_PRIVATE_OBSERVATION_CHARS;
+	let remaining = speculativeConfig().prediction.maxValueCharacters;
 	const out: ToolResultMessage["content"] = [];
 	for (const part of content) {
 		if (part.type !== "text") {

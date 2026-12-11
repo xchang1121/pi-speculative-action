@@ -1362,11 +1362,13 @@ function assembleAgentExecutionHost(
 						local.evictRun(runningId);
 					}
 				}
+				const preparedCommandKeys = new Set<string>();
 				for (const {
 					entry: [id, { key, binding }],
 					stale,
 				} of checked) {
 					if (!stale || closed || activePreparedRuns.has(id)) continue;
+					if (!binding.wholeAction && preparedCommandKeys.has(key.key)) continue;
 					if (unadoptedPrepared.has(id)) {
 						forgetRemembered(id);
 						continue;
@@ -1378,6 +1380,7 @@ function assembleAgentExecutionHost(
 					if (!permission || permission.hash !== binding.permissionHash || !definition || closed) continue;
 					const call: ExecutionCall = { tool: tool.name, input: key.input };
 					if (binding.wholeAction) {
+						preparedCommandKeys.add(key.key);
 						calls.set(call, {
 							tool,
 							turnID,
