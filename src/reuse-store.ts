@@ -71,7 +71,7 @@ import {
 	type ProcessProvenanceCertificate,
 	type ProvenanceTaint,
 } from "./provenance-certificate.ts";
-import { RuntimeLifecycleLane, waitForCompletion } from "./runtime-lifecycle.ts";
+import { PendingTasks, RuntimeLifecycleLane, waitForCompletion } from "./runtime-lifecycle.ts";
 /** maxCertificates is the shared metadata-record limit, including persistent input versions. */
 export interface ProvenanceStoreLimits {
 	readonly maxCertificates: number;
@@ -669,7 +669,9 @@ export class ProvenanceCertificateStore {
 	private readonly acceptedTaints?: readonly ProvenanceTaint[];
 	private readonly reservedRoot: boolean;
 	private readonly lifecycle = new RuntimeLifecycleLane();
+	private readonly pendingInputPublications = new PendingTasks();
 	private readonly stopped = new AbortController();
+	private disposing?: Promise<void>;
 	private collection?: Promise<ProvenanceStoreGCResult>;
 	private maintenance?: NodeJS.Timeout;
 	private maintenanceIntervalMs?: number;
@@ -679,6 +681,8 @@ export class ProvenanceCertificateStore {
 		verifiedSizes: Map<string, number>;
 		statements: Map<string, ReturnType<DatabaseSync["prepare"]>>;
 		preparedUpdates: Array<{ readonly root: string; readonly composite: string; readonly id: Sha256Digest }>;
+		certificateAdditions: Array<{ readonly executable: string; readonly weakKey: string }>;
+		certificateDeleted: boolean;
 		active: boolean;
 	}>();
 	private control?: DatabaseSync;
@@ -712,9 +716,9 @@ export class ProvenanceCertificateStore {
 	private certIndex?: {
 		readonly dev: bigint;
 		readonly ino: bigint;
-		readonly revision: number;
-		readonly executables: ReadonlySet<string>;
-		readonly keys: ReadonlySet<string>;
+		revision: number;
+		readonly executables: Set<string>;
+		readonly keys: Set<string>;
 	};
 	constructor(root: string, options: ProvenanceStoreOptions = {}) {
 		this.options = options;
@@ -759,6 +763,9 @@ export class ProvenanceCertificateStore {
 	}
 	get signal(): AbortSignal {
 		return this.stopped.signal;
+	}
+	trackInputPublication(task: Promise<unknown>): void {
+		this.pendingInputPublications.track(task);
 	}
 	/** Own the complete read, including input proofs and their handle cleanup. */
 	read<T>(operation: (signal: AbortSignal) => Promise<T>, signal?: AbortSignal): Promise<T> {
@@ -816,7 +823,13 @@ export class ProvenanceCertificateStore {
 				database.prepare("SELECT value FROM certificates WHERE id = ?").get(owned.id)?.value,
 			);
 			const valid = stored?.id === owned.id;
-			if (!valid) writeCertificate(database, owned);
+			if (!valid) {
+				writeCertificate(database, owned);
+				this.publication.getStore()?.certificateAdditions.push({
+					executable: owned.prototype.executablePath,
+					weakKey: owned.weakKey,
+				});
+			}
 			return !valid;
 		});
 	}
@@ -863,7 +876,8 @@ export class ProvenanceCertificateStore {
 			return record;
 		});
 	}
-	getInputVersion(id: Sha256Digest, signal?: AbortSignal): Promise<StoredInputVersion | undefined> {
+	async getInputVersion(id: Sha256Digest, signal?: AbortSignal): Promise<StoredInputVersion | undefined> {
+		await this.pendingInputPublications.drain();
 		return this.record("input_versions", id, decodeInputVersion, signal);
 	}
 	async findPreparedInputCandidates(query: {
@@ -872,6 +886,7 @@ export class ProvenanceCertificateStore {
 		prepKey: string;
 		limit?: number;
 	}, signal?: AbortSignal): Promise<readonly StoredInputVersion[]> {
+		await this.pendingInputPublications.drain();
 		const limit = query.limit ?? this.configuration.current.filesystem.maxHistoryEntries;
 		if (!isSafeCount(limit, 1, this.configuration.current.filesystem.maxHistoryEntries))
 			throw new Error("invalid input discovery limit");
@@ -886,6 +901,7 @@ export class ProvenanceCertificateStore {
 	}
 	/** One revision-keyed index supplies preparation candidate hints for a whole resource query. */
 	async preparedInputIndex(root: string, limit: number, signal: AbortSignal) {
+		await this.pendingInputPublications.drain();
 		if (!isSafeCount(limit, 1, this.configuration.current.filesystem.maxHistoryEntries))
 			throw new Error("invalid input discovery limit");
 		const revisionRows = await this.query("SELECT revision FROM changes WHERE path = ''", [], signal);
@@ -940,6 +956,7 @@ export class ProvenanceCertificateStore {
 	}
 	/** Finite discovery hints, newest publication first; every row still needs current input and CAS validation. */
 	async *candidatesInputVersions(root: string, limit: number, signal?: AbortSignal): AsyncGenerator<StoredInputVersion> {
+		await this.pendingInputPublications.drain();
 		if (!isSafeCount(limit, 1, this.configuration.current.filesystem.maxHistoryEntries))
 			throw new Error("invalid input discovery limit");
 		yield* this.records(
@@ -1073,6 +1090,7 @@ export class ProvenanceCertificateStore {
 	}
 	/** One read snapshot supplies path hints for a whole resource query, filtering by path before capping at limit. */
 	async inputPathIndex(root: string, limit: number, signal: AbortSignal) {
+		await this.pendingInputPublications.drain();
 		if (!isSafeCount(limit, 1, this.configuration.current.filesystem.maxHistoryEntries))
 			throw new Error("invalid input discovery limit");
 		const idPageSize = Math.max(1, Math.min(512, Math.floor(this.maxReadBytes / 160)));
@@ -1221,6 +1239,7 @@ export class ProvenanceCertificateStore {
 	}
 	/** Physical snapshots include uncommitted crash debris; a metadata revision cannot cache them. */
 	async stats(_refresh = false): Promise<ProvenanceStoreStats> {
+		await this.pendingInputPublications.drain();
 		const limits = this.limits;
 		const inventory = await this.inventory();
 		const referenced = new Set(
@@ -1242,6 +1261,7 @@ export class ProvenanceCertificateStore {
 		return (this.collection ??= this.publication.exit(() =>
 			this.lifecycle
 				.admit(async () => {
+					await this.pendingInputPublications.drain();
 					const revision = Number(
 						(await this.query("SELECT revision FROM changes WHERE path = ''", []))[0]?.revision ?? 0,
 					);
@@ -1256,18 +1276,21 @@ export class ProvenanceCertificateStore {
 	async drain(): Promise<void> {
 		clearTimeout(this.maintenance);
 		this.maintenance = undefined;
+		await this.pendingInputPublications.drain();
 		await this.lifecycle.drain();
 		if (this.lifecycle.sealed) return this.dispose();
 		await this.lifecycle.serialize(() => this.closeDatabase());
 	}
 	dispose(): Promise<void> {
-		this.stopped.abort(new Error("provenance store is closed"));
-		clearTimeout(this.maintenance);
-		this.maintenance = undefined;
-		return this.lifecycle.dispose(async () => {
-			await this.artifacts.dispose();
-			await this.closeDatabase();
-		});
+		return (this.disposing ??= this.pendingInputPublications.drain().then(() => {
+			this.stopped.abort(new Error("provenance store is closed"));
+			clearTimeout(this.maintenance);
+			this.maintenance = undefined;
+			return this.lifecycle.dispose(async () => {
+				await this.artifacts.dispose();
+				await this.closeDatabase();
+			});
+		}));
 	}
 	private async closeDatabase(): Promise<void> {
 		clearTimeout(this.maintenance);
@@ -1293,6 +1316,7 @@ export class ProvenanceCertificateStore {
 		});
 	}
 	async clear(): Promise<ProvenanceStoreGCResult> {
+		await this.pendingInputPublications.drain();
 		return this.exclusive(
 			async (database) => {
 				const before = await this.inventory(database);
@@ -1371,7 +1395,13 @@ export class ProvenanceCertificateStore {
 								.run(record.key.slice(record.key.indexOf(":") + 1)).changes,
 						);
 						if (table === "input_versions") result.removedInputVersions += removed;
-						else result.removedCertificates += removed;
+						else {
+							result.removedCertificates += removed;
+							if (removed > 0) {
+								const activePub = this.publication.getStore();
+								if (activePub) activePub.certificateDeleted = true;
+							}
+						}
 						result.removedBytes += removed ? record.bytes : 0;
 					}
 					database.prepare("DELETE FROM changes WHERE path = ?").run(record.key);
@@ -1692,6 +1722,8 @@ export class ProvenanceCertificateStore {
 				verifiedSizes: new Map<string, number>(),
 				statements: new Map<string, ReturnType<DatabaseSync["prepare"]>>(),
 				preparedUpdates: [] as Array<{ readonly root: string; readonly composite: string; readonly id: Sha256Digest }>,
+				certificateAdditions: [] as Array<{ readonly executable: string; readonly weakKey: string }>,
+				certificateDeleted: false,
 				active: true,
 			};
 			// Cancellation ends at admission. Finish owned filesystem work before releasing the transaction.
@@ -1705,6 +1737,18 @@ export class ProvenanceCertificateStore {
 				);
 				for (const key of ["", ...publication.touched]) update.run(key, version);
 				database.exec("COMMIT");
+				if (
+					this.certIndex &&
+					this.certIndex.revision === prevVersion &&
+					!publication.touched.has(".clear") &&
+					!publication.certificateDeleted
+				) {
+					for (const added of publication.certificateAdditions) {
+						this.certIndex.executables.add(added.executable);
+						this.certIndex.keys.add(`${added.executable}\0${added.weakKey}`);
+					}
+					this.certIndex.revision = version;
+				}
 				if (!publication.touched.has(".clear") && this.lastPreparedCatalogs.size) {
 					const deletedInput = [...publication.touched].some((key) => key.startsWith("input:")) && !publication.preparedUpdates.length;
 					if (!deletedInput) {

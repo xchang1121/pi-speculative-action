@@ -987,11 +987,11 @@ export async function inheritedTracer(): Promise<string> {
 	)?.[1];
 	return tracer ? `: processes here are already traced by pid ${tracer}` : "";
 }
-async function heldBy({ pid, tracer }: WireRequest, observer: ChildProcess): Promise<boolean> {
+function heldBy({ pid, tracer }: WireRequest, observer: ChildProcess): boolean {
 	const alive = () => observer.pid === tracer && observer.exitCode === null && observer.signalCode === null;
 	if (!alive()) return false;
 	try {
-		const status = await readFile(`/proc/${pid}/status`, "utf8");
+		const status = readFileSync(`/proc/${pid}/status`, "utf8");
 		return (
 			alive() && new RegExp(`^TracerPid:\\s*${tracer}$`, "m").test(status) && /^State:\s+t\b/m.test(status)
 		);

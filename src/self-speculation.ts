@@ -77,15 +77,8 @@ export class ActorForkPlanSource {
 				let count = 0;
 				const deliveries: Promise<void>[] = [];
 				const issuedBySig = new Map<string, Promise<GeneratedCall | undefined>>();
-				const activeBySig = new Map<string, { readonly runID: string; done: boolean }>();
 				const issueBatches = (batches: readonly ActorForkActionBatch[]) => {
-					const latestCompleteSigs = new Set<string>();
-					let hasCompleteBatch = false;
 					for (const batch of batches) {
-						if (!batch.streaming) {
-							hasCompleteBatch = true;
-							for (const call of batch.calls) latestCompleteSigs.add(stableStringify([call.tool, call.input]));
-						}
 						const callPromises: Promise<GeneratedCall | undefined>[] = [];
 						for (const call of batch.calls) {
 							const sig = stableStringify([call.tool, call.input]);
@@ -101,15 +94,8 @@ export class ActorForkPlanSource {
 							issuedBySig.set(sig, promise);
 							void promise.then(
 								(item) => {
-									if (item) {
-										count++;
-										const entry = { runID: item.run.runID, done: false };
-										activeBySig.set(sig, entry);
-										void item.run.completion.finally(() => {
-											entry.done = true;
-											if (activeBySig.get(sig) === entry) activeBySig.delete(sig);
-										});
-									} else if (issuedBySig.get(sig) === promise) issuedBySig.delete(sig);
+									if (item) count++;
+									else if (issuedBySig.get(sig) === promise) issuedBySig.delete(sig);
 								},
 								() => {
 									if (issuedBySig.get(sig) === promise) issuedBySig.delete(sig);
@@ -127,15 +113,6 @@ export class ActorForkPlanSource {
 								if (peers.every((p): p is CompletedCall => !!p)) turn.peers("self-speculation", peers);
 							});
 						})());
-					}
-					if (hasCompleteBatch) {
-						for (const [sig, entry] of activeBySig) {
-							if (!entry.done && !latestCompleteSigs.has(sig)) {
-								activeBySig.delete(sig);
-								issuedBySig.delete(sig);
-								void turn.session.release(entry.runID);
-							}
-						}
 					}
 				};
 				if (pending.queuedBatches.length) issueBatches(pending.queuedBatches.splice(0));

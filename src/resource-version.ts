@@ -774,6 +774,8 @@ export class ResourceReadView {
 	private readonly owner?: ResourceReadView;
 	private failure?: Error;
 	private allocatedBytes = 0;
+	private persistPins = 0;
+	private disposeDeferred = false;
 	private readonly memory?: ResourceInputMemory;
 	private get capturedBytes(): number {
 		return this.allocatedBytes;
@@ -1777,9 +1779,28 @@ export class ResourceReadView {
 		this.assertComplete();
 		if (!this.sealed) this.mode = "sealed";
 	}
+	pinForPublish(): () => void | Promise<void> {
+		this.persistPins++;
+		return releaseOnce(() => {
+			if (--this.persistPins === 0 && this.disposeDeferred) {
+				this.disposeDeferred = false;
+				return this.finishDispose();
+			}
+		});
+	}
 	dispose(): void | Promise<void> {
+		if (this.owner) {
+			this.failure = new Error("resource_snapshot_disposed");
+			return;
+		}
+		if (this.persistPins > 0) {
+			this.disposeDeferred = true;
+			return;
+		}
+		return this.finishDispose();
+	}
+	private finishDispose(): void | Promise<void> {
 		this.failure = new Error("resource_snapshot_disposed");
-		if (this.owner) return;
 		this.contentOwners.clear();
 		this.entries.clear();
 		this.objectCount = 0;
@@ -3441,6 +3462,62 @@ export class ResourceInputSession {
 				if (token) yield token;
 			}
 		};
+	}
+	publishBackground(
+		token: ResourceVersionToken,
+		signal?: AbortSignal,
+		inputs: readonly ResourceVersionToken[] = [],
+	): void {
+		if (
+			signal?.aborted ||
+			this.lifecycle.sealed ||
+			this.published.has(token) ||
+			this.bytes > this.maxBytes ||
+			!token.view?.retained ||
+			token.view.contents !== this.contents ||
+			!(token.view.resources.length || token.view.hasPreparedInputs)
+		)
+			return;
+		this.published.add(token);
+		let releaseContents: (() => Promise<void>) | undefined;
+		let releaseManager: (() => void | Promise<void>) | undefined;
+		const unpins: Array<() => void | Promise<void>> = [];
+		try {
+			releaseContents = this.contents.retain();
+			releaseManager = token.manager.acquire();
+			const tokenSnap: ResourceVersionToken = { ...token, observations: new Map(token.observations) };
+			const inputSnaps: ResourceVersionToken[] = [];
+			const pinnedViews = new Set<ResourceReadView>([token.view]);
+			unpins.push(token.view.pinForPublish());
+			for (const input of inputs) {
+				if (!input.view?.retained) continue;
+				inputSnaps.push({ ...input, observations: new Map(input.observations) });
+				if (!pinnedViews.has(input.view)) {
+					pinnedViews.add(input.view);
+					unpins.push(input.view.pinForPublish());
+				}
+			}
+			const task = (async () => {
+				try {
+					await token.manager.persist(tokenSnap, inputSnaps);
+				} catch {
+					/* Best-effort background persistence; hot in-memory pool already retains verified inputs. */
+				} finally {
+					await Promise.allSettled([
+						...unpins.map((fn) => Promise.resolve(fn())),
+						releaseContents!(),
+						Promise.resolve(releaseManager!()),
+					]);
+				}
+			})();
+			this.configuration.store.trackInputPublication(task);
+		} catch {
+			void Promise.allSettled([
+				...unpins.map((fn) => Promise.resolve(fn())),
+				...(releaseContents ? [releaseContents()] : []),
+				...(releaseManager ? [Promise.resolve(releaseManager())] : []),
+			]);
+		}
 	}
 	async publish(
 		token: ResourceVersionToken,

@@ -2728,11 +2728,21 @@ export class LinuxProcessReuseBackend {
 								const processCfg = speculativeConfig().processReuse;
 								const stableDevices = processCfg.stableDevices;
 								const since = session.sealing.privateSince ?? 0;
+								const fsExcludes = speculativeConfig().filesystem.excludes;
+								const excludedWorkspacePath = (target: string): boolean => {
+									for (const root of [session.sourceRoot, session.workspace.sandboxRoot]) {
+										if (!pathContains(root, target)) continue;
+										const rel = path.posix.relative(root, target);
+										if (rel && rel.split("/").some((segment) => fsExcludes.includes(segment))) return true;
+									}
+									return false;
+								};
 								while (checkedWriteIndex < snap.writes.length) {
 									const write = snap.writes[checkedWriteIndex++]!;
 									if (!write.paths?.length) return "taint:unresolved_write";
 									for (const rawTarget of write.paths) {
 										const target = path.posix.resolve(rawTarget);
+										if (excludedWorkspacePath(target)) return `top_evidence:mutable:${target}`;
 										if (
 											stableDevices.includes(target) ||
 											/^\/(?:dev\/fd|proc\/(?:self|thread-self|\d+)\/fd)\/\d+$/.test(target) ||

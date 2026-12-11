@@ -768,13 +768,14 @@ test("isolates oversized file closures during batch input publication, preserves
 			await writeFile(fresh, "fresh\n");
 			const seed = await evaluateResourceQuery(undefined, { signal: sig() }, wsA, async (v) => (await v.readFile(small)).toString(), PI_ACTION_SEMANTICS, memoryBudget, true, "output", undefined, session);
 			const controller = new AbortController();
-			const origPublish = session.publish.bind(session);
-			vi.spyOn(session, "publish").mockImplementation(async (...args) => { const ok = await origPublish(...args); controller.abort(new Error("abort_after_publish")); return ok; });
+			const origPublish = session.publishBackground.bind(session);
+			vi.spyOn(session, "publishBackground").mockImplementation((...args) => { origPublish(...args); controller.abort(new Error("abort_after_publish")); });
 			const transfer = vi.fn(() => true);
 			await expect(evaluateResourceQuery(seed!.versions, { signal: controller.signal }, wsA, async (v) => `${await v.readFile(small)}:${await v.readFile(fresh)}`, PI_ACTION_SEMANTICS, memoryBudget, true, "output", transfer, session)).rejects.toThrow("abort_after_publish");
 			expect(transfer).not.toHaveBeenCalled();
 			await Promise.all(seed!.versions.map((v) => v.release()));
 			await session.dispose();
+			await store.drain();
 			expect(session.contents.openChunks).toBe(0);
 		});
 		const [ws29, cache29] = [path.join(base, "ws-29"), path.join(base, "cache-29")];

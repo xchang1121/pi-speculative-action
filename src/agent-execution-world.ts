@@ -735,7 +735,7 @@ export async function evaluateResourceQuery<Output>(
 											(!session || session.bytes <= session.maxBytes)
 										) {
 											if (captured)
-												await session?.publish(
+												session?.publishBackground(
 													captured,
 													signal,
 													[...proofs].map(([token, observations]) => ({
@@ -1000,7 +1000,7 @@ function resourceCapture(
 				await beforeSeal?.();
 				if (!resourceVersions.has(inputSource)) throw new Error("resource_snapshot_capture_disposed");
 				for (const version of versions) version.view?.seal();
-				for (const version of versions) await session?.publish(version, undefined, versions);
+				for (const version of versions) session?.publishBackground(version, undefined, versions);
 				if (!resourceVersions.has(inputSource)) throw new Error("resource_snapshot_capture_disposed");
 				const branch = resourceSnapshotBranch(
 					inputsOnly || (observedResult && !observedResult(output))

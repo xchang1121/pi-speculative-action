@@ -1642,10 +1642,13 @@ function assembleAgentExecutionHost(
 							delta.paths.some((p) => !path.relative(options.cwd, p).split(path.sep).includes(".git"))
 						)
 							mutated = true;
-					} else if (isUnboundedActor && local?.hasRunningExclusive()) {
-						local.evictExclusiveBefore(performance.now());
+					} else if (isUnboundedActor) {
+						mutated = true;
 					}
-					if (mutated && !closed) void executionGateway.prewarm(options.cwd);
+					if (mutated) {
+						if (local?.hasRunningExclusive()) local.evictExclusiveBefore(performance.now());
+						if (!closed) void executionGateway.prewarm(options.cwd);
+					}
 					const callState = calls.get(call);
 					const mutatedPaths =
 						actorEffect === "workspace_mutation" && action
