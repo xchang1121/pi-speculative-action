@@ -4424,9 +4424,6 @@ function missingResource(error: unknown): boolean {
 	return code === "ENOENT" || code === "ENOTDIR";
 }
 const priorityIO = new AsyncLocalStorage<true>();
-export function isPriorityIO(): boolean {
-	return priorityIO.getStore() === true;
-}
 export function withPriorityIO<Value>(task: () => Value): Value {
 	return priorityIO.run(true, task);
 }

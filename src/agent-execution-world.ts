@@ -319,6 +319,9 @@ export class ResourceObjectInputs {
 			this.signal.throwIfAborted();
 		}
 	}
+	hasSeen(target: string): boolean {
+		return this.seen.has(target);
+	}
 	/** Only publish immutable inputs from the current workspace; each consumer validates its own read. */
 	remember(target: string, file: Pick<BorrowedFileDigest, "content" | "computation" | "shared">) {
 		if (this.seen.has(target) || !containsFilesystemPath(this.workspace, target)) return;

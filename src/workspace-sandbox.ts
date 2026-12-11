@@ -130,7 +130,6 @@ import type { DynamicDependency } from "./provenance-certificate.ts";
 import type { ResourceChangeSet, ResourceInput } from "./resource-version.ts";
 import {
 	computeStepInView,
-	isPriorityIO,
 	ResourceInputSession,
 	ResourceVersionManager,
 	type ResourceVersionToken,
@@ -2892,7 +2891,7 @@ export class WorkspaceSandboxService {
 		};
 		if (refreshIfStale(this.watchers.get(watchKey))) return;
 		const ready = this.stagedOverlays.get(watchKey)?.length ?? 0;
-		const active = this.stagingInFlight.get(watchKey) ?? 0;
+		let active = this.stagingInFlight.get(watchKey) ?? 0;
 		if (
 			active >= WORKSPACE_SANDBOX_CACHE_POLICY.maxConcurrentLiveOverlayStagers ||
 			ready + active >= WORKSPACE_SANDBOX_CACHE_POLICY.maxStagedLiveOverlays
@@ -2904,8 +2903,9 @@ export class WorkspaceSandboxService {
 			this.stagingControllers.set(watchKey, controller);
 		}
 		const signal = controller.signal;
-		this.stagingInFlight.set(watchKey, active + 1);
-		const task = (async () => {
+		const launchStager = () => {
+			this.stagingInFlight.set(watchKey, (this.stagingInFlight.get(watchKey) ?? 0) + 1);
+			const task = (async () => {
 			const stagedLeases = new LeaseScope();
 			let stored = false;
 			try {
@@ -3050,17 +3050,25 @@ export class WorkspaceSandboxService {
 					setImmediate(() => this.scheduleStageLiveOverlay(sourceRoot, watchKey));
 			}
 		})();
-		const tracked = task.finally(() => {
-			const group = this.activeStaging.get(watchKey);
-			if (group) {
-				group.delete(tracked);
-				if (!group.size) this.activeStaging.delete(watchKey);
-			}
-		});
-		let group = this.activeStaging.get(watchKey);
-		if (!group) this.activeStaging.set(watchKey, (group = new Set()));
-		group.add(tracked);
-		this.trackBackground(tracked);
+			const tracked = task.finally(() => {
+				const group = this.activeStaging.get(watchKey);
+				if (group) {
+					group.delete(tracked);
+					if (!group.size) this.activeStaging.delete(watchKey);
+				}
+			});
+			let group = this.activeStaging.get(watchKey);
+			if (!group) this.activeStaging.set(watchKey, (group = new Set()));
+			group.add(tracked);
+			this.trackBackground(tracked);
+		};
+		while (
+			active < WORKSPACE_SANDBOX_CACHE_POLICY.maxConcurrentLiveOverlayStagers &&
+			ready + active < WORKSPACE_SANDBOX_CACHE_POLICY.maxStagedLiveOverlays
+		) {
+			launchStager();
+			active++;
+		}
 	}
 	private async claimStagedLiveOverlay(
 		sourceRoot: string,
@@ -3077,8 +3085,8 @@ export class WorkspaceSandboxService {
 		| undefined
 	> {
 		const pool = this.stagedOverlays.get(watchKey);
-		// Reserve one pre-finalized staged overlay for priority (authoritative/preview) callers so background bursts never starve them.
-		if (!pool?.length || (pool.length <= 1 && !isPriorityIO())) return undefined;
+		if (!pool?.length) return undefined;
+		setImmediate(() => this.scheduleStageLiveOverlay(sourceRoot, watchKey));
 		while (pool.length) {
 			const staged = pool.shift()!;
 			if (!pool.length) this.stagedOverlays.delete(watchKey);
