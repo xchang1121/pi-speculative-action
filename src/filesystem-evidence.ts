@@ -445,7 +445,7 @@ export class FilesystemReadView {
 	static async open(): Promise<FilesystemReadView> {
 		const reader = await ensureNativeFilesystem();
 		if (!reader) return FilesystemReadView.ambient();
-		const mounts = await fs.readFile("/proc/self/mountinfo", "utf8");
+		const mounts = readFileSync("/proc/self/mountinfo", "utf8");
 		const descriptor = reader(-5, Buffer.alloc(0), (fd) => adoptFilesystemDescriptor(fd, 0x200000));
 		if (!Number.isInteger(descriptor)) throw new Error("native read-only filesystem view unavailable");
 		if (descriptor < 0) throw filesystemReadError("read-only filesystem view unavailable", descriptor);

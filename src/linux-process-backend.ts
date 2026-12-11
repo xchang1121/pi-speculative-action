@@ -2766,6 +2766,8 @@ export class LinuxProcessReuseBackend {
 						let checkedWriteIndex = 0;
 						const checkedReads = new Set<string>();
 						const checkedListings = new Set<string>();
+						const seenReadAfterStat = new Set<string>();
+						const checkedReadAfterStat = new Set<string>();
 						const selfAncestors = domain?.ancestors ?? [];
 						const probeSelfUnadoptable = async (): Promise<string | undefined> => {
 							if (probeStopped || session.signal.aborted || work.signal.aborted) return undefined;
@@ -2866,6 +2868,39 @@ export class LinuxProcessReuseBackend {
 									try {
 										lstatSync(target, { bigint: true });
 										return `metadata_changed:${target}`;
+									} catch {
+										/* Vanished private object or unreadable path is verified at seal time. */
+									}
+								}
+								for (const [statKey, observed] of snap.readAfterStat ?? []) {
+									if (checkedReadAfterStat.has(statKey)) continue;
+									if (!seenReadAfterStat.has(statKey)) {
+										seenReadAfterStat.add(statKey);
+										continue;
+									}
+									checkedReadAfterStat.add(statKey);
+									if (observed.target.includes("..")) continue;
+									const target = path.posix.resolve(observed.target);
+									if (
+										snap.writtenPaths?.has(observed.target) ||
+										snap.writtenPaths?.has(target) ||
+										classifyObservedSpecialPath(target, processCfg, true) ||
+										pathContains(session.sourceRoot, target) ||
+										pathContains(session.workspace.sandboxRoot, target) ||
+										pathContains(session.processRoot, target) ||
+										(session.gitDirectory && pathContains(session.gitDirectory, target))
+									)
+										continue;
+									try {
+										lstatSync(path.join(privateUpper(session), target), { bigint: true });
+										continue;
+									} catch {
+										/* Not shadowed in privateUpper; compare against host inode directly. */
+									}
+									try {
+										const hostStat = (observed.follow ? statSync : lstatSync)(target, { bigint: true });
+										if (filesystemObservationDigest(hostStat, observed.stat.fields) !== observed.stat.digest)
+											return `metadata_changed:${target}`;
 									} catch {
 										/* Vanished private object or unreadable path is verified at seal time. */
 									}

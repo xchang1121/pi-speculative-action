@@ -748,6 +748,14 @@ export interface TraceTail extends AsyncDisposable {
 	readonly unsafe: boolean;
 	readonly blockingTaints?: ReadonlySet<ProvenanceTaint>;
 	readonly metadataChangedPaths?: ReadonlySet<string>;
+	readonly readAfterStat?: ReadonlyMap<
+		string,
+		{
+			readonly target: string;
+			readonly follow: boolean;
+			readonly stat: Pick<StatObservation, "digest" | "fields">;
+		}
+	>;
 	readonly readPaths?: ReadonlySet<string>;
 	readonly listedPaths?: ReadonlySet<string>;
 	readonly writtenPaths?: ReadonlySet<string>;
@@ -822,7 +830,20 @@ export function traceTail(
 	const readPaths = new Set<string>();
 	const listedPaths = new Set<string>();
 	const liveStats = new Map<string, StatObservation>();
+	const liveStatsByPath = new Map<string, Map<string, { target: string; follow: boolean; stat: StatObservation }>>();
+	const selfRelatimeKeys = new Set<string>();
+	const readAfterStat = new Map<string, { target: string; follow: boolean; stat: StatObservation }>();
 	const metadataChangedPaths = new Set<string>();
+	const clearPathStats = (target: string) => {
+		const entries = liveStatsByPath.get(target);
+		if (!entries) return;
+		for (const key of entries.keys()) {
+			liveStats.delete(key);
+			selfRelatimeKeys.delete(key);
+			readAfterStat.delete(key);
+		}
+		liveStatsByPath.delete(target);
+	};
 	let targetStarted = Boolean(options.execution || options.launchPath);
 	let offset = 0;
 	let closed = false;
@@ -926,6 +947,8 @@ export function traceTail(
 				listedPaths.delete(dir);
 				metadataChangedPaths.delete(target);
 				metadataChangedPaths.delete(dir);
+				clearPathStats(target);
+				clearPathStats(dir);
 			}
 		} else if (
 			ok &&
@@ -938,6 +961,12 @@ export function traceTail(
 				if (writtenPaths.has(target)) continue;
 				if (isListing) listedPaths.add(target);
 				else readPaths.add(target);
+				const entries = liveStatsByPath.get(target);
+				if (entries) {
+					for (const [statKey, entry] of entries) {
+						if (!selfRelatimeKeys.has(statKey) && !readAfterStat.has(statKey)) readAfterStat.set(statKey, entry);
+					}
+				}
 			}
 		}
 		unsafe ||=
@@ -969,13 +998,22 @@ export function traceTail(
 					const follow = record.name !== "lstat" && !(Number(record.args[record.name === "statx" ? 2 : 3] ?? 0n) & 0x100);
 					const statKey = `${target}\0${follow ? "1" : "0"}\0${record.stat.fields?.join(",") ?? ""}`;
 					const prev = liveStats.get(statKey);
-					if (
+					const selfRelatime =
 						prev !== undefined &&
 						prev.digest !== record.stat.digest &&
-						!isSelfRelatimeAdvance(prev, record.stat, readPaths.has(target))
-					)
+						isSelfRelatimeAdvance(prev, record.stat, readPaths.has(target) || listedPaths.has(target));
+					if (selfRelatime) {
+						selfRelatimeKeys.add(statKey);
+						readAfterStat.delete(statKey);
+					} else if (prev !== undefined && prev.digest !== record.stat.digest && !selfRelatimeKeys.has(statKey)) {
 						metadataChangedPaths.add(target);
+					}
 					liveStats.set(statKey, record.stat);
+					if (!selfRelatimeKeys.has(statKey)) {
+						let byPath = liveStatsByPath.get(target);
+						if (!byPath) liveStatsByPath.set(target, (byPath = new Map()));
+						byPath.set(statKey, { target, follow, stat: record.stat });
+					}
 				}
 			}
 		}
@@ -1046,6 +1084,7 @@ export function traceTail(
 		seen,
 		blockingTaints,
 		metadataChangedPaths,
+		readAfterStat,
 		readPaths,
 		listedPaths,
 		writtenPaths,

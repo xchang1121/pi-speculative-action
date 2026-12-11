@@ -236,7 +236,7 @@ export class ActorForkPlanSource {
 		const pending = this.pending.get(turnID);
 		if (!pending || pending.phase === "settled") return false;
 		const fresh = structuredClone(batches).filter((batch) => {
-			const dedupKey = `${batch.probeAttempt ?? ""}:${batch.streaming ? "s" : "f"}:${batch.id}`;
+			const dedupKey = stableStringify(batch.calls.map((call) => [call.tool, call.input]));
 			if (pending.emittedBatchIDs.has(dedupKey)) return false;
 			pending.emittedBatchIDs.add(dedupKey);
 			return true;

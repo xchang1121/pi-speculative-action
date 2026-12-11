@@ -30,6 +30,7 @@ import {
 	filesystemPathKey,
 	nonNegativeFinite as finiteValue,
 	positiveCount,
+	withForegroundPriority,
 } from "./primitives.ts";
 import { RuntimeLifecycleLane, waitForCompletion } from "./runtime-lifecycle.ts";
 import {
@@ -1054,7 +1055,9 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					}
 					return { output, view };
 				};
-				const adopted = actor ? await withRetainedFilesystemReadView(adoptMatched) : await adoptMatched();
+				const adopted = actor
+					? await withForegroundPriority(() => withRetainedFilesystemReadView(adoptMatched))
+					: await adoptMatched();
 				if (!adopted) continue;
 				const { output, view } = adopted;
 				if (actor) await this.hooks.observed?.(call, key, execution.output).catch(() => {});
@@ -1390,7 +1393,10 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 				const dependencies: TimelineDependency[] = [];
 				try {
 					const { output, computation } = await TimelineInterval.measure(
-						() => this.hooks.native(call, key, signal, { inputs: inputs.lookup }, dependencies),
+						() =>
+							nativeEffect !== "unbounded"
+								? withForegroundPriority(() => this.hooks.native(call, key, signal, { inputs: inputs.lookup }, dependencies))
+								: this.hooks.native(call, key, signal, { inputs: inputs.lookup }, dependencies),
 						() => [...dependencies, ...(capture?.computationDependencies ?? [])],
 						{ id, source: "actor_result" },
 					);

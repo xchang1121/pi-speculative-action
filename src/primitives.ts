@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import type { ExecFileOptions } from "node:child_process";
 import { execFile } from "node:child_process";
 import { hash, webcrypto } from "node:crypto";
@@ -483,15 +484,55 @@ const EVENT_LOOP_ABORT_CHECK_MASK = 63;
 const EVENT_LOOP_YIELD_CHECK_MASK = 31;
 const EVENT_LOOP_SLICE_MS = 4;
 const yieldEventLoop = () => new Promise<void>((resolve) => setImmediate(resolve));
+const foregroundContext = new AsyncLocalStorage<true>();
+let foregroundActive = 0;
+let foregroundDrained: PromiseWithResolvers<void> | undefined;
+
+/** Prioritize foreground Actor validation/commit over background speculative slicing loops. */
+export async function withForegroundPriority<T>(fn: () => Promise<T>): Promise<T> {
+	if (foregroundContext.getStore()) return fn();
+	foregroundActive++;
+	foregroundDrained ??= Promise.withResolvers<void>();
+	try {
+		return await foregroundContext.run(true, fn);
+	} finally {
+		if (--foregroundActive === 0) {
+			const done = foregroundDrained;
+			foregroundDrained = undefined;
+			done?.resolve();
+		}
+	}
+}
+
+function waitForForegroundDrain(signal?: AbortSignal): Promise<void> {
+	const drained = foregroundDrained?.promise;
+	if (!drained) return yieldEventLoop();
+	if (!signal) return drained;
+	if (signal.aborted) return Promise.reject(signal.reason);
+	return new Promise<void>((resolve, reject) => {
+		const onAbort = () => reject(signal.reason);
+		signal.addEventListener("abort", onAbort, { once: true });
+		void drained.then(() => {
+			signal.removeEventListener("abort", onAbort);
+			resolve();
+		});
+	});
+}
 
 /** Cooperative 4ms time-slicing helper to prevent large synchronous loops from starving the event loop. */
 export function createEventLoopSlice(signal?: AbortSignal): () => Promise<void> | undefined {
 	let sliceStart = performance.now();
 	let step = 0;
+	const isForeground = foregroundContext.getStore() === true;
 	return () => {
 		const idx = step++;
 		if ((idx & EVENT_LOOP_ABORT_CHECK_MASK) === 0) signal?.throwIfAborted();
 		if (idx === 0 || (idx & EVENT_LOOP_YIELD_CHECK_MASK) !== 0) return undefined;
+		if (!isForeground && foregroundActive > 0) {
+			return waitForForegroundDrain(signal).then(() => {
+				sliceStart = performance.now();
+			});
+		}
 		if (performance.now() - sliceStart < EVENT_LOOP_SLICE_MS) return undefined;
 		return yieldEventLoop().then(() => {
 			sliceStart = performance.now();
