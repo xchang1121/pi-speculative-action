@@ -739,7 +739,7 @@ export class TaskTimeline {
 					}),
 				)
 				.filter((part) => part.completedAt > part.startedAt);
-			const all = (spans ?? [computation]).flatMap((span) => exclusiveIntervals(span, shared));
+			const all = subtractIntervals(spans ?? [computation], shared);
 			const owner = JSON.stringify([
 				groups.owner(computationIdentity(computation)),
 				computationClock(computation),
@@ -791,7 +791,7 @@ export class TaskTimeline {
 		const hiddenByMode = Object.freeze([...modes.values()].map((value) => Object.freeze(value)));
 		const adoption =
 			complete && adoptionComplete
-				? exclusiveIntervals(new TimelineInterval(issuedAt, completedAt!), observed)
+				? subtractIntervals([new TimelineInterval(issuedAt, completedAt!)], observed)
 				: undefined;
 		if (adoption) {
 			for (const interval of adoption) this.adoptionWaits?.push(interval);
@@ -864,7 +864,7 @@ function consumedComputations(roots: readonly TimelineDependency[]) {
 		visited.set(computation, (visited.get(computation) ?? 0) | flag);
 		const key = computationIdentity(computation);
 		const previous = selected.get(key);
-		for (const group of computationGroups(computation)) groups.join(key, group);
+		forEachComputationGroup(computation, (group) => groups.join(key, group));
 		selected.set(key, {
 			computation: preferredComputation(previous?.computation, computation),
 			flags: (previous?.flags ?? 0) | flag,
@@ -898,19 +898,38 @@ function preferredComputation(
 		: previous;
 }
 /** Follow ownership only to obtain aliases; ancestors are never selected as consumed work. */
-function computationGroups(computation: TimelineInterval, publish = false): ReadonlySet<string> {
-	const groups = new Set<string>();
-	const visited = new Set<TimelineInterval>();
+function forEachComputationGroup(
+	computation: TimelineInterval,
+	visit: (group: string) => void,
+	publish = false,
+): void {
+	const first = evidence(computation);
+	if (!first.owner) {
+		if (publish) first.published = true;
+		if (first.groups) for (const group of first.groups) visit(group);
+		return;
+	}
+	let visited: Set<TimelineInterval> | undefined;
 	let current: TimelineInterval | undefined = computation;
-	while (current && !visited.has(current)) {
-		visited.add(current);
+	let steps = 0;
+	while (current) {
+		if (steps > 0) {
+			visited ??= new Set([computation]);
+			if (visited.has(current)) break;
+			visited.add(current);
+		}
+		steps++;
 		const state = evidence(current);
 		if (publish) state.published = true;
-		for (const group of state.groups ?? []) groups.add(group);
+		if (state.groups) for (const group of state.groups) visit(group);
 		const owner: TimelineInterval | undefined = state.owner;
-		if (owner) groups.add(computationIdentity(owner));
+		if (owner) visit(computationIdentity(owner));
 		current = owner;
 	}
+}
+function computationGroups(computation: TimelineInterval, publish = false): ReadonlySet<string> {
+	const groups = new Set<string>();
+	forEachComputationGroup(computation, (group) => groups.add(group), publish);
 	return groups;
 }
 /** Per-call union of original concurrency identities, including independently restored aliases. */
@@ -1008,18 +1027,49 @@ function attributeUnion<T>(
 	}
 	return total;
 }
-function exclusiveIntervals(
-	interval: TimelineInterval,
+function mergeIntervals(intervals: readonly TimelineInterval[]): TimelineInterval[] {
+	if (intervals.length <= 1) return intervals.filter((interval) => interval.completedAt > interval.startedAt);
+	const sorted = [...intervals].sort((left, right) => left.startedAt - right.startedAt);
+	const merged: TimelineInterval[] = [];
+	let start = sorted[0]!.startedAt;
+	let end = sorted[0]!.completedAt;
+	for (let index = 1; index < sorted.length; index++) {
+		const current = sorted[index]!;
+		if (current.completedAt <= current.startedAt) continue;
+		if (current.startedAt <= end) {
+			if (current.completedAt > end) end = current.completedAt;
+		} else {
+			if (end > start) merged.push({ startedAt: start, completedAt: end });
+			start = current.startedAt;
+			end = current.completedAt;
+		}
+	}
+	if (end > start) merged.push({ startedAt: start, completedAt: end });
+	return merged;
+}
+function subtractIntervals(
+	spans: readonly TimelineInterval[],
 	shared: readonly TimelineInterval[],
 ): TimelineInterval[] {
+	if (!shared.length) return spans.filter((span) => span.completedAt > span.startedAt);
+	const merged = mergeIntervals(shared);
+	if (!merged.length) return spans.filter((span) => span.completedAt > span.startedAt);
+	const ordered = spans.length <= 1 ? spans : [...spans].sort((left, right) => left.startedAt - right.startedAt);
 	const intervals: TimelineInterval[] = [];
-	let start = interval.startedAt;
-	for (const part of [...shared].sort((left, right) => left.startedAt - right.startedAt)) {
-		if (part.completedAt <= start || part.startedAt >= interval.completedAt) continue;
-		if (part.startedAt > start) intervals.push({ startedAt: start, completedAt: part.startedAt });
-		start = Math.min(interval.completedAt, Math.max(start, part.completedAt));
+	let cursor = 0;
+	for (let index = 0; index < ordered.length; index++) {
+		const span = ordered[index]!;
+		if (span.completedAt <= span.startedAt) continue;
+		while (cursor < merged.length && merged[cursor]!.completedAt <= span.startedAt) cursor++;
+		let start = span.startedAt;
+		for (let pos = cursor; pos < merged.length && merged[pos]!.startedAt < span.completedAt; pos++) {
+			const part = merged[pos]!;
+			if (part.startedAt > start) intervals.push({ startedAt: start, completedAt: part.startedAt });
+			if (part.completedAt > start) start = Math.min(span.completedAt, part.completedAt);
+			if (start >= span.completedAt) break;
+		}
+		if (start < span.completedAt) intervals.push({ startedAt: start, completedAt: span.completedAt });
 	}
-	if (start < interval.completedAt) intervals.push({ startedAt: start, completedAt: interval.completedAt });
 	return intervals;
 }
 function unionDuration(intervals: readonly TimelineInterval[]): number {

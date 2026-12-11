@@ -171,44 +171,54 @@ export async function validateDynamicDependencyCertificate(
 			const maxBytesLimit = context.maxFileBytes ?? Infinity;
 			const maxBytes = Number.isFinite(maxBytesLimit) ? Math.max(0, maxBytesLimit) : Infinity;
 			const syncStats = new Map<string, BigIntStats>();
+			const resolvePhysical = (logicalPath: string) =>
+				context.resolvePath
+					? context.resolvePath(logicalPath)
+					: path.isAbsolute(logicalPath)
+						? path.resolve(logicalPath)
+						: undefined;
 			const matchesExpected = (observed: DynamicDependency | undefined, expected: DynamicDependency) =>
 				Boolean(observed) &&
 				!OBSERVATION_FIELDS.some((field) => Reflect.get(observed!, field) !== Reflect.get(expected, field));
+			const readStatSync = (view: FilesystemReadView, physicalPath: string, logicalPath: string, follow: boolean) => {
+				const statKey = `${follow ? 1 : 0}\0${physicalPath}`;
+				const cached = syncStats.get(statKey);
+				if (cached) return { ok: true as const, stat: cached };
+				try {
+					const observed = view.statWithPathSync(physicalPath, follow);
+					if (!observed) return undefined;
+					syncStats.set(statKey, observed.stat);
+					return { ok: true as const, stat: observed.stat };
+				} catch (error) {
+					context.signal?.throwIfAborted();
+					return {
+						ok: false as const,
+						value: missing(error) ? undefined : `validation_error:${logicalPath}:${errorMessage(error)}`,
+					};
+				}
+			};
 			const trySyncExpected = (
 				expected: DynamicDependency,
-			): { readonly done: true; readonly value: DynamicDependency | string | undefined } | undefined => {
+			): { readonly value: DynamicDependency | string | undefined } | undefined => {
 				if (expected.kind === "symlink" || expected.kind === "lock") return undefined;
-				const physicalPath = context.resolvePath
-					? context.resolvePath(expected.path)
-					: path.isAbsolute(expected.path)
-						? path.resolve(expected.path)
-						: undefined;
-				if (!physicalPath) return { done: true, value: `path_unmapped:${expected.path}` };
+				const physicalPath = resolvePhysical(expected.path);
+				if (!physicalPath) return { value: `path_unmapped:${expected.path}` };
 				const view = readView(physicalPath);
 				if (!view.isNativeFastStat) return undefined;
-				const follow = expected.kind === "metadata" ? expected.followSymlinks : false;
-				const statKey = `${follow ? 1 : 0}\0${physicalPath}`;
-				const readStatSync = (): { readonly ok: true; readonly stat: BigIntStats } | { readonly ok: false; readonly value: string | undefined } | undefined => {
-					const cached = syncStats.get(statKey);
-					if (cached) return { ok: true, stat: cached };
-					try {
-						const observed = view.statWithPathSync(physicalPath, follow);
-						if (!observed) return undefined;
-						syncStats.set(statKey, observed.stat);
-						return { ok: true, stat: observed.stat };
-					} catch (error) {
-						context.signal?.throwIfAborted();
-						if (missing(error)) return { ok: false, value: undefined };
-						return { ok: false, value: `validation_error:${expected.path}:${errorMessage(error)}` };
-					}
-				};
+				if (expected.kind === "absence" && expected.parentEntriesDigest !== undefined) return undefined;
+				if (expected.kind === "file" && expected.aliases) return undefined;
+				const st = readStatSync(view, physicalPath, expected.path, expected.kind === "metadata" ? expected.followSymlinks : false);
+				if (!st) return undefined;
+				if (!st.ok) {
+					return {
+						value: expected.kind === "absence" && st.value === undefined
+							? { kind: "absence", path: expected.path }
+							: st.value,
+					};
+				}
 				if (expected.kind === "metadata") {
-					const st = readStatSync();
-					if (!st) return undefined;
-					if (!st.ok) return { done: true, value: st.value };
 					const projected = context.projectMetadata ? context.projectMetadata(physicalPath, st.stat) : st.stat;
 					return {
-						done: true,
 						value: {
 							kind: "metadata",
 							path: expected.path,
@@ -218,18 +228,8 @@ export async function validateDynamicDependencyCertificate(
 						},
 					};
 				}
-				if (expected.kind === "absence") {
-					if (expected.parentEntriesDigest !== undefined) return undefined;
-					const st = readStatSync();
-					if (!st) return undefined;
-					if (st.ok) return { done: true, value: undefined };
-					return { done: true, value: st.value === undefined ? { kind: "absence", path: expected.path } : st.value };
-				}
+				if (expected.kind === "absence") return { value: undefined };
 				if (expected.kind === "file") {
-					if (expected.aliases) return undefined;
-					const st = readStatSync();
-					if (!st) return undefined;
-					if (!st.ok) return { done: true, value: st.value };
 					if (!st.stat.isFile() || Number(st.stat.size) > maxBytes) return undefined;
 					const sourceIdentity = context.liveSourceIdentity?.(physicalPath, st.stat);
 					const cached =
@@ -239,7 +239,6 @@ export async function validateDynamicDependencyCertificate(
 							: undefined);
 					if (!cached) return undefined;
 					return {
-						done: true,
 						value: {
 							kind: "file",
 							path: expected.path,
@@ -249,38 +248,22 @@ export async function validateDynamicDependencyCertificate(
 						},
 					};
 				}
-				if (expected.kind === "directory") {
-					const st = readStatSync();
-					if (!st) return undefined;
-					if (!st.ok) return { done: true, value: st.value };
-					if (!st.stat.isDirectory()) return undefined;
-					const listed = expected.entriesDigest !== undefined;
-					let entries: Awaited<ReturnType<typeof captureFilesystemEntry>>["entries"];
-					if (listed) {
-						entries = cachedDirectoryEntries(st.stat, physicalPath);
-						if (!entries) return undefined;
-					}
-					const excluded = expected.excludedEntries?.length ? new Set(expected.excludedEntries) : undefined;
-					return {
-						done: true,
-						value: {
-							kind: "directory",
-							path: expected.path,
-							...(listed
-								? {
-										entriesDigest: directoryEntriesDigest(
-											excluded ? entries!.filter((entry) => !excluded.has(entry.name)) : entries!,
-										),
-									}
-								: {}),
-							...(expected.metadataDigest !== undefined || !listed
-								? { metadataDigest: filesystemMetadataDigest(st.stat) }
-								: {}),
-							...(listed && excluded ? { excludedEntries: Object.freeze([...excluded].sort()) } : {}),
-						},
-					};
-				}
-				return undefined;
+				if (!st.stat.isDirectory()) return undefined;
+				const listed = expected.entriesDigest !== undefined;
+				const entries = listed ? cachedDirectoryEntries(st.stat, physicalPath) : undefined;
+				if (listed && !entries) return undefined;
+				const excluded = expected.excludedEntries?.length ? new Set(expected.excludedEntries) : undefined;
+				return {
+					value: {
+						kind: "directory",
+						path: expected.path,
+						...(listed
+							? { entriesDigest: directoryEntriesDigest(excluded ? entries!.filter((e) => !excluded.has(e.name)) : entries!) }
+							: {}),
+						...(expected.metadataDigest !== undefined || !listed ? { metadataDigest: filesystemMetadataDigest(st.stat) } : {}),
+						...(listed && excluded ? { excludedEntries: Object.freeze([...excluded].sort()) } : {}),
+					},
+				};
 			};
 			for (let i = 0; i < expectations.length; i++) {
 				const expected = expectations[i]!;
@@ -304,11 +287,7 @@ export async function validateDynamicDependencyCertificate(
 						const expected = expectations[index]!;
 						let result: DynamicDependency | string | undefined;
 						try {
-							const physicalPath = context.resolvePath
-								? context.resolvePath(expected.path)
-								: path.isAbsolute(expected.path)
-									? path.resolve(expected.path)
-									: undefined;
+							const physicalPath = resolvePhysical(expected.path);
 							if (!physicalPath) result = `path_unmapped:${expected.path}`;
 							else {
 								const view = readView(physicalPath);
@@ -330,23 +309,14 @@ export async function validateDynamicDependencyCertificate(
 									}
 									case "directory":
 										result = await captureDirectoryDependency(
-											physicalPath,
-											expected.path,
-											expected.metadataDigest !== undefined,
-											expected.excludedEntries,
-											expected.entriesDigest !== undefined,
-											list,
-											view,
+											physicalPath, expected.path, expected.metadataDigest !== undefined,
+											expected.excludedEntries, expected.entriesDigest !== undefined, list, view,
 										);
 										break;
 									case "absence":
 										result = await captureAbsenceDependency(
-											physicalPath,
-											expected.path,
-											expected.parentEntriesDigest !== undefined,
-											expected.parentExcludedEntries,
-											list,
-											view,
+											physicalPath, expected.path, expected.parentEntriesDigest !== undefined,
+											expected.parentExcludedEntries, list, view,
 										);
 										break;
 									case "symlink":
@@ -354,13 +324,8 @@ export async function validateDynamicDependencyCertificate(
 										break;
 									case "metadata":
 										result = await captureMetadataDependency(
-											physicalPath,
-											expected.path,
-											expected.followSymlinks,
-											expected.fields,
-											view,
-											undefined,
-											context.projectMetadata,
+											physicalPath, expected.path, expected.followSymlinks,
+											expected.fields, view, undefined, context.projectMetadata,
 										);
 										break;
 									case "lock":

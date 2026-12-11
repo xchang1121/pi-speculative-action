@@ -2443,6 +2443,7 @@ export class ResourceVersionManager {
 		}
 	>();
 	private references = 0;
+	private retired = false;
 	private watcher?: ResourceWatcher;
 	private status: "open" | "watching" | "degraded" | "closed" = "open";
 	private get open(): boolean {
@@ -3000,7 +3001,10 @@ export class ResourceVersionManager {
 		const finish = () => {
 			observations.clear();
 			precise?.release();
-			if (--this.references === 0 && !this.preciseWatches.size) this.onIdle?.();
+			if (--this.references === 0 && !this.preciseWatches.size) {
+				if (this.retired) this.close();
+				this.onIdle?.();
+			}
 		};
 		const pending = view?.dispose();
 		return pending ? pending.then(finish) : finish();
@@ -3081,13 +3085,14 @@ export class ResourceVersionManager {
 		if (!sealing || !token.watching) return undefined; // Future reuse compares semantics; events only disprove a host execution window.
 		if (this.status !== "watching" || this.changesSince(token).uncertain)
 			return "resource_observation_window_unprovable";
+		const recent = this.events.filter((event) => event.epoch > token.epoch);
+		if (!recent.length) return undefined;
 		const precise = new Set(token.preciseContent.map(filesystemPathKey));
-		const changed = this.events.some(
-			(event) =>
-				event.epoch > token.epoch &&
-				[...token.observations.values()].some((dependency) => affects(dependency, event, precise)),
-		);
-		return changed ? "resource_observation_window_changed" : undefined;
+		for (const dependency of token.observations.values()) {
+			if (recent.some((event) => affects(dependency, event, precise)))
+				return "resource_observation_window_changed";
+		}
+		return undefined;
 	}
 	changesSince(token: ResourceVersionToken): ResourceChangeSet {
 		if (token.manager !== this || token.root !== this.root || !token.watching || this.status !== "watching")
@@ -3114,6 +3119,11 @@ export class ResourceVersionManager {
 		return () => {
 			this.changeListeners.delete(listener);
 		};
+	}
+	/** Detach from further reuse and close once all in-flight captures release. */
+	retire() {
+		this.retired = true;
+		if (this.references === 0 && !this.preciseWatches.size) this.close();
 	}
 	close() {
 		this.status = "closed";

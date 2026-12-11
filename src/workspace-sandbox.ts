@@ -1794,14 +1794,14 @@ export class WorkspaceSandboxService {
 		const existing = this.watchers.get(watchKey);
 		if (existing && !replace) return existing;
 		if (existing) {
-			existing.close();
+			existing.retire();
 			this.watchers.delete(watchKey);
 		}
 		const shared = new ResourceVersionManager(sourceRoot);
 		this.watchers.set(watchKey, shared);
 		if (this.watchers.size > WORKSPACE_SANDBOX_CACHE_POLICY.maxWatchers) {
 			const oldestKey = this.watchers.keys().next().value!;
-			this.watchers.get(oldestKey)?.close();
+			this.watchers.get(oldestKey)?.retire();
 			this.watchers.delete(oldestKey);
 		}
 		return shared;
@@ -1818,7 +1818,7 @@ export class WorkspaceSandboxService {
 				.then((cursor) => cursor.release())
 				.catch(() => {
 					if (this.watchers.get(watchKey) === shared) {
-						shared.close();
+						shared.retire();
 						this.watchers.delete(watchKey);
 					}
 				});
@@ -3935,11 +3935,6 @@ export class WorkspaceSandboxService {
 					versions = this.getWatcher(sourceRoot, true);
 					return versions.observeChanges();
 				});
-				if (!cursor.watching) {
-					await cursor.release();
-					versions = this.getWatcher(sourceRoot, true);
-					cursor = await versions.observeChanges();
-				}
 				leases.adopt(cursor, (item) => item.release());
 			} else {
 				versions = leases.adopt(new ResourceVersionManager(sourceRoot), (item) => item.close());
