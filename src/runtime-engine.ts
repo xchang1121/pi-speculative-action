@@ -439,6 +439,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 	private readonly running = new Set<Entry<Output>>();
 	private readonly actorExecuting = new Map<string, number>();
 	private readonly adoptedHandles = new Set<string>();
+	private readonly unadoptableKeys = new Map<string, { readonly id: string; readonly reason: string }>();
 	private sequence = 0;
 	private readonly hooks: LocalExecutionHooks<Output>;
 	constructor(hooks: LocalExecutionHooks<Output>) {
@@ -765,9 +766,17 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		owner.work.start(timing.startedAt);
 		this.retain(owner, inputs, timing);
 	}
+	private rememberUnadoptable(key: string, id: string, reason: string) {
+		const max = this.limits().maxEntries;
+		if (!max) return;
+		this.unadoptableKeys.delete(key);
+		this.unadoptableKeys.set(key, { id, reason });
+		while (this.unadoptableKeys.size > max) this.unadoptableKeys.delete(this.unadoptableKeys.keys().next().value!);
+	}
 	private recheckWrites(key: ActionKey, branch?: WorldBranch<Output>) {
 		if ((this.hooks.effect?.(key) ?? key.semantics?.effect) === "observation" || branch?.effectFree) return;
 		this.adoptedHandles.clear();
+		this.unadoptableKeys.clear();
 		const paths = (branch?.resources ?? key.resources).flatMap((value) =>
 			key.resourceRoot || path.isAbsolute(value) ? [path.resolve(key.resourceRoot ?? "", value)] : [],
 		);
@@ -819,7 +828,9 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 							entry.unadoptable ??= reason;
 							entry.unadoptableAbort?.abort();
 							this.syncLiveWatch(entry);
-							if (entry.detached && !entry.pins && !entry.handles.size && !this.hasParentUsers(entry)) {
+							if (!entry.parent && entry.key && !entry.background && entry.route.reuse === "exclusive_branch")
+								this.rememberUnadoptable(entry.key.key, entry.id, reason);
+							if (!entry.pins && !this.hasParentUsers(entry) && !entry.background) {
 								entry.detached = false;
 								entry.work.controller.abort();
 								this.running.delete(entry);
@@ -850,7 +861,9 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			this.retain(entry, branch, evaluation.computation);
 			this.hooks.event?.(call, id, route, "succeeded", performance.now() - started, branch);
 		} catch (error) {
-			const failure = cause("execution", "candidate_failed", errorDetail(error));
+			const failure = entry.unadoptable
+				? cause("freshness", "process_provenance_indeterminate", entry.unadoptable)
+				: cause("execution", "candidate_failed", errorDetail(error));
 			work.fail(failure, performance.now() - started);
 			this.hooks.event?.(
 				call,
@@ -1213,6 +1226,8 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 						return { status: "rejected", reason: "execution_route_missing" };
 					if (!base && route.reuse === "exclusive_branch" && (this.actorExecuting.get(key.key) ?? 0) > 0)
 						return { status: "rejected", reason: "actor_executing" };
+					if (!base && !background && route.reuse === "exclusive_branch" && this.unadoptableKeys.has(key.key))
+						return { status: "rejected", reason: "process_provenance_indeterminate" };
 					const permission = await this.hooks.authorize(call, key, route, signal, false);
 					signal.throwIfAborted();
 					if (!permission.ok) return { status: "rejected", reason: permission.reason };
@@ -1334,6 +1349,14 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					continue;
 				}
 				if (!this.pool.lookup(key, false).some(({ entry }) => !seen.has(entry) && !skipped.has(entry))) break;
+			}
+			const knownUnadoptable = key && !skipped.size ? this.unadoptableKeys.get(key.key) : undefined;
+			if (knownUnadoptable) {
+				this.hooks.rejection?.(call, {
+					candidateID: knownUnadoptable.id,
+					match: { kind: "exact", distance: 0 },
+					cause: cause("freshness", "process_provenance_indeterminate", knownUnadoptable.reason),
+				});
 			}
 			signal.throwIfAborted();
 			const nativeEffect = key && (this.hooks.effect?.(key) ?? key.semantics?.effect);
@@ -1473,6 +1496,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		this.evictRunning((entry) => entry.id === id, 1);
 	}
 	evictExclusiveBefore(timestampMs: number): void {
+		this.unadoptableKeys.clear();
 		for (const handle of [...this.handles.values()]) {
 			if (!handle.entry && handle.detached && handle.startedAt < timestampMs) this.release(handle.id);
 		}
@@ -1509,6 +1533,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 	}
 	close() {
 		this.controller.abort();
+		this.unadoptableKeys.clear();
 		for (const handle of [...this.handles.values()]) this.release(handle.id);
 		for (const entry of this.running) entry.work.controller.abort();
 		return this.lifetime.close(async () => {

@@ -737,6 +737,7 @@ function assembleAgentExecutionHost(
 			identity: PredictionIdentity;
 			key: ActionKey;
 			turnID: string;
+			startDecision: number;
 			lastDecision: number;
 			run: SpeculativeRun<ToolSettlement>;
 			startedAt: number;
@@ -1202,6 +1203,7 @@ function assembleAgentExecutionHost(
 						startedAt: performance.now(),
 						after,
 						refuted,
+						startDecision: sequenceAtStart,
 						lastDecision: sequenceAtStart + (prediction.latestHorizon ?? prediction.horizon ?? 0),
 						descriptor: owners.get(run.runID),
 						state: {
@@ -1476,12 +1478,6 @@ function assembleAgentExecutionHost(
 			if (terminal) terminalTurns.add(turn);
 			controllers.get(turn)?.abort();
 			const seq = turnSequences.get(turn) ?? decision;
-			for (const [startSeq, contCtrl] of continuationControllers) {
-				if (terminal ? startSeq <= seq : startSeq < seq) {
-					contCtrl.abort();
-					continuationControllers.delete(startSeq);
-				}
-			}
 			turns.delete(turnID);
 			const actor = lastActor.get(turnID);
 			for (const [id, p] of predictions)
@@ -1505,6 +1501,16 @@ function assembleAgentExecutionHost(
 						turn,
 					);
 				}
+			for (const [startSeq, contCtrl] of continuationControllers) {
+				if (
+					terminal
+						? startSeq <= seq
+						: startSeq < seq && ![...predictions.values()].some((p) => p.startDecision === startSeq && p.lastDecision > seq)
+				) {
+					contCtrl.abort();
+					continuationControllers.delete(startSeq);
+				}
+			}
 			lastActor.delete(turnID);
 			const own = turnHandles.get(turn);
 			turnHandles.delete(turn);

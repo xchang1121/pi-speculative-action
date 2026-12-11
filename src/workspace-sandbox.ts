@@ -2675,6 +2675,10 @@ export class WorkspaceSandboxService {
 						shieldRoot,
 						baseline.original,
 						baseline.captured.files,
+						undefined,
+						undefined,
+						undefined,
+						(rel, liveStat) => refreshLiveOverlayAtime(baseline.original, baseline.liveOverlayCache, rel, liveStat),
 					);
 					if (!built) {
 						await removeOwnedTree(shieldRoot).catch(() => {});
@@ -2701,6 +2705,7 @@ export class WorkspaceSandboxService {
 		input: {
 			readonly captured: WorkspaceCapturedVersions;
 			readonly original: ReadonlyMap<string, BigIntStats>;
+			readonly liveOverlayCache?: LiveOverlayBaselineCache;
 			readonly baseline?: SourceBaselineEntry;
 		},
 		overlayOpts: LinuxOverlayfsOptions,
@@ -2726,6 +2731,9 @@ export class WorkspaceSandboxService {
 				input.original,
 				input.captured.files,
 				signal,
+				undefined,
+				undefined,
+				(rel, liveStat) => refreshLiveOverlayAtime(input.original, input.liveOverlayCache ?? input.baseline?.liveOverlayCache, rel, liveStat),
 			);
 		}
 		signal?.throwIfAborted();
@@ -4664,6 +4672,7 @@ async function prepareLiveOverlayAtimeShield(
 	signal?: AbortSignal,
 	subset?: ReadonlySet<string>,
 	forcePaths?: ReadonlySet<string>,
+	onLiveAtime?: (resource: string, stat: BigIntStats) => void,
 ): Promise<LiveOverlayAtimeShield | undefined> {
 	if (!LINUX_O_NOATIME) return undefined;
 	const candidates: [string, BigIntStats][] = [];
@@ -4724,6 +4733,7 @@ async function prepareLiveOverlayAtimeShield(
 			try {
 				const liveStat = lstatSync(path.join(sourceRoot, resource), { bigint: true });
 				if (sameFilesystemIdentity(stat, liveStat)) {
+					if (liveStat.atimeNs !== stat.atimeNs) onLiveAtime?.(resource, liveStat);
 					if (!forced && liveStat.atimeNs > liveStat.mtimeNs && liveStat.atimeNs > liveStat.ctimeNs) continue;
 					effectiveStat = liveStat;
 				}
@@ -4735,6 +4745,7 @@ async function prepareLiveOverlayAtimeShield(
 				inFd = openSync(path.join(sourceRoot, resource), fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | LINUX_O_NOATIME);
 				const openedStat = fstatSync(inFd, { bigint: true });
 				if (sameFilesystemIdentity(stat, openedStat)) {
+					if (openedStat.atimeNs !== stat.atimeNs) onLiveAtime?.(resource, openedStat);
 					if (!forced && openedStat.atimeNs > openedStat.mtimeNs && openedStat.atimeNs > openedStat.ctimeNs) continue;
 					effectiveStat = openedStat;
 					bytes = readFileSync(inFd);
@@ -4863,6 +4874,17 @@ function serializeMetadataRow(physical: BigIntStats, source: BigIntStats, policy
 		SNAPSHOT_METADATA_FIELDS.map((field) => String(source[field])),
 		policy,
 	]);
+}
+function refreshLiveOverlayAtime(
+	original: ReadonlyMap<string, BigIntStats>,
+	cache: LiveOverlayBaselineCache | undefined,
+	resource: string,
+	liveStat: BigIntStats,
+): void {
+	(original as Map<string, BigIntStats>).set(resource, liveStat);
+	if (cache && resource !== "") {
+		(cache.rowsByIno as Map<bigint, LiveOverlayMetaTemplate>).set(liveStat.ino, liveOverlayMetaTemplate(liveStat));
+	}
 }
 function liveOverlayMetaTemplate(source: BigIntStats): LiveOverlayMetaTemplate {
 	const fields = SNAPSHOT_METADATA_FIELDS.map((field) => JSON.stringify(String(source[field])));

@@ -873,11 +873,14 @@ test("exclusive_branch enforces preparation/unadoptable fast-abort, in-flight jo
 		const badCall: ExecutionCall = { tool: "bash", input: { command: "bad" } };
 		const h3 = session.speculate(badCall);
 		await gates.unadopt.entered;
+		// Proven unadoptable exclusive_branch aborts immediately and rejects repeat speculation until workspace write.
+		expect(await h3.completion).toMatchObject({ status: "rejected", reason: "process_provenance_indeterminate" });
+		const h3Dup = session.speculate(badCall);
+		expect(await h3Dup.completion).toMatchObject({ status: "rejected", reason: "process_provenance_indeterminate" });
 		const t0 = performance.now();
 		expect(await session.execute(badCall)).toMatchObject({ output: "native:bad", served: false });
 		expect(performance.now() - t0).toBeLessThan(150);
 		expect(rejections).toContain("process_provenance_indeterminate");
-		await h3.completion;
 	} finally {
 		gates.prep.release();
 		gates.running.release();
