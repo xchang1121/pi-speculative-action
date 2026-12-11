@@ -409,7 +409,7 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 											try {
 												if (operation) {
 													const result = await session.executeBinding(operation);
-													const changes = await session.seal([], Boolean(workspace.processCoverage));
+													const changes = await session.seal([]);
 													return {
 														output: {
 															result: {
@@ -439,7 +439,7 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 													if (launches !== 1 || typeof exitCode !== "number" || exitCode === 0) throw error;
 													output = { ...toolErrorSettlement(error), exitCode };
 												}
-												const changes = await session.seal([], Boolean(workspace.processCoverage));
+												const changes = await session.seal([]);
 												return { output, changes };
 											} finally {
 												await session.close();

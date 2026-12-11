@@ -1393,7 +1393,6 @@ function assembleAgentExecutionHost(
 						}
 					}
 				}
-				if (activePreparedRuns.size > 0) return;
 				const preparedCommandKeys = new Set<string>();
 				for (const {
 					entry: [id, { key, binding }],
@@ -1466,7 +1465,6 @@ function assembleAgentExecutionHost(
 							),
 						)
 						.catch(() => {});
-					break;
 				}
 			})
 			.catch(() => {});

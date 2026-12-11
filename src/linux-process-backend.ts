@@ -310,10 +310,7 @@ export interface LinuxProcessSession {
 	/** Approximate in-memory size of retained top-level admission evidence for cache-budget accounting. */
 	readonly evidenceBytes?: () => number;
 	/** Seal the session's owned workspace interval before validation. */
-	readonly seal: (
-		changes: readonly SandboxWorkspaceChange[],
-		skipValidate?: boolean,
-	) => Promise<readonly SandboxWorkspaceChange[]>;
+	readonly seal: (changes?: readonly SandboxWorkspaceChange[]) => Promise<readonly SandboxWorkspaceChange[]>;
 	/** Revalidate every observed input immediately before Actor adoption. */
 	readonly validate: () => Promise<ResourceValidation>;
 	readonly close: () => Promise<void>;
@@ -1917,7 +1914,7 @@ export class LinuxProcessReuseBackend {
 					if (writer.owner === session.token) session.writers.delete(writer);
 				}
 			};
-			const seal = (_changes: readonly SandboxWorkspaceChange[] = [], skipValidate = false) => {
+			const seal = (_changes: readonly SandboxWorkspaceChange[] = []) => {
 				if (phase.kind !== "sealing") {
 					const dispatch = phase.kind === "active" ? phase.dispatch : undefined;
 					phase = {
@@ -1934,14 +1931,7 @@ export class LinuxProcessReuseBackend {
 									);
 									if (external.proof.kind === "incomplete")
 										throw new Error(`unrepresentable writes outside the workspace: ${external.proof.reason}`);
-									const changes = [...(await sealSessionEvidence(session, external)), ...external.changes];
-									if (!skipValidate && canReplayObservedProcess()) {
-										setImmediate(() => {
-											if (!validateController.signal.aborted && currentAdmission().kind === "unverified")
-												void validate().catch(() => undefined);
-										});
-									}
-									return changes;
+									return [...(await sealSessionEvidence(session, external)), ...external.changes];
 								} finally {
 									try {
 										if (session.inputs && !input.signal?.aborted)
@@ -2056,7 +2046,7 @@ export class LinuxProcessReuseBackend {
 							const activeDispatch = phase.kind === "idle" ? undefined : phase.dispatch;
 							await activeDispatch?.catch(() => undefined);
 							if (!aborted && phase.kind === "active") {
-								await seal([], true).catch(() => undefined);
+								await seal([]).catch(() => undefined);
 							} else if (phase.kind !== "sealing") {
 								await session.lifecycle.drain();
 								const tx = await session.sealing.transaction?.catch(() => undefined);

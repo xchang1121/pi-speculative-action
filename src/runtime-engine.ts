@@ -1258,18 +1258,6 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					let entry = existing;
 					if (!entry) {
 						if (options.admitSignal?.aborted) return { status: "cancelled", reason: "released" };
-						if (route.reuse === "exclusive_branch") {
-							if (background) {
-								if ([...this.running].some((other) => !other.background && other.route.reuse === "exclusive_branch"))
-									return { status: "rejected", reason: "concurrency_limit" };
-							} else {
-								this.evictRunning(
-									(other) => Boolean(other.background) && other.route.reuse === "exclusive_branch",
-									Infinity,
-									true,
-								);
-							}
-						}
 						if (!this.ensureCapacity(authoritative, background)) return { status: "rejected", reason: "concurrency_limit" };
 						entry = this.makeEntry(call, key, route, id);
 						entry.parent = base;
@@ -1361,13 +1349,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			}
 			signal.throwIfAborted();
 			const nativeEffect = key && (this.hooks.effect?.(key) ?? key.semantics?.effect);
-			if (nativeEffect === "workspace_mutation") {
-				this.evictRunning(
-					(other) => other.route.reuse === "exclusive_branch" && !other.authoritative,
-					Infinity,
-					true,
-				);
-			} else if (nativeEffect === "unbounded") {
+			if (nativeEffect === "unbounded") {
 				this.evictRunning(
 					(other) =>
 						other.route.reuse === "exclusive_branch" &&
@@ -1413,6 +1395,13 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 						{ id, source: "actor_result" },
 					);
 					if (key) this.recheckWrites(key);
+					if (nativeEffect === "workspace_mutation") {
+						this.evictRunning(
+							(other) => other.route.reuse === "exclusive_branch" && !other.authoritative,
+							Infinity,
+							true,
+						);
+					}
 					if (
 						capture &&
 						this.limits().maxEntries &&
