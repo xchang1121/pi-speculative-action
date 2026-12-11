@@ -23,6 +23,7 @@ import {
 } from "../src/resource-version.ts";
 import { ArtifactReadView, ProvenanceCertificateStore } from "../src/reuse-store.ts";
 import { TimelineInterval } from "../src/task-timing.ts";
+import { createClosedSearchProfile } from "../src/pi-tool-invocation.ts";
 import { storeMetadata, storePeer } from "./process-fixture.ts";
 
 vi.mock("node:fs/promises", { spy: true });
@@ -924,5 +925,50 @@ linux("sourceBaselines incrementally refreshes edited, added, deleted, and hardl
 		fullCapture.mockRestore();
 	} finally {
 		clock.mockRestore();
+	}
+});
+
+test("captured grep prefilter skips disk writes for non-matching files while preserving rg match, Unicode ignoreCase, observation, and error semantics", async () => {
+	await using f = disposable(await fixture());
+	await writeFile(path.join(f.root, "miss1.txt"), "nothing relevant here\n");
+	await writeFile(path.join(f.root, "miss2.txt"), "still unrelated ascii text\n");
+	await writeFile(path.join(f.root, "hit.txt"), "def get_foo_display(): pass\n");
+	await writeFile(path.join(f.root, "unicode.txt"), "temp = \u212aelvin\n");
+	const profile = await createClosedSearchProfile(f.root);
+	const inv = profile.invocations.get("grep");
+	if (!inv?.filesystem) {
+		await profile.dispose();
+		return;
+	}
+	const manager = new ResourceVersionManager(inv.filesystemRoot ?? f.root, { watch: false });
+	try {
+		const run = async (args: Record<string, unknown>) => {
+			const token = await manager.capture(undefined, 1024 * 1024);
+			try {
+				const out = await inv.filesystem!(token.view!, { args, callID: "grep-test", signal: new AbortController().signal });
+				return { text: out.result.content[0]?.type === "text" ? out.result.content[0].text : "", obs: token.observations.size };
+			} finally {
+				await token.release();
+			}
+		};
+		const writeSpy = vi.mocked(writeFile);
+		writeSpy.mockClear();
+		const regex = await run({ pattern: "get_.*_display|_get_FIELD_display", path: f.root, ignoreCase: false, literal: false });
+		expect(regex.text).toContain("hit.txt:1: def get_foo_display(): pass");
+		expect(regex.obs).toBeGreaterThanOrEqual(4);
+		expect(writeSpy).toHaveBeenCalledTimes(1);
+
+		const unicode = await run({ pattern: "kelvin", path: f.root, ignoreCase: true, literal: true });
+		expect(unicode.text).toContain("unicode.txt:1:");
+
+		writeSpy.mockClear();
+		const zero = await run({ pattern: "definitely_absent_token", path: f.root, ignoreCase: false, literal: false });
+		expect(zero.text).toBe("No matches found");
+		expect(writeSpy).toHaveBeenCalledTimes(0);
+
+		await expect(run({ pattern: "*invalid_prefix", path: f.root, ignoreCase: false, literal: false })).rejects.toThrow();
+	} finally {
+		manager.close();
+		await profile.dispose();
 	}
 });

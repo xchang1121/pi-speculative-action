@@ -14,6 +14,7 @@ import type {
 } from "./execution-world.ts";
 import { effectCommitFailure, isPoisonedEffectCommit, validateWorldBranch } from "./execution-world.ts";
 import { withRetainedFilesystemReadView } from "./filesystem-evidence.ts";
+import { withPriorityIO } from "./resource-version.ts";
 import type {
 	ExecutionCall,
 	ExecutionSession,
@@ -460,7 +461,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		let evicted = 0;
 		for (const entry of [...this.running]) {
 			if (evicted >= limit) break;
-			if (!entry.pins && !this.hasParentUsers(entry) && (allowReferenced || !entry.handles.size) && predicate(entry)) {
+			if (!entry.pins && (allowReferenced || (!this.hasParentUsers(entry) && !entry.handles.size)) && predicate(entry)) {
 				entry.detached = false;
 				this.syncLiveWatch(entry);
 				entry.work.controller.abort();
@@ -833,7 +834,8 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 				await this.keepInputs(entry, branch, evaluation.computation, false);
 				throw new Error("output_rejected");
 			}
-			if (route.reuse === "exclusive_branch") {
+			const entryEffect = key && (this.hooks.effect?.(key) ?? key.semantics?.effect);
+			if (route.reuse === "exclusive_branch" && !(entry.authoritative && entryEffect === "workspace_mutation")) {
 				await this.keepInputs(entry, branch, evaluation.computation, false);
 				work.controller.signal.throwIfAborted();
 			}
@@ -967,22 +969,28 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 						}
 					}
 				}
-				const view = await this.view(entry, call, key, match, signal);
-				if (!view.ok) {
-					if (rebuild && view.cause.code === "input_budget_exhausted")
-						exhausted?.add(view.snapshotScoped ? entry : entry.route.fingerprint);
-					if (actor && match.kind === "exact" && entry.route.reuse === "exclusive_branch")
-						this.evictFromPool(entry);
-					if (actor || match.kind === "exact")
-						this.hooks.rejection?.(call, { candidateID: entry.id, match, cause: view.cause });
-					continue;
-				}
-				resultView = view;
-				signal.throwIfAborted();
-				let output = view.output;
-				if (actor && entry.route.reuse === "exclusive_branch") {
-					let commitFailed = false;
-					await withRetainedFilesystemReadView(async () => {
+				const adoptMatched = async () => {
+					const view = await this.view(entry, call, key, match, signal);
+					if (!view.ok) {
+						if (rebuild && view.cause.code === "input_budget_exhausted")
+							exhausted?.add(view.snapshotScoped ? entry : entry.route.fingerprint);
+						if (actor && match.kind === "exact" && entry.route.reuse === "exclusive_branch")
+							this.evictFromPool(entry);
+						if (actor || match.kind === "exact")
+							this.hooks.rejection?.(call, { candidateID: entry.id, match, cause: view.cause });
+						return undefined;
+					}
+					resultView = view;
+					signal.throwIfAborted();
+					let output = view.output;
+					if (actor && entry.route.reuse === "exclusive_branch") {
+						if (effect === "workspace_mutation") {
+							this.evictRunning(
+								(other) => other !== entry && other.route.reuse === "exclusive_branch" && !other.authoritative,
+								Infinity,
+								true,
+							);
+						}
 						if (!view.validate) {
 							try {
 								const committed = await execution.output.commit();
@@ -990,8 +998,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 							} catch (error) {
 								this.evictFromPool(entry);
 								if (isPoisonedEffectCommit(effectCommitFailure(error, "poisoned"))) throw error;
-								commitFailed = true;
-								return;
+								return undefined;
 							}
 						}
 						lease!.adopt();
@@ -1003,28 +1010,31 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 							for (const handleID of entry.handles) this.adoptedHandles.add(handleID);
 						}
 						await this.keepInputs(entry, execution.output, execution.toolExecution, true);
-					});
-					if (commitFailed) continue;
-				} else {
-					if (actor && !view.validate) {
-						try {
-							const committed = await execution.output.commit();
-							if (match.kind === "exact") output = committed;
-						} catch (error) {
-							if (isPoisonedEffectCommit(effectCommitFailure(error, "poisoned"))) throw error;
-							continue;
+					} else {
+						if (actor && !view.validate) {
+							try {
+								const committed = await execution.output.commit();
+								if (match.kind === "exact") output = committed;
+							} catch (error) {
+								if (isPoisonedEffectCommit(effectCommitFailure(error, "poisoned"))) throw error;
+								return undefined;
+							}
+						}
+						if (handle) this.attach(handle, entry);
+						if (this.pool.isCached(entry)) {
+							try {
+								this.retainView(entry, key, view);
+							} catch {
+								/* An opaque result cannot be retained. */
+							}
+							this.pool.recordHit(entry, this.limits());
 						}
 					}
-					if (handle) this.attach(handle, entry);
-					if (this.pool.isCached(entry)) {
-						try {
-							this.retainView(entry, key, view);
-						} catch {
-							/* An opaque result cannot be retained. */
-						}
-						this.pool.recordHit(entry, this.limits());
-					}
-				}
+					return { output, view };
+				};
+				const adopted = actor ? await withRetainedFilesystemReadView(adoptMatched) : await adoptMatched();
+				if (!adopted) continue;
+				const { output, view } = adopted;
 				if (actor) await this.hooks.observed?.(call, key, execution.output).catch(() => {});
 				return {
 					output,
@@ -1275,10 +1285,11 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		return { runID: id, completion: handle.completion };
 	}
 	execute(call: ExecutionCall, options: { signal?: AbortSignal } = {}): Promise<ExecuteResult<Output>> {
-		return this.lifetime.admit(async () => {
-			const signal = options.signal
-				? AbortSignal.any([options.signal, this.controller.signal])
-				: this.controller.signal;
+		return this.lifetime.admit(() =>
+			withPriorityIO(async () => {
+				const signal = options.signal
+					? AbortSignal.any([options.signal, this.controller.signal])
+					: this.controller.signal;
 			signal.throwIfAborted();
 			const key = await this.hooks.key(call, true);
 			const exhausted = new Set<Entry<Output> | string>();
@@ -1399,7 +1410,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					else this.actorExecuting.delete(key.key);
 				}
 			}
-		});
+		}));
 	}
 	/** Release caller interest; with keepRunning, a running root entry finishes filling the cache until evicted or invalidated. */
 	release(id: string, keepRunning = false): void {

@@ -24,7 +24,6 @@ import type { ToolSettlement } from "./execution-world.ts";
 import { canonicalToolObservation } from "./execution-world.ts";
 import { immutableSnapshot, stableValueHash } from "./primitives.ts";
 import { waitForCompletion } from "./runtime-lifecycle.ts";
-const AUTHORITATIVE_PEER_BRANCH_LIMIT = 2;
 export interface DrafterBudgetSnapshot {
 	readonly requests: number;
 	readonly reportedTokens: number;
@@ -379,7 +378,7 @@ export function createDrafterPlanSource(
 			}));
 			const obs = peers.map((p, i) => privateObservation(calls[i]!, p.output, p.key));
 			const count = clampCandidateLimit(turn.settings.candidateLimit ?? DEFAULTS.candidateLimit);
-			const peerBranches = source === "actor_preview" ? Math.min(AUTHORITATIVE_PEER_BRANCH_LIMIT, count) : 1;
+			const peerBranches = source === "actor_preview" ? count : 1;
 			await continueFrom(
 				turn,
 				calls,

@@ -4404,6 +4404,9 @@ function missingResource(error: unknown): boolean {
 	return code === "ENOENT" || code === "ENOTDIR";
 }
 const priorityIO = new AsyncLocalStorage<true>();
+export function withPriorityIO<Value>(task: () => Value): Value {
+	return priorityIO.run(true, task);
+}
 export const fingerprintIO = (() => {
 	let active = 0;
 	const waiting: Array<() => void> = [];
