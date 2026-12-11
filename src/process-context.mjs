@@ -5,6 +5,23 @@ import { readFile } from "node:fs/promises";
 import { speculativeConfig } from "./config-schema.ts";
 import { ensureNativeFilesystem, nativeFilesystem } from "./process-startup.mjs";
 /** @typedef {import("./provenance-certificate.js").InheritedFileDescriptor["type"]} DescriptorType */
+/** @type {Readonly<Record<string, RegExp>>} */
+const STATUS_FIELD_PATTERNS = {
+	Uid: /^Uid:\s*(.*)$/m,
+	Gid: /^Gid:\s*(.*)$/m,
+	Groups: /^Groups:\s*(.*)$/m,
+	SigBlk: /^SigBlk:\s*(.*)$/m,
+	SigIgn: /^SigIgn:\s*(.*)$/m,
+	Umask: /^Umask:\s*(.*)$/m,
+	Cpus_allowed_list: /^Cpus_allowed_list:\s*(.*)$/m,
+	Mems_allowed_list: /^Mems_allowed_list:\s*(.*)$/m,
+};
+/** @param {string} status @param {keyof typeof STATUS_FIELD_PATTERNS} name */
+function statusField(status, name) {
+	const value = STATUS_FIELD_PATTERNS[name].exec(status)?.[1];
+	if (value === undefined) throw new Error(`held process status lacks ${name}`);
+	return value.trim();
+}
 /** @type {ReadonlyMap<bigint, DescriptorType>} */
 const descriptorTypes = new Map([
 	[0o010000n, "pipe"],
@@ -114,15 +131,9 @@ export async function captureProcessContext(pid, inheritedDescriptors, requireRe
 	const limits = fs.readFileSync(`${root}/limits`, "utf8");
 	const processStat = fs.readFileSync(`${root}/stat`, "utf8");
 	const shell = fs.statSync("/bin/sh", { bigint: true });
-	/** @param {string} name */
-	const field = (name) => {
-		const value = new RegExp(`^${name}:\\s*(.*)$`, "m").exec(status)?.[1];
-		if (value === undefined) throw new Error(`held process status lacks ${name}`);
-		return value.trim();
-	};
-	const uid = numbers(field("Uid"));
-	const gid = numbers(field("Gid"));
-	const groups = numbers(field("Groups"));
+	const uid = numbers(statusField(status, "Uid"));
+	const gid = numbers(statusField(status, "Gid"));
+	const groups = numbers(statusField(status, "Groups"));
 	if (uid.length !== 4 || gid.length !== 4) throw new Error("held process credentials are incomplete");
 	if (!groups.includes(gid[1])) groups.push(gid[1]);
 	groups.sort((left, right) => left - right);
@@ -148,14 +159,14 @@ export async function captureProcessContext(pid, inheritedDescriptors, requireRe
 			groups,
 		},
 		systemMetadata: fields(shell),
-		signals: { blocked: field("SigBlk"), ignored: field("SigIgn") },
+		signals: { blocked: statusField(status, "SigBlk"), ignored: statusField(status, "SigIgn") },
 		scheduling,
 		descriptors,
 	};
 	return {
 		...contextKeys(semantic),
 		scheduling,
-		umask: Number.parseInt(field("Umask"), 8),
+		umask: Number.parseInt(statusField(status, "Umask"), 8),
 		outputEndpoints,
 	};
 }
@@ -167,12 +178,6 @@ export async function captureProcessContext(pid, inheritedDescriptors, requireRe
  * @returns {ProcessSchedulingContext}
  */
 function parseProcessScheduling(pid, status, processStat, native) {
-	/** @param {string} name */
-	const field = (name) => {
-		const value = new RegExp(`^${name}:\\s*(.*)$`, "m").exec(status)?.[1];
-		if (value === undefined) throw new Error(`held process status lacks ${name}`);
-		return value.trim();
-	};
 	const statFields = processStat.slice(processStat.lastIndexOf(") ") + 2).trim().split(/\s+/);
 	const nice = Number(statFields[16]);
 	const statPriority = Number(statFields[37]);
@@ -208,8 +213,8 @@ function parseProcessScheduling(pid, status, processStat, native) {
 		policy,
 		priority,
 		nice,
-		cpus: field("Cpus_allowed_list"),
-		memoryNodes: field("Mems_allowed_list"),
+		cpus: statusField(status, "Cpus_allowed_list"),
+		memoryNodes: statusField(status, "Mems_allowed_list"),
 		...(probed ? {} : { resetOnFork: /** @type {const} */ ("unprobed") }),
 	};
 }

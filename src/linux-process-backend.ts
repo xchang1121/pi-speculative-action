@@ -183,6 +183,7 @@ import {
 } from "./provenance-certificate.ts";
 import type { ProvenanceStoreOptions, VerifiedArtifactClosure } from "./reuse-store.ts";
 import { ProvenanceCertificateStore } from "./reuse-store.ts";
+import { withPriorityIO } from "./resource-version.ts";
 import { LeaseScope, PendingTasks, RuntimeLifecycleLane, waitForCompletion } from "./runtime-lifecycle.ts";
 import { cause, zeroValidationMetrics, type ResourceValidation } from "./settlement.ts";
 import type { ExecutionObservation, TracedWrite, TraceTail } from "./execution-observer.ts";
@@ -517,6 +518,7 @@ interface NativeObservation {
 	ordering: Int32Array;
 	closed: boolean;
 	readonly learn: boolean;
+	discovered: number;
 	pending: number;
 	readonly reuseEnabled: boolean;
 	readonly learned: Map<string, number>;
@@ -601,6 +603,7 @@ export class LinuxProcessReuseBackend {
 			closed: false,
 			learn,
 			reuseEnabled,
+			discovered: 0,
 			pending: 0,
 			learned: new Map(),
 			inputs: reuseEnabled ? inputs : undefined,
@@ -1167,6 +1170,7 @@ export class LinuxProcessReuseBackend {
 				(await this.store.mayHaveCertificates(undefined, request.signal));
 			let ended = began;
 			const maxRecordedChildren = speculativeConfig().processReuse.learnedLaunches;
+			let recordedPending = 0;
 			const recordedChildren: Array<{
 				readonly pid: number;
 				readonly prototype: ExecPrototype | (() => Promise<ExecPrototype | undefined>);
@@ -1216,24 +1220,45 @@ export class LinuxProcessReuseBackend {
 								}
 							}
 							let replayedInfo: ReplayedActorChild | undefined;
-							const decision = await this.decideHeldExec(
-								held,
-								held.scope,
-								recordedChildren.length < maxRecordedChildren ? record : undefined,
-								channel?.identity,
-								(info) => {
-									replayedInfo = info;
-								},
-							);
-							if (decision.kind !== "replay") return decision;
-							return {
-								...decision,
-								adopted: () => {
-									const out = decision.adopted?.();
-									if (replayedInfo) replayed.set(held.pid, replayedInfo);
-									return out;
-								},
-							};
+							const canRecord = Boolean(record) && recordedChildren.length + recordedPending < maxRecordedChildren;
+							if (canRecord) recordedPending++;
+							let holdRecordedSlot = false;
+							try {
+								const decision = await this.decideHeldExec(
+									held,
+									held.scope,
+									canRecord ? record : undefined,
+									channel?.identity,
+									(info) => {
+										replayedInfo = info;
+									},
+								);
+								if (decision.kind === "continue" && canRecord && decision.observeCompletion) {
+									holdRecordedSlot = true;
+									const done = decision.observeCompletion;
+									return {
+										...decision,
+										observeCompletion: async (...args) => {
+											try {
+												await done(...args);
+											} finally {
+												recordedPending--;
+											}
+										},
+									};
+								}
+								if (decision.kind !== "replay") return decision;
+								return {
+									...decision,
+									adopted: () => {
+										const out = decision.adopted?.();
+										if (replayedInfo) replayed.set(held.pid, replayedInfo);
+										return out;
+									},
+								};
+							} finally {
+								if (canRecord && !holdRecordedSlot) recordedPending--;
+							}
 						},
 					},
 					() => {
@@ -3757,11 +3782,13 @@ export class LinuxProcessReuseBackend {
 						},
 					};
 		};
+		const learnedLimit = speculativeConfig().processReuse.learnedLaunches;
 		const learning =
-			observation?.learn &&
-			!observation.closed &&
-			sameScope(observation.scope, scope) &&
-			observation.pending < speculativeConfig().processReuse.learnedLaunches;
+			Boolean(observation?.learn) &&
+			!observation!.closed &&
+			sameScope(observation!.scope, scope) &&
+			observation!.discovered < learnedLimit &&
+			observation!.pending < learnedLimit;
 		const order = observation ? Atomics.add(observation.ordering, 0, 1) + 1 : 0;
 		let settle: ((consumed: boolean) => void | Promise<void>) | undefined;
 		this.add(undefined, "requests");
@@ -3773,35 +3800,44 @@ export class LinuxProcessReuseBackend {
 				return measured({ kind: "continue" });
 			}
 			const sourceRoot = path.resolve(process.sourceRoot);
-			const descriptorNames = checkReplayableDescriptors(process.pid);
 			if (!pathContains(sourceRoot, readlinkSync(`/proc/${process.pid}/cwd`))) {
 				this.setError(undefined, "actor_bypass:cwd_outside_workspace", "bypasses");
 				return measured({ kind: "continue" });
 			}
 			const installed = `/proc/${process.pid}/exe`;
 			const name = readlinkSync(installed);
-			const installedStat = statSync(installed, { bigint: true });
-			const executable = installedStat.nlink ? name : name.replace(/ \(deleted\)$/, "");
+			let installedStat: BigIntStats | undefined;
+			const executable = name.endsWith(" (deleted)")
+				? ((installedStat = statSync(installed, { bigint: true })).nlink ? name : name.slice(0, -10))
+				: name;
 			const projection = new ExecutionPathProjection({
 				sourceRoot,
 				workspaceRoot: sourceRoot,
 			});
 			const executablePath = projection.toLogical(executable);
+			let available = false;
+			if (reuseEnabled) {
+				if (this.handoffs.mayHaveExecutable(executablePath)) {
+					available = true;
+				} else {
+					const stored = this.store.mayHaveCertificatesFast(executablePath, process.signal);
+					available =
+						(typeof stored === "boolean" ? stored : await stored) ||
+						this.handoffs.mayHaveExecutable(executablePath);
+				}
+			}
+			if (!learning && !available && !record) {
+				this.add(undefined, "misses");
+				return measured({ kind: "continue" });
+			}
+			const descriptorNames = checkReplayableDescriptors(process.pid);
+			installedStat ??= statSync(installed, { bigint: true });
 			if (learning) {
+				observation!.discovered++;
 				observation!.pending++;
 				releaseLearning = releaseOnce(() => {
 					observation!.pending--;
 				});
-			}
-			const available =
-				reuseEnabled &&
-				(this.handoffs.mayHaveExecutable(executablePath) ||
-					(await this.store.mayHaveCertificates(executablePath, process.signal)) ||
-					this.handoffs.mayHaveExecutable(executablePath));
-			// Concurrent discovery is bounded, but a full retained set never shuts discovery off for the rest of the call.
-			if (!learning && !available && !record) {
-				this.add(undefined, "misses");
-				return measured({ kind: "continue" });
 			}
 			const snapshot = await inspectHeldExecProcess(process.pid, executable, true, descriptorNames);
 			if (!validProcessContext(snapshot.context)) throw new Error("held process descriptors are not replayable");
@@ -3812,7 +3848,7 @@ export class LinuxProcessReuseBackend {
 			const platformFingerprint = await this.resolvePlatformFingerprint();
 			const stepContext = controlledSubcomputeChannel(snapshot.environment)?.identity ?? parentSteps;
 			const lineage: Omit<ObservedProcessLineage, "exitOrder"> | undefined =
-				observation && !observation.closed
+				learning && observation && !observation.closed
 					? { pid: process.pid, ancestors: readProcessAncestors(process.pid) }
 					: undefined;
 			const recordLearnedBinding = (prototype: ExecPrototype, durationMs: number) => {
@@ -3885,7 +3921,9 @@ export class LinuxProcessReuseBackend {
 				: (
 						await TimelineInterval.collect(async () => {
 							const takenAt = Date.now();
-							const captured = await captureFileDigest(installed, Infinity, process.signal, false, undefined, installedStat);
+							const captured = await withPriorityIO(() =>
+								captureFileDigest(installed, Infinity, process.signal, false, undefined, installedStat),
+							);
 							if (installedStat.nlink && sameFilesystemIdentity(installedStat, captured.stat))
 								rememberCapture(captured, takenAt);
 							return `sha256:${captured.hash}` as const;

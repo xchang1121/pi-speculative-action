@@ -1211,30 +1211,71 @@ export class ProvenanceCertificateStore {
 		))
 			if (certificate.weakKey === weakKey && !excludedCertificates?.has(certificate.id)) yield certificate;
 	}
-	async hasWeakKey(weakKey: Sha256Digest, executablePath: string, signal?: AbortSignal): Promise<boolean> {
+	hasWeakKey(weakKey: Sha256Digest, executablePath: string, signal?: AbortSignal): Promise<boolean> {
+		const cached = signal?.aborted ? undefined : this.peekCertificateIndexSync();
+		if (cached) return Promise.resolve(cached.keys.has(`${executablePath}\0${weakKey}`));
+		return this.queryCertificateIndex(
+			signal,
+			(db) => Boolean(db.prepare("SELECT 1 FROM certificates WHERE weakKey = ? AND executable = ? LIMIT 1").all(weakKey, executablePath).length),
+			(index) => index.keys.has(`${executablePath}\0${weakKey}`),
+		);
+	}
+	/** Synchronous fast check when the read-only index matches the live database revision. */
+	mayHaveCertificatesFast(executablePath?: string, signal?: AbortSignal): boolean | Promise<boolean> {
+		if (signal?.aborted) return false;
+		const cached = this.peekCertificateIndexSync();
+		if (cached) return executablePath === undefined ? cached.executables.size > 0 : cached.executables.has(executablePath);
+		return this.mayHaveCertificates(executablePath, signal);
+	}
+	/** An unavailable optional cache is a miss; live handoffs have their own availability check. */
+	mayHaveCertificates(executablePath?: string, signal?: AbortSignal): Promise<boolean> {
+		const cached = signal?.aborted ? undefined : this.peekCertificateIndexSync();
+		if (cached) return Promise.resolve(executablePath === undefined ? cached.executables.size > 0 : cached.executables.has(executablePath));
+		return this.queryCertificateIndex(
+			signal,
+			(db) => Boolean((executablePath === undefined
+				? db.prepare("SELECT 1 FROM certificates LIMIT 1").all()
+				: db.prepare("SELECT 1 FROM certificates WHERE executable = ? LIMIT 1").all(executablePath)).length),
+			(index) => (executablePath === undefined ? index.executables.size > 0 : index.executables.has(executablePath)),
+		);
+	}
+	private async queryCertificateIndex(
+		signal: AbortSignal | undefined,
+		fromPub: (db: DatabaseSync) => boolean,
+		fromIndex: (index: NonNullable<ProvenanceCertificateStore["certIndex"]>) => boolean,
+	): Promise<boolean> {
 		try {
 			const pub = this.publication.getStore();
-			if (pub?.active)
-				return Boolean(pub.database.prepare("SELECT 1 FROM certificates WHERE weakKey = ? AND executable = ? LIMIT 1").all(weakKey, executablePath).length);
-			return Boolean((await this.read((s) => this.certificateIndex(s), signal))?.keys.has(`${executablePath}\0${weakKey}`));
+			if (pub?.active) return fromPub(pub.database);
+			const index = await this.read((s) => this.certificateIndex(s), signal);
+			return Boolean(index && fromIndex(index));
 		} catch (error) {
 			if (hasErrorCode(error, "ERR_PROVENANCE_SCHEMA")) throw error;
 			return false;
 		}
 	}
-	/** An unavailable optional cache is a miss; live handoffs have their own availability check. */
-	async mayHaveCertificates(executablePath?: string, signal?: AbortSignal): Promise<boolean> {
+	private prepareReadonly(handle: NonNullable<ProvenanceCertificateStore["readonlyDb"]>, query: string) {
+		let stmt = handle.statements.get(query);
+		if (!stmt) {
+			if (handle.statements.size >= 64) handle.statements.clear();
+			handle.statements.set(query, (stmt = handle.db.prepare(query)));
+		}
+		return stmt;
+	}
+	private peekCertificateIndexSync() {
+		if (process.platform !== "linux" || this.publication.getStore()?.active || this.lifecycle.sealed || !this.readonlyDb || !this.certIndex)
+			return undefined;
 		try {
-			const pub = this.publication.getStore();
-			if (pub?.active)
-				return Boolean((executablePath === undefined
-					? pub.database.prepare("SELECT 1 FROM certificates LIMIT 1").all()
-					: pub.database.prepare("SELECT 1 FROM certificates WHERE executable = ? LIMIT 1").all(executablePath)).length);
-			const index = await this.read((s) => this.certificateIndex(s), signal);
-			return Boolean(index && (executablePath === undefined ? index.executables.size > 0 : index.executables.has(executablePath)));
-		} catch (error) {
-			if (hasErrorCode(error, "ERR_PROVENANCE_SCHEMA")) throw error;
-			return false;
+			const present = statSync(path.join(this.root, "metadata.sqlite"), { bigint: true });
+			const handle = this.readonlyDb;
+			if (handle.dev !== present.dev || handle.ino !== present.ino || this.certIndex.dev !== handle.dev || this.certIndex.ino !== handle.ino)
+				return undefined;
+			const sv = Number((this.prepareReadonly(handle, "PRAGMA schema_version").get() as { schema_version?: number | bigint } | undefined)?.schema_version ?? -1);
+			if (handle.schemaVersion !== sv) return undefined;
+			const rev = Number((this.prepareReadonly(handle, "SELECT revision FROM changes WHERE path = ''").get() as { revision?: number | bigint } | undefined)?.revision ?? 0);
+			return this.certIndex.revision === rev ? this.certIndex : undefined;
+		} catch {
+			return undefined;
 		}
 	}
 	/** Physical snapshots include uncommitted crash debris; a metadata revision cannot cache them. */
@@ -1618,16 +1659,7 @@ export class ProvenanceCertificateStore {
 			this.readonlyDb = { db: opened, dev: present.dev, ino: present.ino, statements: new Map() };
 		}
 		const handle = this.readonlyDb!;
-		const prepareCached = (query: string) => {
-			let stmt = handle.statements.get(query);
-			if (!stmt) {
-				stmt = handle.db.prepare(query);
-				if (handle.statements.size >= 64) handle.statements.clear();
-				handle.statements.set(query, stmt);
-			}
-			return stmt;
-		};
-		return { handle, prepareCached };
+		return { handle, prepareCached: (query: string) => this.prepareReadonly(handle, query) };
 	}
 	private async certificateIndex(signal: AbortSignal) {
 		const opened = await this.openReadonly(signal);
