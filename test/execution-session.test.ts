@@ -1027,5 +1027,21 @@ test("effect-free exclusive branches unwind dependent continuations to root whil
 		expect(await underMut.completion).toMatchObject({ status: "completed", output: "after-mut" });
 		expect(await session.execute({ tool: "bash", input: { command: "after-mut" } })).toMatchObject({ served: false, output: "native:after-mut" });
 		expect(nativeCalls).toBe(1);
+		// Verify EffectTransaction sealing preserves effectFree through the ToolExecutionGateway boundary.
+		const gw = new ToolExecutionGateway([
+			{
+				id: "ef-world",
+				scope: "fallback" as const,
+				isolation: "workspace_branch" as const,
+				speculation: {
+					capabilities: WORKSPACE_PATH_MUTATION_EFFECTS.capabilities,
+					execute: async () => ({ ...capturedText("ok", async () => "ok"), effectFree: true }),
+				},
+			},
+		]);
+		const gwRoute: SpeculativeExecutionRoute = { backend: "ef-world", fingerprint: "ef-fp", scope: "fallback", isolation: "workspace_branch", reuse: "exclusive_branch" };
+		const tx = await gw.executeSpeculative({ tool: "bash", callID: "ef-1", input: { command: "ls" } }, gwRoute, {});
+		expect(tx.effectFree).toBe(true);
+		await gw.dispose();
 	} finally { await session.close(); }
 });

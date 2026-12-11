@@ -270,6 +270,7 @@ function sealEffectTransaction<Output>(
 	const sealed: WorldBranch<Output> = Object.freeze({
 		...immutableSnapshot({
 			backend: branch.backend,
+			...(branch.effectFree !== undefined ? { effectFree: branch.effectFree } : {}),
 			resources: branch.resources,
 			inputResources: shared ? branch.inputResources : undefined,
 			capturedBytes: branch.capturedBytes,
