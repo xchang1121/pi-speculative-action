@@ -26,6 +26,7 @@ const PATTERN_POLICY = Object.freeze({
 	workspaceHashEnd: 39,
 	ruleIdHashEnd: 23,
 	analyzerHashEnd: 19,
+	exactRepeatMinOccurrences: 2,
 	stateVersion: 2 as const,
 });
 
@@ -370,6 +371,7 @@ export class PatternAwareStore {
 	}
 
 	private learnExact(ctxKey: string, gap: number, target: PatternAwareEvent, seen: Set<string>): void {
+		if (this.actionSemantics?.isMutation?.(target.tool)) return;
 		const id = `exact:${sha256Digest(`${ctxKey}\0${target.patternIdentity ?? target.tool}\0${stableValueHash(target.input)}`).slice(PATTERN_POLICY.workspaceHashStart, PATTERN_POLICY.ruleIdHashEnd)}`;
 		this.recordRule(id, gap, seen, () => ({
 			id,
@@ -466,6 +468,7 @@ export class PatternAwareStore {
 
 			for (const rule of rules) {
 				if (visitedSet.has(rule.id)) continue;
+				if (rule.kind === "exact" && rule.occurrences < PATTERN_POLICY.exactRepeatMinOccurrences) continue;
 				if (schemas && rule.schemaHash && schemas[rule.tool] && schemas[rule.tool] !== rule.schemaHash) continue;
 				if (identities && rule.patternIdentity && identities[rule.tool] && identities[rule.tool] !== rule.patternIdentity)
 					continue;

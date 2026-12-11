@@ -1696,6 +1696,10 @@ interface StagedLiveOverlay {
 	readonly atimeShield: LiveOverlayAtimeShield | undefined;
 	readonly pinObject: (target: string) => Promise<BigIntStats>;
 	readonly pinObjectSync: (target: string) => BigIntStats;
+	readonly finalized?: NonNullable<Awaited<ReturnType<WorkspaceSandboxService["finalizeLiveOverlay"]>>>;
+	readonly finalizedNative?: boolean;
+	readonly finalizedRootAtimeNs?: bigint;
+	readonly finalizedShieldAtimes?: ReadonlyMap<string, readonly [bigint, bigint | undefined]>;
 	readonly leases: LeaseScope;
 	readonly close: () => Promise<void>;
 }
@@ -2886,9 +2890,29 @@ export class WorkspaceSandboxService {
 					stagedLeases,
 					signal,
 				);
+				if (!mounted || signal.aborted || this.lifetime.sealed || this.sourceBaselines.get(watchKey) !== cachedBaseline)
+					return;
+				const beforeRootAtimeNs = lstatSync(sourceRoot, { bigint: true }).atimeNs;
+				let beforeSrcAtimes: Map<string, bigint> | undefined;
+				if (mounted.atimeShield?.entries.size) {
+					beforeSrcAtimes = new Map();
+					for (const rel of mounted.atimeShield.entries.keys())
+						beforeSrcAtimes.set(rel, lstatSync(path.join(sourceRoot, rel), { bigint: true }).atimeNs);
+				}
+				const finalized = await this.finalizeLiveOverlay(
+					sourceRoot,
+					mounted,
+					{
+						captured: cachedBaseline.captured,
+						original: cachedBaseline.original,
+						liveOverlayCache: cachedBaseline.liveOverlayCache!,
+					},
+					true,
+					signal,
+				);
 				const postDelta = versions.changesSince(cursor);
 				if (
-					!mounted ||
+					!finalized ||
 					signal.aborted ||
 					this.lifetime.sealed ||
 					this.sourceBaselines.get(watchKey) !== cachedBaseline ||
@@ -2896,6 +2920,26 @@ export class WorkspaceSandboxService {
 					postDelta.paths.length > 0
 				)
 					return;
+				let prefinalized: typeof finalized | undefined = finalized;
+				const finalizedRootAtimeNs = lstatSync(sourceRoot, { bigint: true }).atimeNs;
+				if (finalizedRootAtimeNs !== beforeRootAtimeNs) prefinalized = undefined;
+				let finalizedShieldAtimes: Map<string, readonly [bigint, bigint | undefined]> | undefined;
+				if (prefinalized && mounted.atimeShield?.entries.size && beforeSrcAtimes) {
+					finalizedShieldAtimes = new Map();
+					for (const [rel, entry] of mounted.atimeShield.entries) {
+						const curSrc = lstatSync(path.join(sourceRoot, rel), { bigint: true });
+						const curShield = entry.shieldPath ? lstatSync(entry.shieldPath, { bigint: true }) : undefined;
+						if (
+							curSrc.atimeNs !== beforeSrcAtimes.get(rel) ||
+							(curShield && curShield.atimeNs !== entry.shieldStat.atimeNs)
+						) {
+							prefinalized = undefined;
+							finalizedShieldAtimes = undefined;
+							break;
+						}
+						finalizedShieldAtimes.set(rel, [curSrc.atimeNs, curShield?.atimeNs]);
+					}
+				}
 				let pool = this.stagedOverlays.get(watchKey);
 				if (!pool) this.stagedOverlays.set(watchKey, (pool = []));
 				if (pool.length >= WORKSPACE_SANDBOX_CACHE_POLICY.maxStagedLiveOverlays) return;
@@ -2904,6 +2948,9 @@ export class WorkspaceSandboxService {
 					versions,
 					cursor,
 					...mounted,
+					...(prefinalized
+						? { finalized: prefinalized, finalizedNative: true, finalizedRootAtimeNs, finalizedShieldAtimes }
+						: {}),
 					leases: stagedLeases,
 					close: () => stagedLeases.dispose(),
 				});
@@ -2959,17 +3006,39 @@ export class WorkspaceSandboxService {
 			}
 			if (usable) {
 				try {
-					const finalized = await this.finalizeLiveOverlay(
-						sourceRoot,
-						staged,
-						{
-							captured: cachedBaseline.captured,
-							original: cachedBaseline.original,
-							liveOverlayCache: cachedBaseline.liveOverlayCache!,
-						},
-						native,
-						signal,
-					);
+					let finalizedFresh = Boolean(staged.finalized && staged.finalizedNative === native);
+					if (finalizedFresh) {
+						const curRoot = lstatSync(sourceRoot, { bigint: true });
+						if (curRoot.atimeNs !== staged.finalizedRootAtimeNs) finalizedFresh = false;
+						if (finalizedFresh && staged.atimeShield?.entries.size) {
+							for (const [rel, entry] of staged.atimeShield.entries) {
+								const expected = staged.finalizedShieldAtimes?.get(rel);
+								if (!expected) {
+									finalizedFresh = false;
+									break;
+								}
+								const curSrc = lstatSync(path.join(sourceRoot, rel), { bigint: true });
+								const curShield = entry.shieldPath ? lstatSync(entry.shieldPath, { bigint: true }) : undefined;
+								if (curSrc.atimeNs !== expected[0] || curShield?.atimeNs !== expected[1]) {
+									finalizedFresh = false;
+									break;
+								}
+							}
+						}
+					}
+					const finalized = finalizedFresh
+						? staged.finalized
+						: await this.finalizeLiveOverlay(
+								sourceRoot,
+								staged,
+								{
+									captured: cachedBaseline.captured,
+									original: cachedBaseline.original,
+									liveOverlayCache: cachedBaseline.liveOverlayCache!,
+								},
+								native,
+								signal,
+							);
 					if (finalized) return { ...finalized, cursor: staged.cursor, leases: staged.leases };
 				} catch {
 					// Fall through to release this staged mount and try the next one or mount fresh.
