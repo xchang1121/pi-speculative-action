@@ -388,11 +388,24 @@ async function readWriterTrace(
 interface DomainExecution {
 	readonly channel?: ReturnType<typeof controlledSubcomputeChannel>;
 	readonly pid: number;
+	readonly ancestors: readonly number[];
 	readonly trace: TraceTail;
 	readonly endpoints: readonly [string, string];
 	readonly scheduling: ProcessSchedulingContext;
 	readonly resume: () => void;
 	readonly exit: Promise<number>;
+}
+interface LiveRequestWatcher {
+	readonly pid?: number;
+	readonly ancestors: readonly number[];
+	readonly probe: () => Promise<string | undefined>;
+}
+interface DescendantUnadoptable {
+	readonly ancestors: readonly number[];
+	readonly reason: string;
+}
+function isDescendantWatcher(child: { readonly ancestors: readonly number[] }, ancestor: { readonly pid?: number }): boolean {
+	return ancestor.pid === undefined || child.ancestors.includes(ancestor.pid);
 }
 const workspaceWriters = new WeakMap<SandboxWorkspaceContext["transactions"], Set<SessionWriter>>();
 type SessionAdmissionState =
@@ -2137,7 +2150,8 @@ export class LinuxProcessReuseBackend {
 			preparation: undefined as TimelineDependency | undefined,
 			incompleteReasons: new Set<string>(),
 			onUnadoptable: input.onUnadoptable,
-			liveAdoptability: new Set<() => Promise<string | undefined>>(),
+			liveAdoptability: new Set<LiveRequestWatcher>(),
+			descendantUnadoptable: [] as DescendantUnadoptable[],
 			// Concurrent writers retain their live trace or settled writes for ownership attribution.
 			writers: workspaceWriterRecords(input.workspace),
 			fileEvidence: new WeakMap<object, SessionWriter>(),
@@ -2174,8 +2188,8 @@ export class LinuxProcessReuseBackend {
 			watchLiveAdoptability(
 				() => !waitSignal.aborted && !session.signal.aborted && session.incompleteReasons.size === 0,
 				async () => {
-					for (const probe of [...session.liveAdoptability]) {
-						const reason = await probe();
+					for (const watcher of [...session.liveAdoptability]) {
+						const reason = await watcher.probe();
 						if (reason) return markSessionUnadoptable(session, reason), true;
 					}
 					return false;
@@ -2397,6 +2411,7 @@ export class LinuxProcessReuseBackend {
 			const domain = {
 				channel: owner.channel,
 				pid: held.pid,
+				ancestors: readProcessAncestors(held.pid),
 				trace: traceTail(source, session.projection.toLogical(cwd), {
 					execution: { pid: held.pid, start },
 					guardFilesystemSemanticsWithin: [session.workspace.sandboxRoot, session.sourceRoot],
@@ -2701,7 +2716,9 @@ export class LinuxProcessReuseBackend {
 						let stopLiveHandoffWatch: (() => void) | undefined;
 						let checkedWriteIndex = 0;
 						const checkedReads = new Set<string>();
-						const probeLiveUnadoptable = async (): Promise<string | undefined> => {
+						const checkedListings = new Set<string>();
+						const selfAncestors = domain?.ancestors ?? [];
+						const probeSelfUnadoptable = async (): Promise<string | undefined> => {
 							if (session.signal.aborted || work.signal.aborted) return undefined;
 							try {
 								const snap = await tail.read();
@@ -2738,10 +2755,8 @@ export class LinuxProcessReuseBackend {
 								}
 								if (!processCfg.contentAddressedPaths.length && processCfg.volatilePaths.length) {
 									let inputsRead = false;
-									for (const rawRead of snap.readPaths ?? []) {
-										if (checkedReads.has(rawRead)) continue;
-										checkedReads.add(rawRead);
-										const target = path.posix.resolve(rawRead);
+									const checkVolatile = (rawPath: string, listed: boolean): string | undefined => {
+										const target = path.posix.resolve(rawPath);
 										if (
 											!containsAnyFilesystemPath(processCfg.volatilePaths, target) ||
 											snap.writtenPaths?.has(target) ||
@@ -2751,19 +2766,32 @@ export class LinuxProcessReuseBackend {
 											pathContains(session.workspace.sandboxRoot, target) ||
 											pathContains(session.processRoot, target)
 										)
-											continue;
+											return undefined;
 										if (!inputsRead) {
 											session.metadata.read();
 											inputsRead = true;
 										}
-										if (session.metadata.inputs.get(target)?.image) continue;
+										if (session.metadata.inputs.get(target)?.image) return undefined;
 										try {
 											const hostStat = lstatSync(target, { bigint: true });
-											if (hostStat.isFile())
+											if (hostStat.isFile() || (listed && hostStat.isDirectory()))
 												return `top_evidence:mutable:${target}`;
 										} catch {
 											/* Absent or private volatile path is verified at seal time. */
 										}
+										return undefined;
+									};
+									for (const rawRead of snap.readPaths ?? []) {
+										if (checkedReads.has(rawRead)) continue;
+										checkedReads.add(rawRead);
+										const reason = checkVolatile(rawRead, Boolean(snap.listedPaths?.has(rawRead)));
+										if (reason) return reason;
+									}
+									for (const rawListed of snap.listedPaths ?? []) {
+										if (checkedListings.has(rawListed)) continue;
+										checkedListings.add(rawListed);
+										const reason = checkVolatile(rawListed, true);
+										if (reason) return reason;
 									}
 								}
 								for (const rawChanged of snap.metadataChangedPaths ?? []) {
@@ -2787,7 +2815,10 @@ export class LinuxProcessReuseBackend {
 								return `trace:${errorMessage(error)}`;
 							}
 						};
-						session.liveAdoptability.add(probeLiveUnadoptable);
+						let watcher!: LiveRequestWatcher;
+						const recordHostUnadoptable = (reason: string) => {
+							if (domain) session.descendantUnadoptable.push({ ancestors: selfAncestors, reason });
+						};
 						const failRunningHandoff = (reason: string) => {
 							stopLiveHandoffWatch?.();
 							stopLiveHandoffWatch = undefined;
@@ -2795,6 +2826,26 @@ export class LinuxProcessReuseBackend {
 							this.handoffs.complete(weakKey, work);
 							if (!domain && (reason.startsWith("trace:") || reason === "input_changed")) session.controller.abort();
 						};
+						const probeLiveUnadoptable = async (): Promise<string | undefined> => {
+							const ownReason = await probeSelfUnadoptable();
+							if (ownReason) return ownReason;
+							for (const prior of session.descendantUnadoptable) {
+								if (isDescendantWatcher(prior, watcher)) return prior.reason;
+							}
+							for (const candidate of [...session.liveAdoptability]) {
+								if (candidate !== watcher && isDescendantWatcher(candidate, watcher)) {
+									const childReason = await candidate.probe();
+									if (childReason) return childReason;
+								}
+							}
+							return undefined;
+						};
+						watcher = {
+							pid: domain?.pid,
+							ancestors: selfAncestors,
+							probe: probeSelfUnadoptable,
+						};
+						session.liveAdoptability.add(watcher);
 						const advancing = (advance = async () => true) =>
 							this.handoffs.observeRunning(weakKey, work, async () => {
 								const reason = await probeLiveUnadoptable();
@@ -2820,7 +2871,7 @@ export class LinuxProcessReuseBackend {
 						releaseRunning = () => {
 							stopLiveHandoffWatch?.();
 							stopLiveHandoffWatch = undefined;
-							session.liveAdoptability.delete(probeLiveUnadoptable);
+							session.liveAdoptability.delete(watcher);
 							releaseAdvance();
 						};
 						const command: [string, ...string[]] = [
@@ -3073,8 +3124,10 @@ export class LinuxProcessReuseBackend {
 								observation.incompleteReasons.length > 0 && structuralIncomplete.length === 0;
 							if (observation.incompleteReasons.length) {
 								this.setError(session, `trace:${observation.incompleteReasons.join(",")}`);
-								for (const reason of structuralIncomplete)
+								for (const reason of structuralIncomplete) {
 									markSessionUnadoptable(session, `nested_trace:${reason}`);
+									recordHostUnadoptable(`nested_trace:${reason}`);
+								}
 							}
 							const structuralObservation: ExecutionObservation = outputOnlyIncomplete
 								? {
@@ -3117,10 +3170,11 @@ export class LinuxProcessReuseBackend {
 							];
 							if (earlyBlockingTaints.length > 0) {
 								this.recordUnadoptableTaint(weakKey, earlyBlockingTaints);
-								if (session.invocation)
-									markSessionUnadoptable(session, `taint:${earlyBlockingTaints.join(",")}`);
+								const reason = `taint:${earlyBlockingTaints.join(",")}`;
+								if (session.invocation) markSessionUnadoptable(session, reason);
 								// Wake any Actor waiting on this child handoff immediately rather than after dependency capture.
 								this.handoffs.complete(weakKey, work);
+								recordHostUnadoptable(reason);
 							}
 							if (
 								outlet &&
@@ -3204,14 +3258,24 @@ export class LinuxProcessReuseBackend {
 							);
 							if (evidence.incompleteReasons.length) {
 								this.setError(session, `evidence:${evidence.incompleteReasons.join(",")}`);
-								if (outlet) {
-									for (const reason of evidence.incompleteReasons) {
-										if (
-											reason.startsWith("mutable:") ||
-											reason.startsWith("denied:") ||
-											reason.startsWith("external_write:")
-										)
-											markSessionUnadoptable(session, `top_evidence:${reason}`);
+								for (const reason of evidence.incompleteReasons) {
+									if (
+										reason.startsWith("mutable:") ||
+										reason.startsWith("denied:") ||
+										reason.startsWith("external_write:")
+									) {
+										if (outlet) markSessionUnadoptable(session, `top_evidence:${reason}`);
+										else if (reason.startsWith("denied:") || reason.startsWith("external_write:")) {
+											recordHostUnadoptable(`top_evidence:${reason}`);
+										} else if (reason.startsWith("mutable:")) {
+											const hostTarget = reason.slice("mutable:".length);
+											try {
+												if (lstatSync(hostTarget, { bigint: true }).isFile())
+													recordHostUnadoptable(`top_evidence:${reason}`);
+											} catch {
+												/* Private session-created temp file (e.g. /tmp/cc*.o) is owned by parent. */
+											}
+										}
 									}
 								}
 							}

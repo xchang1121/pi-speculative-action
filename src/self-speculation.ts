@@ -186,6 +186,14 @@ export class ActorForkPlanSource {
 		pending.stopped = true;
 		if (pending.phase !== "probing") this.publish(turnID, []);
 	}
+	beginContinuousProbe(turnID: string): AbortSignal | undefined {
+		const pending = this.pending.get(turnID);
+		if (!pending || pending.phase !== "ready" || pending.stopped) return undefined;
+		pending.phase = "probing";
+		pending.probeController = new AbortController();
+		pending.attempts++;
+		return AbortSignal.any([pending.controller.signal, pending.probeController.signal]);
+	}
 	claimPendingProbe(turnID: string): ActorProbeSnapshot | undefined {
 		const pending = this.pending.get(turnID);
 		return pending ? this.claimProbe(pending) : undefined;
@@ -324,6 +332,7 @@ interface TurnState {
 	dirty: boolean;
 	flushTask?: Promise<void>;
 	forkTask?: Promise<void>;
+	continuousFork?: boolean;
 	providerPayload?: unknown;
 	forkContextCached?: boolean;
 	forkContextPrewarmFallback?: boolean;
@@ -335,7 +344,7 @@ interface TurnState {
 }
 /** Unknown until declared; a declaration serves only the kinds it lists as true. */
 type ControlPlaneCapabilities = Partial<
-	Record<"fork" | "candidates" | "provider" | "cachedContext" | "prewarmedContext" | "forkStream", boolean>
+	Record<"fork" | "candidates" | "provider" | "cachedContext" | "prewarmedContext" | "forkStream" | "forkContinuous", boolean>
 >;
 class ControlPlaneHttpError extends Error {
 	readonly status: number;
@@ -469,6 +478,7 @@ export class SelfSpeculationCoordinator {
 		state.providerPayload = cloneSerializable(payload);
 		this.actorForkPlanSource.bindActorRequest(state.turnID);
 		this.scheduleFlush(state);
+		this.startContinuousProbe(state);
 		// Only the runtime exposing the control plane accepts these fields; hosted APIs reject unknown ones.
 		return this.capabilities.get(controlPlaneKey(settings))?.provider !== false &&
 			originOf(state.model.baseUrl) === originOf(settings.endpoint)
@@ -555,8 +565,81 @@ export class SelfSpeculationCoordinator {
 		if (!state || !state.settings.forkEnabled || state.settings.forkTransport === "provider") return;
 		if (event.type === "toolcall_start") return this.actorForkPlanSource.stopProbing(state.turnID);
 		if (event.type === "done" || event.type === "error") return this.finishActorOutput();
+		if (state.continuousFork) return;
+		if (this.startContinuousProbe(state)) return;
 		const snapshot = this.actorForkPlanSource.observeActorDelta(state.turnID, event);
 		if (snapshot) this.scheduleActorProbe(state, snapshot);
+	}
+	private startContinuousProbe(state: TurnState): boolean {
+		if (this.active !== state || state.forkTask || state.continuousFork || !state.requestID) return false;
+		const settings = state.settings;
+		if (!settings.forkEnabled || !settings.forkActionEnabled || settings.forkTransport === "provider") return false;
+		const served = this.capabilities.get(controlPlaneKey(settings));
+		const sameOrigin = originOf(state.model.baseUrl) === originOf(settings.endpoint);
+		if (!sameOrigin || served?.forkContinuous !== true || served?.forkStream !== true || served?.prewarmedContext !== true)
+			return false;
+		const signal = this.actorForkPlanSource.beginContinuousProbe(state.turnID);
+		if (!signal) return false;
+		state.continuousFork = true;
+		this.counters.forkRequests++;
+		let currentTask: Promise<void> | undefined;
+		const onStreamCall = (call: ActorForkActionCall, attempt?: number) => {
+			if (this.active !== state || state.forkTask !== currentTask || !settings.forkActionEnabled) return;
+			this.actorForkPlanSource.emit(state.turnID, [
+				{
+					id: sidecarActionBatchID(stableStringify([call])),
+					...(attempt !== undefined ? { probeAttempt: attempt } : {}),
+					streaming: true,
+					calls: [call],
+				},
+			]);
+		};
+		const onAttemptReceipt = (receipt: unknown, attempt: number) => {
+			if (this.active !== state || state.forkTask !== currentTask) return;
+			if (attempt > 1) {
+				this.counters.forkRequests++;
+				this.counters.forkRetries++;
+			}
+			state.forkContextCached = true;
+			this.recordReceipt(receipt, state, true, attempt);
+			this.reconcileForkMatches(state);
+		};
+		const task = this.post(
+			settings.forkPath,
+			{
+				request_id: state.requestID,
+				model: modelPayload(state.model),
+				context: {},
+				snapshot: { attempt: 1 },
+				options: {
+					...forkPayload(settings),
+					stream: true,
+					continuous: true,
+					prewarm_wait_ms: settings.timeoutMs,
+				},
+			},
+			settings,
+			signal,
+			undefined,
+			onStreamCall,
+			onAttemptReceipt,
+		)
+			.then(() => {
+				if (this.active !== state || state.forkTask !== task) return;
+				this.actorForkPlanSource.publish(state.turnID, []);
+				this.reconcileForkMatches(state);
+			})
+			.catch(() => {
+				if (this.active === state && state.forkTask === task)
+					this.actorForkPlanSource.publish(state.turnID, []);
+			})
+			.finally(() => {
+				if (state.forkTask === task) state.forkTask = undefined;
+			});
+		currentTask = task;
+		state.forkTask = task;
+		this.background.track(task);
+		return true;
 	}
 	/** Pi ends an Actor message with message_end, never a done update: a text-only answer leaves nothing to fork. */
 	finishActorOutput(): void {
@@ -898,6 +981,7 @@ export class SelfSpeculationCoordinator {
 						cachedContext: body?.cached_context === true,
 						prewarmedContext: body?.prewarmed_context === true,
 						forkStream: declared.fork_stream === true,
+						forkContinuous: declared.fork_continuous === true,
 					});
 				}
 			})
@@ -910,10 +994,15 @@ export class SelfSpeculationCoordinator {
 		settings: SelfSpeculationSettings = this.settings(),
 		externalSignal?: AbortSignal,
 		ignoreFailure?: (error: unknown) => boolean,
-		onStreamCall?: (call: ActorForkActionCall) => void,
+		onStreamCall?: (call: ActorForkActionCall, attempt?: number) => void,
+		onAttemptReceipt?: (receipt: unknown, attempt: number) => void,
 	): Promise<unknown> {
 		const controller = new AbortController();
-		const timeout = setTimeout(() => controller.abort(), settings.timeoutMs);
+		let timeout = setTimeout(() => controller.abort(), settings.timeoutMs);
+		const resetTimeout = () => {
+			clearTimeout(timeout);
+			timeout = setTimeout(() => controller.abort(), settings.timeoutMs);
+		};
 		const signal = externalSignal ? AbortSignal.any([controller.signal, externalSignal]) : controller.signal;
 		try {
 			const apiKey = settings.apiKeyEnv ? process.env[settings.apiKeyEnv] : undefined;
@@ -934,7 +1023,7 @@ export class SelfSpeculationCoordinator {
 			if (response.status === 204) return undefined;
 			const contentType = response.headers?.get("content-type") ?? "";
 			if (onStreamCall && response.body && contentType.includes("application/x-ndjson")) {
-				return await readForkNdjsonStream(response.body, onStreamCall);
+				return await readForkNdjsonStream(response.body, onStreamCall, onAttemptReceipt, resetTimeout);
 			}
 			return await response.json().catch(() => undefined);
 		} catch (error) {
@@ -1125,7 +1214,9 @@ const uniqueStrings = (value: unknown): string[] => [
 ];
 async function readForkNdjsonStream(
 	body: ReadableStream<Uint8Array>,
-	onCall: (call: ActorForkActionCall) => void,
+	onCall: (call: ActorForkActionCall, attempt?: number) => void,
+	onAttemptReceipt?: (receipt: unknown, attempt: number) => void,
+	onActivity?: () => void,
 ): Promise<unknown> {
 	const reader = body.getReader();
 	const decoder = new TextDecoder();
@@ -1134,6 +1225,7 @@ async function readForkNdjsonStream(
 	const handleLine = (line: string) => {
 		const trimmed = line.trim();
 		if (!trimmed) return;
+		onActivity?.();
 		let parsed: unknown;
 		try {
 			parsed = JSON.parse(trimmed);
@@ -1144,8 +1236,12 @@ async function readForkNdjsonStream(
 		if (!event) return;
 		if (event.event === "tool_call") {
 			const fallbackIndex = isSafeCount(event.index) ? event.index : 0;
+			const attempt = isSafeCount(event.attempt, 1) ? event.attempt : undefined;
 			const call = parsedSidecarActionCall(event.call, fallbackIndex);
-			if (call) onCall({ id: `${call.index}:fork`, ...call });
+			if (call) onCall({ id: `${call.index}:fork`, ...call }, attempt);
+		} else if (event.event === "attempt_done") {
+			const attempt = isSafeCount(event.attempt, 1) ? event.attempt : 1;
+			onAttemptReceipt?.(event.receipt, attempt);
 		} else if (event.event === "done") {
 			receipt = event.receipt;
 		} else if (event.event === "error") {

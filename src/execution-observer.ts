@@ -707,6 +707,7 @@ export interface TraceTail extends AsyncDisposable {
 	readonly blockingTaints?: ReadonlySet<ProvenanceTaint>;
 	readonly metadataChangedPaths?: ReadonlySet<string>;
 	readonly readPaths?: ReadonlySet<string>;
+	readonly listedPaths?: ReadonlySet<string>;
 	readonly writtenPaths?: ReadonlySet<string>;
 	readonly records: readonly TraceFile[];
 	readonly index?: TraceTailIndex;
@@ -777,6 +778,7 @@ export function traceTail(
 	const blockingTaints = new Set<ProvenanceTaint>();
 	const writtenPaths = new Set<string>();
 	const readPaths = new Set<string>();
+	const listedPaths = new Set<string>();
 	const liveStats = new Map<string, StatObservation>();
 	const metadataChangedPaths = new Set<string>();
 	let targetStarted = Boolean(options.execution || options.launchPath);
@@ -877,6 +879,8 @@ export function traceTail(
 				writtenPaths.add(dir);
 				readPaths.delete(target);
 				readPaths.delete(dir);
+				listedPaths.delete(target);
+				listedPaths.delete(dir);
 				metadataChangedPaths.delete(target);
 				metadataChangedPaths.delete(dir);
 			}
@@ -884,10 +888,13 @@ export function traceTail(
 			ok &&
 			targetStarted &&
 			!record.broker &&
-			(isOpen(record.name) || isExec(record.name))
+			(isOpen(record.name) || isExec(record.name) || record.name === "getdents" || record.name === "getdents64")
 		) {
+			const isListing = record.name === "getdents" || record.name === "getdents64";
 			for (const target of record.paths ?? []) {
-				if (!writtenPaths.has(target)) readPaths.add(target);
+				if (writtenPaths.has(target)) continue;
+				if (isListing) listedPaths.add(target);
+				else readPaths.add(target);
 			}
 		}
 		unsafe ||=
@@ -989,6 +996,7 @@ export function traceTail(
 		blockingTaints,
 		metadataChangedPaths,
 		readPaths,
+		listedPaths,
 		writtenPaths,
 		get unsafe() {
 			return (
