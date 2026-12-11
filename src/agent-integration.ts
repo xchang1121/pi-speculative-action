@@ -1846,6 +1846,14 @@ function assembleAgentExecutionHost(
 			}
 			finalizedOutputs.set(turn, finalizedActions);
 			const turnSeq = turnSequences.get(turn);
+			if (turnSeq !== undefined) {
+				for (const [startSeq, contCtrl] of continuationControllers) {
+					if (startSeq < turnSeq) {
+						contCtrl.abort();
+						continuationControllers.delete(startSeq);
+					}
+				}
+			}
 			for (const [id, p] of [...predictions]) {
 				if (
 					turnSeq !== undefined &&

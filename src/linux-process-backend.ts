@@ -3718,23 +3718,19 @@ export class LinuxProcessReuseBackend {
 		accept: (producer: ProcessProducerProof) => boolean,
 		options: Parameters<LinuxProcessReuseBackend["plan"]>[4],
 	) {
-		const exact = await this.plan(
-			processWeakKey(prototype),
-			prototype.executablePath,
-			projection,
-			accept,
-			options,
-		);
-		if (exact) return exact;
+		const exactKey = processWeakKey(prototype);
 		const bytesOnly = byteStreamPrototype(prototype);
-		if (bytesOnly) {
-			const matched = await this.plan(processWeakKey(bytesOnly), prototype.executablePath, projection, accept, options);
+		const bytesKey = bytesOnly ? processWeakKey(bytesOnly) : undefined;
+		const silent = silentStderrPrototype(prototype);
+		const silentKey = silent ? processWeakKey(silent) : undefined;
+		const keys = [exactKey, ...(bytesKey ? [bytesKey] : []), ...(silentKey ? [silentKey] : [])];
+		if (!options?.live && !(await this.store.hasAnyWeakKey(keys, prototype.executablePath, options?.signal ?? options?.session?.signal)))
+			return undefined;
+		for (const weakKey of keys) {
+			const matched = await this.plan(weakKey, prototype.executablePath, projection, accept, options);
 			if (matched) return matched;
 		}
-		const silent = silentStderrPrototype(prototype);
-		return silent
-			? this.plan(processWeakKey(silent), prototype.executablePath, projection, accept, options)
-			: undefined;
+		return undefined;
 	}
 	private async plan(
 		weakKey: Sha256Digest,

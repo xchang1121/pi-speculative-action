@@ -687,7 +687,8 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			entry.phase === "running" &&
 			entry.route.reuse === "exclusive_branch" &&
 			!entry.unadoptable &&
-			Boolean(entry.actorWaitWatch);
+			Boolean(entry.actorWaitWatch) &&
+			(entry.pins > 0 || this.actorExecuting.size === 0);
 		if (shouldWatch) {
 			if (!entry.liveWatch) entry.liveWatch = entry.actorWaitWatch!(entry.work.controller.signal) ?? undefined;
 		} else if (entry.liveWatch) {
@@ -695,6 +696,9 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			entry.liveWatch = undefined;
 			stop();
 		}
+	}
+	private syncAllLiveWatches() {
+		for (const entry of this.running) this.syncLiveWatch(entry);
 	}
 	private attach(handle: Handle<Output>, entry: Entry<Output>) {
 		handle.entry = entry;
@@ -921,6 +925,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 				!entry.resultViews?.has(key.key);
 			if (rebuild && (exhausted?.has(entry) || exhausted?.has(entry.route.fingerprint))) continue;
 			entry.pins++;
+			if (actor) this.syncLiveWatch(entry);
 			let lease: ReturnType<typeof entry.work.acquire>;
 			let resultView: Extract<ResultView<Output>, { ok: true }> | undefined;
 			try {
@@ -1087,7 +1092,10 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 				entry.pins--;
 				if (entry.phase === "adopted" && !this.pool.has(entry) && !entry.pins)
 					void this.disposeBranch(entry);
-				else this.releaseUnreferenced(entry);
+				else {
+					this.syncLiveWatch(entry);
+					this.releaseUnreferenced(entry);
+				}
 				this.trim();
 			}
 		}
@@ -1376,7 +1384,9 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					true,
 				);
 			}
+			const wasExecuting = this.actorExecuting.size > 0;
 			if (key) this.actorExecuting.set(key.key, (this.actorExecuting.get(key.key) ?? 0) + 1);
+			if (!wasExecuting && this.actorExecuting.size > 0) this.syncAllLiveWatches();
 			const id = this.nextID();
 			const started = performance.now();
 			const ready = Promise.withResolvers<void>();
@@ -1462,6 +1472,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					const remaining = (this.actorExecuting.get(key.key) ?? 1) - 1;
 					if (remaining > 0) this.actorExecuting.set(key.key, remaining);
 					else this.actorExecuting.delete(key.key);
+					if (this.actorExecuting.size === 0) this.syncAllLiveWatches();
 				}
 			}
 		}));

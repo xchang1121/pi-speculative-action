@@ -1212,12 +1212,19 @@ export class ProvenanceCertificateStore {
 			if (certificate.weakKey === weakKey && !excludedCertificates?.has(certificate.id)) yield certificate;
 	}
 	hasWeakKey(weakKey: Sha256Digest, executablePath: string, signal?: AbortSignal): Promise<boolean> {
+		return this.hasAnyWeakKey([weakKey], executablePath, signal);
+	}
+	hasAnyWeakKey(weakKeys: readonly Sha256Digest[], executablePath: string, signal?: AbortSignal): Promise<boolean> {
+		if (!weakKeys.length) return Promise.resolve(false);
 		const cached = signal?.aborted ? undefined : this.peekCertificateIndexSync();
-		if (cached) return Promise.resolve(cached.keys.has(`${executablePath}\0${weakKey}`));
+		if (cached) return Promise.resolve(weakKeys.some((k) => cached.keys.has(`${executablePath}\0${k}`)));
 		return this.queryCertificateIndex(
 			signal,
-			(db) => Boolean(db.prepare("SELECT 1 FROM certificates WHERE weakKey = ? AND executable = ? LIMIT 1").all(weakKey, executablePath).length),
-			(index) => index.keys.has(`${executablePath}\0${weakKey}`),
+			(db) => {
+				const stmt = db.prepare("SELECT 1 FROM certificates WHERE weakKey = ? AND executable = ? LIMIT 1");
+				return weakKeys.some((k) => stmt.all(k, executablePath).length > 0);
+			},
+			(index) => weakKeys.some((k) => index.keys.has(`${executablePath}\0${k}`)),
 		);
 	}
 	/** Synchronous fast check when the read-only index matches the live database revision. */
