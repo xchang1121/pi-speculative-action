@@ -960,6 +960,11 @@ test("captured grep prefilter skips disk writes for non-matching files while pre
 		expect(writeSpy).toHaveBeenCalledTimes(1);
 
 		writeSpy.mockClear();
+		const escaped = await run({ pattern: "get_foo_display\\(\\)|absent\\(call\\)", path: f.root, ignoreCase: false, literal: false });
+		expect(escaped.text).toContain("hit.txt:1: def get_foo_display(): pass");
+		expect(writeSpy).toHaveBeenCalledTimes(1);
+
+		writeSpy.mockClear();
 		const unicode = await run({ pattern: "kelvin", path: f.root, ignoreCase: true, literal: true });
 		expect(unicode.text).toContain("unicode.txt:1:");
 		expect(writeSpy).toHaveBeenCalledTimes(1);

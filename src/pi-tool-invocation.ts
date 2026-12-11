@@ -79,8 +79,10 @@ const NON_ASCII_BYTE = 0x80;
 const UTF8_LONG_S = Buffer.from([0xc5, 0xbf]);
 const UTF8_KELVIN = Buffer.from([0xe2, 0x84, 0xaa]);
 const GREP_PLAIN_ALTERNATION = /^[^\\.+*?()[\]{}^$|]+(?:\|[^\\.+*?()[\]{}^$|]+)*$/;
-const GREP_COMPLEX_REGEX = /[\\()[\]{}]/;
+const GREP_ESCAPED_LITERAL = /^[\\.+*?()[\]{}^$|]$/;
+const GREP_SINGLE_CHAR_ESCAPE = /^[sSwWdDbBAznrtfv]$/;
 const GREP_SIMPLE_METACHAR = /[.+*?^$]/;
+const GREP_OPTIONAL_QUANTIFIER = /[*?{]/;
 
 interface GrepPrefilter {
 	readonly branches: readonly (readonly Buffer[])[];
@@ -99,30 +101,92 @@ function compileGrepPrefilter(pattern: string, literal: boolean, ignoreCase: boo
 	} else if (GREP_PLAIN_ALTERNATION.test(pattern)) {
 		rawBranches = pattern.split("|").map((part) => [part]);
 		guaranteedValidRegex = true;
-	} else if (!GREP_COMPLEX_REGEX.test(pattern)) {
-		rawBranches = [];
-		for (const part of pattern.split("|")) {
-			const required: string[] = [];
-			let run = "";
-			for (let i = 0; i < part.length; i++) {
-				const ch = part[i]!;
-				const next = part[i + 1];
-				if (GREP_SIMPLE_METACHAR.test(ch) || next === "*" || next === "?") {
-					if (run) {
-						required.push(run);
-						run = "";
-					}
-				} else {
-					run += ch;
-				}
-			}
-			if (run) required.push(run);
-			if (!required.length) return undefined;
-			rawBranches.push(required);
-		}
-		guaranteedValidRegex = false;
 	} else {
-		return undefined;
+		if (pattern.includes("(?")) return undefined;
+		rawBranches = [];
+		let required: string[] = [];
+		let run = "";
+		let depth = 0;
+		let inClass = false;
+		let classPos = 0;
+		const flushRun = () => {
+			if (run) {
+				required.push(run);
+				run = "";
+			}
+		};
+		for (let i = 0; i < pattern.length; i++) {
+			const ch = pattern[i]!;
+			if (inClass) {
+				if (ch === "\\") {
+					if (++i >= pattern.length) return undefined;
+					classPos++;
+					continue;
+				}
+				if (ch === "[") return undefined;
+				if (ch === "]" && classPos > 0) {
+					inClass = false;
+				} else if (!(classPos === 0 && ch === "^")) {
+					classPos++;
+				}
+				continue;
+			}
+			if (ch === "\\") {
+				const next = pattern[++i];
+				if (next === undefined) return undefined;
+				if (depth > 0) continue;
+				if (GREP_ESCAPED_LITERAL.test(next)) {
+					if (GREP_OPTIONAL_QUANTIFIER.test(pattern[i + 1] ?? "")) flushRun();
+					else run += next;
+				} else if (GREP_SINGLE_CHAR_ESCAPE.test(next)) {
+					flushRun();
+				} else {
+					return undefined;
+				}
+				continue;
+			}
+			if (ch === "[") {
+				flushRun();
+				inClass = true;
+				classPos = 0;
+				continue;
+			}
+			if (ch === "(") {
+				flushRun();
+				depth++;
+				continue;
+			}
+			if (ch === ")") {
+				flushRun();
+				if (--depth < 0) return undefined;
+				continue;
+			}
+			if (depth > 0) continue;
+			if (ch === "|") {
+				flushRun();
+				if (!required.length) return undefined;
+				rawBranches.push(required);
+				required = [];
+				continue;
+			}
+			if (ch === "{") {
+				flushRun();
+				const close = pattern.indexOf("}", i + 1);
+				if (close < 0) return undefined;
+				i = close;
+				continue;
+			}
+			if (GREP_SIMPLE_METACHAR.test(ch) || GREP_OPTIONAL_QUANTIFIER.test(pattern[i + 1] ?? "")) {
+				flushRun();
+			} else {
+				run += ch;
+			}
+		}
+		if (depth !== 0 || inClass) return undefined;
+		flushRun();
+		if (!required.length) return undefined;
+		rawBranches.push(required);
+		guaranteedValidRegex = false;
 	}
 	if (ignoreCase) {
 		for (const branch of rawBranches) {

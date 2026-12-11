@@ -79,25 +79,55 @@ export class ActorForkPlanSource {
 				const pendingIssues: Promise<unknown>[] = [];
 				const issueBatches = (batches: readonly ActorForkActionBatch[]) => {
 					for (const batch of batches) {
+						let batchChain: Promise<void> = Promise.resolve();
+						let previousWrite: string | undefined;
+						const batchPromises: Promise<GeneratedCall | undefined>[] = [];
 						for (const call of batch.calls) {
 							const sig = stableStringify([call.tool, call.input]);
 							if (issuedBySig.has(sig)) continue;
-							const promise = turn.issue(
-								{ ...call, source: "self-speculation", group: "self-speculation:" + turnID + ":" + batch.id, feedback },
-								{ signal },
-							);
+							const promise = (batchChain = batchChain.then(() => undefined)).then(async () => {
+								if (signal.aborted) return undefined;
+								const item = await turn.issue(
+									{ ...call, source: "self-speculation", group: "self-speculation:" + turnID + ":" + batch.id, feedback },
+									{ after: previousWrite, previousWrite, signal },
+								);
+								if (item) {
+									count++;
+									if (item.effect !== "observation") previousWrite = item.run.runID;
+								} else if (issuedBySig.get(sig) === promise) {
+									issuedBySig.delete(sig);
+								}
+								return item;
+							});
+							batchChain = promise.then(() => undefined, () => undefined);
 							issuedBySig.set(sig, promise);
+							batchPromises.push(promise);
 							pendingIssues.push(
-								promise.then(
-									(item) => {
-										if (item) count++;
-										else if (issuedBySig.get(sig) === promise) issuedBySig.delete(sig);
-									},
-									() => {
-										if (issuedBySig.get(sig) === promise) issuedBySig.delete(sig);
-									},
-								),
+								promise.catch(() => {
+									if (issuedBySig.get(sig) === promise) issuedBySig.delete(sig);
+								}),
 							);
+						}
+						if (batchPromises.length === batch.calls.length && batchPromises.length > 0) {
+							void Promise.all(batchPromises).then(async (issuedItems) => {
+								if (issuedItems.some((item) => !item || item.refuted?.aborted)) return;
+								const contSignal = turn.continuationSignal ?? turn.signal;
+								if (contSignal.aborted) return;
+								const completed = await Promise.all(
+									issuedItems.map(async (item) => {
+										const done = await item!.run.completion;
+										if (done.status !== "completed" || item!.refuted?.aborted || contSignal.aborted) return undefined;
+										return {
+											...item!,
+											output: done.output,
+											...(done.effectFree !== undefined ? { effectFree: done.effectFree } : {}),
+										};
+									}),
+								);
+								if (!contSignal.aborted && completed.every((item) => Boolean(item))) {
+									turn.peers("self-speculation", completed.filter((item): item is NonNullable<typeof item> => Boolean(item)));
+								}
+							}, () => undefined);
 						}
 					}
 				};

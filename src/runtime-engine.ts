@@ -775,13 +775,15 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		this.unadoptableKeys.set(key, { id, reason });
 		while (this.unadoptableKeys.size > max) this.unadoptableKeys.delete(this.unadoptableKeys.keys().next().value!);
 	}
-	private recheckWrites(key: ActionKey, branch?: WorldBranch<Output>) {
+	private recheckWrites(key: ActionKey, branch?: WorldBranch<Output>, writtenPaths?: readonly string[]) {
 		if ((this.hooks.effect?.(key) ?? key.semantics?.effect) === "observation" || branch?.effectFree) return;
 		this.adoptedHandles.clear();
 		this.unadoptableKeys.clear();
-		const paths = (branch?.resources ?? key.resources).flatMap((value) =>
-			key.resourceRoot || path.isAbsolute(value) ? [path.resolve(key.resourceRoot ?? "", value)] : [],
-		);
+		const paths =
+			writtenPaths ??
+			(branch?.resources ?? key.resources).flatMap((value) =>
+				key.resourceRoot || path.isAbsolute(value) ? [path.resolve(key.resourceRoot ?? "", value)] : [],
+			);
 		if (!paths.length) return;
 		this.hooks.writes?.(paths);
 		for (const entry of this.pool.cached()) {
@@ -1318,7 +1320,10 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		);
 		return { runID: id, completion: handle.completion };
 	}
-	execute(call: ExecutionCall, options: { signal?: AbortSignal } = {}): Promise<ExecuteResult<Output>> {
+	execute(
+		call: ExecutionCall,
+		options: { signal?: AbortSignal; writtenPaths?: () => readonly string[] | undefined } = {},
+	): Promise<ExecuteResult<Output>> {
 		return this.lifetime.admit(() =>
 			withPriorityIO(async () => {
 				const signal = options.signal
@@ -1406,7 +1411,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 						() => [...dependencies, ...(capture?.computationDependencies ?? [])],
 						{ id, source: "actor_result" },
 					);
-					if (key) this.recheckWrites(key);
+					if (key) this.recheckWrites(key, undefined, options.writtenPaths?.());
 					if (nativeEffect === "workspace_mutation") {
 						this.evictRunning(
 							(other) => other.route.reuse === "exclusive_branch" && !other.authoritative,

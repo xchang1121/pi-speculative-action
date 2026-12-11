@@ -321,6 +321,7 @@ export function createDrafterPlanSource(
 		llmSignal?: AbortSignal,
 		refutedSignals?: readonly AbortSignal[],
 		branchCount = 1,
+		expandableBranches = branchCount,
 	) => {
 		const basePeerSignal = turn.continuationSignal ?? turn.signal;
 		const peerSignal = refutedSignals?.length ? AbortSignal.any([basePeerSignal, ...refutedSignals]) : basePeerSignal;
@@ -355,7 +356,17 @@ export function createDrafterPlanSource(
 							: batch.options.temperature;
 				const options = temp === undefined ? batch.options : { ...batch.options, temperature: temp };
 				const branchGroup = branches > 1 ? `${group}:${index}` : group;
-				return draft(turn, { ...batch, context, options }, peerSignal, branchGroup, 1, after, false, llmSignal, branches);
+				return draft(
+					turn,
+					{ ...batch, context, options },
+					peerSignal,
+					branchGroup,
+					1,
+					after,
+					false,
+					llmSignal,
+					Math.max(branches, expandableBranches),
+				);
 			}),
 		);
 	};
@@ -381,7 +392,7 @@ export function createDrafterPlanSource(
 			);
 		},
 		async peers(turn, source, peers) {
-			if (source !== "actor_preview" || !enabled(turn) || !peers.length) return;
+			if ((source !== "actor_preview" && source !== "self-speculation") || !enabled(turn) || !peers.length) return;
 			const refutedSignals = peers.map((p) => p.refuted).filter((s): s is AbortSignal => !!s);
 			if (refutedSignals.some((s) => s.aborted)) return;
 			const writers = peers.filter((p) => p.effect !== "observation" && !p.effectFree);
@@ -389,7 +400,8 @@ export function createDrafterPlanSource(
 				type: "toolCall" as const, id: "peer:" + index, name: key.tool, arguments: { ...key.input },
 			}));
 			const obs = peers.map((p, i) => privateObservation(calls[i]!, p.output, p.key));
-			const count = clampCandidateLimit(turn.settings.candidateLimit ?? DEFAULTS.candidateLimit);
+			const maxBranches = clampCandidateLimit(turn.settings.candidateLimit ?? DEFAULTS.candidateLimit);
+			const count = source === "actor_preview" ? maxBranches : 1;
 			await continueFrom(
 				turn,
 				calls,
@@ -401,6 +413,7 @@ export function createDrafterPlanSource(
 				undefined,
 				refutedSignals,
 				count,
+				maxBranches,
 			);
 		},
 	};

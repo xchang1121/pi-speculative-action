@@ -1668,14 +1668,23 @@ function assembleAgentExecutionHost(
 						if (local.hasRunningExclusive()) local.evictExclusiveBefore(performance.now());
 					});
 				}
+				let preActorDelta: ReturnType<NonNullable<typeof preActorCursor>["manager"]["changesSince"]> | undefined;
+				const observePreActorDelta = () =>
+					preActorCursor ? (preActorDelta ??= preActorCursor.manager.changesSince(preActorCursor)) : undefined;
+				const writtenPaths = isUnboundedActor
+					? () => {
+							const delta = observePreActorDelta();
+							return delta && !delta.uncertain ? delta.paths : undefined;
+						}
+					: undefined;
 				let result: Awaited<ReturnType<typeof session.execute>>;
 				try {
-					result = await measured(call, () => session.execute(call, { signal }));
+					result = await measured(call, () => session.execute(call, { signal, writtenPaths }));
 				} finally {
 					stopLiveMutationWatch?.();
 					let mutated = actorEffect === "workspace_mutation" || liveMutated;
 					if (preActorCursor) {
-						const delta = preActorCursor.manager.changesSince(preActorCursor);
+						const delta = observePreActorDelta()!;
 						void Promise.resolve(preActorCursor.release()).catch(() => {});
 						if (
 							delta.uncertain ||

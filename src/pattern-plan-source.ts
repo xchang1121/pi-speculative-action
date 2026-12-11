@@ -112,7 +112,7 @@ export function createPatternPlanSource({
 		async peers(turn, peerSource, calls: readonly CompletedCall[]) {
 			const policy = sourceSettings(turn.settings);
 			if (
-				peerSource !== "actor_preview" ||
+				(peerSource !== "actor_preview" && peerSource !== "self-speculation") ||
 				!policy.enabled ||
 				!turn.settings.enabled ||
 				!calls.length ||
