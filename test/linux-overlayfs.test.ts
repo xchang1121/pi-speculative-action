@@ -161,4 +161,27 @@ it("keeps live overlay metadata projection exact across staged overlays, shield 
 			},
 		});
 	}
+	// Verify dual-inode metadata projection across a large shielded directory where fuse-overlayfs may expose source.ino after readdir.
+	const bigDir = path.join(wsDir, "many");
+	await mkdir(bigDir, { recursive: true });
+	const names = Array.from({ length: 220 }, (_, i) => `file_${String(i).padStart(3, "0")}.txt`);
+	await Promise.all(names.map((n) => writeFile(path.join(bigDir, n), `${n}\n`)));
+	for (const n of names) utimesSync(path.join(bigDir, n), past, past);
+	utimesSync(bigDir, past, past);
+	// Build shield, then advance host atime across all 220 files.
+	await svc.capture({ cwd: wsDir, driver: "overlayfs", liveLower: true, execute: async () => ({ output: { result: {}, isError: false } as never, changes: [] }) });
+	for (const n of names) readFileSync(path.join(bigDir, n));
+	await svc.capture({
+		cwd: wsDir, driver: "overlayfs", liveLower: true,
+		execute: async (ws) => {
+			await readdir(path.join(ws.sandboxRoot, "many"));
+			for (const n of names) {
+				readFileSync(path.join(ws.sandboxRoot, "many", n));
+				const hostD = filesystemObservationDigest(lstatSync(path.join(bigDir, n), { bigint: true }));
+				const ovlD = filesystemObservationDigest(ws.projectMetadata!(lstatSync(path.join(ws.sandboxRoot, "many", n), { bigint: true })));
+				expect(ovlD).toBe(hostD);
+			}
+			return { output: { result: {}, isError: false } as never, changes: [] };
+		},
+	});
 });
