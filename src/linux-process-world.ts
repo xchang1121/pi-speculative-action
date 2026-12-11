@@ -5,7 +5,7 @@ import path from "node:path";
 import type { ActionKey } from "./action-semantics.ts";
 import type { SpeculativeAgentExecutionWorld } from "./agent-execution-world.ts";
 import { projectProcessEnvironment, speculativeConfig } from "./config-schema.ts";
-import type { ExecutionOperationBinding, ExecutionScope, ToolInvocation } from "./execution-world.ts";
+import type { ExecutionOperationBinding, ExecutionScope, ToolInvocation, ToolSettlement } from "./execution-world.ts";
 import {
 	currentExecutionScope,
 	isPoisonedEffectCommit,
@@ -391,7 +391,6 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 										signal: context.signal,
 										executionMetrics: () => ({ reuse: session?.metrics() }),
 										validate: () => session!.validate(),
-										afterCapture: (workspace) => session!.seal([], Boolean(workspace.processCoverage)),
 										execute: async (workspace) => {
 											session = await backend.open({
 												sourceRoot,
@@ -410,6 +409,7 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 											try {
 												if (operation) {
 													const result = await session.executeBinding(operation);
+													const changes = await session.seal([], Boolean(workspace.processCoverage));
 													return {
 														output: {
 															result: {
@@ -418,24 +418,29 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 															},
 															isError: false,
 														},
-														changes: [],
+														changes,
 													};
 												}
-												const result = await coordinator.runWith(
-													{
-														execute: async (request) => {
-															launches++;
-															return ({ exitCode } = await session!.executor.execute(request));
+												let output: ToolSettlement;
+												try {
+													const result = await coordinator.runWith(
+														{
+															execute: async (request) => {
+																launches++;
+																return ({ exitCode } = await session!.executor.execute(request));
+															},
 														},
-													},
-													() => context.tool.execute(context.callID, context.args as never, context.signal),
-												);
-												if (!launches)
-													throw new Error("process-backed tool bypassed the process execution outlet");
-												return { output: { result, isError: false }, changes: [] };
-											} catch (error) {
-												if (launches !== 1 || typeof exitCode !== "number" || exitCode === 0) throw error;
-												return { output: { ...toolErrorSettlement(error), exitCode }, changes: [] };
+														() => context.tool.execute(context.callID, context.args as never, context.signal),
+													);
+													if (!launches)
+														throw new Error("process-backed tool bypassed the process execution outlet");
+													output = { result, isError: false };
+												} catch (error) {
+													if (launches !== 1 || typeof exitCode !== "number" || exitCode === 0) throw error;
+													output = { ...toolErrorSettlement(error), exitCode };
+												}
+												const changes = await session.seal([], Boolean(workspace.processCoverage));
+												return { output, changes };
 											} finally {
 												await session.close();
 											}

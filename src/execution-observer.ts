@@ -1119,6 +1119,7 @@ const unmodeled = new Set(
 const LINUX_O_CREAT = 0o100;
 const LINUX_O_CREAT_EXCL = 0o300;
 const LINUX_AT_REMOVEDIR = 0x200;
+const LINUX_F_GETPIPE_SZ = 1032;
 const EPHEMERAL_ESCAPE_CALLS = new Set([
 	"rename", "renameat", "renameat2", "link", "linkat", "symlink", "symlinkat", "mknod", "mknodat", "mount", "umount2", "move_mount",
 ]);
@@ -1586,12 +1587,14 @@ export async function observeExecution(
 		if (destination >= 0 && channel && ok && name === "ioctl" && cmd === 0x5421)
 			streamFlags.set(channel, record.statusFlags);
 		if (name === "fcntl" && !lockCommand && ![0, 1, 2, 1030].includes(cmd)) {
-			const known =
-				opened.has(objectKey(file) ?? "") ||
-				fd <= 2 ||
-				destination >= 0 ||
-				(channel && privateChannels.has(channel));
-			if (![3, 4].includes(cmd) || !known) unsupported(name);
+			const privatePipe = Boolean(channel && privateChannels.has(channel));
+			if (cmd === LINUX_F_GETPIPE_SZ && privatePipe) {
+				taints.add("descriptor_observation");
+				taints.add("confinement_observation");
+			} else {
+				const known = opened.has(objectKey(file) ?? "") || fd <= 2 || destination >= 0 || privatePipe;
+				if (![3, 4].includes(cmd) || !known) unsupported(name);
+			}
 			if (destination >= 0 && channel && ok) {
 				const flags = streamFlags.get(channel);
 				if (cmd === 3 && flags !== undefined && (flags & OUTPUT_STATUS_FLAG_MASK) !== (result & OUTPUT_STATUS_FLAG_MASK))

@@ -313,7 +313,7 @@ export interface WorkspaceTransactionOwnership {
 }
 /** Generic mutation journal installed by the concrete workspace implementation. */
 export interface WorkspaceTransactionDriver {
-	readonly begin: () => Promise<WorkspaceTransactionCapture>;
+	readonly begin: (options?: { readonly enclosing?: boolean }) => Promise<WorkspaceTransactionCapture>;
 	/** Release driver-owned journal handles before the enclosing workspace is removed. */
 	readonly dispose: () => Promise<void>;
 }
@@ -1375,10 +1375,10 @@ function createWorkspaceObservation(
 		baselineFile: (relative) => data.baseline.files.get(relative),
 		checkpointModified: () => data.baselineFrontier.keys(),
 		transactions: {
-			begin: async () => {
+			begin: async (options) => {
 				if (!disposal) {
 					const driver = await (transactionDriver ??= createWorkspaceTransactionDriver(workspace));
-					if (!disposal) return driver.begin();
+					if (!disposal) return driver.begin(options);
 				}
 				await disposal;
 				throw new Error("workspace transaction driver is disposed");
@@ -1532,11 +1532,6 @@ export interface SandboxWorkspaceBranchOptions extends WorkspaceSandboxOptions {
 	readonly execute: (workspace: SandboxWorkspaceContext) => Promise<ToolSettlement | SandboxExecutionDelta>;
 	/** Optional backend metrics collected during execute/capture and sealed into the branch. */
 	readonly executionMetrics?: () => WorldExecutionMetrics;
-	/** Seal evidence after generic capture; return a complete delta when refining its operation semantics. */
-	readonly afterCapture?: (
-		workspace: SandboxWorkspaceContext,
-		capture: SandboxExecutionDelta,
-	) => Promise<readonly SandboxWorkspaceChange[] | void>;
 	/** Optional exact freshness proof captured by the operation-specific execution substrate. */
 	readonly validate?: () => Promise<ResourceValidation>;
 }
@@ -2598,9 +2593,7 @@ export class WorkspaceSandboxService {
 									output: result,
 									changes: await captureWorkspaceChanges(workspace, before),
 								};
-					const changes = ownSandboxChanges(
-						(await options.afterCapture?.(workspace, captured)) ?? captured.changes,
-					);
+					const changes = ownSandboxChanges(captured.changes);
 					if (workspace.processCoverage) {
 						if (changes.some((change) => !change.validationOnly)) workspace.processCoverage.observeWrite();
 						const plan = workspace.processCoverage.plan();
@@ -5805,6 +5798,7 @@ async function createWorkspaceTransactionDriver(
 	// Each interval borrows the domain's original versions. Its writer later attributes overlapping changes.
 	interface Capture {
 		status: "exclusive" | "overlapping" | "contaminated";
+		readonly enclosing: boolean;
 		readonly before?: WorkspaceStructureSnapshot;
 		readonly versions?: WorkspaceContentSnapshot;
 		readonly racing: readonly string[];
@@ -5879,10 +5873,14 @@ async function createWorkspaceTransactionDriver(
 			poisonReason = `workspace_transaction_clock:${errorMessage(error)}`;
 		}
 	}
-	const begin = (): Promise<WorkspaceTransactionCapture> =>
+	const begin = (options?: { readonly enclosing?: boolean }): Promise<WorkspaceTransactionCapture> =>
 		lock.serialize(async () => {
+			const enclosing = options?.enclosing === true;
 			const overlapped = active.size > 0;
-			for (const other of active) if (other.status === "exclusive") other.status = "overlapping";
+			// Nested transactions inside an enclosing session still overlap each other,
+			// but never degrade or contaminate the session-enclosing capture that owns the whole sandbox.
+			for (const other of active)
+				if (other.status === "exclusive" && (enclosing || !other.enclosing)) other.status = "overlapping";
 			const start = poisonReason
 				? undefined
 				: await captureBefore(overlapped).catch((error) => {
@@ -5891,6 +5889,7 @@ async function createWorkspaceTransactionDriver(
 					});
 			const capture: Capture = {
 				status: overlapped ? "overlapping" : "exclusive",
+				enclosing,
 				before: start && { ...start.versions.snapshot },
 				versions: start?.versions,
 				racing: start?.racing ?? [],
@@ -5965,6 +5964,8 @@ async function createWorkspaceTransactionDriver(
 	): Promise<WorkspaceTransactionDelta> {
 		const settled = await lock.serialize(async () => {
 			if (!active.delete(capture)) return { reason: "transaction_already_settled" };
+			if (capture.enclosing && active.size > 0 && capture.status === "exclusive")
+				capture.status = "overlapping";
 			if (capture.status === "contaminated" || (capture.status === "overlapping" && !ownership))
 				return { reason: "overlapping_workspace_transaction" };
 			if (!capture.before) return { reason: poisonReason ?? "workspace_transaction_unavailable" };
@@ -6167,7 +6168,8 @@ async function createWorkspaceTransactionDriver(
 	}
 	const abort = (capture: Capture, unchanged?: true): Promise<void> =>
 		lock.serialize(async () => {
-			if (active.delete(capture) && !unchanged) for (const other of active) other.status = "contaminated";
+			if (active.delete(capture) && !unchanged)
+				for (const other of active) if (capture.enclosing || !other.enclosing) other.status = "contaminated";
 		});
 	const dispose = (): Promise<void> =>
 		lock.serialize(async () => {

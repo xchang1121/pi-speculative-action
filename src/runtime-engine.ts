@@ -825,6 +825,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 							entry.executionReadyAt ??= performance.now();
 						},
 						onUnadoptable: (reason) => {
+							if (entry.work.controller.signal.aborted) return;
 							entry.unadoptable ??= reason;
 							entry.unadoptableAbort?.abort();
 							this.syncLiveWatch(entry);
@@ -953,7 +954,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					rejectRunning(cause("control", "preparation_incomplete"));
 					continue;
 				}
-				if (exclusiveRunning) {
+				if (exclusiveRunning && effect !== "workspace_mutation") {
 					this.evictRunning(
 						(other) => other !== entry && other.route.reuse === "exclusive_branch" && !other.authoritative,
 						Infinity,

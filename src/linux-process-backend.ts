@@ -1819,7 +1819,7 @@ export class LinuxProcessReuseBackend {
 							},
 						));
 						session.sealing.privateSince ??= Date.now();
-						await (session.sealing.transaction ??= session.workspace.transactions.begin());
+						await (session.sealing.transaction ??= session.workspace.transactions.begin({ enclosing: true }));
 						return operation();
 					}),
 				);
@@ -1901,6 +1901,22 @@ export class LinuxProcessReuseBackend {
 				(validating ??= inspectAdmission().finally(() => {
 					validating = undefined;
 				}));
+			const clearExecutionState = () => {
+				// Release execution-time trace journals, workspace snapshots, and walk caches once execution ends;
+				// post-seal validation only reads topLevelEvidence, incompleteReasons, sourceMounts, and hostReads.
+				session.metadata.clear();
+				session.sealing.capture = undefined;
+				session.sealing.transaction = undefined;
+				session.hostWalk = undefined;
+				session.inputProofs = undefined;
+				session.inputs = undefined;
+				session.liveAdoptability.clear();
+				session.descendantUnadoptable.length = 0;
+				session.outputs.nested.clear();
+				for (const writer of [...session.writers]) {
+					if (writer.owner === session.token) session.writers.delete(writer);
+				}
+			};
 			const seal = (_changes: readonly SandboxWorkspaceChange[] = [], skipValidate = false) => {
 				if (phase.kind !== "sealing") {
 					const dispatch = phase.kind === "active" ? phase.dispatch : undefined;
@@ -1931,20 +1947,7 @@ export class LinuxProcessReuseBackend {
 										if (session.inputs && !input.signal?.aborted)
 											await this.publishFileInputs(session.inputs, session);
 									} finally {
-										// Release execution-time trace journals, workspace snapshots, and walk caches once sealing finishes;
-										// post-seal validation only reads topLevelEvidence, incompleteReasons, sourceMounts, and hostReads.
-										session.metadata.clear();
-										session.sealing.capture = undefined;
-										session.sealing.transaction = undefined;
-										session.hostWalk = undefined;
-										session.inputProofs = undefined;
-										session.inputs = undefined;
-										session.liveAdoptability.clear();
-										session.descendantUnadoptable.length = 0;
-										session.outputs.nested.clear();
-										for (const writer of [...session.writers]) {
-											if (writer.owner === session.token) session.writers.delete(writer);
-										}
+										clearExecutionState();
 									}
 								}
 							}),
@@ -2047,11 +2050,19 @@ export class LinuxProcessReuseBackend {
 				validate,
 				close: () =>
 					session.lifecycle.close(async () => {
+						const aborted = Boolean(input.signal?.aborted || controller.signal.aborted);
 						controller.abort(new Error("Linux process session closed"));
 						try {
 							const activeDispatch = phase.kind === "idle" ? undefined : phase.dispatch;
 							await activeDispatch?.catch(() => undefined);
-							await seal([], true).catch(() => undefined);
+							if (!aborted && phase.kind === "active") {
+								await seal([], true).catch(() => undefined);
+							} else if (phase.kind !== "sealing") {
+								await session.lifecycle.drain();
+								const tx = await session.sealing.transaction?.catch(() => undefined);
+								await tx?.abort(true).catch(() => undefined);
+								clearExecutionState();
+							}
 						} finally {
 							try {
 								await session.resources.dispose();
