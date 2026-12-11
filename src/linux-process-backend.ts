@@ -2730,6 +2730,7 @@ export class LinuxProcessReuseBackend {
 									}
 								}
 								if (!processCfg.contentAddressedPaths.length && processCfg.volatilePaths.length) {
+									let inputsRead = false;
 									for (const rawRead of snap.readPaths ?? []) {
 										if (checkedReads.has(rawRead)) continue;
 										checkedReads.add(rawRead);
@@ -2744,9 +2745,14 @@ export class LinuxProcessReuseBackend {
 											pathContains(session.processRoot, target)
 										)
 											continue;
+										if (!inputsRead) {
+											session.metadata.read();
+											inputsRead = true;
+										}
+										if (session.metadata.inputs.get(target)?.image) continue;
 										try {
 											const hostStat = lstatSync(target, { bigint: true });
-											if (hostStat.isFile() || hostStat.isDirectory())
+											if (hostStat.isFile())
 												return `top_evidence:mutable:${target}`;
 										} catch {
 											/* Absent or private volatile path is verified at seal time. */

@@ -5378,7 +5378,7 @@ async function scanSourceBaselineChanges(
 		if (current && sameFilesystemIdentity(prior.info, current)) {
 			if (current.isSymbolicLink()) {
 				try { if (readlinkSync(fullPath) === prior.link) continue; } catch {}
-			} else if (settledFilesystemStat(current, capturedAtMs, fullPath)) continue;
+			} else if (prior.info.atimeNs === current.atimeNs && settledFilesystemStat(current, capturedAtMs, fullPath)) continue;
 		}
 		if ((!relative && (!current || !current.isDirectory())) || entry.kind === "symlink" || entry.kind === "unsupported")
 			return "full";

@@ -888,7 +888,7 @@ export function traceTail(
 			(ok && (fileIoctl(record) || unsafeCalls.has(record.name)));
 		if (record.name === "image" && !record.broker) targetStarted = true;
 		if (targetStarted && !record.broker && !(record.result !== undefined && [-512, -513, -514, -516].includes(record.result))) {
-			if (record.incomplete) blockingTaints.add("trace_incomplete");
+			if (record.incomplete && record.incomplete !== "exec_projection_unproven") blockingTaints.add("trace_incomplete");
 			if (
 				record.unsupported ||
 				(unmodeled.has(record.name) && !(record.name === "io_uring_setup" && record.result === -1)) ||
