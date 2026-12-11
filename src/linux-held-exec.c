@@ -641,9 +641,13 @@ static napi_value startup_bridge(napi_env env, napi_callback_info info) {
       if (!path_len || 128 + (size_t)path_len + 1 > length || path_ptr[path_len] != '\0' ||
           memchr(path_ptr, '\0', path_len))
         return NULL;
-      struct open_how how = {.flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC,
+      struct open_how how = {.flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOATIME,
                              .resolve = RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS};
       int fd = (int)syscall(SYS_openat2, root_fd, path_ptr, &how, sizeof(how));
+      if (fd < 0 && errno == EPERM) {
+        how.flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC;
+        fd = (int)syscall(SYS_openat2, root_fd, path_ptr, &how, sizeof(how));
+      }
       if (fd < 0)
         value = -1;
       else {

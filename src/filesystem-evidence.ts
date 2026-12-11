@@ -650,7 +650,15 @@ export class FilesystemReadView {
 			}
 		}
 		const entries: DirectoryTypeEntry[] = [];
-		this.open(target, constants.O_RDONLY | constants.O_DIRECTORY, (fd) => {
+		const openDetachedDir = (observe: (fd: number) => number) => {
+			try {
+				return this.open(target, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOATIME, observe);
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException).code !== "EPERM") throw error;
+				return this.open(target, constants.O_RDONLY | constants.O_DIRECTORY, observe);
+			}
+		};
+		openDetachedDir((fd) => {
 			for (;;) {
 				const count = this.reader!(fd, nativeIoBuffer);
 				if (!Number.isInteger(count) || count > nativeIoBuffer.length) throw new Error("invalid_directory_read");
@@ -670,7 +678,13 @@ export class FilesystemReadView {
 					if (error.code !== "EPERM") throw error;
 					return fs.open(target, constants.O_RDONLY | constants.O_DIRECTORY);
 				});
-		const descriptor = this.open(target, constants.O_RDONLY | constants.O_DIRECTORY);
+		let descriptor: number;
+		try {
+			descriptor = this.open(target, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOATIME);
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "EPERM") throw error;
+			descriptor = this.open(target, constants.O_RDONLY | constants.O_DIRECTORY);
+		}
 		try {
 			return await fs.open(`/proc/self/fd/${descriptor}`, constants.O_RDONLY | constants.O_DIRECTORY);
 		} finally {
