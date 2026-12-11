@@ -93,10 +93,10 @@ export function createDrafterPlanSource(
 	},
 ) {
 	const batches = new WeakMap<GeneratorTurn, Promise<DrafterBatch | undefined>>();
-	const turnState = new WeakMap<GeneratorTurn, Set<string>>();
+	const turnState = new WeakMap<GeneratorTurn, Map<string, { branches: number; context: Context }>>();
 	const continuedFor = (turn: GeneratorTurn) => {
 		let continued = turnState.get(turn);
-		if (!continued) turnState.set(turn, (continued = new Set()));
+		if (!continued) turnState.set(turn, (continued = new Map()));
 		return continued;
 	};
 	const budget = input.drafterBudget ?? new DrafterTaskBudget();
@@ -277,17 +277,18 @@ export function createDrafterPlanSource(
 					const contKey = stableValueHash(
 						members.map((m) => [m.action?.key ?? m.call.name, m.result?.key ?? ""]),
 					);
-					if (continued.has(contKey)) return;
-					continued.add(contKey);
+					if ((continued.get(contKey)?.branches ?? 0) >= 1) return;
 					const context = continuationContext(
 						batch.context,
 						message,
 						members.map((m) => m.result!.message),
 					);
+					continued.set(contKey, { branches: 1, context });
 					const nextAfter =
 						settled
 							.filter((item): item is CompletedCall => Boolean(item && item.effect !== "observation" && !item.effectFree))
 							.at(-1)?.run.runID ?? after;
+					const expandableCount = clampCandidateLimit(turn.settings.candidateLimit ?? DEFAULTS.candidateLimit);
 					await draft(
 						turn,
 						{ ...batch, context },
@@ -296,6 +297,8 @@ export function createDrafterPlanSource(
 						depth + 1,
 						nextAfter,
 						allowCascade,
+						undefined,
+						expandableCount,
 					);
 				};
 				void continueAfterActual().catch(() => {});
@@ -323,22 +326,27 @@ export function createDrafterPlanSource(
 		const peerSignal = refutedSignals?.length ? AbortSignal.any([basePeerSignal, ...refutedSignals]) : basePeerSignal;
 		const batch = await prepare(turn);
 		if (!batch || peerSignal.aborted || llmSignal?.aborted || batch.budgetPolicy.drafterMaxDepth < 1) return;
-		const continued = continuedFor(turn);
-		if (continued.has(contKey)) return;
-		continued.add(contKey);
-		const context = continuationContext(
-			batch.context,
-			{
-				...fauxAssistantMessage([...calls], { stopReason: "toolUse" }),
-				api: batch.model.api,
-				provider: batch.model.provider,
-				model: batch.model.id,
-			},
-			[...results],
-		);
 		const branches = Math.max(1, branchCount);
+		const continued = continuedFor(turn);
+		const prior = continued.get(contKey);
+		const startIndex = prior?.branches ?? 0;
+		if (startIndex >= branches) return;
+		const context =
+			prior?.context ??
+			continuationContext(
+				batch.context,
+				{
+					...fauxAssistantMessage([...calls], { stopReason: "toolUse" }),
+					api: batch.model.api,
+					provider: batch.model.provider,
+					model: batch.model.id,
+				},
+				[...results],
+			);
+		continued.set(contKey, { branches, context });
 		await Promise.all(
-			Array.from({ length: branches }, (_, index) => {
+			Array.from({ length: branches - startIndex }, (_, offset) => {
+				const index = startIndex + offset;
 				const temp =
 					temperature !== undefined
 						? temperature

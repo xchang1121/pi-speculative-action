@@ -1835,7 +1835,7 @@ function assembleAgentExecutionHost(
 			}
 			finalizedOutputs.set(turn, finalizedActions);
 			const turnSeq = turnSequences.get(turn);
-			const hasMutation = finalizedActions.some((target) => actionSemantics.effect(target) === "workspace_mutation");
+			const hasNonObservation = finalizedActions.some((target) => actionSemantics.effect(target) !== "observation");
 			for (const [id, p] of [...predictions]) {
 				if (
 					turnSeq !== undefined &&
@@ -1843,7 +1843,7 @@ function assembleAgentExecutionHost(
 					!finalizedActions.some((target) => actionKeyMatch(p.key, target))
 				) {
 					p.refuted?.abort();
-					if (p.state.kind === "running" && (p.after || (hasMutation && actionSemantics.effect(p.key) !== "observation")))
+					if (p.state.kind === "running" && (p.after || (hasNonObservation && actionSemantics.effect(p.key) !== "observation")))
 						void releaseRun(id);
 				}
 			}
