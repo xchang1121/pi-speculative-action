@@ -820,6 +820,7 @@ export function traceTail(
 	let closed = false;
 	let unsafe = false;
 	let reading: Promise<TraceTail> | undefined;
+	let queued: Promise<TraceTail> | undefined;
 	if (options.execution) positions.set(options.execution.pid, options.execution.start);
 	function paths(record: BinaryRecord, current: string): string[] | undefined {
 		if (record.name === "descriptor_read" || record.name === "descriptor_write") {
@@ -1056,13 +1057,27 @@ export function traceTail(
 			return files.get(pid);
 		},
 		read() {
-			return (reading ??= advance().finally(() => {
-				reading = undefined;
-			}));
+			if (!reading) {
+				const current = advance().finally(() => {
+					if (reading === current) reading = undefined;
+				});
+				return (reading = current);
+			}
+			return (queued ??= reading.then(
+				() => {
+					queued = undefined;
+					return tail.read();
+				},
+				(error) => {
+					queued = undefined;
+					throw error;
+				},
+			));
 		},
 		async [Symbol.asyncDispose]() {
 			closed = true;
-			await reading;
+			await reading?.catch(() => undefined);
+			await queued?.catch(() => undefined);
 		},
 	};
 	return tail;

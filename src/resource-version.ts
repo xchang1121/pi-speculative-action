@@ -2409,6 +2409,9 @@ async function acquireSharedRootWatcher(root: string, subscriber: SharedWatcherS
 export class ResourceVersionManager {
 	private epoch = 0;
 	private readonly events: ResourceEvent[] = [];
+	private readonly changeListeners = new Set<
+		(event: { readonly path: string; readonly type: ResourceEvent["type"] }) => void
+	>();
 	private readonly preciseWatches = new Map<
 		string,
 		{
@@ -3078,8 +3081,16 @@ export class ResourceVersionManager {
 			paths: [...new Set(events.map((event) => event.path))],
 		};
 	}
+	onChange(listener: (event: { readonly path: string; readonly type: ResourceEvent["type"] }) => void): () => void {
+		if (!this.open) return () => {};
+		this.changeListeners.add(listener);
+		return () => {
+			this.changeListeners.delete(listener);
+		};
+	}
 	close() {
 		this.status = "closed";
+		this.changeListeners.clear();
 		this.watcher?.close();
 		this.watcher = undefined;
 		for (const precise of this.preciseWatches.values()) precise.watcher.close();
@@ -3094,6 +3105,15 @@ export class ResourceVersionManager {
 		this.events.push(event);
 		if (this.events.length > speculativeConfig().filesystem.maxHistoryEntries)
 			this.events.splice(0, this.events.length - speculativeConfig().filesystem.maxHistoryEntries);
+		if (
+			this.changeListeners.size &&
+			(type === "unknown" ||
+				!relativeFilesystemPath(this.root, absolute)
+					?.split(/[\\/]/u)
+					.some((segment) => this.snapshotExcludes.has(segment)))
+		) {
+			for (const listener of [...this.changeListeners]) listener(event);
+		}
 	}
 	private async acquirePreciseWatches(dependencies: ReadonlyArray<ResourceDependency>) {
 		return withFilesystemReadView(

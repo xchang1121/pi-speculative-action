@@ -1630,11 +1630,27 @@ function assembleAgentExecutionHost(
 				const actorEffect = action && actionSemantics.effect(action);
 				const isUnboundedActor = actorEffect === "unbounded";
 				const preActorCursor = isUnboundedActor ? tryObserveResourceChanges(options.cwd) : undefined;
+				let liveMutated = false;
+				let stopLiveMutationWatch: (() => void) | undefined;
+				if (preActorCursor?.watching && local) {
+					stopLiveMutationWatch = preActorCursor.manager.onChange((event) => {
+						if (
+							event.type !== "unknown" &&
+							path.relative(options.cwd, event.path).split(path.sep).includes(".git")
+						)
+							return;
+						liveMutated = true;
+						stopLiveMutationWatch?.();
+						stopLiveMutationWatch = undefined;
+						if (local.hasRunningExclusive()) local.evictExclusiveBefore(performance.now());
+					});
+				}
 				let result: Awaited<ReturnType<typeof session.execute>>;
 				try {
 					result = await measured(call, () => session.execute(call, { signal }));
 				} finally {
-					let mutated = actorEffect === "workspace_mutation";
+					stopLiveMutationWatch?.();
+					let mutated = actorEffect === "workspace_mutation" || liveMutated;
 					if (preActorCursor) {
 						const delta = preActorCursor.manager.changesSince(preActorCursor);
 						void Promise.resolve(preActorCursor.release()).catch(() => {});
@@ -1797,6 +1813,7 @@ function assembleAgentExecutionHost(
 			}
 			finalizedOutputs.set(turn, finalizedActions);
 			const turnSeq = turnSequences.get(turn);
+			const hasMutation = finalizedActions.some((target) => actionSemantics.effect(target) === "workspace_mutation");
 			for (const [id, p] of [...predictions]) {
 				if (
 					turnSeq !== undefined &&
@@ -1804,7 +1821,8 @@ function assembleAgentExecutionHost(
 					!finalizedActions.some((target) => actionKeyMatch(p.key, target))
 				) {
 					p.refuted?.abort();
-					if (p.state.kind === "running" && p.after) void releaseRun(id);
+					if (p.state.kind === "running" && (p.after || (hasMutation && actionSemantics.effect(p.key) !== "observation")))
+						void releaseRun(id);
 				}
 			}
 		},

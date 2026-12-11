@@ -782,49 +782,58 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		const { call, key, route, id, work } = entry;
 		const started = performance.now();
 		entry.startedAt = started;
+		const entryEffect = key && (this.hooks.effect?.(key) ?? key.semantics?.effect);
+		if (entry.authoritative && entryEffect === "workspace_mutation") {
+			this.evictRunning(
+				(other) => other !== entry && other.route.reuse === "exclusive_branch" && !other.authoritative,
+				Infinity,
+				true,
+			);
+		}
 		const inputs = this.borrow(entry);
 		let branch: WorldBranch<Output> | undefined;
 		try {
 			work.start(started);
 			this.hooks.event?.(call, id, route, "running", 0);
-			const evaluation = await TimelineInterval.measure(
-				() =>
-					this.hooks.fork(
-						call,
-						key!,
-						route,
-						id,
-						work.controller.signal,
-						{
-							inputs: !parent ? inputs.lookup : undefined,
-							onInputSource: (source) => {
-								entry.inputSource = source;
-							},
-							onPreparationStart: () => {
-								entry.preparing = true;
-								entry.executionReadyAt = undefined;
-							},
-							onExecutionReady: () => {
-								entry.preparing = false;
-								entry.executionReadyAt ??= performance.now();
-							},
-							onUnadoptable: (reason) => {
-								entry.unadoptable ??= reason;
-								entry.unadoptableAbort?.abort();
-								this.syncLiveWatch(entry);
-								if (entry.detached && !entry.pins && !entry.handles.size && !this.hasParentUsers(entry)) {
-									entry.detached = false;
-									entry.work.controller.abort();
-									this.running.delete(entry);
-								}
-							},
-							onActorWait: (watch) => {
-								entry.actorWaitWatch = watch;
-								this.syncLiveWatch(entry);
-							},
+			const runFork = () =>
+				this.hooks.fork(
+					call,
+					key!,
+					route,
+					id,
+					work.controller.signal,
+					{
+						inputs: !parent ? inputs.lookup : undefined,
+						onInputSource: (source) => {
+							entry.inputSource = source;
 						},
-						parent,
-					),
+						onPreparationStart: () => {
+							entry.preparing = true;
+							entry.executionReadyAt = undefined;
+						},
+						onExecutionReady: () => {
+							entry.preparing = false;
+							entry.executionReadyAt ??= performance.now();
+						},
+						onUnadoptable: (reason) => {
+							entry.unadoptable ??= reason;
+							entry.unadoptableAbort?.abort();
+							this.syncLiveWatch(entry);
+							if (entry.detached && !entry.pins && !entry.handles.size && !this.hasParentUsers(entry)) {
+								entry.detached = false;
+								entry.work.controller.abort();
+								this.running.delete(entry);
+							}
+						},
+						onActorWait: (watch) => {
+							entry.actorWaitWatch = watch;
+							this.syncLiveWatch(entry);
+						},
+					},
+					parent,
+				);
+			const evaluation = await TimelineInterval.measure(
+				() => (entry.authoritative ? withPriorityIO(runFork) : runFork()),
 				(b) => b.computationDependencies ?? [],
 				{ id, source: "speculation" },
 			);
@@ -834,7 +843,6 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 				await this.keepInputs(entry, branch, evaluation.computation, false);
 				throw new Error("output_rejected");
 			}
-			const entryEffect = key && (this.hooks.effect?.(key) ?? key.semantics?.effect);
 			if (route.reuse === "exclusive_branch" && !(entry.authoritative && entryEffect === "workspace_mutation")) {
 				await this.keepInputs(entry, branch, evaluation.computation, false);
 				work.controller.signal.throwIfAborted();

@@ -518,6 +518,7 @@ export type ProcessReusePlan =
 			readonly weakKey: Sha256Digest;
 			readonly reasons: readonly ProcessReuseMissReason[];
 			readonly changedDependencies?: readonly string[];
+			readonly indeterminateReasons?: readonly string[];
 			readonly lookup: ProcessReuseLookupMetrics;
 	  };
 /** BuildXL-style weak pathset lookup followed by eager current-world strong validation. */
@@ -556,6 +557,7 @@ export class ProcessReusePlanner {
 			: this.store.candidatesByWeakKey(weakKey, request.executablePath, request.excludedCertificates, signal);
 		const reasons = new Set<ProcessReuseMissReason>();
 		const changedDependencies = new Set<string>();
+		const indeterminateReasons = new Set<string>();
 		const knownStrongKeys = new WeakMap<DynamicDependencyCertificate, Sha256Digest>();
 		const currentInputs = observeProcessInputs(
 			weakKey,
@@ -570,6 +572,7 @@ export class ProcessReusePlanner {
 				metrics.bytesRead += observation.bytesRead;
 				if (observation.status === "stale")
 					for (const changed of observation.changed) changedDependencies.add(changed);
+				else if (observation.status === "indeterminate") indeterminateReasons.add(observation.reason);
 				return observation;
 			},
 			(evidence) => knownStrongKeys.get(evidence),
@@ -644,6 +647,11 @@ export class ProcessReusePlanner {
 			...(changedDependencies.size
 				? {
 						changedDependencies: Object.freeze([...changedDependencies].sort()),
+					}
+				: {}),
+			...(indeterminateReasons.size
+				? {
+						indeterminateReasons: Object.freeze([...indeterminateReasons].sort()),
 					}
 				: {}),
 			lookup: lookup(),

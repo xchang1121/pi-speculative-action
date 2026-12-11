@@ -901,39 +901,6 @@ export interface ExecutionWorldDiagnosticSnapshot extends ExecutionWorldOperatio
 }
 export interface ExecutionWorldOperationDiagnostic
 	extends ExecutionWorldDiagnosticReport, Pick<ExecutionWorldOperation, "capabilities" | "tools"> {}
-/** Fast, side-effect-free view of whether the registered worlds can route one effect contract. */
-export interface ExecutionCapabilityStatus {
-	readonly state: ExecutionWorldHealthState;
-	readonly primary?: ExecutionWorldDiagnosticSnapshot;
-	readonly candidates: readonly ExecutionWorldDiagnosticSnapshot[];
-}
-export function executionCapabilityStatus(
-	requirements: EffectRequirements,
-	worlds: readonly ExecutionWorldDiagnosticSnapshot[],
-	operation: "speculation" | "observation" = "speculation",
-	tool?: string,
-): ExecutionCapabilityStatus {
-	const candidates = (["runtime", "fallback"] as const).flatMap((scope) =>
-		worlds.flatMap((world) => {
-			if (world.scope !== scope) return [];
-			const diagnostic = operation === "speculation" ? world : world.observation;
-			return diagnostic &&
-				supportsTool(diagnostic, tool) &&
-				effectCapabilitiesCover(diagnostic.capabilities, requirements)
-				? [{ ...world, ...diagnostic }]
-				: [];
-		}),
-	);
-	const primary =
-		candidates.find((world) => world.state === "ready") ??
-		candidates.find((world) => world.state === "registered") ??
-		candidates[0];
-	return Object.freeze({
-		state: primary?.state ?? "unavailable",
-		...(primary ? { primary } : {}),
-		candidates: Object.freeze(candidates),
-	});
-}
 export interface ExecutionWorldOperation {
 	/** Atomic effects this operation can safely contain, observe, virtualize, or validate. */
 	readonly capabilities: EffectCapabilities;

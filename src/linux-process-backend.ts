@@ -3694,7 +3694,7 @@ export class LinuxProcessReuseBackend {
 				this.add(session, metric, value);
 			}
 			if (plan.kind === "miss" && plan.lookup.candidateCertificates > 0) {
-				const detail = `reuse_miss:${plan.reasons.join(",")}${plan.changedDependencies?.length ? `:${plan.changedDependencies.join(",")}` : ""}`;
+				const detail = `reuse_miss:${plan.reasons.join(",")}${plan.indeterminateReasons?.length ? `(${plan.indeterminateReasons.join(",")})` : ""}${plan.changedDependencies?.length ? `:${plan.changedDependencies.join(",")}` : ""}`;
 				if (session) this.setError(session, detail);
 				else this.setError(undefined, `actor_${detail}`);
 			}
