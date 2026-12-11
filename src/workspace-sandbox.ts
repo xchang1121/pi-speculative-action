@@ -371,6 +371,7 @@ export interface WorkspaceStructureCaptureOptions {
 	readonly view?: FilesystemReadView;
 	readonly signal?: AbortSignal;
 	readonly layered?: true;
+	readonly failOnIncomplete?: boolean;
 	/** Proven internal hard-link counts per `dev:ino` object held by the sandbox substrate outside `root`. */
 	readonly internalLinks?: () => Promise<ReadonlyMap<string, number>> | ReadonlyMap<string, number>;
 	readonly content?: {
@@ -677,6 +678,10 @@ export class WorkspaceStructureCapture {
 					if (files + 1 > maxFiles) {
 						if (required) throw new WorkspaceSizeLimit();
 						complete = false;
+						if (options.failOnIncomplete) {
+							pending.length = 0;
+							break;
+						}
 						continue;
 					}
 					files++;
@@ -1739,7 +1744,41 @@ export class WorkspaceSandboxService {
 		>;
 		bytes: number;
 	};
-	private oversize?: { root: string; witness: WorkspaceSizeLimit };
+	private oversize?: {
+		readonly root: string;
+		readonly witness?: WorkspaceSizeLimit;
+		readonly entryLimit?: {
+			readonly versions: ResourceVersionManager;
+			readonly cursor: ResourceVersionToken;
+			readonly maxTreeEntries: number;
+			readonly excludesKey: string;
+		};
+	};
+	private setOversize(next: WorkspaceSandboxService["oversize"]): void {
+		const prev = this.oversize;
+		this.oversize = next;
+		if (prev?.entryLimit && prev.entryLimit !== next?.entryLimit)
+			void Promise.resolve(prev.entryLimit.cursor.release()).catch(() => {});
+	}
+	private async checkOversize(
+		entry: WorkspaceSandboxService["oversize"],
+		sourceRoot: string,
+		maxTreeBytes: number,
+		maxTreeEntries: number,
+		excludes: readonly string[],
+	): Promise<Error | undefined> {
+		if (!entry || entry.root !== sourceRoot) return undefined;
+		if (entry.witness && (await entry.witness.exceeds(sourceRoot, maxTreeBytes, excludes))) return entry.witness;
+		if (entry.entryLimit) {
+			const { versions, cursor, maxTreeEntries: limit, excludesKey } = entry.entryLimit;
+			if (limit === maxTreeEntries && excludesKey === excludes.join("\0") && cursor.watching) {
+				const delta = versions.changesSince(cursor);
+				if (!delta.uncertain && delta.paths.length === 0)
+					return new Error("workspace snapshot exceeds configured limits");
+			}
+		}
+		return undefined;
+	}
 	/** Checkpoints belong to this service, including its sibling execution worlds. */
 	private readonly checkpoints = new WeakMap<WorldCheckpoint, WorkspaceCheckpoint>();
 	private readonly lifetime = new RuntimeLifecycleLane();
@@ -1860,6 +1899,7 @@ export class WorkspaceSandboxService {
 			this.sourceBaselines.clear();
 			this.baselineWarmups.clear();
 			await Promise.allSettled(sourceBaselines.map((entry) => entry.release()));
+			this.setOversize(undefined);
 			for (const watcher of this.watchers.values()) watcher.close();
 			this.watchers.clear();
 			const baseline = this.baseline;
@@ -3138,6 +3178,16 @@ export class WorkspaceSandboxService {
 		if (matchesConfig && !refreshStale) return Promise.resolve();
 		const task = (async () => {
 			signal?.throwIfAborted();
+			if (
+				await this.checkOversize(
+					this.oversize,
+					sourceRoot,
+					configured.maxTreeBytes,
+					configured.maxTreeEntries,
+					configured.excludes,
+				)
+			)
+				return;
 			const versions = process.platform === "linux" ? this.getWatcher(sourceRoot) : undefined;
 			let scan: SourceBaselineScan = "full";
 			if (matchesConfig && versions) {
@@ -3205,14 +3255,21 @@ export class WorkspaceSandboxService {
 			}
 			if (!captured) {
 				capturedAtMs = Date.now();
-				captured = await new WorkspaceStructureCapture(sourceRoot, { signal }).captureVersions().catch((error: unknown) => {
+				captured = await new WorkspaceStructureCapture(sourceRoot, { signal, failOnIncomplete: true }).captureVersions().catch((error: unknown) => {
 					if (error instanceof WorkspaceSizeLimit && error.paths.length)
-						this.oversize = { root: sourceRoot, witness: error };
+						this.setOversize({ root: sourceRoot, witness: error });
 					throw error;
 				});
 			}
 			signal?.throwIfAborted();
 			if (!captured.snapshot.complete || this.lifetime.sealed) {
+				if (!captured.snapshot.complete && !this.lifetime.sealed && versions && baselineCursor?.watching) {
+					this.setOversize({
+						root: sourceRoot,
+						entryLimit: { versions, cursor: baselineCursor, maxTreeEntries: configured.maxTreeEntries, excludesKey },
+					});
+					baselineCursor = undefined;
+				}
 				if (baselineCursor) await Promise.resolve(baselineCursor.release()).catch(() => {});
 				return;
 			}
@@ -3731,8 +3788,16 @@ export class WorkspaceSandboxService {
 		options.signal?.throwIfAborted();
 		const configured = speculativeConfig().filesystem;
 		const prior = this.oversize;
-		if (!processDirectories && prior?.root === sourceRoot &&
-			await prior.witness.exceeds(sourceRoot, configured.maxTreeBytes, configured.excludes)) throw prior.witness;
+		const priorOversize = !processDirectories
+			? await this.checkOversize(
+					prior,
+					sourceRoot,
+					configured.maxTreeBytes,
+					configured.maxTreeEntries,
+					configured.excludes,
+				)
+			: undefined;
+		if (priorOversize) throw priorOversize;
 		const leases = new LeaseScope();
 		const pins: Awaited<ReturnType<typeof pinFilesystemObject>>[] = [];
 		const pinObject = async (target: string) => {
@@ -3790,12 +3855,16 @@ export class WorkspaceSandboxService {
 					const next = this.baselineWarmups.get(watchKey);
 					warmup = next && next !== warmup ? next : undefined;
 				}
-				if (
-					this.oversize?.root === sourceRoot &&
-					this.oversize !== prior &&
-					(await this.oversize.witness.exceeds(sourceRoot, configured.maxTreeBytes, configured.excludes))
-				)
-					throw this.oversize.witness;
+				if (this.oversize !== prior) {
+					const postWarmupOversize = await this.checkOversize(
+						this.oversize,
+						sourceRoot,
+						configured.maxTreeBytes,
+						configured.maxTreeEntries,
+						configured.excludes,
+					);
+					if (postWarmupOversize) throw postWarmupOversize;
+				}
 			}
 			let baselineRefreshResolve: (() => void) | undefined;
 			let baselineRefreshTask: Promise<void> | undefined;
@@ -3943,6 +4012,7 @@ export class WorkspaceSandboxService {
 					directories: nextDirectories,
 					signal: options.signal,
 					view: sharedView,
+					failOnIncomplete: !nextDirectories,
 					...(captureContent
 						? {
 								content: {
@@ -3967,14 +4037,27 @@ export class WorkspaceSandboxService {
 						}
 					}
 					if (!nextDirectories && error instanceof WorkspaceSizeLimit && error.paths.length)
-						this.oversize = { root: sourceRoot, witness: error };
+						this.setOversize({ root: sourceRoot, witness: error });
 					throw error;
 				});
 				await sharedView?.verify();
 				options.signal?.throwIfAborted();
-				if (!nextDirectories && this.oversize === prior) this.oversize = undefined;
-				if ((!nextDirectories && !captured.snapshot.complete) || (captureContent && [...captured.files.values()].some((file) => !file)))
+				if (!nextDirectories && this.oversize === prior) this.setOversize(undefined);
+				if ((!nextDirectories && !captured.snapshot.complete) || (captureContent && [...captured.files.values()].some((file) => !file))) {
+					if (!nextDirectories && !captured.snapshot.complete && reuseWatcher && nextBaselineCursor?.watching && !this.lifetime.sealed) {
+						this.setOversize({
+							root: sourceRoot,
+							entryLimit: {
+								versions,
+								cursor: nextBaselineCursor,
+								maxTreeEntries: configured.maxTreeEntries,
+								excludesKey,
+							},
+						});
+						nextBaselineCursor = undefined;
+					}
 					throw new Error("workspace snapshot exceeds configured limits");
+				}
 				baselineCapturedAtMs = capturedAtMs;
 				baselineHasContent = captureContent;
 				baselinePools = [];

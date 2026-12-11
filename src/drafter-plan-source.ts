@@ -24,7 +24,6 @@ import type { ToolSettlement } from "./execution-world.ts";
 import { canonicalToolObservation } from "./execution-world.ts";
 import { immutableSnapshot, stableValueHash } from "./primitives.ts";
 import { waitForCompletion } from "./runtime-lifecycle.ts";
-import { predictionLearning } from "./settlement.ts";
 export interface DrafterBudgetSnapshot {
 	readonly requests: number;
 	readonly reportedTokens: number;
@@ -181,8 +180,6 @@ export function createDrafterPlanSource(
 			const members: (DrafterCall & {
 				issued?: GeneratedCall;
 				started: number;
-				mismatched?: boolean;
-				onMismatch?: () => void;
 			})[] = [];
 			let previousWrite: string | undefined;
 			const streamedIDs = new Set<string>();
@@ -208,17 +205,6 @@ export function createDrafterPlanSource(
 							depth,
 							horizon: depth,
 							latestHorizon: depth,
-							onRefuted: () => {
-								member.mismatched = true;
-								member.onMismatch?.();
-							},
-							onFeedback: (settlement, served) => {
-								const result = predictionLearning(settlement, served);
-								if (result.matched === false) {
-									member.mismatched = true;
-									member.onMismatch?.();
-								}
-							},
 						},
 						{ after, previousWrite, signal: runSignal },
 					);
@@ -279,21 +265,9 @@ export function createDrafterPlanSource(
 				members.every((m) => Boolean(m.issued))
 			) {
 				const continueAfterActual = async () => {
-					const parentMismatch = new AbortController();
-					for (const m of members) {
-						if (m.mismatched) parentMismatch.abort();
-						else {
-							const prev = m.onMismatch;
-							m.onMismatch = () => {
-								prev?.();
-								parentMismatch.abort();
-							};
-						}
-					}
-					const contSignal =
-						depth === 0 && turn.continuationSignal
-							? AbortSignal.any([turn.continuationSignal, parentMismatch.signal])
-							: signal;
+					const refutedSignals = members.map((m) => m.issued?.refuted).filter((s): s is AbortSignal => !!s);
+					const baseSignal = depth === 0 && turn.continuationSignal ? turn.continuationSignal : signal;
+					const contSignal = refutedSignals.length ? AbortSignal.any([baseSignal, ...refutedSignals]) : baseSignal;
 					const settled = await Promise.all(results);
 					if (contSignal.aborted || settled.some((v) => !v)) return;
 					const contKey = stableValueHash(
@@ -334,8 +308,10 @@ export function createDrafterPlanSource(
 		after?: string,
 		temperature?: number,
 		llmSignal?: AbortSignal,
+		refutedSignals?: readonly AbortSignal[],
 	) => {
-		const peerSignal = turn.continuationSignal ?? turn.signal;
+		const basePeerSignal = turn.continuationSignal ?? turn.signal;
+		const peerSignal = refutedSignals?.length ? AbortSignal.any([basePeerSignal, ...refutedSignals]) : basePeerSignal;
 		const batch = await prepare(turn);
 		if (!batch || peerSignal.aborted || llmSignal?.aborted || batch.budgetPolicy.drafterMaxDepth < 1) return;
 		const continued = continuedFor(turn);
@@ -375,6 +351,8 @@ export function createDrafterPlanSource(
 		},
 		async peers(turn, source, peers) {
 			if ((source !== "actor_preview" && source !== "self-speculation") || !enabled(turn) || !peers.length) return;
+			const refutedSignals = peers.map((p) => p.refuted).filter((s): s is AbortSignal => !!s);
+			if (refutedSignals.some((s) => s.aborted)) return;
 			const writers = peers.filter((p) => p.effect !== "observation");
 			const calls = peers.map(({ key }, index) => ({
 				type: "toolCall" as const, id: "peer:" + index, name: key.tool, arguments: { ...key.input },
@@ -387,6 +365,9 @@ export function createDrafterPlanSource(
 				stableValueHash(peers.map((p, i) => [p.key.key, obs[i]!.key])),
 				"drafter:peer:" + peers.map((p) => p.run.runID).join(","),
 				writers.at(-1)?.run.runID,
+				undefined,
+				undefined,
+				refutedSignals,
 			);
 		},
 	};

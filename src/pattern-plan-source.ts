@@ -120,7 +120,7 @@ export function createPatternPlanSource({
 				!policy.enabled ||
 				!turn.settings.enabled ||
 				!calls.length ||
-				calls.some((p) => p.effect !== "observation")
+				calls.some((p) => p.effect !== "observation" || p.refuted?.aborted)
 			)
 				return;
 			const contSignal = turn.continuationSignal ?? turn.signal;

@@ -61,7 +61,7 @@ import type {
 import { LocalExecutionSession } from "./runtime-engine.ts";
 import type { ExecutionCall, ExecutionSession, SpeculativeRun } from "./execution-session.ts";
 import type { CallGenerator, GeneratorTurn, Prediction } from "./call-generators.ts";
-import { cause, diagnosticAction, RuntimeSubscriptions, runSourceRequest } from "./settlement.ts";
+import { cause, diagnosticAction, predictionLearning, RuntimeSubscriptions, runSourceRequest } from "./settlement.ts";
 import { PendingTasks } from "./runtime-lifecycle.ts";
 import type { ActorForkPlanSource, SelfSpeculationSettingsInput } from "./self-speculation.ts";
 import { normalizeSelfSpeculationSettings } from "./self-speculation.ts";
@@ -738,6 +738,7 @@ function assembleAgentExecutionHost(
 			run: SpeculativeRun<ToolSettlement>;
 			startedAt: number;
 			after?: string;
+			refuted?: AbortController;
 			descriptor?: CandidateEventDescriptor;
 			state: PredictionState;
 		}
@@ -1103,6 +1104,7 @@ function assembleAgentExecutionHost(
 		if (ownerTurn && !ownerTurn.signal.aborted)
 			ownerTurn.signal.addEventListener("abort", retire, { once: true });
 		else retire();
+		if (predictionLearning(settlement, served).matched === false) p.refuted?.abort();
 		p.prediction.onFeedback?.(settlement, served);
 		const info = { sessionID, turnID: p.turnID, tool: p.prediction.tool, action: p.key, settlement, served };
 		void subscriptions.publish("prediction_settled", info);
@@ -1168,13 +1170,21 @@ function assembleAgentExecutionHost(
 				calls.set(call, { tool, turnID, binding, prediction, rejections: [] });
 				const effect = actionSemantics.effect(key) ?? "unbounded";
 				const after = effect !== "observation" ? (opts.previousWrite ?? opts.after) : opts.after;
-				const run = measured(call, () => session.speculate(call, {
-					after,
-					signal: preview && opts.signal ? opts.signal : external,
-				}));
+				const runSignal = preview && opts.signal ? opts.signal : external;
+				const run = measured(call, () =>
+					local && session === local
+						? local.speculate(call, {
+								after,
+								signal: runSignal,
+								admitSignal: preview ? undefined : activeSignal,
+							})
+						: session.speculate(call, { after, signal: runSignal }),
+				);
 				unreleased.add(run.runID);
 				if (preview) ownForTurn(turn, run.runID);
+				let refuted: AbortController | undefined;
 				if (!preview) {
+					refuted = new AbortController();
 					const identity = {
 						id: run.runID,
 						source: prediction.source,
@@ -1189,6 +1199,7 @@ function assembleAgentExecutionHost(
 						run,
 						startedAt: performance.now(),
 						after,
+						refuted,
 						lastDecision: sequenceAtStart + (prediction.latestHorizon ?? prediction.horizon ?? 0),
 						descriptor: owners.get(run.runID),
 						state: {
@@ -1232,7 +1243,7 @@ function assembleAgentExecutionHost(
 						lastDecision: sequenceAtStart + (prediction.latestHorizon ?? prediction.horizon ?? 0),
 					});
 				}
-				return { key, run, effect };
+				return { key, run, effect, ...(refuted ? { refuted: refuted.signal } : {}) };
 			},
 			peers: (source, calls) => {
 				if (!continuationSignal.aborted)
@@ -1778,7 +1789,7 @@ function assembleAgentExecutionHost(
 					p.lastDecision <= turnSeq &&
 					!finalizedActions.some((target) => actionKeyMatch(p.key, target))
 				) {
-					p.prediction.onRefuted?.();
+					p.refuted?.abort();
 					if (p.state.kind === "running" && p.after) void releaseRun(id);
 				}
 			}

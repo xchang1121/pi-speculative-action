@@ -1023,7 +1023,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 
 	speculate(
 		call: ExecutionCall,
-		options: { after?: string; signal?: AbortSignal; background?: boolean } = {},
+		options: { after?: string; signal?: AbortSignal; admitSignal?: AbortSignal; background?: boolean } = {},
 	): SpeculativeRun<Output> {
 		const authoritative = this.hooks.authoritative?.(call) === true;
 		const background = options.background === true && !authoritative;
@@ -1047,6 +1047,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			this.lifetime.sealed ||
 			this.controller.signal.aborted ||
 			options.signal?.aborted ||
+			options.admitSignal?.aborted ||
 			(options.after && !adoptedLiveParent && (!parent || parent.released))
 		)
 			return {
@@ -1103,6 +1104,12 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					if (!base) {
 						const opening = this.capturing.get(key.key);
 						if (opening) await waitForCompletion(opening, signal);
+						const inAdmission = this.admitting.get(key.key);
+						if (inAdmission?.size) {
+							const admitWait = options.admitSignal ? AbortSignal.any([signal, options.admitSignal]) : signal;
+							await waitForCompletion(Promise.all([...inAdmission].map((item) => item.promise)), admitWait);
+							if (options.admitSignal?.aborted) return { status: "cancelled", reason: "released" };
+						}
 					}
 					// Join any already-pooled candidate (including settled observation inputs) BEFORE registering
 					// in `admitting`, so previews/predictions reuse cached snapshots without redundant forks or
@@ -1127,6 +1134,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 						if (failedExact && failedExact.work.execution.status === "failed")
 							return { status: "rejected", reason: failedExact.work.execution.cause.code };
 					}
+					if (options.admitSignal?.aborted) return { status: "cancelled", reason: "released" };
 					if (!base) {
 						waitingKey = key.key;
 						admissionRecord = {
@@ -1183,6 +1191,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 						)?.entry;
 					let entry = existing;
 					if (!entry) {
+						if (options.admitSignal?.aborted) return { status: "cancelled", reason: "released" };
 						if (!this.ensureCapacity(authoritative, background)) return { status: "rejected", reason: "concurrency_limit" };
 						entry = this.makeEntry(call, key, route, id);
 						entry.parent = base;
