@@ -746,47 +746,96 @@ export class WorkspaceStructureCapture {
 			? { root: absoluteRoot, entries, complete }
 			: workspaceStructureSnapshot(absoluteRoot, entries, complete, internalLinks, options.allowExternalLinks);
 		if (required && !snapshot.complete) throw new Error("workspace snapshot exceeds configured limits");
-		if (options.content && !required && this.versions && this.ebpfFiles.size > 0) {
-			let minCachedVersion: bigint | undefined;
-			const cachedInputs: Array<{ readonly dev: bigint; readonly ino: bigint }> = [];
-			const seenCached = new Set<string>();
-			for (const entry of this.ebpfFiles.values()) {
-				if (minCachedVersion === undefined || entry.version < minCachedVersion) minCachedVersion = entry.version;
-				const key = `${entry.dev}:${entry.ino}`;
-				if (!seenCached.has(key)) {
-					seenCached.add(key);
-					cachedInputs.push({ dev: entry.dev, ino: entry.ino });
-				}
+		// Build a single verified "borrowable previous content" view so invalidated or unstable
+		// objects cannot regain reuse eligibility through another cache map.
+		let borrowablePrevious: WorkspaceCapturedVersions | undefined = retained;
+		if (options.content && this.versions) {
+			const revokedInodes = new Set<string>();
+			if (changes) {
+				for (const key of changes.objects) revokedInodes.add(key);
+				for (const key of changes.unstable ?? []) revokedInodes.add(key);
 			}
-			const verified = minCachedVersion !== undefined ? this.versions.changes(minCachedVersion, cachedInputs) : undefined;
-			if (!verified) {
-				this.ebpfFiles.clear();
-			} else {
-				for (const [relative, entry] of this.ebpfFiles) {
+			let ebpfVerified = false;
+			if (!required && this.ebpfFiles.size > 0) {
+				let minCachedVersion: bigint | undefined;
+				const cachedInputs: Array<{ readonly dev: bigint; readonly ino: bigint }> = [];
+				const seenCached = new Set<string>();
+				for (const entry of this.ebpfFiles.values()) {
+					if (minCachedVersion === undefined || entry.version < minCachedVersion) minCachedVersion = entry.version;
 					const key = `${entry.dev}:${entry.ino}`;
-					if (verified.objects.has(key) || verified.unstable?.has(key)) this.ebpfFiles.delete(relative);
-					else entry.version = verified.version;
+					if (!seenCached.has(key)) {
+						seenCached.add(key);
+						cachedInputs.push({ dev: entry.dev, ino: entry.ino });
+					}
+				}
+				const verified = minCachedVersion !== undefined ? this.versions.changes(minCachedVersion, cachedInputs) : undefined;
+				if (!verified) {
+					this.ebpfFiles.clear();
+				} else {
+					ebpfVerified = true;
+					for (const key of verified.objects) revokedInodes.add(key);
+					for (const key of verified.unstable ?? []) revokedInodes.add(key);
+					for (const [relative, entry] of this.ebpfFiles) {
+						const key = `${entry.dev}:${entry.ino}`;
+						if (revokedInodes.has(key)) this.ebpfFiles.delete(relative);
+						else entry.version = verified.version;
+					}
 				}
 			}
+			if (!changes) {
+				this.settledFiles.clear();
+			} else if (revokedInodes.size > 0) {
+				for (const [relative, cached] of this.settledFiles) {
+					if (revokedInodes.has(`${cached.file.stat.dev}:${cached.file.stat.ino}`)) this.settledFiles.delete(relative);
+				}
+			}
+			const verifiedFiles = new Map<string, FileContentVersion | undefined>();
+			if (changes && retained) {
+				for (const [relative, file] of retained.files) {
+					if (!file) continue;
+					const priorInfo = retained.entries.get(relative)?.captured.info;
+					const currentInfo = capturedEntries.get(relative)?.captured.info;
+					const key = priorInfo ? `${priorInfo.dev}:${priorInfo.ino}` : undefined;
+					if (
+						!priorInfo ||
+						!currentInfo ||
+						priorInfo.dev !== currentInfo.dev ||
+						priorInfo.ino !== currentInfo.ino ||
+						revokedInodes.has(key!)
+					)
+						continue;
+					if (sameStructureEntry(snapshot.entries.get(relative), retained.snapshot.entries.get(relative), "change"))
+						verifiedFiles.set(relative, file);
+				}
+			}
+			if (!required && ebpfVerified) {
+				for (const [relative, ebpfCached] of this.ebpfFiles) {
+					if (verifiedFiles.has(relative)) continue;
+					const currentEntry = snapshot.entries.get(relative);
+					const currentInfo = capturedEntries.get(relative)?.captured.info;
+					if (
+						currentEntry &&
+						currentInfo &&
+						ebpfCached.dev === currentInfo.dev &&
+						ebpfCached.ino === currentInfo.ino &&
+						ebpfCached.changeDigest === currentEntry.changeDigest &&
+						!revokedInodes.has(`${ebpfCached.dev}:${ebpfCached.ino}`)
+					)
+						verifiedFiles.set(relative, ebpfCached.file);
+				}
+			}
+			borrowablePrevious = verifiedFiles.size > 0 ? { ...(retained ?? { entries: capturedEntries, objects: [] }), snapshot, files: verifiedFiles } : undefined;
 		}
 		const content = options.content
 			? await captureWorkspaceContent(
 					snapshot,
-					retained,
+					borrowablePrevious,
 					async (relative, entry) => {
 						options.signal?.throwIfAborted();
 						const capturedInfo = capturedEntries.get(relative)!.captured;
-						if (!required) {
+						if (!required && !this.versions) {
 							const cached = this.settledFiles.get(relative);
 							if (cached && cached.changeDigest === entry.changeDigest) return cached.file;
-							const ebpfCached = this.ebpfFiles.get(relative);
-							if (
-								ebpfCached &&
-								ebpfCached.dev === capturedInfo.info.dev &&
-								ebpfCached.ino === capturedInfo.info.ino &&
-								ebpfCached.changeDigest === entry.changeDigest
-							)
-								return ebpfCached.file;
 						}
 						const takenAtMs = Date.now();
 						const target = path.join(absoluteRoot, relative);
@@ -1799,17 +1848,18 @@ const WORKSPACE_SANDBOX_CACHE_POLICY = Object.freeze({
 	syncMaterializeAsyncChunkMaxBytes: 65536,
 });
 interface ShieldedOverlayEntry {
-	shieldStat: BigIntStats;
+	readonly shieldStat: BigIntStats;
 	readonly shieldPath: string;
 	readonly isDir: boolean;
 	readonly sourceIno: bigint;
 	readonly expectedNlink: bigint;
-	physBin: Buffer;
+	readonly physBin: Buffer;
 	readonly observedBase?: FilesystemObservationEvidence;
 	readonly digestSuffix: string;
 	readonly changeTimeMs: number;
 }
 interface LiveOverlayAtimeShield {
+	readonly revision: { value: number };
 	readonly roots: readonly string[];
 	readonly paths: ReadonlySet<string>;
 	readonly entries: ReadonlyMap<string, ShieldedOverlayEntry>;
@@ -5219,6 +5269,7 @@ async function extendSharedAtimeShield(
 			if (extraDirs.length) dirPaths = [...prior.dirPaths, ...extraDirs];
 		}
 		return {
+			revision: { value: 1 },
 			roots: built ? [...built.roots, ...prior.roots] : prior.roots,
 			paths: mergedPaths,
 			entries: mergedEntries,
@@ -5404,7 +5455,7 @@ async function prepareLiveOverlayAtimeShield(
 		byShieldIno.set(entry.shieldStat.ino, entry);
 		dirPaths.push(relDir);
 	}
-	return { roots: [shieldRoot], paths: shieldedPaths, entries: shieldedEntries, bySourceIno, byShieldIno, dirPaths };
+	return { revision: { value: 1 }, roots: [shieldRoot], paths: shieldedPaths, entries: shieldedEntries, bySourceIno, byShieldIno, dirPaths };
 }
 async function canSynthesizeLiveOverlay(
 	sandboxRoot: string,
@@ -5491,6 +5542,7 @@ interface LiveOverlayDigestTemplate {
 }
 interface LiveOverlayMetaBodyCache {
 	readonly shield: LiveOverlayAtimeShield | undefined;
+	readonly shieldRevision: number;
 	readonly buf: Buffer;
 	readonly length: number;
 	readonly count: number;
@@ -5793,20 +5845,25 @@ async function collectPreseededOverlayStats(
 						onLiveAtime?.(rel, curSrc);
 					}
 				}
-				// Refresh shield atime if an earlier sandbox read triggered relatime on the shared shield lower layer.
+				// Refresh shield atime by replacing the immutable entry and bumping the shield revision
+				// so native metadata body caches and TS lookups stay pinned to the exact same version.
+				let effectiveEntry = entry;
 				if (!shieldDisarmed && entry.shieldPath) {
 					const curShield = localLstat(entry.shieldPath);
 					if (curShield && curShield.ino === entry.shieldStat.ino && curShield.atimeNs !== entry.shieldStat.atimeNs) {
 						const refreshed = buildShieldedEntry(curShield, entry.isDir, entry.sourceIno, entry.expectedNlink, entry.shieldPath);
-						entry.shieldStat = refreshed.shieldStat;
-						entry.physBin = refreshed.physBin;
+						(shield.entries as Map<string, ShieldedOverlayEntry>).set(rel, refreshed);
+						(shield.bySourceIno as Map<bigint, ShieldedOverlayEntry>).set(refreshed.sourceIno, refreshed);
+						(shield.byShieldIno as Map<bigint, ShieldedOverlayEntry>).set(refreshed.shieldStat.ino, refreshed);
+						shield.revision.value++;
+						effectiveEntry = refreshed;
 					}
 				}
-				if (entry.isDir && curSrc.nlink !== entry.expectedNlink) {
+				if (effectiveEntry.isDir && curSrc.nlink !== effectiveEntry.expectedNlink) {
 					liveSourcesByIno.set(src.ino, curSrc);
 					bySourceIno.set(
 						src.ino,
-						Object.assign(Object.create(Object.getPrototypeOf(entry.shieldStat)), entry.shieldStat, {
+						Object.assign(Object.create(Object.getPrototypeOf(effectiveEntry.shieldStat)), effectiveEntry.shieldStat, {
 							dev: overlayRootStat.dev,
 							blksize: overlayRootStat.blksize,
 							nlink: curSrc.nlink,
@@ -5884,12 +5941,15 @@ async function preserveLiveOverlayMetadata(
 	const image = native ? path.join(processRoot, "metadata.json") : undefined;
 	const tempImage = image ? `${image}.tmp.${randomUUID()}` : undefined;
 	const liveSources = liveSourcesByIno ? new Map(liveSourcesByIno) : undefined;
+	const shieldRevision = synthesizedShield?.revision.value ?? 0;
+	const shieldBySource = synthesizedShield ? new Map(synthesizedShield.bySourceIno) : undefined;
+	const shieldByShield = synthesizedShield ? new Map(synthesizedShield.byShieldIno) : undefined;
 	const canUseSharedBody = Boolean(
 		native &&
 			image &&
 			!preseededBySourceIno?.size &&
 			!cache.rowsByIno.has(overlayRootStat.ino) &&
-			!synthesizedShield?.byShieldIno.has(overlayRootStat.ino) &&
+			!shieldByShield?.has(overlayRootStat.ino) &&
 			(!liveSourcesByIno?.size ||
 				[...liveSourcesByIno].every(([ino, stat]) => cache.rowsByIno.get(ino)?.source === stat)),
 	);
@@ -5954,9 +6014,14 @@ async function preserveLiveOverlayMetadata(
 			appendRow(parentPhysical, parentSource, parentPolicy);
 		};
 		if (canUseSharedBody && image && tempImage) {
-			let body = cache.metaBody?.shield === synthesizedShield ? cache.metaBody : undefined;
+			let body =
+				cache.metaBody &&
+				cache.metaBody.shield === synthesizedShield &&
+				cache.metaBody.shieldRevision === shieldRevision
+					? cache.metaBody
+					: undefined;
 			if (!body) {
-				const maxBodyRows = cache.rowsByIno.size + (synthesizedShield ? synthesizedShield.bySourceIno.size : 0);
+				const maxBodyRows = cache.rowsByIno.size + (shieldBySource ? shieldBySource.size : 0);
 				const bodyBuf = Buffer.allocUnsafe(maxBodyRows * METADATA_BINARY_ROW_BYTES);
 				const bodyOffsets = new Map<bigint, number[]>();
 				const recordBodyOffset = (ino: bigint, sourceFileOffset: number) => {
@@ -5972,18 +6037,20 @@ async function preserveLiveOverlayMetadata(
 					if (yieldPromise) await yieldPromise;
 					const step = writeShieldOrBaseRow(
 						bodyBuf, bodyOffset, METADATA_BINARY_HEADER_BYTES, row,
-						synthesizedShield?.bySourceIno.get(row.ino), undefined, undefined, recordBodyOffset,
+						shieldBySource?.get(row.ino), undefined, undefined, recordBodyOffset,
 					);
 					bodyOffset = step.offset;
 					bodyCount += step.count;
 				}
-				body = cache.metaBody = {
+				body = {
 					shield: synthesizedShield,
+					shieldRevision,
 					buf: bodyBuf,
 					length: bodyOffset,
 					count: bodyCount,
 					rowOffsetsByIno: bodyOffsets,
 				};
+				if ((synthesizedShield?.revision.value ?? 0) === shieldRevision) cache.metaBody = body;
 			}
 			rowOffsetsByIno = body.rowOffsetsByIno;
 			const headerBuf = Buffer.allocUnsafe(METADATA_BINARY_HEADER_BYTES);
@@ -6008,7 +6075,7 @@ async function preserveLiveOverlayMetadata(
 			metaFd = -1;
 			renameSync(tempImage, image);
 		} else {
-			const maxRows = 3 + cache.rowsByIno.size + (synthesizedShield ? synthesizedShield.bySourceIno.size : 0);
+			const maxRows = 3 + cache.rowsByIno.size + (shieldBySource ? shieldBySource.size : 0);
 			const metaBuf = image ? Buffer.allocUnsafe(METADATA_BINARY_HEADER_BYTES + maxRows * METADATA_BINARY_ROW_BYTES) : undefined;
 			let metaOffset = METADATA_BINARY_HEADER_BYTES;
 			let metaCount = 0;
@@ -6047,7 +6114,7 @@ async function preserveLiveOverlayMetadata(
 				if (metaBuf) {
 					const step = writeShieldOrBaseRow(
 						metaBuf, metaOffset, 0, row,
-						synthesizedShield?.bySourceIno.get(row.ino), liveSources?.get(row.ino),
+						shieldBySource?.get(row.ino), liveSources?.get(row.ino),
 						overlayRootStat.ino, recordSourceStatOffset,
 					);
 					metaOffset = step.offset;
@@ -6076,7 +6143,7 @@ async function preserveLiveOverlayMetadata(
 		const exact = extraMappings.get(`${stat.dev}:${stat.ino}`);
 		if (exact) return exact;
 		if (!native || stat.dev !== overlayDev) return undefined;
-		const shielded = synthesizedShield?.byShieldIno.get(stat.ino) ?? synthesizedShield?.bySourceIno.get(stat.ino);
+		const shielded = shieldByShield?.get(stat.ino) ?? shieldBySource?.get(stat.ino);
 		if (shielded) {
 			const hit = cache.rowsByIno.get(shielded.sourceIno);
 			if (!hit) return undefined;

@@ -39,6 +39,7 @@ import type {
 	ExecutionScope,
 	ExecutionWorldStorageControl,
 	ToolProcessInvocation,
+	UnadoptableScope,
 	WorldReuseMetrics,
 } from "./execution-world.ts";
 import {
@@ -409,14 +410,18 @@ interface DomainExecution {
 	readonly resume: () => void;
 	readonly exit: Promise<number>;
 }
+interface UnadoptableNotice {
+	readonly reason: string;
+	readonly scope: UnadoptableScope;
+}
 interface LiveRequestWatcher {
 	readonly pid?: number;
 	readonly ancestors: readonly number[];
-	readonly probe: () => Promise<string | undefined>;
+	readonly probe: () => Promise<UnadoptableNotice | undefined>;
 }
 interface DescendantUnadoptable {
 	readonly ancestors: readonly number[];
-	readonly reason: string;
+	readonly notice: UnadoptableNotice;
 }
 function isDescendantWatcher(child: { readonly ancestors: readonly number[] }, ancestor: { readonly pid?: number }): boolean {
 	return ancestor.pid === undefined || child.ancestors.includes(ancestor.pid);
@@ -1989,7 +1994,10 @@ export class LinuxProcessReuseBackend {
 			: undefined;
 	}
 	async open(
-		input: Pick<ExecutionResourceContext, "onOperationAdopted" | "acceptOperationScope" | "onUnadoptable" | "onActorWait"> & {
+		input: Pick<
+			ExecutionResourceContext,
+			"onOperationAdopted" | "acceptOperationScope" | "onUnadoptable" | "onActorWait" | "onHandoffReady"
+		> & {
 			readonly adoptable?: boolean;
 			readonly inputs?: ResourceObjectInputs;
 			readonly takeInputs?: () => ResourceObjectInputs | undefined;
@@ -2141,7 +2149,7 @@ export class LinuxProcessReuseBackend {
 				session.metadata.clear();
 				session.sealing.capture = undefined;
 				session.sealing.transaction = undefined;
-				session.hostWalk = undefined;
+				session.hostFileCache.clear();
 				session.inputProofs = undefined;
 				session.inputs = undefined;
 				session.pendingCertificates.clear();
@@ -2192,6 +2200,7 @@ export class LinuxProcessReuseBackend {
 			};
 			const seal = (_changes: readonly SandboxWorkspaceChange[] = []) => {
 				if (phase.kind !== "sealing") {
+					session.sealing.handoffReady = session.adoptable && session.incompleteReasons.size === 0;
 					const dispatch = phase.kind === "active" ? phase.dispatch : undefined;
 					phase = {
 						kind: "sealing",
@@ -2514,19 +2523,19 @@ export class LinuxProcessReuseBackend {
 				topLevelEvidence: undefined as DynamicDependencyCertificate | undefined,
 				privateSince: undefined as number | undefined,
 				hostStartVersion: undefined as bigint | undefined,
+				handoffReady: false,
 			},
 			hostProof,
-			restoredExecPids: new Set<number>(),
 			hostReads: undefined as Promise<FilesystemReadView> | undefined,
-			hostWalk: undefined as
-				| {
-						readonly entry: (target: string) => Promise<Awaited<ReturnType<typeof captureFilesystemEntry>>>;
-						readonly input: (target: string) => Promise<Awaited<ReturnType<typeof captureFilesystemEntry>> | undefined>;
-						readonly object: (
-							args: readonly [string, DependencyRole, boolean, boolean, boolean, boolean],
-						) => Promise<DynamicDependency | undefined>;
-				  }
-				| undefined,
+			hostFileCache: new Map<
+				string,
+				{
+					readonly dependency: Extract<DynamicDependency, { kind: "file" }>;
+					readonly dev: bigint;
+					readonly ino: bigint;
+					readonly observedVersion: bigint;
+				}
+			>(),
 			pendingCertificates: new Map<Sha256Digest, ProcessProvenanceCertificate>(),
 			inputProofs: sharedWalk((key: string) =>
 				captureInputProof(path.join(processRoot, "private", "writes", "inputs", key)),
@@ -2537,6 +2546,9 @@ export class LinuxProcessReuseBackend {
 			resources,
 			privateStructure,
 		};
+		input.onHandoffReady?.(
+			() => session.sealing.handoffReady && session.adoptable && session.incompleteReasons.size === 0,
+		);
 		input.onActorWait?.((waitSignal) => {
 			const stallMs = speculativeConfig().processReuse.joinStallMs;
 			let lastActivity: { cpuUsec: bigint; processCount: number; sinceMs: number } | undefined;
@@ -2544,8 +2556,8 @@ export class LinuxProcessReuseBackend {
 				() => !waitSignal.aborted && !session.signal.aborted && session.incompleteReasons.size === 0,
 				async () => {
 					for (const watcher of [...session.liveAdoptability]) {
-						const reason = await watcher.probe();
-						if (reason) return markSessionUnadoptable(session, reason), true;
+						const notice = await watcher.probe();
+						if (notice) return markSessionUnadoptable(session, notice.reason, notice.scope), true;
 					}
 					if (stallMs > 0) {
 						const current = session.domain.activity();
@@ -2564,7 +2576,7 @@ export class LinuxProcessReuseBackend {
 									sinceMs: now,
 								};
 							} else if (now - lastActivity.sinceMs >= stallMs) {
-								markSessionUnadoptable(session, "process_stalled");
+								markSessionUnadoptable(session, "process_stalled", "terminate");
 								return true;
 							}
 						}
@@ -2743,7 +2755,6 @@ export class LinuxProcessReuseBackend {
 		if (!receipt) return native;
 		const route = receipt.split("\0");
 		if (route[0] === "R" || route[0] === "r") {
-			session.restoredExecPids.add(held.pid);
 			return native;
 		}
 		if (route[0] !== "B") return native;
@@ -3011,7 +3022,7 @@ export class LinuxProcessReuseBackend {
 				if (acquired.kind !== "work") throw new Error("process work reservation failed");
 				this.add(session, outlet ? "wholeCommandMisses" : "misses");
 				const priorUnadoptable = this.unadoptableWeakKeys.get(weakKey);
-				if (priorUnadoptable && session.invocation) markSessionUnadoptable(session, priorUnadoptable);
+				if (priorUnadoptable && session.invocation) markSessionUnadoptable(session, priorUnadoptable, "whole_only");
 				try {
 					TimelineInterval.group(preparation, session);
 					recordProcessDependency(session, ownedDependency(preparation), domain?.pid);
@@ -3114,7 +3125,7 @@ export class LinuxProcessReuseBackend {
 						const checkedListings = new Set<string>();
 						const checkedMetadata = new Set<string>();
 						const selfAncestors = domain?.ancestors ?? [];
-						const probeSelfUnadoptable = async (): Promise<string | undefined> => {
+						const probeSelfUnadoptable = async (): Promise<UnadoptableNotice | undefined> => {
 							if (probeStopped || session.signal.aborted || work.signal.aborted) return undefined;
 							try {
 								const snap = await tail.read();
@@ -3128,7 +3139,10 @@ export class LinuxProcessReuseBackend {
 									if (blocking.includes("trace_incomplete") && snap.incompleteReasons?.size)
 										details.push([...snap.incompleteReasons].join(","));
 									const suffix = details.length ? `(${details.join(";")})` : "";
-									return `taint:${blocking.join(",")}${suffix}`;
+									return {
+										reason: `taint:${blocking.join(",")}${suffix}`,
+										scope: blocking.includes("trace_incomplete") ? "terminate" : "whole_only",
+									};
 								}
 								const processCfg = speculativeConfig().processReuse;
 								const stableDevices = processCfg.stableDevices;
@@ -3144,7 +3158,7 @@ export class LinuxProcessReuseBackend {
 								};
 								while (checkedWriteIndex < snap.writes.length) {
 									const write = snap.writes[checkedWriteIndex++]!;
-									if (!write.paths?.length) return "taint:unresolved_write";
+									if (!write.paths?.length) return { reason: "taint:unresolved_write", scope: "whole_only" };
 									for (const rawTarget of write.paths) {
 										const target = path.posix.resolve(rawTarget);
 										if (excludedWorkspacePath(target)) {
@@ -3153,7 +3167,7 @@ export class LinuxProcessReuseBackend {
 												: target;
 											try {
 												lstatSync(hostExcluded, { bigint: true });
-												return `top_evidence:mutable:${target}`;
+												return { reason: `top_evidence:mutable:${target}`, scope: "whole_only" };
 											} catch {
 												continue;
 											}
@@ -3169,7 +3183,7 @@ export class LinuxProcessReuseBackend {
 										try {
 											const hostStat = lstatSync(target, { bigint: true });
 											if (!hostStat.isFile() && !hostStat.isDirectory() && !hostStat.isSymbolicLink())
-												return `external_write:${target}`;
+												return { reason: `external_write:${target}`, scope: "whole_only" };
 											if ((hostStat.isFile() || hostStat.isSymbolicLink()) && since > 0 && Number(hostStat.ctimeMs) > since) {
 												let matchesOwn = false;
 												try {
@@ -3181,7 +3195,7 @@ export class LinuxProcessReuseBackend {
 												} catch {
 													/* Not yet materialized in private upper; verify conservatively. */
 												}
-												if (!matchesOwn) return `external_write:${target}`;
+												if (!matchesOwn) return { reason: `external_write:${target}`, scope: "whole_only" };
 											}
 										} catch {
 											/* Missing or unreadable external path is verified at seal time. */
@@ -3190,7 +3204,7 @@ export class LinuxProcessReuseBackend {
 								}
 								if (!processCfg.contentAddressedPaths.length && processCfg.volatilePaths.length) {
 									let inputsRead = false;
-									const checkVolatile = (rawPath: string, listed: boolean): string | undefined => {
+									const checkVolatile = (rawPath: string, listed: boolean): UnadoptableNotice | undefined => {
 										const target = path.posix.resolve(rawPath);
 										if (
 											!containsAnyFilesystemPath(processCfg.volatilePaths, target) ||
@@ -3210,7 +3224,7 @@ export class LinuxProcessReuseBackend {
 										try {
 											const hostStat = lstatSync(target, { bigint: true });
 											if (hostStat.isFile() || (listed && hostStat.isDirectory()))
-												return `top_evidence:mutable:${target}`;
+												return { reason: `top_evidence:mutable:${target}`, scope: "whole_only" };
 										} catch {
 											/* Absent or private volatile path is verified at seal time. */
 										}
@@ -3219,14 +3233,14 @@ export class LinuxProcessReuseBackend {
 									for (const rawRead of snap.readPaths ?? []) {
 										if (checkedReads.has(rawRead)) continue;
 										checkedReads.add(rawRead);
-										const reason = checkVolatile(rawRead, Boolean(snap.listedPaths?.has(rawRead)));
-										if (reason) return reason;
+										const notice = checkVolatile(rawRead, Boolean(snap.listedPaths?.has(rawRead)));
+										if (notice) return notice;
 									}
 									for (const rawListed of snap.listedPaths ?? []) {
 										if (checkedListings.has(rawListed)) continue;
 										checkedListings.add(rawListed);
-										const reason = checkVolatile(rawListed, true);
-										if (reason) return reason;
+										const notice = checkVolatile(rawListed, true);
+										if (notice) return notice;
 									}
 								}
 								for (const rawChanged of snap.metadataChangedPaths ?? []) {
@@ -3242,7 +3256,7 @@ export class LinuxProcessReuseBackend {
 										continue;
 									try {
 										lstatSync(target, { bigint: true });
-										return `metadata_changed:${target}`;
+										return { reason: `metadata_changed:${target}`, scope: "terminate" };
 									} catch {
 										/* Vanished private object or unreadable path is verified at seal time. */
 									}
@@ -3256,30 +3270,30 @@ export class LinuxProcessReuseBackend {
 									errorMessage(error) === "execution trace closed"
 								)
 									return undefined;
-								return `trace:${errorMessage(error)}`;
+								return { reason: `trace:${errorMessage(error)}`, scope: "terminate" };
 							}
 						};
 						let watcher!: LiveRequestWatcher;
-						const recordHostUnadoptable = (reason: string) => {
-							if (domain) session.descendantUnadoptable.push({ ancestors: selfAncestors, reason });
+						const recordHostUnadoptable = (reason: string, scope: UnadoptableScope) => {
+							if (domain) session.descendantUnadoptable.push({ ancestors: selfAncestors, notice: { reason, scope } });
 						};
-						const failRunningHandoff = (reason: string) => {
+						const failRunningHandoff = (notice: UnadoptableNotice) => {
 							stopLiveHandoffWatch?.();
 							stopLiveHandoffWatch = undefined;
-							if (session.invocation) markSessionUnadoptable(session, reason);
+							if (session.invocation) markSessionUnadoptable(session, notice.reason, notice.scope);
 							this.handoffs.complete(weakKey, work);
-							if (!domain && (reason.startsWith("trace:") || reason === "input_changed")) session.controller.abort();
+							if (!domain && notice.scope === "terminate") session.controller.abort();
 						};
-						const probeLiveUnadoptable = async (): Promise<string | undefined> => {
-							const ownReason = await probeSelfUnadoptable();
-							if (ownReason) return ownReason;
+						const probeLiveUnadoptable = async (): Promise<UnadoptableNotice | undefined> => {
+							const ownNotice = await probeSelfUnadoptable();
+							if (ownNotice) return ownNotice;
 							for (const prior of session.descendantUnadoptable) {
-								if (isDescendantWatcher(prior, watcher)) return prior.reason;
+								if (isDescendantWatcher(prior, watcher)) return prior.notice;
 							}
 							for (const candidate of [...session.liveAdoptability]) {
 								if (candidate !== watcher && isDescendantWatcher(candidate, watcher)) {
-									const childReason = await candidate.probe();
-									if (childReason) return childReason;
+									const childNotice = await candidate.probe();
+									if (childNotice) return childNotice;
 								}
 							}
 							return undefined;
@@ -3292,19 +3306,19 @@ export class LinuxProcessReuseBackend {
 						session.liveAdoptability.add(watcher);
 						const advancing = (advance = async () => true) =>
 							this.handoffs.observeRunning(weakKey, work, async () => {
-								const reason = await probeLiveUnadoptable();
-								if (reason) return failRunningHandoff(reason), false;
+								const notice = await probeLiveUnadoptable();
+								if (notice) return failRunningHandoff(notice), false;
 								const stale = await (inputCheck ??= changedInput().catch(() => true).finally(() => { inputCheck = undefined; }));
-								if (stale) return failRunningHandoff("input_changed"), false;
+								if (stale) return failRunningHandoff({ reason: "input_changed", scope: "terminate" }), false;
 								stopLiveHandoffWatch ??= watchLiveAdoptability(
 									() => !session.signal.aborted && !work.signal.aborted,
 									async () => {
-										const liveReason = await probeLiveUnadoptable();
-										if (liveReason) return failRunningHandoff(liveReason), true;
+										const liveNotice = await probeLiveUnadoptable();
+										if (liveNotice) return failRunningHandoff(liveNotice), true;
 										const hostDelta = session.workspace.sourceChanges?.();
 										if (hostDelta && (hostDelta.uncertain || hostDelta.paths.length > 0)) {
 											const becameStale = await (inputCheck ??= changedInput().catch(() => true).finally(() => { inputCheck = undefined; }));
-											if (becameStale) return failRunningHandoff("input_changed"), true;
+											if (becameStale) return failRunningHandoff({ reason: "input_changed", scope: "terminate" }), true;
 										}
 										return false;
 									},
@@ -3442,7 +3456,7 @@ export class LinuxProcessReuseBackend {
 												}
 											}
 										}
-										await collectRestoredExecPids(session);
+										const restoredExecs = await readRestoredExecs(session.interposition);
 										const enclosingCreatedDirs = domain
 											? (await domain.parentTrace.read()).createdDirs
 											: undefined;
@@ -3455,7 +3469,7 @@ export class LinuxProcessReuseBackend {
 											privateUpper: privateUpper(session),
 											dispatcherSocket: session.boundary.endpoint,
 											...(gitEphemeral?.size ? { ephemeralPaths: gitEphemeral } : {}),
-											...(session.restoredExecPids.size ? { restoredExecPids: session.restoredExecPids } : {}),
+											...(restoredExecs.size ? { restoredExecs } : {}),
 											...(enclosingCreatedDirs?.size ? { enclosingCreatedDirs } : {}),
 											fileEvidence: (line) => {
 												const owner = session.fileEvidence.get(line);
@@ -3629,8 +3643,8 @@ export class LinuxProcessReuseBackend {
 							if (observation.incompleteReasons.length) {
 								this.setError(session, `trace:${observation.incompleteReasons.join(",")}`);
 								for (const reason of structuralIncomplete) {
-									markSessionUnadoptable(session, `nested_trace:${reason}`);
-									recordHostUnadoptable(`nested_trace:${reason}`);
+									markSessionUnadoptable(session, `nested_trace:${reason}`, "terminate");
+									recordHostUnadoptable(`nested_trace:${reason}`, "terminate");
 								}
 							}
 							const structuralObservation: ExecutionObservation = outputOnlyIncomplete
@@ -3689,10 +3703,13 @@ export class LinuxProcessReuseBackend {
 								if (earlyBlockingTaints.includes("trace_incomplete") && earlyIncomplete.length)
 									details.push(earlyIncomplete.slice(0, speculativeConfig().processReuse.diagnosticReasons).join(","));
 								const reason = `taint:${earlyBlockingTaints.join(",")}${details.length ? `(${details.join(";")})` : ""}`;
-								if (session.invocation) markSessionUnadoptable(session, reason);
+								const scope: UnadoptableScope = earlyBlockingTaints.includes("trace_incomplete")
+									? "terminate"
+									: "whole_only";
+								if (session.invocation) markSessionUnadoptable(session, reason, scope);
 								// Wake any Actor waiting on this child handoff immediately rather than after dependency capture.
 								this.handoffs.complete(weakKey, work);
-								recordHostUnadoptable(reason);
+								recordHostUnadoptable(reason, scope);
 							}
 							if (!outlet && earlyBlockingTaints.length > 0) {
 								if (structuralObservation.complete) own.observation = structuralObservation;
@@ -3805,9 +3822,9 @@ export class LinuxProcessReuseBackend {
 										reason.startsWith("denied:") ||
 										reason.startsWith("external_write:")
 									) {
-										if (outlet) markSessionUnadoptable(session, `top_evidence:${reason}`);
+										if (outlet) markSessionUnadoptable(session, `top_evidence:${reason}`, "whole_only");
 										else if (reason.startsWith("denied:")) {
-											recordHostUnadoptable(`top_evidence:${reason}`);
+											recordHostUnadoptable(`top_evidence:${reason}`, "whole_only");
 										} else if (reason.startsWith("external_write:")) {
 											const hostTarget = reason.slice("external_write:".length);
 											const since = session.sealing.privateSince ?? 0;
@@ -3817,7 +3834,7 @@ export class LinuxProcessReuseBackend {
 													(since > 0 && Number(hostStat.ctimeMs) > since) ||
 													(!hostStat.isFile() && !hostStat.isDirectory())
 												) {
-													recordHostUnadoptable(`top_evidence:${reason}`);
+													recordHostUnadoptable(`top_evidence:${reason}`, "whole_only");
 												}
 											} catch {
 												/* Private-only overlay path absent on host; enclosing outlet verifies surviving external writes. */
@@ -3833,8 +3850,8 @@ export class LinuxProcessReuseBackend {
 													/* Not shadowed in private/upper; enclosing seal cannot prove this host path. */
 												}
 												if (!inPrivateUpper) {
-													recordHostUnadoptable(`top_evidence:${reason}`);
-													if (session.invocation) markSessionUnadoptable(session, `top_evidence:${reason}`);
+													recordHostUnadoptable(`top_evidence:${reason}`, "whole_only");
+													if (session.invocation) markSessionUnadoptable(session, `top_evidence:${reason}`, "whole_only");
 												}
 											}
 										}
@@ -4025,7 +4042,7 @@ export class LinuxProcessReuseBackend {
 							// Its command captures the effects whole: what it observed joins the command's evidence, measured from the command's start.
 							if (unattributed?.complete && !unattributed.incompleteReasons.length)
 								writer!.observation = unattributed;
-							else markSessionUnadoptable(session, `nested_capture:${detail}`);
+							else markSessionUnadoptable(session, `nested_capture:${detail}`, "terminate");
 						}
 						const exit = exitOutcome(outcome);
 						return {
@@ -4904,15 +4921,10 @@ function reusedComputation(
 		TimelineInterval.unknownReuse(`${certificate.id}:${certificate.createdAt}`);
 	return { computation, shared: acquired?.waiting, reused: true };
 }
-function markSessionUnadoptable(session: ActiveSession, reason: string): void {
+function markSessionUnadoptable(session: ActiveSession, reason: string, scope: UnadoptableScope): void {
 	session.incompleteReasons.add(reason);
 	if (session.adoptable) {
-		session.onUnadoptable?.(reason, {
-			continuePartial:
-				reason.startsWith("external_write:") ||
-				reason.startsWith("top_evidence:") ||
-				(reason.startsWith("taint:") && !reason.includes("trace_incomplete")),
-		});
+		session.onUnadoptable?.(reason, scope);
 	}
 }
 function watchLiveAdoptability(
@@ -4950,12 +4962,12 @@ async function sealSessionEvidence(
 		taints: ["trace_incomplete"],
 	};
 	if (!capture.complete) {
-		markSessionUnadoptable(session, `top_capture:${capture.reason}`);
+		markSessionUnadoptable(session, `top_capture:${capture.reason}`, "terminate");
 		return [];
 	}
 	const effects = diffWorkspaceStructures(capture.before, capture.after, capture.changes, session.projection);
 	if (!effects.complete) {
-		markSessionUnadoptable(session, `top_effects:${effects.reason ?? "incomplete"}`);
+		markSessionUnadoptable(session, `top_effects:${effects.reason ?? "incomplete"}`, "terminate");
 		throw new Error(`top-level workspace effects are incomplete: ${effects.reason ?? "unknown"}`);
 	}
 	const committedChanges = sandboxWorkspaceChanges(session.sourceRoot, effects);
@@ -4983,7 +4995,7 @@ async function sealSessionEvidence(
 			) {
 				session.incompleteReasons.add(`top_evidence:${reason}`);
 			} else {
-				markSessionUnadoptable(session, `top_evidence:${reason}`);
+				markSessionUnadoptable(session, `top_evidence:${reason}`, "whole_only");
 			}
 		}
 		session.sealing.topLevelEvidence = {
@@ -4991,7 +5003,7 @@ async function sealSessionEvidence(
 			complete: evidence.complete && session.incompleteReasons.size === 0,
 		};
 	} catch (error) {
-		markSessionUnadoptable(session, `top_seal:${errorMessage(error)}`);
+		markSessionUnadoptable(session, `top_seal:${errorMessage(error)}`, "terminate");
 	}
 	return committedChanges;
 }
@@ -5056,54 +5068,67 @@ async function captureDependencies(
 	const processReuseCfg = speculativeConfig().processReuse;
 	const volatilePaths = processReuseCfg.volatilePaths;
 	const hasContentAddressed = processReuseCfg.contentAddressedPaths.length > 0;
-	let hostWalk = session.hostWalk;
-	if (!hostWalk) {
-		const entry = sharedWalk((target: string) => captureFilesystemEntry(target, undefined, hostReads));
-		const ignoreMissingOrDenied = (error: unknown) => {
-			if (missing(error)) return undefined;
-			const code = (error as NodeJS.ErrnoException | undefined)?.code;
-			if (code === "EACCES" || code === "EPERM") return "denied" as const;
-			throw error;
-		};
-		// The pathname walk resolves links once. Qualified prefixes are shared by every terminal input in this cut.
-		const input = sharedWalk(
-			async (target: string): Promise<Awaited<ReturnType<typeof entry>> | undefined> => {
-				if (containsAnyFilesystemPath(volatilePaths, target)) return;
-				const captured = await entry(target).catch(ignoreMissingOrDenied);
-				if (
-					!captured ||
-					captured === "denied" ||
-					(captured.info.uid !== 0n && captured.info.uid !== BigInt(process.getuid?.() ?? -1)) ||
-					captured.link !== undefined ||
-					(captured.info.mode & 18n) !== 0n ||
-					(!captured.info.isFile() && !captured.info.isDirectory())
-				)
-					return;
-				return target === path.dirname(target) || (await input(path.dirname(target)))
-					? captured
-					: undefined;
-			},
-		);
-		const object = sharedWalk(
-			async ([physical, role, listed, absent, safe, deniedAbsent]: readonly [string, DependencyRole, boolean, boolean, boolean, boolean]) => {
-				const captured = safe && !absent ? await input(physical) : undefined;
-				if (absent || captured)
-					return captureHostObjectDependency(physical, slash(physical), role, listed, captured?.info, hostReads);
-				if (deniedAbsent && safe && !containsAnyFilesystemPath(volatilePaths, physical)) {
-					const missingOnHost = await entry(physical).then(() => false, (error) => missing(error));
-					if (missingOnHost && (await input(path.dirname(physical))))
-						return captureHostObjectDependency(physical, slash(physical), role, false, undefined, hostReads);
+	// Dynamic path/symlink walks stay scoped to a single captureDependencies pass.
+	// Cross-execution host file digests may only be borrowed when hostProof continuity covers
+	// [min(observedVersion, hostStartVersion), seal].
+	const captureStartVersion = session.hostProof.version();
+	const hostEntry = sharedWalk((target: string) => captureFilesystemEntry(target, undefined, hostReads));
+	const ignoreMissingOrDenied = (error: unknown) => {
+		if (missing(error)) return undefined;
+		const code = (error as NodeJS.ErrnoException | undefined)?.code;
+		if (code === "EACCES" || code === "EPERM") return "denied" as const;
+		throw error;
+	};
+	// The pathname walk resolves links once per capture. Qualified prefixes are shared within this cut.
+	const hostInput = sharedWalk(
+		async (target: string): Promise<Awaited<ReturnType<typeof hostEntry>> | undefined> => {
+			if (containsAnyFilesystemPath(volatilePaths, target)) return;
+			const captured = await hostEntry(target).catch(ignoreMissingOrDenied);
+			if (
+				!captured ||
+				captured === "denied" ||
+				(captured.info.uid !== 0n && captured.info.uid !== BigInt(process.getuid?.() ?? -1)) ||
+				captured.link !== undefined ||
+				(captured.info.mode & 18n) !== 0n ||
+				(!captured.info.isFile() && !captured.info.isDirectory())
+			)
+				return;
+			return target === path.dirname(target) || (await hostInput(path.dirname(target)))
+				? captured
+				: undefined;
+		},
+	);
+	type CapturedHostObject = {
+		readonly dependency: DynamicDependency | undefined;
+		readonly borrowedFrom?: bigint;
+		readonly info?: BigIntStats;
+	};
+	const hostObject = sharedWalk(
+		async ([physical, role, listed, absent, safe, deniedAbsent]: readonly [string, DependencyRole, boolean, boolean, boolean, boolean]): Promise<CapturedHostObject> => {
+			const captured = safe && !absent ? await hostInput(physical) : undefined;
+			if (captured?.info.isFile() && hostStartVersion !== undefined) {
+				const cached = session.hostFileCache.get(physical);
+				if (cached && cached.dev === captured.info.dev && cached.ino === captured.info.ino) {
+					const dependency = cached.dependency.role === role ? cached.dependency : { ...cached.dependency, role };
+					return { dependency, borrowedFrom: cached.observedVersion, info: captured.info };
 				}
-				return undefined;
-			},
-			([physical, role, listed, absent, safe, deniedAbsent]) =>
-				`${role}\0${listed ? 1 : 0}\0${absent ? 1 : 0}\0${safe ? 1 : 0}\0${deniedAbsent ? 1 : 0}\0${physical}`,
-		);
-		hostWalk = session.hostWalk = { entry, input, object };
-	}
-	const hostEntry = hostWalk.entry;
-	const hostInput = hostWalk.input;
-	const hostObject = hostWalk.object;
+			}
+			if (absent || captured) {
+				const dependency = await captureHostObjectDependency(physical, slash(physical), role, listed, captured?.info, hostReads);
+				return { dependency, info: captured?.info };
+			}
+			if (deniedAbsent && safe && !containsAnyFilesystemPath(volatilePaths, physical)) {
+				const missingOnHost = await hostEntry(physical).then(() => false, (error) => missing(error));
+				if (missingOnHost && (await hostInput(path.dirname(physical)))) {
+					const dependency = await captureHostObjectDependency(physical, slash(physical), role, false, undefined, hostReads);
+					return { dependency };
+				}
+			}
+			return { dependency: undefined };
+		},
+		([physical, role, listed, absent, safe, deniedAbsent]) =>
+			`${role}\0${listed ? 1 : 0}\0${absent ? 1 : 0}\0${safe ? 1 : 0}\0${deniedAbsent ? 1 : 0}\0${physical}`,
+	);
 	const observed = observations.flatMap((part) => part.paths);
 	const locks = observations.flatMap((part) => part.locks ?? []);
 	const written = observations.flatMap((part) => part.written ?? []);
@@ -5728,44 +5753,147 @@ async function captureDependencies(
 			new Set([...hostPaths.values()].map((item) => item.physical)),
 			privateBefore,
 		);
-		const directHostDeps: DynamicDependency[] = [];
+		const directHostEntries: Array<{
+			readonly physical: string;
+			readonly role: DependencyRole;
+			readonly listed: boolean;
+			readonly absent: boolean;
+			readonly safe: boolean;
+			readonly deniedAbsent: boolean;
+			dependency: DynamicDependency;
+			borrowedFrom?: bigint;
+			info?: BigIntStats;
+		}> = [];
 		for (const captured of await mapFilesystem(
 			[...hostPaths.values()],
-			async ({ physical, role, listed, absent, safe, deniedAbsent }) => {
+			async (item) => {
+				const { physical, role, listed, absent, safe, deniedAbsent } = item;
 				try {
 					if (images.has(physical))
 						return {
-							physical,
-							fromImage: true,
+							item,
+							fromImage: true as const,
 							value: images
 								.get(physical)
 								?.map((dependency) => (dependency.kind === "file" ? { ...dependency, role } : dependency)),
 						};
-					const dependency = await hostObject([physical, role, listed, absent, safe, deniedAbsent]);
-					return { physical, fromImage: false, value: dependency && [dependency] };
+					const resolved = await hostObject([physical, role, listed, absent, safe, deniedAbsent]);
+					return { item, fromImage: false as const, resolved };
 				} catch (error) {
-					return { physical, fromImage: false, error };
+					return { item, fromImage: false as const, error };
 				}
 			},
 		)) {
 			if ("error" in captured) {
 				taints.add("trace_incomplete");
-				add(undefined, `capture:${captured.physical}:${errorMessage(captured.error)}`);
-			} else if (captured.value) {
-				for (const dependency of captured.value) {
+				add(undefined, `capture:${captured.item.physical}:${errorMessage(captured.error)}`);
+			} else if (captured.fromImage) {
+				if (captured.value) {
+					for (const dependency of captured.value) add(dependency);
+				} else {
+					taints.add("mutable_input");
+					add(undefined, `mutable:${captured.item.physical}`);
+				}
+			} else if (captured.resolved.dependency) {
+				const dependency = captured.resolved.dependency;
+				if (dependency.kind === "file") {
+					directHostEntries.push({
+						...captured.item,
+						dependency,
+						borrowedFrom: captured.resolved.borrowedFrom,
+						info: captured.resolved.info,
+					});
+				} else {
 					add(dependency);
-					if (!captured.fromImage && dependency.kind === "file") directHostDeps.push(dependency);
 				}
 			} else {
 				taints.add("mutable_input");
-				add(undefined, `mutable:${captured.physical}`);
+				add(undefined, `mutable:${captured.item.physical}`);
 			}
 		}
-		if (directHostDeps.length > 0 && hostStartVersion !== undefined) {
-			const continuity = session.hostProof.verifySince(hostStartVersion, directHostDeps, (target) => target);
-			if (!continuity.valid) {
+		if (directHostEntries.length > 0) {
+			if (hostStartVersion === undefined) {
 				taints.add("mutable_input");
-				incompleteReasons.add(`host_input_continuity:${continuity.reason ?? "changed"}`);
+				incompleteReasons.add("host_input_continuity:missing_start_version");
+				for (const item of directHostEntries) add(item.dependency);
+			} else {
+				const borrowed = directHostEntries.filter((item) => item.borrowedFrom !== undefined);
+				let fresh = directHostEntries.filter((item) => item.borrowedFrom === undefined);
+				let valid = true;
+				if (borrowed.length > 0) {
+					let minSince = hostStartVersion;
+					for (const item of borrowed) {
+						if (item.borrowedFrom! < minSince) minSince = item.borrowedFrom!;
+					}
+					const borrowedCheck = session.hostProof.verifySince(
+						minSince,
+						borrowed.map((item) => item.dependency),
+						(target) => target,
+					);
+					if (!borrowedCheck.valid) {
+						// Drop stale cached digests and re-capture from disk; the subsequent check against
+						// hostStartVersion still fails closed if any change occurred during this execution.
+						for (const item of borrowed) session.hostFileCache.delete(item.physical);
+						const recaptured = await mapFilesystem(borrowed, async (item) => {
+							try {
+								const info = await captureFilesystemEntry(item.physical, undefined, hostReads);
+								if (!info.info.isFile()) return { item, dependency: undefined as DynamicDependency | undefined };
+								const dependency = await captureHostObjectDependency(
+									item.physical,
+									slash(item.physical),
+									item.role,
+									item.listed,
+									info.info,
+									hostReads,
+								);
+								return { item, dependency, info: info.info };
+							} catch (error) {
+								return { item, error };
+							}
+						});
+						const allToVerify: typeof directHostEntries = [...fresh];
+						for (const rec of recaptured) {
+							if ("error" in rec) {
+								valid = false;
+								taints.add("trace_incomplete");
+								add(undefined, `capture:${rec.item.physical}:${errorMessage(rec.error)}`);
+							} else if (rec.dependency?.kind === "file") {
+								rec.item.dependency = rec.dependency;
+								rec.item.borrowedFrom = undefined;
+								rec.item.info = rec.info;
+								allToVerify.push(rec.item);
+							} else {
+								valid = false;
+								taints.add("mutable_input");
+								add(undefined, `mutable:${rec.item.physical}`);
+							}
+						}
+						fresh = allToVerify;
+					}
+				}
+				if (valid && fresh.length > 0) {
+					const continuity = session.hostProof.verifySince(
+						hostStartVersion,
+						fresh.map((item) => item.dependency),
+						(target) => target,
+					);
+					if (!continuity.valid) {
+						valid = false;
+						taints.add("mutable_input");
+						incompleteReasons.add(`host_input_continuity:${continuity.reason ?? "changed"}`);
+					}
+				}
+				for (const item of directHostEntries) {
+					add(item.dependency);
+					if (valid && item.borrowedFrom === undefined && item.dependency.kind === "file" && item.info && captureStartVersion !== undefined) {
+						session.hostFileCache.set(item.physical, {
+							dependency: item.dependency,
+							dev: item.info.dev,
+							ino: item.info.ino,
+							observedVersion: captureStartVersion,
+						});
+					}
+				}
 			}
 		}
 	}
@@ -5942,21 +6070,29 @@ async function capturePrivateVersions(session: ActiveSession) {
 		}
 	}
 }
-async function collectRestoredExecPids(session: ActiveSession) {
-	const interposition = session.interposition;
-	if (!interposition) return;
-	const dir = path.dirname(interposition);
-	const prefix = `${path.basename(interposition)}.route.`;
-	const names = await readdir(dir).catch(() => [] as string[]);
-	for (const name of names) {
-		if (!name.startsWith(prefix)) continue;
-		const pid = Number(name.slice(prefix.length));
-		if (!Number.isInteger(pid) || pid <= 0 || session.restoredExecPids.has(pid)) continue;
-		const first = await readFile(path.join(dir, name)).catch(() => undefined);
-		if (first && first.length >= 2 && (first[0] === 0x52 || first[0] === 0x72) && first[1] === 0) {
-			session.restoredExecPids.add(pid);
+async function readRestoredExecs(
+	interposition: string | undefined,
+): Promise<Map<bigint, { readonly pid: number; readonly previous: number; readonly conflict?: boolean }>> {
+	const result = new Map<bigint, { readonly pid: number; readonly previous: number; readonly conflict?: boolean }>();
+	if (!interposition) return result;
+	const text = await readFile(`${interposition}.route.restored`, "utf8").catch(() => "");
+	if (!text) return result;
+	for (const line of text.split("\n")) {
+		if (!line) continue;
+		const match = /^([0-9a-f]{16}) (\d+) (\d+)$/.exec(line);
+		if (!match) continue;
+		const execId = BigInt(`0x${match[1]}`);
+		const pid = Number(match[2]);
+		const previous = Number(match[3]);
+		const existing = result.get(execId);
+		if (existing) {
+			if (existing.pid !== pid || existing.previous !== previous)
+				result.set(execId, { pid: existing.pid, previous: existing.previous, conflict: true });
+		} else {
+			result.set(execId, { pid, previous });
 		}
 	}
+	return result;
 }
 /** The execution domain owns each original input proof; working versions are checked separately at each boundary. */
 async function captureInputProof(directory: string) {

@@ -904,6 +904,8 @@ static void restore_elf_execfn(pid_t pid, pid_t previous, const char *route_pref
     INITIAL_STACK_CHUNK_WORDS = 512,
     NEXT_STACK_CHUNK_WORDS = 1024,
     MAX_ARGC_WORDS = 65536,
+    EXEC_ID_HEX_LEN = 16,
+    RESTORED_LOG_ENTRY_BYTES = 64,
   };
   static const char PROC_SELF_FD_PREFIX[] = "/proc/self/fd/";
   const size_t proc_self_fd_len = sizeof(PROC_SELF_FD_PREFIX) - 1;
@@ -935,6 +937,23 @@ static void restore_elf_execfn(pid_t pid, pid_t previous, const char *route_pref
   if (!nul2 || invoked_len == 0 || invoked_len >= MAX_INVOKED_PATH_BYTES) {
     close(fd);
     return;
+  }
+  const char *comm = nul2 + 1;
+  char *nul3 = comm < route + n ? memchr(comm, '\0', (size_t)((route + n) - comm)) : NULL;
+  const char *cwd = nul3 ? nul3 + 1 : NULL;
+  char *nul4 = cwd && cwd < route + n ? memchr(cwd, '\0', (size_t)((route + n) - cwd)) : NULL;
+  const char *exec_id = nul4 ? nul4 + 1 : NULL;
+  char *nul5 = exec_id && exec_id < route + n ? memchr(exec_id, '\0', (size_t)((route + n) - exec_id)) : NULL;
+  if (!nul5 || (size_t)(nul5 - exec_id) != EXEC_ID_HEX_LEN) {
+    close(fd);
+    return;
+  }
+  for (size_t i = 0; i < EXEC_ID_HEX_LEN; i++) {
+    char c = exec_id[i];
+    if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
+      close(fd);
+      return;
+    }
   }
   struct user_regs_struct regs;
   const uint64_t stack_align_mask = (uint64_t)(STACK_ALIGN_BYTES - 1);
@@ -1077,6 +1096,19 @@ static void restore_elf_execfn(pid_t pid, pid_t previous, const char *route_pref
       char done = route[0] == 'P' ? 'R' : 'r';
       if (pwrite(fd, &done, 1, 0) != 1)
         (void)0;
+      char log_path[PATH_MAX];
+      if (snprintf(log_path, sizeof(log_path), "%srestored", route_prefix) < (int)sizeof(log_path)) {
+        int log_fd = open(log_path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0600);
+        if (log_fd >= 0) {
+          char entry[RESTORED_LOG_ENTRY_BYTES];
+          int entry_len = snprintf(entry, sizeof(entry), "%.*s %d %d\n", (int)EXEC_ID_HEX_LEN, exec_id, (int)pid, (int)previous);
+          if (entry_len > 0 && entry_len < (int)sizeof(entry)) {
+            if (write(log_fd, entry, (size_t)entry_len) != entry_len)
+              (void)0;
+          }
+          close(log_fd);
+        }
+      }
     }
   }
   free(words);

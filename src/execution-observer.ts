@@ -99,8 +99,8 @@ export interface ExecutionObservationOptions {
 	readonly outputEndpoints?: readonly string[];
 	/** Paths proven to be exclusively created and removed within this execution with zero net host effect. */
 	readonly ephemeralPaths?: ReadonlySet<string>;
-	/** PIDs whose ELF descriptor launch had user-stack AT_EXECFN restored before entry by held-exec. */
-	readonly restoredExecPids?: ReadonlySet<number>;
+	/** Per-exec AT_EXECFN restoration proofs recorded by held-exec, keyed by broker seccomp notification ID. */
+	readonly restoredExecs?: ReadonlyMap<bigint, { readonly pid: number; readonly previous: number; readonly conflict?: boolean }>;
 	/** Directories created earlier in the enclosing session trace (proving O_CREAT targets inside them are new). */
 	readonly enclosingCreatedDirs?: ReadonlySet<string>;
 }
@@ -260,6 +260,7 @@ type BinaryRecord = {
 	beforeExec?: BinaryRecord;
 	exec?: boolean;
 	projectedElf?: boolean;
+	projectedExecId?: bigint;
 };
 type TraceFile = { pid: number; lines: BinaryRecord[] };
 type StatObservation = {
@@ -542,8 +543,10 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 			}
 		} else if (kind === 21) (record.output ??= []).push(Buffer.from(body));
 		else if (kind === 25 && isExec(record.name)) {
-			if (size === 1 && body[0] === 1) record.projectedElf = true;
-			else if (!size) record.incomplete = "exec_projection_unproven";
+			if (size === 9 && body[0] === 1) {
+				record.projectedElf = true;
+				record.projectedExecId = body.readBigUInt64LE(1);
+			} else if (!size) record.incomplete = "exec_projection_unproven";
 			else throw new Error("unexpected execution frame " + kind);
 		}
 		else if (
@@ -1530,6 +1533,7 @@ export async function observeExecution(
 	const deferredEmptyXattrs: Array<{ readonly name: string; readonly target: string; readonly follow: boolean }> = [];
 	const projectedPids = new Set<number>();
 	const commRenamedPids = new Set<number>();
+	const claimedRestoredExecs = new Set<bigint>();
 	const checkProjectedProcAccess = (callerPid: number, target: string) => {
 		if (!projectedPids.size) return;
 		const match = /^\/proc\/(self|thread-self|\d+)\/(comm|auxv|stat|status)$/.exec(target);
@@ -1574,11 +1578,19 @@ export async function observeExecution(
 		}
 		if (name === "image") {
 			if (record.beforeExec?.projectedElf) {
-				const restored =
-					Boolean(options.restoredExecPids?.has(pid)) ||
-					Boolean(record.previous && options.restoredExecPids?.has(record.previous));
+				const execId = record.beforeExec.projectedExecId;
+				const proof = execId !== undefined ? options.restoredExecs?.get(execId) : undefined;
+				const restored = Boolean(
+					execId !== undefined &&
+						proof &&
+						!proof.conflict &&
+						!claimedRestoredExecs.has(execId) &&
+						proof.pid === pid &&
+						(record.previous === undefined || proof.previous === record.previous || proof.previous === pid),
+				);
 				if (!restored) incomplete.add("exec_projection_unproven");
 				else {
+					claimedRestoredExecs.add(execId!);
 					projectedPids.add(pid);
 					commRenamedPids.delete(pid);
 				}

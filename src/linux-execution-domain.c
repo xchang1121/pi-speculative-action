@@ -908,28 +908,6 @@ static long check_private_futex_vma(struct task_struct *task, struct vm_area_str
     ctx->ok = 1;
   return 1;
 }
-SEC("fexit/vfs_create")
-int created_regular_inode(unsigned long long *args) {
-  __u64 ret = 0;
-  if (bpf_get_func_ret(args, &ret) || (long)ret)
-    return 0;
-  __u64 owner = 0;
-  struct pi_domain_state *state = metadata_state(&owner);
-  if (!state)
-    return 0;
-  unsigned count = bpf_get_func_arg_cnt(args);
-  __u64 dentry_raw = 0;
-  if (count < 3 || bpf_get_func_arg(args, count - 3, &dentry_raw) || !dentry_raw)
-    return 0;
-  struct inode *inode = BPF_CORE_READ((struct dentry *)dentry_raw, d_inode);
-  if (!inode || (BPF_CORE_READ(inode, i_mode) & 0170000) != 0100000)
-    return 0;
-  struct pi_domain_record key = {1, BPF_CORE_READ(inode, i_sb, s_dev),
-                                 BPF_CORE_READ(inode, i_ino)};
-  if (key.second)
-    bpf_map_update_elem(&private_inodes, &key, &owner, BPF_ANY);
-  return 0;
-}
 SEC("fexit/get_futex_key")
 int observe_futex_key(unsigned long long *args) {
   __u64 owner = 0;
@@ -1765,7 +1743,19 @@ SEC("fexit/io_submit_one") int aio_exit(void *context) {
 }
 SEC("fentry/security_inode_init_security")
 int created_inode(unsigned long long *args) {
-  return inode_watch((void *)args[0], 64);
+  struct inode *inode = (void *)args[0];
+  if (inode && (BPF_CORE_READ(inode, i_mode) & 0170000) == 0100000) {
+    struct pi_domain_record key = {1, BPF_CORE_READ(inode, i_sb, s_dev),
+                                   BPF_CORE_READ(inode, i_ino)};
+    if (key.second) {
+      __u64 owner = 0;
+      if (metadata_state(&owner))
+        bpf_map_update_elem(&private_inodes, &key, &owner, BPF_ANY);
+      else
+        bpf_map_delete_elem(&private_inodes, &key);
+    }
+  }
+  return inode_watch(inode, 64);
 }
 SEC("fentry/security_file_permission")
 int permission(unsigned long long *args) {

@@ -86,13 +86,22 @@ interface DrafterCall {
 export interface DrafterPlanSnapshot {
 	readonly budget: DrafterBudgetSnapshot;
 }
+interface ContinuationSlot {
+	readonly token: symbol;
+	status: "pending" | "completed";
+}
+interface ContinuedRecord {
+	readonly context: Context;
+	readonly slots: Map<number, ContinuationSlot>;
+	treeBatchID?: string;
+}
 export function createDrafterPlanSource(
 	input: DrafterModelOptions & {
 		readonly sessionID: string;
 	},
 ) {
 	const batches = new WeakMap<GeneratorTurn, Promise<DrafterBatch | undefined>>();
-	const turnState = new WeakMap<GeneratorTurn, Map<string, { branches: number; context: Context }>>();
+	const turnState = new WeakMap<GeneratorTurn, Map<string, ContinuedRecord>>();
 	const continuedFor = (turn: GeneratorTurn) => {
 		let continued = turnState.get(turn);
 		if (!continued) turnState.set(turn, (continued = new Map()));
@@ -181,9 +190,10 @@ export function createDrafterPlanSource(
 		branchCount = 1,
 		branchGroup?: string,
 		branchIndex?: number,
-	): Promise<void> => {
+	): Promise<number> => {
 		const requestSignal =
 			signal && llmSignal ? AbortSignal.any([signal, llmSignal]) : (llmSignal ?? signal ?? turn.signal);
+		let issuedCount = 0;
 		await turn.request("drafter", depth ? "continuation" : "proposal", requestSignal, async (reqSignal, report) => {
 			const runSignal = llmSignal ? signal : reqSignal;
 			const members: (DrafterCall & {
@@ -237,7 +247,8 @@ export function createDrafterPlanSource(
 			);
 			if (!message) {
 				await issueChain;
-				return members.filter((m) => m.issued).length;
+				issuedCount = members.filter((m) => m.issued).length;
+				return issuedCount;
 			}
 			const calls = message.content.filter((item): item is AgentToolCall => item.type === "toolCall");
 			const uniqueIDs = new Set(calls.map((call) => call.id)).size === calls.length;
@@ -249,6 +260,7 @@ export function createDrafterPlanSource(
 			await issueChain;
 			if (!calls.length || !uniqueIDs || duplicateStreamedID) return 0;
 			if (runSignal?.aborted) return 0;
+			issuedCount = members.filter((m) => m.issued).length;
 			const results = members.map(async (member): Promise<CompletedCall | undefined> => {
 				if (!member.issued) return;
 				const result = await member.issued.run.completion;
@@ -281,33 +293,98 @@ export function createDrafterPlanSource(
 						scopedContSignal && baseLlmSignal
 							? AbortSignal.any([baseLlmSignal, scopedContSignal])
 							: (scopedContSignal ?? baseLlmSignal);
-					if (nextLlmSignal?.aborted || refuted?.aborted || (continued.get(contKey)?.branches ?? 0) >= 1) return;
-					const context = continuationContext(
-						batch.context,
-						message,
-						members.map((m) => m.result!.message),
-					);
-					continued.set(contKey, { branches: 1, context });
+					if (nextLlmSignal?.aborted || refuted?.aborted) return;
+					let record = continued.get(contKey);
+					if (record?.slots.has(0)) return;
+					if (!record) {
+						const context = continuationContext(
+							batch.context,
+							message,
+							members.map((m) => m.result!.message),
+						);
+						record = { context, slots: new Map() };
+						continued.set(contKey, record);
+					}
 					const nextAfter =
 						settled
 							.filter((item): item is CompletedCall => Boolean(item && item.effect !== "observation" && !item.effectFree))
 							.at(-1)?.run.runID ?? after;
-					await draft(
+					await runContinuationSlot(
 						turn,
-						{ ...batch, context },
-						refuted,
+						continued,
+						contKey,
+						record,
+						0,
+						{ ...batch, context: record.context },
 						group + "/" + calls.map((c) => c.id).join(",") + "/" + depth,
 						depth + 1,
 						nextAfter,
 						allowCascade,
 						nextLlmSignal,
+						refuted,
 						1,
+						undefined,
+						undefined,
 					);
 				};
 				void continueAfterActual().catch(() => {});
 			}
-			return members.filter((m) => m.issued).length;
+			return issuedCount;
 		});
+		return issuedCount;
+	};
+	const runContinuationSlot = async (
+		turn: GeneratorTurn,
+		continued: Map<string, ContinuedRecord>,
+		contKey: string,
+		record: ContinuedRecord,
+		slotIndex: number,
+		batch: DrafterBatch,
+		group: string,
+		depth: number,
+		after: string | undefined,
+		allowCascade: boolean,
+		llmSignal: AbortSignal | undefined,
+		refuted: AbortSignal | undefined,
+		branchCount: number,
+		branchGroup: string | undefined,
+		branchIndex: number | undefined,
+	): Promise<void> => {
+		if (record.slots.has(slotIndex)) return;
+		const slot: ContinuationSlot = { token: Symbol(), status: "pending" };
+		record.slots.set(slotIndex, slot);
+		let succeeded = false;
+		try {
+			const produced = await draft(
+				turn,
+				batch,
+				refuted,
+				group,
+				depth,
+				after,
+				allowCascade,
+				llmSignal,
+				branchCount,
+				branchGroup,
+				branchIndex,
+			);
+			succeeded = produced > 0 && !llmSignal?.aborted && !refuted?.aborted;
+		} finally {
+			const current = record.slots.get(slotIndex);
+			if (current?.token === slot.token) {
+				if (succeeded) {
+					current.status = "completed";
+				} else {
+					record.slots.delete(slotIndex);
+					if (slotIndex === 0 && record.treeBatchID && record.treeBatchID === branchGroup) {
+						record.treeBatchID = undefined;
+					}
+					if (record.slots.size === 0 && continued.get(contKey) === record) {
+						continued.delete(contKey);
+					}
+				}
+			}
+		}
 	};
 	const enabled = (turn: GeneratorTurn) =>
 		turn.settings.enabled &&
@@ -332,12 +409,9 @@ export function createDrafterPlanSource(
 		if (!batch || effectiveLlmSignal.aborted || refuted?.aborted || batch.budgetPolicy.drafterMaxDepth < 1) return;
 		const branches = Math.max(1, branchCount);
 		const continued = continuedFor(turn);
-		const prior = continued.get(contKey);
-		const startIndex = prior?.branches ?? 0;
-		if (startIndex >= branches) return;
-		const context =
-			prior?.context ??
-			continuationContext(
+		let record = continued.get(contKey);
+		if (!record) {
+			const context = continuationContext(
 				batch.context,
 				{
 					...fauxAssistantMessage([...calls], { stopReason: "toolUse" }),
@@ -347,11 +421,18 @@ export function createDrafterPlanSource(
 				},
 				[...results],
 			);
-		continued.set(contKey, { branches, context });
-		const batchGroupID = `${turn.startInput.turnID}:${group}:${contKey}`;
+			record = { context, slots: new Map() };
+			continued.set(contKey, record);
+		}
+		const missingSlots = Array.from({ length: branches }, (_, index) => index).filter(
+			(index) => !record.slots.has(index),
+		);
+		if (!missingSlots.length) return;
+		const createsTree = branches > 1 && missingSlots.includes(0);
+		if (createsTree) record.treeBatchID = `${turn.startInput.turnID}:${group}:${contKey}`;
+		const sharedTreeBatchID = branches > 1 ? record.treeBatchID : undefined;
 		await Promise.all(
-			Array.from({ length: branches - startIndex }, (_, offset) => {
-				const index = startIndex + offset;
+			missingSlots.map((index) => {
 				const temp =
 					temperature !== undefined
 						? temperature
@@ -360,18 +441,25 @@ export function createDrafterPlanSource(
 							: batch.options.temperature;
 				const options = temp === undefined ? batch.options : { ...batch.options, temperature: temp };
 				const branchGroup = branches > 1 ? `${group}:${index}` : group;
-				return draft(
+				// If slot 0 previously ran as a standalone single without creating a branch tree,
+				// additional slots must run independently rather than waiting on a non-existent slot 0.
+				const useTree = Boolean(sharedTreeBatchID);
+				return runContinuationSlot(
 					turn,
-					{ ...batch, context, options },
-					refuted,
+					continued,
+					contKey,
+					record,
+					index,
+					{ ...batch, context: record.context, options },
 					branchGroup,
 					1,
 					after,
 					false,
 					effectiveLlmSignal,
-					branches,
-					branches > 1 ? batchGroupID : undefined,
-					branches > 1 ? index : undefined,
+					refuted,
+					useTree ? branches : 1,
+					useTree ? sharedTreeBatchID : undefined,
+					useTree ? index : undefined,
 				);
 			}),
 		);

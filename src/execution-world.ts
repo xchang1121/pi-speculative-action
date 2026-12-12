@@ -726,16 +726,19 @@ export interface ExecutionOperationAdoption {
 	/** The exact successful-consumption receipt also passed to authoritative computation accounting. */
 	readonly computation?: TimelineDependency;
 }
+export type UnadoptableScope = "whole_only" | "branch_family" | "terminate";
 /** Backend resources remain scoped and revocable; discovery alone grants no adoption authority. */
 export interface ExecutionResourceContext {
 	readonly inputs?: (path?: string) => Iterable<object>;
 	readonly onInputSource?: (source: object) => void;
 	readonly onOperationAdopted?: (adoption: ExecutionOperationAdoption) => void;
 	readonly acceptOperationScope?: (scope: ExecutionScope, salvage?: boolean) => boolean;
-	/** Optional lifecycle hook: backend already proved this exclusive branch cannot be adopted whole. */
-	readonly onUnadoptable?: (reason: string, options?: { readonly continuePartial?: boolean }) => void;
+	/** Optional lifecycle hook: backend proved an evidence failure with an explicit invalidation scope. */
+	readonly onUnadoptable?: (reason: string, scope?: UnadoptableScope) => void;
 	/** Optional lifecycle hook: register a watcher activated while an Actor is waiting to adopt this run. */
 	readonly onActorWait?: (watch: (signal: AbortSignal) => (() => void) | void) => void;
+	/** Optional lifecycle hook: report whether this backend execution has entered a deliverable handoff stage. */
+	readonly onHandoffReady?: (ready: () => boolean) => void;
 }
 /** Input-only owners omit output and can serve proven queries, never the source action's result or effects. */
 export type WorldOutput<Output> =
