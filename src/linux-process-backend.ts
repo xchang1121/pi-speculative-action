@@ -139,6 +139,7 @@ import type {
 import {
 	byteStreamContextKey,
 	captureProcessContext,
+	captureProcessContextSync,
 	captureProcessScheduling,
 	checkReplayableDescriptors,
 	forkedProcessScheduling,
@@ -1413,6 +1414,7 @@ export class LinuxProcessReuseBackend {
 							},
 							record,
 							preBarrier,
+							proof,
 						);
 						if (decision.kind !== "replay") return decision;
 						return {
@@ -3962,6 +3964,7 @@ export class LinuxProcessReuseBackend {
 			includeStore,
 			signal = session?.signal,
 			skipInitialValidate = false,
+			parentProof,
 		}: {
 			session?: ActiveSession;
 			live?: readonly ProcessProvenanceCertificate[];
@@ -3970,6 +3973,7 @@ export class LinuxProcessReuseBackend {
 			includeStore?: boolean;
 			signal?: AbortSignal;
 			skipInitialValidate?: boolean;
+			parentProof?: ReturnType<typeof executionDomainProof>;
 		} = {},
 	): Promise<ReadyProcessPlan | undefined> {
 		if (!weakKeys.length) return;
@@ -3977,7 +3981,9 @@ export class LinuxProcessReuseBackend {
 		await using privateReads = session ? FilesystemReadView.ambient() : undefined;
 		let proof = session
 			? undefined
-			: executionDomainProof((await this.resolveReady()).collector, projection.sourceRoot);
+			: parentProof && !parentProof.reason && parentProof.root === projection.sourceRoot
+				? parentProof.snapshot()
+				: executionDomainProof((await this.resolveReady()).collector, projection.sourceRoot);
 		try {
 			// Proof reads belong to the caller's excluded lookup interval, even when file capture emits owned receipts.
 			const plan = (
@@ -4146,9 +4152,10 @@ export class LinuxProcessReuseBackend {
 		onReplay?: (info: ReplayedActorChild) => void,
 		passiveRecord?: ActorImageRecorder,
 		preBarrier = false,
+		parentProof?: ReturnType<typeof executionDomainProof>,
 	): Promise<HeldExecDecision> {
 		return withForegroundPriority(() =>
-			this.decideHeldExecInner(process, scope, record, parentSteps, onReplay, passiveRecord, preBarrier),
+			this.decideHeldExecInner(process, scope, record, parentSteps, onReplay, passiveRecord, preBarrier, parentProof),
 		);
 	}
 	private async decideHeldExecInner(
@@ -4159,6 +4166,7 @@ export class LinuxProcessReuseBackend {
 		onReplay?: (info: ReplayedActorChild) => void,
 		passiveRecord?: ActorImageRecorder,
 		preBarrier = false,
+		parentProof?: ReturnType<typeof executionDomainProof>,
 	): Promise<HeldExecDecision> {
 		const observation = this.observations.getStore();
 		let releaseLearning: (() => void) | undefined;
@@ -4386,6 +4394,7 @@ export class LinuxProcessReuseBackend {
 						excludedCertificates,
 						includeStore,
 						signal: process.signal,
+						parentProof,
 					}),
 			});
 			const acquired = result.kind === "hit" ? result : undefined;
@@ -4406,17 +4415,15 @@ export class LinuxProcessReuseBackend {
 				...(replay.outputStatusFlags ? { outputStatusFlags: replay.outputStatusFlags } : {}),
 				...(preBarrier
 					? {
-							verifyAfterBarrier: () =>
-								withForegroundPriority(async () => {
-									try {
-										const afterDescriptors = checkReplayableDescriptors(process.pid);
-										const afterContext = await captureProcessContext(process.pid, afterDescriptors, false);
-										if (afterContext.key !== snapshot.context.key) return false;
-										return Boolean(await replay.validate());
-									} catch {
-										return false;
-									}
-								}),
+							verifyAfterBarrier: () => {
+								try {
+									const afterDescriptors = checkReplayableDescriptors(process.pid);
+									const afterContext = captureProcessContextSync(process.pid, afterDescriptors, false);
+									return afterContext.key === snapshot.context.key;
+								} catch {
+									return false;
+								}
+							},
 						}
 					: {}),
 				validate: replay.validate,

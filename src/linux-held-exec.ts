@@ -268,196 +268,205 @@ export function executionDomainProof(
 ) {
 	const namespace = statSync("/proc/self/ns/mnt", { bigint: true });
 	const domain = collector.open();
-	let reason = domain.watch([root]) ?? "";
-	const since = domain.version();
-	if (since === undefined) reason ||= domain.failure || "observer_unavailable";
-	return {
-		get reason() {
-			return reason;
-		},
-		seal(
-			dependencies: readonly DynamicDependency[],
-			resolve: (target: string) => string | undefined,
-			ephemeralAbsences?: ReadonlySet<string>,
-		): () => boolean {
-			const objects = new Map<
-				string,
-				{
-					dev: bigint;
-					ino: bigint;
-					path: string;
-				}
-			>();
-			const bindings = new Map<
-				string,
-				{
-					dev: bigint;
-					ino: bigint;
-					contents: boolean;
-				}
-			>();
-			const lookedUp = new Map<
-				string,
-				{
-					dev: bigint;
-					ino: bigint;
-					hasSymlink: boolean;
-				}
-			>();
-			let supported = since !== undefined;
-			const observe = (target: string, contents: boolean): boolean => {
-				let first = true;
-				const visited: Array<{ path: string; dev: bigint; ino: bigint; isSymlink: boolean }> = [];
-				let ancestorHasSymlink = false;
-				for (;;) {
-					const previous = lookedUp.get(target);
-					if (previous) {
-						const key = `${previous.dev}:${previous.ino}`;
-						bindings.set(key, {
-							dev: previous.dev,
-							ino: previous.ino,
-							contents: bindings.get(key)?.contents || (first && contents),
-						});
-						if (first && contents) objects.set(key, { dev: previous.dev, ino: previous.ino, path: target });
-						ancestorHasSymlink = previous.hasSymlink;
-						break;
+	const initReason = domain.watch([root]) ?? "";
+	const bind = (since: bigint | undefined, initialReason: string, owned: boolean) => {
+		let reason = initialReason;
+		if (since === undefined) reason ||= domain.failure || "observer_unavailable";
+		return {
+			root,
+			get reason() {
+				return reason;
+			},
+			snapshot() {
+				if (domain.closed) return bind(undefined, "execution record owner is closed", false);
+				return bind(domain.version(), initReason, false);
+			},
+			seal(
+				dependencies: readonly DynamicDependency[],
+				resolve: (target: string) => string | undefined,
+				ephemeralAbsences?: ReadonlySet<string>,
+			): () => boolean {
+				const objects = new Map<
+					string,
+					{
+						dev: bigint;
+						ino: bigint;
+						path: string;
 					}
-					try {
-						const info = lstatSync(target, { bigint: true });
-						const key = `${info.dev}:${info.ino}`;
-						bindings.set(key, {
-							dev: info.dev,
-							ino: info.ino,
-							contents: bindings.get(key)?.contents || (first && contents),
-						});
-						if (first && contents) objects.set(key, { dev: info.dev, ino: info.ino, path: target });
-						visited.push({ path: target, dev: info.dev, ino: info.ino, isSymlink: info.isSymbolicLink() });
-					} catch (error) {
-						if (!["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
-						ancestorHasSymlink = true;
+				>();
+				const bindings = new Map<
+					string,
+					{
+						dev: bigint;
+						ino: bigint;
+						contents: boolean;
 					}
-					const parent = path.dirname(target);
-					if (target === parent) break;
-					target = parent;
-					first = false;
-				}
-				let hasSymlink = ancestorHasSymlink;
-				for (let index = visited.length - 1; index >= 0; index--) {
-					const item = visited[index]!;
-					hasSymlink = hasSymlink || item.isSymlink;
-					lookedUp.set(item.path, { dev: item.dev, ino: item.ino, hasSymlink });
-				}
-				return hasSymlink;
-			};
-			const locks: Array<{ readonly path: string; readonly exclusive: boolean }> = [];
-			try {
-				for (const input of dependencies) {
-					if (input.kind === "lock") {
-						const target = resolve(input.path);
-						if (!target) {
-							reason = "unmapped_path";
-							supported = false;
+				>();
+				const lookedUp = new Map<
+					string,
+					{
+						dev: bigint;
+						ino: bigint;
+						hasSymlink: boolean;
+					}
+				>();
+				let supported = since !== undefined;
+				const observe = (target: string, contents: boolean): boolean => {
+					let first = true;
+					const visited: Array<{ path: string; dev: bigint; ino: bigint; isSymlink: boolean }> = [];
+					let ancestorHasSymlink = false;
+					for (;;) {
+						const previous = lookedUp.get(target);
+						if (previous) {
+							const key = `${previous.dev}:${previous.ino}`;
+							bindings.set(key, {
+								dev: previous.dev,
+								ino: previous.ino,
+								contents: bindings.get(key)?.contents || (first && contents),
+							});
+							if (first && contents) objects.set(key, { dev: previous.dev, ino: previous.ino, path: target });
+							ancestorHasSymlink = previous.hasSymlink;
+							break;
+						}
+						try {
+							const info = lstatSync(target, { bigint: true });
+							const key = `${info.dev}:${info.ino}`;
+							bindings.set(key, {
+								dev: info.dev,
+								ino: info.ino,
+								contents: bindings.get(key)?.contents || (first && contents),
+							});
+							if (first && contents) objects.set(key, { dev: info.dev, ino: info.ino, path: target });
+							visited.push({ path: target, dev: info.dev, ino: info.ino, isSymlink: info.isSymbolicLink() });
+						} catch (error) {
+							if (!["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
+							ancestorHasSymlink = true;
+						}
+						const parent = path.dirname(target);
+						if (target === parent) break;
+						target = parent;
+						first = false;
+					}
+					let hasSymlink = ancestorHasSymlink;
+					for (let index = visited.length - 1; index >= 0; index--) {
+						const item = visited[index]!;
+						hasSymlink = hasSymlink || item.isSymlink;
+						lookedUp.set(item.path, { dev: item.dev, ino: item.ino, hasSymlink });
+					}
+					return hasSymlink;
+				};
+				const locks: Array<{ readonly path: string; readonly exclusive: boolean }> = [];
+				try {
+					for (const input of dependencies) {
+						if (input.kind === "lock") {
+							const target = resolve(input.path);
+							if (!target) {
+								reason = "unmapped_path";
+								supported = false;
+								continue;
+							}
+							observe(target, true);
+							locks.push({ path: target, exclusive: input.exclusive });
 							continue;
 						}
-						observe(target, true);
-						locks.push({ path: target, exclusive: input.exclusive });
-						continue;
-					}
-					for (const logical of [input.path, ...(input.kind === "file" ? (input.aliases ?? []) : [])]) {
-						let target = resolve(logical);
-						if (!target) {
-							reason = "unmapped_path";
-							supported = false;
-							continue;
-						}
-						const ephemeralAbsence = input.kind === "absence" && Boolean(ephemeralAbsences?.has(logical));
-						if (input.kind === "absence") {
-							target = path.dirname(target);
-							for (;;) {
+						for (const logical of [input.path, ...(input.kind === "file" ? (input.aliases ?? []) : [])]) {
+							let target = resolve(logical);
+							if (!target) {
+								reason = "unmapped_path";
+								supported = false;
+								continue;
+							}
+							const ephemeralAbsence = input.kind === "absence" && Boolean(ephemeralAbsences?.has(logical));
+							if (input.kind === "absence") {
+								target = path.dirname(target);
+								for (;;) {
+									try {
+										lstatSync(target);
+										break;
+									} catch (error) {
+										if (
+											!["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "") ||
+											target === path.dirname(target)
+										)
+											throw error;
+										target = path.dirname(target);
+									}
+								}
+							}
+							const mayHaveSymlink = observe(target, !ephemeralAbsence);
+							// Preserve symlink lookup ancestors as well as the resolved object's ancestors.
+							if (mayHaveSymlink || target.includes("/.") || target.includes("//")) {
 								try {
-									lstatSync(target);
-									break;
+									const resolved = realpathSync.native(target);
+									if (resolved !== target) observe(resolved, !ephemeralAbsence);
 								} catch (error) {
-									if (
-										!["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "") ||
-										target === path.dirname(target)
-									)
-										throw error;
-									target = path.dirname(target);
+									if (input.kind !== "symlink" || (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
 								}
 							}
 						}
-						const mayHaveSymlink = observe(target, !ephemeralAbsence);
-						// Preserve symlink lookup ancestors as well as the resolved object's ancestors.
-						if (mayHaveSymlink || target.includes("/.") || target.includes("//")) {
-							try {
-								const resolved = realpathSync.native(target);
-								if (resolved !== target) observe(resolved, !ephemeralAbsence);
-							} catch (error) {
-								if (input.kind !== "symlink" || (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-							}
-						}
 					}
-				}
-			} catch (error) {
-				reason = `input_lookup:${(error as Error).message}`;
-				supported = false;
-			}
-			const inputs = [...bindings.values()];
-			const unchanged = () => {
-				const changes = domain.changes(since!, inputs);
-				if (changes && !changes.objects.size) return true;
-				reason = "input_changed_or_observer_discontinuity";
-				return false;
-			};
-			return () => {
-				try {
-					if (!supported || domain.closed || !unchanged()) return false;
-					if (!domain.admit([...objects.values()])) {
-						reason = "input_census_unstable_or_unsupported";
-						return false;
-					}
-					if (!unchanged()) return false;
-					if (locks.length) {
-						const lines = readFileSync("/proc/locks", "utf8").split("\n");
-						const hex = (value: bigint) => value.toString(16).padStart(2, "0");
-						for (const lock of locks) {
-							const info = lstatSync(lock.path, { bigint: true });
-							if (!info.isFile()) {
-								reason = "lock_target_changed";
-								return false;
-							}
-							const { dev } = info;
-							const object = `${hex(((dev >> 8n) & 0xfffn) | ((dev >> 32n) & ~0xfffn))}:${hex((dev & 0xffn) | ((dev >> 12n) & ~0xffn))}:${info.ino}`;
-							const held = lines.some((line) => {
-								const [, access, locked] = /^\d+:\s+\w+\s+\w+\s+(READ|WRITE)\s+\S+\s+(\S+)\s/.exec(line) ?? [];
-								return locked === object && (lock.exclusive || access === "WRITE");
-							});
-							if (held) {
-								reason = "lock_held";
-								return false;
-							}
-						}
-					}
-					if (statSync("/proc/self/ns/mnt", { bigint: true }).ino !== namespace.ino) {
-						reason = "mount_namespace_changed";
-						return false;
-					}
-					return true;
 				} catch (error) {
-					reason = `observer_error:${(error as Error).message}`;
-					return false;
+					reason = `input_lookup:${(error as Error).message}`;
+					supported = false;
 				}
-			};
-		},
-		close() {
-			try {
-				domain.close();
-			} catch {
-				/* A lost owner already revoked its evidence. */
-			}
-		},
+				const inputs = [...bindings.values()];
+				const unchanged = () => {
+					const changes = domain.changes(since!, inputs);
+					if (changes && !changes.objects.size) return true;
+					reason = "input_changed_or_observer_discontinuity";
+					return false;
+				};
+				return () => {
+					try {
+						if (!supported || domain.closed || !unchanged()) return false;
+						if (!domain.admit([...objects.values()])) {
+							reason = "input_census_unstable_or_unsupported";
+							return false;
+						}
+						if (!unchanged()) return false;
+						if (locks.length) {
+							const lines = readFileSync("/proc/locks", "utf8").split("\n");
+							const hex = (value: bigint) => value.toString(16).padStart(2, "0");
+							for (const lock of locks) {
+								const info = lstatSync(lock.path, { bigint: true });
+								if (!info.isFile()) {
+									reason = "lock_target_changed";
+									return false;
+								}
+								const { dev } = info;
+								const object = `${hex(((dev >> 8n) & 0xfffn) | ((dev >> 32n) & ~0xfffn))}:${hex((dev & 0xffn) | ((dev >> 12n) & ~0xffn))}:${info.ino}`;
+								const held = lines.some((line) => {
+									const [, access, locked] = /^\d+:\s+\w+\s+\w+\s+(READ|WRITE)\s+\S+\s+(\S+)\s/.exec(line) ?? [];
+									return locked === object && (lock.exclusive || access === "WRITE");
+								});
+								if (held) {
+									reason = "lock_held";
+									return false;
+								}
+							}
+						}
+						if (statSync("/proc/self/ns/mnt", { bigint: true }).ino !== namespace.ino) {
+							reason = "mount_namespace_changed";
+							return false;
+						}
+						return true;
+					} catch (error) {
+						reason = `observer_error:${(error as Error).message}`;
+						return false;
+					}
+				};
+			},
+			close() {
+				if (!owned) return;
+				try {
+					domain.close();
+				} catch {
+					/* A lost owner already revoked its evidence. */
+				}
+			},
+		};
 	};
+	return bind(domain.version(), initReason, true);
 }
 export interface HeldExecProcess {
 	/** Host-owned launch identity and ordered exec event; never a reusable bare PID. */
