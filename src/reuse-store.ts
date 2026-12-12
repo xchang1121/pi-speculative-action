@@ -67,6 +67,7 @@ import {
 import {
 	certificateReplayable,
 	parseProcessCertificate,
+	processCommandKey,
 	referencedArtifacts,
 	type ProcessProvenanceCertificate,
 	type ProvenanceTaint,
@@ -681,7 +682,7 @@ export class ProvenanceCertificateStore {
 		verifiedSizes: Map<string, number>;
 		statements: Map<string, ReturnType<DatabaseSync["prepare"]>>;
 		preparedUpdates: Array<{ readonly root: string; readonly composite: string; readonly id: Sha256Digest }>;
-		certificateAdditions: Array<{ readonly executable: string; readonly weakKey: string }>;
+		certificateAdditions: Array<{ readonly executable: string; readonly weakKey: string; readonly commandKey: string }>;
 		certificateDeleted: boolean;
 		active: boolean;
 	}>();
@@ -719,6 +720,8 @@ export class ProvenanceCertificateStore {
 		revision: number;
 		readonly executables: Set<string>;
 		readonly keys: Set<string>;
+		readonly commands: Set<string>;
+		readonly commandsComplete: boolean;
 	};
 	constructor(root: string, options: ProvenanceStoreOptions = {}) {
 		this.options = options;
@@ -828,6 +831,7 @@ export class ProvenanceCertificateStore {
 				this.publication.getStore()?.certificateAdditions.push({
 					executable: owned.prototype.executablePath,
 					weakKey: owned.weakKey,
+					commandKey: processCommandKey(owned.prototype.executablePath, owned.prototype.argvDigest),
 				});
 			}
 			return !valid;
@@ -1218,6 +1222,10 @@ export class ProvenanceCertificateStore {
 		if (!weakKeys.length) return false;
 		const cached = signal?.aborted ? undefined : this.peekCertificateIndexSync();
 		return cached ? weakKeys.some((k) => cached.keys.has(`${executablePath}\0${k}`)) : undefined;
+	}
+	hasCommandFast(commandKey: string, signal?: AbortSignal): boolean | undefined {
+		const cached = signal?.aborted ? undefined : this.peekCertificateIndexSync();
+		return cached?.commandsComplete ? cached.commands.has(commandKey) : undefined;
 	}
 	hasAnyWeakKey(weakKeys: readonly Sha256Digest[], executablePath: string, signal?: AbortSignal): Promise<boolean> {
 		const fast = this.hasAnyWeakKeyFast(weakKeys, executablePath, signal);
@@ -1690,13 +1698,22 @@ export class ProvenanceCertificateStore {
 			const revision = readRev();
 			const executables = new Set<string>();
 			const keys = new Set<string>();
-			for (const row of prepareCached("SELECT executable, weakKey FROM certificates").iterate()) {
+			const commands = new Set<string>();
+			let commandsComplete = true;
+			for (const row of prepareCached("SELECT executable, weakKey, json_extract(value, '$.prototype.argvDigest') AS argvDigest FROM certificates").iterate()) {
 				signal.throwIfAborted();
 				const exe = String(row.executable ?? "");
 				executables.add(exe);
 				keys.add(`${exe}\0${String(row.weakKey ?? "")}`);
+				if (commandsComplete) {
+					if (typeof row.argvDigest === "string" && isSha256Digest(row.argvDigest)) {
+						commands.add(processCommandKey(exe, row.argvDigest));
+					} else {
+						commandsComplete = false;
+					}
+				}
 			}
-			return (this.certIndex = { dev: handle.dev, ino: handle.ino, revision, executables, keys });
+			return (this.certIndex = { dev: handle.dev, ino: handle.ino, revision, executables, keys, commands, commandsComplete });
 		} finally {
 			if (handle.db.isTransaction) handle.db.exec("ROLLBACK");
 		}
@@ -1765,7 +1782,7 @@ export class ProvenanceCertificateStore {
 				verifiedSizes: new Map<string, number>(),
 				statements: new Map<string, ReturnType<DatabaseSync["prepare"]>>(),
 				preparedUpdates: [] as Array<{ readonly root: string; readonly composite: string; readonly id: Sha256Digest }>,
-				certificateAdditions: [] as Array<{ readonly executable: string; readonly weakKey: string }>,
+				certificateAdditions: [] as Array<{ readonly executable: string; readonly weakKey: string; readonly commandKey: string }>,
 				certificateDeleted: false,
 				active: true,
 			};
@@ -1789,6 +1806,7 @@ export class ProvenanceCertificateStore {
 					for (const added of publication.certificateAdditions) {
 						this.certIndex.executables.add(added.executable);
 						this.certIndex.keys.add(`${added.executable}\0${added.weakKey}`);
+						this.certIndex.commands.add(added.commandKey);
 					}
 					this.certIndex.revision = version;
 				}

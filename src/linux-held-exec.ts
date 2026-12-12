@@ -527,6 +527,8 @@ export interface HeldObservation {
 	readonly sourceRoot: string;
 	readonly scope?: ExecutionScope;
 	readonly signal?: AbortSignal;
+	/** Synchronous non-barrier pre-check before acquiring the stop-the-world descriptor barrier. */
+	readonly probe?: (process: HeldExecProcess) => HeldExecDecision | undefined;
 	readonly decide: (process: HeldExecProcess) => Promise<HeldExecDecision>;
 	readonly descriptors?: boolean;
 	readonly skipRoot?: boolean;
@@ -541,6 +543,7 @@ interface WireRequest {
 	readonly execution: string;
 	readonly pid: number;
 	readonly tracer: number;
+	readonly probe?: 1;
 }
 /** A two-phase held-exec transport: arm the exit stub before committing reusable effects. */
 export class LinuxHeldExecBoundary {
@@ -729,6 +732,7 @@ export class LinuxHeldExecBoundary {
 			retire,
 			sequence: 0,
 			failure: undefined as Error | undefined,
+			probe: options.probe && startupScope.exit(() => AsyncResource.bind(options.probe!)),
 			decide: startupScope.exit(() => AsyncResource.bind(options.decide)),
 			barrier: (options.descriptors ? "descriptors" : "none") as HeldExecTiming["barrier"],
 			pending: new PendingTasks(),
@@ -772,6 +776,7 @@ export class LinuxHeldExecBoundary {
 		let native: HeldExecClock | undefined;
 		let completedAt: number | undefined;
 		let committedAt: number | undefined;
+		let barrierUsed: HeldExecTiming["barrier"] | undefined;
 		let outcome: HeldExecTiming["outcome"] = "declined";
 		const { promise: pending, resolve: release } = Promise.withResolvers<void>();
 		try {
@@ -779,11 +784,11 @@ export class LinuxHeldExecBoundary {
 			active = request?.token === this.token ? this.active.get(request.execution) : undefined;
 			active?.pending.track(pending);
 			active?.sockets.add(socket);
-			if (!request || !active || !(await heldBy(request, active.observer))) {
+			if (!request || !active || !heldBy(request, active.observer)) {
 				return void socket.end("C\n");
 			}
 			active.signal.throwIfAborted();
-			decision = await active.decide({
+			const heldProcess: HeldExecProcess = {
 				id: `${request.execution}:${++active.sequence}`,
 				sequence: active.sequence,
 				pid: request.pid,
@@ -791,7 +796,22 @@ export class LinuxHeldExecBoundary {
 				sourceRoot: active.sourceRoot,
 				scope: active.scope,
 				signal: active.signal,
-			});
+			};
+			barrierUsed = request.probe ? "none" : active.barrier;
+			if (request.probe) {
+				const fast = active.probe?.(heldProcess);
+				if (fast && fast.kind === "continue" && !fast.observeCompletion) {
+					decision = fast;
+					completedAt = performance.now();
+					outcome = "continued";
+					return void socket.end("C\n");
+				}
+				await writeProcessChannel(socket, Buffer.from("B\n"));
+				if ((await readLine(socket)) !== "R") return void socket.end();
+				barrierUsed = active.barrier;
+				active.signal.throwIfAborted();
+			}
+			decision = await active.decide(heldProcess);
 			active.signal.throwIfAborted();
 			if (decision.kind === "continue") {
 				completedAt = performance.now();
@@ -874,7 +894,7 @@ export class LinuxHeldExecBoundary {
 					decision.observeTiming({
 						requestedAt,
 						completedAt: completedAt ?? performance.now(),
-						barrier: active.barrier,
+						barrier: barrierUsed ?? active.barrier,
 						outcome,
 						...(committedAt !== undefined ? { committedAt } : {}),
 						...(native ? { native } : {}),
@@ -961,6 +981,14 @@ export async function inspectHeldExecProcess(
 		invocation: [invokedPath, readFileSync(`${root}/comm`, "utf8").replace(/\n$/, "")] as const,
 	};
 }
+export function readHeldExecArgv(pid: number): string[] | undefined {
+	try {
+		const argv = decodeNullFields(readFileSync(`/proc/${pid}/cmdline`));
+		return argv.length ? argv : undefined;
+	} catch {
+		return undefined;
+	}
+}
 function decodeNullFields(bytes: Buffer): string[] {
 	if (!isUtf8(bytes)) throw new Error("held process metadata is not valid UTF-8");
 	const fields = bytes.toString("utf8").split("\0");
@@ -970,11 +998,12 @@ function decodeNullFields(bytes: Buffer): string[] {
 function parseRequest(line: string): WireRequest | undefined {
 	try {
 		const value = JSON.parse(line) as Partial<WireRequest>;
+		const keys = Object.keys(value).length;
 		return /^[0-9a-f]{64}$/.test(value.token ?? "") &&
 			/^[0-9a-f]{48}$/.test(value.execution ?? "") &&
 			isSafeCount(value.pid, 1) &&
 			isSafeCount(value.tracer, 1) &&
-			Object.keys(value).length === 4
+			(keys === 4 || (keys === 5 && value.probe === 1))
 			? immutableSnapshot(value as WireRequest)
 			: undefined;
 	} catch {

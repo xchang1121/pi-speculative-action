@@ -52,6 +52,53 @@ linux.each(["replay", "cancel", "extra-fd"])("settles the staged native handoff 
 	}
 });
 
+linux("probes non-matching execs without descriptor barrier and acquires barrier on potential hits", { timeout: 30_000 }, async () => {
+	const root = await mkdtemp(path.join(os.homedir(), "pi-held-probe-"));
+	const boundary = await LinuxHeldExecBoundary.open({
+		storeRoot: root, binary: process.env.PI_SPEC_HELD_EXEC, observerBinary: process.env.PI_SPEC_HELD_EXEC_OBSERVER,
+	});
+	const barriers: string[] = [];
+	let decides = 0;
+	try {
+		for (const allow of [false, true]) {
+			let output = "";
+			await boundary.observe({
+				sourceRoot: root,
+				descriptors: true,
+				probe: () =>
+					allow
+						? undefined
+						: {
+								kind: "continue",
+								observeTiming: (timing) => { barriers.push(timing.barrier); },
+							},
+				decide: async () => {
+					decides++;
+					return {
+						kind: "replay",
+						exitCode: 0,
+						output: [{ fd: 1, data: Buffer.from("cached") }],
+						validate: () => true,
+						commit: async () => {},
+						observeTiming: (timing) => { barriers.push(timing.barrier); },
+					};
+				},
+			}, () => new Promise<void>((resolve, reject) => {
+				const child = spawnControlled("/bin/printf", ["native"], { cwd: root, stdio: ["ignore", "pipe", "pipe"] });
+				child.stdout!.on("data", (bytes) => { output += bytes; });
+				child.once("error", reject);
+				child.once("close", () => resolve());
+			}));
+			expect(output).toBe(allow ? "cached" : "native");
+		}
+		expect(decides).toBe(1);
+		expect(barriers).toEqual(["none", "descriptors"]);
+	} finally {
+		await boundary.close();
+		await rm(root, { recursive: true, force: true });
+	}
+});
+
 linux.each([1, 1366])("keeps continuous input proof across %s dependencies", { timeout: 30_000 }, async (count) => {
 	const root = await mkdtemp(path.join(os.homedir(), "pi-input-proof-")), directory = path.join(root, "inputs");
 	const binary = await resolveLinuxExecHelper(process.env.PI_SPEC_HELD_EXEC);

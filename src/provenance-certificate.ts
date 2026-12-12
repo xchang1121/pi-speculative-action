@@ -308,6 +308,11 @@ export function silentStderrPrototype(prototype: ExecPrototype): ExecPrototype |
 export function processWeakKey(prototype: ExecPrototype): Sha256Digest {
 	return digestObject({ prototype: normalizePrototype(prototype) });
 }
+/** Necessary exact match key on canonical executable path and argv digest for fast non-matching pre-filters. */
+export function processCommandKey(executablePath: string, argvOrDigest: readonly string[] | Sha256Digest): string {
+	const digest = typeof argvOrDigest === "string" ? argvOrDigest : sha256Digest(stableStringify(argvOrDigest));
+	return `${executablePath}\0${digest}`;
+}
 export function dependencyPathsetKey(certificate: DynamicDependencyCertificate): Sha256Digest {
 	if (normalizedDependencyCertificates.has(certificate)) {
 		const cached = cachedPathsetKeys.get(certificate);

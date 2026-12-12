@@ -1101,6 +1101,7 @@ interface AcquireOptions<Plan> {
 	readonly producer?: {
 		readonly ownership: ProcessHandoffOwnership;
 		readonly executablePath: string;
+		readonly commandKey?: string;
 	};
 }
 /** Owns completed process evidence and pending producers. */
@@ -1249,6 +1250,13 @@ export class ProcessHandoffRegistry<Invocation = never> {
 		for (const key of keys) if (this.candidates(key).length > 0) return true;
 		return false;
 	}
+	mayHaveCommand(commandKey: string, executablePath: string): boolean {
+		for (const record of this.executions.values()) {
+			if (record.state.status === "retained" || record.executablePath !== executablePath) continue;
+			if (!record.commandKey || record.commandKey === commandKey) return true;
+		}
+		return false;
+	}
 	/** Running capabilities are observable state; completion or withdrawal revokes even a borrowed callback. */
 	observeRunning(
 		key: Sha256Digest,
@@ -1373,7 +1381,14 @@ export class ProcessHandoffRegistry<Invocation = never> {
 					if (producer)
 						return {
 							kind: "work",
-							work: this.reserve(request.key, producer.executablePath, producer.ownership, scope, request.aliasKey),
+							work: this.reserve(
+								request.key,
+								producer.executablePath,
+								producer.ownership,
+								scope,
+								request.aliasKey,
+								producer.commandKey,
+							),
 							joined: waits.length > 0,
 						};
 					break;
@@ -1519,6 +1534,7 @@ export class ProcessHandoffRegistry<Invocation = never> {
 		ownership: ProcessHandoffOwnership,
 		scope?: ExecutionScope,
 		aliasKey?: Sha256Digest,
+		commandKey?: string,
 	) {
 		if (this.lifetime.sealed) throw new Error("process handoff registry is disposed");
 		const { promise: completion, resolve: settle } = Promise.withResolvers<void>();
@@ -1530,6 +1546,7 @@ export class ProcessHandoffRegistry<Invocation = never> {
 			silentStderrKey: undefined as Sha256Digest | undefined,
 			completion,
 			executablePath,
+			commandKey,
 			scope,
 			ownership,
 			settle,

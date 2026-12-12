@@ -769,6 +769,12 @@ napi_value napi_register_module_v1(napi_env env, napi_value exports) {
                                                                                          : result;
 }
 
+enum {
+  TRACER_CMD_RELEASE_BARRIER = 256,
+  TRACER_CMD_ACQUIRE_BARRIER = 257,
+  TRACER_CMD_SIGNAL_BASE = 512,
+};
+
 struct output_event {
   unsigned fd;
   size_t length;
@@ -789,6 +795,7 @@ struct decision_job {
   struct output_event *events;
   unsigned count;
   int release_barrier;
+  int probe;
   int has_output_flags;
   unsigned output_flags[2];
 };
@@ -799,6 +806,7 @@ struct traced_process {
   int armed;
   enum { TRACE_RUNNING, TRACE_STOPPED, TRACE_GROUP_STOP } stop;
   int pending;
+  int awaiting_barrier;
   int delivered;
   int historical;
   int awaiting_parent;
@@ -1099,7 +1107,7 @@ static int request_tracer(struct decision_job *job, unsigned code) {
  */
 
 static int actor_decision(struct decision_job *job) {
-  if (scan_descriptors(job->pid, 1) != 0)
+  if (!job->probe && scan_descriptors(job->pid, 1) != 0)
     return -1;
   int connection = job->connection = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
   if (connection < 0)
@@ -1111,9 +1119,14 @@ static int actor_decision(struct decision_job *job) {
   if (connect(connection, (struct sockaddr *)&address, sizeof(address)) < 0)
     return -1;
   char line[PI_HELD_LINE_BYTES];
-  int length = snprintf(line, sizeof(line),
-                        "{\"token\":\"%s\",\"execution\":\"%s\",\"pid\":%ld,\"tracer\":%ld}\n",
-                        job->token, job->execution_id, (long)job->pid, (long)getpid());
+  int length =
+      job->probe
+          ? snprintf(line, sizeof(line),
+                     "{\"token\":\"%s\",\"execution\":\"%s\",\"pid\":%ld,\"tracer\":%ld,\"probe\":1}\n",
+                     job->token, job->execution_id, (long)job->pid, (long)getpid())
+          : snprintf(line, sizeof(line),
+                     "{\"token\":\"%s\",\"execution\":\"%s\",\"pid\":%ld,\"tracer\":%ld}\n",
+                     job->token, job->execution_id, (long)job->pid, (long)getpid());
   if (length <= 0 || length >= (int)sizeof(line) ||
       transfer(connection, line, (size_t)length, 1) < 0 ||
       read_line(connection, line, sizeof(line)) < 0)
@@ -1122,6 +1135,22 @@ static int actor_decision(struct decision_job *job) {
     return -1;
   if (!strcmp(line, "F"))
     return -2;
+  if (job->probe) {
+    if (strcmp(line, "B"))
+      return -1;
+    if (request_tracer(job, TRACER_CMD_ACQUIRE_BARRIER) < 0)
+      return -1;
+    if (scan_descriptors(job->pid, 1) != 0) {
+      (void)transfer(connection, "N\n", 2, 1);
+      return -1;
+    }
+    if (transfer(connection, "R\n", 2, 1) < 0 || read_line(connection, line, sizeof(line)) < 0)
+      return -1;
+    if (!strcmp(line, "C"))
+      return -1;
+    if (!strcmp(line, "F"))
+      return -2;
+  }
   if (!strcmp(line, "O"))
     return connection;
   unsigned code;
@@ -1187,12 +1216,12 @@ static int actor_decision(struct decision_job *job) {
   if (transfer(connection, "A\n", 2, 1) < 0 || read_line(connection, line, sizeof(line)) < 0 ||
       strcmp(line, "R"))
     return -2;
-  if (job->release_barrier && request_tracer(job, 256) < 0)
+  if (job->release_barrier && request_tracer(job, TRACER_CMD_RELEASE_BARRIER) < 0)
     return -2;
   for (unsigned index = 0; index < job->count; index++) {
     struct output_event *event = &job->events[index];
     if (transfer(job->outputs[event->fd], event->data, event->length, 1) < 0) {
-      if (errno != EPIPE || request_tracer(job, 512 + SIGPIPE) < 0 ||
+      if (errno != EPIPE || request_tracer(job, TRACER_CMD_SIGNAL_BASE + SIGPIPE) < 0 ||
           transfer(connection, "D\n", 2, 1) < 0)
         return -2;
       return -1;
@@ -1243,7 +1272,8 @@ static void free_job(struct decision_job *job) {
 }
 
 static int start_decision(struct traced_process *process, const char *socket_path,
-                          const char *token, const char *execution_id, int release_barrier) {
+                          const char *token, const char *execution_id, int release_barrier,
+                          int probe) {
   struct user_regs_struct registers;
   if (ptrace(PTRACE_GETREGS, process->pid, 0, &registers) < 0 || registers.cs != 0x33)
     return -1;
@@ -1259,7 +1289,8 @@ static int start_decision(struct traced_process *process, const char *socket_pat
                                .pidfd = -1,
                                .outputs = {-1, -1, -1},
                                .result = -1,
-                               .release_barrier = release_barrier};
+                               .release_barrier = release_barrier,
+                               .probe = probe};
   if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, job->channel) < 0 ||
       pthread_create(&job->thread, NULL, decide_process, job) != 0) {
     free_job(job);
@@ -1276,12 +1307,20 @@ static int advance_decision(struct traced_process *item, int descriptors, pid_t 
   ssize_t received = recv(job->channel[0], &code, sizeof(code), MSG_DONTWAIT);
   if (received == sizeof(code)) {
     char reply;
-    if (code == 256 && descriptors && item->armed) {
+    if (code == TRACER_CMD_ACQUIRE_BARRIER) {
+      if (descriptors && !item->historical) {
+        item->pending = 1;
+        item->awaiting_barrier = 1;
+        return 0;
+      }
+      reply = 'N';
+    } else if (code == TRACER_CMD_RELEASE_BARRIER && descriptors && item->armed) {
       item->pending = 0;
+      item->awaiting_barrier = 0;
       if (*barrier == item->pid)
         *barrier = 0;
       reply = 'Y';
-    } else if (code == 512 + SIGPIPE && item->armed) {
+    } else if (code == TRACER_CMD_SIGNAL_BASE + SIGPIPE && item->armed) {
       reply = kill(item->pid, SIGPIPE) < 0 ? 'N' : 'Y';
     } else {
       item->armed = 1;
@@ -1292,13 +1331,15 @@ static int advance_decision(struct traced_process *item, int descriptors, pid_t 
   if (received == 0) {
     pthread_join(job->thread, NULL);
     int result = job->result;
+    int had_barrier = job->release_barrier || item->awaiting_barrier;
     if (result >= 0) {
       item->fd = result;
       job->connection = -1;
     }
     free_job(job);
     item->job = NULL;
-    return result == -2 ? -1 : 1;
+    item->awaiting_barrier = 0;
+    return result == -2 ? -1 : (had_barrier ? 2 : 1);
   }
   return received < 0 && (errno == EAGAIN || errno == EINTR) ? 0 : -1;
 }
@@ -1468,9 +1509,15 @@ static int trace(const char *socket_path, const char *token, const char *executi
       if (result > 0) {
         item->armed = 0;
         if (descriptors) {
-          item->pending = 0;
-          if (barrier == item->pid)
-            barrier = 0;
+          if (result == 2) {
+            item->pending = 0;
+            if (barrier == item->pid)
+              barrier = 0;
+          } else if (!barrier && !item->awaiting_parent) {
+            if (ptrace(PTRACE_CONT, item->pid, 0, 0) < 0 && errno != ESRCH)
+              goto fatal;
+            item->stop = TRACE_RUNNING;
+          }
         } else {
           if (ptrace(PTRACE_CONT, item->pid, 0, 0) < 0 && errno != ESRCH)
             goto fatal;
@@ -1480,6 +1527,18 @@ static int trace(const char *socket_path, const char *token, const char *executi
     }
   manage_descriptors:
     if (descriptors && phase != DRAINING) {
+      if (phase != OBSERVING) {
+        for (struct traced_process *item = processes; item; item = item->next) {
+          if (item->awaiting_barrier && item->job) {
+            char no = 'N';
+            (void)send(item->job->channel[0], &no, 1, MSG_NOSIGNAL);
+            item->awaiting_barrier = 0;
+            item->pending = 0;
+            if (barrier == item->pid)
+              barrier = 0;
+          }
+        }
+      }
       if (!barrier)
         for (struct traced_process *item = processes; item; item = item->next)
           if (item->pending && !item->historical) {
@@ -1501,11 +1560,19 @@ static int trace(const char *socket_path, const char *token, const char *executi
         if (item->historical || item->stop == TRACE_RUNNING)
           continue;
         if (barrier) {
-          if (ready && item->pid == barrier && !item->job &&
-              start_decision(item, socket_path, token, execution_id, 1) < 0) {
-            item->pending = 0;
-            barrier = 0;
-            goto manage_descriptors;
+          if (ready && item->pid == barrier) {
+            if (item->awaiting_barrier && item->job) {
+              char yes = 'Y';
+              item->awaiting_barrier = 0;
+              item->job->release_barrier = 1;
+              if (send(item->job->channel[0], &yes, 1, MSG_NOSIGNAL) != 1)
+                goto fatal;
+            } else if (!item->job &&
+                       start_decision(item, socket_path, token, execution_id, 1, 0) < 0) {
+              item->pending = 0;
+              barrier = 0;
+              goto manage_descriptors;
+            }
           }
         } else if (!item->job && !item->awaiting_parent) {
           if (ptrace(item->stop == TRACE_GROUP_STOP ? PTRACE_LISTEN : PTRACE_CONT, item->pid, 0, item->delivered) <
@@ -1673,11 +1740,7 @@ static int trace(const char *socket_path, const char *token, const char *executi
           }
           if (scan_descriptors(pid, 1) != 0)
             break;
-          if (descriptors) {
-            item->pending = 1;
-            goto held;
-          }
-          if (start_decision(item, socket_path, token, execution_id, 0) == 0)
+          if (start_decision(item, socket_path, token, execution_id, 0, descriptors) == 0)
             goto held;
           break;
         }

@@ -82,6 +82,7 @@ import {
 	inheritedTracer,
 	inspectHeldExecProcess,
 	LinuxHeldExecBoundary,
+	readHeldExecArgv,
 	resolveLinuxExecHelper,
 	writeProcessChannel,
 } from "./linux-held-exec.ts";
@@ -183,6 +184,7 @@ import {
 	certificateReplayable,
 	createExecPrototype,
 	dynamicDependencyIdentity,
+	processCommandKey,
 	processWeakKey,
 	sealProcessCertificate,
 	silentStderrPrototype,
@@ -995,6 +997,7 @@ export class LinuxProcessReuseBackend {
 			scope: snapshotExecutionScope(scope),
 			signal,
 			descriptors: !!this.observations.getStore()?.learn || this.hasReusableWork,
+			probe: (process: HeldExecProcess) => this.probeHeldExec(process, process.scope),
 			decide: (process: HeldExecProcess) => this.decideHeldExec(process, process.scope),
 		};
 	}
@@ -1221,25 +1224,33 @@ export class LinuxProcessReuseBackend {
 							recordedChildren.push({ pid, prototype: child, image, installed, clock });
 						}
 					: undefined;
+				const skipRootHelper = (pid: number): boolean => {
+					rootPid ??= pid;
+					if (pid !== rootPid || rootShellContinued) return false;
+					let exe: string | undefined;
+					try {
+						exe = readlinkSync(`/proc/${pid}/exe`);
+					} catch {
+						exe = undefined;
+					}
+					if (exe === dispatcherExecutable || exe === collectorExecutable) return true;
+					if (exe === shellExecutable) {
+						rootShellContinued = true;
+						return true;
+					}
+					return false;
+				};
 				output = await boundary.trace(
 					{
 						...native,
 						descriptors: true,
+						probe: (held) => {
+							if (skipRootHelper(held.pid)) return { kind: "continue" };
+							const canRecord = Boolean(record) && recordedChildren.length + recordedPending < maxRecordedChildren;
+							return this.probeHeldExec(held, held.scope, canRecord);
+						},
 						decide: async (held) => {
-							rootPid ??= held.pid;
-							if (held.pid === rootPid && !rootShellContinued) {
-								let exe: string | undefined;
-								try {
-									exe = readlinkSync(`/proc/${held.pid}/exe`);
-								} catch {
-									exe = undefined;
-								}
-								if (exe === dispatcherExecutable || exe === collectorExecutable) return { kind: "continue" };
-								if (exe === shellExecutable) {
-									rootShellContinued = true;
-									return { kind: "continue" };
-								}
-							}
+							if (skipRootHelper(held.pid)) return { kind: "continue" };
 							let replayedInfo: ReplayedActorChild | undefined;
 							const canRecord = Boolean(record) && recordedChildren.length + recordedPending < maxRecordedChildren;
 							if (canRecord) recordedPending++;
@@ -2617,7 +2628,11 @@ export class LinuxProcessReuseBackend {
 						silentStderrKey,
 						signal,
 						scope: session.scope,
-						producer: { ownership: session.ownership, executablePath },
+						producer: {
+							ownership: session.ownership,
+							executablePath,
+							commandKey: processCommandKey(executablePath, observedPrototype.argvDigest),
+						},
 						lookup: (live, excludedCertificates, artifacts) =>
 							this.planPrototype(observedPrototype, session.projection, acceptSpeculativeProducer, {
 								session,
@@ -3878,6 +3893,79 @@ export class LinuxProcessReuseBackend {
 			proof?.close();
 		}
 	}
+	private probeHeldExec(
+		process: HeldExecProcess,
+		scope?: ExecutionScope,
+		canRecord = false,
+	): HeldExecDecision | undefined {
+		if (process.signal?.aborted) return undefined;
+		const observation = this.observations.getStore();
+		const learnedLimit = speculativeConfig().processReuse.learnedLaunches;
+		const learning =
+			Boolean(observation?.learn) &&
+			!observation!.closed &&
+			sameScope(observation!.scope, scope) &&
+			observation!.discovered < learnedLimit &&
+			observation!.pending < learnedLimit;
+		if (learning || canRecord) return undefined;
+		const measured = (decision: HeldExecDecision): HeldExecDecision =>
+			!observation || observation.closed || !sameScope(observation.scope, scope)
+				? decision
+				: {
+						...decision,
+						observeTiming: (timing) => {
+							if (!observation.closed) observation.heldClock.record(timing);
+						},
+					};
+		const reuseEnabled = observation?.reuseEnabled !== false;
+		if (!reuseEnabled) {
+			this.add(undefined, "requests");
+			this.add(undefined, "misses");
+			return measured({ kind: "continue" });
+		}
+		try {
+			const sourceRoot = path.resolve(process.sourceRoot);
+			if (!pathContains(sourceRoot, readlinkSync(`/proc/${process.pid}/cwd`))) {
+				this.add(undefined, "requests");
+				this.setError(undefined, "actor_bypass:cwd_outside_workspace", "bypasses");
+				return measured({ kind: "continue" });
+			}
+			const installed = `/proc/${process.pid}/exe`;
+			const name = readlinkSync(installed);
+			const executable = name.endsWith(" (deleted)")
+				? (statSync(installed, { bigint: true }).nlink ? name : name.slice(0, -10))
+				: name;
+			const projection = new ExecutionPathProjection({ sourceRoot, workspaceRoot: sourceRoot });
+			const executablePath = projection.toLogical(executable);
+			if (!this.handoffs.mayHaveExecutable(executablePath)) {
+				const stored = this.store.mayHaveCertificatesFast(executablePath, process.signal);
+				if (stored === false && !this.handoffs.mayHaveExecutable(executablePath)) {
+					this.add(undefined, "requests");
+					this.add(undefined, "misses");
+					return measured({ kind: "continue" });
+				}
+				if (typeof stored !== "boolean") {
+					void stored.catch(() => undefined);
+					return undefined;
+				}
+			}
+			const argv = readHeldExecArgv(process.pid);
+			if (argv) {
+				const commandKey = processCommandKey(executablePath, argv);
+				if (
+					!this.handoffs.mayHaveCommand(commandKey, executablePath) &&
+					this.store.hasCommandFast(commandKey, process.signal) === false
+				) {
+					this.add(undefined, "requests");
+					this.add(undefined, "misses");
+					return measured({ kind: "continue" });
+				}
+			}
+			return undefined;
+		} catch {
+			return undefined;
+		}
+	}
 	private async decideHeldExec(
 		process: HeldExecProcess,
 		scope?: ExecutionScope,
@@ -3985,6 +4073,19 @@ export class LinuxProcessReuseBackend {
 			if (!learning && !available && !record) {
 				this.add(undefined, "misses");
 				return measured({ kind: "continue" });
+			}
+			if (!learning && !record) {
+				const argv = readHeldExecArgv(process.pid);
+				if (argv) {
+					const commandKey = processCommandKey(executablePath, argv);
+					if (
+						!this.handoffs.mayHaveCommand(commandKey, executablePath) &&
+						this.store.hasCommandFast(commandKey, process.signal) === false
+					) {
+						this.add(undefined, "misses");
+						return measured({ kind: "continue" });
+					}
+				}
 			}
 			const descriptorNames = checkReplayableDescriptors(process.pid);
 			installedStat ??= statSync(installed, { bigint: true });
