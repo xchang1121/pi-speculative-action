@@ -1782,6 +1782,7 @@ export class WorkspaceSandboxService {
 	private readonly stagingTasks = new Set<Promise<void>>();
 	private readonly stagingFreshnessChecks = new Set<string>();
 	private readonly liveOverlayOptions = new Map<string, LinuxOverlayfsOptions>();
+	private readonly settledGitIndexMtimeNs = new Map<string, bigint>();
 	private baseline?: {
 		readonly pool: ContentChunkPool;
 		readonly release: () => Promise<void>;
@@ -1876,8 +1877,10 @@ export class WorkspaceSandboxService {
 				});
 		}
 		if (this.liveOverlayOptions.has(watchKey)) {
-			if (this.sourceBaselines.has(watchKey)) this.scheduleStageLiveOverlay(sourceRoot, watchKey);
-			else
+			if (this.sourceBaselines.has(watchKey)) {
+				this.trackBackground(this.maybeSettleGitIndex(sourceRoot, watchKey));
+				this.scheduleStageLiveOverlay(sourceRoot, watchKey);
+			} else
 				this.trackBackground(
 					this.warmLiveOverlayBaseline(sourceRoot).promise.then(() => this.scheduleStageLiveOverlay(sourceRoot, watchKey)),
 				);
@@ -3491,6 +3494,25 @@ export class WorkspaceSandboxService {
 			? { dirtyDirs: [...dirtyDirSet], dirtyFiles: [...dirtyFileSet] }
 			: "unchanged";
 	}
+	private async maybeSettleGitIndex(sourceRoot: string, watchKey: string, signal?: AbortSignal): Promise<void> {
+		const indexPath = path.join(sourceRoot, ".git", "index");
+		let beforeMtimeNs: bigint;
+		try {
+			const st = lstatSync(indexPath, { bigint: true });
+			if (!st.isFile()) return;
+			beforeMtimeNs = st.mtimeNs;
+		} catch {
+			return;
+		}
+		if (this.settledGitIndexMtimeNs.get(watchKey) === beforeMtimeNs) return;
+		await settleRacilyCleanGitIndex(sourceRoot, signal).catch(() => false);
+		try {
+			const after = lstatSync(indexPath, { bigint: true });
+			if (after.isFile()) this.settledGitIndexMtimeNs.set(watchKey, after.mtimeNs);
+		} catch {
+			this.settledGitIndexMtimeNs.delete(watchKey);
+		}
+	}
 	private warmLiveOverlayBaseline(sourceRoot: string, signal?: AbortSignal, refreshStale = false): PromotableTask<void> {
 		const watchKey = filesystemPathKey(sourceRoot);
 		const existing = this.baselineWarmups.get(watchKey);
@@ -3504,6 +3526,7 @@ export class WorkspaceSandboxService {
 		const task = createPromotableTask(() =>
 			(async () => {
 			signal?.throwIfAborted();
+			await this.maybeSettleGitIndex(sourceRoot, watchKey, signal);
 			if (
 				await this.checkOversize(
 					this.oversize,
@@ -3643,9 +3666,9 @@ export class WorkspaceSandboxService {
 		if (!(await lstat(sourceRoot)).isDirectory()) throw new Error("workspace root is not a directory");
 		options.signal?.throwIfAborted();
 		if (qualified.driver === "overlayfs" && options.liveLower && process.platform === "linux") {
-			await settleRacilyCleanGitIndex(sourceRoot, options.signal).catch(() => false);
-			options.signal?.throwIfAborted();
 			const watchKey = filesystemPathKey(sourceRoot);
+			await this.maybeSettleGitIndex(sourceRoot, watchKey, options.signal);
+			options.signal?.throwIfAborted();
 			this.liveOverlayOptions.set(watchKey, {
 				overlayfsBinary: options.overlayfsBinary,
 				fusermountBinary: options.fusermountBinary,

@@ -154,11 +154,12 @@ import {
 	silentStderrContextKey,
 	validProcessContext,
 } from "./process-context.mjs";
-import type { ProcessExecutionBinding, ProcessHandoff, ProcessReusePlan } from "./process-reuse.ts";
+import type { ProcessExecutionBinding, ProcessHandoff, ProcessReusePlan, SharedValidationCache } from "./process-reuse.ts";
 import {
 	captureAbsenceDependency,
 	captureDirectoryDependency,
 	captureMetadataDependency,
+	createSharedValidationCache,
 	withDependencyValidationScope,
 	ProcessHandoffOwnership,
 	ProcessHandoffRegistry,
@@ -1325,6 +1326,7 @@ export class LinuxProcessReuseBackend {
 			// Watch from before execution; post-exit hashes alone cannot establish what the process read.
 			proof = executionDomainProof(ready.collector, options.sourceRoot);
 			if (proof.reason) throw new Error(proof.reason);
+			const validationCache = createSharedValidationCache();
 			recording = ready.collector.open();
 			trace = traceTail(executionRecords(recording.trace()), request.cwd);
 			const command = recording.launch([invocation.shell, ...shellArguments(invocation, request.command)]);
@@ -1469,6 +1471,7 @@ export class LinuxProcessReuseBackend {
 							record,
 							preBarrier,
 							proof,
+							validationCache,
 						);
 						if (decision.kind !== "replay") return decision;
 						return {
@@ -4081,6 +4084,7 @@ export class LinuxProcessReuseBackend {
 			signal = session?.signal,
 			skipInitialValidate = false,
 			parentProof,
+			validationCache,
 		}: {
 			session?: ActiveSession;
 			live?: readonly ProcessProvenanceCertificate[];
@@ -4090,6 +4094,7 @@ export class LinuxProcessReuseBackend {
 			signal?: AbortSignal;
 			skipInitialValidate?: boolean;
 			parentProof?: ReturnType<typeof executionDomainProof>;
+			validationCache?: SharedValidationCache;
 		} = {},
 	): Promise<ReadyProcessPlan | undefined> {
 		if (!weakKeys.length) return;
@@ -4119,6 +4124,12 @@ export class LinuxProcessReuseBackend {
 						validation: {
 							resolvePath: (logicalPath) => projection.toPhysical(logicalPath),
 							acceptedTaints: acceptedReplayTaints(),
+							...(!session && validationCache && parentProof && !parentProof.reason
+								? {
+										sharedCache: validationCache,
+										cacheVersion: () => parentProof.version(),
+									}
+								: {}),
 							...(session
 								? {
 										readView: (physical: string) =>
@@ -4269,9 +4280,10 @@ export class LinuxProcessReuseBackend {
 		passiveRecord?: ActorImageRecorder,
 		preBarrier = false,
 		parentProof?: ReturnType<typeof executionDomainProof>,
+		validationCache?: SharedValidationCache,
 	): Promise<HeldExecDecision> {
 		return withForegroundPriority(
-			() => this.decideHeldExecInner(process, scope, record, parentSteps, onReplay, passiveRecord, preBarrier, parentProof),
+			() => this.decideHeldExecInner(process, scope, record, parentSteps, onReplay, passiveRecord, preBarrier, parentProof, validationCache),
 			false,
 		);
 	}
@@ -4284,6 +4296,7 @@ export class LinuxProcessReuseBackend {
 		passiveRecord?: ActorImageRecorder,
 		preBarrier = false,
 		parentProof?: ReturnType<typeof executionDomainProof>,
+		validationCache?: SharedValidationCache,
 	): Promise<HeldExecDecision> {
 		const observation = this.observations.getStore();
 		let releaseLearning: (() => void) | undefined;
@@ -4513,7 +4526,9 @@ export class LinuxProcessReuseBackend {
 						excludedCertificates,
 						includeStore,
 						signal: process.signal,
+						skipInitialValidate: true,
 						parentProof,
+						validationCache,
 					}),
 			});
 			const acquired = result.kind === "hit" ? result : undefined;

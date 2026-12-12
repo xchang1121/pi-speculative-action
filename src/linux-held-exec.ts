@@ -311,6 +311,9 @@ export function executionDomainProof(
 			get reason() {
 				return reason;
 			},
+			version() {
+				return domain.closed ? undefined : domain.version();
+			},
 			snapshot() {
 				if (domain.closed) return bind(undefined, "execution record owner is closed", false);
 				return bind(domain.version(), initReason, false);

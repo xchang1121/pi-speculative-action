@@ -68,6 +68,19 @@ export interface ProvenanceValidationContext {
 	readonly liveSourceIdentity?: (physicalPath: string, stat: BigIntStats) => BigIntStats | undefined;
 	/** Taints whose semantics the consumer proves equivalent in its execution domain. */
 	readonly acceptedTaints?: readonly ProvenanceTaint[];
+	/** Optional eBPF-version-gated validation cache shared across lookups in one execution domain. */
+	readonly sharedCache?: SharedValidationCache;
+	readonly cacheVersion?: () => bigint | undefined;
+}
+export interface SharedValidationCache {
+	version?: bigint;
+	syncStats: Map<string, BigIntStats | null>;
+	observed: Map<string, DynamicDependency | string | undefined>;
+	listSource?: FilesystemReadView;
+	list?: ReturnType<typeof sharedWalk<Promise<Awaited<ReturnType<typeof captureFilesystemEntry>>>, string>>;
+}
+export function createSharedValidationCache(): SharedValidationCache {
+	return { syncStats: new Map(), observed: new Map() };
 }
 export type DynamicDependencyValidation = (
 	| {
@@ -93,7 +106,7 @@ type ValidatedProcessInputs = Extract<DynamicDependencyValidation, { status: "va
 };
 /** One lookup, one projection: share per-dependency observations across candidate certificates, never across lookups. */
 export async function withDependencyValidationScope<T>(
-	context: Pick<ProvenanceValidationContext, "readView" | "signal">,
+	context: Pick<ProvenanceValidationContext, "readView" | "signal" | "sharedCache" | "cacheVersion">,
 	run: (
 		validate: (
 			certificate: DynamicDependencyCertificate,
@@ -108,11 +121,35 @@ export async function withDependencyValidationScope<T>(
 		async (source) => {
 			const readView = (target: string) =>
 				(typeof context.readView === "function" ? context.readView(target) : borrowed) ?? source;
+			let syncStats: Map<string, BigIntStats | null> | undefined;
+			let observed: Map<string, DynamicDependency | string | undefined> | undefined;
+			let list: DependencyValidationScope["list"] | undefined;
+			if (context.sharedCache && context.cacheVersion && typeof context.readView !== "function") {
+				const currentVersion = context.cacheVersion();
+				if (currentVersion !== undefined) {
+					if (context.sharedCache.version !== currentVersion) {
+						context.sharedCache.version = currentVersion;
+						context.sharedCache.syncStats = new Map();
+						context.sharedCache.observed = new Map();
+						context.sharedCache.listSource = undefined;
+						context.sharedCache.list = undefined;
+					}
+					syncStats = context.sharedCache.syncStats;
+					observed = context.sharedCache.observed;
+					if (context.sharedCache.listSource === source && context.sharedCache.list) {
+						list = context.sharedCache.list;
+					} else {
+						list = sharedWalk((target) => captureFilesystemEntry(target, "directory", readView(target)));
+						context.sharedCache.listSource = source;
+						context.sharedCache.list = list;
+					}
+				}
+			}
 			const scope: DependencyValidationScope = {
 				source,
-				syncStats: new Map(),
-				list: sharedWalk((target) => captureFilesystemEntry(target, "directory", readView(target))),
-				observed: new Map(),
+				syncStats: syncStats ?? new Map(),
+				list: list ?? sharedWalk((target) => captureFilesystemEntry(target, "directory", readView(target))),
+				observed: observed ?? new Map(),
 			};
 			const result = await run((certificate, options) => {
 				const merged: ProvenanceValidationContext = { ...context, ...options };
@@ -877,7 +914,12 @@ export class ProcessReusePlanner {
 			};
 		};
 		const matched = await withDependencyValidationScope(
-			{ readView: request.validation?.readView, signal },
+			{
+				readView: request.validation?.readView,
+				signal,
+				sharedCache: request.validation?.sharedCache,
+				cacheVersion: request.validation?.cacheVersion,
+			},
 			async (validate): Promise<CompletedProcessPlan | undefined> => {
 				const checkedIds = new Set<Sha256Digest>(request.excludedCertificates);
 				for (const cert of live) {
