@@ -3359,10 +3359,17 @@ export class LinuxProcessReuseBackend {
 							if (!effects.complete) unattributed = structuralObservation;
 							stage = "dependencies";
 							const sources = evidenceSources([...(own.descendants ?? []), ...proofOwners]);
-							const observed = [
+							const ownObservation =
 								channel && structuralObservation.controlledSocketUsed
 									? await channel.observe(structuralObservation)
-									: structuralObservation,
+									: structuralObservation;
+							// If a nested child's individual certificate capture races with concurrent sibling writers
+							// (e.g. file_changed_during_capture / unsealed input image), fall back to folding its
+							// complete observation into the enclosing session's unified seal once all children exit.
+							if (!outlet && ownObservation.complete && !ownObservation.incompleteReasons.length)
+								unattributed = ownObservation;
+							const observed = [
+								ownObservation,
 								...sources.flatMap((child) => child.observation ?? []),
 							];
 							const external = await privateCommits(
@@ -4070,22 +4077,20 @@ export class LinuxProcessReuseBackend {
 						this.handoffs.mayHaveExecutable(executablePath);
 				}
 			}
-			if (!learning && !available && !record) {
-				this.add(undefined, "misses");
-				return measured({ kind: "continue" });
-			}
-			if (!learning && !record) {
+			if (available) {
 				const argv = readHeldExecArgv(process.pid);
 				if (argv) {
 					const commandKey = processCommandKey(executablePath, argv);
 					if (
 						!this.handoffs.mayHaveCommand(commandKey, executablePath) &&
 						this.store.hasCommandFast(commandKey, process.signal) === false
-					) {
-						this.add(undefined, "misses");
-						return measured({ kind: "continue" });
-					}
+					)
+						available = false;
 				}
+			}
+			if (!learning && !available && !record) {
+				this.add(undefined, "misses");
+				return measured({ kind: "continue" });
 			}
 			const descriptorNames = checkReplayableDescriptors(process.pid);
 			installedStat ??= statSync(installed, { bigint: true });

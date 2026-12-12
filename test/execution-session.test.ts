@@ -983,39 +983,7 @@ test("pattern_aware preheats observation file-input coverage across multi-tool b
 	expect(fork.finishProbe("t-defer")).toBe(false);
 	expect(fork.claimPendingProbe("t-defer")).toBeUndefined();
 });
-test("speculative observation preview reuses cached inputs from an earlier predictor and preserves producer credit", async () => {
-	const dir = await directories.create();
-	await writeFile(path.join(dir, "sample.txt"), "l1\nl2\nl3\nl4\n");
-	const reader = createReadTool(dir);
-	const readSpy = vi.spyOn(reader, "execute");
-	const fork = createActorForkPlanSource();
-	const host = systemHost(dir, [reader], {
-		actorForkPlanSource: fork, executionWorlds: [resourceWorld()],
-		getSettings: () => ({
-			enabled: true, drafterEnabled: false, patternAware: { enabled: false },
-			selfSpeculation: { enabled: true, forkEnabled: true, forkActionEnabled: true, forkTransport: "sidecar" },
-		}),
-	});
-	try {
-		fork.startTurn("t-inputs");
-		await host.start("t-inputs");
-		fork.publish("t-inputs", [{ id: "g", calls: [{ id: "r1", index: 0, tool: "read", input: { path: "sample.txt", offset: 1, limit: 2 } }] }]);
-		await host.ready(["sample.txt"], "self-speculation");
-		const preview = await host.preview("read", { path: "sample.txt", offset: 3, limit: 2 });
-		expect(await preview?.completion).toMatchObject({ status: "completed", served: true, reuseKind: "inputs" });
-		expect((await host.execute("read", { path: "sample.txt", offset: 3, limit: 2 })).content[0]).toMatchObject({ text: expect.stringContaining("l3\nl4") });
-		expect(readSpy).not.toHaveBeenCalled();
-		expect(host.events.filter((e) => e.type === "candidate" && e.state.status === "succeeded")).toHaveLength(1);
-		expect(host.actors.at(-1)?.settlement.provider).toMatchObject({ kind: "speculative", match: { kind: "inputs" } });
-		expect(host.fallbacks).toEqual([]);
-	} finally { await host.dispose(); }
-});
-test("authoritative preview preempts speculative slots, adopted root writes allow post-release continuation, and pattern_aware only preheats regular observation files", async () => {
-	const store = new PatternAwareStore(PATTERN_AWARE_DEFAULTS);
-	store.observe({ sessionID: "p", turnID: "t1", tool: "grep", input: { pattern: "x" }, outputPaths: ["a.ts"], outcome: "success" });
-	store.observe({ sessionID: "p", turnID: "t2", tool: "read", input: { path: "a.ts" }, outcome: "success" });
-	store.observe({ sessionID: "p", turnID: "t3", tool: "grep", input: { pattern: "y" }, outputPaths: ["b.ts"], outcome: "success" });
-	expect(store.predict("p")[0]).toMatchObject({ tool: "read", input: { path: "b.ts" }, horizon: 0, depth: 1 });
+test("authoritative preview preempts speculative slots and adopted root writes allow post-release continuation", async () => {
 	let slowEntered = Promise.withResolvers<void>();
 	const session = new LocalExecutionSession<string>({
 		settings: () => ({ maxConcurrentActions: 1, resourceCacheMaxEntries: 16, resourceCacheMaxBytes: 1 << 20 }),

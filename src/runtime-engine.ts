@@ -477,6 +477,8 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		return evicted;
 	}
 	private ensureCapacity(authoritative = false, background = false, depth = 0): boolean {
+		if (background && (this.actorExecuting.size > 0 || [...this.running].some((entry) => entry.background)))
+			return false;
 		while (this.atCapacity() && this.evictRunning((entry) => Boolean(entry.unadoptable) && !entry.authoritative, 1, true)) {}
 		while (this.atCapacity() && this.evictRunning((entry) => Boolean(entry.detached) && !entry.authoritative, 1)) {}
 		if (!background) {
@@ -1537,6 +1539,16 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 	hasRunningExclusive(): boolean {
 		for (const entry of this.running) if (!entry.parent && entry.route.reuse === "exclusive_branch") return true;
 		return false;
+	}
+	isExecutionReady(id: string): boolean {
+		const entry = this.handles.get(id)?.entry;
+		return Boolean(
+			entry &&
+				entry.phase === "running" &&
+				!entry.preparing &&
+				entry.executionReadyAt !== undefined &&
+				!entry.unadoptable,
+		);
 	}
 	hasCompleted(key: ActionKey): boolean {
 		return this.pool.lookup(key, false).some(({ entry }) => entry.work.execution.status === "succeeded");

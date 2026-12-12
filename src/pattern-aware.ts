@@ -1,21 +1,30 @@
 import { statSync } from "node:fs";
 import path from "node:path";
 import type { ActionKey, ActionSemanticsRegistry } from "./action-semantics.ts";
+import type { AgentRuntime, AgentRuntimeEvents, AgentStartInput } from "./agent-integration.ts";
+import type { CallGenerator, CompletedCall, GeneratorTurn } from "./call-generators.ts";
 import { DEFAULT_SPECULATIVE_CONFIG, settingsParser, speculativeConfig } from "./config-schema.ts";
+import type { ToolSettlement } from "./execution-world.ts";
 import {
 	asRecord,
 	BoundedRecencyMap,
 	relativeFilesystemPath,
 	slash,
 	stableStringify,
+	stableValueHash,
 } from "./primitives.ts";
+import { SourceRequestSuppressed, type SpeculativeActionSettings } from "./settlement.ts";
 
+const PATTERN_ID_HASH_LENGTH = 16;
 const { defaults: patternAwareDefaults, parse: parsePatternSettings } = settingsParser(
 	DEFAULT_SPECULATIVE_CONFIG.pattern,
 );
 
 export type PatternAwareSettings = Readonly<typeof patternAwareDefaults>;
 export const PATTERN_AWARE_DEFAULTS: PatternAwareSettings = patternAwareDefaults;
+export const patternAwareSettings = (value: unknown): PatternAwareSettings =>
+	parsePatternSettings(asRecord(value), speculativeConfig().pattern);
+
 export type PatternAwareEventInput = {
 	readonly patternIdentity?: string;
 	readonly sessionID: string;
@@ -74,12 +83,9 @@ export function patternAwareActionSemantics(
 		isObservation: (tool) => registry.definition(tool)?.effect === "observation",
 		isMutation: (tool) => registry.definition(tool)?.effect === "workspace_mutation",
 		...(isFile ? { isFile } : {}),
-		normalizePath: (target) => normalizeResourcePath(target, cwd),
+		normalizePath: (target) => slash(relativeFilesystemPath(cwd, path.resolve(cwd, target)) || target),
 	});
 }
-
-export const patternAwareSettings = (value: unknown): PatternAwareSettings =>
-	parsePatternSettings(asRecord(value), speculativeConfig().pattern);
 
 type FileConsumer = {
 	readonly key: string;
@@ -88,11 +94,7 @@ type FileConsumer = {
 	readonly schemaHash?: string;
 	inputCoverage: boolean;
 };
-
-type SessionState = {
-	lastOutputPaths: readonly string[];
-	readonly readFiles: Set<string>;
-};
+type SessionState = { lastOutputPaths: readonly string[]; readonly readFiles: Set<string> };
 
 /**
  * In-memory regular-file observation cache preheater.
@@ -134,12 +136,7 @@ export class PatternAwareStore {
 			const isObs = !this.actionSemantics?.isObservation || this.actionSemantics.isObservation(event.tool);
 			if (targetPath && isObs) state.readFiles.add(targetPath);
 
-			if (
-				event.learnTarget !== false &&
-				targetPath &&
-				isObs &&
-				(prevPaths.has(targetPath) || batchPaths.has(targetPath))
-			) {
+			if (event.learnTarget !== false && targetPath && isObs && (prevPaths.has(targetPath) || batchPaths.has(targetPath))) {
 				const hasExtra = Object.keys(event.input).some((k) => k !== "path");
 				const bareCoverage =
 					hasExtra &&
@@ -200,18 +197,9 @@ export class PatternAwareStore {
 		visitedActions?: readonly string[],
 		identities?: Readonly<Record<string, string>>,
 	): PatternAwareCandidate[] {
-		const paths = new Set<string>();
-		for (const event of events) for (const p of event.outputPaths ?? []) paths.add(p);
-		return paths.size
-			? this.predictFiles(
-					[...paths],
-					this.sessions.get(sessionID)?.readFiles,
-					1,
-					schemas,
-					settings,
-					identities,
-					visitedActions,
-				)
+		const paths = [...new Set(events.flatMap((event) => event.outputPaths ?? []))];
+		return paths.length
+			? this.predictFiles(paths, this.sessions.get(sessionID)?.readFiles, 1, schemas, settings, identities, visitedActions)
 			: [];
 	}
 
@@ -236,12 +224,7 @@ export class PatternAwareStore {
 		for (const consumer of this.consumers.values()) {
 			if (schemas && consumer.schemaHash && schemas[consumer.tool] && schemas[consumer.tool] !== consumer.schemaHash)
 				continue;
-			if (
-				identities &&
-				consumer.patternIdentity &&
-				identities[consumer.tool] &&
-				identities[consumer.tool] !== consumer.patternIdentity
-			)
+			if (identities && consumer.patternIdentity && identities[consumer.tool] && identities[consumer.tool] !== consumer.patternIdentity)
 				continue;
 			for (const file of files) {
 				const input = { path: file };
@@ -291,8 +274,7 @@ export function extractOutputRegularFiles(
 		remaining -= text.length;
 		for (const raw of text.split(/\r?\n/)) {
 			for (const token of raw.trim().split(/\s+/)) {
-				const cleaned = token.replace(/^["'`([{<]+|["'`)\]}>,;:]+$/g, "");
-				const name = cleaned.split(":")[0];
+				const name = token.replace(/^["'`([{<]+|["'`)\]}>,;:]+$/g, "").split(":")[0];
 				if (!name || name.length > maxValueCharacters || /[\x00-\x1f\x7f]/.test(name)) continue;
 				if (/^(?:~|\\\\|\/\/)/.test(name) || (path.sep === "/" && name.includes("\\"))) continue;
 				const target = baseIsFile && name === path.basename(base) ? base : path.resolve(baseDir, name);
@@ -311,8 +293,196 @@ export function extractOutputRegularFiles(
 	return files.size ? [...files] : undefined;
 }
 
-function normalizeResourcePath(value: string, resourceRoot?: string): string {
-	if (!resourceRoot) return slash(value);
-	const relative = relativeFilesystemPath(path.resolve(resourceRoot), path.resolve(resourceRoot, value));
-	return slash(relative || value);
+export interface PatternPlanSourceController {
+	readonly source: CallGenerator;
+	readonly connect: (runtime: AgentRuntime) => () => void;
+	readonly dispose: () => Promise<void>;
+}
+
+export function createPatternPlanSource({
+	sessionID,
+	cwd,
+	actionSemantics,
+	store: providedStore,
+}: {
+	readonly sessionID: string;
+	readonly cwd: string;
+	readonly actionSemantics: ActionSemanticsRegistry;
+	readonly store?: PatternAwareStore | Promise<PatternAwareStore>;
+}): PatternPlanSourceController {
+	cwd = path.resolve(cwd);
+	const semantics = patternAwareActionSemantics(
+		actionSemantics,
+		cwd,
+		(target) => statSync(path.resolve(cwd, target), { throwIfNoEntry: false })?.isFile() === true,
+	);
+	const defaultStore = providedStore ? undefined : new PatternAwareStore(patternAwareSettings(undefined), semantics);
+	const resolveStore = (): Promise<PatternAwareStore> => Promise.resolve(providedStore ?? defaultStore!);
+	const turns = new Map<string, Map<number, PatternAwareEventInput>>();
+	const generators = new WeakMap<AgentStartInput, GeneratorTurn>();
+	const emittedByTurn = new WeakMap<GeneratorTurn, Set<string>>();
+	const peerSignaturesByTurn = new WeakMap<GeneratorTurn, Set<string>>();
+	const policyFor = (settings: SpeculativeActionSettings) => patternAwareSettings(settings.sourceConfig?.patternAware);
+	const orderedBatch = (batch: Map<number, PatternAwareEventInput>) =>
+		[...batch.entries()].sort(([a], [b]) => a - b).map(([, v]) => v);
+	const makeEvent = (
+		turnID: string,
+		tool: string,
+		input: Readonly<Record<string, unknown>>,
+		output: ToolSettlement | undefined,
+		patternIdentity: string | undefined,
+		schemaHash: string | undefined,
+		learnTarget: boolean,
+	): PatternAwareEventInput => {
+		const outputPaths = extractOutputRegularFiles(output?.result, input, cwd);
+		return {
+			sessionID,
+			turnID,
+			tool,
+			input: structuredClone(input),
+			outcome: output?.isError ? "failure" : "success",
+			...(patternIdentity ? { patternIdentity } : {}),
+			...(outputPaths ? { outputPaths } : {}),
+			schemaHash,
+			learnTarget,
+		};
+	};
+	const emit = async (turn: GeneratorTurn, candidates: readonly PatternAwareCandidate[], group: string) => {
+		let emitted = emittedByTurn.get(turn);
+		if (!emitted) emittedByTurn.set(turn, (emitted = new Set()));
+		const fresh = candidates.filter((c) => !emitted!.has(c.actionIdentity) && (emitted!.add(c.actionIdentity), true));
+		if (!fresh.length) return;
+		await Promise.all(
+			fresh.map((c) =>
+				turn.issue({
+					...c,
+					group,
+					id: `pattern:${stableValueHash({ actionIdentity: c.actionIdentity, parentActionID: group }).slice(0, PATTERN_ID_HASH_LENGTH)}`,
+					source: "pattern_aware",
+				}),
+			),
+		);
+	};
+
+	const source: CallGenerator = {
+		async start(turn) {
+			generators.set(turn.startInput, turn);
+			const policy = policyFor(turn.settings);
+			if (!turn.settings.enabled || !policy.enabled) return;
+			await turn.request("pattern_aware", "proposal", turn.signal, async () => {
+				const store = await resolveStore();
+				if (turn.signal.aborted) return 0;
+				const candidates = store.predict(sessionID, turn.data.schemaHashes, policy, turn.data.patternIdentities);
+				if (!candidates.length)
+					throw new SourceRequestSuppressed({
+						stage: "source",
+						code: store.patternCount ? "no_foreground_match" : "pattern_pool_empty",
+					});
+				await emit(turn, candidates, "pattern:" + turn.startInput.turnID);
+				return candidates.length;
+			});
+		},
+		async peers(turn, peerSource, calls: readonly CompletedCall[]) {
+			const policy = policyFor(turn.settings);
+			if (
+				(peerSource !== "actor_preview" && peerSource !== "self-speculation") ||
+				!policy.enabled ||
+				!turn.settings.enabled ||
+				!calls.length ||
+				calls.some((p) => (p.effect !== "observation" && !p.effectFree) || p.refuted?.aborted)
+			)
+				return;
+			const contSignal = turn.continuationSignal ?? turn.signal;
+			if (contSignal.aborted) return;
+			const store = await resolveStore();
+			if (contSignal.aborted || !store.patternCount) return;
+			let peerSeen = peerSignaturesByTurn.get(turn);
+			if (!peerSeen) peerSignaturesByTurn.set(turn, (peerSeen = new Set()));
+			const events = calls.map((p) =>
+				makeEvent(
+					turn.startInput.turnID,
+					p.key.tool,
+					p.key.input,
+					p.output,
+					turn.data.patternIdentities?.[p.key.tool] ?? p.key.semantics?.patternIdentity,
+					p.key.schemaHash,
+					false,
+				),
+			);
+			const sig = stableValueHash(events.map((e, i) => [e.tool, e.outcome, e.outputPaths, calls[i]!.key.resources]));
+			if (peerSeen.has(sig)) return;
+			peerSeen.add(sig);
+			const next = store.predictAfterBatch(
+				sessionID,
+				events,
+				turn.data.schemaHashes,
+				policy,
+				calls.map((p) => p.key.key),
+				turn.data.patternIdentities,
+			);
+			await emit(turn, next, "pattern:peer:" + calls.map((p) => p.run.runID).join(","));
+		},
+	};
+
+	const observe = async (event: AgentRuntimeEvents["actor_observed"]) => {
+		const { settings, data, consumeInput, action, tool, concrete, output, order } = event;
+		let batch = turns.get(consumeInput.turnID);
+		if (!batch) turns.set(consumeInput.turnID, (batch = new Map()));
+		batch.set(
+			order,
+			makeEvent(
+				consumeInput.turnID,
+				tool,
+				concrete,
+				output,
+				data.patternIdentities?.[tool] ?? action?.semantics?.patternIdentity,
+				action?.schemaHash ?? data.schemaHashes[tool],
+				data.tools.has(tool),
+			),
+		);
+		const turn = generators.get(event.startInput);
+		const store = await resolveStore();
+		if (actionSemantics.definition(tool)?.effect === "workspace_mutation") {
+			if (turn) emittedByTurn.delete(turn);
+			store.invalidateFiles(sessionID);
+		}
+		const policy = policyFor(settings);
+		const contSignal = turn ? (turn.continuationSignal ?? turn.signal) : undefined;
+		if (!turn || contSignal?.aborted || !settings.enabled || !policy.enabled) return;
+		const next = store.predictAfterBatch(
+			sessionID,
+			orderedBatch(batch),
+			data.schemaHashes,
+			policy,
+			undefined,
+			data.patternIdentities,
+		);
+		await emit(turn, next, "pattern:" + consumeInput.turnID + ":after");
+	};
+
+	return {
+		source,
+		connect: (runtime) =>
+			runtime.subscribe({
+				actor_observed: observe,
+				turn_started: ({ startInput }) => {
+					turns.delete(startInput.turnID);
+				},
+				turn_finished: async ({ startInput, terminal }) => {
+					const batch = turns.get(startInput.turnID);
+					turns.delete(startInput.turnID);
+					if (terminal === undefined) return;
+					const store = await resolveStore();
+					if (batch?.size) store.observeBatch(orderedBatch(batch));
+					if (terminal) store.finishSession(startInput.sessionID);
+				},
+				session_closed: async () => {
+					(await resolveStore()).finishSession(sessionID);
+				},
+			}),
+		dispose: async () => {
+			turns.clear();
+			(await resolveStore()).finishSession(sessionID);
+		},
+	};
 }

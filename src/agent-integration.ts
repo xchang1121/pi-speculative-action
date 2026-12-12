@@ -40,8 +40,7 @@ import {
 	UNRESTRICTED_PROCESS_EFFECTS,
 } from "./execution-world.ts";
 import type { PatternAwareSettings, PatternAwareStore } from "./pattern-aware.ts";
-import { patternAwareSettings } from "./pattern-aware.ts";
-import { createPatternPlanSource } from "./pattern-plan-source.ts";
+import { createPatternPlanSource, patternAwareSettings } from "./pattern-aware.ts";
 import { piToolErrorSettlement } from "./pi-tool-invocation.ts";
 import { asRecord, immutableSnapshot, isImmutableSnapshot, speculativeTempDir, stableValueHash } from "./primitives.ts";
 import { observeResourceChanges, tryObserveResourceChanges } from "./resource-version.ts";
@@ -803,6 +802,7 @@ function assembleAgentExecutionHost(
 	const activePreparedRuns = new Map<string, string>();
 	const supersededPreparedRuns = new Set<string>();
 	const unadoptedPrepared = new Set<string>();
+	let resumePreparedQueue = false;
 	const forgetRemembered = (id: string) => {
 		remembered.delete(id);
 		unadoptedPrepared.delete(id);
@@ -1492,7 +1492,10 @@ function assembleAgentExecutionHost(
 										(completion.status === "rejected" &&
 											(completion.reason === "concurrency_limit" ||
 												completion.reason === "actor_executing"));
-									if (preempted) unadoptedPrepared.delete(id);
+									if (preempted) {
+										unadoptedPrepared.delete(id);
+										if (!wasSuperseded) resumePreparedQueue = true;
+									}
 									else if (completion.status === "rejected" && !closed) forgetRemembered(id);
 									if (!preempted && !closed && !activePreparedRuns.size)
 										void prepareOperations(turnID, tools, false, undefined, undefined, true);
@@ -1756,8 +1759,18 @@ function assembleAgentExecutionHost(
 						actorEffect === "workspace_mutation" && action
 							? action.resources.map((r) => path.resolve(action.resourceRoot ?? options.cwd, r))
 							: undefined;
-					if (callState?.tools)
-						void prepareOperations(callState.turnID, callState.tools, mutated, callState.observedBindingIds, mutatedPaths);
+					if (callState?.tools) {
+						const continueQueue = resumePreparedQueue;
+						resumePreparedQueue = false;
+						void prepareOperations(
+							callState.turnID,
+							callState.tools,
+							mutated,
+							callState.observedBindingIds,
+							mutatedPaths,
+							continueQueue,
+						);
+					}
 				}
 				const durationMs = result.toolExecution.completedAt - result.toolExecution.startedAt;
 				const roots = [{ computation: result.toolExecution, reused: result.reusedInterval ?? result.served }];
@@ -1911,6 +1924,12 @@ function assembleAgentExecutionHost(
 					}
 				}
 			}
+			const finalizedHasMutation = finalizedActions.some(
+				(target) => actionSemantics.effect(target) === "workspace_mutation",
+			);
+			const finalizedHasUnbounded = finalizedActions.some(
+				(target) => actionSemantics.effect(target) === "unbounded",
+			);
 			for (const [id, p] of [...predictions]) {
 				if (
 					turnSeq !== undefined &&
@@ -1918,7 +1937,16 @@ function assembleAgentExecutionHost(
 					!finalizedActions.some((target) => actionKeyMatch(p.key, target))
 				) {
 					p.refuted?.abort();
-					if (p.state.kind === "running") void releaseRun(id);
+					if (
+						finalizedHasUnbounded &&
+						!finalizedHasMutation &&
+						actionSemantics.effect(p.key) === "unbounded" &&
+						Boolean(local?.isExecutionReady(id))
+					) {
+						ownForTurn(turn, id);
+					} else if (p.state.kind === "running") {
+						void releaseRun(id);
+					}
 				}
 			}
 		},
