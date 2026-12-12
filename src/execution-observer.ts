@@ -943,6 +943,9 @@ export function traceTail(
 		const isInheritedOutput = Boolean(
 			anchorOutput && options.outputEndpoints?.includes(anchorOutput) && ["write", "writev"].includes(record.name),
 		);
+		const isOutputFileSeek = Boolean(
+			ok && record.name === "lseek" && anchorOutput && options.outputEndpoints?.includes(anchorOutput) && anchorOutput.startsWith("file:"),
+		);
 		if (ok && writesFile(record) && !isInheritedOutput && (record.paths?.length || !endpoint(record.anchors[0]))) {
 			writes.push({
 				paths: record.paths?.length ? record.paths : undefined,
@@ -983,10 +986,10 @@ export function traceTail(
 			(ok && (fileIoctl(record) || unsafeCalls.has(record.name)));
 		if (record.name === "image" && !record.broker) targetStarted = true;
 		if (targetStarted && !record.broker && !(record.result !== undefined && [-512, -513, -514, -516].includes(record.result))) {
-			if (record.incomplete) {
+			if (record.incomplete || isOutputFileSeek) {
 				blockingTaints.add("trace_incomplete");
 				if (incompleteReasons.size < speculativeConfig().processReuse.diagnosticReasons)
-					incompleteReasons.add(record.incomplete);
+					incompleteReasons.add(record.incomplete ?? "output_seek_unproven");
 			}
 			if (
 				record.unsupported ||
@@ -1195,6 +1198,7 @@ export async function findEphemeralSubtreeWrites(
 	stableDevices: readonly string[],
 	execution?: { readonly pid: number; readonly start: number },
 	signal?: AbortSignal,
+	outputEndpoints?: readonly [string, string],
 ): Promise<Set<string> | undefined> {
 	const byPid = snap.index?.byPid;
 	if (!byPid) return undefined;
@@ -1227,11 +1231,24 @@ export async function findEphemeralSubtreeWrites(
 	}
 	ordered.sort((a, b) => a.order - b.order);
 	const writtenPaths = new Set<string>();
+	const openedKeys = new Set<string>();
 	for (const record of ordered) {
 		const yieldPromise = slice();
 		if (yieldPromise) await yieldPromise;
 		const ok = record.result !== undefined && record.result >= 0;
+		if (ok && isOpen(record.name)) {
+			const key = objectKey(record.file);
+			if (key) openedKeys.add(key);
+		}
 		if (!ok || !writesFile(record)) continue;
+		const anchorOut = outputEndpoint(record.anchors[0]);
+		if (
+			anchorOut &&
+			outputEndpoints?.includes(anchorOut) &&
+			["write", "writev"].includes(record.name) &&
+			!openedKeys.has(objectKey(record.anchors[0]) ?? "")
+		)
+			continue;
 		if (!record.paths?.length) {
 			if (!endpoint(record.anchors[0])) return undefined;
 			continue;
@@ -1558,6 +1575,8 @@ export async function observeExecution(
 			(isStat(name) || ["ioctl", "fcntl", "lseek", "ftruncate", "fallocate", "setsockopt", "fadvise64", "fsync", "fdatasync"].includes(name) || socketQuery)
 		)
 			streamMetadataObserved = true;
+		if (ok && name === "lseek" && destination >= 0 && outputChannel?.startsWith("file:"))
+			incomplete.add("output_seek_unproven");
 		if (ok && (name === "mkdir" || name === "mkdirat")) {
 			for (const target of paths ?? []) createdDirs.add(target);
 		}

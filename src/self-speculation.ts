@@ -835,14 +835,14 @@ export class SelfSpeculationCoordinator {
 				},
 			]);
 		};
-		const onAttemptReceipt = (receipt: unknown, attempt: number, additive = false) => {
+		const onAttemptReceipt = (receipt: unknown, attempt: number, additive = false, rawBranches?: unknown) => {
 			if (this.active !== state || state.forkTask !== currentTask) return;
 			if (!additive && attempt > 1) {
 				this.counters.forkRequests++;
 				this.counters.forkRetries++;
 			}
 			state.forkContextCached = true;
-			const outcome = this.recordReceipt(receipt, state, true, attempt);
+			const outcome = this.recordReceipt(receipt, state, true, attempt, rawBranches);
 			if (settings.forkActionEnabled && outcome?.batches.length)
 				this.actorForkPlanSource.emit(state.turnID, outcome.batches, { additive });
 			this.reconcileForkMatches(state);
@@ -1153,6 +1153,7 @@ export class SelfSpeculationCoordinator {
 		state: TurnState,
 		fork: boolean,
 		probeAttempt?: number,
+		rawForkBranches?: unknown,
 	): ForkReceiptOutcome | undefined {
 		if (!isRecord(receipt)) return fork ? { committed: false, batches: [] } : undefined;
 		this.counters.candidateReceipts++;
@@ -1161,7 +1162,6 @@ export class SelfSpeculationCoordinator {
 		if (fork) this.counters.forkCompletions++;
 		const details = record(receipt.details);
 		const bundle = record(details?.bundle);
-		const actionBatches = new Map<string, ActorForkActionBatch>();
 		for (const rawCandidate of array(bundle?.candidates)) {
 			const candidate = record(rawCandidate);
 			if (!candidate) continue;
@@ -1186,17 +1186,26 @@ export class SelfSpeculationCoordinator {
 				for (const call of calls) known.tools.add(call.tool);
 				state.reportedCandidates.set(candidateID, known);
 			}
-			if (!fork) continue;
-			if (!sources.includes("self-speculation")) continue;
-			const forkObservation = record(candidate.fork);
+		}
+		if (!fork) return undefined;
+		const actionBatches = new Map<string, ActorForkActionBatch>();
+		const explicitBranches = rawForkBranches !== undefined ? rawForkBranches : details?.fork_branches;
+		for (const rawBranch of array(explicitBranches)) {
+			const branchObj = record(rawBranch);
+			if (!branchObj) continue;
+			const forkObservation = record(branchObj.fork);
 			const candidateProbe = record(forkObservation?.probe);
 			const candidateAttempt =
-				(isSafeCount(candidate.origin_attempt, 1) ? candidate.origin_attempt : undefined) ??
+				(isSafeCount(branchObj.attempt, 1) ? branchObj.attempt : undefined) ??
 				(isSafeCount(candidateProbe?.attempt, 1) ? candidateProbe.attempt : undefined) ??
 				probeAttempt;
 			if (probeAttempt !== undefined && candidateAttempt !== undefined && candidateAttempt < probeAttempt) continue;
-			const candidateBranch = nonEmptyString(candidate.branch);
+			const candidateBranch = nonEmptyString(branchObj.branch);
 			this.counters.forkLatencyMs += nonNegativeFinite(forkObservation?.total_ms);
+			const rawCalls = array(branchObj.calls);
+			const calls = rawCalls
+				.map((item, index) => parsedSidecarActionCall(item, index))
+				.filter((item) => item !== undefined);
 			if (!rawCalls.length || calls.length !== rawCalls.length) continue;
 			const fingerprint = stableStringify(calls);
 			if (actionBatches.has(fingerprint)) continue;
@@ -1208,7 +1217,6 @@ export class SelfSpeculationCoordinator {
 				calls: calls.map((call, index) => ({ id: `${index}:fork`, ...call })),
 			});
 		}
-		if (!fork) return undefined;
 		const batches = [...actionBatches.values()].slice(0, state.settings.maxCandidates);
 		return { committed: batches.length > 0, batches };
 	}
@@ -1258,7 +1266,7 @@ export class SelfSpeculationCoordinator {
 		externalSignal?: AbortSignal,
 		ignoreFailure?: (error: unknown) => boolean,
 		onStreamCall?: (call: ActorForkActionCall, attempt?: number, branch?: string, position?: number) => void,
-		onAttemptReceipt?: (receipt: unknown, attempt: number, additive?: boolean) => void,
+		onAttemptReceipt?: (receipt: unknown, attempt: number, additive?: boolean, branches?: unknown) => void,
 		streamingTurnBound = false,
 	): Promise<unknown> {
 		const controller = new AbortController();
@@ -1484,7 +1492,7 @@ const uniqueStrings = (value: unknown): string[] => [
 async function readForkNdjsonStream(
 	body: ReadableStream<Uint8Array>,
 	onCall: (call: ActorForkActionCall, attempt?: number, branch?: string, position?: number) => void,
-	onAttemptReceipt?: (receipt: unknown, attempt: number, additive?: boolean) => void,
+	onAttemptReceipt?: (receipt: unknown, attempt: number, additive?: boolean, branches?: unknown) => void,
 	onActivity?: () => void,
 ): Promise<unknown> {
 	const reader = body.getReader();
@@ -1512,10 +1520,10 @@ async function readForkNdjsonStream(
 			if (call) onCall({ id: `${call.index}:fork`, ...call }, attempt, branch, position);
 		} else if (event.event === "attempt_done") {
 			const attempt = isSafeCount(event.attempt, 1) ? event.attempt : 1;
-			onAttemptReceipt?.(event.receipt, attempt, false);
+			onAttemptReceipt?.(event.receipt, attempt, false, event.branches);
 		} else if (event.event === "branch_done") {
 			const attempt = isSafeCount(event.attempt, 1) ? event.attempt : 1;
-			onAttemptReceipt?.(event.receipt, attempt, true);
+			onAttemptReceipt?.(event.receipt, attempt, true, event.branches);
 		} else if (event.event === "done") {
 			receipt = event.receipt;
 		} else if (event.event === "error") {

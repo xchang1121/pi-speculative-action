@@ -1340,7 +1340,7 @@ export class LinuxProcessReuseBackend {
 				let rootPid: number | undefined;
 				let rootShellContinued = false;
 				const isPublishableOutputEndpoints = (endpoints: readonly string[]): boolean =>
-					endpoints.every((name) => name === "/dev/null" || /^(socket|pipe):\[\d+\]$/.test(name));
+					endpoints.every((name) => name === "/dev/null" || /^(socket|pipe):\[\d+\]$/.test(name) || /^file:\d+:\d+$/.test(name));
 				// Defer child BPF/file analysis until the command exits so held-exec decisions never stall concurrent children.
 				const record: ActorImageRecorder | undefined = canAdopt
 					? (pid, child, image, installed, clock) => {
@@ -1624,7 +1624,12 @@ export class LinuxProcessReuseBackend {
 							try {
 								const events = snapshotTrace.journal(entry.pid);
 								const endpoints = entry.image.context.outputEndpoints;
-								if (!events || !endpoints.every((name) => name === "/dev/null" || /^(socket|pipe):\[\d+\]$/.test(name)))
+								if (
+									!events ||
+									!endpoints.every(
+										(name) => name === "/dev/null" || /^(socket|pipe):\[\d+\]$/.test(name) || /^file:\d+:\d+$/.test(name),
+									)
+								)
 									return undefined;
 								const start = installedImageStart(events, entry.installed);
 								const terminal = events.at(-1);
@@ -1640,7 +1645,7 @@ export class LinuxProcessReuseBackend {
 								let childEphemeral: Set<string> | undefined;
 								if (hasWrites) {
 									childEphemeral = await verifyEphemeralPaths(
-										await findEphemeralSubtreeWrites(snapshotTrace, stableDevices, { pid: entry.pid, start }, publishSignal),
+										await findEphemeralSubtreeWrites(snapshotTrace, stableDevices, { pid: entry.pid, start }, publishSignal, endpoints),
 										view,
 									);
 									if (!childEphemeral) {
@@ -4203,8 +4208,9 @@ export class LinuxProcessReuseBackend {
 		preBarrier = false,
 		parentProof?: ReturnType<typeof executionDomainProof>,
 	): Promise<HeldExecDecision> {
-		return withForegroundPriority(() =>
-			this.decideHeldExecInner(process, scope, record, parentSteps, onReplay, passiveRecord, preBarrier, parentProof),
+		return withForegroundPriority(
+			() => this.decideHeldExecInner(process, scope, record, parentSteps, onReplay, passiveRecord, preBarrier, parentProof),
+			false,
 		);
 	}
 	private async decideHeldExecInner(
@@ -4468,7 +4474,11 @@ export class LinuxProcessReuseBackend {
 								try {
 									const afterDescriptors = checkReplayableDescriptors(process.pid);
 									const afterContext = captureProcessContextSync(process.pid, afterDescriptors, false);
-									return afterContext.key === snapshot.context.key;
+									return (
+										afterContext.key === snapshot.context.key &&
+										afterContext.umask === snapshot.context.umask &&
+										readlinkSync(`/proc/${process.pid}/cwd`) === snapshot.cwd
+									);
 								} catch {
 									return false;
 								}

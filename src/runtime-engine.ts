@@ -265,17 +265,36 @@ class CandidateStore<Entry extends CandidateStoreEntry> {
 		this.cachedOrder.delete(entry.id);
 		this.cachedOrder.set(entry.id, row);
 	}
+	get cachedBytes(): number {
+		return this.totalCachedBytes;
+	}
 	trim(
 		limits: ResultCacheLimits,
-		canEvict: (entry: Entry) => boolean,
+		canEvictForEntries: (entry: Entry) => boolean,
+		canEvictForBytes: (entry: Entry) => boolean,
+		onDropViews: (entry: Entry) => void,
 		onEvict: (entry: Entry) => void,
 		extraBytes: () => number,
 	) {
-		if (this.cachedOrder.size <= limits.maxEntries && this.totalCachedBytes + extraBytes() <= limits.maxBytes) return;
-		for (const row of [...this.cachedOrder.values()]) {
-			if (this.cachedOrder.size <= limits.maxEntries && this.totalCachedBytes + extraBytes() <= limits.maxBytes) break;
-			if (!this.cachedOrder.has(row.entry.id) || !canEvict(row.entry)) continue;
-			onEvict(row.entry);
+		if (this.cachedOrder.size > limits.maxEntries) {
+			for (const row of [...this.cachedOrder.values()]) {
+				if (this.cachedOrder.size <= limits.maxEntries) break;
+				if (!this.cachedOrder.has(row.entry.id) || !canEvictForEntries(row.entry)) continue;
+				onEvict(row.entry);
+			}
+		}
+		if (this.totalCachedBytes + extraBytes() > limits.maxBytes) {
+			for (const row of [...this.cachedOrder.values()]) {
+				if (this.totalCachedBytes + extraBytes() <= limits.maxBytes) break;
+				if (this.cachedOrder.has(row.entry.id)) onDropViews(row.entry);
+			}
+		}
+		if (this.totalCachedBytes + extraBytes() > limits.maxBytes) {
+			for (const row of [...this.cachedOrder.values()]) {
+				if (this.totalCachedBytes + extraBytes() <= limits.maxBytes) break;
+				if (!this.cachedOrder.has(row.entry.id) || !canEvictForBytes(row.entry)) continue;
+				onEvict(row.entry);
+			}
 		}
 	}
 }
@@ -600,6 +619,10 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		this.pool.trim(
 			this.limits(),
 			(entry) => !entry.pins && entry.phase !== "running",
+			(entry) => !entry.pins && entry.phase !== "running" && entry.handles.size === 0 && !this.hasParentUsers(entry),
+			(entry) => {
+				for (const key of entry.resultViews?.keys() ?? []) this.setView(entry, key);
+			},
 			(entry) => this.evictFromPool(entry),
 			() => this.borrowedBytes,
 		);
@@ -808,6 +831,20 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			return;
 		}
 		entry.cacheCharged = true;
+		const wasCached = this.pool.isCached(entry);
+		this.trim();
+		if (
+			!wasCached &&
+			this.pool.cachedBytes + this.borrowedBytes + finiteValue(entry.estimatedBytes) > limits.maxBytes
+		) {
+			this.pool.delete(entry);
+			if (!entry.disposed && !entry.borrowedBytes && (entry.pins || entry.handles.size || this.hasParentUsers(entry))) {
+				entry.borrowedBytes = finiteValue(entry.estimatedBytes);
+				this.borrowedBytes += entry.borrowedBytes;
+			}
+			this.releaseUnreferenced(entry);
+			return;
+		}
 		this.pool.settle(entry, branch, entry.route.reuse === "shared_result", this.effectiveParent(entry)?.id);
 		this.trim();
 	}
@@ -877,6 +914,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 				if (
 					entry === exclude ||
 					entry.pins ||
+					entry.partialOnly ||
 					this.effectiveParent(entry) ||
 					entry.route.reuse !== "exclusive_branch" ||
 					(entry.startedAt ?? Infinity) >= cutoff
@@ -944,7 +982,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 				);
 				branch = evaluation.output;
 				work.controller.signal.throwIfAborted();
-				if (branch.inputsOnly || entry.unadoptable || this.hooks.reject?.(branch.output)) {
+				if (branch.inputsOnly || entry.unadoptable || entry.partialOnly || this.hooks.reject?.(branch.output)) {
 					await this.keepInputs(entry, branch, evaluation.computation, false);
 					throw new Error("output_rejected");
 				}
@@ -1579,6 +1617,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 				.reduce((sum, entry) => sum + entry.estimatedBytes, 0),
 			branchEntries: exclusive.length,
 			branchBytes: exclusive.reduce((sum, entry) => sum + entry.estimatedBytes, 0),
+			borrowedBytes: this.borrowedBytes,
 			exclusiveCandidates: exclusive.length,
 			sharedCandidates: entries.length - exclusive.length,
 		};

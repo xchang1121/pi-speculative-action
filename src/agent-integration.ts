@@ -799,11 +799,10 @@ function assembleAgentExecutionHost(
 		...(options.actorForkPlanSource ? [options.actorForkPlanSource.source] : []),
 	];
 	const remembered = new Map<string, { key: ActionKey; binding: ExecutionOperationBinding }>();
-	const issuedBindingVersion = new Map<string, number>();
-	let workspaceVersion = 0;
-	const forgetRemembered = (id: string) => {
+	const inFlightRemembered = new WeakSet<ExecutionOperationBinding>();
+	const forgetRemembered = (id: string, expected?: ExecutionOperationBinding) => {
+		if (expected && remembered.get(id)?.binding !== expected) return;
 		remembered.delete(id);
-		issuedBindingVersion.delete(id);
 	};
 	const remember = (
 		key: ActionKey | undefined,
@@ -1375,7 +1374,6 @@ function assembleAgentExecutionHost(
 					}
 				}
 				if (!write && (!changed || (!changed.uncertain && !dirtyPaths.size))) return;
-				const changeVersion = ++workspaceVersion;
 				const isWholeStale = (binding: ExecutionOperationBinding) => {
 					if (!binding.readPaths?.size || !dirtyPaths.size) return false;
 					for (const dirty of dirtyPaths) {
@@ -1388,10 +1386,10 @@ function assembleAgentExecutionHost(
 				for (const entry of remembered.entries()) {
 					const [id, { key, binding }] = entry;
 					if (binding.available === false || binding.fed) {
-						forgetRemembered(id);
+						forgetRemembered(id, binding);
 						continue;
 					}
-					if (excludeIds?.has(id)) continue;
+					if (excludeIds?.has(id) || inFlightRemembered.has(binding)) continue;
 					const tool = tools.find((t) => t.name === key.tool);
 					if (tool && stableValueHash(tool.parameters ?? null) === key.schemaHash) candidates.push(entry);
 				}
@@ -1410,9 +1408,9 @@ function assembleAgentExecutionHost(
 					entry: [id, { key, binding }],
 					stale,
 				} of checked) {
-					if (!stale || closed || issuedBindingVersion.get(id) === changeVersion) continue;
+					if (!stale || closed || inFlightRemembered.has(binding)) continue;
 					if (binding.available === false || binding.fed) {
-						forgetRemembered(id);
+						forgetRemembered(id, binding);
 						continue;
 					}
 					const tool = tools.find((t) => t.name === key.tool);
@@ -1420,7 +1418,7 @@ function assembleAgentExecutionHost(
 					const permission = (await resolveBinding(tool.name, key.input, key.schemaHash, tool)).action;
 					const definition = permission && actionSemantics.definition(permission);
 					if (!permission || permission.hash !== binding.permissionHash || !definition || closed) continue;
-					issuedBindingVersion.set(id, changeVersion);
+					inFlightRemembered.add(binding);
 					const call: ExecutionCall = { tool: tool.name, input: key.input };
 					if (binding.wholeAction) {
 						calls.set(call, {
@@ -1451,11 +1449,12 @@ function assembleAgentExecutionHost(
 							run.completion
 								.then((res) => {
 									if (res.status === "rejected" && res.reason === "process_provenance_indeterminate")
-										forgetRemembered(id);
+										forgetRemembered(id, binding);
 								})
 								.finally(() => {
+									inFlightRemembered.delete(binding);
 									void releaseRun(run.runID);
-									if (binding.available === false) forgetRemembered(id);
+									if (binding.available === false) forgetRemembered(id, binding);
 								}),
 						)
 						.catch(() => {});

@@ -705,6 +705,20 @@ static napi_value startup_bridge(napi_env env, napi_callback_info info) {
       value = pi_domain_exchange((char *)bytes + sizeof(packet), &packet);
       if (!value)
         memcpy(bytes, &packet, sizeof(packet));
+    } else if (operation == -20) {
+      int32_t fields[3];
+      if (length != sizeof(fields))
+        return NULL;
+      memcpy(fields, bytes, sizeof(fields));
+#ifdef SYS_kcmp
+      long cmp = syscall(SYS_kcmp, (pid_t)le32toh((uint32_t)fields[0]),
+                         (pid_t)le32toh((uint32_t)fields[0]), KCMP_FILE,
+                         (unsigned long)le32toh((uint32_t)fields[1]),
+                         (unsigned long)le32toh((uint32_t)fields[2]));
+      value = cmp == 0 ? 1 : 0;
+#else
+      value = 0;
+#endif
     } else if (operation == -7) {
       uint32_t fd;
       if (length < 5)
@@ -943,6 +957,9 @@ static int scan_descriptors(pid_t pid, int check_stdio) {
     return unmodeled;
   if (unmodeled != 0 || !seen1 || !seen2)
     return unmodeled < 0 ? -1 : 1;
+  int reg_seen[2] = {0, 0};
+  dev_t reg_dev[2] = {0, 0};
+  ino_t reg_ino[2] = {0, 0};
   for (int fd = 0; fd <= 2; fd++) {
     if (fd == 0 && !seen0)
       continue;
@@ -958,8 +975,12 @@ static int scan_descriptors(pid_t pid, int check_stdio) {
     }
     if (kind == S_IFIFO || kind == S_IFSOCK)
       continue;
-    if (kind == S_IFREG && is_replayable_output_file(pid, fd))
+    if (kind == S_IFREG && is_replayable_output_file(pid, fd)) {
+      reg_seen[fd - 1] = 1;
+      reg_dev[fd - 1] = st.st_dev;
+      reg_ino[fd - 1] = st.st_ino;
       continue;
+    }
     if (kind == S_IFCHR) {
       char target[32];
       ssize_t len = readlink(path, target, sizeof(target) - 1);
@@ -967,6 +988,14 @@ static int scan_descriptors(pid_t pid, int check_stdio) {
         continue;
     }
     return 1;
+  }
+  if (reg_seen[0] && reg_seen[1] && reg_dev[0] == reg_dev[1] && reg_ino[0] == reg_ino[1]) {
+#ifdef SYS_kcmp
+    if (syscall(SYS_kcmp, pid, pid, KCMP_FILE, 1UL, 2UL) != 0)
+      return 1;
+#else
+    return 1;
+#endif
   }
   return 0;
 }

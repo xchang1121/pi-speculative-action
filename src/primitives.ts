@@ -177,6 +177,66 @@ export function relativeFilesystemPath(root: string, target: string): string | u
 }
 export const containsFilesystemPath = (root: string, target: string): boolean =>
 	relativeFilesystemPath(root, target) !== undefined;
+export interface FilesystemPathIndex {
+	readonly hasExact: (target: string) => boolean;
+	readonly hasChildOrSelf: (target: string) => boolean;
+	readonly hasDirectChildOrSelf: (target: string) => boolean;
+	readonly hasAncestorOrSelf: (target: string) => boolean;
+	readonly overlaps: (target: string) => boolean;
+}
+const normalizeIndexKey = (value: string): string => {
+	const key = filesystemPathKey(value);
+	return process.platform === "win32" ? key.replace(/^[a-z](?=:)/u, (letter) => letter.toUpperCase()) : key;
+};
+const parentIndexKey = (key: string): string | undefined => {
+	if (path.sep === "/") {
+		if (key === "/") return undefined;
+		const sep = key.lastIndexOf("/");
+		return sep <= 0 ? "/" : key.slice(0, sep);
+	}
+	const parent = normalizeIndexKey(path.dirname(key));
+	return parent === key ? undefined : parent;
+};
+const filesystemPathIndices = new WeakMap<readonly string[], FilesystemPathIndex>();
+/** Precomputed O(depth) exact/ancestor/descendant index cached per changed-path array. */
+export function filesystemPathIndex(paths: readonly string[]): FilesystemPathIndex {
+	const cached = filesystemPathIndices.get(paths);
+	if (cached) return cached;
+	const exact = new Set<string>();
+	const ancestors = new Set<string>();
+	const parents = new Set<string>();
+	for (const raw of paths) {
+		const key = normalizeIndexKey(raw);
+		exact.add(key);
+		const parent = parentIndexKey(key);
+		if (parent !== undefined) parents.add(parent);
+		for (let cur: string | undefined = key; cur !== undefined; cur = parentIndexKey(cur)) {
+			if (ancestors.has(cur)) break;
+			ancestors.add(cur);
+		}
+	}
+	const hasAncestorOrSelfKey = (key: string): boolean => {
+		for (let cur: string | undefined = key; cur !== undefined; cur = parentIndexKey(cur)) {
+			if (exact.has(cur)) return true;
+		}
+		return false;
+	};
+	const index: FilesystemPathIndex = {
+		hasExact: (target) => exact.has(normalizeIndexKey(target)),
+		hasChildOrSelf: (target) => ancestors.has(normalizeIndexKey(target)),
+		hasDirectChildOrSelf: (target) => {
+			const key = normalizeIndexKey(target);
+			return exact.has(key) || parents.has(key);
+		},
+		hasAncestorOrSelf: (target) => hasAncestorOrSelfKey(normalizeIndexKey(target)),
+		overlaps: (target) => {
+			const key = normalizeIndexKey(target);
+			return ancestors.has(key) || hasAncestorOrSelfKey(key);
+		},
+	};
+	filesystemPathIndices.set(paths, index);
+	return index;
+}
 const posixPrefixMatchers = new WeakMap<readonly string[], (target: string) => boolean>();
 /** Fast membership check for whether `target` is inside any root in `roots` (cached per array instance on POSIX). */
 export function containsAnyFilesystemPath(roots: readonly string[], target: string): boolean {
@@ -506,6 +566,7 @@ const EVENT_LOOP_SLICE_MS = 4;
 const yieldEventLoop = () => new Promise<void>((resolve) => setImmediate(resolve));
 const foregroundContext = new AsyncLocalStorage<ForegroundStore>();
 let foregroundActive = 0;
+let foregroundSuspendActive = 0;
 let foregroundDrained: PromiseWithResolvers<void> | undefined;
 const directlyPromoted = new Set<PromotedPriority>();
 let effectivePromoted = new Set<PromotedPriority>();
@@ -538,7 +599,7 @@ function syncBackgroundPriority(): void {
 		node.waiters.clear();
 	}
 	for (const entry of backgroundSuspensions) {
-		const shouldPause = foregroundActive > 0 && !(entry.promoted && reachable.has(entry.promoted));
+		const shouldPause = foregroundSuspendActive > 0 && !(entry.promoted && reachable.has(entry.promoted));
 		if (entry.paused === shouldPause) continue;
 		entry.paused = shouldPause;
 		try {
@@ -572,7 +633,7 @@ export function registerBackgroundSuspension(setPaused: (paused: boolean) => voi
 		paused: false,
 	};
 	backgroundSuspensions.add(entry);
-	if (foregroundActive > 0 && !(entry.promoted && effectivePromoted.has(entry.promoted))) {
+	if (foregroundSuspendActive > 0 && !(entry.promoted && effectivePromoted.has(entry.promoted))) {
 		entry.paused = true;
 		try {
 			setPaused(true);
@@ -652,7 +713,10 @@ function promotePriority<T>(promoted: PromotedPriority, run: () => Promise<T>, f
 }
 
 /** Run `fn` with a lexical foreground-priority handle so callers can bracket short prepare/commit phases without self-blocking. */
-export async function withForegroundScope<T>(fn: (setForeground: (active: boolean) => void) => Promise<T>): Promise<T> {
+export async function withForegroundScope<T>(
+	fn: (setForeground: (active: boolean) => void) => Promise<T>,
+	suspendBackground = true,
+): Promise<T> {
 	if (foregroundContext.getStore()?.active) return fn(() => {});
 	const setForeground = (active: boolean) => {
 		if (token.active === active) return;
@@ -660,12 +724,14 @@ export async function withForegroundScope<T>(fn: (setForeground: (active: boolea
 		if (active) {
 			foregroundActive++;
 			foregroundDrained ??= Promise.withResolvers<void>();
-			if (foregroundActive === 1) syncBackgroundPriority();
-		} else if (--foregroundActive === 0) {
-			const done = foregroundDrained;
-			foregroundDrained = undefined;
-			syncBackgroundPriority();
-			done?.resolve();
+			if (suspendBackground && ++foregroundSuspendActive === 1) syncBackgroundPriority();
+		} else {
+			if (suspendBackground && --foregroundSuspendActive === 0) syncBackgroundPriority();
+			if (--foregroundActive === 0) {
+				const done = foregroundDrained;
+				foregroundDrained = undefined;
+				done?.resolve();
+			}
 		}
 	};
 	const token: ForegroundStore = { active: false, setActive: setForeground };
@@ -677,11 +743,11 @@ export async function withForegroundScope<T>(fn: (setForeground: (active: boolea
 }
 
 /** Prioritize foreground Actor validation/commit over background speculative slicing loops. */
-export function withForegroundPriority<T>(fn: () => Promise<T>): Promise<T> {
+export function withForegroundPriority<T>(fn: () => Promise<T>, suspendBackground = true): Promise<T> {
 	return withForegroundScope((setForeground) => {
 		setForeground(true);
 		return fn();
-	});
+	}, suspendBackground);
 }
 
 /** Temporarily release foreground priority while awaiting background cleanup drain so it cannot self-deadlock. */

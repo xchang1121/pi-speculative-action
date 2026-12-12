@@ -886,7 +886,14 @@ static int metadata_enter(struct pt_regs *registers, unsigned secure) {
   }
   if (number == __NR_futex) {
     unsigned op = BPF_CORE_READ(registers, si) & FUTEX_CMD_MASK;
-    if (op == FUTEX_WAIT || op == FUTEX_WAKE || op == FUTEX_WAIT_BITSET || op == FUTEX_WAKE_BITSET)
+    if (op == FUTEX_WAIT || op == FUTEX_WAKE || op == FUTEX_REQUEUE || op == FUTEX_CMP_REQUEUE ||
+        op == FUTEX_WAKE_OP || op == FUTEX_LOCK_PI || op == FUTEX_UNLOCK_PI ||
+        op == FUTEX_TRYLOCK_PI || op == FUTEX_WAIT_BITSET || op == FUTEX_WAKE_BITSET ||
+        op == FUTEX_WAIT_REQUEUE_PI || op == FUTEX_CMP_REQUEUE_PI
+#ifdef FUTEX_LOCK_PI2
+        || op == FUTEX_LOCK_PI2
+#endif
+    )
       return 0;
   }
   __u64 owner = 0;

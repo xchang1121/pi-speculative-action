@@ -58,6 +58,7 @@ import {
 } from "./filesystem-evidence.ts";
 import {
 	containsFilesystemPath,
+	filesystemPathIndex,
 	filesystemPathKey,
 	hasErrorCode,
 	isSafeCount,
@@ -3769,19 +3770,27 @@ export function invalidateResourceInputs(
 	tokens: readonly ResourceVersionToken[],
 	paths: readonly string[],
 ): readonly string[] {
+	if (!paths.length) return [];
+	const changed = filesystemPathIndex(paths);
 	const dependencies = new Set<string>();
-	const precise = new Set<string>();
 	for (const token of tokens)
 		for (const [key, dependency] of token.observations) {
-			if (
-				paths.some((changed) =>
-					dependency.scope === "resolution"
-						? containsFilesystemPath(changed, dependency.path)
-						: affects(dependency, { path: changed, type: "rename", epoch: 0 }, precise),
-				)
-			)
-				dependencies.add(key);
+			const hit =
+				dependency.scope === "binding"
+					? changed.hasExact(dependency.path)
+					: dependency.scope === "resolution" ||
+							dependency.scope === "content" ||
+							dependency.scope === "stat" ||
+							dependency.scope === "type" ||
+							dependency.scope === "entry" ||
+							dependency.scope === "exists"
+						? changed.hasAncestorOrSelf(dependency.path)
+						: dependency.scope === "entries" || dependency.scope === "names"
+							? changed.hasDirectChildOrSelf(dependency.path)
+							: changed.hasChildOrSelf(dependency.path);
+			if (hit) dependencies.add(key);
 		}
+	if (!dependencies.size) return [];
 	return [...new Set(tokens.flatMap((token) => token.view?.invalidate(dependencies) ?? []))];
 }
 const persistentEntriesByArray = new WeakMap<

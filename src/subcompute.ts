@@ -30,7 +30,7 @@ import {
 } from "./resource-version.ts";
 import { ProvenanceCertificateStore } from "./reuse-store.ts";
 import { RuntimeLifecycleLane, waitForCompletion } from "./runtime-lifecycle.ts";
-import { containsFilesystemPath, digestObject, filesystemPathKey, hasErrorCode, sha256Digest, sha256DigestAsync, speculativeTempDir } from "./primitives.ts";
+import { containsFilesystemPath, digestObject, filesystemPathIndex, filesystemPathKey, hasErrorCode, sha256Digest, sha256DigestAsync, speculativeTempDir } from "./primitives.ts";
 import { subcomputeTiming, TaskTimeline, TimelineInterval, type SubcomputeCounts } from "./task-timing.ts";
 import type { ObservedProcessPath, ExecutionObservation } from "./execution-observer.ts";
 /** A host-owned deterministic transform. The key identifies all options and input() supplies verified bytes. */
@@ -282,10 +282,10 @@ export class SubcomputeService {
 		this.releaseChunks = this.inputStorage.contents.retain();
 	}
 	invalidate(paths: readonly string[]): void {
-		const overlaps = (name: string) =>
-			paths.some((target) => containsFilesystemPath(target, name) || containsFilesystemPath(name, target));
+		if (!paths.length || !this.files.size) return;
+		const changed = filesystemPathIndex(paths);
 		for (const [key, entry] of this.files)
-			if (overlaps(key) || (entry.realPath !== key && overlaps(entry.realPath))) this.evict(key);
+			if (changed.overlaps(key) || (entry.realPath !== key && changed.overlaps(entry.realPath))) this.evict(key);
 	}
 	private readonly inputs: NonNullable<ResourceInputPersistence["inputs"]> = async (dependency, stat, realPath) => {
 		if (!containsFilesystemPath(this.cwd, dependency.path)) return;

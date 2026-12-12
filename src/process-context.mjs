@@ -53,14 +53,39 @@ const REPLAYABLE_FILE_FLAGS =
 /** @param {number} flags */
 const isReplayableOutputFileFlags = (flags) =>
 	(flags & FILE_ACCESS_MODE_MASK) === FILE_WRONLY_MODE && (flags & ~REPLAYABLE_FILE_FLAGS) === 0;
+const kcmpPairBuffer = Buffer.allocUnsafe(12);
+/**
+ * Prove via Linux kcmp(KCMP_FILE) that two fds in `pid` share one kernel open file description.
+ * @param {typeof nativeFilesystem} native
+ * @param {number} pid
+ * @param {number} fd1
+ * @param {number} fd2
+ * @returns {boolean}
+ */
+function sameOpenFileDescription(native, pid, fd1, fd2) {
+	if (!native) return false;
+	kcmpPairBuffer.writeInt32LE(pid, 0);
+	kcmpPairBuffer.writeInt32LE(fd1, 4);
+	kcmpPairBuffer.writeInt32LE(fd2, 8);
+	try {
+		return native(-20, kcmpPairBuffer) === 1;
+	} catch {
+		return false;
+	}
+}
 /** @typedef {readonly string[] & { readonly _checked?: readonly (readonly [import("node:fs").BigIntStats, string, DescriptorType, number | undefined] | undefined)[] }} CheckedDescriptors */
 /**
  * Verify that `/proc/<pid>/fd` holds only replayable stdio descriptors before any heavier inspection or store lookup.
  * @param {number} pid
  * @param {readonly string[]} [inheritedDescriptors]
+ * @param {typeof nativeFilesystem} [native]
  * @returns {CheckedDescriptors}
  */
-export function checkReplayableDescriptors(pid, inheritedDescriptors = fs.readdirSync(`/proc/${pid}/fd`)) {
+export function checkReplayableDescriptors(
+	pid,
+	inheritedDescriptors = fs.readdirSync(`/proc/${pid}/fd`),
+	native = nativeFilesystem,
+) {
 	if (
 		inheritedDescriptors.some((name) => !/^\d+$/.test(name) || Number(name) > 2) ||
 		!inheritedDescriptors.includes("1") ||
@@ -94,6 +119,14 @@ export function checkReplayableDescriptors(pid, inheritedDescriptors = fs.readdi
 			throw new Error("held process descriptors are not replayable");
 		checked[fd] = [metadata, endpoint, type, parsedFlags];
 	}
+	if (
+		checked[1]?.[2] === "regular" &&
+		checked[2]?.[2] === "regular" &&
+		checked[1][0].dev === checked[2][0].dev &&
+		checked[1][0].ino === checked[2][0].ino &&
+		!sameOpenFileDescription(native, pid, 1, 2)
+	)
+		throw new Error("held process has independent offsets on shared output file");
 	return Object.assign([...inheritedDescriptors], { _checked: checked });
 }
 /**
@@ -112,7 +145,7 @@ export function captureProcessContextSync(
 	native = nativeFilesystem,
 	statusText,
 ) {
-	if (requireReplayable) inheritedDescriptors = checkReplayableDescriptors(pid, inheritedDescriptors);
+	if (requireReplayable) inheritedDescriptors = checkReplayableDescriptors(pid, inheritedDescriptors, native);
 	else if (
 		inheritedDescriptors.some((name) => !/^\d+$/.test(name) || Number(name) > 2) ||
 		!inheritedDescriptors.includes("1") ||
@@ -148,6 +181,13 @@ export function captureProcessContextSync(
 			...(type === "device" ? { endpoint } : type === "regular" ? { endpoint: outputEndpoint } : {}),
 		};
 	});
+	if (
+		descriptors[1].type === "regular" &&
+		descriptors[2].type === "regular" &&
+		outputEndpoints[0] === outputEndpoints[1] &&
+		!sameOpenFileDescription(native, pid, 1, 2)
+	)
+		throw new Error("held process has independent offsets on shared output file");
 	/** @param {import("node:fs").BigIntStats} metadata @returns {RawStat} */
 	const fields = (metadata) =>
 		/** @type {RawStat} */ (

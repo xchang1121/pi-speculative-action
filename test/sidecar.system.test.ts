@@ -36,11 +36,9 @@ async function sidecar<T = Record<string, unknown>>(
 }
 
 function forkReply(file: string) {
-	const candidate = {
-		sources: ["self-speculation"],
-		tool_calls: [{ name: "read", arguments: { path: file } }],
-	};
-	return JSON.stringify({ details: { bundle: { candidates: [candidate] } } });
+	const calls = [{ name: "read", arguments: { path: file }, index: 0 }];
+	const candidate = { sources: ["self-speculation"], tool_calls: calls };
+	return JSON.stringify({ details: { bundle: { candidates: [candidate] }, fork_branches: [{ branch: "primary", calls }] } });
 }
 const capabilities = JSON.stringify({ capabilities: { fork: true, provider: true } });
 
@@ -187,13 +185,16 @@ test("retries 422 on next delta, reuses cached context, and stops cleanly on 409
 		calls++;
 		if (calls === 1) { response.writeHead(422).end(JSON.stringify({ detail: "no complete tool call" })); return; }
 		if (calls === 2) {
+			const branchCalls = [{ name: "read", arguments: { path: "confident.txt" }, index: 0 }];
 			response.end(JSON.stringify({
 				registered: true, draft_token_count: 16,
-				details: { bundle: { candidate_count: 1, candidates: [{
-					candidate_ids: ["self:multi"], sources: ["self-speculation"],
-					tool_calls: [{ name: "read", arguments: { path: "confident.txt" }, index: 0 }],
-					fork: { total_ms: 8 },
-				}] } },
+				details: {
+					bundle: { candidate_count: 1, candidates: [{
+						candidate_ids: ["self:multi"], sources: ["self-speculation"],
+						tool_calls: branchCalls, fork: { total_ms: 8 },
+					}] },
+					fork_branches: [{ branch: "primary", calls: branchCalls, fork: { total_ms: 8 } }],
+				},
 			}));
 			return;
 		}
@@ -279,18 +280,21 @@ test("streams NDJSON fork calls before completion and deduplicates across final 
 			event: "tool_call", index: 1,
 			call: { name: "read", arguments: { path: "second.txt" } },
 		}) + "\n");
+		const streamedCalls = [
+			{ name: "read", arguments: { path: "first.txt" }, index: 0 },
+			{ name: "read", arguments: { path: "second.txt" }, index: 1 },
+		];
 		streamRes.end(JSON.stringify({
 			event: "done",
 			receipt: {
 				registered: true, draft_token_count: 12,
-				details: { bundle: { candidate_count: 1, candidates: [{
-					candidate_ids: ["self:stream"], sources: ["self-speculation"],
-					tool_calls: [
-						{ name: "read", arguments: { path: "first.txt" }, index: 0 },
-						{ name: "read", arguments: { path: "second.txt" }, index: 1 },
-					],
-					fork: { total_ms: 9 },
-				}] } },
+				details: {
+					bundle: { candidate_count: 1, candidates: [{
+						candidate_ids: ["self:stream"], sources: ["self-speculation"],
+						tool_calls: streamedCalls, fork: { total_ms: 9 },
+					}] },
+					fork_branches: [{ branch: "primary", calls: streamedCalls, fork: { total_ms: 9 } }],
+				},
 			},
 		}) + "\n");
 		await host.ready(["second.txt"], "self-speculation");
