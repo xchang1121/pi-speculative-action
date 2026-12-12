@@ -542,7 +542,6 @@ export function execHostText(
 
 export interface PromotedPriority {
 	directCount: number;
-	readonly waiters: Set<() => void>;
 	readonly dependencies: Map<PromotedPriority, number>;
 }
 interface ForegroundStore {
@@ -566,14 +565,12 @@ const EVENT_LOOP_SLICE_MS = 4;
 const yieldEventLoop = () => new Promise<void>((resolve) => setImmediate(resolve));
 const foregroundContext = new AsyncLocalStorage<ForegroundStore>();
 let foregroundActive = 0;
-let foregroundSuspendActive = 0;
-let foregroundDrained: PromiseWithResolvers<void> | undefined;
 const directlyPromoted = new Set<PromotedPriority>();
 let effectivePromoted = new Set<PromotedPriority>();
 const backgroundSuspensions = new Set<BackgroundSuspension>();
 
 function createPromotedPriority(): PromotedPriority {
-	return { directCount: 0, waiters: new Set(), dependencies: new Map() };
+	return { directCount: 0, dependencies: new Map() };
 }
 
 function syncBackgroundPriority(): void {
@@ -593,19 +590,15 @@ function syncBackgroundPriority(): void {
 		}
 	}
 	effectivePromoted = reachable;
-	for (const node of reachable) {
-		if (!node.waiters.size) continue;
-		for (const wake of [...node.waiters]) wake();
-		node.waiters.clear();
-	}
 	for (const entry of backgroundSuspensions) {
-		const shouldPause = foregroundSuspendActive > 0 && !(entry.promoted && reachable.has(entry.promoted));
-		if (entry.paused === shouldPause) continue;
-		entry.paused = shouldPause;
+		// Background domains stay at low OS weight by default; only domains awaited by foreground Actor are raised.
+		const lowPriority = !(entry.promoted && reachable.has(entry.promoted));
+		if (entry.paused === lowPriority) continue;
+		entry.paused = lowPriority;
 		try {
-			entry.setPaused(shouldPause);
+			entry.setPaused(lowPriority);
 		} catch {
-			/* Best-effort OS throttling must never break foreground execution. */
+			/* Best-effort OS priority control must never break foreground execution. */
 		}
 	}
 }
@@ -631,32 +624,40 @@ export function withPromotableContext<T>(promoted: PromotedPriority | undefined,
 	return foregroundContext.run({ active: false, promoted }, fn);
 }
 
-/** Register an OS-level background worker (e.g. cgroup) to pause while unjoined foreground work runs. */
+/** Register an OS-level background worker (e.g. cgroup) whose default low weight is raised only while promoted by Actor. */
 export function registerBackgroundSuspension(setPaused: (paused: boolean) => void): () => void {
 	const store = foregroundContext.getStore();
-	if (store?.active) return () => {};
+	if (store?.active) {
+		try {
+			setPaused(false);
+		} catch {
+			/* Ignore best-effort priority raise failure. */
+		}
+		return () => {};
+	}
+	const promoted = store?.promoted;
+	const initialLowPriority = !(promoted && effectivePromoted.has(promoted));
 	const entry: BackgroundSuspension = {
-		promoted: store?.promoted,
+		promoted,
 		setPaused,
-		paused: false,
+		paused: initialLowPriority,
 	};
 	backgroundSuspensions.add(entry);
-	if (foregroundSuspendActive > 0 && !(entry.promoted && effectivePromoted.has(entry.promoted))) {
-		entry.paused = true;
+	if (!initialLowPriority) {
 		try {
-			setPaused(true);
+			setPaused(false);
 		} catch {
-			/* Ignore best-effort pause failure. */
+			/* Ignore best-effort priority raise failure. */
 		}
 	}
 	return releaseOnce(() => {
 		backgroundSuspensions.delete(entry);
-		if (entry.paused) {
-			entry.paused = false;
+		if (!entry.paused) {
+			entry.paused = true;
 			try {
-				setPaused(false);
+				setPaused(true);
 			} catch {
-				/* Ignore best-effort resume failure. */
+				/* Ignore best-effort priority demotion failure. */
 			}
 		}
 	});
@@ -723,24 +724,14 @@ function promotePriority<T>(promoted: PromotedPriority, run: () => Promise<T>, f
 /** Run `fn` with a lexical foreground-priority handle so callers can bracket short prepare/commit phases without self-blocking. */
 export async function withForegroundScope<T>(
 	fn: (setForeground: (active: boolean) => void) => Promise<T>,
-	suspendBackground = true,
+	_suspendBackground = true,
 ): Promise<T> {
 	if (foregroundContext.getStore()?.active) return fn(() => {});
 	const setForeground = (active: boolean) => {
 		if (token.active === active) return;
 		token.active = active;
-		if (active) {
-			foregroundActive++;
-			foregroundDrained ??= Promise.withResolvers<void>();
-			if (suspendBackground && ++foregroundSuspendActive === 1) syncBackgroundPriority();
-		} else {
-			if (suspendBackground && --foregroundSuspendActive === 0) syncBackgroundPriority();
-			if (--foregroundActive === 0) {
-				const done = foregroundDrained;
-				foregroundDrained = undefined;
-				done?.resolve();
-			}
-		}
+		if (active) foregroundActive++;
+		else foregroundActive--;
 	};
 	const token: ForegroundStore = { active: false, setActive: setForeground };
 	try {
@@ -795,30 +786,12 @@ export function createPromotableTask<T>(run: () => Promise<T>): PromotableTask<T
 	};
 }
 
+/** Cooperatively yield one event-loop turn when unpromoted background work overlaps foreground activity; never hard-blocks. */
 export function waitForForegroundDrain(signal?: AbortSignal): Promise<void> {
-	if (isForegroundPriority()) return Promise.resolve();
-	const drained = foregroundDrained?.promise;
-	if (!drained) return Promise.resolve();
+	if (isForegroundPriority() || foregroundActive === 0) return Promise.resolve();
 	if (signal?.aborted) return Promise.reject(signal.reason);
-	const promoted = foregroundContext.getStore()?.promoted;
-	return new Promise<void>((resolve, reject) => {
-		let settled = false;
-		const done = () => {
-			if (settled) return;
-			settled = true;
-			signal?.removeEventListener("abort", onAbort);
-			promoted?.waiters.delete(done);
-			resolve();
-		};
-		const onAbort = () => {
-			if (settled) return;
-			settled = true;
-			promoted?.waiters.delete(done);
-			reject(signal!.reason);
-		};
-		signal?.addEventListener("abort", onAbort, { once: true });
-		promoted?.waiters.add(done);
-		void drained.then(done);
+	return yieldEventLoop().then(() => {
+		signal?.throwIfAborted();
 	});
 }
 
@@ -830,15 +803,13 @@ export function createEventLoopSlice(signal?: AbortSignal): () => Promise<void> 
 		const idx = step++;
 		if ((idx & EVENT_LOOP_ABORT_CHECK_MASK) === 0) signal?.throwIfAborted();
 		if (idx === 0 || (idx & EVENT_LOOP_YIELD_CHECK_MASK) !== 0) return undefined;
-		if (!isForegroundPriority() && foregroundActive > 0) {
-			return waitForForegroundDrain(signal).then(() => {
+		if ((!isForegroundPriority() && foregroundActive > 0) || performance.now() - sliceStart >= EVENT_LOOP_SLICE_MS) {
+			return yieldEventLoop().then(() => {
+				signal?.throwIfAborted();
 				sliceStart = performance.now();
 			});
 		}
-		if (performance.now() - sliceStart < EVENT_LOOP_SLICE_MS) return undefined;
-		return yieldEventLoop().then(() => {
-			sliceStart = performance.now();
-		});
+		return undefined;
 	};
 }
 

@@ -973,7 +973,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 										return;
 									}
 									this.syncLiveWatch(entry);
-									if (!entry.parent && entry.key && entry.route.reuse === "exclusive_branch")
+									if (!entry.parent && entry.key && entry.route.reuse === "exclusive_branch" && reason !== "process_stalled")
 										this.rememberUnadoptable(entry.key.key, entry.id, reason);
 									if (!entry.pins && !this.hasParentUsers(entry)) {
 										entry.work.controller.abort();
@@ -1120,6 +1120,8 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					);
 				const waiting = actor && !entry.join ? await withForegroundPriority(waitCandidate) : await waitCandidate();
 				if (!signal.aborted && unadoptableAbort?.signal.aborted) {
+					if (entry.unadoptable === "process_stalled" && !this.hasParentUsers(entry))
+						entry.work.controller.abort();
 					skipped?.add(entry);
 					if (entry.unadoptable) {
 						this.hooks.rejection?.(call, {

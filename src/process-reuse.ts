@@ -1503,15 +1503,17 @@ export class ProcessHandoffRegistry<Invocation = never> {
 					eligible.map(async (record) => {
 						const running = record.state.status === "running";
 						const startedAt = performance.now();
-						const ready = running
-							? (record.advance?.() ?? Promise.resolve(true)).then(
-									(advanced) => advanced && record.completion.then(() => true),
-								)
-							: (record.ownership.pendingWhole?.then(
-									() => true,
-									() => true,
-								) ?? new Promise<never>(() => {}));
-						const advanced = await withPromotedDependency(record.priority, () => waitForCompletion(ready, stop));
+						const advanced = await withPromotedDependency(record.priority, () => {
+							const ready = running
+								? (record.advance?.() ?? Promise.resolve(true)).then(
+										(ok) => ok && record.completion.then(() => true),
+									)
+								: (record.ownership.pendingWhole?.then(
+										() => true,
+										() => true,
+									) ?? new Promise<never>(() => {}));
+							return waitForCompletion(ready, stop);
+						});
 						if (advanced.status === "completed" && !advanced.value) return;
 						waits.push({
 							handoff: record,

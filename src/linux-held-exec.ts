@@ -252,13 +252,26 @@ export async function executionDomainCollector(binary: string) {
 						return;
 					}
 				},
-				freeze: (frozen: boolean) => {
+				freeze: (lowPriority: boolean) => {
 					if (phase === "closed") return false;
 					try {
-						request(14, id, [frozen ? 1 : 0]);
+						request(14, id, [lowPriority ? 1 : 0]);
 						return true;
 					} catch {
 						return false;
+					}
+				},
+				activity: (): { readonly cpuUsec: bigint; readonly processCount: number } | undefined => {
+					if (phase === "closed") return undefined;
+					try {
+						const answer = request(15, id);
+						if (answer.readUInt32LE(4) < 2) return undefined;
+						return {
+							cpuUsec: answer.readBigUInt64LE(16),
+							processCount: Number(answer.readBigUInt64LE(24)),
+						};
+					} catch {
+						return undefined;
 					}
 				},
 				close: () => {

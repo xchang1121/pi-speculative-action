@@ -84,6 +84,7 @@ export const DEFAULT_SPECULATIVE_CONFIG = deepFreeze({
 		invocationPathBytes: 8192,
 		startupTimeoutMs: 10000,
 		terminateGraceMs: 1000,
+		joinStallMs: 30000,
 		hostOutputBytes: 16 * 1024 * 1024,
 		tracePreviewBytes: 1024 * 1024,
 		diagnosticCharacters: 4096,

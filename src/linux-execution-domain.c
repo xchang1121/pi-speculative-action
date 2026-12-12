@@ -2110,6 +2110,11 @@ static struct bpf_program *input_query;
 static char group_root[128];
 static char group_app[144];
 static int cpu_control_enabled;
+static int io_control_enabled;
+static const char PI_DOMAIN_NORMAL_WEIGHT[] = "100";
+static const char PI_DOMAIN_SPECULATION_WEIGHT[] = "10";
+static const char PI_DOMAIN_NORMAL_IO_WEIGHT[] = "default 100";
+static const char PI_DOMAIN_SPECULATION_IO_WEIGHT[] = "default 10";
 static volatile sig_atomic_t stopped;
 static void stop(int signal) {
   stopped = signal;
@@ -2130,6 +2135,55 @@ static int write_value(const char *directory, const char *name, const char *valu
   int error = written == length ? 0 : errno ? errno : EIO;
   close(file);
   return error;
+}
+
+static int apply_domain_weight(const char *directory, int low_priority) {
+  int weight_err = 0;
+  if (cpu_control_enabled) {
+    weight_err = write_value(directory, "cpu.weight",
+                             low_priority ? PI_DOMAIN_SPECULATION_WEIGHT : PI_DOMAIN_NORMAL_WEIGHT);
+    if (weight_err == ENOENT)
+      weight_err = 0;
+  }
+  if (io_control_enabled)
+    (void)write_value(directory, "io.weight",
+                      low_priority ? PI_DOMAIN_SPECULATION_IO_WEIGHT : PI_DOMAIN_NORMAL_IO_WEIGHT);
+  return weight_err;
+}
+
+static int read_domain_activity(const char *directory, uint64_t *usage_usec, uint64_t *procs) {
+  char path[PATH_MAX];
+  if (snprintf(path, sizeof(path), "%s/cpu.stat", directory) >= (int)sizeof(path))
+    return EINVAL;
+  FILE *stat_file = fopen(path, "re");
+  if (!stat_file)
+    return errno;
+  char line[128];
+  int found = 0;
+  unsigned long long usage = 0;
+  while (fgets(line, sizeof(line), stat_file)) {
+    if (sscanf(line, "usage_usec %llu", &usage) == 1) {
+      found = 1;
+      break;
+    }
+  }
+  fclose(stat_file);
+  if (!found)
+    return ENODEV;
+  uint64_t count = 0;
+  if (snprintf(path, sizeof(path), "%s/cgroup.procs", directory) < (int)sizeof(path)) {
+    FILE *proc_file = fopen(path, "re");
+    if (proc_file) {
+      while (fgets(line, sizeof(line), proc_file)) {
+        if (line[0] >= '0' && line[0] <= '9')
+          count++;
+      }
+      fclose(proc_file);
+    }
+  }
+  *usage_usec = (uint64_t)usage;
+  *procs = count;
+  return 0;
 }
 
 static int descendant(pid_t pid, pid_t owner) {
@@ -2362,8 +2416,8 @@ allocate:
     goto done;
   }
   group->observing = !*name;
-  if (group->observing && cpu_control_enabled)
-    (void)write_value(group->path, "cpu.weight", "1000");
+  if (group->observing)
+    (void)apply_domain_weight(group->path, 0);
   state->recording = 1;
   state->metadata_device = ((uint64_t)major(info.st_dev) << 20) | minor(info.st_dev);
   state->metadata_inode = info.st_ino;
@@ -2501,6 +2555,7 @@ static int respond(struct pi_domain_packet *message, const struct ucred *peer, p
     struct stat info;
     if (mkdir(group->path, 0755))
       return errno;
+    (void)apply_domain_weight(group->path, 1);
     if (stat(group->path, &info)) {
       int error = errno;
       rmdir(group->path);
@@ -2573,14 +2628,20 @@ static int respond(struct pi_domain_packet *message, const struct ucred *peer, p
     if (message->count != 1 || message->values[0] > 1 || group->observing)
       return EINVAL;
     message->count = 0;
-    if (!cpu_control_enabled)
-      return 0;
-    int idle_err = write_value(group->path, "cpu.idle", message->values[0] ? "1" : "0");
-    int weight_err = write_value(group->path, "cpu.weight", message->values[0] ? "1" : "100");
-    if (idle_err == ENOENT || weight_err == ENOENT)
-      return 0;
-    return weight_err ? weight_err
-                      : (idle_err && idle_err != EOPNOTSUPP && idle_err != EINVAL ? idle_err : 0);
+    return apply_domain_weight(group->path, message->values[0] != 0);
+  }
+  if (message->operation == PI_DOMAIN_ACTIVITY) {
+    if (message->count)
+      return EINVAL;
+    uint64_t usage_usec = 0;
+    uint64_t procs = 0;
+    int error = read_domain_activity(group->path, &usage_usec, &procs);
+    if (error)
+      return error;
+    message->count = 2;
+    message->values[0] = usage_usec;
+    message->values[1] = procs;
+    return 0;
   }
   struct pi_domain_state state;
   if (bpf_map_lookup_elem(domain_map, &group->id, &state))
@@ -2906,12 +2967,12 @@ int main(int argc, char **argv) {
     goto done;
   group_created = 1;
   cpu_control_enabled = !write_value(group_root, "cgroup.subtree_control", "+cpu");
+  io_control_enabled = !write_value(group_root, "cgroup.subtree_control", "+io");
   snprintf(group_app, sizeof(group_app), "%s/app", group_root);
   if (mkdir(group_app, 0755))
     goto done;
   app_group_created = 1;
-  if (cpu_control_enabled)
-    (void)write_value(group_app, "cpu.weight", "1000");
+  (void)apply_domain_weight(group_app, 0);
   if (!mkdtemp(directory))
     goto done;
   directory_created = 1;
