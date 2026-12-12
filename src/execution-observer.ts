@@ -752,6 +752,7 @@ export interface TraceTail extends AsyncDisposable {
 	readonly seen: ReadonlyMap<string, number>;
 	readonly unsafe: boolean;
 	readonly blockingTaints?: ReadonlySet<ProvenanceTaint>;
+	readonly unsupportedSyscalls?: ReadonlySet<string>;
 	readonly metadataChangedPaths?: ReadonlySet<string>;
 	readonly readPaths?: ReadonlySet<string>;
 	readonly listedPaths?: ReadonlySet<string>;
@@ -823,6 +824,7 @@ export function traceTail(
 	const members = new Set<number>();
 	const pending = new Set<BinaryRecord>();
 	const blockingTaints = new Set<ProvenanceTaint>();
+	const unsupportedSyscalls = new Set<string>();
 	const writtenPaths = new Set<string>();
 	const readPaths = new Set<string>();
 	const listedPaths = new Set<string>();
@@ -973,8 +975,11 @@ export function traceTail(
 				(semanticRoots.length > 0 &&
 					OVERLAY_SEMANTIC_ERRNOS.includes(record.result ?? 0) &&
 					Boolean(record.paths?.some((p) => semanticRoots.some((r) => containsLogicalPath(r, p)))))
-			)
+			) {
 				blockingTaints.add("unsupported_syscall");
+				if (unsupportedSyscalls.size < speculativeConfig().processReuse.diagnosticSyscalls)
+					unsupportedSyscalls.add(record.unsupported?.name ?? record.name);
+			}
 			if (ipcCalls.has(record.name)) blockingTaints.add("ipc");
 			if (
 				(record.name === "socket" && record.args[0] !== 1n) ||
@@ -1071,6 +1076,7 @@ export function traceTail(
 		writes,
 		seen,
 		blockingTaints,
+		unsupportedSyscalls,
 		metadataChangedPaths,
 		readPaths,
 		listedPaths,

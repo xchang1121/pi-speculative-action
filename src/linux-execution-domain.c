@@ -162,6 +162,12 @@ struct {
   __type(value, struct pending_write);
 } writing SEC(".maps");
 struct {
+  __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+  __uint(max_entries, 1);
+  __type(key, __u32);
+  __type(value, struct pending_write);
+} empty_pending SEC(".maps");
+struct {
   __uint(type, BPF_MAP_TYPE_HASH);
   __uint(map_flags, BPF_F_NO_PREALLOC);
   __uint(max_entries, PI_DOMAIN_RECORDS);
@@ -1194,30 +1200,6 @@ int metadata_descriptor(unsigned long long *context) {
   metadata_emit(event, state);
   return 0;
 }
-SEC("fentry/security_file_open")
-int execution_open(unsigned long long *context) {
-  __u64 owner = 0;
-  struct pi_domain_state *state = metadata_state(&owner);
-  if (!state || !metadata_tracee(owner))
-    return 0;
-  __u32 pid = (__u32)metadata_task(state);
-  struct metadata_call *call = bpf_map_lookup_elem(&metadata_calls, &pid);
-  if (!call || call->owner != owner)
-    return 0;
-  struct file *file = (void *)context[0];
-  struct pi_domain_event *event = metadata_begin(owner, call->id, PI_OPEN_FILE, state);
-  if (event) {
-    struct pi_event_file head = event_file(file);
-    __builtin_memcpy(event->bytes, &head, sizeof(head));
-    long n = bpf_d_path(&file->f_path, (char *)event->bytes + sizeof(head), sizeof(event->bytes) - sizeof(head));
-    if (n < 0)
-      event->error = n;
-    else
-      event->size = sizeof(head) + n;
-    metadata_emit(event, state);
-  }
-  return 0;
-}
 /* Tracepoint task_struct IDs are in the initial namespace. All journal IDs use
  * the collector's PID namespace, including children born below it. */
 static __noinline __u32 domain_tid(struct task_struct *task, struct pi_domain_state *state) {
@@ -1497,7 +1479,7 @@ static struct pi_version_clock *version_clock(void) {
   __u32 zero = 0;
   return bpf_map_lookup_elem(&clock, &zero);
 }
-static void advance(__u64 *value, __u64 next, struct pi_version_clock *clock) {
+static __noinline void advance(__u64 *value, __u64 next, struct pi_version_clock *clock) {
   __u64 previous = *value;
   for (unsigned attempt = 0; attempt < PI_DOMAIN_UPDATE_ATTEMPTS; attempt++) {
     if (previous >= next)
@@ -1510,11 +1492,14 @@ static void advance(__u64 *value, __u64 next, struct pi_version_clock *clock) {
   __sync_fetch_and_or(&clock->lost, 2);
 }
 static struct pending_write *pending_write(__u64 task) {
-  struct pending_write empty = {};
   struct pending_write *pending = bpf_map_lookup_elem(&writing, &task);
   if (!pending) {
-    bpf_map_update_elem(&writing, &task, &empty, BPF_NOEXIST);
-    pending = bpf_map_lookup_elem(&writing, &task);
+    __u32 zero = 0;
+    struct pending_write *empty = bpf_map_lookup_elem(&empty_pending, &zero);
+    if (empty) {
+      bpf_map_update_elem(&writing, &task, empty, BPF_NOEXIST);
+      pending = bpf_map_lookup_elem(&writing, &task);
+    }
   }
   if (!pending) {
     struct pi_version_clock *clock = version_clock();
@@ -1542,6 +1527,35 @@ static __always_inline struct pi_object_version *write_version(struct pi_domain_
   __u32 bucket = version_bucket(*key, memfd_device);
   *key = (struct pi_domain_record){0, bucket, 1};
   return bpf_map_lookup_elem(&overflow_versions, &bucket);
+}
+struct pending_retain_ctx {
+  struct pending_write *pending;
+  struct pi_object_version *object;
+  struct pi_version_clock *clock;
+  struct pi_domain_record key;
+  unsigned retained;
+};
+static long retain_pending_slot(__u32 index, void *data) {
+  struct pending_retain_ctx *ctx = data;
+  if (index >= PI_DOMAIN_PENDING_OBJECTS)
+    return 1;
+  if (ctx->pending->objects[index].type == ctx->key.type &&
+      ctx->pending->objects[index].first == ctx->key.first &&
+      ctx->pending->objects[index].second == ctx->key.second) {
+    if (!ctx->pending->asynchronous)
+      ctx->pending->async_only[index] = 0;
+    ctx->retained = 1;
+    return 1;
+  }
+  if (!ctx->pending->objects[index].second) {
+    ctx->pending->objects[index] = ctx->key;
+    ctx->pending->async_only[index] = !!ctx->pending->asynchronous;
+    __sync_fetch_and_add(&ctx->object->active, 1);
+    __sync_fetch_and_add(&ctx->clock->active, 1);
+    ctx->retained = 1;
+    return 1;
+  }
+  return 0;
 }
 static __always_inline int changed(struct pi_domain_record key, unsigned uncertain,
                                    unsigned long filesystem) {
@@ -1576,24 +1590,11 @@ static __always_inline int changed(struct pi_domain_record key, unsigned uncerta
     uncertain |= 16;
   if (uncertain && !__sync_fetch_and_or(&object->uncertain, uncertain))
     __sync_fetch_and_add(&clock->uncertain, 1);
-  unsigned retained = 0;
-  for (unsigned index = 0; index < PI_DOMAIN_PENDING_OBJECTS; index++) {
-    if (pending->objects[index].type == key.type && pending->objects[index].first == key.first &&
-        pending->objects[index].second == key.second) {
-      if (!pending->asynchronous) pending->async_only[index] = 0;
-      retained = 1;
-      break;
-    }
-    if (!pending->objects[index].second) {
-      pending->objects[index] = key;
-      pending->async_only[index] = !!pending->asynchronous;
-      __sync_fetch_and_add(&object->active, 1);
-      __sync_fetch_and_add(&clock->active, 1);
-      retained = 1;
-      break;
-    }
-  }
-  if (!retained) {
+  struct pending_retain_ctx retain = {
+    .pending = pending, .object = object, .clock = clock, .key = key, .retained = 0
+  };
+  bpf_loop(PI_DOMAIN_PENDING_OBJECTS, retain_pending_slot, &retain, 0);
+  if (!retain.retained) {
     __sync_fetch_and_or(&clock->lost, 16);
     return 0;
   }
@@ -1683,29 +1684,46 @@ int fallocate_file(unsigned long long *args) {
   return file_watch((void *)args[0], 0);
 }
 SEC("fentry/security_file_open")
-int open_write_file(unsigned long long *args) {
-  struct file *file = (struct file *)args[0];
-  if (!file || !(BPF_CORE_READ(file, f_flags) & PI_OPEN_WRITE_MASK))
-    return 0;
-  struct inode *inode = BPF_CORE_READ(file, f_inode);
-  if (!inode || (BPF_CORE_READ(inode, i_mode) & 0170000) != 0100000)
-    return 0;
-  struct pi_domain_record key = {1, BPF_CORE_READ(inode, i_sb, s_dev),
-                                 BPF_CORE_READ(inode, i_ino)};
-  if (!key.second)
-    return 0;
-  struct pi_version_clock *clock = version_clock();
-  if (!clock)
-    return 0;
-  struct pi_object_version *object = write_version(&key, clock->memfd_device);
-  if (!object) {
-    __sync_fetch_and_or(&clock->lost, 8);
-    return 0;
+int execution_open(unsigned long long *context) {
+  struct file *file = (void *)context[0];
+  if (file && (BPF_CORE_READ(file, f_flags) & PI_OPEN_WRITE_MASK)) {
+    struct inode *inode = BPF_CORE_READ(file, f_inode);
+    if (inode && (BPF_CORE_READ(inode, i_mode) & 0170000) == 0100000) {
+      struct pi_domain_record key = {1, BPF_CORE_READ(inode, i_sb, s_dev),
+                                     BPF_CORE_READ(inode, i_ino)};
+      struct pi_version_clock *clock = key.second ? version_clock() : 0;
+      if (clock) {
+        struct pi_object_version *object = write_version(&key, clock->memfd_device);
+        if (!object) {
+          __sync_fetch_and_or(&clock->lost, 8);
+        } else {
+          __u64 next = __sync_fetch_and_add(&clock->version, 1) + 1;
+          if (!next)
+            __sync_fetch_and_or(&clock->lost, 64);
+          advance(&object->opened_write, next, clock);
+        }
+      }
+    }
   }
-  __u64 next = __sync_fetch_and_add(&clock->version, 1) + 1;
-  if (!next)
-    __sync_fetch_and_or(&clock->lost, 64);
-  advance(&object->opened_write, next, clock);
+  __u64 owner = 0;
+  struct pi_domain_state *state = metadata_state(&owner);
+  if (!state || !metadata_tracee(owner))
+    return 0;
+  __u32 pid = (__u32)metadata_task(state);
+  struct metadata_call *call = bpf_map_lookup_elem(&metadata_calls, &pid);
+  if (!call || call->owner != owner)
+    return 0;
+  struct pi_domain_event *event = metadata_begin(owner, call->id, PI_OPEN_FILE, state);
+  if (event) {
+    struct pi_event_file head = event_file(file);
+    __builtin_memcpy(event->bytes, &head, sizeof(head));
+    long n = bpf_d_path(&file->f_path, (char *)event->bytes + sizeof(head), sizeof(event->bytes) - sizeof(head));
+    if (n < 0)
+      event->error = n;
+    else
+      event->size = sizeof(head) + n;
+    metadata_emit(event, state);
+  }
   return 0;
 }
 static int ioctl_watch(unsigned long long *args) {
@@ -1918,6 +1936,31 @@ SEC("fexit/user_path_at") int resolved_mount_path(unsigned long long *args) {
   return 0;
 }
 
+struct pending_finish_ctx {
+  struct pending_write *pending;
+  struct pi_version_clock *clock;
+  int asynchronous;
+  unsigned remaining;
+};
+static long finish_pending_slot(__u32 index, void *data) {
+  struct pending_finish_ctx *ctx = data;
+  if (index >= PI_DOMAIN_PENDING_OBJECTS || !ctx->pending->objects[index].second)
+    return 0;
+  struct pi_object_version *object = stored_version(ctx->pending->objects[index]);
+  if (object) {
+    if (ctx->asynchronous && !ctx->pending->async_only[index]) {
+      ctx->remaining++;
+      return 0;
+    }
+    advance(&object->version, __sync_fetch_and_add(&ctx->clock->version, 1) + 1, ctx->clock);
+    __sync_fetch_and_sub(&object->active, 1);
+    __sync_fetch_and_sub(&ctx->clock->active, 1);
+    ctx->pending->objects[index] = (struct pi_domain_record){};
+  } else {
+    __sync_fetch_and_or(&ctx->clock->lost, 8);
+  }
+  return 0;
+}
 static void completed(int asynchronous, long result) {
   __u64 task = bpf_get_current_pid_tgid();
   struct pending_write *pending = bpf_map_lookup_elem(&writing, &task);
@@ -1935,22 +1978,11 @@ static void completed(int asynchronous, long result) {
         __sync_fetch_and_or(&clock->lost, 128);
       pending->mount_key = (struct pi_domain_record){};
     }
-    unsigned remaining = 0;
-    for (unsigned index = 0; index < PI_DOMAIN_PENDING_OBJECTS; index++) {
-      if (!pending->objects[index].second) continue;
-      struct pi_object_version *object = stored_version(pending->objects[index]);
-      if (object) {
-        if (asynchronous && !pending->async_only[index]) {
-          remaining++;
-          continue;
-        }
-        advance(&object->version, __sync_fetch_and_add(&clock->version, 1) + 1, clock);
-        __sync_fetch_and_sub(&object->active, 1);
-        __sync_fetch_and_sub(&clock->active, 1);
-        pending->objects[index] = (struct pi_domain_record){};
-      } else __sync_fetch_and_or(&clock->lost, 8);
-    }
-    if (!remaining)
+    struct pending_finish_ctx finish = {
+      .pending = pending, .clock = clock, .asynchronous = asynchronous, .remaining = 0
+    };
+    bpf_loop(PI_DOMAIN_PENDING_OBJECTS, finish_pending_slot, &finish, 0);
+    if (!finish.remaining)
       bpf_map_delete_elem(&writing, &task);
   }
 }
@@ -2066,6 +2098,8 @@ static struct bpf_program *task_query_program;
 static struct bpf_program *broker_query;
 static struct bpf_program *input_query;
 static char group_root[128];
+static char group_app[144];
+static int cpu_control_enabled;
 static volatile sig_atomic_t stopped;
 static void stop(int signal) {
   stopped = signal;
@@ -2121,7 +2155,9 @@ static int producing(pid_t pid) {
   while (fgets(line, sizeof(line), file))
     if (!strncmp(line, "0::", 3)) {
       const char *root = group_root + strlen("/sys/fs/cgroup");
-      answer = !strncmp(line + 3, root, strlen(root)) && line[3 + strlen(root)] == '/';
+      size_t root_len = strlen(root);
+      answer = !strncmp(line + 3, root, root_len) &&
+               !strncmp(line + 3 + root_len, "/domain-", strlen("/domain-"));
       break;
     }
   fclose(file);
@@ -2174,12 +2210,10 @@ static int retire(struct domain *group) {
     return errno;
   /* The observer borrows the Actor tree. Returning it to the application's
    * parent domain must not cancel a native background process. */
-  if (!group->observing)
-    (void)write_value(group->path, "cgroup.freeze", "0");
   int error = write_value(group->path, group->observing ? "cgroup.freeze" : "cgroup.kill", "1");
   if (error && error != ENOENT)
     return error;
-  if ((error = remove_group(group->path, group->observing ? group_root : NULL))) {
+  if ((error = remove_group(group->path, group->observing ? group_app : NULL))) {
     if (group->observing)
       (void)write_value(group->path, "cgroup.freeze", "0");
     return error;
@@ -2318,6 +2352,8 @@ allocate:
     goto done;
   }
   group->observing = !*name;
+  if (group->observing && cpu_control_enabled)
+    (void)write_value(group->path, "cpu.weight", "1000");
   state->recording = 1;
   state->metadata_device = ((uint64_t)major(info.st_dev) << 20) | minor(info.st_dev);
   state->metadata_inode = info.st_ino;
@@ -2527,8 +2563,14 @@ static int respond(struct pi_domain_packet *message, const struct ucred *peer, p
     if (message->count != 1 || message->values[0] > 1 || group->observing)
       return EINVAL;
     message->count = 0;
-    int error = write_value(group->path, "cgroup.freeze", message->values[0] ? "1" : "0");
-    return error == ENOENT ? 0 : error;
+    if (!cpu_control_enabled)
+      return 0;
+    int idle_err = write_value(group->path, "cpu.idle", message->values[0] ? "1" : "0");
+    int weight_err = write_value(group->path, "cpu.weight", message->values[0] ? "1" : "100");
+    if (idle_err == ENOENT || weight_err == ENOENT)
+      return 0;
+    return weight_err ? weight_err
+                      : (idle_err && idle_err != EOPNOTSUPP && idle_err != EINVAL ? idle_err : 0);
   }
   struct pi_domain_state state;
   if (bpf_map_lookup_elem(domain_map, &group->id, &state))
@@ -2771,6 +2813,7 @@ int main(int argc, char **argv) {
   int status = 0;
   int reaped = 0;
   int group_created = 0;
+  int app_group_created = 0;
   int directory_created = 0;
   pid_t application = -1;
   struct bpf_object *object = NULL;
@@ -2852,6 +2895,13 @@ int main(int argc, char **argv) {
   if (mkdir(group_root, 0755))
     goto done;
   group_created = 1;
+  cpu_control_enabled = !write_value(group_root, "cgroup.subtree_control", "+cpu");
+  snprintf(group_app, sizeof(group_app), "%s/app", group_root);
+  if (mkdir(group_app, 0755))
+    goto done;
+  app_group_created = 1;
+  if (cpu_control_enabled)
+    (void)write_value(group_app, "cpu.weight", "1000");
   if (!mkdtemp(directory))
     goto done;
   directory_created = 1;
@@ -2871,7 +2921,7 @@ int main(int argc, char **argv) {
   pid_t owner = getpid();
   application = fork();
   if (!application) {
-    if (write_value(group_root, "cgroup.procs", "0"))
+    if (write_value(group_app, "cgroup.procs", "0"))
       _exit(70);
     execute_application(user, argv + 3, address.sun_path, owner);
   }
@@ -2944,6 +2994,8 @@ done:
   for (unsigned index = 0; index < PI_DOMAIN_LIMIT; index++)
     if (retire(&groups[index]))
       result = 70;
+  if (app_group_created && remove_group(group_app, NULL))
+    result = 70;
   if (group_created && remove_group(group_root, NULL))
     result = 70;
   if (server >= 0)

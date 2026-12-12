@@ -716,14 +716,24 @@ export class LinuxProcessReuseBackend {
 	clearUnadoptable(): void {
 		this.unadoptableWeakKeys.clear();
 	}
-	private recordUnadoptableTaint(weakKey: string, taints: readonly ProvenanceTaint[]): void {
+	private recordUnadoptableTaint(
+		weakKey: string,
+		taints: readonly ProvenanceTaint[],
+		unsupportedSyscalls?: readonly string[],
+	): void {
 		const accepted = acceptedReplayTaints();
 		const blocking = taints.filter(
 			(taint) =>
 				(taint === "unsupported_syscall" || taint === "network" || taint === "ipc") &&
 				!accepted.includes(taint),
 		);
-		if (blocking.length) this.unadoptableWeakKeys.set(weakKey, `taint:${[...new Set(blocking)].join(",")}`);
+		if (!blocking.length) return;
+		const unique = [...new Set(blocking)];
+		const suffix =
+			unique.includes("unsupported_syscall") && unsupportedSyscalls?.length
+				? `(${unsupportedSyscalls.join(",")})`
+				: "";
+		this.unadoptableWeakKeys.set(weakKey, `taint:${unique.join(",")}${suffix}`);
 	}
 	private configureHandoffs() {
 		this.handoffs.configure(
@@ -1645,7 +1655,7 @@ export class LinuxProcessReuseBackend {
 										this.setError(undefined, `actor_child_unpublished:${actorUnpublishedReasons(observed).join(",")}`, "tainted");
 									if (observed.taints.some((t) => t === "unsupported_syscall" || t === "network" || t === "ipc")) {
 										const child = typeof entry.prototype === "function" ? await entry.prototype() : entry.prototype;
-										if (child) this.recordUnadoptableTaint(processWeakKey(child), observed.taints);
+										if (child) this.recordUnadoptableTaint(processWeakKey(child), observed.taints, observed.unsupportedSyscalls);
 									}
 									return undefined;
 								}
@@ -3065,7 +3075,13 @@ export class LinuxProcessReuseBackend {
 								if (probeStopped || session.signal.aborted || work.signal.aborted) return undefined;
 								const accepted = acceptedReplayTaints();
 								const blocking = [...(snap.blockingTaints ?? [])].filter((t) => !accepted.includes(t));
-								if (blocking.length) return `taint:${blocking.join(",")}`;
+								if (blocking.length) {
+									const suffix =
+										blocking.includes("unsupported_syscall") && snap.unsupportedSyscalls?.size
+											? `(${[...snap.unsupportedSyscalls].join(",")})`
+											: "";
+									return `taint:${blocking.join(",")}${suffix}`;
+								}
 								const processCfg = speculativeConfig().processReuse;
 								const stableDevices = processCfg.stableDevices;
 								const since = session.sealing.privateSince ?? 0;
@@ -4712,7 +4728,10 @@ function markSessionUnadoptable(session: ActiveSession, reason: string): void {
 	session.incompleteReasons.add(reason);
 	if (session.adoptable) {
 		session.onUnadoptable?.(reason, {
-			continuePartial: reason.startsWith("external_write:") || reason.startsWith("top_evidence:external_write:"),
+			continuePartial:
+				reason.startsWith("external_write:") ||
+				reason.startsWith("top_evidence:") ||
+				(reason.startsWith("taint:") && !reason.includes("trace_incomplete")),
 		});
 	}
 }

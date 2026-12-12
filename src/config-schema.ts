@@ -28,7 +28,7 @@ export const DEFAULT_SPECULATIVE_CONFIG = deepFreeze({
 		domainRetirePollUs: 1000,
 		domainParentDepth: 256,
 		domainUpdateAttempts: 32,
-		domainPendingObjects: 8,
+		domainPendingObjects: 32,
 		domainDrainAttempts: 8,
 		domainLinks: 64,
 		heldStringBytes: 8192,
@@ -80,7 +80,7 @@ export const DEFAULT_SPECULATIVE_CONFIG = deepFreeze({
 	},
 	processReuse: {
 		maxObservedInputs: 32768,
-		maxTraceRecords: 524288,
+		maxTraceRecords: 2097152,
 		invocationPathBytes: 8192,
 		startupTimeoutMs: 10000,
 		terminateGraceMs: 1000,
