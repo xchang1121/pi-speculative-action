@@ -54,6 +54,8 @@ interface PendingFork {
 	readonly emittedBatchIDs: Set<string>;
 	readonly queuedBatches: ActorForkActionBatch[];
 	onBatches?: (batches: readonly ActorForkActionBatch[]) => void;
+	onAttemptCommitted?: (attempt: number, keptSigs: ReadonlySet<string>) => void;
+	latestCommittedAttempt?: { readonly attempt: number; readonly keptSigs: ReadonlySet<string> };
 	generatedText: string;
 	content: string;
 	reasoning: string;
@@ -75,10 +77,21 @@ export class ActorForkPlanSource {
 			const feedback = pending.reuseFeedback;
 			await turn.request("self-speculation","proposal",turn.signal, async signal => {
 				let count = 0;
+				const streamID = "self-speculation:" + turnID;
 				const issuedBySig = new Map<string, Promise<GeneratedCall | undefined>>();
+				const issuedRunIDs = new Map<string, string>();
 				const pendingIssues: Promise<unknown>[] = [];
+				const supersedeAttempt = (attempt: number, keptSigs: ReadonlySet<string>) => {
+					const keepRunIDs = new Set<string>();
+					for (const sig of keptSigs) {
+						const runID = issuedRunIDs.get(sig);
+						if (runID) keepRunIDs.add(runID);
+					}
+					turn.session.supersedeStream?.(streamID, attempt, keepRunIDs);
+				};
 				const issueBatches = (batches: readonly ActorForkActionBatch[]) => {
 					for (const batch of batches) {
+						const stream = batch.probeAttempt !== undefined ? { id: streamID, epoch: batch.probeAttempt } : undefined;
 						let batchChain: Promise<void> = Promise.resolve();
 						let previousWrite: string | undefined;
 						const batchPromises: Promise<GeneratedCall | undefined>[] = [];
@@ -89,10 +102,11 @@ export class ActorForkPlanSource {
 								if (signal.aborted) return undefined;
 								const item = await turn.issue(
 									{ ...call, source: "self-speculation", group: "self-speculation:" + turnID + ":" + batch.id, feedback },
-									{ after: previousWrite, previousWrite, signal },
+									{ after: previousWrite, previousWrite, signal, stream },
 								);
 								if (item) {
 									count++;
+									issuedRunIDs.set(sig, item.run.runID);
 									if (item.effect !== "observation") previousWrite = item.run.runID;
 								} else if (issuedBySig.get(sig) === promise) {
 									issuedBySig.delete(sig);
@@ -132,8 +146,11 @@ export class ActorForkPlanSource {
 					}
 				};
 				if (pending.queuedBatches.length) issueBatches(pending.queuedBatches.splice(0));
+				if (pending.latestCommittedAttempt)
+					supersedeAttempt(pending.latestCommittedAttempt.attempt, pending.latestCommittedAttempt.keptSigs);
 				if (pending.phase !== "settled" && !signal.aborted) {
 					pending.onBatches = issueBatches;
+					pending.onAttemptCommitted = supersedeAttempt;
 					await new Promise<void>(resolve => {
 						const aborted = () => {
 							pending.controller.abort();
@@ -146,6 +163,7 @@ export class ActorForkPlanSource {
 						});
 					});
 					if (pending.onBatches === issueBatches) pending.onBatches = undefined;
+					if (pending.onAttemptCommitted === supersedeAttempt) pending.onAttemptCommitted = undefined;
 				}
 				await Promise.allSettled(pendingIssues);
 				return count;
@@ -245,6 +263,14 @@ export class ActorForkPlanSource {
 	private deliverBatches(turnID: string, batches: readonly ActorForkActionBatch[], settle: boolean): boolean {
 		const pending = this.pending.get(turnID);
 		if (!pending || pending.phase === "settled") return false;
+		let committedAttempt: number | undefined;
+		const keptSigs = new Set<string>();
+		for (const batch of batches) {
+			if (!batch.streaming && batch.probeAttempt !== undefined) {
+				committedAttempt = Math.max(committedAttempt ?? 0, batch.probeAttempt);
+				for (const call of batch.calls) keptSigs.add(stableStringify([call.tool, call.input]));
+			}
+		}
 		const fresh = structuredClone(batches).filter((batch) => {
 			const dedupKey = stableStringify(batch.calls.map((call) => [call.tool, call.input]));
 			if (pending.emittedBatchIDs.has(dedupKey)) return false;
@@ -255,6 +281,10 @@ export class ActorForkPlanSource {
 		if (fresh.length) {
 			if (pending.onBatches) pending.onBatches(fresh);
 			else pending.queuedBatches.push(...fresh);
+		}
+		if (committedAttempt !== undefined) {
+			pending.latestCommittedAttempt = { attempt: committedAttempt, keptSigs };
+			pending.onAttemptCommitted?.(committedAttempt, keptSigs);
 		}
 		if (fresh.length || settle) pending.resolve(fresh);
 		if (settle) pending.resolveSettled();

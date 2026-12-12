@@ -457,9 +457,16 @@ export async function captureWorkspaceContent(
 				return;
 			}
 			if (!options.memory) remaining -= entry.size;
-			const content = prior ?? (await read(relative, entry));
-			if (content && statChangeDigest(content.stat) !== entry.changeDigest)
-				throw new Error(`workspace file version changed: ${relative}`);
+			let content: FileContentVersion | undefined;
+			try {
+				content = prior ?? (await read(relative, entry));
+			} catch (error) {
+				if (options.required || !(isMissing(error) || error instanceof FilesystemCaptureChangedError)) throw error;
+			}
+			if (content && statChangeDigest(content.stat) !== entry.changeDigest) {
+				if (options.required) throw new Error(`workspace file version changed: ${relative}`);
+				content = undefined;
+			}
 			if (options.memory && content) {
 				remaining -= contentMemory(content.content);
 				if (remaining < 0) throw new Error("workspace transaction after-state exceeds capture limit");
@@ -573,6 +580,8 @@ export class WorkspaceStructureCapture {
 	private readonly root: string;
 	private readonly options: WorkspaceStructureCaptureOptions;
 	private readonly versions?: FilesystemVersionSource;
+	private readonly captureLane = new RuntimeLifecycleLane();
+	private readonly settledFiles = new Map<string, { readonly changeDigest: string; readonly file: FileContentVersion }>();
 	constructor(
 		root: string,
 		options: WorkspaceStructureCaptureOptions = {},
@@ -584,6 +593,7 @@ export class WorkspaceStructureCapture {
 	}
 	clear(): void {
 		this.retained = undefined;
+		this.settledFiles.clear();
 	}
 	async capture(
 		observeStat?: WorkspaceStructureCaptureOptions["observeStat"],
@@ -591,7 +601,13 @@ export class WorkspaceStructureCapture {
 		return (await this.captureVersions(observeStat)).snapshot;
 	}
 	/** Each boundary borrows the original entries and content versions; a later capture replaces only changed entries. */
-	async captureVersions(
+	captureVersions(
+		observeStat?: WorkspaceStructureCaptureOptions["observeStat"],
+		inputs?: ResourceObjectInputs,
+	): Promise<WorkspaceCapturedVersions> {
+		return this.captureLane.serialize(() => this.captureVersionsSerialized(observeStat, inputs));
+	}
+	private async captureVersionsSerialized(
 		observeStat?: WorkspaceStructureCaptureOptions["observeStat"],
 		inputs?: ResourceObjectInputs,
 	): Promise<WorkspaceCapturedVersions> {
@@ -639,10 +655,24 @@ export class WorkspaceStructureCapture {
 					const prior = previous?.get(relative);
 					const reused =
 						prior && !replaced && !objects!.has(`${prior.captured.info.dev}:${prior.captured.info.ino}`);
-					const captured = reused
-						? prior.captured
-						: await captureFilesystemEntry(path.join(absoluteRoot, relative),
-							!options.directories || subtree || options.directories.has(relative) ? "directory" : "identity", view);
+					let captured: Awaited<ReturnType<typeof captureFilesystemEntry>>;
+					if (reused) {
+						captured = prior.captured;
+					} else {
+						try {
+							captured = await captureFilesystemEntry(
+								path.join(absoluteRoot, relative),
+								!options.directories || subtree || options.directories.has(relative) ? "directory" : "identity",
+								view,
+							);
+						} catch (error) {
+							if (!required && relative !== "" && isMissing(error)) {
+								complete = false;
+								return undefined;
+							}
+							throw error;
+						}
+					}
 					if (!reused)
 						admission.push({
 							dev: captured.info.dev,
@@ -673,7 +703,9 @@ export class WorkspaceStructureCapture {
 				},
 				options.signal,
 			);
-			for (const { relative, entry, children, replaced, subtree } of captured) {
+			for (const item of captured) {
+				if (!item) continue;
+				const { relative, entry, children, replaced, subtree } = item;
 				if (required && entry.kind === "file") {
 					const uniqueInode = !entry.object || !seenFileInodes!.has(entry.object);
 					if (entry.object) seenFileInodes!.add(entry.object);
@@ -711,9 +743,15 @@ export class WorkspaceStructureCapture {
 					retained,
 					async (relative, entry) => {
 						options.signal?.throwIfAborted();
-						return (
+						if (!required) {
+							const cached = this.settledFiles.get(relative);
+							if (cached && cached.changeDigest === entry.changeDigest) return cached.file;
+						}
+						const takenAtMs = Date.now();
+						const target = path.join(absoluteRoot, relative);
+						const file = (
 							await captureWorkspaceFile(
-								path.join(absoluteRoot, relative),
+								target,
 								capturedEntries.get(relative)!.captured,
 								entry.size,
 								view,
@@ -723,6 +761,9 @@ export class WorkspaceStructureCapture {
 								options.signal,
 							)
 						).file;
+						if (!required && this.settledFiles.size < maxFiles && settledFilesystemStat(file.stat, takenAtMs, target))
+							this.settledFiles.set(relative, { changeDigest: entry.changeDigest, file });
+						return file;
 					},
 					{ ...options.content, signal: options.signal },
 				)

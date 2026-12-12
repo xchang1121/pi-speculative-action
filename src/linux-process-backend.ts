@@ -186,6 +186,7 @@ import {
 	dynamicDependencyIdentity,
 	processCommandKey,
 	processWeakKey,
+	referencedArtifacts,
 	sealProcessCertificate,
 	silentStderrPrototype,
 } from "./provenance-certificate.ts";
@@ -745,50 +746,34 @@ export class LinuxProcessReuseBackend {
 				data: await this.store.artifacts.put(event.data),
 			});
 	}
-	private byteStreamCertificate(
+	private projectedCertificate(
 		input: import("./provenance-certificate.ts").ProcessCertificateInput,
+		kind: "byteStream" | "silentStderr",
 		allowByteStream = true,
 	) {
-		const silentAllOutput =
+		if (!allowByteStream || input.result.streamMetadataObserved !== false) return undefined;
+		const silentAll =
 			input.prototype.observedOutputStreams === true &&
 			input.result.journal.every((event) => event.kind !== "output");
-		const bytesOnly =
-			allowByteStream &&
-			input.result.streamMetadataObserved === false &&
-			(silentAllOutput || input.result.journal.every((event) => event.kind === "output")) &&
-			byteStreamPrototype(input.prototype);
-		return bytesOnly ? sealProcessCertificate({ ...input, prototype: bytesOnly }) : undefined;
-	}
-	private silentStderrCertificate(
-		input: import("./provenance-certificate.ts").ProcessCertificateInput,
-		allowByteStream = true,
-	) {
-		const silentAllOutput =
-			input.prototype.observedOutputStreams === true &&
-			input.result.journal.every((event) => event.kind !== "output");
-		const readOnlySilentStderr =
-			input.prototype.distinctObservedStderr === true &&
-			input.result.journal.every((event) => event.kind === "output" && event.fd === 1);
-		const silent =
-			allowByteStream &&
-			input.result.streamMetadataObserved === false &&
-			(silentAllOutput || readOnlySilentStderr) &&
-			silentStderrPrototype(input.prototype);
-		return silent ? sealProcessCertificate({ ...input, prototype: silent }) : undefined;
+		const eligible =
+			silentAll ||
+			(kind === "byteStream"
+				? input.result.journal.every((event) => event.kind === "output")
+				: input.prototype.distinctObservedStderr === true &&
+					input.result.journal.every((event) => event.kind === "output" && event.fd === 1));
+		const projected =
+			eligible && (kind === "byteStream" ? byteStreamPrototype : silentStderrPrototype)(input.prototype);
+		return projected ? sealProcessCertificate({ ...input, prototype: projected }) : undefined;
 	}
 	private publishCompletedCertificate(
 		input: import("./provenance-certificate.ts").ProcessCertificateInput,
 		allowByteStream = true,
-		sealed?: import("./provenance-certificate.ts").ProcessProvenanceCertificate,
-		byteStreamSealed?: import("./provenance-certificate.ts").ProcessProvenanceCertificate,
-		silentStderrSealed?: import("./provenance-certificate.ts").ProcessProvenanceCertificate,
 	) {
-		const silent = silentStderrSealed ?? this.silentStderrCertificate(input, allowByteStream);
-		const bytesOnly = silent ?? byteStreamSealed ?? this.byteStreamCertificate(input, allowByteStream);
-		return this.planner.publishCompleted(
-			bytesOnly ?? sealed ?? sealProcessCertificate(input),
-			acceptedReplayTaints(),
-		);
+		const cert =
+			this.projectedCertificate(input, "silentStderr", allowByteStream) ??
+			this.projectedCertificate(input, "byteStream", allowByteStream) ??
+			sealProcessCertificate(input);
+		return this.planner.publishCompleted(cert, acceptedReplayTaints());
 	}
 	async check(refresh = false, sourceRoot?: string): Promise<LinuxProcessBackendStatus> {
 		if (process.platform !== "linux") return { state: "unavailable", detail: "Linux host required" };
@@ -1960,6 +1945,7 @@ export class LinuxProcessReuseBackend {
 				session.hostWalk = undefined;
 				session.inputProofs = undefined;
 				session.inputs = undefined;
+				session.pendingCertificates.clear();
 				session.liveAdoptability.clear();
 				session.descendantUnadoptable.length = 0;
 				session.outputs.nested.clear();
@@ -1977,6 +1963,20 @@ export class LinuxProcessReuseBackend {
 							withRetainedFilesystemReadView(async () => {
 								await session.lifecycle.drain();
 								try {
+									if (session.pendingCertificates.size) {
+										const certs = [...session.pendingCertificates.values()];
+										session.pendingCertificates.clear();
+										const accepted = acceptedReplayTaints();
+										await this.store.withPublication(async () => {
+											for (const cert of certs) {
+												try {
+													await this.planner.publishCompleted(cert, accepted);
+												} catch (error) {
+													this.setError(session, `certificate_publication:${errorMessage(error)}`);
+												}
+											}
+										});
+									}
 									const external = await privateCommits(
 										session,
 										session.sealing.privateSince ?? 0,
@@ -2295,8 +2295,12 @@ export class LinuxProcessReuseBackend {
 				| {
 						readonly entry: (target: string) => Promise<Awaited<ReturnType<typeof captureFilesystemEntry>>>;
 						readonly input: (target: string) => Promise<Awaited<ReturnType<typeof captureFilesystemEntry>> | undefined>;
+						readonly object: (
+							args: readonly [string, DependencyRole, boolean, boolean, boolean],
+						) => Promise<DynamicDependency | undefined>;
 				  }
 				| undefined,
+			pendingCertificates: new Map<Sha256Digest, ProcessProvenanceCertificate>(),
 			inputProofs: sharedWalk((key: string) =>
 				captureInputProof(path.join(processRoot, "private", "writes", "inputs", key)),
 			) as ((key: string) => Promise<Awaited<ReturnType<typeof captureInputProof>>>) | undefined,
@@ -3632,13 +3636,16 @@ export class LinuxProcessReuseBackend {
 								if (!replayedDescendant && transferable) {
 									this.unadoptableWeakKeys.delete(weakKey);
 									const sealed = sealProcessCertificate(input);
-									const byteStreamSealed = this.byteStreamCertificate(input, true);
-									const silentStderrSealed = this.silentStderrCertificate(input, true);
-									if (speculativeConfig().processReuse.persistCompletedCertificates)
-										await this.publishCompletedCertificate(input, true, sealed, byteStreamSealed, silentStderrSealed);
+									const byteStreamSealed = this.projectedCertificate(input, "byteStream", true);
+									const silentStderrSealed = this.projectedCertificate(input, "silentStderr", true);
 									stage = "handoff_registration";
 									if (await this.handoffs.publish(weakKey, work, input, computation, undefined, undefined, sealed, byteStreamSealed, silentStderrSealed))
 										this.add(session, outlet ? "wholeCommandPublished" : "published");
+									if (speculativeConfig().processReuse.persistCompletedCertificates) {
+										const persisted = silentStderrSealed ?? byteStreamSealed ?? sealed;
+										await this.store.artifacts.materialize(referencedArtifacts(persisted));
+										session.pendingCertificates.set(persisted.id, persisted);
+									}
 								} else {
 									this.handoffs.complete(weakKey, work);
 								}
@@ -4683,10 +4690,21 @@ async function captureDependencies(
 					: undefined;
 			},
 		);
-		hostWalk = session.hostWalk = { entry, input };
+		const object = sharedWalk(
+			async ([physical, role, listed, absent, safe]: readonly [string, DependencyRole, boolean, boolean, boolean]) => {
+				const captured = safe && !absent ? await input(physical) : undefined;
+				return absent || captured
+					? captureHostObjectDependency(physical, slash(physical), role, listed, captured?.info, hostReads)
+					: undefined;
+			},
+			([physical, role, listed, absent, safe]) =>
+				`${role}\0${listed ? 1 : 0}\0${absent ? 1 : 0}\0${safe ? 1 : 0}\0${physical}`,
+		);
+		hostWalk = session.hostWalk = { entry, input, object };
 	}
 	const hostEntry = hostWalk.entry;
 	const hostInput = hostWalk.input;
+	const hostObject = hostWalk.object;
 	const observed = observations.flatMap((part) => part.paths);
 	const locks = observations.flatMap((part) => part.locks ?? []);
 	const written = observations.flatMap((part) => part.written ?? []);
@@ -5231,18 +5249,7 @@ async function captureDependencies(
 								.get(physical)
 								?.map((dependency) => (dependency.kind === "file" ? { ...dependency, role } : dependency)),
 						};
-					const captured = safe && !absent ? await hostInput(physical) : undefined;
-					const dependency =
-						absent || captured
-							? await captureHostObjectDependency(
-									physical,
-									slash(physical),
-									role,
-									listed,
-									captured?.info,
-									hostReads,
-								)
-							: undefined;
+					const dependency = await hostObject([physical, role, listed, absent, safe]);
 					return { physical, value: dependency && [dependency] };
 				} catch (error) {
 					return { physical, error };

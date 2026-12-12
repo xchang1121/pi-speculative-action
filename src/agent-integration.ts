@@ -1088,6 +1088,7 @@ function assembleAgentExecutionHost(
 		},
 		execute: (call, opts) => session.execute(call, opts),
 		release: (id) => releaseRun(id).then(() => undefined),
+		supersedeStream: (streamID, epoch, keepRunIDs) => local?.supersedeStream(streamID, epoch, keepRunIDs),
 		flush: () => session.flush(),
 		close: () => session.close(),
 	};
@@ -1206,8 +1207,9 @@ function assembleAgentExecutionHost(
 								signal: runSignal,
 								admitSignal: preview ? undefined : activeSignal,
 								depth: preview ? 0 : (prediction.depth ?? 0),
+								...(opts.stream ? { stream: opts.stream } : {}),
 							})
-						: session.speculate(call, { after, signal: runSignal }),
+						: session.speculate(call, { after, signal: runSignal, ...(opts.stream ? { stream: opts.stream } : {}) }),
 				);
 				unreleased.add(run.runID);
 				if (preview) ownForTurn(turn, run.runID);
@@ -1924,12 +1926,6 @@ function assembleAgentExecutionHost(
 					}
 				}
 			}
-			const finalizedHasMutation = finalizedActions.some(
-				(target) => actionSemantics.effect(target) === "workspace_mutation",
-			);
-			const finalizedHasUnbounded = finalizedActions.some(
-				(target) => actionSemantics.effect(target) === "unbounded",
-			);
 			for (const [id, p] of [...predictions]) {
 				if (
 					turnSeq !== undefined &&
@@ -1937,16 +1933,7 @@ function assembleAgentExecutionHost(
 					!finalizedActions.some((target) => actionKeyMatch(p.key, target))
 				) {
 					p.refuted?.abort();
-					if (
-						finalizedHasUnbounded &&
-						!finalizedHasMutation &&
-						actionSemantics.effect(p.key) === "unbounded" &&
-						Boolean(local?.isExecutionReady(id))
-					) {
-						ownForTurn(turn, id);
-					} else if (p.state.kind === "running") {
-						void releaseRun(id);
-					}
+					if (p.state.kind === "running") void releaseRun(id);
 				}
 			}
 		},

@@ -18,6 +18,7 @@ import { withPriorityIO } from "./resource-version.ts";
 import type {
 	ExecutionCall,
 	ExecutionSession,
+	ExecutionStreamEpoch,
 	ExecuteResult,
 	RunCompletion,
 	SpeculativeRun,
@@ -421,6 +422,7 @@ interface Handle<Output> {
 	released: boolean;
 	detached?: boolean;
 	settled?: boolean;
+	stream?: ExecutionStreamEpoch;
 	entry?: Entry<Output>;
 	completion: Promise<RunCompletion<Output>>;
 	detach?: () => void;
@@ -1131,7 +1133,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 
 	speculate(
 		call: ExecutionCall,
-		options: { after?: string; signal?: AbortSignal; admitSignal?: AbortSignal; background?: boolean; depth?: number } = {},
+		options: { after?: string; signal?: AbortSignal; admitSignal?: AbortSignal; background?: boolean; depth?: number; stream?: ExecutionStreamEpoch } = {},
 	): SpeculativeRun<Output> {
 		const authoritative = this.hooks.authoritative?.(call) === true;
 		const background = options.background === true && !authoritative;
@@ -1150,6 +1152,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			hasParent: Boolean(parent),
 			startedAt: performance.now(),
 			released: false,
+			...(options.stream ? { stream: options.stream } : {}),
 			completion: Promise.resolve({ status: "cancelled", reason: "closed" }),
 		};
 		if (
@@ -1304,6 +1307,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 							({ entry }) =>
 								entry.parent === base &&
 								entry.work.execution.status === "running" &&
+								!entry.work.controller.signal.aborted &&
 								entry.route.fingerprint === route.fingerprint,
 						)?.entry;
 					let entry = existing;
@@ -1540,22 +1544,28 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		for (const entry of this.running) if (!entry.parent && entry.route.reuse === "exclusive_branch") return true;
 		return false;
 	}
-	isExecutionReady(id: string): boolean {
-		const entry = this.handles.get(id)?.entry;
-		return Boolean(
-			entry &&
-				entry.phase === "running" &&
-				!entry.preparing &&
-				entry.executionReadyAt !== undefined &&
-				!entry.unadoptable,
-		);
-	}
 	hasCompleted(key: ActionKey): boolean {
 		return this.pool.lookup(key, false).some(({ entry }) => entry.work.execution.status === "succeeded");
 	}
 	evictRun(id: string): void {
 		this.release(id);
 		this.evictRunning((entry) => entry.id === id, 1);
+	}
+	/** Evict running exclusive-branch handles from older epochs of a streaming producer while preserving completed cache entries and co-owned runs. */
+	supersedeStream(streamID: string, epoch: number, keepRunIDs?: ReadonlySet<string>): void {
+		for (const handle of [...this.handles.values()]) {
+			if (handle.released || handle.stream?.id !== streamID) continue;
+			if (keepRunIDs?.has(handle.id)) {
+				if (epoch > handle.stream.epoch) handle.stream = { id: streamID, epoch };
+				continue;
+			}
+			if (
+				handle.stream.epoch < epoch &&
+				(!handle.entry || (handle.entry.phase === "running" && handle.entry.route.reuse === "exclusive_branch"))
+			) {
+				this.release(handle.id);
+			}
+		}
 	}
 	evictExclusiveBefore(timestampMs: number): void {
 		this.unadoptableKeys.clear();

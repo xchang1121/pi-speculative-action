@@ -28,16 +28,22 @@ export interface SpeculativeRun<Output> {
 	readonly completion: Promise<RunCompletion<Output>>;
 }
 
+export interface ExecutionStreamEpoch {
+	readonly id: string;
+	readonly epoch: number;
+}
+
 export interface ExecutionSession<Output> {
 	speculate(
 		call: ExecutionCall,
-		options?: { after?: string; signal?: AbortSignal; background?: boolean },
+		options?: { after?: string; signal?: AbortSignal; background?: boolean; stream?: ExecutionStreamEpoch },
 	): SpeculativeRun<Output>;
 	execute(
 		call: ExecutionCall,
 		options?: { signal?: AbortSignal; writtenPaths?: () => readonly string[] | undefined },
 	): Promise<ExecuteResult<Output>>;
 	release(runID: string): void | Promise<void>;
+	supersedeStream?(streamID: string, epoch: number, keepRunIDs?: ReadonlySet<string>): void;
 	flush(): Promise<void>;
 	close(): Promise<void>;
 }

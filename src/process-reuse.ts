@@ -1388,6 +1388,7 @@ export class ProcessHandoffRegistry<Invocation = never> {
 								scope,
 								request.aliasKey,
 								producer.commandKey,
+								request.silentStderrKey,
 							),
 							joined: waits.length > 0,
 						};
@@ -1496,18 +1497,29 @@ export class ProcessHandoffRegistry<Invocation = never> {
 	complete(key: Sha256Digest, handoff: ProcessHandoff, result?: HandoffResult): boolean {
 		const record = this.record(key, handoff);
 		if (!record || record.state.status !== "running") return false;
+		const prevSilentKey = record.silentStderrKey;
 		if (result && record.scope) {
 			this.retainedBytes += result.bytes;
 			record.state = { status: "completed", result };
-			const silentKey = result.silentStderrCandidate?.weakKey;
-			if (silentKey && silentKey !== record.key && silentKey !== record.aliasKey) {
-				record.silentStderrKey = silentKey;
-				this.byKey.delete(silentKey);
+			const rawSilent = result.silentStderrCandidate?.weakKey;
+			const nextSilent =
+				rawSilent && rawSilent !== record.key && rawSilent !== record.aliasKey ? rawSilent : undefined;
+			if (nextSilent !== prevSilentKey) {
+				if (prevSilentKey) this.byKey.delete(prevSilentKey);
+				record.silentStderrKey = nextSilent;
+				if (nextSilent) this.byKey.delete(nextSilent);
 			}
-		} else record.state = { status: "retained" };
+		} else {
+			record.state = { status: "retained" };
+			if (prevSilentKey) {
+				this.byKey.delete(prevSilentKey);
+				record.silentStderrKey = undefined;
+			}
+		}
 		this.completedCount++;
 		record.settle();
 		this.wakeRecord(record);
+		if (prevSilentKey && prevSilentKey !== record.silentStderrKey) this.wake(prevSilentKey);
 		if (!result || !record.scope) {
 			if (result) void this.lifetime.release(result.artifacts);
 			this.remove(record);
@@ -1535,15 +1547,18 @@ export class ProcessHandoffRegistry<Invocation = never> {
 		scope?: ExecutionScope,
 		aliasKey?: Sha256Digest,
 		commandKey?: string,
+		silentStderrKey?: Sha256Digest,
 	) {
 		if (this.lifetime.sealed) throw new Error("process handoff registry is disposed");
 		const { promise: completion, resolve: settle } = Promise.withResolvers<void>();
 		const controller: AbortController = new AbortController();
 		const secondary = aliasKey && aliasKey !== key ? aliasKey : undefined;
+		const silent =
+			silentStderrKey && silentStderrKey !== key && silentStderrKey !== secondary ? silentStderrKey : undefined;
 		const record = {
 			key,
 			aliasKey: secondary,
-			silentStderrKey: undefined as Sha256Digest | undefined,
+			silentStderrKey: silent as Sha256Digest | undefined,
 			completion,
 			executablePath,
 			commandKey,
@@ -1566,6 +1581,7 @@ export class ProcessHandoffRegistry<Invocation = never> {
 		this.executions.set(record, record);
 		this.byKey.delete(key);
 		if (secondary) this.byKey.delete(secondary);
+		if (silent) this.byKey.delete(silent);
 		return record;
 	}
 	private record(key: Sha256Digest, handoff: ProcessHandoff): HandoffRecord | undefined {
