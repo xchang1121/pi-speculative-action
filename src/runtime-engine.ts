@@ -1494,10 +1494,6 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 				return true;
 		return false;
 	}
-	evictRun(id: string): void {
-		this.release(id);
-		this.abortRunning((entry) => entry.id === id);
-	}
 	snapshot(): SpeculativeCacheSnapshot {
 		const entries = this.pool.cached();
 		const exclusive = entries.filter((entry) => entry.route.reuse === "exclusive_branch");

@@ -799,13 +799,11 @@ function assembleAgentExecutionHost(
 		...(options.actorForkPlanSource ? [options.actorForkPlanSource.source] : []),
 	];
 	const remembered = new Map<string, { key: ActionKey; binding: ExecutionOperationBinding }>();
-	const activePreparedRuns = new Map<string, string>();
-	const supersededPreparedRuns = new Set<string>();
-	const unadoptedPrepared = new Set<string>();
-	let resumePreparedQueue = false;
+	const issuedBindingVersion = new Map<string, number>();
+	let workspaceVersion = 0;
 	const forgetRemembered = (id: string) => {
 		remembered.delete(id);
-		unadoptedPrepared.delete(id);
+		issuedBindingVersion.delete(id);
 	};
 	const remember = (
 		key: ActionKey | undefined,
@@ -818,7 +816,6 @@ function assembleAgentExecutionHost(
 			if (binding.permissionHash !== key.hash || binding.available === false || binding.fed) continue;
 			const id = JSON.stringify([key.hash, binding.identity]);
 			recordIds?.add(id);
-			unadoptedPrepared.delete(id);
 			remembered.delete(id);
 			remembered.set(id, { key, binding });
 			if (
@@ -1335,13 +1332,13 @@ function assembleAgentExecutionHost(
 	let workspaceCursor: import("./resource-version.ts").ResourceVersionToken | undefined;
 	let workspaceCursorInit: Promise<void> | undefined;
 	let maintenance = Promise.resolve();
+	/** Independent event-driven fill producer for previously observed bindings after real dependency changes. */
 	const prepareOperations = (
 		turnID: string,
 		tools: readonly AgentTool[],
 		write: boolean,
 		excludeIds?: ReadonlySet<string>,
 		mutatedPaths?: readonly string[],
-		continueQueue = false,
 	) => {
 		maintenance = maintenance
 			.then(async () => {
@@ -1377,7 +1374,8 @@ function assembleAgentExecutionHost(
 							dirtyPaths.add(path.resolve(p));
 					}
 				}
-				if (!write && !continueQueue && (!changed || (!changed.uncertain && !dirtyPaths.size))) return;
+				if (!write && (!changed || (!changed.uncertain && !dirtyPaths.size))) return;
+				const changeVersion = ++workspaceVersion;
 				const isWholeStale = (binding: ExecutionOperationBinding) => {
 					if (!binding.readPaths?.size || !dirtyPaths.size) return false;
 					for (const dirty of dirtyPaths) {
@@ -1386,19 +1384,17 @@ function assembleAgentExecutionHost(
 					}
 					return false;
 				};
-				const candidates = [...remembered.entries()]
-					.reverse()
-					.sort(([, left], [, right]) => (right.binding.wholeAction ? 1 : 0) - (left.binding.wholeAction ? 1 : 0))
-					.filter(([id, { key, binding }]) => {
-						if (excludeIds?.has(id)) return false;
-						const tool = tools.find((t) => t.name === key.tool);
-						return Boolean(
-							tool &&
-								stableValueHash(tool.parameters ?? null) === key.schemaHash &&
-								binding.available !== false &&
-								!binding.fed,
-						);
-					});
+				const candidates: [string, { key: ActionKey; binding: ExecutionOperationBinding }][] = [];
+				for (const entry of remembered.entries()) {
+					const [id, { key, binding }] = entry;
+					if (binding.available === false || binding.fed) {
+						forgetRemembered(id);
+						continue;
+					}
+					if (excludeIds?.has(id)) continue;
+					const tool = tools.find((t) => t.name === key.tool);
+					if (tool && stableValueHash(tool.parameters ?? null) === key.schemaHash) candidates.push(entry);
+				}
 				const checked = await Promise.all(
 					candidates.map(async (entry) => ({
 						entry,
@@ -1410,29 +1406,12 @@ function assembleAgentExecutionHost(
 					})),
 				);
 				if (closed) return;
-				// Cancel any active prepared run only when workspace inputs actually changed since it started.
-				const workspaceMutated = Boolean(dirtyPaths.size || changed?.uncertain || (write && !before));
-				if (workspaceMutated) {
-					for (const { entry: [id], stale } of checked) {
-						if (!stale) continue;
-						const runningId = activePreparedRuns.get(id);
-						if (runningId) {
-							activePreparedRuns.delete(id);
-							supersededPreparedRuns.add(runningId);
-							unadoptedPrepared.delete(id);
-							unreleased.delete(runningId);
-							local.evictRun(runningId);
-						}
-					}
-				}
-				const preparedCommandKeys = new Set<string>();
 				for (const {
 					entry: [id, { key, binding }],
 					stale,
 				} of checked) {
-					if (!stale || closed || activePreparedRuns.has(id)) continue;
-					if (!binding.wholeAction && preparedCommandKeys.has(key.key)) continue;
-					if (unadoptedPrepared.has(id)) {
+					if (!stale || closed || issuedBindingVersion.get(id) === changeVersion) continue;
+					if (binding.available === false || binding.fed) {
 						forgetRemembered(id);
 						continue;
 					}
@@ -1441,9 +1420,9 @@ function assembleAgentExecutionHost(
 					const permission = (await resolveBinding(tool.name, key.input, key.schemaHash, tool)).action;
 					const definition = permission && actionSemantics.definition(permission);
 					if (!permission || permission.hash !== binding.permissionHash || !definition || closed) continue;
+					issuedBindingVersion.set(id, changeVersion);
 					const call: ExecutionCall = { tool: tool.name, input: key.input };
 					if (binding.wholeAction) {
-						preparedCommandKeys.add(key.key);
 						calls.set(call, {
 							tool,
 							turnID,
@@ -1465,39 +1444,14 @@ function assembleAgentExecutionHost(
 						});
 						calls.set(call, { tool, turnID, binding: { action: op }, rejections: [] });
 					}
-					const run = measured(call, () => local.speculate(call, { partialOutputs: true }));
+					const run = measured(call, () => local.speculate(call, { partialOutputs: !binding.wholeAction }));
 					unreleased.add(run.runID);
-					activePreparedRuns.set(id, run.runID);
-					unadoptedPrepared.add(id);
 					void pending
 						.track(
-							run.completion.then(
-								(completion) => {
-									if (activePreparedRuns.get(id) === run.runID) activePreparedRuns.delete(id);
-									void releaseRun(run.runID);
-									const wasSuperseded = supersededPreparedRuns.delete(run.runID);
-									const preempted =
-										wasSuperseded ||
-										completion.status === "cancelled" ||
-										(completion.status === "rejected" &&
-											(completion.reason === "concurrency_limit" ||
-												completion.reason === "actor_executing"));
-									if (preempted) {
-										unadoptedPrepared.delete(id);
-										if (!wasSuperseded) resumePreparedQueue = true;
-									}
-									else if (completion.status === "rejected" && !closed) forgetRemembered(id);
-									if (!preempted && !closed && !activePreparedRuns.size)
-										void prepareOperations(turnID, tools, false, undefined, undefined, true);
-								},
-								() => {
-									if (activePreparedRuns.get(id) === run.runID) activePreparedRuns.delete(id);
-									void releaseRun(run.runID);
-									const wasSuperseded = supersededPreparedRuns.delete(run.runID);
-									if (wasSuperseded) unadoptedPrepared.delete(id);
-									else if (!closed) forgetRemembered(id);
-								},
-							),
+							run.completion.finally(() => {
+								void releaseRun(run.runID);
+								if (binding.available === false) forgetRemembered(id);
+							}),
 						)
 						.catch(() => {});
 				}
@@ -1572,11 +1526,6 @@ function assembleAgentExecutionHost(
 		}
 		await Promise.all(executionWorlds.filter(inClosure).map((w) => w.finishTurn?.(turnID)));
 		if (terminal) {
-			for (const [id, runningId] of activePreparedRuns) {
-				activePreparedRuns.delete(id);
-				supersededPreparedRuns.add(runningId);
-				void releaseRun(runningId);
-			}
 			local?.invalidateWorkspace({ beforeMs: Infinity, abortAll: true });
 			event(turnID, { type: "task", timing: timeline.measure(performance.now()) });
 			timeline = new TaskTimeline(performance.now());
@@ -1750,15 +1699,12 @@ function assembleAgentExecutionHost(
 							? action.resources.map((r) => path.resolve(action.resourceRoot ?? options.cwd, r))
 							: undefined;
 					if (callState?.tools) {
-						const continueQueue = resumePreparedQueue;
-						resumePreparedQueue = false;
 						void prepareOperations(
 							callState.turnID,
 							callState.tools,
 							mutated,
 							callState.observedBindingIds,
 							mutatedPaths,
-							continueQueue,
 						);
 					}
 				}
