@@ -12,6 +12,7 @@ import {
 	unlinkSync,
 	utimesSync,
 	writeSync,
+	type BigIntStats,
 } from "node:fs";
 import {
 	mkdir,
@@ -47,6 +48,7 @@ import {
 	openFilesystemFile,
 	sameFilesystemIdentity,
 	sealArtifactImage,
+	settledFilesystemStat,
 	withFilesystemReadView,
 	type FilesystemObjectHandle,
 	type FilesystemObjectTransfer,
@@ -133,6 +135,19 @@ function hasMetadataSchema(database: DatabaseSync): boolean {
 		throw Object.assign(new Error("incompatible provenance store schema"), { code: "ERR_PROVENANCE_SCHEMA" });
 	return true;
 }
+interface CachedArtifactValue {
+	readonly reference: ArtifactReference;
+	readonly object?: FilesystemObjectLease;
+	readonly image?: Buffer;
+	readonly inMemory?: boolean;
+	owners: number;
+}
+interface VerifiedCachedArtifact {
+	readonly value: CachedArtifactValue;
+	readonly stat: BigIntStats;
+	readonly takenAtMs: number;
+	readonly realPath: string;
+}
 /** Immutable effects; use store.artifacts to participate in a shared store's publication and retention lifecycle. */
 export class ArtifactCAS {
 	readonly root: string;
@@ -145,6 +160,9 @@ export class ArtifactCAS {
 	private readonly readers = new Set<ArtifactReadView>();
 	private readonly capture = new AsyncLocalStorage<ArtifactReadView>();
 	private readonly inflightPuts = new Map<string, Promise<ArtifactReference>>();
+	private readonly verifiedCache = new Map<Sha256Digest, VerifiedCachedArtifact>();
+	private cachedBytes = 0;
+	private cachedDescriptors = 0;
 	constructor(
 		root: string,
 		publish: (
@@ -265,8 +283,75 @@ export class ArtifactCAS {
 			if (!complete) await view.dispose();
 		}
 	}
+	private evictVerified(digest: Sha256Digest): Promise<void> | undefined {
+		const item = this.verifiedCache.get(digest);
+		if (!item) return undefined;
+		this.verifiedCache.delete(digest);
+		this.cachedBytes = Math.max(0, this.cachedBytes - item.value.reference.size);
+		if (item.value.object) this.cachedDescriptors = Math.max(0, this.cachedDescriptors - 1);
+		return --item.value.owners ? undefined : item.value.object?.dispose();
+	}
+	async borrowCached(reference: ArtifactReference, signal?: AbortSignal): Promise<CachedArtifactValue | undefined> {
+		const hit = this.verifiedCache.get(reference.digest);
+		if (!hit) return undefined;
+		if (hit.value.reference.size !== reference.size) {
+			void this.evictVerified(reference.digest)?.catch(() => {});
+			return undefined;
+		}
+		const current = await withFilesystemReadView(undefined, (view) =>
+			view.stat(hit.realPath, true).catch(() => undefined),
+		);
+		signal?.throwIfAborted();
+		if (
+			!current ||
+			!current.isFile() ||
+			current.size !== BigInt(reference.size) ||
+			!sameFilesystemIdentity(current, hit.stat) ||
+			!settledFilesystemStat(current, hit.takenAtMs, hit.realPath)
+		) {
+			void this.evictVerified(reference.digest)?.catch(() => {});
+			return undefined;
+		}
+		// Refresh LRU recency before handing out a shared verified reference.
+		this.verifiedCache.delete(reference.digest);
+		this.verifiedCache.set(reference.digest, hit);
+		hit.value.owners++;
+		return hit.value;
+	}
+	rememberCached(
+		value: CachedArtifactValue,
+		fileStat: BigIntStats,
+		takenAtMs: number,
+		realPath: string,
+		maxBytes: number,
+		maxDescriptors: number,
+	): void {
+		const size = value.reference.size;
+		if (
+			size <= 0 ||
+			size > maxBytes ||
+			(value.object && maxDescriptors <= 0) ||
+			this.verifiedCache.has(value.reference.digest) ||
+			!settledFilesystemStat(fileStat, takenAtMs, realPath)
+		)
+			return;
+		while (
+			this.verifiedCache.size > 0 &&
+			(this.cachedBytes + size > maxBytes || (value.object && this.cachedDescriptors + 1 > maxDescriptors))
+		) {
+			const oldest = this.verifiedCache.keys().next().value;
+			if (!oldest) break;
+			void this.evictVerified(oldest)?.catch(() => {});
+		}
+		if (this.cachedBytes + size > maxBytes || (value.object && this.cachedDescriptors + 1 > maxDescriptors)) return;
+		value.owners++;
+		this.verifiedCache.set(value.reference.digest, { value, stat: fileStat, takenAtMs, realPath });
+		this.cachedBytes += size;
+		if (value.object) this.cachedDescriptors++;
+	}
 	async dispose(): Promise<void> {
-		await Promise.all([...this.readers].map((view) => view.dispose()));
+		const cachedDisposals = [...this.verifiedCache.keys()].map((digest) => this.evictVerified(digest));
+		await Promise.all([...cachedDisposals, ...[...this.readers].map((view) => view.dispose())]);
 	}
 	artifactPath(digest: Sha256Digest): string {
 		const hex = digestHex(digest);
@@ -308,16 +393,7 @@ export class ArtifactReadView implements VerifiedArtifactClosure {
 	private descriptors = 0;
 	private pendingDescriptors = 0;
 	private readonly lifetime = new RuntimeLifecycleLane();
-	private readonly values = new Map<
-		Sha256Digest,
-		{
-			readonly reference: ArtifactReference;
-			readonly object?: FilesystemObjectLease;
-			readonly image?: Buffer;
-			readonly inMemory?: boolean;
-			owners: number;
-		}
-	>();
+	private readonly values = new Map<Sha256Digest, CachedArtifactValue>();
 	private readonly cas: ArtifactCAS;
 	private readonly released?: () => void;
 	private readonly limits: ArtifactReadLimits;
@@ -403,20 +479,21 @@ export class ArtifactReadView implements VerifiedArtifactClosure {
 	private commitValue(
 		reference: ArtifactReference,
 		entry: { object?: FilesystemObjectLease; image?: Buffer; inMemory?: boolean },
-	): boolean {
+	): CachedArtifactValue | undefined {
 		if (this.values.has(reference.digest)) {
 			if (!this.has(reference)) throw new Error("conflicting artifact size");
-			return false;
+			return undefined;
 		}
 		this.checkBudget(reference);
 		if (entry.object) this.descriptors++;
-		this.values.set(reference.digest, {
+		const committed: CachedArtifactValue = {
 			reference: Object.freeze({ ...reference }),
 			...entry,
 			owners: 1,
-		});
+		};
+		this.values.set(reference.digest, committed);
 		this.storedBytes += reference.size;
-		return true;
+		return committed;
 	}
 	private async sealToImage(
 		bytes: Buffer,
@@ -516,43 +593,85 @@ export class ArtifactReadView implements VerifiedArtifactClosure {
 				throw new Error("artifact transfer identity mismatch");
 			if (supplied && "object" in supplied)
 				throw new Error("descriptor transfers are unsupported; use CAS artifacts");
+			if (!supplied) {
+				const cached = await this.cas.borrowCached(reference, signal);
+				if (cached) {
+					if (this.values.has(reference.digest)) {
+						if (--cached.owners === 0) void cached.object?.dispose().catch(() => {});
+						if (!this.has(reference)) throw new Error("conflicting artifact size");
+						return true;
+					}
+					if (!cached.object || this.descriptors + this.pendingDescriptors < this.limits.maxOpenChunks) {
+						try {
+							this.checkBudget(reference);
+						} catch (error) {
+							if (--cached.owners === 0) void cached.object?.dispose().catch(() => {});
+							throw error;
+						}
+						if (cached.object) this.descriptors++;
+						this.values.set(reference.digest, cached);
+						this.storedBytes += reference.size;
+						return true;
+					}
+					if (--cached.owners === 0) void cached.object?.dispose().catch(() => {});
+				}
+			}
 			const pin =
 				process.platform === "linux" && this.descriptors + this.pendingDescriptors < this.limits.maxOpenChunks;
 			if (pin) this.pendingDescriptors++;
 			let handle: FilesystemObjectHandle | undefined;
 			let snapshot: FileHandle | undefined;
+			const maxCacheBytes = Math.min(Math.floor(this.limits.maxStoredBytes / 2), this.limits.maxReadBytes);
+			const maxCacheDescriptors = Math.floor(this.limits.maxOpenChunks / 2);
 			try {
 				if (process.platform === "linux" && !supplied && pin && reference.size <= ARTIFACT_BLOCK_BYTES) {
-					const fastBytes = await withFilesystemReadView(undefined, (view) =>
-						readOptionalFast(this.cas.artifactPath(reference.digest), reference.size, view),
-					);
+					const artifactPath = this.cas.artifactPath(reference.digest);
+					const takenAtMs = Date.now();
+					const fast = await withFilesystemReadView(undefined, async (view) => {
+						const info = await view.stat(artifactPath, true).catch(() => undefined);
+						const bytes = await readOptionalFast(artifactPath, reference.size, view);
+						return bytes ? { bytes, stat: info } : undefined;
+					});
 					signal?.throwIfAborted();
-					if (!fastBytes) return false;
-					if (fastBytes.length !== reference.size)
+					if (!fast) return false;
+					if (fast.bytes.length !== reference.size)
 						throw new Error("artifact integrity check failed: length");
-					if (sha256Digest(fastBytes) !== reference.digest)
+					if (sha256Digest(fast.bytes) !== reference.digest)
 						throw new Error(`artifact integrity check failed for ${reference.digest}`);
-					const sealed = await createSealedArtifactImage(fastBytes);
+					const sealed = await createSealedArtifactImage(fast.bytes);
 					handle = sealed.handle;
 					signal?.throwIfAborted();
 					const object = new FilesystemObjectLease(handle, sealed.stat, true);
-					if (this.commitValue(reference, { object, inMemory: true })) handle = undefined;
+					const committed = this.commitValue(reference, { object, inMemory: true });
+					if (committed) {
+						handle = undefined;
+						if (fast.stat)
+							this.cas.rememberCached(committed, fast.stat, takenAtMs, artifactPath, maxCacheBytes, maxCacheDescriptors);
+					}
 					return true;
 				}
+				const artifactPath = !supplied ? this.cas.artifactPath(reference.digest) : undefined;
+				const takenAtMs = Date.now();
+				let diskStat: BigIntStats | undefined;
 				let image =
 					supplied && "bytes" in supplied
 						? Buffer.from(supplied.bytes)
 						: !supplied && !pin
-							? await readOptional(this.cas.artifactPath(reference.digest), reference.size, signal)
+							? await withFilesystemReadView(undefined, async (view) => {
+									diskStat = await view.stat(artifactPath!, true).catch(() => undefined);
+									return readOptional(artifactPath!, reference.size, signal);
+								})
 							: undefined;
-				if (!image && pin) handle = await openArtifactFile(this.cas.artifactPath(reference.digest));
+				if (!image && pin) handle = await openArtifactFile(artifactPath!);
 				if (!image && !handle) return false;
-				const stat = handle && (await handle.stat({ bigint: true }));
+				const fileStat = handle && (await handle.stat({ bigint: true }));
+				if (fileStat) diskStat = fileStat;
 				if (
 					(image && image.length !== reference.size) ||
-					(stat && (!stat.isFile() || stat.size !== BigInt(reference.size)))
+					(fileStat && (!fileStat.isFile() || fileStat.size !== BigInt(reference.size)))
 				)
 					throw new Error("artifact integrity check failed: length");
+				let inMemory = false;
 				if (image && !pin) {
 					if ((await sha256DigestAsync(image)) !== reference.digest)
 						throw new Error(`artifact integrity check failed for ${reference.digest}`);
@@ -562,6 +681,7 @@ export class ArtifactReadView implements VerifiedArtifactClosure {
 						this.sealToImage(image, signal),
 					]);
 					handle = sealed.handle;
+					inMemory = true;
 					if (digest !== reference.digest)
 						throw new Error(`artifact integrity check failed for ${reference.digest}`);
 					image = undefined;
@@ -581,11 +701,17 @@ export class ArtifactReadView implements VerifiedArtifactClosure {
 					await handle?.close();
 					handle = snapshot;
 					snapshot = undefined;
+					inMemory = true;
 				}
 				const handleStat = handle && (await handle.stat({ bigint: true }));
 				signal?.throwIfAborted();
 				const object = handle && new FilesystemObjectLease(handle, handleStat!, true);
-				if (this.commitValue(reference, { object, image })) handle = undefined;
+				const committed = this.commitValue(reference, { object, image, ...(inMemory ? { inMemory: true } : {}) });
+				if (committed) {
+					handle = undefined;
+					if (!supplied && diskStat && artifactPath)
+						this.cas.rememberCached(committed, diskStat, takenAtMs, artifactPath, maxCacheBytes, maxCacheDescriptors);
+				}
 				return true;
 			} finally {
 				if (pin) this.pendingDescriptors--;
