@@ -73,7 +73,7 @@ index 96309ec..f30b2a3 100644
          if policy.workdir.is_none() {
              return Err(anyhow!("--dry-run requires --workdir"));
 diff --git a/crates/sandlock-core/src/chroot/dispatch.rs b/crates/sandlock-core/src/chroot/dispatch.rs
-index 6e4ab93..0d2957b 100644
+index 6e4ab93..0d45952 100644
 --- a/crates/sandlock-core/src/chroot/dispatch.rs
 +++ b/crates/sandlock-core/src/chroot/dispatch.rs
 @@ -47,19 +47,20 @@
@@ -835,7 +835,7 @@ index 6e4ab93..0d2957b 100644
 +                        };
 +                    }
 +                    let base_flags = (flags_i & !(libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_PATH)) | libc::O_CLOEXEC;
-+                    let use_noatime = !is_write_open && !ctx.is_mounted(&virtual_path) && st.st_uid == unsafe { libc::geteuid() };
++                    let use_noatime = !is_write_open && st.st_uid == unsafe { libc::geteuid() } && ctx.metadata_image.is_capturable_fs(st.st_dev as u64, pin.as_raw_fd());
 +                    let reopen_flags = if use_noatime { base_flags | libc::O_NOATIME } else { base_flags };
 +                    if let Ok(proc_fd) = CString::new(format!("/proc/self/fd/{}", pin.as_raw_fd())) {
 +                        let mut fd = unsafe { libc::open(proc_fd.as_ptr(), reopen_flags, 0) };

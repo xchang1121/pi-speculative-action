@@ -579,6 +579,16 @@ export class WorkspaceStructureCapture {
 	private readonly versions?: FilesystemVersionSource;
 	private readonly captureLane = new RuntimeLifecycleLane();
 	private readonly settledFiles = new Map<string, { readonly changeDigest: string; readonly file: FileContentVersion }>();
+	private readonly ebpfFiles = new Map<
+		string,
+		{
+			readonly dev: bigint;
+			readonly ino: bigint;
+			readonly changeDigest: string;
+			version: bigint;
+			readonly file: FileContentVersion;
+		}
+	>();
 	constructor(
 		root: string,
 		options: WorkspaceStructureCaptureOptions = {},
@@ -591,6 +601,7 @@ export class WorkspaceStructureCapture {
 	clear(): void {
 		this.retained = undefined;
 		this.settledFiles.clear();
+		this.ebpfFiles.clear();
 	}
 	async capture(
 		observeStat?: WorkspaceStructureCaptureOptions["observeStat"],
@@ -728,28 +739,61 @@ export class WorkspaceStructureCapture {
 				}
 			}
 		}
-		complete &&= this.versions?.admit?.(admission) !== false;
+		const admitted = this.versions?.admit?.(admission) !== false;
+		complete &&= admitted;
 		const internalLinks = !options.layered && options.internalLinks ? await options.internalLinks() : undefined;
 		const snapshot = options.layered
 			? { root: absoluteRoot, entries, complete }
 			: workspaceStructureSnapshot(absoluteRoot, entries, complete, internalLinks, options.allowExternalLinks);
 		if (required && !snapshot.complete) throw new Error("workspace snapshot exceeds configured limits");
+		if (options.content && !required && this.versions && this.ebpfFiles.size > 0) {
+			let minCachedVersion: bigint | undefined;
+			const cachedInputs: Array<{ readonly dev: bigint; readonly ino: bigint }> = [];
+			const seenCached = new Set<string>();
+			for (const entry of this.ebpfFiles.values()) {
+				if (minCachedVersion === undefined || entry.version < minCachedVersion) minCachedVersion = entry.version;
+				const key = `${entry.dev}:${entry.ino}`;
+				if (!seenCached.has(key)) {
+					seenCached.add(key);
+					cachedInputs.push({ dev: entry.dev, ino: entry.ino });
+				}
+			}
+			const verified = minCachedVersion !== undefined ? this.versions.changes(minCachedVersion, cachedInputs) : undefined;
+			if (!verified) {
+				this.ebpfFiles.clear();
+			} else {
+				for (const [relative, entry] of this.ebpfFiles) {
+					const key = `${entry.dev}:${entry.ino}`;
+					if (verified.objects.has(key) || verified.unstable?.has(key)) this.ebpfFiles.delete(relative);
+					else entry.version = verified.version;
+				}
+			}
+		}
 		const content = options.content
 			? await captureWorkspaceContent(
 					snapshot,
 					retained,
 					async (relative, entry) => {
 						options.signal?.throwIfAborted();
+						const capturedInfo = capturedEntries.get(relative)!.captured;
 						if (!required) {
 							const cached = this.settledFiles.get(relative);
 							if (cached && cached.changeDigest === entry.changeDigest) return cached.file;
+							const ebpfCached = this.ebpfFiles.get(relative);
+							if (
+								ebpfCached &&
+								ebpfCached.dev === capturedInfo.info.dev &&
+								ebpfCached.ino === capturedInfo.info.ino &&
+								ebpfCached.changeDigest === entry.changeDigest
+							)
+								return ebpfCached.file;
 						}
 						const takenAtMs = Date.now();
 						const target = path.join(absoluteRoot, relative);
 						const file = (
 							await captureWorkspaceFile(
 								target,
-								capturedEntries.get(relative)!.captured,
+								capturedInfo,
 								entry.size,
 								view,
 								options.content!.pool,
@@ -760,6 +804,20 @@ export class WorkspaceStructureCapture {
 						).file;
 						if (!required && this.settledFiles.size < maxFiles && settledFilesystemStat(file.stat, takenAtMs, target))
 							this.settledFiles.set(relative, { changeDigest: entry.changeDigest, file });
+						else if (
+							!required &&
+							admitted &&
+							version !== undefined &&
+							this.ebpfFiles.size < maxFiles &&
+							statChangeDigest(file.stat) === entry.changeDigest
+						)
+							this.ebpfFiles.set(relative, {
+								dev: file.stat.dev,
+								ino: file.stat.ino,
+								changeDigest: entry.changeDigest,
+								version,
+								file,
+							});
 						return file;
 					},
 					{ ...options.content, signal: options.signal },
