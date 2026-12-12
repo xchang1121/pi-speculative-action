@@ -1416,9 +1416,37 @@ export class ProvenanceCertificateStore {
 			(index) => weakKeys.some((k) => index.keys.has(`${executablePath}\0${k}`)),
 		);
 	}
-	/** Synchronous fast check when the read-only index matches the live database revision. */
-	knownExecutablesFast(signal?: AbortSignal): ReadonlySet<string> | undefined {
-		return signal?.aborted ? undefined : this.peekCertificateIndexSync()?.executables;
+	private static readonly EMPTY_FILTER_SET: ReadonlySet<string> = Object.freeze(new Set<string>());
+	/** Synchronous fast filter snapshot when the read-only index matches the live database revision. */
+	knownFilterFast(signal?: AbortSignal): { readonly executables: ReadonlySet<string>; readonly commands?: ReadonlySet<string> } | undefined {
+		if (signal?.aborted || process.platform !== "linux" || this.publication.getStore()?.active || this.lifecycle.sealed)
+			return undefined;
+		const cached = this.peekCertificateIndexSync();
+		if (cached) {
+			return {
+				executables: cached.executables,
+				...(cached.commandsComplete ? { commands: cached.commands } : {}),
+			};
+		}
+		if (!this.readonlyDb) {
+			try {
+				statSync(path.join(this.root, "metadata.sqlite"), { bigint: true });
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+					return {
+						executables: ProvenanceCertificateStore.EMPTY_FILTER_SET,
+						commands: ProvenanceCertificateStore.EMPTY_FILTER_SET,
+					};
+				}
+			}
+		}
+		return undefined;
+	}
+	/** Refresh the shared read-only certificate index after a revision bump. */
+	async refreshCertificateIndex(signal?: AbortSignal): Promise<boolean> {
+		if (signal?.aborted) return false;
+		const loaded = await this.publication.exit(() => this.loadSharedCertificateIndex(signal));
+		return loaded?.kind === "index" && this.peekCertificateIndexSync() !== undefined;
 	}
 	mayHaveCertificatesFast(executablePath?: string, signal?: AbortSignal): boolean | Promise<boolean> {
 		if (signal?.aborted) return false;

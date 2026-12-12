@@ -550,8 +550,30 @@ interface WireRequest {
 	readonly tracer: number;
 	readonly probe?: 1;
 }
-const HELD_FILTER_BYTES = 16384;
-const HELD_FILTER_HEADER = 16;
+const HELD_FILTER_BYTES = 65536;
+const HELD_FILTER_HEADER = 24;
+const FNV1A_64_OFFSET = 0xcbf29ce484222325n;
+const FNV1A_64_PRIME = 0x100000001b3n;
+const U64_MASK = 0xffffffffffffffffn;
+const SHA256_PREFIX = "sha256:";
+
+function fnv1a64(bytes: Uint8Array): bigint {
+	let hash = FNV1A_64_OFFSET;
+	for (let i = 0; i < bytes.length; i++) {
+		hash = ((hash ^ BigInt(bytes[i]!)) * FNV1A_64_PRIME) & U64_MASK;
+	}
+	return hash;
+}
+function commandKeyTag(commandKey: string): bigint | undefined {
+	const sep = commandKey.indexOf("\0");
+	if (sep <= 0) return undefined;
+	const digest = commandKey.slice(sep + 1);
+	if (!digest.startsWith(SHA256_PREFIX) || digest.length !== SHA256_PREFIX.length + 64) return undefined;
+	const prefixHex = digest.slice(SHA256_PREFIX.length, SHA256_PREFIX.length + 16);
+	if (!/^[0-9a-f]{16}$/i.test(prefixHex)) return undefined;
+	const exe = commandKey.slice(0, sep);
+	return (fnv1a64(Buffer.from(exe, "utf8")) ^ BigInt(`0x${prefixHex}`)) & U64_MASK;
+}
 
 /** A two-phase held-exec transport: arm the exit stub before committing reusable effects. */
 export class LinuxHeldExecBoundary {
@@ -587,13 +609,16 @@ export class LinuxHeldExecBoundary {
 			void this.serve(socket);
 		});
 	}
-	/** Publish the exact candidate-executable set to the native observer via seqlock-guarded shared memory. */
-	updateFilter(interceptAll: boolean, executables?: Iterable<string>): void {
+	/** Publish exact candidate executables and sorted 64-bit command tags via seqlock-guarded shared memory. */
+	updateFilter(interceptAll: boolean, executables?: Iterable<string>, commands?: Iterable<string>): void {
 		const fd = this.filterFd;
 		if (fd === undefined) return;
 		let effectiveAll = interceptAll;
 		let count = 0;
 		let usedBytes = 0;
+		let commandsComplete = 0;
+		let cmdCount = 0;
+		let payloadEnd = HELD_FILTER_HEADER;
 		if (!effectiveAll && executables) {
 			const seen = new Set<string>();
 			let offset = HELD_FILTER_HEADER;
@@ -612,7 +637,33 @@ export class LinuxHeldExecBoundary {
 				offset += len + 1;
 				count++;
 			}
-			if (!effectiveAll) usedBytes = offset - HELD_FILTER_HEADER;
+			if (!effectiveAll) {
+				usedBytes = offset - HELD_FILTER_HEADER;
+				payloadEnd = offset;
+				if (commands !== undefined) {
+					const tagSet = new Set<bigint>();
+					let valid = true;
+					for (const key of commands) {
+						const tag = commandKeyTag(key);
+						if (tag === undefined) {
+							valid = false;
+							break;
+						}
+						tagSet.add(tag);
+					}
+					const tagsOffset = (HELD_FILTER_HEADER + usedBytes + 7) & ~7;
+					if (valid && tagsOffset + tagSet.size * 8 <= HELD_FILTER_BYTES) {
+						const tags = [...tagSet].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+						for (let pad = offset; pad < tagsOffset; pad++) this.filterBuf[pad] = 0;
+						for (let i = 0; i < tags.length; i++) {
+							this.filterBuf.writeBigUInt64LE(tags[i]!, tagsOffset + i * 8);
+						}
+						commandsComplete = 1;
+						cmdCount = tags.length;
+						payloadEnd = tagsOffset + tags.length * 8;
+					}
+				}
+			}
 		}
 		const odd = (this.filterSeq + 1) >>> 0;
 		this.filterBuf.writeUInt32LE(odd, 0);
@@ -620,7 +671,9 @@ export class LinuxHeldExecBoundary {
 		this.filterBuf.writeUInt32LE(effectiveAll ? 1 : 0, 4);
 		this.filterBuf.writeUInt32LE(count, 8);
 		this.filterBuf.writeUInt32LE(usedBytes, 12);
-		writeSync(fd, this.filterBuf, 4, HELD_FILTER_HEADER - 4 + usedBytes, 4);
+		this.filterBuf.writeUInt32LE(commandsComplete, 16);
+		this.filterBuf.writeUInt32LE(cmdCount, 20);
+		writeSync(fd, this.filterBuf, 4, payloadEnd - 4, 4);
 		const even = (odd + 1) >>> 0;
 		this.filterSeq = even;
 		this.filterBuf.writeUInt32LE(even, 0);

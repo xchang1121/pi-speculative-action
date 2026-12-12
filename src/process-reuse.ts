@@ -1276,12 +1276,20 @@ export class ProcessHandoffRegistry<Invocation = never> {
 		for (const record of this.executions.values()) if (record.state.status !== "retained") return true;
 		return false;
 	}
-	/** Exact executable set currently holding completed in-memory certificates. */
-	completedExecutables(): ReadonlySet<string> {
-		const out = new Set<string>();
-		for (const record of this.executions.values())
-			if (record.state.status === "completed") out.add(record.executablePath);
-		return out;
+	/** Exact executable and command sets currently holding completed in-memory certificates. */
+	completedFilter(): { readonly executables: ReadonlySet<string>; readonly commands?: ReadonlySet<string> } {
+		const executables = new Set<string>();
+		const commands = new Set<string>();
+		let commandsComplete = true;
+		for (const record of this.executions.values()) {
+			if (record.state.status !== "completed") continue;
+			executables.add(record.executablePath);
+			if (commandsComplete) {
+				if (record.commandKey) commands.add(record.commandKey);
+				else commandsComplete = false;
+			}
+		}
+		return { executables, ...(commandsComplete ? { commands } : {}) };
 	}
 	/** Retrieval hint for live records; completedOnly restricts to records eligible for non-joining adoption. */
 	mayHaveExecutable(executablePath: string, completedOnly = false): boolean {

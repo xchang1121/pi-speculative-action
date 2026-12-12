@@ -769,13 +769,34 @@ export class LinuxProcessReuseBackend {
 			eligible && (kind === "byteStream" ? byteStreamPrototype : silentStderrPrototype)(input.prototype);
 		return projected ? sealProcessCertificate({ ...input, prototype: projected }) : undefined;
 	}
+	private refreshingFilter?: Promise<void>;
 	private syncHeldExecFilter(boundary = this.heldExecBoundary): void {
 		if (!boundary) return;
-		const storeExes = this.store.knownExecutablesFast();
-		const interceptAll = this.interceptAllRefs > 0 || storeExes === undefined;
+		const storeFilter = this.store.knownFilterFast();
+		if (storeFilter === undefined && !this.disposal && !this.refreshingFilter) {
+			const refresh = this.store
+				.refreshCertificateIndex()
+				.catch(() => false)
+				.then((ok) => {
+					if (this.refreshingFilter === refresh) this.refreshingFilter = undefined;
+					if (ok && !this.disposal) this.syncHeldExecFilter();
+				});
+			this.refreshingFilter = refresh;
+		}
+		const interceptAll = this.interceptAllRefs > 0 || storeFilter === undefined;
+		if (interceptAll) {
+			boundary.updateFilter(true);
+			return;
+		}
+		const handoffFilter = this.handoffs.completedFilter();
+		const commands =
+			storeFilter.commands && handoffFilter.commands
+				? [...storeFilter.commands, ...handoffFilter.commands]
+				: undefined;
 		boundary.updateFilter(
-			interceptAll,
-			interceptAll ? undefined : [...storeExes, ...this.handoffs.completedExecutables()],
+			false,
+			[...storeFilter.executables, ...handoffFilter.executables],
+			commands,
 		);
 	}
 	private async publishCompletedCertificate(
@@ -1034,7 +1055,7 @@ export class LinuxProcessReuseBackend {
 		const options = this.nativeObservation(path.resolve(sourceRoot), owner, signal);
 		if (!boundary) return execute();
 		const needAll = Boolean(observation?.learn && !observation.closed && sameScope(observation.scope, owner));
-		if (this.store.knownExecutablesFast(signal) === undefined)
+		if (this.store.knownFilterFast(signal) === undefined)
 			await this.store.mayHaveCertificates(undefined, signal).catch(() => false);
 		if (needAll) this.interceptAllRefs++;
 		this.syncHeldExecFilter(boundary);
@@ -1224,7 +1245,7 @@ export class LinuxProcessReuseBackend {
 			}> = [];
 			if (mayIntercept) {
 				const boundary = await this.heldBoundary();
-				if (this.store.knownExecutablesFast(request.signal) === undefined)
+				if (this.store.knownFilterFast(request.signal) === undefined)
 					await this.store.mayHaveCertificates(undefined, request.signal).catch(() => false);
 				const nativeScope = nativeObs?.scope ?? request.scope;
 				const native = this.nativeObservation(
@@ -1634,6 +1655,7 @@ export class LinuxProcessReuseBackend {
 				}
 				if (preparedCertificates.length || (hasWorkspaceInputs && files)) {
 					await yieldToForeground();
+					let publishedAny = false;
 					await this.store.withPublication(async () => {
 						if (hasWorkspaceInputs && files) await this.publishFileInputs(files, undefined, view);
 						for (const item of preparedCertificates) {
@@ -1661,9 +1683,13 @@ export class LinuxProcessReuseBackend {
 								},
 								!item.whole,
 							);
-							if (published) this.add(undefined, item.whole ? "wholeCommandPublished" : "published");
+							if (published) {
+								publishedAny = true;
+								this.add(undefined, item.whole ? "wholeCommandPublished" : "published");
+							}
 						}
 					});
+					if (publishedAny) this.syncHeldExecFilter();
 				}
 			};
 			if (recordedChildren.length || canAdopt || Boolean(files)) {
@@ -2224,17 +2250,17 @@ export class LinuxProcessReuseBackend {
 										const publishSignal = this.actorPublicationController.signal;
 										void this.actorPublications.track(
 											waitForForegroundDrain(publishSignal)
-												.then(() =>
-													this.store.withPublication(async () => {
-														let publishedAny = false;
+												.then(async () => {
+													let publishedAny = false;
+													await this.store.withPublication(async () => {
 														for (const cert of certs) {
 															if (publishSignal.aborted) break;
 															if (await this.planner.publishCompleted(cert, accepted).catch(() => false))
 																publishedAny = true;
 														}
-														if (publishedAny) this.syncHeldExecFilter();
-													}),
-												)
+													});
+													if (publishedAny) this.syncHeldExecFilter();
+												})
 												.catch(() => undefined),
 										);
 									}

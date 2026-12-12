@@ -1498,16 +1498,175 @@ static int attach_owned(pid_t root, long flags) {
   return result;
 }
 
-#define PI_HELD_FILTER_BYTES 16384u
-#define PI_HELD_FILTER_HEADER 16u
+#define PI_HELD_FILTER_BYTES 65536u
+#define PI_HELD_FILTER_HEADER 24u
+#define PI_HELD_CMDLINE_MAX 32768u
 
 struct held_filter {
   uint32_t seq;
   uint32_t intercept_all;
   uint32_t count;
   uint32_t used_bytes;
-  char paths[PI_HELD_FILTER_BYTES - PI_HELD_FILTER_HEADER];
+  uint32_t commands_complete;
+  uint32_t cmd_count;
+  uint8_t data[PI_HELD_FILTER_BYTES - PI_HELD_FILTER_HEADER];
 };
+
+struct pi_sha256 {
+  uint32_t h[8];
+  uint64_t total;
+  uint8_t block[64];
+  size_t fill;
+};
+
+static inline uint32_t pi_rotr32(uint32_t x, unsigned n) {
+  return (x >> n) | (x << (32u - n));
+}
+
+static void pi_sha256_compress(struct pi_sha256 *ctx, const uint8_t b[64]) {
+  static const uint32_t k[64] = {
+      0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+      0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+      0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+      0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+      0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+      0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+      0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+      0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u};
+  uint32_t w[64];
+  for (unsigned i = 0; i < 16; i++)
+    w[i] = ((uint32_t)b[i * 4] << 24) | ((uint32_t)b[i * 4 + 1] << 16) |
+           ((uint32_t)b[i * 4 + 2] << 8) | (uint32_t)b[i * 4 + 3];
+  for (unsigned i = 16; i < 64; i++) {
+    uint32_t s0 = pi_rotr32(w[i - 15], 7) ^ pi_rotr32(w[i - 15], 18) ^ (w[i - 15] >> 3);
+    uint32_t s1 = pi_rotr32(w[i - 2], 17) ^ pi_rotr32(w[i - 2], 19) ^ (w[i - 2] >> 10);
+    w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+  }
+  uint32_t a = ctx->h[0], c0 = ctx->h[1], c1 = ctx->h[2], d = ctx->h[3];
+  uint32_t e = ctx->h[4], f = ctx->h[5], g = ctx->h[6], h = ctx->h[7];
+  for (unsigned i = 0; i < 64; i++) {
+    uint32_t S1 = pi_rotr32(e, 6) ^ pi_rotr32(e, 11) ^ pi_rotr32(e, 25);
+    uint32_t ch = (e & f) ^ (~e & g);
+    uint32_t t1 = h + S1 + ch + k[i] + w[i];
+    uint32_t S0 = pi_rotr32(a, 2) ^ pi_rotr32(a, 13) ^ pi_rotr32(a, 22);
+    uint32_t maj = (a & c0) ^ (a & c1) ^ (c0 & c1);
+    uint32_t t2 = S0 + maj;
+    h = g; g = f; f = e; e = d + t1;
+    d = c1; c1 = c0; c0 = a; a = t1 + t2;
+  }
+  ctx->h[0] += a; ctx->h[1] += c0; ctx->h[2] += c1; ctx->h[3] += d;
+  ctx->h[4] += e; ctx->h[5] += f; ctx->h[6] += g; ctx->h[7] += h;
+}
+
+static void pi_sha256_init(struct pi_sha256 *ctx) {
+  ctx->h[0] = 0x6a09e667u; ctx->h[1] = 0xbb67ae85u; ctx->h[2] = 0x3c6ef372u; ctx->h[3] = 0xa54ff53au;
+  ctx->h[4] = 0x510e527fu; ctx->h[5] = 0x9b05688cu; ctx->h[6] = 0x1f83d9abu; ctx->h[7] = 0x5be0cd19u;
+  ctx->total = 0;
+  ctx->fill = 0;
+}
+
+static void pi_sha256_update(struct pi_sha256 *ctx, const uint8_t *data, size_t len) {
+  ctx->total += (uint64_t)len;
+  while (len > 0) {
+    size_t take = 64u - ctx->fill;
+    if (take > len) take = len;
+    memcpy(ctx->block + ctx->fill, data, take);
+    ctx->fill += take;
+    data += take;
+    len -= take;
+    if (ctx->fill == 64u) {
+      pi_sha256_compress(ctx, ctx->block);
+      ctx->fill = 0;
+    }
+  }
+}
+
+static uint64_t pi_sha256_final_prefix64(struct pi_sha256 *ctx) {
+  uint64_t bits = ctx->total * 8u;
+  uint8_t pad = 0x80u;
+  pi_sha256_update(ctx, &pad, 1);
+  uint8_t zero = 0;
+  while (ctx->fill != 56u)
+    pi_sha256_update(ctx, &zero, 1);
+  uint8_t be_bits[8];
+  for (int i = 7; i >= 0; i--) {
+    be_bits[i] = (uint8_t)(bits & 0xffu);
+    bits >>= 8;
+  }
+  pi_sha256_update(ctx, be_bits, 8);
+  return ((uint64_t)ctx->h[0] << 32) | (uint64_t)ctx->h[1];
+}
+
+static uint64_t pi_fnv1a64(const uint8_t *data, size_t len) {
+  uint64_t h = 0xcbf29ce484222325ULL;
+  for (size_t i = 0; i < len; i++) {
+    h ^= (uint64_t)data[i];
+    h *= 0x100000001b3ULL;
+  }
+  return h;
+}
+
+/* Compute exact 64-bit command tag matching JS processCommandKey for printable ASCII argv; return 0 to fall through. */
+static int compute_cmdline_tag(pid_t pid, const char *exe_buf, size_t exe_len, uint64_t *out_tag) {
+  static uint8_t cmdline[PI_HELD_CMDLINE_MAX + 1u];
+  char path[64];
+  snprintf(path, sizeof(path), "/proc/%ld/cmdline", (long)pid);
+  int fd = open(path, O_RDONLY | O_CLOEXEC);
+  if (fd < 0)
+    return 0;
+  size_t total = 0;
+  for (;;) {
+    ssize_t r = read(fd, cmdline + total, sizeof(cmdline) - total);
+    if (r < 0) {
+      if (errno == EINTR) continue;
+      close(fd);
+      return 0;
+    }
+    if (r == 0) break;
+    total += (size_t)r;
+    if (total > PI_HELD_CMDLINE_MAX) {
+      close(fd);
+      return 0;
+    }
+  }
+  close(fd);
+  if (total == 0)
+    return 0;
+  if (cmdline[total - 1] == '\0')
+    total--;
+  struct pi_sha256 sha;
+  pi_sha256_init(&sha);
+  static const uint8_t open_arr[2] = {'[', '"'};
+  static const uint8_t sep_arr[3] = {'"', ',', '"'};
+  static const uint8_t close_arr[2] = {'"', ']'};
+  static const uint8_t esc_q[2] = {'\\', '"'};
+  static const uint8_t esc_b[2] = {'\\', '\\'};
+  pi_sha256_update(&sha, open_arr, sizeof(open_arr));
+  size_t run_start = 0;
+  for (size_t i = 0; i < total; i++) {
+    uint8_t c = cmdline[i];
+    if (c >= 0x20u && c <= 0x7eu && c != '"' && c != '\\')
+      continue;
+    if (i > run_start)
+      pi_sha256_update(&sha, cmdline + run_start, i - run_start);
+    if (c == 0) {
+      pi_sha256_update(&sha, sep_arr, sizeof(sep_arr));
+    } else if (c == '"') {
+      pi_sha256_update(&sha, esc_q, sizeof(esc_q));
+    } else if (c == '\\') {
+      pi_sha256_update(&sha, esc_b, sizeof(esc_b));
+    } else {
+      return 0;
+    }
+    run_start = i + 1;
+  }
+  if (total > run_start)
+    pi_sha256_update(&sha, cmdline + run_start, total - run_start);
+  pi_sha256_update(&sha, close_arr, sizeof(close_arr));
+  uint64_t argv_prefix = pi_sha256_final_prefix64(&sha);
+  *out_tag = pi_fnv1a64((const uint8_t *)exe_buf, exe_len) ^ argv_prefix;
+  return 1;
+}
 
 static const struct held_filter *open_held_filter(const char *path) {
   if (!path || !*path)
@@ -1527,6 +1686,7 @@ static const struct held_filter *open_held_filter(const char *path) {
 }
 
 static int filter_allows_skip(const struct held_filter *filter, pid_t pid) {
+  static uint8_t local[PI_HELD_FILTER_BYTES - PI_HELD_FILTER_HEADER];
   if (!filter)
     return 0;
   uint32_t seq1 = __atomic_load_n(&filter->seq, __ATOMIC_ACQUIRE);
@@ -1536,14 +1696,22 @@ static int filter_allows_skip(const struct held_filter *filter, pid_t pid) {
     return 0;
   uint32_t count = __atomic_load_n(&filter->count, __ATOMIC_RELAXED);
   uint32_t used = __atomic_load_n(&filter->used_bytes, __ATOMIC_RELAXED);
-  if (used > sizeof(filter->paths))
+  uint32_t cmds_complete = __atomic_load_n(&filter->commands_complete, __ATOMIC_RELAXED);
+  uint32_t cmd_count = __atomic_load_n(&filter->cmd_count, __ATOMIC_RELAXED);
+  if (used > sizeof(filter->data))
     return 0;
   if (count == 0) {
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
     return __atomic_load_n(&filter->seq, __ATOMIC_RELAXED) == seq1;
   }
-  char local[PI_HELD_FILTER_BYTES - PI_HELD_FILTER_HEADER];
-  memcpy(local, filter->paths, used);
+  size_t tags_off = ((size_t)used + 7u) & ~(size_t)7u;
+  size_t copy_len = used;
+  if (cmds_complete) {
+    if ((size_t)cmd_count > (sizeof(filter->data) - tags_off) / sizeof(uint64_t))
+      return 0;
+    copy_len = tags_off + (size_t)cmd_count * sizeof(uint64_t);
+  }
+  memcpy(local, filter->data, copy_len);
   __atomic_thread_fence(__ATOMIC_ACQUIRE);
   if (__atomic_load_n(&filter->seq, __ATOMIC_RELAXED) != seq1)
     return 0;
@@ -1558,16 +1726,40 @@ static int filter_allows_skip(const struct held_filter *filter, pid_t pid) {
     return 0;
   size_t pos = 0;
   uint32_t seen = 0;
+  int exe_found = 0;
   while (pos < used && seen < count) {
-    size_t len = strnlen(local + pos, used - pos);
+    size_t len = strnlen((const char *)local + pos, used - pos);
     if (pos + len >= used)
       return 0;
-    if (len == (size_t)n && memcmp(local + pos, exe_buf, len) == 0)
-      return 0;
+    if (len == (size_t)n && memcmp(local + pos, exe_buf, len) == 0) {
+      exe_found = 1;
+      break;
+    }
     pos += len + 1;
     seen++;
   }
-  return seen == count;
+  if (!exe_found)
+    return seen == count;
+  if (!cmds_complete)
+    return 0;
+  if (cmd_count == 0)
+    return 1;
+  uint64_t tag = 0;
+  if (!compute_cmdline_tag(pid, exe_buf, (size_t)n, &tag))
+    return 0;
+  const uint64_t *tags = (const uint64_t *)(local + tags_off);
+  size_t lo = 0, hi = cmd_count;
+  while (lo < hi) {
+    size_t mid = lo + ((hi - lo) >> 1);
+    uint64_t cur = tags[mid];
+    if (cur == tag)
+      return 0;
+    if (cur < tag)
+      lo = mid + 1;
+    else
+      hi = mid;
+  }
+  return 1;
 }
 
 static int trace(const char *socket_path, const char *token, const char *execution_id, int skip,
