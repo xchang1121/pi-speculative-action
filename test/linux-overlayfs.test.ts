@@ -161,6 +161,28 @@ it("keeps live overlay metadata projection exact across staged overlays, shield 
 			},
 		});
 	}
+	// Verify prewarm() evicts and re-stages pooled overlays whose root atime drifted (without write events) so claims stay prefinalized.
+	await svc.prepare(wsDir, { driver: "overlayfs", liveLower: true });
+	const internal = svc as unknown as { stagedOverlays: Map<string, { finalizedRootAtimeNs?: bigint }[]> };
+	const resolvedWs = path.resolve(wsDir);
+	await expect
+		.poll(() => {
+			const entries = internal.stagedOverlays.get(resolvedWs);
+			return Boolean(entries?.length && entries.every((entry) => entry.finalizedRootAtimeNs !== undefined));
+		}, { timeout: 10_000 })
+		.toBe(true);
+	const expectedRootAtime = lstatSync(wsDir, { bigint: true }).atimeNs;
+	for (const entry of internal.stagedOverlays.get(resolvedWs)!) entry.finalizedRootAtimeNs = 0n;
+	svc.prewarm(wsDir);
+	await expect
+		.poll(
+			() => {
+				const entries = internal.stagedOverlays.get(resolvedWs);
+				return Boolean(entries?.length && entries.every((entry) => entry.finalizedRootAtimeNs === expectedRootAtime));
+			},
+			{ timeout: 10_000 },
+		)
+		.toBe(true);
 	// Verify dual-inode metadata projection across a large shielded directory where fuse-overlayfs may expose source.ino after readdir.
 	const bigDir = path.join(wsDir, "many");
 	await mkdir(bigDir, { recursive: true });

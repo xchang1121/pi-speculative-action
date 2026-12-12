@@ -1729,6 +1729,7 @@ export class WorkspaceSandboxService {
 	private readonly activeStaging = new Map<string, Set<Promise<void>>>();
 	private readonly stagingControllers = new Map<string, AbortController>();
 	private readonly stagingTasks = new Set<Promise<void>>();
+	private readonly stagingFreshnessChecks = new Set<string>();
 	private readonly liveOverlayOptions = new Map<string, LinuxOverlayfsOptions>();
 	private baseline?: {
 		readonly pool: ContentChunkPool;
@@ -1885,6 +1886,7 @@ export class WorkspaceSandboxService {
 			const staged: StagedLiveOverlay[] = [];
 			for (const list of this.stagedOverlays.values()) staged.push(...list);
 			this.stagedOverlays.clear();
+			this.stagingFreshnessChecks.clear();
 			this.liveOverlayOptions.clear();
 			await Promise.allSettled([
 				...staged.map((item) => item.close()),
@@ -2866,6 +2868,53 @@ export class WorkspaceSandboxService {
 		if (!base || signal?.aborted) return undefined;
 		return this.finalizeLiveOverlay(sourceRoot, base, input, native, signal);
 	}
+	private isStagedRootFinalizedFresh(
+		staged: StagedLiveOverlay,
+		nowSec: bigint,
+		rootAtimeNs: bigint | undefined,
+		native = true,
+	): boolean {
+		return Boolean(
+			staged.finalized &&
+				staged.finalizedNative === native &&
+				staged.finalizedAtSec !== undefined &&
+				nowSec - staged.finalizedAtSec < RELATIME_SAFETY_MARGIN_SECONDS &&
+				rootAtimeNs !== undefined &&
+				rootAtimeNs === staged.finalizedRootAtimeNs,
+		);
+	}
+	private async isStagedFinalizedFresh(
+		sourceRoot: string,
+		staged: StagedLiveOverlay,
+		native: boolean,
+		signal?: AbortSignal,
+	): Promise<boolean> {
+		const nowSec = BigInt(Math.floor(Date.now() / 1000));
+		let rootAtimeNs: bigint | undefined;
+		try {
+			rootAtimeNs = lstatSync(sourceRoot, { bigint: true }).atimeNs;
+		} catch {
+			return false;
+		}
+		if (!this.isStagedRootFinalizedFresh(staged, nowSec, rootAtimeNs, native)) return false;
+		if (staged.finalizedArmedSrc?.size) {
+			const slice = createEventLoopSlice(signal);
+			for (const [rel, expectedAtime] of staged.finalizedArmedSrc) {
+				const yieldPromise = slice();
+				if (yieldPromise) await yieldPromise;
+				if (lstatSync(path.join(sourceRoot, rel), { bigint: true }).atimeNs !== expectedAtime) return false;
+			}
+		}
+		if (staged.finalizedArmedShield?.size) {
+			const slice = createEventLoopSlice(signal);
+			for (const [, [shieldPath, expectedAtime]] of staged.finalizedArmedShield) {
+				const yieldPromise = slice();
+				if (yieldPromise) await yieldPromise;
+				if (lstatSync(shieldPath, { bigint: true }).atimeNs !== expectedAtime) return false;
+			}
+		}
+		return true;
+	}
 	private scheduleStageLiveOverlay(sourceRoot: string, watchKey: string): void {
 		if (process.platform !== "linux" || this.lifetime.sealed) return;
 		const cachedBaseline = this.sourceBaselines.get(watchKey);
@@ -2892,7 +2941,67 @@ export class WorkspaceSandboxService {
 				);
 			return true;
 		};
-		if (refreshIfStale(this.watchers.get(watchKey))) return;
+		const watched = this.watchers.get(watchKey);
+		if (refreshIfStale(watched)) return;
+		const existingPool = this.stagedOverlays.get(watchKey);
+		if (existingPool?.length) {
+			const nowSec = BigInt(Math.floor(Date.now() / 1000));
+			let curRootAtimeNs: bigint | undefined;
+			try {
+				curRootAtimeNs = lstatSync(sourceRoot, { bigint: true }).atimeNs;
+			} catch {
+				curRootAtimeNs = undefined;
+			}
+			const kept: StagedLiveOverlay[] = [];
+			for (const staged of existingPool) {
+				const delta = staged.cursor.watching ? staged.versions.changesSince(staged.cursor) : undefined;
+				const clean =
+					staged.baseline === cachedBaseline &&
+					staged.versions === watched &&
+					delta !== undefined &&
+					!delta.uncertain &&
+					delta.paths.length === 0 &&
+					this.isStagedRootFinalizedFresh(staged, nowSec, curRootAtimeNs);
+				if (clean) kept.push(staged);
+				else this.trackBackground(staged.close());
+			}
+			if (kept.length !== existingPool.length) {
+				if (kept.length) this.stagedOverlays.set(watchKey, kept);
+				else this.stagedOverlays.delete(watchKey);
+			}
+			if (
+				kept.some((staged) => Boolean(staged.finalizedArmedSrc?.size || staged.finalizedArmedShield?.size)) &&
+				!this.stagingFreshnessChecks.has(watchKey)
+			) {
+				this.stagingFreshnessChecks.add(watchKey);
+				const snapshot = [...kept];
+				const checkSignal = this.stagingControllers.get(watchKey)?.signal;
+				this.trackBackground(
+					(async () => {
+						let evicted = false;
+						for (const staged of snapshot) {
+							if (this.lifetime.sealed || checkSignal?.aborted) break;
+							const poolNow = this.stagedOverlays.get(watchKey);
+							if (!poolNow?.includes(staged)) continue;
+							const fresh = await this.isStagedFinalizedFresh(sourceRoot, staged, true, checkSignal).catch(() => false);
+							if (fresh) continue;
+							const livePool = this.stagedOverlays.get(watchKey);
+							const idx = livePool?.indexOf(staged) ?? -1;
+							if (idx >= 0 && livePool) {
+								livePool.splice(idx, 1);
+								if (!livePool.length) this.stagedOverlays.delete(watchKey);
+								this.trackBackground(staged.close());
+								evicted = true;
+							}
+						}
+						if (evicted && !this.lifetime.sealed)
+							setImmediate(() => this.scheduleStageLiveOverlay(sourceRoot, watchKey));
+					})().finally(() => {
+						this.stagingFreshnessChecks.delete(watchKey);
+					}),
+				);
+			}
+		}
 		const ready = this.stagedOverlays.get(watchKey)?.length ?? 0;
 		let active = this.stagingInFlight.get(watchKey) ?? 0;
 		if (
@@ -3107,41 +3216,7 @@ export class WorkspaceSandboxService {
 			}
 			if (usable) {
 				try {
-					let finalizedFresh = Boolean(staged.finalized && staged.finalizedNative === native);
-					if (finalizedFresh) {
-						const nowSec = BigInt(Math.floor(Date.now() / 1000));
-						if (
-							staged.finalizedAtSec === undefined ||
-							nowSec - staged.finalizedAtSec >= RELATIME_SAFETY_MARGIN_SECONDS
-						)
-							finalizedFresh = false;
-						if (finalizedFresh) {
-							const curRoot = lstatSync(sourceRoot, { bigint: true });
-							if (curRoot.atimeNs !== staged.finalizedRootAtimeNs) finalizedFresh = false;
-						}
-						if (finalizedFresh && staged.finalizedArmedSrc?.size) {
-							const slice = createEventLoopSlice(signal);
-							for (const [rel, expectedAtime] of staged.finalizedArmedSrc) {
-								const yieldPromise = slice();
-								if (yieldPromise) await yieldPromise;
-								if (lstatSync(path.join(sourceRoot, rel), { bigint: true }).atimeNs !== expectedAtime) {
-									finalizedFresh = false;
-									break;
-								}
-							}
-						}
-						if (finalizedFresh && staged.finalizedArmedShield?.size) {
-							const slice = createEventLoopSlice(signal);
-							for (const [, [shieldPath, expectedAtime]] of staged.finalizedArmedShield) {
-								const yieldPromise = slice();
-								if (yieldPromise) await yieldPromise;
-								if (lstatSync(shieldPath, { bigint: true }).atimeNs !== expectedAtime) {
-									finalizedFresh = false;
-									break;
-								}
-							}
-						}
-					}
+					const finalizedFresh = await this.isStagedFinalizedFresh(sourceRoot, staged, native, signal);
 					const finalized = finalizedFresh
 						? staged.finalized
 						: await this.finalizeLiveOverlay(

@@ -545,6 +545,7 @@ async function installController(
 			// A failed provider cannot detach preparation from refresh or shutdown ownership.
 			const [, diagnostics] = await Promise.all(preparations).finally(() => Promise.allSettled(preparations));
 			executionDiagnostics = diagnostics;
+			if (currentSettings.enabled && currentSettings.executionRouting.nativeFallback) host.prewarm?.();
 			await recoverSpeculation(() => host.runtime.settingsChanged());
 			renderFooter();
 		});

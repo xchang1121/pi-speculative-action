@@ -1078,7 +1078,7 @@ test("finishTurn aborts refuted partial continuations while keeping exact-matchi
 					else opts.signal?.addEventListener("abort", () => resolve(), { once: true });
 				});
 			}
-			return assistantMessage();
+			return fauxAssistantMessage("ok");
 		},
 	});
 	try {
@@ -1100,5 +1100,32 @@ test("finishTurn aborts refuted partial continuations while keeping exact-matchi
 		await host.finish();
 		// Exact-matching [a.txt] continuation survives finishTurn into t3.
 		expect(signals[1]!.signal.aborted).toBe(false);
+		// reconcileActorOutput must abort unmatched running current-turn predictions rather than detaching them.
+		let reconciledRunningAborted = false;
+		const slow = gated();
+		const baseWorld = resourceWorld();
+		const slowHost = systemHost(dir, [reader], {
+			executionWorlds: [
+				registerExecutionWorld({
+					...baseWorld,
+					speculation: {
+						...baseWorld.speculation!,
+						execute: async ({ signal }) => {
+							signal.addEventListener("abort", () => { reconciledRunningAborted = true; slow.release(); }, { once: true });
+							await slow.wait();
+							throw new Error("aborted");
+						},
+					},
+				}, { operations: ["speculation"], verify: async () => ({ fingerprint: dir, externalEffects: "excluded" }) }),
+			],
+			complete: async () => toolUse("read", { path: "a.txt" }),
+			getSettings: () => ({ enabled: true, drafterEnabled: true, drafterMaxDepth: 0, candidateLimit: 1, patternAware: { enabled: false } }),
+		});
+		try {
+			await slowHost.start("t3");
+			await slow.entered;
+			await slowHost.host.reconcileActorOutput?.("t3", [{ tool: "read", args: { path: "b.txt" } }], [reader]);
+			await expect.poll(() => reconciledRunningAborted, { timeout: 5_000 }).toBe(true);
+		} finally { await slowHost.dispose(); }
 	} finally { await host.dispose(); }
 });

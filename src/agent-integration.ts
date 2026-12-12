@@ -371,6 +371,7 @@ export interface SpeculativeActionHost {
 	readonly executionWorldDiagnostics: (
 		refresh?: boolean,
 	) => Promise<readonly ExecutionWorldDiagnosticSnapshot[]>;
+	readonly prewarm?: () => void;
 	readonly startTurn: (input: Omit<AgentStartInput, "sessionID">, signal?: AbortSignal) => Promise<void>;
 	/** Raw streamed arguments; preparation is provisional and never binds the final Actor call. */
 	readonly previewActorCall: (
@@ -1592,6 +1593,10 @@ function assembleAgentExecutionHost(
 		runtime: { subscribe: (h) => subscriptions.subscribe(h), settingsChanged: refresh },
 		executionWorldDiagnostics: (refresh = false) =>
 			executionGateway.diagnostics({ cwd: options.cwd, refresh }),
+		prewarm: () => {
+			if (closed || !currentSettings.enabled || currentSettings.reuseEnabled === false) return;
+			void pending.track(executionGateway.prewarm(options.cwd)).catch(() => {});
+		},
 		startTurn: (input, signal) => startTurn({ ...input, sessionID }, signal),
 		previewActorCall: async (input, signal) => {
 			const turn = turns.get(input.turnID);
@@ -1743,10 +1748,8 @@ function assembleAgentExecutionHost(
 					} else if (isUnboundedActor) {
 						mutated = true;
 					}
-					if (mutated) {
-						if (local?.hasRunningExclusive()) local.evictExclusiveBefore(performance.now());
-						if (!closed) void executionGateway.prewarm(options.cwd);
-					}
+					if (mutated && local?.hasRunningExclusive()) local.evictExclusiveBefore(performance.now());
+					if ((mutated || isUnboundedActor) && !closed) void executionGateway.prewarm(options.cwd);
 					const callState = calls.get(call);
 					const mutatedPaths =
 						actorEffect === "workspace_mutation" && action
@@ -1900,18 +1903,7 @@ function assembleAgentExecutionHost(
 			finalizedOutputs.set(turn, finalizedActions);
 			const turnSeq = turnSequences.get(turn);
 			if (turnSeq !== undefined) {
-				const executedObs = turnActualObservations.get(turn);
-			const actualContKey = !terminal && executedObs?.length ? stableValueHash(executedObs) : undefined;
-			const contMap = turnContinuations.get(turn);
-			if (contMap) {
-				for (const [contKey, contCtrl] of [...contMap]) {
-					if (terminal || !actualContKey || contKey !== actualContKey) {
-						contMap.delete(contKey);
-						contCtrl.abort();
-					}
-				}
-			}
-			for (const [startSeq, contCtrl] of continuationControllers) {
+				for (const [startSeq, contCtrl] of continuationControllers) {
 					if (startSeq < turnSeq) {
 						contCtrl.abort();
 						continuationControllers.delete(startSeq);

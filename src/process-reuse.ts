@@ -40,7 +40,6 @@ import type {
 } from "./provenance-certificate.ts";
 import {
 	certificateReplayable,
-	dependencyPathsetKey,
 	isNormalizedCertificate,
 	isNormalizedDependencyCertificate,
 	processStrongKey,

@@ -4774,7 +4774,7 @@ async function captureDependencies(
 					}
 					return dependency;
 				}
-				if (entry?.observed && selfOpenedOrListed.has(dependency.path)) {
+				if (entry && "observed" in entry && entry.observed && selfOpenedOrListed.has(dependency.path)) {
 					const fields = dependency.fields ?? FILESYSTEM_OBSERVATION_FIELDS;
 					if (fields.includes("atimeNs")) {
 						const projected = session.workspace.projectMetadata?.(entry.observed) ?? entry.observed;
