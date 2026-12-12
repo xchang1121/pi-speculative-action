@@ -1006,7 +1006,7 @@ export function traceTail(
 				record.unsupported ||
 				(isUnmodeledSyscall(record) &&
 					!(record.name === "io_uring_setup" && record.result === -1) &&
-					!isSafeEmptyXattrList(record)) ||
+					!isSafeEmptyXattrRead(record)) ||
 				fileIoctl(record) ||
 				(ok && unsafeCalls.has(record.name)) ||
 				(semanticRoots.length > 0 &&
@@ -1187,9 +1187,14 @@ const unmodeled = new Set(
 	),
 );
 const XATTR_LIST_CALLS = new Set(["listxattr", "llistxattr", "flistxattr"]);
+const XATTR_GET_CALLS = new Set(["getxattr", "lgetxattr", "fgetxattr"]);
 const XATTR_EMPTY_OR_UNSUPPORTED_RESULTS = new Set([0, -2, -20, -38, -95]);
-function isSafeEmptyXattrList(record: BinaryRecord): boolean {
-	return XATTR_LIST_CALLS.has(record.name) && record.result !== undefined && XATTR_EMPTY_OR_UNSUPPORTED_RESULTS.has(record.result);
+const XATTR_GET_EMPTY_OR_UNSUPPORTED_RESULTS = new Set([-61, -2, -20, -38, -95]);
+function isSafeEmptyXattrRead(record: BinaryRecord): boolean {
+	if (record.result === undefined) return false;
+	if (XATTR_LIST_CALLS.has(record.name)) return XATTR_EMPTY_OR_UNSUPPORTED_RESULTS.has(record.result);
+	if (XATTR_GET_CALLS.has(record.name)) return XATTR_GET_EMPTY_OR_UNSUPPORTED_RESULTS.has(record.result);
+	return false;
 }
 function isUnmodeledSyscall(record: BinaryRecord): boolean {
 	return unmodeled.has(record.name) || (record.name === "fallocate" && (record.args[1] ?? 0n) !== 0n);
@@ -1217,6 +1222,7 @@ export async function findEphemeralSubtreeWrites(
 	execution?: { readonly pid: number; readonly start: number },
 	signal?: AbortSignal,
 	outputEndpoints?: readonly [string, string],
+	pathFilter?: (target: string) => boolean,
 ): Promise<Set<string> | undefined> {
 	const byPid = snap.index?.byPid;
 	if (!byPid) return undefined;
@@ -1272,7 +1278,7 @@ export async function findEphemeralSubtreeWrites(
 			continue;
 		}
 		for (const target of record.paths) {
-			if (!isIgnoredDeviceTarget(target, stableDevices)) writtenPaths.add(target);
+			if (!isIgnoredDeviceTarget(target, stableDevices) && (!pathFilter || pathFilter(target))) writtenPaths.add(target);
 		}
 	}
 	if (!writtenPaths.size) return writtenPaths;
@@ -1717,14 +1723,18 @@ export async function observeExecution(
 				((name === "prlimit64" || name === "getrlimit") && args[name === "prlimit64" ? 1 : 0] === 4n && ok))
 		)
 			taints.add("confinement_observation");
-		if (XATTR_LIST_CALLS.has(name)) {
+		const isXattrList = XATTR_LIST_CALLS.has(name);
+		const isXattrGet = XATTR_GET_CALLS.has(name);
+		if (isXattrList || isXattrGet) {
 			if (result === -2 || result === -20) {
 				// Absence / ENOTDIR lookup failure falls through to normal path failure recording.
 			} else if (result === -38 || result === -95) {
 				// Preserve overlay semantic mismatch check below for workspace paths.
-			} else if (result === 0) {
-				const target = paths?.[0] ?? (name === "flistxattr" ? opened.get(objectKey(file) ?? "") : undefined);
-				const follow = name !== "llistxattr";
+			} else if ((isXattrList && result === 0) || (isXattrGet && result === -61)) {
+				const target =
+					paths?.[0] ??
+					(name === "flistxattr" || name === "fgetxattr" ? opened.get(objectKey(file) ?? "") : undefined);
+				const follow = name !== "llistxattr" && name !== "lgetxattr";
 				const createdInRun = Boolean(
 					target && (ephemeral?.has(target) || createdFiles.has(objectKey(file) ?? "")),
 				);
@@ -1761,7 +1771,7 @@ export async function observeExecution(
 			unsupported(name);
 			incomplete.add("filesystem_semantics:" + name + ":" + pid);
 		}
-		if (XATTR_LIST_CALLS.has(name) && (result === -38 || result === -95)) continue;
+		if ((isXattrList || isXattrGet) && (result === -38 || result === -95)) continue;
 		if (
 			options.captureOutput &&
 			destination >= 0 &&

@@ -3190,7 +3190,17 @@ export class LinuxProcessReuseBackend {
 									if (!write.paths?.length) return "taint:unresolved_write";
 									for (const rawTarget of write.paths) {
 										const target = path.posix.resolve(rawTarget);
-										if (excludedWorkspacePath(target)) return `top_evidence:mutable:${target}`;
+										if (excludedWorkspacePath(target)) {
+											const hostExcluded = pathContains(session.workspace.sandboxRoot, target)
+												? path.join(session.sourceRoot, path.posix.relative(session.workspace.sandboxRoot, target))
+												: target;
+											try {
+												lstatSync(hostExcluded, { bigint: true });
+												return `top_evidence:mutable:${target}`;
+											} catch {
+												continue;
+											}
+										}
 										if (
 											stableDevices.includes(target) ||
 											/^\/(?:dev\/fd|proc\/(?:self|thread-self|\d+)\/fd)\/\d+$/.test(target) ||
@@ -3426,30 +3436,81 @@ export class LinuxProcessReuseBackend {
 						const observe = () =>
 							completedObservation
 								? Promise.resolve(completedObservation)
-								: observeExecution(tail, image, logicalCwd, {
-										platformFingerprint: observedPrototype.platformFingerprint,
-										scheduling: domain ? domain.scheduling : session.scheduling,
-										controlledSocket: channel?.socket,
-										launchPath,
-										brokeredWrites: (pid) => brokeredWrites(session, pid, writer),
-										privateUpper: privateUpper(session),
-										dispatcherSocket: session.boundary.endpoint,
-										fileEvidence: (line) => {
-											const owner = session.fileEvidence.get(line);
-											if (!owner || owner === writer) return false;
-											proofOwners.add(owner);
-											return true;
-										},
-										...(domain
-											? {
-													execution: { pid: domain.pid, start: 0 },
-													captureOutput: true as const,
-													outputFlags: request.outputFlags ?? ([0, 0] as const),
+								: (async () => {
+										let gitEphemeral: Set<string> | undefined;
+										if (session.gitDirectory) {
+											const gitRel = path.posix.relative(session.sourceRoot, session.gitDirectory);
+											const sandboxGitDir =
+												gitRel && !gitRel.startsWith("..")
+													? path.posix.join(session.workspace.sandboxRoot, gitRel)
+													: undefined;
+											const isGitPath = (target: string) =>
+												pathContains(session.gitDirectory!, target) ||
+												Boolean(sandboxGitDir && pathContains(sandboxGitDir, target));
+											const snap = await tail.read();
+											if (snap.writes.some((w) => w.paths?.some(isGitPath))) {
+												const candidates = await findEphemeralSubtreeWrites(
+													snap,
+													speculativeConfig().processReuse.stableDevices,
+													domain ? { pid: domain.pid, start: 0 } : undefined,
+													session.signal,
+													outputEndpoints,
+													isGitPath,
+												);
+												if (candidates?.size) {
+													let allAbsent = true;
+													for (const target of candidates) {
+														if (candidates.has(path.posix.dirname(target))) continue;
+														const counterpart =
+															sandboxGitDir && pathContains(sandboxGitDir, target)
+																? path.posix.join(session.sourceRoot, path.posix.relative(session.workspace.sandboxRoot, target))
+																: pathContains(session.sourceRoot, target)
+																	? path.posix.join(session.workspace.sandboxRoot, path.posix.relative(session.sourceRoot, target))
+																	: undefined;
+														for (const checkPath of counterpart ? [target, counterpart] : [target]) {
+															try {
+																lstatSync(checkPath, { bigint: true });
+																allAbsent = false;
+																break;
+															} catch (error) {
+																if (!missing(error)) {
+																	allAbsent = false;
+																	break;
+																}
+															}
+														}
+														if (!allAbsent) break;
+													}
+													if (allAbsent) gitEphemeral = candidates;
 												}
-											: {}),
-										...(outputEndpoints ? { outputEndpoints, captureOutput: true as const } : {}),
-										guardFilesystemSemanticsWithin: [session.workspace.sandboxRoot, session.sourceRoot],
-									});
+											}
+										}
+										return observeExecution(tail, image, logicalCwd, {
+											platformFingerprint: observedPrototype.platformFingerprint,
+											scheduling: domain ? domain.scheduling : session.scheduling,
+											controlledSocket: channel?.socket,
+											launchPath,
+											brokeredWrites: (pid) => brokeredWrites(session, pid, writer),
+											privateUpper: privateUpper(session),
+											dispatcherSocket: session.boundary.endpoint,
+											...(gitEphemeral?.size ? { ephemeralPaths: gitEphemeral } : {}),
+											fileEvidence: (line) => {
+												const owner = session.fileEvidence.get(line);
+												if (!owner || owner === writer) return false;
+												proofOwners.add(owner);
+												return true;
+											},
+											...(domain
+												? {
+														execution: { pid: domain.pid, start: 0 },
+														captureOutput: true as const,
+														outputFlags: request.outputFlags ?? ([0, 0] as const),
+													}
+												: {}),
+											...(outputEndpoints ? { outputEndpoints, captureOutput: true as const } : {}),
+											guardFilesystemSemanticsWithin: [session.workspace.sandboxRoot, session.sourceRoot],
+										});
+									})();
 						if (domain) {
 							domain.resume();
 							const exited = await waitForCompletion(domain.exit, session.signal);

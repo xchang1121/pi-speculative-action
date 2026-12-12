@@ -1793,7 +1793,7 @@ interface StagedLiveOverlay {
 	readonly finalizedNative?: boolean;
 	readonly finalizedAtSec?: bigint;
 	readonly finalizedRootAtimeNs?: bigint;
-	readonly finalizedArmedSrc?: ReadonlyMap<string, bigint>;
+	readonly finalizedArmedSrc?: Map<string, bigint>;
 	readonly finalizedArmedShield?: ReadonlyMap<string, readonly [string, bigint]>;
 	readonly leases: LeaseScope;
 	readonly close: () => Promise<void>;
@@ -3030,16 +3030,44 @@ export class WorkspaceSandboxService {
 		if (!this.isStagedRootFinalizedFresh(staged, nowSec, rootAtimeNs, native)) return false;
 		if (staged.finalizedArmedSrc?.size) {
 			const slice = createEventLoopSlice(signal);
+			let patchedAtimes: Map<bigint, BigIntStats> | undefined;
+			let armedUpdates: Array<readonly [string, BigIntStats]> | undefined;
 			for (const [rel, expectedAtime] of staged.finalizedArmedSrc) {
 				const yieldPromise = slice();
 				if (yieldPromise) await yieldPromise;
-				const curSrc = lstatSync(path.join(sourceRoot, rel), { bigint: true });
+				let curSrc: BigIntStats;
+				try {
+					curSrc = lstatSync(path.join(sourceRoot, rel), { bigint: true });
+				} catch {
+					return false;
+				}
 				if (curSrc.atimeNs !== expectedAtime) {
 					const orig = staged.baseline.original.get(rel);
-					if (orig && sameFilesystemIdentity(orig, curSrc)) {
-						refreshLiveOverlayAtime(staged.baseline.original, staged.baseline.liveOverlayCache, rel, curSrc);
+					if (
+						!orig ||
+						!sameFilesystemIdentity(orig, curSrc) ||
+						!sameNonAtimeStat(orig, curSrc) ||
+						!staged.finalized
+					) {
+						if (orig && sameFilesystemIdentity(orig, curSrc)) {
+							refreshLiveOverlayAtime(staged.baseline.original, staged.baseline.liveOverlayCache, rel, curSrc);
+						}
+						return false;
 					}
-					return false;
+					refreshLiveOverlayAtime(staged.baseline.original, staged.baseline.liveOverlayCache, rel, curSrc);
+					(patchedAtimes ??= new Map()).set(orig.ino, curSrc);
+					(armedUpdates ??= []).push([rel, curSrc]);
+				}
+			}
+			if (patchedAtimes?.size) {
+				if (!staged.finalized!.metadata.patchSourceAtimes!(patchedAtimes)) return false;
+				const mountPolicy = parseMountAtimePolicy(readFileSync("/proc/self/mountinfo", "utf8"));
+				const srcFilePolicy = mountPolicy(sourceRoot, false);
+				const srcDirPolicy = mountPolicy(sourceRoot, true);
+				for (const [rel, curSrc] of armedUpdates!) {
+					const policy = curSrc.isDirectory() ? srcDirPolicy : srcFilePolicy;
+					if (isRelatimeDisarmed(curSrc, policy, nowSec)) staged.finalizedArmedSrc.delete(rel);
+					else staged.finalizedArmedSrc.set(rel, curSrc.atimeNs);
 				}
 			}
 		}
@@ -3067,7 +3095,7 @@ export class WorkspaceSandboxService {
 				readonly finalizedNative?: boolean;
 				readonly finalizedAtSec?: bigint;
 				readonly finalizedRootAtimeNs?: bigint;
-				readonly finalizedArmedSrc?: ReadonlyMap<string, bigint>;
+				readonly finalizedArmedSrc?: Map<string, bigint>;
 				readonly finalizedArmedShield?: ReadonlyMap<string, readonly [string, bigint]>;
 		  }
 		| undefined
@@ -3125,6 +3153,7 @@ export class WorkspaceSandboxService {
 		if (prefinalized && mounted.atimeShield?.entries.size && beforeSrcStats) {
 			finalizedArmedSrc = new Map();
 			finalizedArmedShield = new Map();
+			let patchedAtimes: Map<bigint, BigIntStats> | undefined;
 			const slice = createEventLoopSlice(signal);
 			for (const [rel, entry] of mounted.atimeShield.entries) {
 				const beforeStat = beforeSrcStats.get(rel);
@@ -3137,10 +3166,21 @@ export class WorkspaceSandboxService {
 				if (checkSrc) {
 					const curSrc = lstatSync(path.join(sourceRoot, rel), { bigint: true });
 					if (curSrc.atimeNs !== beforeStat.atimeNs) {
-						prefinalized = undefined;
-						finalizedArmedSrc = undefined;
-						finalizedArmedShield = undefined;
-						break;
+						const orig = cachedBaseline.original.get(rel);
+						if (
+							orig &&
+							sameFilesystemIdentity(orig, curSrc) &&
+							sameNonAtimeStat(beforeStat, curSrc) &&
+							sameNonAtimeStat(orig, curSrc)
+						) {
+							refreshLiveOverlayAtime(cachedBaseline.original, cachedBaseline.liveOverlayCache, rel, curSrc);
+							(patchedAtimes ??= new Map()).set(orig.ino, curSrc);
+						} else {
+							prefinalized = undefined;
+							finalizedArmedSrc = undefined;
+							finalizedArmedShield = undefined;
+							break;
+						}
 					}
 					if (!isRelatimeDisarmed(curSrc, entry.isDir ? srcDirPolicy : srcFilePolicy, afterSec))
 						finalizedArmedSrc.set(rel, curSrc.atimeNs);
@@ -3156,6 +3196,11 @@ export class WorkspaceSandboxService {
 					if (!isRelatimeDisarmed(curShield, shieldPolicy, afterSec))
 						finalizedArmedShield.set(rel, [entry.shieldPath, curShield.atimeNs]);
 				}
+			}
+			if (prefinalized && patchedAtimes?.size && !prefinalized.metadata.patchSourceAtimes!(patchedAtimes)) {
+				prefinalized = undefined;
+				finalizedArmedSrc = undefined;
+				finalizedArmedShield = undefined;
 			}
 		}
 		return prefinalized
@@ -5700,6 +5745,20 @@ async function collectPreseededOverlayStats(
 	}
 	return { stats: bySourceIno, sources: liveSourcesByIno, hasUpper: topUpper.length > 0, synthesizedShield };
 }
+function sameNonAtimeStat(left: BigIntStats, right: BigIntStats): boolean {
+	return (
+		left.dev === right.dev &&
+		left.ino === right.ino &&
+		left.mode === right.mode &&
+		left.nlink === right.nlink &&
+		left.uid === right.uid &&
+		left.gid === right.gid &&
+		left.rdev === right.rdev &&
+		left.size === right.size &&
+		left.mtimeNs === right.mtimeNs &&
+		left.ctimeNs === right.ctimeNs
+	);
+}
 async function preserveLiveOverlayMetadata(
 	sourceRoot: string,
 	overlayRoot: string,
@@ -5750,6 +5809,13 @@ async function preserveLiveOverlayMetadata(
 	const metaBuf = image ? Buffer.allocUnsafe(METADATA_BINARY_HEADER_BYTES + maxRows * METADATA_BINARY_ROW_BYTES) : undefined;
 	let metaOffset = METADATA_BINARY_HEADER_BYTES;
 	let metaCount = 0;
+	const rowOffsetsByIno = new Map<bigint, number[]>();
+	const recordSourceStatOffset = (ino: bigint, sourceStatOffset: number) => {
+		let offsets = rowOffsetsByIno.get(ino);
+		if (!offsets) rowOffsetsByIno.set(ino, (offsets = []));
+		offsets.push(sourceStatOffset);
+	};
+	const liveSources = liveSourcesByIno ? new Map(liveSourcesByIno) : undefined;
 	const appendExplicitRow = (physical: BigIntStats, source: BigIntStats, policy: number) => {
 		if (!metaBuf) return;
 		writeMetadataStat(metaBuf, metaOffset, physical);
@@ -5780,12 +5846,13 @@ async function preserveLiveOverlayMetadata(
 			const shielded = synthesizedShield?.bySourceIno.get(row.ino);
 			if (shielded) {
 				if (metaBuf) {
-					const liveSrc = liveSourcesByIno?.get(row.ino);
+					const liveSrc = liveSources?.get(row.ino);
 					const tag = row.isDir ? METADATA_TAG_OVERLAY_DIR : METADATA_TAG_OVERLAY_FILE;
 					if (shielded.shieldStat.ino !== overlayRootStat.ino) {
 						shielded.physBin.copy(metaBuf, metaOffset);
 						if (liveSrc) writeMetadataStat(metaBuf, metaOffset + METADATA_BINARY_STAT_BYTES, liveSrc);
 						else row.binRow.copy(metaBuf, metaOffset + METADATA_BINARY_STAT_BYTES, METADATA_BINARY_STAT_BYTES, METADATA_BINARY_STAT_BYTES * 2);
+						recordSourceStatOffset(row.ino, metaOffset + METADATA_BINARY_STAT_BYTES);
 						metaBuf[metaOffset + METADATA_BINARY_ROW_BYTES - 1] = tag;
 						metaOffset += METADATA_BINARY_ROW_BYTES;
 						metaCount++;
@@ -5797,6 +5864,7 @@ async function preserveLiveOverlayMetadata(
 						metaBuf.writeBigUInt64LE(row.ino, metaOffset + METADATA_INO_BYTE_OFFSET);
 						if (liveSrc) writeMetadataStat(metaBuf, metaOffset + METADATA_BINARY_STAT_BYTES, liveSrc);
 						else row.binRow.copy(metaBuf, metaOffset + METADATA_BINARY_STAT_BYTES, METADATA_BINARY_STAT_BYTES, METADATA_BINARY_STAT_BYTES * 2);
+						recordSourceStatOffset(row.ino, metaOffset + METADATA_BINARY_STAT_BYTES);
 						metaBuf[metaOffset + METADATA_BINARY_ROW_BYTES - 1] = tag;
 						metaOffset += METADATA_BINARY_ROW_BYTES;
 						metaCount++;
@@ -5807,6 +5875,7 @@ async function preserveLiveOverlayMetadata(
 			if (row.ino === overlayRootStat.ino) continue;
 			if (metaBuf) {
 				row.binRow.copy(metaBuf, metaOffset);
+				recordSourceStatOffset(row.ino, metaOffset + METADATA_BINARY_STAT_BYTES);
 				metaOffset += METADATA_BINARY_ROW_BYTES;
 				metaCount++;
 			}
@@ -5846,7 +5915,7 @@ async function preserveLiveOverlayMetadata(
 		if (shielded) {
 			const hit = cache.rowsByIno.get(shielded.sourceIno);
 			if (!hit) return undefined;
-			const src = liveSourcesByIno?.get(shielded.sourceIno) ?? hit.source;
+			const src = liveSources?.get(shielded.sourceIno) ?? hit.source;
 			return [
 				{
 					...shielded.shieldStat,
@@ -5867,7 +5936,37 @@ async function preserveLiveOverlayMetadata(
 			hit.isDir ? dirAtimePolicy : fileAtimePolicy,
 		];
 	};
-	return { image, mounts, mappings: extraMappings, lookupMapping, pinnedByResource: undefined, modes: cache.modes };
+	const patchSourceAtimes = (updates: ReadonlyMap<bigint, BigIntStats>): boolean => {
+		if (!updates.size) return true;
+		if (!image) {
+			if (liveSources) for (const [ino, stat] of updates) if (liveSources.has(ino)) liveSources.set(ino, stat);
+			return true;
+		}
+		for (const ino of updates.keys()) {
+			if (!rowOffsetsByIno.has(ino)) return false;
+		}
+		let fd = -1;
+		try {
+			fd = openSync(image, fsConstants.O_RDWR);
+			const statBuf = Buffer.allocUnsafe(METADATA_BINARY_STAT_BYTES);
+			for (const [ino, stat] of updates) {
+				writeMetadataStat(statBuf, 0, stat);
+				for (const offset of rowOffsetsByIno.get(ino)!) {
+					let pos = 0;
+					while (pos < METADATA_BINARY_STAT_BYTES) {
+						pos += writeSync(fd, statBuf, pos, METADATA_BINARY_STAT_BYTES - pos, offset + pos);
+					}
+				}
+				if (liveSources?.has(ino)) liveSources.set(ino, stat);
+			}
+			return true;
+		} catch {
+			return false;
+		} finally {
+			if (fd >= 0) try { closeSync(fd); } catch {}
+		}
+	};
+	return { image, mounts, mappings: extraMappings, lookupMapping, patchSourceAtimes, pinnedByResource: undefined, modes: cache.modes };
 }
 function projectOverlayEntry(baseEntry: WorkspaceStructureEntry, stat: BigIntStats): WorkspaceStructureEntry {
 	const change = { changeDigest: statChangeDigest(stat), changeTimeMs: statMilliseconds(stat, "ctime") };
