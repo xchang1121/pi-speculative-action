@@ -3851,8 +3851,8 @@ export class LinuxProcessReuseBackend {
 								if (!replayedDescendant && transferable) {
 									this.unadoptableWeakKeys.delete(weakKey);
 									const sealed = sealProcessCertificate(input);
-									const byteStreamSealed = this.projectedCertificate(input, "byteStream", true);
-									const silentStderrSealed = this.projectedCertificate(input, "silentStderr", true);
+									const byteStreamSealed = this.projectedCertificate(sealed, "byteStream", true);
+									const silentStderrSealed = this.projectedCertificate(sealed, "silentStderr", true);
 									stage = "handoff_registration";
 									if (await this.handoffs.publish(weakKey, work, input, computation, undefined, undefined, sealed, byteStreamSealed, silentStderrSealed)) {
 										this.add(session, outlet ? "wholeCommandPublished" : "published");

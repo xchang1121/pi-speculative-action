@@ -1678,24 +1678,28 @@ function assembleAgentExecutionHost(
 							return delta && !delta.uncertain ? delta.paths : undefined;
 						}
 					: undefined;
-				let result: Awaited<ReturnType<typeof session.execute>>;
+				const unboundedMutated = isUnboundedActor
+					? () => {
+							if (liveMutated) return true;
+							const delta = observePreActorDelta();
+							if (!delta) return true;
+							return (
+								delta.uncertain ||
+								delta.paths.some((p) => !path.relative(options.cwd, p).split(path.sep).includes(".git"))
+							);
+						}
+					: undefined;
+				let result: Awaited<ReturnType<typeof session.execute>> | undefined;
 				try {
-					result = await measured(call, () => session.execute(call, { signal, writtenPaths }));
+					result = await measured(call, () =>
+						session.execute(call, { signal, writtenPaths, mutated: unboundedMutated }),
+					);
 				} finally {
 					stopLiveMutationWatch?.();
-					let mutated = actorEffect === "workspace_mutation" || liveMutated;
-					if (preActorCursor) {
-						const delta = observePreActorDelta()!;
-						void Promise.resolve(preActorCursor.release()).catch(() => {});
-						if (
-							delta.uncertain ||
-							delta.paths.some((p) => !path.relative(options.cwd, p).split(path.sep).includes(".git"))
-						)
-							mutated = true;
-					} else if (isUnboundedActor) {
-						mutated = true;
-					}
-					if (mutated && local?.hasRunningExclusive()) local.invalidateWorkspace({ beforeMs: performance.now() });
+					const mutated = actorEffect === "workspace_mutation" || (unboundedMutated?.() ?? liveMutated);
+					if (preActorCursor) void Promise.resolve(preActorCursor.release()).catch(() => {});
+					if (isUnboundedActor && mutated && !result && local?.hasRunningExclusive())
+						local.invalidateWorkspace({ beforeMs: performance.now() });
 					if ((mutated || isUnboundedActor) && !closed) void executionGateway.prewarm(options.cwd);
 					const callState = calls.get(call);
 					const mutatedPaths =

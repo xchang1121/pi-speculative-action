@@ -380,20 +380,23 @@ export function sealProcessCertificate(input: ProcessCertificateInput): ProcessP
 	if (normalizedCertificates.has(input)) return input as ProcessProvenanceCertificate;
 	const prototype = normalizePrototype(input.prototype);
 	const producer = normalizeProducerProof(input.producer);
+	normalizedProducers.add(producer);
 	const evidence = input.dependencyCertificate;
-	const dependencyCertificate: DynamicDependencyCertificate = deepFreeze({
-		complete: evidence.complete === true,
-		dependencies: normalizeDependencies(evidence.dependencies),
-		taints: [...new Set(evidence.taints)].sort(),
-	});
+	const dependencyCertificate: DynamicDependencyCertificate = normalizedDependencyCertificates.has(evidence)
+		? evidence
+		: deepFreeze({
+				complete: evidence.complete === true,
+				dependencies: normalizeDependencies(evidence.dependencies),
+				taints: [...new Set(evidence.taints)].sort(),
+			});
 	normalizedDependencyCertificates.add(dependencyCertificate);
-	const result = normalizeResult(input.result, prototype);
+	const result = normalizedResults.has(input.result) ? input.result : normalizeResult(input.result, prototype);
+	normalizedResults.add(result);
 	// These records are already captured and validated; public key functions still normalize raw callers.
 	const weakKey = digestObject({ prototype });
-	const strongKey = digestObject({
-		weakKey,
-		dependencies: dependencyCertificate.dependencies,
-	});
+	const strongKey = sha256Digest(
+		`{"dependencies":${serializedDependenciesJson(dependencyCertificate.dependencies)},"weakKey":${JSON.stringify(weakKey)}}`,
+	);
 	const createdAt = finiteTimestamp(input.createdAt ?? Date.now());
 	const body = {
 		weakKey,
@@ -434,10 +437,13 @@ export function parseProcessCertificate(value: unknown): ProcessProvenanceCertif
 	}
 }
 function certificateContentKey(certificate: Omit<ProcessProvenanceCertificate, "id">): Sha256Digest {
-	const { createdAt: _createdAt, result, ...content } = certificate;
+	const { createdAt: _createdAt, dependencyCertificate, producer, prototype, result, strongKey, weakKey } = certificate;
 	// Observational timing must not split otherwise identical reusable results.
 	const { observedProcessMs: _observedProcessMs, computation: _computation, ...semanticResult } = result;
-	return digestObject({ ...content, result: semanticResult });
+	const dcJson = `{"complete":${dependencyCertificate.complete},"dependencies":${serializedDependenciesJson(dependencyCertificate.dependencies)},"taints":${JSON.stringify(dependencyCertificate.taints)}}`;
+	return sha256Digest(
+		`{"dependencyCertificate":${dcJson},"producer":${stableStringify(producer)},"prototype":${stableStringify(prototype)},"result":${stableStringify(semanticResult)},"strongKey":${JSON.stringify(strongKey)},"weakKey":${JSON.stringify(weakKey)}}`,
+	);
 }
 export function referencedArtifacts(
 	certificate: Pick<ProcessCertificateInput, "result">,
@@ -476,7 +482,18 @@ export function certificateReplayable(
 const normalizedCertificates = new WeakSet<object>();
 const normalizedDependencyCertificates = new WeakSet<DynamicDependencyCertificate>();
 const cachedPathsetKeys = new WeakMap<DynamicDependencyCertificate, Sha256Digest>();
+const cachedDependenciesJson = new WeakMap<readonly DynamicDependency[], string>();
 const normalizedPrototypes = new WeakSet<ExecPrototype>();
+const normalizedProducers = new WeakSet<ProcessProducerProof>();
+const normalizedResults = new WeakSet<ProcessResultRecord>();
+function serializedDependenciesJson(dependencies: readonly DynamicDependency[]): string {
+	let json = cachedDependenciesJson.get(dependencies);
+	if (json === undefined) {
+		json = stableStringify(dependencies);
+		cachedDependenciesJson.set(dependencies, json);
+	}
+	return json;
+}
 export function isNormalizedCertificate(value: unknown): value is ProcessProvenanceCertificate {
 	return typeof value === "object" && value !== null && normalizedCertificates.has(value);
 }
@@ -618,6 +635,7 @@ function normalizePrototype(input: ExecPrototype): ExecPrototype {
 	return prototype;
 }
 function normalizeProducerProof(proof: ProcessProducerProof): ProcessProducerProof {
+	if (normalizedProducers.has(proof)) return proof;
 	if (
 		!proof ||
 		!validProvider(proof.observer?.provider) ||

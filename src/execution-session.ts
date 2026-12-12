@@ -35,7 +35,7 @@ export interface ExecutionSession<Output> {
 	): SpeculativeRun<Output>;
 	execute(
 		call: ExecutionCall,
-		options?: { signal?: AbortSignal; writtenPaths?: () => readonly string[] | undefined },
+		options?: { signal?: AbortSignal; writtenPaths?: () => readonly string[] | undefined; mutated?: () => boolean },
 	): Promise<ExecuteResult<Output>>;
 	release(runID: string): void | Promise<void>;
 	flush(): Promise<void>;
