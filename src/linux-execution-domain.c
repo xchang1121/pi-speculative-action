@@ -59,12 +59,14 @@ struct address_space {
 } __attribute__((preserve_access_index));
 struct inode {
   unsigned short i_mode;
+  unsigned int __i_nlink;
   unsigned long i_ino;
   struct super_block *i_sb;
   struct atomic_t i_writecount;
   struct atomic_t i_dio_count;
   struct address_space *i_mapping;
   struct rw_semaphore i_rwsem;
+  struct atomic64_t i_sequence;
 } __attribute__((preserve_access_index));
 struct dentry {
   struct dentry *d_parent;
@@ -855,11 +857,79 @@ int execution_filename(unsigned long long *context) {
   return 0;
 }
 
-/* An unflagged pthread join can still use an mm-local key. Check the key the
- * kernel actually resolved; an inode-backed key can wait on another process. */
+/* An unflagged pthread join can still use an mm-local key, and an unlinked
+ * domain-created regular file (e.g., POSIX sem_open + sem_unlink) cannot be
+ * opened by any external task. Check the resolved key and fail closed otherwise. */
 union futex_key {
+  struct {
+    __u64 i_seq;
+    unsigned long pgoff;
+    unsigned int offset;
+  } shared;
   struct { unsigned int offset; } both;
 } __attribute__((preserve_access_index));
+struct private_futex_key {
+  __u64 owner;
+  __u64 i_seq;
+};
+struct {
+  __uint(type, BPF_MAP_TYPE_LRU_HASH);
+  __uint(max_entries, PI_DOMAIN_RECORDS);
+  __type(key, struct pi_domain_record);
+  __type(value, __u64);
+} private_inodes SEC(".maps");
+struct {
+  __uint(type, BPF_MAP_TYPE_LRU_HASH);
+  __uint(max_entries, PI_DOMAIN_RECORDS);
+  __type(key, struct private_futex_key);
+  __type(value, __u32);
+} private_futex_seqs SEC(".maps");
+struct private_futex_vma_ctx {
+  __u64 owner;
+  __u64 i_seq;
+  int ok;
+};
+static long check_private_futex_vma(struct task_struct *task, struct vm_area_struct *vma, void *data) {
+  (void)task;
+  struct private_futex_vma_ctx *ctx = data;
+  struct file *file = BPF_CORE_READ(vma, vm_file);
+  if (!file)
+    return 1;
+  struct inode *inode = BPF_CORE_READ(file, f_inode);
+  if (!inode)
+    return 1;
+  if ((__u64)BPF_CORE_READ(inode, i_sequence.counter) != ctx->i_seq ||
+      BPF_CORE_READ(inode, __i_nlink) != 0)
+    return 1;
+  struct pi_domain_record key = {1, BPF_CORE_READ(inode, i_sb, s_dev),
+                                 BPF_CORE_READ(inode, i_ino)};
+  __u64 *recorded = key.second ? bpf_map_lookup_elem(&private_inodes, &key) : 0;
+  if (recorded && *recorded == ctx->owner)
+    ctx->ok = 1;
+  return 1;
+}
+SEC("fexit/vfs_create")
+int created_regular_inode(unsigned long long *args) {
+  __u64 ret = 0;
+  if (bpf_get_func_ret(args, &ret) || (long)ret)
+    return 0;
+  __u64 owner = 0;
+  struct pi_domain_state *state = metadata_state(&owner);
+  if (!state)
+    return 0;
+  unsigned count = bpf_get_func_arg_cnt(args);
+  __u64 dentry_raw = 0;
+  if (count < 3 || bpf_get_func_arg(args, count - 3, &dentry_raw) || !dentry_raw)
+    return 0;
+  struct inode *inode = BPF_CORE_READ((struct dentry *)dentry_raw, d_inode);
+  if (!inode || (BPF_CORE_READ(inode, i_mode) & 0170000) != 0100000)
+    return 0;
+  struct pi_domain_record key = {1, BPF_CORE_READ(inode, i_sb, s_dev),
+                                 BPF_CORE_READ(inode, i_ino)};
+  if (key.second)
+    bpf_map_update_elem(&private_inodes, &key, &owner, BPF_ANY);
+  return 0;
+}
 SEC("fexit/get_futex_key")
 int observe_futex_key(unsigned long long *args) {
   __u64 owner = 0;
@@ -873,9 +943,29 @@ int observe_futex_key(unsigned long long *args) {
   unsigned offset;
   __u64 result;
   if (bpf_get_func_ret(args, &result) || (int)result ||
-      BPF_CORE_READ_INTO(&offset, key, both.offset) ||
-      ((offset & 3) != 0 && (offset & 3) != 2 /* FUT_OFF_MMSHARED */))
+      BPF_CORE_READ_INTO(&offset, key, both.offset)) {
     unsupported_syscall(state, owner, __NR_futex);
+    return 0;
+  }
+  if ((offset & 3) == 0 || (offset & 3) == 2 /* FUT_OFF_MMSHARED */)
+    return 0;
+  if ((offset & 3) == 1 /* FUT_OFF_INODE */) {
+    __u64 i_seq = 0;
+    if (!BPF_CORE_READ_INTO(&i_seq, key, shared.i_seq) && i_seq) {
+      struct private_futex_key fkey = {owner, i_seq};
+      if (bpf_map_lookup_elem(&private_futex_seqs, &fkey))
+        return 0;
+      struct private_futex_vma_ctx vctx = {owner, i_seq, 0};
+      bpf_find_vma((struct task_struct *)bpf_get_current_task_btf(), args[0],
+                   check_private_futex_vma, &vctx, 0);
+      if (vctx.ok) {
+        __u32 one = 1;
+        bpf_map_update_elem(&private_futex_seqs, &fkey, &one, BPF_ANY);
+        return 0;
+      }
+    }
+  }
+  unsupported_syscall(state, owner, __NR_futex);
   return 0;
 }
 
@@ -1711,6 +1801,20 @@ int fallocate_file(unsigned long long *args) {
 SEC("fentry/security_file_open")
 int execution_open(unsigned long long *context) {
   struct file *file = (void *)context[0];
+  if (file) {
+    struct inode *open_inode = BPF_CORE_READ(file, f_inode);
+    if (open_inode && (BPF_CORE_READ(open_inode, i_mode) & 0170000) == 0100000) {
+      struct pi_domain_record open_key = {1, BPF_CORE_READ(open_inode, i_sb, s_dev),
+                                          BPF_CORE_READ(open_inode, i_ino)};
+      __u64 *recorded_owner = open_key.second ? bpf_map_lookup_elem(&private_inodes, &open_key) : 0;
+      if (recorded_owner && *recorded_owner) {
+        __u64 caller_owner = 0;
+        current_domain(&caller_owner);
+        if (caller_owner != *recorded_owner)
+          __sync_lock_test_and_set(recorded_owner, 0);
+      }
+    }
+  }
   if (file && (BPF_CORE_READ(file, f_flags) & PI_OPEN_WRITE_MASK)) {
     struct inode *inode = BPF_CORE_READ(file, f_inode);
     if (inode && (BPF_CORE_READ(inode, i_mode) & 0170000) == 0100000) {

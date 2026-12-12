@@ -1532,7 +1532,7 @@ export async function observeExecution(
 	const commRenamedPids = new Set<number>();
 	const checkProjectedProcAccess = (callerPid: number, target: string) => {
 		if (!projectedPids.size) return;
-		const match = /^\/proc\/(self|thread-self|\d+)\/(comm|auxv|stat|status|maps|smaps)$/.exec(target);
+		const match = /^\/proc\/(self|thread-self|\d+)\/(comm|auxv|stat|status)$/.exec(target);
 		if (!match) return;
 		const targetPid = match[1] === "self" || match[1] === "thread-self" ? callerPid : Number(match[1]);
 		if (!projectedPids.has(targetPid)) return;

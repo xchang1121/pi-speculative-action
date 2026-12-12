@@ -953,7 +953,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					continue;
 				this.syncLiveWatch(entry);
 				entry.unadoptableAbort?.abort();
-				if (softPartial && this.hasPartialOutputs(entry) && (entry.handles.size > 0 || this.hasParentUsers(entry))) {
+				if (softPartial && this.hasPartialOutputs(entry)) {
 					entry.partialOnly = true;
 					this.dropFromPool(entry);
 				} else {
