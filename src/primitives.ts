@@ -507,6 +507,10 @@ export function isForegroundPriority(): boolean {
 	return store?.active === true || (store?.promoted?.count ?? 0) > 0;
 }
 
+export function hasForegroundWork(): boolean {
+	return foregroundActive > 0 && !isForegroundPriority();
+}
+
 function awaitWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
 	if (!signal) return promise;
 	if (signal.aborted) return Promise.reject(signal.reason);

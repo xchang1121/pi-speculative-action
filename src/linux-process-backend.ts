@@ -127,6 +127,7 @@ import {
 	sha256Digest,
 	slash,
 	speculativeTempDir,
+	hasForegroundWork,
 	stableEqual,
 	waitForForegroundDrain,
 	withForegroundPriority,
@@ -3391,6 +3392,7 @@ export class LinuxProcessReuseBackend {
 							};
 						const observedProcessMs = Math.max(0, performance.now() - processStarted);
 						releaseRunning();
+						await waitForForegroundDrain(work.signal);
 						try {
 							transactionFinishing = true;
 							const observing = observe();
@@ -3623,6 +3625,7 @@ export class LinuxProcessReuseBackend {
 								if (!session.metrics.lastError && earlyBlockingTaints.length)
 									this.setError(session, `tainted:${earlyBlockingTaints.join(",")}`);
 							} else {
+							await waitForForegroundDrain(work.signal);
 							const evidence = await captureDependencies(
 								session,
 								before,
@@ -4694,7 +4697,11 @@ function reusedComputation(
 }
 function markSessionUnadoptable(session: ActiveSession, reason: string): void {
 	session.incompleteReasons.add(reason);
-	if (session.adoptable) session.onUnadoptable?.(reason);
+	if (session.adoptable) {
+		session.onUnadoptable?.(reason, {
+			continuePartial: reason.startsWith("external_write:") || reason.startsWith("top_evidence:external_write:"),
+		});
+	}
 }
 function watchLiveAdoptability(
 	active: () => boolean,
@@ -4704,7 +4711,7 @@ function watchLiveAdoptability(
 	let stopped = !active();
 	let checking = false;
 	const tick = () => {
-		if (stopped || checking || !active()) return;
+		if (stopped || checking || hasForegroundWork() || !active()) return;
 		checking = true;
 		void probe().then((hit) => { if (hit) stop(); }).finally(() => { checking = false; });
 	};
@@ -4724,6 +4731,7 @@ async function sealSessionEvidence(
 	session: ActiveSession,
 	external: Awaited<ReturnType<typeof privateCommits>>,
 ) {
+	await waitForForegroundDrain(session.signal);
 	const capture = await captureSessionInterval(session);
 	session.sealing.topLevelEvidence = {
 		complete: false,

@@ -1448,10 +1448,15 @@ function assembleAgentExecutionHost(
 					unreleased.add(run.runID);
 					void pending
 						.track(
-							run.completion.finally(() => {
-								void releaseRun(run.runID);
-								if (binding.available === false) forgetRemembered(id);
-							}),
+							run.completion
+								.then((res) => {
+									if (res.status === "rejected" && res.reason === "process_provenance_indeterminate")
+										forgetRemembered(id);
+								})
+								.finally(() => {
+									void releaseRun(run.runID);
+									if (binding.available === false) forgetRemembered(id);
+								}),
 						)
 						.catch(() => {});
 				}
