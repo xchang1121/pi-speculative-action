@@ -221,12 +221,16 @@ export async function executionDomainCollector(binary: string) {
 						readonly dev: bigint;
 						readonly ino: bigint;
 						readonly contents?: boolean;
+						readonly atime?: boolean;
 					}[],
 				) => {
 					if (phase !== "watching") return;
 					const DOMAIN_CHANGE_MODIFIED = 1n;
 					const DOMAIN_CHANGE_UNSTABLE = 2n;
 					const DOMAIN_CHANGE_OPENED_WRITE = 4n;
+					const DOMAIN_QUERY_VERSION = 1;
+					const DOMAIN_QUERY_BINDING = 2;
+					const DOMAIN_QUERY_NON_ATIME = 4;
 					const objects = new Set<string>();
 					const unstable = new Set<string>();
 					const openedWrite = new Set<string>();
@@ -235,7 +239,14 @@ export async function executionDomainCollector(binary: string) {
 						for (let start = 0; start < Math.max(1, inputs.length); start += changeBatch) {
 							const batch = inputs.slice(start, start + changeBatch);
 							const values: (number | bigint)[] = [since];
-							for (const input of batch) values.push(input.dev, input.ino, input.contents === false ? 2 : 3);
+							for (const input of batch) {
+								const queryFlags =
+									input.contents === false
+										? DOMAIN_QUERY_BINDING
+										: (input.atime === false ? DOMAIN_QUERY_NON_ATIME : DOMAIN_QUERY_VERSION) |
+											DOMAIN_QUERY_BINDING;
+								values.push(input.dev, input.ino, queryFlags);
+							}
 							const answer = request(7, id, values);
 							if (answer.readUInt32LE(4) !== values.length) return;
 							version ??= answer.readBigUInt64LE(16);
@@ -334,7 +345,7 @@ export function executionDomainProof(
 				ephemeralAbsences?: ReadonlySet<string>,
 			): () => boolean {
 				type ObservedObject = { dev: bigint; ino: bigint; path: string };
-				type ObservedBinding = { dev: bigint; ino: bigint; contents: boolean };
+				type ObservedBinding = { dev: bigint; ino: bigint; contents: boolean; atime: boolean };
 				type ObservedPath = { path: string; dev: bigint; ino: bigint; isSymlink: boolean; hasSymlink: boolean };
 				let objects = new Map<string, ObservedObject>();
 				let bindings = new Map<string, ObservedBinding>();
@@ -353,14 +364,21 @@ export function executionDomainProof(
 					minPathAt = undefined;
 					supported = since !== undefined;
 					const lookedUp = new Map<string, { dev: bigint; ino: bigint; hasSymlink: boolean }>();
-					const observe = (target: string, contents: boolean): boolean => {
+					const observe = (target: string, contents: boolean, atime = false): boolean => {
 						let first = true;
 						const visited: Array<{ path: string; dev: bigint; ino: bigint; isSymlink: boolean }> = [];
 						let ancestorHasSymlink = false;
 						const recordTarget = (dev: bigint, ino: bigint) => {
 							const key = `${dev}:${ino}`;
-							bindings.set(key, { dev, ino, contents: bindings.get(key)?.contents || (first && contents) });
-							if (first && contents) objects.set(key, { dev, ino, path: target });
+							const prev = bindings.get(key);
+							const leafContents = first && contents;
+							bindings.set(key, {
+								dev,
+								ino,
+								contents: prev?.contents || leafContents,
+								atime: prev?.atime || (leafContents && atime),
+							});
+							if (leafContents) objects.set(key, { dev, ino, path: target });
 						};
 						for (;;) {
 							const previous = lookedUp.get(target);
@@ -437,12 +455,13 @@ export function executionDomainProof(
 										}
 									}
 								}
-								const mayHaveSymlink = observe(target, !ephemeralAbsence);
+								const needsAtime = input.kind === "metadata" && (!input.fields || input.fields.includes("atimeNs"));
+								const mayHaveSymlink = observe(target, !ephemeralAbsence, needsAtime);
 								// Preserve symlink lookup ancestors as well as the resolved object's ancestors.
 								if (mayHaveSymlink || target.includes("/.") || target.includes("//")) {
 									try {
 										const resolved = realpathSync.native(target);
-										if (resolved !== target) observe(resolved, !ephemeralAbsence);
+										if (resolved !== target) observe(resolved, !ephemeralAbsence, needsAtime);
 									} catch (error) {
 										if (input.kind !== "symlink" || (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
 									}

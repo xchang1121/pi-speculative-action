@@ -149,9 +149,13 @@ struct {
 } membership SEC(".maps");
 /* Sparse evidence tables retain their full capacity without allocating every
  * unused value at startup. Any allocation failure still marks proof loss. */
+#define PI_SLOT_ASYNC_ONLY 1U
+#define PI_SLOT_ATIME_ONLY 2U
+#define PI_WATCH_ATIME_ONLY 128U
+#define LINUX_S_ATIME 1U
 struct pending_write {
   struct pi_domain_record objects[PI_DOMAIN_PENDING_OBJECTS];
-  unsigned char async_only[PI_DOMAIN_PENDING_OBJECTS];
+  unsigned char slot_flags[PI_DOMAIN_PENDING_OBJECTS];
   unsigned asynchronous;
   unsigned mount_paths;
   struct pi_domain_record mount_key;
@@ -1626,6 +1630,7 @@ struct pending_retain_ctx {
   struct pi_object_version *object;
   struct pi_version_clock *clock;
   struct pi_domain_record key;
+  unsigned atime_only;
   unsigned retained;
 };
 static long retain_pending_slot(__u32 index, void *data) {
@@ -1636,13 +1641,17 @@ static long retain_pending_slot(__u32 index, void *data) {
       ctx->pending->objects[index].first == ctx->key.first &&
       ctx->pending->objects[index].second == ctx->key.second) {
     if (!ctx->pending->asynchronous)
-      ctx->pending->async_only[index] = 0;
+      ctx->pending->slot_flags[index] &= ~PI_SLOT_ASYNC_ONLY;
+    if (!ctx->atime_only)
+      ctx->pending->slot_flags[index] &= ~PI_SLOT_ATIME_ONLY;
     ctx->retained = 1;
     return 1;
   }
   if (!ctx->pending->objects[index].second) {
     ctx->pending->objects[index] = ctx->key;
-    ctx->pending->async_only[index] = !!ctx->pending->asynchronous;
+    ctx->pending->slot_flags[index] =
+      (ctx->pending->asynchronous ? PI_SLOT_ASYNC_ONLY : 0) |
+      (ctx->atime_only ? PI_SLOT_ATIME_ONLY : 0);
     __sync_fetch_and_add(&ctx->object->active, 1);
     __sync_fetch_and_add(&ctx->clock->active, 1);
     ctx->retained = 1;
@@ -1678,13 +1687,14 @@ static __always_inline int changed(struct pi_domain_record key, unsigned uncerta
   if (!pending)
     return 0;
   unsigned binding = uncertain & 8;
-  uncertain &= ~8U;
+  unsigned atime_only = (uncertain & PI_WATCH_ATIME_ONLY) != 0;
+  uncertain &= ~(8U | PI_WATCH_ATIME_ONLY);
   if (pending->asynchronous)
     uncertain |= 16;
   if (uncertain && !__sync_fetch_and_or(&object->uncertain, uncertain))
     __sync_fetch_and_add(&clock->uncertain, 1);
   struct pending_retain_ctx retain = {
-    .pending = pending, .object = object, .clock = clock, .key = key, .retained = 0
+    .pending = pending, .object = object, .clock = clock, .key = key, .atime_only = atime_only, .retained = 0
   };
   bpf_loop(PI_DOMAIN_PENDING_OBJECTS, retain_pending_slot, &retain, 0);
   if (!retain.retained) {
@@ -1695,6 +1705,8 @@ static __always_inline int changed(struct pi_domain_record key, unsigned uncerta
   if (!next)
     __sync_fetch_and_or(&clock->lost, 64);
   advance(&object->version, next, clock);
+  if (!atime_only)
+    advance(&object->non_atime_version, next, clock);
   if (binding)
     advance(&object->binding, next, clock);
   return 0;
@@ -1887,10 +1899,14 @@ int protect_file(unsigned long long *args) {
   return file_watch(file, 4);
 }
 /* The preliminary atime predicate can succeed on a read-only mount; the
- * update path runs only after the kernel has acquired mount write access. */
+ * update path runs only after the kernel has acquired mount write access.
+ * Pure S_ATIME updates advance version for atime-sensitive queries without
+ * invalidating non-atime content/directory/executable dependencies. */
 SEC("fentry/inode_update_timestamps")
 int access_time(unsigned long long *args) {
-  return inode_watch((void *)args[0], 0);
+  unsigned flags = (unsigned)args[1];
+  unsigned mode = (flags & ~LINUX_S_ATIME) == 0 ? PI_WATCH_ATIME_ONLY : 0;
+  return inode_watch((void *)args[0], mode);
 }
 SEC("kprobe") int entries_watch(struct pt_regs *args) {
   path_watch((void *)BPF_CORE_READ(args, di));
@@ -2067,14 +2083,18 @@ static long finish_pending_slot(__u32 index, void *data) {
     return 0;
   struct pi_object_version *object = stored_version(ctx->pending->objects[index]);
   if (object) {
-    if (ctx->asynchronous && !ctx->pending->async_only[index]) {
+    if (ctx->asynchronous && !(ctx->pending->slot_flags[index] & PI_SLOT_ASYNC_ONLY)) {
       ctx->remaining++;
       return 0;
     }
-    advance(&object->version, __sync_fetch_and_add(&ctx->clock->version, 1) + 1, ctx->clock);
+    __u64 next = __sync_fetch_and_add(&ctx->clock->version, 1) + 1;
+    advance(&object->version, next, ctx->clock);
+    if (!(ctx->pending->slot_flags[index] & PI_SLOT_ATIME_ONLY))
+      advance(&object->non_atime_version, next, ctx->clock);
     __sync_fetch_and_sub(&object->active, 1);
     __sync_fetch_and_sub(&ctx->clock->active, 1);
     ctx->pending->objects[index] = (struct pi_domain_record){};
+    ctx->pending->slot_flags[index] = 0;
   } else {
     __sync_fetch_and_or(&ctx->clock->lost, 8);
   }
@@ -2089,8 +2109,10 @@ static void completed(int asynchronous, long result) {
       struct pi_object_version *object = stored_version(pending->mount_key);
       __u64 next = __sync_fetch_and_add(&clock->version, 1) + 1;
       if (object) {
-        if (result >= 0 && !pending->mount_paths)
+        if (result >= 0 && !pending->mount_paths) {
           advance(&object->version, next, clock);
+          advance(&object->non_atime_version, next, clock);
+        }
         __sync_fetch_and_sub(&object->active, 1);
         __sync_fetch_and_sub(&clock->active, 1);
       } else
@@ -2203,6 +2225,7 @@ static int read_version(struct pi_domain_record key, struct pi_object_version *o
   if (bpf_map_lookup_elem(table, &key, object) && errno != ENOENT) return -1;
   if (bpf_map_lookup_elem(overflow_map, &bucket, &spill)) return -1;
   if (spill.version > object->version) object->version = spill.version;
+  if (spill.non_atime_version > object->non_atime_version) object->non_atime_version = spill.non_atime_version;
   if (spill.binding > object->binding) object->binding = spill.binding;
   if (spill.opened_write > object->opened_write) object->opened_write = spill.opened_write;
   object->uncertain |= spill.uncertain;
@@ -2932,7 +2955,7 @@ static int respond(struct pi_domain_packet *message, const struct ucred *peer, p
     for (unsigned index = 1; index < message->count; index += 3) {
       dev_t device = message->values[index];
       uint64_t flags = message->values[index + 2];
-      if (!flags || flags & ~3ULL || !message->values[index + 1])
+      if (!flags || (flags & ~PI_CHANGE_QUERY_MASK) || !message->values[index + 1])
         return EINVAL;
       message->values[index + 2] = 0;
       struct pi_domain_record key = {1, ((uint64_t)major(device) << 20) | minor(device),
@@ -2943,11 +2966,13 @@ static int respond(struct pi_domain_packet *message, const struct ucred *peer, p
           key.type = (state.mount_namespace << 32) | 3;
         if (read_version(key, &object))
           return errno;
-        if ((flags & 1 &&
+        if (((flags & PI_CHANGE_QUERY_VERSION) &&
              (object.version > since || object.active || (object.uncertain & ~(4U | 16U | 32U)))) ||
-            (flags & 2 && object.binding > since))
+            ((flags & PI_CHANGE_QUERY_NON_ATIME) &&
+             (object.non_atime_version > since || object.active || (object.uncertain & ~(4U | 16U | 32U)))) ||
+            ((flags & PI_CHANGE_QUERY_BINDING) && object.binding > since))
           message->values[index + 2] |= 1 | (object.uncertain || object.binding > since ? 2 : 0);
-        if (!mount && (flags & 1) && object.opened_write > since)
+        if (!mount && (flags & (PI_CHANGE_QUERY_VERSION | PI_CHANGE_QUERY_NON_ATIME)) && object.opened_write > since)
           message->values[index + 2] |= PI_CHANGE_OPENED_WRITE;
       }
     }

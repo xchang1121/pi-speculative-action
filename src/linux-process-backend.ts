@@ -556,6 +556,7 @@ const OUTPUT_CAPTURE_INCOMPLETE_REASONS: ReadonlySet<string> = new Set([
 	"concurrent_output_order_unproven",
 	"output_status_changed_outside_execution",
 	"output_status_changed_during_execution",
+	"output_seek_unproven",
 ]);
 interface ReplayedActorChild {
 	readonly outputEndpoints: readonly [string, string];
@@ -3133,16 +3134,31 @@ export class LinuxProcessReuseBackend {
 								const accepted = acceptedReplayTaints();
 								const blocking = [...(snap.blockingTaints ?? [])].filter((t) => !accepted.includes(t));
 								if (blocking.length) {
-									const details: string[] = [];
-									if (blocking.includes("unsupported_syscall") && snap.unsupportedSyscalls?.size)
-										details.push([...snap.unsupportedSyscalls].join(","));
-									if (blocking.includes("trace_incomplete") && snap.incompleteReasons?.size)
-										details.push([...snap.incompleteReasons].join(","));
-									const suffix = details.length ? `(${details.join(";")})` : "";
-									return {
-										reason: `taint:${blocking.join(",")}${suffix}`,
-										scope: blocking.includes("trace_incomplete") ? "terminate" : "whole_only",
-									};
+									const structuralIncomplete = [...(snap.incompleteReasons ?? [])].filter(
+										(reason) => !OUTPUT_CAPTURE_INCOMPLETE_REASONS.has(reason),
+									);
+									// For a nested child, output-stream replay incompleteness only disqualifies that
+									// child's L2 handoff/certificate and must never terminate the enclosing command.
+									if (
+										domain &&
+										blocking.length === 1 &&
+										blocking[0] === "trace_incomplete" &&
+										(snap.incompleteReasons?.size ?? 0) > 0 &&
+										structuralIncomplete.length === 0
+									) {
+										this.handoffs.complete(weakKey, work);
+									} else {
+										const details: string[] = [];
+										if (blocking.includes("unsupported_syscall") && snap.unsupportedSyscalls?.size)
+											details.push([...snap.unsupportedSyscalls].join(","));
+										if (blocking.includes("trace_incomplete") && snap.incompleteReasons?.size)
+											details.push([...snap.incompleteReasons].join(","));
+										const suffix = details.length ? `(${details.join(";")})` : "";
+										return {
+											reason: `taint:${blocking.join(",")}${suffix}`,
+											scope: blocking.includes("trace_incomplete") ? "terminate" : "whole_only",
+										};
+									}
 								}
 								const processCfg = speculativeConfig().processReuse;
 								const stableDevices = processCfg.stableDevices;

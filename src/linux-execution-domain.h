@@ -35,6 +35,10 @@ struct pi_domain_record {
 };
 #define PI_OPEN_WRITE_MASK 3U
 #define PI_CHANGE_OPENED_WRITE 4ULL
+#define PI_CHANGE_QUERY_VERSION 1ULL
+#define PI_CHANGE_QUERY_BINDING 2ULL
+#define PI_CHANGE_QUERY_NON_ATIME 4ULL
+#define PI_CHANGE_QUERY_MASK (PI_CHANGE_QUERY_VERSION | PI_CHANGE_QUERY_BINDING | PI_CHANGE_QUERY_NON_ATIME)
 struct pi_object_version {
   unsigned long long version;
   unsigned long long active;
@@ -43,6 +47,7 @@ struct pi_object_version {
   unsigned long long born;
   unsigned long long filesystem;
   unsigned long long opened_write;
+  unsigned long long non_atime_version;
 };
 struct pi_version_clock {
   unsigned long long version;
