@@ -3223,7 +3223,10 @@ export class LinuxProcessReuseBackend {
 										if (session.metadata.inputs.get(target)?.image) return undefined;
 										try {
 											const hostStat = lstatSync(target, { bigint: true });
-											if (hostStat.isFile() || (listed && hostStat.isDirectory()))
+											if (
+												(hostStat.isFile() || (listed && hostStat.isDirectory())) &&
+												!isHostProofAdmissibleStickyChild(target, hostStat)
+											)
 												return { reason: `top_evidence:mutable:${target}`, scope: "whole_only" };
 										} catch {
 											/* Absent or private volatile path is verified at seal time. */
@@ -5052,6 +5055,38 @@ async function rememberLiveWorkspaceFiles(
 		signal,
 	);
 }
+const PSEUDO_VOLATILE_PATHS = ["/proc", "/sys", "/dev", "/run"] as const;
+const POSIX_STICKY_BIT = 0o1000n;
+const POSIX_GROUP_OTHER_WRITE_BITS = 0o022n;
+function isPseudoVolatilePath(target: string): boolean {
+	return containsAnyFilesystemPath(PSEUDO_VOLATILE_PATHS, target);
+}
+function isStickyTempDirectory(target: string, info: BigIntStats): boolean {
+	return (
+		info.isDirectory() &&
+		!isPseudoVolatilePath(target) &&
+		(info.mode & POSIX_STICKY_BIT) !== 0n &&
+		(info.uid === 0n || info.uid === BigInt(process.getuid?.() ?? -1))
+	);
+}
+/** User-owned, non-group/world-writable objects beneath sticky real temp roots (/tmp, /var/tmp) can be proven by eBPF host continuity. */
+function isHostProofAdmissibleStickyChild(target: string, info: BigIntStats): boolean {
+	if (isPseudoVolatilePath(target)) return false;
+	const selfUid = BigInt(process.getuid?.() ?? -1);
+	if (info.uid !== 0n && info.uid !== selfUid) return false;
+	if ((info.mode & POSIX_GROUP_OTHER_WRITE_BITS) !== 0n) return false;
+	for (let current = path.dirname(target); ; current = path.dirname(current)) {
+		try {
+			const ancestor = lstatSync(current, { bigint: true });
+			if (!ancestor.isDirectory() || (ancestor.uid !== 0n && ancestor.uid !== selfUid)) return false;
+			if ((ancestor.mode & POSIX_GROUP_OTHER_WRITE_BITS) !== 0n && !isStickyTempDirectory(current, ancestor))
+				return false;
+		} catch {
+			return false;
+		}
+		if (current === path.dirname(current)) return true;
+	}
+}
 async function captureDependencies(
 	session: ActiveSession,
 	snapshot: WorkspaceStructureSnapshot,
@@ -5080,23 +5115,32 @@ async function captureDependencies(
 		throw error;
 	};
 	// The pathname walk resolves links once per capture. Qualified prefixes are shared within this cut.
+	// Real sticky temp directories (/tmp, /var/tmp) may be traversed as ancestors when eBPF hostProof is active;
+	// every captured object beneath them is verified over [hostStartVersion, seal] via hostProof.verifySince.
 	const hostInput = sharedWalk(
-		async (target: string): Promise<Awaited<ReturnType<typeof hostEntry>> | undefined> => {
-			if (containsAnyFilesystemPath(volatilePaths, target)) return;
+		async ([target, forAncestor]: readonly [string, boolean]): Promise<Awaited<ReturnType<typeof hostEntry>> | undefined> => {
+			if (containsAnyFilesystemPath(volatilePaths, target)) {
+				if (hostStartVersion === undefined || isPseudoVolatilePath(target)) return;
+			}
 			const captured = await hostEntry(target).catch(ignoreMissingOrDenied);
 			if (
 				!captured ||
 				captured === "denied" ||
 				(captured.info.uid !== 0n && captured.info.uid !== BigInt(process.getuid?.() ?? -1)) ||
 				captured.link !== undefined ||
-				(captured.info.mode & 18n) !== 0n ||
 				(!captured.info.isFile() && !captured.info.isDirectory())
 			)
 				return;
-			return target === path.dirname(target) || (await hostInput(path.dirname(target)))
+			if (
+				(captured.info.mode & POSIX_GROUP_OTHER_WRITE_BITS) !== 0n &&
+				!(forAncestor && hostStartVersion !== undefined && isStickyTempDirectory(target, captured.info))
+			)
+				return;
+			return target === path.dirname(target) || (await hostInput([path.dirname(target), true]))
 				? captured
 				: undefined;
 		},
+		([target, forAncestor]) => `${forAncestor ? 1 : 0}\0${target}`,
 	);
 	type CapturedHostObject = {
 		readonly dependency: DynamicDependency | undefined;
@@ -5105,8 +5149,8 @@ async function captureDependencies(
 	};
 	const hostObject = sharedWalk(
 		async ([physical, role, listed, absent, safe, deniedAbsent]: readonly [string, DependencyRole, boolean, boolean, boolean, boolean]): Promise<CapturedHostObject> => {
-			const captured = safe && !absent ? await hostInput(physical) : undefined;
-			if (captured?.info.isFile() && hostStartVersion !== undefined) {
+			const captured = safe && !absent ? await hostInput([physical, false]) : undefined;
+			if (captured?.info.isFile() && hostStartVersion !== undefined && !containsAnyFilesystemPath(volatilePaths, physical)) {
 				const cached = session.hostFileCache.get(physical);
 				if (cached && cached.dev === captured.info.dev && cached.ino === captured.info.ino) {
 					const dependency = cached.dependency.role === role ? cached.dependency : { ...cached.dependency, role };
@@ -5117,9 +5161,14 @@ async function captureDependencies(
 				const dependency = await captureHostObjectDependency(physical, slash(physical), role, listed, captured?.info, hostReads);
 				return { dependency, info: captured?.info };
 			}
-			if (deniedAbsent && safe && !containsAnyFilesystemPath(volatilePaths, physical)) {
+			if (
+				deniedAbsent &&
+				safe &&
+				(!containsAnyFilesystemPath(volatilePaths, physical) ||
+					(hostStartVersion !== undefined && !isPseudoVolatilePath(physical)))
+			) {
 				const missingOnHost = await hostEntry(physical).then(() => false, (error) => missing(error));
-				if (missingOnHost && (await hostInput(path.dirname(physical)))) {
+				if (missingOnHost && (await hostInput([path.dirname(physical), true]))) {
 					const dependency = await captureHostObjectDependency(physical, slash(physical), role, false, undefined, hostReads);
 					return { dependency };
 				}
@@ -5412,7 +5461,9 @@ async function captureDependencies(
 					? session.projection.toPhysical(next)
 					: undefined;
 			const captured =
-				!physical && !containsAnyFilesystemPath(volatilePaths, next)
+				!physical &&
+				(!containsAnyFilesystemPath(volatilePaths, next) ||
+					(hostStartVersion !== undefined && !isPseudoVolatilePath(next)))
 					? await hostEntry(next).catch((error: unknown) => {
 							if (missing(error)) return undefined;
 							const code = (error as NodeJS.ErrnoException | undefined)?.code;
@@ -5430,7 +5481,7 @@ async function captureDependencies(
 						: captured?.info.isFile()
 							? { kind: "file" }
 							: undefined;
-			if (captured?.info.isDirectory()) hostComplete &&= !!(await hostInput(next));
+			if (captured?.info.isDirectory()) hostComplete &&= !!(await hostInput([next, pending.length > 0]));
 			if (entry?.kind === "file" && pending.length)
 				return { path: next, links, hostComplete, blocked: true as const };
 			// A failed lookup needs both its original prefixes and the normalized target to retain their observed states.
@@ -5464,7 +5515,7 @@ async function captureDependencies(
 			if (captured)
 				hostComplete &&=
 					(captured.info.uid === 0n || captured.info.uid === BigInt(process.getuid?.() ?? -1)) &&
-					!!(await hostInput(path.dirname(next)));
+					!!(await hostInput([path.dirname(next), true]));
 			const target = entry.target!;
 			if (
 				links.push({
@@ -5764,6 +5815,7 @@ async function captureDependencies(
 			borrowedFrom?: bigint;
 			info?: BigIntStats;
 		}> = [];
+		const directHostNonFileDeps: DynamicDependency[] = [];
 		for (const captured of await mapFilesystem(
 			[...hostPaths.values()],
 			async (item) => {
@@ -5804,18 +5856,23 @@ async function captureDependencies(
 						info: captured.resolved.info,
 					});
 				} else {
-					add(dependency);
+					const requiresHostContinuity =
+						containsAnyFilesystemPath(volatilePaths, captured.item.physical) ||
+						(dependency.kind === "directory" && dependency.entriesDigest !== undefined);
+					if (requiresHostContinuity) directHostNonFileDeps.push(dependency);
+					else add(dependency);
 				}
 			} else {
 				taints.add("mutable_input");
 				add(undefined, `mutable:${captured.item.physical}`);
 			}
 		}
-		if (directHostEntries.length > 0) {
+		if (directHostEntries.length > 0 || directHostNonFileDeps.length > 0) {
 			if (hostStartVersion === undefined) {
 				taints.add("mutable_input");
 				incompleteReasons.add("host_input_continuity:missing_start_version");
 				for (const item of directHostEntries) add(item.dependency);
+				for (const dep of directHostNonFileDeps) add(dep);
 			} else {
 				const borrowed = directHostEntries.filter((item) => item.borrowedFrom !== undefined);
 				let fresh = directHostEntries.filter((item) => item.borrowedFrom === undefined);
@@ -5871,10 +5928,11 @@ async function captureDependencies(
 						fresh = allToVerify;
 					}
 				}
-				if (valid && fresh.length > 0) {
+				const toVerify = [...fresh.map((item) => item.dependency), ...directHostNonFileDeps];
+				if (valid && toVerify.length > 0) {
 					const continuity = session.hostProof.verifySince(
 						hostStartVersion,
-						fresh.map((item) => item.dependency),
+						toVerify,
 						(target) => target,
 					);
 					if (!continuity.valid) {
@@ -5885,7 +5943,14 @@ async function captureDependencies(
 				}
 				for (const item of directHostEntries) {
 					add(item.dependency);
-					if (valid && item.borrowedFrom === undefined && item.dependency.kind === "file" && item.info && captureStartVersion !== undefined) {
+					if (
+						valid &&
+						item.borrowedFrom === undefined &&
+						item.dependency.kind === "file" &&
+						item.info &&
+						captureStartVersion !== undefined &&
+						!containsAnyFilesystemPath(volatilePaths, item.physical)
+					) {
 						session.hostFileCache.set(item.physical, {
 							dependency: item.dependency,
 							dev: item.info.dev,
@@ -5894,6 +5959,7 @@ async function captureDependencies(
 						});
 					}
 				}
+				for (const dep of directHostNonFileDeps) add(dep);
 			}
 		}
 	}
