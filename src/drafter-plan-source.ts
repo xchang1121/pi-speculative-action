@@ -276,7 +276,9 @@ export function createDrafterPlanSource(
 					const contKey = stableValueHash(
 						members.map((m) => [m.action?.key ?? m.call.name, m.result?.key ?? ""]),
 					);
-					if ((continued.get(contKey)?.branches ?? 0) >= 1) return;
+					const scopedContSignal = turn.continuationSignalFor?.(contKey);
+					const activeContSignal = scopedContSignal ? AbortSignal.any([contSignal, scopedContSignal]) : contSignal;
+					if (activeContSignal.aborted || (continued.get(contKey)?.branches ?? 0) >= 1) return;
 					const context = continuationContext(
 						batch.context,
 						message,
@@ -291,7 +293,7 @@ export function createDrafterPlanSource(
 					await draft(
 						turn,
 						{ ...batch, context },
-						contSignal,
+						activeContSignal,
 						group + "/" + calls.map((c) => c.id).join(",") + "/" + depth,
 						depth + 1,
 						nextAfter,
@@ -322,7 +324,7 @@ export function createDrafterPlanSource(
 		branchCount = 1,
 		expandableBranches = branchCount,
 	) => {
-		const basePeerSignal = turn.continuationSignal ?? turn.signal;
+		const basePeerSignal = turn.continuationSignalFor?.(contKey) ?? turn.continuationSignal ?? turn.signal;
 		const peerSignal = refutedSignals?.length ? AbortSignal.any([basePeerSignal, ...refutedSignals]) : basePeerSignal;
 		const batch = await prepare(turn);
 		if (!batch || peerSignal.aborted || llmSignal?.aborted || batch.budgetPolicy.drafterMaxDepth < 1) return;

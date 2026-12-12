@@ -1059,3 +1059,46 @@ test("effect-free exclusive branches unwind dependent continuations to root whil
 		await gw.dispose();
 	} finally { await session.close(); }
 });
+test("finishTurn aborts refuted partial continuations while keeping exact-matching batch continuations alive", async () => {
+	const dir = await directories.create();
+	await writeFile(path.join(dir, "a.txt"), "alpha\n");
+	await writeFile(path.join(dir, "b.txt"), "beta\n");
+	const reader = createReadTool(dir);
+	const signals: { readonly turn: string; readonly calls: number; readonly signal: AbortSignal }[] = [];
+	const host = systemHost(dir, [reader], {
+		executionWorlds: [resourceWorld()],
+		getSettings: () => ({ enabled: true, drafterEnabled: true, drafterMaxDepth: 1, candidateLimit: 1, patternAware: { enabled: false } }),
+		complete: async (_model, context, opts) => {
+			const last = context.messages.at(-1);
+			if (opts?.continuation && last?.role === "toolResult") {
+				const turnCount = context.messages.filter((m) => m.role === "toolResult").length;
+				signals.push({ turn: String(context.messages.length), calls: turnCount, signal: opts.signal! });
+				await new Promise<void>((resolve) => {
+					if (opts.signal?.aborted) resolve();
+					else opts.signal?.addEventListener("abort", () => resolve(), { once: true });
+				});
+			}
+			return assistantMessage();
+		},
+	});
+	try {
+		await host.start("t1");
+		const p1 = await host.preview("read", { path: "a.txt" });
+		await p1?.completion;
+		await host.execute("read", { path: "a.txt" });
+		await host.execute("read", { path: "b.txt" });
+		expect(signals).toHaveLength(1);
+		expect(signals[0]!.signal.aborted).toBe(false);
+		await host.finish();
+		// Partial [a.txt] continuation is refuted because t1 actually executed [a.txt, b.txt].
+		expect(signals[0]!.signal.aborted).toBe(true);
+		await host.start("t2");
+		const p2 = await host.preview("read", { path: "a.txt" });
+		await p2?.completion;
+		await host.execute("read", { path: "a.txt" });
+		expect(signals).toHaveLength(2);
+		await host.finish();
+		// Exact-matching [a.txt] continuation survives finishTurn into t3.
+		expect(signals[1]!.signal.aborted).toBe(false);
+	} finally { await host.dispose(); }
+});

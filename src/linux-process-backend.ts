@@ -654,7 +654,10 @@ export class LinuxProcessReuseBackend {
 	private nativeRetirement?: Promise<void>;
 	private readonly handoffs: ProcessHandoffRegistry<NativeProcessInvocation>;
 	private readonly actorPublications = new PendingTasks();
-	private readonly pendingActorCommands = new Map<string, Set<Promise<void>>>();
+	private readonly pendingActorCommands = new Map<
+		string,
+		Set<{ readonly promise: Promise<void>; prioritized: boolean; readonly prioritize: PromiseWithResolvers<void> }>
+	>();
 	private readonly actorPublicationController = new AbortController();
 	private readonly unadoptableWeakKeys: BoundedRecencyMap<string, string>;
 	private readonly counters: MutableLinuxProcessReuseMetrics = emptyWorldReuseMetrics();
@@ -821,11 +824,21 @@ export class LinuxProcessReuseBackend {
 	}
 	/** Wait for any off-critical-path Actor provenance publications to settle. */
 	async flushActorPublications(signal?: AbortSignal): Promise<void> {
+		for (const group of this.pendingActorCommands.values())
+			for (const entry of group) {
+				entry.prioritized = true;
+				entry.prioritize.resolve();
+			}
 		await waitForCompletion(this.actorPublications.drain(), signal);
 	}
 	private async flushActorPublicationsFor(command: string, signal?: AbortSignal): Promise<void> {
 		const pending = this.pendingActorCommands.get(command);
-		if (pending?.size) await waitForCompletion(Promise.allSettled([...pending]), signal);
+		if (!pending?.size) return;
+		for (const entry of pending) {
+			entry.prioritized = true;
+			entry.prioritize.resolve();
+		}
+		await waitForCompletion(Promise.allSettled([...pending].map((entry) => entry.promise)), signal);
 	}
 	/** The issued operation owns its launch context independently of the enclosing tool's implementation. */
 	bindingAvailable(binding: ProcessExecutionBinding): boolean {
@@ -1299,8 +1312,13 @@ export class LinuxProcessReuseBackend {
 				ended = performance.now();
 			}
 			const activeTrace = trace;
+			const pubGate = { prioritized: false, prioritize: Promise.withResolvers<void>() };
+			const yieldToForeground = async () => {
+				if (pubGate.prioritized) return;
+				await Promise.race([waitForForegroundDrain(publishSignal), pubGate.prioritize.promise]);
+			};
 			const finishObservation = async () => {
-			await waitForForegroundDrain(publishSignal);
+			await yieldToForeground();
 			const platformFingerprint = prototype?.platformFingerprint ?? (await this.resolvePlatformFingerprint());
 			const snapshotTrace = (recordedChildren.length || canAdopt) && !publishSignal.aborted ? await activeTrace.read() : undefined;
 			if (snapshotTrace) finalTraceSource = { ...activeTrace, read: () => Promise.resolve(snapshotTrace) };
@@ -1340,6 +1358,7 @@ export class LinuxProcessReuseBackend {
 						if (realWrite) writesByPid.set(write.pid, Math.max(writesByPid.get(write.pid) ?? -Infinity, write.at));
 					}
 				}
+				await yieldToForeground();
 				const wholeEphemeral =
 					canAdopt && output!.captureComplete !== false && writesByPid.size > 0 && snapshotTrace
 						? await verifyEphemeralPaths(await findEphemeralSubtreeWrites(snapshotTrace, stableDevices, undefined, publishSignal), view)
@@ -1417,6 +1436,8 @@ export class LinuxProcessReuseBackend {
 					const preparedChildren = await mapFilesystem(
 						publishCandidates,
 						async (entry): Promise<PreparedActorProcess | undefined> => {
+							if (publishSignal.aborted || replayed.has(entry.pid)) return undefined;
+							await yieldToForeground();
 							if (publishSignal.aborted || replayed.has(entry.pid)) return undefined;
 							try {
 								const events = snapshotTrace.journal(entry.pid);
@@ -1500,6 +1521,7 @@ export class LinuxProcessReuseBackend {
 				const willAttemptPublish =
 					canAdopt && Boolean(prototype) && output!.captureComplete !== false && wholeReplayed !== undefined;
 				const hasWorkspaceInputs = Boolean(files) && (actorWorkspaceFiles.size > 0 || readsWorkspace(observation));
+				await yieldToForeground();
 				const workspaceFiles = hasWorkspaceInputs
 					? await this.captureActorFiles(
 							observation, options.sourceRoot, files!, proof!,
@@ -1521,6 +1543,7 @@ export class LinuxProcessReuseBackend {
 					}
 				}
 				if (preparedCertificates.length || (hasWorkspaceInputs && files)) {
+					await yieldToForeground();
 					await this.store.withPublication(async () => {
 						if (hasWorkspaceInputs && files) await this.publishFileInputs(files, undefined, view);
 						for (const item of preparedCertificates) {
@@ -1567,6 +1590,7 @@ export class LinuxProcessReuseBackend {
 				const ownedTrace = trace;
 				const ownedFiles = files;
 				const commandKey = request.command;
+				let pubEntry!: { readonly promise: Promise<void>; prioritized: boolean; readonly prioritize: PromiseWithResolvers<void> };
 				const pubTask = withRetainedFilesystemReadView(() => finishObservation())
 					.catch((error) => {
 						this.setError(undefined, `actor_observation:${errorMessage(error)}`);
@@ -1579,14 +1603,22 @@ export class LinuxProcessReuseBackend {
 						await Promise.resolve(ownedTrace?.[Symbol.asyncDispose]()).catch(() => undefined);
 						await Promise.resolve(ownedFiles?.[Symbol.asyncDispose]()).catch(() => undefined);
 						const group = this.pendingActorCommands.get(commandKey);
-						group?.delete(pubTask);
+						group?.delete(pubEntry);
 						if (group && !group.size) this.pendingActorCommands.delete(commandKey);
 					});
+				pubEntry = {
+					promise: pubTask,
+					get prioritized() { return pubGate.prioritized; },
+					set prioritized(v: boolean) { pubGate.prioritized = v; },
+					prioritize: pubGate.prioritize,
+				};
 				let group = this.pendingActorCommands.get(commandKey);
 				if (!group) this.pendingActorCommands.set(commandKey, (group = new Set()));
-				group.add(pubTask);
+				group.add(pubEntry);
 				void this.actorPublications.track(pubTask);
 			} else {
+				pubGate.prioritized = true;
+				pubGate.prioritize.resolve();
 				await finishObservation();
 			}
 		} catch (error) {

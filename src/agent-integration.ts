@@ -34,6 +34,7 @@ import type {
 	WorldCheckpoint,
 } from "./execution-world.ts";
 import {
+	canonicalToolObservation,
 	isRegisteredExecutionWorld,
 	ToolExecutionGateway,
 	UNRESTRICTED_PROCESS_EFFECTS,
@@ -1042,7 +1043,16 @@ function assembleAgentExecutionHost(
 	const terminalTurns = new WeakSet<GeneratorTurn>();
 	const finalizedOutputs = new WeakMap<GeneratorTurn, readonly ActionKey[]>();
 	const continuationControllers = new Map<number, AbortController>();
+	const turnContinuations = new WeakMap<GeneratorTurn, Map<string, AbortController>>();
+	const turnActualObservations = new WeakMap<GeneratorTurn, Array<readonly [string, string]>>();
 	const turnSequences = new WeakMap<GeneratorTurn, number>();
+	const abortTurnContinuation = (turn: GeneratorTurn, contKey: string) => {
+		const map = turnContinuations.get(turn);
+		const ctrl = map?.get(contKey);
+		if (!ctrl) return;
+		map!.delete(contKey);
+		ctrl.abort();
+	};
 	const ownForTurn = (turn: GeneratorTurn, id: string) => {
 		let ids = turnHandles.get(turn);
 		if (!ids) turnHandles.set(turn, (ids = new Set()));
@@ -1144,6 +1154,18 @@ function assembleAgentExecutionHost(
 			data,
 			signal,
 			continuationSignal,
+			continuationSignalFor: (contKey: string) => {
+				let map = turnContinuations.get(turn);
+				if (!map) turnContinuations.set(turn, (map = new Map()));
+				let ctrl = map.get(contKey);
+				if (!ctrl) {
+					ctrl = new AbortController();
+					map.set(contKey, ctrl);
+					if (continuationSignal.aborted) ctrl.abort();
+					else continuationSignal.addEventListener("abort", () => ctrl!.abort(), { once: true });
+				}
+				return ctrl.signal;
+			},
 			session: turnSession,
 			settings,
 			async issue(prediction, opts = {}) {
@@ -1517,6 +1539,17 @@ function assembleAgentExecutionHost(
 						turn,
 					);
 				}
+			const executedObs = turnActualObservations.get(turn);
+			const actualContKey = !terminal && executedObs?.length ? stableValueHash(executedObs) : undefined;
+			const contMap = turnContinuations.get(turn);
+			if (contMap) {
+				for (const [contKey, contCtrl] of [...contMap]) {
+					if (terminal || !actualContKey || contKey !== actualContKey) {
+						contMap.delete(contKey);
+						contCtrl.abort();
+					}
+				}
+			}
 			for (const [startSeq, contCtrl] of continuationControllers) {
 				if (
 					terminal
@@ -1597,6 +1630,14 @@ function assembleAgentExecutionHost(
 								) {
 									let batch = completedPreviews.get(turn);
 									if (!batch) completedPreviews.set(turn, (batch = new Map()));
+									if (batch.size > 0) {
+										abortTurnContinuation(
+											turn,
+											stableValueHash(
+												[...batch.values()].map((p) => [p.key.key, canonicalToolObservation(p.output, p.key).key]),
+											),
+										);
+									}
 									batch.set(input.id ?? issued.run.runID, {
 										...issued,
 										output: completion.output,
@@ -1769,6 +1810,11 @@ function assembleAgentExecutionHost(
 					} else credit();
 				}
 				lastActor.set(turnID, identity);
+				if (turn) {
+					let executed = turnActualObservations.get(turn);
+					if (!executed) turnActualObservations.set(turn, (executed = []));
+					executed.push([action?.key ?? call.tool, canonicalToolObservation(result.output, action).key]);
+				}
 
 				const settlement: AgentRuntimeEvents["actor_settled"]["settlement"] = {
 					actorAction: identity,
@@ -1854,7 +1900,18 @@ function assembleAgentExecutionHost(
 			finalizedOutputs.set(turn, finalizedActions);
 			const turnSeq = turnSequences.get(turn);
 			if (turnSeq !== undefined) {
-				for (const [startSeq, contCtrl] of continuationControllers) {
+				const executedObs = turnActualObservations.get(turn);
+			const actualContKey = !terminal && executedObs?.length ? stableValueHash(executedObs) : undefined;
+			const contMap = turnContinuations.get(turn);
+			if (contMap) {
+				for (const [contKey, contCtrl] of [...contMap]) {
+					if (terminal || !actualContKey || contKey !== actualContKey) {
+						contMap.delete(contKey);
+						contCtrl.abort();
+					}
+				}
+			}
+			for (const [startSeq, contCtrl] of continuationControllers) {
 					if (startSeq < turnSeq) {
 						contCtrl.abort();
 						continuationControllers.delete(startSeq);

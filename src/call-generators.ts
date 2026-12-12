@@ -38,6 +38,8 @@ export interface GeneratorTurn extends RuntimeTurnContext<AgentStartInput, Agent
 	readonly signal: AbortSignal;
 	/** Stays active through the next turn so validated depth>=1 continuations are not aborted at turn_end. */
 	readonly continuationSignal?: AbortSignal;
+	/** Per-continuation signal aborted immediately when this turn finishes with a different executed batch. */
+	continuationSignalFor?(contKey: string): AbortSignal;
 	readonly session: ExecutionSession<ToolSettlement>;
 	issue(
 		prediction: Prediction,
