@@ -527,8 +527,8 @@ export interface HeldObservation {
 	readonly sourceRoot: string;
 	readonly scope?: ExecutionScope;
 	readonly signal?: AbortSignal;
-	/** Synchronous non-barrier pre-check before acquiring the stop-the-world descriptor barrier. */
-	readonly probe?: (process: HeldExecProcess) => HeldExecDecision | undefined;
+	/** Non-barrier pre-check before acquiring the stop-the-world descriptor barrier. */
+	readonly probe?: (process: HeldExecProcess) => HeldExecDecision | Promise<HeldExecDecision | undefined> | undefined;
 	readonly decide: (process: HeldExecProcess) => Promise<HeldExecDecision>;
 	readonly descriptors?: boolean;
 	readonly skipRoot?: boolean;
@@ -691,6 +691,14 @@ export class LinuxHeldExecBoundary {
 		if (this.closing) throw new Error("native observation is closing");
 		const execution = randomBytes(24).toString("hex");
 		const controller = new AbortController();
+		const canonicalSourceRoot = (() => {
+			if (!options.sourceRoot) return undefined;
+			try {
+				return realpathSync(options.sourceRoot);
+			} catch {
+				return path.resolve(options.sourceRoot);
+			}
+		})();
 		const observer = startupScope.exit(() =>
 			spawn(this.observerBinary, ["--attach"], {
 				stdio: ["pipe", "pipe", "ignore", gate],
@@ -701,6 +709,7 @@ export class LinuxHeldExecBoundary {
 					PI_SPEC_HELD_EXEC_ID: execution,
 					...(options.descriptors ? { PI_SPEC_HELD_EXEC_DESCRIPTORS: "1" } : {}),
 					...(options.skipRoot ? { PI_SPEC_HELD_EXEC_ROOT: "skip" } : {}),
+					...(canonicalSourceRoot ? { PI_SPEC_HELD_EXEC_SOURCE_ROOT: canonicalSourceRoot } : {}),
 				},
 			}),
 		);
@@ -799,12 +808,16 @@ export class LinuxHeldExecBoundary {
 			};
 			barrierUsed = request.probe ? "none" : active.barrier;
 			if (request.probe) {
-				const fast = active.probe?.(heldProcess);
-				if (fast && fast.kind === "continue" && !fast.observeCompletion) {
+				const fast = await active.probe?.(heldProcess);
+				active.signal.throwIfAborted();
+				if (fast && fast.kind === "continue") {
 					decision = fast;
 					completedAt = performance.now();
 					outcome = "continued";
-					return void socket.end("C\n");
+					if (!fast.observeCompletion) return void socket.end("C\n");
+					native = await observeCompletion(socket, fast.observeCompletion);
+					if (native) completedAt = native.startedAt;
+					return;
 				}
 				await writeProcessChannel(socket, Buffer.from("B\n"));
 				if ((await readLine(socket)) !== "R") return void socket.end();

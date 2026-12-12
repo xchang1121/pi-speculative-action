@@ -1105,6 +1105,42 @@ static int request_tracer(struct decision_job *job, unsigned code) {
 
 /* A nonnegative return keeps the connection until the continued tracee exits.
  */
+static int cwd_within_root(pid_t pid, const char *root) {
+  if (!root || !*root)
+    return 1;
+  char link_path[64];
+  char cwd[PATH_MAX];
+  if (snprintf(link_path, sizeof(link_path), "/proc/%ld/cwd", (long)pid) >= (int)sizeof(link_path))
+    return 1;
+  ssize_t len = readlink(link_path, cwd, sizeof(cwd) - 1);
+  if (len <= 0)
+    return 1;
+  cwd[len] = '\0';
+  size_t root_len = strlen(root);
+  while (root_len > 1 && root[root_len - 1] == '/')
+    root_len--;
+  if (root_len == 1 && root[0] == '/')
+    return cwd[0] == '/';
+  return (size_t)len >= root_len && !memcmp(cwd, root, root_len) &&
+         (cwd[root_len] == '\0' || cwd[root_len] == '/');
+}
+
+static int has_shared_files_sibling(struct traced_process *processes, struct traced_process *self) {
+#ifdef SYS_kcmp
+  for (struct traced_process *other = processes; other; other = other->next) {
+    if (other == self || other->historical || other->vforking || other->pid == self->pid)
+      continue;
+    long same = syscall(SYS_kcmp, self->pid, other->pid, KCMP_FILES, 0, 0);
+    if (same == 0 || (same < 0 && errno != ESRCH))
+      return 1;
+  }
+  return 0;
+#else
+  (void)processes;
+  (void)self;
+  return 1;
+#endif
+}
 
 static int actor_decision(struct decision_job *job) {
   if (!job->probe && scan_descriptors(job->pid, 1) != 0)
@@ -1135,6 +1171,8 @@ static int actor_decision(struct decision_job *job) {
     return -1;
   if (!strcmp(line, "F"))
     return -2;
+  if (!strcmp(line, "O"))
+    return connection;
   if (job->probe) {
     if (strcmp(line, "B"))
       return -1;
@@ -1150,9 +1188,9 @@ static int actor_decision(struct decision_job *job) {
       return -1;
     if (!strcmp(line, "F"))
       return -2;
+    if (!strcmp(line, "O"))
+      return connection;
   }
-  if (!strcmp(line, "O"))
-    return connection;
   unsigned code;
   size_t total;
   unsigned flags1 = 0, flags2 = 0;
@@ -1461,7 +1499,7 @@ static int attach_owned(pid_t root, long flags) {
 }
 
 static int trace(const char *socket_path, const char *token, const char *execution_id, int skip,
-                 unsigned skip_code, int descriptors, int skip_root) {
+                 unsigned skip_code, int descriptors, int skip_root, const char *source_root) {
   pid_t barrier = 0;
   sigset_t blocked;
   sigset_t original;
@@ -1738,8 +1776,12 @@ static int trace(const char *socket_path, const char *token, const char *executi
             item = processes;
             item->stop = TRACE_STOPPED;
           }
-          if (scan_descriptors(pid, 1) != 0)
+          if ((source_root && !cwd_within_root(pid, source_root)) || scan_descriptors(pid, 1) != 0)
             break;
+          if (descriptors && has_shared_files_sibling(processes, item)) {
+            item->pending = 1;
+            break;
+          }
           if (start_decision(item, socket_path, token, execution_id, 0, descriptors) == 0)
             goto held;
           break;
@@ -1919,10 +1961,11 @@ int main(int argc, char **argv) {
     char *id = getenv("PI_SPEC_HELD_EXEC_ID");
     char *descriptors = getenv("PI_SPEC_HELD_EXEC_DESCRIPTORS");
     char *skip = getenv("PI_SPEC_HELD_EXEC_ROOT");
+    char *source_root = getenv("PI_SPEC_HELD_EXEC_SOURCE_ROOT");
     if (!probe && (!socket || !token || !id))
       return 64;
     return trace(socket, token, id, probe, probe ? (unsigned)atoi(argv[2]) : 0,
-                 descriptors && !strcmp(descriptors, "1"), !!skip);
+                 descriptors && !strcmp(descriptors, "1"), !!skip, source_root);
   }
   if (argc >= 5 && (!strcmp(argv[1], "--exec") || !strcmp(argv[1], "--exec-closed-input")))
     return execute_stdio(argv[2], argv + 3, !strcmp(argv[1], "--exec-closed-input"));

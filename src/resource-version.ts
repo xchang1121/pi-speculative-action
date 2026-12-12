@@ -3878,6 +3878,19 @@ function directoryObjectSlot(names: readonly string[], view?: ResourceReadView) 
 			}
 		: {};
 }
+type SettledFingerprintMemo = {
+	readonly keyPath: string;
+	readonly resolved: string;
+	readonly payload: string | readonly string[];
+	readonly fingerprint: string;
+	readonly stamp: string;
+};
+const settledFingerprints = new Map<string, SettledFingerprintMemo>();
+function rememberSettledFingerprint(key: string, entry: SettledFingerprintMemo): void {
+	settledFingerprints.set(key, entry);
+	if (settledFingerprints.size > speculativeConfig().filesystem.maxDigestEntries)
+		settledFingerprints.delete(settledFingerprints.keys().next().value!);
+}
 async function fingerprintDependencies(
 	dependencies: ReadonlyArray<ResourceDependency>,
 	realRoot: string,
@@ -4017,11 +4030,27 @@ async function fingerprintDependencies(
 				const cached = cachedCapture(info, resolvedPath);
 				if (!cached) return undefined;
 				assertInside(realRoot, cached.realPath);
-				({ value, stamp } = fingerprintFile(cached, needStamp));
+				const memoKey = `c\0${statStamp(info)}`;
+				const hit = settledFingerprints.get(memoKey);
+				if (hit && hit.keyPath === keyPath && hit.resolved === identity && hit.payload === cached.hash) {
+					return { ...dependency, fingerprint: hit.fingerprint, stamp: needStamp ? hit.stamp : "", bytesRead: 0, filesRead: 0 };
+				}
+				const built = fingerprintFile(cached, true);
+				const fingerprint = digest({ path: keyPath, scope, value: built.value });
+				rememberSettledFingerprint(memoKey, { keyPath, resolved: identity, payload: cached.hash, fingerprint, stamp: built.stamp });
+				return { ...dependency, fingerprint, stamp: needStamp ? built.stamp : "", bytesRead: 0, filesRead: 0 };
 			} else if (scope === "names" && info.isDirectory()) {
 				const cached = cachedDirectoryNames(info, resolvedPath);
 				if (!cached) return undefined;
-				({ value, stamp } = fingerprintDirectory(info, resolvedPath, cached, [], needStamp));
+				const memoKey = `n\0${statStamp(info)}`;
+				const hit = settledFingerprints.get(memoKey);
+				if (hit && hit.keyPath === keyPath && hit.resolved === identity && hit.payload === cached) {
+					return { ...dependency, fingerprint: hit.fingerprint, stamp: needStamp ? hit.stamp : "", bytesRead: 0, filesRead: 0 };
+				}
+				const built = fingerprintDirectory(info, resolvedPath, cached, [], true);
+				const fingerprint = digest({ path: keyPath, scope, value: built.value });
+				rememberSettledFingerprint(memoKey, { keyPath, resolved: identity, payload: cached, fingerprint, stamp: built.stamp });
+				return { ...dependency, fingerprint, stamp: needStamp ? built.stamp : "", bytesRead: 0, filesRead: 0 };
 			} else {
 				return undefined;
 			}

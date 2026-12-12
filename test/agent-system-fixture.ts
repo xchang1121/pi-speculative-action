@@ -10,7 +10,6 @@ import { createResourceSnapshotExecutionWorld } from "../src/agent-execution-wor
 import { PI_ACTION_SEMANTICS } from "../src/action-semantics.ts";
 import { resolvePiToolInvocation } from "../src/pi-tool-invocation.ts";
 import type { MaterializedSpeculativeCandidate, SpeculativeActionEvent } from "../src/settlement.ts";
-import type { ToolComputationTiming } from "../src/task-timing.ts";
 import { testModel } from "./model.ts";
 
 type SystemEvent<Type extends SpeculativeActionEvent<string>["type"]> = Extract<
@@ -151,10 +150,4 @@ export function systemHost(
 		finish: (terminal = false) => host.finishTurn(turnID, terminal),
 		dispose: () => host.dispose(),
 	};
-}
-
-export function expectHiddenCompute(timing: ToolComputationTiming, consumed: boolean) {
-	if (consumed) expect(timing.hiddenComputeMs).toBeGreaterThan(0);
-	else expect(timing.hiddenComputeMs).toBe(0);
-	expect(timing.hiddenComputeMs).toBeLessThanOrEqual(timing.toolComputeMs!);
 }

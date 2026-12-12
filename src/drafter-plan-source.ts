@@ -289,7 +289,6 @@ export function createDrafterPlanSource(
 						settled
 							.filter((item): item is CompletedCall => Boolean(item && item.effect !== "observation" && !item.effectFree))
 							.at(-1)?.run.runID ?? after;
-					const expandableCount = clampCandidateLimit(turn.settings.candidateLimit ?? DEFAULTS.candidateLimit);
 					await draft(
 						turn,
 						{ ...batch, context },
@@ -299,7 +298,7 @@ export function createDrafterPlanSource(
 						nextAfter,
 						allowCascade,
 						undefined,
-						expandableCount,
+						1,
 					);
 				};
 				void continueAfterActual().catch(() => {});
@@ -322,7 +321,6 @@ export function createDrafterPlanSource(
 		llmSignal?: AbortSignal,
 		refutedSignals?: readonly AbortSignal[],
 		branchCount = 1,
-		expandableBranches = branchCount,
 	) => {
 		const basePeerSignal = turn.continuationSignalFor?.(contKey) ?? turn.continuationSignal ?? turn.signal;
 		const peerSignal = refutedSignals?.length ? AbortSignal.any([basePeerSignal, ...refutedSignals]) : basePeerSignal;
@@ -366,7 +364,7 @@ export function createDrafterPlanSource(
 					after,
 					false,
 					llmSignal,
-					Math.max(branches, expandableBranches),
+					branches,
 				);
 			}),
 		);
@@ -414,7 +412,6 @@ export function createDrafterPlanSource(
 				undefined,
 				refutedSignals,
 				count,
-				maxBranches,
 			);
 		},
 	};

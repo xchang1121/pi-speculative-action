@@ -692,7 +692,13 @@ export async function evaluateResourceQuery<Output>(
 								completed = true;
 							} finally {
 								await TimelineInterval.outside(async () => {
-									if (!completed && !transfer) return;
+									if (!completed && !transfer) {
+										if (captured?.view?.retained && session && captured.observations.size) {
+											captured.view.seal();
+											session.publishBackground(captured, undefined, []);
+										}
+										return;
+									}
 									try {
 										let bytes = captured?.view?.bytes ?? 0;
 										captured?.view?.seal();
@@ -709,16 +715,21 @@ export async function evaluateResourceQuery<Output>(
 												if (!inputs && token === initial && coveredBy(captured, selected)) continue;
 												if (!selected.view?.retained) {
 													if (coveredBy(captured, selected)) continue;
-													let target = coalescedProofs.find(
-														(c) =>
-															sameScope(c, selected) &&
-															![...selected.observations].some(([k, obs]) => {
-																const ex = c.observations.get(k);
-																return ex && (ex.fingerprint !== obs.fingerprint || ex.stamp !== obs.stamp);
-															}),
-													);
-													if (!target) coalescedProofs.push((target = { ...selected, observations: new Map(), view: undefined }));
-													for (const [key, obs] of selected.observations) target.observations.set(key, obs);
+													let target = coalescedProofs.length
+														? coalescedProofs.find(
+																(c) =>
+																	sameScope(c, selected) &&
+																	![...selected.observations].some(([k, obs]) => {
+																		const ex = c.observations.get(k);
+																		return ex && (ex.fingerprint !== obs.fingerprint || ex.stamp !== obs.stamp);
+																	}),
+															)
+														: undefined;
+													if (!target) {
+														coalescedProofs.push({ ...selected, observations: new Map(selected.observations), view: undefined });
+													} else {
+														for (const [key, obs] of selected.observations) target.observations.set(key, obs);
+													}
 													continue;
 												}
 												const metadataBytes = retainMetadata
