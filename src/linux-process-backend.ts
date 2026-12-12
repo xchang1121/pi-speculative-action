@@ -2209,6 +2209,7 @@ export class LinuxProcessReuseBackend {
 		domain.watch([path.join(processRoot, "private")]);
 		if (workspaceDomain) allocation.defer(input.workspace.structure.retain!(workspaceDomain));
 		const inputsRoot = path.join(processRoot, "private", "writes", "inputs");
+		const knownInputInodes = new Map<string, string>();
 		const privateStructure = allocation.adopt(
 			new WorkspaceStructureCapture(
 				upper,
@@ -2219,11 +2220,15 @@ export class LinuxProcessReuseBackend {
 						const counts = new Map<string, number>();
 						if (!keys.length) return counts;
 						await mapFilesystem(keys, async (key) => {
-							const info = await lstat(path.join(inputsRoot, key, "working"), { bigint: true }).catch(
-								() => undefined,
-							);
-							if (!info?.isFile()) return;
-							const object = `${info.dev}:${info.ino}`;
+							let object = knownInputInodes.get(key);
+							if (object === undefined) {
+								const info = await lstat(path.join(inputsRoot, key, "working"), { bigint: true }).catch(
+									() => undefined,
+								);
+								if (!info?.isFile()) return;
+								object = `${info.dev}:${info.ino}`;
+								knownInputInodes.set(key, object);
+							}
 							counts.set(object, (counts.get(object) ?? 0) + 1);
 						});
 						return counts;
@@ -3398,7 +3403,16 @@ export class LinuxProcessReuseBackend {
 								this.handoffs.complete(weakKey, work);
 								recordHostUnadoptable(reason);
 							}
-							if (
+							if (!outlet && earlyBlockingTaints.length > 0) {
+								if (structuralObservation.complete && external.proof.kind === "complete")
+									own.observation = structuralObservation;
+								if (effects.effects.length || external.changes.length)
+									session.workspace.processCoverage?.observeWrite();
+								this.add(session, "tainted");
+								if (!session.metrics.lastError)
+									this.setError(session, `tainted:${earlyBlockingTaints.join(",")}`);
+								reusable = false;
+							} else if (
 								outlet &&
 								!session.adoptable &&
 								(!observation.complete || earlyBlockingTaints.length > 0)
@@ -3504,11 +3518,18 @@ export class LinuxProcessReuseBackend {
 											recordHostUnadoptable(`top_evidence:${reason}`);
 										} else if (reason.startsWith("mutable:")) {
 											const hostTarget = reason.slice("mutable:".length);
-											try {
-												if (lstatSync(hostTarget, { bigint: true }).isFile())
+											if (!containsAnyFilesystemPath(speculativeConfig().processReuse.volatilePaths, hostTarget)) {
+												let inPrivateUpper = false;
+												try {
+													lstatSync(path.join(privateUpper(session), hostTarget.slice(1)), { bigint: true });
+													inPrivateUpper = true;
+												} catch {
+													/* Not shadowed in private/upper; enclosing seal cannot prove this host path. */
+												}
+												if (!inPrivateUpper) {
 													recordHostUnadoptable(`top_evidence:${reason}`);
-											} catch {
-												/* Private session-created temp file (e.g. /tmp/cc*.o) is owned by parent. */
+													if (session.invocation) markSessionUnadoptable(session, `top_evidence:${reason}`);
+												}
 											}
 										}
 									}
@@ -4633,12 +4654,17 @@ async function rememberLiveWorkspaceFiles(
 				}
 				if (files.remainingEntries <= 0 || bytes > files.remainingBytes) return;
 				const takenAtMs = Date.now();
-				const captured = await captureFileContent(physical, bytes, files.contents, { stat: ovlStat }, signal);
-				const confirmedHostStat = sourceIdentity(captured.stat);
-				if (!confirmedHostStat) return;
+				const captured = await captureFileContent(
+					logical,
+					bytes,
+					files.contents,
+					{ stat: hostStat, realPath: logical },
+					signal,
+				);
+				if (!sameFilesystemIdentity(captured.stat, hostStat)) return;
 				if (expectedDigest && contentDigest(captured.content) !== expectedDigest) return;
-				if (settledFilesystemStat(confirmedHostStat, takenAtMs, logical))
-					rememberCapture({ identity: fileIdentity(confirmedHostStat), hash: captured.hash }, takenAtMs);
+				if (settledFilesystemStat(captured.stat, takenAtMs, logical))
+					rememberCapture({ identity: fileIdentity(captured.stat), hash: captured.hash }, takenAtMs);
 				files.remember(logical, captured);
 			} catch {
 				signal?.throwIfAborted();

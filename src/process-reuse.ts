@@ -704,6 +704,8 @@ export type ProcessReusePlan =
 /** BuildXL-style weak pathset lookup followed by eager current-world strong validation. */
 export class ProcessReusePlanner {
 	private readonly store: ProvenanceCertificateStore;
+	/** Watched failing dependency per certificate: checked first for O(1) stale rejection, cleared if valid again. */
+	private readonly staleWitnesses = new Map<Sha256Digest, DynamicDependency>();
 	constructor(options: { readonly store: ProvenanceCertificateStore }) {
 		this.store = options.store;
 	}
@@ -789,9 +791,25 @@ export class ProcessReusePlanner {
 					return "need_scope";
 				}
 				metrics.pathsetsValidated++;
-				observation = await validate(evidence, { ...request.validation, acceptedTaints, signal, failFast: true });
-				metrics.filesRead += observation.filesRead;
-				metrics.bytesRead += observation.bytesRead;
+				const witness = this.staleWitnesses.get(certificate.id);
+				if (witness) {
+					observation = await validate(
+						{ complete: true, dependencies: [witness], taints: evidence.taints },
+						{ ...request.validation, acceptedTaints, signal, failFast: true },
+					);
+					metrics.filesRead += observation.filesRead;
+					metrics.bytesRead += observation.bytesRead;
+					if (observation.status !== "stale") {
+						this.staleWitnesses.delete(certificate.id);
+						observation = await validate(evidence, { ...request.validation, acceptedTaints, signal, failFast: true });
+						metrics.filesRead += observation.filesRead;
+						metrics.bytesRead += observation.bytesRead;
+					}
+				} else {
+					observation = await validate(evidence, { ...request.validation, acceptedTaints, signal, failFast: true });
+					metrics.filesRead += observation.filesRead;
+					metrics.bytesRead += observation.bytesRead;
+				}
 			}
 			if (observation.status === "indeterminate") {
 				reasons.add("validation_indeterminate");
@@ -799,6 +817,16 @@ export class ProcessReusePlanner {
 				return;
 			}
 			if (observation.status === "stale") {
+				if (observation.changed.length) {
+					const changedPath = observation.changed[0]!;
+					const failed = evidence.dependencies.find((dep) => "path" in dep && dep.path === changedPath);
+					if (failed) {
+						this.staleWitnesses.delete(certificate.id);
+						this.staleWitnesses.set(certificate.id, failed);
+						while (this.staleWitnesses.size > this.store.limits.maxCertificates)
+							this.staleWitnesses.delete(this.staleWitnesses.keys().next().value!);
+					}
+				}
 				for (const changed of observation.changed) changedDependencies.add(changed);
 				reasons.add("dependency_changed");
 				return;

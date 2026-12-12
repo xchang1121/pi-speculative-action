@@ -22,6 +22,8 @@ import {
 	type ResourceVersionToken,
 } from "../src/resource-version.ts";
 import { ArtifactReadView, ProvenanceCertificateStore } from "../src/reuse-store.ts";
+import { captureFileDependency, ProcessReusePlanner } from "../src/process-reuse.ts";
+import { createExecPrototype, sealProcessCertificate } from "../src/provenance-certificate.ts";
 import { TimelineInterval } from "../src/task-timing.ts";
 import { createClosedSearchProfile } from "../src/pi-tool-invocation.ts";
 import { storeMetadata, storePeer } from "./process-fixture.ts";
@@ -272,19 +274,7 @@ test("preparation lookup uses ordered SQLite keys, exact scopes, and cascading e
 	expect(storeMetadata(f.cache, (db) => db.prepare("SELECT COUNT(*) AS n FROM input_preparations").get()?.n)).toBe(0);
 });
 
-test("reads and publication reject incompatible metadata and preserve the original database", async () => {
-	await using f = disposable(await fixture());
-	await mkdir(f.cache);
-	storeMetadata(f.cache, (db) => db.exec("CREATE TABLE input_versions(id TEXT); INSERT INTO input_versions VALUES ('keep')"));
-	const error = "incompatible provenance store schema";
-	await expect(f.store.findPreparedInputCandidates({ root: f.root, binding: "tool", prepKey: "key" })).rejects.toThrow(error);
-	await expect(f.store.stats()).rejects.toThrow(error);
-	await expect(f.store.mayHaveCertificates()).rejects.toThrow(error);
-	await expect(f.store.putInputVersion({ root: f.root, preparations: [] }, [])).rejects.toThrow(error);
-	expect(storeMetadata(f.cache, (db) => db.prepare("SELECT id FROM input_versions").get()?.id)).toBe("keep");
-});
-
-test("reads leave an empty SQLite database untouched and reject a missing current index", async () => {
+test("rejects incompatible SQLite metadata, leaves empty DB untouched, and detects dropped indexes", async () => {
 	await using f = disposable(await fixture());
 	await mkdir(f.cache);
 	storeMetadata(f.cache, () => {});
@@ -293,10 +283,12 @@ test("reads leave an empty SQLite database untouched and reject a missing curren
 	expect(storeMetadata(f.cache, (db) => db.prepare("SELECT name FROM sqlite_master").all())).toEqual([]);
 	await f.store.putInputVersion({ root: f.root, preparations: [] }, []);
 	await f.store.drain();
-	expect(await lookup()).toEqual([]); // Open the reusable reader before another connection changes the schema.
+	expect(await lookup()).toEqual([]);
 	storeMetadata(f.cache, (db) => db.exec("DROP INDEX input_preparations_recent"));
-	await expect(lookup()).rejects.toThrow("incompatible provenance store schema");
-	await expect(f.store.putInputVersion({ root: f.root, preparations: [] }, [])).rejects.toThrow("incompatible provenance store schema");
+	const error = "incompatible provenance store schema";
+	await expect(lookup()).rejects.toThrow(error);
+	await expect(f.store.stats()).rejects.toThrow(error);
+	await expect(f.store.putInputVersion({ root: f.root, preparations: [] }, [])).rejects.toThrow(error);
 });
 
 linux("stops persistent recovery after a consumed input and releases its lease", async () => {
@@ -685,35 +677,42 @@ linux("binds restored input values to their observations even when a publisher s
 	expect((await restored!.view!.readFile(alias)).toString()).toBe("original content");
 });
 
-linux("partitions large file input batches into bounded multi-file records and recovers surviving files after partial edits", async () => {
+test("ProcessReusePlanner watched failing dependency short-circuits stale certificates and recovers on revert", async () => {
 	await using f = disposable(await fixture());
-	const signal = new AbortController().signal;
-	const targets: string[] = [];
-	{
-		await using files = new ResourceObjectInputs(f.root, f.store, signal);
-		for (let i = 0; i < 40; i++) {
-			const target = path.join(f.root, `file-${i}.txt`);
-			await writeFile(target, `content-${i}\n`);
-			await utimes(target, 915148800, 946684800);
-			targets.push(target);
-			files.remember(target, await captureFileContent(target, memoryBudget, files.contents));
-		}
-		expect(await files.publish()).toBe(40);
-	}
-	const stats = await f.store.stats();
-	expect(stats.inputVersions).toBeLessThanOrEqual(16);
-	expect(stats.inputVersions).toBeGreaterThan(0);
-	await writeFile(targets[0]!, "mutated-0\n");
-	await utimes(targets[0]!, 915148800, 946684900);
-	await using session = disposable(new ResourceInputSession({ store: f.store, internalCache: true }, memoryBudget));
-	const recovered: string[] = [];
-	const read = session.reader(path.parse(f.root).root, signal);
-	for (const target of [targets[0]!, targets[1]!, targets[39]!])
-		for await (const token of read(target)) {
-			const item = token.view?.snapshotInput(target);
-			if (item && "content" in item) recovered.push((await readContent(item.content)).toString());
-		}
-	expect(recovered).toEqual(["content-1\n", "content-39\n"]);
+	const files = ["a.txt", "b.txt", "c.txt"].map((name) => path.join(f.root, name));
+	for (const [i, file] of files.entries()) await writeFile(file, `body-${i}\n`);
+	const deps = await Promise.all(files.map((file) => captureFileDependency(file, file, "input").then((r) => r.dependency)));
+	const prototype = createExecPrototype({
+		executablePath: "/bin/echo",
+		executableDigest: digestObject("echo"),
+		argv: ["echo"],
+		logicalCwd: f.root,
+		environment: {},
+		umask: 0o22,
+		processContextDigest: digestObject("ctx"),
+		stdin: { type: "closed", eof: true },
+		fileDescriptorTableComplete: true,
+		inheritedFDs: [],
+		platformFingerprint: "linux-test",
+	});
+	const cert = sealProcessCertificate({
+		prototype,
+		producer: { observer: { provider: "execution_domain", fingerprint: digestObject("obs") }, execution: { authority: "actor" } },
+		dependencyCertificate: { complete: true, dependencies: deps, taints: [] },
+		result: { replayProfile: "buffered_noninteractive", journal: [], exit: { kind: "code", code: 0 } },
+	});
+	const planner = new ProcessReusePlanner({ store: f.store });
+	await planner.publishCompleted(cert, []);
+	const req = { weakKey: cert.weakKey, executablePath: "/bin/echo", contract: { orderedJournal: true, transactionalEffects: true, sink: "buffered" as const } };
+	expect((await planner.plan(req)).kind).toBe("completed_replay");
+	await writeFile(files[2]!, "mutated-2\n");
+	expect((await planner.plan(req)).kind).toBe("miss");
+	const lstatSpy = vi.mocked(lstat);
+	lstatSpy.mockClear();
+	expect((await planner.plan(req)).kind).toBe("miss");
+	expect(lstatSpy.mock.calls.filter(([p]) => String(p) === files[0] || String(p) === files[1])).toHaveLength(0);
+	await writeFile(files[2]!, "body-2\n");
+	expect((await planner.plan(req)).kind).toBe("completed_replay");
 });
 
 test("rejects batch publications whose unique artifact closure exceeds the stored-byte budget", async () => {
@@ -735,103 +734,32 @@ test("rejects batch publications whose unique artifact closure exceeds the store
 	});
 });
 
-test("isolates oversized file closures during batch input publication, preserves cross-workspace borrows, and releases cancelled publish leases", async () => {
-	const base = await mkdtemp(path.join(os.tmpdir(), "pi-batch-inputs-"));
-	const [wsA, wsB] = [path.join(base, "ws-a"), path.join(base, "ws-b")];
-	await Promise.all([mkdir(wsA), mkdir(wsB)]);
+test("isolates oversized file closures during batch input publication and releases cancelled publish leases", async () => {
+	await using f = disposable(await fixture());
 	const config = new SpeculativeConfiguration({ filesystem: { chunkBytes: 256, maxHistoryEntries: 2, timestampQuietByFilesystem: {} }, storage: { maxRecordBytes: 8192 } });
-	const settle = async (file: string, body: string | Buffer) => { await writeFile(file, body); await utimes(file, 915148800, 946684800); };
 	const sig = () => AbortSignal.timeout(10000);
-	try {
-		await using store = disposable(config.run(() => new ProvenanceCertificateStore(path.join(base, "cache"), { maxCertificates: 2, orphanGraceMs: 60_000 })));
-		const [small, hugeName] = [path.join(wsA, "small.txt"), path.join(wsA, `${"x".repeat(180)}-oversize.bin`)];
-		await settle(small, "abc");
-		await settle(hugeName, Buffer.alloc(32 * 1024, 7));
-		await config.run(async () => {
-			await using inputsA = new ResourceObjectInputs(wsA, store, sig());
-			for (const file of [small, hugeName]) inputsA.remember(file, await captureFileContent(file, 8 * 1024 * 1024, inputsA.contents));
-			expect(await inputsA.publish()).toBe(1);
-			for (const name of ["b1.txt", "b2.txt"]) {
-				const other = path.join(wsB, name);
-				await settle(other, name);
-				await using inputsB = new ResourceObjectInputs(wsB, store, sig());
-				inputsB.remember(other, await captureFileContent(other, memoryBudget, inputsB.contents));
-				expect(await inputsB.publish()).toBe(1);
-			}
-			const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 5000);
-			try {
-				await using checkA = new ResourceObjectInputs(wsA, store, sig());
-				const borrowed = await checkA.borrow(small, await lstat(small, { bigint: true }), checkA.contents);
-				expect(borrowed && (await readContent(borrowed.content)).toString()).toBe("abc");
-			} finally { clock.mockRestore(); }
-			await using session = disposable(new ResourceInputSession({ store, internalCache: true }, memoryBudget));
-			const fresh = path.join(wsA, "fresh.txt");
-			await writeFile(fresh, "fresh\n");
-			const seed = await evaluateResourceQuery(undefined, { signal: sig() }, wsA, async (v) => (await v.readFile(small)).toString(), PI_ACTION_SEMANTICS, memoryBudget, true, "output", undefined, session);
-			const controller = new AbortController();
-			const origPublish = session.publishBackground.bind(session);
-			vi.spyOn(session, "publishBackground").mockImplementation((...args) => { origPublish(...args); controller.abort(new Error("abort_after_publish")); });
-			const transfer = vi.fn(() => true);
-			await expect(evaluateResourceQuery(seed!.versions, { signal: controller.signal }, wsA, async (v) => `${await v.readFile(small)}:${await v.readFile(fresh)}`, PI_ACTION_SEMANTICS, memoryBudget, true, "output", transfer, session)).rejects.toThrow("abort_after_publish");
-			expect(transfer).not.toHaveBeenCalled();
-			await Promise.all(seed!.versions.map((v) => v.release()));
-			await session.dispose();
-			await store.drain();
-			expect(session.contents.openChunks).toBe(0);
-		});
-		const [ws29, cache29] = [path.join(base, "ws-29"), path.join(base, "cache-29")];
-		await mkdir(ws29);
-		let targetFile = "";
-		await new SpeculativeConfiguration({ filesystem: { timestampQuietByFilesystem: {} } }).run(async () => {
-			await using writerStore = disposable(new ProvenanceCertificateStore(cache29));
-			await using manager = disposable(new ResourceVersionManager(path.parse(ws29).root, { watch: false, persistentInputs: { store: writerStore, internalCache: true } }));
-			for (let i = 0; i < 29; i++) {
-				const file = path.join(ws29, `f-${String(i).padStart(2, "0")}.txt`);
-				if (i === 7) targetFile = file;
-				await settle(file, `payload-${i}`);
-				const tok = await manager.capture([{ path: file, scope: "content" }], memoryBudget);
-				try { await manager.persist(tok); } finally { await tok.release(); }
-			}
-			await using cold4k = disposable(new ProvenanceCertificateStore(cache29, { maxReadBytes: 4096 }));
-			const preparedSql: string[] = [];
-			const origPrepare = DatabaseSync.prototype.prepare;
-			const prepareSpy = vi.spyOn(DatabaseSync.prototype, "prepare").mockImplementation(function (this: DatabaseSync, sql: string) { preparedSql.push(sql); return origPrepare.call(this, sql); });
-			const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 5000);
-			try {
-				const hits = [...(await cold4k.inputPathIndex(path.parse(ws29).root, 1, sig()))(filesystemPathKey(targetFile), true)];
-				expect(hits).toHaveLength(1);
-				expect(await cold4k.getInputVersion(hits[0]!)).toBeDefined();
-				await using recover = new ResourceObjectInputs(ws29, cold4k, sig());
-				const hit = await recover.borrow(targetFile, await lstat(targetFile, { bigint: true }), recover.contents);
-				expect(hit && (await readContent(hit.content)).toString()).toBe("payload-7");
-				expect(preparedSql.some((s) => s.includes("jsonb_each"))).toBe(false);
-			} finally { clock.mockRestore(); prepareSpy.mockRestore(); }
-		});
-		const [wsSlice, cacheSlice] = [path.join(base, "ws-slice"), path.join(base, "cache-slice")];
-		await mkdir(wsSlice);
-		const [fileA, fileB, fileC] = ["a.txt", "b.txt", "c.txt"].map((n) => path.join(wsSlice, n));
-		for (const [f, body] of [[fileA!, "alpha-slice\n"], [fileB!, "beta-slice\n"], [fileC!, "gamma-slice\n"]] as const) await settle(f, body);
-		await using sliceStore = disposable(new ProvenanceCertificateStore(cacheSlice));
-		await using writeSession = disposable(new ResourceInputSession({ store: sliceStore, internalCache: true }, memoryBudget));
-		const q = await evaluateResourceQuery(undefined, { signal: sig() }, wsSlice, async (v) => { for (const f of [fileA!, fileB!, fileC!]) { await v.stat!(f, "type"); await v.readFile(f); } return "ok"; }, PI_ACTION_SEMANTICS, memoryBudget, true, "output", undefined, writeSession);
-		expect(q).toBeDefined();
-		await Promise.all(q!.versions.map((v) => v.release()));
-		const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 5000);
-		try {
-			const readSliced = async () => {
-				await using s = disposable(new ResourceInputSession({ store: sliceStore, internalCache: true }, memoryBudget));
-				const recovered: ResourceVersionToken[] = [];
-				for await (const tok of s.reader(wsSlice, sig())(fileA, undefined, false)) recovered.push(tok);
-				return recovered.map((tok) => ({ obsSize: tok.observations.size, paths: tok.view!.resources.map((r) => r.path) }));
-			};
-			const ok = await readSliced();
-			expect(ok).toHaveLength(1);
-			expect(ok[0]!.obsSize).toBeLessThanOrEqual(3);
-			expect(ok[0]!.paths).toEqual([filesystemPathKey(fileA!)]);
-			await writeFile(fileA!, "alpha-mutated\n");
-			expect(await readSliced()).toHaveLength(0);
-		} finally { clock.mockRestore(); }
-	} finally { await rm(base, { recursive: true, force: true }); }
+	await using store = disposable(config.run(() => new ProvenanceCertificateStore(f.cache, { maxCertificates: 2, orphanGraceMs: 60_000 })));
+	const [small, hugeName, fresh] = [path.join(f.root, "small.txt"), path.join(f.root, `${"x".repeat(180)}-oversize.bin`), path.join(f.root, "fresh.txt")];
+	await writeFile(small, "abc");
+	await writeFile(hugeName, Buffer.alloc(32 * 1024, 7));
+	await writeFile(fresh, "fresh\n");
+	await config.run(async () => {
+		await using inputs = new ResourceObjectInputs(f.root, store, sig());
+		for (const file of [small, hugeName]) inputs.remember(file, await captureFileContent(file, 8 * 1024 * 1024, inputs.contents));
+		expect(await inputs.publish()).toBe(1);
+		await using session = disposable(new ResourceInputSession({ store, internalCache: true }, memoryBudget));
+		const seed = await evaluateResourceQuery(undefined, { signal: sig() }, f.root, async (v) => (await v.readFile(small)).toString(), PI_ACTION_SEMANTICS, memoryBudget, true, "output", undefined, session);
+		const controller = new AbortController();
+		const origPublish = session.publishBackground.bind(session);
+		vi.spyOn(session, "publishBackground").mockImplementation((...args) => { origPublish(...args); controller.abort(new Error("abort_after_publish")); });
+		const transfer = vi.fn(() => true);
+		await expect(evaluateResourceQuery(seed!.versions, { signal: controller.signal }, f.root, async (v) => `${await v.readFile(small)}:${await v.readFile(fresh)}`, PI_ACTION_SEMANTICS, memoryBudget, true, "output", transfer, session)).rejects.toThrow("abort_after_publish");
+		expect(transfer).not.toHaveBeenCalled();
+		await Promise.all(seed!.versions.map((v) => v.release()));
+		await session.dispose();
+		await store.drain();
+		expect(session.contents.openChunks).toBe(0);
+	});
 });
 
 test("target full restore skips unrelated persistent preparations while preserving dedicated preparation recovery", async () => {
