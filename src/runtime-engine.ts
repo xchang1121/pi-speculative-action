@@ -316,7 +316,7 @@ interface Entry<Output> extends CandidateStoreEntry {
 	cacheCharged?: boolean;
 	borrowedBytes?: number;
 	unadoptable?: string;
-	join?: <U>(promise: Promise<U>, signal?: AbortSignal) => Promise<U>;
+	join?: <U>(promise: Promise<U>, signal?: AbortSignal, foreground?: boolean) => Promise<U>;
 	actorWaitWatch?: (signal: AbortSignal) => (() => void) | void;
 	liveWatch?: () => void;
 	disposed?: boolean;
@@ -1031,10 +1031,12 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					lease = entry.work.acquire(this.nextID());
 					if (!lease) continue;
 				}
-				const waiting = await waitForCompletion(
-					entry.join ? entry.join(entry.work.completion, signal) : entry.work.completion,
-					signal,
-				);
+				const waitCandidate = () =>
+					waitForCompletion(
+						entry.join ? entry.join(entry.work.completion, signal, actor) : entry.work.completion,
+						signal,
+					);
+				const waiting = actor && !entry.join ? await withForegroundPriority(waitCandidate) : await waitCandidate();
 				if (waiting.status !== "completed" || waiting.value.status !== "succeeded" || signal.aborted)
 					continue;
 				const execution = waiting.value;

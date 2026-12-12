@@ -2143,6 +2143,8 @@ static int retire(struct domain *group) {
     return errno;
   /* The observer borrows the Actor tree. Returning it to the application's
    * parent domain must not cancel a native background process. */
+  if (!group->observing)
+    (void)write_value(group->path, "cgroup.freeze", "0");
   int error = write_value(group->path, group->observing ? "cgroup.freeze" : "cgroup.kill", "1");
   if (error && error != ENOENT)
     return error;
@@ -2490,6 +2492,13 @@ static int respond(struct pi_domain_packet *message, const struct ucred *peer, p
   }
   if (message->operation == PI_DOMAIN_CLOSE)
     return message->count ? EINVAL : retire(group);
+  if (message->operation == PI_DOMAIN_FREEZE) {
+    if (message->count != 1 || message->values[0] > 1 || group->observing)
+      return EINVAL;
+    message->count = 0;
+    int error = write_value(group->path, "cgroup.freeze", message->values[0] ? "1" : "0");
+    return error == ENOENT ? 0 : error;
+  }
   struct pi_domain_state state;
   if (bpf_map_lookup_elem(domain_map, &group->id, &state))
     return errno;

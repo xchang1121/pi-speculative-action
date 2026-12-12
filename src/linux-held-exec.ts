@@ -245,6 +245,15 @@ export async function executionDomainCollector(binary: string) {
 						return;
 					}
 				},
+				freeze: (frozen: boolean) => {
+					if (phase === "closed") return false;
+					try {
+						request(14, id, [frozen ? 1 : 0]);
+						return true;
+					} catch {
+						return false;
+					}
+				},
 				close: () => {
 					if (phase === "closed") return;
 					phase = "closed";

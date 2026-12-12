@@ -20,6 +20,7 @@ import {
 } from "./filesystem-evidence.ts";
 import type { Sha256Digest } from "./primitives.ts";
 import {
+	capturePromotablePriority,
 	errorMessage,
 	releaseOnce,
 	immutableSnapshot,
@@ -28,6 +29,7 @@ import {
 	isMissing as missing,
 	sha256Digest,
 	stableEqual,
+	withPromotedDependency,
 } from "./primitives.ts";
 import type {
 	DependencyRole,
@@ -1491,7 +1493,7 @@ export class ProcessHandoffRegistry<Invocation = never> {
 									() => true,
 									() => true,
 								) ?? new Promise<never>(() => {}));
-						const advanced = await waitForCompletion(ready, stop);
+						const advanced = await withPromotedDependency(record.priority, () => waitForCompletion(ready, stop));
 						if (advanced.status === "completed" && !advanced.value) return;
 						waits.push({
 							handoff: record,
@@ -1709,6 +1711,7 @@ export class ProcessHandoffRegistry<Invocation = never> {
 			commandKey,
 			scope,
 			ownership,
+			priority: capturePromotablePriority(),
 			settle,
 			startedAt: performance.now(),
 			state: { status: "running" } as HandoffState,

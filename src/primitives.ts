@@ -480,18 +480,24 @@ export function execHostText(
 	);
 }
 
-interface PromotedPriority {
-	count: number;
+export interface PromotedPriority {
+	directCount: number;
 	readonly waiters: Set<() => void>;
+	readonly dependencies: Map<PromotedPriority, number>;
 }
 interface ForegroundStore {
 	active: boolean;
 	readonly setActive?: (active: boolean) => void;
 	readonly promoted?: PromotedPriority;
 }
+interface BackgroundSuspension {
+	readonly promoted?: PromotedPriority;
+	readonly setPaused: (paused: boolean) => void;
+	paused: boolean;
+}
 export interface PromotableTask<T> {
 	readonly promise: Promise<T>;
-	join(signal?: AbortSignal): Promise<T>;
+	join(signal?: AbortSignal, foreground?: boolean): Promise<T>;
 }
 
 const EVENT_LOOP_ABORT_CHECK_MASK = 63;
@@ -501,14 +507,90 @@ const yieldEventLoop = () => new Promise<void>((resolve) => setImmediate(resolve
 const foregroundContext = new AsyncLocalStorage<ForegroundStore>();
 let foregroundActive = 0;
 let foregroundDrained: PromiseWithResolvers<void> | undefined;
+const directlyPromoted = new Set<PromotedPriority>();
+let effectivePromoted = new Set<PromotedPriority>();
+const backgroundSuspensions = new Set<BackgroundSuspension>();
+
+function createPromotedPriority(): PromotedPriority {
+	return { directCount: 0, waiters: new Set(), dependencies: new Map() };
+}
+
+function syncBackgroundPriority(): void {
+	const reachable = new Set<PromotedPriority>();
+	if (directlyPromoted.size) {
+		const queue: PromotedPriority[] = [];
+		for (const node of directlyPromoted) {
+			reachable.add(node);
+			queue.push(node);
+		}
+		for (let i = 0; i < queue.length; i++) {
+			for (const dep of queue[i]!.dependencies.keys()) {
+				if (reachable.has(dep)) continue;
+				reachable.add(dep);
+				queue.push(dep);
+			}
+		}
+	}
+	effectivePromoted = reachable;
+	for (const node of reachable) {
+		if (!node.waiters.size) continue;
+		for (const wake of [...node.waiters]) wake();
+		node.waiters.clear();
+	}
+	for (const entry of backgroundSuspensions) {
+		const shouldPause = foregroundActive > 0 && !(entry.promoted && reachable.has(entry.promoted));
+		if (entry.paused === shouldPause) continue;
+		entry.paused = shouldPause;
+		try {
+			entry.setPaused(shouldPause);
+		} catch {
+			/* Best-effort OS throttling must never break foreground execution. */
+		}
+	}
+}
 
 export function isForegroundPriority(): boolean {
 	const store = foregroundContext.getStore();
-	return store?.active === true || (store?.promoted?.count ?? 0) > 0;
+	return store?.active === true || Boolean(store?.promoted && effectivePromoted.has(store.promoted));
 }
 
 export function hasForegroundWork(): boolean {
 	return foregroundActive > 0 && !isForegroundPriority();
+}
+
+export function capturePromotablePriority(): PromotedPriority | undefined {
+	return foregroundContext.getStore()?.promoted;
+}
+
+/** Register an OS-level background worker (e.g. cgroup) to pause while unjoined foreground work runs. */
+export function registerBackgroundSuspension(setPaused: (paused: boolean) => void): () => void {
+	const store = foregroundContext.getStore();
+	if (store?.active) return () => {};
+	const entry: BackgroundSuspension = {
+		promoted: store?.promoted,
+		setPaused,
+		paused: false,
+	};
+	backgroundSuspensions.add(entry);
+	if (foregroundActive > 0 && !(entry.promoted && effectivePromoted.has(entry.promoted))) {
+		entry.paused = true;
+		try {
+			setPaused(true);
+		} catch {
+			/* Ignore best-effort pause failure. */
+		}
+	}
+	return releaseOnce(() => {
+		backgroundSuspensions.delete(entry);
+		if (entry.paused) {
+			entry.paused = false;
+			try {
+				setPaused(false);
+			} catch {
+				/* Ignore best-effort resume failure. */
+			}
+		}
+	});
 }
 
 function awaitWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
@@ -530,15 +612,43 @@ function awaitWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<
 	});
 }
 
-function promotePriority<T>(promoted: PromotedPriority, run: () => Promise<T>): Promise<T> {
-	if (!isForegroundPriority()) return run();
-	if (++promoted.count === 1) {
-		for (const wake of [...promoted.waiters]) wake();
-		promoted.waiters.clear();
+function promoteDirectly<T>(promoted: PromotedPriority, run: () => Promise<T>): Promise<T> {
+	if (++promoted.directCount === 1) {
+		directlyPromoted.add(promoted);
+		syncBackgroundPriority();
 	}
 	return run().finally(() => {
-		promoted.count--;
+		if (--promoted.directCount === 0) {
+			directlyPromoted.delete(promoted);
+			syncBackgroundPriority();
+		}
 	});
+}
+
+/** Link the current promotable context (or foreground caller) to a dependency so promotion propagates transitively. */
+export function withPromotedDependency<T>(dependency: PromotedPriority | undefined, run: () => Promise<T>): Promise<T> {
+	if (!dependency) return run();
+	const store = foregroundContext.getStore();
+	if (store?.active) return promoteDirectly(dependency, run);
+	const owner = store?.promoted;
+	if (!owner || owner === dependency) return run();
+	const previous = owner.dependencies.get(dependency) ?? 0;
+	owner.dependencies.set(dependency, previous + 1);
+	if (previous === 0 && effectivePromoted.has(owner)) syncBackgroundPriority();
+	return run().finally(() => {
+		const next = (owner.dependencies.get(dependency) ?? 1) - 1;
+		if (next <= 0) {
+			owner.dependencies.delete(dependency);
+			if (effectivePromoted.has(owner)) syncBackgroundPriority();
+		} else {
+			owner.dependencies.set(dependency, next);
+		}
+	});
+}
+
+function promotePriority<T>(promoted: PromotedPriority, run: () => Promise<T>, foreground = false): Promise<T> {
+	if (foreground) return promoteDirectly(promoted, () => withForegroundPriority(run));
+	return withPromotedDependency(promoted, run);
 }
 
 /** Run `fn` with a lexical foreground-priority handle so callers can bracket short prepare/commit phases without self-blocking. */
@@ -550,9 +660,11 @@ export async function withForegroundScope<T>(fn: (setForeground: (active: boolea
 		if (active) {
 			foregroundActive++;
 			foregroundDrained ??= Promise.withResolvers<void>();
+			if (foregroundActive === 1) syncBackgroundPriority();
 		} else if (--foregroundActive === 0) {
 			const done = foregroundDrained;
 			foregroundDrained = undefined;
+			syncBackgroundPriority();
 			done?.resolve();
 		}
 	};
@@ -586,13 +698,13 @@ export async function withoutForegroundPriority<T>(fn: () => Promise<T>): Promis
 
 /** Run a background task whose priority can be inherited when a foreground caller awaits it. */
 export function withPromotablePriority<T>(
-	fn: (join: <U>(promise: Promise<U>, signal?: AbortSignal) => Promise<U>) => Promise<T>,
+	fn: (join: <U>(promise: Promise<U>, signal?: AbortSignal, foreground?: boolean) => Promise<U>) => Promise<T>,
 ): Promise<T> {
 	const existing = foregroundContext.getStore();
-	if (existing?.active) return fn(awaitWithSignal);
-	const promoted: PromotedPriority = existing?.promoted ?? { count: 0, waiters: new Set() };
-	const join = <U>(promise: Promise<U>, signal?: AbortSignal): Promise<U> =>
-		promotePriority(promoted, () => awaitWithSignal(promise, signal));
+	if (existing?.active) return fn((promise, signal) => awaitWithSignal(promise, signal));
+	const promoted = existing?.promoted ?? createPromotedPriority();
+	const join = <U>(promise: Promise<U>, signal?: AbortSignal, foreground = false): Promise<U> =>
+		promotePriority(promoted, () => awaitWithSignal(promise, signal), foreground);
 	return existing?.promoted === promoted
 		? fn(join)
 		: foregroundContext.run({ active: false, promoted }, () => fn(join));
@@ -600,11 +712,12 @@ export function withPromotablePriority<T>(
 
 /** Create a shared background task that inherits foreground priority whenever a foreground caller joins it. */
 export function createPromotableTask<T>(run: () => Promise<T>): PromotableTask<T> {
-	const promoted: PromotedPriority = { count: 0, waiters: new Set() };
+	const promoted = createPromotedPriority();
 	const promise = foregroundContext.run({ active: false, promoted }, run);
 	return {
 		promise,
-		join: (signal?: AbortSignal) => promotePriority(promoted, () => awaitWithSignal(promise, signal)),
+		join: (signal?: AbortSignal, foreground = false) =>
+			promotePriority(promoted, () => awaitWithSignal(promise, signal), foreground),
 	};
 }
 

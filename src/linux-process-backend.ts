@@ -128,6 +128,7 @@ import {
 	slash,
 	speculativeTempDir,
 	hasForegroundWork,
+	registerBackgroundSuspension,
 	stableEqual,
 	waitForForegroundDrain,
 	withForegroundPriority,
@@ -2385,6 +2386,16 @@ export class LinuxProcessReuseBackend {
 			() => undefined,
 		);
 		const domain = allocation.adopt(ready.collector.open(), (item) => item.close());
+		const sessionSignal = AbortSignal.any([controller.signal, ...(input.signal ? [input.signal] : [])]);
+		const releaseSuspension = registerBackgroundSuspension((paused) => {
+			domain.freeze(paused);
+		});
+		if (sessionSignal.aborted) releaseSuspension();
+		else sessionSignal.addEventListener("abort", releaseSuspension, { once: true });
+		allocation.defer(() => {
+			sessionSignal.removeEventListener("abort", releaseSuspension);
+			releaseSuspension();
+		});
 		const upper = path.join(processRoot, "private", "writes", "upper");
 		const metadata = executionRecords(domain.trace(ready.sandlock), upper);
 		const workspaceDomain = input.workspace.structure.retain
@@ -2454,7 +2465,7 @@ export class LinuxProcessReuseBackend {
 			scope: snapshotExecutionScope(input.scope),
 			interposition: undefined as string | undefined,
 			controller,
-			signal: AbortSignal.any([controller.signal, ...(input.signal ? [input.signal] : [])]),
+			signal: sessionSignal,
 			lifecycle: new RuntimeLifecycleLane(),
 			ownership: new ProcessHandoffOwnership(input.onOperationAdopted, input.acceptOperationScope),
 			// Completed reusable children and retained live frontiers produced by this preparation.
@@ -2679,6 +2690,8 @@ export class LinuxProcessReuseBackend {
 		held: HeldExecProcess,
 	): Promise<HeldExecDecision> {
 		const native = { kind: "continue" } as const;
+		if (hasForegroundWork()) await waitForForegroundDrain(session.signal).catch(() => undefined);
+		if (session.signal.aborted) return native;
 		if (owner.trace.kind !== "traced" || !session.interposition || session.lifecycle.sealed) return native;
 		const source = owner.trace.tail;
 		const receipt = await readFile(session.interposition + ".route." + held.pid, "utf8").catch(ignoreMissing);
