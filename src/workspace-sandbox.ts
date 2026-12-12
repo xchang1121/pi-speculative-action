@@ -10,6 +10,7 @@ import {
 	lstatSync,
 	lutimesSync,
 	mkdirSync,
+	mkdtempSync,
 	openSync,
 	readFileSync,
 	readlinkSync,
@@ -2005,6 +2006,7 @@ export class WorkspaceSandboxService {
 	private readonly checkpoints = new WeakMap<WorldCheckpoint, WorkspaceCheckpoint>();
 	private readonly lifetime = new RuntimeLifecycleLane();
 	private readonly overlayfsCapabilities = new LinuxOverlayfsCapabilityRegistry();
+	private readonly atimeShieldPool = new AtimeShieldRecyclePool();
 	constructor(store?: ProvenanceCertificateStore) {
 		this.store = store;
 		this.configuration.bind(this);
@@ -2122,6 +2124,7 @@ export class WorkspaceSandboxService {
 			this.sourceBaselines.clear();
 			this.baselineWarmups.clear();
 			await Promise.allSettled(sourceBaselines.map((entry) => entry.release()));
+			await this.atimeShieldPool.dispose();
 			this.setOversize(undefined);
 			for (const watcher of this.watchers.values()) watcher.close();
 			this.watchers.clear();
@@ -2929,12 +2932,16 @@ export class WorkspaceSandboxService {
 						undefined,
 						undefined,
 						(rel, liveStat) => refreshLiveOverlayAtime(baseline.original, baseline.liveOverlayCache, rel, liveStat),
+						this.atimeShieldPool,
 					);
 					if (!built) {
 						await removeOwnedTree(shieldRoot).catch(() => {});
 						return undefined;
 					}
-					const shared = createSharedAtimeShield(built, () => removeOwnedTree(shieldRoot).catch(() => {}));
+					const shared = createSharedAtimeShield(built, async () => {
+						this.atimeShieldPool.recycle(built, baseline.original);
+						await removeOwnedTree(shieldRoot).catch(() => {});
+					});
 					baseline.resolvedAtimeShield = shared;
 					return shared;
 				} catch {
@@ -2970,7 +2977,7 @@ export class WorkspaceSandboxService {
 			}
 		}
 		if (!atimeShield) {
-			atimeShield = await prepareLiveOverlayAtimeShield(
+			const built = await prepareLiveOverlayAtimeShield(
 				sourceRoot,
 				path.join(root, "shield"),
 				input.original,
@@ -2979,7 +2986,12 @@ export class WorkspaceSandboxService {
 				undefined,
 				undefined,
 				(rel, liveStat) => refreshLiveOverlayAtime(input.original, input.liveOverlayCache ?? input.baseline?.liveOverlayCache, rel, liveStat),
+				this.atimeShieldPool,
 			);
+			if (built) {
+				leases.defer(() => this.atimeShieldPool.recycle(built, input.original));
+				atimeShield = built;
+			}
 		}
 		signal?.throwIfAborted();
 		const overlay = leases.adopt(
@@ -3782,6 +3794,7 @@ export class WorkspaceSandboxService {
 							refreshed.changed,
 							refreshed.removed,
 							signal,
+							this.atimeShieldPool,
 						).catch(() => undefined);
 					}
 				}
@@ -4532,6 +4545,7 @@ export class WorkspaceSandboxService {
 								refreshed.changed,
 								refreshed.removed,
 								options.signal,
+								this.atimeShieldPool,
 							).catch(() => undefined);
 							options.signal?.throwIfAborted();
 						}
@@ -5177,6 +5191,75 @@ function createSharedAtimeShield(shield: LiveOverlayAtimeShield, cleanup: () => 
 		releaseOwner: async () => { if (!ownerReleased) { ownerReleased = true; await drop(); } },
 	};
 }
+class AtimeShieldRecyclePool {
+	private root?: string;
+	private seq = 0;
+	private bytes = 0;
+	private readonly entries = new Map<string, { readonly path: string; readonly bytes: number }>();
+	private closed = false;
+	static keyFor(stat: BigIntStats): string {
+		return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}:${stat.mode & POSIX_MODE_MASK}`;
+	}
+	has(stat: BigIntStats): boolean {
+		return !this.closed && this.entries.has(AtimeShieldRecyclePool.keyFor(stat));
+	}
+	take(stat: BigIntStats, destPath: string): BigIntStats | undefined {
+		if (this.closed) return undefined;
+		const key = AtimeShieldRecyclePool.keyFor(stat);
+		const entry = this.entries.get(key);
+		if (!entry) return undefined;
+		this.entries.delete(key);
+		this.bytes = Math.max(0, this.bytes - entry.bytes);
+		try {
+			renameSync(entry.path, destPath);
+			const disarmedAtimeSec =
+				Math.max(Date.now() / 1000, Number(stat.mtimeNs) / NS_PER_SECOND) + SHIELD_ATIME_DISARM_LEAD_SECONDS;
+			utimesSync(destPath, disarmedAtimeSec, Number(stat.mtimeNs) / NS_PER_SECOND);
+			return lstatSync(destPath, { bigint: true });
+		} catch {
+			try { unlinkSync(entry.path); } catch {}
+			return undefined;
+		}
+	}
+	recycle(shield: LiveOverlayAtimeShield, original: ReadonlyMap<string, BigIntStats>): void {
+		if (this.closed) return;
+		const limit = WORKSPACE_SANDBOX_CACHE_POLICY.atimeShieldMaxTotalBytes;
+		for (const [rel, entry] of shield.entries) {
+			if (entry.isDir || !entry.shieldPath) continue;
+			const src = original.get(rel);
+			if (!src || !src.isFile()) continue;
+			const size = Number(entry.shieldStat.size);
+			if (size > limit) continue;
+			const key = AtimeShieldRecyclePool.keyFor(src);
+			if (this.entries.has(key)) continue;
+			while (this.bytes + size > limit && this.entries.size > 0) {
+				const oldestKey = this.entries.keys().next().value!;
+				const oldest = this.entries.get(oldestKey)!;
+				this.entries.delete(oldestKey);
+				this.bytes = Math.max(0, this.bytes - oldest.bytes);
+				try { unlinkSync(oldest.path); } catch {}
+			}
+			if (this.bytes + size > limit) continue;
+			if (!this.root) this.root = mkdtempSync(path.join(speculativeTempDir(), "pi-workspace-shield-pool-"));
+			const pooledPath = path.join(this.root, String(++this.seq));
+			try {
+				renameSync(entry.shieldPath, pooledPath);
+				this.entries.set(key, { path: pooledPath, bytes: size });
+				this.bytes += size;
+			} catch {
+				/* Entry already removed or unlinked. */
+			}
+		}
+	}
+	async dispose(): Promise<void> {
+		this.closed = true;
+		this.entries.clear();
+		this.bytes = 0;
+		const root = this.root;
+		this.root = undefined;
+		if (root) await removeOwnedTree(root).catch(() => {});
+	}
+}
 async function extendSharedAtimeShield(
 	sourceRoot: string,
 	prior: SharedLiveOverlayAtimeShield,
@@ -5185,6 +5268,7 @@ async function extendSharedAtimeShield(
 	changed: Iterable<string>,
 	removed: Iterable<string>,
 	signal?: AbortSignal,
+	pool?: AtimeShieldRecyclePool,
 ): Promise<SharedLiveOverlayAtimeShield | undefined> {
 	if (!LINUX_O_NOATIME || prior.roots.length >= WORKSPACE_SANDBOX_CACHE_POLICY.maxAtimeShieldLayers) return undefined;
 	const removedFiles: string[] = [];
@@ -5291,6 +5375,8 @@ async function extendSharedAtimeShield(
 			signal,
 			subset,
 			forcePaths,
+			undefined,
+			pool,
 		);
 		if (!built) {
 			await removeOwnedTree(deltaRoot).catch(() => {});
@@ -5302,12 +5388,14 @@ async function extendSharedAtimeShield(
 		}
 		for (const rel of forcePaths) {
 			if (!built.paths.has(rel)) {
+				pool?.recycle(built, original);
 				await removeOwnedTree(deltaRoot).catch(() => {});
 				await releaseParent().catch(() => {});
 				return undefined;
 			}
 		}
 		return createSharedAtimeShield(mergeShield(built), async () => {
+			pool?.recycle(built, original);
 			await Promise.allSettled([removeOwnedTree(deltaRoot), releaseParent()]);
 		});
 	} catch {
@@ -5325,6 +5413,7 @@ async function prepareLiveOverlayAtimeShield(
 	subset?: ReadonlySet<string>,
 	forcePaths?: ReadonlySet<string>,
 	onLiveAtime?: (resource: string, stat: BigIntStats) => void,
+	pool?: AtimeShieldRecyclePool,
 ): Promise<LiveOverlayAtimeShield | undefined> {
 	if (!LINUX_O_NOATIME) return undefined;
 	const candidates: [string, BigIntStats][] = [];
@@ -5382,6 +5471,31 @@ async function prepareLiveOverlayAtimeShield(
 		if (yieldPromise) await yieldPromise;
 		const forced = forcePaths?.has(resource) === true;
 		let bytes: Uint8Array | undefined, effectiveStat = stat;
+		let reusedStat: BigIntStats | undefined;
+		const shieldFile = shieldPrefix + resource;
+		if (pool?.has(stat)) {
+			try {
+				const liveStat = lstatSync(srcPrefix + resource, { bigint: true });
+				if (sameFilesystemIdentity(stat, liveStat)) {
+					if (liveStat.atimeNs !== stat.atimeNs) onLiveAtime?.(resource, liveStat);
+					if (!forced && liveStat.atimeNs > liveStat.mtimeNs && liveStat.atimeNs > liveStat.ctimeNs) continue;
+					if (pool.has(liveStat)) {
+						const parent = path.dirname(resource);
+						ensureDirSync(parent === "." ? "" : parent);
+						reusedStat = pool.take(liveStat, shieldFile);
+						if (reusedStat) effectiveStat = liveStat;
+					}
+				}
+			} catch {}
+		}
+		if (reusedStat) {
+			const entry = buildShieldedEntry(reusedStat, false, effectiveStat.ino, undefined, shieldFile);
+			shieldedPaths.add(resource);
+			shieldedEntries.set(resource, entry);
+			bySourceIno.set(effectiveStat.ino, entry);
+			byShieldIno.set(entry.shieldStat.ino, entry);
+			continue;
+		}
 		const cached = capturedFiles.get(resource);
 		if (cached) {
 			try {
@@ -5412,7 +5526,6 @@ async function prepareLiveOverlayAtimeShield(
 		const mode = Number(effectiveStat.mode & POSIX_MODE_MASK);
 		let outFd = -1;
 		try {
-			const shieldFile = shieldPrefix + resource;
 			outFd = openSync(shieldFile, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL, mode);
 			if (bytes.byteLength > 0) writeSync(outFd, bytes);
 			fchmodSync(outFd, mode);

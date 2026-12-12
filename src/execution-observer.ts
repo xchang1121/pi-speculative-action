@@ -1226,6 +1226,7 @@ const unmodeled = new Set(
 );
 const XATTR_LIST_CALLS = new Set(["listxattr", "llistxattr", "flistxattr"]);
 const XATTR_GET_CALLS = new Set(["getxattr", "lgetxattr", "fgetxattr"]);
+const XATTR_WRITE_CALLS = new Set(["setxattr", "lsetxattr", "fsetxattr", "removexattr", "lremovexattr", "fremovexattr"]);
 const XATTR_EMPTY_OR_UNSUPPORTED_RESULTS = new Set([0, -2, -20, -38, -95]);
 const XATTR_GET_EMPTY_OR_UNSUPPORTED_RESULTS = new Set([-61, -2, -20, -38, -95]);
 function isSafeEmptyXattrRead(record: BinaryRecord): boolean {
@@ -1811,6 +1812,10 @@ export async function observeExecution(
 			taints.add("confinement_observation");
 		const isXattrList = XATTR_LIST_CALLS.has(name);
 		const isXattrGet = XATTR_GET_CALLS.has(name);
+		const isUnsupportedXattrWrite = XATTR_WRITE_CALLS.has(name) && (result === -38 || result === -95);
+		const xattrWriteTarget = isUnsupportedXattrWrite
+			? (paths?.[0] ?? (name === "fsetxattr" || name === "fremovexattr" ? opened.get(objectKey(file) ?? "") : undefined))
+			: undefined;
 		if (isXattrList || isXattrGet) {
 			if (result === -2 || result === -20) {
 				// Absence / ENOTDIR lookup failure falls through to normal path failure recording.
@@ -1833,6 +1838,8 @@ export async function observeExecution(
 			} else {
 				unsupported(name);
 			}
+		} else if (isUnsupportedXattrWrite) {
+			// A failed ENOSYS/EOPNOTSUPP xattr write leaves filesystem state unchanged; keep the overlay semantic check below.
 		} else if (
 			isUnmodeledSyscall(record) ||
 			(name === "fallocate" &&
@@ -1847,12 +1854,13 @@ export async function observeExecution(
 		if (
 			roots.length &&
 			OVERLAY_SEMANTIC_ERRNOS.includes(result ?? 0) &&
-			paths?.some((x) => relative(x) !== undefined)
+			(paths?.some((x) => relative(x) !== undefined) ||
+				(xattrWriteTarget !== undefined && relative(xattrWriteTarget) !== undefined))
 		) {
 			unsupported(name);
 			incomplete.add("filesystem_semantics:" + name + ":" + pid);
 		}
-		if ((isXattrList || isXattrGet) && (result === -38 || result === -95)) continue;
+		if ((isXattrList || isXattrGet || isUnsupportedXattrWrite) && (result === -38 || result === -95)) continue;
 		if (
 			options.captureOutput &&
 			destination >= 0 &&

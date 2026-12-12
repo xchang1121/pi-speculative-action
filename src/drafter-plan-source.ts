@@ -431,8 +431,11 @@ export function createDrafterPlanSource(
 		const createsTree = branches > 1 && missingSlots.includes(0);
 		if (createsTree) record.treeBatchID = `${turn.startInput.turnID}:${group}:${contKey}`;
 		const sharedTreeBatchID = branches > 1 ? record.treeBatchID : undefined;
+		const useTree = Boolean(sharedTreeBatchID);
 		await Promise.all(
-			missingSlots.map((index) => {
+			missingSlots.map(async (index) => {
+				if (useTree && index > 0) await new Promise<void>((resolve) => setImmediate(resolve));
+				if (effectiveLlmSignal.aborted || refuted?.aborted) return;
 				const temp =
 					temperature !== undefined
 						? temperature
@@ -443,7 +446,6 @@ export function createDrafterPlanSource(
 				const branchGroup = branches > 1 ? `${group}:${index}` : group;
 				// If slot 0 previously ran as a standalone single without creating a branch tree,
 				// additional slots must run independently rather than waiting on a non-existent slot 0.
-				const useTree = Boolean(sharedTreeBatchID);
 				return runContinuationSlot(
 					turn,
 					continued,
@@ -472,8 +474,10 @@ export function createDrafterPlanSource(
 			const count = clampCandidateLimit(turn.settings.candidateLimit ?? DEFAULTS.candidateLimit);
 			const rootBatchID = `${input.sessionID}:root:${turn.startInput.turnID}`;
 			await Promise.all(
-				Array.from({ length: count }, (_, index) =>
-					draft(
+				Array.from({ length: count }, async (_, index) => {
+					if (count > 1 && index > 0) await new Promise<void>((resolve) => setImmediate(resolve));
+					if (turn.signal.aborted) return 0;
+					return draft(
 						turn,
 						{ ...batch, options: { ...batch.options, temperature: drafterRequestTemperature(index, count, batch.budgetPolicy) } },
 						turn.signal,
@@ -484,8 +488,8 @@ export function createDrafterPlanSource(
 						count,
 						count > 1 ? rootBatchID : undefined,
 						count > 1 ? index : undefined,
-					),
-				),
+					);
+				}),
 			);
 		},
 		async peers(turn, source, peers) {
