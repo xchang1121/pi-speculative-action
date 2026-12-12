@@ -1444,7 +1444,7 @@ function assembleAgentExecutionHost(
 						});
 						calls.set(call, { tool, turnID, binding: { action: op }, rejections: [] });
 					}
-					const run = measured(call, () => local.speculate(call, { partialOutputs: !binding.wholeAction }));
+					const run = measured(call, () => local.speculate(call));
 					unreleased.add(run.runID);
 					void pending
 						.track(

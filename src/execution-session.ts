@@ -31,7 +31,7 @@ export interface SpeculativeRun<Output> {
 export interface ExecutionSession<Output> {
 	speculate(
 		call: ExecutionCall,
-		options?: { after?: string; signal?: AbortSignal; partialOutputs?: boolean },
+		options?: { after?: string; signal?: AbortSignal },
 	): SpeculativeRun<Output>;
 	execute(
 		call: ExecutionCall,

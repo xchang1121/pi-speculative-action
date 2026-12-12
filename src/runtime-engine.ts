@@ -311,7 +311,7 @@ interface Entry<Output> extends CandidateStoreEntry {
 	childPins: number;
 	phase: EntryPhase;
 	startedAt?: number;
-	partialOutputs?: boolean;
+	stale?: boolean;
 	cacheCharged?: boolean;
 	borrowedBytes?: number;
 	unadoptable?: string;
@@ -713,12 +713,15 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			inputs.release();
 		}
 	}
+	private hasPartialOutputs(entry: Entry<Output>) {
+		return entry.route.partialOutputs === true;
+	}
 	private canKeepDetached(entry: Entry<Output>) {
 		return (
 			entry.phase === "running" &&
 			!this.effectiveParent(entry) &&
 			this.limits().maxEntries > 0 &&
-			!entry.unadoptable
+			(!entry.unadoptable || this.hasPartialOutputs(entry))
 		);
 	}
 	private syncLiveWatch(entry: Entry<Output>) {
@@ -726,6 +729,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			entry.phase === "running" &&
 			entry.route.reuse === "exclusive_branch" &&
 			!entry.unadoptable &&
+			!entry.stale &&
 			Boolean(entry.actorWaitWatch) &&
 			(entry.pins > 0 || this.actorExecuting.size === 0);
 		if (shouldWatch) {
@@ -843,13 +847,26 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			this.abortRunning((entry) => entry !== exclude && (entry.startedAt ?? Infinity) < (beforeMs ?? Infinity));
 		} else if (abortExclusive || beforeMs !== undefined) {
 			const cutoff = beforeMs ?? Infinity;
-			this.abortRunning(
-				(entry) =>
-					entry !== exclude &&
-					!this.effectiveParent(entry) &&
-					entry.route.reuse === "exclusive_branch" &&
-					(entry.startedAt ?? Infinity) < cutoff,
-			);
+			for (const entry of [...this.running]) {
+				if (
+					entry === exclude ||
+					entry.pins ||
+					this.effectiveParent(entry) ||
+					entry.route.reuse !== "exclusive_branch" ||
+					(entry.startedAt ?? Infinity) >= cutoff
+				)
+					continue;
+				if (this.hasPartialOutputs(entry)) {
+					// Isolated subcomputation-producing sandboxes finish filling independent child/input caches;
+					// unindex the enclosing branch so post-mutation lookups and dedup start fresh on the new workspace.
+					entry.stale = true;
+					this.syncLiveWatch(entry);
+					this.dropFromPool(entry);
+				} else {
+					this.syncLiveWatch(entry);
+					entry.work.controller.abort();
+				}
+			}
 		}
 	}
 	private async run(entry: Entry<Output>, parent?: WorldBranch<Output>) {
@@ -878,9 +895,10 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 								if (entry.work.controller.signal.aborted) return;
 								entry.unadoptable ??= reason;
 								this.syncLiveWatch(entry);
-								if (!entry.parent && entry.key && !entry.partialOutputs && entry.route.reuse === "exclusive_branch")
+								if (this.hasPartialOutputs(entry)) return;
+								if (!entry.parent && entry.key && entry.route.reuse === "exclusive_branch")
 									this.rememberUnadoptable(entry.key.key, entry.id, reason);
-								if (!entry.pins && !this.hasParentUsers(entry) && !entry.partialOutputs) {
+								if (!entry.pins && !this.hasParentUsers(entry)) {
 									entry.work.controller.abort();
 								}
 							},
@@ -896,9 +914,9 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			);
 			branch = evaluation.output;
 			work.controller.signal.throwIfAborted();
-			if (branch.inputsOnly || this.hooks.reject?.(branch.output)) {
+			if (branch.inputsOnly || entry.unadoptable || entry.stale || this.hooks.reject?.(branch.output)) {
 				await this.keepInputs(entry, branch, evaluation.computation, false);
-				throw new Error("output_rejected");
+				throw new Error(entry.stale ? "workspace_mutated" : "output_rejected");
 			}
 			if (route.reuse === "exclusive_branch") {
 				await this.keepInputs(entry, branch, evaluation.computation, false);
@@ -992,7 +1010,11 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 						entry.work.execution.status === "running" &&
 						effect !== "workspace_mutation"
 					) {
-						if ((entry.unadoptable || match.kind === "exact") && !this.hasParentUsers(entry))
+						if (
+							!this.hasPartialOutputs(entry) &&
+							(entry.unadoptable || match.kind === "exact") &&
+							!this.hasParentUsers(entry)
+						)
 							entry.work.controller.abort();
 						skipped?.add(entry);
 						if (entry.unadoptable) {
@@ -1120,9 +1142,8 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 
 	speculate(
 		call: ExecutionCall,
-		options: { after?: string; signal?: AbortSignal; admitSignal?: AbortSignal; partialOutputs?: boolean } = {},
+		options: { after?: string; signal?: AbortSignal; admitSignal?: AbortSignal } = {},
 	): SpeculativeRun<Output> {
-		const partialOutputs = options.partialOutputs === true;
 		const id = this.nextID();
 		const controller = new AbortController();
 		const rawParent = options.after ? this.handles.get(options.after) : undefined;
@@ -1259,7 +1280,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 						return { status: "rejected", reason: "execution_route_missing" };
 					if (!base && route.reuse === "exclusive_branch" && (this.actorExecuting.get(key.key) ?? 0) > 0)
 						return { status: "rejected", reason: "actor_executing" };
-					if (!base && !partialOutputs && route.reuse === "exclusive_branch" && this.unadoptableKeys.has(key.key))
+					if (!base && !route.partialOutputs && route.reuse === "exclusive_branch" && this.unadoptableKeys.has(key.key))
 						return { status: "rejected", reason: "process_provenance_indeterminate" };
 					const permission = await this.hooks.authorize(call, key, route, signal, false);
 					signal.throwIfAborted();
@@ -1286,22 +1307,36 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 								entry.parent === base &&
 								entry.work.execution.status === "running" &&
 								!entry.work.controller.signal.aborted &&
+								!entry.stale &&
 								entry.route.fingerprint === route.fingerprint,
 						)?.entry;
 					let entry = existing;
 					if (!entry) {
 						if (options.admitSignal?.aborted) return { status: "cancelled", reason: "released" };
-						if (this.atCapacity()) return { status: "rejected", reason: "concurrency_limit" };
+						if (this.atCapacity()) {
+							// Under capacity pressure, begin draining one unreferenced stale/unadoptable fill (slot frees on exit).
+							for (const other of this.running) {
+								if (
+									!other.pins &&
+									!other.handles.size &&
+									!this.hasParentUsers(other) &&
+									(other.stale || other.unadoptable) &&
+									!other.work.controller.signal.aborted
+								) {
+									other.work.controller.abort();
+									break;
+								}
+							}
+							return { status: "rejected", reason: "concurrency_limit" };
+						}
 						entry = this.makeEntry(call, key, route, id);
 						entry.parent = base;
-						if (partialOutputs) entry.partialOutputs = true;
 						this.pool.insert(entry, this.effectiveParent(entry)?.id);
 						this.running.add(entry);
 						this.attach(handle, entry);
 						admitted();
 						this.lifetime.track(this.run(entry, branch));
 					} else {
-						if (partialOutputs) entry.partialOutputs = true;
 						this.attach(handle, entry);
 						admitted();
 					}

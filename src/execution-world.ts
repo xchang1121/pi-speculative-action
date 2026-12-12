@@ -628,6 +628,8 @@ export interface SpeculativeExecutionRoute {
 	readonly acceptsCheckpoint?: (checkpoint: WorldCheckpoint) => boolean;
 	/** Live policy check for whether an exclusive branch on this route can be adopted by the Actor. */
 	readonly adoptable?: () => boolean;
+	/** Whether the backend continues producing independently proven sub-results even if the whole branch cannot be adopted. */
+	readonly partialOutputs?: boolean;
 }
 const WORLD_REUSE_COUNTERS = [
 	"requests",
@@ -921,6 +923,8 @@ export interface ExecutionWorldSpeculation<Context, Output> extends ExecutionWor
 	readonly acceptsCheckpoint?: (checkpoint: WorldCheckpoint, cwd: string) => boolean;
 	/** Whether an exclusive branch produced for this request can pass Actor adoption under current policy. */
 	readonly adoptable?: (request: ExecutionWorldRequest) => boolean;
+	/** Whether isolated execution can still publish independently verified subcomputations when the enclosing action is unadoptable or stale. */
+	readonly partialOutputs?: boolean;
 	readonly execute: (context: Context) => Promise<WorldBranch<Output>>;
 }
 export interface ExecutionWorldObservation<Context, Output> extends ExecutionWorldOperation {
@@ -1371,6 +1375,9 @@ export class ExecutionWorldRouter<Context, Output, ObservationContext = Context>
 						Object.defineProperty(route, "adoptable", {
 							value: () => lifetime.deref()?.sealed === false && owner.deref()?.(boundRequest) !== false,
 						});
+					}
+					if (kind === "speculation" && world.speculation?.partialOutputs) {
+						Object.defineProperty(route, "partialOutputs", { value: true });
 					}
 					Object.freeze(route);
 					if (qualified !== undefined)

@@ -286,6 +286,7 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 				capabilities: UNRESTRICTED_PROCESS_EFFECTS.capabilities,
 				acceptsCheckpoint: (checkpoint, cwd) => workspaceSandbox.acceptsCheckpoint(checkpoint, cwd),
 				adoptable: (request) => Boolean(request.action && operationFor(request.action)) || backend.canAdoptProcess(),
+				partialOutputs: !options.completedOnly,
 				fingerprint: async (request) => {
 					backendChecked = true;
 					const { action } = request;
