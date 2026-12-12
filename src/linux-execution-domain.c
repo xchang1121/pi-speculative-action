@@ -170,10 +170,17 @@ struct {
 struct {
   __uint(type, BPF_MAP_TYPE_HASH);
   __uint(map_flags, BPF_F_NO_PREALLOC);
-  __uint(max_entries, PI_DOMAIN_RECORDS);
+  __uint(max_entries, PI_DOMAIN_VERSION_RECORDS);
   __type(key, struct pi_domain_record);
   __type(value, struct pi_object_version);
 } versions SEC(".maps");
+struct {
+  __uint(type, BPF_MAP_TYPE_HASH);
+  __uint(map_flags, BPF_F_NO_PREALLOC);
+  __uint(max_entries, PI_DOMAIN_RECORDS);
+  __type(key, struct pi_domain_record);
+  __type(value, struct pi_object_version);
+} mount_versions SEC(".maps");
 struct {
   __uint(type, BPF_MAP_TYPE_ARRAY);
   __uint(max_entries, 2 * PI_DOMAIN_RECORDS + 2 * MOUNT_BUCKETS);
@@ -1520,13 +1527,21 @@ static struct pending_write *pending_write(__u64 task) {
 }
 
 static __always_inline struct pi_object_version *stored_version(struct pi_domain_record key) {
-  if (key.type) return bpf_map_lookup_elem(&versions, &key);
+  if (key.type == 1) return bpf_map_lookup_elem(&versions, &key);
+  if (key.type) return bpf_map_lookup_elem(&mount_versions, &key);
   __u32 bucket = key.first;
   return bpf_map_lookup_elem(&overflow_versions, &bucket);
 }
 static __always_inline struct pi_object_version *write_version(struct pi_domain_record *key, __u64 memfd_device) {
   struct pi_object_version empty = {};
-  if (key->type != 1 || key->first != memfd_device) {
+  if (key->type != 1) {
+    struct pi_object_version *object = bpf_map_lookup_elem(&mount_versions, key);
+    if (!object) {
+      bpf_map_update_elem(&mount_versions, key, &empty, BPF_NOEXIST);
+      object = bpf_map_lookup_elem(&mount_versions, key);
+    }
+    if (object) return object;
+  } else if (key->first != memfd_device) {
     struct pi_object_version *object = bpf_map_lookup_elem(&versions, key);
     if (!object) {
       bpf_map_update_elem(&versions, key, &empty, BPF_NOEXIST);
@@ -2083,13 +2098,15 @@ static struct metadata_binary metadata_binaries[PI_DOMAIN_LIMIT];
 static int domain_map = -1;
 static int membership_map = -1;
 static int version_map = -1;
+static int mount_version_map = -1;
 static int overflow_map = -1;
 static uint64_t memfd_device;
 static int read_version(struct pi_domain_record key, struct pi_object_version *object) {
   unsigned bucket = version_bucket(key, memfd_device);
   struct pi_object_version spill;
+  int table = key.type == 1 ? version_map : mount_version_map;
   *object = (struct pi_object_version){};
-  if (bpf_map_lookup_elem(version_map, &key, object) && errno != ENOENT) return -1;
+  if (bpf_map_lookup_elem(table, &key, object) && errno != ENOENT) return -1;
   if (bpf_map_lookup_elem(overflow_map, &bucket, &spill)) return -1;
   if (spill.version > object->version) object->version = spill.version;
   if (spill.binding > object->binding) object->binding = spill.binding;
@@ -2914,6 +2931,7 @@ int main(int argc, char **argv) {
   domain_map = bpf_object__find_map_fd_by_name(object, "domains");
   membership_map = bpf_object__find_map_fd_by_name(object, "membership");
   version_map = bpf_object__find_map_fd_by_name(object, "versions");
+  mount_version_map = bpf_object__find_map_fd_by_name(object, "mount_versions");
   overflow_map = bpf_object__find_map_fd_by_name(object, "overflow_versions");
   clock_map = bpf_object__find_map_fd_by_name(object, "clock");
   /* Anonymous CAS images can outnumber all named inputs in one search. Identify

@@ -467,6 +467,15 @@ export function executionDomainProof(
 						});
 					if (usedCachedPaths) minPathAt = at;
 				};
+				const describeDiscontinuity = (changed?: ReadonlySet<string>): string => {
+					if (!changed || changed.size === 0) return domain.failure || "observer_discontinuity";
+					const firstKey = changed.values().next().value!;
+					const targetPath =
+						objects.get(firstKey)?.path ??
+						observedPaths.find((item) => `${item.dev}:${item.ino}` === firstKey)?.path ??
+						firstKey;
+					return `input_changed:${targetPath}`;
+				};
 				return () => {
 					try {
 						if (!supported || domain.closed) return false;
@@ -490,7 +499,7 @@ export function executionDomainProof(
 								initial = domain.changes(since!, inputs);
 							}
 							if (!initial || initial.objects.size) {
-								reason = "input_changed_or_observer_discontinuity";
+								reason = describeDiscontinuity(initial?.objects);
 								return false;
 							}
 							preVersion = initial.version;
@@ -512,7 +521,7 @@ export function executionDomainProof(
 									if (!supported) return false;
 									const fresh = domain.changes(since!, inputs);
 									if (!fresh || fresh.objects.size) {
-										reason = "input_changed_or_observer_discontinuity";
+										reason = describeDiscontinuity(fresh?.objects);
 										return false;
 									}
 									for (const key of fresh.openedWrite) {
@@ -522,13 +531,13 @@ export function executionDomainProof(
 									preVersion = fresh.version;
 									recordPaths(preVersion);
 								} else if (checkSince === since!) {
-									reason = "input_changed_or_observer_discontinuity";
+									reason = describeDiscontinuity(initial.objects);
 									return false;
 								} else {
 									const changedInputs = inputs.filter((input) => initial!.objects.has(`${input.dev}:${input.ino}`));
 									const recheck = domain.changes(since!, changedInputs);
 									if (!recheck || recheck.objects.size) {
-										reason = "input_changed_or_observer_discontinuity";
+										reason = describeDiscontinuity(recheck?.objects);
 										return false;
 									}
 									for (const key of recheck.openedWrite) {
@@ -552,7 +561,7 @@ export function executionDomainProof(
 							}
 							const post = domain.changes(since!, inputs);
 							if (!post || post.objects.size) {
-								reason = "input_changed_or_observer_discontinuity";
+								reason = describeDiscontinuity(post?.objects);
 								return false;
 							}
 							for (const obj of toAdmit) admitted.set(`${obj.dev}:${obj.ino}`, preVersion);
