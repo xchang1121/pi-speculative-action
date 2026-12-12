@@ -1678,6 +1678,36 @@ SEC("fentry/security_file_truncate")
 int truncate_file(unsigned long long *args) {
   return file_watch((void *)args[0], 0);
 }
+SEC("fentry/vfs_fallocate")
+int fallocate_file(unsigned long long *args) {
+  return file_watch((void *)args[0], 0);
+}
+SEC("fentry/security_file_open")
+int open_write_file(unsigned long long *args) {
+  struct file *file = (struct file *)args[0];
+  if (!file || !(BPF_CORE_READ(file, f_flags) & PI_OPEN_WRITE_MASK))
+    return 0;
+  struct inode *inode = BPF_CORE_READ(file, f_inode);
+  if (!inode || (BPF_CORE_READ(inode, i_mode) & 0170000) != 0100000)
+    return 0;
+  struct pi_domain_record key = {1, BPF_CORE_READ(inode, i_sb, s_dev),
+                                 BPF_CORE_READ(inode, i_ino)};
+  if (!key.second)
+    return 0;
+  struct pi_version_clock *clock = version_clock();
+  if (!clock)
+    return 0;
+  struct pi_object_version *object = write_version(&key, clock->memfd_device);
+  if (!object) {
+    __sync_fetch_and_or(&clock->lost, 8);
+    return 0;
+  }
+  __u64 next = __sync_fetch_and_add(&clock->version, 1) + 1;
+  if (!next)
+    __sync_fetch_and_or(&clock->lost, 64);
+  advance(&object->opened_write, next, clock);
+  return 0;
+}
 static int ioctl_watch(unsigned long long *args) {
   unsigned command = args[1];
   return command == 0x5401 || command == 0x5405 || command == 0x5413 || command == 0x541b ||
@@ -2021,6 +2051,7 @@ static int read_version(struct pi_domain_record key, struct pi_object_version *o
   if (bpf_map_lookup_elem(overflow_map, &bucket, &spill)) return -1;
   if (spill.version > object->version) object->version = spill.version;
   if (spill.binding > object->binding) object->binding = spill.binding;
+  if (spill.opened_write > object->opened_write) object->opened_write = spill.opened_write;
   object->uncertain |= spill.uncertain;
   object->active |= spill.active;
   return 0;
@@ -2687,6 +2718,8 @@ static int respond(struct pi_domain_packet *message, const struct ucred *peer, p
              (object.version > since || object.active || (object.uncertain & ~(4U | 16U | 32U)))) ||
             (flags & 2 && object.binding > since))
           message->values[index + 2] |= 1 | (object.uncertain || object.binding > since ? 2 : 0);
+        if (!mount && (flags & 1) && object.opened_write > since)
+          message->values[index + 2] |= PI_CHANGE_OPENED_WRITE;
       }
     }
     struct pi_domain_record key = {2, 0, state.mount_namespace};

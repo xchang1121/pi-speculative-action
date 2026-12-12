@@ -273,6 +273,7 @@ function sealEffectTransaction<Output>(
 			...(branch.effectFree !== undefined ? { effectFree: branch.effectFree } : {}),
 			resources: branch.resources,
 			inputResources: shared ? branch.inputResources : undefined,
+			...(shared && branch.inputPayloads !== undefined ? { inputPayloads: branch.inputPayloads } : {}),
 			capturedBytes: branch.capturedBytes,
 			reconstructionScope:
 				shared && branch.reconstruct && !validateAndCommit ? branch.reconstructionScope : undefined,
@@ -766,6 +767,8 @@ export type WorldBranch<Output> = WorldOutput<Output> & {
 		readonly path: string;
 		readonly descendants?: boolean;
 	}[];
+	/** Whether retained inputs carry file contents, directory listings, or prepared computations (vs metadata-only). */
+	readonly inputPayloads?: boolean;
 	/** Opaque backend input owner; preserved through transactions, never result adoption authority. */
 	readonly inputSource?: object;
 	/** Revoke borrowable inputs, optionally returning removed indexed names; sealed output proofs remain. */

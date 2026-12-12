@@ -55,6 +55,7 @@ interface IndexedEntry<Entry> {
 	readonly memberships: Set<string>;
 	parentID?: string;
 	inputs?: boolean;
+	inputPayloads?: boolean;
 	recency: number;
 	cached?: boolean;
 }
@@ -163,6 +164,7 @@ class CandidateStore<Entry extends CandidateStoreEntry> {
 		this.cachedOrder.set(entry.id, row);
 		if (shared && (branch.inputSource || branch.reconstruct)) {
 			row.inputs = true;
+			row.inputPayloads = branch.inputPayloads !== false;
 			if (!branch.inputResources) this.index(row, "inputs:unindexed");
 			for (const input of branch.inputResources ?? [])
 				this.index(row, inputPartition(input.path, input.descendants));
@@ -195,7 +197,10 @@ class CandidateStore<Entry extends CandidateStoreEntry> {
 		}
 		for (const row of this.partitions.get("inputs:unindexed") ?? []) distances.set(row, range);
 		for (const resource of resources ?? []) {
-			let current = path.resolve(resource);
+			let current =
+				path.isAbsolute(resource) && !resource.includes("/.") && !resource.includes("//")
+					? resource
+					: path.resolve(resource);
 			for (let depth = 0; ; depth++) {
 				const keys = depth
 					? [inputPartition(current, true)]
@@ -212,7 +217,7 @@ class CandidateStore<Entry extends CandidateStoreEntry> {
 	}
 	lookupInputs(resources?: readonly string[]) {
 		return [...this.inputRecords(resources)]
-			.sort(([a, x], [b, y]) => x - y || b.recency - a.recency)
+			.sort(([a, x], [b, y]) => x - y || Number(!!b.inputPayloads) - Number(!!a.inputPayloads) || b.recency - a.recency)
 			.map(([{ entry }]) => entry);
 	}
 	lookup(action: ActionKey, includeInputs = true) {
@@ -229,7 +234,7 @@ class CandidateStore<Entry extends CandidateStoreEntry> {
 			...inputs.keys(),
 		]);
 		const range = speculativeConfig().runtime.inputDistanceRange;
-		const result: { entry: Entry; match: ActionKeyMatch; recency: number }[] = [];
+		const result: { entry: Entry; match: ActionKeyMatch; inputPayloads: boolean; recency: number }[] = [];
 		for (const row of candidates) {
 			const match =
 				(row.entry.key && actionKeyMatch(row.entry.key, action)) ??
@@ -238,9 +243,20 @@ class CandidateStore<Entry extends CandidateStoreEntry> {
 					: inputs.has(row)
 						? { kind: "inputs" as const, distance: Number.MAX_SAFE_INTEGER - range + (inputs.get(row) ?? 0) }
 						: undefined);
-			if (match) result.push({ entry: row.entry, match, recency: row.recency });
+			if (match)
+				result.push({
+					entry: row.entry,
+					match,
+					inputPayloads: Boolean(row.inputPayloads),
+					recency: row.recency,
+				});
 		}
-		return result.sort((a, b) => a.match.distance - b.match.distance || b.recency - a.recency);
+		return result.sort(
+			(a, b) =>
+				a.match.distance - b.match.distance ||
+				Number(b.inputPayloads) - Number(a.inputPayloads) ||
+				b.recency - a.recency,
+		);
 	}
 	recordHit(entry: Entry) {
 		const row = this.record(entry);
@@ -627,22 +643,29 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		return {
 			lookup: function* (path?: string): Iterable<object> {
 				if (released || !session.limits().maxEntries) return;
-				for (const entry of [...session.pool.lookupInputs(path ? [path] : undefined), ...session.running]) {
-					if (
-						entry === exclude ||
-						entry.parent ||
-						entry.route.reuse !== "shared_result" ||
-						entry.work.controller.signal.aborted
-					)
-						continue;
-					const source = candidateBranch(entry)?.inputSource ?? entry.inputSource;
-					if (!source) continue;
-					if (!leases.has(entry)) {
-						entry.pins++;
-						leases.add(entry);
+				const seen = new Set<Entry<Output>>();
+				function* emit(entries: Iterable<Entry<Output>>) {
+					for (const entry of entries) {
+						if (
+							seen.has(entry) ||
+							entry === exclude ||
+							entry.parent ||
+							entry.route.reuse !== "shared_result" ||
+							entry.work.controller.signal.aborted
+						)
+							continue;
+						seen.add(entry);
+						const source = candidateBranch(entry)?.inputSource ?? entry.inputSource;
+						if (!source) continue;
+						if (!leases.has(entry)) {
+							entry.pins++;
+							leases.add(entry);
+						}
+						yield source;
 					}
-					yield source;
 				}
+				yield* emit(session.pool.lookupInputs(path ? [path] : undefined));
+				yield* emit(session.running);
 				yield* session.captures;
 			},
 			release: () => {

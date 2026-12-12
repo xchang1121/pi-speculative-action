@@ -32,6 +32,8 @@ struct pi_domain_record {
   unsigned long long first;
   unsigned long long second;
 };
+#define PI_OPEN_WRITE_MASK 3U
+#define PI_CHANGE_OPENED_WRITE 4ULL
 struct pi_object_version {
   unsigned long long version;
   unsigned long long active;
@@ -39,6 +41,7 @@ struct pi_object_version {
   unsigned long long binding;
   unsigned long long born;
   unsigned long long filesystem;
+  unsigned long long opened_write;
 };
 struct pi_version_clock {
   unsigned long long version;

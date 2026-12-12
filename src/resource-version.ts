@@ -787,6 +787,8 @@ export class ResourceReadView {
 		this.allocatedBytes = bytes;
 	}
 	private objectCount = 0;
+	private contentCount = 0;
+	private namesCount = 0;
 	private inputEpoch = 0;
 	private mode: ResourceViewMode;
 	private get sealed() {
@@ -860,10 +862,10 @@ export class ResourceReadView {
 		return false;
 	}
 	get hasCapturedFileContent(): boolean {
-		for (const entry of this.entries.values()) {
-			if (entry.type === "file" && entry.content !== undefined) return true;
-		}
-		return false;
+		return (this.owner ?? this).contentCount > 0;
+	}
+	get hasCapturedNames(): boolean {
+		return (this.owner ?? this).namesCount > 0;
 	}
 	get canRetainObject(): boolean {
 		return (
@@ -949,6 +951,8 @@ export class ResourceReadView {
 			) {
 				this.releaseObject(entry);
 				if (entry.object !== undefined) this.objectCount--;
+				if (entry.type === "file" && entry.content !== undefined) this.contentCount--;
+				if (entry.type === "directory" && entry.entries !== undefined) this.namesCount--;
 				const dependency = entry.metadata?.dependency;
 				if (dependency && !dependencies.has(dependency) && entry.type !== "alias") {
 					const bytes =
@@ -995,6 +999,8 @@ export class ResourceReadView {
 			for (const entry of this.entries.values()) this.releaseObject(entry);
 			this.entries.clear();
 			this.objectCount = 0;
+			this.contentCount = 0;
+			this.namesCount = 0;
 			if (this.load) throw this.failure;
 			return false;
 		}
@@ -1083,6 +1089,12 @@ export class ResourceReadView {
 		this.capturedBytes += Math.min(0, additional);
 		if (previous?.object && retained.object !== previous.object) this.releaseObject(previous);
 		this.objectCount += Number(retained.object !== undefined) - Number(previous?.object !== undefined);
+		this.contentCount +=
+			Number(retained.type === "file" && retained.content !== undefined) -
+			Number(previous?.type === "file" && previous.content !== undefined);
+		this.namesCount +=
+			Number(retained.type === "directory" && retained.entries !== undefined) -
+			Number(previous?.type === "directory" && previous.entries !== undefined);
 		if (retained.type === "file" && retained.content instanceof ChunkedContent)
 			this.retainContentPool(retained.content.pool);
 		if (retained.object) this.preparations().lifetime.own(retained.object);
@@ -1829,6 +1841,8 @@ export class ResourceReadView {
 		this.contentOwners.clear();
 		this.entries.clear();
 		this.objectCount = 0;
+		this.contentCount = 0;
+		this.namesCount = 0;
 		if (this.pending) this.preparations().lifetime.track(this.pending);
 		if (this.prepared)
 			return this.prepared.lifetime.dispose(() => {
@@ -2025,7 +2039,10 @@ export class ResourceReadView {
 	}
 	/** Fast read-only coverage probe before allocating a child evaluation or throwing on metadata-only views. */
 	covers(target: string, scope: ResourceDependency["scope"]): boolean {
-		return this.retained && this.sealed && resourceCovers(this.resolveEntry(target, followsResource(scope)).entry, scope);
+		if (!this.retained || !this.sealed) return false;
+		if (scope === "content" && !this.hasCapturedFileContent) return false;
+		if (scope === "names" && !this.hasCapturedNames) return false;
+		return resourceCovers(this.resolveEntry(target, followsResource(scope)).entry, scope);
 	}
 	private resolveEntry(
 		target: string,
