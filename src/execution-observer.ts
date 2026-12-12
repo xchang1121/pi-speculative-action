@@ -977,7 +977,7 @@ export function traceTail(
 			if (record.incomplete) blockingTaints.add("trace_incomplete");
 			if (
 				record.unsupported ||
-				(unmodeled.has(record.name) && !(record.name === "io_uring_setup" && record.result === -1)) ||
+				(isUnmodeledSyscall(record) && !(record.name === "io_uring_setup" && record.result === -1)) ||
 				fileIoctl(record) ||
 				(ok && unsafeCalls.has(record.name)) ||
 				(semanticRoots.length > 0 &&
@@ -1151,10 +1151,13 @@ const confinedCalls = new Set(
 	),
 );
 const unmodeled = new Set(
-	"fallocate splice tee fgetxattr flistxattr fremovexattr fsetxattr getxattr lgetxattr listxattr llistxattr lremovexattr lsetxattr removexattr setxattr".split(
+	"splice tee fgetxattr flistxattr fremovexattr fsetxattr getxattr lgetxattr listxattr llistxattr lremovexattr lsetxattr removexattr setxattr".split(
 		" ",
 	),
 );
+function isUnmodeledSyscall(record: BinaryRecord): boolean {
+	return unmodeled.has(record.name) || (record.name === "fallocate" && (record.args[1] ?? 0n) !== 0n);
+}
 const LINUX_O_CREAT = 0o100;
 const LINUX_O_CREAT_EXCL = 0o300;
 const LINUX_AT_REMOVEDIR = 0x200;
@@ -1393,6 +1396,8 @@ export async function observeExecution(
 	const privateChannels = new Set<string>();
 	const opened = new Map<string, string | undefined>();
 	const openedPaths = new Set<string>();
+	const createdDirs = new Set<string>();
+	const createdFiles = new Set<string>();
 	const output: { fd: 1 | 2; data: Buffer }[] = [];
 	let outputBytes = 0;
 	let lastOutputEnd = -Infinity;
@@ -1512,10 +1517,27 @@ export async function observeExecution(
 			(isStat(name) || ["ioctl", "fcntl", "lseek", "setsockopt", "fadvise64", "fsync", "fdatasync"].includes(name) || socketQuery)
 		)
 			streamMetadataObserved = true;
+		if (ok && (name === "mkdir" || name === "mkdirat")) {
+			for (const target of paths ?? []) createdDirs.add(target);
+		}
+		if (ok && (name === "rmdir" || (name === "unlinkat" && (Number(args[2] ?? 0n) & LINUX_AT_REMOVEDIR) !== 0))) {
+			for (const target of paths ?? []) createdDirs.delete(target);
+		}
 		if (isOpen(name) && ok) {
 			const key = objectKey(record.file);
-			if (key) opened.set(key, paths?.[0]);
-			for (const target of paths ?? []) openedPaths.add(target);
+			const target = paths?.[0];
+			if (key) {
+				opened.set(key, target);
+				const openFlags =
+					name === "open" ? Number(args[1] ?? 0n) : name === "openat" ? Number(args[2] ?? 0n) : 0;
+				if (
+					target &&
+					((openFlags & LINUX_O_CREAT_EXCL) === LINUX_O_CREAT_EXCL ||
+						(createdDirs.has(path.posix.dirname(target)) && (name === "creat" || (openFlags & LINUX_O_CREAT) !== 0)))
+				)
+					createdFiles.add(key);
+			}
+			for (const entry of paths ?? []) openedPaths.add(entry);
 		}
 		if (isExec(name) && ok) for (const target of paths ?? []) openedPaths.add(target);
 		if ((name === "pipe" || name === "pipe2" || name === "socketpair") && ok)
@@ -1615,7 +1637,17 @@ export async function observeExecution(
 				((name === "prlimit64" || name === "getrlimit") && args[name === "prlimit64" ? 1 : 0] === 4n && ok))
 		)
 			taints.add("confinement_observation");
-		if (unmodeled.has(name) || fileIoctl(record)) unsupported(name);
+		if (
+			isUnmodeledSyscall(record) ||
+			(name === "fallocate" &&
+				ok &&
+				!(
+					paths?.length &&
+					(paths.every((target) => ephemeral?.has(target)) || createdFiles.has(objectKey(file) ?? ""))
+				)) ||
+			fileIoctl(record)
+		)
+			unsupported(name);
 		if (
 			roots.length &&
 			OVERLAY_SEMANTIC_ERRNOS.includes(result ?? 0) &&

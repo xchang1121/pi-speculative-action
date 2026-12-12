@@ -405,6 +405,39 @@ test("marks a successful unmodeled file ioctl as unsupported even when it return
 	expect((await tail.read()).unsafe).toBe(true);
 });
 
+test("models default fallocate(mode=0) on newly created or ephemeral files while rejecting non-zero modes and pre-existing files", async () => {
+	// 1. Newly created directory + file with fallocate(fd, 0, 0, size): soundly modeled as write, no unsupported_syscall.
+	const created = executionTrace();
+	created.image("/tools/link");
+	created.finish(created.begin(258, 0x1021, [-100, 0, 0o755], ["/tmp/go-build-1"]), 0);
+	created.finish(created.begin(257, 0x1021, [-100, 0, 0o102 | 0o1000], ["/tmp/go-build-1/out.test"]), 3, 101, 71, 0x8000);
+	created.finish(created.begin(285, 0x1001, [3, 0, 0, 4096], [], { inode: 71, mode: 0x8000 }), 0);
+	created.exit();
+	const createdObs = await observeExecution(created.tail, "/tools/link", "/work");
+	expect(createdObs.taints).not.toContain("unsupported_syscall");
+	expect(createdObs.external).toContain("/tmp/go-build-1/out.test");
+	expect((await created.tail.read()).blockingTaints?.has("unsupported_syscall")).toBe(false);
+	// 2. Non-zero mode (FALLOC_FL_KEEP_SIZE = 1): always unsupported_syscall even on a newly created file.
+	const keepSize = executionTrace();
+	keepSize.image("/tools/link");
+	keepSize.finish(keepSize.begin(257, 0x1021, [-100, 0, 0o302], ["/work/new.bin"]), 3, 101, 72, 0x8000);
+	keepSize.finish(keepSize.begin(285, 0x1001, [3, 1, 0, 4096], [], { inode: 72, mode: 0x8000 }), 0);
+	keepSize.exit();
+	const keepSizeObs = await observeExecution(keepSize.tail, "/tools/link", "/work");
+	expect(keepSizeObs.taints).toContain("unsupported_syscall");
+	expect(keepSizeObs.unsupportedSyscalls).toEqual(["fallocate"]);
+	expect((await keepSize.tail.read()).blockingTaints?.has("unsupported_syscall")).toBe(true);
+	// 3. Pre-existing file (opened without O_CREAT|O_EXCL outside created dir): still rejected for sparse-block soundness.
+	const existing = executionTrace();
+	existing.image("/tools/link");
+	existing.finish(existing.begin(257, 0x1021, [-100, 0, 0o2], ["/work/existing.bin"]), 3, 101, 73, 0x8000);
+	existing.finish(existing.begin(285, 0x1001, [3, 0, 0, 4096], [], { inode: 73, mode: 0x8000 }), 0);
+	existing.exit();
+	const existingObs = await observeExecution(existing.tail, "/tools/link", "/work");
+	expect(existingObs.taints).toContain("unsupported_syscall");
+	expect(existingObs.unsupportedSyscalls).toEqual(["fallocate"]);
+});
+
 test("uses the kernel order and returned length for writes through output aliases", async () => {
 	const { frame, tail, begin, finish, image, exit } = executionTrace();
 	image("/tools/emit");
