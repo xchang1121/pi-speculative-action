@@ -55,8 +55,8 @@ interface PendingFork {
 	probeController?: AbortController;
 	readonly queuedBatches: ActorForkActionBatch[];
 	onBatches?: (batches: readonly ActorForkActionBatch[]) => void;
-	onAttemptCommitted?: (attempt: number, keptSigs: ReadonlySet<string>) => void;
-	latestCommittedAttempt?: { readonly attempt: number; readonly keptSigs: ReadonlySet<string> };
+	onAttemptCommitted?: (attempt: number, batches: readonly ActorForkActionBatch[], additive: boolean) => void;
+	latestCommittedAttempt?: { readonly attempt: number; readonly batches: readonly ActorForkActionBatch[] };
 	generatedText: string;
 	content: string;
 	reasoning: string;
@@ -68,6 +68,7 @@ interface PendingFork {
 }
 interface LiveForkCall {
 	readonly actionSig: string;
+	readonly pathKey: string;
 	readonly callKey: string;
 	readonly after?: string;
 	readonly promise: Promise<GeneratedCall | undefined>;
@@ -79,6 +80,9 @@ interface LiveForkCall {
 interface ForkBranchChain {
 	chain: Promise<void>;
 	previousWrite?: string;
+	writePath: readonly string[];
+	nextPosition: number;
+	readonly buffered: Map<number, { readonly batch: ActorForkActionBatch; readonly call: ActorForkActionCall }>;
 }
 /** Single-slot backpressure Actor probe source: probes continuously as new stream deltas arrive while at most one fork is in flight. */
 export class ActorForkPlanSource {
@@ -94,27 +98,50 @@ export class ActorForkPlanSource {
 				let count = 0;
 				const streamID = "self-speculation:" + turnID;
 				const liveCalls = new Map<string, LiveForkCall>();
+				const effectByActionSig = new Map<string, GeneratedCall["effect"]>();
 				const branchChains = new Map<string, ForkBranchChain>();
 				const dispatchedPeerBatches = new Set<string>();
 				const pendingIssues: Promise<unknown>[] = [];
-				let latestCommitted: { readonly attempt: number; readonly keptSigs: ReadonlySet<string> } | undefined;
-				const isStaleEpoch = (epoch: number | undefined, actionSig: string): boolean =>
+				let latestCommitted: { readonly attempt: number; readonly batches: readonly ActorForkActionBatch[] } | undefined;
+				const batchPathKeys = (calls: readonly ActorForkActionCall[]): string[] => {
+					const keys: string[] = [];
+					const writePrefix: string[] = [];
+					for (const call of calls) {
+						const sig = stableStringify([call.tool, call.input]);
+						keys.push(stableStringify([...writePrefix, sig]));
+						const effect = effectByActionSig.get(sig);
+						if (effect !== undefined && effect !== "observation") writePrefix.push(sig);
+					}
+					return keys;
+				};
+				const currentKeptPaths = (): Set<string> => {
+					const out = new Set<string>();
+					for (const batch of latestCommitted?.batches ?? []) {
+						for (const key of batchPathKeys(batch.calls)) out.add(key);
+					}
+					return out;
+				};
+				const isStaleEpoch = (epoch: number | undefined, pathKey: string): boolean =>
 					epoch !== undefined &&
 					latestCommitted !== undefined &&
 					epoch < latestCommitted.attempt &&
-					!latestCommitted.keptSigs.has(actionSig);
+					!currentKeptPaths().has(pathKey);
 				const deactivateEntry = (entry: LiveForkCall) => {
 					entry.active = false;
 					if (liveCalls.get(entry.callKey) === entry) liveCalls.delete(entry.callKey);
 				};
-				const supersedeAttempt = (attempt: number, keptSigs: ReadonlySet<string>) => {
-					if (!latestCommitted || attempt >= latestCommitted.attempt) {
-						latestCommitted = { attempt, keptSigs };
+				const supersedeAttempt = (attempt: number, committedBatches: readonly ActorForkActionBatch[], additive = false) => {
+					if (latestCommitted && attempt < latestCommitted.attempt) return;
+					if (additive && latestCommitted && attempt === latestCommitted.attempt) {
+						latestCommitted = { attempt, batches: [...latestCommitted.batches, ...committedBatches] };
+						return;
 					}
+					latestCommitted = { attempt, batches: committedBatches };
+					const keptPaths = currentKeptPaths();
 					const keepRunIDs = new Set<string>();
 					for (const entry of liveCalls.values()) {
 						if (!entry.active || !entry.runID) continue;
-						if (keptSigs.has(entry.actionSig) && (!entry.after || keepRunIDs.has(entry.after))) {
+						if (keptPaths.has(entry.pathKey) && (!entry.after || keepRunIDs.has(entry.after))) {
 							keepRunIDs.add(entry.runID);
 							if (entry.epoch === undefined || attempt > entry.epoch) entry.epoch = attempt;
 						}
@@ -126,7 +153,7 @@ export class ActorForkPlanSource {
 						} else if (
 							released === undefined &&
 							(entry.epoch ?? 0) < attempt &&
-							(!keptSigs.has(entry.actionSig) || (entry.after && !keepRunIDs.has(entry.after))) &&
+							(!keptPaths.has(entry.pathKey) || (entry.after && !keepRunIDs.has(entry.after))) &&
 							!entry.completed
 						) {
 							deactivateEntry(entry);
@@ -138,8 +165,10 @@ export class ActorForkPlanSource {
 					call: ActorForkActionCall,
 					after: string | undefined,
 					previousWrite: string | undefined,
+					writePath: readonly string[],
 				): Promise<GeneratedCall | undefined> => {
 					const actionSig = stableStringify([call.tool, call.input]);
+					const pathKey = stableStringify([...writePath, actionSig]);
 					const callKey = stableStringify([call.tool, call.input, after ?? null]);
 					const epoch = batch.probeAttempt;
 					const existing = liveCalls.get(callKey);
@@ -148,7 +177,7 @@ export class ActorForkPlanSource {
 							existing.epoch = epoch;
 						return existing.promise;
 					}
-					if (signal.aborted || isStaleEpoch(epoch, actionSig)) return Promise.resolve(undefined);
+					if (signal.aborted || isStaleEpoch(epoch, pathKey)) return Promise.resolve(undefined);
 					const stream = epoch !== undefined ? { id: streamID, epoch } : undefined;
 					let entry!: LiveForkCall;
 					const promise = (async () => {
@@ -160,7 +189,8 @@ export class ActorForkPlanSource {
 							deactivateEntry(entry);
 							return undefined;
 						}
-						if (signal.aborted || isStaleEpoch(entry.epoch, actionSig)) {
+						effectByActionSig.set(actionSig, item.effect);
+						if (signal.aborted || isStaleEpoch(entry.epoch, pathKey)) {
 							deactivateEntry(entry);
 							void Promise.resolve(turn.session.release(item.run.runID)).catch(() => undefined);
 							return undefined;
@@ -176,34 +206,63 @@ export class ActorForkPlanSource {
 						);
 						return item;
 					})();
-					entry = { actionSig, callKey, ...(after ? { after } : {}), promise, ...(epoch !== undefined ? { epoch } : {}), active: true };
+					entry = { actionSig, pathKey, callKey, ...(after ? { after } : {}), promise, ...(epoch !== undefined ? { epoch } : {}), active: true };
 					liveCalls.set(callKey, entry);
 					pendingIssues.push(promise.catch(() => deactivateEntry(entry)));
 					return promise;
 				};
+				const enqueueCall = (
+					branchState: ForkBranchChain,
+					batch: ActorForkActionBatch,
+					call: ActorForkActionCall,
+				): Promise<GeneratedCall | undefined> => {
+					const promise = branchState.chain.then(async () => {
+						if (signal.aborted) return undefined;
+						const prevWrite = branchState.previousWrite;
+						const currentWritePath = branchState.writePath;
+						const item = await issueOne(batch, call, prevWrite, prevWrite, currentWritePath);
+						if (item && item.effect !== "observation") {
+							branchState.previousWrite = item.run.runID;
+							branchState.writePath = [...currentWritePath, stableStringify([call.tool, call.input])];
+						}
+						return item;
+					});
+					branchState.chain = promise.then(() => undefined, () => undefined);
+					return promise;
+				};
 				const issueBatches = (batches: readonly ActorForkActionBatch[]) => {
 					for (const batch of batches) {
-						const branchState: ForkBranchChain = batch.streaming
-							? (branchChains.get(`${batch.probeAttempt ?? 0}:${batch.branch ?? "primary"}`) ??
-								(() => {
-									const created: ForkBranchChain = { chain: Promise.resolve() };
-									branchChains.set(`${batch.probeAttempt ?? 0}:${batch.branch ?? "primary"}`, created);
-									return created;
-								})())
-							: { chain: Promise.resolve() };
-						const batchPromises: Promise<GeneratedCall | undefined>[] = [];
-						for (const call of batch.calls) {
-							const promise = branchState.chain.then(async () => {
-								if (signal.aborted) return undefined;
-								const prevWrite = branchState.previousWrite;
-								const item = await issueOne(batch, call, prevWrite, prevWrite);
-								if (item && item.effect !== "observation") branchState.previousWrite = item.run.runID;
-								return item;
-							});
-							branchState.chain = promise.then(() => undefined, () => undefined);
-							batchPromises.push(promise);
+						if (batch.streaming) {
+							const branchKey = `${batch.probeAttempt ?? 0}:${batch.branch ?? "primary"}`;
+							let branchState = branchChains.get(branchKey);
+							if (!branchState) {
+								branchState = { chain: Promise.resolve(), writePath: [], nextPosition: 0, buffered: new Map() };
+								branchChains.set(branchKey, branchState);
+							}
+							if (batch.position !== undefined && batch.calls.length === 1) {
+								const pos = batch.position;
+								if (pos < branchState.nextPosition) continue;
+								if (pos > branchState.nextPosition) {
+									if (!branchState.buffered.has(pos)) branchState.buffered.set(pos, { batch, call: batch.calls[0]! });
+									continue;
+								}
+								enqueueCall(branchState, batch, batch.calls[0]!);
+								branchState.nextPosition++;
+								while (branchState.buffered.has(branchState.nextPosition)) {
+									const next = branchState.buffered.get(branchState.nextPosition)!;
+									branchState.buffered.delete(branchState.nextPosition);
+									enqueueCall(branchState, next.batch, next.call);
+									branchState.nextPosition++;
+								}
+								continue;
+							}
+							for (const call of batch.calls) enqueueCall(branchState, batch, call);
+							continue;
 						}
-						if (!batch.streaming && batchPromises.length > 0) {
+						const branchState: ForkBranchChain = { chain: Promise.resolve(), writePath: [], nextPosition: 0, buffered: new Map() };
+						const batchPromises: Promise<GeneratedCall | undefined>[] = [];
+						for (const call of batch.calls) batchPromises.push(enqueueCall(branchState, batch, call));
+						if (batchPromises.length > 0) {
 							void Promise.all(batchPromises).then(async (issuedItems) => {
 								if (issuedItems.some((item) => !item || item.refuted?.aborted)) return;
 								const contSignal = turn.continuationSignal ?? turn.signal;
@@ -220,6 +279,10 @@ export class ActorForkPlanSource {
 									}),
 								);
 								if (contSignal.aborted || !completed.every((item) => Boolean(item))) return;
+								if (latestCommitted !== undefined) {
+									const kept = currentKeptPaths();
+									if (!batchPathKeys(batch.calls).every((key) => kept.has(key))) return;
+								}
 								const ready = completed.filter((item): item is NonNullable<typeof item> => Boolean(item));
 								const peerKey = stableStringify(ready.map((item) => [item.run.runID, item.key.key]));
 								if (dispatchedPeerBatches.has(peerKey)) return;
@@ -232,7 +295,7 @@ export class ActorForkPlanSource {
 				if (pending.latestCommittedAttempt) latestCommitted = pending.latestCommittedAttempt;
 				if (pending.queuedBatches.length) issueBatches(pending.queuedBatches.splice(0));
 				if (pending.latestCommittedAttempt)
-					supersedeAttempt(pending.latestCommittedAttempt.attempt, pending.latestCommittedAttempt.keptSigs);
+					supersedeAttempt(pending.latestCommittedAttempt.attempt, pending.latestCommittedAttempt.batches);
 				if (pending.phase !== "settled" && !signal.aborted) {
 					pending.onBatches = issueBatches;
 					pending.onAttemptCommitted = supersedeAttempt;
@@ -344,22 +407,39 @@ export class ActorForkPlanSource {
 		pending.controller.abort();
 		this.publish(turnID, []);
 	}
-	private deliverBatches(turnID: string, batches: readonly ActorForkActionBatch[], settle: boolean): boolean {
+	private deliverBatches(
+		turnID: string,
+		batches: readonly ActorForkActionBatch[],
+		settle: boolean,
+		additive = false,
+	): boolean {
 		const pending = this.pending.get(turnID);
 		if (!pending || pending.phase === "settled") return false;
+		const fresh = structuredClone(batches).filter((batch) => batch.calls.length > 0);
 		let committedAttempt: number | undefined;
-		const keptSigs = new Set<string>();
-		for (const batch of batches) {
+		const committedBatches: ActorForkActionBatch[] = [];
+		for (const batch of fresh) {
 			if (!batch.streaming && batch.probeAttempt !== undefined) {
-				committedAttempt = Math.max(committedAttempt ?? 0, batch.probeAttempt);
-				for (const call of batch.calls) keptSigs.add(stableStringify([call.tool, call.input]));
+				if (committedAttempt === undefined || batch.probeAttempt > committedAttempt) {
+					committedAttempt = batch.probeAttempt;
+					committedBatches.length = 0;
+					committedBatches.push(batch);
+				} else if (batch.probeAttempt === committedAttempt) {
+					committedBatches.push(batch);
+				}
 			}
 		}
-		const fresh = structuredClone(batches).filter((batch) => batch.calls.length > 0);
 		if (settle) pending.phase = "settled";
 		if (committedAttempt !== undefined) {
-			pending.latestCommittedAttempt = { attempt: committedAttempt, keptSigs };
-			pending.onAttemptCommitted?.(committedAttempt, keptSigs);
+			const prev = pending.latestCommittedAttempt;
+			if (!prev || committedAttempt > prev.attempt) {
+				pending.latestCommittedAttempt = { attempt: committedAttempt, batches: committedBatches };
+				pending.onAttemptCommitted?.(committedAttempt, committedBatches, false);
+			} else if (committedAttempt === prev.attempt) {
+				const merged = additive ? [...prev.batches, ...committedBatches] : committedBatches;
+				pending.latestCommittedAttempt = { attempt: committedAttempt, batches: merged };
+				pending.onAttemptCommitted?.(committedAttempt, committedBatches, additive);
+			}
 		}
 		if (fresh.length) {
 			if (pending.onBatches) pending.onBatches(fresh);
@@ -369,8 +449,8 @@ export class ActorForkPlanSource {
 		if (settle) pending.resolveSettled();
 		return fresh.length > 0;
 	}
-	emit(turnID: string, batches: readonly ActorForkActionBatch[]): boolean {
-		return this.deliverBatches(turnID, batches, false);
+	emit(turnID: string, batches: readonly ActorForkActionBatch[], options?: { readonly additive?: boolean }): boolean {
+		return this.deliverBatches(turnID, batches, false, options?.additive === true);
 	}
 	publish(turnID: string, batches: readonly ActorForkActionBatch[]): void {
 		this.deliverBatches(turnID, batches, true);
@@ -454,6 +534,7 @@ interface TurnState {
 	readonly settings: SelfSpeculationSettings;
 	readonly candidates: Map<string, CandidateRecord>;
 	requestID?: string;
+	actorActivated?: boolean;
 	dirty: boolean;
 	lastSubmittedCandidateDigest?: string;
 	flushTask?: Promise<void>;
@@ -693,7 +774,15 @@ export class SelfSpeculationCoordinator {
 	}
 	observeActorOutput(event: AssistantMessageEvent): void {
 		const state = this.active;
-		if (!state || !state.settings.forkEnabled || state.settings.forkTransport === "provider") return;
+		if (!state) return;
+		if (!state.actorActivated && event.type !== "done" && event.type !== "error") {
+			state.actorActivated = true;
+			if (state.candidates.size && state.requestID) {
+				state.dirty = true;
+				this.scheduleFlush(state);
+			}
+		}
+		if (!state.settings.forkEnabled || state.settings.forkTransport === "provider") return;
 		if (event.type === "toolcall_start") return this.actorForkPlanSource.stopProbing(state.turnID);
 		if (event.type === "done" || event.type === "error") return this.finishActorOutput();
 		if (state.continuousFork) return;
@@ -727,16 +816,16 @@ export class SelfSpeculationCoordinator {
 				},
 			]);
 		};
-		const onAttemptReceipt = (receipt: unknown, attempt: number) => {
+		const onAttemptReceipt = (receipt: unknown, attempt: number, additive = false) => {
 			if (this.active !== state || state.forkTask !== currentTask) return;
-			if (attempt > 1) {
+			if (!additive && attempt > 1) {
 				this.counters.forkRequests++;
 				this.counters.forkRetries++;
 			}
 			state.forkContextCached = true;
 			const outcome = this.recordReceipt(receipt, state, true, attempt);
 			if (settings.forkActionEnabled && outcome?.batches.length)
-				this.actorForkPlanSource.emit(state.turnID, outcome.batches);
+				this.actorForkPlanSource.emit(state.turnID, outcome.batches, { additive });
 			this.reconcileForkMatches(state);
 		};
 		const task = this.post(
@@ -1033,7 +1122,9 @@ export class SelfSpeculationCoordinator {
 				},
 				settings,
 			);
-			state.lastSubmittedCandidateDigest = digest;
+			if (this.active === state && isRecord(receipt) && receipt.registered === true) {
+				state.lastSubmittedCandidateDigest = digest;
+			}
 			this.recordReceipt(receipt, state, false);
 			this.counters.candidateSubmissions++;
 		}
@@ -1079,6 +1170,13 @@ export class SelfSpeculationCoordinator {
 			if (!fork) continue;
 			if (!sources.includes("self-speculation")) continue;
 			const forkObservation = record(candidate.fork);
+			const candidateProbe = record(forkObservation?.probe);
+			const candidateAttempt =
+				(isSafeCount(candidate.origin_attempt, 1) ? candidate.origin_attempt : undefined) ??
+				(isSafeCount(candidateProbe?.attempt, 1) ? candidateProbe.attempt : undefined) ??
+				probeAttempt;
+			if (probeAttempt !== undefined && candidateAttempt !== undefined && candidateAttempt < probeAttempt) continue;
+			const candidateBranch = nonEmptyString(candidate.branch);
 			this.counters.forkLatencyMs += nonNegativeFinite(forkObservation?.total_ms);
 			if (!rawCalls.length || calls.length !== rawCalls.length) continue;
 			const fingerprint = stableStringify(calls);
@@ -1086,7 +1184,8 @@ export class SelfSpeculationCoordinator {
 			const batchID = sidecarActionBatchID(fingerprint);
 			actionBatches.set(fingerprint, {
 				id: batchID,
-				...(probeAttempt !== undefined ? { probeAttempt } : {}),
+				...(candidateAttempt !== undefined ? { probeAttempt: candidateAttempt } : {}),
+				...(candidateBranch ? { branch: candidateBranch } : {}),
 				calls: calls.map((call, index) => ({ id: `${index}:fork`, ...call })),
 			});
 		}
@@ -1140,7 +1239,7 @@ export class SelfSpeculationCoordinator {
 		externalSignal?: AbortSignal,
 		ignoreFailure?: (error: unknown) => boolean,
 		onStreamCall?: (call: ActorForkActionCall, attempt?: number, branch?: string, position?: number) => void,
-		onAttemptReceipt?: (receipt: unknown, attempt: number) => void,
+		onAttemptReceipt?: (receipt: unknown, attempt: number, additive?: boolean) => void,
 		streamingTurnBound = false,
 	): Promise<unknown> {
 		const controller = new AbortController();
@@ -1366,7 +1465,7 @@ const uniqueStrings = (value: unknown): string[] => [
 async function readForkNdjsonStream(
 	body: ReadableStream<Uint8Array>,
 	onCall: (call: ActorForkActionCall, attempt?: number, branch?: string, position?: number) => void,
-	onAttemptReceipt?: (receipt: unknown, attempt: number) => void,
+	onAttemptReceipt?: (receipt: unknown, attempt: number, additive?: boolean) => void,
 	onActivity?: () => void,
 ): Promise<unknown> {
 	const reader = body.getReader();
@@ -1394,7 +1493,10 @@ async function readForkNdjsonStream(
 			if (call) onCall({ id: `${call.index}:fork`, ...call }, attempt, branch, position);
 		} else if (event.event === "attempt_done") {
 			const attempt = isSafeCount(event.attempt, 1) ? event.attempt : 1;
-			onAttemptReceipt?.(event.receipt, attempt);
+			onAttemptReceipt?.(event.receipt, attempt, false);
+		} else if (event.event === "branch_done") {
+			const attempt = isSafeCount(event.attempt, 1) ? event.attempt : 1;
+			onAttemptReceipt?.(event.receipt, attempt, true);
 		} else if (event.event === "done") {
 			receipt = event.receipt;
 		} else if (event.event === "error") {

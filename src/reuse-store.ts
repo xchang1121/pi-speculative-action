@@ -686,10 +686,15 @@ export class ProvenanceCertificateStore {
 		certificateDeleted: boolean;
 		active: boolean;
 	}>();
-	private readonly decodedCertificatesById = new Map<
-		Sha256Digest,
-		{ readonly cert: ProcessProvenanceCertificate; readonly maxManifestChunks: number }
-	>();
+	private readonly decodedCertificatesById = new LruByteCache<{
+		readonly cert: ProcessProvenanceCertificate;
+		readonly maxManifestChunks: number;
+	}>(DECODED_CERTIFICATE_CACHE_MAX_ENTRIES, DECODED_CERTIFICATE_CACHE_MAX_BYTES);
+	private certIndexLoading?: Promise<
+		| { readonly kind: "empty" }
+		| { readonly kind: "index"; readonly index: NonNullable<ProvenanceCertificateStore["certIndex"]> }
+		| undefined
+	>;
 	private control?: DatabaseSync;
 	private readonlyDb?: {
 		readonly db: DatabaseSync;
@@ -822,27 +827,25 @@ export class ProvenanceCertificateStore {
 		});
 		this.maintain();
 	}
-	private cacheDecodedCertificate(certificate: ProcessProvenanceCertificate): void {
-		const maxEntries = this.limits.maxCertificates;
-		if (maxEntries <= 0) return;
-		this.decodedCertificatesById.delete(certificate.id);
-		this.decodedCertificatesById.set(certificate.id, {
-			cert: certificate,
-			maxManifestChunks: certificateMaxManifestChunks(certificate),
-		});
-		while (this.decodedCertificatesById.size > maxEntries)
-			this.decodedCertificatesById.delete(this.decodedCertificatesById.keys().next().value!);
+	private cacheDecodedCertificate(certificate: ProcessProvenanceCertificate, bytes: number): void {
+		if (this.limits.maxCertificates <= 0) return;
+		this.decodedCertificatesById.set(
+			certificate.id,
+			{ cert: certificate, maxManifestChunks: certificateMaxManifestChunks(certificate) },
+			Math.max(1, bytes),
+		);
 	}
 	async put(certificate: ProcessProvenanceCertificate): Promise<boolean> {
 		const owned = parseProcessCertificate(certificate);
 		if (!owned) throw new Error("invalid process provenance certificate");
+		let encodedBytes = 0;
 		const inserted = await this.publishRoot(`certificate:${owned.id}`, referencedArtifacts(owned), (database) => {
 			const stored = decodeCertificate(
 				database.prepare("SELECT value FROM certificates WHERE id = ?").get(owned.id)?.value,
 			);
 			const valid = stored?.id === owned.id;
 			if (!valid) {
-				writeCertificate(database, owned);
+				encodedBytes = writeCertificate(database, owned);
 				this.publication.getStore()?.certificateAdditions.push({
 					executable: owned.prototype.executablePath,
 					weakKey: owned.weakKey,
@@ -851,7 +854,7 @@ export class ProvenanceCertificateStore {
 			}
 			return !valid;
 		});
-		this.cacheDecodedCertificate(owned);
+		if (encodedBytes > 0) this.cacheDecodedCertificate(owned, encodedBytes);
 		return inserted;
 	}
 	get(id: Sha256Digest, signal?: AbortSignal): Promise<ProcessProvenanceCertificate | undefined> {
@@ -1231,28 +1234,84 @@ export class ProvenanceCertificateStore {
 			signal,
 		);
 		const maxChunks = speculativeConfig().filesystem.maxManifestChunks;
-		for (const row of idRows) {
+		const loadValueBatch = async (
+			ids: readonly Sha256Digest[],
+		): Promise<Map<Sha256Digest, { readonly cert: ProcessProvenanceCertificate; readonly bytes: number }>> => {
+			const out = new Map<Sha256Digest, { readonly cert: ProcessProvenanceCertificate; readonly bytes: number }>();
+			if (!ids.length) return out;
+			const placeholders = ids.map(() => "?").join(", ");
+			let rows: Record<string, SQLOutputValue>[];
+			try {
+				rows = await this.query(
+					`SELECT id, value FROM certificates WHERE id IN (${placeholders})`,
+					[...ids],
+					signal,
+				);
+			} catch (error) {
+				if (error instanceof Error && error.message.includes("SQLite read result budget exceeded") && ids.length > 1) {
+					const mid = Math.ceil(ids.length / 2);
+					for (const part of [ids.slice(0, mid), ids.slice(mid)]) {
+						for (const [k, v] of await loadValueBatch(part)) out.set(k, v);
+					}
+					return out;
+				}
+				throw error;
+			}
+			for (const row of rows) {
+				const id = row.id;
+				if (typeof id !== "string" || typeof row.value !== "string") continue;
+				const decoded = decodeCertificate(row.value);
+				if (decoded?.id === id) out.set(id as Sha256Digest, { cert: decoded, bytes: row.value.length });
+			}
+			return out;
+		};
+		for (let idx = 0; idx < idRows.length; ) {
 			signal?.throwIfAborted();
 			this.signal.throwIfAborted();
-			const id = row.id;
-			if (typeof id !== "string" || excludedCertificates?.has(id as Sha256Digest)) continue;
-			const certId = id as Sha256Digest;
-			if (skipId && (await skipId(certId))) continue;
-			const cached = this.decodedCertificatesById.get(certId);
-			let certificate: ProcessProvenanceCertificate | undefined;
-			if (cached) {
-				if (cached.maxManifestChunks > maxChunks) continue;
-				this.decodedCertificatesById.delete(certId);
-				this.decodedCertificatesById.set(certId, cached);
-				certificate = cached.cert;
-			} else {
-				const valueRows = await this.query("SELECT value FROM certificates WHERE id = ?", [certId], signal);
-				const decoded = decodeCertificate(valueRows[0]?.value);
-				if (decoded?.id !== certId) continue;
-				certificate = decoded;
-				this.cacheDecodedCertificate(decoded);
+			const rawId = idRows[idx]!.id;
+			if (typeof rawId !== "string" || excludedCertificates?.has(rawId as Sha256Digest)) {
+				idx++;
+				continue;
 			}
-			if (certificate.weakKey === weakKey) yield certificate;
+			const certId = rawId as Sha256Digest;
+			if (skipId && (await skipId(certId))) {
+				idx++;
+				continue;
+			}
+			const cached = this.decodedCertificatesById.get(certId);
+			if (cached) {
+				idx++;
+				if (cached.maxManifestChunks <= maxChunks && cached.cert.weakKey === weakKey) yield cached.cert;
+				continue;
+			}
+			const coldBatch: Sha256Digest[] = [certId];
+			idx++;
+			while (idx < idRows.length && coldBatch.length < CERTIFICATE_VALUE_FETCH_BATCH_SIZE) {
+				signal?.throwIfAborted();
+				this.signal.throwIfAborted();
+				const nextRaw = idRows[idx]!.id;
+				if (typeof nextRaw !== "string" || excludedCertificates?.has(nextRaw as Sha256Digest)) {
+					idx++;
+					continue;
+				}
+				const nextId = nextRaw as Sha256Digest;
+				if (this.decodedCertificatesById.get(nextId)) break;
+				if (skipId && (await skipId(nextId))) {
+					idx++;
+					continue;
+				}
+				coldBatch.push(nextId);
+				idx++;
+			}
+			const fetched = await loadValueBatch(coldBatch);
+			for (const id of coldBatch) {
+				signal?.throwIfAborted();
+				this.signal.throwIfAborted();
+				const item = fetched.get(id);
+				if (!item) continue;
+				this.cacheDecodedCertificate(item.cert, item.bytes);
+				if (item.cert.weakKey === weakKey) yield item.cert;
+			}
 		}
 	}
 	hasWeakKey(weakKey: Sha256Digest, executablePath: string, signal?: AbortSignal): Promise<boolean> {
@@ -1266,6 +1325,84 @@ export class ProvenanceCertificateStore {
 	hasCommandFast(commandKey: string, signal?: AbortSignal): boolean | undefined {
 		const cached = signal?.aborted ? undefined : this.peekCertificateIndexSync();
 		return cached?.commandsComplete ? cached.commands.has(commandKey) : undefined;
+	}
+	inspectAvailabilityFast(
+		executablePath: string,
+		getCommandKey: () => string | undefined,
+		signal?: AbortSignal,
+	): boolean | undefined {
+		if (signal?.aborted) return undefined;
+		const cached = this.peekCertificateIndexSync();
+		if (!cached) return undefined;
+		if (!cached.executables.has(executablePath)) return false;
+		if (!cached.commandsComplete) return true;
+		const commandKey = getCommandKey();
+		return commandKey === undefined ? true : cached.commands.has(commandKey);
+	}
+	async inspectAvailability(
+		executablePath: string,
+		getCommandKey: () => string | undefined,
+		signal?: AbortSignal,
+	): Promise<boolean | undefined> {
+		if (signal?.aborted) return undefined;
+		const fast = this.inspectAvailabilityFast(executablePath, getCommandKey, signal);
+		if (fast !== undefined) return fast;
+		try {
+			const pub = this.publication.getStore();
+			if (pub?.active) {
+				if (!pub.database.prepare("SELECT 1 FROM certificates WHERE executable = ? LIMIT 1").all(executablePath).length)
+					return false;
+				const commandKey = getCommandKey();
+				if (commandKey === undefined) return true;
+				const rows = pub.database
+					.prepare("SELECT json_extract(value, '$.prototype.argvDigest') AS argvDigest FROM certificates WHERE executable = ?")
+					.all(executablePath);
+				return rows.some(
+					(r) =>
+						typeof r.argvDigest !== "string" ||
+						!isSha256Digest(r.argvDigest) ||
+						processCommandKey(executablePath, r.argvDigest) === commandKey,
+				);
+			}
+			const loaded = await this.loadSharedCertificateIndex(signal);
+			if (!loaded) return undefined;
+			if (loaded.kind === "empty") return false;
+			const { index } = loaded;
+			if (!index.executables.has(executablePath)) return false;
+			if (!index.commandsComplete) return true;
+			const commandKey = getCommandKey();
+			return commandKey === undefined ? true : index.commands.has(commandKey);
+		} catch (error) {
+			if (hasErrorCode(error, "ERR_PROVENANCE_SCHEMA")) throw error;
+			return undefined;
+		}
+	}
+	private async loadSharedCertificateIndex(signal?: AbortSignal) {
+		if (signal?.aborted) return undefined;
+		const task = (this.certIndexLoading ??= this.read((s) => this.certificateIndexState(s))
+			.catch((error) => {
+				if (hasErrorCode(error, "ERR_PROVENANCE_SCHEMA")) throw error;
+				return undefined;
+			})
+			.finally(() => {
+				if (this.certIndexLoading === task) this.certIndexLoading = undefined;
+			}));
+		if (!signal) return task;
+		return new Promise<Awaited<typeof task>>((resolve, reject) => {
+			if (signal.aborted) return resolve(undefined);
+			const onAbort = () => resolve(undefined);
+			signal.addEventListener("abort", onAbort, { once: true });
+			void task.then(
+				(value) => {
+					signal.removeEventListener("abort", onAbort);
+					resolve(value);
+				},
+				(error) => {
+					signal.removeEventListener("abort", onAbort);
+					reject(error);
+				},
+			);
+		});
 	}
 	hasAnyWeakKey(weakKeys: readonly Sha256Digest[], executablePath: string, signal?: AbortSignal): Promise<boolean> {
 		const fast = this.hasAnyWeakKeyFast(weakKeys, executablePath, signal);
@@ -1725,9 +1862,20 @@ export class ProvenanceCertificateStore {
 		const handle = this.readonlyDb!;
 		return { handle, prepareCached: (query: string) => this.prepareReadonly(handle, query) };
 	}
+	private async certificateIndexState(signal: AbortSignal) {
+		const opened = await this.openReadonly(signal);
+		if (!opened) return { kind: "empty" as const };
+		const index = await this.certificateIndexFromOpened(opened, signal);
+		return index ? { kind: "index" as const, index } : undefined;
+	}
 	private async certificateIndex(signal: AbortSignal) {
 		const opened = await this.openReadonly(signal);
-		if (!opened) return undefined;
+		return opened ? this.certificateIndexFromOpened(opened, signal) : undefined;
+	}
+	private async certificateIndexFromOpened(
+		opened: NonNullable<Awaited<ReturnType<ProvenanceCertificateStore["openReadonly"]>>>,
+		signal: AbortSignal,
+	) {
 		const { handle, prepareCached } = opened;
 		const sv = Number((prepareCached("PRAGMA schema_version").get() as { schema_version?: number | bigint } | undefined)?.schema_version ?? -1);
 		if (handle.schemaVersion !== sv) {
@@ -1934,16 +2082,18 @@ async function filesUnder(root: string): Promise<readonly string[]> {
 function changeRevision(database: DatabaseSync, key = ""): number {
 	return Number(database.prepare("SELECT revision FROM changes WHERE path = ?").get(key)?.revision ?? 0);
 }
-function writeCertificate(database: DatabaseSync, certificate: ProcessProvenanceCertificate): void {
+function writeCertificate(database: DatabaseSync, certificate: ProcessProvenanceCertificate): number {
+	const encoded = stableStringify(certificate);
 	database
 		.prepare("INSERT OR REPLACE INTO certificates VALUES (?, ?, ?, ?, ?)")
 		.run(
 			certificate.id,
-			stableStringify(certificate),
+			encoded,
 			certificate.weakKey,
 			certificate.prototype.executablePath,
 			certificate.createdAt,
 		);
+	return encoded.length;
 }
 /** Native transactions recover on process exit. Busy acquisition yields; filesystem work stays asynchronous. */
 async function sqliteReady<T>(run: () => T, signal: AbortSignal): Promise<T> {
@@ -2156,10 +2306,13 @@ class LruByteCache<V> {
 		this.bytes = 0;
 	}
 }
+const CERTIFICATE_VALUE_FETCH_BATCH_SIZE = 8;
+const DECODED_CERTIFICATE_CACHE_MAX_ENTRIES = 128;
+const DECODED_CERTIFICATE_CACHE_MAX_BYTES = 8 * 1024 * 1024;
 const decodedCertificateCache = new LruByteCache<{
 	readonly cert: ProcessProvenanceCertificate;
 	readonly maxManifestChunks: number;
-}>(128, 8 * 1024 * 1024);
+}>(DECODED_CERTIFICATE_CACHE_MAX_ENTRIES, DECODED_CERTIFICATE_CACHE_MAX_BYTES);
 const decodedInputVersionCache = new LruByteCache<{
 	readonly record: StoredInputVersion;
 	readonly byteLength: number;

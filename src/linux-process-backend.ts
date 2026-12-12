@@ -1237,11 +1237,33 @@ export class LinuxProcessReuseBackend {
 				const shellExecutable = safeRealpath(invocation.shell);
 				let rootPid: number | undefined;
 				let rootShellContinued = false;
+				const isPublishableOutputEndpoints = (endpoints: readonly string[]): boolean =>
+					endpoints.every((name) => name === "/dev/null" || /^(socket|pipe):\[\d+\]$/.test(name));
 				// Defer child BPF/file analysis until the command exits so held-exec decisions never stall concurrent children.
 				const record: ActorImageRecorder | undefined = canAdopt
 					? (pid, child, image, installed, clock) => {
-							if (pid === rootPid && image.executable === shellExecutable) return;
-							recordedChildren.push({ pid, prototype: child, image, installed, clock });
+							if (
+								(pid === rootPid && image.executable === shellExecutable) ||
+								replayed.has(pid) ||
+								!isPublishableOutputEndpoints(image.context.outputEndpoints)
+							)
+								return;
+							const entry = { pid, prototype: child, image, installed, clock };
+							if (recordedChildren.length < maxRecordedChildren) {
+								recordedChildren.push(entry);
+								return;
+							}
+							const durationMs = clock.completedAt - clock.startedAt;
+							let shortestIndex = -1;
+							let shortestDuration = durationMs;
+							for (let i = 0; i < recordedChildren.length; i++) {
+								const d = recordedChildren[i]!.clock.completedAt - recordedChildren[i]!.clock.startedAt;
+								if (d < shortestDuration) {
+									shortestDuration = d;
+									shortestIndex = i;
+								}
+							}
+							if (shortestIndex >= 0) recordedChildren[shortestIndex] = entry;
 						}
 					: undefined;
 				let localInterceptAll = false;
@@ -1313,7 +1335,7 @@ export class LinuxProcessReuseBackend {
 							probe: (held) => {
 								if (skipRootHelper(held.pid)) return { kind: "continue" };
 								return wrapRecorded((activeRecord) =>
-									this.probeHeldExec(held, held.scope, activeRecord, channel?.identity),
+									this.probeHeldExec(held, held.scope, activeRecord, channel?.identity, record),
 								);
 							},
 							decide: (held) => {
@@ -1328,6 +1350,9 @@ export class LinuxProcessReuseBackend {
 										(info) => {
 											replayedInfo = info;
 										},
+										false,
+										undefined,
+										record,
 									);
 									if (decision.kind !== "replay") return decision;
 									return {
@@ -1492,15 +1517,8 @@ export class LinuxProcessReuseBackend {
 						}
 						return false;
 					};
-					const maxChildren = maxRecordedChildren;
-					const publishCandidates =
-						recordedChildren.length > maxChildren
-							? [...recordedChildren]
-									.sort((a, b) => b.clock.completedAt - b.clock.startedAt - (a.clock.completedAt - a.clock.startedAt))
-									.slice(0, maxChildren)
-							: recordedChildren;
 					const preparedChildren = await mapFilesystem(
-						publishCandidates,
+						recordedChildren,
 						async (entry): Promise<PreparedActorProcess | undefined> => {
 							if (publishSignal.aborted || replayed.has(entry.pid)) return undefined;
 							await yieldToForeground();
@@ -4032,6 +4050,7 @@ export class LinuxProcessReuseBackend {
 		scope?: ExecutionScope,
 		record?: ActorImageRecorder,
 		parentSteps?: string,
+		passiveRecord?: ActorImageRecorder,
 	): HeldExecDecision | Promise<HeldExecDecision | undefined> | undefined {
 		if (process.signal?.aborted) return undefined;
 		const observation = this.observations.getStore();
@@ -4046,20 +4065,51 @@ export class LinuxProcessReuseBackend {
 			this.add(undefined, "misses");
 			return measured({ kind: "continue" });
 		}
-		try {
-			const probed = this.inspectHeldExecTarget(process, reuseEnabled, false);
-			if (probed.kind === "bypass") {
+		const handleResolved = (
+			target:
+				| { readonly kind: "bypass" }
+				| {
+						readonly kind: "resolved";
+						readonly sourceRoot: string;
+						readonly installed: string;
+						readonly executable: string;
+						readonly installedStat?: BigIntStats;
+						readonly projection: ExecutionPathProjection;
+						readonly executablePath: string;
+						readonly available: boolean;
+				  },
+			sameSyncTurn: boolean,
+		): HeldExecDecision | Promise<HeldExecDecision> | undefined => {
+			if (target.kind === "bypass") {
 				this.add(undefined, "requests");
 				this.setError(undefined, "actor_bypass:cwd_outside_workspace", "bypasses");
 				return measured({ kind: "continue" });
 			}
-			if (probed.kind === "async" || probed.available) return undefined;
+			if (target.available) return undefined;
 			if (!learning && !record) {
 				this.add(undefined, "requests");
 				this.add(undefined, "misses");
 				return measured({ kind: "continue" });
 			}
-			return this.decideHeldExec(process, scope, record, parentSteps, undefined, true);
+			return this.decideHeldExec(
+				process,
+				scope,
+				record,
+				parentSteps,
+				undefined,
+				true,
+				sameSyncTurn ? target : undefined,
+				passiveRecord,
+			);
+		};
+		try {
+			const probed = this.inspectHeldExecTarget(process, reuseEnabled, false);
+			if (probed.kind === "async") {
+				return this.inspectHeldExecTarget(process, reuseEnabled, true)
+					.then((target) => (process.signal?.aborted ? undefined : handleResolved(target, false)))
+					.catch(() => undefined);
+			}
+			return handleResolved(probed, true);
 		} catch {
 			return undefined;
 		}
@@ -4089,31 +4139,42 @@ export class LinuxProcessReuseBackend {
 			: name;
 		const projection = new ExecutionPathProjection({ sourceRoot, workspaceRoot: sourceRoot });
 		const executablePath = projection.toLogical(executable);
-		const finish = (hasExecutable: boolean) => {
-			let available = hasExecutable;
-			if (available) {
+		let commandKeyLoaded = false;
+		let cachedCommandKey: string | undefined;
+		const getCommandKey = (): string | undefined => {
+			if (!commandKeyLoaded) {
+				commandKeyLoaded = true;
 				const argv = readHeldExecArgv(process.pid);
-				if (argv) {
-					const commandKey = processCommandKey(executablePath, argv);
-					if (!this.handoffs.mayHaveCommand(commandKey, executablePath) &&
-						this.store.hasCommandFast(commandKey, process.signal) === false)
-						available = false;
-				}
+				cachedCommandKey = argv ? processCommandKey(executablePath, argv) : undefined;
 			}
-			return { kind: "resolved" as const, sourceRoot, installed, executable, installedStat, projection, executablePath, available };
+			return cachedCommandKey;
 		};
-		if (!reuseEnabled) return awaitStore ? Promise.resolve(finish(false)) : finish(false);
-		if (this.handoffs.mayHaveExecutable(executablePath)) return awaitStore ? Promise.resolve(finish(true)) : finish(true);
-		const stored = this.store.mayHaveCertificatesFast(executablePath, process.signal);
-		if (typeof stored === "boolean") {
-			const res = finish(stored || this.handoffs.mayHaveExecutable(executablePath));
+		const resolved = (available: boolean) => ({
+			kind: "resolved" as const,
+			sourceRoot,
+			installed,
+			executable,
+			installedStat,
+			projection,
+			executablePath,
+			available,
+		});
+		const handoffAvailable = (): boolean => {
+			if (!this.handoffs.mayHaveExecutable(executablePath)) return false;
+			const commandKey = getCommandKey();
+			return commandKey === undefined || this.handoffs.mayHaveCommand(commandKey, executablePath);
+		};
+		if (!reuseEnabled) return awaitStore ? Promise.resolve(resolved(false)) : resolved(false);
+		if (handoffAvailable()) return awaitStore ? Promise.resolve(resolved(true)) : resolved(true);
+		const storeFast = this.store.inspectAvailabilityFast(executablePath, getCommandKey, process.signal);
+		if (storeFast !== undefined) {
+			const res = resolved(storeFast || handoffAvailable());
 			return awaitStore ? Promise.resolve(res) : res;
 		}
-		if (!awaitStore) {
-			void stored.catch(() => undefined);
-			return { kind: "async" as const };
-		}
-		return stored.then((found) => finish(found || this.handoffs.mayHaveExecutable(executablePath)));
+		if (!awaitStore) return { kind: "async" as const };
+		return this.store
+			.inspectAvailability(executablePath, getCommandKey, process.signal)
+			.then((found) => resolved(found === undefined ? true : found || handoffAvailable()));
 	}
 	private async decideHeldExec(
 		process: HeldExecProcess,
@@ -4122,6 +4183,17 @@ export class LinuxProcessReuseBackend {
 		parentSteps?: string,
 		onReplay?: (info: ReplayedActorChild) => void,
 		missOnly = false,
+		resolvedTarget?: {
+			readonly kind: "resolved";
+			readonly sourceRoot: string;
+			readonly installed: string;
+			readonly executable: string;
+			readonly installedStat?: BigIntStats;
+			readonly projection: ExecutionPathProjection;
+			readonly executablePath: string;
+			readonly available: boolean;
+		},
+		passiveRecord?: ActorImageRecorder,
 	): Promise<HeldExecDecision> {
 		const observation = this.observations.getStore();
 		let releaseLearning: (() => void) | undefined;
@@ -4178,7 +4250,7 @@ export class LinuxProcessReuseBackend {
 				this.add(undefined, "misses");
 				return measured({ kind: "continue" });
 			}
-			const target = await this.inspectHeldExecTarget(process, !missOnly && reuseEnabled, true);
+			const target = resolvedTarget ?? (await this.inspectHeldExecTarget(process, !missOnly && reuseEnabled, true));
 			if (target.kind === "bypass") {
 				this.setError(undefined, "actor_bypass:cwd_outside_workspace", "bypasses");
 				return measured({ kind: "continue" });
@@ -4189,6 +4261,7 @@ export class LinuxProcessReuseBackend {
 				this.add(undefined, "misses");
 				return measured({ kind: "continue" });
 			}
+			const completionRecorder = record ?? passiveRecord;
 			const descriptorNames = checkReplayableDescriptors(process.pid);
 			installedStat ??= statSync(installed, { bigint: true });
 			if (learning) {
@@ -4262,7 +4335,7 @@ export class LinuxProcessReuseBackend {
 				return measured({
 					kind: "continue",
 					observeCompletion:
-						learning || record
+						learning || completionRecorder
 							? async (durationMs, clock) => {
 									if (durationMs === undefined || process.signal?.aborted) return;
 									if (learning && !observation!.closed && snapshot.outputRoute) {
@@ -4270,7 +4343,7 @@ export class LinuxProcessReuseBackend {
 										if (built) recordLearnedBinding(built, durationMs);
 									}
 									if (clock && snapshot.outputRoute)
-										await record?.(process.pid, buildDeferredPrototype, snapshot, installedStat, clock);
+										await completionRecorder?.(process.pid, buildDeferredPrototype, snapshot, installedStat, clock);
 								}
 							: undefined,
 				});
@@ -4304,10 +4377,10 @@ export class LinuxProcessReuseBackend {
 			const weakKeys = [weakKey, ...(aliasKey ? [aliasKey] : []), ...(silentStderrKey ? [silentStderrKey] : [])];
 			const continued = () => measured({
 				kind: "continue",
-				observeCompletion: (learning || record) ? async (durationMs, clock) => {
+				observeCompletion: (learning || completionRecorder) ? async (durationMs, clock) => {
 					if (durationMs === undefined || process.signal?.aborted) return;
 					recordLearnedBinding(prototype, durationMs);
-					if (clock && snapshot.outputRoute) await record?.(process.pid, prototype, snapshot, installedStat, clock);
+					if (clock && snapshot.outputRoute) await completionRecorder?.(process.pid, prototype, snapshot, installedStat, clock);
 				} : undefined,
 			});
 			if (

@@ -78,6 +78,12 @@ const NON_ASCII_BYTE = 0x80;
 // Under Unicode simple case folding (used by ripgrep), only U+017F (ſ -> s) and U+212A (K -> k) fold into ASCII.
 const UTF8_LONG_S = Buffer.from([0xc5, 0xbf]);
 const UTF8_KELVIN = Buffer.from([0xe2, 0x84, 0xaa]);
+const UTF16_BE_BOM_0 = 0xfe;
+const UTF16_BE_BOM_1 = 0xff;
+const UNICODE_SURROGATE_MIN = 0xd800;
+const UNICODE_SURROGATE_MAX = 0xdfff;
+const UNICODE_BMP_MAX = 0xffff;
+const GREP_BATCH_BINDING_VERSION = 2;
 const GREP_PLAIN_ALTERNATION = /^[^\\.+*?()[\]{}^$|]+(?:\|[^\\.+*?()[\]{}^$|]+)*$/;
 const GREP_ASCII_PUNCTUATION = /^[\x21-\x2f\x3a-\x40\x5b-\x60\x7b-\x7e]$/;
 const GREP_SINGLE_CHAR_ESCAPE = /^[sSwWdDbBAznrtfv]$/;
@@ -91,9 +97,18 @@ interface GrepPrefilter {
 	readonly guaranteedValidRegex: boolean;
 }
 
+function hasLoneSurrogate(text: string): boolean {
+	for (let i = 0; i < text.length; ) {
+		const cp = text.codePointAt(i)!;
+		if (cp >= UNICODE_SURROGATE_MIN && cp <= UNICODE_SURROGATE_MAX) return true;
+		i += cp > UNICODE_BMP_MAX ? 2 : 1;
+	}
+	return false;
+}
+
 /** Extract a sound necessary literal filter for ripgrep patterns without changing match or error semantics. */
 function compileGrepPrefilter(pattern: string, literal: boolean, ignoreCase: boolean): GrepPrefilter | undefined {
-	if (!pattern || /[\r\n\0]/.test(pattern)) return undefined;
+	if (!pattern || /[\r\n\0]/.test(pattern) || hasLoneSurrogate(pattern)) return undefined;
 	let rawBranches: string[][];
 	let guaranteedValidRegex: boolean;
 	let effectiveIgnoreCase = ignoreCase;
@@ -115,8 +130,15 @@ function compileGrepPrefilter(pattern: string, literal: boolean, ignoreCase: boo
 			if (q !== "{") return { optional: q !== "+", end: pos + 1 + (src[pos + 1] === "?" ? 1 : 0) };
 			const close = src.indexOf("}", pos + 1);
 			const body = close > pos ? src.slice(pos + 1, close) : "";
-			if (!/^\d+(?:,\d*)?$/.test(body)) return undefined;
-			return { optional: /^0(?:,|$)/.test(body), end: close + 1 + (src[close + 1] === "?" ? 1 : 0) };
+			const match = /^(\d+)(?:,(\d*))?$/.exec(body);
+			if (!match) return undefined;
+			const min = Number(match[1]!);
+			if (!Number.isSafeInteger(min)) return undefined;
+			if (match[2] !== undefined && match[2] !== "") {
+				const max = Number(match[2]);
+				if (!Number.isSafeInteger(max) || max < min) return undefined;
+			}
+			return { optional: min === 0, end: close + 1 + (src[close + 1] === "?" ? 1 : 0) };
 		};
 		const combineSeq = (left: string[][] | null, right: string[][] | null): string[][] | null => {
 			if (!left) return right;
@@ -142,7 +164,9 @@ function compileGrepPrefilter(pattern: string, literal: boolean, ignoreCase: boo
 				return q.end - 1;
 			};
 			for (let i = start; i < src.length; i++) {
-				const ch = src[i]!;
+				const cp = src.codePointAt(i)!;
+				const width = cp > UNICODE_BMP_MAX ? 2 : 1;
+				const ch = width === 2 ? src.slice(i, i + 2) : src[i]!;
 				if (ch === ")") {
 					if (topLevel) return undefined;
 					flush(); alts.push(seq);
@@ -163,12 +187,22 @@ function compileGrepPrefilter(pattern: string, literal: boolean, ignoreCase: boo
 				if (ch === "[") {
 					flush();
 					let j = i + 1, classPos = 0, closed = false;
-					for (; j < src.length; j++) {
-						const c = src[j]!;
-						if (c === "\\") { if (++j >= src.length) return undefined; classPos++; }
-						else if (c === "[") return undefined;
-						else if (c === "]" && classPos > 0) { closed = true; break; }
-						else if (!(classPos === 0 && c === "^")) classPos++;
+					for (; j < src.length; ) {
+						const ccp = src.codePointAt(j)!;
+						const cwidth = ccp > UNICODE_BMP_MAX ? 2 : 1;
+						const c = cwidth === 2 ? src.slice(j, j + 2) : src[j]!;
+						if (c === "\\") {
+							j += 1;
+							if (j >= src.length) return undefined;
+							const ecp = src.codePointAt(j)!;
+							j += ecp > UNICODE_BMP_MAX ? 2 : 1;
+							classPos++;
+							continue;
+						}
+						if (c === "[") return undefined;
+						if (c === "]" && classPos > 0) { closed = true; break; }
+						if (!(classPos === 0 && c === "^")) classPos++;
+						j += cwidth;
 					}
 					const q = closed ? parseQuant(j + 1) : undefined;
 					if (!q) return undefined;
@@ -199,7 +233,7 @@ function compileGrepPrefilter(pattern: string, literal: boolean, ignoreCase: boo
 					continue;
 				}
 				if (GREP_QUANTIFIER_START.test(ch) || ch === "}") return undefined;
-				const end = emitChar(ch, i + 1);
+				const end = emitChar(ch, i + width);
 				if (end === undefined) return undefined;
 				i = end;
 			}
@@ -212,7 +246,7 @@ function compileGrepPrefilter(pattern: string, literal: boolean, ignoreCase: boo
 		rawBranches = parsed.branches;
 		guaranteedValidRegex = false;
 	}
-	if (effectiveIgnoreCase && rawBranches.some((b) => b.some((t) => [...t].some((c) => c.charCodeAt(0) >= NON_ASCII_BYTE))))
+	if (effectiveIgnoreCase && rawBranches.some((b) => b.some((t) => [...t].some((c) => c.codePointAt(0)! >= NON_ASCII_BYTE))))
 		return undefined;
 	const branches = rawBranches.map((branch) =>
 		branch.map((token) => Buffer.from(effectiveIgnoreCase ? token.toLowerCase() : token, "utf8")),
@@ -242,6 +276,14 @@ function includesAsciiIgnoreCase(haystack: Buffer, lowerNeedle: Buffer): boolean
 }
 
 function bufferMayMatchGrep(content: Buffer, filter: GrepPrefilter): boolean {
+	// Ripgrep automatically transcodes UTF-16 BOM files before regex matching.
+	if (
+		content.length >= 2 &&
+		((content[0] === UTF16_BE_BOM_0 && content[1] === UTF16_BE_BOM_1) ||
+			(content[0] === UTF16_BE_BOM_1 && content[1] === UTF16_BE_BOM_0))
+	) {
+		return true;
+	}
 	if (!filter.ignoreCase) {
 		return filter.branches.some((branch) => branch.every((needle) => content.includes(needle)));
 	}
@@ -857,7 +899,7 @@ async function prepareGrepEngine() {
 			flags,
 		};
 		const matchesBinding = createSerializablePreparationBinding(
-			{ engine: identity, namespace: "pi.captured-grep-batch" },
+			{ engine: identity, namespace: "pi.captured-grep-batch", version: GREP_BATCH_BINDING_VERSION },
 			acceptsGrepMatchBatch,
 		);
 		const selectionBinding = createSerializablePreparationBinding(
