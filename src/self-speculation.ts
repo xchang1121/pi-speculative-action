@@ -101,6 +101,10 @@ export class ActorForkPlanSource {
 				const effectByActionSig = new Map<string, GeneratedCall["effect"]>();
 				const branchChains = new Map<string, ForkBranchChain>();
 				const dispatchedPeerBatches = new Set<string>();
+				const activeContinuations = new Set<{
+					readonly calls: readonly ActorForkActionCall[];
+					readonly controller: AbortController;
+				}>();
 				const pendingIssues: Promise<unknown>[] = [];
 				let latestCommitted: { readonly attempt: number; readonly batches: readonly ActorForkActionBatch[] } | undefined;
 				const batchPathKeys = (calls: readonly ActorForkActionCall[]): string[] => {
@@ -147,6 +151,12 @@ export class ActorForkPlanSource {
 						}
 					}
 					const released = turn.session.supersedeStream?.(streamID, attempt, keepRunIDs);
+					for (const cont of [...activeContinuations]) {
+						if (!batchPathKeys(cont.calls).every((key) => keptPaths.has(key))) {
+							cont.controller.abort();
+							activeContinuations.delete(cont);
+						}
+					}
 					for (const entry of [...liveCalls.values()]) {
 						if (entry.runID && released?.has(entry.runID)) {
 							deactivateEntry(entry);
@@ -287,7 +297,21 @@ export class ActorForkPlanSource {
 								const peerKey = stableStringify(ready.map((item) => [item.run.runID, item.key.key]));
 								if (dispatchedPeerBatches.has(peerKey)) return;
 								dispatchedPeerBatches.add(peerKey);
-								turn.peers("self-speculation", ready);
+								const contController = new AbortController();
+								const contEntry = { calls: batch.calls, controller: contController };
+								activeContinuations.add(contEntry);
+								contSignal.addEventListener("abort", () => {
+									activeContinuations.delete(contEntry);
+								}, { once: true });
+								turn.peers(
+									"self-speculation",
+									ready.map((item) => ({
+										...item,
+										refuted: item.refuted
+											? AbortSignal.any([item.refuted, contController.signal])
+											: contController.signal,
+									})),
+								);
 							}, () => undefined);
 						}
 					}

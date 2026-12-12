@@ -1283,19 +1283,22 @@ export class ProcessHandoffRegistry<Invocation = never> {
 			if (record.state.status === "completed") out.add(record.executablePath);
 		return out;
 	}
-	/** Retrieval hint for both running and completed records; it grants no adoption authority. */
-	mayHaveExecutable(executablePath: string): boolean {
-		for (const record of this.executions.values())
-			if (record.state.status !== "retained" && record.executablePath === executablePath) return true;
+	/** Retrieval hint for live records; completedOnly restricts to records eligible for non-joining adoption. */
+	mayHaveExecutable(executablePath: string, completedOnly = false): boolean {
+		for (const record of this.executions.values()) {
+			if (record.executablePath !== executablePath) continue;
+			if (completedOnly ? record.state.status === "completed" : record.state.status !== "retained") return true;
+		}
 		return false;
 	}
 	mayHaveAnyKey(keys: readonly Sha256Digest[]): boolean {
 		for (const key of keys) if (this.candidates(key).length > 0) return true;
 		return false;
 	}
-	mayHaveCommand(commandKey: string, executablePath: string): boolean {
+	mayHaveCommand(commandKey: string, executablePath: string, completedOnly = false): boolean {
 		for (const record of this.executions.values()) {
-			if (record.state.status === "retained" || record.executablePath !== executablePath) continue;
+			if (record.executablePath !== executablePath) continue;
+			if (completedOnly ? record.state.status !== "completed" : record.state.status === "retained") continue;
 			if (!record.commandKey || record.commandKey === commandKey) return true;
 		}
 		return false;

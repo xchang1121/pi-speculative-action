@@ -1213,6 +1213,7 @@ export class LinuxProcessReuseBackend {
 			let ended = began;
 			const maxRecordedChildren = speculativeConfig().processReuse.learnedLaunches;
 			let recordedPending = 0;
+			let recordedAttempts = 0;
 			const recordedChildren: Array<{
 				readonly pid: number;
 				readonly prototype: ExecPrototype | (() => Promise<ExecPrototype | undefined>);
@@ -1224,9 +1225,10 @@ export class LinuxProcessReuseBackend {
 				const boundary = await this.heldBoundary();
 				if (this.store.knownExecutablesFast(request.signal) === undefined)
 					await this.store.mayHaveCertificates(undefined, request.signal).catch(() => false);
+				const nativeScope = nativeObs?.scope ?? request.scope;
 				const native = this.nativeObservation(
 					options.sourceRoot,
-					this.observations.getStore()?.scope ?? request.scope,
+					nativeScope,
 					request.signal,
 				);
 				const safeRealpath = (target: string) => {
@@ -1268,7 +1270,9 @@ export class LinuxProcessReuseBackend {
 					: undefined;
 				let localInterceptAll = false;
 				const syncLocalIntercept = () => {
-					const need = learning || (Boolean(record) && recordedChildren.length + recordedPending < maxRecordedChildren);
+					const learningActive = this.isLearningHeldExec(nativeObs, nativeScope);
+					const recordingActive = Boolean(record) && recordedAttempts + recordedPending < maxRecordedChildren;
+					const need = learningActive || recordingActive;
 					if (need !== localInterceptAll) {
 						localInterceptAll = need;
 						this.interceptAllRefs += need ? 1 : -1;
@@ -1294,35 +1298,41 @@ export class LinuxProcessReuseBackend {
 				const wrapRecorded = async <Value extends HeldExecDecision | undefined>(
 					run: (activeRecord: ActorImageRecorder | undefined) => Value | Promise<Value>,
 				): Promise<Value> => {
-					const canRecord = Boolean(record) && recordedChildren.length + recordedPending < maxRecordedChildren;
+					const canRecord = Boolean(record) && recordedAttempts + recordedPending < maxRecordedChildren;
 					if (canRecord) {
 						recordedPending++;
 						syncLocalIntercept();
 					}
 					let holdRecordedSlot = false;
+					let countedAttempt = false;
 					try {
 						const decision = await run(canRecord ? record : undefined);
-						if (decision && decision.kind === "continue" && canRecord && decision.observeCompletion) {
-							holdRecordedSlot = true;
-							const done = decision.observeCompletion;
-							return {
-								...decision,
-								observeCompletion: async (...args) => {
-									try {
-										await done(...args);
-									} finally {
-										recordedPending--;
-										syncLocalIntercept();
-									}
-								},
-							} as Value;
+						if (decision && decision.kind === "continue" && canRecord) {
+							if (decision.observeCompletion) {
+								holdRecordedSlot = true;
+								const done = decision.observeCompletion;
+								return {
+									...decision,
+									observeCompletion: async (...args) => {
+										try {
+											await done(...args);
+										} finally {
+											recordedPending--;
+											recordedAttempts++;
+											syncLocalIntercept();
+										}
+									},
+								} as Value;
+							}
+							countedAttempt = true;
 						}
 						return decision;
 					} finally {
 						if (canRecord && !holdRecordedSlot) {
 							recordedPending--;
-							syncLocalIntercept();
+							if (countedAttempt) recordedAttempts++;
 						}
+						syncLocalIntercept();
 					}
 				};
 				syncLocalIntercept();
@@ -4160,9 +4170,9 @@ export class LinuxProcessReuseBackend {
 			available,
 		});
 		const handoffAvailable = (): boolean => {
-			if (!this.handoffs.mayHaveExecutable(executablePath)) return false;
+			if (!this.handoffs.mayHaveExecutable(executablePath, true)) return false;
 			const commandKey = getCommandKey();
-			return commandKey === undefined || this.handoffs.mayHaveCommand(commandKey, executablePath);
+			return commandKey === undefined || this.handoffs.mayHaveCommand(commandKey, executablePath, true);
 		};
 		if (!reuseEnabled) return awaitStore ? Promise.resolve(resolved(false)) : resolved(false);
 		if (handoffAvailable()) return awaitStore ? Promise.resolve(resolved(true)) : resolved(true);
