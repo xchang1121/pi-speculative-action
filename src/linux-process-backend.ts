@@ -113,7 +113,6 @@ import type { Sha256Digest } from "./primitives.ts";
 import {
 	BoundedRecencyMap,
 	containsAnyFilesystemPath,
-	createEventLoopSlice,
 	estimateStructuredBytes,
 	releaseOnce,
 	ignoreMissing,
@@ -129,6 +128,7 @@ import {
 	speculativeTempDir,
 	stableEqual,
 	waitForForegroundDrain,
+	withForegroundPriority,
 } from "./primitives.ts";
 import type {
 	ProcessExecutionContext,
@@ -2089,6 +2089,28 @@ export class LinuxProcessReuseBackend {
 				);
 				return true;
 			};
+			const publishPendingCertificates = () => {
+				if (this.disposal || !session.pendingCertificates.size) return;
+				const certs = [...session.pendingCertificates.values()];
+				session.pendingCertificates.clear();
+				const accepted = acceptedReplayTaints();
+				const publishSignal = this.actorPublicationController.signal;
+				void this.actorPublications.track(
+					waitForForegroundDrain(publishSignal)
+						.then(async () => {
+							let publishedAny = false;
+							await this.store.withPublication(async () => {
+								for (const cert of certs) {
+									if (publishSignal.aborted) break;
+									if (await this.planner.publishCompleted(cert, accepted).catch(() => false))
+										publishedAny = true;
+								}
+							});
+							if (publishedAny) this.syncHeldExecFilter();
+						})
+						.catch(() => undefined),
+				);
+			};
 			const seal = (_changes: readonly SandboxWorkspaceChange[] = []) => {
 				if (phase.kind !== "sealing") {
 					const dispatch = phase.kind === "active" ? phase.dispatch : undefined;
@@ -2099,22 +2121,7 @@ export class LinuxProcessReuseBackend {
 							withRetainedFilesystemReadView(async () => {
 								await session.lifecycle.drain();
 								try {
-									if (session.pendingCertificates.size) {
-										const certs = [...session.pendingCertificates.values()];
-										session.pendingCertificates.clear();
-										const accepted = acceptedReplayTaints();
-										let publishedAny = false;
-										await this.store.withPublication(async () => {
-											for (const cert of certs) {
-												try {
-													if (await this.planner.publishCompleted(cert, accepted)) publishedAny = true;
-												} catch (error) {
-													this.setError(session, `certificate_publication:${errorMessage(error)}`);
-												}
-											}
-										});
-										if (publishedAny) this.syncHeldExecFilter();
-									}
+									publishPendingCertificates();
 									const external = await privateCommits(
 										session,
 										session.sealing.privateSince ?? 0,
@@ -2243,27 +2250,7 @@ export class LinuxProcessReuseBackend {
 							} else if (phase.kind !== "sealing") {
 								await session.lifecycle.drain();
 								if (!this.disposal) {
-									if (session.pendingCertificates.size) {
-										const certs = [...session.pendingCertificates.values()];
-										session.pendingCertificates.clear();
-										const accepted = acceptedReplayTaints();
-										const publishSignal = this.actorPublicationController.signal;
-										void this.actorPublications.track(
-											waitForForegroundDrain(publishSignal)
-												.then(async () => {
-													let publishedAny = false;
-													await this.store.withPublication(async () => {
-														for (const cert of certs) {
-															if (publishSignal.aborted) break;
-															if (await this.planner.publishCompleted(cert, accepted).catch(() => false))
-																publishedAny = true;
-														}
-													});
-													if (publishedAny) this.syncHeldExecFilter();
-												})
-												.catch(() => undefined),
-										);
-									}
+									publishPendingCertificates();
 									if (session.inputs) publishBackgroundInputs(session.inputs);
 								}
 								const tx = await session.sealing.transaction?.catch(() => undefined);
@@ -2997,8 +2984,7 @@ export class LinuxProcessReuseBackend {
 						let checkedWriteIndex = 0;
 						const checkedReads = new Set<string>();
 						const checkedListings = new Set<string>();
-						const skippedLiveStats = new Set<string>();
-						const driftedLiveStats = new Set<string>();
+						const checkedMetadata = new Set<string>();
 						const selfAncestors = domain?.ancestors ?? [];
 						const probeSelfUnadoptable = async (): Promise<string | undefined> => {
 							if (probeStopped || session.signal.aborted || work.signal.aborted) return undefined;
@@ -3088,6 +3074,8 @@ export class LinuxProcessReuseBackend {
 									}
 								}
 								for (const rawChanged of snap.metadataChangedPaths ?? []) {
+									if (checkedMetadata.has(rawChanged)) continue;
+									checkedMetadata.add(rawChanged);
 									const target = path.posix.resolve(rawChanged);
 									if (
 										classifyObservedSpecialPath(target) ||
@@ -3099,69 +3087,6 @@ export class LinuxProcessReuseBackend {
 									try {
 										lstatSync(target, { bigint: true });
 										return `metadata_changed:${target}`;
-									} catch {
-										/* Vanished private object or unreadable path is verified at seal time. */
-									}
-								}
-								const liveStatsSlice = createEventLoopSlice(work.signal);
-								for (const [statKey, observed] of snap.liveObservedStats ?? []) {
-									const yieldPromise = liveStatsSlice();
-									if (yieldPromise) await yieldPromise;
-									if (skippedLiveStats.has(statKey)) continue;
-									if (
-										observed.stat.atimeNs === undefined ||
-										(observed.stat.fields && !observed.stat.fields.includes("atimeNs")) ||
-										observed.target.includes("..")
-									) {
-										skippedLiveStats.add(statKey);
-										continue;
-									}
-									const target = path.posix.resolve(observed.target);
-									if (
-										snap.writtenPaths?.has(observed.target) ||
-										snap.writtenPaths?.has(target) ||
-										classifyObservedSpecialPath(target, processCfg, true) ||
-										pathContains(session.sourceRoot, target) ||
-										pathContains(session.workspace.sandboxRoot, target) ||
-										pathContains(session.processRoot, target) ||
-										(session.gitDirectory && pathContains(session.gitDirectory, target))
-									) {
-										skippedLiveStats.add(statKey);
-										driftedLiveStats.delete(statKey);
-										continue;
-									}
-									try {
-										lstatSync(path.join(privateUpper(session), target), { bigint: true });
-										skippedLiveStats.add(statKey);
-										driftedLiveStats.delete(statKey);
-										continue;
-									} catch {
-										/* Not shadowed in privateUpper; compare against host inode directly. */
-									}
-									try {
-										const hostStat = (observed.follow ? statSync : lstatSync)(target, { bigint: true });
-										// Monotonic host atimeNs advance is irreversible; transient fields like /proc st_nlink revert on exit.
-										if (hostStat.atimeNs > observed.stat.atimeNs) {
-											const selfOpened =
-												snap.readPaths?.has(observed.target) ||
-												snap.readPaths?.has(target) ||
-												snap.listedPaths?.has(observed.target) ||
-												snap.listedPaths?.has(target);
-											if (observed.stat.relatimeArmed && observed.stat.nonAtimeDigest && selfOpened) {
-												const nonAtimeFields = (observed.stat.fields ?? FILESYSTEM_OBSERVATION_FIELDS).filter(
-													(field) => field !== "atimeNs",
-												);
-												if (filesystemObservationDigest(hostStat, nonAtimeFields) !== observed.stat.nonAtimeDigest)
-													return `metadata_changed:${target}`;
-												driftedLiveStats.delete(statKey);
-												continue;
-											}
-											// Confirm across two consecutive polls so an immediate self-relatime second stat is not aborted.
-											if (driftedLiveStats.has(statKey)) return `metadata_changed:${target}`;
-											driftedLiveStats.add(statKey);
-										} else {
-											driftedLiveStats.delete(statKey);
-										}
 									} catch {
 										/* Vanished private object or unreadable path is verified at seal time. */
 									}
@@ -4139,7 +4064,20 @@ export class LinuxProcessReuseBackend {
 			.inspectAvailability(executablePath, getCommandKey, process.signal)
 			.then((found) => resolved(found === undefined ? true : found || handoffAvailable()));
 	}
-	private async decideHeldExec(
+	private decideHeldExec(
+		process: HeldExecProcess,
+		scope?: ExecutionScope,
+		record?: ActorImageRecorder,
+		parentSteps?: string,
+		onReplay?: (info: ReplayedActorChild) => void,
+		passiveRecord?: ActorImageRecorder,
+		preBarrier = false,
+	): Promise<HeldExecDecision> {
+		return withForegroundPriority(() =>
+			this.decideHeldExecInner(process, scope, record, parentSteps, onReplay, passiveRecord, preBarrier),
+		);
+	}
+	private async decideHeldExecInner(
 		process: HeldExecProcess,
 		scope?: ExecutionScope,
 		record?: ActorImageRecorder,
@@ -4386,16 +4324,17 @@ export class LinuxProcessReuseBackend {
 				...(replay.outputStatusFlags ? { outputStatusFlags: replay.outputStatusFlags } : {}),
 				...(preBarrier
 					? {
-							verifyAfterBarrier: async () => {
-								try {
-									const afterDescriptors = checkReplayableDescriptors(process.pid);
-									const afterContext = await captureProcessContext(process.pid, afterDescriptors, false);
-									if (afterContext.key !== snapshot.context.key) return false;
-									return Boolean(await replay.validate());
-								} catch {
-									return false;
-								}
-							},
+							verifyAfterBarrier: () =>
+								withForegroundPriority(async () => {
+									try {
+										const afterDescriptors = checkReplayableDescriptors(process.pid);
+										const afterContext = await captureProcessContext(process.pid, afterDescriptors, false);
+										if (afterContext.key !== snapshot.context.key) return false;
+										return Boolean(await replay.validate());
+									} catch {
+										return false;
+									}
+								}),
 						}
 					: {}),
 				validate: replay.validate,

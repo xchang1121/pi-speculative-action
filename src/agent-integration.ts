@@ -1108,7 +1108,7 @@ function assembleAgentExecutionHost(
 				else void releaseRun(id);
 			} else if (
 				local &&
-				!p.after &&
+				(!p.after || local.isAdopted(p.after)) &&
 				!(ownerTurn && terminalTurns.has(ownerTurn)) &&
 				!p.refuted?.signal.aborted
 			) {

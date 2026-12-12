@@ -411,7 +411,7 @@ interface Handle<Output> {
 	id: string;
 	controller: AbortController;
 	parentUsers: number;
-	hasParent: boolean;
+	parentID?: string;
 	startedAt: number;
 	released: boolean;
 	detached?: boolean;
@@ -685,7 +685,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 	private canKeepDetached(entry: Entry<Output>) {
 		return (
 			entry.phase === "running" &&
-			!entry.parent &&
+			!this.effectiveParent(entry) &&
 			this.limits().maxEntries > 0 &&
 			!entry.unadoptable
 		);
@@ -1101,7 +1101,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			id,
 			controller,
 			parentUsers: 0,
-			hasParent: Boolean(parent),
+			parentID: parent ? options.after : undefined,
 			startedAt: performance.now(),
 			released: false,
 			...(options.stream ? { stream: options.stream } : {}),
@@ -1470,7 +1470,11 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		if (handle.parentUsers) return;
 		const entry = handle.entry;
 		if (!entry) {
-			if (keepRunning && !handle.hasParent && this.limits().maxEntries > 0) {
+			if (
+				keepRunning &&
+				(!handle.parentID || this.adoptedHandles.has(handle.parentID)) &&
+				this.limits().maxEntries > 0
+			) {
 				handle.detached = true;
 				return;
 			}
@@ -1489,8 +1493,9 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		this.releaseUnreferenced(entry);
 	}
 	detach(id: string): void { this.release(id, true); }
+	isAdopted(id: string): boolean { return this.adoptedHandles.has(id); }
 	hasRunningExclusive(): boolean {
-		for (const entry of this.running) if (!entry.parent && entry.route.reuse === "exclusive_branch") return true;
+		for (const entry of this.running) if (!this.effectiveParent(entry) && entry.route.reuse === "exclusive_branch") return true;
 		return false;
 	}
 	hasCompleted(key: ActionKey): boolean {
@@ -1526,7 +1531,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		}
 		this.evictRunning(
 			(entry) =>
-				!entry.parent &&
+				!this.effectiveParent(entry) &&
 				entry.route.reuse === "exclusive_branch" &&
 				(entry.startedAt ?? Infinity) < timestampMs &&
 				!entry.authoritative,

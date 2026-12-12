@@ -753,14 +753,6 @@ export interface TraceTail extends AsyncDisposable {
 	readonly unsafe: boolean;
 	readonly blockingTaints?: ReadonlySet<ProvenanceTaint>;
 	readonly metadataChangedPaths?: ReadonlySet<string>;
-	readonly liveObservedStats?: ReadonlyMap<
-		string,
-		{
-			readonly target: string;
-			readonly follow: boolean;
-			readonly stat: Pick<StatObservation, "digest" | "fields" | "atimeNs" | "nonAtimeDigest" | "relatimeArmed">;
-		}
-	>;
 	readonly readPaths?: ReadonlySet<string>;
 	readonly listedPaths?: ReadonlySet<string>;
 	readonly writtenPaths?: ReadonlySet<string>;
@@ -837,7 +829,6 @@ export function traceTail(
 	const liveStats = new Map<string, StatObservation>();
 	const liveStatsByPath = new Map<string, Set<string>>();
 	const selfRelatimeKeys = new Set<string>();
-	const liveObservedStats = new Map<string, { target: string; follow: boolean; stat: StatObservation }>();
 	const metadataChangedPaths = new Set<string>();
 	const clearPathStats = (target: string) => {
 		const keys = liveStatsByPath.get(target);
@@ -845,7 +836,6 @@ export function traceTail(
 		for (const key of keys) {
 			liveStats.delete(key);
 			selfRelatimeKeys.delete(key);
-			liveObservedStats.delete(key);
 		}
 		liveStatsByPath.delete(target);
 	};
@@ -1003,7 +993,6 @@ export function traceTail(
 						isSelfRelatimeAdvance(prev, record.stat, readPaths.has(target) || listedPaths.has(target));
 					if (selfRelatime) {
 						selfRelatimeKeys.add(statKey);
-						liveObservedStats.delete(statKey);
 					} else if (prev !== undefined && prev.digest !== record.stat.digest && !selfRelatimeKeys.has(statKey)) {
 						metadataChangedPaths.add(target);
 					}
@@ -1012,7 +1001,6 @@ export function traceTail(
 						let keys = liveStatsByPath.get(target);
 						if (!keys) liveStatsByPath.set(target, (keys = new Set()));
 						keys.add(statKey);
-						liveObservedStats.set(statKey, { target, follow, stat: record.stat });
 					}
 				}
 			}
@@ -1084,7 +1072,6 @@ export function traceTail(
 		seen,
 		blockingTaints,
 		metadataChangedPaths,
-		liveObservedStats,
 		readPaths,
 		listedPaths,
 		writtenPaths,
