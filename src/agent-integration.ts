@@ -1205,6 +1205,7 @@ function assembleAgentExecutionHost(
 								after,
 								signal: runSignal,
 								admitSignal: preview ? undefined : activeSignal,
+								depth: preview ? 0 : (prediction.depth ?? 0),
 							})
 						: session.speculate(call, { after, signal: runSignal }),
 				);

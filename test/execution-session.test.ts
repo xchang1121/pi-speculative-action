@@ -1016,7 +1016,7 @@ test("authoritative preview preempts speculative slots, adopted root writes allo
 	store.observe({ sessionID: "p", turnID: "t2", tool: "read", input: { path: "a.ts" }, outcome: "success" });
 	store.observe({ sessionID: "p", turnID: "t3", tool: "grep", input: { pattern: "y" }, outputPaths: ["b.ts"], outcome: "success" });
 	expect(store.predict("p")[0]).toMatchObject({ tool: "read", input: { path: "b.ts" }, horizon: 0, depth: 1 });
-	const slowStarted = Promise.withResolvers<void>();
+	let slowEntered = Promise.withResolvers<void>();
 	const session = new LocalExecutionSession<string>({
 		settings: () => ({ maxConcurrentActions: 1, resourceCacheMaxEntries: 16, resourceCacheMaxBytes: 1 << 20 }),
 		effect: (k) => (k.tool === "write" ? "workspace_mutation" : "observation"),
@@ -1026,14 +1026,22 @@ test("authoritative preview preempts speculative slots, adopted root writes allo
 		authorize: async () => ({ ok: true }),
 		fork: async (c, _k, _r, _id, sig) =>
 			c.input.path === "slow"
-				? (slowStarted.resolve(), new Promise<WorldBranch<string>>((_, rej) => sig.addEventListener("abort", () => rej(new Error("aborted")))))
+				? (slowEntered.resolve(), new Promise<WorldBranch<string>>((_, rej) => sig.addEventListener("abort", () => rej(new Error("aborted")))))
 				: capturedText(String(c.input.path), async () => String(c.input.path)),
 		capture: async () => undefined,
 		native: async (c) => String(c.input.path),
 	});
 	try {
+		const deep = session.speculate({ tool: "read", input: { path: "slow" }, id: "deep" }, { depth: 1 });
+		await slowEntered.promise;
+		// Depth-1 does not preempt depth-1, whereas depth-0 preempts deeper-horizon speculative slots.
+		expect(await session.speculate({ tool: "read", input: { path: "peer" }, id: "peer-d1" }, { depth: 1 }).completion).toMatchObject({ status: "rejected", reason: "concurrency_limit" });
+		const shallow = session.speculate({ tool: "read", input: { path: "now" }, id: "now-d0" }, { depth: 0 });
+		expect(await shallow.completion).toMatchObject({ status: "completed", output: "now" });
+		expect((await deep.completion).status).not.toBe("completed");
+		slowEntered = Promise.withResolvers<void>();
 		const spec = session.speculate({ tool: "read", input: { path: "slow" }, id: "guess" });
-		await slowStarted.promise;
+		await slowEntered.promise;
 		const prev = session.speculate({ tool: "write", input: { path: "w", content: "1" }, id: "preview" });
 		expect(await prev.completion).toMatchObject({ status: "completed", output: "w" });
 		expect((await spec.completion).status).not.toBe("completed");

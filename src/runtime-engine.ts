@@ -268,6 +268,7 @@ interface Entry<Output> extends CandidateStoreEntry {
 	detached?: boolean;
 	background?: boolean;
 	authoritative?: boolean;
+	depth?: number;
 	preparing?: boolean;
 	executionReadyAt?: number;
 	preparationAbort?: AbortController;
@@ -475,11 +476,20 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		}
 		return evicted;
 	}
-	private ensureCapacity(authoritative = false, background = false): boolean {
+	private ensureCapacity(authoritative = false, background = false, depth = 0): boolean {
 		while (this.atCapacity() && this.evictRunning((entry) => Boolean(entry.unadoptable) && !entry.authoritative, 1, true)) {}
 		while (this.atCapacity() && this.evictRunning((entry) => Boolean(entry.detached) && !entry.authoritative, 1)) {}
 		if (!background) {
 			while (this.atCapacity() && this.evictRunning((entry) => Boolean(entry.background), 1, true)) {}
+			while (this.atCapacity()) {
+				let deepest: Entry<Output> | undefined;
+				for (const entry of this.running) {
+					if (!entry.pins && !entry.authoritative && (entry.depth ?? 0) > depth) {
+						if (!deepest || (entry.depth ?? 0) > (deepest.depth ?? 0)) deepest = entry;
+					}
+				}
+				if (!deepest || !this.evictRunning((entry) => entry === deepest, 1, true)) break;
+			}
 		}
 		if (authoritative) {
 			while (this.atCapacity() && this.evictRunning((entry) => !entry.authoritative, 1, true)) {}
@@ -1119,10 +1129,11 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 
 	speculate(
 		call: ExecutionCall,
-		options: { after?: string; signal?: AbortSignal; admitSignal?: AbortSignal; background?: boolean } = {},
+		options: { after?: string; signal?: AbortSignal; admitSignal?: AbortSignal; background?: boolean; depth?: number } = {},
 	): SpeculativeRun<Output> {
 		const authoritative = this.hooks.authoritative?.(call) === true;
 		const background = options.background === true && !authoritative;
+		const depth = authoritative ? 0 : Math.max(0, options.depth ?? 0);
 		const id = this.nextID();
 		const controller = new AbortController();
 		const rawParent = options.after ? this.handles.get(options.after) : undefined;
@@ -1184,7 +1195,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					if (!key) return { status: "rejected", reason: "action_not_keyable" };
 					let base: Entry<Output> | undefined;
 					if (parent) {
-						if (!parent.settled && !this.ensureCapacity(authoritative, background))
+						if (!parent.settled && !this.ensureCapacity(authoritative, background, depth))
 							return { status: "rejected", reason: "concurrency_limit" };
 						const ready = await waitForCompletion(parent.completion, signal);
 						if (ready.status !== "completed" || ready.value.status !== "completed" || !parent.entry)
@@ -1254,7 +1265,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 						this.admitting.set(key.key, waiting);
 					}
 					if (
-						!this.ensureCapacity(authoritative, background) &&
+						!this.ensureCapacity(authoritative, background, depth) &&
 						!this.pool.lookup(key, false).some(({ entry }) => entry.parent === base && !seen.has(entry))
 					)
 						return { status: "rejected", reason: "concurrency_limit" };
@@ -1296,9 +1307,10 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					let entry = existing;
 					if (!entry) {
 						if (options.admitSignal?.aborted) return { status: "cancelled", reason: "released" };
-						if (!this.ensureCapacity(authoritative, background)) return { status: "rejected", reason: "concurrency_limit" };
+						if (!this.ensureCapacity(authoritative, background, depth)) return { status: "rejected", reason: "concurrency_limit" };
 						entry = this.makeEntry(call, key, route, id);
 						entry.parent = base;
+						entry.depth = depth;
 						if (authoritative) entry.authoritative = true;
 						if (background) entry.background = true;
 						this.pool.insert(entry);
@@ -1308,6 +1320,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					} else {
 						if (authoritative) entry.authoritative = true;
 						if (!background) entry.background = false;
+						entry.depth = Math.min(entry.depth ?? depth, depth);
 						this.attach(handle, entry);
 					}
 					admitted();
