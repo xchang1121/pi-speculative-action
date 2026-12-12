@@ -1839,6 +1839,7 @@ export class WorkspaceSandboxService {
 	private readonly sourceBaselines = new Map<string, SourceBaselineEntry>();
 	private readonly baselineWarmups = new Map<string, PromotableTask<void>>();
 	private readonly stagedOverlays = new Map<string, StagedLiveOverlay[]>();
+	private readonly stagedClaimGate = new Map<string, Promise<void>>();
 	private readonly stagingInFlight = new Map<string, number>();
 	private readonly activeStaging = new Map<string, Set<Promise<void>>>();
 	private readonly stagingControllers = new Map<string, AbortController>();
@@ -2912,6 +2913,7 @@ export class WorkspaceSandboxService {
 		signal?: AbortSignal,
 		cursorClean = false,
 		knownSourceStats?: ReadonlyMap<string, BigIntStats>,
+		observedAtimes?: Map<string, BigIntStats>,
 	) {
 		const preseeded = await collectPreseededOverlayStats(
 			sourceRoot,
@@ -2921,7 +2923,10 @@ export class WorkspaceSandboxService {
 			input.original,
 			signal,
 			base.atimeShield,
-			(rel, liveStat) => refreshLiveOverlayAtime(input.original, input.liveOverlayCache, rel, liveStat),
+			(rel, liveStat) => {
+				refreshLiveOverlayAtime(input.original, input.liveOverlayCache, rel, liveStat);
+				observedAtimes?.set(rel, liveStat);
+			},
 			cursorClean,
 			base.primedDirs,
 			knownSourceStats,
@@ -3063,17 +3068,8 @@ export class WorkspaceSandboxService {
 			}
 			if (patchedAtimes?.size) {
 				if (!staged.finalized!.metadata.patchSourceAtimes!(patchedAtimes)) return false;
-				const mountPolicy = parseMountAtimePolicy(readFileSync("/proc/self/mountinfo", "utf8"));
-				const srcFilePolicy = mountPolicy(sourceRoot, false);
-				const srcDirPolicy = mountPolicy(sourceRoot, true);
-				const applyArmedUpdates = (armed: Map<string, bigint>) => {
-					for (const [rel, curSrc] of armedUpdates!) {
-						const policy = curSrc.isDirectory() ? srcDirPolicy : srcFilePolicy;
-						if (isRelatimeDisarmed(curSrc, policy, nowSec)) armed.delete(rel);
-						else if (armed.has(rel)) armed.set(rel, curSrc.atimeNs);
-					}
-				};
-				applyArmedUpdates(staged.finalizedArmedSrc);
+				const policies = readOverlayAtimePolicies(sourceRoot);
+				updateArmedAtimes(staged.finalizedArmedSrc, armedUpdates!, policies, nowSec);
 				const pool = this.stagedOverlays.get(watchKey);
 				if (pool?.length) {
 					for (const peer of pool) {
@@ -3083,7 +3079,7 @@ export class WorkspaceSandboxService {
 							peer.finalizedArmedSrc &&
 							peer.finalized.metadata.patchSourceAtimes(patchedAtimes)
 						) {
-							applyArmedUpdates(peer.finalizedArmedSrc);
+							updateArmedAtimes(peer.finalizedArmedSrc, armedUpdates!, policies, nowSec);
 						}
 					}
 				}
@@ -3119,12 +3115,7 @@ export class WorkspaceSandboxService {
 		| undefined
 	> {
 		const beforeRootAtimeNs = lstatSync(sourceRoot, { bigint: true }).atimeNs;
-		const mountAtimePolicy = parseMountAtimePolicy(readFileSync("/proc/self/mountinfo", "utf8"));
-		const srcFilePolicy = mountAtimePolicy(sourceRoot, false);
-		const srcDirPolicy = mountAtimePolicy(sourceRoot, true);
-		const shieldRootSample = mounted.atimeShield?.roots[0];
-		const shieldFilePolicy = shieldRootSample ? mountAtimePolicy(shieldRootSample, false) : 0;
-		const shieldDirPolicy = shieldRootSample ? mountAtimePolicy(shieldRootSample, true) : 0;
+		const policies = readOverlayAtimePolicies(sourceRoot, mounted.atimeShield?.roots[0]);
 		const beforeSec = BigInt(Math.floor(Date.now() / 1000));
 		let beforeSrcStats: Map<string, BigIntStats> | undefined;
 		let finalizedArmedSrc: Map<string, bigint> | undefined;
@@ -3136,10 +3127,10 @@ export class WorkspaceSandboxService {
 			finalizedArmedShield = new Map();
 			const slice = createEventLoopSlice(signal);
 			for (const [rel, entry] of mounted.atimeShield.entries) {
-				const shieldPolicy = entry.isDir ? shieldDirPolicy : shieldFilePolicy;
+				const shieldPolicy = entry.isDir ? policies.shieldDir : policies.shieldFile;
 				if (entry.shieldPath && !isRelatimeDisarmed(entry.shieldStat, shieldPolicy, beforeSec))
 					finalizedArmedShield.set(rel, [entry.shieldPath, entry.shieldStat.atimeNs]);
-				const srcPolicy = entry.isDir ? srcDirPolicy : srcFilePolicy;
+				const srcPolicy = entry.isDir ? policies.srcDir : policies.srcFile;
 				const cachedSrc = cachedBaseline.original.get(rel);
 				if (cachedSrc && isRelatimeDisarmed(cachedSrc, srcPolicy, beforeSec)) continue;
 				const yieldPromise = slice();
@@ -3152,6 +3143,7 @@ export class WorkspaceSandboxService {
 					finalizedArmedSrc.set(rel, curSrc.atimeNs);
 			}
 		}
+		const observedAtimes = new Map<string, BigIntStats>();
 		const finalized = await this.finalizeLiveOverlay(
 			sourceRoot,
 			mounted,
@@ -3164,6 +3156,7 @@ export class WorkspaceSandboxService {
 			signal,
 			true,
 			beforeSrcStats,
+			observedAtimes,
 		);
 		const postDelta = versions.changesSince(cursor);
 		if (
@@ -3177,6 +3170,8 @@ export class WorkspaceSandboxService {
 			return undefined;
 		const finalizedRootAtimeNs = lstatSync(sourceRoot, { bigint: true }).atimeNs;
 		if (finalizedRootAtimeNs !== beforeRootAtimeNs) return {};
+		if (finalizedArmedSrc?.size && observedAtimes.size)
+			updateArmedAtimes(finalizedArmedSrc, observedAtimes, policies, BigInt(Math.floor(Date.now() / 1000)));
 		return {
 			finalized,
 			finalizedNative: true,
@@ -3422,48 +3417,75 @@ export class WorkspaceSandboxService {
 		  })
 		| undefined
 	> {
-		const pool = this.stagedOverlays.get(watchKey);
-		if (!pool?.length) return undefined;
+		if (!this.stagedOverlays.get(watchKey)?.length) return undefined;
 		setImmediate(() => this.scheduleStageLiveOverlay(sourceRoot, watchKey));
-		while (pool.length) {
-			const staged = pool.shift()!;
-			if (!pool.length) this.stagedOverlays.delete(watchKey);
-			let usable = false;
-			try {
-				if (staged.baseline === cachedBaseline && staged.versions === versions && staged.cursor.watching) {
-					const delta = versions.changesSince(staged.cursor);
-					if (!delta.uncertain && delta.paths.length === 0) {
-						const curOvl = await lstat(staged.overlay.root, { bigint: true });
-						usable = curOvl.dev === staged.overlayRootStat.dev && curOvl.ino === staged.overlayRootStat.ino;
+		// Serialize fast pool-claim freshness scans per watchKey so concurrent launches pipeline cleanly
+		// and propagate patched source atimes to remaining pooled mounts before the next caller pops.
+		const prevGate = this.stagedClaimGate.get(watchKey);
+		let releaseGate!: () => void;
+		const myGate = new Promise<void>((resolve) => {
+			releaseGate = resolve;
+		});
+		const tail = (prevGate ? prevGate.then(() => myGate) : myGate).finally(() => {
+			if (this.stagedClaimGate.get(watchKey) === tail) this.stagedClaimGate.delete(watchKey);
+		});
+		this.stagedClaimGate.set(watchKey, tail);
+		let needsFallback: StagedLiveOverlay | undefined;
+		try {
+			if (prevGate) await prevGate;
+			if (signal?.aborted) return undefined;
+			const pool = this.stagedOverlays.get(watchKey);
+			while (pool?.length) {
+				const staged = pool.shift()!;
+				if (!pool.length) this.stagedOverlays.delete(watchKey);
+				let usable = false;
+				try {
+					if (staged.baseline === cachedBaseline && staged.versions === versions && staged.cursor.watching) {
+						const delta = versions.changesSince(staged.cursor);
+						if (!delta.uncertain && delta.paths.length === 0) {
+							const curOvl = await lstat(staged.overlay.root, { bigint: true });
+							usable = curOvl.dev === staged.overlayRootStat.dev && curOvl.ino === staged.overlayRootStat.ino;
+						}
+					}
+				} catch {
+					usable = false;
+				}
+				if (usable) {
+					try {
+						if (await this.isStagedFinalizedFresh(sourceRoot, watchKey, staged, native, signal)) {
+							if (staged.finalized) return { ...staged.finalized, cursor: staged.cursor, leases: staged.leases };
+						} else {
+							needsFallback = staged;
+							break;
+						}
+					} catch {
+						// Fall through to release this staged mount and try the next one or mount fresh.
 					}
 				}
-			} catch {
-				usable = false;
+				this.trackBackground(staged.close());
 			}
-			if (usable) {
-				try {
-					const finalizedFresh = await this.isStagedFinalizedFresh(sourceRoot, watchKey, staged, native, signal);
-					const finalized = finalizedFresh
-						? staged.finalized
-						: await this.finalizeLiveOverlay(
-								sourceRoot,
-								staged,
-								{
-									captured: cachedBaseline.captured,
-									original: cachedBaseline.original,
-									liveOverlayCache: cachedBaseline.liveOverlayCache!,
-								},
-								native,
-								signal,
-								true,
-							);
-					if (finalized) return { ...finalized, cursor: staged.cursor, leases: staged.leases };
-				} catch {
-					// Fall through to release this staged mount and try the next one or mount fresh.
-				}
-			}
-			this.trackBackground(staged.close());
+		} finally {
+			releaseGate();
 		}
+		if (!needsFallback) return undefined;
+		try {
+			const finalized = await this.finalizeLiveOverlay(
+				sourceRoot,
+				needsFallback,
+				{
+					captured: cachedBaseline.captured,
+					original: cachedBaseline.original,
+					liveOverlayCache: cachedBaseline.liveOverlayCache!,
+				},
+				native,
+				signal,
+				true,
+			);
+			if (finalized) return { ...finalized, cursor: needsFallback.cursor, leases: needsFallback.leases };
+		} catch {
+			// Fall through to release and let caller mount fresh.
+		}
+		this.trackBackground(needsFallback.close());
 		return undefined;
 	}
 	private storeSourceBaseline(
@@ -5236,12 +5258,14 @@ async function prepareLiveOverlayAtimeShield(
 	const createdDirs = new Set<string>(), shieldedPaths = new Set<string>();
 	const shieldedEntries = new Map<string, ShieldedOverlayEntry>();
 	const bySourceIno = new Map<bigint, ShieldedOverlayEntry>(), byShieldIno = new Map<bigint, ShieldedOverlayEntry>();
+	const srcPrefix = sourceRoot.endsWith(path.sep) ? sourceRoot : `${sourceRoot}${path.sep}`;
+	const shieldPrefix = shieldRoot.endsWith(path.sep) ? shieldRoot : `${shieldRoot}${path.sep}`;
 	let rootCreated = false;
 	const ensureDirSync = (relDir: string) => {
 		if (!rootCreated) { mkdirSync(shieldRoot, { recursive: true }); rootCreated = true; }
 		if (!relDir || createdDirs.has(relDir)) return;
 		for (const ancestor of workspaceAncestors(relDir))
-			if (ancestor && !createdDirs.has(ancestor)) { mkdirSync(path.join(shieldRoot, ancestor), { recursive: true }); createdDirs.add(ancestor); }
+			if (ancestor && !createdDirs.has(ancestor)) { mkdirSync(shieldPrefix + ancestor, { recursive: true }); createdDirs.add(ancestor); }
 	};
 	const shieldSlice = createEventLoopSlice(signal);
 	for (const [resource, stat] of selected) {
@@ -5252,7 +5276,7 @@ async function prepareLiveOverlayAtimeShield(
 		const cached = capturedFiles.get(resource);
 		if (cached) {
 			try {
-				const liveStat = lstatSync(path.join(sourceRoot, resource), { bigint: true });
+				const liveStat = lstatSync(srcPrefix + resource, { bigint: true });
 				if (sameFilesystemIdentity(stat, liveStat)) {
 					if (liveStat.atimeNs !== stat.atimeNs) onLiveAtime?.(resource, liveStat);
 					if (!forced && liveStat.atimeNs > liveStat.mtimeNs && liveStat.atimeNs > liveStat.ctimeNs) continue;
@@ -5263,7 +5287,7 @@ async function prepareLiveOverlayAtimeShield(
 		} else {
 			let inFd = -1;
 			try {
-				inFd = openSync(path.join(sourceRoot, resource), fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | LINUX_O_NOATIME);
+				inFd = openSync(srcPrefix + resource, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | LINUX_O_NOATIME);
 				const openedStat = fstatSync(inFd, { bigint: true });
 				if (sameFilesystemIdentity(stat, openedStat)) {
 					if (openedStat.atimeNs !== stat.atimeNs) onLiveAtime?.(resource, openedStat);
@@ -5279,7 +5303,7 @@ async function prepareLiveOverlayAtimeShield(
 		const mode = Number(effectiveStat.mode & POSIX_MODE_MASK);
 		let outFd = -1;
 		try {
-			const shieldFile = path.join(shieldRoot, resource);
+			const shieldFile = shieldPrefix + resource;
 			outFd = openSync(shieldFile, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL, mode);
 			if (bytes.byteLength > 0) writeSync(outFd, bytes);
 			fchmodSync(outFd, mode);
@@ -5308,10 +5332,10 @@ async function prepareLiveOverlayAtimeShield(
 		if (!dirStat) continue;
 		let effectiveDir = dirStat;
 		try {
-			const liveDirStat = lstatSync(path.join(sourceRoot, relDir), { bigint: true });
+			const liveDirStat = lstatSync(srcPrefix + relDir, { bigint: true });
 			if (sameFilesystemIdentity(dirStat, liveDirStat)) effectiveDir = liveDirStat;
 		} catch {}
-		const target = path.join(shieldRoot, relDir);
+		const target = shieldPrefix + relDir;
 		chmodSync(target, Number(effectiveDir.mode & POSIX_MODE_MASK));
 		const disarmedDirAtimeSec =
 			Math.max(Date.now() / 1000, Number(effectiveDir.mtimeNs) / NS_PER_SECOND) + SHIELD_ATIME_DISARM_LEAD_SECONDS;
@@ -5347,6 +5371,28 @@ async function canSynthesizeLiveOverlay(
 		probed.ctimeNs === sample[1].ctimeNs &&
 		probed.mtimeNs === sample[1].mtimeNs
 	);
+}
+function readOverlayAtimePolicies(sourceRoot: string, shieldRoot?: string) {
+	const mountPolicy = parseMountAtimePolicy(readFileSync("/proc/self/mountinfo", "utf8"));
+	return {
+		srcFile: mountPolicy(sourceRoot, false),
+		srcDir: mountPolicy(sourceRoot, true),
+		shieldFile: shieldRoot ? mountPolicy(shieldRoot, false) : 0,
+		shieldDir: shieldRoot ? mountPolicy(shieldRoot, true) : 0,
+	};
+}
+function updateArmedAtimes(
+	armed: Map<string, bigint>,
+	updates: Iterable<readonly [string, BigIntStats]>,
+	policies: { readonly srcFile: number; readonly srcDir: number },
+	nowSec: bigint,
+): void {
+	for (const [rel, curSrc] of updates) {
+		if (!armed.has(rel)) continue;
+		const policy = curSrc.isDirectory() ? policies.srcDir : policies.srcFile;
+		if (isRelatimeDisarmed(curSrc, policy, nowSec)) armed.delete(rel);
+		else armed.set(rel, curSrc.atimeNs);
+	}
 }
 export function parseMountAtimePolicy(mounts: string | undefined) {
 	const policies = mounts
@@ -5626,6 +5672,8 @@ async function collectPreseededOverlayStats(
 			(await canSynthesizeShieldOverlay(sourceRoot, sandboxRoot, overlayRootStat, original, shield.entries));
 		if (canSynth) {
 			synthesizedShield = shield;
+			const srcPrefix = sourceRoot.endsWith(path.sep) ? sourceRoot : `${sourceRoot}${path.sep}`;
+			const ovlPrefix = sandboxRoot.endsWith(path.sep) ? sandboxRoot : `${sandboxRoot}${path.sep}`;
 			const dirsToPrime: string[] = [];
 			const localLstat = (target: string): BigIntStats | undefined => {
 				try {
@@ -5634,31 +5682,35 @@ async function collectPreseededOverlayStats(
 					return undefined;
 				}
 			};
-			const mountPolicy = parseMountAtimePolicy(readFileSync("/proc/self/mountinfo", "utf8"));
-			const srcFilePolicy = mountPolicy(sourceRoot, false);
-			const srcDirPolicy = mountPolicy(sourceRoot, true);
-			const shieldRootSample = shield.roots[0];
-			const shieldFilePolicy = shieldRootSample ? mountPolicy(shieldRootSample, false) : 0;
-			const shieldDirPolicy = shieldRootSample ? mountPolicy(shieldRootSample, true) : 0;
+			const policies = readOverlayAtimePolicies(sourceRoot, shield.roots[0]);
 			const nowSec = BigInt(Math.floor(Date.now() / 1000));
 			const synthSlice = createEventLoopSlice(signal);
 			for (const rel of shield.dirPaths) {
 				if (primedDirs?.has(rel)) continue;
 				const src = original.get(rel);
 				if (!src || bySourceIno.has(src.ino)) continue;
-				if (cursorClean && isRelatimeDisarmed(src, srcDirPolicy, nowSec)) continue;
+				if (cursorClean && isRelatimeDisarmed(src, policies.srcDir, nowSec)) continue;
+				const known = knownSourceStats?.get(rel);
+				if (known) {
+					if (!(known.atimeNs > known.mtimeNs && known.atimeNs > known.ctimeNs)) dirsToPrime.push(rel);
+					continue;
+				}
 				const yieldPromise = synthSlice();
 				if (yieldPromise) await yieldPromise;
-				const curSrc = localLstat(path.join(sourceRoot, rel));
+				const curSrc = localLstat(srcPrefix + rel);
 				if (curSrc && !(curSrc.atimeNs > curSrc.mtimeNs && curSrc.atimeNs > curSrc.ctimeNs))
 					dirsToPrime.push(rel);
 			}
+			let primedStats: Map<string, BigIntStats> | undefined;
 			if (dirsToPrime.length) {
+				primedStats = new Map();
 				await mapFilesystem(
 					dirsToPrime,
 					async (rel) => {
-						await readdir(path.join(sandboxRoot, rel)).catch(() => undefined);
+						await readdir(ovlPrefix + rel).catch(() => undefined);
 						primedDirs?.add(rel);
+						const fresh = localLstat(srcPrefix + rel);
+						if (fresh) primedStats!.set(rel, fresh);
 					},
 					signal,
 				);
@@ -5667,16 +5719,16 @@ async function collectPreseededOverlayStats(
 			for (const [rel, entry] of shield.entries) {
 				const src = original.get(rel);
 				if (!src || bySourceIno.has(src.ino)) continue;
-				const srcDisarmed = cursorClean && isRelatimeDisarmed(src, entry.isDir ? srcDirPolicy : srcFilePolicy, nowSec);
+				const srcDisarmed = cursorClean && isRelatimeDisarmed(src, entry.isDir ? policies.srcDir : policies.srcFile, nowSec);
 				const shieldDisarmed =
 					!entry.shieldPath ||
-					isRelatimeDisarmed(entry.shieldStat, entry.isDir ? shieldDirPolicy : shieldFilePolicy, nowSec);
+					isRelatimeDisarmed(entry.shieldStat, entry.isDir ? policies.shieldDir : policies.shieldFile, nowSec);
 				if (srcDisarmed && shieldDisarmed) continue;
 				const yieldPromise = entrySlice();
 				if (yieldPromise) await yieldPromise;
 				let curSrc: BigIntStats | undefined = src;
 				if (!srcDisarmed) {
-					curSrc = knownSourceStats?.get(rel) ?? localLstat(path.join(sourceRoot, rel));
+					curSrc = primedStats?.get(rel) ?? knownSourceStats?.get(rel) ?? localLstat(srcPrefix + rel);
 					if (!curSrc || !sameFilesystemIdentity(src, curSrc)) continue;
 					if (curSrc.atimeNs !== src.atimeNs) {
 						liveSourcesByIno.set(src.ino, curSrc);
