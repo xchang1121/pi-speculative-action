@@ -1178,6 +1178,7 @@ export function rememberCapture(
 export async function hashExecutableFile(target: string, signal?: AbortSignal): Promise<`sha256:${string}`> {
 	return `sha256:${(await captureFileDigest(target, Infinity, signal, false)).hash}`;
 }
+const inFlightDigests = new Map<string, Promise<StableFilesystemCapture>>();
 /** A dependency's content digest: an unchanged file validates by its identity (a runtime's image and libraries on every reuse). */
 export async function captureFileDigest(
 	target: string,
@@ -1201,7 +1202,38 @@ export async function captureFileDigest(
 	signal?.throwIfAborted();
 	if (cached) return cached.stat === stat ? cached : { ...cached, stat, realPath: target };
 	const takenAtMs = Date.now();
-	const captured = await captureStableFile(target, maxBytes, false, { stat, verifyPath, view }, signal);
+	let captured: StableFilesystemCapture;
+	if (stat.isFile() && stat.nlink > 0n && Number(stat.size) <= maxBytes && settledFilesystemStat(stat, takenAtMs, target)) {
+		const coalesceKey = `${verifyPath ? `${path.resolve(target)}\0` : ""}${fileIdentity(stat)}`;
+		let shared = inFlightDigests.get(coalesceKey);
+		if (!shared) {
+			shared = captureStableFile(target, maxBytes, false, { stat, verifyPath, view }).finally(() => {
+				if (inFlightDigests.get(coalesceKey) === shared) inFlightDigests.delete(coalesceKey);
+			});
+			inFlightDigests.set(coalesceKey, shared);
+		}
+		if (signal) {
+			shared.catch(() => undefined);
+			let onAbort: (() => void) | undefined;
+			try {
+				captured = await Promise.race([
+					shared,
+					new Promise<never>((_resolve, reject) => {
+						onAbort = () => reject(signal.reason ?? new Error("aborted"));
+						if (signal.aborted) onAbort();
+						else signal.addEventListener("abort", onAbort, { once: true });
+					}),
+				]);
+			} finally {
+				if (onAbort) signal.removeEventListener("abort", onAbort);
+			}
+		} else {
+			captured = await shared;
+		}
+		if (captured.stat !== stat) captured = { ...captured, stat, realPath: target };
+	} else {
+		captured = await captureStableFile(target, maxBytes, false, { stat, verifyPath, view }, signal);
+	}
 	if (
 		identityStat &&
 		identityStat.stat.isFile() &&
