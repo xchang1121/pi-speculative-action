@@ -3195,7 +3195,7 @@ export class LinuxProcessReuseBackend {
 										try {
 											const hostStat = lstatSync(target, { bigint: true });
 											if (
-												(since > 0 && Number(hostStat.ctimeMs) > since) ||
+												(!hostStat.isDirectory() && since > 0 && Number(hostStat.ctimeMs) > since) ||
 												(!hostStat.isFile() && !hostStat.isDirectory())
 											)
 												return `external_write:${target}`;
@@ -4838,6 +4838,7 @@ function markSessionUnadoptable(session: ActiveSession, reason: string): void {
 				reason.startsWith("external_write:") ||
 				reason.startsWith("top_evidence:") ||
 				reason === "taint:trace_incomplete(exec_projection_unproven)" ||
+				reason === "nested_trace:exec_projection_unproven" ||
 				(reason.startsWith("taint:") && !reason.includes("trace_incomplete")),
 		});
 	}
@@ -5448,7 +5449,11 @@ async function captureDependencies(
 				: undefined;
 			if (contentAddressed) return { ...entry, status: "content_addressed" as const, contentAddressed };
 			// What it wrote outside the workspace, and the directories holding those names, rest on its effects' baselines.
-			if (own.has(physical) && (item.role !== "metadata" || !external.before.has(physical)))
+			if (
+				own.has(physical) &&
+				(!("listed" in item && item.listed) || external.before.has(physical)) &&
+				(item.role !== "metadata" || !external.before.has(physical))
+			)
 				return { ...entry, status: "skip" as const };
 			const special = classifyObservedSpecialPath(observedPath, processReuseCfg, item.role !== "metadata");
 			if (special) return { ...entry, status: "special" as const, special };
@@ -5913,6 +5918,15 @@ async function privateCommits(
 			(prestate?.deleted(target)
 				? undefined
 				: await captureFilesystemEntry(target, "directory").catch(ignoreMissing));
+		if (
+			!prior &&
+			own?.entry.kind === "directory" &&
+			initial?.info.isDirectory() &&
+			own.captured.info.mode === initial.info.mode &&
+			own.captured.info.uid === initial.info.uid &&
+			own.captured.info.gid === initial.info.gid
+		)
+			continue;
 		before.set(target, undefined);
 		if (
 			(!prior && initial && Number(initial.info.ctimeMs) > since) ||
