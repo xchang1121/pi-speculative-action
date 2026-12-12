@@ -81,6 +81,7 @@ import {
 	executionDomainProof,
 	inheritedTracer,
 	inspectHeldExecProcess,
+	inspectHeldExecProcessSync,
 	LinuxHeldExecBoundary,
 	readHeldExecArgv,
 	resolveLinuxExecHelper,
@@ -651,6 +652,7 @@ export class LinuxProcessReuseBackend {
 	private readonly options: LinuxProcessBackendOptions;
 	private ready?: Promise<ReadyBackend>;
 	private platformFingerprint?: Promise<Sha256Digest>;
+	private resolvedPlatformFingerprint?: Sha256Digest;
 	private heldExec?: {
 		readonly controller: AbortController;
 		readonly ready: Promise<LinuxHeldExecBoundary>;
@@ -2509,7 +2511,7 @@ export class LinuxProcessReuseBackend {
 				nativeFilesystem ?? nativeProcessLibrary(await resolveLinuxExecHelper(this.options.heldExecBinary));
 			const uts = Buffer.alloc(UTSNAME_BYTES);
 			if (native(-16, uts) !== 0) throw new Error("cannot read the kernel UTS identity");
-			return sha256Digest(uts);
+			return (this.resolvedPlatformFingerprint = sha256Digest(uts));
 		})().catch((error) => {
 			this.platformFingerprint = undefined;
 			throw error;
@@ -3610,8 +3612,22 @@ export class LinuxProcessReuseBackend {
 										reason.startsWith("external_write:")
 									) {
 										if (outlet) markSessionUnadoptable(session, `top_evidence:${reason}`);
-										else if (reason.startsWith("denied:") || reason.startsWith("external_write:")) {
+										else if (reason.startsWith("denied:")) {
 											recordHostUnadoptable(`top_evidence:${reason}`);
+										} else if (reason.startsWith("external_write:")) {
+											const hostTarget = reason.slice("external_write:".length);
+											const since = session.sealing.privateSince ?? 0;
+											try {
+												const hostStat = lstatSync(hostTarget, { bigint: true });
+												if (
+													(since > 0 && Number(hostStat.ctimeMs) > since) ||
+													(!hostStat.isFile() && !hostStat.isDirectory())
+												) {
+													recordHostUnadoptable(`top_evidence:${reason}`);
+												}
+											} catch {
+												/* Private-only overlay path absent on host; enclosing outlet verifies surviving external writes. */
+											}
 										} else if (reason.startsWith("mutable:")) {
 											const hostTarget = reason.slice("mutable:".length);
 											if (!containsAnyFilesystemPath(speculativeConfig().processReuse.volatilePaths, hostTarget)) {
@@ -4037,14 +4053,15 @@ export class LinuxProcessReuseBackend {
 	private inspectHeldExecTarget(process: HeldExecProcess, reuseEnabled: boolean, awaitStore: false):
 		| { readonly kind: "bypass" }
 		| { readonly kind: "async" }
-		| { readonly kind: "resolved"; readonly sourceRoot: string; readonly installed: string; readonly executable: string; readonly installedStat?: BigIntStats; readonly projection: ExecutionPathProjection; readonly executablePath: string; readonly available: boolean };
+		| { readonly kind: "resolved"; readonly sourceRoot: string; readonly cwd: string; readonly argv?: readonly string[]; readonly installed: string; readonly executable: string; readonly installedStat?: BigIntStats; readonly projection: ExecutionPathProjection; readonly executablePath: string; readonly available: boolean };
 	private inspectHeldExecTarget(process: HeldExecProcess, reuseEnabled: boolean, awaitStore: true): Promise<
 		| { readonly kind: "bypass" }
-		| { readonly kind: "resolved"; readonly sourceRoot: string; readonly installed: string; readonly executable: string; readonly installedStat?: BigIntStats; readonly projection: ExecutionPathProjection; readonly executablePath: string; readonly available: boolean }
+		| { readonly kind: "resolved"; readonly sourceRoot: string; readonly cwd: string; readonly argv?: readonly string[]; readonly installed: string; readonly executable: string; readonly installedStat?: BigIntStats; readonly projection: ExecutionPathProjection; readonly executablePath: string; readonly available: boolean }
 	>;
 	private inspectHeldExecTarget(process: HeldExecProcess, reuseEnabled: boolean, awaitStore: boolean): unknown {
 		const sourceRoot = path.resolve(process.sourceRoot);
-		if (!pathContains(sourceRoot, readlinkSync(`/proc/${process.pid}/cwd`)))
+		const cwd = readlinkSync(`/proc/${process.pid}/cwd`);
+		if (!pathContains(sourceRoot, cwd))
 			return awaitStore ? Promise.resolve({ kind: "bypass" as const }) : { kind: "bypass" as const };
 		const installed = `/proc/${process.pid}/exe`;
 		const name = readlinkSync(installed);
@@ -4055,18 +4072,21 @@ export class LinuxProcessReuseBackend {
 		const projection = new ExecutionPathProjection({ sourceRoot, workspaceRoot: sourceRoot });
 		const executablePath = projection.toLogical(executable);
 		let commandKeyLoaded = false;
+		let cachedArgv: string[] | undefined;
 		let cachedCommandKey: string | undefined;
 		const getCommandKey = (): string | undefined => {
 			if (!commandKeyLoaded) {
 				commandKeyLoaded = true;
-				const argv = readHeldExecArgv(process.pid);
-				cachedCommandKey = argv ? processCommandKey(executablePath, argv) : undefined;
+				cachedArgv = readHeldExecArgv(process.pid);
+				cachedCommandKey = cachedArgv ? processCommandKey(executablePath, cachedArgv) : undefined;
 			}
 			return cachedCommandKey;
 		};
 		const resolved = (available: boolean) => ({
 			kind: "resolved" as const,
 			sourceRoot,
+			cwd,
+			...(cachedArgv ? { argv: cachedArgv } : {}),
 			installed,
 			executable,
 			installedStat,
@@ -4180,7 +4200,7 @@ export class LinuxProcessReuseBackend {
 				this.setError(undefined, "actor_bypass:cwd_outside_workspace", "bypasses");
 				return measured({ kind: "continue" });
 			}
-			const { sourceRoot, installed, executable, projection, executablePath, available } = target;
+			const { sourceRoot, cwd, argv: prefetchedArgv, installed, executable, projection, executablePath, available } = target;
 			let { installedStat } = target;
 			if (!learning && !available && !record) {
 				this.add(undefined, "misses");
@@ -4201,13 +4221,16 @@ export class LinuxProcessReuseBackend {
 						observation!.syncIntercept?.();
 				});
 			}
-			const snapshot = await inspectHeldExecProcess(process.pid, executable, true, descriptorNames);
+			const prefetched = { cwd, argv: prefetchedArgv, statusText: process.statusText };
+			const snapshot =
+				inspectHeldExecProcessSync(process.pid, executable, true, descriptorNames, prefetched) ??
+				(await inspectHeldExecProcess(process.pid, executable, true, descriptorNames, prefetched));
 			if (!validProcessContext(snapshot.context)) throw new Error("held process descriptors are not replayable");
 			if (!pathContains(sourceRoot, snapshot.cwd)) {
 				this.setError(undefined, "actor_bypass:cwd_outside_workspace", "bypasses");
 				return measured({ kind: "continue" });
 			}
-			const platformFingerprint = await this.resolvePlatformFingerprint();
+			const platformFingerprint = this.resolvedPlatformFingerprint ?? (await this.resolvePlatformFingerprint());
 			const stepContext = controlledSubcomputeChannel(snapshot.environment)?.identity ?? parentSteps;
 			const lineage: Omit<ObservedProcessLineage, "exitOrder"> | undefined =
 				learning && observation && !observation.closed

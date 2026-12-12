@@ -76,15 +76,21 @@ export function checkReplayableDescriptors(pid, inheritedDescriptors = fs.readdi
 	return Object.assign([...inheritedDescriptors], { _checked: checked });
 }
 /**
- * Read the kernel context while the Actor image is stopped or its dispatcher waits for the owner.
- * The caller owns the inherited table: ptrace observes it after exec. Endpoint aliases below describe
- * buffered stdio routing, not general open-file-description identity.
+ * Synchronous implementation of {@link captureProcessContext} once native scheduling probing is initialized.
  * @param {number} pid
  * @param {CheckedDescriptors} inheritedDescriptors
  * @param {boolean} [requireReplayable]
- * @returns {Promise<ProcessExecutionContext>}
+ * @param {typeof nativeFilesystem} [native]
+ * @param {string} [statusText]
+ * @returns {ProcessExecutionContext}
  */
-export async function captureProcessContext(pid, inheritedDescriptors, requireReplayable = false) {
+export function captureProcessContextSync(
+	pid,
+	inheritedDescriptors,
+	requireReplayable = false,
+	native = nativeFilesystem,
+	statusText,
+) {
 	if (requireReplayable) inheritedDescriptors = checkReplayableDescriptors(pid, inheritedDescriptors);
 	else if (
 		inheritedDescriptors.some((name) => !/^\d+$/.test(name) || Number(name) > 2) ||
@@ -126,8 +132,7 @@ export async function captureProcessContext(pid, inheritedDescriptors, requireRe
 				]),
 			)
 		);
-	const native = nativeFilesystem ?? (await ensureNativeFilesystem().catch(() => undefined));
-	const status = fs.readFileSync(`${root}/status`, "utf8");
+	const status = statusText ?? fs.readFileSync(`${root}/status`, "utf8");
 	const limits = fs.readFileSync(`${root}/limits`, "utf8");
 	const processStat = fs.readFileSync(`${root}/stat`, "utf8");
 	const shell = fs.statSync("/bin/sh", { bigint: true });
@@ -169,6 +174,20 @@ export async function captureProcessContext(pid, inheritedDescriptors, requireRe
 		umask: Number.parseInt(statusField(status, "Umask"), 8),
 		outputEndpoints,
 	};
+}
+/**
+ * Read the kernel context while the Actor image is stopped or its dispatcher waits for the owner.
+ * The caller owns the inherited table: ptrace observes it after exec. Endpoint aliases below describe
+ * buffered stdio routing, not general open-file-description identity.
+ * @param {number} pid
+ * @param {CheckedDescriptors} inheritedDescriptors
+ * @param {boolean} [requireReplayable]
+ * @param {string} [statusText]
+ * @returns {Promise<ProcessExecutionContext>}
+ */
+export async function captureProcessContext(pid, inheritedDescriptors, requireReplayable = false, statusText) {
+	const native = nativeFilesystem ?? (await ensureNativeFilesystem().catch(() => undefined));
+	return captureProcessContextSync(pid, inheritedDescriptors, requireReplayable, native, statusText);
 }
 /**
  * @param {number} pid

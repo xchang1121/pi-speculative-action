@@ -1926,6 +1926,9 @@ function assembleAgentExecutionHost(
 					}
 				}
 			}
+			const hasWorkspaceMutation = finalizedActions.some(
+				(target) => actionSemantics.effect(target) === "workspace_mutation",
+			);
 			for (const [id, p] of [...predictions]) {
 				if (
 					turnSeq !== undefined &&
@@ -1933,7 +1936,14 @@ function assembleAgentExecutionHost(
 					!finalizedActions.some((target) => actionKeyMatch(p.key, target))
 				) {
 					p.refuted?.abort();
-					if (p.state.kind === "running") void releaseRun(id);
+					if (p.state.kind === "running") {
+						if (!hasWorkspaceMutation && local && (!p.after || local.isAdopted(p.after))) {
+							unreleased.delete(id);
+							local.detach(id);
+						} else {
+							void releaseRun(id);
+						}
+					}
 				}
 			}
 		},

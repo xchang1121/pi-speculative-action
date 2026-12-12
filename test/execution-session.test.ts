@@ -937,19 +937,22 @@ test("finishTurn aborts refuted partial continuations while keeping exact-matchi
 		await host.finish();
 		// Exact-matching [a.txt] continuation survives finishTurn into t3.
 		expect(signals[1]!.signal.aborted).toBe(false);
-		// reconcileActorOutput must abort unmatched running current-turn predictions rather than detaching them.
-		let reconciledRunningAborted = false;
-		const slow = gated();
+		// reconcileActorOutput detaches unmatched running root predictions on non-mutating turns and aborts them on workspace mutations.
+		const abortedTurns: string[] = [];
+		let activeGate = gated();
+		const writer = createWriteTool(dir);
 		const baseWorld = resourceWorld();
-		const slowHost = systemHost(dir, [reader], {
+		const slowHost = systemHost(dir, [reader, writer], {
 			executionWorlds: [
 				registerExecutionWorld({
 					...baseWorld,
 					speculation: {
 						...baseWorld.speculation!,
-						execute: async ({ signal }) => {
-							signal.addEventListener("abort", () => { reconciledRunningAborted = true; slow.release(); }, { once: true });
-							await slow.wait();
+						execute: async ({ args, signal }) => {
+							const targetPath = String((args as { path?: string }).path ?? "");
+							const gate = activeGate;
+							signal.addEventListener("abort", () => { abortedTurns.push(targetPath); gate.release(); }, { once: true });
+							await gate.wait();
 							throw new Error("aborted");
 						},
 					},
@@ -960,9 +963,20 @@ test("finishTurn aborts refuted partial continuations while keeping exact-matchi
 		});
 		try {
 			await slowHost.start("t3");
-			await slow.entered;
-			await slowHost.host.reconcileActorOutput?.("t3", [{ tool: "read", args: { path: "b.txt" } }], [reader]);
-			await expect.poll(() => reconciledRunningAborted, { timeout: 5_000 }).toBe(true);
-		} finally { await slowHost.dispose(); }
+			await activeGate.entered;
+			await slowHost.host.reconcileActorOutput?.("t3", [{ tool: "read", args: { path: "b.txt" } }], [reader, writer]);
+			await new Promise((resolve) => setImmediate(resolve));
+			expect(abortedTurns).toEqual([]);
+			activeGate.release();
+			await slowHost.finish();
+			activeGate = gated();
+			await slowHost.start("t4");
+			await activeGate.entered;
+			await slowHost.host.reconcileActorOutput?.("t4", [{ tool: "write", args: { path: "b.txt", content: "next" } }], [reader, writer]);
+			await expect.poll(() => abortedTurns.length, { timeout: 5_000 }).toBe(1);
+		} finally {
+			activeGate.release();
+			await slowHost.dispose();
+		}
 	} finally { await host.dispose(); }
 });

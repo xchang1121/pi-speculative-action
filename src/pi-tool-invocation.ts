@@ -821,6 +821,7 @@ async function prepareGrepEngine() {
 	const root = await fs.mkdtemp(path.join(speculativeTempDir(), "pi-captured-search-"));
 	const executable = path.join(root, name);
 	const probeRoot = path.join(root, "qualification");
+	const emptyFile = path.join(root, "empty");
 	const pendingCleanup = new PendingTasks();
 	const cleanup = (dir: string) => void pendingCleanup.track(fs.rm(dir, { recursive: true, force: true }).catch(() => {}));
 	const release = async () => {
@@ -878,6 +879,7 @@ async function prepareGrepEngine() {
 	};
 	try {
 		await fs.writeFile(executable, binary.content!, { flag: "wx", mode: 0o500 });
+		await fs.writeFile(emptyFile, "");
 		await fs.mkdir(path.join(probeRoot, ".jj"), { recursive: true });
 		for (const file of ["probe", "ignored"])
 			await fs.writeFile(path.join(probeRoot, file), "capability-probe\n");
@@ -1035,7 +1037,7 @@ async function prepareGrepEngine() {
 				await closed.catch(() => {});
 			}
 		};
-		return { root, identity, matchesBinding, selectionBinding, execute, search, checkCaptureBudget, cleanup, release, jj };
+		return { root, emptyFile, identity, matchesBinding, selectionBinding, execute, search, checkCaptureBudget, cleanup, release, jj };
 	} catch (error) {
 		await release();
 		throw error;
@@ -1091,6 +1093,15 @@ async function runCapturedGrep(
 		(stat) => stat.isDirectory(),
 		() => { throw new Error(`Path not found: ${target}`); },
 	);
+	const prefilter = compileGrepPrefilter(query.pattern, Boolean(query.literal), Boolean(query.ignoreCase));
+	let regexValidated = prefilter?.guaranteedValidRegex === true;
+	if (!regexValidated) {
+		const validateArgs = ["--", query.pattern, engine.emptyFile];
+		if (query.ignoreCase) validateArgs.unshift("--ignore-case");
+		if (query.literal) validateArgs.unshift("--fixed-strings");
+		await engine.execute(engine.root, validateArgs, signal);
+		regexValidated = true;
+	}
 	const selection = view.prepare && directory
 		? await view.prepare(
 			engine.selectionBinding,
@@ -1106,8 +1117,6 @@ async function runCapturedGrep(
 	if (selection.kind === "entry_limit") throw resourceBudgetError("search entry budget");
 	const { files } = selection;
 	for (const [name, size] of selection.ruleInputs) charge(name, size);
-	const prefilter = compileGrepPrefilter(query.pattern, Boolean(query.literal), Boolean(query.ignoreCase));
-	let regexValidated = prefilter?.guaranteedValidRegex === true;
 	type RgSubmission = {
 		readonly candidates: readonly { readonly index: number; readonly content: Buffer }[];
 		readonly signal: AbortSignal;

@@ -31,6 +31,7 @@ import {
 import { immutableSnapshot, isSafeCount, sha256Digest } from "./primitives.ts";
 import {
 	captureProcessContext,
+	captureProcessContextSync,
 	processLaunchOptions,
 	type ProcessExecutionContext,
 	type ProcessLaunchOptions,
@@ -467,6 +468,7 @@ export interface HeldExecProcess {
 	readonly sourceRoot: string;
 	readonly scope?: ExecutionScope;
 	readonly signal?: AbortSignal;
+	readonly statusText?: string;
 }
 export interface HeldExecSnapshot extends Partial<ProcessLaunchOptions> {
 	readonly executable: string;
@@ -913,7 +915,8 @@ export class LinuxHeldExecBoundary {
 			active = request?.token === this.token ? this.active.get(request.execution) : undefined;
 			active?.pending.track(pending);
 			active?.sockets.add(socket);
-			if (!request || !active || !heldBy(request, active.observer)) {
+			const statusText = request && active ? heldBy(request, active.observer) : undefined;
+			if (!request || !active || !statusText) {
 				return void socket.end("C\n");
 			}
 			active.signal.throwIfAborted();
@@ -925,6 +928,7 @@ export class LinuxHeldExecBoundary {
 				sourceRoot: active.sourceRoot,
 				scope: active.scope,
 				signal: active.signal,
+				statusText,
 			};
 			barrierUsed = request.probe ? "none" : active.barrier;
 			if (request.probe) {
@@ -1073,20 +1077,16 @@ async function observeCompletion(
 	}
 	return clock;
 }
-/** Inspect the installed, stopped image and its complete inherited descriptor table. */
-export async function inspectHeldExecProcess(
+function finishInspectHeldExec(
 	pid: number,
 	executable: string,
-	requireReplayable = false,
-	descriptorNames?: readonly string[],
+	context: ProcessExecutionContext,
+	prefetched?: { readonly cwd?: string; readonly argv?: readonly string[] },
 ) {
 	const root = `/proc/${pid}`;
-	const descriptors = descriptorNames ?? readdirSync(`${root}/fd`);
-	const context = await captureProcessContext(pid, descriptors, requireReplayable && !descriptorNames);
-	const cwd = readlinkSync(`${root}/cwd`);
-	const command = readFileSync(`${root}/cmdline`);
+	const cwd = prefetched?.cwd ?? readlinkSync(`${root}/cwd`);
+	const argv = prefetched?.argv ? [...prefetched.argv] : decodeNullFields(readFileSync(`${root}/cmdline`));
 	const environmentBytes = readFileSync(`${root}/environ`);
-	const argv = decodeNullFields(command);
 	if (!argv.length) throw new Error("held process argv is empty");
 	const environment: Record<string, string> = Object.create(null);
 	for (const entry of decodeNullFields(environmentBytes)) {
@@ -1127,6 +1127,33 @@ export async function inspectHeldExecProcess(
 		invocation: [invokedPath, readFileSync(`${root}/comm`, "utf8").replace(/\n$/, "")] as const,
 	};
 }
+/** Inspect the installed, stopped image synchronously once native scheduling probing is initialized. */
+export function inspectHeldExecProcessSync(
+	pid: number,
+	executable: string,
+	requireReplayable = false,
+	descriptorNames?: readonly string[],
+	prefetched?: { readonly cwd?: string; readonly argv?: readonly string[]; readonly statusText?: string },
+) {
+	if (!nativeFilesystem) return undefined;
+	const descriptors = descriptorNames ?? readdirSync(`/proc/${pid}/fd`);
+	const context = captureProcessContextSync(pid, descriptors, requireReplayable && !descriptorNames, nativeFilesystem, prefetched?.statusText);
+	return finishInspectHeldExec(pid, executable, context, prefetched);
+}
+/** Inspect the installed, stopped image and its complete inherited descriptor table. */
+export async function inspectHeldExecProcess(
+	pid: number,
+	executable: string,
+	requireReplayable = false,
+	descriptorNames?: readonly string[],
+	prefetched?: { readonly cwd?: string; readonly argv?: readonly string[]; readonly statusText?: string },
+) {
+	const sync = inspectHeldExecProcessSync(pid, executable, requireReplayable, descriptorNames, prefetched);
+	if (sync) return sync;
+	const descriptors = descriptorNames ?? readdirSync(`/proc/${pid}/fd`);
+	const context = await captureProcessContext(pid, descriptors, requireReplayable && !descriptorNames, prefetched?.statusText);
+	return finishInspectHeldExec(pid, executable, context, prefetched);
+}
 export function readHeldExecArgv(pid: number): string[] | undefined {
 	try {
 		const argv = decodeNullFields(readFileSync(`/proc/${pid}/cmdline`));
@@ -1162,16 +1189,16 @@ export async function inheritedTracer(): Promise<string> {
 	)?.[1];
 	return tracer ? `: processes here are already traced by pid ${tracer}` : "";
 }
-function heldBy({ pid, tracer }: WireRequest, observer: ChildProcess): boolean {
+function heldBy({ pid, tracer }: WireRequest, observer: ChildProcess): string | undefined {
 	const alive = () => observer.pid === tracer && observer.exitCode === null && observer.signalCode === null;
-	if (!alive()) return false;
+	if (!alive()) return undefined;
 	try {
 		const status = readFileSync(`/proc/${pid}/status`, "utf8");
-		return (
-			alive() && new RegExp(`^TracerPid:\\s*${tracer}$`, "m").test(status) && /^State:\s+t\b/m.test(status)
-		);
+		return alive() && new RegExp(`^TracerPid:\\s*${tracer}$`, "m").test(status) && /^State:\s+t\b/m.test(status)
+			? status
+			: undefined;
 	} catch {
-		return false;
+		return undefined;
 	}
 }
 async function readLine(socket: net.Socket): Promise<string> {
