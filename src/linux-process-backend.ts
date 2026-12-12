@@ -56,6 +56,7 @@ import {
 	FILESYSTEM_METADATA_FIELDS,
 	FILESYSTEM_OBSERVATION_FIELDS,
 	fileIdentity,
+	FilesystemCaptureChangedError,
 	filesystemMetadataDigest,
 	mountTopologyChanged,
 	filesystemObservationDigest,
@@ -401,6 +402,7 @@ interface DomainExecution {
 	readonly channel?: ReturnType<typeof controlledSubcomputeChannel>;
 	readonly pid: number;
 	readonly ancestors: readonly number[];
+	readonly parentTrace: TraceTail;
 	readonly trace: TraceTail;
 	readonly endpoints: readonly [string, string];
 	readonly scheduling: ProcessSchedulingContext;
@@ -2459,6 +2461,7 @@ export class LinuxProcessReuseBackend {
 			),
 			(item) => item.clear(),
 		);
+		const hostProof = allocation.adopt(executionDomainProof(ready.collector, sourceRoot), (proof) => proof.close());
 		committed = true;
 		const resources = allocation.move();
 		const session = {
@@ -2510,7 +2513,10 @@ export class LinuxProcessReuseBackend {
 				capture: undefined as Promise<WorkspaceTransactionDelta> | undefined,
 				topLevelEvidence: undefined as DynamicDependencyCertificate | undefined,
 				privateSince: undefined as number | undefined,
+				hostStartVersion: undefined as bigint | undefined,
 			},
+			hostProof,
+			restoredExecPids: new Set<number>(),
 			hostReads: undefined as Promise<FilesystemReadView> | undefined,
 			hostWalk: undefined as
 				| {
@@ -2736,6 +2742,10 @@ export class LinuxProcessReuseBackend {
 		const receipt = await readFile(session.interposition + ".route." + held.pid, "utf8").catch(ignoreMissing);
 		if (!receipt) return native;
 		const route = receipt.split("\0");
+		if (route[0] === "R" || route[0] === "r") {
+			session.restoredExecPids.add(held.pid);
+			return native;
+		}
 		if (route[0] !== "B") return native;
 		const target = route[1];
 		if (
@@ -2784,6 +2794,7 @@ export class LinuxProcessReuseBackend {
 				channel: owner.channel,
 				pid: held.pid,
 				ancestors: readProcessAncestors(held.pid),
+				parentTrace: source,
 				trace: traceTail(source, session.projection.toLogical(cwd), {
 					execution: { pid: held.pid, start },
 					outputEndpoints: context.outputEndpoints,
@@ -3032,11 +3043,13 @@ export class LinuxProcessReuseBackend {
 							taints: dependencyCertificate?.taints,
 						})}`;
 					try {
+						const hostStartVersion = session.hostProof.version();
+						session.sealing.hostStartVersion ??= hostStartVersion;
 						const privateBefore: PrivatePrestate = {
 							startedAt: Date.now(),
 							...(await privateBranch(path.join(session.processRoot, "private"))),
 						};
-						privateBefore.versions = await session.privateStructure.captureVersions();
+						privateBefore.versions = await capturePrivateVersions(session);
 						const image = session.projection.toLogical(executable);
 						const dispatcher = session.interposition!;
 						const launchPath = request.imageSource ?? image;
@@ -3429,6 +3442,10 @@ export class LinuxProcessReuseBackend {
 												}
 											}
 										}
+										await collectRestoredExecPids(session);
+										const enclosingCreatedDirs = domain
+											? (await domain.parentTrace.read()).createdDirs
+											: undefined;
 										return observeExecution(tail, image, logicalCwd, {
 											platformFingerprint: observedPrototype.platformFingerprint,
 											scheduling: domain ? domain.scheduling : session.scheduling,
@@ -3438,6 +3455,8 @@ export class LinuxProcessReuseBackend {
 											privateUpper: privateUpper(session),
 											dispatcherSocket: session.boundary.endpoint,
 											...(gitEphemeral?.size ? { ephemeralPaths: gitEphemeral } : {}),
+											...(session.restoredExecPids.size ? { restoredExecPids: session.restoredExecPids } : {}),
+											...(enclosingCreatedDirs?.size ? { enclosingCreatedDirs } : {}),
 											fileEvidence: (line) => {
 												const owner = session.fileEvidence.get(line);
 												if (!owner || owner === writer) return false;
@@ -3480,6 +3499,7 @@ export class LinuxProcessReuseBackend {
 										scope: session.scope,
 										signal,
 										descriptors: false,
+										execRoutePrefix: `${dispatcher}.route.`,
 										decide: (held) => withPromotableContext(session.promoted, () => this.dispatchHeld(session, writer!, held)),
 									},
 									() =>
@@ -3675,8 +3695,7 @@ export class LinuxProcessReuseBackend {
 								recordHostUnadoptable(reason);
 							}
 							if (!outlet && earlyBlockingTaints.length > 0) {
-								if (structuralObservation.complete && external.proof.kind === "complete")
-									own.observation = structuralObservation;
+								if (structuralObservation.complete) own.observation = structuralObservation;
 								if (effects.effects.length || external.changes.length)
 									session.workspace.processCoverage?.observeWrite();
 								this.add(session, "tainted");
@@ -3776,6 +3795,7 @@ export class LinuxProcessReuseBackend {
 								external,
 								sources.flatMap((child) => child.evidence ?? []),
 								privateBefore,
+								hostStartVersion,
 							);
 							if (evidence.incompleteReasons.length) {
 								this.setError(session, `evidence:${evidence.incompleteReasons.join(",")}`);
@@ -3901,9 +3921,14 @@ export class LinuxProcessReuseBackend {
 									result,
 								};
 								const transferable = !outputOnlyIncomplete && certificateReplayable(input, acceptedReplayTaints());
-								// A child can read an earlier child's private output. Its parent can prove that input from the combined
-								// transaction even when this child, considered alone against the host, could not.
-								if (!evidence.sourceComplete && structuralObservation.complete && external.proof.kind === "complete")
+								// A child can read an earlier child's private output, write ephemeral intermediates concurrently with
+								// siblings, or transiently exceed snapshot_limit before its parent cleans them up. Its parent and the
+								// session seal prove the combined observations and surviving external effects together.
+								if (
+									!evidence.sourceComplete &&
+									structuralObservation.complete &&
+									(!outlet || external.proof.kind === "complete")
+								)
 									own.observation = structuralObservation;
 								else {
 									own.evidence = dependencyCertificate;
@@ -4947,6 +4972,8 @@ async function sealSessionEvidence(
 			effects,
 			external,
 			writers.flatMap((writer) => writer.evidence ?? []),
+			undefined,
+			session.sealing.hostStartVersion,
 		);
 		const retryableCoverage = Boolean(session.workspace.processCoverage?.plan());
 		for (const reason of evidence.incompleteReasons) {
@@ -5021,6 +5048,7 @@ async function captureDependencies(
 	external: Awaited<ReturnType<typeof privateCommits>>,
 	runs: readonly DynamicDependencyCertificate[] = [],
 	privateBefore?: PrivatePrestate,
+	hostStartVersion?: bigint,
 ) {
 	if (!effects.complete) throw new Error(`workspace effects are incomplete: ${effects.reason}`);
 	await using privateReads = FilesystemReadView.ambient();
@@ -5616,6 +5644,7 @@ async function captureDependencies(
 			new Set([...hostPaths.values()].map((item) => item.physical)),
 			privateBefore,
 		);
+		const directHostDeps: DynamicDependency[] = [];
 		for (const captured of await mapFilesystem(
 			[...hostPaths.values()],
 			async ({ physical, role, listed, absent, safe, deniedAbsent }) => {
@@ -5623,24 +5652,36 @@ async function captureDependencies(
 					if (images.has(physical))
 						return {
 							physical,
+							fromImage: true,
 							value: images
 								.get(physical)
 								?.map((dependency) => (dependency.kind === "file" ? { ...dependency, role } : dependency)),
 						};
 					const dependency = await hostObject([physical, role, listed, absent, safe, deniedAbsent]);
-					return { physical, value: dependency && [dependency] };
+					return { physical, fromImage: false, value: dependency && [dependency] };
 				} catch (error) {
-					return { physical, error };
+					return { physical, fromImage: false, error };
 				}
 			},
 		)) {
 			if ("error" in captured) {
 				taints.add("trace_incomplete");
 				add(undefined, `capture:${captured.physical}:${errorMessage(captured.error)}`);
-			} else if (captured.value) for (const dependency of captured.value) add(dependency);
-			else {
+			} else if (captured.value) {
+				for (const dependency of captured.value) {
+					add(dependency);
+					if (!captured.fromImage) directHostDeps.push(dependency);
+				}
+			} else {
 				taints.add("mutable_input");
 				add(undefined, `mutable:${captured.physical}`);
+			}
+		}
+		if (directHostDeps.length > 0 && hostStartVersion !== undefined) {
+			const continuity = session.hostProof.verifySince(hostStartVersion, directHostDeps, (target) => target);
+			if (!continuity.valid) {
+				taints.add("mutable_input");
+				incompleteReasons.add(`host_input_continuity:${continuity.reason ?? "changed"}`);
 			}
 		}
 	}
@@ -5807,6 +5848,32 @@ function captureSessionInterval(session: ActiveSession): Promise<WorkspaceTransa
 		})));
 }
 const privateUpper = (session: ActiveSession) => path.join(session.processRoot, "private", "writes", "upper");
+async function capturePrivateVersions(session: ActiveSession) {
+	const attempts = speculativeConfig().filesystem.stabilityAttempts;
+	for (let attempt = 1; ; attempt++) {
+		try {
+			return await session.privateStructure.captureVersions();
+		} catch (error) {
+			if (attempt >= attempts || !(error instanceof FilesystemCaptureChangedError)) throw error;
+		}
+	}
+}
+async function collectRestoredExecPids(session: ActiveSession) {
+	const interposition = session.interposition;
+	if (!interposition) return;
+	const dir = path.dirname(interposition);
+	const prefix = `${path.basename(interposition)}.route.`;
+	const names = await readdir(dir).catch(() => [] as string[]);
+	for (const name of names) {
+		if (!name.startsWith(prefix)) continue;
+		const pid = Number(name.slice(prefix.length));
+		if (!Number.isInteger(pid) || pid <= 0 || session.restoredExecPids.has(pid)) continue;
+		const first = await readFile(path.join(dir, name)).catch(() => undefined);
+		if (first && first.length >= 2 && (first[0] === 0x52 || first[0] === 0x72) && first[1] === 0) {
+			session.restoredExecPids.add(pid);
+		}
+	}
+}
 /** The execution domain owns each original input proof; working versions are checked separately at each boundary. */
 async function captureInputProof(directory: string) {
 	const fields = FILESYSTEM_METADATA_FIELDS;
@@ -5960,7 +6027,7 @@ async function privateCommits(
 		};
 	}
 	const { upper, deleted } = await privateBranch(path.join(session.processRoot, "private"));
-	const after = await session.privateStructure.captureVersions();
+	const after = await capturePrivateVersions(session);
 	const entries = new Map(after.snapshot.entries);
 	const deltas: WorkspaceRegularDelta[] = [];
 	const before = new Map<string, DynamicDependency | undefined>();

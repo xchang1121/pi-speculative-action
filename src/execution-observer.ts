@@ -99,6 +99,10 @@ export interface ExecutionObservationOptions {
 	readonly outputEndpoints?: readonly string[];
 	/** Paths proven to be exclusively created and removed within this execution with zero net host effect. */
 	readonly ephemeralPaths?: ReadonlySet<string>;
+	/** PIDs whose ELF descriptor launch had user-stack AT_EXECFN restored before entry by held-exec. */
+	readonly restoredExecPids?: ReadonlySet<number>;
+	/** Directories created earlier in the enclosing session trace (proving O_CREAT targets inside them are new). */
+	readonly enclosingCreatedDirs?: ReadonlySet<string>;
 }
 // Linux x86-64 syscall numbers carried by the collector ABI.
 // Each row starts at its first Linux x86-64 syscall number. Gaps have no entry.
@@ -255,6 +259,7 @@ type BinaryRecord = {
 	utsFingerprint?: Sha256Digest;
 	beforeExec?: BinaryRecord;
 	exec?: boolean;
+	projectedElf?: boolean;
 };
 type TraceFile = { pid: number; lines: BinaryRecord[] };
 type StatObservation = {
@@ -536,8 +541,11 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 				record.socket = pathname(body.subarray(2, end < 0 ? size : end));
 			}
 		} else if (kind === 21) (record.output ??= []).push(Buffer.from(body));
-		else if (kind === 25 && !size && isExec(record.name))
-			record.incomplete = "exec_projection_unproven";
+		else if (kind === 25 && isExec(record.name)) {
+			if (size === 1 && body[0] === 1) record.projectedElf = true;
+			else if (!size) record.incomplete = "exec_projection_unproven";
+			else throw new Error("unexpected execution frame " + kind);
+		}
 		else if (
 			kind === 0 &&
 			size === 80 &&
@@ -771,6 +779,7 @@ export interface TraceTail extends AsyncDisposable {
 	readonly readPaths?: ReadonlySet<string>;
 	readonly listedPaths?: ReadonlySet<string>;
 	readonly writtenPaths?: ReadonlySet<string>;
+	readonly createdDirs?: ReadonlySet<string>;
 	readonly records: readonly TraceFile[];
 	readonly index?: TraceTailIndex;
 	journal(pid: number): readonly BinaryRecord[] | undefined;
@@ -846,6 +855,7 @@ export function traceTail(
 	const unsupportedSyscalls = new Set<string>();
 	const incompleteReasons = new Set<string>();
 	const writtenPaths = new Set<string>();
+	const createdDirs = new Set<string>();
 	const readPaths = new Set<string>();
 	const listedPaths = new Set<string>();
 	const liveStats = new Map<string, StatObservation>();
@@ -967,6 +977,16 @@ export function traceTail(
 					record.statusFlags === undefined ||
 					(prevFlags & 0o2000) !== (record.statusFlags & 0o2000));
 			streamFlags.set(anchorOutput!, record.statusFlags);
+		}
+		if (ok && (record.name === "mkdir" || record.name === "mkdirat")) {
+			for (const target of record.paths ?? []) createdDirs.add(target);
+		}
+		if (
+			ok &&
+			(record.name === "rmdir" ||
+				(record.name === "unlinkat" && (Number(record.args[2] ?? 0n) & LINUX_AT_REMOVEDIR) !== 0))
+		) {
+			for (const target of record.paths ?? []) createdDirs.delete(target);
 		}
 		if (ok && writesFile(record) && !isInheritedOutput && (record.paths?.length || !endpoint(record.anchors[0]))) {
 			writes.push({
@@ -1133,6 +1153,7 @@ export function traceTail(
 		readPaths,
 		listedPaths,
 		writtenPaths,
+		createdDirs,
 		get unsafe() {
 			return (
 				unsafe ||
@@ -1486,7 +1507,7 @@ export async function observeExecution(
 	const privateChannels = new Set<string>();
 	const opened = new Map<string, string | undefined>();
 	const openedPaths = new Set<string>();
-	const createdDirs = new Set<string>();
+	const createdDirs = new Set<string>(options.enclosingCreatedDirs ?? []);
 	const createdFiles = new Set<string>();
 	const output: { fd: 1 | 2; data: Buffer }[] = [];
 	let outputBytes = 0;
@@ -1507,6 +1528,16 @@ export async function observeExecution(
 	let controlledSocketUsed = false;
 	const streamFlags = new Map(options.outputEndpoints?.map((name, i) => [name, options.outputFlags?.[i]]));
 	const deferredEmptyXattrs: Array<{ readonly name: string; readonly target: string; readonly follow: boolean }> = [];
+	const projectedPids = new Set<number>();
+	const commRenamedPids = new Set<number>();
+	const checkProjectedProcAccess = (callerPid: number, target: string) => {
+		if (!projectedPids.size) return;
+		const match = /^\/proc\/(self|thread-self|\d+)\/(comm|auxv|stat|status|maps|smaps)$/.exec(target);
+		if (!match) return;
+		const targetPid = match[1] === "self" || match[1] === "thread-self" ? callerPid : Number(match[1]);
+		if (!projectedPids.has(targetPid)) return;
+		if (match[2] !== "comm" || !commRenamedPids.has(targetPid)) incomplete.add("exec_projection_unproven");
+	};
 	for (const record of ordered) {
 		const yieldPromise = slice();
 		if (yieldPromise) await yieldPromise;
@@ -1533,8 +1564,28 @@ export async function observeExecution(
 			continue;
 		}
 		if (result !== undefined && [-512, -513, -514, -516].includes(result)) continue;
-		if (record.exec || name === "forked" || name === "terminated") continue;
+		if (record.exec || name === "terminated") continue;
+		if (name === "forked") {
+			if (record.child !== undefined && projectedPids.has(pid)) {
+				projectedPids.add(record.child);
+				if (commRenamedPids.has(pid)) commRenamedPids.add(record.child);
+			}
+			continue;
+		}
 		if (name === "image") {
+			if (record.beforeExec?.projectedElf) {
+				const restored =
+					Boolean(options.restoredExecPids?.has(pid)) ||
+					Boolean(record.previous && options.restoredExecPids?.has(record.previous));
+				if (!restored) incomplete.add("exec_projection_unproven");
+				else {
+					projectedPids.add(pid);
+					commRenamedPids.delete(pid);
+				}
+			} else {
+				projectedPids.delete(pid);
+				commRenamedPids.delete(pid);
+			}
 			if (record !== byPid.get(root.pid)?.[root.start] || !options.launchPath) {
 				for (const file of record.paths ?? []) {
 					add(file, "executable");
@@ -1555,6 +1606,13 @@ export async function observeExecution(
 		const bound =
 			writes && !isOpen(name) && !record.operands.some(Boolean) && opened.get(objectKey(file) ?? "");
 		const paths = record.paths?.length || !bound ? record.paths : [bound];
+		if (projectedPids.size) {
+			if (name === "prctl" && ok && args[0] === 15n) commRenamedPids.add(pid);
+			if (name === "prctl" && args[0] === 16n && projectedPids.has(pid) && !commRenamedPids.has(pid))
+				incomplete.add("exec_projection_unproven");
+			for (const target of paths ?? []) checkProjectedProcAccess(pid, target);
+			if (record.virtual) checkProjectedProcAccess(pid, record.virtual);
+		}
 		if (ok && !isInheritedOutputWrite && (writes || (name === "descriptor_write" && paths?.length))) {
 			if (!paths?.length && !endpoint(file)) {
 				taints.add("untracked_fd");

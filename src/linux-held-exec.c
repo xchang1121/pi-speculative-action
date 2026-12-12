@@ -891,6 +891,203 @@ static int replace_with_exit(pid_t pid, unsigned code) {
 #endif
 }
 
+/* Restore user-stack AT_EXECFN to the original invoked path for ELF descriptor launches before _start runs. */
+static void restore_elf_execfn(pid_t pid, pid_t previous, const char *route_prefix) {
+#if defined(__x86_64__)
+  enum {
+    ROUTE_BUFFER_BYTES = 8192,
+    MIN_ROUTE_HEADER_BYTES = 6,
+    MAX_INVOKED_PATH_BYTES = 4096,
+    STACK_ALIGN_BYTES = 16,
+    PADDED_EXECFN_BYTES = MAX_INVOKED_PATH_BYTES + STACK_ALIGN_BYTES,
+    MAX_STACK_WORDS = 8192,
+    INITIAL_STACK_CHUNK_WORDS = 512,
+    NEXT_STACK_CHUNK_WORDS = 1024,
+    MAX_ARGC_WORDS = 65536,
+  };
+  static const char PROC_SELF_FD_PREFIX[] = "/proc/self/fd/";
+  const size_t proc_self_fd_len = sizeof(PROC_SELF_FD_PREFIX) - 1;
+  if (!route_prefix || !*route_prefix)
+    return;
+  char path[PATH_MAX];
+  int fd = -1;
+  if (snprintf(path, sizeof(path), "%s%d", route_prefix, (int)pid) < (int)sizeof(path))
+    fd = open(path, O_RDWR | O_NOFOLLOW | O_CLOEXEC);
+  if (fd < 0 && previous > 0 && previous != pid &&
+      snprintf(path, sizeof(path), "%s%d", route_prefix, (int)previous) < (int)sizeof(path))
+    fd = open(path, O_RDWR | O_NOFOLLOW | O_CLOEXEC);
+  if (fd < 0)
+    return;
+  char route[ROUTE_BUFFER_BYTES];
+  ssize_t n = pread(fd, route, sizeof(route), 0);
+  if (n < MIN_ROUTE_HEADER_BYTES || (route[0] != 'P' && route[0] != 'p') || route[1] != '\0') {
+    close(fd);
+    return;
+  }
+  char *nul1 = memchr(route + 2, '\0', (size_t)(n - 2));
+  if (!nul1 || nul1 + 1 >= route + n) {
+    close(fd);
+    return;
+  }
+  const char *invoked = nul1 + 1;
+  char *nul2 = memchr(invoked, '\0', (size_t)((route + n) - invoked));
+  size_t invoked_len = nul2 ? (size_t)(nul2 - invoked) : 0;
+  if (!nul2 || invoked_len == 0 || invoked_len >= MAX_INVOKED_PATH_BYTES) {
+    close(fd);
+    return;
+  }
+  struct user_regs_struct regs;
+  const uint64_t stack_align_mask = (uint64_t)(STACK_ALIGN_BYTES - 1);
+  if (ptrace(PTRACE_GETREGS, pid, 0, &regs) < 0 || (regs.rsp & stack_align_mask) != 0) {
+    close(fd);
+    return;
+  }
+  uint64_t *words = malloc(MAX_STACK_WORDS * sizeof(uint64_t));
+  if (!words) {
+    close(fd);
+    return;
+  }
+  size_t loaded = 0;
+  size_t table_words = 0;
+  size_t auxv_start = 0;
+  size_t execfn_idx = 0;
+  int found_execfn = 0;
+  int parse_ok = 0;
+  while (loaded < MAX_STACK_WORDS) {
+    size_t chunk = loaded == 0 ? INITIAL_STACK_CHUNK_WORDS : NEXT_STACK_CHUNK_WORDS;
+    if (loaded + chunk > MAX_STACK_WORDS)
+      chunk = MAX_STACK_WORDS - loaded;
+    struct iovec local = {.iov_base = words + loaded, .iov_len = chunk * sizeof(uint64_t)};
+    struct iovec remote = {.iov_base = (void *)(uintptr_t)(regs.rsp + loaded * sizeof(uint64_t)),
+                           .iov_len = chunk * sizeof(uint64_t)};
+    ssize_t got = process_vm_readv(pid, &local, 1, &remote, 1, 0);
+    if (got <= 0)
+      break;
+    loaded += (size_t)got / sizeof(uint64_t);
+    if (loaded < 4)
+      continue;
+    uint64_t argc = words[0];
+    if (argc > MAX_ARGC_WORDS)
+      break;
+    size_t pos = 1 + (size_t)argc;
+    if (pos >= loaded)
+      continue;
+    if (words[pos] != 0)
+      break;
+    pos++;
+    while (pos < loaded && words[pos] != 0)
+      pos++;
+    if (pos >= loaded)
+      continue;
+    pos++;
+    auxv_start = pos;
+    int done_auxv = 0;
+    while (pos + 1 < loaded) {
+      uint64_t type = words[pos];
+      if (type == 0) {
+        table_words = pos + 2;
+        done_auxv = 1;
+        break;
+      }
+      if (type == AT_EXECFN) {
+        execfn_idx = pos + 1;
+        found_execfn = 1;
+      }
+      pos += 2;
+    }
+    if (done_auxv) {
+      parse_ok = found_execfn;
+      break;
+    }
+  }
+  if (!parse_ok) {
+    free(words);
+    close(fd);
+    return;
+  }
+  uint64_t table_bytes = (uint64_t)table_words * sizeof(uint64_t);
+  uint64_t table_end = regs.rsp + table_bytes;
+  /* Confirm the kernel-installed AT_EXECFN really is a sandlock descriptor launch. */
+  char current_execfn[sizeof(PROC_SELF_FD_PREFIX)] = {0};
+  {
+    struct iovec local = {.iov_base = current_execfn, .iov_len = proc_self_fd_len};
+    struct iovec remote = {.iov_base = (void *)(uintptr_t)words[execfn_idx],
+                           .iov_len = proc_self_fd_len};
+    if (process_vm_readv(pid, &local, 1, &remote, 1, 0) != (ssize_t)proc_self_fd_len ||
+        memcmp(current_execfn, PROC_SELF_FD_PREFIX, proc_self_fd_len) != 0) {
+      free(words);
+      close(fd);
+      return;
+    }
+  }
+  /* Verify no argv, envp, or auxv string pointer aliases inside [rsp, table_end). */
+  int alias = 0;
+  for (size_t i = 1; i < 1 + (size_t)words[0]; i++)
+    if (words[i] >= regs.rsp && words[i] < table_end)
+      alias = 1;
+  for (size_t i = 2 + (size_t)words[0]; words[i] != 0; i++)
+    if (words[i] >= regs.rsp && words[i] < table_end)
+      alias = 1;
+  for (size_t i = auxv_start; i + 1 < table_words; i += 2) {
+    uint64_t type = words[i];
+    if (type == 0)
+      break;
+    uint64_t val = words[i + 1];
+    if ((type == AT_EXECFN || type == AT_PLATFORM || type == AT_BASE_PLATFORM || type == AT_RANDOM) &&
+        val >= regs.rsp && val < table_end)
+      alias = 1;
+  }
+  if (alias) {
+    free(words);
+    close(fd);
+    return;
+  }
+  uint64_t delta = (invoked_len + 1 + stack_align_mask) & ~stack_align_mask;
+  if (regs.rsp <= delta) {
+    free(words);
+    close(fd);
+    return;
+  }
+  uint64_t new_rsp = regs.rsp - delta;
+  uint64_t str_addr = table_end - delta;
+  /* Probe-write strictly below old rsp first so failure never disturbs the live stack frame. */
+  uint64_t probe_zero = 0;
+  {
+    struct iovec local = {.iov_base = &probe_zero, .iov_len = sizeof(probe_zero)};
+    struct iovec remote = {.iov_base = (void *)(uintptr_t)new_rsp, .iov_len = sizeof(probe_zero)};
+    if (process_vm_writev(pid, &local, 1, &remote, 1, 0) != (ssize_t)sizeof(probe_zero)) {
+      free(words);
+      close(fd);
+      return;
+    }
+  }
+  char padded[PADDED_EXECFN_BYTES];
+  memset(padded, 0, (size_t)delta);
+  memcpy(padded, invoked, invoked_len);
+  words[execfn_idx] = str_addr;
+  struct iovec local_w[2] = {
+      {.iov_base = words, .iov_len = (size_t)table_bytes},
+      {.iov_base = padded, .iov_len = (size_t)delta},
+  };
+  struct iovec remote_w = {.iov_base = (void *)(uintptr_t)new_rsp,
+                           .iov_len = (size_t)(table_bytes + delta)};
+  if (process_vm_writev(pid, local_w, 2, &remote_w, 1, 0) == (ssize_t)(table_bytes + delta)) {
+    regs.rsp = new_rsp;
+    if (ptrace(PTRACE_SETREGS, pid, 0, &regs) == 0) {
+      char done = route[0] == 'P' ? 'R' : 'r';
+      if (pwrite(fd, &done, 1, 0) != 1)
+        (void)0;
+    }
+  }
+  free(words);
+  close(fd);
+#else
+  (void)pid;
+  (void)previous;
+  (void)route_prefix;
+#endif
+}
+
 static int transfer(int fd, void *buffer, size_t length, int writing) {
   unsigned char *cursor = buffer;
   while (length) {
@@ -1878,7 +2075,7 @@ static int filter_allows_skip(const struct held_filter *filter, pid_t pid) {
 
 static int trace(const char *socket_path, const char *token, const char *execution_id, int skip,
                  unsigned skip_code, int descriptors, int skip_root, const char *source_root,
-                 const char *filter_path) {
+                 const char *filter_path, const char *route_prefix) {
   pid_t barrier = 0;
   sigset_t blocked;
   sigset_t original;
@@ -2138,6 +2335,8 @@ static int trace(const char *socket_path, const char *token, const char *executi
       if ((pid_t)previous != pid) {
         release_process(&processes, (pid_t)previous, 0);
       }
+      if (phase == OBSERVING && route_prefix)
+        restore_elf_execfn(pid, (pid_t)previous, route_prefix);
     }
     if (target_exec) {
       if (phase != DRAINING && skip && replace_with_exit(pid, skip_code) < 0)
@@ -2349,10 +2548,12 @@ int main(int argc, char **argv) {
     char *skip = getenv("PI_SPEC_HELD_EXEC_ROOT");
     char *source_root = getenv("PI_SPEC_HELD_EXEC_SOURCE_ROOT");
     char *filter_path = getenv("PI_SPEC_HELD_EXEC_FILTER");
+    char *route_prefix = getenv("PI_SPEC_HELD_EXEC_ROUTE_PREFIX");
     if (!probe && (!socket || !token || !id))
       return 64;
     return trace(socket, token, id, probe, probe ? (unsigned)atoi(argv[2]) : 0,
-                 descriptors && !strcmp(descriptors, "1"), !!skip, source_root, filter_path);
+                 descriptors && !strcmp(descriptors, "1"), !!skip, source_root, filter_path,
+                 route_prefix);
   }
   if (argc >= 5 && (!strcmp(argv[1], "--exec") || !strcmp(argv[1], "--exec-closed-input")))
     return execute_stdio(argv[2], argv + 3, !strcmp(argv[1], "--exec-closed-input"));

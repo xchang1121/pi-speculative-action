@@ -318,6 +318,16 @@ export function executionDomainProof(
 				if (domain.closed) return bind(undefined, "execution record owner is closed", false);
 				return bind(domain.version(), initReason, false);
 			},
+			verifySince(
+				sinceVersion: bigint | undefined,
+				dependencies: readonly DynamicDependency[],
+				resolve: (target: string) => string | undefined,
+			): { readonly valid: boolean; readonly reason?: string } {
+				if (domain.closed) return { valid: false, reason: "execution record owner is closed" };
+				const view = bind(sinceVersion, initReason, false);
+				const valid = view.seal(dependencies, resolve)();
+				return { valid, reason: valid ? undefined : view.reason };
+			},
 			seal(
 				dependencies: readonly DynamicDependency[],
 				resolve: (target: string) => string | undefined,
@@ -671,6 +681,7 @@ export interface HeldObservation {
 	readonly descriptors?: boolean;
 	readonly skipRoot?: boolean;
 	readonly useFilter?: boolean;
+	readonly execRoutePrefix?: string;
 }
 export interface HeldExecAttachment {
 	readonly pid?: number;
@@ -958,6 +969,7 @@ export class LinuxHeldExecBoundary {
 					...(options.skipRoot ? { PI_SPEC_HELD_EXEC_ROOT: "skip" } : {}),
 					...(canonicalSourceRoot ? { PI_SPEC_HELD_EXEC_SOURCE_ROOT: canonicalSourceRoot } : {}),
 					...(options.useFilter && this.filterFd !== undefined ? { PI_SPEC_HELD_EXEC_FILTER: this.filterPath } : {}),
+					...(options.execRoutePrefix ? { PI_SPEC_HELD_EXEC_ROUTE_PREFIX: options.execRoutePrefix } : {}),
 				},
 			}),
 		);
