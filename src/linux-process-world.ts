@@ -613,6 +613,7 @@ function initialProcessPreparation(
 			for (const change of current.changes) {
 				if (
 					(change.kind === "directory" && !change.validationOnly) ||
+					change.kind === "symlink" ||
 					(change.kind !== "directory" && (change.aliases || change.object))
 				)
 					return { kind: "full" };

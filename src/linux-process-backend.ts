@@ -3201,13 +3201,16 @@ export class LinuxProcessReuseBackend {
 											continue;
 										try {
 											const hostStat = lstatSync(target, { bigint: true });
-											if (!hostStat.isFile() && !hostStat.isDirectory()) return `external_write:${target}`;
-											if (hostStat.isFile() && since > 0 && Number(hostStat.ctimeMs) > since) {
+											if (!hostStat.isFile() && !hostStat.isDirectory() && !hostStat.isSymbolicLink())
+												return `external_write:${target}`;
+											if ((hostStat.isFile() || hostStat.isSymbolicLink()) && since > 0 && Number(hostStat.ctimeMs) > since) {
 												let matchesOwn = false;
 												try {
-													const ownStat = lstatSync(path.join(privateUpper(session), target.slice(1)), { bigint: true });
-													matchesOwn =
-														ownStat.isFile() && ownStat.size === hostStat.size && ownStat.mode === hostStat.mode;
+													const ownPath = path.join(privateUpper(session), target.slice(1));
+													const ownStat = lstatSync(ownPath, { bigint: true });
+													matchesOwn = hostStat.isSymbolicLink()
+														? ownStat.isSymbolicLink() && readlinkSync(ownPath) === readlinkSync(target)
+														: ownStat.isFile() && ownStat.size === hostStat.size && ownStat.mode === hostStat.mode;
 												} catch {
 													/* Not yet materialized in private upper; verify conservatively. */
 												}
@@ -3828,6 +3831,10 @@ export class LinuxProcessReuseBackend {
 														...directoryState(change[side]!),
 													}
 												: { kind: "absent" };
+										if (change.kind === "symlink")
+											return change[side] !== undefined
+												? { kind: "symlink", target: change[side]! }
+												: { kind: "absent" };
 										const content = change[side];
 										const mode = change[side === "before" ? "beforeMode" : "afterMode"];
 										if (content === undefined) return { kind: "absent" };
@@ -3845,7 +3852,9 @@ export class LinuxProcessReuseBackend {
 										path: logicalPath,
 										before: await state("before"),
 										after: await state("after"),
-										...(change.kind !== "directory" ? projectFileMutation(change) : {}),
+										...(change.kind !== "directory" && change.kind !== "symlink"
+											? projectFileMutation(change)
+											: {}),
 									});
 								}
 								await this.appendOutputJournal(journal, outcome!.output);
@@ -5945,15 +5954,20 @@ async function privateCommits(
 		)
 			continue;
 		before.set(target, undefined);
-		if ([own?.captured, initial].some((entry) => entry && !entry.info.isFile() && !entry.info.isDirectory()))
+		if (
+			[own?.captured, initial].some(
+				(entry) => entry && !entry.info.isFile() && !entry.info.isDirectory() && !entry.info.isSymbolicLink(),
+			)
+		)
 			continue;
 		const concurrentHostWrite = !prior && Boolean(initial) && Number(initial!.info.ctimeMs) > since;
 		if (
 			concurrentHostWrite &&
 			(observedExternalPaths.has(target) ||
-				!own?.captured.info.isFile() ||
-				!initial?.info.isFile() ||
-				own.captured.info.mode !== initial.info.mode)
+				!(
+					(own?.captured.info.isFile() && initial?.info.isFile() && own.captured.info.mode === initial.info.mode) ||
+					(own?.entry.kind === "symlink" && initial?.info.isSymbolicLink() && own.entry.target === initial.link)
+				))
 		)
 			continue;
 		const beforeEntry = prior?.entry ?? (initial && captureWorkspaceStructureEntry(initial));
@@ -5970,6 +5984,10 @@ async function privateCommits(
 		const afterFile = after.files.get(relative);
 		if ((initial?.info.isFile() && !beforeFile) || (own?.captured.info.isFile() && !afterFile)) continue;
 		if (concurrentHostWrite) {
+			if (beforeEntry?.kind === "symlink" && own?.entry.kind === "symlink" && own.entry.target === beforeEntry.target) {
+				before.set(target, snapshotDependency(target, beforeEntry, undefined));
+				continue;
+			}
 			if (!afterFile || !beforeFile || afterFile.hash !== beforeFile.hash || beforeEntry?.kind !== "file") continue;
 			before.set(
 				target,
@@ -5988,6 +6006,7 @@ async function privateCommits(
 		if (
 			(!own && !deleted(target)) ||
 			(own?.entry.kind === "directory" && beforeEntry?.kind === "directory") ||
+			(own?.entry.kind === "symlink" && beforeEntry?.kind === "symlink" && own.entry.target === beforeEntry.target) ||
 			(afterFile &&
 				beforeFile &&
 				afterFile.hash === beforeFile.hash &&
@@ -5997,7 +6016,12 @@ async function privateCommits(
 			continue;
 		if (beforeEntry) entries.set(relative, beforeEntry);
 		else entries.delete(relative);
-		if (own?.entry.kind !== "directory" && beforeEntry?.kind !== "directory")
+		if (
+			own?.entry.kind !== "directory" &&
+			beforeEntry?.kind !== "directory" &&
+			own?.entry.kind !== "symlink" &&
+			beforeEntry?.kind !== "symlink"
+		)
 			deltas.push({
 				relativePath: relative,
 				before: beforeFile?.content,

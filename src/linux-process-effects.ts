@@ -46,6 +46,7 @@ import {
 	matchesSandboxBaseline,
 	projectFileMutation,
 	readRegularState,
+	readSandboxSymlinkState,
 } from "./workspace-sandbox.ts";
 
 export interface ExecMount {
@@ -149,6 +150,17 @@ export async function replayFilesystemEffects(
 				});
 				continue;
 			}
+			if (event.before.kind === "symlink" || event.after.kind === "symlink") {
+				if ([event.before, event.after].some((state) => state.kind !== "absent" && state.kind !== "symlink"))
+					throw new Error(`unsupported replay type change: ${event.path}`);
+				changes.push({
+					...address,
+					kind: "symlink",
+					...(event.before.kind === "symlink" ? { before: event.before.target } : {}),
+					...(event.after.kind === "symlink" ? { after: event.after.target } : {}),
+				});
+				continue;
+			}
 			changes.push({
 				...address,
 				...projectFileMutation(event, (name) => projection.toPhysical(name)!),
@@ -200,8 +212,11 @@ export async function privateReplay(
 	await mkdir(upper, { recursive: true });
 	for (const change of changes) {
 		const target = physical(change.target);
-		await assertNoSymlinkPath(upper, target);
+		if (change.kind === "symlink") await assertNoSymlinkPath(upper, path.dirname(target));
+		else await assertNoSymlinkPath(upper, target);
 		const own = await lstat(target).catch(ignoreMissing);
+		if (change.kind === "symlink" && own && !own.isSymbolicLink())
+			throw new Error(`private replay expected symlink: ${change.target}`);
 		const lower = !deleted(change.target);
 		const source = own ? target : lower ? change.target : undefined;
 		const address = { root: upper, target, resource: path.relative(upper, target) };
@@ -238,6 +253,16 @@ export async function privateReplay(
 					...address,
 					before: own ? state : undefined,
 					operation: change.operation === "mkdir" || modeChange ? "copy_up" : change.operation,
+				});
+		} else if (change.kind === "symlink") {
+			const state = source ? await readSandboxSymlinkState(source, view) : undefined;
+			if (!matchesSandboxBaseline(change, state))
+				throw new Error(`resource changed before replay: ${change.target}`);
+			if (own || change.after !== undefined)
+				projected.push({
+					...change,
+					...address,
+					before: own ? state?.linkTarget : undefined,
 				});
 		} else {
 			const state = source

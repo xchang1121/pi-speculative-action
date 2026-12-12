@@ -154,7 +154,11 @@ export type WorkspaceEffectState =
 	  }
 	| ({
 			readonly kind: "directory";
-	  } & WorkspaceDirectoryState);
+	  } & WorkspaceDirectoryState)
+	| {
+			readonly kind: "symlink";
+			readonly target: string;
+	  };
 export type OrderedEffectEvent =
 	| {
 			readonly sequence: number;
@@ -870,6 +874,11 @@ function normalizeWorkspaceEffectState(
 	artifactSizes: Map<Sha256Digest, number>,
 ): WorkspaceEffectState {
 	if (state.kind === "absent") return { kind: "absent" };
+	if (state.kind === "symlink") {
+		if (typeof state.target !== "string" || !state.target.length || state.target.includes("\0"))
+			throw new Error("invalid symlink effect target");
+		return { kind: "symlink", target: state.target };
+	}
 	if (!isSafeCount(state.mode, 0, 0o777)) throw new Error("invalid workspace effect mode");
 	if (state.kind === "file" && state.modified !== undefined && !/^(?:0|[1-9]\d{0,19})$/.test(state.modified))
 		throw new Error("invalid workspace effect time");

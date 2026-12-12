@@ -239,7 +239,7 @@ export function orderWorkspaceChanges<Value>(
 	values: readonly Value[],
 	order: (value: Value) => {
 		readonly change: {
-			readonly kind?: "file" | "directory";
+			readonly kind?: "file" | "directory" | "symlink";
 			readonly after?: unknown;
 		};
 		readonly depth: number;
@@ -914,6 +914,11 @@ interface WorkspaceTransactionEffect {
 						readonly kind: "directory";
 					}
 				>;
+		  }
+		| {
+				readonly kind: "symlink";
+				readonly before?: string;
+				readonly after?: string;
 		  };
 }
 export interface WorkspaceTransactionDiff {
@@ -1073,6 +1078,39 @@ export function diffWorkspaceStructures(
 				effects: [],
 				complete: false,
 				reason: `unsupported_directory_type_change:${relativePath}`,
+			};
+		}
+		if (previous?.kind === "symlink" || current?.kind === "symlink") {
+			if (previous?.kind === "symlink" && current?.kind === "symlink") {
+				if (previous.target === current.target) continue;
+				effects.push({
+					logicalPath: projection.toLogical(path.join(after.root, relativePath)),
+					relativePath,
+					change: { kind: "symlink", before: previous.target, after: current.target },
+				});
+				continue;
+			}
+			const logicalPath = projection.toLogical(path.join(after.root, relativePath));
+			if (previous === undefined && current?.kind === "symlink") {
+				effects.push({
+					logicalPath,
+					relativePath,
+					change: { kind: "symlink", after: current.target },
+				});
+				continue;
+			}
+			if (previous?.kind === "symlink" && current === undefined) {
+				effects.push({
+					logicalPath,
+					relativePath,
+					change: { kind: "symlink", before: previous.target },
+				});
+				continue;
+			}
+			return {
+				effects: [],
+				complete: false,
+				reason: `unsupported_symlink_type_change:${relativePath}`,
 			};
 		}
 		return {
@@ -1263,7 +1301,19 @@ export interface SandboxDirectoryChange extends SandboxChangeTarget {
 	readonly before?: SandboxDirectoryState;
 	readonly after?: SandboxDirectoryState;
 }
-export type SandboxWorkspaceChange = SandboxFileChange | SandboxDirectoryChange;
+export interface SandboxSymlinkChange extends SandboxChangeTarget {
+	readonly kind: "symlink";
+	readonly before?: string;
+	readonly after?: string;
+}
+export interface SandboxSymlinkState {
+	readonly linkTarget: string;
+}
+export type SandboxWorkspaceChange = SandboxFileChange | SandboxDirectoryChange | SandboxSymlinkChange;
+type SandboxBaselineState = RegularFileState | SandboxDirectoryState | SandboxSymlinkState;
+function isSandboxFileChange(change: SandboxWorkspaceChange): change is SandboxFileChange {
+	return change.kind !== "directory" && change.kind !== "symlink";
+}
 interface RegularFileState {
 	readonly content: ContentVersion;
 	readonly mode: number;
@@ -2205,7 +2255,7 @@ export class WorkspaceSandboxService {
 					// Every file this branch read keeps its pre-image until commit; each serves reads while it stays unchanged.
 					const preimages = new Map<string, ResourceInput>();
 					for (const change of changes)
-						if (change.kind !== "directory" && change.before) preimages.set(change.target, change.before);
+						if (isSandboxFileChange(change) && change.before) preimages.set(change.target, change.before);
 					if (!preimages.size || lifetime.sealed) return undefined;
 					const inputs = await createCommittedResourceInputs(action, sourceRoot, preimages, maxBytes).catch(
 						() => undefined,
@@ -2261,7 +2311,7 @@ export class WorkspaceSandboxService {
 					const descriptors = new Map<SandboxFileChange, FileHandle>();
 					const baselines = new Map<
 						SandboxWorkspaceChange,
-						RegularFileState | SandboxDirectoryState | undefined
+						SandboxBaselineState | undefined
 					>();
 					const applied: SandboxWorkspaceChange[] = [];
 					const createdDirectories: string[] = [];
@@ -2279,10 +2329,10 @@ export class WorkspaceSandboxService {
 						mapFilesystem(phase, async (change) => {
 							const group = objects.get("1:" + change.target);
 							const writing =
-								change.kind !== "directory" && !change.validationOnly && change.operation && !change.object;
+								isSandboxFileChange(change) && !change.validationOnly && change.operation && !change.object;
 							if (writing && change.after === undefined)
 								throw new Error("A content write cannot delete a file");
-							if (change.kind !== "directory" && (group || (writing && change.before !== undefined))) {
+							if (isSandboxFileChange(change) && (group || (writing && change.before !== undefined))) {
 								if (!(await view.stat(change.target)).isFile())
 									throw new Error("file object predecessor is not regular");
 								const descriptor = await open(
@@ -2296,7 +2346,7 @@ export class WorkspaceSandboxService {
 							}
 						});
 					const verifyDescriptor = async (change: SandboxWorkspaceChange) => {
-						const descriptor = change.kind !== "directory" && descriptors.get(change);
+						const descriptor = isSandboxFileChange(change) && descriptors.get(change);
 						if (descriptor) {
 							const before = baselines.get(change) as RegularFileState | undefined;
 							const identity = await descriptor.stat({ bigint: true });
@@ -2314,13 +2364,13 @@ export class WorkspaceSandboxService {
 						const capture = sharedWalk((target) => captureFilesystemEntry(target, undefined, view));
 						await mapFilesystem(changes, (change) => assertCommitTarget(change, capture));
 						for (const change of changes)
-							if (change.kind !== "directory" && change.object) {
+							if (isSandboxFileChange(change) && change.object) {
 								const reference = change.object;
 								const key = `${Number(reference.before)}:${reference.path}`;
 								const source = changes.find((candidate) => candidate.target === reference.path);
 								if (
 									!source ||
-									source.kind === "directory" ||
+									!isSandboxFileChange(source) ||
 									change.after === undefined ||
 									(reference.before
 										? source.before === undefined
@@ -2356,7 +2406,7 @@ export class WorkspaceSandboxService {
 							await mapFilesystem(phase, async (change) => {
 								// A file whose identity still stands for the bytes this change replaces needs no rereading to prove them.
 								const unchanged =
-									change.kind !== "directory" && change.beforeIdentity && change.before
+									isSandboxFileChange(change) && change.beforeIdentity && change.before
 										? await view.stat(change.target).then(
 												(info) => (fileIdentity(info) === change.beforeIdentity ? info : undefined),
 												() => undefined,
@@ -2370,12 +2420,14 @@ export class WorkspaceSandboxService {
 										}
 									: change.kind === "directory"
 										? await readSandboxDirectoryState(change.target, undefined, view)
-										: await readRegularState(change.target, undefined, view, contents);
+										: change.kind === "symlink"
+											? await readSandboxSymlinkState(change.target, view)
+											: await readRegularState(change.target, undefined, view, contents);
 								baselines.set(change, current);
 								if (!matchesSandboxBaseline(change, current))
 									throw new Error(`resource changed before commit: ${change.resource}`);
 								if (change.accessMode) await access(await view.realpath(change.target), change.accessMode);
-								if (change.kind !== "directory" && change.aliases)
+								if (isSandboxFileChange(change) && change.aliases)
 									await assertFileAliases(
 										change.root,
 										change.target,
@@ -2389,13 +2441,13 @@ export class WorkspaceSandboxService {
 						await view.verify();
 						// Read-only source proofs finish before opening writable objects; every adapter validates before staging names.
 						if (readonlySource) {
-							await openDescriptors(changes.filter((change) => change.kind !== "directory"));
+							await openDescriptors(changes.filter(isSandboxFileChange));
 							await mapFilesystem(changes, verifyDescriptor);
 						}
 						await mapFilesystem(changes, async (change) => {
 							if (
 								!change.validationOnly &&
-								change.kind !== "directory" &&
+								isSandboxFileChange(change) &&
 								!change.operation &&
 								!change.object &&
 								change.after !== undefined
@@ -2409,7 +2461,7 @@ export class WorkspaceSandboxService {
 						);
 						// Pin every source name before any destination is removed or replaced; cycles use the same transaction.
 						for (const change of changes)
-							if (change.kind !== "directory" && change.object) {
+							if (isSandboxFileChange(change) && change.object) {
 								const reference = change.object;
 								const group = objects.get(`${Number(reference.before)}:${reference.path}`)!;
 								const prior = baselines.get(change) as RegularFileState | undefined;
@@ -2472,6 +2524,17 @@ export class WorkspaceSandboxService {
 								}
 								continue;
 							}
+							if (change.kind === "symlink") {
+								if (change.after === undefined) {
+									await unlink(change.target);
+									applied.push(change);
+								} else {
+									await createParentDirectories(change.root, change.target, view, createdDirectories, parents);
+									await replaceSymlink(change.after, change.target);
+									applied.push(change);
+								}
+								continue;
+							}
 							if (change.object && !staged.has(change)) continue;
 							if (change.operation && !change.object) {
 								// Native writes are authoritative from their first file effect; created parents still roll back.
@@ -2514,7 +2577,7 @@ export class WorkspaceSandboxService {
 						}
 						await restoreModifiedTimes(
 							changes.flatMap((change) =>
-								change.kind !== "directory" && change.operation
+								isSandboxFileChange(change) && change.operation
 									? [[change.target, change.afterModified] as const]
 									: [],
 							),
@@ -2558,7 +2621,7 @@ export class WorkspaceSandboxService {
 						if (
 							nativeStarted ||
 							isPoisonedEffectCommit(error) ||
-							applied.some((change) => change.kind !== "directory" && (change.operation || change.aliases))
+							applied.some((change) => isSandboxFileChange(change) && (change.operation || change.aliases))
 						) {
 							throw effectCommitFailure(
 								error,
@@ -2604,8 +2667,8 @@ export class WorkspaceSandboxService {
 					}
 					if (inputs)
 						for (const change of changes)
-							if (!change.validationOnly && (change.kind !== "directory" || !change.after))
-								inputs.set(change.target, change.kind === "directory" ? null : (change.after ?? null));
+							if (!change.validationOnly && (isSandboxFileChange(change) || !change.after))
+								inputs.set(change.target, isSandboxFileChange(change) ? (change.after ?? null) : null);
 					const mutatedRoots = new Set(changes.filter((c) => !c.validationOnly).map((c) => c.root));
 					if (mutatedRoots.size && process.platform === "linux" && !this.lifetime.sealed)
 						setImmediate(() => {
@@ -3690,7 +3753,7 @@ export class WorkspaceSandboxService {
 				if (change.validationOnly) continue;
 				// Only pure in-place regular-file content updates keep directory listings, symlinks, modes, and existence intact.
 				if (
-					change.kind === "directory" ||
+					!isSandboxFileChange(change) ||
 					change.operation !== "write_contents" ||
 					change.before === undefined ||
 					change.after === undefined ||
@@ -3816,7 +3879,7 @@ export class WorkspaceSandboxService {
 			const fileInput = async (logical: string) => {
 				const { file, key, ...identity } = await located(logical);
 				const previous = changes.get(key);
-				if (previous?.kind === "directory") throw new Error("Workspace file input changed type");
+				if (previous && !isSandboxFileChange(previous)) throw new Error("Workspace file input changed type");
 				// Reuse the preimage until a private write requires reading the new physical state.
 				const inherited = !previous && !workspace ? overlay?.get(key) : undefined;
 				if (inherited) {
@@ -3967,7 +4030,7 @@ export class WorkspaceSandboxService {
 								code: "ENOENT",
 							});
 						const known = changes.get(key)!;
-						if (!workspace && known.kind !== "directory" && (!known.validationOnly || overlay?.has(key)))
+						if (!workspace && isSandboxFileChange(known) && (!known.validationOnly || overlay?.has(key)))
 							return {
 								isDirectory: () => false,
 								type: "file",
@@ -4014,7 +4077,9 @@ export class WorkspaceSandboxService {
 							(filesystemPathKey(change.target) === key ||
 								(change.kind === "directory"
 									? containsFilesystemPath(change.target, target)
-									: change.aliases?.some((alias) => filesystemPathKey(alias) === key)) ||
+									: isSandboxFileChange(change)
+										? change.aliases?.some((alias) => filesystemPathKey(alias) === key)
+										: false) ||
 								(descendants && containsFilesystemPath(target, change.target)));
 						for (const change of changes.values()) if (overlaps(change)) return true;
 						if (ancestors?.some(overlaps)) return true;
@@ -4107,7 +4172,7 @@ export class WorkspaceSandboxService {
 							after: await readSandboxDirectoryState((await located(change.target)).file, undefined, view),
 						});
 					else if (
-						change.kind !== "directory" &&
+						isSandboxFileChange(change) &&
 						!change.validationOnly &&
 						!sameContent(
 							(await readRegularState((await located(change.target)).file, undefined, view, contents))
@@ -4719,6 +4784,13 @@ export class WorkspaceSandboxService {
 								await verifySandboxDirectoryAfter(change);
 								return true;
 							}
+							if (change.kind === "symlink") {
+								const current = await readSandboxSymlinkState(change.target, view);
+								return sameSandboxState(
+									current,
+									change.after !== undefined ? { linkTarget: change.after } : undefined,
+								);
+							}
 							const current = await readRegularState(change.target, undefined, view, workspace.contents);
 							if (change.after !== undefined)
 								await assertFileAliases(
@@ -4790,7 +4862,7 @@ export class WorkspaceSandboxService {
 function retainWorkspaceChanges(changes: readonly SandboxWorkspaceChange[]): () => Promise<void> {
 	const pools = new Set(
 		changes
-			.flatMap((change) => (change.kind === "directory" ? [] : [change.before, change.after]))
+			.flatMap((change) => (isSandboxFileChange(change) ? [change.before, change.after] : []))
 			.filter((value): value is ChunkedContent => value instanceof ChunkedContent)
 			.map((value) => value.pool),
 	);
@@ -4835,14 +4907,21 @@ export function sandboxWorkspaceChanges(
 	});
 	return effects.effects.map(({ logicalPath: target, relativePath, change }): SandboxWorkspaceChange => {
 		const address = { root, target, resource: slash(relativePath) };
-		return change.kind !== "directory"
-			? { ...change, ...address }
-			: {
-					kind: "directory",
-					...address,
-					before: change.before && directory(change.before),
-					after: change.after && directory(change.after),
-				};
+		if (change.kind === "directory")
+			return {
+				kind: "directory",
+				...address,
+				before: change.before && directory(change.before),
+				after: change.after && directory(change.after),
+			};
+		if (change.kind === "symlink")
+			return {
+				kind: "symlink",
+				...address,
+				...(change.before !== undefined ? { before: change.before } : {}),
+				...(change.after !== undefined ? { after: change.after } : {}),
+			};
+		return { ...change, ...address };
 	});
 }
 const LINKED_INPUT = new Error("linked workspace input");
@@ -6940,7 +7019,7 @@ async function assertCommitTarget(
 	) {
 		throw new Error("Native directory creation requires an absent baseline and a sealed result");
 	}
-	if (change.kind !== "directory")
+	if (isSandboxFileChange(change))
 		for (const name of [
 			...(change.aliases ?? []),
 			...(change.afterAliases ?? []),
@@ -6949,6 +7028,13 @@ async function assertCommitTarget(
 			if (!path.isAbsolute(name) || !containsFilesystemPath(root, name) || path.resolve(name) === root)
 				throw new Error("file object name escapes workspace");
 		}
+	if (change.kind === "symlink") {
+		await assertNoSymlinkPath(root, path.dirname(target), capture);
+		const existing = await (capture ?? captureFilesystemEntry)(target).catch(ignoreMissing);
+		if (existing?.info && !existing.info.isSymbolicLink())
+			throw new Error(`sandbox symlink target is not a symlink: ${change.resource}`);
+		return;
+	}
 	await assertNoSymlinkPath(root, target, capture);
 }
 export async function readRegularState(
@@ -7012,19 +7098,38 @@ export async function readSandboxDirectoryState(
 		throw error;
 	}
 }
+/** Capture a symlink target without following the link itself. */
+export async function readSandboxSymlinkState(
+	target: string,
+	view?: FilesystemReadView,
+): Promise<SandboxSymlinkState | undefined> {
+	try {
+		const { info, link: linkTarget } = await captureFilesystemEntry(target, undefined, view);
+		if (!info.isSymbolicLink() || linkTarget === undefined)
+			throw new Error(`sandbox resource is not a symlink: ${target}`);
+		return { linkTarget };
+	} catch (error) {
+		if (isMissing(error)) return undefined;
+		throw error;
+	}
+}
 export function matchesSandboxBaseline(
 	change: SandboxWorkspaceChange,
-	state: RegularFileState | SandboxDirectoryState | undefined,
+	state: SandboxBaselineState | undefined,
 ): boolean {
 	if (change.kind === "directory")
 		return change.validationOnly ? !!state === !!change.before : sameSandboxState(state, change.before);
+	if (change.kind === "symlink")
+		return sameSandboxState(state, change.before !== undefined ? { linkTarget: change.before } : undefined);
 	return sameSandboxState(state, change.before && { content: change.before, mode: change.beforeMode ?? 0 });
 }
 export function sameSandboxState(
-	left: RegularFileState | SandboxDirectoryState | undefined,
-	right: RegularFileState | SandboxDirectoryState | undefined,
+	left: SandboxBaselineState | undefined,
+	right: SandboxBaselineState | undefined,
 ): boolean {
 	if (!left || !right) return left === right;
+	if ("linkTarget" in left || "linkTarget" in right)
+		return "linkTarget" in left && "linkTarget" in right && left.linkTarget === right.linkTarget;
 	if ("content" in left || "content" in right)
 		return (
 			"content" in left &&
@@ -7077,7 +7182,7 @@ function assertExistingInputPolicy(change: SandboxWorkspaceChange): void {
 		throw new Error("Created input permissions require authoritative execution");
 }
 function sandboxChangeBytes(change: SandboxWorkspaceChange | undefined): number {
-	return !change || change.kind === "directory"
+	return !change || !isSandboxFileChange(change)
 		? 0
 		: contentMemory(change.before) + contentMemory(change.after);
 }
@@ -7096,11 +7201,13 @@ function ownSandboxChanges(
 		}
 		if (
 			filesystemPathKey(previous.root) !== filesystemPathKey(change.root) ||
-			(previous.kind === "directory") !== (change.kind === "directory") ||
+			(previous.kind ?? "file") !== (change.kind ?? "file") ||
 			previous.validationOnly !== change.validationOnly ||
-			previous.operation !== change.operation ||
-			(previous.kind !== "directory" &&
-				change.kind !== "directory" &&
+			(previous.kind !== "symlink" &&
+				change.kind !== "symlink" &&
+				previous.operation !== change.operation) ||
+			(isSandboxFileChange(previous) &&
+				isSandboxFileChange(change) &&
 				JSON.stringify(projectFileMutation(previous)) !== JSON.stringify(projectFileMutation(change)))
 		) {
 			throw new Error(`inconsistent sandbox baseline: ${change.resource}`);
@@ -7108,15 +7215,17 @@ function ownSandboxChanges(
 		const same =
 			previous.kind === "directory" && change.kind === "directory"
 				? sameSandboxState(previous.before, change.before)
-				: previous.kind !== "directory" &&
-					change.kind !== "directory" &&
-					sameContent(previous.before, change.before) &&
-					(previous.beforeMode === undefined ||
-						change.beforeMode === undefined ||
-						sameExecutableMode(previous.beforeMode, change.beforeMode));
+				: previous.kind === "symlink" && change.kind === "symlink"
+					? previous.before === change.before
+					: isSandboxFileChange(previous) &&
+						isSandboxFileChange(change) &&
+						sameContent(previous.before, change.before) &&
+						(previous.beforeMode === undefined ||
+							change.beforeMode === undefined ||
+							sameExecutableMode(previous.beforeMode, change.beforeMode));
 		if (!same) throw new Error(`inconsistent sandbox baseline: ${change.resource}`);
 		const baseline =
-			previous.kind === "directory"
+			previous.kind === "directory" || previous.kind === "symlink"
 				? { before: previous.before }
 				: {
 						before: previous.before,
@@ -7135,26 +7244,27 @@ function ownSandboxChanges(
 				root: project(change.root),
 				target: project(change.target),
 			};
-			return change.kind === "directory"
-				? {
-						...change,
-						...target,
-						before: change.before && { ...change.before },
-						after: change.after && { ...change.after },
-					}
-				: {
-						...change,
-						...target,
-						...projectFileMutation(change, project),
-						before: ownContent(change.before),
-						after: ownContent(change.after),
-					};
+			if (change.kind === "directory")
+				return {
+					...change,
+					...target,
+					before: change.before && { ...change.before },
+					after: change.after && { ...change.after },
+				};
+			if (change.kind === "symlink") return { ...change, ...target };
+			return {
+				...change,
+				...target,
+				...projectFileMutation(change, project),
+				before: ownContent(change.before),
+				after: ownContent(change.after),
+			};
 		})
 		.sort((left, right) => filesystemPathKey(left.target).localeCompare(filesystemPathKey(right.target)));
 }
 async function restoreChanges(
 	changes: readonly SandboxWorkspaceChange[],
-	baselines: ReadonlyMap<SandboxWorkspaceChange, RegularFileState | SandboxDirectoryState | undefined>,
+	baselines: ReadonlyMap<SandboxWorkspaceChange, SandboxBaselineState | undefined>,
 	view: FilesystemReadView,
 	contents?: ContentChunkPool,
 ): Promise<void> {
@@ -7181,6 +7291,18 @@ async function restoreChanges(
 				}
 				continue;
 			}
+			if (change.kind === "symlink") {
+				const linkState = baseline as SandboxSymlinkState | undefined;
+				if (!linkState) {
+					await unlink(change.target).catch((error) => {
+						if (!isMissing(error)) throw error;
+					});
+				} else {
+					await createParentDirectories(change.root, change.target, view);
+					await replaceSymlink(linkState.linkTarget, change.target);
+				}
+				continue;
+			}
 			const file = baseline as RegularFileState | undefined;
 			if (!file) await rm(change.target, { force: true });
 			else {
@@ -7202,7 +7324,9 @@ async function restoreChanges(
 			const current =
 				change.kind === "directory"
 					? await readSandboxDirectoryState(change.target, undefined, view)
-					: await readRegularState(change.target, undefined, view, contents);
+					: change.kind === "symlink"
+						? await readSandboxSymlinkState(change.target, view)
+						: await readRegularState(change.target, undefined, view, contents);
 			if (!sameSandboxState(current, baseline))
 				throw new Error(`sandbox rollback did not restore: ${change.resource}`);
 		} catch (error) {
@@ -7329,6 +7453,16 @@ async function replaceFile(temporary: string, target: string, mode?: number): Pr
 	await rename(temporary, target);
 	if (mode !== undefined && process.platform !== "win32") await chmod(target, mode);
 }
+async function replaceSymlink(linkTarget: string, target: string): Promise<void> {
+	const temporary = path.join(path.dirname(target), `${SANDBOX_STAGING_FILE_PREFIX}${randomUUID()}.tmp`);
+	await symlink(linkTarget, temporary);
+	try {
+		await rename(temporary, target);
+	} catch (error) {
+		await rm(temporary, { force: true }).catch(() => undefined);
+		throw error;
+	}
+}
 let cachedCodingAgent: Promise<typeof import("@earendil-works/pi-coding-agent")> | undefined;
 /** Root and every proven file name share the native queue; resolved keys give all transactions one strict order. */
 async function withCommitLocks<T>(
@@ -7338,25 +7472,36 @@ async function withCommitLocks<T>(
 ): Promise<T> {
 	if (!changes.length) return run();
 	try {
+		const symlinkTargets = new Set(
+			changes.filter((change) => change.kind === "symlink").map((change) => path.resolve(change.target)),
+		);
 		const names = [
 			...new Set(
 				changes
 					.flatMap((change) => [
 						change.root,
 						change.target,
-						...(change.kind === "directory"
-							? []
-							: [...(change.aliases ?? []), ...(change.object ? [change.object.path] : [])]),
+						...(isSandboxFileChange(change)
+							? [...(change.aliases ?? []), ...(change.object ? [change.object.path] : [])]
+							: []),
 					])
 					.map((name) => path.resolve(name)),
 			),
 		];
 		const resolve = () =>
 			mapFilesystem(names, (name) =>
-				view.realpath(name).catch((error) => {
-					if (isMissing(error) || hasErrorCode(error, "ENOTDIR")) return name;
-					throw error;
-				}),
+				symlinkTargets.has(name)
+					? view
+							.realpath(path.dirname(name))
+							.then((dir) => path.join(dir, path.basename(name)))
+							.catch((error) => {
+								if (isMissing(error) || hasErrorCode(error, "ENOTDIR")) return name;
+								throw error;
+							})
+					: view.realpath(name).catch((error) => {
+							if (isMissing(error) || hasErrorCode(error, "ENOTDIR")) return name;
+							throw error;
+						}),
 			);
 		const keys = await resolve();
 		const { withFileMutationQueue } = await (cachedCodingAgent ??= import("@earendil-works/pi-coding-agent"));
