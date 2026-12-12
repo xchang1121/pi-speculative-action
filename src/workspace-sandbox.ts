@@ -1662,7 +1662,10 @@ function regularStructureTransitions(
 		const current = after.entries.get(relativePath);
 		const kind = previous?.kind ?? current?.kind;
 		if (sameStructureEntry(previous, current, "change")) continue;
-		if ((previous && current && previous.kind !== current.kind) || (kind !== "file" && kind !== "directory"))
+		if (
+			(previous && current && previous.kind !== current.kind) ||
+			(kind !== "file" && kind !== "directory" && kind !== "symlink")
+		)
 			throw new Error(`unsupported_workspace_transition:${relativePath}`);
 		if (kind === "file") paths.push(relativePath);
 	}
@@ -4786,9 +4789,15 @@ export class WorkspaceSandboxService {
 							}
 							if (change.kind === "symlink") {
 								const current = await readSandboxSymlinkState(change.target, view);
-								return sameSandboxState(
-									current,
-									change.after !== undefined ? { linkTarget: change.after } : undefined,
+								const normalized = path.normalize(change.resource);
+								const initialEntry = workspace.initialStructure.entries.get(normalized);
+								const initialMatches =
+									change.after === undefined
+										? initialEntry === undefined
+										: initialEntry?.kind === "symlink" && initialEntry.target === change.after;
+								return (
+									initialMatches &&
+									sameSandboxState(current, change.after !== undefined ? { linkTarget: change.after } : undefined)
 								);
 							}
 							const current = await readRegularState(change.target, undefined, view, workspace.contents);
@@ -4849,7 +4858,7 @@ export class WorkspaceSandboxService {
 				view,
 			);
 			for (const change of changes)
-				if (!change.validationOnly && change.kind !== "directory") {
+				if (!change.validationOnly && isSandboxFileChange(change)) {
 					if (change.after !== undefined) await workspace.pinObject(change.target);
 					workspace.baselineFrontier.set(
 						path.normalize(change.resource),
@@ -6870,7 +6879,12 @@ function createOverlayStructureCapture(
 			layered: true,
 			visitEntry: (relative) => !isSnapshotExcluded(slash(relative)),
 			observeStat: (relative, stat) => {
-				if (!stat.isDirectory() && !stat.isFile() && !(stat.isCharacterDevice() && stat.rdev === 0n))
+				if (
+					!stat.isDirectory() &&
+					!stat.isFile() &&
+					!stat.isSymbolicLink() &&
+					!(stat.isCharacterDevice() && stat.rdev === 0n)
+				)
 					throw new Error(`unsupported OverlayFS upper inode: ${relative}`);
 			},
 		},

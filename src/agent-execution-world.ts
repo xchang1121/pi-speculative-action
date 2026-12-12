@@ -903,10 +903,7 @@ export function resourceSnapshotBranch<Outcome extends WorldOutput<ToolSettlemen
 			if (!owned) return [];
 			const removed = invalidateResourceInputs(owned, paths);
 			if (!removed.length) return removed;
-			const remaining = new Set(
-				owned.flatMap((token) => token.view?.resources.map((input) => input.path) ?? []),
-			);
-			return removed.filter((target) => !remaining.has(target));
+			return removed.filter((target) => !owned!.some((token) => token.view?.hasResource(target)));
 		},
 		inputResources: version.view && versions.flatMap((token) => token.view?.resources ?? []),
 		inputPayloads: versions.some(

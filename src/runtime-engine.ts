@@ -938,7 +938,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					entry === exclude ||
 					(exclude && this.isDescendant(entry, exclude)) ||
 					entry.pins ||
-					entry.partialOnly ||
+					(softPartial && entry.partialOnly) ||
 					this.effectiveParent(entry) ||
 					entry.route.reuse !== "exclusive_branch" ||
 					(entry.startedAt ?? Infinity) >= cutoff
