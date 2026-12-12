@@ -100,7 +100,6 @@ import {
 	settledFilesystemStat,
 	settleFilesystem,
 	sharedWalk,
-	FILESYSTEM_METADATA_FIELDS as SNAPSHOT_METADATA_FIELDS,
 	withFilesystemReadView,
 	withRetainedFilesystemReadView,
 } from "./filesystem-evidence.ts";
@@ -934,6 +933,7 @@ export function diffWorkspaceStructures(
 	projection: ExecutionPathProjection,
 ): WorkspaceTransactionDiff {
 	if (!before.complete || !after.complete) return { effects: [], complete: false, reason: "snapshot_limit" };
+	if (before === after && deltas.length === 0) return { effects: Object.freeze([]), complete: true };
 	const rootReason = changedRootMetadata(before.entries.get(""), after.entries.get(""));
 	if (rootReason) return { effects: [], complete: false, reason: rootReason };
 	const byPath = new Map<string, WorkspaceRegularDelta>();
@@ -959,17 +959,27 @@ export function diffWorkspaceStructures(
 		byPath.set(relativePath, delta);
 	}
 	const effects: WorkspaceTransactionEffect[] = [];
-	const names = [...new Set([...before.entries.keys(), ...after.entries.keys(), ...byPath.keys()])].sort();
-	const anchors = (snapshot: WorkspaceStructureSnapshot) => {
+	const changedNames = new Set<string>(byPath.keys());
+	if (before !== after) {
+		for (const [name, entry] of after.entries) {
+			if (name && before.entries.get(name) !== entry) changedNames.add(name);
+		}
+		for (const name of before.entries.keys()) {
+			if (name && !after.entries.has(name)) changedNames.add(name);
+		}
+	}
+	const names = [...changedNames].sort();
+	const buildAnchors = (snapshot: WorkspaceStructureSnapshot) => {
 		const result = new Map<string, string>();
-		for (const name of names) {
+		for (const name of [...snapshot.entries.keys()].sort()) {
+			if (!name) continue;
 			const entry = snapshot.entries.get(name);
 			if (entry?.kind === "file" && entry.object && !result.has(entry.object)) result.set(entry.object, name);
 		}
 		return result;
 	};
-	const originals = anchors(before);
-	const results = anchors(after);
+	let originals: Map<string, string> | undefined;
+	let results: Map<string, string> | undefined;
 	for (const relativePath of names) {
 		if (!relativePath) continue;
 		const previous = before.entries.get(relativePath);
@@ -996,6 +1006,8 @@ export function diffWorkspaceStructures(
 						.sort(),
 				};
 			if (current?.kind === "file" && current.object) {
+				originals ??= buildAnchors(before);
+				results ??= buildAnchors(after);
 				const original = originals.get(current.object);
 				const anchor = original ?? results.get(current.object)!;
 				if (original !== undefined || anchor !== relativePath) {
@@ -1681,9 +1693,7 @@ interface ShieldedOverlayEntry {
 	readonly isDir: boolean;
 	readonly sourceIno: bigint;
 	readonly expectedNlink: bigint;
-	midJson: string;
-	afterInoJson: string;
-	endJson: string;
+	physBin: Buffer;
 	readonly digestSuffix: string;
 	readonly changeTimeMs: number;
 }
@@ -2836,6 +2846,7 @@ export class WorkspaceSandboxService {
 		native: boolean,
 		signal?: AbortSignal,
 		cursorClean = false,
+		knownSourceStats?: ReadonlyMap<string, BigIntStats>,
 	) {
 		const preseeded = await collectPreseededOverlayStats(
 			sourceRoot,
@@ -2848,6 +2859,7 @@ export class WorkspaceSandboxService {
 			(rel, liveStat) => refreshLiveOverlayAtime(input.original, input.liveOverlayCache, rel, liveStat),
 			cursorClean,
 			base.primedDirs,
+			knownSourceStats,
 		);
 		if (signal?.aborted) return undefined;
 		const metadata = await preserveLiveOverlayMetadata(
@@ -2955,7 +2967,14 @@ export class WorkspaceSandboxService {
 			for (const [rel, expectedAtime] of staged.finalizedArmedSrc) {
 				const yieldPromise = slice();
 				if (yieldPromise) await yieldPromise;
-				if (lstatSync(path.join(sourceRoot, rel), { bigint: true }).atimeNs !== expectedAtime) return false;
+				const curSrc = lstatSync(path.join(sourceRoot, rel), { bigint: true });
+				if (curSrc.atimeNs !== expectedAtime) {
+					const orig = staged.baseline.original.get(rel);
+					if (orig && sameFilesystemIdentity(orig, curSrc)) {
+						refreshLiveOverlayAtime(staged.baseline.original, staged.baseline.liveOverlayCache, rel, curSrc);
+					}
+					return false;
+				}
 			}
 		}
 		if (staged.finalizedArmedShield?.size) {
@@ -2995,9 +3014,9 @@ export class WorkspaceSandboxService {
 		const shieldFilePolicy = shieldRootSample ? mountAtimePolicy(shieldRootSample, false) : 0;
 		const shieldDirPolicy = shieldRootSample ? mountAtimePolicy(shieldRootSample, true) : 0;
 		const beforeSec = BigInt(Math.floor(Date.now() / 1000));
-		let beforeSrcAtimes: Map<string, bigint> | undefined;
+		let beforeSrcStats: Map<string, BigIntStats> | undefined;
 		if (mounted.atimeShield?.entries.size) {
-			beforeSrcAtimes = new Map();
+			beforeSrcStats = new Map();
 			const slice = createEventLoopSlice(signal);
 			for (const [rel, entry] of mounted.atimeShield.entries) {
 				const cachedSrc = cachedBaseline.original.get(rel);
@@ -3005,7 +3024,7 @@ export class WorkspaceSandboxService {
 					continue;
 				const yieldPromise = slice();
 				if (yieldPromise) await yieldPromise;
-				beforeSrcAtimes.set(rel, lstatSync(path.join(sourceRoot, rel), { bigint: true }).atimeNs);
+				beforeSrcStats.set(rel, lstatSync(path.join(sourceRoot, rel), { bigint: true }));
 			}
 		}
 		const finalized = await this.finalizeLiveOverlay(
@@ -3019,6 +3038,7 @@ export class WorkspaceSandboxService {
 			true,
 			signal,
 			true,
+			beforeSrcStats,
 		);
 		const postDelta = versions.changesSince(cursor);
 		if (
@@ -3036,12 +3056,13 @@ export class WorkspaceSandboxService {
 		if (finalizedRootAtimeNs !== beforeRootAtimeNs) prefinalized = undefined;
 		let finalizedArmedSrc: Map<string, bigint> | undefined;
 		let finalizedArmedShield: Map<string, readonly [string, bigint]> | undefined;
-		if (prefinalized && mounted.atimeShield?.entries.size && beforeSrcAtimes) {
+		if (prefinalized && mounted.atimeShield?.entries.size && beforeSrcStats) {
 			finalizedArmedSrc = new Map();
 			finalizedArmedShield = new Map();
 			const slice = createEventLoopSlice(signal);
 			for (const [rel, entry] of mounted.atimeShield.entries) {
-				const checkSrc = beforeSrcAtimes.has(rel);
+				const beforeStat = beforeSrcStats.get(rel);
+				const checkSrc = beforeStat !== undefined;
 				const shieldPolicy = entry.isDir ? shieldDirPolicy : shieldFilePolicy;
 				const checkShield = Boolean(entry.shieldPath && !isRelatimeDisarmed(entry.shieldStat, shieldPolicy, afterSec));
 				if (!checkSrc && !checkShield) continue;
@@ -3049,7 +3070,7 @@ export class WorkspaceSandboxService {
 				if (yieldPromise) await yieldPromise;
 				if (checkSrc) {
 					const curSrc = lstatSync(path.join(sourceRoot, rel), { bigint: true });
-					if (curSrc.atimeNs !== beforeSrcAtimes.get(rel)) {
+					if (curSrc.atimeNs !== beforeStat.atimeNs) {
 						prefinalized = undefined;
 						finalizedArmedSrc = undefined;
 						finalizedArmedShield = undefined;
@@ -4849,9 +4870,64 @@ async function captureSnapshotMetadata(sourceRoot: string, copiedRoot = sourceRo
 		return original;
 	});
 }
-const META_DEV_INDEX = SNAPSHOT_METADATA_FIELDS.indexOf("dev");
-const META_INO_INDEX = SNAPSHOT_METADATA_FIELDS.indexOf("ino");
-const META_BLKSIZE_INDEX = SNAPSHOT_METADATA_FIELDS.indexOf("blksize");
+const METADATA_BINARY_MAGIC = Buffer.from([0x50, 0x49, 0x4d, 0x44, 0x01, 0x00, 0x00, 0x00]);
+const METADATA_BINARY_HEADER_BYTES = 32;
+const METADATA_BINARY_STAT_BYTES = 144;
+const METADATA_BINARY_ROW_BYTES = METADATA_BINARY_STAT_BYTES * 2 + 1;
+const METADATA_TAG_OVERLAY_FILE = 0x80;
+const METADATA_TAG_OVERLAY_DIR = 0x81;
+const METADATA_INO_BYTE_OFFSET = 8;
+
+function writeMetadataStat(
+	buf: Buffer,
+	offset: number,
+	stat: BigIntStats,
+	nlinkOverride?: bigint,
+): void {
+	buf.writeBigUInt64LE(stat.dev, offset);
+	buf.writeBigUInt64LE(stat.ino, offset + METADATA_INO_BYTE_OFFSET);
+	buf.writeBigUInt64LE(stat.mode, offset + 16);
+	buf.writeBigUInt64LE(nlinkOverride ?? stat.nlink, offset + 24);
+	buf.writeBigUInt64LE(stat.uid, offset + 32);
+	buf.writeBigUInt64LE(stat.gid, offset + 40);
+	buf.writeBigUInt64LE(stat.rdev, offset + 48);
+	buf.writeBigUInt64LE(stat.size, offset + 56);
+	buf.writeBigUInt64LE(stat.blksize, offset + 64);
+	buf.writeBigUInt64LE(stat.blocks, offset + 72);
+	buf.writeBigUInt64LE(BigInt.asUintN(64, stat.atimeNs), offset + 80);
+	buf.writeBigInt64LE(BigInt.asIntN(64, stat.atimeNs >> 64n), offset + 88);
+	buf.writeBigUInt64LE(BigInt.asUintN(64, stat.mtimeNs), offset + 96);
+	buf.writeBigInt64LE(BigInt.asIntN(64, stat.mtimeNs >> 64n), offset + 104);
+	buf.writeBigUInt64LE(BigInt.asUintN(64, stat.ctimeNs), offset + 112);
+	buf.writeBigInt64LE(BigInt.asIntN(64, stat.ctimeNs >> 64n), offset + 120);
+	buf.writeBigUInt64LE(BigInt.asUintN(64, stat.birthtimeNs), offset + 128);
+	buf.writeBigInt64LE(BigInt.asIntN(64, stat.birthtimeNs >> 64n), offset + 136);
+}
+
+function writeMetadataBinaryHeader(
+	buf: Buffer,
+	count: number,
+	defaultFilePolicy: number,
+	defaultDirPolicy: number,
+	defaultDev: bigint,
+	defaultBlksize: bigint,
+): void {
+	METADATA_BINARY_MAGIC.copy(buf, 0);
+	buf.writeUInt32LE(count, 8);
+	buf[12] = defaultFilePolicy;
+	buf[13] = defaultDirPolicy;
+	buf.writeUInt16LE(0, 14);
+	buf.writeBigUInt64LE(defaultDev, 16);
+	buf.writeBigUInt64LE(defaultBlksize, 24);
+}
+
+function writeBufferSyncFull(fd: number, buf: Buffer, length: number): void {
+	let written = 0;
+	while (written < length) {
+		written += writeSync(fd, buf, written, length - written);
+	}
+}
+
 function buildShieldedEntry(
 	shieldStat: BigIntStats,
 	isDir: boolean,
@@ -4859,13 +4935,12 @@ function buildShieldedEntry(
 	expectedNlink: bigint = shieldStat.nlink,
 	shieldPath = "",
 ): ShieldedOverlayEntry {
-	const fields = SNAPSHOT_METADATA_FIELDS.map((f) => JSON.stringify(String(f === "nlink" ? expectedNlink : shieldStat[f])));
+	const physBin = Buffer.allocUnsafe(METADATA_BINARY_STAT_BYTES);
+	writeMetadataStat(physBin, 0, shieldStat, expectedNlink);
 	const ctimeMs = statMilliseconds(shieldStat, "ctime");
 	return {
 		shieldStat, shieldPath, isDir, sourceIno, expectedNlink,
-		midJson: fields.slice(META_DEV_INDEX + 1, META_BLKSIZE_INDEX).join(","),
-		afterInoJson: fields.slice(META_INO_INDEX + 1, META_BLKSIZE_INDEX).join(","),
-		endJson: fields.slice(META_BLKSIZE_INDEX + 1).join(","),
+		physBin,
 		digestSuffix: `:${shieldStat.ino}:${ctimeMs}:${statMilliseconds(shieldStat, "mtime")}:${shieldStat.mode}:${shieldStat.size}:${expectedNlink}:${filesystemModeType(shieldStat.mode)}`,
 		changeTimeMs: ctimeMs,
 	};
@@ -5217,9 +5292,7 @@ interface LiveOverlayMetaTemplate {
 	readonly physicalNlink: bigint;
 	readonly isDir: boolean;
 	readonly srcDevIno: string;
-	readonly midJson: string;
-	readonly endJson: string;
-	readonly srcJson: string;
+	readonly binRow: Buffer;
 }
 interface LiveOverlayDigestTemplate {
 	readonly suffix: string;
@@ -5229,13 +5302,6 @@ interface LiveOverlayBaselineCache {
 	readonly modes: ReadonlyMap<string, number>;
 	readonly rowsByIno: ReadonlyMap<bigint, LiveOverlayMetaTemplate>;
 	readonly digestTemplates: ReadonlyMap<string, LiveOverlayDigestTemplate>;
-}
-function serializeMetadataRow(physical: BigIntStats, source: BigIntStats, policy: number): string {
-	return JSON.stringify([
-		SNAPSHOT_METADATA_FIELDS.map((field) => String(physical[field])),
-		SNAPSHOT_METADATA_FIELDS.map((field) => String(source[field])),
-		policy,
-	]);
 }
 function refreshLiveOverlayAtime(
 	original: ReadonlyMap<string, BigIntStats>,
@@ -5253,22 +5319,18 @@ function refreshLiveOverlayAtime(
 	}
 }
 function liveOverlayMetaTemplate(source: BigIntStats, physicalNlink: bigint = source.nlink): LiveOverlayMetaTemplate {
-	const srcFields = SNAPSHOT_METADATA_FIELDS.map((field) => JSON.stringify(String(source[field])));
-	const physFields =
-		physicalNlink === source.nlink
-			? srcFields
-			: SNAPSHOT_METADATA_FIELDS.map((field) =>
-					JSON.stringify(String(field === "nlink" ? physicalNlink : source[field])),
-				);
+	const isDir = source.isDirectory();
+	const binRow = Buffer.allocUnsafe(METADATA_BINARY_ROW_BYTES);
+	writeMetadataStat(binRow, 0, source, physicalNlink);
+	writeMetadataStat(binRow, METADATA_BINARY_STAT_BYTES, source);
+	binRow[METADATA_BINARY_ROW_BYTES - 1] = isDir ? METADATA_TAG_OVERLAY_DIR : METADATA_TAG_OVERLAY_FILE;
 	return {
 		ino: source.ino,
 		source,
 		physicalNlink,
-		isDir: source.isDirectory(),
+		isDir,
 		srcDevIno: `${source.dev}:${source.ino}`,
-		midJson: physFields.slice(META_DEV_INDEX + 1, META_BLKSIZE_INDEX).join(","),
-		endJson: physFields.slice(META_BLKSIZE_INDEX + 1).join(","),
-		srcJson: `[${srcFields.join(",")}]`,
+		binRow,
 	};
 }
 function liveOverlayDigestTemplate(source: BigIntStats): LiveOverlayDigestTemplate {
@@ -5411,6 +5473,7 @@ async function collectPreseededOverlayStats(
 	onLiveAtime?: (resource: string, stat: BigIntStats) => void,
 	cursorClean = false,
 	primedDirs?: Set<string>,
+	knownSourceStats?: ReadonlyMap<string, BigIntStats>,
 ): Promise<
 	| {
 			readonly stats: ReadonlyMap<bigint, BigIntStats>;
@@ -5512,7 +5575,7 @@ async function collectPreseededOverlayStats(
 				if (yieldPromise) await yieldPromise;
 				let curSrc: BigIntStats | undefined = src;
 				if (!srcDisarmed) {
-					curSrc = localLstat(path.join(sourceRoot, rel));
+					curSrc = knownSourceStats?.get(rel) ?? localLstat(path.join(sourceRoot, rel));
 					if (!curSrc || !sameFilesystemIdentity(src, curSrc)) continue;
 					if (curSrc.atimeNs !== src.atimeNs) {
 						liveSourcesByIno.set(src.ino, curSrc);
@@ -5525,9 +5588,7 @@ async function collectPreseededOverlayStats(
 					if (curShield && curShield.ino === entry.shieldStat.ino && curShield.atimeNs !== entry.shieldStat.atimeNs) {
 						const refreshed = buildShieldedEntry(curShield, entry.isDir, entry.sourceIno, entry.expectedNlink, entry.shieldPath);
 						entry.shieldStat = refreshed.shieldStat;
-						entry.midJson = refreshed.midJson;
-						entry.afterInoJson = refreshed.afterInoJson;
-						entry.endJson = refreshed.endJson;
+						entry.physBin = refreshed.physBin;
 					}
 				}
 				if (entry.isDir && curSrc.nlink !== entry.expectedNlink) {
@@ -5572,8 +5633,6 @@ async function preserveLiveOverlayMetadata(
 	const atimePolicy = parseMountAtimePolicy(mounts);
 	const overlayDev = overlayRootStat.dev;
 	const overlayBlksize = overlayRootStat.blksize;
-	const overlayDevStr = String(overlayDev);
-	const overlayBlksizeStr = String(overlayBlksize);
 	const fileAtimePolicy = atimePolicy(sourceRoot, false);
 	const dirAtimePolicy = atimePolicy(sourceRoot, true);
 	const cachedRootSource = original.get("")!;
@@ -5594,32 +5653,26 @@ async function preserveLiveOverlayMetadata(
 			? currentRootSource
 			: cachedRootSource;
 	if (rootSource.atimeNs !== cachedRootSource.atimeNs) refreshLiveOverlayAtime(original, cache, "", rootSource);
-	const rootPhysKey = `${overlayDevStr}:${overlayRootStat.ino}`;
+	const rootPhysKey = `${overlayDev}:${overlayRootStat.ino}`;
 	const extraMappings = new Map<string, [BigIntStats, BigIntStats, number]>();
 	if (native) extraMappings.set(rootPhysKey, [overlayRootStat, rootSource, dirAtimePolicy]);
 	const image = native ? path.join(processRoot, "metadata.json") : undefined;
 	const tempImage = image ? `${image}.tmp.${randomUUID()}` : undefined;
-	const metaChunkLimit = WORKSPACE_SANDBOX_CACHE_POLICY.syncMaterializeAsyncChunkMaxBytes;
-	let metaFd = tempImage
-		? openSync(tempImage, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL, 0o600)
-		: -1;
-	let metaChunk = "";
+	const maxRows = 3 + cache.rowsByIno.size + (synthesizedShield ? synthesizedShield.bySourceIno.size : 0);
+	const metaBuf = image ? Buffer.allocUnsafe(METADATA_BINARY_HEADER_BYTES + maxRows * METADATA_BINARY_ROW_BYTES) : undefined;
+	let metaOffset = METADATA_BINARY_HEADER_BYTES;
 	let metaCount = 0;
-	const flushMeta = (force = false) => {
-		if (metaFd < 0 || (!force && metaChunk.length < metaChunkLimit)) return;
-		if (metaChunk.length) {
-			writeSync(metaFd, metaChunk, undefined, "utf8");
-			metaChunk = "";
-		}
-	};
-	const appendMetaRow = (row: string) => {
-		if (metaFd < 0) return;
-		metaChunk += metaCount === 0 ? `[${row}` : `,${row}`;
+	const appendExplicitRow = (physical: BigIntStats, source: BigIntStats, policy: number) => {
+		if (!metaBuf) return;
+		writeMetadataStat(metaBuf, metaOffset, physical);
+		writeMetadataStat(metaBuf, metaOffset + METADATA_BINARY_STAT_BYTES, source);
+		metaBuf[metaOffset + METADATA_BINARY_ROW_BYTES - 1] = policy;
+		metaOffset += METADATA_BINARY_ROW_BYTES;
 		metaCount++;
-		flushMeta();
 	};
+	let metaFd = -1;
 	try {
-		if (native) appendMetaRow(serializeMetadataRow(overlayRootStat, rootSource, dirAtimePolicy));
+		if (native) appendExplicitRow(overlayRootStat, rootSource, dirAtimePolicy);
 		const metaSlice = createEventLoopSlice(signal);
 		for (const row of cache.rowsByIno.values()) {
 			const yieldPromise = metaSlice();
@@ -5632,56 +5685,62 @@ async function preserveLiveOverlayMetadata(
 				const effectiveSource = liveSourcesByIno?.get(row.ino) ?? row.source;
 				if (native) {
 					extraMappings.set(physKey, [preseeded, effectiveSource, policy]);
-					appendMetaRow(serializeMetadataRow(preseeded, effectiveSource, policy));
+					appendExplicitRow(preseeded, effectiveSource, policy);
 				}
 				continue;
 			}
 			const shielded = synthesizedShield?.bySourceIno.get(row.ino);
 			if (shielded) {
-				if (native) {
+				if (metaBuf) {
 					const liveSrc = liveSourcesByIno?.get(row.ino);
-					const srcJson = liveSrc
-						? JSON.stringify(SNAPSHOT_METADATA_FIELDS.map((field) => String(liveSrc[field])))
-						: row.srcJson;
+					const tag = row.isDir ? METADATA_TAG_OVERLAY_DIR : METADATA_TAG_OVERLAY_FILE;
 					if (shielded.shieldStat.ino !== overlayRootStat.ino) {
-						appendMetaRow(
-							`[["${overlayDevStr}",${shielded.midJson},"${overlayBlksizeStr}",${shielded.endJson}],${srcJson},${policy}]`,
-						);
+						shielded.physBin.copy(metaBuf, metaOffset);
+						if (liveSrc) writeMetadataStat(metaBuf, metaOffset + METADATA_BINARY_STAT_BYTES, liveSrc);
+						else row.binRow.copy(metaBuf, metaOffset + METADATA_BINARY_STAT_BYTES, METADATA_BINARY_STAT_BYTES, METADATA_BINARY_STAT_BYTES * 2);
+						metaBuf[metaOffset + METADATA_BINARY_ROW_BYTES - 1] = tag;
+						metaOffset += METADATA_BINARY_ROW_BYTES;
+						metaCount++;
 					}
 					// fuse-overlayfs can expose a shielded lower entry under its underlying source inode after readdir;
 					// map both (overlayDev, shieldIno) and (overlayDev, sourceIno) to the same shield physical metadata.
 					if (row.ino !== shielded.shieldStat.ino && row.ino !== overlayRootStat.ino) {
-						appendMetaRow(
-							`[["${overlayDevStr}","${row.ino}",${shielded.afterInoJson},"${overlayBlksizeStr}",${shielded.endJson}],${srcJson},${policy}]`,
-						);
+						shielded.physBin.copy(metaBuf, metaOffset);
+						metaBuf.writeBigUInt64LE(row.ino, metaOffset + METADATA_INO_BYTE_OFFSET);
+						if (liveSrc) writeMetadataStat(metaBuf, metaOffset + METADATA_BINARY_STAT_BYTES, liveSrc);
+						else row.binRow.copy(metaBuf, metaOffset + METADATA_BINARY_STAT_BYTES, METADATA_BINARY_STAT_BYTES, METADATA_BINARY_STAT_BYTES * 2);
+						metaBuf[metaOffset + METADATA_BINARY_ROW_BYTES - 1] = tag;
+						metaOffset += METADATA_BINARY_ROW_BYTES;
+						metaCount++;
 					}
 				}
 				continue;
 			}
 			if (row.ino === overlayRootStat.ino) continue;
-			if (native) {
-				appendMetaRow(
-					`[["${overlayDevStr}",${row.midJson},"${overlayBlksizeStr}",${row.endJson}],${row.srcJson},${policy}]`,
-				);
+			if (metaBuf) {
+				row.binRow.copy(metaBuf, metaOffset);
+				metaOffset += METADATA_BINARY_ROW_BYTES;
+				metaCount++;
 			}
 		}
-		if (image) {
+		if (image && tempImage && metaBuf) {
 			const upperStat = pinSync ? pinSync(upperRoot) : await pin!(upperRoot);
 			if (upperStat.dev !== overlayDev || upperStat.ino !== overlayRootStat.ino) {
 				const upperKey = `${upperStat.dev}:${upperStat.ino}`;
 				extraMappings.set(upperKey, [upperStat, rootSource, dirAtimePolicy]);
-				appendMetaRow(serializeMetadataRow(upperStat, rootSource, dirAtimePolicy));
+				appendExplicitRow(upperStat, rootSource, dirAtimePolicy);
 			}
 			const parentPhysical = pinSync ? pinSync(path.dirname(overlayRoot)) : await pin!(path.dirname(overlayRoot));
 			const parentSource = await withFilesystemReadView(undefined, (view) => view.stat(path.dirname(sourceRoot)));
 			const parentPolicy = atimePolicy(path.dirname(sourceRoot), true);
 			extraMappings.set(`${parentPhysical.dev}:${parentPhysical.ino}`, [parentPhysical, parentSource, parentPolicy]);
-			appendMetaRow(serializeMetadataRow(parentPhysical, parentSource, parentPolicy));
-			metaChunk += metaCount === 0 ? "[]" : "]";
-			flushMeta(true);
+			appendExplicitRow(parentPhysical, parentSource, parentPolicy);
+			writeMetadataBinaryHeader(metaBuf, metaCount, fileAtimePolicy, dirAtimePolicy, overlayDev, overlayBlksize);
+			metaFd = openSync(tempImage, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL, 0o600);
+			writeBufferSyncFull(metaFd, metaBuf, metaOffset);
 			closeSync(metaFd);
 			metaFd = -1;
-			if (tempImage) renameSync(tempImage, image);
+			renameSync(tempImage, image);
 		}
 	} catch (error) {
 		if (metaFd >= 0) {
@@ -5982,14 +6041,16 @@ async function preserveSnapshotMetadata(
 			await withFilesystemReadView(undefined, (view) => view.stat(path.dirname(sourceRoot))),
 			atimePolicy(path.dirname(sourceRoot), true),
 		]);
-		await writeFile(
-			image,
-			JSON.stringify(rows.map(([physical, source, policy]) => [
-				...[physical, source].map((stat) => SNAPSHOT_METADATA_FIELDS.map((field) => String(stat[field]))),
-				policy,
-			])),
-			{ flag: "wx", mode: 0o600 },
-		);
+		const buf = Buffer.allocUnsafe(METADATA_BINARY_HEADER_BYTES + rows.length * METADATA_BINARY_ROW_BYTES);
+		writeMetadataBinaryHeader(buf, rows.length, 0, 0, 0n, 0n);
+		let off = METADATA_BINARY_HEADER_BYTES;
+		for (const [physical, source, policy] of rows) {
+			writeMetadataStat(buf, off, physical);
+			writeMetadataStat(buf, off + METADATA_BINARY_STAT_BYTES, source);
+			buf[off + METADATA_BINARY_ROW_BYTES - 1] = policy;
+			off += METADATA_BINARY_ROW_BYTES;
+		}
+		await writeFile(image, buf, { flag: "wx", mode: 0o600 });
 	}
 	return {
 		image, mounts, mappings: new Map(rows.map((row) => [`${row[0].dev}:${row[0].ino}`, row])), pinnedByResource,
