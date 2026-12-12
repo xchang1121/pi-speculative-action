@@ -4578,7 +4578,9 @@ export class WorkspaceSandboxService {
 				if (relative === undefined) throw new Error("checkpoint object escapes workspace");
 				return path.resolve(workspace.sandboxRoot, relative);
 			});
-			// Allocation may precede commit: prove the resulting bytes, namespace and times before skipping an adopted root.
+			// Allocation may precede commit: prove the resulting bytes, namespace, times and initialStructure
+			// before skipping an adopted root, and still record verified file states in baselineFrontier.
+			const verifiedCommitted = new Map<string, { readonly target: string; readonly hasAfter: boolean; readonly state: RegularFileState | undefined }>();
 			if (
 				ancestor.committed &&
 				(
@@ -4598,8 +4600,18 @@ export class WorkspaceSandboxService {
 									change.afterAliases ?? (change.operation ? change.aliases : undefined) ?? [change.target],
 									current?.identity,
 								);
-							return (
-								sameSandboxState(
+							const normalized = path.normalize(change.resource);
+							const initialEntry = workspace.initialStructure.entries.get(normalized);
+							const initialMatches =
+								change.after === undefined
+									? initialEntry === undefined
+									: initialEntry?.kind === "file" &&
+										current !== undefined &&
+										initialEntry.size === current.content.byteLength &&
+										(!current.identity || initialEntry.changeDigest === statChangeDigest(current.identity));
+							if (
+								!initialMatches ||
+								!sameSandboxState(
 									current,
 									change.after === undefined
 										? undefined
@@ -4607,16 +4619,28 @@ export class WorkspaceSandboxService {
 												content: change.after,
 												mode: change.afterMode ?? change.beforeMode ?? 0,
 											},
-								) &&
-								(process.platform !== "linux" ||
-									change.afterModified === undefined ||
-									String(current?.identity?.mtimeNs) === change.afterModified)
-							);
+								) ||
+								(process.platform === "linux" &&
+									change.afterModified !== undefined &&
+									String(current?.identity?.mtimeNs) !== change.afterModified)
+							)
+								return false;
+							verifiedCommitted.set(normalized, {
+								target: change.target,
+								hasAfter: change.after !== undefined,
+								state: current,
+							});
+							return true;
 						},
 					).catch(() => [false])
 				).every(Boolean)
-			)
+			) {
+				for (const [normalized, item] of verifiedCommitted) {
+					if (item.hasAfter) await workspace.pinObject(item.target);
+					workspace.baselineFrontier.set(normalized, item.state);
+				}
 				continue;
+			}
 			await this.commit(
 				{
 					output: { result: { content: [], details: {} }, isError: false },
@@ -6490,7 +6514,7 @@ async function createWorkspaceTransactionDriver(
 	return { begin, dispose };
 }
 /** Remove a tree this process owns, whatever modes a command left in it: a directory without owner write or search keeps its entries. */
-const removeOwnedTree = async (target: string): Promise<void> => {
+export const removeOwnedTree = async (target: string): Promise<void> => {
 	if (!isForegroundPriority()) await waitForForegroundDrain();
 	if (process.platform !== "win32") {
 		try {

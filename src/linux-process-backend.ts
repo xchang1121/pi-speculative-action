@@ -222,6 +222,7 @@ import {
 	captureWorkspaceStructureEntry,
 	ExecutionPathProjection,
 	projectFileMutation,
+	removeOwnedTree,
 	sandboxWorkspaceChanges,
 	snapshotDependency,
 	workspaceInputDigest,
@@ -2180,7 +2181,7 @@ export class LinuxProcessReuseBackend {
 		await using allocation = new LeaseScope();
 		let committed = false;
 		allocation.defer(() =>
-			committed ? undefined : rm(processRoot, { recursive: true, force: true }).catch(() => undefined),
+			committed ? undefined : removeOwnedTree(processRoot).catch(() => undefined),
 		);
 		const boundary = await this.heldBoundary();
 		const deniedPaths = sensitivePaths(this.options.storeRoot, this.options.deniedPaths).filter(
@@ -4255,6 +4256,7 @@ export class LinuxProcessReuseBackend {
 				aliasKey,
 				silentStderrKey,
 				scope,
+				join: false,
 				signal: process.signal,
 				lookup: (live, excludedCertificates, artifacts) =>
 					this.plan(weakKeys, prototype.executablePath, projection, accepted, {

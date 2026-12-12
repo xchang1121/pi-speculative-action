@@ -14,7 +14,7 @@ import { createLinuxProcessBenchmark, holdOwnedProcessPublication, patternProces
 
 type Scenario = { readonly first: string; readonly next: string; readonly actual?: string; readonly think?: number; readonly detour?: string; readonly during?: string; readonly reuse: boolean };
 const SCENARIOS: Record<string, Scenario> = {
-	"running, a later turn": { first: "ls", next: "./slow b.txt", detour: "cat c.txt", think: 100, reuse: true },
+	"settled, a later turn": { first: "ls", next: "./slow b.txt", detour: "cat c.txt", reuse: true },
 };
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -91,19 +91,24 @@ test.skipIf(process.platform !== "linux")("reuse chain", { timeout: 3_600_000 },
 				["b.txt", "gamma\n"],
 				["c.txt", "c\n"],
 			],
-			"3500000000",
+			"600000000",
 		);
 		await using _cleanup = onExit(async () => {
 			await host.dispose();
 			await fixture.dispose();
 		});
 		await step("measured-a", scenario.first, 0, undefined, scenario.next);
-		if (scenario.detour) await step("detour", scenario.detour, scenario.think ?? 4000);
+		if (scenario.detour) await step("detour", scenario.detour, 0);
 		const command = (scenario.actual ?? scenario.next).replace("WORKSPACE", workspace);
 		const measured = await step(
 			"measured",
 			command,
-			scenario.detour ? 100 : (scenario.think ?? 4000),
+			() =>
+				expect
+					.poll(() => events.some((e) => e.type === "candidate" && e.turnID === "measured-a" && e.state.status === "succeeded"), {
+						timeout: 15_000,
+					})
+					.toBe(true),
 			scenario.during,
 		);
 		const started = performance.now();

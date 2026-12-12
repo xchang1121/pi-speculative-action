@@ -661,7 +661,7 @@ test("handles unadoptable exclusive branches, preserves active parent branches, 
 		expect(host.actors.at(-1)?.computation?.hiddenComputeMs).toBeGreaterThan(0);
 	} finally { await host.dispose(); await sandbox.dispose(); }
 });
-test("exclusive_branch enforces preparation/unadoptable fast-abort, in-flight join, and peer dedup", async () => {
+test("exclusive_branch skips unsettled unbounded runs, adopts settled runs and in-flight writes, and suppresses unadoptable keys", async () => {
 	const route: SpeculativeExecutionRoute = {
 		backend: "linux_process_reuse",
 		fingerprint: "sandbox",
@@ -669,32 +669,23 @@ test("exclusive_branch enforces preparation/unadoptable fast-abort, in-flight jo
 		isolation: "runtime_sandbox",
 		reuse: "exclusive_branch",
 	};
-	const gates = { running: gated(), unadopt: gated(), prep: gated(), prepRace: gated() };
+	const gates = { running: gated(), write: gated(), unadopt: gated() };
 	const rejections: string[] = [];
 	const session = new LocalExecutionSession<string>({
 		settings: () => ({ maxConcurrentActions: 4, resourceCacheMaxEntries: 16, resourceCacheMaxBytes: 4096 }),
 		key: async (call) => PI_ACTION_SEMANTICS.buildKey(call.tool, call.input, process.cwd(), undefined, { fingerprint: "sandbox" }),
+		effect: (key) => PI_ACTION_SEMANTICS.effect(key),
 		route: async () => route,
 		authorize: async () => ({ ok: true }),
 		capture: async () => undefined,
-		native: async (call) => `native:${(call.input as { command: string }).command}`,
+		native: async (call) => `native:${call.tool}:${(call.input as { command?: string; path?: string }).command ?? (call.input as { path?: string }).path}`,
 		fork: async (call, _key, _route, _runID, signal, resources) => {
-			const cmd = (call.input as { command: string }).command;
-			if (cmd === "prep-race") {
-				await Promise.race([gates.prepRace.wait(), aborted(signal, gates.prepRace)]);
-				signal.throwIfAborted();
-				resources.onPreparationStart?.();
-				await Promise.race([gates.prep.wait(), aborted(signal, gates.prep)]);
-				signal.throwIfAborted();
-			} else if (cmd === "prep-fast") {
-				resources.onPreparationStart?.();
-				await Promise.race([gates.prep.wait(), aborted(signal, gates.prep)]);
-				signal.throwIfAborted();
-			}
-			resources.onExecutionReady?.();
-			if (cmd === "running") {
+			const cmd = (call.input as { command?: string }).command;
+			if (call.tool === "write") {
+				await Promise.race([gates.write.wait(), aborted(signal, gates.write)]);
+			} else if (cmd === "running") {
 				await Promise.race([gates.running.wait(), aborted(signal, gates.running)]);
-			} else {
+			} else if (cmd === "bad") {
 				resources.onUnadoptable?.("mutable_host_input");
 				await Promise.race([gates.unadopt.wait(), aborted(signal, gates.unadopt)]);
 			}
@@ -711,34 +702,28 @@ test("exclusive_branch enforces preparation/unadoptable fast-abort, in-flight jo
 		rejection: (_call, r) => { rejections.push(r.cause.code); },
 	});
 	try {
-		const prepCall: ExecutionCall = { tool: "bash", input: { command: "prep-fast" } };
-		const hp = session.speculate(prepCall);
-		await gates.prep.entered;
-		const tp0 = performance.now();
-		expect(await session.execute(prepCall)).toMatchObject({ output: "native:prep-fast", served: false });
-		expect(performance.now() - tp0).toBeLessThan(120);
-		expect(rejections).toContain("preparation_incomplete");
-		await hp.completion;
-
-		// Even when Actor enters select() before onPreparationStart fires, preparation_incomplete triggers as soon as preparation starts.
-		rejections.length = 0;
-		const raceCall: ExecutionCall = { tool: "bash", input: { command: "prep-race" } };
-		const hr = session.speculate(raceCall);
-		await gates.prepRace.entered;
-		const raceExec = session.execute(raceCall);
-		await new Promise((r) => setTimeout(r, 10));
-		gates.prepRace.release();
-		expect(await raceExec).toMatchObject({ output: "native:prep-race", served: false });
-		expect(rejections).toContain("preparation_incomplete");
-		await hr.completion;
-
+		// Unsettled unbounded exclusive_branch never blocks Actor; Actor runs natively immediately.
 		const runCall: ExecutionCall = { tool: "bash", input: { command: "running" } };
 		const h1 = session.speculate(runCall);
-		const h2 = session.speculate(runCall);
 		await gates.running.entered;
-		setTimeout(() => gates.running.release(), 40);
-		expect(await session.execute(runCall)).toMatchObject({ output: "spec", served: true });
-		await Promise.all([h1.completion, h2.completion]);
+		const tRun = performance.now();
+		expect(await session.execute(runCall)).toMatchObject({ output: "native:bash:running", served: false });
+		expect(performance.now() - tRun).toBeLessThan(120);
+		await h1.completion;
+
+		// Settled unbounded exclusive_branch is adopted immediately from cache.
+		const settledCall: ExecutionCall = { tool: "bash", input: { command: "settled" } };
+		expect(await session.speculate(settledCall).completion).toMatchObject({ status: "completed" });
+		expect(await session.execute(settledCall)).toMatchObject({ output: "spec", served: true });
+
+		// In-process workspace_mutation exclusive_branch still joins in-flight and deduplicates peers.
+		const writeCall: ExecutionCall = { tool: "write", input: { path: "in-flight.txt", content: "hi" } };
+		const hw1 = session.speculate(writeCall);
+		const hw2 = session.speculate(writeCall);
+		await gates.write.entered;
+		setTimeout(() => gates.write.release(), 25);
+		expect(await session.execute(writeCall)).toMatchObject({ output: "spec", served: true });
+		await Promise.all([hw1.completion, hw2.completion]);
 
 		const badCall: ExecutionCall = { tool: "bash", input: { command: "bad" } };
 		const h3 = session.speculate(badCall);
@@ -748,13 +733,12 @@ test("exclusive_branch enforces preparation/unadoptable fast-abort, in-flight jo
 		const h3Dup = session.speculate(badCall);
 		expect(await h3Dup.completion).toMatchObject({ status: "rejected", reason: "process_provenance_indeterminate" });
 		const t0 = performance.now();
-		expect(await session.execute(badCall)).toMatchObject({ output: "native:bad", served: false });
+		expect(await session.execute(badCall)).toMatchObject({ output: "native:bash:bad", served: false });
 		expect(performance.now() - t0).toBeLessThan(150);
 		expect(rejections).toContain("process_provenance_indeterminate");
 	} finally {
-		gates.prep.release();
-		gates.prepRace.release();
 		gates.running.release();
+		gates.write.release();
 		gates.unadopt.release();
 		await session.close();
 	}

@@ -733,10 +733,6 @@ export interface ExecutionResourceContext {
 	readonly onInputSource?: (source: object) => void;
 	readonly onOperationAdopted?: (adoption: ExecutionOperationAdoption) => void;
 	readonly acceptOperationScope?: (scope: ExecutionScope, salvage?: boolean) => boolean;
-	/** Optional lifecycle hook: backend is preparing an isolated sandbox before tool work begins. */
-	readonly onPreparationStart?: () => void;
-	/** Optional lifecycle hook: sandbox preparation completed and actual tool execution is starting. */
-	readonly onExecutionReady?: () => void;
 	/** Optional lifecycle hook: backend already proved this exclusive branch cannot be adopted whole. */
 	readonly onUnadoptable?: (reason: string) => void;
 	/** Optional lifecycle hook: register a watcher activated while an Actor is waiting to adopt this run. */

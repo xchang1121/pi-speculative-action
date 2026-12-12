@@ -359,7 +359,6 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 					const operation = operationFor(context.action);
 					const invocation = operation ?? processInvocation(context.action.executionContext);
 					if (!invocation) throw new Error("execution action has no process invocation");
-					context.onPreparationStart?.();
 					const sourceRoot = path.resolve(context.cwd);
 					const selected = (operation && qualifiedDrivers.get(sourceRoot)) || (await qualify(sourceRoot));
 					const parent = workspaceSandbox.checkpoint(context.parentCheckpoint, sourceRoot);
@@ -373,7 +372,6 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 						initialPrep.kind === "observed" ? initialPrep.directories : undefined;
 					let triedObservedOperation = false;
 					for (;;) {
-						context.onPreparationStart?.();
 						let inputs = !parent ? backend.fileInputs(sourceRoot, context.signal, context.inputs) : undefined;
 						const takeInputs = () => {
 							const owned = inputs;
@@ -412,7 +410,6 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 												onUnadoptable: context.onUnadoptable,
 												onActorWait: context.onActorWait,
 											});
-											context.onExecutionReady?.();
 											try {
 												if (operation) {
 													const result = await session.executeBinding(operation);
