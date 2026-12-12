@@ -539,6 +539,7 @@ interface NativeObservation {
 	readonly metrics: MutableLinuxProcessReuseMetrics;
 	wholeCommand?: WholeCommandObservation;
 	onWholeCommand?: (wholeCommand: WholeCommandObservation) => void;
+	syncIntercept?: () => void;
 	claims?: Int32Array;
 	effects?: Pick<WorkspaceSandboxService, "commitDelta">;
 }
@@ -1054,15 +1055,49 @@ export class LinuxProcessReuseBackend {
 		}
 		const options = this.nativeObservation(path.resolve(sourceRoot), owner, signal);
 		if (!boundary) return execute();
-		const needAll = Boolean(observation?.learn && !observation.closed && sameScope(observation.scope, owner));
 		if (this.store.knownFilterFast(signal) === undefined)
 			await this.store.mayHaveCertificates(undefined, signal).catch(() => false);
-		if (needAll) this.interceptAllRefs++;
-		this.syncHeldExecFilter(boundary);
+		return this.withDynamicInterceptAll(
+			boundary,
+			observation,
+			owner,
+			() => this.isLearningHeldExec(observation, owner),
+			() => boundary.observe({ ...options, useFilter: true }, execute),
+		);
+	}
+	private async withDynamicInterceptAll<Value>(
+		boundary: LinuxHeldExecBoundary,
+		observation: NativeObservation | undefined,
+		scope: ExecutionScope | undefined,
+		needsAll: () => boolean,
+		run: (sync: () => void) => Promise<Value>,
+	): Promise<Value> {
+		let active = false;
+		const sync = (forceSync = false) => {
+			const need = needsAll();
+			if (need !== active) {
+				active = need;
+				this.interceptAllRefs += need ? 1 : -1;
+				this.syncHeldExecFilter(boundary);
+			} else if (forceSync) {
+				this.syncHeldExecFilter(boundary);
+			}
+		};
+		const attach = Boolean(observation && !observation.closed && sameScope(observation.scope, scope));
+		const prev = attach ? observation!.syncIntercept : undefined;
+		if (attach) {
+			observation!.syncIntercept = () => {
+				sync();
+				prev?.();
+			};
+		}
+		sync(true);
 		try {
-			return await boundary.observe({ ...options, useFilter: true }, execute);
+			return await run(() => sync());
 		} finally {
-			if (needAll) {
+			if (attach) observation!.syncIntercept = prev;
+			if (active) {
+				active = false;
 				this.interceptAllRefs--;
 				this.syncHeldExecFilter(boundary);
 			}
@@ -1290,17 +1325,7 @@ export class LinuxProcessReuseBackend {
 							if (shortestIndex >= 0) recordedChildren[shortestIndex] = entry;
 						}
 					: undefined;
-				let localInterceptAll = false;
-				const syncLocalIntercept = () => {
-					const learningActive = this.isLearningHeldExec(nativeObs, nativeScope);
-					const recordingActive = Boolean(record) && recordedAttempts + recordedPending < maxRecordedChildren;
-					const need = learningActive || recordingActive;
-					if (need !== localInterceptAll) {
-						localInterceptAll = need;
-						this.interceptAllRefs += need ? 1 : -1;
-					}
-					this.syncHeldExecFilter(boundary);
-				};
+				let syncLocalIntercept = () => {};
 				const skipRootHelper = (pid: number): boolean => {
 					rootPid ??= pid;
 					if (pid !== rootPid || rootShellContinued) return false;
@@ -1383,36 +1408,38 @@ export class LinuxProcessReuseBackend {
 						};
 					});
 				};
-				syncLocalIntercept();
-				try {
-					output = await boundary.trace(
-						{
-							...native,
-							descriptors: true,
-							useFilter: true,
-							probe: (held) => runHeldDecision(held, true),
-							decide: (held) => runHeldDecision(held, false),
-						},
-						() => {
-							started = true;
-							return runSpawn([ready.dispatcher, "--output-channel=3", ...command], {
-								...request,
-								held: true,
-								streamBeyondCaptureLimit: true,
-								onOutputEndpoints: (endpoints) => {
-									outputEndpoints = endpoints;
-								},
-								...(invocation.commandTransport === "stdin" ? { stdin: Buffer.from(request.command) } : {}),
-							});
-						},
-					);
-				} finally {
-					if (localInterceptAll) {
-						localInterceptAll = false;
-						this.interceptAllRefs--;
-						this.syncHeldExecFilter(boundary);
-					}
-				}
+				output = await this.withDynamicInterceptAll(
+					boundary,
+					nativeObs,
+					nativeScope,
+					() =>
+						this.isLearningHeldExec(nativeObs, nativeScope) ||
+						(Boolean(record) && recordedAttempts + recordedPending < maxRecordedChildren),
+					(sync) => {
+						syncLocalIntercept = sync;
+						return boundary.trace(
+							{
+								...native,
+								descriptors: true,
+								useFilter: true,
+								probe: (held) => runHeldDecision(held, true),
+								decide: (held) => runHeldDecision(held, false),
+							},
+							() => {
+								started = true;
+								return runSpawn([ready.dispatcher, "--output-channel=3", ...command], {
+									...request,
+									held: true,
+									streamBeyondCaptureLimit: true,
+									onOutputEndpoints: (endpoints) => {
+										outputEndpoints = endpoints;
+									},
+									...(invocation.commandTransport === "stdin" ? { stdin: Buffer.from(request.command) } : {}),
+								});
+							},
+						);
+					},
+				);
 				ended = performance.now();
 			} else {
 				output = await LinuxHeldExecBoundary.command(() => {
@@ -4163,10 +4190,15 @@ export class LinuxProcessReuseBackend {
 			const descriptorNames = checkReplayableDescriptors(process.pid);
 			installedStat ??= statSync(installed, { bigint: true });
 			if (learning) {
+				const learnLimit = speculativeConfig().processReuse.learnedLaunches;
 				observation!.discovered++;
 				observation!.pending++;
+				if (observation!.discovered >= learnLimit || observation!.pending >= learnLimit)
+					observation!.syncIntercept?.();
 				releaseLearning = releaseOnce(() => {
 					observation!.pending--;
+					if (observation!.discovered < learnLimit && observation!.pending < learnLimit)
+						observation!.syncIntercept?.();
 				});
 			}
 			const snapshot = await inspectHeldExecProcess(process.pid, executable, true, descriptorNames);
