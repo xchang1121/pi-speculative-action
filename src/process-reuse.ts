@@ -1245,6 +1245,10 @@ export class ProcessHandoffRegistry<Invocation = never> {
 			if (record.state.status !== "retained" && record.executablePath === executablePath) return true;
 		return false;
 	}
+	mayHaveAnyKey(keys: readonly Sha256Digest[]): boolean {
+		for (const key of keys) if (this.candidates(key).length > 0) return true;
+		return false;
+	}
 	/** Running capabilities are observable state; completion or withdrawal revokes even a borrowed callback. */
 	observeRunning(
 		key: Sha256Digest,

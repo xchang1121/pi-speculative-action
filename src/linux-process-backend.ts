@@ -4098,6 +4098,7 @@ export class LinuxProcessReuseBackend {
 			const aliasKey = bytesPrototype ? processWeakKey(bytesPrototype) : undefined;
 			const silentPrototype = silentStderrPrototype(prototype);
 			const silentStderrKey = silentPrototype ? processWeakKey(silentPrototype) : undefined;
+			const weakKeys = [weakKey, ...(aliasKey ? [aliasKey] : []), ...(silentStderrKey ? [silentStderrKey] : [])];
 			const continued = () => measured({
 				kind: "continue",
 				observeCompletion: (learning || record) ? async (durationMs, clock) => {
@@ -4106,6 +4107,13 @@ export class LinuxProcessReuseBackend {
 					if (clock && snapshot.outputRoute) await record?.(process.pid, prototype, snapshot, installedStat, clock);
 				} : undefined,
 			});
+			if (
+				!this.handoffs.mayHaveAnyKey(weakKeys) &&
+				this.store.hasAnyWeakKeyFast(weakKeys, prototype.executablePath, process.signal) === false
+			) {
+				this.add(undefined, "misses");
+				return continued();
+			}
 			const accepted = (producer: ProcessProducerProof) =>
 				actorReplayProducer(producer, sensitivePaths(this.options.storeRoot, this.options.deniedPaths));
 			const result = await this.handoffs.acquire({
@@ -4115,7 +4123,7 @@ export class LinuxProcessReuseBackend {
 				scope,
 				signal: process.signal,
 				lookup: (live, excludedCertificates, artifacts) =>
-					this.planPrototype(prototype, projection, accepted, {
+					this.plan(weakKeys, prototype.executablePath, projection, accepted, {
 						live,
 						artifacts,
 						excludedCertificates,

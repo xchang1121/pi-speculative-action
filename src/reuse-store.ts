@@ -1214,10 +1214,14 @@ export class ProvenanceCertificateStore {
 	hasWeakKey(weakKey: Sha256Digest, executablePath: string, signal?: AbortSignal): Promise<boolean> {
 		return this.hasAnyWeakKey([weakKey], executablePath, signal);
 	}
-	hasAnyWeakKey(weakKeys: readonly Sha256Digest[], executablePath: string, signal?: AbortSignal): Promise<boolean> {
-		if (!weakKeys.length) return Promise.resolve(false);
+	hasAnyWeakKeyFast(weakKeys: readonly Sha256Digest[], executablePath: string, signal?: AbortSignal): boolean | undefined {
+		if (!weakKeys.length) return false;
 		const cached = signal?.aborted ? undefined : this.peekCertificateIndexSync();
-		if (cached) return Promise.resolve(weakKeys.some((k) => cached.keys.has(`${executablePath}\0${k}`)));
+		return cached ? weakKeys.some((k) => cached.keys.has(`${executablePath}\0${k}`)) : undefined;
+	}
+	hasAnyWeakKey(weakKeys: readonly Sha256Digest[], executablePath: string, signal?: AbortSignal): Promise<boolean> {
+		const fast = this.hasAnyWeakKeyFast(weakKeys, executablePath, signal);
+		if (fast !== undefined) return Promise.resolve(fast);
 		return this.queryCertificateIndex(
 			signal,
 			(db) => {

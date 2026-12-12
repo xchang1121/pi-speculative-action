@@ -378,6 +378,8 @@ export interface WorkspaceStructureCaptureOptions {
 	readonly signal?: AbortSignal;
 	readonly layered?: true;
 	readonly failOnIncomplete?: boolean;
+	/** Live overlays preserve host nlink on untouched external hardlinks; mutations still fail `unproven_aliases`. */
+	readonly allowExternalLinks?: boolean;
 	/** Proven internal hard-link counts per `dev:ino` object held by the sandbox substrate outside `root`. */
 	readonly internalLinks?: () => Promise<ReadonlyMap<string, number>> | ReadonlyMap<string, number>;
 	readonly content?: {
@@ -701,7 +703,7 @@ export class WorkspaceStructureCapture {
 		const internalLinks = !options.layered && options.internalLinks ? await options.internalLinks() : undefined;
 		const snapshot = options.layered
 			? { root: absoluteRoot, entries, complete }
-			: workspaceStructureSnapshot(absoluteRoot, entries, complete, internalLinks);
+			: workspaceStructureSnapshot(absoluteRoot, entries, complete, internalLinks, options.allowExternalLinks);
 		if (required && !snapshot.complete) throw new Error("workspace snapshot exceeds configured limits");
 		const content = options.content
 			? await captureWorkspaceContent(
@@ -754,6 +756,7 @@ export function workspaceStructureSnapshot(
 	entries: Map<string, WorkspaceStructureEntry>,
 	complete: boolean,
 	internalLinks?: ReadonlyMap<string, number>,
+	allowExternalLinks = false,
 ): WorkspaceStructureSnapshot {
 	const objects = new Map<string, string[]>();
 	for (const [name, entry] of entries)
@@ -784,9 +787,10 @@ export function workspaceStructureSnapshot(
 			continue;
 		}
 		if (effectiveLinks < 2 && internal === 0) continue;
-		if (effectiveLinks !== names.length) complete = false;
+		const closedAliases = effectiveLinks === names.length;
+		if (!closedAliases && (!allowExternalLinks || effectiveLinks < names.length)) complete = false;
 		const aliases =
-			effectiveLinks > 1 ? Object.freeze(names.map((name) => path.join(root, name)).sort()) : undefined;
+			effectiveLinks > 1 && closedAliases ? Object.freeze(names.map((name) => path.join(root, name)).sort()) : undefined;
 		for (const name of names) {
 			const entry = entries.get(name)! as Extract<
 				WorkspaceStructureEntry,
@@ -1362,7 +1366,8 @@ function createWorkspaceObservation(
 				},
 				versions,
 			);
-			const overlay = data.overlay && createOverlayStructureCapture(data.sandboxRoot, data.overlay, versions);
+			const overlay =
+				data.overlay && createOverlayStructureCapture(data.sandboxRoot, data.overlay, versions, Boolean(data.liveLower));
 			const capture = overlay ?? (() => retained.capture());
 			retainedStructure = capture;
 			return () => {
@@ -1464,17 +1469,18 @@ function createWorkspaceObservation(
 	return workspace;
 }
 async function captureSandboxStructure(
-	data: Pick<SandboxWorkspaceObservation, "sandboxRoot" | "overlay" | "clock">,
+	data: Pick<SandboxWorkspaceObservation, "sandboxRoot" | "overlay" | "clock" | "liveLower">,
 	fence = false,
 	signal?: AbortSignal,
 	view?: FilesystemReadView,
 ): Promise<WorkspaceStructureSnapshot> {
 	signal?.throwIfAborted();
 	const snapshot = await (data.overlay
-		? createOverlayStructureCapture(data.sandboxRoot, data.overlay)()
+		? createOverlayStructureCapture(data.sandboxRoot, data.overlay, undefined, Boolean(data.liveLower))()
 		: captureWorkspaceStructure(data.sandboxRoot, {
 				maxFiles: speculativeConfig().filesystem.maxTreeEntries,
 				exclude: speculativeConfig().filesystem.excludes,
+				allowExternalLinks: Boolean(data.liveLower),
 				signal,
 				view,
 			}));
@@ -2827,11 +2833,16 @@ export class WorkspaceSandboxService {
 			signal,
 		);
 		if (preseeded?.hasUpper) {
-			initialStructure = await createOverlayStructureCapture(base.overlay.root, {
-				baseline: initialStructure,
-				device: String(base.overlayRootStat.dev),
-				upperRoot: base.overlay.upperRoot,
-			})();
+			initialStructure = await createOverlayStructureCapture(
+				base.overlay.root,
+				{
+					baseline: initialStructure,
+					device: String(base.overlayRootStat.dev),
+					upperRoot: base.overlay.upperRoot,
+				},
+				undefined,
+				true,
+			)();
 		}
 		const clock = { path: base.overlay.upperRoot, links: 0 as const, roots: [base.overlay.upperRoot, base.overlay.workRoot] };
 		const clockHandle = await openWorkspaceChangeClock({ sandboxRoot: base.overlay.root, clock });
@@ -3430,7 +3441,11 @@ export class WorkspaceSandboxService {
 			}
 			if (!captured) {
 				capturedAtMs = Date.now();
-				captured = await new WorkspaceStructureCapture(sourceRoot, { signal, failOnIncomplete: true }).captureVersions().catch((error: unknown) => {
+				captured = await new WorkspaceStructureCapture(sourceRoot, {
+					signal,
+					failOnIncomplete: true,
+					allowExternalLinks: true,
+				}).captureVersions().catch((error: unknown) => {
 					if (error instanceof WorkspaceSizeLimit && error.paths.length)
 						this.setOversize({ root: sourceRoot, witness: error });
 					throw error;
@@ -4200,6 +4215,7 @@ export class WorkspaceSandboxService {
 					signal: options.signal,
 					view: sharedView,
 					failOnIncomplete: !nextDirectories,
+					allowExternalLinks: live,
 					...(captureContent
 						? {
 								content: {
@@ -4394,7 +4410,7 @@ export class WorkspaceSandboxService {
 							links: 1 as const,
 							roots: [sandboxRoot, processRoot],
 						};
-				const storage = { sandboxRoot, clock };
+				const storage = { sandboxRoot, clock, liveLower: live };
 				sourceChanges = () => versions.changesSince(cursor);
 				if (
 					!live &&
@@ -5023,6 +5039,7 @@ export function parseMountAtimePolicy(mounts: string | undefined) {
 interface LiveOverlayMetaTemplate {
 	readonly ino: bigint;
 	readonly source: BigIntStats;
+	readonly physicalNlink: bigint;
 	readonly isDir: boolean;
 	readonly srcDevIno: string;
 	readonly midJson: string;
@@ -5053,19 +5070,30 @@ function refreshLiveOverlayAtime(
 ): void {
 	(original as Map<string, BigIntStats>).set(resource, liveStat);
 	if (cache && resource !== "") {
-		(cache.rowsByIno as Map<bigint, LiveOverlayMetaTemplate>).set(liveStat.ino, liveOverlayMetaTemplate(liveStat));
+		const prevPhysicalNlink = cache.rowsByIno.get(liveStat.ino)?.physicalNlink ?? liveStat.nlink;
+		(cache.rowsByIno as Map<bigint, LiveOverlayMetaTemplate>).set(
+			liveStat.ino,
+			liveOverlayMetaTemplate(liveStat, prevPhysicalNlink),
+		);
 	}
 }
-function liveOverlayMetaTemplate(source: BigIntStats): LiveOverlayMetaTemplate {
-	const fields = SNAPSHOT_METADATA_FIELDS.map((field) => JSON.stringify(String(source[field])));
+function liveOverlayMetaTemplate(source: BigIntStats, physicalNlink: bigint = source.nlink): LiveOverlayMetaTemplate {
+	const srcFields = SNAPSHOT_METADATA_FIELDS.map((field) => JSON.stringify(String(source[field])));
+	const physFields =
+		physicalNlink === source.nlink
+			? srcFields
+			: SNAPSHOT_METADATA_FIELDS.map((field) =>
+					JSON.stringify(String(field === "nlink" ? physicalNlink : source[field])),
+				);
 	return {
 		ino: source.ino,
 		source,
+		physicalNlink,
 		isDir: source.isDirectory(),
 		srcDevIno: `${source.dev}:${source.ino}`,
-		midJson: fields.slice(META_DEV_INDEX + 1, META_BLKSIZE_INDEX).join(","),
-		endJson: fields.slice(META_BLKSIZE_INDEX + 1).join(","),
-		srcJson: `[${fields.join(",")}]`,
+		midJson: physFields.slice(META_DEV_INDEX + 1, META_BLKSIZE_INDEX).join(","),
+		endJson: physFields.slice(META_BLKSIZE_INDEX + 1).join(","),
+		srcJson: `[${srcFields.join(",")}]`,
 	};
 }
 function liveOverlayDigestTemplate(source: BigIntStats): LiveOverlayDigestTemplate {
@@ -5081,11 +5109,20 @@ function buildLiveOverlayCache(
 	baseline: WorkspaceStructureSnapshot,
 ): LiveOverlayBaselineCache {
 	const modes = new Map<string, number>();
+	const multiLinkCounts = new Map<bigint, bigint>();
+	for (const [resource, source] of original) {
+		if (resource !== "" && source.isFile() && source.nlink > 1n) {
+			multiLinkCounts.set(source.ino, (multiLinkCounts.get(source.ino) ?? 0n) + 1n);
+		}
+	}
 	const rowsByIno = new Map<bigint, LiveOverlayMetaTemplate>();
 	for (const [resource, source] of original) {
 		modes.set(slash(resource), process.platform === "win32" ? 0 : Number(source.mode & POSIX_PERMISSION_MASK));
 		if (resource === "" || rowsByIno.has(source.ino)) continue;
-		rowsByIno.set(source.ino, liveOverlayMetaTemplate(source));
+		const inWorkspace = multiLinkCounts.get(source.ino);
+		const physicalNlink =
+			inWorkspace !== undefined && inWorkspace < source.nlink ? inWorkspace : source.nlink;
+		rowsByIno.set(source.ino, liveOverlayMetaTemplate(source, physicalNlink));
 	}
 	const digestTemplates = new Map<string, LiveOverlayDigestTemplate>();
 	for (const relative of baseline.entries.keys()) {
@@ -5117,7 +5154,8 @@ function patchLiveOverlayCache(
 	}
 	for (const rel of changed) {
 		const prev = rel ? priorOriginal.get(rel) : undefined;
-		if (prev && !prev.isDirectory() && prev.nlink > 1n)
+		const next = rel ? captured.entries.get(rel)?.captured.info : undefined;
+		if ((prev && !prev.isDirectory() && prev.nlink > 1n) || (next && !next.isDirectory() && next.nlink > 1n))
 			return { original, cache: buildLiveOverlayCache(original, captured.snapshot) };
 	}
 	const modes = new Map(priorCache.modes);
@@ -5495,7 +5533,7 @@ async function preserveLiveOverlayMetadata(
 		const hit = cache.rowsByIno.get(stat.ino);
 		if (!hit) return undefined;
 		return [
-			{ ...hit.source, dev: overlayDev, blksize: overlayBlksize } as BigIntStats,
+			{ ...hit.source, dev: overlayDev, blksize: overlayBlksize, nlink: hit.physicalNlink } as BigIntStats,
 			hit.source,
 			hit.isDir ? dirAtimePolicy : fileAtimePolicy,
 		];
@@ -5968,7 +6006,7 @@ async function refreshSourceBaseline(
 	}
 	await view.verify();
 	const snapshot = needAliasResolve
-		? workspaceStructureSnapshot(sourceRoot, structureEntries, true)
+		? workspaceStructureSnapshot(sourceRoot, structureEntries, true, undefined, !captureContent)
 		: Object.freeze({ root: sourceRoot, entries: structureEntries, complete: true });
 	return snapshot.complete ? { captured: { snapshot, files: nextFiles, entries: nextEntries }, capturedAtMs, usedContents, changed, removed } : undefined;
 }
@@ -6341,7 +6379,7 @@ async function createWorkspaceTransactionDriver(
 				if (entry) entries.set(name, entry);
 				else entries.delete(name);
 			}
-			nextAfter = workspaceStructureSnapshot(after.root, entries, after.complete);
+			nextAfter = workspaceStructureSnapshot(after.root, entries, after.complete, undefined, Boolean(workspace.liveLower));
 		}
 		return {
 			complete: true,
@@ -6502,6 +6540,7 @@ function createOverlayStructureCapture(
 	sandboxRoot: string,
 	{ baseline, device, upperRoot }: NonNullable<SandboxWorkspaceObservation["overlay"]>,
 	versions?: FilesystemVersionSource,
+	allowExternalLinks = false,
 ) {
 	const capture = new WorkspaceStructureCapture(
 		upperRoot,
@@ -6632,7 +6671,7 @@ function createOverlayStructureCapture(
 		}
 		const complete = baseline.complete && entries.size - 1 <= speculativeConfig().filesystem.maxTreeEntries;
 		const merged = aliasesAffected
-			? workspaceStructureSnapshot(sandboxRoot, entries, complete)
+			? workspaceStructureSnapshot(sandboxRoot, entries, complete, undefined, allowExternalLinks)
 			: Object.freeze({ root: sandboxRoot, entries, complete });
 		previous = { upper, merged, listings };
 		return merged;

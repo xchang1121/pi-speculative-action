@@ -207,3 +207,73 @@ it("keeps live overlay metadata projection exact across staged overlays, shield 
 		},
 	});
 });
+
+it("allows read-only external hardlinks under live overlayfs while rejecting mutations to them", async ({ skip }) => {
+	const { lstatSync, readFileSync, utimesSync, writeFileSync } = await import("node:fs");
+	const { WorkspaceSandboxService } = await import("../src/workspace-sandbox.ts");
+	const { filesystemObservationDigest } = await import("../src/filesystem-evidence.ts");
+	const capabilityRegistry = new LinuxOverlayfsCapabilityRegistry();
+	await using _registry = onExit(async () => capabilityRegistry.dispose());
+	const capability = await capabilityRegistry.capability();
+	if (!capability.available) return skip(capability.detail);
+	const root = await mkdtemp(path.join(os.tmpdir(), "pi-overlay-extlink-"));
+	await using _cleanup = onExit(() => rm(root, { recursive: true, force: true }));
+	const storeFile = path.join(root, "store.txt");
+	const storeMulti = path.join(root, "store-multi.txt");
+	const wsDir = path.join(root, "ws");
+	await mkdir(wsDir);
+	await Promise.all([writeFile(storeFile, "shared-from-store\n"), writeFile(storeMulti, "shared-multi\n")]);
+	const linkedPath = path.join(wsDir, "linked.txt");
+	const multiA = path.join(wsDir, "multi-a.txt");
+	const multiB = path.join(wsDir, "multi-b.txt");
+	await Promise.all([link(storeFile, linkedPath), link(storeMulti, multiA), link(storeMulti, multiB)]);
+	const past = (Date.now() - 60_000) / 1000;
+	for (const p of [linkedPath, multiA]) {
+		utimesSync(p, past, past);
+		readFileSync(p);
+	}
+	const svc = new WorkspaceSandboxService();
+	await using _svc = onExit(() => svc.dispose());
+	// 1. Live overlayfs allows read-only access to externally hardlinked files (1 or 2 internal aliases) with exact metadata projection.
+	const readCaptured = await svc.capture({
+		cwd: wsDir,
+		driver: "overlayfs",
+		liveLower: true,
+		execute: async (ws) => {
+			for (const [name, hostPath, expected] of [
+				["linked.txt", linkedPath, "shared-from-store\n"],
+				["multi-a.txt", multiA, "shared-multi\n"],
+			] as const) {
+				const sandFile = path.join(ws.sandboxRoot, name);
+				expect(readFileSync(sandFile, "utf8")).toBe(expected);
+				const hostStat = lstatSync(hostPath, { bigint: true });
+				const projStat = ws.projectMetadata!(lstatSync(sandFile, { bigint: true }));
+				expect(projStat.nlink).toBe(hostStat.nlink);
+				expect(filesystemObservationDigest(projStat)).toBe(filesystemObservationDigest(hostStat));
+			}
+			return { result: {}, isError: false } as never;
+		},
+	});
+	expect(readCaptured.changes).toEqual([]);
+	// 2. Mutating an externally hardlinked file inside live overlayfs is soundly rejected as unproven_aliases.
+	await expect(
+		svc.capture({
+			cwd: wsDir,
+			driver: "overlayfs",
+			liveLower: true,
+			execute: async (ws) => {
+				writeFileSync(path.join(ws.sandboxRoot, "linked.txt"), "mutated\n");
+				return { result: {}, isError: false } as never;
+			},
+		}),
+	).rejects.toThrow(/unproven_aliases:linked\.txt/);
+	expect(readFileSync(storeFile, "utf8")).toBe("shared-from-store\n");
+	// 3. Non-live in-memory mode still rejects external hardlinks.
+	await expect(
+		svc.capture({
+			cwd: wsDir,
+			driver: "in_memory",
+			execute: async () => ({ result: {}, isError: false } as never),
+		}),
+	).rejects.toThrow(/exceeds configured limits/i);
+});
