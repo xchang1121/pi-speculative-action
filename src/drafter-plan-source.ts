@@ -168,7 +168,7 @@ export function createDrafterPlanSource(
 	const draft = async (
 		turn: GeneratorTurn,
 		batch: DrafterBatch,
-		signal: AbortSignal,
+		signal: AbortSignal | undefined,
 		group: string,
 		depth = 0,
 		after?: string,
@@ -176,7 +176,8 @@ export function createDrafterPlanSource(
 		llmSignal?: AbortSignal,
 		branchCount = 1,
 	): Promise<void> => {
-		const requestSignal = llmSignal ? AbortSignal.any([signal, llmSignal]) : signal;
+		const requestSignal =
+			signal && llmSignal ? AbortSignal.any([signal, llmSignal]) : (llmSignal ?? signal ?? turn.signal);
 		await turn.request("drafter", depth ? "continuation" : "proposal", requestSignal, async (reqSignal, report) => {
 			const runSignal = llmSignal ? signal : reqSignal;
 			const members: (DrafterCall & {
@@ -195,7 +196,7 @@ export function createDrafterPlanSource(
 				const index = streamedIDs.size;
 				streamedIDs.add(call.id);
 				issueChain = issueChain.then(async () => {
-					if (runSignal.aborted) return;
+					if (runSignal?.aborted) return;
 					const member: (typeof members)[number] = { call, started: performance.now() };
 					const issued = await turn.issue(
 						{
@@ -208,7 +209,7 @@ export function createDrafterPlanSource(
 							horizon: depth,
 							latestHorizon: depth,
 						},
-						{ after, previousWrite, signal: runSignal },
+						{ after, previousWrite, ...(runSignal ? { signal: runSignal } : {}) },
 					);
 					member.action = issued?.key;
 					member.issued = issued;
@@ -239,7 +240,7 @@ export function createDrafterPlanSource(
 			}
 			await issueChain;
 			if (!calls.length || !uniqueIDs || duplicateStreamedID) return 0;
-			if (runSignal.aborted) return 0;
+			if (runSignal?.aborted) return 0;
 			const results = members.map(async (member): Promise<CompletedCall | undefined> => {
 				if (!member.issued) return;
 				const result = await member.issued.run.completion;
@@ -260,16 +261,19 @@ export function createDrafterPlanSource(
 			) {
 				const continueAfterActual = async () => {
 					const refutedSignals = members.map((m) => m.issued?.refuted).filter((s): s is AbortSignal => !!s);
-					const baseSignal = depth === 0 && turn.continuationSignal ? turn.continuationSignal : signal;
-					const contSignal = refutedSignals.length ? AbortSignal.any([baseSignal, ...refutedSignals]) : baseSignal;
+					const baseLlmSignal = depth === 0 && turn.continuationSignal ? turn.continuationSignal : (llmSignal ?? signal);
+					const refuted = refutedSignals.length ? AbortSignal.any(refutedSignals) : undefined;
 					const settled = await Promise.all(results);
-					if (contSignal.aborted || settled.some((v) => !v)) return;
+					if (baseLlmSignal?.aborted || refuted?.aborted || settled.some((v) => !v)) return;
 					const contKey = stableValueHash(
 						members.map((m) => [m.action?.key ?? m.call.name, m.result?.key ?? ""]),
 					);
 					const scopedContSignal = turn.continuationSignalFor?.(contKey);
-					const activeContSignal = scopedContSignal ? AbortSignal.any([contSignal, scopedContSignal]) : contSignal;
-					if (activeContSignal.aborted || (continued.get(contKey)?.branches ?? 0) >= 1) return;
+					const nextLlmSignal =
+						scopedContSignal && baseLlmSignal
+							? AbortSignal.any([baseLlmSignal, scopedContSignal])
+							: (scopedContSignal ?? baseLlmSignal);
+					if (nextLlmSignal?.aborted || refuted?.aborted || (continued.get(contKey)?.branches ?? 0) >= 1) return;
 					const context = continuationContext(
 						batch.context,
 						message,
@@ -283,12 +287,12 @@ export function createDrafterPlanSource(
 					await draft(
 						turn,
 						{ ...batch, context },
-						activeContSignal,
+						refuted,
 						group + "/" + calls.map((c) => c.id).join(",") + "/" + depth,
 						depth + 1,
 						nextAfter,
 						allowCascade,
-						undefined,
+						nextLlmSignal,
 						1,
 					);
 				};
@@ -314,9 +318,10 @@ export function createDrafterPlanSource(
 		branchCount = 1,
 	) => {
 		const basePeerSignal = turn.continuationSignalFor?.(contKey) ?? turn.continuationSignal ?? turn.signal;
-		const peerSignal = refutedSignals?.length ? AbortSignal.any([basePeerSignal, ...refutedSignals]) : basePeerSignal;
+		const effectiveLlmSignal = llmSignal ? AbortSignal.any([basePeerSignal, llmSignal]) : basePeerSignal;
+		const refuted = refutedSignals?.length ? AbortSignal.any([...refutedSignals]) : undefined;
 		const batch = await prepare(turn);
-		if (!batch || peerSignal.aborted || llmSignal?.aborted || batch.budgetPolicy.drafterMaxDepth < 1) return;
+		if (!batch || effectiveLlmSignal.aborted || refuted?.aborted || batch.budgetPolicy.drafterMaxDepth < 1) return;
 		const branches = Math.max(1, branchCount);
 		const continued = continuedFor(turn);
 		const prior = continued.get(contKey);
@@ -349,12 +354,12 @@ export function createDrafterPlanSource(
 				return draft(
 					turn,
 					{ ...batch, context, options },
-					peerSignal,
+					refuted,
 					branchGroup,
 					1,
 					after,
 					false,
-					llmSignal,
+					effectiveLlmSignal,
 					branches,
 				);
 			}),

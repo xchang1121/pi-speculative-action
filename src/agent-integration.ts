@@ -1187,7 +1187,7 @@ function assembleAgentExecutionHost(
 						? local.speculate(call, {
 								after,
 								signal: runSignal,
-								admitSignal: preview ? undefined : activeSignal,
+								admitSignal: preview ? undefined : (prediction.horizon ?? 0) > 0 ? opts.signal : signal,
 							})
 						: session.speculate(call, { after, signal: runSignal }),
 				);
