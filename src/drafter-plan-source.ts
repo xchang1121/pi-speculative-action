@@ -213,15 +213,6 @@ export function createDrafterPlanSource(
 					member.action = issued?.key;
 					member.issued = issued;
 					members.push(member);
-					if (issued) {
-						// The Drafter owns every run whose arguments depend on this private forecast.
-						const withdraw = () => {
-							const turnDone = depth > 0 ? (turn.continuationSignal ?? turn.signal).aborted : turn.signal.aborted;
-							if (!turnDone) void turn.session.release(issued.run.runID);
-						};
-						if (runSignal.aborted) withdraw();
-						else runSignal.addEventListener("abort", withdraw, { once: true });
-					}
 					if (issued && issued.effect !== "observation") previousWrite = issued.run.runID;
 				});
 			};

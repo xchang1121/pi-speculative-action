@@ -843,7 +843,6 @@ function assembleAgentExecutionHost(
 					resourceCacheMaxBytes: currentSettings.resourceCacheMaxBytes,
 				}),
 				effect: (key) => actionSemantics.effect(key),
-				authoritative: (call) => calls.get(call)?.prediction?.source === "actor_preview",
 				adoptable: (call, key) => canAdoptSpeculation(call.tool, key),
 				cacheable: (_call, key) => !(key.executionContext as ToolInvocation | undefined)?.operation,
 				key: async (call) => calls.get(call)?.binding.action,
@@ -1088,7 +1087,6 @@ function assembleAgentExecutionHost(
 		},
 		execute: (call, opts) => session.execute(call, opts),
 		release: (id) => releaseRun(id).then(() => undefined),
-		supersedeStream: (streamID, epoch, keepRunIDs) => local?.supersedeStream(streamID, epoch, keepRunIDs),
 		flush: () => session.flush(),
 		close: () => session.close(),
 	};
@@ -1103,22 +1101,9 @@ function assembleAgentExecutionHost(
 		const ownerTurn = retiringTurn ?? turns.get(p.turnID);
 		const retire = () => {
 			if (closed || !unreleased.has(id)) return;
-			if (p.state.kind !== "running") {
-				if (ownerTurn) ownForTurn(ownerTurn, id);
-				else void releaseRun(id);
-			} else if (
-				local &&
-				(!p.after || local.isAdopted(p.after)) &&
-				!(ownerTurn && terminalTurns.has(ownerTurn)) &&
-				!p.refuted?.signal.aborted
-			) {
-				unreleased.delete(id);
-				local.detach(id);
-			} else {
-				void releaseRun(id);
-			}
+			if (p.state.kind !== "running" && ownerTurn) ownForTurn(ownerTurn, id);
+			else void releaseRun(id);
 		};
-		// Retire before marking refutation so unrefuted running root fills detach into the cache for later turns.
 		if (ownerTurn && !ownerTurn.signal.aborted)
 			ownerTurn.signal.addEventListener("abort", retire, { once: true });
 		else retire();
@@ -1199,19 +1184,22 @@ function assembleAgentExecutionHost(
 				calls.set(call, { tool, turnID, binding, prediction, rejections: [] });
 				const effect = actionSemantics.effect(key) ?? "unbounded";
 				const after = effect !== "observation" ? (opts.previousWrite ?? opts.after) : opts.after;
-				const runSignal = preview && opts.signal ? opts.signal : external;
+				const runSignal = opts.signal ? (external ? AbortSignal.any([opts.signal, external]) : opts.signal) : external;
 				const run = measured(call, () =>
 					local && session === local
 						? local.speculate(call, {
 								after,
 								signal: runSignal,
 								admitSignal: preview ? undefined : activeSignal,
-								depth: preview ? 0 : (prediction.depth ?? 0),
-								...(opts.stream ? { stream: opts.stream } : {}),
 							})
-						: session.speculate(call, { after, signal: runSignal, ...(opts.stream ? { stream: opts.stream } : {}) }),
+						: session.speculate(call, { after, signal: runSignal }),
 				);
 				unreleased.add(run.runID);
+				if (opts.signal) {
+					const onCancel = () => void releaseRun(run.runID);
+					if (opts.signal.aborted) onCancel();
+					else opts.signal.addEventListener("abort", onCancel, { once: true });
+				}
 				if (preview) ownForTurn(turn, run.runID);
 				let refuted: AbortController | undefined;
 				if (!preview) {
@@ -1477,7 +1465,7 @@ function assembleAgentExecutionHost(
 						});
 						calls.set(call, { tool, turnID, binding: { action: op }, rejections: [] });
 					}
-					const run = measured(call, () => local.speculate(call, { background: true }));
+					const run = measured(call, () => local.speculate(call, { partialOutputs: true }));
 					unreleased.add(run.runID);
 					activePreparedRuns.set(id, run.runID);
 					unadoptedPrepared.add(id);
@@ -1589,7 +1577,7 @@ function assembleAgentExecutionHost(
 				supersededPreparedRuns.add(runningId);
 				void releaseRun(runningId);
 			}
-			local?.evictExclusiveBefore(Infinity);
+			local?.invalidateWorkspace({ beforeMs: Infinity, abortAll: true });
 			event(turnID, { type: "task", timing: timeline.measure(performance.now()) });
 			timeline = new TaskTimeline(performance.now());
 		}
@@ -1725,7 +1713,7 @@ function assembleAgentExecutionHost(
 						liveMutated = true;
 						stopLiveMutationWatch?.();
 						stopLiveMutationWatch = undefined;
-						if (local.hasRunningExclusive()) local.evictExclusiveBefore(performance.now());
+						if (local.hasRunningExclusive()) local.invalidateWorkspace({ beforeMs: performance.now() });
 					});
 				}
 				let preActorDelta: ReturnType<NonNullable<typeof preActorCursor>["manager"]["changesSince"]> | undefined;
@@ -1754,7 +1742,7 @@ function assembleAgentExecutionHost(
 					} else if (isUnboundedActor) {
 						mutated = true;
 					}
-					if (mutated && local?.hasRunningExclusive()) local.evictExclusiveBefore(performance.now());
+					if (mutated && local?.hasRunningExclusive()) local.invalidateWorkspace({ beforeMs: performance.now() });
 					if ((mutated || isUnboundedActor) && !closed) void executionGateway.prewarm(options.cwd);
 					const callState = calls.get(call);
 					const mutatedPaths =
@@ -1926,9 +1914,6 @@ function assembleAgentExecutionHost(
 					}
 				}
 			}
-			const hasWorkspaceMutation = finalizedActions.some(
-				(target) => actionSemantics.effect(target) === "workspace_mutation",
-			);
 			for (const [id, p] of [...predictions]) {
 				if (
 					turnSeq !== undefined &&
@@ -1936,14 +1921,7 @@ function assembleAgentExecutionHost(
 					!finalizedActions.some((target) => actionKeyMatch(p.key, target))
 				) {
 					p.refuted?.abort();
-					if (p.state.kind === "running") {
-						if (!hasWorkspaceMutation && local && (!p.after || local.isAdopted(p.after))) {
-							unreleased.delete(id);
-							local.detach(id);
-						} else {
-							void releaseRun(id);
-						}
-					}
+					if (p.state.kind === "running") void releaseRun(id);
 				}
 			}
 		},

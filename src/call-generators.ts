@@ -1,6 +1,6 @@
 import type { ActionEffect, ActionKey } from "./action-semantics.ts";
 import type { AgentStartInput, AgentStateData } from "./agent-integration.ts";
-import type { ExecutionSession, ExecutionStreamEpoch, SpeculativeRun } from "./execution-session.ts";
+import type { ExecutionSession, SpeculativeRun } from "./execution-session.ts";
 import type { ToolSettlement } from "./execution-world.ts";
 import type {
 	MaterializedSpeculativeCandidate,
@@ -43,7 +43,7 @@ export interface GeneratorTurn extends RuntimeTurnContext<AgentStartInput, Agent
 	readonly session: ExecutionSession<ToolSettlement>;
 	issue(
 		prediction: Prediction,
-		options?: { after?: string; previousWrite?: string; signal?: AbortSignal; stream?: ExecutionStreamEpoch },
+		options?: { after?: string; previousWrite?: string; signal?: AbortSignal },
 	): Promise<GeneratedCall | undefined>;
 	peers(source: string, calls: readonly CompletedCall[]): void;
 	request(

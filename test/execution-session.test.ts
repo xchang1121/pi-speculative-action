@@ -416,7 +416,7 @@ test("after reads private writes; only a proved Actor adoption exposes their eff
 	}
 });
 
-test("supersedeStream evicts older-epoch running exclusive branches while preserving confirmed and co-owned runs", async () => {
+test("releasing caller handles withdraws caller wait without aborting independent in-flight cache fills", async () => {
 	const gates = { old: gated(), shared: gated(), fresh: gated() };
 	const session = new LocalExecutionSession<string>({
 		settings: () => ({ maxConcurrentActions: 4, resourceCacheMaxEntries: 16, resourceCacheMaxBytes: 1 << 20 }),
@@ -433,19 +433,23 @@ test("supersedeStream evicts older-epoch running exclusive branches while preser
 		},
 	});
 	try {
-		const rOld = session.speculate({ tool: "bash", input: { command: "old" } }, { stream: { id: "s1", epoch: 1 } });
-		const rShared = session.speculate({ tool: "bash", input: { command: "shared" } }, { stream: { id: "s1", epoch: 1 } });
-		const rFresh = session.speculate({ tool: "bash", input: { command: "fresh" } }, { stream: { id: "s1", epoch: 2 } });
+		const rOld = session.speculate({ tool: "bash", input: { command: "old" } });
+		const rShared = session.speculate({ tool: "bash", input: { command: "shared" } });
+		const rFresh = session.speculate({ tool: "bash", input: { command: "fresh" } });
 		await Promise.all([gates.old.entered, gates.shared.entered, gates.fresh.entered]);
 		const rCoOwner = session.speculate({ tool: "bash", input: { command: "shared" } });
 		await new Promise((resolve) => setImmediate(resolve));
-		session.supersedeStream("s1", 2, new Set([rFresh.runID]));
+		session.release(rOld.runID);
+		session.release(rShared.runID);
 		expect(await rOld.completion).toMatchObject({ status: "cancelled" });
+		expect(await rShared.completion).toMatchObject({ status: "cancelled" });
+		gates.old.release();
 		gates.shared.release();
 		gates.fresh.release();
 		expect(await rCoOwner.completion).toMatchObject({ status: "completed", output: "shared" });
 		expect(await rFresh.completion).toMatchObject({ status: "completed", output: "fresh" });
-		await rShared.completion;
+		await session.flush();
+		expect(await session.execute({ tool: "bash", input: { command: "old" } })).toMatchObject({ served: true, output: "old" });
 	} finally {
 		for (const g of Object.values(gates)) g.release();
 		await session.close();
@@ -802,41 +806,46 @@ test("pattern_aware preheats observation file-input coverage across multi-tool b
 	expect(fork.finishProbe("t-defer")).toBe(false);
 	expect(fork.claimPendingProbe("t-defer")).toBeUndefined();
 });
-test("authoritative preview preempts speculative slots and adopted root writes allow post-release continuation", async () => {
-	let slowEntered = Promise.withResolvers<void>();
+test("hard concurrency limits apply equally without source preemption and adopted root writes allow post-release continuation", async () => {
+	const slowGate = gated();
 	const session = new LocalExecutionSession<string>({
 		settings: () => ({ maxConcurrentActions: 1, resourceCacheMaxEntries: 16, resourceCacheMaxBytes: 1 << 20 }),
 		effect: (k) => (k.tool === "write" ? "workspace_mutation" : "observation"),
-		authoritative: (c) => c.id === "preview",
 		key: async (c) => PI_ACTION_SEMANTICS.buildKey(c.tool, c.input, process.cwd(), "memory", { fingerprint: shared.fingerprint }),
 		route: async (c) => (c.tool === "write" ? exclusive : shared),
 		authorize: async () => ({ ok: true }),
-		fork: async (c, _k, _r, _id, sig) =>
-			c.input.path === "slow"
-				? (slowEntered.resolve(), new Promise<WorldBranch<string>>((_, rej) => sig.addEventListener("abort", () => rej(new Error("aborted")))))
-				: capturedText(String(c.input.path), async () => String(c.input.path)),
+		fork: async (c, _k, _r, _id, sig) => {
+			if (c.input.path === "slow") {
+				await Promise.race([slowGate.wait(), aborted(sig, slowGate)]);
+				sig.throwIfAborted();
+			}
+			return capturedText(String(c.input.path), async () => String(c.input.path));
+		},
 		capture: async () => undefined,
 		native: async (c) => String(c.input.path),
 	});
 	try {
-		const deep = session.speculate({ tool: "read", input: { path: "slow" }, id: "deep" }, { depth: 1 });
-		await slowEntered.promise;
-		// Depth-1 does not preempt depth-1, whereas depth-0 preempts deeper-horizon speculative slots.
-		expect(await session.speculate({ tool: "read", input: { path: "peer" }, id: "peer-d1" }, { depth: 1 }).completion).toMatchObject({ status: "rejected", reason: "concurrency_limit" });
-		const shallow = session.speculate({ tool: "read", input: { path: "now" }, id: "now-d0" }, { depth: 0 });
-		expect(await shallow.completion).toMatchObject({ status: "completed", output: "now" });
-		expect((await deep.completion).status).not.toBe("completed");
-		slowEntered = Promise.withResolvers<void>();
 		const spec = session.speculate({ tool: "read", input: { path: "slow" }, id: "guess" });
-		await slowEntered.promise;
+		await slowGate.entered;
+		expect(await session.speculate({ tool: "read", input: { path: "other" }, id: "preview" }).completion).toMatchObject({
+			status: "rejected",
+			reason: "concurrency_limit",
+		});
+		// Releasing the handle withdraws caller interest while the running root fill completes into cache.
+		session.release(spec.runID);
+		expect(await spec.completion).toMatchObject({ status: "cancelled" });
+		slowGate.release();
+		expect(await session.execute({ tool: "read", input: { path: "slow" } })).toMatchObject({ served: true, output: "slow" });
 		const prev = session.speculate({ tool: "write", input: { path: "w", content: "1" }, id: "preview" });
 		expect(await prev.completion).toMatchObject({ status: "completed", output: "w" });
-		expect((await spec.completion).status).not.toBe("completed");
 		expect((await session.execute({ tool: "write", input: { path: "w", content: "1" } })).served).toBe(true);
 		session.release(prev.runID);
 		const cont = session.speculate({ tool: "read", input: { path: "next" }, id: "cont" }, { after: prev.runID });
 		expect(await cont.completion).toMatchObject({ status: "completed", output: "next" });
-	} finally { await session.close(); }
+	} finally {
+		slowGate.release();
+		await session.close();
+	}
 });
 test("effect-free exclusive branches unwind dependent continuations to root while mutating branches preserve parent isolation", async () => {
 	let childForks = 0;
@@ -937,9 +946,9 @@ test("finishTurn aborts refuted partial continuations while keeping exact-matchi
 		await host.finish();
 		// Exact-matching [a.txt] continuation survives finishTurn into t3.
 		expect(signals[1]!.signal.aborted).toBe(false);
-		// reconcileActorOutput detaches unmatched running root predictions on non-mutating turns and aborts them on workspace mutations.
+		// reconcileActorOutput withdraws handle references without aborting running root fills; terminal task end stops detached work.
 		const abortedTurns: string[] = [];
-		let activeGate = gated();
+		const activeGate = gated();
 		const writer = createWriteTool(dir);
 		const baseWorld = resourceWorld();
 		const slowHost = systemHost(dir, [reader, writer], {
@@ -950,9 +959,8 @@ test("finishTurn aborts refuted partial continuations while keeping exact-matchi
 						...baseWorld.speculation!,
 						execute: async ({ args, signal }) => {
 							const targetPath = String((args as { path?: string }).path ?? "");
-							const gate = activeGate;
-							signal.addEventListener("abort", () => { abortedTurns.push(targetPath); gate.release(); }, { once: true });
-							await gate.wait();
+							signal.addEventListener("abort", () => { abortedTurns.push(targetPath); activeGate.release(); }, { once: true });
+							await activeGate.wait();
 							throw new Error("aborted");
 						},
 					},
@@ -964,15 +972,10 @@ test("finishTurn aborts refuted partial continuations while keeping exact-matchi
 		try {
 			await slowHost.start("t3");
 			await activeGate.entered;
-			await slowHost.host.reconcileActorOutput?.("t3", [{ tool: "read", args: { path: "b.txt" } }], [reader, writer]);
+			await slowHost.host.reconcileActorOutput?.("t3", [{ tool: "write", args: { path: "b.txt", content: "next" } }], [reader, writer]);
 			await new Promise((resolve) => setImmediate(resolve));
 			expect(abortedTurns).toEqual([]);
-			activeGate.release();
-			await slowHost.finish();
-			activeGate = gated();
-			await slowHost.start("t4");
-			await activeGate.entered;
-			await slowHost.host.reconcileActorOutput?.("t4", [{ tool: "write", args: { path: "b.txt", content: "next" } }], [reader, writer]);
+			await slowHost.finish(true);
 			await expect.poll(() => abortedTurns.length, { timeout: 5_000 }).toBe(1);
 		} finally {
 			activeGate.release();

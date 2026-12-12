@@ -18,7 +18,6 @@ import { withPriorityIO } from "./resource-version.ts";
 import type {
 	ExecutionCall,
 	ExecutionSession,
-	ExecutionStreamEpoch,
 	ExecuteResult,
 	RunCompletion,
 	SpeculativeRun,
@@ -53,6 +52,7 @@ interface CandidateStoreEntry {
 interface IndexedEntry<Entry> {
 	readonly entry: Entry;
 	readonly memberships: Set<string>;
+	parentID?: string;
 	inputs?: boolean;
 	recency: number;
 	cached?: boolean;
@@ -67,8 +67,11 @@ const inputPartition = (resource: string, descendants = false) =>
 /** Exact calls, reusable inputs and already reconstructed results share one session-local index. */
 class CandidateStore<Entry extends CandidateStoreEntry> {
 	private readonly entries = new Map<string, IndexedEntry<Entry>>();
+	private readonly cachedOrder = new Map<string, IndexedEntry<Entry>>();
 	private readonly partitions = new Map<string, Set<IndexedEntry<Entry>>>();
+	private readonly children = new Map<string, Set<Entry>>();
 	private recency = 0;
+	private totalCachedBytes = 0;
 	private record(entry: Entry) {
 		const indexed = this.entries.get(entry.id);
 		return indexed?.entry === entry ? indexed : undefined;
@@ -83,7 +86,23 @@ class CandidateStore<Entry extends CandidateStoreEntry> {
 		return [...this.entries.values()].map(({ entry }) => entry);
 	}
 	cached() {
-		return [...this.entries.values()].filter((row) => row.cached).map(({ entry }) => entry);
+		return [...this.cachedOrder.values()].map(({ entry }) => entry);
+	}
+	childrenOf(entry: Entry): Entry[] {
+		return [...(this.children.get(entry.id) ?? [])];
+	}
+	private linkChild(entry: Entry, parentID?: string) {
+		if (!parentID) return;
+		let set = this.children.get(parentID);
+		if (!set) this.children.set(parentID, (set = new Set()));
+		set.add(entry);
+	}
+	private unlinkChild(entry: Entry, parentID?: string) {
+		if (!parentID) return;
+		const set = this.children.get(parentID);
+		if (!set) return;
+		set.delete(entry);
+		if (!set.size) this.children.delete(parentID);
 	}
 	private index(row: IndexedEntry<Entry>, name: string) {
 		if (row.memberships.has(name)) return;
@@ -98,30 +117,59 @@ class CandidateStore<Entry extends CandidateStoreEntry> {
 		members.delete(row);
 		if (!members.size) this.partitions.delete(name);
 	}
-	insert(entry: Entry) {
+	insert(entry: Entry, parentID?: string) {
 		let row = this.entries.get(entry.id);
 		if (!row) {
-			row = { entry, memberships: new Set(), recency: ++this.recency };
+			row = { entry, memberships: new Set(), parentID, recency: ++this.recency };
 			this.entries.set(entry.id, row);
 			if (entry.key) this.index(row, `exact:${entry.key.key}`);
+			this.linkChild(entry, parentID);
 		}
 		return row;
+	}
+	reparentChildren(entry: Entry, newParentID?: string) {
+		const kids = this.children.get(entry.id);
+		if (!kids) return;
+		this.children.delete(entry.id);
+		for (const child of kids) {
+			const row = this.record(child);
+			if (!row) continue;
+			row.parentID = newParentID;
+			this.linkChild(child, newParentID);
+		}
 	}
 	delete(entry: Entry) {
 		const row = this.record(entry);
 		if (!row) return;
 		this.entries.delete(entry.id);
+		if (row.cached) {
+			row.cached = false;
+			this.cachedOrder.delete(entry.id);
+			this.totalCachedBytes = Math.max(0, this.totalCachedBytes - finiteValue(entry.estimatedBytes));
+		}
+		this.unlinkChild(entry, row.parentID);
+		this.children.delete(entry.id);
 		for (const name of row.memberships) this.unindex(row, name);
 	}
-	settle(entry: Entry, branch: WorldBranch<unknown>, shared: boolean) {
-		const row = this.insert(entry);
-		row.cached = true;
+	settle(entry: Entry, branch: WorldBranch<unknown>, shared: boolean, parentID?: string) {
+		const row = this.insert(entry, parentID);
+		if (!row.cached) {
+			row.cached = true;
+			this.totalCachedBytes += finiteValue(entry.estimatedBytes);
+		}
+		row.recency = ++this.recency;
+		this.cachedOrder.delete(entry.id);
+		this.cachedOrder.set(entry.id, row);
 		if (shared && (branch.inputSource || branch.reconstruct)) {
 			row.inputs = true;
 			if (!branch.inputResources) this.index(row, "inputs:unindexed");
 			for (const input of branch.inputResources ?? [])
 				this.index(row, inputPartition(input.path, input.descendants));
 		}
+	}
+	updateBytes(entry: Entry, delta: number) {
+		const row = this.record(entry);
+		if (row?.cached) this.totalCachedBytes = Math.max(0, this.totalCachedBytes + delta);
 	}
 	indexView(entry: Entry, key: string, retained: boolean) {
 		const row = this.record(entry);
@@ -193,27 +241,25 @@ class CandidateStore<Entry extends CandidateStoreEntry> {
 		}
 		return result.sort((a, b) => a.match.distance - b.match.distance || b.recency - a.recency);
 	}
-	recordHit(entry: Entry, _limits: ResultCacheLimits) {
+	recordHit(entry: Entry) {
 		const row = this.record(entry);
 		if (!row?.cached) return;
 		row.recency = ++this.recency;
+		this.cachedOrder.delete(entry.id);
+		this.cachedOrder.set(entry.id, row);
 	}
-	trim(limits: ResultCacheLimits, canEvict: (entry: Entry) => boolean) {
-		const retired: Entry[] = [];
-		const rows = [...this.entries.values()].filter((row) => row.cached);
-		let count = rows.length;
-		let bytes = rows.reduce((sum, row) => sum + finiteValue(row.entry.estimatedBytes), 0);
-		if (count <= limits.maxEntries && bytes <= limits.maxBytes) return retired;
-		rows.sort((a, b) => a.recency - b.recency);
-		for (const row of rows) {
-			if (count <= limits.maxEntries && bytes <= limits.maxBytes) break;
-			if (!canEvict(row.entry)) continue;
-			count--;
-			bytes -= finiteValue(row.entry.estimatedBytes);
-			this.delete(row.entry);
-			retired.push(row.entry);
+	trim(
+		limits: ResultCacheLimits,
+		canEvict: (entry: Entry) => boolean,
+		onEvict: (entry: Entry) => void,
+		extraBytes: () => number,
+	) {
+		if (this.cachedOrder.size <= limits.maxEntries && this.totalCachedBytes + extraBytes() <= limits.maxBytes) return;
+		for (const row of [...this.cachedOrder.values()]) {
+			if (this.cachedOrder.size <= limits.maxEntries && this.totalCachedBytes + extraBytes() <= limits.maxBytes) break;
+			if (!this.cachedOrder.has(row.entry.id) || !canEvict(row.entry)) continue;
+			onEvict(row.entry);
 		}
-		return retired;
 	}
 }
 function inputIndexBytes(branch: WorldBranch<unknown>): number {
@@ -265,10 +311,9 @@ interface Entry<Output> extends CandidateStoreEntry {
 	childPins: number;
 	phase: EntryPhase;
 	startedAt?: number;
-	detached?: boolean;
-	background?: boolean;
-	authoritative?: boolean;
-	depth?: number;
+	partialOutputs?: boolean;
+	cacheCharged?: boolean;
+	borrowedBytes?: number;
 	unadoptable?: string;
 	actorWaitWatch?: (signal: AbortSignal) => (() => void) | void;
 	liveWatch?: () => void;
@@ -355,7 +400,6 @@ export interface LocalExecutionHooks<Output> {
 		"maxConcurrentActions" | "resourceCacheMaxEntries" | "resourceCacheMaxBytes" | "reuseEnabled"
 	>;
 	effect?(key: ActionKey): ActionEffect | undefined;
-	authoritative?(call: ExecutionCall): boolean;
 	adoptable?(call: ExecutionCall, key: ActionKey): boolean;
 	cacheable?(call: ExecutionCall, key: ActionKey): boolean;
 	key(call: ExecutionCall, actor: boolean): Promise<ActionKey | undefined>;
@@ -414,14 +458,12 @@ interface Handle<Output> {
 	parentID?: string;
 	startedAt: number;
 	released: boolean;
-	detached?: boolean;
 	settled?: boolean;
-	stream?: ExecutionStreamEpoch;
 	entry?: Entry<Output>;
 	completion: Promise<RunCompletion<Output>>;
 	detach?: () => void;
 }
-/** The same resource owners serve authoritative and private executions. Handles own interest in work. */
+/** Transparent computation cache serving authoritative and speculative callers with unified lifecycle ownership. */
 export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 	private readonly pool = new CandidateStore<Entry<Output>>();
 	private readonly lifetime = new RuntimeLifecycleLane();
@@ -440,6 +482,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 	private readonly actorExecuting = new Map<string, number>();
 	private readonly adoptedHandles = new Set<string>();
 	private readonly unadoptableKeys = new Map<string, { readonly id: string; readonly reason: string }>();
+	private borrowedBytes = 0;
 	private sequence = 0;
 	private readonly hooks: LocalExecutionHooks<Output>;
 	constructor(hooks: LocalExecutionHooks<Output>) {
@@ -458,41 +501,13 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			(this.hooks.settings().maxConcurrentActions ?? speculativeConfig().runtime.maxConcurrentActions)
 		);
 	}
-	private evictRunning(predicate: (entry: Entry<Output>) => boolean, limit = Infinity, allowReferenced = false): number {
-		let evicted = 0;
+	private abortRunning(predicate: (entry: Entry<Output>) => boolean) {
 		for (const entry of [...this.running]) {
-			if (evicted >= limit) break;
-			if (!entry.pins && (allowReferenced || (!this.hasParentUsers(entry) && !entry.handles.size)) && predicate(entry)) {
-				entry.detached = false;
+			if (!entry.pins && predicate(entry)) {
 				this.syncLiveWatch(entry);
 				entry.work.controller.abort();
-				this.running.delete(entry);
-				evicted++;
 			}
 		}
-		return evicted;
-	}
-	private ensureCapacity(authoritative = false, background = false, depth = 0): boolean {
-		if (background && (this.actorExecuting.size > 0 || [...this.running].some((entry) => entry.background)))
-			return false;
-		while (this.atCapacity() && this.evictRunning((entry) => Boolean(entry.unadoptable) && !entry.authoritative, 1, true)) {}
-		while (this.atCapacity() && this.evictRunning((entry) => Boolean(entry.detached) && !entry.authoritative, 1)) {}
-		if (!background) {
-			while (this.atCapacity() && this.evictRunning((entry) => Boolean(entry.background), 1, true)) {}
-			while (this.atCapacity()) {
-				let deepest: Entry<Output> | undefined;
-				for (const entry of this.running) {
-					if (!entry.pins && !entry.authoritative && (entry.depth ?? 0) > depth) {
-						if (!deepest || (entry.depth ?? 0) > (deepest.depth ?? 0)) deepest = entry;
-					}
-				}
-				if (!deepest || !this.evictRunning((entry) => entry === deepest, 1, true)) break;
-			}
-		}
-		if (authoritative) {
-			while (this.atCapacity() && this.evictRunning((entry) => !entry.authoritative, 1, true)) {}
-		}
-		return !this.atCapacity();
 	}
 	private nextID() {
 		return "run-" + ++this.sequence;
@@ -500,6 +515,10 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 	private disposeBranch(entry: Entry<Output>) {
 		if (entry.disposed) return Promise.resolve();
 		entry.disposed = true;
+		if (entry.borrowedBytes) {
+			this.borrowedBytes = Math.max(0, this.borrowedBytes - entry.borrowedBytes);
+			entry.borrowedBytes = 0;
+		}
 		return this.lifetime.release(candidateBranch(entry));
 	}
 	private effectiveParent(entry: Entry<Output>) {
@@ -514,15 +533,21 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 	}
 	private dropFromPool(entry: Entry<Output>) {
 		for (const key of entry.resultViews?.keys() ?? []) this.setView(entry, key);
+		const children = this.pool.childrenOf(entry);
+		const wasCached = this.pool.isCached(entry);
+		if (entry.phase === "adopted") this.pool.reparentChildren(entry, this.effectiveParent(entry)?.id);
 		this.pool.delete(entry);
+		if (wasCached && entry.cacheCharged && !entry.disposed && !entry.borrowedBytes) {
+			entry.borrowedBytes = finiteValue(entry.estimatedBytes);
+			this.borrowedBytes += entry.borrowedBytes;
+		}
 		if (entry.phase !== "adopted") {
-			for (const child of this.pool.cached())
-				if (!this.isCacheRetained(child)) this.evictFromPool(child);
+			for (const child of children)
+				if (this.pool.isCached(child) && !this.isCacheRetained(child)) this.evictFromPool(child);
 		}
 	}
 	private remove(entry: Entry<Output>) {
 		if (entry.phase === "removed") return;
-		this.running.delete(entry);
 		entry.phase = "removed";
 		this.dropFromPool(entry);
 		for (const id of entry.handles) {
@@ -536,11 +561,8 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 	private releaseUnreferenced(entry: Entry<Output>) {
 		if (entry.pins || entry.handles.size || this.hasParentUsers(entry)) return;
 		if (entry.phase === "running") {
-			if (entry.detached && !entry.unadoptable) return;
-			if (this.running.has(entry)) {
-				entry.work.controller.abort();
-				this.running.delete(entry);
-			}
+			if (this.canKeepDetached(entry)) return;
+			if (this.running.has(entry)) entry.work.controller.abort();
 			return;
 		}
 		if (entry.phase === "settled" && !this.isCacheRetained(entry)) {
@@ -557,11 +579,12 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		);
 	}
 	private trim() {
-		for (const entry of this.pool.trim(
+		this.pool.trim(
 			this.limits(),
 			(entry) => !entry.pins && entry.phase !== "running",
-		))
-			this.evictFromPool(entry);
+			(entry) => this.evictFromPool(entry),
+			() => this.borrowedBytes,
+		);
 	}
 	private releaseView(resource?: ViewResource) {
 		if (resource && --resource.references === 0) void this.lifetime.release(resource);
@@ -571,7 +594,9 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		if (view?.resource) view.resource.references++;
 		if (view) (entry.resultViews ??= new Map()).set(key, view);
 		else entry.resultViews?.delete(key);
-		entry.estimatedBytes += (view?.bytes ?? 0) - (prior?.bytes ?? 0);
+		const delta = (view?.bytes ?? 0) - (prior?.bytes ?? 0);
+		entry.estimatedBytes += delta;
+		this.pool.updateBytes(entry, delta);
 		this.pool.indexView(entry, key, !!view);
 		this.releaseView(prior?.resource);
 	}
@@ -601,7 +626,13 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			lookup: function* (path?: string): Iterable<object> {
 				if (released || !session.limits().maxEntries) return;
 				for (const entry of [...session.pool.lookupInputs(path ? [path] : undefined), ...session.running]) {
-					if (entry === exclude || entry.parent || entry.route.reuse !== "shared_result") continue;
+					if (
+						entry === exclude ||
+						entry.parent ||
+						entry.route.reuse !== "shared_result" ||
+						entry.work.controller.signal.aborted
+					)
+						continue;
 					const source = candidateBranch(entry)?.inputSource ?? entry.inputSource;
 					if (!source) continue;
 					if (!leases.has(entry)) {
@@ -710,17 +741,6 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 	}
 	private attach(handle: Handle<Output>, entry: Entry<Output>) {
 		handle.entry = entry;
-		if (handle.detached) {
-			this.handles.delete(handle.id);
-			if (!entry.handles.size && this.canKeepDetached(entry)) {
-				entry.detached = true;
-				this.syncLiveWatch(entry);
-			} else {
-				this.releaseUnreferenced(entry);
-			}
-			return;
-		}
-		entry.detached = false;
 		entry.handles.add(handle.id);
 		this.syncLiveWatch(entry);
 	}
@@ -747,7 +767,6 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 	private retain(entry: Entry<Output>, branch: WorldBranch<Output>, execution: TimelineInterval) {
 		const limits = this.limits();
 		entry.estimatedBytes = estimateStructuredBytes(branch.output) + inputIndexBytes(branch) + branch.capturedBytes;
-		this.running.delete(entry);
 		entry.phase = "settled";
 		entry.work.succeed(branch, execution, execution.completedAt - execution.startedAt);
 		if (
@@ -759,7 +778,8 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			this.evictFromPool(entry);
 			return;
 		}
-		this.pool.settle(entry, branch, entry.route.reuse === "shared_result");
+		entry.cacheCharged = true;
+		this.pool.settle(entry, branch, entry.route.reuse === "shared_result", this.effectiveParent(entry)?.id);
 		this.trim();
 	}
 	private async keepInputs(
@@ -790,72 +810,87 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		this.unadoptableKeys.set(key, { id, reason });
 		while (this.unadoptableKeys.size > max) this.unadoptableKeys.delete(this.unadoptableKeys.keys().next().value!);
 	}
-	private recheckWrites(key: ActionKey, branch?: WorldBranch<Output>, writtenPaths?: readonly string[]) {
-		if ((this.hooks.effect?.(key) ?? key.semantics?.effect) === "observation" || branch?.effectFree) return;
-		this.adoptedHandles.clear();
+	invalidateWorkspace(
+		options: {
+			key?: ActionKey;
+			branch?: WorldBranch<Output>;
+			writtenPaths?: readonly string[];
+			beforeMs?: number;
+			abortExclusive?: boolean;
+			abortAll?: boolean;
+			exclude?: Entry<Output>;
+		} = {},
+	): void {
+		const { key, branch, writtenPaths, beforeMs, abortExclusive, abortAll, exclude } = options;
 		this.unadoptableKeys.clear();
-		const paths =
-			writtenPaths ??
-			(branch?.resources ?? key.resources).flatMap((value) =>
-				key.resourceRoot || path.isAbsolute(value) ? [path.resolve(key.resourceRoot ?? "", value)] : [],
+		if (key) {
+			if ((this.hooks.effect?.(key) ?? key.semantics?.effect) === "observation" || branch?.effectFree) return;
+			this.adoptedHandles.clear();
+			const paths =
+				writtenPaths ??
+				(branch?.resources ?? key.resources).flatMap((value) =>
+					key.resourceRoot || path.isAbsolute(value) ? [path.resolve(key.resourceRoot ?? "", value)] : [],
+				);
+			if (paths.length) {
+				this.hooks.writes?.(paths);
+				for (const entry of this.pool.cached()) {
+					const revoked = candidateBranch(entry)?.invalidateInputs?.(paths);
+					if (revoked?.length) this.pool.invalidateInputs(entry, revoked);
+				}
+			}
+		}
+		if (abortAll) {
+			this.abortRunning((entry) => entry !== exclude && (entry.startedAt ?? Infinity) < (beforeMs ?? Infinity));
+		} else if (abortExclusive || beforeMs !== undefined) {
+			const cutoff = beforeMs ?? Infinity;
+			this.abortRunning(
+				(entry) =>
+					entry !== exclude &&
+					!this.effectiveParent(entry) &&
+					entry.route.reuse === "exclusive_branch" &&
+					(entry.startedAt ?? Infinity) < cutoff,
 			);
-		if (!paths.length) return;
-		this.hooks.writes?.(paths);
-		for (const entry of this.pool.cached()) {
-			const revoked = candidateBranch(entry)?.invalidateInputs?.(paths);
-			if (revoked?.length) this.pool.invalidateInputs(entry, revoked);
 		}
 	}
 	private async run(entry: Entry<Output>, parent?: WorldBranch<Output>) {
 		const { call, key, route, id, work } = entry;
 		const started = performance.now();
 		entry.startedAt = started;
-		const entryEffect = key && (this.hooks.effect?.(key) ?? key.semantics?.effect);
-		if (entry.authoritative && entryEffect === "workspace_mutation") {
-			this.evictRunning(
-				(other) => other !== entry && other.route.reuse === "exclusive_branch" && !other.authoritative,
-				Infinity,
-				true,
-			);
-		}
 		const inputs = this.borrow(entry);
 		let branch: WorldBranch<Output> | undefined;
 		try {
 			work.start(started);
 			this.hooks.event?.(call, id, route, "running", 0);
-			const runFork = () =>
-				this.hooks.fork(
-					call,
-					key!,
-					route,
-					id,
-					work.controller.signal,
-					{
-						inputs: !parent ? inputs.lookup : undefined,
-						onInputSource: (source) => {
-							entry.inputSource = source;
-						},
-						onUnadoptable: (reason) => {
-							if (entry.work.controller.signal.aborted) return;
-							entry.unadoptable ??= reason;
-							this.syncLiveWatch(entry);
-							if (!entry.parent && entry.key && !entry.background && entry.route.reuse === "exclusive_branch")
-								this.rememberUnadoptable(entry.key.key, entry.id, reason);
-							if (!entry.pins && !this.hasParentUsers(entry) && !entry.background) {
-								entry.detached = false;
-								entry.work.controller.abort();
-								this.running.delete(entry);
-							}
-						},
-						onActorWait: (watch) => {
-							entry.actorWaitWatch = watch;
-							this.syncLiveWatch(entry);
-						},
-					},
-					parent,
-				);
 			const evaluation = await TimelineInterval.measure(
-				() => (entry.authoritative ? withPriorityIO(runFork) : runFork()),
+				() =>
+					this.hooks.fork(
+						call,
+						key!,
+						route,
+						id,
+						work.controller.signal,
+						{
+							inputs: !parent ? inputs.lookup : undefined,
+							onInputSource: (source) => {
+								entry.inputSource = source;
+							},
+							onUnadoptable: (reason) => {
+								if (entry.work.controller.signal.aborted) return;
+								entry.unadoptable ??= reason;
+								this.syncLiveWatch(entry);
+								if (!entry.parent && entry.key && !entry.partialOutputs && entry.route.reuse === "exclusive_branch")
+									this.rememberUnadoptable(entry.key.key, entry.id, reason);
+								if (!entry.pins && !this.hasParentUsers(entry) && !entry.partialOutputs) {
+									entry.work.controller.abort();
+								}
+							},
+							onActorWait: (watch) => {
+								entry.actorWaitWatch = watch;
+								this.syncLiveWatch(entry);
+							},
+						},
+						parent,
+					),
 				(b) => b.computationDependencies ?? [],
 				{ id, source: "speculation" },
 			);
@@ -865,10 +900,11 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 				await this.keepInputs(entry, branch, evaluation.computation, false);
 				throw new Error("output_rejected");
 			}
-			if (route.reuse === "exclusive_branch" && !(entry.authoritative && entryEffect === "workspace_mutation")) {
+			if (route.reuse === "exclusive_branch") {
 				await this.keepInputs(entry, branch, evaluation.computation, false);
 				work.controller.signal.throwIfAborted();
 			}
+			this.running.delete(entry);
 			this.retain(entry, branch, evaluation.computation);
 			this.hooks.event?.(call, id, route, "succeeded", performance.now() - started, branch);
 		} catch (error) {
@@ -889,7 +925,6 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			this.remove(entry);
 		} finally {
 			this.running.delete(entry);
-			entry.detached = false;
 			this.syncLiveWatch(entry);
 			entry.inputSource = undefined;
 			inputs.release();
@@ -911,6 +946,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		for (const { entry, match } of this.pool.lookup(key, includeInputs)) {
 			if (signal.aborted) return;
 			if (skipped?.has(entry)) continue;
+			if (entry.phase === "running" && entry.work.controller.signal.aborted) continue;
 			const base = parent ? entry.parent : this.effectiveParent(entry);
 			if (entry.phase === "adopted" && entry.route.reuse === "exclusive_branch") continue;
 			if (base !== parent || (parent && match.kind === "inputs")) continue;
@@ -956,7 +992,8 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 						entry.work.execution.status === "running" &&
 						effect !== "workspace_mutation"
 					) {
-						if (!this.hasParentUsers(entry)) entry.work.controller.abort();
+						if ((entry.unadoptable || match.kind === "exact") && !this.hasParentUsers(entry))
+							entry.work.controller.abort();
 						skipped?.add(entry);
 						if (entry.unadoptable) {
 							this.hooks.rejection?.(call, {
@@ -1018,19 +1055,17 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 						lease!.adopt();
 						entry.phase = "adopted";
 						this.dropFromPool(entry);
-						this.recheckWrites(key, execution.output);
+						this.invalidateWorkspace({
+							key,
+							branch: execution.output,
+							exclude: entry,
+							abortExclusive: effect === "workspace_mutation",
+						});
 						if (!entry.parent) {
 							this.adoptedHandles.add(entry.id);
 							for (const handleID of entry.handles) this.adoptedHandles.add(handleID);
 						}
 						await this.keepInputs(entry, execution.output, execution.toolExecution, true);
-						if (effect === "workspace_mutation") {
-							this.evictRunning(
-								(other) => other !== entry && other.route.reuse === "exclusive_branch" && !other.authoritative,
-								Infinity,
-								true,
-							);
-						}
 					} else {
 						if (actor && !view.validate) {
 							try {
@@ -1048,7 +1083,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 							} catch {
 								/* An opaque result cannot be retained. */
 							}
-							this.pool.recordHit(entry, this.limits());
+							if (actor || match.kind === "inputs") this.pool.recordHit(entry);
 						}
 					}
 					return { output, view };
@@ -1085,11 +1120,9 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 
 	speculate(
 		call: ExecutionCall,
-		options: { after?: string; signal?: AbortSignal; admitSignal?: AbortSignal; background?: boolean; depth?: number; stream?: ExecutionStreamEpoch } = {},
+		options: { after?: string; signal?: AbortSignal; admitSignal?: AbortSignal; partialOutputs?: boolean } = {},
 	): SpeculativeRun<Output> {
-		const authoritative = this.hooks.authoritative?.(call) === true;
-		const background = options.background === true && !authoritative;
-		const depth = authoritative ? 0 : Math.max(0, options.depth ?? 0);
+		const partialOutputs = options.partialOutputs === true;
 		const id = this.nextID();
 		const controller = new AbortController();
 		const rawParent = options.after ? this.handles.get(options.after) : undefined;
@@ -1104,7 +1137,6 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			parentID: parent ? options.after : undefined,
 			startedAt: performance.now(),
 			released: false,
-			...(options.stream ? { stream: options.stream } : {}),
 			completion: Promise.resolve({ status: "cancelled", reason: "closed" }),
 		};
 		if (
@@ -1152,7 +1184,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					if (!key) return { status: "rejected", reason: "action_not_keyable" };
 					let base: Entry<Output> | undefined;
 					if (parent) {
-						if (!parent.settled && !this.ensureCapacity(authoritative, background, depth))
+						if (!parent.settled && this.atCapacity())
 							return { status: "rejected", reason: "concurrency_limit" };
 						const ready = await waitForCompletion(parent.completion, signal);
 						if (ready.status !== "completed" || ready.value.status !== "completed" || !parent.entry)
@@ -1169,6 +1201,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 							pinned = base;
 							pinned.pins++;
 							pinned.childPins++;
+							this.pool.recordHit(base);
 						}
 					}
 					if (!base) {
@@ -1219,11 +1252,6 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 						waiting.add(admissionRecord);
 						this.admitting.set(key.key, waiting);
 					}
-					if (
-						!this.ensureCapacity(authoritative, background, depth) &&
-						!this.pool.lookup(key, false).some(({ entry }) => entry.parent === base && !seen.has(entry))
-					)
-						return { status: "rejected", reason: "concurrency_limit" };
 					const branch = base && candidateBranch(base);
 					const route = await this.hooks.route(call, key, signal, branch);
 					signal.throwIfAborted();
@@ -1231,7 +1259,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 						return { status: "rejected", reason: "execution_route_missing" };
 					if (!base && route.reuse === "exclusive_branch" && (this.actorExecuting.get(key.key) ?? 0) > 0)
 						return { status: "rejected", reason: "actor_executing" };
-					if (!base && !background && route.reuse === "exclusive_branch" && this.unadoptableKeys.has(key.key))
+					if (!base && !partialOutputs && route.reuse === "exclusive_branch" && this.unadoptableKeys.has(key.key))
 						return { status: "rejected", reason: "process_provenance_indeterminate" };
 					const permission = await this.hooks.authorize(call, key, route, signal, false);
 					signal.throwIfAborted();
@@ -1263,21 +1291,17 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					let entry = existing;
 					if (!entry) {
 						if (options.admitSignal?.aborted) return { status: "cancelled", reason: "released" };
-						if (!this.ensureCapacity(authoritative, background, depth)) return { status: "rejected", reason: "concurrency_limit" };
+						if (this.atCapacity()) return { status: "rejected", reason: "concurrency_limit" };
 						entry = this.makeEntry(call, key, route, id);
 						entry.parent = base;
-						entry.depth = depth;
-						if (authoritative) entry.authoritative = true;
-						if (background) entry.background = true;
-						this.pool.insert(entry);
+						if (partialOutputs) entry.partialOutputs = true;
+						this.pool.insert(entry, this.effectiveParent(entry)?.id);
 						this.running.add(entry);
 						this.attach(handle, entry);
 						admitted();
 						this.lifetime.track(this.run(entry, branch));
 					} else {
-						if (authoritative) entry.authoritative = true;
-						if (!background) entry.background = false;
-						entry.depth = Math.min(entry.depth ?? depth, depth);
+						if (partialOutputs) entry.partialOutputs = true;
 						this.attach(handle, entry);
 						admitted();
 					}
@@ -1358,16 +1382,6 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			}
 			signal.throwIfAborted();
 			const nativeEffect = key && (this.hooks.effect?.(key) ?? key.semantics?.effect);
-			if (nativeEffect === "unbounded") {
-				this.evictRunning(
-					(other) =>
-						other.route.reuse === "exclusive_branch" &&
-						!other.authoritative &&
-						Boolean(other.unadoptable),
-					Infinity,
-					true,
-				);
-			}
 			const wasExecuting = this.actorExecuting.size > 0;
 			if (key) this.actorExecuting.set(key.key, (this.actorExecuting.get(key.key) ?? 0) + 1);
 			if (!wasExecuting && this.actorExecuting.size > 0) this.syncAllLiveWatches();
@@ -1408,13 +1422,12 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 						() => [...dependencies, ...(capture?.computationDependencies ?? [])],
 						{ id, source: "actor_result" },
 					);
-					if (key) this.recheckWrites(key, undefined, options.writtenPaths?.());
-					if (nativeEffect === "workspace_mutation") {
-						this.evictRunning(
-							(other) => other.route.reuse === "exclusive_branch" && !other.authoritative,
-							Infinity,
-							true,
-						);
+					if (key) {
+						this.invalidateWorkspace({
+							key,
+							writtenPaths: options.writtenPaths?.(),
+							abortExclusive: nativeEffect === "workspace_mutation",
+						});
 					}
 					if (
 						capture &&
@@ -1461,83 +1474,29 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			}
 		}));
 	}
-	/** Release caller interest; with keepRunning, a running root entry finishes filling the cache until evicted or invalidated. */
-	release(id: string, keepRunning = false): void {
+	/** Withdraw caller interest; unadmitted requests cancel, while running root fills remain managed by the cache. */
+	release(id: string): void {
 		const handle = this.handles.get(id);
 		if (!handle) return;
 		handle.released = true;
 		handle.detach?.();
 		if (handle.parentUsers) return;
 		const entry = handle.entry;
-		if (!entry) {
-			if (
-				keepRunning &&
-				(!handle.parentID || this.adoptedHandles.has(handle.parentID)) &&
-				this.limits().maxEntries > 0
-			) {
-				handle.detached = true;
-				return;
-			}
-			this.handles.delete(id);
-			handle.controller.abort();
-			return;
-		}
 		this.handles.delete(id);
-		if (!keepRunning) handle.controller.abort();
+		handle.controller.abort();
+		if (!entry) return;
 		entry.handles.delete(id);
-		if (keepRunning && this.canKeepDetached(entry)) {
-			entry.detached = true;
-			this.syncLiveWatch(entry);
-			return;
-		}
 		this.releaseUnreferenced(entry);
 	}
-	detach(id: string): void { this.release(id, true); }
-	isAdopted(id: string): boolean { return this.adoptedHandles.has(id); }
 	hasRunningExclusive(): boolean {
-		for (const entry of this.running) if (!this.effectiveParent(entry) && entry.route.reuse === "exclusive_branch") return true;
+		for (const entry of this.running)
+			if (!entry.work.controller.signal.aborted && !this.effectiveParent(entry) && entry.route.reuse === "exclusive_branch")
+				return true;
 		return false;
-	}
-	hasCompleted(key: ActionKey): boolean {
-		return this.pool.lookup(key, false).some(({ entry }) => entry.work.execution.status === "succeeded");
 	}
 	evictRun(id: string): void {
 		this.release(id);
-		this.evictRunning((entry) => entry.id === id, 1);
-	}
-	/** Evict running exclusive-branch handles from older epochs of a streaming producer while preserving completed cache entries and co-owned runs. */
-	supersedeStream(streamID: string, epoch: number, keepRunIDs?: ReadonlySet<string>): ReadonlySet<string> {
-		const released = new Set<string>();
-		for (const handle of [...this.handles.values()]) {
-			if (handle.released || handle.stream?.id !== streamID) continue;
-			if (keepRunIDs?.has(handle.id)) {
-				if (epoch > handle.stream.epoch) handle.stream = { id: streamID, epoch };
-				continue;
-			}
-			if (
-				handle.stream.epoch < epoch &&
-				(!handle.entry || (handle.entry.phase === "running" && handle.entry.route.reuse === "exclusive_branch"))
-			) {
-				this.release(handle.id);
-				released.add(handle.id);
-			}
-		}
-		return released;
-	}
-	evictExclusiveBefore(timestampMs: number): void {
-		this.unadoptableKeys.clear();
-		for (const handle of [...this.handles.values()]) {
-			if (!handle.entry && handle.detached && handle.startedAt < timestampMs) this.release(handle.id);
-		}
-		this.evictRunning(
-			(entry) =>
-				!this.effectiveParent(entry) &&
-				entry.route.reuse === "exclusive_branch" &&
-				(entry.startedAt ?? Infinity) < timestampMs &&
-				!entry.authoritative,
-			Infinity,
-			true,
-		);
+		this.abortRunning((entry) => entry.id === id);
 	}
 	snapshot(): SpeculativeCacheSnapshot {
 		const entries = this.pool.cached();

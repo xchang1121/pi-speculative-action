@@ -96,7 +96,6 @@ export class ActorForkPlanSource {
 			const feedback = pending.reuseFeedback;
 			await turn.request("self-speculation","proposal",turn.signal, async signal => {
 				let count = 0;
-				const streamID = "self-speculation:" + turnID;
 				const liveCalls = new Map<string, LiveForkCall>();
 				const effectByActionSig = new Map<string, GeneratedCall["effect"]>();
 				const branchChains = new Map<string, ForkBranchChain>();
@@ -150,7 +149,6 @@ export class ActorForkPlanSource {
 							if (entry.epoch === undefined || attempt > entry.epoch) entry.epoch = attempt;
 						}
 					}
-					const released = turn.session.supersedeStream?.(streamID, attempt, keepRunIDs);
 					for (const cont of [...activeContinuations]) {
 						if (!batchPathKeys(cont.calls).every((key) => keptPaths.has(key))) {
 							cont.controller.abort();
@@ -158,15 +156,13 @@ export class ActorForkPlanSource {
 						}
 					}
 					for (const entry of [...liveCalls.values()]) {
-						if (entry.runID && released?.has(entry.runID)) {
-							deactivateEntry(entry);
-						} else if (
-							released === undefined &&
+						if (
 							(entry.epoch ?? 0) < attempt &&
 							(!keptPaths.has(entry.pathKey) || (entry.after && !keepRunIDs.has(entry.after))) &&
 							!entry.completed
 						) {
 							deactivateEntry(entry);
+							if (entry.runID) void Promise.resolve(turn.session.release(entry.runID)).catch(() => undefined);
 						}
 					}
 				};
@@ -188,12 +184,11 @@ export class ActorForkPlanSource {
 						return existing.promise;
 					}
 					if (signal.aborted || isStaleEpoch(epoch, pathKey)) return Promise.resolve(undefined);
-					const stream = epoch !== undefined ? { id: streamID, epoch } : undefined;
 					let entry!: LiveForkCall;
 					const promise = (async () => {
 						const item = await turn.issue(
 							{ ...call, source: "self-speculation", group: "self-speculation:" + turnID + ":" + batch.id, feedback },
-							{ after, previousWrite, signal, stream },
+							{ after, previousWrite, signal },
 						);
 						if (!item) {
 							deactivateEntry(entry);
