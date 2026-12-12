@@ -1387,14 +1387,6 @@ function assembleAgentExecutionHost(
 					}
 				}
 				if (!write && (!changed || (!changed.uncertain && !dirtyPaths.size))) return;
-				const isWholeStale = (binding: ExecutionOperationBinding) => {
-					if (!binding.readPaths?.size || !dirtyPaths.size) return false;
-					for (const dirty of dirtyPaths) {
-						if (binding.writtenPaths?.has(dirty)) continue;
-						if (binding.readPaths.has(dirty)) return true;
-					}
-					return false;
-				};
 				const candidates: [string, { key: ActionKey; binding: ExecutionOperationBinding }][] = [];
 				for (const entry of remembered.entries()) {
 					const [id, { key, binding }] = entry;
@@ -1409,11 +1401,7 @@ function assembleAgentExecutionHost(
 				const checked = await Promise.all(
 					candidates.map(async (entry) => ({
 						entry,
-						stale:
-							!closed &&
-							(entry[1].binding.wholeAction
-								? isWholeStale(entry[1].binding)
-								: (await entry[1].binding.stale?.().catch(() => false)) === true),
+						stale: !closed && (await entry[1].binding.stale?.().catch(() => false)) === true,
 					})),
 				);
 				if (closed) return;
@@ -1433,28 +1421,18 @@ function assembleAgentExecutionHost(
 					if (!permission || permission.hash !== binding.permissionHash || !definition || closed) continue;
 					inFlightRemembered.add(binding);
 					const call: ExecutionCall = { tool: tool.name, input: key.input };
-					if (binding.wholeAction) {
-						calls.set(call, {
-							tool,
-							turnID,
-							binding: { action: permission },
-							prediction: { source: "backend", group: "backend", id: binding.identity, tool: tool.name, input: key.input },
-							rejections: [],
-						});
-					} else {
-						const epoch = definition.epoch + ":operation:" + binding.backend;
-						const op = buildActionKey({
-							...permission,
-							input: { operation: binding.identity },
-							semanticsEpoch: epoch,
-							semantics: { ...definition, resourceScope: undefined, ...binding.semantics, epoch },
-							executionContext: {
-								...(permission.executionContext as ToolInvocation),
-								operation: { binding, permission },
-							},
-						});
-						calls.set(call, { tool, turnID, binding: { action: op }, rejections: [] });
-					}
+					const epoch = definition.epoch + ":operation:" + binding.backend;
+					const op = buildActionKey({
+						...permission,
+						input: { operation: binding.identity },
+						semanticsEpoch: epoch,
+						semantics: { ...definition, resourceScope: undefined, ...binding.semantics, epoch },
+						executionContext: {
+							...(permission.executionContext as ToolInvocation),
+							operation: { binding, permission },
+						},
+					});
+					calls.set(call, { tool, turnID, binding: { action: op }, rejections: [] });
 					const run = measured(call, () => local.speculate(call));
 					unreleased.add(run.runID);
 					void pending

@@ -263,6 +263,7 @@ type StatObservation = {
 	readonly atimeNs?: bigint;
 	readonly nonAtimeDigest?: Sha256Digest;
 	readonly relatimeArmed?: boolean;
+	readonly nonSymlink?: boolean;
 };
 function isSelfRelatimeAdvance(
 	before: Pick<StatObservation, "atimeNs" | "nonAtimeDigest">,
@@ -655,6 +656,10 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 	};
 }
 
+const LINUX_STATX_TYPE_MASK = 1;
+const LINUX_S_IFMT = 0o170000n;
+const LINUX_S_IFLNK = 0o120000n;
+
 function nativeStatObservation(bytes: Buffer, extended: boolean): StatObservation {
 	const integer = (offset: number, size = 8, signed = false) => {
 		if (size === 2) return BigInt(bytes.readUInt16LE(offset));
@@ -713,9 +718,11 @@ function nativeStatObservation(bytes: Buffer, extended: boolean): StatObservatio
 			? FILESYSTEM_OBSERVATION_FIELDS
 			: FILESYSTEM_OBSERVATION_FIELDS.filter((name) => mask & (masks[name] ?? 0));
 	const nonAtimeFields = fields.includes("atimeNs") ? fields.filter((name) => name !== "atimeNs") : undefined;
+	const nonSymlink = (mask & LINUX_STATX_TYPE_MASK) !== 0 && (values.mode & LINUX_S_IFMT) !== LINUX_S_IFLNK;
 	return {
 		digest: filesystemObservationDigest(values, fields),
 		...(fields.length < FILESYSTEM_OBSERVATION_FIELDS.length ? { fields } : {}),
+		...(nonSymlink ? { nonSymlink: true } : {}),
 		...(nonAtimeFields?.length
 			? {
 					atimeNs: values.atimeNs,
@@ -1473,7 +1480,7 @@ export async function observeExecution(
 	const metadata = new Map<
 		string,
 		Extract<ObservedProcessPath, { role: "metadata" }> &
-			Pick<StatObservation, "atimeNs" | "nonAtimeDigest" | "relatimeArmed">
+			Pick<StatObservation, "atimeNs" | "nonAtimeDigest" | "relatimeArmed" | "nonSymlink">
 	>();
 	const locks = new Map<string, boolean>();
 	const privateChannels = new Set<string>();
@@ -1891,6 +1898,7 @@ export async function observeExecution(
 							fields: nonAtimeFields,
 							atimeNs: record.stat.atimeNs,
 							nonAtimeDigest: before.nonAtimeDigest,
+							...(before.nonSymlink || record.stat.nonSymlink ? { nonSymlink: true } : {}),
 							...(afterWrite ? { afterWrite: true } : {}),
 						});
 						continue;
@@ -1932,8 +1940,10 @@ export async function observeExecution(
 	if (deferredEmptyXattrs.length) {
 		const ctimeCoveredKeys = new Set<string>();
 		for (const entry of metadata.values()) {
-			if (!entry.fields || entry.fields.includes("ctimeNs"))
+			if (!entry.fields || entry.fields.includes("ctimeNs")) {
 				ctimeCoveredKeys.add(`${entry.path}\0${entry.followSymlinks ? 1 : 0}`);
+				if (!entry.followSymlinks && entry.nonSymlink) ctimeCoveredKeys.add(`${entry.path}\0${1}`);
+			}
 		}
 		for (const xattr of deferredEmptyXattrs) {
 			if (!ctimeCoveredKeys.has(`${xattr.target}\0${xattr.follow ? 1 : 0}`)) unsupported(xattr.name);
@@ -1976,7 +1986,7 @@ export async function observeExecution(
 	);
 	const metadataChanges = [...changed].filter((name) => !touched.has(name)).sort();
 	const metadataPaths: Extract<ObservedProcessPath, { role: "metadata" }>[] = [];
-	for (const { atimeNs: _a, nonAtimeDigest, relatimeArmed, ...entry } of metadata.values()) {
+	for (const { atimeNs: _a, nonAtimeDigest, relatimeArmed, nonSymlink: _n, ...entry } of metadata.values()) {
 		if (relatimeArmed && nonAtimeDigest && (openedPaths.has(entry.path) || listed.has(entry.path))) {
 			taints.add("clock");
 			metadataPaths.push({
