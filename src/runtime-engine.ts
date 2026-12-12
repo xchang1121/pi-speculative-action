@@ -790,7 +790,8 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			entry.phase === "running" &&
 			!this.effectiveParent(entry) &&
 			this.limits().maxEntries > 0 &&
-			(!entry.unadoptable || entry.partialOnly === true)
+			!entry.unadoptable &&
+			!entry.partialOnly
 		);
 	}
 	private syncLiveWatch(entry: Entry<Output>) {
@@ -946,7 +947,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					continue;
 				this.syncLiveWatch(entry);
 				entry.unadoptableAbort?.abort();
-				if (softPartial && this.hasPartialOutputs(entry)) {
+				if (softPartial && this.hasPartialOutputs(entry) && (entry.handles.size > 0 || this.hasParentUsers(entry))) {
 					entry.partialOnly = true;
 					this.dropFromPool(entry);
 				} else {
@@ -983,7 +984,11 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 									if (entry.work.controller.signal.aborted) return;
 									entry.unadoptable ??= reason;
 									entry.unadoptableAbort?.abort();
-									if (options?.continuePartial && this.hasPartialOutputs(entry)) {
+									if (
+										options?.continuePartial &&
+										this.hasPartialOutputs(entry) &&
+										(entry.handles.size > 0 || entry.pins > 0 || this.hasParentUsers(entry))
+									) {
 										entry.partialOnly = true;
 										this.syncLiveWatch(entry);
 										this.dropFromPool(entry);
@@ -1643,9 +1648,9 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 				try {
 					const { output, computation } = await TimelineInterval.measure(
 						() =>
-							nativeEffect !== "unbounded"
-								? withForegroundPriority(() => this.hooks.native(call, key, signal, { inputs: inputs.lookup }, dependencies))
-								: this.hooks.native(call, key, signal, { inputs: inputs.lookup }, dependencies),
+							withForegroundPriority(() =>
+								this.hooks.native(call, key, signal, { inputs: inputs.lookup }, dependencies),
+							),
 						() => [...dependencies, ...(capture?.computationDependencies ?? [])],
 						{ id, source: "actor_result" },
 					);

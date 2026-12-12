@@ -4381,7 +4381,20 @@ export class LinuxProcessReuseBackend {
 		validationCache?: SharedValidationCache,
 	): Promise<HeldExecDecision> {
 		return withForegroundPriority(
-			() => this.decideHeldExecInner(process, scope, record, parentSteps, onReplay, passiveRecord, preBarrier, parentProof, validationCache),
+			() =>
+				withPriorityIO(() =>
+					this.decideHeldExecInner(
+						process,
+						scope,
+						record,
+						parentSteps,
+						onReplay,
+						passiveRecord,
+						preBarrier,
+						parentProof,
+						validationCache,
+					),
+				),
 			false,
 		);
 	}

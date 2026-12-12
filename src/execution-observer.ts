@@ -1499,6 +1499,7 @@ export async function observeExecution(
 	const controls = new Set([options.controlledSocket, options.dispatcherSocket].filter(Boolean));
 	let controlledSocketUsed = false;
 	const streamFlags = new Map(options.outputEndpoints?.map((name, i) => [name, options.outputFlags?.[i]]));
+	const deferredEmptyXattrs: Array<{ readonly name: string; readonly target: string; readonly follow: boolean }> = [];
 	for (const record of ordered) {
 		const yieldPromise = slice();
 		if (yieldPromise) await yieldPromise;
@@ -1745,16 +1746,11 @@ export async function observeExecution(
 				const createdInRun = Boolean(
 					target && (ephemeral?.has(target) || createdFiles.has(objectKey(file) ?? "")),
 				);
-				const ctimeCovered = Boolean(
-					target &&
-						[...metadata.values()].some(
-							(entry) =>
-								entry.path === target &&
-								entry.followSymlinks === follow &&
-								(!entry.fields || entry.fields.includes("ctimeNs")),
-						),
-				);
-				if (createdInRun || ctimeCovered) continue;
+				if (createdInRun) continue;
+				if (target) {
+					deferredEmptyXattrs.push({ name, target, follow });
+					continue;
+				}
 				unsupported(name);
 			} else {
 				unsupported(name);
@@ -1931,6 +1927,16 @@ export async function observeExecution(
 				["rmdir", "unlinkat", "rename", "renameat", "renameat2"].includes(name)
 			)
 				listed.add(file);
+		}
+	}
+	if (deferredEmptyXattrs.length) {
+		const ctimeCoveredKeys = new Set<string>();
+		for (const entry of metadata.values()) {
+			if (!entry.fields || entry.fields.includes("ctimeNs"))
+				ctimeCoveredKeys.add(`${entry.path}\0${entry.followSymlinks ? 1 : 0}`);
+		}
+		for (const xattr of deferredEmptyXattrs) {
+			if (!ctimeCoveredKeys.has(`${xattr.target}\0${xattr.follow ? 1 : 0}`)) unsupported(xattr.name);
 		}
 	}
 	let outputStatusFlags: readonly [number, number] | undefined;
