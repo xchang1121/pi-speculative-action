@@ -113,6 +113,7 @@ import { definedProcessEnvironment } from "./linux-process-world.ts";
 import type { Sha256Digest } from "./primitives.ts";
 import {
 	BoundedRecencyMap,
+	capturePromotablePriority,
 	containsAnyFilesystemPath,
 	estimateStructuredBytes,
 	releaseOnce,
@@ -132,6 +133,7 @@ import {
 	stableEqual,
 	waitForForegroundDrain,
 	withForegroundPriority,
+	withPromotableContext,
 } from "./primitives.ts";
 import type {
 	ProcessExecutionContext,
@@ -2475,6 +2477,7 @@ export class LinuxProcessReuseBackend {
 		const resources = allocation.move();
 		const session = {
 			token,
+			promoted: capturePromotablePriority(),
 			processRoot,
 			sourceRoot,
 			sourceMounts,
@@ -3395,7 +3398,7 @@ export class LinuxProcessReuseBackend {
 										scope: session.scope,
 										signal,
 										descriptors: false,
-										decide: (held) => this.dispatchHeld(session, writer!, held),
+										decide: (held) => withPromotableContext(session.promoted, () => this.dispatchHeld(session, writer!, held)),
 									},
 									() =>
 										runSpawn([ready.dispatcher, "--output-channel=3", ...session.domain.launch(command)], {

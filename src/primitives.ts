@@ -623,6 +623,14 @@ export function capturePromotablePriority(): PromotedPriority | undefined {
 	return foregroundContext.getStore()?.promoted;
 }
 
+/** Restore a captured promotable priority across detached event/socket callbacks so foreground joins cannot self-deadlock. */
+export function withPromotableContext<T>(promoted: PromotedPriority | undefined, fn: () => T): T {
+	if (!promoted) return fn();
+	const store = foregroundContext.getStore();
+	if (store?.active || store?.promoted === promoted) return fn();
+	return foregroundContext.run({ active: false, promoted }, fn);
+}
+
 /** Register an OS-level background worker (e.g. cgroup) to pause while unjoined foreground work runs. */
 export function registerBackgroundSuspension(setPaused: (paused: boolean) => void): () => void {
 	const store = foregroundContext.getStore();
