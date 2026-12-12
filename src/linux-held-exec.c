@@ -1498,8 +1498,81 @@ static int attach_owned(pid_t root, long flags) {
   return result;
 }
 
+#define PI_HELD_FILTER_BYTES 16384u
+#define PI_HELD_FILTER_HEADER 16u
+
+struct held_filter {
+  uint32_t seq;
+  uint32_t intercept_all;
+  uint32_t count;
+  uint32_t used_bytes;
+  char paths[PI_HELD_FILTER_BYTES - PI_HELD_FILTER_HEADER];
+};
+
+static const struct held_filter *open_held_filter(const char *path) {
+  if (!path || !*path)
+    return NULL;
+  int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+  if (fd < 0)
+    return NULL;
+  struct stat st;
+  if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode) || st.st_uid != getuid() ||
+      st.st_size < (off_t)PI_HELD_FILTER_BYTES) {
+    close(fd);
+    return NULL;
+  }
+  void *mapped = mmap(NULL, PI_HELD_FILTER_BYTES, PROT_READ, MAP_SHARED, fd, 0);
+  close(fd);
+  return mapped == MAP_FAILED ? NULL : (const struct held_filter *)mapped;
+}
+
+static int filter_allows_skip(const struct held_filter *filter, pid_t pid) {
+  if (!filter)
+    return 0;
+  uint32_t seq1 = __atomic_load_n(&filter->seq, __ATOMIC_ACQUIRE);
+  if ((seq1 & 1u) != 0)
+    return 0;
+  if (__atomic_load_n(&filter->intercept_all, __ATOMIC_RELAXED) != 0)
+    return 0;
+  uint32_t count = __atomic_load_n(&filter->count, __ATOMIC_RELAXED);
+  uint32_t used = __atomic_load_n(&filter->used_bytes, __ATOMIC_RELAXED);
+  if (used > sizeof(filter->paths))
+    return 0;
+  if (count == 0) {
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    return __atomic_load_n(&filter->seq, __ATOMIC_RELAXED) == seq1;
+  }
+  char local[PI_HELD_FILTER_BYTES - PI_HELD_FILTER_HEADER];
+  memcpy(local, filter->paths, used);
+  __atomic_thread_fence(__ATOMIC_ACQUIRE);
+  if (__atomic_load_n(&filter->seq, __ATOMIC_RELAXED) != seq1)
+    return 0;
+  char proc_exe[64];
+  char exe_buf[PATH_MAX];
+  snprintf(proc_exe, sizeof(proc_exe), "/proc/%ld/exe", (long)pid);
+  ssize_t n = readlink(proc_exe, exe_buf, sizeof(exe_buf) - 1);
+  if (n <= 0 || (size_t)n >= sizeof(exe_buf) - 1)
+    return 0;
+  exe_buf[n] = '\0';
+  if (n >= 10 && !strcmp(exe_buf + n - 10, " (deleted)"))
+    return 0;
+  size_t pos = 0;
+  uint32_t seen = 0;
+  while (pos < used && seen < count) {
+    size_t len = strnlen(local + pos, used - pos);
+    if (pos + len >= used)
+      return 0;
+    if (len == (size_t)n && memcmp(local + pos, exe_buf, len) == 0)
+      return 0;
+    pos += len + 1;
+    seen++;
+  }
+  return seen == count;
+}
+
 static int trace(const char *socket_path, const char *token, const char *execution_id, int skip,
-                 unsigned skip_code, int descriptors, int skip_root, const char *source_root) {
+                 unsigned skip_code, int descriptors, int skip_root, const char *source_root,
+                 const char *filter_path) {
   pid_t barrier = 0;
   sigset_t blocked;
   sigset_t original;
@@ -1517,6 +1590,7 @@ static int trace(const char *socket_path, const char *token, const char *executi
   long flags = options;
   if (attach_owned(root, flags) < 0)
     return 72;
+  const struct held_filter *filter = open_held_filter(filter_path);
   int status = 0;
   int root_status = -1;
   enum { OBSERVING, RETIRE_REQUESTED, DRAINING } phase = OBSERVING;
@@ -1776,6 +1850,8 @@ static int trace(const char *socket_path, const char *token, const char *executi
             item = processes;
             item->stop = TRACE_STOPPED;
           }
+          if (filter_allows_skip(filter, pid))
+            break;
           if ((source_root && !cwd_within_root(pid, source_root)) || scan_descriptors(pid, 1) != 0)
             break;
           if (descriptors && has_shared_files_sibling(processes, item)) {
@@ -1803,6 +1879,8 @@ static int trace(const char *socket_path, const char *token, const char *executi
     release_process(&processes, processes->pid, 0);
   free(polling);
   close(signals);
+  if (filter)
+    munmap((void *)filter, PI_HELD_FILTER_BYTES);
   pthread_sigmask(SIG_SETMASK, &original, NULL);
   if (root_status < 0)
     return phase != OBSERVING ? 0 : 125;
@@ -1833,6 +1911,8 @@ fatal:
     release_process(&processes, processes->pid, 0);
   free(polling);
   close(signals);
+  if (filter)
+    munmap((void *)filter, PI_HELD_FILTER_BYTES);
   return 125;
 }
 
@@ -1962,10 +2042,11 @@ int main(int argc, char **argv) {
     char *descriptors = getenv("PI_SPEC_HELD_EXEC_DESCRIPTORS");
     char *skip = getenv("PI_SPEC_HELD_EXEC_ROOT");
     char *source_root = getenv("PI_SPEC_HELD_EXEC_SOURCE_ROOT");
+    char *filter_path = getenv("PI_SPEC_HELD_EXEC_FILTER");
     if (!probe && (!socket || !token || !id))
       return 64;
     return trace(socket, token, id, probe, probe ? (unsigned)atoi(argv[2]) : 0,
-                 descriptors && !strcmp(descriptors, "1"), !!skip, source_root);
+                 descriptors && !strcmp(descriptors, "1"), !!skip, source_root, filter_path);
   }
   if (argc >= 5 && (!strcmp(argv[1], "--exec") || !strcmp(argv[1], "--exec-closed-input")))
     return execute_stdio(argv[2], argv + 3, !strcmp(argv[1], "--exec-closed-input"));

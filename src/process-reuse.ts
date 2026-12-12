@@ -663,6 +663,8 @@ export interface ProcessReuseRequest {
 		readonly acceptedTaints: readonly ProvenanceTaint[];
 		readonly artifacts?: ReadonlyMap<Sha256Digest, VerifiedArtifactClosure>;
 	};
+	/** When true, fall through to L2 store inside the same validation scope after live candidates miss. */
+	readonly includeStore?: boolean;
 }
 export type ProcessReuseMissReason =
 	| "no_candidate_pathset"
@@ -736,9 +738,10 @@ export class ProcessReusePlanner {
 					.filter((candidate) => weakKeySet.has(candidate.weakKey))
 					.sort((left, right) => weakKeys.indexOf(left.weakKey) - weakKeys.indexOf(right.weakKey))
 			: [];
-		const acceptedTaints = [
+		const storeAcceptedTaints = [...new Set(request.validation?.acceptedTaints ?? [])];
+		const liveAcceptedTaints = [
 			...new Set([
-				...(request.validation?.acceptedTaints ?? []),
+				...storeAcceptedTaints,
 				...(live.length ? request.live!.acceptedTaints : []),
 			]),
 		];
@@ -753,8 +756,10 @@ export class ProcessReusePlanner {
 				evidence: DynamicDependencyCertificate,
 				options?: ProvenanceValidationContext,
 			) => Promise<DynamicDependencyValidation>,
+			fromLive: boolean,
 		): Promise<CompletedProcessPlan | undefined> => {
 			signal.throwIfAborted();
+			const acceptedTaints = fromLive ? liveAcceptedTaints : storeAcceptedTaints;
 			metrics.candidateCertificates++;
 			if (request.acceptProducer && !request.acceptProducer(certificate.producer)) {
 				reasons.add("producer_guarantee_incompatible");
@@ -843,7 +848,7 @@ export class ProcessReusePlanner {
 				artifacts = await this.store.loadArtifacts(
 					referencedArtifacts(certificate),
 					signal,
-					request.live?.artifacts?.get(certificate.id),
+					fromLive ? request.live?.artifacts?.get(certificate.id) : undefined,
 				);
 			} catch {
 				reasons.add("artifact_unreadable");
@@ -861,7 +866,7 @@ export class ProcessReusePlanner {
 			metrics.artifactBytesRead += artifacts.bytes;
 			return {
 				kind: "completed_replay",
-				source: live.length ? "live" : "l2",
+				source: fromLive ? "live" : "l2",
 				weakKey: certificate.weakKey,
 				certificate,
 				validation,
@@ -872,22 +877,23 @@ export class ProcessReusePlanner {
 		const matched = await withDependencyValidationScope(
 			{ readView: request.validation?.readView, signal },
 			async (validate): Promise<CompletedProcessPlan | undefined> => {
-				if (live.length) {
-					for (const cert of live) {
-						const plan = await validateAndLoad(cert, validate);
-						if (plan) {
-							if (!cert.dependencyCertificate.dependencies.length) await borrowed?.verify();
-							return plan;
-						}
+				const checkedIds = new Set<Sha256Digest>(request.excludedCertificates);
+				for (const cert of live) {
+					if (checkedIds.has(cert.id)) continue;
+					checkedIds.add(cert.id);
+					const plan = await validateAndLoad(cert, validate, true);
+					if (plan) {
+						if (!cert.dependencyCertificate.dependencies.length) await borrowed?.verify();
+						return plan;
 					}
-					return undefined;
 				}
+				if (live.length && request.includeStore !== true) return undefined;
 				const skipStaleId = async (id: Sha256Digest): Promise<boolean> => {
 					const entry = this.staleWitnesses.get(id);
 					if (!entry) return false;
 					const obs = await validate(
 						{ complete: true, dependencies: [entry.witness], taints: entry.taints },
-						{ ...request.validation, acceptedTaints, signal, failFast: true },
+						{ ...request.validation, acceptedTaints: storeAcceptedTaints, signal, failFast: true },
 					);
 					if (obs.status === "stale") {
 						metrics.candidateCertificates++;
@@ -907,11 +913,12 @@ export class ProcessReusePlanner {
 					for await (const cert of store.candidatesByWeakKey(
 						key,
 						request.executablePath,
-						request.excludedCertificates,
+						checkedIds,
 						signal,
 						skipStaleId,
 					)) {
-						const plan = await validateAndLoad(cert, validate);
+						checkedIds.add(cert.id);
+						const plan = await validateAndLoad(cert, validate, false);
 						if (plan) {
 							if (!cert.dependencyCertificate.dependencies.length) await borrowed?.verify();
 							return plan;
@@ -1116,6 +1123,7 @@ export type ProcessHandoffLookup<Plan> = (
 	candidates?: readonly ProcessProvenanceCertificate[],
 	excludedCertificates?: ReadonlySet<Sha256Digest>,
 	artifacts?: ReadonlyMap<Sha256Digest, VerifiedArtifactClosure>,
+	includeStore?: boolean,
 ) => Promise<Plan | undefined>;
 interface AcquireOptions<Plan> {
 	readonly key: Sha256Digest;
@@ -1268,6 +1276,13 @@ export class ProcessHandoffRegistry<Invocation = never> {
 		for (const record of this.executions.values()) if (record.state.status !== "retained") return true;
 		return false;
 	}
+	/** Exact executable set currently holding completed in-memory certificates. */
+	completedExecutables(): ReadonlySet<string> {
+		const out = new Set<string>();
+		for (const record of this.executions.values())
+			if (record.state.status === "completed") out.add(record.executablePath);
+		return out;
+	}
 	/** Retrieval hint for both running and completed records; it grants no adoption authority. */
 	mayHaveExecutable(executablePath: string): boolean {
 		for (const record of this.executions.values())
@@ -1309,6 +1324,7 @@ export class ProcessHandoffRegistry<Invocation = never> {
 		Plan extends {
 			readonly certificate: ProcessProvenanceCertificate;
 			readonly artifacts?: VerifiedArtifactClosure;
+			readonly source?: "live" | "l2";
 		},
 	>({ scope, producer, ...request }: AcquireOptions<Plan>): Promise<ProcessHandoffAcquisition<Plan>> {
 		scope = snapshotExecutionScope(scope);
@@ -1316,7 +1332,8 @@ export class ProcessHandoffRegistry<Invocation = never> {
 			readonly handoff: ProcessHandoff;
 			readonly interval: TimelineInterval;
 		}[] = [];
-		const considered = new Map<HandoffRecord, Sha256Digest>();
+		const considered = new Set<HandoffRecord>();
+		const consideredIds = new Set<Sha256Digest>();
 		let changed = new AbortController();
 		let historyChecked = false;
 		const wake = () => changed.abort();
@@ -1335,6 +1352,7 @@ export class ProcessHandoffRegistry<Invocation = never> {
 					changed = new AbortController();
 					historyChecked = false;
 					considered.clear();
+					consideredIds.clear();
 				}
 				const stop = request.signal ? AbortSignal.any([changed.signal, request.signal]) : changed.signal;
 				const rawRecords =
@@ -1352,47 +1370,75 @@ export class ProcessHandoffRegistry<Invocation = never> {
 								: record.silentStderrKey && record.silentStderrKey === request.silentStderrKey
 									? record.state.result.silentStderrCandidate
 									: undefined;
-				const completed = [...records].reverse().find(
-					(record) => candidateFor(record) !== undefined && !considered.has(record),
-				);
-				const state = completed?.state;
-				const result = state?.status === "completed" ? state.result : undefined;
-				const candidate = completed ? candidateFor(completed) : undefined;
-				if (candidate || !historyChecked) {
-					// Preserve live producer attribution without waiting for unfinished work ahead of history.
-					historyChecked ||= !candidate;
-					if (candidate) considered.set(completed!, candidate.id);
-					await using attempt = new LeaseScope();
-					const claim = completed ? this.claim(completed) : undefined;
-					if (completed && !claim) continue;
-					attempt.defer(claim);
-					const plan = candidate
-						? await request.lookup([candidate], undefined, new Map([[candidate.id, result!.artifacts]]))
-						: await request.lookup(undefined, new Set(considered.values()));
+				await using attempt = new LeaseScope();
+				const priorExcluded = new Set(consideredIds);
+				const liveBatch: ProcessProvenanceCertificate[] = [];
+				const artifactsMap = new Map<Sha256Digest, VerifiedArtifactClosure>();
+				const byCertId = new Map<
+					Sha256Digest,
+					{
+						readonly record: HandoffRecord;
+						readonly state: HandoffRecord["state"];
+						readonly releaseClaim: () => void;
+					}
+				>();
+				for (let idx = records.length - 1; idx >= 0; idx--) {
+					const record = records[idx]!;
+					if (considered.has(record)) continue;
+					const candidate = candidateFor(record);
+					if (!candidate || record.state.status !== "completed") continue;
+					considered.add(record);
+					if (consideredIds.has(candidate.id)) continue;
+					const releaseClaim = this.claim(record);
+					if (!releaseClaim) continue;
+					consideredIds.add(candidate.id);
+					liveBatch.push(candidate);
+					artifactsMap.set(candidate.id, record.state.result.artifacts);
+					byCertId.set(candidate.id, { record, state: record.state, releaseClaim });
+				}
+				const releaseUnusedClaims = (keepId?: Sha256Digest) => {
+					for (const [id, item] of byCertId) {
+						if (id !== keepId) item.releaseClaim();
+					}
+				};
+				attempt.defer(() => releaseUnusedClaims());
+				if (liveBatch.length > 0 || !historyChecked) {
+					const includeStore = !historyChecked;
+					historyChecked = true;
+					const plan = await request.lookup(
+						liveBatch.length ? liveBatch : undefined,
+						priorExcluded.size ? priorExcluded : undefined,
+						liveBatch.length ? artifactsMap : undefined,
+						includeStore,
+					);
 					if (!plan) continue;
 					attempt.defer(() => plan.artifacts?.dispose());
 					if (this.lifetime.sealed || request.signal?.aborted) break;
-					if (
-						candidate &&
-						(!completed ||
-							candidate !== plan.certificate ||
-							completed.state !== state ||
-							!this.executions.has(completed))
-					)
+					const matched = plan.source === "l2" ? undefined : byCertId.get(plan.certificate.id);
+					if (plan.source === "live" && !matched) continue;
+					if (matched && (matched.record.state !== matched.state || !this.executions.has(matched.record)))
 						continue;
-					const owned = attempt.move();
+					releaseUnusedClaims(matched?.record ? plan.certificate.id : undefined);
+					const keepClaim = matched?.releaseClaim;
+					const keepArtifacts = plan.artifacts;
+					attempt.move();
 					return {
 						kind: "hit",
 						plan,
 						joined: waits.length > 0,
-						...(completed
+						...(matched
 							? {
-									producer: completed,
-									waiting: waits.filter((wait) => wait.handoff === completed).map((wait) => wait.interval),
+									producer: matched.record,
+									waiting: waits.filter((wait) => wait.handoff === matched.record).map((wait) => wait.interval),
 								}
 							: {}),
 						settle: () => {
-							void this.lifetime.track(owned.dispose().catch(() => undefined));
+							void this.lifetime.track(
+								Promise.resolve()
+									.then(() => keepArtifacts?.dispose())
+									.catch(() => undefined)
+									.finally(() => keepClaim?.()),
+							);
 						},
 					};
 				}

@@ -655,6 +655,8 @@ export class LinuxProcessReuseBackend {
 		readonly ready: Promise<LinuxHeldExecBoundary>;
 		status: ProcessRouteSnapshot;
 	};
+	private heldExecBoundary?: LinuxHeldExecBoundary;
+	private interceptAllRefs = 0;
 	private nativeRetirement?: Promise<void>;
 	private readonly handoffs: ProcessHandoffRegistry<NativeProcessInvocation>;
 	private readonly actorPublications = new PendingTasks();
@@ -696,6 +698,7 @@ export class LinuxProcessReuseBackend {
 				this.handoffs.clearCompleted();
 				this.unadoptableWeakKeys.clear();
 				const result = await (operation === "gc" ? this.store.gc() : this.store.clear());
+				this.syncHeldExecFilter();
 				return {
 					removedEntries: result.removedCertificates + result.removedInputVersions,
 					removedArtifacts: result.removedArtifacts,
@@ -766,7 +769,16 @@ export class LinuxProcessReuseBackend {
 			eligible && (kind === "byteStream" ? byteStreamPrototype : silentStderrPrototype)(input.prototype);
 		return projected ? sealProcessCertificate({ ...input, prototype: projected }) : undefined;
 	}
-	private publishCompletedCertificate(
+	private syncHeldExecFilter(boundary = this.heldExecBoundary): void {
+		if (!boundary) return;
+		const storeExes = this.store.knownExecutablesFast();
+		const interceptAll = this.interceptAllRefs > 0 || storeExes === undefined;
+		boundary.updateFilter(
+			interceptAll,
+			interceptAll ? undefined : [...storeExes, ...this.handoffs.completedExecutables()],
+		);
+	}
+	private async publishCompletedCertificate(
 		input: import("./provenance-certificate.ts").ProcessCertificateInput,
 		allowByteStream = true,
 	) {
@@ -774,7 +786,9 @@ export class LinuxProcessReuseBackend {
 			this.projectedCertificate(input, "silentStderr", allowByteStream) ??
 			this.projectedCertificate(input, "byteStream", allowByteStream) ??
 			sealProcessCertificate(input);
-		return this.planner.publishCompleted(cert, acceptedReplayTaints());
+		const published = await this.planner.publishCompleted(cert, acceptedReplayTaints());
+		if (published) this.syncHeldExecFilter();
+		return published;
 	}
 	async check(refresh = false, sourceRoot?: string): Promise<LinuxProcessBackendStatus> {
 		if (process.platform !== "linux") return { state: "unavailable", detail: "Linux host required" };
@@ -933,6 +947,10 @@ export class LinuxProcessReuseBackend {
 					)
 					.then(
 						(boundary) => {
+							if (this.heldExec === entry) {
+								this.heldExecBoundary = boundary;
+								this.syncHeldExecFilter(boundary);
+							}
 							entry.status = {
 								state: "ready",
 								detail: "Native child startup and validated result reuse",
@@ -1013,12 +1031,26 @@ export class LinuxProcessReuseBackend {
 			/* Optional native observation leaves the actual callback authoritative. */
 		}
 		const options = this.nativeObservation(path.resolve(sourceRoot), owner, signal);
-		return boundary ? boundary.observe(options, execute) : execute();
+		if (!boundary) return execute();
+		const needAll = Boolean(observation?.learn && !observation.closed && sameScope(observation.scope, owner));
+		if (this.store.knownExecutablesFast(signal) === undefined)
+			await this.store.mayHaveCertificates(undefined, signal).catch(() => false);
+		if (needAll) this.interceptAllRefs++;
+		this.syncHeldExecFilter(boundary);
+		try {
+			return await boundary.observe({ ...options, useFilter: true }, execute);
+		} finally {
+			if (needAll) {
+				this.interceptAllRefs--;
+				this.syncHeldExecFilter(boundary);
+			}
+		}
 	}
 	resetNativeObservation(): Promise<void> {
 		if (this.nativeRetirement) return this.nativeRetirement;
 		const heldExec = this.heldExec;
 		this.heldExec = undefined;
+		this.heldExecBoundary = undefined;
 		heldExec?.controller.abort(new Error("held-exec initialization retired"));
 		return (this.nativeRetirement = Promise.resolve(heldExec?.ready)
 			.then(
@@ -1190,6 +1222,8 @@ export class LinuxProcessReuseBackend {
 			}> = [];
 			if (mayIntercept) {
 				const boundary = await this.heldBoundary();
+				if (this.store.knownExecutablesFast(request.signal) === undefined)
+					await this.store.mayHaveCertificates(undefined, request.signal).catch(() => false);
 				const native = this.nativeObservation(
 					options.sourceRoot,
 					this.observations.getStore()?.scope ?? request.scope,
@@ -1210,6 +1244,15 @@ export class LinuxProcessReuseBackend {
 							recordedChildren.push({ pid, prototype: child, image, installed, clock });
 						}
 					: undefined;
+				let localInterceptAll = false;
+				const syncLocalIntercept = () => {
+					const need = learning || (Boolean(record) && recordedChildren.length + recordedPending < maxRecordedChildren);
+					if (need !== localInterceptAll) {
+						localInterceptAll = need;
+						this.interceptAllRefs += need ? 1 : -1;
+					}
+					this.syncHeldExecFilter(boundary);
+				};
 				const skipRootHelper = (pid: number): boolean => {
 					rootPid ??= pid;
 					if (pid !== rootPid || rootShellContinued) return false;
@@ -1230,7 +1273,10 @@ export class LinuxProcessReuseBackend {
 					run: (activeRecord: ActorImageRecorder | undefined) => Value | Promise<Value>,
 				): Promise<Value> => {
 					const canRecord = Boolean(record) && recordedChildren.length + recordedPending < maxRecordedChildren;
-					if (canRecord) recordedPending++;
+					if (canRecord) {
+						recordedPending++;
+						syncLocalIntercept();
+					}
 					let holdRecordedSlot = false;
 					try {
 						const decision = await run(canRecord ? record : undefined);
@@ -1244,63 +1290,77 @@ export class LinuxProcessReuseBackend {
 										await done(...args);
 									} finally {
 										recordedPending--;
+										syncLocalIntercept();
 									}
 								},
 							} as Value;
 						}
 						return decision;
 					} finally {
-						if (canRecord && !holdRecordedSlot) recordedPending--;
+						if (canRecord && !holdRecordedSlot) {
+							recordedPending--;
+							syncLocalIntercept();
+						}
 					}
 				};
-				output = await boundary.trace(
-					{
-						...native,
-						descriptors: true,
-						probe: (held) => {
-							if (skipRootHelper(held.pid)) return { kind: "continue" };
-							return wrapRecorded((activeRecord) =>
-								this.probeHeldExec(held, held.scope, activeRecord, channel?.identity),
-							);
-						},
-						decide: (held) => {
-							if (skipRootHelper(held.pid)) return Promise.resolve({ kind: "continue" as const });
-							let replayedInfo: ReplayedActorChild | undefined;
-							return wrapRecorded(async (activeRecord) => {
-								const decision = await this.decideHeldExec(
-									held,
-									held.scope,
-									activeRecord,
-									channel?.identity,
-									(info) => {
-										replayedInfo = info;
-									},
+				syncLocalIntercept();
+				try {
+					output = await boundary.trace(
+						{
+							...native,
+							descriptors: true,
+							useFilter: true,
+							probe: (held) => {
+								if (skipRootHelper(held.pid)) return { kind: "continue" };
+								return wrapRecorded((activeRecord) =>
+									this.probeHeldExec(held, held.scope, activeRecord, channel?.identity),
 								);
-								if (decision.kind !== "replay") return decision;
-								return {
-									...decision,
-									adopted: () => {
-										const out = decision.adopted?.();
-										if (replayedInfo) replayed.set(held.pid, replayedInfo);
-										return out;
-									},
-								};
+							},
+							decide: (held) => {
+								if (skipRootHelper(held.pid)) return Promise.resolve({ kind: "continue" as const });
+								let replayedInfo: ReplayedActorChild | undefined;
+								return wrapRecorded(async (activeRecord) => {
+									const decision = await this.decideHeldExec(
+										held,
+										held.scope,
+										activeRecord,
+										channel?.identity,
+										(info) => {
+											replayedInfo = info;
+										},
+									);
+									if (decision.kind !== "replay") return decision;
+									return {
+										...decision,
+										adopted: () => {
+											const out = decision.adopted?.();
+											if (replayedInfo) replayed.set(held.pid, replayedInfo);
+											return out;
+										},
+									};
+								});
+							},
+						},
+						() => {
+							started = true;
+							return runSpawn([ready.dispatcher, "--output-channel=3", ...command], {
+								...request,
+								held: true,
+								streamBeyondCaptureLimit: true,
+								onOutputEndpoints: (endpoints) => {
+									outputEndpoints = endpoints;
+								},
+								...(invocation.commandTransport === "stdin" ? { stdin: Buffer.from(request.command) } : {}),
 							});
 						},
-					},
-					() => {
-						started = true;
-						return runSpawn([ready.dispatcher, "--output-channel=3", ...command], {
-							...request,
-							held: true,
-							streamBeyondCaptureLimit: true,
-							onOutputEndpoints: (endpoints) => {
-								outputEndpoints = endpoints;
-							},
-							...(invocation.commandTransport === "stdin" ? { stdin: Buffer.from(request.command) } : {}),
-						});
-					},
-				);
+					);
+				} finally {
+					if (localInterceptAll) {
+						localInterceptAll = false;
+						this.interceptAllRefs--;
+						this.syncHeldExecFilter(boundary);
+					}
+				}
 				ended = performance.now();
 			} else {
 				output = await LinuxHeldExecBoundary.command(() => {
@@ -1963,6 +2023,22 @@ export class LinuxProcessReuseBackend {
 					if (writer.owner === session.token) session.writers.delete(writer);
 				}
 			};
+			const publishBackgroundInputs = (files: ResourceObjectInputs): boolean => {
+				const owned = input.takeInputs?.();
+				if (!owned) return false;
+				this.add(session, "fileInputHits", files.hits);
+				const publishSignal = this.actorPublicationController.signal;
+				void this.actorPublications.track(
+					waitForForegroundDrain(publishSignal)
+						.then(() => TimelineInterval.outside(() => owned.publish(undefined, publishSignal).catch(() => 0)))
+						.then((count) => {
+							if (count > 0) this.add(session, "fileInputsPublished", count);
+						})
+						.catch(() => undefined)
+						.finally(() => owned[Symbol.asyncDispose]()),
+				);
+				return true;
+			};
 			const seal = (_changes: readonly SandboxWorkspaceChange[] = []) => {
 				if (phase.kind !== "sealing") {
 					const dispatch = phase.kind === "active" ? phase.dispatch : undefined;
@@ -1977,15 +2053,17 @@ export class LinuxProcessReuseBackend {
 										const certs = [...session.pendingCertificates.values()];
 										session.pendingCertificates.clear();
 										const accepted = acceptedReplayTaints();
+										let publishedAny = false;
 										await this.store.withPublication(async () => {
 											for (const cert of certs) {
 												try {
-													await this.planner.publishCompleted(cert, accepted);
+													if (await this.planner.publishCompleted(cert, accepted)) publishedAny = true;
 												} catch (error) {
 													this.setError(session, `certificate_publication:${errorMessage(error)}`);
 												}
 											}
 										});
+										if (publishedAny) this.syncHeldExecFilter();
 									}
 									const external = await privateCommits(
 										session,
@@ -1998,27 +2076,8 @@ export class LinuxProcessReuseBackend {
 								} finally {
 									try {
 										if (session.inputs && !input.signal?.aborted) {
-											const files = session.inputs;
-											const owned = input.takeInputs?.();
-											if (owned) {
-												this.add(session, "fileInputHits", files.hits);
-												const publishSignal = this.actorPublicationController.signal;
-												void this.actorPublications.track(
-													waitForForegroundDrain(publishSignal)
-														.then(() =>
-															TimelineInterval.outside(() =>
-																owned.publish(undefined, publishSignal).catch(() => 0),
-															),
-														)
-														.then((count) => {
-															if (count > 0) this.add(session, "fileInputsPublished", count);
-														})
-														.catch(() => undefined)
-														.finally(() => owned[Symbol.asyncDispose]()),
-												);
-											} else {
-												await this.publishFileInputs(files, session);
-											}
+											if (!publishBackgroundInputs(session.inputs))
+												await this.publishFileInputs(session.inputs, session);
 										}
 									} finally {
 										clearExecutionState();
@@ -2133,6 +2192,30 @@ export class LinuxProcessReuseBackend {
 								await seal([]).catch(() => undefined);
 							} else if (phase.kind !== "sealing") {
 								await session.lifecycle.drain();
+								if (!this.disposal) {
+									if (session.pendingCertificates.size) {
+										const certs = [...session.pendingCertificates.values()];
+										session.pendingCertificates.clear();
+										const accepted = acceptedReplayTaints();
+										const publishSignal = this.actorPublicationController.signal;
+										void this.actorPublications.track(
+											waitForForegroundDrain(publishSignal)
+												.then(() =>
+													this.store.withPublication(async () => {
+														let publishedAny = false;
+														for (const cert of certs) {
+															if (publishSignal.aborted) break;
+															if (await this.planner.publishCompleted(cert, accepted).catch(() => false))
+																publishedAny = true;
+														}
+														if (publishedAny) this.syncHeldExecFilter();
+													}),
+												)
+												.catch(() => undefined),
+										);
+									}
+									if (session.inputs) publishBackgroundInputs(session.inputs);
+								}
 								const tx = await session.sealing.transaction?.catch(() => undefined);
 								await tx?.abort(true).catch(() => undefined);
 								clearExecutionState();
@@ -2652,12 +2735,13 @@ export class LinuxProcessReuseBackend {
 							executablePath,
 							commandKey: processCommandKey(executablePath, observedPrototype.argvDigest),
 						},
-						lookup: (live, excludedCertificates, artifacts) =>
+						lookup: (live, excludedCertificates, artifacts, includeStore) =>
 							this.planPrototype(observedPrototype, session.projection, acceptSpeculativeProducer, {
 								session,
 								live,
 								excludedCertificates,
 								artifacts,
+								includeStore,
 								signal,
 							}),
 					}),
@@ -3670,8 +3754,10 @@ export class LinuxProcessReuseBackend {
 									const byteStreamSealed = this.projectedCertificate(input, "byteStream", true);
 									const silentStderrSealed = this.projectedCertificate(input, "silentStderr", true);
 									stage = "handoff_registration";
-									if (await this.handoffs.publish(weakKey, work, input, computation, undefined, undefined, sealed, byteStreamSealed, silentStderrSealed))
+									if (await this.handoffs.publish(weakKey, work, input, computation, undefined, undefined, sealed, byteStreamSealed, silentStderrSealed)) {
 										this.add(session, outlet ? "wholeCommandPublished" : "published");
+										this.syncHeldExecFilter();
+									}
 									if (speculativeConfig().processReuse.persistCompletedCertificates) {
 										const persisted = silentStderrSealed ?? byteStreamSealed ?? sealed;
 										await this.store.artifacts.materialize(referencedArtifacts(persisted));
@@ -3828,6 +3914,7 @@ export class LinuxProcessReuseBackend {
 			live,
 			artifacts,
 			excludedCertificates,
+			includeStore,
 			signal = session?.signal,
 			skipInitialValidate = false,
 		}: {
@@ -3835,12 +3922,13 @@ export class LinuxProcessReuseBackend {
 			live?: readonly ProcessProvenanceCertificate[];
 			artifacts?: ReadonlyMap<Sha256Digest, VerifiedArtifactClosure>;
 			excludedCertificates?: ReadonlySet<Sha256Digest>;
+			includeStore?: boolean;
 			signal?: AbortSignal;
 			skipInitialValidate?: boolean;
 		} = {},
 	): Promise<ReadyProcessPlan | undefined> {
 		if (!weakKeys.length) return;
-		if (!live && !(await this.store.hasAnyWeakKey(weakKeys, executablePath, signal))) return;
+		if (!live?.length && !(await this.store.hasAnyWeakKey(weakKeys, executablePath, signal))) return;
 		await using privateReads = session ? FilesystemReadView.ambient() : undefined;
 		let proof = session
 			? undefined
@@ -3896,6 +3984,7 @@ export class LinuxProcessReuseBackend {
 									},
 								}
 							: {}),
+						...(includeStore !== undefined ? { includeStore } : {}),
 					}),
 				)
 			).output;
@@ -4237,11 +4326,12 @@ export class LinuxProcessReuseBackend {
 				scope,
 				join: false,
 				signal: process.signal,
-				lookup: (live, excludedCertificates, artifacts) =>
+				lookup: (live, excludedCertificates, artifacts, includeStore) =>
 					this.plan(weakKeys, prototype.executablePath, projection, accepted, {
 						live,
 						artifacts,
 						excludedCertificates,
+						includeStore,
 						signal: process.signal,
 					}),
 			});

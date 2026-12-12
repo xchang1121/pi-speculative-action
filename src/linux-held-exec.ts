@@ -6,6 +6,7 @@ import { on, once } from "node:events";
 import {
 	closeSync,
 	constants,
+	ftruncateSync,
 	lstatSync,
 	openSync,
 	readdirSync,
@@ -14,6 +15,7 @@ import {
 	readSync,
 	realpathSync,
 	statSync,
+	writeSync,
 } from "node:fs";
 import { chmod, mkdir, readFile, rm } from "node:fs/promises";
 import net from "node:net";
@@ -532,6 +534,7 @@ export interface HeldObservation {
 	readonly decide: (process: HeldExecProcess) => Promise<HeldExecDecision>;
 	readonly descriptors?: boolean;
 	readonly skipRoot?: boolean;
+	readonly useFilter?: boolean;
 }
 export interface HeldExecAttachment {
 	readonly pid?: number;
@@ -545,6 +548,9 @@ interface WireRequest {
 	readonly tracer: number;
 	readonly probe?: 1;
 }
+const HELD_FILTER_BYTES = 16384;
+const HELD_FILTER_HEADER = 16;
+
 /** A two-phase held-exec transport: arm the exit stub before committing reusable effects. */
 export class LinuxHeldExecBoundary {
 	private readonly token = randomBytes(32).toString("hex");
@@ -557,6 +563,10 @@ export class LinuxHeldExecBoundary {
 	private readonly server: net.Server;
 	private readonly sockets = new Set<net.Socket>();
 	private readonly socketPath: string;
+	private readonly filterPath: string;
+	private filterFd?: number;
+	private filterSeq = 0;
+	private readonly filterBuf = Buffer.alloc(HELD_FILTER_BYTES);
 	get endpoint() {
 		return this.socketPath;
 	}
@@ -567,12 +577,52 @@ export class LinuxHeldExecBoundary {
 		this.startup = native.startup;
 		this.observerBinary = native.observer;
 		this.socketPath = socketPath;
+		this.filterPath = `${socketPath}.filter`;
 		this.server = net.createServer({ allowHalfOpen: true }, (socket) => {
 			this.sockets.add(socket);
 			socket.on("error", () => socket.destroy());
 			socket.once("close", () => this.sockets.delete(socket));
 			void this.serve(socket);
 		});
+	}
+	/** Publish the exact candidate-executable set to the native observer via seqlock-guarded shared memory. */
+	updateFilter(interceptAll: boolean, executables?: Iterable<string>): void {
+		const fd = this.filterFd;
+		if (fd === undefined) return;
+		let effectiveAll = interceptAll;
+		let count = 0;
+		let usedBytes = 0;
+		if (!effectiveAll && executables) {
+			const seen = new Set<string>();
+			let offset = HELD_FILTER_HEADER;
+			for (const exe of executables) {
+				if (!exe || seen.has(exe)) continue;
+				seen.add(exe);
+				const len = Buffer.byteLength(exe);
+				if (offset + len + 1 > HELD_FILTER_BYTES) {
+					effectiveAll = true;
+					count = 0;
+					usedBytes = 0;
+					break;
+				}
+				this.filterBuf.write(exe, offset, len, "utf8");
+				this.filterBuf[offset + len] = 0;
+				offset += len + 1;
+				count++;
+			}
+			if (!effectiveAll) usedBytes = offset - HELD_FILTER_HEADER;
+		}
+		const odd = (this.filterSeq + 1) >>> 0;
+		this.filterBuf.writeUInt32LE(odd, 0);
+		writeSync(fd, this.filterBuf, 0, 4, 0);
+		this.filterBuf.writeUInt32LE(effectiveAll ? 1 : 0, 4);
+		this.filterBuf.writeUInt32LE(count, 8);
+		this.filterBuf.writeUInt32LE(usedBytes, 12);
+		writeSync(fd, this.filterBuf, 4, HELD_FILTER_HEADER - 4 + usedBytes, 4);
+		const even = (odd + 1) >>> 0;
+		this.filterSeq = even;
+		this.filterBuf.writeUInt32LE(even, 0);
+		writeSync(fd, this.filterBuf, 0, 4, 0);
 	}
 	static async open(options: LinuxHeldExecOptions): Promise<LinuxHeldExecBoundary> {
 		if (process.platform !== "linux" || process.arch !== "x64") throw new Error("x86-64 Linux required");
@@ -610,6 +660,14 @@ export class LinuxHeldExecBoundary {
 		await once(boundary.server.listen(socketPath), "listening");
 		try {
 			await chmod(socketPath, 0o600);
+			const filterFd = openSync(
+				boundary.filterPath,
+				constants.O_CREAT | constants.O_RDWR | constants.O_TRUNC | constants.O_NOFOLLOW,
+				0o600,
+			);
+			ftruncateSync(filterFd, HELD_FILTER_BYTES);
+			boundary.filterFd = filterFd;
+			boundary.updateFilter(true);
 			options.signal?.throwIfAborted();
 			return boundary;
 		} catch (error) {
@@ -710,6 +768,7 @@ export class LinuxHeldExecBoundary {
 					...(options.descriptors ? { PI_SPEC_HELD_EXEC_DESCRIPTORS: "1" } : {}),
 					...(options.skipRoot ? { PI_SPEC_HELD_EXEC_ROOT: "skip" } : {}),
 					...(canonicalSourceRoot ? { PI_SPEC_HELD_EXEC_SOURCE_ROOT: canonicalSourceRoot } : {}),
+					...(options.useFilter && this.filterFd !== undefined ? { PI_SPEC_HELD_EXEC_FILTER: this.filterPath } : {}),
 				},
 			}),
 		);
@@ -774,6 +833,12 @@ export class LinuxHeldExecBoundary {
 				...[...this.calls].map((call) => call.promise),
 				...active.map((execution) => execution.completion),
 			]);
+			if (this.filterFd !== undefined) {
+				const fd = this.filterFd;
+				this.filterFd = undefined;
+				try { closeSync(fd); } catch {}
+			}
+			await rm(this.filterPath, { force: true }).catch(() => undefined);
 			await rm(this.socketPath, { force: true }).catch(() => undefined);
 		}));
 	}

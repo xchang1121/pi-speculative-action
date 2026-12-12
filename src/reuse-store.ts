@@ -1280,6 +1280,9 @@ export class ProvenanceCertificateStore {
 		);
 	}
 	/** Synchronous fast check when the read-only index matches the live database revision. */
+	knownExecutablesFast(signal?: AbortSignal): ReadonlySet<string> | undefined {
+		return signal?.aborted ? undefined : this.peekCertificateIndexSync()?.executables;
+	}
 	mayHaveCertificatesFast(executablePath?: string, signal?: AbortSignal): boolean | Promise<boolean> {
 		if (signal?.aborted) return false;
 		const cached = this.peekCertificateIndexSync();
