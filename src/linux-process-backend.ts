@@ -543,6 +543,7 @@ interface NativeObservation {
 	claims?: Int32Array;
 	effects?: Pick<WorkspaceSandboxService, "commitDelta">;
 }
+const ABORT_REAP_POLL_MS = 50;
 const OUTPUT_CAPTURE_INCOMPLETE_REASONS: ReadonlySet<string> = new Set([
 	"output_bytes_unproven",
 	"concurrent_output_order_unproven",
@@ -3526,6 +3527,7 @@ export class LinuxProcessReuseBackend {
 							};
 						const observedProcessMs = Math.max(0, performance.now() - processStarted);
 						releaseRunning();
+						session.signal.throwIfAborted();
 						try {
 							transactionFinishing = true;
 							const observing = observe();
@@ -3765,6 +3767,7 @@ export class LinuxProcessReuseBackend {
 								if (!session.metrics.lastError && earlyBlockingTaints.length)
 									this.setError(session, `tainted:${earlyBlockingTaints.join(",")}`);
 							} else {
+							session.signal.throwIfAborted();
 							const evidence = await captureDependencies(
 								session,
 								before,
@@ -3825,6 +3828,7 @@ export class LinuxProcessReuseBackend {
 								taints: [...taints],
 							};
 							stage = "artifacts";
+							session.signal.throwIfAborted();
 							let publishedHandoff = false;
 							await this.store.withPublication(async () => {
 								const journal: OrderedEffectEvent[] = [];
@@ -6345,6 +6349,12 @@ async function runSpawn(
 	void drained.catch(() => undefined);
 	if (options.stdin) child.stdin?.end(options.stdin);
 	let terminated = false;
+	let reapTimer: ReturnType<typeof setInterval> | undefined;
+	const stopReap = () => {
+		if (!reapTimer) return;
+		clearInterval(reapTimer);
+		reapTimer = undefined;
+	};
 	const destroyStreams = () => {
 		for (const stream of child.stdio) {
 			if (stream && typeof (stream as { destroy?: () => void }).destroy === "function")
@@ -6358,8 +6368,10 @@ async function runSpawn(
 		if (!pid) return;
 		killProcessTree(pid);
 		if (child.exitCode !== null || child.signalCode !== null) destroyStreams();
+		else reapTimer = setInterval(() => killProcessTree(pid), ABORT_REAP_POLL_MS).unref();
 	};
 	child.once("exit", () => {
+		stopReap();
 		if (terminated) destroyStreams();
 	});
 	options.signal?.addEventListener("abort", terminate, { once: true });
@@ -6398,6 +6410,7 @@ async function runSpawn(
 			throw new Error("process_output_budget_exceeded");
 		throw error;
 	} finally {
+		stopReap();
 		clearTimeout(timeout);
 		options.signal?.removeEventListener("abort", terminate);
 		await releaseControl?.();

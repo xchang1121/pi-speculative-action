@@ -523,10 +523,11 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		string,
 		Set<{
 			readonly promise: Promise<void>;
-			readonly abortOnActor?: () => void;
+			readonly abortOnActor: () => void;
 		}>
 	>();
 	private readonly running = new Set<Entry<Output>>();
+	private readonly slotWaiters = new Set<() => void>();
 	private readonly actorExecuting = new Map<string, number>();
 	private readonly adoptedHandles = new Set<string>();
 	private readonly unadoptableKeys = new Map<string, { readonly id: string; readonly reason: string }>();
@@ -548,6 +549,11 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			this.running.size >=
 			(this.hooks.settings().maxConcurrentActions ?? speculativeConfig().runtime.maxConcurrentActions)
 		);
+	}
+	private removeRunning(entry: Entry<Output>): void {
+		if (this.running.delete(entry) && !this.atCapacity() && this.slotWaiters.size) {
+			for (const wake of [...this.slotWaiters]) wake();
+		}
 	}
 	private abortRunning(predicate: (entry: Entry<Output>) => boolean) {
 		for (const entry of [...this.running]) {
@@ -1022,11 +1028,11 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					work.controller.signal.throwIfAborted();
 					if (entry.unadoptable || entry.partialOnly) throw new Error("output_rejected");
 				}
-				this.running.delete(entry);
+				this.removeRunning(entry);
 				this.retain(entry, branch, evaluation.computation);
 				this.hooks.event?.(call, id, route, "succeeded", performance.now() - started, branch);
 			} catch (error) {
-				this.running.delete(entry);
+				this.removeRunning(entry);
 				const failure = entry.unadoptable
 					? cause("freshness", "process_provenance_indeterminate", entry.unadoptable)
 					: cause("execution", "candidate_failed", errorDetail(error));
@@ -1043,7 +1049,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 				if (branch && !candidateBranch(entry)) await this.lifetime.release(branch);
 				this.remove(entry);
 			} finally {
-				this.running.delete(entry);
+				this.removeRunning(entry);
 				this.syncLiveWatch(entry);
 				entry.inputSource = undefined;
 				inputs.release();
@@ -1353,7 +1359,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		let admissionRecord:
 			| {
 					readonly promise: Promise<void>;
-					readonly abortUnadoptable?: () => void;
+					readonly abortOnActor: () => void;
 			  }
 			| undefined;
 		let pinned: Entry<Output> | undefined;
@@ -1429,13 +1435,9 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 						waitingKey = key.key;
 						admissionRecord = {
 							promise: admission.promise,
-							...(specEffect === "unbounded" || this.hooks.adoptable?.(call, key) === false
-								? {
-										abortOnActor: () => {
-											if (!handle.parentUsers) controller.abort();
-										},
-									}
-								: {}),
+							abortOnActor: () => {
+								if (!handle.parentUsers) controller.abort();
+							},
 						};
 						const waiting = this.admitting.get(key.key) ?? new Set();
 						waiting.add(admissionRecord);
@@ -1501,7 +1503,17 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 							if (!victim) return { status: "rejected", reason: "concurrency_limit" };
 							victim.unadoptableAbort?.abort();
 							victim.work.controller.abort();
-							await waitForCompletion(victim.work.completion, signal);
+							let wakeSlot!: () => void;
+							const slotOpened = new Promise<void>((resolve) => {
+								wakeSlot = resolve;
+							});
+							this.slotWaiters.add(wakeSlot);
+							try {
+								if (this.atCapacity())
+									await waitForCompletion(Promise.race([victim.work.completion, slotOpened]), signal);
+							} finally {
+								this.slotWaiters.delete(wakeSlot);
+							}
 							signal.throwIfAborted();
 							if (options.admitSignal?.aborted) return { status: "cancelled", reason: "released" };
 							if (!base && route.reuse === "exclusive_branch" && (this.actorExecuting.get(key.key) ?? 0) > 0)
@@ -1591,15 +1603,10 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 				const seen = new Set(this.pool.lookup(key, false).map(({ entry }) => entry));
 				const selected = await this.select(call, key, signal, true, undefined, undefined, exhausted, skipped);
 				if (selected) return selected;
+				for (const item of [...(this.admitting.get(key.key) ?? [])]) item.abortOnActor();
 				const opening = this.capturing.get(key.key);
-				const admissions: Promise<void>[] = [];
-				for (const item of [...(this.admitting.get(key.key) ?? [])]) {
-					if (item.abortOnActor) item.abortOnActor();
-					else admissions.push(item.promise);
-				}
-				if (opening) admissions.push(opening);
-				if (admissions.length) {
-					await waitForCompletion(Promise.all(admissions), signal);
+				if (opening) {
+					await waitForCompletion(opening, signal);
 					continue;
 				}
 				if (!this.pool.lookup(key, false).some(({ entry }) => !seen.has(entry) && !skipped.has(entry))) break;
@@ -1750,6 +1757,8 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 	}
 	close() {
 		this.controller.abort();
+		for (const wake of [...this.slotWaiters]) wake();
+		this.slotWaiters.clear();
 		this.unadoptableKeys.clear();
 		for (const handle of [...this.handles.values()]) this.release(handle.id);
 		for (const entry of this.running) entry.work.controller.abort();
