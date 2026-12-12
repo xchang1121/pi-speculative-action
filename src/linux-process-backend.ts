@@ -2844,6 +2844,7 @@ export class LinuxProcessReuseBackend {
 				trace: traceTail(source, session.projection.toLogical(cwd), {
 					execution: { pid: held.pid, start },
 					outputEndpoints: context.outputEndpoints,
+					outputFlags: ("outputFlags" in eligibility && eligibility.outputFlags) || ([0, 0] as const),
 					guardFilesystemSemanticsWithin: [session.workspace.sandboxRoot, session.sourceRoot],
 				}),
 				endpoints: context.outputEndpoints,
@@ -3715,8 +3716,15 @@ export class LinuxProcessReuseBackend {
 								),
 							];
 							if (earlyBlockingTaints.length > 0) {
-								this.recordUnadoptableTaint(weakKey, earlyBlockingTaints);
-								const reason = `taint:${earlyBlockingTaints.join(",")}`;
+								const earlySyscalls = [...new Set(observed.flatMap((part) => part.unsupportedSyscalls ?? []))];
+								const earlyIncomplete = [...new Set(observed.flatMap((part) => part.incompleteReasons))];
+								this.recordUnadoptableTaint(weakKey, earlyBlockingTaints, earlySyscalls);
+								const details: string[] = [];
+								if (earlyBlockingTaints.includes("unsupported_syscall") && earlySyscalls.length)
+									details.push(earlySyscalls.join(","));
+								if (earlyBlockingTaints.includes("trace_incomplete") && earlyIncomplete.length)
+									details.push(earlyIncomplete.slice(0, speculativeConfig().processReuse.diagnosticReasons).join(","));
+								const reason = `taint:${earlyBlockingTaints.join(",")}${details.length ? `(${details.join(";")})` : ""}`;
 								if (session.invocation) markSessionUnadoptable(session, reason);
 								// Wake any Actor waiting on this child handoff immediately rather than after dependency capture.
 								this.handoffs.complete(weakKey, work);
@@ -3875,6 +3883,7 @@ export class LinuxProcessReuseBackend {
 								taints: [...taints],
 							};
 							stage = "artifacts";
+							let publishedHandoff = false;
 							await this.store.withPublication(async () => {
 								const journal: OrderedEffectEvent[] = [];
 								for (const { logicalPath, change } of [
@@ -4002,7 +4011,7 @@ export class LinuxProcessReuseBackend {
 										stage = "handoff_registration";
 										if (await this.handoffs.publish(weakKey, work, input, computation, undefined, undefined, sealed, byteStreamSealed, silentStderrSealed)) {
 											this.add(session, outlet ? "wholeCommandPublished" : "published");
-											this.syncHeldExecFilter();
+											publishedHandoff = true;
 										}
 										if (speculativeConfig().processReuse.persistCompletedCertificates) {
 											const persisted = silentStderrSealed ?? byteStreamSealed ?? sealed;
@@ -4043,6 +4052,7 @@ export class LinuxProcessReuseBackend {
 									if (reusable) session.preparedResults++;
 								}
 							}, true);
+							if (publishedHandoff) this.syncHeldExecFilter();
 							}
 						} catch (error) {
 							// The process already ran. Certificate failure must never cause dispatcher fallback/re-execution.
@@ -4629,6 +4639,7 @@ export class LinuxProcessReuseBackend {
 				acquired,
 			});
 			const { output, computation } = replay;
+			const hasWorkspaceEffects = plan.certificate.result.journal.some((item) => item.kind === "workspace");
 			const decision = measured({
 				kind: "replay",
 				exitCode: (replay.exit as { kind: "code"; code: number }).code,
@@ -4654,6 +4665,7 @@ export class LinuxProcessReuseBackend {
 				settle,
 				output,
 				commit: async () => {
+					if (!hasWorkspaceEffects) return;
 					try {
 						process.signal?.throwIfAborted();
 						await replay.commitEffects();
@@ -4684,7 +4696,7 @@ export class LinuxProcessReuseBackend {
 					this.add(undefined, "reusedProcessMs", replay.observedMs);
 					onReplay?.({
 						outputEndpoints: snapshot.context.outputEndpoints,
-						hasWorkspaceEffects: plan.certificate.result.journal.some((item) => item.kind === "workspace"),
+						hasWorkspaceEffects,
 						dependencies: plan.certificate.dependencyCertificate.dependencies,
 						taints: plan.certificate.dependencyCertificate.taints,
 					});

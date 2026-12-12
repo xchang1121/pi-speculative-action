@@ -1335,6 +1335,15 @@ function assembleAgentExecutionHost(
 	let workspaceCursor: import("./resource-version.ts").ResourceVersionToken | undefined;
 	let workspaceCursorInit: Promise<void> | undefined;
 	let maintenance = Promise.resolve();
+	const pendingPrepareByTurn = new Map<
+		string,
+		{
+			tools: readonly AgentTool[];
+			mutated: boolean;
+			readonly excludeIds: Set<string>;
+			readonly mutatedPaths: Set<string>;
+		}
+	>();
 	/** Independent event-driven fill producer for previously observed bindings after real dependency changes. */
 	const prepareOperations = (
 		turnID: string,
@@ -1533,7 +1542,19 @@ function assembleAgentExecutionHost(
 			await subscriptions.publish("turn_finished", { ...turn, terminal });
 		}
 		await Promise.all(executionWorlds.filter(inClosure).map((w) => w.finishTurn?.(turnID)));
+		const pendingPrepare = pendingPrepareByTurn.get(turnID);
+		pendingPrepareByTurn.delete(turnID);
+		if (pendingPrepare && !terminal && !closed) {
+			void prepareOperations(
+				turnID,
+				pendingPrepare.tools,
+				pendingPrepare.mutated,
+				pendingPrepare.excludeIds,
+				pendingPrepare.mutatedPaths.size ? [...pendingPrepare.mutatedPaths] : undefined,
+			);
+		}
 		if (terminal) {
+			pendingPrepareByTurn.clear();
 			local?.invalidateWorkspace({ beforeMs: Infinity, abortAll: true });
 			event(turnID, { type: "task", timing: timeline.measure(performance.now()) });
 			timeline = new TaskTimeline(performance.now());
@@ -1711,13 +1732,25 @@ function assembleAgentExecutionHost(
 							? action.resources.map((r) => path.resolve(action.resourceRoot ?? options.cwd, r))
 							: undefined;
 					if (callState?.tools) {
-						void prepareOperations(
-							callState.turnID,
-							callState.tools,
-							mutated,
-							callState.observedBindingIds,
-							mutatedPaths,
-						);
+						let entry = pendingPrepareByTurn.get(callState.turnID);
+						if (!entry) {
+							entry = {
+								tools: callState.tools,
+								mutated,
+								excludeIds: new Set(),
+								mutatedPaths: new Set(),
+							};
+							pendingPrepareByTurn.set(callState.turnID, entry);
+						} else {
+							entry.tools = callState.tools;
+							entry.mutated ||= mutated;
+						}
+						if (callState.observedBindingIds) {
+							for (const id of callState.observedBindingIds) entry.excludeIds.add(id);
+						}
+						if (mutatedPaths) {
+							for (const p of mutatedPaths) entry.mutatedPaths.add(p);
+						}
 					}
 				}
 				const durationMs = result.toolExecution.completedAt - result.toolExecution.startedAt;
@@ -1887,6 +1920,7 @@ function assembleAgentExecutionHost(
 		dispose: async () => {
 			if (closed) return;
 			closed = true;
+			pendingPrepareByTurn.clear();
 			try {
 				for (const contCtrl of continuationControllers.values()) contCtrl.abort();
 				continuationControllers.clear();

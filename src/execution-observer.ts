@@ -817,10 +817,14 @@ export function traceTail(
 		rootPid?: () => number | undefined;
 		launchPath?: string;
 		outputEndpoints?: readonly string[];
+		outputFlags?: readonly [number, number];
 		guardFilesystemSemanticsWithin?: readonly string[];
 	} = {},
 ): TraceTail {
 	const semanticRoots = (options.guardFilesystemSemanticsWithin ?? []).map((name) => path.posix.resolve(name));
+	const streamFlags = new Map<string, number | undefined>(
+		options.outputEndpoints?.map((name, i) => [name, options.outputFlags?.[i]]),
+	);
 	const positions = new Map<number, number>();
 	const files = new Map<number, BinaryRecord[]>();
 	const parents = new Map<number, number>();
@@ -940,20 +944,23 @@ export function traceTail(
 		}
 		for (const name of record.paths ?? []) seen.set(name, Math.max(seen.get(name) ?? 0, record.at));
 		const anchorOutput = outputEndpoint(record.anchors[0]);
-		const isInheritedOutput = Boolean(
-			anchorOutput && options.outputEndpoints?.includes(anchorOutput) && ["write", "writev"].includes(record.name),
-		);
+		const isTrackedOutput = Boolean(anchorOutput && options.outputEndpoints?.includes(anchorOutput));
+		const isInheritedOutput = Boolean(isTrackedOutput && ["write", "writev"].includes(record.name));
 		const isOutputFileSeek = Boolean(
-			ok && record.name === "lseek" && anchorOutput && options.outputEndpoints?.includes(anchorOutput) && anchorOutput.startsWith("file:"),
+			ok && record.name === "lseek" && isTrackedOutput && anchorOutput!.startsWith("file:"),
 		);
-		const isOutputFileFlagMutation = Boolean(
-			ok &&
-				record.name === "fcntl" &&
-				Number(record.args[1] ?? 0n) === 4 &&
-				anchorOutput &&
-				options.outputEndpoints?.includes(anchorOutput) &&
-				anchorOutput.startsWith("file:"),
-		);
+		if (ok && isTrackedOutput && record.name === "ioctl" && Number(record.args[1] ?? 0n) === 0x5421)
+			streamFlags.set(anchorOutput!, record.statusFlags);
+		let isOutputFileFlagMutation = false;
+		if (ok && isTrackedOutput && record.name === "fcntl" && Number(record.args[1] ?? 0n) === 4) {
+			const prevFlags = streamFlags.get(anchorOutput!);
+			isOutputFileFlagMutation =
+				anchorOutput!.startsWith("file:") &&
+				(prevFlags === undefined ||
+					record.statusFlags === undefined ||
+					(prevFlags & 0o2000) !== (record.statusFlags & 0o2000));
+			streamFlags.set(anchorOutput!, record.statusFlags);
+		}
 		if (ok && writesFile(record) && !isInheritedOutput && (record.paths?.length || !endpoint(record.anchors[0]))) {
 			writes.push({
 				paths: record.paths?.length ? record.paths : undefined,

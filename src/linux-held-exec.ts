@@ -413,6 +413,7 @@ export function executionDomainProof(
 								if (input.kind === "absence") {
 									target = path.dirname(target);
 									for (;;) {
+										if (useCache && pathCache.has(target)) break;
 										try {
 											lstatSync(target);
 											break;
@@ -1115,17 +1116,19 @@ export class LinuxHeldExecBoundary {
 						flags.some((v) => !isSafeCount(v, 0, OUTPUT_STATUS_FLAG_MASK) || (v & ~OUTPUT_STATUS_FLAG_MASK) !== 0)))
 			)
 				return void socket.end("C\n");
-			await writeProcessChannel(
-				socket,
-				Buffer.from(
-					flags
-						? `P ${code} ${decision.output.length} ${total} ${flags[0]} ${flags[1]}\n`
-						: `P ${code} ${decision.output.length} ${total}\n`,
-				),
+			const stageHeader = Buffer.from(
+				flags
+					? `P ${code} ${decision.output.length} ${total} ${flags[0]} ${flags[1]}\n`
+					: `P ${code} ${decision.output.length} ${total}\n`,
 			);
-			for (const event of decision.output) {
-				await writeProcessChannel(socket, Buffer.from(`O ${event.fd} ${event.data.length}\n`));
-				await writeProcessChannel(socket, event.data);
+			if (!decision.output.length) {
+				await writeProcessChannel(socket, stageHeader);
+			} else {
+				const frames: Buffer[] = [stageHeader];
+				for (const event of decision.output) {
+					frames.push(Buffer.from(`O ${event.fd} ${event.data.length}\n`), event.data);
+				}
+				await writeProcessChannel(socket, Buffer.concat(frames));
 			}
 			const acknowledgement = await readLine(socket);
 			if (acknowledgement === "N") return void socket.end();
@@ -1168,7 +1171,7 @@ export class LinuxHeldExecBoundary {
 				} catch {
 					/* A failed durable settlement leaves the claim unavailable. */
 				}
-				completedAt = performance.now();
+				completedAt ??= performance.now();
 			}
 			if (active && decision?.observeTiming)
 				try {
