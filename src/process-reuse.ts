@@ -1273,6 +1273,19 @@ export class ProcessHandoffRegistry<Invocation = never> {
 			? this.invocations.get(binding)?.value
 			: undefined;
 	}
+	/** Retire an obsolete binding whose executable or execution context no longer matches its recorded weak key. */
+	invalidateBinding(binding: ProcessExecutionBinding): void {
+		const entry = this.invocations.get(binding);
+		if (!entry) return;
+		this.retainedBytes -= entry.bytes;
+		this.invocations.delete(binding);
+		for (const record of this.executions.values()) {
+			if (record.binding === binding) {
+				record.binding = undefined;
+				break;
+			}
+		}
+	}
 	/** Conservative availability hint; scope, ownership and evidence still decide acquisition. */
 	get hasResults(): boolean {
 		for (const record of this.executions.values()) if (record.state.status !== "retained") return true;

@@ -27,6 +27,7 @@ const descriptorTypes = new Map([
 	[0o010000n, "pipe"],
 	[0o140000n, "socket"],
 	[0o020000n, "device"],
+	[0o100000n, "regular"],
 ]);
 /** @typedef {{
  * readonly policy: number, readonly priority: number, readonly nice: number,
@@ -41,7 +42,18 @@ const descriptorTypes = new Map([
 /** @typedef {{ readonly outputRoute: readonly [0 | 1 | 2, 0 | 1 | 2], readonly closeStdin?: boolean,
  * readonly outputPipes?: readonly [boolean, boolean], readonly outputFlags?: readonly [number, number], readonly stackLimit?: string }} ProcessLaunchOptions */
 /** @typedef {Record<"dev" | "ino" | "mode" | "uid" | "gid" | "rdev", string>} RawStat */
-/** @typedef {readonly string[] & { readonly _checked?: readonly (readonly [import("node:fs").BigIntStats, string, DescriptorType] | undefined)[] }} CheckedDescriptors */
+/** Status flags a launcher sets again on a target's routed outputs (its parent's own, like make's O_APPEND); the rest pin the stream. */
+export const OUTPUT_STATUS_FLAGS = 0o2000 | 0o4000;
+const FILE_ACCESS_MODE_MASK = 3;
+const FILE_WRONLY_MODE = 1;
+const FILE_LARGEFILE_FLAG = 0x8000;
+const FILE_CLOEXEC_FLAG = 0o2000000;
+const REPLAYABLE_FILE_FLAGS =
+	FILE_ACCESS_MODE_MASK | FILE_LARGEFILE_FLAG | OUTPUT_STATUS_FLAGS | FILE_CLOEXEC_FLAG;
+/** @param {number} flags */
+const isReplayableOutputFileFlags = (flags) =>
+	(flags & FILE_ACCESS_MODE_MASK) === FILE_WRONLY_MODE && (flags & ~REPLAYABLE_FILE_FLAGS) === 0;
+/** @typedef {readonly string[] & { readonly _checked?: readonly (readonly [import("node:fs").BigIntStats, string, DescriptorType, number | undefined] | undefined)[] }} CheckedDescriptors */
 /**
  * Verify that `/proc/<pid>/fd` holds only replayable stdio descriptors before any heavier inspection or store lookup.
  * @param {number} pid
@@ -57,21 +69,30 @@ export function checkReplayableDescriptors(pid, inheritedDescriptors = fs.readdi
 		throw new Error("held process has unmodeled inherited descriptors");
 	const root = `/proc/${pid}`;
 	const maxEndpoint = speculativeConfig().processReuse.endpointCharacters;
-	/** @type {(readonly [import("node:fs").BigIntStats, string, DescriptorType] | undefined)[]} */
+	/** @type {(readonly [import("node:fs").BigIntStats, string, DescriptorType, number | undefined] | undefined)[]} */
 	const checked = [undefined, undefined, undefined];
 	for (const fd of [0, 1, 2]) {
 		if (fd === 0 && !inheritedDescriptors.some((name) => Number(name) === 0)) continue;
 		const metadata = fs.statSync(`${root}/fd/${fd}`, { bigint: true });
 		const type = descriptorTypes.get(metadata.mode & 0o170000n) ?? "other";
 		const endpoint = fs.readlinkSync(`${root}/fd/${fd}`);
+		/** @type {number | undefined} */
+		let parsedFlags;
 		if (fd === 0) {
 			if (type !== "device") throw new Error("held process descriptors are not replayable");
+		} else if (type === "regular") {
+			if (endpoint.length > maxEndpoint) throw new Error("held process descriptors are not replayable");
+			const fdinfo = fs.readFileSync(`${root}/fdinfo/${fd}`, "utf8");
+			const match = /^flags:\s*([0-7]+)/m.exec(fdinfo)?.[1];
+			if (!match) throw new Error(`held descriptor ${fd} flags unavailable`);
+			parsedFlags = Number.parseInt(match, 8);
+			if (!isReplayableOutputFileFlags(parsedFlags)) throw new Error("held process descriptors are not replayable");
 		} else if (
 			endpoint.length > maxEndpoint ||
 			(type !== "pipe" && type !== "socket" && !(type === "device" && endpoint === "/dev/null"))
 		)
 			throw new Error("held process descriptors are not replayable");
-		checked[fd] = [metadata, endpoint, type];
+		checked[fd] = [metadata, endpoint, type, parsedFlags];
 	}
 	return Object.assign([...inheritedDescriptors], { _checked: checked });
 }
@@ -110,16 +131,21 @@ export function captureProcessContextSync(
 		const metadata = cached ? cached[0] : fs.statSync(`${root}/fd/${fd}`, { bigint: true });
 		const endpoint = cached ? cached[1] : fs.readlinkSync(`${root}/fd/${fd}`);
 		const type = cached ? cached[2] : (descriptorTypes.get(metadata.mode & 0o170000n) ?? "other");
-		const fdinfo = fs.readFileSync(`${root}/fdinfo/${fd}`, "utf8");
-		const flags = /^flags:\s*([0-7]+)/m.exec(fdinfo)?.[1];
-		if (!flags) throw new Error(`held descriptor ${fd} flags unavailable`);
-		if (fd) outputEndpoints[fd - 1] = endpoint;
+		let rawFlags = cached?.[3];
+		if (rawFlags === undefined) {
+			const fdinfo = fs.readFileSync(`${root}/fdinfo/${fd}`, "utf8");
+			const flags = /^flags:\s*([0-7]+)/m.exec(fdinfo)?.[1];
+			if (!flags) throw new Error(`held descriptor ${fd} flags unavailable`);
+			rawFlags = Number.parseInt(flags, 8);
+		}
+		const outputEndpoint = type === "regular" ? `file:${metadata.dev}:${metadata.ino}` : endpoint;
+		if (fd) outputEndpoints[fd - 1] = outputEndpoint;
 		return {
 			fd,
 			type,
-			flags: Number.parseInt(flags, 8) & ~0o2000000,
+			flags: rawFlags & ~FILE_CLOEXEC_FLAG,
 			alias: type === "device" && endpoint === "/dev/null" ? endpoint : `${metadata.dev}:${metadata.ino}`,
-			...(type === "device" ? { endpoint } : {}),
+			...(type === "device" ? { endpoint } : type === "regular" ? { endpoint: outputEndpoint } : {}),
 		};
 	});
 	/** @param {import("node:fs").BigIntStats} metadata @returns {RawStat} */
@@ -327,10 +353,9 @@ export function forkedProcessScheduling(scheduling) {
 		...(typeof scheduling.nice === "number" ? { nice: Math.max(0, scheduling.nice) } : {}),
 	};
 }
-/** Status flags a launcher sets again on a target's routed outputs (its parent's own, like make's O_APPEND); the rest pin the stream. */
-const OUTPUT_STATUS_FLAGS = 0o2000 | 0o4000;
 /** Reproducible launch state, shared by held-child dispatch and learned bindings. @param {ProcessExecutionContext} context @param {readonly string[]} [endpoints] @returns {ProcessLaunchOptions | undefined} */
 export function processLaunchOptions(context, endpoints) {
+	if (context.descriptorTypes[1] === "regular" || context.descriptorTypes[2] === "regular") return;
 	const semantic = JSON.parse(context.key);
 	const [, output, error] = semantic.descriptors;
 	const flags = /** @type {[number, number]} */ ([
@@ -457,7 +482,7 @@ export function validProcessContext(value) {
 			(endpoint, index) =>
 				typeof endpoint === "string" &&
 				endpoint.length <= speculativeConfig().processReuse.endpointCharacters &&
-				(["pipe", "socket"].includes(types[index + 1]) ||
+				(["pipe", "socket", "regular"].includes(types[index + 1]) ||
 					(types[index + 1] === "device" && endpoint === "/dev/null")),
 		)
 	);
@@ -514,9 +539,9 @@ export function byteStreamContextKey(context) {
 	for (const descriptor of semantic.descriptors)
 		if (descriptor.fd === 1 || descriptor.fd === 2) {
 			if (descriptor.type === "device" && descriptor.endpoint === "/dev/null") continue;
-			if (!["pipe", "socket"].includes(descriptor.type)) return;
+			if (!["pipe", "socket"].includes(descriptor.type) && !(descriptor.type === "regular" && isReplayableOutputFileFlags(descriptor.flags))) return;
 			descriptor.type = "byte-stream";
-			descriptor.flags &= ~(3 | 0x8000);
+			descriptor.flags &= ~(FILE_ACCESS_MODE_MASK | FILE_LARGEFILE_FLAG);
 			delete descriptor.endpoint;
 		}
 	return JSON.stringify(semantic);
@@ -539,17 +564,17 @@ export function silentStderrContextKey(context) {
 	delete stderr.endpoint;
 	return JSON.stringify(semantic);
 }
-/** True only when fd 2 is a distinct observed pipe/socket (neither /dev/null nor aliased to fd 1). @param {Pick<ProcessExecutionContext, "key">} context */
+/** True only when fd 2 is a distinct observed output stream (neither /dev/null nor aliased to fd 1). @param {Pick<ProcessExecutionContext, "key">} context */
 export function hasDistinctObservedStderr(context) {
 	const semantic = JSON.parse(context.key);
 	const stdout = semantic.descriptors.find(/** @param {{ fd: number }} d */ (d) => d.fd === 1);
 	const stderr = semantic.descriptors.find(/** @param {{ fd: number }} d */ (d) => d.fd === 2);
-	return Boolean(stdout && stderr && ["pipe", "socket"].includes(stderr.type) && stderr.alias !== stdout.alias);
+	return Boolean(stdout && stderr && ["pipe", "socket", "regular"].includes(stderr.type) && stderr.alias !== stdout.alias);
 }
-/** True when both fd 1 and fd 2 are observed pipes/sockets (neither /dev/null), so zero output events prove zero writes to both streams. @param {Pick<ProcessExecutionContext, "key">} context */
+/** True when both fd 1 and fd 2 are observed output streams (neither /dev/null), so zero output events prove zero writes to both streams. @param {Pick<ProcessExecutionContext, "key">} context */
 export function hasObservedOutputStreams(context) {
 	const semantic = JSON.parse(context.key);
 	const stdout = semantic.descriptors.find(/** @param {{ fd: number }} d */ (d) => d.fd === 1);
 	const stderr = semantic.descriptors.find(/** @param {{ fd: number }} d */ (d) => d.fd === 2);
-	return Boolean(stdout && stderr && ["pipe", "socket"].includes(stdout.type) && ["pipe", "socket"].includes(stderr.type));
+	return Boolean(stdout && stderr && ["pipe", "socket", "regular"].includes(stdout.type) && ["pipe", "socket", "regular"].includes(stderr.type));
 }

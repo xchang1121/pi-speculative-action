@@ -920,8 +920,11 @@ static int metadata_enter(struct pt_regs *registers, unsigned secure) {
   if (io || number == __NR_sendmsg || number == __NR_sendto) {
     unsigned type = first ? BPF_CORE_READ(first, f_inode, i_mode) & 0170000 : 0;
     int stream_write = number == __NR_write || number == __NR_writev || !io;
-    if (stream_write && (type == 0010000 || type == 0140000) &&
-        (first == task_fd(1) || first == task_fd(2) || stream_object(owner, first, 0)))
+    if (stream_write &&
+        (((type == 0010000 || type == 0140000) &&
+          (first == task_fd(1) || first == task_fd(2) || stream_object(owner, first, 0))) ||
+         (type == 0100000 && (first == task_fd(1) || first == task_fd(2)) &&
+          (BPF_CORE_READ(first, f_flags) & 3) == 1)))
       call.output = 1;
     else if (io) {
       descriptor_use(state, owner, first, call.arguments[0], io == 2);

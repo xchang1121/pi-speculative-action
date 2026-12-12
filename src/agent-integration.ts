@@ -1667,7 +1667,7 @@ function assembleAgentExecutionHost(
 						liveMutated = true;
 						stopLiveMutationWatch?.();
 						stopLiveMutationWatch = undefined;
-						if (local.hasRunningExclusive()) local.invalidateWorkspace({ beforeMs: performance.now() });
+						if (local.hasRunningExclusive()) local.invalidateWorkspace({ beforeMs: performance.now(), softPartial: true });
 					});
 				}
 				let preActorDelta: ReturnType<NonNullable<typeof preActorCursor>["manager"]["changesSince"]> | undefined;

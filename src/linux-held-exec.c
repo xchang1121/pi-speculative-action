@@ -874,6 +874,29 @@ static FILE *process_file(pid_t pid, const char *name) {
   return fopen(path, "re");
 }
 
+#define PI_REPLAYABLE_FILE_FLAGS ((unsigned long)(O_ACCMODE | O_APPEND | O_NONBLOCK | O_CLOEXEC | 0100000))
+
+static int is_replayable_output_file(pid_t pid, int fd) {
+  char path[64];
+  snprintf(path, sizeof(path), "/proc/%ld/fdinfo/%d", (long)pid, fd);
+  FILE *file = fopen(path, "r");
+  if (!file)
+    return 0;
+  char line[128];
+  int ok = 0;
+  while (fgets(line, sizeof(line), file)) {
+    if (!strncmp(line, "flags:", 6)) {
+      char *end = NULL;
+      unsigned long flags = strtoul(line + 6, &end, 8);
+      ok = end && end != line + 6 && (flags & O_ACCMODE) == O_WRONLY &&
+           !(flags & ~PI_REPLAYABLE_FILE_FLAGS);
+      break;
+    }
+  }
+  fclose(file);
+  return ok;
+}
+
 /* Check /proc/<pid>/fd; when check_stdio is set, also mirror checkReplayableDescriptors() before taking the global barrier. */
 static int scan_descriptors(pid_t pid, int check_stdio) {
   char path[64];
@@ -934,6 +957,8 @@ static int scan_descriptors(pid_t pid, int check_stdio) {
       continue;
     }
     if (kind == S_IFIFO || kind == S_IFSOCK)
+      continue;
+    if (kind == S_IFREG && is_replayable_output_file(pid, fd))
       continue;
     if (kind == S_IFCHR) {
       char target[32];

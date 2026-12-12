@@ -847,10 +847,11 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			beforeMs?: number;
 			abortExclusive?: boolean;
 			abortAll?: boolean;
+			softPartial?: boolean;
 			exclude?: Entry<Output>;
 		} = {},
 	): void {
-		const { key, branch, writtenPaths, beforeMs, abortExclusive, abortAll, exclude } = options;
+		const { key, branch, writtenPaths, beforeMs, abortExclusive, abortAll, softPartial, exclude } = options;
 		this.unadoptableKeys.clear();
 		if (key) {
 			if ((this.hooks.effect?.(key) ?? key.semantics?.effect) === "observation" || branch?.effectFree) return;
@@ -882,7 +883,12 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 				)
 					continue;
 				this.syncLiveWatch(entry);
-				entry.work.controller.abort();
+				if (softPartial && this.hasPartialOutputs(entry)) {
+					entry.partialOnly = true;
+					this.dropFromPool(entry);
+				} else {
+					entry.work.controller.abort();
+				}
 			}
 		}
 	}

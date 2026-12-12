@@ -147,6 +147,7 @@ import {
 	forkedProcessScheduling,
 	hasDistinctObservedStderr,
 	hasObservedOutputStreams,
+	OUTPUT_STATUS_FLAGS,
 	processLaunchOptions,
 	routedProcessIdentity,
 	silentStderrContextKey,
@@ -339,6 +340,7 @@ interface ProcessArguments extends ProcessLaunchOptions {
 	readonly invocation?: readonly [path: string, comm: string];
 	readonly imageSource?: string;
 	readonly streams?: true; // inherited pipes the launcher holds and settles
+	readonly directContext?: ProcessExecutionContext;
 }
 function boundEnvironment(environment: ProcessArguments["environment"]) {
 	const channel = controlledSubcomputeChannel(environment);
@@ -927,7 +929,18 @@ export class LinuxProcessReuseBackend {
 					return true;
 				});
 			})
-			.catch(() => true);
+			.catch((error) => {
+				const message = errorMessage(error);
+				if (
+					message === "bound process execution context changed" ||
+					message === "bound process paths are unmapped" ||
+					(error as NodeJS.ErrnoException)?.code === "ENOENT"
+				) {
+					this.handoffs.invalidateBinding(binding);
+					return false;
+				}
+				return true;
+			});
 		return stale;
 	}
 	/** Keep possible publication visible through preparation, execution, and final evidence capture. */
@@ -2757,6 +2770,7 @@ export class LinuxProcessReuseBackend {
 				ancestors: readProcessAncestors(held.pid),
 				trace: traceTail(source, session.projection.toLogical(cwd), {
 					execution: { pid: held.pid, start },
+					outputEndpoints: context.outputEndpoints,
 					guardFilesystemSemanticsWithin: [session.workspace.sandboxRoot, session.sourceRoot],
 				}),
 				endpoints: context.outputEndpoints,
@@ -3076,10 +3090,12 @@ export class LinuxProcessReuseBackend {
 								const accepted = acceptedReplayTaints();
 								const blocking = [...(snap.blockingTaints ?? [])].filter((t) => !accepted.includes(t));
 								if (blocking.length) {
-									const suffix =
-										blocking.includes("unsupported_syscall") && snap.unsupportedSyscalls?.size
-											? `(${[...snap.unsupportedSyscalls].join(",")})`
-											: "";
+									const details: string[] = [];
+									if (blocking.includes("unsupported_syscall") && snap.unsupportedSyscalls?.size)
+										details.push([...snap.unsupportedSyscalls].join(","));
+									if (blocking.includes("trace_incomplete") && snap.incompleteReasons?.size)
+										details.push([...snap.incompleteReasons].join(","));
+									const suffix = details.length ? `(${details.join(";")})` : "";
 									return `taint:${blocking.join(",")}${suffix}`;
 								}
 								const processCfg = speculativeConfig().processReuse;
@@ -3845,9 +3861,10 @@ export class LinuxProcessReuseBackend {
 								} else {
 									this.handoffs.complete(weakKey, work);
 								}
-								const { streams: _streams, imageSource: _imageSource, ...invocation } = request;
+								const { streams: _streams, imageSource: _imageSource, directContext: _directContext, ...invocation } = request;
 								const binding =
 									!outlet &&
+									!request.directContext &&
 									this.handoffs.bind(weakKey, work, {
 										...invocation,
 										...boundEnvironment(invocation.environment),
@@ -4603,7 +4620,7 @@ export class LinuxProcessReuseBackend {
 				...request,
 				executable,
 				argv: [request.argv0, ...request.args],
-				context: routedProcessIdentity(ready.executionContext, request, effectiveScheduling),
+				context: request.directContext ?? routedProcessIdentity(ready.executionContext, request, effectiveScheduling),
 			},
 			projection,
 			digest,
@@ -4731,6 +4748,7 @@ function markSessionUnadoptable(session: ActiveSession, reason: string): void {
 			continuePartial:
 				reason.startsWith("external_write:") ||
 				reason.startsWith("top_evidence:") ||
+				reason === "taint:trace_incomplete(exec_projection_unproven)" ||
 				(reason.startsWith("taint:") && !reason.includes("trace_incomplete")),
 		});
 	}
@@ -6233,6 +6251,20 @@ function eligibleRequest(
 				(endpoint) => pair.includes(endpoint) || endpoint === "/dev/null",
 			),
 		) ?? session.outputs.topLevel;
+	if (context.descriptorTypes[1] === "regular" || context.descriptorTypes[2] === "regular") {
+		if (context.umask !== expectedContext.umask) return "umask_mismatch";
+		const semantic = JSON.parse(context.key) as { descriptors: readonly { flags: number }[] };
+		const outputFlags: readonly [number, number] = [
+			(semantic.descriptors[1]?.flags ?? 0) & OUTPUT_STATUS_FLAGS,
+			(semantic.descriptors[2]?.flags ?? 0) & OUTPUT_STATUS_FLAGS,
+		];
+		return {
+			outputRoute: [1, 2] as const,
+			closeStdin: context.descriptorTypes[0] === "closed",
+			...(outputFlags.some(Boolean) ? { outputFlags } : {}),
+			directContext: context,
+		};
+	}
 	const launch = processLaunchOptions(context, endpoints);
 	if (!launch) return "output_endpoint_mismatch";
 	const routed = routedProcessIdentity(expectedContext, launch, scheduling);

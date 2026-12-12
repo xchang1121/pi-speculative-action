@@ -206,6 +206,12 @@ function endpoint(file?: FileIdentity) {
 	if (type === 0x1000 || type === 0xc000)
 		return (type === 0x1000 ? "pipe" : "socket") + ":[" + file!.inode + "]";
 }
+function outputEndpoint(file?: FileIdentity) {
+	const stream = endpoint(file);
+	if (stream) return stream;
+	if (file && (file.mode & 0xf000) === 0x8000)
+		return "file:" + linuxDevice(BigInt(file.device >>> 20), BigInt(file.device & 0xfffff)) + ":" + file.inode;
+}
 type BinaryRecord = {
 	pid: number;
 	at: number;
@@ -753,6 +759,7 @@ export interface TraceTail extends AsyncDisposable {
 	readonly unsafe: boolean;
 	readonly blockingTaints?: ReadonlySet<ProvenanceTaint>;
 	readonly unsupportedSyscalls?: ReadonlySet<string>;
+	readonly incompleteReasons?: ReadonlySet<string>;
 	readonly metadataChangedPaths?: ReadonlySet<string>;
 	readonly readPaths?: ReadonlySet<string>;
 	readonly listedPaths?: ReadonlySet<string>;
@@ -809,6 +816,7 @@ export function traceTail(
 		execution?: { pid: number; start: number };
 		rootPid?: () => number | undefined;
 		launchPath?: string;
+		outputEndpoints?: readonly string[];
 		guardFilesystemSemanticsWithin?: readonly string[];
 	} = {},
 ): TraceTail {
@@ -825,6 +833,7 @@ export function traceTail(
 	const pending = new Set<BinaryRecord>();
 	const blockingTaints = new Set<ProvenanceTaint>();
 	const unsupportedSyscalls = new Set<string>();
+	const incompleteReasons = new Set<string>();
 	const writtenPaths = new Set<string>();
 	const readPaths = new Set<string>();
 	const listedPaths = new Set<string>();
@@ -915,7 +924,11 @@ export function traceTail(
 			if (record.paths?.[0]) current.value = record.paths[0];
 			else {
 				unsafe = true;
-				if (targetStarted && !record.broker) blockingTaints.add("trace_incomplete");
+				if (targetStarted && !record.broker) {
+					blockingTaints.add("trace_incomplete");
+					if (incompleteReasons.size < speculativeConfig().processReuse.diagnosticReasons)
+						incompleteReasons.add("unresolved_chdir");
+				}
 			}
 		}
 		if (ok && isOpen(record.name)) {
@@ -926,7 +939,11 @@ export function traceTail(
 			if (key && value) names.set(key, value);
 		}
 		for (const name of record.paths ?? []) seen.set(name, Math.max(seen.get(name) ?? 0, record.at));
-		if (ok && writesFile(record) && (record.paths?.length || !endpoint(record.anchors[0]))) {
+		const anchorOutput = outputEndpoint(record.anchors[0]);
+		const isInheritedOutput = Boolean(
+			anchorOutput && options.outputEndpoints?.includes(anchorOutput) && ["write", "writev"].includes(record.name),
+		);
+		if (ok && writesFile(record) && !isInheritedOutput && (record.paths?.length || !endpoint(record.anchors[0]))) {
 			writes.push({
 				paths: record.paths?.length ? record.paths : undefined,
 				at: record.at,
@@ -966,7 +983,11 @@ export function traceTail(
 			(ok && (fileIoctl(record) || unsafeCalls.has(record.name)));
 		if (record.name === "image" && !record.broker) targetStarted = true;
 		if (targetStarted && !record.broker && !(record.result !== undefined && [-512, -513, -514, -516].includes(record.result))) {
-			if (record.incomplete) blockingTaints.add("trace_incomplete");
+			if (record.incomplete) {
+				blockingTaints.add("trace_incomplete");
+				if (incompleteReasons.size < speculativeConfig().processReuse.diagnosticReasons)
+					incompleteReasons.add(record.incomplete);
+			}
 			if (
 				record.unsupported ||
 				(isUnmodeledSyscall(record) && !(record.name === "io_uring_setup" && record.result === -1)) ||
@@ -1077,6 +1098,7 @@ export function traceTail(
 		seen,
 		blockingTaints,
 		unsupportedSyscalls,
+		incompleteReasons,
 		metadataChangedPaths,
 		readPaths,
 		listedPaths,
@@ -1467,12 +1489,17 @@ export async function observeExecution(
 		}
 		const fd = Number(BigInt.asIntN(32, args[0] ?? 0n));
 		const file = anchors[0];
+		const channel = endpoint(file) ?? (isStat(name) ? record.descriptorPath : undefined);
+		const outputChannel = outputEndpoint(file) ?? channel;
+		const destination = outputChannel ? (options.outputEndpoints?.indexOf(outputChannel) ?? -1) : -1;
+		const isInheritedOutputWrite =
+			destination >= 0 && ["write", "writev"].includes(name) && !opened.has(objectKey(file) ?? "");
 		// A broker can confirm an earlier open after a live reader has consumed the fd use.
 		const writes = writesFile(record);
 		const bound =
 			writes && !isOpen(name) && !record.operands.some(Boolean) && opened.get(objectKey(file) ?? "");
 		const paths = record.paths?.length || !bound ? record.paths : [bound];
-		if (ok && (writes || (name === "descriptor_write" && paths?.length))) {
+		if (ok && !isInheritedOutputWrite && (writes || (name === "descriptor_write" && paths?.length))) {
 			if (!paths?.length && !endpoint(file)) {
 				taints.add("untracked_fd");
 				incomplete.add("unresolved_fd_write");
@@ -1512,12 +1539,13 @@ export async function observeExecution(
 				mutation(target);
 			}
 		}
-		const channel = endpoint(file) ?? (isStat(name) ? record.descriptorPath : undefined);
-		const destination = channel ? (options.outputEndpoints?.indexOf(channel) ?? -1) : -1;
 		if (name === "descriptor_read" || name === "descriptor_write") {
 			if (name === "descriptor_read" && (destination >= 0 || (!options.outputEndpoints && (fd === 1 || fd === 2))))
 				streamMetadataObserved = true;
-			if (channel && !privateChannels.has(channel) && destination < 0 && fd > 2) {
+			if (name === "descriptor_write" && destination >= 0 && file && (file.mode & 0xf000) === 0x8000) {
+				streamMetadataObserved = true;
+				taints.add("untracked_fd");
+			} else if (channel && !privateChannels.has(channel) && destination < 0 && fd > 2) {
 				taints.add((file!.mode & 0xf000) === 0xc000 ? "network" : "ipc");
 			} else if (file && (file.mode & 0xf000) === 0x8000 && !opened.has(objectKey(file)!)) {
 				taints.add("untracked_fd");
@@ -1527,7 +1555,7 @@ export async function observeExecution(
 		const socketQuery = ["getsockname", "getpeername", "getsockopt"].includes(name);
 		if (
 			(destination >= 0 || (!options.outputEndpoints && (fd === 1 || fd === 2))) &&
-			(isStat(name) || ["ioctl", "fcntl", "lseek", "setsockopt", "fadvise64", "fsync", "fdatasync"].includes(name) || socketQuery)
+			(isStat(name) || ["ioctl", "fcntl", "lseek", "ftruncate", "fallocate", "setsockopt", "fadvise64", "fsync", "fdatasync"].includes(name) || socketQuery)
 		)
 			streamMetadataObserved = true;
 		if (ok && (name === "mkdir" || name === "mkdirat")) {
@@ -1539,6 +1567,8 @@ export async function observeExecution(
 		if (isOpen(name) && ok) {
 			const key = objectKey(record.file);
 			const target = paths?.[0];
+			const openedOut = outputEndpoint(record.file);
+			if (openedOut && options.outputEndpoints?.includes(openedOut)) streamMetadataObserved = true;
 			if (key) {
 				opened.set(key, target);
 				const openFlags =
@@ -1700,8 +1730,8 @@ export async function observeExecution(
 				else taints.add("ipc");
 			}
 		}
-		if (destination >= 0 && channel && ok && name === "ioctl" && cmd === 0x5421)
-			streamFlags.set(channel, record.statusFlags);
+		if (destination >= 0 && outputChannel && ok && name === "ioctl" && cmd === 0x5421)
+			streamFlags.set(outputChannel, record.statusFlags);
 		if (name === "fcntl" && !lockCommand && ![0, 1, 2, 1030].includes(cmd)) {
 			const privatePipe = Boolean(channel && privateChannels.has(channel));
 			if (cmd === LINUX_F_GETPIPE_SZ && privatePipe) {
@@ -1711,11 +1741,11 @@ export async function observeExecution(
 				const known = opened.has(objectKey(file) ?? "") || fd <= 2 || destination >= 0 || privatePipe;
 				if (![3, 4].includes(cmd) || !known) unsupported(name);
 			}
-			if (destination >= 0 && channel && ok) {
-				const flags = streamFlags.get(channel);
+			if (destination >= 0 && outputChannel && ok) {
+				const flags = streamFlags.get(outputChannel);
 				if (cmd === 3 && flags !== undefined && (flags & OUTPUT_STATUS_FLAG_MASK) !== (result & OUTPUT_STATUS_FLAG_MASK))
 					incomplete.add("output_status_changed_outside_execution");
-				if (cmd === 4) streamFlags.set(channel, record.statusFlags);
+				if (cmd === 4) streamFlags.set(outputChannel, record.statusFlags);
 			}
 		}
 		if (name === "getdents" || name === "getdents64") {
