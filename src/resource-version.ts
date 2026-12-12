@@ -735,6 +735,8 @@ function preparationWaitsFor(resource: PreparedResource, target: PreparedResourc
 type ResourceViewMode = "capturing" | "sealed" | "read_only" | "read_through";
 type ResourceEvaluationContext = {
 	dependencies?: Set<string>;
+	unvalidatedDependencies?: Set<string>;
+	readonly incrementalValidation?: boolean;
 	lookup?: ResourceInputLookup;
 	missing?: () => Promise<ResourceInputSource>;
 	observed?: ResourceInputSource["observed"];
@@ -1237,8 +1239,23 @@ export class ResourceReadView {
 						// Foreign observations belong to their source. Only a local step extends this owner's read set.
 						const local = cached.origin === owner ? cached.dependencies : undefined;
 						const foreign = source && cached.origin !== owner;
-						const dependencies = foreign ? context?.dependencies
-							: local && context?.dependencies && new Set([...context.dependencies, ...local]);
+						const incremental = Boolean(context?.incrementalValidation && context?.dependencies && (foreign || local));
+						let toValidateLocal: Set<string> | undefined;
+						let dependencies: ReadonlySet<string> | undefined;
+						if (incremental) {
+							if (context!.unvalidatedDependencies?.size) {
+								toValidateLocal = new Set(context!.unvalidatedDependencies);
+							}
+							if (!foreign && local) {
+								for (const key of local) {
+									if (!context!.dependencies!.has(key)) (toValidateLocal ??= new Set()).add(key);
+								}
+							}
+						} else {
+							dependencies = foreign
+								? context?.dependencies
+								: local && context?.dependencies && new Set([...context.dependencies, ...local]);
+						}
 						const sourceDependencies =
 							source && cached.origin.entries === source.view.entries ? cached.dependencies : undefined;
 						// Relocated preparations retain their own input proofs; their new owner may also contain unrelated effects.
@@ -1256,9 +1273,15 @@ export class ResourceReadView {
 						return await cached.destination.prepared!.lifetime.admit(async () => {
 							this.assertComplete();
 							cached.destination.assertComplete();
-							await context?.validateInputs?.([...(context.observed?.(dependencies, false) ?? []), ...proofs]);
+							const ownerProofs = incremental
+								? (toValidateLocal ? context!.observed?.(toValidateLocal, false) ?? [] : [])
+								: (context?.observed?.(dependencies, false) ?? []);
+							if (ownerProofs.length || proofs.length) {
+								await context?.validateInputs?.([...ownerProofs, ...proofs]);
+							}
 							signal?.throwIfAborted();
 							accepted = true;
+							context?.unvalidatedDependencies?.clear();
 							if (!foreign && context?.dependencies) {
 								if (!local) context.dependencies = undefined;
 								else for (const key of local) context.dependencies.add(key);
@@ -1357,10 +1380,7 @@ export class ResourceReadView {
 									held.root === proof.root &&
 									held.physicalRoot === proof.physicalRoot &&
 									held.epoch === proof.epoch &&
-									[...proof.observations].every(([depKey, obs]) => {
-										const cur = held.observations.get(depKey);
-										return cur !== undefined && cur.fingerprint === obs.fingerprint && cur.stamp === obs.stamp;
-									}),
+									observationsSubset(proof.observations, held.observations),
 							)
 						)
 							continue;
@@ -1471,10 +1491,12 @@ export class ResourceReadView {
 		acceptProofs = this.evaluation?.acceptProofs,
 		validateInputs = this.evaluation?.validateInputs,
 		memory = this.memory,
+		incrementalValidation = this.evaluation?.incrementalValidation,
 	): Promise<T> {
 		return collectResourceComputation(async () => {
 			const frame: ResourceEvaluationContext = {
 				dependencies: new Set(),
+				...(incrementalValidation ? { unvalidatedDependencies: new Set(), incrementalValidation: true } : {}),
 				lookup,
 				missing,
 				acceptProofs,
@@ -1492,7 +1514,10 @@ export class ResourceReadView {
 					root === undefined ||
 					(this.boundary && filesystemPathKey(root) === filesystemPathKey(this.boundary.root))
 				) {
-					if (this.boundary?.dependency) frame.dependencies!.add(this.boundary.dependency);
+					if (this.boundary?.dependency) {
+						frame.dependencies!.add(this.boundary.dependency);
+						frame.unvalidatedDependencies?.add(this.boundary.dependency);
+					}
 				} else if (filesystemPathKey(root) === filesystemPathKey(path.parse(root).root)) {
 					view.boundary = { root, physicalRoot: root };
 				} else {
@@ -3481,25 +3506,14 @@ export class ResourceInputSession {
 				const worthSlicing =
 					Array.isArray(entries) &&
 					(entries.length > 2 || (entries.length > 1 && Array.isArray(preparations) && preparations.length > 0));
+				const slicedEntry = worthSlicing ? lookupPersistentEntry(entries, resolvedTarget) : undefined;
 				const canSliceTarget =
-					worthSlicing &&
-					entries.some((item) => {
-						if (!Array.isArray(item) || item[0] !== resolvedTarget || !item[1] || typeof item[1] !== "object")
-							return false;
-						const entry = item[1] as {
-							type?: unknown;
-							content?: unknown;
-							dependency?: unknown;
-							realPath?: unknown;
-						};
-						return (
-							entry.type === "file" &&
-							Boolean(entry.content) &&
-							entry.dependency === contentDep &&
-							(entry.realPath === undefined ||
-								(typeof entry.realPath === "string" && filesystemPathKey(entry.realPath) === resolvedTarget))
-						);
-					});
+					slicedEntry !== undefined &&
+					slicedEntry.type === "file" &&
+					Boolean(slicedEntry.content) &&
+					slicedEntry.dependency === contentDep &&
+					(slicedEntry.realPath === undefined ||
+						(typeof slicedEntry.realPath === "string" && filesystemPathKey(slicedEntry.realPath) === resolvedTarget));
 				if (canSliceTarget && (existingFull !== undefined || (singleRestoresPerRecord.get(id) ?? 0) < 2)) {
 					const token = await runSingleTarget(id, record, resolvedTarget, target);
 					if (token) yield token;
@@ -3753,6 +3767,43 @@ export function invalidateResourceInputs(
 		}
 	return [...new Set(tokens.flatMap((token) => token.view?.invalidate(dependencies) ?? []))];
 }
+const persistentEntriesByArray = new WeakMap<
+	object,
+	Map<string, { type?: unknown; content?: unknown; dependency?: unknown; realPath?: unknown }>
+>();
+function lookupPersistentEntry(entries: unknown[], target: string) {
+	let index = persistentEntriesByArray.get(entries);
+	if (!index) {
+		index = new Map();
+		for (const item of entries) {
+			if (Array.isArray(item) && typeof item[0] === "string" && item[1] && typeof item[1] === "object") {
+				index.set(item[0], item[1] as { type?: unknown; content?: unknown; dependency?: unknown; realPath?: unknown });
+			}
+		}
+		persistentEntriesByArray.set(entries, index);
+	}
+	return index.get(target);
+}
+export function observationsCompatible(
+	left: ReadonlyMap<string, ResourceObservation>,
+	right: ReadonlyMap<string, ResourceObservation>,
+): boolean {
+	for (const [k, obs] of left) {
+		const other = right.get(k);
+		if (other && (other.fingerprint !== obs.fingerprint || other.stamp !== obs.stamp)) return false;
+	}
+	return true;
+}
+function observationsSubset(
+	subset: ReadonlyMap<string, ResourceObservation>,
+	superset: ReadonlyMap<string, ResourceObservation>,
+): boolean {
+	for (const [k, obs] of subset) {
+		const cur = superset.get(k);
+		if (cur === undefined || cur.fingerprint !== obs.fingerprint || cur.stamp !== obs.stamp) return false;
+	}
+	return true;
+}
 function mergeProofTokens(proofs: Iterable<ResourceVersionToken>): ResourceVersionToken[] {
 	type Bucket = ResourceVersionToken & { observations: Map<string, ResourceObservation> };
 	const merged: Bucket[] = [];
@@ -3766,10 +3817,7 @@ function mergeProofTokens(proofs: Iterable<ResourceVersionToken>): ResourceVersi
 				c.root === proof.root &&
 				c.physicalRoot === proof.physicalRoot &&
 				c.epoch === proof.epoch &&
-				![...proof.observations].some(([k, obs]) => {
-					const ex = c.observations.get(k);
-					return ex && (ex.fingerprint !== obs.fingerprint || ex.stamp !== obs.stamp);
-				}),
+				observationsCompatible(proof.observations, c.observations),
 		);
 		if (!target) {
 			target = { ...proof, observations: new Map(), view: undefined };

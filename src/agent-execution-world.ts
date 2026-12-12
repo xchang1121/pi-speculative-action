@@ -41,6 +41,7 @@ import {
 	captureResourceVersion,
 	collectResourceComputation,
 	invalidateResourceInputs,
+	observationsCompatible,
 	releaseResourceVersion,
 	ResourceInputSession,
 	resourceProofBytes,
@@ -484,7 +485,10 @@ export async function evaluateResourceQuery<Output>(
 				// Deduplicate already-validated and in-flight (manager, dependency, fingerprint) checks inside one non-prepared query.
 				const validatedObs =
 					validation !== "prepared"
-						? new Map<ResourceVersionToken["manager"], Map<string, string>>()
+						? new Map<
+								ResourceVersionToken["manager"],
+								Map<string, { readonly fingerprint: string; readonly proof: ResourceVersionToken }>
+							>()
 						: undefined;
 				const inflightObs =
 					validation !== "prepared"
@@ -601,10 +605,7 @@ export async function evaluateResourceQuery<Output>(
 											const holder = buckets?.find(
 												(existing) =>
 													sameScope(existing, input) &&
-													![...input.observations].some(([k, obs]) => {
-														const prev = existing.observations.get(k);
-														return prev && (prev.fingerprint !== obs.fingerprint || prev.stamp !== obs.stamp);
-													}),
+													observationsCompatible(input.observations, existing.observations),
 											);
 											if (holder && holder.observations instanceof Map) {
 												const query = proofs.get(holder);
@@ -654,12 +655,29 @@ export async function evaluateResourceQuery<Output>(
 													return;
 												}
 												batchMap.set(depKey, obs.fingerprint);
-												if (cached?.get(depKey) === obs.fingerprint) continue;
-												if (isOwn && captured!.observations.get(depKey)?.fingerprint === obs.fingerprint) continue;
+												const prevValidated = cached?.get(depKey);
+												if (prevValidated) {
+													if (prevValidated.fingerprint === obs.fingerprint) continue;
+													await validateResourceInputs([prevValidated.proof, ...items], true, fsView);
+													return;
+												}
+												const capObs = isOwn ? captured!.observations.get(depKey) : undefined;
+												if (capObs) {
+													if (capObs.fingerprint === obs.fingerprint) continue;
+													await validateResourceInputs(
+														[{ ...captured!, observations: new Map([[depKey, capObs]]), view: undefined }, ...items],
+														true,
+														fsView,
+													);
+													return;
+												}
 												const pending = inflight?.get(depKey);
-												if (pending?.fingerprint === obs.fingerprint) {
+												if (pending) {
+													if (pending.fingerprint === obs.fingerprint) {
+														waitFor.add(pending.promise);
+														continue;
+													}
 													waitFor.add(pending.promise);
-													continue;
 												}
 												(filtered ??= new Map()).set(depKey, obs);
 											}
@@ -669,7 +687,12 @@ export async function evaluateResourceQuery<Output>(
 											const run = validateResourceInputs(unvalidated, true, fsView).then(() => {
 												for (const proof of unvalidated) {
 													const cached = getOrCreate(validatedObs, proof.manager);
-													for (const [depKey, obs] of proof.observations) cached.set(depKey, obs.fingerprint);
+													for (const [depKey, obs] of proof.observations) {
+														cached.set(depKey, {
+															fingerprint: obs.fingerprint,
+															proof: { ...proof, observations: new Map([[depKey, obs]]), view: undefined },
+														});
+													}
 												}
 											});
 											const registered: Array<[Map<string, { fingerprint: string; promise: Promise<void> }>, string, { fingerprint: string; promise: Promise<void> }]> = [];
@@ -688,6 +711,7 @@ export async function evaluateResourceQuery<Output>(
 										if (waitFor.size) await Promise.all(waitFor);
 									},
 									session?.memory,
+									Boolean(validatedObs),
 								);
 								completed = true;
 							} finally {
@@ -719,10 +743,7 @@ export async function evaluateResourceQuery<Output>(
 														? coalescedProofs.find(
 																(c) =>
 																	sameScope(c, selected) &&
-																	![...selected.observations].some(([k, obs]) => {
-																		const ex = c.observations.get(k);
-																		return ex && (ex.fingerprint !== obs.fingerprint || ex.stamp !== obs.stamp);
-																	}),
+																	observationsCompatible(selected.observations, c.observations),
 															)
 														: undefined;
 													if (!target) {

@@ -1001,7 +1001,8 @@ export class LinuxProcessReuseBackend {
 			scope: snapshotExecutionScope(scope),
 			signal,
 			descriptors: !!this.observations.getStore()?.learn || this.hasReusableWork,
-			probe: (process: HeldExecProcess) => this.probeHeldExec(process, process.scope),
+			probe: (process: HeldExecProcess) =>
+				this.decideHeldExec(process, process.scope, undefined, undefined, undefined, undefined, true),
 			decide: (process: HeldExecProcess) => this.decideHeldExec(process, process.scope),
 		};
 	}
@@ -1335,6 +1336,32 @@ export class LinuxProcessReuseBackend {
 						syncLocalIntercept();
 					}
 				};
+				const runHeldDecision = (held: HeldExecProcess, preBarrier: boolean): Promise<HeldExecDecision> => {
+					if (skipRootHelper(held.pid)) return Promise.resolve({ kind: "continue" as const });
+					let replayedInfo: ReplayedActorChild | undefined;
+					return wrapRecorded(async (activeRecord) => {
+						const decision = await this.decideHeldExec(
+							held,
+							held.scope,
+							activeRecord,
+							channel?.identity,
+							(info) => {
+								replayedInfo = info;
+							},
+							record,
+							preBarrier,
+						);
+						if (decision.kind !== "replay") return decision;
+						return {
+							...decision,
+							adopted: () => {
+								const out = decision.adopted?.();
+								if (replayedInfo) replayed.set(held.pid, replayedInfo);
+								return out;
+							},
+						};
+					});
+				};
 				syncLocalIntercept();
 				try {
 					output = await boundary.trace(
@@ -1342,39 +1369,8 @@ export class LinuxProcessReuseBackend {
 							...native,
 							descriptors: true,
 							useFilter: true,
-							probe: (held) => {
-								if (skipRootHelper(held.pid)) return { kind: "continue" };
-								return wrapRecorded((activeRecord) =>
-									this.probeHeldExec(held, held.scope, activeRecord, channel?.identity, record),
-								);
-							},
-							decide: (held) => {
-								if (skipRootHelper(held.pid)) return Promise.resolve({ kind: "continue" as const });
-								let replayedInfo: ReplayedActorChild | undefined;
-								return wrapRecorded(async (activeRecord) => {
-									const decision = await this.decideHeldExec(
-										held,
-										held.scope,
-										activeRecord,
-										channel?.identity,
-										(info) => {
-											replayedInfo = info;
-										},
-										false,
-										undefined,
-										record,
-									);
-									if (decision.kind !== "replay") return decision;
-									return {
-										...decision,
-										adopted: () => {
-											const out = decision.adopted?.();
-											if (replayedInfo) replayed.set(held.pid, replayedInfo);
-											return out;
-										},
-									};
-								});
-							},
+							probe: (held) => runHeldDecision(held, true),
+							decide: (held) => runHeldDecision(held, false),
 						},
 						() => {
 							started = true;
@@ -4055,75 +4051,6 @@ export class LinuxProcessReuseBackend {
 			proof?.close();
 		}
 	}
-	private probeHeldExec(
-		process: HeldExecProcess,
-		scope?: ExecutionScope,
-		record?: ActorImageRecorder,
-		parentSteps?: string,
-		passiveRecord?: ActorImageRecorder,
-	): HeldExecDecision | Promise<HeldExecDecision | undefined> | undefined {
-		if (process.signal?.aborted) return undefined;
-		const observation = this.observations.getStore();
-		const learning = this.isLearningHeldExec(observation, scope);
-		const measured = (decision: HeldExecDecision): HeldExecDecision =>
-			!observation || observation.closed || !sameScope(observation.scope, scope)
-				? decision
-				: { ...decision, observeTiming: (timing) => { if (!observation.closed) observation.heldClock.record(timing); } };
-		const reuseEnabled = observation?.reuseEnabled !== false;
-		if (!reuseEnabled && !learning && !record) {
-			this.add(undefined, "requests");
-			this.add(undefined, "misses");
-			return measured({ kind: "continue" });
-		}
-		const handleResolved = (
-			target:
-				| { readonly kind: "bypass" }
-				| {
-						readonly kind: "resolved";
-						readonly sourceRoot: string;
-						readonly installed: string;
-						readonly executable: string;
-						readonly installedStat?: BigIntStats;
-						readonly projection: ExecutionPathProjection;
-						readonly executablePath: string;
-						readonly available: boolean;
-				  },
-			sameSyncTurn: boolean,
-		): HeldExecDecision | Promise<HeldExecDecision> | undefined => {
-			if (target.kind === "bypass") {
-				this.add(undefined, "requests");
-				this.setError(undefined, "actor_bypass:cwd_outside_workspace", "bypasses");
-				return measured({ kind: "continue" });
-			}
-			if (target.available) return undefined;
-			if (!learning && !record) {
-				this.add(undefined, "requests");
-				this.add(undefined, "misses");
-				return measured({ kind: "continue" });
-			}
-			return this.decideHeldExec(
-				process,
-				scope,
-				record,
-				parentSteps,
-				undefined,
-				true,
-				sameSyncTurn ? target : undefined,
-				passiveRecord,
-			);
-		};
-		try {
-			const probed = this.inspectHeldExecTarget(process, reuseEnabled, false);
-			if (probed.kind === "async") {
-				return this.inspectHeldExecTarget(process, reuseEnabled, true)
-					.then((target) => (process.signal?.aborted ? undefined : handleResolved(target, false)))
-					.catch(() => undefined);
-			}
-			return handleResolved(probed, true);
-		} catch {
-			return undefined;
-		}
-	}
 	private isLearningHeldExec(observation: ReturnType<LinuxProcessReuseBackend["observations"]["getStore"]>, scope?: ExecutionScope): boolean {
 		const limit = speculativeConfig().processReuse.learnedLaunches;
 		return Boolean(observation?.learn) && !observation!.closed && sameScope(observation!.scope, scope) &&
@@ -4192,18 +4119,8 @@ export class LinuxProcessReuseBackend {
 		record?: ActorImageRecorder,
 		parentSteps?: string,
 		onReplay?: (info: ReplayedActorChild) => void,
-		missOnly = false,
-		resolvedTarget?: {
-			readonly kind: "resolved";
-			readonly sourceRoot: string;
-			readonly installed: string;
-			readonly executable: string;
-			readonly installedStat?: BigIntStats;
-			readonly projection: ExecutionPathProjection;
-			readonly executablePath: string;
-			readonly available: boolean;
-		},
 		passiveRecord?: ActorImageRecorder,
+		preBarrier = false,
 	): Promise<HeldExecDecision> {
 		const observation = this.observations.getStore();
 		let releaseLearning: (() => void) | undefined;
@@ -4240,6 +4157,9 @@ export class LinuxProcessReuseBackend {
 					? { ...decision, observeCompletion: decision.observeCompletion && AsyncLocalStorage.bind(decision.observeCompletion) }
 					: {
 							...decision,
+							...(decision.verifyAfterBarrier
+								? { verifyAfterBarrier: AsyncLocalStorage.bind(decision.verifyAfterBarrier) }
+								: {}),
 							validate: AsyncLocalStorage.bind(decision.validate),
 							commit: AsyncLocalStorage.bind(decision.commit),
 							adopted: decision.adopted && AsyncLocalStorage.bind(decision.adopted),
@@ -4260,7 +4180,11 @@ export class LinuxProcessReuseBackend {
 				this.add(undefined, "misses");
 				return measured({ kind: "continue" });
 			}
-			const target = resolvedTarget ?? (await this.inspectHeldExecTarget(process, !missOnly && reuseEnabled, true));
+			const fastTarget = this.inspectHeldExecTarget(process, reuseEnabled, false);
+			const target =
+				fastTarget.kind === "async"
+					? await this.inspectHeldExecTarget(process, reuseEnabled, true)
+					: fastTarget;
 			if (target.kind === "bypass") {
 				this.setError(undefined, "actor_bypass:cwd_outside_workspace", "bypasses");
 				return measured({ kind: "continue" });
@@ -4434,6 +4358,20 @@ export class LinuxProcessReuseBackend {
 				kind: "replay",
 				exitCode: (replay.exit as { kind: "code"; code: number }).code,
 				...(replay.outputStatusFlags ? { outputStatusFlags: replay.outputStatusFlags } : {}),
+				...(preBarrier
+					? {
+							verifyAfterBarrier: async () => {
+								try {
+									const afterDescriptors = checkReplayableDescriptors(process.pid);
+									const afterContext = await captureProcessContext(process.pid, afterDescriptors, false);
+									if (afterContext.key !== snapshot.context.key) return false;
+									return Boolean(await replay.validate());
+								} catch {
+									return false;
+								}
+							},
+						}
+					: {}),
 				validate: replay.validate,
 				settle,
 				output,

@@ -502,6 +502,8 @@ export type HeldExecDecision = {
 		  }
 		| {
 				readonly kind: "replay";
+				/** Re-verify mutable process context after acquiring the descriptor barrier on pre-barrier plans. */
+				readonly verifyAfterBarrier?: () => boolean | Promise<boolean>;
 				/** Final proof after staging, while declining still leaves native execution intact. */
 				readonly validate: () => boolean | Promise<boolean>;
 				/** Release a reservation only when the native peer has definitely performed no adoption effects. */
@@ -884,12 +886,25 @@ export class LinuxHeldExecBoundary {
 					if (native) completedAt = native.startedAt;
 					return;
 				}
-				await writeProcessChannel(socket, Buffer.from("B\n"));
-				if ((await readLine(socket)) !== "R") return void socket.end();
-				barrierUsed = active.barrier;
-				active.signal.throwIfAborted();
+				if (fast?.kind === "replay") {
+					decision = fast;
+					await writeProcessChannel(socket, Buffer.from("B\n"));
+					if ((await readLine(socket)) !== "R") return void socket.end();
+					barrierUsed = active.barrier;
+					active.signal.throwIfAborted();
+					if (fast.verifyAfterBarrier && !(await fast.verifyAfterBarrier())) {
+						return void socket.end("C\n");
+					}
+				} else {
+					await writeProcessChannel(socket, Buffer.from("B\n"));
+					if ((await readLine(socket)) !== "R") return void socket.end();
+					barrierUsed = active.barrier;
+					active.signal.throwIfAborted();
+					decision = await active.decide(heldProcess);
+				}
+			} else {
+				decision = await active.decide(heldProcess);
 			}
-			decision = await active.decide(heldProcess);
 			active.signal.throwIfAborted();
 			if (decision.kind === "continue") {
 				completedAt = performance.now();
