@@ -71,6 +71,8 @@ import { WorkspaceSandboxService } from "./workspace-sandbox.ts";
 const STATUS_KEY = "speculative-action";
 const ACTOR_REQUEST_ID_HEADER = "x-speculation-actor-id";
 const BRANCH_COUNT_HEADER = "x-speculation-branches";
+const BRANCH_GROUP_HEADER = "x-speculation-branch-group";
+const BRANCH_INDEX_HEADER = "x-speculation-branch-index";
 export type EffectiveSpeculativeActionSettings = ReturnType<typeof normalizeSpeculativeActionSettings>;
 export type SpeculativeActionMetrics = SpeculativeTraceSummary & {
 	/** Reuse on the authoritative Actor path, excluding reuse internal to speculative branches. */
@@ -280,7 +282,7 @@ async function installController(
 			const auth = await registry.getApiKeyAndHeaders(model);
 			if (!provider || !auth.ok)
 				throw new Error(auth.ok ? `Unknown provider: ${model.provider}` : auth.error);
-			const { onToolCall, continuation, branchCount, ...streamOptions } = options ?? {};
+			const { onToolCall, continuation, branchCount, branchGroup, branchIndex, ...streamOptions } = options ?? {};
 			const effectiveBaseUrl = auth.baseUrl ?? model.baseUrl;
 			const effectiveOrigin = originOf(effectiveBaseUrl);
 			const currentActor = selfSpeculation.activeActorRequest();
@@ -294,6 +296,12 @@ async function installController(
 					: {}),
 				...(branchCount !== undefined && sameGateway
 					? { [BRANCH_COUNT_HEADER]: String(branchCount) }
+					: {}),
+				...(branchGroup !== undefined && sameGateway
+					? { [BRANCH_GROUP_HEADER]: branchGroup }
+					: {}),
+				...(branchIndex !== undefined && sameGateway
+					? { [BRANCH_INDEX_HEADER]: String(branchIndex) }
 					: {}),
 			};
 			let request: Parameters<NonNullable<SpeculativeActionExtensionDependencies["onDrafterResponse"]>>[2];

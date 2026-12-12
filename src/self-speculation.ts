@@ -101,7 +101,8 @@ export class ActorForkPlanSource {
 				const branchChains = new Map<string, ForkBranchChain>();
 				const dispatchedPeerBatches = new Set<string>();
 				const activeContinuations = new Set<{
-					readonly calls: readonly ActorForkActionCall[];
+					readonly sequenceKey: string;
+					readonly peerKey: string;
 					readonly controller: AbortController;
 				}>();
 				const pendingIssues: Promise<unknown>[] = [];
@@ -117,11 +118,18 @@ export class ActorForkPlanSource {
 					}
 					return keys;
 				};
+				const batchSequenceKey = (calls: readonly ActorForkActionCall[]): string =>
+					stableStringify(batchPathKeys(calls));
 				const currentKeptPaths = (): Set<string> => {
 					const out = new Set<string>();
 					for (const batch of latestCommitted?.batches ?? []) {
 						for (const key of batchPathKeys(batch.calls)) out.add(key);
 					}
+					return out;
+				};
+				const currentCommittedSequences = (): Set<string> => {
+					const out = new Set<string>();
+					for (const batch of latestCommitted?.batches ?? []) out.add(batchSequenceKey(batch.calls));
 					return out;
 				};
 				const isStaleEpoch = (epoch: number | undefined, pathKey: string): boolean =>
@@ -149,10 +157,12 @@ export class ActorForkPlanSource {
 							if (entry.epoch === undefined || attempt > entry.epoch) entry.epoch = attempt;
 						}
 					}
+					const committedSequences = currentCommittedSequences();
 					for (const cont of [...activeContinuations]) {
-						if (!batchPathKeys(cont.calls).every((key) => keptPaths.has(key))) {
+						if (!committedSequences.has(cont.sequenceKey)) {
 							cont.controller.abort();
 							activeContinuations.delete(cont);
+							dispatchedPeerBatches.delete(cont.peerKey);
 						}
 					}
 					for (const entry of [...liveCalls.values()]) {
@@ -284,19 +294,18 @@ export class ActorForkPlanSource {
 									}),
 								);
 								if (contSignal.aborted || !completed.every((item) => Boolean(item))) return;
-								if (latestCommitted !== undefined) {
-									const kept = currentKeptPaths();
-									if (!batchPathKeys(batch.calls).every((key) => kept.has(key))) return;
-								}
+								const sequenceKey = batchSequenceKey(batch.calls);
+								if (latestCommitted !== undefined && !currentCommittedSequences().has(sequenceKey)) return;
 								const ready = completed.filter((item): item is NonNullable<typeof item> => Boolean(item));
-								const peerKey = stableStringify(ready.map((item) => [item.run.runID, item.key.key]));
+								const peerKey = stableStringify([sequenceKey, ready.map((item) => [item.run.runID, item.key.key])]);
 								if (dispatchedPeerBatches.has(peerKey)) return;
 								dispatchedPeerBatches.add(peerKey);
 								const contController = new AbortController();
-								const contEntry = { calls: batch.calls, controller: contController };
+								const contEntry = { sequenceKey, peerKey, controller: contController };
 								activeContinuations.add(contEntry);
 								contSignal.addEventListener("abort", () => {
 									activeContinuations.delete(contEntry);
+									dispatchedPeerBatches.delete(peerKey);
 								}, { once: true });
 								turn.peers(
 									"self-speculation",

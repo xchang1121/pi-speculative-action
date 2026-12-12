@@ -86,6 +86,10 @@ export type DrafterCompleteOptions = SimpleStreamOptions & {
 	readonly continuation?: boolean;
 	/** Concurrent candidate count sharing this prefix; hints gateway logprob branching. */
 	readonly branchCount?: number;
+	/** Per-batch consumer identity scoping branch cursor allocation across sibling requests. */
+	readonly branchGroup?: string;
+	/** Zero-based sibling index within `branchGroup` so retries reclaim the same slot. */
+	readonly branchIndex?: number;
 };
 /** Model services supplied by the host; prediction hints remain private source wiring. */
 export interface DrafterModelOptions {

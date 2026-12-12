@@ -946,6 +946,14 @@ export function traceTail(
 		const isOutputFileSeek = Boolean(
 			ok && record.name === "lseek" && anchorOutput && options.outputEndpoints?.includes(anchorOutput) && anchorOutput.startsWith("file:"),
 		);
+		const isOutputFileFlagMutation = Boolean(
+			ok &&
+				record.name === "fcntl" &&
+				Number(record.args[1] ?? 0n) === 4 &&
+				anchorOutput &&
+				options.outputEndpoints?.includes(anchorOutput) &&
+				anchorOutput.startsWith("file:"),
+		);
 		if (ok && writesFile(record) && !isInheritedOutput && (record.paths?.length || !endpoint(record.anchors[0]))) {
 			writes.push({
 				paths: record.paths?.length ? record.paths : undefined,
@@ -986,14 +994,19 @@ export function traceTail(
 			(ok && (fileIoctl(record) || unsafeCalls.has(record.name)));
 		if (record.name === "image" && !record.broker) targetStarted = true;
 		if (targetStarted && !record.broker && !(record.result !== undefined && [-512, -513, -514, -516].includes(record.result))) {
-			if (record.incomplete || isOutputFileSeek) {
+			if (record.incomplete || isOutputFileSeek || isOutputFileFlagMutation) {
 				blockingTaints.add("trace_incomplete");
 				if (incompleteReasons.size < speculativeConfig().processReuse.diagnosticReasons)
-					incompleteReasons.add(record.incomplete ?? "output_seek_unproven");
+					incompleteReasons.add(
+						record.incomplete ??
+							(isOutputFileSeek ? "output_seek_unproven" : "output_status_changed_during_execution"),
+					);
 			}
 			if (
 				record.unsupported ||
-				(isUnmodeledSyscall(record) && !(record.name === "io_uring_setup" && record.result === -1)) ||
+				(isUnmodeledSyscall(record) &&
+					!(record.name === "io_uring_setup" && record.result === -1) &&
+					!isSafeEmptyXattrList(record)) ||
 				fileIoctl(record) ||
 				(ok && unsafeCalls.has(record.name)) ||
 				(semanticRoots.length > 0 &&
@@ -1173,6 +1186,11 @@ const unmodeled = new Set(
 		" ",
 	),
 );
+const XATTR_LIST_CALLS = new Set(["listxattr", "llistxattr", "flistxattr"]);
+const XATTR_EMPTY_OR_UNSUPPORTED_RESULTS = new Set([0, -2, -20, -38, -95]);
+function isSafeEmptyXattrList(record: BinaryRecord): boolean {
+	return XATTR_LIST_CALLS.has(record.name) && record.result !== undefined && XATTR_EMPTY_OR_UNSUPPORTED_RESULTS.has(record.result);
+}
 function isUnmodeledSyscall(record: BinaryRecord): boolean {
 	return unmodeled.has(record.name) || (record.name === "fallocate" && (record.args[1] ?? 0n) !== 0n);
 }
@@ -1699,7 +1717,32 @@ export async function observeExecution(
 				((name === "prlimit64" || name === "getrlimit") && args[name === "prlimit64" ? 1 : 0] === 4n && ok))
 		)
 			taints.add("confinement_observation");
-		if (
+		if (XATTR_LIST_CALLS.has(name)) {
+			if (result === -2 || result === -20) {
+				// Absence / ENOTDIR lookup failure falls through to normal path failure recording.
+			} else if (result === -38 || result === -95) {
+				// Preserve overlay semantic mismatch check below for workspace paths.
+			} else if (result === 0) {
+				const target = paths?.[0] ?? (name === "flistxattr" ? opened.get(objectKey(file) ?? "") : undefined);
+				const follow = name !== "llistxattr";
+				const createdInRun = Boolean(
+					target && (ephemeral?.has(target) || createdFiles.has(objectKey(file) ?? "")),
+				);
+				const ctimeCovered = Boolean(
+					target &&
+						[...metadata.values()].some(
+							(entry) =>
+								entry.path === target &&
+								entry.followSymlinks === follow &&
+								(!entry.fields || entry.fields.includes("ctimeNs")),
+						),
+				);
+				if (createdInRun || ctimeCovered) continue;
+				unsupported(name);
+			} else {
+				unsupported(name);
+			}
+		} else if (
 			isUnmodeledSyscall(record) ||
 			(name === "fallocate" &&
 				ok &&
@@ -1718,6 +1761,7 @@ export async function observeExecution(
 			unsupported(name);
 			incomplete.add("filesystem_semantics:" + name + ":" + pid);
 		}
+		if (XATTR_LIST_CALLS.has(name) && (result === -38 || result === -95)) continue;
 		if (
 			options.captureOutput &&
 			destination >= 0 &&
@@ -1764,7 +1808,16 @@ export async function observeExecution(
 				const flags = streamFlags.get(outputChannel);
 				if (cmd === 3 && flags !== undefined && (flags & OUTPUT_STATUS_FLAG_MASK) !== (result & OUTPUT_STATUS_FLAG_MASK))
 					incomplete.add("output_status_changed_outside_execution");
-				if (cmd === 4) streamFlags.set(outputChannel, record.statusFlags);
+				if (cmd === 4) {
+					if (
+						outputChannel.startsWith("file:") &&
+						(flags === undefined ||
+							record.statusFlags === undefined ||
+							(flags & 0o2000) !== (record.statusFlags & 0o2000))
+					)
+						incomplete.add("output_status_changed_during_execution");
+					streamFlags.set(outputChannel, record.statusFlags);
+				}
 			}
 		}
 		if (name === "getdents" || name === "getdents64") {

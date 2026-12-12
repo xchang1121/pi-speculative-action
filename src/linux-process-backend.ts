@@ -676,8 +676,8 @@ export class LinuxProcessReuseBackend {
 	}>();
 	private readonly actorPublicationController = new AbortController();
 	private readonly unadoptableWeakKeys: BoundedRecencyMap<string, string>;
-	private readonly observedExitByInput: BoundedRecencyMap<string, string>;
-	private readonly unstableCommands: BoundedRecencyMap<string, true>;
+	private readonly observedOutcomeByEvidence: BoundedRecencyMap<string, Sha256Digest>;
+	private readonly unstableEvidence: BoundedRecencyMap<string, true>;
 	private readonly counters: MutableLinuxProcessReuseMetrics = emptyWorldReuseMetrics();
 	private readonly actorCounters: MutableLinuxProcessReuseMetrics = emptyWorldReuseMetrics();
 	private readonly replayWorkspace: WorkspaceSandboxService;
@@ -700,8 +700,8 @@ export class LinuxProcessReuseBackend {
 			Math.min(speculativeConfig().processReuse.maxCaptureBytes, this.store.limits.maxBytes),
 		);
 		this.unadoptableWeakKeys = new BoundedRecencyMap(speculativeConfig().storage.maxCertificates);
-		this.observedExitByInput = new BoundedRecencyMap(speculativeConfig().storage.maxCertificates);
-		this.unstableCommands = new BoundedRecencyMap(speculativeConfig().storage.maxCertificates);
+		this.observedOutcomeByEvidence = new BoundedRecencyMap(speculativeConfig().storage.maxCertificates);
+		this.unstableEvidence = new BoundedRecencyMap(speculativeConfig().storage.maxCertificates);
 		this.configureHandoffs();
 		this.storage = this.configuration.bind({
 			configure: ({ maxEntries, maxBytes }) => {
@@ -712,8 +712,8 @@ export class LinuxProcessReuseBackend {
 				this.handoffs.clearCompleted();
 				this.unadoptableWeakKeys.clear();
 				if (operation === "clear") {
-					this.observedExitByInput.clear();
-					this.unstableCommands.clear();
+					this.observedOutcomeByEvidence.clear();
+					this.unstableEvidence.clear();
 				}
 				const result = await (operation === "gc" ? this.store.gc() : this.store.clear());
 				this.syncHeldExecFilter();
@@ -728,22 +728,33 @@ export class LinuxProcessReuseBackend {
 	clearUnadoptable(): void {
 		this.unadoptableWeakKeys.clear();
 	}
-	private recordObservedStability(commandKey: string, certificate: ProcessProvenanceCertificate): boolean {
-		if (this.unstableCommands.has(commandKey)) return false;
-		const stabilityKey = sha256Digest(
-			`${certificate.weakKey}\0${digestObject(certificate.dependencyCertificate)}`,
-		);
-		const exitKey =
-			certificate.result.exit.kind === "code"
-				? `code:${certificate.result.exit.code}`
-				: `signal:${certificate.result.exit.signal}`;
-		const previous = this.observedExitByInput.get(stabilityKey);
+	private evidenceStabilityKey(certificate: ProcessProvenanceCertificate): Sha256Digest {
+		return sha256Digest(`${certificate.weakKey}\0${digestObject(certificate.dependencyCertificate)}`);
+	}
+	private visibleOutcomeDigest(certificate: ProcessProvenanceCertificate): Sha256Digest {
+		return digestObject({
+			exit: certificate.result.exit,
+			outputStatusFlags: certificate.result.outputStatusFlags,
+			journal: certificate.result.journal,
+		});
+	}
+	private recordObservedStability(
+		certificate: ProcessProvenanceCertificate,
+		projections: readonly (ProcessProvenanceCertificate | undefined)[] = [],
+	): boolean {
+		const stabilityKey = this.evidenceStabilityKey(certificate);
+		if (this.unstableEvidence.has(stabilityKey)) return false;
+		const outcomeDigest = this.visibleOutcomeDigest(certificate);
+		const previous = this.observedOutcomeByEvidence.get(stabilityKey);
 		if (previous === undefined) {
-			this.observedExitByInput.set(stabilityKey, exitKey);
+			this.observedOutcomeByEvidence.set(stabilityKey, outcomeDigest);
 			return true;
 		}
-		if (previous !== exitKey) {
-			this.unstableCommands.set(commandKey, true);
+		if (previous !== outcomeDigest) {
+			this.unstableEvidence.set(stabilityKey, true);
+			for (const projected of projections) {
+				if (projected) this.unstableEvidence.set(this.evidenceStabilityKey(projected), true);
+			}
 			return false;
 		}
 		return true;
@@ -1792,10 +1803,9 @@ export class LinuxProcessReuseBackend {
 							};
 							const allowByteStream = !item.whole;
 							const sealed = sealProcessCertificate(certInput);
-							const itemCommandKey = processCommandKey(item.prototype.executablePath, item.prototype.argvDigest);
-							if (!this.recordObservedStability(itemCommandKey, sealed)) continue;
 							const byteStreamSealed = this.projectedCertificate(certInput, "byteStream", allowByteStream);
 							const silentStderrSealed = this.projectedCertificate(certInput, "silentStderr", allowByteStream);
+							if (!this.recordObservedStability(sealed, [byteStreamSealed, silentStderrSealed])) continue;
 							let admittedLive = false;
 							if (actorScope) {
 								admittedLive = await this.handoffs.admitCompleted({
@@ -2913,7 +2923,6 @@ export class LinuxProcessReuseBackend {
 				const silentStderrKey = silentPrototype ? processWeakKey(silentPrototype) : undefined;
 				const executablePath = observedPrototype.executablePath;
 				const commandKey = processCommandKey(executablePath, observedPrototype.argvDigest);
-				const unstable = this.unstableCommands.has(commandKey);
 				const actorDeniedPaths = sensitivePaths(this.options.storeRoot, this.options.deniedPaths);
 				const acceptSpeculativeProducer = (candidate: ProcessProducerProof) =>
 					stableEqual(outlet ? session.producer : session.nestedProducer, candidate) ||
@@ -2928,23 +2937,21 @@ export class LinuxProcessReuseBackend {
 						silentStderrKey,
 						signal,
 						scope: session.scope,
-						join: !unstable,
+						join: true,
 						producer: {
 							ownership: session.ownership,
 							executablePath,
 							commandKey,
 						},
 						lookup: (live, excludedCertificates, artifacts, includeStore) =>
-							unstable
-								? Promise.resolve(undefined)
-								: this.planPrototype(observedPrototype, session.projection, acceptSpeculativeProducer, {
-										session,
-										live,
-										excludedCertificates,
-										artifacts,
-										includeStore,
-										signal,
-									}),
+							this.planPrototype(observedPrototype, session.projection, acceptSpeculativeProducer, {
+								session,
+								live,
+								excludedCertificates,
+								artifacts,
+								includeStore,
+								signal,
+							}),
 					}),
 				);
 				if (acquired.kind === "hit") {
@@ -3194,11 +3201,18 @@ export class LinuxProcessReuseBackend {
 											continue;
 										try {
 											const hostStat = lstatSync(target, { bigint: true });
-											if (
-												(!hostStat.isDirectory() && since > 0 && Number(hostStat.ctimeMs) > since) ||
-												(!hostStat.isFile() && !hostStat.isDirectory())
-											)
-												return `external_write:${target}`;
+											if (!hostStat.isFile() && !hostStat.isDirectory()) return `external_write:${target}`;
+											if (hostStat.isFile() && since > 0 && Number(hostStat.ctimeMs) > since) {
+												let matchesOwn = false;
+												try {
+													const ownStat = lstatSync(path.join(privateUpper(session), target.slice(1)), { bigint: true });
+													matchesOwn =
+														ownStat.isFile() && ownStat.size === hostStat.size && ownStat.mode === hostStat.mode;
+												} catch {
+													/* Not yet materialized in private upper; verify conservatively. */
+												}
+												if (!matchesOwn) return `external_write:${target}`;
+											}
 										} catch {
 											/* Missing or unreadable external path is verified at seal time. */
 										}
@@ -3912,9 +3926,9 @@ export class LinuxProcessReuseBackend {
 								if (!replayedDescendant && transferable) {
 									this.unadoptableWeakKeys.delete(weakKey);
 									const sealed = sealProcessCertificate(input);
-									if (this.recordObservedStability(commandKey, sealed)) {
-										const byteStreamSealed = this.projectedCertificate(sealed, "byteStream", true);
-										const silentStderrSealed = this.projectedCertificate(sealed, "silentStderr", true);
+									const byteStreamSealed = this.projectedCertificate(sealed, "byteStream", true);
+									const silentStderrSealed = this.projectedCertificate(sealed, "silentStderr", true);
+									if (this.recordObservedStability(sealed, [byteStreamSealed, silentStderrSealed])) {
 										stage = "handoff_registration";
 										if (await this.handoffs.publish(weakKey, work, input, computation, undefined, undefined, sealed, byteStreamSealed, silentStderrSealed)) {
 											this.add(session, outlet ? "wholeCommandPublished" : "published");
@@ -4182,6 +4196,10 @@ export class LinuxProcessReuseBackend {
 				else this.setError(undefined, `actor_${detail}`);
 			}
 			if (plan.kind === "miss") return;
+			if (this.unstableEvidence.has(this.evidenceStabilityKey(plan.certificate))) {
+				await plan.artifacts.dispose();
+				return;
+			}
 			const validate =
 				proof?.seal(plan.certificate.dependencyCertificate.dependencies, (target) =>
 					projection.toPhysical(target),
@@ -4460,7 +4478,7 @@ export class LinuxProcessReuseBackend {
 										const built = await buildDeferredPrototype();
 										if (built) recordLearnedBinding(built, durationMs);
 									}
-									if (clock && snapshot.outputRoute)
+									if (clock)
 										await completionRecorder?.(process.pid, buildDeferredPrototype, snapshot, installedStat, clock);
 								}
 							: undefined,
@@ -4498,14 +4516,12 @@ export class LinuxProcessReuseBackend {
 				observeCompletion: (learning || completionRecorder) ? async (durationMs, clock) => {
 					if (durationMs === undefined || process.signal?.aborted) return;
 					recordLearnedBinding(prototype, durationMs);
-					if (clock && snapshot.outputRoute) await completionRecorder?.(process.pid, prototype, snapshot, installedStat, clock);
+					if (clock) await completionRecorder?.(process.pid, prototype, snapshot, installedStat, clock);
 				} : undefined,
 			});
-			const commandKey = processCommandKey(prototype.executablePath, prototype.argvDigest);
 			if (
-				this.unstableCommands.has(commandKey) ||
-				(!this.handoffs.mayHaveAnyKey(weakKeys) &&
-					this.store.hasAnyWeakKeyFast(weakKeys, prototype.executablePath, process.signal) === false)
+				!this.handoffs.mayHaveAnyKey(weakKeys) &&
+				this.store.hasAnyWeakKeyFast(weakKeys, prototype.executablePath, process.signal) === false
 			) {
 				this.add(undefined, "misses");
 				return continued();
@@ -4837,8 +4853,6 @@ function markSessionUnadoptable(session: ActiveSession, reason: string): void {
 			continuePartial:
 				reason.startsWith("external_write:") ||
 				reason.startsWith("top_evidence:") ||
-				reason === "taint:trace_incomplete(exec_projection_unproven)" ||
-				reason === "nested_trace:exec_projection_unproven" ||
 				(reason.startsWith("taint:") && !reason.includes("trace_incomplete")),
 		});
 	}
@@ -5909,6 +5923,9 @@ async function privateCommits(
 	const entries = new Map(after.snapshot.entries);
 	const deltas: WorkspaceRegularDelta[] = [];
 	const before = new Map<string, DynamicDependency | undefined>();
+	const observedExternalPaths = new Set(
+		owned.flatMap((writer) => (writer.observation?.paths ?? []).map((entry) => path.posix.resolve(entry.path))),
+	);
 	for (const target of targets) {
 		const relative = target.slice(1);
 		const own = after.entries.get(relative);
@@ -5928,9 +5945,15 @@ async function privateCommits(
 		)
 			continue;
 		before.set(target, undefined);
+		if ([own?.captured, initial].some((entry) => entry && !entry.info.isFile() && !entry.info.isDirectory()))
+			continue;
+		const concurrentHostWrite = !prior && Boolean(initial) && Number(initial!.info.ctimeMs) > since;
 		if (
-			(!prior && initial && Number(initial.info.ctimeMs) > since) ||
-			[own?.captured, initial].some((entry) => entry && !entry.info.isFile() && !entry.info.isDirectory())
+			concurrentHostWrite &&
+			(observedExternalPaths.has(target) ||
+				!own?.captured.info.isFile() ||
+				!initial?.info.isFile() ||
+				own.captured.info.mode !== initial.info.mode)
 		)
 			continue;
 		const beforeEntry = prior?.entry ?? (initial && captureWorkspaceStructureEntry(initial));
@@ -5946,6 +5969,14 @@ async function privateCommits(
 				: undefined);
 		const afterFile = after.files.get(relative);
 		if ((initial?.info.isFile() && !beforeFile) || (own?.captured.info.isFile() && !afterFile)) continue;
+		if (concurrentHostWrite) {
+			if (!afterFile || !beforeFile || afterFile.hash !== beforeFile.hash || beforeEntry?.kind !== "file") continue;
+			before.set(
+				target,
+				snapshotDependency(target, { ...beforeEntry, digest: `sha256:${beforeFile.hash}` }, undefined),
+			);
+			continue;
+		}
 		before.set(
 			target,
 			snapshotDependency(

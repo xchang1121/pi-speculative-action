@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import type { BigIntStats, Stats } from "node:fs";
 import {
 	chmodSync,
@@ -28,7 +28,6 @@ import {
 	mkdtemp,
 	open,
 	readdir,
-	readlink,
 	realpath,
 	rename,
 	rm,
@@ -1782,7 +1781,6 @@ export class WorkspaceSandboxService {
 	private readonly stagingTasks = new Set<Promise<void>>();
 	private readonly stagingFreshnessChecks = new Set<string>();
 	private readonly liveOverlayOptions = new Map<string, LinuxOverlayfsOptions>();
-	private readonly settledGitIndexMtimeNs = new Map<string, bigint>();
 	private baseline?: {
 		readonly pool: ContentChunkPool;
 		readonly release: () => Promise<void>;
@@ -1878,7 +1876,6 @@ export class WorkspaceSandboxService {
 		}
 		if (this.liveOverlayOptions.has(watchKey)) {
 			if (this.sourceBaselines.has(watchKey)) {
-				this.trackBackground(this.maybeSettleGitIndex(sourceRoot, watchKey));
 				this.scheduleStageLiveOverlay(sourceRoot, watchKey);
 			} else
 				this.trackBackground(
@@ -3494,25 +3491,6 @@ export class WorkspaceSandboxService {
 			? { dirtyDirs: [...dirtyDirSet], dirtyFiles: [...dirtyFileSet] }
 			: "unchanged";
 	}
-	private async maybeSettleGitIndex(sourceRoot: string, watchKey: string, signal?: AbortSignal): Promise<void> {
-		const indexPath = path.join(sourceRoot, ".git", "index");
-		let beforeMtimeNs: bigint;
-		try {
-			const st = lstatSync(indexPath, { bigint: true });
-			if (!st.isFile()) return;
-			beforeMtimeNs = st.mtimeNs;
-		} catch {
-			return;
-		}
-		if (this.settledGitIndexMtimeNs.get(watchKey) === beforeMtimeNs) return;
-		await settleRacilyCleanGitIndex(sourceRoot, signal).catch(() => false);
-		try {
-			const after = lstatSync(indexPath, { bigint: true });
-			if (after.isFile()) this.settledGitIndexMtimeNs.set(watchKey, after.mtimeNs);
-		} catch {
-			this.settledGitIndexMtimeNs.delete(watchKey);
-		}
-	}
 	private warmLiveOverlayBaseline(sourceRoot: string, signal?: AbortSignal, refreshStale = false): PromotableTask<void> {
 		const watchKey = filesystemPathKey(sourceRoot);
 		const existing = this.baselineWarmups.get(watchKey);
@@ -3526,7 +3504,6 @@ export class WorkspaceSandboxService {
 		const task = createPromotableTask(() =>
 			(async () => {
 			signal?.throwIfAborted();
-			await this.maybeSettleGitIndex(sourceRoot, watchKey, signal);
 			if (
 				await this.checkOversize(
 					this.oversize,
@@ -3667,8 +3644,6 @@ export class WorkspaceSandboxService {
 		options.signal?.throwIfAborted();
 		if (qualified.driver === "overlayfs" && options.liveLower && process.platform === "linux") {
 			const watchKey = filesystemPathKey(sourceRoot);
-			await this.maybeSettleGitIndex(sourceRoot, watchKey, options.signal);
-			options.signal?.throwIfAborted();
 			this.liveOverlayOptions.set(watchKey, {
 				overlayfsBinary: options.overlayfsBinary,
 				fusermountBinary: options.fusermountBinary,
@@ -6680,176 +6655,6 @@ export const removeOwnedTree = async (target: string): Promise<void> => {
 function throwIfAborted(signal?: AbortSignal): void {
 	if (!signal?.aborted) return;
 	throw signal.reason instanceof Error ? signal.reason : new Error("sandbox preparation aborted");
-}
-
-const GIT_INDEX_MAGIC = "DIRC";
-const GIT_INDEX_MIN_VERSION = 2;
-const GIT_INDEX_MAX_VERSION = 4;
-const GIT_INDEX_OID_BYTES = 20;
-const GIT_INDEX_VALID_FLAG = 0x8000;
-const GIT_INDEX_EXTENDED_FLAG = 0x4000;
-const GIT_INDEX_STAGE_MASK = 0x3000;
-const GIT_INDEX_NAME_MASK = 0x0fff;
-const GIT_INDEX_SKIP_WORKTREE = 0x4000;
-const GIT_INDEX_INTENT_TO_ADD = 0x2000;
-const GIT_INDEX_MODE_REGULAR = 0o100644;
-const GIT_INDEX_MODE_EXEC = 0o100755;
-const GIT_INDEX_MODE_SYMLINK = 0o120000;
-const GIT_INDEX_MODE_SUBMODULE = 0o160000;
-const GIT_INDEX_RACY_WAIT_THRESHOLD = 1000;
-const GIT_INDEX_SETTLE_MAX_BYTES = 1024 * 1024 * 1024;
-const GIT_INDEX_SECOND_POLL_MS = 10;
-const GIT_INDEX_SECOND_POLL_MAX = 110;
-
-interface ParsedGitIndexEntry {
-	readonly mtimeSec: number;
-	readonly size: number;
-	readonly mode: number;
-	readonly flags: number;
-	readonly extended: number;
-	readonly oid: Buffer;
-	readonly relativePath: string;
-}
-
-function parseGitIndexEntries(bytes: Buffer): ParsedGitIndexEntry[] | undefined {
-	if (bytes.length < 12 + GIT_INDEX_OID_BYTES) return undefined;
-	if (bytes.subarray(0, 4).toString("ascii") !== GIT_INDEX_MAGIC) return undefined;
-	const version = bytes.readUInt32BE(4);
-	if (version < GIT_INDEX_MIN_VERSION || version > GIT_INDEX_MAX_VERSION) return undefined;
-	const count = bytes.readUInt32BE(8);
-	const end = bytes.length - GIT_INDEX_OID_BYTES;
-	if (!createHash("sha1").update(bytes.subarray(0, end)).digest().equals(bytes.subarray(end))) return undefined;
-	let at = 12;
-	let prevPath: Buffer = Buffer.alloc(0);
-	const entries: ParsedGitIndexEntry[] = [];
-	for (let i = 0; i < count; i++) {
-		const start = at;
-		if (start + 62 > end) return undefined;
-		const mtimeSec = bytes.readUInt32BE(start + 8);
-		const mode = bytes.readUInt32BE(start + 24);
-		const size = bytes.readUInt32BE(start + 36);
-		const oid = bytes.subarray(start + 40, start + 40 + GIT_INDEX_OID_BYTES);
-		const flags = bytes.readUInt16BE(start + 60);
-		at = start + 62;
-		let extended = 0;
-		if (flags & GIT_INDEX_EXTENDED_FLAG) {
-			if (version < 3 || at + 2 > end) return undefined;
-			extended = bytes.readUInt16BE(at);
-			at += 2;
-		}
-		if (version === 4) {
-			if (at >= end) return undefined;
-			let byte = bytes[at++]!;
-			let strip = byte & 0x7f;
-			while (byte & 0x80) {
-				if (at >= end) return undefined;
-				byte = bytes[at++]!;
-				strip = ((strip + 1) << 7) | (byte & 0x7f);
-			}
-			if (strip > prevPath.length) return undefined;
-			prevPath = prevPath.subarray(0, prevPath.length - strip);
-		} else {
-			prevPath = Buffer.alloc(0);
-		}
-		const nul = bytes.indexOf(0, at);
-		if (nul < 0 || nul >= end) return undefined;
-		const pathBytes = prevPath.length ? Buffer.concat([prevPath, bytes.subarray(at, nul)]) : bytes.subarray(at, nul);
-		if (!pathBytes.length || (flags & GIT_INDEX_NAME_MASK) !== Math.min(pathBytes.length, GIT_INDEX_NAME_MASK))
-			return undefined;
-		prevPath = pathBytes;
-		at = nul;
-		const next = version === 4 ? at + 1 : start + ((at - start + 8) & ~7);
-		if (next > end) return undefined;
-		for (let p = at; p < next; p++) if (bytes[p] !== 0) return undefined;
-		if (
-			mode !== GIT_INDEX_MODE_REGULAR &&
-			mode !== GIT_INDEX_MODE_EXEC &&
-			mode !== GIT_INDEX_MODE_SYMLINK &&
-			mode !== GIT_INDEX_MODE_SUBMODULE
-		)
-			return undefined;
-		if (extended & ~(GIT_INDEX_SKIP_WORKTREE | GIT_INDEX_INTENT_TO_ADD)) return undefined;
-		at = next;
-		entries.push({ mtimeSec, size, mode, flags, extended, oid, relativePath: pathBytes.toString("utf8") });
-	}
-	return entries;
-}
-
-/** Advance a freshly checked-out racily-clean .git/index mtime past verified files without running external git hooks. */
-async function settleRacilyCleanGitIndex(sourceRoot: string, signal?: AbortSignal): Promise<boolean> {
-	const gitDir = path.join(sourceRoot, ".git");
-	if (!(await lstat(gitDir).catch(() => undefined))?.isDirectory()) return false;
-	const openFlags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0);
-	let indexHandle: FileHandle | undefined;
-	try {
-		indexHandle = await open(path.join(gitDir, "index"), openFlags);
-		const indexStat = await indexHandle.stat();
-		if (!indexStat.isFile()) return false;
-		const indexMtimeSec = Math.floor(indexStat.mtimeMs / 1000);
-		if (indexMtimeSec <= 0) return false;
-		const bytes = await indexHandle.readFile();
-		const entries = parseGitIndexEntries(bytes);
-		if (!entries) return false;
-		const racy = entries.filter(
-			(entry) =>
-				entry.mode !== GIT_INDEX_MODE_SUBMODULE &&
-				(entry.flags & (GIT_INDEX_VALID_FLAG | GIT_INDEX_STAGE_MASK)) === 0 &&
-				(entry.extended & GIT_INDEX_SKIP_WORKTREE) === 0 &&
-				entry.mtimeSec >= indexMtimeSec,
-		);
-		if (!racy.length) return false;
-		let nowSec = Math.floor(Date.now() / 1000);
-		if (racy.filter((entry) => entry.mtimeSec === nowSec).length >= GIT_INDEX_RACY_WAIT_THRESHOLD) {
-			for (let i = 0; i < GIT_INDEX_SECOND_POLL_MAX; i++) {
-				if (signal?.aborted) return false;
-				if (Math.floor(Date.now() / 1000) > nowSec) break;
-				await new Promise<void>((resolve) => setTimeout(resolve, GIT_INDEX_SECOND_POLL_MS));
-			}
-			nowSec = Math.floor(Date.now() / 1000);
-		}
-		const settled = racy.filter((entry) => entry.mtimeSec < nowSec);
-		if (!settled.length) return false;
-		let remainingBytes = GIT_INDEX_SETTLE_MAX_BYTES;
-		const slice = createEventLoopSlice(signal);
-		for (const entry of settled) {
-			const yieldPromise = slice();
-			if (yieldPromise) await yieldPromise;
-			const parts = entry.relativePath.split("/");
-			if (parts.some((part) => !part || part === "." || part === ".." || part.includes("\0"))) return false;
-			const target = path.join(sourceRoot, ...parts);
-			const st = await lstat(target).catch(ignoreMissing);
-			if (!st) continue;
-			if (Math.floor(st.mtimeMs / 1000) !== entry.mtimeSec || (st.size >>> 0) !== entry.size) continue;
-			let content: Buffer;
-			if (st.isSymbolicLink()) {
-				content = await readlink(target, "buffer");
-			} else if (st.isFile()) {
-				if (st.size > remainingBytes) return false;
-				remainingBytes -= st.size;
-				const fileHandle = await open(target, openFlags);
-				try {
-					const fstat = await fileHandle.stat();
-					if (!fstat.isFile()) return false;
-					content = await fileHandle.readFile();
-				} finally {
-					await fileHandle.close();
-				}
-			} else {
-				return false;
-			}
-			const digest = createHash("sha1")
-				.update(`blob ${content.byteLength}\0`)
-				.update(content)
-				.digest();
-			if (!digest.equals(entry.oid)) return false;
-		}
-		await indexHandle.utimes(indexStat.atime, new Date(nowSec * 1000));
-		return true;
-	} catch {
-		return false;
-	} finally {
-		await indexHandle?.close().catch(() => undefined);
-	}
 }
 /** Case-insensitive volumes, and win32 trailing dots and spaces, spell the same excluded entry differently. */
 const snapshotSegment =
