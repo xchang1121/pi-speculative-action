@@ -22,7 +22,7 @@ export type ObservedProcessPath =
 			readonly role: DependencyRole;
 			readonly listed?: true;
 			/** Uniform non-writing lookup error; the dependency walker must independently prove the failing component. */
-			readonly lookupFailure?: "ENOENT" | "ENOTDIR";
+			readonly lookupFailure?: "ENOENT" | "ENOTDIR" | "EACCES";
 	  }
 	| ({
 			readonly path: string;
@@ -1474,7 +1474,7 @@ export async function observeExecution(
 	const external = new Set<string>();
 	const sinks = new Map<string, BigIntStats | undefined>();
 	const mapped = new Map<string, DependencyRole>();
-	const failures = new Map<string, "ENOENT" | "ENOTDIR" | undefined>();
+	const failures = new Map<string, "ENOENT" | "ENOTDIR" | "EACCES" | undefined>();
 	const listed = new Set<string>();
 	const changed = new Set<string>();
 	const metadata = new Map<
@@ -1493,7 +1493,7 @@ export async function observeExecution(
 	let lastOutputEnd = -Infinity;
 	let streamMetadataObserved = false;
 	const ephemeral = options.ephemeralPaths;
-	const add = (name: string, role: DependencyRole, failure?: "ENOENT" | "ENOTDIR") => {
+	const add = (name: string, role: DependencyRole, failure?: "ENOENT" | "ENOTDIR" | "EACCES") => {
 		if (mapped.get(name) !== "executable") mapped.set(name, role);
 		failures.set(name, failures.has(name) && failures.get(name) !== failure ? undefined : failure);
 	};
@@ -1734,6 +1734,7 @@ export async function observeExecution(
 			(confinedCalls.has(name) ||
 				result === -1 ||
 				result === -13 ||
+				result === -30 ||
 				(name === "prctl" && ![15n, 16n, 0x53564d41n].includes(args[0]!)) ||
 				((name === "prlimit64" || name === "getrlimit") && args[name === "prlimit64" ? 1 : 0] === 4n && ok))
 		)
@@ -1925,7 +1926,9 @@ export async function observeExecution(
 				? "ENOTDIR"
 				: paths?.length === 1 && !writesFile(record) && result === -2
 					? "ENOENT"
-					: undefined;
+					: paths?.length === 1 && (result === -1 || result === -13 || result === -30)
+						? "EACCES"
+						: undefined;
 		if (name === "fcntl" || name === "flock" || name === "fsync" || name === "fdatasync" || name === "statfs" || name === "fstatfs") continue;
 		for (const file of paths ?? []) {
 			if (ephemeral?.has(file)) continue;

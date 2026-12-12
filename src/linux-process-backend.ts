@@ -2517,7 +2517,7 @@ export class LinuxProcessReuseBackend {
 						readonly entry: (target: string) => Promise<Awaited<ReturnType<typeof captureFilesystemEntry>>>;
 						readonly input: (target: string) => Promise<Awaited<ReturnType<typeof captureFilesystemEntry>> | undefined>;
 						readonly object: (
-							args: readonly [string, DependencyRole, boolean, boolean, boolean],
+							args: readonly [string, DependencyRole, boolean, boolean, boolean, boolean],
 						) => Promise<DynamicDependency | undefined>;
 				  }
 				| undefined,
@@ -5057,14 +5057,19 @@ async function captureDependencies(
 			},
 		);
 		const object = sharedWalk(
-			async ([physical, role, listed, absent, safe]: readonly [string, DependencyRole, boolean, boolean, boolean]) => {
+			async ([physical, role, listed, absent, safe, deniedAbsent]: readonly [string, DependencyRole, boolean, boolean, boolean, boolean]) => {
 				const captured = safe && !absent ? await input(physical) : undefined;
-				return absent || captured
-					? captureHostObjectDependency(physical, slash(physical), role, listed, captured?.info, hostReads)
-					: undefined;
+				if (absent || captured)
+					return captureHostObjectDependency(physical, slash(physical), role, listed, captured?.info, hostReads);
+				if (deniedAbsent && safe && !containsAnyFilesystemPath(volatilePaths, physical)) {
+					const missingOnHost = await entry(physical).then(() => false, (error) => missing(error));
+					if (missingOnHost && (await input(path.dirname(physical))))
+						return captureHostObjectDependency(physical, slash(physical), role, false, undefined, hostReads);
+				}
+				return undefined;
 			},
-			([physical, role, listed, absent, safe]) =>
-				`${role}\0${listed ? 1 : 0}\0${absent ? 1 : 0}\0${safe ? 1 : 0}\0${physical}`,
+			([physical, role, listed, absent, safe, deniedAbsent]) =>
+				`${role}\0${listed ? 1 : 0}\0${absent ? 1 : 0}\0${safe ? 1 : 0}\0${deniedAbsent ? 1 : 0}\0${physical}`,
 		);
 		hostWalk = session.hostWalk = { entry, input, object };
 	}
@@ -5448,6 +5453,7 @@ async function captureDependencies(
 			listed: boolean;
 			absent: boolean;
 			safe: boolean;
+			deniedAbsent: boolean;
 		}
 	>();
 	const afterWriteMetadataTargets = new Map<string, string>();
@@ -5586,12 +5592,14 @@ async function captureDependencies(
 			}
 			const key = `${role}\0${physical}`;
 			const previous = hostPaths.get(key);
+			const deniedAbsent = item.role !== "metadata" && item.lookupFailure === "EACCES";
 			hostPaths.set(key, {
 				physical,
 				role,
 				listed: listed || !!previous?.listed,
 				absent: absent && previous?.absent !== false,
 				safe: previous?.safe !== false && walked!.hostComplete,
+				deniedAbsent: deniedAbsent && previous?.deniedAbsent !== false,
 			});
 		}
 		if (newExecutables.length) {
@@ -5610,7 +5618,7 @@ async function captureDependencies(
 		);
 		for (const captured of await mapFilesystem(
 			[...hostPaths.values()],
-			async ({ physical, role, listed, absent, safe }) => {
+			async ({ physical, role, listed, absent, safe, deniedAbsent }) => {
 				try {
 					if (images.has(physical))
 						return {
@@ -5619,7 +5627,7 @@ async function captureDependencies(
 								.get(physical)
 								?.map((dependency) => (dependency.kind === "file" ? { ...dependency, role } : dependency)),
 						};
-					const dependency = await hostObject([physical, role, listed, absent, safe]);
+					const dependency = await hostObject([physical, role, listed, absent, safe, deniedAbsent]);
 					return { physical, value: dependency && [dependency] };
 				} catch (error) {
 					return { physical, error };
@@ -6441,7 +6449,11 @@ function eligibleRequest(
 				(endpoint) => pair.includes(endpoint) || endpoint === "/dev/null",
 			),
 		) ?? session.outputs.topLevel;
-	if (context.descriptorTypes[1] === "regular" || context.descriptorTypes[2] === "regular") {
+	if (
+		context.descriptorTypes[0] === "pipe" ||
+		context.descriptorTypes[1] === "regular" ||
+		context.descriptorTypes[2] === "regular"
+	) {
 		if (context.umask !== expectedContext.umask) return "umask_mismatch";
 		const semantic = JSON.parse(context.key) as { descriptors: readonly { flags: number }[] };
 		const outputFlags: readonly [number, number] = [

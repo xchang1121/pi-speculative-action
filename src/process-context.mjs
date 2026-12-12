@@ -54,6 +54,7 @@ const REPLAYABLE_FILE_FLAGS =
 const isReplayableOutputFileFlags = (flags) =>
 	(flags & FILE_ACCESS_MODE_MASK) === FILE_WRONLY_MODE && (flags & ~REPLAYABLE_FILE_FLAGS) === 0;
 const kcmpPairBuffer = Buffer.allocUnsafe(12);
+const eofPipeBuffer = Buffer.allocUnsafe(8);
 /**
  * Prove via Linux kcmp(KCMP_FILE) that two fds in `pid` share one kernel open file description.
  * @param {typeof nativeFilesystem} native
@@ -69,6 +70,23 @@ function sameOpenFileDescription(native, pid, fd1, fd2) {
 	kcmpPairBuffer.writeInt32LE(fd2, 8);
 	try {
 		return native(-20, kcmpPairBuffer) === 1;
+	} catch {
+		return false;
+	}
+}
+/**
+ * Prove an inherited fd in `pid` is a read-only anonymous pipe with zero writers (POLLHUP) and zero buffered bytes.
+ * @param {typeof nativeFilesystem} native
+ * @param {number} pid
+ * @param {number} fd
+ * @returns {boolean}
+ */
+function isEofPipe(native, pid, fd) {
+	if (!native) return false;
+	eofPipeBuffer.writeInt32LE(pid, 0);
+	eofPipeBuffer.writeInt32LE(fd, 4);
+	try {
+		return native(-21, eofPipeBuffer) === 1;
 	} catch {
 		return false;
 	}
@@ -104,7 +122,8 @@ export function checkReplayableDescriptors(
 		/** @type {number | undefined} */
 		let parsedFlags;
 		if (fd === 0) {
-			if (type !== "device") throw new Error("held process descriptors are not replayable");
+			if (type !== "device" && !(type === "pipe" && isEofPipe(native, pid, 0)))
+				throw new Error("held process descriptors are not replayable");
 		} else if (type === "regular") {
 			if (endpoint.length > maxEndpoint) throw new Error("held process descriptors are not replayable");
 			const fdinfo = fs.readFileSync(`${root}/fdinfo/${fd}`, "utf8");
@@ -173,12 +192,24 @@ export function captureProcessContextSync(
 		}
 		const outputEndpoint = type === "regular" ? `file:${metadata.dev}:${metadata.ino}` : endpoint;
 		if (fd) outputEndpoints[fd - 1] = outputEndpoint;
+		const eofPipe = fd === 0 && type === "pipe" && (Boolean(cached) || isEofPipe(native, pid, 0));
 		return {
 			fd,
 			type,
 			flags: rawFlags & ~FILE_CLOEXEC_FLAG,
-			alias: type === "device" && endpoint === "/dev/null" ? endpoint : `${metadata.dev}:${metadata.ino}`,
-			...(type === "device" ? { endpoint } : type === "regular" ? { endpoint: outputEndpoint } : {}),
+			alias:
+				type === "device" && endpoint === "/dev/null"
+					? endpoint
+					: eofPipe
+						? "eof-pipe:0"
+						: `${metadata.dev}:${metadata.ino}`,
+			...(type === "device"
+				? { endpoint }
+				: eofPipe
+					? { endpoint: "eof-pipe" }
+					: type === "regular"
+						? { endpoint: outputEndpoint }
+						: {}),
 		};
 	});
 	if (
@@ -395,7 +426,7 @@ export function forkedProcessScheduling(scheduling) {
 }
 /** Reproducible launch state, shared by held-child dispatch and learned bindings. @param {ProcessExecutionContext} context @param {readonly string[]} [endpoints] @returns {ProcessLaunchOptions | undefined} */
 export function processLaunchOptions(context, endpoints) {
-	if (context.descriptorTypes[1] === "regular" || context.descriptorTypes[2] === "regular") return;
+	if (context.descriptorTypes[0] === "pipe" || context.descriptorTypes[1] === "regular" || context.descriptorTypes[2] === "regular") return;
 	const semantic = JSON.parse(context.key);
 	const [, output, error] = semantic.descriptors;
 	const flags = /** @type {[number, number]} */ ([
@@ -514,7 +545,16 @@ export function validProcessContext(value) {
 		context.umask <= 0o777 &&
 		Array.isArray(types) &&
 		types.length === 3 &&
-		["device", "closed"].includes(types[0]) &&
+		(types[0] === "device" ||
+			types[0] === "closed" ||
+			(types[0] === "pipe" &&
+				(() => {
+					try {
+						return JSON.parse(context.key)?.descriptors?.[0]?.endpoint === "eof-pipe";
+					} catch {
+						return false;
+					}
+				})())) &&
 		Array.isArray(context.outputEndpoints) &&
 		context.outputEndpoints.length === 2 &&
 		// Output reaches a stream, or is discarded into /dev/null.

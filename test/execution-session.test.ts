@@ -706,13 +706,13 @@ test("exclusive_branch joins adoptable in-flight runs, fast-aborts unadoptable w
 		rejection: (_call, r) => { rejections.push(r.cause.code); },
 	});
 	try {
-		// In-flight unbounded exclusive_branch deduplicates peer producers without forcing Actor to wait.
+		// Adoptable in-flight unbounded exclusive_branch is shared and adopted by Actor.
 		const runCall: ExecutionCall = { tool: "bash", input: { command: "running" } };
 		const h1 = session.speculate(runCall);
 		const h2 = session.speculate(runCall);
 		await gates.running.entered;
-		expect(await session.execute(runCall)).toMatchObject({ output: "native:bash:running", served: false });
-		gates.running.release();
+		setTimeout(() => gates.running.release(), 25);
+		expect(await session.execute(runCall)).toMatchObject({ output: "spec", served: true });
 		const [r1, r2] = await Promise.all([h1.completion, h2.completion]);
 		expect(r1).toMatchObject({ status: "completed", output: "spec" });
 		expect(r2).toMatchObject({ status: "completed", output: "spec", served: true });

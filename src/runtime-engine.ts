@@ -1118,12 +1118,11 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 						entry.work.execution.status === "running" &&
 						(entry.unadoptable ||
 							entry.partialOnly ||
-							effect === "unbounded" ||
 							(effect !== "workspace_mutation" && match.kind !== "exact"))
 					) {
 						if (
 							!this.hasPartialOutputs(entry) &&
-							(entry.unadoptable || (effect !== "unbounded" && match.kind === "exact")) &&
+							(entry.unadoptable || match.kind === "exact") &&
 							!this.hasParentUsers(entry)
 						)
 							entry.work.controller.abort();

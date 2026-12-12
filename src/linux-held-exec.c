@@ -24,6 +24,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/auxv.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/prctl.h>
@@ -39,6 +40,7 @@
 #include <sys/un.h>
 #include <sys/user.h>
 #include <sys/utsname.h>
+#include <sys/vfs.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #ifdef __PIC__
@@ -451,6 +453,37 @@ static int readonly_root(void) {
 }
 #endif
 
+#define PI_PIPEFS_MAGIC 0x50495045UL
+
+/* Prove an inherited fd is a read-only anonymous pipe with zero writers (POLLHUP) and zero unread bytes. */
+static int is_eof_pipe_fd(pid_t pid, int fd) {
+#if defined(SYS_pidfd_open) && defined(SYS_pidfd_getfd)
+  int pidfd = (int)syscall(SYS_pidfd_open, pid, 0);
+  if (pidfd < 0)
+    return 0;
+  int duped = (int)syscall(SYS_pidfd_getfd, pidfd, fd, 0);
+  close(pidfd);
+  if (duped < 0)
+    return 0;
+  struct stat st;
+  struct statfs sfs;
+  int flags = fcntl(duped, F_GETFL);
+  struct pollfd p = {.fd = duped, .events = POLLIN};
+  int avail = -1;
+  int ok = fstat(duped, &st) == 0 && S_ISFIFO(st.st_mode) &&
+           fstatfs(duped, &sfs) == 0 && (unsigned long)sfs.f_type == PI_PIPEFS_MAGIC &&
+           flags >= 0 && (flags & O_ACCMODE) == O_RDONLY &&
+           poll(&p, 1, 0) == 1 && (p.revents & (POLLHUP | POLLIN | POLLERR | POLLNVAL)) == POLLHUP &&
+           ioctl(duped, FIONREAD, &avail) == 0 && avail == 0;
+  close(duped);
+  return ok;
+#else
+  (void)pid;
+  (void)fd;
+  return 0;
+#endif
+}
+
 /* Open a gate (0), bind its observer PID (>0), or release the parent ends (-1).
  * Thread-local state cannot lend one worker's launch to another callback. */
 static napi_value startup_bridge(napi_env env, napi_callback_info info) {
@@ -719,6 +752,12 @@ static napi_value startup_bridge(napi_env env, napi_callback_info info) {
 #else
       value = 0;
 #endif
+    } else if (operation == -21) {
+      int32_t fields[2];
+      if (length != sizeof(fields))
+        return NULL;
+      memcpy(fields, bytes, sizeof(fields));
+      value = is_eof_pipe_fd((pid_t)le32toh((uint32_t)fields[0]), (int)le32toh((uint32_t)fields[1]));
     } else if (operation == -7) {
       uint32_t fd;
       if (length < 5)
@@ -969,7 +1008,7 @@ static int scan_descriptors(pid_t pid, int check_stdio) {
       return -1;
     mode_t kind = st.st_mode & S_IFMT;
     if (fd == 0) {
-      if (kind != S_IFCHR)
+      if (kind != S_IFCHR && !(kind == S_IFIFO && is_eof_pipe_fd(pid, 0)))
         return 1;
       continue;
     }
