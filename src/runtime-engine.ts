@@ -1501,7 +1501,8 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		this.evictRunning((entry) => entry.id === id, 1);
 	}
 	/** Evict running exclusive-branch handles from older epochs of a streaming producer while preserving completed cache entries and co-owned runs. */
-	supersedeStream(streamID: string, epoch: number, keepRunIDs?: ReadonlySet<string>): void {
+	supersedeStream(streamID: string, epoch: number, keepRunIDs?: ReadonlySet<string>): ReadonlySet<string> {
+		const released = new Set<string>();
 		for (const handle of [...this.handles.values()]) {
 			if (handle.released || handle.stream?.id !== streamID) continue;
 			if (keepRunIDs?.has(handle.id)) {
@@ -1513,8 +1514,10 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 				(!handle.entry || (handle.entry.phase === "running" && handle.entry.route.reuse === "exclusive_branch"))
 			) {
 				this.release(handle.id);
+				released.add(handle.id);
 			}
 		}
+		return released;
 	}
 	evictExclusiveBefore(timestampMs: number): void {
 		this.unadoptableKeys.clear();

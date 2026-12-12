@@ -343,6 +343,7 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 					backendChecked = true;
 					const status = await backend.check(false, cwd);
 					if (status.state !== "ready") throw new Error(status.detail);
+					backend.prewarm();
 					const selected = await qualify(cwd);
 					const prepared = await workspaceSandbox.prepare(cwd, {
 						...workspaceOptions,

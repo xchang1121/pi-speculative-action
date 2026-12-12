@@ -43,7 +43,7 @@ export interface ExecutionSession<Output> {
 		options?: { signal?: AbortSignal; writtenPaths?: () => readonly string[] | undefined },
 	): Promise<ExecuteResult<Output>>;
 	release(runID: string): void | Promise<void>;
-	supersedeStream?(streamID: string, epoch: number, keepRunIDs?: ReadonlySet<string>): void;
+	supersedeStream?(streamID: string, epoch: number, keepRunIDs?: ReadonlySet<string>): ReadonlySet<string> | void;
 	flush(): Promise<void>;
 	close(): Promise<void>;
 }

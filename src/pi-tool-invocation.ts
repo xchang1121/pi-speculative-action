@@ -79,10 +79,11 @@ const NON_ASCII_BYTE = 0x80;
 const UTF8_LONG_S = Buffer.from([0xc5, 0xbf]);
 const UTF8_KELVIN = Buffer.from([0xe2, 0x84, 0xaa]);
 const GREP_PLAIN_ALTERNATION = /^[^\\.+*?()[\]{}^$|]+(?:\|[^\\.+*?()[\]{}^$|]+)*$/;
-const GREP_ESCAPED_LITERAL = /^[\\.+*?()[\]{}^$|]$/;
+const GREP_ASCII_PUNCTUATION = /^[\x21-\x2f\x3a-\x40\x5b-\x60\x7b-\x7e]$/;
 const GREP_SINGLE_CHAR_ESCAPE = /^[sSwWdDbBAznrtfv]$/;
-const GREP_SIMPLE_METACHAR = /[.+*?^$]/;
-const GREP_OPTIONAL_QUANTIFIER = /[*?{]/;
+const GREP_ANCHOR = /^[\^$]$/;
+const GREP_QUANTIFIER_START = /^[*+?{]$/;
+const GREP_PREFILTER_MAX_BRANCHES = 16;
 
 interface GrepPrefilter {
 	readonly branches: readonly (readonly Buffer[])[];
@@ -95,6 +96,7 @@ function compileGrepPrefilter(pattern: string, literal: boolean, ignoreCase: boo
 	if (!pattern || /[\r\n\0]/.test(pattern)) return undefined;
 	let rawBranches: string[][];
 	let guaranteedValidRegex: boolean;
+	let effectiveIgnoreCase = ignoreCase;
 	if (literal) {
 		rawBranches = [[pattern]];
 		guaranteedValidRegex = true;
@@ -102,105 +104,120 @@ function compileGrepPrefilter(pattern: string, literal: boolean, ignoreCase: boo
 		rawBranches = pattern.split("|").map((part) => [part]);
 		guaranteedValidRegex = true;
 	} else {
-		if (pattern.includes("(?")) return undefined;
-		rawBranches = [];
-		let required: string[] = [];
-		let run = "";
-		let depth = 0;
-		let inClass = false;
-		let classPos = 0;
-		const flushRun = () => {
-			if (run) {
-				required.push(run);
-				run = "";
-			}
+		let src = pattern;
+		if (src.startsWith("(?i)")) {
+			effectiveIgnoreCase = true;
+			if (!(src = src.slice(4))) return undefined;
+		}
+		const parseQuant = (pos: number): { readonly optional: boolean; readonly end: number } | undefined => {
+			const q = src[pos];
+			if (!q || !GREP_QUANTIFIER_START.test(q)) return { optional: false, end: pos };
+			if (q !== "{") return { optional: q !== "+", end: pos + 1 + (src[pos + 1] === "?" ? 1 : 0) };
+			const close = src.indexOf("}", pos + 1);
+			const body = close > pos ? src.slice(pos + 1, close) : "";
+			if (!/^\d+(?:,\d*)?$/.test(body)) return undefined;
+			return { optional: /^0(?:,|$)/.test(body), end: close + 1 + (src[close + 1] === "?" ? 1 : 0) };
 		};
-		for (let i = 0; i < pattern.length; i++) {
-			const ch = pattern[i]!;
-			if (inClass) {
-				if (ch === "\\") {
-					if (++i >= pattern.length) return undefined;
-					classPos++;
+		const combineSeq = (left: string[][] | null, right: string[][] | null): string[][] | null => {
+			if (!left) return right;
+			if (!right || left.length * right.length > GREP_PREFILTER_MAX_BRANCHES) return left;
+			return left.flatMap((l) => right.map((r) => [...l, ...r]));
+		};
+		const combineAlt = (alts: (string[][] | null)[]): string[][] | null => {
+			if (alts.some((a) => !a)) return null;
+			const out = (alts as string[][][]).flat();
+			return out.length && out.length <= GREP_PREFILTER_MAX_BRANCHES ? out : null;
+		};
+		const parseGroup = (start: number, topLevel: boolean): { readonly branches: string[][] | null; readonly next: number } | undefined => {
+			const alts: (string[][] | null)[] = [];
+			let seq: string[][] | null = null;
+			let run = "";
+			const flush = () => { if (run) { seq = combineSeq(seq, [[run]]); run = ""; } };
+			const emitChar = (c: string, nextPos: number): number | undefined => {
+				const q = parseQuant(nextPos);
+				if (!q) return undefined;
+				if (q.optional) flush();
+				else if (q.end > nextPos) { run += c; flush(); }
+				else run += c;
+				return q.end - 1;
+			};
+			for (let i = start; i < src.length; i++) {
+				const ch = src[i]!;
+				if (ch === ")") {
+					if (topLevel) return undefined;
+					flush(); alts.push(seq);
+					return { branches: combineAlt(alts), next: i + 1 };
+				}
+				if (ch === "|") { flush(); alts.push(seq); seq = null; continue; }
+				if (ch === "(") {
+					flush();
+					const bodyStart = src[i + 1] === "?" ? (src[i + 2] === ":" ? i + 3 : -1) : i + 1;
+					if (bodyStart < 0) return undefined;
+					const sub = parseGroup(bodyStart, false);
+					const q = sub && parseQuant(sub.next);
+					if (!sub || !q) return undefined;
+					if (!q.optional && sub.branches) seq = combineSeq(seq, sub.branches);
+					i = q.end - 1;
 					continue;
 				}
-				if (ch === "[") return undefined;
-				if (ch === "]" && classPos > 0) {
-					inClass = false;
-				} else if (!(classPos === 0 && ch === "^")) {
-					classPos++;
+				if (ch === "[") {
+					flush();
+					let j = i + 1, classPos = 0, closed = false;
+					for (; j < src.length; j++) {
+						const c = src[j]!;
+						if (c === "\\") { if (++j >= src.length) return undefined; classPos++; }
+						else if (c === "[") return undefined;
+						else if (c === "]" && classPos > 0) { closed = true; break; }
+						else if (!(classPos === 0 && c === "^")) classPos++;
+					}
+					const q = closed ? parseQuant(j + 1) : undefined;
+					if (!q) return undefined;
+					i = q.end - 1;
+					continue;
 				}
-				continue;
-			}
-			if (ch === "\\") {
-				const next = pattern[++i];
-				if (next === undefined) return undefined;
-				if (depth > 0) continue;
-				if (GREP_ESCAPED_LITERAL.test(next)) {
-					if (GREP_OPTIONAL_QUANTIFIER.test(pattern[i + 1] ?? "")) flushRun();
-					else run += next;
-				} else if (GREP_SINGLE_CHAR_ESCAPE.test(next)) {
-					flushRun();
-				} else {
-					return undefined;
+				if (ch === "\\") {
+					const next = src[++i];
+					if (next === undefined) return undefined;
+					if (GREP_ASCII_PUNCTUATION.test(next)) {
+						const end = emitChar(next, i + 1);
+						if (end === undefined) return undefined;
+						i = end;
+					} else if (GREP_SINGLE_CHAR_ESCAPE.test(next)) {
+						flush();
+						const q = parseQuant(i + 1);
+						if (!q) return undefined;
+						i = q.end - 1;
+					} else return undefined;
+					continue;
 				}
-				continue;
+				if (GREP_ANCHOR.test(ch)) { flush(); continue; }
+				if (ch === ".") {
+					flush();
+					const q = parseQuant(i + 1);
+					if (!q) return undefined;
+					i = q.end - 1;
+					continue;
+				}
+				if (GREP_QUANTIFIER_START.test(ch) || ch === "}") return undefined;
+				const end = emitChar(ch, i + 1);
+				if (end === undefined) return undefined;
+				i = end;
 			}
-			if (ch === "[") {
-				flushRun();
-				inClass = true;
-				classPos = 0;
-				continue;
-			}
-			if (ch === "(") {
-				flushRun();
-				depth++;
-				continue;
-			}
-			if (ch === ")") {
-				flushRun();
-				if (--depth < 0) return undefined;
-				continue;
-			}
-			if (depth > 0) continue;
-			if (ch === "|") {
-				flushRun();
-				if (!required.length) return undefined;
-				rawBranches.push(required);
-				required = [];
-				continue;
-			}
-			if (ch === "{") {
-				flushRun();
-				const close = pattern.indexOf("}", i + 1);
-				if (close < 0) return undefined;
-				i = close;
-				continue;
-			}
-			if (GREP_SIMPLE_METACHAR.test(ch) || GREP_OPTIONAL_QUANTIFIER.test(pattern[i + 1] ?? "")) {
-				flushRun();
-			} else {
-				run += ch;
-			}
-		}
-		if (depth !== 0 || inClass) return undefined;
-		flushRun();
-		if (!required.length) return undefined;
-		rawBranches.push(required);
+			if (!topLevel) return undefined;
+			flush(); alts.push(seq);
+			return { branches: combineAlt(alts), next: src.length };
+		};
+		const parsed = parseGroup(0, true);
+		if (!parsed?.branches?.length) return undefined;
+		rawBranches = parsed.branches;
 		guaranteedValidRegex = false;
 	}
-	if (ignoreCase) {
-		for (const branch of rawBranches) {
-			for (const token of branch) {
-				for (let i = 0; i < token.length; i++) {
-					if (token.charCodeAt(i) >= NON_ASCII_BYTE) return undefined;
-				}
-			}
-		}
-	}
+	if (effectiveIgnoreCase && rawBranches.some((b) => b.some((t) => [...t].some((c) => c.charCodeAt(0) >= NON_ASCII_BYTE))))
+		return undefined;
 	const branches = rawBranches.map((branch) =>
-		branch.map((token) => Buffer.from(ignoreCase ? token.toLowerCase() : token, "utf8")),
+		branch.map((token) => Buffer.from(effectiveIgnoreCase ? token.toLowerCase() : token, "utf8")),
 	);
-	return { branches, ignoreCase, guaranteedValidRegex };
+	return { branches, ignoreCase: effectiveIgnoreCase, guaranteedValidRegex };
 }
 
 function includesAsciiIgnoreCase(haystack: Buffer, lowerNeedle: Buffer): boolean {

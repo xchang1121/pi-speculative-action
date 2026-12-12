@@ -704,8 +704,11 @@ export type ProcessReusePlan =
 /** BuildXL-style weak pathset lookup followed by eager current-world strong validation. */
 export class ProcessReusePlanner {
 	private readonly store: ProvenanceCertificateStore;
-	/** Watched failing dependency per certificate: checked first for O(1) stale rejection, cleared if valid again. */
-	private readonly staleWitnesses = new Map<Sha256Digest, DynamicDependency>();
+	/** Watched failing dependency per certificate: checked first for O(1) stale rejection before decode. */
+	private readonly staleWitnesses = new Map<
+		Sha256Digest,
+		{ readonly witness: DynamicDependency; readonly taints: readonly ProvenanceTaint[] }
+	>();
 	constructor(options: { readonly store: ProvenanceCertificateStore }) {
 		this.store = options.store;
 	}
@@ -740,25 +743,17 @@ export class ProcessReusePlanner {
 			]),
 		];
 		const store = this.store;
-		async function* storeCandidates(): AsyncGenerator<ProcessProvenanceCertificate> {
-			for (const key of weakKeys) {
-				if (!(await store.hasWeakKey(key, request.executablePath, signal))) continue;
-				yield* store.candidatesByWeakKey(key, request.executablePath, request.excludedCertificates, signal);
-			}
-		}
-		const certificates: AsyncIterable<ProcessProvenanceCertificate> | readonly ProcessProvenanceCertificate[] =
-			live.length ? live : storeCandidates();
 		const reasons = new Set<ProcessReuseMissReason>();
 		const changedDependencies = new Set<string>();
 		const indeterminateReasons = new Set<string>();
 		const borrowed = typeof request.validation?.readView === "function" ? undefined : request.validation?.readView;
 		const validateAndLoad = async (
 			certificate: ProcessProvenanceCertificate,
-			validate?: (
+			validate: (
 				evidence: DynamicDependencyCertificate,
 				options?: ProvenanceValidationContext,
 			) => Promise<DynamicDependencyValidation>,
-		): Promise<CompletedProcessPlan | "need_scope" | undefined> => {
+		): Promise<CompletedProcessPlan | undefined> => {
 			signal.throwIfAborted();
 			metrics.candidateCertificates++;
 			if (request.acceptProducer && !request.acceptProducer(certificate.producer)) {
@@ -785,27 +780,18 @@ export class ProcessReusePlanner {
 				metrics.pathsetsValidated++;
 				observation = { status: "valid", dependencies: Object.freeze([]), filesRead: 0, bytesRead: 0 };
 			} else {
-				if (!validate) {
-					metrics.candidateCertificates--;
-					metrics.eligibleCertificates--;
-					return "need_scope";
-				}
 				metrics.pathsetsValidated++;
-				const witness = this.staleWitnesses.get(certificate.id);
-				if (witness) {
-					observation = await validate(
-						{ complete: true, dependencies: [witness], taints: evidence.taints },
-						{ ...request.validation, acceptedTaints, signal, failFast: true },
-					);
-					metrics.filesRead += observation.filesRead;
-					metrics.bytesRead += observation.bytesRead;
-					if (observation.status !== "stale") {
-						this.staleWitnesses.delete(certificate.id);
-						observation = await validate(evidence, { ...request.validation, acceptedTaints, signal, failFast: true });
-						metrics.filesRead += observation.filesRead;
-						metrics.bytesRead += observation.bytesRead;
-					}
-				} else {
+				const entry = this.staleWitnesses.get(certificate.id);
+				observation = entry
+					? await validate(
+							{ complete: true, dependencies: [entry.witness], taints: evidence.taints },
+							{ ...request.validation, acceptedTaints, signal, failFast: true },
+						)
+					: await validate(evidence, { ...request.validation, acceptedTaints, signal, failFast: true });
+				metrics.filesRead += observation.filesRead;
+				metrics.bytesRead += observation.bytesRead;
+				if (entry && observation.status !== "stale") {
+					this.staleWitnesses.delete(certificate.id);
 					observation = await validate(evidence, { ...request.validation, acceptedTaints, signal, failFast: true });
 					metrics.filesRead += observation.filesRead;
 					metrics.bytesRead += observation.bytesRead;
@@ -822,7 +808,7 @@ export class ProcessReusePlanner {
 					const failed = evidence.dependencies.find((dep) => "path" in dep && dep.path === changedPath);
 					if (failed) {
 						this.staleWitnesses.delete(certificate.id);
-						this.staleWitnesses.set(certificate.id, failed);
+						this.staleWitnesses.set(certificate.id, { witness: failed, taints: evidence.taints });
 						while (this.staleWitnesses.size > this.store.limits.maxCertificates)
 							this.staleWitnesses.delete(this.staleWitnesses.keys().next().value!);
 					}
@@ -883,53 +869,67 @@ export class ProcessReusePlanner {
 				lookup: lookup(),
 			};
 		};
-		const iterator: AsyncIterator<ProcessProvenanceCertificate> | Iterator<ProcessProvenanceCertificate> =
-			Symbol.asyncIterator in certificates
-				? certificates[Symbol.asyncIterator]()
-				: certificates[Symbol.iterator]();
-		let pendingWithDeps: ProcessProvenanceCertificate | undefined;
-		try {
-			for (;;) {
-				const step = await iterator.next();
-				if (step.done) break;
-				const matched = await validateAndLoad(step.value);
-				if (matched === "need_scope") {
-					pendingWithDeps = step.value;
-					break;
-				}
-				if (matched) {
-					await borrowed?.verify();
-					return matched;
-				}
-			}
-			if (pendingWithDeps) {
-				const first = pendingWithDeps;
-				const scopedMatch = await withDependencyValidationScope(
-					{ readView: request.validation?.readView, signal },
-					async (validate): Promise<CompletedProcessPlan | undefined> => {
-						let current: ProcessProvenanceCertificate | undefined = first;
-						while (current) {
-							const matched = await validateAndLoad(current, validate);
-							if (matched && matched !== "need_scope") return matched;
-							const step = await iterator.next();
-							current = step.done ? undefined : step.value;
+		const matched = await withDependencyValidationScope(
+			{ readView: request.validation?.readView, signal },
+			async (validate): Promise<CompletedProcessPlan | undefined> => {
+				if (live.length) {
+					for (const cert of live) {
+						const plan = await validateAndLoad(cert, validate);
+						if (plan) {
+							if (!cert.dependencyCertificate.dependencies.length) await borrowed?.verify();
+							return plan;
 						}
-						return undefined;
-					},
-					async (plan) => {
-						await plan?.artifacts.dispose();
-					},
-				).catch((error) => {
-					signal.throwIfAborted();
-					reasons.add("validation_indeterminate");
-					indeterminateReasons.add(`validation_error:filesystem_view:${errorMessage(error)}`);
+					}
 					return undefined;
-				});
-				if (scopedMatch) return scopedMatch;
-			}
-		} finally {
-			await iterator.return?.();
-		}
+				}
+				const skipStaleId = async (id: Sha256Digest): Promise<boolean> => {
+					const entry = this.staleWitnesses.get(id);
+					if (!entry) return false;
+					const obs = await validate(
+						{ complete: true, dependencies: [entry.witness], taints: entry.taints },
+						{ ...request.validation, acceptedTaints, signal, failFast: true },
+					);
+					if (obs.status === "stale") {
+						metrics.candidateCertificates++;
+						metrics.eligibleCertificates++;
+						metrics.pathsetsValidated++;
+						metrics.filesRead += obs.filesRead;
+						metrics.bytesRead += obs.bytesRead;
+						for (const changed of obs.changed) changedDependencies.add(changed);
+						reasons.add("dependency_changed");
+						return true;
+					}
+					this.staleWitnesses.delete(id);
+					return false;
+				};
+				for (const key of weakKeys) {
+					if (!(await store.hasWeakKey(key, request.executablePath, signal))) continue;
+					for await (const cert of store.candidatesByWeakKey(
+						key,
+						request.executablePath,
+						request.excludedCertificates,
+						signal,
+						skipStaleId,
+					)) {
+						const plan = await validateAndLoad(cert, validate);
+						if (plan) {
+							if (!cert.dependencyCertificate.dependencies.length) await borrowed?.verify();
+							return plan;
+						}
+					}
+				}
+				return undefined;
+			},
+			async (plan) => {
+				await plan?.artifacts.dispose();
+			},
+		).catch((error) => {
+			signal.throwIfAborted();
+			reasons.add("validation_indeterminate");
+			indeterminateReasons.add(`validation_error:filesystem_view:${errorMessage(error)}`);
+			return undefined;
+		});
+		if (matched) return matched;
 		signal.throwIfAborted();
 		return {
 			kind: "miss",

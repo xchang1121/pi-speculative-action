@@ -686,6 +686,10 @@ export class ProvenanceCertificateStore {
 		certificateDeleted: boolean;
 		active: boolean;
 	}>();
+	private readonly decodedCertificatesById = new Map<
+		Sha256Digest,
+		{ readonly cert: ProcessProvenanceCertificate; readonly maxManifestChunks: number }
+	>();
 	private control?: DatabaseSync;
 	private readonlyDb?: {
 		readonly db: DatabaseSync;
@@ -818,10 +822,21 @@ export class ProvenanceCertificateStore {
 		});
 		this.maintain();
 	}
+	private cacheDecodedCertificate(certificate: ProcessProvenanceCertificate): void {
+		const maxEntries = this.limits.maxCertificates;
+		if (maxEntries <= 0) return;
+		this.decodedCertificatesById.delete(certificate.id);
+		this.decodedCertificatesById.set(certificate.id, {
+			cert: certificate,
+			maxManifestChunks: certificateMaxManifestChunks(certificate),
+		});
+		while (this.decodedCertificatesById.size > maxEntries)
+			this.decodedCertificatesById.delete(this.decodedCertificatesById.keys().next().value!);
+	}
 	async put(certificate: ProcessProvenanceCertificate): Promise<boolean> {
 		const owned = parseProcessCertificate(certificate);
 		if (!owned) throw new Error("invalid process provenance certificate");
-		return this.publishRoot(`certificate:${owned.id}`, referencedArtifacts(owned), (database) => {
+		const inserted = await this.publishRoot(`certificate:${owned.id}`, referencedArtifacts(owned), (database) => {
 			const stored = decodeCertificate(
 				database.prepare("SELECT value FROM certificates WHERE id = ?").get(owned.id)?.value,
 			);
@@ -836,6 +851,8 @@ export class ProvenanceCertificateStore {
 			}
 			return !valid;
 		});
+		this.cacheDecodedCertificate(owned);
+		return inserted;
 	}
 	get(id: Sha256Digest, signal?: AbortSignal): Promise<ProcessProvenanceCertificate | undefined> {
 		return this.record("certificates", id, decodeCertificate, signal);
@@ -1206,14 +1223,37 @@ export class ProvenanceCertificateStore {
 		executablePath: string,
 		excludedCertificates?: ReadonlySet<Sha256Digest>,
 		signal?: AbortSignal,
+		skipId?: (id: Sha256Digest) => boolean | Promise<boolean>,
 	): AsyncGenerator<ProcessProvenanceCertificate> {
-		for await (const certificate of this.records(
-			"SELECT id, value FROM certificates WHERE weakKey = ? AND executable = ? ORDER BY createdAt DESC, id DESC",
+		const idRows = await this.query(
+			"SELECT id FROM certificates WHERE weakKey = ? AND executable = ? ORDER BY createdAt DESC, id DESC",
 			[weakKey, executablePath],
-			decodeCertificate,
 			signal,
-		))
-			if (certificate.weakKey === weakKey && !excludedCertificates?.has(certificate.id)) yield certificate;
+		);
+		const maxChunks = speculativeConfig().filesystem.maxManifestChunks;
+		for (const row of idRows) {
+			signal?.throwIfAborted();
+			this.signal.throwIfAborted();
+			const id = row.id;
+			if (typeof id !== "string" || excludedCertificates?.has(id as Sha256Digest)) continue;
+			const certId = id as Sha256Digest;
+			if (skipId && (await skipId(certId))) continue;
+			const cached = this.decodedCertificatesById.get(certId);
+			let certificate: ProcessProvenanceCertificate | undefined;
+			if (cached) {
+				if (cached.maxManifestChunks > maxChunks) continue;
+				this.decodedCertificatesById.delete(certId);
+				this.decodedCertificatesById.set(certId, cached);
+				certificate = cached.cert;
+			} else {
+				const valueRows = await this.query("SELECT value FROM certificates WHERE id = ?", [certId], signal);
+				const decoded = decodeCertificate(valueRows[0]?.value);
+				if (decoded?.id !== certId) continue;
+				certificate = decoded;
+				this.cacheDecodedCertificate(decoded);
+			}
+			if (certificate.weakKey === weakKey) yield certificate;
+		}
 	}
 	hasWeakKey(weakKey: Sha256Digest, executablePath: string, signal?: AbortSignal): Promise<boolean> {
 		return this.hasAnyWeakKey([weakKey], executablePath, signal);
@@ -1358,6 +1398,7 @@ export class ProvenanceCertificateStore {
 		this.readonlyDb?.db.close();
 		this.readonlyDb = undefined;
 		this.certIndex = undefined;
+		this.decodedCertificatesById.clear();
 		this.control?.close();
 		this.control = undefined;
 	}
@@ -1388,6 +1429,7 @@ export class ProvenanceCertificateStore {
 				this.lastInputCatalogs.clear();
 				this.lastPreparedCatalogs.clear();
 				this.certIndex = undefined;
+				this.decodedCertificatesById.clear();
 				clearDecodedCertificateCache();
 				return {
 					removedCertificates: before.roots.filter((record) => record.kind !== "input").length,
