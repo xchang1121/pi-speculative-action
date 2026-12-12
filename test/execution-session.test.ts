@@ -22,7 +22,13 @@ import { toolUse } from "./model.ts";
 import { temporaryDirectories } from "./filesystem.ts";
 import { disposable, gated, onExit } from "./async.ts";
 import { resolvePiToolInvocation } from "../src/pi-tool-invocation.ts";
-import { resourceBudgetError } from "../src/primitives.ts";
+import {
+	createPromotableTask,
+	resourceBudgetError,
+	waitForForegroundDrain,
+	withForegroundPriority,
+	withoutForegroundPriority,
+} from "../src/primitives.ts";
 
 const read = (name: string): ExecutionCall => ({ tool: "read", input: { path: name } });
 const shared: SpeculativeExecutionRoute = { backend: "memory", fingerprint: "memory", scope: "fallback", isolation: "resource_snapshot", reuse: "shared_result" };
@@ -828,7 +834,7 @@ test("exclusive_branch enforces preparation/unadoptable fast-abort, in-flight jo
 		isolation: "runtime_sandbox",
 		reuse: "exclusive_branch",
 	};
-	const gates = { running: gated(), unadopt: gated(), prep: gated() };
+	const gates = { running: gated(), unadopt: gated(), prep: gated(), prepRace: gated() };
 	const rejections: string[] = [];
 	const session = new LocalExecutionSession<string>({
 		settings: () => ({ maxConcurrentActions: 4, resourceCacheMaxEntries: 16, resourceCacheMaxBytes: 4096 }),
@@ -839,7 +845,13 @@ test("exclusive_branch enforces preparation/unadoptable fast-abort, in-flight jo
 		native: async (call) => `native:${(call.input as { command: string }).command}`,
 		fork: async (call, _key, _route, _runID, signal, resources) => {
 			const cmd = (call.input as { command: string }).command;
-			if (cmd === "prep-fast") {
+			if (cmd === "prep-race") {
+				await Promise.race([gates.prepRace.wait(), aborted(signal, gates.prepRace)]);
+				signal.throwIfAborted();
+				resources.onPreparationStart?.();
+				await Promise.race([gates.prep.wait(), aborted(signal, gates.prep)]);
+				signal.throwIfAborted();
+			} else if (cmd === "prep-fast") {
 				resources.onPreparationStart?.();
 				await Promise.race([gates.prep.wait(), aborted(signal, gates.prep)]);
 				signal.throwIfAborted();
@@ -873,6 +885,18 @@ test("exclusive_branch enforces preparation/unadoptable fast-abort, in-flight jo
 		expect(rejections).toContain("preparation_incomplete");
 		await hp.completion;
 
+		// Even when Actor enters select() before onPreparationStart fires, preparation_incomplete triggers as soon as preparation starts.
+		rejections.length = 0;
+		const raceCall: ExecutionCall = { tool: "bash", input: { command: "prep-race" } };
+		const hr = session.speculate(raceCall);
+		await gates.prepRace.entered;
+		const raceExec = session.execute(raceCall);
+		await new Promise((r) => setTimeout(r, 10));
+		gates.prepRace.release();
+		expect(await raceExec).toMatchObject({ output: "native:prep-race", served: false });
+		expect(rejections).toContain("preparation_incomplete");
+		await hr.completion;
+
 		const runCall: ExecutionCall = { tool: "bash", input: { command: "running" } };
 		const h1 = session.speculate(runCall);
 		const h2 = session.speculate(runCall);
@@ -894,10 +918,28 @@ test("exclusive_branch enforces preparation/unadoptable fast-abort, in-flight jo
 		expect(rejections).toContain("process_provenance_indeterminate");
 	} finally {
 		gates.prep.release();
+		gates.prepRace.release();
 		gates.running.release();
 		gates.unadopt.release();
 		await session.close();
 	}
+});
+test("foreground joining a background promotable task inherits priority without deadlocking on waitForForegroundDrain", async () => {
+	const started = gated();
+	const shared = createPromotableTask(async () => {
+		await started.wait();
+		await waitForForegroundDrain();
+		return "promoted-ok";
+	});
+	await started.entered;
+	const res = await withForegroundPriority(async () => {
+		started.release();
+		const value = await shared.join();
+		// Non-promotable background cleanup drained inside withoutForegroundPriority also completes without deadlock.
+		const drained = await withoutForegroundPriority(() => waitForForegroundDrain().then(() => "drained-ok"));
+		return [value, drained];
+	});
+	expect(res).toEqual(["promoted-ok", "drained-ok"]);
 });
 test("pattern_aware preheats observation file-input coverage across multi-tool batches without heuristic suppression", () => {
 	const cwd = process.cwd();

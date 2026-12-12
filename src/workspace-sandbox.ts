@@ -105,9 +105,10 @@ import {
 } from "./filesystem-evidence.ts";
 import type { LinuxOverlayfsMount, LinuxOverlayfsOptions } from "./linux-overlayfs.ts";
 import { LinuxOverlayfsCapabilityRegistry, mountLinuxOverlayfs } from "./linux-overlayfs.ts";
-import type { Sha256Digest } from "./primitives.ts";
+import type { PromotableTask, Sha256Digest } from "./primitives.ts";
 import {
 	createEventLoopSlice,
+	createPromotableTask,
 	ignoreMissing,
 	containsFilesystemPath,
 	digestObject,
@@ -124,6 +125,8 @@ import {
 	slash,
 	speculativeTempDir,
 	waitForForegroundDrain,
+	withoutForegroundPriority,
+	withPromotablePriority,
 } from "./primitives.ts";
 import { nativeFilesystem } from "./process-startup.mjs";
 import type { DynamicDependency } from "./provenance-certificate.ts";
@@ -1659,7 +1662,7 @@ interface SourceBaselineEntry {
 	readonly captured: WorkspaceCapturedVersions;
 	readonly original: ReadonlyMap<string, BigIntStats>;
 	liveOverlayCache?: LiveOverlayBaselineCache;
-	atimeShield?: Promise<SharedLiveOverlayAtimeShield | undefined>;
+	atimeShield?: PromotableTask<SharedLiveOverlayAtimeShield | undefined>;
 	resolvedAtimeShield?: SharedLiveOverlayAtimeShield;
 	readonly baselineCursor?: ResourceVersionToken;
 	readonly pools: readonly ContentChunkPool[];
@@ -1723,7 +1726,7 @@ export class WorkspaceSandboxService {
 	private readonly contents = new Set<ContentChunkPool>();
 	private readonly watchers = new Map<string, ResourceVersionManager>();
 	private readonly sourceBaselines = new Map<string, SourceBaselineEntry>();
-	private readonly baselineWarmups = new Map<string, Promise<void>>();
+	private readonly baselineWarmups = new Map<string, PromotableTask<void>>();
 	private readonly stagedOverlays = new Map<string, StagedLiveOverlay[]>();
 	private readonly stagingInFlight = new Map<string, number>();
 	private readonly activeStaging = new Map<string, Set<Promise<void>>>();
@@ -1828,7 +1831,7 @@ export class WorkspaceSandboxService {
 			if (this.sourceBaselines.has(watchKey)) this.scheduleStageLiveOverlay(sourceRoot, watchKey);
 			else
 				this.trackBackground(
-					this.warmLiveOverlayBaseline(sourceRoot).then(() => this.scheduleStageLiveOverlay(sourceRoot, watchKey)),
+					this.warmLiveOverlayBaseline(sourceRoot).promise.then(() => this.scheduleStageLiveOverlay(sourceRoot, watchKey)),
 				);
 		}
 	}
@@ -2680,7 +2683,7 @@ export class WorkspaceSandboxService {
 		signal?: AbortSignal,
 	): Promise<SharedLiveOverlayAtimeShield | undefined> {
 		if (!baseline.atimeShield) {
-			baseline.atimeShield = (async () => {
+			baseline.atimeShield = createPromotableTask(async () => {
 				if (!LINUX_O_NOATIME) return undefined;
 				const shieldRoot = await mkdtemp(path.join(speculativeTempDir(), "pi-workspace-shield-"));
 				try {
@@ -2705,14 +2708,9 @@ export class WorkspaceSandboxService {
 					await removeOwnedTree(shieldRoot).catch(() => {});
 					return undefined;
 				}
-			})();
+			});
 		}
-		return signal
-			? waitForCompletion(baseline.atimeShield, signal).then((res) => {
-					signal.throwIfAborted();
-					return res.status === "completed" ? res.value : undefined;
-				})
-			: baseline.atimeShield;
+		return baseline.atimeShield.join(signal);
 	}
 	private async mountLiveOverlayBase(
 		sourceRoot: string,
@@ -2934,7 +2932,7 @@ export class WorkspaceSandboxService {
 			this.invalidateStagedOverlays(watchKey);
 			if (!this.baselineWarmups.has(watchKey))
 				this.trackBackground(
-					this.warmLiveOverlayBaseline(sourceRoot, undefined, true).then(() => {
+					this.warmLiveOverlayBaseline(sourceRoot, undefined, true).promise.then(() => {
 						if (this.sourceBaselines.get(watchKey) !== cachedBaseline && !this.lifetime.sealed)
 							setImmediate(() => this.scheduleStageLiveOverlay(sourceRoot, watchKey));
 					}),
@@ -3268,10 +3266,16 @@ export class WorkspaceSandboxService {
 		const stored: SourceBaselineEntry = {
 			...rest,
 			...(initialShield
-				? { atimeShield: Promise.resolve(initialShield), resolvedAtimeShield: initialShield }
+				? {
+						atimeShield: {
+							promise: Promise.resolve(initialShield),
+							join: () => Promise.resolve(initialShield),
+						},
+						resolvedAtimeShield: initialShield,
+					}
 				: {}),
 			release: async () => {
-				const shield = await stored.atimeShield?.catch(() => undefined);
+				const shield = await stored.atimeShield?.promise.catch(() => undefined);
 				await Promise.allSettled([
 					...releases.map((fn) => fn()),
 					...(entry.baselineCursor ? [Promise.resolve(entry.baselineCursor.release())] : []),
@@ -3335,7 +3339,7 @@ export class WorkspaceSandboxService {
 			? { dirtyDirs: [...dirtyDirSet], dirtyFiles: [...dirtyFileSet] }
 			: "unchanged";
 	}
-	private warmLiveOverlayBaseline(sourceRoot: string, signal?: AbortSignal, refreshStale = false): Promise<void> {
+	private warmLiveOverlayBaseline(sourceRoot: string, signal?: AbortSignal, refreshStale = false): PromotableTask<void> {
 		const watchKey = filesystemPathKey(sourceRoot);
 		const existing = this.baselineWarmups.get(watchKey);
 		if (existing) return existing;
@@ -3344,8 +3348,9 @@ export class WorkspaceSandboxService {
 		const cached = this.sourceBaselines.get(watchKey);
 		const matchesConfig =
 			cached && cached.maxTreeBytes === configured.maxTreeBytes && cached.excludesKey === excludesKey;
-		if (matchesConfig && !refreshStale) return Promise.resolve();
-		const task = (async () => {
+		if (matchesConfig && !refreshStale) return { promise: Promise.resolve(), join: () => Promise.resolve() };
+		const task = createPromotableTask(() =>
+			(async () => {
 			signal?.throwIfAborted();
 			if (
 				await this.checkOversize(
@@ -3410,7 +3415,7 @@ export class WorkspaceSandboxService {
 					liveOverlayCache = patched.cache;
 					if (cached.resolvedAtimeShield) {
 						const drained = this.invalidateStagedOverlays(watchKey);
-						if (refreshed.removed.size) await waitForCompletion(drained, signal);
+						if (refreshed.removed.size) await withoutForegroundPriority(() => waitForCompletion(drained, signal));
 						extendedShield = await extendSharedAtimeShield(
 							sourceRoot,
 							cached.resolvedAtimeShield,
@@ -3466,7 +3471,8 @@ export class WorkspaceSandboxService {
 			.catch(() => undefined)
 			.finally(() => {
 				if (this.baselineWarmups.get(watchKey) === task) this.baselineWarmups.delete(watchKey);
-			});
+			}),
+		);
 		this.baselineWarmups.set(watchKey, task);
 		return task;
 	}
@@ -3486,7 +3492,7 @@ export class WorkspaceSandboxService {
 				overlayfsBinary: options.overlayfsBinary,
 				fusermountBinary: options.fusermountBinary,
 			});
-			await this.warmLiveOverlayBaseline(sourceRoot, options.signal);
+			await this.warmLiveOverlayBaseline(sourceRoot, options.signal).join(options.signal);
 			this.scheduleStageLiveOverlay(sourceRoot, watchKey);
 		}
 		return Object.freeze(qualified);
@@ -3961,12 +3967,13 @@ export class WorkspaceSandboxService {
 			await release?.();
 		});
 	}
-	private async createPrivateSandboxWorkspace(
+	private createPrivateSandboxWorkspace(
 		cwd: string,
 		driver: QualifiedWorkspaceSandboxDriver["driver"],
 		options: WorkspaceSandboxOptions,
 		processDirectories?: WorkspaceDirectoryReads,
 	) {
+		return withPromotablePriority(async (joinPromoted) => {
 		const sourceRoot = path.resolve(cwd);
 		options.signal?.throwIfAborted();
 		const configured = speculativeConfig().filesystem;
@@ -4028,7 +4035,7 @@ export class WorkspaceSandboxService {
 				});
 				let warmup = this.baselineWarmups.get(watchKey);
 				while (warmup) {
-					await waitForCompletion(warmup, options.signal);
+					await warmup.join(options.signal);
 					options.signal?.throwIfAborted();
 					const next = this.baselineWarmups.get(watchKey);
 					warmup = next && next !== warmup ? next : undefined;
@@ -4045,13 +4052,13 @@ export class WorkspaceSandboxService {
 				}
 			}
 			let baselineRefreshResolve: (() => void) | undefined;
-			let baselineRefreshTask: Promise<void> | undefined;
+			let baselineRefreshTask: PromotableTask<void> | undefined;
 			const registerBaselineRefresh = () => {
 				if (baselineRefreshTask || nextDirectories || !reuseWatcher || !live || this.lifetime.sealed) return;
 				const { promise, resolve } = Promise.withResolvers<void>();
-				baselineRefreshTask = promise;
+				baselineRefreshTask = { promise, join: (sig) => joinPromoted(promise, sig) };
 				baselineRefreshResolve = resolve;
-				this.baselineWarmups.set(watchKey, promise);
+				this.baselineWarmups.set(watchKey, baselineRefreshTask);
 			};
 			const finishBaselineRefresh = () => {
 				if (!baselineRefreshTask) return;
@@ -4152,7 +4159,8 @@ export class WorkspaceSandboxService {
 						liveOverlayCache = patched.cache;
 						if (cachedBaseline.resolvedAtimeShield) {
 							const drained = this.invalidateStagedOverlays(watchKey);
-							if (refreshed.removed.size) await waitForCompletion(drained, options.signal);
+							if (refreshed.removed.size)
+								await withoutForegroundPriority(() => waitForCompletion(drained, options.signal));
 							extendedShield = await extendSharedAtimeShield(
 								sourceRoot,
 								cachedBaseline.resolvedAtimeShield,
@@ -4477,6 +4485,7 @@ export class WorkspaceSandboxService {
 			await dispose();
 			throw error;
 		}
+		});
 	}
 	private assertOpen(): void {
 		if (this.lifetime.sealed) throw new Error("Workspace sandbox service is disposed");

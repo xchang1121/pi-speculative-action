@@ -270,6 +270,7 @@ interface Entry<Output> extends CandidateStoreEntry {
 	authoritative?: boolean;
 	preparing?: boolean;
 	executionReadyAt?: number;
+	preparationAbort?: AbortController;
 	unadoptable?: string;
 	unadoptableAbort?: AbortController;
 	actorWaitWatch?: (signal: AbortSignal) => (() => void) | void;
@@ -830,6 +831,10 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 						onPreparationStart: () => {
 							entry.preparing = true;
 							entry.executionReadyAt = undefined;
+							if (entry.preparationAbort) {
+								entry.preparationAbort.abort();
+								return;
+							}
 							setForeground?.(true);
 						},
 						onExecutionReady: () => {
@@ -981,10 +986,21 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 				const unadoptableController = exclusiveRunning
 					? (entry.unadoptableAbort ??= new AbortController())
 					: undefined;
-				const waitSignal = unadoptableController
-					? AbortSignal.any([signal, unadoptableController.signal])
-					: signal;
+				const preparationController =
+					exclusiveRunning && entry.executionReadyAt === undefined
+						? (entry.preparationAbort ??= new AbortController())
+						: undefined;
+				const waitSignals = [
+					signal,
+					...(unadoptableController ? [unadoptableController.signal] : []),
+					...(preparationController ? [preparationController.signal] : []),
+				];
+				const waitSignal = waitSignals.length > 1 ? AbortSignal.any(waitSignals) : signal;
 				const waiting = await waitForCompletion(entry.work.completion, waitSignal);
+				if (!signal.aborted && preparationController?.signal.aborted) {
+					rejectRunning(cause("control", "preparation_incomplete"));
+					continue;
+				}
 				if (!signal.aborted && unadoptableController?.signal.aborted) {
 					rejectRunning(cause("freshness", "process_provenance_indeterminate", entry.unadoptable));
 					continue;

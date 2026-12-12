@@ -480,22 +480,66 @@ export function execHostText(
 	);
 }
 
+interface PromotedPriority {
+	count: number;
+	readonly waiters: Set<() => void>;
+}
+interface ForegroundStore {
+	active: boolean;
+	readonly setActive?: (active: boolean) => void;
+	readonly promoted?: PromotedPriority;
+}
+export interface PromotableTask<T> {
+	readonly promise: Promise<T>;
+	join(signal?: AbortSignal): Promise<T>;
+}
+
 const EVENT_LOOP_ABORT_CHECK_MASK = 63;
 const EVENT_LOOP_YIELD_CHECK_MASK = 31;
 const EVENT_LOOP_SLICE_MS = 4;
 const yieldEventLoop = () => new Promise<void>((resolve) => setImmediate(resolve));
-const foregroundContext = new AsyncLocalStorage<{ active: boolean }>();
+const foregroundContext = new AsyncLocalStorage<ForegroundStore>();
 let foregroundActive = 0;
 let foregroundDrained: PromiseWithResolvers<void> | undefined;
 
 export function isForegroundPriority(): boolean {
-	return foregroundContext.getStore()?.active === true;
+	const store = foregroundContext.getStore();
+	return store?.active === true || (store?.promoted?.count ?? 0) > 0;
+}
+
+function awaitWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+	if (!signal) return promise;
+	if (signal.aborted) return Promise.reject(signal.reason);
+	return new Promise<T>((resolve, reject) => {
+		const onAbort = () => reject(signal.reason);
+		signal.addEventListener("abort", onAbort, { once: true });
+		promise.then(
+			(value) => {
+				signal.removeEventListener("abort", onAbort);
+				resolve(value);
+			},
+			(error) => {
+				signal.removeEventListener("abort", onAbort);
+				reject(error);
+			},
+		);
+	});
+}
+
+function promotePriority<T>(promoted: PromotedPriority, run: () => Promise<T>): Promise<T> {
+	if (!isForegroundPriority()) return run();
+	if (++promoted.count === 1) {
+		for (const wake of [...promoted.waiters]) wake();
+		promoted.waiters.clear();
+	}
+	return run().finally(() => {
+		promoted.count--;
+	});
 }
 
 /** Run `fn` with a lexical foreground-priority handle so callers can bracket short prepare/commit phases without self-blocking. */
 export async function withForegroundScope<T>(fn: (setForeground: (active: boolean) => void) => Promise<T>): Promise<T> {
 	if (foregroundContext.getStore()?.active) return fn(() => {});
-	const token = { active: false };
 	const setForeground = (active: boolean) => {
 		if (token.active === active) return;
 		token.active = active;
@@ -508,6 +552,7 @@ export async function withForegroundScope<T>(fn: (setForeground: (active: boolea
 			done?.resolve();
 		}
 	};
+	const token: ForegroundStore = { active: false, setActive: setForeground };
 	try {
 		return await foregroundContext.run(token, () => fn(setForeground));
 	} finally {
@@ -523,18 +568,66 @@ export function withForegroundPriority<T>(fn: () => Promise<T>): Promise<T> {
 	});
 }
 
+/** Temporarily release foreground priority while awaiting background cleanup drain so it cannot self-deadlock. */
+export async function withoutForegroundPriority<T>(fn: () => Promise<T>): Promise<T> {
+	const store = foregroundContext.getStore();
+	if (!store?.active || !store.setActive) return fn();
+	store.setActive(false);
+	try {
+		return await fn();
+	} finally {
+		store.setActive(true);
+	}
+}
+
+/** Run a background task whose priority can be inherited when a foreground caller awaits it. */
+export function withPromotablePriority<T>(
+	fn: (join: <U>(promise: Promise<U>, signal?: AbortSignal) => Promise<U>) => Promise<T>,
+): Promise<T> {
+	const existing = foregroundContext.getStore();
+	if (existing?.active) return fn(awaitWithSignal);
+	const promoted: PromotedPriority = existing?.promoted ?? { count: 0, waiters: new Set() };
+	const join = <U>(promise: Promise<U>, signal?: AbortSignal): Promise<U> =>
+		promotePriority(promoted, () => awaitWithSignal(promise, signal));
+	return existing?.promoted === promoted
+		? fn(join)
+		: foregroundContext.run({ active: false, promoted }, () => fn(join));
+}
+
+/** Create a shared background task that inherits foreground priority whenever a foreground caller joins it. */
+export function createPromotableTask<T>(run: () => Promise<T>): PromotableTask<T> {
+	const promoted: PromotedPriority = { count: 0, waiters: new Set() };
+	const promise = foregroundContext.run({ active: false, promoted }, run);
+	return {
+		promise,
+		join: (signal?: AbortSignal) => promotePriority(promoted, () => awaitWithSignal(promise, signal)),
+	};
+}
+
 export function waitForForegroundDrain(signal?: AbortSignal): Promise<void> {
+	if (isForegroundPriority()) return Promise.resolve();
 	const drained = foregroundDrained?.promise;
 	if (!drained) return Promise.resolve();
-	if (!signal) return drained;
-	if (signal.aborted) return Promise.reject(signal.reason);
+	if (signal?.aborted) return Promise.reject(signal.reason);
+	const promoted = foregroundContext.getStore()?.promoted;
 	return new Promise<void>((resolve, reject) => {
-		const onAbort = () => reject(signal.reason);
-		signal.addEventListener("abort", onAbort, { once: true });
-		void drained.then(() => {
-			signal.removeEventListener("abort", onAbort);
+		let settled = false;
+		const done = () => {
+			if (settled) return;
+			settled = true;
+			signal?.removeEventListener("abort", onAbort);
+			promoted?.waiters.delete(done);
 			resolve();
-		});
+		};
+		const onAbort = () => {
+			if (settled) return;
+			settled = true;
+			promoted?.waiters.delete(done);
+			reject(signal!.reason);
+		};
+		signal?.addEventListener("abort", onAbort, { once: true });
+		promoted?.waiters.add(done);
+		void drained.then(done);
 	});
 }
 

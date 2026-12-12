@@ -438,6 +438,29 @@ test("models default fallocate(mode=0) on newly created or ephemeral files while
 	expect(existingObs.unsupportedSyscalls).toEqual(["fallocate"]);
 });
 
+test("findEphemeralSubtreeWrites accepts intra-subtree regular-file renames and rejects escaping renames", async () => {
+	const intra = executionTrace();
+	intra.image("/tools/go");
+	intra.finish(intra.begin(258, 0x1021, [-100, 0, 0o755], ["/tmp/go-build-2"]), 0);
+	intra.finish(intra.begin(257, 0x1021, [-100, 0, 0o102 | 0o1000], ["/tmp/go-build-2/pkg.tmp"]), 3, 101, 81, 0x8000);
+	intra.finish(intra.begin(82, 0x211, [], ["/tmp/go-build-2/pkg.tmp", "/tmp/go-build-2/pkg.a"]), 0);
+	intra.finish(intra.begin(263, 0x1021, [-100, 0, 0], ["/tmp/go-build-2/pkg.a"]), 0);
+	intra.finish(intra.begin(263, 0x1021, [-100, 0, 0x200], ["/tmp/go-build-2"]), 0);
+	intra.exit();
+	const intraPaths = await observer.findEphemeralSubtreeWrites(await intra.tail.read(), []);
+	expect(intraPaths).toEqual(new Set(["/tmp/go-build-2", "/tmp/go-build-2/pkg.tmp", "/tmp/go-build-2/pkg.a"]));
+
+	const escape = executionTrace();
+	escape.image("/tools/go");
+	escape.finish(escape.begin(258, 0x1021, [-100, 0, 0o755], ["/tmp/go-build-3"]), 0);
+	escape.finish(escape.begin(257, 0x1021, [-100, 0, 0o102 | 0o1000], ["/tmp/go-build-3/pkg.tmp"]), 3, 101, 82, 0x8000);
+	escape.finish(escape.begin(82, 0x211, [], ["/tmp/go-build-3/pkg.tmp", "/tmp/escaped.a"]), 0);
+	escape.finish(escape.begin(263, 0x1021, [-100, 0, 0], ["/tmp/escaped.a"]), 0);
+	escape.finish(escape.begin(263, 0x1021, [-100, 0, 0x200], ["/tmp/go-build-3"]), 0);
+	escape.exit();
+	expect(await observer.findEphemeralSubtreeWrites(await escape.tail.read(), [])).toBeUndefined();
+});
+
 test("uses the kernel order and returned length for writes through output aliases", async () => {
 	const { frame, tail, begin, finish, image, exit } = executionTrace();
 	image("/tools/emit");

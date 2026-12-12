@@ -1164,8 +1164,9 @@ const LINUX_AT_REMOVEDIR = 0x200;
 const LINUX_F_GETPIPE_SZ = 1032;
 const LINUX_P_PID = 1n;
 const EPHEMERAL_ESCAPE_CALLS = new Set([
-	"rename", "renameat", "renameat2", "link", "linkat", "symlink", "symlinkat", "mknod", "mknodat", "mount", "umount2", "move_mount",
+	"link", "linkat", "symlink", "symlinkat", "mknod", "mknodat", "mount", "umount2", "move_mount",
 ]);
+const EPHEMERAL_RENAME_CALLS = new Set(["rename", "renameat", "renameat2"]);
 function isIgnoredDeviceTarget(target: string, stableDevices: readonly string[]): boolean {
 	return stableDevices.includes(target) || /^\/(?:dev\/fd|proc\/(?:self|thread-self|\d+)\/fd)\/\d+$/.test(target);
 }
@@ -1250,6 +1251,25 @@ export async function findEphemeralSubtreeWrites(
 		if (!record.paths?.length) continue;
 		const ok = record.result !== undefined && record.result >= 0;
 		const { name, args } = record;
+		if (EPHEMERAL_RENAME_CALLS.has(name)) {
+			if (!record.paths.some((p) => writtenPaths.has(p))) continue;
+			if (!ok || (name === "renameat2" && (args[4] ?? 0n) !== 0n) || record.paths.length !== 2) return undefined;
+			const [src, dst] = record.paths as [string, string];
+			if (
+				!writtenPaths.has(src) ||
+				!writtenPaths.has(dst) ||
+				states.get(src) !== "file" ||
+				states.get(path.posix.dirname(dst)) !== "dir" ||
+				states.get(dst) === "dir"
+			)
+				return undefined;
+			if (src !== dst) {
+				states.set(src, "absent");
+				completed.add(src);
+			}
+			states.set(dst, "file");
+			continue;
+		}
 		for (const target of record.paths) {
 			if (!writtenPaths.has(target)) continue;
 			if (EPHEMERAL_ESCAPE_CALLS.has(name)) return undefined;
