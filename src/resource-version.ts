@@ -2287,7 +2287,8 @@ async function watchReadonlyFilesystem(
 		if (stopped) return stopped === "closed" ? Promise.resolve() : Promise.reject(stopped);
 		return (pending ??= (async () => {
 			while (dirty.size && !stopped) {
-				const { maxHistoryEntries: maxWatches, maxTreeEntries: maxEntries } = speculativeConfig().filesystem;
+				const { maxTreeEntries: maxEntries } = speculativeConfig().filesystem;
+				const maxWatches = maxEntries;
 				const roots = [...dirty]
 					.sort((a, b) => a.length - b.length)
 					.reduce<string[]>((acc, dir) => {

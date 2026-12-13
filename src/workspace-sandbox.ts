@@ -1921,7 +1921,10 @@ const POSIX_FILE_TYPE_MASK = 0o170000n;
 const POSIX_MODE_MASK = 0o7777n;
 const POSIX_PERMISSION_MASK = 0o777n;
 const NS_PER_SECOND = 1e9;
-type InMemoryFileOverlay = ReadonlyMap<string, { readonly content: ContentVersion; readonly mode: number }>;
+type InMemoryFileOverlay = ReadonlyMap<
+	string,
+	{ readonly content: ContentVersion; readonly mode: number; readonly created?: true; readonly target?: string }
+>;
 export interface WorkspaceCheckpoint {
 	readonly token: WorldCheckpoint;
 	readonly sourceRoot: string;
@@ -3021,7 +3024,15 @@ export class WorkspaceSandboxService {
 			return handle.stat;
 		};
 		const overlayRootStat = await lstat(overlay.root, { bigint: true });
-		if (!(await canSynthesizeLiveOverlay(overlay.root, input.original, overlayRootStat, atimeShield?.paths)))
+		if (
+			!(await canSynthesizeLiveOverlay(
+				overlay.root,
+				input.original,
+				overlayRootStat,
+				atimeShield?.paths,
+				input.liveOverlayCache?.sameDevice,
+			))
+		)
 			return undefined;
 		return { root, processRoot, overlay, overlayRootStat, atimeShield, pinObject, pinObjectSync, primedDirs: new Set<string>() };
 	}
@@ -3877,7 +3888,10 @@ export class WorkspaceSandboxService {
 		return Object.freeze(qualified);
 	}
 	private inMemoryAncestorOverlay(parent: WorkspaceCheckpoint): {
-		readonly overlay: Map<string, { readonly content: ContentVersion; readonly mode: number }>;
+		readonly overlay: Map<
+			string,
+			{ readonly content: ContentVersion; readonly mode: number; readonly created?: true; readonly target?: string }
+		>;
 		readonly ancestors: readonly SandboxWorkspaceChange[];
 	} | undefined {
 		const lineage: WorkspaceCheckpoint[] = [];
@@ -3885,18 +3899,21 @@ export class WorkspaceSandboxService {
 			if (current.committed) break;
 			lineage.push(current);
 		}
-		const overlay = new Map<string, { readonly content: ContentVersion; readonly mode: number }>();
+		const overlay = new Map<
+			string,
+			{ readonly content: ContentVersion; readonly mode: number; readonly created?: true; readonly target?: string }
+		>();
 		const ancestors: SandboxWorkspaceChange[] = [];
 		for (const ancestor of lineage.reverse()) {
 			for (const change of ancestor.changes) {
 				if (change.validationOnly) continue;
-				// Only pure in-place regular-file content updates keep directory listings, symlinks, modes, and existence intact.
+				const createdFile = change.before === undefined;
+				// Pure in-place updates and new-file creations in existing directories keep symlinks, modes, and hardlinks intact.
 				if (
 					!isSandboxFileChange(change) ||
 					change.operation !== "write_contents" ||
-					change.before === undefined ||
 					change.after === undefined ||
-					change.beforeMode === undefined ||
+					(!createdFile && change.beforeMode === undefined) ||
 					change.object !== undefined ||
 					change.aliases !== undefined ||
 					change.afterMode !== undefined ||
@@ -3904,7 +3921,14 @@ export class WorkspaceSandboxService {
 				)
 					return undefined;
 				ancestors.push(change);
-				overlay.set(filesystemPathKey(change.target), { content: change.after, mode: change.beforeMode });
+				const key = filesystemPathKey(change.target);
+				const prior = overlay.get(key);
+				const isCreated = createdFile || prior?.created === true;
+				overlay.set(key, {
+					content: change.after,
+					mode: isCreated ? (prior?.mode ?? 0o666) : change.beforeMode!,
+					...(isCreated ? { created: true as const, target: change.target } : {}),
+				});
 			}
 		}
 		return { overlay, ancestors };
@@ -4023,6 +4047,7 @@ export class WorkspaceSandboxService {
 				// Reuse the preimage until a private write requires reading the new physical state.
 				const inherited = !previous && !workspace ? overlay?.get(key) : undefined;
 				if (inherited) {
+					if (inherited.created) throw LINKED_INPUT;
 					const disk = await view.stat(file).catch(ignoreMissing);
 					if (!disk?.isFile() || disk.nlink > 1n) throw LINKED_INPUT;
 				}
@@ -4110,6 +4135,7 @@ export class WorkspaceSandboxService {
 			};
 			const input = async (logical: string) => {
 				const { file, key } = await located(logical);
+				if (!workspace && overlay?.get(key)?.created) throw LINKED_INPUT;
 				const known = changes.get(key);
 				const directory =
 					!workspace && known
@@ -4198,10 +4224,16 @@ export class WorkspaceSandboxService {
 									throw error;
 								}),
 						);
-						if (!workspace)
+						if (!workspace) {
+							const dirPath = path.resolve(logical);
+							if (overlay)
+								for (const entry of overlay.values())
+									if (entry.created && entry.target && path.dirname(entry.target) === dirPath)
+										names.add(path.basename(entry.target));
 							for (const change of changes.values())
-								if (!change.validationOnly && path.dirname(change.target) === path.resolve(logical))
+								if (!change.validationOnly && path.dirname(change.target) === dirPath)
 									names.add(path.basename(change.target));
+						}
 						return [...names].sort();
 					}),
 				prepare: async (binding, key, build, consume, hint, signal = context.signal) => {
@@ -5583,14 +5615,17 @@ async function canSynthesizeLiveOverlay(
 	original: ReadonlyMap<string, BigIntStats>,
 	overlayRootStat: BigIntStats,
 	shieldedPaths?: ReadonlySet<string>,
+	sameDevice?: boolean,
 ): Promise<boolean> {
 	const rootStat = original.get("");
-	if (!rootStat) return false;
+	if (!rootStat || sameDevice === false) return false;
 	let sample: [string, BigIntStats] | undefined;
 	for (const [resource, stat] of original) {
-		if (stat.dev !== rootStat.dev) return false;
-		if (!sample && resource && !shieldedPaths?.has(resource) && (stat.isFile() || stat.isDirectory()))
+		if (sameDevice !== true && stat.dev !== rootStat.dev) return false;
+		if (!sample && resource && !shieldedPaths?.has(resource) && (stat.isFile() || stat.isDirectory())) {
 			sample = [resource, stat];
+			if (sameDevice === true) break;
+		}
 	}
 	if (!sample) return true;
 	const probed = await lstat(path.join(sandboxRoot, sample[0]), { bigint: true }).catch(() => undefined);
@@ -5673,6 +5708,7 @@ interface LiveOverlayBaselineCache {
 	readonly modes: ReadonlyMap<string, number>;
 	readonly rowsByIno: ReadonlyMap<bigint, LiveOverlayMetaTemplate>;
 	readonly digestTemplates: ReadonlyMap<string, LiveOverlayDigestTemplate>;
+	readonly sameDevice: boolean;
 	metaBody?: LiveOverlayMetaBodyCache;
 }
 function refreshLiveOverlayAtime(
@@ -5726,7 +5762,10 @@ function buildLiveOverlayCache(
 ): LiveOverlayBaselineCache {
 	const modes = new Map<string, number>();
 	const rowsByIno = new Map<bigint, LiveOverlayMetaTemplate>();
+	const rootDev = original.get("")?.dev;
+	let sameDevice = rootDev !== undefined;
 	for (const [resource, source] of original) {
+		if (sameDevice && source.dev !== rootDev) sameDevice = false;
 		modes.set(slash(resource), process.platform === "win32" ? 0 : Number(source.mode & POSIX_PERMISSION_MASK));
 		if (resource === "" || rowsByIno.has(source.ino)) continue;
 		// Live overlays omit fuse-overlayfs preserve_hardlinks, so lower regular files report nlink = 1.
@@ -5738,7 +5777,7 @@ function buildLiveOverlayCache(
 		const source = original.get(relative);
 		if (source) digestTemplates.set(relative, liveOverlayDigestTemplate(source));
 	}
-	return { modes, rowsByIno, digestTemplates };
+	return { modes, rowsByIno, digestTemplates, sameDevice };
 }
 function patchLiveOverlayCache(
 	priorOriginal: ReadonlyMap<string, BigIntStats>,
@@ -5780,6 +5819,8 @@ function patchLiveOverlayCache(
 		const next = captured.entries.get(rel)?.captured.info;
 		if (prev && (!next || prev.ino !== next.ino)) rowsByIno.delete(prev.ino);
 	}
+	const rootDev = original.get("")?.dev;
+	let sameDevice = priorCache.sameDevice && rootDev !== undefined && original.get("")?.dev === priorOriginal.get("")?.dev;
 	for (const rel of changed) {
 		const source = captured.entries.get(rel)?.captured.info;
 		if (!source) {
@@ -5787,13 +5828,14 @@ function patchLiveOverlayCache(
 			digestTemplates.delete(rel);
 			continue;
 		}
+		if (sameDevice && source.dev !== rootDev) sameDevice = false;
 		modes.set(slash(rel), process.platform === "win32" ? 0 : Number(source.mode & POSIX_PERMISSION_MASK));
 		if (rel !== "") {
 			rowsByIno.set(source.ino, liveOverlayMetaTemplate(source, source.isFile() ? 1n : source.nlink));
 			digestTemplates.set(rel, liveOverlayDigestTemplate(source));
 		}
 	}
-	return { original, cache: { modes, rowsByIno, digestTemplates } };
+	return { original, cache: { modes, rowsByIno, digestTemplates, sameDevice } };
 }
 async function canSynthesizeShieldOverlay(
 	sourceRoot: string,
