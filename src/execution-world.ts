@@ -630,6 +630,8 @@ export interface SpeculativeExecutionRoute {
 	readonly adoptable?: () => boolean;
 	/** Whether the backend continues producing independently proven sub-results even if the whole branch cannot be adopted. */
 	readonly partialOutputs?: boolean;
+	/** Whether speculative capture uses a heavier proof path distinct from the native authoritative path. */
+	readonly separateAuthoritative?: boolean;
 }
 const WORLD_REUSE_COUNTERS = [
 	"requests",
@@ -921,6 +923,8 @@ export interface ExecutionWorldSpeculation<Context, Output> extends ExecutionWor
 	readonly adoptable?: (request: ExecutionWorldRequest) => boolean;
 	/** Whether isolated execution can still publish independently verified subcomputations when the enclosing action is unadoptable or stale. */
 	readonly partialOutputs?: boolean;
+	/** Whether speculative capture uses a heavier proof path distinct from the native authoritative path. */
+	readonly separateAuthoritative?: (request: ExecutionWorldRequest) => boolean;
 	readonly execute: (context: Context) => Promise<WorldBranch<Output>>;
 }
 export interface ExecutionWorldObservation<Context, Output> extends ExecutionWorldOperation {
@@ -1374,6 +1378,9 @@ export class ExecutionWorldRouter<Context, Output, ObservationContext = Context>
 					}
 					if (kind === "speculation" && world.speculation?.partialOutputs) {
 						Object.defineProperty(route, "partialOutputs", { value: true });
+					}
+					if (kind === "speculation" && world.speculation?.separateAuthoritative?.(request)) {
+						Object.defineProperty(route, "separateAuthoritative", { value: true });
 					}
 					Object.freeze(route);
 					if (qualified !== undefined)

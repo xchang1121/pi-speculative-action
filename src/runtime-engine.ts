@@ -1020,9 +1020,9 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 						continue;
 					}
 					if (
-						entry.route.reuse === "exclusive_branch" &&
 						entry.work.execution.status === "running" &&
-						effect !== "workspace_mutation"
+						((entry.route.reuse === "exclusive_branch" && effect !== "workspace_mutation") ||
+							(actor && entry.route.separateAuthoritative === true))
 					) {
 						if (
 							!this.hasPartialOutputs(entry) &&
