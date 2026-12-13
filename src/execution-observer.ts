@@ -868,14 +868,18 @@ const streamMetaCalls = new Set(["ioctl", "fcntl", "lseek", "setsockopt", "fadvi
 const privateChannelBlockedCalls = new Set(["connect", "bind", "listen", "accept", "accept4", "sendmmsg"]);
 const signalPidCalls = new Set(["kill", "tkill", "tgkill", "pidfd_send_signal"]);
 const pidQueryCalls = new Set(["getpid", "getppid", "gettid", "getpgrp", "getsid", "getpgid", "pidfd_open", "pidfd_getfd"]);
+const LINUX_FIONREAD = 0x541bn;
+const LINUX_FIONCLEX = 0x5450n;
+const LINUX_FIOCLEX = 0x5451n;
 function fileIoctl(record: BinaryRecord) {
 	const command = record.args[1];
 	return (
 		record.name === "ioctl" &&
 		(record.result ?? -1) >= 0 &&
 		(record.anchors[0]?.mode ?? 0) >> 12 === 8 &&
-		command !== 0x5450n &&
-		command !== 0x5451n
+		command !== LINUX_FIONREAD &&
+		command !== LINUX_FIONCLEX &&
+		command !== LINUX_FIOCLEX
 	);
 }
 function filePath(name?: string) {
@@ -1736,7 +1740,10 @@ export async function observeExecution(
 				unsupported(name);
 		}
 		if (
-			(name === "fadvise64" || name === "fsync" || name === "fdatasync") &&
+			(name === "fadvise64" ||
+				name === "fsync" ||
+				name === "fdatasync" ||
+				(name === "ioctl" && args[1] === LINUX_FIONREAD && (file?.mode ?? 0) >> 12 === 8)) &&
 			!opened.has(objectKey(file) ?? "") &&
 			!(channel && (fd <= 2 || privateChannels.has(channel)))
 		)
