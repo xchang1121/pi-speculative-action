@@ -23,7 +23,6 @@ import { getSystemErrorName } from "node:util";
 import { speculativeConfig } from "./config-schema.ts";
 import {
 	containsFilesystemPath,
-	digestObject,
 	isNormalizedAbsolutePosix,
 	sha256Digest,
 	slash,
@@ -71,6 +70,11 @@ export const FILESYSTEM_METADATA_FIELDS = [
 export const FILESYSTEM_OBSERVATION_FIELDS = Object.freeze(
 	FILESYSTEM_METADATA_FIELDS.filter((field) => field !== "birthtimeNs"),
 );
+/** All stat observation fields except access time, used for relatime-tolerant comparisons. */
+export const FILESYSTEM_NON_ATIME_OBSERVATION_FIELDS = Object.freeze(
+	FILESYSTEM_OBSERVATION_FIELDS.filter((field) => field !== "atimeNs"),
+);
+const SORTED_FILESYSTEM_OBSERVATION_FIELDS = Object.freeze([...FILESYSTEM_OBSERVATION_FIELDS].sort());
 export type FilesystemObservationField = (typeof FILESYSTEM_OBSERVATION_FIELDS)[number];
 export type FilesystemObservationEvidence = {
 	readonly [Field in FilesystemObservationField]: bigint;
@@ -247,7 +251,21 @@ export function filesystemObservationDigest(
 			`{"atimeNs":"${String(stat.atimeNs)}","blksize":"${String(stat.blksize)}","blocks":"${String(stat.blocks)}","ctimeNs":"${String(stat.ctimeNs)}","dev":"${String(stat.dev)}","gid":"${String(stat.gid)}","ino":"${String(stat.ino)}","mode":"${String(stat.mode)}","mtimeNs":"${String(stat.mtimeNs)}","nlink":"${String(stat.nlink)}","rdev":"${String(stat.rdev)}","size":"${String(stat.size)}","uid":"${String(stat.uid)}"}`,
 		);
 	}
-	return digestObject(Object.fromEntries(fields.map((field) => [field, String(stat[field])])));
+	if (fields === FILESYSTEM_NON_ATIME_OBSERVATION_FIELDS) {
+		return sha256Digest(
+			`{"blksize":"${String(stat.blksize)}","blocks":"${String(stat.blocks)}","ctimeNs":"${String(stat.ctimeNs)}","dev":"${String(stat.dev)}","gid":"${String(stat.gid)}","ino":"${String(stat.ino)}","mode":"${String(stat.mode)}","mtimeNs":"${String(stat.mtimeNs)}","nlink":"${String(stat.nlink)}","rdev":"${String(stat.rdev)}","size":"${String(stat.size)}","uid":"${String(stat.uid)}"}`,
+		);
+	}
+	let body = "{";
+	let sep = "";
+	for (let index = 0; index < SORTED_FILESYSTEM_OBSERVATION_FIELDS.length; index++) {
+		const field = SORTED_FILESYSTEM_OBSERVATION_FIELDS[index]!;
+		if (fields.includes(field)) {
+			body += `${sep}"${field}":"${String(stat[field])}"`;
+			sep = ",";
+		}
+	}
+	return sha256Digest(`${body}}`);
 }
 const IDENTITY_FIELDS = [
 	"dev",

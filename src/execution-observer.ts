@@ -4,6 +4,7 @@ import path from "node:path";
 import { DEFAULT_SPECULATIVE_CONFIG, speculativeConfig } from "./config-schema.ts";
 import {
 	composeUnixTimestampNs,
+	FILESYSTEM_NON_ATIME_OBSERVATION_FIELDS,
 	FILESYSTEM_OBSERVATION_FIELDS,
 	type FilesystemObservationField,
 	filesystemObservationDigest,
@@ -707,68 +708,84 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 	return api;
 }
 
+const STATX_BASIC_STATS_MASK = 0x7ff;
+const STATX_KNOWN_STATS_MASK = 0x3ffff;
+const STATX_FIELD_MASKS: Partial<Record<FilesystemObservationField, number>> = {
+	mode: 3,
+	nlink: 4,
+	uid: 8,
+	gid: 16,
+	atimeNs: 32,
+	mtimeNs: 64,
+	ctimeNs: 128,
+	ino: 256,
+	size: 512,
+	blocks: 1024,
+};
+interface StatxFieldSelection {
+	readonly fields: readonly FilesystemObservationField[];
+	readonly nonAtimeFields?: readonly FilesystemObservationField[];
+}
+const FULL_STAT_SELECTION: StatxFieldSelection = {
+	fields: FILESYSTEM_OBSERVATION_FIELDS,
+	nonAtimeFields: FILESYSTEM_NON_ATIME_OBSERVATION_FIELDS,
+};
+const statxFieldSelectionCache = new Map<number, StatxFieldSelection>();
+function statxFieldSelection(mask: number): StatxFieldSelection {
+	if (mask & ~STATX_KNOWN_STATS_MASK || (mask & STATX_BASIC_STATS_MASK) === STATX_BASIC_STATS_MASK) {
+		return FULL_STAT_SELECTION;
+	}
+	const basic = mask & STATX_BASIC_STATS_MASK;
+	let selection = statxFieldSelectionCache.get(basic);
+	if (!selection) {
+		const fields = Object.freeze(FILESYSTEM_OBSERVATION_FIELDS.filter((name) => basic & (STATX_FIELD_MASKS[name] ?? 0)));
+		const nonAtime = fields.includes("atimeNs") ? fields.filter((name) => name !== "atimeNs") : undefined;
+		selection = {
+			fields,
+			nonAtimeFields: nonAtime?.length ? Object.freeze(nonAtime) : undefined,
+		};
+		statxFieldSelectionCache.set(basic, selection);
+	}
+	return selection;
+}
+
 function nativeStatObservation(bytes: Buffer, extended: boolean): StatObservation {
-	const integer = (offset: number, size = 8, signed = false) => {
-		if (size === 2) return BigInt(bytes.readUInt16LE(offset));
-		if (size === 4) return BigInt(bytes.readUInt32LE(offset));
-		return signed ? bytes.readBigInt64LE(offset) : bytes.readBigUInt64LE(offset);
-	};
-	const time = (offset: number) =>
-		composeUnixTimestampNs(integer(offset, 8, true), integer(offset + 8, extended ? 4 : 8));
-	const device = (offset: number) => linuxDevice(integer(offset, 4), integer(offset + 4, 4));
 	const values = extended
 		? {
-				dev: device(136),
-				ino: integer(32),
-				mode: integer(28, 2),
-				nlink: integer(16, 4),
-				uid: integer(20, 4),
-				gid: integer(24, 4),
-				rdev: device(128),
-				size: integer(40),
-				blksize: integer(4, 4),
-				blocks: integer(48),
-				atimeNs: time(64),
-				mtimeNs: time(112),
-				ctimeNs: time(96),
+				dev: linuxDevice(BigInt(bytes.readUInt32LE(136)), BigInt(bytes.readUInt32LE(140))),
+				ino: bytes.readBigUInt64LE(32),
+				mode: BigInt(bytes.readUInt16LE(28)),
+				nlink: BigInt(bytes.readUInt32LE(16)),
+				uid: BigInt(bytes.readUInt32LE(20)),
+				gid: BigInt(bytes.readUInt32LE(24)),
+				rdev: linuxDevice(BigInt(bytes.readUInt32LE(128)), BigInt(bytes.readUInt32LE(132))),
+				size: bytes.readBigUInt64LE(40),
+				blksize: BigInt(bytes.readUInt32LE(4)),
+				blocks: bytes.readBigUInt64LE(48),
+				atimeNs: composeUnixTimestampNs(bytes.readBigInt64LE(64), bytes.readUInt32LE(72)),
+				mtimeNs: composeUnixTimestampNs(bytes.readBigInt64LE(112), bytes.readUInt32LE(120)),
+				ctimeNs: composeUnixTimestampNs(bytes.readBigInt64LE(96), bytes.readUInt32LE(104)),
 			}
 		: {
-				dev: integer(0),
-				ino: integer(8),
-				nlink: integer(16),
-				mode: integer(24, 4),
-				uid: integer(28, 4),
-				gid: integer(32, 4),
-				rdev: integer(40),
-				size: integer(48, 8, true),
-				blksize: integer(56, 8, true),
-				blocks: integer(64, 8, true),
-				atimeNs: time(72),
-				mtimeNs: time(88),
-				ctimeNs: time(104),
+				dev: bytes.readBigUInt64LE(0),
+				ino: bytes.readBigUInt64LE(8),
+				nlink: bytes.readBigUInt64LE(16),
+				mode: BigInt(bytes.readUInt32LE(24)),
+				uid: BigInt(bytes.readUInt32LE(28)),
+				gid: BigInt(bytes.readUInt32LE(32)),
+				rdev: bytes.readBigUInt64LE(40),
+				size: bytes.readBigInt64LE(48),
+				blksize: bytes.readBigInt64LE(56),
+				blocks: bytes.readBigInt64LE(64),
+				atimeNs: composeUnixTimestampNs(bytes.readBigInt64LE(72), bytes.readBigUInt64LE(80)),
+				mtimeNs: composeUnixTimestampNs(bytes.readBigInt64LE(88), bytes.readBigUInt64LE(96)),
+				ctimeNs: composeUnixTimestampNs(bytes.readBigInt64LE(104), bytes.readBigUInt64LE(112)),
 			};
-	const mask = extended ? bytes.readUInt32LE(0) : 0x7ff;
-	const masks: Partial<Record<FilesystemObservationField, number>> = {
-		mode: 3,
-		nlink: 4,
-		uid: 8,
-		gid: 16,
-		atimeNs: 32,
-		mtimeNs: 64,
-		ctimeNs: 128,
-		ino: 256,
-		size: 512,
-		blocks: 1024,
-	};
-	const fields =
-		mask & ~0x3ffff || (mask & 0x7ff) === 0x7ff
-			? FILESYSTEM_OBSERVATION_FIELDS
-			: FILESYSTEM_OBSERVATION_FIELDS.filter((name) => mask & (masks[name] ?? 0));
-	const nonAtimeFields = fields.includes("atimeNs") ? fields.filter((name) => name !== "atimeNs") : undefined;
+	const { fields, nonAtimeFields } = extended ? statxFieldSelection(bytes.readUInt32LE(0)) : FULL_STAT_SELECTION;
 	return {
 		digest: filesystemObservationDigest(values, fields),
 		...(fields.length < FILESYSTEM_OBSERVATION_FIELDS.length ? { fields } : {}),
-		...(nonAtimeFields?.length
+		...(nonAtimeFields
 			? {
 					atimeNs: values.atimeNs,
 					nonAtimeDigest: filesystemObservationDigest(values, nonAtimeFields),
