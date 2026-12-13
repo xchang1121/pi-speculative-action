@@ -2277,6 +2277,7 @@ export class LinuxProcessReuseBackend {
 					session.lifecycle.close(async () => {
 						const aborted = Boolean(input.signal?.aborted || controller.signal.aborted);
 						controller.abort(new Error("Linux process session closed"));
+						if (aborted) session.domain.kill();
 						try {
 							const activeDispatch = phase.kind === "idle" ? undefined : phase.dispatch;
 							await activeDispatch?.catch(() => undefined);
@@ -3405,6 +3406,7 @@ export class LinuxProcessReuseBackend {
 												work.signal,
 												...(outlet?.signal ? [outlet.signal] : []),
 											]),
+											onAbort: () => session.domain.kill(),
 											onData: outlet?.onData,
 											timeout: outlet?.timeout,
 											...(outlet && session.invocation?.commandTransport === "stdin"
@@ -6192,6 +6194,7 @@ async function runSpawn(
 		readonly held?: boolean;
 		readonly onData?: (data: Buffer) => void;
 		readonly onSpawn?: (child: ChildProcess) => void;
+		readonly onAbort?: () => void;
 		readonly onOutputEndpoints?: (endpoints: readonly [string, string]) => void;
 		readonly onControl?: (
 			channel: import("node:stream").Duplex,
@@ -6281,6 +6284,7 @@ async function runSpawn(
 	const terminate = () => {
 		if (terminated) return;
 		terminated = true;
+		options.onAbort?.();
 		const pid = child.pid;
 		if (!pid) return;
 		killProcessTree(pid);

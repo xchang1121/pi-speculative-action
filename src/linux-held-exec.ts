@@ -258,6 +258,14 @@ export async function executionDomainCollector(binary: string) {
 						return;
 					}
 				},
+				kill: () => {
+					if (phase === "closed") return;
+					try {
+						request(14, id);
+					} catch {
+						/* Domain may already be closed or empty. */
+					}
+				},
 				close: () => {
 					if (phase === "closed") return;
 					phase = "closed";

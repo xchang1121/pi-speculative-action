@@ -2553,6 +2553,15 @@ static int respond(struct pi_domain_packet *message, const struct ucred *peer, p
   }
   if (message->operation == PI_DOMAIN_CLOSE)
     return message->count ? EINVAL : retire(group);
+  if (message->operation == PI_DOMAIN_KILL) {
+    if (message->count)
+      return EINVAL;
+    message->count = 0;
+    if (group->observing)
+      return 0;
+    int error = write_value(group->path, "cgroup.kill", "1");
+    return error == ENOENT ? 0 : error;
+  }
   struct pi_domain_state state;
   if (bpf_map_lookup_elem(domain_map, &group->id, &state))
     return errno;
