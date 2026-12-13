@@ -177,6 +177,66 @@ export function relativeFilesystemPath(root: string, target: string): string | u
 }
 export const containsFilesystemPath = (root: string, target: string): boolean =>
 	relativeFilesystemPath(root, target) !== undefined;
+export interface FilesystemPathIndex {
+	readonly hasExact: (target: string) => boolean;
+	readonly hasChildOrSelf: (target: string) => boolean;
+	readonly hasDirectChildOrSelf: (target: string) => boolean;
+	readonly hasAncestorOrSelf: (target: string) => boolean;
+	readonly overlaps: (target: string) => boolean;
+}
+const normalizeIndexKey = (value: string): string => {
+	const key = filesystemPathKey(value);
+	return process.platform === "win32" ? key.replace(/^[a-z](?=:)/u, (letter) => letter.toUpperCase()) : key;
+};
+const parentIndexKey = (key: string): string | undefined => {
+	if (path.sep === "/") {
+		if (key === "/") return undefined;
+		const sep = key.lastIndexOf("/");
+		return sep <= 0 ? "/" : key.slice(0, sep);
+	}
+	const parent = normalizeIndexKey(path.dirname(key));
+	return parent === key ? undefined : parent;
+};
+const filesystemPathIndices = new WeakMap<readonly string[], FilesystemPathIndex>();
+/** Precomputed O(depth) exact/ancestor/descendant index cached per changed-path array. */
+export function filesystemPathIndex(paths: readonly string[]): FilesystemPathIndex {
+	const cached = filesystemPathIndices.get(paths);
+	if (cached) return cached;
+	const exact = new Set<string>();
+	const ancestors = new Set<string>();
+	const parents = new Set<string>();
+	for (const raw of paths) {
+		const key = normalizeIndexKey(raw);
+		exact.add(key);
+		const parent = parentIndexKey(key);
+		if (parent !== undefined) parents.add(parent);
+		for (let cur: string | undefined = key; cur !== undefined; cur = parentIndexKey(cur)) {
+			if (ancestors.has(cur)) break;
+			ancestors.add(cur);
+		}
+	}
+	const hasAncestorOrSelfKey = (key: string): boolean => {
+		for (let cur: string | undefined = key; cur !== undefined; cur = parentIndexKey(cur)) {
+			if (exact.has(cur)) return true;
+		}
+		return false;
+	};
+	const index: FilesystemPathIndex = {
+		hasExact: (target) => exact.has(normalizeIndexKey(target)),
+		hasChildOrSelf: (target) => ancestors.has(normalizeIndexKey(target)),
+		hasDirectChildOrSelf: (target) => {
+			const key = normalizeIndexKey(target);
+			return exact.has(key) || parents.has(key);
+		},
+		hasAncestorOrSelf: (target) => hasAncestorOrSelfKey(normalizeIndexKey(target)),
+		overlaps: (target) => {
+			const key = normalizeIndexKey(target);
+			return ancestors.has(key) || hasAncestorOrSelfKey(key);
+		},
+	};
+	filesystemPathIndices.set(paths, index);
+	return index;
+}
 const posixPrefixMatchers = new WeakMap<readonly string[], (target: string) => boolean>();
 /** Fast membership check for whether `target` is inside any root in `roots` (cached per array instance on POSIX). */
 export function containsAnyFilesystemPath(roots: readonly string[], target: string): boolean {
@@ -500,7 +560,6 @@ const EVENT_LOOP_SLICE_MS = 4;
 const yieldEventLoop = () => new Promise<void>((resolve) => setImmediate(resolve));
 const foregroundContext = new AsyncLocalStorage<ForegroundStore>();
 let foregroundActive = 0;
-let foregroundDrained: PromiseWithResolvers<void> | undefined;
 
 export function isForegroundPriority(): boolean {
 	const store = foregroundContext.getStore();
@@ -547,14 +606,8 @@ export async function withForegroundScope<T>(fn: (setForeground: (active: boolea
 	const setForeground = (active: boolean) => {
 		if (token.active === active) return;
 		token.active = active;
-		if (active) {
-			foregroundActive++;
-			foregroundDrained ??= Promise.withResolvers<void>();
-		} else if (--foregroundActive === 0) {
-			const done = foregroundDrained;
-			foregroundDrained = undefined;
-			done?.resolve();
-		}
+		if (active) foregroundActive++;
+		else foregroundActive--;
 	};
 	const token: ForegroundStore = { active: false, setActive: setForeground };
 	try {
@@ -608,30 +661,12 @@ export function createPromotableTask<T>(run: () => Promise<T>): PromotableTask<T
 	};
 }
 
+/** Cooperatively yield one event-loop turn when unpromoted background work overlaps foreground activity; never hard-blocks. */
 export function waitForForegroundDrain(signal?: AbortSignal): Promise<void> {
-	if (isForegroundPriority()) return Promise.resolve();
-	const drained = foregroundDrained?.promise;
-	if (!drained) return Promise.resolve();
+	if (isForegroundPriority() || foregroundActive === 0) return Promise.resolve();
 	if (signal?.aborted) return Promise.reject(signal.reason);
-	const promoted = foregroundContext.getStore()?.promoted;
-	return new Promise<void>((resolve, reject) => {
-		let settled = false;
-		const done = () => {
-			if (settled) return;
-			settled = true;
-			signal?.removeEventListener("abort", onAbort);
-			promoted?.waiters.delete(done);
-			resolve();
-		};
-		const onAbort = () => {
-			if (settled) return;
-			settled = true;
-			promoted?.waiters.delete(done);
-			reject(signal!.reason);
-		};
-		signal?.addEventListener("abort", onAbort, { once: true });
-		promoted?.waiters.add(done);
-		void drained.then(done);
+	return yieldEventLoop().then(() => {
+		signal?.throwIfAborted();
 	});
 }
 
@@ -643,15 +678,13 @@ export function createEventLoopSlice(signal?: AbortSignal): () => Promise<void> 
 		const idx = step++;
 		if ((idx & EVENT_LOOP_ABORT_CHECK_MASK) === 0) signal?.throwIfAborted();
 		if (idx === 0 || (idx & EVENT_LOOP_YIELD_CHECK_MASK) !== 0) return undefined;
-		if (!isForegroundPriority() && foregroundActive > 0) {
-			return waitForForegroundDrain(signal).then(() => {
+		if ((!isForegroundPriority() && foregroundActive > 0) || performance.now() - sliceStart >= EVENT_LOOP_SLICE_MS) {
+			return yieldEventLoop().then(() => {
+				signal?.throwIfAborted();
 				sliceStart = performance.now();
 			});
 		}
-		if (performance.now() - sliceStart < EVENT_LOOP_SLICE_MS) return undefined;
-		return yieldEventLoop().then(() => {
-			sliceStart = performance.now();
-		});
+		return undefined;
 	};
 }
 

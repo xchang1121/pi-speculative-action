@@ -2035,6 +2035,13 @@ static struct bpf_program *task_query_program;
 static struct bpf_program *broker_query;
 static struct bpf_program *input_query;
 static char group_root[128];
+static char group_app[144];
+static int cpu_control_enabled;
+static int io_control_enabled;
+static const char PI_DOMAIN_NORMAL_WEIGHT[] = "100";
+static const char PI_DOMAIN_SPECULATION_WEIGHT[] = "10";
+static const char PI_DOMAIN_NORMAL_IO_WEIGHT[] = "default 100";
+static const char PI_DOMAIN_SPECULATION_IO_WEIGHT[] = "default 10";
 static volatile sig_atomic_t stopped;
 static void stop(int signal) {
   stopped = signal;
@@ -2055,6 +2062,20 @@ static int write_value(const char *directory, const char *name, const char *valu
   int error = written == length ? 0 : errno ? errno : EIO;
   close(file);
   return error;
+}
+
+static int apply_domain_weight(const char *directory, int low_priority) {
+  int weight_err = 0;
+  if (cpu_control_enabled) {
+    weight_err = write_value(directory, "cpu.weight",
+                             low_priority ? PI_DOMAIN_SPECULATION_WEIGHT : PI_DOMAIN_NORMAL_WEIGHT);
+    if (weight_err == ENOENT)
+      weight_err = 0;
+  }
+  if (io_control_enabled)
+    (void)write_value(directory, "io.weight",
+                      low_priority ? PI_DOMAIN_SPECULATION_IO_WEIGHT : PI_DOMAIN_NORMAL_IO_WEIGHT);
+  return weight_err;
 }
 
 static int descendant(pid_t pid, pid_t owner) {
@@ -2090,7 +2111,8 @@ static int producing(pid_t pid) {
   while (fgets(line, sizeof(line), file))
     if (!strncmp(line, "0::", 3)) {
       const char *root = group_root + strlen("/sys/fs/cgroup");
-      answer = !strncmp(line + 3, root, strlen(root)) && line[3 + strlen(root)] == '/';
+      size_t root_len = strlen(root);
+      answer = !strncmp(line + 3, root, root_len) && !strncmp(line + 3 + root_len, "/domain-", 8);
       break;
     }
   fclose(file);
@@ -2146,7 +2168,7 @@ static int retire(struct domain *group) {
   int error = write_value(group->path, group->observing ? "cgroup.freeze" : "cgroup.kill", "1");
   if (error && error != ENOENT)
     return error;
-  if ((error = remove_group(group->path, group->observing ? group_root : NULL))) {
+  if ((error = remove_group(group->path, group->observing ? group_app : NULL))) {
     if (group->observing)
       (void)write_value(group->path, "cgroup.freeze", "0");
     return error;
@@ -2285,6 +2307,8 @@ allocate:
     goto done;
   }
   group->observing = !*name;
+  if (group->observing)
+    (void)apply_domain_weight(group->path, 0);
   state->recording = 1;
   state->metadata_device = ((uint64_t)major(info.st_dev) << 20) | minor(info.st_dev);
   state->metadata_inode = info.st_ino;
@@ -2422,6 +2446,7 @@ static int respond(struct pi_domain_packet *message, const struct ucred *peer, p
     struct stat info;
     if (mkdir(group->path, 0755))
       return errno;
+    (void)apply_domain_weight(group->path, 1);
     if (stat(group->path, &info)) {
       int error = errno;
       rmdir(group->path);
@@ -2729,6 +2754,7 @@ int main(int argc, char **argv) {
   int status = 0;
   int reaped = 0;
   int group_created = 0;
+  int app_group_created = 0;
   int directory_created = 0;
   pid_t application = -1;
   struct bpf_object *object = NULL;
@@ -2810,6 +2836,13 @@ int main(int argc, char **argv) {
   if (mkdir(group_root, 0755))
     goto done;
   group_created = 1;
+  cpu_control_enabled = !write_value(group_root, "cgroup.subtree_control", "+cpu");
+  io_control_enabled = !write_value(group_root, "cgroup.subtree_control", "+io");
+  snprintf(group_app, sizeof(group_app), "%s/app", group_root);
+  if (mkdir(group_app, 0755))
+    goto done;
+  app_group_created = 1;
+  (void)apply_domain_weight(group_app, 0);
   if (!mkdtemp(directory))
     goto done;
   directory_created = 1;
@@ -2829,7 +2862,7 @@ int main(int argc, char **argv) {
   pid_t owner = getpid();
   application = fork();
   if (!application) {
-    if (write_value(group_root, "cgroup.procs", "0"))
+    if (write_value(group_app, "cgroup.procs", "0"))
       _exit(70);
     execute_application(user, argv + 3, address.sun_path, owner);
   }
@@ -2902,6 +2935,8 @@ done:
   for (unsigned index = 0; index < PI_DOMAIN_LIMIT; index++)
     if (retire(&groups[index]))
       result = 70;
+  if (app_group_created && remove_group(group_app, NULL))
+    result = 70;
   if (group_created && remove_group(group_root, NULL))
     result = 70;
   if (server >= 0)

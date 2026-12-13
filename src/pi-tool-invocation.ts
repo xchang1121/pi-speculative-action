@@ -500,8 +500,15 @@ export async function createClosedSearchProfile(cwd: string) {
 							args: unknown,
 						) => {
 							const query = args as GrepInput;
+							const target = resolvePiToolPath(query.path || ".", cwd);
+							const targetPrefix = target.endsWith(path.sep) ? target : `${target}${path.sep}`;
+							const exactPrefix = `[[${JSON.stringify(target)}`;
+							const childPrefix = `[[${JSON.stringify(targetPrefix).slice(0, -1)}`;
 							const suffix = `,${JSON.stringify([query.pattern, !!query.ignoreCase, !!query.literal]).slice(1)}`;
-							return inputs.hasPrepared(engine!.matchesBinding, (key) => key.endsWith(suffix));
+							return inputs.hasPrepared(
+								engine!.matchesBinding,
+								(key) => key.endsWith(suffix) && (key.startsWith(exactPrefix) || key.startsWith(childPrefix)),
+							);
 						},
 						authoritative: (request: Parameters<NonNullable<ToolInvocation["filesystem"]>>[1]) =>
 							engine!.search(cwd, request.args as GrepInput, request.signal),

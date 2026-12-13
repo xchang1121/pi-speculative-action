@@ -151,11 +151,12 @@ import {
 	silentStderrContextKey,
 	validProcessContext,
 } from "./process-context.mjs";
-import type { ProcessExecutionBinding, ProcessHandoff, ProcessReusePlan } from "./process-reuse.ts";
+import type { ProcessExecutionBinding, ProcessHandoff, ProcessReusePlan, SharedValidationCache } from "./process-reuse.ts";
 import {
 	captureAbsenceDependency,
 	captureDirectoryDependency,
 	captureMetadataDependency,
+	createSharedValidationCache,
 	withDependencyValidationScope,
 	ProcessHandoffOwnership,
 	ProcessHandoffRegistry,
@@ -671,6 +672,8 @@ export class LinuxProcessReuseBackend {
 	}>();
 	private readonly actorPublicationController = new AbortController();
 	private readonly unadoptableWeakKeys: BoundedRecencyMap<string, string>;
+	private readonly observedExitByInput: BoundedRecencyMap<string, string>;
+	private readonly unstableCommands: BoundedRecencyMap<string, true>;
 	private readonly counters: MutableLinuxProcessReuseMetrics = emptyWorldReuseMetrics();
 	private readonly actorCounters: MutableLinuxProcessReuseMetrics = emptyWorldReuseMetrics();
 	private readonly replayWorkspace: WorkspaceSandboxService;
@@ -693,6 +696,8 @@ export class LinuxProcessReuseBackend {
 			Math.min(speculativeConfig().processReuse.maxCaptureBytes, this.store.limits.maxBytes),
 		);
 		this.unadoptableWeakKeys = new BoundedRecencyMap(speculativeConfig().storage.maxCertificates);
+		this.observedExitByInput = new BoundedRecencyMap(speculativeConfig().storage.maxCertificates);
+		this.unstableCommands = new BoundedRecencyMap(speculativeConfig().storage.maxCertificates);
 		this.configureHandoffs();
 		this.storage = this.configuration.bind({
 			configure: ({ maxEntries, maxBytes }) => {
@@ -702,6 +707,10 @@ export class LinuxProcessReuseBackend {
 			maintain: async (operation) => {
 				this.handoffs.clearCompleted();
 				this.unadoptableWeakKeys.clear();
+				if (operation === "clear") {
+					this.observedExitByInput.clear();
+					this.unstableCommands.clear();
+				}
 				const result = await (operation === "gc" ? this.store.gc() : this.store.clear());
 				this.syncHeldExecFilter();
 				return {
@@ -714,6 +723,26 @@ export class LinuxProcessReuseBackend {
 	}
 	clearUnadoptable(): void {
 		this.unadoptableWeakKeys.clear();
+	}
+	private recordObservedStability(commandKey: string, certificate: ProcessProvenanceCertificate): boolean {
+		if (this.unstableCommands.has(commandKey)) return false;
+		const stabilityKey = sha256Digest(
+			`${certificate.weakKey}\0${digestObject(certificate.dependencyCertificate)}`,
+		);
+		const exitKey =
+			certificate.result.exit.kind === "code"
+				? `code:${certificate.result.exit.code}`
+				: `signal:${certificate.result.exit.signal}`;
+		const previous = this.observedExitByInput.get(stabilityKey);
+		if (previous === undefined) {
+			this.observedExitByInput.set(stabilityKey, exitKey);
+			return true;
+		}
+		if (previous !== exitKey) {
+			this.unstableCommands.set(commandKey, true);
+			return false;
+		}
+		return true;
 	}
 	private recordUnadoptableTaint(weakKey: string, taints: readonly ProvenanceTaint[]): void {
 		const accepted = acceptedReplayTaints();
@@ -1272,6 +1301,7 @@ export class LinuxProcessReuseBackend {
 			// Watch from before execution; post-exit hashes alone cannot establish what the process read.
 			proof = executionDomainProof(ready.collector, options.sourceRoot);
 			if (proof.reason) throw new Error(proof.reason);
+			const validationCache = createSharedValidationCache();
 			recording = ready.collector.open();
 			trace = traceTail(executionRecords(recording.trace()), request.cwd);
 			const command = recording.launch([invocation.shell, ...shellArguments(invocation, request.command)]);
@@ -1416,6 +1446,7 @@ export class LinuxProcessReuseBackend {
 							record,
 							preBarrier,
 							proof,
+							validationCache,
 						);
 						if (decision.kind !== "replay") return decision;
 						return {
@@ -1731,8 +1762,10 @@ export class LinuxProcessReuseBackend {
 							};
 							const allowByteStream = !item.whole;
 							const sealed = sealProcessCertificate(certInput);
-							const byteStreamSealed = this.projectedCertificate(certInput, "byteStream", allowByteStream);
-							const silentStderrSealed = this.projectedCertificate(certInput, "silentStderr", allowByteStream);
+							const itemCommandKey = processCommandKey(item.prototype.executablePath, item.prototype.argvDigest);
+							if (!this.recordObservedStability(itemCommandKey, sealed)) continue;
+							const byteStreamSealed = this.projectedCertificate(sealed, "byteStream", allowByteStream);
+							const silentStderrSealed = this.projectedCertificate(sealed, "silentStderr", allowByteStream);
 							let admittedLive = false;
 							if (actorScope) {
 								admittedLive = await this.handoffs.admitCompleted({
@@ -2819,6 +2852,8 @@ export class LinuxProcessReuseBackend {
 					(stableEqual(session.deniedPaths, actorDeniedPaths) &&
 						candidate.execution.authority === "actor" &&
 						actorReplayProducer(candidate, actorDeniedPaths));
+				const commandKey = processCommandKey(executablePath, observedPrototype.argvDigest);
+				const unstable = this.unstableCommands.has(commandKey);
 				const acquired = await TimelineInterval.outside(() =>
 					this.handoffs.acquire({
 						key: weakKey,
@@ -2829,17 +2864,19 @@ export class LinuxProcessReuseBackend {
 						producer: {
 							ownership: session.ownership,
 							executablePath,
-							commandKey: processCommandKey(executablePath, observedPrototype.argvDigest),
+							commandKey,
 						},
 						lookup: (live, excludedCertificates, artifacts, includeStore) =>
-							this.planPrototype(observedPrototype, session.projection, acceptSpeculativeProducer, {
-								session,
-								live,
-								excludedCertificates,
-								artifacts,
-								includeStore,
-								signal,
-							}),
+							unstable
+								? Promise.resolve(undefined)
+								: this.planPrototype(observedPrototype, session.projection, acceptSpeculativeProducer, {
+										session,
+										live,
+										excludedCertificates,
+										artifacts,
+										includeStore,
+										signal,
+									}),
 					}),
 				);
 				if (acquired.kind === "hit") {
@@ -3863,17 +3900,21 @@ export class LinuxProcessReuseBackend {
 								if (!replayedDescendant && transferable) {
 									this.unadoptableWeakKeys.delete(weakKey);
 									const sealed = sealProcessCertificate(input);
-									const byteStreamSealed = this.projectedCertificate(sealed, "byteStream", true);
-									const silentStderrSealed = this.projectedCertificate(sealed, "silentStderr", true);
-									stage = "handoff_registration";
-									if (await this.handoffs.publish(weakKey, work, input, computation, undefined, undefined, sealed, byteStreamSealed, silentStderrSealed)) {
-										this.add(session, outlet ? "wholeCommandPublished" : "published");
-										this.syncHeldExecFilter();
-									}
-									if (speculativeConfig().processReuse.persistCompletedCertificates) {
-										const persisted = silentStderrSealed ?? byteStreamSealed ?? sealed;
-										await this.store.artifacts.materialize(referencedArtifacts(persisted));
-										session.pendingCertificates.set(persisted.id, persisted);
+									if (this.recordObservedStability(commandKey, sealed)) {
+										const byteStreamSealed = this.projectedCertificate(sealed, "byteStream", true);
+										const silentStderrSealed = this.projectedCertificate(sealed, "silentStderr", true);
+										stage = "handoff_registration";
+										if (await this.handoffs.publish(weakKey, work, input, computation, undefined, undefined, sealed, byteStreamSealed, silentStderrSealed)) {
+											this.add(session, outlet ? "wholeCommandPublished" : "published");
+											this.syncHeldExecFilter();
+										}
+										if (speculativeConfig().processReuse.persistCompletedCertificates) {
+											const persisted = silentStderrSealed ?? byteStreamSealed ?? sealed;
+											await this.store.artifacts.materialize(referencedArtifacts(persisted));
+											session.pendingCertificates.set(persisted.id, persisted);
+										}
+									} else {
+										this.handoffs.complete(weakKey, work);
 									}
 								} else {
 									this.handoffs.complete(weakKey, work);
@@ -4030,6 +4071,7 @@ export class LinuxProcessReuseBackend {
 			signal = session?.signal,
 			skipInitialValidate = false,
 			parentProof,
+			validationCache,
 		}: {
 			session?: ActiveSession;
 			live?: readonly ProcessProvenanceCertificate[];
@@ -4039,6 +4081,7 @@ export class LinuxProcessReuseBackend {
 			signal?: AbortSignal;
 			skipInitialValidate?: boolean;
 			parentProof?: ReturnType<typeof executionDomainProof>;
+			validationCache?: SharedValidationCache;
 		} = {},
 	): Promise<ReadyProcessPlan | undefined> {
 		if (!weakKeys.length) return;
@@ -4068,6 +4111,12 @@ export class LinuxProcessReuseBackend {
 						validation: {
 							resolvePath: (logicalPath) => projection.toPhysical(logicalPath),
 							acceptedTaints: acceptedReplayTaints(),
+							...(!session && validationCache && parentProof && !parentProof.reason
+								? {
+										sharedCache: validationCache,
+										cacheVersion: () => parentProof.version(),
+									}
+								: {}),
 							...(session
 								? {
 										readView: (physical: string) =>
@@ -4218,9 +4267,10 @@ export class LinuxProcessReuseBackend {
 		passiveRecord?: ActorImageRecorder,
 		preBarrier = false,
 		parentProof?: ReturnType<typeof executionDomainProof>,
+		validationCache?: SharedValidationCache,
 	): Promise<HeldExecDecision> {
 		return withForegroundPriority(() =>
-			this.decideHeldExecInner(process, scope, record, parentSteps, onReplay, passiveRecord, preBarrier, parentProof),
+			this.decideHeldExecInner(process, scope, record, parentSteps, onReplay, passiveRecord, preBarrier, parentProof, validationCache),
 		);
 	}
 	private async decideHeldExecInner(
@@ -4232,6 +4282,7 @@ export class LinuxProcessReuseBackend {
 		passiveRecord?: ActorImageRecorder,
 		preBarrier = false,
 		parentProof?: ReturnType<typeof executionDomainProof>,
+		validationCache?: SharedValidationCache,
 	): Promise<HeldExecDecision> {
 		const observation = this.observations.getStore();
 		let releaseLearning: (() => void) | undefined;
@@ -4436,9 +4487,11 @@ export class LinuxProcessReuseBackend {
 					if (clock && snapshot.outputRoute) await completionRecorder?.(process.pid, prototype, snapshot, installedStat, clock);
 				} : undefined,
 			});
+			const commandKey = processCommandKey(prototype.executablePath, prototype.argvDigest);
 			if (
-				!this.handoffs.mayHaveAnyKey(weakKeys) &&
-				this.store.hasAnyWeakKeyFast(weakKeys, prototype.executablePath, process.signal) === false
+				this.unstableCommands.has(commandKey) ||
+				(!this.handoffs.mayHaveAnyKey(weakKeys) &&
+					this.store.hasAnyWeakKeyFast(weakKeys, prototype.executablePath, process.signal) === false)
 			) {
 				this.add(undefined, "misses");
 				return continued();
@@ -4459,7 +4512,9 @@ export class LinuxProcessReuseBackend {
 						excludedCertificates,
 						includeStore,
 						signal: process.signal,
+						skipInitialValidate: true,
 						parentProof,
+						validationCache,
 					}),
 			});
 			const acquired = result.kind === "hit" ? result : undefined;
@@ -4484,7 +4539,11 @@ export class LinuxProcessReuseBackend {
 								try {
 									const afterDescriptors = checkReplayableDescriptors(process.pid);
 									const afterContext = captureProcessContextSync(process.pid, afterDescriptors, false);
-									return afterContext.key === snapshot.context.key;
+									return (
+										afterContext.key === snapshot.context.key &&
+										afterContext.umask === snapshot.context.umask &&
+										readlinkSync(`/proc/${process.pid}/cwd`) === snapshot.cwd
+									);
 								} catch {
 									return false;
 								}
