@@ -280,10 +280,10 @@ function pathname(bytes: Buffer) {
 	return value;
 }
 function isStat(name: string) {
-	return ["stat", "lstat", "fstat", "newfstatat", "statx"].includes(name);
+	return name === "stat" || name === "lstat" || name === "fstat" || name === "newfstatat" || name === "statx";
 }
 function isOpen(name: string) {
-	return ["open", "openat", "openat2", "creat"].includes(name);
+	return name === "open" || name === "openat" || name === "openat2" || name === "creat";
 }
 function isExec(name: string) {
 	return name === "execve" || name === "execveat";
@@ -369,6 +369,34 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 		inputFrames.clear();
 		throw (failure = error instanceof Error ? error : new Error(String(error)));
 	};
+	const append = (
+		pid: number,
+		stamp: number,
+		name: string,
+		processReuse: ReturnType<typeof speculativeConfig>["processReuse"],
+	): BinaryRecord => {
+		const globalTraceRecordLimit =
+			Math.max(processReuse.maxTraceRecords, DEFAULT_SPECULATIVE_CONFIG.processReuse.maxTraceRecords) *
+			GLOBAL_TRACE_RECORD_MULTIPLIER;
+		if (journal.length >= processReuse.maxTraceRecords || liveTraceRecords >= globalTraceRecordLimit)
+			throw new Error("execution_record_limit");
+		const record: BinaryRecord = {
+			pid,
+			start: stamp,
+			order: stamp,
+			at: epoch + stamp,
+			name,
+			layout: 0,
+			args: EMPTY_ARGS,
+			anchors: EMPTY_ANCHORS,
+			operands: EMPTY_OPERANDS,
+			resolved: EMPTY_RESOLVED,
+		};
+		journal.push(record);
+		accounting.count++;
+		liveTraceRecords++;
+		return record;
+	};
 	const processFrame = (
 		frame: Buffer,
 		nativeBuild: ReturnType<typeof speculativeConfig>["nativeBuild"],
@@ -385,7 +413,7 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 		if (!id || !task || owner !== domain) throw new Error("invalid execution record envelope");
 		const body = frame.subarray(48, 48 + size);
 		const pid = Number(task & 0xffffffffn);
-		if ([10, 11, 138, 139].includes(kind)) {
+		if (kind === 10 || kind === 11 || kind === 138 || kind === 139) {
 			let pendingFrame = inputFrames.get(id);
 			if (error || !size || !!pendingFrame !== ((kind & 127) === 11))
 				throw new Error("invalid native input frame");
@@ -462,29 +490,6 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 			);
 			return;
 		}
-		const append = (name: string): BinaryRecord => {
-			const globalTraceRecordLimit =
-				Math.max(processReuse.maxTraceRecords, DEFAULT_SPECULATIVE_CONFIG.processReuse.maxTraceRecords) *
-				GLOBAL_TRACE_RECORD_MULTIPLIER;
-			if (journal.length >= processReuse.maxTraceRecords || liveTraceRecords >= globalTraceRecordLimit)
-				throw new Error("execution_record_limit");
-			const record: BinaryRecord = {
-				pid,
-				start: stamp,
-				order: stamp,
-				at: epoch + stamp,
-				name,
-				layout: 0,
-				args: EMPTY_ARGS,
-				anchors: EMPTY_ANCHORS,
-				operands: EMPTY_OPERANDS,
-				resolved: EMPTY_RESOLVED,
-			};
-			journal.push(record);
-			accounting.count++;
-			liveTraceRecords++;
-			return record;
-		};
 		if (kind === 26 || kind === 27) {
 			if (error || size !== (kind === 26 ? 8 : 0)) throw new Error("invalid unsupported syscall record");
 			let call = unsupportedCalls.get(id);
@@ -494,11 +499,11 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 				const nr = body.readBigUInt64LE();
 				call.name = syscallNames[Number(nr)] ?? "syscall_" + nr;
 			}
-			append("unsupported_syscall").unsupported = call;
+			append(pid, stamp, "unsupported_syscall", processReuse).unsupported = call;
 			return;
 		}
 		if (kind === 24 && !error && size === 32) {
-			const record = append(body.readUInt32LE(28) ? "descriptor_write" : "descriptor_read");
+			const record = append(pid, stamp, body.readUInt32LE(28) ? "descriptor_write" : "descriptor_read", processReuse);
 			record.anchors = [identity(body, 0)];
 			record.args = [BigInt(body.readUInt32LE(24))];
 			record.result = 0;
@@ -507,14 +512,14 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 		if (kind === 13 || kind === 14 || kind === 15 || kind === 12) {
 			if (error) throw new Error("unreadable execution lifecycle record");
 			if (kind === 13 && size === 16) {
-				const event = append("forked");
+				const event = append(pid, stamp, "forked", processReuse);
 				event.child = body.readUInt32LE();
 				event.parentTgid = Number(task >> 32n);
 				event.childTgid = body.readUInt32LE(4);
 				event.sharedFiles = Boolean(body.readUInt32LE(12));
 				event.sharedFS = Boolean(body.readUInt32LE(8));
 			} else if (kind === 14 && size > 32) {
-				const event = append("image");
+				const event = append(pid, stamp, "image", processReuse);
 				event.file = identity(body, 0);
 				event.previous = body.readUInt32LE(24);
 				event.broker = Boolean(body.readUInt32LE(28));
@@ -526,12 +531,12 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 				}
 				executing.delete(event.previous);
 			} else if (kind === 15 && size === 4) {
-				append("terminated").result = body.readInt32LE();
+				append(pid, stamp, "terminated", processReuse).result = body.readInt32LE();
 				executing.delete(pid);
 			} else if (kind === 12 && size === 16) {
 				const name = syscallNames[Number(body.readBigUInt64LE())];
 				if (!name) throw new Error("unknown PID observation");
-				append(name).result = Number(body.readBigInt64LE(8));
+				append(pid, stamp, name, processReuse).result = Number(body.readBigInt64LE(8));
 			} else throw new Error("invalid execution lifecycle record");
 			return;
 		}
@@ -539,10 +544,17 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 			if (error || size !== 104 || calls.has(id)) throw new Error("invalid execution call");
 			const name = syscallNames[body.readUInt32LE()];
 			if (!name) throw new Error("unknown execution syscall " + body.readUInt32LE());
-			const record = append(name);
+			const record = append(pid, stamp, name, processReuse);
 			record.pending = true;
 			record.layout = body.readUInt32LE(4);
-			record.args = Array.from({ length: 6 }, (_, index) => body.readBigUInt64LE(8 + 8 * index));
+			record.args = [
+				body.readBigUInt64LE(8),
+				body.readBigUInt64LE(16),
+				body.readBigUInt64LE(24),
+				body.readBigUInt64LE(32),
+				body.readBigUInt64LE(40),
+				body.readBigUInt64LE(48),
+			];
 			record.anchors = [identity(body, 56), identity(body, 80)];
 			calls.set(id, record);
 			if (isExec(name)) executing.set(pid, record);
@@ -851,12 +863,19 @@ const writeCalls = new Set(
 		" ",
 	),
 );
+const socketQueryCalls = new Set(["getsockname", "getpeername", "getsockopt"]);
+const streamMetaCalls = new Set(["ioctl", "fcntl", "lseek", "setsockopt", "fadvise64", "fsync", "fdatasync"]);
+const privateChannelBlockedCalls = new Set(["connect", "bind", "listen", "accept", "accept4", "sendmmsg"]);
+const signalPidCalls = new Set(["kill", "tkill", "tgkill", "pidfd_send_signal"]);
+const pidQueryCalls = new Set(["getpid", "getppid", "gettid", "getpgrp", "getsid", "getpgid", "pidfd_open", "pidfd_getfd"]);
 function fileIoctl(record: BinaryRecord) {
+	const command = record.args[1];
 	return (
 		record.name === "ioctl" &&
 		(record.result ?? -1) >= 0 &&
 		(record.anchors[0]?.mode ?? 0) >> 12 === 8 &&
-		![0x5450n, 0x5451n].includes(record.args[1]!)
+		command !== 0x5450n &&
+		command !== 0x5451n
 	);
 }
 function filePath(name?: string) {
@@ -1607,10 +1626,10 @@ export async function observeExecution(
 			}
 			continue;
 		}
-		const socketQuery = ["getsockname", "getpeername", "getsockopt"].includes(name);
+		const socketQuery = socketQueryCalls.has(name);
 		if (
 			(destination >= 0 || (!options.outputEndpoints && (fd === 1 || fd === 2))) &&
-			(isStat(name) || ["ioctl", "fcntl", "lseek", "setsockopt", "fadvise64", "fsync", "fdatasync"].includes(name) || socketQuery)
+			(isStat(name) || streamMetaCalls.has(name) || socketQuery)
 		)
 			streamMetadataObserved = true;
 		if (ok && (name === "mkdir" || name === "mkdirat")) {
@@ -1659,21 +1678,21 @@ export async function observeExecution(
 			!(
 				channel &&
 				privateChannels.has(channel) &&
-				!["connect", "bind", "listen", "accept", "accept4", "sendmmsg"].includes(name) &&
+				!privateChannelBlockedCalls.has(name) &&
 				(name !== "sendto" || (args[4] === 0n && args[5] === 0n)) &&
 				(name !== "sendmsg" || args[5] === 0n)
 			)
 		)
 			taints.add("network");
 		if (ipcCalls.has(name)) taints.add("ipc");
-		if (["kill", "tkill", "tgkill", "pidfd_send_signal"].includes(name)) {
+		if (signalPidCalls.has(name)) {
 			taints.add("pid_observation");
 			if (name === "pidfd_send_signal" || !selected.has(Number(BigInt.asIntN(32, args[0]!))))
 				taints.add("ipc");
 		}
 		if ((name === "clone" || name === "clone3") && (args[0] ?? 0n) & 0x7e020080n)
 			taints.add("confinement_observation");
-		if (["getpid", "getppid", "gettid", "getpgrp", "getsid", "getpgid", "pidfd_open", "pidfd_getfd"].includes(name))
+		if (pidQueryCalls.has(name))
 			taints.add("pid_observation");
 		if (name === "wait4" && ok && result > 0) {
 			taints.add("pid_observation");
@@ -1729,7 +1748,7 @@ export async function observeExecution(
 			(confinedCalls.has(name) ||
 				result === -1 ||
 				result === -13 ||
-				(name === "prctl" && ![15n, 16n, 0x53564d41n].includes(args[0]!)) ||
+				(name === "prctl" && args[0] !== 15n && args[0] !== 16n && args[0] !== 0x53564d41n) ||
 				((name === "prlimit64" || name === "getrlimit") && args[name === "prlimit64" ? 1 : 0] === 4n && ok))
 		)
 			taints.add("confinement_observation");
