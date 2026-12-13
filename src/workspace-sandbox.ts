@@ -7017,16 +7017,8 @@ async function createWorkspaceTransactionDriver(
 /** Remove a tree this process owns, whatever modes a command left in it: a directory without owner write or search keeps its entries. */
 export const removeOwnedTree = async (target: string): Promise<void> => {
 	if (!isForegroundPriority()) await waitForForegroundDrain();
-	if (process.platform !== "win32") {
-		try {
-			await execHostFile("/bin/rm", ["-rf", "--", target], { windowsHide: true });
-			return;
-		} catch {
-			/* Fall back to permission grant + fs.rm when /bin/rm fails (e.g. read-only dir) or is absent. */
-		}
-	}
 	await rm(target, { recursive: true, force: true }).catch(async (error: unknown) => {
-		if (!hasErrorCode(error, "EACCES")) throw error;
+		if (!hasErrorCode(error, "EACCES") && !hasErrorCode(error, "EPERM")) throw error;
 		const grant = async (directory: string): Promise<void> => {
 			if (!(await lstat(directory).catch(() => undefined))?.isDirectory()) return;
 			await chmod(directory, 0o700).catch(() => {});
