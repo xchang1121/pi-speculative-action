@@ -40,6 +40,7 @@ import { DrafterTaskBudget } from "./drafter-plan-source.ts";
 import { emptyWorldReuseMetrics, type ExecutionWorldDiagnosticSnapshot, type WorldReuseMetrics } from "./execution-world.ts";
 import type { ProcessRouteSnapshot } from "./linux-process-world.ts";
 import { createPiToolDefinitions, resolvePiToolInvocation } from "./pi-tool-invocation.ts";
+import { ensureSpecdPackage, observerSetupCommand, restartManagedSpecd } from "./thinkfs/specd-package.ts";
 import { createSpecdActorTool, createSpecdExecutionWorld, specdSemantics, SpecdWorkspace, SPECD_WORLD_ID } from "./thinkfs/specd-world.ts";
 import { asRecord, errorMessage } from "./primitives.ts";
 import { RuntimeLifecycleLane, waitForCompletion } from "./runtime-lifecycle.ts";
@@ -478,6 +479,29 @@ async function installController(
 		editableSettings: () => normalizeSpeculativeActionSettings(settingsStore.editable()),
 		refreshExecutionDiagnostics,
 		executionRoutes,
+		manageSpecd: (action: "setup" | "restart") => lifecycle.serialize(async () => {
+			if (!specd) throw new Error("This session uses a custom execution backend.");
+			await specd.prepare();
+			try {
+				if (action === "restart") {
+					await specd.reconnect(() => restartManagedSpecd());
+					if (specd.degraded) throw new Error(specd.degraded);
+					return "Managed specd restarted and workspace reconnected.";
+				}
+				const pkg = await ensureSpecdPackage();
+				if (specd.degraded) await specd.reconnect();
+				await specd.refreshPackage(pkg);
+				const observer = pkg.observer ? "Observer ready." : pkg.observerCandidate
+					? `To enable the read-set observer, run: ${observerSetupCommand(pkg.observerCandidate)}\nThen use /speculative-action restart.`
+					: "Observer not installed.";
+				return [
+					`specd ${pkg.manifest?.version ?? pkg.binary} ${specd.degraded ? "unavailable (" + specd.degraded + ")" : "ready"}.`,
+					`Config: ${pkg.config ?? "daemon defaults"}`, observer,
+				].join("\n");
+			} finally {
+				await refreshExecutionDiagnostics(true);
+			}
+		}),
 		maintainExecutionStorage: async (operation: "gc" | "clear") => {
 			if (!controls.size) return { text: "Storage is managed by the execution backend.", failed: false };
 			let entries = 0;
@@ -709,11 +733,14 @@ async function runCommand(args: string, ctx: ExtensionContext, controller: Specu
 	} else if (cmd === "status" || !cmd) {
 		await recoverSpeculation(() => controller.refreshExecutionDiagnostics(true));
 		ctx.ui.notify(controller.statusText(), "info");
+	} else if (cmd === "setup" || cmd === "restart") {
+		try { ctx.ui.notify(await controller.manageSpecd(cmd), "info"); }
+		catch (error) { ctx.ui.notify(`specd ${cmd} failed. ${errorMessage(error)}`, "error"); }
 	} else if (cmd === "gc" || cmd === "clear") {
 		const report = await recoverSpeculation(() => controller.maintainExecutionStorage(cmd));
 		ctx.ui.notify(report?.text ?? "Maintenance failed.", report && !report.failed ? "info" : "warning");
 	} else {
-		ctx.ui.notify("Usage: /speculative-action [on|off|status|reset|gc|clear]", "warning");
+		ctx.ui.notify("Usage: /speculative-action [on|off|status|setup|restart|reset|gc|clear]", "warning");
 	}
 }
 function findExactModelReferenceMatch(reference: string, models: readonly Model<Api>[]): Model<Api> | undefined {

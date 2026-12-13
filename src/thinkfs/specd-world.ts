@@ -8,7 +8,7 @@ import { canonicalGrepGlob, PI_ACTION_SEMANTICS, resolvePiToolPath, type ActionS
 import { DEFAULT_SPECULATIVE_CONFIG } from "../config-schema.ts";
 import { waitForCompletion } from "../runtime-lifecycle.ts";
 import { relativeFilesystemPath } from "../primitives.ts";
-import { resolveSpecdSocket, specdDataDirectory } from "./specd-package.ts";
+import { observerSetupCommand, resolveSpecdPackage, resolveSpecdSocket, specdDataDirectory, type SpecdPackage } from "./specd-package.ts";
 import { createPiToolDefinitions, piToolErrorSettlement } from "../pi-tool-invocation.ts";
 import { cause, type ResourceValidation, zeroValidationMetrics } from "../settlement.ts";
 import { type OnDiverged, SpecdClient, type SpecdCommand, SpecdError, type SpecdRunId, type SpecdRunResult, type SpecdStatistics, type SpecdTool } from "./specd-client.ts";
@@ -108,6 +108,8 @@ export class SpecdWorkspace {
 	private readonly shell?: readonly string[];
 	private latest?: SpecdStatistics;
 	private replay = false;
+	private localPackage?: SpecdPackage;
+	private discovery?: Promise<SpecdPackage | undefined>;
 	private readonly timing = { forkUs: 0, execUs: 0, sealUs: 0, diffUs: 0 };
 	private readonly serve = { waitUs: 0, decideUs: 0, replayUs: 0 };
 	private computeMs = 0;
@@ -200,6 +202,45 @@ export class SpecdWorkspace {
 		return this.ready ??= this.open(true);
 	}
 
+	/** Discovery is optional for an already running daemon. Never hold up Open on hashing or getcap. */
+	async refreshPackage(pkg?: SpecdPackage): Promise<void> {
+		const discovery = pkg ? Promise.resolve(pkg) : resolveSpecdPackage({ env: this.env }).catch(() => undefined);
+		this.discovery = discovery;
+		const result = await discovery;
+		if (this.discovery === discovery) this.localPackage = result;
+	}
+
+	/** Drain and detach before restarting the shared daemon. Reconnect even if the restart was refused. */
+	async reconnect(restart?: () => Promise<unknown>): Promise<void> {
+		await this.ready;
+		await this.alone(async () => {
+			if (this.closed) throw new Error("specd workspace closed");
+			if (this.session && !this.unavailable && !this.client.failure) {
+				await Promise.all(this.releases);
+				await this.publish();
+				const lost = await this.client.close(this.session, false);
+				if (lost) this.lost ??= lost;
+			}
+			// A concurrent prepare, statistics or shutdown must wait for the new Open.
+			const ready = Promise.withResolvers<void>();
+			this.ready = ready.promise;
+			this.opening = true;
+			try {
+				await this.client?.dispose();
+				this.session = "";
+				this.latest = undefined;
+				this.replay = false;
+				this.servedCalls.clear();
+				this.unavailable = undefined;
+				this.openConflict = undefined;
+				this.retryAt = 0;
+				await restart?.();
+			} finally {
+				await this.open(true).finally(ready.resolve);
+			}
+		});
+	}
+
 	private async open(connect = false): Promise<void> {
 		this.opening = true;
 		const started = performance.now();
@@ -208,6 +249,7 @@ export class SpecdWorkspace {
 				try { mkdirSync(path.dirname(this.eventsFile), { recursive: true, mode: 0o700 }); } catch { /* Optional diagnostics. */ }
 				this.client?.reset();
 				this.client = new SpecdClient(this.socket ?? await resolveSpecdSocket(this.env));
+				void this.refreshPackage();
 			}
 			const env = Object.fromEntries(SHELL_ENV.flatMap(name => this.env[name] ? [[name, this.env[name]!]] : []));
 			const info = await this.client.open({
@@ -404,15 +446,21 @@ export class SpecdWorkspace {
 		if (this.degraded) return { state: "unavailable" as const,
 			detail: `specd unavailable (${this.degraded}). ${this.openConflict ? "Workspace access paused." : "Pi runs tools directly."}` };
 		const metrics = this.metrics;
+		const version = this.localPackage?.manifest?.version;
+		const observer = this.localPackage?.observerCandidate;
+		const hint = this.session && !this.replay && observer && !this.localPackage?.observer
+			? ` Read-set observer inactive; run: ${observerSetupCommand(observer)} (or npm run setup:specd) then /speculative-action restart.` : "";
+		const mode = `specd${version ? " " + version : ""} ${this.session ? "connected" : "connecting"}, ` +
+			`${metrics ? "priority=" + metrics.priority + ", " : ""}replay=${this.replay ? "on" : "off"}.`;
 		return {
 			state: this.session ? "ready" as const : "registered" as const,
 			metrics,
-			detail: metrics
-				? `${metrics.speculations} speculations, ${metrics.merged} merged, ${metrics.served} served (${metrics.nearServed} near), ${metrics.actorRuns} Actor runs, ${metrics.stale} stale. ` +
+			detail: mode + (metrics
+				? ` ${metrics.speculations} speculations, ${metrics.merged} merged, ${metrics.served} served (${metrics.nearServed} near), ${metrics.actorRuns} Actor runs, ${metrics.stale} stale. ` +
 					`Subprocess reuse in Actor runs ${metrics.reused} (${metrics.reusedMs} ms), in speculations ${metrics.reusedInSpeculations} (${metrics.reusedInSpeculationsMs} ms). ` +
 					`Compute ${metrics.computeMs} ms. Phases in µs, fork ${metrics.timing.forkUs}, exec ${metrics.timing.execUs}, seal ${metrics.timing.sealUs}, diff ${metrics.timing.diffUs}. ` +
 					`Serve time in µs, wait ${metrics.serve.waitUs}, decide ${metrics.serve.decideUs}, replay ${metrics.serve.replayUs}.`
-				: `specd ${this.session ? "connected" : "connecting"}, replay ${this.replay ? "on" : "off"}`,
+				: "") + hint,
 		};
 	}
 
@@ -735,7 +783,7 @@ export function createSpecdExecutionWorld(workspace: SpecdWorkspace, settings: S
 			diagnostics: async ({ refresh }) => {
 				if (refresh) {
 					await workspace.prepare();
-					await workspace.statistics();
+					await Promise.all([workspace.statistics(), workspace.refreshPackage()]);
 				}
 				return workspace.diagnostics();
 			},
