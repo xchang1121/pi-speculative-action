@@ -221,36 +221,40 @@ class CandidateStore<Entry extends CandidateStoreEntry> {
 			.sort(([a, x], [b, y]) => x - y || Number(!!b.inputPayloads) - Number(!!a.inputPayloads) || b.recency - a.recency)
 			.map(([{ entry }]) => entry);
 	}
-	lookup(action: ActionKey, includeInputs = true) {
-		const paths = action.resources.flatMap((resource) =>
-			action.resourceRoot !== undefined || path.isAbsolute(resource)
-				? [path.resolve(action.resourceRoot ?? "", resource)]
-				: [],
-		);
-		const inputs = includeInputs ? this.inputRecords(paths) : new Map<IndexedEntry<Entry>, number>();
+	lookup(action: ActionKey, mode: "direct" | "inputs" = "direct") {
+		const exact = this.partitions.get(`exact:${action.key}`);
 		const views = this.partitions.get(`view:${action.key}`);
-		const candidates = new Set([
-			...(this.partitions.get(`exact:${action.key}`) ?? []),
-			...(views ?? []),
-			...inputs.keys(),
-		]);
 		const range = speculativeConfig().runtime.inputDistanceRange;
 		const result: { entry: Entry; match: ActionKeyMatch; inputPayloads: boolean; recency: number }[] = [];
-		for (const row of candidates) {
-			const match =
-				(row.entry.key && actionKeyMatch(row.entry.key, action)) ??
-				(views?.has(row)
-					? { kind: "inputs" as const, distance: Number.MAX_SAFE_INTEGER - range - 1 }
-					: inputs.has(row)
-						? { kind: "inputs" as const, distance: Number.MAX_SAFE_INTEGER - range + (inputs.get(row) ?? 0) }
-						: undefined);
-			if (match)
+		if (mode === "direct") {
+			const candidates = new Set([...(exact ?? []), ...(views ?? [])]);
+			for (const row of candidates) {
+				const match =
+					(row.entry.key && actionKeyMatch(row.entry.key, action)) ??
+					(views?.has(row) ? { kind: "inputs" as const, distance: Number.MAX_SAFE_INTEGER - range - 1 } : undefined);
+				if (match)
+					result.push({
+						entry: row.entry,
+						match,
+						inputPayloads: Boolean(row.inputPayloads),
+						recency: row.recency,
+					});
+			}
+		} else {
+			const paths = action.resources.flatMap((resource) =>
+				action.resourceRoot !== undefined || path.isAbsolute(resource)
+					? [path.resolve(action.resourceRoot ?? "", resource)]
+					: [],
+			);
+			for (const [row, depth] of this.inputRecords(paths)) {
+				if (exact?.has(row) || views?.has(row)) continue;
 				result.push({
 					entry: row.entry,
-					match,
+					match: { kind: "inputs" as const, distance: Number.MAX_SAFE_INTEGER - range + depth },
 					inputPayloads: Boolean(row.inputPayloads),
 					recency: row.recency,
 				});
+			}
 		}
 		return result.sort(
 			(a, b) =>
@@ -361,7 +365,6 @@ interface Entry<Output> extends CandidateStoreEntry {
 	startedAt?: number;
 	wholeUsable: boolean;
 	terminateReason?: string;
-	cacheCharged?: boolean;
 	borrowedBytes?: number;
 	unadoptable?: string;
 	unadoptableAbort?: AbortController;
@@ -603,10 +606,23 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			if (!this.pool.isCached(cur)) return false;
 		return true;
 	}
+	private chargeBorrowed(entry: Entry<Output>) {
+		if (
+			entry.phase === "settled" &&
+			!entry.disposed &&
+			!entry.borrowedBytes &&
+			entry.estimatedBytes > 0 &&
+			!this.pool.isCached(entry) &&
+			this.hasLiveConsumer(entry)
+		) {
+			entry.borrowedBytes = finiteValue(entry.estimatedBytes);
+			this.borrowedBytes += entry.borrowedBytes;
+		}
+	}
 	private dropFromPool(entry: Entry<Output>) {
+		const wasCached = this.pool.isCached(entry);
 		for (const key of entry.resultViews?.keys() ?? []) this.setView(entry, key);
 		const children = this.pool.childrenOf(entry);
-		const wasCached = this.pool.isCached(entry);
 		if (entry.phase === "adopted") {
 			if (children.length) {
 				this.pool.reparentChildren(entry, this.effectiveParent(entry)?.id);
@@ -615,10 +631,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			}
 		}
 		this.pool.delete(entry);
-		if (wasCached && entry.cacheCharged && !entry.disposed && !entry.borrowedBytes) {
-			entry.borrowedBytes = finiteValue(entry.estimatedBytes);
-			this.borrowedBytes += entry.borrowedBytes;
-		}
+		if (wasCached) this.chargeBorrowed(entry);
 		if (entry.phase !== "adopted") {
 			for (const child of children)
 				if (this.pool.isCached(child) && !this.isCacheRetained(child)) this.evictFromPool(child);
@@ -725,8 +738,12 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			this.reconcile(target);
 		}
 	}
-	private evictFromPool(entry: Entry<Output>) {
+	private revokeEntry(entry: Entry<Output>) {
 		entry.wholeUsable = false;
+		this.reconcile(entry);
+	}
+	private evictFromPool(entry: Entry<Output>) {
+		if (this.pool.has(entry)) this.dropFromPool(entry);
 		this.reconcile(entry);
 	}
 	private hasParentUsers(entry: Entry<Output>) {
@@ -949,16 +966,18 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		entry.phase = "settled";
 		entry.version++;
 		entry.work.succeed(branch, execution, execution.completedAt - execution.startedAt);
+		if (entry.route.reuse === "exclusive_branch" && entry.route.adoptable?.() === false) {
+			this.revokeEntry(entry);
+			return;
+		}
 		if (
 			limits.maxEntries <= 0 ||
 			entry.estimatedBytes > limits.maxBytes ||
-			(entry.key && this.hooks.cacheable?.(entry.call, entry.key) === false) ||
-			(entry.route.reuse === "exclusive_branch" && entry.route.adoptable?.() === false)
+			(entry.key && this.hooks.cacheable?.(entry.call, entry.key) === false)
 		) {
 			this.evictFromPool(entry);
 			return;
 		}
-		entry.cacheCharged = true;
 		const wasCached = this.pool.isCached(entry);
 		const incomingBytes = wasCached ? 0 : finiteValue(entry.estimatedBytes);
 		this.trim(incomingBytes);
@@ -966,13 +985,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			!wasCached &&
 			this.pool.cachedBytes + this.borrowedBytes + incomingBytes > limits.maxBytes
 		) {
-			this.pool.delete(entry);
-			if (!entry.disposed && !entry.borrowedBytes && this.hasLiveConsumer(entry)) {
-				entry.borrowedBytes = incomingBytes;
-				this.borrowedBytes += entry.borrowedBytes;
-			}
-			entry.wholeUsable = false;
-			this.reconcile(entry);
+			this.evictFromPool(entry);
 			return;
 		}
 		this.pool.settle(entry, branch, entry.route.reuse === "shared_result", this.effectiveParent(entry)?.id);
@@ -1046,7 +1059,6 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 				if (
 					entry === exclude ||
 					(exclude && this.isDescendant(entry, exclude)) ||
-					entry.pins ||
 					(softPartial && !entry.wholeUsable) ||
 					this.effectiveParent(entry) ||
 					entry.route.reuse !== "exclusive_branch" ||
@@ -1165,7 +1177,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 	private scanCandidates(
 		call: ExecutionCall,
 		key: ActionKey,
-		includeInputs: boolean,
+		mode: "direct" | "inputs",
 		parent: Entry<Output> | undefined,
 		ctx: QueryContext<Output>,
 		actor: boolean,
@@ -1177,9 +1189,11 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		const poolVersion = this.poolVersion;
 		if (!this.limits().maxEntries) return { poolVersion, ready: [], running: [] };
 		const effect = this.hooks.effect?.(key) ?? key.semantics?.effect;
+		if (mode === "inputs" && (parent || (effect !== undefined && effect !== "observation")))
+			return { poolVersion, ready: [], running: [] };
 		const ready: CandidateHit<Output>[] = [];
 		const running: CandidateHit<Output>[] = [];
-		for (const { entry, match } of this.pool.lookup(key, includeInputs)) {
+		for (const { entry, match } of this.pool.lookup(key, mode)) {
 			const status = entry.work.execution.status;
 			if (status === "succeeded") {
 				if (entry.phase === "adopted" && entry.route.reuse === "exclusive_branch") continue;
@@ -1252,12 +1266,13 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			if (
 				signal.aborted ||
 				!this.limits().maxEntries ||
+				!entry.wholeUsable ||
 				entry.phase === "removed" ||
 				(entry.phase === "adopted" && entry.route.reuse === "exclusive_branch")
 			)
 				return { status: "miss" };
 			if (actor && entry.route.reuse === "exclusive_branch" && entry.route.adoptable?.() === false) {
-				this.evictFromPool(entry);
+				this.revokeEntry(entry);
 				this.markReadySkipped(ctx, entry, match.kind);
 				this.hooks.rejection?.(call, {
 					candidateID: entry.id,
@@ -1299,7 +1314,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					if (rebuild && view.cause.code === "input_budget_exhausted")
 						ctx.exhausted.add(view.snapshotScoped ? entry : entry.route.fingerprint);
 					if (actor && match.kind === "exact" && entry.route.reuse === "exclusive_branch")
-						this.evictFromPool(entry);
+						this.revokeEntry(entry);
 					this.markReadySkipped(ctx, entry, match.kind);
 					if (actor || match.kind === "exact")
 						this.hooks.rejection?.(call, { candidateID: entry.id, match, cause: view.cause });
@@ -1314,7 +1329,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 							const committed = await execution.output.commit();
 							if (match.kind === "exact") output = committed;
 						} catch (error) {
-							this.evictFromPool(entry);
+							this.revokeEntry(entry);
 							this.markReadySkipped(ctx, entry, match.kind);
 							if (isPoisonedEffectCommit(effectCommitFailure(error, "poisoned"))) throw error;
 							return undefined;
@@ -1508,17 +1523,25 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					ctx.skippedRunning.add(entry);
 					continue;
 				}
+				const deliverSettled = async (): Promise<
+					| { readonly status: "hit"; readonly result: ExecuteResult<Output> }
+					| { readonly status: "busy" }
+					| { readonly status: "waited" }
+				> => {
+					if (!entry.wholeUsable || (entry.phase === "adopted" && entry.route.reuse === "exclusive_branch"))
+						return { status: "waited" };
+					if (this.isExclusiveBusy(entry)) return { status: "busy" };
+					const adopted = await this.adoptReadyEntry(entry, match, call, key, signal, true, undefined, ctx, true);
+					if (adopted.status === "hit" || adopted.status === "busy") return adopted;
+					return { status: "waited" };
+				};
 				// Re-check execution state and usability after awaiting authorization.
 				const statusAfterAuth = this.executionStatus(entry);
 				if (statusAfterAuth === "succeeded") {
 					ctx.skippedRunning.add(entry);
-					if (this.isExclusiveBusy(entry)) {
-						busyExclusive ??= entry;
-						continue;
-					}
-					const adopted = await this.adoptReadyEntry(entry, match, call, key, signal, true, undefined, ctx, true);
-					if (adopted.status === "hit") return adopted;
-					if (adopted.status === "busy") {
+					const delivered = await deliverSettled();
+					if (delivered.status === "hit") return delivered;
+					if (delivered.status === "busy") {
 						busyExclusive ??= entry;
 						continue;
 					}
@@ -1589,10 +1612,13 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 				if (waiting.status !== "completed" || waiting.value.status !== "succeeded") {
 					return { status: "waited" };
 				}
-				if (entry.phase === "adopted" && entry.route.reuse === "exclusive_branch") return { status: "waited" };
-				// Adopt while still holding entry.pins so completed oversize entries are not disposed before delivery.
-				const adopted = await this.adoptReadyEntry(entry, match, call, key, signal, true, undefined, ctx, true);
-				if (adopted.status === "hit") return adopted;
+				// Adopt via the same delivery path while still holding entry.pins so valid oversize entries are delivered.
+				const delivered = await deliverSettled();
+				if (delivered.status === "hit") return delivered;
+				if (delivered.status === "busy") {
+					busyExclusive ??= entry;
+					continue;
+				}
 				return { status: "waited" };
 			} finally {
 				entry.pins--;
@@ -1709,17 +1735,31 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 								continue;
 							}
 						}
-						const scan = this.scanCandidates(call, key, includeInputs, base, ctx, false);
-						if (scan.ready.length) {
-							const readyBefore = await this.consumeReady(scan.ready, call, key, signal, false, handle, ctx);
+						const direct = this.scanCandidates(call, key, "direct", base, ctx, false);
+						if (direct.ready.length) {
+							const readyBefore = await this.consumeReady(direct.ready, call, key, signal, false, handle, ctx);
 							if (readyBefore.status === "hit") return { status: "completed", ...readyBefore.result };
 							signal.throwIfAborted();
 							if (options.admitSignal?.aborted) return { status: "cancelled", reason: "released" };
 							if (
-								this.poolVersion !== scan.poolVersion ||
+								this.poolVersion !== direct.poolVersion ||
 								(!base && (this.capturing.has(key.key) || this.admitting.get(key.key)?.size))
 							)
 								continue;
+						}
+						if (includeInputs) {
+							const inputs = this.scanCandidates(call, key, "inputs", base, ctx, false);
+							if (inputs.ready.length) {
+								const inputBefore = await this.consumeReady(inputs.ready, call, key, signal, false, handle, ctx);
+								if (inputBefore.status === "hit") return { status: "completed", ...inputBefore.result };
+								signal.throwIfAborted();
+								if (options.admitSignal?.aborted) return { status: "cancelled", reason: "released" };
+								if (
+									this.poolVersion !== inputs.poolVersion ||
+									(!base && (this.capturing.has(key.key) || this.admitting.get(key.key)?.size))
+								)
+									continue;
+							}
 						}
 						break;
 					}
@@ -1752,15 +1792,25 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					let entry: Entry<Output> | undefined;
 					let coalesced = false;
 					while (true) {
-						const scan = this.scanCandidates(call, key, includeInputs, base, ctx, false);
-						if (scan.ready.length) {
-							const readyHit = await this.consumeReady(scan.ready, call, key, signal, false, handle, ctx);
+						const direct = this.scanCandidates(call, key, "direct", base, ctx, false);
+						if (direct.ready.length) {
+							const readyHit = await this.consumeReady(direct.ready, call, key, signal, false, handle, ctx);
 							if (readyHit.status === "hit") return { status: "completed", ...readyHit.result };
 							signal.throwIfAborted();
 							if (options.admitSignal?.aborted) return { status: "cancelled", reason: "released" };
-							continue;
+							if (this.poolVersion !== direct.poolVersion) continue;
 						}
-						entry = scan.running.find(({ entry: candidate }) => candidate.route.fingerprint === route.fingerprint)?.entry;
+						if (includeInputs) {
+							const inputs = this.scanCandidates(call, key, "inputs", base, ctx, false);
+							if (inputs.ready.length) {
+								const inputHit = await this.consumeReady(inputs.ready, call, key, signal, false, handle, ctx);
+								if (inputHit.status === "hit") return { status: "completed", ...inputHit.result };
+								signal.throwIfAborted();
+								if (options.admitSignal?.aborted) return { status: "cancelled", reason: "released" };
+								if (this.poolVersion !== inputs.poolVersion) continue;
+							}
+						}
+						entry = direct.running.find(({ entry: candidate }) => candidate.route.fingerprint === route.fingerprint)?.entry;
 						if (entry) {
 							coalesced = true;
 							break;
@@ -1859,16 +1909,23 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			const ctx = this.createQueryContext();
 			while (key && this.limits().maxEntries) {
 				signal.throwIfAborted();
-				const scan = this.scanCandidates(call, key, true, undefined, ctx, true);
+				const direct = this.scanCandidates(call, key, "direct", undefined, ctx, true);
 				let busyExclusive: Entry<Output> | undefined;
-				if (scan.ready.length) {
-					const readyOutcome = await this.consumeReady(scan.ready, call, key, signal, true, undefined, ctx);
+				if (direct.ready.length) {
+					const readyOutcome = await this.consumeReady(direct.ready, call, key, signal, true, undefined, ctx);
 					if (readyOutcome.status === "hit") return readyOutcome.result;
 					busyExclusive = readyOutcome.busyExclusive;
-					if (this.poolVersion !== scan.poolVersion) continue;
+					if (this.poolVersion !== direct.poolVersion) continue;
 				}
-				if (scan.running.length) {
-					const runOutcome = await this.waitForRunningCandidate(scan.running, call, key, signal, ctx);
+				const inputs = this.scanCandidates(call, key, "inputs", undefined, ctx, true);
+				if (inputs.ready.length) {
+					const inputOutcome = await this.consumeReady(inputs.ready, call, key, signal, true, undefined, ctx);
+					if (inputOutcome.status === "hit") return inputOutcome.result;
+					busyExclusive ??= inputOutcome.busyExclusive;
+					if (this.poolVersion !== inputs.poolVersion) continue;
+				}
+				if (direct.running.length) {
+					const runOutcome = await this.waitForRunningCandidate(direct.running, call, key, signal, ctx);
 					if (runOutcome.status === "hit") return runOutcome.result;
 					if (runOutcome.status === "waited") continue;
 					busyExclusive ??= runOutcome.busyExclusive;
@@ -1883,7 +1940,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					await waitForCompletion(opening, signal);
 					continue;
 				}
-				if (this.poolVersion !== scan.poolVersion) continue;
+				if (this.poolVersion !== direct.poolVersion) continue;
 				break;
 			}
 			const knownUnadoptable =

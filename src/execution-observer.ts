@@ -790,6 +790,7 @@ export interface TraceTail extends AsyncDisposable {
 	readonly listedPaths?: ReadonlySet<string>;
 	readonly writtenPaths?: ReadonlySet<string>;
 	readonly createdDirs?: ReadonlySet<string>;
+	readonly projectedExecIds?: ReadonlySet<bigint>;
 	readonly records: readonly TraceFile[];
 	readonly index?: TraceTailIndex;
 	journal(pid: number): readonly BinaryRecord[] | undefined;
@@ -866,6 +867,7 @@ export function traceTail(
 	const incompleteReasons = new Set<string>();
 	const writtenPaths = new Set<string>();
 	const createdDirs = new Set<string>();
+	const projectedExecIds = new Set<bigint>();
 	const readPaths = new Set<string>();
 	const listedPaths = new Set<string>();
 	const liveStats = new Map<string, StatObservation>();
@@ -1055,7 +1057,6 @@ export function traceTail(
 				fileIoctl(record) ||
 				(ok && unsafeCalls.has(record.name)) ||
 				(semanticRoots.length > 0 &&
-					record.name !== "copy_file_range" &&
 					OVERLAY_SEMANTIC_ERRNOS.includes(record.result ?? 0) &&
 					Boolean(record.paths?.some((p) => semanticRoots.some((r) => containsLogicalPath(r, p)))))
 			) {
@@ -1136,6 +1137,8 @@ export function traceTail(
 				if (record.child) members.add(record.child);
 			}
 			appendGrouped(files, record.pid, record);
+			if (record.name === "image" && record.beforeExec?.projectedElf && record.beforeExec.projectedExecId !== undefined)
+				projectedExecIds.add(record.beforeExec.projectedExecId);
 			if (record.child) parents.set(record.child, record.pid);
 			if (record.name === "image" && record.previous && record.previous !== record.pid)
 				replaced.add(record.previous);
@@ -1166,6 +1169,7 @@ export function traceTail(
 		listedPaths,
 		writtenPaths,
 		createdDirs,
+		projectedExecIds,
 		get unsafe() {
 			return (
 				unsafe ||
@@ -1896,7 +1900,6 @@ export async function observeExecution(
 			unsupported(name);
 		if (
 			roots.length &&
-			name !== "copy_file_range" &&
 			OVERLAY_SEMANTIC_ERRNOS.includes(result ?? 0) &&
 			(paths?.some((x) => relative(x) !== undefined) ||
 				(xattrWriteTarget !== undefined && relative(xattrWriteTarget) !== undefined))

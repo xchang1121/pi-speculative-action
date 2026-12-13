@@ -291,6 +291,7 @@ function sealEffectTransaction<Output>(
 		computationDependencies:
 			branch.computationDependencies && Object.freeze([...branch.computationDependencies]),
 		validate: validateAndCommit ?? branch.validate?.bind(branch),
+		canReconstruct: shared ? branch.canReconstruct?.bind(branch) : undefined,
 		reconstruct: branch.reconstruct?.bind(branch),
 		commit: branch.commit.bind(branch),
 		dispose: branch.dispose.bind(branch),
@@ -349,6 +350,8 @@ function sealEffectTransaction<Output>(
 			if (validationPromise === pending) validationPromise = undefined;
 		}
 	};
+	const canQuery = () =>
+		!lifecycle.sealed && ["sealed", "validating", "validated", "committed"].includes(attempt.stateValue);
 	const transaction: EffectTransaction<Output> = {
 		...sealed,
 		transactionID: attempt.id,
@@ -375,15 +378,15 @@ function sealEffectTransaction<Output>(
 					));
 				}
 			: undefined,
+		canReconstruct:
+			shared && sealed.reconstruct && sealed.canReconstruct
+				? (request) => canQuery() && sealed.canReconstruct!(request)
+				: undefined,
 		reconstruct:
 			shared && sealed.reconstruct
 				? async (request) => {
 						// Borrowing sealed inputs grants no commit authority; freshness is checked after evaluation.
-						if (
-							lifecycle.sealed ||
-							!["sealed", "validating", "validated", "committed"].includes(attempt.stateValue)
-						)
-							return undefined;
+						if (!canQuery()) return undefined;
 						const task = Promise.resolve()
 							.then(() => sealed.reconstruct!(request))
 							.then(async (result) => {

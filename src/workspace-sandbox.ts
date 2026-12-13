@@ -1408,6 +1408,8 @@ export interface SandboxDirectoryChange extends SandboxChangeTarget {
 	readonly operation?: "mkdir" | "copy_up";
 	readonly before?: SandboxDirectoryState;
 	readonly after?: SandboxDirectoryState;
+	/** Exact entriesDigest observed by readdir (including adopted ancestor deltas, excluding uncommitted current-step writes). */
+	readonly listedEntriesDigest?: Sha256Digest;
 }
 export interface SandboxSymlinkChange extends SandboxChangeTarget {
 	readonly kind: "symlink";
@@ -4222,21 +4224,51 @@ export class WorkspaceSandboxService {
 					}),
 				readdir: (logical) =>
 					track(async () => {
-						const { file } = await directoryInput(logical);
-						const names = new Set(
-							await readFilesystemDirectory(file, view)
-								.then((entries) => entries.map((entry) => entry.name))
-								.catch((error) => {
-									if (isMissing(error) && !workspace) return [];
-									throw error;
-								}),
-						);
+						const { file, key, before } = await directoryInput(logical);
+						const rawEntries = await readFilesystemDirectory(file, view).catch((error) => {
+							if (isMissing(error) && !workspace) return [];
+							throw error;
+						});
+						const dirPath = path.resolve(logical);
+						const baselineEntries = new Map<string, FilesystemTypeEvidence & { readonly name: string }>();
+						for (const entry of rawEntries) baselineEntries.set(entry.name, entry);
 						if (!workspace) {
-							const dirPath = path.resolve(logical);
-							if (overlay)
-								for (const entry of overlay.values())
-									if (entry.created && entry.target && path.dirname(entry.target) === dirPath)
-										names.add(path.basename(entry.target));
+							if (overlay) {
+								for (const entry of overlay.values()) {
+									if (entry.created && entry.target && path.dirname(entry.target) === dirPath) {
+										const name = path.basename(entry.target);
+										if (baselineEntries.has(name)) throw LINKED_INPUT;
+										baselineEntries.set(name, {
+											name,
+											isFile: () => true,
+											isDirectory: () => false,
+											isSymbolicLink: () => false,
+											isSocket: () => false,
+											isFIFO: () => false,
+											isCharacterDevice: () => false,
+											isBlockDevice: () => false,
+										});
+									}
+								}
+							}
+						} else {
+							for (const change of changes.values()) {
+								if (!change.validationOnly && change.before === undefined && path.dirname(change.target) === dirPath) {
+									baselineEntries.delete(path.basename(change.target));
+								}
+							}
+						}
+						if (before) {
+							const expectedDigest = directoryEntriesDigest([...baselineEntries.values()]);
+							const current = changes.get(key);
+							if (current?.kind === "directory") {
+								if (current.listedEntriesDigest && current.listedEntriesDigest !== expectedDigest)
+									throw new Error(`Workspace directory changed during execution: ${current.resource}`);
+								if (!current.listedEntriesDigest) record(key, { ...current, listedEntriesDigest: expectedDigest });
+							}
+						}
+						const names = new Set(baselineEntries.keys());
+						if (!workspace) {
 							for (const change of changes.values())
 								if (!change.validationOnly && path.dirname(change.target) === dirPath)
 									names.add(path.basename(change.target));
@@ -7633,8 +7665,13 @@ export function matchesSandboxBaseline(
 	change: SandboxWorkspaceChange,
 	state: SandboxBaselineState | undefined,
 ): boolean {
-	if (change.kind === "directory")
-		return change.validationOnly ? !!state === !!change.before : sameSandboxState(state, change.before);
+	if (change.kind === "directory") {
+		if (!change.validationOnly) return sameSandboxState(state, change.before);
+		if (!!state !== !!change.before) return false;
+		if (change.listedEntriesDigest !== undefined)
+			return Boolean(state && "entriesDigest" in state && state.entriesDigest === change.listedEntriesDigest);
+		return true;
+	}
 	if (change.kind === "symlink")
 		return sameSandboxState(state, change.before !== undefined ? { linkTarget: change.before } : undefined);
 	return sameSandboxState(state, change.before && { content: change.before, mode: change.beforeMode ?? 0 });

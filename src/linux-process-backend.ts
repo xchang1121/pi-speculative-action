@@ -3463,6 +3463,7 @@ export class LinuxProcessReuseBackend {
 							completedObservation
 								? Promise.resolve(completedObservation)
 								: (async () => {
+										const traceSnap = await tail.read();
 										let gitEphemeral: Set<string> | undefined;
 										if (session.gitDirectory) {
 											const gitRel = path.posix.relative(session.sourceRoot, session.gitDirectory);
@@ -3473,10 +3474,9 @@ export class LinuxProcessReuseBackend {
 											const isGitPath = (target: string) =>
 												pathContains(session.gitDirectory!, target) ||
 												Boolean(sandboxGitDir && pathContains(sandboxGitDir, target));
-											const snap = await tail.read();
-											if (snap.writes.some((w) => w.paths?.some(isGitPath))) {
+											if (traceSnap.writes.some((w) => w.paths?.some(isGitPath))) {
 												const candidates = await findEphemeralSubtreeWrites(
-													snap,
+													traceSnap,
 													speculativeConfig().processReuse.stableDevices,
 													domain ? { pid: domain.pid, start: 0 } : undefined,
 													session.signal,
@@ -3511,7 +3511,10 @@ export class LinuxProcessReuseBackend {
 												}
 											}
 										}
-										const restoredExecs = await session.restoredExecs.read(session.interposition);
+										const restoredExecs = await session.restoredExecs.read(
+											session.interposition,
+											traceSnap.projectedExecIds,
+										);
 										const enclosingCreatedDirs = domain
 											? (await domain.parentTrace.read()).createdDirs
 											: undefined;
@@ -5132,7 +5135,7 @@ async function rememberLiveWorkspaceFiles(
 		signal,
 	);
 }
-const PSEUDO_VOLATILE_PATHS = ["/proc", "/sys", "/dev", "/run"] as const;
+const PSEUDO_VOLATILE_PATHS = ["/proc", "/sys", "/dev"] as const;
 const POSIX_STICKY_BIT = 0o1000n;
 const POSIX_GROUP_OTHER_WRITE_BITS = 0o022n;
 function isPseudoVolatilePath(target: string): boolean {
@@ -5218,6 +5221,32 @@ async function captureDependencies(
 			};
 		},
 	);
+	const hostAbsenceAncestor = sharedWalk(
+		async (target: string): Promise<{ readonly needsContinuity: boolean } | undefined> => {
+			if (containsAnyFilesystemPath(volatilePaths, target) && (hostStartVersion === undefined || isPseudoVolatilePath(target)))
+				return;
+			for (let current = path.dirname(target); ; current = path.dirname(current)) {
+				const statResult = await hostEntry(current).catch((error) => {
+					if (missing(error)) return undefined;
+					const code = (error as NodeJS.ErrnoException | undefined)?.code;
+					if (code === "ENOTDIR") return undefined;
+					if (code === "EACCES" || code === "EPERM") return "denied" as const;
+					throw error;
+				});
+				if (statResult === "denied") return;
+				if (statResult) {
+					if (!statResult.info.isDirectory()) return;
+					const checked = await hostInput(current);
+					if (!checked) return;
+					return {
+						needsContinuity: checked.needsContinuity || containsAnyFilesystemPath(volatilePaths, target),
+					};
+				}
+				const parent = path.dirname(current);
+				if (parent === current) return;
+			}
+		},
+	);
 	type CapturedHostObject = {
 		readonly dependency: DynamicDependency | undefined;
 		readonly borrowedFrom?: bigint;
@@ -5226,37 +5255,30 @@ async function captureDependencies(
 	};
 	const hostObject = sharedWalk(
 		async ([physical, role, listed, absent, safe, deniedAbsent]: readonly [string, DependencyRole, boolean, boolean, boolean, boolean]): Promise<CapturedHostObject> => {
-			const resolved = safe && !absent ? await hostInput(physical) : undefined;
-			const captured = resolved?.captured;
-			const needsContinuity = resolved?.needsContinuity === true;
-			if (captured?.info.isFile() && hostStartVersion !== undefined && !needsContinuity) {
-				const cached = session.hostFileCache.get(physical);
-				if (cached && cached.dev === captured.info.dev && cached.ino === captured.info.ino) {
-					const dependency = cached.dependency.role === role ? cached.dependency : { ...cached.dependency, role };
-					return { dependency, borrowedFrom: cached.observedVersion, info: captured.info, needsContinuity };
+			if (!safe) return { dependency: undefined };
+			if (!absent) {
+				const resolved = await hostInput(physical);
+				const captured = resolved?.captured;
+				const needsContinuity = resolved?.needsContinuity === true;
+				if (captured?.info.isFile() && hostStartVersion !== undefined && !needsContinuity) {
+					const cached = session.hostFileCache.get(physical);
+					if (cached && cached.dev === captured.info.dev && cached.ino === captured.info.ino) {
+						const dependency = cached.dependency.role === role ? cached.dependency : { ...cached.dependency, role };
+						return { dependency, borrowedFrom: cached.observedVersion, info: captured.info, needsContinuity };
+					}
 				}
-			}
-			if (absent || captured) {
-				const dependency = await captureHostObjectDependency(physical, slash(physical), role, listed, captured?.info, hostReads);
-				return { dependency, info: captured?.info, needsContinuity };
-			}
-			if (
-				deniedAbsent &&
-				safe &&
-				(!containsAnyFilesystemPath(volatilePaths, physical) ||
-					(hostStartVersion !== undefined && !isPseudoVolatilePath(physical)))
-			) {
+				if (captured) {
+					const dependency = await captureHostObjectDependency(physical, slash(physical), role, listed, captured.info, hostReads);
+					return { dependency, info: captured.info, needsContinuity };
+				}
+				if (!deniedAbsent) return { dependency: undefined };
 				const missingOnHost = await hostEntry(physical).then(() => false, (error) => missing(error));
-				const parent = missingOnHost ? await hostInput(path.dirname(physical)) : undefined;
-				if (parent) {
-					const dependency = await captureHostObjectDependency(physical, slash(physical), role, false, undefined, hostReads);
-					return {
-						dependency,
-						needsContinuity: parent.needsContinuity || containsAnyFilesystemPath(volatilePaths, physical),
-					};
-				}
+				if (!missingOnHost) return { dependency: undefined };
 			}
-			return { dependency: undefined };
+			const ancestor = await hostAbsenceAncestor(physical);
+			if (!ancestor) return { dependency: undefined };
+			const dependency = await captureHostObjectDependency(physical, slash(physical), role, false, undefined, hostReads);
+			return { dependency, needsContinuity: ancestor.needsContinuity };
 		},
 		([physical, role, listed, absent, safe, deniedAbsent]) =>
 			`${role}\0${listed ? 1 : 0}\0${absent ? 1 : 0}\0${safe ? 1 : 0}\0${deniedAbsent ? 1 : 0}\0${physical}`,
@@ -6244,10 +6266,13 @@ class RestoredExecReader {
 	private readonly records = new Map<bigint, RestoredExecEntry>();
 	private revoked = false;
 	private tail: Promise<void> = Promise.resolve();
-	read(interposition: string | undefined): Promise<Map<bigint, RestoredExecEntry>> {
+	read(
+		interposition: string | undefined,
+		execIds?: ReadonlySet<bigint>,
+	): Promise<Map<bigint, RestoredExecEntry>> {
 		if (!interposition) return Promise.resolve(new Map());
 		const filePath = `${interposition}.route.restored`;
-		const next = this.tail.then(() => this.advance(filePath));
+		const next = this.tail.then(() => this.advance(filePath, execIds));
 		this.tail = next.then(
 			() => undefined,
 			() => undefined,
@@ -6260,7 +6285,10 @@ class RestoredExecReader {
 		this.pending = "";
 		return new Map();
 	}
-	private async advance(filePath: string): Promise<Map<bigint, RestoredExecEntry>> {
+	private async advance(
+		filePath: string,
+		execIds?: ReadonlySet<bigint>,
+	): Promise<Map<bigint, RestoredExecEntry>> {
 		if (this.filePath && this.filePath !== filePath) return this.revoke();
 		this.filePath = filePath;
 		if (this.revoked) return new Map();
@@ -6308,6 +6336,14 @@ class RestoredExecReader {
 						this.records.set(execId, { pid, previous });
 					}
 				}
+			}
+			if (execIds) {
+				const subset = new Map<bigint, RestoredExecEntry>();
+				for (const execId of execIds) {
+					const entry = this.records.get(execId);
+					if (entry) subset.set(execId, entry);
+				}
+				return subset;
 			}
 			return new Map(this.records);
 		} catch {
