@@ -1418,9 +1418,13 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			const key = await this.hooks.key(call, true);
 			if (key) this.actorPending.set(key.key, (this.actorPending.get(key.key) ?? 0) + 1);
 			try {
+			const actorEffect = key && (this.hooks.effect?.(key) ?? key.semantics?.effect);
+			const needsInputs = actorEffect === undefined || actorEffect === "observation";
 			const actorRoute =
-				key && this.limits().maxEntries ? await this.hooks.route(call, key, signal).catch(() => undefined) : undefined;
-			const includeInputs = actorRoute?.separateAuthoritative !== true;
+				key && this.limits().maxEntries && needsInputs
+					? await this.hooks.route(call, key, signal).catch(() => undefined)
+					: undefined;
+			const includeInputs = needsInputs && actorRoute?.separateAuthoritative !== true;
 			const exhausted = new Set<Entry<Output> | string>();
 			const skipped = new Set<Entry<Output>>();
 			while (key && this.limits().maxEntries) {
