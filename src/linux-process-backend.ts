@@ -2482,6 +2482,7 @@ export class LinuxProcessReuseBackend {
 			domain,
 			metadata,
 			workspaceDomain,
+			validationCache: createSharedValidationCache(),
 			resources,
 			privateStructure,
 		};
@@ -4054,13 +4055,20 @@ export class LinuxProcessReuseBackend {
 						validation: {
 							resolvePath: (logicalPath) => projection.toPhysical(logicalPath),
 							acceptedTaints: acceptedReplayTaints(),
-							...(!session && validationCache && parentProof && !parentProof.reason
+							...(session
 								? {
-										sharedCache: validationCache,
-										cacheVersion: () => parentProof.version(),
-										cacheChanges: (since, inputs) => parentProof.changes(since, inputs),
+										sharedCache: session.validationCache,
+										cacheVersion: () => (session.domain.closed ? undefined : session.domain.version()),
+										cacheChanges: (since, inputs) =>
+											session.domain.closed ? undefined : session.domain.changes(since, inputs),
 									}
-								: {}),
+								: validationCache && parentProof && !parentProof.reason
+									? {
+											sharedCache: validationCache,
+											cacheVersion: () => parentProof.version(),
+											cacheChanges: (since, inputs) => parentProof.changes(since, inputs),
+										}
+									: {}),
 							...(session
 								? {
 										readView: (physical: string) =>
