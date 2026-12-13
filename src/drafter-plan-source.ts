@@ -105,6 +105,8 @@ export function createDrafterPlanSource(
 		onToolCall?: (call: AgentToolCall) => void,
 		continuation?: boolean,
 		branchCount?: number,
+		branchGroup?: string,
+		branchIndex?: number,
 	) => {
 		signal.throwIfAborted();
 		const maxOutput = batch.budgetPolicy.drafterMaxOutputTokens;
@@ -117,6 +119,8 @@ export function createDrafterPlanSource(
 			...(onToolCall ? { onToolCall } : {}),
 			...(continuation ? { continuation: true } : {}),
 			...(branchCount !== undefined ? { branchCount } : {}),
+			...(branchGroup !== undefined ? { branchGroup } : {}),
+			...(branchIndex !== undefined ? { branchIndex } : {}),
 		};
 		const forced = !options.reasoning && force
 			? { onPayload: forceToolChoice(options.onPayload, force === true ? undefined : force) }
@@ -175,6 +179,8 @@ export function createDrafterPlanSource(
 		allowCascade = true,
 		llmSignal?: AbortSignal,
 		branchCount = 1,
+		branchGroup?: string,
+		branchIndex?: number,
 	): Promise<void> => {
 		const requestSignal =
 			signal && llmSignal ? AbortSignal.any([signal, llmSignal]) : (llmSignal ?? signal ?? turn.signal);
@@ -226,6 +232,8 @@ export function createDrafterPlanSource(
 				enqueueCall,
 				depth > 0,
 				branchCount,
+				branchGroup,
+				branchIndex,
 			);
 			if (!message) {
 				await issueChain;
@@ -340,9 +348,12 @@ export function createDrafterPlanSource(
 				[...results],
 			);
 		continued.set(contKey, { branches, context });
+		const batchGroupID = `${turn.startInput.turnID}:${group}:${contKey}`;
 		await Promise.all(
-			Array.from({ length: branches - startIndex }, (_, offset) => {
+			Array.from({ length: branches - startIndex }, async (_, offset) => {
 				const index = startIndex + offset;
+				if (branches > 1 && index > 0) await new Promise<void>((resolve) => setImmediate(resolve));
+				if (effectiveLlmSignal.aborted || refuted?.aborted) return;
 				const temp =
 					temperature !== undefined
 						? temperature
@@ -361,6 +372,8 @@ export function createDrafterPlanSource(
 					false,
 					effectiveLlmSignal,
 					branches,
+					branches > 1 ? batchGroupID : undefined,
+					branches > 1 ? index : undefined,
 				);
 			}),
 		);
@@ -371,9 +384,12 @@ export function createDrafterPlanSource(
 			const batch = await prepare(turn);
 			if (!batch || turn.signal.aborted) return;
 			const count = clampCandidateLimit(turn.settings.candidateLimit ?? DEFAULTS.candidateLimit);
+			const rootBatchID = `${input.sessionID}:root:${turn.startInput.turnID}`;
 			await Promise.all(
-				Array.from({ length: count }, (_, index) =>
-					draft(
+				Array.from({ length: count }, async (_, index) => {
+					if (count > 1 && index > 0) await new Promise<void>((resolve) => setImmediate(resolve));
+					if (turn.signal.aborted) return;
+					return draft(
 						turn,
 						{ ...batch, options: { ...batch.options, temperature: drafterRequestTemperature(index, count, batch.budgetPolicy) } },
 						turn.signal,
@@ -382,8 +398,10 @@ export function createDrafterPlanSource(
 						true,
 						undefined,
 						count,
-					),
-				),
+						count > 1 ? rootBatchID : undefined,
+						count > 1 ? index : undefined,
+					);
+				}),
 			);
 		},
 		async peers(turn, source, peers) {

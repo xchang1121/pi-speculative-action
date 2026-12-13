@@ -5323,7 +5323,91 @@ async function captureDependencies(
 	const liveInputCandidates: { readonly logical: string; readonly physical: string; readonly expectedDigest: Sha256Digest }[] = [];
 	const seenLiveInputs = new Set<string>();
 	while (pending.length) {
-		const wave = pending.splice(0, pending.length);
+		const rawWave = pending.splice(0, pending.length);
+		const wave: typeof rawWave = [];
+		for (const item of rawWave) {
+			if (item.role !== "metadata" || coverage || hasContentAddressed || item.path.split("/").includes("..")) {
+				wave.push(item);
+				continue;
+			}
+			const observedPath = path.resolve(item.path);
+			if (containsAnyFilesystemPath(session.deniedPaths, observedPath)) {
+				taints.add("escaped_sandbox");
+				incompleteReasons.add(`denied:${observedPath}`);
+				continue;
+			}
+			const physical =
+				pathContains(session.sourceRoot, observedPath) &&
+				!(session.gitDirectory && pathContains(session.gitDirectory, observedPath))
+					? (session.projection.toPhysical(observedPath) ?? observedPath)
+					: observedPath;
+			if (own.has(physical) && !external.before.has(physical)) continue;
+			const special = classifyObservedSpecialPath(observedPath, processReuseCfg, false);
+			if (special) {
+				if (special !== "ignored") taints.add(special);
+				continue;
+			}
+			const { role, path: _path, afterWrite, ...metadata } = item;
+			const depPath = session.projection.isWorkspacePhysical(physical)
+				? session.projection.toLogical(physical)
+				: slash(physical);
+			if (external.before.has(depPath)) {
+				wave.push(item);
+				continue;
+			}
+			const depPhysical = session.projection.toPhysical(depPath);
+			const rel = depPhysical && relativeFilesystemPath(snapshot.root, depPhysical);
+			const inWorkspace =
+				Boolean(depPhysical) &&
+				rel !== undefined &&
+				!session.workspace.observationExcludes.includes(rel.split(path.sep)[0]!);
+			let resolvedDep: DynamicDependency = { ...metadata, kind: role, path: depPath };
+			if (inWorkspace) {
+				if (changed.has(depPath) || checkpointWritten.has(depPath)) {
+					wave.push(item);
+					continue;
+				}
+				const entry = snapshot.entries.get(rel!);
+				if (!entry && created.has(depPhysical!)) {
+					wave.push(item);
+					continue;
+				}
+				if (parentWrites.has(depPhysical!) && entry?.kind === "directory" && entry.observed) {
+					resolvedDep = {
+						...resolvedDep,
+						digest: filesystemObservationDigest(
+							session.workspace.projectMetadata?.(entry.observed) ?? entry.observed,
+							resolvedDep.fields,
+						),
+					};
+				} else if (entry && "observed" in entry && entry.observed && selfOpenedOrListed.has(depPath)) {
+					const fields = resolvedDep.fields ?? FILESYSTEM_OBSERVATION_FIELDS;
+					if (fields.includes("atimeNs")) {
+						const projected = session.workspace.projectMetadata?.(entry.observed) ?? entry.observed;
+						if (
+							(projected.atimeNs <= projected.mtimeNs || projected.atimeNs <= projected.ctimeNs) &&
+							filesystemObservationDigest(projected, resolvedDep.fields) === resolvedDep.digest
+						) {
+							taints.add("clock");
+							const nonAtimeFields = fields.filter((field) => field !== "atimeNs");
+							resolvedDep = {
+								...resolvedDep,
+								fields: nonAtimeFields,
+								digest: filesystemObservationDigest(projected, nonAtimeFields),
+							};
+						}
+					}
+				}
+			}
+			const identity = dynamicDependencyIdentity(resolvedDep);
+			if (afterWrite) {
+				if (!dependencies.has(identity)) {
+					dependencies.set(identity, undefined);
+					afterWriteMetadataTargets.set(identity, depPath);
+				}
+			} else add(resolvedDep);
+		}
+		if (!wave.length) continue;
 		const walkedWave = await mapFilesystem(wave, async (item) => {
 			const absent = item.role !== "metadata" && item.lookupFailure === "ENOENT";
 			const follow = item.role !== "metadata" || item.followSymlinks;

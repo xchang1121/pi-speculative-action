@@ -2537,9 +2537,14 @@ static int respond(struct pi_domain_packet *message, const struct ucred *peer, p
      * append more, but cannot make the sampled prefix incomplete. */
     for (unsigned attempt = 0;
          group->event_count < state.metadata_records && attempt < PI_DOMAIN_DRAIN_ATTEMPTS;
-         attempt++)
-      if (ring_buffer__consume(events) < 0)
+         attempt++) {
+      int consumed = ring_buffer__consume(events);
+      if (consumed < 0)
         return EIO;
+      if (consumed == 0 && group->event_count < state.metadata_records &&
+          ring_buffer__poll(events, 1) < 0 && errno != EINTR)
+        return EIO;
+    }
     if (group->event_count < state.metadata_records)
       return EAGAIN;
     message->count = 4;
