@@ -73,7 +73,7 @@ index 96309ec..f30b2a3 100644
          if policy.workdir.is_none() {
              return Err(anyhow!("--dry-run requires --workdir"));
 diff --git a/crates/sandlock-core/src/chroot/dispatch.rs b/crates/sandlock-core/src/chroot/dispatch.rs
-index 6e4ab93..e8f78ac 100644
+index 6e4ab93..3d99f25 100644
 --- a/crates/sandlock-core/src/chroot/dispatch.rs
 +++ b/crates/sandlock-core/src/chroot/dispatch.rs
 @@ -47,19 +47,20 @@
@@ -2317,13 +2317,13 @@ index 6e4ab93..e8f78ac 100644
 +            unsafe { libc::fstatfs(fd, &mut filesystem) == 0 }
          } else {
 -            read_and_resolve(notif, notif_fd, ctx, 0, 1)
-+            path_cstr(path, libc::EINVAL)
-+                .is_ok_and(|name| unsafe { libc::statfs(name.as_ptr(), &mut filesystem) == 0 })
-         };
+-        };
 -        let (_, host_path, vp) = match resolved {
 -            Ok(r) => r,
 -            Err(a) => return a,
--        };
++            path_cstr(path, libc::EINVAL)
++                .is_ok_and(|name| unsafe { libc::statfs(name.as_ptr(), &mut filesystem) == 0 })
+         };
 -        if !ctx.can_write(&vp) { return NotifAction::Errno(libc::EACCES); }
 -        let uid = notif.data.args[2] as u32;
 -        let gid = notif.data.args[3] as u32;
@@ -2478,8 +2478,7 @@ index 6e4ab93..e8f78ac 100644
 +            && values[10].div_euclid(1_000_000_000) - source[10].div_euclid(1_000_000_000) < 86400);
 +        for index in [2, 4, 5, 6, 7, 8, 9, 10, 11, 12] {
 +            if values[index] == before[index] && (index != 9 || unchanged) || index == 10 && copied_access { values[index] = source[index]; }
-         }
--        return exec_on_host(|p| unsafe { libc::truncate(p, length) }, &host_path);
++        }
 +        values[0] = source[0]; values[1] = source[1]; values[13] = source[13];
 +        values[3] = if unchanged_dir { source[3] } else { (source[3] + values[3] - before[3]).max(0) };
 +        unchanged_dir
@@ -2514,7 +2513,8 @@ index 6e4ab93..e8f78ac 100644
 +        state.stx_size = fields[7] as _; state.stx_blksize = fields[8] as _; state.stx_blocks = fields[9] as _;
 +        for (stamp, value) in [&mut state.stx_atime, &mut state.stx_mtime, &mut state.stx_ctime, &mut state.stx_btime].into_iter().zip(&fields[10..]) {
 +            stamp.tv_sec = value.div_euclid(1_000_000_000) as _; stamp.tv_nsec = value.rem_euclid(1_000_000_000) as _;
-+        }
+         }
+-        return exec_on_host(|p| unsafe { libc::truncate(p, length) }, &host_path);
 +        unchanged_dir
      }
 -
@@ -2588,7 +2588,7 @@ index 6e4ab93..e8f78ac 100644
  pub(crate) async fn handle_chroot_stat(
      notif: &SeccompNotif,
      _chroot_state: &Arc<Mutex<ChrootState>>,
-@@ -1496,98 +2596,216 @@ pub(crate) async fn handle_chroot_stat(
+@@ -1496,110 +2596,228 @@ pub(crate) async fn handle_chroot_stat(
      ctx: &ChrootCtx<'_>,
  ) -> NotifAction {
      let nr = notif.data.nr as i64;
@@ -2623,22 +2623,11 @@ index 6e4ab93..e8f78ac 100644
 +            .and_then(|p| try_resolve_relative_simple_fd(notif, dirfd, p, ctx, flags & libc::AT_SYMLINK_NOFOLLOW != 0, true))
      } else {
 -        read_and_resolve_existing(notif, notif_fd, ctx, 0, 1)
--    };
++        None
+     };
 -    let (_, host_path, vp) = match resolved {
 -        Ok(r) => r,
 -        Err(a) => return a,
--    };
--    if !ctx.can_read(&vp) { return NotifAction::Errno(libc::EACCES); }
--
--    let real_path = match cow_resolve(cow_state, &host_path).await {
--        Ok(p) => p,
--        Err(a) => return a,
-+        None
-     };
--
--    if nr == libc::SYS_faccessat || nr == crate::arch::SYS_FACCESSAT2 {
--        return if real_path.exists() || real_path.is_symlink() {
--            NotifAction::ReturnValue(0)
 +    let mut prebuilt_full: Option<String> = None;
 +    let held_fd = if is_empty_held {
 +        Some(dirfd as i32)
@@ -2698,8 +2687,7 @@ index 6e4ab93..e8f78ac 100644
 +        if !ctx.can_read(&vp) { return NotifAction::Errno(libc::EACCES); }
 +        let (real_path, cow_overridden) = if ctx.is_mounted(&vp) {
 +            (host_path.clone(), false)
-         } else {
--            NotifAction::Errno(libc::ENOENT)
++        } else {
 +            let cs = cow_state.lock().await;
 +            if let Some(ref cow) = cs.branch {
 +                let host_str = host_path.to_string_lossy();
@@ -2711,51 +2699,28 @@ index 6e4ab93..e8f78ac 100644
 +                    }
 +                } else { (host_path.clone(), false) }
 +            } else { (host_path.clone(), false) }
-         };
++        };
 +        if !cow_overridden {
 +            opath_pin = resolved_fd;
 +        }
 +        (real_path, mounted_device(ctx, &host_path, &vp, flags & libc::AT_SYMLINK_NOFOLLOW == 0))
-+    };
+     };
+-    if !ctx.can_read(&vp) { return NotifAction::Errno(libc::EACCES); }
 +    if access {
 +        return exec_on_host(|path| unsafe { libc::faccessat(libc::AT_FDCWD, path, notif.data.args[2] as i32, flags) }, &real_path);
-     }
--
--    stat_and_write(notif, notif_fd, &real_path)
--}
--
--// ============================================================
--// statx handler
--// ============================================================
--
--pub(crate) async fn handle_chroot_statx(
--    notif: &SeccompNotif,
--    _chroot_state: &Arc<Mutex<ChrootState>>,
--    cow_state: &Arc<Mutex<CowState>>,
--    notif_fd: RawFd,
--    ctx: &ChrootCtx<'_>,
--) -> NotifAction {
--    let dirfd = notif.data.args[0] as i64;
--    let path_ptr = notif.data.args[1];
--    let flags = notif.data.args[2] as i32;
--    let mask = notif.data.args[3] as u32;
--    let statxbuf_addr = notif.data.args[4];
--
--    // AT_EMPTY_PATH: stat the fd directly, no chroot path resolution needed.
--    if (flags & libc::AT_EMPTY_PATH) != 0 {
--        return NotifAction::Continue;
++    }
 +    let existing_fd = opath_pin.as_ref().map(|fd| fd.as_raw_fd());
 +    if extended {
 +        statx_and_write(notif, notif_fd, &real_path, existing_fd, flags, notif.data.args[3] as u32, device, ctx.metadata_image)
 +    } else {
 +        let target = notif.data.args[if descriptor { 1 } else { 2 }];
 +        stat_and_write(notif, notif_fd, &real_path, existing_fd, target, flags, device, ctx.metadata_image)
-     }
++    }
 +}
  
--    let path = match read_path(notif, path_ptr, notif_fd) {
--        Some(p) if !p.is_empty() => p,
--        _ => return NotifAction::Continue,
+-    let real_path = match cow_resolve(cow_state, &host_path).await {
+-        Ok(p) => p,
+-        Err(a) => return a,
 -    };
 +/// The mounted tree represents its source filesystem; FUSE's transport device is not a program input.
 +fn mounted_device(ctx: &ChrootCtx<'_>, host: &Path, virtual_path: &Path, follow: bool) -> Option<u64> {
@@ -2775,8 +2740,9 @@ index 6e4ab93..e8f78ac 100644
 +    (if follow { std::fs::metadata(path) } else { std::fs::symlink_metadata(path) }).ok().map(|state| state.dev())
 +}
  
--    let resolved = if (flags & libc::AT_SYMLINK_NOFOLLOW) != 0 {
--        resolve_chroot_path_nofollow(notif, dirfd, &path, ctx)
+-    if nr == libc::SYS_faccessat || nr == crate::arch::SYS_FACCESSAT2 {
+-        return if real_path.exists() || real_path.is_symlink() {
+-            NotifAction::ReturnValue(0)
 +/// FUSE overlay directories count their merged child directories, but its inode
 +/// cache can forget children between lookups. Count the actual view, including
 +/// new directories and whiteouts, instead of exposing that partial cache count.
@@ -2785,20 +2751,9 @@ index 6e4ab93..e8f78ac 100644
 +    if !metadata.is_fuse_dev(raw_dev, existing_fd, path) { return None; }
 +    let target = if let Some(fd) = existing_fd {
 +        CString::new(format!("/proc/self/fd/{}", fd)).ok()?
-     } else {
--        resolve_chroot_path_existing(notif, dirfd, &path, ctx)
--    };
--    let (host_path, vp) = match resolved {
--        Some(r) => r,
--        None => return NotifAction::Errno(libc::ENOENT),
--    };
--    if !ctx.can_read(&vp) { return NotifAction::Errno(libc::EACCES); }
--
--    let real_path = match cow_resolve(cow_state, &host_path).await {
--        Ok(p) => p,
--        Err(a) => return a,
++    } else {
 +        CString::new(path.as_os_str().as_encoded_bytes()).ok()?
-     };
++    };
 +    let base_flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
 +    let mut fd = unsafe { libc::open(target.as_ptr(), base_flags | libc::O_NOATIME, 0) };
 +    if fd < 0 && last_errno(libc::EIO) == libc::EPERM {
@@ -2833,7 +2788,8 @@ index 6e4ab93..e8f78ac 100644
 +                libc::fstatat(raw_dirfd, entry.d_name.as_ptr(), &mut child_st, libc::AT_SYMLINK_NOFOLLOW) == 0
 +                    && (child_st.st_mode & libc::S_IFMT) == libc::S_IFDIR
 +            }
-+        } else {
+         } else {
+-            NotifAction::Errno(libc::ENOENT)
 +            false
 +        };
 +        if is_dir { count += 1; }
@@ -2841,14 +2797,7 @@ index 6e4ab93..e8f78ac 100644
 +    unsafe { libc::closedir(dirp) };
 +    if failed { None } else { Some(count) }
 +}
- 
--    let c_path = match path_cstr(&real_path, libc::ENOENT) {
--        Ok(c) => c,
--        Err(a) => return a,
--    };
--    let mut stx_buf = vec![0u8; 256];
--    let ret = unsafe {
--        libc::syscall(libc::SYS_statx, libc::AT_FDCWD, c_path.as_ptr(), flags, mask, stx_buf.as_mut_ptr())
++
 +fn statx_and_write(notif: &SeccompNotif, notif_fd: RawFd, path: &Path, existing_fd: Option<RawFd>, flags: i32, mask: u32, device: Option<u64>, metadata: &MetadataImage) -> NotifAction {
 +    let mut state: libc::statx = unsafe { std::mem::zeroed() };
 +    let ret = if let Some(fd) = existing_fd {
@@ -2858,14 +2807,14 @@ index 6e4ab93..e8f78ac 100644
 +        let c_path = match path_cstr(path, libc::ENOENT) {
 +            Ok(c) => c,
 +            Err(a) => return a,
-+        };
+         };
 +        unsafe { libc::syscall(libc::SYS_statx, libc::AT_FDCWD, c_path.as_ptr(), flags, mask, &mut state) }
-     };
-     if ret < 0 {
-         return NotifAction::Errno(last_errno(libc::ENOENT));
++    };
++    if ret < 0 {
++        return NotifAction::Errno(last_errno(libc::ENOENT));
      }
  
--    if write_child_mem(notif_fd, notif.id, notif.pid, statxbuf_addr, &stx_buf).is_err() {
+-    stat_and_write(notif, notif_fd, &real_path)
 +    let raw_dev = libc::makedev(state.stx_dev_major, state.stx_dev_minor);
 +    let unchanged_dir = metadata.statx(&mut state);
 +    if let Some(device) = device {
@@ -2878,9 +2827,85 @@ index 6e4ab93..e8f78ac 100644
 +    }
 +    let bytes = unsafe { std::slice::from_raw_parts(&state as *const libc::statx as *const u8, std::mem::size_of::<libc::statx>()) };
 +    if write_child_mem(notif_fd, notif.id, notif.pid, notif.data.args[4], bytes).is_err() {
-         return NotifAction::Continue;
-     }
-     NotifAction::ReturnValue(0)
++        return NotifAction::Continue;
++    }
++    NotifAction::ReturnValue(0)
+ }
+ 
+ // ============================================================
+-// statx handler
++// readlink handler
+ // ============================================================
+ 
+-pub(crate) async fn handle_chroot_statx(
++pub(crate) async fn handle_chroot_readlink(
+     notif: &SeccompNotif,
+-    _chroot_state: &Arc<Mutex<ChrootState>>,
+-    cow_state: &Arc<Mutex<CowState>>,
+-    notif_fd: RawFd,
+-    ctx: &ChrootCtx<'_>,
+-) -> NotifAction {
+-    let dirfd = notif.data.args[0] as i64;
+-    let path_ptr = notif.data.args[1];
+-    let flags = notif.data.args[2] as i32;
+-    let mask = notif.data.args[3] as u32;
+-    let statxbuf_addr = notif.data.args[4];
+-
+-    // AT_EMPTY_PATH: stat the fd directly, no chroot path resolution needed.
+-    if (flags & libc::AT_EMPTY_PATH) != 0 {
+-        return NotifAction::Continue;
+-    }
+-
+-    let path = match read_path(notif, path_ptr, notif_fd) {
+-        Some(p) if !p.is_empty() => p,
+-        _ => return NotifAction::Continue,
+-    };
+-
+-    let resolved = if (flags & libc::AT_SYMLINK_NOFOLLOW) != 0 {
+-        resolve_chroot_path_nofollow(notif, dirfd, &path, ctx)
+-    } else {
+-        resolve_chroot_path_existing(notif, dirfd, &path, ctx)
+-    };
+-    let (host_path, vp) = match resolved {
+-        Some(r) => r,
+-        None => return NotifAction::Errno(libc::ENOENT),
+-    };
+-    if !ctx.can_read(&vp) { return NotifAction::Errno(libc::EACCES); }
+-
+-    let real_path = match cow_resolve(cow_state, &host_path).await {
+-        Ok(p) => p,
+-        Err(a) => return a,
+-    };
+-
+-    let c_path = match path_cstr(&real_path, libc::ENOENT) {
+-        Ok(c) => c,
+-        Err(a) => return a,
+-    };
+-    let mut stx_buf = vec![0u8; 256];
+-    let ret = unsafe {
+-        libc::syscall(libc::SYS_statx, libc::AT_FDCWD, c_path.as_ptr(), flags, mask, stx_buf.as_mut_ptr())
+-    };
+-    if ret < 0 {
+-        return NotifAction::Errno(last_errno(libc::ENOENT));
+-    }
+-
+-    if write_child_mem(notif_fd, notif.id, notif.pid, statxbuf_addr, &stx_buf).is_err() {
+-        return NotifAction::Continue;
+-    }
+-    NotifAction::ReturnValue(0)
+-}
+-
+-// ============================================================
+-// readlink handler
+-// ============================================================
+-
+-pub(crate) async fn handle_chroot_readlink(
+-    notif: &SeccompNotif,
+-    chroot_state: &Arc<Mutex<ChrootState>>,
++    chroot_state: &Arc<Mutex<ChrootState>>,
+     cow_state: &Arc<Mutex<CowState>>,
+     notif_fd: RawFd,
+     ctx: &ChrootCtx<'_>,
 @@ -1687,7 +2905,7 @@ pub(crate) async fn handle_chroot_readlink(
      // (needed because memfd-backed binaries would show "/memfd:sandlock-exec" otherwise).
      if path == format!("{}/exe", own_proc) {
@@ -3151,7 +3176,12 @@ index 6e4ab93..e8f78ac 100644
 -            } else {
 -                NotifAction::ReturnValue(0)
 -            }
--        }
++        let ret = unsafe { libc::syscall(nr, args[0], args[1], args[2], args[3], args[4]) };
++        if ret < 0 { return Err(NotifAction::Errno(last_errno(if writing { libc::EIO } else { libc::ENODATA }))); }
++        if !writing && !buffer.is_empty() && ret > 0 {
++            write_child_mem(notif_fd, notif.id, notif.pid, notif.data.args[buffer_index], &buffer[..ret as usize])
++                .map_err(|_| NotifAction::Errno(libc::EFAULT))?;
+         }
 -        XattrOp::Remove => {
 -            let name = match read_name() {
 -                Ok(n) => n,
@@ -3164,12 +3194,7 @@ index 6e4ab93..e8f78ac 100644
 -            } else {
 -                NotifAction::ReturnValue(0)
 -            }
-+        let ret = unsafe { libc::syscall(nr, args[0], args[1], args[2], args[3], args[4]) };
-+        if ret < 0 { return Err(NotifAction::Errno(last_errno(if writing { libc::EIO } else { libc::ENODATA }))); }
-+        if !writing && !buffer.is_empty() && ret > 0 {
-+            write_child_mem(notif_fd, notif.id, notif.pid, notif.data.args[buffer_index], &buffer[..ret as usize])
-+                .map_err(|_| NotifAction::Errno(libc::EFAULT))?;
-         }
+-        }
 -    }
 +        Ok(ret)
 +    }.await;
@@ -3233,10 +3258,7 @@ index 6e4ab93..e8f78ac 100644
 -        (mt.to_path_buf(), sub)
 -    } else {
 -        (ctx.root.to_path_buf(), full_path.clone())
-+    let host = match cow_resolve(cow_state, &host).await { Ok(path) => path, Err(action) => return action };
-+    let fd = match openat2_in_root(Path::new("/"), &host.to_string_lossy(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC, 0) {
-+        Ok(fd) => unsafe { OwnedFd::from_raw_fd(fd) }, Err(errno) => return NotifAction::Errno(errno),
-     };
+-    };
 -    let src_fd = match openat2_in_root(
 -        &chdir_root,
 -        &chdir_path,
@@ -3245,7 +3267,10 @@ index 6e4ab93..e8f78ac 100644
 -    ) {
 -        Ok(fd) => fd,
 -        Err(errno) => return NotifAction::Errno(errno),
--    };
++    let host = match cow_resolve(cow_state, &host).await { Ok(path) => path, Err(action) => return action };
++    let fd = match openat2_in_root(Path::new("/"), &host.to_string_lossy(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC, 0) {
++        Ok(fd) => unsafe { OwnedFd::from_raw_fd(fd) }, Err(errno) => return NotifAction::Errno(errno),
+     };
 -    // Record where the kernel actually landed, not what the child asked for:
 -    // symlinks and .. are already collapsed in the resolved fd.
 -    let resolved = std::fs::read_link(format!("/proc/self/fd/{}", src_fd)).ok();
@@ -3703,6 +3728,209 @@ index 6e4ab93..e8f78ac 100644
              processes,
          }
      }
+@@ -2511,3 +3311,202 @@ mod mount_ro_tests {
+         assert!(c.can_write(Path::new("/data/file")));
+     }
+ }
++
++/// Emulate `copy_file_range` across FUSE overlay mounts when the kernel rejects
++/// it with `EXDEV`/`EOPNOTSUPP`/`ENOSYS`, while preserving true cross-device `EXDEV`.
++pub(crate) async fn handle_chroot_copy_file_range(
++    notif: &SeccompNotif,
++    _chroot_state: &Arc<Mutex<ChrootState>>,
++    _cow_state: &Arc<Mutex<CowState>>,
++    notif_fd: RawFd,
++    ctx: &ChrootCtx<'_>,
++) -> NotifAction {
++    let fd_in_num = notif.data.args[0] as i32;
++    let off_in_ptr = notif.data.args[1];
++    let fd_out_num = notif.data.args[2] as i32;
++    let off_out_ptr = notif.data.args[3];
++    let len = notif.data.args[4] as usize;
++    let flags = notif.data.args[5] as u32;
++    if flags != 0 {
++        return NotifAction::Errno(libc::EINVAL);
++    }
++    let Ok(in_fd) = ctx.processes.dup_fd(notif.pid, fd_in_num) else {
++        return NotifAction::Continue;
++    };
++    let Ok(out_fd) = ctx.processes.dup_fd(notif.pid, fd_out_num) else {
++        return NotifAction::Continue;
++    };
++    let mut in_st: libc::stat = unsafe { std::mem::zeroed() };
++    let mut out_st: libc::stat = unsafe { std::mem::zeroed() };
++    if unsafe { libc::fstat(in_fd.as_raw_fd(), &mut in_st) } < 0
++        || unsafe { libc::fstat(out_fd.as_raw_fd(), &mut out_st) } < 0
++    {
++        return NotifAction::Continue;
++    }
++    let in_fuse = ctx.metadata_image.is_fuse_dev(in_st.st_dev as u64, Some(in_fd.as_raw_fd()), Path::new(""));
++    let out_fuse = ctx.metadata_image.is_fuse_dev(out_st.st_dev as u64, Some(out_fd.as_raw_fd()), Path::new(""));
++    if !in_fuse && !out_fuse {
++        return NotifAction::Continue;
++    }
++    let mut off_in = if off_in_ptr != 0 {
++        let Ok(bytes) = read_child_mem(notif_fd, notif.id, notif.pid, off_in_ptr, 8) else {
++            return NotifAction::Errno(libc::EFAULT);
++        };
++        let v = i64::from_ne_bytes(bytes.try_into().unwrap());
++        if v < 0 { return NotifAction::Errno(libc::EINVAL); }
++        Some(v)
++    } else {
++        None
++    };
++    let mut off_out = if off_out_ptr != 0 {
++        let Ok(bytes) = read_child_mem(notif_fd, notif.id, notif.pid, off_out_ptr, 8) else {
++            return NotifAction::Errno(libc::EFAULT);
++        };
++        let v = i64::from_ne_bytes(bytes.try_into().unwrap());
++        if v < 0 { return NotifAction::Errno(libc::EINVAL); }
++        Some(v)
++    } else {
++        None
++    };
++    let mut k_in = off_in.unwrap_or(0);
++    let mut k_out = off_out.unwrap_or(0);
++    let rc = unsafe {
++        libc::syscall(
++            libc::SYS_copy_file_range,
++            in_fd.as_raw_fd(),
++            if off_in.is_some() { &mut k_in as *mut i64 } else { std::ptr::null_mut() },
++            out_fd.as_raw_fd(),
++            if off_out.is_some() { &mut k_out as *mut i64 } else { std::ptr::null_mut() },
++            len,
++            0u32,
++        )
++    };
++    if rc >= 0 {
++        if off_in_ptr != 0 && write_child_mem(notif_fd, notif.id, notif.pid, off_in_ptr, &k_in.to_ne_bytes()).is_err() {
++            return NotifAction::Errno(libc::EFAULT);
++        }
++        if off_out_ptr != 0 && write_child_mem(notif_fd, notif.id, notif.pid, off_out_ptr, &k_out.to_ne_bytes()).is_err() {
++            return NotifAction::Errno(libc::EFAULT);
++        }
++        return NotifAction::ReturnValue(rc as i64);
++    }
++    let err = last_errno(libc::EIO);
++    if !matches!(err, libc::EXDEV | libc::EOPNOTSUPP | libc::ENOSYS) {
++        return NotifAction::Errno(err);
++    }
++    let in_kind = in_st.st_mode & libc::S_IFMT;
++    let out_kind = out_st.st_mode & libc::S_IFMT;
++    if in_kind == libc::S_IFDIR || out_kind == libc::S_IFDIR {
++        return NotifAction::Errno(libc::EISDIR);
++    }
++    if in_kind != libc::S_IFREG || out_kind != libc::S_IFREG {
++        return NotifAction::Errno(libc::EINVAL);
++    }
++    let in_fl = unsafe { libc::fcntl(in_fd.as_raw_fd(), libc::F_GETFL) };
++    let out_fl = unsafe { libc::fcntl(out_fd.as_raw_fd(), libc::F_GETFL) };
++    if in_fl < 0 || out_fl < 0
++        || (in_fl & libc::O_PATH) != 0 || (out_fl & libc::O_PATH) != 0
++        || (in_fl & libc::O_ACCMODE) == libc::O_WRONLY
++        || (out_fl & libc::O_ACCMODE) == libc::O_RDONLY
++        || (out_fl & libc::O_APPEND) != 0
++    {
++        return NotifAction::Errno(libc::EBADF);
++    }
++    let virtual_dev = |fd: RawFd, raw_dev: u64| -> u64 {
++        std::fs::read_link(format!("/proc/self/fd/{}", fd))
++            .ok()
++            .and_then(|host| ctx.host_to_virtual(&host).and_then(|vp| mounted_device(ctx, &host, &vp, true)))
++            .unwrap_or(raw_dev)
++    };
++    if virtual_dev(in_fd.as_raw_fd(), in_st.st_dev as u64) != virtual_dev(out_fd.as_raw_fd(), out_st.st_dev as u64) {
++        return NotifAction::Errno(libc::EXDEV);
++    }
++    if len == 0 {
++        return NotifAction::ReturnValue(0);
++    }
++    let cur_in_off = match off_in {
++        Some(v) => v,
++        None => unsafe { libc::lseek(in_fd.as_raw_fd(), 0, libc::SEEK_CUR) },
++    };
++    let cur_out_off = match off_out {
++        Some(v) => v,
++        None => unsafe { libc::lseek(out_fd.as_raw_fd(), 0, libc::SEEK_CUR) },
++    };
++    if cur_in_off < 0 || cur_out_off < 0 {
++        return NotifAction::Errno(libc::EINVAL);
++    }
++    if in_st.st_dev == out_st.st_dev && in_st.st_ino == out_st.st_ino {
++        let copy_len = (len as u64).min((in_st.st_size.max(0) as u64).saturating_sub(cur_in_off as u64));
++        let in_start = cur_in_off as u64;
++        let out_start = cur_out_off as u64;
++        let in_end = in_start.saturating_add(copy_len);
++        let out_end = out_start.saturating_add(copy_len);
++        if copy_len > 0 && in_start < out_end && out_start < in_end {
++            return NotifAction::Errno(libc::EINVAL);
++        }
++    }
++    let mut remaining = len.min(16 * 1024 * 1024);
++    let mut buf = vec![0u8; remaining.min(65536)];
++    let mut total: usize = 0;
++    while remaining > 0 {
++        let want = remaining.min(buf.len());
++        let nread = match off_in {
++            Some(off) => unsafe { libc::pread(in_fd.as_raw_fd(), buf.as_mut_ptr() as *mut libc::c_void, want, off) },
++            None => unsafe { libc::read(in_fd.as_raw_fd(), buf.as_mut_ptr() as *mut libc::c_void, want) },
++        };
++        if nread < 0 {
++            let e = last_errno(libc::EIO);
++            if e == libc::EINTR { continue; }
++            if total == 0 { return NotifAction::Errno(e); }
++            break;
++        }
++        if nread == 0 {
++            break;
++        }
++        let mut written: usize = 0;
++        let nread_u = nread as usize;
++        while written < nread_u {
++            let nwr = match off_out {
++                Some(off) => unsafe {
++                    libc::pwrite(out_fd.as_raw_fd(), buf[written..nread_u].as_ptr() as *const libc::c_void, nread_u - written, off)
++                },
++                None => unsafe {
++                    libc::write(out_fd.as_raw_fd(), buf[written..nread_u].as_ptr() as *const libc::c_void, nread_u - written)
++                },
++            };
++            if nwr < 0 {
++                let e = last_errno(libc::EIO);
++                if e == libc::EINTR { continue; }
++                // Rewind implicit in_fd cursor for any unread bytes if off_in was None.
++                if off_in.is_none() && written < nread_u {
++                    let _ = unsafe { libc::lseek(in_fd.as_raw_fd(), -((nread_u - written) as i64), libc::SEEK_CUR) };
++                }
++                if total + written == 0 { return NotifAction::Errno(e); }
++                if let Some(ref mut o) = off_in { *o += written as i64; }
++                total += written;
++                if off_in_ptr != 0 {
++                    let _ = write_child_mem(notif_fd, notif.id, notif.pid, off_in_ptr, &off_in.unwrap().to_ne_bytes());
++                }
++                if off_out_ptr != 0 {
++                    let _ = write_child_mem(notif_fd, notif.id, notif.pid, off_out_ptr, &off_out.unwrap().to_ne_bytes());
++                }
++                return NotifAction::ReturnValue(total as i64);
++            }
++            written += nwr as usize;
++            if let Some(ref mut o) = off_out { *o += nwr as i64; }
++        }
++        if let Some(ref mut o) = off_in { *o += nread as i64; }
++        total += nread_u;
++        remaining -= nread_u;
++        if nread_u < want {
++            break;
++        }
++    }
++    if off_in_ptr != 0 && write_child_mem(notif_fd, notif.id, notif.pid, off_in_ptr, &off_in.unwrap().to_ne_bytes()).is_err() {
++        return NotifAction::Errno(libc::EFAULT);
++    }
++    if off_out_ptr != 0 && write_child_mem(notif_fd, notif.id, notif.pid, off_out_ptr, &off_out.unwrap().to_ne_bytes()).is_err() {
++        return NotifAction::Errno(libc::EFAULT);
++    }
++    NotifAction::ReturnValue(total as i64)
++}
 diff --git a/crates/sandlock-core/src/chroot/resolve.rs b/crates/sandlock-core/src/chroot/resolve.rs
 index f796767..e26e444 100644
 --- a/crates/sandlock-core/src/chroot/resolve.rs
@@ -7008,7 +7236,7 @@ index 6eaa211..4286406 100644
              in_child_main: None,
              clean_env: self.clean_env,
 diff --git a/crates/sandlock-core/src/seccomp/dispatch.rs b/crates/sandlock-core/src/seccomp/dispatch.rs
-index 3673d84..de0f2b2 100644
+index 3673d84..0e191e6 100644
 --- a/crates/sandlock-core/src/seccomp/dispatch.rs
 +++ b/crates/sandlock-core/src/seccomp/dispatch.rs
 @@ -288,20 +288,6 @@ pub(crate) fn build_dispatch_table(
@@ -7251,7 +7479,7 @@ index 3673d84..de0f2b2 100644
      if let Some(getdents) = arch::sys_getdents() {
          getdents_nrs.push(getdents);
      }
-@@ -964,17 +830,19 @@ fn register_chroot_handlers(
+@@ -964,17 +830,21 @@ fn register_chroot_handlers(
              crate::chroot::dispatch::handle_chroot_getdents));
      }
  
@@ -7271,10 +7499,12 @@ index 3673d84..de0f2b2 100644
 -        crate::chroot::dispatch::handle_chroot_utimensat));
 +    table.register(libc::SYS_fstatfs as i64, chroot_handler!(policy,
 +        crate::chroot::dispatch::handle_chroot_fstatfs));
++    table.register(libc::SYS_copy_file_range as i64, chroot_handler!(policy,
++        crate::chroot::dispatch::handle_chroot_copy_file_range));
  
      // xattr family (path-based) — get/set/list/remove and their l* variants
      for &nr in &[
-@@ -988,86 +856,6 @@ fn register_chroot_handlers(
+@@ -988,86 +858,6 @@ fn register_chroot_handlers(
      }
  }
  
@@ -7361,7 +7591,7 @@ index 3673d84..de0f2b2 100644
  // ============================================================
  // Tests
  // ============================================================
-@@ -1140,12 +928,16 @@ mod handler_tests {
+@@ -1140,12 +930,16 @@ mod handler_tests {
                  argv_safety_required: false,
                  port_remap: false,
                  cow_enabled: false,
@@ -8589,7 +8819,7 @@ index 0b4a2c4..ff65f6a 100644
              cwd: SharedCwd::default(),
          };
 diff --git a/crates/sandlock-core/src/seccomp_plan.rs b/crates/sandlock-core/src/seccomp_plan.rs
-index 03fc456..1dce7b1 100644
+index 03fc456..e8784ca 100644
 --- a/crates/sandlock-core/src/seccomp_plan.rs
 +++ b/crates/sandlock-core/src/seccomp_plan.rs
 @@ -13,8 +13,8 @@ use crate::seccomp::bpf::{jump, stmt};
@@ -8697,7 +8927,7 @@ index 03fc456..1dce7b1 100644
          libc::SYS_newfstatat,
          libc::SYS_statx,
          libc::SYS_faccessat,
-@@ -207,8 +157,12 @@ fn chroot_path_syscalls() -> Vec<i64> {
+@@ -207,9 +157,14 @@ fn chroot_path_syscalls() -> Vec<i64> {
          // later relative path resolves against, so the supervisor has to
          // see it to keep its own notion in step.
          libc::SYS_fchdir,
@@ -8708,9 +8938,11 @@ index 03fc456..1dce7b1 100644
          libc::SYS_statfs,
 +        libc::SYS_fstatfs,
          libc::SYS_utimensat,
++        libc::SYS_copy_file_range,
          // xattr family (path-based): must be mediated so that paths under an
          // fs_mount/chroot resolve to the real backing file rather than the
-@@ -234,6 +188,7 @@ fn chroot_path_syscalls() -> Vec<i64> {
+         // empty mount point (issue #84). The fd-based f*xattr variants need
+@@ -234,6 +189,7 @@ fn chroot_path_syscalls() -> Vec<i64> {
              arch::sys_unlink(),
              arch::sys_rmdir(),
              arch::sys_mkdir(),
@@ -8718,7 +8950,7 @@ index 03fc456..1dce7b1 100644
              arch::sys_rename(),
              // Where the ABI has no plain rename(2), libc's rename() compiles
              // to renameat, so leaving it out left rename unmediated on
-@@ -407,14 +362,10 @@ pub(crate) fn notif_syscalls_resolved(resolved: &ResolvedSandbox) -> Vec<u32> {
+@@ -407,14 +363,10 @@ pub(crate) fn notif_syscalls_resolved(resolved: &ResolvedSandbox) -> Vec<u32> {
          nrs.extend(&[libc::SYS_uname, libc::SYS_openat]);
      }
  
@@ -8736,7 +8968,7 @@ index 03fc456..1dce7b1 100644
      }
  
      // Explicit deny-paths need path-bearing syscalls intercepted.
-@@ -624,35 +575,5 @@ pub(crate) fn arg_filters_resolved(resolved: &ResolvedSandbox) -> Vec<SockFilter
+@@ -624,35 +576,5 @@ pub(crate) fn arg_filters_resolved(resolved: &ResolvedSandbox) -> Vec<SockFilter
      // sockets; ping uses the SOCK_DGRAM kernel ping socket via an
      // `icmp://...` rule, gated by host `ping_group_range`.)
  
