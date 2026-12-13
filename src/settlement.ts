@@ -156,7 +156,7 @@ export type ActorActionProvider = {
 			| {
 					readonly origin: "preview";
 					readonly candidateID: string;
-					readonly isError: false;
+					readonly isError: boolean;
 			  }
 	  ))
 );
