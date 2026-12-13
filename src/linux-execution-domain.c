@@ -2102,6 +2102,48 @@ static int write_value(const char *directory, const char *name, const char *valu
   return error;
 }
 
+static void read_cgroup_progress(const char *directory, unsigned long long *cpu_usec, unsigned long long *io_bytes, unsigned long long *procs) {
+  *cpu_usec = 0;
+  *io_bytes = 0;
+  *procs = 0;
+  char path[PATH_MAX + 32];
+  char line[256];
+  snprintf(path, sizeof(path), "%s/cpu.stat", directory);
+  FILE *file = fopen(path, "re");
+  if (file) {
+    while (fgets(line, sizeof(line), file)) {
+      unsigned long long value = 0;
+      if (sscanf(line, "usage_usec %llu", &value) == 1) {
+        *cpu_usec = value;
+        break;
+      }
+    }
+    fclose(file);
+  }
+  snprintf(path, sizeof(path), "%s/io.stat", directory);
+  file = fopen(path, "re");
+  if (file) {
+    while (fgets(line, sizeof(line), file)) {
+      const char *p = strstr(line, "rbytes=");
+      if (p)
+        *io_bytes += strtoull(p + 7, NULL, 10);
+      p = strstr(line, "wbytes=");
+      if (p)
+        *io_bytes += strtoull(p + 7, NULL, 10);
+    }
+    fclose(file);
+  }
+  snprintf(path, sizeof(path), "%s/cgroup.procs", directory);
+  file = fopen(path, "re");
+  if (file) {
+    while (fgets(line, sizeof(line), file)) {
+      if (line[0] >= '0' && line[0] <= '9')
+        (*procs)++;
+    }
+    fclose(file);
+  }
+}
+
 static int apply_domain_weight(const char *directory, int low_priority) {
   int weight_err = 0;
   if (cpu_control_enabled) {
@@ -2762,6 +2804,21 @@ static int respond(struct pi_domain_packet *message, const struct ucred *peer, p
     if (clock.lost || state.uncertain)
       return EAGAIN;
     message->values[0] = version;
+    return 0;
+  }
+  if (message->operation == PI_DOMAIN_PRIORITY) {
+    if (message->count != 1)
+      return EINVAL;
+    if (!group->observing)
+      (void)apply_domain_weight(group->path, message->values[0] ? 0 : 1);
+    message->count = 0;
+    return 0;
+  }
+  if (message->operation == PI_DOMAIN_PROGRESS) {
+    if (message->count)
+      return EINVAL;
+    read_cgroup_progress(group->path, &message->values[0], &message->values[1], &message->values[2]);
+    message->count = 3;
     return 0;
   }
   return EINVAL;

@@ -49,6 +49,7 @@ interface CandidateStoreEntry {
 	readonly id: string;
 	readonly key?: ActionKey;
 	readonly estimatedBytes: number;
+	readonly phase: EntryPhase;
 }
 interface IndexedEntry<Entry> {
 	readonly entry: Entry;
@@ -240,7 +241,12 @@ class CandidateStore<Entry extends CandidateStoreEntry> {
 						: undefined);
 			if (match) result.push({ entry: row.entry, match, recency: row.recency });
 		}
-		return result.sort((a, b) => a.match.distance - b.match.distance || b.recency - a.recency);
+		return result.sort(
+			(a, b) =>
+				a.match.distance - b.match.distance ||
+				(a.entry.phase === "settled" ? 0 : 1) - (b.entry.phase === "settled" ? 0 : 1) ||
+				b.recency - a.recency,
+		);
 	}
 	recordHit(entry: Entry) {
 		const row = this.record(entry);
@@ -318,6 +324,9 @@ interface Entry<Output> extends CandidateStoreEntry {
 	unadoptable?: string;
 	join?: <U>(promise: Promise<U>, signal?: AbortSignal) => Promise<U>;
 	actorWaitWatch?: (signal: AbortSignal) => (() => void) | void;
+	actorJoinWatch?: (signal: AbortSignal) => (() => void) | void;
+	joinReady?: () => boolean;
+	joinAborts?: Set<AbortController>;
 	liveWatch?: () => void;
 	disposed?: boolean;
 	inputSource?: object;
@@ -901,6 +910,9 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 								onUnadoptable: (reason, options) => {
 									if (entry.work.controller.signal.aborted) return;
 									entry.unadoptable ??= reason;
+									if (entry.joinAborts?.size) {
+										for (const ctrl of [...entry.joinAborts]) ctrl.abort(new Error(reason));
+									}
 									if (options?.continuePartial && this.hasPartialOutputs(entry)) {
 										entry.partialOnly = true;
 										this.syncLiveWatch(entry);
@@ -917,6 +929,12 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 								onActorWait: (watch) => {
 									entry.actorWaitWatch = watch;
 									this.syncLiveWatch(entry);
+								},
+								onActorJoin: (watch) => {
+									entry.actorJoinWatch = watch;
+								},
+								onJoinReady: (check) => {
+									entry.joinReady = check;
 								},
 							},
 							parent,
@@ -1007,6 +1025,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 						});
 					continue;
 				}
+				let actorJoiningExclusive = false;
 				if (actor) {
 					if (entry.route.reuse === "exclusive_branch" && entry.route.adoptable?.() === false) {
 						if (entry.phase === "running" && !this.hasParentUsers(entry)) entry.work.controller.abort();
@@ -1019,8 +1038,16 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 						});
 						continue;
 					}
+					const canJoinActiveExclusive =
+						entry.work.execution.status === "running" &&
+						entry.route.reuse === "exclusive_branch" &&
+						entry.route.separateAuthoritative !== true &&
+						match.kind === "exact" &&
+						!entry.unadoptable &&
+						entry.joinReady?.() === true;
 					if (
 						entry.work.execution.status === "running" &&
+						!canJoinActiveExclusive &&
 						((entry.route.reuse === "exclusive_branch" && effect !== "workspace_mutation") ||
 							(actor && entry.route.separateAuthoritative === true))
 					) {
@@ -1040,13 +1067,47 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 						}
 						continue;
 					}
+					actorJoiningExclusive = canJoinActiveExclusive;
 					lease = entry.work.acquire(this.nextID());
 					if (!lease) continue;
 				}
-				const waiting = await waitForCompletion(
-					entry.join ? entry.join(entry.work.completion, signal) : entry.work.completion,
-					signal,
-				);
+				let waiting: Awaited<ReturnType<typeof waitForCompletion<Awaited<typeof entry.work.completion>>>>;
+				if (actorJoiningExclusive) {
+					const joinController = new AbortController();
+					const onOuterAbort = () => joinController.abort(signal.reason);
+					if (signal.aborted) joinController.abort(signal.reason);
+					else signal.addEventListener("abort", onOuterAbort, { once: true });
+					(entry.joinAborts ??= new Set()).add(joinController);
+					const stopJoinWatch = entry.actorJoinWatch?.(joinController.signal);
+					try {
+						waiting = await waitForCompletion(
+							entry.join ? entry.join(entry.work.completion, joinController.signal) : entry.work.completion,
+							joinController.signal,
+						);
+					} finally {
+						stopJoinWatch?.();
+						entry.joinAborts?.delete(joinController);
+						signal.removeEventListener("abort", onOuterAbort);
+					}
+					if (joinController.signal.aborted && !signal.aborted) {
+						if (!this.hasPartialOutputs(entry) && !this.hasParentUsers(entry))
+							entry.work.controller.abort();
+						skipped?.add(entry);
+						if (entry.unadoptable) {
+							this.hooks.rejection?.(call, {
+								candidateID: entry.id,
+								match,
+								cause: cause("freshness", "process_provenance_indeterminate", entry.unadoptable),
+							});
+						}
+						continue;
+					}
+				} else {
+					waiting = await waitForCompletion(
+						entry.join ? entry.join(entry.work.completion, signal) : entry.work.completion,
+						signal,
+					);
+				}
 				if (waiting.status !== "completed" || waiting.value.status !== "succeeded" || signal.aborted)
 					continue;
 				const execution = waiting.value;
@@ -1404,12 +1465,25 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					: this.controller.signal;
 			signal.throwIfAborted();
 			const key = await this.hooks.key(call, true);
+			const actorRoute =
+				key && this.limits().maxEntries ? await this.hooks.route(call, key, signal).catch(() => undefined) : undefined;
+			const includeInputs = actorRoute?.separateAuthoritative !== true;
 			const exhausted = new Set<Entry<Output> | string>();
 			const skipped = new Set<Entry<Output>>();
 			while (key && this.limits().maxEntries) {
 				signal.throwIfAborted();
 				const seen = new Set(this.pool.lookup(key, false).map(({ entry }) => entry));
-				const selected = await this.select(call, key, signal, true, undefined, undefined, exhausted, skipped);
+				const selected = await this.select(
+					call,
+					key,
+					signal,
+					true,
+					undefined,
+					undefined,
+					exhausted,
+					skipped,
+					includeInputs,
+				);
 				if (selected) return selected;
 				const opening = this.capturing.get(key.key);
 				const admissions: Promise<void>[] = [];

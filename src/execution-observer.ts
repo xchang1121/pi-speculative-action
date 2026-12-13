@@ -1691,9 +1691,10 @@ export async function observeExecution(
 			const release = name === "flock" ? !!(cmd & 8) : !query && record.lock === 2;
 			if (!release && ((name === "flock" && cmd & 4) || (lockCommand && cmd !== 7 && cmd !== 38))) {
 				const target = paths?.[0];
-				if (ok && target && (!query || record.lock === 2))
-					locks.set(target, !!locks.get(target) || (name === "flock" ? !!(cmd & 2) : record.lock !== 0));
-				else taints.add("ipc");
+				if (ok && target && (!query || record.lock === 2)) {
+					if (!ephemeral?.has(target))
+						locks.set(target, !!locks.get(target) || (name === "flock" ? !!(cmd & 2) : record.lock !== 0));
+				} else taints.add("ipc");
 			}
 		}
 		if (destination >= 0 && channel && ok && name === "ioctl" && cmd === 0x5421)

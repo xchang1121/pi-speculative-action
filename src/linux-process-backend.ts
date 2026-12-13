@@ -1946,7 +1946,7 @@ export class LinuxProcessReuseBackend {
 			: undefined;
 	}
 	async open(
-		input: Pick<ExecutionResourceContext, "onOperationAdopted" | "acceptOperationScope" | "onUnadoptable" | "onActorWait"> & {
+		input: Pick<ExecutionResourceContext, "onOperationAdopted" | "acceptOperationScope" | "onUnadoptable" | "onActorWait" | "onActorJoin" | "onJoinReady"> & {
 			readonly adoptable?: boolean;
 			readonly inputs?: ResourceObjectInputs;
 			readonly takeInputs?: () => ResourceObjectInputs | undefined;
@@ -2479,6 +2479,11 @@ export class LinuxProcessReuseBackend {
 			resources,
 			privateStructure,
 		};
+		input.onJoinReady?.(() => {
+			if (session.signal.aborted || !session.adoptable || session.incompleteReasons.size > 0) return false;
+			const p = domain.progress();
+			return Boolean(p && (p.procs > 0 || p.cpuUsec > 0n));
+		});
 		input.onActorWait?.((waitSignal) =>
 			watchLiveAdoptability(
 				() => !waitSignal.aborted && !session.signal.aborted && session.incompleteReasons.size === 0,
@@ -2492,6 +2497,54 @@ export class LinuxProcessReuseBackend {
 				waitSignal,
 			),
 		);
+		input.onActorJoin?.((joinSignal) => {
+			if (joinSignal.aborted || session.signal.aborted) return;
+			domain.priority(true);
+			let lastProgressAt = performance.now();
+			let lastCpu: bigint | undefined;
+			let lastIo: bigint | undefined;
+			let lastProcs: number | undefined;
+			const stopWatch = watchLiveAdoptability(
+				() => !joinSignal.aborted && !session.signal.aborted && session.incompleteReasons.size === 0,
+				async () => {
+					for (const watcher of [...session.liveAdoptability]) {
+						const reason = await watcher.probe();
+						if (reason) return markSessionUnadoptable(session, reason), true;
+					}
+					const p = domain.progress();
+					if (p) {
+						const now = performance.now();
+						if (
+							lastCpu === undefined ||
+							lastIo === undefined ||
+							lastProcs === undefined ||
+							p.cpuUsec > lastCpu ||
+							p.ioBytes > lastIo ||
+							p.procs !== lastProcs
+						) {
+							lastCpu = p.cpuUsec;
+							lastIo = p.ioBytes;
+							lastProcs = p.procs;
+							lastProgressAt = now;
+						} else if (
+							p.procs > 0 &&
+							now - lastProgressAt >= speculativeConfig().processReuse.joinStallWindowMs
+						) {
+							markSessionUnadoptable(session, "process_stalled");
+							controller.abort(new Error("process_stalled"));
+							return true;
+						}
+					}
+					return false;
+				},
+				joinSignal,
+				true,
+			);
+			return () => {
+				stopWatch();
+				domain.priority(false);
+			};
+		});
 		return { session, ready, readyAt, controller };
 	}
 	dispose(): Promise<void> {
@@ -4763,11 +4816,12 @@ function watchLiveAdoptability(
 	active: () => boolean,
 	probe: () => Promise<boolean>,
 	signal?: AbortSignal,
+	allowDuringForeground = false,
 ): () => void {
 	let stopped = !active();
 	let checking = false;
 	const tick = () => {
-		if (stopped || checking || hasForegroundWork() || !active()) return;
+		if (stopped || checking || (!allowDuringForeground && hasForegroundWork()) || !active()) return;
 		checking = true;
 		void probe().then((hit) => { if (hit) stop(); }).finally(() => { checking = false; });
 	};
@@ -6421,7 +6475,6 @@ function actorUnpublishedReasons(observation: ExecutionObservation): string[] {
 		...observation.incompleteReasons,
 		...observation.taints.filter((taint) => !acceptedReplayTaints().includes(taint)),
 		...(observation.written?.length || observation.external?.length ? ["unsealed_writes"] : []),
-		...(observation.locks?.length ? ["unsealed_locks"] : []),
 		...(observation.metadataChanges?.length ? ["metadata_changed"] : []),
 	];
 }
@@ -6547,11 +6600,14 @@ async function captureActorDependencies(
 				} else {
 					items.push(item);
 				}
-			} else if (info.isDirectory())
+			} else if (info.isDirectory()) {
+				const target = resolvedPath ?? (await view.realpath(input.path));
+				if (containsAnyFilesystemPath(deniedPaths, target))
+					throw new Error(`actor_denied_input:${target}`);
 				items.push(
-					(await captureHostObjectDependency(input.path, input.path, input.role, !!input.listed, info, view, {}))!,
+					(await captureHostObjectDependency(target, target, input.role, !!input.listed, info, view, {}))!,
 				);
-			else if (info.isFile()) {
+			} else if (info.isFile()) {
 				const target = resolvedPath ?? (await view.realpath(input.path));
 				if (containsAnyFilesystemPath(deniedPaths, target))
 					throw new Error(`actor_denied_input:${target}`);
@@ -6610,6 +6666,20 @@ async function captureActorDependencies(
 		);
 		for (const { items } of captured) {
 			for (const item of items) add(item);
+		}
+		for (const lock of observation.locks ?? []) {
+			signal?.throwIfAborted();
+			const lockPath = path.resolve(lock.path);
+			if (containsAnyFilesystemPath(deniedPaths, lockPath))
+				throw new Error(`actor_denied_input:${lockPath}`);
+			const inspected = await collectSymlinkPrefixes.inspect(lock.path);
+			for (const link of inspected.links) add(link);
+			const target = (await view.realpath(lock.path).catch(ignoreMissing)) ?? lockPath;
+			if (containsAnyFilesystemPath(deniedPaths, target))
+				throw new Error(`actor_denied_input:${target}`);
+			const info = await view.stat(target, false).catch(ignoreMissing);
+			if (!info?.isFile()) throw new Error(`actor_lock_target_changed:${target}`);
+			add({ kind: "lock", path: target, exclusive: lock.exclusive });
 		}
 		return { dependencies: [...dependencies.values()], taints: [...taints].sort() };
 	});

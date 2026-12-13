@@ -625,7 +625,11 @@ async function validateDependenciesInView(
 					}
 				} catch (error) {
 					context.signal?.throwIfAborted();
-					result = missing(error) ? undefined : `validation_error:${expected.path}:${errorMessage(error)}`;
+					result =
+						missing(error) ||
+						(expected.kind === "directory" && error instanceof Error && error.message === "not_directory")
+							? undefined
+							: `validation_error:${expected.path}:${errorMessage(error)}`;
 				}
 				if (scope && !context.signal?.aborted) recordObserved(obsKeys![index]!, expected, result, physicalPath);
 				checks[index] = result;

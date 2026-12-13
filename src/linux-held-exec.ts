@@ -32,6 +32,8 @@ import { immutableSnapshot, isSafeCount, sha256Digest } from "./primitives.ts";
 const PI_CHANGE_QUERY_VERSION = 1;
 const PI_CHANGE_QUERY_BINDING = 2;
 const PI_CHANGE_QUERY_NON_ATIME = 4;
+const PI_DOMAIN_PRIORITY = 14;
+const PI_DOMAIN_PROGRESS = 15;
 import {
 	captureProcessContext,
 	captureProcessContextSync,
@@ -254,6 +256,28 @@ export async function executionDomainCollector(binary: string) {
 							}
 						}
 						return { version: version!, objects, unstable };
+					} catch {
+						return;
+					}
+				},
+				priority: (promoted: boolean) => {
+					if (phase === "closed") return;
+					try {
+						request(PI_DOMAIN_PRIORITY, id, [promoted ? 1 : 0]);
+					} catch {
+						// Domain may have already closed or retired.
+					}
+				},
+				progress: () => {
+					if (phase === "closed") return;
+					try {
+						const answer = request(PI_DOMAIN_PROGRESS, id);
+						if (answer.readUInt32LE(4) < 3) return;
+						return {
+							cpuUsec: answer.readBigUInt64LE(16),
+							ioBytes: answer.readBigUInt64LE(24),
+							procs: Number(answer.readBigUInt64LE(32)),
+						};
 					} catch {
 						return;
 					}

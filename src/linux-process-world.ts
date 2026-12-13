@@ -388,6 +388,8 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 												acceptOperationScope: context.acceptOperationScope,
 												onUnadoptable: context.onUnadoptable,
 												onActorWait: context.onActorWait,
+												onActorJoin: context.onActorJoin,
+												onJoinReady: context.onJoinReady,
 											});
 											try {
 												if (operation) {
