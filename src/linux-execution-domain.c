@@ -1111,9 +1111,115 @@ int metadata_secure(unsigned long long *context) {
   (void)context;
   return metadata_enter((void *)bpf_task_pt_regs(bpf_get_current_task_btf()), 1);
 }
+struct metadata_input {
+  __u64 owner;
+  __u64 id;
+  __u64 size;
+  void *data;
+  struct pi_domain_state *state;
+};
+static long metadata_input_frame(__u32 index, void *context) {
+  struct metadata_input *input = context;
+  unsigned offset = index * PI_DOMAIN_EVENT_BYTES;
+  if (offset >= input->size)
+    return 1;
+  struct pi_domain_event *event = metadata_begin(
+      input->owner, input->id,
+      (offset ? 11 : 10) | (input->size - offset <= PI_DOMAIN_EVENT_BYTES ? 128 : 0), input->state);
+  if (!event)
+    return 1;
+  event->size =
+      input->size - offset < PI_DOMAIN_EVENT_BYTES ? input->size - offset : PI_DOMAIN_EVENT_BYTES;
+  event->error = bpf_probe_read_user(event->bytes, event->size, input->data + offset);
+  metadata_emit(event, input->state);
+  return event->error ? 1 : 0;
+}
+static __always_inline int metadata_broker(struct pt_regs *registers) {
+  __u64 owner = 0;
+  struct pi_domain_state *state = metadata_state(&owner);
+  if (!state)
+    return 0;
+  struct task_struct *leader =
+      BPF_CORE_READ((struct task_struct *)bpf_get_current_task_btf(), group_leader);
+  __u32 pid = BPF_CORE_READ(leader, pid);
+  struct metadata_role *role = bpf_map_lookup_elem(&metadata_roles, &pid);
+  if (!role || role->owner != owner || !role->broker || role->task != (__u64)leader ||
+      role->started != BPF_CORE_READ(leader, start_boottime))
+    return 0;
+  __u64 notification = BPF_CORE_READ(registers, dx);
+  __u64 kind = BPF_CORE_READ(registers, r10);
+  void *data = (void *)BPF_CORE_READ(registers, r8);
+  __u64 size = BPF_CORE_READ(registers, r9);
+  __u64 id = 0;
+  struct metadata_notification_key key = {role->task, role->started, notification};
+  if (kind == 10) {
+    /* Input aliases belong to this broker's original domain record. Long
+     * symlink walks use bounded frames of the same authenticated journal. */
+    id = next_file();
+    if (!id || !size || size > PI_DOMAIN_INPUT_BYTES) {
+      __sync_fetch_and_or(&state->metadata_lost, 512);
+      return 1;
+    }
+    struct metadata_input input = {owner, id, size, data, state};
+    if (bpf_loop((PI_DOMAIN_INPUT_BYTES + PI_DOMAIN_EVENT_BYTES - 1) / PI_DOMAIN_EVENT_BYTES,
+                 metadata_input_frame, &input, 0) < 0)
+      __sync_fetch_and_or(&state->metadata_lost, 512);
+    return 1;
+  }
+  if (kind == 0) {
+    __u32 target;
+    __u32 number;
+    if (size != 80 || bpf_probe_read_user(&target, 4, data + 8) ||
+        bpf_probe_read_user(&number, 4, data + 16)) {
+      __sync_fetch_and_or(&state->metadata_lost, 128);
+      return 1;
+    }
+    if (!call_layout(number))
+      return 1;
+    struct metadata_call *call = bpf_map_lookup_elem(&metadata_calls, &target);
+    if (!call || call->owner != owner || call->number != number)
+      return 1;
+    for (unsigned index = 0; index < 5; index++) {
+      __u64 argument;
+      if (bpf_probe_read_user(&argument, sizeof(argument), data + 32 + index * 8) ||
+          argument != call->arguments[index])
+        return 1;
+    }
+    struct metadata_notification entry = {.owner = owner, .id = call->id};
+    id = call->id;
+    if (bpf_map_update_elem(&metadata_notifications, &key, &entry, BPF_ANY))
+      __sync_fetch_and_or(&state->metadata_lost, 256);
+  } else {
+    struct metadata_notification *entry = bpf_map_lookup_elem(&metadata_notifications, &key);
+    if (!entry || entry->owner != owner)
+      return 1;
+    id = entry->id;
+  }
+  struct pi_domain_event *event = metadata_begin(owner, id, kind, state);
+  if (!event)
+    return 1;
+  __u32 copy_size = size > sizeof(event->bytes) ? (__u32)(sizeof(event->bytes) + 1) : (__u32)size;
+  asm volatile("" : "+r"(copy_size));
+  if (copy_size > sizeof(event->bytes))
+    event->error = -7;
+  else {
+    event->size = copy_size;
+    event->error = bpf_probe_read_user(event->bytes, copy_size, data);
+  }
+  if (kind == 4 || kind == 5)
+    bpf_map_delete_elem(&metadata_notifications, &key);
+  metadata_emit(event, state);
+  return 1;
+}
 SEC("raw_tp/sys_enter")
 int metadata_ordinary(struct bpf_raw_tracepoint_args *context) {
-  return metadata_enter((void *)context->args[0], 0);
+  struct pt_regs *registers = (void *)context->args[0];
+  if (BPF_CORE_READ(registers, orig_ax) == __NR_ioctl &&
+      (int)BPF_CORE_READ(registers, di) == -1 &&
+      BPF_CORE_READ(registers, si) == PI_BROKER_IOCTL_MAGIC &&
+      metadata_broker(registers))
+    return 0;
+  return metadata_enter(registers, 0);
 }
 /* Only a pipe/socket that is one of this image's output descriptions reaches
  * this path. The return value, rather than the requested count, bounds bytes. */
@@ -1481,106 +1587,6 @@ SEC("raw_tp/sched_process_exit") int metadata_exit(void *context) {
       bpf_map_delete_elem(&metadata_calls, &pid);
     }
   }
-  return 0;
-}
-struct metadata_input {
-  __u64 owner;
-  __u64 id;
-  __u64 size;
-  void *data;
-  struct pi_domain_state *state;
-};
-static long metadata_input_frame(__u32 index, void *context) {
-  struct metadata_input *input = context;
-  unsigned offset = index * PI_DOMAIN_EVENT_BYTES;
-  if (offset >= input->size)
-    return 1;
-  struct pi_domain_event *event = metadata_begin(
-      input->owner, input->id,
-      (offset ? 11 : 10) | (input->size - offset <= PI_DOMAIN_EVENT_BYTES ? 128 : 0), input->state);
-  if (!event)
-    return 1;
-  event->size =
-      input->size - offset < PI_DOMAIN_EVENT_BYTES ? input->size - offset : PI_DOMAIN_EVENT_BYTES;
-  event->error = bpf_probe_read_user(event->bytes, event->size, input->data + offset);
-  metadata_emit(event, input->state);
-  return event->error ? 1 : 0;
-}
-SEC("uprobe") int metadata_broker(struct pt_regs *registers) {
-  __u64 owner = 0;
-  struct pi_domain_state *state = metadata_state(&owner);
-  if (!state)
-    return 0;
-  struct task_struct *leader =
-      BPF_CORE_READ((struct task_struct *)bpf_get_current_task_btf(), group_leader);
-  __u32 pid = BPF_CORE_READ(leader, pid);
-  struct metadata_role *role = bpf_map_lookup_elem(&metadata_roles, &pid);
-  if (!role || role->owner != owner || !role->broker || role->task != (__u64)leader ||
-      role->started != BPF_CORE_READ(leader, start_boottime))
-    return 0;
-  __u64 notification = BPF_CORE_READ(registers, di);
-  __u64 kind = BPF_CORE_READ(registers, si);
-  __u64 size = BPF_CORE_READ(registers, cx);
-  __u64 id = 0;
-  struct metadata_notification_key key = {role->task, role->started, notification};
-  void *data = (void *)BPF_CORE_READ(registers, dx);
-  if (kind == 10) {
-    /* Input aliases belong to this broker's original domain record. Long
-     * symlink walks use bounded frames of the same authenticated journal. */
-    id = next_file();
-    if (!id || !size || size > PI_DOMAIN_INPUT_BYTES) {
-      __sync_fetch_and_or(&state->metadata_lost, 512);
-      return 0;
-    }
-    struct metadata_input input = {owner, id, size, data, state};
-    if (bpf_loop((PI_DOMAIN_INPUT_BYTES + PI_DOMAIN_EVENT_BYTES - 1) / PI_DOMAIN_EVENT_BYTES,
-                 metadata_input_frame, &input, 0) < 0)
-      __sync_fetch_and_or(&state->metadata_lost, 512);
-    return 0;
-  }
-  if (kind == 0) {
-    __u32 target;
-    __u32 number;
-    if (size != 80 || bpf_probe_read_user(&target, 4, data + 8) ||
-        bpf_probe_read_user(&number, 4, data + 16)) {
-      __sync_fetch_and_or(&state->metadata_lost, 128);
-      return 0;
-    }
-    if (!call_layout(number))
-      return 0;
-    struct metadata_call *call = bpf_map_lookup_elem(&metadata_calls, &target);
-    if (!call || call->owner != owner || call->number != number)
-      return 0;
-    for (unsigned index = 0; index < 5; index++) {
-      __u64 argument;
-      if (bpf_probe_read_user(&argument, sizeof(argument), data + 32 + index * 8) ||
-          argument != call->arguments[index])
-        return 0;
-    }
-    struct metadata_notification entry = {.owner = owner, .id = call->id};
-    id = call->id;
-    if (bpf_map_update_elem(&metadata_notifications, &key, &entry, BPF_ANY))
-      __sync_fetch_and_or(&state->metadata_lost, 256);
-  } else {
-    struct metadata_notification *entry = bpf_map_lookup_elem(&metadata_notifications, &key);
-    if (!entry || entry->owner != owner)
-      return 0;
-    id = entry->id;
-  }
-  struct pi_domain_event *event = metadata_begin(owner, id, kind, state);
-  if (!event)
-    return 0;
-  __u32 copy_size = size > sizeof(event->bytes) ? (__u32)(sizeof(event->bytes) + 1) : (__u32)size;
-  asm volatile("" : "+r"(copy_size));
-  if (copy_size > sizeof(event->bytes))
-    event->error = -7;
-  else {
-    event->size = copy_size;
-    event->error = bpf_probe_read_user(event->bytes, copy_size, data);
-  }
-  if (kind == 4 || kind == 5)
-    bpf_map_delete_elem(&metadata_notifications, &key);
-  metadata_emit(event, state);
   return 0;
 }
 
@@ -2166,29 +2172,21 @@ char LICENSE[] SEC("license") = "GPL";
 #define PI_DOMAIN_SERVER_BACKLOG 128
 #endif
 
-struct metadata_binary {
-  struct bpf_link *link;
-  uint64_t device;
-  uint64_t inode;
-  unsigned references;
-  int file;
-};
 struct domain {
   uint64_t id;
   uint64_t cgroup;
   uint64_t watched;
   pid_t owner;
   int observing;
+  int has_broker;
   int trace;
   unsigned char *events;
   size_t event_bytes;
   uint64_t event_count;
   uint64_t event_lost;
-  struct metadata_binary *broker;
   char path[PATH_MAX];
 };
 static struct domain groups[PI_DOMAIN_LIMIT];
-static struct metadata_binary metadata_binaries[PI_DOMAIN_LIMIT];
 static int domain_map = -1;
 static int membership_map = -1;
 static int version_map = -1;
@@ -2216,7 +2214,6 @@ static int metadata_notification_map = -1;
 static uint64_t domain_sequence;
 static int unknown_call_map = -1;
 static struct bpf_program *task_query_program;
-static struct bpf_program *broker_query;
 static struct bpf_program *input_query;
 static char group_root[128];
 static char group_app[144];
@@ -2332,14 +2329,6 @@ static int remove_group(const char *path, const char *destination) {
   }
 }
 
-static void release_metadata_binary(struct metadata_binary *binary) {
-  if (binary->link) {
-    bpf_link__destroy(binary->link);
-    close(binary->file);
-  }
-  memset(binary, 0, sizeof(*binary));
-}
-
 static int retire(struct domain *group) {
   if (!group->id)
     return 0;
@@ -2385,8 +2374,6 @@ static int retire(struct domain *group) {
     munmap(group->events, PI_DOMAIN_TRACE_BYTES);
   if (group->trace >= 0)
     close(group->trace);
-  if (group->broker)
-    group->broker->references--;
   memset(group, 0, sizeof(*group));
   return 0;
 }
@@ -2430,43 +2417,7 @@ static int metadata_open(struct domain *group, const char *name, struct pi_domai
     error = errno ? errno : EINVAL;
     goto done;
   }
-  for (unsigned index = 0; index < PI_DOMAIN_LIMIT; index++)
-    if (metadata_binaries[index].link && metadata_binaries[index].device == info.st_dev &&
-        metadata_binaries[index].inode == info.st_ino) {
-      group->broker = &metadata_binaries[index];
-      break;
-    }
-  if (!group->broker) {
-    /* The collector owns probes; executions only borrow them. Reuse a vacant
-     * slot or retire an idle binary when the bounded table is full. */
-    for (unsigned index = 0; index < PI_DOMAIN_LIMIT; index++) {
-      struct metadata_binary *binary = &metadata_binaries[index];
-      if (!binary->link) {
-        group->broker = binary;
-        break;
-      }
-      if (!group->broker && !binary->references)
-        group->broker = binary;
-    }
-    if (!group->broker) {
-      error = ENOSPC;
-      goto done;
-    }
-    release_metadata_binary(group->broker);
-    snprintf(descriptor, sizeof(descriptor), "/proc/self/fd/%d", file);
-    LIBBPF_OPTS(bpf_uprobe_opts, options, .func_name = "pi_observe_record");
-    struct bpf_link *link =
-        bpf_program__attach_uprobe_opts(broker_query, -1, descriptor, 0, &options);
-    if (libbpf_get_error(link)) {
-      group->broker = NULL;
-      error = EOPNOTSUPP;
-      goto done;
-    }
-    *group->broker = (struct metadata_binary){
-        .link = link, .device = info.st_dev, .inode = info.st_ino, .file = file};
-    file = -1;
-  }
-  group->broker->references++;
+  group->has_broker = 1;
 allocate:
   writable = memfd_create("pi-execution-records", MFD_CLOEXEC | MFD_ALLOW_SEALING);
   if (writable < 0 || ftruncate(writable, PI_DOMAIN_TRACE_BYTES)) {
@@ -2512,9 +2463,7 @@ done:
       munmap(group->events, PI_DOMAIN_TRACE_BYTES);
       group->events = NULL;
     }
-    if (group->broker)
-      group->broker->references--;
-    group->broker = NULL;
+    group->has_broker = 0;
   }
   return error;
 }
@@ -2678,7 +2627,7 @@ static int respond(struct pi_domain_packet *message, const struct ucred *peer, p
     if (active || message->count || !descendant(peer->pid, group->owner) ||
         peer->pid == group->owner)
       return EACCES;
-    if (group->broker) {
+    if (group->has_broker) {
       struct {
         uint64_t owner;
         uint64_t task;
@@ -2999,7 +2948,6 @@ int main(int argc, char **argv) {
   metadata_call_map = bpf_object__find_map_fd_by_name(object, "metadata_calls");
   metadata_notification_map = bpf_object__find_map_fd_by_name(object, "metadata_notifications");
   unknown_call_map = bpf_object__find_map_fd_by_name(object, "unknown_calls");
-  broker_query = bpf_object__find_program_by_name(object, "metadata_broker");
 #define ENTRY_SYMBOL(name) "security_path_" #name,
 #define INODE_SYMBOL(name) "security_inode_" #name,
   const char *entry_symbols[] = {PI_ENTRY_OPERATIONS(ENTRY_SYMBOL)};
@@ -3007,7 +2955,7 @@ int main(int argc, char **argv) {
   struct bpf_program *program;
   bpf_object__for_each_program(program, object) {
     if (!bpf_program__autoload(program) || program == task_query_program ||
-        program == input_query || program == broker_query)
+        program == input_query)
       continue;
     const char **symbols = NULL;
     unsigned count = 1;
@@ -3148,8 +3096,6 @@ done:
     unlink(socket);
     rmdir(directory);
   }
-  for (unsigned index = 0; index < PI_DOMAIN_LIMIT; index++)
-    release_metadata_binary(&metadata_binaries[index]);
   while (link_count)
     bpf_link__destroy(links[--link_count]);
   ring_buffer__free(events);

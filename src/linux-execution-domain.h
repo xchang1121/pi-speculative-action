@@ -36,6 +36,8 @@ struct pi_domain_record {
 #define PI_CHANGE_QUERY_BINDING 2ULL
 #define PI_CHANGE_QUERY_NON_ATIME 4ULL
 #define PI_CHANGE_QUERY_MASK (PI_CHANGE_QUERY_VERSION | PI_CHANGE_QUERY_BINDING | PI_CHANGE_QUERY_NON_ATIME)
+/* Authenticated broker-to-collector channel (ASCII "PIOBSRV1"), passed with fd -1 on ioctl(2). */
+#define PI_BROKER_IOCTL_MAGIC 0x50494f4253525631ULL
 struct pi_object_version {
   unsigned long long version;
   unsigned long long active;
