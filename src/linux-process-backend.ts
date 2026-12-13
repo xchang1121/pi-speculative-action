@@ -121,6 +121,7 @@ import {
 	errorMessage,
 	execHostText,
 	isMissing as missing,
+	isNormalizedAbsolutePosix,
 	containsFilesystemPath as pathContains,
 	relativeFilesystemPath,
 	resolveHostExecutable,
@@ -5227,97 +5228,138 @@ async function captureDependencies(
 	}, JSON.stringify);
 	// Kernel pathname walk over the baseline: links are recorded and expanded in place and `..` leaves the directory
 	// actually reached. Sandlock collapses `..` first, so another result means the sandbox read another object.
-	const walk = sharedWalk(async ([logical, follow, absent = false]: readonly [string, boolean, boolean?]) => {
-		const pending = logical.split("/").filter(Boolean);
-		const links: DynamicDependency[] = [];
-		let current = "/";
-		let hostComplete = true;
-		for (let segment = pending.shift(); segment !== undefined; segment = pending.shift()) {
-			if (segment === "..") {
-				current = path.posix.dirname(current);
-				continue;
+	type WalkResult = {
+		readonly path: string;
+		readonly links: DynamicDependency[];
+		readonly hostComplete: boolean;
+		readonly blocked?: true;
+		readonly isFile?: boolean;
+	};
+	const walk: (
+		input: readonly [string, boolean, boolean?],
+	) => Promise<WalkResult | undefined> = sharedWalk(
+		async ([logical, follow, absent = false]: readonly [string, boolean, boolean?]): Promise<
+			WalkResult | undefined
+		> => {
+			let pending: string[];
+			let links: DynamicDependency[];
+			let current: string;
+			let hostComplete: boolean;
+			let leafIsFile = false;
+			if (isNormalizedAbsolutePosix(logical)) {
+				const sep = logical.lastIndexOf("/");
+				if (sep > 0) {
+					const parent = await walk([logical.slice(0, sep), true, false]);
+					if (!parent) return undefined;
+					if (parent.blocked || parent.isFile)
+						return { path: parent.path, links: parent.links, hostComplete: parent.hostComplete, blocked: true as const };
+					current = parent.path;
+					links = parent.links.length ? [...parent.links] : [];
+					hostComplete = parent.hostComplete;
+					pending = [logical.slice(sep + 1)];
+				} else {
+					current = "/";
+					links = [];
+					hostComplete = true;
+					pending = [logical.slice(1)];
+				}
+			} else {
+				pending = logical.split("/").filter(Boolean);
+				links = [];
+				current = "/";
+				hostComplete = true;
 			}
-			let next = path.posix.join(current, segment);
-			if (coverage) cover(next, false);
-			// The repository is the workspace's own, mounted read-only (also when reached through the overlay): the host walk captures it.
-			const repository = session.projection.isWorkspacePhysical(next)
-				? session.projection.toLogical(next)
-				: next;
-			const inRepository = session.gitDirectory && pathContains(session.gitDirectory, repository);
-			if (inRepository) next = repository;
-			const physical =
-				!inRepository && pathContains(session.sourceRoot, next)
-					? session.projection.toPhysical(next)
-					: undefined;
-			const captured =
-				!physical && !containsAnyFilesystemPath(volatilePaths, next)
-					? await hostEntry(next).catch((error: unknown) => {
-							if (missing(error)) return undefined;
-							const code = (error as NodeJS.ErrnoException | undefined)?.code;
-							if (code === "EACCES" || code === "EPERM") return "denied" as const;
-							throw error;
-						})
-					: undefined;
-			if (captured === "denied") return undefined;
-			const entry = physical
-				? snapshot.entries.get(relativeFilesystemPath(snapshot.root, physical)!)
-				: captured?.link !== undefined
-					? { kind: "symlink", target: captured.link }
-					: captured?.info.isDirectory()
-						? { kind: "directory" }
-						: captured?.info.isFile()
-							? { kind: "file" }
-							: undefined;
-			if (captured?.info.isDirectory()) hostComplete &&= !!(await hostInput(next));
-			if (entry?.kind === "file" && pending.length)
-				return { path: next, links, hostComplete, blocked: true as const };
-			// A failed lookup needs both its original prefixes and the normalized target to retain their observed states.
-			if (absent && pending.includes("..") && entry?.kind !== "symlink") {
-				const prefix = physical
-					? await workspaceDependency(physical, next, "input", false)
-					: await captureDirectoryDependency(next, next, false, [], false, undefined, hostReads).catch(
-							(error) =>
-								missing(error)
-									? captureAbsenceDependency(
-											path.join(privateUpper(session), next),
-											next,
-											false,
-											[],
-											undefined,
-											privateReads,
-										)
-									: undefined,
-						);
+			for (let segment = pending.shift(); segment !== undefined; segment = pending.shift()) {
+				if (segment === "..") {
+					current = path.posix.dirname(current);
+					leafIsFile = false;
+					continue;
+				}
+				let next = current === "/" ? `/${segment}` : `${current}/${segment}`;
+				if (coverage) cover(next, false);
+				// The repository is the workspace's own, mounted read-only (also when reached through the overlay): the host walk captures it.
+				const repository = session.projection.isWorkspacePhysical(next)
+					? session.projection.toLogical(next)
+					: next;
+				const inRepository = session.gitDirectory && pathContains(session.gitDirectory, repository);
+				if (inRepository) next = repository;
+				const physical =
+					!inRepository && pathContains(session.sourceRoot, next)
+						? session.projection.toPhysical(next)
+						: undefined;
+				const captured =
+					!physical && !containsAnyFilesystemPath(volatilePaths, next)
+						? await hostEntry(next).catch((error: unknown) => {
+								if (missing(error)) return undefined;
+								const code = (error as NodeJS.ErrnoException | undefined)?.code;
+								if (code === "EACCES" || code === "EPERM") return "denied" as const;
+								throw error;
+							})
+						: undefined;
+				if (captured === "denied") return undefined;
+				const entry = physical
+					? snapshot.entries.get(relativeFilesystemPath(snapshot.root, physical)!)
+					: captured?.link !== undefined
+						? { kind: "symlink", target: captured.link }
+						: captured?.info.isDirectory()
+							? { kind: "directory" }
+							: captured?.info.isFile()
+								? { kind: "file" }
+								: undefined;
+				if (captured?.info.isDirectory()) hostComplete &&= !!(await hostInput(next));
+				if (entry?.kind === "file" && pending.length)
+					return { path: next, links, hostComplete, blocked: true as const };
+				// A failed lookup needs both its original prefixes and the normalized target to retain their observed states.
+				if (absent && pending.includes("..") && entry?.kind !== "symlink") {
+					const prefix = physical
+						? await workspaceDependency(physical, next, "input", false)
+						: await captureDirectoryDependency(next, next, false, [], false, undefined, hostReads).catch(
+								(error) =>
+									missing(error)
+										? captureAbsenceDependency(
+												path.join(privateUpper(session), next),
+												next,
+												false,
+												[],
+												undefined,
+												privateReads,
+											)
+										: undefined,
+							);
+					if (
+						prefix?.kind !== "directory" &&
+						(prefix?.kind !== "absence" || created.has(physical ?? next) || own.has(next))
+					)
+						return;
+					add(prefix);
+				}
+				if (entry?.kind !== "symlink" || (!pending.length && !follow)) {
+					current = next;
+					leafIsFile = entry?.kind === "file";
+					continue;
+				}
+				if (captured)
+					hostComplete &&=
+						(captured.info.uid === 0n || captured.info.uid === BigInt(process.getuid?.() ?? -1)) &&
+						!!(await hostInput(path.dirname(next)));
+				const target = entry.target!;
 				if (
-					prefix?.kind !== "directory" &&
-					(prefix?.kind !== "absence" || created.has(physical ?? next) || own.has(next))
+					links.push({
+						kind: "symlink",
+						path: next,
+						target,
+						targetDigest: sha256Digest(target),
+					}) > speculativeConfig().filesystem.maxSymlinkDepth
 				)
-					return;
-				add(prefix);
+					return undefined;
+				pending.unshift(...target.split("/").filter(Boolean));
+				if (target.startsWith("/")) current = "/";
+				leafIsFile = false;
 			}
-			if (entry?.kind !== "symlink" || (!pending.length && !follow)) {
-				current = next;
-				continue;
-			}
-			if (captured)
-				hostComplete &&=
-					(captured.info.uid === 0n || captured.info.uid === BigInt(process.getuid?.() ?? -1)) &&
-					!!(await hostInput(path.dirname(next)));
-			const target = entry.target!;
-			if (
-				links.push({
-					kind: "symlink",
-					path: next,
-					target,
-					targetDigest: sha256Digest(target),
-				}) > speculativeConfig().filesystem.maxSymlinkDepth
-			)
-				return undefined;
-			pending.unshift(...target.split("/").filter(Boolean));
-			if (target.startsWith("/")) current = "/";
-		}
-		return { path: current, links, hostComplete };
-	}, JSON.stringify);
+			return { path: current, links, hostComplete, isFile: leafIsFile };
+		},
+		([logical, follow, absent]) => `${follow ? 1 : 0}${absent ? 1 : 0}:${logical}`,
+	);
 	const own = new Set([...external.before.keys()].flatMap((target) => [target, path.dirname(target)]));
 	// A lock on a file it made itself no one else could have held; on one that was there, another holder would have refused it.
 	for (const lock of locks)

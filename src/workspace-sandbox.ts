@@ -120,6 +120,7 @@ import {
 	hasErrorCode,
 	isForegroundPriority,
 	isMissing,
+	isNormalizedAbsolutePosix,
 	isSafeCount,
 	relativeFilesystemPath,
 	sha256Digest,
@@ -336,16 +337,37 @@ export interface ExecutionPathProjectionOptions {
 export class ExecutionPathProjection {
 	readonly sourceRoot: string;
 	readonly workspaceRoot: string;
+	private readonly posixRoots: boolean;
+	private readonly sourcePrefix: string;
+	private readonly workspacePrefix: string;
 	constructor(options: ExecutionPathProjectionOptions) {
 		this.sourceRoot = path.resolve(options.sourceRoot);
 		this.workspaceRoot = path.resolve(options.workspaceRoot);
+		this.posixRoots =
+			path.sep === "/" &&
+			isNormalizedAbsolutePosix(this.sourceRoot) &&
+			isNormalizedAbsolutePosix(this.workspaceRoot);
+		this.sourcePrefix = `${this.sourceRoot}/`;
+		this.workspacePrefix = `${this.workspaceRoot}/`;
 	}
 	toLogical(physicalPath: string): string {
+		if (this.posixRoots && isNormalizedAbsolutePosix(physicalPath)) {
+			if (physicalPath === this.workspaceRoot) return this.sourceRoot;
+			if (physicalPath.startsWith(this.workspacePrefix))
+				return `${this.sourcePrefix}${physicalPath.slice(this.workspacePrefix.length)}`;
+			return physicalPath;
+		}
 		const physical = path.resolve(physicalPath);
 		const relative = relativeFilesystemPath(this.workspaceRoot, physical);
 		return relative === undefined ? slash(physical) : slash(path.join(this.sourceRoot, relative));
 	}
 	toPhysical(logicalPath: string): string | undefined {
+		if (this.posixRoots && isNormalizedAbsolutePosix(logicalPath)) {
+			if (logicalPath === this.sourceRoot) return this.workspaceRoot;
+			if (logicalPath.startsWith(this.sourcePrefix))
+				return `${this.workspacePrefix}${logicalPath.slice(this.sourcePrefix.length)}`;
+			return logicalPath;
+		}
 		const logical = path.resolve(logicalPath);
 		const relative = relativeFilesystemPath(this.sourceRoot, logical);
 		if (relative === undefined) return logical;
@@ -353,6 +375,8 @@ export class ExecutionPathProjection {
 		return containsFilesystemPath(this.workspaceRoot, physical) ? physical : undefined;
 	}
 	isWorkspacePhysical(physicalPath: string): boolean {
+		if (this.posixRoots && isNormalizedAbsolutePosix(physicalPath))
+			return physicalPath === this.workspaceRoot || physicalPath.startsWith(this.workspacePrefix);
 		return containsFilesystemPath(this.workspaceRoot, physicalPath);
 	}
 }

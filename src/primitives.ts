@@ -165,7 +165,11 @@ export function relativeFilesystemPath(root: string, target: string): string | u
 		if (root === "/" && (target === "/" || isNormalizedAbsolutePosix(target)))
 			return target === "/" ? "" : target.slice(1);
 		if (isNormalizedAbsolutePosix(root) && isNormalizedAbsolutePosix(target))
-			return target === root ? "" : target.startsWith(`${root}/`) ? target.slice(root.length + 1) : undefined;
+			return target === root
+				? ""
+				: target.length > root.length && target.charCodeAt(root.length) === 47 && target.startsWith(root)
+					? target.slice(root.length + 1)
+					: undefined;
 	}
 	const resolvedRoot = path.resolve(root);
 	const resolvedTarget = path.resolve(target);
