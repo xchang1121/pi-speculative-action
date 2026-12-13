@@ -487,6 +487,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		}>
 	>();
 	private readonly running = new Set<Entry<Output>>();
+	private readonly actorPending = new Map<string, number>();
 	private readonly actorExecuting = new Map<string, number>();
 	private readonly adoptedHandles = new Set<string>();
 	private readonly unadoptableKeys = new Map<string, { readonly id: string; readonly reason: string }>();
@@ -508,6 +509,9 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			this.running.size >=
 			(this.hooks.settings().maxConcurrentActions ?? speculativeConfig().runtime.maxConcurrentActions)
 		);
+	}
+	private isActorActive(key: string, includePending: boolean) {
+		return (this.actorExecuting.get(key) ?? 0) > 0 || (includePending && (this.actorPending.get(key) ?? 0) > 0);
 	}
 	private abortRunning(predicate: (entry: Entry<Output>) => boolean) {
 		for (const entry of [...this.running]) {
@@ -1301,7 +1305,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					signal.throwIfAborted();
 					if (!route || (base && (!branch?.checkpoint || route.reuse === "shared_result")))
 						return { status: "rejected", reason: "execution_route_missing" };
-					if (!base && route.reuse === "exclusive_branch" && (this.actorExecuting.get(key.key) ?? 0) > 0)
+					if (!base && route.reuse === "exclusive_branch" && this.isActorActive(key.key, specEffect !== "workspace_mutation"))
 						return { status: "rejected", reason: "actor_executing" };
 					if (!base && !route.partialOutputs && route.reuse === "exclusive_branch" && this.unadoptableKeys.has(key.key))
 						return { status: "rejected", reason: "process_provenance_indeterminate" };
@@ -1336,6 +1340,8 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					let entry = existing;
 					if (!entry) {
 						if (options.admitSignal?.aborted) return { status: "cancelled", reason: "released" };
+						if (!base && route.reuse === "exclusive_branch" && this.isActorActive(key.key, specEffect !== "workspace_mutation"))
+							return { status: "rejected", reason: "actor_executing" };
 						if (this.atCapacity()) {
 							// Under capacity pressure, begin draining one unreferenced stale/unadoptable fill (slot frees on exit).
 							for (const other of this.running) {
@@ -1410,6 +1416,8 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					: this.controller.signal;
 			signal.throwIfAborted();
 			const key = await this.hooks.key(call, true);
+			if (key) this.actorPending.set(key.key, (this.actorPending.get(key.key) ?? 0) + 1);
+			try {
 			const actorRoute =
 				key && this.limits().maxEntries ? await this.hooks.route(call, key, signal).catch(() => undefined) : undefined;
 			const includeInputs = actorRoute?.separateAuthoritative !== true;
@@ -1541,6 +1549,13 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					if (remaining > 0) this.actorExecuting.set(key.key, remaining);
 					else this.actorExecuting.delete(key.key);
 					if (this.actorExecuting.size === 0) this.syncAllLiveWatches();
+				}
+			}
+			} finally {
+				if (key) {
+					const remaining = (this.actorPending.get(key.key) ?? 1) - 1;
+					if (remaining > 0) this.actorPending.set(key.key, remaining);
+					else this.actorPending.delete(key.key);
 				}
 			}
 		}));
