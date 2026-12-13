@@ -773,10 +773,6 @@ export class ResourceReadView {
 			readonly bytes: number;
 		}
 	>;
-	private dependencyIndex?: {
-		readonly byDep: Map<string, Set<string>>;
-		readonly unattributed: Set<string>;
-	};
 	private readonly owner?: ResourceReadView;
 	private failure?: Error;
 	private allocatedBytes = 0;
@@ -791,8 +787,6 @@ export class ResourceReadView {
 		this.allocatedBytes = bytes;
 	}
 	private objectCount = 0;
-	private contentCount = 0;
-	private namesCount = 0;
 	private inputEpoch = 0;
 	private mode: ResourceViewMode;
 	private get sealed() {
@@ -866,10 +860,10 @@ export class ResourceReadView {
 		return false;
 	}
 	get hasCapturedFileContent(): boolean {
-		return (this.owner ?? this).contentCount > 0;
-	}
-	get hasCapturedNames(): boolean {
-		return (this.owner ?? this).namesCount > 0;
+		for (const entry of this.entries.values()) {
+			if (entry.type === "file" && entry.content !== undefined) return true;
+		}
+		return false;
 	}
 	get canRetainObject(): boolean {
 		return (
@@ -893,44 +887,6 @@ export class ResourceReadView {
 					resources.push({ path: cached.resource, descendants: false });
 			}
 		return resources;
-	}
-	hasResource(target: string): boolean {
-		if (this.entries.has(target)) return true;
-		for (const entries of this.prepared?.bindings.values() ?? [])
-			for (const cached of entries.values())
-				if (cached.phase === "retained" && cached.resource === target) return true;
-		return false;
-	}
-	private ensureDependencyIndex() {
-		if (this.dependencyIndex) return this.dependencyIndex;
-		const byDep = new Map<string, Set<string>>();
-		const unattributed = new Set<string>();
-		const add = (dep: string, target: string) => {
-			let set = byDep.get(dep);
-			if (!set) byDep.set(dep, (set = new Set()));
-			set.add(target);
-		};
-		for (const [target, entry] of this.entries) {
-			if (!entry.dependency) unattributed.add(target);
-			else add(entry.dependency, target);
-			if (entry.metadata?.dependency && entry.metadata.dependency !== entry.dependency)
-				add(entry.metadata.dependency, target);
-		}
-		return (this.dependencyIndex = { byDep, unattributed });
-	}
-	private removeFromDependencyIndex(target: string, entry: CapturedResource): void {
-		const index = this.dependencyIndex;
-		if (!index) return;
-		const drop = (dep: string | undefined) => {
-			if (!dep) return;
-			const set = index.byDep.get(dep);
-			if (!set) return;
-			set.delete(target);
-			if (!set.size) index.byDep.delete(dep);
-		};
-		if (!entry.dependency) index.unattributed.delete(target);
-		else drop(entry.dependency);
-		if (entry.metadata?.dependency && entry.metadata.dependency !== entry.dependency) drop(entry.metadata.dependency);
 	}
 	/** Read completed entries without allowing a borrower to load or seal its active owner. */
 	readOnly(load = false, memory = this.memory, evaluation?: ResourceEvaluationContext): ResourceReadView {
@@ -985,69 +941,46 @@ export class ResourceReadView {
 		const preparedNames = new Set<string>();
 		this.inputEpoch++;
 		if (this.boundary?.dependency && dependencies.has(this.boundary.dependency)) this.boundary = undefined;
-		if (this.entries.size) {
-			const index = this.ensureDependencyIndex();
-			const targets = new Set<string>(index.unattributed);
-			for (const dep of dependencies) {
-				const bucket = index.byDep.get(dep);
-				if (bucket) for (const target of bucket) targets.add(target);
+		for (const [target, entry] of this.entries)
+			if (
+				!entry.dependency ||
+				dependencies.has(entry.dependency) ||
+				(entry.metadata?.dependency && dependencies.has(entry.metadata.dependency))
+			) {
+				this.releaseObject(entry);
+				if (entry.object !== undefined) this.objectCount--;
+				const dependency = entry.metadata?.dependency;
+				if (dependency && !dependencies.has(dependency) && entry.type !== "alias") {
+					const bytes =
+						Buffer.byteLength(target) +
+						Buffer.byteLength(entry.realPath ?? "") +
+						Buffer.byteLength(dependency) * 2 +
+						64 +
+						(entry.metadata?.computation ? 32 : 0);
+					this.entries.set(target, {
+						...resourceMetadata(entry, dependency),
+						bytes,
+					});
+					this.capturedBytes -= entry.bytes - bytes;
+				} else {
+					this.entries.delete(target);
+					this.capturedBytes -= entry.bytes;
+					removed.push(target);
+				}
 			}
-			for (const target of targets) {
-				const entry = this.entries.get(target);
-				if (!entry) continue;
+		for (const entries of this.prepared?.bindings.values() ?? [])
+			for (const [key, cached] of entries) {
 				if (
-					!entry.dependency ||
-					dependencies.has(entry.dependency) ||
-					(entry.metadata?.dependency && dependencies.has(entry.metadata.dependency))
+					!cached.dependencies ||
+					[...cached.dependencies].some((key) => dependencies.has(key)) ||
+					cached.proofs?.some((proof) => [...proof.observations.keys()].some((key) => dependencies.has(key)))
 				) {
-					this.removeFromDependencyIndex(target, entry);
-					this.releaseObject(entry);
-					if (entry.object !== undefined) this.objectCount--;
-					if (entry.type === "file" && entry.content !== undefined) this.contentCount--;
-					if (entry.type === "directory" && entry.entries !== undefined) this.namesCount--;
-					const dependency = entry.metadata?.dependency;
-					if (dependency && !dependencies.has(dependency) && entry.type !== "alias") {
-						const bytes =
-							Buffer.byteLength(target) +
-							Buffer.byteLength(entry.realPath ?? "") +
-							Buffer.byteLength(dependency) * 2 +
-							64 +
-							(entry.metadata?.computation ? 32 : 0);
-						this.entries.set(target, {
-							...resourceMetadata(entry, dependency),
-							bytes,
-						});
-						let set = index.byDep.get(dependency);
-						if (!set) index.byDep.set(dependency, (set = new Set()));
-						set.add(target);
-						this.capturedBytes -= entry.bytes - bytes;
-					} else {
-						this.entries.delete(target);
-						this.capturedBytes -= entry.bytes;
-						removed.push(target);
-					}
-				}
+					cached.phase = "revoked";
+					entries.delete(key);
+					if (cached.resource) removed.push(cached.resource);
+					if (!cached.borrowers) void this.prepared!.lifetime.release(cached);
+				} else if (cached.phase === "retained" && cached.resource) preparedNames.add(cached.resource);
 			}
-		}
-		if (this.prepared?.bindings.size) {
-			const hasAnyDep = (keys: Iterable<string>) => {
-				for (const dep of keys) if (dependencies.has(dep)) return true;
-				return false;
-			};
-			for (const entries of this.prepared.bindings.values())
-				for (const [key, cached] of entries) {
-					if (
-						!cached.dependencies ||
-						hasAnyDep(cached.dependencies) ||
-						cached.proofs?.some((proof) => hasAnyDep(proof.observations.keys()))
-					) {
-						cached.phase = "revoked";
-						entries.delete(key);
-						if (cached.resource) removed.push(cached.resource);
-						if (!cached.borrowers) void this.prepared.lifetime.release(cached);
-					} else if (cached.phase === "retained" && cached.resource) preparedNames.add(cached.resource);
-				}
-		}
 		return [...new Set(removed)].filter((target) => !this.entries.has(target) && !preparedNames.has(target));
 	}
 	reserve(bytes: number): boolean {
@@ -1061,10 +994,7 @@ export class ResourceReadView {
 			this.failure = resourceBudgetError("resource_snapshot_budget_exceeded", true);
 			for (const entry of this.entries.values()) this.releaseObject(entry);
 			this.entries.clear();
-			this.dependencyIndex = undefined;
 			this.objectCount = 0;
-			this.contentCount = 0;
-			this.namesCount = 0;
 			if (this.load) throw this.failure;
 			return false;
 		}
@@ -1153,17 +1083,10 @@ export class ResourceReadView {
 		this.capturedBytes += Math.min(0, additional);
 		if (previous?.object && retained.object !== previous.object) this.releaseObject(previous);
 		this.objectCount += Number(retained.object !== undefined) - Number(previous?.object !== undefined);
-		this.contentCount +=
-			Number(retained.type === "file" && retained.content !== undefined) -
-			Number(previous?.type === "file" && previous.content !== undefined);
-		this.namesCount +=
-			Number(retained.type === "directory" && retained.entries !== undefined) -
-			Number(previous?.type === "directory" && previous.entries !== undefined);
 		if (retained.type === "file" && retained.content instanceof ChunkedContent)
 			this.retainContentPool(retained.content.pool);
 		if (retained.object) this.preparations().lifetime.own(retained.object);
 		this.entries.set(key, { ...retained, bytes });
-		this.dependencyIndex = undefined;
 	}
 	// Windows F_OK observes the final reparse point, including a dangling junction.
 	exists = async (target: string): Promise<boolean> =>
@@ -1905,10 +1828,7 @@ export class ResourceReadView {
 		this.failure = new Error("resource_snapshot_disposed");
 		this.contentOwners.clear();
 		this.entries.clear();
-		this.dependencyIndex = undefined;
 		this.objectCount = 0;
-		this.contentCount = 0;
-		this.namesCount = 0;
 		if (this.pending) this.preparations().lifetime.track(this.pending);
 		if (this.prepared)
 			return this.prepared.lifetime.dispose(() => {
@@ -2105,10 +2025,7 @@ export class ResourceReadView {
 	}
 	/** Fast read-only coverage probe before allocating a child evaluation or throwing on metadata-only views. */
 	covers(target: string, scope: ResourceDependency["scope"]): boolean {
-		if (!this.retained || !this.sealed) return false;
-		if (scope === "content" && !this.hasCapturedFileContent) return false;
-		if (scope === "names" && !this.hasCapturedNames) return false;
-		return resourceCovers(this.resolveEntry(target, followsResource(scope)).entry, scope);
+		return this.retained && this.sealed && resourceCovers(this.resolveEntry(target, followsResource(scope)).entry, scope);
 	}
 	private resolveEntry(
 		target: string,
@@ -2287,8 +2204,7 @@ async function watchReadonlyFilesystem(
 		if (stopped) return stopped === "closed" ? Promise.resolve() : Promise.reject(stopped);
 		return (pending ??= (async () => {
 			while (dirty.size && !stopped) {
-				const { maxTreeEntries: maxEntries } = speculativeConfig().filesystem;
-				const maxWatches = maxEntries;
+				const { maxHistoryEntries: maxWatches, maxTreeEntries: maxEntries } = speculativeConfig().filesystem;
 				const roots = [...dirty]
 					.sort((a, b) => a.length - b.length)
 					.reduce<string[]>((acc, dir) => {
@@ -3832,112 +3748,23 @@ export async function validateResourceVersion(
 		);
 	}
 }
-interface ObservationPathNode {
-	children?: ObservationPathNode[];
-	exact?: string[];
-	desc?: string[];
-	dir?: string[];
-	tree?: string[];
-}
-const observationPathIndices = new WeakMap<
-	ReadonlyMap<string, ResourceObservation>,
-	{ readonly size: number; readonly nodes: Map<string, ObservationPathNode> }
->();
-function parentPathKey(key: string): string | undefined {
-	if (path.sep === "/" && key.startsWith("/")) {
-		if (key === "/") return undefined;
-		const sep = key.lastIndexOf("/");
-		return sep <= 0 ? "/" : key.slice(0, sep);
-	}
-	const parent = filesystemPathKey(path.dirname(key));
-	return parent === key ? undefined : parent;
-}
-function pathKeyChain(raw: string): string[] {
-	const chain: string[] = [];
-	for (let cur: string | undefined = filesystemPathKey(raw); cur !== undefined; cur = parentPathKey(cur)) {
-		chain.push(cur);
-	}
-	chain.reverse();
-	return chain;
-}
-function observationPathIndex(observations: ReadonlyMap<string, ResourceObservation>): Map<string, ObservationPathNode> {
-	const cached = observationPathIndices.get(observations);
-	if (cached && cached.size === observations.size) return cached.nodes;
-	const nodes = new Map<string, ObservationPathNode>();
-	const ensureNode = (raw: string): ObservationPathNode => {
-		const leafKey = filesystemPathKey(raw);
-		const existing = nodes.get(leafKey);
-		if (existing) return existing;
-		const leaf: ObservationPathNode = {};
-		nodes.set(leafKey, leaf);
-		let child = leaf;
-		for (let parentKey = parentPathKey(leafKey); parentKey !== undefined; parentKey = parentPathKey(parentKey)) {
-			const parent = nodes.get(parentKey);
-			if (parent) {
-				(parent.children ??= []).push(child);
-				break;
-			}
-			const created: ObservationPathNode = { children: [child] };
-			nodes.set(parentKey, created);
-			child = created;
-		}
-		return leaf;
-	};
-	for (const [key, dependency] of observations) {
-		const node = ensureNode(dependency.path);
-		(node.exact ??= []).push(key);
-		if (dependency.scope === "binding") continue;
-		if (
-			dependency.scope === "resolution" ||
-			dependency.scope === "content" ||
-			dependency.scope === "stat" ||
-			dependency.scope === "type" ||
-			dependency.scope === "entry" ||
-			dependency.scope === "exists"
-		) {
-			(node.desc ??= []).push(key);
-		} else if (dependency.scope === "entries" || dependency.scope === "names") {
-			(node.dir ??= []).push(key);
-		} else {
-			(node.tree ??= []).push(key);
-		}
-	}
-	observationPathIndices.set(observations, { size: observations.size, nodes });
-	return nodes;
-}
 export function invalidateResourceInputs(
 	tokens: readonly ResourceVersionToken[],
 	paths: readonly string[],
 ): readonly string[] {
-	if (!paths.length) return [];
-	const chains = paths.map(pathKeyChain);
 	const dependencies = new Set<string>();
-	for (const token of tokens) {
-		if (!token.observations.size) continue;
-		const nodes = observationPathIndex(token.observations);
-		for (const chain of chains) {
-			for (let i = 0; i < chain.length; i++) {
-				const node = nodes.get(chain[i]!);
-				if (!node) break;
-				if (node.tree) for (const key of node.tree) dependencies.add(key);
-				if (i === chain.length - 2 && node.dir) {
-					for (const key of node.dir) dependencies.add(key);
-				}
-				if (i === chain.length - 1) {
-					if (node.exact) for (const key of node.exact) dependencies.add(key);
-					if (node.children?.length) {
-						const stack = [...node.children];
-						while (stack.length) {
-							const child = stack.pop()!;
-							if (child.desc) for (const key of child.desc) dependencies.add(key);
-							if (child.children?.length) for (const grand of child.children) stack.push(grand);
-						}
-					}
-				}
-			}
+	const precise = new Set<string>();
+	for (const token of tokens)
+		for (const [key, dependency] of token.observations) {
+			if (
+				paths.some((changed) =>
+					dependency.scope === "resolution"
+						? containsFilesystemPath(changed, dependency.path)
+						: affects(dependency, { path: changed, type: "rename", epoch: 0 }, precise),
+				)
+			)
+				dependencies.add(key);
 		}
-	}
-	if (!dependencies.size) return [];
 	return [...new Set(tokens.flatMap((token) => token.view?.invalidate(dependencies) ?? []))];
 }
 const persistentEntriesByArray = new WeakMap<

@@ -14,9 +14,7 @@ enum pi_domain_operation {
   PI_DOMAIN_CHANGES,
   PI_DOMAIN_TRACE = 11,
   PI_DOMAIN_EVENTS,
-  PI_DOMAIN_ADMIT,
-  PI_DOMAIN_FREEZE,
-  PI_DOMAIN_ACTIVITY
+  PI_DOMAIN_ADMIT
 };
 struct pi_domain_packet {
   unsigned int operation;
@@ -33,12 +31,6 @@ struct pi_domain_record {
   unsigned long long first;
   unsigned long long second;
 };
-#define PI_OPEN_WRITE_MASK 3U
-#define PI_CHANGE_OPENED_WRITE 4ULL
-#define PI_CHANGE_QUERY_VERSION 1ULL
-#define PI_CHANGE_QUERY_BINDING 2ULL
-#define PI_CHANGE_QUERY_NON_ATIME 4ULL
-#define PI_CHANGE_QUERY_MASK (PI_CHANGE_QUERY_VERSION | PI_CHANGE_QUERY_BINDING | PI_CHANGE_QUERY_NON_ATIME)
 struct pi_object_version {
   unsigned long long version;
   unsigned long long active;
@@ -46,8 +38,6 @@ struct pi_object_version {
   unsigned long long binding;
   unsigned long long born;
   unsigned long long filesystem;
-  unsigned long long opened_write;
-  unsigned long long non_atime_version;
 };
 struct pi_version_clock {
   unsigned long long version;

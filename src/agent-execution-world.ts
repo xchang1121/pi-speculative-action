@@ -539,52 +539,42 @@ export async function evaluateResourceQuery<Output>(
 							view.assertComplete(true);
 							let output: Output;
 							let completed = false;
-							const lastSourceByScope = new Map<string, object>();
 							try {
 								output = await view.evaluate(
 									execute,
 									(dependencies, commit) => observeOwner(versions, dependencies, commit),
 									root,
 									async function* (target, preparation, cold: boolean | "content" = true, scope) {
+										const owners = [
+											versions,
+											...[...(lookup?.(target) ?? [])].map(
+												(source) => resourceVersions.get(source)?.() ?? [],
+											),
+										];
 										const seenViews = new Set<ResourceReadView>();
-										const matches = (candidate: ResourceReadView) =>
-											preparation
-												? preparation.binding
-													? candidate.hasPreparedKey(preparation.binding, preparation.key)
-													: candidate.hasPreparedInputs
-												: !scope || !target || candidate.covers(target, scope);
-										function* yieldTokens(tokens: readonly ResourceVersionToken[], source?: object) {
+										for (const tokens of owners)
 											for (const token of tokens) {
 												const candidate = token.view;
 												if (!candidate || seenViews.has(candidate)) continue;
 												seenViews.add(candidate);
-												if (!matches(candidate)) continue;
-												if (source && scope) lastSourceByScope.set(scope, source);
+												if (preparation) {
+													if (
+														preparation.binding
+															? !candidate.hasPreparedKey(preparation.binding, preparation.key)
+															: !candidate.hasPreparedInputs
+													)
+														continue;
+												} else if (scope && target && !candidate.covers(target, scope)) {
+													continue;
+												}
 												yield {
 													view: candidate.readOnly(),
-													observed: (dependencies: ReadonlySet<string> | undefined, commit = true) =>
+													observed: (dependencies, commit) =>
 														dependencies
 															? [observe(token, dependencies, commit)]
 															: observeOwner(tokens, undefined, commit),
 												};
-												if (source && scope && lastSourceByScope.get(scope) === source)
-													lastSourceByScope.delete(scope);
 											}
-										}
-										yield* yieldTokens(versions);
-										const hinted = scope ? lastSourceByScope.get(scope) : undefined;
-										if (hinted) {
-											const tokens = resourceVersions.get(hinted)?.();
-											if (tokens) yield* yieldTokens(tokens, hinted);
-											else if (scope) lastSourceByScope.delete(scope);
-										}
-										if (lookup) {
-											for (const source of lookup(target)) {
-												if (source === hinted) continue;
-												const tokens = resourceVersions.get(source)?.();
-												if (tokens) yield* yieldTokens(tokens, source);
-											}
-										}
 										if (!cold && !preparation) return;
 										for await (const token of recover?.(target, preparation, cold === "content") ?? [])
 											if (token.view)
@@ -903,13 +893,12 @@ export function resourceSnapshotBranch<Outcome extends WorldOutput<ToolSettlemen
 			if (!owned) return [];
 			const removed = invalidateResourceInputs(owned, paths);
 			if (!removed.length) return removed;
-			return removed.filter((target) => !owned!.some((token) => token.view?.hasResource(target)));
+			const remaining = new Set(
+				owned.flatMap((token) => token.view?.resources.map((input) => input.path) ?? []),
+			);
+			return removed.filter((target) => !remaining.has(target));
 		},
 		inputResources: version.view && versions.flatMap((token) => token.view?.resources ?? []),
-		inputPayloads: versions.some(
-			(token) =>
-				Boolean(token.view?.hasCapturedFileContent || token.view?.hasCapturedNames || token.view?.hasPreparedInputs),
-		),
 		reconstructionScope: "current_action",
 		get capturedBytes() {
 			return proofBytes + inputBytes(versions);
@@ -943,24 +932,6 @@ export function resourceSnapshotBranch<Outcome extends WorldOutput<ToolSettlemen
 		},
 		...(version.view
 			? {
-					canReconstruct: (request: { readonly action: ActionKey; readonly args: unknown }) => {
-						if (!owned) return false;
-						const invocation = readonlyResourceInvocation(request.action, semantics);
-						if (!invocation?.filesystem) return false;
-						const root =
-							invocation.filesystemRoot ??
-							(request.action.executionFingerprint === executionFingerprint ? version.root : undefined);
-						if (!root) return false;
-						if (!invocation.canReconstruct) return true;
-						return invocation.canReconstruct(
-							{
-								hasPrepared: (binding, predicate) =>
-									versions.some((token) => token.view?.hasPrepared(binding, predicate)),
-								hasCapturedFileContent: versions.some((token) => token.view?.hasCapturedFileContent),
-							},
-							request.args,
-						);
-					},
 					reconstruct: async (
 						request: Parameters<NonNullable<WorldBranch<ToolSettlement>["reconstruct"]>>[0],
 					) => {

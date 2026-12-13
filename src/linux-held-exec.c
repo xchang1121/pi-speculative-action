@@ -24,7 +24,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/auxv.h>
-#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/prctl.h>
@@ -40,9 +39,7 @@
 #include <sys/un.h>
 #include <sys/user.h>
 #include <sys/utsname.h>
-#include <sys/vfs.h>
 #include <sys/wait.h>
-#include <sys/xattr.h>
 #include <unistd.h>
 #ifdef __PIC__
 #include <dlfcn.h>
@@ -454,37 +451,6 @@ static int readonly_root(void) {
 }
 #endif
 
-#define PI_PIPEFS_MAGIC 0x50495045UL
-
-/* Prove an inherited fd is a read-only anonymous pipe with zero writers (POLLHUP) and zero unread bytes. */
-static int is_eof_pipe_fd(pid_t pid, int fd) {
-#if defined(SYS_pidfd_open) && defined(SYS_pidfd_getfd)
-  int pidfd = (int)syscall(SYS_pidfd_open, pid, 0);
-  if (pidfd < 0)
-    return 0;
-  int duped = (int)syscall(SYS_pidfd_getfd, pidfd, fd, 0);
-  close(pidfd);
-  if (duped < 0)
-    return 0;
-  struct stat st;
-  struct statfs sfs;
-  int flags = fcntl(duped, F_GETFL);
-  struct pollfd p = {.fd = duped, .events = POLLIN};
-  int avail = -1;
-  int ok = fstat(duped, &st) == 0 && S_ISFIFO(st.st_mode) &&
-           fstatfs(duped, &sfs) == 0 && (unsigned long)sfs.f_type == PI_PIPEFS_MAGIC &&
-           flags >= 0 && (flags & O_ACCMODE) == O_RDONLY &&
-           poll(&p, 1, 0) == 1 && (p.revents & (POLLHUP | POLLIN | POLLERR | POLLNVAL)) == POLLHUP &&
-           ioctl(duped, FIONREAD, &avail) == 0 && avail == 0;
-  close(duped);
-  return ok;
-#else
-  (void)pid;
-  (void)fd;
-  return 0;
-#endif
-}
-
 /* Open a gate (0), bind its observer PID (>0), or release the parent ends (-1).
  * Thread-local state cannot lend one worker's launch to another callback. */
 static napi_value startup_bridge(napi_env env, napi_callback_info info) {
@@ -557,13 +523,6 @@ static napi_value startup_bridge(napi_env env, napi_callback_info info) {
       if (length != sizeof(struct utsname))
         return NULL;
       value = uname(bytes);
-    } else if (operation == -22) {
-      /* 1-byte follow flag followed by NUL-terminated path; returns listxattr/llistxattr byte count or -errno. */
-      if (length < 3 || strnlen((char *)bytes + 1, length - 1) != length - 2)
-        return NULL;
-      const char *target = (char *)bytes + 1;
-      ssize_t listed = ((uint8_t *)bytes)[0] ? listxattr(target, NULL, 0) : llistxattr(target, NULL, 0);
-      value = listed >= 0 ? (listed > INT32_MAX ? INT32_MAX : (int32_t)listed) : -1;
     } else if (operation == -17) {
       int32_t pid_arg;
       if (length != 2064)
@@ -746,26 +705,6 @@ static napi_value startup_bridge(napi_env env, napi_callback_info info) {
       value = pi_domain_exchange((char *)bytes + sizeof(packet), &packet);
       if (!value)
         memcpy(bytes, &packet, sizeof(packet));
-    } else if (operation == -20) {
-      int32_t fields[3];
-      if (length != sizeof(fields))
-        return NULL;
-      memcpy(fields, bytes, sizeof(fields));
-#ifdef SYS_kcmp
-      long cmp = syscall(SYS_kcmp, (pid_t)le32toh((uint32_t)fields[0]),
-                         (pid_t)le32toh((uint32_t)fields[0]), KCMP_FILE,
-                         (unsigned long)le32toh((uint32_t)fields[1]),
-                         (unsigned long)le32toh((uint32_t)fields[2]));
-      value = cmp == 0 ? 1 : 0;
-#else
-      value = 0;
-#endif
-    } else if (operation == -21) {
-      int32_t fields[2];
-      if (length != sizeof(fields))
-        return NULL;
-      memcpy(fields, bytes, sizeof(fields));
-      value = is_eof_pipe_fd((pid_t)le32toh((uint32_t)fields[0]), (int)le32toh((uint32_t)fields[1]));
     } else if (operation == -7) {
       uint32_t fd;
       if (length < 5)
@@ -899,235 +838,6 @@ static int replace_with_exit(pid_t pid, unsigned code) {
 #endif
 }
 
-/* Restore user-stack AT_EXECFN to the original invoked path for ELF descriptor launches before _start runs. */
-static void restore_elf_execfn(pid_t pid, pid_t previous, const char *route_prefix) {
-#if defined(__x86_64__)
-  enum {
-    ROUTE_BUFFER_BYTES = 8192,
-    MIN_ROUTE_HEADER_BYTES = 6,
-    MAX_INVOKED_PATH_BYTES = 4096,
-    STACK_ALIGN_BYTES = 16,
-    PADDED_EXECFN_BYTES = MAX_INVOKED_PATH_BYTES + STACK_ALIGN_BYTES,
-    MAX_STACK_WORDS = 8192,
-    INITIAL_STACK_CHUNK_WORDS = 512,
-    NEXT_STACK_CHUNK_WORDS = 1024,
-    MAX_ARGC_WORDS = 65536,
-    EXEC_ID_HEX_LEN = 16,
-    RESTORED_LOG_ENTRY_BYTES = 64,
-  };
-  static const char PROC_SELF_FD_PREFIX[] = "/proc/self/fd/";
-  const size_t proc_self_fd_len = sizeof(PROC_SELF_FD_PREFIX) - 1;
-  if (!route_prefix || !*route_prefix)
-    return;
-  char path[PATH_MAX];
-  int fd = -1;
-  if (snprintf(path, sizeof(path), "%s%d", route_prefix, (int)pid) < (int)sizeof(path))
-    fd = open(path, O_RDWR | O_NOFOLLOW | O_CLOEXEC);
-  if (fd < 0 && previous > 0 && previous != pid &&
-      snprintf(path, sizeof(path), "%s%d", route_prefix, (int)previous) < (int)sizeof(path))
-    fd = open(path, O_RDWR | O_NOFOLLOW | O_CLOEXEC);
-  if (fd < 0)
-    return;
-  char route[ROUTE_BUFFER_BYTES];
-  ssize_t n = pread(fd, route, sizeof(route), 0);
-  if (n < MIN_ROUTE_HEADER_BYTES || (route[0] != 'P' && route[0] != 'p') || route[1] != '\0') {
-    close(fd);
-    return;
-  }
-  char *nul1 = memchr(route + 2, '\0', (size_t)(n - 2));
-  if (!nul1 || nul1 + 1 >= route + n) {
-    close(fd);
-    return;
-  }
-  const char *invoked = nul1 + 1;
-  char *nul2 = memchr(invoked, '\0', (size_t)((route + n) - invoked));
-  size_t invoked_len = nul2 ? (size_t)(nul2 - invoked) : 0;
-  if (!nul2 || invoked_len == 0 || invoked_len >= MAX_INVOKED_PATH_BYTES) {
-    close(fd);
-    return;
-  }
-  const char *comm = nul2 + 1;
-  char *nul3 = comm < route + n ? memchr(comm, '\0', (size_t)((route + n) - comm)) : NULL;
-  const char *cwd = nul3 ? nul3 + 1 : NULL;
-  char *nul4 = cwd && cwd < route + n ? memchr(cwd, '\0', (size_t)((route + n) - cwd)) : NULL;
-  const char *exec_id = nul4 ? nul4 + 1 : NULL;
-  char *nul5 = exec_id && exec_id < route + n ? memchr(exec_id, '\0', (size_t)((route + n) - exec_id)) : NULL;
-  if (!nul5 || (size_t)(nul5 - exec_id) != EXEC_ID_HEX_LEN) {
-    close(fd);
-    return;
-  }
-  for (size_t i = 0; i < EXEC_ID_HEX_LEN; i++) {
-    char c = exec_id[i];
-    if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
-      close(fd);
-      return;
-    }
-  }
-  struct user_regs_struct regs;
-  const uint64_t stack_align_mask = (uint64_t)(STACK_ALIGN_BYTES - 1);
-  if (ptrace(PTRACE_GETREGS, pid, 0, &regs) < 0 || (regs.rsp & stack_align_mask) != 0) {
-    close(fd);
-    return;
-  }
-  uint64_t *words = malloc(MAX_STACK_WORDS * sizeof(uint64_t));
-  if (!words) {
-    close(fd);
-    return;
-  }
-  size_t loaded = 0;
-  size_t table_words = 0;
-  size_t auxv_start = 0;
-  size_t execfn_idx = 0;
-  int found_execfn = 0;
-  int parse_ok = 0;
-  while (loaded < MAX_STACK_WORDS) {
-    size_t chunk = loaded == 0 ? INITIAL_STACK_CHUNK_WORDS : NEXT_STACK_CHUNK_WORDS;
-    if (loaded + chunk > MAX_STACK_WORDS)
-      chunk = MAX_STACK_WORDS - loaded;
-    struct iovec local = {.iov_base = words + loaded, .iov_len = chunk * sizeof(uint64_t)};
-    struct iovec remote = {.iov_base = (void *)(uintptr_t)(regs.rsp + loaded * sizeof(uint64_t)),
-                           .iov_len = chunk * sizeof(uint64_t)};
-    ssize_t got = process_vm_readv(pid, &local, 1, &remote, 1, 0);
-    if (got <= 0)
-      break;
-    loaded += (size_t)got / sizeof(uint64_t);
-    if (loaded < 4)
-      continue;
-    uint64_t argc = words[0];
-    if (argc > MAX_ARGC_WORDS)
-      break;
-    size_t pos = 1 + (size_t)argc;
-    if (pos >= loaded)
-      continue;
-    if (words[pos] != 0)
-      break;
-    pos++;
-    while (pos < loaded && words[pos] != 0)
-      pos++;
-    if (pos >= loaded)
-      continue;
-    pos++;
-    auxv_start = pos;
-    int done_auxv = 0;
-    while (pos + 1 < loaded) {
-      uint64_t type = words[pos];
-      if (type == 0) {
-        table_words = pos + 2;
-        done_auxv = 1;
-        break;
-      }
-      if (type == AT_EXECFN) {
-        execfn_idx = pos + 1;
-        found_execfn = 1;
-      }
-      pos += 2;
-    }
-    if (done_auxv) {
-      parse_ok = found_execfn;
-      break;
-    }
-  }
-  if (!parse_ok) {
-    free(words);
-    close(fd);
-    return;
-  }
-  uint64_t table_bytes = (uint64_t)table_words * sizeof(uint64_t);
-  uint64_t table_end = regs.rsp + table_bytes;
-  /* Confirm the kernel-installed AT_EXECFN really is a sandlock descriptor launch. */
-  char current_execfn[sizeof(PROC_SELF_FD_PREFIX)] = {0};
-  {
-    struct iovec local = {.iov_base = current_execfn, .iov_len = proc_self_fd_len};
-    struct iovec remote = {.iov_base = (void *)(uintptr_t)words[execfn_idx],
-                           .iov_len = proc_self_fd_len};
-    if (process_vm_readv(pid, &local, 1, &remote, 1, 0) != (ssize_t)proc_self_fd_len ||
-        memcmp(current_execfn, PROC_SELF_FD_PREFIX, proc_self_fd_len) != 0) {
-      free(words);
-      close(fd);
-      return;
-    }
-  }
-  /* Verify no argv, envp, or auxv string pointer aliases inside [rsp, table_end). */
-  int alias = 0;
-  for (size_t i = 1; i < 1 + (size_t)words[0]; i++)
-    if (words[i] >= regs.rsp && words[i] < table_end)
-      alias = 1;
-  for (size_t i = 2 + (size_t)words[0]; words[i] != 0; i++)
-    if (words[i] >= regs.rsp && words[i] < table_end)
-      alias = 1;
-  for (size_t i = auxv_start; i + 1 < table_words; i += 2) {
-    uint64_t type = words[i];
-    if (type == 0)
-      break;
-    uint64_t val = words[i + 1];
-    if ((type == AT_EXECFN || type == AT_PLATFORM || type == AT_BASE_PLATFORM || type == AT_RANDOM) &&
-        val >= regs.rsp && val < table_end)
-      alias = 1;
-  }
-  if (alias) {
-    free(words);
-    close(fd);
-    return;
-  }
-  uint64_t delta = (invoked_len + 1 + stack_align_mask) & ~stack_align_mask;
-  if (regs.rsp <= delta) {
-    free(words);
-    close(fd);
-    return;
-  }
-  uint64_t new_rsp = regs.rsp - delta;
-  uint64_t str_addr = table_end - delta;
-  /* Probe-write strictly below old rsp first so failure never disturbs the live stack frame. */
-  uint64_t probe_zero = 0;
-  {
-    struct iovec local = {.iov_base = &probe_zero, .iov_len = sizeof(probe_zero)};
-    struct iovec remote = {.iov_base = (void *)(uintptr_t)new_rsp, .iov_len = sizeof(probe_zero)};
-    if (process_vm_writev(pid, &local, 1, &remote, 1, 0) != (ssize_t)sizeof(probe_zero)) {
-      free(words);
-      close(fd);
-      return;
-    }
-  }
-  char padded[PADDED_EXECFN_BYTES];
-  memset(padded, 0, (size_t)delta);
-  memcpy(padded, invoked, invoked_len);
-  words[execfn_idx] = str_addr;
-  struct iovec local_w[2] = {
-      {.iov_base = words, .iov_len = (size_t)table_bytes},
-      {.iov_base = padded, .iov_len = (size_t)delta},
-  };
-  struct iovec remote_w = {.iov_base = (void *)(uintptr_t)new_rsp,
-                           .iov_len = (size_t)(table_bytes + delta)};
-  if (process_vm_writev(pid, local_w, 2, &remote_w, 1, 0) == (ssize_t)(table_bytes + delta)) {
-    regs.rsp = new_rsp;
-    if (ptrace(PTRACE_SETREGS, pid, 0, &regs) == 0) {
-      char done = route[0] == 'P' ? 'R' : 'r';
-      if (pwrite(fd, &done, 1, 0) != 1)
-        (void)0;
-      char log_path[PATH_MAX];
-      if (snprintf(log_path, sizeof(log_path), "%srestored", route_prefix) < (int)sizeof(log_path)) {
-        int log_fd = open(log_path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0600);
-        if (log_fd >= 0) {
-          char entry[RESTORED_LOG_ENTRY_BYTES];
-          int entry_len = snprintf(entry, sizeof(entry), "%.*s %d %d\n", (int)EXEC_ID_HEX_LEN, exec_id, (int)pid, (int)previous);
-          if (entry_len > 0 && entry_len < (int)sizeof(entry)) {
-            if (write(log_fd, entry, (size_t)entry_len) != entry_len)
-              (void)0;
-          }
-          close(log_fd);
-        }
-      }
-    }
-  }
-  free(words);
-  close(fd);
-#else
-  (void)pid;
-  (void)previous;
-  (void)route_prefix;
-#endif
-}
-
 static int transfer(int fd, void *buffer, size_t length, int writing) {
   unsigned char *cursor = buffer;
   while (length) {
@@ -1162,29 +872,6 @@ static FILE *process_file(pid_t pid, const char *name) {
   char path[64];
   snprintf(path, sizeof(path), "/proc/%d/%s", pid, name);
   return fopen(path, "re");
-}
-
-#define PI_REPLAYABLE_FILE_FLAGS ((unsigned long)(O_ACCMODE | O_APPEND | O_NONBLOCK | O_CLOEXEC | 0100000))
-
-static int is_replayable_output_file(pid_t pid, int fd) {
-  char path[64];
-  snprintf(path, sizeof(path), "/proc/%ld/fdinfo/%d", (long)pid, fd);
-  FILE *file = fopen(path, "r");
-  if (!file)
-    return 0;
-  char line[128];
-  int ok = 0;
-  while (fgets(line, sizeof(line), file)) {
-    if (!strncmp(line, "flags:", 6)) {
-      char *end = NULL;
-      unsigned long flags = strtoul(line + 6, &end, 8);
-      ok = end && end != line + 6 && (flags & O_ACCMODE) == O_WRONLY &&
-           !(flags & ~PI_REPLAYABLE_FILE_FLAGS);
-      break;
-    }
-  }
-  fclose(file);
-  return ok;
 }
 
 /* Check /proc/<pid>/fd; when check_stdio is set, also mirror checkReplayableDescriptors() before taking the global barrier. */
@@ -1233,9 +920,6 @@ static int scan_descriptors(pid_t pid, int check_stdio) {
     return unmodeled;
   if (unmodeled != 0 || !seen1 || !seen2)
     return unmodeled < 0 ? -1 : 1;
-  int reg_seen[2] = {0, 0};
-  dev_t reg_dev[2] = {0, 0};
-  ino_t reg_ino[2] = {0, 0};
   for (int fd = 0; fd <= 2; fd++) {
     if (fd == 0 && !seen0)
       continue;
@@ -1245,18 +929,12 @@ static int scan_descriptors(pid_t pid, int check_stdio) {
       return -1;
     mode_t kind = st.st_mode & S_IFMT;
     if (fd == 0) {
-      if (kind != S_IFCHR && !(kind == S_IFIFO && is_eof_pipe_fd(pid, 0)))
+      if (kind != S_IFCHR)
         return 1;
       continue;
     }
     if (kind == S_IFIFO || kind == S_IFSOCK)
       continue;
-    if (kind == S_IFREG && is_replayable_output_file(pid, fd)) {
-      reg_seen[fd - 1] = 1;
-      reg_dev[fd - 1] = st.st_dev;
-      reg_ino[fd - 1] = st.st_ino;
-      continue;
-    }
     if (kind == S_IFCHR) {
       char target[32];
       ssize_t len = readlink(path, target, sizeof(target) - 1);
@@ -1264,14 +942,6 @@ static int scan_descriptors(pid_t pid, int check_stdio) {
         continue;
     }
     return 1;
-  }
-  if (reg_seen[0] && reg_seen[1] && reg_dev[0] == reg_dev[1] && reg_ino[0] == reg_ino[1]) {
-#ifdef SYS_kcmp
-    if (syscall(SYS_kcmp, pid, pid, KCMP_FILE, 1UL, 2UL) != 0)
-      return 1;
-#else
-    return 1;
-#endif
   }
   return 0;
 }
@@ -1455,16 +1125,13 @@ static int cwd_within_root(pid_t pid, const char *root) {
          (cwd[root_len] == '\0' || cwd[root_len] == '/');
 }
 
-static int has_shared_context_sibling(struct traced_process *processes, struct traced_process *self) {
+static int has_shared_files_sibling(struct traced_process *processes, struct traced_process *self) {
 #ifdef SYS_kcmp
   for (struct traced_process *other = processes; other; other = other->next) {
     if (other == self || other->historical || other->vforking || other->pid == self->pid)
       continue;
-    long same_files = syscall(SYS_kcmp, self->pid, other->pid, KCMP_FILES, 0, 0);
-    if (same_files == 0 || (same_files < 0 && errno != ESRCH))
-      return 1;
-    long same_fs = syscall(SYS_kcmp, self->pid, other->pid, KCMP_FS, 0, 0);
-    if (same_fs == 0 || (same_fs < 0 && errno != ESRCH))
+    long same = syscall(SYS_kcmp, self->pid, other->pid, KCMP_FILES, 0, 0);
+    if (same == 0 || (same < 0 && errno != ESRCH))
       return 1;
   }
   return 0;
@@ -1473,17 +1140,6 @@ static int has_shared_context_sibling(struct traced_process *processes, struct t
   (void)self;
   return 1;
 #endif
-}
-
-static int has_regular_stdio(pid_t pid) {
-  char path[64];
-  struct stat st;
-  for (int fd = 1; fd <= 2; fd++) {
-    snprintf(path, sizeof(path), "/proc/%ld/fd/%d", (long)pid, fd);
-    if (stat(path, &st) < 0 || S_ISREG(st.st_mode))
-      return 1;
-  }
-  return 0;
 }
 
 static int actor_decision(struct decision_job *job) {
@@ -1683,8 +1339,7 @@ static int start_decision(struct traced_process *process, const char *socket_pat
 }
 
 /* A reply either advances staging, completes observation, or poisons execution. */
-static int advance_decision(struct traced_process *processes, struct traced_process *item,
-                            int descriptors, pid_t *barrier) {
+static int advance_decision(struct traced_process *item, int descriptors, pid_t *barrier) {
   struct decision_job *job = item->job;
   unsigned code;
   ssize_t received = recv(job->channel[0], &code, sizeof(code), MSG_DONTWAIT);
@@ -1692,17 +1347,11 @@ static int advance_decision(struct traced_process *processes, struct traced_proc
     char reply;
     if (code == TRACER_CMD_ACQUIRE_BARRIER) {
       if (descriptors && !item->historical) {
-        if (!*barrier && !has_shared_context_sibling(processes, item) &&
-            !has_regular_stdio(item->pid)) {
-          reply = 'Y';
-        } else {
-          item->pending = 1;
-          item->awaiting_barrier = 1;
-          return 0;
-        }
-      } else {
-        reply = 'N';
+        item->pending = 1;
+        item->awaiting_barrier = 1;
+        return 0;
       }
+      reply = 'N';
     } else if (code == TRACER_CMD_RELEASE_BARRIER && descriptors && item->armed) {
       item->pending = 0;
       item->awaiting_barrier = 0;
@@ -2115,7 +1764,7 @@ static int filter_allows_skip(const struct held_filter *filter, pid_t pid) {
 
 static int trace(const char *socket_path, const char *token, const char *execution_id, int skip,
                  unsigned skip_code, int descriptors, int skip_root, const char *source_root,
-                 const char *filter_path, const char *route_prefix) {
+                 const char *filter_path) {
   pid_t barrier = 0;
   sigset_t blocked;
   sigset_t original;
@@ -2158,7 +1807,7 @@ static int trace(const char *socket_path, const char *token, const char *executi
       struct decision_job *job = item->job;
       if (!job)
         continue;
-      int result = advance_decision(processes, item, descriptors, &barrier);
+      int result = advance_decision(item, descriptors, &barrier);
       if (result < 0)
         goto fatal;
       if (result > 0) {
@@ -2375,8 +2024,6 @@ static int trace(const char *socket_path, const char *token, const char *executi
       if ((pid_t)previous != pid) {
         release_process(&processes, (pid_t)previous, 0);
       }
-      if (phase == OBSERVING && route_prefix)
-        restore_elf_execfn(pid, (pid_t)previous, route_prefix);
     }
     if (target_exec) {
       if (phase != DRAINING && skip && replace_with_exit(pid, skip_code) < 0)
@@ -2399,7 +2046,7 @@ static int trace(const char *socket_path, const char *token, const char *executi
             break;
           if ((source_root && !cwd_within_root(pid, source_root)) || scan_descriptors(pid, 1) != 0)
             break;
-          if (descriptors && has_shared_context_sibling(processes, item)) {
+          if (descriptors && has_shared_files_sibling(processes, item)) {
             item->pending = 1;
             break;
           }
@@ -2588,12 +2235,10 @@ int main(int argc, char **argv) {
     char *skip = getenv("PI_SPEC_HELD_EXEC_ROOT");
     char *source_root = getenv("PI_SPEC_HELD_EXEC_SOURCE_ROOT");
     char *filter_path = getenv("PI_SPEC_HELD_EXEC_FILTER");
-    char *route_prefix = getenv("PI_SPEC_HELD_EXEC_ROUTE_PREFIX");
     if (!probe && (!socket || !token || !id))
       return 64;
     return trace(socket, token, id, probe, probe ? (unsigned)atoi(argv[2]) : 0,
-                 descriptors && !strcmp(descriptors, "1"), !!skip, source_root, filter_path,
-                 route_prefix);
+                 descriptors && !strcmp(descriptors, "1"), !!skip, source_root, filter_path);
   }
   if (argc >= 5 && (!strcmp(argv[1], "--exec") || !strcmp(argv[1], "--exec-closed-input")))
     return execute_stdio(argv[2], argv + 3, !strcmp(argv[1], "--exec-closed-input"));

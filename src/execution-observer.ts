@@ -5,7 +5,6 @@ import { speculativeConfig } from "./config-schema.ts";
 import {
 	composeUnixTimestampNs,
 	FILESYSTEM_OBSERVATION_FIELDS,
-	NON_ATIME_OBSERVATION_FIELDS,
 	type FilesystemObservationField,
 	filesystemObservationDigest,
 } from "./filesystem-evidence.ts";
@@ -23,7 +22,7 @@ export type ObservedProcessPath =
 			readonly role: DependencyRole;
 			readonly listed?: true;
 			/** Uniform non-writing lookup error; the dependency walker must independently prove the failing component. */
-			readonly lookupFailure?: "ENOENT" | "ENOTDIR" | "EACCES";
+			readonly lookupFailure?: "ENOENT" | "ENOTDIR";
 	  }
 	| ({
 			readonly path: string;
@@ -33,7 +32,6 @@ export type ObservedProcessPath =
 	  } & StatObservation);
 export interface ExecutionObservation {
 	readonly streamMetadataObserved?: boolean;
-	readonly stderrMetadataObserved?: boolean;
 	/** Final O_APPEND | O_NONBLOCK status flags on [stdout, stderr] when altered during execution. */
 	readonly outputStatusFlags?: readonly [number, number];
 	/** True when any traced process attempted to connect to the host subcomputation channel. */
@@ -62,12 +60,6 @@ export interface ExecutionObservation {
 	readonly locks?: readonly {
 		readonly path: string;
 		readonly exclusive: boolean;
-	}[];
-	/** Successful xattr writes whose surviving files must be proven xattr-free (e.g. minimal POSIX ACL -> mode only). */
-	readonly deferredXattrWrites?: readonly {
-		readonly name: string;
-		readonly target: string;
-		readonly follow: boolean;
 	}[];
 }
 export interface ExecutionObservationOptions {
@@ -107,10 +99,6 @@ export interface ExecutionObservationOptions {
 	readonly outputEndpoints?: readonly string[];
 	/** Paths proven to be exclusively created and removed within this execution with zero net host effect. */
 	readonly ephemeralPaths?: ReadonlySet<string>;
-	/** Per-exec AT_EXECFN restoration proofs recorded by held-exec, keyed by broker seccomp notification ID. */
-	readonly restoredExecs?: ReadonlyMap<bigint, { readonly pid: number; readonly previous: number; readonly conflict?: boolean }>;
-	/** Directories created earlier in the enclosing session trace (proving O_CREAT targets inside them are new). */
-	readonly enclosingCreatedDirs?: ReadonlySet<string>;
 }
 // Linux x86-64 syscall numbers carried by the collector ABI.
 // Each row starts at its first Linux x86-64 syscall number. Gaps have no entry.
@@ -218,12 +206,6 @@ function endpoint(file?: FileIdentity) {
 	if (type === 0x1000 || type === 0xc000)
 		return (type === 0x1000 ? "pipe" : "socket") + ":[" + file!.inode + "]";
 }
-function outputEndpoint(file?: FileIdentity) {
-	const stream = endpoint(file);
-	if (stream) return stream;
-	if (file && (file.mode & 0xf000) === 0x8000)
-		return "file:" + linuxDevice(BigInt(file.device >>> 20), BigInt(file.device & 0xfffff)) + ":" + file.inode;
-}
 type BinaryRecord = {
 	pid: number;
 	at: number;
@@ -267,8 +249,6 @@ type BinaryRecord = {
 	utsFingerprint?: Sha256Digest;
 	beforeExec?: BinaryRecord;
 	exec?: boolean;
-	projectedElf?: boolean;
-	projectedExecId?: bigint;
 };
 type TraceFile = { pid: number; lines: BinaryRecord[] };
 type StatObservation = {
@@ -277,7 +257,6 @@ type StatObservation = {
 	readonly atimeNs?: bigint;
 	readonly nonAtimeDigest?: Sha256Digest;
 	readonly relatimeArmed?: boolean;
-	readonly nonSymlink?: boolean;
 };
 function isSelfRelatimeAdvance(
 	before: Pick<StatObservation, "atimeNs" | "nonAtimeDigest">,
@@ -299,14 +278,11 @@ function pathname(bytes: Buffer) {
 	if (value.includes("\0")) throw new Error("invalid execution pathname");
 	return value;
 }
-function isKernelRestartErrno(result: number | undefined): boolean {
-	return result === -512 || result === -513 || result === -514 || result === -516;
-}
 function isStat(name: string) {
-	return name === "fstat" || name === "newfstatat" || name === "statx" || name === "stat" || name === "lstat";
+	return ["stat", "lstat", "fstat", "newfstatat", "statx"].includes(name);
 }
 function isOpen(name: string) {
-	return name === "openat" || name === "open" || name === "openat2" || name === "creat";
+	return ["open", "openat", "openat2", "creat"].includes(name);
 }
 function isExec(name: string) {
 	return name === "execve" || name === "execveat";
@@ -387,7 +363,7 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 		if (!id || !task || owner !== domain) throw new Error("invalid execution record envelope");
 		const body = frame.subarray(48, 48 + size);
 		const pid = Number(task & 0xffffffffn);
-		if (kind === 10 || kind === 11 || kind === 138 || kind === 139) {
+		if ([10, 11, 138, 139].includes(kind)) {
 			let pendingFrame = inputFrames.get(id);
 			if (error || !size || !!pendingFrame !== ((kind & 127) === 11))
 				throw new Error("invalid native input frame");
@@ -518,14 +494,7 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 			const record = append(name);
 			record.pending = true;
 			record.layout = body.readUInt32LE(4);
-			record.args = [
-				body.readBigUInt64LE(8),
-				body.readBigUInt64LE(16),
-				body.readBigUInt64LE(24),
-				body.readBigUInt64LE(32),
-				body.readBigUInt64LE(40),
-				body.readBigUInt64LE(48),
-			];
+			record.args = Array.from({ length: 6 }, (_, index) => body.readBigUInt64LE(8 + 8 * index));
 			record.anchors = [identity(body, 56), identity(body, 80)];
 			calls.set(id, record);
 			if (isExec(name)) executing.set(pid, record);
@@ -560,13 +529,8 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 				record.socket = pathname(body.subarray(2, end < 0 ? size : end));
 			}
 		} else if (kind === 21) (record.output ??= []).push(Buffer.from(body));
-		else if (kind === 25 && isExec(record.name)) {
-			if (size === 9 && body[0] === 1) {
-				record.projectedElf = true;
-				record.projectedExecId = body.readBigUInt64LE(1);
-			} else if (!size) record.incomplete = "exec_projection_unproven";
-			else throw new Error("unexpected execution frame " + kind);
-		}
+		else if (kind === 25 && !size && isExec(record.name))
+			record.incomplete = "exec_projection_unproven";
 		else if (
 			kind === 0 &&
 			size === 80 &&
@@ -590,10 +554,8 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 						: { valid: true, expected: responseError || Number(body.readBigInt64LE(8)) };
 			complete(id, record);
 		} else if (kind === 5 || kind === 9) {
-			if (kind === 5) {
-				if (!(record.returned && isKernelRestartErrno(record.result)))
-					record.incomplete = "native_metadata_rejected";
-			} else if (!record.exec) record.incomplete = "interrupted_execution_call:" + record.name;
+			if (kind === 5) record.incomplete = "native_metadata_rejected";
+			else if (!record.exec) record.incomplete = "interrupted_execution_call:" + record.name;
 			record.pending = false;
 			calls.delete(id);
 		} else if (kind === 20 && size === 64 && !record.returned) {
@@ -687,71 +649,67 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 	};
 }
 
-const LINUX_STATX_TYPE_MASK = 1;
-const LINUX_S_IFMT = 0o170000n;
-const LINUX_S_IFLNK = 0o120000n;
-
-const STATX_FIELD_MASKS: Partial<Record<FilesystemObservationField, number>> = {
-	mode: 3,
-	nlink: 4,
-	uid: 8,
-	gid: 16,
-	atimeNs: 32,
-	mtimeNs: 64,
-	ctimeNs: 128,
-	ino: 256,
-	size: 512,
-	blocks: 1024,
-};
-
 function nativeStatObservation(bytes: Buffer, extended: boolean): StatObservation {
+	const integer = (offset: number, size = 8, signed = false) => {
+		if (size === 2) return BigInt(bytes.readUInt16LE(offset));
+		if (size === 4) return BigInt(bytes.readUInt32LE(offset));
+		return signed ? bytes.readBigInt64LE(offset) : bytes.readBigUInt64LE(offset);
+	};
+	const time = (offset: number) =>
+		composeUnixTimestampNs(integer(offset, 8, true), integer(offset + 8, extended ? 4 : 8));
+	const device = (offset: number) => linuxDevice(integer(offset, 4), integer(offset + 4, 4));
 	const values = extended
 		? {
-				dev: linuxDevice(BigInt(bytes.readUInt32LE(136)), BigInt(bytes.readUInt32LE(140))),
-				ino: bytes.readBigUInt64LE(32),
-				mode: BigInt(bytes.readUInt16LE(28)),
-				nlink: BigInt(bytes.readUInt32LE(16)),
-				uid: BigInt(bytes.readUInt32LE(20)),
-				gid: BigInt(bytes.readUInt32LE(24)),
-				rdev: linuxDevice(BigInt(bytes.readUInt32LE(128)), BigInt(bytes.readUInt32LE(132))),
-				size: bytes.readBigUInt64LE(40),
-				blksize: BigInt(bytes.readUInt32LE(4)),
-				blocks: bytes.readBigUInt64LE(48),
-				atimeNs: composeUnixTimestampNs(bytes.readBigInt64LE(64), BigInt(bytes.readUInt32LE(72))),
-				mtimeNs: composeUnixTimestampNs(bytes.readBigInt64LE(112), BigInt(bytes.readUInt32LE(120))),
-				ctimeNs: composeUnixTimestampNs(bytes.readBigInt64LE(96), BigInt(bytes.readUInt32LE(104))),
+				dev: device(136),
+				ino: integer(32),
+				mode: integer(28, 2),
+				nlink: integer(16, 4),
+				uid: integer(20, 4),
+				gid: integer(24, 4),
+				rdev: device(128),
+				size: integer(40),
+				blksize: integer(4, 4),
+				blocks: integer(48),
+				atimeNs: time(64),
+				mtimeNs: time(112),
+				ctimeNs: time(96),
 			}
 		: {
-				dev: bytes.readBigUInt64LE(0),
-				ino: bytes.readBigUInt64LE(8),
-				nlink: bytes.readBigUInt64LE(16),
-				mode: BigInt(bytes.readUInt32LE(24)),
-				uid: BigInt(bytes.readUInt32LE(28)),
-				gid: BigInt(bytes.readUInt32LE(32)),
-				rdev: bytes.readBigUInt64LE(40),
-				size: bytes.readBigInt64LE(48),
-				blksize: bytes.readBigInt64LE(56),
-				blocks: bytes.readBigInt64LE(64),
-				atimeNs: composeUnixTimestampNs(bytes.readBigInt64LE(72), bytes.readBigUInt64LE(80)),
-				mtimeNs: composeUnixTimestampNs(bytes.readBigInt64LE(88), bytes.readBigUInt64LE(96)),
-				ctimeNs: composeUnixTimestampNs(bytes.readBigInt64LE(104), bytes.readBigUInt64LE(112)),
+				dev: integer(0),
+				ino: integer(8),
+				nlink: integer(16),
+				mode: integer(24, 4),
+				uid: integer(28, 4),
+				gid: integer(32, 4),
+				rdev: integer(40),
+				size: integer(48, 8, true),
+				blksize: integer(56, 8, true),
+				blocks: integer(64, 8, true),
+				atimeNs: time(72),
+				mtimeNs: time(88),
+				ctimeNs: time(104),
 			};
 	const mask = extended ? bytes.readUInt32LE(0) : 0x7ff;
+	const masks: Partial<Record<FilesystemObservationField, number>> = {
+		mode: 3,
+		nlink: 4,
+		uid: 8,
+		gid: 16,
+		atimeNs: 32,
+		mtimeNs: 64,
+		ctimeNs: 128,
+		ino: 256,
+		size: 512,
+		blocks: 1024,
+	};
 	const fields =
 		mask & ~0x3ffff || (mask & 0x7ff) === 0x7ff
 			? FILESYSTEM_OBSERVATION_FIELDS
-			: FILESYSTEM_OBSERVATION_FIELDS.filter((name) => mask & (STATX_FIELD_MASKS[name] ?? 0));
-	const nonAtimeFields =
-		fields === FILESYSTEM_OBSERVATION_FIELDS
-			? NON_ATIME_OBSERVATION_FIELDS
-			: fields.includes("atimeNs")
-				? fields.filter((name) => name !== "atimeNs")
-				: undefined;
-	const nonSymlink = (mask & LINUX_STATX_TYPE_MASK) !== 0 && (values.mode & LINUX_S_IFMT) !== LINUX_S_IFLNK;
+			: FILESYSTEM_OBSERVATION_FIELDS.filter((name) => mask & (masks[name] ?? 0));
+	const nonAtimeFields = fields.includes("atimeNs") ? fields.filter((name) => name !== "atimeNs") : undefined;
 	return {
 		digest: filesystemObservationDigest(values, fields),
 		...(fields.length < FILESYSTEM_OBSERVATION_FIELDS.length ? { fields } : {}),
-		...(nonSymlink ? { nonSymlink: true } : {}),
 		...(nonAtimeFields?.length
 			? {
 					atimeNs: values.atimeNs,
@@ -794,14 +752,10 @@ export interface TraceTail extends AsyncDisposable {
 	readonly seen: ReadonlyMap<string, number>;
 	readonly unsafe: boolean;
 	readonly blockingTaints?: ReadonlySet<ProvenanceTaint>;
-	readonly unsupportedSyscalls?: ReadonlySet<string>;
-	readonly incompleteReasons?: ReadonlySet<string>;
 	readonly metadataChangedPaths?: ReadonlySet<string>;
 	readonly readPaths?: ReadonlySet<string>;
 	readonly listedPaths?: ReadonlySet<string>;
 	readonly writtenPaths?: ReadonlySet<string>;
-	readonly createdDirs?: ReadonlySet<string>;
-	readonly projectedExecIds?: ReadonlySet<bigint>;
 	readonly records: readonly TraceFile[];
 	readonly index?: TraceTailIndex;
 	journal(pid: number): readonly BinaryRecord[] | undefined;
@@ -818,7 +772,7 @@ function writesFile(record: BinaryRecord) {
 const OVERLAY_SEMANTIC_ERRNOS: readonly number[] = [-18, -95, -38];
 const discardDevices = new Map([["/dev/null", 3n], ["/dev/zero", 5n], ["/dev/full", 7n]]);
 const writeCalls = new Set(
-	"truncate ftruncate rename renameat renameat2 link linkat symlink symlinkat mknod mknodat unlink unlinkat mkdir mkdirat rmdir utime utimes utimensat futimesat chmod fchmod fchmodat fchmodat2 chown lchown fchown fchownat setxattr lsetxattr fsetxattr descriptor_write write writev pwrite64 pwritev pwritev2 fallocate sendfile copy_file_range splice tee mmap".split(
+	"truncate ftruncate rename renameat renameat2 link linkat symlink symlinkat mknod mknodat unlink unlinkat mkdir mkdirat rmdir utime utimes utimensat futimesat chmod fchmod fchmodat fchmodat2 chown lchown fchown fchownat descriptor_write write writev pwrite64 pwritev pwritev2 fallocate sendfile copy_file_range splice tee mmap".split(
 		" ",
 	),
 );
@@ -854,15 +808,10 @@ export function traceTail(
 		execution?: { pid: number; start: number };
 		rootPid?: () => number | undefined;
 		launchPath?: string;
-		outputEndpoints?: readonly string[];
-		outputFlags?: readonly [number, number];
 		guardFilesystemSemanticsWithin?: readonly string[];
 	} = {},
 ): TraceTail {
 	const semanticRoots = (options.guardFilesystemSemanticsWithin ?? []).map((name) => path.posix.resolve(name));
-	const streamFlags = new Map<string, number | undefined>(
-		options.outputEndpoints?.map((name, i) => [name, options.outputFlags?.[i]]),
-	);
 	const positions = new Map<number, number>();
 	const files = new Map<number, BinaryRecord[]>();
 	const parents = new Map<number, number>();
@@ -874,11 +823,7 @@ export function traceTail(
 	const members = new Set<number>();
 	const pending = new Set<BinaryRecord>();
 	const blockingTaints = new Set<ProvenanceTaint>();
-	const unsupportedSyscalls = new Set<string>();
-	const incompleteReasons = new Set<string>();
 	const writtenPaths = new Set<string>();
-	const createdDirs = new Set<string>();
-	const projectedExecIds = new Set<bigint>();
 	const readPaths = new Set<string>();
 	const listedPaths = new Set<string>();
 	const liveStats = new Map<string, StatObservation>();
@@ -968,11 +913,7 @@ export function traceTail(
 			if (record.paths?.[0]) current.value = record.paths[0];
 			else {
 				unsafe = true;
-				if (targetStarted && !record.broker) {
-					blockingTaints.add("trace_incomplete");
-					if (incompleteReasons.size < speculativeConfig().processReuse.diagnosticReasons)
-						incompleteReasons.add("unresolved_chdir");
-				}
+				if (targetStarted && !record.broker) blockingTaints.add("trace_incomplete");
 			}
 		}
 		if (ok && isOpen(record.name)) {
@@ -983,35 +924,7 @@ export function traceTail(
 			if (key && value) names.set(key, value);
 		}
 		for (const name of record.paths ?? []) seen.set(name, Math.max(seen.get(name) ?? 0, record.at));
-		const anchorOutput = outputEndpoint(record.anchors[0]);
-		const isTrackedOutput = Boolean(anchorOutput && options.outputEndpoints?.includes(anchorOutput));
-		const isInheritedOutput = Boolean(isTrackedOutput && (record.name === "write" || record.name === "writev"));
-		const isOutputFileSeek = Boolean(
-			ok && record.name === "lseek" && isTrackedOutput && anchorOutput!.startsWith("file:"),
-		);
-		if (ok && isTrackedOutput && record.name === "ioctl" && Number(record.args[1] ?? 0n) === 0x5421)
-			streamFlags.set(anchorOutput!, record.statusFlags);
-		let isOutputFileFlagMutation = false;
-		if (ok && isTrackedOutput && record.name === "fcntl" && Number(record.args[1] ?? 0n) === 4) {
-			const prevFlags = streamFlags.get(anchorOutput!);
-			isOutputFileFlagMutation =
-				anchorOutput!.startsWith("file:") &&
-				(prevFlags === undefined ||
-					record.statusFlags === undefined ||
-					(prevFlags & 0o2000) !== (record.statusFlags & 0o2000));
-			streamFlags.set(anchorOutput!, record.statusFlags);
-		}
-		if (ok && (record.name === "mkdir" || record.name === "mkdirat")) {
-			for (const target of record.paths ?? []) createdDirs.add(target);
-		}
-		if (
-			ok &&
-			(record.name === "rmdir" ||
-				(record.name === "unlinkat" && (Number(record.args[2] ?? 0n) & LINUX_AT_REMOVEDIR) !== 0))
-		) {
-			for (const target of record.paths ?? []) createdDirs.delete(target);
-		}
-		if (ok && writesFile(record) && !isInheritedOutput && (record.paths?.length || !endpoint(record.anchors[0]))) {
+		if (ok && writesFile(record) && (record.paths?.length || !endpoint(record.anchors[0]))) {
 			writes.push({
 				paths: record.paths?.length ? record.paths : undefined,
 				at: record.at,
@@ -1050,31 +963,18 @@ export function traceTail(
 			!!record.incomplete ||
 			(ok && (fileIoctl(record) || unsafeCalls.has(record.name)));
 		if (record.name === "image" && !record.broker) targetStarted = true;
-		if (targetStarted && !record.broker && !isKernelRestartErrno(record.result)) {
-			if (record.incomplete || isOutputFileSeek || isOutputFileFlagMutation) {
-				blockingTaints.add("trace_incomplete");
-				if (incompleteReasons.size < speculativeConfig().processReuse.diagnosticReasons)
-					incompleteReasons.add(
-						record.incomplete ??
-							(isOutputFileSeek ? "output_seek_unproven" : "output_status_changed_during_execution"),
-					);
-			}
+		if (targetStarted && !record.broker && !(record.result !== undefined && [-512, -513, -514, -516].includes(record.result))) {
+			if (record.incomplete) blockingTaints.add("trace_incomplete");
 			if (
 				record.unsupported ||
-				(isUnmodeledSyscall(record) &&
-					!(record.name === "io_uring_setup" && record.result === -1) &&
-					!isSafeEmptyXattrRead(record) &&
-					!isDeferrableXattrWrite(record)) ||
+				(isUnmodeledSyscall(record) && !(record.name === "io_uring_setup" && record.result === -1)) ||
 				fileIoctl(record) ||
 				(ok && unsafeCalls.has(record.name)) ||
 				(semanticRoots.length > 0 &&
 					OVERLAY_SEMANTIC_ERRNOS.includes(record.result ?? 0) &&
 					Boolean(record.paths?.some((p) => semanticRoots.some((r) => containsLogicalPath(r, p)))))
-			) {
+			)
 				blockingTaints.add("unsupported_syscall");
-				if (unsupportedSyscalls.size < speculativeConfig().processReuse.diagnosticSyscalls)
-					unsupportedSyscalls.add(record.unsupported?.name ?? record.name);
-			}
 			if (ipcCalls.has(record.name)) blockingTaints.add("ipc");
 			if (
 				(record.name === "socket" && record.args[0] !== 1n) ||
@@ -1148,8 +1048,6 @@ export function traceTail(
 				if (record.child) members.add(record.child);
 			}
 			appendGrouped(files, record.pid, record);
-			if (record.name === "image" && record.beforeExec?.projectedElf && record.beforeExec.projectedExecId !== undefined)
-				projectedExecIds.add(record.beforeExec.projectedExecId);
 			if (record.child) parents.set(record.child, record.pid);
 			if (record.name === "image" && record.previous && record.previous !== record.pid)
 				replaced.add(record.previous);
@@ -1173,14 +1071,10 @@ export function traceTail(
 		writes,
 		seen,
 		blockingTaints,
-		unsupportedSyscalls,
-		incompleteReasons,
 		metadataChangedPaths,
 		readPaths,
 		listedPaths,
 		writtenPaths,
-		createdDirs,
-		projectedExecIds,
 		get unsafe() {
 			return (
 				unsafe ||
@@ -1223,7 +1117,7 @@ export function traceTail(
 	return tail;
 }
 const unsafeCalls = new Set(
-	"mount umount2 move_mount pivot_root chroot setns unshare io_uring_setup io_submit removexattr lremovexattr fremovexattr".split(
+	"mount umount2 move_mount pivot_root chroot setns unshare io_uring_setup io_submit setxattr lsetxattr fsetxattr removexattr lremovexattr fremovexattr".split(
 		" ",
 	),
 );
@@ -1248,23 +1142,6 @@ const unmodeled = new Set(
 		" ",
 	),
 );
-const XATTR_LIST_CALLS = new Set(["listxattr", "llistxattr", "flistxattr"]);
-const XATTR_GET_CALLS = new Set(["getxattr", "lgetxattr", "fgetxattr"]);
-const XATTR_SET_CALLS = new Set(["setxattr", "lsetxattr", "fsetxattr"]);
-const XATTR_WRITE_CALLS = new Set(["setxattr", "lsetxattr", "fsetxattr", "removexattr", "lremovexattr", "fremovexattr"]);
-const XATTR_EMPTY_OR_UNSUPPORTED_RESULTS = new Set([0, -2, -20, -38, -95]);
-const XATTR_GET_EMPTY_OR_UNSUPPORTED_RESULTS = new Set([-61, -2, -20, -38, -95]);
-function isSafeEmptyXattrRead(record: BinaryRecord): boolean {
-	if (record.result === undefined) return false;
-	if (XATTR_LIST_CALLS.has(record.name)) return XATTR_EMPTY_OR_UNSUPPORTED_RESULTS.has(record.result);
-	if (XATTR_GET_CALLS.has(record.name)) return XATTR_GET_EMPTY_OR_UNSUPPORTED_RESULTS.has(record.result);
-	return false;
-}
-function isDeferrableXattrWrite(record: BinaryRecord): boolean {
-	if (record.result === undefined) return false;
-	if (record.result === -38 || record.result === -95) return XATTR_WRITE_CALLS.has(record.name);
-	return record.result === 0 && XATTR_SET_CALLS.has(record.name);
-}
 function isUnmodeledSyscall(record: BinaryRecord): boolean {
 	return unmodeled.has(record.name) || (record.name === "fallocate" && (record.args[1] ?? 0n) !== 0n);
 }
@@ -1290,8 +1167,6 @@ export async function findEphemeralSubtreeWrites(
 	stableDevices: readonly string[],
 	execution?: { readonly pid: number; readonly start: number },
 	signal?: AbortSignal,
-	outputEndpoints?: readonly [string, string],
-	pathFilter?: (target: string) => boolean,
 ): Promise<Set<string> | undefined> {
 	const byPid = snap.index?.byPid;
 	if (!byPid) return undefined;
@@ -1324,30 +1199,17 @@ export async function findEphemeralSubtreeWrites(
 	}
 	ordered.sort((a, b) => a.order - b.order);
 	const writtenPaths = new Set<string>();
-	const openedKeys = new Set<string>();
 	for (const record of ordered) {
 		const yieldPromise = slice();
 		if (yieldPromise) await yieldPromise;
 		const ok = record.result !== undefined && record.result >= 0;
-		if (ok && isOpen(record.name)) {
-			const key = objectKey(record.file);
-			if (key) openedKeys.add(key);
-		}
 		if (!ok || !writesFile(record)) continue;
-		const anchorOut = outputEndpoint(record.anchors[0]);
-		if (
-			anchorOut &&
-			outputEndpoints?.includes(anchorOut) &&
-			["write", "writev"].includes(record.name) &&
-			!openedKeys.has(objectKey(record.anchors[0]) ?? "")
-		)
-			continue;
 		if (!record.paths?.length) {
 			if (!endpoint(record.anchors[0])) return undefined;
 			continue;
 		}
 		for (const target of record.paths) {
-			if (!isIgnoredDeviceTarget(target, stableDevices) && (!pathFilter || pathFilter(target))) writtenPaths.add(target);
+			if (!isIgnoredDeviceTarget(target, stableDevices)) writtenPaths.add(target);
 		}
 	}
 	if (!writtenPaths.size) return writtenPaths;
@@ -1529,27 +1391,26 @@ export async function observeExecution(
 	const external = new Set<string>();
 	const sinks = new Map<string, BigIntStats | undefined>();
 	const mapped = new Map<string, DependencyRole>();
-	const failures = new Map<string, "ENOENT" | "ENOTDIR" | "EACCES" | undefined>();
+	const failures = new Map<string, "ENOENT" | "ENOTDIR" | undefined>();
 	const listed = new Set<string>();
 	const changed = new Set<string>();
 	const metadata = new Map<
 		string,
 		Extract<ObservedProcessPath, { role: "metadata" }> &
-			Pick<StatObservation, "atimeNs" | "nonAtimeDigest" | "relatimeArmed" | "nonSymlink">
+			Pick<StatObservation, "atimeNs" | "nonAtimeDigest" | "relatimeArmed">
 	>();
 	const locks = new Map<string, boolean>();
 	const privateChannels = new Set<string>();
 	const opened = new Map<string, string | undefined>();
 	const openedPaths = new Set<string>();
-	const createdDirs = new Set<string>(options.enclosingCreatedDirs ?? []);
+	const createdDirs = new Set<string>();
 	const createdFiles = new Set<string>();
 	const output: { fd: 1 | 2; data: Buffer }[] = [];
 	let outputBytes = 0;
 	let lastOutputEnd = -Infinity;
-	let stdoutMetadataObserved = false;
-	let stderrMetadataObserved = false;
+	let streamMetadataObserved = false;
 	const ephemeral = options.ephemeralPaths;
-	const add = (name: string, role: DependencyRole, failure?: "ENOENT" | "ENOTDIR" | "EACCES") => {
+	const add = (name: string, role: DependencyRole, failure?: "ENOENT" | "ENOTDIR") => {
 		if (mapped.get(name) !== "executable") mapped.set(name, role);
 		failures.set(name, failures.has(name) && failures.get(name) !== failure ? undefined : failure);
 	};
@@ -1562,19 +1423,6 @@ export async function observeExecution(
 	const controls = new Set([options.controlledSocket, options.dispatcherSocket].filter(Boolean));
 	let controlledSocketUsed = false;
 	const streamFlags = new Map(options.outputEndpoints?.map((name, i) => [name, options.outputFlags?.[i]]));
-	const deferredEmptyXattrs: Array<{ readonly name: string; readonly target: string; readonly follow: boolean }> = [];
-	const deferredXattrWrites: Array<{ readonly name: string; readonly target: string; readonly follow: boolean }> = [];
-	const projectedPids = new Set<number>();
-	const commRenamedPids = new Set<number>();
-	const claimedRestoredExecs = new Set<bigint>();
-	const checkProjectedProcAccess = (callerPid: number, target: string) => {
-		if (!projectedPids.size) return;
-		const match = /^\/proc\/(self|thread-self|\d+)\/(comm|auxv|stat|status)$/.exec(target);
-		if (!match) return;
-		const targetPid = match[1] === "self" || match[1] === "thread-self" ? callerPid : Number(match[1]);
-		if (!projectedPids.has(targetPid)) return;
-		if (match[2] !== "comm" || !commRenamedPids.has(targetPid)) incomplete.add("exec_projection_unproven");
-	};
 	for (const record of ordered) {
 		const yieldPromise = slice();
 		if (yieldPromise) await yieldPromise;
@@ -1600,37 +1448,9 @@ export async function observeExecution(
 			incomplete.add(record.incomplete ?? "unfinished:" + name);
 			continue;
 		}
-		if (isKernelRestartErrno(result)) continue;
-		if (record.exec || name === "terminated") continue;
-		if (name === "forked") {
-			if (record.child !== undefined && projectedPids.has(pid)) {
-				projectedPids.add(record.child);
-				if (commRenamedPids.has(pid)) commRenamedPids.add(record.child);
-			}
-			continue;
-		}
+		if (result !== undefined && [-512, -513, -514, -516].includes(result)) continue;
+		if (record.exec || name === "forked" || name === "terminated") continue;
 		if (name === "image") {
-			if (record.beforeExec?.projectedElf) {
-				const execId = record.beforeExec.projectedExecId;
-				const proof = execId !== undefined ? options.restoredExecs?.get(execId) : undefined;
-				const restored = Boolean(
-					execId !== undefined &&
-						proof &&
-						!proof.conflict &&
-						!claimedRestoredExecs.has(execId) &&
-						proof.pid === pid &&
-						(record.previous === undefined || proof.previous === record.previous || proof.previous === pid),
-				);
-				if (!restored) incomplete.add("exec_projection_unproven");
-				else {
-					claimedRestoredExecs.add(execId!);
-					projectedPids.add(pid);
-					commRenamedPids.delete(pid);
-				}
-			} else {
-				projectedPids.delete(pid);
-				commRenamedPids.delete(pid);
-			}
 			if (record !== byPid.get(root.pid)?.[root.start] || !options.launchPath) {
 				for (const file of record.paths ?? []) {
 					add(file, "executable");
@@ -1641,33 +1461,12 @@ export async function observeExecution(
 		}
 		const fd = Number(BigInt.asIntN(32, args[0] ?? 0n));
 		const file = anchors[0];
-		const channel = endpoint(file) ?? (isStat(name) ? record.descriptorPath : undefined);
-		const outputChannel = outputEndpoint(file) ?? channel;
-		const destination = outputChannel ? (options.outputEndpoints?.indexOf(outputChannel) ?? -1) : -1;
-		const marksStdout = destination === 0 || (!options.outputEndpoints && fd === 1);
-		const marksStderr =
-			destination === 1 ||
-			(destination === 0 && options.outputEndpoints?.[0] === options.outputEndpoints?.[1]) ||
-			(!options.outputEndpoints && fd === 2);
-		const markStreamMetadata = () => {
-			if (marksStdout) stdoutMetadataObserved = true;
-			if (marksStderr) stderrMetadataObserved = true;
-		};
-		const isInheritedOutputWrite =
-			destination >= 0 && ["write", "writev"].includes(name) && !opened.has(objectKey(file) ?? "");
 		// A broker can confirm an earlier open after a live reader has consumed the fd use.
 		const writes = writesFile(record);
 		const bound =
 			writes && !isOpen(name) && !record.operands.some(Boolean) && opened.get(objectKey(file) ?? "");
 		const paths = record.paths?.length || !bound ? record.paths : [bound];
-		if (projectedPids.size) {
-			if (name === "prctl" && ok && args[0] === 15n) commRenamedPids.add(pid);
-			if (name === "prctl" && args[0] === 16n && projectedPids.has(pid) && !commRenamedPids.has(pid))
-				incomplete.add("exec_projection_unproven");
-			for (const target of paths ?? []) checkProjectedProcAccess(pid, target);
-			if (record.virtual) checkProjectedProcAccess(pid, record.virtual);
-		}
-		if (ok && !isInheritedOutputWrite && (writes || (name === "descriptor_write" && paths?.length))) {
+		if (ok && (writes || (name === "descriptor_write" && paths?.length))) {
 			if (!paths?.length && !endpoint(file)) {
 				taints.add("untracked_fd");
 				incomplete.add("unresolved_fd_write");
@@ -1707,12 +1506,12 @@ export async function observeExecution(
 				mutation(target);
 			}
 		}
+		const channel = endpoint(file) ?? (isStat(name) ? record.descriptorPath : undefined);
+		const destination = channel ? (options.outputEndpoints?.indexOf(channel) ?? -1) : -1;
 		if (name === "descriptor_read" || name === "descriptor_write") {
-			if (name === "descriptor_read" && (marksStdout || marksStderr)) markStreamMetadata();
-			if (name === "descriptor_write" && destination >= 0 && file && (file.mode & 0xf000) === 0x8000) {
-				markStreamMetadata();
-				taints.add("untracked_fd");
-			} else if (channel && !privateChannels.has(channel) && destination < 0 && fd > 2) {
+			if (name === "descriptor_read" && (destination >= 0 || (!options.outputEndpoints && (fd === 1 || fd === 2))))
+				streamMetadataObserved = true;
+			if (channel && !privateChannels.has(channel) && destination < 0 && fd > 2) {
 				taints.add((file!.mode & 0xf000) === 0xc000 ? "network" : "ipc");
 			} else if (file && (file.mode & 0xf000) === 0x8000 && !opened.has(objectKey(file)!)) {
 				taints.add("untracked_fd");
@@ -1721,18 +1520,10 @@ export async function observeExecution(
 		}
 		const socketQuery = ["getsockname", "getpeername", "getsockopt"].includes(name);
 		if (
-			(marksStdout || marksStderr) &&
-			(isStat(name) ||
-				["ioctl", "fcntl", "lseek", "ftruncate", "fallocate", "setsockopt", "fadvise64", "fsync", "fdatasync"].includes(name) ||
-				socketQuery ||
-				(!ok &&
-					["write", "writev", "pwrite64", "pwritev", "pwritev2", "sendto", "sendmsg", "sendfile", "splice", "vmsplice"].includes(
-						name,
-					)))
+			(destination >= 0 || (!options.outputEndpoints && (fd === 1 || fd === 2))) &&
+			(isStat(name) || ["ioctl", "fcntl", "lseek", "setsockopt", "fadvise64", "fsync", "fdatasync"].includes(name) || socketQuery)
 		)
-			markStreamMetadata();
-		if (ok && name === "lseek" && destination >= 0 && outputChannel?.startsWith("file:"))
-			incomplete.add("output_seek_unproven");
+			streamMetadataObserved = true;
 		if (ok && (name === "mkdir" || name === "mkdirat")) {
 			for (const target of paths ?? []) createdDirs.add(target);
 		}
@@ -1742,11 +1533,6 @@ export async function observeExecution(
 		if (isOpen(name) && ok) {
 			const key = objectKey(record.file);
 			const target = paths?.[0];
-			const openedOut = outputEndpoint(record.file);
-			if (openedOut && options.outputEndpoints) {
-				if (options.outputEndpoints[0] === openedOut) stdoutMetadataObserved = true;
-				if (options.outputEndpoints[1] === openedOut) stderrMetadataObserved = true;
-			}
 			if (key) {
 				opened.set(key, target);
 				const openFlags =
@@ -1854,51 +1640,11 @@ export async function observeExecution(
 			(confinedCalls.has(name) ||
 				result === -1 ||
 				result === -13 ||
-				result === -30 ||
 				(name === "prctl" && ![15n, 16n, 0x53564d41n].includes(args[0]!)) ||
 				((name === "prlimit64" || name === "getrlimit") && args[name === "prlimit64" ? 1 : 0] === 4n && ok))
 		)
 			taints.add("confinement_observation");
-		const isXattrList = XATTR_LIST_CALLS.has(name);
-		const isXattrGet = XATTR_GET_CALLS.has(name);
-		const isUnsupportedXattrWrite = XATTR_WRITE_CALLS.has(name) && (result === -38 || result === -95);
-		const isOkXattrSet = XATTR_SET_CALLS.has(name) && ok;
-		const xattrWriteTarget =
-			isUnsupportedXattrWrite || isOkXattrSet
-				? (paths?.[0] ?? (name === "fsetxattr" || name === "fremovexattr" ? opened.get(objectKey(file) ?? "") : undefined))
-				: undefined;
-		if (isXattrList || isXattrGet) {
-			if (result === -2 || result === -20) {
-				// Absence / ENOTDIR lookup failure falls through to normal path failure recording.
-			} else if (result === -38 || result === -95) {
-				// Preserve overlay semantic mismatch check below for workspace paths.
-			} else if ((isXattrList && result === 0) || (isXattrGet && result === -61)) {
-				const target =
-					paths?.[0] ??
-					(name === "flistxattr" || name === "fgetxattr" ? opened.get(objectKey(file) ?? "") : undefined);
-				const follow = name !== "llistxattr" && name !== "lgetxattr";
-				const createdInRun = Boolean(
-					target && (ephemeral?.has(target) || createdFiles.has(objectKey(file) ?? "")),
-				);
-				if (createdInRun) continue;
-				if (target) {
-					deferredEmptyXattrs.push({ name, target, follow });
-					continue;
-				}
-				unsupported(name);
-			} else {
-				unsupported(name);
-			}
-		} else if (isUnsupportedXattrWrite) {
-			// A failed ENOSYS/EOPNOTSUPP xattr write leaves filesystem state unchanged; keep the overlay semantic check below.
-		} else if (isOkXattrSet) {
-			if (!xattrWriteTarget) {
-				unsupported(name);
-			} else if (!ephemeral?.has(xattrWriteTarget)) {
-				// Defer proof until post-execution capture verifies every surviving file is xattr-free (e.g. minimal POSIX ACL -> mode only).
-				deferredXattrWrites.push({ name, target: xattrWriteTarget, follow: name !== "lsetxattr" });
-			}
-		} else if (
+		if (
 			isUnmodeledSyscall(record) ||
 			(name === "fallocate" &&
 				ok &&
@@ -1912,13 +1658,11 @@ export async function observeExecution(
 		if (
 			roots.length &&
 			OVERLAY_SEMANTIC_ERRNOS.includes(result ?? 0) &&
-			(paths?.some((x) => relative(x) !== undefined) ||
-				(xattrWriteTarget !== undefined && relative(xattrWriteTarget) !== undefined))
+			paths?.some((x) => relative(x) !== undefined)
 		) {
 			unsupported(name);
 			incomplete.add("filesystem_semantics:" + name + ":" + pid);
 		}
-		if ((isXattrList || isXattrGet || isUnsupportedXattrWrite) && (result === -38 || result === -95)) continue;
 		if (
 			options.captureOutput &&
 			destination >= 0 &&
@@ -1950,8 +1694,8 @@ export async function observeExecution(
 				else taints.add("ipc");
 			}
 		}
-		if (destination >= 0 && outputChannel && ok && name === "ioctl" && cmd === 0x5421)
-			streamFlags.set(outputChannel, record.statusFlags);
+		if (destination >= 0 && channel && ok && name === "ioctl" && cmd === 0x5421)
+			streamFlags.set(channel, record.statusFlags);
 		if (name === "fcntl" && !lockCommand && ![0, 1, 2, 1030].includes(cmd)) {
 			const privatePipe = Boolean(channel && privateChannels.has(channel));
 			if (cmd === LINUX_F_GETPIPE_SZ && privatePipe) {
@@ -1961,20 +1705,11 @@ export async function observeExecution(
 				const known = opened.has(objectKey(file) ?? "") || fd <= 2 || destination >= 0 || privatePipe;
 				if (![3, 4].includes(cmd) || !known) unsupported(name);
 			}
-			if (destination >= 0 && outputChannel && ok) {
-				const flags = streamFlags.get(outputChannel);
+			if (destination >= 0 && channel && ok) {
+				const flags = streamFlags.get(channel);
 				if (cmd === 3 && flags !== undefined && (flags & OUTPUT_STATUS_FLAG_MASK) !== (result & OUTPUT_STATUS_FLAG_MASK))
 					incomplete.add("output_status_changed_outside_execution");
-				if (cmd === 4) {
-					if (
-						outputChannel.startsWith("file:") &&
-						(flags === undefined ||
-							record.statusFlags === undefined ||
-							(flags & 0o2000) !== (record.statusFlags & 0o2000))
-					)
-						incomplete.add("output_status_changed_during_execution");
-					streamFlags.set(outputChannel, record.statusFlags);
-				}
+				if (cmd === 4) streamFlags.set(channel, record.statusFlags);
 			}
 		}
 		if (name === "getdents" || name === "getdents64") {
@@ -2035,7 +1770,6 @@ export async function observeExecution(
 							fields: nonAtimeFields,
 							atimeNs: record.stat.atimeNs,
 							nonAtimeDigest: before.nonAtimeDigest,
-							...(before.nonSymlink || record.stat.nonSymlink ? { nonSymlink: true } : {}),
 							...(afterWrite ? { afterWrite: true } : {}),
 						});
 						continue;
@@ -2062,9 +1796,7 @@ export async function observeExecution(
 				? "ENOTDIR"
 				: paths?.length === 1 && !writesFile(record) && result === -2
 					? "ENOENT"
-					: paths?.length === 1 && (result === -1 || result === -13 || result === -30)
-						? "EACCES"
-						: undefined;
+					: undefined;
 		if (name === "fcntl" || name === "flock" || name === "fsync" || name === "fdatasync" || name === "statfs" || name === "fstatfs") continue;
 		for (const file of paths ?? []) {
 			if (ephemeral?.has(file)) continue;
@@ -2074,18 +1806,6 @@ export async function observeExecution(
 				["rmdir", "unlinkat", "rename", "renameat", "renameat2"].includes(name)
 			)
 				listed.add(file);
-		}
-	}
-	if (deferredEmptyXattrs.length) {
-		const ctimeCoveredKeys = new Set<string>();
-		for (const entry of metadata.values()) {
-			if (!entry.fields || entry.fields.includes("ctimeNs")) {
-				ctimeCoveredKeys.add(`${entry.path}\0${entry.followSymlinks ? 1 : 0}`);
-				if (!entry.followSymlinks && entry.nonSymlink) ctimeCoveredKeys.add(`${entry.path}\0${1}`);
-			}
-		}
-		for (const xattr of deferredEmptyXattrs) {
-			if (!ctimeCoveredKeys.has(`${xattr.target}\0${xattr.follow ? 1 : 0}`)) unsupported(xattr.name);
 		}
 	}
 	let outputStatusFlags: readonly [number, number] | undefined;
@@ -2125,7 +1845,7 @@ export async function observeExecution(
 	);
 	const metadataChanges = [...changed].filter((name) => !touched.has(name)).sort();
 	const metadataPaths: Extract<ObservedProcessPath, { role: "metadata" }>[] = [];
-	for (const { atimeNs: _a, nonAtimeDigest, relatimeArmed, nonSymlink: _n, ...entry } of metadata.values()) {
+	for (const { atimeNs: _a, nonAtimeDigest, relatimeArmed, ...entry } of metadata.values()) {
 		if (relatimeArmed && nonAtimeDigest && (openedPaths.has(entry.path) || listed.has(entry.path))) {
 			taints.add("clock");
 			metadataPaths.push({
@@ -2153,8 +1873,7 @@ export async function observeExecution(
 		pids: [...selected.keys()],
 		tracedProcesses: selected.size,
 		incompleteReasons: [...incomplete].sort(),
-		streamMetadataObserved: stdoutMetadataObserved || stderrMetadataObserved,
-		stderrMetadataObserved,
+		streamMetadataObserved,
 		...(outputStatusFlags ? { outputStatusFlags } : {}),
 		...(controlledSocketUsed ? { controlledSocketUsed: true } : {}),
 		...(options.captureOutput ? { output } : {}),
@@ -2164,7 +1883,6 @@ export async function observeExecution(
 		written: [...written].sort(),
 		external: [...external].sort(),
 		locks: [...locks].map(([path, exclusive]) => ({ path, exclusive })),
-		...(deferredXattrWrites.length ? { deferredXattrWrites } : {}),
 	};
 }
 

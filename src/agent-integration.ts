@@ -86,10 +86,6 @@ export type DrafterCompleteOptions = SimpleStreamOptions & {
 	readonly continuation?: boolean;
 	/** Concurrent candidate count sharing this prefix; hints gateway logprob branching. */
 	readonly branchCount?: number;
-	/** Per-batch consumer identity scoping branch cursor allocation across sibling requests. */
-	readonly branchGroup?: string;
-	/** Zero-based sibling index within `branchGroup` so retries reclaim the same slot. */
-	readonly branchIndex?: number;
 };
 /** Model services supplied by the host; prediction hints remain private source wiring. */
 export interface DrafterModelOptions {
@@ -803,10 +799,11 @@ function assembleAgentExecutionHost(
 		...(options.actorForkPlanSource ? [options.actorForkPlanSource.source] : []),
 	];
 	const remembered = new Map<string, { key: ActionKey; binding: ExecutionOperationBinding }>();
-	const inFlightRemembered = new WeakSet<ExecutionOperationBinding>();
-	const forgetRemembered = (id: string, expected?: ExecutionOperationBinding) => {
-		if (expected && remembered.get(id)?.binding !== expected) return;
+	const issuedBindingVersion = new Map<string, number>();
+	let workspaceVersion = 0;
+	const forgetRemembered = (id: string) => {
 		remembered.delete(id);
+		issuedBindingVersion.delete(id);
 	};
 	const remember = (
 		key: ActionKey | undefined,
@@ -1322,7 +1319,7 @@ function assembleAgentExecutionHost(
 				.track(executionGateway.prewarm(options.cwd, startInput.tools.map((tool) => tool.name)))
 				.catch(() => {});
 		}
-		if (settings.enabled && settings.reuseEnabled !== false && !workspaceCursorInit) {
+		if (settings.enabled && settings.reuseEnabled !== false && settings.prepareObservedOperations && !workspaceCursorInit) {
 			workspaceCursorInit = observeResourceChanges(options.cwd)
 				.then((cursor) => {
 					if (closed) return Promise.resolve(cursor.release()).catch(() => {});
@@ -1335,15 +1332,6 @@ function assembleAgentExecutionHost(
 	let workspaceCursor: import("./resource-version.ts").ResourceVersionToken | undefined;
 	let workspaceCursorInit: Promise<void> | undefined;
 	let maintenance = Promise.resolve();
-	const pendingPrepareByTurn = new Map<
-		string,
-		{
-			tools: readonly AgentTool[];
-			mutated: boolean;
-			readonly excludeIds: Set<string>;
-			readonly mutatedPaths: Set<string>;
-		}
-	>();
 	/** Independent event-driven fill producer for previously observed bindings after real dependency changes. */
 	const prepareOperations = (
 		turnID: string,
@@ -1387,21 +1375,34 @@ function assembleAgentExecutionHost(
 					}
 				}
 				if (!write && (!changed || (!changed.uncertain && !dirtyPaths.size))) return;
+				const changeVersion = ++workspaceVersion;
+				const isWholeStale = (binding: ExecutionOperationBinding) => {
+					if (!binding.readPaths?.size || !dirtyPaths.size) return false;
+					for (const dirty of dirtyPaths) {
+						if (binding.writtenPaths?.has(dirty)) continue;
+						if (binding.readPaths.has(dirty)) return true;
+					}
+					return false;
+				};
 				const candidates: [string, { key: ActionKey; binding: ExecutionOperationBinding }][] = [];
 				for (const entry of remembered.entries()) {
 					const [id, { key, binding }] = entry;
 					if (binding.available === false || binding.fed) {
-						forgetRemembered(id, binding);
+						forgetRemembered(id);
 						continue;
 					}
-					if (excludeIds?.has(id) || inFlightRemembered.has(binding)) continue;
+					if (excludeIds?.has(id)) continue;
 					const tool = tools.find((t) => t.name === key.tool);
 					if (tool && stableValueHash(tool.parameters ?? null) === key.schemaHash) candidates.push(entry);
 				}
 				const checked = await Promise.all(
 					candidates.map(async (entry) => ({
 						entry,
-						stale: !closed && (await entry[1].binding.stale?.().catch(() => false)) === true,
+						stale:
+							!closed &&
+							(entry[1].binding.wholeAction
+								? isWholeStale(entry[1].binding)
+								: (await entry[1].binding.stale?.().catch(() => false)) === true),
 					})),
 				);
 				if (closed) return;
@@ -1409,9 +1410,9 @@ function assembleAgentExecutionHost(
 					entry: [id, { key, binding }],
 					stale,
 				} of checked) {
-					if (!stale || closed || inFlightRemembered.has(binding)) continue;
+					if (!stale || closed || issuedBindingVersion.get(id) === changeVersion) continue;
 					if (binding.available === false || binding.fed) {
-						forgetRemembered(id, binding);
+						forgetRemembered(id);
 						continue;
 					}
 					const tool = tools.find((t) => t.name === key.tool);
@@ -1419,20 +1420,30 @@ function assembleAgentExecutionHost(
 					const permission = (await resolveBinding(tool.name, key.input, key.schemaHash, tool)).action;
 					const definition = permission && actionSemantics.definition(permission);
 					if (!permission || permission.hash !== binding.permissionHash || !definition || closed) continue;
-					inFlightRemembered.add(binding);
+					issuedBindingVersion.set(id, changeVersion);
 					const call: ExecutionCall = { tool: tool.name, input: key.input };
-					const epoch = definition.epoch + ":operation:" + binding.backend;
-					const op = buildActionKey({
-						...permission,
-						input: { operation: binding.identity },
-						semanticsEpoch: epoch,
-						semantics: { ...definition, resourceScope: undefined, ...binding.semantics, epoch },
-						executionContext: {
-							...(permission.executionContext as ToolInvocation),
-							operation: { binding, permission },
-						},
-					});
-					calls.set(call, { tool, turnID, binding: { action: op }, rejections: [] });
+					if (binding.wholeAction) {
+						calls.set(call, {
+							tool,
+							turnID,
+							binding: { action: permission },
+							prediction: { source: "backend", group: "backend", id: binding.identity, tool: tool.name, input: key.input },
+							rejections: [],
+						});
+					} else {
+						const epoch = definition.epoch + ":operation:" + binding.backend;
+						const op = buildActionKey({
+							...permission,
+							input: { operation: binding.identity },
+							semanticsEpoch: epoch,
+							semantics: { ...definition, resourceScope: undefined, ...binding.semantics, epoch },
+							executionContext: {
+								...(permission.executionContext as ToolInvocation),
+								operation: { binding, permission },
+							},
+						});
+						calls.set(call, { tool, turnID, binding: { action: op }, rejections: [] });
+					}
 					const run = measured(call, () => local.speculate(call));
 					unreleased.add(run.runID);
 					void pending
@@ -1440,12 +1451,11 @@ function assembleAgentExecutionHost(
 							run.completion
 								.then((res) => {
 									if (res.status === "rejected" && res.reason === "process_provenance_indeterminate")
-										forgetRemembered(id, binding);
+										forgetRemembered(id);
 								})
 								.finally(() => {
-									inFlightRemembered.delete(binding);
 									void releaseRun(run.runID);
-									if (binding.available === false) forgetRemembered(id, binding);
+									if (binding.available === false) forgetRemembered(id);
 								}),
 						)
 						.catch(() => {});
@@ -1520,19 +1530,7 @@ function assembleAgentExecutionHost(
 			await subscriptions.publish("turn_finished", { ...turn, terminal });
 		}
 		await Promise.all(executionWorlds.filter(inClosure).map((w) => w.finishTurn?.(turnID)));
-		const pendingPrepare = pendingPrepareByTurn.get(turnID);
-		pendingPrepareByTurn.delete(turnID);
-		if (pendingPrepare && !terminal && !closed) {
-			void prepareOperations(
-				turnID,
-				pendingPrepare.tools,
-				pendingPrepare.mutated,
-				pendingPrepare.excludeIds,
-				pendingPrepare.mutatedPaths.size ? [...pendingPrepare.mutatedPaths] : undefined,
-			);
-		}
 		if (terminal) {
-			pendingPrepareByTurn.clear();
 			local?.invalidateWorkspace({ beforeMs: Infinity, abortAll: true });
 			event(turnID, { type: "task", timing: timeline.measure(performance.now()) });
 			timeline = new TaskTimeline(performance.now());
@@ -1669,7 +1667,7 @@ function assembleAgentExecutionHost(
 						liveMutated = true;
 						stopLiveMutationWatch?.();
 						stopLiveMutationWatch = undefined;
-						if (local.hasRunningExclusive()) local.invalidateWorkspace({ beforeMs: performance.now(), softPartial: true });
+						if (local.hasRunningExclusive()) local.invalidateWorkspace({ beforeMs: performance.now() });
 					});
 				}
 				let preActorDelta: ReturnType<NonNullable<typeof preActorCursor>["manager"]["changesSince"]> | undefined;
@@ -1681,54 +1679,38 @@ function assembleAgentExecutionHost(
 							return delta && !delta.uncertain ? delta.paths : undefined;
 						}
 					: undefined;
-				const unboundedMutated = isUnboundedActor
-					? () => {
-							if (liveMutated) return true;
-							const delta = observePreActorDelta();
-							if (!delta) return true;
-							return (
-								delta.uncertain ||
-								delta.paths.some((p) => !path.relative(options.cwd, p).split(path.sep).includes(".git"))
-							);
-						}
-					: undefined;
-				let result: Awaited<ReturnType<typeof session.execute>> | undefined;
+				let result: Awaited<ReturnType<typeof session.execute>>;
 				try {
-					result = await measured(call, () =>
-						session.execute(call, { signal, writtenPaths, mutated: unboundedMutated }),
-					);
+					result = await measured(call, () => session.execute(call, { signal, writtenPaths }));
 				} finally {
 					stopLiveMutationWatch?.();
-					const mutated = actorEffect === "workspace_mutation" || (unboundedMutated?.() ?? liveMutated);
-					if (preActorCursor) void Promise.resolve(preActorCursor.release()).catch(() => {});
-					if (isUnboundedActor && mutated && !result && local?.hasRunningExclusive())
-						local.invalidateWorkspace({ beforeMs: performance.now() });
-					if (mutated && !closed) void executionGateway.prewarm(options.cwd);
+					let mutated = actorEffect === "workspace_mutation" || liveMutated;
+					if (preActorCursor) {
+						const delta = observePreActorDelta()!;
+						void Promise.resolve(preActorCursor.release()).catch(() => {});
+						if (
+							delta.uncertain ||
+							delta.paths.some((p) => !path.relative(options.cwd, p).split(path.sep).includes(".git"))
+						)
+							mutated = true;
+					} else if (isUnboundedActor) {
+						mutated = true;
+					}
+					if (mutated && local?.hasRunningExclusive()) local.invalidateWorkspace({ beforeMs: performance.now() });
+					if ((mutated || isUnboundedActor) && !closed) void executionGateway.prewarm(options.cwd);
 					const callState = calls.get(call);
 					const mutatedPaths =
 						actorEffect === "workspace_mutation" && action
 							? action.resources.map((r) => path.resolve(action.resourceRoot ?? options.cwd, r))
 							: undefined;
 					if (callState?.tools) {
-						let entry = pendingPrepareByTurn.get(callState.turnID);
-						if (!entry) {
-							entry = {
-								tools: callState.tools,
-								mutated,
-								excludeIds: new Set(),
-								mutatedPaths: new Set(),
-							};
-							pendingPrepareByTurn.set(callState.turnID, entry);
-						} else {
-							entry.tools = callState.tools;
-							entry.mutated ||= mutated;
-						}
-						if (callState.observedBindingIds) {
-							for (const id of callState.observedBindingIds) entry.excludeIds.add(id);
-						}
-						if (mutatedPaths) {
-							for (const p of mutatedPaths) entry.mutatedPaths.add(p);
-						}
+						void prepareOperations(
+							callState.turnID,
+							callState.tools,
+							mutated,
+							callState.observedBindingIds,
+							mutatedPaths,
+						);
 					}
 				}
 				const durationMs = result.toolExecution.completedAt - result.toolExecution.startedAt;
@@ -1898,7 +1880,6 @@ function assembleAgentExecutionHost(
 		dispose: async () => {
 			if (closed) return;
 			closed = true;
-			pendingPrepareByTurn.clear();
 			try {
 				for (const contCtrl of continuationControllers.values()) contCtrl.abort();
 				continuationControllers.clear();

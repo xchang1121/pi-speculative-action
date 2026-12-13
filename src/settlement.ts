@@ -330,7 +330,6 @@ export interface SpeculativeCacheSnapshot {
 	readonly resultBytes: number;
 	readonly branchEntries: number;
 	readonly branchBytes: number;
-	readonly borrowedBytes?: number;
 	readonly exclusiveCandidates: number;
 	readonly sharedCandidates: number;
 }

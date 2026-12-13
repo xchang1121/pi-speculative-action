@@ -177,66 +177,6 @@ export function relativeFilesystemPath(root: string, target: string): string | u
 }
 export const containsFilesystemPath = (root: string, target: string): boolean =>
 	relativeFilesystemPath(root, target) !== undefined;
-export interface FilesystemPathIndex {
-	readonly hasExact: (target: string) => boolean;
-	readonly hasChildOrSelf: (target: string) => boolean;
-	readonly hasDirectChildOrSelf: (target: string) => boolean;
-	readonly hasAncestorOrSelf: (target: string) => boolean;
-	readonly overlaps: (target: string) => boolean;
-}
-const normalizeIndexKey = (value: string): string => {
-	const key = filesystemPathKey(value);
-	return process.platform === "win32" ? key.replace(/^[a-z](?=:)/u, (letter) => letter.toUpperCase()) : key;
-};
-const parentIndexKey = (key: string): string | undefined => {
-	if (path.sep === "/") {
-		if (key === "/") return undefined;
-		const sep = key.lastIndexOf("/");
-		return sep <= 0 ? "/" : key.slice(0, sep);
-	}
-	const parent = normalizeIndexKey(path.dirname(key));
-	return parent === key ? undefined : parent;
-};
-const filesystemPathIndices = new WeakMap<readonly string[], FilesystemPathIndex>();
-/** Precomputed O(depth) exact/ancestor/descendant index cached per changed-path array. */
-export function filesystemPathIndex(paths: readonly string[]): FilesystemPathIndex {
-	const cached = filesystemPathIndices.get(paths);
-	if (cached) return cached;
-	const exact = new Set<string>();
-	const ancestors = new Set<string>();
-	const parents = new Set<string>();
-	for (const raw of paths) {
-		const key = normalizeIndexKey(raw);
-		exact.add(key);
-		const parent = parentIndexKey(key);
-		if (parent !== undefined) parents.add(parent);
-		for (let cur: string | undefined = key; cur !== undefined; cur = parentIndexKey(cur)) {
-			if (ancestors.has(cur)) break;
-			ancestors.add(cur);
-		}
-	}
-	const hasAncestorOrSelfKey = (key: string): boolean => {
-		for (let cur: string | undefined = key; cur !== undefined; cur = parentIndexKey(cur)) {
-			if (exact.has(cur)) return true;
-		}
-		return false;
-	};
-	const index: FilesystemPathIndex = {
-		hasExact: (target) => exact.has(normalizeIndexKey(target)),
-		hasChildOrSelf: (target) => ancestors.has(normalizeIndexKey(target)),
-		hasDirectChildOrSelf: (target) => {
-			const key = normalizeIndexKey(target);
-			return exact.has(key) || parents.has(key);
-		},
-		hasAncestorOrSelf: (target) => hasAncestorOrSelfKey(normalizeIndexKey(target)),
-		overlaps: (target) => {
-			const key = normalizeIndexKey(target);
-			return ancestors.has(key) || hasAncestorOrSelfKey(key);
-		},
-	};
-	filesystemPathIndices.set(paths, index);
-	return index;
-}
 const posixPrefixMatchers = new WeakMap<readonly string[], (target: string) => boolean>();
 /** Fast membership check for whether `target` is inside any root in `roots` (cached per array instance on POSIX). */
 export function containsAnyFilesystemPath(roots: readonly string[], target: string): boolean {
@@ -540,23 +480,18 @@ export function execHostText(
 	);
 }
 
-export interface PromotedPriority {
-	directCount: number;
-	readonly dependencies: Map<PromotedPriority, number>;
+interface PromotedPriority {
+	count: number;
+	readonly waiters: Set<() => void>;
 }
 interface ForegroundStore {
 	active: boolean;
 	readonly setActive?: (active: boolean) => void;
 	readonly promoted?: PromotedPriority;
 }
-interface BackgroundSuspension {
-	readonly promoted?: PromotedPriority;
-	readonly setPaused: (paused: boolean) => void;
-	paused: boolean;
-}
 export interface PromotableTask<T> {
 	readonly promise: Promise<T>;
-	join(signal?: AbortSignal, foreground?: boolean): Promise<T>;
+	join(signal?: AbortSignal): Promise<T>;
 }
 
 const EVENT_LOOP_ABORT_CHECK_MASK = 63;
@@ -565,102 +500,15 @@ const EVENT_LOOP_SLICE_MS = 4;
 const yieldEventLoop = () => new Promise<void>((resolve) => setImmediate(resolve));
 const foregroundContext = new AsyncLocalStorage<ForegroundStore>();
 let foregroundActive = 0;
-const directlyPromoted = new Set<PromotedPriority>();
-let effectivePromoted = new Set<PromotedPriority>();
-const backgroundSuspensions = new Set<BackgroundSuspension>();
-
-function createPromotedPriority(): PromotedPriority {
-	return { directCount: 0, dependencies: new Map() };
-}
-
-function syncBackgroundPriority(): void {
-	const reachable = new Set<PromotedPriority>();
-	if (directlyPromoted.size) {
-		const queue: PromotedPriority[] = [];
-		for (const node of directlyPromoted) {
-			reachable.add(node);
-			queue.push(node);
-		}
-		for (let i = 0; i < queue.length; i++) {
-			for (const dep of queue[i]!.dependencies.keys()) {
-				if (reachable.has(dep)) continue;
-				reachable.add(dep);
-				queue.push(dep);
-			}
-		}
-	}
-	effectivePromoted = reachable;
-	for (const entry of backgroundSuspensions) {
-		// Background domains stay at low OS weight by default; only domains awaited by foreground Actor are raised.
-		const lowPriority = !(entry.promoted && reachable.has(entry.promoted));
-		if (entry.paused === lowPriority) continue;
-		entry.paused = lowPriority;
-		try {
-			entry.setPaused(lowPriority);
-		} catch {
-			/* Best-effort OS priority control must never break foreground execution. */
-		}
-	}
-}
+let foregroundDrained: PromiseWithResolvers<void> | undefined;
 
 export function isForegroundPriority(): boolean {
 	const store = foregroundContext.getStore();
-	return store?.active === true || Boolean(store?.promoted && effectivePromoted.has(store.promoted));
+	return store?.active === true || (store?.promoted?.count ?? 0) > 0;
 }
 
 export function hasForegroundWork(): boolean {
 	return foregroundActive > 0 && !isForegroundPriority();
-}
-
-export function capturePromotablePriority(): PromotedPriority | undefined {
-	return foregroundContext.getStore()?.promoted;
-}
-
-/** Restore a captured promotable priority across detached event/socket callbacks so foreground joins cannot self-deadlock. */
-export function withPromotableContext<T>(promoted: PromotedPriority | undefined, fn: () => T): T {
-	if (!promoted) return fn();
-	const store = foregroundContext.getStore();
-	if (store?.active || store?.promoted === promoted) return fn();
-	return foregroundContext.run({ active: false, promoted }, fn);
-}
-
-/** Register an OS-level background worker (e.g. cgroup) whose default low weight is raised only while promoted by Actor. */
-export function registerBackgroundSuspension(setPaused: (paused: boolean) => void): () => void {
-	const store = foregroundContext.getStore();
-	if (store?.active) {
-		try {
-			setPaused(false);
-		} catch {
-			/* Ignore best-effort priority raise failure. */
-		}
-		return () => {};
-	}
-	const promoted = store?.promoted;
-	const initialLowPriority = !(promoted && effectivePromoted.has(promoted));
-	const entry: BackgroundSuspension = {
-		promoted,
-		setPaused,
-		paused: initialLowPriority,
-	};
-	backgroundSuspensions.add(entry);
-	if (!initialLowPriority) {
-		try {
-			setPaused(false);
-		} catch {
-			/* Ignore best-effort priority raise failure. */
-		}
-	}
-	return releaseOnce(() => {
-		backgroundSuspensions.delete(entry);
-		if (!entry.paused) {
-			entry.paused = true;
-			try {
-				setPaused(true);
-			} catch {
-				/* Ignore best-effort priority demotion failure. */
-			}
-		}
-	});
 }
 
 function awaitWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
@@ -682,56 +530,31 @@ function awaitWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<
 	});
 }
 
-function promoteDirectly<T>(promoted: PromotedPriority, run: () => Promise<T>): Promise<T> {
-	if (++promoted.directCount === 1) {
-		directlyPromoted.add(promoted);
-		syncBackgroundPriority();
+function promotePriority<T>(promoted: PromotedPriority, run: () => Promise<T>): Promise<T> {
+	if (!isForegroundPriority()) return run();
+	if (++promoted.count === 1) {
+		for (const wake of [...promoted.waiters]) wake();
+		promoted.waiters.clear();
 	}
 	return run().finally(() => {
-		if (--promoted.directCount === 0) {
-			directlyPromoted.delete(promoted);
-			syncBackgroundPriority();
-		}
+		promoted.count--;
 	});
-}
-
-/** Link the current promotable context (or foreground caller) to a dependency so promotion propagates transitively. */
-export function withPromotedDependency<T>(dependency: PromotedPriority | undefined, run: () => Promise<T>): Promise<T> {
-	if (!dependency) return run();
-	const store = foregroundContext.getStore();
-	if (store?.active) return promoteDirectly(dependency, run);
-	const owner = store?.promoted;
-	if (!owner || owner === dependency) return run();
-	const previous = owner.dependencies.get(dependency) ?? 0;
-	owner.dependencies.set(dependency, previous + 1);
-	if (previous === 0 && effectivePromoted.has(owner)) syncBackgroundPriority();
-	return run().finally(() => {
-		const next = (owner.dependencies.get(dependency) ?? 1) - 1;
-		if (next <= 0) {
-			owner.dependencies.delete(dependency);
-			if (effectivePromoted.has(owner)) syncBackgroundPriority();
-		} else {
-			owner.dependencies.set(dependency, next);
-		}
-	});
-}
-
-function promotePriority<T>(promoted: PromotedPriority, run: () => Promise<T>, foreground = false): Promise<T> {
-	if (foreground) return promoteDirectly(promoted, () => withForegroundPriority(run));
-	return withPromotedDependency(promoted, run);
 }
 
 /** Run `fn` with a lexical foreground-priority handle so callers can bracket short prepare/commit phases without self-blocking. */
-export async function withForegroundScope<T>(
-	fn: (setForeground: (active: boolean) => void) => Promise<T>,
-	_suspendBackground = true,
-): Promise<T> {
+export async function withForegroundScope<T>(fn: (setForeground: (active: boolean) => void) => Promise<T>): Promise<T> {
 	if (foregroundContext.getStore()?.active) return fn(() => {});
 	const setForeground = (active: boolean) => {
 		if (token.active === active) return;
 		token.active = active;
-		if (active) foregroundActive++;
-		else foregroundActive--;
+		if (active) {
+			foregroundActive++;
+			foregroundDrained ??= Promise.withResolvers<void>();
+		} else if (--foregroundActive === 0) {
+			const done = foregroundDrained;
+			foregroundDrained = undefined;
+			done?.resolve();
+		}
 	};
 	const token: ForegroundStore = { active: false, setActive: setForeground };
 	try {
@@ -742,11 +565,11 @@ export async function withForegroundScope<T>(
 }
 
 /** Prioritize foreground Actor validation/commit over background speculative slicing loops. */
-export function withForegroundPriority<T>(fn: () => Promise<T>, suspendBackground = true): Promise<T> {
+export function withForegroundPriority<T>(fn: () => Promise<T>): Promise<T> {
 	return withForegroundScope((setForeground) => {
 		setForeground(true);
 		return fn();
-	}, suspendBackground);
+	});
 }
 
 /** Temporarily release foreground priority while awaiting background cleanup drain so it cannot self-deadlock. */
@@ -763,13 +586,13 @@ export async function withoutForegroundPriority<T>(fn: () => Promise<T>): Promis
 
 /** Run a background task whose priority can be inherited when a foreground caller awaits it. */
 export function withPromotablePriority<T>(
-	fn: (join: <U>(promise: Promise<U>, signal?: AbortSignal, foreground?: boolean) => Promise<U>) => Promise<T>,
+	fn: (join: <U>(promise: Promise<U>, signal?: AbortSignal) => Promise<U>) => Promise<T>,
 ): Promise<T> {
 	const existing = foregroundContext.getStore();
-	if (existing?.active) return fn((promise, signal) => awaitWithSignal(promise, signal));
-	const promoted = existing?.promoted ?? createPromotedPriority();
-	const join = <U>(promise: Promise<U>, signal?: AbortSignal, foreground = false): Promise<U> =>
-		promotePriority(promoted, () => awaitWithSignal(promise, signal), foreground);
+	if (existing?.active) return fn(awaitWithSignal);
+	const promoted: PromotedPriority = existing?.promoted ?? { count: 0, waiters: new Set() };
+	const join = <U>(promise: Promise<U>, signal?: AbortSignal): Promise<U> =>
+		promotePriority(promoted, () => awaitWithSignal(promise, signal));
 	return existing?.promoted === promoted
 		? fn(join)
 		: foregroundContext.run({ active: false, promoted }, () => fn(join));
@@ -777,21 +600,38 @@ export function withPromotablePriority<T>(
 
 /** Create a shared background task that inherits foreground priority whenever a foreground caller joins it. */
 export function createPromotableTask<T>(run: () => Promise<T>): PromotableTask<T> {
-	const promoted = createPromotedPriority();
+	const promoted: PromotedPriority = { count: 0, waiters: new Set() };
 	const promise = foregroundContext.run({ active: false, promoted }, run);
 	return {
 		promise,
-		join: (signal?: AbortSignal, foreground = false) =>
-			promotePriority(promoted, () => awaitWithSignal(promise, signal), foreground),
+		join: (signal?: AbortSignal) => promotePriority(promoted, () => awaitWithSignal(promise, signal)),
 	};
 }
 
-/** Cooperatively yield one event-loop turn when unpromoted background work overlaps foreground activity; never hard-blocks. */
 export function waitForForegroundDrain(signal?: AbortSignal): Promise<void> {
-	if (isForegroundPriority() || foregroundActive === 0) return Promise.resolve();
+	if (isForegroundPriority()) return Promise.resolve();
+	const drained = foregroundDrained?.promise;
+	if (!drained) return Promise.resolve();
 	if (signal?.aborted) return Promise.reject(signal.reason);
-	return yieldEventLoop().then(() => {
-		signal?.throwIfAborted();
+	const promoted = foregroundContext.getStore()?.promoted;
+	return new Promise<void>((resolve, reject) => {
+		let settled = false;
+		const done = () => {
+			if (settled) return;
+			settled = true;
+			signal?.removeEventListener("abort", onAbort);
+			promoted?.waiters.delete(done);
+			resolve();
+		};
+		const onAbort = () => {
+			if (settled) return;
+			settled = true;
+			promoted?.waiters.delete(done);
+			reject(signal!.reason);
+		};
+		signal?.addEventListener("abort", onAbort, { once: true });
+		promoted?.waiters.add(done);
+		void drained.then(done);
 	});
 }
 
@@ -803,13 +643,15 @@ export function createEventLoopSlice(signal?: AbortSignal): () => Promise<void> 
 		const idx = step++;
 		if ((idx & EVENT_LOOP_ABORT_CHECK_MASK) === 0) signal?.throwIfAborted();
 		if (idx === 0 || (idx & EVENT_LOOP_YIELD_CHECK_MASK) !== 0) return undefined;
-		if ((!isForegroundPriority() && foregroundActive > 0) || performance.now() - sliceStart >= EVENT_LOOP_SLICE_MS) {
-			return yieldEventLoop().then(() => {
-				signal?.throwIfAborted();
+		if (!isForegroundPriority() && foregroundActive > 0) {
+			return waitForForegroundDrain(signal).then(() => {
 				sliceStart = performance.now();
 			});
 		}
-		return undefined;
+		if (performance.now() - sliceStart < EVENT_LOOP_SLICE_MS) return undefined;
+		return yieldEventLoop().then(() => {
+			sliceStart = performance.now();
+		});
 	};
 }
 

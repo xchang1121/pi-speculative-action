@@ -71,9 +71,6 @@ export const FILESYSTEM_METADATA_FIELDS = [
 export const FILESYSTEM_OBSERVATION_FIELDS = Object.freeze(
 	FILESYSTEM_METADATA_FIELDS.filter((field) => field !== "birthtimeNs"),
 );
-export const NON_ATIME_OBSERVATION_FIELDS = Object.freeze(
-	FILESYSTEM_OBSERVATION_FIELDS.filter((field) => field !== "atimeNs"),
-);
 export type FilesystemObservationField = (typeof FILESYSTEM_OBSERVATION_FIELDS)[number];
 export type FilesystemObservationEvidence = {
 	readonly [Field in FilesystemObservationField]: bigint;
@@ -250,11 +247,6 @@ export function filesystemObservationDigest(
 			`{"atimeNs":"${String(stat.atimeNs)}","blksize":"${String(stat.blksize)}","blocks":"${String(stat.blocks)}","ctimeNs":"${String(stat.ctimeNs)}","dev":"${String(stat.dev)}","gid":"${String(stat.gid)}","ino":"${String(stat.ino)}","mode":"${String(stat.mode)}","mtimeNs":"${String(stat.mtimeNs)}","nlink":"${String(stat.nlink)}","rdev":"${String(stat.rdev)}","size":"${String(stat.size)}","uid":"${String(stat.uid)}"}`,
 		);
 	}
-	if (fields === NON_ATIME_OBSERVATION_FIELDS) {
-		return sha256Digest(
-			`{"blksize":"${String(stat.blksize)}","blocks":"${String(stat.blocks)}","ctimeNs":"${String(stat.ctimeNs)}","dev":"${String(stat.dev)}","gid":"${String(stat.gid)}","ino":"${String(stat.ino)}","mode":"${String(stat.mode)}","mtimeNs":"${String(stat.mtimeNs)}","nlink":"${String(stat.nlink)}","rdev":"${String(stat.rdev)}","size":"${String(stat.size)}","uid":"${String(stat.uid)}"}`,
-		);
-	}
 	return digestObject(Object.fromEntries(fields.map((field) => [field, String(stat[field])])));
 }
 const IDENTITY_FIELDS = [
@@ -312,17 +304,6 @@ export function sealArtifactImage(fd: number, seal = false): boolean {
 	request.writeInt32LE(fd);
 	request.writeInt32LE(Number(seal), 4);
 	return nativeFilesystem?.(-14, request) === 1;
-}
-/** Return kernel listxattr/llistxattr byte count (`>= 0`) or `-errno` (`< 0`), or `undefined` if unavailable. */
-export function nativeListXattrSize(target: string, follow = false): number | undefined {
-	if (!nativeFilesystem || !target || target.includes("\0")) return undefined;
-	const pathBytes = Buffer.byteLength(target);
-	const request = Buffer.allocUnsafe(pathBytes + 2);
-	request[0] = follow ? 1 : 0;
-	request.write(target, 1, pathBytes, "utf8");
-	request[pathBytes + 1] = 0;
-	const value = nativeFilesystem(-22, request);
-	return typeof value === "number" ? value : undefined;
 }
 /** Fast-path creation of a kernel-sealed in-memory artifact image directly from an owned RAM buffer. */
 export async function createSealedArtifactImage(bytes: Buffer): Promise<{
@@ -592,8 +573,8 @@ export class FilesystemReadView {
 		if (fast) return fast.resolved;
 		return this.observe(target, true, (_fd, resolved) => resolved);
 	}
-	readlinkSync(target: string): string | undefined {
-		if (this.ambient) return process.platform === "linux" ? readlinkSync(target) : undefined;
+	async readlink(target: string): Promise<string> {
+		if (this.ambient) return process.platform === "linux" ? readlinkSync(target) : fs.readlink(target);
 		return this.observe(target, false, (fd) => {
 			for (
 				let capacity = Math.min(
@@ -618,10 +599,6 @@ export class FilesystemReadView {
 			}
 			throw new Error("filesystem symlink target is too large");
 		});
-	}
-	async readlink(target: string): Promise<string> {
-		const sync = this.readlinkSync(target);
-		return sync !== undefined ? sync : fs.readlink(target);
 	}
 	scanDirectoryEntries(target: string): DirectoryTypeEntry[] {
 		if (this.ambient) {

@@ -9,7 +9,6 @@ import { speculativeConfig } from "./config-schema.ts";
 import type {
 	ExecutionResourceContext,
 	SpeculativeExecutionRoute,
-	UnadoptableScope,
 	WorldBranch,
 	WorldCompatibilityEvidence,
 } from "./execution-world.ts";
@@ -56,7 +55,6 @@ interface IndexedEntry<Entry> {
 	readonly memberships: Set<string>;
 	parentID?: string;
 	inputs?: boolean;
-	inputPayloads?: boolean;
 	recency: number;
 	cached?: boolean;
 }
@@ -165,7 +163,6 @@ class CandidateStore<Entry extends CandidateStoreEntry> {
 		this.cachedOrder.set(entry.id, row);
 		if (shared && (branch.inputSource || branch.reconstruct)) {
 			row.inputs = true;
-			row.inputPayloads = branch.inputPayloads !== false;
 			if (!branch.inputResources) this.index(row, "inputs:unindexed");
 			for (const input of branch.inputResources ?? [])
 				this.index(row, inputPartition(input.path, input.descendants));
@@ -198,10 +195,7 @@ class CandidateStore<Entry extends CandidateStoreEntry> {
 		}
 		for (const row of this.partitions.get("inputs:unindexed") ?? []) distances.set(row, range);
 		for (const resource of resources ?? []) {
-			let current =
-				path.isAbsolute(resource) && !resource.includes("/.") && !resource.includes("//")
-					? resource
-					: path.resolve(resource);
+			let current = path.resolve(resource);
 			for (let depth = 0; ; depth++) {
 				const keys = depth
 					? [inputPartition(current, true)]
@@ -218,50 +212,35 @@ class CandidateStore<Entry extends CandidateStoreEntry> {
 	}
 	lookupInputs(resources?: readonly string[]) {
 		return [...this.inputRecords(resources)]
-			.sort(([a, x], [b, y]) => x - y || Number(!!b.inputPayloads) - Number(!!a.inputPayloads) || b.recency - a.recency)
+			.sort(([a, x], [b, y]) => x - y || b.recency - a.recency)
 			.map(([{ entry }]) => entry);
 	}
-	lookup(action: ActionKey, mode: "direct" | "inputs" = "direct") {
-		const exact = this.partitions.get(`exact:${action.key}`);
-		const views = this.partitions.get(`view:${action.key}`);
-		const range = speculativeConfig().runtime.inputDistanceRange;
-		const result: { entry: Entry; match: ActionKeyMatch; inputPayloads: boolean; recency: number }[] = [];
-		if (mode === "direct") {
-			const candidates = new Set([...(exact ?? []), ...(views ?? [])]);
-			for (const row of candidates) {
-				const match =
-					(row.entry.key && actionKeyMatch(row.entry.key, action)) ??
-					(views?.has(row) ? { kind: "inputs" as const, distance: Number.MAX_SAFE_INTEGER - range - 1 } : undefined);
-				if (match)
-					result.push({
-						entry: row.entry,
-						match,
-						inputPayloads: Boolean(row.inputPayloads),
-						recency: row.recency,
-					});
-			}
-		} else {
-			const paths = action.resources.flatMap((resource) =>
-				action.resourceRoot !== undefined || path.isAbsolute(resource)
-					? [path.resolve(action.resourceRoot ?? "", resource)]
-					: [],
-			);
-			for (const [row, depth] of this.inputRecords(paths)) {
-				if (exact?.has(row) || views?.has(row)) continue;
-				result.push({
-					entry: row.entry,
-					match: { kind: "inputs" as const, distance: Number.MAX_SAFE_INTEGER - range + depth },
-					inputPayloads: Boolean(row.inputPayloads),
-					recency: row.recency,
-				});
-			}
-		}
-		return result.sort(
-			(a, b) =>
-				a.match.distance - b.match.distance ||
-				Number(b.inputPayloads) - Number(a.inputPayloads) ||
-				b.recency - a.recency,
+	lookup(action: ActionKey, includeInputs = true) {
+		const paths = action.resources.flatMap((resource) =>
+			action.resourceRoot !== undefined || path.isAbsolute(resource)
+				? [path.resolve(action.resourceRoot ?? "", resource)]
+				: [],
 		);
+		const inputs = includeInputs ? this.inputRecords(paths) : new Map<IndexedEntry<Entry>, number>();
+		const views = this.partitions.get(`view:${action.key}`);
+		const candidates = new Set([
+			...(this.partitions.get(`exact:${action.key}`) ?? []),
+			...(views ?? []),
+			...inputs.keys(),
+		]);
+		const range = speculativeConfig().runtime.inputDistanceRange;
+		const result: { entry: Entry; match: ActionKeyMatch; recency: number }[] = [];
+		for (const row of candidates) {
+			const match =
+				(row.entry.key && actionKeyMatch(row.entry.key, action)) ??
+				(views?.has(row)
+					? { kind: "inputs" as const, distance: Number.MAX_SAFE_INTEGER - range - 1 }
+					: inputs.has(row)
+						? { kind: "inputs" as const, distance: Number.MAX_SAFE_INTEGER - range + (inputs.get(row) ?? 0) }
+						: undefined);
+			if (match) result.push({ entry: row.entry, match, recency: row.recency });
+		}
+		return result.sort((a, b) => a.match.distance - b.match.distance || b.recency - a.recency);
 	}
 	recordHit(entry: Entry) {
 		const row = this.record(entry);
@@ -270,46 +249,17 @@ class CandidateStore<Entry extends CandidateStoreEntry> {
 		this.cachedOrder.delete(entry.id);
 		this.cachedOrder.set(entry.id, row);
 	}
-	get cachedBytes(): number {
-		return this.totalCachedBytes;
-	}
 	trim(
 		limits: ResultCacheLimits,
-		canEvictForEntries: (entry: Entry) => boolean,
-		canEvictForBytes: (entry: Entry) => boolean,
-		onDropViews: (entry: Entry) => void,
+		canEvict: (entry: Entry) => boolean,
 		onEvict: (entry: Entry) => void,
 		extraBytes: () => number,
-		reserveBytes = 0,
-		viewBytesOf?: (entry: Entry) => number,
 	) {
-		if (this.cachedOrder.size > limits.maxEntries) {
-			for (const row of [...this.cachedOrder.values()]) {
-				if (this.cachedOrder.size <= limits.maxEntries) break;
-				if (!this.cachedOrder.has(row.entry.id) || !canEvictForEntries(row.entry)) continue;
-				onEvict(row.entry);
-			}
-		}
-		const deficit = this.totalCachedBytes + extraBytes() + reserveBytes - limits.maxBytes;
-		if (deficit <= 0) return;
-		if (reserveBytes > 0) {
-			let reclaimable = 0;
-			for (const row of this.cachedOrder.values()) {
-				if (canEvictForBytes(row.entry)) reclaimable += finiteValue(row.entry.estimatedBytes);
-				else if (viewBytesOf) reclaimable += viewBytesOf(row.entry);
-			}
-			if (reclaimable < deficit) return;
-		}
+		if (this.cachedOrder.size <= limits.maxEntries && this.totalCachedBytes + extraBytes() <= limits.maxBytes) return;
 		for (const row of [...this.cachedOrder.values()]) {
-			if (this.totalCachedBytes + extraBytes() + reserveBytes <= limits.maxBytes) break;
-			if (this.cachedOrder.has(row.entry.id)) onDropViews(row.entry);
-		}
-		if (this.totalCachedBytes + extraBytes() + reserveBytes > limits.maxBytes) {
-			for (const row of [...this.cachedOrder.values()]) {
-				if (this.totalCachedBytes + extraBytes() + reserveBytes <= limits.maxBytes) break;
-				if (!this.cachedOrder.has(row.entry.id) || !canEvictForBytes(row.entry)) continue;
-				onEvict(row.entry);
-			}
+			if (this.cachedOrder.size <= limits.maxEntries && this.totalCachedBytes + extraBytes() <= limits.maxBytes) break;
+			if (!this.cachedOrder.has(row.entry.id) || !canEvict(row.entry)) continue;
+			onEvict(row.entry);
 		}
 	}
 }
@@ -361,30 +311,18 @@ interface Entry<Output> extends CandidateStoreEntry {
 	pins: number;
 	childPins: number;
 	phase: EntryPhase;
-	version: number;
 	startedAt?: number;
-	wholeUsable: boolean;
-	terminateReason?: string;
+	partialOnly?: boolean;
+	cacheCharged?: boolean;
 	borrowedBytes?: number;
 	unadoptable?: string;
-	unadoptableAbort?: AbortController;
-	releaseWaiters?: Set<() => void>;
-	join?: <U>(promise: Promise<U>, signal?: AbortSignal, foreground?: boolean) => Promise<U>;
+	join?: <U>(promise: Promise<U>, signal?: AbortSignal) => Promise<U>;
 	actorWaitWatch?: (signal: AbortSignal) => (() => void) | void;
 	liveWatch?: () => void;
 	disposed?: boolean;
 	inputSource?: object;
 	estimatedBytes: number;
 	resultViews?: Map<string, RetainedResultView<Output>>;
-}
-interface CandidateHit<Output> {
-	readonly entry: Entry<Output>;
-	readonly match: ActionKeyMatch;
-}
-interface QueryContext<Output> {
-	readonly exhausted: Set<Entry<Output> | string>;
-	readonly skippedReady: Map<Entry<Output>, Partial<Record<ActionKeyMatch["kind"], number>>>;
-	readonly skippedRunning: Set<Entry<Output>>;
 }
 function candidateBranch<Output>(entry: Entry<Output>) {
 	const execution = entry.work.execution;
@@ -539,16 +477,14 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		string,
 		Set<{
 			readonly promise: Promise<void>;
-			readonly abortOnActor: () => void;
+			readonly abortOnActor?: () => void;
 		}>
 	>();
 	private readonly running = new Set<Entry<Output>>();
-	private readonly slotWaiters = new Set<() => void>();
 	private readonly actorExecuting = new Map<string, number>();
 	private readonly adoptedHandles = new Set<string>();
 	private readonly unadoptableKeys = new Map<string, { readonly id: string; readonly reason: string }>();
 	private borrowedBytes = 0;
-	private poolVersion = 0;
 	private sequence = 0;
 	private readonly hooks: LocalExecutionHooks<Output>;
 	constructor(hooks: LocalExecutionHooks<Output>) {
@@ -566,11 +502,6 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			this.running.size >=
 			(this.hooks.settings().maxConcurrentActions ?? speculativeConfig().runtime.maxConcurrentActions)
 		);
-	}
-	private removeRunning(entry: Entry<Output>): void {
-		if (this.running.delete(entry) && !this.atCapacity() && this.slotWaiters.size) {
-			for (const wake of [...this.slotWaiters]) wake();
-		}
 	}
 	private abortRunning(predicate: (entry: Entry<Output>) => boolean) {
 		for (const entry of [...this.running]) {
@@ -597,88 +528,29 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		while (base?.phase === "adopted") base = base.parent;
 		return base;
 	}
-	private isDescendant(entry: Entry<Output>, ancestor: Entry<Output>): boolean {
-		for (let cur = entry.parent; cur; cur = cur.parent) if (cur === ancestor) return true;
-		return false;
-	}
 	private isCacheRetained(entry: Entry<Output>) {
 		for (let cur: Entry<Output> | undefined = entry; cur; cur = this.effectiveParent(cur))
 			if (!this.pool.isCached(cur)) return false;
 		return true;
 	}
-	private chargeBorrowed(entry: Entry<Output>) {
-		if (
-			entry.phase === "settled" &&
-			!entry.disposed &&
-			!entry.borrowedBytes &&
-			entry.estimatedBytes > 0 &&
-			!this.pool.isCached(entry) &&
-			this.hasLiveConsumer(entry)
-		) {
+	private dropFromPool(entry: Entry<Output>) {
+		for (const key of entry.resultViews?.keys() ?? []) this.setView(entry, key);
+		const children = this.pool.childrenOf(entry);
+		const wasCached = this.pool.isCached(entry);
+		if (entry.phase === "adopted") this.pool.reparentChildren(entry, this.effectiveParent(entry)?.id);
+		this.pool.delete(entry);
+		if (wasCached && entry.cacheCharged && !entry.disposed && !entry.borrowedBytes) {
 			entry.borrowedBytes = finiteValue(entry.estimatedBytes);
 			this.borrowedBytes += entry.borrowedBytes;
 		}
-	}
-	private dropFromPool(entry: Entry<Output>) {
-		const wasCached = this.pool.isCached(entry);
-		for (const key of entry.resultViews?.keys() ?? []) this.setView(entry, key);
-		const children = this.pool.childrenOf(entry);
-		if (entry.phase === "adopted") {
-			if (children.length) {
-				this.pool.reparentChildren(entry, this.effectiveParent(entry)?.id);
-				for (const child of children) child.version++;
-				this.poolVersion++;
-			}
-		}
-		this.pool.delete(entry);
-		if (wasCached) this.chargeBorrowed(entry);
 		if (entry.phase !== "adopted") {
 			for (const child of children)
 				if (this.pool.isCached(child) && !this.isCacheRetained(child)) this.evictFromPool(child);
 		}
 	}
-	private wakeReleaseWaiters(entry: Entry<Output>) {
-		const waiters = entry.releaseWaiters;
-		if (!waiters?.size) return;
-		entry.releaseWaiters = undefined;
-		for (const wake of waiters) wake();
-	}
-	private onExclusiveReleased(entry: Entry<Output>) {
-		if (this.pool.has(entry)) this.poolVersion++;
-		this.wakeReleaseWaiters(entry);
-	}
-	private executionStatus(entry: Entry<Output>) {
-		return entry.work.execution.status;
-	}
-	private isExclusiveBusy(entry: Entry<Output>): boolean {
-		return (
-			entry.route.reuse === "exclusive_branch" &&
-			entry.phase === "settled" &&
-			entry.work.reservation.kind === "exclusive" &&
-			entry.work.reservation.status === "reserved"
-		);
-	}
-	private async waitForExclusiveRelease(entry: Entry<Output>, signal: AbortSignal): Promise<void> {
-		if (!this.isExclusiveBusy(entry)) return;
-		let wake!: () => void;
-		const released = new Promise<void>((resolve) => {
-			wake = resolve;
-		});
-		const waiters = entry.releaseWaiters ?? (entry.releaseWaiters = new Set());
-		waiters.add(wake);
-		try {
-			if (this.isExclusiveBusy(entry)) await waitForCompletion(released, signal);
-		} finally {
-			waiters.delete(wake);
-			if (!waiters.size && entry.releaseWaiters === waiters) entry.releaseWaiters = undefined;
-		}
-		signal.throwIfAborted();
-	}
 	private remove(entry: Entry<Output>) {
 		if (entry.phase === "removed") return;
 		entry.phase = "removed";
-		entry.version++;
-		this.wakeReleaseWaiters(entry);
 		this.dropFromPool(entry);
 		for (const id of entry.handles) {
 			const handle = this.handles.get(id);
@@ -688,85 +560,32 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		entry.handles.clear();
 		void this.disposeBranch(entry);
 	}
-	private hasLiveConsumer(entry: Entry<Output>) {
-		return entry.pins > 0 || entry.handles.size > 0 || this.hasParentUsers(entry);
-	}
-	private cacheOwnsFill(entry: Entry<Output>) {
-		return (
-			entry.phase === "running" &&
-			!entry.terminateReason &&
-			!this.effectiveParent(entry) &&
-			this.limits().maxEntries > 0 &&
-			entry.wholeUsable &&
-			(entry.route.reuse !== "exclusive_branch" || entry.route.adoptable?.() !== false)
-		);
-	}
-	/** Single convergence point for release, unpin, evidence revocation, workspace mutation, and eviction. */
-	private reconcile(entry: Entry<Output>) {
-		if (!entry.wholeUsable) {
-			if (this.pool.has(entry)) this.dropFromPool(entry);
-			entry.unadoptableAbort?.abort();
-		}
-		this.syncLiveWatch(entry);
+	private releaseUnreferenced(entry: Entry<Output>) {
+		if (entry.pins || entry.handles.size || this.hasParentUsers(entry)) return;
 		if (entry.phase === "running") {
-			if (entry.terminateReason) {
-				if (!entry.pins && !this.hasParentUsers(entry) && this.running.has(entry))
-					entry.work.controller.abort();
-				return;
-			}
-			if (!this.hasLiveConsumer(entry) && !this.cacheOwnsFill(entry) && this.running.has(entry))
-				entry.work.controller.abort();
+			if (this.canKeepDetached(entry)) return;
+			if (this.running.has(entry)) entry.work.controller.abort();
 			return;
 		}
-		if (entry.phase === "adopted") {
-			if (!this.pool.has(entry) && !entry.pins) void this.disposeBranch(entry);
-			return;
-		}
-		if (entry.phase === "settled" && !this.hasLiveConsumer(entry) && !this.isCacheRetained(entry)) {
+		if (entry.phase === "settled" && !this.isCacheRetained(entry)) {
 			this.remove(entry);
 		}
 	}
-	private revokeBranchFamily(entry: Entry<Output>, reason: string) {
-		const affected: Entry<Output>[] = [entry];
-		for (const candidate of [...this.running, ...this.pool.values()]) {
-			if (candidate !== entry && this.isDescendant(candidate, entry)) affected.push(candidate);
-		}
-		for (const target of affected) {
-			target.unadoptable ??= reason;
-			target.wholeUsable = false;
-			target.terminateReason ??= reason;
-			this.reconcile(target);
-		}
-	}
-	private revokeEntry(entry: Entry<Output>) {
-		entry.wholeUsable = false;
-		this.reconcile(entry);
-	}
 	private evictFromPool(entry: Entry<Output>) {
-		if (this.pool.has(entry)) this.dropFromPool(entry);
-		this.reconcile(entry);
+		this.dropFromPool(entry);
+		this.releaseUnreferenced(entry);
 	}
 	private hasParentUsers(entry: Entry<Output>) {
 		return (
 			entry.childPins > 0 || [...entry.handles].some((id) => (this.handles.get(id)?.parentUsers ?? 0) > 0)
 		);
 	}
-	private trim(reserveBytes = 0) {
+	private trim() {
 		this.pool.trim(
 			this.limits(),
 			(entry) => !entry.pins && entry.phase !== "running",
-			(entry) => !entry.pins && entry.phase !== "running" && entry.handles.size === 0 && !this.hasParentUsers(entry),
-			(entry) => {
-				for (const key of entry.resultViews?.keys() ?? []) this.setView(entry, key);
-			},
 			(entry) => this.evictFromPool(entry),
 			() => this.borrowedBytes,
-			reserveBytes,
-			(entry) => {
-				let bytes = 0;
-				for (const view of entry.resultViews?.values() ?? []) bytes += view.bytes;
-				return bytes;
-			},
 		);
 	}
 	private releaseView(resource?: ViewResource) {
@@ -781,8 +600,6 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		entry.estimatedBytes += delta;
 		this.pool.updateBytes(entry, delta);
 		this.pool.indexView(entry, key, !!view);
-		entry.version++;
-		if (view) this.poolVersion++;
 		this.releaseView(prior?.resource);
 	}
 	private retainView(entry: Entry<Output>, key: ActionKey, view: Extract<ResultView<Output>, { ok: true }>) {
@@ -810,36 +627,29 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		return {
 			lookup: function* (path?: string): Iterable<object> {
 				if (released || !session.limits().maxEntries) return;
-				const seen = new Set<Entry<Output>>();
-				function* emit(entries: Iterable<Entry<Output>>) {
-					for (const entry of entries) {
-						if (
-							seen.has(entry) ||
-							entry === exclude ||
-							entry.parent ||
-							entry.route.reuse !== "shared_result" ||
-							entry.work.controller.signal.aborted
-						)
-							continue;
-						seen.add(entry);
-						const source = candidateBranch(entry)?.inputSource ?? entry.inputSource;
-						if (!source) continue;
-						if (!leases.has(entry)) {
-							entry.pins++;
-							leases.add(entry);
-						}
-						yield source;
+				for (const entry of [...session.pool.lookupInputs(path ? [path] : undefined), ...session.running]) {
+					if (
+						entry === exclude ||
+						entry.parent ||
+						entry.route.reuse !== "shared_result" ||
+						entry.work.controller.signal.aborted
+					)
+						continue;
+					const source = candidateBranch(entry)?.inputSource ?? entry.inputSource;
+					if (!source) continue;
+					if (!leases.has(entry)) {
+						entry.pins++;
+						leases.add(entry);
 					}
+					yield source;
 				}
-				yield* emit(session.pool.lookupInputs(path ? [path] : undefined));
-				yield* emit(session.running);
 				yield* session.captures;
 			},
 			release: () => {
 				released = true;
 				for (const entry of leases) {
 					entry.pins--;
-					this.reconcile(entry);
+					this.releaseUnreferenced(entry);
 				}
 				leases.clear();
 				this.trim();
@@ -908,13 +718,20 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 	private hasPartialOutputs(entry: Entry<Output>) {
 		return entry.route.partialOutputs === true;
 	}
+	private canKeepDetached(entry: Entry<Output>) {
+		return (
+			entry.phase === "running" &&
+			!this.effectiveParent(entry) &&
+			this.limits().maxEntries > 0 &&
+			(!entry.unadoptable || entry.partialOnly === true)
+		);
+	}
 	private syncLiveWatch(entry: Entry<Output>) {
 		const shouldWatch =
 			entry.phase === "running" &&
 			entry.route.reuse === "exclusive_branch" &&
-			entry.wholeUsable &&
 			!entry.unadoptable &&
-			!entry.terminateReason &&
+			!entry.partialOnly &&
 			Boolean(entry.actorWaitWatch) &&
 			(entry.pins > 0 || this.actorExecuting.size === 0);
 		if (shouldWatch) {
@@ -939,57 +756,36 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		route: SpeculativeExecutionRoute,
 		id = this.nextID(),
 	): Entry<Output> {
-		const entry: Entry<Output> = {
+		return {
 			call,
 			id,
 			key,
 			route,
-			work: new CandidateExecution(
-				route.reuse === "exclusive_branch" ? "exclusive" : "shared",
-				undefined,
-				() => this.onExclusiveReleased(entry),
-			),
+			work: new CandidateExecution(route.reuse === "exclusive_branch" ? "exclusive" : "shared"),
 			handles: new Set(),
 			pins: 0,
 			childPins: 0,
 			estimatedBytes: 0,
 			phase: "running",
-			version: 0,
-			wholeUsable: true,
 			startedAt: performance.now(),
 		};
-		return entry;
 	}
 	private retain(entry: Entry<Output>, branch: WorldBranch<Output>, execution: TimelineInterval) {
 		const limits = this.limits();
 		entry.estimatedBytes = estimateStructuredBytes(branch.output) + inputIndexBytes(branch) + branch.capturedBytes;
 		entry.phase = "settled";
-		entry.version++;
 		entry.work.succeed(branch, execution, execution.completedAt - execution.startedAt);
-		if (entry.route.reuse === "exclusive_branch" && entry.route.adoptable?.() === false) {
-			this.revokeEntry(entry);
-			return;
-		}
 		if (
 			limits.maxEntries <= 0 ||
 			entry.estimatedBytes > limits.maxBytes ||
-			(entry.key && this.hooks.cacheable?.(entry.call, entry.key) === false)
+			(entry.key && this.hooks.cacheable?.(entry.call, entry.key) === false) ||
+			(entry.route.reuse === "exclusive_branch" && entry.route.adoptable?.() === false)
 		) {
 			this.evictFromPool(entry);
 			return;
 		}
-		const wasCached = this.pool.isCached(entry);
-		const incomingBytes = wasCached ? 0 : finiteValue(entry.estimatedBytes);
-		this.trim(incomingBytes);
-		if (
-			!wasCached &&
-			this.pool.cachedBytes + this.borrowedBytes + incomingBytes > limits.maxBytes
-		) {
-			this.evictFromPool(entry);
-			return;
-		}
+		entry.cacheCharged = true;
 		this.pool.settle(entry, branch, entry.route.reuse === "shared_result", this.effectiveParent(entry)?.id);
-		this.poolVersion++;
 		this.trim();
 	}
 	private async keepInputs(
@@ -1028,11 +824,10 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			beforeMs?: number;
 			abortExclusive?: boolean;
 			abortAll?: boolean;
-			softPartial?: boolean;
 			exclude?: Entry<Output>;
 		} = {},
 	): void {
-		const { key, branch, writtenPaths, beforeMs, abortExclusive, abortAll, softPartial, exclude } = options;
+		const { key, branch, writtenPaths, beforeMs, abortExclusive, abortAll, exclude } = options;
 		this.unadoptableKeys.clear();
 		if (key) {
 			if ((this.hooks.effect?.(key) ?? key.semantics?.effect) === "observation" || branch?.effectFree) return;
@@ -1045,29 +840,26 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			if (paths.length) {
 				this.hooks.writes?.(paths);
 				for (const entry of this.pool.cached()) {
-					if (entry === exclude || (exclude && this.isDescendant(entry, exclude))) continue;
 					const revoked = candidateBranch(entry)?.invalidateInputs?.(paths);
 					if (revoked?.length) this.pool.invalidateInputs(entry, revoked);
 				}
 			}
 		}
 		if (abortAll) {
-			this.abortRunning((entry) => entry !== exclude && !(exclude && this.isDescendant(entry, exclude)) && (entry.startedAt ?? Infinity) < (beforeMs ?? Infinity));
+			this.abortRunning((entry) => entry !== exclude && (entry.startedAt ?? Infinity) < (beforeMs ?? Infinity));
 		} else if (abortExclusive || beforeMs !== undefined) {
 			const cutoff = beforeMs ?? Infinity;
 			for (const entry of [...this.running]) {
 				if (
 					entry === exclude ||
-					(exclude && this.isDescendant(entry, exclude)) ||
-					(softPartial && !entry.wholeUsable) ||
+					entry.pins ||
 					this.effectiveParent(entry) ||
 					entry.route.reuse !== "exclusive_branch" ||
 					(entry.startedAt ?? Infinity) >= cutoff
 				)
 					continue;
-				entry.wholeUsable = false;
-				if (!softPartial || !this.hasPartialOutputs(entry)) entry.terminateReason ??= "workspace_invalidated";
-				this.reconcile(entry);
+				this.syncLiveWatch(entry);
+				entry.work.controller.abort();
 			}
 		}
 	}
@@ -1095,20 +887,21 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 								onInputSource: (source) => {
 									entry.inputSource = source;
 								},
-								onUnadoptable: (reason, scope: UnadoptableScope = "terminate") => {
+								onUnadoptable: (reason, options) => {
 									if (entry.work.controller.signal.aborted) return;
 									entry.unadoptable ??= reason;
-									entry.wholeUsable = false;
-									if (scope === "branch_family") {
-										this.revokeBranchFamily(entry, reason);
+									if (options?.continuePartial && this.hasPartialOutputs(entry)) {
+										entry.partialOnly = true;
+										this.syncLiveWatch(entry);
+										this.dropFromPool(entry);
 										return;
 									}
-									if (scope === "terminate" || !this.hasPartialOutputs(entry)) {
-										entry.terminateReason ??= reason;
-									}
-									if (!entry.parent && entry.key && entry.route.reuse === "exclusive_branch" && reason !== "process_stalled")
+									this.syncLiveWatch(entry);
+									if (!entry.parent && entry.key && entry.route.reuse === "exclusive_branch")
 										this.rememberUnadoptable(entry.key.key, entry.id, reason);
-									this.reconcile(entry);
+									if (!entry.pins && !this.hasParentUsers(entry)) {
+										entry.work.controller.abort();
+									}
 								},
 								onActorWait: (watch) => {
 									entry.actorWaitWatch = watch;
@@ -1122,20 +915,18 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 				);
 				branch = evaluation.output;
 				work.controller.signal.throwIfAborted();
-				if (branch.inputsOnly || entry.unadoptable || !entry.wholeUsable || this.hooks.reject?.(branch.output)) {
+				if (branch.inputsOnly || entry.unadoptable || this.hooks.reject?.(branch.output)) {
 					await this.keepInputs(entry, branch, evaluation.computation, false);
 					throw new Error("output_rejected");
 				}
 				if (route.reuse === "exclusive_branch") {
 					await this.keepInputs(entry, branch, evaluation.computation, false);
 					work.controller.signal.throwIfAborted();
-					if (entry.unadoptable || !entry.wholeUsable) throw new Error("output_rejected");
 				}
-				this.removeRunning(entry);
+				this.running.delete(entry);
 				this.retain(entry, branch, evaluation.computation);
 				this.hooks.event?.(call, id, route, "succeeded", performance.now() - started, branch);
 			} catch (error) {
-				this.removeRunning(entry);
 				const failure = entry.unadoptable
 					? cause("freshness", "process_provenance_indeterminate", entry.unadoptable)
 					: cause("execution", "candidate_failed", errorDetail(error));
@@ -1152,238 +943,185 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 				if (branch && !candidateBranch(entry)) await this.lifetime.release(branch);
 				this.remove(entry);
 			} finally {
-				this.removeRunning(entry);
+				this.running.delete(entry);
 				this.syncLiveWatch(entry);
 				entry.inputSource = undefined;
 				inputs.release();
 			}
 		});
 	}
-	private createQueryContext(): QueryContext<Output> {
-		return {
-			exhausted: new Set(),
-			skippedReady: new Map(),
-			skippedRunning: new Set(),
-		};
-	}
-	private isReadySkipped(ctx: QueryContext<Output>, entry: Entry<Output>, kind: ActionKeyMatch["kind"]): boolean {
-		return ctx.skippedReady.get(entry)?.[kind] === entry.version;
-	}
-	private markReadySkipped(ctx: QueryContext<Output>, entry: Entry<Output>, kind: ActionKeyMatch["kind"]): void {
-		let record = ctx.skippedReady.get(entry);
-		if (!record) ctx.skippedReady.set(entry, (record = {}));
-		record[kind] = entry.version;
-	}
-	private scanCandidates(
-		call: ExecutionCall,
-		key: ActionKey,
-		mode: "direct" | "inputs",
-		parent: Entry<Output> | undefined,
-		ctx: QueryContext<Output>,
-		actor: boolean,
-	): {
-		readonly poolVersion: number;
-		readonly ready: CandidateHit<Output>[];
-		readonly running: CandidateHit<Output>[];
-	} {
-		const poolVersion = this.poolVersion;
-		if (!this.limits().maxEntries) return { poolVersion, ready: [], running: [] };
-		const effect = this.hooks.effect?.(key) ?? key.semantics?.effect;
-		if (mode === "inputs" && (parent || (effect !== undefined && effect !== "observation")))
-			return { poolVersion, ready: [], running: [] };
-		const ready: CandidateHit<Output>[] = [];
-		const running: CandidateHit<Output>[] = [];
-		for (const { entry, match } of this.pool.lookup(key, mode)) {
-			const status = entry.work.execution.status;
-			if (status === "succeeded") {
-				if (entry.phase === "adopted" && entry.route.reuse === "exclusive_branch") continue;
-				const base = parent ? entry.parent : this.effectiveParent(entry);
-				if (base !== parent || (parent && match.kind === "inputs")) continue;
-				if (match.kind === "inputs" && effect !== undefined && effect !== "observation") continue;
-				if (this.isReadySkipped(ctx, entry, match.kind)) continue;
-				const branch = candidateBranch(entry);
-				if (
-					match.kind === "inputs" &&
-					!entry.resultViews?.has(key.key) &&
-					branch?.canReconstruct?.({ action: key, args: call.input }) === false
-				)
-					continue;
-				const rebuild =
-					match.kind === "inputs" &&
-					branch?.reconstructionScope === "current_action" &&
-					!entry.resultViews?.has(key.key);
-				if (rebuild && (ctx.exhausted.has(entry) || ctx.exhausted.has(entry.route.fingerprint))) continue;
-				ready.push({ entry, match });
-			} else if (status === "running" && !entry.work.controller.signal.aborted && match.kind !== "inputs") {
-				if (actor) {
-					if (!ctx.skippedRunning.has(entry) && this.effectiveParent(entry) === undefined)
-						running.push({ entry, match });
-				} else if (entry.parent === parent && entry.wholeUsable) {
-					running.push({ entry, match });
-				}
-			}
-		}
-		return { poolVersion, ready, running };
-	}
-	private async adoptReadyEntry(
-		entry: Entry<Output>,
-		match: ActionKeyMatch,
+	private async select(
 		call: ExecutionCall,
 		key: ActionKey,
 		signal: AbortSignal,
 		actor: boolean,
-		handle: Handle<Output> | undefined,
-		ctx: QueryContext<Output>,
-		preAuthorized = false,
-	): Promise<
-		| { readonly status: "hit"; readonly result: ExecuteResult<Output> }
-		| { readonly status: "busy" }
-		| { readonly status: "miss" }
-	> {
-		const rebuild =
-			match.kind === "inputs" &&
-			candidateBranch(entry)?.reconstructionScope === "current_action" &&
-			!entry.resultViews?.has(key.key);
-		if (rebuild && (ctx.exhausted.has(entry) || ctx.exhausted.has(entry.route.fingerprint))) return { status: "miss" };
-		entry.pins++;
-		let lease: ReturnType<typeof entry.work.acquire>;
-		let resultView: Extract<ResultView<Output>, { ok: true }> | undefined;
-		try {
-			if (!preAuthorized) {
+		parent?: Entry<Output>,
+		handle?: Handle<Output>,
+		exhausted?: Set<Entry<Output> | string>,
+		skipped?: Set<Entry<Output>>,
+		includeInputs = actor,
+	) {
+		if (!this.limits().maxEntries) return;
+		const effect = this.hooks.effect?.(key) ?? key.semantics?.effect;
+		for (const { entry, match } of this.pool.lookup(key, includeInputs)) {
+			if (signal.aborted) return;
+			if (skipped?.has(entry)) continue;
+			if (entry.phase === "running" && entry.work.controller.signal.aborted) continue;
+			const base = parent ? entry.parent : this.effectiveParent(entry);
+			if (entry.phase === "adopted" && entry.route.reuse === "exclusive_branch") continue;
+			if (base !== parent || (parent && match.kind === "inputs")) continue;
+			if (match.kind === "inputs" && effect !== undefined && effect !== "observation") continue;
+			const rebuild = match.kind === "inputs" && candidateBranch(entry)?.reconstructionScope === "current_action" &&
+				!entry.resultViews?.has(key.key);
+			if (rebuild && (exhausted?.has(entry) || exhausted?.has(entry.route.fingerprint))) continue;
+			entry.pins++;
+			if (actor) this.syncLiveWatch(entry);
+			let lease: ReturnType<typeof entry.work.acquire>;
+			let resultView: Extract<ResultView<Output>, { ok: true }> | undefined;
+			try {
 				const authorization = await this.hooks.authorize(call, key, entry.route, signal, true);
-				if (signal.aborted || !authorization.ok) {
-					if (!authorization.ok) {
-						this.markReadySkipped(ctx, entry, match.kind);
+				if (
+					signal.aborted ||
+					!authorization.ok ||
+					!this.limits().maxEntries ||
+					entry.phase === "removed" ||
+					(entry.phase === "adopted" && entry.route.reuse === "exclusive_branch")
+				) {
+					if (!authorization.ok)
 						this.hooks.rejection?.(call, {
 							candidateID: entry.id,
 							match,
 							cause: cause("authorization", authorization.reason),
 						});
-					}
-					return { status: "miss" };
+					continue;
 				}
-			}
-			if (
-				signal.aborted ||
-				!this.limits().maxEntries ||
-				!entry.wholeUsable ||
-				entry.phase === "removed" ||
-				(entry.phase === "adopted" && entry.route.reuse === "exclusive_branch")
-			)
-				return { status: "miss" };
-			if (actor && entry.route.reuse === "exclusive_branch" && entry.route.adoptable?.() === false) {
-				this.revokeEntry(entry);
-				this.markReadySkipped(ctx, entry, match.kind);
-				this.hooks.rejection?.(call, {
-					candidateID: entry.id,
-					match,
-					cause: cause("freshness", "process_taints_unaccepted"),
-				});
-				return { status: "miss" };
-			}
-			const execution = entry.work.execution;
-			if (execution.status !== "succeeded") return { status: "miss" };
-			// Timeout is a non-functional execution ceiling: a completed speculative run is soundly reusable
-			// across differing timeout budgets only if it finished strictly within the actor's timeout ceiling.
-			if (actor && call.tool === "bash") {
-				const actorTimeoutSec = call.input.timeout;
-				if (typeof actorTimeoutSec === "number" && Number.isFinite(actorTimeoutSec) && actorTimeoutSec > 0) {
-					const elapsedMs = Math.max(0, execution.toolExecution.completedAt - execution.toolExecution.startedAt);
-					if (elapsedMs >= actorTimeoutSec * 1000) {
-						this.markReadySkipped(ctx, entry, match.kind);
+				if (actor) {
+					if (entry.route.reuse === "exclusive_branch" && entry.route.adoptable?.() === false) {
+						if (entry.phase === "running" && !this.hasParentUsers(entry)) entry.work.controller.abort();
+						else if (entry.phase === "settled") this.evictFromPool(entry);
+						skipped?.add(entry);
 						this.hooks.rejection?.(call, {
 							candidateID: entry.id,
 							match,
-							cause: cause("compatibility", "timeout_budget_exceeded"),
+							cause: cause("freshness", "process_taints_unaccepted"),
 						});
-						return { status: "miss" };
+						continue;
 					}
+					if (
+						entry.route.reuse === "exclusive_branch" &&
+						entry.work.execution.status === "running" &&
+						effect !== "workspace_mutation"
+					) {
+						if (
+							!this.hasPartialOutputs(entry) &&
+							(entry.unadoptable || match.kind === "exact") &&
+							!this.hasParentUsers(entry)
+						)
+							entry.work.controller.abort();
+						skipped?.add(entry);
+						if (entry.unadoptable) {
+							this.hooks.rejection?.(call, {
+								candidateID: entry.id,
+								match,
+								cause: cause("freshness", "process_provenance_indeterminate", entry.unadoptable),
+							});
+						}
+						continue;
+					}
+					lease = entry.work.acquire(this.nextID());
+					if (!lease) continue;
 				}
-			}
-			if (actor) {
-				lease = entry.work.acquire(this.nextID());
-				if (!lease) {
-					if (this.isExclusiveBusy(entry)) return { status: "busy" };
-					this.markReadySkipped(ctx, entry, match.kind);
-					return { status: "miss" };
-				}
-			}
-			const adoptMatched = async () => {
-				const view = await this.view(entry, call, key, match, signal);
-				if (!view.ok) {
-					if (rebuild && view.cause.code === "input_budget_exhausted")
-						ctx.exhausted.add(view.snapshotScoped ? entry : entry.route.fingerprint);
-					if (actor && match.kind === "exact" && entry.route.reuse === "exclusive_branch")
-						this.revokeEntry(entry);
-					this.markReadySkipped(ctx, entry, match.kind);
-					if (actor || match.kind === "exact")
-						this.hooks.rejection?.(call, { candidateID: entry.id, match, cause: view.cause });
-					return undefined;
-				}
-				resultView = view;
-				signal.throwIfAborted();
-				let output = view.output;
-				if (actor && entry.route.reuse === "exclusive_branch") {
-					if (!view.validate) {
-						try {
-							const committed = await execution.output.commit();
-							if (match.kind === "exact") output = committed;
-						} catch (error) {
-							this.revokeEntry(entry);
-							this.markReadySkipped(ctx, entry, match.kind);
-							if (isPoisonedEffectCommit(effectCommitFailure(error, "poisoned"))) throw error;
-							return undefined;
+				const waiting = await waitForCompletion(
+					entry.join ? entry.join(entry.work.completion, signal) : entry.work.completion,
+					signal,
+				);
+				if (waiting.status !== "completed" || waiting.value.status !== "succeeded" || signal.aborted)
+					continue;
+				const execution = waiting.value;
+				// Timeout is a non-functional execution ceiling: a completed speculative run is soundly reusable
+				// across differing timeout budgets only if it finished strictly within the actor's timeout ceiling.
+				if (actor && call.tool === "bash") {
+					const actorTimeoutSec = call.input.timeout;
+					if (typeof actorTimeoutSec === "number" && Number.isFinite(actorTimeoutSec) && actorTimeoutSec > 0) {
+						const elapsedMs = Math.max(0, execution.toolExecution.completedAt - execution.toolExecution.startedAt);
+						if (elapsedMs >= actorTimeoutSec * 1000) {
+							this.hooks.rejection?.(call, {
+								candidateID: entry.id,
+								match,
+								cause: cause("compatibility", "timeout_budget_exceeded"),
+							});
+							continue;
 						}
 					}
-					lease!.adopt();
-					entry.phase = "adopted";
-					entry.version++;
-					entry.wholeUsable = false;
-					this.dropFromPool(entry);
-					const effect = this.hooks.effect?.(key) ?? key.semantics?.effect;
-					this.invalidateWorkspace({
-						key,
-						branch: execution.output,
-						exclude: entry,
-						abortExclusive: effect === "workspace_mutation",
-					});
-					if (!entry.parent) {
-						this.adoptedHandles.add(entry.id);
-						for (const handleID of entry.handles) this.adoptedHandles.add(handleID);
-					}
-					await this.keepInputs(entry, execution.output, execution.toolExecution, true);
-				} else {
-					if (actor && !view.validate) {
-						try {
-							const committed = await execution.output.commit();
-							if (match.kind === "exact") output = committed;
-						} catch (error) {
-							this.markReadySkipped(ctx, entry, match.kind);
-							if (isPoisonedEffectCommit(effectCommitFailure(error, "poisoned"))) throw error;
-							return undefined;
-						}
-					}
-					if (handle) this.attach(handle, entry);
-					if (this.pool.isCached(entry)) {
-						try {
-							this.retainView(entry, key, view);
-						} catch {
-							/* An opaque result cannot be retained. */
-						}
-						if (actor || match.kind === "inputs") this.pool.recordHit(entry);
-					}
 				}
-				return { output, view };
-			};
-			const adopted = actor
-				? await withForegroundPriority(() => withRetainedFilesystemReadView(adoptMatched))
-				: await adoptMatched();
-			if (!adopted) return { status: "miss" };
-			const { output, view } = adopted;
-			if (actor) await this.hooks.observed?.(call, key, execution.output).catch(() => {});
-			return {
-				status: "hit",
-				result: {
+				const adoptMatched = async () => {
+					const view = await this.view(entry, call, key, match, signal);
+					if (!view.ok) {
+						if (rebuild && view.cause.code === "input_budget_exhausted")
+							exhausted?.add(view.snapshotScoped ? entry : entry.route.fingerprint);
+						if (actor && match.kind === "exact" && entry.route.reuse === "exclusive_branch")
+							this.evictFromPool(entry);
+						if (actor || match.kind === "exact")
+							this.hooks.rejection?.(call, { candidateID: entry.id, match, cause: view.cause });
+						return undefined;
+					}
+					resultView = view;
+					signal.throwIfAborted();
+					let output = view.output;
+					if (actor && entry.route.reuse === "exclusive_branch") {
+						if (!view.validate) {
+							try {
+								const committed = await execution.output.commit();
+								if (match.kind === "exact") output = committed;
+							} catch (error) {
+								this.evictFromPool(entry);
+								if (isPoisonedEffectCommit(effectCommitFailure(error, "poisoned"))) throw error;
+								return undefined;
+							}
+						}
+						lease!.adopt();
+						entry.phase = "adopted";
+						this.dropFromPool(entry);
+						this.invalidateWorkspace({
+							key,
+							branch: execution.output,
+							exclude: entry,
+							abortExclusive: effect === "workspace_mutation",
+						});
+						if (!entry.parent) {
+							this.adoptedHandles.add(entry.id);
+							for (const handleID of entry.handles) this.adoptedHandles.add(handleID);
+						}
+						await this.keepInputs(entry, execution.output, execution.toolExecution, true);
+					} else {
+						if (actor && !view.validate) {
+							try {
+								const committed = await execution.output.commit();
+								if (match.kind === "exact") output = committed;
+							} catch (error) {
+								if (isPoisonedEffectCommit(effectCommitFailure(error, "poisoned"))) throw error;
+								return undefined;
+							}
+						}
+						if (handle) this.attach(handle, entry);
+						if (this.pool.isCached(entry)) {
+							try {
+								this.retainView(entry, key, view);
+							} catch {
+								/* An opaque result cannot be retained. */
+							}
+							if (actor || match.kind === "inputs") this.pool.recordHit(entry);
+						}
+					}
+					return { output, view };
+				};
+				const adopted = actor
+					? await withForegroundPriority(() => withRetainedFilesystemReadView(adoptMatched))
+					: await adoptMatched();
+				if (!adopted) continue;
+				const { output, view } = adopted;
+				if (actor) await this.hooks.observed?.(call, key, execution.output).catch(() => {});
+				return {
 					output,
 					served: true,
 					reuseKind: view.execution ? ("inputs" as const) : match.kind,
@@ -1391,242 +1129,20 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					toolExecution: view.execution ?? execution.toolExecution,
 					reusedInterval: !view.execution || !!view.reused,
 					effectFree: entry.route.reuse === "shared_result" || execution.output.effectFree === true,
-				},
-			};
-		} finally {
-			this.releaseView(resultView?.resource);
-			lease?.release();
-			entry.pins--;
-			this.reconcile(entry);
-			this.trim();
-		}
-	}
-	private async consumeReady(
-		candidates: readonly CandidateHit<Output>[],
-		call: ExecutionCall,
-		key: ActionKey,
-		signal: AbortSignal,
-		actor: boolean,
-		handle: Handle<Output> | undefined,
-		ctx: QueryContext<Output>,
-	): Promise<
-		| { readonly status: "hit"; readonly result: ExecuteResult<Output> }
-		| { readonly status: "miss"; readonly busyExclusive?: Entry<Output> }
-	> {
-		let busyExclusive: Entry<Output> | undefined;
-		for (const { entry, match } of candidates) {
-			if (signal.aborted) break;
-			if (this.isReadySkipped(ctx, entry, match.kind)) continue;
-			if (actor && this.isExclusiveBusy(entry)) {
-				busyExclusive ??= entry;
-				continue;
-			}
-			const adopted = await this.adoptReadyEntry(entry, match, call, key, signal, actor, handle, ctx, false);
-			if (adopted.status === "hit") return adopted;
-			if (adopted.status === "busy") busyExclusive ??= entry;
-		}
-		return { status: "miss", busyExclusive };
-	}
-	private rejectUnadoptableRunning(
-		entry: Entry<Output>,
-		match: ActionKeyMatch,
-		call: ExecutionCall,
-		ctx: QueryContext<Output>,
-	) {
-		if (this.pool.has(entry)) this.dropFromPool(entry);
-		if (!this.hasParentUsers(entry)) {
-			entry.wholeUsable = false;
-			entry.terminateReason ??= "process_taints_unaccepted";
-			this.reconcile(entry);
-		}
-		ctx.skippedRunning.add(entry);
-		this.hooks.rejection?.(call, {
-			candidateID: entry.id,
-			match,
-			cause: cause("freshness", "process_taints_unaccepted"),
-		});
-	}
-	private checkRunningEligibility(
-		entry: Entry<Output>,
-		match: ActionKeyMatch,
-		call: ExecutionCall,
-		effect: ActionEffect | undefined,
-		ctx: QueryContext<Output>,
-		unadoptableAbort?: AbortController,
-	): boolean {
-		if (entry.route.reuse === "exclusive_branch") {
-			if (entry.route.adoptable?.() === false) {
-				this.rejectUnadoptableRunning(entry, match, call, ctx);
-				return false;
-			}
-			if (
-				!entry.wholeUsable ||
-				entry.unadoptable ||
-				unadoptableAbort?.signal.aborted ||
-				(effect !== "workspace_mutation" && match.kind !== "exact")
-			) {
-				ctx.skippedRunning.add(entry);
-				if (entry.unadoptable) {
-					this.hooks.rejection?.(call, {
-						candidateID: entry.id,
-						match,
-						cause: cause("freshness", "process_provenance_indeterminate", entry.unadoptable),
-					});
-				}
-				return false;
-			}
-		} else if (!entry.wholeUsable) {
-			ctx.skippedRunning.add(entry);
-			return false;
-		}
-		return true;
-	}
-	/** Wait for one eligible in-flight entry without holding an exclusive lease, adopting it while pinned if it succeeds. */
-	private async waitForRunningCandidate(
-		candidates: readonly CandidateHit<Output>[],
-		call: ExecutionCall,
-		key: ActionKey,
-		signal: AbortSignal,
-		ctx: QueryContext<Output>,
-	): Promise<
-		| { readonly status: "hit"; readonly result: ExecuteResult<Output> }
-		| { readonly status: "waited" }
-		| { readonly status: "miss"; readonly busyExclusive?: Entry<Output> }
-	> {
-		if (!this.limits().maxEntries) return { status: "miss" };
-		const effect = this.hooks.effect?.(key) ?? key.semantics?.effect;
-		let busyExclusive: Entry<Output> | undefined;
-		for (const { entry, match } of candidates) {
-			if (signal.aborted) return { status: "miss", busyExclusive };
-			if (ctx.skippedRunning.has(entry)) continue;
-			if (entry.work.execution.status !== "running" || entry.work.controller.signal.aborted) continue;
-			if (!this.checkRunningEligibility(entry, match, call, effect, ctx)) continue;
-			// Subscribe to live revocation before awaiting dynamic authorization so in-flight revocations are never missed.
-			const unadoptableAbort =
-				entry.route.reuse === "exclusive_branch" ? (entry.unadoptableAbort ??= new AbortController()) : undefined;
-			entry.pins++;
-			this.syncLiveWatch(entry);
-			try {
-				const authorization = await this.hooks.authorize(call, key, entry.route, signal, true);
-				if (signal.aborted || !authorization.ok || !this.limits().maxEntries || entry.phase === "removed") {
-					if (!authorization.ok) {
-						ctx.skippedRunning.add(entry);
-						this.hooks.rejection?.(call, {
-							candidateID: entry.id,
-							match,
-							cause: cause("authorization", authorization.reason),
-						});
-					}
-					continue;
-				}
-				if (entry.phase === "adopted" && entry.route.reuse === "exclusive_branch") {
-					ctx.skippedRunning.add(entry);
-					continue;
-				}
-				const deliverSettled = async (): Promise<
-					| { readonly status: "hit"; readonly result: ExecuteResult<Output> }
-					| { readonly status: "busy" }
-					| { readonly status: "waited" }
-				> => {
-					if (!entry.wholeUsable || (entry.phase === "adopted" && entry.route.reuse === "exclusive_branch"))
-						return { status: "waited" };
-					if (this.isExclusiveBusy(entry)) return { status: "busy" };
-					const adopted = await this.adoptReadyEntry(entry, match, call, key, signal, true, undefined, ctx, true);
-					if (adopted.status === "hit" || adopted.status === "busy") return adopted;
-					return { status: "waited" };
 				};
-				// Re-check execution state and usability after awaiting authorization.
-				const statusAfterAuth = this.executionStatus(entry);
-				if (statusAfterAuth === "succeeded") {
-					ctx.skippedRunning.add(entry);
-					const delivered = await deliverSettled();
-					if (delivered.status === "hit") return delivered;
-					if (delivered.status === "busy") {
-						busyExclusive ??= entry;
-						continue;
-					}
-					return { status: "waited" };
-				}
-				if (statusAfterAuth !== "running" || entry.work.controller.signal.aborted) {
-					ctx.skippedRunning.add(entry);
-					continue;
-				}
-				if (!this.checkRunningEligibility(entry, match, call, effect, ctx, unadoptableAbort)) continue;
-				const actorTimeoutMs =
-					call.tool === "bash" && typeof call.input.timeout === "number" && Number.isFinite(call.input.timeout) && call.input.timeout > 0
-						? call.input.timeout * 1000
-						: undefined;
-				let deadlineAbort: AbortController | undefined;
-				let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
-				if (actorTimeoutMs !== undefined && entry.startedAt !== undefined) {
-					const remainingMs = actorTimeoutMs - (performance.now() - entry.startedAt);
-					if (remainingMs <= 0) {
-						ctx.skippedRunning.add(entry);
-						this.hooks.rejection?.(call, {
-							candidateID: entry.id,
-							match,
-							cause: cause("compatibility", "timeout_budget_exceeded"),
-						});
-						continue;
-					}
-					deadlineAbort = new AbortController();
-					deadlineTimer = setTimeout(() => deadlineAbort?.abort(), remainingMs);
-					deadlineTimer.unref?.();
-				}
-				const waitSignals = [
-					signal,
-					...(unadoptableAbort ? [unadoptableAbort.signal] : []),
-					...(deadlineAbort ? [deadlineAbort.signal] : []),
-				];
-				const waitSignal = waitSignals.length > 1 ? AbortSignal.any(waitSignals) : signal;
-				const waitCandidate = () =>
-					waitForCompletion(
-						entry.join ? entry.join(entry.work.completion, waitSignal, true) : entry.work.completion,
-						waitSignal,
-					);
-				ctx.skippedRunning.add(entry);
-				let waiting: Awaited<ReturnType<typeof waitCandidate>>;
-				try {
-					waiting = !entry.join ? await withForegroundPriority(waitCandidate) : await waitCandidate();
-				} finally {
-					if (deadlineTimer !== undefined) clearTimeout(deadlineTimer);
-				}
-				if (!signal.aborted && deadlineAbort?.signal.aborted) {
-					this.hooks.rejection?.(call, {
-						candidateID: entry.id,
-						match,
-						cause: cause("compatibility", "timeout_budget_exceeded"),
-					});
-					return { status: "waited" };
-				}
-				if (!signal.aborted && unadoptableAbort?.signal.aborted) {
-					if (entry.unadoptable) {
-						this.hooks.rejection?.(call, {
-							candidateID: entry.id,
-							match,
-							cause: cause("freshness", "process_provenance_indeterminate", entry.unadoptable),
-						});
-					}
-					return { status: "waited" };
-				}
-				if (waiting.status !== "completed" || waiting.value.status !== "succeeded") {
-					return { status: "waited" };
-				}
-				// Adopt via the same delivery path while still holding entry.pins so valid oversize entries are delivered.
-				const delivered = await deliverSettled();
-				if (delivered.status === "hit") return delivered;
-				if (delivered.status === "busy") {
-					busyExclusive ??= entry;
-					continue;
-				}
-				return { status: "waited" };
 			} finally {
+				this.releaseView(resultView?.resource);
+				lease?.release();
 				entry.pins--;
-				this.reconcile(entry);
+				if (entry.phase === "adopted" && !this.pool.has(entry) && !entry.pins)
+					void this.disposeBranch(entry);
+				else {
+					this.syncLiveWatch(entry);
+					this.releaseUnreferenced(entry);
+				}
 				this.trim();
 			}
 		}
-		return { status: "miss", busyExclusive };
 	}
 
 	speculate(
@@ -1674,7 +1190,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		let admissionRecord:
 			| {
 					readonly promise: Promise<void>;
-					readonly abortOnActor: () => void;
+					readonly abortUnadoptable?: () => void;
 			  }
 			| undefined;
 		let pinned: Entry<Output> | undefined;
@@ -1714,62 +1230,49 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 							this.pool.recordHit(base);
 						}
 					}
-					// Wait for any concurrent admission/capture and check completed cache hits using one query context.
+					if (!base) {
+						const opening = this.capturing.get(key.key);
+						if (opening) await waitForCompletion(opening, signal);
+						const inAdmission = this.admitting.get(key.key);
+						if (inAdmission?.size) {
+							const admitWait = options.admitSignal ? AbortSignal.any([signal, options.admitSignal]) : signal;
+							await waitForCompletion(Promise.all([...inAdmission].map((item) => item.promise)), admitWait);
+							if (options.admitSignal?.aborted) return { status: "cancelled", reason: "released" };
+						}
+					}
+					// Join any already-pooled candidate (including settled observation inputs) BEFORE registering
+					// in `admitting`, so previews/predictions reuse cached snapshots without redundant forks or
+					// stealing adoption credit from the original producer.
 					const specEffect = this.hooks.effect?.(key) ?? key.semantics?.effect;
 					const includeInputs = !base && specEffect === "observation";
-					const ctx = this.createQueryContext();
-					while (true) {
-						if (!base) {
-							const opening = this.capturing.get(key.key);
-							if (opening) {
-								await waitForCompletion(opening, signal);
-								signal.throwIfAborted();
-								continue;
-							}
-							const inAdmission = this.admitting.get(key.key);
-							if (inAdmission?.size) {
-								const admitWait = options.admitSignal ? AbortSignal.any([signal, options.admitSignal]) : signal;
-								await waitForCompletion(Promise.all([...inAdmission].map((item) => item.promise)), admitWait);
-								signal.throwIfAborted();
-								if (options.admitSignal?.aborted) return { status: "cancelled", reason: "released" };
-								continue;
-							}
-						}
-						const direct = this.scanCandidates(call, key, "direct", base, ctx, false);
-						if (direct.ready.length) {
-							const readyBefore = await this.consumeReady(direct.ready, call, key, signal, false, handle, ctx);
-							if (readyBefore.status === "hit") return { status: "completed", ...readyBefore.result };
-							signal.throwIfAborted();
-							if (options.admitSignal?.aborted) return { status: "cancelled", reason: "released" };
-							if (
-								this.poolVersion !== direct.poolVersion ||
-								(!base && (this.capturing.has(key.key) || this.admitting.get(key.key)?.size))
-							)
-								continue;
-						}
-						if (includeInputs) {
-							const inputs = this.scanCandidates(call, key, "inputs", base, ctx, false);
-							if (inputs.ready.length) {
-								const inputBefore = await this.consumeReady(inputs.ready, call, key, signal, false, handle, ctx);
-								if (inputBefore.status === "hit") return { status: "completed", ...inputBefore.result };
-								signal.throwIfAborted();
-								if (options.admitSignal?.aborted) return { status: "cancelled", reason: "released" };
-								if (
-									this.poolVersion !== inputs.poolVersion ||
-									(!base && (this.capturing.has(key.key) || this.admitting.get(key.key)?.size))
-								)
-									continue;
-							}
-						}
-						break;
+					const seen = new Set(this.pool.lookup(key, includeInputs).map(({ entry }) => entry));
+					if (seen.size) {
+						const joined = await this.select(
+							call, key, signal, false, base, handle, new Set(), undefined, includeInputs,
+						);
+						if (joined) return { status: "completed", ...joined };
+						signal.throwIfAborted();
+						const failedExact = [...seen].find(
+							(entry) =>
+								entry.parent === base &&
+								entry.key?.key === key.key &&
+								entry.work.execution.status === "failed",
+						);
+						if (failedExact && failedExact.work.execution.status === "failed")
+							return { status: "rejected", reason: failedExact.work.execution.cause.code };
 					}
+					if (options.admitSignal?.aborted) return { status: "cancelled", reason: "released" };
 					if (!base) {
 						waitingKey = key.key;
 						admissionRecord = {
 							promise: admission.promise,
-							abortOnActor: () => {
-								if (!handle.parentUsers) controller.abort();
-							},
+							...(specEffect === "unbounded" || this.hooks.adoptable?.(call, key) === false
+								? {
+										abortOnActor: () => {
+											if (!handle.parentUsers) controller.abort();
+										},
+									}
+								: {}),
 						};
 						const waiting = this.admitting.get(key.key) ?? new Set();
 						waiting.add(admissionRecord);
@@ -1788,78 +1291,52 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					signal.throwIfAborted();
 					if (!permission.ok) return { status: "rejected", reason: permission.reason };
 					signal.throwIfAborted();
-					// Single producer lookup/attach path with zero awaits between the final attach check and pool insert.
-					let entry: Entry<Output> | undefined;
-					let coalesced = false;
+					// An authorized duplicate may have finished during route preparation. Validate its sealed result.
 					while (true) {
-						const direct = this.scanCandidates(call, key, "direct", base, ctx, false);
-						if (direct.ready.length) {
-							const readyHit = await this.consumeReady(direct.ready, call, key, signal, false, handle, ctx);
-							if (readyHit.status === "hit") return { status: "completed", ...readyHit.result };
-							signal.throwIfAborted();
-							if (options.admitSignal?.aborted) return { status: "cancelled", reason: "released" };
-							if (this.poolVersion !== direct.poolVersion) continue;
-						}
-						if (includeInputs) {
-							const inputs = this.scanCandidates(call, key, "inputs", base, ctx, false);
-							if (inputs.ready.length) {
-								const inputHit = await this.consumeReady(inputs.ready, call, key, signal, false, handle, ctx);
-								if (inputHit.status === "hit") return { status: "completed", ...inputHit.result };
-								signal.throwIfAborted();
-								if (options.admitSignal?.aborted) return { status: "cancelled", reason: "released" };
-								if (this.poolVersion !== inputs.poolVersion) continue;
-							}
-						}
-						entry = direct.running.find(({ entry: candidate }) => candidate.route.fingerprint === route.fingerprint)?.entry;
-						if (entry) {
-							coalesced = true;
-							break;
-						}
-						if (options.admitSignal?.aborted) return { status: "cancelled", reason: "released" };
-						if (!this.atCapacity()) break;
-						// Under physical concurrency pressure, wait for an already-aborting slot first; else evict one unreferenced detached fill.
-						let victim: Entry<Output> | undefined;
-						let abortingVictim: Entry<Output> | undefined;
-						for (const other of this.running) {
-							if (other.work.controller.signal.aborted) {
-								abortingVictim ??= other;
-								continue;
-							}
-							if (this.hasLiveConsumer(other)) continue;
-							if (!other.wholeUsable || other.unadoptable) {
-								victim = other;
-								break;
-							}
-							victim ??= other;
-						}
-						const waitTarget = abortingVictim ?? victim;
-						if (!waitTarget) return { status: "rejected", reason: "concurrency_limit" };
-						if (!abortingVictim && victim) {
-							victim.wholeUsable = false;
-							victim.terminateReason ??= "concurrency_evicted";
-							this.reconcile(victim);
-						}
-						let wakeSlot!: () => void;
-						const slotOpened = new Promise<void>((resolve) => {
-							wakeSlot = resolve;
-						});
-						this.slotWaiters.add(wakeSlot);
-						try {
-							if (this.atCapacity())
-								await waitForCompletion(Promise.race([waitTarget.work.completion, slotOpened]), signal);
-						} finally {
-							this.slotWaiters.delete(wakeSlot);
-						}
+						const fresh = this.pool
+							.lookup(key, false)
+							.filter(
+								({ entry }) =>
+									entry.parent === base && !seen.has(entry) && entry.work.execution.status === "succeeded",
+							);
+						if (!fresh.length) break;
+						for (const { entry } of fresh) seen.add(entry);
+						const hit = await this.select(call, key, signal, false, base, handle);
+						if (hit) return { status: "completed", ...hit };
 						signal.throwIfAborted();
-						if (options.admitSignal?.aborted) return { status: "cancelled", reason: "released" };
-						if (!base && route.reuse === "exclusive_branch" && (this.actorExecuting.get(key.key) ?? 0) > 0)
-							return { status: "rejected", reason: "actor_executing" };
 					}
+					const existing = this.pool
+						.lookup(key, false)
+						.find(
+							({ entry }) =>
+								entry.parent === base &&
+								entry.work.execution.status === "running" &&
+								!entry.work.controller.signal.aborted &&
+								!entry.partialOnly &&
+								entry.route.fingerprint === route.fingerprint,
+						)?.entry;
+					let entry = existing;
 					if (!entry) {
+						if (options.admitSignal?.aborted) return { status: "cancelled", reason: "released" };
+						if (this.atCapacity()) {
+							// Under capacity pressure, begin draining one unreferenced stale/unadoptable fill (slot frees on exit).
+							for (const other of this.running) {
+								if (
+									!other.pins &&
+									!other.handles.size &&
+									!this.hasParentUsers(other) &&
+									(other.partialOnly || other.unadoptable) &&
+									!other.work.controller.signal.aborted
+								) {
+									other.work.controller.abort();
+									break;
+								}
+							}
+							return { status: "rejected", reason: "concurrency_limit" };
+						}
 						entry = this.makeEntry(call, key, route, id);
 						entry.parent = base;
 						this.pool.insert(entry, this.effectiveParent(entry)?.id);
-						this.poolVersion++;
 						this.running.add(entry);
 						this.attach(handle, entry);
 						admitted();
@@ -1878,8 +1355,8 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 						status: "completed",
 						output: done.output.output,
 						toolExecution: done.toolExecution,
-						served: coalesced,
-						reuseKind: coalesced ? "exact" : undefined,
+						served: !!existing,
+						reuseKind: existing && "exact",
 						producerRunID: entry.id,
 						effectFree: entry.route.reuse === "shared_result" || done.output.effectFree === true,
 					};
@@ -1892,8 +1369,9 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					admitted();
 					if (pinned) {
 						pinned.childPins--;
-						pinned.pins--;
-						this.reconcile(pinned);
+						if (--pinned.pins === 0 && pinned.phase === "adopted" && !this.pool.has(pinned))
+							await this.disposeBranch(pinned);
+						else this.releaseUnreferenced(pinned);
 					}
 					handle.settled = true;
 					if (!handle.entry || handle.released) this.release(id);
@@ -1905,7 +1383,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 	}
 	execute(
 		call: ExecutionCall,
-		options: { signal?: AbortSignal; writtenPaths?: () => readonly string[] | undefined; mutated?: () => boolean } = {},
+		options: { signal?: AbortSignal; writtenPaths?: () => readonly string[] | undefined } = {},
 	): Promise<ExecuteResult<Output>> {
 		return this.lifetime.admit(() =>
 			withPriorityIO(async () => {
@@ -1914,45 +1392,27 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					: this.controller.signal;
 			signal.throwIfAborted();
 			const key = await this.hooks.key(call, true);
-			const ctx = this.createQueryContext();
+			const exhausted = new Set<Entry<Output> | string>();
+			const skipped = new Set<Entry<Output>>();
 			while (key && this.limits().maxEntries) {
 				signal.throwIfAborted();
-				const direct = this.scanCandidates(call, key, "direct", undefined, ctx, true);
-				let busyExclusive: Entry<Output> | undefined;
-				if (direct.ready.length) {
-					const readyOutcome = await this.consumeReady(direct.ready, call, key, signal, true, undefined, ctx);
-					if (readyOutcome.status === "hit") return readyOutcome.result;
-					busyExclusive = readyOutcome.busyExclusive;
-					if (this.poolVersion !== direct.poolVersion) continue;
-				}
-				const inputs = this.scanCandidates(call, key, "inputs", undefined, ctx, true);
-				if (inputs.ready.length) {
-					const inputOutcome = await this.consumeReady(inputs.ready, call, key, signal, true, undefined, ctx);
-					if (inputOutcome.status === "hit") return inputOutcome.result;
-					busyExclusive ??= inputOutcome.busyExclusive;
-					if (this.poolVersion !== inputs.poolVersion) continue;
-				}
-				if (direct.running.length) {
-					const runOutcome = await this.waitForRunningCandidate(direct.running, call, key, signal, ctx);
-					if (runOutcome.status === "hit") return runOutcome.result;
-					if (runOutcome.status === "waited") continue;
-					busyExclusive ??= runOutcome.busyExclusive;
-				}
-				if (busyExclusive && this.isExclusiveBusy(busyExclusive)) {
-					await this.waitForExclusiveRelease(busyExclusive, signal);
-					continue;
-				}
-				for (const item of [...(this.admitting.get(key.key) ?? [])]) item.abortOnActor();
+				const seen = new Set(this.pool.lookup(key, false).map(({ entry }) => entry));
+				const selected = await this.select(call, key, signal, true, undefined, undefined, exhausted, skipped);
+				if (selected) return selected;
 				const opening = this.capturing.get(key.key);
-				if (opening) {
-					await waitForCompletion(opening, signal);
+				const admissions: Promise<void>[] = [];
+				for (const item of [...(this.admitting.get(key.key) ?? [])]) {
+					if (item.abortOnActor) item.abortOnActor();
+					else admissions.push(item.promise);
+				}
+				if (opening) admissions.push(opening);
+				if (admissions.length) {
+					await waitForCompletion(Promise.all(admissions), signal);
 					continue;
 				}
-				if (this.poolVersion !== direct.poolVersion) continue;
-				break;
+				if (!this.pool.lookup(key, false).some(({ entry }) => !seen.has(entry) && !skipped.has(entry))) break;
 			}
-			const knownUnadoptable =
-				key && !ctx.skippedReady.size && !ctx.skippedRunning.size ? this.unadoptableKeys.get(key.key) : undefined;
+			const knownUnadoptable = key && !skipped.size ? this.unadoptableKeys.get(key.key) : undefined;
 			if (knownUnadoptable) {
 				this.hooks.rejection?.(call, {
 					candidateID: knownUnadoptable.id,
@@ -1975,7 +1435,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 				try {
 					if (this.limits().maxEntries) {
 						const candidate = await this.hooks.capture(call, key, signal).catch(() => undefined);
-						if (candidate && ctx.exhausted.has(candidate.route.fingerprint)) {
+						if (candidate && exhausted.has(candidate.route.fingerprint)) {
 							await Promise.resolve(candidate.dispose()).catch(() => {});
 						} else {
 							capture = candidate;
@@ -1985,7 +1445,6 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 						pending = this.makeEntry(call, key, capture.route, id);
 						pending.work.start(started);
 						this.pool.insert(pending);
-						this.poolVersion++;
 					}
 				} finally {
 					ready.resolve();
@@ -1997,9 +1456,9 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 				try {
 					const { output, computation } = await TimelineInterval.measure(
 						() =>
-							withForegroundPriority(() =>
-								this.hooks.native(call, key, signal, { inputs: inputs.lookup }, dependencies),
-							),
+							nativeEffect !== "unbounded"
+								? withForegroundPriority(() => this.hooks.native(call, key, signal, { inputs: inputs.lookup }, dependencies))
+								: this.hooks.native(call, key, signal, { inputs: inputs.lookup }, dependencies),
 						() => [...dependencies, ...(capture?.computationDependencies ?? [])],
 						{ id, source: "actor_result" },
 					);
@@ -2007,7 +1466,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 						this.invalidateWorkspace({
 							key,
 							writtenPaths: options.writtenPaths?.(),
-							abortExclusive: nativeEffect === "workspace_mutation" || options.mutated?.() === true,
+							abortExclusive: nativeEffect === "workspace_mutation",
 						});
 					}
 					if (
@@ -2067,7 +1526,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		handle.controller.abort();
 		if (!entry) return;
 		entry.handles.delete(id);
-		this.reconcile(entry);
+		this.releaseUnreferenced(entry);
 	}
 	hasRunningExclusive(): boolean {
 		for (const entry of this.running)
@@ -2089,7 +1548,6 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 				.reduce((sum, entry) => sum + entry.estimatedBytes, 0),
 			branchEntries: exclusive.length,
 			branchBytes: exclusive.reduce((sum, entry) => sum + entry.estimatedBytes, 0),
-			borrowedBytes: this.borrowedBytes,
 			exclusiveCandidates: exclusive.length,
 			sharedCandidates: entries.length - exclusive.length,
 		};
@@ -2099,8 +1557,6 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 	}
 	close() {
 		this.controller.abort();
-		for (const wake of [...this.slotWaiters]) wake();
-		this.slotWaiters.clear();
 		this.unadoptableKeys.clear();
 		for (const handle of [...this.handles.values()]) this.release(handle.id);
 		for (const entry of this.running) entry.work.controller.abort();

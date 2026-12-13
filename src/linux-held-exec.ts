@@ -117,11 +117,9 @@ export async function executionDomainCollector(binary: string) {
 			}
 		}
 	};
-	const admitted = new Map<string, bigint>();
 	const collector = {
 		fingerprint,
 		check,
-		admitted,
 		open: () => {
 			const id = request(1).readBigUInt64LE(8);
 			let phase: "open" | "watching" | "closed" = "open";
@@ -221,68 +219,30 @@ export async function executionDomainCollector(binary: string) {
 						readonly dev: bigint;
 						readonly ino: bigint;
 						readonly contents?: boolean;
-						readonly atime?: boolean;
 					}[],
 				) => {
 					if (phase !== "watching") return;
-					const DOMAIN_CHANGE_MODIFIED = 1n;
-					const DOMAIN_CHANGE_UNSTABLE = 2n;
-					const DOMAIN_CHANGE_OPENED_WRITE = 4n;
-					const DOMAIN_QUERY_VERSION = 1;
-					const DOMAIN_QUERY_BINDING = 2;
-					const DOMAIN_QUERY_NON_ATIME = 4;
 					const objects = new Set<string>();
 					const unstable = new Set<string>();
-					const openedWrite = new Set<string>();
 					let version: bigint | undefined;
 					try {
 						for (let start = 0; start < Math.max(1, inputs.length); start += changeBatch) {
 							const batch = inputs.slice(start, start + changeBatch);
 							const values: (number | bigint)[] = [since];
-							for (const input of batch) {
-								const queryFlags =
-									input.contents === false
-										? DOMAIN_QUERY_BINDING
-										: (input.atime === false ? DOMAIN_QUERY_NON_ATIME : DOMAIN_QUERY_VERSION) |
-											DOMAIN_QUERY_BINDING;
-								values.push(input.dev, input.ino, queryFlags);
-							}
+							for (const input of batch) values.push(input.dev, input.ino, input.contents === false ? 2 : 3);
 							const answer = request(7, id, values);
 							if (answer.readUInt32LE(4) !== values.length) return;
 							version ??= answer.readBigUInt64LE(16);
 							for (const [index, input] of batch.entries()) {
 								const flags = answer.readBigUInt64LE(40 + index * 24);
 								const key = `${input.dev}:${input.ino}`;
-								if (flags & DOMAIN_CHANGE_MODIFIED) objects.add(key);
-								if (flags & DOMAIN_CHANGE_UNSTABLE) unstable.add(key);
-								if (flags & DOMAIN_CHANGE_OPENED_WRITE) openedWrite.add(key);
+								if (flags & 1n) objects.add(key);
+								if (flags & 2n) unstable.add(key);
 							}
 						}
-						return { version: version!, objects, unstable, openedWrite };
+						return { version: version!, objects, unstable };
 					} catch {
 						return;
-					}
-				},
-				freeze: (lowPriority: boolean) => {
-					if (phase === "closed") return false;
-					try {
-						request(14, id, [lowPriority ? 1 : 0]);
-						return true;
-					} catch {
-						return false;
-					}
-				},
-				activity: (): { readonly cpuUsec: bigint; readonly processCount: number } | undefined => {
-					if (phase === "closed") return undefined;
-					try {
-						const answer = request(15, id);
-						if (answer.readUInt32LE(4) < 2) return undefined;
-						return {
-							cpuUsec: answer.readBigUInt64LE(16),
-							processCount: Number(answer.readBigUInt64LE(24)),
-						};
-					} catch {
-						return undefined;
 					}
 				},
 				close: () => {
@@ -309,11 +269,6 @@ export function executionDomainProof(
 	const namespace = statSync("/proc/self/ns/mnt", { bigint: true });
 	const domain = collector.open();
 	const initReason = domain.watch([root]) ?? "";
-	const admitted = collector.admitted;
-	const pathCache = new Map<
-		string,
-		{ dev: bigint; ino: bigint; isSymlink: boolean; hasSymlink: boolean; at: bigint }
-	>();
 	const bind = (since: bigint | undefined, initialReason: string, owned: boolean) => {
 		let reason = initialReason;
 		if (since === undefined) reason ||= domain.failure || "observer_unavailable";
@@ -322,269 +277,153 @@ export function executionDomainProof(
 			get reason() {
 				return reason;
 			},
-			version() {
-				return domain.closed ? undefined : domain.version();
-			},
 			snapshot() {
 				if (domain.closed) return bind(undefined, "execution record owner is closed", false);
 				return bind(domain.version(), initReason, false);
-			},
-			verifySince(
-				sinceVersion: bigint | undefined,
-				dependencies: readonly DynamicDependency[],
-				resolve: (target: string) => string | undefined,
-			): { readonly valid: boolean; readonly reason?: string } {
-				if (domain.closed) return { valid: false, reason: "execution record owner is closed" };
-				const view = bind(sinceVersion, initReason, false);
-				const valid = view.seal(dependencies, resolve)();
-				return { valid, reason: valid ? undefined : view.reason };
 			},
 			seal(
 				dependencies: readonly DynamicDependency[],
 				resolve: (target: string) => string | undefined,
 				ephemeralAbsences?: ReadonlySet<string>,
 			): () => boolean {
-				type ObservedObject = { dev: bigint; ino: bigint; path: string };
-				type ObservedBinding = { dev: bigint; ino: bigint; contents: boolean; atime: boolean };
-				type ObservedPath = { path: string; dev: bigint; ino: bigint; isSymlink: boolean; hasSymlink: boolean };
-				let objects = new Map<string, ObservedObject>();
-				let bindings = new Map<string, ObservedBinding>();
-				let locks: Array<{ readonly path: string; readonly exclusive: boolean }> = [];
-				let inputs: ObservedBinding[] = [];
-				let observedPaths: ObservedPath[] = [];
-				let usedCachedPaths = false;
-				let minPathAt: bigint | undefined;
+				const objects = new Map<
+					string,
+					{
+						dev: bigint;
+						ino: bigint;
+						path: string;
+					}
+				>();
+				const bindings = new Map<
+					string,
+					{
+						dev: bigint;
+						ino: bigint;
+						contents: boolean;
+					}
+				>();
+				const lookedUp = new Map<
+					string,
+					{
+						dev: bigint;
+						ino: bigint;
+						hasSymlink: boolean;
+					}
+				>();
 				let supported = since !== undefined;
-				const collect = (useCache: boolean) => {
-					objects = new Map();
-					bindings = new Map();
-					locks = [];
-					observedPaths = [];
-					usedCachedPaths = false;
-					minPathAt = undefined;
-					supported = since !== undefined;
-					const lookedUp = new Map<string, { dev: bigint; ino: bigint; hasSymlink: boolean }>();
-					const observe = (target: string, contents: boolean, atime = false): boolean => {
-						let first = true;
-						const visited: Array<{ path: string; dev: bigint; ino: bigint; isSymlink: boolean }> = [];
-						let ancestorHasSymlink = false;
-						const recordTarget = (dev: bigint, ino: bigint) => {
-							const key = `${dev}:${ino}`;
-							const prev = bindings.get(key);
-							const leafContents = first && contents;
+				const observe = (target: string, contents: boolean): boolean => {
+					let first = true;
+					const visited: Array<{ path: string; dev: bigint; ino: bigint; isSymlink: boolean }> = [];
+					let ancestorHasSymlink = false;
+					for (;;) {
+						const previous = lookedUp.get(target);
+						if (previous) {
+							const key = `${previous.dev}:${previous.ino}`;
 							bindings.set(key, {
-								dev,
-								ino,
-								contents: prev?.contents || leafContents,
-								atime: prev?.atime || (leafContents && atime),
+								dev: previous.dev,
+								ino: previous.ino,
+								contents: bindings.get(key)?.contents || (first && contents),
 							});
-							if (leafContents) objects.set(key, { dev, ino, path: target });
-						};
-						for (;;) {
-							const previous = lookedUp.get(target);
-							if (previous) {
-								recordTarget(previous.dev, previous.ino);
-								ancestorHasSymlink = previous.hasSymlink;
-								break;
-							}
-							const cached = useCache ? pathCache.get(target) : undefined;
-							if (cached) {
-								usedCachedPaths = true;
-								if (minPathAt === undefined || cached.at < minPathAt) minPathAt = cached.at;
-								recordTarget(cached.dev, cached.ino);
-								visited.push({ path: target, dev: cached.dev, ino: cached.ino, isSymlink: cached.isSymlink });
-							} else {
-								try {
-									const info = lstatSync(target, { bigint: true });
-									recordTarget(info.dev, info.ino);
-									visited.push({ path: target, dev: info.dev, ino: info.ino, isSymlink: info.isSymbolicLink() });
-								} catch (error) {
-									if (!["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
-									ancestorHasSymlink = true;
-								}
-							}
-							const parent = path.dirname(target);
-							if (target === parent) break;
-							target = parent;
-							first = false;
+							if (first && contents) objects.set(key, { dev: previous.dev, ino: previous.ino, path: target });
+							ancestorHasSymlink = previous.hasSymlink;
+							break;
 						}
-						let hasSymlink = ancestorHasSymlink;
-						for (let index = visited.length - 1; index >= 0; index--) {
-							const item = visited[index]!;
-							hasSymlink = hasSymlink || item.isSymlink;
-							lookedUp.set(item.path, { dev: item.dev, ino: item.ino, hasSymlink });
-							observedPaths.push({ ...item, hasSymlink });
+						try {
+							const info = lstatSync(target, { bigint: true });
+							const key = `${info.dev}:${info.ino}`;
+							bindings.set(key, {
+								dev: info.dev,
+								ino: info.ino,
+								contents: bindings.get(key)?.contents || (first && contents),
+							});
+							if (first && contents) objects.set(key, { dev: info.dev, ino: info.ino, path: target });
+							visited.push({ path: target, dev: info.dev, ino: info.ino, isSymlink: info.isSymbolicLink() });
+						} catch (error) {
+							if (!["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
+							ancestorHasSymlink = true;
 						}
-						return hasSymlink;
-					};
-					try {
-						for (const input of dependencies) {
-							if (input.kind === "lock") {
-								const target = resolve(input.path);
-								if (!target) {
-									reason = "unmapped_path";
-									supported = false;
-									continue;
-								}
-								observe(target, true);
-								locks.push({ path: target, exclusive: input.exclusive });
+						const parent = path.dirname(target);
+						if (target === parent) break;
+						target = parent;
+						first = false;
+					}
+					let hasSymlink = ancestorHasSymlink;
+					for (let index = visited.length - 1; index >= 0; index--) {
+						const item = visited[index]!;
+						hasSymlink = hasSymlink || item.isSymlink;
+						lookedUp.set(item.path, { dev: item.dev, ino: item.ino, hasSymlink });
+					}
+					return hasSymlink;
+				};
+				const locks: Array<{ readonly path: string; readonly exclusive: boolean }> = [];
+				try {
+					for (const input of dependencies) {
+						if (input.kind === "lock") {
+							const target = resolve(input.path);
+							if (!target) {
+								reason = "unmapped_path";
+								supported = false;
 								continue;
 							}
-							for (const logical of [input.path, ...(input.kind === "file" ? (input.aliases ?? []) : [])]) {
-								let target = resolve(logical);
-								if (!target) {
-									reason = "unmapped_path";
-									supported = false;
-									continue;
-								}
-								const ephemeralAbsence = input.kind === "absence" && Boolean(ephemeralAbsences?.has(logical));
-								if (input.kind === "absence") {
-									target = path.dirname(target);
-									for (;;) {
-										if (useCache && pathCache.has(target)) break;
-										try {
-											lstatSync(target);
-											break;
-										} catch (error) {
-											if (
-												!["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "") ||
-												target === path.dirname(target)
-											)
-												throw error;
-											target = path.dirname(target);
-										}
-									}
-								}
-								const needsAtime = input.kind === "metadata" && (!input.fields || input.fields.includes("atimeNs"));
-								const mayHaveSymlink = observe(target, !ephemeralAbsence, needsAtime);
-								// Preserve symlink lookup ancestors as well as the resolved object's ancestors.
-								if (mayHaveSymlink || target.includes("/.") || target.includes("//")) {
+							observe(target, true);
+							locks.push({ path: target, exclusive: input.exclusive });
+							continue;
+						}
+						for (const logical of [input.path, ...(input.kind === "file" ? (input.aliases ?? []) : [])]) {
+							let target = resolve(logical);
+							if (!target) {
+								reason = "unmapped_path";
+								supported = false;
+								continue;
+							}
+							const ephemeralAbsence = input.kind === "absence" && Boolean(ephemeralAbsences?.has(logical));
+							if (input.kind === "absence") {
+								target = path.dirname(target);
+								for (;;) {
 									try {
-										const resolved = realpathSync.native(target);
-										if (resolved !== target) observe(resolved, !ephemeralAbsence, needsAtime);
+										lstatSync(target);
+										break;
 									} catch (error) {
-										if (input.kind !== "symlink" || (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+										if (
+											!["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "") ||
+											target === path.dirname(target)
+										)
+											throw error;
+										target = path.dirname(target);
 									}
 								}
 							}
+							const mayHaveSymlink = observe(target, !ephemeralAbsence);
+							// Preserve symlink lookup ancestors as well as the resolved object's ancestors.
+							if (mayHaveSymlink || target.includes("/.") || target.includes("//")) {
+								try {
+									const resolved = realpathSync.native(target);
+									if (resolved !== target) observe(resolved, !ephemeralAbsence);
+								} catch (error) {
+									if (input.kind !== "symlink" || (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+								}
+							}
 						}
-					} catch (error) {
-						reason = `input_lookup:${(error as Error).message}`;
-						supported = false;
 					}
-					inputs = [...bindings.values()];
-				};
-				collect(true);
-				const recordPaths = (at: bigint) => {
-					for (const item of observedPaths)
-						pathCache.set(item.path, {
-							dev: item.dev,
-							ino: item.ino,
-							isSymlink: item.isSymlink,
-							hasSymlink: item.hasSymlink,
-							at,
-						});
-					if (usedCachedPaths) minPathAt = at;
-				};
-				const describeDiscontinuity = (changed?: ReadonlySet<string>): string => {
-					if (!changed || changed.size === 0) return domain.failure || "observer_discontinuity";
-					const firstKey = changed.values().next().value!;
-					const targetPath =
-						objects.get(firstKey)?.path ??
-						observedPaths.find((item) => `${item.dev}:${item.ino}` === firstKey)?.path ??
-						firstKey;
-					return `input_changed:${targetPath}`;
+				} catch (error) {
+					reason = `input_lookup:${(error as Error).message}`;
+					supported = false;
+				}
+				const inputs = [...bindings.values()];
+				const unchanged = () => {
+					const changes = domain.changes(since!, inputs);
+					if (changes && !changes.objects.size) return true;
+					reason = "input_changed_or_observer_discontinuity";
+					return false;
 				};
 				return () => {
 					try {
-						if (!supported || domain.closed) return false;
-						let checkSince = since!;
-						if (usedCachedPaths && minPathAt !== undefined && minPathAt < checkSince) checkSince = minPathAt;
-						for (const key of objects.keys()) {
-							const at = admitted.get(key);
-							if (at !== undefined && at < checkSince) checkSince = at;
+						if (!supported || domain.closed || !unchanged()) return false;
+						if (!domain.admit([...objects.values()])) {
+							reason = "input_census_unstable_or_unsupported";
+							return false;
 						}
-						let initial = domain.changes(checkSince, inputs);
-						const verifiedAdmitted = new Set<string>();
-						let preVersion: bigint;
-						if (!initial) {
-							admitted.clear();
-							pathCache.clear();
-							if (checkSince < since!) {
-								if (usedCachedPaths) {
-									collect(false);
-									if (!supported) return false;
-								}
-								initial = domain.changes(since!, inputs);
-							}
-							if (!initial || initial.objects.size) {
-								reason = describeDiscontinuity(initial?.objects);
-								return false;
-							}
-							preVersion = initial.version;
-							recordPaths(preVersion);
-						} else {
-							for (const key of objects.keys()) {
-								if (!admitted.has(key)) continue;
-								if (initial.objects.has(key) || initial.openedWrite.has(key)) {
-									admitted.delete(key);
-								} else {
-									admitted.set(key, initial.version);
-									verifiedAdmitted.add(key);
-								}
-							}
-							if (initial.objects.size) {
-								if (usedCachedPaths) {
-									pathCache.clear();
-									collect(false);
-									if (!supported) return false;
-									const fresh = domain.changes(since!, inputs);
-									if (!fresh || fresh.objects.size) {
-										reason = describeDiscontinuity(fresh?.objects);
-										return false;
-									}
-									for (const key of fresh.openedWrite) {
-										verifiedAdmitted.delete(key);
-										admitted.delete(key);
-									}
-									preVersion = fresh.version;
-									recordPaths(preVersion);
-								} else if (checkSince === since!) {
-									reason = describeDiscontinuity(initial.objects);
-									return false;
-								} else {
-									const changedInputs = inputs.filter((input) => initial!.objects.has(`${input.dev}:${input.ino}`));
-									const recheck = domain.changes(since!, changedInputs);
-									if (!recheck || recheck.objects.size) {
-										reason = describeDiscontinuity(recheck?.objects);
-										return false;
-									}
-									for (const key of recheck.openedWrite) {
-										verifiedAdmitted.delete(key);
-										admitted.delete(key);
-									}
-									preVersion = recheck.version;
-									recordPaths(preVersion);
-								}
-							} else {
-								preVersion = initial.version;
-								recordPaths(preVersion);
-							}
-						}
-						const toAdmit: ObservedObject[] = [];
-						for (const [key, obj] of objects) if (!verifiedAdmitted.has(key)) toAdmit.push(obj);
-						if (toAdmit.length) {
-							if (!domain.admit(toAdmit)) {
-								reason = "input_census_unstable_or_unsupported";
-								return false;
-							}
-							const post = domain.changes(since!, inputs);
-							if (!post || post.objects.size) {
-								reason = describeDiscontinuity(post?.objects);
-								return false;
-							}
-							for (const obj of toAdmit) admitted.set(`${obj.dev}:${obj.ino}`, preVersion);
-						}
+						if (!unchanged()) return false;
 						if (locks.length) {
 							const lines = readFileSync("/proc/locks", "utf8").split("\n");
 							const hex = (value: bigint) => value.toString(16).padStart(2, "0");
@@ -709,7 +548,6 @@ export interface HeldObservation {
 	readonly descriptors?: boolean;
 	readonly skipRoot?: boolean;
 	readonly useFilter?: boolean;
-	readonly execRoutePrefix?: string;
 }
 export interface HeldExecAttachment {
 	readonly pid?: number;
@@ -997,7 +835,6 @@ export class LinuxHeldExecBoundary {
 					...(options.skipRoot ? { PI_SPEC_HELD_EXEC_ROOT: "skip" } : {}),
 					...(canonicalSourceRoot ? { PI_SPEC_HELD_EXEC_SOURCE_ROOT: canonicalSourceRoot } : {}),
 					...(options.useFilter && this.filterFd !== undefined ? { PI_SPEC_HELD_EXEC_FILTER: this.filterPath } : {}),
-					...(options.execRoutePrefix ? { PI_SPEC_HELD_EXEC_ROUTE_PREFIX: options.execRoutePrefix } : {}),
 				},
 			}),
 		);
@@ -1156,19 +993,17 @@ export class LinuxHeldExecBoundary {
 						flags.some((v) => !isSafeCount(v, 0, OUTPUT_STATUS_FLAG_MASK) || (v & ~OUTPUT_STATUS_FLAG_MASK) !== 0)))
 			)
 				return void socket.end("C\n");
-			const stageHeader = Buffer.from(
-				flags
-					? `P ${code} ${decision.output.length} ${total} ${flags[0]} ${flags[1]}\n`
-					: `P ${code} ${decision.output.length} ${total}\n`,
+			await writeProcessChannel(
+				socket,
+				Buffer.from(
+					flags
+						? `P ${code} ${decision.output.length} ${total} ${flags[0]} ${flags[1]}\n`
+						: `P ${code} ${decision.output.length} ${total}\n`,
+				),
 			);
-			if (!decision.output.length) {
-				await writeProcessChannel(socket, stageHeader);
-			} else {
-				const frames: Buffer[] = [stageHeader];
-				for (const event of decision.output) {
-					frames.push(Buffer.from(`O ${event.fd} ${event.data.length}\n`), event.data);
-				}
-				await writeProcessChannel(socket, Buffer.concat(frames));
+			for (const event of decision.output) {
+				await writeProcessChannel(socket, Buffer.from(`O ${event.fd} ${event.data.length}\n`));
+				await writeProcessChannel(socket, event.data);
 			}
 			const acknowledgement = await readLine(socket);
 			if (acknowledgement === "N") return void socket.end();
@@ -1211,7 +1046,7 @@ export class LinuxHeldExecBoundary {
 				} catch {
 					/* A failed durable settlement leaves the claim unavailable. */
 				}
-				completedAt ??= performance.now();
+				completedAt = performance.now();
 			}
 			if (active && decision?.observeTiming)
 				try {

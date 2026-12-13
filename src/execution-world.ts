@@ -273,7 +273,6 @@ function sealEffectTransaction<Output>(
 			...(branch.effectFree !== undefined ? { effectFree: branch.effectFree } : {}),
 			resources: branch.resources,
 			inputResources: shared ? branch.inputResources : undefined,
-			...(shared && branch.inputPayloads !== undefined ? { inputPayloads: branch.inputPayloads } : {}),
 			capturedBytes: branch.capturedBytes,
 			reconstructionScope:
 				shared && branch.reconstruct && !validateAndCommit ? branch.reconstructionScope : undefined,
@@ -291,7 +290,6 @@ function sealEffectTransaction<Output>(
 		computationDependencies:
 			branch.computationDependencies && Object.freeze([...branch.computationDependencies]),
 		validate: validateAndCommit ?? branch.validate?.bind(branch),
-		canReconstruct: shared ? branch.canReconstruct?.bind(branch) : undefined,
 		reconstruct: branch.reconstruct?.bind(branch),
 		commit: branch.commit.bind(branch),
 		dispose: branch.dispose.bind(branch),
@@ -350,8 +348,6 @@ function sealEffectTransaction<Output>(
 			if (validationPromise === pending) validationPromise = undefined;
 		}
 	};
-	const canQuery = () =>
-		!lifecycle.sealed && ["sealed", "validating", "validated", "committed"].includes(attempt.stateValue);
 	const transaction: EffectTransaction<Output> = {
 		...sealed,
 		transactionID: attempt.id,
@@ -378,15 +374,15 @@ function sealEffectTransaction<Output>(
 					));
 				}
 			: undefined,
-		canReconstruct:
-			shared && sealed.reconstruct && sealed.canReconstruct
-				? (request) => canQuery() && sealed.canReconstruct!(request)
-				: undefined,
 		reconstruct:
 			shared && sealed.reconstruct
 				? async (request) => {
 						// Borrowing sealed inputs grants no commit authority; freshness is checked after evaluation.
-						if (!canQuery()) return undefined;
+						if (
+							lifecycle.sealed ||
+							!["sealed", "validating", "validated", "committed"].includes(attempt.stateValue)
+						)
+							return undefined;
 						const task = Promise.resolve()
 							.then(() => sealed.reconstruct!(request))
 							.then(async (result) => {
@@ -716,6 +712,10 @@ export interface ExecutionOperationBinding {
 	readonly stale?: () => Promise<boolean>;
 	/** It reads what another process writes while it runs: alone, it runs only up to that input. */
 	readonly fed?: true;
+	/** Whole-action cache-refresh descriptor keyed by observed workspace input paths. */
+	readonly wholeAction?: true;
+	readonly readPaths?: ReadonlySet<string>;
+	readonly writtenPaths?: ReadonlySet<string>;
 }
 /** Delivered only after the authoritative OS boundary confirms the internal result was consumed. */
 export interface ExecutionOperationAdoption {
@@ -729,15 +729,14 @@ export interface ExecutionOperationAdoption {
 	/** The exact successful-consumption receipt also passed to authoritative computation accounting. */
 	readonly computation?: TimelineDependency;
 }
-export type UnadoptableScope = "whole_only" | "branch_family" | "terminate";
 /** Backend resources remain scoped and revocable; discovery alone grants no adoption authority. */
 export interface ExecutionResourceContext {
 	readonly inputs?: (path?: string) => Iterable<object>;
 	readonly onInputSource?: (source: object) => void;
 	readonly onOperationAdopted?: (adoption: ExecutionOperationAdoption) => void;
 	readonly acceptOperationScope?: (scope: ExecutionScope, salvage?: boolean) => boolean;
-	/** Optional lifecycle hook: backend proved an evidence failure with an explicit invalidation scope. */
-	readonly onUnadoptable?: (reason: string, scope?: UnadoptableScope) => void;
+	/** Optional lifecycle hook: backend already proved this exclusive branch cannot be adopted whole. */
+	readonly onUnadoptable?: (reason: string, options?: { readonly continuePartial?: boolean }) => void;
 	/** Optional lifecycle hook: register a watcher activated while an Actor is waiting to adopt this run. */
 	readonly onActorWait?: (watch: (signal: AbortSignal) => (() => void) | void) => void;
 }
@@ -767,8 +766,6 @@ export type WorldBranch<Output> = WorldOutput<Output> & {
 		readonly path: string;
 		readonly descendants?: boolean;
 	}[];
-	/** Whether retained inputs carry file contents, directory listings, or prepared computations (vs metadata-only). */
-	readonly inputPayloads?: boolean;
 	/** Opaque backend input owner; preserved through transactions, never result adoption authority. */
 	readonly inputSource?: object;
 	/** Revoke borrowable inputs, optionally returning removed indexed names; sealed output proofs remain. */
@@ -798,8 +795,6 @@ export type WorldBranch<Output> = WorldOutput<Output> & {
 	/** Shared observations only: prove freshness and complete the effect-free backend commit together.
 	 * Every call must validate afresh; the coordinator still owns Actor adoption and may call commit again. */
 	readonly validateAndCommit?: () => Promise<ResourceValidation>;
-	/** Synchronous coverage pre-check before authorizing/reconstructing an inputs-only match. */
-	readonly canReconstruct?: (request: { readonly action: ActionKey; readonly args: unknown }) => boolean;
 	/** Re-evaluate sealed inputs; an optional query proof excludes inputs that evaluation never used. */
 	readonly reconstruct?: (request: {
 		readonly action: ActionKey;
