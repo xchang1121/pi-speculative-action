@@ -2510,7 +2510,15 @@ export class ResourceVersionManager {
 				this.watcher = undefined;
 				return;
 			}
-			if (this.status === "open") this.status = "watching";
+			if (this.status === "open") {
+				this.status = "watching";
+				if (!this.snapshotExcludes.size) {
+					const key = path.resolve(this.root);
+					let active = watchingManagers.get(key);
+					if (!active) watchingManagers.set(key, (active = new Set()));
+					active.add(this);
+				}
+			}
 			await watcherTurn();
 		} catch {
 			if (this.open) this.status = "degraded";
@@ -3149,10 +3157,12 @@ export class ResourceVersionManager {
 	/** Detach from further reuse and close once all in-flight captures release. */
 	retire() {
 		this.retired = true;
+		unregisterWatchingManager(this);
 		if (this.references === 0 && !this.preciseWatches.size) this.close();
 	}
 	close() {
 		this.status = "closed";
+		unregisterWatchingManager(this);
 		this.changeListeners.clear();
 		this.watcher?.close();
 		this.watcher = undefined;
@@ -3164,6 +3174,7 @@ export class ResourceVersionManager {
 		if (!this.open) return;
 		if (type === "unknown") {
 			this.status = "degraded";
+			unregisterWatchingManager(this);
 			this.watcher?.close();
 			this.watcher = undefined;
 		}
@@ -3240,6 +3251,14 @@ export class ResourceVersionManager {
 }
 const managers = new Map<string, ResourceVersionManager>();
 const persistentManagers = new WeakMap<ResourceInputPersistence, Map<string, ResourceVersionManager>>();
+const watchingManagers = new Map<string, Set<ResourceVersionManager>>();
+function unregisterWatchingManager(manager: ResourceVersionManager): void {
+	const key = path.resolve(manager.root);
+	const active = watchingManagers.get(key);
+	if (!active) return;
+	active.delete(manager);
+	if (!active.size) watchingManagers.delete(key);
+}
 /** One call's finite input leases; records, proof checks and publication stay with the existing manager/store. */
 export class ResourceInputSession {
 	private readonly lifecycle = new RuntimeLifecycleLane();
@@ -3672,7 +3691,14 @@ export function observeResourceChanges(root: string): Promise<ResourceVersionTok
 	return resourceManager(root).observeChanges();
 }
 export function tryObserveResourceChanges(root: string): ResourceVersionToken | undefined {
-	return managers.get(path.resolve(root))?.tryObserveChanges();
+	const normalized = path.resolve(root);
+	const direct = managers.get(normalized)?.tryObserveChanges();
+	if (direct) return direct;
+	for (const manager of watchingManagers.get(normalized) ?? []) {
+		const token = manager.tryObserveChanges();
+		if (token) return token;
+	}
+	return undefined;
 }
 function resourceManager(root: string, persistence?: ResourceInputPersistence): ResourceVersionManager {
 	const normalized = path.resolve(root);
