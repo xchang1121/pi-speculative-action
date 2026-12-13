@@ -36,12 +36,13 @@ npm run setup:specd
 | `PI_SPEC_SPECD_CONFIG` | 指定已有的 TOML 文件，优先于包内配置和托管配置 |
 | `PI_SPEC_SPECD_MANAGED_CONFIG=0` | 关闭托管配置的生成和加载 |
 | `PI_SPEC_SPECD_PACKAGE` | 指定包含 `bin/specd` 的目录，适用于 `--dir` 安装 |
+| `PI_SPEC_SPECD_NETWORK=0` | 禁止命令访问网络与本地服务（默认允许网络；触碰网络的命令会自动跳过子计算复用） |
 
-PatternAware、Drafter 和 Self-Speculation 提前发出工具调用，Actor 和这些调用可以互相复用经过验证的计算成果。全局配置放在 `<agent-dir>/speculative-action.json`，项目配置放在 `.pi/speculative-action.json`。[配置定义](src/config-schema.ts)
+PatternAware、Drafter 和 Self-Speculation 提前发出工具调用，Actor 和这些调用可以互相复用经过验证的计算成果。全局配置放在 `<agent-dir>/speculative-action.json`，项目配置放在 `.pi/speculative-action.json`。[配置定义](src/config-schema.ts) · [specd 后端配置、复用边界与排障指南](docs/specd-backend.md)
 
 ## 扩展的执行后端 specd
 
-扩展通过 Unix socket 使用 `thinkspec.v2`。预测走 Speculate，Actor 的 Bash 和文件工具走 Execute，由 specd 验证并采纳命中结果。会话中的改动在任务结束时通过 Flush 发布，退出时再发布并脱离会话。命令默认禁用网络，只读挂载工具链。服务不可用时，Pi 直接在工作区执行工具，暂停投机，10 秒后下次调用重试。连接中断时不会自动重跑结果未知的命令。
+扩展通过 Unix socket 使用 `thinkspec.v2`。预测走 Speculate，Actor 的 Bash 和文件工具走 Execute，由 specd 验证并采纳命中结果。会话中的改动在任务结束时通过 Flush 发布，退出时再发布并脱离会话。命令默认允许网络（设置 `PI_SPEC_SPECD_NETWORK=0` 可禁用），只读挂载工具链。服务不可用时，Pi 直接在工作区执行工具，暂停投机，10 秒后下次调用重试。连接中断时不会自动重跑结果未知的命令。
 
 1. 优先连接 `PI_SPEC_SPECD` 指定的 socket，其次为 `$XDG_RUNTIME_DIR/specd.sock` 或 `/tmp/specd-<uid>/specd.sock`。
 2. 都未监听时，设置 `PI_SPEC_SPECD_AUTOSTART=0` 可禁止自动启动。否则依次查找 `PI_SPEC_SPECD_BINARY`、`$PI_SPEC_SPECD_PACKAGE/bin/specd`、包内的 `vendor/specd/<platform>-<arch>/bin/specd` 和 `specd-pkg/bin/specd`、托管目录的 `bin/specd`、`~/.local/bin/specd`。显式指定二进制或包路径时不会自动下载。

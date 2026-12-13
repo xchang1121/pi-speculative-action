@@ -36,6 +36,7 @@
 	"files": [
 		"dist",
 		"src",
+		"docs",
 		"vendor",
 		"specd-pkg",
 		"examples",
