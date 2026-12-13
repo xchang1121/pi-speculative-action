@@ -575,6 +575,10 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		this.dropFromPool(entry);
 		this.releaseUnreferenced(entry);
 	}
+	private isDescendant(entry: Entry<Output>, ancestor: Entry<Output>): boolean {
+		for (let cur = entry.parent; cur; cur = cur.parent) if (cur === ancestor) return true;
+		return false;
+	}
 	private hasParentUsers(entry: Entry<Output>) {
 		return (
 			entry.childPins > 0 || [...entry.handles].some((id) => (this.handles.get(id)?.parentUsers ?? 0) > 0)
@@ -840,18 +844,25 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			if (paths.length) {
 				this.hooks.writes?.(paths);
 				for (const entry of this.pool.cached()) {
+					if (entry === exclude || (exclude && this.isDescendant(entry, exclude))) continue;
 					const revoked = candidateBranch(entry)?.invalidateInputs?.(paths);
 					if (revoked?.length) this.pool.invalidateInputs(entry, revoked);
 				}
 			}
 		}
 		if (abortAll) {
-			this.abortRunning((entry) => entry !== exclude && (entry.startedAt ?? Infinity) < (beforeMs ?? Infinity));
+			this.abortRunning(
+				(entry) =>
+					entry !== exclude &&
+					!(exclude && this.isDescendant(entry, exclude)) &&
+					(entry.startedAt ?? Infinity) < (beforeMs ?? Infinity),
+			);
 		} else if (abortExclusive || beforeMs !== undefined) {
 			const cutoff = beforeMs ?? Infinity;
 			for (const entry of [...this.running]) {
 				if (
 					entry === exclude ||
+					(exclude && this.isDescendant(entry, exclude)) ||
 					entry.pins ||
 					this.effectiveParent(entry) ||
 					entry.route.reuse !== "exclusive_branch" ||
@@ -927,6 +938,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 				this.retain(entry, branch, evaluation.computation);
 				this.hooks.event?.(call, id, route, "succeeded", performance.now() - started, branch);
 			} catch (error) {
+				this.running.delete(entry);
 				const failure = entry.unadoptable
 					? cause("freshness", "process_provenance_indeterminate", entry.unadoptable)
 					: cause("execution", "candidate_failed", errorDetail(error));

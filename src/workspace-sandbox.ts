@@ -1726,6 +1726,7 @@ interface StagedLiveOverlay {
 	readonly atimeShield: LiveOverlayAtimeShield | undefined;
 	readonly pinObject: (target: string) => Promise<BigIntStats>;
 	readonly pinObjectSync: (target: string) => BigIntStats;
+	readonly primedDirs: Set<string>;
 	readonly finalized?: NonNullable<Awaited<ReturnType<WorkspaceSandboxService["finalizeLiveOverlay"]>>>;
 	readonly finalizedNative?: boolean;
 	readonly finalizedAtSec?: bigint;
@@ -2821,7 +2822,7 @@ export class WorkspaceSandboxService {
 		const overlayRootStat = await lstat(overlay.root, { bigint: true });
 		if (!(await canSynthesizeLiveOverlay(overlay.root, input.original, overlayRootStat, atimeShield?.paths)))
 			return undefined;
-		return { root, processRoot, overlay, overlayRootStat, atimeShield, pinObject, pinObjectSync };
+		return { root, processRoot, overlay, overlayRootStat, atimeShield, pinObject, pinObjectSync, primedDirs: new Set<string>() };
 	}
 	private async finalizeLiveOverlay(
 		sourceRoot: string,
@@ -2845,6 +2846,7 @@ export class WorkspaceSandboxService {
 			base.atimeShield,
 			(rel, liveStat) => refreshLiveOverlayAtime(input.original, input.liveOverlayCache, rel, liveStat),
 			cursorClean,
+			base.primedDirs,
 		);
 		if (signal?.aborted) return undefined;
 		const metadata = await preserveLiveOverlayMetadata(
@@ -5300,6 +5302,7 @@ async function collectPreseededOverlayStats(
 	shield?: LiveOverlayAtimeShield,
 	onLiveAtime?: (resource: string, stat: BigIntStats) => void,
 	cursorClean = false,
+	primedDirs?: Set<string>,
 ): Promise<
 	| {
 			readonly stats: ReadonlyMap<bigint, BigIntStats>;
@@ -5368,6 +5371,7 @@ async function collectPreseededOverlayStats(
 			const nowSec = BigInt(Math.floor(Date.now() / 1000));
 			const synthSlice = createEventLoopSlice(signal);
 			for (const rel of shield.dirPaths) {
+				if (primedDirs?.has(rel)) continue;
 				const src = original.get(rel);
 				if (!src || bySourceIno.has(src.ino)) continue;
 				if (cursorClean && isRelatimeDisarmed(src, srcDirPolicy, nowSec)) continue;
@@ -5380,7 +5384,10 @@ async function collectPreseededOverlayStats(
 			if (dirsToPrime.length) {
 				await mapFilesystem(
 					dirsToPrime,
-					(rel) => readdir(path.join(sandboxRoot, rel)).catch(() => undefined),
+					async (rel) => {
+						await readdir(path.join(sandboxRoot, rel)).catch(() => undefined);
+						primedDirs?.add(rel);
+					},
 					signal,
 				);
 			}

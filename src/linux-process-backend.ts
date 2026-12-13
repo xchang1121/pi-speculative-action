@@ -3070,7 +3070,18 @@ export class LinuxProcessReuseBackend {
 									if (!write.paths?.length) return "taint:unresolved_write";
 									for (const rawTarget of write.paths) {
 										const target = path.posix.resolve(rawTarget);
-										if (excludedWorkspacePath(target)) return `top_evidence:mutable:${target}`;
+										if (excludedWorkspacePath(target)) {
+											const hostExcluded = pathContains(session.workspace.sandboxRoot, target)
+												? path.join(session.sourceRoot, path.posix.relative(session.workspace.sandboxRoot, target))
+												: target;
+											try {
+												lstatSync(hostExcluded, { bigint: true });
+												return `top_evidence:mutable:${target}`;
+											} catch (error) {
+												if (!missing(error)) return `top_evidence:mutable:${target}`;
+												continue;
+											}
+										}
 										if (
 											stableDevices.includes(target) ||
 											/^\/(?:dev\/fd|proc\/(?:self|thread-self|\d+)\/fd)\/\d+$/.test(target) ||
@@ -3296,30 +3307,81 @@ export class LinuxProcessReuseBackend {
 						const observe = () =>
 							completedObservation
 								? Promise.resolve(completedObservation)
-								: observeExecution(tail, image, logicalCwd, {
-										platformFingerprint: observedPrototype.platformFingerprint,
-										scheduling: domain ? domain.scheduling : session.scheduling,
-										controlledSocket: channel?.socket,
-										launchPath,
-										brokeredWrites: (pid) => brokeredWrites(session, pid, writer),
-										privateUpper: privateUpper(session),
-										dispatcherSocket: session.boundary.endpoint,
-										fileEvidence: (line) => {
-											const owner = session.fileEvidence.get(line);
-											if (!owner || owner === writer) return false;
-											proofOwners.add(owner);
-											return true;
-										},
-										...(domain
-											? {
-													execution: { pid: domain.pid, start: 0 },
-													captureOutput: true as const,
-													outputFlags: request.outputFlags ?? ([0, 0] as const),
+								: (async () => {
+										let excludedEphemeral: Set<string> | undefined;
+										const fsExcludes = speculativeConfig().filesystem.excludes;
+										if (fsExcludes.length) {
+											const isExcludedPath = (raw: string): boolean => {
+												const target = path.posix.resolve(raw);
+												for (const root of [session.sourceRoot, session.workspace.sandboxRoot]) {
+													if (!pathContains(root, target)) continue;
+													const rel = path.posix.relative(root, target);
+													if (rel && rel.split("/").some((segment) => fsExcludes.includes(segment))) return true;
 												}
-											: {}),
-										...(outputEndpoints ? { outputEndpoints, captureOutput: true as const } : {}),
-										guardFilesystemSemanticsWithin: [session.workspace.sandboxRoot, session.sourceRoot],
-									});
+												return false;
+											};
+											const snap = await tail.read();
+											if (snap.writes.some((w) => w.paths?.some(isExcludedPath))) {
+												const candidates = await findEphemeralSubtreeWrites(
+													snap,
+													speculativeConfig().processReuse.stableDevices,
+													domain ? { pid: domain.pid, start: 0 } : undefined,
+													session.signal,
+													isExcludedPath,
+												);
+												if (candidates?.size) {
+													let allAbsent = true;
+													for (const target of candidates) {
+														if (candidates.has(path.posix.dirname(target))) continue;
+														const counterpart = pathContains(session.workspace.sandboxRoot, target)
+															? path.join(session.sourceRoot, path.posix.relative(session.workspace.sandboxRoot, target))
+															: pathContains(session.sourceRoot, target)
+																? path.join(session.workspace.sandboxRoot, path.posix.relative(session.sourceRoot, target))
+																: undefined;
+														for (const checkPath of counterpart ? [target, counterpart] : [target]) {
+															try {
+																lstatSync(checkPath, { bigint: true });
+																allAbsent = false;
+																break;
+															} catch (error) {
+																if (!missing(error)) {
+																	allAbsent = false;
+																	break;
+																}
+															}
+														}
+														if (!allAbsent) break;
+													}
+													if (allAbsent) excludedEphemeral = candidates;
+												}
+											}
+										}
+										return observeExecution(tail, image, logicalCwd, {
+											platformFingerprint: observedPrototype.platformFingerprint,
+											scheduling: domain ? domain.scheduling : session.scheduling,
+											controlledSocket: channel?.socket,
+											launchPath,
+											brokeredWrites: (pid) => brokeredWrites(session, pid, writer),
+											privateUpper: privateUpper(session),
+											dispatcherSocket: session.boundary.endpoint,
+											...(excludedEphemeral?.size ? { ephemeralPaths: excludedEphemeral } : {}),
+											fileEvidence: (line) => {
+												const owner = session.fileEvidence.get(line);
+												if (!owner || owner === writer) return false;
+												proofOwners.add(owner);
+												return true;
+											},
+											...(domain
+												? {
+														execution: { pid: domain.pid, start: 0 },
+														captureOutput: true as const,
+														outputFlags: request.outputFlags ?? ([0, 0] as const),
+													}
+												: {}),
+											...(outputEndpoints ? { outputEndpoints, captureOutput: true as const } : {}),
+											guardFilesystemSemanticsWithin: [session.workspace.sandboxRoot, session.sourceRoot],
+										});
+									})();
 						if (domain) {
 							domain.resume();
 							const exited = await waitForCompletion(domain.exit, session.signal);
@@ -3801,8 +3863,8 @@ export class LinuxProcessReuseBackend {
 								if (!replayedDescendant && transferable) {
 									this.unadoptableWeakKeys.delete(weakKey);
 									const sealed = sealProcessCertificate(input);
-									const byteStreamSealed = this.projectedCertificate(input, "byteStream", true);
-									const silentStderrSealed = this.projectedCertificate(input, "silentStderr", true);
+									const byteStreamSealed = this.projectedCertificate(sealed, "byteStream", true);
+									const silentStderrSealed = this.projectedCertificate(sealed, "silentStderr", true);
 									stage = "handoff_registration";
 									if (await this.handoffs.publish(weakKey, work, input, computation, undefined, undefined, sealed, byteStreamSealed, silentStderrSealed)) {
 										this.add(session, outlet ? "wholeCommandPublished" : "published");

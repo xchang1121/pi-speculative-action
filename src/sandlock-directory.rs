@@ -17,12 +17,16 @@ pub(crate) async fn read_directory(
     notif_fd: RawFd,
     directory_images: &[(PathBuf, Vec<u8>)],
     inode_projection: Option<&(dyn Fn(u64, u64) -> u64 + Sync)>,
+    processes: Option<&crate::seccomp::state::ProcessIndex>,
 ) -> NotifAction {
     use std::os::unix::fs::MetadataExt;
     // getdents and seek share the OFD cursor, including dup and fork aliases.
     let cs = cow_state.lock().await;
     if directory_images.is_empty() && inode_projection.is_none() && cs.branch.is_none() { return NotifAction::Continue; }
-    let pin = match crate::seccomp::notif::dup_fd_from_pid(notif.pid, notif.data.args[0] as i32) {
+    let pin = match match processes {
+        Some(p) => p.dup_fd(notif.pid, notif.data.args[0] as i32),
+        None => crate::seccomp::notif::dup_fd_from_pid(notif.pid, notif.data.args[0] as i32),
+    } {
         Ok(pin) => pin, Err(_) => return NotifAction::Errno(libc::EBADF),
     };
     let mut state: libc::stat = unsafe { std::mem::zeroed() };

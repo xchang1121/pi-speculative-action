@@ -1167,6 +1167,7 @@ export async function findEphemeralSubtreeWrites(
 	stableDevices: readonly string[],
 	execution?: { readonly pid: number; readonly start: number },
 	signal?: AbortSignal,
+	pathFilter?: (target: string) => boolean,
 ): Promise<Set<string> | undefined> {
 	const byPid = snap.index?.byPid;
 	if (!byPid) return undefined;
@@ -1209,7 +1210,8 @@ export async function findEphemeralSubtreeWrites(
 			continue;
 		}
 		for (const target of record.paths) {
-			if (!isIgnoredDeviceTarget(target, stableDevices)) writtenPaths.add(target);
+			if (!isIgnoredDeviceTarget(target, stableDevices) && (!pathFilter || pathFilter(target)))
+				writtenPaths.add(target);
 		}
 	}
 	if (!writtenPaths.size) return writtenPaths;
