@@ -1215,19 +1215,6 @@ export async function findEphemeralSubtreeWrites(
 		}
 	}
 	if (!writtenPaths.size) return writtenPaths;
-	if (execution) {
-		for (const [pid, lines] of byPid) {
-			const cutoff = selected.get(pid);
-			const end = cutoff === undefined ? lines.length : cutoff;
-			for (let i = 0; i < end; i++) {
-				const yieldPromise = slice();
-				if (yieldPromise) await yieldPromise;
-				for (const target of lines[i]!.paths ?? []) {
-					if (writtenPaths.has(target)) return undefined;
-				}
-			}
-		}
-	}
 	const states = new Map<string, "absent" | "file" | "dir">();
 	const completed = new Set<string>();
 	for (const record of ordered) {
@@ -1298,6 +1285,19 @@ export async function findEphemeralSubtreeWrites(
 	}
 	for (const target of writtenPaths) {
 		if (states.get(target) !== "absent" || !completed.has(target)) return undefined;
+	}
+	if (execution) {
+		for (const [pid, lines] of byPid) {
+			const cutoff = selected.get(pid);
+			const end = cutoff === undefined ? lines.length : cutoff;
+			for (let i = 0; i < end; i++) {
+				const yieldPromise = slice();
+				if (yieldPromise) await yieldPromise;
+				for (const target of lines[i]!.paths ?? []) {
+					if (writtenPaths.has(target)) return undefined;
+				}
+			}
+		}
 	}
 	return writtenPaths;
 }
