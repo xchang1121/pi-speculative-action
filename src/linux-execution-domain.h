@@ -31,6 +31,10 @@ struct pi_domain_record {
   unsigned long long first;
   unsigned long long second;
 };
+#define PI_CHANGE_QUERY_VERSION 1ULL
+#define PI_CHANGE_QUERY_BINDING 2ULL
+#define PI_CHANGE_QUERY_NON_ATIME 4ULL
+#define PI_CHANGE_QUERY_MASK (PI_CHANGE_QUERY_VERSION | PI_CHANGE_QUERY_BINDING | PI_CHANGE_QUERY_NON_ATIME)
 struct pi_object_version {
   unsigned long long version;
   unsigned long long active;
@@ -38,6 +42,7 @@ struct pi_object_version {
   unsigned long long binding;
   unsigned long long born;
   unsigned long long filesystem;
+  unsigned long long non_atime_version;
 };
 struct pi_version_clock {
   unsigned long long version;

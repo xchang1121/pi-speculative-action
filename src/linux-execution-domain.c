@@ -147,9 +147,13 @@ struct {
 } membership SEC(".maps");
 /* Sparse evidence tables retain their full capacity without allocating every
  * unused value at startup. Any allocation failure still marks proof loss. */
+#define PI_SLOT_ASYNC_ONLY 1U
+#define PI_SLOT_ATIME_ONLY 2U
+#define PI_WATCH_ATIME_ONLY 128U
+#define LINUX_S_ATIME 1U
 struct pending_write {
   struct pi_domain_record objects[PI_DOMAIN_PENDING_OBJECTS];
-  unsigned char async_only[PI_DOMAIN_PENDING_OBJECTS];
+  unsigned char slot_flags[PI_DOMAIN_PENDING_OBJECTS];
   unsigned asynchronous;
   unsigned mount_paths;
   struct pi_domain_record mount_key;
@@ -164,10 +168,17 @@ struct {
 struct {
   __uint(type, BPF_MAP_TYPE_HASH);
   __uint(map_flags, BPF_F_NO_PREALLOC);
-  __uint(max_entries, PI_DOMAIN_RECORDS);
+  __uint(max_entries, PI_DOMAIN_VERSION_RECORDS);
   __type(key, struct pi_domain_record);
   __type(value, struct pi_object_version);
 } versions SEC(".maps");
+struct {
+  __uint(type, BPF_MAP_TYPE_HASH);
+  __uint(map_flags, BPF_F_NO_PREALLOC);
+  __uint(max_entries, PI_DOMAIN_RECORDS);
+  __type(key, struct pi_domain_record);
+  __type(value, struct pi_object_version);
+} mount_versions SEC(".maps");
 struct {
   __uint(type, BPF_MAP_TYPE_ARRAY);
   __uint(max_entries, 2 * PI_DOMAIN_RECORDS + 2 * MOUNT_BUCKETS);
@@ -1525,13 +1536,21 @@ static struct pending_write *pending_write(__u64 task) {
 }
 
 static __always_inline struct pi_object_version *stored_version(struct pi_domain_record key) {
-  if (key.type) return bpf_map_lookup_elem(&versions, &key);
+  if (key.type == 1) return bpf_map_lookup_elem(&versions, &key);
+  if (key.type) return bpf_map_lookup_elem(&mount_versions, &key);
   __u32 bucket = key.first;
   return bpf_map_lookup_elem(&overflow_versions, &bucket);
 }
 static __always_inline struct pi_object_version *write_version(struct pi_domain_record *key, __u64 memfd_device) {
   struct pi_object_version empty = {};
-  if (key->type != 1 || key->first != memfd_device) {
+  if (key->type != 1) {
+    struct pi_object_version *object = bpf_map_lookup_elem(&mount_versions, key);
+    if (!object) {
+      bpf_map_update_elem(&mount_versions, key, &empty, BPF_NOEXIST);
+      object = bpf_map_lookup_elem(&mount_versions, key);
+    }
+    if (object) return object;
+  } else if (key->first != memfd_device) {
     struct pi_object_version *object = bpf_map_lookup_elem(&versions, key);
     if (!object) {
       bpf_map_update_elem(&versions, key, &empty, BPF_NOEXIST);
@@ -1571,7 +1590,8 @@ static __always_inline int changed(struct pi_domain_record key, unsigned uncerta
   if (!pending)
     return 0;
   unsigned binding = uncertain & 8;
-  uncertain &= ~8U;
+  unsigned atime_only = (uncertain & PI_WATCH_ATIME_ONLY) != 0;
+  uncertain &= ~(8U | PI_WATCH_ATIME_ONLY);
   if (pending->asynchronous)
     uncertain |= 16;
   if (uncertain && !__sync_fetch_and_or(&object->uncertain, uncertain))
@@ -1580,13 +1600,16 @@ static __always_inline int changed(struct pi_domain_record key, unsigned uncerta
   for (unsigned index = 0; index < PI_DOMAIN_PENDING_OBJECTS; index++) {
     if (pending->objects[index].type == key.type && pending->objects[index].first == key.first &&
         pending->objects[index].second == key.second) {
-      if (!pending->asynchronous) pending->async_only[index] = 0;
+      if (!pending->asynchronous) pending->slot_flags[index] &= ~PI_SLOT_ASYNC_ONLY;
+      if (!atime_only) pending->slot_flags[index] &= ~PI_SLOT_ATIME_ONLY;
       retained = 1;
       break;
     }
     if (!pending->objects[index].second) {
       pending->objects[index] = key;
-      pending->async_only[index] = !!pending->asynchronous;
+      pending->slot_flags[index] =
+        (pending->asynchronous ? PI_SLOT_ASYNC_ONLY : 0) |
+        (atime_only ? PI_SLOT_ATIME_ONLY : 0);
       __sync_fetch_and_add(&object->active, 1);
       __sync_fetch_and_add(&clock->active, 1);
       retained = 1;
@@ -1601,6 +1624,8 @@ static __always_inline int changed(struct pi_domain_record key, unsigned uncerta
   if (!next)
     __sync_fetch_and_or(&clock->lost, 64);
   advance(&object->version, next, clock);
+  if (!atime_only)
+    advance(&object->non_atime_version, next, clock);
   if (binding)
     advance(&object->binding, next, clock);
   return 0;
@@ -1720,10 +1745,14 @@ int protect_file(unsigned long long *args) {
   return file_watch(file, 4);
 }
 /* The preliminary atime predicate can succeed on a read-only mount; the
- * update path runs only after the kernel has acquired mount write access. */
+ * update path runs only after the kernel has acquired mount write access.
+ * Pure S_ATIME updates advance version for atime-sensitive queries without
+ * invalidating non-atime content/directory/executable dependencies. */
 SEC("fentry/inode_update_timestamps")
 int access_time(unsigned long long *args) {
-  return inode_watch((void *)args[0], 0);
+  unsigned flags = (unsigned)args[1];
+  unsigned mode = (flags & ~LINUX_S_ATIME) == 0 ? PI_WATCH_ATIME_ONLY : 0;
+  return inode_watch((void *)args[0], mode);
 }
 SEC("kprobe") int entries_watch(struct pt_regs *args) {
   path_watch((void *)BPF_CORE_READ(args, di));
@@ -1897,8 +1926,10 @@ static void completed(int asynchronous, long result) {
       struct pi_object_version *object = stored_version(pending->mount_key);
       __u64 next = __sync_fetch_and_add(&clock->version, 1) + 1;
       if (object) {
-        if (result >= 0 && !pending->mount_paths)
+        if (result >= 0 && !pending->mount_paths) {
           advance(&object->version, next, clock);
+          advance(&object->non_atime_version, next, clock);
+        }
         __sync_fetch_and_sub(&object->active, 1);
         __sync_fetch_and_sub(&clock->active, 1);
       } else
@@ -1910,14 +1941,18 @@ static void completed(int asynchronous, long result) {
       if (!pending->objects[index].second) continue;
       struct pi_object_version *object = stored_version(pending->objects[index]);
       if (object) {
-        if (asynchronous && !pending->async_only[index]) {
+        if (asynchronous && !(pending->slot_flags[index] & PI_SLOT_ASYNC_ONLY)) {
           remaining++;
           continue;
         }
-        advance(&object->version, __sync_fetch_and_add(&clock->version, 1) + 1, clock);
+        __u64 next = __sync_fetch_and_add(&clock->version, 1) + 1;
+        advance(&object->version, next, clock);
+        if (!(pending->slot_flags[index] & PI_SLOT_ATIME_ONLY))
+          advance(&object->non_atime_version, next, clock);
         __sync_fetch_and_sub(&object->active, 1);
         __sync_fetch_and_sub(&clock->active, 1);
         pending->objects[index] = (struct pi_domain_record){};
+        pending->slot_flags[index] = 0;
       } else __sync_fetch_and_or(&clock->lost, 8);
     }
     if (!remaining)
@@ -2011,15 +2046,18 @@ static struct metadata_binary metadata_binaries[PI_DOMAIN_LIMIT];
 static int domain_map = -1;
 static int membership_map = -1;
 static int version_map = -1;
+static int mount_version_map = -1;
 static int overflow_map = -1;
 static uint64_t memfd_device;
 static int read_version(struct pi_domain_record key, struct pi_object_version *object) {
   unsigned bucket = version_bucket(key, memfd_device);
   struct pi_object_version spill;
+  int table = key.type == 1 ? version_map : mount_version_map;
   *object = (struct pi_object_version){};
-  if (bpf_map_lookup_elem(version_map, &key, object) && errno != ENOENT) return -1;
+  if (bpf_map_lookup_elem(table, &key, object) && errno != ENOENT) return -1;
   if (bpf_map_lookup_elem(overflow_map, &bucket, &spill)) return -1;
   if (spill.version > object->version) object->version = spill.version;
+  if (spill.non_atime_version > object->non_atime_version) object->non_atime_version = spill.non_atime_version;
   if (spill.binding > object->binding) object->binding = spill.binding;
   object->uncertain |= spill.uncertain;
   object->active |= spill.active;
@@ -2693,7 +2731,7 @@ static int respond(struct pi_domain_packet *message, const struct ucred *peer, p
     for (unsigned index = 1; index < message->count; index += 3) {
       dev_t device = message->values[index];
       uint64_t flags = message->values[index + 2];
-      if (!flags || flags & ~3ULL || !message->values[index + 1])
+      if (!flags || (flags & ~PI_CHANGE_QUERY_MASK) || !message->values[index + 1])
         return EINVAL;
       message->values[index + 2] = 0;
       struct pi_domain_record key = {1, ((uint64_t)major(device) << 20) | minor(device),
@@ -2704,9 +2742,11 @@ static int respond(struct pi_domain_packet *message, const struct ucred *peer, p
           key.type = (state.mount_namespace << 32) | 3;
         if (read_version(key, &object))
           return errno;
-        if ((flags & 1 &&
+        if (((flags & PI_CHANGE_QUERY_VERSION) &&
              (object.version > since || object.active || (object.uncertain & ~(4U | 16U | 32U)))) ||
-            (flags & 2 && object.binding > since))
+            ((flags & PI_CHANGE_QUERY_NON_ATIME) &&
+             (object.non_atime_version > since || object.active || (object.uncertain & ~(4U | 16U | 32U)))) ||
+            ((flags & PI_CHANGE_QUERY_BINDING) && object.binding > since))
           message->values[index + 2] |= 1 | (object.uncertain || object.binding > since ? 2 : 0);
       }
     }
@@ -2784,6 +2824,7 @@ int main(int argc, char **argv) {
   domain_map = bpf_object__find_map_fd_by_name(object, "domains");
   membership_map = bpf_object__find_map_fd_by_name(object, "membership");
   version_map = bpf_object__find_map_fd_by_name(object, "versions");
+  mount_version_map = bpf_object__find_map_fd_by_name(object, "mount_versions");
   overflow_map = bpf_object__find_map_fd_by_name(object, "overflow_versions");
   clock_map = bpf_object__find_map_fd_by_name(object, "clock");
   /* Anonymous CAS images can outnumber all named inputs in one search. Identify

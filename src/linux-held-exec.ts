@@ -29,6 +29,9 @@ import {
 	type ExecutionScope,
 } from "./execution-world.ts";
 import { immutableSnapshot, isSafeCount, sha256Digest } from "./primitives.ts";
+const PI_CHANGE_QUERY_VERSION = 1;
+const PI_CHANGE_QUERY_BINDING = 2;
+const PI_CHANGE_QUERY_NON_ATIME = 4;
 import {
 	captureProcessContext,
 	captureProcessContextSync,
@@ -219,6 +222,7 @@ export async function executionDomainCollector(binary: string) {
 						readonly dev: bigint;
 						readonly ino: bigint;
 						readonly contents?: boolean;
+						readonly atime?: boolean;
 					}[],
 				) => {
 					if (phase !== "watching") return;
@@ -229,7 +233,16 @@ export async function executionDomainCollector(binary: string) {
 						for (let start = 0; start < Math.max(1, inputs.length); start += changeBatch) {
 							const batch = inputs.slice(start, start + changeBatch);
 							const values: (number | bigint)[] = [since];
-							for (const input of batch) values.push(input.dev, input.ino, input.contents === false ? 2 : 3);
+							for (const input of batch)
+								values.push(
+									input.dev,
+									input.ino,
+									input.contents === false
+										? PI_CHANGE_QUERY_BINDING
+										: input.atime === false
+											? PI_CHANGE_QUERY_NON_ATIME | PI_CHANGE_QUERY_BINDING
+											: PI_CHANGE_QUERY_VERSION | PI_CHANGE_QUERY_BINDING,
+								);
 							const answer = request(7, id, values);
 							if (answer.readUInt32LE(4) !== values.length) return;
 							version ??= answer.readBigUInt64LE(16);
@@ -280,6 +293,12 @@ export function executionDomainProof(
 			version() {
 				return domain.closed ? undefined : domain.version();
 			},
+			changes(
+				since: bigint,
+				inputs: readonly { readonly dev: bigint; readonly ino: bigint; readonly atime?: boolean }[],
+			) {
+				return domain.closed ? undefined : domain.changes(since, inputs);
+			},
 			snapshot() {
 				if (domain.closed) return bind(undefined, "execution record owner is closed", false);
 				return bind(domain.version(), initReason, false);
@@ -303,6 +322,7 @@ export function executionDomainProof(
 						dev: bigint;
 						ino: bigint;
 						contents: boolean;
+						atime: boolean;
 					}
 				>();
 				const lookedUp = new Map<
@@ -314,32 +334,32 @@ export function executionDomainProof(
 					}
 				>();
 				let supported = since !== undefined;
-				const observe = (target: string, contents: boolean): boolean => {
+				const observe = (target: string, contents: boolean, atime = false): boolean => {
 					let first = true;
 					const visited: Array<{ path: string; dev: bigint; ino: bigint; isSymlink: boolean }> = [];
 					let ancestorHasSymlink = false;
+					const recordTarget = (dev: bigint, ino: bigint) => {
+						const key = `${dev}:${ino}`;
+						const prev = bindings.get(key);
+						const leafContents = first && contents;
+						bindings.set(key, {
+							dev,
+							ino,
+							contents: prev?.contents || leafContents,
+							atime: prev?.atime || (leafContents && atime),
+						});
+						if (leafContents) objects.set(key, { dev, ino, path: target });
+					};
 					for (;;) {
 						const previous = lookedUp.get(target);
 						if (previous) {
-							const key = `${previous.dev}:${previous.ino}`;
-							bindings.set(key, {
-								dev: previous.dev,
-								ino: previous.ino,
-								contents: bindings.get(key)?.contents || (first && contents),
-							});
-							if (first && contents) objects.set(key, { dev: previous.dev, ino: previous.ino, path: target });
+							recordTarget(previous.dev, previous.ino);
 							ancestorHasSymlink = previous.hasSymlink;
 							break;
 						}
 						try {
 							const info = lstatSync(target, { bigint: true });
-							const key = `${info.dev}:${info.ino}`;
-							bindings.set(key, {
-								dev: info.dev,
-								ino: info.ino,
-								contents: bindings.get(key)?.contents || (first && contents),
-							});
-							if (first && contents) objects.set(key, { dev: info.dev, ino: info.ino, path: target });
+							recordTarget(info.dev, info.ino);
 							visited.push({ path: target, dev: info.dev, ino: info.ino, isSymlink: info.isSymbolicLink() });
 						} catch (error) {
 							if (!["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
@@ -396,12 +416,13 @@ export function executionDomainProof(
 									}
 								}
 							}
-							const mayHaveSymlink = observe(target, !ephemeralAbsence);
+							const needsAtime = input.kind === "metadata" && (!input.fields || input.fields.includes("atimeNs"));
+							const mayHaveSymlink = observe(target, !ephemeralAbsence, needsAtime);
 							// Preserve symlink lookup ancestors as well as the resolved object's ancestors.
 							if (mayHaveSymlink || target.includes("/.") || target.includes("//")) {
 								try {
 									const resolved = realpathSync.native(target);
-									if (resolved !== target) observe(resolved, !ephemeralAbsence);
+									if (resolved !== target) observe(resolved, !ephemeralAbsence, needsAtime);
 								} catch (error) {
 									if (input.kind !== "symlink" || (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
 								}
@@ -413,10 +434,16 @@ export function executionDomainProof(
 					supported = false;
 				}
 				const inputs = [...bindings.values()];
+				const describeDiscontinuity = (changed?: ReadonlySet<string>): string => {
+					if (!changed || changed.size === 0) return domain.failure || "observer_discontinuity";
+					const firstKey = changed.values().next().value!;
+					const targetPath = objects.get(firstKey)?.path ?? firstKey;
+					return `input_changed:${targetPath}`;
+				};
 				const unchanged = () => {
 					const changes = domain.changes(since!, inputs);
 					if (changes && !changes.objects.size) return true;
-					reason = "input_changed_or_observer_discontinuity";
+					reason = describeDiscontinuity(changes?.objects);
 					return false;
 				};
 				return () => {

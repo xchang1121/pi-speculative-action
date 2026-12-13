@@ -493,6 +493,7 @@ export interface FilesystemVersionSource {
 		inputs: readonly {
 			readonly dev: bigint;
 			readonly ino: bigint;
+			readonly atime?: boolean;
 		}[],
 	) =>
 		| {
@@ -752,14 +753,14 @@ export class WorkspaceStructureCapture {
 		if (required && !snapshot.complete) throw new Error("workspace snapshot exceeds configured limits");
 		if (options.content && !required && this.versions && this.ebpfFiles.size > 0) {
 			let minCachedVersion: bigint | undefined;
-			const cachedInputs: Array<{ readonly dev: bigint; readonly ino: bigint }> = [];
+			const cachedInputs: Array<{ readonly dev: bigint; readonly ino: bigint; readonly atime: boolean }> = [];
 			const seenCached = new Set<string>();
 			for (const entry of this.ebpfFiles.values()) {
 				if (minCachedVersion === undefined || entry.version < minCachedVersion) minCachedVersion = entry.version;
 				const key = `${entry.dev}:${entry.ino}`;
 				if (!seenCached.has(key)) {
 					seenCached.add(key);
-					cachedInputs.push({ dev: entry.dev, ino: entry.ino });
+					cachedInputs.push({ dev: entry.dev, ino: entry.ino, atime: false });
 				}
 			}
 			const verified = minCachedVersion !== undefined ? this.versions.changes(minCachedVersion, cachedInputs) : undefined;

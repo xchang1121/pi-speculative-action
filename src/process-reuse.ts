@@ -1,4 +1,4 @@
-import type { BigIntStats } from "node:fs";
+import { lstatSync, realpathSync, type BigIntStats } from "node:fs";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { speculativeConfig } from "./config-schema.ts";
@@ -69,6 +69,16 @@ export interface ProvenanceValidationContext {
 	/** Optional eBPF-version-gated validation cache shared across lookups in one execution domain. */
 	readonly sharedCache?: SharedValidationCache;
 	readonly cacheVersion?: () => bigint | undefined;
+	readonly cacheChanges?: (
+		since: bigint,
+		inputs: readonly { readonly dev: bigint; readonly ino: bigint; readonly atime?: boolean }[],
+	) =>
+		| {
+				readonly version: bigint;
+				readonly objects: ReadonlySet<string>;
+				readonly unstable?: ReadonlySet<string>;
+		  }
+		| undefined;
 }
 export interface SharedValidationCache {
 	version?: bigint;
@@ -76,9 +86,114 @@ export interface SharedValidationCache {
 	observed: Map<string, DynamicDependency | string | undefined>;
 	listSource?: FilesystemReadView;
 	list?: ReturnType<typeof sharedWalk<Promise<Awaited<ReturnType<typeof captureFilesystemEntry>>>, string>>;
+	inodes: Map<string, { readonly dev: bigint; readonly ino: bigint; atime: boolean }>;
+	depsByInode: Map<string, { readonly stats: Set<string>; readonly observed: Set<string> }>;
+	ephemeralStats: Set<string>;
+	ephemeralObserved: Set<string>;
+	ancestorCache: Map<string, { readonly dev: bigint; readonly ino: bigint; readonly isSymlink: boolean }>;
 }
 export function createSharedValidationCache(): SharedValidationCache {
-	return { syncStats: new Map(), observed: new Map() };
+	return {
+		syncStats: new Map(),
+		observed: new Map(),
+		inodes: new Map(),
+		depsByInode: new Map(),
+		ephemeralStats: new Set(),
+		ephemeralObserved: new Set(),
+		ancestorCache: new Map(),
+	};
+}
+function resetSharedValidationCache(cache: SharedValidationCache, version: bigint | undefined): void {
+	cache.version = version;
+	cache.syncStats = new Map();
+	cache.observed = new Map();
+	cache.listSource = undefined;
+	cache.list = undefined;
+	cache.inodes.clear();
+	cache.depsByInode.clear();
+	cache.ephemeralStats.clear();
+	cache.ephemeralObserved.clear();
+	cache.ancestorCache.clear();
+}
+function bindSharedCachePath(
+	cache: SharedValidationCache,
+	physicalPath: string,
+	follow: boolean,
+	atime: boolean,
+	kind: "stat" | "observed",
+	entryKey: string,
+): boolean {
+	const markEphemeral = () => {
+		if (kind === "stat") cache.ephemeralStats.add(entryKey);
+		else cache.ephemeralObserved.add(entryKey);
+		return false;
+	};
+	const recordInode = (dev: bigint, ino: bigint, leafAtime: boolean) => {
+		const key = `${dev}:${ino}`;
+		const existing = cache.inodes.get(key);
+		if (existing) {
+			if (leafAtime) existing.atime = true;
+		} else {
+			cache.inodes.set(key, { dev, ino, atime: leafAtime });
+		}
+		let deps = cache.depsByInode.get(key);
+		if (!deps) cache.depsByInode.set(key, (deps = { stats: new Set(), observed: new Set() }));
+		if (kind === "stat") deps.stats.add(entryKey);
+		else deps.observed.add(entryKey);
+	};
+	const walk = (startPath: string, trackLeafAtime: boolean): { ok: boolean; ancestorSymlink: boolean; leafSymlink: boolean } => {
+		let cur = startPath;
+		let first = true;
+		let leafSymlink = false;
+		let ancestorSymlink = false;
+		const visited: Array<{ path: string; dev: bigint; ino: bigint; isSymlink: boolean }> = [];
+		for (;;) {
+			const cached = cache.ancestorCache.get(cur);
+			if (cached) {
+				recordInode(cached.dev, cached.ino, first && trackLeafAtime);
+				if (first) leafSymlink = cached.isSymlink;
+				else if (cached.isSymlink) ancestorSymlink = true;
+				const parent = path.dirname(cur);
+				if (cur === parent) break;
+				cur = parent;
+				first = false;
+				continue;
+			}
+			let info: BigIntStats;
+			try {
+				info = lstatSync(cur, { bigint: true });
+			} catch {
+				return { ok: false, ancestorSymlink: false, leafSymlink: false };
+			}
+			const isSymlink = info.isSymbolicLink();
+			recordInode(info.dev, info.ino, first && trackLeafAtime);
+			visited.push({ path: cur, dev: info.dev, ino: info.ino, isSymlink });
+			if (first) leafSymlink = isSymlink;
+			else if (isSymlink) ancestorSymlink = true;
+			const parent = path.dirname(cur);
+			if (cur === parent) break;
+			cur = parent;
+			first = false;
+		}
+		for (const item of visited) {
+			cache.ancestorCache.set(item.path, { dev: item.dev, ino: item.ino, isSymlink: item.isSymlink });
+		}
+		return { ok: true, ancestorSymlink, leafSymlink };
+	};
+	const walked = walk(physicalPath, atime);
+	if (!walked.ok) return markEphemeral();
+	const needsResolved = walked.ancestorSymlink || (follow && walked.leafSymlink) || physicalPath.includes("/.") || physicalPath.includes("//");
+	if (needsResolved) {
+		try {
+			const resolved = follow
+				? realpathSync.native(physicalPath)
+				: path.join(realpathSync.native(path.dirname(physicalPath)), path.basename(physicalPath));
+			if (resolved !== physicalPath && !walk(resolved, atime).ok) return markEphemeral();
+		} catch {
+			return markEphemeral();
+		}
+	}
+	return true;
 }
 export type DynamicDependencyValidation = (
 	| {
@@ -104,7 +219,7 @@ type ValidatedProcessInputs = Extract<DynamicDependencyValidation, { status: "va
 };
 /** One lookup, one projection: share per-dependency observations across candidate certificates, never across lookups. */
 export async function withDependencyValidationScope<T>(
-	context: Pick<ProvenanceValidationContext, "readView" | "signal" | "sharedCache" | "cacheVersion">,
+	context: Pick<ProvenanceValidationContext, "readView" | "signal" | "sharedCache" | "cacheVersion" | "cacheChanges">,
 	run: (
 		validate: (
 			certificate: DynamicDependencyCertificate,
@@ -122,24 +237,53 @@ export async function withDependencyValidationScope<T>(
 			let syncStats: Map<string, BigIntStats | null> | undefined;
 			let observed: Map<string, DynamicDependency | string | undefined> | undefined;
 			let list: DependencyValidationScope["list"] | undefined;
+			let sharedCache: SharedValidationCache | undefined;
 			if (context.sharedCache && context.cacheVersion && typeof context.readView !== "function") {
 				const currentVersion = context.cacheVersion();
 				if (currentVersion !== undefined) {
-					if (context.sharedCache.version !== currentVersion) {
-						context.sharedCache.version = currentVersion;
-						context.sharedCache.syncStats = new Map();
-						context.sharedCache.observed = new Map();
-						context.sharedCache.listSource = undefined;
-						context.sharedCache.list = undefined;
+					const cache = context.sharedCache;
+					if (cache.version !== currentVersion) {
+						if (cache.version !== undefined && context.cacheChanges && cache.inodes.size > 0) {
+							const delta = context.cacheChanges(cache.version, [...cache.inodes.values()]);
+							if (!delta) {
+								resetSharedValidationCache(cache, currentVersion);
+							} else {
+								for (const key of cache.ephemeralStats) cache.syncStats.delete(key);
+								for (const key of cache.ephemeralObserved) cache.observed.delete(key);
+								cache.ephemeralStats.clear();
+								cache.ephemeralObserved.clear();
+								cache.listSource = undefined;
+								cache.list = undefined;
+								const dirty = delta.unstable?.size
+									? new Set([...delta.objects, ...delta.unstable])
+									: delta.objects;
+								if (dirty.size > 0) {
+									cache.ancestorCache.clear();
+									for (const inodeKey of dirty) {
+										const deps = cache.depsByInode.get(inodeKey);
+										if (deps) {
+											for (const statKey of deps.stats) cache.syncStats.delete(statKey);
+											for (const obsKey of deps.observed) cache.observed.delete(obsKey);
+											cache.depsByInode.delete(inodeKey);
+										}
+										cache.inodes.delete(inodeKey);
+									}
+								}
+								cache.version = delta.version;
+							}
+						} else {
+							resetSharedValidationCache(cache, currentVersion);
+						}
 					}
-					syncStats = context.sharedCache.syncStats;
-					observed = context.sharedCache.observed;
-					if (context.sharedCache.listSource === source && context.sharedCache.list) {
-						list = context.sharedCache.list;
+					sharedCache = cache;
+					syncStats = cache.syncStats;
+					observed = cache.observed;
+					if (cache.listSource === source && cache.list) {
+						list = cache.list;
 					} else {
 						list = sharedWalk((target) => captureFilesystemEntry(target, "directory", readView(target)));
-						context.sharedCache.listSource = source;
-						context.sharedCache.list = list;
+						cache.listSource = source;
+						cache.list = list;
 					}
 				}
 			}
@@ -148,6 +292,7 @@ export async function withDependencyValidationScope<T>(
 				syncStats: syncStats ?? new Map(),
 				list: list ?? sharedWalk((target) => captureFilesystemEntry(target, "directory", readView(target))),
 				observed: observed ?? new Map(),
+				sharedCache,
 			};
 			const result = await run((certificate, options) => {
 				const merged: ProvenanceValidationContext = { ...context, ...options };
@@ -184,6 +329,7 @@ interface DependencyValidationScope {
 	readonly syncStats: Map<string, BigIntStats | null>;
 	readonly list: ReturnType<typeof sharedWalk<Promise<Awaited<ReturnType<typeof captureFilesystemEntry>>>, string>>;
 	readonly observed: Map<string, DynamicDependency | string | undefined>;
+	readonly sharedCache?: SharedValidationCache;
 }
 function dependencyObservationKey(expected: DynamicDependency): string {
 	switch (expected.kind) {
@@ -266,8 +412,39 @@ async function validateDependenciesInView(
 				? !stableEqual(Reflect.get(observed!, field), Reflect.get(expected, field))
 				: Reflect.get(observed!, field) !== Reflect.get(expected, field),
 		);
-	const readStatSync = (view: FilesystemReadView, physicalPath: string, logicalPath: string, follow: boolean) => {
-		const statKey = `${follow ? 1 : 0}\0${physicalPath}`;
+	const recordObserved = (
+		obsKey: string,
+		expected: DynamicDependency,
+		value: DynamicDependency | string | undefined,
+		physicalPath: string | undefined,
+	) => {
+		if (!scope) return;
+		scope.observed.set(obsKey, value);
+		const cache = scope.sharedCache;
+		if (!cache) return;
+		if (
+			!physicalPath ||
+			typeof value === "string" ||
+			value === undefined ||
+			expected.kind === "absence" ||
+			expected.kind === "lock" ||
+			(expected.kind === "file" && Boolean(expected.aliases?.length))
+		) {
+			cache.ephemeralObserved.add(obsKey);
+			return;
+		}
+		const follow = expected.kind === "metadata" ? expected.followSymlinks : false;
+		const atime = expected.kind === "metadata" && (!expected.fields || expected.fields.includes("atimeNs"));
+		bindSharedCachePath(cache, physicalPath, follow, atime, "observed", obsKey);
+	};
+	const readStatSync = (
+		view: FilesystemReadView,
+		physicalPath: string,
+		logicalPath: string,
+		follow: boolean,
+		atime: boolean,
+	) => {
+		const statKey = `${follow ? 1 : 0}\0${atime ? 1 : 0}\0${physicalPath}`;
 		const cached = syncStats.get(statKey);
 		if (cached !== undefined)
 			return cached ? { ok: true as const, stat: cached } : { ok: false as const, value: undefined };
@@ -275,11 +452,13 @@ async function validateDependenciesInView(
 			const observed = view.statWithPathSync(physicalPath, follow);
 			if (!observed) return undefined;
 			syncStats.set(statKey, observed.stat);
+			if (scope?.sharedCache) bindSharedCachePath(scope.sharedCache, physicalPath, follow, atime, "stat", statKey);
 			return { ok: true as const, stat: observed.stat };
 		} catch (error) {
 			context.signal?.throwIfAborted();
 			if (missing(error)) {
 				syncStats.set(statKey, null);
+				scope?.sharedCache?.ephemeralStats.add(statKey);
 				return { ok: false as const, value: undefined };
 			}
 			return {
@@ -290,7 +469,7 @@ async function validateDependenciesInView(
 	};
 	const trySyncExpected = (
 		expected: DynamicDependency,
-	): { readonly value: DynamicDependency | string | undefined } | undefined => {
+	): { readonly value: DynamicDependency | string | undefined; readonly physicalPath?: string } | undefined => {
 		if (expected.kind === "symlink" || expected.kind === "lock") return undefined;
 		const physicalPath = resolvePhysical(expected.path);
 		if (!physicalPath) return { value: `path_unmapped:${expected.path}` };
@@ -298,10 +477,13 @@ async function validateDependenciesInView(
 		if (!view.isNativeFastStat) return undefined;
 		if (expected.kind === "absence" && expected.parentEntriesDigest !== undefined) return undefined;
 		if (expected.kind === "file" && expected.aliases) return undefined;
-		const st = readStatSync(view, physicalPath, expected.path, expected.kind === "metadata" ? expected.followSymlinks : false);
+		const follow = expected.kind === "metadata" ? expected.followSymlinks : false;
+		const needsAtime = expected.kind === "metadata" && (!expected.fields || expected.fields.includes("atimeNs"));
+		const st = readStatSync(view, physicalPath, expected.path, follow, needsAtime);
 		if (!st) return undefined;
 		if (!st.ok) {
 			return {
+				physicalPath,
 				value: expected.kind === "absence" && st.value === undefined
 					? { kind: "absence", path: expected.path }
 					: st.value,
@@ -310,6 +492,7 @@ async function validateDependenciesInView(
 		if (expected.kind === "metadata") {
 			const projected = context.projectMetadata ? context.projectMetadata(physicalPath, st.stat) : st.stat;
 			return {
+				physicalPath,
 				value: {
 					kind: "metadata",
 					path: expected.path,
@@ -319,7 +502,7 @@ async function validateDependenciesInView(
 				},
 			};
 		}
-		if (expected.kind === "absence") return { value: undefined };
+		if (expected.kind === "absence") return { physicalPath, value: undefined };
 		if (expected.kind === "file") {
 			if (!st.stat.isFile() || Number(st.stat.size) > maxBytes) return undefined;
 			const sourceIdentity = context.liveSourceIdentity?.(physicalPath, st.stat);
@@ -330,6 +513,7 @@ async function validateDependenciesInView(
 					: undefined);
 			if (!cached) return undefined;
 			return {
+				physicalPath,
 				value: {
 					kind: "file",
 					path: expected.path,
@@ -345,6 +529,7 @@ async function validateDependenciesInView(
 		if (listed && !entries) return undefined;
 		const excluded = expected.excludedEntries?.length ? new Set(expected.excludedEntries) : undefined;
 		return {
+			physicalPath,
 			value: {
 				kind: "directory",
 				path: expected.path,
@@ -373,7 +558,7 @@ async function validateDependenciesInView(
 		const expected = expectations[i]!;
 		const fast = trySyncExpected(expected);
 		if (fast) {
-			scope?.observed.set(obsKeys![i]!, fast.value);
+			if (scope) recordObserved(obsKeys![i]!, expected, fast.value, fast.physicalPath);
 			checks[i] = fast.value;
 			if (context.failFast && typeof fast.value !== "string" && !matchesExpected(fast.value, expected)) {
 				if (!scope) await borrowed?.verify();
@@ -391,8 +576,8 @@ async function validateDependenciesInView(
 				if (fastStalePath !== undefined) return;
 				const expected = expectations[index]!;
 				let result: DynamicDependency | string | undefined;
+				const physicalPath = resolvePhysical(expected.path);
 				try {
-					const physicalPath = resolvePhysical(expected.path);
 					if (!physicalPath) result = `path_unmapped:${expected.path}`;
 					else {
 						const view = readView(physicalPath);
@@ -442,7 +627,7 @@ async function validateDependenciesInView(
 					context.signal?.throwIfAborted();
 					result = missing(error) ? undefined : `validation_error:${expected.path}:${errorMessage(error)}`;
 				}
-				if (!context.signal?.aborted) scope?.observed.set(obsKeys![index]!, result);
+				if (scope && !context.signal?.aborted) recordObserved(obsKeys![index]!, expected, result, physicalPath);
 				checks[index] = result;
 				if (context.failFast && typeof result !== "string" && !matchesExpected(result, expected)) {
 					fastStalePath ??= expected.path;
@@ -917,6 +1102,7 @@ export class ProcessReusePlanner {
 				signal,
 				sharedCache: request.validation?.sharedCache,
 				cacheVersion: request.validation?.cacheVersion,
+				cacheChanges: request.validation?.cacheChanges,
 			},
 			async (validate): Promise<CompletedProcessPlan | undefined> => {
 				const checkedIds = new Set<Sha256Digest>(request.excludedCertificates);

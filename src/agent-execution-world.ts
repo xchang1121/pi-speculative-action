@@ -156,7 +156,7 @@ export function createResourceSnapshotExecutionWorld(
 		speculation: {
 			...route,
 			separateAuthoritative: (request) =>
-				Boolean((request.executionContext as ToolInvocation | undefined)?.checkCaptureBudget),
+				Boolean(((request.action?.executionContext ?? request.executionContext) as ToolInvocation | undefined)?.checkCaptureBudget),
 			fingerprint: (request) => {
 				if (request.action && !readonlyResourceInvocation(request.action, actionSemantics))
 					throw new Error("Resource execution requires an explicitly bound read-only operation");

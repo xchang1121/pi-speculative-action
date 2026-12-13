@@ -15,6 +15,7 @@ export const DEFAULT_SPECULATIVE_CONFIG = deepFreeze({
 		domainValues: 4096,
 		domainLimit: 256,
 		domainRecords: 65536,
+		domainVersionRecords: 524288,
 		domainRoots: 4,
 		domainAncestors: 64,
 		domainEventBytes: 4096,

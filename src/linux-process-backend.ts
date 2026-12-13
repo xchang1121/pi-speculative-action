@@ -4049,6 +4049,7 @@ export class LinuxProcessReuseBackend {
 								? {
 										sharedCache: validationCache,
 										cacheVersion: () => parentProof.version(),
+										cacheChanges: (since, inputs) => parentProof.changes(since, inputs),
 									}
 								: {}),
 							...(session
