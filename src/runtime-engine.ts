@@ -1817,20 +1817,28 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 						}
 						if (options.admitSignal?.aborted) return { status: "cancelled", reason: "released" };
 						if (!this.atCapacity()) break;
-						// Under physical concurrency pressure, evict one unreferenced detached fill (non-wholeUsable first, else FIFO).
+						// Under physical concurrency pressure, wait for an already-aborting slot first; else evict one unreferenced detached fill.
 						let victim: Entry<Output> | undefined;
+						let abortingVictim: Entry<Output> | undefined;
 						for (const other of this.running) {
-							if (this.hasLiveConsumer(other) || other.work.controller.signal.aborted) continue;
+							if (other.work.controller.signal.aborted) {
+								abortingVictim ??= other;
+								continue;
+							}
+							if (this.hasLiveConsumer(other)) continue;
 							if (!other.wholeUsable || other.unadoptable) {
 								victim = other;
 								break;
 							}
 							victim ??= other;
 						}
-						if (!victim) return { status: "rejected", reason: "concurrency_limit" };
-						victim.wholeUsable = false;
-						victim.terminateReason ??= "concurrency_evicted";
-						this.reconcile(victim);
+						const waitTarget = abortingVictim ?? victim;
+						if (!waitTarget) return { status: "rejected", reason: "concurrency_limit" };
+						if (!abortingVictim && victim) {
+							victim.wholeUsable = false;
+							victim.terminateReason ??= "concurrency_evicted";
+							this.reconcile(victim);
+						}
 						let wakeSlot!: () => void;
 						const slotOpened = new Promise<void>((resolve) => {
 							wakeSlot = resolve;
@@ -1838,7 +1846,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 						this.slotWaiters.add(wakeSlot);
 						try {
 							if (this.atCapacity())
-								await waitForCompletion(Promise.race([victim.work.completion, slotOpened]), signal);
+								await waitForCompletion(Promise.race([waitTarget.work.completion, slotOpened]), signal);
 						} finally {
 							this.slotWaiters.delete(wakeSlot);
 						}

@@ -5,6 +5,7 @@ import { speculativeConfig } from "./config-schema.ts";
 import {
 	composeUnixTimestampNs,
 	FILESYSTEM_OBSERVATION_FIELDS,
+	NON_ATIME_OBSERVATION_FIELDS,
 	type FilesystemObservationField,
 	filesystemObservationDigest,
 } from "./filesystem-evidence.ts";
@@ -298,11 +299,14 @@ function pathname(bytes: Buffer) {
 	if (value.includes("\0")) throw new Error("invalid execution pathname");
 	return value;
 }
+function isKernelRestartErrno(result: number | undefined): boolean {
+	return result === -512 || result === -513 || result === -514 || result === -516;
+}
 function isStat(name: string) {
-	return ["stat", "lstat", "fstat", "newfstatat", "statx"].includes(name);
+	return name === "fstat" || name === "newfstatat" || name === "statx" || name === "stat" || name === "lstat";
 }
 function isOpen(name: string) {
-	return ["open", "openat", "openat2", "creat"].includes(name);
+	return name === "openat" || name === "open" || name === "openat2" || name === "creat";
 }
 function isExec(name: string) {
 	return name === "execve" || name === "execveat";
@@ -383,7 +387,7 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 		if (!id || !task || owner !== domain) throw new Error("invalid execution record envelope");
 		const body = frame.subarray(48, 48 + size);
 		const pid = Number(task & 0xffffffffn);
-		if ([10, 11, 138, 139].includes(kind)) {
+		if (kind === 10 || kind === 11 || kind === 138 || kind === 139) {
 			let pendingFrame = inputFrames.get(id);
 			if (error || !size || !!pendingFrame !== ((kind & 127) === 11))
 				throw new Error("invalid native input frame");
@@ -514,7 +518,14 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 			const record = append(name);
 			record.pending = true;
 			record.layout = body.readUInt32LE(4);
-			record.args = Array.from({ length: 6 }, (_, index) => body.readBigUInt64LE(8 + 8 * index));
+			record.args = [
+				body.readBigUInt64LE(8),
+				body.readBigUInt64LE(16),
+				body.readBigUInt64LE(24),
+				body.readBigUInt64LE(32),
+				body.readBigUInt64LE(40),
+				body.readBigUInt64LE(48),
+			];
 			record.anchors = [identity(body, 56), identity(body, 80)];
 			calls.set(id, record);
 			if (isExec(name)) executing.set(pid, record);
@@ -579,8 +590,10 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 						: { valid: true, expected: responseError || Number(body.readBigInt64LE(8)) };
 			complete(id, record);
 		} else if (kind === 5 || kind === 9) {
-			if (kind === 5) record.incomplete = "native_metadata_rejected";
-			else if (!record.exec) record.incomplete = "interrupted_execution_call:" + record.name;
+			if (kind === 5) {
+				if (!(record.returned && isKernelRestartErrno(record.result)))
+					record.incomplete = "native_metadata_rejected";
+			} else if (!record.exec) record.incomplete = "interrupted_execution_call:" + record.name;
 			record.pending = false;
 			calls.delete(id);
 		} else if (kind === 20 && size === 64 && !record.returned) {
@@ -678,64 +691,62 @@ const LINUX_STATX_TYPE_MASK = 1;
 const LINUX_S_IFMT = 0o170000n;
 const LINUX_S_IFLNK = 0o120000n;
 
+const STATX_FIELD_MASKS: Partial<Record<FilesystemObservationField, number>> = {
+	mode: 3,
+	nlink: 4,
+	uid: 8,
+	gid: 16,
+	atimeNs: 32,
+	mtimeNs: 64,
+	ctimeNs: 128,
+	ino: 256,
+	size: 512,
+	blocks: 1024,
+};
+
 function nativeStatObservation(bytes: Buffer, extended: boolean): StatObservation {
-	const integer = (offset: number, size = 8, signed = false) => {
-		if (size === 2) return BigInt(bytes.readUInt16LE(offset));
-		if (size === 4) return BigInt(bytes.readUInt32LE(offset));
-		return signed ? bytes.readBigInt64LE(offset) : bytes.readBigUInt64LE(offset);
-	};
-	const time = (offset: number) =>
-		composeUnixTimestampNs(integer(offset, 8, true), integer(offset + 8, extended ? 4 : 8));
-	const device = (offset: number) => linuxDevice(integer(offset, 4), integer(offset + 4, 4));
 	const values = extended
 		? {
-				dev: device(136),
-				ino: integer(32),
-				mode: integer(28, 2),
-				nlink: integer(16, 4),
-				uid: integer(20, 4),
-				gid: integer(24, 4),
-				rdev: device(128),
-				size: integer(40),
-				blksize: integer(4, 4),
-				blocks: integer(48),
-				atimeNs: time(64),
-				mtimeNs: time(112),
-				ctimeNs: time(96),
+				dev: linuxDevice(BigInt(bytes.readUInt32LE(136)), BigInt(bytes.readUInt32LE(140))),
+				ino: bytes.readBigUInt64LE(32),
+				mode: BigInt(bytes.readUInt16LE(28)),
+				nlink: BigInt(bytes.readUInt32LE(16)),
+				uid: BigInt(bytes.readUInt32LE(20)),
+				gid: BigInt(bytes.readUInt32LE(24)),
+				rdev: linuxDevice(BigInt(bytes.readUInt32LE(128)), BigInt(bytes.readUInt32LE(132))),
+				size: bytes.readBigUInt64LE(40),
+				blksize: BigInt(bytes.readUInt32LE(4)),
+				blocks: bytes.readBigUInt64LE(48),
+				atimeNs: composeUnixTimestampNs(bytes.readBigInt64LE(64), BigInt(bytes.readUInt32LE(72))),
+				mtimeNs: composeUnixTimestampNs(bytes.readBigInt64LE(112), BigInt(bytes.readUInt32LE(120))),
+				ctimeNs: composeUnixTimestampNs(bytes.readBigInt64LE(96), BigInt(bytes.readUInt32LE(104))),
 			}
 		: {
-				dev: integer(0),
-				ino: integer(8),
-				nlink: integer(16),
-				mode: integer(24, 4),
-				uid: integer(28, 4),
-				gid: integer(32, 4),
-				rdev: integer(40),
-				size: integer(48, 8, true),
-				blksize: integer(56, 8, true),
-				blocks: integer(64, 8, true),
-				atimeNs: time(72),
-				mtimeNs: time(88),
-				ctimeNs: time(104),
+				dev: bytes.readBigUInt64LE(0),
+				ino: bytes.readBigUInt64LE(8),
+				nlink: bytes.readBigUInt64LE(16),
+				mode: BigInt(bytes.readUInt32LE(24)),
+				uid: BigInt(bytes.readUInt32LE(28)),
+				gid: BigInt(bytes.readUInt32LE(32)),
+				rdev: bytes.readBigUInt64LE(40),
+				size: bytes.readBigInt64LE(48),
+				blksize: bytes.readBigInt64LE(56),
+				blocks: bytes.readBigInt64LE(64),
+				atimeNs: composeUnixTimestampNs(bytes.readBigInt64LE(72), bytes.readBigUInt64LE(80)),
+				mtimeNs: composeUnixTimestampNs(bytes.readBigInt64LE(88), bytes.readBigUInt64LE(96)),
+				ctimeNs: composeUnixTimestampNs(bytes.readBigInt64LE(104), bytes.readBigUInt64LE(112)),
 			};
 	const mask = extended ? bytes.readUInt32LE(0) : 0x7ff;
-	const masks: Partial<Record<FilesystemObservationField, number>> = {
-		mode: 3,
-		nlink: 4,
-		uid: 8,
-		gid: 16,
-		atimeNs: 32,
-		mtimeNs: 64,
-		ctimeNs: 128,
-		ino: 256,
-		size: 512,
-		blocks: 1024,
-	};
 	const fields =
 		mask & ~0x3ffff || (mask & 0x7ff) === 0x7ff
 			? FILESYSTEM_OBSERVATION_FIELDS
-			: FILESYSTEM_OBSERVATION_FIELDS.filter((name) => mask & (masks[name] ?? 0));
-	const nonAtimeFields = fields.includes("atimeNs") ? fields.filter((name) => name !== "atimeNs") : undefined;
+			: FILESYSTEM_OBSERVATION_FIELDS.filter((name) => mask & (STATX_FIELD_MASKS[name] ?? 0));
+	const nonAtimeFields =
+		fields === FILESYSTEM_OBSERVATION_FIELDS
+			? NON_ATIME_OBSERVATION_FIELDS
+			: fields.includes("atimeNs")
+				? fields.filter((name) => name !== "atimeNs")
+				: undefined;
 	const nonSymlink = (mask & LINUX_STATX_TYPE_MASK) !== 0 && (values.mode & LINUX_S_IFMT) !== LINUX_S_IFLNK;
 	return {
 		digest: filesystemObservationDigest(values, fields),
@@ -974,7 +985,7 @@ export function traceTail(
 		for (const name of record.paths ?? []) seen.set(name, Math.max(seen.get(name) ?? 0, record.at));
 		const anchorOutput = outputEndpoint(record.anchors[0]);
 		const isTrackedOutput = Boolean(anchorOutput && options.outputEndpoints?.includes(anchorOutput));
-		const isInheritedOutput = Boolean(isTrackedOutput && ["write", "writev"].includes(record.name));
+		const isInheritedOutput = Boolean(isTrackedOutput && (record.name === "write" || record.name === "writev"));
 		const isOutputFileSeek = Boolean(
 			ok && record.name === "lseek" && isTrackedOutput && anchorOutput!.startsWith("file:"),
 		);
@@ -1039,7 +1050,7 @@ export function traceTail(
 			!!record.incomplete ||
 			(ok && (fileIoctl(record) || unsafeCalls.has(record.name)));
 		if (record.name === "image" && !record.broker) targetStarted = true;
-		if (targetStarted && !record.broker && !(record.result !== undefined && [-512, -513, -514, -516].includes(record.result))) {
+		if (targetStarted && !record.broker && !isKernelRestartErrno(record.result)) {
 			if (record.incomplete || isOutputFileSeek || isOutputFileFlagMutation) {
 				blockingTaints.add("trace_incomplete");
 				if (incompleteReasons.size < speculativeConfig().processReuse.diagnosticReasons)
@@ -1589,7 +1600,7 @@ export async function observeExecution(
 			incomplete.add(record.incomplete ?? "unfinished:" + name);
 			continue;
 		}
-		if (result !== undefined && [-512, -513, -514, -516].includes(result)) continue;
+		if (isKernelRestartErrno(result)) continue;
 		if (record.exec || name === "terminated") continue;
 		if (name === "forked") {
 			if (record.child !== undefined && projectedPids.has(pid)) {

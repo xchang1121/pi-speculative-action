@@ -82,6 +82,7 @@ import {
 	advanceFilesystemClock,
 	assertNoSymlinkPath,
 	cachedCapture,
+	captureFileDigest,
 	captureFilesystemEntry,
 	fileIdentity,
 	FILESYSTEM_OBSERVATION_FIELDS,
@@ -1463,6 +1464,8 @@ export interface SandboxWorkspaceContext {
 	readonly sandboxRoot: string;
 	readonly processRoot: string;
 	readonly baselineFile?: (relative: string) => FileContentVersion | undefined;
+	/** Host stat for an unmodified live-lower baseline file (undefined when absent or modified in baselineFrontier). */
+	readonly liveOriginalFile?: (relative: string) => BigIntStats | undefined;
 	readonly checkpointModified?: () => Iterable<string>;
 	/** A traced private read may discover a directory needed by a fresh isolated attempt. */
 	readonly processCoverage?: {
@@ -1525,14 +1528,17 @@ const workspaceVersions = new WeakMap<
 >();
 const workspaceDigests = new WeakMap<
 	WorkspaceStructureSnapshot,
-	(resource: string) => Promise<Sha256Digest | undefined>
+	(resource: string, view?: FilesystemReadView) => Promise<Sha256Digest | undefined>
 >();
 /** The interval borrows its original version, including after a later writer replaces that name. */
 export const workspaceInputVersion = (snapshot: WorkspaceStructureSnapshot, resource: string) =>
 	workspaceVersions.get(snapshot)?.(resource);
 /** Content digest for a transaction input, reusing settled host file digests on live-lower overlays. */
-export const workspaceInputDigest = (snapshot: WorkspaceStructureSnapshot, resource: string) =>
-	workspaceDigests.get(snapshot)?.(resource);
+export const workspaceInputDigest = (
+	snapshot: WorkspaceStructureSnapshot,
+	resource: string,
+	view?: FilesystemReadView,
+) => workspaceDigests.get(snapshot)?.(resource, view);
 function createWorkspaceObservation(
 	data: SandboxWorkspaceObservation,
 	sourceChanges: () => ResourceChangeSet,
@@ -1597,6 +1603,10 @@ function createWorkspaceObservation(
 		contents,
 		structure,
 		baselineFile: (relative) => data.baseline.files.get(relative),
+		liveOriginalFile:
+			data.liveLower && data.liveOriginal
+				? (relative) => (data.baselineFrontier.has(relative) ? undefined : data.liveOriginal!.get(relative))
+				: undefined,
 		checkpointModified: () => data.baselineFrontier.keys(),
 		transactions: {
 			begin: async (options) => {
@@ -7021,7 +7031,7 @@ async function createWorkspaceTransactionDriver(
 					throw new Error("workspace transaction input exceeds capture limit");
 				return (await readVersion(capture.versions!, resource))?.content;
 			};
-			const inputDigest = async (resource: string): Promise<Sha256Digest | undefined> => {
+			const inputDigest = async (resource: string, view?: FilesystemReadView): Promise<Sha256Digest | undefined> => {
 				if (capture.status === "contaminated" || !capture.before)
 					throw new Error("workspace transaction input is unavailable");
 				const entry = capture.before.entries.get(resource);
@@ -7035,21 +7045,30 @@ async function createWorkspaceTransactionDriver(
 					const fullPath = path.join(workspace.sourceRoot, resource);
 					const cached = cachedCapture(expected, fullPath);
 					if (cached) return `sha256:${cached.hash}`;
+					const maxBytes =
+						workspace.contents?.limits.maxLogicalBytes ?? speculativeConfig().filesystem.maxTreeBytes;
+					if (expected.size > BigInt(maxBytes)) throw new Error("workspace input exceeds capture limit");
 					const takenAtMs = Date.now();
-					const state = await readVersion(versions, resource);
-					if (!state || state.content.byteLength !== entry.size) return undefined;
-					const digest = contentDigest(state.content);
-					if (state.identity && settledFilesystemStat(state.identity, takenAtMs, fullPath))
-						rememberCapture({ identity: fileIdentity(state.identity), hash: digest.slice(7) }, takenAtMs);
+					let captured;
+					try {
+						captured = await captureFileDigest(fullPath, maxBytes, undefined, true, view, expected);
+					} catch (error) {
+						if (error instanceof FilesystemCaptureChangedError)
+							throw new Error("workspace baseline changed during execution");
+						throw error;
+					}
 					if (
-						state.identity &&
-						state.identity.size === expected.size &&
-						state.identity.mtimeNs === expected.mtimeNs &&
-						state.identity.ctimeNs === expected.ctimeNs &&
-						settledFilesystemStat(expected, takenAtMs, fullPath)
+						captured.bytesRead !== entry.size ||
+						captured.stat.dev !== expected.dev ||
+						captured.stat.ino !== expected.ino ||
+						captured.stat.size !== expected.size ||
+						captured.stat.mtimeNs !== expected.mtimeNs ||
+						captured.stat.ctimeNs !== expected.ctimeNs
 					)
-						rememberCapture({ identity: fileIdentity(expected), hash: digest.slice(7) }, takenAtMs);
-					return digest;
+						throw new Error("workspace baseline changed during execution");
+					if (settledFilesystemStat(expected, takenAtMs, fullPath))
+						rememberCapture({ identity: fileIdentity(expected), hash: captured.hash }, takenAtMs);
+					return `sha256:${captured.hash}`;
 				}
 				const content = (await readVersion(versions, resource))?.content;
 				return content && content.byteLength === entry.size ? contentDigest(content) : undefined;

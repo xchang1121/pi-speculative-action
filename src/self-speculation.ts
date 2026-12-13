@@ -107,6 +107,7 @@ export class ActorForkPlanSource {
 				}>();
 				const pendingIssues: Promise<unknown>[] = [];
 				let latestCommitted: { readonly attempt: number; readonly batches: readonly ActorForkActionBatch[] } | undefined;
+				let latestStreamAttempt = 0;
 				const batchPathKeys = (calls: readonly ActorForkActionCall[]): string[] => {
 					const keys: string[] = [];
 					const writePrefix: string[] = [];
@@ -205,7 +206,7 @@ export class ActorForkPlanSource {
 							return undefined;
 						}
 						effectByActionSig.set(actionSig, item.effect);
-						if (signal.aborted || isStaleEpoch(entry.epoch, pathKey)) {
+						if (signal.aborted || !entry.active || isStaleEpoch(entry.epoch, pathKey)) {
 							deactivateEntry(entry);
 							void Promise.resolve(turn.session.release(item.run.runID)).catch(() => undefined);
 							return undefined;
@@ -248,6 +249,22 @@ export class ActorForkPlanSource {
 				const issueBatches = (batches: readonly ActorForkActionBatch[]) => {
 					for (const batch of batches) {
 						if (batch.streaming) {
+							if (batch.probeAttempt !== undefined && batch.probeAttempt > latestStreamAttempt) {
+								latestStreamAttempt = batch.probeAttempt;
+								const incomingPaths = new Set(batchPathKeys(batch.calls));
+								// Detach superseded earlier-attempt root handles so cache capacity can evict stale probes while still coalescing matches.
+								for (const entry of [...liveCalls.values()]) {
+									if (
+										!entry.after &&
+										!entry.completed &&
+										(entry.epoch ?? 0) < latestStreamAttempt &&
+										!incomingPaths.has(entry.pathKey)
+									) {
+										deactivateEntry(entry);
+										if (entry.runID) void Promise.resolve(turn.session.release(entry.runID)).catch(() => undefined);
+									}
+								}
+							}
 							const branchKey = `${batch.probeAttempt ?? 0}:${batch.branch ?? "primary"}`;
 							let branchState = branchChains.get(branchKey);
 							if (!branchState) {

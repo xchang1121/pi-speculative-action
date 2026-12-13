@@ -71,6 +71,9 @@ export const FILESYSTEM_METADATA_FIELDS = [
 export const FILESYSTEM_OBSERVATION_FIELDS = Object.freeze(
 	FILESYSTEM_METADATA_FIELDS.filter((field) => field !== "birthtimeNs"),
 );
+export const NON_ATIME_OBSERVATION_FIELDS = Object.freeze(
+	FILESYSTEM_OBSERVATION_FIELDS.filter((field) => field !== "atimeNs"),
+);
 export type FilesystemObservationField = (typeof FILESYSTEM_OBSERVATION_FIELDS)[number];
 export type FilesystemObservationEvidence = {
 	readonly [Field in FilesystemObservationField]: bigint;
@@ -245,6 +248,11 @@ export function filesystemObservationDigest(
 	if (fields === FILESYSTEM_OBSERVATION_FIELDS) {
 		return sha256Digest(
 			`{"atimeNs":"${String(stat.atimeNs)}","blksize":"${String(stat.blksize)}","blocks":"${String(stat.blocks)}","ctimeNs":"${String(stat.ctimeNs)}","dev":"${String(stat.dev)}","gid":"${String(stat.gid)}","ino":"${String(stat.ino)}","mode":"${String(stat.mode)}","mtimeNs":"${String(stat.mtimeNs)}","nlink":"${String(stat.nlink)}","rdev":"${String(stat.rdev)}","size":"${String(stat.size)}","uid":"${String(stat.uid)}"}`,
+		);
+	}
+	if (fields === NON_ATIME_OBSERVATION_FIELDS) {
+		return sha256Digest(
+			`{"blksize":"${String(stat.blksize)}","blocks":"${String(stat.blocks)}","ctimeNs":"${String(stat.ctimeNs)}","dev":"${String(stat.dev)}","gid":"${String(stat.gid)}","ino":"${String(stat.ino)}","mode":"${String(stat.mode)}","mtimeNs":"${String(stat.mtimeNs)}","nlink":"${String(stat.nlink)}","rdev":"${String(stat.rdev)}","size":"${String(stat.size)}","uid":"${String(stat.uid)}"}`,
 		);
 	}
 	return digestObject(Object.fromEntries(fields.map((field) => [field, String(stat[field])])));

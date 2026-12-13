@@ -56,6 +56,7 @@ import {
 	captureStableFile,
 	FILESYSTEM_METADATA_FIELDS,
 	FILESYSTEM_OBSERVATION_FIELDS,
+	NON_ATIME_OBSERVATION_FIELDS,
 	fileIdentity,
 	FilesystemCaptureChangedError,
 	filesystemMetadataDigest,
@@ -121,6 +122,7 @@ import {
 	estimateStructuredBytes,
 	releaseOnce,
 	ignoreMissing,
+	isNormalizedAbsolutePosix,
 	digestObject,
 	errorMessage,
 	execHostText,
@@ -3809,7 +3811,7 @@ export class LinuxProcessReuseBackend {
 										}
 									if (effects.effects.length || external.changes.length) coverage.observeWrite();
 								}
-								if (session.inputs) {
+								if (session.inputs && session.inputs.remainingEntries > 0 && session.inputs.remainingBytes > 0) {
 									const writtenSet = new Set(effects.effects.map((effect) => effect.logicalPath));
 									const liveCandidates: { readonly logical: string; readonly physical: string }[] = [];
 									const seenLive = new Set<string>();
@@ -3821,6 +3823,7 @@ export class LinuxProcessReuseBackend {
 											(session.gitDirectory && pathContains(session.gitDirectory, logical))
 										)
 											continue;
+										if (session.inputs.hasSeen(logical)) continue;
 										const relative = relativeFilesystemPath(session.sourceRoot, logical);
 										const original = relative ? session.workspace.baselineFile?.(relative) : undefined;
 										const physical = session.projection.toPhysical(logical);
@@ -3847,7 +3850,13 @@ export class LinuxProcessReuseBackend {
 											liveCandidates.push({ logical, physical });
 										}
 									}
-									if (liveCandidates.length) await rememberLiveWorkspaceFiles(session, liveCandidates, signal);
+									if (liveCandidates.length)
+										await rememberLiveWorkspaceFiles(
+											session,
+											liveCandidates,
+											signal,
+											session.hostReads ? await session.hostReads : undefined,
+										);
 								}
 								const computation = TimelineInterval.current(work.startedAt, performance.now(), [
 									...(preparation ? [ownedDependency(preparation)] : []),
@@ -5092,24 +5101,30 @@ async function sealSessionEvidence(
 }
 async function rememberLiveWorkspaceFiles(
 	session: ActiveSession,
-	candidates: readonly { readonly logical: string; readonly physical: string; readonly expectedDigest?: Sha256Digest }[],
+	candidates: readonly {
+		readonly logical: string;
+		readonly physical: string;
+		readonly expectedDigest?: Sha256Digest;
+		readonly hostStat?: BigIntStats;
+	}[],
 	signal?: AbortSignal,
+	view?: FilesystemReadView,
 ): Promise<void> {
 	const files = session.inputs;
 	const sourceIdentity = session.workspace.liveSourceIdentity;
-	if (!files || !sourceIdentity || !candidates.length) return;
+	if (!files || !sourceIdentity || !candidates.length || files.remainingEntries <= 0 || files.remainingBytes <= 0)
+		return;
 	const maxReadBytes = speculativeConfig().filesystem.maxReadBytes;
 	await mapFilesystem(
 		candidates,
-		async ({ logical, physical, expectedDigest }) => {
+		async ({ logical, physical, expectedDigest, hostStat: knownHostStat }) => {
 			if (files.hasSeen(logical) || files.remainingEntries <= 0 || files.remainingBytes <= 0) return;
 			try {
-				const ovlStat = await lstat(physical, { bigint: true });
-				const hostStat = sourceIdentity(ovlStat);
+				const hostStat = knownHostStat ?? sourceIdentity(await lstat(physical, { bigint: true }));
 				if (!hostStat) return;
 				const bytes = Number(hostStat.size);
 				if (bytes > maxReadBytes || bytes > files.remainingBytes) return;
-				const borrowed = await files.borrowDigest(logical, hostStat, files.contents);
+				const borrowed = await files.borrowDigest(logical, hostStat, files.contents, view);
 				if (borrowed) {
 					if (!expectedDigest || `sha256:${borrowed.hash}` === expectedDigest) files.remember(logical, borrowed);
 					return;
@@ -5120,7 +5135,7 @@ async function rememberLiveWorkspaceFiles(
 					logical,
 					bytes,
 					files.contents,
-					{ stat: hostStat, realPath: logical },
+					{ stat: hostStat, realPath: logical, view },
 					signal,
 				);
 				if (!sameFilesystemIdentity(captured.stat, hostStat)) return;
@@ -5290,7 +5305,7 @@ async function captureDependencies(
 	const captureBefore = sharedWalk(async (relative: string) => {
 		const structure = snapshot.entries.get(relative);
 		if (!structure || structure.kind !== "file") return structure;
-		const digest = await workspaceInputDigest(snapshot, relative);
+		const digest = await workspaceInputDigest(snapshot, relative, hostReads);
 		if (!digest) throw new Error(`transaction input version is unavailable: ${relative}`);
 		return { ...structure, digest };
 	});
@@ -5301,25 +5316,37 @@ async function captureDependencies(
 			: captureBefore(relative);
 	};
 	// A name it created itself depends only on having been free, not on everything else its directory held.
-	const created = new Set(written.map((name) => path.resolve(session.workspace.sandboxRoot, name)));
+	const isPosix = path.sep === "/";
+	const resolveFast = (target: string) =>
+		isPosix && isNormalizedAbsolutePosix(target) ? target : path.resolve(target);
+	const resolvedSandboxRoot = resolveFast(session.workspace.sandboxRoot);
+	const created = new Set(written.map((name) => path.resolve(resolvedSandboxRoot, name)));
 	const parentWrites = new Set([...created].map((name) => path.dirname(name)));
 	const exclusions = (target: string) =>
-		path.resolve(target) === path.resolve(session.workspace.sandboxRoot)
-			? session.workspace.observationExcludes
-			: undefined;
+		resolveFast(target) === resolvedSandboxRoot ? session.workspace.observationExcludes : undefined;
 	const workspaceDependency = async (
 		physical: string,
 		logical: string,
 		role: DependencyRole,
 		listed = true,
 	) => {
-		const [entry, parent] = await Promise.all([
-			before(physical),
-			path.resolve(physical) === path.resolve(session.workspace.sandboxRoot) ||
-			created.has(path.resolve(physical))
-				? undefined
-				: before(path.dirname(physical)),
-		]);
+		const resolvedPhysical = resolveFast(physical);
+		const parentPath = path.dirname(resolvedPhysical);
+		const skipParent = resolvedPhysical === resolvedSandboxRoot || created.has(resolvedPhysical);
+		let entry: Awaited<ReturnType<typeof before>>;
+		let parent: Awaited<ReturnType<typeof before>>;
+		if (skipParent) {
+			entry = await before(resolvedPhysical);
+		} else {
+			const parentRel = relativeFilesystemPath(snapshot.root, parentPath);
+			const parentStruct = parentRel !== undefined ? snapshot.entries.get(parentRel) : undefined;
+			if (parentRel !== undefined && parentStruct?.kind !== "file") {
+				entry = await before(resolvedPhysical);
+				parent = parentStruct;
+			} else {
+				[entry, parent] = await Promise.all([before(resolvedPhysical), before(parentPath)]);
+			}
+		}
 		return snapshotDependency(
 			logical,
 			entry?.kind === "file" && entry.aliases
@@ -5331,8 +5358,8 @@ async function captureDependencies(
 			parent,
 			role,
 			{
-				excludedEntries: exclusions(physical),
-				parentExcludedEntries: exclusions(path.dirname(physical)),
+				excludedEntries: exclusions(resolvedPhysical),
+				parentExcludedEntries: exclusions(parentPath),
 				listed,
 			},
 		);
@@ -5377,7 +5404,7 @@ async function captureDependencies(
 	for (const observation of observations) {
 		for (const input of observation.paths) {
 			if (input.role === "metadata") continue;
-			const normalized = path.resolve(input.path);
+			const normalized = resolveFast(input.path);
 			selfOpenedOrListed.add(
 				session.projection.isWorkspacePhysical(normalized)
 					? session.projection.toLogical(normalized)
@@ -5493,7 +5520,10 @@ async function captureDependencies(
 							filesystemObservationDigest(projected, dependency.fields) === dependency.digest
 						) {
 							taints.add("clock");
-							const nonAtimeFields = fields.filter((field) => field !== "atimeNs");
+							const nonAtimeFields =
+								fields === FILESYSTEM_OBSERVATION_FIELDS
+									? NON_ATIME_OBSERVATION_FIELDS
+									: fields.filter((field) => field !== "atimeNs");
 							return {
 								...dependency,
 								fields: nonAtimeFields,
@@ -5543,28 +5573,68 @@ async function captureDependencies(
 	}, JSON.stringify);
 	// Kernel pathname walk over the baseline: links are recorded and expanded in place and `..` leaves the directory
 	// actually reached. Sandlock collapses `..` first, so another result means the sandbox read another object.
-	const walk = sharedWalk(async ([logical, follow, absent = false]: readonly [string, boolean, boolean?]) => {
-		const pending = logical.split("/").filter(Boolean);
-		const links: Array<{ readonly dep: DynamicDependency; readonly needsContinuity: boolean }> = [];
-		let current = "/";
-		let hostComplete = true;
+	type WalkLink = { readonly dep: DynamicDependency; readonly needsContinuity: boolean };
+	type WalkResult = {
+		readonly path: string;
+		readonly links: readonly WalkLink[];
+		readonly hostComplete: boolean;
+		readonly blocked?: true;
+		readonly lastKind?: "file" | "directory" | "symlink" | "unsupported";
+	};
+	const EMPTY_WALK_LINKS: readonly WalkLink[] = [];
+	const normalizedSourceRoot = isPosix && isNormalizedAbsolutePosix(session.sourceRoot) ? session.sourceRoot : undefined;
+	const sourceRootPrefix = normalizedSourceRoot ? `${normalizedSourceRoot}/` : undefined;
+	const normalizedGitDir =
+		isPosix && session.gitDirectory && isNormalizedAbsolutePosix(session.gitDirectory) ? session.gitDirectory : undefined;
+	const gitDirPrefix = normalizedGitDir ? `${normalizedGitDir}/` : undefined;
+	const normalizedSandboxRoot = isPosix && isNormalizedAbsolutePosix(resolvedSandboxRoot) ? resolvedSandboxRoot : undefined;
+	const sandboxRootPrefix = normalizedSandboxRoot ? `${normalizedSandboxRoot}/` : undefined;
+	const sameSnapshotRoot = Boolean(normalizedSandboxRoot && snapshot.root === normalizedSandboxRoot);
+	const walkFrom = async (
+		startPath: string,
+		pending: string[],
+		initialLinks: readonly WalkLink[],
+		initialHostComplete: boolean,
+		follow: boolean,
+		absent: boolean,
+	): Promise<WalkResult | undefined> => {
+		let links: WalkLink[] | undefined;
+		let current = startPath;
+		let hostComplete = initialHostComplete;
+		let lastKind: "file" | "directory" | "symlink" | "unsupported" | undefined;
 		for (let segment = pending.shift(); segment !== undefined; segment = pending.shift()) {
 			if (segment === "..") {
 				current = path.posix.dirname(current);
+				lastKind = undefined;
 				continue;
 			}
-			let next = path.posix.join(current, segment);
+			let next = current === "/" ? `/${segment}` : `${current}/${segment}`;
 			if (coverage) cover(next, false);
 			// The repository is the workspace's own, mounted read-only (also when reached through the overlay): the host walk captures it.
-			const repository = session.projection.isWorkspacePhysical(next)
-				? session.projection.toLogical(next)
-				: next;
-			const inRepository = session.gitDirectory && pathContains(session.gitDirectory, repository);
+			const isWsPhysical = sandboxRootPrefix
+				? next === normalizedSandboxRoot || next.startsWith(sandboxRootPrefix)
+				: session.projection.isWorkspacePhysical(next);
+			const repository = isWsPhysical ? session.projection.toLogical(next) : next;
+			const inRepository = gitDirPrefix
+				? repository === normalizedGitDir || repository.startsWith(gitDirPrefix)
+				: Boolean(session.gitDirectory && pathContains(session.gitDirectory, repository));
 			if (inRepository) next = repository;
-			const physical =
-				!inRepository && pathContains(session.sourceRoot, next)
-					? session.projection.toPhysical(next)
-					: undefined;
+			let physical: string | undefined;
+			let snapshotRel: string | undefined;
+			if (!inRepository) {
+				if (sourceRootPrefix && sameSnapshotRoot) {
+					if (next === normalizedSourceRoot) {
+						snapshotRel = "";
+						physical = normalizedSandboxRoot;
+					} else if (next.startsWith(sourceRootPrefix)) {
+						snapshotRel = next.slice(sourceRootPrefix.length);
+						physical = `${normalizedSandboxRoot}/${snapshotRel}`;
+					}
+				} else if (pathContains(session.sourceRoot, next)) {
+					physical = session.projection.toPhysical(next);
+					snapshotRel = physical ? relativeFilesystemPath(snapshot.root, physical) : undefined;
+				}
+			}
 			const captured =
 				!physical &&
 				(!containsAnyFilesystemPath(volatilePaths, next) ||
@@ -5578,17 +5648,17 @@ async function captureDependencies(
 					: undefined;
 			if (captured === "denied") return undefined;
 			const entry = physical
-				? snapshot.entries.get(relativeFilesystemPath(snapshot.root, physical)!)
+				? snapshot.entries.get(snapshotRel!)
 				: captured?.link !== undefined
-					? { kind: "symlink", target: captured.link }
+					? { kind: "symlink" as const, target: captured.link }
 					: captured?.info.isDirectory()
-						? { kind: "directory" }
+						? { kind: "directory" as const }
 						: captured?.info.isFile()
-							? { kind: "file" }
+							? { kind: "file" as const }
 							: undefined;
 			if (captured?.info.isDirectory()) hostComplete &&= !!(await hostInput(next));
 			if (entry?.kind === "file" && pending.length)
-				return { path: next, links, hostComplete, blocked: true as const };
+				return { path: next, links: links ?? initialLinks, hostComplete, blocked: true as const, lastKind: "file" };
 			// A failed lookup needs both its original prefixes and the normalized target to retain their observed states.
 			if (absent && pending.includes("..") && entry?.kind !== "symlink") {
 				const prefix = physical
@@ -5615,6 +5685,7 @@ async function captureDependencies(
 			}
 			if (entry?.kind !== "symlink" || (!pending.length && !follow)) {
 				current = next;
+				lastKind = entry?.kind;
 				continue;
 			}
 			let linkNeedsContinuity = false;
@@ -5627,6 +5698,7 @@ async function captureDependencies(
 					parentCheck?.needsContinuity === true || containsAnyFilesystemPath(volatilePaths, next);
 			}
 			const target = entry.target!;
+			links ??= [...initialLinks];
 			if (
 				links.push({
 					dep: {
@@ -5641,8 +5713,49 @@ async function captureDependencies(
 				return undefined;
 			pending.unshift(...target.split("/").filter(Boolean));
 			if (target.startsWith("/")) current = "/";
+			lastKind = undefined;
 		}
-		return { path: current, links, hostComplete };
+		return { path: current, links: links ?? initialLinks, hostComplete, lastKind };
+	};
+	const walkDirResolved = new Map<string, WalkResult | undefined>([
+		["/", { path: "/", links: EMPTY_WALK_LINKS, hostComplete: true, lastKind: "directory" }],
+	]);
+	const walkDir = sharedWalk(async (dir: string): Promise<WalkResult | undefined> => {
+		if (walkDirResolved.has(dir)) return walkDirResolved.get(dir);
+		const lastSlash = dir.lastIndexOf("/");
+		const parentDir = lastSlash === 0 ? "/" : dir.slice(0, lastSlash);
+		const leaf = dir.slice(lastSlash + 1);
+		const parent = walkDirResolved.has(parentDir) ? walkDirResolved.get(parentDir) : await walkDir(parentDir);
+		if (!parent) {
+			walkDirResolved.set(dir, undefined);
+			return undefined;
+		}
+		if (parent.blocked) {
+			walkDirResolved.set(dir, parent);
+			return parent;
+		}
+		if (parent.lastKind === "file") {
+			const blocked = { path: parent.path, links: parent.links, hostComplete: parent.hostComplete, blocked: true as const, lastKind: "file" as const };
+			walkDirResolved.set(dir, blocked);
+			return blocked;
+		}
+		const result = await walkFrom(parent.path, [leaf], parent.links, parent.hostComplete, true, false);
+		walkDirResolved.set(dir, result);
+		return result;
+	});
+	const walk = sharedWalk(async ([logical, follow, absent = false]: readonly [string, boolean, boolean?]) => {
+		if (!absent && isPosix && isNormalizedAbsolutePosix(logical)) {
+			const lastSlash = logical.lastIndexOf("/");
+			const parentDir = lastSlash === 0 ? "/" : logical.slice(0, lastSlash);
+			const leaf = logical.slice(lastSlash + 1);
+			const parent = walkDirResolved.has(parentDir) ? walkDirResolved.get(parentDir) : await walkDir(parentDir);
+			if (!parent) return undefined;
+			if (parent.blocked) return parent;
+			if (parent.lastKind === "file")
+				return { path: parent.path, links: parent.links, hostComplete: parent.hostComplete, blocked: true as const };
+			return walkFrom(parent.path, [leaf], parent.links, parent.hostComplete, follow, false);
+		}
+		return walkFrom("/", logical.split("/").filter(Boolean), EMPTY_WALK_LINKS, true, follow, absent);
 	}, JSON.stringify);
 	const own = new Set([...external.before.keys()].flatMap((target) => [target, path.dirname(target)]));
 	// A lock on a file it made itself no one else could have held; on one that was there, another holder would have refused it.
@@ -5675,17 +5788,22 @@ async function captureDependencies(
 	>();
 	const walkLinksForContinuity: DynamicDependency[] = [];
 	const afterWriteMetadataTargets = new Map<string, string>();
-	const liveInputCandidates: { readonly logical: string; readonly physical: string; readonly expectedDigest: Sha256Digest }[] = [];
+	const liveInputCandidates: {
+		readonly logical: string;
+		readonly physical: string;
+		readonly expectedDigest: Sha256Digest;
+		readonly hostStat?: BigIntStats;
+	}[] = [];
 	const seenLiveInputs = new Set<string>();
 	while (pending.length) {
 		const rawWave = pending.splice(0, pending.length);
 		const wave: typeof rawWave = [];
 		for (const item of rawWave) {
-			if (item.role !== "metadata" || coverage || hasContentAddressed || item.path.split("/").includes("..")) {
+			if (item.role !== "metadata" || coverage || hasContentAddressed || item.path.includes("..")) {
 				wave.push(item);
 				continue;
 			}
-			const observedPath = path.resolve(item.path);
+			const observedPath = resolveFast(item.path);
 			if (containsAnyFilesystemPath(session.deniedPaths, observedPath)) {
 				taints.add("escaped_sandbox");
 				incompleteReasons.add(`denied:${observedPath}`);
@@ -5744,7 +5862,10 @@ async function captureDependencies(
 							filesystemObservationDigest(projected, resolvedDep.fields) === resolvedDep.digest
 						) {
 							taints.add("clock");
-							const nonAtimeFields = fields.filter((field) => field !== "atimeNs");
+							const nonAtimeFields =
+								fields === FILESYSTEM_OBSERVATION_FIELDS
+									? NON_ATIME_OBSERVATION_FIELDS
+									: fields.filter((field) => field !== "atimeNs");
 							resolvedDep = {
 								...resolvedDep,
 								fields: nonAtimeFields,
@@ -5879,18 +6000,30 @@ async function captureDependencies(
 			if (session.projection.isWorkspacePhysical(physical)) {
 				const logical = session.projection.toLogical(physical);
 				add(res.wsDep);
-				if (res.wsDep?.kind === "file" && session.inputs) {
-					const original = session.workspace.baselineFile?.(path.relative(session.sourceRoot, logical));
+				if (res.wsDep?.kind === "file" && session.inputs && !session.inputs.hasSeen(logical)) {
+					const rel = relativeFilesystemPath(session.sourceRoot, logical);
+					const original = rel !== undefined ? session.workspace.baselineFile?.(rel) : undefined;
 					if (original && contentDigest(original.content) === res.wsDep.contentDigest) {
 						session.inputs.remember(logical, original);
 					} else if (
 						!original &&
 						session.workspace.liveSourceIdentity &&
+						session.inputs.remainingEntries > 0 &&
+						session.inputs.remainingBytes > 0 &&
 						!changed.has(logical) &&
 						!seenLiveInputs.has(logical)
 					) {
 						seenLiveInputs.add(logical);
-						liveInputCandidates.push({ logical, physical, expectedDigest: res.wsDep.contentDigest });
+						const hostStat =
+							rel !== undefined && !checkpointWritten.has(logical)
+								? session.workspace.liveOriginalFile?.(rel)
+								: undefined;
+						liveInputCandidates.push({
+							logical,
+							physical,
+							expectedDigest: res.wsDep.contentDigest,
+							...(hostStat ? { hostStat } : {}),
+						});
 					}
 				}
 				continue;
@@ -5913,7 +6046,7 @@ async function captureDependencies(
 				if (interpreter?.startsWith("/")) pending.push({ path: interpreter, role: "executable" });
 		}
 	}
-	if (liveInputCandidates.length) await rememberLiveWorkspaceFiles(session, liveInputCandidates);
+	if (liveInputCandidates.length) await rememberLiveWorkspaceFiles(session, liveInputCandidates, undefined, hostReads);
 	// Capture independent external inputs concurrently, preserving trace order.
 	{
 		const images = await privateInputImages(
