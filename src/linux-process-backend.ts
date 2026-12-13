@@ -128,6 +128,7 @@ import {
 	slash,
 	speculativeTempDir,
 	hasForegroundWork,
+	runDetachedBackground,
 	stableEqual,
 	waitForForegroundDrain,
 	withForegroundPriority,
@@ -1755,7 +1756,7 @@ export class LinuxProcessReuseBackend {
 				const ownedTrace = trace;
 				const ownedFiles = files;
 				this.pendingActorPublicationGates.add(pubGate);
-				const pubTask = withRetainedFilesystemReadView(() => finishObservation())
+				const pubTask = runDetachedBackground(() => withRetainedFilesystemReadView(() => finishObservation()))
 					.catch((error) => {
 						this.setError(undefined, `actor_observation:${errorMessage(error)}`);
 					})
@@ -2115,13 +2116,15 @@ export class LinuxProcessReuseBackend {
 				this.add(session, "fileInputHits", files.hits);
 				const publishSignal = this.actorPublicationController.signal;
 				void this.actorPublications.track(
-					waitForForegroundDrain(publishSignal)
-						.then(() => TimelineInterval.outside(() => owned.publish(undefined, publishSignal).catch(() => 0)))
-						.then((count) => {
-							if (count > 0) this.add(session, "fileInputsPublished", count);
-						})
-						.catch(() => undefined)
-						.finally(() => owned[Symbol.asyncDispose]()),
+					runDetachedBackground(() =>
+						waitForForegroundDrain(publishSignal)
+							.then(() => TimelineInterval.outside(() => owned.publish(undefined, publishSignal).catch(() => 0)))
+							.then((count) => {
+								if (count > 0) this.add(session, "fileInputsPublished", count);
+							})
+							.catch(() => undefined)
+							.finally(() => owned[Symbol.asyncDispose]()),
+					),
 				);
 				return true;
 			};
@@ -2132,19 +2135,21 @@ export class LinuxProcessReuseBackend {
 				const accepted = acceptedReplayTaints();
 				const publishSignal = this.actorPublicationController.signal;
 				void this.actorPublications.track(
-					waitForForegroundDrain(publishSignal)
-						.then(async () => {
-							let publishedAny = false;
-							await this.store.withPublication(async () => {
-								for (const cert of certs) {
-									if (publishSignal.aborted) break;
-									if (await this.planner.publishCompleted(cert, accepted).catch(() => false))
-										publishedAny = true;
-								}
-							});
-							if (publishedAny) this.syncHeldExecFilter();
-						})
-						.catch(() => undefined),
+					runDetachedBackground(() =>
+						waitForForegroundDrain(publishSignal)
+							.then(async () => {
+								let publishedAny = false;
+								await this.store.withPublication(async () => {
+									for (const cert of certs) {
+										if (publishSignal.aborted) break;
+										if (await this.planner.publishCompleted(cert, accepted).catch(() => false))
+											publishedAny = true;
+									}
+								});
+								if (publishedAny) this.syncHeldExecFilter();
+							})
+							.catch(() => undefined),
+					),
 				);
 			};
 			const seal = (_changes: readonly SandboxWorkspaceChange[] = []) => {

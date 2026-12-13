@@ -1498,10 +1498,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 				const dependencies: TimelineDependency[] = [];
 				try {
 					const { output, computation } = await TimelineInterval.measure(
-						() =>
-							nativeEffect !== "unbounded"
-								? withForegroundPriority(() => this.hooks.native(call, key, signal, { inputs: inputs.lookup }, dependencies))
-								: this.hooks.native(call, key, signal, { inputs: inputs.lookup }, dependencies),
+						() => withForegroundPriority(() => this.hooks.native(call, key, signal, { inputs: inputs.lookup }, dependencies)),
 						() => [...dependencies, ...(capture?.computationDependencies ?? [])],
 						{ id, source: "actor_result" },
 					);

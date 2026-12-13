@@ -672,6 +672,11 @@ export async function withoutForegroundPriority<T>(fn: () => Promise<T>): Promis
 	}
 }
 
+/** Run a detached background task outside any inherited foreground priority scope. */
+export function runDetachedBackground<T>(fn: () => Promise<T>): Promise<T> {
+	return foregroundContext.run({ active: false }, fn);
+}
+
 /** Run a background task whose priority can be inherited when a foreground caller awaits it. */
 export function withPromotablePriority<T>(
 	fn: (join: <U>(promise: Promise<U>, signal?: AbortSignal) => Promise<U>) => Promise<T>,
