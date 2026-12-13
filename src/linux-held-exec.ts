@@ -554,7 +554,7 @@ export type HeldExecDecision = {
 					readonly data: Buffer;
 				}[];
 				/** Called only after the native tracer has made original execution impossible. */
-				readonly commit: () => Promise<void>;
+				readonly commit?: () => Promise<void>;
 				readonly adopted?: () => void;
 				readonly exitCode: number;
 				readonly outputStatusFlags?: readonly [number, number];
@@ -970,6 +970,7 @@ export class LinuxHeldExecBoundary {
 				statusText,
 			};
 			barrierUsed = request.probe ? "none" : active.barrier;
+			let deferredBarrier = false;
 			if (request.probe) {
 				const fast = await active.probe?.(heldProcess);
 				active.signal.throwIfAborted();
@@ -984,13 +985,7 @@ export class LinuxHeldExecBoundary {
 				}
 				if (fast?.kind === "replay") {
 					decision = fast;
-					await writeProcessChannel(socket, Buffer.from("B\n"));
-					if ((await readLine(socket)) !== "R") return void socket.end();
-					barrierUsed = active.barrier;
-					active.signal.throwIfAborted();
-					if (fast.verifyAfterBarrier && !(await fast.verifyAfterBarrier())) {
-						return void socket.end("C\n");
-					}
+					deferredBarrier = true;
 				} else {
 					await writeProcessChannel(socket, Buffer.from("B\n"));
 					if ((await readLine(socket)) !== "R") return void socket.end();
@@ -1023,33 +1018,43 @@ export class LinuxHeldExecBoundary {
 						flags.some((v) => !isSafeCount(v, 0, OUTPUT_STATUS_FLAG_MASK) || (v & ~OUTPUT_STATUS_FLAG_MASK) !== 0)))
 			)
 				return void socket.end("C\n");
-			await writeProcessChannel(
-				socket,
+			const header = deferredBarrier ? "Q" : "P";
+			const chunks: Buffer[] = [
 				Buffer.from(
 					flags
-						? `P ${code} ${decision.output.length} ${total} ${flags[0]} ${flags[1]}\n`
-						: `P ${code} ${decision.output.length} ${total}\n`,
+						? `${header} ${code} ${decision.output.length} ${total} ${flags[0]} ${flags[1]}\n`
+						: `${header} ${code} ${decision.output.length} ${total}\n`,
 				),
-			);
+			];
 			for (const event of decision.output) {
-				await writeProcessChannel(socket, Buffer.from(`O ${event.fd} ${event.data.length}\n`));
-				await writeProcessChannel(socket, event.data);
+				chunks.push(Buffer.from(`O ${event.fd} ${event.data.length}\n`), event.data);
 			}
+			await writeProcessChannel(socket, chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks));
 			const acknowledgement = await readLine(socket);
-			if (acknowledgement === "N") return void socket.end();
+			if (deferredBarrier) barrierUsed = active.barrier;
+			if (acknowledgement === "N" || (deferredBarrier && acknowledgement === undefined)) return void socket.end();
 			if (acknowledgement !== "S") throw new Error("held-exec staging was not acknowledged");
+			active.signal.throwIfAborted();
+			if (deferredBarrier && decision.verifyAfterBarrier && !(await decision.verifyAfterBarrier()))
+				return void socket.end("C\n");
 			if (!(await decision.validate())) return void socket.end("C\n");
 			active.signal.throwIfAborted();
 			// This grant owns the observed snapshot. Later source changes cannot alter the staged bytes.
 			// From this point a lost ACK may mean the peer has already armed its exit stub.
 			prepared = true;
-			await writeProcessChannel(socket, Buffer.from("G\n"));
-			if ((await readLine(socket)) !== "A") throw new Error("held-exec adoption was not acknowledged");
-			active.signal.throwIfAborted();
-			await decision.commit();
-			committedAt = performance.now();
-			await writeProcessChannel(socket, Buffer.from("R\n"));
-			if ((await readLine(socket)) !== "D") throw new Error("held-exec adoption completion is unknown");
+			if (decision.commit) {
+				await writeProcessChannel(socket, Buffer.from("G\n"));
+				if ((await readLine(socket)) !== "A") throw new Error("held-exec adoption was not acknowledged");
+				active.signal.throwIfAborted();
+				await decision.commit();
+				committedAt = performance.now();
+				await writeProcessChannel(socket, Buffer.from("R\n"));
+				if ((await readLine(socket)) !== "D") throw new Error("held-exec adoption completion is unknown");
+			} else {
+				await writeProcessChannel(socket, Buffer.from("X\n"));
+				if ((await readLine(socket)) !== "D") throw new Error("held-exec adoption completion is unknown");
+				committedAt = performance.now();
+			}
 			completedAt = performance.now();
 			outcome = "adopted";
 			try {

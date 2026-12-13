@@ -3965,6 +3965,7 @@ export class LinuxProcessReuseBackend {
 			outputStatusFlags: certificate.result.outputStatusFlags,
 			observedMs: certificate.result.observedProcessMs ?? 0,
 			output: loadOutputEvents(artifacts, certificate.result.journal),
+			hasEffects: certificate.result.journal.some((event) => event.kind !== "output"),
 			computation: reusedComputation(certificate, options.acquired),
 			commitEffects: () =>
 				replayFilesystemEffects(
@@ -4258,7 +4259,7 @@ export class LinuxProcessReuseBackend {
 								? { verifyAfterBarrier: AsyncLocalStorage.bind(decision.verifyAfterBarrier) }
 								: {}),
 							validate: AsyncLocalStorage.bind(decision.validate),
-							commit: AsyncLocalStorage.bind(decision.commit),
+							...(decision.commit ? { commit: AsyncLocalStorage.bind(decision.commit) } : {}),
 							adopted: decision.adopted && AsyncLocalStorage.bind(decision.adopted),
 							settle: decision.settle && AsyncLocalStorage.bind(decision.settle),
 						};
@@ -4488,15 +4489,19 @@ export class LinuxProcessReuseBackend {
 				validate: replay.validate,
 				settle,
 				output,
-				commit: async () => {
-					try {
-						process.signal?.throwIfAborted();
-						await replay.commitEffects();
-					} catch (error) {
-						this.setError(undefined, `actor_child_commit:${errorMessage(error)}`);
-						throw error;
-					}
-				},
+				...(replay.hasEffects
+					? {
+							commit: async () => {
+								try {
+									process.signal?.throwIfAborted();
+									await replay.commitEffects();
+								} catch (error) {
+									this.setError(undefined, `actor_child_commit:${errorMessage(error)}`);
+									throw error;
+								}
+							},
+						}
+					: {}),
 				adopted: () => {
 					const binding = acquired.producer?.binding;
 					if (observation && !observation.closed && sameScope(observation.scope, scope)) {

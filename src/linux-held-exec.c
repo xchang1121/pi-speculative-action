@@ -773,6 +773,7 @@ enum {
   TRACER_CMD_RELEASE_BARRIER = 256,
   TRACER_CMD_ACQUIRE_BARRIER = 257,
   TRACER_CMD_SIGNAL_BASE = 512,
+  TRACER_CMD_ARM_AND_RELEASE_BASE = 768,
 };
 
 struct output_event {
@@ -1173,29 +1174,34 @@ static int actor_decision(struct decision_job *job) {
     return -2;
   if (!strcmp(line, "O"))
     return connection;
+  int deferred_barrier = 0;
   if (job->probe) {
-    if (strcmp(line, "B"))
-      return -1;
-    if (request_tracer(job, TRACER_CMD_ACQUIRE_BARRIER) < 0)
-      return -1;
-    if (scan_descriptors(job->pid, 1) != 0) {
-      (void)transfer(connection, "N\n", 2, 1);
-      return -1;
+    if (!strncmp(line, "Q ", 2)) {
+      deferred_barrier = 1;
+    } else {
+      if (strcmp(line, "B"))
+        return -1;
+      if (request_tracer(job, TRACER_CMD_ACQUIRE_BARRIER) < 0)
+        return -1;
+      if (scan_descriptors(job->pid, 1) != 0) {
+        (void)transfer(connection, "N\n", 2, 1);
+        return -1;
+      }
+      if (transfer(connection, "R\n", 2, 1) < 0 || read_line(connection, line, sizeof(line)) < 0)
+        return -1;
+      if (!strcmp(line, "C"))
+        return -1;
+      if (!strcmp(line, "F"))
+        return -2;
+      if (!strcmp(line, "O"))
+        return connection;
     }
-    if (transfer(connection, "R\n", 2, 1) < 0 || read_line(connection, line, sizeof(line)) < 0)
-      return -1;
-    if (!strcmp(line, "C"))
-      return -1;
-    if (!strcmp(line, "F"))
-      return -2;
-    if (!strcmp(line, "O"))
-      return connection;
   }
   unsigned code;
   size_t total;
   unsigned flags1 = 0, flags2 = 0;
   int consumed = 0;
-  if (strncmp(line, "P ", 2))
+  if (!deferred_barrier && strncmp(line, "P ", 2))
     goto decline;
   if (sscanf(line + 2, "%u %u %zu %u %u%n", &code, &job->count, &total, &flags1, &flags2, &consumed) == 5 &&
       line[2 + consumed] == '\0') {
@@ -1212,16 +1218,6 @@ static int actor_decision(struct decision_job *job) {
   }
   if (code > 255 || job->count > PI_HELD_OUTPUT_EVENTS || total > PI_HELD_OUTPUT_BYTES)
     goto decline;
-  if (job->has_output_flags) {
-    /* Status-flag replay must mutate the tracee's shared OFDs via pidfd_getfd; decline otherwise. */
-    for (unsigned fd = 1; fd <= 2; fd++) {
-      pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, NULL);
-      job->outputs[fd] = duplicate_tracee_fd(job, fd);
-      pthread_setcancelstate(PTHREAD_CANCEL_ENABLE, NULL);
-      if (job->outputs[fd] < 0)
-        goto decline;
-    }
-  }
   job->events = calloc(job->count + 1, sizeof(*job->events));
   if (!job->events)
     goto decline;
@@ -1232,13 +1228,6 @@ static int actor_decision(struct decision_job *job) {
         sscanf(line, "O %u %zu", &event->fd, &event->length) != 2 ||
         (event->fd != 1 && event->fd != 2) || event->length > total - received)
       goto decline;
-    if (job->outputs[event->fd] < 0) {
-      pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, NULL);
-      job->outputs[event->fd] = open_tracee_output(job, event->fd);
-      pthread_setcancelstate(PTHREAD_CANCEL_ENABLE, NULL);
-      if (job->outputs[event->fd] < 0)
-        goto decline;
-    }
     if (event->length && (!(event->data = malloc(event->length)) ||
                           transfer(connection, event->data, event->length, 0) < 0))
       goto decline;
@@ -1246,16 +1235,54 @@ static int actor_decision(struct decision_job *job) {
   }
   if (received != total)
     goto decline;
-  if (transfer(connection, "S\n", 2, 1) < 0 || read_line(connection, line, sizeof(line)) < 0 ||
-      strcmp(line, "G"))
+  if (deferred_barrier) {
+    if (request_tracer(job, TRACER_CMD_ACQUIRE_BARRIER) < 0)
+      goto decline;
+    if (scan_descriptors(job->pid, 1) != 0)
+      goto decline;
+  }
+  if (job->has_output_flags) {
+    /* Status-flag replay must mutate the tracee's shared OFDs via pidfd_getfd; decline otherwise. */
+    for (unsigned fd = 1; fd <= 2; fd++) {
+      pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, NULL);
+      job->outputs[fd] = duplicate_tracee_fd(job, fd);
+      pthread_setcancelstate(PTHREAD_CANCEL_ENABLE, NULL);
+      if (job->outputs[fd] < 0)
+        goto decline;
+    }
+  }
+  for (unsigned index = 0; index < job->count; index++) {
+    unsigned fd = job->events[index].fd;
+    if (job->outputs[fd] < 0) {
+      pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, NULL);
+      job->outputs[fd] = open_tracee_output(job, fd);
+      pthread_setcancelstate(PTHREAD_CANCEL_ENABLE, NULL);
+      if (job->outputs[fd] < 0)
+        goto decline;
+    }
+  }
+  if (transfer(connection, "S\n", 2, 1) < 0 || read_line(connection, line, sizeof(line)) < 0)
     return -1;
-  if (request_tracer(job, 125) < 0)
-    return -2;
-  if (transfer(connection, "A\n", 2, 1) < 0 || read_line(connection, line, sizeof(line)) < 0 ||
-      strcmp(line, "R"))
-    return -2;
-  if (job->release_barrier && request_tracer(job, TRACER_CMD_RELEASE_BARRIER) < 0)
-    return -2;
+  if (!strcmp(line, "X")) {
+    if (!job->count && !job->has_output_flags) {
+      if (request_tracer(job, TRACER_CMD_ARM_AND_RELEASE_BASE + code) < 0 ||
+          transfer(connection, "D\n", 2, 1) < 0)
+        return -2;
+      return -1;
+    }
+    if (request_tracer(job, TRACER_CMD_ARM_AND_RELEASE_BASE + 125u) < 0)
+      return -2;
+  } else if (!strcmp(line, "G")) {
+    if (request_tracer(job, 125) < 0)
+      return -2;
+    if (transfer(connection, "A\n", 2, 1) < 0 || read_line(connection, line, sizeof(line)) < 0 ||
+        strcmp(line, "R"))
+      return -2;
+    if (job->release_barrier && request_tracer(job, TRACER_CMD_RELEASE_BARRIER) < 0)
+      return -2;
+  } else {
+    return -1;
+  }
   for (unsigned index = 0; index < job->count; index++) {
     struct output_event *event = &job->events[index];
     if (transfer(job->outputs[event->fd], event->data, event->length, 1) < 0) {
@@ -1358,6 +1385,20 @@ static int advance_decision(struct traced_process *item, int descriptors, pid_t 
       if (*barrier == item->pid)
         *barrier = 0;
       reply = 'Y';
+    } else if (code >= TRACER_CMD_ARM_AND_RELEASE_BASE &&
+               code <= TRACER_CMD_ARM_AND_RELEASE_BASE + 255u) {
+      item->armed = 1;
+      if (replace_with_exit(item->pid, code - TRACER_CMD_ARM_AND_RELEASE_BASE) < 0) {
+        reply = 'N';
+      } else {
+        if (descriptors) {
+          item->pending = 0;
+          item->awaiting_barrier = 0;
+          if (*barrier == item->pid)
+            *barrier = 0;
+        }
+        reply = 'Y';
+      }
     } else if (code == TRACER_CMD_SIGNAL_BASE + SIGPIPE && item->armed) {
       reply = kill(item->pid, SIGPIPE) < 0 ? 'N' : 'Y';
     } else {
