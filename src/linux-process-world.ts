@@ -193,24 +193,6 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 			readonly permissionKey: string;
 		}
 	>();
-	const describeWholeCommand = (
-		whole: import("./linux-process-backend.ts").WholeCommandObservation,
-		permission: ActionKey,
-	): ExecutionOperationBinding =>
-		Object.freeze({
-			backend: "linux_process_reuse",
-			identity: `whole:${permission.hash}`,
-			permissionHash: permission.hash,
-			semantics: Object.freeze({
-				effect: "unbounded" as const,
-				requirements: UNRESTRICTED_PROCESS_EFFECTS,
-			}),
-			available: true,
-			executionMs: whole.durationMs,
-			wholeAction: true as const,
-			readPaths: whole.readPaths,
-			writtenPaths: whole.writtenPaths,
-		});
 	const describeOperation = (binding: ProcessExecutionBinding, permission: ActionKey) => {
 		const reference = new WeakRef(binding);
 		const descriptor = Object.freeze({
@@ -268,13 +250,8 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 						backend.observeBindings(
 							scope,
 							() => (enabled && cwd ? backend.observeNative(cwd, scope, signal, execute) : execute()),
-							(bindings, computations, wholeCommand) => {
-								const described = action
-									? [
-											...(wholeCommand ? [describeWholeCommand(wholeCommand, action)] : []),
-											...bindings.map((binding) => describeOperation(binding, action)),
-										]
-									: [];
+							(bindings, computations) => {
+								const described = action ? bindings.map((binding) => describeOperation(binding, action)) : [];
 								observe(described, computations);
 							},
 							learn,
@@ -474,12 +451,7 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 								operations: Object.freeze(
 									options.completedOnly
 										? []
-										: [
-												...(!operation && session!.wholeCommandObservation()
-													? [describeWholeCommand(session!.wholeCommandObservation()!, context.action)]
-													: []),
-												...session!.executionBindings().map((binding) => describeOperation(binding, context.action)),
-											],
+										: session!.executionBindings().map((binding) => describeOperation(binding, context.action)),
 								),
 								commit: () => {
 									if (operation) throw new Error("internal process output cannot commit an enclosing tool");
