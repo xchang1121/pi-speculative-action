@@ -1,7 +1,7 @@
 import type { BigIntStats } from "node:fs";
 import { lstat } from "node:fs/promises";
 import path from "node:path";
-import { speculativeConfig } from "./config-schema.ts";
+import { DEFAULT_SPECULATIVE_CONFIG, speculativeConfig } from "./config-schema.ts";
 import {
 	composeUnixTimestampNs,
 	FILESYSTEM_OBSERVATION_FIELDS,
@@ -212,10 +212,10 @@ type BinaryRecord = {
 	start: number;
 	order: number;
 	name: string;
-	args: bigint[];
+	args: readonly bigint[];
 	layout: number;
 	operands: (string | undefined)[];
-	anchors: (FileIdentity | undefined)[];
+	anchors: readonly (FileIdentity | undefined)[];
 	resolved: { path: string; file?: FileIdentity }[];
 	result?: number;
 	file?: FileIdentity;
@@ -313,8 +313,27 @@ function* executionFrames(chunks: Iterable<Buffer>, maxBody: number) {
 	}
 	if (carry) throw new Error("truncated execution record");
 }
+const EMPTY_ARGS: readonly bigint[] = Object.freeze([]);
+const EMPTY_ANCHORS: readonly (FileIdentity | undefined)[] = Object.freeze([]);
+const EMPTY_OPERANDS = Object.freeze([]) as unknown as (string | undefined)[];
+const EMPTY_RESOLVED = Object.freeze([]) as unknown as { path: string; file?: FileIdentity }[];
+const GLOBAL_TRACE_RECORD_MULTIPLIER = 2;
+let liveTraceRecords = 0;
+const traceRecordFinalizer = new FinalizationRegistry<{ count: number }>((token) => {
+	if (token.count) {
+		liveTraceRecords = Math.max(0, liveTraceRecords - token.count);
+		token.count = 0;
+	}
+});
 export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: string) {
 	const journal: BinaryRecord[] = [];
+	const accounting = { count: 0 };
+	const releaseAccounting = () => {
+		if (accounting.count) {
+			liveTraceRecords = Math.max(0, liveTraceRecords - accounting.count);
+			accounting.count = 0;
+		}
+	};
 	const unsupportedCalls = new Map<bigint, { name?: string }>();
 	const calls = new Map<bigint, BinaryRecord>();
 	const executing = new Map<number, BinaryRecord>();
@@ -340,6 +359,7 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 	};
 	const fail = (error: unknown): never => {
 		journal.length = 0;
+		releaseAccounting();
 		unsupportedCalls.clear();
 		calls.clear();
 		executing.clear();
@@ -421,7 +441,11 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 			return;
 		}
 		const append = (name: string): BinaryRecord => {
-			if (journal.length >= processReuse.maxTraceRecords) throw new Error("execution_record_limit");
+			const globalTraceRecordLimit =
+				Math.max(processReuse.maxTraceRecords, DEFAULT_SPECULATIVE_CONFIG.processReuse.maxTraceRecords) *
+				GLOBAL_TRACE_RECORD_MULTIPLIER;
+			if (journal.length >= processReuse.maxTraceRecords || liveTraceRecords >= globalTraceRecordLimit)
+				throw new Error("execution_record_limit");
 			const record: BinaryRecord = {
 				pid,
 				start: stamp,
@@ -429,12 +453,14 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 				at: epoch + stamp,
 				name,
 				layout: 0,
-				args: [],
-				anchors: [],
-				operands: [],
-				resolved: [],
+				args: EMPTY_ARGS,
+				anchors: EMPTY_ANCHORS,
+				operands: EMPTY_OPERANDS,
+				resolved: EMPTY_RESOLVED,
 			};
 			journal.push(record);
+			accounting.count++;
+			liveTraceRecords++;
 			return record;
 		};
 		if (kind === 26 || kind === 27) {
@@ -515,14 +541,16 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 			return;
 		}
 		if (kind === 17 || kind === 18) {
+			if (record.operands === EMPTY_OPERANDS) record.operands = [];
 			record.operands[kind - 17] = pathname(body);
 			record.pathErrors = (record.pathErrors ?? 0) & ~(1 << (kind - 17));
-		} else if (kind === 23 && size > 24)
+		} else if (kind === 23 && size > 24) {
+			if (record.resolved === EMPTY_RESOLVED) record.resolved = [];
 			record.resolved.push({
 				path: physicalName(pathname(body.subarray(24)), privateUpper),
 				file: identity(body, 0),
 			});
-		else if (kind === 22 && size >= 2) {
+		} else if (kind === 22 && size >= 2) {
 			record.addressFamily = body.readUInt16LE();
 			if (record.addressFamily === 1) {
 				const end = body.indexOf(0, 2);
@@ -597,7 +625,7 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 			complete(id, record);
 		} else throw new Error("unexpected execution frame " + kind);
 	};
-	return {
+	const api = {
 		journal,
 		get inputs(): ReadonlyMap<string, ReturnType<typeof inputs.get>> {
 			if (failure) throw failure;
@@ -640,6 +668,7 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 		},
 		clear() {
 			journal.length = 0;
+			releaseAccounting();
 			unsupportedCalls.clear();
 			calls.clear();
 			executing.clear();
@@ -647,6 +676,8 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 			inputFrames.clear();
 		},
 	};
+	traceRecordFinalizer.register(api, accounting);
+	return api;
 }
 
 function nativeStatObservation(bytes: Buffer, extended: boolean): StatObservation {
@@ -1112,6 +1143,18 @@ export function traceTail(
 			closed = true;
 			await reading?.catch(() => undefined);
 			await queued?.catch(() => undefined);
+			files.clear();
+			parents.clear();
+			replaced.clear();
+			seen.clear();
+			writes.length = 0;
+			cwds.clear();
+			names.clear();
+			members.clear();
+			pending.clear();
+			liveStats.clear();
+			liveStatsByPath.clear();
+			selfRelatimeKeys.clear();
 		},
 	};
 	return tail;
