@@ -737,10 +737,6 @@ export interface ExecutionResourceContext {
 	readonly onUnadoptable?: (reason: string, options?: { readonly continuePartial?: boolean }) => void;
 	/** Optional lifecycle hook: register a watcher activated while an Actor is waiting to adopt this run. */
 	readonly onActorWait?: (watch: (signal: AbortSignal) => (() => void) | void) => void;
-	/** Optional lifecycle hook: register an active join watcher (priority boost + physical stall detection) while Actor awaits this run. */
-	readonly onActorJoin?: (watch: (signal: AbortSignal) => (() => void) | void) => void;
-	/** Optional lifecycle hook: reports whether this running branch has passed sandbox setup and is actively executing tool work. */
-	readonly onJoinReady?: (check: () => boolean) => void;
 }
 /** Input-only owners omit output and can serve proven queries, never the source action's result or effects. */
 export type WorldOutput<Output> =

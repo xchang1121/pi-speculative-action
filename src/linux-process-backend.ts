@@ -1946,7 +1946,7 @@ export class LinuxProcessReuseBackend {
 			: undefined;
 	}
 	async open(
-		input: Pick<ExecutionResourceContext, "onOperationAdopted" | "acceptOperationScope" | "onUnadoptable" | "onActorWait" | "onActorJoin" | "onJoinReady"> & {
+		input: Pick<ExecutionResourceContext, "onOperationAdopted" | "acceptOperationScope" | "onUnadoptable" | "onActorWait"> & {
 			readonly adoptable?: boolean;
 			readonly inputs?: ResourceObjectInputs;
 			readonly takeInputs?: () => ResourceObjectInputs | undefined;
@@ -2479,11 +2479,6 @@ export class LinuxProcessReuseBackend {
 			resources,
 			privateStructure,
 		};
-		input.onJoinReady?.(() => {
-			if (session.signal.aborted || !session.adoptable || session.incompleteReasons.size > 0) return false;
-			const p = domain.progress();
-			return Boolean(p && (p.procs > 0 || p.cpuUsec > 0n));
-		});
 		input.onActorWait?.((waitSignal) =>
 			watchLiveAdoptability(
 				() => !waitSignal.aborted && !session.signal.aborted && session.incompleteReasons.size === 0,
@@ -2497,54 +2492,6 @@ export class LinuxProcessReuseBackend {
 				waitSignal,
 			),
 		);
-		input.onActorJoin?.((joinSignal) => {
-			if (joinSignal.aborted || session.signal.aborted) return;
-			domain.priority(true);
-			let lastProgressAt = performance.now();
-			let lastCpu: bigint | undefined;
-			let lastIo: bigint | undefined;
-			let lastProcs: number | undefined;
-			const stopWatch = watchLiveAdoptability(
-				() => !joinSignal.aborted && !session.signal.aborted && session.incompleteReasons.size === 0,
-				async () => {
-					for (const watcher of [...session.liveAdoptability]) {
-						const reason = await watcher.probe();
-						if (reason) return markSessionUnadoptable(session, reason), true;
-					}
-					const p = domain.progress();
-					if (p) {
-						const now = performance.now();
-						if (
-							lastCpu === undefined ||
-							lastIo === undefined ||
-							lastProcs === undefined ||
-							p.cpuUsec > lastCpu ||
-							p.ioBytes > lastIo ||
-							p.procs !== lastProcs
-						) {
-							lastCpu = p.cpuUsec;
-							lastIo = p.ioBytes;
-							lastProcs = p.procs;
-							lastProgressAt = now;
-						} else if (
-							p.procs > 0 &&
-							now - lastProgressAt >= speculativeConfig().processReuse.joinStallWindowMs
-						) {
-							markSessionUnadoptable(session, "process_stalled");
-							controller.abort(new Error("process_stalled"));
-							return true;
-						}
-					}
-					return false;
-				},
-				joinSignal,
-				true,
-			);
-			return () => {
-				stopWatch();
-				domain.priority(false);
-			};
-		});
 		return { session, ready, readyAt, controller };
 	}
 	dispose(): Promise<void> {
@@ -4816,12 +4763,11 @@ function watchLiveAdoptability(
 	active: () => boolean,
 	probe: () => Promise<boolean>,
 	signal?: AbortSignal,
-	allowDuringForeground = false,
 ): () => void {
 	let stopped = !active();
 	let checking = false;
 	const tick = () => {
-		if (stopped || checking || (!allowDuringForeground && hasForegroundWork()) || !active()) return;
+		if (stopped || checking || hasForegroundWork() || !active()) return;
 		checking = true;
 		void probe().then((hit) => { if (hit) stop(); }).finally(() => { checking = false; });
 	};

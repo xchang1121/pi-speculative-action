@@ -14,9 +14,7 @@ enum pi_domain_operation {
   PI_DOMAIN_CHANGES,
   PI_DOMAIN_TRACE = 11,
   PI_DOMAIN_EVENTS,
-  PI_DOMAIN_ADMIT,
-  PI_DOMAIN_PRIORITY,
-  PI_DOMAIN_PROGRESS
+  PI_DOMAIN_ADMIT
 };
 struct pi_domain_packet {
   unsigned int operation;

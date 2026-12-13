@@ -324,9 +324,6 @@ interface Entry<Output> extends CandidateStoreEntry {
 	unadoptable?: string;
 	join?: <U>(promise: Promise<U>, signal?: AbortSignal) => Promise<U>;
 	actorWaitWatch?: (signal: AbortSignal) => (() => void) | void;
-	actorJoinWatch?: (signal: AbortSignal) => (() => void) | void;
-	joinReady?: () => boolean;
-	joinAborts?: Set<AbortController>;
 	liveWatch?: () => void;
 	disposed?: boolean;
 	inputSource?: object;
@@ -910,9 +907,6 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 								onUnadoptable: (reason, options) => {
 									if (entry.work.controller.signal.aborted) return;
 									entry.unadoptable ??= reason;
-									if (entry.joinAborts?.size) {
-										for (const ctrl of [...entry.joinAborts]) ctrl.abort(new Error(reason));
-									}
 									if (options?.continuePartial && this.hasPartialOutputs(entry)) {
 										entry.partialOnly = true;
 										this.syncLiveWatch(entry);
@@ -929,12 +923,6 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 								onActorWait: (watch) => {
 									entry.actorWaitWatch = watch;
 									this.syncLiveWatch(entry);
-								},
-								onActorJoin: (watch) => {
-									entry.actorJoinWatch = watch;
-								},
-								onJoinReady: (check) => {
-									entry.joinReady = check;
 								},
 							},
 							parent,
@@ -1025,7 +1013,6 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 						});
 					continue;
 				}
-				let actorJoiningExclusive = false;
 				if (actor) {
 					if (entry.route.reuse === "exclusive_branch" && entry.route.adoptable?.() === false) {
 						if (entry.phase === "running" && !this.hasParentUsers(entry)) entry.work.controller.abort();
@@ -1038,16 +1025,8 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 						});
 						continue;
 					}
-					const canJoinActiveExclusive =
-						entry.work.execution.status === "running" &&
-						entry.route.reuse === "exclusive_branch" &&
-						entry.route.separateAuthoritative !== true &&
-						match.kind === "exact" &&
-						!entry.unadoptable &&
-						entry.joinReady?.() === true;
 					if (
 						entry.work.execution.status === "running" &&
-						!canJoinActiveExclusive &&
 						((entry.route.reuse === "exclusive_branch" && effect !== "workspace_mutation") ||
 							(actor && entry.route.separateAuthoritative === true))
 					) {
@@ -1067,47 +1046,13 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 						}
 						continue;
 					}
-					actorJoiningExclusive = canJoinActiveExclusive;
 					lease = entry.work.acquire(this.nextID());
 					if (!lease) continue;
 				}
-				let waiting: Awaited<ReturnType<typeof waitForCompletion<Awaited<typeof entry.work.completion>>>>;
-				if (actorJoiningExclusive) {
-					const joinController = new AbortController();
-					const onOuterAbort = () => joinController.abort(signal.reason);
-					if (signal.aborted) joinController.abort(signal.reason);
-					else signal.addEventListener("abort", onOuterAbort, { once: true });
-					(entry.joinAborts ??= new Set()).add(joinController);
-					const stopJoinWatch = entry.actorJoinWatch?.(joinController.signal);
-					try {
-						waiting = await waitForCompletion(
-							entry.join ? entry.join(entry.work.completion, joinController.signal) : entry.work.completion,
-							joinController.signal,
-						);
-					} finally {
-						stopJoinWatch?.();
-						entry.joinAborts?.delete(joinController);
-						signal.removeEventListener("abort", onOuterAbort);
-					}
-					if (joinController.signal.aborted && !signal.aborted) {
-						if (!this.hasPartialOutputs(entry) && !this.hasParentUsers(entry))
-							entry.work.controller.abort();
-						skipped?.add(entry);
-						if (entry.unadoptable) {
-							this.hooks.rejection?.(call, {
-								candidateID: entry.id,
-								match,
-								cause: cause("freshness", "process_provenance_indeterminate", entry.unadoptable),
-							});
-						}
-						continue;
-					}
-				} else {
-					waiting = await waitForCompletion(
-						entry.join ? entry.join(entry.work.completion, signal) : entry.work.completion,
-						signal,
-					);
-				}
+				const waiting = await waitForCompletion(
+					entry.join ? entry.join(entry.work.completion, signal) : entry.work.completion,
+					signal,
+				);
 				if (waiting.status !== "completed" || waiting.value.status !== "succeeded" || signal.aborted)
 					continue;
 				const execution = waiting.value;
