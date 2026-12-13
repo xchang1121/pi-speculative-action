@@ -305,6 +305,17 @@ export function sealArtifactImage(fd: number, seal = false): boolean {
 	request.writeInt32LE(Number(seal), 4);
 	return nativeFilesystem?.(-14, request) === 1;
 }
+/** Return kernel listxattr/llistxattr byte count (`>= 0`) or `-errno` (`< 0`), or `undefined` if unavailable. */
+export function nativeListXattrSize(target: string, follow = false): number | undefined {
+	if (!nativeFilesystem || !target || target.includes("\0")) return undefined;
+	const pathBytes = Buffer.byteLength(target);
+	const request = Buffer.allocUnsafe(pathBytes + 2);
+	request[0] = follow ? 1 : 0;
+	request.write(target, 1, pathBytes, "utf8");
+	request[pathBytes + 1] = 0;
+	const value = nativeFilesystem(-22, request);
+	return typeof value === "number" ? value : undefined;
+}
 /** Fast-path creation of a kernel-sealed in-memory artifact image directly from an owned RAM buffer. */
 export async function createSealedArtifactImage(bytes: Buffer): Promise<{
 	readonly handle: FilesystemObjectHandle;

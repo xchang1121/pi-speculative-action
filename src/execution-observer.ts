@@ -61,6 +61,12 @@ export interface ExecutionObservation {
 		readonly path: string;
 		readonly exclusive: boolean;
 	}[];
+	/** Successful xattr writes whose surviving files must be proven xattr-free (e.g. minimal POSIX ACL -> mode only). */
+	readonly deferredXattrWrites?: readonly {
+		readonly name: string;
+		readonly target: string;
+		readonly follow: boolean;
+	}[];
 }
 export interface ExecutionObservationOptions {
 	/** Authenticated host subcomputation channel; its input evidence is imported by the caller. */
@@ -799,7 +805,7 @@ function writesFile(record: BinaryRecord) {
 const OVERLAY_SEMANTIC_ERRNOS: readonly number[] = [-18, -95, -38];
 const discardDevices = new Map([["/dev/null", 3n], ["/dev/zero", 5n], ["/dev/full", 7n]]);
 const writeCalls = new Set(
-	"truncate ftruncate rename renameat renameat2 link linkat symlink symlinkat mknod mknodat unlink unlinkat mkdir mkdirat rmdir utime utimes utimensat futimesat chmod fchmod fchmodat fchmodat2 chown lchown fchown fchownat descriptor_write write writev pwrite64 pwritev pwritev2 fallocate sendfile copy_file_range splice tee mmap".split(
+	"truncate ftruncate rename renameat renameat2 link linkat symlink symlinkat mknod mknodat unlink unlinkat mkdir mkdirat rmdir utime utimes utimensat futimesat chmod fchmod fchmodat fchmodat2 chown lchown fchown fchownat setxattr lsetxattr fsetxattr descriptor_write write writev pwrite64 pwritev pwritev2 fallocate sendfile copy_file_range splice tee mmap".split(
 		" ",
 	),
 );
@@ -1043,7 +1049,8 @@ export function traceTail(
 				record.unsupported ||
 				(isUnmodeledSyscall(record) &&
 					!(record.name === "io_uring_setup" && record.result === -1) &&
-					!isSafeEmptyXattrRead(record)) ||
+					!isSafeEmptyXattrRead(record) &&
+					!isDeferrableXattrWrite(record)) ||
 				fileIoctl(record) ||
 				(ok && unsafeCalls.has(record.name)) ||
 				(semanticRoots.length > 0 &&
@@ -1199,7 +1206,7 @@ export function traceTail(
 	return tail;
 }
 const unsafeCalls = new Set(
-	"mount umount2 move_mount pivot_root chroot setns unshare io_uring_setup io_submit setxattr lsetxattr fsetxattr removexattr lremovexattr fremovexattr".split(
+	"mount umount2 move_mount pivot_root chroot setns unshare io_uring_setup io_submit removexattr lremovexattr fremovexattr".split(
 		" ",
 	),
 );
@@ -1226,6 +1233,7 @@ const unmodeled = new Set(
 );
 const XATTR_LIST_CALLS = new Set(["listxattr", "llistxattr", "flistxattr"]);
 const XATTR_GET_CALLS = new Set(["getxattr", "lgetxattr", "fgetxattr"]);
+const XATTR_SET_CALLS = new Set(["setxattr", "lsetxattr", "fsetxattr"]);
 const XATTR_WRITE_CALLS = new Set(["setxattr", "lsetxattr", "fsetxattr", "removexattr", "lremovexattr", "fremovexattr"]);
 const XATTR_EMPTY_OR_UNSUPPORTED_RESULTS = new Set([0, -2, -20, -38, -95]);
 const XATTR_GET_EMPTY_OR_UNSUPPORTED_RESULTS = new Set([-61, -2, -20, -38, -95]);
@@ -1234,6 +1242,11 @@ function isSafeEmptyXattrRead(record: BinaryRecord): boolean {
 	if (XATTR_LIST_CALLS.has(record.name)) return XATTR_EMPTY_OR_UNSUPPORTED_RESULTS.has(record.result);
 	if (XATTR_GET_CALLS.has(record.name)) return XATTR_GET_EMPTY_OR_UNSUPPORTED_RESULTS.has(record.result);
 	return false;
+}
+function isDeferrableXattrWrite(record: BinaryRecord): boolean {
+	if (record.result === undefined) return false;
+	if (record.result === -38 || record.result === -95) return XATTR_WRITE_CALLS.has(record.name);
+	return record.result === 0 && XATTR_SET_CALLS.has(record.name);
 }
 function isUnmodeledSyscall(record: BinaryRecord): boolean {
 	return unmodeled.has(record.name) || (record.name === "fallocate" && (record.args[1] ?? 0n) !== 0n);
@@ -1532,6 +1545,7 @@ export async function observeExecution(
 	let controlledSocketUsed = false;
 	const streamFlags = new Map(options.outputEndpoints?.map((name, i) => [name, options.outputFlags?.[i]]));
 	const deferredEmptyXattrs: Array<{ readonly name: string; readonly target: string; readonly follow: boolean }> = [];
+	const deferredXattrWrites: Array<{ readonly name: string; readonly target: string; readonly follow: boolean }> = [];
 	const projectedPids = new Set<number>();
 	const commRenamedPids = new Set<number>();
 	const claimedRestoredExecs = new Set<bigint>();
@@ -1813,9 +1827,11 @@ export async function observeExecution(
 		const isXattrList = XATTR_LIST_CALLS.has(name);
 		const isXattrGet = XATTR_GET_CALLS.has(name);
 		const isUnsupportedXattrWrite = XATTR_WRITE_CALLS.has(name) && (result === -38 || result === -95);
-		const xattrWriteTarget = isUnsupportedXattrWrite
-			? (paths?.[0] ?? (name === "fsetxattr" || name === "fremovexattr" ? opened.get(objectKey(file) ?? "") : undefined))
-			: undefined;
+		const isOkXattrSet = XATTR_SET_CALLS.has(name) && ok;
+		const xattrWriteTarget =
+			isUnsupportedXattrWrite || isOkXattrSet
+				? (paths?.[0] ?? (name === "fsetxattr" || name === "fremovexattr" ? opened.get(objectKey(file) ?? "") : undefined))
+				: undefined;
 		if (isXattrList || isXattrGet) {
 			if (result === -2 || result === -20) {
 				// Absence / ENOTDIR lookup failure falls through to normal path failure recording.
@@ -1840,6 +1856,13 @@ export async function observeExecution(
 			}
 		} else if (isUnsupportedXattrWrite) {
 			// A failed ENOSYS/EOPNOTSUPP xattr write leaves filesystem state unchanged; keep the overlay semantic check below.
+		} else if (isOkXattrSet) {
+			if (!xattrWriteTarget) {
+				unsupported(name);
+			} else if (!ephemeral?.has(xattrWriteTarget)) {
+				// Defer proof until post-execution capture verifies every surviving file is xattr-free (e.g. minimal POSIX ACL -> mode only).
+				deferredXattrWrites.push({ name, target: xattrWriteTarget, follow: name !== "lsetxattr" });
+			}
 		} else if (
 			isUnmodeledSyscall(record) ||
 			(name === "fallocate" &&
@@ -2105,6 +2128,7 @@ export async function observeExecution(
 		written: [...written].sort(),
 		external: [...external].sort(),
 		locks: [...locks].map(([path, exclusive]) => ({ path, exclusive })),
+		...(deferredXattrWrites.length ? { deferredXattrWrites } : {}),
 	};
 }
 

@@ -21,7 +21,7 @@ import {
 	speculativeTempDir,
 } from "./primitives.ts";
 import { waitForCompletion } from "./runtime-lifecycle.ts";
-const OVERLAY_OPTIONS_EPOCH = "fuse-overlayfs-hardlinks-cow";
+const OVERLAY_OPTIONS_EPOCH = "fuse-overlayfs-lazy-hardlinks-cow";
 const OVERLAY_UNMOUNT_MAX_BACKOFF_MS = 100;
 export interface LinuxOverlayfsOptions {
 	readonly overlayfsBinary?: string;
@@ -167,6 +167,7 @@ export async function mountLinuxOverlayfs(input: {
 	readonly lowerRoot: string;
 	readonly extraLowerDirs?: readonly string[];
 	readonly privateRoot: string;
+	readonly preserveHardlinks?: boolean;
 	readonly options?: LinuxOverlayfsOptions;
 	readonly capabilityRegistry: LinuxOverlayfsCapabilityRegistry;
 }): Promise<LinuxOverlayfsMount> {
@@ -300,10 +301,19 @@ async function startLinuxOverlayfs(
 		readonly privateRoot: string;
 		readonly lowerRoot: string;
 		readonly extraLowerDirs?: readonly string[];
+		readonly preserveHardlinks?: boolean;
 		readonly onDegraded?: (detail: string) => void;
 	},
 ): Promise<LinuxOverlayfsMount> {
-	const { privateRoot, lowerRoot, extraLowerDirs = [], binary, fusermountBinary, onDegraded } = input;
+	const {
+		privateRoot,
+		lowerRoot,
+		extraLowerDirs = [],
+		preserveHardlinks = true,
+		binary,
+		fusermountBinary,
+		onDegraded,
+	} = input;
 	const root = path.join(privateRoot, "workspace");
 	const upperRoot = path.join(privateRoot, "upper");
 	const workRoot = path.join(privateRoot, "work");
@@ -315,14 +325,12 @@ async function startLinuxOverlayfs(
 	if (!backing.every((directory) => directory.isDirectory() && directory.dev === backing[0]!.dev))
 		throw new Error("OverlayFS lower, upper, and work roots must share one backing filesystem");
 	if ((backing[0]!.mode & 0o7777) !== (backing[1]!.mode & 0o7777)) await chmod(upperRoot, backing[0]!.mode & 0o7777);
+	const mountOpts = preserveHardlinks
+		? `clone_fd,preserve_hardlinks,lowerdir=${lowerDirs.join(":")},upperdir=${upperRoot},workdir=${workRoot}`
+		: `clone_fd,lowerdir=${lowerDirs.join(":")},upperdir=${upperRoot},workdir=${workRoot}`;
 	const child = spawn(
 		binary,
-		[
-			"-f",
-			"-o",
-			`clone_fd,preserve_hardlinks,lowerdir=${lowerDirs.join(":")},upperdir=${upperRoot},workdir=${workRoot}`,
-			root,
-		],
+		["-f", "-o", mountOpts, root],
 		{ stdio: ["ignore", "pipe", "pipe"] },
 	);
 	let processError: Error | undefined;

@@ -64,6 +64,7 @@ import {
 	FilesystemReadView,
 	hashExecutableFile,
 	mapFilesystem,
+	nativeListXattrSize,
 	rememberCapture,
 	settledFilesystemStat,
 	withFilesystemReadView,
@@ -3694,7 +3695,7 @@ export class LinuxProcessReuseBackend {
 							// complete observation into the enclosing session's unified seal once all children exit.
 							if (!outlet && ownObservation.complete && !ownObservation.incompleteReasons.length)
 								unattributed = ownObservation;
-							const observed = [
+							const rawObserved = [
 								ownObservation,
 								...sources.flatMap((child) => child.observation ?? []),
 							];
@@ -3704,6 +3705,7 @@ export class LinuxProcessReuseBackend {
 								[own, ...(own.descendants ?? [])],
 								privateBefore,
 							);
+							const observed = verifyDeferredXattrWrites(session, rawObserved, effects, external);
 							const accepted = acceptedReplayTaints();
 							const earlyBlockingTaints = [
 								...new Set(
@@ -3731,7 +3733,7 @@ export class LinuxProcessReuseBackend {
 								recordHostUnadoptable(reason, scope);
 							}
 							if (!outlet && earlyBlockingTaints.length > 0) {
-								if (structuralObservation.complete) own.observation = structuralObservation;
+								if (observed[0]!.complete) own.observation = observed[0]!;
 								if (effects.effects.length || external.changes.length)
 									session.workspace.processCoverage?.observeWrite();
 								this.add(session, "tainted");
@@ -6906,10 +6908,79 @@ function actorUnpublishedReasons(observation: ExecutionObservation): string[] {
 	return [
 		...observation.incompleteReasons,
 		...observation.taints.filter((taint) => !acceptedReplayTaints().includes(taint)),
+		...(observation.deferredXattrWrites?.length ? ["unsupported_syscall"] : []),
 		...(observation.written?.length || observation.external?.length ? ["unsealed_writes"] : []),
 		...(observation.locks?.length ? ["unsealed_locks"] : []),
 		...(observation.metadataChanges?.length ? ["metadata_changed"] : []),
 	];
+}
+function verifyDeferredXattrWrites(
+	session: ActiveSession,
+	observed: readonly ExecutionObservation[],
+	effects: WorkspaceTransactionDiff,
+	external: { readonly changes: readonly SandboxWorkspaceChange[] },
+): readonly ExecutionObservation[] {
+	if (!observed.some((part) => part.deferredXattrWrites?.length)) return observed;
+	const upper = privateUpper(session);
+	const resolvePhysical = (logical: string): string | undefined =>
+		pathContains(session.sourceRoot, logical)
+			? session.projection.toPhysical(logical)
+			: path.posix.isAbsolute(logical)
+				? path.join(upper, logical.slice(1))
+				: undefined;
+	const baseTargets: Array<{ readonly path: string; readonly follow: boolean; readonly allowMissing: boolean }> = [];
+	const baseSeen = new Set<string>();
+	const collect = (
+		list: typeof baseTargets,
+		seen: Set<string>,
+		physical: string | undefined,
+		follow: boolean,
+		allowMissing: boolean,
+	) => {
+		if (!physical) return false;
+		const key = `${follow ? 1 : 0}\0${physical}`;
+		if (seen.has(key)) return true;
+		seen.add(key);
+		list.push({ path: physical, follow, allowMissing });
+		return true;
+	};
+	for (const { logicalPath, change } of effects.effects) {
+		if (change.after !== undefined) collect(baseTargets, baseSeen, session.projection.toPhysical(logicalPath), false, false);
+	}
+	for (const change of external.changes) {
+		if (change.after !== undefined) collect(baseTargets, baseSeen, resolvePhysical(change.target), false, false);
+	}
+	const resultCache = new Map<string, number | undefined>();
+	const checkEmpty = (item: { readonly path: string; readonly follow: boolean; readonly allowMissing: boolean }): boolean => {
+		const key = `${item.follow ? 1 : 0}\0${item.path}`;
+		let size = resultCache.get(key);
+		if (size === undefined && !resultCache.has(key)) {
+			size = nativeListXattrSize(item.path, item.follow);
+			resultCache.set(key, size);
+		}
+		return size === 0 || (item.allowMissing && size === -2);
+	};
+	return observed.map((part) => {
+		if (!part.deferredXattrWrites?.length) return part;
+		const targets = baseTargets.slice();
+		const seen = new Set(baseSeen);
+		let verified = true;
+		for (const write of part.deferredXattrWrites) {
+			if (!collect(targets, seen, resolvePhysical(write.target), write.follow, true)) {
+				verified = false;
+				break;
+			}
+		}
+		if (verified) verified = targets.every(checkEmpty);
+		if (verified) return part;
+		return {
+			...part,
+			taints: [...new Set([...part.taints, "unsupported_syscall" as const])].sort(),
+			unsupportedSyscalls: [
+				...new Set([...(part.unsupportedSyscalls ?? []), ...part.deferredXattrWrites.map((w) => w.name)]),
+			].sort(),
+		};
+	});
 }
 function canPublishActorObservation(observation: ExecutionObservation): boolean {
 	return observation.complete && actorUnpublishedReasons(observation).length === 0;

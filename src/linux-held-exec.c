@@ -42,6 +42,7 @@
 #include <sys/utsname.h>
 #include <sys/vfs.h>
 #include <sys/wait.h>
+#include <sys/xattr.h>
 #include <unistd.h>
 #ifdef __PIC__
 #include <dlfcn.h>
@@ -556,6 +557,13 @@ static napi_value startup_bridge(napi_env env, napi_callback_info info) {
       if (length != sizeof(struct utsname))
         return NULL;
       value = uname(bytes);
+    } else if (operation == -22) {
+      /* 1-byte follow flag followed by NUL-terminated path; returns listxattr/llistxattr byte count or -errno. */
+      if (length < 3 || strnlen((char *)bytes + 1, length - 1) != length - 2)
+        return NULL;
+      const char *target = (char *)bytes + 1;
+      ssize_t listed = ((uint8_t *)bytes)[0] ? listxattr(target, NULL, 0) : llistxattr(target, NULL, 0);
+      value = listed >= 0 ? (listed > INT32_MAX ? INT32_MAX : (int32_t)listed) : -1;
     } else if (operation == -17) {
       int32_t pid_arg;
       if (length != 2064)

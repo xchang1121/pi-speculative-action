@@ -1450,6 +1450,8 @@ export interface WorkspaceSandboxOptions extends LinuxOverlayfsOptions {
 	readonly inPlaceMutations?: boolean;
 	/** OverlayFS layers over the workspace itself rather than a snapshot, so its files keep their own times and inodes. */
 	readonly liveLower?: boolean;
+	/** Preserve lower hardlink copy-up sharing upfront (slower mount on workspaces containing hardlinks). */
+	readonly preserveHardlinks?: boolean;
 	/** Optional cancellation signal propagated through snapshot capture, materialization, and metadata setup. */
 	readonly signal?: AbortSignal;
 }
@@ -1503,6 +1505,7 @@ export interface SandboxWorkspaceObservation {
 		readonly upperRoot: string;
 		readonly device: string;
 		readonly baseline: WorkspaceStructureSnapshot;
+		readonly preserveHardlinks?: boolean;
 	};
 	readonly clock: {
 		readonly path: string;
@@ -2999,6 +3002,7 @@ export class WorkspaceSandboxService {
 				lowerRoot: sourceRoot,
 				extraLowerDirs: atimeShield ? atimeShield.roots : undefined,
 				privateRoot: root,
+				preserveHardlinks: false,
 				options: overlayOpts,
 				capabilityRegistry: this.overlayfsCapabilities,
 			}),
@@ -3937,6 +3941,7 @@ export class WorkspaceSandboxService {
 			action: context.action,
 			parentCheckpoint: context.parentCheckpoint,
 			...options,
+			preserveHardlinks: true,
 			execute: (workspace) => this.executeFilesystemMutation(context, execute, workspace),
 		});
 	}
@@ -4662,8 +4667,9 @@ export class WorkspaceSandboxService {
 				void Promise.resolve(orphan.release()).catch(() => {});
 			}
 			options.signal?.throwIfAborted();
+			const preserveHardlinks = Boolean(options.preserveHardlinks) || !live;
 			const claimed =
-				live && !nextDirectories && reuseWatcher && baselineUsable && baselineScan === "unchanged" && cachedBaseline
+				live && !preserveHardlinks && !nextDirectories && reuseWatcher && baselineUsable && baselineScan === "unchanged" && cachedBaseline
 					? await this.claimStagedLiveOverlay(
 							sourceRoot,
 							watchKey,
@@ -4687,7 +4693,7 @@ export class WorkspaceSandboxService {
 			let clock: { readonly path: string; readonly links: 0 | 1; readonly roots: string[] };
 			let sourceChanges: () => ResourceChangeSet;
 			let fastMounted: Awaited<ReturnType<WorkspaceSandboxService["mountFastLiveOverlay"]>> | undefined;
-			if (!claimed && live && captured.snapshot.complete && liveOverlayCache) {
+			if (!claimed && live && !preserveHardlinks && captured.snapshot.complete && liveOverlayCache) {
 				const fastLeases = new LeaseScope();
 				try {
 					fastMounted = await this.mountFastLiveOverlay(
@@ -4740,6 +4746,7 @@ export class WorkspaceSandboxService {
 								await mountLinuxOverlayfs({
 									lowerRoot: live ? sourceRoot : lowerRoot,
 									privateRoot: root,
+									preserveHardlinks,
 									options,
 									capabilityRegistry: this.overlayfsCapabilities,
 								}),
@@ -4819,6 +4826,7 @@ export class WorkspaceSandboxService {
 								baseline: initialStructure,
 								device: String((overlayRootStat ?? (await lstat(sandboxRoot, { bigint: true }))).dev),
 								upperRoot: overlay.upperRoot,
+								preserveHardlinks,
 							},
 						}
 					: {}),
@@ -5675,7 +5683,8 @@ function refreshLiveOverlayAtime(
 ): void {
 	(original as Map<string, BigIntStats>).set(resource, liveStat);
 	if (cache && resource !== "") {
-		const prevPhysicalNlink = cache.rowsByIno.get(liveStat.ino)?.physicalNlink ?? liveStat.nlink;
+		const prevPhysicalNlink =
+			cache.rowsByIno.get(liveStat.ino)?.physicalNlink ?? (liveStat.isFile() ? 1n : liveStat.nlink);
 		(cache.rowsByIno as Map<bigint, LiveOverlayMetaTemplate>).set(
 			liveStat.ino,
 			liveOverlayMetaTemplate(liveStat, prevPhysicalNlink),
@@ -5716,20 +5725,12 @@ function buildLiveOverlayCache(
 	baseline: WorkspaceStructureSnapshot,
 ): LiveOverlayBaselineCache {
 	const modes = new Map<string, number>();
-	const multiLinkCounts = new Map<bigint, bigint>();
-	for (const [resource, source] of original) {
-		if (resource !== "" && source.isFile() && source.nlink > 1n) {
-			multiLinkCounts.set(source.ino, (multiLinkCounts.get(source.ino) ?? 0n) + 1n);
-		}
-	}
 	const rowsByIno = new Map<bigint, LiveOverlayMetaTemplate>();
 	for (const [resource, source] of original) {
 		modes.set(slash(resource), process.platform === "win32" ? 0 : Number(source.mode & POSIX_PERMISSION_MASK));
 		if (resource === "" || rowsByIno.has(source.ino)) continue;
-		const inWorkspace = multiLinkCounts.get(source.ino);
-		const physicalNlink =
-			inWorkspace !== undefined && inWorkspace < source.nlink ? inWorkspace : source.nlink;
-		rowsByIno.set(source.ino, liveOverlayMetaTemplate(source, physicalNlink));
+		// Live overlays omit fuse-overlayfs preserve_hardlinks, so lower regular files report nlink = 1.
+		rowsByIno.set(source.ino, liveOverlayMetaTemplate(source, source.isFile() ? 1n : source.nlink));
 	}
 	const digestTemplates = new Map<string, LiveOverlayDigestTemplate>();
 	for (const relative of baseline.entries.keys()) {
@@ -5788,7 +5789,7 @@ function patchLiveOverlayCache(
 		}
 		modes.set(slash(rel), process.platform === "win32" ? 0 : Number(source.mode & POSIX_PERMISSION_MASK));
 		if (rel !== "") {
-			rowsByIno.set(source.ino, liveOverlayMetaTemplate(source));
+			rowsByIno.set(source.ino, liveOverlayMetaTemplate(source, source.isFile() ? 1n : source.nlink));
 			digestTemplates.set(rel, liveOverlayDigestTemplate(source));
 		}
 	}
@@ -7307,7 +7308,7 @@ async function collectSandboxChanges(
  * decide visibility without a second implementation of OverlayFS whiteouts. */
 function createOverlayStructureCapture(
 	sandboxRoot: string,
-	{ baseline, device, upperRoot }: NonNullable<SandboxWorkspaceObservation["overlay"]>,
+	{ baseline, device, upperRoot, preserveHardlinks = true }: NonNullable<SandboxWorkspaceObservation["overlay"]>,
 	versions?: FilesystemVersionSource,
 	allowExternalLinks = false,
 ) {
@@ -7355,6 +7356,16 @@ function createOverlayStructureCapture(
 			FILESYSTEM_OBSERVATION_FIELDS.every((field) => left[field] === right[field]));
 	const hasAliasImpact = (entry: WorkspaceStructureEntry | undefined) =>
 		entry?.kind === "file" && (entry.links > 1 || Boolean(entry.aliases?.length));
+	const assertLowerHardlinkPreserved = (resource: string, entry: WorkspaceStructureEntry | undefined) => {
+		if (
+			!preserveHardlinks &&
+			resource &&
+			entry?.kind === "file" &&
+			entry.links > 1 &&
+			entry.aliases?.length === entry.links
+		)
+			throw new Error(`lower_hardlink_mutation:${resource}`);
+	};
 	return async (): Promise<WorkspaceStructureSnapshot> => {
 		const retained = previous;
 		const upper = await capture.capture();
@@ -7398,11 +7409,13 @@ function createOverlayStructureCapture(
 		const refresh = new Set<string>();
 		const dirty = new Set<string>();
 		const listings = new Map<string, ReadonlySet<string>>();
-		for (const [resource, entry] of upper.entries)
+		for (const [resource, entry] of upper.entries) {
+			assertLowerHardlinkPreserved(resource, baseline.entries.get(resource));
 			for (const name of workspaceAncestors(resource)) {
 				refresh.add(name);
 				if (retained?.upper.entries.get(resource) !== entry) dirty.add(name);
 			}
+		}
 		let dirListingsChanged = false;
 		let aliasesAffected = !baselineSameDevice;
 		await mapFilesystem([...refresh], async (resource) => {
@@ -7437,6 +7450,7 @@ function createOverlayStructureCapture(
 				for (let current = name; current; current = path.dirname(current).replace(/^\.$/, "")) {
 					const names = listings.get(path.dirname(current).replace(/^\.$/, ""));
 					if (names && !names.has(path.basename(current))) {
+						assertLowerHardlinkPreserved(name, baseline.entries.get(name));
 						if (hasAliasImpact(entries.get(name))) aliasesAffected = true;
 						entries.delete(name);
 						break;
