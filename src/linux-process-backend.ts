@@ -148,6 +148,7 @@ import {
 	captureProcessContextSync,
 	captureProcessScheduling,
 	checkReplayableDescriptors,
+	exactStdoutSilentStderrContextKey,
 	forkedProcessScheduling,
 	hasDistinctObservedStderr,
 	hasObservedOutputStreams,
@@ -194,6 +195,7 @@ import {
 	certificateReplayable,
 	createExecPrototype,
 	dynamicDependencyIdentity,
+	exactStdoutSilentStderrPrototype,
 	processCommandKey,
 	processWeakKey,
 	referencedArtifacts,
@@ -772,10 +774,26 @@ export class LinuxProcessReuseBackend {
 	}
 	private projectedCertificate(
 		input: import("./provenance-certificate.ts").ProcessCertificateInput,
-		kind: "byteStream" | "silentStderr",
+		kind: "byteStream" | "silentStderr" | "exactStdoutSilentStderr",
 		allowByteStream = true,
 	) {
-		if (!allowByteStream || input.result.streamMetadataObserved !== false) return undefined;
+		if (!allowByteStream) return undefined;
+		if (kind === "exactStdoutSilentStderr") {
+			if (
+				input.result.stderrMetadataObserved !== false ||
+				input.result.outputStatusFlags !== undefined ||
+				input.prototype.distinctObservedStderr !== true
+			)
+				return undefined;
+			const hasOutput = input.result.journal.some((event) => event.kind === "output");
+			const hasWorkspace = input.result.journal.some((event) => event.kind === "workspace");
+			const eligible =
+				!(hasWorkspace && hasOutput) &&
+				input.result.journal.every((event) => event.kind !== "output" || event.fd === 1);
+			const projected = eligible && exactStdoutSilentStderrPrototype(input.prototype);
+			return projected ? sealProcessCertificate({ ...input, prototype: projected }) : undefined;
+		}
+		if (input.result.streamMetadataObserved !== false) return undefined;
 		const silentAll =
 			input.prototype.observedOutputStreams === true &&
 			input.result.journal.every((event) => event.kind !== "output");
@@ -899,7 +917,12 @@ export class LinuxProcessReuseBackend {
 				);
 				const lookupKeys = [
 					...new Set(
-						[output.prototype, byteStreamPrototype(output.prototype), silentStderrPrototype(output.prototype)]
+						[
+							output.prototype,
+							byteStreamPrototype(output.prototype),
+							silentStderrPrototype(output.prototype),
+							exactStdoutSilentStderrPrototype(output.prototype),
+						]
 							.filter((item): item is ExecPrototype => Boolean(item))
 							.map(processWeakKey),
 					),
@@ -1176,11 +1199,19 @@ export class LinuxProcessReuseBackend {
 							const aliasKey = bytesOnly ? processWeakKey(bytesOnly) : undefined;
 							const silent = silentStderrPrototype(prototype);
 							const silentStderrKey = silent ? processWeakKey(silent) : undefined;
-							const weakKeys = [exactKey, ...(aliasKey ? [aliasKey] : []), ...(silentStderrKey ? [silentStderrKey] : [])];
+							const exactStdoutSilent = exactStdoutSilentStderrPrototype(prototype);
+							const exactStdoutSilentStderrKey = exactStdoutSilent ? processWeakKey(exactStdoutSilent) : undefined;
+							const weakKeys = [
+								exactKey,
+								...(aliasKey ? [aliasKey] : []),
+								...(silentStderrKey ? [silentStderrKey] : []),
+								...(exactStdoutSilentStderrKey ? [exactStdoutSilentStderrKey] : []),
+							];
 							const acquired = await this.handoffs.acquire({
 								key: exactKey,
 								aliasKey,
 								silentStderrKey,
+								exactStdoutSilentStderrKey,
 								scope: this.observations.getStore()?.scope ?? request.scope,
 								join: false,
 								signal: request.signal,
@@ -1750,6 +1781,7 @@ export class LinuxProcessReuseBackend {
 									journal,
 									exit: item.exit,
 									streamMetadataObserved: item.observation.streamMetadataObserved,
+									stderrMetadataObserved: item.observation.stderrMetadataObserved,
 									...(item.observation.outputStatusFlags ? { outputStatusFlags: item.observation.outputStatusFlags } : {}),
 									observedProcessMs: item.computation.completedAt - item.computation.startedAt,
 									computation: TimelineInterval.serialize(item.computation),
@@ -1758,7 +1790,9 @@ export class LinuxProcessReuseBackend {
 							const allowByteStream = !item.whole;
 							const sealed = sealProcessCertificate(certInput);
 							const byteStreamSealed = this.projectedCertificate(certInput, "byteStream", allowByteStream);
-							const silentStderrSealed = this.projectedCertificate(certInput, "silentStderr", allowByteStream);
+							const silentStderrSealed =
+								this.projectedCertificate(certInput, "silentStderr", allowByteStream) ??
+								this.projectedCertificate(certInput, "exactStdoutSilentStderr", allowByteStream);
 							if (!this.recordObservedStability(sealed, [byteStreamSealed, silentStderrSealed])) continue;
 							let admittedLive = false;
 							if (actorScope) {
@@ -2889,6 +2923,10 @@ export class LinuxProcessReuseBackend {
 				const aliasKey = bytesPrototype ? processWeakKey(bytesPrototype) : undefined;
 				const silentPrototype = silentStderrPrototype(observedPrototype);
 				const silentStderrKey = silentPrototype ? processWeakKey(silentPrototype) : undefined;
+				const exactStdoutSilentPrototype = exactStdoutSilentStderrPrototype(observedPrototype);
+				const exactStdoutSilentStderrKey = exactStdoutSilentPrototype
+					? processWeakKey(exactStdoutSilentPrototype)
+					: undefined;
 				const executablePath = observedPrototype.executablePath;
 				const commandKey = processCommandKey(executablePath, observedPrototype.argvDigest);
 				const actorDeniedPaths = sensitivePaths(this.options.storeRoot, this.options.deniedPaths);
@@ -2903,6 +2941,7 @@ export class LinuxProcessReuseBackend {
 						key: weakKey,
 						aliasKey,
 						silentStderrKey,
+						exactStdoutSilentStderrKey,
 						signal,
 						scope: session.scope,
 						join: true,
@@ -3945,6 +3984,7 @@ export class LinuxProcessReuseBackend {
 								const result: ProcessResultRecord = {
 									replayProfile: "buffered_noninteractive",
 									streamMetadataObserved: observation.streamMetadataObserved,
+									stderrMetadataObserved: observation.stderrMetadataObserved,
 									...(observation.outputStatusFlags ? { outputStatusFlags: observation.outputStatusFlags } : {}),
 									observedProcessMs,
 									journal,
@@ -4015,7 +4055,9 @@ export class LinuxProcessReuseBackend {
 									this.unadoptableWeakKeys.delete(weakKey);
 									const sealed = sealProcessCertificate(input);
 									const byteStreamSealed = this.projectedCertificate(sealed, "byteStream", true);
-									const silentStderrSealed = this.projectedCertificate(sealed, "silentStderr", true);
+									const silentStderrSealed =
+										this.projectedCertificate(sealed, "silentStderr", true) ??
+										this.projectedCertificate(sealed, "exactStdoutSilentStderr", true);
 									if (this.recordObservedStability(sealed, [byteStreamSealed, silentStderrSealed])) {
 										stage = "handoff_registration";
 										if (await this.handoffs.publish(weakKey, work, input, computation, undefined, undefined, sealed, byteStreamSealed, silentStderrSealed)) {
@@ -4162,7 +4204,14 @@ export class LinuxProcessReuseBackend {
 		const bytesKey = bytesOnly ? processWeakKey(bytesOnly) : undefined;
 		const silent = silentStderrPrototype(prototype);
 		const silentKey = silent ? processWeakKey(silent) : undefined;
-		const keys = [exactKey, ...(bytesKey ? [bytesKey] : []), ...(silentKey ? [silentKey] : [])];
+		const exactStdoutSilent = exactStdoutSilentStderrPrototype(prototype);
+		const exactStdoutSilentKey = exactStdoutSilent ? processWeakKey(exactStdoutSilent) : undefined;
+		const keys = [
+			exactKey,
+			...(bytesKey ? [bytesKey] : []),
+			...(silentKey ? [silentKey] : []),
+			...(exactStdoutSilentKey ? [exactStdoutSilentKey] : []),
+		];
 		return this.plan(keys, prototype.executablePath, projection, accept, options);
 	}
 	private async plan(
@@ -4604,7 +4653,16 @@ export class LinuxProcessReuseBackend {
 			const aliasKey = bytesPrototype ? processWeakKey(bytesPrototype) : undefined;
 			const silentPrototype = silentStderrPrototype(prototype);
 			const silentStderrKey = silentPrototype ? processWeakKey(silentPrototype) : undefined;
-			const weakKeys = [weakKey, ...(aliasKey ? [aliasKey] : []), ...(silentStderrKey ? [silentStderrKey] : [])];
+			const exactStdoutSilentPrototype = exactStdoutSilentStderrPrototype(prototype);
+			const exactStdoutSilentStderrKey = exactStdoutSilentPrototype
+				? processWeakKey(exactStdoutSilentPrototype)
+				: undefined;
+			const weakKeys = [
+				weakKey,
+				...(aliasKey ? [aliasKey] : []),
+				...(silentStderrKey ? [silentStderrKey] : []),
+				...(exactStdoutSilentStderrKey ? [exactStdoutSilentStderrKey] : []),
+			];
 			const continued = () => measured({
 				kind: "continue",
 				observeCompletion: (learning || completionRecorder) ? async (durationMs, clock) => {
@@ -4626,6 +4684,7 @@ export class LinuxProcessReuseBackend {
 				key: weakKey,
 				aliasKey,
 				silentStderrKey,
+				exactStdoutSilentStderrKey,
 				scope,
 				join: false,
 				signal: process.signal,
@@ -4841,6 +4900,7 @@ function bufferedProcessPrototype(
 	const contextDigest = (key: string) => stepIdentity ? digestObject([key, stepIdentity]) : sha256Digest(key);
 	const streamKey = byteStreamContextKey(context);
 	const silentStderrKey = silentStderrContextKey(context);
+	const exactStdoutSilentStderrKey = exactStdoutSilentStderrContextKey(context);
 	const distinctStderr = hasDistinctObservedStderr(context);
 	const observedOutputs = hasObservedOutputStreams(context);
 	return createExecPrototype({
@@ -4854,6 +4914,9 @@ function bufferedProcessPrototype(
 		processContextDigest: contextDigest(context.key),
 		...(streamKey ? { byteStreamContextDigest: contextDigest(streamKey) } : {}),
 		...(silentStderrKey ? { silentStderrContextDigest: contextDigest(silentStderrKey) } : {}),
+		...(exactStdoutSilentStderrKey
+			? { exactStdoutSilentStderrContextDigest: contextDigest(exactStdoutSilentStderrKey) }
+			: {}),
 		...(distinctStderr ? { distinctObservedStderr: true as const } : {}),
 		...(observedOutputs ? { observedOutputStreams: true as const } : {}),
 		stdin: { type: "closed", eof: true },

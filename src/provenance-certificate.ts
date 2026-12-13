@@ -52,10 +52,12 @@ export interface ExecPrototype {
 	readonly processContextDigest: Sha256Digest;
 	readonly byteStreamContextDigest?: Sha256Digest;
 	readonly silentStderrContextDigest?: Sha256Digest;
+	readonly exactStdoutSilentStderrContextDigest?: Sha256Digest;
 	readonly distinctObservedStderr?: true;
 	readonly observedOutputStreams?: true;
 	readonly silentStderr?: true;
 	readonly streamMetadataObserved?: boolean;
+	readonly stderrMetadataObserved?: boolean;
 	readonly environmentContract?: {
 		readonly mode: "exact" | "allowlist" | "denylist" | "isolated";
 		readonly keys: readonly string[];
@@ -188,6 +190,7 @@ export interface ProcessResultRecord {
 	readonly exit: ExitOutcome;
 	readonly replayProfile: "buffered_noninteractive";
 	readonly streamMetadataObserved?: boolean;
+	readonly stderrMetadataObserved?: boolean;
 	/** Final O_APPEND | O_NONBLOCK status flags applied to [stdout, stderr] when altered by execution. */
 	readonly outputStatusFlags?: readonly [number, number];
 	/** Producer process wall time; observational only and never used to authorize replay. */
@@ -266,10 +269,12 @@ export function byteStreamPrototype(prototype: ExecPrototype): ExecPrototype | u
 		...prototype,
 		processContextDigest: context,
 		silentStderrContextDigest: undefined,
+		exactStdoutSilentStderrContextDigest: undefined,
 		distinctObservedStderr: undefined,
 		observedOutputStreams: undefined,
 		silentStderr: undefined,
 		streamMetadataObserved: false,
+		stderrMetadataObserved: undefined,
 		// Every descriptor digest includes the entire context. Re-key stdin too;
 		// its own type, flags and identity remain exact inside the projected context.
 		inheritedFDs: prototype.inheritedFDs.map((descriptor) => ({
@@ -295,9 +300,11 @@ export function silentStderrPrototype(prototype: ExecPrototype): ExecPrototype |
 		...prototype,
 		processContextDigest: context,
 		byteStreamContextDigest: undefined,
+		exactStdoutSilentStderrContextDigest: undefined,
 		distinctObservedStderr: undefined,
 		observedOutputStreams: undefined,
 		streamMetadataObserved: false,
+		stderrMetadataObserved: undefined,
 		silentStderr: true,
 		inheritedFDs: prototype.inheritedFDs.map((descriptor) => ({
 			...(descriptor.fd === 0 || (descriptor.fd === 1 && descriptor.type === "device")
@@ -305,6 +312,34 @@ export function silentStderrPrototype(prototype: ExecPrototype): ExecPrototype |
 				: descriptor.fd === 2
 					? { fd: 2, type: "null" as const }
 					: { fd: descriptor.fd, type: "pipe" as const }),
+			flagsDigest: sha256Digest(context + "\0" + descriptor.fd),
+		})),
+	});
+}
+/** Project a producer with exact fd 1 whose distinct observed stderr emitted zero bytes and was never inspected. */
+export function exactStdoutSilentStderrPrototype(prototype: ExecPrototype): ExecPrototype | undefined {
+	const context = prototype.exactStdoutSilentStderrContextDigest;
+	if (
+		!context ||
+		prototype.inheritedFDs.some(
+			(descriptor) =>
+				descriptor.fd > 2 || (descriptor.fd === 2 && !["pipe", "socket", "device", "regular"].includes(descriptor.type)),
+		)
+	)
+		return;
+	return normalizePrototype({
+		...prototype,
+		processContextDigest: context,
+		byteStreamContextDigest: undefined,
+		silentStderrContextDigest: undefined,
+		exactStdoutSilentStderrContextDigest: undefined,
+		distinctObservedStderr: undefined,
+		observedOutputStreams: undefined,
+		streamMetadataObserved: undefined,
+		stderrMetadataObserved: false,
+		silentStderr: true,
+		inheritedFDs: prototype.inheritedFDs.map((descriptor) => ({
+			...(descriptor.fd === 2 ? { fd: 2, type: "null" as const } : descriptor),
 			flagsDigest: sha256Digest(context + "\0" + descriptor.fd),
 		})),
 	});
@@ -591,6 +626,11 @@ function normalizePrototype(input: ExecPrototype): ExecPrototype {
 		throw new Error("invalid stream context");
 	if (input.silentStderrContextDigest !== undefined && !isSha256Digest(input.silentStderrContextDigest))
 		throw new Error("invalid silent-stderr context");
+	if (
+		input.exactStdoutSilentStderrContextDigest !== undefined &&
+		!isSha256Digest(input.exactStdoutSilentStderrContextDigest)
+	)
+		throw new Error("invalid exact-stdout silent-stderr context");
 	if (input.distinctObservedStderr !== undefined && input.distinctObservedStderr !== true)
 		throw new Error("invalid distinct stderr flag");
 	if (input.observedOutputStreams !== undefined && input.observedOutputStreams !== true)
@@ -599,6 +639,8 @@ function normalizePrototype(input: ExecPrototype): ExecPrototype {
 		throw new Error("invalid silent-stderr flag");
 	if (input.streamMetadataObserved !== undefined && typeof input.streamMetadataObserved !== "boolean")
 		throw new Error("invalid stream observation");
+	if (input.stderrMetadataObserved !== undefined && typeof input.stderrMetadataObserved !== "boolean")
+		throw new Error("invalid stderr observation");
 	if (
 		input.environmentContract &&
 		(!["exact", "allowlist", "denylist", "isolated"].includes(input.environmentContract.mode) ||
@@ -618,10 +660,14 @@ function normalizePrototype(input: ExecPrototype): ExecPrototype {
 		processContextDigest,
 		...(input.byteStreamContextDigest ? { byteStreamContextDigest: input.byteStreamContextDigest } : {}),
 		...(input.silentStderrContextDigest ? { silentStderrContextDigest: input.silentStderrContextDigest } : {}),
+		...(input.exactStdoutSilentStderrContextDigest
+			? { exactStdoutSilentStderrContextDigest: input.exactStdoutSilentStderrContextDigest }
+			: {}),
 		...(input.distinctObservedStderr === true ? { distinctObservedStderr: true as const } : {}),
 		...(input.observedOutputStreams === true ? { observedOutputStreams: true as const } : {}),
 		...(input.silentStderr === true ? { silentStderr: true as const } : {}),
 		...(input.streamMetadataObserved === false ? { streamMetadataObserved: false } : {}),
+		...(input.stderrMetadataObserved === false ? { stderrMetadataObserved: false } : {}),
 		...(input.environmentContract
 			? {
 					environmentContract: {
@@ -763,7 +809,14 @@ function validExcludedEntries(entries: readonly string[] | undefined): boolean {
 	);
 }
 const resultFields = new Set<string>([
-	"exit", "replayProfile", "streamMetadataObserved", "outputStatusFlags", "observedProcessMs", "computation", "journal",
+	"exit",
+	"replayProfile",
+	"streamMetadataObserved",
+	"stderrMetadataObserved",
+	"outputStatusFlags",
+	"observedProcessMs",
+	"computation",
+	"journal",
 ] satisfies (keyof ProcessResultRecord)[]);
 function completedResult(result: ProcessResultRecord): boolean {
 	return !!result.exit && Object.keys(result).every((field) => resultFields.has(field));
@@ -791,6 +844,8 @@ function normalizeResult(result: ProcessResultRecord, prototype: ExecPrototype):
 		.sort((left, right) => left.sequence - right.sequence);
 	if (prototype.streamMetadataObserved === false && result.streamMetadataObserved !== false)
 		throw new Error("stream projection lacks observed evidence");
+	if (prototype.stderrMetadataObserved === false && result.stderrMetadataObserved !== false)
+		throw new Error("stderr projection lacks observed evidence");
 	if (
 		result.outputStatusFlags !== undefined &&
 		(result.streamMetadataObserved === false ||
@@ -804,8 +859,13 @@ function normalizeResult(result: ProcessResultRecord, prototype: ExecPrototype):
 	if (prototype.silentStderr === true) {
 		const hasOutput = journal.some((event) => event.kind === "output");
 		const hasWorkspace = journal.some((event) => event.kind === "workspace");
+		const validMetadata =
+			prototype.streamMetadataObserved === false
+				? result.streamMetadataObserved === false
+				: prototype.stderrMetadataObserved === false && result.stderrMetadataObserved === false;
 		if (
-			result.streamMetadataObserved !== false ||
+			!validMetadata ||
+			result.outputStatusFlags !== undefined ||
 			journal.some((event) => event.kind === "output" && event.fd === 2) ||
 			(hasWorkspace && hasOutput)
 		)
@@ -859,6 +919,9 @@ function normalizeResult(result: ProcessResultRecord, prototype: ExecPrototype):
 		replayProfile: result.replayProfile,
 		...(typeof result.streamMetadataObserved === "boolean"
 			? { streamMetadataObserved: result.streamMetadataObserved }
+			: {}),
+		...(typeof result.stderrMetadataObserved === "boolean"
+			? { stderrMetadataObserved: result.stderrMetadataObserved }
 			: {}),
 		...(result.outputStatusFlags
 			? { outputStatusFlags: [result.outputStatusFlags[0], result.outputStatusFlags[1]] as const }

@@ -1173,6 +1173,7 @@ interface AcquireOptions<Plan> {
 	readonly key: Sha256Digest;
 	readonly aliasKey?: Sha256Digest;
 	readonly silentStderrKey?: Sha256Digest;
+	readonly exactStdoutSilentStderrKey?: Sha256Digest;
 	readonly scope?: ExecutionScope;
 	readonly signal?: AbortSignal;
 	readonly lookup: ProcessHandoffLookup<Plan>;
@@ -1411,7 +1412,11 @@ export class ProcessHandoffRegistry<Invocation = never> {
 		let historyChecked = false;
 		const wake = () => changed.abort();
 		const watchKeys = [
-			...new Set([request.key, request.aliasKey, request.silentStderrKey].filter((k): k is Sha256Digest => Boolean(k))),
+			...new Set(
+				[request.key, request.aliasKey, request.silentStderrKey, request.exactStdoutSilentStderrKey].filter(
+					(k): k is Sha256Digest => Boolean(k),
+				),
+			),
 		];
 		for (const watchKey of watchKeys) {
 			const waiters = this.waiters.get(watchKey) ?? new Set<() => void>();
@@ -1440,7 +1445,9 @@ export class ProcessHandoffRegistry<Invocation = never> {
 							? record.state.result.candidate
 							: record.aliasKey && record.aliasKey === request.aliasKey
 								? record.state.result.byteStreamCandidate
-								: record.silentStderrKey && record.silentStderrKey === request.silentStderrKey
+								: record.silentStderrKey &&
+										(record.silentStderrKey === request.silentStderrKey ||
+											record.silentStderrKey === request.exactStdoutSilentStderrKey)
 									? record.state.result.silentStderrCandidate
 									: undefined;
 				await using attempt = new LeaseScope();
@@ -1535,7 +1542,7 @@ export class ProcessHandoffRegistry<Invocation = never> {
 								scope,
 								request.aliasKey,
 								producer.commandKey,
-								request.silentStderrKey,
+								request.exactStdoutSilentStderrKey ?? request.silentStderrKey,
 							),
 							joined: waits.length > 0,
 						};

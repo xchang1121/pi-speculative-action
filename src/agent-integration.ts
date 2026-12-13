@@ -1322,7 +1322,7 @@ function assembleAgentExecutionHost(
 				.track(executionGateway.prewarm(options.cwd, startInput.tools.map((tool) => tool.name)))
 				.catch(() => {});
 		}
-		if (settings.enabled && settings.reuseEnabled !== false && settings.prepareObservedOperations && !workspaceCursorInit) {
+		if (settings.enabled && settings.reuseEnabled !== false && !workspaceCursorInit) {
 			workspaceCursorInit = observeResourceChanges(options.cwd)
 				.then((cursor) => {
 					if (closed) return Promise.resolve(cursor.release()).catch(() => {});
@@ -1656,7 +1656,11 @@ function assembleAgentExecutionHost(
 					});
 				const actorEffect = action && actionSemantics.effect(action);
 				const isUnboundedActor = actorEffect === "unbounded";
-				const preActorCursor = isUnboundedActor ? tryObserveResourceChanges(options.cwd) : undefined;
+				let preActorCursor = isUnboundedActor ? tryObserveResourceChanges(options.cwd) : undefined;
+				if (isUnboundedActor && !preActorCursor && workspaceCursorInit) {
+					await workspaceCursorInit;
+					preActorCursor = tryObserveResourceChanges(options.cwd);
+				}
 				let liveMutated = false;
 				let stopLiveMutationWatch: (() => void) | undefined;
 				if (preActorCursor?.watching && local) {
@@ -1703,7 +1707,7 @@ function assembleAgentExecutionHost(
 					if (preActorCursor) void Promise.resolve(preActorCursor.release()).catch(() => {});
 					if (isUnboundedActor && mutated && !result && local?.hasRunningExclusive())
 						local.invalidateWorkspace({ beforeMs: performance.now() });
-					if ((mutated || isUnboundedActor) && !closed) void executionGateway.prewarm(options.cwd);
+					if (mutated && !closed) void executionGateway.prewarm(options.cwd);
 					const callState = calls.get(call);
 					const mutatedPaths =
 						actorEffect === "workspace_mutation" && action

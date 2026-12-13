@@ -32,6 +32,7 @@ export type ObservedProcessPath =
 	  } & StatObservation);
 export interface ExecutionObservation {
 	readonly streamMetadataObserved?: boolean;
+	readonly stderrMetadataObserved?: boolean;
 	/** Final O_APPEND | O_NONBLOCK status flags on [stdout, stderr] when altered during execution. */
 	readonly outputStatusFlags?: readonly [number, number];
 	/** True when any traced process attempted to connect to the host subcomputation channel. */
@@ -1529,7 +1530,8 @@ export async function observeExecution(
 	const output: { fd: 1 | 2; data: Buffer }[] = [];
 	let outputBytes = 0;
 	let lastOutputEnd = -Infinity;
-	let streamMetadataObserved = false;
+	let stdoutMetadataObserved = false;
+	let stderrMetadataObserved = false;
 	const ephemeral = options.ephemeralPaths;
 	const add = (name: string, role: DependencyRole, failure?: "ENOENT" | "ENOTDIR" | "EACCES") => {
 		if (mapped.get(name) !== "executable") mapped.set(name, role);
@@ -1626,6 +1628,15 @@ export async function observeExecution(
 		const channel = endpoint(file) ?? (isStat(name) ? record.descriptorPath : undefined);
 		const outputChannel = outputEndpoint(file) ?? channel;
 		const destination = outputChannel ? (options.outputEndpoints?.indexOf(outputChannel) ?? -1) : -1;
+		const marksStdout = destination === 0 || (!options.outputEndpoints && fd === 1);
+		const marksStderr =
+			destination === 1 ||
+			(destination === 0 && options.outputEndpoints?.[0] === options.outputEndpoints?.[1]) ||
+			(!options.outputEndpoints && fd === 2);
+		const markStreamMetadata = () => {
+			if (marksStdout) stdoutMetadataObserved = true;
+			if (marksStderr) stderrMetadataObserved = true;
+		};
 		const isInheritedOutputWrite =
 			destination >= 0 && ["write", "writev"].includes(name) && !opened.has(objectKey(file) ?? "");
 		// A broker can confirm an earlier open after a live reader has consumed the fd use.
@@ -1681,10 +1692,9 @@ export async function observeExecution(
 			}
 		}
 		if (name === "descriptor_read" || name === "descriptor_write") {
-			if (name === "descriptor_read" && (destination >= 0 || (!options.outputEndpoints && (fd === 1 || fd === 2))))
-				streamMetadataObserved = true;
+			if (name === "descriptor_read" && (marksStdout || marksStderr)) markStreamMetadata();
 			if (name === "descriptor_write" && destination >= 0 && file && (file.mode & 0xf000) === 0x8000) {
-				streamMetadataObserved = true;
+				markStreamMetadata();
 				taints.add("untracked_fd");
 			} else if (channel && !privateChannels.has(channel) && destination < 0 && fd > 2) {
 				taints.add((file!.mode & 0xf000) === 0xc000 ? "network" : "ipc");
@@ -1695,10 +1705,16 @@ export async function observeExecution(
 		}
 		const socketQuery = ["getsockname", "getpeername", "getsockopt"].includes(name);
 		if (
-			(destination >= 0 || (!options.outputEndpoints && (fd === 1 || fd === 2))) &&
-			(isStat(name) || ["ioctl", "fcntl", "lseek", "ftruncate", "fallocate", "setsockopt", "fadvise64", "fsync", "fdatasync"].includes(name) || socketQuery)
+			(marksStdout || marksStderr) &&
+			(isStat(name) ||
+				["ioctl", "fcntl", "lseek", "ftruncate", "fallocate", "setsockopt", "fadvise64", "fsync", "fdatasync"].includes(name) ||
+				socketQuery ||
+				(!ok &&
+					["write", "writev", "pwrite64", "pwritev", "pwritev2", "sendto", "sendmsg", "sendfile", "splice", "vmsplice"].includes(
+						name,
+					)))
 		)
-			streamMetadataObserved = true;
+			markStreamMetadata();
 		if (ok && name === "lseek" && destination >= 0 && outputChannel?.startsWith("file:"))
 			incomplete.add("output_seek_unproven");
 		if (ok && (name === "mkdir" || name === "mkdirat")) {
@@ -1711,7 +1727,10 @@ export async function observeExecution(
 			const key = objectKey(record.file);
 			const target = paths?.[0];
 			const openedOut = outputEndpoint(record.file);
-			if (openedOut && options.outputEndpoints?.includes(openedOut)) streamMetadataObserved = true;
+			if (openedOut && options.outputEndpoints) {
+				if (options.outputEndpoints[0] === openedOut) stdoutMetadataObserved = true;
+				if (options.outputEndpoints[1] === openedOut) stderrMetadataObserved = true;
+			}
 			if (key) {
 				opened.set(key, target);
 				const openFlags =
@@ -2118,7 +2137,8 @@ export async function observeExecution(
 		pids: [...selected.keys()],
 		tracedProcesses: selected.size,
 		incompleteReasons: [...incomplete].sort(),
-		streamMetadataObserved,
+		streamMetadataObserved: stdoutMetadataObserved || stderrMetadataObserved,
+		stderrMetadataObserved,
 		...(outputStatusFlags ? { outputStatusFlags } : {}),
 		...(controlledSocketUsed ? { controlledSocketUsed: true } : {}),
 		...(options.captureOutput ? { output } : {}),

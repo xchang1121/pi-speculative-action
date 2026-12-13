@@ -644,6 +644,29 @@ export function silentStderrContextKey(context) {
 	delete stderr.endpoint;
 	return JSON.stringify(semantic);
 }
+/**
+ * Context preserving fd 1 exactly while normalizing fd 2 away; valid only for producers with a distinct observed
+ * stderr stream that emitted zero bytes on fd 2, did not alter output status flags, and never inspected fd 2 metadata.
+ * @param {Pick<ProcessExecutionContext, "key">} context
+ */
+export function exactStdoutSilentStderrContextKey(context) {
+	const semantic = JSON.parse(context.key);
+	const stdin = semantic.descriptors.find(/** @param {{ fd: number }} d */ (d) => d.fd === 0);
+	const stderr = semantic.descriptors.find(/** @param {{ fd: number }} d */ (d) => d.fd === 2);
+	if (!stderr) return;
+	if (stdin && stderr.alias === stdin.alias) return;
+	if (
+		!["pipe", "socket"].includes(stderr.type) &&
+		!(stderr.type === "regular" && isReplayableOutputFileFlags(stderr.flags)) &&
+		!(stderr.type === "device" && stderr.endpoint === "/dev/null")
+	)
+		return;
+	stderr.type = "silent-stderr";
+	stderr.flags = 0;
+	stderr.alias = "silent-stderr";
+	delete stderr.endpoint;
+	return JSON.stringify(semantic);
+}
 /** True only when fd 2 is a distinct observed output stream (neither /dev/null nor aliased to fd 1). @param {Pick<ProcessExecutionContext, "key">} context */
 export function hasDistinctObservedStderr(context) {
 	const semantic = JSON.parse(context.key);
