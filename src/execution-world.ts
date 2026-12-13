@@ -737,8 +737,6 @@ export interface ExecutionResourceContext {
 	readonly onUnadoptable?: (reason: string, scope?: UnadoptableScope) => void;
 	/** Optional lifecycle hook: register a watcher activated while an Actor is waiting to adopt this run. */
 	readonly onActorWait?: (watch: (signal: AbortSignal) => (() => void) | void) => void;
-	/** Optional lifecycle hook: report whether this backend execution has entered a deliverable handoff stage. */
-	readonly onHandoffReady?: (ready: () => boolean) => void;
 }
 /** Input-only owners omit output and can serve proven queries, never the source action's result or effects. */
 export type WorldOutput<Output> =
@@ -797,6 +795,8 @@ export type WorldBranch<Output> = WorldOutput<Output> & {
 	/** Shared observations only: prove freshness and complete the effect-free backend commit together.
 	 * Every call must validate afresh; the coordinator still owns Actor adoption and may call commit again. */
 	readonly validateAndCommit?: () => Promise<ResourceValidation>;
+	/** Synchronous coverage pre-check before authorizing/reconstructing an inputs-only match. */
+	readonly canReconstruct?: (request: { readonly action: ActionKey; readonly args: unknown }) => boolean;
 	/** Re-evaluate sealed inputs; an optional query proof excludes inputs that evaluation never used. */
 	readonly reconstruct?: (request: {
 		readonly action: ActionKey;

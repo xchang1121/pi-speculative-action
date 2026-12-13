@@ -2032,7 +2032,7 @@ export class LinuxProcessReuseBackend {
 	async open(
 		input: Pick<
 			ExecutionResourceContext,
-			"onOperationAdopted" | "acceptOperationScope" | "onUnadoptable" | "onActorWait" | "onHandoffReady"
+			"onOperationAdopted" | "acceptOperationScope" | "onUnadoptable" | "onActorWait"
 		> & {
 			readonly adoptable?: boolean;
 			readonly inputs?: ResourceObjectInputs;
@@ -2236,7 +2236,6 @@ export class LinuxProcessReuseBackend {
 			};
 			const seal = (_changes: readonly SandboxWorkspaceChange[] = []) => {
 				if (phase.kind !== "sealing") {
-					session.sealing.handoffReady = session.adoptable && session.incompleteReasons.size === 0;
 					const dispatch = phase.kind === "active" ? phase.dispatch : undefined;
 					phase = {
 						kind: "sealing",
@@ -2560,7 +2559,6 @@ export class LinuxProcessReuseBackend {
 				topLevelEvidence: undefined as DynamicDependencyCertificate | undefined,
 				privateSince: undefined as number | undefined,
 				hostStartVersion: undefined as bigint | undefined,
-				handoffReady: false,
 			},
 			hostProof,
 			hostReads: undefined as Promise<FilesystemReadView> | undefined,
@@ -2583,9 +2581,6 @@ export class LinuxProcessReuseBackend {
 			resources,
 			privateStructure,
 		};
-		input.onHandoffReady?.(
-			() => session.sealing.handoffReady && session.adoptable && session.incompleteReasons.size === 0,
-		);
 		input.onActorWait?.((waitSignal) => {
 			const stallMs = speculativeConfig().processReuse.joinStallMs;
 			let lastActivity: { cpuUsec: bigint; processCount: number; sinceMs: number } | undefined;
@@ -3282,7 +3277,7 @@ export class LinuxProcessReuseBackend {
 											const hostStat = lstatSync(target, { bigint: true });
 											if (
 												(hostStat.isFile() || (listed && hostStat.isDirectory())) &&
-												!isHostProofAdmissibleStickyChild(target, hostStat)
+												!isHostProofAdmissiblePath(target, hostStat, session.hostProof.version() !== undefined)
 											)
 												return { reason: `top_evidence:mutable:${target}`, scope: "whole_only" };
 										} catch {
@@ -5151,18 +5146,15 @@ function isStickyTempDirectory(target: string, info: BigIntStats): boolean {
 		(info.uid === 0n || info.uid === BigInt(process.getuid?.() ?? -1))
 	);
 }
-/** User-owned, non-group/world-writable objects beneath sticky real temp roots (/tmp, /var/tmp) can be proven by eBPF host continuity. */
-function isHostProofAdmissibleStickyChild(target: string, info: BigIntStats): boolean {
-	if (isPseudoVolatilePath(target)) return false;
+/** Real (non-pseudo) host objects owned by root or the current user can be proven by eBPF host continuity even when group/world-writable. */
+function isHostProofAdmissiblePath(target: string, info: BigIntStats, hostProofActive: boolean): boolean {
+	if (!hostProofActive || isPseudoVolatilePath(target)) return false;
 	const selfUid = BigInt(process.getuid?.() ?? -1);
 	if (info.uid !== 0n && info.uid !== selfUid) return false;
-	if ((info.mode & POSIX_GROUP_OTHER_WRITE_BITS) !== 0n) return false;
 	for (let current = path.dirname(target); ; current = path.dirname(current)) {
 		try {
 			const ancestor = lstatSync(current, { bigint: true });
 			if (!ancestor.isDirectory() || (ancestor.uid !== 0n && ancestor.uid !== selfUid)) return false;
-			if ((ancestor.mode & POSIX_GROUP_OTHER_WRITE_BITS) !== 0n && !isStickyTempDirectory(current, ancestor))
-				return false;
 		} catch {
 			return false;
 		}
@@ -5197,13 +5189,16 @@ async function captureDependencies(
 		throw error;
 	};
 	// The pathname walk resolves links once per capture. Qualified prefixes are shared within this cut.
-	// Real sticky temp directories (/tmp, /var/tmp) may be traversed as ancestors when eBPF hostProof is active;
-	// every captured object beneath them is verified over [hostStartVersion, seal] via hostProof.verifySince.
+	// When eBPF hostProof is active, real (non-pseudo) root/self-owned paths that are volatile or group/other-writable
+	// are admitted with needsContinuity=true and verified over [hostStartVersion, seal] via hostProof.verifySince.
 	const hostInput = sharedWalk(
-		async ([target, forAncestor]: readonly [string, boolean]): Promise<Awaited<ReturnType<typeof hostEntry>> | undefined> => {
-			if (containsAnyFilesystemPath(volatilePaths, target)) {
-				if (hostStartVersion === undefined || isPseudoVolatilePath(target)) return;
-			}
+		async (
+			target: string,
+		): Promise<
+			{ readonly captured: Awaited<ReturnType<typeof hostEntry>>; readonly needsContinuity: boolean } | undefined
+		> => {
+			const isVolatile = containsAnyFilesystemPath(volatilePaths, target);
+			if (isVolatile && (hostStartVersion === undefined || isPseudoVolatilePath(target))) return;
 			const captured = await hostEntry(target).catch(ignoreMissingOrDenied);
 			if (
 				!captured ||
@@ -5213,35 +5208,37 @@ async function captureDependencies(
 				(!captured.info.isFile() && !captured.info.isDirectory())
 			)
 				return;
-			if (
-				(captured.info.mode & POSIX_GROUP_OTHER_WRITE_BITS) !== 0n &&
-				!(forAncestor && hostStartVersion !== undefined && isStickyTempDirectory(target, captured.info))
-			)
-				return;
-			return target === path.dirname(target) || (await hostInput([path.dirname(target), true]))
-				? captured
-				: undefined;
+			const writableByOthers = (captured.info.mode & POSIX_GROUP_OTHER_WRITE_BITS) !== 0n;
+			if (writableByOthers && (hostStartVersion === undefined || isPseudoVolatilePath(target))) return;
+			const parent = target === path.dirname(target) ? undefined : await hostInput(path.dirname(target));
+			if (target !== path.dirname(target) && !parent) return;
+			return {
+				captured,
+				needsContinuity: isVolatile || writableByOthers || parent?.needsContinuity === true,
+			};
 		},
-		([target, forAncestor]) => `${forAncestor ? 1 : 0}\0${target}`,
 	);
 	type CapturedHostObject = {
 		readonly dependency: DynamicDependency | undefined;
 		readonly borrowedFrom?: bigint;
 		readonly info?: BigIntStats;
+		readonly needsContinuity?: boolean;
 	};
 	const hostObject = sharedWalk(
 		async ([physical, role, listed, absent, safe, deniedAbsent]: readonly [string, DependencyRole, boolean, boolean, boolean, boolean]): Promise<CapturedHostObject> => {
-			const captured = safe && !absent ? await hostInput([physical, false]) : undefined;
-			if (captured?.info.isFile() && hostStartVersion !== undefined && !containsAnyFilesystemPath(volatilePaths, physical)) {
+			const resolved = safe && !absent ? await hostInput(physical) : undefined;
+			const captured = resolved?.captured;
+			const needsContinuity = resolved?.needsContinuity === true;
+			if (captured?.info.isFile() && hostStartVersion !== undefined && !needsContinuity) {
 				const cached = session.hostFileCache.get(physical);
 				if (cached && cached.dev === captured.info.dev && cached.ino === captured.info.ino) {
 					const dependency = cached.dependency.role === role ? cached.dependency : { ...cached.dependency, role };
-					return { dependency, borrowedFrom: cached.observedVersion, info: captured.info };
+					return { dependency, borrowedFrom: cached.observedVersion, info: captured.info, needsContinuity };
 				}
 			}
 			if (absent || captured) {
 				const dependency = await captureHostObjectDependency(physical, slash(physical), role, listed, captured?.info, hostReads);
-				return { dependency, info: captured?.info };
+				return { dependency, info: captured?.info, needsContinuity };
 			}
 			if (
 				deniedAbsent &&
@@ -5250,9 +5247,13 @@ async function captureDependencies(
 					(hostStartVersion !== undefined && !isPseudoVolatilePath(physical)))
 			) {
 				const missingOnHost = await hostEntry(physical).then(() => false, (error) => missing(error));
-				if (missingOnHost && (await hostInput([path.dirname(physical), true]))) {
+				const parent = missingOnHost ? await hostInput(path.dirname(physical)) : undefined;
+				if (parent) {
 					const dependency = await captureHostObjectDependency(physical, slash(physical), role, false, undefined, hostReads);
-					return { dependency };
+					return {
+						dependency,
+						needsContinuity: parent.needsContinuity || containsAnyFilesystemPath(volatilePaths, physical),
+					};
 				}
 			}
 			return { dependency: undefined };
@@ -5522,7 +5523,7 @@ async function captureDependencies(
 	// actually reached. Sandlock collapses `..` first, so another result means the sandbox read another object.
 	const walk = sharedWalk(async ([logical, follow, absent = false]: readonly [string, boolean, boolean?]) => {
 		const pending = logical.split("/").filter(Boolean);
-		const links: DynamicDependency[] = [];
+		const links: Array<{ readonly dep: DynamicDependency; readonly needsContinuity: boolean }> = [];
 		let current = "/";
 		let hostComplete = true;
 		for (let segment = pending.shift(); segment !== undefined; segment = pending.shift()) {
@@ -5563,7 +5564,7 @@ async function captureDependencies(
 						: captured?.info.isFile()
 							? { kind: "file" }
 							: undefined;
-			if (captured?.info.isDirectory()) hostComplete &&= !!(await hostInput([next, pending.length > 0]));
+			if (captured?.info.isDirectory()) hostComplete &&= !!(await hostInput(next));
 			if (entry?.kind === "file" && pending.length)
 				return { path: next, links, hostComplete, blocked: true as const };
 			// A failed lookup needs both its original prefixes and the normalized target to retain their observed states.
@@ -5594,17 +5595,25 @@ async function captureDependencies(
 				current = next;
 				continue;
 			}
-			if (captured)
+			let linkNeedsContinuity = false;
+			if (captured) {
+				const parentCheck = await hostInput(path.dirname(next));
 				hostComplete &&=
 					(captured.info.uid === 0n || captured.info.uid === BigInt(process.getuid?.() ?? -1)) &&
-					!!(await hostInput([path.dirname(next), true]));
+					!!parentCheck;
+				linkNeedsContinuity =
+					parentCheck?.needsContinuity === true || containsAnyFilesystemPath(volatilePaths, next);
+			}
 			const target = entry.target!;
 			if (
 				links.push({
-					kind: "symlink",
-					path: next,
-					target,
-					targetDigest: sha256Digest(target),
+					dep: {
+						kind: "symlink",
+						path: next,
+						target,
+						targetDigest: sha256Digest(target),
+					},
+					needsContinuity: linkNeedsContinuity,
 				}) > speculativeConfig().filesystem.maxSymlinkDepth
 			)
 				return undefined;
@@ -5642,6 +5651,7 @@ async function captureDependencies(
 			deniedAbsent: boolean;
 		}
 	>();
+	const walkLinksForContinuity: DynamicDependency[] = [];
 	const afterWriteMetadataTargets = new Map<string, string>();
 	const liveInputCandidates: { readonly logical: string; readonly physical: string; readonly expectedDigest: Sha256Digest }[] = [];
 	const seenLiveInputs = new Set<string>();
@@ -5740,7 +5750,7 @@ async function captureDependencies(
 				item.role === "metadata" && !parents && !coverage
 					? {
 							path: path.posix.normalize(item.path),
-							links: [] as DynamicDependency[],
+							links: [] as Array<{ readonly dep: DynamicDependency; readonly needsContinuity: boolean }>,
 							hostComplete: true,
 							blocked: undefined,
 						}
@@ -5805,7 +5815,10 @@ async function captureDependencies(
 				continue;
 			}
 			if (coverage) cover(walked!.path, "listed" in item && !!item.listed);
-			for (const link of item.role === "metadata" ? [] : walked!.links) add(link);
+			for (const link of item.role === "metadata" ? [] : walked!.links) {
+				if (link.needsContinuity) walkLinksForContinuity.push(link.dep);
+				else add(link.dep);
+			}
 			if (res.status === "denied") {
 				taints.add("escaped_sandbox");
 				incompleteReasons.add(`denied:${res.observedPath}`);
@@ -5896,8 +5909,9 @@ async function captureDependencies(
 			dependency: DynamicDependency;
 			borrowedFrom?: bigint;
 			info?: BigIntStats;
+			needsContinuity?: boolean;
 		}> = [];
-		const directHostNonFileDeps: DynamicDependency[] = [];
+		const directHostNonFileDeps: DynamicDependency[] = [...walkLinksForContinuity];
 		for (const captured of await mapFilesystem(
 			[...hostPaths.values()],
 			async (item) => {
@@ -5936,9 +5950,11 @@ async function captureDependencies(
 						dependency,
 						borrowedFrom: captured.resolved.borrowedFrom,
 						info: captured.resolved.info,
+						needsContinuity: captured.resolved.needsContinuity,
 					});
 				} else {
 					const requiresHostContinuity =
+						captured.resolved.needsContinuity === true ||
 						containsAnyFilesystemPath(volatilePaths, captured.item.physical) ||
 						(dependency.kind === "directory" && dependency.entriesDigest !== undefined);
 					if (requiresHostContinuity) directHostNonFileDeps.push(dependency);
@@ -6031,6 +6047,7 @@ async function captureDependencies(
 						item.dependency.kind === "file" &&
 						item.info &&
 						captureStartVersion !== undefined &&
+						!item.needsContinuity &&
 						!containsAnyFilesystemPath(volatilePaths, item.physical)
 					) {
 						session.hostFileCache.set(item.physical, {
@@ -6473,9 +6490,13 @@ async function privateCommits(
 			!prior &&
 			own?.entry.kind === "directory" &&
 			initial?.info.isDirectory() &&
-			own.captured.info.mode === initial.info.mode &&
-			own.captured.info.uid === initial.info.uid &&
-			own.captured.info.gid === initial.info.gid
+			!deleted(target) &&
+			((own.captured.info.mode === initial.info.mode &&
+				own.captured.info.uid === initial.info.uid &&
+				own.captured.info.gid === initial.info.gid) ||
+				(isStickyTempDirectory(target, initial.info) &&
+					initial.info.uid === 0n &&
+					BigInt(process.getuid?.() ?? -1) !== 0n))
 		)
 			continue;
 		before.set(target, undefined);

@@ -368,7 +368,6 @@ interface Entry<Output> extends CandidateStoreEntry {
 	releaseWaiters?: Set<() => void>;
 	join?: <U>(promise: Promise<U>, signal?: AbortSignal, foreground?: boolean) => Promise<U>;
 	actorWaitWatch?: (signal: AbortSignal) => (() => void) | void;
-	handoffReady?: () => boolean;
 	liveWatch?: () => void;
 	disposed?: boolean;
 	inputSource?: object;
@@ -1103,9 +1102,6 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 									entry.actorWaitWatch = watch;
 									this.syncLiveWatch(entry);
 								},
-								onHandoffReady: (ready) => {
-									entry.handoffReady = ready;
-								},
 							},
 							parent,
 						),
@@ -1167,6 +1163,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		record[kind] = entry.version;
 	}
 	private scanCandidates(
+		call: ExecutionCall,
 		key: ActionKey,
 		includeInputs: boolean,
 		parent: Entry<Output> | undefined,
@@ -1190,9 +1187,16 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 				if (base !== parent || (parent && match.kind === "inputs")) continue;
 				if (match.kind === "inputs" && effect !== undefined && effect !== "observation") continue;
 				if (this.isReadySkipped(ctx, entry, match.kind)) continue;
+				const branch = candidateBranch(entry);
+				if (
+					match.kind === "inputs" &&
+					!entry.resultViews?.has(key.key) &&
+					branch?.canReconstruct?.({ action: key, args: call.input }) === false
+				)
+					continue;
 				const rebuild =
 					match.kind === "inputs" &&
-					candidateBranch(entry)?.reconstructionScope === "current_action" &&
+					branch?.reconstructionScope === "current_action" &&
 					!entry.resultViews?.has(key.key);
 				if (rebuild && (ctx.exhausted.has(entry) || ctx.exhausted.has(entry.route.fingerprint))) continue;
 				ready.push({ entry, match });
@@ -1456,11 +1460,6 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 				}
 				return false;
 			}
-			if (entry.handoffReady !== undefined && !entry.handoffReady()) {
-				// Temporarily unjoinable while running; remains eligible if it completes later.
-				ctx.skippedRunning.add(entry);
-				return false;
-			}
 		} else if (!entry.wholeUsable) {
 			ctx.skippedRunning.add(entry);
 			return false;
@@ -1710,7 +1709,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 								continue;
 							}
 						}
-						const scan = this.scanCandidates(key, includeInputs, base, ctx, false);
+						const scan = this.scanCandidates(call, key, includeInputs, base, ctx, false);
 						if (scan.ready.length) {
 							const readyBefore = await this.consumeReady(scan.ready, call, key, signal, false, handle, ctx);
 							if (readyBefore.status === "hit") return { status: "completed", ...readyBefore.result };
@@ -1753,7 +1752,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					let entry: Entry<Output> | undefined;
 					let coalesced = false;
 					while (true) {
-						const scan = this.scanCandidates(key, includeInputs, base, ctx, false);
+						const scan = this.scanCandidates(call, key, includeInputs, base, ctx, false);
 						if (scan.ready.length) {
 							const readyHit = await this.consumeReady(scan.ready, call, key, signal, false, handle, ctx);
 							if (readyHit.status === "hit") return { status: "completed", ...readyHit.result };
@@ -1860,7 +1859,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			const ctx = this.createQueryContext();
 			while (key && this.limits().maxEntries) {
 				signal.throwIfAborted();
-				const scan = this.scanCandidates(key, true, undefined, ctx, true);
+				const scan = this.scanCandidates(call, key, true, undefined, ctx, true);
 				let busyExclusive: Entry<Output> | undefined;
 				if (scan.ready.length) {
 					const readyOutcome = await this.consumeReady(scan.ready, call, key, signal, true, undefined, ctx);

@@ -1055,6 +1055,7 @@ export function traceTail(
 				fileIoctl(record) ||
 				(ok && unsafeCalls.has(record.name)) ||
 				(semanticRoots.length > 0 &&
+					record.name !== "copy_file_range" &&
 					OVERLAY_SEMANTIC_ERRNOS.includes(record.result ?? 0) &&
 					Boolean(record.paths?.some((p) => semanticRoots.some((r) => containsLogicalPath(r, p)))))
 			) {
@@ -1895,6 +1896,7 @@ export async function observeExecution(
 			unsupported(name);
 		if (
 			roots.length &&
+			name !== "copy_file_range" &&
 			OVERLAY_SEMANTIC_ERRNOS.includes(result ?? 0) &&
 			(paths?.some((x) => relative(x) !== undefined) ||
 				(xattrWriteTarget !== undefined && relative(xattrWriteTarget) !== undefined))

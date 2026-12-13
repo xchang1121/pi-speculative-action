@@ -943,6 +943,24 @@ export function resourceSnapshotBranch<Outcome extends WorldOutput<ToolSettlemen
 		},
 		...(version.view
 			? {
+					canReconstruct: (request: { readonly action: ActionKey; readonly args: unknown }) => {
+						if (!owned) return false;
+						const invocation = readonlyResourceInvocation(request.action, semantics);
+						if (!invocation?.filesystem) return false;
+						const root =
+							invocation.filesystemRoot ??
+							(request.action.executionFingerprint === executionFingerprint ? version.root : undefined);
+						if (!root) return false;
+						if (!invocation.canReconstruct) return true;
+						return invocation.canReconstruct(
+							{
+								hasPrepared: (binding, predicate) =>
+									versions.some((token) => token.view?.hasPrepared(binding, predicate)),
+								hasCapturedFileContent: versions.some((token) => token.view?.hasCapturedFileContent),
+							},
+							request.args,
+						);
+					},
 					reconstruct: async (
 						request: Parameters<NonNullable<WorldBranch<ToolSettlement>["reconstruct"]>>[0],
 					) => {

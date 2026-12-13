@@ -337,7 +337,6 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 				execute: async (context) => {
 					const operation = operationFor(context.action);
 					const invocation = operation ?? processInvocation(context.action.executionContext);
-					context.onHandoffReady?.(() => false);
 					if (!invocation) throw new Error("execution action has no process invocation");
 					const sourceRoot = path.resolve(context.cwd);
 					const selected = (operation && qualifiedDrivers.get(sourceRoot)) || (await qualify(sourceRoot));
@@ -389,7 +388,6 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 												acceptOperationScope: context.acceptOperationScope,
 												onUnadoptable: context.onUnadoptable,
 												onActorWait: context.onActorWait,
-												onHandoffReady: context.onHandoffReady,
 											});
 											try {
 												if (operation) {
