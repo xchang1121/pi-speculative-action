@@ -6134,7 +6134,7 @@ index 3673d84..d2ac576 100644
                  virtual_hostname: None,
                  has_http_acl: false,
 diff --git a/crates/sandlock-core/src/seccomp/notif.rs b/crates/sandlock-core/src/seccomp/notif.rs
-index abcd92c..3623d65 100644
+index abcd92c..8c9461e 100644
 --- a/crates/sandlock-core/src/seccomp/notif.rs
 +++ b/crates/sandlock-core/src/seccomp/notif.rs
 @@ -360,13 +360,13 @@ pub(crate) fn is_path_denied_for_notif(
@@ -6233,7 +6233,7 @@ index abcd92c..3623d65 100644
  /// Inject a file descriptor into the child process (without responding).
  /// ioctl(fd, SECCOMP_IOCTL_NOTIF_ADDFD, &addfd)
  fn inject_fd(fd: RawFd, id: u64, srcfd: RawFd, targetfd: i32) -> io::Result<()> {
-@@ -975,13 +1011,33 @@ fn inject_fd(fd: RawFd, id: u64, srcfd: RawFd, targetfd: i32) -> io::Result<()>
+@@ -975,13 +1011,36 @@ fn inject_fd(fd: RawFd, id: u64, srcfd: RawFd, targetfd: i32) -> io::Result<()>
  }
  
  /// Raw ioctl to send a notification response.
@@ -6242,6 +6242,8 @@ index abcd92c..3623d65 100644
 +#[inline(always)]
 +pub fn pi_observe_record(id: u64, kind: u64, data: *const u8, size: usize) {
 +    unsafe {
++        let errno_ptr = libc::__errno_location();
++        let saved_errno = *errno_ptr;
 +        libc::syscall(
 +            libc::SYS_ioctl,
 +            -1isize as libc::c_long,
@@ -6251,6 +6253,7 @@ index abcd92c..3623d65 100644
 +            data as usize as libc::c_ulong,
 +            size as libc::c_ulong,
 +        );
++        *errno_ptr = saved_errno;
 +    }
 +}
 +
@@ -6268,7 +6271,7 @@ index abcd92c..3623d65 100644
          Ok(())
      }
  }
-@@ -1088,8 +1144,8 @@ pub fn read_child_mem(
+@@ -1088,8 +1147,8 @@ pub fn read_child_mem(
  ///
  /// Page-aware: reads up to a page boundary at a time and stops at the
  /// first NUL byte, never crossing into unmapped memory.  Returns
@@ -6279,7 +6282,7 @@ index abcd92c..3623d65 100644
  ///
  /// Public — used by downstream `Handler` implementations that read
  /// path arguments from notifications (`openat`, `unlinkat`, `statx`,
-@@ -1106,19 +1162,52 @@ pub fn read_child_cstr(
+@@ -1106,19 +1165,52 @@ pub fn read_child_cstr(
      }
  
      const PAGE_SIZE: u64 = 4096;
@@ -6342,7 +6345,7 @@ index abcd92c..3623d65 100644
      }
  
      String::from_utf8(result).ok()
-@@ -1214,11 +1303,14 @@ const EXEC_MAX_PTR_ENTRIES: usize = 1 << 20;
+@@ -1214,11 +1306,14 @@ const EXEC_MAX_PTR_ENTRIES: usize = 1 << 20;
  /// child, plus the relocation buffer being assembled for it.
  struct ExecRewritePlan {
      /// Bytes to write at the path pointer: the fd path, then every
@@ -6358,7 +6361,7 @@ index abcd92c..3623d65 100644
  }
  
  /// Read a NULL-terminated pointer array (argv or envp) from child memory.
-@@ -1313,6 +1405,10 @@ fn read_exec_cstr(
+@@ -1313,6 +1408,10 @@ fn read_exec_cstr(
  ///   downward so each gap segment is read once, and once a NUL is seen every
  ///   lower string is known to terminate before the window.
  ///
@@ -6369,7 +6372,7 @@ index abcd92c..3623d65 100644
  /// Fails if the argv/envp pointer arrays themselves fall inside the final
  /// window: the kernel reads those arrays after we return, and they cannot be
  /// moved because their addresses live in syscall registers.
-@@ -1322,6 +1418,7 @@ fn plan_exec_rewrite(
+@@ -1322,6 +1421,7 @@ fn plan_exec_rewrite(
      fd_path: &[u8],
      argv_ptr: u64,
      envp_ptr: u64,
@@ -6377,7 +6380,7 @@ index abcd92c..3623d65 100644
  ) -> Result<ExecRewritePlan, NotifError> {
      let argv = read_exec_ptr_array(read, argv_ptr)?;
      let envp = read_exec_ptr_array(read, envp_ptr)?;
-@@ -1331,48 +1428,54 @@ fn plan_exec_rewrite(
+@@ -1331,48 +1431,54 @@ fn plan_exec_rewrite(
          .map(|(i, &p)| (argv_ptr + 8 * i as u64, p))
          .chain(envp.iter().enumerate().map(|(i, &p)| (envp_ptr + 8 * i as u64, p)))
          .collect();
@@ -6454,7 +6457,7 @@ index abcd92c..3623d65 100644
                  grew = true;
              }
          }
-@@ -1382,19 +1485,138 @@ fn plan_exec_rewrite(
+@@ -1382,19 +1488,138 @@ fn plan_exec_rewrite(
      }
  
      let end = path_ptr + buf.len() as u64;
@@ -6603,7 +6606,7 @@ index abcd92c..3623d65 100644
  }
  
  /// Rewrite an execve/execveat path argument to `/proc/self/fd/<child_fd>`,
-@@ -1425,23 +1647,26 @@ fn plan_exec_rewrite(
+@@ -1425,23 +1650,26 @@ fn plan_exec_rewrite(
  ///
  /// `argv_ptr`/`envp_ptr` are the syscall's argv/envp arguments (args[1]/[2]
  /// for execve, args[2]/[3] for execveat); 0 (NULL) arrays are skipped.
@@ -6639,7 +6642,7 @@ index abcd92c..3623d65 100644
  }
  
  // ============================================================
-@@ -1525,7 +1750,7 @@ fn maybe_patch_vdso(pid: i32, procfs: &mut super::state::ProcfsState, policy: &N
+@@ -1525,7 +1753,7 @@ fn maybe_patch_vdso(pid: i32, procfs: &mut super::state::ProcfsState, policy: &N
  /// Map a syscall number to a human-readable name for the policy callback.
  fn syscall_name(nr: i64) -> &'static str {
      match nr {
@@ -6648,7 +6651,7 @@ index abcd92c..3623d65 100644
          n if n == libc::SYS_connect => "connect",
          n if n == libc::SYS_sendto => "sendto",
          n if n == libc::SYS_sendmsg => "sendmsg",
-@@ -1593,12 +1818,37 @@ fn syscall_category(nr: i64) -> crate::policy_fn::SyscallCategory {
+@@ -1593,12 +1821,37 @@ fn syscall_category(nr: i64) -> crate::policy_fn::SyscallCategory {
      }
  }
  
@@ -6692,7 +6695,7 @@ index abcd92c..3623d65 100644
  }
  
  fn normalize_path(path: &std::path::Path) -> String {
-@@ -1628,146 +1878,48 @@ fn normalize_path(path: &std::path::Path) -> String {
+@@ -1628,146 +1881,48 @@ fn normalize_path(path: &std::path::Path) -> String {
      }
  }
  
@@ -6877,7 +6880,7 @@ index abcd92c..3623d65 100644
  }
  
  /// Extract the `sun_path` from an `AF_UNIX` sockaddr in child memory.
-@@ -1810,7 +1962,7 @@ fn read_argv_for_event(notif: &SeccompNotif, argv_ptr: u64, notif_fd: RawFd) ->
+@@ -1810,7 +1965,7 @@ fn read_argv_for_event(notif: &SeccompNotif, argv_ptr: u64, notif_fd: RawFd) ->
          let str_ptr = u64::from_ne_bytes(ptr_bytes[..8].try_into().ok()?);
          if str_ptr == 0 { break; } // NULL terminator
  
@@ -6886,7 +6889,7 @@ index abcd92c..3623d65 100644
              args.push(s);
          } else {
              break;
-@@ -1882,16 +2034,19 @@ fn decode_sendmmsg_extras(
+@@ -1882,16 +2037,19 @@ fn decode_sendmmsg_extras(
  async fn emit_policy_event(
      notif: &SeccompNotif,
      action: &NotifAction,
@@ -6908,7 +6911,7 @@ index abcd92c..3623d65 100644
      let nr = notif.data.nr as i64;
      let denied = matches!(action, NotifAction::Errno(_));
      let name = syscall_name(nr);
-@@ -1934,7 +2089,7 @@ async fn emit_policy_event(
+@@ -1934,7 +2092,7 @@ async fn emit_policy_event(
              notif.data.args[1]
          };
          argv = read_argv_for_event(notif, argv_ptr, notif_fd);
@@ -6917,7 +6920,7 @@ index abcd92c..3623d65 100644
              .map(std::path::PathBuf::from);
      }
  
-@@ -1998,7 +2153,7 @@ async fn emit_policy_event(
+@@ -1998,7 +2156,7 @@ async fn emit_policy_event(
      // openat/openat2/open: resolved path + flags.
      if nr == libc::SYS_openat || nr == arch::SYS_OPENAT2 || Some(nr) == arch::sys_open() {
          if let Some(open_args) = decode_open_args(notif, notif_fd) {
@@ -6926,7 +6929,7 @@ index abcd92c..3623d65 100644
                  .map(std::path::PathBuf::from);
              flags = Some(open_args.flags);
          }
-@@ -2016,8 +2171,8 @@ async fn emit_policy_event(
+@@ -2016,8 +2174,8 @@ async fn emit_policy_event(
          || Some(nr) == arch::sys_link() || Some(nr) == arch::sys_rename()
          || Some(nr) == arch::sys_renameat();
      if is_fs_mutating {
@@ -6937,7 +6940,7 @@ index abcd92c..3623d65 100644
      }
  
      
-@@ -2155,8 +2310,10 @@ async fn handle_notification(
+@@ -2155,8 +2313,10 @@ async fn handle_notification(
      fd: RawFd,
      defer_sem: &Arc<tokio::sync::Semaphore>,
  ) {
@@ -6948,7 +6951,7 @@ index abcd92c..3623d65 100644
      // Ensure every pid that produces a notification has per-process
      // supervisor state and an exit watcher. The fork handler runs on
      // the *parent* pid (the child doesn't exist yet at clone-time), so
-@@ -2262,7 +2419,7 @@ async fn handle_notification(
+@@ -2262,7 +2422,7 @@ async fn handle_notification(
      // Emit event to policy_fn callback if active. For execve, argv is
      // only populated after `exec_freeze` has stopped every possible
      // writer, and those tasks stay stopped until after NOTIF_SEND.
@@ -6957,7 +6960,7 @@ index abcd92c..3623d65 100644
          use crate::policy_fn::Verdict;
          match verdict {
              Verdict::Deny => { action = NotifAction::Errno(libc::EPERM); }
-@@ -2385,20 +2542,6 @@ pub async fn supervisor(
+@@ -2385,20 +2545,6 @@ pub async fn supervisor(
      pending_handlers: Vec<(i64, std::sync::Arc<dyn super::dispatch::Handler>)>,
      startup: tokio::sync::oneshot::Sender<io::Result<()>>,
  ) {
@@ -6978,7 +6981,7 @@ index abcd92c..3623d65 100644
      // Build the dispatch table once at startup.
      let dispatch_table = Arc::new(super::dispatch::build_dispatch_table(
          &ctx.policy,
-@@ -2408,34 +2551,71 @@ pub async fn supervisor(
+@@ -2408,34 +2554,71 @@ pub async fn supervisor(
      ));
  
      // Try to enable sync wakeup (Linux 6.7+, ignore error on older kernels).
@@ -7069,7 +7072,7 @@ index abcd92c..3623d65 100644
      'outer: loop {
          let mut ready = match async_fd.readable().await {
              Ok(r) => r,
-@@ -2450,14 +2630,6 @@ pub async fn supervisor(
+@@ -2450,14 +2633,6 @@ pub async fn supervisor(
                      let notif = match recv_notif(fd) {
                          Ok(n) => n,
                          Err(e) if e.raw_os_error() == Some(libc::EINTR) => continue,
@@ -7084,7 +7087,7 @@ index abcd92c..3623d65 100644
                          Err(e) if e.raw_os_error() == Some(libc::ENOENT) => continue,
                          Err(_) => break 'outer,
                      };
-@@ -2475,14 +2647,13 @@ pub async fn supervisor(
+@@ -2475,14 +2650,13 @@ pub async fn supervisor(
  /// Periodic sweep that drops `ProcessIndex` entries for exited PIDs.
  /// Per-process state hangs off these entries via `Arc`, so dropping
  /// them releases everything in one step.
@@ -7102,7 +7105,7 @@ index abcd92c..3623d65 100644
      }
  }
  
-@@ -2538,14 +2709,25 @@ pub(crate) fn spawn_pid_watcher(
+@@ -2538,14 +2712,25 @@ pub(crate) fn spawn_pid_watcher(
  /// killing innocent workloads. Only a thread-group leader's entry carries
  /// a charge, so crediting whatever this entry holds is self-limiting.
  pub(crate) async fn cleanup_pid(ctx: &super::ctx::SupervisorCtx, key: super::state::PidKey) {
@@ -7135,7 +7138,7 @@ index abcd92c..3623d65 100644
  }
  
  // ============================================================
-@@ -2595,7 +2777,7 @@ mod tests {
+@@ -2595,7 +2780,7 @@ mod tests {
                  .map(|s| s.to_vec())
                  .ok_or_else(|| NotifError::Supervisor("read past fake memory".into()))
          };
