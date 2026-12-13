@@ -12,16 +12,20 @@ npm run build
 pi -e /absolute/path/to/pi-speculative-action
 ```
 
-在 Pi 中运行 `/speculative-action`。打开 `enabled` 可启用提前执行，`reuseEnabled` 单独控制缓存复用。全局配置放在 `<agent-dir>/speculative-action.json`，项目配置放在 `.pi/speculative-action.json`。例如下面的设置允许受控子进程自行计算并发布步骤。其余选项及默认值见[配置定义](src/config-schema.ts)。
+在 Pi 中运行 `/speculative-action on` 开启预测，运行 `/speculative-action status` 查看连接和复用统计。全局配置放在 `<agent-dir>/speculative-action.json`，项目配置放在 `.pi/speculative-action.json`。[配置定义](src/config-schema.ts)
 
-```json
-{
-  "enabled": true,
-  "config": {
-    "subcomputation": { "exposeToControlledProcesses": true }
-  }
-}
-```
+## 扩展的执行后端 specd
+
+扩展通过 Unix socket 使用 `thinkspec.v2`。预测走 Speculate，Actor 的 Bash 和文件工具走 Execute，由 specd 验证并采纳命中结果。会话中的改动在任务结束时通过 Flush 发布，退出时再发布并脱离会话。命令默认禁用网络，只读挂载工具链。服务不可用时，Pi 直接在工作区执行工具，暂停投机，10 秒后下次调用重试。连接中断时不会自动重跑结果未知的命令。
+
+1. 优先连接 `PI_SPEC_SPECD` 指定的 socket，其次为 `$XDG_RUNTIME_DIR/specd.sock` 或 `/tmp/specd-<uid>/specd.sock`。
+2. 都未监听时，设置 `PI_SPEC_SPECD_AUTOSTART=0` 可禁止自动启动。否则依次查找 `PI_SPEC_SPECD_BINARY`、`$PI_SPEC_SPECD_PACKAGE/bin/specd`、包内的 `vendor/specd/<platform>-<arch>/bin/specd` 和 `specd-pkg/bin/specd`、`~/.local/share/pi-spec-specd/bin/specd`、`~/.local/bin/specd`。平台和架构用 Node 的名称，如 `linux-arm64`。
+3. 自动启动的 daemon 在默认 socket 监听，数据目录为 `${XDG_DATA_HOME:-$HOME/.local/share}/pi-spec-specd/data`，可供多个工作区共用。Linux 上优先使用 `systemd-run --user --scope -p Delegate=yes`，可通过 `PI_SPEC_SPECD_SYSTEMD=0` 关闭。
+4. 发行包可以提供 `libexec/specd-observer/observe` 和 `share/specd/default-reuse.toml`。环境变量 `PI_SPEC_SPECD_OBSERVER` 和 `PI_SPEC_SPECD_CONFIG` 优先。子进程复用需要可执行且具备相应权限的观察器、支持读集的文件系统和启用重放的配置。已运行的 daemon 沿用自己的配置。
+
+发行包根目录的 `manifest.json` 示例结构为 `{"version":"1.0.0","target":{"os":"linux","arch":"arm64"},"sha256":{"bin/specd":"<64 位十六进制摘要>"}}`。启动前检查平台、架构和列出的文件摘要。单个摘要字符串只校验主程序。也支持没有清单的独立可执行文件。
+
+`PI_SPEC_SPECD_ON_DIVERGED` 决定重连时如何处理尚未发布的改动，默认 `publish` 合并无冲突的改动，`refuse` 拒绝打开，`discard` 丢弃未发布的改动。诊断记录在 `<agent-dir>/speculative-action/thinkfs/<cwd 哈希>.events.jsonl`，其中 `task.specd` 记录服务次数、Actor 和投机各自的子进程复用次数及毫秒数。`exec_end` 记录单次运行和服务各阶段耗时（微秒）。
 
 ## 接入自己的工具或后端
 
@@ -38,7 +42,7 @@ pi -e /absolute/path/to/pi-speculative-action
 
 Linux 上可用 `subcomputation.pythonImports: false` 关闭 Python 源码编译适配。自定义 uv 或 pyenv 安装可通过 `UV_PYTHON_INSTALL_DIR` 或 `PYENV_ROOT` 指定。
 
-## Linux 进程复用
+## 嵌入式 Host 的 Linux 进程复用
 
 在 Linux 原生文件系统上构建。执行域需要 cgroup v2、内核 BTF、eBPF tracing/kprobe 与 `bpf_loop`。安装程序会检查构建依赖。
 
@@ -49,7 +53,7 @@ sudo ~/.local/bin/pi-speculative-domain --user "$(id -u)" env PATH="$PATH" "$(co
 
 子进程观测另需合格的 `PI_SPEC_HELD_EXEC_OBSERVER`。编译参数在 `config.nativeBuild`；修改后将底层配置保存为 JSON，执行 `npm run setup:linux -- --config /path/to/config.json` 再重启执行域。[安装与诊断脚本](src/setup-linux-process-backend.mjs)
 
-## Windows 文件资源复用
+## 嵌入式 Host 的 Windows 文件资源复用
 
 对象租约助手使用 Python 3。可通过 `filesystem.windowsObjectLeaseCommand` 选择解释器，例如 `["py", "-3"]`。助手不可用时普通文件工具仍可执行。[Windows 文件测试](test/filesystem-lease.test.ts)
 

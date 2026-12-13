@@ -4,6 +4,7 @@ import {
 	convertToLlm,
 	getAgentDir,
 	getShellConfig,
+	VERSION,
 	SettingsManager,
 	type ExtensionAPI,
 	type ExtensionCommandContext,
@@ -12,11 +13,10 @@ import {
 	type ExtensionUIContext,
 } from "@earendil-works/pi-coding-agent";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { mkdir, realpath } from "node:fs/promises";
+import { createHash } from "node:crypto";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { PI_ACTION_SEMANTICS } from "./action-semantics.ts";
-import { createResourceSnapshotExecutionWorld, type AgentExecutionWorld } from "./agent-execution-world.ts";
+import type { AgentExecutionWorld } from "./agent-execution-world.ts";
 import {
 	attachSdkTools,
 	createSpeculativeActionHost,
@@ -37,22 +37,10 @@ import {
 	type SpeculativeActionPackageSettings,
 } from "./config-schema.ts";
 import { DrafterTaskBudget } from "./drafter-plan-source.ts";
-import type { ExecutionWorldDiagnosticSnapshot, WorldReuseMetrics } from "./execution-world.ts";
-import { LinuxProcessReuseBackend } from "./linux-process-backend.ts";
-import {
-	adaptProcessToolOperations,
-	createControlledBashOperations,
-	createRestorableProcessExecutionWorld,
-	definedProcessEnvironment,
-	ProcessExecutionCoordinator,
-	type ProcessRouteSnapshot,
-} from "./linux-process-world.ts";
-import {
-	createClosedSearchProfile,
-	createPiToolDefinitions,
-	PI_CLOSED_SEARCH_TOOLS,
-	resolvePiToolInvocation,
-} from "./pi-tool-invocation.ts";
+import { emptyWorldReuseMetrics, type ExecutionWorldDiagnosticSnapshot, type WorldReuseMetrics } from "./execution-world.ts";
+import type { ProcessRouteSnapshot } from "./linux-process-world.ts";
+import { createPiToolDefinitions, resolvePiToolInvocation } from "./pi-tool-invocation.ts";
+import { createSpecdActorTool, createSpecdExecutionWorld, specdSemantics, SpecdWorkspace, SPECD_WORLD_ID } from "./thinkfs/specd-world.ts";
 import { asRecord, errorMessage } from "./primitives.ts";
 import { RuntimeLifecycleLane, waitForCompletion } from "./runtime-lifecycle.ts";
 import {
@@ -67,7 +55,7 @@ import {
 	toolSpeedup,
 	type SpeculativeTraceSummary,
 } from "./task-timing.ts";
-import { WorkspaceSandboxService } from "./workspace-sandbox.ts";
+
 const STATUS_KEY = "speculative-action";
 const ACTOR_REQUEST_ID_HEADER = "x-speculation-actor-id";
 const BRANCH_COUNT_HEADER = "x-speculation-branches";
@@ -77,6 +65,9 @@ export type EffectiveSpeculativeActionSettings = ReturnType<typeof normalizeSpec
 export type SpeculativeActionMetrics = SpeculativeTraceSummary & {
 	/** Reuse on the authoritative Actor path, excluding reuse internal to speculative branches. */
 	readonly actorProcessReuse: WorldReuseMetrics;
+	/** Latest daemon counters and timings for the current workspace. */
+	readonly specd?: SpecdWorkspace["metrics"];
+	readonly degraded?: string;
 	readonly selfSpeculation?: SelfSpeculationCoordinatorSnapshot;
 };
 export type ExecutionRoutesSnapshot = {
@@ -95,7 +86,6 @@ export interface SpeculativeActionExtensionDependencies {
 	) => readonly AgentExecutionWorld[];
 	readonly createHost?: typeof createSpeculativeActionHost;
 	readonly createSettingsStore?: (cwd: string) => SpeculativeSettingsStore;
-	readonly createWorkspaceSandboxService?: () => WorkspaceSandboxService;
 	readonly selfSpeculationFetch?: typeof globalThis.fetch;
 	/** Observes every Drafter response, including Actor probes, without receiving credentials. */
 	readonly onDrafterResponse?: (
@@ -245,29 +235,6 @@ async function installController(
 	const settings = () => currentSettings;
 	const drafterBudget = new DrafterTaskBudget();
 	const lifecycle = new RuntimeLifecycleLane();
-	type SearchProfile = Awaited<ReturnType<typeof createClosedSearchProfile>>;
-	type SearchRoute = {
-		ready: Promise<SearchProfile | undefined>;
-		profile?: SearchProfile;
-	};
-	let search: SearchRoute | undefined;
-	const closedSearchEnabled = () => !lifecycle.sealed && currentSettings.searchExecution !== "native";
-	const prepareSearch = (): Promise<SearchProfile | undefined> => {
-		if (search) return search.ready;
-		const entry: SearchRoute = {
-			ready: createClosedSearchProfile(context.cwd).then(
-				(profile) => (entry.profile = profile),
-				() => undefined,
-			),
-		};
-		search = entry;
-		return entry.ready;
-	};
-	const resetSearch = async () => {
-		const previous = search;
-		search = undefined;
-		await previous?.ready.then((profile) => profile?.dispose());
-	};
 	let lastActorOrigin: string | undefined;
 	// Registry completion takes raw per-API options; Drafter options are simple (reasoning levels) like the Actor's.
 	const completeDraft: CreateSpeculativeActionHostOptions["complete"] = (model, llmContext, options) =>
@@ -370,78 +337,29 @@ async function installController(
 		fetch: dependencies.selfSpeculationFetch,
 	});
 	const piToolSettings = loadPiToolSettings(context);
-	const primaryExecutionWorlds = configuration.run(
-		() =>
-			dependencies.createExecutionWorlds?.({
-				cwd: context.cwd,
-				autoResizeImages: piToolSettings.autoResizeImages,
-				settings,
-			}) ?? [],
-	);
-	let storeRoot =
-		configuration.current.storage.root ?? path.join(getAgentDir(), "speculative-action", "process-reuse");
-	try {
-		await mkdir(storeRoot, { recursive: true, mode: 0o700 });
-		storeRoot = await realpath(storeRoot);
-	} catch {
-		/* An unavailable cache cannot prevent the original tools from running. */
-	}
-	configuration.update({
-		...configuration.current,
-		storage: { ...configuration.current.storage, root: storeRoot },
+	// An injected world set replaces the default provider. It must never open a second session
+	// over the same workspace, even when the set is empty.
+	const injected = configuration.run(() => dependencies.createExecutionWorlds?.({
+		cwd: context.cwd, autoResizeImages: piToolSettings.autoResizeImages, settings,
+	}));
+	const specdTools = {
+		autoResizeImages: piToolSettings.autoResizeImages,
+		shellPath: piToolSettings.shellPath,
+		commandPrefix: piToolSettings.shellCommandPrefix,
+		context: () => latestContext,
+	};
+	const hash = createHash("sha256").update(context.cwd).digest("hex").slice(0, 16);
+	const shell = piToolSettings.shellPath && getShellConfig(piToolSettings.shellPath);
+	const specd = injected ? undefined : new SpecdWorkspace({
+		cwd: context.cwd,
+		shell: shell ? [shell.shell, ...shell.args] : undefined,
+		eventsFile: path.join(getAgentDir(), "speculative-action", "thinkfs", hash + ".events.jsonl"),
 	});
-	const store = { reservedRoot: true } as const;
-	const rawProcessExecutor = adaptProcessToolOperations(
-		createControlledBashOperations({
-			shellPath: getShellConfig(piToolSettings.shellPath).shell,
-		}),
-	);
-	const processBackend = configuration.run(() => new LinuxProcessReuseBackend({ storeRoot, store }));
-	const processCoordinator = new ProcessExecutionCoordinator(
-		processBackend.completedReplayExecutor(rawProcessExecutor, {
-			sourceRoot: context.cwd,
-			invocation: (request) =>
-				resolvePiToolInvocation(
-					"bash",
-					{ command: request.command, timeout: request.timeout },
-					{
-						cwd: request.cwd,
-						shellPath: piToolSettings.shellPath,
-						environment: definedProcessEnvironment(request.environment),
-					},
-				)?.process,
-		}),
-	);
-	const workspaceSandbox = configuration.run(
-		() => dependencies.createWorkspaceSandboxService?.() ?? new WorkspaceSandboxService(),
-	);
-	workspaceSandbox.useContentStore(processBackend.store);
-	const processWorld = configuration.run(() =>
-		createRestorableProcessExecutionWorld({
-			backend: processBackend,
-			workspaceSandbox,
-			coordinator: processCoordinator,
-			tools: ["bash"],
-			storeRoot,
-		}),
-	);
-	const resourceWorld = createResourceSnapshotExecutionWorld(PI_ACTION_SEMANTICS, {
-		maxBytes: () => currentSettings.resourceCacheMaxBytes,
-		persistentInputs: { store: processBackend.store, internalCache: true },
-	});
-	const executionWorlds = [
-		...new Set([
-			...primaryExecutionWorlds,
-			processWorld,
-			workspaceSandbox.createExecutionWorld(),
-			{ ...resourceWorld, storage: processWorld.storage },
-		]),
-	];
-	const primaryExecutionWorldIDs = new Set(primaryExecutionWorlds.map((world) => world.id));
-	const speculativeExecutionWorldEnabled = (backend: string): boolean =>
-		primaryExecutionWorldIDs.has(backend)
-			? currentSettings.executionRouting.primary
-			: currentSettings.executionRouting.nativeFallback;
+	const executionWorlds = injected ?? [createSpecdExecutionWorld(specd!, specdTools)];
+	const primaryExecutionWorldIDs = new Set(executionWorlds.map(world => world.id));
+	const speculativeExecutionWorldEnabled = () => currentSettings.executionRouting.primary &&
+		(!specd || (currentSettings.enabled && currentSettings.reuseEnabled !== false));
+	void specd?.prepare();
 	const controls = new Set(executionWorlds.flatMap((world) => (world.storage ? [world.storage] : [])));
 	const configureExecutionStorage = () => {
 		for (const control of controls)
@@ -453,10 +371,8 @@ async function installController(
 	configureExecutionStorage();
 	let executionDiagnostics: readonly ExecutionWorldDiagnosticSnapshot[] = [];
 	const executionRoutes = (): ExecutionRoutesSnapshot => ({
-		worlds: executionDiagnostics,
-		actorProcessReplay: processWorld.nativeDiagnostics(
-			currentSettings.reuseEnabled && currentSettings.executionRouting.nativeFallback,
-		),
+		worlds: executionDiagnostics.map(world => specd && world.id === SPECD_WORLD_ID
+			? { ...world, ...specd.diagnostics() } : world),
 		primaryIDs: primaryExecutionWorldIDs,
 	});
 	const agentTools = new Map(
@@ -464,7 +380,6 @@ async function installController(
 			...createPiToolDefinitions(context.cwd, {
 				read: { autoResizeImages: piToolSettings.autoResizeImages },
 				bash: {
-					operations: processCoordinator.operations,
 					shellPath: piToolSettings.shellPath,
 					commandPrefix: piToolSettings.shellCommandPrefix,
 				},
@@ -473,8 +388,10 @@ async function installController(
 			name,
 			{
 				...definition,
-				execute: (callID, input, signal, onUpdate) =>
-					definition.execute(callID, input as never, signal, onUpdate as never, latestContext),
+				execute: specd
+					? createSpecdActorTool(specd, specdTools, name)
+					: (callID, input, signal, onUpdate) =>
+							definition.execute(callID, input as never, signal, onUpdate as never, latestContext),
 			},
 		]),
 	);
@@ -482,7 +399,9 @@ async function installController(
 		(isStockSdkTool(tool) && agentTools.get(tool.name)) || sdkCallbackTool(tool);
 	const visibleMetrics = (): SpeculativeActionMetrics => ({
 		...currentMetrics,
-		actorProcessReuse: processWorld.actorMetrics(),
+		actorProcessReuse: emptyWorldReuseMetrics(),
+		...(specd?.metrics && { specd: specd.metrics }),
+		...(specd?.degraded && { degraded: specd.degraded }),
 		selfSpeculation: selfSpeculation.snapshot(),
 	});
 	function renderFooter(): void {
@@ -491,7 +410,13 @@ async function installController(
 		const sp = m.tasks > 0 ? toolSpeedup(m) : null;
 		const routes = executionRoutes();
 		const ready = routes.worlds.filter((w) => w.state === "ready" || w.observation?.state === "ready").length;
-		ui.setStatus(STATUS_KEY, `spec:${settings().enabled ? "on" : "off"} · ${sp === null ? "n/a" : `${sp.toFixed(2)}x`} · reused ${m.speculativeHits}/${m.actorActions} · worlds ${ready}/${routes.worlds.length}`);
+		const backend = m.degraded ? "specd unavailable" : m.specd
+			? `specd served ${m.specd.served}, subprocesses ${m.specd.reused}`
+			: `worlds ${ready}/${routes.worlds.length}`;
+		ui.setStatus(STATUS_KEY, [
+			`spec:${settings().enabled ? "on" : "off"}`, sp === null ? "n/a" : `${sp.toFixed(2)}x`,
+			`reused ${m.speculativeHits}/${m.actorActions}`, backend,
+		].join(" · "));
 	}
 	const host = (dependencies.createHost ?? createSpeculativeActionHost)(sessionID, {
 		cwd: context.cwd,
@@ -502,15 +427,18 @@ async function installController(
 		draftModel: draftModelFor,
 		preflight: ({ toolName }) => latestContext.isProjectTrusted() && pi.getActiveTools().includes(toolName),
 		resolveInvocation: async (tool, input, definition) => {
-			if (!definition || agentTools.get(tool) !== definition)
-				return definition && sdkToolInvocation(definition, latestContext.cwd);
-			if (closedSearchEnabled() && PI_CLOSED_SEARCH_TOOLS.includes(tool)) {
-				const invocation = (await prepareSearch())?.invocations.get(tool);
-				if (invocation) return invocation; // Qualification precedes identity binding; never switch an admitted call.
+			if (!definition || agentTools.get(tool) !== definition) {
+				if (!definition) return;
+				const invocation = sdkToolInvocation(definition, latestContext.cwd);
+				return specd ? { ...invocation, authoritativeOnly: true } : invocation;
 			}
+			if (specd) return {
+				executor: "specd.pi", identity: { executor: "specd.pi", cwd: context.cwd, version: VERSION },
+				semantics: specdSemantics(tool),
+			};
 			return resolvePiToolInvocation(tool, input, {
 				cwd: latestContext.cwd,
-				environment: piShellEnvironment(latestContext),
+				environment: Object.fromEntries(Object.entries(process.env).filter((pair): pair is [string, string] => pair[1] !== undefined)),
 				autoResizeImages: piToolSettings.autoResizeImages,
 				modelSupportsImages: latestContext.model?.input.includes("image") ?? true,
 				shellPath: piToolSettings.shellPath,
@@ -518,7 +446,7 @@ async function installController(
 			});
 		},
 		executionWorlds,
-		provenanceStore: processBackend.store,
+		exclusiveExecutionWorlds: true,
 		speculativeExecutionWorldEnabled,
 		actorForkPlanSource: selfSpeculation.actorForkPlanSource,
 		onEvent: (event) => {
@@ -540,20 +468,8 @@ async function installController(
 	});
 	const refreshExecutionDiagnostics = (refresh = false): Promise<void> =>
 		lifecycle.admit(async () => {
-			if (refresh) await resetSearch();
-			if (currentSettings.enabled && currentSettings.executionRouting.nativeFallback) {
-				processBackend.prewarm();
-				workspaceSandbox.prewarm(context.cwd);
-			}
 			if (currentSettings.enabled && currentSettings.selfSpeculation.enabled) selfSpeculation.prewarm();
-			const preparations = [
-				closedSearchEnabled() ? prepareSearch() : undefined,
-				Promise.resolve().then(() => host.executionWorldDiagnostics(refresh)),
-			] as const;
-			// A failed provider cannot detach preparation from refresh or shutdown ownership.
-			const [, diagnostics] = await Promise.all(preparations).finally(() => Promise.allSettled(preparations));
-			executionDiagnostics = diagnostics;
-			if (currentSettings.enabled && currentSettings.executionRouting.nativeFallback) host.prewarm?.();
+			executionDiagnostics = await host.executionWorldDiagnostics(refresh);
 			await recoverSpeculation(() => host.runtime.settingsChanged());
 			renderFooter();
 		});
@@ -563,6 +479,7 @@ async function installController(
 		refreshExecutionDiagnostics,
 		executionRoutes,
 		maintainExecutionStorage: async (operation: "gc" | "clear") => {
+			if (!controls.size) return { text: "Storage is managed by the execution backend.", failed: false };
 			let entries = 0;
 			let artifacts = 0;
 			let failed = 0;
@@ -593,7 +510,7 @@ async function installController(
 			else settingsStore.clear();
 			const effective = settingsStore.effective();
 			const updatedConfig = effective?.config;
-			configuration.update({ ...updatedConfig, storage: { ...updatedConfig?.storage, root: storeRoot } });
+			configuration.update(updatedConfig ?? {});
 			currentSettings = normalizeSpeculativeActionSettings(effective);
 			configureExecutionStorage();
 			if (!currentSettings.enabled || !currentSettings.selfSpeculation.enabled) selfSpeculation.reset();
@@ -627,16 +544,16 @@ async function installController(
 							tools: tools.map((current) => (current.name === tool.name ? selected : current)),
 						},
 						signal,
-						async (operation) =>
-							operation.invocation?.authoritative
-								? (
-										await operation.invocation.authoritative({
-											callID,
-											args: operation.input,
-											signal: signal ?? new AbortController().signal,
-										})
-									).result
-								: selected.execute(...args),
+						async (operation) => {
+							const invoke = async () => {
+								if (!operation.invocation?.authoritative) return selected.execute(...args);
+								const settlement = await operation.invocation.authoritative({
+									callID, args: operation.input, signal: signal ?? new AbortController().signal,
+								});
+								return settlement.result;
+							};
+							return specd && !isStockSdkTool(selected) ? specd.callback(invoke) : invoke();
+						},
 					);
 				};
 				const actorContext = {
@@ -656,14 +573,6 @@ async function installController(
 					},
 					nextContext.signal,
 				);
-				if (currentSettings.enabled && currentSettings.executionRouting.nativeFallback) {
-					const prewarmCwd = nextContext.cwd;
-					setImmediate(() => {
-						if (lifecycle.sealed) return;
-						processBackend.prewarm();
-						workspaceSandbox.prewarm(prewarmCwd);
-					});
-				}
 			} catch {
 				releaseActorDispatched();
 				// Speculation is optional; the actor request remains authoritative.
@@ -711,6 +620,17 @@ async function installController(
 				lastTurnID = turnID;
 			}
 			await recoverSpeculation(() => host.finishTurn(turnID, terminal));
+			if (terminal && specd) {
+				try {
+					const { lost } = await specd.flush();
+					if (lost) ui?.notify(lost, "warning");
+				} catch (error) {
+					ui?.notify(`specd could not publish the workspace. ${errorMessage(error)}`, "error");
+				}
+				await specd.statistics();
+				specd.event("task", { metrics: currentMetrics, stats: specd.stats, specd: specd.metrics, degraded: specd.degraded });
+				renderFooter();
+			}
 			if (terminal) selfSpeculation.reset();
 			else selfSpeculation.endTurn();
 			if (terminal) lastTurnID = undefined;
@@ -737,17 +657,15 @@ async function installController(
 					const updated = await recoverSpeculation(() => host.executionWorldDiagnostics(false));
 					if (updated) executionDiagnostics = updated;
 				}
-				const routes = executionRoutes();
 				return Promise.resolve()
 					.then(() => settingsStore.flush())
 					.finally(() => host.dispose())
 					.finally(disconnectProbe)
-					.finally(() => workspaceSandbox.dispose())
+					.finally(() => specd?.close())
 					.finally(() => selfSpeculation.dispose())
-					.finally(resetSearch)
 					.finally(() => {
 						try {
-							dependencies.onMetrics?.(visibleMetrics(), routes);
+							dependencies.onMetrics?.(visibleMetrics(), executionRoutes());
 						} catch {
 							/* Reporting cannot change cleanup. */
 						}
@@ -767,29 +685,6 @@ async function recoverSpeculation<T>(operation: () => Promise<T>): Promise<T | u
 	} catch {
 		return undefined;
 	}
-}
-function piShellEnvironment(context: ExtensionContext): Readonly<Record<string, string>> {
-	const environment: NodeJS.ProcessEnv = { ...process.env };
-	const pathKey = Object.keys(environment).find((key) => key.toLowerCase() === "path") ?? "PATH";
-	const binDirectory = path.join(getAgentDir(), "bin");
-	const currentPath = environment[pathKey] ?? "";
-	if (!currentPath.split(path.delimiter).includes(binDirectory)) {
-		environment[pathKey] = [binDirectory, currentPath].filter(Boolean).join(path.delimiter);
-	}
-	delete environment.PI_SESSION_ID;
-	delete environment.PI_SESSION_FILE;
-	delete environment.PI_PROVIDER;
-	delete environment.PI_MODEL;
-	delete environment.PI_REASONING_LEVEL;
-	environment.PI_SESSION_ID = context.sessionManager.getSessionId();
-	const sessionFile = context.sessionManager.getSessionFile();
-	if (sessionFile) environment.PI_SESSION_FILE = sessionFile;
-	if (context.model) {
-		environment.PI_PROVIDER = context.model.provider;
-		environment.PI_MODEL = context.model.id;
-	}
-	if (context.thinkingLevel) environment.PI_REASONING_LEVEL = context.thinkingLevel;
-	return definedProcessEnvironment(environment);
 }
 function loadPiToolSettings(context: ExtensionContext) {
 	const settings = SettingsManager.create(context.cwd, getAgentDir(), {

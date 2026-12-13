@@ -37,6 +37,7 @@
 		"dist",
 		"src",
 		"vendor",
+		"specd-pkg",
 		"examples",
 		"README.md",
 		"CHANGELOG.md",
