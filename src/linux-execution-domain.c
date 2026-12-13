@@ -34,6 +34,14 @@ static inline unsigned version_bucket(struct pi_domain_record key, unsigned long
 #define LINUX_STDERR_FD 2
 #define LINUX_F_SETFD 2
 #define LINUX_F_DUPFD_CLOEXEC 1030
+#define LINUX_MAP_SHARED 1
+#define LINUX_PROT_WRITE 2
+#define FUTEX_KEY_OFFSET_MASK 3
+#define FUTEX_KEY_INODE 1
+#define FUTEX_KEY_MMSHARED 2
+#define PI_DOMAIN_SHARED_INODES 16
+#define PI_OWNED_INODE_CAP 4096
+#define PI_SHARED_INODE_DOMAINS 1024
 
 struct pt_regs {
   unsigned long orig_ax;
@@ -69,6 +77,7 @@ struct inode {
   struct atomic_t i_dio_count;
   struct address_space *i_mapping;
   struct rw_semaphore i_rwsem;
+  struct atomic64_t i_sequence;
 } __attribute__((preserve_access_index));
 struct dentry {
   struct dentry *d_parent;
@@ -858,8 +867,67 @@ int execution_filename(unsigned long long *context) {
 }
 
 /* An unflagged pthread join can still use an mm-local key. Check the key the
- * kernel actually resolved; an inode-backed key can wait on another process. */
+ * kernel actually resolved; an inode-backed key can wait on another process
+ * unless the backing inode was created inside this domain and never opened outside it. */
+struct domain_shared_inodes {
+  __u64 inodes[PI_DOMAIN_SHARED_INODES];
+  __u32 next;
+  __u32 reserved;
+};
+struct {
+  __uint(type, BPF_MAP_TYPE_LRU_HASH);
+  __uint(max_entries, PI_OWNED_INODE_CAP);
+  __type(key, __u64);
+  __type(value, __u64);
+} owned_inodes SEC(".maps");
+struct {
+  __uint(type, BPF_MAP_TYPE_LRU_HASH);
+  __uint(max_entries, PI_OWNED_INODE_CAP);
+  __type(key, __u64);
+  __type(value, __u64);
+} owned_futex_seqs SEC(".maps");
+struct {
+  __uint(type, BPF_MAP_TYPE_LRU_HASH);
+  __uint(max_entries, PI_SHARED_INODE_DOMAINS);
+  __type(key, __u64);
+  __type(value, struct domain_shared_inodes);
+} domain_shared_inodes SEC(".maps");
+
+static __always_inline void revoke_owned_inode(struct inode *inode, __u64 cur_owner) {
+  if (!inode)
+    return;
+  __u64 ptr = (__u64)inode;
+  __u64 *rec = bpf_map_lookup_elem(&owned_inodes, &ptr);
+  if (!rec || (cur_owner && *rec == cur_owner))
+    return;
+  bpf_map_delete_elem(&owned_inodes, &ptr);
+  if (bpf_core_field_exists(inode->i_sequence)) {
+    __u64 seq = (__u64)BPF_CORE_READ(inode, i_sequence.counter);
+    if (seq)
+      bpf_map_delete_elem(&owned_futex_seqs, &seq);
+  }
+}
+
+static __always_inline void record_domain_shared_inode(__u64 owner, __u64 ptr) {
+  struct domain_shared_inodes *slots = bpf_map_lookup_elem(&domain_shared_inodes, &owner);
+  if (!slots) {
+    struct domain_shared_inodes fresh = {};
+    fresh.inodes[0] = ptr;
+    fresh.next = 1;
+    bpf_map_update_elem(&domain_shared_inodes, &owner, &fresh, BPF_ANY);
+    return;
+  }
+  for (unsigned i = 0; i < PI_DOMAIN_SHARED_INODES; i++) {
+    if (slots->inodes[i] == ptr)
+      return;
+  }
+  __u32 idx = slots->next % PI_DOMAIN_SHARED_INODES;
+  slots->inodes[idx] = ptr;
+  slots->next = (idx + 1) % PI_DOMAIN_SHARED_INODES;
+}
+
 union futex_key {
+  struct { __u64 i_seq; } shared;
   struct { unsigned int offset; } both;
 } __attribute__((preserve_access_index));
 SEC("fexit/get_futex_key")
@@ -875,9 +943,38 @@ int observe_futex_key(unsigned long long *args) {
   unsigned offset;
   __u64 result;
   if (bpf_get_func_ret(args, &result) || (int)result ||
-      BPF_CORE_READ_INTO(&offset, key, both.offset) ||
-      ((offset & 3) != 0 && (offset & 3) != 2 /* FUT_OFF_MMSHARED */))
+      BPF_CORE_READ_INTO(&offset, key, both.offset)) {
     unsupported_syscall(state, owner, __NR_futex);
+    return 0;
+  }
+  unsigned kind = offset & FUTEX_KEY_OFFSET_MASK;
+  if (kind == 0 || kind == FUTEX_KEY_MMSHARED)
+    return 0;
+  if (kind == FUTEX_KEY_INODE && bpf_core_field_exists(((struct inode *)0)->i_sequence)) {
+    __u64 seq = 0;
+    if (!BPF_CORE_READ_INTO(&seq, key, shared.i_seq) && seq) {
+      __u64 *seq_owner = bpf_map_lookup_elem(&owned_futex_seqs, &seq);
+      if (seq_owner && *seq_owner == owner)
+        return 0;
+      struct domain_shared_inodes *slots = bpf_map_lookup_elem(&domain_shared_inodes, &owner);
+      if (slots) {
+        for (unsigned i = 0; i < PI_DOMAIN_SHARED_INODES; i++) {
+          __u64 ptr = slots->inodes[i];
+          if (!ptr)
+            continue;
+          __u64 *ino_owner = bpf_map_lookup_elem(&owned_inodes, &ptr);
+          if (!ino_owner || *ino_owner != owner)
+            continue;
+          __u64 ino_seq = (__u64)BPF_CORE_READ((struct inode *)ptr, i_sequence.counter);
+          if (ino_seq == seq) {
+            bpf_map_update_elem(&owned_futex_seqs, &seq, &owner, BPF_ANY);
+            return 0;
+          }
+        }
+      }
+    }
+  }
+  unsupported_syscall(state, owner, __NR_futex);
   return 0;
 }
 
@@ -1220,6 +1317,14 @@ int metadata_descriptor(unsigned long long *context) {
 }
 SEC("fentry/security_file_open")
 int execution_open(unsigned long long *context) {
+  struct file *file = (void *)context[0];
+  struct inode *inode = file ? BPF_CORE_READ(file, f_inode) : 0;
+  __u64 ptr = (__u64)inode;
+  if (ptr && bpf_map_lookup_elem(&owned_inodes, &ptr)) {
+    __u64 open_owner = 0;
+    current_domain(&open_owner);
+    revoke_owned_inode(inode, open_owner);
+  }
   __u64 owner = 0;
   struct pi_domain_state *state = metadata_state(&owner);
   if (!state || !metadata_tracee(owner))
@@ -1228,7 +1333,6 @@ int execution_open(unsigned long long *context) {
   struct metadata_call *call = bpf_map_lookup_elem(&metadata_calls, &pid);
   if (!call || call->owner != owner)
     return 0;
-  struct file *file = (void *)context[0];
   struct pi_domain_event *event = metadata_begin(owner, call->id, PI_OPEN_FILE, state);
   if (event) {
     struct pi_event_file head = event_file(file);
@@ -1687,7 +1791,23 @@ SEC("fexit/io_submit_one") int aio_exit(void *context) {
 }
 SEC("fentry/security_inode_init_security")
 int created_inode(unsigned long long *args) {
-  return inode_watch((void *)args[0], 64);
+  struct inode *inode = (void *)args[0];
+  if (inode) {
+    __u64 owner = 0;
+    __u64 ptr = (__u64)inode;
+    if (metadata_state(&owner)) {
+      revoke_owned_inode(inode, owner);
+      bpf_map_update_elem(&owned_inodes, &ptr, &owner, BPF_ANY);
+    } else {
+      revoke_owned_inode(inode, 0);
+    }
+  }
+  return inode_watch(inode, 64);
+}
+SEC("fentry/security_inode_free")
+int freed_inode(unsigned long long *args) {
+  revoke_owned_inode((void *)args[0], 0);
+  return 0;
 }
 SEC("fentry/security_file_permission")
 int permission(unsigned long long *args) {
@@ -1741,7 +1861,20 @@ SEC("fentry/security_mmap_file") int map_file(unsigned long long *args) {
       __sync_fetch_and_or(&clock->lost, 256);
     return 0;
   }
-  return (protection & 2) && (flags & 1) ? file_watch((void *)args[0], 4) : 0;
+  if (flags & LINUX_MAP_SHARED) {
+    struct file *file = (void *)args[0];
+    struct inode *inode = file ? BPF_CORE_READ(file, f_inode) : 0;
+    __u64 ptr = (__u64)inode;
+    __u64 *rec = ptr ? bpf_map_lookup_elem(&owned_inodes, &ptr) : 0;
+    if (rec) {
+      __u64 map_owner = 0;
+      if (metadata_state(&map_owner) && *rec == map_owner)
+        record_domain_shared_inode(map_owner, ptr);
+      else
+        revoke_owned_inode(inode, 0);
+    }
+  }
+  return (protection & LINUX_PROT_WRITE) && (flags & LINUX_MAP_SHARED) ? file_watch((void *)args[0], 4) : 0;
 }
 SEC("fentry/security_file_mprotect")
 int protect_file(unsigned long long *args) {
