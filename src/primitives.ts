@@ -558,6 +558,41 @@ const EVENT_LOOP_ABORT_CHECK_MASK = 63;
 const EVENT_LOOP_YIELD_CHECK_MASK = 31;
 const EVENT_LOOP_SLICE_MS = 4;
 const yieldEventLoop = () => new Promise<void>((resolve) => setImmediate(resolve));
+const backgroundSliceQueue: (() => boolean)[] = [];
+let backgroundSliceScheduled = false;
+
+function scheduleBackgroundSliceDrain(): void {
+	if (backgroundSliceScheduled || !backgroundSliceQueue.length) return;
+	backgroundSliceScheduled = true;
+	setImmediate(() => {
+		backgroundSliceScheduled = false;
+		while (backgroundSliceQueue.length) {
+			if (backgroundSliceQueue.shift()!()) break;
+		}
+		if (backgroundSliceQueue.length) scheduleBackgroundSliceDrain();
+	});
+}
+
+function yieldBackgroundSlice(signal?: AbortSignal): Promise<void> {
+	if (signal?.aborted) return Promise.reject(signal.reason);
+	return new Promise<void>((resolve, reject) => {
+		let settled = false;
+		const onAbort = () => {
+			if (settled) return;
+			settled = true;
+			reject(signal!.reason);
+		};
+		signal?.addEventListener("abort", onAbort, { once: true });
+		backgroundSliceQueue.push(() => {
+			if (settled) return false;
+			settled = true;
+			signal?.removeEventListener("abort", onAbort);
+			resolve();
+			return true;
+		});
+		scheduleBackgroundSliceDrain();
+	});
+}
 const foregroundContext = new AsyncLocalStorage<ForegroundStore>();
 let foregroundActive = 0;
 
@@ -664,10 +699,7 @@ export function createPromotableTask<T>(run: () => Promise<T>): PromotableTask<T
 /** Cooperatively yield one event-loop turn when unpromoted background work overlaps foreground activity; never hard-blocks. */
 export function waitForForegroundDrain(signal?: AbortSignal): Promise<void> {
 	if (isForegroundPriority() || foregroundActive === 0) return Promise.resolve();
-	if (signal?.aborted) return Promise.reject(signal.reason);
-	return yieldEventLoop().then(() => {
-		signal?.throwIfAborted();
-	});
+	return yieldBackgroundSlice(signal);
 }
 
 /** Cooperative 4ms time-slicing helper to prevent large synchronous loops from starving the event loop. */
@@ -678,8 +710,10 @@ export function createEventLoopSlice(signal?: AbortSignal): () => Promise<void> 
 		const idx = step++;
 		if ((idx & EVENT_LOOP_ABORT_CHECK_MASK) === 0) signal?.throwIfAborted();
 		if (idx === 0 || (idx & EVENT_LOOP_YIELD_CHECK_MASK) !== 0) return undefined;
-		if ((!isForegroundPriority() && foregroundActive > 0) || performance.now() - sliceStart >= EVENT_LOOP_SLICE_MS) {
-			return yieldEventLoop().then(() => {
+		const background = !isForegroundPriority();
+		if ((background && foregroundActive > 0) || performance.now() - sliceStart >= EVENT_LOOP_SLICE_MS) {
+			const wait = background ? yieldBackgroundSlice(signal) : yieldEventLoop();
+			return wait.then(() => {
 				signal?.throwIfAborted();
 				sliceStart = performance.now();
 			});
