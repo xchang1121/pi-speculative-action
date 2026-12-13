@@ -3047,7 +3047,8 @@ export class LinuxProcessReuseBackend {
 								};
 								while (checkedWriteIndex < snap.writes.length) {
 									const write = snap.writes[checkedWriteIndex++]!;
-									if (!write.paths?.length) return "taint:unresolved_write";
+									// Broker open confirmations and pipe/socket endpoints reconcile at seal time in observeExecution.
+									if (!write.paths?.length) continue;
 									for (const rawTarget of write.paths) {
 										const target = path.posix.resolve(rawTarget);
 										if (excludedWorkspacePath(target)) {
