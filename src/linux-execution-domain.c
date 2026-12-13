@@ -31,6 +31,10 @@ static inline unsigned version_bucket(struct pi_domain_record key, unsigned long
 #include <linux/mman.h>
 #include <linux/utsname.h>
 
+#define LINUX_STDERR_FD 2
+#define LINUX_F_SETFD 2
+#define LINUX_F_DUPFD_CLOEXEC 1030
+
 struct pt_regs {
   unsigned long orig_ax;
   unsigned long di;
@@ -576,6 +580,13 @@ static __always_inline int pure_syscall(unsigned long nr) {
   case __NR_sched_yield:
   case __NR_sched_get_priority_max:
   case __NR_sched_get_priority_min:
+  case __NR_close:
+  case __NR_close_range:
+  case __NR_dup:
+  case __NR_dup2:
+  case __NR_dup3:
+  case __NR_fork:
+  case __NR_vfork:
     return 1;
   default:
     return 0;
@@ -665,10 +676,6 @@ static __always_inline unsigned call_layout(unsigned long nr) {
   case __NR_getdents64:
   case __NR_lseek:
   case __NR_sendfile:
-  case __NR_close:
-  case __NR_dup:
-  case __NR_dup2:
-  case __NR_dup3:
   case __NR_connect:
   case __NR_bind:
   case __NR_listen:
@@ -698,7 +705,6 @@ static __always_inline unsigned call_layout(unsigned long nr) {
   case __NR_pipe2:
   case __NR_socket:
   case __NR_socketpair:
-  case __NR_close_range:
   case __NR_wait4:
   case __NR_waitid:
   case __NR_uname:
@@ -786,9 +792,7 @@ static __always_inline unsigned call_layout(unsigned long nr) {
   case __NR_pidfd_getfd:
   case __NR_pidfd_send_signal:
   case __NR_clone:
-  case __NR_fork:
   case __NR_clone3:
-  case __NR_vfork:
     return PI_LAYOUT(0, 0, 0, 0);
   default:
     return 0;
@@ -921,6 +925,15 @@ static int metadata_enter(struct pt_regs *registers, unsigned secure) {
     return 0;
   unsigned fd1 = (layout >> 12) & 15, fd2 = (layout >> 16) & 15;
   struct file *first = fd1 ? task_fd(operand(&call, fd1)) : 0;
+  /* Non-output lseek and descriptor-table fcntl (F_DUPFD/F_GETFD/F_SETFD/F_DUPFD_CLOEXEC)
+   * never alter file state or output stream metadata; skip emitting trace frames for them. */
+  if (number == __NR_lseek ||
+      (number == __NR_fcntl &&
+       (call.arguments[1] <= LINUX_F_SETFD || call.arguments[1] == LINUX_F_DUPFD_CLOEXEC))) {
+    if (call.arguments[0] > LINUX_STDERR_FD && first != task_fd(1) && first != task_fd(2) &&
+        !stream_object(owner, first, 0))
+      return 0;
+  }
   unsigned io = descriptor_io(number);
   if (io || number == __NR_sendmsg || number == __NR_sendto) {
     unsigned type = first ? BPF_CORE_READ(first, f_inode, i_mode) & 0170000 : 0;
