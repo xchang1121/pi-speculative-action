@@ -2529,6 +2529,7 @@ export class LinuxProcessReuseBackend {
 			invocation,
 			scope: snapshotExecutionScope(input.scope),
 			interposition: undefined as string | undefined,
+			restoredExecs: new RestoredExecReader(),
 			controller,
 			signal: sessionSignal,
 			lifecycle: new RuntimeLifecycleLane(),
@@ -3515,7 +3516,7 @@ export class LinuxProcessReuseBackend {
 												}
 											}
 										}
-										const restoredExecs = await readRestoredExecs(session.interposition);
+										const restoredExecs = await session.restoredExecs.read(session.interposition);
 										const enclosingCreatedDirs = domain
 											? (await domain.parentTrace.read()).createdDirs
 											: undefined;
@@ -6217,29 +6218,87 @@ async function capturePrivateVersions(session: ActiveSession) {
 		}
 	}
 }
-async function readRestoredExecs(
-	interposition: string | undefined,
-): Promise<Map<bigint, { readonly pid: number; readonly previous: number; readonly conflict?: boolean }>> {
-	const result = new Map<bigint, { readonly pid: number; readonly previous: number; readonly conflict?: boolean }>();
-	if (!interposition) return result;
-	const text = await readFile(`${interposition}.route.restored`, "utf8").catch(() => "");
-	if (!text) return result;
-	for (const line of text.split("\n")) {
-		if (!line) continue;
-		const match = /^([0-9a-f]{16}) (\d+) (\d+)$/.exec(line);
-		if (!match) continue;
-		const execId = BigInt(`0x${match[1]}`);
-		const pid = Number(match[2]);
-		const previous = Number(match[3]);
-		const existing = result.get(execId);
-		if (existing) {
-			if (existing.pid !== pid || existing.previous !== previous)
-				result.set(execId, { pid: existing.pid, previous: existing.previous, conflict: true });
-		} else {
-			result.set(execId, { pid, previous });
+type RestoredExecEntry = { readonly pid: number; readonly previous: number; readonly conflict?: boolean };
+class RestoredExecReader {
+	private filePath?: string;
+	private identity?: { readonly dev: bigint; readonly ino: bigint };
+	private offset = 0;
+	private pending = "";
+	private readonly records = new Map<bigint, RestoredExecEntry>();
+	private revoked = false;
+	private tail: Promise<void> = Promise.resolve();
+	read(interposition: string | undefined): Promise<Map<bigint, RestoredExecEntry>> {
+		if (!interposition) return Promise.resolve(new Map());
+		const filePath = `${interposition}.route.restored`;
+		const next = this.tail.then(() => this.advance(filePath));
+		this.tail = next.then(
+			() => undefined,
+			() => undefined,
+		);
+		return next;
+	}
+	private revoke(): Map<bigint, RestoredExecEntry> {
+		this.revoked = true;
+		this.records.clear();
+		this.pending = "";
+		return new Map();
+	}
+	private async advance(filePath: string): Promise<Map<bigint, RestoredExecEntry>> {
+		if (this.filePath && this.filePath !== filePath) return this.revoke();
+		this.filePath = filePath;
+		if (this.revoked) return new Map();
+		let handle: Awaited<ReturnType<typeof open>> | undefined;
+		try {
+			handle = await open(filePath, "r");
+		} catch (error) {
+			if (missing(error) && !this.identity) return new Map();
+			return this.revoke();
+		}
+		try {
+			const info = await handle.stat({ bigint: true });
+			const size = Number(info.size);
+			if (!Number.isSafeInteger(size) || size < this.offset) return this.revoke();
+			if (this.identity) {
+				if (this.identity.dev !== info.dev || this.identity.ino !== info.ino) return this.revoke();
+			} else {
+				this.identity = { dev: info.dev, ino: info.ino };
+			}
+			if (size > this.offset) {
+				const delta = size - this.offset;
+				const buf = Buffer.allocUnsafe(delta);
+				let readTotal = 0;
+				while (readTotal < delta) {
+					const { bytesRead } = await handle.read(buf, readTotal, delta - readTotal, this.offset + readTotal);
+					if (bytesRead <= 0) return this.revoke();
+					readTotal += bytesRead;
+				}
+				this.offset += readTotal;
+				const chunk = this.pending + buf.subarray(0, readTotal).toString("utf8");
+				const lines = chunk.split("\n");
+				this.pending = lines.pop() ?? "";
+				for (const line of lines) {
+					if (!line) continue;
+					const match = /^([0-9a-f]{16}) (\d+) (\d+)$/.exec(line);
+					if (!match) continue;
+					const execId = BigInt(`0x${match[1]}`);
+					const pid = Number(match[2]);
+					const previous = Number(match[3]);
+					const existing = this.records.get(execId);
+					if (existing) {
+						if (existing.pid !== pid || existing.previous !== previous)
+							this.records.set(execId, { pid: existing.pid, previous: existing.previous, conflict: true });
+					} else {
+						this.records.set(execId, { pid, previous });
+					}
+				}
+			}
+			return new Map(this.records);
+		} catch {
+			return this.revoke();
+		} finally {
+			await handle.close().catch(() => {});
 		}
 	}
-	return result;
 }
 /** The execution domain owns each original input proof; working versions are checked separately at each boundary. */
 async function captureInputProof(directory: string) {

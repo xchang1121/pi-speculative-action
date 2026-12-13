@@ -302,6 +302,7 @@ export class ArtifactCAS {
 			view.stat(hit.realPath, true).catch(() => undefined),
 		);
 		signal?.throwIfAborted();
+		if (this.verifiedCache.get(reference.digest) !== hit) return undefined;
 		if (
 			!current ||
 			!current.isFile() ||

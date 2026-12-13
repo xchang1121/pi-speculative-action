@@ -419,6 +419,7 @@ export async function captureWorkspaceContent(
 		readonly baseline?: WorkspaceStructureSnapshot;
 		readonly baselineMemory?: (relative: string) => number;
 		readonly maxFileBytes?: number;
+		readonly borrowFiles?: ReadonlyMap<string, FileContentVersion>;
 		readonly signal?: AbortSignal;
 	},
 ): Promise<WorkspaceContentSnapshot> {
@@ -446,9 +447,9 @@ export async function captureWorkspaceContent(
 			}
 			const reused = previous?.files.get(relative);
 			const prior =
-				reused && sameStructureEntry(entry, previous!.snapshot.entries.get(relative), "change")
+				(reused && sameStructureEntry(entry, previous!.snapshot.entries.get(relative), "change")
 					? reused
-					: undefined;
+					: undefined) ?? options.borrowFiles?.get(relative);
 			if (entry.size > (options.maxFileBytes ?? Infinity) || (!options.memory && entry.size > remaining)) {
 				if (options.required) throw new Error("workspace transaction after-state exceeds capture limit");
 				files.set(relative, undefined);
@@ -749,7 +750,8 @@ export class WorkspaceStructureCapture {
 		if (required && !snapshot.complete) throw new Error("workspace snapshot exceeds configured limits");
 		// Build a single verified "borrowable previous content" view so invalidated or unstable
 		// objects cannot regain reuse eligibility through another cache map.
-		let borrowablePrevious: WorkspaceCapturedVersions | undefined = retained;
+		let borrowablePrevious: WorkspaceCapturedVersions | undefined = this.versions ? undefined : retained;
+		let verifiedFiles: Map<string, FileContentVersion> | undefined;
 		if (options.content && this.versions) {
 			const revokedInodes = new Set<string>();
 			if (changes) {
@@ -783,14 +785,8 @@ export class WorkspaceStructureCapture {
 					}
 				}
 			}
-			if (!changes) {
-				this.settledFiles.clear();
-			} else if (revokedInodes.size > 0) {
-				for (const [relative, cached] of this.settledFiles) {
-					if (revokedInodes.has(`${cached.file.stat.dev}:${cached.file.stat.ino}`)) this.settledFiles.delete(relative);
-				}
-			}
-			const verifiedFiles = new Map<string, FileContentVersion | undefined>();
+			this.settledFiles.clear();
+			verifiedFiles = new Map<string, FileContentVersion>();
 			if (changes && retained) {
 				for (const [relative, file] of retained.files) {
 					if (!file) continue;
@@ -825,7 +821,6 @@ export class WorkspaceStructureCapture {
 						verifiedFiles.set(relative, ebpfCached.file);
 				}
 			}
-			borrowablePrevious = verifiedFiles.size > 0 ? { ...(retained ?? { entries: capturedEntries, objects: [] }), snapshot, files: verifiedFiles } : undefined;
 		}
 		const content = options.content
 			? await captureWorkspaceContent(
@@ -852,10 +847,11 @@ export class WorkspaceStructureCapture {
 								options.signal,
 							)
 						).file;
-						if (!required && this.settledFiles.size < maxFiles && settledFilesystemStat(file.stat, takenAtMs, target))
+						if (!required && !this.versions && this.settledFiles.size < maxFiles && settledFilesystemStat(file.stat, takenAtMs, target))
 							this.settledFiles.set(relative, { changeDigest: entry.changeDigest, file });
 						else if (
 							!required &&
+							this.versions &&
 							admitted &&
 							version !== undefined &&
 							this.ebpfFiles.size < maxFiles &&
@@ -870,7 +866,11 @@ export class WorkspaceStructureCapture {
 							});
 						return file;
 					},
-					{ ...options.content, signal: options.signal },
+					{
+						...options.content,
+						...(verifiedFiles?.size ? { borrowFiles: verifiedFiles } : {}),
+						signal: options.signal,
+					},
 				)
 			: { snapshot, files: new Map<string, FileContentVersion | undefined>() };
 		// Keep the starting epoch: writes during this walk are visited again on the next capture.
@@ -1923,7 +1923,7 @@ const POSIX_PERMISSION_MASK = 0o777n;
 const NS_PER_SECOND = 1e9;
 type InMemoryFileOverlay = ReadonlyMap<
 	string,
-	{ readonly content: ContentVersion; readonly mode: number; readonly created?: true; readonly target?: string }
+	{ readonly content: ContentVersion; readonly mode?: number; readonly created?: true; readonly target?: string }
 >;
 export interface WorkspaceCheckpoint {
 	readonly token: WorldCheckpoint;
@@ -3890,7 +3890,7 @@ export class WorkspaceSandboxService {
 	private inMemoryAncestorOverlay(parent: WorkspaceCheckpoint): {
 		readonly overlay: Map<
 			string,
-			{ readonly content: ContentVersion; readonly mode: number; readonly created?: true; readonly target?: string }
+			{ readonly content: ContentVersion; readonly mode?: number; readonly created?: true; readonly target?: string }
 		>;
 		readonly ancestors: readonly SandboxWorkspaceChange[];
 	} | undefined {
@@ -3901,19 +3901,22 @@ export class WorkspaceSandboxService {
 		}
 		const overlay = new Map<
 			string,
-			{ readonly content: ContentVersion; readonly mode: number; readonly created?: true; readonly target?: string }
+			{ readonly content: ContentVersion; readonly mode?: number; readonly created?: true; readonly target?: string }
 		>();
 		const ancestors: SandboxWorkspaceChange[] = [];
 		for (const ancestor of lineage.reverse()) {
 			for (const change of ancestor.changes) {
 				if (change.validationOnly) continue;
+				const key = filesystemPathKey(change.target);
+				const prior = overlay.get(key);
 				const createdFile = change.before === undefined;
+				const isCreated = createdFile || prior?.created === true;
 				// Pure in-place updates and new-file creations in existing directories keep symlinks, modes, and hardlinks intact.
 				if (
 					!isSandboxFileChange(change) ||
 					change.operation !== "write_contents" ||
 					change.after === undefined ||
-					(!createdFile && change.beforeMode === undefined) ||
+					(!isCreated && change.beforeMode === undefined) ||
 					change.object !== undefined ||
 					change.aliases !== undefined ||
 					change.afterMode !== undefined ||
@@ -3921,13 +3924,9 @@ export class WorkspaceSandboxService {
 				)
 					return undefined;
 				ancestors.push(change);
-				const key = filesystemPathKey(change.target);
-				const prior = overlay.get(key);
-				const isCreated = createdFile || prior?.created === true;
 				overlay.set(key, {
 					content: change.after,
-					mode: isCreated ? (prior?.mode ?? 0o666) : change.beforeMode!,
-					...(isCreated ? { created: true as const, target: change.target } : {}),
+					...(isCreated ? { created: true as const, target: change.target } : { mode: change.beforeMode! }),
 				});
 			}
 		}
@@ -4047,16 +4046,19 @@ export class WorkspaceSandboxService {
 				// Reuse the preimage until a private write requires reading the new physical state.
 				const inherited = !previous && !workspace ? overlay?.get(key) : undefined;
 				if (inherited) {
-					if (inherited.created) throw LINKED_INPUT;
 					const disk = await view.stat(file).catch(ignoreMissing);
-					if (!disk?.isFile() || disk.nlink > 1n) throw LINKED_INPUT;
+					if (inherited.created) {
+						if (disk !== undefined) throw LINKED_INPUT;
+					} else if (!disk?.isFile() || disk.nlink > 1n) {
+						throw LINKED_INPUT;
+					}
 				}
 				const takenAtMs = Date.now();
 				const before =
 					previous && (!workspace || previous.validationOnly)
 						? previous.before === undefined
 							? undefined
-							: { content: previous.before, mode: previous.beforeMode! }
+							: { content: previous.before, mode: previous.beforeMode }
 						: inherited
 							? { content: inherited.content, mode: inherited.mode }
 							: await readRegularState(file, undefined, view, contents);
@@ -4135,8 +4137,12 @@ export class WorkspaceSandboxService {
 			};
 			const input = async (logical: string) => {
 				const { file, key } = await located(logical);
-				if (!workspace && overlay?.get(key)?.created) throw LINKED_INPUT;
 				const known = changes.get(key);
+				const inherited = !workspace && !known ? overlay?.get(key) : undefined;
+				if (inherited?.created) {
+					const exists = (await fileInput(logical)).content !== undefined;
+					return { file, key, exists };
+				}
 				const directory =
 					!workspace && known
 						? known.kind === "directory"
@@ -4157,6 +4163,7 @@ export class WorkspaceSandboxService {
 				access: (logical, writable) =>
 					track(async () => {
 						const { file, key } = await input(logical);
+						if (!workspace && overlay?.get(key)?.created) throw LINKED_INPUT;
 						const mode = fsConstants.R_OK | (writable ? fsConstants.W_OK : 0);
 						const captured = changes.get(key)!;
 						assertExistingInputPolicy(captured);

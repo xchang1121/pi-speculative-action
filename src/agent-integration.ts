@@ -1656,11 +1656,7 @@ function assembleAgentExecutionHost(
 					});
 				const actorEffect = action && actionSemantics.effect(action);
 				const isUnboundedActor = actorEffect === "unbounded";
-				let preActorCursor = isUnboundedActor ? tryObserveResourceChanges(options.cwd) : undefined;
-				if (isUnboundedActor && !preActorCursor && workspaceCursorInit) {
-					await workspaceCursorInit;
-					preActorCursor = tryObserveResourceChanges(options.cwd);
-				}
+				const preActorCursor = isUnboundedActor ? tryObserveResourceChanges(options.cwd) : undefined;
 				let liveMutated = false;
 				let stopLiveMutationWatch: (() => void) | undefined;
 				if (preActorCursor?.watching && local) {
