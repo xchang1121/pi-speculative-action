@@ -449,7 +449,7 @@ export function classifyObservedSpecialPath(
 	)
 		return "ignored";
 	// A process reading its own state, or the host's CPU, sysctl, and cgroup limits, observes this one run like the clock or its pid.
-	if (observedPath === "/proc/mounts") return "confinement_observation";
+	if (observedPath === "/proc" || observedPath === "/proc/mounts") return "confinement_observation";
 	if (/^\/proc\/(?:self|thread-self|\d+)(?:\/|$)/.test(observedPath))
 		return /\/(?:limits|mounts|mountinfo|mountstats)$/.test(observedPath)
 			? "confinement_observation"
