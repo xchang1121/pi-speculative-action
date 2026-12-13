@@ -584,8 +584,8 @@ export class FilesystemReadView {
 		if (fast) return fast.resolved;
 		return this.observe(target, true, (_fd, resolved) => resolved);
 	}
-	async readlink(target: string): Promise<string> {
-		if (this.ambient) return process.platform === "linux" ? readlinkSync(target) : fs.readlink(target);
+	readlinkSync(target: string): string | undefined {
+		if (this.ambient) return process.platform === "linux" ? readlinkSync(target) : undefined;
 		return this.observe(target, false, (fd) => {
 			for (
 				let capacity = Math.min(
@@ -610,6 +610,10 @@ export class FilesystemReadView {
 			}
 			throw new Error("filesystem symlink target is too large");
 		});
+	}
+	async readlink(target: string): Promise<string> {
+		const sync = this.readlinkSync(target);
+		return sync !== undefined ? sync : fs.readlink(target);
 	}
 	scanDirectoryEntries(target: string): DirectoryTypeEntry[] {
 		if (this.ambient) {

@@ -293,21 +293,57 @@ async function validateDependenciesInView(
 	const trySyncExpected = (
 		expected: DynamicDependency,
 	): { readonly value: DynamicDependency | string | undefined } | undefined => {
-		if (expected.kind === "symlink" || expected.kind === "lock") return undefined;
+		if (expected.kind === "lock") return undefined;
 		const physicalPath = resolvePhysical(expected.path);
 		if (!physicalPath) return { value: `path_unmapped:${expected.path}` };
 		const view = readView(physicalPath);
 		if (!view.isNativeFastStat) return undefined;
-		if (expected.kind === "absence" && expected.parentEntriesDigest !== undefined) return undefined;
 		if (expected.kind === "file" && expected.aliases) return undefined;
 		const st = readStatSync(view, physicalPath, expected.path, expected.kind === "metadata" ? expected.followSymlinks : false);
 		if (!st) return undefined;
 		if (!st.ok) {
+			if (expected.kind !== "absence" || st.value !== undefined) return { value: st.value };
+			if (expected.parentEntriesDigest === undefined) return { value: { kind: "absence", path: expected.path } };
+			const parentPhysical = path.dirname(physicalPath);
+			const parentView = readView(parentPhysical);
+			if (!parentView.isNativeFastStat) return undefined;
+			const parentSt = readStatSync(
+				parentView,
+				parentPhysical,
+				path.posix.dirname(expected.path.replaceAll("\\", "/")),
+				false,
+			);
+			if (!parentSt?.ok || !parentSt.stat.isDirectory()) return undefined;
+			const parentEntries = cachedDirectoryEntries(parentSt.stat, parentPhysical);
+			if (!parentEntries) return undefined;
+			const excluded = expected.parentExcludedEntries?.length ? new Set(expected.parentExcludedEntries) : undefined;
 			return {
-				value: expected.kind === "absence" && st.value === undefined
-					? { kind: "absence", path: expected.path }
-					: st.value,
+				value: {
+					kind: "absence",
+					path: expected.path,
+					parentEntriesDigest: directoryEntriesDigest(
+						excluded ? parentEntries.filter((entry) => !excluded.has(entry.name)) : parentEntries,
+					),
+					...(excluded ? { parentExcludedEntries: Object.freeze([...excluded].sort()) } : {}),
+				},
 			};
+		}
+		if (expected.kind === "symlink") {
+			if (!st.stat.isSymbolicLink()) return undefined;
+			try {
+				const target = view.readlinkSync(physicalPath);
+				if (target === undefined) return undefined;
+				return {
+					value: {
+						kind: "symlink",
+						path: expected.path,
+						target,
+						targetDigest: sha256Digest(target),
+					},
+				};
+			} catch {
+				return undefined;
+			}
 		}
 		if (expected.kind === "metadata") {
 			const projected = context.projectMetadata ? context.projectMetadata(physicalPath, st.stat) : st.stat;
