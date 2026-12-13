@@ -341,6 +341,7 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 		string,
 		{ image?: string; sealed: boolean; links: readonly (readonly [string, string])[] }
 	>();
+	const pins = new Map<string, readonly bigint[] | "ambiguous">();
 	const inputFrames = new Map<bigint, { chunks: Buffer[]; bytes: number }>();
 	const epoch = Date.now() - Number(process.hrtime.bigint()) / 1e6;
 	let failure: Error | undefined;
@@ -402,6 +403,7 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 				sealed?: boolean;
 				ambiguous?: boolean;
 				links?: [string, string][];
+				pin?: string[];
 			};
 			inputFrames.delete(id);
 			if (typeof row.path !== "string" || !path.posix.isAbsolute(row.path) || row.path.includes("\0"))
@@ -409,6 +411,25 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 			const previous = inputs.get(row.path);
 			if (row.ambiguous === true) {
 				if (previous) inputs.set(row.path, { sealed: false, links: [] });
+				if (pins.has(row.path)) pins.set(row.path, "ambiguous");
+				return;
+			}
+			if (row.pin !== undefined) {
+				if (
+					!Array.isArray(row.pin) ||
+					row.pin.length !== 9 ||
+					row.pin.some((value) => typeof value !== "string" || !/^-?\d{1,40}$/.test(value))
+				)
+					throw new Error("invalid native input pin");
+				const parsed = Object.freeze(row.pin.map((value) => BigInt(value)));
+				const prevPin = pins.get(row.path);
+				if (!prevPin) {
+					if (pins.size >= processReuse.maxObservedInputs)
+						throw new Error("native input index exceeds its bound");
+					pins.set(row.path, parsed);
+				} else if (prevPin !== "ambiguous" && prevPin.some((v, idx) => v !== parsed[idx])) {
+					pins.set(row.path, "ambiguous");
+				}
 				return;
 			}
 			if (
@@ -632,6 +653,11 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 			if (inputFrames.size) throw new Error("incomplete execution input record");
 			return inputs;
 		},
+		get pins(): ReadonlyMap<string, ReturnType<typeof pins.get>> {
+			if (failure) throw failure;
+			if (inputFrames.size) throw new Error("incomplete execution input record");
+			return pins;
+		},
 		read() {
 			if (failure) throw failure;
 			try {
@@ -673,6 +699,7 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 			calls.clear();
 			executing.clear();
 			inputs.clear();
+			pins.clear();
 			inputFrames.clear();
 		},
 	};

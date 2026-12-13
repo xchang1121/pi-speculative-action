@@ -5577,6 +5577,24 @@ async function captureDependencies(
 								.get(physical)
 								?.map((dependency) => (dependency.kind === "file" ? { ...dependency, role } : dependency)),
 						};
+					const pin = session.metadata.pins.get(physical);
+					if (pin === "ambiguous") return { physical, value: undefined };
+					if (pin) {
+						const info = safe && !absent ? (await hostInput(physical))?.info : undefined;
+						if (
+							!info ||
+							info.dev !== pin[0] ||
+							info.ino !== pin[1] ||
+							info.mode !== pin[2] ||
+							info.nlink !== pin[3] ||
+							info.uid !== pin[4] ||
+							info.gid !== pin[5] ||
+							info.size !== pin[6] ||
+							info.mtimeNs !== pin[7] ||
+							info.ctimeNs !== pin[8]
+						)
+							return { physical, value: undefined };
+					}
 					const dependency = await hostObject([physical, role, listed, absent, safe]);
 					return { physical, value: dependency && [dependency] };
 				} catch (error) {
