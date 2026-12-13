@@ -697,7 +697,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			!entry.terminateReason &&
 			!this.effectiveParent(entry) &&
 			this.limits().maxEntries > 0 &&
-			(entry.wholeUsable || this.hasPartialOutputs(entry)) &&
+			entry.wholeUsable &&
 			(entry.route.reuse !== "exclusive_branch" || entry.route.adoptable?.() !== false)
 		);
 	}

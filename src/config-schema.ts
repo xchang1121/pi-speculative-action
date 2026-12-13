@@ -81,7 +81,7 @@ export const DEFAULT_SPECULATIVE_CONFIG = deepFreeze({
 	},
 	processReuse: {
 		maxObservedInputs: 32768,
-		maxTraceRecords: 2097152,
+		maxTraceRecords: 524288,
 		invocationPathBytes: 8192,
 		startupTimeoutMs: 10000,
 		terminateGraceMs: 1000,
