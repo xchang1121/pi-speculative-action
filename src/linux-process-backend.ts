@@ -4763,7 +4763,12 @@ function markSessionUnadoptable(session: ActiveSession, reason: string): void {
 	session.incompleteReasons.add(reason);
 	if (session.adoptable) {
 		session.onUnadoptable?.(reason, {
-			continuePartial: reason.startsWith("external_write:") || reason.startsWith("top_evidence:external_write:"),
+			continuePartial:
+				reason.startsWith("external_write:") ||
+				reason.startsWith("top_evidence:external_write:") ||
+				reason.startsWith("top_evidence:mutable:") ||
+				reason.startsWith("metadata_changed:") ||
+				reason.startsWith("top_evidence:metadata_changed:"),
 		});
 	}
 }
