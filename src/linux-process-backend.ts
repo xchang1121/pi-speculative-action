@@ -3569,9 +3569,11 @@ export class LinuxProcessReuseBackend {
 								observation.incompleteReasons.length > 0 && structuralIncomplete.length === 0;
 							if (observation.incompleteReasons.length) {
 								this.setError(session, `trace:${observation.incompleteReasons.join(",")}`);
-								for (const reason of structuralIncomplete) {
-									markSessionUnadoptable(session, `nested_trace:${reason}`);
-									recordHostUnadoptable(`nested_trace:${reason}`);
+								if (outlet) {
+									for (const reason of structuralIncomplete) {
+										markSessionUnadoptable(session, `nested_trace:${reason}`);
+										recordHostUnadoptable(`nested_trace:${reason}`);
+									}
 								}
 							}
 							const structuralObservation: ExecutionObservation = outputOnlyIncomplete
@@ -3621,16 +3623,16 @@ export class LinuxProcessReuseBackend {
 								),
 							];
 							if (earlyBlockingTaints.length > 0) {
-								this.recordUnadoptableTaint(weakKey, earlyBlockingTaints);
-								const reason = `taint:${earlyBlockingTaints.join(",")}`;
-								if (session.invocation) markSessionUnadoptable(session, reason);
 								// Wake any Actor waiting on this child handoff immediately rather than after dependency capture.
 								this.handoffs.complete(weakKey, work);
-								recordHostUnadoptable(reason);
+								if (outlet) {
+									this.recordUnadoptableTaint(weakKey, earlyBlockingTaints);
+									const reason = `taint:${earlyBlockingTaints.join(",")}`;
+									if (session.invocation) markSessionUnadoptable(session, reason);
+									recordHostUnadoptable(reason);
+								}
 							}
 							if (!outlet && earlyBlockingTaints.length > 0) {
-								if (structuralObservation.complete && external.proof.kind === "complete")
-									own.observation = structuralObservation;
 								if (effects.effects.length || external.changes.length)
 									session.workspace.processCoverage?.observeWrite();
 								this.add(session, "tainted");
@@ -3733,44 +3735,14 @@ export class LinuxProcessReuseBackend {
 							);
 							if (evidence.incompleteReasons.length) {
 								this.setError(session, `evidence:${evidence.incompleteReasons.join(",")}`);
-								for (const reason of evidence.incompleteReasons) {
-									if (
-										reason.startsWith("mutable:") ||
-										reason.startsWith("denied:") ||
-										reason.startsWith("external_write:")
-									) {
-										if (outlet) markSessionUnadoptable(session, `top_evidence:${reason}`);
-										else if (reason.startsWith("denied:")) {
-											recordHostUnadoptable(`top_evidence:${reason}`);
-										} else if (reason.startsWith("external_write:")) {
-											const hostTarget = reason.slice("external_write:".length);
-											const since = session.sealing.privateSince ?? 0;
-											try {
-												const hostStat = lstatSync(hostTarget, { bigint: true });
-												if (
-													(since > 0 && Number(hostStat.ctimeMs) > since) ||
-													(!hostStat.isFile() && !hostStat.isDirectory())
-												) {
-													recordHostUnadoptable(`top_evidence:${reason}`);
-												}
-											} catch {
-												/* Private-only overlay path absent on host; enclosing outlet verifies surviving external writes. */
-											}
-										} else if (reason.startsWith("mutable:")) {
-											const hostTarget = reason.slice("mutable:".length);
-											if (!containsAnyFilesystemPath(speculativeConfig().processReuse.volatilePaths, hostTarget)) {
-												let inPrivateUpper = false;
-												try {
-													lstatSync(path.join(privateUpper(session), hostTarget.slice(1)), { bigint: true });
-													inPrivateUpper = true;
-												} catch {
-													/* Not shadowed in private/upper; enclosing seal cannot prove this host path. */
-												}
-												if (!inPrivateUpper) {
-													recordHostUnadoptable(`top_evidence:${reason}`);
-													if (session.invocation) markSessionUnadoptable(session, `top_evidence:${reason}`);
-												}
-											}
+								if (outlet) {
+									for (const reason of evidence.incompleteReasons) {
+										if (
+											reason.startsWith("mutable:") ||
+											reason.startsWith("denied:") ||
+											reason.startsWith("external_write:")
+										) {
+											markSessionUnadoptable(session, `top_evidence:${reason}`);
 										}
 									}
 								}
@@ -3851,7 +3823,7 @@ export class LinuxProcessReuseBackend {
 								// transaction even when this child, considered alone against the host, could not.
 								if (!evidence.sourceComplete && structuralObservation.complete && external.proof.kind === "complete")
 									own.observation = structuralObservation;
-								else {
+								else if (outlet || transferable) {
 									own.evidence = dependencyCertificate;
 									const journals = tail.index ? tail.index.byPid.values() : tail.records.map((file) => file.lines);
 									for (const lines of journals)

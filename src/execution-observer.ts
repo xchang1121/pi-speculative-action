@@ -318,6 +318,29 @@ const EMPTY_ARGS: readonly bigint[] = Object.freeze([]);
 const EMPTY_ANCHORS: readonly (FileIdentity | undefined)[] = Object.freeze([]);
 const EMPTY_OPERANDS = Object.freeze([]) as unknown as (string | undefined)[];
 const EMPTY_RESOLVED = Object.freeze([]) as unknown as { path: string; file?: FileIdentity }[];
+const LINK_QUERY_CALLS = new Set(["readlink", "readlinkat", "access", "faccessat", "faccessat2"]);
+const STAT_QUERY_CALLS = new Set(["stat", "lstat", "newfstatat", "statx"]);
+const DATA_ONLY_WRITES = new Set([
+	"truncate",
+	"ftruncate",
+	"utime",
+	"utimes",
+	"utimensat",
+	"futimesat",
+	"descriptor_write",
+	"write",
+	"writev",
+	"pwrite64",
+	"pwritev",
+	"pwritev2",
+	"fallocate",
+	"sendfile",
+	"copy_file_range",
+	"splice",
+	"tee",
+	"mmap",
+]);
+const METADATA_MUTATORS = new Set(["setxattr", "lsetxattr", "fsetxattr", "removexattr", "lremovexattr", "fremovexattr"]);
 const GLOBAL_TRACE_RECORD_MULTIPLIER = 2;
 let liveTraceRecords = 0;
 const traceRecordFinalizer = new FinalizationRegistry<{ count: number }>((token) => {
@@ -337,6 +360,26 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 	};
 	const unsupportedCalls = new Map<bigint, { name?: string }>();
 	const calls = new Map<bigint, BinaryRecord>();
+	const retired = new Map<bigint, BinaryRecord>();
+	const lastDedupIdByPid = new Map<number, bigint>();
+	const dedupRetiredById = new Map<bigint, BinaryRecord>();
+	const deferred = new Set<BinaryRecord>();
+	const seenStatsByPid = new Map<number, Set<string>>();
+	const seenLinksByPid = new Map<number, Set<string>>();
+	const invalidateQueries = (record: BinaryRecord) => {
+		if (record.name === "chdir" || record.name === "fchdir") {
+			seenStatsByPid.clear();
+			seenLinksByPid.clear();
+			return;
+		}
+		if (!writesFile(record) && !METADATA_MUTATORS.has(record.name)) return;
+		seenStatsByPid.clear();
+		if (!DATA_ONLY_WRITES.has(record.name) && !isOpen(record.name)) seenLinksByPid.clear();
+	};
+	const clearPidQueries = (pid: number) => {
+		seenStatsByPid.delete(pid);
+		seenLinksByPid.delete(pid);
+	};
 	const executing = new Map<number, BinaryRecord>();
 	const inputs = new Map<
 		string,
@@ -348,22 +391,85 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 	let failure: Error | undefined;
 	let domain: bigint | undefined;
 	let activeRead: Promise<void> | undefined;
-	const complete = (id: bigint, record: BinaryRecord) => {
+	const materialize = (
+		record: BinaryRecord,
+		processReuse: ReturnType<typeof speculativeConfig>["processReuse"],
+	) => {
+		const target = append(record.pid, record.start, record.name, processReuse);
+		const { order: _order, at: _at, start: _start, pid: _pid, name: _name, ...rest } = record;
+		Object.assign(target, rest);
+		return target;
+	};
+	const complete = (
+		id: bigint,
+		record: BinaryRecord,
+		processReuse: ReturnType<typeof speculativeConfig>["processReuse"],
+	) => {
 		if (!record.returned || (record.notified && !record.response)) return;
 		if (
 			record.response &&
 			(!record.response.valid ||
 				(record.response.expected !== undefined && record.result !== record.response.expected))
 		)
-			record.incomplete = "native_metadata_response_changed";
+			record.incomplete ??= "native_metadata_response_changed";
 		record.pending = false;
 		calls.delete(id);
+		invalidateQueries(record);
+		if (!deferred.delete(record)) {
+			retired.set(id, record);
+			return;
+		}
+		const isStatCall = STAT_QUERY_CALLS.has(record.name);
+		const canDedup =
+			!record.incomplete &&
+			!record.unsupported &&
+			!record.virtual &&
+			!record.descriptorPath &&
+			!record.notified &&
+			!record.nullDevice &&
+			(record.pathErrors ?? 0) === 0 &&
+			(isStatCall || (record.result !== undefined && record.result !== -2));
+		if (canDedup) {
+			const dirArg = record.operands[0]?.startsWith("/")
+				? ""
+				: `${(record.layout >> 12) & 15}:${objectKey(record.anchors[0]) ?? ""}`;
+			const resolvedKey = record.resolved.length
+				? record.resolved.map((item) => `${item.path}\0${objectKey(item.file) ?? ""}`).join("\0")
+				: "";
+			const queryKey = [
+				record.name,
+				dirArg,
+				record.operands.join("\0"),
+				String(record.result ?? ""),
+				record.stat?.fields?.join(",") ?? "",
+				record.stat?.digest ?? "",
+				resolvedKey,
+			].join("\x01");
+			const bucket = isStatCall ? seenStatsByPid : seenLinksByPid;
+			let seen = bucket.get(record.pid);
+			if (seen?.has(queryKey)) {
+				const previous = lastDedupIdByPid.get(record.pid);
+				if (previous !== undefined) dedupRetiredById.delete(previous);
+				lastDedupIdByPid.set(record.pid, id);
+				dedupRetiredById.set(id, record);
+				return;
+			}
+			if (!seen) bucket.set(record.pid, (seen = new Set()));
+			seen.add(queryKey);
+		}
+		retired.set(id, materialize(record, processReuse));
 	};
 	const fail = (error: unknown): never => {
 		journal.length = 0;
 		releaseAccounting();
 		unsupportedCalls.clear();
 		calls.clear();
+		retired.clear();
+		lastDedupIdByPid.clear();
+		dedupRetiredById.clear();
+		deferred.clear();
+		seenStatsByPid.clear();
+		seenLinksByPid.clear();
 		executing.clear();
 		inputs.clear();
 		inputFrames.clear();
@@ -507,6 +613,7 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 			record.anchors = [identity(body, 0)];
 			record.args = [BigInt(body.readUInt32LE(24))];
 			record.result = 0;
+			invalidateQueries(record);
 			return;
 		}
 		if (kind === 13 || kind === 14 || kind === 15 || kind === 12) {
@@ -514,6 +621,7 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 			if (kind === 13 && size === 16) {
 				const event = append(pid, stamp, "forked", processReuse);
 				event.child = body.readUInt32LE();
+				clearPidQueries(event.child);
 				event.parentTgid = Number(task >> 32n);
 				event.childTgid = body.readUInt32LE(4);
 				event.sharedFiles = Boolean(body.readUInt32LE(12));
@@ -522,6 +630,8 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 				const event = append(pid, stamp, "image", processReuse);
 				event.file = identity(body, 0);
 				event.previous = body.readUInt32LE(24);
+				clearPidQueries(pid);
+				clearPidQueries(event.previous);
 				event.broker = Boolean(body.readUInt32LE(28));
 				event.image = physicalName(pathname(body.subarray(32)), privateUpper);
 				event.beforeExec = executing.get(event.previous);
@@ -531,6 +641,7 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 				}
 				executing.delete(event.previous);
 			} else if (kind === 15 && size === 4) {
+				clearPidQueries(pid);
 				append(pid, stamp, "terminated", processReuse).result = body.readInt32LE();
 				executing.delete(pid);
 			} else if (kind === 12 && size === 16) {
@@ -544,7 +655,22 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 			if (error || size !== 104 || calls.has(id)) throw new Error("invalid execution call");
 			const name = syscallNames[body.readUInt32LE()];
 			if (!name) throw new Error("unknown execution syscall " + body.readUInt32LE());
-			const record = append(pid, stamp, name, processReuse);
+			const defer = LINK_QUERY_CALLS.has(name) || STAT_QUERY_CALLS.has(name);
+			const record: BinaryRecord = defer
+				? {
+						pid,
+						at: epoch + stamp,
+						start: stamp,
+						order: journal.length,
+						name,
+						args: EMPTY_ARGS,
+						layout: 0,
+						operands: EMPTY_OPERANDS,
+						anchors: EMPTY_ANCHORS,
+						resolved: EMPTY_RESOLVED,
+					}
+				: append(pid, stamp, name, processReuse);
+			if (defer) deferred.add(record);
 			record.pending = true;
 			record.layout = body.readUInt32LE(4);
 			record.args = [
@@ -558,10 +684,20 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 			record.anchors = [identity(body, 56), identity(body, 80)];
 			calls.set(id, record);
 			if (isExec(name)) executing.set(pid, record);
+			invalidateQueries(record);
 			return;
 		}
-		const record = calls.get(id);
-		if (!record) throw new Error("execution record has no matching entry");
+		const active = calls.get(id);
+		let record = active ?? retired.get(id);
+		if (!record) {
+			const dedup = dedupRetiredById.get(id);
+			if (!dedup) throw new Error("execution record has no matching entry");
+			if (kind === 9 && dedup.returned) return;
+			dedupRetiredById.delete(id);
+			if (lastDedupIdByPid.get(dedup.pid) === id) lastDedupIdByPid.delete(dedup.pid);
+			record = materialize(dedup, processReuse);
+			retired.set(id, record);
+		}
 		if (error) {
 			if (kind === 17 || kind === 18) {
 				record.pathErrors = (record.pathErrors ?? 0) | (1 << (kind - 17));
@@ -570,7 +706,7 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 			record.incomplete = "unreadable_execution_record:" + record.name;
 			if (kind === 20 || kind === 6) {
 				record.returned = true;
-				complete(id, record);
+				if (active) complete(id, record, processReuse);
 			}
 			return;
 		}
@@ -597,66 +733,89 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 			kind === 0 &&
 			size === 80 &&
 			body.readUInt32LE(8) === record.pid &&
-			syscallNames[body.readUInt32LE(16)] === record.name &&
-			!record.notified
-		)
-			record.notified = true;
-		else if (kind === 1 || kind === 7) {
+			syscallNames[body.readUInt32LE(16)] === record.name
+		) {
+			if (!record.notified) record.notified = true;
+		} else if (kind === 1 || kind === 7) {
 			const value = physicalName(pathname(body), privateUpper);
 			if (kind === 1) record.virtual = value;
 			else record.descriptorPath = value;
-		} else if (kind === 4 && size === 24 && !record.response) {
-			const flags = body.readUInt32LE(20);
-			const responseError = body.readInt32LE(16);
-			record.response =
-				flags > 1 || responseError > 0
-					? { valid: false }
-					: flags & 1
-						? { valid: true }
-						: { valid: true, expected: responseError || Number(body.readBigInt64LE(8)) };
-			complete(id, record);
-		} else if (kind === 5 || kind === 9) {
-			if (kind === 5) record.incomplete = "native_metadata_rejected";
-			else if (!record.exec) record.incomplete = "interrupted_execution_call:" + record.name;
+		} else if (kind === 4 && size === 24) {
+			if (!record.response) {
+				const flags = body.readUInt32LE(20);
+				const responseError = body.readInt32LE(16);
+				record.response =
+					flags > 1 || responseError > 0
+						? { valid: false }
+						: flags & 1
+							? { valid: true }
+							: { valid: true, expected: responseError || Number(body.readBigInt64LE(8)) };
+				if (active) complete(id, record, processReuse);
+				else if (
+					!record.response.valid ||
+					(record.response.expected !== undefined && record.result !== record.response.expected)
+				) {
+					record.incomplete ??= "native_metadata_response_changed";
+				}
+			}
+		} else if (kind === 5) {
+			record.incomplete ??= "native_metadata_rejected";
+			record.response ??= { valid: false };
 			record.pending = false;
-			calls.delete(id);
-		} else if (kind === 20 && size === 64 && !record.returned) {
-			record.result = Number(body.readBigInt64LE());
-			record.file = identity(body, 8);
-			record.second = identity(body, 32);
-			record.lock = body.readInt32LE(56);
-			if (record.name === "capget") record.capabilityTarget = body.readUInt32LE(60);
-			if (record.name === "ioctl" || record.name === "fcntl")
-				record.statusFlags = body.readUInt32LE(60);
-			record.returned = true;
-			record.order = stamp;
-			complete(id, record);
+			if (active) {
+				const target = deferred.delete(record) ? materialize(record, processReuse) : record;
+				if (target !== record) calls.set(id, target);
+				if (target.returned) complete(id, target, processReuse);
+			}
+		} else if (kind === 9) {
+			if (!record.returned && !record.exec && !record.incomplete)
+				record.incomplete = "interrupted_execution_call:" + record.name;
+			record.pending = false;
+			if (active) {
+				calls.delete(id);
+				const target = deferred.delete(record) ? materialize(record, processReuse) : record;
+				retired.set(id, target);
+			}
+		} else if (kind === 20 && size === 64) {
+			if (!record.returned) {
+				record.result = Number(body.readBigInt64LE());
+				record.file = identity(body, 8);
+				record.second = identity(body, 32);
+				record.lock = body.readInt32LE(56);
+				if (record.name === "capget") record.capabilityTarget = body.readUInt32LE(60);
+				if (record.name === "ioctl" || record.name === "fcntl")
+					record.statusFlags = body.readUInt32LE(60);
+				record.returned = true;
+				record.order = stamp;
+				if (active) complete(id, record, processReuse);
+			}
 		} else if (
 			kind === 6 &&
 			size >= 32 &&
-			!record.returned &&
 			syscallNames[Number(body.readBigUInt64LE())] === record.name &&
 			body.readUInt32LE(24) === size - 32
 		) {
-			record.result = Number(body.readBigInt64LE(8));
-			if (record.result === 0 && record.name === "uname") {
-				if (size !== 32 + UTSNAME_BYTES) throw new Error("invalid uname result");
-				record.utsFingerprint = sha256Digest(body.subarray(32));
+			if (!record.returned) {
+				record.result = Number(body.readBigInt64LE(8));
+				if (record.result === 0 && record.name === "uname") {
+					if (size !== 32 + UTSNAME_BYTES) throw new Error("invalid uname result");
+					record.utsFingerprint = sha256Digest(body.subarray(32));
+				}
+				if (record.result === 0 && isStat(record.name)) {
+					const stat = body.subarray(32);
+					const extended = record.name === "statx";
+					if (stat.length !== (extended ? 256 : 144)) throw new Error("invalid stat ABI");
+					record.stat = nativeStatObservation(stat, extended);
+					record.nullDevice =
+						((extended ? stat.readUInt16LE(28) : stat.readUInt32LE(24)) & 0xf000) === 0x2000 &&
+						(extended
+							? stat.readUInt32LE(128) === 1 && stat.readUInt32LE(132) === 3
+							: stat.readBigUInt64LE(40) === 259n);
+				}
+				record.returned = true;
+				record.order = stamp;
+				if (active) complete(id, record, processReuse);
 			}
-			if (record.result === 0 && isStat(record.name)) {
-				const stat = body.subarray(32);
-				const extended = record.name === "statx";
-				if (stat.length !== (extended ? 256 : 144)) throw new Error("invalid stat ABI");
-				record.stat = nativeStatObservation(stat, extended);
-				record.nullDevice =
-					((extended ? stat.readUInt16LE(28) : stat.readUInt32LE(24)) & 0xf000) === 0x2000 &&
-					(extended
-						? stat.readUInt32LE(128) === 1 && stat.readUInt32LE(132) === 3
-						: stat.readBigUInt64LE(40) === 259n);
-			}
-			record.returned = true;
-			record.order = stamp;
-			complete(id, record);
 		} else throw new Error("unexpected execution frame " + kind);
 	};
 	const api = {
@@ -710,6 +869,9 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 			releaseAccounting();
 			unsupportedCalls.clear();
 			calls.clear();
+			deferred.clear();
+			seenStatsByPid.clear();
+			seenLinksByPid.clear();
 			executing.clear();
 			inputs.clear();
 			pins.clear();
@@ -1288,6 +1450,8 @@ const LINUX_O_CREAT_EXCL = 0o300;
 const LINUX_AT_REMOVEDIR = 0x200;
 const LINUX_F_GETPIPE_SZ = 1032;
 const LINUX_P_PID = 1n;
+const LINUX_P_PIDFD = 3n;
+const LINUX_CLONE_PIDFD = 0x1000n;
 const EPHEMERAL_ESCAPE_CALLS = new Set([
 	"link", "linkat", "symlink", "symlinkat", "mknod", "mknodat", "mount", "umount2", "move_mount",
 ]);
@@ -1562,6 +1726,8 @@ export async function observeExecution(
 	};
 	const controls = new Set([options.controlledSocket, options.dispatcherSocket].filter(Boolean));
 	let controlledSocketUsed = false;
+	let hasLocalPidfd = false;
+	let hasExternalPidfd = false;
 	const streamFlags = new Map(options.outputEndpoints?.map((name, i) => [name, options.outputFlags?.[i]]));
 	for (const record of ordered) {
 		const yieldPromise = slice();
@@ -1723,9 +1889,27 @@ export async function observeExecution(
 		if (ipcCalls.has(name)) taints.add("ipc");
 		if (signalPidCalls.has(name)) {
 			taints.add("pid_observation");
-			if (name === "pidfd_send_signal" || !selected.has(Number(BigInt.asIntN(32, args[0]!))))
+			if (name === "pidfd_send_signal") {
+				const pidfd = Number(BigInt.asIntN(32, args[0] ?? -1n));
+				if (!hasLocalPidfd || hasExternalPidfd || pidfd <= 2) taints.add("ipc");
+			} else if (!selected.has(Number(BigInt.asIntN(32, args[0]!)))) {
 				taints.add("ipc");
+			}
 		}
+		if (name === "pidfd_open" && ok) {
+			const target = Number(BigInt.asIntN(32, args[0] ?? -1n));
+			if (target > 0 && selected.has(target)) hasLocalPidfd = true;
+			else {
+				hasExternalPidfd = true;
+				taints.add("ipc");
+			}
+		}
+		if (name === "pidfd_getfd" && ok) {
+			hasExternalPidfd = true;
+			taints.add("ipc");
+		}
+		if ((name === "clone" || name === "clone3") && ok && ((args[0] ?? 0n) & LINUX_CLONE_PIDFD) !== 0n)
+			hasLocalPidfd = true;
 		if ((name === "clone" || name === "clone3") && (args[0] ?? 0n) & 0x7e020080n)
 			taints.add("confinement_observation");
 		if (pidQueryCalls.has(name))
@@ -1737,8 +1921,13 @@ export async function observeExecution(
 		if (name === "waitid" && ok) {
 			taints.add("pid_observation");
 			if (args[4] && args[4] !== 0n) taints.add("clock");
-			const target = args[0] === LINUX_P_PID ? Number(BigInt.asIntN(32, args[1]!)) : 0;
-			if (target <= 0 || !selected.has(target)) taints.add("ipc");
+			if (args[0] === LINUX_P_PIDFD) {
+				const pidfd = Number(BigInt.asIntN(32, args[1] ?? -1n));
+				if (!hasLocalPidfd || hasExternalPidfd || pidfd <= 2) taints.add("ipc");
+			} else {
+				const target = args[0] === LINUX_P_PID ? Number(BigInt.asIntN(32, args[1]!)) : 0;
+				if (target <= 0 || !selected.has(target)) taints.add("ipc");
+			}
 		}
 		if (
 			name === "uname" &&

@@ -726,3 +726,77 @@ linux("replays Actor subtrees whose only writes are exclusively created and remo
 	await b.fixture.backend.flushActorPublications();
 	expect(b.fixture.backend.actorMetrics().published).toBe(beforeUnsafe.published);
 });
+
+linux("allows pidfd_send_signal and waitid(P_PIDFD) on traced child processes without ipc taint", async () => {
+	await using b = await openBench("pi-pidfd-", {
+		config: { processReuse: { replayAcceptedTaints: [...BASE_TAINTS] } },
+	}, { enabled: false, prepareObservedOperations: false });
+	await b.fixture.compile("pidfd-probe", {
+		arguments: ["-static"],
+		code: [
+			"#define _GNU_SOURCE",
+			"#include <sys/syscall.h>",
+			"#include <sys/wait.h>",
+			"#include <unistd.h>",
+			"int main(void) {",
+			"  pid_t child = fork();",
+			"  if (child < 0) return 1;",
+			"  if (child == 0) _exit(0);",
+			"  int fd = (int)syscall(SYS_pidfd_open, child, 0);",
+			"  if (fd < 0) return 2;",
+			"  if (syscall(SYS_pidfd_send_signal, fd, 0, 0, 0) < 0 && 0) return 3;",
+			"  siginfo_t info = {0};",
+			"  int wr = (int)syscall(SYS_waitid, 3 /* P_PIDFD */, fd, &info, WEXITED, 0);",
+			"  close(fd);",
+			"  return wr < 0 ? 4 : 0;",
+			"}",
+		].join("\n"),
+	});
+	await b.fixture.read("pidfd-probe");
+	await b.fixture.prepare();
+	await b.host.start();
+	expect(await b.run("./pidfd-probe && echo OK")).toBe("OK\n");
+	await b.fixture.backend.flushActorPublications();
+	const first = b.fixture.backend.actorMetrics();
+	expect(first.wholeCommandPublished, first.lastError).toBeGreaterThan(0);
+	expect(await b.run("./pidfd-probe && echo OK")).toBe("OK\n");
+	expect(b.fixture.backend.actorMetrics().wholeCommandHits).toBe(first.wholeCommandHits + 1);
+});
+
+test("executionRecords retires calls safely across out-of-order rejection, exit, and return frames", () => {
+	const makeHeader = (id: bigint, kind: number, size: number, error = 0, pid = 42) => {
+		const buf = Buffer.alloc(48 + size);
+		buf.writeBigUInt64LE(1n, 0);
+		buf.writeBigUInt64LE((BigInt(pid) << 32n) | BigInt(pid), 8);
+		buf.writeBigUInt64LE(1000n, 16);
+		buf.writeBigUInt64LE(id, 24);
+		buf.writeBigUInt64LE(BigInt(kind), 32);
+		buf.writeUInt32LE(size, 40);
+		buf.writeInt32LE(error, 44);
+		return buf;
+	};
+	const call = (id: bigint, nr: number) => {
+		const f = makeHeader(id, 16, 104);
+		f.writeUInt32LE(nr, 48);
+		return f;
+	};
+	const ret = (id: bigint, result = 0n) => {
+		const f = makeHeader(id, 20, 64);
+		f.writeBigInt64LE(result, 48);
+		return f;
+	};
+	const chunks: Buffer[] = [
+		// Case 1: kind 5 (rejected) arrives before kind 20 (PI_RETURN)
+		call(1n, 262 /* newfstatat */),
+		makeHeader(1n, 5, 0),
+		ret(1n, -2n),
+		// Case 2: kind 9 (interrupted) arrives before kind 4 (broker response) and kind 20
+		call(2n, 257 /* openat */),
+		makeHeader(2n, 9, 0),
+		makeHeader(2n, 4, 24),
+	];
+	const reader = observer.executionRecords(() => chunks.splice(0));
+	expect(() => reader.read()).not.toThrow();
+	expect(reader.journal.some((r) => r.incomplete === "native_metadata_rejected")).toBe(true);
+	expect(reader.journal.some((r) => r.incomplete === "interrupted_execution_call:openat")).toBe(true);
+});
