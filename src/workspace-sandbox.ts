@@ -2847,45 +2847,48 @@ export class WorkspaceSandboxService {
 				resolvedDriver.driver,
 				options,
 				async (workspace) => {
-					const runCapture = async () => {
 					options.signal?.throwIfAborted();
+					const capturePre = () => captureSandboxStructure(workspace, true, options.signal);
 					const before = parent
-						? await captureSandboxStructure(workspace, true, options.signal)
+						? resolvedDriver.driver === "in_memory"
+							? await withRetainedFilesystemReadView(capturePre)
+							: await capturePre()
 						: workspace.initialStructure;
 					options.signal?.throwIfAborted();
 					const result = await options.execute(workspace);
 					options.signal?.throwIfAborted();
-					const captured =
-						"output" in result
-							? result
-							: {
-									output: result,
-									changes: await captureWorkspaceChanges(workspace, before),
-								};
-					const changes = ownSandboxChanges(captured.changes);
-					if (workspace.processCoverage) {
-						if (changes.some((change) => !change.validationOnly)) workspace.processCoverage.observeWrite();
-						const plan = workspace.processCoverage.plan();
-						if (plan)
-							throw new UnprovenWorkspaceRead("workspace observation requires another private capture", plan);
-						if (!parent && options.adoptable !== false) {
-							const result = await options.validate?.();
-							if (result?.status !== "valid")
-								throw new UnprovenWorkspaceRead(
-									result?.cause?.detail ?? result?.cause?.code ?? "private execution is unproven",
-								);
+					const finalizeCapture = async () => {
+						const captured =
+							"output" in result
+								? result
+								: {
+										output: result,
+										changes: await captureWorkspaceChanges(workspace, before),
+									};
+						const changes = ownSandboxChanges(captured.changes);
+						if (workspace.processCoverage) {
+							if (changes.some((change) => !change.validationOnly)) workspace.processCoverage.observeWrite();
+							const plan = workspace.processCoverage.plan();
+							if (plan)
+								throw new UnprovenWorkspaceRead("workspace observation requires another private capture", plan);
+							if (!parent && options.adoptable !== false) {
+								const valid = await options.validate?.();
+								if (valid?.status !== "valid")
+									throw new UnprovenWorkspaceRead(
+										valid?.cause?.detail ?? valid?.cause?.code ?? "private execution is unproven",
+									);
+							}
 						}
-					}
-					return (capturedSnapshot = {
-						output: captured.output,
-						changes,
-						executionMetrics: { ...options.executionMetrics?.() },
-						dispose: retainWorkspaceChanges([...changes, ...ancestors]),
-					});
+						return (capturedSnapshot = {
+							output: captured.output,
+							changes,
+							executionMetrics: { ...options.executionMetrics?.() },
+							dispose: retainWorkspaceChanges([...changes, ...ancestors]),
+						});
 					};
 					return resolvedDriver.driver === "in_memory"
-						? withRetainedFilesystemReadView(runCapture)
-						: runCapture();
+						? withRetainedFilesystemReadView(finalizeCapture)
+						: finalizeCapture();
 				},
 				parent,
 				processDirectories,
@@ -4507,9 +4510,9 @@ export class WorkspaceSandboxService {
 				const captureContent = !live;
 				const settledBaseline = captureContent ? await this.retainSettledBaseline(configured.maxTreeBytes) : undefined;
 				leases.defer(settledBaseline?.release);
-				if (driver !== "overlayfs") {
+				if (!live) {
 					sharedView = await openFilesystemReadView();
-					leases.defer(() => sharedView!.close());
+					leases.defer(() => sharedView?.close());
 				}
 				const refreshed = await withFilesystemReadView(sharedView, (view) =>
 					refreshSourceBaseline(
@@ -4576,9 +4579,9 @@ export class WorkspaceSandboxService {
 				const captureContent = !live;
 				const settledBaseline = captureContent ? await this.retainSettledBaseline(configured.maxTreeBytes) : undefined;
 				leases.defer(settledBaseline?.release);
-				if (!sharedView && driver !== "overlayfs") {
+				if (!sharedView && !live) {
 					sharedView = await openFilesystemReadView();
-					leases.defer(() => sharedView!.close());
+					leases.defer(() => sharedView?.close());
 				}
 				const capturedAtMs = Date.now();
 				const capture = () => new WorkspaceStructureCapture(sourceRoot, {
@@ -4827,6 +4830,10 @@ export class WorkspaceSandboxService {
 				if (!initialStructure) {
 					initialStructure = await captureSandboxStructure(storage, true, options.signal, sharedView);
 					await sharedView?.verify();
+				}
+				if (sharedView) {
+					await sharedView.close().catch(() => {});
+					sharedView = undefined;
 				}
 			}
 			const storage = { sandboxRoot, clock };

@@ -50,6 +50,10 @@ export interface ExecutionObservation {
 	readonly incompleteReasons: readonly string[];
 	/** Conflicting observations require an enclosing transaction to prove the private object vanished. */
 	readonly metadataChanges?: readonly string[];
+	/** Subset of `metadataChanges` whose only observed delta was a `relatime`-armed `atime` advance. */
+	readonly relatimeMetadataChanges?: readonly string[];
+	/** Non-atime digests for metadata entries that were still `relatime`-armed when observed. */
+	readonly relatimeMetadataFallbacks?: Readonly<Record<string, Sha256Digest>>;
 	/** Bounded diagnostic names only; never dependency evidence or a completeness condition. */
 	readonly unsupportedSyscalls?: readonly string[];
 	readonly unsupportedSyscallsTruncated?: true;
@@ -341,7 +345,6 @@ const DATA_ONLY_WRITES = new Set([
 	"mmap",
 ]);
 const METADATA_MUTATORS = new Set(["setxattr", "lsetxattr", "fsetxattr", "removexattr", "lremovexattr", "fremovexattr"]);
-const GLOBAL_TRACE_RECORD_MULTIPLIER = 2;
 let liveTraceRecords = 0;
 const traceRecordFinalizer = new FinalizationRegistry<{ count: number }>((token) => {
 	if (token.count) {
@@ -483,7 +486,7 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 	): BinaryRecord => {
 		const globalTraceRecordLimit =
 			Math.max(processReuse.maxTraceRecords, DEFAULT_SPECULATIVE_CONFIG.processReuse.maxTraceRecords) *
-			GLOBAL_TRACE_RECORD_MULTIPLIER;
+			Math.max(1, speculativeConfig().runtime.maxConcurrentActions);
 		if (journal.length >= processReuse.maxTraceRecords || liveTraceRecords >= globalTraceRecordLimit)
 			throw new Error("execution_record_limit");
 		const record: BinaryRecord = {
@@ -1698,6 +1701,7 @@ export async function observeExecution(
 	const failures = new Map<string, "ENOENT" | "ENOTDIR" | undefined>();
 	const listed = new Set<string>();
 	const changed = new Set<string>();
+	const nonRelatimeChanged = new Set<string>();
 	const metadata = new Map<
 		string,
 		Extract<ObservedProcessPath, { role: "metadata" }> &
@@ -2112,6 +2116,9 @@ export async function observeExecution(
 						continue;
 					}
 					changed.add(path);
+					if (!isSelfRelatimeAdvance(before, record.stat, before.relatimeArmed === true)) {
+						nonRelatimeChanged.add(path);
+					}
 				}
 				if (alreadyNonAtime && sameMetadata) {
 					metadata.set(key, { ...before, atimeNs: record.stat.atimeNs ?? before.atimeNs });
@@ -2181,6 +2188,10 @@ export async function observeExecution(
 		].flatMap((name) => [name, path.posix.dirname(name)]),
 	);
 	const metadataChanges = [...changed].filter((name) => !touched.has(name)).sort();
+	const relatimeMetadataChanges = metadataChanges.filter((name) => !nonRelatimeChanged.has(name));
+	const relatimeChangeSet = new Set(relatimeMetadataChanges);
+	const relatimeMetadataFallbacks: Record<string, Sha256Digest> = {};
+	const hasRelatimeFallbacks = () => Object.keys(relatimeMetadataFallbacks).length > 0;
 	const metadataPaths: Extract<ObservedProcessPath, { role: "metadata" }>[] = [];
 	for (const { atimeNs: _a, nonAtimeDigest, relatimeArmed, ...entry } of metadata.values()) {
 		if (relatimeArmed && nonAtimeDigest && (openedPaths.has(entry.path) || listed.has(entry.path))) {
@@ -2191,6 +2202,13 @@ export async function observeExecution(
 				fields: (entry.fields ?? FILESYSTEM_OBSERVATION_FIELDS).filter((field) => field !== "atimeNs"),
 			});
 		} else {
+			if (
+				(relatimeArmed || relatimeChangeSet.has(entry.path)) &&
+				nonAtimeDigest &&
+				(entry.fields ?? FILESYSTEM_OBSERVATION_FIELDS).includes("atimeNs")
+			) {
+				relatimeMetadataFallbacks[entry.path] = nonAtimeDigest;
+			}
 			metadataPaths.push(entry);
 		}
 	}
@@ -2217,6 +2235,8 @@ export async function observeExecution(
 		...(diagnostics.size ? { unsupportedSyscalls: [...diagnostics].sort() } : {}),
 		...(truncated ? { unsupportedSyscallsTruncated: true } : {}),
 		...(metadataChanges.length ? { metadataChanges } : {}),
+		...(relatimeMetadataChanges.length ? { relatimeMetadataChanges } : {}),
+		...(hasRelatimeFallbacks() ? { relatimeMetadataFallbacks } : {}),
 		written: [...written].sort(),
 		external: [...external].sort(),
 		locks: [...locks].map(([path, exclusive]) => ({ path, exclusive })),

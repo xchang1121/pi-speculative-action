@@ -5126,10 +5126,37 @@ async function captureDependencies(
 		external.before.get(target)?.kind === "absence" &&
 		!retainedExternal.has(target) &&
 		(await privateObjectUnmoved(target));
+	const sessionRelatimeMetaChanges = new Set(observations.flatMap((part) => part.relatimeMetadataChanges ?? []));
+	const sessionNonRelatimeMetaChanges = new Set(
+		observations.flatMap((part) => {
+			const rt = new Set(part.relatimeMetadataChanges ?? []);
+			return (part.metadataChanges ?? []).filter((name) => !rt.has(name));
+		}),
+	);
+	const relatimeFallbacks = new Map<string, ReturnType<typeof filesystemObservationDigest>>();
+	for (const part of observations) {
+		for (const [target, digest] of Object.entries(part.relatimeMetadataFallbacks ?? {})) {
+			relatimeFallbacks.set(target, digest);
+		}
+	}
+	const relatimeOnlyTargets = new Set<string>();
 	for (const target of observations.flatMap((part) => part.metadataChanges ?? [])) {
 		const special = classifyObservedSpecialPath(path.resolve(target));
 		if (special) {
 			if (special !== "ignored") taints.add(special);
+			continue;
+		}
+		const resolvedTarget = path.resolve(target);
+		if (
+			sessionRelatimeMetaChanges.has(target) &&
+			!sessionNonRelatimeMetaChanges.has(target) &&
+			(selfOpenedOrListed.has(target) ||
+				selfOpenedOrListed.has(resolvedTarget) ||
+				(!pathContains(session.sourceRoot, resolvedTarget) && (await hostInput(resolvedTarget)) !== undefined))
+		) {
+			taints.add("clock");
+			relatimeOnlyTargets.add(target);
+			relatimeOnlyTargets.add(resolvedTarget);
 			continue;
 		}
 		if (!(await vanishedPrivateObject(target))) {
@@ -5137,6 +5164,27 @@ async function captureDependencies(
 			incompleteReasons.add(`metadata_changed:${target}`);
 		}
 	}
+	const stripExternalAtime = async (dep: Extract<DynamicDependency, { kind: "metadata" }>) => {
+		const fields = dep.fields ?? FILESYSTEM_OBSERVATION_FIELDS;
+		if (!fields.includes("atimeNs")) return dep;
+		if (!selfOpenedOrListed.has(dep.path) && !relatimeOnlyTargets.has(dep.path)) return dep;
+		const nonAtimeFields = fields.filter((field) => field !== "atimeNs");
+		const recorded = relatimeFallbacks.get(dep.path);
+		if (recorded) {
+			taints.add("clock");
+			return { ...dep, fields: nonAtimeFields, digest: recorded };
+		}
+		const captured = await hostInput(dep.path);
+		if (
+			captured?.info &&
+			(captured.info.atimeNs <= captured.info.mtimeNs || captured.info.atimeNs <= captured.info.ctimeNs) &&
+			filesystemObservationDigest(captured.info, dep.fields) === dep.digest
+		) {
+			taints.add("clock");
+			return { ...dep, fields: nonAtimeFields, digest: filesystemObservationDigest(captured.info, nonAtimeFields) };
+		}
+		return dep;
+	};
 	const atStart = sharedWalk(async (dependency: DynamicDependency) => {
 		if (dependency.kind !== "lock" && external.before.has(dependency.path)) {
 			const initial = external.before.get(dependency.path);
@@ -5162,7 +5210,7 @@ async function captureDependencies(
 			relative === undefined ||
 			session.workspace.observationExcludes.includes(relative.split(path.sep)[0]!)
 		)
-			return dependency;
+			return dependency.kind === "metadata" ? stripExternalAtime(dependency) : dependency;
 		const entry = snapshot.entries.get(relative);
 		const up = relativeFilesystemPath(snapshot.root, path.dirname(physical));
 		const parent = up === undefined ? undefined : snapshot.entries.get(up);
@@ -5488,6 +5536,8 @@ async function captureDependencies(
 						}
 					}
 				}
+			} else if (resolvedDep.kind === "metadata") {
+				resolvedDep = await stripExternalAtime(resolvedDep);
 			}
 			const identity = dynamicDependencyIdentity(resolvedDep);
 			if (afterWrite) {
