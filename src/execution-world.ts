@@ -295,6 +295,7 @@ function sealEffectTransaction<Output>(
 		dispose: branch.dispose.bind(branch),
 		takeCommittedInputs: branch.takeCommittedInputs?.bind(branch),
 		takeReadInputs: branch.takeReadInputs?.bind(branch),
+		servedTo: branch.servedTo?.bind(branch),
 	});
 	let validation: ResourceValidation | undefined;
 	let validationPromise: Promise<ResourceValidation> | undefined;
@@ -751,6 +752,8 @@ export type WorldOutput<Output> =
 /** Sealed backend artifact; ephemeral process, environment and network state do not cross this boundary.
  * Backends provide idempotent commits; EffectTransaction owns validation and adoption. */
 export type WorldBranch<Output> = WorldOutput<Output> & {
+	/** The backend adopted this branch through its own Actor outlet, without a local commit. */
+	readonly servedTo?: (callID: string) => boolean;
 	readonly backend: string;
 	/** Proven zero workspace and external mutations when settled; allows dependent continuations to unwind to its parent. */
 	readonly effectFree?: boolean;
@@ -882,6 +885,8 @@ export interface ExecutionWorldStorageControl {
 }
 /** Backend-owned health independent from whether one concrete action has selected this world. */
 export interface ExecutionWorldDiagnosticReport {
+	/** Provider-specific numeric counters and timings, for reporting only. */
+	readonly metrics?: Readonly<Record<string, unknown>>;
 	readonly state: ExecutionWorldHealthState;
 	readonly detail: string;
 	readonly storage?: ExecutionWorldStorageSnapshot;
@@ -917,6 +922,10 @@ export interface ExecutionWorldOperation {
 	) => ExecutionWorldDiagnosticReport | Promise<ExecutionWorldDiagnosticReport>;
 }
 export interface ExecutionWorldSpeculation<Context, Output> extends ExecutionWorldOperation {
+	/** Let the authoritative call select and adopt its own speculation. */
+	readonly servesActor?: (tool: string, args: unknown) => boolean;
+	/** Check after the call returns, before waiting for a possibly lagging speculation stream. */
+	readonly servedActor?: (callID: string) => boolean;
 	/** Explicit ancestry interoperability across routes; implementations must authenticate the checkpoint and workspace. */
 	readonly acceptsCheckpoint?: (checkpoint: WorldCheckpoint, cwd: string) => boolean;
 	/** Whether an exclusive branch produced for this request can pass Actor adoption under current policy. */

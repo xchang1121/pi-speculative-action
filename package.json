@@ -36,7 +36,9 @@
 	"files": [
 		"dist",
 		"src",
+		"docs",
 		"vendor",
+		"specd-pkg",
 		"examples",
 		"README.md",
 		"CHANGELOG.md",
@@ -51,6 +53,7 @@
 		"bench:exec-boundary": "vitest --run test/bash-closure.test.ts test/extension.system.test.ts --maxWorkers=1 --no-file-parallelism",
 		"bench:overlay-probe": "vitest --run test/linux-overlayfs.test.ts --maxWorkers=1 --no-file-parallelism",
 		"setup:linux": "node ./src/setup-linux-process-backend.mjs",
+		"setup:specd": "node ./src/thinkfs/setup-specd.mjs",
 		"test": "vitest --run",
 		"prepare": "npm run build"
 	},

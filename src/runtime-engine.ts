@@ -407,6 +407,9 @@ export interface LocalExecutionHooks<Output> {
 		SpeculativeActionSettings,
 		"maxConcurrentActions" | "resourceCacheMaxEntries" | "resourceCacheMaxBytes" | "reuseEnabled"
 	>;
+	/** Return the backend that serves the authoritative outlet directly. */
+	servesActor?(call: ExecutionCall): string | undefined;
+	servedActor?(backend: string, callID: string): boolean;
 	effect?(key: ActionKey): ActionEffect | undefined;
 	adoptable?(call: ExecutionCall, key: ActionKey): boolean;
 	cacheable?(call: ExecutionCall, key: ActionKey): boolean;
@@ -936,7 +939,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 				);
 				branch = evaluation.output;
 				work.controller.signal.throwIfAborted();
-				if (branch.inputsOnly || entry.unadoptable || this.hooks.reject?.(branch.output)) {
+				if (branch.inputsOnly || entry.unadoptable || (!branch.servedTo && this.hooks.reject?.(branch.output))) {
 					await this.keepInputs(entry, branch, evaluation.computation, false);
 					throw new Error("output_rejected");
 				}
@@ -987,7 +990,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		const effect = this.hooks.effect?.(key) ?? key.semantics?.effect;
 		for (const { entry, match } of this.pool.lookup(key, includeInputs)) {
 			if (signal.aborted) return;
-			if (skipped?.has(entry)) continue;
+			if (skipped?.has(entry) || (actor && candidateBranch(entry)?.servedTo)) continue;
 			if (entry.phase === "running" && entry.work.controller.signal.aborted) continue;
 			const base = parent ? entry.parent : this.effectiveParent(entry);
 			if (entry.phase === "adopted" && entry.route.reuse === "exclusive_branch") continue;
@@ -1300,12 +1303,17 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 						waiting.add(admissionRecord);
 						this.admitting.set(key.key, waiting);
 					}
+					// A serving backend can finish admission already under way when its Actor
+					// arrived. New speculative work still yields to pending and executing Actors.
+					const precededActor = !this.isActorActive(key.key, true);
 					const branch = base && candidateBranch(base);
 					const route = await this.hooks.route(call, key, signal, branch);
 					signal.throwIfAborted();
 					if (!route || (base && (!branch?.checkpoint || route.reuse === "shared_result")))
 						return { status: "rejected", reason: "execution_route_missing" };
-					if (!base && route.reuse === "exclusive_branch" && this.isActorActive(key.key, specEffect !== "workspace_mutation"))
+					const checkPending = specEffect !== "workspace_mutation" &&
+						(!precededActor || this.hooks.servesActor?.(call) !== route.backend);
+					if (!base && route.reuse === "exclusive_branch" && this.isActorActive(key.key, checkPending))
 						return { status: "rejected", reason: "actor_executing" };
 					if (!base && !route.partialOutputs && route.reuse === "exclusive_branch" && this.unadoptableKeys.has(key.key))
 						return { status: "rejected", reason: "process_provenance_indeterminate" };
@@ -1340,7 +1348,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					let entry = existing;
 					if (!entry) {
 						if (options.admitSignal?.aborted) return { status: "cancelled", reason: "released" };
-						if (!base && route.reuse === "exclusive_branch" && this.isActorActive(key.key, specEffect !== "workspace_mutation"))
+						if (!base && route.reuse === "exclusive_branch" && this.isActorActive(key.key, checkPending))
 							return { status: "rejected", reason: "actor_executing" };
 						if (this.atCapacity()) {
 							// Under capacity pressure, begin draining one unreferenced stale/unadoptable fill (slot frees on exit).
@@ -1405,6 +1413,38 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		);
 		return { runID: id, completion: handle.completion };
 	}
+	/** Execute is authoritative. Only wait for the matching Speculate stream if Execute reported a hit. */
+	private async backendHit(backend: string, callID: string, entries: Entry<Output>[], signal: AbortSignal) {
+		if (!this.hooks.servedActor?.(backend, callID)) return;
+		const deadline = performance.now() + 2000;
+		for (;;) {
+			const matches = entries.filter(entry => candidateBranch(entry)?.servedTo?.(callID));
+			const first = matches[0]?.work.execution;
+			if (first?.status === "succeeded") {
+				// Reparent descendants just as a local commit would. Keep read-only results available for
+				// repeated serves. Only the backend can authorize another use, even on an exact match.
+				if (matches.some(entry => candidateBranch(entry)!.resources.length)) this.adoptedHandles.clear();
+				for (const entry of matches) {
+					const branch = candidateBranch(entry)!;
+					if (entry.route.reuse === "exclusive_branch" && branch.resources.length) {
+						entry.phase = "adopted";
+						this.dropFromPool(entry);
+						this.adoptedHandles.add(entry.id);
+						for (const id of entry.handles) this.adoptedHandles.add(id);
+					} else this.pool.recordHit(entry);
+				}
+				return {
+					served: true, reuseKind: "exact" as const, producerRunID: matches[0].id,
+					servedRunIDs: matches.map(entry => entry.id), toolExecution: first.toolExecution,
+				};
+			}
+			const running = entries.filter(entry => entry.work.execution.status === "running");
+			if (!running.length || performance.now() >= deadline) return;
+			const done = await waitForCompletion(Promise.race(running.map(entry => entry.work.completion)), signal, deadline - performance.now());
+			if (done.status !== "completed") return;
+		}
+	}
+
 	execute(
 		call: ExecutionCall,
 		options: { signal?: AbortSignal; writtenPaths?: () => readonly string[] | undefined } = {},
@@ -1418,16 +1458,23 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			const key = await this.hooks.key(call, true);
 			if (key) this.actorPending.set(key.key, (this.actorPending.get(key.key) ?? 0) + 1);
 			try {
+			const backend = key && this.hooks.servesActor?.(call);
+			// Give already-admitted predictions a chance to submit their request. Do not wait for
+			// completion, cancel an exact match, or commit anything on the Actor's behalf.
+			if (backend && key) {
+				const waiting = this.admitting.get(key.key);
+				if (waiting?.size) await waitForCompletion(Promise.all([...waiting].map(item => item.promise)), signal, 1000);
+			}
 			const actorEffect = key && (this.hooks.effect?.(key) ?? key.semantics?.effect);
 			const needsInputs = actorEffect === undefined || actorEffect === "observation";
 			const actorRoute =
-				key && this.limits().maxEntries && needsInputs
+				!backend && key && this.limits().maxEntries && needsInputs
 					? await this.hooks.route(call, key, signal).catch(() => undefined)
 					: undefined;
 			const includeInputs = needsInputs && actorRoute?.separateAuthoritative !== true;
 			const exhausted = new Set<Entry<Output> | string>();
 			const skipped = new Set<Entry<Output>>();
-			while (key && this.limits().maxEntries) {
+			while (!backend && key && this.limits().maxEntries) {
 				signal.throwIfAborted();
 				const seen = new Set(this.pool.lookup(key, false).map(({ entry }) => entry));
 				const selected = await this.select(
@@ -1470,13 +1517,17 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			if (!wasExecuting && this.actorExecuting.size > 0) this.syncAllLiveWatches();
 			const id = this.nextID();
 			const started = performance.now();
+			const pinned = backend && key ? this.pool.lookup(key, false)
+				.filter(({ entry, match }) => entry.route.backend === backend && match.kind === "exact")
+				.map(({ entry }) => entry) : [];
+			for (const entry of pinned) entry.pins++;
 			const ready = Promise.withResolvers<void>();
 			if (key) this.capturing.set(key.key, ready.promise);
 			let capture: AuthoritativeResultCapture<Output> | undefined;
 			let pending: Entry<Output> | undefined;
 			try {
 				try {
-					if (this.limits().maxEntries) {
+					if (!backend && this.limits().maxEntries) {
 						const candidate = await this.hooks.capture(call, key, signal).catch(() => undefined);
 						if (candidate && exhausted.has(candidate.route.fingerprint)) {
 							await Promise.resolve(candidate.dispose()).catch(() => {});
@@ -1502,7 +1553,12 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 						() => [...dependencies, ...(capture?.computationDependencies ?? [])],
 						{ id, source: "actor_result" },
 					);
-					if (key) {
+					if (backend && call.id) {
+						const hit = await this.backendHit(backend, call.id, pinned, signal);
+						if (hit) return { output, ...hit };
+					}
+					if (backend && nativeEffect !== "observation") this.adoptedHandles.clear();
+					if (key && !backend) {
 						this.invalidateWorkspace({
 							key,
 							writtenPaths: options.writtenPaths?.(),
@@ -1545,6 +1601,12 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					inputs.release();
 				}
 			} finally {
+				for (const entry of pinned) {
+					entry.pins--;
+					if (entry.phase === "adopted" && !entry.pins) void this.disposeBranch(entry);
+					else this.releaseUnreferenced(entry);
+				}
+				if (pinned.length) this.trim();
 				if (key) {
 					const remaining = (this.actorExecuting.get(key.key) ?? 1) - 1;
 					if (remaining > 0) this.actorExecuting.set(key.key, remaining);

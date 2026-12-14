@@ -362,6 +362,8 @@ export interface CreateSpeculativeActionHostOptions extends DrafterModelOptions 
 	readonly actorForkPlanSource?: ActorForkPlanSource;
 	/** Ordered execution capabilities. A runtime-wide sandbox takes precedence over local fallbacks. */
 	readonly executionWorlds?: readonly AgentExecutionWorld[];
+	/** Supplied worlds own execution and reuse, including resource observation and storage. */
+	readonly exclusiveExecutionWorlds?: boolean;
 	/** Dynamic policy for speculative execution and the public Host's native route; resource observation stays independent. */
 	readonly speculativeExecutionWorldEnabled?: (backend: string) => boolean;
 	/** Optional injected store, primarily for embedding and deterministic tests. */
@@ -434,8 +436,9 @@ export function createAgentExecutionHost(
 	const config = options.configuration ?? new SpeculativeConfiguration(options.config);
 	const ownsStore = !options.provenanceStore;
 	const ownsRoot = ownsStore && !config.current.storage.root;
-	const storeRoot = options.provenanceStore?.root ?? config.current.storage.root ?? path.join(speculativeTempDir(), "pi-host-reuse-" + randomUUID());
-	const store = options.executionSession
+	const external = options.executionSession || options.exclusiveExecutionWorlds;
+	const storeRoot = external ? undefined : options.provenanceStore?.root ?? config.current.storage.root ?? path.join(speculativeTempDir(), "pi-host-reuse-" + randomUUID());
+	const store = storeRoot === undefined
 		? undefined
 		: options.provenanceStore ?? withSpeculativeConfig(config, () => new ProvenanceCertificateStore(storeRoot));
 	const service: SubcomputeService | undefined = !store
@@ -481,7 +484,7 @@ export function createAgentExecutionHost(
 				} finally {
 					if (ownsStore) {
 						await store?.dispose();
-						if (store && ownsRoot) await rm(storeRoot, { recursive: true, force: true });
+						if (storeRoot && ownsRoot) await rm(storeRoot, { recursive: true, force: true });
 					}
 				}
 			}
@@ -844,6 +847,15 @@ function assembleAgentExecutionHost(
 					resourceCacheMaxBytes: currentSettings.resourceCacheMaxBytes,
 				}),
 				effect: (key) => actionSemantics.effect(key),
+				servesActor: (call) => {
+					if (calls.get(call)?.binding.invocation?.authoritativeOnly) return;
+					return executionWorlds.find(world =>
+						world.speculation?.servesActor && inClosure(world) &&
+						options.speculativeExecutionWorldEnabled?.(world.id) !== false &&
+						world.speculation.servesActor(call.tool, call.input))?.id;
+				},
+				servedActor: (backend, id) => executionWorlds.find(world => world.id === backend)
+					?.speculation?.servedActor?.(id) === true,
 				adoptable: (call, key) => canAdoptSpeculation(call.tool, key),
 				cacheable: (_call, key) => !(key.executionContext as ToolInvocation | undefined)?.operation,
 				key: async (call) => calls.get(call)?.binding.action,
@@ -1323,7 +1335,7 @@ function assembleAgentExecutionHost(
 				.track(executionGateway.prewarm(options.cwd, startInput.tools.map((tool) => tool.name)))
 				.catch(() => {});
 		}
-		if (settings.enabled && settings.reuseEnabled !== false && settings.prepareObservedOperations && !workspaceCursorInit) {
+		if (!options.exclusiveExecutionWorlds && settings.enabled && settings.reuseEnabled !== false && settings.prepareObservedOperations && !workspaceCursorInit) {
 			workspaceCursorInit = observeResourceChanges(options.cwd)
 				.then((cursor) => {
 					if (closed) return Promise.resolve(cursor.release()).catch(() => {});
@@ -1635,7 +1647,7 @@ function assembleAgentExecutionHost(
 						input: action.input,
 					});
 				const actorEffect = action && actionSemantics.effect(action);
-				const isUnboundedActor = actorEffect === "unbounded";
+				const isUnboundedActor = !options.exclusiveExecutionWorlds && actorEffect === "unbounded";
 				const preActorCursor = isUnboundedActor ? tryObserveResourceChanges(options.cwd) : undefined;
 				let liveMutated = false;
 				let stopLiveMutationWatch: (() => void) | undefined;
@@ -1678,7 +1690,7 @@ function assembleAgentExecutionHost(
 					} else if (isUnboundedActor) {
 						mutated = true;
 					}
-					if (mutated && local?.hasRunningExclusive()) local.invalidateWorkspace({ beforeMs: performance.now() });
+					if (!options.exclusiveExecutionWorlds && mutated && local?.hasRunningExclusive()) local.invalidateWorkspace({ beforeMs: performance.now() });
 					if ((mutated || isUnboundedActor) && !closed) void executionGateway.prewarm(options.cwd);
 					const callState = calls.get(call);
 					const mutatedPaths =
@@ -1720,7 +1732,8 @@ function assembleAgentExecutionHost(
 					if (relation) matched.push(p.identity);
 					const credit = () => {
 						const producer = p.state.kind === "completed" ? p.state.producerRunID : id;
-						const served = (result.served && producer === result.producerRunID) || adopted.has(producer);
+						const served = (result.served && (producer === result.producerRunID ||
+							result.servedRunIDs?.includes(producer) === true)) || adopted.has(producer);
 						if (!relation && !served) return;
 						const fact = { prediction: p.identity, observation: "observed" as const, actorAction: identity };
 						const settlement: PredictionSettlement = relation
@@ -1769,7 +1782,7 @@ function assembleAgentExecutionHost(
 									origin: "preview",
 									candidateID: candidate.id,
 									durationMs,
-									isError: false,
+									isError: result.output.isError,
 									toolExecution: result.toolExecution,
 								}
 							: {

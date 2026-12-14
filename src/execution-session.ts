@@ -12,6 +12,8 @@ export interface ExecuteResult<Output> {
 	readonly reuseKind?: "exact" | "inputs";
 	/** Physical producer of the consumed work. Independent submissions have their own release handles. */
 	readonly producerRunID?: string;
+	/** Additional submissions credited when the backend merged equivalent executions. */
+	readonly servedRunIDs?: readonly string[];
 	readonly toolExecution: TimelineInterval;
 	/** A newly reconstructed view can itself contain reused steps. */
 	readonly reusedInterval?: boolean;
