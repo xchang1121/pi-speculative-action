@@ -1433,20 +1433,20 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 									if (capacityController.signal.aborted)
 										return { status: "rejected", reason: "concurrency_limit" };
 									const victims: Entry<Output>[] = [];
+									let oldestUnreferenced: Entry<Output> | undefined;
+									let hasAborting = false;
 									for (const other of this.running) {
-										if (
-											!other.pins &&
-											!other.handles.size &&
-											!this.hasParentUsers(other) &&
-											(other.partialOnly || other.unadoptable)
-										) {
-											victims.push(other);
+										if (other.pins || other.handles.size || this.hasParentUsers(other)) continue;
+										if (other.work.controller.signal.aborted) {
+											hasAborting = true;
+											continue;
 										}
+										if (other.partialOnly || other.unadoptable) victims.push(other);
+										else oldestUnreferenced ??= other;
 									}
-									if (!victims.length) return { status: "rejected", reason: "concurrency_limit" };
-									for (const victim of victims) {
-										if (!victim.work.controller.signal.aborted) victim.work.controller.abort();
-									}
+									if (!victims.length && oldestUnreferenced) victims.push(oldestUnreferenced);
+									if (!victims.length && !hasAborting) return { status: "rejected", reason: "concurrency_limit" };
+									for (const victim of victims) victim.work.controller.abort();
 									let wake: (() => void) | undefined;
 									const slotWait = new Promise<void>((resolve) => {
 										wake = () => {
