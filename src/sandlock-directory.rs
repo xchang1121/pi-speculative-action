@@ -21,8 +21,11 @@ pub(crate) async fn read_directory(
 ) -> NotifAction {
     use std::os::unix::fs::MetadataExt;
     // getdents and seek share the OFD cursor, including dup and fork aliases.
-    let cs = cow_state.lock().await;
-    if directory_images.is_empty() && inode_projection.is_none() && cs.branch.is_none() { return NotifAction::Continue; }
+    let has_branch = {
+        let cs = cow_state.lock().await;
+        if directory_images.is_empty() && inode_projection.is_none() && cs.branch.is_none() { return NotifAction::Continue; }
+        cs.branch.is_some()
+    };
     let pin = match match processes {
         Some(p) => p.dup_fd(notif.pid, notif.data.args[0] as i32),
         None => crate::seccomp::notif::dup_fd_from_pid(notif.pid, notif.data.args[0] as i32),
@@ -42,7 +45,12 @@ pub(crate) async fn read_directory(
         let named = std::fs::metadata(directory).ok()?;
         (named.dev() == state.st_dev && named.ino() == state.st_ino).then_some(bytes)
     });
-    let merged = if image.is_some() { None } else { merged_listing(cs.branch.as_ref(), target.as_deref(), &state, inode_projection) };
+    let merged = if image.is_some() || !has_branch {
+        None
+    } else {
+        let cs = cow_state.lock().await;
+        merged_listing(cs.branch.as_ref(), target.as_deref(), &state, inode_projection)
+    };
     let image = image.map(Vec::as_slice).or(merged.as_deref());
     let native = image.is_none();
     if native && (inode_projection.is_none() || notif.data.nr as i64 == libc::SYS_lseek) { return NotifAction::Continue; }
