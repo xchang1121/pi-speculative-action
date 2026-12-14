@@ -323,7 +323,11 @@ interface Entry<Output> extends CandidateStoreEntry {
 	borrowedBytes?: number;
 	unadoptable?: string;
 	join?: <U>(promise: Promise<U>, signal?: AbortSignal) => Promise<U>;
-	actorWaitWatch?: (signal: AbortSignal) => (() => void) | void;
+	actorWaitWatch?: (
+		signal: AbortSignal,
+		options?: { readonly boost?: boolean; readonly onStall?: () => void },
+	) => (() => void) | void;
+	actorWaitAborts?: Set<AbortController>;
 	liveWatch?: () => void;
 	disposed?: boolean;
 	inputSource?: object;
@@ -921,6 +925,9 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 										return;
 									}
 									this.syncLiveWatch(entry);
+									if (entry.actorWaitAborts) {
+										for (const waitAbort of [...entry.actorWaitAborts]) waitAbort.abort();
+									}
 									if (!entry.parent && entry.key && entry.route.reuse === "exclusive_branch")
 										this.rememberUnadoptable(entry.key.key, entry.id, reason);
 									if (!entry.pins && !this.hasParentUsers(entry)) {
@@ -988,7 +995,14 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 	) {
 		if (!this.limits().maxEntries) return;
 		const effect = this.hooks.effect?.(key) ?? key.semantics?.effect;
-		for (const { entry, match } of this.pool.lookup(key, includeInputs)) {
+		const rawMatches = [...this.pool.lookup(key, includeInputs)];
+		const orderedMatches = actor
+			? [
+					...rawMatches.filter((m) => m.entry.work.execution.status !== "running"),
+					...rawMatches.filter((m) => m.entry.work.execution.status === "running"),
+			  ]
+			: rawMatches;
+		for (const { entry, match } of orderedMatches) {
 			if (signal.aborted) return;
 			if (skipped?.has(entry) || (actor && candidateBranch(entry)?.servedTo)) continue;
 			if (entry.phase === "running" && entry.work.controller.signal.aborted) continue;
@@ -1032,10 +1046,11 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 						});
 						continue;
 					}
+					const runningExclusive =
+						entry.work.execution.status === "running" && entry.route.reuse === "exclusive_branch";
 					if (
-						entry.work.execution.status === "running" &&
-						((entry.route.reuse === "exclusive_branch" && effect !== "workspace_mutation") ||
-							(actor && entry.route.separateAuthoritative === true))
+						(runningExclusive && (entry.unadoptable !== undefined || effect !== "workspace_mutation")) ||
+						(entry.work.execution.status === "running" && actor && entry.route.separateAuthoritative === true)
 					) {
 						if (
 							!this.hasPartialOutputs(entry) &&
@@ -1056,12 +1071,43 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					lease = entry.work.acquire(this.nextID());
 					if (!lease) continue;
 				}
-				const waiting = await waitForCompletion(
-					entry.join ? entry.join(entry.work.completion, signal) : entry.work.completion,
-					signal,
-				);
-				if (waiting.status !== "completed" || waiting.value.status !== "succeeded" || signal.aborted)
+				let waitAbort: AbortController | undefined;
+				let stopBoostWatch: (() => void) | undefined;
+				const waitSignal = (() => {
+					if (!actor || entry.work.execution.status !== "running") return signal;
+					waitAbort = new AbortController();
+					(entry.actorWaitAborts ??= new Set()).add(waitAbort);
+					stopBoostWatch =
+						entry.actorWaitWatch?.(waitAbort.signal, {
+							boost: true,
+							onStall: () => waitAbort?.abort(),
+						}) ?? undefined;
+					return AbortSignal.any([signal, waitAbort.signal]);
+				})();
+				const waiting = await (async () => {
+					try {
+						return await waitForCompletion(
+							entry.join ? entry.join(entry.work.completion, waitSignal) : entry.work.completion,
+							waitSignal,
+						);
+					} finally {
+						if (waitAbort) entry.actorWaitAborts?.delete(waitAbort);
+						stopBoostWatch?.();
+					}
+				})();
+				if (waitAbort?.signal.aborted && !signal.aborted && entry.unadoptable) {
+					skipped?.add(entry);
+					this.hooks.rejection?.(call, {
+						candidateID: entry.id,
+						match,
+						cause: cause("freshness", "process_provenance_indeterminate", entry.unadoptable),
+					});
 					continue;
+				}
+				if (waiting.status !== "completed" || waiting.value.status !== "succeeded" || signal.aborted) {
+					skipped?.add(entry);
+					continue;
+				}
 				const execution = waiting.value;
 				// Timeout is a non-functional execution ceiling: a completed speculative run is soundly reusable
 				// across differing timeout budgets only if it finished strictly within the actor's timeout ceiling.

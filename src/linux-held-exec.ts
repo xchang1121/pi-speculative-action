@@ -51,6 +51,7 @@ import { PendingTasks } from "./runtime-lifecycle.ts";
 export { resolveLinuxExecHelper } from "./process-startup.mjs";
 const PI_DOMAIN_OVERLAY_MOUNT = 15;
 const PI_DOMAIN_OVERLAY_UMOUNT = 16;
+const PI_DOMAIN_PRIORITY = 17;
 export interface KernelOverlayControl {
 	mount(lowerRoot: string, upperRoot: string, workRoot: string, mergedRoot: string): bigint;
 	umount(id: bigint): void;
@@ -311,6 +312,19 @@ export async function executionDomainCollector(binary: string) {
 						request(14, id);
 					} catch {
 						/* Domain may already be closed or empty. */
+					}
+				},
+				priority: (boost: boolean) => {
+					if (phase === "closed") return;
+					try {
+						const answer = request(PI_DOMAIN_PRIORITY, id, [boost ? 1n : 0n]);
+						if (answer.readUInt32LE(4) !== 2) return;
+						return {
+							usageUsec: answer.readBigUInt64LE(16),
+							pids: answer.readBigUInt64LE(24),
+						};
+					} catch {
+						return;
 					}
 				},
 				close: () => {

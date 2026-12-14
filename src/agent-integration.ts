@@ -1691,20 +1691,29 @@ function assembleAgentExecutionHost(
 						mutated = true;
 					}
 					if (!options.exclusiveExecutionWorlds && mutated && local?.hasRunningExclusive()) local.invalidateWorkspace({ beforeMs: performance.now() });
-					if ((mutated || isUnboundedActor) && !closed) void executionGateway.prewarm(options.cwd);
+					const shouldPrewarm = (mutated || isUnboundedActor) && !closed;
 					const callState = calls.get(call);
+					const toolsForPrep = callState?.tools;
+					const excludedForPrep = callState?.observedBindingIds;
 					const mutatedPaths =
 						actorEffect === "workspace_mutation" && action
 							? action.resources.map((r) => path.resolve(action.resourceRoot ?? options.cwd, r))
 							: undefined;
-					if (callState?.tools) {
-						void prepareOperations(
-							callState.turnID,
-							callState.tools,
-							mutated,
-							callState.observedBindingIds,
-							mutatedPaths,
-						);
+					if (shouldPrewarm || toolsForPrep) {
+						const prepTurnID = callState?.turnID ?? "";
+						setImmediate(() => {
+							if (closed) return;
+							if (shouldPrewarm) void executionGateway.prewarm(options.cwd);
+							if (toolsForPrep) {
+								void prepareOperations(
+									prepTurnID,
+									toolsForPrep,
+									mutated,
+									excludedForPrep,
+									mutatedPaths,
+								);
+							}
+						});
 					}
 				}
 				const durationMs = result.toolExecution.completedAt - result.toolExecution.startedAt;

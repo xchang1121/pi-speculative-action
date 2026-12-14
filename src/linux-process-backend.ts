@@ -29,6 +29,7 @@ import {
 	speculativeConfig,
 } from "./config-schema.ts";
 import { controlledRuntimeEnvironment, controlledSubcomputeChannel, withSubcomputeScope } from "./subcompute.ts";
+import { isStatOnlyGitIndexRewrite } from "./git-index.ts";
 import {
 	captureFileContent,
 	contentDigest,
@@ -2487,8 +2488,13 @@ export class LinuxProcessReuseBackend {
 			resources,
 			privateStructure,
 		};
-		input.onActorWait?.((waitSignal) =>
-			watchLiveAdoptability(
+		input.onActorWait?.((waitSignal, waitOptions) => {
+			const boost = waitOptions?.boost === true;
+			const stallTimeoutMs = speculativeConfig().nativeBuild.domainStallTimeoutMs;
+			let lastStats = boost ? session.domain.priority?.(true) : undefined;
+			let lastProgressAt = performance.now();
+			let stallReported = false;
+			const stopWatch = watchLiveAdoptability(
 				() => !waitSignal.aborted && !session.signal.aborted && session.incompleteReasons.size === 0,
 				async () => {
 					for (const watcher of [...session.liveAdoptability]) {
@@ -2498,8 +2504,41 @@ export class LinuxProcessReuseBackend {
 					return false;
 				},
 				waitSignal,
-			),
-		);
+				boost
+					? {
+							ignoreForeground: true,
+							onTick: () => {
+								if (stallReported) return;
+								const current = session.domain.priority?.(true);
+								const now = performance.now();
+								if (!current || current.pids === 0n) {
+									lastStats = current;
+									lastProgressAt = now;
+									return;
+								}
+								if (
+									!lastStats ||
+									current.usageUsec !== lastStats.usageUsec ||
+									current.pids !== lastStats.pids
+								) {
+									lastStats = current;
+									lastProgressAt = now;
+									return;
+								}
+								if (now - lastProgressAt >= stallTimeoutMs) {
+									stallReported = true;
+									markSessionUnadoptable(session, "process_stalled");
+									waitOptions?.onStall?.();
+								}
+							},
+					  }
+					: undefined,
+			);
+			return () => {
+				stopWatch();
+				if (boost) session.domain.priority?.(false);
+			};
+		});
 		return { session, ready, readyAt, controller };
 	}
 	dispose(): Promise<void> {
@@ -3059,6 +3098,12 @@ export class LinuxProcessReuseBackend {
 									for (const rawTarget of write.paths) {
 										const target = path.posix.resolve(rawTarget);
 										if (excludedWorkspacePath(target)) {
+											if (
+												session.gitDirectory &&
+												(target === path.posix.join(session.gitDirectory, "index") ||
+													target === path.posix.join(session.gitDirectory, "index.lock"))
+											)
+												continue;
 											const hostExcluded = pathContains(session.workspace.sandboxRoot, target)
 												? path.join(session.sourceRoot, path.posix.relative(session.workspace.sandboxRoot, target))
 												: target;
@@ -4790,11 +4835,13 @@ function watchLiveAdoptability(
 	active: () => boolean,
 	probe: () => Promise<boolean>,
 	signal?: AbortSignal,
+	options?: { readonly ignoreForeground?: boolean; readonly onTick?: () => void },
 ): () => void {
 	let stopped = !active();
 	let checking = false;
 	const tick = () => {
-		if (stopped || checking || hasForegroundWork() || !active()) return;
+		if (stopped || checking || (!options?.ignoreForeground && hasForegroundWork()) || !active()) return;
+		options?.onTick?.();
 		checking = true;
 		void probe().then((hit) => { if (hit) stop(); }).finally(() => { checking = false; });
 	};
@@ -5700,6 +5747,40 @@ async function captureDependencies(
 				taints.add("confinement_observation");
 			} else add(undefined, `metadata_after_write:${identity}`);
 		}
+	if (session.gitDirectory) {
+		const gitWrites = written.filter((name) => name === ".git" || name.startsWith(".git/"));
+		if (gitWrites.length) {
+			const gitIndexRel = ".git/index";
+			const gitIndexLockRel = ".git/index.lock";
+			const nonIndex = gitWrites.filter((name) => name !== gitIndexRel && name !== gitIndexLockRel);
+			if (nonIndex.length) {
+				add(undefined, `mutable:${path.join(session.sourceRoot, nonIndex[0]!)}`);
+			} else {
+				const { upper, deleted } = await privateBranch(path.join(session.processRoot, "private"));
+				const hostIndex = path.join(session.gitDirectory, "index");
+				const hostLock = path.join(session.gitDirectory, "index.lock");
+				const privateIndex = path.join(upper, hostIndex.slice(1));
+				const privateLock = path.join(upper, hostLock.slice(1));
+				const lockInfo = await lstat(privateLock).catch(() => undefined);
+				const lockRemaining = Boolean(lockInfo?.isFile() && !deleted(hostLock));
+				if (lockRemaining) {
+					add(undefined, `mutable:${hostLock}`);
+				} else if (gitWrites.includes(gitIndexRel)) {
+					const [beforeBytes, afterBytes] = await Promise.all([
+						readFile(hostIndex).catch(() => undefined),
+						readFile(privateIndex).catch(() => undefined),
+					]);
+					if (!beforeBytes || !afterBytes || !isStatOnlyGitIndexRewrite(beforeBytes, afterBytes)) {
+						add(undefined, `mutable:${hostIndex}`);
+					} else {
+						const dep = await hostObject([hostIndex, "input", false, false, true]).catch(() => undefined);
+						if (dep) add(dep);
+						else add(undefined, `mutable:${hostIndex}`);
+					}
+				}
+			}
+		}
+	}
 	const sourceComplete = complete && incompleteReasons.size === 0;
 	complete &&= runs.every((run) => run.complete);
 	for (const dependency of rebased) add(dependency);

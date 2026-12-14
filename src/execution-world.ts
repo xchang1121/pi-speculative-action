@@ -737,7 +737,12 @@ export interface ExecutionResourceContext {
 	/** Optional lifecycle hook: backend already proved this exclusive branch cannot be adopted whole. */
 	readonly onUnadoptable?: (reason: string, options?: { readonly continuePartial?: boolean }) => void;
 	/** Optional lifecycle hook: register a watcher activated while an Actor is waiting to adopt this run. */
-	readonly onActorWait?: (watch: (signal: AbortSignal) => (() => void) | void) => void;
+	readonly onActorWait?: (
+		watch: (
+			signal: AbortSignal,
+			options?: { readonly boost?: boolean; readonly onStall?: () => void },
+		) => (() => void) | void,
+	) => void;
 }
 /** Input-only owners omit output and can serve proven queries, never the source action's result or effects. */
 export type WorldOutput<Output> =

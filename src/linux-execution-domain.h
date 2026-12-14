@@ -17,7 +17,8 @@ enum pi_domain_operation {
   PI_DOMAIN_ADMIT,
   PI_DOMAIN_KILL,
   PI_DOMAIN_OVERLAY_MOUNT,
-  PI_DOMAIN_OVERLAY_UMOUNT
+  PI_DOMAIN_OVERLAY_UMOUNT,
+  PI_DOMAIN_PRIORITY
 };
 struct pi_domain_packet {
   unsigned int operation;
