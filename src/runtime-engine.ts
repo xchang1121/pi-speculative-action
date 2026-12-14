@@ -491,8 +491,10 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		Set<{
 			readonly promise: Promise<void>;
 			readonly abortOnActor?: () => void;
+			readonly abortCapacityWait?: () => void;
 		}>
 	>();
+	private readonly capacityWaiters = new Set<() => void>();
 	private readonly running = new Set<Entry<Output>>();
 	private readonly actorPending = new Map<string, number>();
 	private readonly actorExecuting = new Map<string, number>();
@@ -511,6 +513,12 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			maxEntries: settings.reuseEnabled === false ? 0 : positiveCount(settings.resourceCacheMaxEntries),
 			maxBytes: settings.resourceCacheMaxBytes ?? speculativeConfig().runtime.resourceCacheMaxBytes,
 		};
+	}
+	private notifyCapacity() {
+		for (const wake of [...this.capacityWaiters]) wake();
+	}
+	private finishRunning(entry: Entry<Output>) {
+		if (this.running.delete(entry)) this.notifyCapacity();
 	}
 	private atCapacity() {
 		return (
@@ -961,11 +969,11 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					await this.keepInputs(entry, branch, evaluation.computation, false);
 					work.controller.signal.throwIfAborted();
 				}
-				this.running.delete(entry);
+				this.finishRunning(entry);
 				this.retain(entry, branch, evaluation.computation);
 				this.hooks.event?.(call, id, route, "succeeded", performance.now() - started, branch);
 			} catch (error) {
-				this.running.delete(entry);
+				this.finishRunning(entry);
 				const failure = entry.unadoptable
 					? cause("freshness", "process_provenance_indeterminate", entry.unadoptable)
 					: cause("execution", "candidate_failed", errorDetail(error));
@@ -991,7 +999,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 				if (branch && !candidateBranch(entry)) await this.lifetime.release(branch);
 				this.remove(entry);
 			} finally {
-				this.running.delete(entry);
+				this.finishRunning(entry);
 				this.syncLiveWatch(entry);
 				entry.inputSource = undefined;
 				inputs.release();
@@ -1274,10 +1282,12 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		const signal = AbortSignal.any([controller.signal, this.controller.signal]);
 		const admission = Promise.withResolvers<void>();
 		let waitingKey: string | undefined;
+		let capacityAbort: (() => void) | undefined;
 		let admissionRecord:
 			| {
 					readonly promise: Promise<void>;
-					readonly abortUnadoptable?: () => void;
+					readonly abortOnActor?: () => void;
+					readonly abortCapacityWait?: () => void;
 			  }
 			| undefined;
 		let pinned: Entry<Output> | undefined;
@@ -1353,6 +1363,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 						waitingKey = key.key;
 						admissionRecord = {
 							promise: admission.promise,
+							abortCapacityWait: () => capacityAbort?.(),
 							...(specEffect === "unbounded" || this.hooks.adoptable?.(call, key) === false
 								? {
 										abortOnActor: () => {
@@ -1414,27 +1425,58 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 						if (options.admitSignal?.aborted) return { status: "cancelled", reason: "released" };
 						if (!base && route.reuse === "exclusive_branch" && this.isActorActive(key.key, checkPending))
 							return { status: "rejected", reason: "actor_executing" };
-						while (this.atCapacity()) {
-							let victim: Entry<Output> | undefined;
-							for (const other of this.running) {
-								if (
-									!other.pins &&
-									!other.handles.size &&
-									!this.hasParentUsers(other) &&
-									(other.partialOnly || other.unadoptable)
-								) {
-									victim = other;
-									break;
+						if (this.atCapacity()) {
+							const capacityController = new AbortController();
+							capacityAbort = () => capacityController.abort();
+							try {
+								while (this.atCapacity()) {
+									if (capacityController.signal.aborted)
+										return { status: "rejected", reason: "concurrency_limit" };
+									const victims: Entry<Output>[] = [];
+									for (const other of this.running) {
+										if (
+											!other.pins &&
+											!other.handles.size &&
+											!this.hasParentUsers(other) &&
+											(other.partialOnly || other.unadoptable)
+										) {
+											victims.push(other);
+										}
+									}
+									if (!victims.length) return { status: "rejected", reason: "concurrency_limit" };
+									for (const victim of victims) {
+										if (!victim.work.controller.signal.aborted) victim.work.controller.abort();
+									}
+									let wake: (() => void) | undefined;
+									const slotWait = new Promise<void>((resolve) => {
+										wake = () => {
+											if (wake) this.capacityWaiters.delete(wake);
+											resolve();
+										};
+										this.capacityWaiters.add(wake);
+										if (!this.atCapacity()) wake();
+									});
+									const drainSignal = options.admitSignal
+										? AbortSignal.any([signal, options.admitSignal, capacityController.signal])
+										: AbortSignal.any([signal, capacityController.signal]);
+									try {
+										await waitForCompletion(
+											Promise.race([slotWait, ...victims.map((victim) => victim.work.completion)]),
+											drainSignal,
+										);
+									} finally {
+										if (wake) this.capacityWaiters.delete(wake);
+									}
+									signal.throwIfAborted();
+									if (options.admitSignal?.aborted) return { status: "cancelled", reason: "released" };
+									if (capacityController.signal.aborted)
+										return { status: "rejected", reason: "concurrency_limit" };
+									if (!base && route.reuse === "exclusive_branch" && this.isActorActive(key.key, checkPending))
+										return { status: "rejected", reason: "actor_executing" };
 								}
+							} finally {
+								capacityAbort = undefined;
 							}
-							if (!victim) return { status: "rejected", reason: "concurrency_limit" };
-							if (!victim.work.controller.signal.aborted) victim.work.controller.abort();
-							const drainSignal = options.admitSignal ? AbortSignal.any([signal, options.admitSignal]) : signal;
-							await waitForCompletion(victim.work.completion, drainSignal);
-							signal.throwIfAborted();
-							if (options.admitSignal?.aborted) return { status: "cancelled", reason: "released" };
-							if (!base && route.reuse === "exclusive_branch" && this.isActorActive(key.key, checkPending))
-								return { status: "rejected", reason: "actor_executing" };
 						}
 						entry = this.makeEntry(call, key, route, id);
 						entry.parent = base;
@@ -1533,7 +1575,10 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			// completion, cancel an exact match, or commit anything on the Actor's behalf.
 			if (backend && key) {
 				const waiting = this.admitting.get(key.key);
-				if (waiting?.size) await waitForCompletion(Promise.all([...waiting].map(item => item.promise)), signal, 1000);
+				if (waiting?.size) {
+					for (const item of [...waiting]) item.abortCapacityWait?.();
+					await waitForCompletion(Promise.all([...waiting].map(item => item.promise)), signal, 1000);
+				}
 			}
 			const actorEffect = key && (this.hooks.effect?.(key) ?? key.semantics?.effect);
 			const needsInputs = actorEffect === undefined || actorEffect === "observation";
@@ -1562,6 +1607,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 				const opening = this.capturing.get(key.key);
 				const admissions: Promise<void>[] = [];
 				for (const item of [...(this.admitting.get(key.key) ?? [])]) {
+					item.abortCapacityWait?.();
 					if (item.abortOnActor) item.abortOnActor();
 					else admissions.push(item.promise);
 				}

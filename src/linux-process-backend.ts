@@ -3490,7 +3490,12 @@ export class LinuxProcessReuseBackend {
 							};
 						const observedProcessMs = Math.max(0, performance.now() - processStarted);
 						releaseRunning();
+						const checkAborted = () => {
+							if (session.signal.aborted || (outlet && work.signal.aborted)) throw new Error("aborted");
+						};
+						checkAborted();
 						await waitForForegroundDrain(work.signal);
+						checkAborted();
 						try {
 							transactionFinishing = true;
 							const observing = observe();
@@ -3610,6 +3615,7 @@ export class LinuxProcessReuseBackend {
 								ownObservation,
 								...sources.flatMap((child) => child.observation ?? []),
 							];
+							checkAborted();
 							const external = await privateCommits(
 								session,
 								own.startedAt,
@@ -3725,7 +3731,9 @@ export class LinuxProcessReuseBackend {
 								if (!session.metrics.lastError && earlyBlockingTaints.length)
 									this.setError(session, `tainted:${earlyBlockingTaints.join(",")}`);
 							} else {
+							checkAborted();
 							await waitForForegroundDrain(work.signal);
+							checkAborted();
 							const evidence = await captureDependencies(
 								session,
 								before,
@@ -3755,6 +3763,7 @@ export class LinuxProcessReuseBackend {
 								dependencies: evidence.dependencies,
 								taints: [...taints],
 							};
+							checkAborted();
 							stage = "artifacts";
 							await this.store.withPublication(async () => {
 								const journal: OrderedEffectEvent[] = [];
@@ -3944,7 +3953,7 @@ export class LinuxProcessReuseBackend {
 							writer.endedAt ??= Date.now();
 							if (writer.trace.kind === "traced") {
 								const activeTail = writer.trace.tail;
-								if (session.signal.aborted) {
+								if (session.signal.aborted || (outlet && work.signal.aborted)) {
 									// Aborted sessions are discarded and never sealed; avoid parsing large BPF trace tails
 									// synchronously on the JS event loop while the Actor is waiting to run.
 									writer.trace = {
