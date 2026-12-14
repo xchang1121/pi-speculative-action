@@ -641,6 +641,7 @@ export class SelfSpeculationCoordinator {
 	/** Per service configuration; absent declarations keep the legacy request behavior. */
 	private readonly capabilities = new Map<string, ControlPlaneCapabilities>();
 	private readonly background = new PendingTasks();
+	private disposeController = new AbortController();
 	private readonly pendingCandidates = new Map<number, Map<string, CandidateRecord>>();
 	private active?: TurnState;
 	private latestStartedDecisionSequence = 0;
@@ -1104,8 +1105,10 @@ export class SelfSpeculationCoordinator {
 		}
 	}
 	async dispose(): Promise<void> {
+		this.disposeController.abort();
 		this.reset();
 		await this.background.drain();
+		this.disposeController = new AbortController();
 	}
 	private scheduleFlush(state: TurnState): void {
 		if (
@@ -1142,6 +1145,7 @@ export class SelfSpeculationCoordinator {
 					candidates: payloadCandidates,
 				},
 				settings,
+				this.disposeController.signal,
 			);
 			if (this.active === state && isRecord(receipt) && receipt.registered === true) {
 				state.lastSubmittedCandidateDigest = digest;
@@ -1227,7 +1231,7 @@ export class SelfSpeculationCoordinator {
 		const apiKey = settings.apiKeyEnv ? process.env[settings.apiKeyEnv] : undefined;
 		this.capabilities.set(key, {});
 		const task = this.fetch(`${settings.endpoint}${settings.capabilitiesPath}`, {
-			signal: AbortSignal.timeout(settings.timeoutMs),
+			signal: AbortSignal.any([AbortSignal.timeout(settings.timeoutMs), this.disposeController.signal]),
 			...(apiKey ? { headers: { authorization: `Bearer ${apiKey}` } } : {}),
 		})
 			.then(async (response) => {
@@ -1272,6 +1276,7 @@ export class SelfSpeculationCoordinator {
 		};
 		const signal = externalSignal ? AbortSignal.any([controller.signal, externalSignal]) : controller.signal;
 		try {
+			signal.throwIfAborted();
 			const apiKey = settings.apiKeyEnv ? process.env[settings.apiKeyEnv] : undefined;
 			const response = await this.fetch(`${settings.endpoint}${path}`, {
 				method: "POST",

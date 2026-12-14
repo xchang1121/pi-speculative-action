@@ -122,6 +122,7 @@ import {
 	createEventLoopSlice,
 	createPromotableTask,
 	ignoreMissing,
+	LayeredMap,
 	containsFilesystemPath,
 	digestObject,
 	errorMessage,
@@ -889,11 +890,12 @@ export class WorkspaceStructureCapture {
 /** Resolve namespace aliases in the same captured structure, including layered mutation frontiers. */
 export function workspaceStructureSnapshot(
 	root: string,
-	entries: Map<string, WorkspaceStructureEntry>,
+	entries: ReadonlyMap<string, WorkspaceStructureEntry>,
 	complete: boolean,
 	internalLinks?: ReadonlyMap<string, number>,
 	allowExternalLinks = false,
 ): WorkspaceStructureSnapshot {
+	let mutableEntries: LayeredMap<string, WorkspaceStructureEntry> | undefined;
 	const objects = new Map<string, string[]>();
 	for (const [name, entry] of entries)
 		if (entry.kind === "file" && entry.object) {
@@ -934,14 +936,14 @@ export function workspaceStructureSnapshot(
 					kind: "file";
 				}
 			>;
-			entries.set(name, {
+			(mutableEntries ??= LayeredMap.fork(entries)).set(name, {
 				...entry,
 				...(internal > 0 ? { links: effectiveLinks } : {}),
 				...(aliases ? { aliases } : {}),
 			});
 		}
 	}
-	return Object.freeze({ root, entries, complete });
+	return Object.freeze({ root, entries: mutableEntries ? mutableEntries.compact() : entries, complete });
 }
 export function captureWorkspaceStructureEntry(
 	{ info: stat, link: linkTarget, entries: children }: Awaited<ReturnType<typeof captureFilesystemEntry>>,
@@ -3804,7 +3806,7 @@ export class WorkspaceSandboxService {
 				if (baselineCursor) await Promise.resolve(baselineCursor.release()).catch(() => {});
 				return;
 			}
-			original ??= new Map([...captured.entries].map(([name, item]) => [name, item.captured.info]));
+			original ??= LayeredMap.fork(new Map([...captured.entries].map(([name, item]) => [name, item.captured.info])));
 			liveOverlayCache ??= buildLiveOverlayCache(
 				original,
 				captured.snapshot,
@@ -4632,7 +4634,7 @@ export class WorkspaceSandboxService {
 						baselinePools.push(settledBaseline.cache.pool);
 				}
 			}
-			original ??= new Map([...captured.entries].map(([name, entry]) => [name, entry.captured.info]));
+			original ??= LayeredMap.fork(new Map([...captured.entries].map(([name, entry]) => [name, entry.captured.info])));
 			if (live) liveOverlayCache ??= buildLiveOverlayCache(original, captured.snapshot, false, driver === "thinkfs");
 			let activeBaseline: SourceBaselineEntry | undefined =
 				baselineUsable && baselineScan === "unchanged" ? cachedBaseline : undefined;
@@ -5744,7 +5746,13 @@ function buildLiveOverlayCache(
 		const source = original.get(relative);
 		if (source) digestTemplates.set(relative, liveOverlayDigestTemplate(source));
 	}
-	return { modes, rowsByIno, digestTemplates, preservesHardlinks, thinkfsPhysical };
+	return {
+		modes: LayeredMap.fork(modes),
+		rowsByIno: LayeredMap.fork(rowsByIno),
+		digestTemplates: LayeredMap.fork(digestTemplates),
+		preservesHardlinks,
+		thinkfsPhysical,
+	};
 }
 function patchLiveOverlayCache(
 	priorOriginal: ReadonlyMap<string, BigIntStats>,
@@ -5752,8 +5760,8 @@ function patchLiveOverlayCache(
 	captured: WorkspaceCapturedVersions,
 	changed: ReadonlySet<string>,
 	removed: ReadonlySet<string>,
-): { readonly original: Map<string, BigIntStats>; readonly cache?: LiveOverlayBaselineCache } {
-	const original = new Map(priorOriginal);
+): { readonly original: ReadonlyMap<string, BigIntStats>; readonly cache?: LiveOverlayBaselineCache } {
+	const original = LayeredMap.fork(priorOriginal);
 	for (const rel of removed) original.delete(rel);
 	for (const rel of changed) {
 		const entry = captured.entries.get(rel);
@@ -5774,9 +5782,9 @@ function patchLiveOverlayCache(
 		if ((prev && !prev.isDirectory() && prev.nlink > 1n) || (next && !next.isDirectory() && next.nlink > 1n))
 			return { original, cache: buildLiveOverlayCache(original, captured.snapshot, preservesHardlinks, thinkfsPhysical) };
 	}
-	const modes = new Map(priorCache.modes);
-	const rowsByIno = new Map(priorCache.rowsByIno);
-	const digestTemplates = new Map(priorCache.digestTemplates);
+	const modes = LayeredMap.fork(priorCache.modes);
+	const rowsByIno = LayeredMap.fork(priorCache.rowsByIno);
+	const digestTemplates = LayeredMap.fork(priorCache.digestTemplates);
 	for (const rel of removed) {
 		modes.delete(slash(rel));
 		digestTemplates.delete(rel);
@@ -5804,7 +5812,16 @@ function patchLiveOverlayCache(
 			digestTemplates.set(rel, liveOverlayDigestTemplate(source));
 		}
 	}
-	return { original, cache: { modes, rowsByIno, digestTemplates, preservesHardlinks, thinkfsPhysical } };
+	return {
+		original,
+		cache: {
+			modes: modes.compact(),
+			rowsByIno,
+			digestTemplates: digestTemplates.compact(),
+			preservesHardlinks,
+			thinkfsPhysical,
+		},
+	};
 }
 async function canSynthesizeShieldOverlay(
 	sourceRoot: string,
@@ -6670,8 +6687,8 @@ async function refreshSourceBaseline(
 	| undefined
 > {
 	const capturedAtMs = Date.now();
-	const nextEntries = new Map(prior.entries);
-	const nextFiles = new Map(prior.files);
+	const nextEntries = LayeredMap.fork(prior.entries);
+	const nextFiles = LayeredMap.fork(prior.files);
 	const excludeSet = new Set(excludes);
 	const removed = new Set<string>();
 	const changed = new Set<string>();
@@ -6748,26 +6765,32 @@ async function refreshSourceBaseline(
 		changed.add(rel);
 	}
 	if (nextEntries.size - 1 > maxFiles) return undefined;
-	let structureEntries: Map<string, WorkspaceStructureEntry>;
+	let structureEntries: ReadonlyMap<string, WorkspaceStructureEntry>;
 	let needAliasResolve = captureContent;
 	if (captureContent) {
 		let totalBytes = 0;
 		const seenInodes = new Set<string>();
-		structureEntries = new Map<string, WorkspaceStructureEntry>();
+		const patchedStructure = LayeredMap.fork(prior.snapshot.entries);
+		for (const rel of removed) patchedStructure.delete(rel);
+		for (const rel of changed) {
+			const item = nextEntries.get(rel);
+			if (item) patchedStructure.set(rel, item.entry);
+			else patchedStructure.delete(rel);
+		}
 		for (const [rel, { entry }] of nextEntries) {
 			if (entry.kind === "file") {
 				const uniqueInode = !entry.object || !seenInodes.has(entry.object);
 				if (entry.object) seenInodes.add(entry.object);
 				if (!nextFiles.get(rel) || (uniqueInode && (totalBytes += entry.size) > maxTreeBytes)) return undefined;
 			}
-			structureEntries.set(rel, entry);
 		}
+		structureEntries = patchedStructure.compact();
 	} else {
-		structureEntries = new Map(prior.snapshot.entries);
+		const patchedStructure = LayeredMap.fork(prior.snapshot.entries);
 		for (const rel of removed) {
 			const prev = prior.snapshot.entries.get(rel);
 			if (prev?.kind === "file" && (prev.links !== 1 || prev.aliases)) needAliasResolve = true;
-			structureEntries.delete(rel);
+			patchedStructure.delete(rel);
 		}
 		for (const rel of changed) {
 			const prev = prior.snapshot.entries.get(rel);
@@ -6775,15 +6798,24 @@ async function refreshSourceBaseline(
 			const item = nextEntries.get(rel);
 			if (item) {
 				if (item.entry.kind === "file" && item.entry.links !== 1) needAliasResolve = true;
-				structureEntries.set(rel, item.entry);
-			} else structureEntries.delete(rel);
+				patchedStructure.set(rel, item.entry);
+			} else patchedStructure.delete(rel);
 		}
+		structureEntries = patchedStructure.compact();
 	}
 	await view.verify();
 	const snapshot = needAliasResolve
 		? workspaceStructureSnapshot(sourceRoot, structureEntries, true, undefined, !captureContent)
 		: Object.freeze({ root: sourceRoot, entries: structureEntries, complete: true });
-	return snapshot.complete ? { captured: { snapshot, files: nextFiles, entries: nextEntries }, capturedAtMs, usedContents, changed, removed } : undefined;
+	return snapshot.complete
+		? {
+				captured: { snapshot, files: nextFiles.compact(), entries: nextEntries.compact() },
+				capturedAtMs,
+				usedContents,
+				changed,
+				removed,
+			}
+		: undefined;
 }
 function synthesizeInitialSandboxStructure(
 	sandboxRoot: string,
@@ -7145,7 +7177,7 @@ async function createWorkspaceTransactionDriver(
 		}
 		let nextAfter = after;
 		if (capture.status === "overlapping") {
-			const entries = new Map(before.entries);
+			const entries = LayeredMap.fork(before.entries);
 			let aliasesTouched = false;
 			const touchAlias = (item: WorkspaceStructureEntry | undefined) => {
 				if (item?.kind === "file" && (item.links > 1 || Boolean(item.aliases?.length))) aliasesTouched = true;
@@ -7166,9 +7198,10 @@ async function createWorkspaceTransactionDriver(
 			for (const [name, previous] of before.entries) apply(name, previous, after.entries.get(name));
 			for (const [name, entry] of after.entries)
 				if (!before.entries.has(name)) apply(name, undefined, entry);
+			const compacted = entries.compact();
 			nextAfter = aliasesTouched
-				? workspaceStructureSnapshot(after.root, entries, after.complete, undefined, Boolean(workspace.liveLower))
-				: Object.freeze({ root: after.root, entries, complete: after.complete });
+				? workspaceStructureSnapshot(after.root, compacted, after.complete, undefined, Boolean(workspace.liveLower))
+				: Object.freeze({ root: after.root, entries: compacted, complete: after.complete });
 		}
 		return {
 			complete: true,
@@ -7425,7 +7458,7 @@ function createOverlayStructureCapture(
 			}
 		}
 		const base = getProjectedBase();
-		const entries = new Map(base.entries);
+		const entries = LayeredMap.fork(base.entries);
 		const refresh = new Set<string>();
 		const dirty = new Set<string>();
 		const listings = new Map<string, ReadonlySet<string>>();
@@ -7490,10 +7523,11 @@ function createOverlayStructureCapture(
 					}
 				}
 		}
-		const complete = base.complete && entries.size - 1 <= speculativeConfig().filesystem.maxTreeEntries;
+		const compacted = entries.compact();
+		const complete = base.complete && compacted.size - 1 <= speculativeConfig().filesystem.maxTreeEntries;
 		const merged = aliasesAffected
-			? workspaceStructureSnapshot(sandboxRoot, entries, complete, undefined, allowExternalLinks)
-			: Object.freeze({ root: sandboxRoot, entries, complete });
+			? workspaceStructureSnapshot(sandboxRoot, compacted, complete, undefined, allowExternalLinks)
+			: Object.freeze({ root: sandboxRoot, entries: compacted, complete });
 		previous = { upper, merged, listings, hasDeletions };
 		return merged;
 	};
@@ -7543,7 +7577,7 @@ function createThinkfsStructureCapture(
 				? baseline
 				: Object.freeze({ root: sandboxRoot, entries: base.entries, complete: base.complete });
 		}
-		const entries = new Map(base.entries);
+		const entries = LayeredMap.fork(base.entries);
 		const refresh = new Set<string>();
 		const listings = new Map<string, ReadonlySet<string>>();
 		let aliasesAffected = false;
@@ -7586,10 +7620,11 @@ function createThinkfsStructureCapture(
 				}
 			}
 		}
-		const complete = base.complete && entries.size - 1 <= speculativeConfig().filesystem.maxTreeEntries;
+		const compacted = entries.compact();
+		const complete = base.complete && compacted.size - 1 <= speculativeConfig().filesystem.maxTreeEntries;
 		return aliasesAffected
-			? workspaceStructureSnapshot(sandboxRoot, entries, complete, undefined, allowExternalLinks)
-			: Object.freeze({ root: sandboxRoot, entries, complete });
+			? workspaceStructureSnapshot(sandboxRoot, compacted, complete, undefined, allowExternalLinks)
+			: Object.freeze({ root: sandboxRoot, entries: compacted, complete });
 	};
 }
 async function assertCommitTarget(

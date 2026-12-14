@@ -292,6 +292,109 @@ export function containsLogicalPath(root: string, target: string): boolean {
 		relative === "" || (relative !== ".." && !relative.startsWith("../") && !path.posix.isAbsolute(relative))
 	);
 }
+const LAYERED_MAP_TOMBSTONE = Symbol("layered-map-tombstone");
+const LAYERED_MAP_MAX_DEPTH = 16;
+
+function asMapIterator<T>(iter: IterableIterator<T>): MapIterator<T> {
+	const ctor = (globalThis as { Iterator?: { from<U>(value: Iterable<U>): MapIterator<U> } }).Iterator;
+	if (ctor) return ctor.from(iter);
+	return Object.assign(iter, { [Symbol.dispose]() { iter.return?.(); } }) as unknown as MapIterator<T>;
+}
+
+/** Copy-on-write layered ReadonlyMap with an isolated mutable delta over large immutable baselines. */
+export class LayeredMap<Key, Value> implements ReadonlyMap<Key, Value> {
+	private readonly base: ReadonlyMap<Key, Value>;
+	private readonly delta: Map<Key, Value | typeof LAYERED_MAP_TOMBSTONE>;
+	private currentSize: number;
+	private readonly depth: number;
+
+	constructor(
+		base: ReadonlyMap<Key, Value>,
+		delta: Map<Key, Value | typeof LAYERED_MAP_TOMBSTONE> = new Map(),
+		size = base.size,
+		depth = base instanceof LayeredMap ? base.depth + 1 : 1,
+	) {
+		this.base = base;
+		this.delta = delta;
+		this.currentSize = size;
+		this.depth = depth;
+	}
+	static fork<Key, Value>(base: ReadonlyMap<Key, Value>): LayeredMap<Key, Value> {
+		const isolatedBase =
+			base instanceof LayeredMap
+				? base.delta.size === 0
+					? base.base
+					: new LayeredMap(base.base, new Map(base.delta), base.currentSize, base.depth)
+				: base;
+		return new LayeredMap(isolatedBase);
+	}
+	get size(): number {
+		return this.currentSize;
+	}
+	get(key: Key): Value | undefined {
+		if (this.delta.has(key)) {
+			const value = this.delta.get(key);
+			return value === LAYERED_MAP_TOMBSTONE ? undefined : value;
+		}
+		return this.base.get(key);
+	}
+	has(key: Key): boolean {
+		if (this.delta.has(key)) return this.delta.get(key) !== LAYERED_MAP_TOMBSTONE;
+		return this.base.has(key);
+	}
+	set(key: Key, value: Value): this {
+		const had = this.has(key);
+		this.delta.set(key, value);
+		if (!had) this.currentSize++;
+		return this;
+	}
+	delete(key: Key): boolean {
+		if (!this.has(key)) return false;
+		if (this.base.has(key)) this.delta.set(key, LAYERED_MAP_TOMBSTONE);
+		else this.delta.delete(key);
+		this.currentSize--;
+		return true;
+	}
+	compact(): ReadonlyMap<Key, Value> {
+		if (this.delta.size === 0) return this.base;
+		if (this.depth >= LAYERED_MAP_MAX_DEPTH || this.delta.size >= this.base.size) return new Map(this);
+		return this;
+	}
+	private *iterEntries(): IterableIterator<[Key, Value]> {
+		for (const [key, value] of this.base) {
+			if (!this.delta.has(key)) yield [key, value];
+		}
+		for (const [key, value] of this.delta) {
+			if (value !== LAYERED_MAP_TOMBSTONE) yield [key, value];
+		}
+	}
+	entries(): MapIterator<[Key, Value]> {
+		return asMapIterator(this.iterEntries());
+	}
+	keys(): MapIterator<Key> {
+		const self = this;
+		return asMapIterator(
+			(function* () {
+				for (const [key] of self.iterEntries()) yield key;
+			})(),
+		);
+	}
+	values(): MapIterator<Value> {
+		const self = this;
+		return asMapIterator(
+			(function* () {
+				for (const [, value] of self.iterEntries()) yield value;
+			})(),
+		);
+	}
+	[Symbol.iterator](): MapIterator<[Key, Value]> {
+		return this.entries();
+	}
+	forEach(callbackfn: (value: Value, key: Key, map: ReadonlyMap<Key, Value>) => void, thisArg?: unknown): void {
+		for (const [key, value] of this.iterEntries()) callbackfn.call(thisArg, value, key, this);
+	}
+}
+
 /** Fixed-entry LRU map used for derived state that is always safe to recompute. */
 export class BoundedRecencyMap<Key, Value> extends Map<Key, Value> {
 	private readonly capacity: number;

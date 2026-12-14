@@ -1272,6 +1272,15 @@ function isUnmodeledSyscall(record: BinaryRecord): boolean {
 		}
 		return true;
 	}
+	if (record.name === "splice" || record.name === "tee") {
+		if (
+			record.result !== undefined &&
+			(record.result < 0 ||
+				(record.result === 0 && Boolean(record.paths?.length) && record.paths!.every((p) => discardDevices.has(p))))
+		) {
+			return false;
+		}
+	}
 	return unmodeled.has(record.name) || (record.name === "fallocate" && (record.args[1] ?? 0n) !== 0n);
 }
 const LINUX_O_CREAT = 0o100;
@@ -1597,7 +1606,11 @@ export async function observeExecution(
 		const bound =
 			writes && !isOpen(name) && !record.operands.some(Boolean) && opened.get(objectKey(file) ?? "");
 		const paths = record.paths?.length || !bound ? record.paths : [bound];
-		if (ok && (writes || (name === "descriptor_write" && paths?.length))) {
+		if (
+			ok &&
+			((writes && !((name === "splice" || name === "tee") && result === 0)) ||
+				(name === "descriptor_write" && paths?.length))
+		) {
 			if (!paths?.length && !endpoint(file)) {
 				taints.add("untracked_fd");
 				incomplete.add("unresolved_fd_write");
