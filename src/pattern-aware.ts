@@ -133,7 +133,7 @@ export class PatternAwareStore {
 			if (targetPath && isObs) state.readFiles.add(targetPath);
 			if (event.learnTarget !== false && targetPath && isObs && (prevPaths.has(targetPath) || batchPaths.has(targetPath))) {
 				const hasExtra = Object.keys(event.input).some((k) => k !== "path");
-				const bareCoverage = hasExtra && Boolean(this.actionSemantics?.coversInputs && (() => {
+				const bareCoverage = Boolean(this.actionSemantics?.coversInputs && (() => {
 					const bare = this.actionSemantics!.actionKey(event.tool, { path: targetPath }, event.schemaHash);
 					const full = this.actionSemantics!.actionKey(event.tool, event.input, event.schemaHash);
 					return bare && full && this.actionSemantics!.coversInputs!(bare, full);

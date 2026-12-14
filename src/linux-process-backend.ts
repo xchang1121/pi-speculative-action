@@ -6750,8 +6750,6 @@ async function captureActorDependencies(
 					const nonAtimeFields = fields.includes("atimeNs") ? fields.filter((field) => field !== "atimeNs") : undefined;
 					if (
 						nonAtimeFields &&
-						selfOpenedOrListed.has(observedPath) &&
-						input.relatimeArmed &&
 						input.atimeNs !== undefined &&
 						info.atimeNs > input.atimeNs &&
 						input.nonAtimeDigest === filesystemObservationDigest(info, nonAtimeFields)
