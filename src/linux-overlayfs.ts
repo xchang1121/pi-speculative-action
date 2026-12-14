@@ -1,10 +1,11 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
-import { chmod, link, lstat, mkdir, mkdtemp, open, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { chmod, link, lstat, mkdir, mkdtemp, open, readdir, readFile, realpath, rename, rm, utimes, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { speculativeConfig } from "./config-schema.ts";
+import { kernelOverlayControl, type KernelOverlayControl } from "./linux-held-exec.ts";
 import {
 	advanceFilesystemClock,
 	hashExecutableFile,
@@ -24,7 +25,9 @@ import {
 } from "./primitives.ts";
 import { waitForCompletion } from "./runtime-lifecycle.ts";
 const OVERLAY_OPTIONS_EPOCH = "fuse-overlayfs-lazy-hardlinks-cow";
+const KERNEL_OVERLAY_OPTIONS_EPOCH = "kernel-overlayfs-noatime-xino-index-userxattr";
 const OVERLAY_UNMOUNT_MAX_BACKOFF_MS = 100;
+const OVERLAY_ATIME_PROBE_EPOCH_SECONDS = 1_000_000_000;
 export interface LinuxOverlayfsOptions {
 	readonly overlayfsBinary?: string;
 	readonly fusermountBinary?: string;
@@ -32,6 +35,9 @@ export interface LinuxOverlayfsOptions {
 export type LinuxOverlayfsCapability =
 	| {
 			readonly available: true;
+			readonly driver: "kernel" | "fuse";
+			readonly preservesLowerAtime?: boolean;
+			readonly preservesHardlinks?: boolean;
 			readonly binary: string;
 			readonly fusermountBinary: string;
 			readonly fingerprint: string;
@@ -45,6 +51,9 @@ export interface LinuxOverlayfsMount {
 	readonly root: string;
 	readonly upperRoot: string;
 	readonly workRoot: string;
+	readonly driver: "kernel" | "fuse";
+	readonly preservesLowerAtime: boolean;
+	readonly preservesHardlinks: boolean;
 	readonly close: () => Promise<void>;
 }
 /** The backing directories must remain alive because a FUSE mount could not be proven closed. */
@@ -62,7 +71,9 @@ type ResolvedOverlayfs = Omit<
 		}
 	>,
 	"available"
->;
+> & {
+	readonly kernelControl?: KernelOverlayControl;
+};
 interface LinuxOverlayfsCapabilityCacheEntry {
 	readonly pending: Promise<LinuxOverlayfsCapability>;
 	expiresAt?: number;
@@ -82,15 +93,29 @@ export class LinuxOverlayfsCapabilityRegistry {
 		return this.disabled;
 	}
 	async capability(options: LinuxOverlayfsOptions = {}): Promise<LinuxOverlayfsCapability> {
+		const useKernel =
+			process.platform === "linux" &&
+			!options.overlayfsBinary &&
+			!options.fusermountBinary &&
+			Boolean(process.env.PI_SPEC_DOMAIN_SOCKET);
 		const capability = await this.memoized(
 			this.requests,
-			`${options.overlayfsBinary ?? "auto"}\0${options.fusermountBinary ?? "auto"}`,
+			`${useKernel ? "kernel" : "fuse"}\0${options.overlayfsBinary ?? "auto"}\0${options.fusermountBinary ?? "auto"}`,
 			async () => {
 				if (process.platform !== "linux")
 					return {
 						available: false,
 						detail: "Linux host required for OverlayFS",
 					};
+				if (useKernel) {
+					const kernel = await resolveKernelOverlayfs();
+					if (kernel) {
+						const probed = await this.memoized(this.resolved, availableCapabilityKey(kernel), () =>
+							probeLinuxOverlayfs(kernel),
+						);
+						if (probed.available) return probed;
+					}
+				}
 				let resolved: ResolvedOverlayfs;
 				try {
 					resolved = await resolveOverlayfs(options);
@@ -176,8 +201,23 @@ export async function mountLinuxOverlayfs(input: {
 	const { capabilityRegistry } = input;
 	const capability = await capabilityRegistry.capability(input.options);
 	if (!capability.available) throw new Error(capability.detail);
+	if (capability.driver === "kernel" && !input.extraLowerDirs?.length) {
+		const kernelControl = await kernelOverlayControl();
+		if (kernelControl) {
+			return startLinuxOverlayfs({
+				...capability,
+				kernelControl,
+				...input,
+				onDegraded: (detail) => capabilityRegistry.markDegraded(capability, detail),
+			});
+		}
+	}
+	const fuseCapability =
+		capability.driver === "fuse"
+			? capability
+			: await resolveOverlayfs(input.options ?? {});
 	return startLinuxOverlayfs({
-		...capability,
+		...fuseCapability,
 		...input,
 		onDegraded: (detail) => capabilityRegistry.markDegraded(capability, detail),
 	});
@@ -203,6 +243,15 @@ async function probeLinuxOverlayfs(resolved: ResolvedOverlayfs): Promise<LinuxOv
 		await link(path.join(lowerRoot, "copy-up.txt"), path.join(lowerRoot, "copy-up-alias.txt"));
 		await mkdir(path.join(lowerRoot, "replaced"));
 		await writeFile(path.join(lowerRoot, "replaced", "lower.txt"), "lower\n", "utf8");
+		let preReadLowerAtimeNs: bigint | undefined;
+		if (resolved.driver === "kernel") {
+			await utimes(
+				path.join(lowerRoot, "copy-up.txt"),
+				OVERLAY_ATIME_PROBE_EPOCH_SECONDS,
+				OVERLAY_ATIME_PROBE_EPOCH_SECONDS,
+			);
+			preReadLowerAtimeNs = (await lstat(path.join(lowerRoot, "copy-up.txt"), { bigint: true })).atimeNs;
+		}
 		mounted = await startLinuxOverlayfs({
 			...resolved,
 			lowerRoot,
@@ -213,6 +262,11 @@ async function probeLinuxOverlayfs(resolved: ResolvedOverlayfs): Promise<LinuxOv
 		});
 		const { root, upperRoot } = mounted;
 		await expectContent(path.join(root, "copy-up.txt"), `${marker}\n`);
+		if (preReadLowerAtimeNs !== undefined) {
+			const postRead = await lstat(path.join(lowerRoot, "copy-up.txt"), { bigint: true });
+			if (postRead.atimeNs !== preReadLowerAtimeNs)
+				throw new Error("Kernel OverlayFS noatime did not preserve lower atime");
+		}
 		const [lowerIdentity, mountedIdentity, mountedRoot] = await Promise.all([
 			lstat(path.join(lowerRoot, "copy-up.txt"), { bigint: true }),
 			lstat(path.join(root, "copy-up.txt"), { bigint: true }),
@@ -230,8 +284,11 @@ async function probeLinuxOverlayfs(resolved: ResolvedOverlayfs): Promise<LinuxOv
 			const target = path.join(root, name);
 			await using held = await open(target, fsConstants.O_RDONLY);
 			await rm(target, { recursive: true });
-			if ((await held.stat()).nlink !== 0)
+			const heldStat = await held.stat();
+			if (resolved.driver === "fuse" && heldStat.nlink !== 0)
 				throw new Error("OverlayFS retained an unlinked object's link count");
+			if (resolved.driver === "kernel" && (await lstat(target).catch(ignoreMissing)))
+				throw new Error("Kernel OverlayFS unlinked object remained visible");
 		});
 		await mapFilesystem(
 			[
@@ -280,23 +337,33 @@ async function probeLinuxOverlayfs(resolved: ResolvedOverlayfs): Promise<LinuxOv
 		const whiteout = await lstat(path.join(upperRoot, "whiteout.txt"));
 		if (!whiteout.isCharacterDevice() || whiteout.rdev !== 0)
 			throw new Error("OverlayFS whiteout encoding is unsupported");
-		if (!(await lstat(path.join(upperRoot, "replaced", ".wh..wh..opq"))).isFile()) {
+		if (resolved.driver === "kernel") {
+			if (
+				(await lstat(path.join(root, "replaced", "lower.txt")).catch(ignoreMissing)) ||
+				!(await lstat(path.join(upperRoot, "replaced"))).isDirectory()
+			) {
+				throw new Error("Kernel OverlayFS opaque-directory semantics failed");
+			}
+		} else if (!(await lstat(path.join(upperRoot, "replaced", ".wh..wh..opq"))).isFile()) {
 			throw new Error("OverlayFS opaque-directory encoding is unsupported");
 		}
 	} catch (error) {
 		safeToRemove = !(error instanceof LinuxOverlayfsUnsafeCleanupError);
-		failure = `fuse-overlayfs probe failed: ${errorMessage(error)}`;
+		failure = `${resolved.driver === "kernel" ? "kernel-overlayfs" : "fuse-overlayfs"} probe failed: ${errorMessage(error)}`;
 	} finally {
 		try {
 			await mounted?.close();
 		} catch (error) {
 			safeToRemove = false;
-			failure = `fuse-overlayfs probe cleanup failed: ${errorMessage(error)}`;
+			failure = `${resolved.driver === "kernel" ? "kernel-overlayfs" : "fuse-overlayfs"} probe cleanup failed: ${errorMessage(error)}`;
 		}
-		if (degradedDetail) failure = `fuse-overlayfs probe cleanup degraded: ${degradedDetail}`;
+		if (degradedDetail)
+			failure = `${resolved.driver === "kernel" ? "kernel-overlayfs" : "fuse-overlayfs"} probe cleanup degraded: ${degradedDetail}`;
 		if (safeToRemove) await rm(probeRoot, { recursive: true, force: true }).catch(() => undefined);
 	}
-	return failure ? { available: false, detail: failure } : { available: true, ...resolved };
+	if (failure) return { available: false, detail: failure };
+	const { kernelControl: _control, ...capability } = resolved;
+	return { available: true, ...capability };
 }
 async function startLinuxOverlayfs(
 	input: ResolvedOverlayfs & {
@@ -327,6 +394,37 @@ async function startLinuxOverlayfs(
 	if (!backing.every((directory) => directory.isDirectory() && directory.dev === backing[0]!.dev))
 		throw new Error("OverlayFS lower, upper, and work roots must share one backing filesystem");
 	if ((backing[0]!.mode & 0o7777) !== (backing[1]!.mode & 0o7777)) await chmod(upperRoot, backing[0]!.mode & 0o7777);
+	if (input.driver === "kernel" && input.kernelControl && !extraLowerDirs.length) {
+		const control = input.kernelControl;
+		const [cLower, cUpper, cWork, cRoot] = await Promise.all([
+			realpath(lowerRoot),
+			realpath(upperRoot),
+			realpath(workRoot),
+			realpath(root),
+		]);
+		const mountId = control.mount(cLower, cUpper, cWork, cRoot);
+		invalidateSharedFilesystemReadView();
+		let closing: Promise<void> | undefined;
+		const close = (): Promise<void> =>
+			(closing ??= Promise.resolve().then(() => {
+				try {
+					control.umount(mountId);
+					invalidateSharedFilesystemReadView();
+				} catch (error) {
+					onDegraded?.(`kernel overlay unmount failed: ${errorMessage(error)}`);
+					throw error;
+				}
+			}));
+		return {
+			root,
+			upperRoot,
+			workRoot,
+			driver: "kernel",
+			preservesLowerAtime: true,
+			preservesHardlinks: true,
+			close,
+		};
+	}
 	const mountOpts = preserveHardlinks
 		? `clone_fd,preserve_hardlinks,lowerdir=${lowerDirs.join(":")},upperdir=${upperRoot},workdir=${workRoot}`
 		: `clone_fd,lowerdir=${lowerDirs.join(":")},upperdir=${upperRoot},workdir=${workRoot}`;
@@ -414,7 +512,15 @@ async function startLinuxOverlayfs(
 		// Prime fuse-overlayfs root opendir before capturing overlayRootStat so upperRoot's
 		// relatime does not spuriously advance during a tracee's first openat(O_DIRECTORY).
 		await readdir(root);
-		return { root, upperRoot, workRoot, close };
+		return {
+			root,
+			upperRoot,
+			workRoot,
+			driver: "fuse",
+			preservesLowerAtime: false,
+			preservesHardlinks: preserveHardlinks,
+			close,
+		};
 	} catch (error) {
 		onDegraded?.(`mount startup failed: ${errorMessage(error)}`);
 		try {
@@ -460,6 +566,24 @@ function decodeMountInfoPath(value: string): string {
 		String.fromCharCode(Number.parseInt(octal, 8)),
 	);
 }
+async function resolveKernelOverlayfs(): Promise<ResolvedOverlayfs | undefined> {
+	const kernelControl = await kernelOverlayControl();
+	if (!kernelControl) return undefined;
+	const [kernel, fusermountBinary] = await Promise.all([
+		readFile("/proc/sys/kernel/osrelease", "utf8"),
+		resolveHostExecutable(undefined, "fusermount3", [], ["fusermount"]).catch(() => ""),
+	]);
+	return {
+		driver: "kernel",
+		preservesLowerAtime: true,
+		preservesHardlinks: true,
+		kernelControl,
+		binary: "kernel-overlayfs",
+		fusermountBinary,
+		fingerprint: [KERNEL_OVERLAY_OPTIONS_EPOCH, process.arch, kernel.trim()].join(":"),
+		detail: `ready (kernel overlayfs ${kernel.trim()})`,
+	};
+}
 async function resolveOverlayfs(options: LinuxOverlayfsOptions): Promise<ResolvedOverlayfs> {
 	const binary = await resolveHostExecutable(options.overlayfsBinary, "fuse-overlayfs", [
 		path.join(os.homedir(), ".local", "bin", "fuse-overlayfs"),
@@ -476,6 +600,9 @@ async function resolveOverlayfs(options: LinuxOverlayfsOptions): Promise<Resolve
 		hashExecutableFile(binary),
 	]);
 	return {
+		driver: "fuse",
+		preservesLowerAtime: false,
+		preservesHardlinks: false,
 		binary,
 		fusermountBinary,
 		fingerprint: [

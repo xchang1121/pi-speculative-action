@@ -73,7 +73,7 @@ index 96309ec..f30b2a3 100644
          if policy.workdir.is_none() {
              return Err(anyhow!("--dry-run requires --workdir"));
 diff --git a/crates/sandlock-core/src/chroot/dispatch.rs b/crates/sandlock-core/src/chroot/dispatch.rs
-index 6e4ab93..73e803f 100644
+index 6e4ab93..7108594 100644
 --- a/crates/sandlock-core/src/chroot/dispatch.rs
 +++ b/crates/sandlock-core/src/chroot/dispatch.rs
 @@ -47,19 +47,20 @@
@@ -1377,7 +1377,7 @@ index 6e4ab93..73e803f 100644
      )
      .is_err()
      {
-@@ -1111,348 +1668,825 @@ pub(crate) async fn handle_chroot_write(
+@@ -1111,348 +1668,826 @@ pub(crate) async fn handle_chroot_write(
      notif_fd: RawFd,
      ctx: &ChrootCtx<'_>,
  ) -> NotifAction {
@@ -2343,7 +2343,8 @@ index 6e4ab93..73e803f 100644
 -            },
 -            &host_path,
 -        );
-+        let is_fuse = filesystem.f_type == libc::FUSE_SUPER_MAGIC;
++        const OVERLAYFS_SUPER_MAGIC: libc::c_long = 0x794c7630;
++        let is_fuse = filesystem.f_type == libc::FUSE_SUPER_MAGIC || filesystem.f_type == OVERLAYFS_SUPER_MAGIC;
 +        self.fuse_devs.write().unwrap().insert(dev, is_fuse);
 +        is_fuse
      }
@@ -2494,7 +2495,7 @@ index 6e4ab93..73e803f 100644
  
      // Let libc lay the struct out. Hand-packing it in field order is an
      // x86_64 assumption: aarch64 and riscv64 put st_mode and st_nlink before
-@@ -1460,22 +2494,34 @@ fn stat_and_write(notif: &SeccompNotif, notif_fd: RawFd, path: &Path) -> NotifAc
+@@ -1460,22 +2495,34 @@ fn stat_and_write(notif: &SeccompNotif, notif_fd: RawFd, path: &Path) -> NotifAc
      // child read st_nlink's low half as its mode. st_size happens to land at
      // the same offset on all three, which is why only a test that looks at
      // the mode ever noticed.
@@ -2538,7 +2539,7 @@ index 6e4ab93..73e803f 100644
      let bytes = unsafe {
          std::slice::from_raw_parts(
              &st as *const libc::stat as *const u8,
-@@ -1488,6 +2534,8 @@ fn stat_and_write(notif: &SeccompNotif, notif_fd: RawFd, path: &Path) -> NotifAc
+@@ -1488,6 +2535,8 @@ fn stat_and_write(notif: &SeccompNotif, notif_fd: RawFd, path: &Path) -> NotifAc
      NotifAction::ReturnValue(0)
  }
  
@@ -2547,7 +2548,7 @@ index 6e4ab93..73e803f 100644
  pub(crate) async fn handle_chroot_stat(
      notif: &SeccompNotif,
      _chroot_state: &Arc<Mutex<ChrootState>>,
-@@ -1496,98 +2544,253 @@ pub(crate) async fn handle_chroot_stat(
+@@ -1496,98 +2545,253 @@ pub(crate) async fn handle_chroot_stat(
      ctx: &ChrootCtx<'_>,
  ) -> NotifAction {
      let nr = notif.data.nr as i64;
@@ -2881,7 +2882,7 @@ index 6e4ab93..73e803f 100644
          return NotifAction::Continue;
      }
      NotifAction::ReturnValue(0)
-@@ -1687,7 +2890,7 @@ pub(crate) async fn handle_chroot_readlink(
+@@ -1687,7 +2891,7 @@ pub(crate) async fn handle_chroot_readlink(
      // (needed because memfd-backed binaries would show "/memfd:sandlock-exec" otherwise).
      if path == format!("{}/exe", own_proc) {
          let cs = chroot_state.lock().await;
@@ -2890,7 +2891,7 @@ index 6e4ab93..73e803f 100644
              let s = exe.to_string_lossy();
              return write_target(s.as_bytes());
          }
-@@ -1704,8 +2907,8 @@ pub(crate) async fn handle_chroot_readlink(
+@@ -1704,8 +2908,8 @@ pub(crate) async fn handle_chroot_readlink(
      // readlink must read the link itself, never what it points at, which is
      // exactly what the no-follow resolver gives.
      let (host_path, _) = match resolve_chroot_path_nofollow(notif, dirfd, &path, ctx) {
@@ -2901,7 +2902,7 @@ index 6e4ab93..73e803f 100644
      };
  
      // COW
-@@ -1714,19 +2917,23 @@ pub(crate) async fn handle_chroot_readlink(
+@@ -1714,19 +2918,23 @@ pub(crate) async fn handle_chroot_readlink(
          if let Some(cow) = cs.branch.as_ref() {
              let host_str = host_path.to_string_lossy();
              if cow.matches(&host_str) {
@@ -2931,7 +2932,7 @@ index 6e4ab93..73e803f 100644
      };
  
      // Strip chroot/mount prefix from absolute targets
-@@ -1742,96 +2949,8 @@ pub(crate) async fn handle_chroot_readlink(
+@@ -1742,96 +2950,8 @@ pub(crate) async fn handle_chroot_readlink(
  // xattr handler
  // ============================================================
  
@@ -3030,7 +3031,7 @@ index 6e4ab93..73e803f 100644
  pub(crate) async fn handle_chroot_xattr(
      notif: &SeccompNotif,
      _chroot_state: &Arc<Mutex<ChrootState>>,
-@@ -1839,100 +2958,60 @@ pub(crate) async fn handle_chroot_xattr(
+@@ -1839,100 +2959,60 @@ pub(crate) async fn handle_chroot_xattr(
      notif_fd: RawFd,
      ctx: &ChrootCtx<'_>,
  ) -> NotifAction {
@@ -3177,7 +3178,7 @@ index 6e4ab93..73e803f 100644
  }
  
  // ============================================================
-@@ -1940,18 +3019,15 @@ pub(crate) async fn handle_chroot_xattr(
+@@ -1940,18 +3020,15 @@ pub(crate) async fn handle_chroot_xattr(
  // ============================================================
  
  pub(crate) async fn handle_chroot_getdents(
@@ -3203,7 +3204,7 @@ index 6e4ab93..73e803f 100644
  }
  
  // ============================================================
-@@ -1961,57 +3037,24 @@ pub(crate) async fn handle_chroot_getdents(
+@@ -1961,57 +3038,24 @@ pub(crate) async fn handle_chroot_getdents(
  pub(crate) async fn handle_chroot_chdir(
      notif: &SeccompNotif,
      _chroot_state: &Arc<Mutex<ChrootState>>,
@@ -3274,7 +3275,7 @@ index 6e4ab93..73e803f 100644
      NotifAction::ReturnValue(0)
  }
  
-@@ -2043,6 +3086,20 @@ pub(crate) async fn handle_chroot_fchdir(
+@@ -2043,6 +3087,20 @@ pub(crate) async fn handle_chroot_fchdir(
      NotifAction::Continue
  }
  
@@ -3295,7 +3296,7 @@ index 6e4ab93..73e803f 100644
  // ============================================================
  // getcwd handler
  // ============================================================
-@@ -2092,12 +3149,38 @@ pub(crate) async fn handle_chroot_statfs(
+@@ -2092,12 +3150,38 @@ pub(crate) async fn handle_chroot_statfs(
          None => return NotifAction::Continue,
      };
  
@@ -3338,7 +3339,7 @@ index 6e4ab93..73e803f 100644
          Ok(c) => c,
          Err(a) => return a,
      };
-@@ -2118,327 +3201,6 @@ pub(crate) async fn handle_chroot_statfs(
+@@ -2118,327 +3202,6 @@ pub(crate) async fn handle_chroot_statfs(
      NotifAction::ReturnValue(0)
  }
  
@@ -3666,7 +3667,7 @@ index 6e4ab93..73e803f 100644
  #[cfg(test)]
  mod self_rewrite_tests {
      use super::canon_proc_self;
-@@ -2475,13 +3237,19 @@ mod mount_ro_tests {
+@@ -2475,13 +3238,19 @@ mod mount_ro_tests {
          writable: &'a [PathBuf],
          processes: &'a Arc<ProcessIndex>,
      ) -> ChrootCtx<'a> {
@@ -3686,7 +3687,7 @@ index 6e4ab93..73e803f 100644
              processes,
          }
      }
-@@ -2511,3 +3279,203 @@ mod mount_ro_tests {
+@@ -2511,3 +3280,203 @@ mod mount_ro_tests {
          assert!(c.can_write(Path::new("/data/file")));
      }
  }

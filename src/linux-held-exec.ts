@@ -49,6 +49,53 @@ import {
 import { OUTPUT_STATUS_FLAG_MASK, type DynamicDependency } from "./provenance-certificate.ts";
 import { PendingTasks } from "./runtime-lifecycle.ts";
 export { resolveLinuxExecHelper } from "./process-startup.mjs";
+const PI_DOMAIN_OVERLAY_MOUNT = 15;
+const PI_DOMAIN_OVERLAY_UMOUNT = 16;
+export interface KernelOverlayControl {
+	mount(lowerRoot: string, upperRoot: string, workRoot: string, mergedRoot: string): bigint;
+	umount(id: bigint): void;
+}
+/** Request kernel OverlayFS mount/umount through the active execution domain daemon when available. */
+export async function kernelOverlayControl(): Promise<KernelOverlayControl | undefined> {
+	const socket = process.env.PI_SPEC_DOMAIN_SOCKET;
+	if (!socket) return undefined;
+	try {
+		if (!nativeFilesystem) nativeProcessLibrary(await resolveLinuxExecHelper());
+	} catch {
+		return undefined;
+	}
+	const capacities = speculativeConfig().nativeBuild;
+	const packetBodyBytes = 16 + capacities.domainValues * 8;
+	const packet = Buffer.concat([Buffer.alloc(packetBodyBytes), Buffer.from(`${socket}\0`)]);
+	const exchange = (operation: number, domain: bigint, payload?: Buffer) => {
+		const count = payload ? Math.ceil(payload.length / 8) : 0;
+		if (count > capacities.domainValues) throw new Error("overlay mount request exceeds domain packet limit");
+		packet.writeUInt32LE(operation, 0);
+		packet.writeUInt32LE(count, 4);
+		packet.writeBigUInt64LE(domain, 8);
+		if (payload) {
+			payload.copy(packet, 16);
+			const end = 16 + payload.length;
+			const padded = 16 + count * 8;
+			if (end < padded) packet.fill(0, end, padded);
+		}
+		const status = nativeFilesystem?.(-15, packet);
+		if (status !== 0) {
+			const code = typeof status === "number" && status < 0 ? getSystemErrorName(status) : "EPROTO";
+			throw new Error(`kernel_overlay_unavailable:${code}`);
+		}
+		return packet;
+	};
+	return {
+		mount(lowerRoot: string, upperRoot: string, workRoot: string, mergedRoot: string): bigint {
+			const payload = Buffer.from(`${lowerRoot}\0${upperRoot}\0${workRoot}\0${mergedRoot}\0`);
+			return exchange(PI_DOMAIN_OVERLAY_MOUNT, 0n, payload).readBigUInt64LE(8);
+		},
+		umount(id: bigint): void {
+			exchange(PI_DOMAIN_OVERLAY_UMOUNT, id);
+		},
+	};
+}
 /** Kernel collection shares the execution owner's lifetime, not its privileges. */
 export async function executionDomainCollector(binary: string) {
 	const capacities = speculativeConfig().nativeBuild;

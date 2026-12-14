@@ -2890,8 +2890,11 @@ export class WorkspaceSandboxService {
 		const root = leases.adopt(await mkdtemp(path.join(speculativeTempDir(), "pi-workspace-")), (dir) => removeOwnedTree(dir));
 		const processRoot = path.join(root, "process");
 		await mkdir(processRoot);
+		const overlayCapability = await this.overlayfsCapabilities.capability(overlayOpts);
+		const preservesLowerAtime = Boolean(overlayCapability.available && overlayCapability.preservesLowerAtime);
+		const preservesHardlinks = Boolean(overlayCapability.available && overlayCapability.preservesHardlinks);
 		let atimeShield: LiveOverlayAtimeShield | undefined;
-		if (input.baseline) {
+		if (!preservesLowerAtime && input.baseline) {
 			const shared = await this.sharedAtimeShield(sourceRoot, input.baseline, signal);
 			const releaseShield = shared?.retain();
 			if (shared && releaseShield) {
@@ -2899,7 +2902,7 @@ export class WorkspaceSandboxService {
 				atimeShield = shared;
 			}
 		}
-		if (!atimeShield) {
+		if (!preservesLowerAtime && !atimeShield) {
 			const built = await prepareLiveOverlayAtimeShield(
 				sourceRoot,
 				path.join(root, "shield"),
@@ -2922,7 +2925,7 @@ export class WorkspaceSandboxService {
 				lowerRoot: sourceRoot,
 				extraLowerDirs: atimeShield ? atimeShield.roots : undefined,
 				privateRoot: root,
-				preserveHardlinks: false,
+				preserveHardlinks: preservesHardlinks,
 				options: overlayOpts,
 				capabilityRegistry: this.overlayfsCapabilities,
 			}),
@@ -2952,6 +2955,7 @@ export class WorkspaceSandboxService {
 			readonly captured: WorkspaceCapturedVersions;
 			readonly original: ReadonlyMap<string, BigIntStats>;
 			readonly liveOverlayCache: LiveOverlayBaselineCache;
+			readonly baseline?: SourceBaselineEntry;
 		},
 		native: boolean,
 		signal?: AbortSignal,
@@ -2959,6 +2963,13 @@ export class WorkspaceSandboxService {
 		knownSourceStats?: ReadonlyMap<string, BigIntStats>,
 		observedAtimes?: Map<string, BigIntStats>,
 	) {
+		const liveOverlayCache =
+			Boolean(input.liveOverlayCache.preservesHardlinks) === base.overlay.preservesHardlinks
+				? input.liveOverlayCache
+				: buildLiveOverlayCache(input.original, input.captured.snapshot, base.overlay.preservesHardlinks);
+		if (input.baseline && input.baseline.liveOverlayCache !== liveOverlayCache) {
+			input.baseline.liveOverlayCache = liveOverlayCache;
+		}
 		const preseeded = await collectPreseededOverlayStats(
 			sourceRoot,
 			base.overlay.root,
@@ -2968,7 +2979,7 @@ export class WorkspaceSandboxService {
 			signal,
 			base.atimeShield,
 			(rel, liveStat) => {
-				refreshLiveOverlayAtime(input.original, input.liveOverlayCache, rel, liveStat);
+				refreshLiveOverlayAtime(input.original, liveOverlayCache, rel, liveStat);
 				observedAtimes?.set(rel, liveStat);
 			},
 			cursorClean,
@@ -2984,7 +2995,7 @@ export class WorkspaceSandboxService {
 			native,
 			input.original,
 			base.overlayRootStat,
-			input.liveOverlayCache,
+			liveOverlayCache,
 			preseeded?.stats,
 			preseeded?.sources,
 			preseeded?.synthesizedShield,
@@ -2997,7 +3008,7 @@ export class WorkspaceSandboxService {
 			input.captured.snapshot,
 			input.original,
 			base.overlayRootStat,
-			input.liveOverlayCache,
+			liveOverlayCache,
 			preseeded?.stats,
 			preseeded?.synthesizedShield,
 			signal,
@@ -3009,6 +3020,7 @@ export class WorkspaceSandboxService {
 					baseline: initialStructure,
 					device: String(base.overlayRootStat.dev),
 					upperRoot: base.overlay.upperRoot,
+					preserveHardlinks: base.overlay.preservesHardlinks,
 				},
 				undefined,
 				true,
@@ -3195,6 +3207,7 @@ export class WorkspaceSandboxService {
 				captured: cachedBaseline.captured,
 				original: cachedBaseline.original,
 				liveOverlayCache: cachedBaseline.liveOverlayCache!,
+				baseline: cachedBaseline,
 			},
 			true,
 			signal,
@@ -3450,6 +3463,7 @@ export class WorkspaceSandboxService {
 					captured: cachedBaseline.captured,
 					original: cachedBaseline.original,
 					liveOverlayCache: cachedBaseline.liveOverlayCache!,
+					baseline: cachedBaseline,
 				},
 				native,
 				signal,
@@ -4675,7 +4689,7 @@ export class WorkspaceSandboxService {
 								baseline: initialStructure,
 								device: String((overlayRootStat ?? (await lstat(sandboxRoot, { bigint: true }))).dev),
 								upperRoot: overlay.upperRoot,
-								preserveHardlinks,
+								preserveHardlinks: preserveHardlinks || Boolean(overlay.preservesHardlinks),
 							},
 						}
 					: {}),
@@ -5493,6 +5507,7 @@ interface LiveOverlayBaselineCache {
 	readonly modes: ReadonlyMap<string, number>;
 	readonly rowsByIno: ReadonlyMap<bigint, LiveOverlayMetaTemplate>;
 	readonly digestTemplates: ReadonlyMap<string, LiveOverlayDigestTemplate>;
+	readonly preservesHardlinks?: boolean;
 	metaBody?: LiveOverlayMetaBodyCache;
 }
 function refreshLiveOverlayAtime(
@@ -5543,14 +5558,18 @@ function liveOverlayDigestTemplate(source: BigIntStats): LiveOverlayDigestTempla
 function buildLiveOverlayCache(
 	original: ReadonlyMap<string, BigIntStats>,
 	baseline: WorkspaceStructureSnapshot,
+	preservesHardlinks = false,
 ): LiveOverlayBaselineCache {
 	const modes = new Map<string, number>();
 	const rowsByIno = new Map<bigint, LiveOverlayMetaTemplate>();
 	for (const [resource, source] of original) {
 		modes.set(slash(resource), process.platform === "win32" ? 0 : Number(source.mode & POSIX_PERMISSION_MASK));
 		if (resource === "" || rowsByIno.has(source.ino)) continue;
-		// Live overlays omit fuse-overlayfs preserve_hardlinks, so lower regular files report nlink = 1.
-		rowsByIno.set(source.ino, liveOverlayMetaTemplate(source, source.isFile() ? 1n : source.nlink));
+		// Live fuse-overlayfs omits preserve_hardlinks (nlink = 1); kernel overlayfs preserves real source.nlink.
+		rowsByIno.set(
+			source.ino,
+			liveOverlayMetaTemplate(source, preservesHardlinks || !source.isFile() ? source.nlink : 1n),
+		);
 	}
 	const digestTemplates = new Map<string, LiveOverlayDigestTemplate>();
 	for (const relative of baseline.entries.keys()) {
@@ -5558,7 +5577,7 @@ function buildLiveOverlayCache(
 		const source = original.get(relative);
 		if (source) digestTemplates.set(relative, liveOverlayDigestTemplate(source));
 	}
-	return { modes, rowsByIno, digestTemplates };
+	return { modes, rowsByIno, digestTemplates, preservesHardlinks };
 }
 function patchLiveOverlayCache(
 	priorOriginal: ReadonlyMap<string, BigIntStats>,
@@ -5575,16 +5594,17 @@ function patchLiveOverlayCache(
 		else original.delete(rel);
 	}
 	if (!priorCache) return { original };
+	const preservesHardlinks = Boolean(priorCache.preservesHardlinks);
 	for (const rel of removed) {
 		const prev = rel ? priorOriginal.get(rel) : undefined;
 		if (prev && !prev.isDirectory() && prev.nlink > 1n)
-			return { original, cache: buildLiveOverlayCache(original, captured.snapshot) };
+			return { original, cache: buildLiveOverlayCache(original, captured.snapshot, preservesHardlinks) };
 	}
 	for (const rel of changed) {
 		const prev = rel ? priorOriginal.get(rel) : undefined;
 		const next = rel ? captured.entries.get(rel)?.captured.info : undefined;
 		if ((prev && !prev.isDirectory() && prev.nlink > 1n) || (next && !next.isDirectory() && next.nlink > 1n))
-			return { original, cache: buildLiveOverlayCache(original, captured.snapshot) };
+			return { original, cache: buildLiveOverlayCache(original, captured.snapshot, preservesHardlinks) };
 	}
 	const modes = new Map(priorCache.modes);
 	const rowsByIno = new Map(priorCache.rowsByIno);
@@ -5609,11 +5629,14 @@ function patchLiveOverlayCache(
 		}
 		modes.set(slash(rel), process.platform === "win32" ? 0 : Number(source.mode & POSIX_PERMISSION_MASK));
 		if (rel !== "") {
-			rowsByIno.set(source.ino, liveOverlayMetaTemplate(source, source.isFile() ? 1n : source.nlink));
+			rowsByIno.set(
+				source.ino,
+				liveOverlayMetaTemplate(source, preservesHardlinks || !source.isFile() ? source.nlink : 1n),
+			);
 			digestTemplates.set(rel, liveOverlayDigestTemplate(source));
 		}
 	}
-	return { original, cache: { modes, rowsByIno, digestTemplates } };
+	return { original, cache: { modes, rowsByIno, digestTemplates, preservesHardlinks } };
 }
 async function canSynthesizeShieldOverlay(
 	sourceRoot: string,
@@ -5855,7 +5878,7 @@ async function preserveLiveOverlayMetadata(
 		currentRootSource &&
 		!isRelatimeDisarmed(currentRootSource, dirAtimePolicy, BigInt(Math.floor(Date.now() / 1000)))
 	) {
-		await readdir(overlayRoot).catch(() => undefined);
+		await readdir(sourceRoot).catch(() => undefined);
 		currentRootSource = await lstat(sourceRoot, { bigint: true }).catch(() => undefined);
 	}
 	// Refresh relatime-only atime advances on the host root so metadata projection does not replay stale checkout atime.
@@ -5864,9 +5887,16 @@ async function preserveLiveOverlayMetadata(
 			? currentRootSource
 			: cachedRootSource;
 	if (rootSource.atimeNs !== cachedRootSource.atimeNs) refreshLiveOverlayAtime(original, cache, "", rootSource);
-	const rootPhysKey = `${overlayDev}:${overlayRootStat.ino}`;
+	const currentOverlayRootStat = await lstat(overlayRoot, { bigint: true }).catch(() => undefined);
+	const effectiveOverlayRootStat =
+		currentOverlayRootStat &&
+		currentOverlayRootStat.dev === overlayDev &&
+		currentOverlayRootStat.ino === overlayRootStat.ino
+			? currentOverlayRootStat
+			: overlayRootStat;
+	const rootPhysKey = `${overlayDev}:${effectiveOverlayRootStat.ino}`;
 	const extraMappings = new Map<string, [BigIntStats, BigIntStats, number]>();
-	if (native) extraMappings.set(rootPhysKey, [overlayRootStat, rootSource, dirAtimePolicy]);
+	if (native) extraMappings.set(rootPhysKey, [effectiveOverlayRootStat, rootSource, dirAtimePolicy]);
 	const image = native ? path.join(processRoot, "metadata.json") : undefined;
 	const tempImage = image ? `${image}.tmp.${randomUUID()}` : undefined;
 	const liveSources = liveSourcesByIno ? new Map(liveSourcesByIno) : undefined;
@@ -5983,7 +6013,7 @@ async function preserveLiveOverlayMetadata(
 				trailerOffset += METADATA_BINARY_ROW_BYTES;
 				trailerCount++;
 			};
-			appendTrailer(overlayRootStat, rootSource, dirAtimePolicy);
+			appendTrailer(effectiveOverlayRootStat, rootSource, dirAtimePolicy);
 			await appendTrailerRows(appendTrailer);
 			writeMetadataBinaryHeader(headerBuf, body.count + trailerCount, fileAtimePolicy, dirAtimePolicy, overlayDev, overlayBlksize);
 			metaFd = openSync(tempImage, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL, 0o600);
@@ -6013,7 +6043,7 @@ async function preserveLiveOverlayMetadata(
 				metaOffset += METADATA_BINARY_ROW_BYTES;
 				metaCount++;
 			};
-			if (native) appendExplicitRow(overlayRootStat, rootSource, dirAtimePolicy);
+			if (native) appendExplicitRow(effectiveOverlayRootStat, rootSource, dirAtimePolicy);
 			const metaSlice = createEventLoopSlice(signal);
 			for (const row of cache.rowsByIno.values()) {
 				const yieldPromise = metaSlice();

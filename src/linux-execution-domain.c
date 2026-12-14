@@ -2142,6 +2142,7 @@ char LICENSE[] SEC("license") = "GPL";
 #else
 #include <bpf/bpf.h>
 #include <bpf/libbpf.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <grp.h>
@@ -2156,6 +2157,7 @@ char LICENSE[] SEC("license") = "GPL";
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/mount.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -2187,6 +2189,13 @@ struct domain {
   char path[PATH_MAX];
 };
 static struct domain groups[PI_DOMAIN_LIMIT];
+struct overlay_mount {
+  uint64_t id;
+  char merged[PATH_MAX];
+  char work[PATH_MAX];
+};
+static struct overlay_mount overlays[PI_DOMAIN_LIMIT];
+static uint64_t overlay_sequence;
 static int domain_map = -1;
 static int membership_map = -1;
 static int version_map = -1;
@@ -2543,6 +2552,80 @@ static int inspected_input(void *record, void *context) {
   return inspection->found == message->count / 3;
 }
 
+static int validate_overlay_dir(const char *path, uid_t uid, int require_owner,
+                                struct stat *info) {
+  if (!path || path[0] != '/' || strlen(path) >= PATH_MAX)
+    return EINVAL;
+  for (const char *p = path; *p; p++)
+    if (*p == ',' || *p == ':' || *p == '\n' || *p == '\r')
+      return EINVAL;
+  char canonical[PATH_MAX];
+  if (!realpath(path, canonical) || strcmp(canonical, path) != 0)
+    return EINVAL;
+  if (lstat(path, info))
+    return errno;
+  if (!S_ISDIR(info->st_mode))
+    return ENOTDIR;
+  if (require_owner && info->st_uid != uid)
+    return EACCES;
+  return 0;
+}
+
+static void clear_dir_tree(int dirfd, int depth) {
+  if (depth >= 16)
+    return;
+  int dupfd = dup(dirfd);
+  if (dupfd < 0)
+    return;
+  DIR *dir = fdopendir(dupfd);
+  if (!dir) {
+    close(dupfd);
+    return;
+  }
+  struct dirent *ent;
+  while ((ent = readdir(dir))) {
+    if (!strcmp(ent->d_name, ".") || !strcmp(ent->d_name, ".."))
+      continue;
+    struct stat st;
+    if (fstatat(dirfd, ent->d_name, &st, AT_SYMLINK_NOFOLLOW))
+      continue;
+    if (S_ISDIR(st.st_mode)) {
+      int child = openat(dirfd, ent->d_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+      if (child >= 0) {
+        clear_dir_tree(child, depth + 1);
+        close(child);
+      }
+      (void)unlinkat(dirfd, ent->d_name, AT_REMOVEDIR);
+    } else {
+      (void)unlinkat(dirfd, ent->d_name, 0);
+    }
+  }
+  closedir(dir);
+}
+
+static int retire_overlay(struct overlay_mount *slot, uid_t owner_uid) {
+  if (!slot->id)
+    return 0;
+  int umount_err = 0;
+  if (umount2(slot->merged, 0)) {
+    if (errno == EBUSY) {
+      if (umount2(slot->merged, MNT_DETACH) && errno != EINVAL && errno != ENOENT)
+        umount_err = errno;
+    } else if (errno != EINVAL && errno != ENOENT) {
+      umount_err = errno;
+    }
+  }
+  int workfd = open(slot->work, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (workfd >= 0) {
+    struct stat st;
+    if (!fstat(workfd, &st) && S_ISDIR(st.st_mode) && st.st_uid == owner_uid)
+      clear_dir_tree(workfd, 0);
+    close(workfd);
+  }
+  memset(slot, 0, sizeof(*slot));
+  return umount_err;
+}
+
 static int respond(struct pi_domain_packet *message, const struct ucred *peer, pid_t application,
                    int *descriptor, struct ring_buffer *events) {
   if (message->count > PI_DOMAIN_VALUES || !descendant(peer->pid, application))
@@ -2559,6 +2642,66 @@ static int respond(struct pi_domain_packet *message, const struct ucred *peer, p
       return EINVAL;
     message->count = 8;
     memcpy(message->values, PI_DOMAIN_BUILD, 64);
+    return 0;
+  }
+  if (message->operation == PI_DOMAIN_OVERLAY_MOUNT) {
+    if (!message->count || message->domain)
+      return EINVAL;
+    size_t max_bytes = (size_t)message->count * 8;
+    const char *buf = (const char *)message->values;
+    const char *parts[4];
+    size_t pos = 0;
+    for (int i = 0; i < 4; i++) {
+      if (pos >= max_bytes)
+        return EINVAL;
+      size_t len = strnlen(buf + pos, max_bytes - pos);
+      if (pos + len >= max_bytes || len == 0)
+        return EINVAL;
+      parts[i] = buf + pos;
+      pos += len + 1;
+    }
+    struct stat st_lower, st_upper, st_work, st_merged;
+    int err = validate_overlay_dir(parts[0], peer->uid, 0, &st_lower);
+    if (!err) err = validate_overlay_dir(parts[1], peer->uid, 1, &st_upper);
+    if (!err) err = validate_overlay_dir(parts[2], peer->uid, 1, &st_work);
+    if (!err) err = validate_overlay_dir(parts[3], peer->uid, 1, &st_merged);
+    if (err)
+      return err;
+    if (st_lower.st_dev != st_upper.st_dev || st_lower.st_dev != st_work.st_dev)
+      return EXDEV;
+    if (overlay_sequence == UINT64_MAX)
+      return EOVERFLOW;
+    struct overlay_mount *slot = NULL;
+    for (unsigned index = 0; index < PI_DOMAIN_LIMIT; index++)
+      if (!overlays[index].id) {
+        slot = &overlays[index];
+        break;
+      }
+    if (!slot)
+      return ENOSPC;
+    char opts[PATH_MAX * 3 + 96];
+    int n = snprintf(opts, sizeof(opts),
+                     "lowerdir=%s,upperdir=%s,workdir=%s,xino=on,index=on,userxattr",
+                     parts[0], parts[1], parts[2]);
+    if (n < 0 || (size_t)n >= sizeof(opts))
+      return ENAMETOOLONG;
+    if (mount("overlay", parts[3], "overlay", MS_NOATIME | MS_NODEV | MS_NOSUID, opts))
+      return errno;
+    slot->id = ++overlay_sequence;
+    snprintf(slot->merged, sizeof(slot->merged), "%s", parts[3]);
+    snprintf(slot->work, sizeof(slot->work), "%s", parts[2]);
+    message->domain = slot->id;
+    message->count = 0;
+    return 0;
+  }
+  if (message->operation == PI_DOMAIN_OVERLAY_UMOUNT) {
+    if (message->count || !message->domain)
+      return EINVAL;
+    message->count = 0;
+    for (unsigned index = 0; index < PI_DOMAIN_LIMIT; index++) {
+      if (overlays[index].id == message->domain)
+        return retire_overlay(&overlays[index], peer->uid);
+    }
     return 0;
   }
   if (message->operation == PI_DOMAIN_OPEN) {
@@ -3083,6 +3226,9 @@ done:
     }
   for (unsigned index = 0; index < PI_DOMAIN_LIMIT; index++)
     if (retire(&groups[index]))
+      result = 70;
+  for (unsigned index = 0; index < PI_DOMAIN_LIMIT; index++)
+    if (overlays[index].id && retire_overlay(&overlays[index], user->pw_uid))
       result = 70;
   if (app_group_created && remove_group(group_app, NULL))
     result = 70;
