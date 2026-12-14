@@ -173,8 +173,7 @@ struct pending_write {
 };
 struct {
   __uint(type, BPF_MAP_TYPE_HASH);
-  __uint(map_flags, BPF_F_NO_PREALLOC);
-  __uint(max_entries, PI_DOMAIN_RECORDS);
+  __uint(max_entries, PI_DOMAIN_INFLIGHT_RECORDS);
   __type(key, __u64);
   __type(value, struct pending_write);
 } writing SEC(".maps");
@@ -252,15 +251,13 @@ struct metadata_notification_key {
 };
 struct {
   __uint(type, BPF_MAP_TYPE_HASH);
-  __uint(map_flags, BPF_F_NO_PREALLOC);
-  __uint(max_entries, PI_DOMAIN_RECORDS);
+  __uint(max_entries, PI_DOMAIN_INFLIGHT_RECORDS);
   __type(key, __u32);
   __type(value, struct metadata_role);
 } metadata_roles SEC(".maps");
 struct {
   __uint(type, BPF_MAP_TYPE_HASH);
-  __uint(map_flags, BPF_F_NO_PREALLOC);
-  __uint(max_entries, PI_DOMAIN_RECORDS);
+  __uint(max_entries, PI_DOMAIN_INFLIGHT_RECORDS);
   __type(key, __u32);
   __type(value, struct metadata_call);
 } metadata_calls SEC(".maps");
@@ -272,8 +269,7 @@ struct {
 } exec_tids SEC(".maps");
 struct {
   __uint(type, BPF_MAP_TYPE_HASH);
-  __uint(map_flags, BPF_F_NO_PREALLOC);
-  __uint(max_entries, PI_DOMAIN_RECORDS);
+  __uint(max_entries, PI_DOMAIN_INFLIGHT_RECORDS);
   __type(key, struct metadata_notification_key);
   __type(value, struct metadata_notification);
 } metadata_notifications SEC(".maps");
@@ -325,8 +321,12 @@ static struct pi_domain_event *metadata_begin(__u64 owner, __u64 id, __u64 kind,
 static void metadata_emit(struct pi_domain_event *event, struct pi_domain_state *state) {
   if (event->error)
     event->size = 0;
+  __u64 sequence = state->metadata_records;
+  long flags = (sequence & (PI_DOMAIN_RING_WAKEUP_BATCH - 1)) == (PI_DOMAIN_RING_WAKEUP_BATCH - 1)
+                   ? BPF_RB_FORCE_WAKEUP
+                   : BPF_RB_NO_WAKEUP;
   if (event->size > sizeof(event->bytes) ||
-      bpf_ringbuf_output(&metadata_events, event, 48 + event->size, 0))
+      bpf_ringbuf_output(&metadata_events, event, 48 + event->size, flags))
     __sync_fetch_and_or(&state->metadata_lost, 4);
   else
     __sync_fetch_and_add(&state->metadata_records, 1);
@@ -370,8 +370,7 @@ static __always_inline struct file *task_fd(unsigned fd) {
  * uses it gets one reference, even when a launcher or sibling saw it first. */
 struct {
   __uint(type, BPF_MAP_TYPE_HASH);
-  __uint(map_flags, BPF_F_NO_PREALLOC);
-  __uint(max_entries, PI_DOMAIN_RECORDS);
+  __uint(max_entries, PI_DOMAIN_INFLIGHT_RECORDS);
   __type(key, struct unknown_key);
   __type(value, __u64);
 } unknown_calls SEC(".maps");
@@ -429,8 +428,7 @@ struct fd_use {
 };
 struct {
   __uint(type, BPF_MAP_TYPE_HASH);
-  __uint(map_flags, BPF_F_NO_PREALLOC);
-  __uint(max_entries, PI_DOMAIN_RECORDS);
+  __uint(max_entries, PI_DOMAIN_INFLIGHT_RECORDS);
   __type(key, __u64);
   __type(value, struct fd_use);
 } pending_uses SEC(".maps");
@@ -3171,11 +3169,15 @@ int main(int argc, char **argv) {
       break;
     struct pollfd ready[2] = {{.fd = server, .events = POLLIN},
                               {.fd = ring_buffer__epoll_fd(events), .events = POLLIN}};
-    if (poll(ready, 2, PI_DOMAIN_POLL_MS) <= 0)
-      continue;
+    int ready_count = poll(ready, 2, PI_DOMAIN_POLL_MS);
+    if (ready_count < 0) {
+      if (errno == EINTR)
+        continue;
+      break;
+    }
     if (ring_buffer__consume(events) < 0)
       break;
-    if (!(ready[0].revents & POLLIN))
+    if (!ready_count || !(ready[0].revents & POLLIN))
       continue;
     int connection = accept4(server, NULL, NULL, SOCK_CLOEXEC);
     if (connection < 0)
