@@ -2989,6 +2989,7 @@ export class WorkspaceSandboxService {
 					sourceRoot,
 					privateRoot: root,
 					needsInit: false,
+					baselineToken: input.baseline,
 					options: overlayOpts,
 					signal,
 				}),
@@ -3870,7 +3871,7 @@ export class WorkspaceSandboxService {
 			});
 			await this.warmLiveOverlayBaseline(sourceRoot, options.signal).join(options.signal);
 			if (qualified.driver === "thinkfs") {
-				await this.thinkfsManager.syncBaseline(sourceRoot, options);
+				await this.thinkfsManager.syncBaseline(sourceRoot, options, this.sourceBaselines.get(watchKey));
 			}
 			this.scheduleStageLiveOverlay(sourceRoot, watchKey);
 		}

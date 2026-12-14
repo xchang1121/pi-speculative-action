@@ -65,6 +65,10 @@ interface ThinkfsJsonOutcome<T = Record<string, unknown>> {
 	readonly result?: T | null;
 }
 
+function thinkfsStoreArgs(store: Pick<ManagedThinkfsStore, "storeRoot" | "sourceRoot">, ...rest: readonly string[]): string[] {
+	return ["--store", store.storeRoot, "-C", store.sourceRoot, "--runtime", "auto", "--json", ...rest];
+}
+
 function parseThinkfsJson<T = Record<string, unknown>>(raw: string, action: string): T {
 	const trimmed = raw.trim();
 	const parsed = JSON.parse(trimmed) as ThinkfsJsonOutcome<T>;
@@ -75,15 +79,22 @@ function parseThinkfsJson<T = Record<string, unknown>>(raw: string, action: stri
 	return parsed.result;
 }
 
-async function execThinkfsText(binary: string, args: readonly string[], cwd?: string): Promise<string> {
+async function execThinkfsText(
+	binary: string,
+	args: readonly string[],
+	cwd?: string,
+	signal?: AbortSignal,
+): Promise<string> {
 	try {
 		const { stdout } = await execHostFile(binary, args, {
 			...(cwd ? { cwd } : {}),
+			...(signal ? { signal } : {}),
 			encoding: "utf8",
 			maxBuffer: speculativeConfig().filesystem.utilityOutputBytes,
 		});
 		return stdout;
 	} catch (error) {
+		if (signal?.aborted) throw error;
 		const execError = error as NodeJS.ErrnoException & { stderr?: string; stdout?: string };
 		const detail = execError.stderr?.trim() || execError.stdout?.trim() || errorMessage(error);
 		throw new Error(`${binary} failed: ${detail}`, { cause: error });
@@ -95,8 +106,9 @@ async function execThinkfsJson<T = Record<string, unknown>>(
 	args: readonly string[],
 	action: string,
 	cwd?: string,
+	signal?: AbortSignal,
 ): Promise<T> {
-	const stdout = await execThinkfsText(binary, args, cwd);
+	const stdout = await execThinkfsText(binary, args, cwd, signal);
 	return parseThinkfsJson<T>(stdout, action);
 }
 
@@ -120,9 +132,15 @@ async function mountedAsThinkfs(root: string): Promise<boolean> {
 	return false;
 }
 
-async function waitForThinkfsMount(mountRoot: string, mounted: boolean, timeoutMs: number): Promise<boolean> {
+async function waitForThinkfsMount(
+	mountRoot: string,
+	mounted: boolean,
+	timeoutMs: number,
+	signal?: AbortSignal,
+): Promise<boolean> {
 	const deadline = performance.now() + timeoutMs;
 	for (;;) {
+		signal?.throwIfAborted();
 		if ((await mountedAsThinkfs(mountRoot)) === mounted) return true;
 		if (performance.now() >= deadline) return false;
 		await new Promise<void>((resolve) => setTimeout(resolve, THINKFS_MOUNT_POLL_MS));
@@ -336,7 +354,10 @@ interface ManagedThinkfsStore {
 	branchSequence: number;
 	initialized: boolean;
 	initPromise?: Promise<void>;
+	baselineBranch?: string;
+	baselineToken?: object;
 	chain: Promise<void>;
+	readonly backgroundTasks: Set<Promise<unknown>>;
 	readonly activeMounts: Set<{ readonly branchName: string; readonly mountRoot: string; readonly close: () => Promise<void> }>;
 }
 
@@ -398,6 +419,7 @@ export class ThinkfsStoreManager {
 				branchSequence: 0,
 				initialized: false,
 				chain: Promise.resolve(),
+				backgroundTasks: new Set(),
 				activeMounts: new Set(),
 			};
 		} catch (error) {
@@ -421,16 +443,75 @@ export class ThinkfsStoreManager {
 		return pending;
 	}
 
-	async syncBaseline(sourceRoot: string, options: ThinkfsCapabilityOptions = {}, force = false): Promise<void> {
+	private trackStoreBackground(store: ManagedThinkfsStore, task: Promise<unknown>): void {
+		const tracked = task.then(() => undefined, () => undefined);
+		store.backgroundTasks.add(tracked);
+		void tracked.finally(() => {
+			store.backgroundTasks.delete(tracked);
+		});
+	}
+
+	private removeBranch(store: ManagedThinkfsStore, branchName: string): Promise<string> {
+		return execThinkfsText(store.binary, thinkfsStoreArgs(store, "branch", "rm", branchName));
+	}
+
+	private async createFuseBranchLocked(
+		store: ManagedThinkfsStore,
+		branchName: string,
+		fromSnapshot?: string,
+		signal?: AbortSignal,
+	): Promise<void> {
+		const args = thinkfsStoreArgs(
+			store,
+			"branch",
+			"create",
+			branchName,
+			...(fromSnapshot ? ["--from", fromSnapshot] : []),
+			"--worktree",
+			"fuse",
+		);
+		let created: {
+			readonly worktrees?: ReadonlyArray<{ readonly name: string; readonly worktree: string; readonly worktree_fallback?: string | null }>;
+		};
+		try {
+			created = await execThinkfsJson(store.binary, args, "branch create", undefined, signal);
+		} catch (error) {
+			if (signal?.aborted) this.trackStoreBackground(store, this.removeBranch(store, branchName));
+			throw error;
+		}
+		const info = created.worktrees?.[0];
+		if (!info || info.worktree !== "fuse") {
+			await this.removeBranch(store, branchName).catch(() => {});
+			const reason = info?.worktree_fallback ?? "ThinkFS FUSE worktree fell back to native";
+			this.capabilities.markDegraded(store.fingerprint, reason);
+			throw new Error(reason);
+		}
+	}
+
+	private async ensureBaselineLocked(store: ManagedThinkfsStore, baselineToken?: object): Promise<string | undefined> {
+		if (!store.initialized) {
+			await execThinkfsJson(store.binary, thinkfsStoreArgs(store, "init"), "init");
+			store.initialized = true;
+		}
+		if (!baselineToken) return undefined;
+		if (store.baselineBranch && store.baselineToken === baselineToken) return store.baselineBranch;
+		const previous = store.baselineBranch;
+		const baseName = `base-${++store.branchSequence}-${randomUUID().slice(0, 8)}`;
+		await this.createFuseBranchLocked(store, baseName);
+		store.baselineBranch = baseName;
+		store.baselineToken = baselineToken;
+		if (previous) this.trackStoreBackground(store, this.removeBranch(store, previous));
+		return baseName;
+	}
+
+	async syncBaseline(
+		sourceRoot: string,
+		options: ThinkfsCapabilityOptions = {},
+		baselineToken?: object,
+	): Promise<void> {
 		const store = await this.getStore(sourceRoot, options);
 		return this.serialize(store, async () => {
-			if (store.initialized && !force) return;
-			await execThinkfsJson(
-				store.binary,
-				["--store", store.storeRoot, "-C", store.sourceRoot, "--runtime", "auto", "--json", "init"],
-				"init",
-			);
-			store.initialized = true;
+			await this.ensureBaselineLocked(store, baselineToken);
 		});
 	}
 
@@ -438,6 +519,7 @@ export class ThinkfsStoreManager {
 		readonly sourceRoot: string;
 		readonly privateRoot: string;
 		readonly needsInit: boolean;
+		readonly baselineToken?: object;
 		readonly options?: ThinkfsCapabilityOptions;
 		readonly signal?: AbortSignal;
 	}): Promise<ThinkfsMount> {
@@ -452,54 +534,24 @@ export class ThinkfsStoreManager {
 
 		const { branchName, branchId, treeRoot } = await this.serialize(store, async () => {
 			input.signal?.throwIfAborted();
-			if (!store.initialized) {
-				await execThinkfsJson(
-					store.binary,
-					["--store", store.storeRoot, "-C", store.sourceRoot, "--runtime", "auto", "--json", "init"],
-					"init",
-				);
-				store.initialized = true;
-			}
+			const baselineBranch = await this.ensureBaselineLocked(store, input.baselineToken);
+			input.signal?.throwIfAborted();
 			const branchesDir = path.join(store.storeRoot, "branches");
 			const before = new Set(await readdir(branchesDir).catch(() => [] as string[]));
 			const branchName = `b-${++store.branchSequence}-${randomUUID().slice(0, 8)}`;
-			const created = await execThinkfsJson<{
-				readonly worktrees?: ReadonlyArray<{ readonly name: string; readonly worktree: string; readonly worktree_fallback?: string | null }>;
-			}>(
-				store.binary,
-				[
-					"--store",
-					store.storeRoot,
-					"-C",
-					store.sourceRoot,
-					"--runtime",
-					"auto",
-					"--json",
-					"branch",
-					"create",
+			try {
+				await this.createFuseBranchLocked(
+					store,
 					branchName,
-					"--worktree",
-					"fuse",
-				],
-				"branch create",
-			);
-			const info = created.worktrees?.[0];
-			if (!info || info.worktree !== "fuse") {
-				await execThinkfsText(store.binary, [
-					"--store",
-					store.storeRoot,
-					"-C",
-					store.sourceRoot,
-					"--runtime",
-					"auto",
-					"--json",
-					"branch",
-					"rm",
-					branchName,
-				]).catch(() => {});
-				const reason = info?.worktree_fallback ?? "ThinkFS FUSE worktree fell back to native";
-				this.capabilities.markDegraded(store.fingerprint, reason);
-				throw new Error(reason);
+					baselineBranch ? `${baselineBranch}@0` : undefined,
+					input.signal,
+				);
+			} catch (error) {
+				if (!input.signal?.aborted && baselineBranch && store.baselineBranch === baselineBranch) {
+					store.baselineBranch = undefined;
+					store.baselineToken = undefined;
+				}
+				throw error;
 			}
 			const after = await readdir(branchesDir);
 			const added = after.filter((entry) => !before.has(entry));
@@ -513,38 +565,19 @@ export class ThinkfsStoreManager {
 
 		input.signal?.throwIfAborted();
 		// Materialize the FUSE worktree mount in the store's persistent runtime pool outside the branch-create lock.
-		await execThinkfsJson(
-			store.binary,
-			[
-				"--store",
-				store.storeRoot,
-				"-C",
-				store.sourceRoot,
-				"--runtime",
-				"auto",
-				"--json",
-				"exec",
-				branchName,
-				"--",
-				"/bin/true",
-			],
-			"exec mount",
-		);
-		const mounted = await waitForThinkfsMount(treeRoot, true, THINKFS_MOUNT_WAIT_MS);
-		if (!mounted) {
-			await execThinkfsText(store.binary, [
-				"--store",
-				store.storeRoot,
-				"-C",
-				store.sourceRoot,
-				"--runtime",
-				"auto",
-				"--json",
-				"branch",
-				"rm",
-				branchName,
-			]).catch(() => {});
-			throw new Error(`ThinkFS FUSE mount did not appear at ${treeRoot}`);
+		try {
+			await execThinkfsJson(
+				store.binary,
+				thinkfsStoreArgs(store, "exec", branchName, "--", "/bin/true"),
+				"exec mount",
+				undefined,
+				input.signal,
+			);
+			const mounted = await waitForThinkfsMount(treeRoot, true, THINKFS_MOUNT_WAIT_MS, input.signal);
+			if (!mounted) throw new Error(`ThinkFS FUSE mount did not appear at ${treeRoot}`);
+		} catch (error) {
+			this.trackStoreBackground(store, this.removeBranch(store, branchName));
+			throw error;
 		}
 		await readdir(treeRoot);
 
@@ -642,6 +675,7 @@ export class ThinkfsStoreManager {
 				const store = await storePromise.catch(() => undefined);
 				if (!store) return;
 				await Promise.allSettled([...store.activeMounts].map((entry) => entry.close()));
+				await Promise.allSettled([...store.backgroundTasks]);
 				await execThinkfsText(store.binary, [
 					"--store",
 					store.storeRoot,
