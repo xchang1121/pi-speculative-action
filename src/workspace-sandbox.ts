@@ -1828,6 +1828,8 @@ const WORKSPACE_SANDBOX_CACHE_POLICY = Object.freeze({
 	maxSettledBaselineEntries: 16384,
 	maxStagedLiveOverlays: 5,
 	maxConcurrentLiveOverlayStagers: 2,
+	maxThinkfsStagedLiveOverlays: 1,
+	maxThinkfsConcurrentLiveOverlayStagers: 1,
 	atimeShieldMaxTotalBytes: 128 * 1024 * 1024,
 	atimeShieldMaxFileBytes: 1024 * 1024,
 	maxAtimeShieldLayers: 3,
@@ -1941,7 +1943,6 @@ export class WorkspaceSandboxService {
 	private readonly stagingControllers = new Map<string, AbortController>();
 	private readonly stagingTasks = new Set<Promise<void>>();
 	private readonly liveOverlayOptions = new Map<string, LiveOverlayMountOptions>();
-	private readonly thinkfsNeedsInit = new Set<string>();
 	private baseline?: {
 		readonly pool: ContentChunkPool;
 		readonly release: () => Promise<void>;
@@ -2970,14 +2971,12 @@ export class WorkspaceSandboxService {
 		let overlay: MountedLiveOverlay;
 		let atimeShield: LiveOverlayAtimeShield | undefined;
 		if (driver === "thinkfs") {
-			const watchKey = filesystemPathKey(sourceRoot);
-			const needsInit = this.thinkfsNeedsInit.has(watchKey);
 			signal?.throwIfAborted();
 			overlay = leases.adopt(
 				await this.thinkfsManager.mountBranch({
 					sourceRoot,
 					privateRoot: root,
-					needsInit,
+					needsInit: false,
 					options: overlayOpts,
 					signal,
 				}),
@@ -2985,7 +2984,6 @@ export class WorkspaceSandboxService {
 					this.trackBackground(mount.close());
 				},
 			);
-			this.thinkfsNeedsInit.delete(watchKey);
 		} else {
 			const overlayCapability = await this.overlayfsCapabilities.capability(overlayOpts);
 			const preservesLowerAtime = Boolean(overlayCapability.available && overlayCapability.preservesLowerAtime);
@@ -3401,13 +3399,17 @@ export class WorkspaceSandboxService {
 				else this.stagedOverlays.delete(watchKey);
 			}
 		}
+		const maxStaged =
+			overlayOpts.driver === "thinkfs"
+				? WORKSPACE_SANDBOX_CACHE_POLICY.maxThinkfsStagedLiveOverlays
+				: WORKSPACE_SANDBOX_CACHE_POLICY.maxStagedLiveOverlays;
+		const maxStagers =
+			overlayOpts.driver === "thinkfs"
+				? WORKSPACE_SANDBOX_CACHE_POLICY.maxThinkfsConcurrentLiveOverlayStagers
+				: WORKSPACE_SANDBOX_CACHE_POLICY.maxConcurrentLiveOverlayStagers;
 		const ready = this.stagedOverlays.get(watchKey)?.length ?? 0;
 		let active = this.stagingInFlight.get(watchKey) ?? 0;
-		if (
-			active >= WORKSPACE_SANDBOX_CACHE_POLICY.maxConcurrentLiveOverlayStagers ||
-			ready + active >= WORKSPACE_SANDBOX_CACHE_POLICY.maxStagedLiveOverlays
-		)
-			return;
+		if (active >= maxStagers || ready + active >= maxStaged) return;
 		let controller = this.stagingControllers.get(watchKey);
 		if (!controller || controller.signal.aborted) {
 			controller = new AbortController();
@@ -3451,7 +3453,7 @@ export class WorkspaceSandboxService {
 				if (!pre) return;
 				let pool = this.stagedOverlays.get(watchKey);
 				if (!pool) this.stagedOverlays.set(watchKey, (pool = []));
-				if (pool.length >= WORKSPACE_SANDBOX_CACHE_POLICY.maxStagedLiveOverlays) return;
+				if (pool.length >= maxStaged) return;
 				pool.push({
 					baseline: cachedBaseline,
 					versions,
@@ -3473,7 +3475,7 @@ export class WorkspaceSandboxService {
 					stored &&
 					!signal.aborted &&
 					!this.lifetime.sealed &&
-					(this.stagedOverlays.get(watchKey)?.length ?? 0) < WORKSPACE_SANDBOX_CACHE_POLICY.maxStagedLiveOverlays
+					(this.stagedOverlays.get(watchKey)?.length ?? 0) < maxStaged
 				)
 					setImmediate(() => this.scheduleStageLiveOverlay(sourceRoot, watchKey));
 			}
@@ -3490,10 +3492,7 @@ export class WorkspaceSandboxService {
 			group.add(tracked);
 			this.trackBackground(tracked);
 		};
-		while (
-			active < WORKSPACE_SANDBOX_CACHE_POLICY.maxConcurrentLiveOverlayStagers &&
-			ready + active < WORKSPACE_SANDBOX_CACHE_POLICY.maxStagedLiveOverlays
-		) {
+		while (active < maxStagers && ready + active < maxStaged) {
 			launchStager();
 			active++;
 		}
@@ -3860,7 +3859,6 @@ export class WorkspaceSandboxService {
 			await this.warmLiveOverlayBaseline(sourceRoot, options.signal).join(options.signal);
 			if (qualified.driver === "thinkfs") {
 				await this.thinkfsManager.syncBaseline(sourceRoot, options);
-				this.thinkfsNeedsInit.delete(watchKey);
 			}
 			this.scheduleStageLiveOverlay(sourceRoot, watchKey);
 		}
@@ -4640,7 +4638,6 @@ export class WorkspaceSandboxService {
 				baselineUsable && baselineScan === "unchanged" ? cachedBaseline : undefined;
 			if (live && baselineScan !== "unchanged") {
 				this.invalidateStagedOverlays(watchKey);
-				if (driver === "thinkfs") this.thinkfsNeedsInit.add(watchKey);
 			}
 			if (baselinePools && baselineCapturedAtMs !== undefined && !nextDirectories && reuseWatcher && captured.snapshot.complete && !this.lifetime.sealed) {
 				const baselineCursor = nextBaselineCursor;
@@ -4746,7 +4743,7 @@ export class WorkspaceSandboxService {
 								await this.thinkfsManager.mountBranch({
 									sourceRoot,
 									privateRoot: root,
-									needsInit: this.thinkfsNeedsInit.has(watchKey),
+									needsInit: false,
 									options,
 									signal: options.signal,
 								}),
@@ -4766,7 +4763,6 @@ export class WorkspaceSandboxService {
 								(mount) => mount.close(),
 							)
 						: undefined;
-				if (overlay?.driver === "thinkfs") this.thinkfsNeedsInit.delete(watchKey);
 				if (overlay) sandboxRoot = overlay.root;
 				leases.defer(() => settleFilesystem(pins, (handle) => handle.close()));
 				overlayRootStat = live ? await lstat(sandboxRoot, { bigint: true }) : undefined;

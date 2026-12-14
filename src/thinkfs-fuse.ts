@@ -452,7 +452,7 @@ export class ThinkfsStoreManager {
 
 		const { branchName, branchId, treeRoot } = await this.serialize(store, async () => {
 			input.signal?.throwIfAborted();
-			if (!store.initialized || input.needsInit) {
+			if (!store.initialized) {
 				await execThinkfsJson(
 					store.binary,
 					["--store", store.storeRoot, "-C", store.sourceRoot, "--runtime", "auto", "--json", "init"],
