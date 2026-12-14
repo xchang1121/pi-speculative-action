@@ -12,7 +12,8 @@ import { registerExecutionWorld, ToolExecutionGateway, WORKSPACE_PATH_MUTATION_E
 import { RuntimeLifecycleLane } from "../src/runtime-lifecycle.ts";
 import type { SpeculativeExecutionRoute, WorldBranch, ToolInvocation, ToolSettlement } from "../src/execution-world.ts";
 import { createActorForkPlanSource } from "../src/self-speculation.ts";
-import { PATTERN_AWARE_DEFAULTS, patternAwareActionSemantics, PatternAwareStore } from "../src/pattern-aware.ts";
+import { classifyObservedSpecialPath } from "../src/linux-process-effects.ts";
+import { extractOutputRegularFiles, PATTERN_AWARE_DEFAULTS, patternAwareActionSemantics, PatternAwareStore } from "../src/pattern-aware.ts";
 import { cause, zeroValidationMetrics } from "../src/settlement.ts";
 import { resourceWorld, systemHost } from "./agent-system-fixture.ts";
 import { WorkspaceSandboxService } from "../src/workspace-sandbox.ts";
@@ -1007,4 +1008,43 @@ test("finishTurn aborts refuted partial continuations while keeping exact-matchi
 			await slowHost.dispose();
 		}
 	} finally { await host.dispose(); }
+});
+
+test("special procfs/sysfs paths classify as clock, binary files skip pattern preheating, and unreferenced partial slots drain on capacity", async () => {
+	expect(classifyObservedSpecialPath("/proc/tty/drivers")).toBe("clock");
+	expect(classifyObservedSpecialPath("/sys/devices/system/cpu/online")).toBe("clock");
+	expect(classifyObservedSpecialPath("/proc/mounts")).toBe("confinement_observation");
+	const dir = await directories.create();
+	await writeFile(path.join(dir, "ok.txt"), "hello world\n");
+	await writeFile(path.join(dir, "app.bin"), Buffer.from([0x7f, 0x45, 0x4c, 0x46, 0x00, 0x01]));
+	expect(extractOutputRegularFiles({ content: [{ type: "text", text: "app.bin ok.txt" }] }, { path: "." }, dir)).toEqual(["ok.txt"]);
+
+	const slotGate = gated();
+	const session = new LocalExecutionSession<string>({
+		settings: () => ({ maxConcurrentActions: 1, resourceCacheMaxEntries: 16, resourceCacheMaxBytes: 1 << 20 }),
+		key: async (c) => PI_ACTION_SEMANTICS.buildKey(c.tool, c.input, dir, "memory", { fingerprint: exclusive.fingerprint }),
+		route: async () => ({ ...exclusive, partialOutputs: true }),
+		authorize: async () => ({ ok: true }),
+		fork: async (c, _k, _r, _id, sig, resources) => {
+			if (c.input.command === "stale") {
+				resources.onUnadoptable?.("top_evidence:mutable:/tmp/x", { continuePartial: true });
+				await Promise.race([slotGate.wait(), aborted(sig, slotGate)]);
+				sig.throwIfAborted();
+			}
+			return capturedText(String(c.input.command), async () => String(c.input.command));
+		},
+		capture: async () => undefined,
+		native: async (c) => String(c.input.command),
+	});
+	try {
+		const stale = session.speculate({ tool: "bash", input: { command: "stale" } });
+		await slotGate.entered;
+		session.release(stale.runID);
+		expect(await stale.completion).toMatchObject({ status: "cancelled" });
+		const fresh = session.speculate({ tool: "bash", input: { command: "fresh" } });
+		expect(await fresh.completion).toMatchObject({ status: "completed", output: "fresh" });
+	} finally {
+		slotGate.release();
+		await session.close();
+	}
 });

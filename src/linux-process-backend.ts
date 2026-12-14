@@ -3255,6 +3255,8 @@ export class LinuxProcessReuseBackend {
 										}
 										return false;
 									},
+									undefined,
+									{ ignoreForeground: true },
 								);
 								return advance();
 							});

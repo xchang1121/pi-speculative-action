@@ -1,4 +1,4 @@
-import { statSync } from "node:fs";
+import { closeSync, openSync, readSync, statSync } from "node:fs";
 import path from "node:path";
 import type { ActionKey, ActionSemanticsRegistry } from "./action-semantics.ts";
 import type { AgentRuntime, AgentRuntimeEvents, AgentStartInput } from "./agent-integration.ts";
@@ -9,6 +9,24 @@ import { asRecord, BoundedRecencyMap, relativeFilesystemPath, slash, stableStrin
 import { SourceRequestSuppressed, type SpeculativeActionSettings } from "./settlement.ts";
 
 const PATTERN_ID_HASH_LENGTH = 16;
+const TEXT_PROBE_BYTES = 512;
+
+function isLikelyTextFile(target: string): boolean {
+	if (!statSync(target, { throwIfNoEntry: false })?.isFile()) return false;
+	let fd: number | undefined;
+	try {
+		fd = openSync(target, "r");
+		const probe = Buffer.allocUnsafe(TEXT_PROBE_BYTES);
+		const bytes = readSync(fd, probe, 0, TEXT_PROBE_BYTES, 0);
+		return !probe.subarray(0, bytes).includes(0);
+	} catch {
+		return false;
+	} finally {
+		if (fd !== undefined) {
+			try { closeSync(fd); } catch {}
+		}
+	}
+}
 const { defaults: patternAwareDefaults, parse: parsePatternSettings } = settingsParser(DEFAULT_SPECULATIVE_CONFIG.pattern);
 
 export type PatternAwareSettings = Readonly<typeof patternAwareDefaults>;
@@ -225,7 +243,7 @@ export function extractOutputRegularFiles(output: unknown, input: Readonly<Recor
 				const relative = relativeFilesystemPath(root, target);
 				if (!relative || checked.has(relative)) continue;
 				checked.add(relative);
-				if (statSync(target, { throwIfNoEntry: false })?.isFile()) {
+				if (isLikelyTextFile(target)) {
 					files.add(slash(relative));
 					if (files.size >= maxValueItems) return [...files];
 				}

@@ -457,12 +457,7 @@ export function classifyObservedSpecialPath(
 	// Reopening an inherited descriptor reaches what that descriptor carries, like a jobserver pipe, not a host file.
 	if (/^\/dev\/fd\/\d+$/.test(observedPath)) return "descriptor_observation";
 	if (/^\/dev\/u?random$/.test(observedPath)) return "random";
-	if (
-		/^\/proc\/sys(?:\/|$)|^\/sys\/(?:devices\/system\/cpu|fs\/cgroup|kernel\/mm\/transparent_hugepage)(?:\/|$)|^\/proc\/(?:meminfo|version|version_signature|cpuinfo|stat|loadavg|uptime|filesystems)$/.test(
-			observedPath,
-		)
-	)
-		return "clock";
+	if (/^\/(?:proc|sys)(?:\/|$)/.test(observedPath)) return "clock";
 	return undefined;
 }
 

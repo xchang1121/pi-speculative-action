@@ -1414,21 +1414,27 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 						if (options.admitSignal?.aborted) return { status: "cancelled", reason: "released" };
 						if (!base && route.reuse === "exclusive_branch" && this.isActorActive(key.key, checkPending))
 							return { status: "rejected", reason: "actor_executing" };
-						if (this.atCapacity()) {
-							// Under capacity pressure, begin draining one unreferenced stale/unadoptable fill (slot frees on exit).
+						while (this.atCapacity()) {
+							let victim: Entry<Output> | undefined;
 							for (const other of this.running) {
 								if (
 									!other.pins &&
 									!other.handles.size &&
 									!this.hasParentUsers(other) &&
-									(other.partialOnly || other.unadoptable) &&
-									!other.work.controller.signal.aborted
+									(other.partialOnly || other.unadoptable)
 								) {
-									other.work.controller.abort();
+									victim = other;
 									break;
 								}
 							}
-							return { status: "rejected", reason: "concurrency_limit" };
+							if (!victim) return { status: "rejected", reason: "concurrency_limit" };
+							if (!victim.work.controller.signal.aborted) victim.work.controller.abort();
+							const drainSignal = options.admitSignal ? AbortSignal.any([signal, options.admitSignal]) : signal;
+							await waitForCompletion(victim.work.completion, drainSignal);
+							signal.throwIfAborted();
+							if (options.admitSignal?.aborted) return { status: "cancelled", reason: "released" };
+							if (!base && route.reuse === "exclusive_branch" && this.isActorActive(key.key, checkPending))
+								return { status: "rejected", reason: "actor_executing" };
 						}
 						entry = this.makeEntry(call, key, route, id);
 						entry.parent = base;
