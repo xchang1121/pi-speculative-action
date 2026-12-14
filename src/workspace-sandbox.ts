@@ -106,6 +106,17 @@ import {
 } from "./filesystem-evidence.ts";
 import type { LinuxOverlayfsMount, LinuxOverlayfsOptions } from "./linux-overlayfs.ts";
 import { LinuxOverlayfsCapabilityRegistry, mountLinuxOverlayfs } from "./linux-overlayfs.ts";
+import {
+	ThinkfsCapabilityRegistry,
+	ThinkfsStoreManager,
+	type ThinkfsCapabilityOptions,
+	type ThinkfsDiffChange,
+	type ThinkfsMount,
+} from "./thinkfs-fuse.ts";
+type MountedLiveOverlay = LinuxOverlayfsMount | ThinkfsMount;
+interface LiveOverlayMountOptions extends LinuxOverlayfsOptions, ThinkfsCapabilityOptions {
+	readonly driver?: "overlayfs" | "thinkfs";
+}
 import type { PromotableTask, Sha256Digest } from "./primitives.ts";
 import {
 	createEventLoopSlice,
@@ -1368,8 +1379,8 @@ export interface WorkspaceExecutionSnapshot extends SandboxExecutionDelta {
 	readonly executionMetrics: WorldExecutionMetrics;
 	readonly dispose?: () => Promise<void>;
 }
-export type WorkspaceSandboxDriver = "auto" | "overlayfs" | "in_memory";
-export interface WorkspaceSandboxOptions extends LinuxOverlayfsOptions {
+export type WorkspaceSandboxDriver = "auto" | "thinkfs" | "overlayfs" | "in_memory";
+export interface WorkspaceSandboxOptions extends LinuxOverlayfsOptions, ThinkfsCapabilityOptions {
 	readonly inputs?: ResourceObjectInputs;
 	/** Whether the captured branch can pass Actor adoption under current policy. */
 	readonly adoptable?: boolean;
@@ -1401,7 +1412,7 @@ export interface SandboxWorkspaceContext {
 	readonly metadataImage?: string;
 	/** Mount policy used to project source access times; adoption must revalidate it. */
 	readonly metadataMounts?: string;
-	readonly projectMetadata?: (stat: FilesystemObservationEvidence) => FilesystemObservationEvidence;
+	readonly projectMetadata?: (stat: FilesystemObservationEvidence, physicalPath?: string) => FilesystemObservationEvidence;
 	/** Map an unmodified live-overlay regular-file stat back to its host lower-inode stat. */
 	readonly liveSourceIdentity?: (stat: BigIntStats) => BigIntStats | undefined;
 	/** Root entry names owned by the isolation substrate and invisible to effect observation. */
@@ -1435,6 +1446,7 @@ export interface SandboxWorkspaceObservation {
 		readonly device: string;
 		readonly baseline: WorkspaceStructureSnapshot;
 		readonly preserveHardlinks?: boolean;
+		readonly diffChanges?: () => Promise<readonly ThinkfsDiffChange[]>;
 	};
 	readonly clock: {
 		readonly path: string;
@@ -1508,7 +1520,10 @@ function createWorkspaceObservation(
 				versions,
 			);
 			const overlay =
-				data.overlay && createOverlayStructureCapture(data.sandboxRoot, data.overlay, versions, Boolean(data.liveLower));
+				data.overlay &&
+				(data.overlay.diffChanges
+					? createThinkfsStructureCapture(data.sandboxRoot, data.overlay, data.overlay.diffChanges, Boolean(data.liveLower))
+					: createOverlayStructureCapture(data.sandboxRoot, data.overlay, versions, Boolean(data.liveLower)));
 			const capture = overlay ?? (() => retained.capture());
 			retainedStructure = capture;
 			return () => {
@@ -1519,6 +1534,36 @@ function createWorkspaceObservation(
 	};
 	let transactionDriver: Promise<WorkspaceTransactionDriver> | undefined;
 	let disposal: Promise<void> | undefined;
+	const excludedHostStats = data.overlay?.diffChanges ? new Map<string, BigIntStats | null>() : undefined;
+	const overlayDevId = data.overlay ? BigInt(data.overlay.device) : undefined;
+	const resolveExcludedRow = (
+		stat: FilesystemObservationEvidence,
+		physicalPath: string | undefined,
+	): [BigIntStats, BigIntStats, number] | undefined => {
+		if (!excludedHostStats || !physicalPath || stat.dev !== overlayDevId) return undefined;
+		const rel = relativeFilesystemPath(data.sandboxRoot, physicalPath);
+		if (rel === undefined) return undefined;
+		let hostStat = excludedHostStats.get(rel);
+		if (hostStat === undefined) {
+			try {
+				hostStat = lstatSync(path.join(data.sourceRoot, rel), { bigint: true });
+			} catch {
+				hostStat = null;
+			}
+			excludedHostStats.set(rel, hostStat);
+		}
+		if (!hostStat) return undefined;
+		if (
+			hostStat.ino !== stat.ino ||
+			hostStat.mtimeNs !== stat.mtimeNs ||
+			hostStat.ctimeNs !== stat.ctimeNs ||
+			filesystemModeType(hostStat.mode) !== filesystemModeType(stat.mode) ||
+			(hostStat.isFile() && hostStat.size !== stat.size)
+		)
+			return undefined;
+		const physical = overlayPhysicalStats(hostStat, hostStat.isFile() ? 1n : hostStat.nlink, true);
+		return [{ ...physical, dev: overlayDevId! } as BigIntStats, hostStat, 0];
+	};
 	workspace = {
 		...data,
 		contents,
@@ -1541,11 +1586,12 @@ function createWorkspaceObservation(
 		observationExcludes: speculativeConfig().filesystem.excludes,
 		metadataImage: data.metadata?.image,
 		metadataMounts: data.metadata?.mounts,
-		projectMetadata: (stat: FilesystemObservationEvidence): FilesystemObservationEvidence => {
+		projectMetadata: (stat: FilesystemObservationEvidence, physicalPath?: string): FilesystemObservationEvidence => {
 			const row =
-				data.metadata && "lookupMapping" in data.metadata
+				(data.metadata && "lookupMapping" in data.metadata
 					? data.metadata.lookupMapping(stat)
-					: data.metadata?.mappings.get(`${stat.dev}:${stat.ino}`);
+					: data.metadata?.mappings.get(`${stat.dev}:${stat.ino}`)) ??
+				resolveExcludedRow(stat, physicalPath);
 			if (!row) return { ...stat, dev: data.sourceDevice };
 			const [physical, source, atimePolicy] = row;
 			const links = source.nlink + stat.nlink - physical.nlink;
@@ -1617,7 +1663,9 @@ async function captureSandboxStructure(
 ): Promise<WorkspaceStructureSnapshot> {
 	signal?.throwIfAborted();
 	const snapshot = await (data.overlay
-		? createOverlayStructureCapture(data.sandboxRoot, data.overlay, undefined, Boolean(data.liveLower))()
+		? data.overlay.diffChanges
+			? createThinkfsStructureCapture(data.sandboxRoot, data.overlay, data.overlay.diffChanges, Boolean(data.liveLower))()
+			: createOverlayStructureCapture(data.sandboxRoot, data.overlay, undefined, Boolean(data.liveLower))()
 		: captureWorkspaceStructure(data.sandboxRoot, {
 				maxFiles: speculativeConfig().filesystem.maxTreeEntries,
 				exclude: speculativeConfig().filesystem.excludes,
@@ -1826,12 +1874,13 @@ interface SourceBaselineEntry {
 	readonly release: () => Promise<void>;
 }
 interface StagedLiveOverlay {
+	readonly driver: "overlayfs" | "thinkfs";
 	readonly baseline: SourceBaselineEntry;
 	readonly versions: ResourceVersionManager;
 	readonly cursor: ResourceVersionToken;
 	readonly root: string;
 	readonly processRoot: string;
-	readonly overlay: LinuxOverlayfsMount;
+	readonly overlay: MountedLiveOverlay;
 	readonly overlayRootStat: BigIntStats;
 	readonly atimeShield: LiveOverlayAtimeShield | undefined;
 	readonly pinObject: (target: string) => Promise<BigIntStats>;
@@ -1869,7 +1918,7 @@ const retiredWorkspaceCheckpoints = new FinalizationRegistry<() => Promise<void>
 	void release().catch(() => {});
 });
 export interface QualifiedWorkspaceSandboxDriver {
-	readonly driver: Extract<WorkspaceSandboxDriver, "in_memory" | "overlayfs">;
+	readonly driver: Extract<WorkspaceSandboxDriver, "in_memory" | "overlayfs" | "thinkfs">;
 	readonly fingerprint: string;
 }
 /** Bound filesystem operations validate all captured inputs and effects in the commit transaction. */
@@ -1891,7 +1940,8 @@ export class WorkspaceSandboxService {
 	private readonly activeStaging = new Map<string, Set<Promise<void>>>();
 	private readonly stagingControllers = new Map<string, AbortController>();
 	private readonly stagingTasks = new Set<Promise<void>>();
-	private readonly liveOverlayOptions = new Map<string, LinuxOverlayfsOptions>();
+	private readonly liveOverlayOptions = new Map<string, LiveOverlayMountOptions>();
+	private readonly thinkfsNeedsInit = new Set<string>();
 	private baseline?: {
 		readonly pool: ContentChunkPool;
 		readonly release: () => Promise<void>;
@@ -1944,6 +1994,8 @@ export class WorkspaceSandboxService {
 	private readonly checkpoints = new WeakMap<WorldCheckpoint, WorkspaceCheckpoint>();
 	private readonly lifetime = new RuntimeLifecycleLane();
 	private readonly overlayfsCapabilities = new LinuxOverlayfsCapabilityRegistry();
+	private readonly thinkfsCapabilities = new ThinkfsCapabilityRegistry();
+	private readonly thinkfsManager = new ThinkfsStoreManager(this.thinkfsCapabilities);
 	private readonly atimeShieldPool = new AtimeShieldRecyclePool();
 	constructor(store?: ProvenanceCertificateStore) {
 		this.store = store;
@@ -2069,6 +2121,8 @@ export class WorkspaceSandboxService {
 			this.baseline = undefined;
 			baseline?.files.clear();
 			await baseline?.release().catch(() => {});
+			await this.thinkfsManager.dispose().catch(() => {});
+			this.thinkfsCapabilities.dispose();
 			this.overlayfsCapabilities.dispose();
 			await Promise.allSettled([...this.contents].map((pool) => pool.dispose()));
 			this.contents.clear();
@@ -2173,8 +2227,25 @@ export class WorkspaceSandboxService {
 	}
 	private async resolveDriver(options: WorkspaceSandboxOptions): Promise<QualifiedWorkspaceSandboxDriver> {
 		const requested = options.driver ?? speculativeConfig().filesystem.sandboxDriver;
-		if (requested !== "overlayfs")
+		if (requested === "in_memory")
 			return { driver: "in_memory", fingerprint: "immutable-cas-workspace" };
+		if (requested === "thinkfs" || requested === "auto") {
+			const thinkfs = await this.thinkfsCapabilities.capability(options);
+			if (thinkfs.available) {
+				return {
+					driver: "thinkfs",
+					fingerprint: `immutable-cas-thinkfs:${thinkfs.fingerprint}`,
+				};
+			}
+			const overlay = await this.overlayfsCapabilities.capability(options);
+			if (overlay.available) {
+				return {
+					driver: "overlayfs",
+					fingerprint: `immutable-cas-overlayfs:${overlay.fingerprint}`,
+				};
+			}
+			return { driver: "in_memory", fingerprint: "immutable-cas-workspace" };
+		}
 		const capability = await this.overlayfsCapabilities.capability(options);
 		if (!capability.available) throw new Error(capability.detail);
 		return {
@@ -2187,7 +2258,12 @@ export class WorkspaceSandboxService {
 		// Generic mutations retain an immutable workspace. Process routes
 		// qualify a live lower from their invocation cwd to preserve native metadata.
 		const resolvedOptions: WorkspaceSandboxOptions =
-			options.driver === undefined || options.driver === "overlayfs" ? options : { ...options, driver: "in_memory" };
+			options.driver === undefined ||
+			options.driver === "overlayfs" ||
+			options.driver === "thinkfs" ||
+			options.driver === "auto"
+				? options
+				: { ...options, driver: "in_memory" };
 		return {
 			id: "workspace_branch",
 			scope: "fallback",
@@ -2883,54 +2959,75 @@ export class WorkspaceSandboxService {
 			readonly liveOverlayCache?: LiveOverlayBaselineCache;
 			readonly baseline?: SourceBaselineEntry;
 		},
-		overlayOpts: LinuxOverlayfsOptions,
+		overlayOpts: LiveOverlayMountOptions,
 		leases: LeaseScope,
 		signal?: AbortSignal,
 	) {
+		const driver = overlayOpts.driver ?? "overlayfs";
 		const root = leases.adopt(await mkdtemp(path.join(speculativeTempDir(), "pi-workspace-")), (dir) => removeOwnedTree(dir));
 		const processRoot = path.join(root, "process");
 		await mkdir(processRoot);
-		const overlayCapability = await this.overlayfsCapabilities.capability(overlayOpts);
-		const preservesLowerAtime = Boolean(overlayCapability.available && overlayCapability.preservesLowerAtime);
-		const preservesHardlinks = Boolean(overlayCapability.available && overlayCapability.preservesHardlinks);
+		let overlay: MountedLiveOverlay;
 		let atimeShield: LiveOverlayAtimeShield | undefined;
-		if (!preservesLowerAtime && input.baseline) {
-			const shared = await this.sharedAtimeShield(sourceRoot, input.baseline, signal);
-			const releaseShield = shared?.retain();
-			if (shared && releaseShield) {
-				leases.defer(releaseShield);
-				atimeShield = shared;
-			}
-		}
-		if (!preservesLowerAtime && !atimeShield) {
-			const built = await prepareLiveOverlayAtimeShield(
-				sourceRoot,
-				path.join(root, "shield"),
-				input.original,
-				input.captured.files,
-				signal,
-				undefined,
-				undefined,
-				(rel, liveStat) => refreshLiveOverlayAtime(input.original, input.liveOverlayCache ?? input.baseline?.liveOverlayCache, rel, liveStat),
-				this.atimeShieldPool,
+		if (driver === "thinkfs") {
+			const watchKey = filesystemPathKey(sourceRoot);
+			const needsInit = this.thinkfsNeedsInit.has(watchKey);
+			signal?.throwIfAborted();
+			overlay = leases.adopt(
+				await this.thinkfsManager.mountBranch({
+					sourceRoot,
+					privateRoot: root,
+					needsInit,
+					options: overlayOpts,
+					signal,
+				}),
+				(mount) => {
+					this.trackBackground(mount.close());
+				},
 			);
-			if (built) {
-				leases.defer(() => this.atimeShieldPool.recycle(built, input.original));
-				atimeShield = built;
+			this.thinkfsNeedsInit.delete(watchKey);
+		} else {
+			const overlayCapability = await this.overlayfsCapabilities.capability(overlayOpts);
+			const preservesLowerAtime = Boolean(overlayCapability.available && overlayCapability.preservesLowerAtime);
+			const preservesHardlinks = Boolean(overlayCapability.available && overlayCapability.preservesHardlinks);
+			if (!preservesLowerAtime && input.baseline) {
+				const shared = await this.sharedAtimeShield(sourceRoot, input.baseline, signal);
+				const releaseShield = shared?.retain();
+				if (shared && releaseShield) {
+					leases.defer(releaseShield);
+					atimeShield = shared;
+				}
 			}
+			if (!preservesLowerAtime && !atimeShield) {
+				const built = await prepareLiveOverlayAtimeShield(
+					sourceRoot,
+					path.join(root, "shield"),
+					input.original,
+					input.captured.files,
+					signal,
+					undefined,
+					undefined,
+					(rel, liveStat) => refreshLiveOverlayAtime(input.original, input.liveOverlayCache ?? input.baseline?.liveOverlayCache, rel, liveStat),
+					this.atimeShieldPool,
+				);
+				if (built) {
+					leases.defer(() => this.atimeShieldPool.recycle(built, input.original));
+					atimeShield = built;
+				}
+			}
+			signal?.throwIfAborted();
+			overlay = leases.adopt(
+				await mountLinuxOverlayfs({
+					lowerRoot: sourceRoot,
+					extraLowerDirs: atimeShield ? atimeShield.roots : undefined,
+					privateRoot: root,
+					preserveHardlinks: preservesHardlinks,
+					options: overlayOpts,
+					capabilityRegistry: this.overlayfsCapabilities,
+				}),
+				(mount) => mount.close(),
+			);
 		}
-		signal?.throwIfAborted();
-		const overlay = leases.adopt(
-			await mountLinuxOverlayfs({
-				lowerRoot: sourceRoot,
-				extraLowerDirs: atimeShield ? atimeShield.roots : undefined,
-				privateRoot: root,
-				preserveHardlinks: preservesHardlinks,
-				options: overlayOpts,
-				capabilityRegistry: this.overlayfsCapabilities,
-			}),
-			(mount) => mount.close(),
-		);
 		const pins: Awaited<ReturnType<typeof pinFilesystemObject>>[] = [];
 		leases.defer(() => settleFilesystem(pins, (handle) => handle.close()));
 		const pinObject = async (target: string) => {
@@ -2946,7 +3043,7 @@ export class WorkspaceSandboxService {
 		const overlayRootStat = await lstat(overlay.root, { bigint: true });
 		if (!(await canSynthesizeLiveOverlay(overlay.root, input.original, overlayRootStat, atimeShield?.paths)))
 			return undefined;
-		return { root, processRoot, overlay, overlayRootStat, atimeShield, pinObject, pinObjectSync, primedDirs: new Set<string>() };
+		return { driver, root, processRoot, overlay, overlayRootStat, atimeShield, pinObject, pinObjectSync, primedDirs: new Set<string>() };
 	}
 	private async finalizeLiveOverlay(
 		sourceRoot: string,
@@ -2963,10 +3060,17 @@ export class WorkspaceSandboxService {
 		knownSourceStats?: ReadonlyMap<string, BigIntStats>,
 		observedAtimes?: Map<string, BigIntStats>,
 	) {
+		const thinkfsPhysical = base.overlay.driver === "thinkfs";
 		const liveOverlayCache =
-			Boolean(input.liveOverlayCache.preservesHardlinks) === base.overlay.preservesHardlinks
+			Boolean(input.liveOverlayCache.preservesHardlinks) === base.overlay.preservesHardlinks &&
+			Boolean(input.liveOverlayCache.thinkfsPhysical) === thinkfsPhysical
 				? input.liveOverlayCache
-				: buildLiveOverlayCache(input.original, input.captured.snapshot, base.overlay.preservesHardlinks);
+				: buildLiveOverlayCache(
+						input.original,
+						input.captured.snapshot,
+						base.overlay.preservesHardlinks,
+						thinkfsPhysical,
+					);
 		if (input.baseline && input.baseline.liveOverlayCache !== liveOverlayCache) {
 			input.baseline.liveOverlayCache = liveOverlayCache;
 		}
@@ -3013,7 +3117,7 @@ export class WorkspaceSandboxService {
 			preseeded?.synthesizedShield,
 			signal,
 		);
-		if (preseeded?.hasUpper) {
+		if (preseeded?.hasUpper && base.overlay.driver !== "thinkfs") {
 			initialStructure = await createOverlayStructureCapture(
 				base.overlay.root,
 				{
@@ -3026,7 +3130,10 @@ export class WorkspaceSandboxService {
 				true,
 			)();
 		}
-		const clock = { path: base.overlay.upperRoot, links: 0 as const, roots: [base.overlay.upperRoot, base.overlay.workRoot] };
+		const clock =
+			base.overlay.driver === "thinkfs"
+				? { path: base.processRoot, links: 0 as const, roots: [base.processRoot] }
+				: { path: base.overlay.upperRoot, links: 0 as const, roots: [base.overlay.upperRoot, base.overlay.workRoot] };
 		const clockHandle = await openWorkspaceChangeClock({ sandboxRoot: base.overlay.root, clock });
 		try {
 			await advanceWorkspaceChangeClock(clockHandle, initialStructure);
@@ -3050,7 +3157,7 @@ export class WorkspaceSandboxService {
 			readonly liveOverlayCache: LiveOverlayBaselineCache;
 			readonly baseline?: SourceBaselineEntry;
 		},
-		overlayOpts: LinuxOverlayfsOptions,
+		overlayOpts: LiveOverlayMountOptions,
 		leases: LeaseScope,
 		native: boolean,
 		signal?: AbortSignal,
@@ -3281,6 +3388,7 @@ export class WorkspaceSandboxService {
 				const clean =
 					staged.baseline === cachedBaseline &&
 					staged.versions === watched &&
+					staged.driver === (overlayOpts.driver ?? "overlayfs") &&
 					delta !== undefined &&
 					!delta.uncertain &&
 					delta.paths.length === 0 &&
@@ -3396,6 +3504,7 @@ export class WorkspaceSandboxService {
 		versions: ResourceVersionManager,
 		cachedBaseline: SourceBaselineEntry,
 		native: boolean,
+		driver: "overlayfs" | "thinkfs",
 		signal?: AbortSignal,
 	): Promise<
 		| (Awaited<ReturnType<WorkspaceSandboxService["finalizeLiveOverlay"]>> & {
@@ -3427,7 +3536,12 @@ export class WorkspaceSandboxService {
 				if (!pool.length) this.stagedOverlays.delete(watchKey);
 				let usable = false;
 				try {
-					if (staged.baseline === cachedBaseline && staged.versions === versions && staged.cursor.watching) {
+					if (
+						staged.driver === driver &&
+						staged.baseline === cachedBaseline &&
+						staged.versions === versions &&
+						staged.cursor.watching
+					) {
 						const delta = versions.changesSince(staged.cursor);
 						if (!delta.uncertain && delta.paths.length === 0) {
 							const curOvl = await lstat(staged.overlay.root, { bigint: true });
@@ -3692,7 +3806,12 @@ export class WorkspaceSandboxService {
 				return;
 			}
 			original ??= new Map([...captured.entries].map(([name, item]) => [name, item.captured.info]));
-			liveOverlayCache ??= buildLiveOverlayCache(original, captured.snapshot);
+			liveOverlayCache ??= buildLiveOverlayCache(
+				original,
+				captured.snapshot,
+				false,
+				this.liveOverlayOptions.get(watchKey)?.driver === "thinkfs",
+			);
 			const shieldToStore = extendedShield;
 			extendedShield = undefined;
 			this.storeSourceBaseline(watchKey, {
@@ -3729,13 +3848,20 @@ export class WorkspaceSandboxService {
 		const sourceRoot = path.resolve(cwd);
 		if (!(await lstat(sourceRoot)).isDirectory()) throw new Error("workspace root is not a directory");
 		options.signal?.throwIfAborted();
-		if (qualified.driver === "overlayfs" && options.liveLower && process.platform === "linux") {
+		if ((qualified.driver === "overlayfs" || qualified.driver === "thinkfs") && options.liveLower) {
 			const watchKey = filesystemPathKey(sourceRoot);
 			this.liveOverlayOptions.set(watchKey, {
+				driver: qualified.driver,
 				overlayfsBinary: options.overlayfsBinary,
 				fusermountBinary: options.fusermountBinary,
+				thinkfsBinary: options.thinkfsBinary,
+				thinkfsStoreDir: options.thinkfsStoreDir,
 			});
 			await this.warmLiveOverlayBaseline(sourceRoot, options.signal).join(options.signal);
+			if (qualified.driver === "thinkfs") {
+				await this.thinkfsManager.syncBaseline(sourceRoot, options);
+				this.thinkfsNeedsInit.delete(watchKey);
+			}
 			this.scheduleStageLiveOverlay(sourceRoot, watchKey);
 		}
 		return Object.freeze(qualified);
@@ -4269,13 +4395,16 @@ export class WorkspaceSandboxService {
 			const contents = await this.createContentPool();
 			leases.defer(contents?.retain());
 			const nextDirectories = processDirectories && new Map(processDirectories);
-			const live = driver === "overlayfs" && Boolean(options.liveLower);
+			const live = (driver === "overlayfs" || driver === "thinkfs") && Boolean(options.liveLower);
 			const watchKey = filesystemPathKey(sourceRoot);
 			const excludesKey = configured.excludes.join("\0");
 			if (!nextDirectories && reuseWatcher && live) {
 				this.liveOverlayOptions.set(watchKey, {
+					driver: driver === "thinkfs" ? "thinkfs" : "overlayfs",
 					overlayfsBinary: options.overlayfsBinary,
 					fusermountBinary: options.fusermountBinary,
+					thinkfsBinary: options.thinkfsBinary,
+					thinkfsStoreDir: options.thinkfsStoreDir,
 				});
 				let warmup = this.baselineWarmups.get(watchKey);
 				while (warmup) {
@@ -4354,7 +4483,12 @@ export class WorkspaceSandboxService {
 				captured = cachedBaseline.captured;
 				original = cachedBaseline.original;
 				if (live) {
-					liveOverlayCache = cachedBaseline.liveOverlayCache ??= buildLiveOverlayCache(original, captured.snapshot);
+					liveOverlayCache = cachedBaseline.liveOverlayCache ??= buildLiveOverlayCache(
+						original,
+						captured.snapshot,
+						false,
+						driver === "thinkfs",
+					);
 				}
 			} else if (
 				baselineUsable &&
@@ -4501,10 +4635,13 @@ export class WorkspaceSandboxService {
 				}
 			}
 			original ??= new Map([...captured.entries].map(([name, entry]) => [name, entry.captured.info]));
-			if (live) liveOverlayCache ??= buildLiveOverlayCache(original, captured.snapshot);
+			if (live) liveOverlayCache ??= buildLiveOverlayCache(original, captured.snapshot, false, driver === "thinkfs");
 			let activeBaseline: SourceBaselineEntry | undefined =
 				baselineUsable && baselineScan === "unchanged" ? cachedBaseline : undefined;
-			if (live && baselineScan !== "unchanged") this.invalidateStagedOverlays(watchKey);
+			if (live && baselineScan !== "unchanged") {
+				this.invalidateStagedOverlays(watchKey);
+				if (driver === "thinkfs") this.thinkfsNeedsInit.add(watchKey);
+			}
 			if (baselinePools && baselineCapturedAtMs !== undefined && !nextDirectories && reuseWatcher && captured.snapshot.complete && !this.lifetime.sealed) {
 				const baselineCursor = nextBaselineCursor;
 				nextBaselineCursor = undefined;
@@ -4539,6 +4676,7 @@ export class WorkspaceSandboxService {
 							versions,
 							cachedBaseline,
 							process.platform === "linux" && !!options.liveLower,
+							driver === "thinkfs" ? "thinkfs" : "overlayfs",
 							options.signal,
 						)
 					: undefined;
@@ -4549,7 +4687,7 @@ export class WorkspaceSandboxService {
 			options.signal?.throwIfAborted();
 			let processRoot: string;
 			let sandboxRoot: string;
-			let overlay: LinuxOverlayfsMount | undefined;
+			let overlay: MountedLiveOverlay | undefined;
 			let overlayRootStat: BigIntStats | undefined;
 			let metadata: Awaited<ReturnType<typeof preserveLiveOverlayMetadata>> | Awaited<ReturnType<typeof preserveSnapshotMetadata>>;
 			let initialStructure: WorkspaceStructureSnapshot | undefined;
@@ -4562,7 +4700,7 @@ export class WorkspaceSandboxService {
 					fastMounted = await this.mountFastLiveOverlay(
 						sourceRoot,
 						{ captured, original, liveOverlayCache, baseline: activeBaseline },
-						options,
+						{ ...options, driver: driver === "thinkfs" ? "thinkfs" : "overlayfs" },
 						fastLeases,
 						process.platform === "linux" && !!options.liveLower,
 						options.signal,
@@ -4585,11 +4723,10 @@ export class WorkspaceSandboxService {
 				overlayRootStat = readyLive.overlayRootStat;
 				metadata = readyLive.metadata;
 				initialStructure = readyLive.initialStructure;
-				clock = {
-					path: overlay.upperRoot,
-					links: 0 as const,
-					roots: [overlay.upperRoot, overlay.workRoot],
-				};
+				clock =
+					overlay.driver === "thinkfs"
+						? { path: processRoot, links: 0 as const, roots: [processRoot] }
+						: { path: overlay.upperRoot, links: 0 as const, roots: [overlay.upperRoot, overlay.workRoot] };
 				sourceChanges = () => versions.changesSince(claimed ? claimed.cursor : cursor);
 				if (claimed || (!nextDirectories && reuseWatcher && activeBaseline))
 					setImmediate(() => this.scheduleStageLiveOverlay(sourceRoot, watchKey));
@@ -4604,7 +4741,20 @@ export class WorkspaceSandboxService {
 				options.signal?.throwIfAborted();
 				sandboxRoot = lowerRoot;
 				overlay =
-					driver === "overlayfs"
+					driver === "thinkfs"
+						? leases.adopt(
+								await this.thinkfsManager.mountBranch({
+									sourceRoot,
+									privateRoot: root,
+									needsInit: this.thinkfsNeedsInit.has(watchKey),
+									options,
+									signal: options.signal,
+								}),
+								(mount) => {
+									this.trackBackground(mount.close());
+								},
+							)
+						: driver === "overlayfs"
 						? leases.adopt(
 								await mountLinuxOverlayfs({
 									lowerRoot: live ? sourceRoot : lowerRoot,
@@ -4616,6 +4766,7 @@ export class WorkspaceSandboxService {
 								(mount) => mount.close(),
 							)
 						: undefined;
+				if (overlay?.driver === "thinkfs") this.thinkfsNeedsInit.delete(watchKey);
 				if (overlay) sandboxRoot = overlay.root;
 				leases.defer(() => settleFilesystem(pins, (handle) => handle.close()));
 				overlayRootStat = live ? await lstat(sandboxRoot, { bigint: true }) : undefined;
@@ -4633,11 +4784,13 @@ export class WorkspaceSandboxService {
 				);
 				options.signal?.throwIfAborted();
 				clock = overlay
-					? {
-							path: overlay.upperRoot,
-							links: 0 as const,
-							roots: [overlay.upperRoot, overlay.workRoot],
-						}
+					? overlay.driver === "thinkfs"
+						? { path: processRoot, links: 0 as const, roots: [processRoot] }
+						: {
+								path: overlay.upperRoot,
+								links: 0 as const,
+								roots: [overlay.upperRoot, overlay.workRoot],
+							}
 					: {
 							path: path.join(processRoot, "workspace-transaction.clock"),
 							links: 1 as const,
@@ -4690,6 +4843,7 @@ export class WorkspaceSandboxService {
 								device: String((overlayRootStat ?? (await lstat(sandboxRoot, { bigint: true }))).dev),
 								upperRoot: overlay.upperRoot,
 								preserveHardlinks: preserveHardlinks || Boolean(overlay.preservesHardlinks),
+								...(overlay.driver === "thinkfs" ? { diffChanges: overlay.diffChanges } : {}),
 							},
 						}
 					: {}),
@@ -5508,7 +5662,19 @@ interface LiveOverlayBaselineCache {
 	readonly rowsByIno: ReadonlyMap<bigint, LiveOverlayMetaTemplate>;
 	readonly digestTemplates: ReadonlyMap<string, LiveOverlayDigestTemplate>;
 	readonly preservesHardlinks?: boolean;
+	readonly thinkfsPhysical?: boolean;
 	metaBody?: LiveOverlayMetaBodyCache;
+}
+function overlayPhysicalStats(
+	source: BigIntStats,
+	physicalNlink: bigint,
+	thinkfsPhysical: boolean,
+): BigIntStats {
+	if (!thinkfsPhysical) return physicalNlink === source.nlink ? source : { ...source, nlink: physicalNlink };
+	const isDir = source.isDirectory();
+	const size = isDir ? 0n : source.size;
+	const blocks = isDir || size === 0n ? 0n : (size + 511n) / 512n;
+	return { ...source, nlink: physicalNlink, size, blocks };
 }
 function refreshLiveOverlayAtime(
 	original: ReadonlyMap<string, BigIntStats>,
@@ -5522,7 +5688,7 @@ function refreshLiveOverlayAtime(
 			cache.rowsByIno.get(liveStat.ino)?.physicalNlink ?? (liveStat.isFile() ? 1n : liveStat.nlink);
 		(cache.rowsByIno as Map<bigint, LiveOverlayMetaTemplate>).set(
 			liveStat.ino,
-			liveOverlayMetaTemplate(liveStat, prevPhysicalNlink),
+			liveOverlayMetaTemplate(liveStat, prevPhysicalNlink, Boolean(cache.thinkfsPhysical)),
 		);
 		const offsets = cache.metaBody?.rowOffsetsByIno.get(liveStat.ino);
 		if (offsets && cache.metaBody) {
@@ -5532,10 +5698,14 @@ function refreshLiveOverlayAtime(
 		}
 	}
 }
-function liveOverlayMetaTemplate(source: BigIntStats, physicalNlink: bigint = source.nlink): LiveOverlayMetaTemplate {
+function liveOverlayMetaTemplate(
+	source: BigIntStats,
+	physicalNlink: bigint = source.nlink,
+	thinkfsPhysical = false,
+): LiveOverlayMetaTemplate {
 	const isDir = source.isDirectory();
 	const binRow = Buffer.allocUnsafe(METADATA_BINARY_ROW_BYTES);
-	writeMetadataStat(binRow, 0, source, physicalNlink);
+	writeMetadataStat(binRow, 0, overlayPhysicalStats(source, physicalNlink, thinkfsPhysical));
 	writeMetadataStat(binRow, METADATA_BINARY_STAT_BYTES, source);
 	binRow[METADATA_BINARY_ROW_BYTES - 1] = isDir ? METADATA_TAG_OVERLAY_DIR : METADATA_TAG_OVERLAY_FILE;
 	return {
@@ -5559,6 +5729,7 @@ function buildLiveOverlayCache(
 	original: ReadonlyMap<string, BigIntStats>,
 	baseline: WorkspaceStructureSnapshot,
 	preservesHardlinks = false,
+	thinkfsPhysical = false,
 ): LiveOverlayBaselineCache {
 	const modes = new Map<string, number>();
 	const rowsByIno = new Map<bigint, LiveOverlayMetaTemplate>();
@@ -5568,7 +5739,7 @@ function buildLiveOverlayCache(
 		// Live fuse-overlayfs omits preserve_hardlinks (nlink = 1); kernel overlayfs preserves real source.nlink.
 		rowsByIno.set(
 			source.ino,
-			liveOverlayMetaTemplate(source, preservesHardlinks || !source.isFile() ? source.nlink : 1n),
+			liveOverlayMetaTemplate(source, preservesHardlinks || !source.isFile() ? source.nlink : 1n, thinkfsPhysical),
 		);
 	}
 	const digestTemplates = new Map<string, LiveOverlayDigestTemplate>();
@@ -5577,7 +5748,7 @@ function buildLiveOverlayCache(
 		const source = original.get(relative);
 		if (source) digestTemplates.set(relative, liveOverlayDigestTemplate(source));
 	}
-	return { modes, rowsByIno, digestTemplates, preservesHardlinks };
+	return { modes, rowsByIno, digestTemplates, preservesHardlinks, thinkfsPhysical };
 }
 function patchLiveOverlayCache(
 	priorOriginal: ReadonlyMap<string, BigIntStats>,
@@ -5595,16 +5766,17 @@ function patchLiveOverlayCache(
 	}
 	if (!priorCache) return { original };
 	const preservesHardlinks = Boolean(priorCache.preservesHardlinks);
+	const thinkfsPhysical = Boolean(priorCache.thinkfsPhysical);
 	for (const rel of removed) {
 		const prev = rel ? priorOriginal.get(rel) : undefined;
 		if (prev && !prev.isDirectory() && prev.nlink > 1n)
-			return { original, cache: buildLiveOverlayCache(original, captured.snapshot, preservesHardlinks) };
+			return { original, cache: buildLiveOverlayCache(original, captured.snapshot, preservesHardlinks, thinkfsPhysical) };
 	}
 	for (const rel of changed) {
 		const prev = rel ? priorOriginal.get(rel) : undefined;
 		const next = rel ? captured.entries.get(rel)?.captured.info : undefined;
 		if ((prev && !prev.isDirectory() && prev.nlink > 1n) || (next && !next.isDirectory() && next.nlink > 1n))
-			return { original, cache: buildLiveOverlayCache(original, captured.snapshot, preservesHardlinks) };
+			return { original, cache: buildLiveOverlayCache(original, captured.snapshot, preservesHardlinks, thinkfsPhysical) };
 	}
 	const modes = new Map(priorCache.modes);
 	const rowsByIno = new Map(priorCache.rowsByIno);
@@ -5631,12 +5803,12 @@ function patchLiveOverlayCache(
 		if (rel !== "") {
 			rowsByIno.set(
 				source.ino,
-				liveOverlayMetaTemplate(source, preservesHardlinks || !source.isFile() ? source.nlink : 1n),
+				liveOverlayMetaTemplate(source, preservesHardlinks || !source.isFile() ? source.nlink : 1n, thinkfsPhysical),
 			);
 			digestTemplates.set(rel, liveOverlayDigestTemplate(source));
 		}
 	}
-	return { original, cache: { modes, rowsByIno, digestTemplates, preservesHardlinks } };
+	return { original, cache: { modes, rowsByIno, digestTemplates, preservesHardlinks, thinkfsPhysical } };
 }
 async function canSynthesizeShieldOverlay(
 	sourceRoot: string,
@@ -6111,8 +6283,9 @@ async function preserveLiveOverlayMetadata(
 		}
 		const hit = cache.rowsByIno.get(stat.ino);
 		if (!hit) return undefined;
+		const physical = overlayPhysicalStats(hit.source, hit.physicalNlink, Boolean(cache.thinkfsPhysical));
 		return [
-			{ ...hit.source, dev: overlayDev, blksize: overlayBlksize, nlink: hit.physicalNlink } as BigIntStats,
+			{ ...physical, dev: overlayDev, blksize: overlayBlksize } as BigIntStats,
 			hit.source,
 			hit.isDir ? dirAtimePolicy : fileAtimePolicy,
 		];
@@ -7327,6 +7500,100 @@ function createOverlayStructureCapture(
 			: Object.freeze({ root: sandboxRoot, entries, complete });
 		previous = { upper, merged, listings, hasDeletions };
 		return merged;
+	};
+}
+/** Capture only ThinkFS-journaled changes on a mounted FUSE worktree without scanning unmodified directories. */
+function createThinkfsStructureCapture(
+	sandboxRoot: string,
+	{ baseline, device }: NonNullable<SandboxWorkspaceObservation["overlay"]>,
+	diffChanges: () => Promise<readonly ThinkfsDiffChange[]>,
+	allowExternalLinks = false,
+) {
+	const devicePrefix = `${device}:`;
+	const baselineSameDevice =
+		baseline.root === sandboxRoot &&
+		(() => {
+			for (const entry of baseline.entries.values()) {
+				if (entry.kind === "file" && entry.object) return entry.object.startsWith(devicePrefix);
+			}
+			return true;
+		})();
+	let projectedBase:
+		| {
+				readonly entries: ReadonlyMap<string, WorkspaceStructureEntry>;
+				readonly complete: boolean;
+		  }
+		| undefined;
+	const getProjectedBase = () => {
+		if (projectedBase) return projectedBase;
+		if (baselineSameDevice) return (projectedBase = { entries: baseline.entries, complete: baseline.complete });
+		const projected = new Map<string, WorkspaceStructureEntry>();
+		for (const [name, entry] of baseline.entries) {
+			projected.set(
+				name,
+				entry.kind === "file" && entry.object
+					? { ...entry, object: `${device}:${entry.object.split(":")[1]}` }
+					: entry,
+			);
+		}
+		const snap = workspaceStructureSnapshot(sandboxRoot, projected, baseline.complete, undefined, allowExternalLinks);
+		return (projectedBase = { entries: snap.entries, complete: snap.complete });
+	};
+	return async (): Promise<WorkspaceStructureSnapshot> => {
+		const changes = (await diffChanges()).filter((item) => !isSnapshotExcluded(slash(item.path)));
+		const base = getProjectedBase();
+		if (changes.length === 0) {
+			return baselineSameDevice
+				? baseline
+				: Object.freeze({ root: sandboxRoot, entries: base.entries, complete: base.complete });
+		}
+		const entries = new Map(base.entries);
+		const refresh = new Set<string>();
+		const listings = new Map<string, ReadonlySet<string>>();
+		let aliasesAffected = false;
+		let dirListingsChanged = false;
+		for (const change of changes) {
+			const rel = path.normalize(change.path);
+			for (const name of workspaceAncestors(rel)) refresh.add(name);
+		}
+		await mapFilesystem([...refresh], async (resource) => {
+			const prior = entries.get(resource);
+			const captured = await captureFilesystemEntry(path.join(sandboxRoot, resource), "directory").catch((error) => {
+				if (!isMissing(error)) throw error;
+			});
+			const entry = captured
+				? captureWorkspaceStructureEntry(captured, resource ? [] : speculativeConfig().filesystem.excludes)
+				: undefined;
+			if (entry?.kind === "directory") {
+				listings.set(resource, new Set(captured?.entries?.map((child) => child.name)));
+				if (!prior || prior.kind !== "directory" || prior.entriesDigest !== entry.entriesDigest)
+					dirListingsChanged = true;
+			} else if (!entry && prior) {
+				dirListingsChanged = true;
+			}
+			if (
+				(prior?.kind === "file" && (prior.links > 1 || Boolean(prior.aliases?.length))) ||
+				(entry?.kind === "file" && (entry.links > 1 || Boolean(entry.aliases?.length)))
+			)
+				aliasesAffected = true;
+			if (entry) entries.set(resource, entry);
+			else entries.delete(resource);
+		});
+		if (dirListingsChanged) {
+			for (const name of entries.keys()) {
+				for (let current = name; current; current = path.dirname(current).replace(/^\.$/, "")) {
+					const listing = listings.get(path.dirname(current).replace(/^\.$/, ""));
+					if (listing && !listing.has(path.basename(current))) {
+						entries.delete(name);
+						break;
+					}
+				}
+			}
+		}
+		const complete = base.complete && entries.size - 1 <= speculativeConfig().filesystem.maxTreeEntries;
+		return aliasesAffected
+			? workspaceStructureSnapshot(sandboxRoot, entries, complete, undefined, allowExternalLinks)
+			: Object.freeze({ root: sandboxRoot, entries, complete });
 	};
 }
 async function assertCommitTarget(

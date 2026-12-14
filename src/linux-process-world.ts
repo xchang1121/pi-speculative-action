@@ -143,7 +143,20 @@ export function definedProcessEnvironment(environment: Readonly<Record<string, s
 }
 type HostProcessWorldOptions = Pick<
 	LinuxProcessExecutionWorldOptions,
-	"coordinator" | "backend" | "workspaceSandbox" | "tools" | "storeRoot" | "store" | "sandlockBinary" | "heldExecBinary" | "deniedPaths" | "driver"
+	| "coordinator"
+	| "backend"
+	| "workspaceSandbox"
+	| "tools"
+	| "storeRoot"
+	| "store"
+	| "sandlockBinary"
+	| "heldExecBinary"
+	| "deniedPaths"
+	| "driver"
+	| "overlayfsBinary"
+	| "fusermountBinary"
+	| "thinkfsBinary"
+	| "thinkfsStoreDir"
 >;
 /** Public Host route for finished, validated branches; it cannot observe or restore Actor processes. */
 export const createCompletedProcessExecutionWorld = (options: HostProcessWorldOptions): SpeculativeAgentExecutionWorld =>
@@ -178,12 +191,14 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 	const workspaceSandbox = suppliedWorkspace ?? new WorkspaceSandboxService();
 	const ownsWorkspaceSandbox = suppliedWorkspace === undefined;
 	workspaceSandbox.useContentStore(backend.store);
-	const { driver, overlayfsBinary, fusermountBinary } = options;
+	const { driver, overlayfsBinary, fusermountBinary, thinkfsBinary, thinkfsStoreDir } = options;
 	// Processes observe their inputs' times and inodes: an overlay over the workspace itself shows the Actor's own.
 	const workspaceOptions = {
 		driver,
 		overlayfsBinary,
 		fusermountBinary,
+		thinkfsBinary,
+		thinkfsStoreDir,
 		liveLower: true,
 	};
 	const operations = new WeakMap<

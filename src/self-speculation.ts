@@ -162,7 +162,9 @@ export class ActorForkPlanSource {
 							!entry.completed
 						) {
 							deactivateEntry(entry);
-							if (entry.runID) void Promise.resolve(turn.session.release(entry.runID)).catch(() => undefined);
+							if (entry.runID && effectByActionSig.get(entry.actionSig) !== "observation") {
+								void Promise.resolve(turn.session.release(entry.runID)).catch(() => undefined);
+							}
 						}
 					}
 				};

@@ -4123,7 +4123,7 @@ export class LinuxProcessReuseBackend {
 											? {
 													projectMetadata: (physical: string, stat: BigIntStats) =>
 														projection.isWorkspacePhysical(physical)
-															? session.workspace.projectMetadata!(stat)
+															? session.workspace.projectMetadata!(stat, physical)
 															: stat,
 												}
 											: {}),
@@ -5648,6 +5648,22 @@ async function captureDependencies(
 					}
 				}
 				continue;
+			}
+			if (
+				session.gitDirectory &&
+				(physical === path.join(session.gitDirectory, "index") ||
+					physical === path.join(session.gitDirectory, "index.lock"))
+			) {
+				continue;
+			}
+			if (!listed && containsAnyFilesystemPath(volatilePaths, physical)) {
+				let isHostRegularFile = false;
+				try {
+					isHostRegularFile = lstatSync(physical, { bigint: true }).isFile();
+				} catch {
+					isHostRegularFile = false;
+				}
+				if (!isHostRegularFile) continue;
 			}
 			const key = `${role}\0${physical}`;
 			const previous = hostPaths.get(key);

@@ -388,11 +388,24 @@ interface ArtifactReadLimits {
 	readonly maxStoredBytes: number;
 	readonly maxOpenChunks: number;
 }
+let processOpenArtifactDescriptors = 0;
+
 /** One verified content lease, shared by effect closures and input chunks. Linux owns objects; other adapters retain their existing byte images. */
 export class ArtifactReadView implements VerifiedArtifactClosure {
 	private storedBytes = 0;
 	private descriptors = 0;
 	private pendingDescriptors = 0;
+	private canPinDescriptor(): boolean {
+		return (
+			process.platform === "linux" &&
+			this.descriptors + this.pendingDescriptors < this.limits.maxOpenChunks &&
+			processOpenArtifactDescriptors + this.pendingDescriptors < this.limits.maxOpenChunks
+		);
+	}
+	private acquireDescriptor(): void {
+		this.descriptors++;
+		processOpenArtifactDescriptors++;
+	}
 	private readonly lifetime = new RuntimeLifecycleLane();
 	private readonly values = new Map<Sha256Digest, CachedArtifactValue>();
 	private readonly cas: ArtifactCAS;
@@ -486,7 +499,7 @@ export class ArtifactReadView implements VerifiedArtifactClosure {
 			return undefined;
 		}
 		this.checkBudget(reference);
-		if (entry.object) this.descriptors++;
+		if (entry.object) this.acquireDescriptor();
 		const committed: CachedArtifactValue = {
 			reference: Object.freeze({ ...reference }),
 			...entry,
@@ -525,8 +538,7 @@ export class ArtifactReadView implements VerifiedArtifactClosure {
 				return true;
 			}
 			this.checkBudget(reference);
-			const pin =
-				process.platform === "linux" && this.descriptors + this.pendingDescriptors < this.limits.maxOpenChunks;
+			const pin = this.canPinDescriptor();
 			if (!pin) {
 				this.commitValue(reference, { image: bytes });
 				return true;
@@ -564,9 +576,9 @@ export class ArtifactReadView implements VerifiedArtifactClosure {
 			if (supplied instanceof ArtifactReadView) {
 				if (supplied.has(reference)) {
 					const value = supplied.value(reference);
-					if (!value.object || this.descriptors + this.pendingDescriptors < this.limits.maxOpenChunks) {
+					if (!value.object || this.canPinDescriptor()) {
 						value.owners++;
-						if (value.object) this.descriptors++;
+						if (value.object) this.acquireDescriptor();
 						this.values.set(reference.digest, value);
 						this.storedBytes += reference.size;
 						return true;
@@ -602,14 +614,14 @@ export class ArtifactReadView implements VerifiedArtifactClosure {
 						if (!this.has(reference)) throw new Error("conflicting artifact size");
 						return true;
 					}
-					if (!cached.object || this.descriptors + this.pendingDescriptors < this.limits.maxOpenChunks) {
+					if (!cached.object || this.canPinDescriptor()) {
 						try {
 							this.checkBudget(reference);
 						} catch (error) {
 							if (--cached.owners === 0) void cached.object?.dispose().catch(() => {});
 							throw error;
 						}
-						if (cached.object) this.descriptors++;
+						if (cached.object) this.acquireDescriptor();
 						this.values.set(reference.digest, cached);
 						this.storedBytes += reference.size;
 						return true;
@@ -617,8 +629,7 @@ export class ArtifactReadView implements VerifiedArtifactClosure {
 					if (--cached.owners === 0) void cached.object?.dispose().catch(() => {});
 				}
 			}
-			const pin =
-				process.platform === "linux" && this.descriptors + this.pendingDescriptors < this.limits.maxOpenChunks;
+			const pin = this.canPinDescriptor();
 			if (pin) this.pendingDescriptors++;
 			let handle: FilesystemObjectHandle | undefined;
 			let snapshot: FileHandle | undefined;
@@ -765,6 +776,7 @@ export class ArtifactReadView implements VerifiedArtifactClosure {
 				[...this.values.values()].map((value) => (--value.owners ? undefined : value.object?.dispose())),
 			);
 			this.values.clear();
+			processOpenArtifactDescriptors = Math.max(0, processOpenArtifactDescriptors - this.descriptors);
 			this.descriptors = 0;
 			this.storedBytes = 0;
 			this.released?.();
