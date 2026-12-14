@@ -1251,14 +1251,14 @@ const LINUX_ERRNO_ENOENT = -2;
 const LINUX_ERRNO_ENOTDIR = -20;
 const LINUX_ERRNO_ENODATA = -61;
 const LINUX_ERRNO_EOPNOTSUPP = -95;
-const READONLY_PATH_XATTR_SYSCALLS = new Set(["getxattr", "lgetxattr", "listxattr", "llistxattr"]);
+const READONLY_XATTR_SYSCALLS = new Set(["getxattr", "lgetxattr", "fgetxattr", "listxattr", "llistxattr", "flistxattr"]);
 const unmodeled = new Set(
 	"splice tee fgetxattr flistxattr fremovexattr fsetxattr getxattr lgetxattr listxattr llistxattr lremovexattr lsetxattr removexattr setxattr".split(
 		" ",
 	),
 );
 function isUnmodeledSyscall(record: BinaryRecord): boolean {
-	if (READONLY_PATH_XATTR_SYSCALLS.has(record.name)) {
+	if (READONLY_XATTR_SYSCALLS.has(record.name)) {
 		if (
 			record.result === LINUX_ERRNO_ENODATA ||
 			record.result === LINUX_ERRNO_EOPNOTSUPP ||
@@ -1267,7 +1267,7 @@ function isUnmodeledSyscall(record: BinaryRecord): boolean {
 		) {
 			return false;
 		}
-		if ((record.name === "listxattr" || record.name === "llistxattr") && record.result === 0) {
+		if ((record.name === "listxattr" || record.name === "llistxattr" || record.name === "flistxattr") && record.result === 0) {
 			return false;
 		}
 		return true;

@@ -2138,11 +2138,18 @@ export class WorkspaceSandboxService {
 	}
 	acceptsCheckpoint(checkpoint: WorldCheckpoint, cwd: string): boolean {
 		const owned = this.checkpoints.get(checkpoint);
-		return (
-			!this.lifetime.sealed &&
-			!!owned &&
-			filesystemPathKey(owned.sourceRoot) === filesystemPathKey(path.resolve(cwd))
-		);
+		if (
+			this.lifetime.sealed ||
+			!owned ||
+			filesystemPathKey(owned.sourceRoot) !== filesystemPathKey(path.resolve(cwd))
+		)
+			return false;
+		// Uncommitted external changes live in a sibling process private branch that another world cannot see.
+		for (let current: WorkspaceCheckpoint | undefined = owned; current && !current.committed; current = current.parent) {
+			if (current.changes.some((change) => relativeFilesystemPath(current!.sourceRoot, change.target) === undefined))
+				return false;
+		}
+		return true;
 	}
 	checkpoint(checkpoint: WorldCheckpoint | undefined, cwd: string): WorkspaceCheckpoint | undefined {
 		if (checkpoint === undefined) return undefined;
@@ -4918,11 +4925,17 @@ export class WorkspaceSandboxService {
 			lineage.push(current);
 		}
 		for (const ancestor of lineage.reverse()) {
-			const changes = ownSandboxChanges(ancestor.changes, (name) => {
-				const relative = relativeFilesystemPath(ancestor.sourceRoot, name);
-				if (relative === undefined) throw new Error("checkpoint object escapes workspace");
-				return path.resolve(workspace.sandboxRoot, relative);
+			const workspaceChanges = ancestor.changes.filter((change) => {
+				const relative = relativeFilesystemPath(ancestor.sourceRoot, change.target);
+				if (relative === undefined) {
+					if (!ancestor.committed) throw new Error("checkpoint object escapes workspace");
+					return false;
+				}
+				return true;
 			});
+			const changes = ownSandboxChanges(workspaceChanges, (name) =>
+				path.resolve(workspace.sandboxRoot, relativeFilesystemPath(ancestor.sourceRoot, name)!),
+			);
 			// Allocation may precede commit: prove the resulting bytes, namespace, times and initialStructure
 			// before skipping an adopted root, and still record verified file states in baselineFrontier.
 			const verifiedCommitted = new Map<string, { readonly target: string; readonly hasAfter: boolean; readonly state: RegularFileState | undefined }>();

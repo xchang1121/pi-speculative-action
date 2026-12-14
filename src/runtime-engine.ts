@@ -498,6 +498,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 	private readonly actorExecuting = new Map<string, number>();
 	private readonly adoptedHandles = new Set<string>();
 	private readonly unadoptableKeys = new Map<string, { readonly id: string; readonly reason: string }>();
+	private readonly failedKeys = new Map<string, { readonly id: string; readonly reason: string }>();
 	private borrowedBytes = 0;
 	private sequence = 0;
 	private readonly hooks: LocalExecutionHooks<Output>;
@@ -830,12 +831,17 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		owner.work.start(timing.startedAt);
 		this.retain(owner, inputs, timing);
 	}
-	private rememberUnadoptable(key: string, id: string, reason: string) {
+	private rememberEpochKey(
+		map: Map<string, { readonly id: string; readonly reason: string }>,
+		key: string,
+		id: string,
+		reason: string,
+	) {
 		const max = this.limits().maxEntries;
 		if (!max) return;
-		this.unadoptableKeys.delete(key);
-		this.unadoptableKeys.set(key, { id, reason });
-		while (this.unadoptableKeys.size > max) this.unadoptableKeys.delete(this.unadoptableKeys.keys().next().value!);
+		map.delete(key);
+		map.set(key, { id, reason });
+		while (map.size > max) map.delete(map.keys().next().value!);
 	}
 	invalidateWorkspace(
 		options: {
@@ -850,6 +856,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 	): void {
 		const { key, branch, writtenPaths, beforeMs, abortExclusive, abortAll, exclude } = options;
 		this.unadoptableKeys.clear();
+		this.failedKeys.clear();
 		if (key) {
 			if ((this.hooks.effect?.(key) ?? key.semantics?.effect) === "observation" || branch?.effectFree) return;
 			this.adoptedHandles.clear();
@@ -929,7 +936,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 										for (const waitAbort of [...entry.actorWaitAborts]) waitAbort.abort();
 									}
 									if (!entry.parent && entry.key && entry.route.reuse === "exclusive_branch")
-										this.rememberUnadoptable(entry.key.key, entry.id, reason);
+										this.rememberEpochKey(this.unadoptableKeys, entry.key.key, entry.id, reason);
 									if (!entry.pins && !this.hasParentUsers(entry)) {
 										entry.work.controller.abort();
 									}
@@ -962,6 +969,15 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 				const failure = entry.unadoptable
 					? cause("freshness", "process_provenance_indeterminate", entry.unadoptable)
 					: cause("execution", "candidate_failed", errorDetail(error));
+				if (
+					!work.controller.signal.aborted &&
+					!entry.unadoptable &&
+					entry.key &&
+					!(error instanceof Error && error.message === "output_rejected") &&
+					!(error && typeof error === "object" && "code" in error && error.code === "ERR_RESOURCE_BUDGET")
+				) {
+					this.rememberEpochKey(this.failedKeys, `${entry.parent?.id ?? ""}\0${entry.key.key}`, entry.id, failure.code);
+				}
 				work.fail(failure, performance.now() - started);
 				this.hooks.event?.(
 					call,
@@ -1363,6 +1379,8 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 						return { status: "rejected", reason: "actor_executing" };
 					if (!base && !route.partialOutputs && route.reuse === "exclusive_branch" && this.unadoptableKeys.has(key.key))
 						return { status: "rejected", reason: "process_provenance_indeterminate" };
+					const knownFailed = this.failedKeys.get(`${base?.id ?? ""}\0${key.key}`);
+					if (knownFailed) return { status: "rejected", reason: knownFailed.reason };
 					const permission = await this.hooks.authorize(call, key, route, signal, false);
 					signal.throwIfAborted();
 					if (!permission.ok) return { status: "rejected", reason: permission.reason };
@@ -1713,6 +1731,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 	close() {
 		this.controller.abort();
 		this.unadoptableKeys.clear();
+		this.failedKeys.clear();
 		for (const handle of [...this.handles.values()]) this.release(handle.id);
 		for (const entry of this.running) entry.work.controller.abort();
 		return this.lifetime.close(async () => {
