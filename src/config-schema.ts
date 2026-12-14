@@ -487,9 +487,11 @@ export interface ExecutionRoutingSettings {
 	readonly primary?: boolean;
 	readonly nativeFallback?: boolean;
 }
+export type ExecutionBackendMode = "native" | "specd";
 export interface SpeculativeActionPackageSettings extends SpeculativeAgentSettingsInput {
 	readonly config?: SpeculativeConfigInput;
 	readonly draftModel?: string;
+	readonly executionBackend?: ExecutionBackendMode;
 	readonly executionStoreMaxEntries?: number;
 	readonly executionStoreMaxBytes?: number;
 	readonly executionRouting?: ExecutionRoutingSettings;

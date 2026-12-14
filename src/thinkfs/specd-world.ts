@@ -55,7 +55,13 @@ function above(dir: string): string[] {
 const RECONNECT_MS = 10_000;
 /** How long Execute waits for started speculations to reach specd. */
 const ANNOUNCE_WAIT_MS = 1_000;
-const SHELL_ENV = ["PATH", "LANG", "LC_ALL", "TERM"];
+const SHELL_ENV = [
+	"PATH", "LANG", "LC_ALL", "TERM",
+	"CARGO_HOME", "RUSTUP_HOME", "CARGO_NET_OFFLINE",
+	"GOPATH", "GOMODCACHE", "GOTOOLCHAIN", "GOPROXY",
+	"VIRTUAL_ENV", "CONDA_PREFIX", "npm_config_offline", "COREPACK_ENABLE_DOWNLOAD_PROMPT",
+	"PYTHONDONTWRITEBYTECODE", "SSL_CERT_FILE", "SSL_CERT_DIR",
+];
 /** specd refuses timeouts over a day, which Pi accepts (drafters predict milliseconds as seconds): cap them alike for speculation and Actor. */
 const MAX_TIMEOUT_MS = 86_400_000;
 
@@ -253,7 +259,7 @@ export class SpecdWorkspace {
 			}
 			const env = Object.fromEntries(SHELL_ENV.flatMap(name => this.env[name] ? [[name, this.env[name]!]] : []));
 			const info = await this.client.open({
-				workspace: this.cwd, mounts: toolchainMounts(this.env.PATH ?? "", [this.cwd, specdDataDirectory(this.env)], this.env.HOME),
+				workspace: this.cwd, mounts: toolchainMounts(this.env.PATH ?? "", [this.cwd, specdDataDirectory(this.env)], this.env.HOME, this.env),
 				env, shell: this.shell, network: this.env.PI_SPEC_SPECD_NETWORK !== "0", onDiverged: this.onDiverged,
 			});
 			this.session = info.session;
