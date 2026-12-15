@@ -395,7 +395,7 @@ export function createDrafterPlanSource(
 						turn.signal,
 						"drafter:" + turn.startInput.turnID + ":" + index,
 						0, undefined,
-						index === 0,
+						true,
 						undefined,
 						count,
 						count > 1 ? rootBatchID : undefined,
@@ -413,6 +413,8 @@ export function createDrafterPlanSource(
 				type: "toolCall" as const, id: callID ?? ("peer:" + index), name: key.tool, arguments: { ...(input ?? key.input) },
 			}));
 			const obs = peers.map((p, i) => privateObservation(calls[i]!, p.output, p.key));
+			const maxBranches = clampCandidateLimit(turn.settings.candidateLimit ?? DEFAULTS.candidateLimit);
+			const count = source === "actor_preview" ? maxBranches : 1;
 			await continueFrom(
 				turn,
 				calls,
@@ -423,7 +425,7 @@ export function createDrafterPlanSource(
 				undefined,
 				undefined,
 				refutedSignals,
-				1,
+				count,
 			);
 		},
 	};
