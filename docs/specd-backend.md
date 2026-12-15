@@ -1,6 +1,9 @@
-# `specd` 执行后端指南（配置、复用边界与排障）
+# `specd` 执行后端指南（可选后端、复用边界与排障）
 
-本文档说明 `pi-speculative-action` 使用 `specd` 唯一执行后端时的推荐配置、三层 Bash 复用与缓存边界、离线/镜像部署方式，以及 Linux / WSL2 环境的排障方法。
+> [!NOTE]
+> 默认运行模式下，`pi-speculative-action` 直接使用内置的**原生透明计算缓存 + ThinkFS / OverlayFS / eBPF** 执行后端（详见 [README](../README.md) 与 [透明计算缓存与 ThinkFS 架构文档](./transparent-cache-architecture.md)）。当显式设置 `PI_SPEC_BACKEND=specd`、`PI_SPEC_SPECD` 或配置 `executionBackend: "specd"` 时，才会切换到本文所述的外部 `specd` 守护进程后端。
+
+本文档说明显式启用 `specd` 执行后端时的推荐配置、三层 Bash 复用与缓存边界、离线/镜像部署方式，以及 Linux / WSL2 环境的排障方法。
 
 ---
 
