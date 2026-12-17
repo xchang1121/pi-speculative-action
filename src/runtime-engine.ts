@@ -1528,7 +1528,6 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 	/** Execute is authoritative. Only wait for the matching Speculate stream if Execute reported a hit. */
 	private async backendHit(backend: string, callID: string, entries: Entry<Output>[], signal: AbortSignal) {
 		if (!this.hooks.servedActor?.(backend, callID)) return;
-		const deadline = performance.now() + 2000;
 		for (;;) {
 			const matches = entries.filter(entry => candidateBranch(entry)?.servedTo?.(callID));
 			const first = matches[0]?.work.execution;
@@ -1551,8 +1550,8 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 				};
 			}
 			const running = entries.filter(entry => entry.work.execution.status === "running");
-			if (!running.length || performance.now() >= deadline) return;
-			const done = await waitForCompletion(Promise.race(running.map(entry => entry.work.completion)), signal, deadline - performance.now());
+			if (!running.length) return;
+			const done = await waitForCompletion(Promise.race(running.map(entry => entry.work.completion)), signal);
 			if (done.status !== "completed") return;
 		}
 	}
@@ -1577,7 +1576,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 				const waiting = this.admitting.get(key.key);
 				if (waiting?.size) {
 					for (const item of [...waiting]) item.abortCapacityWait?.();
-					await waitForCompletion(Promise.all([...waiting].map(item => item.promise)), signal, 1000);
+					await waitForCompletion(Promise.all([...waiting].map(item => item.promise)), signal);
 				}
 			}
 			const actorEffect = key && (this.hooks.effect?.(key) ?? key.semantics?.effect);

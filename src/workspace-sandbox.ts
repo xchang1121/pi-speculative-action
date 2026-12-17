@@ -1820,24 +1820,10 @@ function isRelatimeDisarmed(stat: BigIntStats, policy: number, nowSec: bigint): 
 }
 // Internal staging files are excluded from the captured workspace.
 const SANDBOX_STAGING_FILE_PREFIX = ".pi-speculative-";
-const WORKSPACE_SANDBOX_CACHE_POLICY = Object.freeze({
-	maxWatchers: 8,
-	maxSourceBaselines: 4,
-	maxBaselinePoolChain: 6,
-	maxIncrementalDirtyEntries: 256,
-	maxSettledBaselineBytes: 128 * 1024 * 1024,
-	maxSettledFileBytes: 16 * 1024 * 1024,
-	maxSettledBaselineEntries: 16384,
-	maxStagedLiveOverlays: 5,
-	maxConcurrentLiveOverlayStagers: 2,
-	maxThinkfsStagedLiveOverlays: 1,
-	maxThinkfsConcurrentLiveOverlayStagers: 1,
-	atimeShieldMaxTotalBytes: 128 * 1024 * 1024,
-	atimeShieldMaxFileBytes: 1024 * 1024,
-	maxAtimeShieldLayers: 3,
-	syncMaterializeDirectMaxBytes: 524288,
-	syncMaterializeAsyncChunkMaxBytes: 65536,
-});
+const SANDBOX_MAX_BASELINES = 4;
+const SANDBOX_MAX_CHAIN_DEPTH = 4;
+const SANDBOX_MAX_INCREMENTAL_DIRTY = 256;
+const sandboxMemoryBudgetBytes = () => Math.max(speculativeConfig().filesystem.chunkBytes, Math.floor(speculativeConfig().filesystem.maxTreeBytes / 4));
 const SHIELD_ATIME_DISARM_LEAD_SECONDS = 2;
 interface ShieldedOverlayEntry {
 	shieldStat: BigIntStats;
@@ -2017,7 +2003,7 @@ export class WorkspaceSandboxService {
 		}
 		const shared = new ResourceVersionManager(sourceRoot);
 		this.watchers.set(watchKey, shared);
-		if (this.watchers.size > WORKSPACE_SANDBOX_CACHE_POLICY.maxWatchers) {
+		if (this.watchers.size > SANDBOX_MAX_BASELINES * 2) {
 			const oldestKey = this.watchers.keys().next().value!;
 			this.watchers.get(oldestKey)?.retire();
 			this.watchers.delete(oldestKey);
@@ -2179,9 +2165,10 @@ export class WorkspaceSandboxService {
 		  }
 		| undefined
 	> {
-		const maxBaselineBytes = Math.min(maxBytes, WORKSPACE_SANDBOX_CACHE_POLICY.maxSettledBaselineBytes);
-		const maxFileBytes = Math.min(maxBaselineBytes, WORKSPACE_SANDBOX_CACHE_POLICY.maxSettledFileBytes);
-		const maxEntries = WORKSPACE_SANDBOX_CACHE_POLICY.maxSettledBaselineEntries;
+		const fsCfg = speculativeConfig().filesystem;
+		const maxBaselineBytes = Math.min(maxBytes, sandboxMemoryBudgetBytes());
+		const maxFileBytes = Math.min(maxBaselineBytes, fsCfg.maxReadBytes);
+		const maxEntries = fsCfg.maxTreeEntries;
 		if (
 			!this.baseline ||
 			this.baseline.pool.closed ||
@@ -3412,14 +3399,8 @@ export class WorkspaceSandboxService {
 				else this.stagedOverlays.delete(watchKey);
 			}
 		}
-		const maxStaged =
-			overlayOpts.driver === "thinkfs"
-				? WORKSPACE_SANDBOX_CACHE_POLICY.maxThinkfsStagedLiveOverlays
-				: WORKSPACE_SANDBOX_CACHE_POLICY.maxStagedLiveOverlays;
-		const maxStagers =
-			overlayOpts.driver === "thinkfs"
-				? WORKSPACE_SANDBOX_CACHE_POLICY.maxThinkfsConcurrentLiveOverlayStagers
-				: WORKSPACE_SANDBOX_CACHE_POLICY.maxConcurrentLiveOverlayStagers;
+		const maxStaged = overlayOpts.driver === "thinkfs" ? 1 : SANDBOX_MAX_BASELINES;
+		const maxStagers = Math.min(2, maxStaged);
 		const ready = this.stagedOverlays.get(watchKey)?.length ?? 0;
 		let active = this.stagingInFlight.get(watchKey) ?? 0;
 		if (active >= maxStagers || ready + active >= maxStaged) return;
@@ -3648,7 +3629,7 @@ export class WorkspaceSandboxService {
 			},
 		};
 		this.sourceBaselines.set(watchKey, stored);
-		if (this.sourceBaselines.size > WORKSPACE_SANDBOX_CACHE_POLICY.maxSourceBaselines) {
+		if (this.sourceBaselines.size > SANDBOX_MAX_BASELINES) {
 			const oldestKey = this.sourceBaselines.keys().next().value!;
 			this.invalidateStagedOverlays(oldestKey);
 			const evicted = this.sourceBaselines.get(oldestKey);
@@ -3667,7 +3648,7 @@ export class WorkspaceSandboxService {
 			return undefined;
 		const watched = versions.changesSince(cachedBaseline.baselineCursor);
 		if (!watched.uncertain && watched.paths.length === 0) return "unchanged";
-		if (watched.uncertain || watched.paths.length > WORKSPACE_SANDBOX_CACHE_POLICY.maxIncrementalDirtyEntries)
+		if (watched.uncertain || watched.paths.length > SANDBOX_MAX_INCREMENTAL_DIRTY)
 			return undefined;
 		const dirtyDirSet = new Set<string>();
 		const dirtyFileSet = new Set<string>();
@@ -3697,7 +3678,7 @@ export class WorkspaceSandboxService {
 				dirtyFileSet.add(rel);
 			}
 		}
-		if (dirtyDirSet.size + dirtyFileSet.size > WORKSPACE_SANDBOX_CACHE_POLICY.maxIncrementalDirtyEntries)
+		if (dirtyDirSet.size + dirtyFileSet.size > SANDBOX_MAX_INCREMENTAL_DIRTY)
 			return undefined;
 		return dirtyDirSet.size || dirtyFileSet.size
 			? { dirtyDirs: [...dirtyDirSet], dirtyFiles: [...dirtyFileSet] }
@@ -4504,7 +4485,7 @@ export class WorkspaceSandboxService {
 			} else if (
 				baselineUsable &&
 				typeof baselineScan === "object" &&
-				cachedBaseline.pools.length < WORKSPACE_SANDBOX_CACHE_POLICY.maxBaselinePoolChain
+				cachedBaseline.pools.length < SANDBOX_MAX_CHAIN_DEPTH
 			) {
 				registerBaselineRefresh();
 				await acquireNextBaselineCursor();
@@ -5240,7 +5221,7 @@ class AtimeShieldRecyclePool {
 	}
 	recycle(shield: LiveOverlayAtimeShield, original: ReadonlyMap<string, BigIntStats>): void {
 		if (this.closed) return;
-		const limit = WORKSPACE_SANDBOX_CACHE_POLICY.atimeShieldMaxTotalBytes;
+		const limit = sandboxMemoryBudgetBytes();
 		for (const [rel, entry] of shield.entries) {
 			if (entry.isDir || !entry.shieldPath) continue;
 			const src = original.get(rel);
@@ -5287,7 +5268,7 @@ async function extendSharedAtimeShield(
 	signal?: AbortSignal,
 	pool?: AtimeShieldRecyclePool,
 ): Promise<SharedLiveOverlayAtimeShield | undefined> {
-	if (!LINUX_O_NOATIME || prior.roots.length >= WORKSPACE_SANDBOX_CACHE_POLICY.maxAtimeShieldLayers) return undefined;
+	if (!LINUX_O_NOATIME || prior.roots.length >= SANDBOX_MAX_CHAIN_DEPTH) return undefined;
 	const removedFiles: string[] = [];
 	for (const rel of removed) {
 		if (!prior.paths.has(rel)) continue;
@@ -5295,7 +5276,7 @@ async function extendSharedAtimeShield(
 		if (!prev || prev.isDir) return undefined;
 		removedFiles.push(rel);
 	}
-	const maxFileBytes = BigInt(WORKSPACE_SANDBOX_CACHE_POLICY.atimeShieldMaxFileBytes);
+	const maxFileBytes = BigInt(speculativeConfig().filesystem.chunkBytes);
 	const subset = new Set<string>();
 	const forcePaths = new Set<string>();
 	const updatedDirs: [string, ShieldedOverlayEntry][] = [];
@@ -5433,7 +5414,8 @@ async function prepareLiveOverlayAtimeShield(
 ): Promise<LiveOverlayAtimeShield | undefined> {
 	if (!LINUX_O_NOATIME) return undefined;
 	const candidates: [string, BigIntStats][] = [];
-	const maxFileBytes = BigInt(WORKSPACE_SANDBOX_CACHE_POLICY.atimeShieldMaxFileBytes);
+	const maxFileBytes = BigInt(speculativeConfig().filesystem.chunkBytes);
+	const maxShieldBytes = sandboxMemoryBudgetBytes();
 	const consider = (resource: string, stat: BigIntStats) => {
 		const forced = forcePaths?.has(resource) === true;
 		if (
@@ -5464,7 +5446,7 @@ async function prepareLiveOverlayAtimeShield(
 	let totalBytes = 0;
 	for (const entry of candidates) {
 		const size = Number(entry[1].size);
-		if (totalBytes + size > WORKSPACE_SANDBOX_CACHE_POLICY.atimeShieldMaxTotalBytes) continue;
+		if (totalBytes + size > maxShieldBytes) continue;
 		selected.push(entry);
 		totalBytes += size;
 	}
@@ -6652,7 +6634,7 @@ async function scanSourceBaselineChanges(
 		if ((!relative && (!current || !current.isDirectory())) || entry.kind === "symlink" || entry.kind === "unsupported")
 			return "full";
 		(entry.kind === "directory" ? dirtyDirs : dirtyFiles).push(relative);
-		if (dirtyDirs.length + dirtyFiles.length > WORKSPACE_SANDBOX_CACHE_POLICY.maxIncrementalDirtyEntries) return "full";
+		if (dirtyDirs.length + dirtyFiles.length > SANDBOX_MAX_INCREMENTAL_DIRTY) return "full";
 	}
 	return dirtyDirs.length || dirtyFiles.length ? { dirtyDirs, dirtyFiles } : "unchanged";
 }
@@ -8181,12 +8163,13 @@ async function materializeWorkspaceTree(
 	};
 	const asyncPrimaryFiles: typeof primaryFiles = [];
 	if (process.platform === "linux") {
+		const syncDirectMaxBytes = speculativeConfig().filesystem.chunkBytes;
 		const fileSlice = createEventLoopSlice(signal);
 		for (const item of primaryFiles) {
 			const yieldPromise = fileSlice();
 			if (yieldPromise) await yieldPromise;
 			const { target, mode, content } = item;
-			if (content.byteLength <= WORKSPACE_SANDBOX_CACHE_POLICY.syncMaterializeDirectMaxBytes) {
+			if (content.byteLength <= syncDirectMaxBytes) {
 				const direct =
 					content.byteLength === 0
 						? undefined
@@ -8208,15 +8191,6 @@ async function materializeWorkspaceTree(
 			asyncPrimaryFiles,
 			async ({ target, mode, content }) => {
 				signal?.throwIfAborted();
-				if (
-					process.platform === "linux" &&
-					content.byteLength <= WORKSPACE_SANDBOX_CACHE_POLICY.syncMaterializeAsyncChunkMaxBytes
-				) {
-					const block = content.byteLength > 0 ? await readContent(content, 0, content.byteLength) : undefined;
-					signal?.throwIfAborted();
-					writeExclusiveSync(target, mode, block);
-					return;
-				}
 				await using handle = await open(target, "wx", mode);
 				await writeContent(handle, content);
 			},

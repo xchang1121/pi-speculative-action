@@ -9,15 +9,15 @@ import { asRecord, BoundedRecencyMap, relativeFilesystemPath, slash, stableStrin
 import { SourceRequestSuppressed, type SpeculativeActionSettings } from "./settlement.ts";
 
 const PATTERN_ID_HASH_LENGTH = 16;
-const TEXT_PROBE_BYTES = 512;
 
 function isLikelyTextFile(target: string): boolean {
 	if (!statSync(target, { throwIfNoEntry: false })?.isFile()) return false;
+	const probeBytes = speculativeConfig().search.imageSniffBytes;
 	let fd: number | undefined;
 	try {
 		fd = openSync(target, "r");
-		const probe = Buffer.allocUnsafe(TEXT_PROBE_BYTES);
-		const bytes = readSync(fd, probe, 0, TEXT_PROBE_BYTES, 0);
+		const probe = Buffer.allocUnsafe(probeBytes);
+		const bytes = readSync(fd, probe, 0, probeBytes, 0);
 		return !probe.subarray(0, bytes).includes(0);
 	} catch {
 		return false;
@@ -343,6 +343,16 @@ export function createPatternPlanSource({
 		connect: (runtime) => runtime.subscribe({
 			actor_observed: async (event: AgentRuntimeEvents["actor_observed"]) => {
 				const { settings, data, consumeInput, action, tool, concrete, output, order } = event;
+				const policy = policyFor(settings);
+				const turn = generators.get(event.startInput);
+				const isMutation = actionSemantics.definition(tool)?.effect === "workspace_mutation";
+				if (!settings.enabled || !policy.enabled) {
+					if (isMutation) {
+						if (turn) emittedByTurn.delete(turn);
+						(await resolveStore()).invalidateFiles(sessionID);
+					}
+					return;
+				}
 				let batch = turns.get(consumeInput.turnID);
 				if (!batch) turns.set(consumeInput.turnID, (batch = new Map()));
 				batch.set(order, makeEvent(
@@ -350,15 +360,13 @@ export function createPatternPlanSource({
 					data.patternIdentities?.[tool] ?? action?.semantics?.patternIdentity,
 					action?.schemaHash ?? data.schemaHashes[tool], data.tools.has(tool),
 				));
-				const turn = generators.get(event.startInput);
 				const store = await resolveStore();
-				if (actionSemantics.definition(tool)?.effect === "workspace_mutation") {
+				if (isMutation) {
 					if (turn) emittedByTurn.delete(turn);
 					store.invalidateFiles(sessionID);
 				}
-				const policy = policyFor(settings);
 				const contSignal = turn ? (turn.continuationSignal ?? turn.signal) : undefined;
-				if (!turn || contSignal?.aborted || !settings.enabled || !policy.enabled) return;
+				if (!turn || contSignal?.aborted) return;
 				await emit(turn, store.predictAfterBatch(sessionID, orderedBatch(batch), data.schemaHashes, policy, undefined, data.patternIdentities), "pattern:" + consumeInput.turnID + ":after");
 			},
 			turn_started: ({ startInput }) => { turns.delete(startInput.turnID); },

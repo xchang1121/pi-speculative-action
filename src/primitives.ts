@@ -77,7 +77,7 @@ export function sha256Digest(value: string | Uint8Array): Sha256Digest {
 }
 /** The same digest; large content is hashed on the thread pool, leaving the event loop free. */
 export const sha256DigestAsync = async (value: Uint8Array): Promise<Sha256Digest> =>
-	value.byteLength < speculativeConfig().filesystem.asyncHashThresholdBytes
+	value.byteLength < speculativeConfig().filesystem.directoryReadBytes
 		? sha256Digest(value)
 		: `sha256:${Buffer.from(await webcrypto.subtle.digest("SHA-256", value)).toString("hex")}`;
 export function digestObject(value: unknown): Sha256Digest {

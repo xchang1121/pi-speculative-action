@@ -133,7 +133,6 @@ export const DEFAULT_SPECULATIVE_CONFIG = deepFreeze({
 		maxRequestBytes: 4 * 1024 * 1024,
 		maxCaptureBytes: 512 * 1024 * 1024,
 		maxCapturedOutputBytes: 32 * 1024 * 1024,
-		outputChunkBytes: 1024 * 1024,
 		learnedLaunches: 64,
 		diagnosticReasons: 4,
 	},
@@ -146,7 +145,6 @@ export const DEFAULT_SPECULATIVE_CONFIG = deepFreeze({
 		maxWindowsLeaseRequests: 64,
 		timestampRestoreBatch: 1024,
 		utilityOutputBytes: 4 * 1024 * 1024,
-		asyncHashThresholdBytes: 65536,
 		timestampQuietByFilesystem: {
 			"0xef53": 100,
 			"0x58465342": 100,
@@ -163,14 +161,11 @@ export const DEFAULT_SPECULATIVE_CONFIG = deepFreeze({
 		overlayExitMs: 2000,
 		diagnosticBytes: 16384,
 		overlayRequests: 32,
-		overlayResolved: 8,
-		overlayDegraded: 16,
 		overlayNegativeMs: 30000,
 		overlayPollMs: 2,
 		concurrency: 12,
 		timestampQuietMs: 2000,
 		clockAdvanceTimeoutMs: 2000,
-		clockPollMs: 1,
 		maxDigestEntries: 65536,
 		maxSymlinkDepth: 40,
 		stabilityAttempts: 3,
@@ -195,9 +190,6 @@ export const DEFAULT_SPECULATIVE_CONFIG = deepFreeze({
 		maxCertificates: 4096,
 		maxBytes: 2 * 1024 * 1024 * 1024,
 		sqliteTimeoutMs: 1000,
-		sqliteRetryInitialMs: 1,
-		sqliteRetryMaxMs: 16,
-		sqliteRetryMultiplier: 2,
 		maxRecordBytes: 8 * 1024 * 1024,
 	},
 	search: {
@@ -233,8 +225,6 @@ export const DEFAULT_SPECULATIVE_CONFIG = deepFreeze({
 		inputDistanceRange: 1024,
 		resourceCacheMaxEntries: 512,
 		resourceCacheMaxBytes: 268435456,
-		preparedOperations: 128,
-		preparedCommands: 16,
 		sourceFailureCharacters: 200,
 	},
 });
@@ -279,9 +269,6 @@ const positiveFields = new Set([
 	"subcomputation.maxPendingRequests",
 	"subcomputation.socketTimeoutMs",
 	"storage.sqliteTimeoutMs",
-	"storage.sqliteRetryInitialMs",
-	"storage.sqliteRetryMaxMs",
-	"storage.sqliteRetryMultiplier",
 ]);
 const resolvedConfigs = new WeakSet<object>([DEFAULT_SPECULATIVE_CONFIG]);
 export function resolveSpeculativeConfig(input?: SpeculativeConfigInput): SpeculativeConfig {
@@ -348,8 +335,7 @@ export function resolveSpeculativeConfig(input?: SpeculativeConfigInput): Specul
 		return value;
 	};
 	const config = copy(input, DEFAULT_SPECULATIVE_CONFIG, "") as SpeculativeConfig;
-	const { storage, filesystem, nativeBuild } = config;
-	if (storage.sqliteRetryInitialMs > storage.sqliteRetryMaxMs) fail("storage.sqliteRetryMaxMs");
+	const { filesystem, nativeBuild } = config;
 	if (nativeBuild.domainValues < 8 || nativeBuild.domainValues * 8 + 16 > 2147483647)
 		fail("nativeBuild.domainValues");
 	if (nativeBuild.domainRingBytes < 4096 || Math.log2(nativeBuild.domainRingBytes) % 1)

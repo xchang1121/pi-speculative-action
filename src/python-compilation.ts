@@ -162,7 +162,7 @@ export class PythonImportStep implements TrustedSubcomputeStep {
 		const exited = new Promise<void>((resolve) => child.once("close", () => resolve()));
 		const lines = createInterface({ input: child.stdout, crlfDelay: Infinity })[Symbol.asyncIterator]();
 		const receive = async () => {
-			const timeout = setTimeout(() => child.kill("SIGKILL"), 5000).unref();
+			const timeout = setTimeout(() => child.kill("SIGKILL"), speculativeConfig().subcomputation.socketTimeoutMs).unref();
 			try {
 				const line = await lines.next();
 				if (line.done) throw new Error("python_compiler_closed");

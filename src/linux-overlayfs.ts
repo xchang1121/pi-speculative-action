@@ -26,7 +26,6 @@ import {
 import { waitForCompletion } from "./runtime-lifecycle.ts";
 const OVERLAY_OPTIONS_EPOCH = "fuse-overlayfs-lazy-hardlinks-cow";
 const KERNEL_OVERLAY_OPTIONS_EPOCH = "kernel-overlayfs-noatime-xino-index-userxattr";
-const OVERLAY_UNMOUNT_MAX_BACKOFF_MS = 100;
 const OVERLAY_ATIME_PROBE_EPOCH_SECONDS = 1_000_000_000;
 export interface LinuxOverlayfsOptions {
 	readonly overlayfsBinary?: string;
@@ -84,7 +83,7 @@ export class LinuxOverlayfsCapabilityRegistry {
 		speculativeConfig().filesystem.overlayRequests,
 	);
 	private readonly resolved = new BoundedRecencyMap<string, LinuxOverlayfsCapabilityCacheEntry>(
-		speculativeConfig().filesystem.overlayResolved,
+		speculativeConfig().filesystem.overlayRequests,
 	);
 	private readonly degraded = new Map<string, string>();
 	private disabled?: string | Error;
@@ -144,10 +143,9 @@ export class LinuxOverlayfsCapabilityRegistry {
 		if (this.disabled) return;
 		const key = availableCapabilityKey(capability);
 		const disabled = `fuse-overlayfs driver disabled: ${detail}`;
-		if (!this.degraded.has(key) && this.degraded.size >= speculativeConfig().filesystem.overlayDegraded) {
-			this.disable(
-				`fuse-overlayfs registry disabled after ${speculativeConfig().filesystem.overlayDegraded + 1} driver degradations`,
-			);
+		const limit = speculativeConfig().filesystem.overlayRequests;
+		if (!this.degraded.has(key) && this.degraded.size >= limit) {
+			this.disable(`fuse-overlayfs registry disabled after ${limit + 1} driver degradations`);
 			return;
 		}
 		this.degraded.set(key, disabled);
@@ -463,8 +461,9 @@ async function startLinuxOverlayfs(
 						return true;
 					} catch (error) {
 						if (retryBusy && isBusyError(error) && performance.now() < deadline) {
-							await new Promise<void>((resolve) => setTimeout(resolve, delay));
-							delay = Math.min(OVERLAY_UNMOUNT_MAX_BACKOFF_MS, delay * 2);
+							const remaining = deadline - performance.now();
+							await new Promise<void>((resolve) => setTimeout(resolve, Math.min(delay, remaining)));
+							delay *= 2;
 							continue;
 						}
 						if (retryBusy && isBusyError(error)) {

@@ -6435,7 +6435,7 @@ async function runSpawn(
 		capturedBytes += value.length;
 		const previous = output.at(-1);
 		const coalesce =
-			previous?.fd === fd && previous.data.byteLength + value.byteLength <= limits.outputChunkBytes;
+			previous?.fd === fd && previous.data.byteLength + value.byteLength <= speculativeConfig().filesystem.chunkBytes;
 		if (
 			capturedBytes > limits.maxCapturedOutputBytes ||
 			(!coalesce && output.length >= limits.maxOutputEvents)
@@ -6695,7 +6695,7 @@ async function captureActorDependencies(
 			const dedupKey =
 				input.role === "metadata"
 					? `m\0${input.path}\0${input.followSymlinks}\0${input.fields?.join(",") ?? ""}\0${input.digest}`
-					: `p\0${input.path}\0${input.role}\0${Boolean(input.listed)}`;
+					: `p\0${input.path}\0${input.role}\0${Boolean(input.listed)}\0${input.lookupFailure ?? ""}`;
 			if (seenInputs.has(dedupKey)) continue;
 			seenInputs.add(dedupKey);
 			relevant.push({ input, dedupKey, observedPath });
@@ -6708,6 +6708,39 @@ async function captureActorDependencies(
 			const inspected = await collectSymlinkPrefixes.inspect(input.path);
 			const items = [...inspected.links];
 			let sharedComputation: TimelineInterval | undefined;
+			const appendRegularFile = async (target: string, statInfo: BigIntStats, role: DependencyRole) => {
+				if (containsAnyFilesystemPath(deniedPaths, target))
+					throw new Error(`actor_denied_input:${target}`);
+				const file = files?.get(target);
+				if (file && sameFilesystemIdentity(statInfo, file.stat)) {
+					items.push({
+						kind: "file",
+						path: target,
+						role,
+						contentDigest: file.content ? contentDigest(file.content) : (`sha256:${file.hash}` as Sha256Digest),
+						metadataDigest: filesystemMetadataDigest(statInfo),
+					});
+					if (file.shared) sharedComputation = file.computation;
+				} else {
+					items.push(
+						(await captureHostObjectDependency(target, target, role, false, statInfo, view, {
+							signal,
+							maxFileBytes: settings.maxCaptureBytes,
+						}))!,
+					);
+				}
+			};
+			if (inspected.blockedBy || inspected.enotdir) {
+				if (input.role === "metadata" || input.lookupFailure !== "ENOTDIR" || !inspected.blockedBy)
+					throw new Error(`actor_path_blocked:${input.path}`);
+				const blocked = inspected.blockedBy;
+				if (!blocked.stat.isFile()) throw new Error(`actor_special_input:${blocked.path}`);
+				const target = blocked.resolvedPath ?? (await view.realpath(blocked.path));
+				const contentAddressed = await captureContentAddressedDependency(target, "input", view, settings);
+				if (contentAddressed) items.push(contentAddressed);
+				else await appendRegularFile(target, blocked.stat, "input");
+				return { items, sharedComputation };
+			}
 			const contentAddressed = await captureContentAddressedDependency(observedPath, input.role, view, settings);
 			if (contentAddressed) {
 				items.push(contentAddressed);
@@ -6719,7 +6752,7 @@ async function captureActorDependencies(
 			let resolvedPath: string | undefined;
 			let leafConfirmedMissing = false;
 			if (leaf && leaf.stat === null && input.path === observedPath) {
-				// lstat on the exact canonical path already returned ENOENT/ENOTDIR (not a dangling symlink).
+				// lstat on the exact canonical path already returned ENOENT (not a dangling symlink).
 				info = undefined;
 				leafConfirmedMissing = true;
 			} else if (leaf?.stat && !leaf.stat.isSymbolicLink() && (input.path === observedPath || !follow)) {
@@ -6771,26 +6804,7 @@ async function captureActorDependencies(
 				);
 			} else if (info.isFile()) {
 				const target = resolvedPath ?? (await view.realpath(input.path));
-				if (containsAnyFilesystemPath(deniedPaths, target))
-					throw new Error(`actor_denied_input:${target}`);
-				const file = files?.get(target);
-				if (file && sameFilesystemIdentity(info, file.stat)) {
-					items.push({
-						kind: "file",
-						path: target,
-						role: input.role,
-						contentDigest: file.content ? contentDigest(file.content) : (`sha256:${file.hash}` as Sha256Digest),
-						metadataDigest: filesystemMetadataDigest(info),
-					});
-					if (file.shared) sharedComputation = file.computation;
-				} else {
-					items.push(
-						(await captureHostObjectDependency(target, target, input.role, false, info, view, {
-							signal,
-							maxFileBytes: settings.maxCaptureBytes,
-						}))!,
-					);
-				}
+				await appendRegularFile(target, info, input.role);
 			} else throw new Error(`actor_special_input:${input.path}`);
 			return { items, sharedComputation };
 		};

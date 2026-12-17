@@ -1067,7 +1067,7 @@ export async function advanceFilesystemClock(
 		deadline ??= performance.now() + speculativeConfig().filesystem.clockAdvanceTimeoutMs;
 		if (performance.now() >= deadline)
 			throw new Error(`filesystem change clock did not advance: boundary=${boundary}, clock=${current}`);
-		await new Promise<void>((resolve) => setTimeout(resolve, speculativeConfig().filesystem.clockPollMs));
+		await new Promise<void>((resolve) => setTimeout(resolve, 1));
 	}
 }
 /** File digests by kernel identity and change times (userspace cannot set a ctime). An entry is trusted once the file's last change
@@ -1363,8 +1363,6 @@ export async function openFilesystemFile(
 		throw error;
 	}
 }
-/** Upper bound for the synchronous Linux file capture fast path (avoids async event-loop yield stalls). */
-const CAPTURE_SYNC_FAST_PATH_MAX_BYTES = 2n * 1024n * 1024n;
 /** Pin and hash one file, verifying its final identity before cache publication or transfer. */
 export async function captureStableFile(
 	target: string,
@@ -1384,18 +1382,19 @@ export async function captureStableFile(
 	signal?.throwIfAborted();
 	const takenAtMs = Date.now();
 	const verifyPath = observed?.verifyPath !== false;
+	const syncMaxBytes = BigInt(speculativeConfig().filesystem.chunkBytes);
 	if (
 		view.isNativeFastStat &&
 		process.platform === "linux" &&
 		(process.arch === "x64" || process.arch === "arm64") &&
-		(!observed?.stat || (observed.stat.isFile() && observed.stat.size <= CAPTURE_SYNC_FAST_PATH_MAX_BYTES))
+		(!observed?.stat || (observed.stat.isFile() && observed.stat.size <= syncMaxBytes))
 	) {
 		let binding: FilesystemObjectHandle | undefined = await view.pin(target, !verifyPath);
 		let dataFd: number | undefined;
 		try {
 			const before = fstatSync(binding.fd, { bigint: true });
 			if (!before.isFile()) throw new Error("not_regular_file");
-			if (before.size <= CAPTURE_SYNC_FAST_PATH_MAX_BYTES) {
+			if (before.size <= syncMaxBytes) {
 				if (observed?.stat && !sameFilesystemIdentity(observed.stat, before))
 					throw new FilesystemCaptureChangedError("file_changed_during_capture");
 				const beforePath = verifyPath ? (observed?.realPath ?? (await view.realpath(target))) : target;

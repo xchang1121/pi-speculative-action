@@ -825,16 +825,8 @@ function assembleAgentExecutionHost(
 			recordIds?.add(id);
 			remembered.delete(id);
 			remembered.set(id, { key, binding });
-			if (
-				remembered.size >
-				Math.min(currentSettings.resourceCacheMaxEntries, speculativeConfig().runtime.preparedOperations)
-			)
+			if (remembered.size > currentSettings.resourceCacheMaxEntries)
 				forgetRemembered(remembered.keys().next().value!);
-		}
-		const commands = new Set([...remembered.values()].map((row) => row.key.key));
-		if (commands.size > speculativeConfig().runtime.preparedCommands) {
-			const oldest = commands.values().next().value;
-			for (const [id, row] of remembered) if (row.key.key === oldest) forgetRemembered(id);
 		}
 	};
 	const local: LocalExecutionSession<ToolSettlement> | undefined = options.executionSession
@@ -1699,12 +1691,13 @@ function assembleAgentExecutionHost(
 						actorEffect === "workspace_mutation" && action
 							? action.resources.map((r) => path.resolve(action.resourceRoot ?? options.cwd, r))
 							: undefined;
-					if (shouldPrewarm || toolsForPrep) {
+					const shouldPrepare = Boolean(currentSettings.prepareObservedOperations && toolsForPrep && remembered.size);
+					if (shouldPrewarm || shouldPrepare) {
 						const prepTurnID = callState?.turnID ?? "";
 						setImmediate(() => {
 							if (closed) return;
 							if (shouldPrewarm) void executionGateway.prewarm(options.cwd);
-							if (toolsForPrep) {
+							if (shouldPrepare && toolsForPrep) {
 								void prepareOperations(
 									prepTurnID,
 									toolsForPrep,

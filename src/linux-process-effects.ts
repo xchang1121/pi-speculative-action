@@ -19,6 +19,7 @@ import {
 import {
 	containsAnyFilesystemPath,
 	containsFilesystemPath as pathContains,
+	hasErrorCode,
 	ignoreMissing,
 	slash,
 	stableEqual,
@@ -467,6 +468,12 @@ export interface SymlinkPrefixInspection {
 		readonly stat: BigIntStats | null;
 		readonly resolvedPath?: string;
 	};
+	readonly blockedBy?: {
+		readonly path: string;
+		readonly stat: BigIntStats;
+		readonly resolvedPath?: string;
+	};
+	readonly enotdir?: true;
 }
 
 export function createSymlinkPrefixCollector(view: FilesystemReadView, deniedPaths: readonly string[]) {
@@ -475,6 +482,7 @@ export function createSymlinkPrefixCollector(view: FilesystemReadView, deniedPat
 		readonly resolvedPath?: string;
 		readonly link?: DynamicDependency;
 		readonly resolvedLink?: string;
+		readonly enotdir?: true;
 	};
 	const prefixes = new Map<string, Promise<PrefixEntry>>();
 	const probeAt = (prefix: string): Promise<PrefixEntry> => {
@@ -484,13 +492,21 @@ export function createSymlinkPrefixCollector(view: FilesystemReadView, deniedPat
 				prefix,
 				(pending = view
 					.statWithPath(prefix, false)
-					.catch(ignoreMissing)
+					.catch((error: unknown): undefined | "enotdir" => {
+						if (hasErrorCode(error, "ENOENT")) return undefined;
+						if (hasErrorCode(error, "ENOTDIR")) return "enotdir";
+						throw error;
+					})
 					.then(async (result): Promise<PrefixEntry> => {
+						if (result === "enotdir") return { stat: null, enotdir: true };
 						if (!result) return { stat: null };
 						if (result.stat.isSymbolicLink()) {
 							const [link, resolvedLink] = await Promise.all([
 								captureSymlinkDependency(prefix, prefix, view),
-								view.realpath(prefix).catch(ignoreMissing),
+								view.realpath(prefix).catch((error: unknown) => {
+									if (hasErrorCode(error, "ENOENT") || hasErrorCode(error, "ENOTDIR")) return undefined;
+									throw error;
+								}),
 							]);
 							return { stat: result.stat, resolvedPath: result.resolvedPath, link, resolvedLink };
 						}
@@ -502,16 +518,37 @@ export function createSymlinkPrefixCollector(view: FilesystemReadView, deniedPat
 	const inspect = async (observedPathname: string): Promise<SymlinkPrefixInspection> => {
 		const links: DynamicDependency[] = [];
 		let prefix = path.parse(observedPathname).root;
+		const segments = observedPathname.slice(prefix.length).split(path.sep).filter(Boolean);
 		let leaf: PrefixEntry | undefined;
-		for (const segment of observedPathname.slice(prefix.length).split(path.sep).filter(Boolean)) {
-			prefix = path.join(prefix, segment);
+		let prev: PrefixEntry | undefined;
+		for (let i = 0; i < segments.length; i++) {
+			prefix = path.join(prefix, segments[i]!);
 			const entry = await probeAt(prefix);
+			if (entry.enotdir) {
+				if (prev?.resolvedLink) {
+					const target = await view.statWithPath(prev.resolvedLink, false).catch(ignoreMissing);
+					if (target && !target.stat.isDirectory() && !target.stat.isSymbolicLink()) {
+						return {
+							links,
+							blockedBy: { path: prev.resolvedLink, stat: target.stat, resolvedPath: target.resolvedPath },
+						};
+					}
+				}
+				return { links, enotdir: true };
+			}
 			leaf = entry;
+			if (entry.stat === null) break;
 			if (entry.link) {
 				if (entry.resolvedLink && containsAnyFilesystemPath(deniedPaths, entry.resolvedLink!))
 					throw new Error(`actor_denied_input:${entry.resolvedLink}`);
 				links.push(entry.link);
+			} else if (!entry.stat.isDirectory() && i < segments.length - 1) {
+				return {
+					links,
+					blockedBy: { path: prefix, stat: entry.stat, resolvedPath: entry.resolvedPath },
+				};
 			}
+			prev = entry;
 		}
 		return {
 			links,

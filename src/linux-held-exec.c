@@ -451,6 +451,18 @@ static int readonly_root(void) {
 }
 #endif
 
+/* openat2(RESOLVE_IN_ROOT) returns EAGAIN when a '..' component races with a
+ * concurrent rename or mount transition (man 2 openat2). */
+static int openat2_retry(int dirfd, const char *pathname, const struct open_how *how) {
+  for (int attempt = 0; attempt < PI_DOMAIN_UPDATE_ATTEMPTS; attempt++) {
+    int fd = (int)syscall(SYS_openat2, dirfd, pathname, how, sizeof(*how));
+    if (fd >= 0 || (errno != EINTR && errno != EAGAIN))
+      return fd;
+  }
+  errno = EAGAIN;
+  return -1;
+}
+
 /* Open a gate (0), bind its observer PID (>0), or release the parent ends (-1).
  * Thread-local state cannot lend one worker's launch to another callback. */
 static napi_value startup_bridge(napi_env env, napi_callback_info info) {
@@ -502,8 +514,7 @@ static napi_value startup_bridge(napi_env env, napi_callback_info info) {
       } else {
         struct open_how how = {.flags = le32toh(fields[1]) | O_CLOEXEC,
                                .resolve = RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS};
-        value =
-            syscall(SYS_openat2, (int32_t)le32toh(fields[0]), (char *)bytes + 8, &how, sizeof(how));
+        value = openat2_retry((int32_t)le32toh(fields[0]), (char *)bytes + 8, &how);
       }
     } else if (operation == -13) {
       if (length)
@@ -569,7 +580,7 @@ static napi_value startup_bridge(napi_env env, napi_callback_info info) {
       } else {
         struct open_how how = {.flags = open_flags | O_CLOEXEC,
                                .resolve = RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS};
-        int fd = (int)syscall(SYS_openat2, root_fd, path_ptr, &how, sizeof(how));
+        int fd = openat2_retry(root_fd, path_ptr, &how);
         if (fd < 0)
           value = -1;
         else {
@@ -643,10 +654,10 @@ static napi_value startup_bridge(napi_env env, napi_callback_info info) {
         return NULL;
       struct open_how how = {.flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOATIME,
                              .resolve = RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS};
-      int fd = (int)syscall(SYS_openat2, root_fd, path_ptr, &how, sizeof(how));
+      int fd = openat2_retry(root_fd, path_ptr, &how);
       if (fd < 0 && errno == EPERM) {
         how.flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC;
-        fd = (int)syscall(SYS_openat2, root_fd, path_ptr, &how, sizeof(how));
+        fd = openat2_retry(root_fd, path_ptr, &how);
       }
       if (fd < 0)
         value = -1;

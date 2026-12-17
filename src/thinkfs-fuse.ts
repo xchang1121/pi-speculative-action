@@ -4,16 +4,13 @@ import { access, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm } from "
 import os from "node:os";
 import path from "node:path";
 import { speculativeConfig } from "./config-schema.ts";
-import { hashExecutableFile } from "./filesystem-evidence.ts";
+import { hashExecutableFile, invalidateSharedFilesystemReadView } from "./filesystem-evidence.ts";
 import { BoundedRecencyMap, errorMessage, execHostFile, execHostText, resolveHostExecutable, speculativeTempDir } from "./primitives.ts";
 
 const THINKFS_EPOCH = "thinkfs-fuse-identity-blocks-v1";
 const THINKFS_PROBE_CONTENT = "packed-zstd";
 const THINKFS_PROBE_DURABILITY = "disposable";
 const THINKFS_DEFAULT_STORE_FALLBACK = "/mnt/verity/tmp";
-const THINKFS_MOUNT_WAIT_MS = 5000;
-const THINKFS_MOUNT_POLL_MS = 2;
-const THINKFS_UNMOUNT_MAX_BACKOFF_MS = 100;
 const THINKFS_SHORT_HASH_CHARS = 12;
 
 export interface ThinkfsCapabilityOptions {
@@ -143,13 +140,13 @@ async function waitForThinkfsMount(
 		signal?.throwIfAborted();
 		if ((await mountedAsThinkfs(mountRoot)) === mounted) return true;
 		if (performance.now() >= deadline) return false;
-		await new Promise<void>((resolve) => setTimeout(resolve, THINKFS_MOUNT_POLL_MS));
+		await new Promise<void>((resolve) => setTimeout(resolve, speculativeConfig().filesystem.overlayPollMs));
 	}
 }
 
 async function unmountThinkfsPath(mountRoot: string, fusermountBinary: string): Promise<void> {
 	const deadline = performance.now() + speculativeConfig().filesystem.overlayExitMs;
-	let delay = THINKFS_MOUNT_POLL_MS;
+	let delay = speculativeConfig().filesystem.overlayPollMs;
 	for (;;) {
 		if (!(await mountedAsThinkfs(mountRoot))) return;
 		try {
@@ -160,8 +157,9 @@ async function unmountThinkfsPath(mountRoot: string, fusermountBinary: string): 
 		} catch (error) {
 			const busy = /device or resource busy|ebusy/i.test(errorMessage(error));
 			if (busy && performance.now() < deadline) {
-				await new Promise<void>((resolve) => setTimeout(resolve, delay));
-				delay = Math.min(THINKFS_UNMOUNT_MAX_BACKOFF_MS, delay * 2);
+				const remaining = deadline - performance.now();
+				await new Promise<void>((resolve) => setTimeout(resolve, Math.min(delay, remaining)));
+				delay *= 2;
 				continue;
 			}
 			if (busy) {
@@ -272,8 +270,9 @@ export class ThinkfsCapabilityRegistry {
 
 	markDegraded(fingerprint: string, detail: string): void {
 		if (this.disabled) return;
-		if (!this.degraded.has(fingerprint) && this.degraded.size >= speculativeConfig().filesystem.overlayDegraded) {
-			this.disabled = `thinkfs driver disabled after ${speculativeConfig().filesystem.overlayDegraded + 1} degradations`;
+		const limit = speculativeConfig().filesystem.overlayRequests;
+		if (!this.degraded.has(fingerprint) && this.degraded.size >= limit) {
+			this.disabled = `thinkfs driver disabled after ${limit + 1} degradations`;
 			return;
 		}
 		this.degraded.set(fingerprint, `thinkfs driver disabled: ${detail}`);
@@ -573,8 +572,9 @@ export class ThinkfsStoreManager {
 				undefined,
 				input.signal,
 			);
-			const mounted = await waitForThinkfsMount(treeRoot, true, THINKFS_MOUNT_WAIT_MS, input.signal);
+			const mounted = await waitForThinkfsMount(treeRoot, true, speculativeConfig().filesystem.overlayReadyMs, input.signal);
 			if (!mounted) throw new Error(`ThinkFS FUSE mount did not appear at ${treeRoot}`);
+			invalidateSharedFilesystemReadView();
 		} catch (error) {
 			this.trackStoreBackground(store, this.removeBranch(store, branchName));
 			throw error;
@@ -610,9 +610,10 @@ export class ThinkfsStoreManager {
 						branchName,
 					]).catch(() => {});
 					await unmountThinkfsPath(treeRoot, store.fusermountBinary).catch(() => {});
-					if (!(await waitForThinkfsMount(treeRoot, false, THINKFS_MOUNT_WAIT_MS))) {
+					if (!(await waitForThinkfsMount(treeRoot, false, speculativeConfig().filesystem.overlayReadyMs))) {
 						throw new Error(`ThinkFS mount remained active at ${treeRoot}`);
 					}
+					invalidateSharedFilesystemReadView();
 				} finally {
 					store.activeMounts.delete(record);
 				}

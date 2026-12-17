@@ -2264,12 +2264,7 @@ function writeCertificate(database: DatabaseSync, certificate: ProcessProvenance
 }
 /** Native transactions recover on process exit. Busy acquisition yields; filesystem work stays asynchronous. */
 async function sqliteReady<T>(run: () => T, signal: AbortSignal): Promise<T> {
-	const policy = speculativeConfig().storage;
-	for (
-		let wait = policy.sqliteRetryInitialMs;
-		;
-		wait = Math.min(wait * policy.sqliteRetryMultiplier, policy.sqliteRetryMaxMs)
-	) {
+	for (let wait = 1; ; wait = Math.min(wait * 2, 16)) {
 		signal.throwIfAborted();
 		try {
 			return run();
