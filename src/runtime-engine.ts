@@ -1077,8 +1077,8 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 						(entry.work.execution.status === "running" && actor && entry.route.separateAuthoritative === true)
 					) {
 						if (
-							!this.hasPartialOutputs(entry) &&
-							(entry.unadoptable || match.kind === "exact") &&
+							((entry.unadoptable !== undefined && !entry.partialOnly) ||
+								(!this.hasPartialOutputs(entry) && match.kind === "exact")) &&
 							!this.hasParentUsers(entry)
 						)
 							entry.work.controller.abort();

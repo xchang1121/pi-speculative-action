@@ -1086,6 +1086,7 @@ export function traceTail(
 	const members = new Set<number>();
 	const pending = new Set<BinaryRecord>();
 	const blockingTaints = new Set<ProvenanceTaint>();
+	const netlinkSockets = new Set<string>();
 	const writtenPaths = new Set<string>();
 	const readPaths = new Set<string>();
 	const listedPaths = new Set<string>();
@@ -1239,9 +1240,24 @@ export function traceTail(
 			)
 				blockingTaints.add("unsupported_syscall");
 			if (ipcCalls.has(record.name)) blockingTaints.add("ipc");
+			if (ok && record.name === "socket" && record.args[0] === 16n) {
+				const ep = endpoint(record.file);
+				if (ep) netlinkSockets.add(ep);
+			}
+			const liveChannel = endpoint(record.anchors[0]);
+			const liveNetlink =
+				record.addressFamily === 16 || Boolean(liveChannel && netlinkSockets.has(liveChannel));
 			if (
-				(record.name === "socket" && record.args[0] !== 1n) ||
-				(record.name === "connect" && record.addressFamily !== undefined && record.addressFamily !== 1)
+				!liveNetlink &&
+				(((record.name === "connect" ||
+					record.name === "bind" ||
+					record.name === "sendto" ||
+					record.name === "sendmsg") &&
+					record.addressFamily !== undefined &&
+					record.addressFamily !== 1) ||
+					record.name === "listen" ||
+					record.name === "accept" ||
+					record.name === "accept4")
 			)
 				blockingTaints.add("network");
 			if (ok && isStat(record.name) && record.stat && record.paths?.length === 1) {
@@ -1709,6 +1725,8 @@ export async function observeExecution(
 	>();
 	const locks = new Map<string, boolean>();
 	const privateChannels = new Set<string>();
+	const unconnectedSockets = new Set<string>();
+	const netlinkSockets = new Set<string>();
 	const opened = new Map<string, string | undefined>();
 	const openedPaths = new Set<string>();
 	const createdDirs = new Set<string>();
@@ -1823,8 +1841,13 @@ export async function observeExecution(
 		const channel = endpoint(file) ?? (isStat(name) ? record.descriptorPath : undefined);
 		const destination = channel ? (options.outputEndpoints?.indexOf(channel) ?? -1) : -1;
 		if (name === "descriptor_read" || name === "descriptor_write") {
+			if (channel) unconnectedSockets.delete(channel);
 			if (name === "descriptor_read" && (destination >= 0 || (!options.outputEndpoints && (fd === 1 || fd === 2))))
 				streamMetadataObserved = true;
+			if (channel && netlinkSockets.has(channel)) {
+				taints.add("confinement_observation");
+				continue;
+			}
 			if (channel && !privateChannels.has(channel) && destination < 0 && fd > 2) {
 				taints.add((file!.mode & 0xf000) === 0xc000 ? "network" : "ipc");
 			} else if (file && (file.mode & 0xf000) === 0x8000 && !opened.has(objectKey(file)!)) {
@@ -1877,19 +1900,39 @@ export async function observeExecution(
 				continue;
 			}
 		}
-		if (
-			networkCalls.has(name) &&
-			!((name === "socket" || name === "socketpair") && args[0] === 1n) &&
-			!(socketQuery && (destination >= 0 || (result === -88 && file))) &&
-			!(
-				channel &&
-				privateChannels.has(channel) &&
-				!privateChannelBlockedCalls.has(name) &&
-				(name !== "sendto" || (args[4] === 0n && args[5] === 0n)) &&
-				(name !== "sendmsg" || args[5] === 0n)
-			)
-		)
-			taints.add("network");
+		if (name === "socket" && ok) {
+			const created = endpoint(record.file);
+			if (created) {
+				unconnectedSockets.add(created);
+				if (args[0] === 16n) netlinkSockets.add(created);
+			}
+		}
+		if (networkCalls.has(name) && name !== "socket") {
+			const isOptionProbe =
+				(name === "setsockopt" || name === "getsockopt") && Boolean(channel && unconnectedSockets.has(channel));
+			if (!isOptionProbe && channel) unconnectedSockets.delete(channel);
+			const isNetlink =
+				Boolean(channel && netlinkSockets.has(channel)) ||
+				((name === "bind" || name === "connect" || name === "sendto" || name === "sendmsg") &&
+					record.addressFamily === 16);
+			if (isOptionProbe) {
+				/* Probing/configuring an unconnected socket descriptor performs no network communication. */
+			} else if (isNetlink) {
+				taints.add("confinement_observation");
+			} else if (
+				!(name === "socketpair" && args[0] === 1n) &&
+				!(socketQuery && (destination >= 0 || (result === -88 && file))) &&
+				!(
+					channel &&
+					privateChannels.has(channel) &&
+					!privateChannelBlockedCalls.has(name) &&
+					(name !== "sendto" || (args[4] === 0n && args[5] === 0n)) &&
+					(name !== "sendmsg" || args[5] === 0n)
+				)
+			) {
+				taints.add("network");
+			}
+		}
 		if (ipcCalls.has(name)) taints.add("ipc");
 		if (signalPidCalls.has(name)) {
 			taints.add("pid_observation");

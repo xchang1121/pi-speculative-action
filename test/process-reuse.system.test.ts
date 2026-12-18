@@ -275,6 +275,54 @@ test.for([undefined, "/tmp/other/socket", "/tmp/pi-step-test/socket"])(
 	},
 );
 
+test("unconnected socket probes avoid network taint while netlink marks confinement_observation and inet connect marks network", async () => {
+	// 1. JVM-style socket(AF_INET6) + setsockopt(SO_REUSEPORT) without connect/bind/IO
+	{
+		const { tail, begin, finish, image, exit } = executionTrace();
+		image("/tools/probe");
+		const sock = begin(41, 1, [10, 1, 0], []); // socket(AF_INET6, SOCK_STREAM, 0)
+		finish(sock, 6, 101, 41, 0xc000);
+		finish(begin(54, 0x1001, [6, 1, 15], [], 41), 0); // setsockopt(6, SOL_SOCKET, SO_REUSEPORT)
+		exit();
+		const live = await tail.read();
+		expect(live.blockingTaints?.has("network")).toBe(false);
+		const obs = await observeExecution(tail, "/tools/probe", "/work");
+		expect(obs.taints).not.toContain("network");
+	}
+	// 2. Kernel-local AF_NETLINK interface query marks confinement_observation, not external network
+	{
+		const { frame, tail, begin, finish, image, exit } = executionTrace();
+		image("/tools/netlink");
+		const sock = begin(41, 1, [16, 3, 0], []); // socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE)
+		finish(sock, 7, 101, 42, 0xc000);
+		const bind = begin(49, 0x1001, [7], [], 42);
+		frame(22, bind, Buffer.from([16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
+		finish(bind, 0);
+		finish(begin(44, 0x1001, [7], [], 42), 20); // sendto
+		exit();
+		const live = await tail.read();
+		expect(live.blockingTaints?.has("network")).toBe(false);
+		const obs = await observeExecution(tail, "/tools/netlink", "/work");
+		expect(obs.taints).not.toContain("network");
+		expect(obs.taints).toContain("confinement_observation");
+	}
+	// 3. Actual AF_INET connect still taints network in both live tail and final observation
+	{
+		const { frame, tail, begin, finish, image, exit } = executionTrace();
+		image("/tools/client");
+		const sock = begin(41, 1, [2, 1, 0], []); // socket(AF_INET, SOCK_STREAM, 0)
+		finish(sock, 8, 101, 43, 0xc000);
+		const conn = begin(42, 0x1001, [8], [], 43);
+		frame(22, conn, Buffer.from([2, 0, 1, 187, 1, 1, 1, 1]));
+		finish(conn, 0);
+		exit();
+		const live = await tail.read();
+		expect(live.blockingTaints?.has("network")).toBe(true);
+		const obs = await observeExecution(tail, "/tools/client", "/work");
+		expect(obs.taints).toContain("network");
+	}
+});
+
 test("distinguishes adding a sibling from removing and restoring a pathname binding", async () => {
 	const { tail, begin, finish, image, frame, exit } = executionTrace();
 	finish(begin(257, 0x1021, [-100, 0, 0], ["input"]), 3); finish(begin(257, 0x1021, [-100, 0, 65], ["output"]), 4);
