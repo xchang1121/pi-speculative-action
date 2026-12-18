@@ -5101,6 +5101,11 @@ async function captureDependencies(
 		}
 	}
 	const changed = new Set(effects.effects.map((effect) => effect.logicalPath));
+	const changedParents = new Set<string>();
+	for (const target of changed) {
+		const parentDir = path.dirname(target);
+		if (pathContains(session.sourceRoot, parentDir)) changedParents.add(parentDir);
+	}
 	const checkpointWritten = new Set<string>();
 	for (const rel of session.workspace.checkpointModified?.() ?? []) {
 		const target = path.resolve(session.sourceRoot, rel);
@@ -5780,6 +5785,7 @@ async function captureDependencies(
 	const rebased = (
 		await mapFilesystem([...new Set(runs.flatMap((run) => run.dependencies))], atStart)
 	).flatMap((dependency) => dependency ?? (add(undefined, "start_state_unavailable"), []));
+	const parentPrestateTargets = new Set<string>();
 	for (const [identity, dependency] of dependencies)
 		if (!dependency && !rebased.some((dependency) => dynamicDependencyIdentity(dependency) === identity)) {
 			const target = afterWriteMetadataTargets.get(identity);
@@ -5788,14 +5794,20 @@ async function captureDependencies(
 				target &&
 				accepted.includes("clock") &&
 				accepted.includes("confinement_observation") &&
-				(changed.has(target) || external.before.get(target) !== undefined)
+				(changed.has(target) || changedParents.has(target) || external.before.get(target) !== undefined)
 			) {
-				// Self-written outputs already have their prestate bound by effects/external.before;
-				// stat() after write only observes clock timestamps and sandbox device/inode identity.
+				if (changedParents.has(target) && !changed.has(target)) parentPrestateTargets.add(target);
+				// Self-written outputs (and workspace parent directories mutated by creating/removing them)
+				// have their prestate bound by effects/external.before; stat() after write only observes
+				// clock timestamps and sandbox device/inode identity.
 				taints.add("clock");
 				taints.add("confinement_observation");
 			} else add(undefined, `metadata_after_write:${identity}`);
 		}
+	for (const target of parentPrestateTargets) {
+		const physical = session.projection.toPhysical(target);
+		if (physical) add(await workspaceDependency(physical, target, "input", false));
+	}
 	if (session.gitDirectory) {
 		const gitWrites = written.filter((name) => name === ".git" || name.startsWith(".git/"));
 		if (gitWrites.length) {

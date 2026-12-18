@@ -12,7 +12,8 @@ import {
 } from "../src/filesystem-evidence.ts";
 import * as observer from "../src/execution-observer.ts";
 import os from "node:os";
-import { loadOutputEvents } from "../src/linux-process-effects.ts";
+import { PI_ACTION_SEMANTICS } from "../src/action-semantics.ts";
+import { loadOutputEvents, sensitivePaths } from "../src/linux-process-effects.ts";
 import { systemHost } from "./agent-system-fixture.ts";
 import { createLinuxProcessBenchmark, textOutput } from "./linux-process-fixture.ts";
 import { executionRecords, observeExecution, traceTail, writesWithin, type ExecutionObservation } from "../src/execution-observer.ts";
@@ -767,3 +768,138 @@ test("multi-key planner lookup shares dependency observations and fails fast acr
 	// Shared observation cache must never re-read shared.txt across staleExact, staleBytes, and freshBytes.
 	expect(plan.lookup.filesRead).toBeLessThanOrEqual(2);
 });
+
+
+test("sensitivePaths omits absent configured credential paths while preserving existing and explicit denied paths", async () => {
+	const root = await directories.create();
+	const existingCred = path.join(root, "existing-cred");
+	const absentCred = path.join(root, "absent-cred");
+	const explicitMissing = path.join(root, "explicit-missing");
+	const storeRoot = path.join(root, "store");
+	await writeFile(existingCred, "secret");
+	const cfg = resolveSpeculativeConfig({
+		processReuse: {
+			sensitivePaths: [existingCred, absentCred],
+		},
+	});
+	const denied = withSpeculativeConfig(cfg, () => sensitivePaths(storeRoot, [explicitMissing]));
+	expect(denied).toContain(path.resolve(storeRoot));
+	expect(denied).toContain(path.resolve(existingCred));
+	expect(denied).toContain(path.resolve(explicitMissing));
+	expect(denied).not.toContain(path.resolve(absentCred));
+});
+
+test("observeExecution marks stat on a parent directory after child mutation as afterWrite", async () => {
+	const root = "/work/repo";
+	const journal: any[] = [
+		{
+			pid: 42,
+			name: "mkdirat",
+			args: [-100n, 0n, 0o755n],
+			result: 0,
+			at: 1,
+			operands: ["sub/target"],
+			anchors: [],
+			resolved: [],
+			layout: 0,
+			paths: ["/work/repo/sub/target"],
+		},
+		{
+			pid: 42,
+			name: "newfstatat",
+			args: [-100n, 0n, 0n, 0n],
+			result: 0,
+			at: 2,
+			operands: ["sub"],
+			anchors: [],
+			resolved: [],
+			layout: 0,
+			paths: ["/work/repo/sub"],
+			stat: {
+				digest: sha256Digest("post-mkdir-stat"),
+				nonAtimeDigest: sha256Digest("post-mkdir-nonatime"),
+				atimeNs: 200n,
+				fields: ["mode", "uid", "gid", "size", "mtimeNs", "ctimeNs"],
+			},
+		},
+	];
+	const fakeTrace: any = {
+		records: [{ pid: 42, lines: journal }],
+		journal: () => journal,
+		read: async () => ({
+			records: [{ pid: 42, lines: journal }],
+			writes: [],
+			blockingTaints: [],
+			metadataChangedPaths: [],
+			readPaths: new Set(),
+			listedPaths: new Set(),
+			writtenPaths: new Set(),
+			unsafe: false,
+			complete: true,
+		}),
+	};
+	const obs = await observeExecution(fakeTrace, "/bin/sh", root, {
+		execution: { pid: 42, start: 0 },
+		roots: [root],
+	});
+	const subMeta = obs.paths.find((entry) => entry.role === "metadata" && entry.path === "/work/repo/sub");
+	expect(subMeta).toBeDefined();
+	expect(subMeta && "afterWrite" in subMeta && subMeta.afterWrite).toBe(true);
+});
+
+test.skipIf(process.platform !== "linux")(
+	"speculative bash resolves .. across mounted workspace boundary and validates parent stat after child mkdir",
+	async () => {
+		const fixture = await createLinuxProcessBenchmark("pi-dotdot-", "in_memory", {}, os.homedir());
+		onTestFinished(() => fixture.dispose());
+		await mkdir(path.join(fixture.workspace, "sub"), { recursive: true });
+		await writeFile(path.join(fixture.workspace, "WORKSPACE_MARKER"), "ok");
+		const cfg = resolveSpeculativeConfig({
+			processReuse: {
+				replayAcceptedTaints: [
+					"clock",
+					"random",
+					"pid_observation",
+					"descriptor_observation",
+					"confinement_observation",
+				],
+			},
+		});
+		await withSpeculativeConfig(cfg, async () => {
+			const { executionFingerprint } = await fixture.prepare();
+			const runRaw = async (command: string, id: string) => {
+				const args = { command };
+				const action = PI_ACTION_SEMANTICS.buildKey("bash", args, fixture.workspace, "dotdot", {
+					fingerprint: executionFingerprint,
+					context: fixture.invocation(args),
+				})!;
+				return fixture.world.speculation.execute({
+					cwd: fixture.workspace,
+					tool: fixture.tool,
+					toolName: "bash",
+					args,
+					action,
+					callID: id,
+					signal: new AbortController().signal,
+					executionScope: { sessionID: "dotdot", turnID: id },
+				});
+			};
+			const dotdot = await runRaw("stat ../WORKSPACE_MARKER 2>&1 || true", "dotdot-1");
+			try {
+				const out = JSON.stringify((dotdot as any).output);
+				expect(out).toContain("No such file or directory");
+				const v = await dotdot.validate();
+				expect(v.status, JSON.stringify(v)).toBe("valid");
+			} finally {
+				await dotdot.dispose();
+			}
+			const childDir = await runRaw("mkdir -p sub/out && stat sub >/dev/null", "dotdot-2");
+			try {
+				const v = await childDir.validate();
+				expect(v.status, JSON.stringify(v)).toBe("valid");
+			} finally {
+				await childDir.dispose();
+			}
+		});
+	},
+);

@@ -1740,7 +1740,15 @@ export async function observeExecution(
 		if (mapped.get(name) !== "executable") mapped.set(name, role);
 		failures.set(name, failures.has(name) && failures.get(name) !== failure ? undefined : failure);
 	};
+	const writtenParents = new Set<string>();
+	const markParent = (name: string) => {
+		const dir = path.posix.dirname(name);
+		writtenParents.add(dir);
+		const localDir = relative(dir);
+		if (localDir !== undefined) writtenParents.add(localDir);
+	};
 	const mutation = (name: string) => {
+		markParent(name);
 		if (ephemeral?.has(name)) return;
 		const local = relative(name);
 		if (local !== undefined) written.add(local);
@@ -2127,7 +2135,12 @@ export async function observeExecution(
 			for (const path of paths) {
 				if (ephemeral?.has(path)) continue;
 				const key = [path, followSymlinks, record.stat.fields?.join(",")].join("\0");
-				const afterWrite = external.has(path) || written.has(relative(path) ?? "\0");
+				const relPath = relative(path);
+				const afterWrite =
+					external.has(path) ||
+					(relPath !== undefined && written.has(relPath)) ||
+					writtenParents.has(path) ||
+					(relPath !== undefined && writtenParents.has(relPath));
 				const before = metadata.get(key);
 				if (afterWrite && before) continue;
 				const alreadyNonAtime =

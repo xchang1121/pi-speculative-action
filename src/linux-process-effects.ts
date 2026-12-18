@@ -1,4 +1,4 @@
-import type { BigIntStats } from "node:fs";
+import { lstatSync, type BigIntStats } from "node:fs";
 import { link, lstat, mkdir, open, readFile, rm, rmdir, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -559,11 +559,24 @@ export function createSymlinkPrefixCollector(view: FilesystemReadView, deniedPat
 	return Object.assign(collect, { inspect });
 }
 
+function sensitivePathExistsSync(target: string): boolean {
+	try {
+		lstatSync(target);
+		return true;
+	} catch (error) {
+		// Fail closed on EACCES/EPERM; only omit paths proven absent (ENOENT/ENOTDIR),
+		// which remain guarded by absence dependencies and producer confinement fingerprints.
+		return !hasErrorCode(error, "ENOENT") && !hasErrorCode(error, "ENOTDIR");
+	}
+}
+
 export function sensitivePaths(storeRoot: string, additional: readonly string[] | undefined) {
 	const home = os.homedir();
-	const credentials = speculativeConfig().processReuse.sensitivePaths.map((name) =>
-		name.startsWith("~/") ? path.join(home, name.slice(2)) : path.resolve(name),
-	);
+	const credentials = speculativeConfig()
+		.processReuse.sensitivePaths.map((name) =>
+			name.startsWith("~/") ? path.join(home, name.slice(2)) : path.resolve(name),
+		)
+		.filter(sensitivePathExistsSync);
 	return Object.freeze([
 		...new Set(
 			[storeRoot, ...credentials, ...(additional ?? [])]
