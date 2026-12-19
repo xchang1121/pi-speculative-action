@@ -59,6 +59,8 @@ export interface ExecutionObservation {
 	readonly unsupportedSyscallsTruncated?: true;
 	/** Workspace paths, relative to it, the traced processes created, removed, renamed or opened to write. */
 	readonly written?: readonly string[];
+	/** Paths where a write-intent syscall failed with EROFS or EACCES. */
+	readonly deniedWrites?: readonly string[];
 	/** Paths outside the workspace it wrote, which a private branch took. */
 	readonly external?: readonly string[];
 	/** Parent directories outside the workspace mutated by creating/removing/renaming children in the sandbox. */
@@ -2043,6 +2045,7 @@ export async function observeExecution(
 		return path.posix.relative(root, name);
 	};
 	const written = new Set<string>();
+	const deniedWrites = new Set<string>();
 	const external = new Set<string>();
 	const sinks = new Map<string, BigIntStats | undefined>();
 	const mapped = new Map<string, DependencyRole>();
@@ -2452,6 +2455,7 @@ export async function observeExecution(
 			(confinedCalls.has(name) ||
 				result === -1 ||
 				result === -13 ||
+				result === -30 ||
 				(name === "prctl" && args[0] !== 15n && args[0] !== 16n && args[0] !== 0x53564d41n) ||
 				((name === "prlimit64" || name === "getrlimit") && args[name === "prlimit64" ? 1 : 0] === 4n && ok))
 		)
@@ -2630,9 +2634,11 @@ export async function observeExecution(
 				: paths?.length === 1 && !writesFile(record) && result === -2
 					? "ENOENT"
 					: undefined;
+		const writeDenied = writesFile(record) && (result === -30 || result === -13);
 		if (name === "fcntl" || name === "flock" || name === "fsync" || name === "fdatasync" || name === "statfs" || name === "fstatfs") continue;
 		for (const file of paths ?? []) {
 			if (ephemeral?.has(file)) continue;
+			if (writeDenied) deniedWrites.add(file);
 			add(file, isExec(name) ? "executable" : "input", failure);
 			if (
 				(result === -39 || result === -17) &&
@@ -2728,6 +2734,7 @@ export async function observeExecution(
 		...(relatimeMetadataChanges.length ? { relatimeMetadataChanges } : {}),
 		...(hasRelatimeFallbacks() ? { relatimeMetadataFallbacks } : {}),
 		written: [...written].sort(),
+		...(deniedWrites.size ? { deniedWrites: [...deniedWrites].sort() } : {}),
 		external: [...external].sort(),
 		...(() => {
 			const parents = [...writtenParents].filter((dir) => dir.startsWith("/") && relative(dir) === undefined).sort();

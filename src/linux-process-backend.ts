@@ -540,17 +540,21 @@ function isGitIndexPath(gitDirectory: string | undefined, hostPath: string): boo
 	return hostPath === path.posix.join(gitDirectory, "index") || hostPath === path.posix.join(gitDirectory, "index.lock");
 }
 function hasExcludedSegment(relativePath: string, excludes: readonly string[]): boolean {
-	if (!relativePath || !excludes.length) return false;
-	for (const segment of excludes) {
-		if (
-			relativePath === segment ||
-			relativePath.startsWith(`${segment}/`) ||
-			relativePath.endsWith(`/${segment}`) ||
-			relativePath.includes(`/${segment}/`)
-		)
-			return true;
+	return firstExcludedPrefix(relativePath, excludes) !== undefined;
+}
+function firstExcludedPrefix(relativePath: string, excludes: readonly string[]): string | undefined {
+	if (!relativePath || !excludes.length) return undefined;
+	const segments = relativePath.split(/[\\/]/);
+	const index = segments.findIndex((segment) => excludes.includes(segment));
+	return index >= 0 ? segments.slice(0, index + 1).join(path.sep) : undefined;
+}
+function pathEntryExists(target: string): boolean {
+	try {
+		lstatSync(target);
+		return true;
+	} catch {
+		return false;
 	}
-	return false;
 }
 function relativeUnderNormalizedRoot(root: string, prefix: string, rawPath: string): string | undefined {
 	if (rawPath === root) return "";
@@ -2641,10 +2645,10 @@ export class LinuxProcessReuseBackend {
 		const producer = speculativeProducerProof(ready, deniedPaths, POLICY_ID);
 		const nestedProducer = speculativeProducerProof(ready, deniedPaths, LEAF_POLICY_ID);
 		const controller = new AbortController();
-		const gitDirectory = await lstat(path.join(sourceRoot, ".git")).then(
-			(info) => (info.isDirectory() ? path.join(sourceRoot, ".git") : undefined),
-			() => undefined,
-		);
+		const gitDirectory = await Promise.all([
+			lstat(path.join(sourceRoot, ".git")).catch(() => undefined),
+			lstat(path.join(input.workspace.sandboxRoot, ".git")).catch(() => undefined),
+		]).then(([src, sb]) => (src?.isDirectory() && sb?.isDirectory() ? path.join(sourceRoot, ".git") : undefined));
 		const privateWork = path.join(processRoot, "private", "work");
 		await mkdir(privateWork, { recursive: true });
 		const tmpStage = await mkdtemp(path.join("/var/tmp", "pi-spec-ns-"));
@@ -4583,7 +4587,23 @@ export class LinuxProcessReuseBackend {
 							transactionalEffects: true,
 						},
 						validation: {
-							resolvePath: (logicalPath) => projection.toPhysical(logicalPath),
+							resolvePath: (logicalPath) => {
+								if (session?.gitDirectory && pathContains(session.gitDirectory, logicalPath)) return logicalPath;
+								const physical = projection.toPhysical(logicalPath);
+								if (session && physical && projection.isWorkspacePhysical(physical)) {
+									const rel = relativeFilesystemPath(session.workspace.sandboxRoot, physical);
+									const excludedPrefix = rel
+										? firstExcludedPrefix(rel, session.workspace.observationExcludes)
+										: undefined;
+									if (
+										excludedPrefix &&
+										(pathEntryExists(path.join(session.sourceRoot, excludedPrefix)) ||
+											pathEntryExists(path.join(session.workspace.sandboxRoot, excludedPrefix)))
+									)
+										return undefined;
+								}
+								return physical;
+							},
 							acceptedTaints: acceptedReplayTaints(),
 							...(session
 								? {
@@ -5533,6 +5553,7 @@ async function captureDependencies(
 	const observed = observations.flatMap((part) => part.paths);
 	const locks = observations.flatMap((part) => part.locks ?? []);
 	const written = observations.flatMap((part) => part.written ?? []);
+	const deniedWriteRawPaths = new Set(observations.flatMap((part) => part.deniedWrites ?? []));
 	// Original versions belong to the transaction; a later pathname is never its input source.
 	const captureBefore = sharedWalk(async (relative: string) => {
 		const structure = snapshot.entries.get(relative);
@@ -5560,6 +5581,19 @@ async function captureDependencies(
 		role: DependencyRole,
 		listed = true,
 	) => {
+		const relative = relativeFilesystemPath(snapshot.root, physical);
+		const excludedPrefix = relative
+			? firstExcludedPrefix(relative, session.workspace.observationExcludes)
+			: undefined;
+		if (excludedPrefix) {
+			const hostExcluded = path.join(session.sourceRoot, excludedPrefix);
+			if (
+				pathEntryExists(hostExcluded) ||
+				pathEntryExists(path.join(session.workspace.sandboxRoot, excludedPrefix))
+			)
+				return undefined;
+			return captureAbsenceDependency(hostExcluded, slash(hostExcluded), false, [], undefined, hostReads);
+		}
 		const entry = await before(physical);
 		return snapshotDependency(
 			logical,
@@ -5813,7 +5847,7 @@ async function captureDependencies(
 		if (
 			!physical ||
 			relative === undefined ||
-			session.workspace.observationExcludes.includes(relative.split(path.sep)[0]!)
+			hasExcludedSegment(relative, session.workspace.observationExcludes)
 		)
 			return dependency.kind === "metadata" ? stripExternalAtime(dependency) : dependency;
 		const entry = snapshot.entries.get(relative);
@@ -5943,6 +5977,16 @@ async function captureDependencies(
 					!inRepository && pathContains(session.sourceRoot, next)
 						? session.projection.toPhysical(next)
 						: undefined;
+				const workspaceRel = physical ? relativeFilesystemPath(snapshot.root, physical) : undefined;
+				const excludedPrefix = workspaceRel
+					? firstExcludedPrefix(workspaceRel, session.workspace.observationExcludes)
+					: undefined;
+				if (
+					excludedPrefix &&
+					(pathEntryExists(path.join(session.sourceRoot, excludedPrefix)) ||
+						pathEntryExists(path.join(session.workspace.sandboxRoot, excludedPrefix)))
+				)
+					return undefined;
 				const captured =
 					!physical && !containsAnyFilesystemPath(volatilePaths, next)
 						? await hostEntry(next).catch((error: unknown) => {
@@ -6088,7 +6132,7 @@ async function captureDependencies(
 			const inWorkspace =
 				Boolean(depPhysical) &&
 				rel !== undefined &&
-				!session.workspace.observationExcludes.includes(rel.split(path.sep)[0]!);
+				!hasExcludedSegment(rel, session.workspace.observationExcludes);
 			let resolvedDep: DynamicDependency = { ...metadata, kind: role, path: depPath };
 			if (inWorkspace) {
 				const entry = snapshot.entries.get(rel!);
@@ -6180,7 +6224,7 @@ async function captureDependencies(
 					if (
 						depPhysical &&
 						rel !== undefined &&
-						!session.workspace.observationExcludes.includes(rel.split(path.sep)[0]!)
+						!hasExcludedSegment(rel, session.workspace.observationExcludes)
 					) {
 						input = stripWorkspaceAtime(input, snapshot.entries.get(rel), rel, atimeNs, nonAtimeDigest);
 					} else {
@@ -6231,6 +6275,14 @@ async function captureDependencies(
 			// The kernel itself opens a script's interpreter and an ELF's loader, which no traced syscall names.
 			const { physical, role, listed } = res;
 			if (
+				session.gitDirectory &&
+				deniedWriteRawPaths.has(item.path) &&
+				pathContains(session.gitDirectory, physical)
+			) {
+				add(undefined, `read_only_write_denied:${physical}`);
+				continue;
+			}
+			if (
 				role === "executable" &&
 				seenImages.size < speculativeConfig().processReuse.interpreterImages &&
 				!seenImages.has(physical)
@@ -6255,13 +6307,6 @@ async function captureDependencies(
 						liveInputCandidates.push({ logical, physical, expectedDigest: res.wsDep.contentDigest });
 					}
 				}
-				continue;
-			}
-			if (
-				session.gitDirectory &&
-				(physical === path.join(session.gitDirectory, "index") ||
-					physical === path.join(session.gitDirectory, "index.lock"))
-			) {
 				continue;
 			}
 			if (!listed && containsAnyFilesystemPath(volatilePaths, physical)) {
@@ -6290,15 +6335,86 @@ async function captureDependencies(
 		}
 	}
 	if (liveInputCandidates.length) await rememberLiveWorkspaceFiles(session, liveInputCandidates);
+	const provenGitPreimages = new Map<string, "file" | "absence">();
+	if (session.gitDirectory) {
+		for (const rawTarget of observations.flatMap((part) => part.deniedWrites ?? [])) {
+			const normalized = path.resolve(rawTarget);
+			const logical = session.projection.isWorkspacePhysical(normalized)
+				? session.projection.toLogical(normalized)
+				: normalized;
+			if (pathContains(session.gitDirectory, logical)) {
+				add(undefined, `read_only_write_denied:${logical}`);
+			}
+		}
+		const gitWrites = written.filter((name) => name === ".git" || name.startsWith(".git/"));
+		if (gitWrites.length) {
+			const nonIndex = gitWrites.filter(
+				(name) => !isGitIndexPath(session.gitDirectory, path.join(session.sourceRoot, name)),
+			);
+			if (nonIndex.length) {
+				add(undefined, `mutable:${path.join(session.sourceRoot, nonIndex[0]!)}`);
+			} else {
+				const { upper, deleted } = await privateBranch(path.join(session.processRoot, "private"));
+				const hostIndex = path.join(session.gitDirectory, "index");
+				const hostLock = path.join(session.gitDirectory, "index.lock");
+				const privateIndex = path.join(upper, hostIndex.slice(1));
+				const privateLock = path.join(upper, hostLock.slice(1));
+				const lockInfo = await lstat(privateLock).catch(() => undefined);
+				const lockRemaining = Boolean(lockInfo?.isFile() && !deleted(hostLock));
+				if (lockRemaining) {
+					add(undefined, `mutable:${hostLock}`);
+				} else {
+					let indexProofOk = !gitWrites.includes(".git/index");
+					if (gitWrites.includes(".git/index")) {
+						const [beforeBytes, afterBytes] = await Promise.all([
+							readFile(hostIndex).catch(() => undefined),
+							readFile(privateIndex).catch(() => undefined),
+						]);
+						if (!beforeBytes || !afterBytes || !isStatOnlyGitIndexRewrite(beforeBytes, afterBytes)) {
+							add(undefined, `mutable:${hostIndex}`);
+						} else {
+							const indexDep = await hostObject([hostIndex, "input", false, false, true]).catch(() => undefined);
+							if (indexDep?.kind === "file" && sha256Digest(beforeBytes) === indexDep.contentDigest) {
+								add(indexDep);
+								provenGitPreimages.set(hostIndex, "file");
+								indexProofOk = true;
+							} else {
+								add(undefined, `mutable:${hostIndex}`);
+							}
+						}
+					}
+					if (indexProofOk && gitWrites.includes(".git/index.lock")) {
+						const lockDep = await hostObject([hostLock, "input", false, true, true]).catch(() => undefined);
+						if (lockDep?.kind === "absence") {
+							add(lockDep);
+							provenGitPreimages.set(hostLock, "absence");
+						} else {
+							add(undefined, `mutable:${hostLock}`);
+						}
+					}
+				}
+			}
+		}
+	}
 	// Capture independent external inputs concurrently, preserving trace order.
 	{
+		const remainingHostPaths = [...hostPaths.values()].filter((item) => {
+			const proven = provenGitPreimages.get(item.physical);
+			if (!proven) return true;
+			return !(
+				item.role === "input" &&
+				!item.listed &&
+				item.safe &&
+				(proven === "absence" || !item.absent)
+			);
+		});
 		const images = await privateInputImages(
 			session,
-			new Set([...hostPaths.values()].map((item) => item.physical)),
+			new Set(remainingHostPaths.map((item) => item.physical)),
 			privateBefore,
 		);
 		for (const captured of await mapFilesystem(
-			[...hostPaths.values()],
+			remainingHostPaths,
 			async ({ physical, role, listed, absent, safe }) => {
 				try {
 					if (images.has(physical))
@@ -6399,38 +6515,6 @@ async function captureDependencies(
 		const dep = await hostObject([target, "input", false, false, true]);
 		if (dep) add(dep);
 		else add(undefined, `mutable:${target}`);
-	}
-	if (session.gitDirectory) {
-		const gitWrites = written.filter((name) => name === ".git" || name.startsWith(".git/"));
-		if (gitWrites.length) {
-			const nonIndex = gitWrites.filter((name) => !isGitIndexPath(session.gitDirectory, path.join(session.sourceRoot, name)));
-			if (nonIndex.length) {
-				add(undefined, `mutable:${path.join(session.sourceRoot, nonIndex[0]!)}`);
-			} else {
-				const { upper, deleted } = await privateBranch(path.join(session.processRoot, "private"));
-				const hostIndex = path.join(session.gitDirectory, "index");
-				const hostLock = path.join(session.gitDirectory, "index.lock");
-				const privateIndex = path.join(upper, hostIndex.slice(1));
-				const privateLock = path.join(upper, hostLock.slice(1));
-				const lockInfo = await lstat(privateLock).catch(() => undefined);
-				const lockRemaining = Boolean(lockInfo?.isFile() && !deleted(hostLock));
-				if (lockRemaining) {
-					add(undefined, `mutable:${hostLock}`);
-				} else if (gitWrites.includes(".git/index")) {
-					const [beforeBytes, afterBytes] = await Promise.all([
-						readFile(hostIndex).catch(() => undefined),
-						readFile(privateIndex).catch(() => undefined),
-					]);
-					if (!beforeBytes || !afterBytes || !isStatOnlyGitIndexRewrite(beforeBytes, afterBytes)) {
-						add(undefined, `mutable:${hostIndex}`);
-					} else {
-						const dep = await hostObject([hostIndex, "input", false, false, true]).catch(() => undefined);
-						if (dep) add(dep);
-						else add(undefined, `mutable:${hostIndex}`);
-					}
-				}
-			}
-		}
 	}
 	const sourceComplete = complete && incompleteReasons.size === 0;
 	complete &&= runs.every((run) => run.complete);
