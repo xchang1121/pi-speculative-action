@@ -334,15 +334,23 @@ export interface WorkspaceTransactionCapture {
 	/** `unchanged` is valid only when the operation never started mutating this workspace. */
 	readonly abort: (unchanged?: true) => Promise<void>;
 }
+/** Interval interference query in workspace-relative paths starting at a transaction's valid checkpoint. */
+export interface WorkspaceWriteCheck {
+	readonly from: number;
+	readonly pathDeadlines?: ReadonlyMap<string, number>;
+	readonly directoryDeadlines?: ReadonlyMap<string, number>;
+}
 /** What one interval's writer did, from its own trace, in workspace-relative paths. */
 export interface WorkspaceTransactionOwnership {
 	readonly written: ReadonlySet<string>;
-	/** Paths it read, stat'ed, probed or listed, each with the wall-clock milliseconds it last did. */
+	/** Paths it read, stat'ed, probed or listed, each with the wall-clock milliseconds by which its read could still observe the object. */
 	readonly observed: ReadonlyMap<string, number>;
+	/** Directories whose entries or entry-sensitive metadata (`mtime`/`ctime`/`nlink`/`size`/`blocks`) were observed. */
+	readonly observedDirectories?: ReadonlyMap<string, number>;
 	/** Wall-clock milliseconds by which all its processes had exited. */
 	readonly endedAt: number;
-	/** Whether another writer touched any of these paths while this interval ran, up to `until`. */
-	readonly interfered: (paths: ReadonlySet<string>, until: number) => Promise<boolean>;
+	/** Whether another writer could have touched any checked path (or direct child of a checked directory) in `[from, deadline]`. */
+	readonly interfered: (check: WorkspaceWriteCheck) => Promise<boolean>;
 	/** Caller already proved this interval's effects cannot be published or adopted; skip regular-file byte capture. */
 	readonly skipContent?: boolean;
 }
@@ -1985,20 +1993,32 @@ export interface PrepareSandboxWorkspaceOptions extends WorkspaceSandboxOptions 
 	readonly signal?: AbortSignal;
 }
 type PrivateSandboxWorkspace = Awaited<ReturnType<WorkspaceSandboxService["createPrivateSandboxWorkspace"]>>;
-function regularStructureTransitions(
+interface StructureTransitions {
+	readonly paths: readonly string[];
+	readonly directories: ReadonlySet<string>;
+	readonly symlinks: ReadonlySet<string>;
+}
+const EMPTY_STRING_SET: ReadonlySet<string> = new Set();
+function collectStructureTransitions(
 	before: WorkspaceStructureSnapshot,
 	after: WorkspaceStructureSnapshot,
-): readonly string[] {
+): StructureTransitions {
 	if (!before.complete || !after.complete) throw new Error("workspace_structure_limit");
-	if (before.entries === after.entries) return [];
+	if (before.entries === after.entries) return { paths: [], directories: EMPTY_STRING_SET, symlinks: EMPTY_STRING_SET };
 	const paths: string[] = [];
+	const directories = new Set<string>();
+	const symlinks = new Set<string>();
 	let unsupported: string | undefined;
 	const inspect = (
 		relativePath: string,
 		previous: WorkspaceStructureEntry | undefined,
 		current: WorkspaceStructureEntry | undefined,
 	) => {
-		if (!relativePath || previous === current || sameStructureEntry(previous, current, "change")) return;
+		if (previous === current || sameStructureEntry(previous, current, "change")) return;
+		if (!relativePath) {
+			directories.add("");
+			return;
+		}
 		const kind = previous?.kind ?? current?.kind;
 		if (
 			(previous && current && previous.kind !== current.kind) ||
@@ -2008,6 +2028,8 @@ function regularStructureTransitions(
 			return;
 		}
 		if (kind === "file") paths.push(relativePath);
+		else if (kind === "directory") directories.add(relativePath);
+		else symlinks.add(relativePath);
 	};
 	const candidateKeys = LayeredMap.diffKeys(before.entries, after.entries);
 	if (candidateKeys) {
@@ -2021,7 +2043,76 @@ function regularStructureTransitions(
 	}
 	if (unsupported !== undefined) throw new Error(`unsupported_workspace_transition:${unsupported}`);
 	paths.sort();
-	return Object.freeze(paths);
+	return { paths: Object.freeze(paths), directories, symlinks };
+}
+function regularStructureTransitions(
+	before: WorkspaceStructureSnapshot,
+	after: WorkspaceStructureSnapshot,
+): readonly string[] {
+	return collectStructureTransitions(before, after).paths;
+}
+/** Advance a component-by-component POSIX path walk across one symlink target without normalizing `..` first. */
+export function expandPosixSymlink(pending: string[], target: string, current: string): string {
+	const segments = target.split("/").filter((segment) => segment.length > 0 && segment !== ".");
+	if (segments.length) pending.unshift(...segments);
+	return target.startsWith("/") ? "/" : current;
+}
+function walkWorkspaceSnapshotPath(
+	snapshot: WorkspaceStructureSnapshot,
+	rawPath: string,
+	sandboxRoot: string,
+	sourceRoot: string,
+): { readonly visited: readonly string[]; readonly resolved?: string; readonly unprovable?: true } {
+	const maxDepth = speculativeConfig().filesystem.maxSymlinkDepth;
+	const trimRoot = (root: string) => (root.length > 1 && root.endsWith("/") ? root.slice(0, -1) : root);
+	const sandboxNorm = trimRoot(slash(sandboxRoot));
+	const sourceNorm = trimRoot(slash(sourceRoot));
+	const toRel = (abs: string): string | undefined => {
+		if (abs === sandboxNorm || abs === sourceNorm) return "";
+		if (abs.startsWith(`${sandboxNorm}/`)) return abs.slice(sandboxNorm.length + 1);
+		if (abs.startsWith(`${sourceNorm}/`)) return abs.slice(sourceNorm.length + 1);
+		return undefined;
+	};
+	const isWorkspacePrefix = (abs: string) =>
+		abs === "/" || sandboxNorm.startsWith(`${abs}/`) || sourceNorm.startsWith(`${abs}/`);
+	const pending = rawPath.split("/").filter((segment) => segment.length > 0 && segment !== ".");
+	if (!pending.length) return { visited: [""], resolved: "" };
+	let current = sandboxNorm;
+	let links = 0;
+	const visited: string[] = [];
+	for (let segment = pending.shift(); segment !== undefined; segment = pending.shift()) {
+		if (segment === ".") continue;
+		if (segment === "..") {
+			current = path.posix.dirname(current);
+			continue;
+		}
+		const next = current === "/" ? `/${segment}` : `${current}/${segment}`;
+		const rel = toRel(next);
+		if (rel === undefined) {
+			if (isWorkspacePrefix(next)) {
+				current = next;
+				continue;
+			}
+			return { visited, unprovable: true };
+		}
+		const entry = snapshot.entries.get(rel);
+		if (entry?.kind === "file" && pending.length > 0) {
+			visited.push(rel);
+			return { visited, resolved: rel };
+		}
+		if (entry?.kind !== "symlink") {
+			current = next;
+			if (!pending.length || pending[0] === "..") visited.push(rel);
+			continue;
+		}
+		visited.push(rel);
+		if (++links > maxDepth) return { visited, unprovable: true };
+		current = expandPosixSymlink(pending, entry.target, current);
+	}
+	const finalRel = toRel(current);
+	if (finalRel === undefined) return { visited, unprovable: true };
+	if (visited[visited.length - 1] !== finalRel) visited.push(finalRel);
+	return { visited, resolved: finalRel };
 }
 function workspaceAncestors(resource: string): string[] {
 	let normalized = path.normalize(resource);
@@ -7444,6 +7535,8 @@ async function createWorkspaceTransactionDriver(
 		readonly before?: WorkspaceStructureSnapshot;
 		readonly versions?: WorkspaceContentSnapshot;
 		readonly racing: readonly string[];
+		readonly startedAt: number;
+		readonly fenced: boolean;
 		readonly retainedVersions: Map<string, VerifiedVersionEntry>;
 	}
 	const { sandboxRoot } = workspace;
@@ -7605,6 +7698,7 @@ async function createWorkspaceTransactionDriver(
 			// but never degrade or contaminate the session-enclosing capture that owns the whole sandbox.
 			for (const other of active)
 				if (other.status === "exclusive" && (enclosing || !other.enclosing)) other.status = "overlapping";
+			const beginAt = Date.now();
 			const start = poisonReason
 				? undefined
 				: await captureBefore(overlapped).catch((error) => {
@@ -7617,6 +7711,8 @@ async function createWorkspaceTransactionDriver(
 				before: start && { ...start.versions.snapshot },
 				versions: start?.versions,
 				racing: start?.racing ?? [],
+				startedAt: start?.startedAt ?? beginAt,
+				fenced: start?.fenced ?? false,
 				retainedVersions: new Map(),
 			};
 			const resolveTransactionFile = (resource: string) => {
@@ -7717,11 +7813,14 @@ async function createWorkspaceTransactionDriver(
 			try {
 				const { versions } = await captureBefore(capture.status === "overlapping", false);
 				const after = versions.snapshot;
+				const transitions = collectStructureTransitions(capture.before, after);
 				return {
 					after,
 					versions,
 					capturedAt: Date.now(),
-					paths: regularStructureTransitions(capture.before, after),
+					paths: transitions.paths,
+					changedDirs: transitions.directories,
+					changedSymlinks: transitions.symlinks,
 				};
 			} catch (error) {
 				return {
@@ -7737,17 +7836,19 @@ async function createWorkspaceTransactionDriver(
 				reason: settled.reason,
 				before: settled.before,
 			};
-		const { after, capturedAt, paths } = settled;
+		const { after, capturedAt, paths, changedDirs, changedSymlinks } = settled;
 		const before = capture.before!;
 		const exclusiveOwnership =
-			capture.status === "exclusive" && ownership && paths.length > 0
+			capture.status === "exclusive" &&
+			ownership &&
+			(paths.length > 0 || changedDirs.size > 0 || changedSymlinks.size > 0)
 				? await ownership().catch(() => undefined)
 				: undefined;
 		const owned: WorkspaceTransactionOwnership | undefined =
 			capture.status === "overlapping"
 				? await ownership!().catch(() => undefined)
 				: {
-						written: new Set(paths),
+						written: new Set([...paths, ...changedDirs, ...changedSymlinks]),
 						observed: new Map(),
 						endedAt: capturedAt,
 						interfered: async () => false,
@@ -7793,21 +7894,145 @@ async function createWorkspaceTransactionDriver(
 					})
 			: () => false;
 		const own = hasOwnedWrites ? paths.filter(mine) : [];
+		const ownSymlinks = hasOwnedWrites ? [...changedSymlinks].filter(mine) : [];
 		const ownNames = new Set(own);
 		const racing = new Set(capture.racing);
-		// A foreign change reaches what it saw only if it came no later than its last look at the name or at the directory holding it.
-		if (racing.size || paths.length > ownNames.size) {
-			const seen = (resource: string) =>
-				Math.max(
-					owned.observed.get(resource) ?? -Infinity,
-					owned.observed.get(path.dirname(resource).replace(/^\.$/, "")) ?? -Infinity,
-				);
-			for (const foreign of new Set([...racing, ...paths.filter((resource) => !ownNames.has(resource))])) {
-				const changed = racing.has(foreign) ? undefined : after.entries.get(foreign)?.changeTimeMs;
-				if (seen(foreign) > -Infinity && (changed === undefined || Math.floor(changed) <= seen(foreign)))
-					return incomplete(`overlapping_workspace_input:${foreign}`);
+		if (hasOwnedWrites && !owned.skipContent) {
+			const late = [...own, ...ownSymlinks].find(
+				(resource) => Math.floor(after.entries.get(resource)?.changeTimeMs ?? -Infinity) > owned.endedAt,
+			);
+			if (late !== undefined) return incomplete(`overlapping_workspace_write:${late}`);
+		}
+		const recordDeadline = (map: Map<string, number>, key: string, deadline: number) => {
+			const prev = map.get(key);
+			if (prev === undefined || deadline > prev) map.set(key, deadline);
+		};
+		const expandTargetWithAliases = (
+			resource: string,
+			deadline: number,
+			targetDeadlines: Map<string, number>,
+		): boolean => {
+			const addAncestors = (name: string) => {
+				for (const ancestor of workspaceAncestors(name)) recordDeadline(targetDeadlines, ancestor, deadline);
+			};
+			addAncestors(resource);
+			for (const snapshot of [before, after]) {
+				const entry = snapshot.entries.get(resource);
+				if (entry?.kind === "file" && entry.links > 1) {
+					if (!entry.aliases?.length) return false;
+					for (const alias of entry.aliases) {
+						const rel = relativeFilesystemPath(snapshot.root, alias);
+						if (rel === undefined) return false;
+						addAncestors(slash(rel));
+					}
+				}
+			}
+			return true;
+		};
+		const pathDeadlines = new Map<string, number>();
+		const directoryDeadlines = new Map<string, number>();
+		let checkedInputs = false;
+		if (capture.status === "overlapping" && owned.observed.size > 0) {
+			const foreignFiles = new Set([...racing, ...paths.filter((resource) => !ownNames.has(resource))]);
+			const foreignSymlinks = new Set<string>();
+			for (const sym of changedSymlinks) if (!mine(sym)) foreignSymlinks.add(sym);
+			if (!capture.fenced || foreignFiles.size > 0 || foreignSymlinks.size > 0 || changedDirs.size > 0) {
+				const observedMap = new Map<string, number>();
+				const observedDirMap = new Map<string, number>();
+				const rawObservedDirs = owned.observedDirectories;
+				const walkedCache = new Map<
+					string,
+					ReturnType<typeof walkWorkspaceSnapshotPath>
+				>();
+				const walkObserved = (raw: string) => {
+					let result = walkedCache.get(raw);
+					if (!result) {
+						result = walkWorkspaceSnapshotPath(before, raw, workspace.sandboxRoot, workspace.sourceRoot);
+						walkedCache.set(raw, result);
+					}
+					return result;
+				};
+				for (const [raw, at] of owned.observed) {
+					const walked = walkObserved(raw);
+					if (walked.unprovable) return incomplete(`overlapping_workspace_input:${raw}`);
+					for (const visited of walked.visited) recordDeadline(observedMap, visited, at);
+				}
+				if (rawObservedDirs?.size) {
+					for (const [raw, at] of rawObservedDirs) {
+						const walked = walkObserved(raw);
+						if (walked.unprovable) return incomplete(`overlapping_workspace_input:${raw}`);
+						for (const visited of walked.visited) recordDeadline(observedMap, visited, at);
+						if (walked.resolved !== undefined) recordDeadline(observedDirMap, walked.resolved, at);
+					}
+				}
+				const seen = (resource: string) =>
+					Math.max(
+						observedMap.get(resource) ?? -Infinity,
+						observedDirMap.get(path.dirname(resource).replace(/^\.$/, "")) ?? -Infinity,
+					);
+				// Do not trust final ctime > seen: verify by interval write evidence from the valid checkpoint.
+				for (const foreign of new Set([...foreignFiles, ...foreignSymlinks])) {
+					const obsAt = seen(foreign);
+					if (obsAt <= -Infinity) continue;
+					if (racing.has(foreign) || !expandTargetWithAliases(foreign, obsAt, pathDeadlines))
+						return incomplete(`overlapping_workspace_input:${foreign}`);
+					checkedInputs = true;
+				}
+				for (const [obs, obsAt] of observedMap) {
+					if (!capture.fenced) {
+						if (!expandTargetWithAliases(obs, obsAt, pathDeadlines))
+							return incomplete(`overlapping_workspace_input:${obs}`);
+						checkedInputs = true;
+						continue;
+					}
+					const ancestors = workspaceAncestors(obs);
+					for (const anc of ancestors) {
+						if (racing.has(anc)) return incomplete(`overlapping_workspace_input:${anc}`);
+						if (foreignSymlinks.has(anc)) {
+							if (!expandTargetWithAliases(anc, obsAt, pathDeadlines))
+								return incomplete(`overlapping_workspace_input:${anc}`);
+							checkedInputs = true;
+						}
+					}
+					if (!mine(obs) && ancestors.slice(1).some((anc) => changedDirs.has(anc))) {
+						if (!expandTargetWithAliases(obs, obsAt, pathDeadlines))
+							return incomplete(`overlapping_workspace_input:${obs}`);
+						checkedInputs = true;
+					}
+				}
+				for (const [dir, dirAt] of observedDirMap) {
+					if (!capture.fenced || changedDirs.has(dir)) {
+						if (
+							!capture.fenced &&
+							before.entries.get(dir)?.kind !== "directory" &&
+							after.entries.get(dir)?.kind !== "directory"
+						)
+							continue;
+						if (!expandTargetWithAliases(dir, dirAt, pathDeadlines))
+							return incomplete(`overlapping_workspace_input:${dir}`);
+						recordDeadline(directoryDeadlines, dir, dirAt);
+						checkedInputs = true;
+					}
+				}
 			}
 		}
+		if (hasOwnedWrites && !owned.skipContent) {
+			for (const target of new Set([...owned.written, ...own, ...ownSymlinks])) {
+				if (!expandTargetWithAliases(target, capturedAt, pathDeadlines))
+					return incomplete(`overlapping_workspace_write:${target}`);
+			}
+		}
+		if (
+			(pathDeadlines.size > 0 || directoryDeadlines.size > 0) &&
+			(await owned.interfered({ from: capture.startedAt, pathDeadlines, directoryDeadlines }))
+		)
+			return incomplete(
+				hasOwnedWrites && !owned.skipContent
+					? checkedInputs
+						? "overlapping_workspace_interference"
+						: "overlapping_workspace_write"
+					: "overlapping_workspace_input",
+			);
 		if (!hasOwnedWrites) {
 			return {
 				complete: true,
@@ -7828,13 +8053,6 @@ async function createWorkspaceTransactionDriver(
 				release: () => capture.retainedVersions.clear(),
 			};
 		}
-		const late = own.find(
-			(resource) => Math.floor(after.entries.get(resource)?.changeTimeMs ?? -Infinity) > owned.endedAt,
-		);
-		if (late !== undefined) return incomplete(`overlapping_workspace_write:${late}`);
-		const targets = new Set([...owned.written, ...own].flatMap(workspaceAncestors));
-		if (targets.size && (await owned.interfered(targets, capturedAt)))
-			return incomplete("overlapping_workspace_write");
 		const maxTreeBytes = speculativeConfig().filesystem.maxTreeBytes;
 		let beforeEstimate = 0;
 		let afterEstimate = 0;
@@ -7847,6 +8065,9 @@ async function createWorkspaceTransactionDriver(
 				return incomplete("workspace transaction exceeds memory budget");
 		}
 		let changes: WorkspaceRegularDelta[];
+		if (!own.length) {
+			changes = [];
+		} else
 		try {
 			let beforeBytes = 0;
 			let afterBytes = 0;
@@ -7900,14 +8121,14 @@ async function createWorkspaceTransactionDriver(
 			const touchAlias = (item: WorkspaceStructureEntry | undefined) => {
 				if (item?.kind === "file" && (item.links > 1 || Boolean(item.aliases?.length))) aliasesTouched = true;
 			};
-			// Both object names and their owned directories advance together; everything else stays as it began.
+			// Every owned structure item (regular file, symlink, directory) advances together; everything else stays as it began.
 			const apply = (
 				name: string,
 				previous: WorkspaceStructureEntry | undefined,
 				entry: WorkspaceStructureEntry | undefined,
 			) => {
 				if (previous === entry) return;
-				if (!ownNames.has(name) && ((entry ?? previous)?.kind !== "directory" || !mine(name))) return;
+				if (!mine(name)) return;
 				touchAlias(previous);
 				touchAlias(entry);
 				if (entry) entries.set(name, entry);
@@ -7937,27 +8158,32 @@ async function createWorkspaceTransactionDriver(
 	async function captureBefore(overlapped = false, eager = !overlapped): Promise<{
 		readonly versions: WorkspaceContentSnapshot;
 		readonly racing: readonly string[];
+		readonly startedAt: number;
+		readonly fenced: boolean;
 	}> {
 		const settleOverlapped = async (
 			earlier: WorkspaceStructureSnapshot,
 			later: WorkspaceStructureSnapshot,
+			startedAt: number,
 		) => {
 			const racing = regularStructureTransitions(earlier, later);
 			regularStructureTransitions(versions.snapshot, later);
 			fencedMode = "none";
 			versions = await retain(later, false);
-			return { versions, racing };
+			return { versions, racing, startedAt, fenced: false };
 		};
 		try {
 			for (let attempt = 0; attempt < speculativeConfig().filesystem.stabilityAttempts; attempt++) {
+				const currentAt = Date.now();
 				const current = await captureStructure();
 				const fencedSatisfied = eager ? fencedMode === "eager" : fencedMode !== "none";
 				if (fencedSatisfied && sameWorkspaceChangeSnapshot(current, versions.snapshot))
-					return { versions, racing: [] };
+					return { versions, racing: [], startedAt: currentAt, fenced: true };
 				await advanceWorkspaceChangeClock(clock, current);
+				const checkpointAt = Date.now();
 				const checkpoint = await captureStructure();
 				if (!sameWorkspaceChangeSnapshot(current, checkpoint)) {
-					if (overlapped) return await settleOverlapped(current, checkpoint);
+					if (overlapped) return await settleOverlapped(current, checkpoint, currentAt);
 					continue;
 				}
 				regularStructureTransitions(versions.snapshot, checkpoint);
@@ -7965,19 +8191,20 @@ async function createWorkspaceTransactionDriver(
 				versions = await retain(checkpoint, eager);
 				const verified = await captureStructure();
 				if (!sameWorkspaceChangeSnapshot(checkpoint, verified)) {
-					if (overlapped) return await settleOverlapped(checkpoint, verified);
+					if (overlapped) return await settleOverlapped(checkpoint, verified, checkpointAt);
 					continue;
 				}
 				fencedMode = eager ? "eager" : "lazy";
-				return { versions, racing: [] };
+				return { versions, racing: [], startedAt: checkpointAt, fenced: true };
 			}
 			throw new Error("workspace did not stabilize before transaction execution");
 		} catch (error) {
 			if (!overlapped) throw error;
 			// A still-moving start keeps its racing names unread until their writers can prove ownership.
+			const fallbackAt = Date.now();
 			const current = await captureStructure();
 			await advanceWorkspaceChangeClock(clock, current);
-			return await settleOverlapped(current, await captureStructure());
+			return await settleOverlapped(current, await captureStructure(), fallbackAt);
 		}
 	}
 	const abort = (capture: Capture, unchanged?: true): Promise<void> =>

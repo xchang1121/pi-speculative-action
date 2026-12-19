@@ -229,6 +229,7 @@ import {
 	diffWorkspaceStructures,
 	captureWorkspaceStructureEntry,
 	ExecutionPathProjection,
+	expandPosixSymlink,
 	projectFileMutation,
 	removeOwnedTree,
 	sandboxWorkspaceChanges,
@@ -496,6 +497,7 @@ interface SessionWriter {
 	external?: readonly string[];
 	descendants?: readonly SessionWriter[];
 	observed?: ReadonlyMap<string, number>;
+	observedDirectories?: ReadonlyMap<string, number>;
 	evidence?: DynamicDependencyCertificate;
 	observation?: ExecutionObservation;
 	ownershipReady?: Promise<void>;
@@ -3341,6 +3343,16 @@ export class LinuxProcessReuseBackend {
 										: [],
 								),
 							),
+							observedDirectories: new Map(
+								certificate.dependencyCertificate.dependencies.flatMap((dependency) =>
+									"path" in dependency &&
+									pathContains(session.sourceRoot, dependency.path) &&
+									((dependency.kind === "directory" && dependency.entriesDigest !== undefined) ||
+										dependency.kind === "metadata")
+										? [[slash(path.relative(session.sourceRoot, dependency.path)), startedAt] as const]
+										: [],
+								),
+							),
 						};
 						const commit = async () => {
 							this.trackReplayedCommandConsumer(commandKey, session);
@@ -3964,12 +3976,18 @@ export class LinuxProcessReuseBackend {
 								},
 								() => undefined,
 							);
-							const roots = [session.workspace.sandboxRoot, session.sourceRoot];
+							const rootPrefixes = [session.workspace.sandboxRoot, session.sourceRoot].map((root) =>
+								root.length > 1 && root.endsWith("/") ? root.slice(0, -1) : root,
+							);
 							const own = writer!;
-							const named = (target: string) =>
-								roots.flatMap((root) =>
-									pathContains(root, target) ? [slash(path.relative(root, target))] : [],
-								)[0];
+							// Keep raw workspace-relative segments intact so symlink expansion precedes `..` resolution.
+							const named = (target: string): string | undefined => {
+								for (const root of rootPrefixes) {
+									if (target === root) return "";
+									if (target.startsWith(`${root}/`)) return target.slice(root.length + 1);
+								}
+								return undefined;
+							};
 							const ownership = () =>
 								observing.then(async (observation) => {
 									own.pids = observation.pids;
@@ -4010,11 +4028,33 @@ export class LinuxProcessReuseBackend {
 										...new Set(children.flatMap((child) => [child, ...(child.descendants ?? [])])),
 									]);
 									own.written = observation.written ?? [];
-									own.observed = new Map(
-										observation.paths
-											.flatMap(({ path: target }) => named(target) ?? [])
-											.map((name) => [name, looked.get(name) ?? own.endedAt!] as const),
-									);
+									const openedNames = new Set((observation.opened ?? []).flatMap((target) => named(target) ?? []));
+									const observedMap = new Map<string, number>();
+									const observedDirsMap = new Map<string, number>();
+									for (const item of observation.paths) {
+										const name = named(item.path);
+										if (name === undefined) continue;
+										const isListed = "listed" in item && Boolean(item.listed);
+										// Opened or listed descriptors can keep reading until the process exits.
+										const at = openedNames.has(name) || isListed ? own.endedAt! : (looked.get(name) ?? own.endedAt!);
+										observedMap.set(name, Math.max(observedMap.get(name) ?? 0, at));
+										const entrySensitiveDirMeta =
+											item.role === "metadata" &&
+											(!item.fields ||
+												item.fields.some(
+													(field) =>
+														field === "mtimeNs" ||
+														field === "ctimeNs" ||
+														field === "nlink" ||
+														field === "size" ||
+														field === "blocks",
+												));
+										if (isListed || entrySensitiveDirMeta) {
+											observedDirsMap.set(name, Math.max(observedDirsMap.get(name) ?? 0, at));
+										}
+									}
+									own.observed = observedMap;
+									own.observedDirectories = observedDirsMap;
 									ownershipSettled.resolve();
 									const acceptedNow = acceptedReplayTaints();
 									const ownStructuralIncomplete = observation.incompleteReasons.filter(
@@ -4066,6 +4106,7 @@ export class LinuxProcessReuseBackend {
 									.flatMap(({ path: target }) => named(target) ?? [])
 									.map((name) => [name, own.endedAt!] as const),
 							);
+							own.observedDirectories ??= own.observed;
 							own.external = observation.external ?? [];
 							ownershipSettled.resolve();
 							const structuralIncomplete = observation.incompleteReasons.filter(
@@ -5957,6 +5998,7 @@ async function captureDependencies(
 				hostComplete = true;
 			}
 			for (let segment = pending.shift(); segment !== undefined; segment = pending.shift()) {
+				if (segment === ".") continue;
 				if (segment === "..") {
 					current = path.posix.dirname(current);
 					leafIsFile = false;
@@ -6039,8 +6081,7 @@ async function captureDependencies(
 					}) > speculativeConfig().filesystem.maxSymlinkDepth
 				)
 					return undefined;
-				pending.unshift(...target.split("/").filter(Boolean));
-				if (target.startsWith("/")) current = "/";
+				current = expandPosixSymlink(pending, target, current);
 				leafIsFile = false;
 			}
 			return { path: current, links, hostComplete, isFile: leafIsFile };
@@ -6584,9 +6625,10 @@ function workspaceWriterRecords(workspace: SandboxWorkspaceContext) {
 }
 type WorkspaceWriteInquiry = {
 	readonly exclude: readonly string[];
-	readonly targets: ReadonlySet<string>;
 	readonly from: number;
 	readonly until: number;
+	readonly targetDeadlines: ReadonlyMap<string, number>;
+	readonly directoryDeadlines?: ReadonlyMap<string, number>;
 	readonly owner?: string;
 	readonly processes?: ReadonlySet<number>;
 };
@@ -6595,10 +6637,14 @@ export async function observeWorkspaceWrites(
 	workspace: SandboxWorkspaceContext,
 	input: WorkspaceWriteInquiry,
 ): Promise<boolean> {
+	if (!input.targetDeadlines.size && !input.directoryDeadlines?.size) return false;
 	const writers = workspaceWriterRecords(workspace);
+	// Both Date.now() and epoch+hrtime trace timestamps are floored to 1 ms quantization against wall time.
+	const fromBound = input.from - 1;
+	const untilBound = input.until + 1;
 	const completed = new Map<string, SessionWriter[]>();
 	for (const writer of writers)
-		if (writer.endedAt !== undefined && writer.endedAt < input.from)
+		if (writer.endedAt !== undefined && writer.endedAt < fromBound)
 			for (const pid of writer.closedPids ?? []) {
 				const key = `${writer.owner}:${pid}`;
 				const records = completed.get(key) ?? [];
@@ -6608,27 +6654,35 @@ export async function observeWorkspaceWrites(
 	for (const other of writers)
 		if (
 			!input.exclude.includes(other.id) &&
-			other.startedAt <= input.until &&
-			(other.endedAt ?? Infinity) >= input.from
+			other.startedAt <= untilBound &&
+			(other.endedAt ?? Infinity) >= fromBound
 		) {
-			const { writes: tail } = await readWriterTrace(other);
+			const { writes: tail, unsafe } = await readWriterTrace(other);
 			// Shared parent traces retain the child's original opens after its complete tree has exited.
-			if (
-				(other.endedAt ?? Infinity) >= input.from &&
-				writesWithin(
-					tail.filter(
-						(write) =>
-							(other.owner !== input.owner || !input.processes?.has(write.pid!)) &&
-							!completed
-								.get(`${other.owner}:${write.pid}`)
-								?.some((record) => write.at >= record.startedAt && write.at <= record.endedAt!),
-					),
-					input.targets,
-					input.from,
-					input.until,
+			if ((other.endedAt ?? Infinity) < fromBound) continue;
+			if (unsafe) return true;
+			for (const write of tail) {
+				if (other.owner === input.owner && input.processes?.has(write.pid!)) continue;
+				if (
+					completed
+						.get(`${other.owner}:${write.pid}`)
+						?.some((record) => write.at >= record.startedAt - 1 && write.at <= record.endedAt! + 1)
 				)
-			)
-				return true;
+					continue;
+				if (!write.opened && write.at < fromBound) continue;
+				if (write.at > untilBound) continue;
+				if (!write.paths) return true;
+				for (const rawTarget of write.paths) {
+					if (!rawTarget) continue;
+					const target = rawTarget.length > 1 && rawTarget.endsWith("/") ? rawTarget.slice(0, -1) : rawTarget;
+					const pathDeadline = input.targetDeadlines.get(target);
+					if (pathDeadline !== undefined && write.at <= pathDeadline + 1) return true;
+					if (input.directoryDeadlines?.size) {
+						const dirDeadline = input.directoryDeadlines.get(path.posix.dirname(target));
+						if (dirDeadline !== undefined && write.at <= dirDeadline + 1) return true;
+					}
+				}
+			}
 		}
 	return false;
 }
@@ -6638,27 +6692,52 @@ function writerOwnership(
 ): WorkspaceTransactionOwnership | undefined {
 	if (writers.some((writer) => !writer.written || !writer.observed || writer.endedAt === undefined)) return;
 	const observed = new Map<string, number>();
+	const observedDirectories = new Map<string, number>();
 	const startedAt = Math.min(...writers.map((writer) => writer.startedAt));
-	for (const writer of writers)
-		for (const [name, at] of writer.observed!) observed.set(name, Math.max(observed.get(name) ?? 0, at));
+	for (const writer of writers) {
+		for (const [name, at] of writer.observed!) {
+			const effectiveAt = writer.replayed ? writer.endedAt! : at;
+			observed.set(name, Math.max(observed.get(name) ?? 0, effectiveAt));
+		}
+		for (const [name, at] of writer.observedDirectories ?? []) {
+			const effectiveAt = writer.replayed ? writer.endedAt! : at;
+			observedDirectories.set(name, Math.max(observedDirectories.get(name) ?? 0, effectiveAt));
+		}
+	}
+	const roots = [session.workspace.sandboxRoot, session.sourceRoot];
+	const mapDeadlines = (source: ReadonlyMap<string, number> | undefined) => {
+		const mapped = new Map<string, number>();
+		if (!source?.size) return mapped;
+		for (const [name, deadline] of source) {
+			for (const root of roots) {
+				const full = name ? path.posix.join(root, name) : root;
+				const prev = mapped.get(full);
+				if (prev === undefined || deadline > prev) mapped.set(full, deadline);
+			}
+		}
+		return mapped;
+	};
 	return {
 		written: new Set(writers.flatMap((writer) => writer.written!)),
 		observed,
+		observedDirectories,
 		endedAt: Math.max(0, ...writers.map((writer) => writer.endedAt!)),
-		interfered: (paths, until) => {
-			const inquiry = {
+		interfered: (check) => {
+			const targetDeadlines = mapDeadlines(check.pathDeadlines);
+			const directoryDeadlines = mapDeadlines(check.directoryDeadlines);
+			let until = -Infinity;
+			for (const deadline of targetDeadlines.values()) if (deadline > until) until = deadline;
+			for (const deadline of directoryDeadlines.values()) if (deadline > until) until = deadline;
+			if (until === -Infinity) return Promise.resolve(false);
+			return observeWorkspaceWrites(session.workspace, {
 				exclude: writers.map((writer) => writer.id),
 				owner: session.token,
 				processes: new Set(writers.flatMap((writer) => writer.pids ?? [])),
-				from: startedAt,
+				from: Math.min(startedAt, check.from),
 				until,
-				targets: new Set(
-					[...paths].flatMap((name) =>
-						[session.workspace.sandboxRoot, session.sourceRoot].map((root) => path.posix.join(root, name)),
-					),
-				),
-			};
-			return observeWorkspaceWrites(session.workspace, inquiry);
+				targetDeadlines,
+				directoryDeadlines,
+			});
 		},
 	};
 }
