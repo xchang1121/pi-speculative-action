@@ -2837,13 +2837,6 @@ export async function observeExecution(
 			)
 				markListed(file, obsFollow);
 		}
-		// Kernel lsm/file_open records the canonical path after symlink traversal, binding targets even behind self-created symlinks.
-		if (ok && (isOpen(name) || isExec(name)) && record.resolved.length) {
-			for (const entry of record.resolved) {
-				if (!filePath(entry.path) || ephemeral?.has(entry.path) || paths?.includes(entry.path)) continue;
-				add(entry.path, isExec(name) ? "executable" : "input", undefined, false);
-			}
-		}
 	}
 	let outputStatusFlags: readonly [number, number] | undefined;
 	if (options.outputFlags && options.outputEndpoints?.length === 2) {

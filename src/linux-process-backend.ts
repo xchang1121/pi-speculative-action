@@ -2982,7 +2982,6 @@ export class LinuxProcessReuseBackend {
 				admission: { kind: "unverified" } as SessionAdmissionState,
 				transaction: undefined as Promise<WorkspaceTransactionCapture> | undefined,
 				capture: undefined as Promise<WorkspaceTransactionDelta> | undefined,
-				sharedWriters: undefined as ReadonlySet<SessionWriter> | undefined,
 				topLevelEvidence: undefined as DynamicDependencyCertificate | undefined,
 				privateSince: undefined as number | undefined,
 			},
@@ -3597,19 +3596,7 @@ export class LinuxProcessReuseBackend {
 					const work = acquired.work;
 					const ready = await this.resolveReady();
 					const started = performance.now();
-					const enclosingTx =
-						outlet &&
-						session.metrics.wholeCommandRequests === 1 &&
-						session.ownWriters.length === 0 &&
-						session.sealing.transaction &&
-						!session.sealing.capture
-							? await session.sealing.transaction
-							: undefined;
-					const useSharedEnclosing = Boolean(enclosingTx?.checkpoint);
-					if (!useSharedEnclosing) session.sealing.sharedWriters = undefined;
-					const transaction = useSharedEnclosing
-						? enclosingTx!
-						: await session.workspace.transactions.begin({ owner: session.token });
+					const transaction = await session.workspace.transactions.begin({ owner: session.token });
 					let outcome: SpawnOutcome | undefined;
 					let reusable: boolean | undefined;
 					let transactionFinishing = false;
@@ -4384,12 +4371,7 @@ export class LinuxProcessReuseBackend {
 									const owned = writerOwnership(session, [own, ...descendants]);
 									return owned && skipContent ? { ...owned, skipContent: true } : owned;
 								});
-							const captures = [
-								useSharedEnclosing
-									? transaction.checkpoint!(ownership, drainSignal)
-									: transaction.finish(ownership, drainSignal),
-								observing,
-							] as const;
+							const captures = [transaction.finish(ownership, drainSignal), observing] as const;
 							const [delta, observation] = await Promise.all(captures).catch(async (error: unknown) => {
 								// Both captures own live workspace/trace resources until they settle.
 								stage = (await Promise.allSettled(captures))
@@ -4453,9 +4435,6 @@ export class LinuxProcessReuseBackend {
 							if (!delta.complete) {
 								stage = "transaction_capture";
 								throw new Error(`workspace transaction is incomplete: ${delta.reason}`);
-							}
-							if (useSharedEnclosing && delta.complete && !delta.observationOnly) {
-								session.sealing.sharedWriters = new Set([own, ...(own.descendants ?? [])]);
 							}
 							const { before, after } = delta;
 							stage = "workspace_effects";
@@ -4814,7 +4793,7 @@ export class LinuxProcessReuseBackend {
 							}, true);
 							}
 							} finally {
-								if (!useSharedEnclosing && delta.complete) delta.release?.();
+								if (delta.complete) delta.release?.();
 							}
 						} catch (error) {
 							// The process already ran. Certificate failure must never cause dispatcher fallback/re-execution.
@@ -4844,7 +4823,7 @@ export class LinuxProcessReuseBackend {
 						await activeProbe;
 						const durationMs = Math.max(0, performance.now() - started);
 						if (!outlet) this.add(session, "executionMs", durationMs);
-						if (!transactionFinishing && !useSharedEnclosing)
+						if (!transactionFinishing)
 							await transaction.abort(stage === "capture" ? true : undefined).catch(() => undefined);
 						if (writer) {
 							writer.endedAt ??= Date.now();
@@ -6213,6 +6192,13 @@ async function captureDependencies(
 		return dep;
 	};
 	const externalParentWrites = new Set(observations.flatMap((part) => part.externalWrittenParents ?? []));
+	const externalMutatedEntryDirs = new Set<string>();
+	for (const [target, dep] of external.before) {
+		if (dep?.kind === "absence") externalMutatedEntryDirs.add(path.dirname(target));
+	}
+	for (const change of external.changes) {
+		if (!change.before || !change.after) externalMutatedEntryDirs.add(path.dirname(change.target));
+	}
 	const atStart = sharedWalk(async (dependency: DynamicDependency) => {
 		if (dependency.kind === "free_port") return dependency;
 		if (dependency.kind !== "lock" && external.before.has(dependency.path)) {
@@ -6235,14 +6221,21 @@ async function captureDependencies(
 		if (
 			dependency.kind === "metadata" &&
 			externalParentWrites.has(dependency.path) &&
+			externalMutatedEntryDirs.has(dependency.path) &&
 			(!pathContains(session.sourceRoot, dependency.path) ||
 				Boolean(session.gitDirectory && pathContains(session.gitDirectory, dependency.path)))
 		) {
 			const accepted = acceptedReplayTaints();
 			if (accepted.includes("clock") && accepted.includes("confinement_observation")) {
-				taints.add("clock");
-				taints.add("confinement_observation");
-				return hostObject([dependency.path, "input", false, false, true]);
+				const hostDir = await hostInput(dependency.path, true);
+				if (hostDir?.info.isDirectory()) {
+					taints.add("clock");
+					taints.add("confinement_observation");
+					return {
+						...dependency,
+						digest: filesystemObservationDigest(hostDir.info, dependency.fields),
+					};
+				}
 			}
 		}
 		const physical = session.projection.toPhysical(dependency.path);
@@ -7084,21 +7077,11 @@ function writerOwnership(
 }
 function captureSessionInterval(session: ActiveSession): Promise<WorkspaceTransactionDelta> {
 	return (session.sealing.capture ??= Promise.resolve(session.sealing.transaction)
-		.then(async (capture) => {
-			if (!capture) return { complete: false as const, changes: [], reason: "not_run" };
-			const shared = session.sealing.sharedWriters;
-			const currentWriters = sessionWriters(session);
-			if (
-				shared &&
-				capture.consumeCheckpoint &&
-				currentWriters.length === shared.size &&
-				currentWriters.every((writer) => shared.has(writer))
-			) {
-				const reused = await capture.consumeCheckpoint();
-				if (reused) return reused;
-			}
-			return capture.finish(async () => writerOwnership(session, currentWriters));
-		})
+		.then((capture) =>
+			capture
+				? capture.finish(async () => writerOwnership(session, sessionWriters(session)))
+				: { complete: false as const, changes: [], reason: "not_run" },
+		)
 		.catch((error) => ({
 			complete: false,
 			changes: [],
