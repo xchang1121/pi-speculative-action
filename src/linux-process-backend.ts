@@ -792,6 +792,7 @@ export class LinuxProcessReuseBackend {
 	private readonly actorPublicationController = new AbortController();
 	private readonly observedExitByInput: BoundedRecencyMap<string, string>;
 	private readonly unstableCommands: BoundedRecencyMap<string, true>;
+	private readonly replayedCommandConsumers = new Map<string, Set<ActiveSession>>();
 	private readonly counters: MutableLinuxProcessReuseMetrics = emptyWorldReuseMetrics();
 	private readonly actorCounters: MutableLinuxProcessReuseMetrics = emptyWorldReuseMetrics();
 	private readonly replayWorkspace: WorkspaceSandboxService;
@@ -880,6 +881,14 @@ export class LinuxProcessReuseBackend {
 		if (previous !== exitKey) {
 			this.unstableCommands.set(commandKey, true);
 			this.handoffs.retireCommand(commandKey);
+			const consumers = this.replayedCommandConsumers.get(commandKey);
+			if (consumers) {
+				this.replayedCommandConsumers.delete(commandKey);
+				for (const consumer of consumers) {
+					consumer.replayedCommands.delete(commandKey);
+					consumer.invalidateReplayedCommand?.("replayed_command_unstable");
+				}
+			}
 			this.syncHeldExecFilter();
 			const bytesOnly = byteStreamPrototype(certificate.prototype);
 			const silent = silentStderrPrototype(certificate.prototype);
@@ -891,14 +900,41 @@ export class LinuxProcessReuseBackend {
 			void this.actorPublications.track(
 				this.store
 					.deleteByWeakKeys(certificate.prototype.executablePath, weakKeys)
-					.then((removed) => {
-						if (removed > 0 && !this.disposal) this.syncHeldExecFilter();
-					})
-					.catch(() => undefined),
+					.then(
+						(removed) => {
+							if (removed > 0 && !this.disposal) this.syncHeldExecFilter();
+						},
+						(error) => {
+							this.setError(undefined, `unstable_revoke:${errorMessage(error)}`);
+						},
+					),
 			);
 			return false;
 		}
 		return true;
+	}
+	private trackReplayedCommandConsumer(commandKey: string, session: ActiveSession): void {
+		if (this.unstableCommands.has(commandKey)) {
+			session.invalidateReplayedCommand?.("replayed_command_unstable");
+			return;
+		}
+		if (session.replayedCommands.has(commandKey)) return;
+		session.replayedCommands.add(commandKey);
+		let consumers = this.replayedCommandConsumers.get(commandKey);
+		if (!consumers) {
+			consumers = new Set();
+			this.replayedCommandConsumers.set(commandKey, consumers);
+		}
+		consumers.add(session);
+	}
+	private untrackReplayedCommandConsumer(session: ActiveSession): void {
+		for (const commandKey of session.replayedCommands) {
+			const consumers = this.replayedCommandConsumers.get(commandKey);
+			if (!consumers) continue;
+			consumers.delete(session);
+			if (!consumers.size) this.replayedCommandConsumers.delete(commandKey);
+		}
+		session.replayedCommands.clear();
 	}
 	private isTransientIpcOnly(observations: readonly ExecutionObservation[]): boolean {
 		const accepted = acceptedReplayTaints();
@@ -2202,6 +2238,12 @@ export class LinuxProcessReuseBackend {
 					previous.proof.close();
 				session.sealing.admission = next;
 			};
+			session.invalidateReplayedCommand = (reason: string) => {
+				markSessionUnadoptable(session, reason, { transient: true });
+				if (session.sealing.topLevelEvidence)
+					session.sealing.topLevelEvidence = { ...session.sealing.topLevelEvidence, complete: false };
+				if (currentAdmission().kind === "verified") setAdmission({ kind: "unverified" });
+			};
 			const execute = <Value>(
 				kind: "tool" | "operation",
 				operation: () => Promise<Value>,
@@ -2288,9 +2330,24 @@ export class LinuxProcessReuseBackend {
 					if (result.status !== "valid") return result;
 					if (currentAdmission().kind === "disposed")
 						return admissionFailure("indeterminate", "process_session_disposed");
-					const valid = proof.seal(evidence!.dependencies, (target) => target);
+					if (session.incompleteReasons.size > 0)
+						return admissionFailure(
+							"indeterminate",
+							"process_provenance_indeterminate",
+							[...session.incompleteReasons].join(","),
+							result.metrics,
+						);
+					const sealedValid = proof.seal(evidence!.dependencies, (target) => target);
+					const valid = () => session.incompleteReasons.size === 0 && sealedValid();
 					if (!valid())
-						return admissionFailure("stale", "process_inputs_changed_during_admission", proof.reason, result.metrics);
+						return admissionFailure(
+							session.incompleteReasons.size > 0 ? "indeterminate" : "stale",
+							session.incompleteReasons.size > 0
+								? "process_provenance_indeterminate"
+								: "process_inputs_changed_during_admission",
+							session.incompleteReasons.size > 0 ? [...session.incompleteReasons].join(",") : proof.reason,
+							result.metrics,
+						);
 					// The session owns both this proof and the prepared result; its final commit
 					// rechecks continuity instead of repeating the same dependency reads.
 					setAdmission({ kind: "verified", proof, valid, result });
@@ -2527,6 +2584,8 @@ export class LinuxProcessReuseBackend {
 						}
 					}),
 				dispose: async () => {
+					this.untrackReplayedCommandConsumer(session);
+					session.invalidateReplayedCommand = undefined;
 					setAdmission({ kind: "disposed" });
 					validateController.abort();
 					try {
@@ -2773,6 +2832,8 @@ export class LinuxProcessReuseBackend {
 				Sha256Digest,
 				{ readonly commandKey: string; readonly certificate: ProcessProvenanceCertificate }
 			>(),
+			replayedCommands: new Set<string>(),
+			invalidateReplayedCommand: undefined as ((reason: string) => void) | undefined,
 			inputProofs: sharedWalk((key: string) =>
 				captureInputProof(path.join(processRoot, "private", "writes", "inputs", key)),
 			) as ((key: string) => Promise<Awaited<ReturnType<typeof captureInputProof>>>) | undefined,
@@ -2849,6 +2910,7 @@ export class LinuxProcessReuseBackend {
 	}
 	dispose(): Promise<void> {
 		return (this.disposal ??= Promise.resolve().then(() => {
+			this.replayedCommandConsumers.clear();
 			this.actorPublicationController.abort();
 			const handoffs = this.handoffs.dispose();
 			return this.resetNativeObservation()
@@ -3255,6 +3317,7 @@ export class LinuxProcessReuseBackend {
 							),
 						};
 						const commit = async () => {
+							this.trackReplayedCommandConsumer(commandKey, session);
 							registerSessionWriter(session, writer);
 							await replay
 								.commitEffects()
