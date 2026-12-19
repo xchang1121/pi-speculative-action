@@ -5135,7 +5135,7 @@ async function captureDependencies(
 		const input = (target: string, ancestor = false) => walkInput([target, ancestor]);
 		const object = sharedWalk(
 			async ([physical, role, listed, absent, safe]: readonly [string, DependencyRole, boolean, boolean, boolean]) => {
-				const captured = safe && !absent ? await input(physical) : undefined;
+				const captured = safe && !absent ? await input(physical, !listed) : undefined;
 				return absent || captured
 					? captureHostObjectDependency(physical, slash(physical), role, listed, captured?.info, hostReads)
 					: undefined;
@@ -5924,7 +5924,7 @@ async function captureDependencies(
 					const pin = session.metadata.pins.get(physical);
 					if (pin === "ambiguous") return { physical, value: undefined };
 					if (pin) {
-						const info = safe && !absent ? (await hostInput(physical))?.info : undefined;
+						const info = safe && !absent ? (await hostInput(physical, !listed))?.info : undefined;
 						if (
 							!info ||
 							info.dev !== pin[0] ||

@@ -117,7 +117,7 @@ export const DEFAULT_SPECULATIVE_CONFIG = deepFreeze({
 			"~/.pi/agent/auth.json",
 			"~/.codex/auth.json",
 		],
-		volatilePaths: ["/proc", "/sys", "/dev", "/run", "/tmp", "/var/tmp"],
+		volatilePaths: ["/proc", "/sys", "/dev", "/run"],
 		contentAddressedPaths: [] as string[],
 		kernelConfigurationPaths: [] as string[],
 		stableDevices: ["/dev/null", "/dev/tty", "/dev/zero", "/dev/full"],

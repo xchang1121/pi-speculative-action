@@ -7602,7 +7602,7 @@ async function collectSandboxChanges(
 function createProjectedStructureBase(
 	sandboxRoot: string,
 	baseline: WorkspaceStructureSnapshot,
-	device: bigint,
+	device: string,
 	allowExternalLinks: boolean,
 ) {
 	const devicePrefix = `${device}:`;
