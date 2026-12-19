@@ -2128,15 +2128,26 @@ export async function observeExecution(
 		}
 		const channel = endpoint(file) ?? (isStat(name) ? record.descriptorPath : undefined);
 		const destination = channel ? (options.outputEndpoints?.indexOf(channel) ?? -1) : -1;
+		const inheritedRegularOutput =
+			(fd === 1 || fd === 2) &&
+			Boolean(file && (file.mode & 0xf000) === 0x8000 && !opened.has(objectKey(file) ?? ""));
 		if (name === "descriptor_read" || name === "descriptor_write") {
 			if (channel) unconnectedSockets.delete(channel);
-			if (name === "descriptor_read" && (destination >= 0 || (!options.outputEndpoints && (fd === 1 || fd === 2))))
+			if (
+				name === "descriptor_read" &&
+				(destination >= 0 || inheritedRegularOutput || (!options.outputEndpoints && (fd === 1 || fd === 2)))
+			)
 				streamMetadataObserved = true;
 			if (channel && netlinkSockets.has(channel)) {
 				taints.add("confinement_observation");
 				continue;
 			}
-			if (channel && !privateChannels.has(channel) && destination < 0 && fd > 2) {
+			if (
+				channel &&
+				!privateChannels.has(channel) &&
+				destination < 0 &&
+				(options.outputEndpoints ? true : fd === 0 || fd > 2)
+			) {
 				taints.add((file!.mode & 0xf000) === 0xc000 ? "network" : "ipc");
 			} else if (file && (file.mode & 0xf000) === 0x8000 && !opened.has(objectKey(file)!)) {
 				taints.add("untracked_fd");
@@ -2145,7 +2156,7 @@ export async function observeExecution(
 		}
 		const socketQuery = socketQueryCalls.has(name);
 		if (
-			(destination >= 0 || (!options.outputEndpoints && (fd === 1 || fd === 2))) &&
+			(destination >= 0 || inheritedRegularOutput || (!options.outputEndpoints && (fd === 1 || fd === 2))) &&
 			(isStat(name) || streamMetaCalls.has(name) || socketQuery)
 		)
 			streamMetadataObserved = true;

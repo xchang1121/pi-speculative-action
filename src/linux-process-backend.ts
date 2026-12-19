@@ -441,7 +441,9 @@ export interface LinuxProcessSession {
 	readonly dispose?: () => Promise<void>;
 }
 type ReadyBackend = Awaited<ReturnType<LinuxProcessReuseBackend["probe"]>>;
-interface ProcessArguments extends ProcessLaunchOptions {
+interface ProcessArguments extends Omit<ProcessLaunchOptions, "outputRoute"> {
+	readonly outputRoute?: ProcessLaunchOptions["outputRoute"];
+	readonly domainContext?: ProcessExecutionContext;
 	readonly argv0: string;
 	readonly args: readonly string[];
 	readonly cwd: string;
@@ -457,6 +459,7 @@ function boundEnvironment(environment: ProcessArguments["environment"]) {
 	return { environment: variables, stepIdentity: channel.identity };
 }
 type BoundProcessInvocation = ProcessArguments & {
+	readonly outputRoute: ProcessLaunchOptions["outputRoute"];
 	readonly stepIdentity?: string;
 	readonly sourceRoot: string;
 	readonly executable: string;
@@ -3416,56 +3419,60 @@ export class LinuxProcessReuseBackend {
 							session.liveAdoptability.delete(watcher);
 							releaseAdvance();
 						};
-						const execStdioRoute =
-							outputRoute.join("") +
-							(request.stackLimit !== undefined ? `:${request.stackLimit}` : "") +
-							(request.outputFlags ? `,${request.outputFlags.join(",")}` : "");
-						const execArgs: [string, ...string[]] = [
-							request.closeStdin ? "--exec-closed-input" : "--exec",
-							execStdioRoute,
-							request.argv0,
-							launchPath,
-							...request.args,
-						];
-						const specPath = path.join(session.processRoot, `ns-spec-${requestID}.bin`);
-						const homeDir = resolveUserHomeDir(request.environment);
-						const sockets = [
-							...new Set([
-								ready.collector.socket,
-								session.boundary.endpoint,
-								...(channel ? [channel.socket] : []),
-							]),
-						];
-						const writables = [
-							...new Set([
-								session.sourceRoot,
-								...(homeDir ? [homeDir] : []),
-								"/tmp",
-								"/var/tmp",
-								...speculativeConfig().processReuse.stableDevices,
-								...sockets,
-							]),
-						];
-						await writeNamespaceSpecFile(specPath, {
-							sourceRoot: session.sourceRoot,
-							sandboxRoot: session.workspace.sandboxRoot,
-							gitDirectory: session.gitDirectory,
-							metadataImage: session.workspace.metadataImage,
-							privateUpper: privateUpper(session),
-							privateWork: session.kernelMountNs.privateWork,
-							tmpStage: session.kernelMountNs.tmpStage,
-							homeDir,
-							maxProcesses: speculativeConfig().processReuse.maxProcesses,
-							sockets,
-							deniedPaths: session.deniedPaths,
-							cwd: logicalCwd,
-							writables,
-						});
-						const launchArgv: readonly [string, ...string[]] = [
-							ready.dispatcher,
-							"--output-channel=3",
-							...session.domain.launchNamespace(specPath, execArgs),
-						];
+						let launchArgv: readonly [string, ...string[]] | undefined;
+						if (!domain) {
+							if (!outputRoute) throw new Error("process_output_route_missing");
+							const execStdioRoute =
+								outputRoute.join("") +
+								(request.stackLimit !== undefined ? `:${request.stackLimit}` : "") +
+								(request.outputFlags ? `,${request.outputFlags.join(",")}` : "");
+							const execArgs: [string, ...string[]] = [
+								request.closeStdin ? "--exec-closed-input" : "--exec",
+								execStdioRoute,
+								request.argv0,
+								launchPath,
+								...request.args,
+							];
+							const specPath = path.join(session.processRoot, `ns-spec-${requestID}.bin`);
+							const homeDir = resolveUserHomeDir(request.environment);
+							const sockets = [
+								...new Set([
+									ready.collector.socket,
+									session.boundary.endpoint,
+									...(channel ? [channel.socket] : []),
+								]),
+							];
+							const writables = [
+								...new Set([
+									session.sourceRoot,
+									...(homeDir ? [homeDir] : []),
+									"/tmp",
+									"/var/tmp",
+									...speculativeConfig().processReuse.stableDevices,
+									...sockets,
+								]),
+							];
+							await writeNamespaceSpecFile(specPath, {
+								sourceRoot: session.sourceRoot,
+								sandboxRoot: session.workspace.sandboxRoot,
+								gitDirectory: session.gitDirectory,
+								metadataImage: session.workspace.metadataImage,
+								privateUpper: privateUpper(session),
+								privateWork: session.kernelMountNs.privateWork,
+								tmpStage: session.kernelMountNs.tmpStage,
+								homeDir,
+								maxProcesses: speculativeConfig().processReuse.maxProcesses,
+								sockets,
+								deniedPaths: session.deniedPaths,
+								cwd: logicalCwd,
+								writables,
+							});
+							launchArgv = [
+								ready.dispatcher,
+								"--output-channel=3",
+								...session.domain.launchNamespace(specPath, execArgs),
+							];
+						}
 						const processStarted = performance.now();
 						const ownershipSettled = Promise.withResolvers<void>();
 						resolveOwnership = ownershipSettled.resolve;
@@ -3592,7 +3599,7 @@ export class LinuxProcessReuseBackend {
 										decide: (held) => this.dispatchHeld(session, writer!, held),
 									},
 									() =>
-										runSpawn(launchArgv, {
+										runSpawn(launchArgv!, {
 											held: true,
 											onSpawn: (child) => {
 												rootPid = child.pid;
@@ -3636,7 +3643,7 @@ export class LinuxProcessReuseBackend {
 								...outcome,
 								output: outcome.output.map((event) => ({
 									...event,
-									fd: outputRoute[0] === event.fd ? 1 : 2,
+									fd: outputRoute![0] === event.fd ? 1 : 2,
 								})),
 							};
 						const observedProcessMs = Math.max(0, performance.now() - processStarted);
@@ -4058,9 +4065,10 @@ export class LinuxProcessReuseBackend {
 								} else {
 									this.handoffs.complete(weakKey, work);
 								}
-								const { streams: _streams, imageSource: _imageSource, ...invocation } = request;
+								const { streams: _streams, imageSource: _imageSource, domainContext: _domainContext, ...invocation } = request;
 								const binding =
 									!outlet &&
+									outputRoute &&
 									this.handoffs.bind(weakKey, work, {
 										...invocation,
 										...boundEnvironment(invocation.environment),
@@ -4528,7 +4536,16 @@ export class LinuxProcessReuseBackend {
 					? { pid: process.pid, ancestors: readProcessAncestors(process.pid) }
 					: undefined;
 			const recordLearnedBinding = (prototype: ExecPrototype, durationMs: number) => {
-				if (!learning || observation!.closed || !snapshot.outputRoute) return;
+				const dtypes = snapshot.context.descriptorTypes;
+				if (
+					!learning ||
+					observation!.closed ||
+					!snapshot.outputRoute ||
+					(dtypes[0] !== "device" && dtypes[0] !== "closed") ||
+					dtypes[1] === "regular" ||
+					dtypes[2] === "regular"
+				)
+					return;
 				const weakKey = processWeakKey(prototype);
 				if (this.unadoptableWeakKeys.has(weakKey)) return;
 				const bytesPrototype = byteStreamPrototype(prototype);
@@ -4586,7 +4603,7 @@ export class LinuxProcessReuseBackend {
 										const built = await buildDeferredPrototype();
 										if (built) recordLearnedBinding(built, durationMs);
 									}
-									if (clock && snapshot.outputRoute)
+									if (clock)
 										await completionRecorder?.(process.pid, buildDeferredPrototype, snapshot, installedStat, clock);
 								}
 							: undefined,
@@ -4624,7 +4641,7 @@ export class LinuxProcessReuseBackend {
 				observeCompletion: (learning || completionRecorder) ? async (durationMs, clock) => {
 					if (durationMs === undefined || process.signal?.aborted) return;
 					recordLearnedBinding(prototype, durationMs);
-					if (clock && snapshot.outputRoute) await completionRecorder?.(process.pid, prototype, snapshot, installedStat, clock);
+					if (clock) await completionRecorder?.(process.pid, prototype, snapshot, installedStat, clock);
 				} : undefined,
 			});
 			const commandKey = processCommandKey(prototype.executablePath, prototype.argvDigest);
@@ -4827,7 +4844,13 @@ export class LinuxProcessReuseBackend {
 				...request,
 				executable,
 				argv: [request.argv0, ...request.args],
-				context: routedProcessIdentity(ready.executionContext, request, effectiveScheduling),
+				context:
+					request.domainContext ??
+					routedProcessIdentity(
+						ready.executionContext,
+						{ ...request, outputRoute: request.outputRoute! },
+						effectiveScheduling,
+					),
 			},
 			projection,
 			digest,
@@ -6766,9 +6789,15 @@ function eligibleRequest(
 			),
 		) ?? session.outputs.topLevel;
 	const launch = processLaunchOptions(context, endpoints);
-	if (!launch) return "output_endpoint_mismatch";
+	const canRunInPlace =
+		context.descriptorTypes[0] === "pipe" ||
+		context.descriptorTypes[0] === "socket" ||
+		context.descriptorTypes[1] === "regular" ||
+		context.descriptorTypes[2] === "regular";
+	if (!launch) return canRunInPlace ? { domainContext: context } : "output_endpoint_mismatch";
 	const routed = routedProcessIdentity(expectedContext, launch, scheduling);
-	if (context.launchKey !== routed.launchKey) return "launch_key_mismatch";
+	if (context.launchKey !== routed.launchKey)
+		return canRunInPlace ? { domainContext: context } : "launch_key_mismatch";
 	if (context.umask !== routed.umask) return "umask_mismatch";
 	return launch;
 }

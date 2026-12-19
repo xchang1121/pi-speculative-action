@@ -50,7 +50,7 @@ const descriptorTypes = new Map([
  */
 export function checkReplayableDescriptors(pid, inheritedDescriptors = fs.readdirSync(`/proc/${pid}/fd`)) {
 	if (
-		inheritedDescriptors.some((name) => !/^\d+$/.test(name) || Number(name) > 2) ||
+		inheritedDescriptors.some((name) => !/^\d+$/.test(name)) ||
 		!inheritedDescriptors.includes("1") ||
 		!inheritedDescriptors.includes("2")
 	)
@@ -65,10 +65,11 @@ export function checkReplayableDescriptors(pid, inheritedDescriptors = fs.readdi
 		const type = descriptorTypes.get(metadata.mode & 0o170000n) ?? "other";
 		const endpoint = fs.readlinkSync(`${root}/fd/${fd}`);
 		if (fd === 0) {
-			if (type !== "device") throw new Error("held process descriptors are not replayable");
+			if (type !== "device" && type !== "pipe" && type !== "socket")
+				throw new Error("held process descriptors are not replayable");
 		} else if (
 			endpoint.length > maxEndpoint ||
-			(type !== "pipe" && type !== "socket" && !(type === "device" && endpoint === "/dev/null"))
+			(type !== "pipe" && type !== "socket" && type !== "regular" && !(type === "device" && endpoint === "/dev/null"))
 		)
 			throw new Error("held process descriptors are not replayable");
 		checked[fd] = [metadata, endpoint, type];
@@ -93,7 +94,7 @@ export function captureProcessContextSync(
 ) {
 	if (requireReplayable) inheritedDescriptors = checkReplayableDescriptors(pid, inheritedDescriptors);
 	else if (
-		inheritedDescriptors.some((name) => !/^\d+$/.test(name) || Number(name) > 2) ||
+		inheritedDescriptors.some((name) => !/^\d+$/.test(name)) ||
 		!inheritedDescriptors.includes("1") ||
 		!inheritedDescriptors.includes("2")
 	) {
@@ -113,11 +114,14 @@ export function captureProcessContextSync(
 		const fdinfo = fs.readFileSync(`${root}/fdinfo/${fd}`, "utf8");
 		const flags = /^flags:\s*([0-7]+)/m.exec(fdinfo)?.[1];
 		if (!flags) throw new Error(`held descriptor ${fd} flags unavailable`);
+		const parsedFlags = Number.parseInt(flags, 8) & ~0o2000000;
+		if (requireReplayable && fd > 0 && type === "regular" && (parsedFlags & 3) === 0)
+			throw new Error("held process descriptors are not replayable");
 		if (fd) outputEndpoints[fd - 1] = endpoint;
 		return {
 			fd,
 			type,
-			flags: Number.parseInt(flags, 8) & ~0o2000000,
+			flags: parsedFlags,
 			alias: type === "device" && endpoint === "/dev/null" ? endpoint : `${metadata.dev}:${metadata.ino}`,
 			...(type === "device" ? { endpoint } : {}),
 		};
@@ -449,15 +453,15 @@ export function validProcessContext(value) {
 		context.umask <= 0o777 &&
 		Array.isArray(types) &&
 		types.length === 3 &&
-		["device", "closed"].includes(types[0]) &&
+		["device", "closed", "pipe", "socket"].includes(types[0]) &&
 		Array.isArray(context.outputEndpoints) &&
 		context.outputEndpoints.length === 2 &&
-		// Output reaches a stream, or is discarded into /dev/null.
+		// Output reaches a stream or writable regular file, or is discarded into /dev/null.
 		context.outputEndpoints.every(
 			(endpoint, index) =>
 				typeof endpoint === "string" &&
 				endpoint.length <= speculativeConfig().processReuse.endpointCharacters &&
-				(["pipe", "socket"].includes(types[index + 1]) ||
+				(["pipe", "socket", "regular"].includes(types[index + 1]) ||
 					(types[index + 1] === "device" && endpoint === "/dev/null")),
 		)
 	);
@@ -514,7 +518,8 @@ export function byteStreamContextKey(context) {
 	for (const descriptor of semantic.descriptors)
 		if (descriptor.fd === 1 || descriptor.fd === 2) {
 			if (descriptor.type === "device" && descriptor.endpoint === "/dev/null") continue;
-			if (!["pipe", "socket"].includes(descriptor.type)) return;
+			if (!["pipe", "socket", "regular"].includes(descriptor.type)) return;
+			if (descriptor.type === "regular" && (descriptor.flags & 3) === 0) return;
 			descriptor.type = "byte-stream";
 			descriptor.flags &= ~(3 | 0x8000);
 			delete descriptor.endpoint;
@@ -544,12 +549,17 @@ export function hasDistinctObservedStderr(context) {
 	const semantic = JSON.parse(context.key);
 	const stdout = semantic.descriptors.find(/** @param {{ fd: number }} d */ (d) => d.fd === 1);
 	const stderr = semantic.descriptors.find(/** @param {{ fd: number }} d */ (d) => d.fd === 2);
-	return Boolean(stdout && stderr && ["pipe", "socket"].includes(stderr.type) && stderr.alias !== stdout.alias);
+	return Boolean(stdout && stderr && ["pipe", "socket", "regular"].includes(stderr.type) && stderr.alias !== stdout.alias);
 }
-/** True when both fd 1 and fd 2 are observed pipes/sockets (neither /dev/null), so zero output events prove zero writes to both streams. @param {Pick<ProcessExecutionContext, "key">} context */
+/** True when both fd 1 and fd 2 are observed pipes/sockets/files (neither /dev/null), so zero output events prove zero writes to both streams. @param {Pick<ProcessExecutionContext, "key">} context */
 export function hasObservedOutputStreams(context) {
 	const semantic = JSON.parse(context.key);
 	const stdout = semantic.descriptors.find(/** @param {{ fd: number }} d */ (d) => d.fd === 1);
 	const stderr = semantic.descriptors.find(/** @param {{ fd: number }} d */ (d) => d.fd === 2);
-	return Boolean(stdout && stderr && ["pipe", "socket"].includes(stdout.type) && ["pipe", "socket"].includes(stderr.type));
+	return Boolean(
+		stdout &&
+			stderr &&
+			["pipe", "socket", "regular"].includes(stdout.type) &&
+			["pipe", "socket", "regular"].includes(stderr.type),
+	);
 }

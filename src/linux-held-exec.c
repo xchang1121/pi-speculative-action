@@ -922,8 +922,11 @@ static int scan_descriptors(pid_t pid, int check_stdio) {
     if (fd == scanner)
       continue;
     if (fd >= 3) {
-      unmodeled = 1;
-      break;
+      if (!check_stdio) {
+        unmodeled = 1;
+        break;
+      }
+      continue;
     }
     if (fd == 0)
       seen0 = 1;
@@ -946,11 +949,11 @@ static int scan_descriptors(pid_t pid, int check_stdio) {
       return -1;
     mode_t kind = st.st_mode & S_IFMT;
     if (fd == 0) {
-      if (kind != S_IFCHR)
+      if (kind != S_IFCHR && kind != S_IFIFO && kind != S_IFSOCK)
         return 1;
       continue;
     }
-    if (kind == S_IFIFO || kind == S_IFSOCK)
+    if (kind == S_IFIFO || kind == S_IFSOCK || kind == S_IFREG)
       continue;
     if (kind == S_IFCHR) {
       char target[32];
