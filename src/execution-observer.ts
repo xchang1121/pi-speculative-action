@@ -61,6 +61,8 @@ export interface ExecutionObservation {
 	readonly written?: readonly string[];
 	/** Paths outside the workspace it wrote, which a private branch took. */
 	readonly external?: readonly string[];
+	/** Parent directories outside the workspace mutated by creating/removing/renaming children in the sandbox. */
+	readonly externalWrittenParents?: readonly string[];
 	/** Locks it took without waiting, or found free: each holds while no one else holds one. */
 	readonly locks?: readonly {
 		readonly path: string;
@@ -68,6 +70,8 @@ export interface ExecutionObservation {
 	}[];
 	/** Fixed loopback/wildcard ports bound inside an isolated CLONE_NEWNET (must be free on host). */
 	readonly hermeticFixedPorts?: readonly number[];
+	/** True when the only `ipc` taint observed came from a transient external lock contention. */
+	readonly transientIpcOnly?: true;
 }
 export interface ExecutionObservationOptions {
 	/** Authenticated host subcomputation channel; its input evidence is imported by the caller. */
@@ -278,12 +282,13 @@ function isSelfRelatimeAdvance(
 	selfOpened: boolean,
 ): boolean {
 	return (
-		selfOpened &&
 		before.nonAtimeDigest !== undefined &&
 		before.nonAtimeDigest === after.nonAtimeDigest &&
 		before.atimeNs !== undefined &&
 		after.atimeNs !== undefined &&
-		after.atimeNs > before.atimeNs
+		after.atimeNs > before.atimeNs &&
+		// Linux fs/inode.c relatime_need_update(): updates atime if atime <= mtime/ctime (selfOpened) or >= 24h old.
+		(selfOpened || after.atimeNs - before.atimeNs >= 86_400_000_000_000n)
 	);
 }
 const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
@@ -1178,12 +1183,21 @@ export function installedImageStart(events: readonly BinaryRecord[], image: { de
 	}
 	return start;
 }
+export interface LiveLockConflict {
+	readonly path: string;
+	readonly syscall: string;
+	readonly result: number;
+	readonly order: number;
+	readonly at: number;
+}
 export interface TracedWrite {
 	readonly paths?: readonly string[];
 	readonly at: number;
 	readonly opened: boolean;
 	readonly mapped?: true;
 	readonly pid?: number;
+	/** True when this write cannot be undone as a self-created ephemeral subtree write. */
+	readonly irrevocable?: true;
 }
 export interface TraceTailIndex {
 	readonly byPid: ReadonlyMap<number, readonly BinaryRecord[]>;
@@ -1191,11 +1205,13 @@ export interface TraceTailIndex {
 	readonly replaced: ReadonlySet<number>;
 }
 export interface TraceTail extends AsyncDisposable {
+	readonly version: number;
 	readonly writes: readonly TracedWrite[];
 	readonly seen: ReadonlyMap<string, number>;
 	readonly unsafe: boolean;
 	readonly blockingTaints?: ReadonlySet<ProvenanceTaint>;
 	readonly blockingUnsupportedSyscall?: string;
+	readonly lockConflicts?: ReadonlyMap<string, LiveLockConflict>;
 	readonly metadataChangedPaths?: ReadonlySet<string>;
 	readonly readPaths?: ReadonlySet<string>;
 	readonly listedPaths?: ReadonlySet<string>;
@@ -1257,6 +1273,77 @@ function lookupPath(name: string, base?: string) {
 	);
 }
 const TWO_FD_COPY_CALLS = new Set(["splice", "tee", "copy_file_range"]);
+/** Shared transition step for online irrevocability and seal-time ephemeral subtree classification. */
+function stepEphemeralState(
+	states: Map<string, "absent" | "file" | "dir">,
+	record: BinaryRecord,
+	completed?: Set<string>,
+	trackedPaths?: ReadonlySet<string>,
+): boolean {
+	if (!record.paths?.length) return true;
+	const ok = record.result !== undefined && record.result >= 0;
+	const { name, args } = record;
+	if (EPHEMERAL_RENAME_CALLS.has(name)) {
+		if (trackedPaths && !record.paths.some((p) => trackedPaths.has(p))) return true;
+		if (!ok || (name === "renameat2" && (args[4] ?? 0n) !== 0n) || record.paths.length !== 2) return false;
+		const [src, dst] = record.paths as [string, string];
+		if (
+			(trackedPaths && (!trackedPaths.has(src) || !trackedPaths.has(dst))) ||
+			states.get(src) !== "file" ||
+			states.get(path.posix.dirname(dst)) !== "dir" ||
+			states.get(dst) === "dir"
+		)
+			return false;
+		if (src !== dst) {
+			states.set(src, "absent");
+			completed?.add(src);
+		}
+		states.set(dst, "file");
+		return true;
+	}
+	for (const target of record.paths) {
+		if (trackedPaths && !trackedPaths.has(target)) continue;
+		if (EPHEMERAL_ESCAPE_CALLS.has(name)) return false;
+		const state = states.get(target) ?? "absent";
+		if (!ok) {
+			if (state === "absent" && record.result !== -2 && record.result !== -20) return false;
+			continue;
+		}
+		const openFlags = name === "open" ? Number(args[1] ?? 0n) : name === "openat" ? Number(args[2] ?? 0n) : 0;
+		const parentOwnedDir = states.get(path.posix.dirname(target)) === "dir";
+		const isExclFileCreate =
+			((name === "open" || name === "openat") &&
+				((openFlags & LINUX_O_CREAT_EXCL) === LINUX_O_CREAT_EXCL ||
+					(parentOwnedDir && (openFlags & LINUX_O_CREAT) !== 0))) ||
+			(parentOwnedDir && name === "creat");
+		const isDirCreate = name === "mkdir" || name === "mkdirat";
+		const isFileRemove =
+			name === "unlink" || (name === "unlinkat" && (Number(args[2] ?? 0n) & LINUX_AT_REMOVEDIR) === 0);
+		const isDirRemove =
+			name === "rmdir" || (name === "unlinkat" && (Number(args[2] ?? 0n) & LINUX_AT_REMOVEDIR) !== 0);
+		if (state === "absent") {
+			if (isExclFileCreate) states.set(target, "file");
+			else if (isDirCreate) states.set(target, "dir");
+			else return false;
+		} else if (state === "file") {
+			if (isFileRemove) {
+				states.set(target, "absent");
+				completed?.add(target);
+			} else if (
+				((name === "open" || name === "openat") && (openFlags & LINUX_O_CREAT_EXCL) === LINUX_O_CREAT_EXCL) ||
+				isDirCreate ||
+				isDirRemove
+			)
+				return false;
+		} else {
+			if (isDirRemove) {
+				states.set(target, "absent");
+				completed?.add(target);
+			} else if (isExclFileCreate || isDirCreate || isFileRemove) return false;
+		}
+	}
+	return true;
+}
 export function traceTail(
 	source: ReturnType<typeof executionRecords> | TraceTail,
 	cwd: string,
@@ -1281,6 +1368,8 @@ export function traceTail(
 	const pending = new Set<BinaryRecord>();
 	const blockingTaints = new Set<ProvenanceTaint>();
 	let blockingUnsupportedSyscall: string | undefined;
+	const lockConflicts = new Map<string, LiveLockConflict>();
+	const liveEphemeralStates = new Map<string, "absent" | "file" | "dir">();
 	const netlinkSockets = new Set<string>();
 	const liveHermetic = options.hermeticNetwork ? new HermeticNetworkTracker() : undefined;
 	const livePrivateChannels = new Set<string>();
@@ -1302,6 +1391,7 @@ export function traceTail(
 	};
 	let targetStarted = Boolean(options.execution || options.launchPath);
 	let offset = 0;
+	let version = 0;
 	let closed = false;
 	let unsafe = false;
 	let reading: Promise<TraceTail> | undefined;
@@ -1399,12 +1489,14 @@ export function traceTail(
 			writesFile(record) &&
 			(record.paths?.length || !endpoint(TWO_FD_COPY_CALLS.has(record.name) ? record.anchors[1] : record.anchors[0]))
 		) {
+			const ephemeralOk = !record.broker && stepEphemeralState(liveEphemeralStates, record);
 			writes.push({
 				paths: record.paths?.length ? record.paths : undefined,
 				at: record.at,
 				pid: record.pid,
 				opened: isOpen(record.name) || record.name === "mmap",
 				...(record.name === "mmap" ? { mapped: true } : {}),
+				...(!record.broker && record.paths?.length && !ephemeralOk ? { irrevocable: true as const } : {}),
 			});
 			for (const target of record.paths ?? []) {
 				const dir = path.posix.dirname(target);
@@ -1461,6 +1553,34 @@ export function traceTail(
 				blockingUnsupportedSyscall ??= unsupportedTrigger;
 			}
 			if (ipcCalls.has(record.name)) blockingTaints.add("ipc");
+			const liveLockArg = Number(record.args[1] ?? 0n);
+			const liveFcntlLock = record.name === "fcntl" && [5, 6, 36, 37].includes(liveLockArg);
+			if (liveFcntlLock || record.name === "flock") {
+				const liveQuery = liveFcntlLock && (liveLockArg === 5 || liveLockArg === 36);
+				const liveRelease = record.name === "flock" ? !!(liveLockArg & 8) : !liveQuery && record.lock === 2;
+				if (
+					!liveRelease &&
+					((record.name === "flock" && (liveLockArg & 4)) || liveFcntlLock) &&
+					(!ok || (liveQuery && record.lock !== 2))
+				) {
+					const lockTarget = record.paths?.[0];
+					const localToExecution = Boolean(
+						lockTarget &&
+							(liveEphemeralStates.get(lockTarget) === "file" ||
+								semanticRoots.some((r) => containsLogicalPath(r, lockTarget))),
+					);
+					if (!lockTarget) blockingTaints.add("ipc");
+					else if (!localToExecution && !lockConflicts.has(lockTarget)) {
+						lockConflicts.set(lockTarget, {
+							path: lockTarget,
+							syscall: record.name,
+							result: record.result ?? 0,
+							order: record.order,
+							at: record.at,
+						});
+					}
+				}
+			}
 			if (ok && record.name === "socket" && record.args[0] === 16n) {
 				const ep = endpoint(record.file);
 				if (ep) netlinkSockets.add(ep);
@@ -1575,15 +1695,20 @@ export function traceTail(
 			if (yieldPromise) await yieldPromise;
 			consume(record);
 		}
+		if (ready.length > 0) version++;
 		return tail;
 	}
 	const tail: TraceTail = {
+		get version() {
+			return version;
+		},
 		writes,
 		seen,
 		blockingTaints,
 		get blockingUnsupportedSyscall() {
 			return blockingUnsupportedSyscall;
 		},
+		lockConflicts,
 		metadataChangedPaths,
 		readPaths,
 		listedPaths,
@@ -1774,68 +1899,7 @@ export async function findEphemeralSubtreeWrites(
 			continue;
 		}
 		if (!record.paths?.length) continue;
-		const ok = record.result !== undefined && record.result >= 0;
-		const { name, args } = record;
-		if (EPHEMERAL_RENAME_CALLS.has(name)) {
-			if (!record.paths.some((p) => writtenPaths.has(p))) continue;
-			if (!ok || (name === "renameat2" && (args[4] ?? 0n) !== 0n) || record.paths.length !== 2) return undefined;
-			const [src, dst] = record.paths as [string, string];
-			if (
-				!writtenPaths.has(src) ||
-				!writtenPaths.has(dst) ||
-				states.get(src) !== "file" ||
-				states.get(path.posix.dirname(dst)) !== "dir" ||
-				states.get(dst) === "dir"
-			)
-				return undefined;
-			if (src !== dst) {
-				states.set(src, "absent");
-				completed.add(src);
-			}
-			states.set(dst, "file");
-			continue;
-		}
-		for (const target of record.paths) {
-			if (!writtenPaths.has(target)) continue;
-			if (EPHEMERAL_ESCAPE_CALLS.has(name)) return undefined;
-			const state = states.get(target) ?? "absent";
-			if (!ok) {
-				if (state === "absent" && record.result !== -2 && record.result !== -20) return undefined;
-				continue;
-			}
-			const openFlags = name === "open" ? Number(args[1] ?? 0n) : name === "openat" ? Number(args[2] ?? 0n) : 0;
-			const parentOwnedDir = states.get(path.posix.dirname(target)) === "dir";
-			const isExclFileCreate =
-				((name === "open" || name === "openat") &&
-					((openFlags & LINUX_O_CREAT_EXCL) === LINUX_O_CREAT_EXCL ||
-						(parentOwnedDir && (openFlags & LINUX_O_CREAT) !== 0))) ||
-				(parentOwnedDir && name === "creat");
-			const isDirCreate = name === "mkdir" || name === "mkdirat";
-			const isFileRemove =
-				name === "unlink" || (name === "unlinkat" && (Number(args[2] ?? 0n) & LINUX_AT_REMOVEDIR) === 0);
-			const isDirRemove =
-				name === "rmdir" || (name === "unlinkat" && (Number(args[2] ?? 0n) & LINUX_AT_REMOVEDIR) !== 0);
-			if (state === "absent") {
-				if (isExclFileCreate) states.set(target, "file");
-				else if (isDirCreate) states.set(target, "dir");
-				else return undefined;
-			} else if (state === "file") {
-				if (isFileRemove) {
-					states.set(target, "absent");
-					completed.add(target);
-				} else if (
-					((name === "open" || name === "openat") && (openFlags & LINUX_O_CREAT_EXCL) === LINUX_O_CREAT_EXCL) ||
-					isDirCreate ||
-					isDirRemove
-				)
-					return undefined;
-			} else {
-				if (isDirRemove) {
-					states.set(target, "absent");
-					completed.add(target);
-				} else if (isExclFileCreate || isDirCreate || isFileRemove) return undefined;
-			}
-		}
+		if (!stepEphemeralState(states, record, completed, writtenPaths)) return undefined;
 	}
 	for (const target of writtenPaths) {
 		if (states.get(target) !== "absent" || !completed.has(target)) return undefined;
@@ -1992,6 +2056,12 @@ export async function observeExecution(
 	let controlledSocketUsed = false;
 	let hasLocalPidfd = false;
 	let hasExternalPidfd = false;
+	let ipcFromLock = false;
+	let ipcFromOther = false;
+	const addNonLockIpc = () => {
+		ipcFromOther = true;
+		taints.add("ipc");
+	};
 	const streamFlags = new Map(options.outputEndpoints?.map((name, i) => [name, options.outputFlags?.[i]]));
 	for (const record of ordered) {
 		const yieldPromise = slice();
@@ -2251,14 +2321,14 @@ export async function observeExecution(
 				taints.add("network");
 			}
 		}
-		if (ipcCalls.has(name)) taints.add("ipc");
+		if (ipcCalls.has(name)) addNonLockIpc();
 		if (signalPidCalls.has(name)) {
 			taints.add("pid_observation");
 			if (name === "pidfd_send_signal") {
 				const pidfd = Number(BigInt.asIntN(32, args[0] ?? -1n));
-				if (!hasLocalPidfd || hasExternalPidfd || pidfd <= 2) taints.add("ipc");
+				if (!hasLocalPidfd || hasExternalPidfd || pidfd <= 2) addNonLockIpc();
 			} else if (!selected.has(Number(BigInt.asIntN(32, args[0]!)))) {
-				taints.add("ipc");
+				addNonLockIpc();
 			}
 		}
 		if (name === "pidfd_open" && ok) {
@@ -2266,12 +2336,12 @@ export async function observeExecution(
 			if (target > 0 && selected.has(target)) hasLocalPidfd = true;
 			else {
 				hasExternalPidfd = true;
-				taints.add("ipc");
+				addNonLockIpc();
 			}
 		}
 		if (name === "pidfd_getfd" && ok) {
 			hasExternalPidfd = true;
-			taints.add("ipc");
+			addNonLockIpc();
 		}
 		if ((name === "clone" || name === "clone3") && ok && ((args[0] ?? 0n) & LINUX_CLONE_PIDFD) !== 0n)
 			hasLocalPidfd = true;
@@ -2281,17 +2351,17 @@ export async function observeExecution(
 			taints.add("pid_observation");
 		if (name === "wait4" && ok && result > 0) {
 			taints.add("pid_observation");
-			if (!selected.has(result)) taints.add("ipc");
+			if (!selected.has(result)) addNonLockIpc();
 		}
 		if (name === "waitid" && ok) {
 			taints.add("pid_observation");
 			if (args[4] && args[4] !== 0n) taints.add("clock");
 			if (args[0] === LINUX_P_PIDFD) {
 				const pidfd = Number(BigInt.asIntN(32, args[1] ?? -1n));
-				if (!hasLocalPidfd || hasExternalPidfd || pidfd <= 2) taints.add("ipc");
+				if (!hasLocalPidfd || hasExternalPidfd || pidfd <= 2) addNonLockIpc();
 			} else {
 				const target = args[0] === LINUX_P_PID ? Number(BigInt.asIntN(32, args[1]!)) : 0;
-				if (target <= 0 || !selected.has(target)) taints.add("ipc");
+				if (target <= 0 || !selected.has(target)) addNonLockIpc();
 			}
 		}
 		if (
@@ -2306,7 +2376,7 @@ export async function observeExecution(
 		if (name === "sysinfo" || name === "getrusage" || schedRead) taints.add("clock");
 		if (schedRead && args[0] !== 0n) {
 			taints.add("pid_observation");
-			if (!selected.has(Number(BigInt.asIntN(32, args[0]!)))) taints.add("ipc");
+			if (!selected.has(Number(BigInt.asIntN(32, args[0]!)))) addNonLockIpc();
 		}
 		if ((name === "sched_getscheduler" || name === "sched_getparam") && ok) {
 			const target = args[0] === 0n ? pid : Number(BigInt.asIntN(32, args[0]!));
@@ -2394,10 +2464,18 @@ export async function observeExecution(
 			const release = name === "flock" ? !!(cmd & 8) : !query && record.lock === 2;
 			if (!release && ((name === "flock" && cmd & 4) || (lockCommand && cmd !== 7 && cmd !== 38))) {
 				const target = paths?.[0];
+				const intraTreeOwned = Boolean(
+					(target && ephemeral?.has(target)) ||
+						(file && createdFiles.has(objectKey(file) ?? "")),
+				);
 				if (ok && target && (!query || record.lock === 2)) {
 					if (!ephemeral?.has(target))
 						locks.set(target, !!locks.get(target) || (name === "flock" ? !!(cmd & 2) : record.lock !== 0));
-				} else taints.add("ipc");
+				} else if (!intraTreeOwned || (!query && result !== -11 && result !== -13) || (query && !ok)) {
+					if (target && (result === -11 || result === -13 || (query && ok))) ipcFromLock = true;
+					else ipcFromOther = true;
+					taints.add("ipc");
+				}
 			}
 		}
 		if (destination >= 0 && channel && ok && name === "ioctl" && cmd === 0x5421)
@@ -2610,10 +2688,15 @@ export async function observeExecution(
 		...(hasRelatimeFallbacks() ? { relatimeMetadataFallbacks } : {}),
 		written: [...written].sort(),
 		external: [...external].sort(),
+		...(() => {
+			const parents = [...writtenParents].filter((dir) => dir.startsWith("/") && relative(dir) === undefined).sort();
+			return parents.length ? { externalWrittenParents: parents } : {};
+		})(),
 		locks: [...locks].map(([path, exclusive]) => ({ path, exclusive })),
 		...(hermeticNet?.fixedPorts.size
 			? { hermeticFixedPorts: [...hermeticNet.fixedPorts].sort((a, b) => a - b) }
 			: {}),
+		...(ipcFromLock && !ipcFromOther ? { transientIpcOnly: true as const } : {}),
 	};
 }
 

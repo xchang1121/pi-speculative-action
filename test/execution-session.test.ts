@@ -666,7 +666,7 @@ test("handles unadoptable exclusive branches, preserves active parent branches, 
 		expect(host.actors.at(-1)?.computation?.hiddenComputeMs).toBeGreaterThan(0);
 	} finally { await host.dispose(); await sandbox.dispose(); }
 });
-test("exclusive_branch skips unsettled unbounded runs, adopts settled runs, boosts in-flight writes with stall fallback, and suppresses unadoptable keys", async () => {
+test("exclusive_branch joins exact in-flight runs with boost, adopts settled runs, wakes immediately on unadoptable, and keeps transient lock conflicts unpoisoned", async () => {
 	const route: SpeculativeExecutionRoute = {
 		backend: "linux_process_reuse",
 		fingerprint: "sandbox",
@@ -674,9 +674,10 @@ test("exclusive_branch skips unsettled unbounded runs, adopts settled runs, boos
 		isolation: "runtime_sandbox",
 		reuse: "exclusive_branch",
 	};
-	const gates = { running: gated(), write: gated(), unadopt: gated() };
+	const gates = { running: gated(), write: gated(), unadopt: gated(), transient: gated() };
 	const rejections: string[] = [];
 	const boostEvents: string[] = [];
+	let transientAttempts = 0;
 	const session = new LocalExecutionSession<string>({
 		settings: () => ({ maxConcurrentActions: 4, resourceCacheMaxEntries: 16, resourceCacheMaxBytes: 4096 }),
 		key: async (call) => PI_ACTION_SEMANTICS.buildKey(call.tool, call.input, process.cwd(), undefined, { fingerprint: "sandbox" }),
@@ -695,10 +696,20 @@ test("exclusive_branch skips unsettled unbounded runs, adopts settled runs, boos
 				});
 				await Promise.race([gates.write.wait(), aborted(signal, gates.write)]);
 			} else if (cmd === "running") {
+				resources.onActorWait?.((_waitSignal, options) => {
+					if (!options?.boost) return;
+					boostEvents.push("bash:start");
+					return () => { boostEvents.push("bash:stop"); };
+				});
 				await Promise.race([gates.running.wait(), aborted(signal, gates.running)]);
 			} else if (cmd === "bad") {
 				resources.onUnadoptable?.("mutable_host_input");
 				await Promise.race([gates.unadopt.wait(), aborted(signal, gates.unadopt)]);
+			} else if (cmd === "transient_lock") {
+				if (++transientAttempts === 1) {
+					resources.onUnadoptable?.("taint:ipc", { transient: true });
+					await Promise.race([gates.transient.wait(), aborted(signal, gates.transient)]);
+				}
 			}
 			signal.throwIfAborted();
 			return {
@@ -713,16 +724,15 @@ test("exclusive_branch skips unsettled unbounded runs, adopts settled runs, boos
 		rejection: (_call, r) => { rejections.push(r.cause.code); },
 	});
 	try {
-		// Unsettled unbounded exclusive_branch never blocks Actor; Actor runs natively immediately.
+		// Exact-match in-flight exclusive_branch joins with priority boost regardless of tool effect category.
 		const runCall: ExecutionCall = { tool: "bash", input: { command: "running" } };
 		const h1 = session.speculate(runCall);
 		await gates.running.entered;
-		const tRun = performance.now();
-		expect(await session.execute(runCall)).toMatchObject({ output: "native:bash:running", served: false });
-		expect(performance.now() - tRun).toBeLessThan(120);
+		setTimeout(() => gates.running.release(), 25);
+		expect(await session.execute(runCall)).toMatchObject({ output: "spec", served: true });
 		await h1.completion;
 
-		// Settled unbounded exclusive_branch is adopted immediately from cache.
+		// Settled exclusive_branch is adopted immediately from cache.
 		const settledCall: ExecutionCall = { tool: "bash", input: { command: "settled" } };
 		expect(await session.speculate(settledCall).completion).toMatchObject({ status: "completed" });
 		expect(await session.execute(settledCall)).toMatchObject({ output: "spec", served: true });
@@ -735,7 +745,7 @@ test("exclusive_branch skips unsettled unbounded runs, adopts settled runs, boos
 		setTimeout(() => gates.write.release(), 25);
 		expect(await session.execute(writeCall)).toMatchObject({ output: "spec", served: true });
 		await Promise.all([hw1.completion, hw2.completion]);
-		expect(boostEvents).toEqual(["start:true", "stop"]);
+		expect(boostEvents).toEqual(["bash:start", "bash:stop", "start:true", "stop"]);
 
 		const badCall: ExecutionCall = { tool: "bash", input: { command: "bad" } };
 		const h3 = session.speculate(badCall);
@@ -748,10 +758,18 @@ test("exclusive_branch skips unsettled unbounded runs, adopts settled runs, boos
 		expect(await session.execute(badCall)).toMatchObject({ output: "native:bash:bad", served: false });
 		expect(performance.now() - t0).toBeLessThan(150);
 		expect(rejections).toContain("process_provenance_indeterminate");
+
+		// Transient lock conflict rejects the current run without poisoning repeat speculation on the same key.
+		const lockCall: ExecutionCall = { tool: "bash", input: { command: "transient_lock" } };
+		const hLock1 = session.speculate(lockCall);
+		await gates.transient.entered;
+		expect(await hLock1.completion).toMatchObject({ status: "rejected", reason: "process_provenance_indeterminate" });
+		expect(await session.speculate(lockCall).completion).toMatchObject({ status: "completed", output: "spec" });
 	} finally {
 		gates.running.release();
 		gates.write.release();
 		gates.unadopt.release();
+		gates.transient.release();
 		await session.close();
 	}
 });

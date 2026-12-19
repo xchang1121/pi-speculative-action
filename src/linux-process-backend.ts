@@ -522,14 +522,19 @@ interface DomainExecution {
 	readonly resume: () => void;
 	readonly exit: Promise<number>;
 }
+interface LiveAdoptabilityResult {
+	readonly reason: string;
+	readonly transient?: boolean;
+}
 interface LiveRequestWatcher {
 	readonly pid?: number;
 	readonly ancestors: readonly number[];
-	readonly probe: () => Promise<string | undefined>;
+	readonly probe: () => Promise<LiveAdoptabilityResult | undefined>;
 }
 interface DescendantUnadoptable {
 	readonly ancestors: readonly number[];
 	readonly reason: string;
+	readonly transient?: boolean;
 }
 function isDescendantWatcher(child: { readonly ancestors: readonly number[] }, ancestor: { readonly pid?: number }): boolean {
 	return ancestor.pid === undefined || child.ancestors.includes(ancestor.pid);
@@ -831,14 +836,27 @@ export class LinuxProcessReuseBackend {
 		}
 		return true;
 	}
-	private recordUnadoptableTaint(weakKey: string, taints: readonly ProvenanceTaint[]): void {
+	private recordUnadoptableObservation(weakKey: string, observations: readonly ExecutionObservation[]): boolean {
 		const accepted = acceptedReplayTaints();
-		const blocking = taints.filter(
-			(taint) =>
-				(taint === "unsupported_syscall" || taint === "network" || taint === "ipc") &&
-				!accepted.includes(taint),
-		);
-		if (blocking.length) this.unadoptableWeakKeys.set(weakKey, `taint:${[...new Set(blocking)].join(",")}`);
+		const blocking = [
+			...new Set(
+				observations
+					.flatMap((part) => part.taints)
+					.filter(
+						(taint) =>
+							(taint === "unsupported_syscall" || taint === "network" || taint === "ipc") &&
+							!accepted.includes(taint),
+					),
+			),
+		];
+		if (!blocking.length) return false;
+		const transientLockOnly =
+			blocking.length === 1 &&
+			blocking[0] === "ipc" &&
+			observations.some((part) => part.transientIpcOnly) &&
+			observations.every((part) => !part.taints.includes("ipc") || part.transientIpcOnly);
+		if (!transientLockOnly) this.unadoptableWeakKeys.set(weakKey, `taint:${blocking.join(",")}`);
+		return transientLockOnly;
 	}
 	private configureHandoffs() {
 		this.handoffs.configure(
@@ -1769,7 +1787,7 @@ export class LinuxProcessReuseBackend {
 										this.setError(undefined, `actor_child_unpublished:${actorUnpublishedReasons(observed).join(",")}`, "tainted");
 									if (observed.taints.some((t) => t === "unsupported_syscall" || t === "network" || t === "ipc")) {
 										const child = typeof entry.prototype === "function" ? await entry.prototype() : entry.prototype;
-										if (child) this.recordUnadoptableTaint(processWeakKey(child), observed.taints);
+										if (child) this.recordUnadoptableObservation(processWeakKey(child), [observed]);
 									}
 									return undefined;
 								}
@@ -1948,7 +1966,7 @@ export class LinuxProcessReuseBackend {
 	): Promise<PreparedActorProcess | undefined> {
 		const reasons = actorUnpublishedReasons(observation);
 		if (!observation.complete || reasons.length) {
-			this.recordUnadoptableTaint(processWeakKey(prototype), observation.taints);
+			this.recordUnadoptableObservation(processWeakKey(prototype), [observation]);
 			this.setError(undefined, `actor_${whole ? "command" : "child"}_unpublished:${reasons.join(",")}`, "tainted");
 			return undefined;
 		}
@@ -2089,7 +2107,10 @@ export class LinuxProcessReuseBackend {
 			: undefined;
 	}
 	async open(
-		input: Pick<ExecutionResourceContext, "onOperationAdopted" | "acceptOperationScope" | "onUnadoptable" | "onActorWait"> & {
+		input: Pick<
+			ExecutionResourceContext,
+			"onOperationAdopted" | "acceptOperationScope" | "onUnadoptable" | "onActorWait" | "onExternalReleased"
+		> & {
 			readonly adoptable?: boolean;
 			readonly inputs?: ResourceObjectInputs;
 			readonly takeInputs?: () => ResourceObjectInputs | undefined;
@@ -2421,9 +2442,12 @@ export class LinuxProcessReuseBackend {
 								clearExecutionState();
 							}
 						} finally {
+							session.stopLiveWatch?.();
+							session.stopLiveWatch = undefined;
 							try {
 								await session.resources.dispose();
 							} finally {
+								session.resolveExternalReleased();
 								this.producers--;
 							}
 						}
@@ -2562,6 +2586,44 @@ export class LinuxProcessReuseBackend {
 			new WorkspaceStructureCapture(tmpUpper, { exclude: [], content: privateContentOptions }, domain),
 			(item) => item.clear(),
 		);
+		let resolveExternalReleased!: () => void;
+		const externalReleased = new Promise<void>((resolve) => {
+			resolveExternalReleased = resolve;
+		});
+		let externalReleaseStarted = false;
+		let externalReleaseTimer: ReturnType<typeof setTimeout> | undefined;
+		const stopExternalReleaseTimer = () => {
+			if (externalReleaseTimer !== undefined) {
+				clearTimeout(externalReleaseTimer);
+				externalReleaseTimer = undefined;
+			}
+		};
+		const startExternalReleaseMonitor = () => {
+			if (externalReleaseStarted) return;
+			externalReleaseStarted = true;
+			if (!controller.signal.aborted) controller.abort(new Error("Linux process session aborted"));
+			const poll = () => {
+				externalReleaseTimer = undefined;
+				const killed = domain.kill();
+				if (!killed.ok) return; // Fail closed: release resolves in close() finally.
+				if (killed.populated === 0) {
+					resolveExternalReleased();
+					return;
+				}
+				const intervalMs = Math.max(1, Math.ceil(speculativeConfig().nativeBuild.domainRetirePollUs / 1000));
+				externalReleaseTimer = setTimeout(poll, intervalMs);
+				externalReleaseTimer.unref?.();
+			};
+			poll();
+		};
+		allocation.defer(stopExternalReleaseTimer);
+		if (input.signal) {
+			if (input.signal.aborted) startExternalReleaseMonitor();
+			else {
+				input.signal.addEventListener("abort", startExternalReleaseMonitor, { once: true });
+				allocation.defer(() => input.signal!.removeEventListener("abort", startExternalReleaseMonitor));
+			}
+		}
 		committed = true;
 		const resources = allocation.move();
 		const session = {
@@ -2595,6 +2657,11 @@ export class LinuxProcessReuseBackend {
 			incompleteReasons: new Set<string>(),
 			onUnadoptable: input.onUnadoptable,
 			liveAdoptability: new Set<LiveRequestWatcher>(),
+			rootWatcher: undefined as LiveRequestWatcher | undefined,
+			liveWatchRefs: 0,
+			boostRefs: 0,
+			stopLiveWatch: undefined as (() => void) | undefined,
+			resolveExternalReleased,
 			descendantUnadoptable: [] as DescendantUnadoptable[],
 			// Concurrent writers retain their live trace or settled writes for ownership attribution.
 			writers: workspaceWriterRecords(input.workspace),
@@ -2638,25 +2705,51 @@ export class LinuxProcessReuseBackend {
 			privateStructure,
 			tmpStructure,
 		};
+		input.onExternalReleased?.(externalReleased);
+		const syncSessionLiveWatch = () => {
+			const active = session.liveWatchRefs > 0 && !session.signal.aborted && session.incompleteReasons.size === 0;
+			if (active && !session.stopLiveWatch) {
+				session.stopLiveWatch = watchLiveAdoptability(
+					() => session.liveWatchRefs > 0 && !session.signal.aborted && session.incompleteReasons.size === 0,
+					async () => {
+						const primary = session.rootWatcher;
+						if (primary) {
+							const hit = await primary.probe();
+							if (hit) return markSessionUnadoptable(session, hit.reason, { transient: hit.transient }), true;
+							return false;
+						}
+						for (const watcher of [...session.liveAdoptability]) {
+							const hit = await watcher.probe();
+							if (hit) return markSessionUnadoptable(session, hit.reason, { transient: hit.transient }), true;
+						}
+						return false;
+					},
+					session.signal,
+					{ ignoreForeground: true },
+				);
+			} else if (!active && session.stopLiveWatch) {
+				const stop = session.stopLiveWatch;
+				session.stopLiveWatch = undefined;
+				stop();
+			}
+		};
 		input.onActorWait?.((waitSignal, waitOptions) => {
 			const boost = waitOptions?.boost === true;
-			if (boost) session.domain.priority?.(true);
-			const stopWatch = watchLiveAdoptability(
-				() => !waitSignal.aborted && !session.signal.aborted && session.incompleteReasons.size === 0,
-				async () => {
-					for (const watcher of [...session.liveAdoptability]) {
-						const reason = await watcher.probe();
-						if (reason) return markSessionUnadoptable(session, reason), true;
-					}
-					return false;
-				},
-				waitSignal,
-				boost ? { ignoreForeground: true } : undefined,
-			);
-			return () => {
-				stopWatch();
-				if (boost) session.domain.priority?.(false);
+			let released = false;
+			session.liveWatchRefs++;
+			if (boost && ++session.boostRefs === 1) session.domain.priority?.(true);
+			syncSessionLiveWatch();
+			const stop = () => {
+				if (released) return;
+				released = true;
+				waitSignal.removeEventListener("abort", stop);
+				session.liveWatchRefs = Math.max(0, session.liveWatchRefs - 1);
+				if (boost && --session.boostRefs === 0) session.domain.priority?.(false);
+				syncSessionLiveWatch();
 			};
+			if (waitSignal.aborted) stop();
+			else waitSignal.addEventListener("abort", stop, { once: true });
+			return stop;
 		});
 		return { session, ready, readyAt, controller };
 	}
@@ -3217,16 +3310,22 @@ export class LinuxProcessReuseBackend {
 						};
 						let stopLiveHandoffWatch: (() => void) | undefined;
 						let probeStopped = false;
+						let lastTailVersion = -1;
+						let stickyVerdict: LiveAdoptabilityResult | undefined;
 						let checkedWriteIndex = 0;
 						const checkedReads = new Set<string>();
 						const checkedListings = new Set<string>();
 						const checkedMetadata = new Set<string>();
 						const selfAncestors = domain?.ancestors ?? [];
-						const probeSelfUnadoptable = async (): Promise<string | undefined> => {
+						const probeSelfUnadoptable = async (): Promise<LiveAdoptabilityResult | undefined> => {
+							if (stickyVerdict) return stickyVerdict;
 							if (probeStopped || session.signal.aborted || work.signal.aborted) return undefined;
+							const recordVerdict = (verdict: LiveAdoptabilityResult) => (stickyVerdict = verdict);
 							try {
 								const snap = await tail.read();
 								if (probeStopped || session.signal.aborted || work.signal.aborted) return undefined;
+								if (snap.version === lastTailVersion) return stickyVerdict;
+								lastTailVersion = snap.version;
 								const accepted = acceptedReplayTaints();
 								const blocking = [...(snap.blockingTaints ?? [])].filter((t) => !accepted.includes(t));
 								if (blocking.length) {
@@ -3235,7 +3334,10 @@ export class LinuxProcessReuseBackend {
 											? `${t}:${snap.blockingUnsupportedSyscall}`
 											: t,
 									);
-									return `taint:${detail.join(",")}`;
+									return recordVerdict({ reason: `taint:${detail.join(",")}` });
+								}
+								if (snap.lockConflicts?.size && !accepted.includes("ipc")) {
+									return recordVerdict({ reason: "taint:ipc", transient: true });
 								}
 								const processCfg = speculativeConfig().processReuse;
 								const stableDevices = processCfg.stableDevices;
@@ -3262,14 +3364,15 @@ export class LinuxProcessReuseBackend {
 													target === path.posix.join(session.gitDirectory, "index.lock"))
 											)
 												continue;
+											if (write.irrevocable) return recordVerdict({ reason: `top_evidence:mutable:${target}` });
 											const hostExcluded = pathContains(session.workspace.sandboxRoot, target)
 												? path.join(session.sourceRoot, path.posix.relative(session.workspace.sandboxRoot, target))
 												: target;
 											try {
 												lstatSync(hostExcluded, { bigint: true });
-												return `top_evidence:mutable:${target}`;
+												return recordVerdict({ reason: `top_evidence:mutable:${target}` });
 											} catch (error) {
-												if (!missing(error)) return `top_evidence:mutable:${target}`;
+												if (!missing(error)) return recordVerdict({ reason: `top_evidence:mutable:${target}` });
 												continue;
 											}
 										}
@@ -3287,10 +3390,28 @@ export class LinuxProcessReuseBackend {
 												(!hostStat.isDirectory() && since > 0 && Number(hostStat.ctimeMs) > since) ||
 												(!hostStat.isFile() && !hostStat.isDirectory())
 											)
-												return `external_write:${target}`;
+												return recordVerdict({ reason: `external_write:${target}` });
 										} catch {
 											/* Missing or unreadable external path is verified at seal time. */
 										}
+									}
+								}
+								for (const rawChanged of snap.metadataChangedPaths ?? []) {
+									if (checkedMetadata.has(rawChanged)) continue;
+									checkedMetadata.add(rawChanged);
+									const target = path.posix.resolve(rawChanged);
+									if (
+										classifyObservedSpecialPath(target) ||
+										pathContains(session.sourceRoot, target) ||
+										pathContains(session.workspace.sandboxRoot, target) ||
+										pathContains(session.processRoot, target)
+									)
+										continue;
+									try {
+										lstatSync(target, { bigint: true });
+										return recordVerdict({ reason: `metadata_changed:${target}` });
+									} catch {
+										/* Vanished private object or unreadable path is verified at seal time. */
 									}
 								}
 								if (!processCfg.contentAddressedPaths.length && processCfg.volatilePaths.length) {
@@ -3325,31 +3446,13 @@ export class LinuxProcessReuseBackend {
 										if (checkedReads.has(rawRead)) continue;
 										checkedReads.add(rawRead);
 										const reason = await checkVolatile(rawRead, Boolean(snap.listedPaths?.has(rawRead)));
-										if (reason) return reason;
+										if (reason) return recordVerdict({ reason });
 									}
 									for (const rawListed of snap.listedPaths ?? []) {
 										if (checkedListings.has(rawListed)) continue;
 										checkedListings.add(rawListed);
 										const reason = await checkVolatile(rawListed, true);
-										if (reason) return reason;
-									}
-								}
-								for (const rawChanged of snap.metadataChangedPaths ?? []) {
-									if (checkedMetadata.has(rawChanged)) continue;
-									checkedMetadata.add(rawChanged);
-									const target = path.posix.resolve(rawChanged);
-									if (
-										classifyObservedSpecialPath(target) ||
-										pathContains(session.sourceRoot, target) ||
-										pathContains(session.workspace.sandboxRoot, target) ||
-										pathContains(session.processRoot, target)
-									)
-										continue;
-									try {
-										lstatSync(target, { bigint: true });
-										return `metadata_changed:${target}`;
-									} catch {
-										/* Vanished private object or unreadable path is verified at seal time. */
+										if (reason) return recordVerdict({ reason });
 									}
 								}
 								return undefined;
@@ -3361,30 +3464,32 @@ export class LinuxProcessReuseBackend {
 									errorMessage(error) === "execution trace closed"
 								)
 									return undefined;
-								return `trace:${errorMessage(error)}`;
+								return recordVerdict({ reason: `trace:${errorMessage(error)}` });
 							}
 						};
 						let watcher!: LiveRequestWatcher;
-						const recordHostUnadoptable = (reason: string) => {
-							if (domain) session.descendantUnadoptable.push({ ancestors: selfAncestors, reason });
+						const recordHostUnadoptable = (reason: string, transient?: boolean) => {
+							if (domain) session.descendantUnadoptable.push({ ancestors: selfAncestors, reason, transient });
 						};
-						const failRunningHandoff = (reason: string) => {
+						const failRunningHandoff = (hit: LiveAdoptabilityResult) => {
 							stopLiveHandoffWatch?.();
 							stopLiveHandoffWatch = undefined;
-							if (session.invocation) markSessionUnadoptable(session, reason);
+							if (session.invocation) markSessionUnadoptable(session, hit.reason, { transient: hit.transient });
 							this.handoffs.complete(weakKey, work);
-							if (!domain && (reason.startsWith("trace:") || reason === "input_changed")) session.controller.abort();
+							if (!domain && (hit.reason.startsWith("trace:") || hit.reason === "input_changed"))
+								session.controller.abort();
 						};
-						const probeLiveUnadoptable = async (): Promise<string | undefined> => {
-							const ownReason = await probeSelfUnadoptable();
-							if (ownReason) return ownReason;
+						const probeLiveUnadoptable = async (): Promise<LiveAdoptabilityResult | undefined> => {
+							const ownHit = await probeSelfUnadoptable();
+							if (ownHit) return ownHit;
 							for (const prior of session.descendantUnadoptable) {
-								if (isDescendantWatcher(prior, watcher)) return prior.reason;
+								if (isDescendantWatcher(prior, watcher))
+									return { reason: prior.reason, transient: prior.transient };
 							}
 							for (const candidate of [...session.liveAdoptability]) {
 								if (candidate !== watcher && isDescendantWatcher(candidate, watcher)) {
-									const childReason = await candidate.probe();
-									if (childReason) return childReason;
+									const childHit = await candidate.probe();
+									if (childHit) return childHit;
 								}
 							}
 							return undefined;
@@ -3395,21 +3500,22 @@ export class LinuxProcessReuseBackend {
 							probe: probeSelfUnadoptable,
 						};
 						session.liveAdoptability.add(watcher);
+						if (!domain) session.rootWatcher = watcher;
 						const advancing = (advance = async () => true) =>
 							this.handoffs.observeRunning(weakKey, work, async () => {
-								const reason = await probeLiveUnadoptable();
-								if (reason) return failRunningHandoff(reason), false;
+								const hit = await probeLiveUnadoptable();
+								if (hit) return failRunningHandoff(hit), false;
 								const stale = await (inputCheck ??= changedInput().catch(() => true).finally(() => { inputCheck = undefined; }));
-								if (stale) return failRunningHandoff("input_changed"), false;
+								if (stale) return failRunningHandoff({ reason: "input_changed" }), false;
 								stopLiveHandoffWatch ??= watchLiveAdoptability(
 									() => !session.signal.aborted && !work.signal.aborted,
 									async () => {
-										const liveReason = await probeLiveUnadoptable();
-										if (liveReason) return failRunningHandoff(liveReason), true;
+										const liveHit = await probeLiveUnadoptable();
+										if (liveHit) return failRunningHandoff(liveHit), true;
 										const hostDelta = session.workspace.sourceChanges?.();
 										if (hostDelta && (hostDelta.uncertain || hostDelta.paths.length > 0)) {
 											const becameStale = await (inputCheck ??= changedInput().catch(() => true).finally(() => { inputCheck = undefined; }));
-											if (becameStale) return failRunningHandoff("input_changed"), true;
+											if (becameStale) return failRunningHandoff({ reason: "input_changed" }), true;
 										}
 										return false;
 									},
@@ -3424,6 +3530,7 @@ export class LinuxProcessReuseBackend {
 							stopLiveHandoffWatch?.();
 							stopLiveHandoffWatch = undefined;
 							session.liveAdoptability.delete(watcher);
+							if (session.rootWatcher === watcher) session.rootWatcher = undefined;
 							releaseAdvance();
 						};
 						let launchArgv: readonly [string, ...string[]] | undefined;
@@ -3594,6 +3701,10 @@ export class LinuxProcessReuseBackend {
 											hermeticNetwork: true,
 										});
 									})();
+						const checkAborted = () => {
+							if (session.signal.aborted || (outlet && work.signal.aborted)) throw new Error("aborted");
+						};
+						const drainSignal = AbortSignal.any([session.signal, work.signal]);
 						if (domain) {
 							domain.resume();
 							const exited = await waitForCompletion(domain.exit, session.signal);
@@ -3652,11 +3763,13 @@ export class LinuxProcessReuseBackend {
 								.finally(() => {
 									writer!.endedAt = Date.now();
 								});
+							checkAborted();
 							await reconcileNamespacePrivateWrites(session.processRoot, session.kernelMountNs.tmpStage);
 							session.kernelMountNs.reconciled = true;
 						}
 						if (!domain && outputEndpoints) {
 							session.outputs.nested.delete(outputEndpoints);
+							checkAborted();
 							completedObservation = verifyProcessOutput(await observe(), outcome.output, outcome.captureComplete !== false);
 							if (completedObservation.complete && completedObservation.output)
 								outcome = { ...outcome, output: completedObservation.output };
@@ -3672,15 +3785,30 @@ export class LinuxProcessReuseBackend {
 							};
 						const observedProcessMs = Math.max(0, performance.now() - processStarted);
 						releaseRunning();
-						const checkAborted = () => {
-							if (session.signal.aborted || (outlet && work.signal.aborted)) throw new Error("aborted");
-						};
 						checkAborted();
-						await waitForForegroundDrain(work.signal);
+						await waitForForegroundDrain(drainSignal);
 						checkAborted();
 						try {
 							transactionFinishing = true;
 							const observing = observe();
+							// Notify waiters immediately once trace parsing detects blocking taints, before transaction.finish / privateCommits.
+							void observing.then(
+								(obs) => {
+									const acceptedNow = acceptedReplayTaints();
+									const obsBlocking = obs.taints.filter((t) => !acceptedNow.includes(t));
+									if (obsBlocking.length > 0) {
+										this.handoffs.complete(weakKey, work);
+										if (outlet) {
+											const transientLockOnly = this.recordUnadoptableObservation(weakKey, [obs]);
+											const reason = `taint:${[...new Set(obsBlocking)].join(",")}`;
+											if (session.invocation)
+												markSessionUnadoptable(session, reason, { transient: transientLockOnly });
+											recordHostUnadoptable(reason, transientLockOnly);
+										}
+									}
+								},
+								() => undefined,
+							);
 							const roots = [session.workspace.sandboxRoot, session.sourceRoot];
 							const own = writer!;
 							const named = (target: string) =>
@@ -3773,26 +3901,21 @@ export class LinuxProcessReuseBackend {
 										taints: observation.taints.filter((taint) => taint !== "trace_incomplete"),
 									}
 								: observation;
+							const ownObservation =
+								channel && structuralObservation.controlledSocketUsed
+									? await channel.observe(structuralObservation)
+									: structuralObservation;
+							if (!outlet && ownObservation.complete && !ownObservation.incompleteReasons.length)
+								unattributed = ownObservation;
 							if (!delta.complete) {
 								stage = "transaction_capture";
-								unattributed = structuralObservation;
 								throw new Error(`workspace transaction is incomplete: ${delta.reason}`);
 							}
 							const { before, after } = delta;
 							stage = "workspace_effects";
 							const effects = diffWorkspaceStructures(before, after, delta.changes, session.projection);
-							if (!effects.complete) unattributed = structuralObservation;
 							stage = "dependencies";
 							const sources = evidenceSources([...(own.descendants ?? []), ...proofOwners]);
-							const ownObservation =
-								channel && structuralObservation.controlledSocketUsed
-									? await channel.observe(structuralObservation)
-									: structuralObservation;
-							// If a nested child's individual certificate capture races with concurrent sibling writers
-							// (e.g. file_changed_during_capture / unsealed input image), fall back to folding its
-							// complete observation into the enclosing session's unified seal once all children exit.
-							if (!outlet && ownObservation.complete && !ownObservation.incompleteReasons.length)
-								unattributed = ownObservation;
 							const observed = [
 								ownObservation,
 								...sources.flatMap((child) => child.observation ?? []),
@@ -3816,10 +3939,10 @@ export class LinuxProcessReuseBackend {
 								// Wake any Actor waiting on this child handoff immediately rather than after dependency capture.
 								this.handoffs.complete(weakKey, work);
 								if (outlet) {
-									this.recordUnadoptableTaint(weakKey, earlyBlockingTaints);
+									const transientLockOnly = this.recordUnadoptableObservation(weakKey, observed);
 									const reason = `taint:${earlyBlockingTaints.join(",")}`;
-									if (session.invocation) markSessionUnadoptable(session, reason);
-									recordHostUnadoptable(reason);
+									if (session.invocation) markSessionUnadoptable(session, reason, { transient: transientLockOnly });
+									recordHostUnadoptable(reason, transientLockOnly);
 								}
 							}
 							if (!outlet && earlyBlockingTaints.length > 0) {
@@ -4940,7 +5063,9 @@ function recordProcessDependency(session: ActiveSession, dependency: TimelineDep
 async function measureProcess<T>(session: ActiveSession, execute: () => Promise<T>, pid?: number) {
 	const first = session.computations.length;
 	const result = await TimelineInterval.measure(execute, () =>
-		session.computations.slice(first).filter((input) => processDependencyPIDs.get(input) === pid),
+		session.computations
+			.slice(first)
+			.filter((input) => pid === undefined || processDependencyPIDs.get(input) === pid),
 	);
 	recordProcessDependency(session, ownedDependency(result.computation), pid);
 	return result.output;
@@ -5003,7 +5128,11 @@ function reusedComputation(
 		TimelineInterval.unknownReuse(`${certificate.id}:${certificate.createdAt}`);
 	return { computation, shared: acquired?.waiting, reused: true };
 }
-function markSessionUnadoptable(session: ActiveSession, reason: string): void {
+function markSessionUnadoptable(
+	session: ActiveSession,
+	reason: string,
+	options?: { readonly transient?: boolean },
+): void {
 	session.incompleteReasons.add(reason);
 	if (session.adoptable) {
 		session.onUnadoptable?.(reason, {
@@ -5013,6 +5142,7 @@ function markSessionUnadoptable(session: ActiveSession, reason: string): void {
 				reason.startsWith("top_evidence:mutable:") ||
 				reason.startsWith("metadata_changed:") ||
 				reason.startsWith("top_evidence:metadata_changed:"),
+			...(options?.transient ? { transient: true } : {}),
 		});
 	}
 }
@@ -5385,12 +5515,24 @@ async function captureDependencies(
 		nonAtimeFields: readonly FilesystemObservationField[],
 		observedAtimeNs?: bigint,
 		observedNonAtimeDigest?: Sha256Digest,
-	): boolean =>
-		(baseline.atimeNs <= baseline.mtimeNs || baseline.atimeNs <= baseline.ctimeNs) &&
-		(filesystemObservationDigest(baseline, dep.fields) === dep.digest ||
-			(observedAtimeNs !== undefined &&
-				observedAtimeNs > baseline.atimeNs &&
-				observedNonAtimeDigest === filesystemObservationDigest(baseline, nonAtimeFields)));
+	): boolean => {
+		if (filesystemObservationDigest(baseline, dep.fields) === dep.digest) {
+			return baseline.atimeNs <= baseline.mtimeNs || baseline.atimeNs <= baseline.ctimeNs;
+		}
+		if (
+			observedAtimeNs === undefined ||
+			observedAtimeNs === baseline.atimeNs ||
+			observedNonAtimeDigest !== filesystemObservationDigest(baseline, nonAtimeFields)
+		)
+			return false;
+		const earlier = observedAtimeNs < baseline.atimeNs ? observedAtimeNs : baseline.atimeNs;
+		const later = observedAtimeNs > baseline.atimeNs ? observedAtimeNs : baseline.atimeNs;
+		return (
+			earlier <= baseline.mtimeNs ||
+			earlier <= baseline.ctimeNs ||
+			later - earlier >= 86_400_000_000_000n
+		);
+	};
 	const stripExternalAtime = async (
 		dep: Extract<DynamicDependency, { kind: "metadata" }>,
 		observedAtimeNs?: bigint,
@@ -6018,23 +6160,34 @@ async function captureDependencies(
 	const rebased = (
 		await mapFilesystem([...new Set(runs.flatMap((run) => run.dependencies))], atStart)
 	).flatMap((dependency) => dependency ?? (add(undefined, "start_state_unavailable"), []));
+	const externalParentWrites = new Set(observations.flatMap((part) => part.externalWrittenParents ?? []));
 	const parentPrestateTargets = new Set<string>();
+	const externalParentPrestateTargets = new Set<string>();
 	for (const [identity, dependency] of dependencies)
 		if (!dependency && !rebased.some((dependency) => dynamicDependencyIdentity(dependency) === identity)) {
 			const target = afterWriteMetadataTargets.get(identity);
 			const targetPhysical = target ? session.projection.toPhysical(target) : undefined;
 			const selfWritten = Boolean(targetPhysical && (created.has(targetPhysical) || parentWrites.has(targetPhysical)));
+			const externalParentWritten = Boolean(
+				target && !pathContains(session.sourceRoot, target) && externalParentWrites.has(target),
+			);
 			const accepted = acceptedReplayTaints();
 			if (
 				target &&
 				accepted.includes("clock") &&
 				accepted.includes("confinement_observation") &&
-				(changed.has(target) || changedParents.has(target) || selfWritten || external.before.get(target) !== undefined)
+				(changed.has(target) ||
+					changedParents.has(target) ||
+					selfWritten ||
+					externalParentWritten ||
+					external.before.get(target) !== undefined)
 			) {
 				if (!changed.has(target) && (changedParents.has(target) || selfWritten)) parentPrestateTargets.add(target);
-				// Self-written outputs (and workspace parent directories mutated by creating/removing them)
-				// have their prestate bound by effects/external.before; stat() after write only observes
-				// clock timestamps and sandbox device/inode identity.
+				else if (externalParentWritten && external.before.get(target) === undefined)
+					externalParentPrestateTargets.add(target);
+				// Self-written outputs (and parent directories mutated by creating/removing them)
+				// have their prestate bound by effects/external.before or unlisted directory metadata;
+				// stat() after write only observes clock timestamps and sandbox device/inode identity.
 				taints.add("clock");
 				taints.add("confinement_observation");
 			} else add(undefined, `metadata_after_write:${identity}`);
@@ -6042,6 +6195,11 @@ async function captureDependencies(
 	for (const target of parentPrestateTargets) {
 		const physical = session.projection.toPhysical(target);
 		if (physical) add(await workspaceDependency(physical, target, "input", false));
+	}
+	for (const target of externalParentPrestateTargets) {
+		const dep = await hostObject([target, "input", false, false, true]);
+		if (dep) add(dep);
+		else add(undefined, `mutable:${target}`);
 	}
 	if (session.gitDirectory) {
 		const gitWrites = written.filter((name) => name === ".git" || name.startsWith(".git/"));
@@ -6110,7 +6268,25 @@ function brokeredWrites(session: ActiveSession, pid: number, self?: SessionWrite
 const sessionWriters = (session: ActiveSession) =>
 	[...session.writers].filter((writer) => writer.owner === session.token);
 function evidenceSources(records: readonly SessionWriter[]): SessionWriter[] {
-	const included = new Set(records.flatMap((record) => (record.evidence ? (record.descendants ?? []) : [])));
+	const included = new Set<SessionWriter>();
+	for (const record of records) {
+		if (record.evidence) {
+			for (const descendant of record.descendants ?? []) included.add(descendant);
+		} else if (record.observation) {
+			const tracedPids = new Set(record.pids ?? []);
+			for (const descendant of record.descendants ?? []) {
+				if (
+					!descendant.evidence &&
+					!descendant.replayed &&
+					descendant.pid !== undefined &&
+					tracedPids.has(descendant.pid) &&
+					(!descendant.channel || descendant.channel === record.channel)
+				) {
+					included.add(descendant);
+				}
+			}
+		}
+	}
 	return [...new Set(records)].filter((record) => !included.has(record));
 }
 function workspaceWriterRecords(workspace: SandboxWorkspaceContext) {

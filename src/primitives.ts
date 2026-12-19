@@ -307,6 +307,7 @@ export class LayeredMap<Key, Value> implements ReadonlyMap<Key, Value> {
 	private readonly delta: Map<Key, Value | typeof LAYERED_MAP_TOMBSTONE>;
 	private currentSize: number;
 	private readonly depth: number;
+	private sealed = false;
 
 	constructor(
 		base: ReadonlyMap<Key, Value>,
@@ -324,9 +325,46 @@ export class LayeredMap<Key, Value> implements ReadonlyMap<Key, Value> {
 			base instanceof LayeredMap
 				? base.delta.size === 0
 					? base.base
-					: new LayeredMap(base.base, new Map(base.delta), base.currentSize, base.depth)
+					: base.sealed
+						? base
+						: new LayeredMap(base.base, new Map(base.delta), base.currentSize, base.depth)
 				: base;
 		return new LayeredMap(isolatedBase);
+	}
+	/**
+	 * When `left` and `right` share a LayeredMap ancestor, return the exact superset of keys
+	 * modified since their lowest common ancestor in O(|delta|) time; otherwise return undefined.
+	 */
+	static diffKeys<Key, Value>(
+		left: ReadonlyMap<Key, Value>,
+		right: ReadonlyMap<Key, Value>,
+	): Iterable<Key> | undefined {
+		if (left === right) return [];
+		if (!(left instanceof LayeredMap) && !(right instanceof LayeredMap)) return undefined;
+		const leftChain = new Set<ReadonlyMap<Key, Value>>();
+		let cur: ReadonlyMap<Key, Value> | undefined = left;
+		while (cur) {
+			leftChain.add(cur);
+			cur = cur instanceof LayeredMap ? cur.base : undefined;
+		}
+		let lca: ReadonlyMap<Key, Value> | undefined;
+		cur = right;
+		while (cur) {
+			if (leftChain.has(cur)) {
+				lca = cur;
+				break;
+			}
+			cur = cur instanceof LayeredMap ? cur.base : undefined;
+		}
+		if (!lca) return undefined;
+		const keys = new Set<Key>();
+		for (let node: ReadonlyMap<Key, Value> = left; node !== lca && node instanceof LayeredMap; node = node.base) {
+			for (const key of node.delta.keys()) keys.add(key);
+		}
+		for (let node: ReadonlyMap<Key, Value> = right; node !== lca && node instanceof LayeredMap; node = node.base) {
+			for (const key of node.delta.keys()) keys.add(key);
+		}
+		return keys;
 	}
 	get size(): number {
 		return this.currentSize;
@@ -343,12 +381,14 @@ export class LayeredMap<Key, Value> implements ReadonlyMap<Key, Value> {
 		return this.base.has(key);
 	}
 	set(key: Key, value: Value): this {
+		if (this.sealed) throw new Error("LayeredMap is sealed");
 		const had = this.has(key);
 		this.delta.set(key, value);
 		if (!had) this.currentSize++;
 		return this;
 	}
 	delete(key: Key): boolean {
+		if (this.sealed) throw new Error("LayeredMap is sealed");
 		if (!this.has(key)) return false;
 		if (this.base.has(key)) this.delta.set(key, LAYERED_MAP_TOMBSTONE);
 		else this.delta.delete(key);
@@ -358,6 +398,7 @@ export class LayeredMap<Key, Value> implements ReadonlyMap<Key, Value> {
 	compact(): ReadonlyMap<Key, Value> {
 		if (this.delta.size === 0) return this.base;
 		if (this.depth >= LAYERED_MAP_MAX_DEPTH || this.delta.size >= this.base.size) return new Map(this);
+		this.sealed = true;
 		return this;
 	}
 	private *iterEntries(): IterableIterator<[Key, Value]> {

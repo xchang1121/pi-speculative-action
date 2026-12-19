@@ -320,12 +320,17 @@ export async function executionDomainCollector(binary: string) {
 						return;
 					}
 				},
-				kill: () => {
-					if (phase === "closed") return;
+				kill: (): { readonly ok: boolean; readonly populated?: number } => {
+					if (phase === "closed") return { ok: true, populated: 0 };
 					try {
-						request(14, id);
+						const answer = request(14, id);
+						const count = answer.readUInt32LE(4);
+						return {
+							ok: true,
+							...(count >= 1 ? { populated: Number(answer.readBigUInt64LE(16)) } : {}),
+						};
 					} catch {
-						/* Domain may already be closed or empty. */
+						return { ok: false };
 					}
 				},
 				priority: (boost: boolean) => {

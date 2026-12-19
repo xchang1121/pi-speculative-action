@@ -402,6 +402,7 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 												acceptOperationScope: context.acceptOperationScope,
 												onUnadoptable: context.onUnadoptable,
 												onActorWait: context.onActorWait,
+												onExternalReleased: context.onExternalReleased,
 											});
 											try {
 												if (operation) {

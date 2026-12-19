@@ -1079,12 +1079,19 @@ export function diffWorkspaceStructures(
 	}
 	const effects: WorkspaceTransactionEffect[] = [];
 	const changedNames = new Set<string>(byPath.keys());
-	if (before !== after) {
-		for (const [name, entry] of after.entries) {
-			if (name && before.entries.get(name) !== entry) changedNames.add(name);
-		}
-		for (const name of before.entries.keys()) {
-			if (name && !after.entries.has(name)) changedNames.add(name);
+	if (before !== after && before.entries !== after.entries) {
+		const candidateKeys = LayeredMap.diffKeys(before.entries, after.entries);
+		if (candidateKeys) {
+			for (const name of candidateKeys) {
+				if (name && before.entries.get(name) !== after.entries.get(name)) changedNames.add(name);
+			}
+		} else {
+			for (const [name, entry] of after.entries) {
+				if (name && before.entries.get(name) !== entry) changedNames.add(name);
+			}
+			for (const name of before.entries.keys()) {
+				if (name && !after.entries.has(name)) changedNames.add(name);
+			}
 		}
 	}
 	const names = [...changedNames].sort();
@@ -1382,7 +1389,9 @@ function statMilliseconds(stat: Stats | BigIntStats, field: "ctime" | "mtime"): 
 	return Number((ns - remainder) / 1000000000n) * 1000 + Number(remainder) / 1000000;
 }
 export function statChangeDigest(stat: Stats | BigIntStats): string {
-	return `${stat.dev}:${stat.ino}:${statMilliseconds(stat, "ctime")}:${statMilliseconds(stat, "mtime")}:${stat.mode}:${stat.size}:${stat.nlink}:${filesystemModeType(stat.mode)}`;
+	const ctime = "ctimeNs" in stat ? stat.ctimeNs : statMilliseconds(stat, "ctime");
+	const mtime = "mtimeNs" in stat ? stat.mtimeNs : statMilliseconds(stat, "mtime");
+	return `${stat.dev}:${stat.ino}:${ctime}:${mtime}:${stat.mode}:${stat.size}:${stat.nlink}:${filesystemModeType(stat.mode)}`;
 }
 interface SandboxChangeTarget {
 	readonly root: string;
@@ -1824,9 +1833,16 @@ function regularStructureTransitions(
 		}
 		if (kind === "file") paths.push(relativePath);
 	};
-	for (const [relativePath, previous] of before.entries) inspect(relativePath, previous, after.entries.get(relativePath));
-	for (const [relativePath, current] of after.entries)
-		if (!before.entries.has(relativePath)) inspect(relativePath, undefined, current);
+	const candidateKeys = LayeredMap.diffKeys(before.entries, after.entries);
+	if (candidateKeys) {
+		for (const relativePath of candidateKeys) {
+			inspect(relativePath, before.entries.get(relativePath), after.entries.get(relativePath));
+		}
+	} else {
+		for (const [relativePath, previous] of before.entries) inspect(relativePath, previous, after.entries.get(relativePath));
+		for (const [relativePath, current] of after.entries)
+			if (!before.entries.has(relativePath)) inspect(relativePath, undefined, current);
+	}
 	if (unsupported !== undefined) throw new Error(`unsupported_workspace_transition:${unsupported}`);
 	paths.sort();
 	return Object.freeze(paths);
@@ -1861,6 +1877,15 @@ function sameWorkspaceChangeSnapshot(
 ): boolean {
 	if (!left.complete || !right.complete || left.entries.size !== right.entries.size) return false;
 	if (left.entries === right.entries) return true;
+	const candidateKeys = LayeredMap.diffKeys(left.entries, right.entries);
+	if (candidateKeys) {
+		for (const relativePath of candidateKeys) {
+			const entry = left.entries.get(relativePath);
+			const other = right.entries.get(relativePath);
+			if (entry !== other && !sameStructureEntry(entry, other, "change")) return false;
+		}
+		return true;
+	}
 	for (const [relativePath, entry] of left.entries) {
 		const other = right.entries.get(relativePath);
 		if (entry !== other && !sameStructureEntry(entry, other, "change")) return false;
@@ -1886,7 +1911,6 @@ function isRelatimeDisarmed(stat: BigIntStats, policy: number, nowSec: bigint): 
 const SANDBOX_STAGING_FILE_PREFIX = ".pi-speculative-";
 const SANDBOX_MAX_BASELINES = 4;
 const SANDBOX_MAX_CHAIN_DEPTH = 4;
-const SANDBOX_MAX_INCREMENTAL_DIRTY = 256;
 const sandboxMemoryBudgetBytes = () => Math.max(speculativeConfig().filesystem.chunkBytes, Math.floor(speculativeConfig().filesystem.maxTreeBytes / 4));
 const SHIELD_ATIME_DISARM_LEAD_SECONDS = 2;
 interface ShieldedOverlayEntry {
@@ -3749,8 +3773,7 @@ export class WorkspaceSandboxService {
 			return undefined;
 		const watched = versions.changesSince(cachedBaseline.baselineCursor);
 		if (!watched.uncertain && watched.paths.length === 0) return "unchanged";
-		if (watched.uncertain || watched.paths.length > SANDBOX_MAX_INCREMENTAL_DIRTY)
-			return undefined;
+		if (watched.uncertain) return undefined;
 		const dirtyDirSet = new Set<string>();
 		const dirtyFileSet = new Set<string>();
 		for (const changedPath of watched.paths) {
@@ -3779,7 +3802,7 @@ export class WorkspaceSandboxService {
 				dirtyFileSet.add(rel);
 			}
 		}
-		if (dirtyDirSet.size + dirtyFileSet.size > SANDBOX_MAX_INCREMENTAL_DIRTY)
+		if (dirtyDirSet.size + dirtyFileSet.size >= cachedBaseline.captured.entries.size)
 			return undefined;
 		return dirtyDirSet.size || dirtyFileSet.size
 			? { dirtyDirs: [...dirtyDirSet], dirtyFiles: [...dirtyFileSet] }
@@ -6882,7 +6905,7 @@ async function scanSourceBaselineChanges(
 		if ((!relative && (!current || !current.isDirectory())) || entry.kind === "symlink" || entry.kind === "unsupported")
 			return "full";
 		(entry.kind === "directory" ? dirtyDirs : dirtyFiles).push(relative);
-		if (dirtyDirs.length + dirtyFiles.length > SANDBOX_MAX_INCREMENTAL_DIRTY) return "full";
+		if (dirtyDirs.length + dirtyFiles.length >= captured.entries.size) return "full";
 	}
 	return dirtyDirs.length || dirtyFiles.length ? { dirtyDirs, dirtyFiles } : "unchanged";
 }
@@ -7146,22 +7169,73 @@ async function createWorkspaceTransactionDriver(
 	const lock = new RuntimeLifecycleLane();
 	let poisonReason = versions.snapshot.complete ? undefined : "workspace_structure_limit";
 	let clock: Awaited<ReturnType<typeof openWorkspaceChangeClock>> | undefined;
+	// Branch-scoped LRU + in-flight coalescing keyed by verified object version (dev:ino:ctimeNs:mtimeNs:mode:size:nlink:type),
+	// so hardlinks, renames, nested transactions, and stacked exec frames share materialized bytes and digests once.
+	type VerifiedFileCapture = Awaited<ReturnType<typeof captureFileContent>>;
+	type VerifiedVersionEntry = { readonly file: VerifiedFileCapture; readonly bytes: number; digest?: Sha256Digest };
+	const verifiedVersions = new Map<string, VerifiedVersionEntry>();
+	const inflightVerifiedReads = new Map<string, Promise<VerifiedFileCapture | undefined>>();
+	let verifiedVersionBytes = 0;
+	const getCachedVersionEntry = (key: string): VerifiedVersionEntry | undefined => {
+		const hit = verifiedVersions.get(key);
+		if (!hit) return undefined;
+		verifiedVersions.delete(key);
+		verifiedVersions.set(key, hit);
+		return hit;
+	};
+	const putCachedVersion = (key: string, file: VerifiedFileCapture): VerifiedVersionEntry | undefined => {
+		const budget = speculativeConfig().filesystem.maxTreeBytes;
+		const bytes = contentMemory(file.content);
+		if (bytes > budget) return undefined;
+		const prev = verifiedVersions.get(key);
+		if (prev) {
+			verifiedVersionBytes -= prev.bytes;
+			verifiedVersions.delete(key);
+		}
+		while (verifiedVersionBytes + bytes > budget && verifiedVersions.size > 0) {
+			const oldest = verifiedVersions.entries().next().value;
+			if (!oldest) break;
+			verifiedVersions.delete(oldest[0]);
+			verifiedVersionBytes -= oldest[1].bytes;
+		}
+		const stored: VerifiedVersionEntry = { file, bytes, digest: prev?.digest };
+		verifiedVersions.set(key, stored);
+		verifiedVersionBytes += bytes;
+		return stored;
+	};
+	const captureVerifiedFile = (resource: string, entry: Extract<WorkspaceStructureEntry, { kind: "file" }>) => {
+		const key = entry.changeDigest;
+		const cached = getCachedVersionEntry(key);
+		if (cached) return Promise.resolve(cached.file);
+		let pending = inflightVerifiedReads.get(key);
+		if (!pending) {
+			pending = captureFileContent(
+				path.resolve(sandboxRoot, resource),
+				Math.min(
+					entry.size,
+					workspace.contents?.limits.maxLogicalBytes ?? speculativeConfig().filesystem.maxTreeBytes,
+				),
+				workspace.contents,
+				{ digest: false },
+			)
+				.then((captured) => {
+					if (captured && statChangeDigest(captured.stat) === entry.changeDigest) {
+						putCachedVersion(key, captured);
+					}
+					return captured;
+				})
+				.finally(() => {
+					if (inflightVerifiedReads.get(key) === pending) inflightVerifiedReads.delete(key);
+				});
+			inflightVerifiedReads.set(key, pending);
+		}
+		return pending;
+	};
 	const retain = (snapshot: WorkspaceStructureSnapshot, capture = true) =>
 		captureWorkspaceContent(
 			snapshot,
 			versions,
-			async (resource, entry) =>
-				capture
-					? captureFileContent(
-							path.resolve(sandboxRoot, resource),
-							Math.min(
-								entry.size,
-								workspace.contents?.limits.maxLogicalBytes ?? speculativeConfig().filesystem.maxTreeBytes,
-							),
-							workspace.contents,
-							{ digest: false },
-						)
-					: undefined,
+			async (resource, entry) => (capture ? captureVerifiedFile(resource, entry) : undefined),
 			{
 				maxBytes: speculativeConfig().filesystem.maxTreeBytes,
 				memory: workspace.contents ? true : undefined,
@@ -7175,7 +7249,8 @@ async function createWorkspaceTransactionDriver(
 		resource: string,
 		current = false,
 	): Promise<RegularFileState | undefined> => {
-		if (original.snapshot.entries.get(resource)?.kind !== "file") return;
+		const entry = original.snapshot.entries.get(resource);
+		if (entry?.kind !== "file") return;
 		if (!original.files.has(resource))
 			return workspace.baselineFrontier.has(resource)
 				? workspace.baselineFrontier.get(resource)
@@ -7187,8 +7262,20 @@ async function createWorkspaceTransactionDriver(
 				identity: file.stat,
 				mode: process.platform === "win32" ? 0 : Number(file.stat.mode & 511n),
 			};
-		if (current)
-			return readRegularState(path.resolve(sandboxRoot, resource), undefined, undefined, workspace.contents);
+		if (current) {
+			try {
+				const captured = await captureVerifiedFile(resource, entry);
+				if (!captured) return undefined;
+				return {
+					content: captured.content,
+					identity: captured.stat,
+					mode: process.platform === "win32" ? 0 : Number(captured.stat.mode & 511n),
+				};
+			} catch (error) {
+				if (isMissing(error)) return undefined;
+				throw error;
+			}
+		}
 		throw new Error("workspace transaction input is unavailable");
 	};
 	if (!poisonReason) {
@@ -7232,6 +7319,8 @@ async function createWorkspaceTransactionDriver(
 					throw new Error("workspace transaction input is unavailable");
 				const entry = capture.before.entries.get(resource);
 				if (entry?.kind !== "file") return undefined;
+				const cachedVersion = getCachedVersionEntry(entry.changeDigest);
+				if (cachedVersion?.digest) return cachedVersion.digest;
 				const versions = capture.versions!;
 				const expected =
 					workspace.liveLower && !versions.files.has(resource) && !workspace.baselineFrontier.has(resource)
@@ -7245,6 +7334,7 @@ async function createWorkspaceTransactionDriver(
 					const state = await readVersion(versions, resource);
 					if (!state || state.content.byteLength !== entry.size) return undefined;
 					const digest = contentDigest(state.content);
+					if (cachedVersion) cachedVersion.digest = digest;
 					if (state.identity && settledFilesystemStat(state.identity, takenAtMs, fullPath))
 						rememberCapture({ identity: fileIdentity(state.identity), hash: digest.slice(7) }, takenAtMs);
 					if (
@@ -7258,7 +7348,11 @@ async function createWorkspaceTransactionDriver(
 					return digest;
 				}
 				const content = (await readVersion(versions, resource))?.content;
-				return content && content.byteLength === entry.size ? contentDigest(content) : undefined;
+				if (!content || content.byteLength !== entry.size) return undefined;
+				const digest = contentDigest(content);
+				const refreshed = getCachedVersionEntry(entry.changeDigest);
+				if (refreshed) refreshed.digest = digest;
+				return digest;
 			};
 			if (capture.before) {
 				workspaceVersions.set(capture.before, input);
@@ -7446,9 +7540,14 @@ async function createWorkspaceTransactionDriver(
 				if (entry) entries.set(name, entry);
 				else entries.delete(name);
 			};
-			for (const [name, previous] of before.entries) apply(name, previous, after.entries.get(name));
-			for (const [name, entry] of after.entries)
-				if (!before.entries.has(name)) apply(name, undefined, entry);
+			const candidateKeys = LayeredMap.diffKeys(before.entries, after.entries);
+			if (candidateKeys) {
+				for (const name of candidateKeys) apply(name, before.entries.get(name), after.entries.get(name));
+			} else {
+				for (const [name, previous] of before.entries) apply(name, previous, after.entries.get(name));
+				for (const [name, entry] of after.entries)
+					if (!before.entries.has(name)) apply(name, undefined, entry);
+			}
 			const compacted = entries.compact();
 			nextAfter = aliasesTouched
 				? workspaceStructureSnapshot(after.root, compacted, after.complete, undefined, Boolean(workspace.liveLower))
@@ -7515,6 +7614,9 @@ async function createWorkspaceTransactionDriver(
 		lock.serialize(async () => {
 			for (const capture of active) capture.status = "contaminated";
 			active.clear();
+			verifiedVersions.clear();
+			inflightVerifiedReads.clear();
+			verifiedVersionBytes = 0;
 			const closingClock = clock;
 			clock = undefined;
 			await closingClock?.handle.close();

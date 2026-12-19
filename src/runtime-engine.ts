@@ -328,6 +328,8 @@ interface Entry<Output> extends CandidateStoreEntry {
 		options?: { readonly boost?: boolean },
 	) => (() => void) | void;
 	actorWaitAborts?: Set<AbortController>;
+	lateBoostCleanups?: Set<() => void>;
+	externalReleased?: Promise<void>;
 	liveWatch?: () => void;
 	disposed?: boolean;
 	inputSource?: object;
@@ -762,8 +764,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			entry.route.reuse === "exclusive_branch" &&
 			!entry.unadoptable &&
 			!entry.partialOnly &&
-			Boolean(entry.actorWaitWatch) &&
-			(entry.pins > 0 || this.actorExecuting.size === 0);
+			Boolean(entry.actorWaitWatch);
 		if (shouldWatch) {
 			if (!entry.liveWatch) entry.liveWatch = entry.actorWaitWatch!(entry.work.controller.signal) ?? undefined;
 		} else if (entry.liveWatch) {
@@ -943,7 +944,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 										return;
 									}
 									this.syncLiveWatch(entry);
-									if (!entry.parent && entry.key && entry.route.reuse === "exclusive_branch")
+									if (!options?.transient && !entry.parent && entry.key && entry.route.reuse === "exclusive_branch")
 										this.rememberEpochKey(this.unadoptableKeys, entry.key.key, entry.id, reason);
 									if (!entry.pins && !this.hasParentUsers(entry)) {
 										entry.work.controller.abort();
@@ -952,6 +953,19 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 								onActorWait: (watch) => {
 									entry.actorWaitWatch = watch;
 									this.syncLiveWatch(entry);
+									if (entry.actorWaitAborts?.size) {
+										for (const waitAbort of entry.actorWaitAborts) {
+											if (waitAbort.signal.aborted) continue;
+											const stop = watch(waitAbort.signal, { boost: true });
+											if (stop) (entry.lateBoostCleanups ??= new Set()).add(stop);
+										}
+									}
+								},
+								onExternalReleased: (released) => {
+									entry.externalReleased = released;
+									void released.then(() => {
+										if (entry.work.controller.signal.aborted) this.finishRunning(entry);
+									});
 								},
 							},
 							parent,
@@ -1001,6 +1015,10 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			} finally {
 				this.finishRunning(entry);
 				this.syncLiveWatch(entry);
+				if (entry.lateBoostCleanups) {
+					for (const stop of entry.lateBoostCleanups) stop();
+					entry.lateBoostCleanups.clear();
+				}
 				entry.inputSource = undefined;
 				inputs.release();
 			}
@@ -1073,7 +1091,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					const runningExclusive =
 						entry.work.execution.status === "running" && entry.route.reuse === "exclusive_branch";
 					if (
-						(runningExclusive && (entry.unadoptable !== undefined || effect !== "workspace_mutation")) ||
+						(runningExclusive && (entry.unadoptable !== undefined || match.kind !== "exact")) ||
 						(entry.work.execution.status === "running" && actor && entry.route.separateAuthoritative === true)
 					) {
 						if (
@@ -1433,17 +1451,29 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 								while (this.atCapacity()) {
 									if (capacityController.signal.aborted)
 										return { status: "rejected", reason: "concurrency_limit" };
-									const victims: Entry<Output>[] = [];
-									for (const other of this.running) {
-										if (
-											!other.pins &&
-											!other.handles.size &&
-											!this.hasParentUsers(other) &&
-											(other.partialOnly || other.unadoptable)
-										) {
-											victims.push(other);
+									const maxConcurrent =
+										this.hooks.settings().maxConcurrentActions ??
+										speculativeConfig().runtime.maxConcurrentActions;
+									const needed = Math.max(1, this.running.size - maxConcurrent + 1);
+									const ranked: Entry<Output>[] = [];
+									const collect = (pred: (other: Entry<Output>) => boolean) => {
+										for (const other of this.running) {
+											if (
+												!other.pins &&
+												!other.handles.size &&
+												!this.hasParentUsers(other) &&
+												!ranked.includes(other) &&
+												pred(other)
+											) {
+												ranked.push(other);
+											}
 										}
-									}
+									};
+									collect((o) => o.work.controller.signal.aborted);
+									collect((o) => Boolean(o.unadoptable));
+									collect((o) => Boolean(o.partialOnly));
+									collect((o) => o.route.reuse === "shared_result");
+									const victims = ranked.slice(0, needed);
 									if (!victims.length) return { status: "rejected", reason: "concurrency_limit" };
 									for (const victim of victims) {
 										if (!victim.work.controller.signal.aborted) victim.work.controller.abort();
@@ -1462,7 +1492,10 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 										: AbortSignal.any([signal, capacityController.signal]);
 									try {
 										await waitForCompletion(
-											Promise.race([slotWait, ...victims.map((victim) => victim.work.completion)]),
+											Promise.race([
+												slotWait,
+												...victims.map((victim) => victim.externalReleased ?? victim.work.completion),
+											]),
 											drainSignal,
 										);
 									} finally {
@@ -1474,18 +1507,39 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 										return { status: "rejected", reason: "concurrency_limit" };
 									if (!base && route.reuse === "exclusive_branch" && this.isActorActive(key.key, checkPending))
 										return { status: "rejected", reason: "actor_executing" };
+									// Re-check in-flight coalescing atomically after waiting for capacity.
+									const coalesced = this.pool
+										.lookup(key, false)
+										.find(
+											({ entry: candidate }) =>
+												candidate.parent === base &&
+												candidate.work.execution.status === "running" &&
+												!candidate.work.controller.signal.aborted &&
+												!candidate.partialOnly &&
+												candidate.route.fingerprint === route.fingerprint,
+										)?.entry;
+									if (coalesced) {
+										entry = coalesced;
+										break;
+									}
 								}
 							} finally {
 								capacityAbort = undefined;
 							}
 						}
-						entry = this.makeEntry(call, key, route, id);
-						entry.parent = base;
-						this.pool.insert(entry, this.effectiveParent(entry)?.id);
-						this.running.add(entry);
-						this.attach(handle, entry);
-						admitted();
-						this.lifetime.track(this.run(entry, branch));
+						if (!entry) {
+							if (this.atCapacity()) return { status: "rejected", reason: "concurrency_limit" };
+							entry = this.makeEntry(call, key, route, id);
+							entry.parent = base;
+							this.pool.insert(entry, this.effectiveParent(entry)?.id);
+							this.running.add(entry);
+							this.attach(handle, entry);
+							admitted();
+							this.lifetime.track(this.run(entry, branch));
+						} else {
+							this.attach(handle, entry);
+							admitted();
+						}
 					} else {
 						this.attach(handle, entry);
 						admitted();
