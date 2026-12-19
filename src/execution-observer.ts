@@ -52,8 +52,8 @@ export interface ExecutionObservation {
 	readonly metadataChanges?: readonly string[];
 	/** Subset of `metadataChanges` whose only observed delta was a `relatime`-armed `atime` advance. */
 	readonly relatimeMetadataChanges?: readonly string[];
-	/** Non-atime digests for metadata entries that were still `relatime`-armed when observed. */
-	readonly relatimeMetadataFallbacks?: Readonly<Record<string, Sha256Digest>>;
+	/** Paths opened or executed by traced processes (`open*`/`creat`/`exec*`). */
+	readonly opened?: readonly string[];
 	/** Bounded diagnostic names only; never dependency evidence or a completeness condition. */
 	readonly unsupportedSyscalls?: readonly string[];
 	readonly unsupportedSyscallsTruncated?: true;
@@ -2608,6 +2608,7 @@ export async function observeExecution(
 								before.atimeNs === undefined ||
 								record.stat.atimeNs >= before.atimeNs)
 						: before.digest === record.stat.digest);
+				let relatimeAdvance = false;
 				if (before && !sameMetadata) {
 					if (isSelfRelatimeAdvance(before, record.stat, openedPaths.has(path) || listed.has(path))) {
 						taints.add("clock");
@@ -2625,7 +2626,8 @@ export async function observeExecution(
 						continue;
 					}
 					changed.add(path);
-					if (!isSelfRelatimeAdvance(before, record.stat, before.relatimeArmed === true)) {
+					relatimeAdvance = isSelfRelatimeAdvance(before, record.stat, before.relatimeArmed === true);
+					if (!relatimeAdvance) {
 						nonRelatimeChanged.add(path);
 					}
 				}
@@ -2638,6 +2640,7 @@ export async function observeExecution(
 					role: "metadata",
 					followSymlinks,
 					...record.stat,
+					...(relatimeAdvance ? { relatimeArmed: true } : {}),
 					...(afterWrite ? { afterWrite: true } : {}),
 				});
 			}
@@ -2700,9 +2703,6 @@ export async function observeExecution(
 	);
 	const metadataChanges = [...changed].filter((name) => !touched.has(name)).sort();
 	const relatimeMetadataChanges = metadataChanges.filter((name) => !nonRelatimeChanged.has(name));
-	const relatimeChangeSet = new Set(relatimeMetadataChanges);
-	const relatimeMetadataFallbacks: Record<string, Sha256Digest> = {};
-	const hasRelatimeFallbacks = () => Object.keys(relatimeMetadataFallbacks).length > 0;
 	const metadataPaths: Extract<ObservedProcessPath, { role: "metadata" }>[] = [];
 	for (const { relatimeArmed, ...entry } of metadata.values()) {
 		const { atimeNs: _a, nonAtimeDigest, ...baseEntry } = entry;
@@ -2714,14 +2714,7 @@ export async function observeExecution(
 				fields: (entry.fields ?? FILESYSTEM_OBSERVATION_FIELDS).filter((field) => field !== "atimeNs"),
 			});
 		} else {
-			if (
-				(relatimeArmed || relatimeChangeSet.has(entry.path)) &&
-				nonAtimeDigest &&
-				(entry.fields ?? FILESYSTEM_OBSERVATION_FIELDS).includes("atimeNs")
-			) {
-				relatimeMetadataFallbacks[entry.path] = nonAtimeDigest;
-			}
-			metadataPaths.push(entry);
+			metadataPaths.push(relatimeArmed ? { ...entry, relatimeArmed } : entry);
 		}
 	}
 	if (incomplete.size) taints.add("trace_incomplete");
@@ -2748,7 +2741,7 @@ export async function observeExecution(
 		...(truncated ? { unsupportedSyscallsTruncated: true } : {}),
 		...(metadataChanges.length ? { metadataChanges } : {}),
 		...(relatimeMetadataChanges.length ? { relatimeMetadataChanges } : {}),
-		...(hasRelatimeFallbacks() ? { relatimeMetadataFallbacks } : {}),
+		...(openedPaths.size ? { opened: [...openedPaths].sort() } : {}),
 		written: [...written].sort(),
 		...(deniedWrites.size ? { deniedWrites: [...deniedWrites].sort() } : {}),
 		...(selfCreatedPaths.size ? { selfCreated: [...selfCreatedPaths].sort() } : {}),

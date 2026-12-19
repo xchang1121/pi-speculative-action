@@ -5653,15 +5653,18 @@ async function captureDependencies(
 	};
 	// Rebase owned inputs; metadata survives unless its private object vanished within this transaction.
 	const selfOpenedOrListed = new Set<string>();
+	const recordSelfOpened = (raw: string) => {
+		const normalized = path.resolve(raw);
+		selfOpenedOrListed.add(
+			session.projection.isWorkspacePhysical(normalized)
+				? session.projection.toLogical(normalized)
+				: normalized,
+		);
+	};
 	for (const observation of observations) {
+		for (const target of observation.opened ?? []) recordSelfOpened(target);
 		for (const input of observation.paths) {
-			if (input.role === "metadata") continue;
-			const normalized = path.resolve(input.path);
-			selfOpenedOrListed.add(
-				session.projection.isWorkspacePhysical(normalized)
-					? session.projection.toLogical(normalized)
-					: normalized,
-			);
+			if (input.role !== "metadata" && input.listed) recordSelfOpened(input.path);
 		}
 	}
 	const changed = new Set(effects.effects.map((effect) => effect.logicalPath));
@@ -5711,17 +5714,6 @@ async function captureDependencies(
 			return (part.metadataChanges ?? []).filter((name) => !rt.has(name));
 		}),
 	);
-	const relatimeFallbacks = new Map<string, ReturnType<typeof filesystemObservationDigest>>();
-	for (const part of observations) {
-		for (const [target, digest] of Object.entries(part.relatimeMetadataFallbacks ?? {})) {
-			const normalized = path.resolve(target);
-			const logical = session.projection.isWorkspacePhysical(normalized)
-				? session.projection.toLogical(normalized)
-				: normalized;
-			relatimeFallbacks.set(logical, digest);
-			if (logical !== target) relatimeFallbacks.set(target, digest);
-		}
-	}
 	const relatimeOnlyTargets = new Set<string>();
 	for (const target of observations.flatMap((part) => part.metadataChanges ?? [])) {
 		const special = classifyObservedSpecialPath(path.resolve(target));
@@ -5775,15 +5767,15 @@ async function captureDependencies(
 		dep: Extract<DynamicDependency, { kind: "metadata" }>,
 		observedAtimeNs?: bigint,
 		observedNonAtimeDigest?: Sha256Digest,
+		observedRelatimeArmed?: boolean,
 	) => {
 		const fields = dep.fields ?? FILESYSTEM_OBSERVATION_FIELDS;
 		if (!fields.includes("atimeNs")) return dep;
 		if (!selfOpenedOrListed.has(dep.path) && !relatimeOnlyTargets.has(dep.path)) return dep;
 		const nonAtimeFields = fields.filter((field) => field !== "atimeNs");
-		const recorded = relatimeFallbacks.get(dep.path);
-		if (recorded) {
+		if (observedRelatimeArmed && observedNonAtimeDigest) {
 			taints.add("clock");
-			return { ...dep, fields: nonAtimeFields, digest: recorded };
+			return { ...dep, fields: nonAtimeFields, digest: observedNonAtimeDigest };
 		}
 		const captured = await hostInput(dep.path);
 		if (
@@ -5801,15 +5793,15 @@ async function captureDependencies(
 		relative: string,
 		observedAtimeNs?: bigint,
 		observedNonAtimeDigest?: Sha256Digest,
+		observedRelatimeArmed?: boolean,
 	): Extract<DynamicDependency, { kind: "metadata" }> => {
 		if (!selfOpenedOrListed.has(dep.path) && !relatimeOnlyTargets.has(dep.path)) return dep;
 		const fields = dep.fields ?? FILESYSTEM_OBSERVATION_FIELDS;
 		if (!fields.includes("atimeNs")) return dep;
 		const nonAtimeFields = fields.filter((field) => field !== "atimeNs");
-		const recorded = relatimeFallbacks.get(dep.path);
-		if (recorded) {
+		if (observedRelatimeArmed && observedNonAtimeDigest) {
 			taints.add("clock");
-			return { ...dep, fields: nonAtimeFields, digest: recorded };
+			return { ...dep, fields: nonAtimeFields, digest: observedNonAtimeDigest };
 		}
 		const projected =
 			entry && "observed" in entry && entry.observed
@@ -6114,7 +6106,7 @@ async function captureDependencies(
 				if (special !== "ignored") taints.add(special);
 				continue;
 			}
-			const { role, path: _path, afterWrite, atimeNs, nonAtimeDigest, relatimeArmed: _relatimeArmed, ...metadata } = item;
+			const { role, path: _path, afterWrite, atimeNs, nonAtimeDigest, relatimeArmed, ...metadata } = item;
 			const depPath = session.projection.isWorkspacePhysical(physical)
 				? session.projection.toLogical(physical)
 				: slash(physical);
@@ -6144,10 +6136,10 @@ async function captureDependencies(
 						),
 					};
 				} else if (resolvedDep.kind === "metadata") {
-					resolvedDep = stripWorkspaceAtime(resolvedDep, entry, rel!, atimeNs, nonAtimeDigest);
+					resolvedDep = stripWorkspaceAtime(resolvedDep, entry, rel!, atimeNs, nonAtimeDigest, relatimeArmed);
 				}
 			} else if (resolvedDep.kind === "metadata") {
-				resolvedDep = await stripExternalAtime(resolvedDep, atimeNs, nonAtimeDigest);
+				resolvedDep = await stripExternalAtime(resolvedDep, atimeNs, nonAtimeDigest, relatimeArmed);
 			}
 			const identity = dynamicDependencyIdentity(resolvedDep);
 			if (afterWrite) {
@@ -6204,7 +6196,7 @@ async function captureDependencies(
 			const special = classifyObservedSpecialPath(observedPath, processReuseCfg, item.role !== "metadata");
 			if (special) return { ...entry, status: "special" as const, special };
 			if (item.role === "metadata") {
-				const { role, path: _path, afterWrite, atimeNs, nonAtimeDigest, relatimeArmed: _relatimeArmed, ...metadata } = item;
+				const { role, path: _path, afterWrite, atimeNs, nonAtimeDigest, relatimeArmed, ...metadata } = item;
 				const dependency = {
 					...metadata,
 					kind: role,
@@ -6221,9 +6213,9 @@ async function captureDependencies(
 						rel !== undefined &&
 						!hasExcludedSegment(rel, session.workspace.observationExcludes)
 					) {
-						input = stripWorkspaceAtime(input, snapshot.entries.get(rel), rel, atimeNs, nonAtimeDigest);
+						input = stripWorkspaceAtime(input, snapshot.entries.get(rel), rel, atimeNs, nonAtimeDigest, relatimeArmed);
 					} else {
-						input = await stripExternalAtime(input, atimeNs, nonAtimeDigest);
+						input = await stripExternalAtime(input, atimeNs, nonAtimeDigest, relatimeArmed);
 					}
 				}
 				return { ...entry, status: "metadata" as const, dependency, input, afterWrite };
