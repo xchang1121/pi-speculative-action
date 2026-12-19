@@ -61,6 +61,8 @@ export interface ExecutionObservation {
 	readonly written?: readonly string[];
 	/** Paths where a write-intent syscall failed with EROFS or EACCES. */
 	readonly deniedWrites?: readonly string[];
+	/** Paths whose first non-ENOENT observation was an exclusive O_CREAT|O_EXCL creation in this run. */
+	readonly selfCreated?: readonly string[];
 	/** Paths outside the workspace it wrote, which a private branch took. */
 	readonly external?: readonly string[];
 	/** Parent directories outside the workspace mutated by creating/removing/renaming children in the sandbox. */
@@ -2067,6 +2069,8 @@ export async function observeExecution(
 	const openedPaths = new Set<string>();
 	const createdDirs = new Set<string>();
 	const createdFiles = new Set<string>();
+	const selfCreatedPaths = new Set<string>();
+	const statObservedPaths = new Set<string>();
 	const output: { fd: 1 | 2; data: Buffer }[] = [];
 	let outputBytes = 0;
 	let lastOutputEnd = -Infinity;
@@ -2298,12 +2302,23 @@ export async function observeExecution(
 				opened.set(key, target);
 				const openFlags =
 					name === "open" ? Number(args[1] ?? 0n) : name === "openat" ? Number(args[2] ?? 0n) : 0;
+				const exclusiveCreate = (openFlags & LINUX_O_CREAT_EXCL) === LINUX_O_CREAT_EXCL;
 				if (
 					target &&
-					((openFlags & LINUX_O_CREAT_EXCL) === LINUX_O_CREAT_EXCL ||
+					(exclusiveCreate ||
 						(createdDirs.has(path.posix.dirname(target)) && (name === "creat" || (openFlags & LINUX_O_CREAT) !== 0)))
-				)
+				) {
 					createdFiles.add(key);
+					if (
+						exclusiveCreate &&
+						paths?.length === 1 &&
+						!ephemeral?.has(target) &&
+						(!mapped.has(target) || failures.get(target) === "ENOENT") &&
+						!openedPaths.has(target) &&
+						!statObservedPaths.has(target)
+					)
+						selfCreatedPaths.add(target);
+				}
 			}
 			for (const entry of paths ?? []) openedPaths.add(entry);
 		}
@@ -2571,6 +2586,7 @@ export async function observeExecution(
 			const followSymlinks = name !== "lstat" && !(Number(args[name === "statx" ? 2 : 3] ?? 0n) & 0x100);
 			for (const path of paths) {
 				if (ephemeral?.has(path)) continue;
+				statObservedPaths.add(path);
 				const key = [path, followSymlinks, record.stat.fields?.join(",")].join("\0");
 				const relPath = relative(path);
 				const afterWrite =
@@ -2735,6 +2751,7 @@ export async function observeExecution(
 		...(hasRelatimeFallbacks() ? { relatimeMetadataFallbacks } : {}),
 		written: [...written].sort(),
 		...(deniedWrites.size ? { deniedWrites: [...deniedWrites].sort() } : {}),
+		...(selfCreatedPaths.size ? { selfCreated: [...selfCreatedPaths].sort() } : {}),
 		external: [...external].sort(),
 		...(() => {
 			const parents = [...writtenParents].filter((dir) => dir.startsWith("/") && relative(dir) === undefined).sort();

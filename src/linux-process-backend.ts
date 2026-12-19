@@ -544,17 +544,39 @@ function hasExcludedSegment(relativePath: string, excludes: readonly string[]): 
 }
 function firstExcludedPrefix(relativePath: string, excludes: readonly string[]): string | undefined {
 	if (!relativePath || !excludes.length) return undefined;
-	const segments = relativePath.split(/[\\/]/);
+	const segments = relativePath.split("/");
 	const index = segments.findIndex((segment) => excludes.includes(segment));
-	return index >= 0 ? segments.slice(0, index + 1).join(path.sep) : undefined;
+	return index >= 0 ? segments.slice(0, index + 1).join("/") : undefined;
 }
-function pathEntryExists(target: string): boolean {
+function isExactEnoent(target: string): boolean {
 	try {
 		lstatSync(target);
-		return true;
-	} catch {
 		return false;
+	} catch (error) {
+		return (error as NodeJS.ErrnoException | undefined)?.code === "ENOENT";
 	}
+}
+function resolveWorkspaceMountView(
+	session: Pick<ActiveSession, "sourceRoot" | "gitDirectory" | "projection" | "workspace">,
+	logicalPath: string,
+):
+	| { readonly kind: "host"; readonly path: string }
+	| { readonly kind: "workspace"; readonly path: string }
+	| { readonly kind: "excluded_absent"; readonly hostPrefix: string }
+	| { readonly kind: "opaque" } {
+	if (session.gitDirectory && pathContains(session.gitDirectory, logicalPath))
+		return { kind: "host", path: logicalPath };
+	const physical = session.projection.toPhysical(logicalPath);
+	if (!physical || !session.projection.isWorkspacePhysical(physical))
+		return { kind: "host", path: physical ?? logicalPath };
+	const rel = relativeFilesystemPath(session.workspace.sandboxRoot, physical);
+	const excludedPrefix = rel ? firstExcludedPrefix(rel, session.workspace.observationExcludes) : undefined;
+	if (!excludedPrefix) return { kind: "workspace", path: physical };
+	const hostPrefix = path.posix.join(session.sourceRoot, excludedPrefix);
+	const sandboxPrefix = path.posix.join(session.workspace.sandboxRoot, excludedPrefix);
+	return isExactEnoent(hostPrefix) && isExactEnoent(sandboxPrefix)
+		? { kind: "excluded_absent", hostPrefix }
+		: { kind: "opaque" };
 }
 function relativeUnderNormalizedRoot(root: string, prefix: string, rawPath: string): string | undefined {
 	if (rawPath === root) return "";
@@ -4588,21 +4610,10 @@ export class LinuxProcessReuseBackend {
 						},
 						validation: {
 							resolvePath: (logicalPath) => {
-								if (session?.gitDirectory && pathContains(session.gitDirectory, logicalPath)) return logicalPath;
-								const physical = projection.toPhysical(logicalPath);
-								if (session && physical && projection.isWorkspacePhysical(physical)) {
-									const rel = relativeFilesystemPath(session.workspace.sandboxRoot, physical);
-									const excludedPrefix = rel
-										? firstExcludedPrefix(rel, session.workspace.observationExcludes)
-										: undefined;
-									if (
-										excludedPrefix &&
-										(pathEntryExists(path.join(session.sourceRoot, excludedPrefix)) ||
-											pathEntryExists(path.join(session.workspace.sandboxRoot, excludedPrefix)))
-									)
-										return undefined;
-								}
-								return physical;
+								if (!session) return projection.toPhysical(logicalPath);
+								const view = resolveWorkspaceMountView(session, logicalPath);
+								if (view.kind === "opaque") return undefined;
+								return view.kind === "excluded_absent" ? view.hostPrefix : view.path;
 							},
 							acceptedTaints: acceptedReplayTaints(),
 							...(session
@@ -5580,19 +5591,13 @@ async function captureDependencies(
 		logical: string,
 		role: DependencyRole,
 		listed = true,
+		absent = false,
 	) => {
-		const relative = relativeFilesystemPath(snapshot.root, physical);
-		const excludedPrefix = relative
-			? firstExcludedPrefix(relative, session.workspace.observationExcludes)
-			: undefined;
-		if (excludedPrefix) {
-			const hostExcluded = path.join(session.sourceRoot, excludedPrefix);
-			if (
-				pathEntryExists(hostExcluded) ||
-				pathEntryExists(path.join(session.workspace.sandboxRoot, excludedPrefix))
-			)
-				return undefined;
-			return captureAbsenceDependency(hostExcluded, slash(hostExcluded), false, [], undefined, hostReads);
+		const view = resolveWorkspaceMountView(session, logical);
+		if (view.kind === "opaque") return undefined;
+		if (view.kind === "excluded_absent") {
+			if (!absent) return undefined;
+			return captureAbsenceDependency(view.hostPrefix, slash(view.hostPrefix), false, [], undefined, hostReads);
 		}
 		const entry = await before(physical);
 		return snapshotDependency(
@@ -5971,22 +5976,12 @@ async function captureDependencies(
 				const repository = session.projection.isWorkspacePhysical(next)
 					? session.projection.toLogical(next)
 					: next;
-				const inRepository = session.gitDirectory && pathContains(session.gitDirectory, repository);
-				if (inRepository) next = repository;
-				const physical =
-					!inRepository && pathContains(session.sourceRoot, next)
-						? session.projection.toPhysical(next)
-						: undefined;
-				const workspaceRel = physical ? relativeFilesystemPath(snapshot.root, physical) : undefined;
-				const excludedPrefix = workspaceRel
-					? firstExcludedPrefix(workspaceRel, session.workspace.observationExcludes)
+				const mountView = pathContains(session.sourceRoot, repository)
+					? resolveWorkspaceMountView(session, repository)
 					: undefined;
-				if (
-					excludedPrefix &&
-					(pathEntryExists(path.join(session.sourceRoot, excludedPrefix)) ||
-						pathEntryExists(path.join(session.workspace.sandboxRoot, excludedPrefix)))
-				)
-					return undefined;
+				if (mountView?.kind === "opaque") return undefined;
+				if (mountView?.kind === "host" || mountView?.kind === "excluded_absent") next = repository;
+				const physical = mountView?.kind === "workspace" ? mountView.path : undefined;
 				const captured =
 					!physical && !containsAnyFilesystemPath(volatilePaths, next)
 						? await hostEntry(next).catch((error: unknown) => {
@@ -6012,7 +6007,7 @@ async function captureDependencies(
 				// A failed lookup needs both its original prefixes and the normalized target to retain their observed states.
 				if (absent && pending.includes("..") && entry?.kind !== "symlink") {
 					const prefix = physical
-						? await workspaceDependency(physical, next, "input", false)
+						? await workspaceDependency(physical, next, "input", false, true)
 						: await captureDirectoryDependency(next, next, false, [], false, undefined, hostReads).catch(
 								(error) =>
 									missing(error)
@@ -6234,7 +6229,7 @@ async function captureDependencies(
 				return { ...entry, status: "metadata" as const, dependency, input, afterWrite };
 			}
 			const wsDep = session.projection.isWorkspacePhysical(physical)
-				? await workspaceDependency(physical, session.projection.toLogical(physical), item.role, !!item.listed)
+				? await workspaceDependency(physical, session.projection.toLogical(physical), item.role, !!item.listed, entry.absent)
 				: undefined;
 			return { ...entry, status: "input" as const, role: item.role, listed: !!item.listed, physical, wsDep };
 		});
@@ -6398,15 +6393,36 @@ async function captureDependencies(
 	}
 	// Capture independent external inputs concurrently, preserving trace order.
 	{
+		const isSelfCreatedTarget = (target: string): boolean => {
+			let sawSelfCreated = false;
+			for (const part of observations) {
+				const selfCreatedInPart = new Set(
+					(part.selfCreated ?? []).map((raw) => {
+						const norm = path.resolve(raw);
+						return session.projection.isWorkspacePhysical(norm) ? session.projection.toLogical(norm) : norm;
+					}),
+				);
+				const hasSelfCreated = selfCreatedInPart.has(target);
+				if (hasSelfCreated) sawSelfCreated = true;
+				for (const entry of part.paths) {
+					const norm = path.resolve(entry.path);
+					const logical = session.projection.isWorkspacePhysical(norm) ? session.projection.toLogical(norm) : norm;
+					if (logical !== target) continue;
+					if (entry.role === "metadata") {
+						if (!hasSelfCreated) return false;
+					} else if (entry.lookupFailure !== "ENOENT" && !hasSelfCreated) {
+						return false;
+					}
+				}
+			}
+			return sawSelfCreated;
+		};
 		const remainingHostPaths = [...hostPaths.values()].filter((item) => {
 			const proven = provenGitPreimages.get(item.physical);
 			if (!proven) return true;
-			return !(
-				item.role === "input" &&
-				!item.listed &&
-				item.safe &&
-				(proven === "absence" || !item.absent)
-			);
+			if (item.role !== "input" || item.listed || !item.safe) return true;
+			if (proven === "file") return item.absent;
+			return !(item.absent || isSelfCreatedTarget(item.physical));
 		});
 		const images = await privateInputImages(
 			session,
