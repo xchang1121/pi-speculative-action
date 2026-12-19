@@ -7599,6 +7599,69 @@ async function collectSandboxChanges(
 		});
 	});
 }
+function createProjectedStructureBase(
+	sandboxRoot: string,
+	baseline: WorkspaceStructureSnapshot,
+	device: bigint,
+	allowExternalLinks: boolean,
+) {
+	const devicePrefix = `${device}:`;
+	const baselineSameDevice =
+		baseline.root === sandboxRoot &&
+		(() => {
+			for (const entry of baseline.entries.values()) {
+				if (entry.kind === "file" && entry.object) return entry.object.startsWith(devicePrefix);
+			}
+			return true;
+		})();
+	let projectedBase:
+		| {
+				readonly entries: ReadonlyMap<string, WorkspaceStructureEntry>;
+				readonly complete: boolean;
+		  }
+		| undefined;
+	const getProjectedBase = () => {
+		if (projectedBase) return projectedBase;
+		if (baselineSameDevice) return (projectedBase = { entries: baseline.entries, complete: baseline.complete });
+		const projected = new Map<string, WorkspaceStructureEntry>();
+		for (const [name, entry] of baseline.entries) {
+			projected.set(
+				name,
+				entry.kind === "file" && entry.object
+					? { ...entry, object: `${device}:${entry.object.split(":")[1]}` }
+					: entry,
+			);
+		}
+		const snap = workspaceStructureSnapshot(sandboxRoot, projected, baseline.complete, undefined, allowExternalLinks);
+		return (projectedBase = { entries: snap.entries, complete: snap.complete });
+	};
+	return { baselineSameDevice, getProjectedBase };
+}
+async function refreshTouchedSiblingAliases(
+	sandboxRoot: string,
+	entries: LayeredMap<string, WorkspaceStructureEntry>,
+	refresh: ReadonlySet<string>,
+	touchedObjects: ReadonlySet<string>,
+): Promise<void> {
+	if (touchedObjects.size === 0) return;
+	// POSIX link()/unlink() updates st_nlink/st_ctime on all hardlink aliases sharing dev:ino even when diff only names one path.
+	const siblingAliases: string[] = [];
+	for (const [name, item] of entries) {
+		if (!refresh.has(name) && item.kind === "file" && item.object && touchedObjects.has(item.object))
+			siblingAliases.push(name);
+	}
+	if (siblingAliases.length === 0) return;
+	await mapFilesystem(siblingAliases, async (resource) => {
+		const captured = await captureFilesystemEntry(path.join(sandboxRoot, resource), "directory").catch((error) => {
+			if (!isMissing(error)) throw error;
+		});
+		const entry = captured
+			? captureWorkspaceStructureEntry(captured, resource ? [] : speculativeConfig().filesystem.excludes)
+			: undefined;
+		if (entry) entries.set(resource, entry);
+		else entries.delete(resource);
+	});
+}
 /** Changed upper objects select the merged paths to read; actual directory names
  * decide visibility without a second implementation of OverlayFS whiteouts. */
 function createOverlayStructureCapture(
@@ -7628,15 +7691,12 @@ function createOverlayStructureCapture(
 				readonly hasDeletions: boolean;
 		  }
 		| undefined;
-	const devicePrefix = `${device}:`;
-	const baselineSameDevice =
-		baseline.root === sandboxRoot &&
-		(() => {
-			for (const entry of baseline.entries.values()) {
-				if (entry.kind === "file" && entry.object) return entry.object.startsWith(devicePrefix);
-			}
-			return true;
-		})();
+	const { baselineSameDevice, getProjectedBase } = createProjectedStructureBase(
+		sandboxRoot,
+		baseline,
+		device,
+		allowExternalLinks,
+	);
 	const sameObserved = (
 		left: FilesystemObservationEvidence | undefined,
 		right: FilesystemObservationEvidence | undefined,
@@ -7656,27 +7716,6 @@ function createOverlayStructureCapture(
 			entry.aliases?.length === entry.links
 		)
 			throw new Error(`lower_hardlink_mutation:${resource}`);
-	};
-	let projectedBase:
-		| {
-				readonly entries: ReadonlyMap<string, WorkspaceStructureEntry>;
-				readonly complete: boolean;
-		  }
-		| undefined;
-	const getProjectedBase = () => {
-		if (projectedBase) return projectedBase;
-		if (baselineSameDevice) return (projectedBase = { entries: baseline.entries, complete: baseline.complete });
-		const projected = new Map<string, WorkspaceStructureEntry>();
-		for (const [name, entry] of baseline.entries) {
-			projected.set(
-				name,
-				entry.kind === "file" && entry.object
-					? { ...entry, object: `${device}:${entry.object.split(":")[1]}` }
-					: entry,
-			);
-		}
-		const snap = workspaceStructureSnapshot(sandboxRoot, projected, baseline.complete, undefined, allowExternalLinks);
-		return (projectedBase = { entries: snap.entries, complete: snap.complete });
 	};
 	return async (): Promise<WorkspaceStructureSnapshot> => {
 		const retained = previous;
@@ -7782,27 +7821,7 @@ function createOverlayStructureCapture(
 					}
 				}
 		}
-		if (touchedObjects.size > 0) {
-			const siblingAliases: string[] = [];
-			for (const [name, item] of entries) {
-				if (!refresh.has(name) && item.kind === "file" && item.object && touchedObjects.has(item.object))
-					siblingAliases.push(name);
-			}
-			if (siblingAliases.length > 0) {
-				await mapFilesystem(siblingAliases, async (resource) => {
-					const captured = await captureFilesystemEntry(path.join(sandboxRoot, resource), "directory").catch(
-						(error) => {
-							if (!isMissing(error)) throw error;
-						},
-					);
-					const entry = captured
-						? captureWorkspaceStructureEntry(captured, resource ? [] : speculativeConfig().filesystem.excludes)
-						: undefined;
-					if (entry) entries.set(resource, entry);
-					else entries.delete(resource);
-				});
-			}
-		}
+		await refreshTouchedSiblingAliases(sandboxRoot, entries, refresh, touchedObjects);
 		const compacted = entries.compact();
 		const complete = base.complete && compacted.size - 1 <= speculativeConfig().filesystem.maxTreeEntries;
 		const merged = aliasesAffected
@@ -7819,36 +7838,12 @@ function createThinkfsStructureCapture(
 	diffChanges: () => Promise<readonly ThinkfsDiffChange[]>,
 	allowExternalLinks = false,
 ) {
-	const devicePrefix = `${device}:`;
-	const baselineSameDevice =
-		baseline.root === sandboxRoot &&
-		(() => {
-			for (const entry of baseline.entries.values()) {
-				if (entry.kind === "file" && entry.object) return entry.object.startsWith(devicePrefix);
-			}
-			return true;
-		})();
-	let projectedBase:
-		| {
-				readonly entries: ReadonlyMap<string, WorkspaceStructureEntry>;
-				readonly complete: boolean;
-		  }
-		| undefined;
-	const getProjectedBase = () => {
-		if (projectedBase) return projectedBase;
-		if (baselineSameDevice) return (projectedBase = { entries: baseline.entries, complete: baseline.complete });
-		const projected = new Map<string, WorkspaceStructureEntry>();
-		for (const [name, entry] of baseline.entries) {
-			projected.set(
-				name,
-				entry.kind === "file" && entry.object
-					? { ...entry, object: `${device}:${entry.object.split(":")[1]}` }
-					: entry,
-			);
-		}
-		const snap = workspaceStructureSnapshot(sandboxRoot, projected, baseline.complete, undefined, allowExternalLinks);
-		return (projectedBase = { entries: snap.entries, complete: snap.complete });
-	};
+	const { baselineSameDevice, getProjectedBase } = createProjectedStructureBase(
+		sandboxRoot,
+		baseline,
+		device,
+		allowExternalLinks,
+	);
 	let previous: { readonly stamp: string; readonly snapshot: WorkspaceStructureSnapshot } | undefined;
 	return async (): Promise<WorkspaceStructureSnapshot> => {
 		const stampBefore = mutationStamp ? await mutationStamp() : undefined;
@@ -7914,28 +7909,7 @@ function createThinkfsStructureCapture(
 				}
 			}
 		}
-		// POSIX link()/unlink() updates st_nlink/st_ctime on all hardlink aliases sharing dev:ino even when diff only names one path.
-		if (touchedObjects.size > 0) {
-			const siblingAliases: string[] = [];
-			for (const [name, item] of entries) {
-				if (!refresh.has(name) && item.kind === "file" && item.object && touchedObjects.has(item.object))
-					siblingAliases.push(name);
-			}
-			if (siblingAliases.length > 0) {
-				await mapFilesystem(siblingAliases, async (resource) => {
-					const captured = await captureFilesystemEntry(path.join(sandboxRoot, resource), "directory").catch(
-						(error) => {
-							if (!isMissing(error)) throw error;
-						},
-					);
-					const entry = captured
-						? captureWorkspaceStructureEntry(captured, resource ? [] : speculativeConfig().filesystem.excludes)
-						: undefined;
-					if (entry) entries.set(resource, entry);
-					else entries.delete(resource);
-				});
-			}
-		}
+		await refreshTouchedSiblingAliases(sandboxRoot, entries, refresh, touchedObjects);
 		const compacted = entries.compact();
 		const complete = base.complete && compacted.size - 1 <= speculativeConfig().filesystem.maxTreeEntries;
 		const snapshot = aliasesAffected
