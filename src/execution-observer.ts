@@ -89,6 +89,8 @@ export interface ExecutionObservation {
 	readonly hermeticFixedPorts?: readonly number[];
 	/** True when the only `ipc` taint observed came from a transient external lock contention. */
 	readonly transientIpcOnly?: true;
+	/** First syscall/path that introduced an `ipc` taint (diagnostic only). */
+	readonly ipcDetail?: string;
 }
 export interface ExecutionObservationOptions {
 	/** Authenticated host subcomputation channel; its input evidence is imported by the caller. */
@@ -1248,8 +1250,12 @@ export interface TraceTail extends AsyncDisposable {
 	readonly unsafe: boolean;
 	readonly blockingTaints?: ReadonlySet<ProvenanceTaint>;
 	readonly blockingUnsupportedSyscall?: string;
+	readonly blockingIpcDetail?: string;
 	readonly lockConflicts?: ReadonlyMap<string, LiveLockConflict>;
+	readonly deniedWrites?: ReadonlySet<string>;
 	readonly metadataChangedPaths?: ReadonlySet<string>;
+	readonly liveStats?: ReadonlyMap<string, StatObservation>;
+	readonly liveStatsByPath?: ReadonlyMap<string, ReadonlySet<string>>;
 	readonly readPaths?: ReadonlySet<string>;
 	readonly listedPaths?: ReadonlySet<string>;
 	readonly writtenPaths?: ReadonlySet<string>;
@@ -1461,7 +1467,9 @@ export function traceTail(
 	const pending = new Set<BinaryRecord>();
 	const blockingTaints = new Set<ProvenanceTaint>();
 	let blockingUnsupportedSyscall: string | undefined;
+	let blockingIpcDetail: string | undefined;
 	const lockConflicts = new Map<string, LiveLockConflict>();
+	const deniedWrites = new Set<string>();
 	const liveEphemeralStates = new Map<string, "absent" | "file" | "dir">();
 	const liveCreatedDirs = new Set<string>();
 	const liveCreatedFiles = new Set<string>();
@@ -1673,7 +1681,13 @@ export function traceTail(
 				blockingTaints.add("unsupported_syscall");
 				blockingUnsupportedSyscall ??= unsupportedTrigger;
 			}
-			if (ipcCalls.has(record.name)) blockingTaints.add("ipc");
+			if (writesFile(record) && (record.result === -30 || record.result === -13)) {
+				for (const target of record.paths ?? []) deniedWrites.add(target);
+			}
+			if (ipcCalls.has(record.name)) {
+				blockingTaints.add("ipc");
+				blockingIpcDetail ??= record.name;
+			}
 			const liveLockArg = Number(record.args[1] ?? 0n);
 			const liveFcntlLock = record.name === "fcntl" && [5, 6, 36, 37].includes(liveLockArg);
 			if (liveFcntlLock || record.name === "flock") {
@@ -1694,6 +1708,7 @@ export function traceTail(
 					if (!intraTreeOwned || (!liveQuery && res !== -11 && res !== -13) || (liveQuery && !ok)) {
 						if (!lockTarget || (!liveQuery && res !== -11 && res !== -13) || (liveQuery && !ok)) {
 							blockingTaints.add("ipc");
+							blockingIpcDetail ??= `${record.name}:${res}:${lockTarget ?? "unknown"}`;
 						} else if (!lockConflicts.has(lockTarget)) {
 							lockConflicts.set(lockTarget, {
 								path: lockTarget,
@@ -1835,8 +1850,14 @@ export function traceTail(
 		get blockingUnsupportedSyscall() {
 			return blockingUnsupportedSyscall;
 		},
+		get blockingIpcDetail() {
+			return blockingIpcDetail;
+		},
 		lockConflicts,
+		deniedWrites,
 		metadataChangedPaths,
+		liveStats,
+		liveStatsByPath,
 		readPaths,
 		listedPaths,
 		writtenPaths,
@@ -2254,8 +2275,10 @@ export async function observeExecution(
 	let hasExternalPidfd = false;
 	let ipcFromLock = false;
 	let ipcFromOther = false;
-	const addNonLockIpc = () => {
+	let ipcDetail: string | undefined;
+	const addNonLockIpc = (detail?: string) => {
 		ipcFromOther = true;
+		ipcDetail ??= detail;
 		taints.add("ipc");
 	};
 	const streamFlags = new Map(options.outputEndpoints?.map((name, i) => [name, options.outputFlags?.[i]]));
@@ -2311,7 +2334,7 @@ export async function observeExecution(
 					const srcDest = options.outputEndpoints?.indexOf(srcEp) ?? -1;
 					if (!privateChannels.has(srcEp) && srcDest < 0) {
 						if ((src!.mode & 0xf000) === 0xc000) taints.add("network");
-						else addNonLockIpc();
+						else addNonLockIpc(`copy_src:${name}`);
 					}
 				} else if (src && (src.mode & 0xf000) === 0x8000) {
 					const srcPath = opened.get(objectKey(src) ?? "");
@@ -2328,7 +2351,7 @@ export async function observeExecution(
 						if (options.captureOutput && result > 0) incomplete.add("output_bytes_unproven");
 					} else if (!privateChannels.has(dstEp)) {
 						if ((dst!.mode & 0xf000) === 0xc000) taints.add("network");
-						else addNonLockIpc();
+						else addNonLockIpc(`copy_dst:${name}`);
 					}
 				} else if (result > 0) {
 					const dstPath = opened.get(objectKey(dst) ?? "") ?? record.paths?.[0];
@@ -2396,7 +2419,7 @@ export async function observeExecution(
 						const ep = endpoint(sink);
 						if (!ep || (!privateChannels.has(ep) && !(options.outputEndpoints?.includes(ep) ?? false))) {
 							if (kind === 0xc000) taints.add("network");
-							else addNonLockIpc();
+							else addNonLockIpc(`proc_fd:${name}:${target}`);
 						}
 						continue;
 					}
@@ -2444,7 +2467,7 @@ export async function observeExecution(
 				(options.outputEndpoints ? true : fd === 0 || fd > 2)
 			) {
 				if ((file!.mode & 0xf000) === 0xc000) taints.add("network");
-				else addNonLockIpc();
+				else addNonLockIpc(`fd:${name}:fd=${fd}`);
 			} else if (file && (file.mode & 0xf000) === 0x8000 && !opened.has(objectKey(file)!)) {
 				taints.add("untracked_fd");
 			}
@@ -2553,14 +2576,14 @@ export async function observeExecution(
 				taints.add("network");
 			}
 		}
-		if (ipcCalls.has(name)) addNonLockIpc();
+		if (ipcCalls.has(name)) addNonLockIpc(`syscall:${name}`);
 		if (signalPidCalls.has(name)) {
 			taints.add("pid_observation");
 			if (name === "pidfd_send_signal") {
 				const pidfd = Number(BigInt.asIntN(32, args[0] ?? -1n));
-				if (!hasLocalPidfd || hasExternalPidfd || pidfd <= 2) addNonLockIpc();
+				if (!hasLocalPidfd || hasExternalPidfd || pidfd <= 2) addNonLockIpc(`signal:${name}`);
 			} else if (!selected.has(Number(BigInt.asIntN(32, args[0]!)))) {
-				addNonLockIpc();
+				addNonLockIpc(`signal:${name}:${Number(BigInt.asIntN(32, args[0]!))}`);
 			}
 		}
 		if (name === "pidfd_open" && ok) {
@@ -2568,12 +2591,12 @@ export async function observeExecution(
 			if (target > 0 && selected.has(target)) hasLocalPidfd = true;
 			else {
 				hasExternalPidfd = true;
-				addNonLockIpc();
+				addNonLockIpc(`pidfd_open:${target}`);
 			}
 		}
 		if (name === "pidfd_getfd" && ok) {
 			hasExternalPidfd = true;
-			addNonLockIpc();
+			addNonLockIpc("pidfd_getfd");
 		}
 		if ((name === "clone" || name === "clone3") && ok && ((args[0] ?? 0n) & LINUX_CLONE_PIDFD) !== 0n)
 			hasLocalPidfd = true;
@@ -2583,17 +2606,17 @@ export async function observeExecution(
 			taints.add("pid_observation");
 		if (name === "wait4" && ok && result > 0) {
 			taints.add("pid_observation");
-			if (!selected.has(result)) addNonLockIpc();
+			if (!selected.has(result)) addNonLockIpc(`wait4:${result}`);
 		}
 		if (name === "waitid" && ok) {
 			taints.add("pid_observation");
 			if (args[4] && args[4] !== 0n) taints.add("clock");
 			if (args[0] === LINUX_P_PIDFD) {
 				const pidfd = Number(BigInt.asIntN(32, args[1] ?? -1n));
-				if (!hasLocalPidfd || hasExternalPidfd || pidfd <= 2) addNonLockIpc();
+				if (!hasLocalPidfd || hasExternalPidfd || pidfd <= 2) addNonLockIpc("waitid:pidfd");
 			} else {
 				const target = args[0] === LINUX_P_PID ? Number(BigInt.asIntN(32, args[1]!)) : 0;
-				if (target <= 0 || !selected.has(target)) addNonLockIpc();
+				if (target <= 0 || !selected.has(target)) addNonLockIpc(`waitid:${target}`);
 			}
 		}
 		if (
@@ -2608,7 +2631,7 @@ export async function observeExecution(
 		if (name === "sysinfo" || name === "getrusage" || schedRead) taints.add("clock");
 		if (schedRead && args[0] !== 0n) {
 			taints.add("pid_observation");
-			if (!selected.has(Number(BigInt.asIntN(32, args[0]!)))) addNonLockIpc();
+			if (!selected.has(Number(BigInt.asIntN(32, args[0]!)))) addNonLockIpc(`sched:${name}`);
 		}
 		if ((name === "sched_getscheduler" || name === "sched_getparam") && ok) {
 			const target = args[0] === 0n ? pid : Number(BigInt.asIntN(32, args[0]!));
@@ -2707,6 +2730,7 @@ export async function observeExecution(
 				} else if (!intraTreeOwned || (!query && result !== -11 && result !== -13) || (query && !ok)) {
 					if (target && (result === -11 || result === -13 || (query && ok))) ipcFromLock = true;
 					else ipcFromOther = true;
+					ipcDetail ??= `${name}:${result ?? 0}:${target ?? "unknown"}`;
 					taints.add("ipc");
 				}
 			}
@@ -2933,6 +2957,7 @@ export async function observeExecution(
 			? { hermeticFixedPorts: [...hermeticNet.fixedPorts].sort((a, b) => a - b) }
 			: {}),
 		...(ipcFromLock && !ipcFromOther ? { transientIpcOnly: true as const } : {}),
+		...(ipcDetail ? { ipcDetail } : {}),
 	};
 }
 

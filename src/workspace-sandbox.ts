@@ -362,12 +362,14 @@ export interface WorkspaceTransactionOwnership {
 	readonly endedAt: number;
 	/** Whether another writer could have touched any checked path (or direct child of a checked directory) in `[from, deadline]`. */
 	readonly interfered: (check: WorkspaceWriteCheck) => Promise<boolean>;
+	/** True when any writer outside this ownership set was alive or overlapped `[from, until]` (fail closed). */
+	readonly hasForeignWriters?: (from: number, until: number) => boolean;
 	/** Caller already proved this interval's effects cannot be published or adopted; skip regular-file byte capture. */
 	readonly skipContent?: boolean;
 }
 /** Generic mutation journal installed by the concrete workspace implementation. */
 export interface WorkspaceTransactionDriver {
-	readonly begin: (options?: { readonly enclosing?: boolean }) => Promise<WorkspaceTransactionCapture>;
+	readonly begin: (options?: { readonly enclosing?: boolean; readonly owner?: string }) => Promise<WorkspaceTransactionCapture>;
 	/** Release driver-owned journal handles before the enclosing workspace is removed. */
 	readonly dispose: () => Promise<void>;
 }
@@ -1656,7 +1658,7 @@ export interface SandboxWorkspaceContext {
 	/** Capture named object/namespace transitions omitted by a content-only change index. */
 	readonly captureChanges?: (frontier: readonly string[]) => Promise<readonly SandboxFileChange[]>;
 	/** Source notifications since this fork's baseline; lookup hints, never freshness authority. */
-	readonly sourceChanges?: () => ResourceChangeSet;
+	readonly sourceChanges?: (options?: { readonly includeExcluded?: boolean; readonly afterEpoch?: number }) => ResourceChangeSet;
 }
 /** Storage remains pinned by its allocator; only the observation owner reconstructs its journal. */
 export interface SandboxWorkspaceObservation {
@@ -1706,7 +1708,7 @@ export const workspaceInputDigest = (snapshot: WorkspaceStructureSnapshot, resou
 	workspaceDigests.get(snapshot)?.(resource);
 function createWorkspaceObservation(
 	data: SandboxWorkspaceObservation,
-	sourceChanges: () => ResourceChangeSet,
+	sourceChanges: (options?: { readonly includeExcluded?: boolean; readonly afterEpoch?: number }) => ResourceChangeSet,
 	contents?: ContentChunkPool,
 ): WorkspaceObservation {
 	let workspace!: WorkspaceObservation;
@@ -5137,7 +5139,7 @@ export class WorkspaceSandboxService {
 			let metadata: Awaited<ReturnType<typeof preserveLiveOverlayMetadata>> | Awaited<ReturnType<typeof preserveSnapshotMetadata>>;
 			let initialStructure: WorkspaceStructureSnapshot | undefined;
 			let clock: { readonly path: string; readonly links: 0 | 1; readonly roots: string[] };
-			let sourceChanges: () => ResourceChangeSet;
+			let sourceChanges: (options?: { readonly includeExcluded?: boolean; readonly afterEpoch?: number }) => ResourceChangeSet;
 			let fastMounted: Awaited<ReturnType<WorkspaceSandboxService["mountFastLiveOverlay"]>> | undefined;
 			if (!claimed && live && !preserveHardlinks && captured.snapshot.complete && liveOverlayCache) {
 				const fastLeases = new LeaseScope();
@@ -5172,7 +5174,7 @@ export class WorkspaceSandboxService {
 					overlay.driver === "thinkfs"
 						? { path: overlay.sharedDir, links: 0 as const, roots: [overlay.sharedDir, path.join(overlay.sharedDir, "data")] }
 						: { path: overlay.upperRoot, links: 0 as const, roots: [overlay.upperRoot, overlay.workRoot] };
-				sourceChanges = () => versions.changesSince(claimed ? claimed.cursor : cursor);
+				sourceChanges = (opts) => versions.changesSince(claimed ? claimed.cursor : cursor, opts);
 				if (claimed || (!nextDirectories && reuseWatcher && activeBaseline))
 					setImmediate(() => this.scheduleStageLiveOverlay(sourceRoot, watchKey));
 			} else {
@@ -5243,7 +5245,7 @@ export class WorkspaceSandboxService {
 							roots: [sandboxRoot, processRoot],
 						};
 				const storage = { sandboxRoot, clock, liveLower: live };
-				sourceChanges = () => versions.changesSince(cursor);
+				sourceChanges = (opts) => versions.changesSince(cursor, opts);
 				if (
 					!live &&
 					process.platform === "linux" &&
@@ -7560,6 +7562,8 @@ async function createWorkspaceTransactionDriver(
 	interface Capture {
 		status: "exclusive" | "overlapping" | "contaminated";
 		readonly enclosing: boolean;
+		readonly owner?: string;
+		foreignOverlap: boolean;
 		readonly before?: WorkspaceStructureSnapshot;
 		readonly versions?: WorkspaceContentSnapshot;
 		readonly racing: readonly string[];
@@ -7718,14 +7722,21 @@ async function createWorkspaceTransactionDriver(
 			poisonReason = `workspace_transaction_clock:${errorMessage(error)}`;
 		}
 	}
-	const begin = (options?: { readonly enclosing?: boolean }): Promise<WorkspaceTransactionCapture> =>
+	const begin = (options?: { readonly enclosing?: boolean; readonly owner?: string }): Promise<WorkspaceTransactionCapture> =>
 		lock.serialize(async () => {
 			const enclosing = options?.enclosing === true;
+			const owner = options?.owner;
 			const overlapped = active.size > 0;
+			let foreignOverlap = owner === undefined;
 			// Nested transactions inside an enclosing session still overlap each other,
 			// but never degrade or contaminate the session-enclosing capture that owns the whole sandbox.
-			for (const other of active)
+			for (const other of active) {
 				if (other.status === "exclusive" && (enclosing || !other.enclosing)) other.status = "overlapping";
+				if (owner === undefined || other.owner !== owner) {
+					other.foreignOverlap = true;
+					foreignOverlap = true;
+				}
+			}
 			const beginAt = Date.now();
 			const start = poisonReason
 				? undefined
@@ -7736,6 +7747,8 @@ async function createWorkspaceTransactionDriver(
 			const capture: Capture = {
 				status: overlapped ? "overlapping" : "exclusive",
 				enclosing,
+				owner,
+				foreignOverlap,
 				before: start && { ...start.versions.snapshot },
 				versions: start?.versions,
 				racing: start?.racing ?? [],
@@ -7839,12 +7852,15 @@ async function createWorkspaceTransactionDriver(
 				return { reason: "overlapping_workspace_transaction" };
 			if (!capture.before) return { reason: poisonReason ?? "workspace_transaction_unavailable" };
 			try {
-				const { versions } = await captureBefore(capture.status === "overlapping", false);
+				const finishStartedAt = Date.now();
+				const { versions, fenced } = await captureBefore(capture.status === "overlapping", false);
 				const after = versions.snapshot;
 				const transitions = collectStructureTransitions(capture.before, after);
 				return {
 					after,
 					versions,
+					fenced,
+					finishStartedAt,
 					capturedAt: Date.now(),
 					paths: transitions.paths,
 					changedDirs: transitions.directories,
@@ -7934,10 +7950,9 @@ async function createWorkspaceTransactionDriver(
 				return `workspace_transaction_capture:${errorMessage(error)}`;
 			}
 		};
-		// An exclusive interval already owns the full `after` snapshot: reuse transitions directly without ownership scans.
-		if (capture.status === "exclusive") {
-			const hasChanges = paths.length > 0 || changedDirs.size > 0 || changedSymlinks.size > 0;
-			if (!hasChanges) {
+		// An exclusive (or proven zero-foreign-writer) interval owns the full `after` snapshot directly.
+		const finishExclusive = async (skipContent: boolean): Promise<WorkspaceTransactionDelta> => {
+			if (!paths.length && !changedDirs.size && !changedSymlinks.size) {
 				return {
 					complete: true,
 					changes: [],
@@ -7946,8 +7961,7 @@ async function createWorkspaceTransactionDriver(
 					release: () => capture.retainedVersions.clear(),
 				};
 			}
-			const exclusiveOwnership = ownership ? await ownership().catch(() => undefined) : undefined;
-			if (exclusiveOwnership?.skipContent) {
+			if (skipContent) {
 				return {
 					complete: true,
 					observationOnly: true,
@@ -7967,6 +7981,11 @@ async function createWorkspaceTransactionDriver(
 				after,
 				release: () => capture.retainedVersions.clear(),
 			};
+		};
+		if (capture.status === "exclusive") {
+			const hasChanges = paths.length > 0 || changedDirs.size > 0 || changedSymlinks.size > 0;
+			const exclusiveOwnership = hasChanges && ownership ? await ownership().catch(() => undefined) : undefined;
+			return finishExclusive(Boolean(exclusiveOwnership?.skipContent));
 		}
 		const owned = await ownership!().catch(() => undefined);
 		if (!owned) return incomplete("overlapping_workspace_transaction");
@@ -8143,6 +8162,40 @@ async function createWorkspaceTransactionDriver(
 		};
 		const ownNamingState = collectIntervalNamingMutations(owned.writes);
 		if (ownNamingState.unprovable) return incomplete("overlapping_workspace_write");
+		// Zero foreign writers proves output ownership, but inputs traversing mutated symlinks/renamed dirs still fail closed.
+		if (
+			!capture.foreignOverlap &&
+			capture.fenced &&
+			settled.fenced &&
+			capture.racing.length === 0 &&
+			owned.endedAt < settled.finishStartedAt &&
+			owned.hasForeignWriters &&
+			!owned.hasForeignWriters(capture.startedAt, capturedAt)
+		) {
+			let inputsSafe = true;
+			if (ownNamingState.symlinkMutated.size > 0 || ownNamingState.dirRenamed.size > 0 || changedSymlinks.size > 0) {
+				const checkObserved = (raw: string, followFinal: boolean) => {
+					const wBefore = walkEndpoint(before, walkedBeforeCache, raw, followFinal);
+					const wAfter = walkEndpoint(after, walkedAfterCache, raw, followFinal);
+					return (
+						!wBefore.unprovable &&
+						!wAfter.unprovable &&
+						!hitsNamingState(wBefore, ownNamingState) &&
+						!hitsNamingState(wAfter, ownNamingState)
+					);
+				};
+				for (const [raw, access] of owned.observed) {
+					if (
+						((access.followAt !== undefined || access.dirFollowAt !== undefined) && !checkObserved(raw, true)) ||
+						((access.noFollowAt !== undefined || access.dirNoFollowAt !== undefined) && !checkObserved(raw, false))
+					) {
+						inputsSafe = false;
+						break;
+					}
+				}
+			}
+			if (inputsSafe) return finishExclusive(Boolean(owned.skipContent));
+		}
 		const hasOwnedWrites = owned.writes.length > 0;
 		const canonicalWritten = new Set<string>();
 		const ownWriteTraversed = new Set<string>();

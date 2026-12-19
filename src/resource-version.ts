@@ -230,6 +230,7 @@ export type ResourceVersionValidation = ResourceValidationMetrics & {
 export type ResourceChangeSet = {
 	readonly uncertain: boolean;
 	readonly paths: ReadonlyArray<string>;
+	readonly epoch?: number;
 };
 export interface ResourceInputPersistence {
 	/** Capture under the requested name, with the stat and resolved path verified in the current view. */
@@ -3128,23 +3129,32 @@ export class ResourceVersionManager {
 		}
 		return undefined;
 	}
-	changesSince(token: ResourceVersionToken): ResourceChangeSet {
+	changesSince(
+		token: ResourceVersionToken,
+		options?: { readonly includeExcluded?: boolean; readonly afterEpoch?: number },
+	): ResourceChangeSet {
 		if (token.manager !== this || token.root !== this.root || !token.watching || this.status !== "watching")
-			return { uncertain: true, paths: [] };
+			return { uncertain: true, paths: [], epoch: this.epoch };
+		const sinceEpoch =
+			options?.afterEpoch !== undefined && options.afterEpoch > token.epoch ? options.afterEpoch : token.epoch;
+		if (this.epoch <= sinceEpoch) return { uncertain: false, paths: [], epoch: this.epoch };
 		const oldest = this.events[0]?.epoch ?? this.epoch;
-		if (token.epoch < oldest && this.events.length >= speculativeConfig().filesystem.maxHistoryEntries)
-			return { uncertain: true, paths: [] };
-		// Excluded segments (a workspace's .git) are never snapshotted: their churn is no change to prepare for.
+		if (sinceEpoch < oldest && this.events.length >= speculativeConfig().filesystem.maxHistoryEntries)
+			return { uncertain: true, paths: [], epoch: this.epoch };
+		// Excluded segments (a workspace's .git) are omitted for snapshot prep unless explicitly requested for live staleness checks.
+		const includeExcluded = options?.includeExcluded === true;
 		const events = this.events.filter(
 			(event) =>
-				event.epoch > token.epoch &&
-				!relativeFilesystemPath(this.root, event.path)
-					?.split(/[\\/]/u)
-					.some((segment) => this.snapshotExcludes.has(segment)),
+				event.epoch > sinceEpoch &&
+				(includeExcluded ||
+					!relativeFilesystemPath(this.root, event.path)
+						?.split(/[\\/]/u)
+						.some((segment) => this.snapshotExcludes.has(segment))),
 		);
 		return {
 			uncertain: events.some((event) => event.type === "unknown"),
 			paths: [...new Set(events.map((event) => event.path))],
+			epoch: this.epoch,
 		};
 	}
 	onChange(listener: (event: { readonly path: string; readonly type: ResourceEvent["type"] }) => void): () => void {

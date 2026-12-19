@@ -2319,7 +2319,10 @@ export class LinuxProcessReuseBackend {
 							session.computations.push({ ...session.preparation, owned: true });
 						}
 						session.sealing.privateSince ??= Date.now();
-						await (session.sealing.transaction ??= session.workspace.transactions.begin({ enclosing: true }));
+						await (session.sealing.transaction ??= session.workspace.transactions.begin({
+							enclosing: true,
+							owner: session.token,
+						}));
 						return operation();
 					}),
 				);
@@ -2490,6 +2493,7 @@ export class LinuxProcessReuseBackend {
 								await session.lifecycle.drain();
 								try {
 									publishPendingCertificates();
+									session.signal.throwIfAborted();
 									const external = await privateCommits(
 										session,
 										session.sealing.privateSince ?? 0,
@@ -2500,7 +2504,7 @@ export class LinuxProcessReuseBackend {
 									return [...(await sealSessionEvidence(session, external)), ...external.changes];
 								} finally {
 									try {
-										if (session.inputs && !input.signal?.aborted) {
+										if (session.inputs && !session.signal.aborted) {
 											if (!publishBackgroundInputs(session.inputs))
 												await this.publishFileInputs(session.inputs, session);
 										}
@@ -3482,12 +3486,12 @@ export class LinuxProcessReuseBackend {
 					const work = acquired.work;
 					const ready = await this.resolveReady();
 					const started = performance.now();
-					const transaction = await session.workspace.transactions.begin();
+					const transaction = await session.workspace.transactions.begin({ owner: session.token });
 					let outcome: SpawnOutcome | undefined;
 					let reusable: boolean | undefined;
 					let transactionFinishing = false;
 					let releaseRunning: (() => void) | undefined;
-					let inputCheck: Promise<boolean> | undefined;
+					let activeProbe: Promise<LiveAdoptabilityResult | undefined> | undefined;
 					let stage = "capture";
 					let dependencyCertificate: DynamicDependencyCertificate | undefined;
 					let certificateID: Sha256Digest | undefined;
@@ -3526,68 +3530,136 @@ export class LinuxProcessReuseBackend {
 								guardFilesystemSemanticsWithin: [session.workspace.sandboxRoot, session.sourceRoot],
 								hermeticNetwork: true,
 							});
-						const changedInput = async () => {
-							const changes = session.workspace.sourceChanges?.();
-							if (changes?.uncertain) return true;
-							if (!changes?.paths.length || !transaction.readBefore) return false;
-							let inputs: Set<string> | undefined;
-							for (const changed of changes.paths) {
-								const relative = relativeFilesystemPath(session.sourceRoot, changed);
-								if (
-									relative === undefined ||
-									containsAnyFilesystemPath(session.deniedPaths, changed)
-								)
-									continue;
-								inputs ??= new Set(
-									(
-										await observeExecution(tail, image, logicalCwd, {
-											platformFingerprint: observedPrototype.platformFingerprint,
-											controlledSocket: channel?.socket,
-											launchPath,
-											previewBytes: speculativeConfig().processReuse.tracePreviewBytes,
-											dispatcherSocket: session.boundary.endpoint,
-											hermeticNetwork: true,
-										})
-									).paths
-										.filter((observed) => observed.role === "input")
-										.map((observed) => path.resolve(observed.path)),
-								);
-								if (!inputs.has(changed)) continue;
-								const before = await transaction.readBefore(
-									slash(relative),
-									speculativeConfig().processReuse.maxRequestBytes,
-								);
-								if (!before) continue;
-								// Only observed inputs need comparison; the transaction prestate includes predecessor effects.
-								await assertNoSymlinkPath(session.sourceRoot, changed);
-								const current = await captureStableFile(
-									changed,
-									speculativeConfig().processReuse.maxRequestBytes,
-								);
-								this.add(undefined, "validationFilesRead", current.shared ? 0 : 1);
-								this.add(undefined, "validationBytesRead", current.shared ? 0 : current.bytesRead);
-								if (sha256Digest(before) === `sha256:${current.hash}`) continue;
-								this.setError(undefined, `actor_running_input_changed:${changed}`);
-								return true;
-							}
-							return false;
-						};
 						let stopLiveHandoffWatch: (() => void) | undefined;
 						let probeStopped = false;
 						let lastTailVersion = -1;
+						let lastHostChangeEpoch = -1;
+						let lastHostCheckTailVersion = -1;
 						let stickyVerdict: LiveAdoptabilityResult | undefined;
 						let checkedWriteIndex = 0;
 						const checkedReads = new Set<string>();
 						const checkedListings = new Set<string>();
 						const checkedMetadata = new Set<string>();
-						const probeSelfUnadoptable = async (advanceParent = true): Promise<LiveAdoptabilityResult | undefined> => {
-							if (stickyVerdict) return stickyVerdict;
-							if (probeStopped || session.signal.aborted || work.signal.aborted) return undefined;
+						const checkedDeniedWrites = new Set<string>();
+						const checkedHostFileStamps = new Map<string, string>();
+						const checkHostInputStale = async (
+							snap: TraceTail,
+						): Promise<LiveAdoptabilityResult | undefined> => {
+							const sameTail = snap.version === lastHostCheckTailVersion;
+							const changes = session.workspace.sourceChanges?.({
+								includeExcluded: true,
+								...(sameTail && lastHostChangeEpoch >= 0 ? { afterEpoch: lastHostChangeEpoch } : {}),
+							});
+							if (!changes || changes.uncertain) return undefined;
+							const hostEpoch = changes.epoch ?? -1;
+							if (hostEpoch >= 0) lastHostChangeEpoch = hostEpoch;
+							lastHostCheckTailVersion = snap.version;
+							if (!changes.paths.length) return undefined;
+							const fsExcludes = speculativeConfig().filesystem.excludes;
+							const maxBytes = speculativeConfig().processReuse.maxRequestBytes;
+							const replayedTouched = (logicalPath: string): boolean => {
+								const rel = relativeFilesystemPath(session.sourceRoot, logicalPath);
+								if (rel === undefined) return false;
+								const norm = slash(rel);
+								const prefix = norm ? `${norm}/` : "";
+								return session.ownWriters.some(
+									(w) =>
+										w.replayed &&
+										w.written?.some(
+											(p) => p === norm || (prefix ? p.startsWith(prefix) && !p.includes("/", prefix.length) : !p.includes("/")),
+										),
+								);
+							};
+							for (const changed of changes.paths) {
+								if (containsAnyFilesystemPath(session.deniedPaths, changed)) continue;
+								const parentDir = path.posix.dirname(changed);
+								const targets =
+									parentDir !== changed && pathContains(session.sourceRoot, parentDir)
+										? [changed, parentDir]
+										: [changed];
+								for (const target of targets) {
+									const phys = session.projection.toPhysical(target);
+									const obsTargets = phys && phys !== target ? [target, phys] : [target];
+									if (!replayedTouched(target)) {
+									for (const obsTarget of obsTargets) {
+										if (snap.writtenPaths?.has(obsTarget)) continue;
+										const statKeys = snap.liveStatsByPath?.get(obsTarget);
+										if (!statKeys?.size) continue;
+										for (const statKey of statKeys) {
+											const obs = snap.liveStats?.get(statKey);
+											if (!obs) continue;
+											const follow = statKey.split("\0")[1] === "1";
+											let hostStat: BigIntStats;
+											try {
+												hostStat = follow
+													? statSync(target, { bigint: true })
+													: lstatSync(target, { bigint: true });
+											} catch (error) {
+												if (missing(error)) return { reason: `input_changed:${target}`, transient: true };
+												continue;
+											}
+											const compareFields =
+												obs.nonAtimeDigest !== undefined
+													? (obs.fields ?? FILESYSTEM_OBSERVATION_FIELDS).filter((f) => f !== "atimeNs")
+													: obs.fields;
+											const expected = obs.nonAtimeDigest ?? obs.digest;
+											if (filesystemObservationDigest(hostStat, compareFields) !== expected) {
+												this.setError(undefined, `actor_running_input_changed:${target}`);
+												return { reason: `input_changed:${target}`, transient: true };
+											}
+										}
+									}
+									}
+									if (target !== changed || !transaction.readBefore) continue;
+									const relative = relativeFilesystemPath(session.sourceRoot, changed);
+									if (relative === undefined || hasExcludedSegment(relative, fsExcludes)) continue;
+									if (!obsTargets.some((t) => snap.readPaths?.has(t))) continue;
+									let hostStat: BigIntStats;
+									try {
+										hostStat = lstatSync(changed, { bigint: true });
+									} catch (error) {
+										if (missing(error)) {
+											const before = await transaction.readBefore(slash(relative), maxBytes).catch(() => undefined);
+											if (before) {
+												this.setError(undefined, `actor_running_input_changed:${changed}`);
+												return { reason: `input_changed:${changed}`, transient: true };
+											}
+										}
+										continue;
+									}
+									const stamp = `${hostStat.dev}:${hostStat.ino}:${hostStat.size}:${hostStat.mtimeNs}:${hostStat.ctimeNs}`;
+									if (checkedHostFileStamps.get(changed) === stamp) continue;
+									const before = await transaction.readBefore(slash(relative), maxBytes).catch(() => undefined);
+									if (!before) continue;
+									try {
+										await assertNoSymlinkPath(session.sourceRoot, changed);
+										const current = await captureStableFile(changed, maxBytes);
+										this.add(undefined, "validationFilesRead", current.shared ? 0 : 1);
+										this.add(undefined, "validationBytesRead", current.shared ? 0 : current.bytesRead);
+										if (sha256Digest(before) !== `sha256:${current.hash}`) {
+											this.setError(undefined, `actor_running_input_changed:${changed}`);
+											return { reason: `input_changed:${changed}`, transient: true };
+										}
+										checkedHostFileStamps.set(changed, stamp);
+									} catch {
+										return { reason: `input_changed:${changed}`, transient: true };
+									}
+								}
+							}
+							return undefined;
+						};
+						const probeSelfUnadoptable = (
+							advanceParent = true,
+						): Promise<LiveAdoptabilityResult | undefined> => {
+							if (stickyVerdict) return Promise.resolve(stickyVerdict);
+							if (probeStopped || session.signal.aborted || work.signal.aborted) return Promise.resolve(undefined);
+							if (activeProbe) return activeProbe;
 							const recordVerdict = (verdict: LiveAdoptabilityResult) => (stickyVerdict = verdict);
+							const run = (async (): Promise<LiveAdoptabilityResult | undefined> => {
 							try {
 								const snap = await tail.read({ advanceParent });
 								if (probeStopped || session.signal.aborted || work.signal.aborted) return undefined;
-								if (snap.version === lastTailVersion) return stickyVerdict;
+								if (snap.version !== lastTailVersion) {
 								lastTailVersion = snap.version;
 								const accepted = acceptedReplayTaints();
 								const blocking = [...(snap.blockingTaints ?? [])].filter((t) => !accepted.includes(t));
@@ -3595,12 +3667,30 @@ export class LinuxProcessReuseBackend {
 									const detail = blocking.map((t) =>
 										t === "unsupported_syscall" && snap.blockingUnsupportedSyscall
 											? `${t}:${snap.blockingUnsupportedSyscall}`
-											: t,
+											: t === "ipc" && snap.blockingIpcDetail
+												? `${t}:${snap.blockingIpcDetail}`
+												: t,
 									);
 									return recordVerdict({ reason: `taint:${detail.join(",")}` });
 								}
 								if (snap.lockConflicts?.size && !accepted.includes("ipc")) {
-									return recordVerdict({ reason: "taint:ipc", transient: true });
+									const first = snap.lockConflicts.values().next().value!;
+									return recordVerdict({
+										reason: `taint:ipc:${first.syscall}:${first.result}:${first.path}`,
+										transient: true,
+									});
+								}
+								if (session.gitDirectory && snap.deniedWrites?.size) {
+									for (const rawDenied of snap.deniedWrites) {
+										if (checkedDeniedWrites.has(rawDenied)) continue;
+										checkedDeniedWrites.add(rawDenied);
+										const normalized = path.posix.resolve(rawDenied);
+										const logical = session.projection.isWorkspacePhysical(normalized)
+											? session.projection.toLogical(normalized)
+											: normalized;
+										if (pathContains(session.gitDirectory, logical))
+											return recordVerdict({ reason: `top_evidence:read_only_write_denied:${logical}` });
+									}
 								}
 								const processCfg = speculativeConfig().processReuse;
 								const stableDevices = processCfg.stableDevices;
@@ -3712,6 +3802,9 @@ export class LinuxProcessReuseBackend {
 										if (reason) return recordVerdict({ reason });
 									}
 								}
+								}
+								const stale = await checkHostInputStale(snap);
+								if (stale) return recordVerdict(stale);
 								return undefined;
 							} catch (error) {
 								if (
@@ -3723,6 +3816,12 @@ export class LinuxProcessReuseBackend {
 									return undefined;
 								return recordVerdict({ reason: `trace:${errorMessage(error)}` });
 							}
+							})();
+							const pending = run.finally(() => {
+								if (activeProbe === pending) activeProbe = undefined;
+							});
+							activeProbe = pending;
+							return pending;
 						};
 						const failRunningHandoff = (hit: LiveAdoptabilityResult) => {
 							stopLiveHandoffWatch?.();
@@ -3730,7 +3829,12 @@ export class LinuxProcessReuseBackend {
 							if (!domain && session.invocation)
 								markSessionUnadoptable(session, hit.reason, { transient: hit.transient });
 							this.handoffs.complete(weakKey, work);
-							if (!domain && (hit.reason.startsWith("trace:") || hit.reason === "input_changed"))
+							if (
+								!domain &&
+								(hit.reason.startsWith("trace:") ||
+									hit.reason === "input_changed" ||
+									hit.reason.startsWith("input_changed:"))
+							)
 								session.controller.abort();
 						};
 						if (!domain) session.rootProbe = probeSelfUnadoptable;
@@ -3738,18 +3842,15 @@ export class LinuxProcessReuseBackend {
 							this.handoffs.observeRunning(weakKey, work, async () => {
 								const hit = await probeSelfUnadoptable(true);
 								if (hit) return failRunningHandoff(hit), false;
-								const stale = await (inputCheck ??= changedInput().catch(() => true).finally(() => { inputCheck = undefined; }));
-								if (stale) return failRunningHandoff({ reason: "input_changed" }), false;
+								if (session.workspace.sourceChanges?.()?.uncertain)
+									return failRunningHandoff({ reason: "input_changed" }), false;
 								stopLiveHandoffWatch ??= watchLiveAdoptability(
 									() => !session.signal.aborted && !work.signal.aborted,
 									async () => {
 										const liveHit = await probeSelfUnadoptable(true);
 										if (liveHit) return failRunningHandoff(liveHit), true;
-										const hostDelta = session.workspace.sourceChanges?.();
-										if (hostDelta && (hostDelta.uncertain || hostDelta.paths.length > 0)) {
-											const becameStale = await (inputCheck ??= changedInput().catch(() => true).finally(() => { inputCheck = undefined; }));
-											if (becameStale) return failRunningHandoff({ reason: "input_changed" }), true;
-										}
+										if (session.workspace.sourceChanges?.()?.uncertain)
+											return failRunningHandoff({ reason: "input_changed" }), true;
 										return false;
 									},
 									undefined,
@@ -4037,7 +4138,10 @@ export class LinuxProcessReuseBackend {
 										this.handoffs.complete(weakKey, work);
 										if (outlet) {
 											const transientLockOnly = this.isTransientIpcOnly([obs]);
-											const reason = `taint:${[...new Set(obsBlocking)].join(",")}`;
+											const detail = [...new Set(obsBlocking)]
+												.map((t) => (t === "ipc" && obs.ipcDetail ? `${t}:${obs.ipcDetail}` : t))
+												.join(",");
+											const reason = `taint:${detail}`;
 											if (session.invocation)
 												markSessionUnadoptable(session, reason, { transient: transientLockOnly });
 										}
@@ -4255,7 +4359,11 @@ export class LinuxProcessReuseBackend {
 								this.handoffs.complete(weakKey, work);
 								if (outlet) {
 									const transientLockOnly = this.isTransientIpcOnly(observed);
-									const reason = `taint:${earlyBlockingTaints.join(",")}`;
+									const ipcDetail = observed.find((part) => part.ipcDetail)?.ipcDetail;
+									const detail = earlyBlockingTaints
+										.map((t) => (t === "ipc" && ipcDetail ? `${t}:${ipcDetail}` : t))
+										.join(",");
+									const reason = `taint:${detail}`;
 									if (session.invocation) markSessionUnadoptable(session, reason, { transient: transientLockOnly });
 								}
 							}
@@ -4372,7 +4480,8 @@ export class LinuxProcessReuseBackend {
 										if (
 											reason.startsWith("mutable:") ||
 											reason.startsWith("denied:") ||
-											reason.startsWith("external_write:")
+											reason.startsWith("external_write:") ||
+											reason.startsWith("read_only_write_denied:")
 										) {
 											markSessionUnadoptable(session, `top_evidence:${reason}`);
 										}
@@ -4593,7 +4702,7 @@ export class LinuxProcessReuseBackend {
 					} finally {
 						resolveOwnership?.();
 						releaseRunning?.();
-						await inputCheck;
+						await activeProbe;
 						const durationMs = Math.max(0, performance.now() - started);
 						if (!outlet) this.add(session, "executionMs", durationMs);
 						if (!transactionFinishing)
@@ -6737,9 +6846,7 @@ type WorkspaceWriteInquiry = {
 	readonly exclude: readonly string[];
 	readonly from: number;
 	readonly until: number;
-	readonly pathDeadlines: ReadonlyMap<string, number>;
-	readonly directoryDeadlines?: ReadonlyMap<string, number>;
-	readonly resolveWorkspaceWrites?: (
+	readonly resolveWorkspaceWrites: (
 		writes: readonly (WorkspaceWriteRecord & { readonly at: number })[],
 	) => boolean;
 	readonly owner?: string;
@@ -6776,7 +6883,6 @@ export async function observeWorkspaceWrites(
 	workspace: SandboxWorkspaceContext,
 	input: WorkspaceWriteInquiry,
 ): Promise<boolean> {
-	if (!input.pathDeadlines.size && !input.directoryDeadlines?.size) return false;
 	const writers = workspaceWriterRecords(workspace);
 	// Both Date.now() and epoch+hrtime trace timestamps are floored to 1 ms quantization against wall time.
 	const fromBound = input.from - 1;
@@ -6793,7 +6899,7 @@ export async function observeWorkspaceWrites(
 		return undefined;
 	};
 	const completed = completedClosedPids(writers, fromBound);
-	const overlappingWrites: TracedWrite[] = [];
+	const workspaceWrites: (WorkspaceWriteRecord & { readonly at: number })[] = [];
 	for (const other of writers) {
 		if (
 			input.exclude.includes(other.id) ||
@@ -6813,47 +6919,28 @@ export async function observeWorkspaceWrites(
 			if (!write.opened && writeEnd < fromBound) continue;
 			if (write.at > untilBound) continue;
 			if (!write.paths) return true;
-			overlappingWrites.push(write);
-		}
-	}
-	const workspaceWrites: (WorkspaceWriteRecord & { readonly at: number })[] = [];
-	for (const write of overlappingWrites) {
-		const operands: { readonly path: string; readonly followFinal: boolean }[] = [];
-		let sawExternal = false;
-		for (let slot = 0; slot < write.paths!.length; slot++) {
-			const rawTarget = write.paths![slot];
-			if (!rawTarget) continue;
-			const rawRel = toWorkspaceRelative(rawTarget);
-			if (rawRel === undefined) {
-				sawExternal = true;
-				continue;
+			const operands: { readonly path: string; readonly followFinal: boolean }[] = [];
+			let sawExternal = false;
+			for (let slot = 0; slot < write.paths.length; slot++) {
+				const rawTarget = write.paths[slot];
+				if (!rawTarget) continue;
+				const rawRel = toWorkspaceRelative(rawTarget);
+				if (rawRel === undefined) {
+					sawExternal = true;
+					continue;
+				}
+				operands.push({ path: rawRel, followFinal: write.followFinal?.[slot] ?? true });
 			}
-			operands.push({ path: rawRel, followFinal: write.followFinal?.[slot] ?? true });
-		}
-		if (!operands.length) continue;
-		workspaceWrites.push({
-			at: write.at,
-			operands,
-			...(write.naming ? { naming: write.naming } : {}),
-			...(write.naming && sawExternal ? { externalPeer: true as const } : {}),
-		});
-	}
-	if (input.resolveWorkspaceWrites) return input.resolveWorkspaceWrites(workspaceWrites);
-	const parentRel = (rel: string) => {
-		const slashIdx = rel.lastIndexOf("/");
-		return slashIdx < 0 ? "" : rel.slice(0, slashIdx);
-	};
-	for (const write of workspaceWrites) {
-		for (const op of write.operands) {
-			const pathDeadline = input.pathDeadlines.get(op.path);
-			if (pathDeadline !== undefined && write.at <= pathDeadline + 1) return true;
-			if (input.directoryDeadlines?.size && op.path !== "") {
-				const dirDeadline = input.directoryDeadlines.get(parentRel(op.path));
-				if (dirDeadline !== undefined && write.at <= dirDeadline + 1) return true;
-			}
+			if (!operands.length) continue;
+			workspaceWrites.push({
+				at: write.at,
+				operands,
+				...(write.naming ? { naming: write.naming } : {}),
+				...(write.naming && sawExternal ? { externalPeer: true as const } : {}),
+			});
 		}
 	}
-	return false;
+	return input.resolveWorkspaceWrites(workspaceWrites);
 }
 function writerOwnership(
 	session: ActiveSession,
@@ -6885,10 +6972,22 @@ function writerOwnership(
 			if (!writesMap.has(key)) writesMap.set(key, op);
 		}
 	}
+	const writerIds = writers.map((writer) => writer.id);
+	const excludeSet = new Set(writerIds);
 	return {
 		writes: [...writesMap.values()],
 		observed,
 		endedAt: Math.max(0, ...writers.map((writer) => writer.endedAt!)),
+		hasForeignWriters: (from, until) => {
+			const fromBound = from - 1;
+			const untilBound = until + 1;
+			for (const other of workspaceWriterRecords(session.workspace)) {
+				if (excludeSet.has(other.id)) continue;
+				if (other.endedAt === undefined || (other.endedAt >= fromBound && other.startedAt <= untilBound))
+					return true;
+			}
+			return false;
+		},
 		interfered: (check) => {
 			const pathDeadlines = check.pathDeadlines ?? new Map<string, number>();
 			const directoryDeadlines = check.directoryDeadlines;
@@ -6898,14 +6997,13 @@ function writerOwnership(
 				for (const deadline of directoryDeadlines.values()) if (deadline > until) until = deadline;
 			}
 			if (until === -Infinity) return Promise.resolve(false);
+			if (!check.resolveWorkspaceWrites) return Promise.resolve(true);
 			return observeWorkspaceWrites(session.workspace, {
-				exclude: writers.map((writer) => writer.id),
+				exclude: writerIds,
 				owner: session.token,
 				processes: new Set(writers.flatMap((writer) => writer.pids ?? [])),
 				from: Math.min(startedAt, check.from),
 				until,
-				pathDeadlines,
-				directoryDeadlines,
 				resolveWorkspaceWrites: check.resolveWorkspaceWrites,
 			});
 		},
