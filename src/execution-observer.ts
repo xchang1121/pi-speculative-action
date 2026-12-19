@@ -9,7 +9,7 @@ import {
 	type FilesystemObservationField,
 	filesystemObservationDigest,
 } from "./filesystem-evidence.ts";
-import { type Sha256Digest, containsLogicalPath, createEventLoopSlice, sha256Digest, stableEqual } from "./primitives.ts";
+import { type Sha256Digest, containsLogicalPath, createEventLoopSlice, isNormalizedAbsolutePosix, sha256Digest, stableEqual } from "./primitives.ts";
 import { forkedProcessScheduling } from "./process-context.mjs";
 import { type DependencyRole, type ProvenanceTaint } from "./provenance-certificate.ts";
 // Linux new_utsname contains six 65-byte fields, including their padding.
@@ -1219,7 +1219,7 @@ export interface TraceTail extends AsyncDisposable {
 	readonly records: readonly TraceFile[];
 	readonly index?: TraceTailIndex;
 	journal(pid: number): readonly BinaryRecord[] | undefined;
-	read(): Promise<TraceTail>;
+	read(options?: { readonly advanceParent?: boolean }): Promise<TraceTail>;
 }
 function writesFile(record: BinaryRecord) {
 	if (record.name === "descriptor_write") return (record.anchors[0]?.mode ?? 0) >> 12 === 8;
@@ -1370,6 +1370,8 @@ export function traceTail(
 	let blockingUnsupportedSyscall: string | undefined;
 	const lockConflicts = new Map<string, LiveLockConflict>();
 	const liveEphemeralStates = new Map<string, "absent" | "file" | "dir">();
+	const liveCreatedDirs = new Set<string>();
+	const liveCreatedFiles = new Set<string>();
 	const netlinkSockets = new Set<string>();
 	const liveHermetic = options.hermeticNetwork ? new HermeticNetworkTracker() : undefined;
 	const livePrivateChannels = new Set<string>();
@@ -1391,6 +1393,7 @@ export function traceTail(
 	};
 	let targetStarted = Boolean(options.execution || options.launchPath);
 	let offset = 0;
+	let lastParentVersion = -1;
 	let version = 0;
 	let closed = false;
 	let unsafe = false;
@@ -1476,12 +1479,32 @@ export function traceTail(
 				if (targetStarted && !record.broker) blockingTaints.add("trace_incomplete");
 			}
 		}
+		if (ok && (record.name === "mkdir" || record.name === "mkdirat")) {
+			for (const target of record.paths ?? []) liveCreatedDirs.add(target);
+		}
+		if (ok && (record.name === "rmdir" || (record.name === "unlinkat" && (Number(record.args[2] ?? 0n) & LINUX_AT_REMOVEDIR) !== 0))) {
+			for (const target of record.paths ?? []) liveCreatedDirs.delete(target);
+		}
 		if (ok && isOpen(record.name)) {
 			const key = objectKey(record.file);
 			const value =
 				record.paths?.[0] ??
 				record.resolved.find((entry) => filePath(entry.path) && objectKey(entry.file) === key)?.path;
 			if (key && value) names.set(key, value);
+			if (key && record.paths?.[0] && !record.broker) {
+				const openFlags =
+					record.name === "open"
+						? Number(record.args[1] ?? 0n)
+						: record.name === "openat"
+							? Number(record.args[2] ?? 0n)
+							: 0;
+				if (
+					(openFlags & LINUX_O_CREAT_EXCL) === LINUX_O_CREAT_EXCL ||
+					(liveCreatedDirs.has(path.posix.dirname(record.paths[0]!)) &&
+						(record.name === "creat" || (openFlags & LINUX_O_CREAT) !== 0))
+				)
+					liveCreatedFiles.add(key);
+			}
 		}
 		for (const name of record.paths ?? []) seen.set(name, Math.max(seen.get(name) ?? 0, record.at));
 		if (
@@ -1564,20 +1587,24 @@ export function traceTail(
 					(!ok || (liveQuery && record.lock !== 2))
 				) {
 					const lockTarget = record.paths?.[0];
-					const localToExecution = Boolean(
-						lockTarget &&
-							(liveEphemeralStates.get(lockTarget) === "file" ||
-								semanticRoots.some((r) => containsLogicalPath(r, lockTarget))),
+					const lockFile = record.anchors[0];
+					const intraTreeOwned = Boolean(
+						(lockTarget && liveEphemeralStates.get(lockTarget) === "file") ||
+							(lockFile && liveCreatedFiles.has(objectKey(lockFile) ?? "")),
 					);
-					if (!lockTarget) blockingTaints.add("ipc");
-					else if (!localToExecution && !lockConflicts.has(lockTarget)) {
-						lockConflicts.set(lockTarget, {
-							path: lockTarget,
-							syscall: record.name,
-							result: record.result ?? 0,
-							order: record.order,
-							at: record.at,
-						});
+					const res = record.result ?? 0;
+					if (!intraTreeOwned || (!liveQuery && res !== -11 && res !== -13) || (liveQuery && !ok)) {
+						if (!lockTarget || (!liveQuery && res !== -11 && res !== -13) || (liveQuery && !ok)) {
+							blockingTaints.add("ipc");
+						} else if (!lockConflicts.has(lockTarget)) {
+							lockConflicts.set(lockTarget, {
+								path: lockTarget,
+								syscall: record.name,
+								result: res,
+								order: record.order,
+								at: record.at,
+							});
+						}
 					}
 				}
 			}
@@ -1636,7 +1663,7 @@ export function traceTail(
 			}
 		}
 	}
-	async function advance() {
+	async function advance(advanceParent = true) {
 		if (closed) throw new Error("execution trace closed");
 		let fresh: BinaryRecord[];
 		if (Array.isArray(source.journal)) {
@@ -1645,7 +1672,10 @@ export function traceTail(
 			fresh = native.journal.slice(offset);
 			offset = native.journal.length;
 		} else {
-			const parent = await (source as TraceTail).read();
+			const parentTail = source as TraceTail;
+			const parent = advanceParent ? await parentTail.read() : parentTail;
+			if (parent.version === lastParentVersion && pending.size === 0) return tail;
+			lastParentVersion = parent.version;
 			fresh = [];
 			for (const [pid, start] of positions) {
 				const items = parent.journal(pid)?.slice(start) ?? [];
@@ -1728,9 +1758,10 @@ export function traceTail(
 		journal(pid) {
 			return files.get(pid);
 		},
-		read() {
+		read(options?: { readonly advanceParent?: boolean }) {
+			const advanceParent = options?.advanceParent !== false;
 			if (!reading) {
-				const current = advance().finally(() => {
+				const current = advance(advanceParent).finally(() => {
 					if (reading === current) reading = undefined;
 				});
 				return (reading = current);
@@ -1738,7 +1769,7 @@ export function traceTail(
 			return (queued ??= reading.then(
 				() => {
 					queued = undefined;
-					return tail.read();
+					return tail.read(options);
 				},
 				(error) => {
 					queued = undefined;
@@ -1754,7 +1785,6 @@ export function traceTail(
 			parents.clear();
 			replaced.clear();
 			seen.clear();
-			writes.length = 0;
 			cwds.clear();
 			names.clear();
 			members.clear();
@@ -2005,7 +2035,12 @@ export async function observeExecution(
 	const roots = (options.guardFilesystemSemanticsWithin ?? []).map((name) => path.posix.resolve(name));
 	const relative = (name: string) => {
 		const root = roots.find((root) => containsLogicalPath(root, name));
-		return root === undefined ? undefined : path.posix.relative(root, name);
+		if (root === undefined) return undefined;
+		if (isNormalizedAbsolutePosix(root) && isNormalizedAbsolutePosix(name)) {
+			if (root === "/") return name === "/" ? "" : name.slice(1);
+			return name === root ? "" : name.slice(root.length + 1);
+		}
+		return path.posix.relative(root, name);
 	};
 	const written = new Set<string>();
 	const external = new Set<string>();
@@ -2108,8 +2143,10 @@ export async function observeExecution(
 				const srcEp = endpoint(src);
 				if (srcEp) {
 					const srcDest = options.outputEndpoints?.indexOf(srcEp) ?? -1;
-					if (!privateChannels.has(srcEp) && srcDest < 0)
-						taints.add((src!.mode & 0xf000) === 0xc000 ? "network" : "ipc");
+					if (!privateChannels.has(srcEp) && srcDest < 0) {
+						if ((src!.mode & 0xf000) === 0xc000) taints.add("network");
+						else addNonLockIpc();
+					}
 				} else if (src && (src.mode & 0xf000) === 0x8000) {
 					const srcPath = opened.get(objectKey(src) ?? "");
 					if (!srcPath) taints.add("untracked_fd");
@@ -2121,7 +2158,8 @@ export async function observeExecution(
 					if (dstDest >= 0) {
 						if (options.captureOutput && result > 0) incomplete.add("output_bytes_unproven");
 					} else if (!privateChannels.has(dstEp)) {
-						taints.add((dst!.mode & 0xf000) === 0xc000 ? "network" : "ipc");
+						if ((dst!.mode & 0xf000) === 0xc000) taints.add("network");
+						else addNonLockIpc();
 					}
 				} else if (result > 0) {
 					const dstPath = opened.get(objectKey(dst) ?? "") ?? record.paths?.[0];
@@ -2180,8 +2218,10 @@ export async function observeExecution(
 					const kind = sink.mode & 0xf000;
 					if (kind === 0x1000 || kind === 0xc000) {
 						const ep = endpoint(sink);
-						if (!ep || (!privateChannels.has(ep) && !(options.outputEndpoints?.includes(ep) ?? false)))
-							taints.add(kind === 0xc000 ? "network" : "ipc");
+						if (!ep || (!privateChannels.has(ep) && !(options.outputEndpoints?.includes(ep) ?? false))) {
+							if (kind === 0xc000) taints.add("network");
+							else addNonLockIpc();
+						}
 						continue;
 					}
 					if (kind === 0x2000) {
@@ -2223,7 +2263,8 @@ export async function observeExecution(
 				destination < 0 &&
 				(options.outputEndpoints ? true : fd === 0 || fd > 2)
 			) {
-				taints.add((file!.mode & 0xf000) === 0xc000 ? "network" : "ipc");
+				if ((file!.mode & 0xf000) === 0xc000) taints.add("network");
+				else addNonLockIpc();
 			} else if (file && (file.mode & 0xf000) === 0x8000 && !opened.has(objectKey(file)!)) {
 				taints.add("untracked_fd");
 			}

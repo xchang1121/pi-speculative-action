@@ -316,8 +316,12 @@ interface Entry<Output> extends CandidateStoreEntry {
 	handles: Set<string>;
 	pins: number;
 	childPins: number;
+	externalRefs: number;
 	phase: EntryPhase;
 	startedAt?: number;
+	processStartedAt?: number;
+	processExitedAt?: number;
+	processTimingListeners?: Set<(event: "started" | "exited", at: number) => void>;
 	partialOnly?: boolean;
 	cacheCharged?: boolean;
 	borrowedBytes?: number;
@@ -588,8 +592,11 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		entry.handles.clear();
 		void this.disposeBranch(entry);
 	}
+	private hasActiveLeases(entry: Entry<Output>) {
+		return entry.pins > 0 || entry.handles.size > 0 || entry.externalRefs > 0 || this.hasParentUsers(entry);
+	}
 	private releaseUnreferenced(entry: Entry<Output>) {
-		if (entry.pins || entry.handles.size || this.hasParentUsers(entry)) return;
+		if (this.hasActiveLeases(entry)) return;
 		if (entry.phase === "running") {
 			if (this.canKeepDetached(entry)) return;
 			if (this.running.has(entry)) entry.work.controller.abort();
@@ -796,6 +803,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			handles: new Set(),
 			pins: 0,
 			childPins: 0,
+			externalRefs: 0,
 			estimatedBytes: 0,
 			phase: "running",
 			startedAt: performance.now(),
@@ -946,7 +954,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 									this.syncLiveWatch(entry);
 									if (!options?.transient && !entry.parent && entry.key && entry.route.reuse === "exclusive_branch")
 										this.rememberEpochKey(this.unadoptableKeys, entry.key.key, entry.id, reason);
-									if (!entry.pins && !this.hasParentUsers(entry)) {
+									if (!entry.pins && !entry.externalRefs && !this.hasParentUsers(entry)) {
 										entry.work.controller.abort();
 									}
 								},
@@ -966,6 +974,17 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 									void released.then(() => {
 										if (entry.work.controller.signal.aborted) this.finishRunning(entry);
 									});
+								},
+								onConsumerRefs: (count) => {
+									entry.externalRefs = count;
+									if (count === 0) this.releaseUnreferenced(entry);
+								},
+								onProcessTiming: (event, at) => {
+									if (event === "started") entry.processStartedAt = at;
+									else entry.processExitedAt = at;
+									if (entry.processTimingListeners) {
+										for (const listener of [...entry.processTimingListeners]) listener(event, at);
+									}
 								},
 							},
 							parent,
@@ -1113,8 +1132,33 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					lease = entry.work.acquire(this.nextID());
 					if (!lease) continue;
 				}
+				const actorBudgetMs =
+					actor &&
+					call.tool === "bash" &&
+					typeof call.input.timeout === "number" &&
+					Number.isFinite(call.input.timeout) &&
+					call.input.timeout > 0
+						? call.input.timeout * 1000
+						: undefined;
 				let waitAbort: AbortController | undefined;
 				let stopBoostWatch: (() => void) | undefined;
+				let consumerTimedOut = false;
+				let budgetTimer: ReturnType<typeof setTimeout> | undefined;
+				let timingListener: ((event: "started" | "exited", at: number) => void) | undefined;
+				if (actor && actorBudgetMs !== undefined && entry.work.execution.status === "running") {
+					if (entry.processStartedAt !== undefined) {
+						const endRef = entry.processExitedAt ?? performance.now();
+						if (Math.max(0, endRef - entry.processStartedAt) >= actorBudgetMs) {
+							skipped?.add(entry);
+							this.hooks.rejection?.(call, {
+								candidateID: entry.id,
+								match,
+								cause: cause("compatibility", "timeout_budget_exceeded"),
+							});
+							continue;
+						}
+					}
+				}
 				const waitSignal = (() => {
 					if (!actor || entry.work.execution.status !== "running") return signal;
 					waitAbort = new AbortController();
@@ -1123,6 +1167,40 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 						entry.actorWaitWatch?.(waitAbort.signal, {
 							boost: true,
 						}) ?? undefined;
+					if (actorBudgetMs !== undefined && entry.processExitedAt === undefined) {
+						const armBudget = (fromMs: number) => {
+							if (budgetTimer !== undefined) clearTimeout(budgetTimer);
+							const remainingMs = actorBudgetMs - Math.max(0, performance.now() - fromMs);
+							if (remainingMs <= 0) {
+								consumerTimedOut = true;
+								waitAbort!.abort();
+								return;
+							}
+							budgetTimer = setTimeout(() => {
+								budgetTimer = undefined;
+								if (entry.processExitedAt !== undefined) return;
+								consumerTimedOut = true;
+								waitAbort!.abort();
+							}, remainingMs);
+							budgetTimer.unref?.();
+						};
+						if (entry.processStartedAt !== undefined) armBudget(entry.processStartedAt);
+						timingListener = (event, at) => {
+							if (event === "started") {
+								armBudget(at);
+								return;
+							}
+							if (budgetTimer !== undefined) {
+								clearTimeout(budgetTimer);
+								budgetTimer = undefined;
+							}
+							if (entry.processStartedAt !== undefined && Math.max(0, at - entry.processStartedAt) >= actorBudgetMs) {
+								consumerTimedOut = true;
+								waitAbort!.abort();
+							}
+						};
+						(entry.processTimingListeners ??= new Set()).add(timingListener);
+					}
 					return AbortSignal.any([signal, waitAbort.signal]);
 				})();
 				const waiting = await (async () => {
@@ -1132,10 +1210,21 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 							waitSignal,
 						);
 					} finally {
+						if (budgetTimer !== undefined) clearTimeout(budgetTimer);
+						if (timingListener) entry.processTimingListeners?.delete(timingListener);
 						if (waitAbort) entry.actorWaitAborts?.delete(waitAbort);
 						stopBoostWatch?.();
 					}
 				})();
+				if (consumerTimedOut && !signal.aborted) {
+					skipped?.add(entry);
+					this.hooks.rejection?.(call, {
+						candidateID: entry.id,
+						match,
+						cause: cause("compatibility", "timeout_budget_exceeded"),
+					});
+					continue;
+				}
 				if (waitAbort?.signal.aborted && !signal.aborted && entry.unadoptable) {
 					skipped?.add(entry);
 					this.hooks.rejection?.(call, {
@@ -1151,19 +1240,19 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 				}
 				const execution = waiting.value;
 				// Timeout is a non-functional execution ceiling: a completed speculative run is soundly reusable
-				// across differing timeout budgets only if it finished strictly within the actor's timeout ceiling.
-				if (actor && call.tool === "bash") {
-					const actorTimeoutSec = call.input.timeout;
-					if (typeof actorTimeoutSec === "number" && Number.isFinite(actorTimeoutSec) && actorTimeoutSec > 0) {
-						const elapsedMs = Math.max(0, execution.toolExecution.completedAt - execution.toolExecution.startedAt);
-						if (elapsedMs >= actorTimeoutSec * 1000) {
-							this.hooks.rejection?.(call, {
-								candidateID: entry.id,
-								match,
-								cause: cause("compatibility", "timeout_budget_exceeded"),
-							});
-							continue;
-						}
+				// across differing timeout budgets only if its process finished strictly within the actor's ceiling.
+				if (actorBudgetMs !== undefined) {
+					const elapsedMs =
+						entry.processExitedAt !== undefined && entry.processStartedAt !== undefined
+							? Math.max(0, entry.processExitedAt - entry.processStartedAt)
+							: Math.max(0, execution.toolExecution.completedAt - execution.toolExecution.startedAt);
+					if (elapsedMs >= actorBudgetMs) {
+						this.hooks.rejection?.(call, {
+							candidateID: entry.id,
+							match,
+							cause: cause("compatibility", "timeout_budget_exceeded"),
+						});
+						continue;
 					}
 				}
 				const adoptMatched = async () => {
@@ -1458,21 +1547,14 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 									const ranked: Entry<Output>[] = [];
 									const collect = (pred: (other: Entry<Output>) => boolean) => {
 										for (const other of this.running) {
-											if (
-												!other.pins &&
-												!other.handles.size &&
-												!this.hasParentUsers(other) &&
-												!ranked.includes(other) &&
-												pred(other)
-											) {
+											if (!this.hasActiveLeases(other) && !ranked.includes(other) && pred(other)) {
 												ranked.push(other);
 											}
 										}
 									};
 									collect((o) => o.work.controller.signal.aborted);
 									collect((o) => Boolean(o.unadoptable));
-									collect((o) => Boolean(o.partialOnly));
-									collect((o) => o.route.reuse === "shared_result");
+									collect(() => true);
 									const victims = ranked.slice(0, needed);
 									if (!victims.length) return { status: "rejected", reason: "concurrency_limit" };
 									for (const victim of victims) {
@@ -1622,6 +1704,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					: this.controller.signal;
 			signal.throwIfAborted();
 			const key = await this.hooks.key(call, true);
+			const actorEffect = key && (this.hooks.effect?.(key) ?? key.semantics?.effect);
 			if (key) this.actorPending.set(key.key, (this.actorPending.get(key.key) ?? 0) + 1);
 			try {
 			const backend = key && this.hooks.servesActor?.(call);
@@ -1634,7 +1717,6 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					await waitForCompletion(Promise.all([...waiting].map(item => item.promise)), signal);
 				}
 			}
-			const actorEffect = key && (this.hooks.effect?.(key) ?? key.semantics?.effect);
 			const needsInputs = actorEffect === undefined || actorEffect === "observation";
 			const actorRoute =
 				!backend && key && this.limits().maxEntries && needsInputs

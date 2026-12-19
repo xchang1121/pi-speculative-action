@@ -526,18 +526,44 @@ interface LiveAdoptabilityResult {
 	readonly reason: string;
 	readonly transient?: boolean;
 }
-interface LiveRequestWatcher {
-	readonly pid?: number;
-	readonly ancestors: readonly number[];
-	readonly probe: () => Promise<LiveAdoptabilityResult | undefined>;
+function registerSessionWriter(session: ActiveSession, writer: SessionWriter): void {
+	session.writers.add(writer);
+	session.ownWriters.push(writer);
+	if (writer.pid !== undefined) {
+		let list = session.writersByPid.get(writer.pid);
+		if (!list) session.writersByPid.set(writer.pid, (list = []));
+		list.push(writer);
+	}
 }
-interface DescendantUnadoptable {
-	readonly ancestors: readonly number[];
-	readonly reason: string;
-	readonly transient?: boolean;
+function isGitIndexPath(gitDirectory: string | undefined, hostPath: string): boolean {
+	if (!gitDirectory) return false;
+	return hostPath === path.posix.join(gitDirectory, "index") || hostPath === path.posix.join(gitDirectory, "index.lock");
 }
-function isDescendantWatcher(child: { readonly ancestors: readonly number[] }, ancestor: { readonly pid?: number }): boolean {
-	return ancestor.pid === undefined || child.ancestors.includes(ancestor.pid);
+function hasExcludedSegment(relativePath: string, excludes: readonly string[]): boolean {
+	if (!relativePath || !excludes.length) return false;
+	for (const segment of excludes) {
+		if (
+			relativePath === segment ||
+			relativePath.startsWith(`${segment}/`) ||
+			relativePath.endsWith(`/${segment}`) ||
+			relativePath.includes(`/${segment}/`)
+		)
+			return true;
+	}
+	return false;
+}
+function relativeUnderNormalizedRoot(root: string, prefix: string, rawPath: string): string | undefined {
+	if (rawPath === root) return "";
+	if (
+		rawPath.startsWith(prefix) &&
+		rawPath.charCodeAt(rawPath.length - 1) !== 47 &&
+		rawPath.indexOf("//") === -1 &&
+		rawPath.indexOf("/.") === -1
+	)
+		return rawPath.slice(prefix.length);
+	const resolved = path.posix.resolve(rawPath);
+	if (resolved === root) return "";
+	return resolved.startsWith(prefix) ? resolved.slice(prefix.length) : undefined;
 }
 const workspaceWriters = new WeakMap<SandboxWorkspaceContext["transactions"], Set<SessionWriter>>();
 type SessionAdmissionState =
@@ -764,7 +790,6 @@ export class LinuxProcessReuseBackend {
 		readonly prioritize: PromiseWithResolvers<void>;
 	}>();
 	private readonly actorPublicationController = new AbortController();
-	private readonly unadoptableWeakKeys: BoundedRecencyMap<string, string>;
 	private readonly observedExitByInput: BoundedRecencyMap<string, string>;
 	private readonly unstableCommands: BoundedRecencyMap<string, true>;
 	private readonly counters: MutableLinuxProcessReuseMetrics = emptyWorldReuseMetrics();
@@ -772,6 +797,33 @@ export class LinuxProcessReuseBackend {
 	private readonly replayWorkspace: WorkspaceSandboxService;
 	private disposal?: Promise<void>;
 	private producers = 0;
+	private readonly boostedSessions = new Set<object>();
+	private readonly backgroundTurnWaiters = new Set<() => void>();
+	private wakeBackgroundTurns(): void {
+		for (const wake of [...this.backgroundTurnWaiters]) wake();
+	}
+	private async waitForBackgroundTurn(
+		session: { readonly boostRefs: number; readonly handoffConsumerRefs: number; readonly draining: boolean },
+		signal?: AbortSignal,
+	): Promise<void> {
+		while (
+			!signal?.aborted &&
+			!session.draining &&
+			this.boostedSessions.size > 0 &&
+			session.boostRefs === 0 &&
+			session.handoffConsumerRefs === 0
+		) {
+			await new Promise<void>((resolve) => {
+				const done = () => {
+					this.backgroundTurnWaiters.delete(done);
+					signal?.removeEventListener("abort", done);
+					resolve();
+				};
+				this.backgroundTurnWaiters.add(done);
+				signal?.addEventListener("abort", done, { once: true });
+			});
+		}
+	}
 	constructor(options: LinuxProcessBackendOptions) {
 		this.configuration.bind(this);
 		this.options = {
@@ -787,7 +839,6 @@ export class LinuxProcessReuseBackend {
 			this.store,
 			Math.min(speculativeConfig().processReuse.maxCaptureBytes, this.store.limits.maxBytes),
 		);
-		this.unadoptableWeakKeys = new BoundedRecencyMap(speculativeConfig().storage.maxCertificates);
 		this.observedExitByInput = new BoundedRecencyMap(speculativeConfig().storage.maxCertificates);
 		this.unstableCommands = new BoundedRecencyMap(speculativeConfig().storage.maxCertificates);
 		this.configureHandoffs();
@@ -798,7 +849,6 @@ export class LinuxProcessReuseBackend {
 			},
 			maintain: async (operation) => {
 				this.handoffs.clearCompleted();
-				this.unadoptableWeakKeys.clear();
 				if (operation === "clear") {
 					this.observedExitByInput.clear();
 					this.unstableCommands.clear();
@@ -812,9 +862,6 @@ export class LinuxProcessReuseBackend {
 				};
 			},
 		});
-	}
-	clearUnadoptable(): void {
-		this.unadoptableWeakKeys.clear();
 	}
 	private recordObservedStability(commandKey: string, certificate: ProcessProvenanceCertificate): boolean {
 		if (this.unstableCommands.has(commandKey)) return false;
@@ -836,7 +883,7 @@ export class LinuxProcessReuseBackend {
 		}
 		return true;
 	}
-	private recordUnadoptableObservation(weakKey: string, observations: readonly ExecutionObservation[]): boolean {
+	private isTransientIpcOnly(observations: readonly ExecutionObservation[]): boolean {
 		const accepted = acceptedReplayTaints();
 		const blocking = [
 			...new Set(
@@ -849,14 +896,12 @@ export class LinuxProcessReuseBackend {
 					),
 			),
 		];
-		if (!blocking.length) return false;
-		const transientLockOnly =
+		return (
 			blocking.length === 1 &&
 			blocking[0] === "ipc" &&
 			observations.some((part) => part.transientIpcOnly) &&
-			observations.every((part) => !part.taints.includes("ipc") || part.transientIpcOnly);
-		if (!transientLockOnly) this.unadoptableWeakKeys.set(weakKey, `taint:${blocking.join(",")}`);
-		return transientLockOnly;
+			observations.every((part) => !part.taints.includes("ipc") || part.transientIpcOnly)
+		);
 	}
 	private configureHandoffs() {
 		this.handoffs.configure(
@@ -982,7 +1027,7 @@ export class LinuxProcessReuseBackend {
 	}
 	/** The issued operation owns its launch context independently of the enclosing tool's implementation. */
 	bindingAvailable(binding: ProcessExecutionBinding): boolean {
-		if (!binding.available || this.unadoptableWeakKeys.has(binding.key)) return false;
+		if (!binding.available) return false;
 		const invocation = this.handoffs.resolveBinding(binding, binding.scope);
 		if (!invocation) return false;
 		try {
@@ -1785,10 +1830,6 @@ export class LinuxProcessReuseBackend {
 								if (!canPublishActorObservation(observed)) {
 									if (canPublishCompleted)
 										this.setError(undefined, `actor_child_unpublished:${actorUnpublishedReasons(observed).join(",")}`, "tainted");
-									if (observed.taints.some((t) => t === "unsupported_syscall" || t === "network" || t === "ipc")) {
-										const child = typeof entry.prototype === "function" ? await entry.prototype() : entry.prototype;
-										if (child) this.recordUnadoptableObservation(processWeakKey(child), [observed]);
-									}
 									return undefined;
 								}
 								if (!canPublishCompleted) return undefined;
@@ -1966,7 +2007,6 @@ export class LinuxProcessReuseBackend {
 	): Promise<PreparedActorProcess | undefined> {
 		const reasons = actorUnpublishedReasons(observation);
 		if (!observation.complete || reasons.length) {
-			this.recordUnadoptableObservation(processWeakKey(prototype), [observation]);
 			this.setError(undefined, `actor_${whole ? "command" : "child"}_unpublished:${reasons.join(",")}`, "tainted");
 			return undefined;
 		}
@@ -2109,7 +2149,7 @@ export class LinuxProcessReuseBackend {
 	async open(
 		input: Pick<
 			ExecutionResourceContext,
-			"onOperationAdopted" | "acceptOperationScope" | "onUnadoptable" | "onActorWait" | "onExternalReleased"
+			"onOperationAdopted" | "acceptOperationScope" | "onUnadoptable" | "onActorWait" | "onExternalReleased" | "onConsumerRefs" | "onProcessTiming"
 		> & {
 			readonly adoptable?: boolean;
 			readonly inputs?: ResourceObjectInputs;
@@ -2244,18 +2284,21 @@ export class LinuxProcessReuseBackend {
 				// Release execution-time trace journals, workspace snapshots, and walk caches once execution ends;
 				// post-seal validation only reads topLevelEvidence, incompleteReasons, sourceMounts, and hostReads.
 				session.metadata.clear();
+				if (session.sealing.capture)
+					void session.sealing.capture.then((d) => {
+						if (d.complete) d.release?.();
+					});
 				session.sealing.capture = undefined;
 				session.sealing.transaction = undefined;
 				session.hostWalk = undefined;
 				session.inputProofs = undefined;
 				session.inputs = undefined;
 				session.pendingCertificates.clear();
-				session.liveAdoptability.clear();
-				session.descendantUnadoptable.length = 0;
+				session.rootProbe = undefined;
 				session.outputs.nested.clear();
-				for (const writer of [...session.writers]) {
-					if (writer.owner === session.token) session.writers.delete(writer);
-				}
+				for (const writer of session.ownWriters) session.writers.delete(writer);
+				session.ownWriters.length = 0;
+				session.writersByPid.clear();
 			};
 			const publishBackgroundInputs = (files: ResourceObjectInputs): boolean => {
 				const owned = input.takeInputs?.();
@@ -2305,6 +2348,8 @@ export class LinuxProcessReuseBackend {
 						kind: "sealing",
 						promise: this.withProducer(() =>
 							withRetainedFilesystemReadView(async () => {
+								session.draining = true;
+								this.wakeBackgroundTurns();
 								await session.lifecycle.drain();
 								try {
 									publishPendingCertificates();
@@ -2432,6 +2477,8 @@ export class LinuxProcessReuseBackend {
 							if (!aborted && phase.kind === "active") {
 								await seal([]).catch(() => undefined);
 							} else if (phase.kind !== "sealing") {
+								session.draining = true;
+								this.wakeBackgroundTurns();
 								await session.lifecycle.drain();
 								if (!this.disposal) {
 									publishPendingCertificates();
@@ -2444,6 +2491,8 @@ export class LinuxProcessReuseBackend {
 						} finally {
 							session.stopLiveWatch?.();
 							session.stopLiveWatch = undefined;
+							session.onConsumerRefsHandler = undefined;
+							if (this.boostedSessions.delete(session)) this.wakeBackgroundTurns();
 							try {
 								await session.resources.dispose();
 							} finally {
@@ -2610,8 +2659,7 @@ export class LinuxProcessReuseBackend {
 					resolveExternalReleased();
 					return;
 				}
-				const intervalMs = Math.max(1, Math.ceil(speculativeConfig().nativeBuild.domainRetirePollUs / 1000));
-				externalReleaseTimer = setTimeout(poll, intervalMs);
+				externalReleaseTimer = setTimeout(poll, speculativeConfig().filesystem.overlayPollMs);
 				externalReleaseTimer.unref?.();
 			};
 			poll();
@@ -2647,7 +2695,7 @@ export class LinuxProcessReuseBackend {
 			controller,
 			signal: AbortSignal.any([controller.signal, ...(input.signal ? [input.signal] : [])]),
 			lifecycle: new RuntimeLifecycleLane(),
-			ownership: new ProcessHandoffOwnership(input.onOperationAdopted, input.acceptOperationScope),
+			ownership: undefined as unknown as ProcessHandoffOwnership,
 			// Completed reusable children and retained live frontiers produced by this preparation.
 			preparedResults: 0,
 			executionBindings: new Map<number, ProcessExecutionBinding>(),
@@ -2656,15 +2704,19 @@ export class LinuxProcessReuseBackend {
 			preparation: undefined as TimelineDependency | undefined,
 			incompleteReasons: new Set<string>(),
 			onUnadoptable: input.onUnadoptable,
-			liveAdoptability: new Set<LiveRequestWatcher>(),
-			rootWatcher: undefined as LiveRequestWatcher | undefined,
+			onProcessTiming: input.onProcessTiming,
+			rootProbe: undefined as ((advanceParent?: boolean) => Promise<LiveAdoptabilityResult | undefined>) | undefined,
 			liveWatchRefs: 0,
 			boostRefs: 0,
+			handoffConsumerRefs: 0,
+			draining: false,
+			onConsumerRefsHandler: undefined as ((count: number) => void) | undefined,
 			stopLiveWatch: undefined as (() => void) | undefined,
 			resolveExternalReleased,
-			descendantUnadoptable: [] as DescendantUnadoptable[],
 			// Concurrent writers retain their live trace or settled writes for ownership attribution.
 			writers: workspaceWriterRecords(input.workspace),
+			ownWriters: [] as SessionWriter[],
+			writersByPid: new Map<number, SessionWriter[]>(),
 			fileEvidence: new WeakMap<object, SessionWriter>(),
 			metrics: emptyWorldReuseMetrics() as MutableLinuxProcessReuseMetrics,
 			// Children write into their parent's captured output sockets.
@@ -2705,6 +2757,18 @@ export class LinuxProcessReuseBackend {
 			privateStructure,
 			tmpStructure,
 		};
+		const onConsumerRefsHandler = (count: number) => {
+			session.handoffConsumerRefs = count;
+			if (count > 0) this.wakeBackgroundTurns();
+			input.onConsumerRefs?.(count);
+		};
+		session.onConsumerRefsHandler = onConsumerRefsHandler;
+		session.ownership = new ProcessHandoffOwnership(
+			input.onOperationAdopted,
+			input.acceptOperationScope,
+			undefined,
+			onConsumerRefsHandler,
+		);
 		input.onExternalReleased?.(externalReleased);
 		const syncSessionLiveWatch = () => {
 			const active = session.liveWatchRefs > 0 && !session.signal.aborted && session.incompleteReasons.size === 0;
@@ -2712,16 +2776,11 @@ export class LinuxProcessReuseBackend {
 				session.stopLiveWatch = watchLiveAdoptability(
 					() => session.liveWatchRefs > 0 && !session.signal.aborted && session.incompleteReasons.size === 0,
 					async () => {
-						const primary = session.rootWatcher;
-						if (primary) {
-							const hit = await primary.probe();
-							if (hit) return markSessionUnadoptable(session, hit.reason, { transient: hit.transient }), true;
-							return false;
-						}
-						for (const watcher of [...session.liveAdoptability]) {
-							const hit = await watcher.probe();
-							if (hit) return markSessionUnadoptable(session, hit.reason, { transient: hit.transient }), true;
-						}
+						// Single-stream tree probe: root's traceTail observes every descendant PID with complete parent creation history.
+						const probe = session.rootProbe;
+						if (!probe) return false;
+						const hit = await probe(true);
+						if (hit) return markSessionUnadoptable(session, hit.reason, { transient: hit.transient }), true;
 						return false;
 					},
 					session.signal,
@@ -2737,14 +2796,21 @@ export class LinuxProcessReuseBackend {
 			const boost = waitOptions?.boost === true;
 			let released = false;
 			session.liveWatchRefs++;
-			if (boost && ++session.boostRefs === 1) session.domain.priority?.(true);
+			if (boost && ++session.boostRefs === 1) {
+				session.domain.priority?.(true);
+				this.boostedSessions.add(session);
+				this.wakeBackgroundTurns();
+			}
 			syncSessionLiveWatch();
 			const stop = () => {
 				if (released) return;
 				released = true;
 				waitSignal.removeEventListener("abort", stop);
 				session.liveWatchRefs = Math.max(0, session.liveWatchRefs - 1);
-				if (boost && --session.boostRefs === 0) session.domain.priority?.(false);
+				if (boost && --session.boostRefs === 0) {
+					session.domain.priority?.(false);
+					if (this.boostedSessions.delete(session)) this.wakeBackgroundTurns();
+				}
 				syncSessionLiveWatch();
 			};
 			if (waitSignal.aborted) stop();
@@ -3159,7 +3225,7 @@ export class LinuxProcessReuseBackend {
 							),
 						};
 						const commit = async () => {
-							session.writers.add(writer);
+							registerSessionWriter(session, writer);
 							await replay
 								.commitEffects()
 								.then(
@@ -3210,8 +3276,6 @@ export class LinuxProcessReuseBackend {
 				}
 				if (acquired.kind !== "work") throw new Error("process work reservation failed");
 				this.add(session, outlet ? "wholeCommandMisses" : "misses");
-				const priorUnadoptable = this.unadoptableWeakKeys.get(weakKey);
-				if (outlet && priorUnadoptable && session.invocation) markSessionUnadoptable(session, priorUnadoptable);
 				try {
 					TimelineInterval.group(preparation, session);
 					recordProcessDependency(session, ownedDependency(preparation), domain?.pid);
@@ -3316,13 +3380,12 @@ export class LinuxProcessReuseBackend {
 						const checkedReads = new Set<string>();
 						const checkedListings = new Set<string>();
 						const checkedMetadata = new Set<string>();
-						const selfAncestors = domain?.ancestors ?? [];
-						const probeSelfUnadoptable = async (): Promise<LiveAdoptabilityResult | undefined> => {
+						const probeSelfUnadoptable = async (advanceParent = true): Promise<LiveAdoptabilityResult | undefined> => {
 							if (stickyVerdict) return stickyVerdict;
 							if (probeStopped || session.signal.aborted || work.signal.aborted) return undefined;
 							const recordVerdict = (verdict: LiveAdoptabilityResult) => (stickyVerdict = verdict);
 							try {
-								const snap = await tail.read();
+								const snap = await tail.read({ advanceParent });
 								if (probeStopped || session.signal.aborted || work.signal.aborted) return undefined;
 								if (snap.version === lastTailVersion) return stickyVerdict;
 								lastTailVersion = snap.version;
@@ -3343,44 +3406,38 @@ export class LinuxProcessReuseBackend {
 								const stableDevices = processCfg.stableDevices;
 								const since = session.sealing.privateSince ?? 0;
 								const fsExcludes = speculativeConfig().filesystem.excludes;
-								const excludedWorkspacePath = (target: string): boolean => {
-									for (const root of [session.sourceRoot, session.workspace.sandboxRoot]) {
-										if (!pathContains(root, target)) continue;
-										const rel = path.posix.relative(root, target);
-										if (rel && rel.split("/").some((segment) => fsExcludes.includes(segment))) return true;
-									}
-									return false;
-								};
+								const sourcePrefix = session.sourceRoot === "/" ? "/" : `${session.sourceRoot}/`;
+								const sandboxPrefix =
+									session.workspace.sandboxRoot === "/" ? "/" : `${session.workspace.sandboxRoot}/`;
 								while (checkedWriteIndex < snap.writes.length) {
 									const write = snap.writes[checkedWriteIndex++]!;
 									// Broker open confirmations and pipe/socket endpoints reconcile at seal time in observeExecution.
 									if (!write.paths?.length) continue;
 									for (const rawTarget of write.paths) {
-										const target = path.posix.resolve(rawTarget);
-										if (excludedWorkspacePath(target)) {
-											if (
-												session.gitDirectory &&
-												(target === path.posix.join(session.gitDirectory, "index") ||
-													target === path.posix.join(session.gitDirectory, "index.lock"))
-											)
-												continue;
-											if (write.irrevocable) return recordVerdict({ reason: `top_evidence:mutable:${target}` });
-											const hostExcluded = pathContains(session.workspace.sandboxRoot, target)
-												? path.join(session.sourceRoot, path.posix.relative(session.workspace.sandboxRoot, target))
-												: target;
-											try {
-												lstatSync(hostExcluded, { bigint: true });
-												return recordVerdict({ reason: `top_evidence:mutable:${target}` });
-											} catch (error) {
-												if (!missing(error)) return recordVerdict({ reason: `top_evidence:mutable:${target}` });
-												continue;
+										const relExcluded =
+											relativeUnderNormalizedRoot(session.workspace.sandboxRoot, sandboxPrefix, rawTarget) ??
+											relativeUnderNormalizedRoot(session.sourceRoot, sourcePrefix, rawTarget);
+										if (relExcluded !== undefined) {
+											if (hasExcludedSegment(relExcluded, fsExcludes)) {
+												const hostExcluded = path.posix.join(session.sourceRoot, relExcluded);
+												if (isGitIndexPath(session.gitDirectory, hostExcluded)) continue;
+												if (write.irrevocable)
+													return recordVerdict({ reason: `top_evidence:mutable:${hostExcluded}` });
+												try {
+													lstatSync(hostExcluded, { bigint: true });
+													return recordVerdict({ reason: `top_evidence:mutable:${hostExcluded}` });
+												} catch (error) {
+													if (!missing(error))
+														return recordVerdict({ reason: `top_evidence:mutable:${hostExcluded}` });
+													continue;
+												}
 											}
+											continue;
 										}
+										const target = path.posix.resolve(rawTarget);
 										if (
 											stableDevices.includes(target) ||
 											/^\/(?:dev\/fd|proc\/(?:self|thread-self|\d+)\/fd)\/\d+$/.test(target) ||
-											pathContains(session.sourceRoot, target) ||
-											pathContains(session.workspace.sandboxRoot, target) ||
 											pathContains(session.processRoot, target)
 										)
 											continue;
@@ -3467,50 +3524,26 @@ export class LinuxProcessReuseBackend {
 								return recordVerdict({ reason: `trace:${errorMessage(error)}` });
 							}
 						};
-						let watcher!: LiveRequestWatcher;
-						const recordHostUnadoptable = (reason: string, transient?: boolean) => {
-							if (domain) session.descendantUnadoptable.push({ ancestors: selfAncestors, reason, transient });
-						};
 						const failRunningHandoff = (hit: LiveAdoptabilityResult) => {
 							stopLiveHandoffWatch?.();
 							stopLiveHandoffWatch = undefined;
-							if (session.invocation) markSessionUnadoptable(session, hit.reason, { transient: hit.transient });
+							if (!domain && session.invocation)
+								markSessionUnadoptable(session, hit.reason, { transient: hit.transient });
 							this.handoffs.complete(weakKey, work);
 							if (!domain && (hit.reason.startsWith("trace:") || hit.reason === "input_changed"))
 								session.controller.abort();
 						};
-						const probeLiveUnadoptable = async (): Promise<LiveAdoptabilityResult | undefined> => {
-							const ownHit = await probeSelfUnadoptable();
-							if (ownHit) return ownHit;
-							for (const prior of session.descendantUnadoptable) {
-								if (isDescendantWatcher(prior, watcher))
-									return { reason: prior.reason, transient: prior.transient };
-							}
-							for (const candidate of [...session.liveAdoptability]) {
-								if (candidate !== watcher && isDescendantWatcher(candidate, watcher)) {
-									const childHit = await candidate.probe();
-									if (childHit) return childHit;
-								}
-							}
-							return undefined;
-						};
-						watcher = {
-							pid: domain?.pid,
-							ancestors: selfAncestors,
-							probe: probeSelfUnadoptable,
-						};
-						session.liveAdoptability.add(watcher);
-						if (!domain) session.rootWatcher = watcher;
+						if (!domain) session.rootProbe = probeSelfUnadoptable;
 						const advancing = (advance = async () => true) =>
 							this.handoffs.observeRunning(weakKey, work, async () => {
-								const hit = await probeLiveUnadoptable();
+								const hit = await probeSelfUnadoptable(true);
 								if (hit) return failRunningHandoff(hit), false;
 								const stale = await (inputCheck ??= changedInput().catch(() => true).finally(() => { inputCheck = undefined; }));
 								if (stale) return failRunningHandoff({ reason: "input_changed" }), false;
 								stopLiveHandoffWatch ??= watchLiveAdoptability(
 									() => !session.signal.aborted && !work.signal.aborted,
 									async () => {
-										const liveHit = await probeLiveUnadoptable();
+										const liveHit = await probeSelfUnadoptable(true);
 										if (liveHit) return failRunningHandoff(liveHit), true;
 										const hostDelta = session.workspace.sourceChanges?.();
 										if (hostDelta && (hostDelta.uncertain || hostDelta.paths.length > 0)) {
@@ -3529,8 +3562,7 @@ export class LinuxProcessReuseBackend {
 							probeStopped = true;
 							stopLiveHandoffWatch?.();
 							stopLiveHandoffWatch = undefined;
-							session.liveAdoptability.delete(watcher);
-							if (session.rootWatcher === watcher) session.rootWatcher = undefined;
+							if (session.rootProbe === probeSelfUnadoptable) session.rootProbe = undefined;
 							releaseAdvance();
 						};
 						let launchArgv: readonly [string, ...string[]] | undefined;
@@ -3590,18 +3622,17 @@ export class LinuxProcessReuseBackend {
 						const processStarted = performance.now();
 						const ownershipSettled = Promise.withResolvers<void>();
 						resolveOwnership = ownershipSettled.resolve;
-						session.writers.add(
-							(writer = {
-								channel,
-								id: `${session.token}:${requestID}`,
-								owner: session.token,
-								order: ++sessionWriterSequence,
-								startedAt: Date.now(),
-								trace: { kind: "traced", tail },
-								ownershipReady: ownershipSettled.promise,
-								...(domain ? { pid: domain.pid } : {}),
-							}),
-						);
+						writer = {
+							channel,
+							id: `${session.token}:${requestID}`,
+							owner: session.token,
+							order: ++sessionWriterSequence,
+							startedAt: Date.now(),
+							trace: { kind: "traced", tail },
+							ownershipReady: ownershipSettled.promise,
+							...(domain ? { pid: domain.pid } : {}),
+						};
+						registerSessionWriter(session, writer);
 						stage = "execution";
 						let outputEndpoints = domain?.endpoints;
 						let completedObservation: ExecutionObservation | undefined;
@@ -3612,18 +3643,15 @@ export class LinuxProcessReuseBackend {
 								: (async () => {
 										let ephemeralPaths: Set<string> | undefined;
 										const fsExcludes = speculativeConfig().filesystem.excludes;
+										const sourcePrefix = session.sourceRoot === "/" ? "/" : `${session.sourceRoot}/`;
+										const sandboxPrefix =
+											session.workspace.sandboxRoot === "/" ? "/" : `${session.workspace.sandboxRoot}/`;
 										const isEphemeralCandidate = (raw: string): boolean => {
-											const target = path.posix.resolve(raw);
-											const inSource = pathContains(session.sourceRoot, target);
-											const inSandbox = pathContains(session.workspace.sandboxRoot, target);
-											if (!inSource && !inSandbox) return true;
-											if (!fsExcludes.length) return false;
-											for (const root of [session.sourceRoot, session.workspace.sandboxRoot]) {
-												if (!pathContains(root, target)) continue;
-												const rel = path.posix.relative(root, target);
-												if (rel && rel.split("/").some((segment) => fsExcludes.includes(segment))) return true;
-											}
-											return false;
+											const relSandbox = relativeUnderNormalizedRoot(session.workspace.sandboxRoot, sandboxPrefix, raw);
+											if (relSandbox !== undefined) return hasExcludedSegment(relSandbox, fsExcludes);
+											const relSource = relativeUnderNormalizedRoot(session.sourceRoot, sourcePrefix, raw);
+											if (relSource !== undefined) return hasExcludedSegment(relSource, fsExcludes);
+											return true;
 										};
 										const snap = await tail.read();
 										if (snap.writes.some((w) => w.paths?.some(isEphemeralCandidate))) {
@@ -3754,6 +3782,7 @@ export class LinuxProcessReuseBackend {
 											]),
 											onAbort: () => session.domain.kill(),
 											onData: outlet?.onData,
+											...(outlet && session.onProcessTiming ? { onProcessTiming: session.onProcessTiming } : {}),
 											timeout: outlet?.timeout,
 											...(outlet && session.invocation?.commandTransport === "stdin"
 												? { stdin: Buffer.from(outlet.command, "utf8") }
@@ -3787,6 +3816,7 @@ export class LinuxProcessReuseBackend {
 						releaseRunning();
 						checkAborted();
 						await waitForForegroundDrain(drainSignal);
+						await this.waitForBackgroundTurn(session, drainSignal);
 						checkAborted();
 						try {
 							transactionFinishing = true;
@@ -3795,15 +3825,21 @@ export class LinuxProcessReuseBackend {
 							void observing.then(
 								(obs) => {
 									const acceptedNow = acceptedReplayTaints();
-									const obsBlocking = obs.taints.filter((t) => !acceptedNow.includes(t));
+									const earlyStructuralIncomplete = obs.incompleteReasons.filter(
+										(reason) => !OUTPUT_CAPTURE_INCOMPLETE_REASONS.has(reason),
+									);
+									const earlyOutputOnly =
+										obs.incompleteReasons.length > 0 && earlyStructuralIncomplete.length === 0;
+									const obsBlocking = obs.taints.filter(
+										(t) => !(earlyOutputOnly && t === "trace_incomplete") && !acceptedNow.includes(t),
+									);
 									if (obsBlocking.length > 0) {
 										this.handoffs.complete(weakKey, work);
 										if (outlet) {
-											const transientLockOnly = this.recordUnadoptableObservation(weakKey, [obs]);
+											const transientLockOnly = this.isTransientIpcOnly([obs]);
 											const reason = `taint:${[...new Set(obsBlocking)].join(",")}`;
 											if (session.invocation)
 												markSessionUnadoptable(session, reason, { transient: transientLockOnly });
-											recordHostUnadoptable(reason, transientLockOnly);
 										}
 									}
 								},
@@ -3831,22 +3867,26 @@ export class LinuxProcessReuseBackend {
 										const name = named(target);
 										if (name !== undefined) looked.set(name, Math.max(looked.get(name) ?? 0, at));
 									}
-									// A run brokered from its own tree, which its trace holds as a launcher, wrote on its behalf.
-									// Strictly order by writer creation sequence so an exec-replaced child (e.g. rustup -> cargo sharing one PID)
-									// never mistakes its own pre-exec launcher for a descendant.
-									const traced = new Set(observation.pids);
-									const isDescendant = (other: SessionWriter) =>
-										other.order > own.order && other.pid !== undefined && traced.has(other.pid);
+									// Direct PID-indexed lookup avoids scanning all historical writers on every leaf settlement.
+									const collectDescendants = () => {
+										const found: SessionWriter[] = [];
+										for (const pid of observation.pids ?? []) {
+											const entries = session.writersByPid.get(pid);
+											if (!entries) continue;
+											for (const other of entries) if (other.order > own.order) found.push(other);
+										}
+										return found;
+									};
 									const awaited = new Set<SessionWriter>([own]);
 									for (;;) {
-										const pendingChildren = sessionWriters(session).filter(
-											(other) => !awaited.has(other) && isDescendant(other) && other.ownershipReady !== undefined,
+										const pendingChildren = collectDescendants().filter(
+											(other) => !awaited.has(other) && other.ownershipReady !== undefined,
 										);
 										if (!pendingChildren.length) break;
 										for (const child of pendingChildren) awaited.add(child);
 										await Promise.allSettled(pendingChildren.map((child) => child.ownershipReady));
 									}
-									const children = sessionWriters(session).filter(isDescendant);
+									const children = collectDescendants();
 									const descendants = (own.descendants = [
 										...new Set(children.flatMap((child) => [child, ...(child.descendants ?? [])])),
 									]);
@@ -3857,9 +3897,38 @@ export class LinuxProcessReuseBackend {
 											.map((name) => [name, looked.get(name) ?? own.endedAt!] as const),
 									);
 									ownershipSettled.resolve();
-									return writerOwnership(session, [own, ...descendants]);
+									const acceptedNow = acceptedReplayTaints();
+									const ownStructuralIncomplete = observation.incompleteReasons.filter(
+										(reason) => !OUTPUT_CAPTURE_INCOMPLETE_REASONS.has(reason),
+									);
+									const ownOutputOnly =
+										observation.incompleteReasons.length > 0 && ownStructuralIncomplete.length === 0;
+									const ownBlocking = observation.taints.filter(
+										(taint) => !(ownOutputOnly && taint === "trace_incomplete") && !acceptedNow.includes(taint),
+									);
+									let nonIndexExcludedWrite: string | undefined;
+									const fsExcludes = speculativeConfig().filesystem.excludes;
+									if (fsExcludes.length) {
+										for (const name of [...own.written, ...descendants.flatMap((d) => d.written ?? [])]) {
+											if (hasExcludedSegment(name, fsExcludes)) {
+												const hostPath = path.join(session.sourceRoot, name);
+												if (!isGitIndexPath(session.gitDirectory, hostPath)) {
+													nonIndexExcludedWrite = hostPath;
+													break;
+												}
+											}
+										}
+										if (outlet && nonIndexExcludedWrite && session.invocation)
+											markSessionUnadoptable(session, `top_evidence:mutable:${nonIndexExcludedWrite}`);
+									}
+									const skipContent =
+										ownBlocking.length > 0 ||
+										Boolean(nonIndexExcludedWrite) ||
+										(outlet && !session.adoptable);
+									const owned = writerOwnership(session, [own, ...descendants]);
+									return owned && skipContent ? { ...owned, skipContent: true } : owned;
 								});
-							const captures = [transaction.finish(ownership), observing] as const;
+							const captures = [transaction.finish(ownership, drainSignal), observing] as const;
 							const [delta, observation] = await Promise.all(captures).catch(async (error: unknown) => {
 								// Both captures own live workspace/trace resources until they settle.
 								stage = (await Promise.allSettled(captures))
@@ -3871,6 +3940,7 @@ export class LinuxProcessReuseBackend {
 									.join("+");
 								throw error;
 							});
+							try {
 							own.written ??= observation.written ?? [];
 							own.observed ??= new Map(
 								observation.paths
@@ -3889,7 +3959,6 @@ export class LinuxProcessReuseBackend {
 								if (outlet) {
 									for (const reason of structuralIncomplete) {
 										markSessionUnadoptable(session, `nested_trace:${reason}`);
-										recordHostUnadoptable(`nested_trace:${reason}`);
 									}
 								}
 							}
@@ -3913,7 +3982,9 @@ export class LinuxProcessReuseBackend {
 							}
 							const { before, after } = delta;
 							stage = "workspace_effects";
-							const effects = diffWorkspaceStructures(before, after, delta.changes, session.projection);
+							const effects = delta.observationOnly
+								? undefined
+								: diffWorkspaceStructures(before, after, delta.changes, session.projection);
 							stage = "dependencies";
 							const sources = evidenceSources([...(own.descendants ?? []), ...proofOwners]);
 							const observed = [
@@ -3939,18 +4010,19 @@ export class LinuxProcessReuseBackend {
 								// Wake any Actor waiting on this child handoff immediately rather than after dependency capture.
 								this.handoffs.complete(weakKey, work);
 								if (outlet) {
-									const transientLockOnly = this.recordUnadoptableObservation(weakKey, observed);
+									const transientLockOnly = this.isTransientIpcOnly(observed);
 									const reason = `taint:${earlyBlockingTaints.join(",")}`;
 									if (session.invocation) markSessionUnadoptable(session, reason, { transient: transientLockOnly });
-									recordHostUnadoptable(reason, transientLockOnly);
 								}
 							}
-							if (!outlet && earlyBlockingTaints.length > 0) {
-								if (effects.effects.length || external.changes.length)
+							if ((!outlet && earlyBlockingTaints.length > 0) || delta.observationOnly) {
+								if ((effects && effects.effects.length) || (delta.observationOnly && delta.hasWrites) || external.changes.length)
 									session.workspace.processCoverage?.observeWrite();
-								this.add(session, "tainted");
-								if (!session.metrics.lastError)
-									this.setError(session, `tainted:${earlyBlockingTaints.join(",")}`);
+								if (!outlet && earlyBlockingTaints.length > 0) {
+									this.add(session, "tainted");
+									if (!session.metrics.lastError)
+										this.setError(session, `tainted:${earlyBlockingTaints.join(",")}`);
+								}
 								reusable = false;
 							} else if (
 								outlet &&
@@ -3981,10 +4053,10 @@ export class LinuxProcessReuseBackend {
 											if (name !== undefined)
 												coverage.covers(name, input.kind === "directory" && !!input.entriesDigest);
 										}
-									if (effects.effects.length || external.changes.length) coverage.observeWrite();
+									if (effects!.effects.length || external.changes.length) coverage.observeWrite();
 								}
 								if (session.inputs) {
-									const writtenSet = new Set(effects.effects.map((effect) => effect.logicalPath));
+									const writtenSet = new Set(effects!.effects.map((effect) => effect.logicalPath));
 									const liveCandidates: { readonly logical: string; readonly physical: string }[] = [];
 									const seenLive = new Set<string>();
 									for (const input of observed.flatMap((part) => part.paths)) {
@@ -4038,12 +4110,13 @@ export class LinuxProcessReuseBackend {
 							} else {
 							checkAborted();
 							await waitForForegroundDrain(work.signal);
+							await this.waitForBackgroundTurn(session, work.signal);
 							checkAborted();
 							const evidence = await captureDependencies(
 								session,
 								before,
 								observed,
-								effects,
+								effects!,
 								external,
 								sources.flatMap((child) => child.evidence ?? []),
 								privateBefore,
@@ -4073,7 +4146,7 @@ export class LinuxProcessReuseBackend {
 							await this.store.withPublication(async () => {
 								const journal: OrderedEffectEvent[] = [];
 								for (const { logicalPath, change } of [
-									...effects.effects,
+									...effects!.effects,
 									...external.changes.map((change) => ({
 										logicalPath: slash(change.target),
 										change,
@@ -4191,7 +4264,6 @@ export class LinuxProcessReuseBackend {
 												child.outputEndpoints.some((ep) => ep !== "/dev/null" && domain!.endpoints.includes(ep))),
 									) ?? false);
 								if (!replayedDescendant && transferable) {
-									this.unadoptableWeakKeys.delete(weakKey);
 									const sealed = sealProcessCertificate(input);
 									if (this.recordObservedStability(commandKey, sealed)) {
 										const byteStreamSealed = this.projectedCertificate(sealed, "byteStream", true);
@@ -4232,6 +4304,9 @@ export class LinuxProcessReuseBackend {
 									if (reusable) session.preparedResults++;
 								}
 							}, true);
+							}
+							} finally {
+								if (delta.complete) delta.release?.();
 							}
 						} catch (error) {
 							// The process already ran. Certificate failure must never cause dispatcher fallback/re-execution.
@@ -4694,7 +4769,6 @@ export class LinuxProcessReuseBackend {
 				)
 					return;
 				const weakKey = processWeakKey(prototype);
-				if (this.unadoptableWeakKeys.has(weakKey)) return;
 				const bytesPrototype = byteStreamPrototype(prototype);
 				const aliasKey = bytesPrototype ? processWeakKey(bytesPrototype) : undefined;
 				const { argv, context: _context, ...invocation } = snapshot;
@@ -6204,9 +6278,7 @@ async function captureDependencies(
 	if (session.gitDirectory) {
 		const gitWrites = written.filter((name) => name === ".git" || name.startsWith(".git/"));
 		if (gitWrites.length) {
-			const gitIndexRel = ".git/index";
-			const gitIndexLockRel = ".git/index.lock";
-			const nonIndex = gitWrites.filter((name) => name !== gitIndexRel && name !== gitIndexLockRel);
+			const nonIndex = gitWrites.filter((name) => !isGitIndexPath(session.gitDirectory, path.join(session.sourceRoot, name)));
 			if (nonIndex.length) {
 				add(undefined, `mutable:${path.join(session.sourceRoot, nonIndex[0]!)}`);
 			} else {
@@ -6219,7 +6291,7 @@ async function captureDependencies(
 				const lockRemaining = Boolean(lockInfo?.isFile() && !deleted(hostLock));
 				if (lockRemaining) {
 					add(undefined, `mutable:${hostLock}`);
-				} else if (gitWrites.includes(gitIndexRel)) {
+				} else if (gitWrites.includes(".git/index")) {
 					const [beforeBytes, afterBytes] = await Promise.all([
 						readFile(hostIndex).catch(() => undefined),
 						readFile(privateIndex).catch(() => undefined),
@@ -6249,8 +6321,8 @@ async function captureDependencies(
 }
 /** What the brokered run a traced launcher `pid` started wrote, with its own descendants; a run never answers for itself or its ancestors. */
 function brokeredWrites(session: ActiveSession, pid: number, self?: SessionWriter) {
-	const writers = sessionWriters(session).filter(
-		(writer) => writer !== self && writer.pid === pid && (!self || writer.order > self.order),
+	const writers = (session.writersByPid.get(pid) ?? []).filter(
+		(writer) => writer !== self && (!self || writer.order > self.order),
 	);
 	return writers.length && writers.every((writer) => writer.written)
 		? [
@@ -6265,8 +6337,7 @@ function brokeredWrites(session: ActiveSession, pid: number, self?: SessionWrite
 			]
 		: undefined;
 }
-const sessionWriters = (session: ActiveSession) =>
-	[...session.writers].filter((writer) => writer.owner === session.token);
+const sessionWriters = (session: ActiveSession) => session.ownWriters;
 function evidenceSources(records: readonly SessionWriter[]): SessionWriter[] {
 	const included = new Set<SessionWriter>();
 	for (const record of records) {
@@ -6846,6 +6917,7 @@ async function runSpawn(
 		readonly held?: boolean;
 		readonly onData?: (data: Buffer) => void;
 		readonly onSpawn?: (child: ChildProcess) => void;
+		readonly onProcessTiming?: (event: "started" | "exited", timestampMs: number) => void;
 		readonly onAbort?: () => void;
 		readonly onOutputEndpoints?: (endpoints: readonly [string, string]) => void;
 		readonly onControl?: (
@@ -6947,6 +7019,7 @@ async function runSpawn(
 	});
 	options.signal?.addEventListener("abort", terminate, { once: true });
 	let timedOut = false;
+	options.onProcessTiming?.("started", performance.now());
 	const timeout =
 		options.timeout === undefined
 			? undefined
@@ -6982,6 +7055,7 @@ async function runSpawn(
 		throw error;
 	} finally {
 		clearTimeout(timeout);
+		options.onProcessTiming?.("exited", performance.now());
 		options.signal?.removeEventListener("abort", terminate);
 		await releaseControl?.();
 	}

@@ -345,7 +345,6 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 					qualifiedDrivers.set(path.resolve(cwd), prepared);
 				},
 				refresh: (cwd) => {
-					backend.clearUnadoptable();
 					workspaceSandbox.prewarm(cwd);
 				},
 				execute: async (context) => {
@@ -403,6 +402,8 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 												onUnadoptable: context.onUnadoptable,
 												onActorWait: context.onActorWait,
 												onExternalReleased: context.onExternalReleased,
+												onConsumerRefs: context.onConsumerRefs,
+												onProcessTiming: context.onProcessTiming,
 											});
 											try {
 												if (operation) {

@@ -48,7 +48,11 @@ export interface ThinkfsObjectVersions {
 	changes(
 		since: bigint,
 		objects: readonly { readonly dev: bigint; readonly ino: bigint; readonly atime?: boolean }[],
-	): { readonly version: bigint; readonly objects: ReadonlySet<string>; readonly unstable?: ReadonlySet<string> } | undefined;
+	): { readonly version: bigint; readonly objects: ReadonlySet<string>; readonly unstable: ReadonlySet<string> } | undefined;
+	dirChanges?(
+		since: bigint,
+		dir: { readonly dev: bigint; readonly ino: bigint },
+	): { readonly version: bigint; readonly objects: ReadonlySet<string> } | undefined;
 }
 
 export type ThinkfsBranchDelta =
@@ -56,8 +60,13 @@ export type ThinkfsBranchDelta =
 	| { readonly kind: "delta"; readonly paths: readonly string[]; readonly hasDeletions: boolean }
 	| { readonly kind: "full"; readonly changes: readonly ThinkfsDiffChange[] };
 
+export interface ThinkfsDeltaBatch {
+	readonly delta: ThinkfsBranchDelta;
+	readonly commit: () => void;
+}
+
 export interface ThinkfsDeltaTracker {
-	poll(baselineIndex?: ThinkfsJournalBaselineIndex, versions?: ThinkfsObjectVersions): Promise<ThinkfsBranchDelta>;
+	poll(baselineIndex?: ThinkfsJournalBaselineIndex, versions?: ThinkfsObjectVersions): Promise<ThinkfsDeltaBatch>;
 	reset(): void;
 }
 
@@ -302,6 +311,7 @@ function createThinkfsBranchDeltaTracker(input: {
 	readonly cliDiff: () => Promise<readonly ThinkfsDiffChange[]>;
 }): ThinkfsDeltaTracker {
 	const { journalPath, dataDir, loadHostInodes, cliDiff } = input;
+	let hasCommitted = false;
 	let initialized = false;
 	let journalIno: bigint | undefined;
 	let journalOffset = 0;
@@ -312,8 +322,10 @@ function createThinkfsBranchDeltaTracker(input: {
 	const inoToPaths = new Map<number, Set<string>>();
 	const knownDirs = new Set<number>();
 	const materialized = new Map<number, TrackedDataInode>();
+	const backingKeyToIno = new Map<string, number>();
+	const pendingUnstable = new Set<number>();
 
-	const resetIncrementalState = () => {
+	const clearIncremental = () => {
 		initialized = false;
 		journalIno = undefined;
 		journalOffset = 0;
@@ -322,6 +334,15 @@ function createThinkfsBranchDeltaTracker(input: {
 		inoToPaths.clear();
 		knownDirs.clear();
 		materialized.clear();
+		backingKeyToIno.clear();
+		pendingUnstable.clear();
+	};
+
+	const reset = () => {
+		clearIncremental();
+		hasCommitted = false;
+		fallbackOnly = false;
+		lastFullStamp = undefined;
 	};
 
 	const readFullStamp = async (): Promise<string | undefined> => {
@@ -346,20 +367,27 @@ function createThinkfsBranchDeltaTracker(input: {
 		}
 	};
 
-	const fallbackToCli = async (): Promise<ThinkfsBranchDelta> => {
+	const fallbackToCli = async (mode: "keep" | "reset" | "permanent" = "keep"): Promise<ThinkfsDeltaBatch> => {
 		const stampBefore = await readFullStamp();
-		if (stampBefore !== undefined && lastFullStamp !== undefined && lastFullStamp === stampBefore) {
-			return { kind: "unchanged" };
+		if (hasCommitted && stampBefore !== undefined && lastFullStamp !== undefined && lastFullStamp === stampBefore) {
+			return { delta: { kind: "unchanged" }, commit: () => {} };
 		}
 		const changes = await cliDiff();
-		if (stampBefore !== undefined) {
-			const stampAfter = await readFullStamp();
-			if (stampAfter === stampBefore) lastFullStamp = stampAfter;
-			else lastFullStamp = undefined;
-		} else {
-			lastFullStamp = undefined;
-		}
-		return { kind: "full", changes };
+		const stampAfter = stampBefore !== undefined ? await readFullStamp() : undefined;
+		const nextStamp = stampBefore !== undefined && stampAfter === stampBefore ? stampAfter : undefined;
+		return {
+			delta: { kind: "full", changes },
+			commit: () => {
+				if (mode === "permanent") {
+					clearIncremental();
+					fallbackOnly = true;
+				} else if (mode === "reset") {
+					clearIncremental();
+				}
+				hasCommitted = true;
+				lastFullStamp = nextStamp;
+			},
+		};
 	};
 
 	const readJournalSlice = async (fromOffset: number, size: number): Promise<Buffer | undefined> => {
@@ -385,31 +413,35 @@ function createThinkfsBranchDeltaTracker(input: {
 	};
 
 	return {
-		reset: resetIncrementalState,
-		poll: async (baselineIndex, versions): Promise<ThinkfsBranchDelta> => {
+		reset,
+		poll: async (baselineIndex, versions): Promise<ThinkfsDeltaBatch> => {
 			if (fallbackOnly || !baselineIndex) return fallbackToCli();
 			const hostInodes = await loadHostInodes();
-			if (!hostInodes) {
-				fallbackOnly = true;
-				return fallbackToCli();
-			}
+			if (!hostInodes) return fallbackToCli("permanent");
 
 			let snapVersion: bigint | undefined;
+			let dirChangedObjects: ReadonlySet<string> | undefined;
 			let kernelChangedObjects: ReadonlySet<string> | undefined;
 			let kernelUnstableObjects: ReadonlySet<string> | undefined;
 			if (versions) {
 				if (initialized && lastVersion !== undefined && dataDirObj) {
-					const query: { readonly dev: bigint; readonly ino: bigint; readonly atime?: boolean }[] = [
-						{ dev: dataDirObj.dev, ino: dataDirObj.ino },
-					];
-					for (const item of materialized.values()) query.push({ dev: item.dev, ino: item.ino });
-					const res = versions.changes(lastVersion, query);
-					if (res) {
-						snapVersion = res.version;
-						kernelChangedObjects = res.objects;
-						kernelUnstableObjects = res.unstable;
+					const dirRes = versions.dirChanges?.(lastVersion, dataDirObj);
+					if (dirRes) {
+						snapVersion = dirRes.version;
+						dirChangedObjects = dirRes.objects;
 					} else {
-						snapVersion = versions.version();
+						const query: { readonly dev: bigint; readonly ino: bigint; readonly atime: boolean }[] = [
+							{ dev: dataDirObj.dev, ino: dataDirObj.ino, atime: false },
+						];
+						for (const item of materialized.values()) query.push({ dev: item.dev, ino: item.ino, atime: false });
+						const res = versions.changes(lastVersion, query);
+						if (res && res.unstable !== undefined) {
+							snapVersion = res.version;
+							kernelChangedObjects = res.objects;
+							kernelUnstableObjects = res.unstable;
+						} else {
+							snapVersion = versions.version();
+						}
 					}
 				} else {
 					snapVersion = versions.version();
@@ -424,45 +456,59 @@ function createThinkfsBranchDeltaTracker(input: {
 				return fallbackToCli();
 			}
 			const jSize = Number(jStat.size);
-			if (!Number.isSafeInteger(jSize) || jSize < 0) {
-				fallbackOnly = true;
-				return fallbackToCli();
-			}
-			if (initialized && (jStat.ino !== journalIno || jSize < journalOffset)) {
-				resetIncrementalState();
-				fallbackOnly = true;
-				return fallbackToCli();
-			}
+			if (!Number.isSafeInteger(jSize) || jSize < 0) return fallbackToCli("permanent");
+			if (initialized && (jStat.ino !== journalIno || jSize < journalOffset)) return fallbackToCli("permanent");
 
-			// Fast O(1) path: kernel eBPF proves no tracked backing file or shared/data dir changed or is unstable,
-			// and shared/journal has not grown.
+			// True O(1) unchanged path: kernel dir-change log (or verified non-atime object query) proves
+			// zero mutations in shared/data, no previously unstable objects remain, and shared/journal has not grown.
 			if (
+				hasCommitted &&
 				initialized &&
-				kernelChangedObjects &&
-				kernelChangedObjects.size === 0 &&
-				(kernelUnstableObjects?.size ?? 0) === 0 &&
-				jSize === journalOffset
+				pendingUnstable.size === 0 &&
+				jSize === journalOffset &&
+				((dirChangedObjects && dirChangedObjects.size === 0) ||
+					(kernelChangedObjects && kernelChangedObjects.size === 0 && kernelUnstableObjects!.size === 0))
 			) {
-				lastVersion = snapVersion;
-				return { kind: "unchanged" };
+				const nextVersion = snapVersion;
+				return {
+					delta: { kind: "unchanged" },
+					commit: () => {
+						lastVersion = nextVersion;
+					},
+				};
 			}
 
+			const stagedPaths = new Map<number, Set<string>>();
+			const stagedDirs = new Set<number>();
+			const stagedMat = new Map<number, TrackedDataInode | null>();
+			let nextJournalIno = journalIno;
+			let nextJournalOffset = journalOffset;
+			const nextDataDirObj = { dev: dStat.dev, ino: dStat.ino };
 			const deltaPaths = new Set<string>();
 			const newlyTouchedInos = new Set<number>();
 			let hasDeletions = false;
 			const baseCount = hostInodes.length;
 
+			const isDir = (ino: number) => stagedDirs.has(ino) || knownDirs.has(ino);
+			const getMat = (ino: number) => (stagedMat.has(ino) ? (stagedMat.get(ino) ?? undefined) : materialized.get(ino));
+			const readPaths = (ino: number) => stagedPaths.get(ino) ?? inoToPaths.get(ino);
 			const resolvePaths = (ino: number): Set<string> | undefined => {
-				const cached = inoToPaths.get(ino);
-				if (cached) return cached;
+				const staged = stagedPaths.get(ino);
+				if (staged) return staged;
+				const committed = inoToPaths.get(ino);
+				if (committed) {
+					const copy = new Set(committed);
+					stagedPaths.set(ino, copy);
+					return copy;
+				}
 				if (ino < 1 || ino > baseCount) return undefined;
 				const hostIno = hostInodes[ino - 1]!;
 				if (hostIno === 0n) return undefined;
 				const mapped = baselineIndex.byHostIno.get(hostIno);
 				if (!mapped || mapped.paths.length === 0) return undefined;
 				const set = new Set(mapped.paths);
-				inoToPaths.set(ino, set);
-				if (mapped.isDir) knownDirs.add(ino);
+				stagedPaths.set(ino, set);
+				if (mapped.isDir) stagedDirs.add(ino);
 				return set;
 			};
 
@@ -473,55 +519,35 @@ function createThinkfsBranchDeltaTracker(input: {
 				let baseOffset = journalOffset;
 				if (!initialized) {
 					const nl1 = slice.indexOf(0x0a);
-					if (nl1 < 0 || slice.subarray(0, nl1).toString("ascii") !== THINKFS_JOURNAL_HEADER) {
-						fallbackOnly = true;
-						return fallbackToCli();
-					}
+					if (nl1 < 0 || slice.subarray(0, nl1).toString("ascii") !== THINKFS_JOURNAL_HEADER) return fallbackToCli("permanent");
 					const nl2 = slice.indexOf(0x0a, nl1 + 1);
 					const nl3 = nl2 >= 0 ? slice.indexOf(0x0a, nl2 + 1) : -1;
-					if (nl3 < 0) {
-						fallbackOnly = true;
-						return fallbackToCli();
-					}
+					if (nl3 < 0) return fallbackToCli("permanent");
 					pos = nl3 + 1;
-					journalIno = jStat.ino;
-					dataDirObj = { dev: dStat.dev, ino: dStat.ino };
+					nextJournalIno = jStat.ino;
 					baseOffset = 0;
 				}
 				while (pos < slice.length) {
-					if (pos + 4 > slice.length) {
-						lastVersion = undefined;
-						return fallbackToCli();
-					}
+					if (pos + 4 > slice.length) return fallbackToCli();
 					const len = slice.readUInt32LE(pos);
 					const recordEnd = pos + 4 + len + THINKFS_JOURNAL_CHECKSUM_BYTES;
-					if (recordEnd > slice.length) {
-						lastVersion = undefined;
-						return fallbackToCli();
-					}
+					if (recordEnd > slice.length) return fallbackToCli();
 					let rec: ThinkfsJournalRecord;
 					try {
 						rec = JSON.parse(slice.subarray(pos + 4, pos + 4 + len).toString("utf8")) as ThinkfsJournalRecord;
 					} catch {
-						lastVersion = undefined;
 						return fallbackToCli();
 					}
 					if (rec.new_node) {
 						const [newIno, meta] = rec.new_node;
-						if (typeof newIno !== "number") {
-							fallbackOnly = true;
-							return fallbackToCli();
-						}
-						inoToPaths.set(newIno, new Set());
-						if (meta?.entry?.kind === "directory") knownDirs.add(newIno);
+						if (typeof newIno !== "number") return fallbackToCli("permanent");
+						stagedPaths.set(newIno, new Set());
+						if (meta?.entry?.kind === "directory") stagedDirs.add(newIno);
 						newlyTouchedInos.add(newIno);
 					}
 					if (typeof rec.materialized === "number") {
 						const paths = resolvePaths(rec.materialized);
-						if (!paths) {
-							fallbackOnly = true;
-							return fallbackToCli();
-						}
+						if (!paths) return fallbackToCli("permanent");
 						newlyTouchedInos.add(rec.materialized);
 						for (const p of paths) deltaPaths.add(p);
 					}
@@ -529,60 +555,50 @@ function createThinkfsBranchDeltaTracker(input: {
 						const removedDirPaths = new Map<number, string>();
 						for (const edit of rec.edits) {
 							const parentPaths = resolvePaths(edit.parent);
-							if (!parentPaths || parentPaths.size === 0) {
-								fallbackOnly = true;
-								return fallbackToCli();
-							}
+							if (!parentPaths || parentPaths.size === 0) return fallbackToCli("permanent");
 							const name = Buffer.from(edit.name).toString("utf8");
-							if (!name) {
-								fallbackOnly = true;
-								return fallbackToCli();
-							}
+							if (!name) return fallbackToCli("permanent");
 							newlyTouchedInos.add(edit.parent);
 							for (const pp of parentPaths) deltaPaths.add(pp);
 							const childPaths = [...parentPaths].map((pp) => (pp ? `${pp}/${name}` : name));
 							if (typeof edit.before === "number") {
 								hasDeletions = true;
 								const beforePaths = resolvePaths(edit.before);
-								if (!beforePaths) {
-									fallbackOnly = true;
-									return fallbackToCli();
-								}
-								if (knownDirs.has(edit.before) && childPaths.length === 1) {
-									removedDirPaths.set(edit.before, childPaths[0]!);
-								}
+								if (!beforePaths) return fallbackToCli("permanent");
+								if (isDir(edit.before) && childPaths.length === 1) removedDirPaths.set(edit.before, childPaths[0]!);
 								for (const cp of childPaths) beforePaths.delete(cp);
-								if (beforePaths.size === 0) materialized.delete(edit.before);
-								else if (!knownDirs.has(edit.before)) {
+								if (beforePaths.size === 0) stagedMat.set(edit.before, null);
+								else if (!isDir(edit.before)) {
 									for (const sibling of beforePaths) deltaPaths.add(sibling);
 								}
 							}
 							if (typeof edit.after === "number") {
 								const afterPaths = resolvePaths(edit.after);
-								if (!afterPaths) {
-									fallbackOnly = true;
-									return fallbackToCli();
-								}
-								if (knownDirs.has(edit.after)) {
+								if (!afterPaths) return fallbackToCli("permanent");
+								if (isDir(edit.after)) {
 									const movedFrom = removedDirPaths.get(edit.after);
 									if (
 										edit.after <= baseCount ||
 										afterPaths.size > 0 ||
 										(movedFrom !== undefined && childPaths.length !== 1)
 									) {
-										fallbackOnly = true;
-										return fallbackToCli();
+										return fallbackToCli("permanent");
 									}
 									if (movedFrom !== undefined) {
 										const movedTo = childPaths[0]!;
 										const oldPrefix = `${movedFrom}/`;
 										const newPrefix = `${movedTo}/`;
-										for (const trackedPaths of inoToPaths.values()) {
-											const remapped = [...trackedPaths].filter((t) => t.startsWith(oldPrefix));
+										const allInos = new Set<number>([...inoToPaths.keys(), ...stagedPaths.keys()]);
+										for (const candidateIno of allInos) {
+											const cur = readPaths(candidateIno);
+											if (!cur) continue;
+											const remapped = [...cur].filter((t) => t.startsWith(oldPrefix));
+											if (!remapped.length) continue;
+											const mutable = resolvePaths(candidateIno)!;
 											for (const oldPath of remapped) {
 												const newPath = `${newPrefix}${oldPath.slice(oldPrefix.length)}`;
-												trackedPaths.delete(oldPath);
-												trackedPaths.add(newPath);
+												mutable.delete(oldPath);
+												mutable.add(newPath);
 												deltaPaths.add(oldPath);
 												deltaPaths.add(newPath);
 											}
@@ -590,7 +606,7 @@ function createThinkfsBranchDeltaTracker(input: {
 									}
 								}
 								for (const cp of childPaths) afterPaths.add(cp);
-								if (!knownDirs.has(edit.after) && afterPaths.size > 1) {
+								if (!isDir(edit.after) && afterPaths.size > 1) {
 									for (const sibling of afterPaths) deltaPaths.add(sibling);
 								}
 								newlyTouchedInos.add(edit.after);
@@ -600,70 +616,173 @@ function createThinkfsBranchDeltaTracker(input: {
 					}
 					pos = recordEnd;
 				}
-				journalOffset = baseOffset + pos;
+				nextJournalOffset = baseOffset + pos;
 			}
 
-			const checkBackingInos: number[] = [];
-			if (kernelChangedObjects) {
+			// Independent proof that a fresh untouched branch truly has no backing files in shared/data.
+			if (!initialized && deltaPaths.size === 0 && newlyTouchedInos.size === 0) {
+				try {
+					if ((await readdir(dataDir)).length > 0) return fallbackToCli("permanent");
+				} catch {
+					return fallbackToCli();
+				}
+			}
+
+			let backingError = false;
+			const stagedKeyToIno = new Map<string, number>();
+			if (newlyTouchedInos.size > 0) {
+				await Promise.all(
+					[...newlyTouchedInos].map(async (tfsIno) => {
+						if (getMat(tfsIno)) return;
+						const paths = readPaths(tfsIno);
+						if (!paths || paths.size === 0) return;
+						const backingPath = path.join(dataDir, `i-${tfsIno}`);
+						try {
+							const st = await lstat(backingPath, { bigint: true });
+							const tracked: TrackedDataInode = {
+								path: backingPath,
+								dev: st.dev,
+								ino: st.ino,
+								stamp: thinkfsDataFileStamp(st),
+							};
+							stagedMat.set(tfsIno, tracked);
+							stagedKeyToIno.set(`${st.dev}:${st.ino}`, tfsIno);
+						} catch (error) {
+							if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") backingError = true;
+						}
+					}),
+				);
+			}
+			if (backingError) return fallbackToCli();
+
+			const checkBackingSet = new Set<number>(pendingUnstable);
+			const nextPendingUnstable = new Set<number>();
+			let didFullBackingScan = false;
+			if (dirChangedObjects) {
+				const dataDirKey = `${dStat.dev}:${dStat.ino}`;
+				for (const key of dirChangedObjects) {
+					if (key === dataDirKey || stagedKeyToIno.has(key)) continue;
+					const tfsIno = backingKeyToIno.get(key);
+					if (tfsIno === undefined) return fallbackToCli("reset");
+					checkBackingSet.add(tfsIno);
+				}
+			} else if (kernelChangedObjects) {
 				for (const [tfsIno, item] of materialized) {
 					const key = `${item.dev}:${item.ino}`;
-					if (kernelChangedObjects.has(key) || kernelUnstableObjects?.has(key)) checkBackingInos.push(tfsIno);
+					const unstable = kernelUnstableObjects!.has(key);
+					if (unstable) nextPendingUnstable.add(tfsIno);
+					if (unstable || kernelChangedObjects.has(key)) checkBackingSet.add(tfsIno);
 				}
 			} else if (initialized) {
-				for (const tfsIno of materialized.keys()) checkBackingInos.push(tfsIno);
+				didFullBackingScan = true;
+				for (const tfsIno of materialized.keys()) checkBackingSet.add(tfsIno);
 			}
+			const checkBackingInos = [...checkBackingSet];
 			if (checkBackingInos.length > 0) {
 				await Promise.all(
 					checkBackingInos.map(async (tfsIno) => {
-						const item = materialized.get(tfsIno);
+						const item = getMat(tfsIno);
 						if (!item) return;
-						const paths = inoToPaths.get(tfsIno);
+						const paths = readPaths(tfsIno);
 						if (!paths || paths.size === 0) {
-							materialized.delete(tfsIno);
+							stagedMat.set(tfsIno, null);
 							return;
 						}
 						try {
 							const st = await lstat(item.path, { bigint: true });
 							const nextStamp = thinkfsDataFileStamp(st);
-							if (nextStamp !== item.stamp) {
-								item.stamp = nextStamp;
+							if (st.dev !== item.dev || st.ino !== item.ino || nextStamp !== item.stamp) {
+								stagedMat.set(tfsIno, { path: item.path, dev: st.dev, ino: st.ino, stamp: nextStamp });
 								for (const p of paths) deltaPaths.add(p);
 							}
-						} catch {
-							materialized.delete(tfsIno);
-							for (const p of paths) deltaPaths.add(p);
+						} catch (error) {
+							if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+								stagedMat.set(tfsIno, null);
+								for (const p of paths) deltaPaths.add(p);
+							} else {
+								backingError = true;
+							}
 						}
 					}),
 				);
 			}
+			if (backingError) return fallbackToCli();
 
-			if (newlyTouchedInos.size > 0) {
-				await Promise.all(
-					[...newlyTouchedInos].map(async (tfsIno) => {
-						if (materialized.has(tfsIno)) return;
-						const paths = inoToPaths.get(tfsIno);
-						if (!paths || paths.size === 0) return;
-						const backingPath = path.join(dataDir, `i-${tfsIno}`);
-						try {
-							const st = await lstat(backingPath, { bigint: true });
-							materialized.set(tfsIno, {
-								path: backingPath,
-								dev: st.dev,
-								ino: st.ino,
-								stamp: thinkfsDataFileStamp(st),
-							});
-						} catch {
-							/* Symlinks or unmaterialized nodes have no backing file in shared/data. */
+			// Recoverable cursor policy:
+			// 1. Clean dirChanges or zero-unstable changes -> advance cursor to snapVersion & clear pendingUnstable.
+			// 2. Transient unstable objects -> retain last proven cursor & track pendingUnstable so next quiet poll recovers O(1).
+			// 3. Full backing scan or initial build -> verify zero writes across the scan via dirChanges(snapVersion) before advancing.
+			let nextLastVersion: bigint | undefined;
+			if (dirChangedObjects !== undefined || (kernelChangedObjects !== undefined && kernelUnstableObjects!.size === 0)) {
+				nextLastVersion = snapVersion;
+			} else if (kernelChangedObjects !== undefined && kernelUnstableObjects!.size > 0) {
+				// Distinguish history-gap unstable objects (e.g. binding > old cursor after ring overflow) from active in-flight writes:
+				// if a fresh [snapVersion, now] check proves both dataDir and the staged unstable backing objects are quiescent, advance.
+				let recovered: bigint | undefined;
+				if (versions && snapVersion !== undefined) {
+					const verifiedDir = versions.dirChanges?.(snapVersion, nextDataDirObj);
+					if (verifiedDir && verifiedDir.objects.size === 0) {
+						const unstableQuery: { readonly dev: bigint; readonly ino: bigint; readonly atime: boolean }[] = [
+							{ dev: nextDataDirObj.dev, ino: nextDataDirObj.ino, atime: false },
+						];
+						for (const tfsIno of nextPendingUnstable) {
+							const item = getMat(tfsIno);
+							if (item) unstableQuery.push({ dev: item.dev, ino: item.ino, atime: false });
 						}
-					}),
-				);
+						const verifiedObjs = versions.changes(snapVersion, unstableQuery);
+						if (verifiedObjs && verifiedObjs.objects.size === 0 && verifiedObjs.unstable.size === 0) {
+							recovered = verifiedDir.version < verifiedObjs.version ? verifiedDir.version : verifiedObjs.version;
+						}
+					}
+				}
+				if (recovered !== undefined) {
+					nextLastVersion = recovered;
+					nextPendingUnstable.clear();
+				} else {
+					nextLastVersion = lastVersion;
+				}
+			} else if (versions && snapVersion !== undefined && (!initialized || didFullBackingScan)) {
+				const verified = versions.dirChanges?.(snapVersion, nextDataDirObj);
+				if (verified && verified.objects.size === 0) {
+					nextLastVersion = verified.version;
+					nextPendingUnstable.clear();
+				} else if (!initialized) {
+					nextLastVersion = snapVersion;
+				}
 			}
+			const commit = () => {
+				for (const [ino, paths] of stagedPaths) inoToPaths.set(ino, paths);
+				for (const ino of stagedDirs) knownDirs.add(ino);
+				for (const [ino, item] of stagedMat) {
+					const prev = materialized.get(ino);
+					if (prev) backingKeyToIno.delete(`${prev.dev}:${prev.ino}`);
+					if (item) {
+						materialized.set(ino, item);
+						backingKeyToIno.set(`${item.dev}:${item.ino}`, ino);
+					} else {
+						materialized.delete(ino);
+					}
+				}
+				pendingUnstable.clear();
+				for (const ino of nextPendingUnstable) {
+					if (materialized.has(ino)) pendingUnstable.add(ino);
+				}
+				initialized = true;
+				hasCommitted = true;
+				journalIno = nextJournalIno;
+				journalOffset = nextJournalOffset;
+				dataDirObj = nextDataDirObj;
+				lastVersion = nextLastVersion;
+				lastFullStamp = undefined;
+			};
 
-			initialized = true;
-			dataDirObj = { dev: dStat.dev, ino: dStat.ino };
-			lastVersion = kernelUnstableObjects?.size ? undefined : snapVersion;
-			if (deltaPaths.size === 0 && !hasDeletions) return { kind: "unchanged" };
-			return { kind: "delta", paths: [...deltaPaths], hasDeletions };
+			if (deltaPaths.size === 0 && !hasDeletions) {
+				return {
+					delta: hasCommitted ? { kind: "unchanged" } : { kind: "full", changes: [] },
+					commit,
+				};
+			}
+			return { delta: { kind: "delta", paths: [...deltaPaths], hasDeletions }, commit };
 		},
 	};
 }

@@ -1363,6 +1363,27 @@ export async function openFilesystemFile(
 		throw error;
 	}
 }
+function pinnedCanonicalPathLinux(fd: number): string | undefined {
+	if (process.platform !== "linux") return undefined;
+	try {
+		const resolved = readlinkSync(`/proc/self/fd/${fd}`);
+		return resolved && !resolved.endsWith(" (deleted)") ? resolved : undefined;
+	} catch {
+		return undefined;
+	}
+}
+function verifyPinnedPathLinux(target: string): { readonly stat: BigIntStats; readonly resolvedPath: string } | undefined {
+	if (process.platform !== "linux") return undefined;
+	let fd: number | undefined;
+	try {
+		fd = openSync(target, 0x200000 | constants.O_NOFOLLOW);
+		const resolvedPath = pinnedCanonicalPathLinux(fd);
+		if (!resolvedPath) return undefined;
+		return { stat: fstatSync(fd, { bigint: true }), resolvedPath };
+	} finally {
+		if (fd !== undefined) closeSync(fd);
+	}
+}
 /** Pin and hash one file, verifying its final identity before cache publication or transfer. */
 export async function captureStableFile(
 	target: string,
@@ -1397,7 +1418,9 @@ export async function captureStableFile(
 			if (before.size <= syncMaxBytes) {
 				if (observed?.stat && !sameFilesystemIdentity(observed.stat, before))
 					throw new FilesystemCaptureChangedError("file_changed_during_capture");
-				const beforePath = verifyPath ? (observed?.realPath ?? (await view.realpath(target))) : target;
+				const beforePath = verifyPath
+			? (observed?.realPath ?? (binding ? pinnedCanonicalPathLinux(binding.fd) : undefined) ?? (await view.realpath(target)))
+			: target;
 				if (Number.isFinite(maxBytes) && before.size > BigInt(Math.floor(maxBytes)))
 					throw new Error(`file_too_large:${before.size}`);
 				const expectedSize = Number(before.size);
@@ -1463,7 +1486,9 @@ export async function captureStableFile(
 	try {
 		if (observed?.stat && !sameFilesystemIdentity(observed.stat, before))
 			throw new FilesystemCaptureChangedError("file_changed_during_capture");
-		const beforePath = verifyPath ? (observed?.realPath ?? (await view.realpath(target))) : target;
+		const beforePath = verifyPath
+			? (observed?.realPath ?? (binding ? pinnedCanonicalPathLinux(binding.fd) : undefined) ?? (await view.realpath(target)))
+			: target;
 		if (Number.isFinite(maxBytes) && before.size > BigInt(Math.floor(maxBytes)))
 			throw new Error(`file_too_large:${before.size}`);
 		// Another pending read may precede a same-tick rewrite; read under this identity.
@@ -1499,8 +1524,9 @@ export async function captureStableFile(
 				if (beforePath !== afterPath || !sameFilesystemIdentity(after, pathStat))
 					throw new FilesystemCaptureChangedError("file_changed_during_capture");
 			} else {
-				const afterPath = await view.realpath(target);
-				const pathStat = await view.stat(target);
+				const pinned = verifyPinnedPathLinux(target);
+				const afterPath = pinned?.resolvedPath ?? (await view.realpath(target));
+				const pathStat = pinned?.stat ?? (await view.stat(target));
 				if (beforePath !== afterPath || !sameFilesystemIdentity(after, pathStat))
 					throw new FilesystemCaptureChangedError("file_changed_during_capture");
 			}

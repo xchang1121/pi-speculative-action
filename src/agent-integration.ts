@@ -1642,6 +1642,7 @@ function assembleAgentExecutionHost(
 				const isUnboundedActor = !options.exclusiveExecutionWorlds && actorEffect === "unbounded";
 				const preActorCursor = isUnboundedActor ? tryObserveResourceChanges(options.cwd) : undefined;
 				let liveMutated = false;
+				const liveMutatedPaths = new Set<string>();
 				let stopLiveMutationWatch: (() => void) | undefined;
 				if (preActorCursor?.watching && local) {
 					stopLiveMutationWatch = preActorCursor.manager.onChange((event) => {
@@ -1651,8 +1652,7 @@ function assembleAgentExecutionHost(
 						)
 							return;
 						liveMutated = true;
-						stopLiveMutationWatch?.();
-						stopLiveMutationWatch = undefined;
+						if (event.type !== "unknown") liveMutatedPaths.add(event.path);
 						if (local.hasRunningExclusive()) local.invalidateWorkspace({ beforeMs: performance.now() });
 					});
 				}
@@ -1671,18 +1671,26 @@ function assembleAgentExecutionHost(
 				} finally {
 					stopLiveMutationWatch?.();
 					let mutated = actorEffect === "workspace_mutation" || liveMutated;
+					let needsFinalInvalidation = actorEffect === "workspace_mutation";
 					if (preActorCursor) {
 						const delta = observePreActorDelta()!;
 						void Promise.resolve(preActorCursor.release()).catch(() => {});
+						const nonGitPaths = delta.paths.filter(
+							(p) => !path.relative(options.cwd, p).split(path.sep).includes(".git"),
+						);
+						if (delta.uncertain || nonGitPaths.length > 0) mutated = true;
 						if (
 							delta.uncertain ||
-							delta.paths.some((p) => !path.relative(options.cwd, p).split(path.sep).includes(".git"))
+							!preActorCursor.watching ||
+							nonGitPaths.some((p) => !liveMutatedPaths.has(p))
 						)
-							mutated = true;
+							needsFinalInvalidation = true;
 					} else if (isUnboundedActor) {
 						mutated = true;
+						needsFinalInvalidation = true;
 					}
-					if (!options.exclusiveExecutionWorlds && mutated && local?.hasRunningExclusive()) local.invalidateWorkspace({ beforeMs: performance.now() });
+					if (!options.exclusiveExecutionWorlds && needsFinalInvalidation && local?.hasRunningExclusive())
+						local.invalidateWorkspace({ beforeMs: performance.now() });
 					const shouldPrewarm = (mutated || isUnboundedActor) && !closed;
 					const callState = calls.get(call);
 					const toolsForPrep = callState?.tools;

@@ -320,6 +320,27 @@ export async function executionDomainCollector(binary: string) {
 						return;
 					}
 				},
+				dirChanges: (
+					since: bigint,
+					dir: { readonly dev: bigint; readonly ino: bigint },
+				): { readonly version: bigint; readonly objects: ReadonlySet<string> } | undefined => {
+					if (phase !== "watching") return;
+					try {
+						const answer = request(19, id, [since, dir.dev, dir.ino]);
+						const count = answer.readUInt32LE(4);
+						if (count < 1 || (count - 1) % 2 !== 0) return;
+						const version = answer.readBigUInt64LE(16);
+						const objects = new Set<string>();
+						for (let index = 1; index < count; index += 2) {
+							const dev = answer.readBigUInt64LE(16 + index * 8);
+							const ino = answer.readBigUInt64LE(16 + (index + 1) * 8);
+							objects.add(`${dev}:${ino}`);
+						}
+						return { version, objects };
+					} catch {
+						return;
+					}
+				},
 				kill: (): { readonly ok: boolean; readonly populated?: number } => {
 					if (phase === "closed") return { ok: true, populated: 0 };
 					try {

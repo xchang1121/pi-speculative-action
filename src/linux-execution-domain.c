@@ -174,13 +174,24 @@ struct {
 #define PI_SLOT_ATIME_ONLY 2U
 #define PI_WATCH_ATIME_ONLY 128U
 #define LINUX_S_ATIME 1U
+#define PI_DOMAIN_PENDING_DIRS 2U
 struct pending_write {
   struct pi_domain_record objects[PI_DOMAIN_PENDING_OBJECTS];
   unsigned char slot_flags[PI_DOMAIN_PENDING_OBJECTS];
+  struct pi_domain_inode watched_dirs[PI_DOMAIN_PENDING_DIRS];
+  struct pi_domain_inode watched_dir_children[PI_DOMAIN_PENDING_DIRS];
+  unsigned watched_dir_count;
   unsigned asynchronous;
   unsigned mount_paths;
   struct pi_domain_record mount_key;
 };
+struct {
+  __uint(type, BPF_MAP_TYPE_HASH);
+  __uint(map_flags, BPF_F_NO_PREALLOC);
+  __uint(max_entries, PI_DOMAIN_LIMIT * PI_DOMAIN_ROOTS);
+  __type(key, struct pi_domain_inode);
+  __type(value, struct pi_watched_dir);
+} watched_dirs SEC(".maps");
 struct {
   __uint(type, BPF_MAP_TYPE_HASH);
   __uint(max_entries, PI_DOMAIN_INFLIGHT_RECORDS);
@@ -1839,8 +1850,79 @@ static int inode_watch(struct inode *inode, unsigned uncertain) {
                        uncertain, uncertain & 64 ? BPF_CORE_READ(inode, i_sb, s_magic) : 0)
              : 0;
 }
+static __always_inline void record_dir_log(struct pi_watched_dir *dir,
+                                           struct pi_domain_inode child, __u64 next,
+                                           struct pi_version_clock *clk) {
+  __u64 seq = __sync_fetch_and_add(&dir->head, 1);
+  __u32 slot = (__u32)(seq % PI_DOMAIN_DIR_CHANGE_LOG);
+  if (slot < PI_DOMAIN_DIR_CHANGE_LOG) {
+    __u64 prev = dir->log[slot].version;
+    if (prev)
+      advance(&dir->overflow_version, prev, clk);
+    dir->log[slot].device = child.device;
+    dir->log[slot].inode = child.inode;
+    dir->log[slot].version = next;
+  }
+  advance(&dir->version, next, clk);
+}
+static __always_inline void watched_parent_write(struct dentry *entry, struct inode *inode,
+                                                 unsigned uncertain) {
+  if (!entry || !inode || (uncertain & PI_WATCH_ATIME_ONLY))
+    return;
+  struct inode *parent = BPF_CORE_READ(entry, d_parent, d_inode);
+  if (!parent || parent == inode)
+    return;
+  struct pi_domain_inode pkey = {BPF_CORE_READ(parent, i_sb, s_dev), BPF_CORE_READ(parent, i_ino)};
+  if (!pkey.inode)
+    return;
+  struct pi_watched_dir *dir = bpf_map_lookup_elem(&watched_dirs, &pkey);
+  if (!dir)
+    return;
+  struct pi_version_clock *clk = version_clock();
+  struct pending_write *pending = pending_write(bpf_get_current_pid_tgid());
+  if (!clk || !pending || pending->asynchronous) {
+    __sync_fetch_and_or(&dir->uncertain, 1);
+    return;
+  }
+  struct pi_domain_inode ckey = {BPF_CORE_READ(inode, i_sb, s_dev), BPF_CORE_READ(inode, i_ino)};
+  unsigned retained = 0;
+  for (unsigned index = 0; index < PI_DOMAIN_PENDING_DIRS; index++) {
+    if (pending->watched_dirs[index].device == pkey.device &&
+        pending->watched_dirs[index].inode == pkey.inode &&
+        pending->watched_dir_children[index].device == ckey.device &&
+        pending->watched_dir_children[index].inode == ckey.inode) {
+      retained = 1;
+      break;
+    }
+    if (!pending->watched_dirs[index].inode) {
+      pending->watched_dirs[index] = pkey;
+      pending->watched_dir_children[index] = ckey;
+      pending->watched_dir_count++;
+      __sync_fetch_and_add(&dir->active, 1);
+      retained = 1;
+      break;
+    }
+  }
+  /* Writable MAP_SHARED (bit 4) can mutate bytes without a syscall completion; mark uncertain. */
+  if (!retained || (uncertain & ~(8U | 16U | 32U | 64U | PI_WATCH_ATIME_ONLY))) {
+    __sync_fetch_and_or(&dir->uncertain, 1);
+    return;
+  }
+  __u64 next = __sync_fetch_and_add(&clk->version, 1) + 1;
+  if (!next) {
+    __sync_fetch_and_or(&clk->lost, 64);
+    __sync_fetch_and_or(&dir->uncertain, 1);
+    return;
+  }
+  record_dir_log(dir, ckey, next, clk);
+}
 static int watch(struct dentry *entry, unsigned uncertain) {
-  return entry ? inode_watch(BPF_CORE_READ(entry, d_inode), uncertain) : 0;
+  if (!entry)
+    return 0;
+  struct inode *inode = BPF_CORE_READ(entry, d_inode);
+  int rc = inode_watch(inode, uncertain);
+  watched_parent_write(entry, inode, uncertain);
+  return rc;
 }
 static int file_watch(struct file *file, unsigned uncertain) {
   return file ? watch(BPF_CORE_READ(file, f_path.dentry), uncertain) : 0;
@@ -2164,6 +2246,58 @@ SEC("fexit/user_path_at") int resolved_mount_path(unsigned long long *args) {
   return 0;
 }
 
+struct complete_ctx {
+  struct pending_write *pending;
+  struct pi_version_clock *clock;
+  int asynchronous;
+  unsigned remaining;
+};
+static long complete_object_slot(unsigned long index, struct complete_ctx *ctx) {
+  if (index >= PI_DOMAIN_PENDING_OBJECTS)
+    return 1;
+  struct pending_write *pending = ctx->pending;
+  if (!pending->objects[index].second)
+    return 0;
+  struct pi_object_version *object = stored_version(pending->objects[index]);
+  if (object) {
+    if (ctx->asynchronous && !(pending->slot_flags[index] & PI_SLOT_ASYNC_ONLY)) {
+      ctx->remaining++;
+      return 0;
+    }
+    __u64 next = __sync_fetch_and_add(&ctx->clock->version, 1) + 1;
+    advance(&object->version, next, ctx->clock);
+    if (!(pending->slot_flags[index] & PI_SLOT_ATIME_ONLY))
+      advance(&object->non_atime_version, next, ctx->clock);
+    __sync_fetch_and_sub(&object->active, 1);
+    __sync_fetch_and_sub(&ctx->clock->active, 1);
+    pending->objects[index] = (struct pi_domain_record){};
+    pending->slot_flags[index] = 0;
+  } else {
+    __sync_fetch_and_or(&ctx->clock->lost, 8);
+  }
+  return 0;
+}
+static long complete_dir_slot(unsigned long index, struct complete_ctx *ctx) {
+  if (index >= PI_DOMAIN_PENDING_DIRS)
+    return 1;
+  struct pending_write *pending = ctx->pending;
+  if (!pending->watched_dirs[index].inode)
+    return 0;
+  struct pi_watched_dir *dir = bpf_map_lookup_elem(&watched_dirs, &pending->watched_dirs[index]);
+  if (dir) {
+    __u64 next = __sync_fetch_and_add(&ctx->clock->version, 1) + 1;
+    if (next)
+      record_dir_log(dir, pending->watched_dir_children[index], next, ctx->clock);
+    else {
+      __sync_fetch_and_or(&ctx->clock->lost, 64);
+      __sync_fetch_and_or(&dir->uncertain, 1);
+    }
+    __sync_fetch_and_sub(&dir->active, 1);
+  }
+  pending->watched_dirs[index] = (struct pi_domain_inode){};
+  pending->watched_dir_children[index] = (struct pi_domain_inode){};
+  return 0;
+}
 static void completed(int asynchronous, long result) {
   __u64 task = bpf_get_current_pid_tgid();
   struct pending_write *pending = bpf_map_lookup_elem(&writing, &task);
@@ -2183,26 +2317,17 @@ static void completed(int asynchronous, long result) {
         __sync_fetch_and_or(&clock->lost, 128);
       pending->mount_key = (struct pi_domain_record){};
     }
-    unsigned remaining = 0;
-    for (unsigned index = 0; index < PI_DOMAIN_PENDING_OBJECTS; index++) {
-      if (!pending->objects[index].second) continue;
-      struct pi_object_version *object = stored_version(pending->objects[index]);
-      if (object) {
-        if (asynchronous && !(pending->slot_flags[index] & PI_SLOT_ASYNC_ONLY)) {
-          remaining++;
-          continue;
-        }
-        __u64 next = __sync_fetch_and_add(&clock->version, 1) + 1;
-        advance(&object->version, next, clock);
-        if (!(pending->slot_flags[index] & PI_SLOT_ATIME_ONLY))
-          advance(&object->non_atime_version, next, clock);
-        __sync_fetch_and_sub(&object->active, 1);
-        __sync_fetch_and_sub(&clock->active, 1);
-        pending->objects[index] = (struct pi_domain_record){};
-        pending->slot_flags[index] = 0;
-      } else __sync_fetch_and_or(&clock->lost, 8);
+    struct complete_ctx ctx = {pending, clock, asynchronous, 0};
+    bpf_loop(PI_DOMAIN_PENDING_OBJECTS, complete_object_slot, &ctx, 0);
+    if (pending->watched_dir_count) {
+      if (asynchronous) {
+        ctx.remaining++;
+      } else {
+        bpf_loop(PI_DOMAIN_PENDING_DIRS, complete_dir_slot, &ctx, 0);
+        pending->watched_dir_count = 0;
+      }
     }
-    if (!remaining)
+    if (!ctx.remaining)
       bpf_map_delete_elem(&writing, &task);
   }
 }
@@ -2360,7 +2485,50 @@ struct domain {
   size_t dev_proj_cap;
   char ns_work_roots[4][PATH_MAX];
   unsigned ns_work_count;
+  struct pi_domain_inode watched_roots[PI_DOMAIN_ROOTS];
+  unsigned watched_root_count;
 };
+struct watched_dir_ref {
+  struct pi_domain_inode key;
+  unsigned refs;
+};
+static struct watched_dir_ref watched_dir_refs[PI_DOMAIN_LIMIT * PI_DOMAIN_ROOTS];
+static int watched_dir_map = -1;
+static void watched_dir_retain(struct pi_domain_inode key) {
+  if (watched_dir_map < 0 || !key.inode)
+    return;
+  int empty_slot = -1;
+  for (unsigned i = 0; i < PI_DOMAIN_LIMIT * PI_DOMAIN_ROOTS; i++) {
+    if (watched_dir_refs[i].refs && watched_dir_refs[i].key.device == key.device &&
+        watched_dir_refs[i].key.inode == key.inode) {
+      watched_dir_refs[i].refs++;
+      return;
+    }
+    if (!watched_dir_refs[i].refs && empty_slot < 0)
+      empty_slot = (int)i;
+  }
+  if (empty_slot < 0)
+    return;
+  struct pi_watched_dir initial = {};
+  if (bpf_map_update_elem(watched_dir_map, &key, &initial, BPF_NOEXIST) && errno != EEXIST)
+    return;
+  watched_dir_refs[empty_slot].key = key;
+  watched_dir_refs[empty_slot].refs = 1;
+}
+static void watched_dir_release(struct pi_domain_inode key) {
+  if (watched_dir_map < 0 || !key.inode)
+    return;
+  for (unsigned i = 0; i < PI_DOMAIN_LIMIT * PI_DOMAIN_ROOTS; i++) {
+    if (watched_dir_refs[i].refs && watched_dir_refs[i].key.device == key.device &&
+        watched_dir_refs[i].key.inode == key.inode) {
+      if (--watched_dir_refs[i].refs == 0) {
+        (void)bpf_map_delete_elem(watched_dir_map, &key);
+        watched_dir_refs[i].key = (struct pi_domain_inode){};
+      }
+      return;
+    }
+  }
+}
 static struct domain groups[PI_DOMAIN_LIMIT];
 struct overlay_mount {
   uint64_t id;
@@ -2615,6 +2783,9 @@ static int retire(struct domain *group, struct ring_buffer *events) {
       (void)bpf_map_delete_elem(dev_projection_map, &group->dev_proj_keys[i]);
     free(group->dev_proj_keys);
   }
+  for (unsigned i = 0; i < group->watched_root_count; i++)
+    watched_dir_release(group->watched_roots[i]);
+  group->watched_root_count = 0;
   for (unsigned i = 0; i < group->ns_work_count; i++) {
     int workfd = open(group->ns_work_roots[i], O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (workfd >= 0) {
@@ -3920,6 +4091,11 @@ static int respond(struct pi_domain_packet *message, const struct ucred *peer, p
     group->watched = clock.version;
     if (bpf_map_update_elem(domain_map, &group->id, &state, BPF_EXIST))
       return errno;
+    for (unsigned i = 0; i < state.root_count; i++) {
+      group->watched_roots[i] = state.roots[i];
+      watched_dir_retain(state.roots[i]);
+    }
+    group->watched_root_count = state.root_count;
     message->count = 0;
     return 0;
   }
@@ -3963,7 +4139,8 @@ static int respond(struct pi_domain_packet *message, const struct ucred *peer, p
     message->count = 0;
     return 0;
   }
-  if (message->operation == PI_DOMAIN_VERSION || message->operation == PI_DOMAIN_CHANGES) {
+  if (message->operation == PI_DOMAIN_VERSION || message->operation == PI_DOMAIN_CHANGES ||
+      message->operation == PI_DOMAIN_DIR_CHANGES) {
     for (unsigned index = 0; index < state.ancestor_count; index++) {
       struct pi_domain_inode ancestor = state.ancestors[index];
       struct pi_object_version observed;
@@ -4011,7 +4188,7 @@ static int respond(struct pi_domain_packet *message, const struct ucred *peer, p
             ((flags & PI_CHANGE_QUERY_NON_ATIME) &&
              (object.non_atime_version > since || object.active || (object.uncertain & ~(4U | 16U | 32U)))) ||
             ((flags & PI_CHANGE_QUERY_BINDING) && object.binding > since))
-          message->values[index + 2] |= 1 | (object.uncertain || object.binding > since ? 2 : 0);
+          message->values[index + 2] |= 1 | (object.active || object.uncertain || object.binding > since ? 2 : 0);
       }
     }
     struct pi_domain_record key = {2, 0, state.mount_namespace};
@@ -4026,6 +4203,71 @@ static int respond(struct pi_domain_packet *message, const struct ucred *peer, p
     if (clock.lost || state.uncertain)
       return EAGAIN;
     message->values[0] = version;
+    return 0;
+  }
+  if (message->operation == PI_DOMAIN_DIR_CHANGES) {
+    if (!state.root_count || message->count != 3)
+      return EINVAL;
+    if (watched_dir_map < 0 || state.uncertain || clock.lost)
+      return EAGAIN;
+    uint64_t since = message->values[0];
+    uint64_t version = clock.version;
+    dev_t device = message->values[1];
+    struct pi_domain_inode dkey = {((uint64_t)major(device) << 20) | minor(device),
+                                   message->values[2]};
+    struct pi_watched_dir dir = {};
+    if (bpf_map_lookup_elem(watched_dir_map, &dkey, &dir))
+      return EAGAIN;
+    if (dir.active || dir.uncertain || dir.overflow_version > since)
+      return EAGAIN;
+    struct pi_domain_record mkey = {2, 0, state.mount_namespace};
+    struct pi_object_version mount = {0};
+    if (read_version(mkey, &mount))
+      return errno;
+    if (mount.version > since || mount.active || mount.uncertain)
+      return EAGAIN;
+    unsigned out = 0;
+    if (dir.version > since) {
+      uint64_t min_ver = UINT64_MAX;
+      for (unsigned i = 0; i < PI_DOMAIN_DIR_CHANGE_LOG; i++) {
+        uint64_t ev_ver = dir.log[i].version;
+        if (ev_ver && ev_ver < min_ver)
+          min_ver = ev_ver;
+        if (ev_ver > since && dir.log[i].inode) {
+          uint64_t out_dev = (uint64_t)makedev((unsigned)(dir.log[i].device >> 20),
+                                               (unsigned)(dir.log[i].device & 0xfffffU));
+          uint64_t out_ino = dir.log[i].inode;
+          int dup = 0;
+          for (unsigned j = 0; j < out; j++) {
+            if (message->values[1 + j * 2] == out_dev &&
+                message->values[2 + j * 2] == out_ino) {
+              dup = 1;
+              break;
+            }
+          }
+          if (!dup) {
+            if (1 + (out + 1) * 2 > PI_DOMAIN_VALUES)
+              return EAGAIN;
+            message->values[1 + out * 2] = out_dev;
+            message->values[2 + out * 2] = out_ino;
+            out++;
+          }
+        }
+      }
+      if (dir.head >= PI_DOMAIN_DIR_CHANGE_LOG && (min_ver == UINT64_MAX || min_ver > since))
+        return EAGAIN;
+    }
+    struct pi_watched_dir after = {};
+    if (bpf_map_lookup_elem(watched_dir_map, &dkey, &after) || after.active || after.uncertain ||
+        after.head != dir.head || after.version != dir.version || after.overflow_version > since)
+      return EAGAIN;
+    if (bpf_map_lookup_elem(clock_map, &zero, &clock) ||
+        bpf_map_lookup_elem(domain_map, &group->id, &state))
+      return errno;
+    if (clock.lost || state.uncertain)
+      return EAGAIN;
+    message->values[0] = version;
+    message->count = 1 + out * 2;
     return 0;
   }
   return EINVAL;
@@ -4107,6 +4349,7 @@ int main(int argc, char **argv) {
   unknown_call_map = bpf_object__find_map_fd_by_name(object, "unknown_calls");
   stat_projection_map = bpf_object__find_map_fd_by_name(object, "stat_projections");
   dev_projection_map = bpf_object__find_map_fd_by_name(object, "dev_projections");
+  watched_dir_map = bpf_object__find_map_fd_by_name(object, "watched_dirs");
 #define ENTRY_SYMBOL(name) "security_path_" #name,
 #define INODE_SYMBOL(name) "security_inode_" #name,
   const char *entry_symbols[] = {PI_ENTRY_OPERATIONS(ENTRY_SYMBOL)};

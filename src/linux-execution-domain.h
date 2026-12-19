@@ -19,7 +19,8 @@ enum pi_domain_operation {
   PI_DOMAIN_OVERLAY_MOUNT,
   PI_DOMAIN_OVERLAY_UMOUNT,
   PI_DOMAIN_PRIORITY,
-  PI_DOMAIN_NS_SETUP
+  PI_DOMAIN_NS_SETUP,
+  PI_DOMAIN_DIR_CHANGES
 };
 struct pi_dev_proj_key {
   unsigned long long owner;
@@ -90,6 +91,22 @@ struct pi_object_version {
   unsigned long long born;
   unsigned long long filesystem;
   unsigned long long non_atime_version;
+};
+#ifndef PI_DOMAIN_DIR_CHANGE_LOG
+#define PI_DOMAIN_DIR_CHANGE_LOG 64
+#endif
+struct pi_watched_dir_entry {
+  unsigned long long device;
+  unsigned long long inode;
+  unsigned long long version;
+};
+struct pi_watched_dir {
+  unsigned long long version;
+  unsigned long long overflow_version;
+  unsigned long long head;
+  unsigned long long active;
+  unsigned long long uncertain;
+  struct pi_watched_dir_entry log[PI_DOMAIN_DIR_CHANGE_LOG];
 };
 struct pi_version_clock {
   unsigned long long version;

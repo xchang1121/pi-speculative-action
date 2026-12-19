@@ -34,6 +34,7 @@ export const DEFAULT_SPECULATIVE_CONFIG = deepFreeze({
 		domainParentDepth: 256,
 		domainUpdateAttempts: 32,
 		domainPendingObjects: 8,
+		domainDirChangeLog: 64,
 		domainDrainAttempts: 8,
 		domainLinks: 64,
 		heldStringBytes: 8192,

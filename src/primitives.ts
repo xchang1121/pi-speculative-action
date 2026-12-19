@@ -287,6 +287,13 @@ export function containsAnyFilesystemPath(roots: readonly string[], target: stri
 	return matcher(target);
 }
 export function containsLogicalPath(root: string, target: string): boolean {
+	if (isNormalizedAbsolutePosix(root) && isNormalizedAbsolutePosix(target)) {
+		if (root === "/") return true;
+		return (
+			target === root ||
+			(target.length > root.length && target.charCodeAt(root.length) === 47 && target.startsWith(root))
+		);
+	}
 	const relative = path.posix.relative(normalizeLogicalPath(root), normalizeLogicalPath(target));
 	return (
 		relative === "" || (relative !== ".." && !relative.startsWith("../") && !path.posix.isAbsolute(relative))
