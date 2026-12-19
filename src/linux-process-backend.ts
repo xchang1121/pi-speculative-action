@@ -2675,7 +2675,7 @@ export class LinuxProcessReuseBackend {
 					return false;
 				},
 				waitSignal,
-				boost ? { ignoreForeground: true } : undefined,
+				{ ignoreForeground: true },
 			);
 			return () => {
 				stopWatch();
@@ -3661,6 +3661,10 @@ export class LinuxProcessReuseBackend {
 											hermeticNetwork: true,
 										});
 									})();
+						const checkAborted = () => {
+							if (session.signal.aborted || (outlet && work.signal.aborted)) throw new Error("aborted");
+						};
+						const drainSignal = AbortSignal.any([session.signal, work.signal]);
 						if (domain) {
 							domain.resume();
 							const exited = await waitForCompletion(domain.exit, session.signal);
@@ -3719,11 +3723,13 @@ export class LinuxProcessReuseBackend {
 								.finally(() => {
 									writer!.endedAt = Date.now();
 								});
+							checkAborted();
 							await reconcileNamespacePrivateWrites(session.processRoot, session.kernelMountNs.tmpStage);
 							session.kernelMountNs.reconciled = true;
 						}
 						if (!domain && outputEndpoints) {
 							session.outputs.nested.delete(outputEndpoints);
+							checkAborted();
 							completedObservation = verifyProcessOutput(await observe(), outcome.output, outcome.captureComplete !== false);
 							if (completedObservation.complete && completedObservation.output)
 								outcome = { ...outcome, output: completedObservation.output };
@@ -3739,11 +3745,8 @@ export class LinuxProcessReuseBackend {
 							};
 						const observedProcessMs = Math.max(0, performance.now() - processStarted);
 						releaseRunning();
-						const checkAborted = () => {
-							if (session.signal.aborted || (outlet && work.signal.aborted)) throw new Error("aborted");
-						};
 						checkAborted();
-						await waitForForegroundDrain(work.signal);
+						await waitForForegroundDrain(drainSignal);
 						checkAborted();
 						try {
 							const own = writer!;
@@ -3991,7 +3994,7 @@ export class LinuxProcessReuseBackend {
 								reusable = false;
 							} else {
 							checkAborted();
-							await waitForForegroundDrain(work.signal);
+							await waitForForegroundDrain(drainSignal);
 							checkAborted();
 							const evidence = await captureDependencies(
 								session,

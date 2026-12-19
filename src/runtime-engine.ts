@@ -782,8 +782,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			entry.route.reuse === "exclusive_branch" &&
 			!entry.unadoptable &&
 			!entry.partialOnly &&
-			Boolean(entry.actorWaitWatch) &&
-			(entry.pins > 0 || this.actorExecuting.size === 0);
+			Boolean(entry.actorWaitWatch);
 		if (shouldWatch) {
 			if (!entry.liveWatch) entry.liveWatch = entry.actorWaitWatch!(entry.work.controller.signal) ?? undefined;
 		} else if (entry.liveWatch) {
