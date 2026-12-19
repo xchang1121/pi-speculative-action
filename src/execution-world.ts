@@ -740,7 +740,7 @@ export interface ExecutionResourceContext {
 	readonly onActorWait?: (
 		watch: (
 			signal: AbortSignal,
-			options?: { readonly boost?: boolean; readonly onStall?: () => void },
+			options?: { readonly boost?: boolean },
 		) => (() => void) | void,
 	) => void;
 }

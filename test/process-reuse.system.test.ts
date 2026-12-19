@@ -1094,6 +1094,27 @@ test.skipIf(process.platform !== "linux")(
 			} finally {
 				await b3.dispose();
 			}
+
+			// 4. Traversing /tmp (without listing /tmp) must remain valid even if an unrelated host /tmp file is created concurrently.
+			const hostNoise = path.join(os.tmpdir(), `pi-host-tmp-noise-${process.pid}-${Date.now()}.txt`);
+			const tmpTarget = path.join(os.tmpdir(), `pi-spec-tmp-probe-${process.pid}-${Date.now()}.txt`);
+			await writeFile(tmpTarget, "tmp-input", "utf8");
+			try {
+				const noiseTimer = setTimeout(() => {
+					void writeFile(hostNoise, "concurrent-noise", "utf8").catch(() => undefined);
+				}, 50);
+				const b4 = await runSpec(`sleep 0.15 && cat ${JSON.stringify(tmpTarget)}`, "spec-tmp-traversal");
+				clearTimeout(noiseTimer);
+				try {
+					const v4 = await b4.validate!();
+					expect(v4.status, JSON.stringify(v4)).toBe("valid");
+				} finally {
+					await b4.dispose();
+				}
+			} finally {
+				await rm(hostNoise, { force: true }).catch(() => undefined);
+				await rm(tmpTarget, { force: true }).catch(() => undefined);
+			}
 		});
 	},
 );

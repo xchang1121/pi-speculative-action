@@ -325,7 +325,7 @@ interface Entry<Output> extends CandidateStoreEntry {
 	join?: <U>(promise: Promise<U>, signal?: AbortSignal) => Promise<U>;
 	actorWaitWatch?: (
 		signal: AbortSignal,
-		options?: { readonly boost?: boolean; readonly onStall?: () => void },
+		options?: { readonly boost?: boolean },
 	) => (() => void) | void;
 	actorWaitAborts?: Set<AbortController>;
 	liveWatch?: () => void;
@@ -1104,7 +1104,6 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					stopBoostWatch =
 						entry.actorWaitWatch?.(waitAbort.signal, {
 							boost: true,
-							onStall: () => waitAbort?.abort(),
 						}) ?? undefined;
 					return AbortSignal.any([signal, waitAbort.signal]);
 				})();

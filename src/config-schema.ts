@@ -28,7 +28,6 @@ export const DEFAULT_SPECULATIVE_CONFIG = deepFreeze({
 		domainExchangeMs: 2000,
 		domainServerMs: 1000,
 		domainPollMs: 100,
-		domainStallTimeoutMs: 5000,
 		domainRetirePollUs: 1000,
 		domainParentDepth: 256,
 		domainUpdateAttempts: 32,

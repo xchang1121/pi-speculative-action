@@ -674,10 +674,9 @@ test("exclusive_branch skips unsettled unbounded runs, adopts settled runs, boos
 		isolation: "runtime_sandbox",
 		reuse: "exclusive_branch",
 	};
-	const gates = { running: gated(), stalled: gated(), write: gated(), unadopt: gated() };
+	const gates = { running: gated(), write: gated(), unadopt: gated() };
 	const rejections: string[] = [];
 	const boostEvents: string[] = [];
-	let triggerStall: (() => void) | undefined;
 	const session = new LocalExecutionSession<string>({
 		settings: () => ({ maxConcurrentActions: 4, resourceCacheMaxEntries: 16, resourceCacheMaxBytes: 4096 }),
 		key: async (call) => PI_ACTION_SEMANTICS.buildKey(call.tool, call.input, process.cwd(), undefined, { fingerprint: "sandbox" }),
@@ -689,19 +688,12 @@ test("exclusive_branch skips unsettled unbounded runs, adopts settled runs, boos
 		fork: async (call, _key, _route, _runID, signal, resources) => {
 			const cmd = (call.input as { command?: string }).command;
 			if (call.tool === "write") {
-				if ((call.input as { path?: string }).path === "stalled.txt") {
-					resources.onActorWait?.((_waitSignal, options) => {
-						if (options?.boost) triggerStall = options.onStall;
-					});
-					await Promise.race([gates.stalled.wait(), aborted(signal, gates.stalled)]);
-				} else {
-					resources.onActorWait?.((_waitSignal, options) => {
-						if (!options?.boost) return;
-						boostEvents.push("start:true");
-						return () => { boostEvents.push("stop"); };
-					});
-					await Promise.race([gates.write.wait(), aborted(signal, gates.write)]);
-				}
+				resources.onActorWait?.((_waitSignal, options) => {
+					if (!options?.boost) return;
+					boostEvents.push("start:true");
+					return () => { boostEvents.push("stop"); };
+				});
+				await Promise.race([gates.write.wait(), aborted(signal, gates.write)]);
 			} else if (cmd === "running") {
 				await Promise.race([gates.running.wait(), aborted(signal, gates.running)]);
 			} else if (cmd === "bad") {
@@ -745,15 +737,6 @@ test("exclusive_branch skips unsettled unbounded runs, adopts settled runs, boos
 		await Promise.all([hw1.completion, hw2.completion]);
 		expect(boostEvents).toEqual(["start:true", "stop"]);
 
-		// Stalled in-flight exclusive_branch wakes Actor wait and falls back to native execution.
-		const stallCall: ExecutionCall = { tool: "write", input: { path: "stalled.txt", content: "hi" } };
-		const hStall = session.speculate(stallCall);
-		await gates.stalled.entered;
-		setTimeout(() => triggerStall?.(), 25);
-		expect(await session.execute(stallCall)).toMatchObject({ output: "native:write:stalled.txt", served: false });
-		gates.stalled.release();
-		await hStall.completion;
-
 		const badCall: ExecutionCall = { tool: "bash", input: { command: "bad" } };
 		const h3 = session.speculate(badCall);
 		await gates.unadopt.entered;
@@ -767,7 +750,6 @@ test("exclusive_branch skips unsettled unbounded runs, adopts settled runs, boos
 		expect(rejections).toContain("process_provenance_indeterminate");
 	} finally {
 		gates.running.release();
-		gates.stalled.release();
 		gates.write.release();
 		gates.unadopt.release();
 		await session.close();
