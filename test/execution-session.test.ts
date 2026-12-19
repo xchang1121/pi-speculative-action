@@ -674,9 +674,10 @@ test("exclusive_branch skips unsettled unbounded runs, adopts settled runs, boos
 		isolation: "runtime_sandbox",
 		reuse: "exclusive_branch",
 	};
-	const gates = { running: gated(), write: gated(), unadopt: gated() };
+	const gates = { running: gated(), lateBad: gated(), write: gated(), unadopt: gated() };
 	const rejections: string[] = [];
 	const boostEvents: string[] = [];
+	let markLateBad: (() => void) | undefined;
 	const session = new LocalExecutionSession<string>({
 		settings: () => ({ maxConcurrentActions: 4, resourceCacheMaxEntries: 16, resourceCacheMaxBytes: 4096 }),
 		key: async (call) => PI_ACTION_SEMANTICS.buildKey(call.tool, call.input, process.cwd(), undefined, { fingerprint: "sandbox" }),
@@ -695,7 +696,15 @@ test("exclusive_branch skips unsettled unbounded runs, adopts settled runs, boos
 				});
 				await Promise.race([gates.write.wait(), aborted(signal, gates.write)]);
 			} else if (cmd === "running") {
+				resources.onActorWait?.((_waitSignal, options) => {
+					if (!options?.boost) return;
+					boostEvents.push("bash:start:true");
+					return () => { boostEvents.push("bash:stop"); };
+				});
 				await Promise.race([gates.running.wait(), aborted(signal, gates.running)]);
+			} else if (cmd === "late-bad") {
+				markLateBad = () => resources.onUnadoptable?.("top_evidence:mutable:/dev/x", { continuePartial: true });
+				await Promise.race([gates.lateBad.wait(), aborted(signal, gates.lateBad)]);
 			} else if (cmd === "bad") {
 				resources.onUnadoptable?.("mutable_host_input");
 				await Promise.race([gates.unadopt.wait(), aborted(signal, gates.unadopt)]);
@@ -713,14 +722,25 @@ test("exclusive_branch skips unsettled unbounded runs, adopts settled runs, boos
 		rejection: (_call, r) => { rejections.push(r.cause.code); },
 	});
 	try {
-		// Unsettled unbounded exclusive_branch never blocks Actor; Actor runs natively immediately.
+		// Exact-match in-flight unbounded exclusive_branch joins with priority boost and adopts when settled.
 		const runCall: ExecutionCall = { tool: "bash", input: { command: "running" } };
 		const h1 = session.speculate(runCall);
 		await gates.running.entered;
-		const tRun = performance.now();
-		expect(await session.execute(runCall)).toMatchObject({ output: "native:bash:running", served: false });
-		expect(performance.now() - tRun).toBeLessThan(120);
+		setTimeout(() => gates.running.release(), 25);
+		expect(await session.execute(runCall)).toMatchObject({ output: "spec", served: true });
 		await h1.completion;
+		expect(boostEvents).toEqual(["bash:start:true", "bash:stop"]);
+
+		// Exact-match in-flight unbounded exclusive_branch that becomes unadoptable mid-wait wakes Actor immediately.
+		const lateBadCall: ExecutionCall = { tool: "bash", input: { command: "late-bad" } };
+		const hLate = session.speculate(lateBadCall);
+		await gates.lateBad.entered;
+		setTimeout(() => markLateBad?.(), 25);
+		const tLate = performance.now();
+		expect(await session.execute(lateBadCall)).toMatchObject({ output: "native:bash:late-bad", served: false });
+		expect(performance.now() - tLate).toBeLessThan(150);
+		gates.lateBad.release();
+		await hLate.completion;
 
 		// Settled unbounded exclusive_branch is adopted immediately from cache.
 		const settledCall: ExecutionCall = { tool: "bash", input: { command: "settled" } };
@@ -735,7 +755,7 @@ test("exclusive_branch skips unsettled unbounded runs, adopts settled runs, boos
 		setTimeout(() => gates.write.release(), 25);
 		expect(await session.execute(writeCall)).toMatchObject({ output: "spec", served: true });
 		await Promise.all([hw1.completion, hw2.completion]);
-		expect(boostEvents).toEqual(["start:true", "stop"]);
+		expect(boostEvents).toEqual(["bash:start:true", "bash:stop", "start:true", "stop"]);
 
 		const badCall: ExecutionCall = { tool: "bash", input: { command: "bad" } };
 		const h3 = session.speculate(badCall);
@@ -750,6 +770,7 @@ test("exclusive_branch skips unsettled unbounded runs, adopts settled runs, boos
 		expect(rejections).toContain("process_provenance_indeterminate");
 	} finally {
 		gates.running.release();
+		gates.lateBad.release();
 		gates.write.release();
 		gates.unadopt.release();
 		await session.close();

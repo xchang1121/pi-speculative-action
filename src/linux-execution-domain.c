@@ -2394,9 +2394,9 @@ static int cpu_control_enabled;
 static int io_control_enabled;
 static int pids_control_enabled;
 static const char PI_DOMAIN_NORMAL_WEIGHT[] = "100";
-static const char PI_DOMAIN_SPECULATION_WEIGHT[] = "10";
+static const char PI_DOMAIN_SPECULATION_WEIGHT[] = "1";
 static const char PI_DOMAIN_NORMAL_IO_WEIGHT[] = "default 100";
-static const char PI_DOMAIN_SPECULATION_IO_WEIGHT[] = "default 10";
+static const char PI_DOMAIN_SPECULATION_IO_WEIGHT[] = "default 1";
 static volatile sig_atomic_t stopped;
 static void stop(int signal) {
   stopped = signal;
