@@ -332,6 +332,13 @@ export interface WorkspaceTransactionCapture {
 		ownership?: () => Promise<WorkspaceTransactionOwnership | undefined>,
 		signal?: AbortSignal,
 	) => Promise<WorkspaceTransactionDelta>;
+	/** Non-consuming exclusive snapshot of an enclosing interval while keeping it open for later executions. */
+	readonly checkpoint?: (
+		ownership?: () => Promise<WorkspaceTransactionOwnership | undefined>,
+		signal?: AbortSignal,
+	) => Promise<WorkspaceTransactionDelta>;
+	/** Consume an unbroken checkpoint as the enclosing interval's final result if nothing ran after it. */
+	readonly consumeCheckpoint?: () => Promise<WorkspaceTransactionDelta | undefined>;
 	/** `unchanged` is valid only when the operation never started mutating this workspace. */
 	readonly abort: (unchanged?: true) => Promise<void>;
 }
@@ -7593,6 +7600,8 @@ async function createWorkspaceTransactionDriver(
 		readonly startedAt: number;
 		readonly fenced: boolean;
 		readonly retainedVersions: Map<string, VerifiedVersionEntry>;
+		generation: number;
+		checkpointed?: WorkspaceTransactionDelta;
 	}
 	const { sandboxRoot } = workspace;
 	// Discard the entire unaccepted snapshot if a name disappears or an observed object changes during capture.
@@ -7754,6 +7763,8 @@ async function createWorkspaceTransactionDriver(
 			// Nested transactions inside an enclosing session still overlap each other,
 			// but never degrade or contaminate the session-enclosing capture that owns the whole sandbox.
 			for (const other of active) {
+				other.generation++;
+				other.checkpointed = undefined;
 				if (other.status === "exclusive" && (enclosing || !other.enclosing)) other.status = "overlapping";
 				if (owner === undefined || other.owner !== owner) {
 					other.foreignOverlap = true;
@@ -7778,6 +7789,7 @@ async function createWorkspaceTransactionDriver(
 				startedAt: start?.startedAt ?? beginAt,
 				fenced: start?.fenced ?? false,
 				retainedVersions: new Map(),
+				generation: 0,
 			};
 			const resolveTransactionFile = (resource: string) => {
 				if (capture.status === "contaminated" || !capture.before || !capture.versions)
@@ -7854,7 +7866,13 @@ async function createWorkspaceTransactionDriver(
 							throw new Error("workspace transaction input exceeds capture limit");
 						return content && readContent(content, 0, content.byteLength);
 					}),
-				finish: (ownership, finishSignal) => finish(capture, ownership, finishSignal),
+				finish: (ownership, finishSignal) => settleCapture(capture, true, ownership, finishSignal),
+				...(enclosing
+					? {
+							checkpoint: (ownership, finishSignal) => settleCapture(capture, false, ownership, finishSignal),
+							consumeCheckpoint: () => consumeCheckpoint(capture),
+						}
+					: {}),
 				abort: (unchanged) => abort(capture, unchanged),
 			};
 		});
@@ -7862,27 +7880,39 @@ async function createWorkspaceTransactionDriver(
 	 * Attribute an overlapped interval by its writer's trace: its changes are the paths it wrote, other changes are foreign and
 	 * must not reach what it observed, and nothing may touch its own paths after it ended or while it ran.
 	 */
-	async function finish(
+	async function settleCapture(
 		capture: Capture,
+		consume: boolean,
 		ownership?: () => Promise<WorkspaceTransactionOwnership | undefined>,
 		signal?: AbortSignal,
 	): Promise<WorkspaceTransactionDelta> {
+		let checkpointGen = 0;
 		const settled = await lock.serialize(async () => {
-			if (!active.delete(capture)) return { reason: "transaction_already_settled" };
-			if (capture.enclosing && active.size > 0 && capture.status === "exclusive")
-				capture.status = "overlapping";
-			if (capture.status === "contaminated" || (capture.status === "overlapping" && !ownership))
+			if (consume) {
+				if (!active.delete(capture)) return { reason: "transaction_already_settled" };
+				capture.checkpointed = undefined;
+				if (capture.enclosing && active.size > 0 && capture.status === "exclusive")
+					capture.status = "overlapping";
+			} else {
+				if (!active.has(capture)) return { reason: "transaction_already_settled" };
+				if (!capture.enclosing) return { reason: "overlapping_workspace_transaction" };
+				checkpointGen = ++capture.generation;
+			}
+			const exclusiveNow =
+				capture.status === "exclusive" && (consume || (!capture.foreignOverlap && active.size === 1));
+			if (capture.status === "contaminated" || (!exclusiveNow && !ownership))
 				return { reason: "overlapping_workspace_transaction" };
 			if (!capture.before) return { reason: poisonReason ?? "workspace_transaction_unavailable" };
 			try {
 				const finishStartedAt = Date.now();
-				const { versions, fenced } = await captureBefore(capture.status === "overlapping", false);
+				const { versions, fenced } = await captureBefore(!exclusiveNow, false);
 				const after = versions.snapshot;
 				const transitions = collectStructureTransitions(capture.before, after);
 				return {
 					after,
 					versions,
 					fenced,
+					exclusiveNow,
 					finishStartedAt,
 					capturedAt: Date.now(),
 					paths: transitions.paths,
@@ -7974,15 +8004,31 @@ async function createWorkspaceTransactionDriver(
 			}
 		};
 		// An exclusive (or proven zero-foreign-writer) interval owns the full `after` snapshot directly.
+		const releaseCapture = consume ? () => capture.retainedVersions.clear() : undefined;
+		const publishCheckpoint = (delta: WorkspaceTransactionDelta): WorkspaceTransactionDelta => {
+			if (
+				!consume &&
+				delta.complete &&
+				!delta.observationOnly &&
+				active.has(capture) &&
+				active.size === 1 &&
+				!capture.foreignOverlap &&
+				capture.status === "exclusive" &&
+				capture.generation === checkpointGen
+			) {
+				capture.checkpointed = delta;
+			}
+			return delta;
+		};
 		const finishExclusive = async (skipContent: boolean): Promise<WorkspaceTransactionDelta> => {
 			if (!paths.length && !changedDirs.size && !changedSymlinks.size) {
-				return {
+				return publishCheckpoint({
 					complete: true,
 					changes: [],
 					before,
 					after,
-					release: () => capture.retainedVersions.clear(),
-				};
+					...(releaseCapture ? { release: releaseCapture } : {}),
+				});
 			}
 			if (skipContent) {
 				return {
@@ -7992,20 +8038,20 @@ async function createWorkspaceTransactionDriver(
 					changes: [],
 					before,
 					after: before,
-					release: () => capture.retainedVersions.clear(),
+					...(releaseCapture ? { release: releaseCapture } : {}),
 				};
 			}
 			const captured = await captureRegularDeltas(paths);
 			if (typeof captured === "string") return incomplete(captured);
-			return {
+			return publishCheckpoint({
 				complete: true,
 				changes: captured,
 				before,
 				after,
-				release: () => capture.retainedVersions.clear(),
-			};
+				...(releaseCapture ? { release: releaseCapture } : {}),
+			});
 		};
-		if (capture.status === "exclusive") {
+		if (settled.exclusiveNow) {
 			const hasChanges = paths.length > 0 || changedDirs.size > 0 || changedSymlinks.size > 0;
 			const exclusiveOwnership = hasChanges && ownership ? await ownership().catch(() => undefined) : undefined;
 			return finishExclusive(Boolean(exclusiveOwnership?.skipContent));
@@ -8539,8 +8585,18 @@ async function createWorkspaceTransactionDriver(
 			return await settleOverlapped(current, await captureStructure(), fallbackAt);
 		}
 	}
+	const consumeCheckpoint = (capture: Capture): Promise<WorkspaceTransactionDelta | undefined> =>
+		lock.serialize(async () => {
+			const cached = capture.checkpointed;
+			if (!cached || !active.has(capture) || active.size !== 1 || capture.status !== "exclusive" || capture.foreignOverlap)
+				return undefined;
+			active.delete(capture);
+			capture.checkpointed = undefined;
+			return cached.complete ? { ...cached, release: () => capture.retainedVersions.clear() } : cached;
+		});
 	const abort = (capture: Capture, unchanged?: true): Promise<void> =>
 		lock.serialize(async () => {
+			capture.checkpointed = undefined;
 			capture.retainedVersions.clear();
 			if (active.delete(capture) && !unchanged)
 				for (const other of active) if (capture.enclosing || !other.enclosing) other.status = "contaminated";
