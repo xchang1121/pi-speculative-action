@@ -232,4 +232,69 @@ describe("ThinkFS FUSE + identity-blocks fallback driver", () => {
 		await snap2.dispose?.();
 		expect(await readText(repo, "edit.txt")).toBe("v3-spec\n");
 	});
+
+	it("tails ThinkFS branch deltas incrementally across creates, in-place writes, chmod, and unlinks", async ({ skip }) => {
+		const registry = new ThinkfsCapabilityRegistry();
+		const manager = new ThinkfsStoreManager(registry);
+		await using _cleanup = onExit(async () => {
+			await manager.dispose();
+			registry.dispose();
+		});
+		const cap = await registry.capability();
+		if (!cap.available) return skip(cap.detail);
+
+		const root = await mkdtemp(path.join(os.tmpdir(), "pi-thinkfs-delta-"));
+		const sourceRoot = path.join(root, "source");
+		const privateRoot = path.join(root, "private");
+		await Promise.all([mkdir(sourceRoot), mkdir(privateRoot)]);
+		await using _rm = onExit(async () => rm(root, { recursive: true, force: true }));
+		await writeFile(path.join(sourceRoot, "base.txt"), "base\n", "utf8");
+
+		const byHostIno = new Map<bigint, { readonly paths: string[]; readonly isDir: boolean }>();
+		for (const rel of ["", "base.txt"]) {
+			const st = await lstat(rel ? path.join(sourceRoot, rel) : sourceRoot, { bigint: true });
+			byHostIno.set(st.ino, { paths: [rel], isDir: st.isDirectory() });
+		}
+		const mounted = await manager.mountBranch({ sourceRoot, privateRoot, needsInit: true });
+		await using _mount = onExit(async () => mounted.close());
+		const tracker = mounted.createDeltaTracker();
+
+		// 1. Untouched branch reports unchanged.
+		expect(await tracker.poll({ byHostIno })).toEqual({ kind: "unchanged" });
+
+		// 2. Creating a new file yields only the created delta (no deletions).
+		await writeFile(path.join(mounted.root, "created.txt"), "v1\n", "utf8");
+		const d1 = await tracker.poll({ byHostIno });
+		expect(d1.kind).toBe("delta");
+		if (d1.kind === "delta") {
+			expect(d1.hasDeletions).toBe(false);
+			expect(d1.paths).toContain("created.txt");
+		}
+		expect(await tracker.poll({ byHostIno })).toEqual({ kind: "unchanged" });
+
+		// 3. In-place overwrite & chmod on already-materialized file surface via backing inode tracking.
+		await writeFile(path.join(mounted.root, "created.txt"), "v2-longer-content\n", "utf8");
+		const d2 = await tracker.poll({ byHostIno });
+		expect(d2.kind).toBe("delta");
+		if (d2.kind === "delta") {
+			expect(d2.paths).toContain("created.txt");
+		}
+		const { chmod } = await import("node:fs/promises");
+		await chmod(path.join(mounted.root, "created.txt"), 0o755);
+		const d3 = await tracker.poll({ byHostIno });
+		expect(d3.kind).toBe("delta");
+		if (d3.kind === "delta") {
+			expect(d3.paths).toContain("created.txt");
+		}
+
+		// 4. Unlink reports hasDeletions=true and removes the deleted file.
+		await rm(path.join(mounted.root, "created.txt"));
+		const d4 = await tracker.poll({ byHostIno });
+		expect(d4.kind).toBe("delta");
+		if (d4.kind === "delta") {
+			expect(d4.hasDeletions).toBe(true);
+			expect(d4.paths).toContain("created.txt");
+		}
+		expect(await tracker.poll({ byHostIno })).toEqual({ kind: "unchanged" });
+	});
 });

@@ -110,7 +110,7 @@ import {
 	ThinkfsCapabilityRegistry,
 	ThinkfsStoreManager,
 	type ThinkfsCapabilityOptions,
-	type ThinkfsDiffChange,
+	type ThinkfsDeltaTracker,
 	type ThinkfsJournalBaselineIndex,
 	type ThinkfsMount,
 } from "./thinkfs-fuse.ts";
@@ -1526,8 +1526,7 @@ export interface SandboxWorkspaceObservation {
 		readonly device: string;
 		readonly baseline: WorkspaceStructureSnapshot;
 		readonly preserveHardlinks?: boolean;
-		readonly mutationStamp?: () => Promise<string | undefined>;
-		readonly diffChanges?: (baselineIndex?: ThinkfsJournalBaselineIndex) => Promise<readonly ThinkfsDiffChange[]>;
+		readonly createDeltaTracker?: () => ThinkfsDeltaTracker;
 	};
 	readonly clock: {
 		readonly path: string;
@@ -1602,11 +1601,12 @@ function createWorkspaceObservation(
 			);
 			const overlay =
 				data.overlay &&
-				(data.overlay.diffChanges
+				(data.overlay.createDeltaTracker
 					? createThinkfsStructureCapture(
 							data.sandboxRoot,
 							data.overlay,
-							data.overlay.diffChanges,
+							data.overlay.createDeltaTracker,
+							versions,
 							Boolean(data.liveLower),
 							() => getThinkfsJournalBaselineIndex(data.liveOriginal),
 						)
@@ -1621,7 +1621,7 @@ function createWorkspaceObservation(
 	};
 	let transactionDriver: Promise<WorkspaceTransactionDriver> | undefined;
 	let disposal: Promise<void> | undefined;
-	const excludedHostStats = data.overlay?.diffChanges ? new Map<string, BigIntStats | null>() : undefined;
+	const excludedHostStats = data.overlay?.createDeltaTracker ? new Map<string, BigIntStats | null>() : undefined;
 	const overlayDevId = data.overlay ? BigInt(data.overlay.device) : undefined;
 	const resolveExcludedRow = (
 		stat: FilesystemObservationEvidence,
@@ -1755,11 +1755,12 @@ async function captureSandboxStructure(
 ): Promise<WorkspaceStructureSnapshot> {
 	signal?.throwIfAborted();
 	const snapshot = await (data.overlay
-		? data.overlay.diffChanges
+		? data.overlay.createDeltaTracker
 			? createThinkfsStructureCapture(
 					data.sandboxRoot,
 					data.overlay,
-					data.overlay.diffChanges,
+					data.overlay.createDeltaTracker,
+					undefined,
 					Boolean(data.liveLower),
 					() => getThinkfsJournalBaselineIndex(data.liveOriginal),
 				)()
@@ -4910,7 +4911,7 @@ export class WorkspaceSandboxService {
 				initialStructure = readyLive.initialStructure;
 				clock =
 					overlay.driver === "thinkfs"
-						? { path: processRoot, links: 0 as const, roots: [processRoot] }
+						? { path: processRoot, links: 0 as const, roots: [processRoot, overlay.sharedDir] }
 						: { path: overlay.upperRoot, links: 0 as const, roots: [overlay.upperRoot, overlay.workRoot] };
 				sourceChanges = () => versions.changesSince(claimed ? claimed.cursor : cursor);
 				if (claimed || (!nextDirectories && reuseWatcher && activeBaseline))
@@ -4971,7 +4972,7 @@ export class WorkspaceSandboxService {
 				options.signal?.throwIfAborted();
 				clock = overlay
 					? overlay.driver === "thinkfs"
-						? { path: processRoot, links: 0 as const, roots: [processRoot] }
+						? { path: processRoot, links: 0 as const, roots: [processRoot, overlay.sharedDir] }
 						: {
 								path: overlay.upperRoot,
 								links: 0 as const,
@@ -5034,7 +5035,7 @@ export class WorkspaceSandboxService {
 								upperRoot: overlay.upperRoot,
 								preserveHardlinks: preserveHardlinks || Boolean(overlay.preservesHardlinks),
 								...(overlay.driver === "thinkfs"
-									? { mutationStamp: overlay.mutationStamp, diffChanges: overlay.diffChanges }
+									? { createDeltaTracker: overlay.createDeltaTracker }
 									: {}),
 							},
 						}
@@ -7767,7 +7768,12 @@ function createOverlayStructureCapture(
 			layered: true,
 			visitEntry: (relative) => !isSnapshotExcluded(slash(relative)),
 			observeStat: (relative, stat) => {
-				if (!stat.isDirectory() && !stat.isFile() && !(stat.isCharacterDevice() && stat.rdev === 0n))
+				if (
+					!stat.isDirectory() &&
+					!stat.isFile() &&
+					!stat.isSymbolicLink() &&
+					!(stat.isCharacterDevice() && stat.rdev === 0n)
+				)
 					throw new Error(`unsupported OverlayFS upper inode: ${relative}`);
 			},
 		},
@@ -7921,11 +7927,12 @@ function createOverlayStructureCapture(
 		return merged;
 	};
 }
-/** Capture only ThinkFS-journaled changes on a mounted FUSE worktree without scanning unmodified directories. */
+/** Capture only incremental ThinkFS-journaled and eBPF-observed changes without rescanning unmodified files. */
 function createThinkfsStructureCapture(
 	sandboxRoot: string,
-	{ baseline, device, mutationStamp }: NonNullable<SandboxWorkspaceObservation["overlay"]>,
-	diffChanges: (baselineIndex?: ThinkfsJournalBaselineIndex) => Promise<readonly ThinkfsDiffChange[]>,
+	{ baseline, device }: NonNullable<SandboxWorkspaceObservation["overlay"]>,
+	createDeltaTracker: () => ThinkfsDeltaTracker,
+	versions?: FilesystemVersionSource,
 	allowExternalLinks = false,
 	getBaselineIndex?: () => ThinkfsJournalBaselineIndex | undefined,
 ) {
@@ -7935,28 +7942,43 @@ function createThinkfsStructureCapture(
 		device,
 		allowExternalLinks,
 	);
-	let previous: { readonly stamp: string; readonly snapshot: WorkspaceStructureSnapshot } | undefined;
+	const tracker = createDeltaTracker();
+	let previous:
+		| {
+				readonly snapshot: WorkspaceStructureSnapshot;
+				readonly listings: Map<string, ReadonlySet<string>>;
+		  }
+		| undefined;
 	return async (): Promise<WorkspaceStructureSnapshot> => {
-		const stampBefore = mutationStamp ? await mutationStamp() : undefined;
-		if (stampBefore !== undefined && previous && previous.stamp === stampBefore) {
-			return previous.snapshot;
-		}
-		const changes = (await diffChanges(getBaselineIndex?.())).filter((item) => !isSnapshotExcluded(slash(item.path)));
-		const base = getProjectedBase();
-		if (changes.length === 0) {
+		const delta = await tracker.poll(getBaselineIndex?.(), versions);
+		if (delta.kind === "unchanged") {
+			if (previous) return previous.snapshot;
+			const base = getProjectedBase();
 			const snapshot = baselineSameDevice
 				? baseline
 				: Object.freeze({ root: sandboxRoot, entries: base.entries, complete: base.complete });
-			if (stampBefore !== undefined && (await mutationStamp!()) === stampBefore) {
-				previous = { stamp: stampBefore, snapshot };
-			}
+			previous = { snapshot, listings: new Map() };
 			return snapshot;
 		}
-		const entries = LayeredMap.fork(base.entries);
+		const base = getProjectedBase();
+		const isFull = delta.kind === "full";
+		const rawPaths = isFull ? delta.changes.map((item) => item.path) : delta.paths;
+		const filteredPaths = rawPaths.filter((item) => !item || !isSnapshotExcluded(slash(item)));
+		if (!isFull && filteredPaths.length === 0 && !delta.hasDeletions && previous) {
+			return previous.snapshot;
+		}
+		if (isFull && filteredPaths.length === 0) {
+			const snapshot = baselineSameDevice
+				? baseline
+				: Object.freeze({ root: sandboxRoot, entries: base.entries, complete: base.complete });
+			previous = { snapshot, listings: new Map() };
+			return snapshot;
+		}
+		const entries = LayeredMap.fork(!isFull && previous ? previous.snapshot.entries : base.entries);
+		const listings = !isFull && previous ? new Map(previous.listings) : new Map<string, ReadonlySet<string>>();
 		const refresh = new Set<string>();
-		const listings = new Map<string, ReadonlySet<string>>();
 		let aliasesAffected = false;
-		let dirListingsChanged = false;
+		let needPrune = isFull || (!isFull && delta.hasDeletions);
 		const touchedObjects = new Set<string>();
 		const recordAliasImpact = (item: WorkspaceStructureEntry | undefined) => {
 			if (item?.kind === "file" && (item.links > 1 || Boolean(item.aliases?.length))) {
@@ -7964,12 +7986,13 @@ function createThinkfsStructureCapture(
 				if (item.object) touchedObjects.add(item.object);
 			}
 		};
-		for (const change of changes) {
-			const rel = path.normalize(change.path);
+		for (const item of filteredPaths) {
+			const rel = item ? path.normalize(item) : "";
 			for (const name of workspaceAncestors(rel)) refresh.add(name);
 		}
 		await mapFilesystem([...refresh], async (resource) => {
 			const prior = entries.get(resource);
+			const prevListing = listings.get(resource);
 			const captured = await captureFilesystemEntry(path.join(sandboxRoot, resource), "directory").catch((error) => {
 				if (!isMissing(error)) throw error;
 			});
@@ -7977,24 +8000,35 @@ function createThinkfsStructureCapture(
 				? captureWorkspaceStructureEntry(captured, resource ? [] : speculativeConfig().filesystem.excludes)
 				: undefined;
 			if (entry?.kind === "directory") {
-				listings.set(resource, new Set(captured?.entries?.map((child) => child.name)));
-				if (!prior || prior.kind !== "directory" || prior.entriesDigest !== entry.entriesDigest)
-					dirListingsChanged = true;
-			} else if (!entry && prior) {
-				dirListingsChanged = true;
+				const curListing = new Set(captured?.entries?.map((child) => child.name));
+				listings.set(resource, curListing);
+				if (!needPrune && prior?.kind === "directory" && prior.entriesDigest !== entry.entriesDigest) {
+					if (prevListing) {
+						for (const prevName of prevListing) {
+							if (!curListing.has(prevName)) {
+								needPrune = true;
+								break;
+							}
+						}
+					}
+				}
+			} else {
+				listings.delete(resource);
+				if (prior && (!entry || prior.kind === "directory")) needPrune = true;
 			}
 			recordAliasImpact(prior);
 			recordAliasImpact(entry);
 			if (entry) entries.set(resource, entry);
 			else entries.delete(resource);
 		});
-		if (dirListingsChanged) {
+		if (needPrune) {
 			for (const name of entries.keys()) {
 				for (let current = name; current; current = path.dirname(current).replace(/^\.$/, "")) {
 					const listing = listings.get(path.dirname(current).replace(/^\.$/, ""));
 					if (listing && !listing.has(path.basename(current))) {
 						recordAliasImpact(entries.get(name));
 						entries.delete(name);
+						listings.delete(name);
 						break;
 					}
 				}
@@ -8006,9 +8040,7 @@ function createThinkfsStructureCapture(
 		const snapshot = aliasesAffected
 			? workspaceStructureSnapshot(sandboxRoot, compacted, complete, undefined, allowExternalLinks)
 			: Object.freeze({ root: sandboxRoot, entries: compacted, complete });
-		if (stampBefore !== undefined && (await mutationStamp!()) === stampBefore) {
-			previous = { stamp: stampBefore, snapshot };
-		}
+		previous = { snapshot, listings };
 		return snapshot;
 	};
 }
