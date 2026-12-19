@@ -4911,7 +4911,7 @@ export class WorkspaceSandboxService {
 				initialStructure = readyLive.initialStructure;
 				clock =
 					overlay.driver === "thinkfs"
-						? { path: processRoot, links: 0 as const, roots: [processRoot, overlay.sharedDir] }
+						? { path: overlay.sharedDir, links: 0 as const, roots: [overlay.sharedDir] }
 						: { path: overlay.upperRoot, links: 0 as const, roots: [overlay.upperRoot, overlay.workRoot] };
 				sourceChanges = () => versions.changesSince(claimed ? claimed.cursor : cursor);
 				if (claimed || (!nextDirectories && reuseWatcher && activeBaseline))
@@ -4972,7 +4972,7 @@ export class WorkspaceSandboxService {
 				options.signal?.throwIfAborted();
 				clock = overlay
 					? overlay.driver === "thinkfs"
-						? { path: processRoot, links: 0 as const, roots: [processRoot, overlay.sharedDir] }
+						? { path: overlay.sharedDir, links: 0 as const, roots: [overlay.sharedDir] }
 						: {
 								path: overlay.upperRoot,
 								links: 0 as const,
