@@ -3337,76 +3337,88 @@ export class LinuxProcessReuseBackend {
 							(event): event is Extract<(typeof certificate.result.journal)[number], { kind: "workspace" }> =>
 								event.kind === "workspace",
 						);
-						const startedAt = Date.now();
-						const replayedObserved = new Map<string, WorkspaceObservedAccess>();
-						for (const dependency of certificate.dependencyCertificate.dependencies) {
-							if (!("path" in dependency) || !pathContains(session.sourceRoot, dependency.path)) continue;
-							const rel = slash(path.relative(session.sourceRoot, dependency.path));
-							const noFollow =
-								dependency.kind === "symlink" ||
-								(dependency.kind === "metadata" && !dependency.followSymlinks);
-							const isDir =
-								(dependency.kind === "directory" && dependency.entriesDigest !== undefined) ||
-								dependency.kind === "metadata";
-							mergeObservedAccess(replayedObserved, rel, {
-								...(noFollow ? { noFollowAt: startedAt } : { followAt: startedAt }),
-								...(isDir ? (noFollow ? { dirNoFollowAt: startedAt } : { dirFollowAt: startedAt }) : {}),
-							});
-						}
 						const replayedWsEvents = workspaceEvents.filter((event) => pathContains(session.sourceRoot, event.path));
-						const replayedPlainPaths = replayedWsEvents
-							.filter((event) => event.before.kind !== "symlink" && event.after.kind !== "symlink")
-							.flatMap((event) => [event.path, session.projection.toPhysical(event.path)!]);
-						const replayedSymlinkWrites: TracedWrite[] = replayedWsEvents
-							.filter((event) => event.before.kind === "symlink" || event.after.kind === "symlink")
-							.map((event) => ({
-								at: startedAt,
-								opened: true,
-								naming: "symlink" as const,
-								followFinal: [false, false],
-								paths: [event.path, session.projection.toPhysical(event.path)!],
-							}));
-						const writer: SessionWriter = {
-							id: `${session.token}:${requestID}`,
-							owner: session.token,
-							order: ++sessionWriterSequence,
-							startedAt,
-							replayed: true,
-							outputEndpoints:
-								output.some((item) => item.data.length > 0) || Boolean(certificate.result.outputStatusFlags)
-									? domain?.endpoints
-									: [],
-							pid: domain?.pid,
-							evidence: certificate.dependencyCertificate,
-							external: workspaceEvents
-								.filter((event) => !pathContains(session.sourceRoot, event.path))
-								.map((event) => event.path),
-							written: replayedWsEvents.map((event) => slash(path.relative(session.sourceRoot, event.path))),
-							workspaceWrites: replayedWsEvents.map((event) => ({
-								operands: [{ path: slash(path.relative(session.sourceRoot, event.path)), followFinal: false }],
-								...(event.before.kind === "symlink" || event.after.kind === "symlink"
-									? { naming: "symlink" as const }
-									: {}),
-							})),
-							trace: {
-								kind: "settled",
-								writes: [
-									...(replayedPlainPaths.length
-										? [
-												{
-													at: startedAt,
-													opened: true,
-													followFinal: replayedPlainPaths.map(() => false),
-													paths: replayedPlainPaths,
-												},
-											]
-										: []),
-									...replayedSymlinkWrites,
-								],
-							},
-							observed: replayedObserved,
+						const tracePathsForEvent = (event: (typeof workspaceEvents)[number]): string[] => {
+							const physical = pathContains(session.sourceRoot, event.path)
+								? session.projection.toPhysical(event.path)
+								: undefined;
+							return physical && physical !== event.path ? [event.path, physical] : [event.path];
 						};
 						const commit = async () => {
+							const startedAt = Date.now();
+							const replayedObserved = new Map<string, WorkspaceObservedAccess>();
+							for (const dependency of certificate.dependencyCertificate.dependencies) {
+								if (!("path" in dependency) || !pathContains(session.sourceRoot, dependency.path)) continue;
+								const rel = slash(path.relative(session.sourceRoot, dependency.path));
+								const noFollow =
+									dependency.kind === "symlink" ||
+									(dependency.kind === "metadata" && !dependency.followSymlinks);
+								const isDir =
+									(dependency.kind === "directory" && dependency.entriesDigest !== undefined) ||
+									dependency.kind === "metadata";
+								mergeObservedAccess(replayedObserved, rel, {
+									...(noFollow ? { noFollowAt: startedAt } : { followAt: startedAt }),
+									...(isDir ? (noFollow ? { dirNoFollowAt: startedAt } : { dirFollowAt: startedAt }) : {}),
+								});
+							}
+							const replayedPlainPaths = workspaceEvents
+								.filter((event) => event.before.kind !== "symlink" && event.after.kind !== "symlink")
+								.flatMap(tracePathsForEvent);
+							const replayedSymlinkWrites: TracedWrite[] = workspaceEvents
+								.filter((event) => event.before.kind === "symlink" || event.after.kind === "symlink")
+								.map((event) => {
+									const eventPaths = tracePathsForEvent(event);
+									return {
+										at: startedAt,
+										endAt: Infinity,
+										opened: false,
+										naming: "symlink" as const,
+										followFinal: eventPaths.map(() => false),
+										paths: eventPaths,
+									};
+								});
+							const replayedWrites: TracedWrite[] = [
+								...(replayedPlainPaths.length
+									? [
+											{
+												at: startedAt,
+												endAt: Infinity,
+												opened: false,
+												followFinal: replayedPlainPaths.map(() => false),
+												paths: replayedPlainPaths,
+											},
+										]
+									: []),
+								...replayedSymlinkWrites,
+							];
+							const writer: SessionWriter = {
+								id: `${session.token}:${requestID}`,
+								owner: session.token,
+								order: ++sessionWriterSequence,
+								startedAt,
+								replayed: true,
+								outputEndpoints:
+									output.some((item) => item.data.length > 0) || Boolean(certificate.result.outputStatusFlags)
+										? domain?.endpoints
+										: [],
+								pid: domain?.pid,
+								evidence: certificate.dependencyCertificate,
+								external: workspaceEvents
+									.filter((event) => !pathContains(session.sourceRoot, event.path))
+									.map((event) => event.path),
+								written: replayedWsEvents.map((event) => slash(path.relative(session.sourceRoot, event.path))),
+								workspaceWrites: replayedWsEvents.map((event) => ({
+									operands: [{ path: slash(path.relative(session.sourceRoot, event.path)), followFinal: false }],
+									...(event.before.kind === "symlink" || event.after.kind === "symlink"
+										? { naming: "symlink" as const }
+										: {}),
+								})),
+								trace: {
+									kind: "settled",
+									writes: replayedWrites,
+								},
+								observed: replayedObserved,
+							};
 							this.trackReplayedCommandConsumer(commandKey, session);
 							registerSessionWriter(session, writer);
 							await replay
@@ -3422,7 +3434,12 @@ export class LinuxProcessReuseBackend {
 									},
 								)
 								.finally(() => {
-									writer.endedAt = Date.now();
+									const endedAt = Date.now();
+									writer.endedAt = endedAt;
+									writer.trace = {
+										kind: "settled",
+										writes: replayedWrites.map((write) => ({ ...write, endAt: endedAt })),
+									};
 								});
 							if (outlet) this.add(session, "wholeCommandHits");
 							else this.recordHit(acquired.producer?.scope, acquired.joined, session);
@@ -7202,7 +7219,9 @@ async function privateInterference(
 				tail.unsafe ||
 				writesWithin(
 					tail.writes.filter(
-						(write) => !processes.has(write.pid!) && (!write.paths || write.at >= since || write.mapped),
+						(write) =>
+							!processes.has(write.pid!) &&
+							(!write.paths || Math.max(write.at, write.endAt ?? write.at) >= since || write.mapped),
 					),
 					targets,
 					since,
