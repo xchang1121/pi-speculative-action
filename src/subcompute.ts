@@ -117,6 +117,16 @@ type SubcomputeScope = {
 	state: SubcomputeScopeState;
 	retained: number;
 	releasePending?: boolean;
+	channel?: ControlledSubcomputeChannel;
+};
+type ControlledSubcomputeChannel = {
+	readonly socket: string;
+	readonly identity: string;
+	readonly readOnlyDirectories: readonly string[];
+	readonly environment: (base: Readonly<Record<string, string | undefined>>) => Record<string, string>;
+	readonly retain: () => () => void;
+	readonly validate: () => Promise<void>;
+	readonly observe: (observation: ExecutionObservation) => Promise<ExecutionObservation>;
 };
 const channels = new Map<string, SubcomputeScope>();
 function adapterEnvironment(scope: SubcomputeScope, base: Readonly<Record<string, string | undefined>>) {
@@ -124,11 +134,13 @@ function adapterEnvironment(scope: SubcomputeScope, base: Readonly<Record<string
 	for (const runtime of scope.runtimes) Object.assign(variables, runtime.environment({ ...base, ...variables }));
 	return variables;
 }
-export function controlledSubcomputeChannel(environment: Readonly<Record<string, string | undefined>>) {
+export function controlledSubcomputeChannel(
+	environment: Readonly<Record<string, string | undefined>>,
+): ControlledSubcomputeChannel | undefined {
 	const token = environment.PI_SUBCOMPUTE_CONTEXT;
 	const scope = token ? channels.get(token) : undefined;
 	if (!scope || scope.socket !== environment.PI_SUBCOMPUTE_SOCKET) return undefined;
-	return {
+	return (scope.channel ??= {
 		socket: scope.socket,
 		identity: scope.identity,
 		readOnlyDirectories: [...new Set(scope.runtimes.flatMap((runtime) => runtime.readOnlyDirectories))],
@@ -170,7 +182,7 @@ export function controlledSubcomputeChannel(environment: Readonly<Record<string,
 				}
 			return { ...observation, paths: [...observation.paths, ...paths] };
 		},
-	};
+	});
 }
 /** Add these variables to an explicitly controlled child launch. */
 export async function subcomputeEnvironment(): Promise<Readonly<Record<string, string>>> {

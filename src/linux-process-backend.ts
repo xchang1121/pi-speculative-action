@@ -6226,9 +6226,10 @@ async function captureDependencies(
 				Boolean(session.gitDirectory && pathContains(session.gitDirectory, dependency.path)))
 		) {
 			const accepted = acceptedReplayTaints();
-			if (accepted.includes("clock") && accepted.includes("confinement_observation")) {
+			const since = privateBefore?.startedAt ?? session.sealing.privateSince;
+			if (since && accepted.includes("clock") && accepted.includes("confinement_observation")) {
 				const hostDir = await hostInput(dependency.path, true);
-				if (hostDir?.info.isDirectory()) {
+				if (hostDir?.info.isDirectory() && settledFilesystemStat(hostDir.info, since, dependency.path)) {
 					taints.add("clock");
 					taints.add("confinement_observation");
 					return {
