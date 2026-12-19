@@ -2111,7 +2111,10 @@ export class LinuxProcessReuseBackend {
 			: undefined;
 	}
 	async open(
-		input: Pick<ExecutionResourceContext, "onOperationAdopted" | "acceptOperationScope" | "onUnadoptable" | "onActorWait" | "onActiveWaiters"> & {
+		input: Pick<
+			ExecutionResourceContext,
+			"onOperationAdopted" | "acceptOperationScope" | "onUnadoptable" | "onActorWait" | "onActiveWaiters" | "onExternalReleased"
+		> & {
 			readonly adoptable?: boolean;
 			readonly inputs?: ResourceObjectInputs;
 			readonly takeInputs?: () => ResourceObjectInputs | undefined;
@@ -2124,6 +2127,37 @@ export class LinuxProcessReuseBackend {
 	): Promise<LinuxProcessSession> {
 		return this.withProducer(async (): Promise<LinuxProcessSession> => {
 			const { session, ready, readyAt, controller } = await this.allocateSession(input);
+			const externalReleased = Promise.withResolvers<void>();
+			let externalReleaseSettled = false;
+			let externalReleaseTimer: ReturnType<typeof setTimeout> | undefined;
+			const settleExternalReleased = () => {
+				if (externalReleaseSettled) return;
+				externalReleaseSettled = true;
+				if (externalReleaseTimer) {
+					clearTimeout(externalReleaseTimer);
+					externalReleaseTimer = undefined;
+				}
+				externalReleased.resolve();
+			};
+			const startExternalReleaseMonitor = () => {
+				if (externalReleaseSettled) return;
+				if (!controller.signal.aborted) controller.abort(new Error("Linux process session aborted"));
+				const poll = () => {
+					if (externalReleaseSettled) return;
+					const status = session.domain.kill();
+					if (!status.ok) return;
+					if (!status.populated) {
+						settleExternalReleased();
+						return;
+					}
+					externalReleaseTimer = setTimeout(poll, speculativeConfig().nativeBuild.domainPollMs);
+					externalReleaseTimer.unref?.();
+				};
+				poll();
+			};
+			if (input.signal?.aborted) startExternalReleaseMonitor();
+			else input.signal?.addEventListener("abort", startExternalReleaseMonitor, { once: true });
+			input.onExternalReleased?.(() => externalReleased.promise);
 			type SessionPhase =
 				| { readonly kind: "idle" }
 				| { readonly kind: "active"; readonly boundary: "tool" | "operation" }
@@ -2444,9 +2478,11 @@ export class LinuxProcessReuseBackend {
 								clearExecutionState();
 							}
 						} finally {
+							input.signal?.removeEventListener("abort", startExternalReleaseMonitor);
 							try {
 								await session.resources.dispose();
 							} finally {
+								settleExternalReleased();
 								this.producers--;
 							}
 						}

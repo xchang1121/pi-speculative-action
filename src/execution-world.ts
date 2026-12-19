@@ -751,6 +751,8 @@ export interface ExecutionResourceContext {
 		hasActiveWaiters: () => boolean,
 		onDrained?: (listener: () => void) => () => void,
 	) => void;
+	/** Optional lifecycle hook: resolves once an aborted run has closed new joins and confirmed zero live domain processes. */
+	readonly onExternalReleased?: (wait: () => Promise<void>) => void;
 }
 /** Input-only owners omit output and can serve proven queries, never the source action's result or effects. */
 export type WorldOutput<Output> =

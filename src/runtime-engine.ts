@@ -331,6 +331,7 @@ interface Entry<Output> extends CandidateStoreEntry {
 	lateBoostCleanups?: Map<AbortController, () => void>;
 	hasActiveWaiters?: () => boolean;
 	stopWaitersWatch?: () => void;
+	externalReleased?: () => Promise<void>;
 	liveWatch?: () => void;
 	disposed?: boolean;
 	inputSource?: object;
@@ -993,6 +994,9 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 										if (entry.phase === "running") this.releaseUnreferenced(entry);
 									});
 								},
+								onExternalReleased: (wait) => {
+									entry.externalReleased = wait;
+								},
 							},
 							parent,
 						),
@@ -1044,6 +1048,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 				entry.stopWaitersWatch?.();
 				entry.stopWaitersWatch = undefined;
 				entry.hasActiveWaiters = undefined;
+				entry.externalReleased = undefined;
 				entry.inputSource = undefined;
 				inputs.release();
 			}
@@ -1463,108 +1468,138 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 						if (hit) return { status: "completed", ...hit };
 						signal.throwIfAborted();
 					}
-					const existing = this.pool
-						.lookup(key, false)
-						.find(
-							({ entry }) =>
-								entry.parent === base &&
-								entry.work.execution.status === "running" &&
-								!entry.work.controller.signal.aborted &&
-								!entry.partialOnly &&
-								entry.route.fingerprint === route.fingerprint,
-						)?.entry;
+					const findRunning = () =>
+						this.pool
+							.lookup(key, false)
+							.find(
+								({ entry }) =>
+									entry.parent === base &&
+									entry.work.execution.status === "running" &&
+									!entry.work.controller.signal.aborted &&
+									!entry.partialOnly &&
+									entry.route.fingerprint === route.fingerprint,
+							)?.entry;
+					let existing = findRunning();
 					let entry = existing;
 					if (!entry) {
-						if (options.admitSignal?.aborted) return { status: "cancelled", reason: "released" };
-						if (!base && route.reuse === "exclusive_branch" && this.isActorActive(key.key, checkPending))
-							return { status: "rejected", reason: "actor_executing" };
-						if (this.atCapacity()) {
-							const capacityController = new AbortController();
-							capacityAbort = () => capacityController.abort();
-							try {
-								while (this.atCapacity()) {
-									if (capacityController.signal.aborted)
-										return { status: "rejected", reason: "concurrency_limit" };
-									const victims: Entry<Output>[] = [];
-									for (const other of this.running) {
-										if (
-											!other.pins &&
-											!other.handles.size &&
-											!this.hasParentUsers(other) &&
-											(other.partialOnly ||
+						const supersededReleased = new Set<Entry<Output>>();
+						while (!entry) {
+							if (options.admitSignal?.aborted) return { status: "cancelled", reason: "released" };
+							if (!base && route.reuse === "exclusive_branch" && this.isActorActive(key.key, checkPending))
+								return { status: "rejected", reason: "actor_executing" };
+							if (this.atCapacity()) {
+								const capacityController = new AbortController();
+								capacityAbort = () => capacityController.abort();
+								try {
+									while (this.atCapacity()) {
+										if (capacityController.signal.aborted)
+											return { status: "rejected", reason: "concurrency_limit" };
+										const victims: Entry<Output>[] = [];
+										const fallbackVictims: Entry<Output>[] = [];
+										for (const other of this.running) {
+											if (other.pins || other.handles.size || this.hasParentUsers(other)) continue;
+											if (
+												other.partialOnly ||
 												other.unadoptable ||
-												(other.route.reuse === "exclusive_branch" && other.hasActiveWaiters?.() !== true))
-										) {
-											victims.push(other);
+												(other.route.reuse === "exclusive_branch" && other.hasActiveWaiters?.() !== true)
+											) {
+												victims.push(other);
+											} else if (other.route.reuse === "shared_result") {
+												fallbackVictims.push(other);
+											}
 										}
-									}
-									if (!victims.length) return { status: "rejected", reason: "concurrency_limit" };
-									for (const victim of victims) {
-										if (!victim.work.controller.signal.aborted) victim.work.controller.abort();
-									}
-									let wake: (() => void) | undefined;
-									const slotWait = new Promise<void>((resolve) => {
-										wake = () => {
+										const chosen = victims.length ? victims : fallbackVictims;
+										if (!chosen.length) return { status: "rejected", reason: "concurrency_limit" };
+										for (const victim of chosen) {
+											if (!victim.work.controller.signal.aborted) victim.work.controller.abort();
+										}
+										let wake: (() => void) | undefined;
+										const slotWait = new Promise<void>((resolve) => {
+											wake = () => {
+												if (wake) this.capacityWaiters.delete(wake);
+												resolve();
+											};
+											this.capacityWaiters.add(wake);
+											if (!this.atCapacity()) wake();
+										});
+										const drainSignal = options.admitSignal
+											? AbortSignal.any([signal, options.admitSignal, capacityController.signal])
+											: AbortSignal.any([signal, capacityController.signal]);
+										try {
+											await waitForCompletion(
+												Promise.race([slotWait, ...chosen.map((victim) => victim.work.completion)]),
+												drainSignal,
+											);
+										} finally {
 											if (wake) this.capacityWaiters.delete(wake);
-											resolve();
-										};
-										this.capacityWaiters.add(wake);
-										if (!this.atCapacity()) wake();
-									});
-									const drainSignal = options.admitSignal
-										? AbortSignal.any([signal, options.admitSignal, capacityController.signal])
-										: AbortSignal.any([signal, capacityController.signal]);
-									try {
-										await waitForCompletion(
-											Promise.race([slotWait, ...victims.map((victim) => victim.work.completion)]),
-											drainSignal,
-										);
-									} finally {
-										if (wake) this.capacityWaiters.delete(wake);
+										}
+										signal.throwIfAborted();
+										if (options.admitSignal?.aborted) return { status: "cancelled", reason: "released" };
+										if (capacityController.signal.aborted)
+											return { status: "rejected", reason: "concurrency_limit" };
+										if (!base && route.reuse === "exclusive_branch" && this.isActorActive(key.key, checkPending))
+											return { status: "rejected", reason: "actor_executing" };
 									}
-									signal.throwIfAborted();
-									if (options.admitSignal?.aborted) return { status: "cancelled", reason: "released" };
-									if (capacityController.signal.aborted)
-										return { status: "rejected", reason: "concurrency_limit" };
-									if (!base && route.reuse === "exclusive_branch" && this.isActorActive(key.key, checkPending))
-										return { status: "rejected", reason: "actor_executing" };
+								} finally {
+									capacityAbort = undefined;
 								}
-							} finally {
-								capacityAbort = undefined;
+								existing = findRunning();
+								if (existing) {
+									entry = existing;
+									break;
+								}
 							}
-						}
-						if (!base && route.reuse === "exclusive_branch") {
-							const superseded: Entry<Output>[] = [];
-							for (const other of [...this.running]) {
-								if (this.effectiveParent(other) || other.route.reuse !== "exclusive_branch") continue;
-								if (other.work.controller.signal.aborted) {
-									superseded.push(other);
+							if (!base && route.reuse === "exclusive_branch") {
+								const superseded: Entry<Output>[] = [];
+								for (const other of [...this.running]) {
+									if (
+										supersededReleased.has(other) ||
+										this.effectiveParent(other) ||
+										other.route.reuse !== "exclusive_branch"
+									)
+										continue;
+									if (other.work.controller.signal.aborted) {
+										superseded.push(other);
+										continue;
+									}
+									if (
+										!other.pins &&
+										!other.handles.size &&
+										!this.hasParentUsers(other) &&
+										other.hasActiveWaiters?.() !== true
+									) {
+										other.work.controller.abort();
+										superseded.push(other);
+									}
+								}
+								if (superseded.length) {
+									const drainSignal = options.admitSignal
+										? AbortSignal.any([signal, options.admitSignal])
+										: signal;
+									await waitForCompletion(
+										Promise.allSettled(
+											superseded.map((other) =>
+												other.externalReleased
+													? Promise.race([other.externalReleased(), other.work.completion])
+													: other.work.completion,
+											),
+										),
+										drainSignal,
+									);
+									signal.throwIfAborted();
+									for (const other of superseded) supersededReleased.add(other);
+									existing = findRunning();
+									if (existing) {
+										entry = existing;
+										break;
+									}
 									continue;
 								}
-								if (
-									!other.pins &&
-									!other.handles.size &&
-									!this.hasParentUsers(other) &&
-									other.hasActiveWaiters?.() !== true
-								) {
-									other.work.controller.abort();
-									superseded.push(other);
-								}
 							}
-							if (superseded.length) {
-								const drainSignal = options.admitSignal
-									? AbortSignal.any([signal, options.admitSignal])
-									: signal;
-								await waitForCompletion(
-									Promise.allSettled(superseded.map((other) => other.work.completion)),
-									drainSignal,
-								);
-								signal.throwIfAborted();
-								if (options.admitSignal?.aborted) return { status: "cancelled", reason: "released" };
-								if (this.isActorActive(key.key, checkPending))
-									return { status: "rejected", reason: "actor_executing" };
-							}
+							break;
 						}
+					}
+					if (!entry) {
 						entry = this.makeEntry(call, key, route, id);
 						entry.parent = base;
 						this.pool.insert(entry, this.effectiveParent(entry)?.id);
