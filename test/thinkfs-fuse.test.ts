@@ -138,4 +138,98 @@ describe("ThinkFS FUSE + identity-blocks fallback driver", () => {
 		expect(stBase.nlink).toBe(2);
 		expect(await readlink(path.join(repo, "link.o"))).toBe("base.o");
 	});
+
+	it("parses ThinkFS shared/journal directly and falls back cleanly on directory rename", async ({ skip }) => {
+		const registry = new ThinkfsCapabilityRegistry();
+		const manager = new ThinkfsStoreManager(registry);
+		await using _cleanup = onExit(async () => {
+			await manager.dispose();
+			registry.dispose();
+		});
+		const cap = await registry.capability();
+		if (!cap.available) return skip(cap.detail);
+
+		const root = await mkdtemp(path.join(os.tmpdir(), "pi-thinkfs-journal-"));
+		const sourceRoot = path.join(root, "source");
+		const privateRoot = path.join(root, "private");
+		await Promise.all([mkdir(path.join(sourceRoot, "sub"), { recursive: true }), mkdir(privateRoot)]);
+		await using _rm = onExit(async () => rm(root, { recursive: true, force: true }));
+		await writeFile(path.join(sourceRoot, "a.txt"), "v1\n", "utf8");
+		await writeFile(path.join(sourceRoot, "sub", "b.txt"), "v1\n", "utf8");
+
+		const byHostIno = new Map<bigint, { readonly paths: string[]; readonly isDir: boolean }>();
+		for (const rel of ["", "sub", "a.txt", "sub/b.txt"]) {
+			const st = await lstat(rel ? path.join(sourceRoot, rel) : sourceRoot, { bigint: true });
+			byHostIno.set(st.ino, { paths: [rel], isDir: st.isDirectory() });
+		}
+		const mounted = await manager.mountBranch({ sourceRoot, privateRoot, needsInit: true });
+		await using _mount = onExit(async () => mounted.close());
+
+		await writeFile(path.join(mounted.root, "a.txt"), "v2\n", "utf8");
+		await writeFile(path.join(mounted.root, "new.txt"), "created\n", "utf8");
+		await symlink("new.txt", path.join(mounted.root, "sym.txt"));
+		const fast = await mounted.diffChanges({ byHostIno });
+		const fastPaths = new Set(fast.map((item) => item.path));
+		expect(fastPaths.has("a.txt")).toBe(true);
+		expect(fastPaths.has("new.txt")).toBe(true);
+		expect(fastPaths.has("sym.txt")).toBe(true);
+
+		// Renaming a baseline directory forces CLI diff fallback so descendant paths are enumerated completely.
+		const { rename } = await import("node:fs/promises");
+		await rename(path.join(mounted.root, "sub"), path.join(mounted.root, "sub2"));
+		const afterRename = await mounted.diffChanges({ byHostIno });
+		const renamePaths = new Set(afterRename.map((item) => item.path));
+		expect(renamePaths.has("sub/b.txt")).toBe(true);
+		expect(renamePaths.has("sub2/b.txt")).toBe(true);
+	});
+
+	it("syncs ThinkFS baseline incrementally via checkpoint and reflects edits in new branches", async ({ skip }) => {
+		const sandbox = new WorkspaceSandboxService();
+		await using _cleanup = onExit(async () => sandbox.dispose());
+		const qualified = await sandbox.qualify({ driver: "thinkfs" });
+		if (qualified.driver !== "thinkfs") return skip("ThinkFS FUSE driver unavailable in this environment");
+
+		const root = await mkdtemp(path.join(os.tmpdir(), "pi-thinkfs-inc-"));
+		const repo = path.join(root, "repo");
+		await mkdir(repo);
+		await using _rm = onExit(async () => rm(root, { recursive: true, force: true }));
+		await writeFile(path.join(repo, "keep.txt"), "keep\n", "utf8");
+		await writeFile(path.join(repo, "edit.txt"), "v1\n", "utf8");
+		await writeFile(path.join(repo, "drop.txt"), "gone\n", "utf8");
+
+		await sandbox.prepare(repo, { driver: "thinkfs", liveLower: true });
+		const snap1 = await sandbox.capture({
+			cwd: repo,
+			driver: "thinkfs",
+			liveLower: true,
+			execute: async (ws) => {
+				expect(await readText(ws.sandboxRoot, "edit.txt")).toBe("v1\n");
+				return { result: { content: [], details: {} }, isError: false };
+			},
+		});
+		await snap1.dispose?.();
+
+		// Mutate host workspace (edit, add, delete) and verify incremental ThinkFS checkpoint catches all three.
+		await writeFile(path.join(repo, "edit.txt"), "v2-updated\n", "utf8");
+		await writeFile(path.join(repo, "added.txt"), "brand-new\n", "utf8");
+		await rm(path.join(repo, "drop.txt"));
+
+		const snap2 = await sandbox.capture({
+			cwd: repo,
+			driver: "thinkfs",
+			liveLower: true,
+			execute: async (ws) => {
+				expect(await readText(ws.sandboxRoot, "keep.txt")).toBe("keep\n");
+				expect(await readText(ws.sandboxRoot, "edit.txt")).toBe("v2-updated\n");
+				expect(await readText(ws.sandboxRoot, "added.txt")).toBe("brand-new\n");
+				await expect(lstat(path.join(ws.sandboxRoot, "drop.txt"))).rejects.toThrow();
+				await writeFile(path.join(ws.sandboxRoot, "edit.txt"), "v3-spec\n", "utf8");
+				return { result: { content: [], details: {} }, isError: false };
+			},
+		});
+		expect(snap2.changes.some((c) => c.resource === "edit.txt")).toBe(true);
+		await sandbox.commitDelta({ changes: snap2.changes, output: snap2.output });
+		await snap2.dispose?.();
+		expect(await readText(repo, "edit.txt")).toBe("v3-spec\n");
+	});
 });

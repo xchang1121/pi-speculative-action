@@ -111,9 +111,32 @@ import {
 	ThinkfsStoreManager,
 	type ThinkfsCapabilityOptions,
 	type ThinkfsDiffChange,
+	type ThinkfsJournalBaselineIndex,
 	type ThinkfsMount,
 } from "./thinkfs-fuse.ts";
 type MountedLiveOverlay = LinuxOverlayfsMount | ThinkfsMount;
+const thinkfsJournalBaselineCache = new WeakMap<ReadonlyMap<string, BigIntStats>, ThinkfsJournalBaselineIndex>();
+function getThinkfsJournalBaselineIndex(
+	original: ReadonlyMap<string, BigIntStats> | undefined,
+): ThinkfsJournalBaselineIndex | undefined {
+	if (!original) return undefined;
+	let cached = thinkfsJournalBaselineCache.get(original);
+	if (!cached) {
+		const byHostIno = new Map<bigint, { readonly paths: string[]; isDir: boolean }>();
+		for (const [rel, st] of original) {
+			const existing = byHostIno.get(st.ino);
+			if (existing) {
+				existing.paths.push(rel);
+				if (st.isDirectory()) existing.isDir = true;
+			} else {
+				byHostIno.set(st.ino, { paths: [rel], isDir: st.isDirectory() });
+			}
+		}
+		cached = { byHostIno };
+		thinkfsJournalBaselineCache.set(original, cached);
+	}
+	return cached;
+}
 interface LiveOverlayMountOptions extends LinuxOverlayfsOptions, ThinkfsCapabilityOptions {
 	readonly driver?: "overlayfs" | "thinkfs";
 }
@@ -1504,7 +1527,7 @@ export interface SandboxWorkspaceObservation {
 		readonly baseline: WorkspaceStructureSnapshot;
 		readonly preserveHardlinks?: boolean;
 		readonly mutationStamp?: () => Promise<string | undefined>;
-		readonly diffChanges?: () => Promise<readonly ThinkfsDiffChange[]>;
+		readonly diffChanges?: (baselineIndex?: ThinkfsJournalBaselineIndex) => Promise<readonly ThinkfsDiffChange[]>;
 	};
 	readonly clock: {
 		readonly path: string;
@@ -1580,7 +1603,13 @@ function createWorkspaceObservation(
 			const overlay =
 				data.overlay &&
 				(data.overlay.diffChanges
-					? createThinkfsStructureCapture(data.sandboxRoot, data.overlay, data.overlay.diffChanges, Boolean(data.liveLower))
+					? createThinkfsStructureCapture(
+							data.sandboxRoot,
+							data.overlay,
+							data.overlay.diffChanges,
+							Boolean(data.liveLower),
+							() => getThinkfsJournalBaselineIndex(data.liveOriginal),
+						)
 					: createOverlayStructureCapture(data.sandboxRoot, data.overlay, versions, Boolean(data.liveLower)));
 			const capture = overlay ?? (() => retained.capture());
 			retainedStructure = capture;
@@ -1719,7 +1748,7 @@ function createWorkspaceObservation(
 	return workspace;
 }
 async function captureSandboxStructure(
-	data: Pick<SandboxWorkspaceObservation, "sandboxRoot" | "overlay" | "clock" | "liveLower">,
+	data: Pick<SandboxWorkspaceObservation, "sandboxRoot" | "overlay" | "clock" | "liveLower" | "liveOriginal">,
 	fence = false,
 	signal?: AbortSignal,
 	view?: FilesystemReadView,
@@ -1727,7 +1756,13 @@ async function captureSandboxStructure(
 	signal?.throwIfAborted();
 	const snapshot = await (data.overlay
 		? data.overlay.diffChanges
-			? createThinkfsStructureCapture(data.sandboxRoot, data.overlay, data.overlay.diffChanges, Boolean(data.liveLower))()
+			? createThinkfsStructureCapture(
+					data.sandboxRoot,
+					data.overlay,
+					data.overlay.diffChanges,
+					Boolean(data.liveLower),
+					() => getThinkfsJournalBaselineIndex(data.liveOriginal),
+				)()
 			: createOverlayStructureCapture(data.sandboxRoot, data.overlay, undefined, Boolean(data.liveLower))()
 		: captureWorkspaceStructure(data.sandboxRoot, {
 				maxFiles: speculativeConfig().filesystem.maxTreeEntries,
@@ -3137,6 +3172,7 @@ export class WorkspaceSandboxService {
 				overlayRootStat,
 				atimeShield?.paths,
 				driver === "thinkfs" && !overlay.preservesHardlinks,
+				overlay.driver === "thinkfs" ? overlay.adjustedPaths : undefined,
 			))
 		)
 			return undefined;
@@ -3188,10 +3224,14 @@ export class WorkspaceSandboxService {
 			knownSourceStats,
 		);
 		if (signal?.aborted) return undefined;
-		const extraPhysicalRows =
-			thinkfsPhysical && !base.overlay.preservesHardlinks
-				? collectThinkfsHardlinkStats(base.overlay.root, input.original)
-				: undefined;
+		const extraPhysicalRows = thinkfsPhysical
+			? collectThinkfsAdjustedStats(
+					base.overlay.root,
+					input.original,
+					!base.overlay.preservesHardlinks,
+					base.overlay.driver === "thinkfs" ? base.overlay.adjustedPaths : undefined,
+				)
+			: undefined;
 		const metadata = await preserveLiveOverlayMetadata(
 			sourceRoot,
 			base.overlay.root,
@@ -3218,6 +3258,7 @@ export class WorkspaceSandboxService {
 			preseeded?.stats,
 			preseeded?.synthesizedShield,
 			signal,
+			extraPhysicalRows,
 		);
 		if (preseeded?.hasUpper && base.overlay.driver !== "thinkfs") {
 			initialStructure = await createOverlayStructureCapture(
@@ -3500,7 +3541,10 @@ export class WorkspaceSandboxService {
 				else this.stagedOverlays.delete(watchKey);
 			}
 		}
-		const maxStaged = overlayOpts.driver === "thinkfs" ? 1 : SANDBOX_MAX_BASELINES;
+		const maxStaged =
+			overlayOpts.driver === "thinkfs"
+				? Math.min(SANDBOX_MAX_BASELINES, Math.max(1, speculativeConfig().filesystem.thinkfsMaxFuseMounts))
+				: SANDBOX_MAX_BASELINES;
 		const maxStagers = Math.min(2, maxStaged);
 		const ready = this.stagedOverlays.get(watchKey)?.length ?? 0;
 		let active = this.stagingInFlight.get(watchKey) ?? 0;
@@ -3836,12 +3880,6 @@ export class WorkspaceSandboxService {
 			}
 			const overlayOpts = this.liveOverlayOptions.get(watchKey);
 			const useThinkfs = overlayOpts?.driver === "thinkfs";
-			// Import/sync ThinkFS before capturing host baseline stats so relatime updates from
-			// ThinkFS's own tree read are reflected in the baseline lstat snapshot.
-			if (useThinkfs) {
-				await this.thinkfsManager.syncBaseline(sourceRoot, overlayOpts, undefined, true, signal);
-				signal?.throwIfAborted();
-			}
 			if (matchesConfig && typeof scan === "object") {
 				const refreshed = await withFilesystemReadView(undefined, (view) =>
 					refreshSourceBaseline(
@@ -3860,34 +3898,51 @@ export class WorkspaceSandboxService {
 					),
 				).catch(() => undefined);
 				if (refreshed) {
-					captured = refreshed.captured;
-					capturedAtMs = refreshed.capturedAtMs;
-					const patched = patchLiveOverlayCache(
-						cached.original,
-						cached.liveOverlayCache,
-						refreshed.captured,
-						refreshed.changed,
-						refreshed.removed,
-					);
-					original = patched.original;
-					liveOverlayCache = patched.cache;
-					if (cached.resolvedAtimeShield) {
-						const drained = this.invalidateStagedOverlays(watchKey);
-						if (refreshed.removed.size) await withoutForegroundPriority(() => waitForCompletion(drained, signal));
-						extendedShield = await extendSharedAtimeShield(
+					const thinkfsSynced =
+						!useThinkfs ||
+						(await this.thinkfsManager.syncBaselineIncremental(
 							sourceRoot,
-							cached.resolvedAtimeShield,
+							overlayOpts,
+							{ changed: refreshed.changed, removed: refreshed.removed },
+							undefined,
+							signal,
+						));
+					if (thinkfsSynced) {
+						captured = refreshed.captured;
+						capturedAtMs = refreshed.capturedAtMs;
+						const patched = patchLiveOverlayCache(
+							cached.original,
+							cached.liveOverlayCache,
 							refreshed.captured,
-							patched.original,
 							refreshed.changed,
 							refreshed.removed,
-							signal,
-							this.atimeShieldPool,
-						).catch(() => undefined);
+						);
+						original = patched.original;
+						liveOverlayCache = patched.cache;
+						if (cached.resolvedAtimeShield) {
+							const drained = this.invalidateStagedOverlays(watchKey);
+							if (refreshed.removed.size) await withoutForegroundPriority(() => waitForCompletion(drained, signal));
+							extendedShield = await extendSharedAtimeShield(
+								sourceRoot,
+								cached.resolvedAtimeShield,
+								refreshed.captured,
+								patched.original,
+								refreshed.changed,
+								refreshed.removed,
+								signal,
+								this.atimeShieldPool,
+							).catch(() => undefined);
+						}
 					}
 				}
 			}
 			if (!captured) {
+				// Import/sync ThinkFS before capturing host baseline stats so relatime updates from
+				// ThinkFS's own tree read are reflected in the baseline lstat snapshot.
+				if (useThinkfs) {
+					await this.thinkfsManager.syncBaseline(sourceRoot, overlayOpts, undefined, true, signal);
+					signal?.throwIfAborted();
+				}
 				capturedAtMs = Date.now();
 				captured = await new WorkspaceStructureCapture(sourceRoot, {
 					signal,
@@ -4590,11 +4645,6 @@ export class WorkspaceSandboxService {
 				registerBaselineRefresh();
 				await acquireNextBaselineCursor();
 			}
-			if (driver === "thinkfs" && live && !(baselineUsable && baselineScan === "unchanged")) {
-				registerBaselineRefresh();
-				await this.thinkfsManager.syncBaseline(sourceRoot, options, undefined, true, options.signal);
-				options.signal?.throwIfAborted();
-			}
 			if (baselineUsable && baselineScan === "unchanged") {
 				for (const pool of cachedBaseline.pools) leases.defer(pool.retain());
 				captured = cachedBaseline.captured;
@@ -4639,46 +4689,62 @@ export class WorkspaceSandboxService {
 				).catch(() => undefined);
 				options.signal?.throwIfAborted();
 				if (refreshed) {
-					captured = refreshed.captured;
-					baselineCapturedAtMs = refreshed.capturedAtMs;
-					baselineHasContent = captureContent && cachedBaseline.hasContent;
-					const patched = patchLiveOverlayCache(
-						cachedBaseline.original,
-						live ? cachedBaseline.liveOverlayCache : undefined,
-						refreshed.captured,
-						refreshed.changed,
-						refreshed.removed,
-					);
-					original = patched.original;
-					if (live) {
-						liveOverlayCache = patched.cache;
-						if (cachedBaseline.resolvedAtimeShield) {
-							const drained = this.invalidateStagedOverlays(watchKey);
-							if (refreshed.removed.size)
-								await withoutForegroundPriority(() => waitForCompletion(drained, options.signal));
-							extendedShield = await extendSharedAtimeShield(
-								sourceRoot,
-								cachedBaseline.resolvedAtimeShield,
-								refreshed.captured,
-								patched.original,
-								refreshed.changed,
-								refreshed.removed,
-								options.signal,
-								this.atimeShieldPool,
-							).catch(() => undefined);
-							options.signal?.throwIfAborted();
+					const thinkfsSynced =
+						!(driver === "thinkfs" && live) ||
+						(await this.thinkfsManager.syncBaselineIncremental(
+							sourceRoot,
+							options,
+							{ changed: refreshed.changed, removed: refreshed.removed },
+							undefined,
+							options.signal,
+						));
+					options.signal?.throwIfAborted();
+					if (thinkfsSynced) {
+						captured = refreshed.captured;
+						baselineCapturedAtMs = refreshed.capturedAtMs;
+						baselineHasContent = captureContent && cachedBaseline.hasContent;
+						const patched = patchLiveOverlayCache(
+							cachedBaseline.original,
+							live ? cachedBaseline.liveOverlayCache : undefined,
+							refreshed.captured,
+							refreshed.changed,
+							refreshed.removed,
+						);
+						original = patched.original;
+						if (live) {
+							liveOverlayCache = patched.cache;
+							if (cachedBaseline.resolvedAtimeShield) {
+								const drained = this.invalidateStagedOverlays(watchKey);
+								if (refreshed.removed.size)
+									await withoutForegroundPriority(() => waitForCompletion(drained, options.signal));
+								extendedShield = await extendSharedAtimeShield(
+									sourceRoot,
+									cachedBaseline.resolvedAtimeShield,
+									refreshed.captured,
+									patched.original,
+									refreshed.changed,
+									refreshed.removed,
+									options.signal,
+									this.atimeShieldPool,
+								).catch(() => undefined);
+								options.signal?.throwIfAborted();
+							}
 						}
+						const retainedSet = new Set<ContentChunkPool>(cachedBaseline.pools);
+						if (refreshed.usedContents && contents && !contents.closed) retainedSet.add(contents);
+						if (settledBaseline && !settledBaseline.cache.pool.closed) retainedSet.add(settledBaseline.cache.pool);
+						baselinePools = captureContent ? [...retainedSet] : [];
+						if (captureContent) for (const pool of cachedBaseline.pools) leases.defer(pool.retain());
 					}
-					const retainedSet = new Set<ContentChunkPool>(cachedBaseline.pools);
-					if (refreshed.usedContents && contents && !contents.closed) retainedSet.add(contents);
-					if (settledBaseline && !settledBaseline.cache.pool.closed) retainedSet.add(settledBaseline.cache.pool);
-					baselinePools = captureContent ? [...retainedSet] : [];
-					if (captureContent) for (const pool of cachedBaseline.pools) leases.defer(pool.retain());
 				}
 			}
 			if (!captured) {
 				registerBaselineRefresh();
 				await acquireNextBaselineCursor();
+				if (driver === "thinkfs" && live) {
+					await this.thinkfsManager.syncBaseline(sourceRoot, options, undefined, true, options.signal);
+					options.signal?.throwIfAborted();
+				}
 				if (cachedBaseline && (!live || !cachedBaseline.hasContent)) {
 					this.sourceBaselines.delete(watchKey);
 					void cachedBaseline.release().catch(() => {});
@@ -5727,6 +5793,7 @@ async function canSynthesizeLiveOverlay(
 	overlayRootStat: BigIntStats,
 	shieldedPaths?: ReadonlySet<string>,
 	skipHardlinks = false,
+	adjustedPaths?: ReadonlySet<string>,
 ): Promise<boolean> {
 	const rootStat = original.get("");
 	if (!rootStat) return false;
@@ -5737,6 +5804,7 @@ async function canSynthesizeLiveOverlay(
 			!sample &&
 			resource &&
 			!shieldedPaths?.has(resource) &&
+			!adjustedPaths?.has(resource) &&
 			(stat.isDirectory() || (stat.isFile() && (!skipHardlinks || stat.nlink === 1n)))
 		)
 			sample = [resource, stat];
@@ -5751,20 +5819,40 @@ async function canSynthesizeLiveOverlay(
 		probed.mtimeNs === sample[1].mtimeNs
 	);
 }
-function collectThinkfsHardlinkStats(
+function collectThinkfsAdjustedStats(
 	sandboxRoot: string,
 	original: ReadonlyMap<string, BigIntStats>,
+	includeHardlinks: boolean,
+	adjustedPaths?: ReadonlySet<string>,
 ): Map<string, { readonly physical: BigIntStats; readonly source: BigIntStats }> | undefined {
 	let entries: Map<string, { readonly physical: BigIntStats; readonly source: BigIntStats }> | undefined;
-	for (const [relative, source] of original) {
-		if (!relative || !source.isFile() || source.nlink <= 1n) continue;
+	const inspect = (relative: string, source: BigIntStats) => {
 		try {
 			const physical = lstatSync(path.join(sandboxRoot, relative), { bigint: true });
-			if (physical.ino !== source.ino || physical.nlink !== source.nlink) {
+			if (
+				physical.ino !== source.ino ||
+				physical.nlink !== source.nlink ||
+				physical.ctimeNs !== source.ctimeNs ||
+				physical.mtimeNs !== source.mtimeNs
+			) {
 				(entries ??= new Map()).set(relative, { physical, source });
 			}
 		} catch {
-			/* Missing or unreadable sandbox alias is verified during validation. */
+			/* Missing or unreadable sandbox entry is verified during validation. */
+		}
+	};
+	if (includeHardlinks) {
+		for (const [relative, source] of original) {
+			if (!relative || !source.isFile() || source.nlink <= 1n) continue;
+			inspect(relative, source);
+		}
+	}
+	if (adjustedPaths?.size) {
+		for (const relative of adjustedPaths) {
+			if (!relative || entries?.has(relative)) continue;
+			const source = original.get(relative);
+			if (!source) continue;
+			inspect(relative, source);
 		}
 	}
 	return entries;
@@ -6382,8 +6470,9 @@ async function preserveLiveOverlayMetadata(
 					const effectiveSource = liveSourcesByIno?.get(source.ino) ?? source;
 					const physKey = `${physical.dev}:${physical.ino}`;
 					if (physKey === rootPhysKey) continue;
-					extraMappings.set(physKey, [physical, effectiveSource, fileAtimePolicy]);
-					appendRow(physical, effectiveSource, fileAtimePolicy, source.ino);
+					const rowPolicy = effectiveSource.isDirectory() ? dirAtimePolicy : fileAtimePolicy;
+					extraMappings.set(physKey, [physical, effectiveSource, rowPolicy]);
+					appendRow(physical, effectiveSource, rowPolicy, source.ino);
 				}
 			}
 			const upperStat = pinSync ? pinSync(upperRoot) : await pin!(upperRoot);
@@ -6613,6 +6702,7 @@ async function synthesizeLiveOverlayStructure(
 	preseededBySourceIno?: ReadonlyMap<bigint, BigIntStats>,
 	synthesizedShield?: LiveOverlayAtimeShield,
 	signal?: AbortSignal,
+	extraPhysicalRows?: ReadonlyMap<string, { readonly physical: BigIntStats; readonly source: BigIntStats }>,
 ): Promise<WorkspaceStructureSnapshot> {
 	const overlayDev = overlayRootStat.dev;
 	const overlayDevStr = String(overlayDev);
@@ -6629,7 +6719,7 @@ async function synthesizeLiveOverlayStructure(
 		const source = original.get(relative);
 		const tpl = cache.digestTemplates.get(relative);
 		if (!source || !tpl) return baseline;
-		const preseeded = preseededBySourceIno?.get(source.ino);
+		const preseeded = extraPhysicalRows?.get(relative)?.physical ?? preseededBySourceIno?.get(source.ino);
 		if (preseeded) {
 			const projected = projectOverlayEntry(baseEntry, preseeded);
 			entries.set(
@@ -7835,8 +7925,9 @@ function createOverlayStructureCapture(
 function createThinkfsStructureCapture(
 	sandboxRoot: string,
 	{ baseline, device, mutationStamp }: NonNullable<SandboxWorkspaceObservation["overlay"]>,
-	diffChanges: () => Promise<readonly ThinkfsDiffChange[]>,
+	diffChanges: (baselineIndex?: ThinkfsJournalBaselineIndex) => Promise<readonly ThinkfsDiffChange[]>,
 	allowExternalLinks = false,
+	getBaselineIndex?: () => ThinkfsJournalBaselineIndex | undefined,
 ) {
 	const { baselineSameDevice, getProjectedBase } = createProjectedStructureBase(
 		sandboxRoot,
@@ -7850,7 +7941,7 @@ function createThinkfsStructureCapture(
 		if (stampBefore !== undefined && previous && previous.stamp === stampBefore) {
 			return previous.snapshot;
 		}
-		const changes = (await diffChanges()).filter((item) => !isSnapshotExcluded(slash(item.path)));
+		const changes = (await diffChanges(getBaselineIndex?.())).filter((item) => !isSnapshotExcluded(slash(item.path)));
 		const base = getProjectedBase();
 		if (changes.length === 0) {
 			const snapshot = baselineSameDevice
