@@ -110,7 +110,8 @@ import {
 	ThinkfsCapabilityRegistry,
 	ThinkfsStoreManager,
 	type ThinkfsCapabilityOptions,
-	type ThinkfsDiffChange,
+	type ThinkfsDeltaTracker,
+	type ThinkfsJournalBaselineIndex,
 	type ThinkfsMount,
 } from "./thinkfs-fuse.ts";
 type MountedLiveOverlay = LinuxOverlayfsMount | ThinkfsMount;
@@ -1512,8 +1513,7 @@ export interface SandboxWorkspaceObservation {
 		readonly device: string;
 		readonly baseline: WorkspaceStructureSnapshot;
 		readonly preserveHardlinks?: boolean;
-		readonly mutationStamp?: () => Promise<string | undefined>;
-		readonly diffChanges?: () => Promise<readonly ThinkfsDiffChange[]>;
+		readonly createDeltaTracker?: () => ThinkfsDeltaTracker;
 	};
 	readonly clock: {
 		readonly path: string;
@@ -1586,10 +1586,33 @@ function createWorkspaceObservation(
 				},
 				versions,
 			);
+			let baselineIndexCache: ThinkfsJournalBaselineIndex | undefined;
+			const getBaselineIndex = (): ThinkfsJournalBaselineIndex | undefined => {
+				if (baselineIndexCache) return baselineIndexCache;
+				const byHostIno = new Map<bigint, { readonly paths: string[]; isDir: boolean }>();
+				if (data.liveOriginal) {
+					for (const [rel, st] of data.liveOriginal) {
+						const norm = slash(rel);
+						const existing = byHostIno.get(st.ino);
+						if (existing) existing.paths.push(norm);
+						else byHostIno.set(st.ino, { paths: [norm], isDir: st.isDirectory() });
+					}
+				} else {
+					return undefined;
+				}
+				return (baselineIndexCache = { byHostIno });
+			};
 			const overlay =
 				data.overlay &&
-				(data.overlay.diffChanges
-					? createThinkfsStructureCapture(data.sandboxRoot, data.overlay, data.overlay.diffChanges, Boolean(data.liveLower))
+				(data.overlay.createDeltaTracker
+					? createThinkfsStructureCapture(
+							data.sandboxRoot,
+							data.overlay,
+							data.overlay.createDeltaTracker,
+							versions,
+							getBaselineIndex,
+							Boolean(data.liveLower),
+						)
 					: createOverlayStructureCapture(data.sandboxRoot, data.overlay, versions, Boolean(data.liveLower)));
 			const capture = overlay ?? (() => retained.capture());
 			retainedStructure = capture;
@@ -1601,7 +1624,7 @@ function createWorkspaceObservation(
 	};
 	let transactionDriver: Promise<WorkspaceTransactionDriver> | undefined;
 	let disposal: Promise<void> | undefined;
-	const excludedHostStats = data.overlay?.diffChanges ? new Map<string, BigIntStats | null>() : undefined;
+	const excludedHostStats = data.overlay?.createDeltaTracker ? new Map<string, BigIntStats | null>() : undefined;
 	const overlayDevId = data.overlay ? BigInt(data.overlay.device) : undefined;
 	const resolveExcludedRow = (
 		stat: FilesystemObservationEvidence,
@@ -1735,8 +1758,15 @@ async function captureSandboxStructure(
 ): Promise<WorkspaceStructureSnapshot> {
 	signal?.throwIfAborted();
 	const snapshot = await (data.overlay
-		? data.overlay.diffChanges
-			? createThinkfsStructureCapture(data.sandboxRoot, data.overlay, data.overlay.diffChanges, Boolean(data.liveLower))()
+		? data.overlay.createDeltaTracker
+			? createThinkfsStructureCapture(
+					data.sandboxRoot,
+					data.overlay,
+					data.overlay.createDeltaTracker,
+					undefined,
+					undefined,
+					Boolean(data.liveLower),
+				)()
 			: createOverlayStructureCapture(data.sandboxRoot, data.overlay, undefined, Boolean(data.liveLower))()
 		: captureWorkspaceStructure(data.sandboxRoot, {
 				maxFiles: speculativeConfig().filesystem.maxTreeEntries,
@@ -3258,7 +3288,7 @@ export class WorkspaceSandboxService {
 		}
 		const clock =
 			base.overlay.driver === "thinkfs"
-				? { path: base.processRoot, links: 0 as const, roots: [base.processRoot] }
+				? { path: base.overlay.sharedDir, links: 0 as const, roots: [base.overlay.sharedDir] }
 				: { path: base.overlay.upperRoot, links: 0 as const, roots: [base.overlay.upperRoot, base.overlay.workRoot] };
 		const clockHandle = await openWorkspaceChangeClock({ sandboxRoot: base.overlay.root, clock });
 		try {
@@ -4867,7 +4897,7 @@ export class WorkspaceSandboxService {
 				initialStructure = readyLive.initialStructure;
 				clock =
 					overlay.driver === "thinkfs"
-						? { path: processRoot, links: 0 as const, roots: [processRoot] }
+						? { path: overlay.sharedDir, links: 0 as const, roots: [overlay.sharedDir] }
 						: { path: overlay.upperRoot, links: 0 as const, roots: [overlay.upperRoot, overlay.workRoot] };
 				sourceChanges = () => versions.changesSince(claimed ? claimed.cursor : cursor);
 				if (claimed || (!nextDirectories && reuseWatcher && activeBaseline))
@@ -4928,7 +4958,7 @@ export class WorkspaceSandboxService {
 				options.signal?.throwIfAborted();
 				clock = overlay
 					? overlay.driver === "thinkfs"
-						? { path: processRoot, links: 0 as const, roots: [processRoot] }
+						? { path: overlay.sharedDir, links: 0 as const, roots: [overlay.sharedDir] }
 						: {
 								path: overlay.upperRoot,
 								links: 0 as const,
@@ -4990,9 +5020,7 @@ export class WorkspaceSandboxService {
 								device: String((overlayRootStat ?? (await lstat(sandboxRoot, { bigint: true }))).dev),
 								upperRoot: overlay.upperRoot,
 								preserveHardlinks: preserveHardlinks || Boolean(overlay.preservesHardlinks),
-								...(overlay.driver === "thinkfs"
-									? { mutationStamp: overlay.mutationStamp, diffChanges: overlay.diffChanges }
-									: {}),
+								...(overlay.driver === "thinkfs" ? { createDeltaTracker: overlay.createDeltaTracker } : {}),
 							},
 						}
 					: {}),
@@ -7933,11 +7961,13 @@ function createOverlayStructureCapture(
 		return merged;
 	};
 }
-/** Capture only ThinkFS-journaled changes on a mounted FUSE worktree without scanning unmodified directories. */
+/** Capture only incremental ThinkFS-journaled changes on a mounted FUSE worktree without rescanning unmodified directories. */
 function createThinkfsStructureCapture(
 	sandboxRoot: string,
-	{ baseline, device, mutationStamp }: NonNullable<SandboxWorkspaceObservation["overlay"]>,
-	diffChanges: () => Promise<readonly ThinkfsDiffChange[]>,
+	{ baseline, device }: NonNullable<SandboxWorkspaceObservation["overlay"]>,
+	createDeltaTracker: () => ThinkfsDeltaTracker,
+	versions?: FilesystemVersionSource,
+	getBaselineIndex?: () => ThinkfsJournalBaselineIndex | undefined,
 	allowExternalLinks = false,
 ) {
 	const { baselineSameDevice, getProjectedBase } = createProjectedStructureBase(
@@ -7946,28 +7976,44 @@ function createThinkfsStructureCapture(
 		device,
 		allowExternalLinks,
 	);
-	let previous: { readonly stamp: string; readonly snapshot: WorkspaceStructureSnapshot } | undefined;
+	const tracker = createDeltaTracker();
+	let previous:
+		| {
+				readonly snapshot: WorkspaceStructureSnapshot;
+				readonly listings: Map<string, ReadonlySet<string>>;
+		  }
+		| undefined;
 	return async (): Promise<WorkspaceStructureSnapshot> => {
-		const stampBefore = mutationStamp ? await mutationStamp() : undefined;
-		if (stampBefore !== undefined && previous && previous.stamp === stampBefore) {
-			return previous.snapshot;
-		}
-		const changes = (await diffChanges()).filter((item) => !isSnapshotExcluded(slash(item.path)));
-		const base = getProjectedBase();
-		if (changes.length === 0) {
+		const delta = await tracker.poll(getBaselineIndex?.(), versions);
+		if (delta.kind === "unchanged") {
+			if (previous) return previous.snapshot;
+			const base = getProjectedBase();
 			const snapshot = baselineSameDevice
 				? baseline
 				: Object.freeze({ root: sandboxRoot, entries: base.entries, complete: base.complete });
-			if (stampBefore !== undefined && (await mutationStamp!()) === stampBefore) {
-				previous = { stamp: stampBefore, snapshot };
-			}
+			previous = { snapshot, listings: new Map() };
 			return snapshot;
 		}
-		const entries = LayeredMap.fork(base.entries);
+		const base = getProjectedBase();
+		const isFull = delta.kind === "full";
+		const rawPaths = isFull ? delta.changes.map((item) => item.path) : delta.paths;
+		const filteredPaths = rawPaths.filter((item) => !item || !isSnapshotExcluded(slash(item)));
+		if (!isFull && filteredPaths.length === 0 && !delta.hasDeletions && previous) {
+			return previous.snapshot;
+		}
+		if (isFull && filteredPaths.length === 0) {
+			const snapshot = baselineSameDevice
+				? baseline
+				: Object.freeze({ root: sandboxRoot, entries: base.entries, complete: base.complete });
+			previous = { snapshot, listings: new Map() };
+			return snapshot;
+		}
+		const entries = LayeredMap.fork(!isFull && previous ? previous.snapshot.entries : base.entries);
+		const listings = !isFull && previous ? new Map(previous.listings) : new Map<string, ReadonlySet<string>>();
 		const refresh = new Set<string>();
-		const listings = new Map<string, ReadonlySet<string>>();
 		let aliasesAffected = false;
-		let dirListingsChanged = false;
+		const fullPrune = isFull;
+		const removedDirs = new Set<string>();
 		const touchedObjects = new Set<string>();
 		const recordAliasImpact = (item: WorkspaceStructureEntry | undefined) => {
 			if (item?.kind === "file" && (item.links > 1 || Boolean(item.aliases?.length))) {
@@ -7975,52 +8021,78 @@ function createThinkfsStructureCapture(
 				if (item.object) touchedObjects.add(item.object);
 			}
 		};
-		for (const change of changes) {
-			const rel = path.normalize(change.path);
-			for (const name of workspaceAncestors(rel)) refresh.add(name);
-		}
-		await mapFilesystem([...refresh], async (resource) => {
-			const prior = entries.get(resource);
-			const captured = await captureFilesystemEntry(path.join(sandboxRoot, resource), "directory").catch((error) => {
-				if (!isMissing(error)) throw error;
-			});
-			const entry = captured
-				? captureWorkspaceStructureEntry(captured, resource ? [] : speculativeConfig().filesystem.excludes)
-				: undefined;
-			if (entry?.kind === "directory") {
-				listings.set(resource, new Set(captured?.entries?.map((child) => child.name)));
-				if (!prior || prior.kind !== "directory" || prior.entriesDigest !== entry.entriesDigest)
-					dirListingsChanged = true;
-			} else if (!entry && prior) {
-				dirListingsChanged = true;
+		try {
+			for (const item of filteredPaths) {
+				const rel = item ? path.normalize(item) : "";
+				for (const name of workspaceAncestors(rel)) refresh.add(name);
 			}
-			recordAliasImpact(prior);
-			recordAliasImpact(entry);
-			if (entry) entries.set(resource, entry);
-			else entries.delete(resource);
-		});
-		if (dirListingsChanged) {
-			for (const name of entries.keys()) {
-				for (let current = name; current; current = path.dirname(current).replace(/^\.$/, "")) {
-					const listing = listings.get(path.dirname(current).replace(/^\.$/, ""));
-					if (listing && !listing.has(path.basename(current))) {
-						recordAliasImpact(entries.get(name));
-						entries.delete(name);
-						break;
+			await mapFilesystem([...refresh], async (resource) => {
+				const prior = entries.get(resource);
+				const prevListing = listings.get(resource);
+				const captured = await captureFilesystemEntry(path.join(sandboxRoot, resource), "directory").catch((error) => {
+					if (!isMissing(error)) throw error;
+				});
+				const entry = captured
+					? captureWorkspaceStructureEntry(captured, resource ? [] : speculativeConfig().filesystem.excludes)
+					: undefined;
+				if (entry?.kind === "directory") {
+					const curListing = new Set(captured?.entries?.map((child) => child.name));
+					listings.set(resource, curListing);
+					if (!fullPrune && prior?.kind === "directory" && prior.entriesDigest !== entry.entriesDigest) {
+						if (prevListing) {
+							for (const prevName of prevListing) {
+								if (!curListing.has(prevName)) {
+									const childPath = resource ? path.join(resource, prevName) : prevName;
+									const childEntry = entries.get(childPath);
+									if (childEntry?.kind === "directory") removedDirs.add(childPath);
+									else if (childEntry) {
+										recordAliasImpact(childEntry);
+										entries.delete(childPath);
+										listings.delete(childPath);
+									}
+								}
+							}
+						} else if (!isFull && delta.hasDeletions) {
+							removedDirs.add(resource);
+						}
+					}
+				} else {
+					listings.delete(resource);
+					if (prior?.kind === "directory") removedDirs.add(resource);
+				}
+				recordAliasImpact(prior);
+				recordAliasImpact(entry);
+				if (entry) entries.set(resource, entry);
+				else entries.delete(resource);
+			});
+			if (fullPrune || removedDirs.size > 0) {
+				const prefixes = [...removedDirs].map((dir) => (dir ? `${dir}${path.sep}` : ""));
+				for (const name of entries.keys()) {
+					if (!fullPrune && prefixes.length > 0 && !prefixes.some((p) => !p || name.startsWith(p))) continue;
+					for (let current = name; current; current = path.dirname(current).replace(/^\.$/, "")) {
+						const listing = listings.get(path.dirname(current).replace(/^\.$/, ""));
+						if (listing && !listing.has(path.basename(current))) {
+							recordAliasImpact(entries.get(name));
+							entries.delete(name);
+							listings.delete(name);
+							break;
+						}
 					}
 				}
 			}
+			await refreshTouchedSiblingAliases(sandboxRoot, entries, refresh, touchedObjects);
+			const compacted = entries.compact();
+			const complete = base.complete && compacted.size - 1 <= speculativeConfig().filesystem.maxTreeEntries;
+			const snapshot = aliasesAffected
+				? workspaceStructureSnapshot(sandboxRoot, compacted, complete, undefined, allowExternalLinks)
+				: Object.freeze({ root: sandboxRoot, entries: compacted, complete });
+			previous = { snapshot, listings };
+			return snapshot;
+		} catch (error) {
+			tracker.reset();
+			previous = undefined;
+			throw error;
 		}
-		await refreshTouchedSiblingAliases(sandboxRoot, entries, refresh, touchedObjects);
-		const compacted = entries.compact();
-		const complete = base.complete && compacted.size - 1 <= speculativeConfig().filesystem.maxTreeEntries;
-		const snapshot = aliasesAffected
-			? workspaceStructureSnapshot(sandboxRoot, compacted, complete, undefined, allowExternalLinks)
-			: Object.freeze({ root: sandboxRoot, entries: compacted, complete });
-		if (stampBefore !== undefined && (await mutationStamp!()) === stampBefore) {
-			previous = { stamp: stampBefore, snapshot };
-		}
-		return snapshot;
 	};
 }
 async function assertCommitTarget(
