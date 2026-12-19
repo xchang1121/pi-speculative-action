@@ -339,14 +339,26 @@ export interface WorkspaceWriteCheck {
 	readonly from: number;
 	readonly pathDeadlines?: ReadonlyMap<string, number>;
 	readonly directoryDeadlines?: ReadonlyMap<string, number>;
+	/** Resolve a foreign workspace write's raw path against `[before, after]` using the same walk semantics. */
+	readonly resolveWorkspaceWrite?: (
+		rawRelativePath: string,
+		followFinal: boolean,
+		hasForeignSymlinkMutation: boolean,
+	) => { readonly paths: readonly string[]; readonly unprovable?: true };
 }
 /** What one interval's writer did, from its own trace, in workspace-relative paths. */
 export interface WorkspaceTransactionOwnership {
 	readonly written: ReadonlySet<string>;
-	/** Paths it read, stat'ed, probed or listed, each with the wall-clock milliseconds by which its read could still observe the object. */
+	/** Raw workspace-relative write targets paired with whether the write follows a final symlink. */
+	readonly writtenTargets?: readonly { readonly path: string; readonly followFinal: boolean }[];
+	/** Paths observed with final-symlink following, mapped to the wall-clock ms upper bound of the observation. */
 	readonly observed: ReadonlyMap<string, number>;
-	/** Directories whose entries or entry-sensitive metadata (`mtime`/`ctime`/`nlink`/`size`/`blocks`) were observed. */
+	/** Paths observed without following a final symlink (`lstat`/`readlink`/`O_NOFOLLOW`), mapped to observation upper bound ms. */
+	readonly observedNoFollow?: ReadonlyMap<string, number>;
+	/** Directories whose entries or entry-sensitive metadata were observed with final-symlink following. */
 	readonly observedDirectories?: ReadonlyMap<string, number>;
+	/** Directories whose entry-sensitive metadata was observed without following a final symlink (`lstat`). */
+	readonly observedDirectoriesNoFollow?: ReadonlyMap<string, number>;
 	/** Wall-clock milliseconds by which all its processes had exited. */
 	readonly endedAt: number;
 	/** Whether another writer could have touched any checked path (or direct child of a checked directory) in `[from, deadline]`. */
@@ -2060,9 +2072,16 @@ export function expandPosixSymlink(pending: string[], target: string, current: s
 function walkWorkspaceSnapshotPath(
 	snapshot: WorkspaceStructureSnapshot,
 	rawPath: string,
+	followFinal: boolean,
 	sandboxRoot: string,
 	sourceRoot: string,
-): { readonly visited: readonly string[]; readonly resolved?: string; readonly unprovable?: true } {
+): {
+	readonly visited: readonly string[];
+	readonly resolved?: string;
+	readonly visitedSymlinks?: readonly string[];
+	readonly missingIntermediate?: true;
+	readonly unprovable?: true;
+} {
 	const maxDepth = speculativeConfig().filesystem.maxSymlinkDepth;
 	const trimRoot = (root: string) => (root.length > 1 && root.endsWith("/") ? root.slice(0, -1) : root);
 	const sandboxNorm = trimRoot(slash(sandboxRoot));
@@ -2079,7 +2098,9 @@ function walkWorkspaceSnapshotPath(
 	if (!pending.length) return { visited: [""], resolved: "" };
 	let current = sandboxNorm;
 	let links = 0;
+	let missingIntermediate: true | undefined;
 	const visited: string[] = [];
+	let visitedSymlinks: string[] | undefined;
 	for (let segment = pending.shift(); segment !== undefined; segment = pending.shift()) {
 		if (segment === ".") continue;
 		if (segment === "..") {
@@ -2093,26 +2114,40 @@ function walkWorkspaceSnapshotPath(
 				current = next;
 				continue;
 			}
-			return { visited, unprovable: true };
+			return { visited, ...(visitedSymlinks ? { visitedSymlinks } : {}), unprovable: true };
 		}
 		const entry = snapshot.entries.get(rel);
+		if (entry === undefined && pending.length > 0) missingIntermediate = true;
 		if (entry?.kind === "file" && pending.length > 0) {
 			visited.push(rel);
-			return { visited, resolved: rel };
+			return {
+				visited,
+				resolved: rel,
+				...(visitedSymlinks ? { visitedSymlinks } : {}),
+				...(missingIntermediate ? { missingIntermediate } : {}),
+			};
 		}
-		if (entry?.kind !== "symlink") {
+		if (entry?.kind !== "symlink" || (!pending.length && !followFinal)) {
 			current = next;
 			if (!pending.length || pending[0] === "..") visited.push(rel);
 			continue;
 		}
 		visited.push(rel);
-		if (++links > maxDepth) return { visited, unprovable: true };
+		(visitedSymlinks ??= []).push(rel);
+		if (++links > maxDepth)
+			return { visited, ...(visitedSymlinks ? { visitedSymlinks } : {}), unprovable: true };
 		current = expandPosixSymlink(pending, entry.target, current);
 	}
 	const finalRel = toRel(current);
-	if (finalRel === undefined) return { visited, unprovable: true };
+	if (finalRel === undefined)
+		return { visited, ...(visitedSymlinks ? { visitedSymlinks } : {}), unprovable: true };
 	if (visited[visited.length - 1] !== finalRel) visited.push(finalRel);
-	return { visited, resolved: finalRel };
+	return {
+		visited,
+		resolved: finalRel,
+		...(visitedSymlinks ? { visitedSymlinks } : {}),
+		...(missingIntermediate ? { missingIntermediate } : {}),
+	};
 }
 function workspaceAncestors(resource: string): string[] {
 	let normalized = path.normalize(resource);
@@ -7838,22 +7873,6 @@ async function createWorkspaceTransactionDriver(
 			};
 		const { after, capturedAt, paths, changedDirs, changedSymlinks } = settled;
 		const before = capture.before!;
-		const exclusiveOwnership =
-			capture.status === "exclusive" &&
-			ownership &&
-			(paths.length > 0 || changedDirs.size > 0 || changedSymlinks.size > 0)
-				? await ownership().catch(() => undefined)
-				: undefined;
-		const owned: WorkspaceTransactionOwnership | undefined =
-			capture.status === "overlapping"
-				? await ownership!().catch(() => undefined)
-				: {
-						written: new Set([...paths, ...changedDirs, ...changedSymlinks]),
-						observed: new Map(),
-						endedAt: capturedAt,
-						interfered: async () => false,
-						...(exclusiveOwnership?.skipContent ? { skipContent: true } : {}),
-					};
 		const incomplete = (reason: string): WorkspaceTransactionDelta => ({
 			complete: false,
 			changes: [],
@@ -7861,48 +7880,119 @@ async function createWorkspaceTransactionDriver(
 			before,
 			after,
 		});
-		if (!owned) return incomplete("overlapping_workspace_transaction");
-		const hasOwnedWrites = owned.written.size > 0;
-		// A writer owns the objects it named at either endpoint, including every alias and moved descendant.
-		const named = hasOwnedWrites
-			? (resource: string) =>
-					workspaceAncestors(resource).some((name) => owned.written.has(name) || owned.written.has(slash(name)))
-			: () => false;
-		const objects = new Set<string>();
-		if (hasOwnedWrites) {
-			let hasDirectoryWrite = false;
-			for (const target of owned.written) {
-				const normalized = slash(target);
-				for (const snapshot of [before, after]) {
-					const entry = snapshot.entries.get(target) ?? (normalized !== target ? snapshot.entries.get(normalized) : undefined);
-					if (entry?.kind === "directory") hasDirectoryWrite = true;
-					else if (entry?.kind === "file" && entry.object) objects.add(entry.object);
-				}
-			}
-			if (hasDirectoryWrite) {
-				for (const snapshot of [before, after])
-					for (const [name, entry] of snapshot.entries)
-						if (entry.kind === "file" && entry.object && named(name)) objects.add(entry.object);
-			}
-		}
-		const mine = hasOwnedWrites
-			? (resource: string) =>
-					named(resource) ||
-					[before, after].some((snapshot) => {
-						const entry = snapshot.entries.get(resource);
-						return entry?.kind === "file" && !!entry.object && objects.has(entry.object);
-					})
-			: () => false;
-		const own = hasOwnedWrites ? paths.filter(mine) : [];
-		const ownSymlinks = hasOwnedWrites ? [...changedSymlinks].filter(mine) : [];
-		const ownNames = new Set(own);
 		const racing = new Set(capture.racing);
-		if (hasOwnedWrites && !owned.skipContent) {
-			const late = [...own, ...ownSymlinks].find(
-				(resource) => Math.floor(after.entries.get(resource)?.changeTimeMs ?? -Infinity) > owned.endedAt,
-			);
-			if (late !== undefined) return incomplete(`overlapping_workspace_write:${late}`);
+		const captureRegularDeltas = async (
+			filePaths: readonly string[],
+		): Promise<readonly WorkspaceRegularDelta[] | string> => {
+			if (!filePaths.length) return [];
+			const maxTreeBytes = speculativeConfig().filesystem.maxTreeBytes;
+			let beforeEstimate = 0;
+			let afterEstimate = 0;
+			for (const relativePath of filePaths) {
+				const beforeEntry = before.entries.get(relativePath);
+				const afterEntry = after.entries.get(relativePath);
+				if (beforeEntry?.kind === "file") beforeEstimate += beforeEntry.size;
+				if (afterEntry?.kind === "file") afterEstimate += afterEntry.size;
+				if (Math.max(beforeEstimate, afterEstimate) > maxTreeBytes)
+					return "workspace transaction exceeds memory budget";
+			}
+			try {
+				let beforeBytes = 0;
+				let afterBytes = 0;
+				let firstFailure: string | undefined;
+				// Own regular-file endpoints are independent reads; stop on first failure or abort signal.
+				const captured = await mapFilesystem(
+					filePaths,
+					async (relativePath): Promise<string | WorkspaceRegularDelta> => {
+						if (firstFailure !== undefined) return firstFailure;
+						signal?.throwIfAborted();
+						const beforeEntry = before.entries.get(relativePath);
+						if (
+							capture.versions!.files.has(relativePath) &&
+							!capture.versions!.files.get(relativePath) &&
+							beforeEntry?.kind === "file" &&
+							(racing.has(relativePath) ||
+								!(capture.retainedVersions.has(beforeEntry.changeDigest) || getCachedVersionEntry(beforeEntry.changeDigest)))
+						)
+							return (firstFailure = `overlapping_workspace_before:${relativePath}`);
+						const previous = await readVersion(capture.versions!, relativePath, false, capture.retainedVersions);
+						signal?.throwIfAborted();
+						const entry = after.entries.get(relativePath);
+						const current = await readVersion(settled.versions, relativePath, true);
+						beforeBytes += contentMemory(previous?.content);
+						afterBytes += contentMemory(current?.content);
+						if (Math.max(beforeBytes, afterBytes) > maxTreeBytes)
+							return (firstFailure = "workspace transaction exceeds memory budget");
+						if (
+							entry?.kind === "file" &&
+							(!current?.identity || statChangeDigest(current.identity) !== entry.changeDigest)
+						)
+							return (firstFailure = `overlapping_workspace_write:${relativePath}`);
+						return {
+							relativePath,
+							...(previous ? { before: previous.content, beforeMode: previous.mode } : {}),
+							...(current ? { after: current.content, afterMode: current.mode } : {}),
+						};
+					},
+					signal,
+				);
+				return firstFailure ?? captured.find((change): change is string => typeof change === "string") ?? (captured as WorkspaceRegularDelta[]);
+			} catch (error) {
+				return `workspace_transaction_capture:${errorMessage(error)}`;
+			}
+		};
+		// An exclusive interval already owns the full `after` snapshot: reuse transitions directly without ownership scans.
+		if (capture.status === "exclusive") {
+			const hasChanges = paths.length > 0 || changedDirs.size > 0 || changedSymlinks.size > 0;
+			if (!hasChanges) {
+				return {
+					complete: true,
+					changes: [],
+					before,
+					after,
+					release: () => capture.retainedVersions.clear(),
+				};
+			}
+			const exclusiveOwnership = ownership ? await ownership().catch(() => undefined) : undefined;
+			if (exclusiveOwnership?.skipContent) {
+				return {
+					complete: true,
+					observationOnly: true,
+					hasWrites: true,
+					changes: [],
+					before,
+					after: before,
+					release: () => capture.retainedVersions.clear(),
+				};
+			}
+			const captured = await captureRegularDeltas(paths);
+			if (typeof captured === "string") return incomplete(captured);
+			return {
+				complete: true,
+				changes: captured,
+				before,
+				after,
+				release: () => capture.retainedVersions.clear(),
+			};
 		}
+		const owned = await ownership!().catch(() => undefined);
+		if (!owned) return incomplete("overlapping_workspace_transaction");
+		const walkedBeforeCache = new Map<string, ReturnType<typeof walkWorkspaceSnapshotPath>>();
+		const walkedAfterCache = new Map<string, ReturnType<typeof walkWorkspaceSnapshotPath>>();
+		const walkEndpoint = (
+			snapshot: WorkspaceStructureSnapshot,
+			cache: Map<string, ReturnType<typeof walkWorkspaceSnapshotPath>>,
+			raw: string,
+			followFinal: boolean,
+		) => {
+			const key = `${followFinal ? 1 : 0}\0${raw}`;
+			let result = cache.get(key);
+			if (!result) {
+				result = walkWorkspaceSnapshotPath(snapshot, raw, followFinal, workspace.sandboxRoot, workspace.sourceRoot);
+				cache.set(key, result);
+			}
+			return result;
+		};
 		const recordDeadline = (map: Map<string, number>, key: string, deadline: number) => {
 			const prev = map.get(key);
 			if (prev === undefined || deadline > prev) map.set(key, deadline);
@@ -7929,42 +8019,94 @@ async function createWorkspaceTransactionDriver(
 			}
 			return true;
 		};
+		const rawWriteTargets = owned.writtenTargets?.length
+			? owned.writtenTargets
+			: [...owned.written].map((target) => ({ path: target, followFinal: true }));
+		const hasOwnedWrites = rawWriteTargets.length > 0;
+		const canonicalWritten = new Set<string>();
+		const ownWriteTraversedSymlinks = new Set<string>();
+		if (hasOwnedWrites) {
+			for (const { path: raw, followFinal } of rawWriteTargets) {
+				const wBefore = walkEndpoint(before, walkedBeforeCache, raw, followFinal);
+				const wAfter = walkEndpoint(after, walkedAfterCache, raw, followFinal);
+				if (wBefore.unprovable || wAfter.unprovable) return incomplete(`overlapping_workspace_write:${raw}`);
+				if (wBefore.resolved !== undefined) canonicalWritten.add(wBefore.resolved);
+				if (wAfter.resolved !== undefined) canonicalWritten.add(wAfter.resolved);
+				for (const sym of wBefore.visitedSymlinks ?? []) ownWriteTraversedSymlinks.add(sym);
+				for (const sym of wAfter.visitedSymlinks ?? []) ownWriteTraversedSymlinks.add(sym);
+			}
+		}
+		// A writer owns the canonical entries it wrote at either endpoint, including every alias and moved descendant.
+		const named = hasOwnedWrites
+			? (resource: string) =>
+					workspaceAncestors(resource).some((name) => canonicalWritten.has(name) || canonicalWritten.has(slash(name)))
+			: () => false;
+		const objects = new Set<string>();
+		if (hasOwnedWrites) {
+			let hasDirectoryWrite = false;
+			for (const target of canonicalWritten) {
+				const normalized = slash(target);
+				for (const snapshot of [before, after]) {
+					const entry = snapshot.entries.get(target) ?? (normalized !== target ? snapshot.entries.get(normalized) : undefined);
+					if (entry?.kind === "directory") hasDirectoryWrite = true;
+					else if (entry?.kind === "file" && entry.object) objects.add(entry.object);
+				}
+			}
+			if (hasDirectoryWrite) {
+				for (const snapshot of [before, after])
+					for (const [name, entry] of snapshot.entries)
+						if (entry.kind === "file" && entry.object && named(name)) objects.add(entry.object);
+			}
+		}
+		const mine = hasOwnedWrites
+			? (resource: string) =>
+					named(resource) ||
+					[before, after].some((snapshot) => {
+						const entry = snapshot.entries.get(resource);
+						return entry?.kind === "file" && !!entry.object && objects.has(entry.object);
+					})
+			: () => false;
+		// Compute the exact owned structural projection once so `late`, interference checks, and `nextAfter` agree identically.
+		const ownFiles = hasOwnedWrites ? paths.filter(mine) : [];
+		const ownSymlinks = hasOwnedWrites ? [...changedSymlinks].filter(mine) : [];
+		const ownDirs = hasOwnedWrites
+			? [...changedDirs].filter((dir) => (dir ? mine(dir) : canonicalWritten.has("")))
+			: [];
+		const ownFileNames = new Set(ownFiles);
+		const projectedNames = new Set<string>([...ownFiles, ...ownSymlinks, ...ownDirs]);
+		if (hasOwnedWrites && !owned.skipContent) {
+			for (const resource of projectedNames) {
+				if (Math.floor(after.entries.get(resource)?.changeTimeMs ?? -Infinity) > owned.endedAt)
+					return incomplete(`overlapping_workspace_write:${resource}`);
+			}
+		}
 		const pathDeadlines = new Map<string, number>();
 		const directoryDeadlines = new Map<string, number>();
 		let checkedInputs = false;
-		if (capture.status === "overlapping" && owned.observed.size > 0) {
-			const foreignFiles = new Set([...racing, ...paths.filter((resource) => !ownNames.has(resource))]);
+		const hasObservedInputs = owned.observed.size > 0 || (owned.observedNoFollow?.size ?? 0) > 0 || (owned.observedDirectories?.size ?? 0) > 0;
+		if (hasObservedInputs) {
+			const foreignFiles = new Set([...racing, ...paths.filter((resource) => !ownFileNames.has(resource))]);
 			const foreignSymlinks = new Set<string>();
 			for (const sym of changedSymlinks) if (!mine(sym)) foreignSymlinks.add(sym);
 			if (!capture.fenced || foreignFiles.size > 0 || foreignSymlinks.size > 0 || changedDirs.size > 0) {
 				const observedMap = new Map<string, number>();
 				const observedDirMap = new Map<string, number>();
-				const rawObservedDirs = owned.observedDirectories;
-				const walkedCache = new Map<
-					string,
-					ReturnType<typeof walkWorkspaceSnapshotPath>
-				>();
-				const walkObserved = (raw: string) => {
-					let result = walkedCache.get(raw);
-					if (!result) {
-						result = walkWorkspaceSnapshotPath(before, raw, workspace.sandboxRoot, workspace.sourceRoot);
-						walkedCache.set(raw, result);
-					}
-					return result;
-				};
-				for (const [raw, at] of owned.observed) {
-					const walked = walkObserved(raw);
-					if (walked.unprovable) return incomplete(`overlapping_workspace_input:${raw}`);
-					for (const visited of walked.visited) recordDeadline(observedMap, visited, at);
-				}
-				if (rawObservedDirs?.size) {
-					for (const [raw, at] of rawObservedDirs) {
-						const walked = walkObserved(raw);
-						if (walked.unprovable) return incomplete(`overlapping_workspace_input:${raw}`);
+				const collectObserved = (source: ReadonlyMap<string, number> | undefined, followFinal: boolean, asDirs = false) => {
+					if (!source?.size) return undefined;
+					for (const [raw, at] of source) {
+						const walked = walkEndpoint(before, walkedBeforeCache, raw, followFinal);
+						if (walked.unprovable) return raw;
 						for (const visited of walked.visited) recordDeadline(observedMap, visited, at);
-						if (walked.resolved !== undefined) recordDeadline(observedDirMap, walked.resolved, at);
+						if (asDirs && walked.resolved !== undefined) recordDeadline(observedDirMap, walked.resolved, at);
 					}
-				}
+					return undefined;
+				};
+				const badObserved =
+					collectObserved(owned.observed, true) ??
+					collectObserved(owned.observedNoFollow, false) ??
+					collectObserved(owned.observedDirectories, true, true) ??
+					collectObserved(owned.observedDirectoriesNoFollow, false, true);
+				if (badObserved !== undefined) return incomplete(`overlapping_workspace_input:${badObserved}`);
 				const seen = (resource: string) =>
 					Math.max(
 						observedMap.get(resource) ?? -Infinity,
@@ -8017,28 +8159,67 @@ async function createWorkspaceTransactionDriver(
 			}
 		}
 		if (hasOwnedWrites && !owned.skipContent) {
-			for (const target of new Set([...owned.written, ...own, ...ownSymlinks])) {
+			for (const target of new Set([...canonicalWritten, ...projectedNames, ...ownWriteTraversedSymlinks])) {
 				if (!expandTargetWithAliases(target, capturedAt, pathDeadlines))
 					return incomplete(`overlapping_workspace_write:${target}`);
 			}
+			for (const dir of ownDirs) recordDeadline(directoryDeadlines, dir, capturedAt);
 		}
-		if (
-			(pathDeadlines.size > 0 || directoryDeadlines.size > 0) &&
-			(await owned.interfered({ from: capture.startedAt, pathDeadlines, directoryDeadlines }))
-		)
-			return incomplete(
-				hasOwnedWrites && !owned.skipContent
-					? checkedInputs
-						? "overlapping_workspace_interference"
-						: "overlapping_workspace_write"
-					: "overlapping_workspace_input",
-			);
+		if (pathDeadlines.size > 0 || directoryDeadlines.size > 0) {
+			const writeResolveCache = new Map<string, { readonly paths: readonly string[]; readonly unprovable?: true }>();
+			const resolveWorkspaceWrite = (
+				rawRelativePath: string,
+				followFinal: boolean,
+				hasForeignSymlinkMutation: boolean,
+			): { readonly paths: readonly string[]; readonly unprovable?: true } => {
+				const cacheKey = `${followFinal ? 1 : 0}:${hasForeignSymlinkMutation ? 1 : 0}\0${rawRelativePath}`;
+				let cached = writeResolveCache.get(cacheKey);
+				if (cached) return cached;
+				const wBefore = walkEndpoint(before, walkedBeforeCache, rawRelativePath, followFinal);
+				const wAfter = walkEndpoint(after, walkedAfterCache, rawRelativePath, followFinal);
+				const traversedChangedSymlink =
+					(wBefore.visitedSymlinks?.some((sym) => changedSymlinks.has(sym)) ?? false) ||
+					(wAfter.visitedSymlinks?.some((sym) => changedSymlinks.has(sym)) ?? false);
+				if (
+					wBefore.unprovable ||
+					wAfter.unprovable ||
+					traversedChangedSymlink ||
+					(wBefore.missingIntermediate &&
+						wAfter.missingIntermediate &&
+						(changedSymlinks.size > 0 || hasForeignSymlinkMutation))
+				) {
+					cached = { paths: [], unprovable: true };
+				} else {
+					const resolved = new Set<string>();
+					if (wBefore.resolved !== undefined) resolved.add(wBefore.resolved);
+					if (wAfter.resolved !== undefined) resolved.add(wAfter.resolved);
+					cached = { paths: [...resolved] };
+				}
+				writeResolveCache.set(cacheKey, cached);
+				return cached;
+			};
+			if (
+				await owned.interfered({
+					from: capture.startedAt,
+					pathDeadlines,
+					directoryDeadlines,
+					resolveWorkspaceWrite,
+				})
+			)
+				return incomplete(
+					hasOwnedWrites && !owned.skipContent
+						? checkedInputs
+							? "overlapping_workspace_interference"
+							: "overlapping_workspace_write"
+						: "overlapping_workspace_input",
+				);
+		}
 		if (!hasOwnedWrites) {
 			return {
 				complete: true,
 				changes: [],
 				before,
-				after: capture.status === "overlapping" ? before : after,
+				after: before,
 				release: () => capture.retainedVersions.clear(),
 			};
 		}
@@ -8053,103 +8234,30 @@ async function createWorkspaceTransactionDriver(
 				release: () => capture.retainedVersions.clear(),
 			};
 		}
-		const maxTreeBytes = speculativeConfig().filesystem.maxTreeBytes;
-		let beforeEstimate = 0;
-		let afterEstimate = 0;
-		for (const relativePath of own) {
-			const beforeEntry = before.entries.get(relativePath);
-			const afterEntry = after.entries.get(relativePath);
-			if (beforeEntry?.kind === "file") beforeEstimate += beforeEntry.size;
-			if (afterEntry?.kind === "file") afterEstimate += afterEntry.size;
-			if (Math.max(beforeEstimate, afterEstimate) > maxTreeBytes)
-				return incomplete("workspace transaction exceeds memory budget");
+		const captured = await captureRegularDeltas(ownFiles);
+		if (typeof captured === "string") return incomplete(captured);
+		const entries = LayeredMap.fork(before.entries);
+		let aliasesTouched = false;
+		const touchAlias = (item: WorkspaceStructureEntry | undefined) => {
+			if (item?.kind === "file" && (item.links > 1 || Boolean(item.aliases?.length))) aliasesTouched = true;
+		};
+		// Project the exact same owned structural set proved above; everything else stays at `before`.
+		for (const name of projectedNames) {
+			const previous = before.entries.get(name);
+			const entry = after.entries.get(name);
+			if (previous === entry) continue;
+			touchAlias(previous);
+			touchAlias(entry);
+			if (entry) entries.set(name, entry);
+			else entries.delete(name);
 		}
-		let changes: WorkspaceRegularDelta[];
-		if (!own.length) {
-			changes = [];
-		} else
-		try {
-			let beforeBytes = 0;
-			let afterBytes = 0;
-			let firstFailure: string | undefined;
-			// Its own paths' endpoints are independent reads; stop on first failure or abort signal.
-			const captured = await mapFilesystem(
-				own,
-				async (relativePath): Promise<string | WorkspaceRegularDelta> => {
-					if (firstFailure !== undefined) return firstFailure;
-					signal?.throwIfAborted();
-					const beforeEntry = before.entries.get(relativePath);
-					if (
-						capture.versions!.files.has(relativePath) &&
-						!capture.versions!.files.get(relativePath) &&
-						beforeEntry?.kind === "file" &&
-						(racing.has(relativePath) ||
-							!(capture.retainedVersions.has(beforeEntry.changeDigest) || getCachedVersionEntry(beforeEntry.changeDigest)))
-					)
-						return (firstFailure = `overlapping_workspace_before:${relativePath}`);
-					const previous = await readVersion(capture.versions!, relativePath, false, capture.retainedVersions);
-					signal?.throwIfAborted();
-					const entry = after.entries.get(relativePath);
-					const current = await readVersion(settled.versions, relativePath, true);
-					beforeBytes += contentMemory(previous?.content);
-					afterBytes += contentMemory(current?.content);
-					if (Math.max(beforeBytes, afterBytes) > maxTreeBytes)
-						return (firstFailure = "workspace transaction exceeds memory budget");
-					if (
-						entry?.kind === "file" &&
-						(!current?.identity || statChangeDigest(current.identity) !== entry.changeDigest)
-					)
-						return (firstFailure = `overlapping_workspace_write:${relativePath}`);
-					return {
-						relativePath,
-						...(previous ? { before: previous.content, beforeMode: previous.mode } : {}),
-						...(current ? { after: current.content, afterMode: current.mode } : {}),
-					};
-				},
-				signal,
-			);
-			const failure = firstFailure ?? captured.find((change): change is string => typeof change === "string");
-			if (failure !== undefined) return incomplete(failure);
-			changes = captured as WorkspaceRegularDelta[];
-		} catch (error) {
-			return incomplete(`workspace_transaction_capture:${errorMessage(error)}`);
-		}
-		let nextAfter = after;
-		if (capture.status === "overlapping") {
-			const entries = LayeredMap.fork(before.entries);
-			let aliasesTouched = false;
-			const touchAlias = (item: WorkspaceStructureEntry | undefined) => {
-				if (item?.kind === "file" && (item.links > 1 || Boolean(item.aliases?.length))) aliasesTouched = true;
-			};
-			// Every owned structure item (regular file, symlink, directory) advances together; everything else stays as it began.
-			const apply = (
-				name: string,
-				previous: WorkspaceStructureEntry | undefined,
-				entry: WorkspaceStructureEntry | undefined,
-			) => {
-				if (previous === entry) return;
-				if (!mine(name)) return;
-				touchAlias(previous);
-				touchAlias(entry);
-				if (entry) entries.set(name, entry);
-				else entries.delete(name);
-			};
-			const candidateKeys = LayeredMap.diffKeys(before.entries, after.entries);
-			if (candidateKeys) {
-				for (const name of candidateKeys) apply(name, before.entries.get(name), after.entries.get(name));
-			} else {
-				for (const [name, previous] of before.entries) apply(name, previous, after.entries.get(name));
-				for (const [name, entry] of after.entries)
-					if (!before.entries.has(name)) apply(name, undefined, entry);
-			}
-			const compacted = entries.compact();
-			nextAfter = aliasesTouched
-				? workspaceStructureSnapshot(after.root, compacted, after.complete, undefined, Boolean(workspace.liveLower))
-				: Object.freeze({ root: after.root, entries: compacted, complete: after.complete });
-		}
+		const compacted = entries.compact();
+		const nextAfter = aliasesTouched
+			? workspaceStructureSnapshot(after.root, compacted, after.complete, undefined, Boolean(workspace.liveLower))
+			: Object.freeze({ root: after.root, entries: compacted, complete: after.complete });
 		return {
 			complete: true,
-			changes,
+			changes: captured,
 			before,
 			after: nextAfter,
 			release: () => capture.retainedVersions.clear(),

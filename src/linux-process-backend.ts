@@ -494,10 +494,13 @@ interface SessionWriter {
 	pids?: readonly number[];
 	closedPids?: readonly number[];
 	written?: readonly string[];
+	writtenTargets?: readonly { readonly path: string; readonly followFinal: boolean }[];
 	external?: readonly string[];
 	descendants?: readonly SessionWriter[];
 	observed?: ReadonlyMap<string, number>;
+	observedNoFollow?: ReadonlyMap<string, number>;
 	observedDirectories?: ReadonlyMap<string, number>;
+	observedDirectoriesNoFollow?: ReadonlyMap<string, number>;
 	evidence?: DynamicDependencyCertificate;
 	observation?: ExecutionObservation;
 	ownershipReady?: Promise<void>;
@@ -3326,19 +3329,41 @@ export class LinuxProcessReuseBackend {
 							written: paths
 								.filter((target) => pathContains(session.sourceRoot, target))
 								.map((target) => slash(path.relative(session.sourceRoot, target))),
+							writtenTargets: paths
+								.filter((target) => pathContains(session.sourceRoot, target))
+								.map((target) => ({ path: slash(path.relative(session.sourceRoot, target)), followFinal: false })),
 							trace: {
 								kind: "settled",
 								writes: [
 									{
 										at: startedAt,
 										opened: true,
+										followFinal: false,
+										...(certificate.result.journal.some(
+											(entry) => entry.kind === "workspace" && entry.after.kind === "symlink",
+										)
+											? { createsSymlink: true as const }
+											: {}),
 										paths: paths.flatMap((target) => [target, session.projection.toPhysical(target)!]),
 									},
 								],
 							},
 							observed: new Map(
 								certificate.dependencyCertificate.dependencies.flatMap((dependency) =>
-									"path" in dependency && pathContains(session.sourceRoot, dependency.path)
+									"path" in dependency &&
+									pathContains(session.sourceRoot, dependency.path) &&
+									dependency.kind !== "symlink" &&
+									!(dependency.kind === "metadata" && !dependency.followSymlinks)
+										? [[slash(path.relative(session.sourceRoot, dependency.path)), startedAt] as const]
+										: [],
+								),
+							),
+							observedNoFollow: new Map(
+								certificate.dependencyCertificate.dependencies.flatMap((dependency) =>
+									"path" in dependency &&
+									pathContains(session.sourceRoot, dependency.path) &&
+									(dependency.kind === "symlink" ||
+										(dependency.kind === "metadata" && !dependency.followSymlinks))
 										? [[slash(path.relative(session.sourceRoot, dependency.path)), startedAt] as const]
 										: [],
 								),
@@ -3348,7 +3373,17 @@ export class LinuxProcessReuseBackend {
 									"path" in dependency &&
 									pathContains(session.sourceRoot, dependency.path) &&
 									((dependency.kind === "directory" && dependency.entriesDigest !== undefined) ||
-										dependency.kind === "metadata")
+										(dependency.kind === "metadata" && dependency.followSymlinks))
+										? [[slash(path.relative(session.sourceRoot, dependency.path)), startedAt] as const]
+										: [],
+								),
+							),
+							observedDirectoriesNoFollow: new Map(
+								certificate.dependencyCertificate.dependencies.flatMap((dependency) =>
+									"path" in dependency &&
+									pathContains(session.sourceRoot, dependency.path) &&
+									dependency.kind === "metadata" &&
+									!dependency.followSymlinks
 										? [[slash(path.relative(session.sourceRoot, dependency.path)), startedAt] as const]
 										: [],
 								),
@@ -4028,16 +4063,24 @@ export class LinuxProcessReuseBackend {
 										...new Set(children.flatMap((child) => [child, ...(child.descendants ?? [])])),
 									]);
 									own.written = observation.written ?? [];
+									own.writtenTargets = observation.writtenTargets;
 									const openedNames = new Set((observation.opened ?? []).flatMap((target) => named(target) ?? []));
 									const observedMap = new Map<string, number>();
+									const observedNoFollowMap = new Map<string, number>();
 									const observedDirsMap = new Map<string, number>();
+									const observedDirsNoFollowMap = new Map<string, number>();
 									for (const item of observation.paths) {
 										const name = named(item.path);
 										if (name === undefined) continue;
 										const isListed = "listed" in item && Boolean(item.listed);
+										const follow =
+											item.role === "metadata"
+												? item.followSymlinks
+												: item.followSymlinks !== false;
 										// Opened or listed descriptors can keep reading until the process exits.
 										const at = openedNames.has(name) || isListed ? own.endedAt! : (looked.get(name) ?? own.endedAt!);
-										observedMap.set(name, Math.max(observedMap.get(name) ?? 0, at));
+										const targetMap = follow ? observedMap : observedNoFollowMap;
+										targetMap.set(name, Math.max(targetMap.get(name) ?? 0, at));
 										const entrySensitiveDirMeta =
 											item.role === "metadata" &&
 											(!item.fields ||
@@ -4050,11 +4093,14 @@ export class LinuxProcessReuseBackend {
 														field === "blocks",
 												));
 										if (isListed || entrySensitiveDirMeta) {
-											observedDirsMap.set(name, Math.max(observedDirsMap.get(name) ?? 0, at));
+											const dirMap = isListed || follow ? observedDirsMap : observedDirsNoFollowMap;
+											dirMap.set(name, Math.max(dirMap.get(name) ?? 0, at));
 										}
 									}
 									own.observed = observedMap;
+									own.observedNoFollow = observedNoFollowMap;
 									own.observedDirectories = observedDirsMap;
+									own.observedDirectoriesNoFollow = observedDirsNoFollowMap;
 									ownershipSettled.resolve();
 									const acceptedNow = acceptedReplayTaints();
 									const ownStructuralIncomplete = observation.incompleteReasons.filter(
@@ -4101,11 +4147,13 @@ export class LinuxProcessReuseBackend {
 							});
 							try {
 							own.written ??= observation.written ?? [];
+							own.writtenTargets ??= observation.writtenTargets;
 							own.observed ??= new Map(
 								observation.paths
 									.flatMap(({ path: target }) => named(target) ?? [])
 									.map((name) => [name, own.endedAt!] as const),
 							);
+							own.observedNoFollow ??= own.observed;
 							own.observedDirectories ??= own.observed;
 							own.external = observation.external ?? [];
 							ownershipSettled.resolve();
@@ -6627,8 +6675,13 @@ type WorkspaceWriteInquiry = {
 	readonly exclude: readonly string[];
 	readonly from: number;
 	readonly until: number;
-	readonly targetDeadlines: ReadonlyMap<string, number>;
+	readonly pathDeadlines: ReadonlyMap<string, number>;
 	readonly directoryDeadlines?: ReadonlyMap<string, number>;
+	readonly resolveWorkspaceWrite?: (
+		rawRelativePath: string,
+		followFinal: boolean,
+		hasForeignSymlinkMutation: boolean,
+	) => { readonly paths: readonly string[]; readonly unprovable?: true };
 	readonly owner?: string;
 	readonly processes?: ReadonlySet<number>;
 };
@@ -6637,11 +6690,22 @@ export async function observeWorkspaceWrites(
 	workspace: SandboxWorkspaceContext,
 	input: WorkspaceWriteInquiry,
 ): Promise<boolean> {
-	if (!input.targetDeadlines.size && !input.directoryDeadlines?.size) return false;
+	if (!input.pathDeadlines.size && !input.directoryDeadlines?.size) return false;
 	const writers = workspaceWriterRecords(workspace);
 	// Both Date.now() and epoch+hrtime trace timestamps are floored to 1 ms quantization against wall time.
 	const fromBound = input.from - 1;
 	const untilBound = input.until + 1;
+	const rootPrefixes = [workspace.sandboxRoot, workspace.sourceRoot].map((root) =>
+		root.length > 1 && root.endsWith("/") ? root.slice(0, -1) : root,
+	);
+	const toWorkspaceRelative = (rawTarget: string): string | undefined => {
+		const trimmed = rawTarget.length > 1 && rawTarget.endsWith("/") ? rawTarget.slice(0, -1) : rawTarget;
+		for (const root of rootPrefixes) {
+			if (trimmed === root) return "";
+			if (trimmed.startsWith(`${root}/`)) return trimmed.slice(root.length + 1);
+		}
+		return undefined;
+	};
 	const completed = new Map<string, SessionWriter[]>();
 	for (const writer of writers)
 		if (writer.endedAt !== undefined && writer.endedAt < fromBound)
@@ -6651,39 +6715,60 @@ export async function observeWorkspaceWrites(
 				records.push(writer);
 				completed.set(key, records);
 			}
-	for (const other of writers)
+	const overlappingWrites: TracedWrite[] = [];
+	let hasForeignSymlinkMutation = false;
+	for (const other of writers) {
 		if (
-			!input.exclude.includes(other.id) &&
-			other.startedAt <= untilBound &&
-			(other.endedAt ?? Infinity) >= fromBound
-		) {
-			const { writes: tail, unsafe } = await readWriterTrace(other);
-			// Shared parent traces retain the child's original opens after its complete tree has exited.
-			if ((other.endedAt ?? Infinity) < fromBound) continue;
-			if (unsafe) return true;
-			for (const write of tail) {
-				if (other.owner === input.owner && input.processes?.has(write.pid!)) continue;
-				if (
-					completed
-						.get(`${other.owner}:${write.pid}`)
-						?.some((record) => write.at >= record.startedAt - 1 && write.at <= record.endedAt! + 1)
-				)
-					continue;
-				if (!write.opened && write.at < fromBound) continue;
-				if (write.at > untilBound) continue;
-				if (!write.paths) return true;
-				for (const rawTarget of write.paths) {
-					if (!rawTarget) continue;
-					const target = rawTarget.length > 1 && rawTarget.endsWith("/") ? rawTarget.slice(0, -1) : rawTarget;
-					const pathDeadline = input.targetDeadlines.get(target);
-					if (pathDeadline !== undefined && write.at <= pathDeadline + 1) return true;
-					if (input.directoryDeadlines?.size) {
-						const dirDeadline = input.directoryDeadlines.get(path.posix.dirname(target));
-						if (dirDeadline !== undefined && write.at <= dirDeadline + 1) return true;
-					}
+			input.exclude.includes(other.id) ||
+			other.startedAt > untilBound ||
+			(other.endedAt ?? Infinity) < fromBound
+		)
+			continue;
+		const { writes: tail, unsafe } = await readWriterTrace(other);
+		// Shared parent traces retain the child's original opens after its complete tree has exited.
+		if ((other.endedAt ?? Infinity) < fromBound) continue;
+		if (unsafe) return true;
+		for (const write of tail) {
+			if (other.owner === input.owner && input.processes?.has(write.pid!)) continue;
+			const writeEnd = Math.max(write.at, write.endAt ?? write.at);
+			if (
+				completed
+					.get(`${other.owner}:${write.pid}`)
+					?.some((record) => write.at >= record.startedAt - 1 && writeEnd <= record.endedAt! + 1)
+			)
+				continue;
+			// Non-open write intervals [at, endAt] intersect [from, until]; open handles stay live past `at`.
+			if (!write.opened && writeEnd < fromBound) continue;
+			if (write.at > untilBound) continue;
+			if (!write.paths) return true;
+			if (write.createsSymlink) hasForeignSymlinkMutation = true;
+			overlappingWrites.push(write);
+		}
+	}
+	const parentRel = (rel: string) => {
+		const slashIdx = rel.lastIndexOf("/");
+		return slashIdx < 0 ? "" : rel.slice(0, slashIdx);
+	};
+	for (const write of overlappingWrites) {
+		const followFinal = write.followFinal ?? true;
+		for (const rawTarget of write.paths!) {
+			if (!rawTarget) continue;
+			const rawRel = toWorkspaceRelative(rawTarget);
+			if (rawRel === undefined) continue;
+			const resolved = input.resolveWorkspaceWrite
+				? input.resolveWorkspaceWrite(rawRel, followFinal, hasForeignSymlinkMutation)
+				: { paths: [rawRel] };
+			if (resolved.unprovable) return true;
+			for (const rel of resolved.paths) {
+				const pathDeadline = input.pathDeadlines.get(rel);
+				if (pathDeadline !== undefined && write.at <= pathDeadline + 1) return true;
+				if (input.directoryDeadlines?.size && rel !== "") {
+					const dirDeadline = input.directoryDeadlines.get(parentRel(rel));
+					if (dirDeadline !== undefined && write.at <= dirDeadline + 1) return true;
 				}
 			}
 		}
+	}
 	return false;
 }
 function writerOwnership(
@@ -6692,42 +6777,50 @@ function writerOwnership(
 ): WorkspaceTransactionOwnership | undefined {
 	if (writers.some((writer) => !writer.written || !writer.observed || writer.endedAt === undefined)) return;
 	const observed = new Map<string, number>();
+	const observedNoFollow = new Map<string, number>();
 	const observedDirectories = new Map<string, number>();
+	const observedDirectoriesNoFollow = new Map<string, number>();
+	const writtenTargetsMap = new Map<string, { readonly path: string; readonly followFinal: boolean }>();
 	const startedAt = Math.min(...writers.map((writer) => writer.startedAt));
 	for (const writer of writers) {
 		for (const [name, at] of writer.observed!) {
 			const effectiveAt = writer.replayed ? writer.endedAt! : at;
 			observed.set(name, Math.max(observed.get(name) ?? 0, effectiveAt));
 		}
+		for (const [name, at] of writer.observedNoFollow ?? []) {
+			const effectiveAt = writer.replayed ? writer.endedAt! : at;
+			observedNoFollow.set(name, Math.max(observedNoFollow.get(name) ?? 0, effectiveAt));
+		}
 		for (const [name, at] of writer.observedDirectories ?? []) {
 			const effectiveAt = writer.replayed ? writer.endedAt! : at;
 			observedDirectories.set(name, Math.max(observedDirectories.get(name) ?? 0, effectiveAt));
 		}
-	}
-	const roots = [session.workspace.sandboxRoot, session.sourceRoot];
-	const mapDeadlines = (source: ReadonlyMap<string, number> | undefined) => {
-		const mapped = new Map<string, number>();
-		if (!source?.size) return mapped;
-		for (const [name, deadline] of source) {
-			for (const root of roots) {
-				const full = name ? path.posix.join(root, name) : root;
-				const prev = mapped.get(full);
-				if (prev === undefined || deadline > prev) mapped.set(full, deadline);
-			}
+		for (const [name, at] of writer.observedDirectoriesNoFollow ?? []) {
+			const effectiveAt = writer.replayed ? writer.endedAt! : at;
+			observedDirectoriesNoFollow.set(name, Math.max(observedDirectoriesNoFollow.get(name) ?? 0, effectiveAt));
 		}
-		return mapped;
-	};
+		const targets = writer.writtenTargets ?? writer.written!.map((p) => ({ path: p, followFinal: true }));
+		for (const item of targets) {
+			const key = `${item.followFinal ? 1 : 0}\0${item.path}`;
+			if (!writtenTargetsMap.has(key)) writtenTargetsMap.set(key, item);
+		}
+	}
 	return {
 		written: new Set(writers.flatMap((writer) => writer.written!)),
+		writtenTargets: [...writtenTargetsMap.values()],
 		observed,
+		observedNoFollow,
 		observedDirectories,
+		observedDirectoriesNoFollow,
 		endedAt: Math.max(0, ...writers.map((writer) => writer.endedAt!)),
 		interfered: (check) => {
-			const targetDeadlines = mapDeadlines(check.pathDeadlines);
-			const directoryDeadlines = mapDeadlines(check.directoryDeadlines);
+			const pathDeadlines = check.pathDeadlines ?? new Map<string, number>();
+			const directoryDeadlines = check.directoryDeadlines;
 			let until = -Infinity;
-			for (const deadline of targetDeadlines.values()) if (deadline > until) until = deadline;
-			for (const deadline of directoryDeadlines.values()) if (deadline > until) until = deadline;
+			for (const deadline of pathDeadlines.values()) if (deadline > until) until = deadline;
+			if (directoryDeadlines) {
+				for (const deadline of directoryDeadlines.values()) if (deadline > until) until = deadline;
+			}
 			if (until === -Infinity) return Promise.resolve(false);
 			return observeWorkspaceWrites(session.workspace, {
 				exclude: writers.map((writer) => writer.id),
@@ -6735,8 +6828,9 @@ function writerOwnership(
 				processes: new Set(writers.flatMap((writer) => writer.pids ?? [])),
 				from: Math.min(startedAt, check.from),
 				until,
-				targetDeadlines,
+				pathDeadlines,
 				directoryDeadlines,
+				resolveWorkspaceWrite: check.resolveWorkspaceWrite,
 			});
 		},
 	};
