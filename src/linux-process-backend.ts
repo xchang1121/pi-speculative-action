@@ -964,7 +964,14 @@ export class LinuxProcessReuseBackend {
 	}
 	/** The issued operation owns its launch context independently of the enclosing tool's implementation. */
 	bindingAvailable(binding: ProcessExecutionBinding): boolean {
-		return binding.available && !this.unadoptableWeakKeys.has(binding.key);
+		if (!binding.available || this.unadoptableWeakKeys.has(binding.key)) return false;
+		const invocation = this.handoffs.resolveBinding(binding, binding.scope);
+		if (!invocation) return false;
+		try {
+			return statSync(invocation.cwd).isDirectory();
+		} catch {
+			return false;
+		}
 	}
 	bindingWorkspace(binding: ProcessExecutionBinding): string {
 		return this.boundInvocation(binding, binding.scope).sourceRoot;
@@ -2633,10 +2640,7 @@ export class LinuxProcessReuseBackend {
 		};
 		input.onActorWait?.((waitSignal, waitOptions) => {
 			const boost = waitOptions?.boost === true;
-			const stallTimeoutMs = speculativeConfig().nativeBuild.domainStallTimeoutMs;
-			let lastStats = boost ? session.domain.priority?.(true) : undefined;
-			let lastProgressAt = performance.now();
-			let stallReported = false;
+			if (boost) session.domain.priority?.(true);
 			const stopWatch = watchLiveAdoptability(
 				() => !waitSignal.aborted && !session.signal.aborted && session.incompleteReasons.size === 0,
 				async () => {
@@ -2647,35 +2651,7 @@ export class LinuxProcessReuseBackend {
 					return false;
 				},
 				waitSignal,
-				boost
-					? {
-							ignoreForeground: true,
-							onTick: () => {
-								if (stallReported) return;
-								const current = session.domain.priority?.(true);
-								const now = performance.now();
-								if (!current || current.pids === 0n) {
-									lastStats = current;
-									lastProgressAt = now;
-									return;
-								}
-								if (
-									!lastStats ||
-									current.usageUsec !== lastStats.usageUsec ||
-									current.pids !== lastStats.pids
-								) {
-									lastStats = current;
-									lastProgressAt = now;
-									return;
-								}
-								if (now - lastProgressAt >= stallTimeoutMs) {
-									stallReported = true;
-									markSessionUnadoptable(session, "process_stalled");
-									waitOptions?.onStall?.();
-								}
-							},
-					  }
-					: undefined,
+				boost ? { ignoreForeground: true } : undefined,
 			);
 			return () => {
 				stopWatch();
@@ -4865,6 +4841,14 @@ export class LinuxProcessReuseBackend {
 		const cwd = projection.toPhysical(invocation.cwd);
 		const executable = projection.toPhysical(invocation.executable);
 		if (!cwd || !executable) throw new Error("bound process paths are unmapped");
+		if (launch) {
+			try {
+				if (!statSync(cwd).isDirectory()) throw new Error(`bound process cwd is not a directory: ${invocation.cwd}`);
+			} catch (error) {
+				if (error instanceof Error && error.message.startsWith("bound process cwd")) throw error;
+				throw new Error(`bound process cwd is unavailable: ${invocation.cwd}`);
+			}
+		}
 		const environment = launch && invocation.stepIdentity
 			? { ...invocation.environment, ...await controlledRuntimeEnvironment(invocation.environment, false) }
 			: invocation.environment;
@@ -5036,13 +5020,12 @@ function watchLiveAdoptability(
 	active: () => boolean,
 	probe: () => Promise<boolean>,
 	signal?: AbortSignal,
-	options?: { readonly ignoreForeground?: boolean; readonly onTick?: () => void },
+	options?: { readonly ignoreForeground?: boolean },
 ): () => void {
 	let stopped = !active();
 	let checking = false;
 	const tick = () => {
 		if (stopped || checking || (!options?.ignoreForeground && hasForegroundWork()) || !active()) return;
-		options?.onTick?.();
 		checking = true;
 		void probe().then((hit) => { if (hit) stop(); }).finally(() => { checking = false; });
 	};
@@ -5184,7 +5167,7 @@ async function captureDependencies(
 		};
 		// The pathname walk resolves links once. Qualified prefixes are shared by every terminal input in this cut.
 		const walkInput = sharedWalk(
-			async ([target, ancestor]: readonly [string, boolean]): Promise<Awaited<ReturnType<typeof entry>> | undefined> => {
+			async (target: string): Promise<Awaited<ReturnType<typeof entry>> | undefined> => {
 				if (containsAnyFilesystemPath(volatilePaths, target)) return;
 				const captured = await entry(target).catch(ignoreMissingOrDenied);
 				if (
@@ -5193,17 +5176,16 @@ async function captureDependencies(
 					(captured.info.uid !== 0n && captured.info.uid !== BigInt(process.getuid?.() ?? -1)) ||
 					captured.link !== undefined ||
 					((captured.info.mode & 18n) !== 0n &&
-						!(ancestor && captured.info.isDirectory() && (captured.info.mode & 0o1000n) !== 0n)) ||
+						!(captured.info.isDirectory() && (captured.info.mode & 0o1000n) !== 0n)) ||
 					(!captured.info.isFile() && !captured.info.isDirectory())
 				)
 					return;
-				return target === path.dirname(target) || (await walkInput([path.dirname(target), true]))
+				return target === path.dirname(target) || (await walkInput(path.dirname(target)))
 					? captured
 					: undefined;
 			},
-			([target, ancestor]) => `${ancestor ? "1" : "0"}:${target}`,
 		);
-		const input = (target: string, ancestor = false) => walkInput([target, ancestor]);
+		const input = (target: string, _ancestor?: boolean) => walkInput(target);
 		const object = sharedWalk(
 			async ([physical, role, listed, absent, safe]: readonly [string, DependencyRole, boolean, boolean, boolean]) => {
 				const captured = safe && !absent ? await input(physical, !listed) : undefined;
@@ -5986,20 +5968,24 @@ async function captureDependencies(
 								?.map((dependency) => (dependency.kind === "file" ? { ...dependency, role } : dependency)),
 						};
 					const pin = session.metadata.pins.get(physical);
-					if (pin === "ambiguous") return { physical, value: undefined };
-					if (pin) {
+					if (pin === "ambiguous") {
+						const info = !listed && safe && !absent ? (await hostInput(physical, true))?.info : undefined;
+						if (!info?.isDirectory()) return { physical, value: undefined };
+					} else if (pin) {
 						const info = safe && !absent ? (await hostInput(physical, !listed))?.info : undefined;
+						const directoryTraversalOnly = Boolean(!listed && info?.isDirectory());
 						if (
 							!info ||
 							info.dev !== pin[0] ||
 							info.ino !== pin[1] ||
 							info.mode !== pin[2] ||
-							info.nlink !== pin[3] ||
 							info.uid !== pin[4] ||
 							info.gid !== pin[5] ||
-							info.size !== pin[6] ||
-							info.mtimeNs !== pin[7] ||
-							info.ctimeNs !== pin[8]
+							(!directoryTraversalOnly &&
+								(info.nlink !== pin[3] ||
+									info.size !== pin[6] ||
+									info.mtimeNs !== pin[7] ||
+									info.ctimeNs !== pin[8]))
 						)
 							return { physical, value: undefined };
 					}
