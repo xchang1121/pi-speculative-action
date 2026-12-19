@@ -3834,10 +3834,12 @@ export class LinuxProcessReuseBackend {
 										.filter((taint) => !accepted.includes(taint)),
 								),
 							];
-							const earlyExcludedWrite = firstUnrepresentableExcludedWrite(
-								session,
-								observed.flatMap((part) => part.written ?? []),
-							);
+							const earlyExcludedWrite = outlet
+								? firstUnrepresentableExcludedWrite(
+										session,
+										observed.flatMap((part) => part.written ?? []),
+									)
+								: undefined;
 							if (earlyBlockingTaints.length > 0) {
 								// Wake any Actor waiting on this child handoff immediately rather than after dependency capture.
 								this.handoffs.complete(weakKey, work);
@@ -3849,10 +3851,8 @@ export class LinuxProcessReuseBackend {
 								}
 							}
 							if (earlyExcludedWrite !== undefined) {
-								const reason = `top_evidence:mutable:${earlyExcludedWrite}`;
 								this.handoffs.complete(weakKey, work);
-								markSessionUnadoptable(session, reason);
-								recordHostUnadoptable(reason);
+								markSessionUnadoptable(session, `top_evidence:mutable:${earlyExcludedWrite}`);
 							}
 							const skipOutletCapture =
 								outlet &&
@@ -3860,22 +3860,14 @@ export class LinuxProcessReuseBackend {
 									earlyBlockingTaints.length > 0 ||
 									earlyExcludedWrite !== undefined ||
 									(!session.adoptable && !observation.complete));
-							const skipChildCapture =
-								!outlet &&
-								(earlyExcludedWrite !== undefined ||
-									(earlyBlockingTaints.length > 0 && !(observation.written?.length)));
-							if (skipChildCapture) {
+							const skipUntouchedTaintedChild =
+								!outlet && earlyBlockingTaints.length > 0 && !(observation.written?.length);
+							if (skipUntouchedTaintedChild) {
 								transactionFinishing = true;
-								await transaction.abort(observation.written?.length ? undefined : true).catch(() => undefined);
+								await transaction.abort(true).catch(() => undefined);
 								this.add(session, "tainted");
-								if (!session.metrics.lastError) {
-									this.setError(
-										session,
-										earlyBlockingTaints.length
-											? `tainted:${earlyBlockingTaints.join(",")}`
-											: `evidence:mutable:${earlyExcludedWrite}`,
-									);
-								}
+								if (!session.metrics.lastError)
+									this.setError(session, `tainted:${earlyBlockingTaints.join(",")}`);
 								reusable = false;
 							} else if (skipOutletCapture) {
 								transactionFinishing = true;

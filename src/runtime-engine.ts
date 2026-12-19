@@ -750,19 +750,6 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 	private hasPartialOutputs(entry: Entry<Output>) {
 		return entry.route.partialOutputs === true;
 	}
-	private hasOtherRunningExclusive(entry: Entry<Output>) {
-		for (const other of this.running) {
-			if (
-				other !== entry &&
-				!other.work.controller.signal.aborted &&
-				!this.effectiveParent(other) &&
-				other.route.reuse === "exclusive_branch"
-			) {
-				return true;
-			}
-		}
-		return false;
-	}
 	private canKeepDetached(entry: Entry<Output>) {
 		if (
 			entry.phase !== "running" ||
@@ -772,7 +759,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		)
 			return false;
 		if (entry.route.reuse === "exclusive_branch") {
-			return entry.hasActiveWaiters?.() === true || !this.hasOtherRunningExclusive(entry);
+			return entry.hasActiveWaiters?.() === true;
 		}
 		return true;
 	}
@@ -1471,9 +1458,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 											!other.pins &&
 											!other.handles.size &&
 											!this.hasParentUsers(other) &&
-											(other.partialOnly ||
-												other.unadoptable ||
-												(other.route.reuse === "exclusive_branch" && other.hasActiveWaiters?.() !== true))
+											(other.partialOnly || other.unadoptable)
 										) {
 											victims.push(other);
 										}
@@ -1517,11 +1502,6 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 						entry.parent = base;
 						this.pool.insert(entry, this.effectiveParent(entry)?.id);
 						this.running.add(entry);
-						if (!base && route.reuse === "exclusive_branch") {
-							for (const other of [...this.running]) {
-								if (other !== entry) this.releaseUnreferenced(other);
-							}
-						}
 						this.attach(handle, entry);
 						admitted();
 						this.lifetime.track(this.run(entry, branch));

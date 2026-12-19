@@ -278,13 +278,12 @@ function isSelfRelatimeAdvance(
 	selfOpened: boolean,
 ): boolean {
 	return (
+		selfOpened &&
 		before.nonAtimeDigest !== undefined &&
 		before.nonAtimeDigest === after.nonAtimeDigest &&
 		before.atimeNs !== undefined &&
 		after.atimeNs !== undefined &&
-		after.atimeNs > before.atimeNs &&
-		// Linux fs/inode.c relatime_need_update(): updates atime if atime <= mtime/ctime (selfOpened) or >= 24h old.
-		(selfOpened || after.atimeNs - before.atimeNs >= 86_400_000_000_000n)
+		after.atimeNs > before.atimeNs
 	);
 }
 const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });

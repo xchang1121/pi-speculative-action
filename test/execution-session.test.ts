@@ -1052,11 +1052,10 @@ test("special procfs/sysfs paths classify as clock, binary files skip pattern pr
 	}
 });
 
-test("released exclusive_branch stays detached when uncontended, aborts on contending exclusive_branch unless waiters are active", async () => {
+test("released exclusive_branch aborts promptly unless another candidate is actively joined on its subcomputations", async () => {
 	const dir = await directories.create();
 	const idleGate = gated();
 	const joinedGate = gated();
-	const contenderGate = gated();
 	let activeWaiters = 1;
 	let notifyDrained: (() => void) | undefined;
 	const abortedCmds: string[] = [];
@@ -1084,9 +1083,6 @@ test("released exclusive_branch stays detached when uncontended, aborts on conte
 				);
 				await Promise.race([joinedGate.wait(), aborted(sig, joinedGate)]);
 				sig.throwIfAborted();
-			} else if (cmd === "contender") {
-				await Promise.race([contenderGate.wait(), aborted(sig, contenderGate)]);
-				sig.throwIfAborted();
 			}
 			return capturedText(cmd, async () => cmd);
 		},
@@ -1098,11 +1094,6 @@ test("released exclusive_branch stays detached when uncontended, aborts on conte
 		await idleGate.entered;
 		session.release(idle.runID);
 		expect(await idle.completion).toMatchObject({ status: "cancelled" });
-		await new Promise((r) => setTimeout(r, 20));
-		expect(abortedCmds.includes("refuted-idle")).toBe(false);
-
-		const contender = session.speculate({ tool: "bash", input: { command: "contender" } });
-		await contenderGate.entered;
 		await expect.poll(() => abortedCmds.includes("refuted-idle")).toBe(true);
 
 		const joined = session.speculate({ tool: "bash", input: { command: "refuted-joined" } });
@@ -1115,13 +1106,9 @@ test("released exclusive_branch stays detached when uncontended, aborts on conte
 		activeWaiters = 0;
 		notifyDrained?.();
 		await expect.poll(() => abortedCmds.includes("refuted-joined")).toBe(true);
-
-		contenderGate.release();
-		await contender.completion;
 	} finally {
 		idleGate.release();
 		joinedGate.release();
-		contenderGate.release();
 		await session.close();
 	}
 });

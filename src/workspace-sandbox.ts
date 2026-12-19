@@ -7587,13 +7587,13 @@ async function createWorkspaceTransactionDriver(
 				}
 				regularStructureTransitions(versions.snapshot, checkpoint);
 				fenced = false;
-				versions = await retain(checkpoint, !overlapped);
+				versions = await retain(checkpoint);
 				const verified = await captureStructure();
 				if (!sameWorkspaceChangeSnapshot(checkpoint, verified)) {
 					if (overlapped) return await settleOverlapped(checkpoint, verified);
 					continue;
 				}
-				fenced = !overlapped;
+				fenced = true;
 				return { versions, racing: [] };
 			}
 			throw new Error("workspace did not stabilize before transaction execution");
@@ -7972,7 +7972,7 @@ function createThinkfsStructureCapture(
 		const isFull = delta.kind === "full";
 		const rawPaths = isFull ? delta.changes.map((item) => item.path) : delta.paths;
 		const filteredPaths = rawPaths.filter((item) => !item || !isSnapshotExcluded(slash(item)));
-		if (!isFull && filteredPaths.length === 0 && previous) {
+		if (!isFull && filteredPaths.length === 0 && !delta.hasDeletions && previous) {
 			return previous.snapshot;
 		}
 		if (isFull && filteredPaths.length === 0) {
@@ -7986,7 +7986,7 @@ function createThinkfsStructureCapture(
 		const listings = !isFull && previous ? new Map(previous.listings) : new Map<string, ReadonlySet<string>>();
 		const refresh = new Set<string>();
 		let aliasesAffected = false;
-		let needPrune = isFull;
+		let needPrune = isFull || (!isFull && delta.hasDeletions);
 		const touchedObjects = new Set<string>();
 		const recordAliasImpact = (item: WorkspaceStructureEntry | undefined) => {
 			if (item?.kind === "file" && (item.links > 1 || Boolean(item.aliases?.length))) {
@@ -8014,18 +8014,15 @@ function createThinkfsStructureCapture(
 					if (prevListing) {
 						for (const prevName of prevListing) {
 							if (!curListing.has(prevName)) {
-								const childRel = resource ? path.join(resource, prevName) : prevName;
-								if (!refresh.has(childRel) || entries.get(childRel)?.kind === "directory") {
-									needPrune = true;
-									break;
-								}
+								needPrune = true;
+								break;
 							}
 						}
 					}
 				}
 			} else {
 				listings.delete(resource);
-				if (prior?.kind === "directory") needPrune = true;
+				if (prior && (!entry || prior.kind === "directory")) needPrune = true;
 			}
 			recordAliasImpact(prior);
 			recordAliasImpact(entry);
