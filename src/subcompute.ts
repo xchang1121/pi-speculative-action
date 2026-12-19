@@ -109,6 +109,7 @@ type SubcomputeScope = {
 	readonly runtimes: readonly TrustedStepRuntime[];
 	readonly clients: Set<Socket>;
 	readonly socket: string;
+	readonly timeoutMs: number;
 	readonly identity: string;
 	readonly currentIdentity: () => string;
 	readonly proofs: ResourceVersionToken[];
@@ -131,7 +132,10 @@ export function controlledSubcomputeChannel(environment: Readonly<Record<string,
 		socket: scope.socket,
 		identity: scope.identity,
 		readOnlyDirectories: [...new Set(scope.runtimes.flatMap((runtime) => runtime.readOnlyDirectories))],
-		environment: (base: Readonly<Record<string, string | undefined>>) => adapterEnvironment(scope, base),
+		environment: (base: Readonly<Record<string, string | undefined>>) => ({
+			...adapterEnvironment(scope, base),
+			PI_SUBCOMPUTE_TIMEOUT_MS: String(scope.timeoutMs),
+		}),
 		retain(): () => void {
 			scope.retained++;
 			let released = false;
@@ -234,10 +238,13 @@ export class SubcomputeService {
 		const general = this.configuration.current.subcomputation.exposeToControlledProcesses;
 		if (!general && ![...this.trusted.values()].some((step) => this.trustedEnabled(step))) return {};
 		const existing = this.scope(base.PI_SUBCOMPUTE_CONTEXT);
-		const timeoutMs = String(this.configuration.current.subcomputation.socketTimeoutMs);
 		const transport =
 			existing && existing.state.kind === "proven" && existing.socket === base.PI_SUBCOMPUTE_SOCKET && existing.currentIdentity() === existing.identity
-				? { PI_SUBCOMPUTE_SOCKET: existing.socket, PI_SUBCOMPUTE_CONTEXT: base.PI_SUBCOMPUTE_CONTEXT!, PI_SUBCOMPUTE_TIMEOUT_MS: timeoutMs }
+				? {
+						PI_SUBCOMPUTE_SOCKET: existing.socket,
+						PI_SUBCOMPUTE_CONTEXT: base.PI_SUBCOMPUTE_CONTEXT!,
+						PI_SUBCOMPUTE_TIMEOUT_MS: String(existing.timeoutMs),
+					}
 				: await this.environment(general).catch((error: unknown) => {
 						if (general) throw error;
 						return undefined;
@@ -370,9 +377,10 @@ export class SubcomputeService {
 		const token = randomUUID();
 		const owner = this.owners.getStore();
 		const activeOwner = owner && !owner.closed ? owner : undefined;
+		const timeoutMs = this.configuration.current.subcomputation.socketTimeoutMs;
 		const timer = general || !activeOwner ? setTimeout(
 			() => this.releaseScope(token),
-			this.configuration.current.subcomputation.socketTimeoutMs,
+			timeoutMs,
 		).unref() : undefined;
 		const currentIdentity = () => digestObject({
 			general,
@@ -388,6 +396,7 @@ export class SubcomputeService {
 			runtimes,
 			clients: new Set(),
 			socket,
+			timeoutMs,
 			proofs: [],
 			general,
 			state: { kind: "proven", busy: 0 },
@@ -399,7 +408,7 @@ export class SubcomputeService {
 		return {
 			PI_SUBCOMPUTE_SOCKET: socket,
 			PI_SUBCOMPUTE_CONTEXT: token,
-			PI_SUBCOMPUTE_TIMEOUT_MS: String(this.configuration.current.subcomputation.socketTimeoutMs),
+			PI_SUBCOMPUTE_TIMEOUT_MS: String(timeoutMs),
 		};
 	}
 	releaseDeferredScope(token: string): void {
