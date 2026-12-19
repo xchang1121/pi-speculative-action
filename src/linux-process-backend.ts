@@ -160,6 +160,7 @@ import {
 	captureAbsenceDependency,
 	captureDirectoryDependency,
 	captureMetadataDependency,
+	captureSymlinkDependency,
 	createSharedValidationCache,
 	withDependencyValidationScope,
 	ProcessHandoffOwnership,
@@ -203,7 +204,7 @@ import { ProvenanceCertificateStore } from "./reuse-store.ts";
 import { withPriorityIO } from "./resource-version.ts";
 import { LeaseScope, PendingTasks, RuntimeLifecycleLane, waitForCompletion } from "./runtime-lifecycle.ts";
 import { cause, zeroValidationMetrics, type ResourceValidation } from "./settlement.ts";
-import type { ExecutionObservation, TracedWrite, TraceTail } from "./execution-observer.ts";
+import type { ExecutionObservation, TracedWrite, TraceTail, WorkspaceWriteRecord } from "./execution-observer.ts";
 import {
 	executionRecords,
 	findEphemeralSubtreeWrites,
@@ -218,6 +219,7 @@ import { TimelineInterval } from "./task-timing.ts";
 import type {
 	SandboxWorkspaceChange,
 	SandboxWorkspaceContext,
+	WorkspaceObservedAccess,
 	WorkspaceStructureSnapshot,
 	WorkspaceRegularDelta,
 	WorkspaceTransactionCapture,
@@ -494,16 +496,38 @@ interface SessionWriter {
 	pids?: readonly number[];
 	closedPids?: readonly number[];
 	written?: readonly string[];
-	writtenTargets?: readonly { readonly path: string; readonly followFinal: boolean }[];
+	workspaceWrites?: readonly WorkspaceWriteRecord[];
 	external?: readonly string[];
 	descendants?: readonly SessionWriter[];
-	observed?: ReadonlyMap<string, number>;
-	observedNoFollow?: ReadonlyMap<string, number>;
-	observedDirectories?: ReadonlyMap<string, number>;
-	observedDirectoriesNoFollow?: ReadonlyMap<string, number>;
+	observed?: ReadonlyMap<string, WorkspaceObservedAccess>;
 	evidence?: DynamicDependencyCertificate;
 	observation?: ExecutionObservation;
 	ownershipReady?: Promise<void>;
+}
+function mergeObservedAccess(
+	target: Map<string, WorkspaceObservedAccess>,
+	name: string,
+	update: WorkspaceObservedAccess,
+): void {
+	const prev = target.get(name);
+	if (!prev) {
+		target.set(name, update);
+		return;
+	}
+	target.set(name, {
+		...(prev.followAt !== undefined || update.followAt !== undefined
+			? { followAt: Math.max(prev.followAt ?? -Infinity, update.followAt ?? -Infinity) }
+			: {}),
+		...(prev.noFollowAt !== undefined || update.noFollowAt !== undefined
+			? { noFollowAt: Math.max(prev.noFollowAt ?? -Infinity, update.noFollowAt ?? -Infinity) }
+			: {}),
+		...(prev.dirFollowAt !== undefined || update.dirFollowAt !== undefined
+			? { dirFollowAt: Math.max(prev.dirFollowAt ?? -Infinity, update.dirFollowAt ?? -Infinity) }
+			: {}),
+		...(prev.dirNoFollowAt !== undefined || update.dirNoFollowAt !== undefined
+			? { dirNoFollowAt: Math.max(prev.dirNoFollowAt ?? -Infinity, update.dirNoFollowAt ?? -Infinity) }
+			: {}),
+	});
 }
 async function readWriterTrace(
 	writer: SessionWriter,
@@ -3309,10 +3333,39 @@ export class LinuxProcessReuseBackend {
 							acquired,
 						});
 						const { output, computation } = replay;
-						const paths = certificate.result.journal.flatMap((event) =>
-							event.kind === "workspace" ? [event.path] : [],
+						const workspaceEvents = certificate.result.journal.filter(
+							(event): event is Extract<(typeof certificate.result.journal)[number], { kind: "workspace" }> =>
+								event.kind === "workspace",
 						);
 						const startedAt = Date.now();
+						const replayedObserved = new Map<string, WorkspaceObservedAccess>();
+						for (const dependency of certificate.dependencyCertificate.dependencies) {
+							if (!("path" in dependency) || !pathContains(session.sourceRoot, dependency.path)) continue;
+							const rel = slash(path.relative(session.sourceRoot, dependency.path));
+							const noFollow =
+								dependency.kind === "symlink" ||
+								(dependency.kind === "metadata" && !dependency.followSymlinks);
+							const isDir =
+								(dependency.kind === "directory" && dependency.entriesDigest !== undefined) ||
+								dependency.kind === "metadata";
+							mergeObservedAccess(replayedObserved, rel, {
+								...(noFollow ? { noFollowAt: startedAt } : { followAt: startedAt }),
+								...(isDir ? (noFollow ? { dirNoFollowAt: startedAt } : { dirFollowAt: startedAt }) : {}),
+							});
+						}
+						const replayedWsEvents = workspaceEvents.filter((event) => pathContains(session.sourceRoot, event.path));
+						const replayedPlainPaths = replayedWsEvents
+							.filter((event) => event.before.kind !== "symlink" && event.after.kind !== "symlink")
+							.flatMap((event) => [event.path, session.projection.toPhysical(event.path)!]);
+						const replayedSymlinkWrites: TracedWrite[] = replayedWsEvents
+							.filter((event) => event.before.kind === "symlink" || event.after.kind === "symlink")
+							.map((event) => ({
+								at: startedAt,
+								opened: true,
+								naming: "symlink" as const,
+								followFinal: [false, false],
+								paths: [event.path, session.projection.toPhysical(event.path)!],
+							}));
 						const writer: SessionWriter = {
 							id: `${session.token}:${requestID}`,
 							owner: session.token,
@@ -3325,69 +3378,33 @@ export class LinuxProcessReuseBackend {
 									: [],
 							pid: domain?.pid,
 							evidence: certificate.dependencyCertificate,
-							external: paths.filter((target) => !pathContains(session.sourceRoot, target)),
-							written: paths
-								.filter((target) => pathContains(session.sourceRoot, target))
-								.map((target) => slash(path.relative(session.sourceRoot, target))),
-							writtenTargets: paths
-								.filter((target) => pathContains(session.sourceRoot, target))
-								.map((target) => ({ path: slash(path.relative(session.sourceRoot, target)), followFinal: false })),
+							external: workspaceEvents
+								.filter((event) => !pathContains(session.sourceRoot, event.path))
+								.map((event) => event.path),
+							written: replayedWsEvents.map((event) => slash(path.relative(session.sourceRoot, event.path))),
+							workspaceWrites: replayedWsEvents.map((event) => ({
+								operands: [{ path: slash(path.relative(session.sourceRoot, event.path)), followFinal: false }],
+								...(event.before.kind === "symlink" || event.after.kind === "symlink"
+									? { naming: "symlink" as const }
+									: {}),
+							})),
 							trace: {
 								kind: "settled",
 								writes: [
-									{
-										at: startedAt,
-										opened: true,
-										followFinal: false,
-										...(certificate.result.journal.some(
-											(entry) => entry.kind === "workspace" && entry.after.kind === "symlink",
-										)
-											? { createsSymlink: true as const }
-											: {}),
-										paths: paths.flatMap((target) => [target, session.projection.toPhysical(target)!]),
-									},
+									...(replayedPlainPaths.length
+										? [
+												{
+													at: startedAt,
+													opened: true,
+													followFinal: replayedPlainPaths.map(() => false),
+													paths: replayedPlainPaths,
+												},
+											]
+										: []),
+									...replayedSymlinkWrites,
 								],
 							},
-							observed: new Map(
-								certificate.dependencyCertificate.dependencies.flatMap((dependency) =>
-									"path" in dependency &&
-									pathContains(session.sourceRoot, dependency.path) &&
-									dependency.kind !== "symlink" &&
-									!(dependency.kind === "metadata" && !dependency.followSymlinks)
-										? [[slash(path.relative(session.sourceRoot, dependency.path)), startedAt] as const]
-										: [],
-								),
-							),
-							observedNoFollow: new Map(
-								certificate.dependencyCertificate.dependencies.flatMap((dependency) =>
-									"path" in dependency &&
-									pathContains(session.sourceRoot, dependency.path) &&
-									(dependency.kind === "symlink" ||
-										(dependency.kind === "metadata" && !dependency.followSymlinks))
-										? [[slash(path.relative(session.sourceRoot, dependency.path)), startedAt] as const]
-										: [],
-								),
-							),
-							observedDirectories: new Map(
-								certificate.dependencyCertificate.dependencies.flatMap((dependency) =>
-									"path" in dependency &&
-									pathContains(session.sourceRoot, dependency.path) &&
-									((dependency.kind === "directory" && dependency.entriesDigest !== undefined) ||
-										(dependency.kind === "metadata" && dependency.followSymlinks))
-										? [[slash(path.relative(session.sourceRoot, dependency.path)), startedAt] as const]
-										: [],
-								),
-							),
-							observedDirectoriesNoFollow: new Map(
-								certificate.dependencyCertificate.dependencies.flatMap((dependency) =>
-									"path" in dependency &&
-									pathContains(session.sourceRoot, dependency.path) &&
-									dependency.kind === "metadata" &&
-									!dependency.followSymlinks
-										? [[slash(path.relative(session.sourceRoot, dependency.path)), startedAt] as const]
-										: [],
-								),
-							),
+							observed: replayedObserved,
 						};
 						const commit = async () => {
 							this.trackReplayedCommandConsumer(commandKey, session);
@@ -4033,12 +4050,6 @@ export class LinuxProcessReuseBackend {
 										)
 											? observation.pids
 											: undefined;
-									// When it last looked at each workspace name; one the trace cannot place counts as seen at its end.
-									const looked = new Map<string, number>();
-									for (const [target, at] of (await tail.read()).seen) {
-										const name = named(target);
-										if (name !== undefined) looked.set(name, Math.max(looked.get(name) ?? 0, at));
-									}
 									// Direct PID-indexed lookup avoids scanning all historical writers on every leaf settlement.
 									const collectDescendants = () => {
 										const found: SessionWriter[] = [];
@@ -4063,12 +4074,9 @@ export class LinuxProcessReuseBackend {
 										...new Set(children.flatMap((child) => [child, ...(child.descendants ?? [])])),
 									]);
 									own.written = observation.written ?? [];
-									own.writtenTargets = observation.writtenTargets;
+									own.workspaceWrites = observation.workspaceWrites ?? [];
 									const openedNames = new Set((observation.opened ?? []).flatMap((target) => named(target) ?? []));
-									const observedMap = new Map<string, number>();
-									const observedNoFollowMap = new Map<string, number>();
-									const observedDirsMap = new Map<string, number>();
-									const observedDirsNoFollowMap = new Map<string, number>();
+									const observedMap = new Map<string, WorkspaceObservedAccess>();
 									for (const item of observation.paths) {
 										const name = named(item.path);
 										if (name === undefined) continue;
@@ -4077,10 +4085,12 @@ export class LinuxProcessReuseBackend {
 											item.role === "metadata"
 												? item.followSymlinks
 												: item.followSymlinks !== false;
-										// Opened or listed descriptors can keep reading until the process exits.
-										const at = openedNames.has(name) || isListed ? own.endedAt! : (looked.get(name) ?? own.endedAt!);
-										const targetMap = follow ? observedMap : observedNoFollowMap;
-										targetMap.set(name, Math.max(targetMap.get(name) ?? 0, at));
+										// Opened or listed descriptors can keep reading until exit; missing/unbounded records fall back to endedAt.
+										const rawAt = observation.observedAt?.get(name);
+										const at =
+											openedNames.has(name) || isListed || rawAt === undefined || !Number.isFinite(rawAt)
+												? own.endedAt!
+												: rawAt;
 										const entrySensitiveDirMeta =
 											item.role === "metadata" &&
 											(!item.fields ||
@@ -4092,15 +4102,13 @@ export class LinuxProcessReuseBackend {
 														field === "size" ||
 														field === "blocks",
 												));
-										if (isListed || entrySensitiveDirMeta) {
-											const dirMap = isListed || follow ? observedDirsMap : observedDirsNoFollowMap;
-											dirMap.set(name, Math.max(dirMap.get(name) ?? 0, at));
-										}
+										const isDir = isListed || entrySensitiveDirMeta;
+										mergeObservedAccess(observedMap, name, {
+											...(follow ? { followAt: at } : { noFollowAt: at }),
+											...(isDir ? (isListed || follow ? { dirFollowAt: at } : { dirNoFollowAt: at }) : {}),
+										});
 									}
 									own.observed = observedMap;
-									own.observedNoFollow = observedNoFollowMap;
-									own.observedDirectories = observedDirsMap;
-									own.observedDirectoriesNoFollow = observedDirsNoFollowMap;
 									ownershipSettled.resolve();
 									const acceptedNow = acceptedReplayTaints();
 									const ownStructuralIncomplete = observation.incompleteReasons.filter(
@@ -4147,14 +4155,22 @@ export class LinuxProcessReuseBackend {
 							});
 							try {
 							own.written ??= observation.written ?? [];
-							own.writtenTargets ??= observation.writtenTargets;
-							own.observed ??= new Map(
-								observation.paths
-									.flatMap(({ path: target }) => named(target) ?? [])
-									.map((name) => [name, own.endedAt!] as const),
-							);
-							own.observedNoFollow ??= own.observed;
-							own.observedDirectories ??= own.observed;
+							own.workspaceWrites ??= observation.workspaceWrites ?? [];
+							if (!own.observed) {
+								const fallbackObserved = new Map<string, WorkspaceObservedAccess>();
+								const endAt = own.endedAt!;
+								for (const item of observation.paths) {
+									const name = named(item.path);
+									if (name !== undefined)
+										mergeObservedAccess(fallbackObserved, name, {
+											followAt: endAt,
+											noFollowAt: endAt,
+											dirFollowAt: endAt,
+											dirNoFollowAt: endAt,
+										});
+								}
+								own.observed = fallbackObserved;
+							}
 							own.external = observation.external ?? [];
 							ownershipSettled.resolve();
 							const structuralIncomplete = observation.incompleteReasons.filter(
@@ -6010,6 +6026,7 @@ async function captureDependencies(
 		readonly hostComplete: boolean;
 		readonly blocked?: true;
 		readonly isFile?: boolean;
+		readonly leafSymlink?: DynamicDependency;
 	};
 	const walk: (
 		input: readonly [string, boolean, boolean?, boolean?],
@@ -6111,6 +6128,26 @@ async function captureDependencies(
 					add(prefix);
 				}
 				if (entry?.kind !== "symlink" || (!pending.length && !follow)) {
+					if (entry?.kind === "symlink" && !pending.length && !follow) {
+						if (captured)
+							hostComplete &&=
+								(captured.info.uid === 0n || captured.info.uid === BigInt(process.getuid?.() ?? -1)) &&
+								!!(await hostInput(path.dirname(next), true));
+						const logicalLink = session.projection.isWorkspacePhysical(next)
+							? session.projection.toLogical(next)
+							: next;
+						return {
+							path: next,
+							links,
+							hostComplete,
+							leafSymlink: {
+								kind: "symlink",
+								path: logicalLink,
+								target: entry.target!,
+								targetDigest: sha256Digest(entry.target!),
+							},
+						};
+					}
 					current = next;
 					leafIsFile = entry?.kind === "file";
 					continue;
@@ -6241,7 +6278,7 @@ async function captureDependencies(
 		if (!wave.length) continue;
 		const walkedWave = await mapFilesystem(wave, async (item) => {
 			const absent = item.role !== "metadata" && item.lookupFailure === "ENOENT";
-			const follow = item.role !== "metadata" || item.followSymlinks;
+			const follow = item.role === "metadata" ? item.followSymlinks : item.followSymlinks !== false;
 			const parents = item.path.split("/").includes("..");
 			// Metadata already contains the returned ABI fields; only `..` needs a normalized-lookup comparison.
 			const walked =
@@ -6383,6 +6420,11 @@ async function captureDependencies(
 						liveInputCandidates.push({ logical, physical, expectedDigest: res.wsDep.contentDigest });
 					}
 				}
+				continue;
+			}
+			if (walked!.leafSymlink) {
+				if (walked!.hostComplete) add(walked!.leafSymlink);
+				else add(undefined, `mutable:${physical}`);
 				continue;
 			}
 			if (!listed && containsAnyFilesystemPath(volatilePaths, physical)) {
@@ -6677,11 +6719,9 @@ type WorkspaceWriteInquiry = {
 	readonly until: number;
 	readonly pathDeadlines: ReadonlyMap<string, number>;
 	readonly directoryDeadlines?: ReadonlyMap<string, number>;
-	readonly resolveWorkspaceWrite?: (
-		rawRelativePath: string,
-		followFinal: boolean,
-		hasForeignSymlinkMutation: boolean,
-	) => { readonly paths: readonly string[]; readonly unprovable?: true };
+	readonly resolveWorkspaceWrites?: (
+		writes: readonly (WorkspaceWriteRecord & { readonly at: number })[],
+	) => boolean;
 	readonly owner?: string;
 	readonly processes?: ReadonlySet<number>;
 };
@@ -6716,7 +6756,6 @@ export async function observeWorkspaceWrites(
 				completed.set(key, records);
 			}
 	const overlappingWrites: TracedWrite[] = [];
-	let hasForeignSymlinkMutation = false;
 	for (const other of writers) {
 		if (
 			input.exclude.includes(other.id) ||
@@ -6741,31 +6780,43 @@ export async function observeWorkspaceWrites(
 			if (!write.opened && writeEnd < fromBound) continue;
 			if (write.at > untilBound) continue;
 			if (!write.paths) return true;
-			if (write.createsSymlink) hasForeignSymlinkMutation = true;
 			overlappingWrites.push(write);
 		}
 	}
+	const workspaceWrites: (WorkspaceWriteRecord & { readonly at: number })[] = [];
+	for (const write of overlappingWrites) {
+		const operands: { readonly path: string; readonly followFinal: boolean }[] = [];
+		let sawExternal = false;
+		for (let slot = 0; slot < write.paths!.length; slot++) {
+			const rawTarget = write.paths![slot];
+			if (!rawTarget) continue;
+			const rawRel = toWorkspaceRelative(rawTarget);
+			if (rawRel === undefined) {
+				sawExternal = true;
+				continue;
+			}
+			operands.push({ path: rawRel, followFinal: write.followFinal?.[slot] ?? true });
+		}
+		if (!operands.length) continue;
+		workspaceWrites.push({
+			at: write.at,
+			operands,
+			...(write.naming ? { naming: write.naming } : {}),
+			...(write.naming && sawExternal ? { externalPeer: true as const } : {}),
+		});
+	}
+	if (input.resolveWorkspaceWrites) return input.resolveWorkspaceWrites(workspaceWrites);
 	const parentRel = (rel: string) => {
 		const slashIdx = rel.lastIndexOf("/");
 		return slashIdx < 0 ? "" : rel.slice(0, slashIdx);
 	};
-	for (const write of overlappingWrites) {
-		const followFinal = write.followFinal ?? true;
-		for (const rawTarget of write.paths!) {
-			if (!rawTarget) continue;
-			const rawRel = toWorkspaceRelative(rawTarget);
-			if (rawRel === undefined) continue;
-			const resolved = input.resolveWorkspaceWrite
-				? input.resolveWorkspaceWrite(rawRel, followFinal, hasForeignSymlinkMutation)
-				: { paths: [rawRel] };
-			if (resolved.unprovable) return true;
-			for (const rel of resolved.paths) {
-				const pathDeadline = input.pathDeadlines.get(rel);
-				if (pathDeadline !== undefined && write.at <= pathDeadline + 1) return true;
-				if (input.directoryDeadlines?.size && rel !== "") {
-					const dirDeadline = input.directoryDeadlines.get(parentRel(rel));
-					if (dirDeadline !== undefined && write.at <= dirDeadline + 1) return true;
-				}
+	for (const write of workspaceWrites) {
+		for (const op of write.operands) {
+			const pathDeadline = input.pathDeadlines.get(op.path);
+			if (pathDeadline !== undefined && write.at <= pathDeadline + 1) return true;
+			if (input.directoryDeadlines?.size && op.path !== "") {
+				const dirDeadline = input.directoryDeadlines.get(parentRel(op.path));
+				if (dirDeadline !== undefined && write.at <= dirDeadline + 1) return true;
 			}
 		}
 	}
@@ -6776,42 +6827,34 @@ function writerOwnership(
 	writers: readonly SessionWriter[],
 ): WorkspaceTransactionOwnership | undefined {
 	if (writers.some((writer) => !writer.written || !writer.observed || writer.endedAt === undefined)) return;
-	const observed = new Map<string, number>();
-	const observedNoFollow = new Map<string, number>();
-	const observedDirectories = new Map<string, number>();
-	const observedDirectoriesNoFollow = new Map<string, number>();
-	const writtenTargetsMap = new Map<string, { readonly path: string; readonly followFinal: boolean }>();
+	const observed = new Map<string, WorkspaceObservedAccess>();
+	const writesMap = new Map<string, WorkspaceWriteRecord>();
 	const startedAt = Math.min(...writers.map((writer) => writer.startedAt));
 	for (const writer of writers) {
-		for (const [name, at] of writer.observed!) {
-			const effectiveAt = writer.replayed ? writer.endedAt! : at;
-			observed.set(name, Math.max(observed.get(name) ?? 0, effectiveAt));
+		for (const [name, access] of writer.observed!) {
+			if (writer.replayed) {
+				const endAt = writer.endedAt!;
+				mergeObservedAccess(observed, name, {
+					...(access.followAt !== undefined ? { followAt: endAt } : {}),
+					...(access.noFollowAt !== undefined ? { noFollowAt: endAt } : {}),
+					...(access.dirFollowAt !== undefined ? { dirFollowAt: endAt } : {}),
+					...(access.dirNoFollowAt !== undefined ? { dirNoFollowAt: endAt } : {}),
+				});
+			} else {
+				mergeObservedAccess(observed, name, access);
+			}
 		}
-		for (const [name, at] of writer.observedNoFollow ?? []) {
-			const effectiveAt = writer.replayed ? writer.endedAt! : at;
-			observedNoFollow.set(name, Math.max(observedNoFollow.get(name) ?? 0, effectiveAt));
-		}
-		for (const [name, at] of writer.observedDirectories ?? []) {
-			const effectiveAt = writer.replayed ? writer.endedAt! : at;
-			observedDirectories.set(name, Math.max(observedDirectories.get(name) ?? 0, effectiveAt));
-		}
-		for (const [name, at] of writer.observedDirectoriesNoFollow ?? []) {
-			const effectiveAt = writer.replayed ? writer.endedAt! : at;
-			observedDirectoriesNoFollow.set(name, Math.max(observedDirectoriesNoFollow.get(name) ?? 0, effectiveAt));
-		}
-		const targets = writer.writtenTargets ?? writer.written!.map((p) => ({ path: p, followFinal: true }));
-		for (const item of targets) {
-			const key = `${item.followFinal ? 1 : 0}\0${item.path}`;
-			if (!writtenTargetsMap.has(key)) writtenTargetsMap.set(key, item);
+		const writerOps =
+			writer.workspaceWrites ??
+			writer.written!.map((p): WorkspaceWriteRecord => ({ operands: [{ path: p, followFinal: true }] }));
+		for (const op of writerOps) {
+			const key = `${op.naming ?? ""}:${op.externalPeer ? 1 : 0}\0${op.operands.map((o) => `${o.followFinal ? 1 : 0}:${o.path}`).join("\0")}`;
+			if (!writesMap.has(key)) writesMap.set(key, op);
 		}
 	}
 	return {
-		written: new Set(writers.flatMap((writer) => writer.written!)),
-		writtenTargets: [...writtenTargetsMap.values()],
+		writes: [...writesMap.values()],
 		observed,
-		observedNoFollow,
-		observedDirectories,
-		observedDirectoriesNoFollow,
 		endedAt: Math.max(0, ...writers.map((writer) => writer.endedAt!)),
 		interfered: (check) => {
 			const pathDeadlines = check.pathDeadlines ?? new Map<string, number>();
@@ -6830,7 +6873,7 @@ function writerOwnership(
 				until,
 				pathDeadlines,
 				directoryDeadlines,
-				resolveWorkspaceWrite: check.resolveWorkspaceWrite,
+				resolveWorkspaceWrites: check.resolveWorkspaceWrites,
 			});
 		},
 	};
@@ -7608,7 +7651,7 @@ async function captureActorDependencies(
 			const dedupKey =
 				input.role === "metadata"
 					? `m\0${input.path}\0${input.followSymlinks}\0${input.fields?.join(",") ?? ""}\0${input.digest}`
-					: `p\0${input.path}\0${input.role}\0${Boolean(input.listed)}\0${input.lookupFailure ?? ""}`;
+					: `p\0${input.path}\0${input.role}\0${input.followSymlinks !== false ? 1 : 0}\0${Boolean(input.listed)}\0${input.lookupFailure ?? ""}`;
 			if (seenInputs.has(dedupKey)) continue;
 			seenInputs.add(dedupKey);
 			relevant.push({ input, dedupKey, observedPath });
@@ -7659,7 +7702,7 @@ async function captureActorDependencies(
 				items.push(contentAddressed);
 				return { items, sharedComputation };
 			}
-			const follow = input.role === "metadata" ? input.followSymlinks : true;
+			const follow = input.role === "metadata" ? input.followSymlinks : input.followSymlinks !== false;
 			const leaf = inspected.leaf;
 			let info: BigIntStats | undefined;
 			let resolvedPath: string | undefined;
@@ -7668,7 +7711,7 @@ async function captureActorDependencies(
 				// lstat on the exact canonical path already returned ENOENT (not a dangling symlink).
 				info = undefined;
 				leafConfirmedMissing = true;
-			} else if (leaf?.stat && !leaf.stat.isSymbolicLink() && (input.path === observedPath || !follow)) {
+			} else if (leaf?.stat && input.path === observedPath && (!follow || !leaf.stat.isSymbolicLink())) {
 				info = leaf.stat;
 				resolvedPath = leaf.resolvedPath;
 			} else {
@@ -7718,6 +7761,8 @@ async function captureActorDependencies(
 			} else if (info.isFile()) {
 				const target = resolvedPath ?? (await view.realpath(input.path));
 				await appendRegularFile(target, info, input.role);
+			} else if (!follow && info.isSymbolicLink()) {
+				items.push(await captureSymlinkDependency(input.path, resolvedPath ?? observedPath, view));
 			} else throw new Error(`actor_special_input:${input.path}`);
 			return { items, sharedComputation };
 		};

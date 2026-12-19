@@ -33,6 +33,13 @@ export type ObservedProcessPath =
 			readonly followSymlinks: boolean;
 			readonly afterWrite?: true;
 	  } & StatObservation);
+/** One workspace write operation with per-operand final-symlink semantics and naming-mutation role. */
+export interface WorkspaceWriteRecord {
+	readonly operands: readonly { readonly path: string; readonly followFinal: boolean }[];
+	readonly naming?: "symlink" | "rename" | "link";
+	/** True when a multi-operand `rename`/`link` had its peer operand outside the workspace roots. */
+	readonly externalPeer?: true;
+}
 export interface ExecutionObservation {
 	readonly streamMetadataObserved?: boolean;
 	/** Final O_APPEND | O_NONBLOCK status flags on [stdout, stderr] when altered during execution. */
@@ -61,8 +68,10 @@ export interface ExecutionObservation {
 	readonly unsupportedSyscallsTruncated?: true;
 	/** Workspace paths, relative to it, the traced processes created, removed, renamed or opened to write. */
 	readonly written?: readonly string[];
-	/** Raw workspace-relative write targets paired with whether the syscall follows a final symlink. */
-	readonly writtenTargets?: readonly { readonly path: string; readonly followFinal: boolean }[];
+	/** Per-call workspace write operations preserving multi-operand association, follow semantics, and naming role. */
+	readonly workspaceWrites?: readonly WorkspaceWriteRecord[];
+	/** Transient in-memory last return wall-clock ms per raw workspace-relative path (`Infinity` when unbounded); never persisted. */
+	readonly observedAt?: ReadonlyMap<string, number>;
 	/** Paths where a write-intent syscall failed with EROFS or EACCES. */
 	readonly deniedWrites?: readonly string[];
 	/** Paths whose first non-ENOENT observation was an exclusive O_CREAT|O_EXCL creation in this run. */
@@ -605,6 +614,7 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 				: "";
 			const queryKey = [
 				record.name,
+				operandFollowsFinal(record, 0) ? "1" : "0",
 				dirArg,
 				record.operands.join("\0"),
 				String(record.result ?? ""),
@@ -1214,16 +1224,16 @@ export interface LiveLockConflict {
 }
 export interface TracedWrite {
 	readonly paths?: readonly string[];
+	/** Per-slot final-symlink follow flags aligned with `paths` when any slot does not follow; omitted means all follow. */
+	readonly followFinal?: readonly boolean[];
+	/** Directory-entry naming mutation kind (`symlink*`, `rename*`, `link*`). */
+	readonly naming?: "symlink" | "rename" | "link";
 	readonly at: number;
 	/** Syscall return wall-clock ms (upper bound of when a non-open write could take effect). */
 	readonly endAt?: number;
 	readonly opened: boolean;
 	readonly mapped?: true;
 	readonly pid?: number;
-	/** False when the write operates on the parent directory entry without following a final symlink. */
-	readonly followFinal?: boolean;
-	/** True when this write creates a symlink (`symlink`/`symlinkat`). */
-	readonly createsSymlink?: true;
 	/** True when this write cannot be undone as a self-created ephemeral subtree write. */
 	readonly irrevocable?: true;
 }
@@ -1235,7 +1245,6 @@ export interface TraceTailIndex {
 export interface TraceTail extends AsyncDisposable {
 	readonly version: number;
 	readonly writes: readonly TracedWrite[];
-	readonly seen: ReadonlyMap<string, number>;
 	readonly unsafe: boolean;
 	readonly blockingTaints?: ReadonlySet<ProvenanceTaint>;
 	readonly blockingUnsupportedSyscall?: string;
@@ -1267,28 +1276,43 @@ const NO_FOLLOW_ENTRY_CALLS = new Set([
 	"lstat",
 	"readlink",
 	"readlinkat",
+	"lsetxattr",
+	"lgetxattr",
+	"llistxattr",
+	"lremovexattr",
 ]);
-function writeFollowsFinal(record: BinaryRecord, slot = 0): boolean {
+const TRAILING_SLASH_FOLLOW_CALLS = new Set([
+	"lstat",
+	"newfstatat",
+	"fstatat",
+	"statx",
+	"faccessat2",
+	"readlink",
+	"readlinkat",
+	"fchownat",
+	"fchmodat2",
+	"utimensat",
+]);
+function namingKind(name: string): "symlink" | "rename" | "link" | undefined {
+	if (name === "symlink" || name === "symlinkat") return "symlink";
+	if (name === "rename" || name === "renameat" || name === "renameat2") return "rename";
+	if (name === "link" || name === "linkat") return "link";
+	return undefined;
+}
+function operandFollowsFinal(record: BinaryRecord, slot = 0): boolean {
 	const { name, args } = record;
 	if (name === "linkat") return slot === 0 && (Number(args[4] ?? 0n) & 0x400) !== 0;
+	const operand = record.operands[slot];
+	if (operand && operand.length > 1 && operand.endsWith("/") && TRAILING_SLASH_FOLLOW_CALLS.has(name)) return true;
 	if (NO_FOLLOW_ENTRY_CALLS.has(name)) return false;
-	if (name === "fchownat") return (Number(args[4] ?? 0n) & 0x100) === 0;
-	if (name === "fchmodat" || name === "fchmodat2" || name === "utimensat") return (Number(args[3] ?? 0n) & 0x100) === 0;
+	if (name === "statx") return (Number(args[2] ?? 0n) & 0x100) === 0;
+	if (name === "newfstatat" || name === "fstatat" || name === "faccessat2" || name === "fchmodat2" || name === "utimensat")
+		return (Number(args[3] ?? 0n) & 0x100) === 0;
+	if (name === "fchownat" || name === "execveat") return (Number(args[4] ?? 0n) & 0x100) === 0;
 	if (name === "open" || name === "openat") {
 		const flags = Number(args[name === "open" ? 1 : 2] ?? 0n);
 		return (flags & 0x20000) === 0 && (flags & 0xc0) !== 0xc0;
 	}
-	return true;
-}
-function readFollowsFinal(record: BinaryRecord): boolean {
-	const { name, args } = record;
-	if (NO_FOLLOW_ENTRY_CALLS.has(name) || name === "linkat") return false;
-	if (name === "statx") return (Number(args[2] ?? 0n) & 0x100) === 0;
-	if (name === "newfstatat" || name === "fstatat" || name === "faccessat" || name === "faccessat2")
-		return (Number(args[3] ?? 0n) & 0x100) === 0;
-	if (name === "fchownat") return (Number(args[4] ?? 0n) & 0x100) === 0;
-	if (name === "fchmodat" || name === "fchmodat2" || name === "utimensat") return (Number(args[3] ?? 0n) & 0x100) === 0;
-	if (name === "open" || name === "openat") return (Number(args[name === "open" ? 1 : 2] ?? 0n) & 0x20000) === 0;
 	return true;
 }
 function writesFile(record: BinaryRecord) {
@@ -1430,8 +1454,6 @@ export function traceTail(
 	const files = new Map<number, BinaryRecord[]>();
 	const parents = new Map<number, number>();
 	const replaced = new Set<number>();
-	const seen = new Map<string, number>();
-	const seenQueryRecords = new Map<string, BinaryRecord[]>();
 	const writes: TracedWrite[] = [];
 	const cwds = new Map<number, { value: string }>();
 	const names = new Map<string, string>();
@@ -1577,39 +1599,26 @@ export function traceTail(
 					liveCreatedFiles.add(key);
 			}
 		}
-		const recordEndAt = Math.max(record.at, record.endAt ?? record.at);
-		for (const name of record.paths ?? []) {
-			seen.set(name, Math.max(seen.get(name) ?? 0, recordEndAt));
-			if (STAT_QUERY_CALLS.has(record.name) || LINK_QUERY_CALLS.has(record.name)) {
-				appendGrouped(seenQueryRecords, name, record);
-			}
-		}
 		if (
 			ok &&
 			writesFile(record) &&
 			(record.paths?.length || !endpoint(TWO_FD_COPY_CALLS.has(record.name) ? record.anchors[1] : record.anchors[0]))
 		) {
 			const ephemeralOk = !record.broker && stepEphemeralState(liveEphemeralStates, record);
-			const createsSymlink = record.name === "symlink" || record.name === "symlinkat" ? (true as const) : undefined;
-			const baseWrite = {
+			const writePaths = record.paths?.length ? record.paths : undefined;
+			const followFlags = writePaths?.map((_, slot) => operandFollowsFinal(record, slot));
+			const naming = namingKind(record.name);
+			writes.push({
 				at: record.at,
-				endAt: recordEndAt,
+				endAt: Math.max(record.at, record.endAt ?? record.at),
 				pid: record.pid,
 				opened: isOpen(record.name) || record.name === "mmap",
 				...(record.name === "mmap" ? { mapped: true as const } : {}),
-				...(createsSymlink ? { createsSymlink } : {}),
-				...(!record.broker && record.paths?.length && !ephemeralOk ? { irrevocable: true as const } : {}),
-			};
-			if (record.name === "linkat" && record.paths?.length === 2 && writeFollowsFinal(record, 0)) {
-				writes.push({ ...baseWrite, paths: [record.paths[0]!], followFinal: true });
-				writes.push({ ...baseWrite, paths: [record.paths[1]!], followFinal: false });
-			} else {
-				writes.push({
-					...baseWrite,
-					paths: record.paths?.length ? record.paths : undefined,
-					followFinal: writeFollowsFinal(record, 0),
-				});
-			}
+				...(naming ? { naming } : {}),
+				...(writePaths ? { paths: writePaths } : {}),
+				...(followFlags?.some((follow) => !follow) ? { followFinal: followFlags } : {}),
+				...(!record.broker && writePaths && !ephemeralOk ? { irrevocable: true as const } : {}),
+			});
 			for (const target of record.paths ?? []) {
 				const dir = path.posix.dirname(target);
 				writtenPaths.add(target);
@@ -1730,7 +1739,7 @@ export function traceTail(
 			if (ok && isStat(record.name) && record.stat && record.paths?.length === 1) {
 				const target = record.paths[0]!;
 				if (!writtenPaths.has(target)) {
-					const follow = record.name !== "lstat" && !(Number(record.args[record.name === "statx" ? 2 : 3] ?? 0n) & 0x100);
+					const follow = operandFollowsFinal(record, 0);
 					const statKey = `${target}\0${follow ? "1" : "0"}\0${record.stat.fields?.join(",") ?? ""}`;
 					const prev = liveStats.get(statKey);
 					const selfRelatime =
@@ -1822,17 +1831,6 @@ export function traceTail(
 			return version;
 		},
 		writes,
-		get seen() {
-			for (const [name, records] of seenQueryRecords) {
-				let latest = seen.get(name) ?? 0;
-				for (const record of records) {
-					const end = Math.max(record.at, record.endAt ?? record.at);
-					if (end > latest) latest = end;
-				}
-				seen.set(name, latest);
-			}
-			return seen;
-		},
 		blockingTaints,
 		get blockingUnsupportedSyscall() {
 			return blockingUnsupportedSyscall;
@@ -1883,7 +1881,6 @@ export function traceTail(
 			files.clear();
 			parents.clear();
 			replaced.clear();
-			seen.clear();
 			cwds.clear();
 			names.clear();
 			members.clear();
@@ -2150,13 +2147,28 @@ export async function observeExecution(
 		return relative(name);
 	};
 	const written = new Set<string>();
-	const writtenTargets = new Map<string, { readonly path: string; readonly followFinal: boolean }>();
+	const workspaceWrites = new Map<string, WorkspaceWriteRecord>();
+	const observedAt = new Map<string, number>();
+	const recordObservedAt = (target: string, bound: number) => {
+		const rawLocal = rawRelative(target);
+		if (rawLocal === undefined) return;
+		const prev = observedAt.get(rawLocal);
+		if (prev === Infinity) return;
+		observedAt.set(rawLocal, bound === Infinity ? Infinity : Math.max(prev ?? 0, bound));
+	};
 	const deniedWrites = new Set<string>();
 	const external = new Set<string>();
 	const sinks = new Map<string, BigIntStats | undefined>();
-	const mapped = new Map<string, DependencyRole>();
-	const nonMetadataFollow = new Map<string, boolean>();
-	const failures = new Map<string, "ENOENT" | "ENOTDIR" | undefined>();
+	const nonMetadata = new Map<
+		string,
+		{
+			readonly path: string;
+			role: DependencyRole;
+			readonly follow: boolean;
+			listed?: true;
+			failure: "ENOENT" | "ENOTDIR" | undefined;
+		}
+	>();
 	const listed = new Set<string>();
 	const changed = new Set<string>();
 	const nonRelatimeChanged = new Set<string>();
@@ -2182,10 +2194,27 @@ export async function observeExecution(
 	let streamMetadataObserved = false;
 	const ephemeral = options.ephemeralPaths;
 	const add = (name: string, role: DependencyRole, failure?: "ENOENT" | "ENOTDIR", follow = true) => {
-		if (mapped.get(name) !== "executable") mapped.set(name, role);
-		failures.set(name, failures.has(name) && failures.get(name) !== failure ? undefined : failure);
-		if (follow) nonMetadataFollow.set(name, true);
-		else if (!nonMetadataFollow.has(name)) nonMetadataFollow.set(name, false);
+		const key = `${follow ? 1 : 0}\0${name}`;
+		const existing = nonMetadata.get(key);
+		if (!existing) {
+			nonMetadata.set(key, { path: name, role, follow, failure });
+		} else {
+			if (existing.role !== "executable") existing.role = role;
+			if (existing.failure !== failure) existing.failure = undefined;
+		}
+	};
+	const markListed = (name: string, follow = true) => {
+		listed.add(name);
+		const existing = nonMetadata.get(`${follow ? 1 : 0}\0${name}`);
+		if (existing) existing.listed = true;
+	};
+	const onlyAbsentObserved = (target: string) => {
+		const followEntry = nonMetadata.get(`1\0${target}`);
+		const noFollowEntry = nonMetadata.get(`0\0${target}`);
+		return (
+			(!followEntry || followEntry.failure === "ENOENT") &&
+			(!noFollowEntry || noFollowEntry.failure === "ENOENT")
+		);
 	};
 	const writtenParents = new Set<string>();
 	const markParent = (name: string) => {
@@ -2194,16 +2223,30 @@ export async function observeExecution(
 		const localDir = relative(dir);
 		if (localDir !== undefined) writtenParents.add(localDir);
 	};
-	const mutation = (name: string, followFinal = true) => {
+	const recordWorkspaceWrite = (
+		operands: readonly { readonly path: string; readonly followFinal: boolean }[],
+		naming?: "symlink" | "rename" | "link",
+		externalPeer?: true,
+	) => {
+		if (!operands.length) return;
+		const key = `${naming ?? ""}:${externalPeer ? 1 : 0}\0${operands.map((o) => `${o.followFinal ? 1 : 0}:${o.path}`).join("\0")}`;
+		if (!workspaceWrites.has(key))
+			workspaceWrites.set(key, {
+				operands,
+				...(naming ? { naming } : {}),
+				...(externalPeer ? { externalPeer } : {}),
+			});
+	};
+	const mutation = (name: string, followFinal = true): { readonly path: string; readonly followFinal: boolean } | "external" | undefined => {
 		markParent(name);
-		if (ephemeral?.has(name)) return;
+		if (ephemeral?.has(name)) return undefined;
 		const local = relative(name);
 		if (local !== undefined) {
 			written.add(local);
-			const rawLocal = rawRelative(name) ?? local;
-			const key = `${followFinal ? 1 : 0}\0${rawLocal}`;
-			if (!writtenTargets.has(key)) writtenTargets.set(key, { path: rawLocal, followFinal });
-		} else external.add(name);
+			return { path: rawRelative(name) ?? local, followFinal };
+		}
+		external.add(name);
+		return "external";
 	};
 	const controls = new Set([options.controlledSocket, options.dispatcherSocket].filter(Boolean));
 	let controlledSocketUsed = false;
@@ -2221,6 +2264,11 @@ export async function observeExecution(
 		if (yieldPromise) await yieldPromise;
 		const { name, args, pid, result, anchors } = record;
 		const ok = result !== undefined && result >= 0;
+		const recordBound = record.endAt !== undefined ? Math.max(record.at, record.endAt) : Infinity;
+		if (roots.length) {
+			if (record.paths?.length) for (const target of record.paths) recordObservedAt(target, recordBound);
+			if (record.socket?.startsWith("/")) recordObservedAt(record.socket, recordBound);
+		}
 		if (record.unsupported) {
 			if (!record.unsupported.name) incomplete.add("unresolved_syscall_reference");
 			unsupported(record.unsupported.name ?? "unresolved_syscall_reference");
@@ -2268,7 +2316,10 @@ export async function observeExecution(
 				} else if (src && (src.mode & 0xf000) === 0x8000) {
 					const srcPath = opened.get(objectKey(src) ?? "");
 					if (!srcPath) taints.add("untracked_fd");
-					else if (!ephemeral?.has(srcPath)) add(srcPath, "input");
+					else if (!ephemeral?.has(srcPath)) {
+						if (roots.length) recordObservedAt(srcPath, recordBound);
+						add(srcPath, "input");
+					}
 				}
 				const dstEp = endpoint(dst);
 				if (dstEp) {
@@ -2299,7 +2350,10 @@ export async function observeExecution(
 								stat?.isCharacterDevice() && stat.rdev === linuxDevice(1n, minor) && sameKernelFile(dst, stat),
 							);
 						}
-						if (!isDiscard) mutation(dstPath);
+						if (!isDiscard) {
+							const op = mutation(dstPath);
+							if (op && op !== "external") recordWorkspaceWrite([op]);
+						}
 					}
 				}
 			}
@@ -2313,6 +2367,7 @@ export async function observeExecution(
 			!record.operands.some(Boolean) &&
 			opened.get(objectKey(file) ?? "");
 		const paths = record.paths?.length || !bound ? record.paths : [bound];
+		if (bound && !record.paths?.length && roots.length) recordObservedAt(bound, recordBound);
 		if (
 			ok &&
 			((writes && !((name === "splice" || name === "tee") && result === 0)) ||
@@ -2322,6 +2377,8 @@ export async function observeExecution(
 				taints.add("untracked_fd");
 				incomplete.add("unresolved_fd_write");
 			}
+			const callOperands: { readonly path: string; readonly followFinal: boolean }[] = [];
+			let sawExternal = false;
 			for (let slot = 0; slot < (paths?.length ?? 0); slot++) {
 				const target = paths![slot]!;
 				const sink = isOpen(name) ? record.file : ["descriptor_write", "write", "writev"].includes(name) ? file : undefined;
@@ -2357,8 +2414,12 @@ export async function observeExecution(
 						if (matchedDiscard) continue;
 					}
 				}
-				mutation(target, writeFollowsFinal(record, slot));
+				const op = mutation(target, operandFollowsFinal(record, slot));
+				if (op === "external") sawExternal = true;
+				else if (op) callOperands.push(op);
 			}
+			const naming = namingKind(name);
+			recordWorkspaceWrite(callOperands, naming, naming && sawExternal ? true : undefined);
 		}
 		const channel = endpoint(file) ?? (isStat(name) ? record.descriptorPath : undefined);
 		const destination = channel ? (options.outputEndpoints?.indexOf(channel) ?? -1) : -1;
@@ -2425,7 +2486,7 @@ export async function observeExecution(
 						exclusiveCreate &&
 						paths?.length === 1 &&
 						!ephemeral?.has(target) &&
-						(!mapped.has(target) || failures.get(target) === "ENOENT") &&
+						onlyAbsentObserved(target) &&
 						!openedPaths.has(target) &&
 						!statObservedPaths.has(target)
 					)
@@ -2671,8 +2732,8 @@ export async function observeExecution(
 		if (name === "getdents" || name === "getdents64") {
 			if (ok && paths?.length) {
 				if (!ephemeral?.has(paths[0]!)) {
-					listed.add(paths[0]!);
 					add(paths[0]!, "input");
+					markListed(paths[0]!, true);
 					taints.add("descriptor_observation");
 				}
 			} else if (ok) {
@@ -2695,7 +2756,7 @@ export async function observeExecution(
 				incomplete.add("unparsed_metadata:" + name + ":" + pid);
 				continue;
 			}
-			const followSymlinks = name !== "lstat" && !(Number(args[name === "statx" ? 2 : 3] ?? 0n) & 0x100);
+			const followSymlinks = operandFollowsFinal(record, 0);
 			for (const path of paths) {
 				if (ephemeral?.has(path)) continue;
 				statObservedPaths.add(path);
@@ -2767,16 +2828,17 @@ export async function observeExecution(
 					: undefined;
 		const writeDenied = writesFile(record) && (result === -30 || result === -13);
 		if (name === "fcntl" || name === "flock" || name === "fsync" || name === "fdatasync" || name === "statfs" || name === "fstatfs") continue;
-		const obsFollow = readFollowsFinal(record);
-		for (const file of paths ?? []) {
+		for (let slot = 0; slot < (paths?.length ?? 0); slot++) {
+			const file = paths![slot]!;
 			if (ephemeral?.has(file)) continue;
 			if (writeDenied) deniedWrites.add(file);
+			const obsFollow = operandFollowsFinal(record, slot);
 			add(file, isExec(name) ? "executable" : "input", failure, obsFollow);
 			if (
 				(result === -39 || result === -17) &&
 				["rmdir", "unlinkat", "rename", "renameat", "renameat2"].includes(name)
 			)
-				listed.add(file);
+				markListed(file, obsFollow);
 		}
 	}
 	let outputStatusFlags: readonly [number, number] | undefined;
@@ -2834,12 +2896,12 @@ export async function observeExecution(
 	return {
 		complete: !incomplete.size,
 		paths: [
-			...[...mapped].map(([name, role]) => ({
-				path: name,
-				role: sharedObjectRole(name, role),
-				...(listed.has(name) ? { listed: true as const } : {}),
-				...(nonMetadataFollow.get(name) === false ? { followSymlinks: false as const } : {}),
-				...(failures.get(name) ? { lookupFailure: failures.get(name)! } : {}),
+			...[...nonMetadata.values()].map((entry) => ({
+				path: entry.path,
+				role: sharedObjectRole(entry.path, entry.role),
+				...(entry.listed ? { listed: true as const } : {}),
+				...(!entry.follow ? { followSymlinks: false as const } : {}),
+				...(entry.failure ? { lookupFailure: entry.failure } : {}),
 			})),
 			...metadataPaths,
 		].sort((a, b) => a.path.localeCompare(b.path)),
@@ -2857,7 +2919,8 @@ export async function observeExecution(
 		...(relatimeMetadataChanges.length ? { relatimeMetadataChanges } : {}),
 		...(openedPaths.size ? { opened: [...openedPaths].sort() } : {}),
 		written: [...written].sort(),
-		...(writtenTargets.size ? { writtenTargets: [...writtenTargets.values()] } : {}),
+		...(workspaceWrites.size ? { workspaceWrites: [...workspaceWrites.values()] } : {}),
+		...(observedAt.size ? { observedAt } : {}),
 		...(deniedWrites.size ? { deniedWrites: [...deniedWrites].sort() } : {}),
 		...(selfCreatedPaths.size ? { selfCreated: [...selfCreatedPaths].sort() } : {}),
 		external: [...external].sort(),

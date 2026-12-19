@@ -78,6 +78,7 @@ import {
 	WORKSPACE_PATH_MUTATION_EFFECTS,
 } from "./execution-world.ts";
 import type { FilesystemObservationEvidence, FilesystemTypeEvidence } from "./filesystem-evidence.ts";
+import type { WorkspaceWriteRecord } from "./execution-observer.ts";
 import {
 	advanceFilesystemClock,
 	assertNoSymlinkPath,
@@ -334,31 +335,29 @@ export interface WorkspaceTransactionCapture {
 	/** `unchanged` is valid only when the operation never started mutating this workspace. */
 	readonly abort: (unchanged?: true) => Promise<void>;
 }
+/** Per-path observation deadlines (wall-clock ms) across final-symlink follow and directory-entry sensitivity modes. */
+export interface WorkspaceObservedAccess {
+	readonly followAt?: number;
+	readonly noFollowAt?: number;
+	readonly dirFollowAt?: number;
+	readonly dirNoFollowAt?: number;
+}
 /** Interval interference query in workspace-relative paths starting at a transaction's valid checkpoint. */
 export interface WorkspaceWriteCheck {
 	readonly from: number;
 	readonly pathDeadlines?: ReadonlyMap<string, number>;
 	readonly directoryDeadlines?: ReadonlyMap<string, number>;
-	/** Resolve a foreign workspace write's raw path against `[before, after]` using the same walk semantics. */
-	readonly resolveWorkspaceWrite?: (
-		rawRelativePath: string,
-		followFinal: boolean,
-		hasForeignSymlinkMutation: boolean,
-	) => { readonly paths: readonly string[]; readonly unprovable?: true };
+	/** Check overlapping foreign workspace writes against `[before, after]` and interval naming mutations. */
+	readonly resolveWorkspaceWrites?: (
+		writes: readonly (WorkspaceWriteRecord & { readonly at: number })[],
+	) => boolean;
 }
 /** What one interval's writer did, from its own trace, in workspace-relative paths. */
 export interface WorkspaceTransactionOwnership {
-	readonly written: ReadonlySet<string>;
-	/** Raw workspace-relative write targets paired with whether the write follows a final symlink. */
-	readonly writtenTargets?: readonly { readonly path: string; readonly followFinal: boolean }[];
-	/** Paths observed with final-symlink following, mapped to the wall-clock ms upper bound of the observation. */
-	readonly observed: ReadonlyMap<string, number>;
-	/** Paths observed without following a final symlink (`lstat`/`readlink`/`O_NOFOLLOW`), mapped to observation upper bound ms. */
-	readonly observedNoFollow?: ReadonlyMap<string, number>;
-	/** Directories whose entries or entry-sensitive metadata were observed with final-symlink following. */
-	readonly observedDirectories?: ReadonlyMap<string, number>;
-	/** Directories whose entry-sensitive metadata was observed without following a final symlink (`lstat`). */
-	readonly observedDirectoriesNoFollow?: ReadonlyMap<string, number>;
+	/** Per-call workspace write operations preserving multi-operand association, follow semantics, and naming role. */
+	readonly writes: readonly WorkspaceWriteRecord[];
+	/** Raw workspace-relative paths observed during the interval, mapped to observation deadlines by access mode. */
+	readonly observed: ReadonlyMap<string, WorkspaceObservedAccess>;
 	/** Wall-clock milliseconds by which all its processes had exited. */
 	readonly endedAt: number;
 	/** Whether another writer could have touched any checked path (or direct child of a checked directory) in `[from, deadline]`. */
@@ -2077,9 +2076,11 @@ function walkWorkspaceSnapshotPath(
 	sourceRoot: string,
 ): {
 	readonly visited: readonly string[];
+	/** Every traversed component whose symlink binding affects resolution (all non-final components, plus final when followed). */
+	readonly traversed: readonly string[];
+	/** Every non-final directory component traversed during resolution. */
+	readonly traversedNonFinal: readonly string[];
 	readonly resolved?: string;
-	readonly visitedSymlinks?: readonly string[];
-	readonly missingIntermediate?: true;
 	readonly unprovable?: true;
 } {
 	const maxDepth = speculativeConfig().filesystem.maxSymlinkDepth;
@@ -2095,12 +2096,12 @@ function walkWorkspaceSnapshotPath(
 	const isWorkspacePrefix = (abs: string) =>
 		abs === "/" || sandboxNorm.startsWith(`${abs}/`) || sourceNorm.startsWith(`${abs}/`);
 	const pending = rawPath.split("/").filter((segment) => segment.length > 0 && segment !== ".");
-	if (!pending.length) return { visited: [""], resolved: "" };
+	if (!pending.length) return { visited: [""], traversed: [], traversedNonFinal: [], resolved: "" };
 	let current = sandboxNorm;
 	let links = 0;
-	let missingIntermediate: true | undefined;
 	const visited: string[] = [];
-	let visitedSymlinks: string[] | undefined;
+	const traversed: string[] = [];
+	const traversedNonFinal: string[] = [];
 	for (let segment = pending.shift(); segment !== undefined; segment = pending.shift()) {
 		if (segment === ".") continue;
 		if (segment === "..") {
@@ -2114,18 +2115,18 @@ function walkWorkspaceSnapshotPath(
 				current = next;
 				continue;
 			}
-			return { visited, ...(visitedSymlinks ? { visitedSymlinks } : {}), unprovable: true };
+			return { visited, traversed, traversedNonFinal, unprovable: true };
+		}
+		if (pending.length > 0) {
+			traversedNonFinal.push(rel);
+			traversed.push(rel);
+		} else if (followFinal) {
+			traversed.push(rel);
 		}
 		const entry = snapshot.entries.get(rel);
-		if (entry === undefined && pending.length > 0) missingIntermediate = true;
 		if (entry?.kind === "file" && pending.length > 0) {
 			visited.push(rel);
-			return {
-				visited,
-				resolved: rel,
-				...(visitedSymlinks ? { visitedSymlinks } : {}),
-				...(missingIntermediate ? { missingIntermediate } : {}),
-			};
+			return { visited, traversed, traversedNonFinal, resolved: rel };
 		}
 		if (entry?.kind !== "symlink" || (!pending.length && !followFinal)) {
 			current = next;
@@ -2133,21 +2134,13 @@ function walkWorkspaceSnapshotPath(
 			continue;
 		}
 		visited.push(rel);
-		(visitedSymlinks ??= []).push(rel);
-		if (++links > maxDepth)
-			return { visited, ...(visitedSymlinks ? { visitedSymlinks } : {}), unprovable: true };
+		if (++links > maxDepth) return { visited, traversed, traversedNonFinal, unprovable: true };
 		current = expandPosixSymlink(pending, entry.target, current);
 	}
 	const finalRel = toRel(current);
-	if (finalRel === undefined)
-		return { visited, ...(visitedSymlinks ? { visitedSymlinks } : {}), unprovable: true };
+	if (finalRel === undefined) return { visited, traversed, traversedNonFinal, unprovable: true };
 	if (visited[visited.length - 1] !== finalRel) visited.push(finalRel);
-	return {
-		visited,
-		resolved: finalRel,
-		...(visitedSymlinks ? { visitedSymlinks } : {}),
-		...(missingIntermediate ? { missingIntermediate } : {}),
-	};
+	return { visited, traversed, traversedNonFinal, resolved: finalRel };
 }
 function workspaceAncestors(resource: string): string[] {
 	let normalized = path.normalize(resource);
@@ -8019,21 +8012,157 @@ async function createWorkspaceTransactionDriver(
 			}
 			return true;
 		};
-		const rawWriteTargets = owned.writtenTargets?.length
-			? owned.writtenTargets
-			: [...owned.written].map((target) => ({ path: target, followFinal: true }));
-		const hasOwnedWrites = rawWriteTargets.length > 0;
+		type IntervalNamingState =
+			| { readonly unprovable: true }
+			| {
+					readonly unprovable?: false;
+					readonly symlinkMutated: ReadonlySet<string>;
+					readonly dirRenamed: ReadonlySet<string>;
+			  };
+		const emptyNames: ReadonlySet<string> = new Set();
+		const hitsNamingState = (
+			walk: ReturnType<typeof walkWorkspaceSnapshotPath>,
+			state: Exclude<IntervalNamingState, { readonly unprovable: true }>,
+		): boolean =>
+			walk.traversed.some((comp) => changedSymlinks.has(comp) || state.symlinkMutated.has(comp)) ||
+			(state.dirRenamed.size > 0 && walk.traversedNonFinal.some((comp) => state.dirRenamed.has(comp)));
+		const collectIntervalNamingMutations = (
+			writes: readonly WorkspaceWriteRecord[],
+			ownWritesForForeignDirCheck?: readonly WorkspaceWriteRecord[],
+		): IntervalNamingState => {
+			if (!writes.some((write) => write.naming !== undefined))
+				return { symlinkMutated: emptyNames, dirRenamed: emptyNames };
+			const symlinkMutated = new Set<string>();
+			const dirRenamed = new Set<string>();
+			const ownSet = ownWritesForForeignDirCheck ? new Set(ownWritesForForeignDirCheck) : undefined;
+			const renames: [readonly string[], readonly string[]][] = [];
+			const links: [readonly string[], readonly string[]][] = [];
+			const namingWalks: ReturnType<typeof walkWorkspaceSnapshotPath>[] = [];
+			const isEndpointSymlink = (name: string) =>
+				before.entries.get(name)?.kind === "symlink" || after.entries.get(name)?.kind === "symlink";
+			const isBeforeDir = (name: string) => before.entries.get(name)?.kind === "directory";
+			const isAfterDir = (name: string) => after.entries.get(name)?.kind === "directory";
+			for (const write of writes) {
+				if (!write.naming) continue;
+				const resolvedSlots: string[][] = [];
+				for (const op of write.operands) {
+					const wBefore = walkEndpoint(before, walkedBeforeCache, op.path, op.followFinal);
+					const wAfter = walkEndpoint(after, walkedAfterCache, op.path, op.followFinal);
+					if (
+						wBefore.unprovable ||
+						wAfter.unprovable ||
+						wBefore.traversed.some((comp) => changedSymlinks.has(comp)) ||
+						wAfter.traversed.some((comp) => changedSymlinks.has(comp))
+					)
+						return { unprovable: true };
+					namingWalks.push(wBefore, wAfter);
+					const slotNames: string[] = [];
+					if (wBefore.resolved !== undefined) slotNames.push(wBefore.resolved);
+					if (wAfter.resolved !== undefined && wAfter.resolved !== wBefore.resolved)
+						slotNames.push(wAfter.resolved);
+					resolvedSlots.push(slotNames);
+				}
+				if (write.naming === "symlink") {
+					for (const names of resolvedSlots) for (const name of names) symlinkMutated.add(name);
+				} else if (write.naming === "rename") {
+					if (write.externalPeer || resolvedSlots.length < 2) {
+						for (const names of resolvedSlots)
+							for (const name of names) {
+								symlinkMutated.add(name);
+								dirRenamed.add(name);
+							}
+					} else {
+						const [srcNames, dstNames] = resolvedSlots as [string[], string[]];
+						const allNames = [...srcNames, ...dstNames];
+						if (allNames.some(isEndpointSymlink))
+							for (const name of allNames) symlinkMutated.add(name);
+						if (allNames.some(isBeforeDir) || (ownSet?.has(write) && allNames.some(isAfterDir)))
+							for (const name of allNames) dirRenamed.add(name);
+						renames.push([srcNames, dstNames]);
+					}
+				} else if (write.naming === "link") {
+					if (write.externalPeer || resolvedSlots.length < 2) {
+						for (const names of resolvedSlots) for (const name of names) symlinkMutated.add(name);
+					} else if (!write.operands[0]!.followFinal) {
+						const [srcNames, dstNames] = resolvedSlots as [string[], string[]];
+						if (srcNames.some(isEndpointSymlink)) for (const name of dstNames) symlinkMutated.add(name);
+						links.push([srcNames, dstNames]);
+					}
+				}
+			}
+			// Propagate strictly over finite observed event endpoints (never synthesize new strings).
+			if ((symlinkMutated.size > 0 || dirRenamed.size > 0) && (renames.length > 0 || links.length > 0)) {
+				let grew = true;
+				while (grew) {
+					grew = false;
+					for (const [srcNames, dstNames] of renames) {
+						const allEndpoints = [...srcNames, ...dstNames];
+						if (allEndpoints.some((name) => symlinkMutated.has(name))) {
+							for (const name of allEndpoints) {
+								if (!symlinkMutated.has(name)) {
+									symlinkMutated.add(name);
+									grew = true;
+								}
+							}
+						}
+						const touchesDirOrNestedSymlink =
+							allEndpoints.some((name) => dirRenamed.has(name)) ||
+							allEndpoints.some((name) => {
+								const prefix = name ? `${name}/` : "";
+								for (const sym of symlinkMutated) {
+									if (prefix ? sym.startsWith(prefix) : sym.length > 0) return true;
+								}
+								return false;
+							});
+						if (touchesDirOrNestedSymlink) {
+							for (const name of allEndpoints) {
+								if (!dirRenamed.has(name)) {
+									dirRenamed.add(name);
+									grew = true;
+								}
+							}
+						}
+					}
+					for (const [srcNames, dstNames] of links) {
+						if (srcNames.some((src) => symlinkMutated.has(src))) {
+							for (const dst of dstNames) {
+								if (!symlinkMutated.has(dst)) {
+									symlinkMutated.add(dst);
+									grew = true;
+								}
+							}
+						}
+					}
+				}
+			}
+			const state = { symlinkMutated, dirRenamed };
+			for (const walk of namingWalks) {
+				if (hitsNamingState(walk, state)) return { unprovable: true };
+			}
+			return state;
+		};
+		const ownNamingState = collectIntervalNamingMutations(owned.writes);
+		if (ownNamingState.unprovable) return incomplete("overlapping_workspace_write");
+		const hasOwnedWrites = owned.writes.length > 0;
 		const canonicalWritten = new Set<string>();
-		const ownWriteTraversedSymlinks = new Set<string>();
+		const ownWriteTraversed = new Set<string>();
 		if (hasOwnedWrites) {
-			for (const { path: raw, followFinal } of rawWriteTargets) {
-				const wBefore = walkEndpoint(before, walkedBeforeCache, raw, followFinal);
-				const wAfter = walkEndpoint(after, walkedAfterCache, raw, followFinal);
-				if (wBefore.unprovable || wAfter.unprovable) return incomplete(`overlapping_workspace_write:${raw}`);
-				if (wBefore.resolved !== undefined) canonicalWritten.add(wBefore.resolved);
-				if (wAfter.resolved !== undefined) canonicalWritten.add(wAfter.resolved);
-				for (const sym of wBefore.visitedSymlinks ?? []) ownWriteTraversedSymlinks.add(sym);
-				for (const sym of wAfter.visitedSymlinks ?? []) ownWriteTraversedSymlinks.add(sym);
+			for (const write of owned.writes) {
+				for (const { path: raw, followFinal } of write.operands) {
+					const wBefore = walkEndpoint(before, walkedBeforeCache, raw, followFinal);
+					const wAfter = walkEndpoint(after, walkedAfterCache, raw, followFinal);
+					if (
+						wBefore.unprovable ||
+						wAfter.unprovable ||
+						hitsNamingState(wBefore, ownNamingState) ||
+						hitsNamingState(wAfter, ownNamingState)
+					)
+						return incomplete(`overlapping_workspace_write:${raw}`);
+					if (wBefore.resolved !== undefined) canonicalWritten.add(wBefore.resolved);
+					if (wAfter.resolved !== undefined) canonicalWritten.add(wAfter.resolved);
+					for (const comp of wBefore.traversed) ownWriteTraversed.add(comp);
+					for (const comp of wAfter.traversed) ownWriteTraversed.add(comp);
+				}
 			}
 		}
 		// A writer owns the canonical entries it wrote at either endpoint, including every alias and moved descendant.
@@ -8083,30 +8212,36 @@ async function createWorkspaceTransactionDriver(
 		const pathDeadlines = new Map<string, number>();
 		const directoryDeadlines = new Map<string, number>();
 		let checkedInputs = false;
-		const hasObservedInputs = owned.observed.size > 0 || (owned.observedNoFollow?.size ?? 0) > 0 || (owned.observedDirectories?.size ?? 0) > 0;
-		if (hasObservedInputs) {
+		if (owned.observed.size > 0) {
 			const foreignFiles = new Set([...racing, ...paths.filter((resource) => !ownFileNames.has(resource))]);
 			const foreignSymlinks = new Set<string>();
 			for (const sym of changedSymlinks) if (!mine(sym)) foreignSymlinks.add(sym);
 			if (!capture.fenced || foreignFiles.size > 0 || foreignSymlinks.size > 0 || changedDirs.size > 0) {
 				const observedMap = new Map<string, number>();
 				const observedDirMap = new Map<string, number>();
-				const collectObserved = (source: ReadonlyMap<string, number> | undefined, followFinal: boolean, asDirs = false) => {
-					if (!source?.size) return undefined;
-					for (const [raw, at] of source) {
-						const walked = walkEndpoint(before, walkedBeforeCache, raw, followFinal);
-						if (walked.unprovable) return raw;
-						for (const visited of walked.visited) recordDeadline(observedMap, visited, at);
-						if (asDirs && walked.resolved !== undefined) recordDeadline(observedDirMap, walked.resolved, at);
+				const recordObservedWalk = (raw: string, followFinal: boolean, pathAt?: number, dirAt?: number): boolean => {
+					const walked = walkEndpoint(before, walkedBeforeCache, raw, followFinal);
+					if (walked.unprovable || hitsNamingState(walked, ownNamingState)) return false;
+					if (pathAt !== undefined)
+						for (const visited of walked.visited) recordDeadline(observedMap, visited, pathAt);
+					if (dirAt !== undefined) {
+						for (const visited of walked.visited) recordDeadline(observedMap, visited, dirAt);
+						if (walked.resolved !== undefined) recordDeadline(observedDirMap, walked.resolved, dirAt);
 					}
-					return undefined;
+					return true;
 				};
-				const badObserved =
-					collectObserved(owned.observed, true) ??
-					collectObserved(owned.observedNoFollow, false) ??
-					collectObserved(owned.observedDirectories, true, true) ??
-					collectObserved(owned.observedDirectoriesNoFollow, false, true);
-				if (badObserved !== undefined) return incomplete(`overlapping_workspace_input:${badObserved}`);
+				for (const [raw, access] of owned.observed) {
+					if (
+						(access.followAt !== undefined || access.dirFollowAt !== undefined) &&
+						!recordObservedWalk(raw, true, access.followAt, access.dirFollowAt)
+					)
+						return incomplete(`overlapping_workspace_input:${raw}`);
+					if (
+						(access.noFollowAt !== undefined || access.dirNoFollowAt !== undefined) &&
+						!recordObservedWalk(raw, false, access.noFollowAt, access.dirNoFollowAt)
+					)
+						return incomplete(`overlapping_workspace_input:${raw}`);
+				}
 				const seen = (resource: string) =>
 					Math.max(
 						observedMap.get(resource) ?? -Infinity,
@@ -8159,51 +8294,64 @@ async function createWorkspaceTransactionDriver(
 			}
 		}
 		if (hasOwnedWrites && !owned.skipContent) {
-			for (const target of new Set([...canonicalWritten, ...projectedNames, ...ownWriteTraversedSymlinks])) {
+			for (const target of new Set([...canonicalWritten, ...projectedNames, ...ownWriteTraversed])) {
 				if (!expandTargetWithAliases(target, capturedAt, pathDeadlines))
 					return incomplete(`overlapping_workspace_write:${target}`);
 			}
 			for (const dir of ownDirs) recordDeadline(directoryDeadlines, dir, capturedAt);
 		}
 		if (pathDeadlines.size > 0 || directoryDeadlines.size > 0) {
-			const writeResolveCache = new Map<string, { readonly paths: readonly string[]; readonly unprovable?: true }>();
-			const resolveWorkspaceWrite = (
-				rawRelativePath: string,
-				followFinal: boolean,
-				hasForeignSymlinkMutation: boolean,
-			): { readonly paths: readonly string[]; readonly unprovable?: true } => {
-				const cacheKey = `${followFinal ? 1 : 0}:${hasForeignSymlinkMutation ? 1 : 0}\0${rawRelativePath}`;
-				let cached = writeResolveCache.get(cacheKey);
-				if (cached) return cached;
-				const wBefore = walkEndpoint(before, walkedBeforeCache, rawRelativePath, followFinal);
-				const wAfter = walkEndpoint(after, walkedAfterCache, rawRelativePath, followFinal);
-				const traversedChangedSymlink =
-					(wBefore.visitedSymlinks?.some((sym) => changedSymlinks.has(sym)) ?? false) ||
-					(wAfter.visitedSymlinks?.some((sym) => changedSymlinks.has(sym)) ?? false);
-				if (
-					wBefore.unprovable ||
-					wAfter.unprovable ||
-					traversedChangedSymlink ||
-					(wBefore.missingIntermediate &&
-						wAfter.missingIntermediate &&
-						(changedSymlinks.size > 0 || hasForeignSymlinkMutation))
-				) {
-					cached = { paths: [], unprovable: true };
-				} else {
-					const resolved = new Set<string>();
-					if (wBefore.resolved !== undefined) resolved.add(wBefore.resolved);
-					if (wAfter.resolved !== undefined) resolved.add(wAfter.resolved);
-					cached = { paths: [...resolved] };
+			const parentRel = (rel: string) => {
+				const slashIdx = rel.lastIndexOf("/");
+				return slashIdx < 0 ? "" : rel.slice(0, slashIdx);
+			};
+			const resolveWorkspaceWrites = (
+				foreignWrites: readonly (WorkspaceWriteRecord & { readonly at: number })[],
+			): boolean => {
+				if (!foreignWrites.length) return false;
+				const combinedNamingState =
+					foreignWrites.some((write) => write.naming !== undefined) ||
+					owned.writes.some((write) => write.naming === "rename")
+						? collectIntervalNamingMutations([...owned.writes, ...foreignWrites], owned.writes)
+						: ownNamingState;
+				if (combinedNamingState.unprovable) return true;
+				for (const write of foreignWrites) {
+					for (const op of write.operands) {
+						const wBefore = walkEndpoint(before, walkedBeforeCache, op.path, op.followFinal);
+						const wAfter = walkEndpoint(after, walkedAfterCache, op.path, op.followFinal);
+						if (
+							wBefore.unprovable ||
+							wAfter.unprovable ||
+							hitsNamingState(wBefore, combinedNamingState) ||
+							hitsNamingState(wAfter, combinedNamingState)
+						)
+							return true;
+						const resolvedTargets =
+							wBefore.resolved !== undefined && wAfter.resolved !== undefined && wBefore.resolved !== wAfter.resolved
+								? [wBefore.resolved, wAfter.resolved]
+								: wBefore.resolved !== undefined
+									? [wBefore.resolved]
+									: wAfter.resolved !== undefined
+										? [wAfter.resolved]
+										: [];
+						for (const rel of resolvedTargets) {
+							const pathDeadline = pathDeadlines.get(rel);
+							if (pathDeadline !== undefined && write.at <= pathDeadline + 1) return true;
+							if (directoryDeadlines.size && rel !== "") {
+								const dirDeadline = directoryDeadlines.get(parentRel(rel));
+								if (dirDeadline !== undefined && write.at <= dirDeadline + 1) return true;
+							}
+						}
+					}
 				}
-				writeResolveCache.set(cacheKey, cached);
-				return cached;
+				return false;
 			};
 			if (
 				await owned.interfered({
 					from: capture.startedAt,
 					pathDeadlines,
 					directoryDeadlines,
-					resolveWorkspaceWrite,
+					resolveWorkspaceWrites,
 				})
 			)
 				return incomplete(
