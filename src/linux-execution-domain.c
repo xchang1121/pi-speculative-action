@@ -3695,13 +3695,23 @@ static int handle_ns_setup(struct domain *group, struct pi_domain_packet *messag
       }
       char target_git[PATH_MAX];
       struct stat st_tg;
-      if (snprintf(target_git, sizeof(target_git), "%s/.git", source_root) < (int)sizeof(target_git) &&
-          lstat(target_git, &st_tg) == 0 && S_ISDIR(st_tg.st_mode)) {
-        if (syscall(SYS_move_mount, git_fd, "", AT_FDCWD, target_git,
-                    MOVE_MOUNT_F_EMPTY_PATH) < 0) {
-          rep.err = errno;
-          goto child_out;
-        }
+      int git_len = snprintf(target_git, sizeof(target_git), "%s/.git", source_root);
+      if (git_len < 0 || (size_t)git_len >= sizeof(target_git)) {
+        rep.err = ENAMETOOLONG;
+        goto child_out;
+      }
+      if (lstat(target_git, &st_tg) != 0) {
+        rep.err = errno ? errno : EIO;
+        goto child_out;
+      }
+      if (!S_ISDIR(st_tg.st_mode)) {
+        rep.err = ENOTDIR;
+        goto child_out;
+      }
+      if (syscall(SYS_move_mount, git_fd, "", AT_FDCWD, target_git,
+                  MOVE_MOUNT_F_EMPTY_PATH) < 0) {
+        rep.err = errno ? errno : EIO;
+        goto child_out;
       }
     }
   child_out:
