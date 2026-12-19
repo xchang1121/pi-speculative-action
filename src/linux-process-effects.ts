@@ -49,15 +49,6 @@ import {
 	readRegularState,
 } from "./workspace-sandbox.ts";
 
-export interface ExecMount {
-	readonly virtualPath: string;
-	readonly hostPath: string;
-}
-
-export interface SandboxMount extends ExecMount {
-	readonly readOnly: boolean;
-}
-
 export interface BufferedOutput {
 	readonly fd: 1 | 2;
 	readonly data: Buffer;
@@ -137,6 +128,21 @@ export async function replayFilesystemEffects(
 				target,
 				resource: slash(path.relative(root, target)),
 			};
+			if (event.before.kind === "symlink" || event.after.kind === "symlink") {
+				if ([event.before, event.after].some((state) => state.kind !== "absent" && state.kind !== "symlink"))
+					throw new Error(`unsupported replay type change: ${event.path}`);
+				changes.push({
+					...address,
+					kind: "symlink",
+					...(event.before.kind === "symlink"
+						? { before: { target: event.before.target, targetDigest: event.before.targetDigest } }
+						: {}),
+					...(event.after.kind === "symlink"
+						? { after: { target: event.after.target, targetDigest: event.after.targetDigest } }
+						: {}),
+				});
+				continue;
+			}
 			if (event.before.kind === "directory" || event.after.kind === "directory") {
 				if (
 					[event.before, event.after].some((state) => state.kind !== "absent" && state.kind !== "directory")
@@ -201,12 +207,26 @@ export async function privateReplay(
 	await mkdir(upper, { recursive: true });
 	for (const change of changes) {
 		const target = physical(change.target);
-		await assertNoSymlinkPath(upper, target);
+		await assertNoSymlinkPath(upper, change.kind === "symlink" ? path.dirname(target) : target);
 		const own = await lstat(target).catch(ignoreMissing);
 		const lower = !deleted(change.target);
 		const source = own ? target : lower ? change.target : undefined;
 		const address = { root: upper, target, resource: path.relative(upper, target) };
-		if (change.kind === "directory") {
+		if (change.kind === "symlink") {
+			const captured = source && (await captureFilesystemEntry(source, undefined, view).catch(ignoreMissing));
+			const entry = captured ? captureWorkspaceStructureEntry(captured) : undefined;
+			if (entry && entry.kind !== "symlink")
+				throw new Error(`private replay expected symlink: ${change.target}`);
+			const state = entry ? { target: entry.target, targetDigest: entry.targetDigest } : undefined;
+			if (!matchesSandboxBaseline(change, state))
+				throw new Error(`resource changed before replay: ${change.target}`);
+			if (own || change.after)
+				projected.push({
+					...change,
+					...address,
+					before: own ? state : undefined,
+				});
+		} else if (change.kind === "directory") {
 			const captured =
 				source && (await captureFilesystemEntry(source, "directory", view).catch(ignoreMissing));
 			const entry = captured ? captureWorkspaceStructureEntry(captured) : undefined;
@@ -306,57 +326,6 @@ export async function privateReplay(
 		}
 		throw error;
 	}
-}
-
-/** A filesystem mount names its access; an exec mount only its image. */
-function sandboxMountArgument(mount: SandboxMount | ExecMount) {
-	if (
-		!path.isAbsolute(mount.virtualPath) ||
-		!path.isAbsolute(mount.hostPath) ||
-		[mount.virtualPath, mount.hostPath].some((value) => value.includes(":"))
-	) {
-		throw new Error(`Sandlock mount cannot represent ${mount.virtualPath}:${mount.hostPath}`);
-	}
-	return `${mount.virtualPath}:${mount.hostPath}${"readOnly" in mount ? (mount.readOnly ? ":ro" : ":rw") : ""}`;
-}
-
-export function sandboxPolicyArguments(
-	cwd: string,
-	deniedPaths: readonly string[],
-	writablePaths: readonly string[],
-	mounts: readonly SandboxMount[],
-	execMounts: readonly ExecMount[],
-	privateWrites: string,
-) {
-	return [
-		"run",
-		"--chroot",
-		"/",
-		// A write the host user could make but the policy does not grant lands in a private branch here, as it would succeed natively.
-		"--workdir",
-		"/",
-		"--fs-storage",
-		privateWrites,
-		"--fs-branch",
-		"writes",
-		"--on-exit",
-		"keep",
-		"--on-error",
-		"keep",
-		...mounts.flatMap((mount) => ["--fs-mount", sandboxMountArgument(mount)]),
-		...execMounts.flatMap((mount) => ["--exec-mount", sandboxMountArgument(mount)]),
-		"--fs-read",
-		"/",
-		...writablePaths.flatMap((target) => ["--fs-write", target]),
-		...[...speculativeConfig().processReuse.stableDevices].flatMap((target) => ["--fs-write", target]),
-		...deniedPaths.flatMap((target) => ["--fs-deny", target]),
-		"--no-huge-pages",
-		"--no-coredump",
-		"--max-processes",
-		String(speculativeConfig().processReuse.maxProcesses),
-		"--cwd",
-		cwd,
-	];
 }
 
 /** binfmt_script's interpreter (the first word after `#!`) or a little-endian ELF64's PT_INTERP. */

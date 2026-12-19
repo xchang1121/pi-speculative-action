@@ -18,7 +18,50 @@ enum pi_domain_operation {
   PI_DOMAIN_KILL,
   PI_DOMAIN_OVERLAY_MOUNT,
   PI_DOMAIN_OVERLAY_UMOUNT,
-  PI_DOMAIN_PRIORITY
+  PI_DOMAIN_PRIORITY,
+  PI_DOMAIN_NS_SETUP
+};
+struct pi_dev_proj_key {
+  unsigned long long owner;
+  unsigned long long dev;
+};
+struct pi_stat_proj_key {
+  unsigned long long owner;
+  unsigned long long dev;
+  unsigned long long ino;
+};
+struct pi_stat_proj_val {
+  unsigned long long src_dev;
+  unsigned long long src_ino;
+  unsigned long long src_nlink;
+  unsigned long long phys_nlink;
+  unsigned int src_mode;
+  unsigned int phys_mode;
+  unsigned int src_uid;
+  unsigned int phys_uid;
+  unsigned int src_gid;
+  unsigned int phys_gid;
+  unsigned long long src_rdev;
+  unsigned long long phys_rdev;
+  unsigned long long src_size;
+  unsigned long long phys_size;
+  unsigned long long src_blksize;
+  unsigned long long phys_blksize;
+  unsigned long long src_blocks;
+  unsigned long long phys_blocks;
+  long long src_atime_ns;
+  long long phys_atime_ns;
+  long long src_mtime_ns;
+  long long phys_mtime_ns;
+  long long src_ctime_ns;
+  long long phys_ctime_ns;
+  long long src_atime_sec;
+  unsigned int src_atime_nsec;
+  unsigned int src_mtime_nsec;
+  long long src_mtime_sec;
+  long long src_ctime_sec;
+  unsigned int src_ctime_nsec;
+  unsigned int atime_policy;
 };
 struct pi_domain_packet {
   unsigned int operation;
@@ -39,8 +82,6 @@ struct pi_domain_record {
 #define PI_CHANGE_QUERY_BINDING 2ULL
 #define PI_CHANGE_QUERY_NON_ATIME 4ULL
 #define PI_CHANGE_QUERY_MASK (PI_CHANGE_QUERY_VERSION | PI_CHANGE_QUERY_BINDING | PI_CHANGE_QUERY_NON_ATIME)
-/* Authenticated broker-to-collector channel (ASCII "PIOBSRV1"), passed with fd -1 on ioctl(2). */
-#define PI_BROKER_IOCTL_MAGIC 0x50494f4253525631ULL
 struct pi_object_version {
   unsigned long long version;
   unsigned long long active;
@@ -74,8 +115,6 @@ struct pi_domain_state {
   unsigned long long mount_namespace;
   unsigned long long uncertain;
   unsigned long long recording;
-  unsigned long long metadata_device;
-  unsigned long long metadata_inode;
   unsigned long long metadata_lost;
   unsigned long long metadata_records;
   unsigned int root_count;
@@ -83,8 +122,8 @@ struct pi_domain_state {
   struct pi_domain_inode roots[PI_DOMAIN_ROOTS];
   struct pi_domain_inode ancestors[PI_DOMAIN_ANCESTORS];
 };
-/* Every record belongs to one owned cgroup. The first thirteen kinds are the
- * sealed Sandlock metadata/input ABI. All other records also use this header. */
+/* Every record belongs to one owned cgroup. Kinds 0..12 are the sealed kernel
+ * metadata/input ABI; kinds 13+ are eBPF execution-observer records using the same header. */
 enum pi_execution_kind {
   PI_FORK = 13, PI_EXEC, PI_EXIT, PI_CALL, PI_PATH, PI_PATH2,
   PI_RETURN = 20, PI_OUTPUT, PI_UNIX_ADDRESS, PI_OPEN_FILE, PI_FD_USE, PI_EXEC_PROJECTION,
@@ -144,16 +183,14 @@ static inline ssize_t pi_domain_message(int channel, struct msghdr *message, int
 /* The owner is a foreground root process; application code never receives its
  * BPF handles or cgroup descriptors. Every operation has a bounded round trip.
  */
-static inline int pi_domain_exchange(const char *socket_path, struct pi_domain_packet *packet) {
+static inline int pi_domain_connect(const char *socket_path) {
   struct sockaddr_un address = {.sun_family = AF_UNIX};
-  if (!socket_path || strlen(socket_path) >= sizeof(address.sun_path) ||
-      packet->count > PI_DOMAIN_VALUES) {
+  if (!socket_path || strlen(socket_path) >= sizeof(address.sun_path)) {
     errno = EINVAL;
     return -1;
   }
   strcpy(address.sun_path, socket_path);
   int channel = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
-  int error = 0;
   if (channel < 0)
     return -1;
   struct timeval timeout = {.tv_sec = PI_DOMAIN_EXCHANGE_MS / 1000,
@@ -165,9 +202,20 @@ static inline int pi_domain_exchange(const char *socket_path, struct pi_domain_p
       connect(channel, (struct sockaddr *)&address, sizeof(address)) ||
       getsockopt(channel, SOL_SOCKET, SO_PEERCRED, &peer, &size) || size != sizeof(peer) ||
       peer.uid) {
-    error = errno ? errno : EACCES;
-    goto done;
+    int error = errno ? errno : EACCES;
+    close(channel);
+    errno = error;
+    return -1;
   }
+  return channel;
+}
+
+static inline int pi_domain_exchange_fd(int channel, struct pi_domain_packet *packet) {
+  if (packet->count > PI_DOMAIN_VALUES) {
+    errno = EINVAL;
+    return -1;
+  }
+  int error = 0;
   unsigned operation = packet->operation;
   size_t bytes =
       offsetof(struct pi_domain_packet, values) + packet->count * sizeof(*packet->values);
@@ -219,12 +267,27 @@ static inline int pi_domain_exchange(const char *socket_path, struct pi_domain_p
   if (error && descriptor >= 0)
     close(descriptor);
 done:
-  close(channel);
   if (error) {
     errno = error;
     return -1;
   }
   return 0;
+}
+
+static inline int pi_domain_exchange(const char *socket_path, struct pi_domain_packet *packet) {
+  if (packet->count > PI_DOMAIN_VALUES) {
+    errno = EINVAL;
+    return -1;
+  }
+  int channel = pi_domain_connect(socket_path);
+  if (channel < 0)
+    return -1;
+  int rc = pi_domain_exchange_fd(channel, packet);
+  int saved = errno;
+  close(channel);
+  if (rc)
+    errno = saved;
+  return rc;
 }
 #endif
 

@@ -60,7 +60,7 @@ export interface ProvenanceValidationContext {
 	readonly readView?: FilesystemReadView | ((physicalPath: string) => FilesystemReadView | undefined);
 	/** Stop on the first stale dependency when the caller only needs validity, not full current evidence. */
 	readonly failFast?: boolean;
-	/** Project sandbox stat evidence to match what sandlock --metadata-image presents inside the execution world. */
+	/** Project sandbox stat evidence to match what the execution domain metadata image presents inside the sandbox. */
 	readonly projectMetadata?: (physicalPath: string, stat: BigIntStats) => FilesystemObservationEvidence;
 	/** Map an unmodified live-overlay stat back to its host lower-inode stat for sound digest-cache lookup. */
 	readonly liveSourceIdentity?: (physicalPath: string, stat: BigIntStats) => BigIntStats | undefined;
@@ -359,6 +359,8 @@ function dependencyObservationKey(expected: DynamicDependency): string {
 			return `metadata\0${expected.path}\0${expected.followSymlinks ? 1 : 0}\0${expected.fields ? expected.fields.join(",") : ""}`;
 		case "lock":
 			return `lock\0${expected.path}\0${expected.exclusive ? 1 : 0}`;
+		case "free_port":
+			return `free_port\0${expected.port}`;
 	}
 }
 /** Validate reusable dynamic evidence without requiring a persisted process result. */
@@ -447,6 +449,7 @@ async function validateDependenciesInView(
 			value === undefined ||
 			expected.kind === "absence" ||
 			expected.kind === "lock" ||
+			expected.kind === "free_port" ||
 			(expected.kind === "file" && Boolean(expected.aliases?.length))
 		) {
 			cache.ephemeralObserved.add(obsKey);
@@ -494,7 +497,7 @@ async function validateDependenciesInView(
 	const trySyncExpected = (
 		expected: DynamicDependency,
 	): { readonly value: DynamicDependency | string | undefined; readonly physicalPath?: string } | undefined => {
-		if (expected.kind === "symlink" || expected.kind === "lock") return undefined;
+		if (expected.kind === "symlink" || expected.kind === "lock" || expected.kind === "free_port") return undefined;
 		const physicalPath = resolvePhysical(expected.path);
 		if (!physicalPath) return { value: `path_unmapped:${expected.path}` };
 		const view = readView(physicalPath);
@@ -536,6 +539,7 @@ async function validateDependenciesInView(
 					? cachedCapture(sourceIdentity, expected.path)
 					: undefined);
 			if (!cached) return undefined;
+			const identityStat = sourceIdentity ?? st.stat;
 			return {
 				physicalPath,
 				value: {
@@ -543,7 +547,7 @@ async function validateDependenciesInView(
 					path: expected.path,
 					role: expected.role,
 					contentDigest: `sha256:${cached.hash}`,
-					...(expected.metadataDigest !== undefined ? { metadataDigest: filesystemMetadataDigest(st.stat) } : {}),
+					...(expected.metadataDigest !== undefined ? { metadataDigest: filesystemMetadataDigest(identityStat) } : {}),
 				},
 			};
 		}
@@ -593,6 +597,7 @@ async function validateDependenciesInView(
 		}
 	}
 	let fastStalePath: string | undefined;
+	let occupiedPorts: Promise<ReadonlySet<number>> | undefined;
 	if (fallbackIndices.length) {
 		await mapFilesystem(
 			fallbackIndices,
@@ -600,7 +605,7 @@ async function validateDependenciesInView(
 				if (fastStalePath !== undefined) return;
 				const expected = expectations[index]!;
 				let result: DynamicDependency | string | undefined;
-				const physicalPath = resolvePhysical(expected.path);
+				const physicalPath = expected.kind === "free_port" ? expected.path : resolvePhysical(expected.path);
 				try {
 					if (!physicalPath) result = `path_unmapped:${expected.path}`;
 					else {
@@ -644,6 +649,9 @@ async function validateDependenciesInView(
 								break;
 							case "lock":
 								result = await probeLock(physicalPath, expected.path, expected.exclusive, view);
+								break;
+							case "free_port":
+								result = await probeFreePort(expected.path, expected.port, () => (occupiedPorts ??= readOccupiedHostPorts()));
 								break;
 						}
 					}
@@ -701,6 +709,31 @@ async function probeLock(
 		return locked === object && (exclusive || access === "WRITE");
 	});
 	return info.isFile() && !held ? { kind: "lock", path: logicalPath, exclusive } : undefined;
+}
+async function readOccupiedHostPorts(): Promise<ReadonlySet<number>> {
+	const occupied = new Set<number>();
+	for (const table of ["/proc/net/tcp", "/proc/net/tcp6", "/proc/net/udp", "/proc/net/udp6"]) {
+		const content = await readFile(table, "utf8").catch(() => "");
+		const lines = content.split("\n");
+		for (let i = 1; i < lines.length; i++) {
+			const fields = lines[i]!.trim().split(/\s+/);
+			const local = fields[1];
+			if (!local) continue;
+			const colon = local.lastIndexOf(":");
+			if (colon < 0) continue;
+			const port = Number.parseInt(local.slice(colon + 1), 16);
+			if (port > 0 && port <= 65535) occupied.add(port);
+		}
+	}
+	return occupied;
+}
+async function probeFreePort(
+	logicalPath: string,
+	port: number,
+	loadOccupied: () => Promise<ReadonlySet<number>>,
+): Promise<DependencyOf<"free_port"> | undefined> {
+	const occupied = await loadOccupied();
+	return occupied.has(port) ? undefined : { kind: "free_port", path: logicalPath, port };
 }
 export async function captureMetadataDependency(
 	physicalPath: string,
@@ -766,6 +799,7 @@ export async function captureFileDependency(
 			stat,
 			sourceIdentity ? { stat: sourceIdentity, path: logicalPath } : undefined,
 		);
+		const identityStat = options.liveSourceIdentity?.(physicalPath, content.stat) ?? content.stat;
 		let aliases = options.aliases;
 		if (aliases) {
 			const states = await mapFilesystem(
@@ -773,13 +807,14 @@ export async function captureFileDependency(
 				async (logical) => {
 					const physical = options.resolvePath ? options.resolvePath(logical) : path.resolve(logical);
 					if (!physical) throw new Error(`alias_unmapped:${logical}`);
-					return view.stat(physical);
+					const raw = await view.stat(physical);
+					return options.liveSourceIdentity?.(physical, raw) ?? raw;
 				},
 				options.signal,
 			);
 			if (
-				content.stat.nlink !== BigInt(aliases.length) ||
-				states.some((state) => !state.isFile() || !sameFilesystemIdentity(content.stat, state))
+				identityStat.nlink !== BigInt(aliases.length) ||
+				states.some((state) => !state.isFile() || !sameFilesystemIdentity(identityStat, state))
 			)
 				aliases = undefined; // Changed topology: a plain file entry.
 		}
@@ -789,7 +824,7 @@ export async function captureFileDependency(
 				path: logicalPath,
 				role,
 				contentDigest: `sha256:${content.hash}`,
-				...(options.includeMetadata ? { metadataDigest: filesystemMetadataDigest(content.stat) } : {}),
+				...(options.includeMetadata ? { metadataDigest: filesystemMetadataDigest(identityStat) } : {}),
 				...(aliases ? { aliases } : {}),
 			},
 			bytesRead: content.shared ? 0 : content.bytesRead,

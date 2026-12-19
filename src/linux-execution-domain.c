@@ -105,6 +105,15 @@ struct vm_area_struct {
   unsigned long vm_flags;
   struct file *vm_file;
 } __attribute__((preserve_access_index));
+struct sock_common {
+  unsigned short skc_num;
+} __attribute__((preserve_access_index));
+struct sock {
+  struct sock_common __sk_common;
+} __attribute__((preserve_access_index));
+struct socket {
+  struct sock *sk;
+} __attribute__((preserve_access_index));
 struct ns_common {
   unsigned int inum;
 } __attribute__((preserve_access_index));
@@ -224,12 +233,6 @@ static struct pi_domain_state *current_domain(__u64 *owner) {
   *owner = *value;
   return bpf_map_lookup_elem(&domains, value);
 }
-struct metadata_role {
-  __u64 owner;
-  __u64 task;
-  __u64 started;
-  __u64 broker;
-};
 struct metadata_call {
   __u64 owner;
   __u64 task;
@@ -240,21 +243,6 @@ struct metadata_call {
   __u32 layout;
   __u32 output;
 };
-struct metadata_notification {
-  __u64 owner;
-  __u64 id;
-};
-struct metadata_notification_key {
-  __u64 broker;
-  __u64 started;
-  __u64 notification;
-};
-struct {
-  __uint(type, BPF_MAP_TYPE_HASH);
-  __uint(max_entries, PI_DOMAIN_INFLIGHT_RECORDS);
-  __type(key, __u32);
-  __type(value, struct metadata_role);
-} metadata_roles SEC(".maps");
 struct {
   __uint(type, BPF_MAP_TYPE_HASH);
   __uint(max_entries, PI_DOMAIN_INFLIGHT_RECORDS);
@@ -268,12 +256,6 @@ struct {
   __type(value, __u32);
 } exec_tids SEC(".maps");
 struct {
-  __uint(type, BPF_MAP_TYPE_HASH);
-  __uint(max_entries, PI_DOMAIN_INFLIGHT_RECORDS);
-  __type(key, struct metadata_notification_key);
-  __type(value, struct metadata_notification);
-} metadata_notifications SEC(".maps");
-struct {
   __uint(type, BPF_MAP_TYPE_RINGBUF);
   __uint(max_entries, PI_DOMAIN_RING_BYTES);
 } metadata_events SEC(".maps");
@@ -283,6 +265,228 @@ struct {
   __type(key, __u32);
   __type(value, struct pi_domain_event);
 } metadata_scratch SEC(".maps");
+struct {
+  __uint(type, BPF_MAP_TYPE_HASH);
+  __uint(max_entries, PI_DOMAIN_VERSION_RECORDS);
+  __uint(map_flags, BPF_F_NO_PREALLOC);
+  __type(key, struct pi_stat_proj_key);
+  __type(value, struct pi_stat_proj_val);
+} stat_projections SEC(".maps");
+struct {
+  __uint(type, BPF_MAP_TYPE_HASH);
+  __uint(max_entries, PI_DOMAIN_LIMIT * 8);
+  __uint(map_flags, BPF_F_NO_PREALLOC);
+  __type(key, struct pi_dev_proj_key);
+  __type(value, __u64);
+} dev_projections SEC(".maps");
+
+struct pi_linux_stat {
+  __u64 st_dev;
+  __u64 st_ino;
+  __u64 st_nlink;
+  __u32 st_mode;
+  __u32 st_uid;
+  __u32 st_gid;
+  __u32 __pad0;
+  __u64 st_rdev;
+  __s64 st_size;
+  __s64 st_blksize;
+  __s64 st_blocks;
+  __s64 st_atime_sec;
+  __s64 st_atime_nsec;
+  __s64 st_mtime_sec;
+  __s64 st_mtime_nsec;
+  __s64 st_ctime_sec;
+  __s64 st_ctime_nsec;
+  __s64 __unused[3];
+};
+struct pi_linux_statx_ts {
+  __s64 tv_sec;
+  __u32 tv_nsec;
+  __s32 __reserved;
+};
+struct pi_linux_statx {
+  __u32 stx_mask;
+  __u32 stx_blksize;
+  __u64 stx_attributes;
+  __u32 stx_nlink;
+  __u32 stx_uid;
+  __u32 stx_gid;
+  __u16 stx_mode;
+  __u16 __spare0;
+  __u64 stx_ino;
+  __u64 stx_size;
+  __u64 stx_blocks;
+  __u64 stx_attributes_mask;
+  struct pi_linux_statx_ts stx_atime;
+  struct pi_linux_statx_ts stx_btime;
+  struct pi_linux_statx_ts stx_ctime;
+  struct pi_linux_statx_ts stx_mtime;
+  __u32 stx_rdev_major;
+  __u32 stx_rdev_minor;
+  __u32 stx_dev_major;
+  __u32 stx_dev_minor;
+};
+
+static __always_inline __u64 pi_pack_dev(__u32 maj, __u32 min) {
+  return (((__u64)maj & 0xfffULL) << 8) | ((__u64)min & 0xffULL) |
+         (((__u64)min & ~0xffULL) << 12) | (((__u64)maj & ~0xfffULL) << 32);
+}
+static __always_inline __u32 pi_dev_major(__u64 dev) {
+  return (__u32)(((dev >> 8) & 0xfffULL) | ((dev >> 32) & ~0xfffULL));
+}
+static __always_inline __u32 pi_dev_minor(__u64 dev) {
+  return (__u32)((dev & 0xffULL) | ((dev >> 12) & ~0xffULL));
+}
+struct pi_stat_fields {
+  __u64 dev, ino, nlink, rdev, size, blksize, blocks;
+  __u32 mode, uid, gid;
+  __s64 atime_sec, mtime_sec, ctime_sec;
+  __u32 atime_nsec, mtime_nsec, ctime_nsec;
+};
+static __always_inline int apply_stat_projection(__u64 owner, struct pi_stat_fields *f) {
+  struct pi_stat_proj_key skey = {.owner = owner, .dev = f->dev, .ino = f->ino};
+  struct pi_stat_proj_val *p = bpf_map_lookup_elem(&stat_projections, &skey);
+  if (p) {
+    __s64 atime_ns = f->atime_sec * 1000000000LL + (__s64)f->atime_nsec;
+    __s64 mtime_ns = f->mtime_sec * 1000000000LL + (__s64)f->mtime_nsec;
+    __s64 ctime_ns = f->ctime_sec * 1000000000LL + (__s64)f->ctime_nsec;
+    int overlay_root_copyup =
+        (p->atime_policy == 3 && mtime_ns == p->phys_mtime_ns &&
+         f->mode == p->phys_mode && f->uid == p->phys_uid && f->gid == p->phys_gid);
+    int unchanged = (overlay_root_copyup ||
+                     (f->size == p->phys_size && mtime_ns == p->phys_mtime_ns &&
+                      ctime_ns == p->phys_ctime_ns));
+    int copied_access =
+        unchanged && atime_ns > p->phys_atime_ns &&
+        (p->atime_policy == 1 || p->atime_policy == 3 ||
+         (p->atime_policy == 2 && p->src_atime_ns > p->src_mtime_ns &&
+          p->src_atime_ns > p->src_ctime_ns &&
+          (f->atime_sec - p->src_atime_sec) < 86400LL));
+    __s64 links = (__s64)p->src_nlink + (__s64)f->nlink - (__s64)p->phys_nlink;
+    if (links < 0)
+      links = 0;
+    f->dev = p->src_dev;
+    f->ino = p->src_ino;
+    if (f->mode == p->phys_mode)
+      f->mode = p->src_mode;
+    f->nlink = (__u64)links;
+    if (f->uid == p->phys_uid)
+      f->uid = p->src_uid;
+    if (f->gid == p->phys_gid)
+      f->gid = p->src_gid;
+    if (f->rdev == p->phys_rdev)
+      f->rdev = p->src_rdev;
+    if (f->size == p->phys_size || overlay_root_copyup)
+      f->size = p->src_size;
+    if (f->blksize == p->phys_blksize)
+      f->blksize = p->src_blksize;
+    if ((f->blocks == p->phys_blocks || overlay_root_copyup) && unchanged)
+      f->blocks = p->src_blocks;
+    if (atime_ns == p->phys_atime_ns || copied_access ||
+        (unchanged && atime_ns < p->phys_atime_ns)) {
+      f->atime_sec = p->src_atime_sec;
+      f->atime_nsec = p->src_atime_nsec;
+    }
+    if (mtime_ns == p->phys_mtime_ns) {
+      f->mtime_sec = p->src_mtime_sec;
+      f->mtime_nsec = p->src_mtime_nsec;
+    }
+    if (ctime_ns == p->phys_ctime_ns || overlay_root_copyup) {
+      f->ctime_sec = p->src_ctime_sec;
+      f->ctime_nsec = p->src_ctime_nsec;
+    }
+    return 1;
+  }
+  struct pi_dev_proj_key dkey = {.owner = owner, .dev = f->dev};
+  __u64 *host_dev = bpf_map_lookup_elem(&dev_projections, &dkey);
+  if (host_dev && *host_dev != f->dev) {
+    f->dev = *host_dev;
+    return 1;
+  }
+  return 0;
+}
+static __always_inline void project_stat_result(__u64 owner, unsigned long number,
+                                                unsigned char *bytes, void *user_addr) {
+  struct pi_stat_fields f = {};
+  if (number == __NR_statx) {
+    struct pi_linux_statx *sx = (struct pi_linux_statx *)bytes;
+    f.dev = pi_pack_dev(sx->stx_dev_major, sx->stx_dev_minor);
+    f.ino = sx->stx_ino;
+    f.nlink = sx->stx_nlink;
+    f.mode = sx->stx_mode;
+    f.uid = sx->stx_uid;
+    f.gid = sx->stx_gid;
+    f.rdev = pi_pack_dev(sx->stx_rdev_major, sx->stx_rdev_minor);
+    f.size = sx->stx_size;
+    f.blksize = sx->stx_blksize;
+    f.blocks = sx->stx_blocks;
+    f.atime_sec = sx->stx_atime.tv_sec;
+    f.atime_nsec = sx->stx_atime.tv_nsec;
+    f.mtime_sec = sx->stx_mtime.tv_sec;
+    f.mtime_nsec = sx->stx_mtime.tv_nsec;
+    f.ctime_sec = sx->stx_ctime.tv_sec;
+    f.ctime_nsec = sx->stx_ctime.tv_nsec;
+    if (!apply_stat_projection(owner, &f))
+      return;
+    sx->stx_dev_major = pi_dev_major(f.dev);
+    sx->stx_dev_minor = pi_dev_minor(f.dev);
+    sx->stx_ino = f.ino;
+    sx->stx_nlink = (__u32)f.nlink;
+    sx->stx_mode = (__u16)f.mode;
+    sx->stx_uid = f.uid;
+    sx->stx_gid = f.gid;
+    sx->stx_rdev_major = pi_dev_major(f.rdev);
+    sx->stx_rdev_minor = pi_dev_minor(f.rdev);
+    sx->stx_size = f.size;
+    sx->stx_blksize = (__u32)f.blksize;
+    sx->stx_blocks = f.blocks;
+    sx->stx_atime.tv_sec = f.atime_sec;
+    sx->stx_atime.tv_nsec = f.atime_nsec;
+    sx->stx_mtime.tv_sec = f.mtime_sec;
+    sx->stx_mtime.tv_nsec = f.mtime_nsec;
+    sx->stx_ctime.tv_sec = f.ctime_sec;
+    sx->stx_ctime.tv_nsec = f.ctime_nsec;
+    (void)bpf_probe_write_user(user_addr, bytes, sizeof(*sx));
+    return;
+  }
+  struct pi_linux_stat *s = (struct pi_linux_stat *)bytes;
+  f.dev = s->st_dev;
+  f.ino = s->st_ino;
+  f.nlink = s->st_nlink;
+  f.mode = s->st_mode;
+  f.uid = s->st_uid;
+  f.gid = s->st_gid;
+  f.rdev = s->st_rdev;
+  f.size = (__u64)s->st_size;
+  f.blksize = (__u64)s->st_blksize;
+  f.blocks = (__u64)s->st_blocks;
+  f.atime_sec = s->st_atime_sec;
+  f.atime_nsec = (__u32)s->st_atime_nsec;
+  f.mtime_sec = s->st_mtime_sec;
+  f.mtime_nsec = (__u32)s->st_mtime_nsec;
+  f.ctime_sec = s->st_ctime_sec;
+  f.ctime_nsec = (__u32)s->st_ctime_nsec;
+  if (!apply_stat_projection(owner, &f))
+    return;
+  s->st_dev = f.dev;
+  s->st_ino = f.ino;
+  s->st_nlink = f.nlink;
+  s->st_mode = f.mode;
+  s->st_uid = f.uid;
+  s->st_gid = f.gid;
+  s->st_rdev = f.rdev;
+  s->st_size = (__s64)f.size;
+  s->st_blksize = (__s64)f.blksize;
+  s->st_blocks = (__s64)f.blocks;
+  s->st_atime_sec = f.atime_sec;
+  s->st_atime_nsec = (__s64)f.atime_nsec;
+  s->st_mtime_sec = f.mtime_sec;
+  s->st_mtime_nsec = (__s64)f.mtime_nsec;
+  s->st_ctime_sec = f.ctime_sec;
+  s->st_ctime_nsec = (__s64)f.ctime_nsec;
+  (void)bpf_probe_write_user(user_addr, bytes, sizeof(*s));
+}
 struct linux_binprm {
   const char *filename;
   struct file *file;
@@ -334,14 +538,6 @@ static void metadata_emit(struct pi_domain_event *event, struct pi_domain_state 
 static int metadata_number(unsigned long number) {
   return number == __NR_stat || number == __NR_lstat || number == __NR_fstat ||
          number == __NR_newfstatat || number == __NR_statx;
-}
-static int metadata_tracee(__u64 owner) {
-  struct task_struct *leader =
-      BPF_CORE_READ((struct task_struct *)bpf_get_current_task_btf(), group_leader);
-  __u32 pid = BPF_CORE_READ(leader, pid);
-  struct metadata_role *role = bpf_map_lookup_elem(&metadata_roles, &pid);
-  return !role || role->owner != owner || role->task != (__u64)leader ||
-         role->started != BPF_CORE_READ(leader, start_boottime);
 }
 static __always_inline struct pi_event_file event_file(struct file *file) {
   struct pi_event_file result = {};
@@ -517,6 +713,7 @@ static __always_inline int pure_syscall(unsigned long nr) {
   case __NR_munmap:
   case __NR_mremap:
   case __NR_mprotect:
+  case __NR_msync:
   case __NR_pkey_mprotect:
   case __NR_membarrier:
   case __NR_memfd_create:
@@ -932,7 +1129,7 @@ SEC("fexit/get_futex_key")
 int observe_futex_key(unsigned long long *args) {
   __u64 owner = 0;
   struct pi_domain_state *state = metadata_state(&owner);
-  if (!state || !metadata_tracee(owner))
+  if (!state)
     return 0;
   struct pt_regs *registers = (void *)bpf_task_pt_regs(bpf_get_current_task_btf());
   if (BPF_CORE_READ(registers, orig_ax) != __NR_futex)
@@ -995,7 +1192,7 @@ static int metadata_enter(struct pt_regs *registers, unsigned secure) {
   }
   __u64 owner = 0;
   struct pi_domain_state *state = metadata_state(&owner);
-  if (!state || !metadata_tracee(owner))
+  if (!state)
     return 0;
   /* Normal, random and sequential fadvise affect only the open description's
    * read-ahead policy. Other advice can change the shared page cache. */
@@ -1084,15 +1281,14 @@ static int metadata_enter(struct pt_regs *registers, unsigned secure) {
   return 0;
 }
 /* Classify the address the kernel accepted, after copying it from the caller. */
-SEC("fentry/security_socket_connect")
-int execution_connect(unsigned long long *context) {
+static __always_inline int emit_socket_address(unsigned long long *context, unsigned long expected_nr) {
   __u64 owner = 0;
   struct pi_domain_state *state = metadata_state(&owner);
   if (!state)
     return 0;
   __u32 pid = (__u32)metadata_task(state);
   struct metadata_call *call = bpf_map_lookup_elem(&metadata_calls, &pid);
-  if (!call || call->owner != owner || call->number != __NR_connect ||
+  if (!call || call->owner != owner || call->number != expected_nr ||
       call->task != (__u64)bpf_get_current_task_btf())
     return 0;
   struct pi_domain_event *event = metadata_begin(owner, call->id, PI_UNIX_ADDRESS, state);
@@ -1104,120 +1300,22 @@ int execution_connect(unsigned long long *context) {
   }
   return 0;
 }
+SEC("fentry/security_socket_connect")
+int execution_connect(unsigned long long *context) {
+  return emit_socket_address(context, __NR_connect);
+}
+SEC("fentry/security_socket_bind")
+int execution_bind(unsigned long long *context) {
+  return emit_socket_address(context, __NR_bind);
+}
 SEC("fentry/__secure_computing")
 int metadata_secure(unsigned long long *context) {
   (void)context;
   return metadata_enter((void *)bpf_task_pt_regs(bpf_get_current_task_btf()), 1);
 }
-struct metadata_input {
-  __u64 owner;
-  __u64 id;
-  __u64 size;
-  void *data;
-  struct pi_domain_state *state;
-};
-static long metadata_input_frame(__u32 index, void *context) {
-  struct metadata_input *input = context;
-  unsigned offset = index * PI_DOMAIN_EVENT_BYTES;
-  if (offset >= input->size)
-    return 1;
-  struct pi_domain_event *event = metadata_begin(
-      input->owner, input->id,
-      (offset ? 11 : 10) | (input->size - offset <= PI_DOMAIN_EVENT_BYTES ? 128 : 0), input->state);
-  if (!event)
-    return 1;
-  event->size =
-      input->size - offset < PI_DOMAIN_EVENT_BYTES ? input->size - offset : PI_DOMAIN_EVENT_BYTES;
-  event->error = bpf_probe_read_user(event->bytes, event->size, input->data + offset);
-  metadata_emit(event, input->state);
-  return event->error ? 1 : 0;
-}
-static __always_inline int metadata_broker(struct pt_regs *registers) {
-  __u64 owner = 0;
-  struct pi_domain_state *state = metadata_state(&owner);
-  if (!state)
-    return 0;
-  struct task_struct *leader =
-      BPF_CORE_READ((struct task_struct *)bpf_get_current_task_btf(), group_leader);
-  __u32 pid = BPF_CORE_READ(leader, pid);
-  struct metadata_role *role = bpf_map_lookup_elem(&metadata_roles, &pid);
-  if (!role || role->owner != owner || !role->broker || role->task != (__u64)leader ||
-      role->started != BPF_CORE_READ(leader, start_boottime))
-    return 0;
-  __u64 notification = BPF_CORE_READ(registers, dx);
-  __u64 kind = BPF_CORE_READ(registers, r10);
-  void *data = (void *)BPF_CORE_READ(registers, r8);
-  __u64 size = BPF_CORE_READ(registers, r9);
-  __u64 id = 0;
-  struct metadata_notification_key key = {role->task, role->started, notification};
-  if (kind == 10) {
-    /* Input aliases belong to this broker's original domain record. Long
-     * symlink walks use bounded frames of the same authenticated journal. */
-    id = next_file();
-    if (!id || !size || size > PI_DOMAIN_INPUT_BYTES) {
-      __sync_fetch_and_or(&state->metadata_lost, 512);
-      return 1;
-    }
-    struct metadata_input input = {owner, id, size, data, state};
-    if (bpf_loop((PI_DOMAIN_INPUT_BYTES + PI_DOMAIN_EVENT_BYTES - 1) / PI_DOMAIN_EVENT_BYTES,
-                 metadata_input_frame, &input, 0) < 0)
-      __sync_fetch_and_or(&state->metadata_lost, 512);
-    return 1;
-  }
-  if (kind == 0) {
-    __u32 target;
-    __u32 number;
-    if (size != 80 || bpf_probe_read_user(&target, 4, data + 8) ||
-        bpf_probe_read_user(&number, 4, data + 16)) {
-      __sync_fetch_and_or(&state->metadata_lost, 128);
-      return 1;
-    }
-    if (!call_layout(number))
-      return 1;
-    struct metadata_call *call = bpf_map_lookup_elem(&metadata_calls, &target);
-    if (!call || call->owner != owner || call->number != number)
-      return 1;
-    for (unsigned index = 0; index < 5; index++) {
-      __u64 argument;
-      if (bpf_probe_read_user(&argument, sizeof(argument), data + 32 + index * 8) ||
-          argument != call->arguments[index])
-        return 1;
-    }
-    struct metadata_notification entry = {.owner = owner, .id = call->id};
-    id = call->id;
-    if (bpf_map_update_elem(&metadata_notifications, &key, &entry, BPF_ANY))
-      __sync_fetch_and_or(&state->metadata_lost, 256);
-  } else {
-    struct metadata_notification *entry = bpf_map_lookup_elem(&metadata_notifications, &key);
-    if (!entry || entry->owner != owner)
-      return 1;
-    id = entry->id;
-  }
-  struct pi_domain_event *event = metadata_begin(owner, id, kind, state);
-  if (!event)
-    return 1;
-  __u32 copy_size = size > sizeof(event->bytes) ? (__u32)(sizeof(event->bytes) + 1) : (__u32)size;
-  asm volatile("" : "+r"(copy_size));
-  if (copy_size > sizeof(event->bytes))
-    event->error = -7;
-  else {
-    event->size = copy_size;
-    event->error = bpf_probe_read_user(event->bytes, copy_size, data);
-  }
-  if (kind == 4 || kind == 5)
-    bpf_map_delete_elem(&metadata_notifications, &key);
-  metadata_emit(event, state);
-  return 1;
-}
 SEC("raw_tp/sys_enter")
 int metadata_ordinary(struct bpf_raw_tracepoint_args *context) {
-  struct pt_regs *registers = (void *)context->args[0];
-  if (BPF_CORE_READ(registers, orig_ax) == __NR_ioctl &&
-      (int)BPF_CORE_READ(registers, di) == -1 &&
-      BPF_CORE_READ(registers, si) == PI_BROKER_IOCTL_MAGIC &&
-      metadata_broker(registers))
-    return 0;
-  return metadata_enter(registers, 0);
+  return metadata_enter((void *)context->args[0], 0);
 }
 /* Only a pipe/socket that is one of this image's output descriptions reaches
  * this path. The return value, rather than the requested count, bounds bytes. */
@@ -1289,7 +1387,7 @@ int metadata_return(struct bpf_raw_tracepoint_args *context) {
     return 0;
   __u64 owner = 0;
   struct pi_domain_state *state = metadata_state(&owner);
-  if (!state || !metadata_tracee(owner))
+  if (!state)
     return 0;
   if (descriptor_io(number))
     finish_descriptor_use(state, owner, context->args[1]);
@@ -1334,6 +1432,13 @@ int metadata_return(struct bpf_raw_tracepoint_args *context) {
         struct file *file = task_fd(call->arguments[0]);
         if (file)
           done.pad = BPF_CORE_READ(file, f_flags);
+      }
+      if (number == __NR_bind) {
+        struct file *file = task_fd(call->arguments[0]);
+        struct socket *sock = file ? (struct socket *)BPF_CORE_READ(file, private_data) : 0;
+        struct sock *sk = sock ? BPF_CORE_READ(sock, sk) : 0;
+        if (sk)
+          done.pad = BPF_CORE_READ(sk, __sk_common.skc_num);
       }
       if (number == __NR_capget) {
         __u32 header[2], capabilities[6] = {};
@@ -1392,8 +1497,11 @@ int metadata_return(struct bpf_raw_tracepoint_args *context) {
   event->size = 32 + result->size;
   if (event->size > sizeof(event->bytes))
     event->error = -E2BIG;
-  else if (result->size)
+  else if (result->size) {
     event->error = bpf_probe_read_user(result->bytes, result->size, (void *)result->address);
+    if (!event->error && metadata_number(number))
+      project_stat_result(owner, number, result->bytes, (void *)result->address);
+  }
   metadata_emit(event, state);
   bpf_map_delete_elem(&metadata_calls, &pid);
   return 0;
@@ -1431,7 +1539,7 @@ int execution_open(unsigned long long *context) {
   }
   __u64 owner = 0;
   struct pi_domain_state *state = metadata_state(&owner);
-  if (!state || !metadata_tracee(owner))
+  if (!state)
     return 0;
   __u32 pid = (__u32)metadata_task(state);
   struct metadata_call *call = bpf_map_lookup_elem(&metadata_calls, &pid);
@@ -1488,38 +1596,18 @@ int execution_fork(struct bpf_raw_tracepoint_args *context) {
   return 0;
 }
 
+static void completed(int asynchronous, long result);
 SEC("raw_tp/sched_process_exec")
 int metadata_exec(struct bpf_raw_tracepoint_args *context) {
+  /* Exec image loading (and its touch_atime) finishes before PTRACE_EVENT_EXEC stops the task.
+   * Settle pending inode activity here so admission queries on the held process do not deadlock. */
+  completed(0, 0);
   __u64 owner = 0;
   struct pi_domain_state *state = metadata_state(&owner);
   if (!state)
     return 0;
   struct task_struct *task = (void *)bpf_get_current_task_btf();
   __u32 pid = BPF_CORE_READ(task, pid);
-  struct metadata_role *role = bpf_map_lookup_elem(&metadata_roles, &pid);
-  if (role && role->owner == owner && !role->task) {
-    role->task = (__u64)task;
-    role->started = BPF_CORE_READ(task, start_boottime);
-  }
-  struct task_struct *parent = BPF_CORE_READ(task, real_parent);
-  __u32 parent_pid = BPF_CORE_READ(parent, pid);
-  struct metadata_role *launcher = bpf_map_lookup_elem(&metadata_roles, &parent_pid);
-  int direct = launcher && launcher->owner == owner && !launcher->broker &&
-               launcher->task == (__u64)parent &&
-               launcher->started == BPF_CORE_READ(parent, start_boottime);
-  int current = role && role->owner == owner && role->task == (__u64)task &&
-                role->started == BPF_CORE_READ(task, start_boottime) && !role->broker;
-  struct inode *inode = BPF_CORE_READ((struct linux_binprm *)context->args[2], file, f_inode);
-  if ((direct || current) && BPF_CORE_READ(inode, i_ino) == state->metadata_inode &&
-      BPF_CORE_READ(inode, i_sb, s_dev) == state->metadata_device) {
-    struct metadata_role broker = {.owner = owner,
-                                   .task = (__u64)task,
-                                   .started = BPF_CORE_READ(task, start_boottime),
-                                   .broker = 1};
-    if (bpf_map_update_elem(&metadata_roles, &pid, &broker, BPF_ANY))
-      __sync_fetch_and_or(&state->metadata_lost, 64);
-  } else if (role && role->broker)
-    bpf_map_delete_elem(&metadata_roles, &pid);
   stream_object(owner, task_fd(1), 1);
   stream_object(owner, task_fd(2), 1);
   struct linux_binprm *image = (void *)context->args[2];
@@ -1533,8 +1621,7 @@ int metadata_exec(struct bpf_raw_tracepoint_args *context) {
   struct pi_domain_event *event = metadata_begin(owner, next_file(), PI_EXEC, state);
   if (event) {
     struct { struct pi_event_file file; __u32 previous, broker; } head = {
-      .file = event_file(BPF_CORE_READ(image, file)), .previous = previous,
-      .broker = !metadata_tracee(owner),
+      .file = event_file(BPF_CORE_READ(image, file)), .previous = previous, .broker = 0,
     };
     __builtin_memcpy(event->bytes, &head, sizeof(head));
     long n = bpf_probe_read_kernel_str(event->bytes + sizeof(head),
@@ -1560,8 +1647,6 @@ int metadata_exec(struct bpf_raw_tracepoint_args *context) {
 }
 SEC("raw_tp/sched_process_exit") int metadata_exit(void *context) {
   (void)context;
-  __u32 pid = (__u32)bpf_get_current_pid_tgid();
-  bpf_map_delete_elem(&metadata_roles, &pid);
   __u64 tid = bpf_get_current_pid_tgid();
   bpf_map_delete_elem(&pending_uses, &tid);
   __u64 task_key = (__u64)bpf_get_current_task_btf();
@@ -1576,7 +1661,7 @@ SEC("raw_tp/sched_process_exit") int metadata_exit(void *context) {
       exit->size = sizeof(code);
       metadata_emit(exit, state);
     }
-    pid = (__u32)metadata_task(state);
+    __u32 pid = (__u32)metadata_task(state);
     struct metadata_call *call = bpf_map_lookup_elem(&metadata_calls, &pid);
     if (call && call->owner == owner) {
       struct pi_domain_event *event = metadata_begin(owner, call->id, 9, state);
@@ -1600,13 +1685,6 @@ struct bpf_iter__task_file {
   __u32 fd;
   struct file *file;
 };
-SEC("iter/task_file") int task_query(struct bpf_iter__task_file *context) {
-  struct task_struct *current = context->task;
-  if (!current)
-    return 0;
-  unsigned task = BPF_CORE_READ(current, pid);
-  return bpf_seq_write(context->meta->seq, &task, sizeof(task)) < 0;
-}
 SEC("iter/task_file") int admission_query(struct bpf_iter__task_file *context) {
   struct file *file = context->file;
   if (!file || !context->task)
@@ -1890,7 +1968,7 @@ int protect_file(unsigned long long *args) {
     return 0;
   __u64 owner = 0;
   struct pi_domain_state *state = metadata_state(&owner);
-  if (state && metadata_tracee(owner))
+  if (state)
     unsupported_syscall(state, owner, __NR_mprotect);
   return file_watch(file, 4);
 }
@@ -2121,7 +2199,7 @@ SEC("raw_tp/sys_exit") int observe(struct bpf_raw_tracepoint_args *context) {
     return 0;
   __u64 owner = 0;
   struct pi_domain_state *state = metadata_state(&owner);
-  if (!state || !metadata_tracee(owner))
+  if (!state)
     return 0;
   struct pi_domain_event *event = metadata_begin(owner, next_file(), 12, state);
   if (!event)
@@ -2145,9 +2223,11 @@ char LICENSE[] SEC("license") = "GPL";
 #include <fcntl.h>
 #include <grp.h>
 #include <limits.h>
+#include <linux/capability.h>
 #include <linux/magic.h>
 #include <poll.h>
 #include <pwd.h>
+#include <sched.h>
 #include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -2159,11 +2239,67 @@ char LICENSE[] SEC("license") = "GPL";
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/sysmacros.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+
+#ifndef SYS_open_tree
+#define SYS_open_tree 428
+#endif
+#ifndef SYS_move_mount
+#define SYS_move_mount 429
+#endif
+#ifndef SYS_fsopen
+#define SYS_fsopen 430
+#endif
+#ifndef SYS_fsconfig
+#define SYS_fsconfig 431
+#endif
+#ifndef SYS_fsmount
+#define SYS_fsmount 432
+#endif
+#ifndef SYS_mount_setattr
+#define SYS_mount_setattr 442
+#endif
+#ifndef OPEN_TREE_CLONE
+#define OPEN_TREE_CLONE 1
+#endif
+#ifndef OPEN_TREE_CLOEXEC
+#define OPEN_TREE_CLOEXEC O_CLOEXEC
+#endif
+#ifndef AT_RECURSIVE
+#define AT_RECURSIVE 0x8000
+#endif
+#ifndef MOVE_MOUNT_F_EMPTY_PATH
+#define MOVE_MOUNT_F_EMPTY_PATH 0x00000004
+#endif
+#ifndef FSOPEN_CLOEXEC
+#define FSOPEN_CLOEXEC 0x00000001
+#endif
+#ifndef FSCONFIG_SET_FLAG
+#define FSCONFIG_SET_FLAG 0
+#endif
+#ifndef FSCONFIG_SET_STRING
+#define FSCONFIG_SET_STRING 1
+#endif
+#ifndef FSCONFIG_CMD_CREATE
+#define FSCONFIG_CMD_CREATE 6
+#endif
+#ifndef FSMOUNT_CLOEXEC
+#define FSMOUNT_CLOEXEC 0x00000001
+#endif
+#ifndef MOUNT_ATTR_RDONLY
+#define MOUNT_ATTR_RDONLY 0x00000001
+#endif
+struct pi_mount_attr {
+  uint64_t attr_set;
+  uint64_t attr_clr;
+  uint64_t propagation;
+  uint64_t userns_fd;
+};
 
 #ifndef PI_DOMAIN_BUILD
 #error PI_DOMAIN_BUILD must identify both collector sources and the protocol
@@ -2178,13 +2314,23 @@ struct domain {
   uint64_t watched;
   pid_t owner;
   int observing;
-  int has_broker;
   int trace;
   unsigned char *events;
-  size_t event_bytes;
+  uint64_t event_bytes;
+  uint64_t event_read;
   uint64_t event_count;
   uint64_t event_lost;
   char path[PATH_MAX];
+  int ns_metadata_loaded;
+  uid_t ns_owner_uid;
+  struct pi_stat_proj_key *stat_proj_keys;
+  size_t stat_proj_count;
+  size_t stat_proj_cap;
+  struct pi_dev_proj_key *dev_proj_keys;
+  size_t dev_proj_count;
+  size_t dev_proj_cap;
+  char ns_work_roots[4][PATH_MAX];
+  unsigned ns_work_count;
 };
 static struct domain groups[PI_DOMAIN_LIMIT];
 struct overlay_mount {
@@ -2215,17 +2361,19 @@ static int read_version(struct pi_domain_record key, struct pi_object_version *o
   return 0;
 }
 static int clock_map = -1;
-static int role_map = -1;
 static int metadata_call_map = -1;
-static int metadata_notification_map = -1;
+static int stat_projection_map = -1;
+static int dev_projection_map = -1;
 static uint64_t domain_sequence;
 static int unknown_call_map = -1;
-static struct bpf_program *task_query_program;
 static struct bpf_program *input_query;
 static char group_root[128];
 static char group_app[144];
+static char deny_dir_path[PATH_MAX];
+static char deny_file_path[PATH_MAX];
 static int cpu_control_enabled;
 static int io_control_enabled;
+static int pids_control_enabled;
 static const char PI_DOMAIN_NORMAL_WEIGHT[] = "100";
 static const char PI_DOMAIN_SPECULATION_WEIGHT[] = "10";
 static const char PI_DOMAIN_NORMAL_IO_WEIGHT[] = "default 100";
@@ -2364,9 +2512,13 @@ static int remove_group(const char *path, const char *destination) {
   }
 }
 
-static int retire(struct domain *group) {
+static void clear_dir_tree(int dirfd, int depth);
+
+static int retire(struct domain *group, struct ring_buffer *events) {
   if (!group->id)
     return 0;
+  if (events)
+    (void)ring_buffer__consume(events);
   if (bpf_map_delete_elem(domain_map, &group->id) && errno != ENOENT)
     return errno;
   if (bpf_map_delete_elem(membership_map, &group->cgroup) && errno != ENOENT)
@@ -2381,21 +2533,52 @@ static int retire(struct domain *group) {
       (void)write_value(group->path, "cgroup.freeze", "0");
     return error;
   }
-  /* The first two maps carry the owner in their value, unknown calls in their key. */
-  const int maps[] = {metadata_call_map, metadata_notification_map, unknown_call_map};
-  for (unsigned map = 0; map < 3; map++) {
+  if (events)
+    (void)ring_buffer__consume(events);
+  if (stat_projection_map >= 0 && group->stat_proj_keys) {
+    size_t i = 0;
+    while (i < group->stat_proj_count) {
+      __u32 count = group->stat_proj_count - i > 65536 ? 65536 : (__u32)(group->stat_proj_count - i);
+      if (bpf_map_delete_batch(stat_projection_map, group->stat_proj_keys + i, &count, NULL) == 0 && count > 0) {
+        i += count;
+        continue;
+      }
+      break;
+    }
+    for (; i < group->stat_proj_count; i++)
+      (void)bpf_map_delete_elem(stat_projection_map, &group->stat_proj_keys[i]);
+    free(group->stat_proj_keys);
+  }
+  if (dev_projection_map >= 0 && group->dev_proj_keys) {
+    for (size_t i = 0; i < group->dev_proj_count; i++)
+      (void)bpf_map_delete_elem(dev_projection_map, &group->dev_proj_keys[i]);
+    free(group->dev_proj_keys);
+  }
+  for (unsigned i = 0; i < group->ns_work_count; i++) {
+    int workfd = open(group->ns_work_roots[i], O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (workfd >= 0) {
+      struct stat st;
+      if (!fstat(workfd, &st) && S_ISDIR(st.st_mode) && st.st_uid == group->ns_owner_uid)
+        clear_dir_tree(workfd, 0);
+      close(workfd);
+    }
+    if (events)
+      (void)ring_buffer__consume(events);
+  }
+  /* metadata_calls carries owner in its value, unknown_calls in its key. */
+  const int maps[] = {metadata_call_map, unknown_call_map};
+  for (unsigned map = 0; map < 2; map++) {
     int file = maps[map];
     int have = 0;
     union {
       uint32_t pid;
-      uint64_t notification[3];
       struct unknown_key unknown;
     } key = {}, next = {};
     uint64_t value[16];
     for (unsigned count = 0; count < PI_DOMAIN_RECORDS; count++) {
       if (bpf_map_get_next_key(file, have ? &key : NULL, &next))
         break;
-      int owned = map == 2 ? next.unknown.owner == group->id :
+      int owned = map == 1 ? next.unknown.owner == group->id :
                   !bpf_map_lookup_elem(file, &next, value) && value[0] == group->id;
       if (owned)
         bpf_map_delete_elem(file, &next);
@@ -2423,11 +2606,20 @@ static int metadata_record(void *context, void *data, size_t bytes) {
     if (group->id != event->owner)
       continue;
     size_t length = (bytes + 7) & ~(size_t)7;
-    if (!group->events || length > PI_DOMAIN_TRACE_BYTES - group->event_bytes) {
+    uint64_t used = group->event_bytes - group->event_read;
+    if (!group->events || used > PI_DOMAIN_TRACE_BYTES || length > PI_DOMAIN_TRACE_BYTES - used) {
       group->event_lost = 1;
+      group->event_count++;
       return 0;
     }
-    memcpy(group->events + group->event_bytes, event, bytes);
+    size_t pos = (size_t)(group->event_bytes % PI_DOMAIN_TRACE_BYTES);
+    size_t first = PI_DOMAIN_TRACE_BYTES - pos;
+    if (bytes <= first) {
+      memcpy(group->events + pos, event, bytes);
+    } else {
+      memcpy(group->events + pos, event, first);
+      memcpy(group->events, (const unsigned char *)event + first, bytes - first);
+    }
     group->event_bytes += length;
     group->event_count++;
     return 0;
@@ -2435,26 +2627,12 @@ static int metadata_record(void *context, void *data, size_t bytes) {
   return 0;
 }
 
-static int metadata_open(struct domain *group, const char *name, struct pi_domain_state *state) {
+static int metadata_open(struct domain *group, int speculative, struct pi_domain_state *state) {
   if (group->events)
     return EALREADY;
-  int file = -1;
   int error = 0;
-  int writable = -1;
-  struct stat info = {};
+  int writable = memfd_create("pi-execution-records", MFD_CLOEXEC | MFD_ALLOW_SEALING);
   char descriptor[64];
-  if (!*name)
-    goto allocate;
-  file = open(name, O_PATH | O_CLOEXEC);
-  if (file < 0)
-    return errno;
-  if (fstat(file, &info) || !S_ISREG(info.st_mode)) {
-    error = errno ? errno : EINVAL;
-    goto done;
-  }
-  group->has_broker = 1;
-allocate:
-  writable = memfd_create("pi-execution-records", MFD_CLOEXEC | MFD_ALLOW_SEALING);
   if (writable < 0 || ftruncate(writable, PI_DOMAIN_TRACE_BYTES)) {
     error = errno;
     goto done;
@@ -2476,17 +2654,13 @@ allocate:
     error = errno;
     goto done;
   }
-  group->observing = !*name;
+  group->observing = !speculative;
   if (group->observing)
     (void)apply_domain_weight(group->path, 0);
   state->recording = 1;
-  state->metadata_device = ((uint64_t)major(info.st_dev) << 20) | minor(info.st_dev);
-  state->metadata_inode = info.st_ino;
   if (bpf_map_update_elem(domain_map, &group->id, state, BPF_EXIST))
     error = errno;
 done:
-  if (file >= 0)
-    close(file);
   if (writable >= 0)
     close(writable);
   if (error) {
@@ -2498,7 +2672,6 @@ done:
       munmap(group->events, PI_DOMAIN_TRACE_BYTES);
       group->events = NULL;
     }
-    group->has_broker = 0;
   }
   return error;
 }
@@ -2537,14 +2710,6 @@ static int iterate_files(unsigned target, struct bpf_program *query, void *recor
     close(iterator);
   bpf_link__destroy(link);
   return error;
-}
-static int inspected_task(void *record, void *context) {
-  *(unsigned *)context = *(unsigned *)record;
-  return 1;
-}
-static int inspect_task(unsigned target, unsigned *task) {
-  unsigned current;
-  return iterate_files(target, task_query_program, &current, sizeof(current), inspected_task, task);
 }
 struct input_inspection {
   struct pi_domain_packet *message;
@@ -2652,12 +2817,730 @@ static int retire_overlay(struct overlay_mount *slot, uid_t owner_uid) {
   return umount_err;
 }
 
+static int path_is_under(const char *root, const char *path) {
+  size_t len = strlen(root);
+  if (!len || strncmp(path, root, len) != 0)
+    return 0;
+  return path[len] == '\0' || path[len] == '/';
+}
+
+static int write_exact_file(const char *path, const char *text) {
+  int fd = open(path, O_WRONLY | O_CLOEXEC);
+  if (fd < 0)
+    return errno;
+  size_t len = strlen(text);
+  ssize_t n;
+  do {
+    n = write(fd, text, len);
+  } while (n < 0 && errno == EINTR);
+  int err = (n == (ssize_t)len) ? 0 : (errno ? errno : EIO);
+  close(fd);
+  return err;
+}
+
+static int mkdir_p_under(const char *base, const char *target, uid_t uid, gid_t gid) {
+  if (!path_is_under(base, target))
+    return EINVAL;
+  char buf[PATH_MAX];
+  if (snprintf(buf, sizeof(buf), "%s", target) >= (int)sizeof(buf))
+    return ENAMETOOLONG;
+  size_t base_len = strlen(base);
+  for (size_t i = base_len; ; i++) {
+    if (buf[i] == '/' || buf[i] == '\0') {
+      char saved = buf[i];
+      if (i > base_len) {
+        buf[i] = '\0';
+        struct stat st;
+        if (lstat(buf, &st) != 0) {
+          if (errno != ENOENT)
+            return errno;
+          if (mkdir(buf, 0755) && errno != EEXIST)
+            return errno;
+          if (chown(buf, uid, gid))
+            return errno;
+        } else if (!S_ISDIR(st.st_mode)) {
+          return ENOTDIR;
+        } else if (st.st_uid != uid) {
+          return EACCES;
+        }
+        buf[i] = saved;
+      }
+      if (saved == '\0')
+        break;
+    }
+  }
+  return 0;
+}
+
+static void record_ns_work_root(struct domain *group, const char *work) {
+  for (unsigned i = 0; i < group->ns_work_count; i++)
+    if (!strcmp(group->ns_work_roots[i], work))
+      return;
+  if (group->ns_work_count < 4)
+    snprintf(group->ns_work_roots[group->ns_work_count++], PATH_MAX, "%s", work);
+}
+
+static int domain_add_dev_proj(struct domain *group, uint64_t dev, uint64_t host_dev) {
+  if (dev_projection_map < 0 || dev == host_dev)
+    return 0;
+  struct pi_dev_proj_key key = {.owner = group->id, .dev = dev};
+  if (bpf_map_update_elem(dev_projection_map, &key, &host_dev, BPF_ANY))
+    return errno;
+  for (size_t i = 0; i < group->dev_proj_count; i++)
+    if (group->dev_proj_keys[i].dev == dev)
+      return 0;
+  if (group->dev_proj_count == group->dev_proj_cap) {
+    size_t next = group->dev_proj_cap ? group->dev_proj_cap * 2 : 16;
+    struct pi_dev_proj_key *grown = realloc(group->dev_proj_keys, next * sizeof(*grown));
+    if (!grown)
+      return ENOMEM;
+    group->dev_proj_keys = grown;
+    group->dev_proj_cap = next;
+  }
+  group->dev_proj_keys[group->dev_proj_count++] = key;
+  return 0;
+}
+
+static int domain_add_stat_proj(struct domain *group, const struct pi_stat_proj_key *key,
+                                const struct pi_stat_proj_val *val) {
+  if (stat_projection_map < 0)
+    return 0;
+  if (bpf_map_update_elem(stat_projection_map, key, val, BPF_ANY))
+    return errno;
+  if (group->stat_proj_count == group->stat_proj_cap) {
+    size_t next = group->stat_proj_cap ? group->stat_proj_cap * 2 : 256;
+    struct pi_stat_proj_key *grown = realloc(group->stat_proj_keys, next * sizeof(*grown));
+    if (!grown)
+      return ENOMEM;
+    group->stat_proj_keys = grown;
+    group->stat_proj_cap = next;
+  }
+  group->stat_proj_keys[group->stat_proj_count++] = *key;
+  return 0;
+}
+
+static void split_ns(int64_t ns, long long *sec_out, unsigned int *nsec_out) {
+  long long sec = ns / 1000000000LL;
+  long long rem = ns % 1000000000LL;
+  if (rem < 0) {
+    sec--;
+    rem += 1000000000LL;
+  }
+  *sec_out = sec;
+  *nsec_out = (unsigned int)rem;
+}
+
+static uint64_t read_le64(const unsigned char *p) {
+  uint64_t v = 0;
+  memcpy(&v, p, sizeof(v));
+  return v;
+}
+
+static uint32_t read_le32(const unsigned char *p) {
+  uint32_t v = 0;
+  memcpy(&v, p, sizeof(v));
+  return v;
+}
+
+static int load_pimd_metadata(struct domain *group, const char *path, uid_t uid) {
+  int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+  if (fd < 0)
+    return errno;
+  struct stat st;
+  if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_uid != uid) {
+    int err = errno ? errno : EACCES;
+    close(fd);
+    return err;
+  }
+  unsigned char header[32];
+  if (st.st_size < 32 || pread(fd, header, 32, 0) != 32) {
+    close(fd);
+    return EINVAL;
+  }
+  static const unsigned char magic[8] = {0x50, 0x49, 0x4d, 0x44, 0x01, 0x00, 0x00, 0x00};
+  if (memcmp(header, magic, 8) != 0) {
+    close(fd);
+    return EINVAL;
+  }
+  uint32_t count = read_le32(header + 8);
+  uint32_t default_file_policy = header[12];
+  uint32_t default_dir_policy = header[13];
+  uint64_t default_dev = read_le64(header + 16);
+  uint64_t default_blksize = read_le64(header + 24);
+  if ((uint64_t)st.st_size < 32ULL + (uint64_t)count * 289ULL ||
+      count > PI_DOMAIN_VERSION_RECORDS) {
+    close(fd);
+    return ENOSPC;
+  }
+  size_t total = (size_t)count * 289;
+  unsigned char *buf = total ? malloc(total) : NULL;
+  if (total && !buf) {
+    close(fd);
+    return ENOMEM;
+  }
+  size_t got = 0;
+  while (got < total) {
+    ssize_t n = pread(fd, buf + got, total - got, (off_t)(32 + got));
+    if (n <= 0) {
+      free(buf);
+      close(fd);
+      return EIO;
+    }
+    got += (size_t)n;
+  }
+  close(fd);
+  int err = 0;
+  uint64_t first_src_dev = 0;
+  struct pi_stat_proj_key *keys = count ? malloc((size_t)count * sizeof(*keys)) : NULL;
+  struct pi_stat_proj_val *vals = count ? malloc((size_t)count * sizeof(*vals)) : NULL;
+  if (count && (!keys || !vals)) {
+    free(keys);
+    free(vals);
+    free(buf);
+    return ENOMEM;
+  }
+  for (uint32_t i = 0; i < count; i++) {
+    const unsigned char *row = buf + (size_t)i * 289;
+    const unsigned char *phys = row;
+    const unsigned char *src = row + 144;
+    if (!first_src_dev)
+      first_src_dev = read_le64(src + 0);
+    unsigned char tag = row[288];
+    uint64_t phys_dev = (tag == 0x80 || tag == 0x81) ? default_dev : read_le64(phys + 0);
+    uint64_t phys_blk = (tag == 0x80 || tag == 0x81) ? default_blksize : read_le64(phys + 64);
+    uint32_t policy = tag == 0x80 ? default_file_policy : tag == 0x81 ? default_dir_policy : tag;
+    keys[i] = (struct pi_stat_proj_key){
+        .owner = group->id,
+        .dev = phys_dev,
+        .ino = read_le64(phys + 8),
+    };
+    vals[i] = (struct pi_stat_proj_val){
+        .src_dev = read_le64(src + 0),
+        .src_ino = read_le64(src + 8),
+        .src_nlink = read_le64(src + 24),
+        .phys_nlink = read_le64(phys + 24),
+        .src_mode = (unsigned int)read_le64(src + 16),
+        .phys_mode = (unsigned int)read_le64(phys + 16),
+        .src_uid = (unsigned int)read_le64(src + 32),
+        .phys_uid = (unsigned int)read_le64(phys + 32),
+        .src_gid = (unsigned int)read_le64(src + 40),
+        .phys_gid = (unsigned int)read_le64(phys + 40),
+        .src_rdev = read_le64(src + 48),
+        .phys_rdev = read_le64(phys + 48),
+        .src_size = read_le64(src + 56),
+        .phys_size = read_le64(phys + 56),
+        .src_blksize = read_le64(src + 64),
+        .phys_blksize = phys_blk,
+        .src_blocks = read_le64(src + 72),
+        .phys_blocks = read_le64(phys + 72),
+        .src_atime_ns = (long long)read_le64(src + 80),
+        .phys_atime_ns = (long long)read_le64(phys + 80),
+        .src_mtime_ns = (long long)read_le64(src + 96),
+        .phys_mtime_ns = (long long)read_le64(phys + 96),
+        .src_ctime_ns = (long long)read_le64(src + 112),
+        .phys_ctime_ns = (long long)read_le64(phys + 112),
+        .atime_policy = policy,
+    };
+    split_ns(vals[i].src_atime_ns, &vals[i].src_atime_sec, &vals[i].src_atime_nsec);
+    split_ns(vals[i].src_mtime_ns, &vals[i].src_mtime_sec, &vals[i].src_mtime_nsec);
+    split_ns(vals[i].src_ctime_ns, &vals[i].src_ctime_sec, &vals[i].src_ctime_nsec);
+  }
+  if (count && stat_projection_map >= 0) {
+    if (group->stat_proj_count + count > group->stat_proj_cap) {
+      size_t next = group->stat_proj_count + count;
+      struct pi_stat_proj_key *grown = realloc(group->stat_proj_keys, next * sizeof(*grown));
+      if (!grown) {
+        err = ENOMEM;
+      } else {
+        group->stat_proj_keys = grown;
+        group->stat_proj_cap = next;
+      }
+    }
+    size_t i = 0;
+    while (!err && i < count) {
+      __u32 batch = count - i > 65536 ? 65536 : (__u32)(count - i);
+      if (bpf_map_update_batch(stat_projection_map, keys + i, vals + i, &batch, NULL) == 0 && batch > 0) {
+        memcpy(group->stat_proj_keys + group->stat_proj_count, keys + i, batch * sizeof(*keys));
+        group->stat_proj_count += batch;
+        i += batch;
+        continue;
+      }
+      break;
+    }
+    for (; !err && i < count; i++) {
+      err = domain_add_stat_proj(group, &keys[i], &vals[i]);
+    }
+  }
+  free(keys);
+  free(vals);
+  if (!err && default_dev && first_src_dev && default_dev != first_src_dev)
+    err = domain_add_dev_proj(group, default_dev, first_src_dev);
+  free(buf);
+  return err;
+}
+
+static void fill_stat_proj_from_host(struct pi_stat_proj_val *val, const struct stat *phys,
+                                     const struct stat *src) {
+  memset(val, 0, sizeof(*val));
+  val->src_dev = (unsigned long long)src->st_dev;
+  val->src_ino = (unsigned long long)src->st_ino;
+  val->src_nlink = (unsigned long long)src->st_nlink;
+  val->phys_nlink = (unsigned long long)phys->st_nlink;
+  val->src_mode = (unsigned int)src->st_mode;
+  val->phys_mode = (unsigned int)phys->st_mode;
+  val->src_uid = (unsigned int)src->st_uid;
+  val->phys_uid = (unsigned int)phys->st_uid;
+  val->src_gid = (unsigned int)src->st_gid;
+  val->phys_gid = (unsigned int)phys->st_gid;
+  val->src_rdev = (unsigned long long)src->st_rdev;
+  val->phys_rdev = (unsigned long long)phys->st_rdev;
+  val->src_size = (unsigned long long)src->st_size;
+  val->phys_size = (unsigned long long)phys->st_size;
+  val->src_blksize = (unsigned long long)src->st_blksize;
+  val->phys_blksize = (unsigned long long)phys->st_blksize;
+  val->src_blocks = (unsigned long long)src->st_blocks;
+  val->phys_blocks = (unsigned long long)phys->st_blocks;
+  val->src_atime_ns = (long long)src->st_atim.tv_sec * 1000000000LL + src->st_atim.tv_nsec;
+  val->phys_atime_ns = (long long)phys->st_atim.tv_sec * 1000000000LL + phys->st_atim.tv_nsec;
+  val->src_mtime_ns = (long long)src->st_mtim.tv_sec * 1000000000LL + src->st_mtim.tv_nsec;
+  val->phys_mtime_ns = (long long)phys->st_mtim.tv_sec * 1000000000LL + phys->st_mtim.tv_nsec;
+  val->src_ctime_ns = (long long)src->st_ctim.tv_sec * 1000000000LL + src->st_ctim.tv_nsec;
+  val->phys_ctime_ns = (long long)phys->st_ctim.tv_sec * 1000000000LL + phys->st_ctim.tv_nsec;
+  val->src_atime_sec = src->st_atim.tv_sec;
+  val->src_atime_nsec = (unsigned int)src->st_atim.tv_nsec;
+  val->src_mtime_sec = src->st_mtim.tv_sec;
+  val->src_mtime_nsec = (unsigned int)src->st_mtim.tv_nsec;
+  val->src_ctime_sec = src->st_ctim.tv_sec;
+  val->src_ctime_nsec = (unsigned int)src->st_ctim.tv_nsec;
+  val->atime_policy = 3;
+}
+
+static int make_overlay_fd(const char *lower, const char *upper, const char *work) {
+  int sfd = (int)syscall(SYS_fsopen, "overlay", FSOPEN_CLOEXEC);
+  if (sfd < 0)
+    return -errno;
+  int err = 0;
+  if (syscall(SYS_fsconfig, sfd, FSCONFIG_SET_STRING, "lowerdir", lower, 0) < 0 ||
+      syscall(SYS_fsconfig, sfd, FSCONFIG_SET_STRING, "upperdir", upper, 0) < 0 ||
+      syscall(SYS_fsconfig, sfd, FSCONFIG_SET_STRING, "workdir", work, 0) < 0 ||
+      syscall(SYS_fsconfig, sfd, FSCONFIG_SET_FLAG, "userxattr", NULL, 0) < 0 ||
+      syscall(SYS_fsconfig, sfd, FSCONFIG_CMD_CREATE, NULL, NULL, 0) < 0) {
+    err = errno ? errno : EINVAL;
+    close(sfd);
+    return -err;
+  }
+  int mfd = (int)syscall(SYS_fsmount, sfd, FSMOUNT_CLOEXEC, 0);
+  err = mfd < 0 ? (errno ? errno : EINVAL) : 0;
+  close(sfd);
+  return mfd < 0 ? -err : mfd;
+}
+
+static int open_tree_ro(const char *path) {
+  int fd = (int)syscall(SYS_open_tree, AT_FDCWD, path, OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC);
+  if (fd < 0)
+    return -errno;
+  struct pi_mount_attr attr = {.attr_set = MOUNT_ATTR_RDONLY};
+  if (syscall(SYS_mount_setattr, fd, "", AT_EMPTY_PATH, &attr, sizeof(attr)) < 0) {
+    int err = errno ? errno : EINVAL;
+    close(fd);
+    return -err;
+  }
+  return fd;
+}
+
+static int parse_nul_string(const char *buf, size_t max_bytes, size_t *pos, const char **out) {
+  if (*pos >= max_bytes)
+    return EINVAL;
+  size_t len = strnlen(buf + *pos, max_bytes - *pos);
+  if (*pos + len >= max_bytes)
+    return EINVAL;
+  *out = buf + *pos;
+  *pos += len + 1;
+  return 0;
+}
+
+struct ns_overlay_spec {
+  char lower[PATH_MAX];
+  char upper[PATH_MAX];
+  char work[PATH_MAX];
+  struct stat lower_stat;
+};
+
+struct ns_helper_report {
+  int err;
+  unsigned ovl_count;
+  struct stat ovl_root[3];
+};
+
+static int prepare_ns_overlay(struct domain *group, struct ns_overlay_spec *s,
+                              const char *lower, const struct stat *lower_stat,
+                              const char *upper_base, const char *upper,
+                              const char *work_base, const char *work,
+                              uid_t uid, gid_t gid) {
+  snprintf(s->lower, sizeof(s->lower), "%s", lower);
+  snprintf(s->upper, sizeof(s->upper), "%s", upper);
+  snprintf(s->work, sizeof(s->work), "%s", work);
+  s->lower_stat = *lower_stat;
+  int err = mkdir_p_under(upper_base, s->upper, uid, gid);
+  if (!err)
+    err = mkdir_p_under(work_base, s->work, uid, gid);
+  if (err)
+    return err;
+  int wfd = open(s->work, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (wfd >= 0) {
+    clear_dir_tree(wfd, 0);
+    close(wfd);
+  }
+  record_ns_work_root(group, s->work);
+  return 0;
+}
+
+static int handle_ns_setup(struct domain *group, struct pi_domain_packet *message,
+                           const struct ucred *peer, struct ring_buffer *events) {
+  size_t max_bytes = (size_t)message->count * 8;
+  const char *buf = (const char *)message->values;
+  size_t pos = 0;
+  const char *source_root, *sandbox_root, *git_dir, *metadata_image;
+  const char *private_upper, *private_work, *tmp_stage, *home_dir;
+  const char *max_procs_str, *sock_count_str, *denied_count_str;
+  if (parse_nul_string(buf, max_bytes, &pos, &source_root) ||
+      parse_nul_string(buf, max_bytes, &pos, &sandbox_root) ||
+      parse_nul_string(buf, max_bytes, &pos, &git_dir) ||
+      parse_nul_string(buf, max_bytes, &pos, &metadata_image) ||
+      parse_nul_string(buf, max_bytes, &pos, &private_upper) ||
+      parse_nul_string(buf, max_bytes, &pos, &private_work) ||
+      parse_nul_string(buf, max_bytes, &pos, &tmp_stage) ||
+      parse_nul_string(buf, max_bytes, &pos, &home_dir) ||
+      parse_nul_string(buf, max_bytes, &pos, &max_procs_str) ||
+      parse_nul_string(buf, max_bytes, &pos, &sock_count_str))
+    return EINVAL;
+  unsigned long sock_count = strtoul(sock_count_str, NULL, 10);
+  if (sock_count > 8)
+    return EINVAL;
+  const char *sockets[8];
+  for (unsigned long i = 0; i < sock_count; i++)
+    if (parse_nul_string(buf, max_bytes, &pos, &sockets[i]))
+      return EINVAL;
+  if (parse_nul_string(buf, max_bytes, &pos, &denied_count_str))
+    return EINVAL;
+  unsigned long denied_count = strtoul(denied_count_str, NULL, 10);
+  if (denied_count > 64)
+    return EINVAL;
+  const char *denied_raw[64];
+  for (unsigned long i = 0; i < denied_count; i++)
+    if (parse_nul_string(buf, max_bytes, &pos, &denied_raw[i]))
+      return EINVAL;
+
+  int sandbox_private_fuse = 0;
+  struct stat st_source, st_sandbox, st_upper, st_work, st_tmp_stage, st_git;
+  memset(&st_sandbox, 0, sizeof(st_sandbox));
+  int err = validate_overlay_dir(source_root, peer->uid, 1, &st_source);
+  if (!err) {
+    int sb_err = validate_overlay_dir(sandbox_root, peer->uid, 1, &st_sandbox);
+    if (sb_err == EACCES && sandbox_root[0] == '/' && !strstr(sandbox_root, "/..")) {
+      char parent_buf[PATH_MAX];
+      snprintf(parent_buf, sizeof(parent_buf), "%s", sandbox_root);
+      char *slash = strrchr(parent_buf, '/');
+      struct stat st_parent;
+      if (slash && slash != parent_buf) {
+        *slash = '\0';
+        if (!validate_overlay_dir(parent_buf, peer->uid, 1, &st_parent)) {
+          sandbox_private_fuse = 1;
+          sb_err = 0;
+        }
+      }
+    }
+    err = sb_err;
+  }
+  if (!err) err = validate_overlay_dir(private_upper, peer->uid, 1, &st_upper);
+  if (!err) err = validate_overlay_dir(private_work, peer->uid, 1, &st_work);
+  if (!err) err = validate_overlay_dir(tmp_stage, peer->uid, 1, &st_tmp_stage);
+  if (!err && git_dir[0]) err = validate_overlay_dir(git_dir, peer->uid, 0, &st_git);
+  if (err)
+    return err;
+
+  for (unsigned long i = 0; i < sock_count; i++) {
+    char canon[PATH_MAX];
+    struct stat st_sock;
+    if (!sockets[i][0] || !realpath(sockets[i], canon) || strcmp(canon, sockets[i]) != 0 ||
+        lstat(sockets[i], &st_sock) || !S_ISSOCK(st_sock.st_mode) || st_sock.st_uid != peer->uid)
+      return EINVAL;
+  }
+
+  const char *denied_paths[64];
+  int denied_is_dir[64];
+  unsigned active_denied = 0;
+  for (unsigned long i = 0; i < denied_count; i++) {
+    if (!denied_raw[i] || denied_raw[i][0] != '/')
+      continue;
+    struct stat st_d;
+    if (lstat(denied_raw[i], &st_d) != 0)
+      continue;
+    if (S_ISLNK(st_d.st_mode))
+      continue;
+    denied_paths[active_denied] = denied_raw[i];
+    denied_is_dir[active_denied] = S_ISDIR(st_d.st_mode) ? 1 : 0;
+    active_denied++;
+  }
+
+  /* Map full host UID/GID identity into the child's user namespace. */
+  char map_path[64];
+  snprintf(map_path, sizeof(map_path), "/proc/%d/uid_map", peer->pid);
+  if ((err = write_exact_file(map_path, "0 0 4294967295\n")))
+    return err;
+  snprintf(map_path, sizeof(map_path), "/proc/%d/gid_map", peer->pid);
+  if ((err = write_exact_file(map_path, "0 0 4294967295\n")))
+    return err;
+
+  group->ns_owner_uid = peer->uid;
+  if (!group->ns_metadata_loaded) {
+    if (!sandbox_private_fuse &&
+        (err = domain_add_dev_proj(group, (uint64_t)st_sandbox.st_dev, (uint64_t)st_source.st_dev)))
+      return err;
+    if (metadata_image[0]) {
+      if ((err = load_pimd_metadata(group, metadata_image, peer->uid)))
+        return err;
+    }
+    group->ns_metadata_loaded = 1;
+  }
+
+  struct ns_overlay_spec ovls[3];
+  unsigned ovl_count = 0;
+  char up_buf[PATH_MAX], wk_buf[PATH_MAX];
+  struct stat st_ovl;
+  if (!path_is_under("/tmp", tmp_stage) && !lstat("/tmp", &st_ovl) && S_ISDIR(st_ovl.st_mode)) {
+    snprintf(up_buf, sizeof(up_buf), "%s/upper", tmp_stage);
+    snprintf(wk_buf, sizeof(wk_buf), "%s/work", tmp_stage);
+    if ((err = prepare_ns_overlay(group, &ovls[ovl_count], "/tmp", &st_ovl, tmp_stage, up_buf,
+                                  tmp_stage, wk_buf, peer->uid, peer->gid)))
+      return err;
+    ovl_count++;
+  }
+  if (!path_is_under("/var/tmp", private_upper) && !path_is_under("/var/tmp", private_work) &&
+      !lstat("/var/tmp", &st_ovl) && S_ISDIR(st_ovl.st_mode)) {
+    snprintf(up_buf, sizeof(up_buf), "%s/var/tmp", private_upper);
+    snprintf(wk_buf, sizeof(wk_buf), "%s/var_tmp", private_work);
+    if ((err = prepare_ns_overlay(group, &ovls[ovl_count], "/var/tmp", &st_ovl, private_upper,
+                                  up_buf, private_work, wk_buf, peer->uid, peer->gid)))
+      return err;
+    ovl_count++;
+  }
+  if (home_dir[0] == '/' && strcmp(home_dir, "/") != 0 &&
+      !path_is_under("/tmp", home_dir) && !path_is_under("/var/tmp", home_dir) &&
+      !path_is_under(home_dir, private_upper) && !path_is_under(home_dir, private_work) &&
+      !validate_overlay_dir(home_dir, peer->uid, 1, &st_ovl)) {
+    snprintf(up_buf, sizeof(up_buf), "%s%s", private_upper, home_dir);
+    snprintf(wk_buf, sizeof(wk_buf), "%s/home", private_work);
+    if ((err = prepare_ns_overlay(group, &ovls[ovl_count], home_dir, &st_ovl, private_upper,
+                                  up_buf, private_work, wk_buf, peer->uid, peer->gid)))
+      return err;
+    ovl_count++;
+  }
+
+  int rpipe[2];
+  if (pipe2(rpipe, O_CLOEXEC))
+    return errno;
+  pid_t helper = fork();
+  if (helper < 0) {
+    int e = errno;
+    close(rpipe[0]);
+    close(rpipe[1]);
+    return e;
+  }
+  if (helper == 0) {
+    close(rpipe[0]);
+    struct ns_helper_report rep = {.err = 0, .ovl_count = ovl_count};
+    int ovl_fds[3] = {-1, -1, -1};
+    int ws_fd = -1;
+    int git_fd = -1;
+    int sock_fds[8];
+    for (int i = 0; i < 8; i++) sock_fds[i] = -1;
+    int deny_fds[64];
+    for (int i = 0; i < 64; i++) deny_fds[i] = -1;
+    int ufd = -1, mfd = -1;
+
+    for (unsigned i = 0; i < ovl_count; i++) {
+      ovl_fds[i] = make_overlay_fd(ovls[i].lower, ovls[i].upper, ovls[i].work);
+      if (ovl_fds[i] < 0) {
+        rep.err = -ovl_fds[i];
+        goto child_out;
+      }
+      if (fstat(ovl_fds[i], &rep.ovl_root[i])) {
+        rep.err = errno;
+        goto child_out;
+      }
+    }
+    ws_fd = (int)syscall(SYS_open_tree, AT_FDCWD, sandbox_root,
+                         OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC | AT_RECURSIVE);
+    if (ws_fd < 0) {
+      rep.err = errno;
+      goto child_out;
+    }
+    if (git_dir[0]) {
+      git_fd = open_tree_ro(git_dir);
+      if (git_fd < 0) {
+        rep.err = -git_fd;
+        goto child_out;
+      }
+    }
+    for (unsigned long i = 0; i < sock_count; i++) {
+      sock_fds[i] = (int)syscall(SYS_open_tree, AT_FDCWD, sockets[i],
+                                 OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC);
+      if (sock_fds[i] < 0) {
+        rep.err = errno;
+        goto child_out;
+      }
+    }
+    for (unsigned i = 0; i < active_denied; i++) {
+      deny_fds[i] = open_tree_ro(denied_is_dir[i] ? deny_dir_path : deny_file_path);
+      if (deny_fds[i] < 0) {
+        rep.err = -deny_fds[i];
+        goto child_out;
+      }
+    }
+    char ns_path[64];
+    snprintf(ns_path, sizeof(ns_path), "/proc/%d/ns/user", peer->pid);
+    ufd = open(ns_path, O_RDONLY | O_CLOEXEC);
+    snprintf(ns_path, sizeof(ns_path), "/proc/%d/ns/mnt", peer->pid);
+    mfd = open(ns_path, O_RDONLY | O_CLOEXEC);
+    if (ufd < 0 || mfd < 0) {
+      rep.err = errno ? errno : ESRCH;
+      goto child_out;
+    }
+    if (setns(ufd, CLONE_NEWUSER) || setns(mfd, CLONE_NEWNS)) {
+      rep.err = errno;
+      goto child_out;
+    }
+    if (mount(NULL, "/", NULL, MS_REC | MS_SLAVE, NULL)) {
+      rep.err = errno;
+      goto child_out;
+    }
+    for (unsigned i = 0; i < ovl_count; i++) {
+      if (syscall(SYS_move_mount, ovl_fds[i], "", AT_FDCWD, ovls[i].lower,
+                  MOVE_MOUNT_F_EMPTY_PATH) < 0) {
+        rep.err = errno;
+        goto child_out;
+      }
+    }
+    if (syscall(SYS_move_mount, ws_fd, "", AT_FDCWD, source_root,
+                MOVE_MOUNT_F_EMPTY_PATH) < 0) {
+      rep.err = errno;
+      goto child_out;
+    }
+    for (unsigned long i = 0; i < sock_count; i++) {
+      if (syscall(SYS_move_mount, sock_fds[i], "", AT_FDCWD, sockets[i],
+                  MOVE_MOUNT_F_EMPTY_PATH) < 0) {
+        rep.err = errno;
+        goto child_out;
+      }
+    }
+    for (unsigned i = 0; i < active_denied; i++) {
+      struct stat st_chk;
+      if (lstat(denied_paths[i], &st_chk) == 0) {
+        (void)syscall(SYS_move_mount, deny_fds[i], "", AT_FDCWD, denied_paths[i],
+                      MOVE_MOUNT_F_EMPTY_PATH);
+      }
+    }
+    if (git_fd >= 0) {
+      if (sandbox_private_fuse) {
+        struct __user_cap_header_struct hdr = {.version = _LINUX_CAPABILITY_VERSION_3, .pid = 0};
+        struct __user_cap_data_struct cap[2] = {};
+        if (prctl(PR_SET_KEEPCAPS, 1, 0, 0, 0) < 0 ||
+            syscall(SYS_capget, &hdr, cap) < 0 ||
+            setresgid(peer->gid, peer->gid, peer->gid) < 0 ||
+            setresuid(peer->uid, peer->uid, peer->uid) < 0) {
+          rep.err = errno;
+          goto child_out;
+        }
+        cap[0].effective = cap[0].permitted;
+        cap[1].effective = cap[1].permitted;
+        if (syscall(SYS_capset, &hdr, cap) < 0) {
+          rep.err = errno;
+          goto child_out;
+        }
+      }
+      char target_git[PATH_MAX];
+      struct stat st_tg;
+      if (snprintf(target_git, sizeof(target_git), "%s/.git", source_root) < (int)sizeof(target_git) &&
+          lstat(target_git, &st_tg) == 0 && S_ISDIR(st_tg.st_mode)) {
+        if (syscall(SYS_move_mount, git_fd, "", AT_FDCWD, target_git,
+                    MOVE_MOUNT_F_EMPTY_PATH) < 0) {
+          rep.err = errno;
+          goto child_out;
+        }
+      }
+    }
+  child_out:
+    if (write(rpipe[1], &rep, sizeof(rep)) != (ssize_t)sizeof(rep))
+      _exit(2);
+    _exit(rep.err ? 1 : 0);
+  }
+  close(rpipe[1]);
+  struct ns_helper_report rep = {.err = EIO};
+  ssize_t rgot = 0;
+  int rb_fd = events ? ring_buffer__epoll_fd(events) : -1;
+  while (rgot < (ssize_t)sizeof(rep)) {
+    if (rb_fd >= 0) {
+      struct pollfd wait_fds[2] = {{.fd = rpipe[0], .events = POLLIN},
+                                   {.fd = rb_fd, .events = POLLIN}};
+      int pr = poll(wait_fds, 2, PI_DOMAIN_POLL_MS);
+      if (pr < 0 && errno == EINTR)
+        continue;
+      (void)ring_buffer__consume(events);
+      if (pr <= 0 || !(wait_fds[0].revents & (POLLIN | POLLHUP | POLLERR)))
+        continue;
+    }
+    ssize_t n = read(rpipe[0], ((char *)&rep) + rgot, sizeof(rep) - (size_t)rgot);
+    if (n <= 0) {
+      if (n < 0 && errno == EINTR)
+        continue;
+      break;
+    }
+    rgot += n;
+  }
+  close(rpipe[0]);
+  int hst = 0;
+  while (waitpid(helper, &hst, 0) < 0 && errno == EINTR) {
+  }
+  if (events)
+    (void)ring_buffer__consume(events);
+  if (rgot != (ssize_t)sizeof(rep))
+    return EIO;
+  if (rep.err)
+    return rep.err;
+
+  for (unsigned i = 0; i < rep.ovl_count && i < ovl_count; i++) {
+    if ((err = domain_add_dev_proj(group, (uint64_t)rep.ovl_root[i].st_dev,
+                                   (uint64_t)ovls[i].lower_stat.st_dev)))
+      return err;
+    struct pi_stat_proj_key okey = {
+        .owner = group->id,
+        .dev = (uint64_t)rep.ovl_root[i].st_dev,
+        .ino = (uint64_t)rep.ovl_root[i].st_ino,
+    };
+    struct pi_stat_proj_val oval;
+    fill_stat_proj_from_host(&oval, &rep.ovl_root[i], &ovls[i].lower_stat);
+    if ((err = domain_add_stat_proj(group, &okey, &oval)))
+      return err;
+  }
+
+  group->observing = 0;
+  (void)apply_domain_weight(group->path, 1);
+  if (pids_control_enabled && max_procs_str[0] &&
+      strspn(max_procs_str, "0123456789") == strlen(max_procs_str))
+    (void)write_value(group->path, "pids.max", max_procs_str);
+
+  message->count = 0;
+  return 0;
+}
+
 static int respond(struct pi_domain_packet *message, const struct ucred *peer, pid_t application,
                    int *descriptor, struct ring_buffer *events) {
   if (message->count > PI_DOMAIN_VALUES || !descendant(peer->pid, application))
     return EACCES;
   int active = producing(peer->pid);
-  if (active < 0 || (active && message->operation != PI_DOMAIN_JOIN))
+  if (active < 0 ||
+      (active && message->operation != PI_DOMAIN_JOIN && message->operation != PI_DOMAIN_NS_SETUP))
     return EACCES;
   struct domain *group = NULL;
   for (unsigned index = 0; index < PI_DOMAIN_LIMIT; index++)
@@ -2762,7 +3645,7 @@ static int respond(struct pi_domain_packet *message, const struct ucred *peer, p
     struct stat namespace;
     if (stat("/proc/self/ns/pid", &namespace)) {
       int error = errno;
-      retire(group);
+      retire(group, events);
       return error;
     }
     struct pi_domain_state state = {.namespace_device = namespace.st_dev,
@@ -2771,52 +3654,44 @@ static int respond(struct pi_domain_packet *message, const struct ucred *peer, p
     snprintf(mount_namespace, sizeof(mount_namespace), "/proc/%d/ns/mnt", peer->pid);
     if (stat(mount_namespace, &namespace)) {
       int error = errno;
-      retire(group);
+      retire(group, events);
       return error;
     }
     state.mount_namespace = namespace.st_ino;
     if (bpf_map_update_elem(domain_map, &group->id, &state, BPF_NOEXIST)) {
       int error = errno;
-      retire(group);
+      retire(group, events);
       return error;
     }
     if (bpf_map_update_elem(membership_map, &group->cgroup, &group->id, BPF_NOEXIST)) {
       int error = errno;
-      retire(group);
+      retire(group, events);
       return error;
     }
     message->domain = group->id;
     return 0;
   }
-  if (!group || (message->operation != PI_DOMAIN_JOIN && group->owner != peer->pid))
+  if (!group || (message->operation != PI_DOMAIN_JOIN &&
+                 message->operation != PI_DOMAIN_NS_SETUP && group->owner != peer->pid))
     return EACCES;
+  if (message->operation == PI_DOMAIN_NS_SETUP) {
+    if (active || !message->count || !descendant(peer->pid, group->owner) ||
+        peer->pid == group->owner)
+      return EACCES;
+    return handle_ns_setup(group, message, peer, events);
+  }
   if (message->operation == PI_DOMAIN_JOIN) {
     /* A producing task cannot migrate itself out of an already observed domain.
      */
     if (active || message->count || !descendant(peer->pid, group->owner) ||
         peer->pid == group->owner)
       return EACCES;
-    if (group->has_broker) {
-      struct {
-        uint64_t owner;
-        uint64_t task;
-        uint64_t started;
-        uint64_t broker;
-      } role = {.owner = group->id};
-      unsigned target = 0;
-      int error = inspect_task(peer->pid, &target);
-      message->count = 0;
-      if (error || !target)
-        return error ? error : ESRCH;
-      if (bpf_map_update_elem(role_map, &target, &role, BPF_NOEXIST))
-        return errno;
-    }
     char pid[32];
     snprintf(pid, sizeof(pid), "%d", peer->pid);
     return write_value(group->path, "cgroup.procs", pid);
   }
   if (message->operation == PI_DOMAIN_CLOSE)
-    return message->count ? EINVAL : retire(group);
+    return message->count ? EINVAL : retire(group, events);
   if (message->operation == PI_DOMAIN_KILL) {
     if (message->count)
       return EINVAL;
@@ -2850,10 +3725,10 @@ static int respond(struct pi_domain_packet *message, const struct ucred *peer, p
   if (bpf_map_lookup_elem(domain_map, &group->id, &state))
     return errno;
   if (message->operation == PI_DOMAIN_TRACE) {
-    if (!message->count || message->count * 8 > PATH_MAX ||
-        strnlen((char *)message->values, message->count * 8) == message->count * 8)
+    if (message->count > 1)
       return EINVAL;
-    int error = metadata_open(group, (char *)message->values, &state);
+    int speculative = message->count == 1 && message->values[0] != 0;
+    int error = metadata_open(group, speculative, &state);
     if (error)
       return error;
     *descriptor = group->trace;
@@ -2862,19 +3737,37 @@ static int respond(struct pi_domain_packet *message, const struct ucred *peer, p
     return 0;
   }
   if (message->operation == PI_DOMAIN_EVENTS) {
-    if (message->count || !group->events)
+    if (message->count > 1 || !group->events)
       return EINVAL;
+    if (message->count == 1) {
+      uint64_t consumed_offset = message->values[0];
+      if (consumed_offset < group->event_read || consumed_offset > group->event_bytes)
+        return EINVAL;
+      group->event_read = consumed_offset;
+    }
     /* The sampled production count precedes this drain. Concurrent children may
      * append more, but cannot make the sampled prefix incomplete. */
-    for (unsigned attempt = 0;
-         group->event_count < state.metadata_records && attempt < PI_DOMAIN_DRAIN_ATTEMPTS;
-         attempt++) {
+    for (unsigned idle = 0; group->event_count < state.metadata_records && idle < PI_DOMAIN_DRAIN_ATTEMPTS;) {
       int consumed = ring_buffer__consume(events);
       if (consumed < 0)
         return EIO;
-      if (consumed == 0 && group->event_count < state.metadata_records &&
-          ring_buffer__poll(events, 1) < 0 && errno != EINTR)
+      if (consumed > 0) {
+        idle = 0;
+        continue;
+      }
+      if (group->event_count >= state.metadata_records)
+        break;
+      int polled = ring_buffer__poll(events, PI_DOMAIN_POLL_MS);
+      if (polled < 0 && errno != EINTR)
         return EIO;
+      if (polled > 0) {
+        idle = 0;
+        continue;
+      }
+      consumed = ring_buffer__consume(events);
+      if (consumed < 0)
+        return EIO;
+      idle = consumed > 0 ? 0 : idle + 1;
     }
     if (group->event_count < state.metadata_records)
       return EAGAIN;
@@ -3131,20 +4024,18 @@ int main(int argc, char **argv) {
   memfd_device = ((uint64_t)major(probe_stat.st_dev) << 20) | minor(probe_stat.st_dev);
   struct pi_version_clock initial_clock = {.memfd_device = memfd_device};
   if (bpf_map_update_elem(clock_map, &(unsigned){0}, &initial_clock, BPF_EXIST)) goto done;
-  task_query_program = bpf_object__find_program_by_name(object, "task_query");
   input_query = bpf_object__find_program_by_name(object, "admission_query");
-  role_map = bpf_object__find_map_fd_by_name(object, "metadata_roles");
   metadata_call_map = bpf_object__find_map_fd_by_name(object, "metadata_calls");
-  metadata_notification_map = bpf_object__find_map_fd_by_name(object, "metadata_notifications");
   unknown_call_map = bpf_object__find_map_fd_by_name(object, "unknown_calls");
+  stat_projection_map = bpf_object__find_map_fd_by_name(object, "stat_projections");
+  dev_projection_map = bpf_object__find_map_fd_by_name(object, "dev_projections");
 #define ENTRY_SYMBOL(name) "security_path_" #name,
 #define INODE_SYMBOL(name) "security_inode_" #name,
   const char *entry_symbols[] = {PI_ENTRY_OPERATIONS(ENTRY_SYMBOL)};
   const char *inode_symbols[] = {PI_INODE_OPERATIONS(INODE_SYMBOL)};
   struct bpf_program *program;
   bpf_object__for_each_program(program, object) {
-    if (!bpf_program__autoload(program) || program == task_query_program ||
-        program == input_query)
+    if (!bpf_program__autoload(program) || program == input_query)
       continue;
     const char **symbols = NULL;
     unsigned count = 1;
@@ -3176,6 +4067,7 @@ int main(int argc, char **argv) {
   group_created = 1;
   cpu_control_enabled = !write_value(group_root, "cgroup.subtree_control", "+cpu");
   io_control_enabled = !write_value(group_root, "cgroup.subtree_control", "+io");
+  pids_control_enabled = !write_value(group_root, "cgroup.subtree_control", "+pids");
   snprintf(group_app, sizeof(group_app), "%s/app", group_root);
   if (mkdir(group_app, 0755))
     goto done;
@@ -3184,6 +4076,16 @@ int main(int argc, char **argv) {
   if (!mkdtemp(directory))
     goto done;
   directory_created = 1;
+  snprintf(deny_dir_path, sizeof(deny_dir_path), "%s/deny-dir", directory);
+  snprintf(deny_file_path, sizeof(deny_file_path), "%s/deny-file", directory);
+  if (mkdir(deny_dir_path, 0000) || chmod(deny_dir_path, 0000))
+    goto done;
+  int dfd = open(deny_file_path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0000);
+  if (dfd < 0 || fchmod(dfd, 0000)) {
+    if (dfd >= 0) close(dfd);
+    goto done;
+  }
+  close(dfd);
   if (chown(directory, user->pw_uid, user->pw_gid))
     goto done;
   struct sockaddr_un address = {.sun_family = AF_UNIX};
@@ -3275,7 +4177,7 @@ done:
     while (waitpid(application, &status, 0) < 0 && errno == EINTR) {
     }
   for (unsigned index = 0; index < PI_DOMAIN_LIMIT; index++)
-    if (retire(&groups[index]))
+    if (retire(&groups[index], NULL))
       result = 70;
   for (unsigned index = 0; index < PI_DOMAIN_LIMIT; index++)
     if (overlays[index].id && retire_overlay(&overlays[index], user->pw_uid))
@@ -3290,6 +4192,10 @@ done:
     char socket[PATH_MAX];
     snprintf(socket, sizeof(socket), "%s/control", directory);
     unlink(socket);
+    if (deny_file_path[0])
+      unlink(deny_file_path);
+    if (deny_dir_path[0])
+      rmdir(deny_dir_path);
     rmdir(directory);
   }
   while (link_count)

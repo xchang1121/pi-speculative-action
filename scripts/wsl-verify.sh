@@ -37,5 +37,5 @@ sudo -- "$bin/pi-speculative-domain" "${quota_probe[@]}" calibrate "$snapshot/qu
 sudo -- "$snapshot/quota/collector" "${quota_probe[@]}" verify "$snapshot/quota"
 sudo -- "$bin/pi-speculative-domain" --user "$(id -u)" env HOME="$helper_home" PATH="$bin:$PATH" \
 	PI_SPEC_HELD_EXEC_OBSERVER="${PI_SPEC_HELD_EXEC_OBSERVER:?Configure an administrator-owned observer before verification}" \
-	PI_SPEC_SANDLOCK="$bin/pi-speculative-sandlock" PI_SPEC_HELD_EXEC="$bin/pi-speculative-held-exec" \
+	PI_SPEC_HELD_EXEC="$bin/pi-speculative-held-exec" \
 	"$(command -v node)" "$clone/node_modules/vitest/vitest.mjs" --run --maxWorkers=1 --no-file-parallelism "$@"

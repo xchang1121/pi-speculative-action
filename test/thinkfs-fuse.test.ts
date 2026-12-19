@@ -3,7 +3,7 @@ import { ThinkfsCapabilityRegistry, ThinkfsStoreManager } from "../src/thinkfs-f
 import { WorkspaceSandboxService } from "../src/workspace-sandbox.ts";
 import { onExit } from "./async.ts";
 import { readText } from "./filesystem.ts";
-import { chmod, lstat, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, link, lstat, mkdir, mkdtemp, readFile, readlink, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
@@ -103,5 +103,39 @@ describe("ThinkFS FUSE + identity-blocks fallback driver", () => {
 		});
 		expect(snap.changes.some((c) => c.resource === "extra.txt")).toBe(true);
 		await snap.dispose?.();
+	});
+
+	it("refreshes hardlink sibling aliases and commits symlink transactions cleanly on ThinkFS", async ({ skip }) => {
+		const sandbox = new WorkspaceSandboxService();
+		await using _cleanup = onExit(async () => sandbox.dispose());
+		const qualified = await sandbox.qualify({ driver: "thinkfs" });
+		if (qualified.driver !== "thinkfs") return skip("ThinkFS FUSE driver unavailable in this environment");
+
+		const root = await mkdtemp(path.join(os.tmpdir(), "pi-thinkfs-links-"));
+		const repo = path.join(root, "repo");
+		await mkdir(repo);
+		await using _rm = onExit(async () => rm(root, { recursive: true, force: true }));
+		await writeFile(path.join(repo, "base.o"), "object-bytes\n", "utf8");
+
+		await sandbox.prepare(repo, { driver: "thinkfs", liveLower: true });
+		const snap = await sandbox.capture({
+			cwd: repo,
+			driver: "thinkfs",
+			liveLower: true,
+			execute: async (ws) => {
+				await link(path.join(ws.sandboxRoot, "base.o"), path.join(ws.sandboxRoot, "hard.o"));
+				await symlink("base.o", path.join(ws.sandboxRoot, "link.o"));
+				return { result: { content: [], details: {} }, isError: false };
+			},
+		});
+		expect(snap.changes.some((c) => c.resource === "hard.o")).toBe(true);
+		expect(snap.changes.some((c) => c.resource === "link.o" && c.kind === "symlink")).toBe(true);
+		await sandbox.commitDelta({ changes: snap.changes, output: snap.output });
+		await snap.dispose?.();
+
+		const [stBase, stHard] = await Promise.all([lstat(path.join(repo, "base.o")), lstat(path.join(repo, "hard.o"))]);
+		expect(stBase.ino).toBe(stHard.ino);
+		expect(stBase.nlink).toBe(2);
+		expect(await readlink(path.join(repo, "link.o"))).toBe("base.o");
 	});
 });

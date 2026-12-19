@@ -256,7 +256,7 @@ export function orderWorkspaceChanges<Value>(
 	values: readonly Value[],
 	order: (value: Value) => {
 		readonly change: {
-			readonly kind?: "file" | "directory";
+			readonly kind?: "file" | "directory" | "symlink";
 			readonly after?: unknown;
 		};
 		readonly depth: number;
@@ -422,6 +422,7 @@ export interface WorkspaceStructureCaptureOptions {
 	readonly content?: {
 		readonly pool?: ContentChunkPool;
 		readonly settledCache?: WorkspaceSettledFileCache;
+		readonly memory?: true;
 		readonly maxFileBytes: number;
 		readonly maxBytes: number;
 		readonly required?: true;
@@ -506,7 +507,10 @@ export async function captureWorkspaceContent(
 			}
 			if (options.memory && content) {
 				remaining -= contentMemory(content.content);
-				if (remaining < 0) throw new Error("workspace transaction after-state exceeds capture limit");
+				if (remaining < 0) {
+					if (options.required) throw new Error("workspace transaction after-state exceeds capture limit");
+					content = undefined;
+				}
 			}
 			files.set(relative, content);
 		},
@@ -1014,6 +1018,21 @@ interface WorkspaceTransactionEffect {
 						readonly kind: "directory";
 					}
 				>;
+		  }
+		| {
+				readonly kind: "symlink";
+				readonly before?: Extract<
+					WorkspaceStructureEntry,
+					{
+						readonly kind: "symlink";
+					}
+				>;
+				readonly after?: Extract<
+					WorkspaceStructureEntry,
+					{
+						readonly kind: "symlink";
+					}
+				>;
 		  };
 }
 export interface WorkspaceTransactionDiff {
@@ -1174,6 +1193,28 @@ export function diffWorkspaceStructures(
 				complete: false,
 				reason: `unsupported_directory_type_change:${relativePath}`,
 			};
+		}
+		if (previous?.kind === "symlink" || current?.kind === "symlink") {
+			if (
+				(previous !== undefined && previous.kind !== "symlink") ||
+				(current !== undefined && current.kind !== "symlink")
+			) {
+				return {
+					effects: [],
+					complete: false,
+					reason: `unsupported_symlink_type_change:${relativePath}`,
+				};
+			}
+			effects.push({
+				logicalPath: projection.toLogical(path.join(after.root, relativePath)),
+				relativePath,
+				change: {
+					kind: "symlink",
+					...(previous ? { before: previous } : {}),
+					...(current ? { after: current } : {}),
+				},
+			});
+			continue;
 		}
 		return {
 			effects: [],
@@ -1363,7 +1404,19 @@ export interface SandboxDirectoryChange extends SandboxChangeTarget {
 	readonly before?: SandboxDirectoryState;
 	readonly after?: SandboxDirectoryState;
 }
-export type SandboxWorkspaceChange = SandboxFileChange | SandboxDirectoryChange;
+export interface SandboxSymlinkState {
+	readonly target: string;
+	readonly targetDigest: Sha256Digest;
+}
+export interface SandboxSymlinkChange extends SandboxChangeTarget {
+	readonly kind: "symlink";
+	readonly before?: SandboxSymlinkState;
+	readonly after?: SandboxSymlinkState;
+}
+export type SandboxWorkspaceChange = SandboxFileChange | SandboxDirectoryChange | SandboxSymlinkChange;
+function isSandboxFileChange(change: SandboxWorkspaceChange): change is SandboxFileChange {
+	return change.kind !== "directory" && change.kind !== "symlink";
+}
 interface RegularFileState {
 	readonly content: ContentVersion;
 	readonly mode: number;
@@ -1417,6 +1470,8 @@ export interface SandboxWorkspaceContext {
 	readonly projectMetadata?: (stat: FilesystemObservationEvidence, physicalPath?: string) => FilesystemObservationEvidence;
 	/** Map an unmodified live-overlay regular-file stat back to its host lower-inode stat. */
 	readonly liveSourceIdentity?: (stat: BigIntStats) => BigIntStats | undefined;
+	/** Host baseline stats captured when mounting a live lower view, keyed by normalized relative path. */
+	readonly liveOriginal?: ReadonlyMap<string, BigIntStats>;
 	/** Root entry names owned by the isolation substrate and invisible to effect observation. */
 	readonly observationExcludes: readonly string[];
 	/** Driver-native content-free structure view shared by outer and nested process observers. */
@@ -1448,6 +1503,7 @@ export interface SandboxWorkspaceObservation {
 		readonly device: string;
 		readonly baseline: WorkspaceStructureSnapshot;
 		readonly preserveHardlinks?: boolean;
+		readonly mutationStamp?: () => Promise<string | undefined>;
 		readonly diffChanges?: () => Promise<readonly ThinkfsDiffChange[]>;
 	};
 	readonly clock: {
@@ -1619,7 +1675,12 @@ function createWorkspaceObservation(
 				size: stat.size === physical.size ? source.size : stat.size,
 				blksize: stat.blksize === physical.blksize ? source.blksize : stat.blksize,
 				blocks: stat.blocks === physical.blocks && unchanged ? source.blocks : stat.blocks,
-				atimeNs: stat.atimeNs === physical.atimeNs || copiedAccess ? source.atimeNs : stat.atimeNs,
+				atimeNs:
+					stat.atimeNs === physical.atimeNs ||
+					copiedAccess ||
+					(unchanged && stat.atimeNs < physical.atimeNs)
+						? source.atimeNs
+						: stat.atimeNs,
 				mtimeNs: stat.mtimeNs === physical.mtimeNs ? source.mtimeNs : stat.mtimeNs,
 				ctimeNs: stat.ctimeNs === physical.ctimeNs ? source.ctimeNs : stat.ctimeNs,
 			};
@@ -1754,7 +1815,10 @@ function regularStructureTransitions(
 	) => {
 		if (!relativePath || previous === current || sameStructureEntry(previous, current, "change")) return;
 		const kind = previous?.kind ?? current?.kind;
-		if ((previous && current && previous.kind !== current.kind) || (kind !== "file" && kind !== "directory")) {
+		if (
+			(previous && current && previous.kind !== current.kind) ||
+			(kind !== "file" && kind !== "directory" && kind !== "symlink")
+		) {
 			if (unsupported === undefined || relativePath < unsupported) unsupported = relativePath;
 			return;
 		}
@@ -2379,7 +2443,7 @@ export class WorkspaceSandboxService {
 					// Every file this branch read keeps its pre-image until commit; each serves reads while it stays unchanged.
 					const preimages = new Map<string, ResourceInput>();
 					for (const change of changes)
-						if (change.kind !== "directory" && change.before) preimages.set(change.target, change.before);
+						if (isSandboxFileChange(change) && change.before) preimages.set(change.target, change.before);
 					if (!preimages.size || lifetime.sealed) return undefined;
 					const inputs = await createCommittedResourceInputs(action, sourceRoot, preimages, maxBytes).catch(
 						() => undefined,
@@ -2435,7 +2499,7 @@ export class WorkspaceSandboxService {
 					const descriptors = new Map<SandboxFileChange, FileHandle>();
 					const baselines = new Map<
 						SandboxWorkspaceChange,
-						RegularFileState | SandboxDirectoryState | undefined
+						RegularFileState | SandboxDirectoryState | SandboxSymlinkState | undefined
 					>();
 					const applied: SandboxWorkspaceChange[] = [];
 					const createdDirectories: string[] = [];
@@ -2453,10 +2517,10 @@ export class WorkspaceSandboxService {
 						mapFilesystem(phase, async (change) => {
 							const group = objects.get("1:" + change.target);
 							const writing =
-								change.kind !== "directory" && !change.validationOnly && change.operation && !change.object;
+								isSandboxFileChange(change) && !change.validationOnly && change.operation && !change.object;
 							if (writing && change.after === undefined)
 								throw new Error("A content write cannot delete a file");
-							if (change.kind !== "directory" && (group || (writing && change.before !== undefined))) {
+							if (isSandboxFileChange(change) && (group || (writing && change.before !== undefined))) {
 								if (!(await view.stat(change.target)).isFile())
 									throw new Error("file object predecessor is not regular");
 								const descriptor = await open(
@@ -2470,7 +2534,7 @@ export class WorkspaceSandboxService {
 							}
 						});
 					const verifyDescriptor = async (change: SandboxWorkspaceChange) => {
-						const descriptor = change.kind !== "directory" && descriptors.get(change);
+						const descriptor = isSandboxFileChange(change) && descriptors.get(change);
 						if (descriptor) {
 							const before = baselines.get(change) as RegularFileState | undefined;
 							const identity = await descriptor.stat({ bigint: true });
@@ -2488,13 +2552,13 @@ export class WorkspaceSandboxService {
 						const capture = sharedWalk((target) => captureFilesystemEntry(target, undefined, view));
 						await mapFilesystem(changes, (change) => assertCommitTarget(change, capture));
 						for (const change of changes)
-							if (change.kind !== "directory" && change.object) {
+							if (isSandboxFileChange(change) && change.object) {
 								const reference = change.object;
 								const key = `${Number(reference.before)}:${reference.path}`;
 								const source = changes.find((candidate) => candidate.target === reference.path);
 								if (
 									!source ||
-									source.kind === "directory" ||
+									!isSandboxFileChange(source) ||
 									change.after === undefined ||
 									(reference.before
 										? source.before === undefined
@@ -2530,7 +2594,7 @@ export class WorkspaceSandboxService {
 							await mapFilesystem(phase, async (change) => {
 								// A file whose identity still stands for the bytes this change replaces needs no rereading to prove them.
 								const unchanged =
-									change.kind !== "directory" && change.beforeIdentity && change.before
+									isSandboxFileChange(change) && change.beforeIdentity && change.before
 										? await view.stat(change.target).then(
 												(info) => (fileIdentity(info) === change.beforeIdentity ? info : undefined),
 												() => undefined,
@@ -2544,12 +2608,14 @@ export class WorkspaceSandboxService {
 										}
 									: change.kind === "directory"
 										? await readSandboxDirectoryState(change.target, undefined, view)
-										: await readRegularState(change.target, undefined, view, contents);
+										: change.kind === "symlink"
+											? await readSandboxSymlinkState(change.target, view)
+											: await readRegularState(change.target, undefined, view, contents);
 								baselines.set(change, current);
 								if (!matchesSandboxBaseline(change, current))
 									throw new Error(`resource changed before commit: ${change.resource}`);
 								if (change.accessMode) await access(await view.realpath(change.target), change.accessMode);
-								if (change.kind !== "directory" && change.aliases)
+								if (isSandboxFileChange(change) && change.aliases)
 									await assertFileAliases(
 										change.root,
 										change.target,
@@ -2563,13 +2629,13 @@ export class WorkspaceSandboxService {
 						await view.verify();
 						// Read-only source proofs finish before opening writable objects; every adapter validates before staging names.
 						if (readonlySource) {
-							await openDescriptors(changes.filter((change) => change.kind !== "directory"));
+							await openDescriptors(changes.filter((change) => isSandboxFileChange(change)));
 							await mapFilesystem(changes, verifyDescriptor);
 						}
 						await mapFilesystem(changes, async (change) => {
 							if (
 								!change.validationOnly &&
-								change.kind !== "directory" &&
+								isSandboxFileChange(change) &&
 								!change.operation &&
 								!change.object &&
 								change.after !== undefined
@@ -2583,7 +2649,7 @@ export class WorkspaceSandboxService {
 						);
 						// Pin every source name before any destination is removed or replaced; cycles use the same transaction.
 						for (const change of changes)
-							if (change.kind !== "directory" && change.object) {
+							if (isSandboxFileChange(change) && change.object) {
 								const reference = change.object;
 								const group = objects.get(`${Number(reference.before)}:${reference.path}`)!;
 								const prior = baselines.get(change) as RegularFileState | undefined;
@@ -2646,6 +2712,28 @@ export class WorkspaceSandboxService {
 								}
 								continue;
 							}
+							if (change.kind === "symlink") {
+								applied.push(change);
+								if (!change.after) {
+									await unlink(change.target).catch((error) => {
+										if (!isMissing(error)) throw error;
+									});
+								} else {
+									await createParentDirectories(
+										change.root,
+										change.target,
+										view,
+										createdDirectories,
+										parents,
+									);
+									if (!change.before) {
+										await symlink(change.after.target, change.target);
+									} else {
+										await replaceSymlink(change.after.target, change.target);
+									}
+								}
+								continue;
+							}
 							if (change.object && !staged.has(change)) continue;
 							if (change.operation && !change.object) {
 								// Native writes are authoritative from their first file effect; created parents still roll back.
@@ -2688,7 +2776,7 @@ export class WorkspaceSandboxService {
 						}
 						await restoreModifiedTimes(
 							changes.flatMap((change) =>
-								change.kind !== "directory" && change.operation
+								isSandboxFileChange(change) && change.operation
 									? [[change.target, change.afterModified] as const]
 									: [],
 							),
@@ -2732,7 +2820,7 @@ export class WorkspaceSandboxService {
 						if (
 							nativeStarted ||
 							isPoisonedEffectCommit(error) ||
-							applied.some((change) => change.kind !== "directory" && (change.operation || change.aliases))
+							applied.some((change) => isSandboxFileChange(change) && (change.operation || change.aliases))
 						) {
 							throw effectCommitFailure(
 								error,
@@ -2779,7 +2867,10 @@ export class WorkspaceSandboxService {
 					if (inputs)
 						for (const change of changes)
 							if (!change.validationOnly && (change.kind !== "directory" || !change.after))
-								inputs.set(change.target, change.kind === "directory" ? null : (change.after ?? null));
+								inputs.set(
+									change.target,
+									change.kind === "directory" || change.kind === "symlink" ? null : (change.after ?? null),
+								);
 					const mutatedRoots = new Set(changes.filter((c) => !c.validationOnly).map((c) => c.root));
 					if (mutatedRoots.size && process.platform === "linux" && !this.lifetime.sealed)
 						setImmediate(() => {
@@ -3039,7 +3130,15 @@ export class WorkspaceSandboxService {
 			return handle.stat;
 		};
 		const overlayRootStat = await lstat(overlay.root, { bigint: true });
-		if (!(await canSynthesizeLiveOverlay(overlay.root, input.original, overlayRootStat, atimeShield?.paths)))
+		if (
+			!(await canSynthesizeLiveOverlay(
+				overlay.root,
+				input.original,
+				overlayRootStat,
+				atimeShield?.paths,
+				driver === "thinkfs" && !overlay.preservesHardlinks,
+			))
+		)
 			return undefined;
 		return { driver, root, processRoot, overlay, overlayRootStat, atimeShield, pinObject, pinObjectSync, primedDirs: new Set<string>() };
 	}
@@ -3089,6 +3188,10 @@ export class WorkspaceSandboxService {
 			knownSourceStats,
 		);
 		if (signal?.aborted) return undefined;
+		const extraPhysicalRows =
+			thinkfsPhysical && !base.overlay.preservesHardlinks
+				? collectThinkfsHardlinkStats(base.overlay.root, input.original)
+				: undefined;
 		const metadata = await preserveLiveOverlayMetadata(
 			sourceRoot,
 			base.overlay.root,
@@ -3104,6 +3207,7 @@ export class WorkspaceSandboxService {
 			base.pinObject,
 			base.pinObjectSync,
 			signal,
+			extraPhysicalRows,
 		);
 		let initialStructure = await synthesizeLiveOverlayStructure(
 			base.overlay.root,
@@ -3278,30 +3382,27 @@ export class WorkspaceSandboxService {
 		const beforeRootAtimeNs = lstatSync(sourceRoot, { bigint: true }).atimeNs;
 		const policies = readOverlayAtimePolicies(sourceRoot, mounted.atimeShield?.roots[0]);
 		const beforeSec = BigInt(Math.floor(Date.now() / 1000));
-		let beforeSrcStats: Map<string, BigIntStats> | undefined;
-		let finalizedArmedSrc: Map<string, bigint> | undefined;
+		const beforeSrcStats = new Map<string, BigIntStats>();
+		const finalizedArmedSrc = new Map<string, bigint>();
 		let finalizedArmedShield: Map<string, readonly [string, bigint]> | undefined;
+		await refreshArmedSourceAtimes(
+			sourceRoot,
+			cachedBaseline.original,
+			policies,
+			beforeSec,
+			signal,
+			undefined,
+			(rel, curSrc) => refreshLiveOverlayAtime(cachedBaseline.original, cachedBaseline.liveOverlayCache, rel, curSrc),
+			undefined,
+			finalizedArmedSrc,
+			beforeSrcStats,
+		);
 		if (mounted.atimeShield?.entries.size) {
-			const rootPrefix = sourceRoot.endsWith(path.sep) ? sourceRoot : `${sourceRoot}${path.sep}`;
-			beforeSrcStats = new Map();
-			finalizedArmedSrc = new Map();
 			finalizedArmedShield = new Map();
-			const slice = createEventLoopSlice(signal);
 			for (const [rel, entry] of mounted.atimeShield.entries) {
 				const shieldPolicy = entry.isDir ? policies.shieldDir : policies.shieldFile;
 				if (entry.shieldPath && !isRelatimeDisarmed(entry.shieldStat, shieldPolicy, beforeSec))
 					finalizedArmedShield.set(rel, [entry.shieldPath, entry.shieldStat.atimeNs]);
-				const srcPolicy = entry.isDir ? policies.srcDir : policies.srcFile;
-				const cachedSrc = cachedBaseline.original.get(rel);
-				if (cachedSrc && isRelatimeDisarmed(cachedSrc, srcPolicy, beforeSec)) continue;
-				const yieldPromise = slice();
-				if (yieldPromise) await yieldPromise;
-				const curSrc = lstatSync(rootPrefix + rel, { bigint: true });
-				beforeSrcStats.set(rel, curSrc);
-				if (cachedSrc && curSrc.atimeNs !== cachedSrc.atimeNs && sameFilesystemIdentity(cachedSrc, curSrc) && sameNonAtimeStat(cachedSrc, curSrc))
-					refreshLiveOverlayAtime(cachedBaseline.original, cachedBaseline.liveOverlayCache, rel, curSrc);
-				if (!isRelatimeDisarmed(curSrc, srcPolicy, beforeSec))
-					finalizedArmedSrc.set(rel, curSrc.atimeNs);
 			}
 		}
 		const observedAtimes = new Map<string, BigIntStats>();
@@ -3708,6 +3809,22 @@ export class WorkspaceSandboxService {
 			)
 				return;
 			const versions = process.platform === "linux" ? this.getWatcher(sourceRoot) : undefined;
+			if (matchesConfig && versions && this.classifyWatchedBaselineDelta(sourceRoot, cached, versions, configured.excludes) === "unchanged")
+				return;
+			// Acquire the next watcher cursor BEFORE computing the final delta scan and syncing ThinkFS
+			// so concurrent edits arriving during syncBaseline/settle always have epoch > baselineCursor.epoch.
+			let baselineCursor: ResourceVersionToken | undefined;
+			let captured: WorkspaceCapturedVersions | undefined;
+			let original: ReadonlyMap<string, BigIntStats> | undefined;
+			let liveOverlayCache: LiveOverlayBaselineCache | undefined;
+			let extendedShield: SharedLiveOverlayAtimeShield | undefined;
+			let capturedAtMs = Date.now();
+			try {
+			if (versions) {
+				const token = await versions.observeChanges().catch(() => undefined);
+				if (token?.watching) baselineCursor = token;
+				else if (token) await Promise.resolve(token.release()).catch(() => {});
+			}
 			let scan: SourceBaselineScan = "full";
 			if (matchesConfig && versions) {
 				const fastScan = this.classifyWatchedBaselineDelta(sourceRoot, cached, versions, configured.excludes);
@@ -3717,18 +3834,14 @@ export class WorkspaceSandboxService {
 					(await scanSourceBaselineChanges(sourceRoot, cached.captured, cached.capturedAtMs, signal));
 				if (scan === "unchanged") return;
 			}
-			let baselineCursor: ResourceVersionToken | undefined;
-			if (versions) {
-				const token = await versions.observeChanges().catch(() => undefined);
-				if (token?.watching) baselineCursor = token;
-				else if (token) await Promise.resolve(token.release()).catch(() => {});
+			const overlayOpts = this.liveOverlayOptions.get(watchKey);
+			const useThinkfs = overlayOpts?.driver === "thinkfs";
+			// Import/sync ThinkFS before capturing host baseline stats so relatime updates from
+			// ThinkFS's own tree read are reflected in the baseline lstat snapshot.
+			if (useThinkfs) {
+				await this.thinkfsManager.syncBaseline(sourceRoot, overlayOpts, undefined, true, signal);
+				signal?.throwIfAborted();
 			}
-			let captured: WorkspaceCapturedVersions | undefined;
-			let original: ReadonlyMap<string, BigIntStats> | undefined;
-			let liveOverlayCache: LiveOverlayBaselineCache | undefined;
-			let extendedShield: SharedLiveOverlayAtimeShield | undefined;
-			let capturedAtMs = Date.now();
-			try {
 			if (matchesConfig && typeof scan === "object") {
 				const refreshed = await withFilesystemReadView(undefined, (view) =>
 					refreshSourceBaseline(
@@ -3807,7 +3920,9 @@ export class WorkspaceSandboxService {
 			);
 			const shieldToStore = extendedShield;
 			extendedShield = undefined;
-			this.storeSourceBaseline(watchKey, {
+			const cursorToStore = baselineCursor;
+			baselineCursor = undefined;
+			const stored = this.storeSourceBaseline(watchKey, {
 				capturedAtMs,
 				maxTreeBytes: configured.maxTreeBytes,
 				excludesKey,
@@ -3815,11 +3930,13 @@ export class WorkspaceSandboxService {
 				captured,
 				original,
 				liveOverlayCache,
-				baselineCursor,
+				baselineCursor: cursorToStore,
 				pools: [],
 				atimeShield: shieldToStore,
 			});
+			if (useThinkfs) await this.thinkfsManager.bindBaselineToken(sourceRoot, stored);
 			} finally {
+				if (baselineCursor) await Promise.resolve(baselineCursor.release()).catch(() => {});
 				if (extendedShield) await extendedShield.releaseOwner().catch(() => {});
 			}
 		})()
@@ -3851,9 +3968,6 @@ export class WorkspaceSandboxService {
 				thinkfsStoreDir: options.thinkfsStoreDir,
 			});
 			await this.warmLiveOverlayBaseline(sourceRoot, options.signal).join(options.signal);
-			if (qualified.driver === "thinkfs") {
-				await this.thinkfsManager.syncBaseline(sourceRoot, options, this.sourceBaselines.get(watchKey));
-			}
 			this.scheduleStageLiveOverlay(sourceRoot, watchKey);
 		}
 		return Object.freeze(qualified);
@@ -3874,7 +3988,7 @@ export class WorkspaceSandboxService {
 				if (change.validationOnly) continue;
 				// Only pure in-place regular-file content updates keep directory listings, symlinks, modes, and existence intact.
 				if (
-					change.kind === "directory" ||
+					!isSandboxFileChange(change) ||
 					change.operation !== "write_contents" ||
 					change.before === undefined ||
 					change.after === undefined ||
@@ -4001,7 +4115,7 @@ export class WorkspaceSandboxService {
 			const fileInput = async (logical: string) => {
 				const { file, key, ...identity } = await located(logical);
 				const previous = changes.get(key);
-				if (previous?.kind === "directory") throw new Error("Workspace file input changed type");
+				if (previous && !isSandboxFileChange(previous)) throw new Error("Workspace file input changed type");
 				// Reuse the preimage until a private write requires reading the new physical state.
 				const inherited = !previous && !workspace ? overlay?.get(key) : undefined;
 				if (inherited) {
@@ -4152,7 +4266,7 @@ export class WorkspaceSandboxService {
 								code: "ENOENT",
 							});
 						const known = changes.get(key)!;
-						if (!workspace && known.kind !== "directory" && (!known.validationOnly || overlay?.has(key)))
+						if (!workspace && isSandboxFileChange(known) && (!known.validationOnly || overlay?.has(key)))
 							return {
 								isDirectory: () => false,
 								type: "file",
@@ -4199,7 +4313,8 @@ export class WorkspaceSandboxService {
 							(filesystemPathKey(change.target) === key ||
 								(change.kind === "directory"
 									? containsFilesystemPath(change.target, target)
-									: change.aliases?.some((alias) => filesystemPathKey(alias) === key)) ||
+									: isSandboxFileChange(change) &&
+										change.aliases?.some((alias) => filesystemPathKey(alias) === key)) ||
 								(descendants && containsFilesystemPath(target, change.target)));
 						for (const change of changes.values()) if (overlaps(change)) return true;
 						if (ancestors?.some(overlaps)) return true;
@@ -4292,7 +4407,7 @@ export class WorkspaceSandboxService {
 							after: await readSandboxDirectoryState((await located(change.target)).file, undefined, view),
 						});
 					else if (
-						change.kind !== "directory" &&
+						isSandboxFileChange(change) &&
 						!change.validationOnly &&
 						!sameContent(
 							(await readRegularState((await located(change.target)).file, undefined, view, contents))
@@ -4450,18 +4565,6 @@ export class WorkspaceSandboxService {
 				cachedBaseline.maxTreeBytes === configured.maxTreeBytes &&
 				cachedBaseline.excludesKey === excludesKey &&
 				cachedBaseline.pools.every((pool) => !pool.closed);
-			let baselineScan: SourceBaselineScan = "full";
-			if (baselineUsable) {
-				const fastScan = this.classifyWatchedBaselineDelta(sourceRoot, cachedBaseline, versions, configured.excludes);
-				if (fastScan !== undefined) {
-					baselineScan = fastScan;
-				} else {
-					registerBaselineRefresh();
-					baselineScan = await scanSourceBaselineChanges(sourceRoot, cachedBaseline.captured, cachedBaseline.capturedAtMs, options.signal);
-				}
-			} else {
-				registerBaselineRefresh();
-			}
 			let nextBaselineCursor: ResourceVersionToken | undefined;
 			leases.defer(() => (nextBaselineCursor ? Promise.resolve(nextBaselineCursor.release()).catch(() => {}) : undefined));
 			const acquireNextBaselineCursor = async () => {
@@ -4470,6 +4573,28 @@ export class WorkspaceSandboxService {
 				if (token?.watching) nextBaselineCursor = token;
 				else if (token) await Promise.resolve(token.release()).catch(() => {});
 			};
+			let baselineScan: SourceBaselineScan = "full";
+			if (baselineUsable) {
+				const quickScan = this.classifyWatchedBaselineDelta(sourceRoot, cachedBaseline, versions, configured.excludes);
+				if (quickScan === "unchanged") {
+					baselineScan = "unchanged";
+				} else {
+					registerBaselineRefresh();
+					await acquireNextBaselineCursor();
+					const settledScan = this.classifyWatchedBaselineDelta(sourceRoot, cachedBaseline, versions, configured.excludes);
+					baselineScan =
+						settledScan ??
+						(await scanSourceBaselineChanges(sourceRoot, cachedBaseline.captured, cachedBaseline.capturedAtMs, options.signal));
+				}
+			} else {
+				registerBaselineRefresh();
+				await acquireNextBaselineCursor();
+			}
+			if (driver === "thinkfs" && live && !(baselineUsable && baselineScan === "unchanged")) {
+				registerBaselineRefresh();
+				await this.thinkfsManager.syncBaseline(sourceRoot, options, undefined, true, options.signal);
+				options.signal?.throwIfAborted();
+			}
 			if (baselineUsable && baselineScan === "unchanged") {
 				for (const pool of cachedBaseline.pools) leases.defer(pool.retain());
 				captured = cachedBaseline.captured;
@@ -4548,7 +4673,7 @@ export class WorkspaceSandboxService {
 					if (refreshed.usedContents && contents && !contents.closed) retainedSet.add(contents);
 					if (settledBaseline && !settledBaseline.cache.pool.closed) retainedSet.add(settledBaseline.cache.pool);
 					baselinePools = captureContent ? [...retainedSet] : [];
-					for (const pool of cachedBaseline.pools) leases.defer(pool.retain());
+					if (captureContent) for (const pool of cachedBaseline.pools) leases.defer(pool.retain());
 				}
 			}
 			if (!captured) {
@@ -4650,6 +4775,9 @@ export class WorkspaceSandboxService {
 					pools: baselinePools,
 					atimeShield: shieldToStore,
 				});
+				if (driver === "thinkfs" && live) {
+					await this.thinkfsManager.bindBaselineToken(sourceRoot, activeBaseline);
+				}
 			}
 			finishBaselineRefresh();
 			if (nextBaselineCursor) {
@@ -4738,6 +4866,7 @@ export class WorkspaceSandboxService {
 									sourceRoot,
 									privateRoot: root,
 									needsInit: false,
+									baselineToken: activeBaseline,
 									options,
 									signal: options.signal,
 								}),
@@ -4760,17 +4889,18 @@ export class WorkspaceSandboxService {
 				if (overlay) sandboxRoot = overlay.root;
 				leases.defer(() => settleFilesystem(pins, (handle) => handle.close()));
 				overlayRootStat = live ? await lstat(sandboxRoot, { bigint: true }) : undefined;
+				const thinkfsFallback = Boolean(live && overlay?.driver === "thinkfs");
 				metadata = await preserveSnapshotMetadata(
 					sourceRoot,
-					live ? overlay!.upperRoot : sandboxRoot,
+					live && !thinkfsFallback ? overlay!.upperRoot : sandboxRoot,
 					processRoot,
 					process.platform === "linux" && !!options.liveLower,
 					original,
 					pinObject,
-					live ? sandboxRoot : undefined,
+					live && !thinkfsFallback ? sandboxRoot : undefined,
 					options.signal,
 					pinObjectSync,
-					!live,
+					!live || thinkfsFallback,
 				);
 				options.signal?.throwIfAborted();
 				clock = overlay
@@ -4837,7 +4967,9 @@ export class WorkspaceSandboxService {
 								device: String((overlayRootStat ?? (await lstat(sandboxRoot, { bigint: true }))).dev),
 								upperRoot: overlay.upperRoot,
 								preserveHardlinks: preserveHardlinks || Boolean(overlay.preservesHardlinks),
-								...(overlay.driver === "thinkfs" ? { diffChanges: overlay.diffChanges } : {}),
+								...(overlay.driver === "thinkfs"
+									? { mutationStamp: overlay.mutationStamp, diffChanges: overlay.diffChanges }
+									: {}),
 							},
 						}
 					: {}),
@@ -4939,6 +5071,18 @@ export class WorkspaceSandboxService {
 								await verifySandboxDirectoryAfter(change);
 								return true;
 							}
+							if (change.kind === "symlink") {
+								const current = await readSandboxSymlinkState(change.target, view);
+								const normalized = path.normalize(change.resource);
+								const initialEntry = workspace.initialStructure.entries.get(normalized);
+								const initialMatches =
+									change.after === undefined
+										? initialEntry === undefined
+										: initialEntry?.kind === "symlink" &&
+											initialEntry.target === change.after.target &&
+											initialEntry.targetDigest === change.after.targetDigest;
+								return initialMatches && sameSandboxState(current, change.after);
+							}
 							const current = await readRegularState(change.target, undefined, view, workspace.contents);
 							if (change.after !== undefined)
 								await assertFileAliases(
@@ -4997,7 +5141,7 @@ export class WorkspaceSandboxService {
 				view,
 			);
 			for (const change of changes)
-				if (!change.validationOnly && change.kind !== "directory") {
+				if (!change.validationOnly && isSandboxFileChange(change)) {
 					if (change.after !== undefined) await workspace.pinObject(change.target);
 					workspace.baselineFrontier.set(
 						path.normalize(change.resource),
@@ -5010,7 +5154,7 @@ export class WorkspaceSandboxService {
 function retainWorkspaceChanges(changes: readonly SandboxWorkspaceChange[]): () => Promise<void> {
 	const pools = new Set(
 		changes
-			.flatMap((change) => (change.kind === "directory" ? [] : [change.before, change.after]))
+			.flatMap((change) => (isSandboxFileChange(change) ? [change.before, change.after] : []))
 			.filter((value): value is ChunkedContent => value instanceof ChunkedContent)
 			.map((value) => value.pool),
 	);
@@ -5055,14 +5199,23 @@ export function sandboxWorkspaceChanges(
 	});
 	return effects.effects.map(({ logicalPath: target, relativePath, change }): SandboxWorkspaceChange => {
 		const address = { root, target, resource: slash(relativePath) };
-		return change.kind !== "directory"
-			? { ...change, ...address }
-			: {
-					kind: "directory",
-					...address,
-					before: change.before && directory(change.before),
-					after: change.after && directory(change.after),
-				};
+		if (change.kind === "directory") {
+			return {
+				kind: "directory",
+				...address,
+				before: change.before && directory(change.before),
+				after: change.after && directory(change.after),
+			};
+		}
+		if (change.kind === "symlink") {
+			return {
+				kind: "symlink",
+				...address,
+				...(change.before ? { before: { target: change.before.target, targetDigest: change.before.targetDigest } } : {}),
+				...(change.after ? { after: { target: change.after.target, targetDigest: change.after.targetDigest } } : {}),
+			};
+		}
+		return { ...change, ...address };
 	});
 }
 const LINKED_INPUT = new Error("linked workspace input");
@@ -5573,13 +5726,19 @@ async function canSynthesizeLiveOverlay(
 	original: ReadonlyMap<string, BigIntStats>,
 	overlayRootStat: BigIntStats,
 	shieldedPaths?: ReadonlySet<string>,
+	skipHardlinks = false,
 ): Promise<boolean> {
 	const rootStat = original.get("");
 	if (!rootStat) return false;
 	let sample: [string, BigIntStats] | undefined;
 	for (const [resource, stat] of original) {
 		if (stat.dev !== rootStat.dev) return false;
-		if (!sample && resource && !shieldedPaths?.has(resource) && (stat.isFile() || stat.isDirectory()))
+		if (
+			!sample &&
+			resource &&
+			!shieldedPaths?.has(resource) &&
+			(stat.isDirectory() || (stat.isFile() && (!skipHardlinks || stat.nlink === 1n)))
+		)
 			sample = [resource, stat];
 	}
 	if (!sample) return true;
@@ -5591,6 +5750,24 @@ async function canSynthesizeLiveOverlay(
 		probed.ctimeNs === sample[1].ctimeNs &&
 		probed.mtimeNs === sample[1].mtimeNs
 	);
+}
+function collectThinkfsHardlinkStats(
+	sandboxRoot: string,
+	original: ReadonlyMap<string, BigIntStats>,
+): Map<string, { readonly physical: BigIntStats; readonly source: BigIntStats }> | undefined {
+	let entries: Map<string, { readonly physical: BigIntStats; readonly source: BigIntStats }> | undefined;
+	for (const [relative, source] of original) {
+		if (!relative || !source.isFile() || source.nlink <= 1n) continue;
+		try {
+			const physical = lstatSync(path.join(sandboxRoot, relative), { bigint: true });
+			if (physical.ino !== source.ino || physical.nlink !== source.nlink) {
+				(entries ??= new Map()).set(relative, { physical, source });
+			}
+		} catch {
+			/* Missing or unreadable sandbox alias is verified during validation. */
+		}
+	}
+	return entries;
 }
 function readOverlayAtimePolicies(sourceRoot: string, shieldRoot?: string) {
 	const mountPolicy = parseMountAtimePolicy(readFileSync("/proc/self/mountinfo", "utf8"));
@@ -5864,6 +6041,46 @@ async function canSynthesizeShieldOverlay(
 	}
 	return true;
 }
+async function refreshArmedSourceAtimes(
+	sourceRoot: string,
+	original: ReadonlyMap<string, BigIntStats>,
+	policies: { readonly srcFile: number; readonly srcDir: number },
+	nowSec: bigint,
+	signal?: AbortSignal,
+	knownSourceStats?: ReadonlyMap<string, BigIntStats>,
+	onLiveAtime?: (resource: string, stat: BigIntStats) => void,
+	liveSourcesByIno?: Map<bigint, BigIntStats>,
+	armedOut?: Map<string, bigint>,
+	beforeOut?: Map<string, BigIntStats>,
+): Promise<void> {
+	const rootPrefix = sourceRoot.endsWith(path.sep) ? sourceRoot : `${sourceRoot}${path.sep}`;
+	const slice = createEventLoopSlice(signal);
+	for (const [rel, cachedSrc] of original) {
+		if (!rel) continue;
+		const srcPolicy = cachedSrc.isDirectory() ? policies.srcDir : policies.srcFile;
+		if (isRelatimeDisarmed(cachedSrc, srcPolicy, nowSec)) continue;
+		const yieldPromise = slice();
+		if (yieldPromise) await yieldPromise;
+		let curSrc = knownSourceStats?.get(rel);
+		if (!curSrc) {
+			try {
+				curSrc = lstatSync(rootPrefix + rel, { bigint: true });
+			} catch {
+				continue;
+			}
+		}
+		beforeOut?.set(rel, curSrc);
+		if (
+			curSrc.atimeNs !== cachedSrc.atimeNs &&
+			sameFilesystemIdentity(cachedSrc, curSrc) &&
+			sameNonAtimeStat(cachedSrc, curSrc)
+		) {
+			liveSourcesByIno?.set(cachedSrc.ino, curSrc);
+			onLiveAtime?.(rel, curSrc);
+		}
+		if (!isRelatimeDisarmed(curSrc, srcPolicy, nowSec)) armedOut?.set(rel, curSrc.atimeNs);
+	}
+}
 async function collectPreseededOverlayStats(
 	sourceRoot: string,
 	sandboxRoot: string,
@@ -5887,9 +6104,22 @@ async function collectPreseededOverlayStats(
 > {
 	const topUpper = await readdir(upperRoot);
 	const hasShield = Boolean(shield && shield.entries.size > 0);
-	if (!topUpper.length && !hasShield) return undefined;
 	const bySourceIno = new Map<bigint, BigIntStats>();
 	const liveSourcesByIno = new Map<bigint, BigIntStats>();
+	if (!hasShield) {
+		const policies = readOverlayAtimePolicies(sourceRoot);
+		await refreshArmedSourceAtimes(
+			sourceRoot,
+			original,
+			policies,
+			BigInt(Math.floor(Date.now() / 1000)),
+			signal,
+			knownSourceStats,
+			onLiveAtime,
+			liveSourcesByIno,
+		);
+		if (!topUpper.length && !liveSourcesByIno.size) return undefined;
+	}
 	const collectRoot = async (layerRoot: string, initial: readonly string[]) => {
 		const queue = initial.slice();
 		while (queue.length) {
@@ -6049,6 +6279,7 @@ async function preserveLiveOverlayMetadata(
 	pin?: (target: string) => Promise<BigIntStats>,
 	pinSync?: (target: string) => BigIntStats,
 	signal?: AbortSignal,
+	extraPhysicalRows?: ReadonlyMap<string, { readonly physical: BigIntStats; readonly source: BigIntStats }>,
 ) {
 	signal?.throwIfAborted();
 	const mounts = native ? readFileSync("/proc/self/mountinfo", "utf8") : undefined;
@@ -6059,7 +6290,7 @@ async function preserveLiveOverlayMetadata(
 	const dirAtimePolicy = atimePolicy(sourceRoot, true);
 	const cachedRootSource = original.get("")!;
 	let currentRootSource = await lstat(sourceRoot, { bigint: true }).catch(() => undefined);
-	// Disarm relatime on the workspace root before sandlock starts so a sandbox readdir does not self-invalidate the run.
+	// Disarm relatime on the workspace root before execution starts so a sandbox readdir does not self-invalidate the run.
 	if (
 		native &&
 		dirAtimePolicy === MOUNT_ATIME_RELATIME &&
@@ -6098,6 +6329,7 @@ async function preserveLiveOverlayMetadata(
 				[...liveSourcesByIno].every(([ino, stat]) => cache.rowsByIno.get(ino)?.source === stat)),
 	);
 	let rowOffsetsByIno: ReadonlyMap<bigint, readonly number[]> = new Map();
+	const extraOffsetsByIno = new Map<bigint, number[]>();
 	let metaFd = -1;
 	try {
 		const writeShieldOrBaseRow = (
@@ -6143,8 +6375,17 @@ async function preserveLiveOverlayMetadata(
 			return { offset: offset + METADATA_BINARY_ROW_BYTES, count: 1 };
 		};
 		const appendTrailerRows = async (
-			appendRow: (physical: BigIntStats, source: BigIntStats, policy: number) => void,
+			appendRow: (physical: BigIntStats, source: BigIntStats, policy: number, sourceIno?: bigint) => void,
 		) => {
+			if (extraPhysicalRows?.size) {
+				for (const { physical, source } of extraPhysicalRows.values()) {
+					const effectiveSource = liveSourcesByIno?.get(source.ino) ?? source;
+					const physKey = `${physical.dev}:${physical.ino}`;
+					if (physKey === rootPhysKey) continue;
+					extraMappings.set(physKey, [physical, effectiveSource, fileAtimePolicy]);
+					appendRow(physical, effectiveSource, fileAtimePolicy, source.ino);
+				}
+			}
 			const upperStat = pinSync ? pinSync(upperRoot) : await pin!(upperRoot);
 			if (upperStat.dev !== overlayDev || upperStat.ino !== overlayRootStat.ino) {
 				const upperKey = `${upperStat.dev}:${upperStat.ino}`;
@@ -6191,12 +6432,18 @@ async function preserveLiveOverlayMetadata(
 			}
 			rowOffsetsByIno = body.rowOffsetsByIno;
 			const headerBuf = Buffer.allocUnsafe(METADATA_BINARY_HEADER_BYTES);
-			const trailerBuf = Buffer.allocUnsafe(3 * METADATA_BINARY_ROW_BYTES);
+			const trailerBaseOffset = METADATA_BINARY_HEADER_BYTES + body.length;
+			const trailerBuf = Buffer.allocUnsafe((3 + (extraPhysicalRows?.size ?? 0)) * METADATA_BINARY_ROW_BYTES);
 			let trailerOffset = 0;
 			let trailerCount = 0;
-			const appendTrailer = (physical: BigIntStats, source: BigIntStats, policy: number) => {
+			const appendTrailer = (physical: BigIntStats, source: BigIntStats, policy: number, sourceIno?: bigint) => {
 				writeMetadataStat(trailerBuf, trailerOffset, physical);
 				writeMetadataStat(trailerBuf, trailerOffset + METADATA_BINARY_STAT_BYTES, source);
+				if (sourceIno !== undefined) {
+					let list = extraOffsetsByIno.get(sourceIno);
+					if (!list) extraOffsetsByIno.set(sourceIno, (list = []));
+					list.push(trailerBaseOffset + trailerOffset + METADATA_BINARY_STAT_BYTES);
+				}
 				trailerBuf[trailerOffset + METADATA_BINARY_ROW_BYTES - 1] = policy;
 				trailerOffset += METADATA_BINARY_ROW_BYTES;
 				trailerCount++;
@@ -6212,7 +6459,7 @@ async function preserveLiveOverlayMetadata(
 			metaFd = -1;
 			renameSync(tempImage, image);
 		} else {
-			const maxRows = 3 + cache.rowsByIno.size + (synthesizedShield ? synthesizedShield.bySourceIno.size : 0);
+			const maxRows = 3 + (extraPhysicalRows?.size ?? 0) + cache.rowsByIno.size + (synthesizedShield ? synthesizedShield.bySourceIno.size : 0);
 			const metaBuf = image ? Buffer.allocUnsafe(METADATA_BINARY_HEADER_BYTES + maxRows * METADATA_BINARY_ROW_BYTES) : undefined;
 			let metaOffset = METADATA_BINARY_HEADER_BYTES;
 			let metaCount = 0;
@@ -6223,10 +6470,11 @@ async function preserveLiveOverlayMetadata(
 				if (!offsets) localOffsets.set(ino, (offsets = []));
 				offsets.push(sourceStatOffset);
 			};
-			const appendExplicitRow = (physical: BigIntStats, source: BigIntStats, policy: number) => {
+			const appendExplicitRow = (physical: BigIntStats, source: BigIntStats, policy: number, sourceIno?: bigint) => {
 				if (!metaBuf) return;
 				writeMetadataStat(metaBuf, metaOffset, physical);
 				writeMetadataStat(metaBuf, metaOffset + METADATA_BINARY_STAT_BYTES, source);
+				if (sourceIno !== undefined) recordSourceStatOffset(sourceIno, metaOffset + METADATA_BINARY_STAT_BYTES);
 				metaBuf[metaOffset + METADATA_BINARY_ROW_BYTES - 1] = policy;
 				metaOffset += METADATA_BINARY_ROW_BYTES;
 				metaCount++;
@@ -6321,7 +6569,7 @@ async function preserveLiveOverlayMetadata(
 			const statBuf = Buffer.allocUnsafe(METADATA_BINARY_STAT_BYTES);
 			for (const [ino, stat] of updates) {
 				writeMetadataStat(statBuf, 0, stat);
-				for (const offset of rowOffsetsByIno.get(ino)!) {
+				for (const offset of [...(rowOffsetsByIno.get(ino) ?? []), ...(extraOffsetsByIno.get(ino) ?? [])]) {
 					let pos = 0;
 					while (pos < METADATA_BINARY_STAT_BYTES) {
 						pos += writeSync(fd, statBuf, pos, METADATA_BINARY_STAT_BYTES - pos, offset + pos);
@@ -6691,7 +6939,7 @@ async function refreshSourceBaseline(
 > {
 	const capturedAtMs = Date.now();
 	const nextEntries = LayeredMap.fork(prior.entries);
-	const nextFiles = LayeredMap.fork(prior.files);
+	const nextFiles = LayeredMap.fork(captureContent ? prior.files : new Map());
 	const excludeSet = new Set(excludes);
 	const removed = new Set<string>();
 	const changed = new Set<string>();
@@ -7474,6 +7722,13 @@ function createOverlayStructureCapture(
 		}
 		let dirListingsChanged = Boolean(retained?.hasDeletions);
 		let aliasesAffected = false;
+		const touchedObjects = new Set<string>();
+		const recordAliasImpact = (item: WorkspaceStructureEntry | undefined) => {
+			if (hasAliasImpact(item)) {
+				aliasesAffected = true;
+				if (item?.kind === "file" && item.object) touchedObjects.add(item.object);
+			}
+		};
 		await mapFilesystem([...refresh], async (resource) => {
 			const prior = entries.get(resource);
 			let entry: WorkspaceStructureEntry | undefined;
@@ -7494,7 +7749,8 @@ function createOverlayStructureCapture(
 				curListing = new Set(captured?.entries?.map((child) => child.name));
 				listings.set(resource, curListing);
 			}
-			if (hasAliasImpact(prior) || hasAliasImpact(entry)) aliasesAffected = true;
+			recordAliasImpact(prior);
+			recordAliasImpact(entry);
 			if (
 				!dirListingsChanged &&
 				(!entry ||
@@ -7519,12 +7775,33 @@ function createOverlayStructureCapture(
 					const names = listings.get(path.dirname(current).replace(/^\.$/, ""));
 					if (names && !names.has(path.basename(current))) {
 						assertLowerHardlinkPreserved(name, baseline.entries.get(name));
-						if (hasAliasImpact(entries.get(name))) aliasesAffected = true;
+						recordAliasImpact(entries.get(name));
 						entries.delete(name);
 						hasDeletions = true;
 						break;
 					}
 				}
+		}
+		if (touchedObjects.size > 0) {
+			const siblingAliases: string[] = [];
+			for (const [name, item] of entries) {
+				if (!refresh.has(name) && item.kind === "file" && item.object && touchedObjects.has(item.object))
+					siblingAliases.push(name);
+			}
+			if (siblingAliases.length > 0) {
+				await mapFilesystem(siblingAliases, async (resource) => {
+					const captured = await captureFilesystemEntry(path.join(sandboxRoot, resource), "directory").catch(
+						(error) => {
+							if (!isMissing(error)) throw error;
+						},
+					);
+					const entry = captured
+						? captureWorkspaceStructureEntry(captured, resource ? [] : speculativeConfig().filesystem.excludes)
+						: undefined;
+					if (entry) entries.set(resource, entry);
+					else entries.delete(resource);
+				});
+			}
 		}
 		const compacted = entries.compact();
 		const complete = base.complete && compacted.size - 1 <= speculativeConfig().filesystem.maxTreeEntries;
@@ -7538,7 +7815,7 @@ function createOverlayStructureCapture(
 /** Capture only ThinkFS-journaled changes on a mounted FUSE worktree without scanning unmodified directories. */
 function createThinkfsStructureCapture(
 	sandboxRoot: string,
-	{ baseline, device }: NonNullable<SandboxWorkspaceObservation["overlay"]>,
+	{ baseline, device, mutationStamp }: NonNullable<SandboxWorkspaceObservation["overlay"]>,
 	diffChanges: () => Promise<readonly ThinkfsDiffChange[]>,
 	allowExternalLinks = false,
 ) {
@@ -7572,19 +7849,35 @@ function createThinkfsStructureCapture(
 		const snap = workspaceStructureSnapshot(sandboxRoot, projected, baseline.complete, undefined, allowExternalLinks);
 		return (projectedBase = { entries: snap.entries, complete: snap.complete });
 	};
+	let previous: { readonly stamp: string; readonly snapshot: WorkspaceStructureSnapshot } | undefined;
 	return async (): Promise<WorkspaceStructureSnapshot> => {
+		const stampBefore = mutationStamp ? await mutationStamp() : undefined;
+		if (stampBefore !== undefined && previous && previous.stamp === stampBefore) {
+			return previous.snapshot;
+		}
 		const changes = (await diffChanges()).filter((item) => !isSnapshotExcluded(slash(item.path)));
 		const base = getProjectedBase();
 		if (changes.length === 0) {
-			return baselineSameDevice
+			const snapshot = baselineSameDevice
 				? baseline
 				: Object.freeze({ root: sandboxRoot, entries: base.entries, complete: base.complete });
+			if (stampBefore !== undefined && (await mutationStamp!()) === stampBefore) {
+				previous = { stamp: stampBefore, snapshot };
+			}
+			return snapshot;
 		}
 		const entries = LayeredMap.fork(base.entries);
 		const refresh = new Set<string>();
 		const listings = new Map<string, ReadonlySet<string>>();
 		let aliasesAffected = false;
 		let dirListingsChanged = false;
+		const touchedObjects = new Set<string>();
+		const recordAliasImpact = (item: WorkspaceStructureEntry | undefined) => {
+			if (item?.kind === "file" && (item.links > 1 || Boolean(item.aliases?.length))) {
+				aliasesAffected = true;
+				if (item.object) touchedObjects.add(item.object);
+			}
+		};
 		for (const change of changes) {
 			const rel = path.normalize(change.path);
 			for (const name of workspaceAncestors(rel)) refresh.add(name);
@@ -7604,11 +7897,8 @@ function createThinkfsStructureCapture(
 			} else if (!entry && prior) {
 				dirListingsChanged = true;
 			}
-			if (
-				(prior?.kind === "file" && (prior.links > 1 || Boolean(prior.aliases?.length))) ||
-				(entry?.kind === "file" && (entry.links > 1 || Boolean(entry.aliases?.length)))
-			)
-				aliasesAffected = true;
+			recordAliasImpact(prior);
+			recordAliasImpact(entry);
 			if (entry) entries.set(resource, entry);
 			else entries.delete(resource);
 		});
@@ -7617,17 +7907,44 @@ function createThinkfsStructureCapture(
 				for (let current = name; current; current = path.dirname(current).replace(/^\.$/, "")) {
 					const listing = listings.get(path.dirname(current).replace(/^\.$/, ""));
 					if (listing && !listing.has(path.basename(current))) {
+						recordAliasImpact(entries.get(name));
 						entries.delete(name);
 						break;
 					}
 				}
 			}
 		}
+		// POSIX link()/unlink() updates st_nlink/st_ctime on all hardlink aliases sharing dev:ino even when diff only names one path.
+		if (touchedObjects.size > 0) {
+			const siblingAliases: string[] = [];
+			for (const [name, item] of entries) {
+				if (!refresh.has(name) && item.kind === "file" && item.object && touchedObjects.has(item.object))
+					siblingAliases.push(name);
+			}
+			if (siblingAliases.length > 0) {
+				await mapFilesystem(siblingAliases, async (resource) => {
+					const captured = await captureFilesystemEntry(path.join(sandboxRoot, resource), "directory").catch(
+						(error) => {
+							if (!isMissing(error)) throw error;
+						},
+					);
+					const entry = captured
+						? captureWorkspaceStructureEntry(captured, resource ? [] : speculativeConfig().filesystem.excludes)
+						: undefined;
+					if (entry) entries.set(resource, entry);
+					else entries.delete(resource);
+				});
+			}
+		}
 		const compacted = entries.compact();
 		const complete = base.complete && compacted.size - 1 <= speculativeConfig().filesystem.maxTreeEntries;
-		return aliasesAffected
+		const snapshot = aliasesAffected
 			? workspaceStructureSnapshot(sandboxRoot, compacted, complete, undefined, allowExternalLinks)
 			: Object.freeze({ root: sandboxRoot, entries: compacted, complete });
+		if (stampBefore !== undefined && (await mutationStamp!()) === stampBefore) {
+			previous = { stamp: stampBefore, snapshot };
+		}
+		return snapshot;
 	};
 }
 async function assertCommitTarget(
@@ -7651,7 +7968,7 @@ async function assertCommitTarget(
 	) {
 		throw new Error("Native directory creation requires an absent baseline and a sealed result");
 	}
-	if (change.kind !== "directory")
+	if (isSandboxFileChange(change))
 		for (const name of [
 			...(change.aliases ?? []),
 			...(change.afterAliases ?? []),
@@ -7660,7 +7977,7 @@ async function assertCommitTarget(
 			if (!path.isAbsolute(name) || !containsFilesystemPath(root, name) || path.resolve(name) === root)
 				throw new Error("file object name escapes workspace");
 		}
-	await assertNoSymlinkPath(root, target, capture);
+	await assertNoSymlinkPath(root, change.kind === "symlink" ? path.dirname(target) : target, capture);
 }
 export async function readRegularState(
 	target: string,
@@ -7723,19 +8040,45 @@ export async function readSandboxDirectoryState(
 		throw error;
 	}
 }
+export async function readSandboxSymlinkState(
+	target: string,
+	view?: FilesystemReadView,
+): Promise<SandboxSymlinkState | undefined> {
+	try {
+		const { info, link: linkTarget } = await captureFilesystemEntry(target, undefined, view);
+		if (!info.isSymbolicLink() || linkTarget === undefined)
+			throw new Error(`sandbox resource is not a symlink: ${target}`);
+		return {
+			target: linkTarget,
+			targetDigest: sha256Digest(linkTarget),
+		};
+	} catch (error) {
+		if (isMissing(error)) return undefined;
+		throw error;
+	}
+}
 export function matchesSandboxBaseline(
 	change: SandboxWorkspaceChange,
-	state: RegularFileState | SandboxDirectoryState | undefined,
+	state: RegularFileState | SandboxDirectoryState | SandboxSymlinkState | undefined,
 ): boolean {
 	if (change.kind === "directory")
+		return change.validationOnly ? !!state === !!change.before : sameSandboxState(state, change.before);
+	if (change.kind === "symlink")
 		return change.validationOnly ? !!state === !!change.before : sameSandboxState(state, change.before);
 	return sameSandboxState(state, change.before && { content: change.before, mode: change.beforeMode ?? 0 });
 }
 export function sameSandboxState(
-	left: RegularFileState | SandboxDirectoryState | undefined,
-	right: RegularFileState | SandboxDirectoryState | undefined,
+	left: RegularFileState | SandboxDirectoryState | SandboxSymlinkState | undefined,
+	right: RegularFileState | SandboxDirectoryState | SandboxSymlinkState | undefined,
 ): boolean {
 	if (!left || !right) return left === right;
+	if ("target" in left || "target" in right)
+		return (
+			"target" in left &&
+			"target" in right &&
+			left.target === right.target &&
+			left.targetDigest === right.targetDigest
+		);
 	if ("content" in left || "content" in right)
 		return (
 			"content" in left &&
@@ -7788,7 +8131,7 @@ function assertExistingInputPolicy(change: SandboxWorkspaceChange): void {
 		throw new Error("Created input permissions require authoritative execution");
 }
 function sandboxChangeBytes(change: SandboxWorkspaceChange | undefined): number {
-	return !change || change.kind === "directory"
+	return !change || !isSandboxFileChange(change)
 		? 0
 		: contentMemory(change.before) + contentMemory(change.after);
 }
@@ -7807,11 +8150,12 @@ function ownSandboxChanges(
 		}
 		if (
 			filesystemPathKey(previous.root) !== filesystemPathKey(change.root) ||
-			(previous.kind === "directory") !== (change.kind === "directory") ||
+			(previous.kind ?? "file") !== (change.kind ?? "file") ||
 			previous.validationOnly !== change.validationOnly ||
-			previous.operation !== change.operation ||
-			(previous.kind !== "directory" &&
-				change.kind !== "directory" &&
+			(previous.kind === "symlink" ? undefined : previous.operation) !==
+				(change.kind === "symlink" ? undefined : change.operation) ||
+			(isSandboxFileChange(previous) &&
+				isSandboxFileChange(change) &&
 				JSON.stringify(projectFileMutation(previous)) !== JSON.stringify(projectFileMutation(change)))
 		) {
 			throw new Error(`inconsistent sandbox baseline: ${change.resource}`);
@@ -7819,15 +8163,17 @@ function ownSandboxChanges(
 		const same =
 			previous.kind === "directory" && change.kind === "directory"
 				? sameSandboxState(previous.before, change.before)
-				: previous.kind !== "directory" &&
-					change.kind !== "directory" &&
-					sameContent(previous.before, change.before) &&
-					(previous.beforeMode === undefined ||
-						change.beforeMode === undefined ||
-						sameExecutableMode(previous.beforeMode, change.beforeMode));
+				: previous.kind === "symlink" && change.kind === "symlink"
+					? sameSandboxState(previous.before, change.before)
+					: isSandboxFileChange(previous) &&
+						isSandboxFileChange(change) &&
+						sameContent(previous.before, change.before) &&
+						(previous.beforeMode === undefined ||
+							change.beforeMode === undefined ||
+							sameExecutableMode(previous.beforeMode, change.beforeMode));
 		if (!same) throw new Error(`inconsistent sandbox baseline: ${change.resource}`);
 		const baseline =
-			previous.kind === "directory"
+			previous.kind === "directory" || previous.kind === "symlink"
 				? { before: previous.before }
 				: {
 						before: previous.before,
@@ -7846,26 +8192,45 @@ function ownSandboxChanges(
 				root: project(change.root),
 				target: project(change.target),
 			};
-			return change.kind === "directory"
-				? {
-						...change,
-						...target,
-						before: change.before && { ...change.before },
-						after: change.after && { ...change.after },
-					}
-				: {
-						...change,
-						...target,
-						...projectFileMutation(change, project),
-						before: ownContent(change.before),
-						after: ownContent(change.after),
-					};
+			if (change.kind === "directory") {
+				return {
+					...change,
+					...target,
+					before: change.before && { ...change.before },
+					after: change.after && { ...change.after },
+				};
+			}
+			if (change.kind === "symlink") {
+				return {
+					...change,
+					...target,
+					before: change.before && { ...change.before },
+					after: change.after && { ...change.after },
+				};
+			}
+			return {
+				...change,
+				...target,
+				...projectFileMutation(change, project),
+				before: ownContent(change.before),
+				after: ownContent(change.after),
+			};
 		})
 		.sort((left, right) => filesystemPathKey(left.target).localeCompare(filesystemPathKey(right.target)));
 }
+async function replaceSymlink(linkTarget: string, target: string): Promise<void> {
+	const temporary = path.join(path.dirname(target), `${SANDBOX_STAGING_FILE_PREFIX}${randomUUID()}.lnk`);
+	await symlink(linkTarget, temporary);
+	try {
+		await rename(temporary, target);
+	} catch (error) {
+		await unlink(temporary).catch(() => undefined);
+		throw error;
+	}
+}
 async function restoreChanges(
 	changes: readonly SandboxWorkspaceChange[],
-	baselines: ReadonlyMap<SandboxWorkspaceChange, RegularFileState | SandboxDirectoryState | undefined>,
+	baselines: ReadonlyMap<SandboxWorkspaceChange, RegularFileState | SandboxDirectoryState | SandboxSymlinkState | undefined>,
 	view: FilesystemReadView,
 	contents?: ContentChunkPool,
 ): Promise<void> {
@@ -7892,6 +8257,18 @@ async function restoreChanges(
 				}
 				continue;
 			}
+			if (change.kind === "symlink") {
+				const linkState = baseline as SandboxSymlinkState | undefined;
+				if (!linkState) {
+					await unlink(change.target).catch((error) => {
+						if (!isMissing(error)) throw error;
+					});
+				} else {
+					await createParentDirectories(change.root, change.target, view);
+					await replaceSymlink(linkState.target, change.target);
+				}
+				continue;
+			}
 			const file = baseline as RegularFileState | undefined;
 			if (!file) await rm(change.target, { force: true });
 			else {
@@ -7913,7 +8290,9 @@ async function restoreChanges(
 			const current =
 				change.kind === "directory"
 					? await readSandboxDirectoryState(change.target, undefined, view)
-					: await readRegularState(change.target, undefined, view, contents);
+					: change.kind === "symlink"
+						? await readSandboxSymlinkState(change.target, view)
+						: await readRegularState(change.target, undefined, view, contents);
 			if (!sameSandboxState(current, baseline))
 				throw new Error(`sandbox rollback did not restore: ${change.resource}`);
 		} catch (error) {
@@ -8049,25 +8428,38 @@ async function withCommitLocks<T>(
 ): Promise<T> {
 	if (!changes.length) return run();
 	try {
+		const symlinkTargets = new Set(
+			changes.filter((change) => change.kind === "symlink").map((change) => path.resolve(change.target)),
+		);
 		const names = [
 			...new Set(
 				changes
 					.flatMap((change) => [
 						change.root,
 						change.target,
-						...(change.kind === "directory"
-							? []
-							: [...(change.aliases ?? []), ...(change.object ? [change.object.path] : [])]),
+						...(isSandboxFileChange(change)
+							? [...(change.aliases ?? []), ...(change.object ? [change.object.path] : [])]
+							: []),
 					])
 					.map((name) => path.resolve(name)),
 			),
 		];
 		const resolve = () =>
 			mapFilesystem(names, (name) =>
-				view.realpath(name).catch((error) => {
-					if (isMissing(error) || hasErrorCode(error, "ENOTDIR")) return name;
-					throw error;
-				}),
+				symlinkTargets.has(name)
+					? view
+							.realpath(path.dirname(name))
+							.then(
+								(dir) => path.join(dir, path.basename(name)),
+								(error) => {
+									if (isMissing(error) || hasErrorCode(error, "ENOTDIR")) return name;
+									throw error;
+								},
+							)
+					: view.realpath(name).catch((error) => {
+							if (isMissing(error) || hasErrorCode(error, "ENOTDIR")) return name;
+							throw error;
+						}),
 			);
 		const keys = await resolve();
 		const { withFileMutationQueue } = await (cachedCodingAgent ??= import("@earendil-works/pi-coding-agent"));

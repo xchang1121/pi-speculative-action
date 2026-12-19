@@ -13,12 +13,6 @@ import {
 	nativeBuildDefinitions,
 	resolveSpeculativeConfig,
 } from "./config-schema.ts";
-const SANDLOCK_REVISION = "f6a3e39b31afa80f66609c8af8ae5b2582f628e8";
-const SANDLOCK_REPOSITORY = "https://github.com/multikernel/sandlock.git";
-const SANDLOCK_PATCH = fileURLToPath(
-	new URL("../vendor/patches/sandlock-transparent-exec.patch", import.meta.url),
-);
-const SANDLOCK_DIRECTORY = fileURLToPath(new URL("./sandlock-directory.rs", import.meta.url));
 const ARCHIVES = {
 	overlayfs: {
 		target: "fuse-overlayfs",
@@ -35,7 +29,6 @@ if (process.platform !== "linux") {
 }
 const localRoot = path.join(os.homedir(), ".local");
 const localBin = path.join(localRoot, "bin");
-const sandlock = path.join(localBin, "pi-speculative-sandlock");
 const heldExec = path.join(localBin, "pi-speculative-held-exec");
 if (process.argv[1] === fileURLToPath(import.meta.url)) await setup();
 async function setup() {
@@ -50,121 +43,15 @@ async function setup() {
 		installExecutionDomain(undefined, config),
 	);
 	const held = helper && (await optional("Actor child handoff", () => qualifyNativeStartup(heldExec)));
-	const missing = await missingExecutables(["git"]);
-	let producer = false;
-	if (!helper || !collector)
+	const producer = Boolean(helper && collector);
+	if (!producer)
 		console.warn(
 			"Linux process reuse unavailable because its execution domain or native helper is unavailable; tools execute normally.",
 		);
-	else if (missing.length)
-		console.warn(`Linux process reuse unavailable (missing ${missing.join(", ")}); tools execute normally.`);
-	else producer = await optional("Speculative Bash producer", installSandlock);
 	const overlay = await optional("OverlayFS workspace optimization", installFuseOverlayfs);
 	console.log(
 		`Linux backend setup complete: cgroup/eBPF collector ${collector ? "built" : "unavailable"}; completed child replay ${held ? "ready" : "unavailable"}; speculative producer ${producer ? "ready" : "unavailable"}; OverlayFS ${overlay ? "ready" : "unavailable"}. Process reuse requires an active execution domain.`,
 	);
-}
-async function installSandlock() {
-	return installNative(
-		sandlock,
-		sha256(SANDLOCK_REVISION, await readFile(SANDLOCK_PATCH), await readFile(SANDLOCK_DIRECTORY)),
-		qualifySandlock,
-		async (buildRoot, temporary) => {
-			const cargo = await executable([path.join(os.homedir(), ".cargo", "bin", "cargo"), "cargo"]).catch(
-				() => {
-					throw new Error(
-						"Rust stable is required to build Sandlock. Install it from https://rustup.rs and retry.",
-					);
-				},
-			);
-			const git = await executable(["git"]);
-			const source = path.join(buildRoot, "source");
-			const targetRoot = path.join(buildRoot, "target");
-			console.log(`Building Sandlock ${SANDLOCK_REVISION.slice(0, 12)} into ${localRoot} ...`);
-			await run(git, ["clone", "--quiet", "--no-checkout", SANDLOCK_REPOSITORY, source]);
-			await run(git, ["-C", source, "checkout", "--quiet", "--detach", SANDLOCK_REVISION]);
-			await run(git, ["-C", source, "apply", "--whitespace=error-all", SANDLOCK_PATCH]);
-			await copyFile(SANDLOCK_DIRECTORY, path.join(source, "crates/sandlock-core/src/cow/dispatch.rs"));
-			await run(cargo, [
-				"build",
-				"--locked",
-				"--release",
-				"-p",
-				"sandlock-cli",
-				"--manifest-path",
-				path.join(source, "Cargo.toml"),
-				"--target-dir",
-				targetRoot,
-			]);
-			await copyFile(path.join(targetRoot, "release", "sandlock"), temporary, fsConstants.COPYFILE_EXCL);
-		},
-	);
-}
-async function qualifySandlock(binary) {
-	await run(binary, ["check"]);
-	await run(binary, ["run", "--chroot", "/", "--fs-read", "/", "--", heldExec, "--probe-clean-fds"]);
-	const root = await mkdtemp(path.join(os.tmpdir(), "pi-speculative-dispatch-"));
-	try {
-		const view = path.join(root, "view");
-		const image = path.join(view, "false");
-		await mkdir(view);
-		await writeFile(image, "#!/bin/sh\nexit 42\n", { mode: 0o700 });
-		await run(binary, [
-			"run",
-			"--chroot",
-			"/",
-			"--fs-read",
-			"/",
-			"--",
-			process.execPath,
-			"-e",
-			`
-				const fs = require('node:fs'), assert = require('node:assert/strict');
-				assert.throws(() => fs.openSync('/pi-speculative-action/not/present', 'r'), { code: 'ENOENT' });
-				for (const tail of ['/package.json', '/../false']) {
-					assert.throws(() => fs.statSync(process.argv[1] + tail), { code: 'ENOTDIR' });
-					assert.throws(() => fs.openSync(process.argv[1] + tail, 'r'), { code: 'ENOTDIR' });
-				}
-				for (const p of [process.argv[1], require('node:path').dirname(process.argv[1])]) {
-					assert.throws(() => fs.readlinkSync(p), { code: 'EINVAL' });
-					assert.equal(fs.realpathSync.native(p), fs.realpathSync(p));
-				}
-			`,
-			image,
-		]);
-		await run(
-			binary,
-			["run", "--chroot", "/", "--fs-read", "/", "--exec-mount", `/bin/false:${image}`, "--", "/bin/false"],
-			42,
-		);
-		const logical = path.join(root, "logical");
-		await mkdir(logical);
-		await run(
-			binary,
-			[
-				"run",
-				"--chroot",
-				"/",
-				"--workdir",
-				"/",
-				"--cwd",
-				logical,
-				"--fs-read",
-				"/",
-				"--fs-mount",
-				logical + ":" + view,
-				"--exec-mount",
-				"/:" + heldExec,
-				"--",
-				"/bin/sh",
-				"-c",
-				"./false",
-			],
-			42,
-		);
-	} finally {
-		await rm(root, { recursive: true, force: true });
-	}
 }
 export async function installHeldExec(target = heldExec, config = DEFAULT_SPECULATIVE_CONFIG) {
 	const source = fileURLToPath(new URL("./linux-held-exec.c", import.meta.url));

@@ -170,6 +170,7 @@ export async function executionDomainCollector(binary: string) {
 	};
 	const collector = {
 		fingerprint,
+		socket,
 		check,
 		open: () => {
 			const id = request(1).readBigUInt64LE(8);
@@ -183,26 +184,31 @@ export async function executionDomainCollector(binary: string) {
 				get failure() {
 					return failure;
 				},
-				trace: (broker = "") => {
+				trace: (speculative = false) => {
 					if (phase === "closed" || descriptor !== undefined)
 						throw new Error("execution record owner is unavailable");
-					descriptor = Number(request(11, id, Buffer.from(`${broker}\0`)).readBigUInt64LE(16));
+					descriptor = Number(request(11, id, [speculative ? 1 : 0]).readBigUInt64LE(16));
 					let offset = 0;
 					return function* () {
 						if (phase === "closed" || descriptor === undefined)
 							throw new Error("execution record owner is closed");
-						const fence = request(12, id);
+						const fence = request(12, id, [offset]);
 						const length = Number(fence.readBigUInt64LE(16));
+						const lost = fence.readBigUInt64LE(32);
 						if (
 							fence.readUInt32LE(4) !== 4 ||
-							fence.readBigUInt64LE(32) ||
+							lost ||
 							fence.readBigUInt64LE(24) > fence.readBigUInt64LE(40) ||
-							!isSafeCount(length, offset, capacities.domainTraceBytes)
+							!Number.isSafeInteger(length) ||
+							length < offset ||
+							length - offset > capacities.domainTraceBytes
 						)
-							throw new Error("execution records are incomplete");
+							throw new Error(`execution records are incomplete (lost=0x${lost.toString(16)},bytes=${length})`);
 						while (offset < length) {
-							const bytes = Buffer.allocUnsafe(Math.min(length - offset, 64 * 1024));
-							if (readSync(descriptor, bytes, 0, bytes.length, offset) !== bytes.length)
+							const ringPos = offset % capacities.domainTraceBytes;
+							const chunk = Math.min(length - offset, capacities.domainTraceBytes - ringPos, 64 * 1024);
+							const bytes = Buffer.allocUnsafe(chunk);
+							if (readSync(descriptor, bytes, 0, bytes.length, ringPos) !== bytes.length)
 								throw new Error("execution records changed while reading");
 							offset += bytes.length;
 							yield bytes;
@@ -214,6 +220,14 @@ export async function executionDomainCollector(binary: string) {
 					"--execution-domain",
 					String(id),
 					socket,
+					...command,
+				],
+				launchNamespace: (specPath: string, command: readonly [string, ...string[]]): readonly [string, ...string[]] => [
+					binary,
+					"--execution-domain-ns",
+					String(id),
+					socket,
+					specPath,
 					...command,
 				],
 				watch: (roots: readonly string[]) => {
@@ -448,8 +462,13 @@ export function executionDomainProof(
 					return hasSymlink;
 				};
 				const locks: Array<{ readonly path: string; readonly exclusive: boolean }> = [];
+				const freePorts: number[] = [];
 				try {
 					for (const input of dependencies) {
+						if (input.kind === "free_port") {
+							freePorts.push(input.port);
+							continue;
+						}
 						if (input.kind === "lock") {
 							const target = resolve(input.path);
 							if (!target) {
@@ -540,6 +559,32 @@ export function executionDomainProof(
 								});
 								if (held) {
 									reason = "lock_held";
+									return false;
+								}
+							}
+						}
+						if (freePorts.length) {
+							const occupied = new Set<number>();
+							for (const table of ["/proc/net/tcp", "/proc/net/tcp6", "/proc/net/udp", "/proc/net/udp6"]) {
+								let content = "";
+								try {
+									content = readFileSync(table, "utf8");
+								} catch {
+									continue;
+								}
+								const lines = content.split("\n");
+								for (let i = 1; i < lines.length; i++) {
+									const local = lines[i]!.trim().split(/\s+/)[1];
+									if (!local) continue;
+									const colon = local.lastIndexOf(":");
+									if (colon < 0) continue;
+									const port = Number.parseInt(local.slice(colon + 1), 16);
+									if (port > 0 && port <= 65535) occupied.add(port);
+								}
+							}
+							for (const port of freePorts) {
+								if (occupied.has(port)) {
+									reason = `port_occupied:${port}`;
 									return false;
 								}
 							}

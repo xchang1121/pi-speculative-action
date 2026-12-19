@@ -1073,7 +1073,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					const runningExclusive =
 						entry.work.execution.status === "running" && entry.route.reuse === "exclusive_branch";
 					if (
-						(runningExclusive && (entry.unadoptable !== undefined || effect !== "workspace_mutation")) ||
+						(runningExclusive && (entry.unadoptable !== undefined || match.kind !== "exact")) ||
 						(entry.work.execution.status === "running" && actor && entry.route.separateAuthoritative === true)
 					) {
 						if (

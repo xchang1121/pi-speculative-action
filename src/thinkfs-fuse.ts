@@ -3,6 +3,7 @@ import { constants as fsConstants } from "node:fs";
 import { access, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { speculativeConfig } from "./config-schema.ts";
 import { hashExecutableFile, invalidateSharedFilesystemReadView } from "./filesystem-evidence.ts";
 import { BoundedRecencyMap, errorMessage, execHostFile, execHostText, resolveHostExecutable, speculativeTempDir } from "./primitives.ts";
@@ -47,6 +48,7 @@ export interface ThinkfsMount {
 	readonly branchId: string;
 	readonly preservesLowerAtime: true;
 	readonly preservesHardlinks: boolean;
+	readonly mutationStamp: () => Promise<string | undefined>;
 	readonly diffChanges: () => Promise<readonly ThinkfsDiffChange[]>;
 	readonly close: () => Promise<void>;
 }
@@ -220,6 +222,24 @@ async function probeThinkfsStoreRoot(binary: string, candidateBase: string): Pro
 		return undefined;
 	} finally {
 		await rm(probeRoot, { recursive: true, force: true }).catch(() => undefined);
+	}
+}
+
+async function readThinkfsBranchMutationStamp(journalPath: string, dataDir: string): Promise<string | undefined> {
+	try {
+		const [journalStat, dataNames] = await Promise.all([lstat(journalPath, { bigint: true }), readdir(dataDir)]);
+		const header = `${journalStat.ino}:${journalStat.size}:${journalStat.mtimeNs}:${journalStat.ctimeNs}`;
+		if (dataNames.length === 0) return header;
+		dataNames.sort();
+		const entries = await Promise.all(
+			dataNames.map(async (name) => {
+				const st = await lstat(path.join(dataDir, name), { bigint: true });
+				return `${name}=${st.ino}:${st.size}:${st.mode}:${st.mtimeNs}:${st.ctimeNs}`;
+			}),
+		);
+		return `${header}|${entries.join(",")}`;
+	} catch {
+		return undefined;
 	}
 }
 
@@ -487,30 +507,66 @@ export class ThinkfsStoreManager {
 		}
 	}
 
-	private async ensureBaselineLocked(store: ManagedThinkfsStore, baselineToken?: object): Promise<string | undefined> {
-		if (!store.initialized) {
-			await execThinkfsJson(store.binary, thinkfsStoreArgs(store, "init"), "init");
-			store.initialized = true;
+	private lookupBranchId(storeRoot: string, branchName: string): string {
+		const db = new DatabaseSync(path.join(storeRoot, "catalog.db"), { readOnly: true });
+		try {
+			const row = db.prepare("SELECT id FROM branches WHERE name = ?").get(branchName) as
+				| { readonly id?: string }
+				| undefined;
+			if (!row?.id) throw new Error(`Unable to determine ThinkFS branch id for ${branchName}`);
+			return row.id;
+		} finally {
+			db.close();
 		}
-		if (!baselineToken) return undefined;
-		if (store.baselineBranch && store.baselineToken === baselineToken) return store.baselineBranch;
+	}
+
+	private async ensureBaselineLocked(
+		store: ManagedThinkfsStore,
+		baselineToken?: object,
+		force = false,
+		signal?: AbortSignal,
+	): Promise<{ readonly branch: string | undefined; readonly created: boolean }> {
+		let created = false;
+		if (!store.initialized) {
+			await execThinkfsJson(store.binary, thinkfsStoreArgs(store, "init"), "init", undefined, signal);
+			store.initialized = true;
+			created = true;
+		}
+		if (!force) {
+			if (baselineToken && store.baselineBranch && store.baselineToken === baselineToken) {
+				return { branch: store.baselineBranch, created };
+			}
+			if (!baselineToken && store.baselineBranch && store.baselineToken === undefined) {
+				return { branch: store.baselineBranch, created };
+			}
+		}
 		const previous = store.baselineBranch;
 		const baseName = `base-${++store.branchSequence}-${randomUUID().slice(0, 8)}`;
-		await this.createFuseBranchLocked(store, baseName);
+		await this.createFuseBranchLocked(store, baseName, undefined, signal);
 		store.baselineBranch = baseName;
 		store.baselineToken = baselineToken;
 		if (previous) this.trackStoreBackground(store, this.removeBranch(store, previous));
-		return baseName;
+		return { branch: baseName, created: true };
+	}
+
+	async bindBaselineToken(sourceRoot: string, baselineToken?: object): Promise<void> {
+		const pending = this.stores.get(path.resolve(sourceRoot));
+		if (!pending) return;
+		const store = await pending.catch(() => undefined);
+		if (store && store.baselineBranch) store.baselineToken = baselineToken;
 	}
 
 	async syncBaseline(
 		sourceRoot: string,
 		options: ThinkfsCapabilityOptions = {},
 		baselineToken?: object,
-	): Promise<void> {
+		force = false,
+		signal?: AbortSignal,
+	): Promise<boolean> {
 		const store = await this.getStore(sourceRoot, options);
 		return this.serialize(store, async () => {
-			await this.ensureBaselineLocked(store, baselineToken);
+			const { created } = await this.ensureBaselineLocked(store, baselineToken, force, signal);
+			return created;
 		});
 	}
 
@@ -533,10 +589,8 @@ export class ThinkfsStoreManager {
 
 		const { branchName, branchId, treeRoot } = await this.serialize(store, async () => {
 			input.signal?.throwIfAborted();
-			const baselineBranch = await this.ensureBaselineLocked(store, input.baselineToken);
+			const { branch: baselineBranch } = await this.ensureBaselineLocked(store, input.baselineToken, false, input.signal);
 			input.signal?.throwIfAborted();
-			const branchesDir = path.join(store.storeRoot, "branches");
-			const before = new Set(await readdir(branchesDir).catch(() => [] as string[]));
 			const branchName = `b-${++store.branchSequence}-${randomUUID().slice(0, 8)}`;
 			try {
 				await this.createFuseBranchLocked(
@@ -552,13 +606,8 @@ export class ThinkfsStoreManager {
 				}
 				throw error;
 			}
-			const after = await readdir(branchesDir);
-			const added = after.filter((entry) => !before.has(entry));
-			if (added.length !== 1) {
-				throw new Error(`Unable to determine ThinkFS branch id for ${branchName}`);
-			}
-			const branchId = added[0]!;
-			const treeRoot = path.join(branchesDir, branchId, "tree");
+			const branchId = this.lookupBranchId(store.storeRoot, branchName);
+			const treeRoot = path.join(store.storeRoot, "branches", branchId, "tree");
 			return { branchName, branchId, treeRoot };
 		});
 
@@ -580,23 +629,22 @@ export class ThinkfsStoreManager {
 			throw error;
 		}
 		await readdir(treeRoot);
+		const sharedDir = path.join(store.storeRoot, "branches", branchId, "shared");
+		const journalPath = path.join(sharedDir, "journal");
+		const dataDir = path.join(sharedDir, "data");
+		const mutationStamp = () => readThinkfsBranchMutationStamp(journalPath, dataDir);
+		const initialStamp = await mutationStamp();
+		let cachedDiff:
+			| { readonly stamp: string; readonly changes: readonly ThinkfsDiffChange[] }
+			| undefined = initialStamp !== undefined ? { stamp: initialStamp, changes: [] } : undefined;
 
 		let closing: Promise<void> | undefined;
 		const close = (): Promise<void> =>
 			(closing ??= (async () => {
 				try {
-					await execThinkfsText(store.binary, [
-						"--store",
-						store.storeRoot,
-						"-C",
-						store.sourceRoot,
-						"--runtime",
-						"auto",
-						"--json",
-						"branch",
-						"deactivate",
-						branchName,
-					]).catch(() => {});
+					// Ephemeral sandbox branches are removed directly without `branch deactivate`:
+					// saving a dirty FUSE head into ThinkFS's persistent runtime causes synthetic
+					// branch inodes and stale ctimes to leak into future baseline branches.
 					await execThinkfsText(store.binary, [
 						"--store",
 						store.storeRoot,
@@ -623,6 +671,10 @@ export class ThinkfsStoreManager {
 		store.activeMounts.add(record);
 
 		const diffChanges = async (): Promise<readonly ThinkfsDiffChange[]> => {
+			const stampBefore = await mutationStamp();
+			if (stampBefore !== undefined && cachedDiff && cachedDiff.stamp === stampBefore) {
+				return cachedDiff.changes;
+			}
 			const res = await execThinkfsJson<{
 				readonly comparisons?: ReadonlyArray<{
 					readonly changes?: ReadonlyArray<{ readonly kind: string; readonly path?: { readonly utf8?: string } }>;
@@ -644,13 +696,17 @@ export class ThinkfsStoreManager {
 				],
 				"diff",
 			);
-			const changes = res.comparisons?.[0]?.changes ?? [];
-			return changes
+			const changes = (res.comparisons?.[0]?.changes ?? [])
 				.map((entry) => ({
 					kind: entry.kind,
 					path: entry.path?.utf8 ?? "",
 				}))
 				.filter((entry) => Boolean(entry.path));
+			if (stampBefore !== undefined) {
+				const stampAfter = await mutationStamp();
+				if (stampAfter === stampBefore) cachedDiff = { stamp: stampAfter, changes };
+			}
+			return changes;
 		};
 
 		return {
@@ -662,6 +718,7 @@ export class ThinkfsStoreManager {
 			branchId,
 			preservesLowerAtime: true,
 			preservesHardlinks: false,
+			mutationStamp,
 			diffChanges,
 			close,
 		};

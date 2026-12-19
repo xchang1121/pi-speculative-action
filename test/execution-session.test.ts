@@ -666,7 +666,7 @@ test("handles unadoptable exclusive branches, preserves active parent branches, 
 		expect(host.actors.at(-1)?.computation?.hiddenComputeMs).toBeGreaterThan(0);
 	} finally { await host.dispose(); await sandbox.dispose(); }
 });
-test("exclusive_branch skips unsettled unbounded runs, adopts settled runs, boosts in-flight writes with stall fallback, and suppresses unadoptable keys", async () => {
+test("exclusive_branch joins in-flight exact runs with priority boost and stall fallback, adopts settled runs, and suppresses unadoptable keys", async () => {
 	const route: SpeculativeExecutionRoute = {
 		backend: "linux_process_reuse",
 		fingerprint: "sandbox",
@@ -703,6 +703,11 @@ test("exclusive_branch skips unsettled unbounded runs, adopts settled runs, boos
 					await Promise.race([gates.write.wait(), aborted(signal, gates.write)]);
 				}
 			} else if (cmd === "running") {
+				resources.onActorWait?.((_waitSignal, options) => {
+					if (!options?.boost) return;
+					boostEvents.push("bash:start");
+					return () => { boostEvents.push("bash:stop"); };
+				});
 				await Promise.race([gates.running.wait(), aborted(signal, gates.running)]);
 			} else if (cmd === "bad") {
 				resources.onUnadoptable?.("mutable_host_input");
@@ -721,16 +726,15 @@ test("exclusive_branch skips unsettled unbounded runs, adopts settled runs, boos
 		rejection: (_call, r) => { rejections.push(r.cause.code); },
 	});
 	try {
-		// Unsettled unbounded exclusive_branch never blocks Actor; Actor runs natively immediately.
+		// In-flight exact exclusive_branch joins with priority boost and adopts once completed.
 		const runCall: ExecutionCall = { tool: "bash", input: { command: "running" } };
 		const h1 = session.speculate(runCall);
 		await gates.running.entered;
-		const tRun = performance.now();
-		expect(await session.execute(runCall)).toMatchObject({ output: "native:bash:running", served: false });
-		expect(performance.now() - tRun).toBeLessThan(120);
+		setTimeout(() => gates.running.release(), 25);
+		expect(await session.execute(runCall)).toMatchObject({ output: "spec", served: true });
 		await h1.completion;
 
-		// Settled unbounded exclusive_branch is adopted immediately from cache.
+		// Settled exclusive_branch is adopted immediately from cache.
 		const settledCall: ExecutionCall = { tool: "bash", input: { command: "settled" } };
 		expect(await session.speculate(settledCall).completion).toMatchObject({ status: "completed" });
 		expect(await session.execute(settledCall)).toMatchObject({ output: "spec", served: true });
@@ -743,7 +747,7 @@ test("exclusive_branch skips unsettled unbounded runs, adopts settled runs, boos
 		setTimeout(() => gates.write.release(), 25);
 		expect(await session.execute(writeCall)).toMatchObject({ output: "spec", served: true });
 		await Promise.all([hw1.completion, hw2.completion]);
-		expect(boostEvents).toEqual(["start:true", "stop"]);
+		expect(boostEvents).toEqual(["bash:start", "bash:stop", "start:true", "stop"]);
 
 		// Stalled in-flight exclusive_branch wakes Actor wait and falls back to native execution.
 		const stallCall: ExecutionCall = { tool: "write", input: { path: "stalled.txt", content: "hi" } };

@@ -66,6 +66,8 @@ export interface ExecutionObservation {
 		readonly path: string;
 		readonly exclusive: boolean;
 	}[];
+	/** Fixed loopback/wildcard ports bound inside an isolated CLONE_NEWNET (must be free on host). */
+	readonly hermeticFixedPorts?: readonly number[];
 }
 export interface ExecutionObservationOptions {
 	/** Authenticated host subcomputation channel; its input evidence is imported by the caller. */
@@ -104,6 +106,8 @@ export interface ExecutionObservationOptions {
 	readonly outputEndpoints?: readonly string[];
 	/** Paths proven to be exclusively created and removed within this execution with zero net host effect. */
 	readonly ephemeralPaths?: ReadonlySet<string>;
+	/** True when the execution runs inside a private CLONE_NEWNET with only isolated loopback (lo) up. */
+	readonly hermeticNetwork?: boolean;
 }
 // Linux x86-64 syscall numbers carried by the collector ABI.
 // Each row starts at its first Linux x86-64 syscall number. Gaps have no entry.
@@ -111,6 +115,7 @@ const syscallNames: Readonly<Record<number, string>> = Object.fromEntries(
 	`0 read write open close stat fstat lstat
 8 lseek mmap mprotect
 16 ioctl pread64 pwrite64 readv writev access pipe
+26 msync
 28 madvise shmget shmat shmctl dup dup2
 39 getpid sendfile socket connect accept sendto recvfrom sendmsg recvmsg
 48 shutdown bind listen getsockname getpeername socketpair setsockopt getsockopt
@@ -237,6 +242,10 @@ type BinaryRecord = {
 	image?: string;
 	socket?: string;
 	addressFamily?: number;
+	socketPort?: number;
+	socketLoopback?: boolean;
+	socketWildcard?: boolean;
+	boundPort?: number;
 	output?: Buffer[];
 	stat?: StatObservation;
 	nullDevice?: boolean;
@@ -278,10 +287,118 @@ function isSelfRelatimeAdvance(
 	);
 }
 const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
-function pathname(bytes: Buffer) {
-	const value = decoder.decode(bytes.at(-1) === 0 ? bytes.subarray(0, -1) : bytes);
-	if (value.includes("\0")) throw new Error("invalid execution pathname");
-	return value;
+function tryPathname(bytes: Buffer): string | undefined {
+	const trimmed = bytes.at(-1) === 0 ? bytes.subarray(0, -1) : bytes;
+	if (trimmed.includes(0)) throw new Error("invalid execution pathname");
+	try {
+		return decoder.decode(trimmed);
+	} catch {
+		return undefined;
+	}
+}
+function classifyInetAddress(body: Buffer, family: number): {
+	readonly port: number;
+	readonly loopback: boolean;
+	readonly wildcard: boolean;
+} | undefined {
+	if (family === 2 && body.length >= 8) {
+		return {
+			port: body.readUInt16BE(2),
+			loopback: body[4] === 127,
+			wildcard: body[4] === 0 && body[5] === 0 && body[6] === 0 && body[7] === 0,
+		};
+	}
+	if (family === 10 && body.length >= 24) {
+		let allZero = true;
+		let zeroPrefix15 = true;
+		let v4MappedPrefix = true;
+		for (let i = 0; i < 16; i++) {
+			const b = body[8 + i]!;
+			if (b !== 0) allZero = false;
+			if (i < 15 && b !== 0) zeroPrefix15 = false;
+			if (i < 10 && b !== 0) v4MappedPrefix = false;
+		}
+		const isV6Loopback = zeroPrefix15 && body[23] === 1;
+		const isV4MappedLoopback = v4MappedPrefix && body[18] === 0xff && body[19] === 0xff && body[20] === 127;
+		return {
+			port: body.readUInt16BE(2),
+			loopback: isV6Loopback || isV4MappedLoopback,
+			wildcard: allZero,
+		};
+	}
+	return undefined;
+}
+class HermeticNetworkTracker {
+	readonly boundPorts = new Set<number>();
+	readonly fixedPorts = new Set<number>();
+	readonly boundUnixSockets = new Set<string>();
+	readonly listeners = new Set<string>();
+	/** Classify bind/listen/accept/connect inside a private CLONE_NEWNS + CLONE_NEWNET sandbox. */
+	classify(record: BinaryRecord, privateChannels: Set<string>): "hermetic" | "network" {
+		const { name, result } = record;
+		const ok = result !== undefined && result >= 0;
+		const ep = endpoint(record.anchors[0]);
+		const af = record.addressFamily;
+		if (name === "bind") {
+			if (af === 1 && record.socket) {
+				if (ok) {
+					this.boundUnixSockets.add(record.socket);
+					if (ep) {
+						this.listeners.add(ep);
+						privateChannels.add(ep);
+					}
+					return "hermetic";
+				}
+				if (result === -2 || result === -20) return "hermetic";
+			}
+			if ((af === 2 || af === 10) && (record.socketLoopback || record.socketWildcard)) {
+				if (ok) {
+					const assigned = record.boundPort || record.socketPort || 0;
+					if (assigned > 0) this.boundPorts.add(assigned);
+					if (record.socketPort && record.socketPort > 0) this.fixedPorts.add(record.socketPort);
+					if (ep) {
+						this.listeners.add(ep);
+						privateChannels.add(ep);
+					}
+					return "hermetic";
+				}
+				if (result === -98 && record.socketPort && this.boundPorts.has(record.socketPort)) return "hermetic";
+			}
+			return "network";
+		}
+		if (name === "listen") {
+			return ok && ep && this.listeners.has(ep) ? "hermetic" : "network";
+		}
+		if (name === "accept" || name === "accept4") {
+			if (ep && this.listeners.has(ep)) {
+				if (ok) {
+					const accepted = endpoint(record.file);
+					if (accepted) privateChannels.add(accepted);
+					return "hermetic";
+				}
+				if (result === -11) return "hermetic";
+			}
+			return "network";
+		}
+		if (name === "connect") {
+			if (af === 1 && record.socket && this.boundUnixSockets.has(record.socket) && (ok || result === -115)) {
+				if (ep) privateChannels.add(ep);
+				return "hermetic";
+			}
+			if (
+				(af === 2 || af === 10) &&
+				record.socketLoopback &&
+				record.socketPort &&
+				this.boundPorts.has(record.socketPort) &&
+				(ok || result === -115)
+			) {
+				if (ep) privateChannels.add(ep);
+				return "hermetic";
+			}
+			return "network";
+		}
+		return "network";
+	}
 }
 function isStat(name: string) {
 	return name === "stat" || name === "lstat" || name === "fstat" || name === "newfstatat" || name === "statx";
@@ -323,7 +440,7 @@ const EMPTY_ANCHORS: readonly (FileIdentity | undefined)[] = Object.freeze([]);
 const EMPTY_OPERANDS = Object.freeze([]) as unknown as (string | undefined)[];
 const EMPTY_RESOLVED = Object.freeze([]) as unknown as { path: string; file?: FileIdentity }[];
 const LINK_QUERY_CALLS = new Set(["readlink", "readlinkat", "access", "faccessat", "faccessat2"]);
-const STAT_QUERY_CALLS = new Set(["stat", "lstat", "newfstatat", "statx"]);
+const STAT_QUERY_CALLS = new Set(["stat", "lstat", "fstat", "newfstatat", "statx"]);
 const DATA_ONLY_WRITES = new Set([
 	"truncate",
 	"ftruncate",
@@ -369,19 +486,30 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 	const deferred = new Set<BinaryRecord>();
 	const seenStatsByPid = new Map<number, Set<string>>();
 	const seenLinksByPid = new Map<number, Set<string>>();
+	const seenMissingLinksByPid = new Map<number, Set<string>>();
 	const invalidateQueries = (record: BinaryRecord) => {
 		if (record.name === "chdir" || record.name === "fchdir") {
 			seenStatsByPid.clear();
 			seenLinksByPid.clear();
+			seenMissingLinksByPid.clear();
 			return;
 		}
 		if (!writesFile(record) && !METADATA_MUTATORS.has(record.name)) return;
 		seenStatsByPid.clear();
-		if (!DATA_ONLY_WRITES.has(record.name) && !isOpen(record.name)) seenLinksByPid.clear();
+		const createsPath =
+			record.name === "creat" ||
+			(isOpen(record.name) && (Number(record.args[record.name === "open" ? 1 : 2] ?? 0n) & 64) !== 0);
+		if (!DATA_ONLY_WRITES.has(record.name) && !isOpen(record.name)) {
+			seenLinksByPid.clear();
+			seenMissingLinksByPid.clear();
+		} else if (createsPath) {
+			seenMissingLinksByPid.clear();
+		}
 	};
 	const clearPidQueries = (pid: number) => {
 		seenStatsByPid.delete(pid);
 		seenLinksByPid.delete(pid);
+		seenMissingLinksByPid.delete(pid);
 	};
 	const executing = new Map<number, BinaryRecord>();
 	const inputs = new Map<
@@ -394,6 +522,24 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 	let failure: Error | undefined;
 	let domain: bigint | undefined;
 	let activeRead: Promise<void> | undefined;
+	const pendingBatches: Buffer[][] = [];
+	let pendingFrames: Generator<Buffer> | undefined;
+	const enqueueBatch = () => {
+		const chunks = [...read()];
+		if (chunks.length) pendingBatches.push(chunks);
+	};
+	const nextPendingFrame = (maxBody: number): Buffer | undefined => {
+		for (;;) {
+			if (pendingFrames) {
+				const step = pendingFrames.next();
+				if (!step.done) return step.value;
+				pendingFrames = undefined;
+			}
+			const batch = pendingBatches.shift();
+			if (!batch) return undefined;
+			pendingFrames = executionFrames(batch, maxBody);
+		}
+	};
 	const materialize = (
 		record: BinaryRecord,
 		processReuse: ReturnType<typeof speculativeConfig>["processReuse"],
@@ -427,15 +573,19 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 			!record.incomplete &&
 			!record.unsupported &&
 			!record.virtual &&
-			!record.descriptorPath &&
 			!record.notified &&
 			!record.nullDevice &&
 			(record.pathErrors ?? 0) === 0 &&
-			(isStatCall || (record.result !== undefined && record.result !== -2));
+			(isStatCall
+				? record.name === "fstat" || !record.descriptorPath
+				: !record.descriptorPath && LINK_QUERY_CALLS.has(record.name));
 		if (canDedup) {
-			const dirArg = record.operands[0]?.startsWith("/")
-				? ""
-				: `${(record.layout >> 12) & 15}:${objectKey(record.anchors[0]) ?? ""}`;
+			const dirArg =
+				record.name === "fstat"
+					? `${record.args[0] ?? 0n}:${objectKey(record.anchors[0]) ?? ""}:${record.descriptorPath ?? ""}`
+					: record.operands[0]?.startsWith("/")
+						? ""
+						: `${(record.layout >> 12) & 15}:${objectKey(record.anchors[0]) ?? ""}`;
 			const resolvedKey = record.resolved.length
 				? record.resolved.map((item) => `${item.path}\0${objectKey(item.file) ?? ""}`).join("\0")
 				: "";
@@ -448,7 +598,11 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 				record.stat?.digest ?? "",
 				resolvedKey,
 			].join("\x01");
-			const bucket = isStatCall ? seenStatsByPid : seenLinksByPid;
+			const bucket = isStatCall
+				? seenStatsByPid
+				: record.result === -2
+					? seenMissingLinksByPid
+					: seenLinksByPid;
 			let seen = bucket.get(record.pid);
 			if (seen?.has(queryKey)) {
 				const previous = lastDedupIdByPid.get(record.pid);
@@ -473,9 +627,12 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 		deferred.clear();
 		seenStatsByPid.clear();
 		seenLinksByPid.clear();
+		seenMissingLinksByPid.clear();
 		executing.clear();
 		inputs.clear();
 		inputFrames.clear();
+		pendingBatches.length = 0;
+		pendingFrames = undefined;
 		throw (failure = error instanceof Error ? error : new Error(String(error)));
 	};
 	const append = (
@@ -487,8 +644,16 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 		const globalTraceRecordLimit =
 			Math.max(processReuse.maxTraceRecords, DEFAULT_SPECULATIVE_CONFIG.processReuse.maxTraceRecords) *
 			Math.max(1, speculativeConfig().runtime.maxConcurrentActions);
-		if (journal.length >= processReuse.maxTraceRecords || liveTraceRecords >= globalTraceRecordLimit)
-			throw new Error("execution_record_limit");
+		if (journal.length >= processReuse.maxTraceRecords || liveTraceRecords >= globalTraceRecordLimit) {
+			const counts = new Map<string, number>();
+			for (const entry of journal) counts.set(entry.name, (counts.get(entry.name) ?? 0) + 1);
+			const top = [...counts.entries()]
+				.sort((a, b) => b[1] - a[1])
+				.slice(0, 3)
+				.map(([k, v]) => `${k}:${v}`)
+				.join(",");
+			throw new Error(`execution_record_limit:${journal.length}/${liveTraceRecords}:${top}`);
+		}
 		const record: BinaryRecord = {
 			pid,
 			start: stamp,
@@ -636,7 +801,9 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 				clearPidQueries(pid);
 				clearPidQueries(event.previous);
 				event.broker = Boolean(body.readUInt32LE(28));
-				event.image = physicalName(pathname(body.subarray(32)), privateUpper);
+				const imagePath = tryPathname(body.subarray(32));
+				if (imagePath === undefined) event.incomplete = "non_utf8_pathname:image";
+				else event.image = physicalName(imagePath, privateUpper);
 				event.beforeExec = executing.get(event.previous);
 				if (event.beforeExec) {
 					event.beforeExec.exec = true;
@@ -658,6 +825,14 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 			if (error || size !== 104 || calls.has(id)) throw new Error("invalid execution call");
 			const name = syscallNames[body.readUInt32LE()];
 			if (!name) throw new Error("unknown execution syscall " + body.readUInt32LE());
+			const args = [
+				body.readBigUInt64LE(8),
+				body.readBigUInt64LE(16),
+				body.readBigUInt64LE(24),
+				body.readBigUInt64LE(32),
+				body.readBigUInt64LE(40),
+				body.readBigUInt64LE(48),
+			];
 			const defer = LINK_QUERY_CALLS.has(name) || STAT_QUERY_CALLS.has(name);
 			const record: BinaryRecord = defer
 				? {
@@ -676,14 +851,7 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 			if (defer) deferred.add(record);
 			record.pending = true;
 			record.layout = body.readUInt32LE(4);
-			record.args = [
-				body.readBigUInt64LE(8),
-				body.readBigUInt64LE(16),
-				body.readBigUInt64LE(24),
-				body.readBigUInt64LE(32),
-				body.readBigUInt64LE(40),
-				body.readBigUInt64LE(48),
-			];
+			record.args = args;
 			record.anchors = [identity(body, 56), identity(body, 80)];
 			calls.set(id, record);
 			if (isExec(name)) executing.set(pid, record);
@@ -715,19 +883,33 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 		}
 		if (kind === 17 || kind === 18) {
 			if (record.operands === EMPTY_OPERANDS) record.operands = [];
-			record.operands[kind - 17] = pathname(body);
+			const op = tryPathname(body);
+			if (op === undefined) record.incomplete ??= "non_utf8_pathname:" + record.name;
+			else record.operands[kind - 17] = op;
 			record.pathErrors = (record.pathErrors ?? 0) & ~(1 << (kind - 17));
 		} else if (kind === 23 && size > 24) {
 			if (record.resolved === EMPTY_RESOLVED) record.resolved = [];
-			record.resolved.push({
-				path: physicalName(pathname(body.subarray(24)), privateUpper),
-				file: identity(body, 0),
-			});
+			const resolvedPath = tryPathname(body.subarray(24));
+			if (resolvedPath === undefined) record.incomplete ??= "non_utf8_pathname:" + record.name;
+			else
+				record.resolved.push({
+					path: physicalName(resolvedPath, privateUpper),
+					file: identity(body, 0),
+				});
 		} else if (kind === 22 && size >= 2) {
 			record.addressFamily = body.readUInt16LE();
 			if (record.addressFamily === 1) {
 				const end = body.indexOf(0, 2);
-				record.socket = pathname(body.subarray(2, end < 0 ? size : end));
+				const sock = tryPathname(body.subarray(2, end < 0 ? size : end));
+				if (sock === undefined) record.incomplete ??= "non_utf8_pathname:" + record.name;
+				else record.socket = sock;
+			} else {
+				const inet = classifyInetAddress(body.subarray(0, size), record.addressFamily);
+				if (inet) {
+					record.socketPort = inet.port;
+					record.socketLoopback = inet.loopback;
+					record.socketWildcard = inet.wildcard;
+				}
 			}
 		} else if (kind === 21) (record.output ??= []).push(Buffer.from(body));
 		else if (kind === 25 && !size && isExec(record.name))
@@ -740,9 +922,13 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 		) {
 			if (!record.notified) record.notified = true;
 		} else if (kind === 1 || kind === 7) {
-			const value = physicalName(pathname(body), privateUpper);
-			if (kind === 1) record.virtual = value;
-			else record.descriptorPath = value;
+			const decoded = tryPathname(body);
+			if (decoded === undefined) record.incomplete ??= "non_utf8_pathname:" + record.name;
+			else {
+				const value = physicalName(decoded, privateUpper);
+				if (kind === 1) record.virtual = value;
+				else record.descriptorPath = value;
+			}
 		} else if (kind === 4 && size === 24) {
 			if (!record.response) {
 				const flags = body.readUInt32LE(20);
@@ -788,6 +974,8 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 				if (record.name === "capget") record.capabilityTarget = body.readUInt32LE(60);
 				if (record.name === "ioctl" || record.name === "fcntl")
 					record.statusFlags = body.readUInt32LE(60);
+				if (record.name === "bind" && record.result === 0)
+					record.boundPort = body.readUInt32LE(60);
 				record.returned = true;
 				record.order = stamp;
 				if (active) complete(id, record, processReuse);
@@ -837,7 +1025,8 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 			if (failure) throw failure;
 			try {
 				const { nativeBuild, processReuse } = speculativeConfig();
-				for (const frame of executionFrames(read(), nativeBuild.domainEventBytes))
+				enqueueBatch();
+				for (let frame = nextPendingFrame(nativeBuild.domainEventBytes); frame; frame = nextPendingFrame(nativeBuild.domainEventBytes))
 					processFrame(frame, nativeBuild, processReuse);
 			} catch (error) {
 				fail(error);
@@ -849,9 +1038,9 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 			const run = (async () => {
 				try {
 					const { nativeBuild, processReuse } = speculativeConfig();
-					const chunks = [...read()];
+					enqueueBatch();
 					const slice = createEventLoopSlice();
-					for (const frame of executionFrames(chunks, nativeBuild.domainEventBytes)) {
+					for (let frame = nextPendingFrame(nativeBuild.domainEventBytes); frame; frame = nextPendingFrame(nativeBuild.domainEventBytes)) {
 						const yieldPromise = slice();
 						if (yieldPromise) await yieldPromise;
 						processFrame(frame, nativeBuild, processReuse);
@@ -879,6 +1068,8 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 			inputs.clear();
 			pins.clear();
 			inputFrames.clear();
+			pendingBatches.length = 0;
+			pendingFrames = undefined;
 		},
 	};
 	traceRecordFinalizer.register(api, accounting);
@@ -1004,6 +1195,7 @@ export interface TraceTail extends AsyncDisposable {
 	readonly seen: ReadonlyMap<string, number>;
 	readonly unsafe: boolean;
 	readonly blockingTaints?: ReadonlySet<ProvenanceTaint>;
+	readonly blockingUnsupportedSyscall?: string;
 	readonly metadataChangedPaths?: ReadonlySet<string>;
 	readonly readPaths?: ReadonlySet<string>;
 	readonly listedPaths?: ReadonlySet<string>;
@@ -1064,6 +1256,7 @@ function lookupPath(name: string, base?: string) {
 				.join("/")
 	);
 }
+const TWO_FD_COPY_CALLS = new Set(["splice", "tee", "copy_file_range"]);
 export function traceTail(
 	source: ReturnType<typeof executionRecords> | TraceTail,
 	cwd: string,
@@ -1072,6 +1265,7 @@ export function traceTail(
 		rootPid?: () => number | undefined;
 		launchPath?: string;
 		guardFilesystemSemanticsWithin?: readonly string[];
+		hermeticNetwork?: boolean;
 	} = {},
 ): TraceTail {
 	const semanticRoots = (options.guardFilesystemSemanticsWithin ?? []).map((name) => path.posix.resolve(name));
@@ -1086,7 +1280,10 @@ export function traceTail(
 	const members = new Set<number>();
 	const pending = new Set<BinaryRecord>();
 	const blockingTaints = new Set<ProvenanceTaint>();
+	let blockingUnsupportedSyscall: string | undefined;
 	const netlinkSockets = new Set<string>();
+	const liveHermetic = options.hermeticNetwork ? new HermeticNetworkTracker() : undefined;
+	const livePrivateChannels = new Set<string>();
 	const writtenPaths = new Set<string>();
 	const readPaths = new Set<string>();
 	const listedPaths = new Set<string>();
@@ -1114,6 +1311,10 @@ export function traceTail(
 		if (record.name === "descriptor_read" || record.name === "descriptor_write") {
 			const name = names.get(objectKey(record.anchors[0]) ?? "");
 			return name ? [name] : [];
+		}
+		if (TWO_FD_COPY_CALLS.has(record.name)) {
+			const dst = names.get(objectKey(record.anchors[1]) ?? "");
+			return dst ? [dst] : [];
 		}
 		if (record.name === "image")
 			return [
@@ -1147,6 +1348,7 @@ export function traceTail(
 					isStat(record.name) ||
 					isExec(record.name) ||
 					writesFile(record) ||
+					METADATA_MUTATORS.has(record.name) ||
 					record.name === "flock" ||
 					record.name === "fcntl")
 			) {
@@ -1170,6 +1372,10 @@ export function traceTail(
 	function consume(record: BinaryRecord) {
 		let current = cwds.get(record.pid);
 		if (!current) cwds.set(record.pid, (current = { value: cwd }));
+		if (record.addressFamily === 1 && record.socket && !record.socket.startsWith("/")) {
+			const resolvedSock = lookupPath(record.socket, current.value);
+			if (resolvedSock) record.socket = resolvedSock;
+		}
 		if (Array.isArray(source.journal)) record.paths = paths(record, current.value);
 		if (record.child) cwds.set(record.child, record.sharedFS ? current : { ...current });
 		const ok = record.result !== undefined && record.result >= 0;
@@ -1188,7 +1394,11 @@ export function traceTail(
 			if (key && value) names.set(key, value);
 		}
 		for (const name of record.paths ?? []) seen.set(name, Math.max(seen.get(name) ?? 0, record.at));
-		if (ok && writesFile(record) && (record.paths?.length || !endpoint(record.anchors[0]))) {
+		if (
+			ok &&
+			writesFile(record) &&
+			(record.paths?.length || !endpoint(TWO_FD_COPY_CALLS.has(record.name) ? record.anchors[1] : record.anchors[0]))
+		) {
 			writes.push({
 				paths: record.paths?.length ? record.paths : undefined,
 				at: record.at,
@@ -1229,16 +1439,27 @@ export function traceTail(
 		if (record.name === "image" && !record.broker) targetStarted = true;
 		if (targetStarted && !record.broker && !(record.result !== undefined && [-512, -513, -514, -516].includes(record.result))) {
 			if (record.incomplete) blockingTaints.add("trace_incomplete");
-			if (
-				record.unsupported ||
-				(isUnmodeledSyscall(record) && !(record.name === "io_uring_setup" && record.result === -1)) ||
-				fileIoctl(record) ||
-				(ok && unsafeCalls.has(record.name)) ||
-				(semanticRoots.length > 0 &&
-					OVERLAY_SEMANTIC_ERRNOS.includes(record.result ?? 0) &&
-					Boolean(record.paths?.some((p) => semanticRoots.some((r) => containsLogicalPath(r, p)))))
-			)
+			const unsupportedTrigger =
+				record.unsupported
+					? (record.unsupported.name ?? "unsupported")
+					: isUnmodeledSyscall(record) &&
+							!METADATA_MUTATORS.has(record.name) &&
+							!(record.name === "io_uring_setup" && record.result === -1)
+						? record.name
+						: fileIoctl(record)
+							? `ioctl:${record.args[1] ?? 0n}`
+							: ok && unsafeCalls.has(record.name) && !METADATA_MUTATORS.has(record.name)
+								? record.name
+								: semanticRoots.length > 0 &&
+										!TWO_FD_COPY_CALLS.has(record.name) &&
+										OVERLAY_SEMANTIC_ERRNOS.includes(record.result ?? 0) &&
+										Boolean(record.paths?.some((p) => semanticRoots.some((r) => containsLogicalPath(r, p))))
+									? `fs_semantics:${record.name}:${record.result}`
+									: undefined;
+			if (unsupportedTrigger) {
 				blockingTaints.add("unsupported_syscall");
+				blockingUnsupportedSyscall ??= unsupportedTrigger;
+			}
 			if (ipcCalls.has(record.name)) blockingTaints.add("ipc");
 			if (ok && record.name === "socket" && record.args[0] === 16n) {
 				const ep = endpoint(record.file);
@@ -1247,8 +1468,18 @@ export function traceTail(
 			const liveChannel = endpoint(record.anchors[0]);
 			const liveNetlink =
 				record.addressFamily === 16 || Boolean(liveChannel && netlinkSockets.has(liveChannel));
+			const liveHermeticCall =
+				liveHermetic &&
+				(record.name === "bind" ||
+					record.name === "listen" ||
+					record.name === "accept" ||
+					record.name === "accept4" ||
+					record.name === "connect")
+					? liveHermetic.classify(record, livePrivateChannels) === "hermetic"
+					: false;
 			if (
 				!liveNetlink &&
+				!liveHermeticCall &&
 				(((record.name === "connect" ||
 					record.name === "bind" ||
 					record.name === "sendto" ||
@@ -1350,6 +1581,9 @@ export function traceTail(
 		writes,
 		seen,
 		blockingTaints,
+		get blockingUnsupportedSyscall() {
+			return blockingUnsupportedSyscall;
+		},
 		metadataChangedPaths,
 		readPaths,
 		listedPaths,
@@ -1434,7 +1668,7 @@ const LINUX_ERRNO_ENODATA = -61;
 const LINUX_ERRNO_EOPNOTSUPP = -95;
 const READONLY_XATTR_SYSCALLS = new Set(["getxattr", "lgetxattr", "fgetxattr", "listxattr", "llistxattr", "flistxattr"]);
 const unmodeled = new Set(
-	"splice tee fgetxattr flistxattr fremovexattr fsetxattr getxattr lgetxattr listxattr llistxattr lremovexattr lsetxattr removexattr setxattr".split(
+	"fgetxattr flistxattr fremovexattr fsetxattr getxattr lgetxattr listxattr llistxattr lremovexattr lsetxattr removexattr setxattr".split(
 		" ",
 	),
 );
@@ -1453,14 +1687,8 @@ function isUnmodeledSyscall(record: BinaryRecord): boolean {
 		}
 		return true;
 	}
-	if (record.name === "splice" || record.name === "tee") {
-		if (
-			record.result !== undefined &&
-			(record.result < 0 ||
-				(record.result === 0 && Boolean(record.paths?.length) && record.paths!.every((p) => discardDevices.has(p))))
-		) {
-			return false;
-		}
+	if (METADATA_MUTATORS.has(record.name) && record.result !== undefined && record.result < 0) {
+		return false;
 	}
 	return unmodeled.has(record.name) || (record.name === "fallocate" && (record.args[1] ?? 0n) !== 0n);
 }
@@ -1727,6 +1955,7 @@ export async function observeExecution(
 	const privateChannels = new Set<string>();
 	const unconnectedSockets = new Set<string>();
 	const netlinkSockets = new Set<string>();
+	const hermeticNet = options.hermeticNetwork ? new HermeticNetworkTracker() : undefined;
 	const opened = new Map<string, string | undefined>();
 	const openedPaths = new Set<string>();
 	const createdDirs = new Set<string>();
@@ -1797,10 +2026,61 @@ export async function observeExecution(
 		}
 		const fd = Number(BigInt.asIntN(32, args[0] ?? 0n));
 		const file = anchors[0];
+		if (TWO_FD_COPY_CALLS.has(name)) {
+			const src = anchors[0];
+			const dst = anchors[1];
+			if (ok) {
+				const srcEp = endpoint(src);
+				if (srcEp) {
+					const srcDest = options.outputEndpoints?.indexOf(srcEp) ?? -1;
+					if (!privateChannels.has(srcEp) && srcDest < 0)
+						taints.add((src!.mode & 0xf000) === 0xc000 ? "network" : "ipc");
+				} else if (src && (src.mode & 0xf000) === 0x8000) {
+					const srcPath = opened.get(objectKey(src) ?? "");
+					if (!srcPath) taints.add("untracked_fd");
+					else if (!ephemeral?.has(srcPath)) add(srcPath, "input");
+				}
+				const dstEp = endpoint(dst);
+				if (dstEp) {
+					const dstDest = options.outputEndpoints?.indexOf(dstEp) ?? -1;
+					if (dstDest >= 0) {
+						if (options.captureOutput && result > 0) incomplete.add("output_bytes_unproven");
+					} else if (!privateChannels.has(dstEp)) {
+						taints.add((dst!.mode & 0xf000) === 0xc000 ? "network" : "ipc");
+					}
+				} else if (result > 0) {
+					const dstPath = opened.get(objectKey(dst) ?? "") ?? record.paths?.[0];
+					if (!dstPath) {
+						taints.add("untracked_fd");
+						incomplete.add("unresolved_fd_write");
+					} else {
+						const minor = discardDevices.get(dstPath);
+						let isDiscard = false;
+						if (
+							dst &&
+							(dst.mode & 0xf000) === 0x2000 &&
+							minor !== undefined &&
+							speculativeConfig().processReuse.stableDevices.includes(dstPath)
+						) {
+							if (!sinks.has(dstPath)) sinks.set(dstPath, await lstat(dstPath, { bigint: true }).catch(() => undefined));
+							const stat = sinks.get(dstPath);
+							isDiscard = Boolean(
+								stat?.isCharacterDevice() && stat.rdev === linuxDevice(1n, minor) && sameKernelFile(dst, stat),
+							);
+						}
+						if (!isDiscard) mutation(dstPath);
+					}
+				}
+			}
+			continue;
+		}
 		// A broker can confirm an earlier open after a live reader has consumed the fd use.
 		const writes = writesFile(record);
 		const bound =
-			writes && !isOpen(name) && !record.operands.some(Boolean) && opened.get(objectKey(file) ?? "");
+			(writes || METADATA_MUTATORS.has(name)) &&
+			!isOpen(name) &&
+			!record.operands.some(Boolean) &&
+			opened.get(objectKey(file) ?? "");
 		const paths = record.paths?.length || !bound ? record.paths : [bound];
 		if (
 			ok &&
@@ -1923,9 +2203,17 @@ export async function observeExecution(
 				Boolean(channel && netlinkSockets.has(channel)) ||
 				((name === "bind" || name === "connect" || name === "sendto" || name === "sendmsg") &&
 					record.addressFamily === 16);
+			const isHermeticLoopback =
+				hermeticNet &&
+				(name === "bind" || name === "listen" || name === "accept" || name === "accept4" || name === "connect")
+					? hermeticNet.classify(record, privateChannels) === "hermetic"
+					: false;
+			if (name === "bind" && record.addressFamily === 1 && record.socket?.startsWith("/") && (result === -2 || result === -20)) {
+				add(record.socket, "input", result === -2 ? "ENOENT" : "ENOTDIR");
+			}
 			if (isOptionProbe) {
 				/* Probing/configuring an unconnected socket descriptor performs no network communication. */
-			} else if (isNetlink) {
+			} else if (isNetlink || isHermeticLoopback) {
 				taints.add("confinement_observation");
 			} else if (
 				!(name === "socketpair" && args[0] === 1n) &&
@@ -2035,8 +2323,12 @@ export async function observeExecution(
 				((name === "prlimit64" || name === "getrlimit") && args[name === "prlimit64" ? 1 : 0] === 4n && ok))
 		)
 			taints.add("confinement_observation");
+		const ephemeralXattr =
+			METADATA_MUTATORS.has(name) &&
+			ok &&
+			Boolean(paths?.length && paths.every((target) => ephemeral?.has(target)));
 		if (
-			isUnmodeledSyscall(record) ||
+			(isUnmodeledSyscall(record) && !ephemeralXattr) ||
 			(name === "fallocate" &&
 				ok &&
 				!(
@@ -2249,11 +2541,12 @@ export async function observeExecution(
 	const relatimeMetadataFallbacks: Record<string, Sha256Digest> = {};
 	const hasRelatimeFallbacks = () => Object.keys(relatimeMetadataFallbacks).length > 0;
 	const metadataPaths: Extract<ObservedProcessPath, { role: "metadata" }>[] = [];
-	for (const { atimeNs: _a, nonAtimeDigest, relatimeArmed, ...entry } of metadata.values()) {
+	for (const { relatimeArmed, ...entry } of metadata.values()) {
+		const { atimeNs: _a, nonAtimeDigest, ...baseEntry } = entry;
 		if (relatimeArmed && nonAtimeDigest && (openedPaths.has(entry.path) || listed.has(entry.path))) {
 			taints.add("clock");
 			metadataPaths.push({
-				...entry,
+				...baseEntry,
 				digest: nonAtimeDigest,
 				fields: (entry.fields ?? FILESYSTEM_OBSERVATION_FIELDS).filter((field) => field !== "atimeNs"),
 			});
@@ -2296,6 +2589,9 @@ export async function observeExecution(
 		written: [...written].sort(),
 		external: [...external].sort(),
 		locks: [...locks].map(([path, exclusive]) => ({ path, exclusive })),
+		...(hermeticNet?.fixedPorts.size
+			? { hermeticFixedPorts: [...hermeticNet.fixedPorts].sort((a, b) => a - b) }
+			: {}),
 	};
 }
 

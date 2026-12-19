@@ -1,8 +1,11 @@
 #define _GNU_SOURCE
 #include "linux-execution-domain.h"
 #include <dirent.h>
+#include <linux/audit.h>
 #include <linux/capability.h>
+#include <linux/filter.h>
 #include <linux/prctl.h>
+#include <linux/seccomp.h>
 #ifndef PI_SPEC_AUTHORITY_ONLY
 #define PI_SPEC_AUTHORITY_ONLY 0
 #endif
@@ -15,6 +18,7 @@
 #include <linux/kcmp.h>
 #include <linux/mount.h>
 #include <linux/openat2.h>
+#include <net/if.h>
 #include <poll.h>
 #include <pthread.h>
 #include <sched.h>
@@ -24,6 +28,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/auxv.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/prctl.h>
@@ -2160,7 +2165,7 @@ fatal:
   return 125;
 }
 
-static int execute_stdio(char *route, char **command, int closed_input) {
+static int prepare_stdio(char *route, int closed_input) {
   int output_flags[2] = {-1, -1};
   /* ",<stdout>,<stderr>": status flags the target's outputs carry natively,
    * its parent's own (make's O_APPEND). */
@@ -2216,11 +2221,274 @@ static int execute_stdio(char *route, char **command, int closed_input) {
     if (setrlimit(RLIMIT_STACK, &limit) < 0)
       return 70;
   }
+  return 0;
+}
+
+static int execute_stdio(char *route, char **command, int closed_input) {
+  int err = prepare_stdio(route, closed_input);
+  if (err)
+    return err;
   char *executable = command[1];
   command[1] = command[0];
   execv(executable, command + 1);
   return errno == ENOENT ? 127 : 126;
 }
+
+#if !PI_SPEC_AUTHORITY_ONLY
+#ifndef SYS_landlock_create_ruleset
+#define SYS_landlock_create_ruleset 444
+#endif
+#ifndef SYS_landlock_add_rule
+#define SYS_landlock_add_rule 445
+#endif
+#ifndef SYS_landlock_restrict_self
+#define SYS_landlock_restrict_self 446
+#endif
+#define PI_LANDLOCK_CREATE_RULESET_VERSION (1U << 0)
+#define PI_LANDLOCK_RULE_PATH_BENEATH 1
+
+struct pi_landlock_ruleset_attr {
+  uint64_t handled_access_fs;
+  uint64_t handled_access_net;
+};
+struct pi_landlock_path_beneath_attr {
+  uint64_t allowed_access;
+  int32_t parent_fd;
+} __attribute__((packed));
+
+static int ns_read_str(const char *buf, size_t max_bytes, size_t *pos, const char **out) {
+  if (*pos >= max_bytes)
+    return -1;
+  size_t len = strnlen(buf + *pos, max_bytes - *pos);
+  if (*pos + len >= max_bytes)
+    return -1;
+  *out = buf + *pos;
+  *pos += len + 1;
+  return 0;
+}
+
+static int apply_ns_landlock(const char *const *writables, unsigned writable_count) {
+  long abi = syscall(SYS_landlock_create_ruleset, NULL, 0, PI_LANDLOCK_CREATE_RULESET_VERSION);
+  if (abi < 1)
+    return -1;
+  uint64_t fs_all = 0x1fffULL;
+  if (abi >= 2)
+    fs_all |= (1ULL << 13); /* REFER */
+  if (abi >= 3)
+    fs_all |= (1ULL << 14); /* TRUNCATE */
+  uint64_t fs_ro = 0x0001ULL | 0x0004ULL | 0x0008ULL; /* EXECUTE | READ_FILE | READ_DIR */
+  uint64_t fs_non_dir = fs_all & (0x0001ULL | 0x0002ULL | 0x0004ULL | (1ULL << 14));
+  struct pi_landlock_ruleset_attr attr = {
+      .handled_access_fs = fs_all,
+      .handled_access_net = 0ULL, /* Network isolation is enforced by CLONE_NEWNET with private lo only. */
+  };
+  size_t attr_size = sizeof(attr.handled_access_fs);
+  int ruleset = (int)syscall(SYS_landlock_create_ruleset, &attr, attr_size, 0);
+  if (ruleset < 0)
+    return -1;
+  int root_fd = open("/", O_PATH | O_CLOEXEC);
+  if (root_fd < 0) {
+    close(ruleset);
+    return -1;
+  }
+  struct pi_landlock_path_beneath_attr root_rule = {.allowed_access = fs_ro, .parent_fd = root_fd};
+  int err = (int)syscall(SYS_landlock_add_rule, ruleset, PI_LANDLOCK_RULE_PATH_BENEATH,
+                         &root_rule, 0);
+  close(root_fd);
+  if (err < 0) {
+    close(ruleset);
+    return -1;
+  }
+  for (unsigned i = 0; i < writable_count; i++) {
+    if (!writables[i] || !writables[i][0])
+      continue;
+    int fd = open(writables[i], O_PATH | O_CLOEXEC);
+    if (fd < 0)
+      continue;
+    struct stat st;
+    if (fstat(fd, &st) == 0) {
+      struct pi_landlock_path_beneath_attr rule = {
+          .allowed_access = S_ISDIR(st.st_mode) ? fs_all : fs_non_dir,
+          .parent_fd = fd,
+      };
+      (void)syscall(SYS_landlock_add_rule, ruleset, PI_LANDLOCK_RULE_PATH_BENEATH, &rule, 0);
+    }
+    close(fd);
+  }
+  if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0) {
+    close(ruleset);
+    return -1;
+  }
+  err = (int)syscall(SYS_landlock_restrict_self, ruleset, 0);
+  close(ruleset);
+  return err < 0 ? -1 : 0;
+}
+
+static int bring_up_loopback(void) {
+  int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+  if (fd < 0)
+    return -1;
+  struct ifreq ifr;
+  memset(&ifr, 0, sizeof(ifr));
+  snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "lo");
+  int ok = ioctl(fd, SIOCGIFFLAGS, &ifr) == 0;
+  if (ok) {
+    ifr.ifr_flags |= IFF_UP | IFF_RUNNING;
+    ok = ioctl(fd, SIOCSIFFLAGS, &ifr) == 0;
+  }
+  close(fd);
+  return ok ? 0 : -1;
+}
+
+static int apply_ns_seccomp(void) {
+#if defined(__x86_64__)
+  struct sock_filter filter[] = {
+      BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (unsigned)offsetof(struct seccomp_data, arch)),
+      BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_X86_64, 0, 4),
+      BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (unsigned)offsetof(struct seccomp_data, nr)),
+      BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 425 /* io_uring_setup */, 3, 0),
+      BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 426 /* io_uring_enter */, 2, 0),
+      BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 427 /* io_uring_register */, 1, 0),
+      BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+      BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),
+  };
+  struct sock_fprog prog = {
+      .len = (unsigned short)(sizeof(filter) / sizeof(filter[0])),
+      .filter = filter,
+  };
+  return prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog) < 0 ? -1 : 0;
+#else
+  return 0;
+#endif
+}
+
+static int execute_domain_ns(const char *id_str, const char *socket_path, const char *spec_path,
+                             char **command) {
+  char *end;
+  errno = 0;
+  unsigned long long id = strtoull(id_str, &end, 10);
+  if (!id || errno || *end || strspn(id_str, "0123456789") != strlen(id_str))
+    return 64;
+  int sfd = open(spec_path, O_RDONLY | O_CLOEXEC);
+  if (sfd < 0)
+    return 70;
+  struct stat st;
+  if (fstat(sfd, &st) || st.st_size < 4 ||
+      (size_t)st.st_size > (size_t)PI_DOMAIN_VALUES * 8 + 16384) {
+    close(sfd);
+    return 64;
+  }
+  size_t total = (size_t)st.st_size;
+  char *buf = malloc(total + 1);
+  if (!buf) {
+    close(sfd);
+    return 70;
+  }
+  size_t got = 0;
+  while (got < total) {
+    ssize_t n = read(sfd, buf + got, total - got);
+    if (n <= 0) {
+      if (n < 0 && errno == EINTR)
+        continue;
+      free(buf);
+      close(sfd);
+      return 70;
+    }
+    got += (size_t)n;
+  }
+  close(sfd);
+  buf[total] = '\0';
+  uint32_t payload_len = 0;
+  memcpy(&payload_len, buf, 4);
+  if (!payload_len || 4 + (size_t)payload_len > total ||
+      payload_len > (size_t)PI_DOMAIN_VALUES * 8) {
+    free(buf);
+    return 64;
+  }
+  const char *payload = buf + 4;
+  const char *tail = buf + 4 + payload_len;
+  size_t tail_len = total - (4 + (size_t)payload_len);
+  size_t tpos = 0;
+  const char *cwd = NULL, *wcount_str = NULL;
+  if (ns_read_str(tail, tail_len, &tpos, &cwd) ||
+      ns_read_str(tail, tail_len, &tpos, &wcount_str)) {
+    free(buf);
+    return 64;
+  }
+  unsigned long wcount = strtoul(wcount_str, NULL, 10);
+  if (wcount > 64) {
+    free(buf);
+    return 64;
+  }
+  const char *writables[64];
+  for (unsigned long i = 0; i < wcount; i++) {
+    if (ns_read_str(tail, tail_len, &tpos, &writables[i])) {
+      free(buf);
+      return 64;
+    }
+  }
+  int ns_channel = pi_domain_connect(socket_path);
+  if (ns_channel < 0) {
+    free(buf);
+    return 70;
+  }
+  if (unshare(CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWNET) < 0) {
+    close(ns_channel);
+    free(buf);
+    return 70;
+  }
+  struct pi_domain_packet setup = {
+      .operation = PI_DOMAIN_NS_SETUP,
+      .count = (unsigned)((payload_len + 7) / 8),
+      .domain = id,
+  };
+  memset(setup.values, 0, setup.count * 8);
+  memcpy(setup.values, payload, payload_len);
+  int setup_rc = pi_domain_exchange_fd(ns_channel, &setup);
+  close(ns_channel);
+  if (setup_rc || bring_up_loopback() < 0) {
+    free(buf);
+    return 70;
+  }
+  if (chdir(cwd) < 0) {
+    free(buf);
+    return 70;
+  }
+  struct rlimit zero_core = {.rlim_cur = 0, .rlim_max = 0};
+  (void)setrlimit(RLIMIT_CORE, &zero_core);
+  (void)prctl(PR_SET_THP_DISABLE, 1, 0, 0, 0);
+  if (apply_ns_landlock(writables, (unsigned)wcount) < 0 || apply_ns_seccomp() < 0) {
+    free(buf);
+    return 70;
+  }
+  int direct_exec = command[0] && (!strcmp(command[0], "--exec") || !strcmp(command[0], "--exec-closed-input"));
+  if (direct_exec) {
+    if (!command[1] || !command[2] || !command[3]) {
+      free(buf);
+      return 64;
+    }
+    int stdio_err = prepare_stdio(command[1], !strcmp(command[0], "--exec-closed-input"));
+    if (stdio_err) {
+      free(buf);
+      return stdio_err;
+    }
+  }
+  struct pi_domain_packet join = {.operation = PI_DOMAIN_JOIN, .domain = id};
+  if (pi_domain_exchange(socket_path, &join)) {
+    free(buf);
+    return 70;
+  }
+  free(buf);
+  if (direct_exec) {
+    char *executable = command[3];
+    command[3] = command[2];
+    execv(executable, command + 3);
+    return errno == ENOENT ? 127 : 126;
+  }
+  execvp(command[0], command);
+  return errno == ENOENT ? 127 : 126;
+}
+#endif
 
 int main(int argc, char **argv) {
   int observing =
@@ -2265,6 +2533,10 @@ int main(int argc, char **argv) {
     execvp(argv[4], argv + 4);
     return 127;
   }
+#if !PI_SPEC_AUTHORITY_ONLY
+  if (argc >= 6 && !strcmp(argv[1], "--execution-domain-ns"))
+    return execute_domain_ns(argv[2], argv[3], argv[4], argv + 5);
+#endif
   if (argc == 2 && !strcmp(argv[1], "--probe-observation")) {
     struct process_credentials credentials;
     unsigned long long extra = 1ULL << CAP_SYS_PTRACE;

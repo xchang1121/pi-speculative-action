@@ -840,7 +840,6 @@ test("observeExecution marks stat on a parent directory after child mutation as 
 	};
 	const obs = await observeExecution(fakeTrace, "/bin/sh", root, {
 		execution: { pid: 42, start: 0 },
-		roots: [root],
 	});
 	const subMeta = obs.paths.find((entry) => entry.role === "metadata" && entry.path === "/work/repo/sub");
 	expect(subMeta).toBeDefined();
@@ -888,18 +887,92 @@ test.skipIf(process.platform !== "linux")(
 			try {
 				const out = JSON.stringify((dotdot as any).output);
 				expect(out).toContain("No such file or directory");
-				const v = await dotdot.validate();
+				const v = await dotdot.validate!();
 				expect(v.status, JSON.stringify(v)).toBe("valid");
 			} finally {
 				await dotdot.dispose();
 			}
 			const childDir = await runRaw("mkdir -p sub/out && stat sub >/dev/null", "dotdot-2");
 			try {
-				const v = await childDir.validate();
+				const v = await childDir.validate!();
 				expect(v.status, JSON.stringify(v)).toBe("valid");
 			} finally {
 				await childDir.dispose();
 			}
+			const symAndLoopback = await runRaw(
+				`ln -s WORKSPACE_MARKER marker_link && python3 -c 'import http.server, threading, urllib.request
+class H(http.server.BaseHTTPRequestHandler):
+  def do_GET(self): self.send_response(200); self.end_headers(); self.wfile.write(b"ok")
+  def log_message(self, *a): pass
+s = http.server.HTTPServer(("127.0.0.1", 0), H)
+t = threading.Thread(target=s.handle_request); t.start()
+assert urllib.request.urlopen(f"http://127.0.0.1:{s.server_port}/").read() == b"ok"
+t.join()'`,
+				"dotdot-3",
+			);
+			try {
+				const v = await symAndLoopback.validate!();
+				expect(v.status, JSON.stringify(v)).toBe("valid");
+			} finally {
+				await symAndLoopback.dispose();
+			}
 		});
 	},
 );
+
+test("non-UTF-8 POSIX pathnames fail-closed per record without crashing trace decoding, and hermetic CLONE_NEWNET allows self-bound loopback only", async () => {
+	// 1. Non-UTF-8 pathname marks only the affected process incomplete without aborting traceTail
+	{
+		const { frame, tail, begin, finish, image, forkChild, exit } = executionTrace();
+		image("/tools/parent");
+		forkChild(102, 41);
+		image("/tools/clean", 102);
+		finish(begin(257, 0x1021, [-100, 0, 0], ["/work/ok"], 0, 102), 3, 102, 50, 0x8000);
+		exit(102);
+		const badOpen = begin(257, 0x1021, [-100, 0, 0], []);
+		frame(17, badOpen, Buffer.from([0x2f, 0x74, 0x6d, 0x70, 0x2f, 0xff, 0x00]));
+		finish(badOpen, -2);
+		exit();
+		const parentObs = await observeExecution(tail, "/tools/parent", "/work");
+		expect(parentObs.complete).toBe(false);
+		expect(parentObs.incompleteReasons.some((r) => r.startsWith("non_utf8_pathname:"))).toBe(true);
+		const childObs = await observeExecution(tail, "/tools/clean", "/work", { execution: { pid: 102, start: 0 } });
+		expect(childObs.complete, childObs.incompleteReasons.join(",")).toBe(true);
+	}
+	// 2. Hermetic CLONE_NEWNET: self-bound loopback avoids network taint, unbound/external still taints network
+	{
+		const { frame, tail, begin, finish, image, exit } = executionTrace();
+		image("/tools/server");
+		const srv = begin(41, 1, [2, 1, 0], []);
+		finish(srv, 6, 101, 41, 0xc000);
+		const bind = begin(49, 0x1001, [6], [], 41);
+		frame(22, bind, Buffer.from([2, 0, 0x1f, 0x90, 127, 0, 0, 1])); // 127.0.0.1:8080
+		const bindRet = Buffer.alloc(64);
+		bindRet.writeBigInt64LE(0n, 0);
+		bindRet.writeInt32LE(-1, 56);
+		bindRet.writeUInt32LE(8080, 60);
+		frame(20, bind, bindRet);
+		finish(begin(50, 0x1001, [6, 128], [], 41), 0); // listen
+		const cli = begin(41, 1, [2, 1, 0], []);
+		finish(cli, 7, 101, 42, 0xc000);
+		const conn = begin(42, 0x1001, [7], [], 42);
+		frame(22, conn, Buffer.from([2, 0, 0x1f, 0x90, 127, 0, 0, 1])); // 127.0.0.1:8080
+		finish(conn, 0);
+		exit();
+		const obs = await observeExecution(tail, "/tools/server", "/work", { hermeticNetwork: true });
+		expect(obs.taints).not.toContain("network");
+		expect(obs.hermeticFixedPorts).toEqual([8080]);
+	}
+	{
+		const { frame, tail, begin, finish, image, exit } = executionTrace();
+		image("/tools/unbound");
+		const cli = begin(41, 1, [2, 1, 0], []);
+		finish(cli, 7, 101, 43, 0xc000);
+		const conn = begin(42, 0x1001, [7], [], 43);
+		frame(22, conn, Buffer.from([2, 0, 0x27, 0x0f, 127, 0, 0, 1])); // 127.0.0.1:9999 (never bound!)
+		finish(conn, -115);
+		exit();
+		const obs = await observeExecution(tail, "/tools/unbound", "/work", { hermeticNetwork: true });
+		expect(obs.taints).toContain("network");
+	}
+});

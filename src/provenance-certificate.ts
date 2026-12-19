@@ -95,6 +95,12 @@ export type DynamicDependency =
 			readonly path: string;
 			readonly exclusive: boolean;
 	  }
+	/** A fixed loopback/wildcard port bound inside a hermetic CLONE_NEWNET: must be free on host. */
+	| {
+			readonly kind: "free_port";
+			readonly path: string;
+			readonly port: number;
+	  }
 	| {
 			readonly kind: "file";
 			readonly path: string;
@@ -154,7 +160,12 @@ export type WorkspaceEffectState =
 	  }
 	| ({
 			readonly kind: "directory";
-	  } & WorkspaceDirectoryState);
+	  } & WorkspaceDirectoryState)
+	| {
+			readonly kind: "symlink";
+			readonly target: string;
+			readonly targetDigest: Sha256Digest;
+	  };
 export type OrderedEffectEvent =
 	| {
 			readonly sequence: number;
@@ -349,6 +360,8 @@ export function dependencyPathsetKey(certificate: DynamicDependencyCertificate):
 					return identity;
 				case "lock":
 					return { ...identity, exclusive: dependency.exclusive };
+				case "free_port":
+					return { ...identity, port: dependency.port };
 				case "metadata":
 					return {
 						...identity,
@@ -722,6 +735,8 @@ function validDependencyFields(dependency: DynamicDependency): boolean {
 			);
 		case "lock":
 			return typeof dependency.exclusive === "boolean";
+		case "free_port":
+			return isSafeCount(dependency.port, 1, 65535);
 		case "symlink":
 			return (
 				!!dependency.target && !dependency.target.includes("\0") && isSha256Digest(dependency.targetDigest)
@@ -870,6 +885,16 @@ function normalizeWorkspaceEffectState(
 	artifactSizes: Map<Sha256Digest, number>,
 ): WorkspaceEffectState {
 	if (state.kind === "absent") return { kind: "absent" };
+	if (state.kind === "symlink") {
+		if (
+			typeof state.target !== "string" ||
+			state.target.length === 0 ||
+			state.target.includes("\0") ||
+			state.targetDigest !== sha256Digest(state.target)
+		)
+			throw new Error("invalid symlink effect state");
+		return { kind: "symlink", target: state.target, targetDigest: state.targetDigest };
+	}
 	if (!isSafeCount(state.mode, 0, 0o777)) throw new Error("invalid workspace effect mode");
 	if (state.kind === "file" && state.modified !== undefined && !/^(?:0|[1-9]\d{0,19})$/.test(state.modified))
 		throw new Error("invalid workspace effect time");
