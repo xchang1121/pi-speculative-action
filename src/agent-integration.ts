@@ -724,6 +724,7 @@ function assembleAgentExecutionHost(
 		Map<string, { input: string; run: Promise<SpeculativeRun<ToolSettlement> | undefined> }>
 	>();
 	const completedPreviews = new WeakMap<GeneratorTurn, Map<string, CompletedCall>>();
+	const previewKeys = new WeakMap<GeneratorTurn, ActionKey[]>();
 	const previewWrite = new WeakMap<GeneratorTurn, Promise<string | undefined>>();
 	const controllers = new WeakMap<GeneratorTurn, AbortController>();
 	let currentSettings: SpeculativeActionSettings = {
@@ -1189,6 +1190,24 @@ function assembleAgentExecutionHost(
 				calls.set(call, { tool, turnID, binding, prediction, rejections: [] });
 				const effect = actionSemantics.effect(key) ?? "unbounded";
 				const after = effect !== "observation" ? (opts.previousWrite ?? opts.after) : opts.after;
+				if (preview && effect !== "observation" && !after) {
+					let seenKeys = previewKeys.get(turn);
+					if (!seenKeys) previewKeys.set(turn, (seenKeys = []));
+					seenKeys.push(key);
+					for (const [id, p] of [...predictions]) {
+						if (
+							p.turnID === turnID &&
+							p.state.kind === "running" &&
+							(p.prediction.horizon ?? 0) === 0 &&
+							!p.after &&
+							(actionSemantics.effect(p.key) ?? "unbounded") !== "observation" &&
+							!seenKeys.some((target) => actionKeyMatch(p.key, target))
+						) {
+							p.refuted?.abort();
+							void releaseRun(id);
+						}
+					}
+				}
 				const runSignal = opts.signal ? (external ? AbortSignal.any([opts.signal, external]) : opts.signal) : external;
 				const run = measured(call, () =>
 					local && session === local

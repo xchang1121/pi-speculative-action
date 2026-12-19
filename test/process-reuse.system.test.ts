@@ -1199,6 +1199,45 @@ test.skipIf(process.platform !== "linux")(
 			} finally {
 				await rm(existingTmpDir, { recursive: true, force: true }).catch(() => undefined);
 			}
+
+			// 8. Ephemeral /tmp writes followed by stat("/tmp") in the same or a subsequent child process must not
+			//    fail with metadata_after_write or stale /tmp mtime from the private mount-namespace overlay.
+			const b8a = await runSpec(
+				`python3 -c 'import os, tempfile; p=tempfile.mkdtemp(dir="/tmp"); os.rmdir(p); os.stat("/tmp")'`,
+				"spec-tmp-stat-after-mkdtemp",
+			);
+			try {
+				expect(b8a.output?.isError, JSON.stringify(b8a.output)).toBe(false);
+				const v8a = await b8a.validate!();
+				expect(v8a.status, JSON.stringify(v8a)).toBe("valid");
+			} finally {
+				await b8a.dispose();
+			}
+			const b8b = await runSpec(
+				`python3 -c 'import os, tempfile; p=tempfile.mkdtemp(dir="/tmp"); os.rmdir(p)' && python3 -c 'import os; os.stat("/tmp")'`,
+				"spec-tmp-stat-in-next-child",
+			);
+			try {
+				expect(b8b.output?.isError, JSON.stringify(b8b.output)).toBe(false);
+				const v8b = await b8b.validate!();
+				expect(v8b.status, JSON.stringify(v8b)).toBe("valid");
+			} finally {
+				await b8b.dispose();
+			}
+
+			// 9. Parallel children writing workspace files inside an enclosing shell pipeline must not leak an
+			//    isolated child's pipe taint:ipc into the enclosing command whose own trace owns the pipeline.
+			const b9 = await runSpec(
+				`(python3 -c 'open("p1.txt","w").write("a")' & python3 -c 'open("p2.txt","w").write("b")' & wait; echo done) | cat`,
+				"spec-parallel-pipeline-no-ipc-leak",
+			);
+			try {
+				expect(b9.output?.isError, JSON.stringify(b9.output)).toBe(false);
+				const v9 = await b9.validate!();
+				expect(v9.status, JSON.stringify(v9)).toBe("valid");
+			} finally {
+				await b9.dispose();
+			}
 		});
 	},
 );

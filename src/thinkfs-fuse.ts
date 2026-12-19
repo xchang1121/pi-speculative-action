@@ -557,6 +557,7 @@ function createThinkfsBranchDeltaTracker(input: {
 						for (const p of paths) deltaPaths.add(p);
 					}
 					if (rec.edits?.length) {
+						const removedDirPaths = new Map<number, string>();
 						for (const edit of rec.edits) {
 							const parentPaths = resolvePaths(edit.parent);
 							if (!parentPaths || parentPaths.size === 0) {
@@ -578,8 +579,16 @@ function createThinkfsBranchDeltaTracker(input: {
 									fallbackOnly = true;
 									return fallbackToCli();
 								}
+								if (knownDirs.has(edit.before) && childPaths.length === 1) {
+									removedDirPaths.set(edit.before, childPaths[0]!);
+								}
 								for (const cp of childPaths) beforePaths.delete(cp);
-								if (beforePaths.size === 0) materialized.delete(edit.before);
+								if (beforePaths.size === 0) {
+									materialized.delete(edit.before);
+								} else if (!knownDirs.has(edit.before)) {
+									// POSIX unlink() updates st_nlink/st_ctime on all remaining hardlink siblings.
+									for (const sibling of beforePaths) deltaPaths.add(sibling);
+								}
 							}
 							if (typeof edit.after === "number") {
 								const afterPaths = resolvePaths(edit.after);
@@ -587,12 +596,38 @@ function createThinkfsBranchDeltaTracker(input: {
 									fallbackOnly = true;
 									return fallbackToCli();
 								}
-								// Moving a directory that may already have unenumerated children requires CLI diff to list descendants.
-								if (knownDirs.has(edit.after) && (edit.after <= baseCount || afterPaths.size > 0)) {
-									fallbackOnly = true;
-									return fallbackToCli();
+								if (knownDirs.has(edit.after)) {
+									const movedFrom = removedDirPaths.get(edit.after);
+									// Moving a baseline or multi-path directory requires CLI diff to enumerate descendants.
+									if (edit.after <= baseCount || afterPaths.size > 0 || (movedFrom !== undefined && childPaths.length !== 1)) {
+										fallbackOnly = true;
+										return fallbackToCli();
+									}
+									if (movedFrom !== undefined) {
+										const movedTo = childPaths[0]!;
+										const oldPrefix = `${movedFrom}/`;
+										const newPrefix = `${movedTo}/`;
+										for (const trackedPaths of inoToPaths.values()) {
+											const remapped: string[] = [];
+											for (const tracked of trackedPaths) {
+												if (!tracked.startsWith(oldPrefix)) continue;
+												remapped.push(tracked);
+											}
+											for (const oldPath of remapped) {
+												const newPath = `${newPrefix}${oldPath.slice(oldPrefix.length)}`;
+												trackedPaths.delete(oldPath);
+												trackedPaths.add(newPath);
+												deltaPaths.add(oldPath);
+												deltaPaths.add(newPath);
+											}
+										}
+									}
 								}
 								for (const cp of childPaths) afterPaths.add(cp);
+								if (!knownDirs.has(edit.after) && afterPaths.size > 1) {
+									// POSIX link() updates st_nlink/st_ctime on all hardlink siblings sharing the inode.
+									for (const sibling of afterPaths) deltaPaths.add(sibling);
+								}
 								newlyTouchedInos.add(edit.after);
 							}
 							for (const cp of childPaths) deltaPaths.add(cp);

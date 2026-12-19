@@ -61,6 +61,8 @@ export interface ExecutionObservation {
 	readonly written?: readonly string[];
 	/** Paths outside the workspace it wrote, which a private branch took. */
 	readonly external?: readonly string[];
+	/** Parent directories outside the workspace mutated by persistent or ephemeral writes. */
+	readonly externalWrittenParents?: readonly string[];
 	/** Locks it took without waiting, or found free: each holds while no one else holds one. */
 	readonly locks?: readonly {
 		readonly path: string;
@@ -278,12 +280,13 @@ function isSelfRelatimeAdvance(
 	selfOpened: boolean,
 ): boolean {
 	return (
-		selfOpened &&
 		before.nonAtimeDigest !== undefined &&
 		before.nonAtimeDigest === after.nonAtimeDigest &&
 		before.atimeNs !== undefined &&
 		after.atimeNs !== undefined &&
-		after.atimeNs > before.atimeNs
+		after.atimeNs > before.atimeNs &&
+		// Linux fs/inode.c relatime_need_update(): updates atime if atime <= mtime/ctime (selfOpened) or >= 24h old.
+		(selfOpened || after.atimeNs - before.atimeNs >= 86_400_000_000_000n)
 	);
 }
 const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
@@ -1475,9 +1478,7 @@ export function traceTail(
 				) {
 					const lockTarget = record.paths?.[0];
 					const localToExecution = Boolean(
-						lockTarget &&
-							(writtenPaths.has(lockTarget) ||
-								semanticRoots.some((r) => containsLogicalPath(r, lockTarget))),
+						lockTarget && semanticRoots.some((r) => containsLogicalPath(r, lockTarget)),
 					);
 					if (!lockTarget) blockingTaints.add("ipc");
 					else if (!localToExecution) lockConflictPaths.add(lockTarget);
@@ -2705,6 +2706,10 @@ export async function observeExecution(
 		...(hasRelatimeFallbacks() ? { relatimeMetadataFallbacks } : {}),
 		written: [...written].sort(),
 		external: [...external].sort(),
+		...(() => {
+			const parents = [...writtenParents].filter((dir) => dir.startsWith("/") && relative(dir) === undefined).sort();
+			return parents.length ? { externalWrittenParents: parents } : {};
+		})(),
 		locks: [...locks].map(([path, exclusive]) => ({ path, exclusive })),
 		...(hermeticNet?.fixedPorts.size
 			? { hermeticFixedPorts: [...hermeticNet.fixedPorts].sort((a, b) => a - b) }

@@ -750,6 +750,19 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 	private hasPartialOutputs(entry: Entry<Output>) {
 		return entry.route.partialOutputs === true;
 	}
+	private hasOtherRunningExclusive(entry: Entry<Output>) {
+		for (const other of this.running) {
+			if (
+				other !== entry &&
+				!other.work.controller.signal.aborted &&
+				!this.effectiveParent(other) &&
+				other.route.reuse === "exclusive_branch"
+			) {
+				return true;
+			}
+		}
+		return false;
+	}
 	private canKeepDetached(entry: Entry<Output>) {
 		if (
 			entry.phase !== "running" ||
@@ -759,7 +772,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		)
 			return false;
 		if (entry.route.reuse === "exclusive_branch") {
-			return entry.hasActiveWaiters?.() === true;
+			return entry.hasActiveWaiters?.() === true || !this.hasOtherRunningExclusive(entry);
 		}
 		return true;
 	}
@@ -1458,7 +1471,9 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 											!other.pins &&
 											!other.handles.size &&
 											!this.hasParentUsers(other) &&
-											(other.partialOnly || other.unadoptable)
+											(other.partialOnly ||
+												other.unadoptable ||
+												(other.route.reuse === "exclusive_branch" && other.hasActiveWaiters?.() !== true))
 										) {
 											victims.push(other);
 										}
@@ -1496,6 +1511,38 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 								}
 							} finally {
 								capacityAbort = undefined;
+							}
+						}
+						if (!base && route.reuse === "exclusive_branch") {
+							const superseded: Entry<Output>[] = [];
+							for (const other of [...this.running]) {
+								if (this.effectiveParent(other) || other.route.reuse !== "exclusive_branch") continue;
+								if (other.work.controller.signal.aborted) {
+									superseded.push(other);
+									continue;
+								}
+								if (
+									!other.pins &&
+									!other.handles.size &&
+									!this.hasParentUsers(other) &&
+									other.hasActiveWaiters?.() !== true
+								) {
+									other.work.controller.abort();
+									superseded.push(other);
+								}
+							}
+							if (superseded.length) {
+								const drainSignal = options.admitSignal
+									? AbortSignal.any([signal, options.admitSignal])
+									: signal;
+								await waitForCompletion(
+									Promise.allSettled(superseded.map((other) => other.work.completion)),
+									drainSignal,
+								);
+								signal.throwIfAborted();
+								if (options.admitSignal?.aborted) return { status: "cancelled", reason: "released" };
+								if (this.isActorActive(key.key, checkPending))
+									return { status: "rejected", reason: "actor_executing" };
 							}
 						}
 						entry = this.makeEntry(call, key, route, id);

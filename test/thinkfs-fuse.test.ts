@@ -3,7 +3,7 @@ import { ThinkfsCapabilityRegistry, ThinkfsStoreManager } from "../src/thinkfs-f
 import { WorkspaceSandboxService } from "../src/workspace-sandbox.ts";
 import { onExit } from "./async.ts";
 import { readText } from "./filesystem.ts";
-import { chmod, link, lstat, mkdir, mkdtemp, readFile, readlink, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, link, lstat, mkdir, mkdtemp, readFile, readlink, rename, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
@@ -320,5 +320,45 @@ describe("ThinkFS FUSE + identity-blocks fallback driver", () => {
 			baselineEntryCount: 2,
 		});
 		expect(fellBack).toBe(false);
+	});
+
+	it("tracks descendants and hardlink siblings across new-directory renames in ThinkFS", async ({ skip }) => {
+		const registry = new ThinkfsCapabilityRegistry();
+		const manager = new ThinkfsStoreManager(registry);
+		await using _cleanup = onExit(async () => {
+			await manager.dispose();
+			registry.dispose();
+		});
+		const cap = await registry.capability();
+		if (!cap.available) return skip(cap.detail);
+
+		const root = await mkdtemp(path.join(os.tmpdir(), "pi-thinkfs-mvdir-"));
+		const sourceRoot = path.join(root, "source");
+		const privateRoot = path.join(root, "private");
+		await Promise.all([mkdir(sourceRoot), mkdir(privateRoot)]);
+		await using _rm = onExit(async () => rm(root, { recursive: true, force: true }));
+		await writeFile(path.join(sourceRoot, "base.txt"), "base\n", "utf8");
+
+		const byHostIno = new Map<bigint, { readonly paths: string[]; readonly isDir: boolean }>();
+		for (const rel of ["", "base.txt"]) {
+			const st = await lstat(rel ? path.join(sourceRoot, rel) : sourceRoot, { bigint: true });
+			byHostIno.set(st.ino, { paths: [rel], isDir: st.isDirectory() });
+		}
+		const mounted = await manager.mountBranch({ sourceRoot, privateRoot, needsInit: true });
+		await using _mount = onExit(async () => mounted.close());
+		const tracker = mounted.createDeltaTracker();
+		expect(await tracker.poll({ byHostIno })).toEqual({ kind: "unchanged" });
+
+		await mkdir(path.join(mounted.root, "staging"));
+		await writeFile(path.join(mounted.root, "artifact.rmeta"), "meta\n", "utf8");
+		await link(path.join(mounted.root, "artifact.rmeta"), path.join(mounted.root, "staging", "linked.rmeta"));
+		await rename(path.join(mounted.root, "staging"), path.join(mounted.root, "final"));
+
+		const delta = await tracker.poll({ byHostIno });
+		expect(delta.kind).toBe("delta");
+		if (delta.kind === "delta") {
+			expect(delta.paths).toContain("artifact.rmeta");
+			expect(delta.paths).toContain("final/linked.rmeta");
+		}
 	});
 });
