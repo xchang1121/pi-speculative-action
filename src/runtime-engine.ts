@@ -325,13 +325,9 @@ interface Entry<Output> extends CandidateStoreEntry {
 	join?: <U>(promise: Promise<U>, signal?: AbortSignal) => Promise<U>;
 	actorWaitWatch?: (
 		signal: AbortSignal,
-		options?: { readonly boost?: boolean },
+		options?: { readonly boost?: boolean; readonly onStall?: () => void },
 	) => (() => void) | void;
 	actorWaitAborts?: Set<AbortController>;
-	lateBoostCleanups?: Map<AbortController, () => void>;
-	hasActiveWaiters?: () => boolean;
-	stopWaitersWatch?: () => void;
-	externalReleased?: () => Promise<void>;
 	liveWatch?: () => void;
 	disposed?: boolean;
 	inputSource?: object;
@@ -752,31 +748,13 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 	private hasPartialOutputs(entry: Entry<Output>) {
 		return entry.route.partialOutputs === true;
 	}
-	private hasOtherRunningExclusive(entry: Entry<Output>) {
-		for (const other of this.running) {
-			if (
-				other !== entry &&
-				!other.work.controller.signal.aborted &&
-				!this.effectiveParent(other) &&
-				other.route.reuse === "exclusive_branch"
-			) {
-				return true;
-			}
-		}
-		return false;
-	}
 	private canKeepDetached(entry: Entry<Output>) {
-		if (
-			entry.phase !== "running" ||
-			this.effectiveParent(entry) ||
-			this.limits().maxEntries <= 0 ||
-			(entry.unadoptable && entry.partialOnly !== true)
-		)
-			return false;
-		if (entry.route.reuse === "exclusive_branch") {
-			return entry.hasActiveWaiters?.() === true || !this.hasOtherRunningExclusive(entry);
-		}
-		return true;
+		return (
+			entry.phase === "running" &&
+			!this.effectiveParent(entry) &&
+			this.limits().maxEntries > 0 &&
+			(!entry.unadoptable || entry.partialOnly === true)
+		);
 	}
 	private syncLiveWatch(entry: Entry<Output>) {
 		const shouldWatch =
@@ -784,7 +762,8 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			entry.route.reuse === "exclusive_branch" &&
 			!entry.unadoptable &&
 			!entry.partialOnly &&
-			Boolean(entry.actorWaitWatch);
+			Boolean(entry.actorWaitWatch) &&
+			(entry.pins > 0 || this.actorExecuting.size === 0);
 		if (shouldWatch) {
 			if (!entry.liveWatch) entry.liveWatch = entry.actorWaitWatch!(entry.work.controller.signal) ?? undefined;
 		} else if (entry.liveWatch) {
@@ -964,12 +943,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 										return;
 									}
 									this.syncLiveWatch(entry);
-									if (
-										!options?.transient &&
-										!entry.parent &&
-										entry.key &&
-										entry.route.reuse === "exclusive_branch"
-									)
+									if (!entry.parent && entry.key && entry.route.reuse === "exclusive_branch")
 										this.rememberEpochKey(this.unadoptableKeys, entry.key.key, entry.id, reason);
 									if (!entry.pins && !this.hasParentUsers(entry)) {
 										entry.work.controller.abort();
@@ -978,24 +952,6 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 								onActorWait: (watch) => {
 									entry.actorWaitWatch = watch;
 									this.syncLiveWatch(entry);
-									if (entry.actorWaitAborts?.size) {
-										entry.lateBoostCleanups ??= new Map();
-										for (const waitAbort of entry.actorWaitAborts) {
-											if (waitAbort.signal.aborted || entry.lateBoostCleanups.has(waitAbort)) continue;
-											const stop = watch(waitAbort.signal, { boost: true });
-											if (stop) entry.lateBoostCleanups.set(waitAbort, stop);
-										}
-									}
-								},
-								onActiveWaiters: (hasActiveWaiters, onDrained) => {
-									entry.hasActiveWaiters = hasActiveWaiters;
-									entry.stopWaitersWatch?.();
-									entry.stopWaitersWatch = onDrained?.(() => {
-										if (entry.phase === "running") this.releaseUnreferenced(entry);
-									});
-								},
-								onExternalReleased: (wait) => {
-									entry.externalReleased = wait;
 								},
 							},
 							parent,
@@ -1045,10 +1001,6 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			} finally {
 				this.finishRunning(entry);
 				this.syncLiveWatch(entry);
-				entry.stopWaitersWatch?.();
-				entry.stopWaitersWatch = undefined;
-				entry.hasActiveWaiters = undefined;
-				entry.externalReleased = undefined;
 				entry.inputSource = undefined;
 				inputs.release();
 			}
@@ -1071,9 +1023,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		const orderedMatches = actor
 			? [
 					...rawMatches.filter((m) => m.entry.work.execution.status !== "running"),
-					...rawMatches
-						.filter((m) => m.entry.work.execution.status === "running")
-						.sort((a, b) => (a.entry.startedAt ?? Infinity) - (b.entry.startedAt ?? Infinity)),
+					...rawMatches.filter((m) => m.entry.work.execution.status === "running"),
 			  ]
 			: rawMatches;
 		for (const { entry, match } of orderedMatches) {
@@ -1123,7 +1073,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					const runningExclusive =
 						entry.work.execution.status === "running" && entry.route.reuse === "exclusive_branch";
 					if (
-						(runningExclusive && (entry.unadoptable !== undefined || match.kind !== "exact")) ||
+						(runningExclusive && (entry.unadoptable !== undefined || effect !== "workspace_mutation")) ||
 						(entry.work.execution.status === "running" && actor && entry.route.separateAuthoritative === true)
 					) {
 						if (
@@ -1154,6 +1104,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					stopBoostWatch =
 						entry.actorWaitWatch?.(waitAbort.signal, {
 							boost: true,
+							onStall: () => waitAbort?.abort(),
 						}) ?? undefined;
 					return AbortSignal.any([signal, waitAbort.signal]);
 				})();
@@ -1164,14 +1115,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 							waitSignal,
 						);
 					} finally {
-						if (waitAbort) {
-							entry.actorWaitAborts?.delete(waitAbort);
-							const stopLate = entry.lateBoostCleanups?.get(waitAbort);
-							if (stopLate) {
-								entry.lateBoostCleanups!.delete(waitAbort);
-								stopLate();
-							}
-						}
+						if (waitAbort) entry.actorWaitAborts?.delete(waitAbort);
 						stopBoostWatch?.();
 					}
 				})();
@@ -1468,138 +1412,74 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 						if (hit) return { status: "completed", ...hit };
 						signal.throwIfAborted();
 					}
-					const findRunning = () =>
-						this.pool
-							.lookup(key, false)
-							.find(
-								({ entry }) =>
-									entry.parent === base &&
-									entry.work.execution.status === "running" &&
-									!entry.work.controller.signal.aborted &&
-									!entry.partialOnly &&
-									entry.route.fingerprint === route.fingerprint,
-							)?.entry;
-					let existing = findRunning();
+					const existing = this.pool
+						.lookup(key, false)
+						.find(
+							({ entry }) =>
+								entry.parent === base &&
+								entry.work.execution.status === "running" &&
+								!entry.work.controller.signal.aborted &&
+								!entry.partialOnly &&
+								entry.route.fingerprint === route.fingerprint,
+						)?.entry;
 					let entry = existing;
 					if (!entry) {
-						const supersededReleased = new Set<Entry<Output>>();
-						while (!entry) {
-							if (options.admitSignal?.aborted) return { status: "cancelled", reason: "released" };
-							if (!base && route.reuse === "exclusive_branch" && this.isActorActive(key.key, checkPending))
-								return { status: "rejected", reason: "actor_executing" };
-							if (this.atCapacity()) {
-								const capacityController = new AbortController();
-								capacityAbort = () => capacityController.abort();
-								try {
-									while (this.atCapacity()) {
-										if (capacityController.signal.aborted)
-											return { status: "rejected", reason: "concurrency_limit" };
-										const victims: Entry<Output>[] = [];
-										const fallbackVictims: Entry<Output>[] = [];
-										for (const other of this.running) {
-											if (other.pins || other.handles.size || this.hasParentUsers(other)) continue;
-											if (
-												other.partialOnly ||
-												other.unadoptable ||
-												(other.route.reuse === "exclusive_branch" && other.hasActiveWaiters?.() !== true)
-											) {
-												victims.push(other);
-											} else if (other.route.reuse === "shared_result") {
-												fallbackVictims.push(other);
-											}
+						if (options.admitSignal?.aborted) return { status: "cancelled", reason: "released" };
+						if (!base && route.reuse === "exclusive_branch" && this.isActorActive(key.key, checkPending))
+							return { status: "rejected", reason: "actor_executing" };
+						if (this.atCapacity()) {
+							const capacityController = new AbortController();
+							capacityAbort = () => capacityController.abort();
+							try {
+								while (this.atCapacity()) {
+									if (capacityController.signal.aborted)
+										return { status: "rejected", reason: "concurrency_limit" };
+									const victims: Entry<Output>[] = [];
+									for (const other of this.running) {
+										if (
+											!other.pins &&
+											!other.handles.size &&
+											!this.hasParentUsers(other) &&
+											(other.partialOnly || other.unadoptable)
+										) {
+											victims.push(other);
 										}
-										const chosen = victims.length ? victims : fallbackVictims;
-										if (!chosen.length) return { status: "rejected", reason: "concurrency_limit" };
-										for (const victim of chosen) {
-											if (!victim.work.controller.signal.aborted) victim.work.controller.abort();
-										}
-										let wake: (() => void) | undefined;
-										const slotWait = new Promise<void>((resolve) => {
-											wake = () => {
-												if (wake) this.capacityWaiters.delete(wake);
-												resolve();
-											};
-											this.capacityWaiters.add(wake);
-											if (!this.atCapacity()) wake();
-										});
-										const drainSignal = options.admitSignal
-											? AbortSignal.any([signal, options.admitSignal, capacityController.signal])
-											: AbortSignal.any([signal, capacityController.signal]);
-										try {
-											await waitForCompletion(
-												Promise.race([slotWait, ...chosen.map((victim) => victim.work.completion)]),
-												drainSignal,
-											);
-										} finally {
+									}
+									if (!victims.length) return { status: "rejected", reason: "concurrency_limit" };
+									for (const victim of victims) {
+										if (!victim.work.controller.signal.aborted) victim.work.controller.abort();
+									}
+									let wake: (() => void) | undefined;
+									const slotWait = new Promise<void>((resolve) => {
+										wake = () => {
 											if (wake) this.capacityWaiters.delete(wake);
-										}
-										signal.throwIfAborted();
-										if (options.admitSignal?.aborted) return { status: "cancelled", reason: "released" };
-										if (capacityController.signal.aborted)
-											return { status: "rejected", reason: "concurrency_limit" };
-										if (!base && route.reuse === "exclusive_branch" && this.isActorActive(key.key, checkPending))
-											return { status: "rejected", reason: "actor_executing" };
-									}
-								} finally {
-									capacityAbort = undefined;
-								}
-								existing = findRunning();
-								if (existing) {
-									entry = existing;
-									break;
-								}
-							}
-							if (!base && route.reuse === "exclusive_branch") {
-								const superseded: Entry<Output>[] = [];
-								for (const other of [...this.running]) {
-									if (
-										supersededReleased.has(other) ||
-										this.effectiveParent(other) ||
-										other.route.reuse !== "exclusive_branch"
-									)
-										continue;
-									if (other.work.controller.signal.aborted) {
-										superseded.push(other);
-										continue;
-									}
-									if (
-										!other.pins &&
-										!other.handles.size &&
-										!this.hasParentUsers(other) &&
-										other.hasActiveWaiters?.() !== true
-									) {
-										other.work.controller.abort();
-										superseded.push(other);
-									}
-								}
-								if (superseded.length) {
+											resolve();
+										};
+										this.capacityWaiters.add(wake);
+										if (!this.atCapacity()) wake();
+									});
 									const drainSignal = options.admitSignal
-										? AbortSignal.any([signal, options.admitSignal])
-										: signal;
-									await waitForCompletion(
-										Promise.allSettled(
-											superseded.map((other) =>
-												other.externalReleased
-													? Promise.race([other.externalReleased(), other.work.completion])
-													: other.work.completion,
-											),
-										),
-										drainSignal,
-									);
-									signal.throwIfAborted();
-									for (const other of superseded) supersededReleased.add(other);
-									existing = findRunning();
-									if (existing) {
-										entry = existing;
-										break;
+										? AbortSignal.any([signal, options.admitSignal, capacityController.signal])
+										: AbortSignal.any([signal, capacityController.signal]);
+									try {
+										await waitForCompletion(
+											Promise.race([slotWait, ...victims.map((victim) => victim.work.completion)]),
+											drainSignal,
+										);
+									} finally {
+										if (wake) this.capacityWaiters.delete(wake);
 									}
-									continue;
+									signal.throwIfAborted();
+									if (options.admitSignal?.aborted) return { status: "cancelled", reason: "released" };
+									if (capacityController.signal.aborted)
+										return { status: "rejected", reason: "concurrency_limit" };
+									if (!base && route.reuse === "exclusive_branch" && this.isActorActive(key.key, checkPending))
+										return { status: "rejected", reason: "actor_executing" };
 								}
+							} finally {
+								capacityAbort = undefined;
 							}
-							break;
 						}
-					}
-					if (!entry) {
 						entry = this.makeEntry(call, key, route, id);
 						entry.parent = base;
 						this.pool.insert(entry, this.effectiveParent(entry)?.id);

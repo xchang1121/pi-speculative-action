@@ -1,11 +1,11 @@
 import { createHash, randomUUID } from "node:crypto";
-import { constants as fsConstants, lstatSync, type BigIntStats } from "node:fs";
-import { access, chmod, copyFile, lstat, mkdir, mkdtemp, open, readdir, readFile, readlink, realpath, rm, symlink, utimes } from "node:fs/promises";
+import { constants as fsConstants } from "node:fs";
+import { access, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { speculativeConfig } from "./config-schema.ts";
-import { hashExecutableFile, invalidateSharedFilesystemReadView, mapFilesystem } from "./filesystem-evidence.ts";
+import { hashExecutableFile, invalidateSharedFilesystemReadView } from "./filesystem-evidence.ts";
 import { BoundedRecencyMap, errorMessage, execHostFile, execHostText, resolveHostExecutable, speculativeTempDir } from "./primitives.ts";
 
 const THINKFS_EPOCH = "thinkfs-fuse-identity-blocks-v1";
@@ -39,43 +39,17 @@ export interface ThinkfsDiffChange {
 	readonly path: string;
 }
 
-export interface ThinkfsJournalBaselineIndex {
-	readonly byHostIno: ReadonlyMap<bigint, { readonly paths: readonly string[]; readonly isDir: boolean }>;
-}
-
-export interface ThinkfsVersionSource {
-	readonly version: () => bigint | undefined;
-	readonly changes: (
-		since: bigint,
-		inputs: readonly { readonly dev: bigint; readonly ino: bigint; readonly atime?: boolean }[],
-	) => { readonly version: bigint; readonly objects: ReadonlySet<string> } | undefined;
-}
-
-export type ThinkfsBranchDelta =
-	| { readonly kind: "unchanged" }
-	| { readonly kind: "delta"; readonly paths: readonly string[]; readonly hasDeletions: boolean }
-	| { readonly kind: "full"; readonly changes: readonly ThinkfsDiffChange[] };
-
-export interface ThinkfsDeltaTracker {
-	readonly poll: (
-		baselineIndex?: ThinkfsJournalBaselineIndex,
-		versions?: ThinkfsVersionSource,
-	) => Promise<ThinkfsBranchDelta>;
-}
-
 export interface ThinkfsMount {
 	readonly root: string;
 	readonly upperRoot: string;
 	readonly workRoot: string;
-	readonly sharedDir: string;
 	readonly driver: "thinkfs";
 	readonly branchName: string;
 	readonly branchId: string;
 	readonly preservesLowerAtime: true;
 	readonly preservesHardlinks: boolean;
-	readonly adjustedPaths?: ReadonlySet<string>;
-	readonly createDeltaTracker: () => ThinkfsDeltaTracker;
-	readonly diffChanges: (baselineIndex?: ThinkfsJournalBaselineIndex) => Promise<readonly ThinkfsDiffChange[]>;
+	readonly mutationStamp: () => Promise<string | undefined>;
+	readonly diffChanges: () => Promise<readonly ThinkfsDiffChange[]>;
 	readonly close: () => Promise<void>;
 }
 
@@ -251,468 +225,22 @@ async function probeThinkfsStoreRoot(binary: string, candidateBase: string): Pro
 	}
 }
 
-const THINKFS_JOURNAL_HEADER = "thinkfs-shared-4";
-const THINKFS_HOST_INODES_MAGIC = "THINKHI1";
-const THINKFS_JOURNAL_CHECKSUM_BYTES = 32;
-
-interface ThinkfsJournalEdit {
-	readonly parent: number;
-	readonly name: readonly number[];
-	readonly before: number | null;
-	readonly after: number | null;
-}
-
-interface ThinkfsJournalRecord {
-	readonly materialized: number | null;
-	readonly new_node: readonly [number, { readonly entry?: { readonly kind?: string } }] | null;
-	readonly edits?: readonly ThinkfsJournalEdit[];
-}
-
-async function readThinkfsHostInodes(hostInodesPath: string): Promise<BigUint64Array | undefined> {
+async function readThinkfsBranchMutationStamp(journalPath: string, dataDir: string): Promise<string | undefined> {
 	try {
-		const buf = await readFile(hostInodesPath);
-		if (buf.length < 16 || buf.subarray(0, 8).toString("ascii") !== THINKFS_HOST_INODES_MAGIC) return undefined;
-		const count = Number(buf.readBigUInt64LE(8));
-		if (!Number.isSafeInteger(count) || count < 0 || buf.length !== 16 + count * 8) return undefined;
-		const inodes = new BigUint64Array(count);
-		for (let i = 0; i < count; i++) inodes[i] = buf.readBigUInt64LE(16 + i * 8);
-		return inodes;
+		const [journalStat, dataNames] = await Promise.all([lstat(journalPath, { bigint: true }), readdir(dataDir)]);
+		const header = `${journalStat.ino}:${journalStat.size}:${journalStat.mtimeNs}:${journalStat.ctimeNs}`;
+		if (dataNames.length === 0) return header;
+		dataNames.sort();
+		const entries = await Promise.all(
+			dataNames.map(async (name) => {
+				const st = await lstat(path.join(dataDir, name), { bigint: true });
+				return `${name}=${st.ino}:${st.size}:${st.mode}:${st.mtimeNs}:${st.ctimeNs}`;
+			}),
+		);
+		return `${header}|${entries.join(",")}`;
 	} catch {
 		return undefined;
 	}
-}
-
-function thinkfsDataFileStamp(st: BigIntStats): string {
-	return `${st.ino}:${st.size}:${st.mode}:${st.mtimeNs}:${st.ctimeNs}`;
-}
-
-interface TrackedDataInode {
-	readonly path: string;
-	readonly dev: bigint;
-	readonly ino: bigint;
-	stamp: string;
-}
-
-/**
- * Incrementally tracks ThinkFS branch mutations by tailing `shared/journal` from its last parsed
- * byte offset and checking already-materialized `shared/data/i-<ino>` backing files via kernel
- * eBPF VFS versions (when available) or targeted `lstat` fallback.
- */
-function createThinkfsBranchDeltaTracker(input: {
-	readonly treeRoot: string;
-	readonly journalPath: string;
-	readonly dataDir: string;
-	readonly loadHostInodes: () => Promise<BigUint64Array | undefined>;
-	readonly adjustedPaths?: ReadonlySet<string>;
-	readonly cliDiff: () => Promise<readonly ThinkfsDiffChange[]>;
-}): ThinkfsDeltaTracker {
-	const { treeRoot, journalPath, dataDir, loadHostInodes, adjustedPaths, cliDiff } = input;
-	let initialized = false;
-	let journalIno: bigint | undefined;
-	let journalOffset = 0;
-	let dataDirObj: { readonly dev: bigint; readonly ino: bigint } | undefined;
-	let lastVersion: bigint | undefined;
-	let fallbackOnly = false;
-	let lastFullStamp: string | undefined;
-	const inoToPaths = new Map<number, Set<string>>();
-	const knownDirs = new Set<number>();
-	const materialized = new Map<number, TrackedDataInode>();
-
-	const resetIncrementalState = () => {
-		initialized = false;
-		journalIno = undefined;
-		journalOffset = 0;
-		dataDirObj = undefined;
-		lastVersion = undefined;
-		inoToPaths.clear();
-		knownDirs.clear();
-		materialized.clear();
-	};
-
-	const readFullStamp = async (): Promise<string | undefined> => {
-		try {
-			const [jStat, dStat, names] = await Promise.all([
-				lstat(journalPath, { bigint: true }),
-				lstat(dataDir, { bigint: true }),
-				readdir(dataDir),
-			]);
-			const base = `${jStat.ino}:${jStat.size}:${jStat.mtimeNs}:${jStat.ctimeNs}|${dStat.ino}:${dStat.mtimeNs}:${dStat.ctimeNs}`;
-			if (names.length === 0) return base;
-			names.sort();
-			const entries = await Promise.all(
-				names.map(async (name) => {
-					const st = await lstat(path.join(dataDir, name), { bigint: true });
-					return `${name}=${thinkfsDataFileStamp(st)}`;
-				}),
-			);
-			return `${base}|${entries.join(",")}`;
-		} catch {
-			return undefined;
-		}
-	};
-
-	const fallbackToCli = async (): Promise<ThinkfsBranchDelta> => {
-		const stampBefore = await readFullStamp();
-		if (stampBefore !== undefined && lastFullStamp !== undefined && lastFullStamp === stampBefore) {
-			return { kind: "unchanged" };
-		}
-		const changes = await cliDiff();
-		if (stampBefore !== undefined) {
-			const stampAfter = await readFullStamp();
-			if (stampAfter === stampBefore) lastFullStamp = stampAfter;
-			else lastFullStamp = undefined;
-		} else {
-			lastFullStamp = undefined;
-		}
-		return { kind: "full", changes };
-	};
-
-	const readJournalSlice = async (fromOffset: number, size: number): Promise<Buffer | undefined> => {
-		if (size <= fromOffset) return Buffer.alloc(0);
-		if (fromOffset === 0) {
-			return readFile(journalPath).catch(() => undefined);
-		}
-		let handle;
-		try {
-			handle = await open(journalPath, "r");
-			const length = size - fromOffset;
-			const buf = Buffer.allocUnsafe(length);
-			let filled = 0;
-			while (filled < length) {
-				const { bytesRead } = await handle.read(buf, filled, length - filled, fromOffset + filled);
-				if (bytesRead <= 0) break;
-				filled += bytesRead;
-			}
-			return filled === length ? buf : buf.subarray(0, filled);
-		} catch {
-			return undefined;
-		} finally {
-			await handle?.close().catch(() => {});
-		}
-	};
-
-	return {
-		poll: async (baselineIndex, versions): Promise<ThinkfsBranchDelta> => {
-			if (fallbackOnly || !baselineIndex) {
-				return fallbackToCli();
-			}
-			const hostInodes = await loadHostInodes();
-			if (!hostInodes) {
-				fallbackOnly = true;
-				return fallbackToCli();
-			}
-
-			// Snapshot kernel version BEFORE reading journal / statting newly materialized backing files
-			// so any concurrent mutation after this point is guaranteed to surface on the next poll.
-			let snapVersion: bigint | undefined;
-			let kernelChangedObjects: ReadonlySet<string> | undefined;
-			if (versions) {
-				if (initialized && lastVersion !== undefined && dataDirObj) {
-					const query: { readonly dev: bigint; readonly ino: bigint; readonly atime?: boolean }[] = [
-						{ dev: dataDirObj.dev, ino: dataDirObj.ino },
-					];
-					for (const item of materialized.values()) {
-						query.push({ dev: item.dev, ino: item.ino });
-					}
-					const res = versions.changes(lastVersion, query);
-					if (res) {
-						snapVersion = res.version;
-						kernelChangedObjects = res.objects;
-					} else {
-						snapVersion = versions.version();
-					}
-				} else {
-					snapVersion = versions.version();
-				}
-			}
-
-			let jStat: BigIntStats;
-			let dStat: BigIntStats;
-			try {
-				[jStat, dStat] = await Promise.all([
-					lstat(journalPath, { bigint: true }),
-					lstat(dataDir, { bigint: true }),
-				]);
-			} catch {
-				return fallbackToCli();
-			}
-			const jSize = Number(jStat.size);
-			if (!Number.isSafeInteger(jSize) || jSize < 0) {
-				fallbackOnly = true;
-				return fallbackToCli();
-			}
-
-			if (initialized && (jStat.ino !== journalIno || jSize < journalOffset)) {
-				resetIncrementalState();
-				fallbackOnly = true;
-				return fallbackToCli();
-			}
-
-			// Fast O(1) path: kernel eBPF proves no tracked backing file or shared/data directory changed,
-			// and shared/journal has not grown.
-			if (
-				initialized &&
-				kernelChangedObjects &&
-				kernelChangedObjects.size === 0 &&
-				jSize === journalOffset
-			) {
-				lastVersion = snapVersion;
-				return { kind: "unchanged" };
-			}
-
-			const deltaPaths = new Set<string>();
-			const newlyTouchedInos = new Set<number>();
-			let hasDeletions = false;
-			const baseCount = hostInodes.length;
-
-			const resolvePaths = (ino: number): Set<string> | undefined => {
-				const cached = inoToPaths.get(ino);
-				if (cached) return cached;
-				if (ino < 1 || ino > baseCount) return undefined;
-				const hostIno = hostInodes[ino - 1]!;
-				if (hostIno === 0n) return undefined;
-				const mapped = baselineIndex.byHostIno.get(hostIno);
-				if (!mapped || mapped.paths.length === 0) return undefined;
-				if (adjustedPaths?.size) {
-					for (const rel of mapped.paths) {
-						if (!adjustedPaths.has(rel)) continue;
-						try {
-							const st = lstatSync(rel ? path.join(treeRoot, rel) : treeRoot, { bigint: true });
-							if (st.ino !== hostIno) return undefined;
-						} catch {
-							return undefined;
-						}
-					}
-				}
-				const set = new Set(mapped.paths);
-				inoToPaths.set(ino, set);
-				if (mapped.isDir) knownDirs.add(ino);
-				return set;
-			};
-
-			// 1. Parse only newly appended bytes of shared/journal.
-			const needJournalRead = !initialized || jSize > journalOffset;
-			if (needJournalRead) {
-				const slice = await readJournalSlice(journalOffset, jSize);
-				if (!slice) return fallbackToCli();
-				let pos = 0;
-				let baseOffset = journalOffset;
-				if (!initialized) {
-					const nl1 = slice.indexOf(0x0a);
-					if (nl1 < 0 || slice.subarray(0, nl1).toString("ascii") !== THINKFS_JOURNAL_HEADER) {
-						fallbackOnly = true;
-						return fallbackToCli();
-					}
-					const nl2 = slice.indexOf(0x0a, nl1 + 1);
-					if (nl2 < 0) {
-						fallbackOnly = true;
-						return fallbackToCli();
-					}
-					const nl3 = slice.indexOf(0x0a, nl2 + 1);
-					if (nl3 < 0) {
-						fallbackOnly = true;
-						return fallbackToCli();
-					}
-					pos = nl3 + 1;
-					journalIno = jStat.ino;
-					dataDirObj = { dev: dStat.dev, ino: dStat.ino };
-					baseOffset = 0;
-				}
-				while (pos < slice.length) {
-					if (pos + 4 > slice.length) {
-						// Mid-write partial record: fall back for this poll without poisoning future polls.
-						lastVersion = undefined;
-						return fallbackToCli();
-					}
-					const len = slice.readUInt32LE(pos);
-					const recordEnd = pos + 4 + len + THINKFS_JOURNAL_CHECKSUM_BYTES;
-					if (recordEnd > slice.length) {
-						lastVersion = undefined;
-						return fallbackToCli();
-					}
-					let rec: ThinkfsJournalRecord;
-					try {
-						rec = JSON.parse(slice.subarray(pos + 4, pos + 4 + len).toString("utf8")) as ThinkfsJournalRecord;
-					} catch {
-						lastVersion = undefined;
-						return fallbackToCli();
-					}
-					if (rec.new_node) {
-						const [newIno, meta] = rec.new_node;
-						if (typeof newIno !== "number") {
-							fallbackOnly = true;
-							return fallbackToCli();
-						}
-						inoToPaths.set(newIno, new Set());
-						if (meta?.entry?.kind === "directory") knownDirs.add(newIno);
-						newlyTouchedInos.add(newIno);
-					}
-					if (typeof rec.materialized === "number") {
-						const paths = resolvePaths(rec.materialized);
-						if (!paths) {
-							fallbackOnly = true;
-							return fallbackToCli();
-						}
-						newlyTouchedInos.add(rec.materialized);
-						for (const p of paths) deltaPaths.add(p);
-					}
-					if (rec.edits?.length) {
-						const removedDirPaths = new Map<number, string>();
-						for (const edit of rec.edits) {
-							const parentPaths = resolvePaths(edit.parent);
-							if (!parentPaths || parentPaths.size === 0) {
-								fallbackOnly = true;
-								return fallbackToCli();
-							}
-							const name = Buffer.from(edit.name).toString("utf8");
-							if (!name) {
-								fallbackOnly = true;
-								return fallbackToCli();
-							}
-							newlyTouchedInos.add(edit.parent);
-							for (const pp of parentPaths) deltaPaths.add(pp);
-							const childPaths = [...parentPaths].map((pp) => (pp ? `${pp}/${name}` : name));
-							if (typeof edit.before === "number") {
-								hasDeletions = true;
-								const beforePaths = resolvePaths(edit.before);
-								if (!beforePaths) {
-									fallbackOnly = true;
-									return fallbackToCli();
-								}
-								if (knownDirs.has(edit.before) && childPaths.length === 1) {
-									removedDirPaths.set(edit.before, childPaths[0]!);
-								}
-								for (const cp of childPaths) beforePaths.delete(cp);
-								if (beforePaths.size === 0) {
-									materialized.delete(edit.before);
-								} else if (!knownDirs.has(edit.before)) {
-									// POSIX unlink() updates st_nlink/st_ctime on all remaining hardlink siblings.
-									for (const sibling of beforePaths) deltaPaths.add(sibling);
-								}
-							}
-							if (typeof edit.after === "number") {
-								const afterPaths = resolvePaths(edit.after);
-								if (!afterPaths) {
-									fallbackOnly = true;
-									return fallbackToCli();
-								}
-								if (knownDirs.has(edit.after)) {
-									const movedFrom = removedDirPaths.get(edit.after);
-									// Moving a baseline or multi-path directory requires CLI diff to enumerate descendants.
-									if (edit.after <= baseCount || afterPaths.size > 0 || (movedFrom !== undefined && childPaths.length !== 1)) {
-										fallbackOnly = true;
-										return fallbackToCli();
-									}
-									if (movedFrom !== undefined) {
-										const movedTo = childPaths[0]!;
-										const oldPrefix = `${movedFrom}/`;
-										const newPrefix = `${movedTo}/`;
-										for (const trackedPaths of inoToPaths.values()) {
-											const remapped: string[] = [];
-											for (const tracked of trackedPaths) {
-												if (!tracked.startsWith(oldPrefix)) continue;
-												remapped.push(tracked);
-											}
-											for (const oldPath of remapped) {
-												const newPath = `${newPrefix}${oldPath.slice(oldPrefix.length)}`;
-												trackedPaths.delete(oldPath);
-												trackedPaths.add(newPath);
-												deltaPaths.add(oldPath);
-												deltaPaths.add(newPath);
-											}
-										}
-									}
-								}
-								for (const cp of childPaths) afterPaths.add(cp);
-								if (!knownDirs.has(edit.after) && afterPaths.size > 1) {
-									// POSIX link() updates st_nlink/st_ctime on all hardlink siblings sharing the inode.
-									for (const sibling of afterPaths) deltaPaths.add(sibling);
-								}
-								newlyTouchedInos.add(edit.after);
-							}
-							for (const cp of childPaths) deltaPaths.add(cp);
-						}
-					}
-					pos = recordEnd;
-				}
-				journalOffset = baseOffset + pos;
-			}
-
-			// 2. Detect in-place writes / truncates / chmod / utimes on already-materialized backing files.
-			const checkBackingInos: number[] = [];
-			if (kernelChangedObjects) {
-				for (const [tfsIno, item] of materialized) {
-					if (kernelChangedObjects.has(`${item.dev}:${item.ino}`)) {
-						checkBackingInos.push(tfsIno);
-					}
-				}
-			} else if (initialized) {
-				for (const tfsIno of materialized.keys()) {
-					checkBackingInos.push(tfsIno);
-				}
-			}
-			if (checkBackingInos.length > 0) {
-				await Promise.all(
-					checkBackingInos.map(async (tfsIno) => {
-						const item = materialized.get(tfsIno);
-						if (!item) return;
-						const paths = inoToPaths.get(tfsIno);
-						if (!paths || paths.size === 0) {
-							materialized.delete(tfsIno);
-							return;
-						}
-						try {
-							const st = await lstat(item.path, { bigint: true });
-							const nextStamp = thinkfsDataFileStamp(st);
-							if (nextStamp !== item.stamp) {
-								item.stamp = nextStamp;
-								for (const p of paths) deltaPaths.add(p);
-							}
-						} catch {
-							materialized.delete(tfsIno);
-							for (const p of paths) deltaPaths.add(p);
-						}
-					}),
-				);
-			}
-
-			// 3. Register newly materialized shared/data/i-<ino> backing files so future in-place writes are tracked.
-			if (newlyTouchedInos.size > 0) {
-				await Promise.all(
-					[...newlyTouchedInos].map(async (tfsIno) => {
-						if (materialized.has(tfsIno)) return;
-						const paths = inoToPaths.get(tfsIno);
-						if (!paths || paths.size === 0) return;
-						const backingPath = path.join(dataDir, `i-${tfsIno}`);
-						try {
-							const st = await lstat(backingPath, { bigint: true });
-							materialized.set(tfsIno, {
-								path: backingPath,
-								dev: st.dev,
-								ino: st.ino,
-								stamp: thinkfsDataFileStamp(st),
-							});
-						} catch {
-							/* Symlinks or not-yet-materialized nodes have no backing file in shared/data. */
-						}
-					}),
-				);
-			}
-
-			const wasInitialized = initialized;
-			initialized = true;
-			dataDirObj = { dev: dStat.dev, ino: dStat.ino };
-			lastVersion = snapVersion;
-
-			if (deltaPaths.size === 0 && !hasDeletions) {
-				return { kind: "unchanged" };
-			}
-			// On the very first poll against a non-empty journal (e.g. a fresh tracker created mid-branch),
-			// all paths recorded since branch creation are returned as delta against the branch baseline.
-			void wasInitialized;
-			return { kind: "delta", paths: [...deltaPaths], hasDeletions };
-		},
-	};
 }
 
 /** Bounded ThinkFS FUSE + fs-verity capability registry with automatic quarantine on failure. */
@@ -846,11 +374,6 @@ interface ManagedThinkfsStore {
 	initialized: boolean;
 	initPromise?: Promise<void>;
 	baselineBranch?: string;
-	baselineBranchId?: string;
-	baselineTreeRoot?: string;
-	baselineMounted: boolean;
-	baselineCheckpoint: number;
-	baselineAdjustedPaths: Set<string>;
 	baselineToken?: object;
 	chain: Promise<void>;
 	readonly backgroundTasks: Set<Promise<unknown>>;
@@ -914,9 +437,6 @@ export class ThinkfsStoreManager {
 				fingerprint: cap.fingerprint,
 				branchSequence: 0,
 				initialized: false,
-				baselineMounted: false,
-				baselineCheckpoint: 0,
-				baselineAdjustedPaths: new Set(),
 				chain: Promise.resolve(),
 				backgroundTasks: new Set(),
 				activeMounts: new Set(),
@@ -1000,17 +520,12 @@ export class ThinkfsStoreManager {
 		}
 	}
 
-	private async removeBranchAndUnmount(store: ManagedThinkfsStore, branchName: string, treeRoot?: string): Promise<void> {
-		await this.removeBranch(store, branchName).catch(() => {});
-		if (treeRoot) await unmountThinkfsPath(treeRoot, store.fusermountBinary).catch(() => {});
-	}
-
 	private async ensureBaselineLocked(
 		store: ManagedThinkfsStore,
 		baselineToken?: object,
 		force = false,
 		signal?: AbortSignal,
-	): Promise<{ readonly branch: string | undefined; readonly checkpoint: number; readonly adjustedPaths: ReadonlySet<string>; readonly created: boolean }> {
+	): Promise<{ readonly branch: string | undefined; readonly created: boolean }> {
 		let created = false;
 		if (!store.initialized) {
 			await execThinkfsJson(store.binary, thinkfsStoreArgs(store, "init"), "init", undefined, signal);
@@ -1019,230 +534,19 @@ export class ThinkfsStoreManager {
 		}
 		if (!force) {
 			if (baselineToken && store.baselineBranch && store.baselineToken === baselineToken) {
-				return {
-					branch: store.baselineBranch,
-					checkpoint: store.baselineCheckpoint,
-					adjustedPaths: new Set(store.baselineAdjustedPaths),
-					created,
-				};
+				return { branch: store.baselineBranch, created };
 			}
 			if (!baselineToken && store.baselineBranch && store.baselineToken === undefined) {
-				return {
-					branch: store.baselineBranch,
-					checkpoint: store.baselineCheckpoint,
-					adjustedPaths: new Set(store.baselineAdjustedPaths),
-					created,
-				};
+				return { branch: store.baselineBranch, created };
 			}
 		}
 		const previous = store.baselineBranch;
-		const previousTree = store.baselineTreeRoot;
 		const baseName = `base-${++store.branchSequence}-${randomUUID().slice(0, 8)}`;
 		await this.createFuseBranchLocked(store, baseName, undefined, signal);
-		const branchId = this.lookupBranchId(store.storeRoot, baseName);
 		store.baselineBranch = baseName;
-		store.baselineBranchId = branchId;
-		store.baselineTreeRoot = path.join(store.storeRoot, "branches", branchId, "tree");
-		store.baselineMounted = false;
-		store.baselineCheckpoint = 0;
-		store.baselineAdjustedPaths = new Set();
 		store.baselineToken = baselineToken;
-		if (previous) this.trackStoreBackground(store, this.removeBranchAndUnmount(store, previous, previousTree));
-		return { branch: baseName, checkpoint: 0, adjustedPaths: new Set(), created: true };
-	}
-
-	private async ensureBaselineMountedLocked(store: ManagedThinkfsStore, signal?: AbortSignal): Promise<string> {
-		if (!store.baselineBranch || !store.baselineTreeRoot) {
-			throw new Error("ThinkFS baseline branch is unavailable");
-		}
-		if (store.baselineMounted && (await mountedAsThinkfs(store.baselineTreeRoot))) {
-			return store.baselineTreeRoot;
-		}
-		await execThinkfsJson(
-			store.binary,
-			thinkfsStoreArgs(store, "exec", store.baselineBranch, "--", "/bin/true"),
-			"exec mount baseline",
-			undefined,
-			signal,
-		);
-		const mounted = await waitForThinkfsMount(
-			store.baselineTreeRoot,
-			true,
-			speculativeConfig().filesystem.overlayReadyMs,
-			signal,
-		);
-		if (!mounted) throw new Error(`ThinkFS baseline mount did not appear at ${store.baselineTreeRoot}`);
-		store.baselineMounted = true;
-		invalidateSharedFilesystemReadView();
-		return store.baselineTreeRoot;
-	}
-
-	async syncBaselineIncremental(
-		sourceRoot: string,
-		options: ThinkfsCapabilityOptions = {},
-		delta: {
-			readonly changed: ReadonlySet<string>;
-			readonly removed: ReadonlySet<string>;
-			readonly baselineEntryCount?: number;
-		},
-		baselineToken?: object,
-		signal?: AbortSignal,
-	): Promise<boolean> {
-		if (
-			delta.baselineEntryCount !== undefined &&
-			delta.changed.size + delta.removed.size >= delta.baselineEntryCount
-		) {
-			return false;
-		}
-		const store = await this.getStore(sourceRoot, options);
-		return this.serialize(store, async () => {
-			signal?.throwIfAborted();
-			if (!store.initialized || !store.baselineBranch || !store.baselineTreeRoot) return false;
-			try {
-				const baseTree = await this.ensureBaselineMountedLocked(store, signal);
-				const removedList = [...delta.removed].filter((rel) => Boolean(rel));
-				const changedList = [...delta.changed].filter((rel) => Boolean(rel));
-				const touchedParents = new Set<string>();
-				const recordParents = (rel: string) => {
-					for (let cur = path.posix.dirname(rel); cur && cur !== "."; cur = path.posix.dirname(cur)) {
-						touchedParents.add(cur);
-					}
-				};
-				const statResults = await mapFilesystem(
-					changedList,
-					async (rel) => {
-						const srcPath = path.join(sourceRoot, rel);
-						try {
-							const srcStat = await lstat(srcPath, { bigint: true });
-							return { rel, srcPath, srcStat, missing: false as const };
-						} catch (error) {
-							if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
-								return { rel, srcPath, srcStat: undefined, missing: true as const };
-							}
-							throw error;
-						}
-					},
-					signal,
-				);
-				for (const entry of statResults) {
-					if (entry.missing) continue;
-					const { srcStat } = entry;
-					if (
-						(srcStat.isFile() && srcStat.nlink > 1n) ||
-						(!srcStat.isFile() && !srcStat.isDirectory() && !srcStat.isSymbolicLink())
-					) {
-						return false;
-					}
-				}
-				let dirty = false;
-				const dropDirtyBaseline = () => {
-					const previous = store.baselineBranch;
-					const previousTree = store.baselineTreeRoot;
-					store.baselineBranch = undefined;
-					store.baselineBranchId = undefined;
-					store.baselineTreeRoot = undefined;
-					store.baselineMounted = false;
-					store.baselineCheckpoint = 0;
-					store.baselineAdjustedPaths = new Set();
-					store.baselineToken = undefined;
-					if (previous) this.trackStoreBackground(store, this.removeBranchAndUnmount(store, previous, previousTree));
-				};
-				const runByDepth = async <T>(
-					items: readonly T[],
-					relOf: (item: T) => string,
-					descending: boolean,
-					fn: (item: T) => Promise<void>,
-				) => {
-					const byDepth = new Map<number, T[]>();
-					for (const item of items) {
-						const depth = relOf(item).split("/").length;
-						let bucket = byDepth.get(depth);
-						if (!bucket) byDepth.set(depth, (bucket = []));
-						bucket.push(item);
-					}
-					for (const [, bucket] of [...byDepth.entries()].sort((a, b) => (descending ? b[0] - a[0] : a[0] - b[0]))) {
-						await mapFilesystem(bucket, fn, signal);
-					}
-				};
-				try {
-					const allRemoved = [...removedList, ...statResults.filter((entry) => entry.missing).map((entry) => entry.rel)];
-					await runByDepth(allRemoved, (rel) => rel, true, async (rel) => {
-						dirty = true;
-						await rm(path.join(baseTree, rel), { recursive: true, force: true });
-						store.baselineAdjustedPaths.delete(rel);
-						recordParents(rel);
-					});
-					const dirEntries = statResults.filter((entry) => !entry.missing && entry.srcStat.isDirectory());
-					await runByDepth(dirEntries, (entry) => entry.rel, false, async (entry) => {
-						const dstPath = path.join(baseTree, entry.rel);
-						dirty = true;
-						const dstStat = await lstat(dstPath, { bigint: true }).catch(() => undefined);
-						if (dstStat && !dstStat.isDirectory()) await rm(dstPath, { recursive: true, force: true });
-						await mkdir(dstPath, { recursive: true });
-						await chmod(dstPath, Number(entry.srcStat!.mode & 0o7777n));
-						store.baselineAdjustedPaths.add(entry.rel);
-						recordParents(entry.rel);
-					});
-					const leafEntries = statResults.filter((entry) => !entry.missing && !entry.srcStat.isDirectory());
-					const leafParents = [...new Set(leafEntries.map((entry) => path.posix.dirname(entry.rel)).filter((p) => p && p !== "."))];
-					await runByDepth(leafParents, (rel) => rel, false, async (rel) => {
-						dirty = true;
-						await mkdir(path.join(baseTree, rel), { recursive: true });
-					});
-					await mapFilesystem(
-						leafEntries,
-						async (entry) => {
-							const dstPath = path.join(baseTree, entry.rel);
-							const srcStat = entry.srcStat!;
-							dirty = true;
-							if (srcStat.isFile()) {
-								const dstStat = await lstat(dstPath, { bigint: true }).catch(() => undefined);
-								if (dstStat && !dstStat.isFile()) await rm(dstPath, { recursive: true, force: true });
-								await copyFile(entry.srcPath, dstPath);
-								await chmod(dstPath, Number(srcStat.mode & 0o7777n));
-								await utimes(dstPath, Number(srcStat.atimeNs) / 1e9, Number(srcStat.mtimeNs) / 1e9);
-							} else {
-								await rm(dstPath, { recursive: true, force: true });
-								await symlink(await readlink(entry.srcPath), dstPath);
-							}
-							store.baselineAdjustedPaths.add(entry.rel);
-							recordParents(entry.rel);
-						},
-						signal,
-					);
-					await mapFilesystem(
-						[...touchedParents],
-						async (parent) => {
-							const dstStat = await lstat(path.join(baseTree, parent), { bigint: true }).catch(() => undefined);
-							if (dstStat) store.baselineAdjustedPaths.add(parent);
-						},
-						signal,
-					);
-					const ckpt = await execThinkfsJson<{ readonly checkpoint?: { readonly number?: number } }>(
-						store.binary,
-						thinkfsStoreArgs(store, "checkpoint", store.baselineBranch, "-m", "delta"),
-						"checkpoint",
-						undefined,
-						signal,
-					);
-					const nextNumber = ckpt.checkpoint?.number;
-					if (typeof nextNumber !== "number" || !Number.isInteger(nextNumber) || nextNumber <= store.baselineCheckpoint) {
-						if (dirty) dropDirtyBaseline();
-						return false;
-					}
-					store.baselineCheckpoint = nextNumber;
-					store.baselineToken = baselineToken;
-					return true;
-				} catch (error) {
-					if (dirty) dropDirtyBaseline();
-					if (signal?.aborted) throw error;
-					return false;
-				}
-			} catch (error) {
-				if (signal?.aborted) throw error;
-				return false;
-			}
-		});
+		if (previous) this.trackStoreBackground(store, this.removeBranch(store, previous));
+		return { branch: baseName, created: true };
 	}
 
 	async bindBaselineToken(sourceRoot: string, baselineToken?: object): Promise<void> {
@@ -1283,37 +587,28 @@ export class ThinkfsStoreManager {
 			mkdir(workRoot, { recursive: true }),
 		]);
 
-		const { branchName, branchId, treeRoot, adjustedPaths } = await this.serialize(store, async () => {
+		const { branchName, branchId, treeRoot } = await this.serialize(store, async () => {
 			input.signal?.throwIfAborted();
-			const {
-				branch: baselineBranch,
-				checkpoint: baselineCheckpoint,
-				adjustedPaths: baseAdjusted,
-			} = await this.ensureBaselineLocked(store, input.baselineToken, false, input.signal);
+			const { branch: baselineBranch } = await this.ensureBaselineLocked(store, input.baselineToken, false, input.signal);
 			input.signal?.throwIfAborted();
 			const branchName = `b-${++store.branchSequence}-${randomUUID().slice(0, 8)}`;
 			try {
 				await this.createFuseBranchLocked(
 					store,
 					branchName,
-					baselineBranch ? `${baselineBranch}@${baselineCheckpoint}` : undefined,
+					baselineBranch ? `${baselineBranch}@0` : undefined,
 					input.signal,
 				);
 			} catch (error) {
 				if (!input.signal?.aborted && baselineBranch && store.baselineBranch === baselineBranch) {
 					store.baselineBranch = undefined;
-					store.baselineBranchId = undefined;
-					store.baselineTreeRoot = undefined;
-					store.baselineMounted = false;
-					store.baselineCheckpoint = 0;
-					store.baselineAdjustedPaths = new Set();
 					store.baselineToken = undefined;
 				}
 				throw error;
 			}
 			const branchId = this.lookupBranchId(store.storeRoot, branchName);
 			const treeRoot = path.join(store.storeRoot, "branches", branchId, "tree");
-			return { branchName, branchId, treeRoot, adjustedPaths: baseAdjusted };
+			return { branchName, branchId, treeRoot };
 		});
 
 		input.signal?.throwIfAborted();
@@ -1336,50 +631,12 @@ export class ThinkfsStoreManager {
 		await readdir(treeRoot);
 		const sharedDir = path.join(store.storeRoot, "branches", branchId, "shared");
 		const journalPath = path.join(sharedDir, "journal");
-		const hostInodesPath = path.join(sharedDir, "host-inodes");
 		const dataDir = path.join(sharedDir, "data");
-		let hostInodesCache: Promise<BigUint64Array | undefined> | undefined;
-		const loadHostInodes = () => (hostInodesCache ??= readThinkfsHostInodes(hostInodesPath));
-
-		const cliDiff = async (): Promise<readonly ThinkfsDiffChange[]> => {
-			const res = await execThinkfsJson<{
-				readonly comparisons?: ReadonlyArray<{
-					readonly changes?: ReadonlyArray<{ readonly kind: string; readonly path?: { readonly utf8?: string } }>;
-				}>;
-			}>(
-				store.binary,
-				[
-					"--store",
-					store.storeRoot,
-					"-C",
-					store.sourceRoot,
-					"--runtime",
-					"auto",
-					"--json",
-					"diff",
-					"--stat",
-					`${branchName}@0`,
-					branchName,
-				],
-				"diff",
-			);
-			return (res.comparisons?.[0]?.changes ?? [])
-				.map((entry) => ({
-					kind: entry.kind,
-					path: entry.path?.utf8 ?? "",
-				}))
-				.filter((entry) => Boolean(entry.path));
-		};
-
-		const createDeltaTracker = (): ThinkfsDeltaTracker =>
-			createThinkfsBranchDeltaTracker({
-				treeRoot,
-				journalPath,
-				dataDir,
-				loadHostInodes,
-				adjustedPaths: adjustedPaths.size ? adjustedPaths : undefined,
-				cliDiff,
-			});
+		const mutationStamp = () => readThinkfsBranchMutationStamp(journalPath, dataDir);
+		const initialStamp = await mutationStamp();
+		let cachedDiff:
+			| { readonly stamp: string; readonly changes: readonly ThinkfsDiffChange[] }
+			| undefined = initialStamp !== undefined ? { stamp: initialStamp, changes: [] } : undefined;
 
 		let closing: Promise<void> | undefined;
 		const close = (): Promise<void> =>
@@ -1413,40 +670,55 @@ export class ThinkfsStoreManager {
 		const record = { branchName, mountRoot: treeRoot, close };
 		store.activeMounts.add(record);
 
-		const cumulativeTracker = createDeltaTracker();
-		const cumulativePaths = new Set<string>();
-		let cumulativeFull: readonly ThinkfsDiffChange[] | undefined;
-
-		const diffChanges = async (baselineIndex?: ThinkfsJournalBaselineIndex): Promise<readonly ThinkfsDiffChange[]> => {
-			const delta = await cumulativeTracker.poll(baselineIndex);
-			if (delta.kind === "unchanged") {
-				return cumulativeFull ?? [...cumulativePaths].map((p) => ({ kind: "modified", path: p }));
+		const diffChanges = async (): Promise<readonly ThinkfsDiffChange[]> => {
+			const stampBefore = await mutationStamp();
+			if (stampBefore !== undefined && cachedDiff && cachedDiff.stamp === stampBefore) {
+				return cachedDiff.changes;
 			}
-			if (delta.kind === "full") {
-				cumulativeFull = delta.changes;
-				cumulativePaths.clear();
-				for (const item of delta.changes) cumulativePaths.add(item.path);
-				return delta.changes;
+			const res = await execThinkfsJson<{
+				readonly comparisons?: ReadonlyArray<{
+					readonly changes?: ReadonlyArray<{ readonly kind: string; readonly path?: { readonly utf8?: string } }>;
+				}>;
+			}>(
+				store.binary,
+				[
+					"--store",
+					store.storeRoot,
+					"-C",
+					store.sourceRoot,
+					"--runtime",
+					"auto",
+					"--json",
+					"diff",
+					"--stat",
+					`${branchName}@0`,
+					branchName,
+				],
+				"diff",
+			);
+			const changes = (res.comparisons?.[0]?.changes ?? [])
+				.map((entry) => ({
+					kind: entry.kind,
+					path: entry.path?.utf8 ?? "",
+				}))
+				.filter((entry) => Boolean(entry.path));
+			if (stampBefore !== undefined) {
+				const stampAfter = await mutationStamp();
+				if (stampAfter === stampBefore) cachedDiff = { stamp: stampAfter, changes };
 			}
-			cumulativeFull = undefined;
-			for (const p of delta.paths) {
-				if (p) cumulativePaths.add(p);
-			}
-			return [...cumulativePaths].map((p) => ({ kind: "modified", path: p }));
+			return changes;
 		};
 
 		return {
 			root: treeRoot,
 			upperRoot,
 			workRoot,
-			sharedDir,
 			driver: "thinkfs",
 			branchName,
 			branchId,
 			preservesLowerAtime: true,
 			preservesHardlinks: false,
-			...(adjustedPaths.size ? { adjustedPaths } : {}),
-			createDeltaTracker,
+			mutationStamp,
 			diffChanges,
 			close,
 		};

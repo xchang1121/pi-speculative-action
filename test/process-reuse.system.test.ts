@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import { appendFile, mkdir, mkdtemp, readFile, rm, symlink, unlink, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, readFile, rm, symlink, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { afterEach, expect, onTestFinished, test, vi } from "vitest";
 import { resolveSpeculativeConfig, withSpeculativeConfig } from "../src/config-schema.ts";
@@ -1009,7 +1009,7 @@ test.skipIf(process.platform !== "linux")(
 		});
 		await withSpeculativeConfig(cfg, async () => {
 			const { executionFingerprint } = await fixture.prepare();
-			const runSpec = async (command: string, id: string, extra?: Record<string, unknown>) => {
+			const runSpec = async (command: string, id: string) => {
 				const args = { command };
 				const action = PI_ACTION_SEMANTICS.buildKey("bash", args, fixture.workspace, "ovl-gxx", {
 					fingerprint: executionFingerprint,
@@ -1024,7 +1024,6 @@ test.skipIf(process.platform !== "linux")(
 					callID: id,
 					signal: new AbortController().signal,
 					executionScope: { sessionID: "ovl-gxx", turnID: id },
-					...extra,
 				});
 			};
 			// 1. Speculate `make -j2 | cat` under kernel overlayfs and verify workspace effects + cross-stdio >log reuse.
@@ -1095,214 +1094,6 @@ test.skipIf(process.platform !== "linux")(
 			} finally {
 				await b3.dispose();
 			}
-
-			// 4. Traversing /tmp (without listing /tmp) must remain valid even if an unrelated host /tmp file is created concurrently.
-			const hostNoise = path.join(os.tmpdir(), `pi-host-tmp-noise-${process.pid}-${Date.now()}.txt`);
-			const tmpTarget = path.join(os.tmpdir(), `pi-spec-tmp-probe-${process.pid}-${Date.now()}.txt`);
-			await writeFile(tmpTarget, "tmp-input", "utf8");
-			try {
-				const noiseTimer = setTimeout(() => {
-					void writeFile(hostNoise, "concurrent-noise", "utf8").catch(() => undefined);
-				}, 50);
-				const b4 = await runSpec(`sleep 0.15 && cat ${JSON.stringify(tmpTarget)}`, "spec-tmp-traversal");
-				clearTimeout(noiseTimer);
-				try {
-					const v4 = await b4.validate!();
-					expect(v4.status, JSON.stringify(v4)).toBe("valid");
-				} finally {
-					await b4.dispose();
-				}
-			} finally {
-				await rm(hostNoise, { force: true }).catch(() => undefined);
-				await rm(tmpTarget, { force: true }).catch(() => undefined);
-			}
-
-			// 5. Intra-tree non-blocking flock(-EAGAIN) on an ephemeral file created & locked inside the same
-			//    process tree (e.g. parent/child JVM hsperfdata) must remain adoptable without false taint:ipc.
-			const intraLockCmd = [
-				"python3 - <<'PY'",
-				"import errno, fcntl, os, subprocess, sys, tempfile",
-				"fd, p = tempfile.mkstemp(prefix='pi-intratree-lock-')",
-				"child_code = 'import errno, fcntl, sys\\nf = open(sys.argv[1], \"rb\")\\ntry:\\n    fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)\\n    sys.exit(2)\\nexcept OSError as e:\\n    assert e.errno in (errno.EAGAIN, errno.EWOULDBLOCK)\\nf.close()'",
-				"try:",
-				"    fcntl.flock(fd, fcntl.LOCK_EX)",
-				"    subprocess.run([sys.executable, '-c', child_code, p], check=True)",
-				"    print('intratree-ok')",
-				"finally:",
-				"    os.close(fd)",
-				"    os.unlink(p)",
-				"PY",
-			].join("\n");
-			const b5 = await runSpec(intraLockCmd, "spec-intratree-lock");
-			try {
-				expect(b5.output?.isError, JSON.stringify(b5.output)).toBe(false);
-				expect(b5.effectFree).toBe(true);
-				const v5 = await b5.validate!();
-				expect(v5.status, JSON.stringify(v5)).toBe("valid");
-			} finally {
-				await b5.dispose();
-			}
-
-			// 6. Non-O_EXCL O_CREAT inside an already-existing /tmp directory (private overlay) with parent/child
-			//    flock(-EAGAIN) and unlink before exit must stay adoptable, while unlinking a pre-existing host /tmp
-			//    file via the same flags must not be treated as ephemeral.
-			const existingTmpDir = await mkdtemp(path.join(os.tmpdir(), "pi-nonexcl-tmp-"));
-			const preExistingHostFile = path.join(existingTmpDir, "preexisting.dat");
-			await writeFile(preExistingHostFile, "host-data\n", "utf8");
-			try {
-				const nonExclNewTarget = path.join(existingTmpDir, `new-${process.pid}.dat`);
-				const nonExclCmd = [
-					"python3 - <<'PY'",
-					"import errno, fcntl, os, subprocess, sys",
-					`p = ${JSON.stringify(nonExclNewTarget)}`,
-					"child_code = 'import errno, fcntl, sys\\nf = open(sys.argv[1], \"rb\")\\ntry:\\n    fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)\\n    sys.exit(2)\\nexcept OSError as e:\\n    assert e.errno in (errno.EAGAIN, errno.EWOULDBLOCK)\\nf.close()'",
-					"fd = os.open(p, os.O_RDWR | os.O_CREAT, 0o600)",
-					"try:",
-					"    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)",
-					"    subprocess.run([sys.executable, '-c', child_code, p], check=True)",
-					"    print('nonexcl-ok')",
-					"finally:",
-					"    os.close(fd)",
-					"    os.unlink(p)",
-					"PY",
-				].join("\n");
-				const b6 = await runSpec(nonExclCmd, "spec-nonexcl-tmp-lock");
-				try {
-					expect(b6.output?.isError, JSON.stringify(b6.output)).toBe(false);
-					expect(b6.effectFree).toBe(true);
-					const v6 = await b6.validate!();
-					expect(v6.status, JSON.stringify(v6)).toBe("valid");
-				} finally {
-					await b6.dispose();
-				}
-
-				const preExistingCmd = [
-					"python3 - <<'PY'",
-					"import os",
-					`p = ${JSON.stringify(preExistingHostFile)}`,
-					"fd = os.open(p, os.O_RDWR | os.O_CREAT, 0o600)",
-					"os.close(fd)",
-					"os.unlink(p)",
-					"print('removed-preexisting')",
-					"PY",
-				].join("\n");
-				const b7 = await runSpec(preExistingCmd, "spec-preexisting-tmp-unlink");
-				try {
-					expect(b7.output?.isError, JSON.stringify(b7.output)).toBe(false);
-					const v7 = await b7.validate!();
-					expect(b7.effectFree, JSON.stringify({ v7, output: b7.output })).toBe(false);
-					expect(v7.status, JSON.stringify(v7)).toBe("valid");
-					await b7.commit();
-					expect(existsSync(preExistingHostFile)).toBe(false);
-				} finally {
-					await b7.dispose();
-				}
-			} finally {
-				await rm(existingTmpDir, { recursive: true, force: true }).catch(() => undefined);
-			}
-
-			// 8. Ephemeral /tmp writes followed by stat("/tmp") in the same or a subsequent child process must not
-			//    fail with metadata_after_write or stale /tmp mtime from the private mount-namespace overlay.
-			const b8a = await runSpec(
-				`python3 -c 'import os, tempfile; p=tempfile.mkdtemp(dir="/tmp"); os.rmdir(p); os.stat("/tmp")'`,
-				"spec-tmp-stat-after-mkdtemp",
-			);
-			try {
-				expect(b8a.output?.isError, JSON.stringify(b8a.output)).toBe(false);
-				const v8a = await b8a.validate!();
-				expect(v8a.status, JSON.stringify(v8a)).toBe("valid");
-			} finally {
-				await b8a.dispose();
-			}
-			const b8b = await runSpec(
-				`python3 -c 'import os, tempfile; p=tempfile.mkdtemp(dir="/tmp"); os.rmdir(p)' && python3 -c 'import os; os.stat("/tmp")'`,
-				"spec-tmp-stat-in-next-child",
-			);
-			try {
-				expect(b8b.output?.isError, JSON.stringify(b8b.output)).toBe(false);
-				const v8b = await b8b.validate!();
-				expect(v8b.status, JSON.stringify(v8b)).toBe("valid");
-			} finally {
-				await b8b.dispose();
-			}
-
-			// 9. Parallel children writing workspace files inside an enclosing shell pipeline must not leak an
-			//    isolated child's pipe taint:ipc into the enclosing command whose own trace owns the pipeline.
-			const b9 = await runSpec(
-				`(python3 -c 'open("p1.txt","w").write("a")' & python3 -c 'open("p2.txt","w").write("b")' & wait; echo done) | cat`,
-				"spec-parallel-pipeline-no-ipc-leak",
-			);
-			try {
-				expect(b9.output?.isError, JSON.stringify(b9.output)).toBe(false);
-				const v9 = await b9.validate!();
-				expect(v9.status, JSON.stringify(v9)).toBe("valid");
-			} finally {
-				await b9.dispose();
-			}
-			// 10. Irrevocable excluded-directory write to a path absent on host (e.g. .git/config.lock or another
-			//     excluded dir created without O_EXCL / renamed) must trigger live online onUnadoptable before exit,
-			//     whereas an exclusive O_CREAT|O_EXCL + unlink cycle inside an excluded dir must not false-positive.
-			await mkdir(path.join(fixture.workspace, ".excluded_dir"), { recursive: true });
-			const excludedCfg = resolveSpeculativeConfig({
-				filesystem: { excludes: [...cfg.filesystem.excludes, ".excluded_dir"] },
-				processReuse: cfg.processReuse,
-			});
-			await withSpeculativeConfig(excludedCfg, async () => {
-				const onlineReasons: string[] = [];
-				let onlineHitAt: number | undefined;
-				let stopWatch10: (() => void) | undefined;
-				const watchSignal10 = new AbortController();
-				const b10Start = performance.now();
-				const b10a = await runSpec(
-					`python3 -c 'import os, time; fd = os.open(".excluded_dir/custom.lock", os.O_WRONLY | os.O_CREAT, 0o600); os.write(fd, b"x"); os.close(fd); time.sleep(0.35); os.unlink(".excluded_dir/custom.lock")'`,
-					"spec-excluded-online-irrevocable",
-					{
-						onUnadoptable: (reason: string) => {
-							if (onlineHitAt === undefined) onlineHitAt = performance.now() - b10Start;
-							onlineReasons.push(reason);
-						},
-						onActorWait: (watch: (s: AbortSignal, o?: { readonly boost?: boolean }) => (() => void) | void) => {
-							stopWatch10 = watch(watchSignal10.signal) ?? undefined;
-						},
-					},
-				);
-				const b10Total = performance.now() - b10Start;
-				try {
-					watchSignal10.abort();
-					stopWatch10?.();
-					expect(b10a.output?.isError, JSON.stringify(b10a.output)).toBe(false);
-					expect(
-						onlineReasons.some((r) => r.startsWith("top_evidence:mutable:") && r.endsWith(".excluded_dir/custom.lock")),
-						`onlineReasons=${JSON.stringify(onlineReasons)} hitAt=${onlineHitAt} total=${b10Total}`,
-					).toBe(true);
-					expect(onlineHitAt).toBeLessThan(b10Total - 50);
-				} finally {
-					await b10a.dispose();
-				}
-				const onlineReasonsExcl: string[] = [];
-				let stopWatch10b: (() => void) | undefined;
-				const watchSignal10b = new AbortController();
-				const b10b = await runSpec(
-					`python3 -c 'import os, time; fd = os.open(".excluded_dir/ephemeral.lock", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600); os.write(fd, b"x"); os.close(fd); time.sleep(0.15); os.unlink(".excluded_dir/ephemeral.lock")'`,
-					"spec-excluded-online-ephemeral-ok",
-					{
-						onUnadoptable: (reason: string) => onlineReasonsExcl.push(reason),
-						onActorWait: (watch: (s: AbortSignal, o?: { readonly boost?: boolean }) => (() => void) | void) => {
-							stopWatch10b = watch(watchSignal10b.signal) ?? undefined;
-						},
-					},
-				);
-				try {
-					watchSignal10b.abort();
-					stopWatch10b?.();
-					expect(b10b.output?.isError, JSON.stringify(b10b.output)).toBe(false);
-					expect(onlineReasonsExcl).toEqual([]);
-					const v10b = await b10b.validate!();
-					expect(v10b.status, JSON.stringify(v10b)).toBe("valid");
-				} finally {
-					await b10b.dispose();
-				}
-			});
 		});
 	},
 );

@@ -1280,8 +1280,6 @@ export class ProcessHandoffOwnership {
 	private readonly observer?: WeakRef<(adoption: ExecutionOperationAdoption) => void>;
 	private readonly scopeOwner?: WeakRef<(scope: ExecutionScope, salvage?: boolean) => boolean>;
 	private readonly consumer?: ExecutionScope;
-	private waiters = 0;
-	private readonly drainListeners = new Set<() => void>();
 	constructor(
 		observer?: (adoption: ExecutionOperationAdoption) => void,
 		acceptScope?: (scope: ExecutionScope, salvage?: boolean) => boolean,
@@ -1290,24 +1288,6 @@ export class ProcessHandoffOwnership {
 		this.consumer = snapshotExecutionScope(consumer);
 		if (observer) this.observer = new WeakRef(observer);
 		if (acceptScope) this.scopeOwner = new WeakRef(acceptScope);
-	}
-	get activeWaiters(): number {
-		return this.waiters;
-	}
-	addWaiter(): () => void {
-		this.waiters++;
-		return releaseOnce(() => {
-			this.waiters--;
-			if (this.waiters === 0) {
-				for (const listener of [...this.drainListeners]) listener();
-			}
-		});
-	}
-	onWaitersDrained(listener: () => void): () => void {
-		this.drainListeners.add(listener);
-		return () => {
-			this.drainListeners.delete(listener);
-		};
 	}
 	/** A live owner may transfer this computation beyond its production turn; age grants no reuse authority. */
 	acceptsScope(
@@ -1792,28 +1772,23 @@ export class ProcessHandoffRegistry<Invocation = never> {
 				}
 				await Promise.allSettled(
 					eligible.map(async (record) => {
-						const releaseWaiter = record.ownership.addWaiter();
-						try {
-							const running = record.state.status === "running";
-							const startedAt = performance.now();
-							const ready = running
-								? (record.advance?.() ?? Promise.resolve(true)).then(
-										(advanced) => advanced && record.completion.then(() => true),
-									)
-								: (record.ownership.pendingWhole?.then(
-										() => true,
-										() => true,
-									) ?? new Promise<never>(() => {}));
-							const advanced = await waitForCompletion(ready, stop);
-							if (advanced.status === "completed" && !advanced.value) return;
-							waits.push({
-								handoff: record,
-								interval: new TimelineInterval(startedAt, performance.now()),
-							});
-							changed.abort();
-						} finally {
-							releaseWaiter();
-						}
+						const running = record.state.status === "running";
+						const startedAt = performance.now();
+						const ready = running
+							? (record.advance?.() ?? Promise.resolve(true)).then(
+									(advanced) => advanced && record.completion.then(() => true),
+								)
+							: (record.ownership.pendingWhole?.then(
+									() => true,
+									() => true,
+								) ?? new Promise<never>(() => {}));
+						const advanced = await waitForCompletion(ready, stop);
+						if (advanced.status === "completed" && !advanced.value) return;
+						waits.push({
+							handoff: record,
+							interval: new TimelineInterval(startedAt, performance.now()),
+						});
+						changed.abort();
 					}),
 				);
 				if (!stop.aborted) break;

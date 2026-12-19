@@ -2313,15 +2313,6 @@ char LICENSE[] SEC("license") = "GPL";
 #ifndef MOUNT_ATTR_RDONLY
 #define MOUNT_ATTR_RDONLY 0x00000001
 #endif
-#ifndef XFS_SUPER_MAGIC
-#define XFS_SUPER_MAGIC 0x58465342
-#endif
-#ifndef BTRFS_SUPER_MAGIC
-#define BTRFS_SUPER_MAGIC 0x9123683e
-#endif
-#ifndef F2FS_SUPER_MAGIC
-#define F2FS_SUPER_MAGIC 0xf2f52010
-#endif
 struct pi_mount_attr {
   uint64_t attr_set;
   uint64_t attr_clr;
@@ -2342,7 +2333,6 @@ struct domain {
   uint64_t watched;
   pid_t owner;
   int observing;
-  int killed;
   int trace;
   unsigned char *events;
   uint64_t event_bytes;
@@ -2404,9 +2394,9 @@ static int cpu_control_enabled;
 static int io_control_enabled;
 static int pids_control_enabled;
 static const char PI_DOMAIN_NORMAL_WEIGHT[] = "100";
-static const char PI_DOMAIN_SPECULATION_WEIGHT[] = "1";
+static const char PI_DOMAIN_SPECULATION_WEIGHT[] = "10";
 static const char PI_DOMAIN_NORMAL_IO_WEIGHT[] = "default 100";
-static const char PI_DOMAIN_SPECULATION_IO_WEIGHT[] = "default 1";
+static const char PI_DOMAIN_SPECULATION_IO_WEIGHT[] = "default 10";
 static volatile sig_atomic_t stopped;
 static void stop(int signal) {
   stopped = signal;
@@ -2455,30 +2445,6 @@ static int read_cgroup_stats(const char *directory, unsigned long long *usage_us
   int found_pids = fscanf(pids_file, "%llu", pids_current) == 1;
   fclose(pids_file);
   return found_pids ? 0 : -1;
-}
-
-static int read_cgroup_populated(const char *directory, unsigned long long *populated) {
-  char path[PATH_MAX];
-  char line[256];
-  if (snprintf(path, sizeof(path), "%s/cgroup.events", directory) >= (int)sizeof(path))
-    return -1;
-  FILE *file = fopen(path, "re");
-  if (!file) {
-    if (errno == ENOENT) {
-      *populated = 0;
-      return 0;
-    }
-    return -1;
-  }
-  int found = 0;
-  while (fgets(line, sizeof(line), file)) {
-    if (sscanf(line, "populated %llu", populated) == 1) {
-      found = 1;
-      break;
-    }
-  }
-  fclose(file);
-  return found ? 0 : -1;
 }
 
 static int apply_domain_weight(const char *directory, int low_priority) {
@@ -2777,9 +2743,7 @@ static int inspected_input(void *record, void *context) {
       continue;
     dev_t device = makedev(current->device >> 20, current->device & 0xfffff);
     if (message->values[index + 1] != device || message->values[index + 2] != current->inode ||
-        (current->filesystem != EXT4_SUPER_MAGIC && current->filesystem != TMPFS_MAGIC &&
-         current->filesystem != XFS_SUPER_MAGIC && current->filesystem != BTRFS_SUPER_MAGIC &&
-         current->filesystem != F2FS_SUPER_MAGIC) ||
+        (current->filesystem != EXT4_SUPER_MAGIC && current->filesystem != TMPFS_MAGIC) ||
         ((current->mode & 0170000) == 0100000 &&
          (current->writers > 0 || current->mappings || current->direct_io)) ||
         (current->inode_lock & 1))
@@ -3631,7 +3595,7 @@ static int respond(struct pi_domain_packet *message, const struct ucred *peer, p
     if (!err) err = validate_overlay_dir(parts[3], peer->uid, 1, &st_merged);
     if (err)
       return err;
-    if (st_upper.st_dev != st_work.st_dev)
+    if (st_lower.st_dev != st_upper.st_dev || st_lower.st_dev != st_work.st_dev)
       return EXDEV;
     if (overlay_sequence == UINT64_MAX)
       return EOVERFLOW;
@@ -3730,8 +3694,6 @@ static int respond(struct pi_domain_packet *message, const struct ucred *peer, p
                  message->operation != PI_DOMAIN_NS_SETUP && group->owner != peer->pid))
     return EACCES;
   if (message->operation == PI_DOMAIN_NS_SETUP) {
-    if (group->killed)
-      return ECANCELED;
     if (active || !message->count || !descendant(peer->pid, group->owner) ||
         peer->pid == group->owner)
       return EACCES;
@@ -3740,8 +3702,6 @@ static int respond(struct pi_domain_packet *message, const struct ucred *peer, p
   if (message->operation == PI_DOMAIN_JOIN) {
     /* A producing task cannot migrate itself out of an already observed domain.
      */
-    if (group->killed)
-      return ECANCELED;
     if (active || message->count || !descendant(peer->pid, group->owner) ||
         peer->pid == group->owner)
       return EACCES;
@@ -3756,17 +3716,9 @@ static int respond(struct pi_domain_packet *message, const struct ucred *peer, p
       return EINVAL;
     message->count = 0;
     if (group->observing)
-      return EPERM;
-    group->killed = 1;
+      return 0;
     int error = write_value(group->path, "cgroup.kill", "1");
-    if (error && error != ENOENT)
-      return error;
-    unsigned long long populated = 1;
-    if (!read_cgroup_populated(group->path, &populated)) {
-      message->values[0] = populated;
-      message->count = 1;
-    }
-    return 0;
+    return error == ENOENT ? 0 : error;
   }
   if (message->operation == PI_DOMAIN_PRIORITY) {
     if (message->count != 1)
@@ -4274,10 +4226,8 @@ done:
     bpf_link__destroy(links[--link_count]);
   ring_buffer__free(events);
   bpf_object__close(object);
-  if (application < 0 && !stopped) {
-    fprintf(stderr, "pi-speculative-domain: execution domain unavailable (exit=%d), running without PI_SPEC_DOMAIN_SOCKET\n", result);
+  if (application < 0 && !stopped)
     execute_application(user, argv + 3, NULL, 0);
-  }
   return stopped ? 128 + stopped : result;
 }
 #endif

@@ -417,28 +417,28 @@ test("after reads private writes; only a proved Actor adoption exposes their eff
 	}
 });
 
-test("releasing caller handles withdraws caller wait without aborting independent in-flight shared cache fills", async () => {
+test("releasing caller handles withdraws caller wait without aborting independent in-flight cache fills", async () => {
 	const gates = { old: gated(), shared: gated(), fresh: gated() };
 	const session = new LocalExecutionSession<string>({
 		settings: () => ({ maxConcurrentActions: 4, resourceCacheMaxEntries: 16, resourceCacheMaxBytes: 1 << 20 }),
-		key: async (c) => PI_ACTION_SEMANTICS.buildKey(c.tool, c.input, process.cwd(), "m", { fingerprint: shared.fingerprint }),
-		route: async () => shared,
+		key: async (c) => PI_ACTION_SEMANTICS.buildKey(c.tool, c.input, process.cwd(), "m", { fingerprint: exclusive.fingerprint }),
+		route: async () => exclusive,
 		authorize: async () => ({ ok: true }),
 		capture: async () => undefined,
-		native: async (c) => String(c.input.path),
+		native: async (c) => String(c.input.command),
 		fork: async (c, _k, _r, _id, sig) => {
-			const name = String(c.input.path) as keyof typeof gates;
-			await Promise.race([gates[name].wait(), aborted(sig, gates[name])]);
+			const cmd = String(c.input.command) as keyof typeof gates;
+			await Promise.race([gates[cmd].wait(), aborted(sig, gates[cmd])]);
 			sig.throwIfAborted();
-			return capturedText(name, async () => name);
+			return capturedText(cmd, async () => cmd);
 		},
 	});
 	try {
-		const rOld = session.speculate(read("old"));
-		const rShared = session.speculate(read("shared"));
-		const rFresh = session.speculate(read("fresh"));
+		const rOld = session.speculate({ tool: "bash", input: { command: "old" } });
+		const rShared = session.speculate({ tool: "bash", input: { command: "shared" } });
+		const rFresh = session.speculate({ tool: "bash", input: { command: "fresh" } });
 		await Promise.all([gates.old.entered, gates.shared.entered, gates.fresh.entered]);
-		const rCoOwner = session.speculate(read("shared"));
+		const rCoOwner = session.speculate({ tool: "bash", input: { command: "shared" } });
 		await new Promise((resolve) => setImmediate(resolve));
 		session.release(rOld.runID);
 		session.release(rShared.runID);
@@ -450,7 +450,7 @@ test("releasing caller handles withdraws caller wait without aborting independen
 		expect(await rCoOwner.completion).toMatchObject({ status: "completed", output: "shared" });
 		expect(await rFresh.completion).toMatchObject({ status: "completed", output: "fresh" });
 		await session.flush();
-		expect(await session.execute(read("old"))).toMatchObject({ served: true, output: "old" });
+		expect(await session.execute({ tool: "bash", input: { command: "old" } })).toMatchObject({ served: true, output: "old" });
 	} finally {
 		for (const g of Object.values(gates)) g.release();
 		await session.close();
@@ -674,10 +674,10 @@ test("exclusive_branch skips unsettled unbounded runs, adopts settled runs, boos
 		isolation: "runtime_sandbox",
 		reuse: "exclusive_branch",
 	};
-	const gates = { running: gated(), lateBad: gated(), write: gated(), unadopt: gated() };
+	const gates = { running: gated(), stalled: gated(), write: gated(), unadopt: gated() };
 	const rejections: string[] = [];
 	const boostEvents: string[] = [];
-	let markLateBad: (() => void) | undefined;
+	let triggerStall: (() => void) | undefined;
 	const session = new LocalExecutionSession<string>({
 		settings: () => ({ maxConcurrentActions: 4, resourceCacheMaxEntries: 16, resourceCacheMaxBytes: 4096 }),
 		key: async (call) => PI_ACTION_SEMANTICS.buildKey(call.tool, call.input, process.cwd(), undefined, { fingerprint: "sandbox" }),
@@ -689,22 +689,21 @@ test("exclusive_branch skips unsettled unbounded runs, adopts settled runs, boos
 		fork: async (call, _key, _route, _runID, signal, resources) => {
 			const cmd = (call.input as { command?: string }).command;
 			if (call.tool === "write") {
-				resources.onActorWait?.((_waitSignal, options) => {
-					if (!options?.boost) return;
-					boostEvents.push("start:true");
-					return () => { boostEvents.push("stop"); };
-				});
-				await Promise.race([gates.write.wait(), aborted(signal, gates.write)]);
+				if ((call.input as { path?: string }).path === "stalled.txt") {
+					resources.onActorWait?.((_waitSignal, options) => {
+						if (options?.boost) triggerStall = options.onStall;
+					});
+					await Promise.race([gates.stalled.wait(), aborted(signal, gates.stalled)]);
+				} else {
+					resources.onActorWait?.((_waitSignal, options) => {
+						if (!options?.boost) return;
+						boostEvents.push("start:true");
+						return () => { boostEvents.push("stop"); };
+					});
+					await Promise.race([gates.write.wait(), aborted(signal, gates.write)]);
+				}
 			} else if (cmd === "running") {
-				resources.onActorWait?.((_waitSignal, options) => {
-					if (!options?.boost) return;
-					boostEvents.push("bash:start:true");
-					return () => { boostEvents.push("bash:stop"); };
-				});
 				await Promise.race([gates.running.wait(), aborted(signal, gates.running)]);
-			} else if (cmd === "late-bad") {
-				markLateBad = () => resources.onUnadoptable?.("top_evidence:mutable:/dev/x", { continuePartial: true });
-				await Promise.race([gates.lateBad.wait(), aborted(signal, gates.lateBad)]);
 			} else if (cmd === "bad") {
 				resources.onUnadoptable?.("mutable_host_input");
 				await Promise.race([gates.unadopt.wait(), aborted(signal, gates.unadopt)]);
@@ -722,25 +721,14 @@ test("exclusive_branch skips unsettled unbounded runs, adopts settled runs, boos
 		rejection: (_call, r) => { rejections.push(r.cause.code); },
 	});
 	try {
-		// Exact-match in-flight unbounded exclusive_branch joins with priority boost and adopts when settled.
+		// Unsettled unbounded exclusive_branch never blocks Actor; Actor runs natively immediately.
 		const runCall: ExecutionCall = { tool: "bash", input: { command: "running" } };
 		const h1 = session.speculate(runCall);
 		await gates.running.entered;
-		setTimeout(() => gates.running.release(), 25);
-		expect(await session.execute(runCall)).toMatchObject({ output: "spec", served: true });
+		const tRun = performance.now();
+		expect(await session.execute(runCall)).toMatchObject({ output: "native:bash:running", served: false });
+		expect(performance.now() - tRun).toBeLessThan(120);
 		await h1.completion;
-		expect(boostEvents).toEqual(["bash:start:true", "bash:stop"]);
-
-		// Exact-match in-flight unbounded exclusive_branch that becomes unadoptable mid-wait wakes Actor immediately.
-		const lateBadCall: ExecutionCall = { tool: "bash", input: { command: "late-bad" } };
-		const hLate = session.speculate(lateBadCall);
-		await gates.lateBad.entered;
-		setTimeout(() => markLateBad?.(), 25);
-		const tLate = performance.now();
-		expect(await session.execute(lateBadCall)).toMatchObject({ output: "native:bash:late-bad", served: false });
-		expect(performance.now() - tLate).toBeLessThan(150);
-		gates.lateBad.release();
-		await hLate.completion;
 
 		// Settled unbounded exclusive_branch is adopted immediately from cache.
 		const settledCall: ExecutionCall = { tool: "bash", input: { command: "settled" } };
@@ -755,7 +743,16 @@ test("exclusive_branch skips unsettled unbounded runs, adopts settled runs, boos
 		setTimeout(() => gates.write.release(), 25);
 		expect(await session.execute(writeCall)).toMatchObject({ output: "spec", served: true });
 		await Promise.all([hw1.completion, hw2.completion]);
-		expect(boostEvents).toEqual(["bash:start:true", "bash:stop", "start:true", "stop"]);
+		expect(boostEvents).toEqual(["start:true", "stop"]);
+
+		// Stalled in-flight exclusive_branch wakes Actor wait and falls back to native execution.
+		const stallCall: ExecutionCall = { tool: "write", input: { path: "stalled.txt", content: "hi" } };
+		const hStall = session.speculate(stallCall);
+		await gates.stalled.entered;
+		setTimeout(() => triggerStall?.(), 25);
+		expect(await session.execute(stallCall)).toMatchObject({ output: "native:write:stalled.txt", served: false });
+		gates.stalled.release();
+		await hStall.completion;
 
 		const badCall: ExecutionCall = { tool: "bash", input: { command: "bad" } };
 		const h3 = session.speculate(badCall);
@@ -770,7 +767,7 @@ test("exclusive_branch skips unsettled unbounded runs, adopts settled runs, boos
 		expect(rejections).toContain("process_provenance_indeterminate");
 	} finally {
 		gates.running.release();
-		gates.lateBad.release();
+		gates.stalled.release();
 		gates.write.release();
 		gates.unadopt.release();
 		await session.close();
@@ -1048,80 +1045,6 @@ test("special procfs/sysfs paths classify as clock, binary files skip pattern pr
 		expect(await fresh.completion).toMatchObject({ status: "completed", output: "fresh" });
 	} finally {
 		slotGate.release();
-		await session.close();
-	}
-});
-
-test("released exclusive_branch stays detached when uncontended, aborts on contending exclusive_branch unless waiters are active", async () => {
-	const dir = await directories.create();
-	const idleGate = gated();
-	const joinedGate = gated();
-	const contenderGate = gated();
-	let activeWaiters = 1;
-	let notifyDrained: (() => void) | undefined;
-	const abortedCmds: string[] = [];
-	const session = new LocalExecutionSession<string>({
-		settings: () => ({ maxConcurrentActions: 4, resourceCacheMaxEntries: 16, resourceCacheMaxBytes: 1 << 20 }),
-		key: async (c) => PI_ACTION_SEMANTICS.buildKey(c.tool, c.input, dir, "memory", { fingerprint: exclusive.fingerprint }),
-		route: async () => exclusive,
-		authorize: async () => ({ ok: true }),
-		fork: async (c, _k, _r, _id, sig, resources) => {
-			const cmd = String(c.input.command);
-			sig.addEventListener("abort", () => abortedCmds.push(cmd), { once: true });
-			if (cmd === "refuted-idle") {
-				resources.onActiveWaiters?.(() => false);
-				await Promise.race([idleGate.wait(), aborted(sig, idleGate)]);
-				sig.throwIfAborted();
-			} else if (cmd === "refuted-joined") {
-				resources.onActiveWaiters?.(
-					() => activeWaiters > 0,
-					(cb) => {
-						notifyDrained = cb;
-						return () => {
-							if (notifyDrained === cb) notifyDrained = undefined;
-						};
-					},
-				);
-				await Promise.race([joinedGate.wait(), aborted(sig, joinedGate)]);
-				sig.throwIfAborted();
-			} else if (cmd === "contender") {
-				await Promise.race([contenderGate.wait(), aborted(sig, contenderGate)]);
-				sig.throwIfAborted();
-			}
-			return capturedText(cmd, async () => cmd);
-		},
-		capture: async () => undefined,
-		native: async (c) => String(c.input.command),
-	});
-	try {
-		const idle = session.speculate({ tool: "bash", input: { command: "refuted-idle" } });
-		await idleGate.entered;
-		session.release(idle.runID);
-		expect(await idle.completion).toMatchObject({ status: "cancelled" });
-		await new Promise((r) => setTimeout(r, 20));
-		expect(abortedCmds.includes("refuted-idle")).toBe(false);
-
-		const contender = session.speculate({ tool: "bash", input: { command: "contender" } });
-		await contenderGate.entered;
-		expect(abortedCmds.includes("refuted-idle")).toBe(true);
-
-		const joined = session.speculate({ tool: "bash", input: { command: "refuted-joined" } });
-		await joinedGate.entered;
-		session.release(joined.runID);
-		expect(await joined.completion).toMatchObject({ status: "cancelled" });
-		await new Promise((r) => setTimeout(r, 20));
-		expect(abortedCmds.includes("refuted-joined")).toBe(false);
-
-		activeWaiters = 0;
-		notifyDrained?.();
-		await expect.poll(() => abortedCmds.includes("refuted-joined")).toBe(true);
-
-		contenderGate.release();
-		await contender.completion;
-	} finally {
-		idleGate.release();
-		joinedGate.release();
-		contenderGate.release();
 		await session.close();
 	}
 });

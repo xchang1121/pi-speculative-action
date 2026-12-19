@@ -321,17 +321,11 @@ export async function executionDomainCollector(binary: string) {
 					}
 				},
 				kill: () => {
-					if (phase === "closed") return { ok: true, populated: false };
+					if (phase === "closed") return;
 					try {
-						const answer = request(14, id);
-						const populated = answer.readUInt32LE(4) >= 1 ? answer.readBigUInt64LE(16) !== 0n : true;
-						return { ok: true, populated };
-					} catch (error) {
-						const msg = error instanceof Error ? error.message : String(error);
-						if (/\b(?:ENOENT|No such file)\b/i.test(msg)) {
-							return { ok: true, populated: false };
-						}
-						return { ok: false, populated: true };
+						request(14, id);
+					} catch {
+						/* Domain may already be closed or empty. */
 					}
 				},
 				priority: (boost: boolean) => {
