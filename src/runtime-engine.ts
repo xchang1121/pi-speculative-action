@@ -933,6 +933,9 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 								onUnadoptable: (reason, options) => {
 									if (entry.work.controller.signal.aborted) return;
 									entry.unadoptable ??= reason;
+									if (entry.actorWaitAborts) {
+										for (const waitAbort of [...entry.actorWaitAborts]) waitAbort.abort();
+									}
 									if (options?.continuePartial && this.hasPartialOutputs(entry)) {
 										entry.partialOnly = true;
 										this.syncLiveWatch(entry);
@@ -940,9 +943,6 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 										return;
 									}
 									this.syncLiveWatch(entry);
-									if (entry.actorWaitAborts) {
-										for (const waitAbort of [...entry.actorWaitAborts]) waitAbort.abort();
-									}
 									if (!entry.parent && entry.key && entry.route.reuse === "exclusive_branch")
 										this.rememberEpochKey(this.unadoptableKeys, entry.key.key, entry.id, reason);
 									if (!entry.pins && !this.hasParentUsers(entry)) {
@@ -1073,7 +1073,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					const runningExclusive =
 						entry.work.execution.status === "running" && entry.route.reuse === "exclusive_branch";
 					if (
-						(runningExclusive && (entry.unadoptable !== undefined || match.kind !== "exact")) ||
+						(runningExclusive && (entry.unadoptable !== undefined || effect !== "workspace_mutation")) ||
 						(entry.work.execution.status === "running" && actor && entry.route.separateAuthoritative === true)
 					) {
 						if (
@@ -1181,7 +1181,9 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 							key,
 							branch: execution.output,
 							exclude: entry,
-							abortExclusive: effect === "workspace_mutation",
+							abortExclusive:
+								effect === "workspace_mutation" ||
+								(execution.output.resources.length > 0 && execution.output.effectFree !== true),
 						});
 						if (!entry.parent) {
 							this.adoptedHandles.add(entry.id);
