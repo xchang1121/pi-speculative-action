@@ -1066,6 +1066,34 @@ test.skipIf(process.platform !== "linux")(
 			await fixture.tool.execute("actor-nested-tmp", { command: `${pyCmd} && echo done` });
 			expect(fixture.backend.actorMetrics().hits).toBeGreaterThan(hitsBefore);
 			expect(await readFile(nestedTmpPath, "utf8")).toBe("nested-ok");
+
+			// 3. An Actor pipeline child reading bash's pipe (e.g. `head`) must not poison future speculative pipelines via unadoptableWeakKeys.
+			await fixture.tool.execute("actor-pipe", { command: "printf 'a\\nb\\n' | head -5" });
+			await fixture.backend.flushActorPublications();
+			const unadoptReasons: string[] = [];
+			const pipeArgs = { command: "printf 'c\\nd\\n' | head -5" };
+			const pipeAction = PI_ACTION_SEMANTICS.buildKey("bash", pipeArgs, fixture.workspace, "ovl-gxx", {
+				fingerprint: executionFingerprint,
+				context: fixture.invocation(pipeArgs),
+			})!;
+			const b3 = await fixture.world.speculation.execute({
+				cwd: fixture.workspace,
+				tool: fixture.tool,
+				toolName: "bash",
+				args: pipeArgs,
+				action: pipeAction,
+				callID: "spec-pipe",
+				signal: new AbortController().signal,
+				executionScope: { sessionID: "ovl-gxx", turnID: "spec-pipe" },
+				onUnadoptable: (reason: string) => unadoptReasons.push(reason),
+			});
+			try {
+				const v3 = await b3.validate!();
+				expect(unadoptReasons).toEqual([]);
+				expect(v3.status, JSON.stringify(v3)).toBe("valid");
+			} finally {
+				await b3.dispose();
+			}
 		});
 	},
 );

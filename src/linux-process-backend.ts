@@ -3142,7 +3142,7 @@ export class LinuxProcessReuseBackend {
 				if (acquired.kind !== "work") throw new Error("process work reservation failed");
 				this.add(session, outlet ? "wholeCommandMisses" : "misses");
 				const priorUnadoptable = this.unadoptableWeakKeys.get(weakKey);
-				if (priorUnadoptable && session.invocation) markSessionUnadoptable(session, priorUnadoptable);
+				if (outlet && priorUnadoptable && session.invocation) markSessionUnadoptable(session, priorUnadoptable);
 				try {
 					TimelineInterval.group(preparation, session);
 					recordProcessDependency(session, ownedDependency(preparation), domain?.pid);
