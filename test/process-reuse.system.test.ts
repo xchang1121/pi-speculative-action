@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import { appendFile, mkdir, readFile, rm, symlink, unlink, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, readFile, rm, symlink, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { afterEach, expect, onTestFinished, test, vi } from "vitest";
 import { resolveSpeculativeConfig, withSpeculativeConfig } from "../src/config-schema.ts";
@@ -1118,23 +1118,86 @@ test.skipIf(process.platform !== "linux")(
 
 			// 5. Intra-tree non-blocking flock(-EAGAIN) on an ephemeral file created & locked inside the same
 			//    process tree (e.g. parent/child JVM hsperfdata) must remain adoptable without false taint:ipc.
-			const intraLockScript = [
-				"import fcntl, os, subprocess, sys, tempfile",
+			const intraLockCmd = [
+				"python3 - <<'PY'",
+				"import errno, fcntl, os, subprocess, sys, tempfile",
 				"fd, p = tempfile.mkstemp(prefix='pi-intratree-lock-')",
+				"child_code = 'import errno, fcntl, sys\\nf = open(sys.argv[1], \"rb\")\\ntry:\\n    fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)\\n    sys.exit(2)\\nexcept OSError as e:\\n    assert e.errno in (errno.EAGAIN, errno.EWOULDBLOCK)\\nf.close()'",
 				"try:",
 				"    fcntl.flock(fd, fcntl.LOCK_EX)",
-				"    r = subprocess.run([sys.executable, '-c', 'import fcntl, errno, sys\\nf=open(sys.argv[1], \"rb\")\\ntry:\\n fcntl.flock(f, fcntl.LOCK_EX|fcntl.LOCK_NB)\\nexcept OSError as e:\\n assert e.errno in (errno.EAGAIN, errno.EWOULDBLOCK)\\nf.close()', p], check=True)",
+				"    subprocess.run([sys.executable, '-c', child_code, p], check=True)",
 				"    print('intratree-ok')",
 				"finally:",
 				"    os.close(fd)",
 				"    os.unlink(p)",
+				"PY",
 			].join("\n");
-			const b5 = await runSpec(`python3 -c ${JSON.stringify(intraLockScript)}`, "spec-intratree-lock");
+			const b5 = await runSpec(intraLockCmd, "spec-intratree-lock");
 			try {
+				expect(b5.output?.isError, JSON.stringify(b5.output)).toBe(false);
+				expect(b5.effectFree).toBe(true);
 				const v5 = await b5.validate!();
 				expect(v5.status, JSON.stringify(v5)).toBe("valid");
 			} finally {
 				await b5.dispose();
+			}
+
+			// 6. Non-O_EXCL O_CREAT inside an already-existing /tmp directory (private overlay) with parent/child
+			//    flock(-EAGAIN) and unlink before exit must stay adoptable, while unlinking a pre-existing host /tmp
+			//    file via the same flags must not be treated as ephemeral.
+			const existingTmpDir = await mkdtemp(path.join(os.tmpdir(), "pi-nonexcl-tmp-"));
+			const preExistingHostFile = path.join(existingTmpDir, "preexisting.dat");
+			await writeFile(preExistingHostFile, "host-data\n", "utf8");
+			try {
+				const nonExclNewTarget = path.join(existingTmpDir, `new-${process.pid}.dat`);
+				const nonExclCmd = [
+					"python3 - <<'PY'",
+					"import errno, fcntl, os, subprocess, sys",
+					`p = ${JSON.stringify(nonExclNewTarget)}`,
+					"child_code = 'import errno, fcntl, sys\\nf = open(sys.argv[1], \"rb\")\\ntry:\\n    fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)\\n    sys.exit(2)\\nexcept OSError as e:\\n    assert e.errno in (errno.EAGAIN, errno.EWOULDBLOCK)\\nf.close()'",
+					"fd = os.open(p, os.O_RDWR | os.O_CREAT, 0o600)",
+					"try:",
+					"    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)",
+					"    subprocess.run([sys.executable, '-c', child_code, p], check=True)",
+					"    print('nonexcl-ok')",
+					"finally:",
+					"    os.close(fd)",
+					"    os.unlink(p)",
+					"PY",
+				].join("\n");
+				const b6 = await runSpec(nonExclCmd, "spec-nonexcl-tmp-lock");
+				try {
+					expect(b6.output?.isError, JSON.stringify(b6.output)).toBe(false);
+					expect(b6.effectFree).toBe(true);
+					const v6 = await b6.validate!();
+					expect(v6.status, JSON.stringify(v6)).toBe("valid");
+				} finally {
+					await b6.dispose();
+				}
+
+				const preExistingCmd = [
+					"python3 - <<'PY'",
+					"import os",
+					`p = ${JSON.stringify(preExistingHostFile)}`,
+					"fd = os.open(p, os.O_RDWR | os.O_CREAT, 0o600)",
+					"os.close(fd)",
+					"os.unlink(p)",
+					"print('removed-preexisting')",
+					"PY",
+				].join("\n");
+				const b7 = await runSpec(preExistingCmd, "spec-preexisting-tmp-unlink");
+				try {
+					expect(b7.output?.isError, JSON.stringify(b7.output)).toBe(false);
+					const v7 = await b7.validate!();
+					expect(b7.effectFree, JSON.stringify({ v7, output: b7.output })).toBe(false);
+					expect(v7.status, JSON.stringify(v7)).toBe("valid");
+					await b7.commit();
+					expect(existsSync(preExistingHostFile)).toBe(false);
+				} finally {
+					await b7.dispose();
+				}
+			} finally {
+				await rm(existingTmpDir, { recursive: true, force: true }).catch(() => undefined);
 			}
 		});
 	},

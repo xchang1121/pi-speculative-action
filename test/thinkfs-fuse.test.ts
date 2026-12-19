@@ -297,4 +297,28 @@ describe("ThinkFS FUSE + identity-blocks fallback driver", () => {
 		}
 		expect(await tracker.poll({ byHostIno })).toEqual({ kind: "unchanged" });
 	});
+
+	it("returns false from syncBaselineIncremental when delta reaches baseline size", async ({ skip }) => {
+		const registry = new ThinkfsCapabilityRegistry();
+		const manager = new ThinkfsStoreManager(registry);
+		await using _cleanup = onExit(async () => {
+			await manager.dispose();
+			registry.dispose();
+		});
+		const cap = await registry.capability();
+		if (!cap.available) return skip(cap.detail);
+
+		const root = await mkdtemp(path.join(os.tmpdir(), "pi-thinkfs-inc-"));
+		const sourceRoot = path.join(root, "source");
+		await mkdir(sourceRoot);
+		await using _rm = onExit(async () => rm(root, { recursive: true, force: true }));
+		await writeFile(path.join(sourceRoot, "a.txt"), "a\n", "utf8");
+		await manager.syncBaseline(sourceRoot);
+		const fellBack = await manager.syncBaselineIncremental(sourceRoot, {}, {
+			changed: new Set(["a.txt", "b.txt"]),
+			removed: new Set(),
+			baselineEntryCount: 2,
+		});
+		expect(fellBack).toBe(false);
+	});
 });

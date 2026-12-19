@@ -1197,6 +1197,7 @@ export interface TraceTail extends AsyncDisposable {
 	readonly blockingTaints?: ReadonlySet<ProvenanceTaint>;
 	readonly blockingUnsupportedSyscall?: string;
 	readonly metadataChangedPaths?: ReadonlySet<string>;
+	readonly lockConflictPaths?: ReadonlySet<string>;
 	readonly readPaths?: ReadonlySet<string>;
 	readonly listedPaths?: ReadonlySet<string>;
 	readonly writtenPaths?: ReadonlySet<string>;
@@ -1291,6 +1292,7 @@ export function traceTail(
 	const liveStatsByPath = new Map<string, Set<string>>();
 	const selfRelatimeKeys = new Set<string>();
 	const metadataChangedPaths = new Set<string>();
+	const lockConflictPaths = new Set<string>();
 	const clearPathStats = (target: string) => {
 		const keys = liveStatsByPath.get(target);
 		if (!keys) return;
@@ -1477,7 +1479,8 @@ export function traceTail(
 							(writtenPaths.has(lockTarget) ||
 								semanticRoots.some((r) => containsLogicalPath(r, lockTarget))),
 					);
-					if (!localToExecution) blockingTaints.add("ipc");
+					if (!lockTarget) blockingTaints.add("ipc");
+					else if (!localToExecution) lockConflictPaths.add(lockTarget);
 				}
 			}
 			if (ok && record.name === "socket" && record.args[0] === 16n) {
@@ -1516,10 +1519,17 @@ export function traceTail(
 					const follow = record.name !== "lstat" && !(Number(record.args[record.name === "statx" ? 2 : 3] ?? 0n) & 0x100);
 					const statKey = `${target}\0${follow ? "1" : "0"}\0${record.stat.fields?.join(",") ?? ""}`;
 					const prev = liveStats.get(statKey);
+					const externalRelatimeArmed =
+						prev?.relatimeArmed === true &&
+						!semanticRoots.some((r) => containsLogicalPath(r, target));
 					const selfRelatime =
 						prev !== undefined &&
 						prev.digest !== record.stat.digest &&
-						isSelfRelatimeAdvance(prev, record.stat, readPaths.has(target) || listedPaths.has(target));
+						isSelfRelatimeAdvance(
+							prev,
+							record.stat,
+							readPaths.has(target) || listedPaths.has(target) || externalRelatimeArmed,
+						);
 					if (selfRelatime) {
 						selfRelatimeKeys.add(statKey);
 					} else if (prev !== undefined && prev.digest !== record.stat.digest && !selfRelatimeKeys.has(statKey)) {
@@ -1604,6 +1614,7 @@ export function traceTail(
 			return blockingUnsupportedSyscall;
 		},
 		metadataChangedPaths,
+		lockConflictPaths,
 		readPaths,
 		listedPaths,
 		writtenPaths,
@@ -1736,9 +1747,15 @@ export async function findEphemeralSubtreeWrites(
 	execution?: { readonly pid: number; readonly start: number },
 	signal?: AbortSignal,
 	pathFilter?: (target: string) => boolean,
+	options?: {
+		readonly partial?: boolean;
+		readonly allowNonExclusiveCreate?: (target: string) => boolean;
+	},
 ): Promise<Set<string> | undefined> {
 	const byPid = snap.index?.byPid;
 	if (!byPid) return undefined;
+	const partial = options?.partial === true;
+	const allowNonExcl = options?.allowNonExclusiveCreate;
 	const slice = createEventLoopSlice(signal);
 	const selected = new Map<number, number>();
 	const ordered: BinaryRecord[] = [];
@@ -1785,11 +1802,20 @@ export async function findEphemeralSubtreeWrites(
 	if (!writtenPaths.size) return writtenPaths;
 	const states = new Map<string, "absent" | "file" | "dir">();
 	const completed = new Set<string>();
+	const poisoned = new Set<string>();
+	const dependsOnParentDir = new Set<string>();
+	const poison = (target: string): boolean => {
+		poisoned.add(target);
+		return !partial;
+	};
 	for (const record of ordered) {
 		const yieldPromise = slice();
 		if (yieldPromise) await yieldPromise;
 		if (record.incomplete || record.unsupported || record.pending) {
-			if (!record.paths?.length || record.paths.some((p) => writtenPaths.has(p))) return undefined;
+			if (!record.paths?.length) return undefined;
+			for (const p of record.paths) {
+				if (writtenPaths.has(p) && poison(p)) return undefined;
+			}
 			continue;
 		}
 		if (!record.paths?.length) continue;
@@ -1797,69 +1823,98 @@ export async function findEphemeralSubtreeWrites(
 		const { name, args } = record;
 		if (EPHEMERAL_RENAME_CALLS.has(name)) {
 			if (!record.paths.some((p) => writtenPaths.has(p))) continue;
-			if (!ok || (name === "renameat2" && (args[4] ?? 0n) !== 0n) || record.paths.length !== 2) return undefined;
+			if (!ok || (name === "renameat2" && (args[4] ?? 0n) !== 0n) || record.paths.length !== 2) {
+				for (const p of record.paths) {
+					if (writtenPaths.has(p) && poison(p)) return undefined;
+				}
+				continue;
+			}
 			const [src, dst] = record.paths as [string, string];
+			const dstParent = path.posix.dirname(dst);
 			if (
 				!writtenPaths.has(src) ||
 				!writtenPaths.has(dst) ||
+				poisoned.has(src) ||
+				poisoned.has(dst) ||
+				poisoned.has(dstParent) ||
 				states.get(src) !== "file" ||
-				states.get(path.posix.dirname(dst)) !== "dir" ||
+				states.get(dstParent) !== "dir" ||
 				states.get(dst) === "dir"
-			)
-				return undefined;
+			) {
+				if (writtenPaths.has(src) && poison(src)) return undefined;
+				if (writtenPaths.has(dst) && poison(dst)) return undefined;
+				continue;
+			}
 			if (src !== dst) {
 				states.set(src, "absent");
 				completed.add(src);
 			}
 			states.set(dst, "file");
+			dependsOnParentDir.add(dst);
 			continue;
 		}
 		for (const target of record.paths) {
-			if (!writtenPaths.has(target)) continue;
-			if (EPHEMERAL_ESCAPE_CALLS.has(name)) return undefined;
+			if (!writtenPaths.has(target) || poisoned.has(target)) continue;
+			if (EPHEMERAL_ESCAPE_CALLS.has(name)) {
+				if (poison(target)) return undefined;
+				continue;
+			}
 			const state = states.get(target) ?? "absent";
 			if (!ok) {
-				if (state === "absent" && record.result !== -2 && record.result !== -20) return undefined;
+				if (state === "absent" && record.result !== -2 && record.result !== -20) {
+					if (poison(target)) return undefined;
+				}
 				continue;
 			}
 			const openFlags = name === "open" ? Number(args[1] ?? 0n) : name === "openat" ? Number(args[2] ?? 0n) : 0;
-			const parentOwnedDir = states.get(path.posix.dirname(target)) === "dir";
-			const isExclFileCreate =
-				((name === "open" || name === "openat") &&
-					((openFlags & LINUX_O_CREAT_EXCL) === LINUX_O_CREAT_EXCL ||
-						(parentOwnedDir && (openFlags & LINUX_O_CREAT) !== 0))) ||
-				(parentOwnedDir && name === "creat");
+			const parentDir = path.posix.dirname(target);
+			const parentOwnedDir = !poisoned.has(parentDir) && states.get(parentDir) === "dir";
+			const hasOpenCreat = (name === "open" || name === "openat") && (openFlags & LINUX_O_CREAT) !== 0;
+			const isStrictExcl =
+				(name === "open" || name === "openat") && (openFlags & LINUX_O_CREAT_EXCL) === LINUX_O_CREAT_EXCL;
+			const isParentCreat = parentOwnedDir && (hasOpenCreat || name === "creat");
+			const isIsolatedCreat = Boolean(allowNonExcl?.(target) && (hasOpenCreat || name === "creat"));
+			const isExclFileCreate = isStrictExcl || isParentCreat || isIsolatedCreat;
 			const isDirCreate = name === "mkdir" || name === "mkdirat";
 			const isFileRemove =
 				name === "unlink" || (name === "unlinkat" && (Number(args[2] ?? 0n) & LINUX_AT_REMOVEDIR) === 0);
 			const isDirRemove =
 				name === "rmdir" || (name === "unlinkat" && (Number(args[2] ?? 0n) & LINUX_AT_REMOVEDIR) !== 0);
 			if (state === "absent") {
-				if (isExclFileCreate) states.set(target, "file");
-				else if (isDirCreate) states.set(target, "dir");
-				else return undefined;
+				if (isExclFileCreate) {
+					states.set(target, "file");
+					if (!isStrictExcl && !isIsolatedCreat && isParentCreat) dependsOnParentDir.add(target);
+				} else if (isDirCreate) {
+					states.set(target, "dir");
+				} else if (poison(target)) {
+					return undefined;
+				}
 			} else if (state === "file") {
 				if (isFileRemove) {
 					states.set(target, "absent");
 					completed.add(target);
-				} else if (
-					((name === "open" || name === "openat") && (openFlags & LINUX_O_CREAT_EXCL) === LINUX_O_CREAT_EXCL) ||
-					isDirCreate ||
-					isDirRemove
-				)
-					return undefined;
+				} else if (isStrictExcl || isDirCreate || isDirRemove) {
+					if (poison(target)) return undefined;
+				}
 			} else {
 				if (isDirRemove) {
 					states.set(target, "absent");
 					completed.add(target);
-				} else if (isExclFileCreate || isDirCreate || isFileRemove) return undefined;
+				} else if (isExclFileCreate || isDirCreate || isFileRemove) {
+					if (poison(target)) return undefined;
+				}
 			}
 		}
 	}
+	const ephemeral = new Set<string>();
 	for (const target of writtenPaths) {
-		if (states.get(target) !== "absent" || !completed.has(target)) return undefined;
+		if (!poisoned.has(target) && states.get(target) === "absent" && completed.has(target)) {
+			ephemeral.add(target);
+		} else if (!partial) {
+			return undefined;
+		}
 	}
-	if (execution) {
+	if (execution && ephemeral.size) {
 		for (const [pid, lines] of byPid) {
 			const cutoff = selected.get(pid);
 			const end = cutoff === undefined ? lines.length : cutoff;
@@ -1867,12 +1922,27 @@ export async function findEphemeralSubtreeWrites(
 				const yieldPromise = slice();
 				if (yieldPromise) await yieldPromise;
 				for (const target of lines[i]!.paths ?? []) {
-					if (writtenPaths.has(target)) return undefined;
+					if (ephemeral.has(target)) {
+						if (!partial) return undefined;
+						ephemeral.delete(target);
+					}
 				}
 			}
 		}
 	}
-	return writtenPaths;
+	if (dependsOnParentDir.size) {
+		let pruned = true;
+		while (pruned) {
+			pruned = false;
+			for (const target of ephemeral) {
+				if (dependsOnParentDir.has(target) && !ephemeral.has(path.posix.dirname(target))) {
+					ephemeral.delete(target);
+					pruned = true;
+				}
+			}
+		}
+	}
+	return ephemeral;
 }
 export async function observeExecution(
 	source: TraceTail,

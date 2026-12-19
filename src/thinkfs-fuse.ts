@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { speculativeConfig } from "./config-schema.ts";
-import { hashExecutableFile, invalidateSharedFilesystemReadView } from "./filesystem-evidence.ts";
+import { hashExecutableFile, invalidateSharedFilesystemReadView, mapFilesystem } from "./filesystem-evidence.ts";
 import { BoundedRecencyMap, errorMessage, execHostFile, execHostText, resolveHostExecutable, speculativeTempDir } from "./primitives.ts";
 
 const THINKFS_EPOCH = "thinkfs-fuse-identity-blocks-v1";
@@ -1045,28 +1045,60 @@ export class ThinkfsStoreManager {
 	async syncBaselineIncremental(
 		sourceRoot: string,
 		options: ThinkfsCapabilityOptions = {},
-		delta: { readonly changed: ReadonlySet<string>; readonly removed: ReadonlySet<string> },
+		delta: {
+			readonly changed: ReadonlySet<string>;
+			readonly removed: ReadonlySet<string>;
+			readonly baselineEntryCount?: number;
+		},
 		baselineToken?: object,
 		signal?: AbortSignal,
 	): Promise<boolean> {
+		if (
+			delta.baselineEntryCount !== undefined &&
+			delta.changed.size + delta.removed.size >= delta.baselineEntryCount
+		) {
+			return false;
+		}
 		const store = await this.getStore(sourceRoot, options);
 		return this.serialize(store, async () => {
 			signal?.throwIfAborted();
 			if (!store.initialized || !store.baselineBranch || !store.baselineTreeRoot) return false;
 			try {
 				const baseTree = await this.ensureBaselineMountedLocked(store, signal);
-				const removedSorted = [...delta.removed]
-					.filter((rel) => Boolean(rel))
-					.sort((a, b) => b.split("/").length - a.split("/").length);
-				const changedSorted = [...delta.changed]
-					.filter((rel) => Boolean(rel))
-					.sort((a, b) => a.split("/").length - b.split("/").length);
+				const removedList = [...delta.removed].filter((rel) => Boolean(rel));
+				const changedList = [...delta.changed].filter((rel) => Boolean(rel));
 				const touchedParents = new Set<string>();
 				const recordParents = (rel: string) => {
 					for (let cur = path.posix.dirname(rel); cur && cur !== "."; cur = path.posix.dirname(cur)) {
 						touchedParents.add(cur);
 					}
 				};
+				const statResults = await mapFilesystem(
+					changedList,
+					async (rel) => {
+						const srcPath = path.join(sourceRoot, rel);
+						try {
+							const srcStat = await lstat(srcPath, { bigint: true });
+							return { rel, srcPath, srcStat, missing: false as const };
+						} catch (error) {
+							if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+								return { rel, srcPath, srcStat: undefined, missing: true as const };
+							}
+							throw error;
+						}
+					},
+					signal,
+				);
+				for (const entry of statResults) {
+					if (entry.missing) continue;
+					const { srcStat } = entry;
+					if (
+						(srcStat.isFile() && srcStat.nlink > 1n) ||
+						(!srcStat.isFile() && !srcStat.isDirectory() && !srcStat.isSymbolicLink())
+					) {
+						return false;
+					}
+				}
 				let dirty = false;
 				const dropDirtyBaseline = () => {
 					const previous = store.baselineBranch;
@@ -1080,66 +1112,77 @@ export class ThinkfsStoreManager {
 					store.baselineToken = undefined;
 					if (previous) this.trackStoreBackground(store, this.removeBranchAndUnmount(store, previous, previousTree));
 				};
+				const runByDepth = async <T>(
+					items: readonly T[],
+					relOf: (item: T) => string,
+					descending: boolean,
+					fn: (item: T) => Promise<void>,
+				) => {
+					const byDepth = new Map<number, T[]>();
+					for (const item of items) {
+						const depth = relOf(item).split("/").length;
+						let bucket = byDepth.get(depth);
+						if (!bucket) byDepth.set(depth, (bucket = []));
+						bucket.push(item);
+					}
+					for (const [, bucket] of [...byDepth.entries()].sort((a, b) => (descending ? b[0] - a[0] : a[0] - b[0]))) {
+						await mapFilesystem(bucket, fn, signal);
+					}
+				};
 				try {
-					for (const rel of removedSorted) {
-						signal?.throwIfAborted();
-						const dst = path.join(baseTree, rel);
+					const allRemoved = [...removedList, ...statResults.filter((entry) => entry.missing).map((entry) => entry.rel)];
+					await runByDepth(allRemoved, (rel) => rel, true, async (rel) => {
 						dirty = true;
-						await rm(dst, { recursive: true, force: true });
+						await rm(path.join(baseTree, rel), { recursive: true, force: true });
 						store.baselineAdjustedPaths.delete(rel);
 						recordParents(rel);
-					}
-					for (const rel of changedSorted) {
-						signal?.throwIfAborted();
-						const srcPath = path.join(sourceRoot, rel);
-						const dstPath = path.join(baseTree, rel);
-						let srcStat: BigIntStats;
-						try {
-							srcStat = await lstat(srcPath, { bigint: true });
-						} catch (error) {
-							if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
-								dirty = true;
+					});
+					const dirEntries = statResults.filter((entry) => !entry.missing && entry.srcStat.isDirectory());
+					await runByDepth(dirEntries, (entry) => entry.rel, false, async (entry) => {
+						const dstPath = path.join(baseTree, entry.rel);
+						dirty = true;
+						const dstStat = await lstat(dstPath, { bigint: true }).catch(() => undefined);
+						if (dstStat && !dstStat.isDirectory()) await rm(dstPath, { recursive: true, force: true });
+						await mkdir(dstPath, { recursive: true });
+						await chmod(dstPath, Number(entry.srcStat!.mode & 0o7777n));
+						store.baselineAdjustedPaths.add(entry.rel);
+						recordParents(entry.rel);
+					});
+					const leafEntries = statResults.filter((entry) => !entry.missing && !entry.srcStat.isDirectory());
+					const leafParents = [...new Set(leafEntries.map((entry) => path.posix.dirname(entry.rel)).filter((p) => p && p !== "."))];
+					await runByDepth(leafParents, (rel) => rel, false, async (rel) => {
+						dirty = true;
+						await mkdir(path.join(baseTree, rel), { recursive: true });
+					});
+					await mapFilesystem(
+						leafEntries,
+						async (entry) => {
+							const dstPath = path.join(baseTree, entry.rel);
+							const srcStat = entry.srcStat!;
+							dirty = true;
+							if (srcStat.isFile()) {
+								const dstStat = await lstat(dstPath, { bigint: true }).catch(() => undefined);
+								if (dstStat && !dstStat.isFile()) await rm(dstPath, { recursive: true, force: true });
+								await copyFile(entry.srcPath, dstPath);
+								await chmod(dstPath, Number(srcStat.mode & 0o7777n));
+								await utimes(dstPath, Number(srcStat.atimeNs) / 1e9, Number(srcStat.mtimeNs) / 1e9);
+							} else {
 								await rm(dstPath, { recursive: true, force: true });
-								store.baselineAdjustedPaths.delete(rel);
-								recordParents(rel);
-								continue;
+								await symlink(await readlink(entry.srcPath), dstPath);
 							}
-							throw error;
-						}
-						if (srcStat.isFile()) {
-							if (srcStat.nlink > 1n) {
-								if (dirty) dropDirtyBaseline();
-								return false;
-							}
-							dirty = true;
-							await mkdir(path.dirname(dstPath), { recursive: true });
-							const dstStat = await lstat(dstPath, { bigint: true }).catch(() => undefined);
-							if (dstStat && !dstStat.isFile()) await rm(dstPath, { recursive: true, force: true });
-							await copyFile(srcPath, dstPath);
-							await chmod(dstPath, Number(srcStat.mode & 0o7777n));
-							await utimes(dstPath, Number(srcStat.atimeNs) / 1e9, Number(srcStat.mtimeNs) / 1e9);
-						} else if (srcStat.isDirectory()) {
-							dirty = true;
-							const dstStat = await lstat(dstPath, { bigint: true }).catch(() => undefined);
-							if (dstStat && !dstStat.isDirectory()) await rm(dstPath, { recursive: true, force: true });
-							await mkdir(dstPath, { recursive: true });
-							await chmod(dstPath, Number(srcStat.mode & 0o7777n));
-						} else if (srcStat.isSymbolicLink()) {
-							dirty = true;
-							await mkdir(path.dirname(dstPath), { recursive: true });
-							await rm(dstPath, { recursive: true, force: true });
-							await symlink(await readlink(srcPath), dstPath);
-						} else {
-							if (dirty) dropDirtyBaseline();
-							return false;
-						}
-						store.baselineAdjustedPaths.add(rel);
-						recordParents(rel);
-					}
-					for (const parent of touchedParents) {
-						const dstStat = await lstat(path.join(baseTree, parent), { bigint: true }).catch(() => undefined);
-						if (dstStat) store.baselineAdjustedPaths.add(parent);
-					}
+							store.baselineAdjustedPaths.add(entry.rel);
+							recordParents(entry.rel);
+						},
+						signal,
+					);
+					await mapFilesystem(
+						[...touchedParents],
+						async (parent) => {
+							const dstStat = await lstat(path.join(baseTree, parent), { bigint: true }).catch(() => undefined);
+							if (dstStat) store.baselineAdjustedPaths.add(parent);
+						},
+						signal,
+					);
 					const ckpt = await execThinkfsJson<{ readonly checkpoint?: { readonly number?: number } }>(
 						store.binary,
 						thinkfsStoreArgs(store, "checkpoint", store.baselineBranch, "-m", "delta"),

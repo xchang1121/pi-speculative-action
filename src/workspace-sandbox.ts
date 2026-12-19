@@ -3904,7 +3904,11 @@ export class WorkspaceSandboxService {
 						(await this.thinkfsManager.syncBaselineIncremental(
 							sourceRoot,
 							overlayOpts,
-							{ changed: refreshed.changed, removed: refreshed.removed },
+							{
+								changed: refreshed.changed,
+								removed: refreshed.removed,
+								baselineEntryCount: cached.captured.snapshot.entries.size,
+							},
 							undefined,
 							signal,
 						));
@@ -4695,7 +4699,11 @@ export class WorkspaceSandboxService {
 						(await this.thinkfsManager.syncBaselineIncremental(
 							sourceRoot,
 							options,
-							{ changed: refreshed.changed, removed: refreshed.removed },
+							{
+								changed: refreshed.changed,
+								removed: refreshed.removed,
+								baselineEntryCount: cachedBaseline.captured.snapshot.entries.size,
+							},
 							undefined,
 							options.signal,
 						));
