@@ -521,14 +521,19 @@ interface DomainExecution {
 	readonly resume: () => void;
 	readonly exit: Promise<number>;
 }
+interface LiveProbeRejection {
+	readonly reason: string;
+	readonly transient?: boolean;
+}
 interface LiveRequestWatcher {
 	readonly pid?: number;
 	readonly ancestors: readonly number[];
-	readonly probe: () => Promise<string | undefined>;
+	readonly probe: () => Promise<LiveProbeRejection | undefined>;
 }
 interface DescendantUnadoptable {
 	readonly ancestors: readonly number[];
 	readonly reason: string;
+	readonly transient?: boolean;
 }
 function isDescendantWatcher(child: { readonly ancestors: readonly number[] }, ancestor: { readonly pid?: number }): boolean {
 	return ancestor.pid === undefined || child.ancestors.includes(ancestor.pid);
@@ -2247,6 +2252,7 @@ export class LinuxProcessReuseBackend {
 				session.inputs = undefined;
 				session.pendingCertificates.clear();
 				session.liveAdoptability.clear();
+				session.rootWatcher = undefined;
 				session.descendantUnadoptable.length = 0;
 				session.outputs.nested.clear();
 				for (const writer of [...session.writers]) {
@@ -2614,6 +2620,7 @@ export class LinuxProcessReuseBackend {
 			incompleteReasons: new Set<string>(),
 			onUnadoptable: input.onUnadoptable,
 			liveAdoptability: new Set<LiveRequestWatcher>(),
+			rootWatcher: undefined as LiveRequestWatcher | undefined,
 			descendantUnadoptable: [] as DescendantUnadoptable[],
 			mutatedExternalDirs: new Set<string>(),
 			// Concurrent writers retain their live trace or settled writes for ownership attribution.
@@ -2662,25 +2669,56 @@ export class LinuxProcessReuseBackend {
 			() => session.ownership.activeWaiters > 0,
 			(listener) => session.ownership.onWaitersDrained(listener),
 		);
-		input.onActorWait?.((waitSignal, waitOptions) => {
-			const boost = waitOptions?.boost === true;
-			if (boost) session.domain.priority?.(true);
-			const stopWatch = watchLiveAdoptability(
-				() => !waitSignal.aborted && !session.signal.aborted && session.incompleteReasons.size === 0,
+		let liveWatchRefs = 0;
+		let boostRefs = 0;
+		let stopSharedLiveWatch: (() => void) | undefined;
+		const ensureSharedLiveWatch = () => {
+			if (stopSharedLiveWatch || session.signal.aborted || session.incompleteReasons.size > 0) return;
+			stopSharedLiveWatch = watchLiveAdoptability(
+				() => liveWatchRefs > 0 && !session.signal.aborted && session.incompleteReasons.size === 0,
 				async () => {
-					for (const watcher of [...session.liveAdoptability]) {
-						const reason = await watcher.probe();
-						if (reason) return markSessionUnadoptable(session, reason), true;
+					const root = session.rootWatcher;
+					if (root) {
+						const rejection = await root.probe();
+						if (rejection) {
+							markSessionUnadoptable(session, rejection.reason, { transient: rejection.transient });
+							return true;
+						}
+					} else {
+						for (const watcher of [...session.liveAdoptability]) {
+							const rejection = await watcher.probe();
+							if (rejection) {
+								markSessionUnadoptable(session, rejection.reason, { transient: rejection.transient });
+								return true;
+							}
+						}
+					}
+					const prior = session.descendantUnadoptable[0];
+					if (prior) {
+						markSessionUnadoptable(session, prior.reason, { transient: prior.transient });
+						return true;
 					}
 					return false;
 				},
-				waitSignal,
+				session.signal,
 				{ ignoreForeground: true },
 			);
-			return () => {
-				stopWatch();
-				if (boost) session.domain.priority?.(false);
-			};
+		};
+		input.onActorWait?.((waitSignal, waitOptions) => {
+			if (waitSignal.aborted || session.signal.aborted) return;
+			const boost = waitOptions?.boost === true;
+			if (boost && ++boostRefs === 1) session.domain.priority?.(true);
+			liveWatchRefs++;
+			ensureSharedLiveWatch();
+			const release = releaseOnce(() => {
+				if (boost && --boostRefs === 0) session.domain.priority?.(false);
+				if (--liveWatchRefs === 0) {
+					stopSharedLiveWatch?.();
+					stopSharedLiveWatch = undefined;
+				}
+			});
+			waitSignal.addEventListener("abort", release, { once: true });
+			return release;
 		});
 		return { session, ready, readyAt, controller };
 	}
@@ -3247,11 +3285,14 @@ export class LinuxProcessReuseBackend {
 						const checkedMetadata = new Set<string>();
 						const checkedLockConflicts = new Set<string>();
 						const selfAncestors = domain?.ancestors ?? [];
-						const probeSelfUnadoptable = async (): Promise<string | undefined> => {
+						let lastProbedVersion = -1;
+						const probeSelfUnadoptable = async (): Promise<LiveProbeRejection | undefined> => {
 							if (probeStopped || session.signal.aborted || work.signal.aborted) return undefined;
 							try {
 								const snap = await tail.read();
 								if (probeStopped || session.signal.aborted || work.signal.aborted) return undefined;
+								if (snap.version === lastProbedVersion) return undefined;
+								lastProbedVersion = snap.version;
 								const accepted = acceptedReplayTaints();
 								const blocking = [...(snap.blockingTaints ?? [])].filter((t) => !accepted.includes(t));
 								if (blocking.length) {
@@ -3260,7 +3301,28 @@ export class LinuxProcessReuseBackend {
 											? `${t}:${snap.blockingUnsupportedSyscall}`
 											: t,
 									);
-									return `taint:${detail.join(",")}`;
+									return { reason: `taint:${detail.join(",")}` };
+								}
+								for (const rawLockTarget of snap.lockConflictPaths ?? []) {
+									if (checkedLockConflicts.has(rawLockTarget)) continue;
+									checkedLockConflicts.add(rawLockTarget);
+									const target = path.posix.resolve(rawLockTarget);
+									if (
+										pathContains(session.sourceRoot, target) ||
+										pathContains(session.workspace.sandboxRoot, target) ||
+										pathContains(session.processRoot, target)
+									)
+										continue;
+									if (isTmpChild(target)) {
+										try {
+											lstatSync(target, { bigint: true });
+											return { reason: "taint:ipc", transient: true };
+										} catch (error) {
+											if (!missing(error)) return { reason: "taint:ipc", transient: true };
+											continue;
+										}
+									}
+									return { reason: "taint:ipc", transient: true };
 								}
 								const processCfg = speculativeConfig().processReuse;
 								const stableDevices = processCfg.stableDevices;
@@ -3283,12 +3345,14 @@ export class LinuxProcessReuseBackend {
 										const excludedRel = excludedWorkspaceRel(target);
 										if (excludedRel !== undefined) {
 											if (session.gitDirectory && isStatOnlyGitIndexTarget(excludedRel)) continue;
+											if (write.irrevocable)
+												return { reason: `top_evidence:mutable:${path.join(session.sourceRoot, excludedRel)}` };
 											const hostExcluded = path.join(session.sourceRoot, excludedRel);
 											try {
 												lstatSync(hostExcluded, { bigint: true });
-												return `top_evidence:mutable:${target}`;
+												return { reason: `top_evidence:mutable:${hostExcluded}` };
 											} catch (error) {
-												if (!missing(error)) return `top_evidence:mutable:${target}`;
+												if (!missing(error)) return { reason: `top_evidence:mutable:${hostExcluded}` };
 												continue;
 											}
 										}
@@ -3306,10 +3370,28 @@ export class LinuxProcessReuseBackend {
 												(!hostStat.isDirectory() && since > 0 && Number(hostStat.ctimeMs) > since) ||
 												(!hostStat.isFile() && !hostStat.isDirectory())
 											)
-												return `external_write:${target}`;
+												return { reason: `external_write:${target}` };
 										} catch {
 											/* Missing or unreadable external path is verified at seal time. */
 										}
+									}
+								}
+								for (const rawChanged of snap.metadataChangedPaths ?? []) {
+									if (checkedMetadata.has(rawChanged)) continue;
+									checkedMetadata.add(rawChanged);
+									const target = path.posix.resolve(rawChanged);
+									if (
+										classifyObservedSpecialPath(target) ||
+										pathContains(session.sourceRoot, target) ||
+										pathContains(session.workspace.sandboxRoot, target) ||
+										pathContains(session.processRoot, target)
+									)
+										continue;
+									try {
+										lstatSync(target, { bigint: true });
+										return { reason: `metadata_changed:${target}` };
+									} catch {
+										/* Vanished private object or unreadable path is verified at seal time. */
 									}
 								}
 								if (!processCfg.contentAddressedPaths.length && processCfg.volatilePaths.length) {
@@ -3344,53 +3426,14 @@ export class LinuxProcessReuseBackend {
 										if (checkedReads.has(rawRead)) continue;
 										checkedReads.add(rawRead);
 										const reason = await checkVolatile(rawRead, Boolean(snap.listedPaths?.has(rawRead)));
-										if (reason) return reason;
+										if (reason) return { reason };
 									}
 									for (const rawListed of snap.listedPaths ?? []) {
 										if (checkedListings.has(rawListed)) continue;
 										checkedListings.add(rawListed);
 										const reason = await checkVolatile(rawListed, true);
-										if (reason) return reason;
+										if (reason) return { reason };
 									}
-								}
-								for (const rawChanged of snap.metadataChangedPaths ?? []) {
-									if (checkedMetadata.has(rawChanged)) continue;
-									checkedMetadata.add(rawChanged);
-									const target = path.posix.resolve(rawChanged);
-									if (
-										classifyObservedSpecialPath(target) ||
-										pathContains(session.sourceRoot, target) ||
-										pathContains(session.workspace.sandboxRoot, target) ||
-										pathContains(session.processRoot, target)
-									)
-										continue;
-									try {
-										lstatSync(target, { bigint: true });
-										return `metadata_changed:${target}`;
-									} catch {
-										/* Vanished private object or unreadable path is verified at seal time. */
-									}
-								}
-								for (const rawLockTarget of snap.lockConflictPaths ?? []) {
-									if (checkedLockConflicts.has(rawLockTarget)) continue;
-									checkedLockConflicts.add(rawLockTarget);
-									const target = path.posix.resolve(rawLockTarget);
-									if (
-										pathContains(session.sourceRoot, target) ||
-										pathContains(session.workspace.sandboxRoot, target) ||
-										pathContains(session.processRoot, target)
-									)
-										continue;
-									if (isTmpChild(target)) {
-										try {
-											lstatSync(target, { bigint: true });
-											return "taint:ipc";
-										} catch (error) {
-											if (!missing(error)) return "taint:ipc";
-											continue;
-										}
-									}
-									return "taint:ipc";
 								}
 								return undefined;
 							} catch (error) {
@@ -3401,30 +3444,32 @@ export class LinuxProcessReuseBackend {
 									errorMessage(error) === "execution trace closed"
 								)
 									return undefined;
-								return `trace:${errorMessage(error)}`;
+								return { reason: `trace:${errorMessage(error)}` };
 							}
 						};
 						let watcher!: LiveRequestWatcher;
-						const recordHostUnadoptable = (reason: string) => {
-							if (domain) session.descendantUnadoptable.push({ ancestors: selfAncestors, reason });
+						const recordHostUnadoptable = (reason: string, transient?: boolean) => {
+							if (domain) session.descendantUnadoptable.push({ ancestors: selfAncestors, reason, transient });
 						};
-						const failRunningHandoff = (reason: string) => {
+						const failRunningHandoff = (rejection: LiveProbeRejection) => {
 							stopLiveHandoffWatch?.();
 							stopLiveHandoffWatch = undefined;
-							if (session.invocation) markSessionUnadoptable(session, reason);
+							if (session.invocation) markSessionUnadoptable(session, rejection.reason, { transient: rejection.transient });
 							this.handoffs.complete(weakKey, work);
-							if (!domain && (reason.startsWith("trace:") || reason === "input_changed")) session.controller.abort();
+							if (!domain && (rejection.reason.startsWith("trace:") || rejection.reason === "input_changed"))
+								session.controller.abort();
 						};
-						const probeLiveUnadoptable = async (): Promise<string | undefined> => {
-							const ownReason = await probeSelfUnadoptable();
-							if (ownReason) return ownReason;
+						const probeLiveUnadoptable = async (): Promise<LiveProbeRejection | undefined> => {
+							const ownRejection = await probeSelfUnadoptable();
+							if (ownRejection) return ownRejection;
 							for (const prior of session.descendantUnadoptable) {
-								if (isDescendantWatcher(prior, watcher)) return prior.reason;
+								if (isDescendantWatcher(prior, watcher))
+									return { reason: prior.reason, transient: prior.transient };
 							}
 							for (const candidate of [...session.liveAdoptability]) {
 								if (candidate !== watcher && isDescendantWatcher(candidate, watcher)) {
-									const childReason = await candidate.probe();
-									if (childReason) return childReason;
+									const childRejection = await candidate.probe();
+									if (childRejection) return childRejection;
 								}
 							}
 							return undefined;
@@ -3435,21 +3480,22 @@ export class LinuxProcessReuseBackend {
 							probe: probeSelfUnadoptable,
 						};
 						session.liveAdoptability.add(watcher);
+						if (!domain) session.rootWatcher = watcher;
 						const advancing = (advance = async () => true) =>
 							this.handoffs.observeRunning(weakKey, work, async () => {
-								const reason = await probeLiveUnadoptable();
-								if (reason) return failRunningHandoff(reason), false;
+								const rejection = await probeLiveUnadoptable();
+								if (rejection) return failRunningHandoff(rejection), false;
 								const stale = await (inputCheck ??= changedInput().catch(() => true).finally(() => { inputCheck = undefined; }));
-								if (stale) return failRunningHandoff("input_changed"), false;
+								if (stale) return failRunningHandoff({ reason: "input_changed", transient: true }), false;
 								stopLiveHandoffWatch ??= watchLiveAdoptability(
 									() => !session.signal.aborted && !work.signal.aborted,
 									async () => {
-										const liveReason = await probeLiveUnadoptable();
-										if (liveReason) return failRunningHandoff(liveReason), true;
+										const liveRejection = await probeLiveUnadoptable();
+										if (liveRejection) return failRunningHandoff(liveRejection), true;
 										const hostDelta = session.workspace.sourceChanges?.();
 										if (hostDelta && (hostDelta.uncertain || hostDelta.paths.length > 0)) {
 											const becameStale = await (inputCheck ??= changedInput().catch(() => true).finally(() => { inputCheck = undefined; }));
-											if (becameStale) return failRunningHandoff("input_changed"), true;
+											if (becameStale) return failRunningHandoff({ reason: "input_changed", transient: true }), true;
 										}
 										return false;
 									},
@@ -3464,6 +3510,7 @@ export class LinuxProcessReuseBackend {
 							stopLiveHandoffWatch?.();
 							stopLiveHandoffWatch = undefined;
 							session.liveAdoptability.delete(watcher);
+							if (session.rootWatcher === watcher) session.rootWatcher = undefined;
 							releaseAdvance();
 						};
 						let launchArgv: readonly [string, ...string[]] | undefined;
@@ -3855,11 +3902,16 @@ export class LinuxProcessReuseBackend {
 							if (earlyBlockingTaints.length > 0) {
 								// Wake any Actor waiting on this child handoff immediately rather than after dependency capture.
 								this.handoffs.complete(weakKey, work);
+								const transientLockOnly =
+									earlyBlockingTaints.length === 1 &&
+									earlyBlockingTaints[0] === "ipc" &&
+									Boolean(tail.lockConflictPaths?.size) &&
+									!tail.blockingTaints?.has("ipc");
 								if (outlet) {
-									this.recordUnadoptableTaint(weakKey, earlyBlockingTaints);
+									if (!transientLockOnly) this.recordUnadoptableTaint(weakKey, earlyBlockingTaints);
 									const reason = `taint:${earlyBlockingTaints.join(",")}`;
-									if (session.invocation) markSessionUnadoptable(session, reason);
-									recordHostUnadoptable(reason);
+									if (session.invocation) markSessionUnadoptable(session, reason, { transient: transientLockOnly });
+									recordHostUnadoptable(reason, transientLockOnly);
 								}
 							}
 							if (earlyExcludedWrite !== undefined) {
@@ -3958,6 +4010,10 @@ export class LinuxProcessReuseBackend {
 										this.setError(session, `evidence:mutable:${earlyExcludedWrite}`);
 								}
 							} else {
+							// Preserve full child observation (including controlled channel evidence) before finish() can fail,
+							// so an incomplete nested delta still folds cleanly into the enclosing session's seal.
+							if (!outlet && ownObservation.complete && !ownObservation.incompleteReasons.length)
+								unattributed = ownObservation;
 							transactionFinishing = true;
 							const delta = await transaction.finish(async () => resolvedOwnership).catch((error: unknown) => {
 								stage = "transaction_capture";
@@ -3965,19 +4021,14 @@ export class LinuxProcessReuseBackend {
 							});
 							if (!delta.complete) {
 								stage = "transaction_capture";
-								unattributed = structuralObservation;
+								if (!unattributed) unattributed = structuralObservation;
 								throw new Error(`workspace transaction is incomplete: ${delta.reason}`);
 							}
 							const { before, after } = delta;
 							stage = "workspace_effects";
 							const effects = diffWorkspaceStructures(before, after, delta.changes, session.projection);
-							if (!effects.complete) unattributed = structuralObservation;
+							if (!effects.complete && !unattributed) unattributed = structuralObservation;
 							stage = "dependencies";
-							// If a nested child's individual certificate capture races with concurrent sibling writers
-							// (e.g. file_changed_during_capture / unsealed input image), fall back to folding its
-							// complete observation into the enclosing session's unified seal once all children exit.
-							if (!outlet && ownObservation.complete && !ownObservation.incompleteReasons.length)
-								unattributed = ownObservation;
 							checkAborted();
 							const external = await privateCommits(
 								session,
@@ -5086,7 +5137,11 @@ function reusedComputation(
 		TimelineInterval.unknownReuse(`${certificate.id}:${certificate.createdAt}`);
 	return { computation, shared: acquired?.waiting, reused: true };
 }
-function markSessionUnadoptable(session: ActiveSession, reason: string): void {
+function markSessionUnadoptable(
+	session: ActiveSession,
+	reason: string,
+	options?: { readonly transient?: boolean },
+): void {
 	session.incompleteReasons.add(reason);
 	if (session.adoptable) {
 		session.onUnadoptable?.(reason, {
@@ -5096,6 +5151,7 @@ function markSessionUnadoptable(session: ActiveSession, reason: string): void {
 				reason.startsWith("top_evidence:mutable:") ||
 				reason.startsWith("metadata_changed:") ||
 				reason.startsWith("top_evidence:metadata_changed:"),
+			...(options?.transient ? { transient: true } : {}),
 		});
 	}
 }

@@ -328,6 +328,7 @@ interface Entry<Output> extends CandidateStoreEntry {
 		options?: { readonly boost?: boolean },
 	) => (() => void) | void;
 	actorWaitAborts?: Set<AbortController>;
+	lateBoostCleanups?: Map<AbortController, () => void>;
 	hasActiveWaiters?: () => boolean;
 	stopWaitersWatch?: () => void;
 	liveWatch?: () => void;
@@ -962,7 +963,12 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 										return;
 									}
 									this.syncLiveWatch(entry);
-									if (!entry.parent && entry.key && entry.route.reuse === "exclusive_branch")
+									if (
+										!options?.transient &&
+										!entry.parent &&
+										entry.key &&
+										entry.route.reuse === "exclusive_branch"
+									)
 										this.rememberEpochKey(this.unadoptableKeys, entry.key.key, entry.id, reason);
 									if (!entry.pins && !this.hasParentUsers(entry)) {
 										entry.work.controller.abort();
@@ -971,6 +977,14 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 								onActorWait: (watch) => {
 									entry.actorWaitWatch = watch;
 									this.syncLiveWatch(entry);
+									if (entry.actorWaitAborts?.size) {
+										entry.lateBoostCleanups ??= new Map();
+										for (const waitAbort of entry.actorWaitAborts) {
+											if (waitAbort.signal.aborted || entry.lateBoostCleanups.has(waitAbort)) continue;
+											const stop = watch(waitAbort.signal, { boost: true });
+											if (stop) entry.lateBoostCleanups.set(waitAbort, stop);
+										}
+									}
 								},
 								onActiveWaiters: (hasActiveWaiters, onDrained) => {
 									entry.hasActiveWaiters = hasActiveWaiters;
@@ -1145,7 +1159,14 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 							waitSignal,
 						);
 					} finally {
-						if (waitAbort) entry.actorWaitAborts?.delete(waitAbort);
+						if (waitAbort) {
+							entry.actorWaitAborts?.delete(waitAbort);
+							const stopLate = entry.lateBoostCleanups?.get(waitAbort);
+							if (stopLate) {
+								entry.lateBoostCleanups!.delete(waitAbort);
+								stopLate();
+							}
+						}
 						stopBoostWatch?.();
 					}
 				})();

@@ -1009,7 +1009,7 @@ test.skipIf(process.platform !== "linux")(
 		});
 		await withSpeculativeConfig(cfg, async () => {
 			const { executionFingerprint } = await fixture.prepare();
-			const runSpec = async (command: string, id: string) => {
+			const runSpec = async (command: string, id: string, extra?: Record<string, unknown>) => {
 				const args = { command };
 				const action = PI_ACTION_SEMANTICS.buildKey("bash", args, fixture.workspace, "ovl-gxx", {
 					fingerprint: executionFingerprint,
@@ -1024,6 +1024,7 @@ test.skipIf(process.platform !== "linux")(
 					callID: id,
 					signal: new AbortController().signal,
 					executionScope: { sessionID: "ovl-gxx", turnID: id },
+					...extra,
 				});
 			};
 			// 1. Speculate `make -j2 | cat` under kernel overlayfs and verify workspace effects + cross-stdio >log reuse.
@@ -1238,6 +1239,70 @@ test.skipIf(process.platform !== "linux")(
 			} finally {
 				await b9.dispose();
 			}
+			// 10. Irrevocable excluded-directory write to a path absent on host (e.g. .git/config.lock or another
+			//     excluded dir created without O_EXCL / renamed) must trigger live online onUnadoptable before exit,
+			//     whereas an exclusive O_CREAT|O_EXCL + unlink cycle inside an excluded dir must not false-positive.
+			await mkdir(path.join(fixture.workspace, ".excluded_dir"), { recursive: true });
+			const excludedCfg = resolveSpeculativeConfig({
+				filesystem: { excludes: [...cfg.filesystem.excludes, ".excluded_dir"] },
+				processReuse: cfg.processReuse,
+			});
+			await withSpeculativeConfig(excludedCfg, async () => {
+				const onlineReasons: string[] = [];
+				let onlineHitAt: number | undefined;
+				let stopWatch10: (() => void) | undefined;
+				const watchSignal10 = new AbortController();
+				const b10Start = performance.now();
+				const b10a = await runSpec(
+					`python3 -c 'import os, time; fd = os.open(".excluded_dir/custom.lock", os.O_WRONLY | os.O_CREAT, 0o600); os.write(fd, b"x"); os.close(fd); time.sleep(0.35); os.unlink(".excluded_dir/custom.lock")'`,
+					"spec-excluded-online-irrevocable",
+					{
+						onUnadoptable: (reason: string) => {
+							if (onlineHitAt === undefined) onlineHitAt = performance.now() - b10Start;
+							onlineReasons.push(reason);
+						},
+						onActorWait: (watch: (s: AbortSignal, o?: { readonly boost?: boolean }) => (() => void) | void) => {
+							stopWatch10 = watch(watchSignal10.signal) ?? undefined;
+						},
+					},
+				);
+				const b10Total = performance.now() - b10Start;
+				try {
+					watchSignal10.abort();
+					stopWatch10?.();
+					expect(b10a.output?.isError, JSON.stringify(b10a.output)).toBe(false);
+					expect(
+						onlineReasons.some((r) => r.startsWith("top_evidence:mutable:") && r.endsWith(".excluded_dir/custom.lock")),
+						`onlineReasons=${JSON.stringify(onlineReasons)} hitAt=${onlineHitAt} total=${b10Total}`,
+					).toBe(true);
+					expect(onlineHitAt).toBeLessThan(b10Total - 50);
+				} finally {
+					await b10a.dispose();
+				}
+				const onlineReasonsExcl: string[] = [];
+				let stopWatch10b: (() => void) | undefined;
+				const watchSignal10b = new AbortController();
+				const b10b = await runSpec(
+					`python3 -c 'import os, time; fd = os.open(".excluded_dir/ephemeral.lock", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600); os.write(fd, b"x"); os.close(fd); time.sleep(0.15); os.unlink(".excluded_dir/ephemeral.lock")'`,
+					"spec-excluded-online-ephemeral-ok",
+					{
+						onUnadoptable: (reason: string) => onlineReasonsExcl.push(reason),
+						onActorWait: (watch: (s: AbortSignal, o?: { readonly boost?: boolean }) => (() => void) | void) => {
+							stopWatch10b = watch(watchSignal10b.signal) ?? undefined;
+						},
+					},
+				);
+				try {
+					watchSignal10b.abort();
+					stopWatch10b?.();
+					expect(b10b.output?.isError, JSON.stringify(b10b.output)).toBe(false);
+					expect(onlineReasonsExcl).toEqual([]);
+					const v10b = await b10b.validate!();
+					expect(v10b.status, JSON.stringify(v10b)).toBe("valid");
+				} finally {
+					await b10b.dispose();
+				}
+			});
 		});
 	},
 );

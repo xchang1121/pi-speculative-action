@@ -1186,7 +1186,15 @@ export interface TracedWrite {
 	readonly at: number;
 	readonly opened: boolean;
 	readonly mapped?: true;
+	readonly irrevocable?: true;
 	readonly pid?: number;
+}
+export interface LiveLockConflict {
+	readonly path: string;
+	readonly syscall: string;
+	readonly result: number;
+	readonly order: number;
+	readonly at: number;
 }
 export interface TraceTailIndex {
 	readonly byPid: ReadonlyMap<number, readonly BinaryRecord[]>;
@@ -1194,6 +1202,7 @@ export interface TraceTailIndex {
 	readonly replaced: ReadonlySet<number>;
 }
 export interface TraceTail extends AsyncDisposable {
+	readonly version: number;
 	readonly writes: readonly TracedWrite[];
 	readonly seen: ReadonlyMap<string, number>;
 	readonly unsafe: boolean;
@@ -1201,6 +1210,7 @@ export interface TraceTail extends AsyncDisposable {
 	readonly blockingUnsupportedSyscall?: string;
 	readonly metadataChangedPaths?: ReadonlySet<string>;
 	readonly lockConflictPaths?: ReadonlySet<string>;
+	readonly lockConflicts?: readonly LiveLockConflict[];
 	readonly readPaths?: ReadonlySet<string>;
 	readonly listedPaths?: ReadonlySet<string>;
 	readonly writtenPaths?: ReadonlySet<string>;
@@ -1296,6 +1306,10 @@ export function traceTail(
 	const selfRelatimeKeys = new Set<string>();
 	const metadataChangedPaths = new Set<string>();
 	const lockConflictPaths = new Set<string>();
+	const lockConflicts: LiveLockConflict[] = [];
+	const liveCreatedDirs = new Set<string>();
+	const liveEphemeralFiles = new Set<string>();
+	let version = 0;
 	const clearPathStats = (target: string) => {
 		const keys = liveStatsByPath.get(target);
 		if (!keys) return;
@@ -1404,12 +1418,71 @@ export function traceTail(
 			writesFile(record) &&
 			(record.paths?.length || !endpoint(TWO_FD_COPY_CALLS.has(record.name) ? record.anchors[1] : record.anchors[0]))
 		) {
+			let irrevocable = false;
+			if (targetStarted && !record.broker && record.paths?.length) {
+				const { name, args } = record;
+				if (EPHEMERAL_RENAME_CALLS.has(name)) {
+					const src = record.paths[0];
+					const dst = record.paths[1];
+					const dstParent = dst ? path.posix.dirname(dst) : "";
+					if (
+						record.paths.length !== 2 ||
+						(name === "renameat2" && (args[4] ?? 0n) !== 0n) ||
+						!src ||
+						!dst ||
+						!liveEphemeralFiles.has(src) ||
+						!liveCreatedDirs.has(dstParent)
+					) {
+						irrevocable = true;
+						for (const p of record.paths) liveEphemeralFiles.delete(p);
+					} else {
+						if (src !== dst) liveEphemeralFiles.delete(src);
+						liveEphemeralFiles.add(dst);
+					}
+				} else if (EPHEMERAL_ESCAPE_CALLS.has(name)) {
+					irrevocable = true;
+					for (const p of record.paths) {
+						liveEphemeralFiles.delete(p);
+						liveCreatedDirs.delete(p);
+					}
+				} else {
+					const openFlags =
+						name === "open" ? Number(args[1] ?? 0n) : name === "openat" ? Number(args[2] ?? 0n) : 0;
+					const hasOpenCreat = (name === "open" || name === "openat") && (openFlags & LINUX_O_CREAT) !== 0;
+					const isStrictExcl =
+						(name === "open" || name === "openat") && (openFlags & LINUX_O_CREAT_EXCL) === LINUX_O_CREAT_EXCL;
+					const isDirCreate = name === "mkdir" || name === "mkdirat";
+					const isFileRemove =
+						name === "unlink" || (name === "unlinkat" && (Number(args[2] ?? 0n) & LINUX_AT_REMOVEDIR) === 0);
+					const isDirRemove =
+						name === "rmdir" || (name === "unlinkat" && (Number(args[2] ?? 0n) & LINUX_AT_REMOVEDIR) !== 0);
+					for (const target of record.paths) {
+						if (isDirCreate) {
+							liveCreatedDirs.add(target);
+						} else if (isDirRemove) {
+							if (!liveCreatedDirs.delete(target)) irrevocable = true;
+						} else if (isFileRemove) {
+							if (!liveEphemeralFiles.delete(target)) irrevocable = true;
+						} else if (liveEphemeralFiles.has(target)) {
+							/* Write/truncate/chmod on a file created exclusively in this execution can still be unlinked. */
+						} else if (
+							isStrictExcl ||
+							(liveCreatedDirs.has(path.posix.dirname(target)) && (hasOpenCreat || name === "creat"))
+						) {
+							liveEphemeralFiles.add(target);
+						} else {
+							irrevocable = true;
+						}
+					}
+				}
+			}
 			writes.push({
 				paths: record.paths?.length ? record.paths : undefined,
 				at: record.at,
 				pid: record.pid,
 				opened: isOpen(record.name) || record.name === "mmap",
 				...(record.name === "mmap" ? { mapped: true } : {}),
+				...(irrevocable ? { irrevocable: true } : {}),
 			});
 			for (const target of record.paths ?? []) {
 				const dir = path.posix.dirname(target);
@@ -1481,7 +1554,16 @@ export function traceTail(
 						lockTarget && semanticRoots.some((r) => containsLogicalPath(r, lockTarget)),
 					);
 					if (!lockTarget) blockingTaints.add("ipc");
-					else if (!localToExecution) lockConflictPaths.add(lockTarget);
+					else if (!localToExecution) {
+						lockConflictPaths.add(lockTarget);
+						lockConflicts.push({
+							path: lockTarget,
+							syscall: record.name,
+							result: record.result ?? 0,
+							order: record.order,
+							at: record.at,
+						});
+					}
 				}
 			}
 			if (ok && record.name === "socket" && record.args[0] === 16n) {
@@ -1600,14 +1682,20 @@ export function traceTail(
 				ready.push(record);
 			}
 		ready.sort((a, b) => a.order - b.order);
-		for (const record of ready) {
-			const yieldPromise = slice();
-			if (yieldPromise) await yieldPromise;
-			consume(record);
+		if (ready.length) {
+			for (const record of ready) {
+				const yieldPromise = slice();
+				if (yieldPromise) await yieldPromise;
+				consume(record);
+			}
+			version++;
 		}
 		return tail;
 	}
 	const tail: TraceTail = {
+		get version() {
+			return version;
+		},
 		writes,
 		seen,
 		blockingTaints,
@@ -1616,6 +1704,7 @@ export function traceTail(
 		},
 		metadataChangedPaths,
 		lockConflictPaths,
+		lockConflicts,
 		readPaths,
 		listedPaths,
 		writtenPaths,
