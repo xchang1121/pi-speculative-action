@@ -105,28 +105,35 @@ export async function replayFilesystemEffects(
 	journal: readonly OrderedEffectEvent[],
 	projection: ExecutionPathProjection,
 	privateStorage?: string,
+	options?: {
+		readonly externalRoots?: readonly string[];
+		readonly verifyUnderLocks?: () => boolean;
+	},
 ) {
 	await using privateReads = privateStorage ? FilesystemReadView.ambient() : undefined;
 	const contents = new ContentChunkPool(store);
 	try {
 		const changes: SandboxWorkspaceChange[] = [];
 		const { workspaceRoot } = projection;
+		const externalRoots = (options?.externalRoots ?? []).map((root) => path.resolve(root));
 		for (const event of journal) {
 			if (event.kind === "output") continue;
-			const target = projection.toPhysical(event.path);
-			const inside = !!target && pathContains(workspaceRoot, target);
+			const authorizedMountRoot = externalRoots.find((root) => pathContains(root, event.path));
+			const target = authorizedMountRoot ? path.resolve(event.path) : projection.toPhysical(event.path);
+			const inside = !authorizedMountRoot && !!target && pathContains(workspaceRoot, target);
 			if (
 				!target ||
 				target === path.resolve(workspaceRoot) ||
-				(!inside && pathContains(projection.sourceRoot, target))
+				(!inside && !authorizedMountRoot && pathContains(projection.sourceRoot, target))
 			) {
 				throw new Error(`replay effect escapes workspace: ${event.path}`);
 			}
-			const root = inside ? workspaceRoot : await hostRoot(target);
+			const root = inside ? workspaceRoot : (authorizedMountRoot ?? (await hostRoot(target)));
 			const address = {
 				root,
 				target,
 				resource: slash(path.relative(root, target)),
+				...(authorizedMountRoot ? { authorizedMountRoot } : {}),
 			};
 			if (event.before.kind === "symlink" || event.after.kind === "symlink") {
 				if ([event.before, event.after].some((state) => state.kind !== "absent" && state.kind !== "symlink"))
@@ -176,13 +183,17 @@ export async function replayFilesystemEffects(
 		}
 		// Inside a speculative session, what lies outside the workspace belongs to its private branch until adoption.
 		const { private: external, workspace = [] } = Object.groupBy(changes, (change) =>
-			privateStorage && !pathContains(workspaceRoot, change.target) ? "private" : "workspace",
+			privateStorage && (change.authorizedMountRoot !== undefined || !pathContains(workspaceRoot, change.target))
+				? "private"
+				: "workspace",
 		);
-		if (external) await privateReplay(owner, privateStorage!, external, privateReads!, contents, workspace);
+		if (external)
+			await privateReplay(owner, privateStorage!, external, privateReads!, contents, workspace, options?.verifyUnderLocks);
 		else if (workspace.length)
 			await owner.commitDelta(
 				{ changes: workspace, output: { result: { content: [], details: {} }, isError: false } },
 				privateReads,
+				options?.verifyUnderLocks,
 			);
 	} finally {
 		await contents.dispose();
@@ -198,6 +209,7 @@ export async function privateReplay(
 	view: FilesystemReadView,
 	contents?: ContentChunkPool,
 	workspace: readonly SandboxWorkspaceChange[] = [],
+	verifyUnderLocks?: () => boolean,
 ) {
 	const { upper, log, deleted } = await privateBranch(storage);
 	const physical = (target: string) => path.join(upper, target);
@@ -314,6 +326,7 @@ export async function privateReplay(
 			await owner.commitDelta(
 				{ changes: projected, output: { result: { content: [], details: {} }, isError: false } },
 				view,
+				verifyUnderLocks,
 			);
 		committed = true;
 		if (whiteouts.length) await writeFile(log, whiteouts.join("\n") + "\n", { flag: "a" });

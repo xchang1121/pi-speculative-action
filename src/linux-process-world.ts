@@ -455,6 +455,7 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 									action: context.action,
 									parentCheckpoint: context.parentCheckpoint,
 									validate: () => session!.validate(),
+									verifyUnderLocks: () => session!.verifyContinuity?.() ?? true,
 								},
 								snapshot,
 							);

@@ -80,10 +80,14 @@ export interface ProvenanceValidationContext {
 		  }
 		| undefined;
 }
+export interface CachedObservedDependency {
+	readonly value: DynamicDependency | string | undefined;
+	readonly physicalPath?: string;
+}
 export interface SharedValidationCache {
 	version?: bigint;
 	syncStats: Map<string, BigIntStats | null>;
-	observed: Map<string, DynamicDependency | string | undefined>;
+	observed: Map<string, CachedObservedDependency>;
 	listSource?: FilesystemReadView;
 	list?: ReturnType<typeof sharedWalk<Promise<Awaited<ReturnType<typeof captureFilesystemEntry>>>, string>>;
 	inodes: Map<string, { readonly dev: bigint; readonly ino: bigint; atime: boolean }>;
@@ -243,7 +247,7 @@ export async function withDependencyValidationScope<T>(
 			const readView = (target: string) =>
 				(typeof context.readView === "function" ? context.readView(target) : borrowed) ?? source;
 			let syncStats: Map<string, BigIntStats | null> | undefined;
-			let observed: Map<string, DynamicDependency | string | undefined> | undefined;
+			let observed: Map<string, CachedObservedDependency> | undefined;
 			let list: DependencyValidationScope["list"] | undefined;
 			let sharedCache: SharedValidationCache | undefined;
 			let cacheVersion: bigint | undefined;
@@ -341,7 +345,7 @@ interface DependencyValidationScope {
 	readonly source: FilesystemReadView;
 	readonly syncStats: Map<string, BigIntStats | null>;
 	readonly list: ReturnType<typeof sharedWalk<Promise<Awaited<ReturnType<typeof captureFilesystemEntry>>>, string>>;
-	readonly observed: Map<string, DynamicDependency | string | undefined>;
+	readonly observed: Map<string, CachedObservedDependency>;
 	readonly sharedCache?: SharedValidationCache;
 	readonly cacheVersion?: bigint;
 }
@@ -440,7 +444,7 @@ async function validateDependenciesInView(
 		physicalPath: string | undefined,
 	) => {
 		if (!scope || !sharedCacheConsistent()) return;
-		scope.observed.set(obsKey, value);
+		scope.observed.set(obsKey, { value, physicalPath });
 		const cache = scope.sharedCache;
 		if (!cache) return;
 		if (
@@ -571,13 +575,22 @@ async function validateDependenciesInView(
 	};
 	if (scope && sharedCacheConsistent() && scope.observed.size) {
 		for (let i = 0; i < expectations.length; i++) {
+			const expected = expectations[i]!;
 			const key = obsKeys![i]!;
-			if (!scope.observed.has(key)) continue;
-			const cached = scope.observed.get(key);
-			checks[i] = cached;
+			const entry = scope.observed.get(key);
+			if (!entry) continue;
+			const physicalPath = expected.kind === "free_port" ? expected.path : resolvePhysical(expected.path);
+			if (!physicalPath) {
+				checks[i] = `path_unmapped:${expected.path}`;
+				checked![i] = 1;
+				continue;
+			}
+			if (entry.physicalPath !== physicalPath) continue;
+			if (expected.kind === "file" && expected.aliases?.some((alias) => !resolvePhysical(alias))) continue;
+			checks[i] = entry.value;
 			checked![i] = 1;
-			if (context.failFast && typeof cached !== "string" && !matchesExpected(cached, expectations[i]!)) {
-				return { status: "stale", changed: Object.freeze([expectations[i]!.path]), dependencies: Object.freeze([]), ...metrics() };
+			if (context.failFast && typeof entry.value !== "string" && !matchesExpected(entry.value, expected)) {
+				return { status: "stale", changed: Object.freeze([expected.path]), dependencies: Object.freeze([]), ...metrics() };
 			}
 		}
 	}

@@ -3403,7 +3403,7 @@ struct ns_overlay_spec {
 struct ns_helper_report {
   int err;
   unsigned ovl_count;
-  struct stat ovl_root[3];
+  struct stat ovl_root[4];
 };
 
 static int prepare_ns_overlay(struct domain *group, struct ns_overlay_spec *s,
@@ -3538,8 +3538,9 @@ static int handle_ns_setup(struct domain *group, struct pi_domain_packet *messag
     group->ns_metadata_loaded = 1;
   }
 
-  struct ns_overlay_spec ovls[3];
+  struct ns_overlay_spec ovls[4];
   unsigned ovl_count = 0;
+  int git_ovl_idx = -1;
   char up_buf[PATH_MAX], wk_buf[PATH_MAX];
   struct stat st_ovl;
   if (!path_is_under("/tmp", tmp_stage) && !lstat("/tmp", &st_ovl) && S_ISDIR(st_ovl.st_mode)) {
@@ -3570,6 +3571,17 @@ static int handle_ns_setup(struct domain *group, struct pi_domain_packet *messag
       return err;
     ovl_count++;
   }
+  if (git_dir[0]) {
+    if (path_is_under(git_dir, private_work) || path_is_under(private_work, git_dir))
+      return EINVAL;
+    snprintf(up_buf, sizeof(up_buf), "%s/git-upper", private_work);
+    snprintf(wk_buf, sizeof(wk_buf), "%s/git-work", private_work);
+    if ((err = prepare_ns_overlay(group, &ovls[ovl_count], git_dir, &st_git, private_work,
+                                  up_buf, private_work, wk_buf, peer->uid, peer->gid)))
+      return err;
+    git_ovl_idx = (int)ovl_count;
+    ovl_count++;
+  }
 
   int rpipe[2];
   if (pipe2(rpipe, O_CLOEXEC))
@@ -3584,9 +3596,8 @@ static int handle_ns_setup(struct domain *group, struct pi_domain_packet *messag
   if (helper == 0) {
     close(rpipe[0]);
     struct ns_helper_report rep = {.err = 0, .ovl_count = ovl_count};
-    int ovl_fds[3] = {-1, -1, -1};
+    int ovl_fds[4] = {-1, -1, -1, -1};
     int ws_fd = -1;
-    int git_fd = -1;
     int sock_fds[8];
     for (int i = 0; i < 8; i++) sock_fds[i] = -1;
     int deny_fds[64];
@@ -3609,13 +3620,6 @@ static int handle_ns_setup(struct domain *group, struct pi_domain_packet *messag
     if (ws_fd < 0) {
       rep.err = errno;
       goto child_out;
-    }
-    if (git_dir[0]) {
-      git_fd = open_tree_ro(git_dir);
-      if (git_fd < 0) {
-        rep.err = -git_fd;
-        goto child_out;
-      }
     }
     for (unsigned long i = 0; i < sock_count; i++) {
       sock_fds[i] = (int)syscall(SYS_open_tree, AT_FDCWD, sockets[i],
@@ -3650,6 +3654,8 @@ static int handle_ns_setup(struct domain *group, struct pi_domain_packet *messag
       goto child_out;
     }
     for (unsigned i = 0; i < ovl_count; i++) {
+      if ((int)i == git_ovl_idx)
+        continue;
       if (syscall(SYS_move_mount, ovl_fds[i], "", AT_FDCWD, ovls[i].lower,
                   MOVE_MOUNT_F_EMPTY_PATH) < 0) {
         rep.err = errno;
@@ -3675,7 +3681,7 @@ static int handle_ns_setup(struct domain *group, struct pi_domain_packet *messag
                       MOVE_MOUNT_F_EMPTY_PATH);
       }
     }
-    if (git_fd >= 0) {
+    if (git_ovl_idx >= 0) {
       if (sandbox_private_fuse) {
         struct __user_cap_header_struct hdr = {.version = _LINUX_CAPABILITY_VERSION_3, .pid = 0};
         struct __user_cap_data_struct cap[2] = {};
@@ -3708,7 +3714,7 @@ static int handle_ns_setup(struct domain *group, struct pi_domain_packet *messag
         rep.err = ENOTDIR;
         goto child_out;
       }
-      if (syscall(SYS_move_mount, git_fd, "", AT_FDCWD, target_git,
+      if (syscall(SYS_move_mount, ovl_fds[git_ovl_idx], "", AT_FDCWD, target_git,
                   MOVE_MOUNT_F_EMPTY_PATH) < 0) {
         rep.err = errno ? errno : EIO;
         goto child_out;

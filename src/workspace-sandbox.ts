@@ -1565,6 +1565,8 @@ interface SandboxChangeTarget {
 	readonly root: string;
 	readonly target: string;
 	readonly resource: string;
+	/** Explicit isolated mount root authorizing commit under a path excluded from workspace snapshots. */
+	readonly authorizedMountRoot?: string;
 	/** Validate captured file bytes or directory existence in the same lock, without writing. */
 	readonly validationOnly?: true;
 	/** Successful access checks on existing inputs must still hold at adoption. */
@@ -2001,6 +2003,8 @@ export interface SandboxWorkspaceBranchOptions extends WorkspaceSandboxOptions {
 	readonly executionMetrics?: () => WorldExecutionMetrics;
 	/** Optional exact freshness proof captured by the operation-specific execution substrate. */
 	readonly validate?: () => Promise<ResourceValidation>;
+	/** Optional O(1) continuity check re-verified inside commit locks before the first host side effect. */
+	readonly verifyUnderLocks?: () => boolean;
 }
 export interface PrepareSandboxWorkspaceOptions extends WorkspaceSandboxOptions {
 	readonly signal?: AbortSignal;
@@ -2432,7 +2436,7 @@ export class WorkspaceSandboxService {
 		return await this.resolveDriver(options);
 	}
 	branch(
-		options: Pick<SandboxWorkspaceBranchOptions, "cwd" | "action" | "parentCheckpoint" | "validate">,
+		options: Pick<SandboxWorkspaceBranchOptions, "cwd" | "action" | "parentCheckpoint" | "validate" | "verifyUnderLocks">,
 		snapshot: WorkspaceExecutionSnapshot,
 	): WorldBranch<ToolSettlement> {
 		this.assertOpen();
@@ -2442,6 +2446,7 @@ export class WorkspaceSandboxService {
 			options.action,
 			this.checkpoint(options.parentCheckpoint, options.cwd),
 			options.validate,
+			options.verifyUnderLocks,
 		);
 	}
 	async withWorkspace<T>(
@@ -2457,12 +2462,16 @@ export class WorkspaceSandboxService {
 			run,
 		);
 	}
-	async commitDelta(delta: SandboxExecutionDelta, privateView?: FilesystemReadView): Promise<ToolSettlement> {
+	async commitDelta(
+		delta: SandboxExecutionDelta,
+		privateView?: FilesystemReadView,
+		verifyUnderLocks?: () => boolean,
+	): Promise<ToolSettlement> {
 		this.assertOpen();
 		const changes = ownSandboxChanges(delta.changes);
 		const release = retainWorkspaceChanges(changes);
 		try {
-			return await this.commit({ output: delta.output, changes }, undefined, privateView);
+			return await this.commit({ output: delta.output, changes }, undefined, privateView, verifyUnderLocks);
 		} finally {
 			await release();
 		}
@@ -2515,9 +2524,15 @@ export class WorkspaceSandboxService {
 			filesystemPathKey(owned.sourceRoot) !== filesystemPathKey(path.resolve(cwd))
 		)
 			return false;
-		// Uncommitted external changes live in a sibling process private branch that another world cannot see.
+		// Uncommitted external or private-mount changes live in a sibling process private branch that another world cannot see.
 		for (let current: WorkspaceCheckpoint | undefined = owned; current && !current.committed; current = current.parent) {
-			if (current.changes.some((change) => relativeFilesystemPath(current!.sourceRoot, change.target) === undefined))
+			if (
+				current.changes.some(
+					(change) =>
+						change.authorizedMountRoot !== undefined ||
+						relativeFilesystemPath(current!.sourceRoot, change.target) === undefined,
+				)
+			)
 				return false;
 		}
 		return true;
@@ -2680,6 +2695,7 @@ export class WorkspaceSandboxService {
 		action: SpeculativeToolExecutionContext["action"],
 		parent?: WorkspaceCheckpoint,
 		validate?: () => Promise<ResourceValidation>,
+		verifyUnderLocks?: () => boolean,
 	): WorldBranch<ToolSettlement> {
 		const validateParent = validate;
 		if (snapshot.readInputs)
@@ -2741,7 +2757,7 @@ export class WorkspaceSandboxService {
 								undefined,
 								current.cause,
 							);
-						return this.commit(snapshot, inputs).then((output) => {
+						return this.commit(snapshot, inputs, undefined, verifyUnderLocks).then((output) => {
 							// A proven commit anchors future forks in the live workspace, independently of unadopted ancestors.
 							retained.committed = true;
 							retained.parent = undefined;
@@ -2800,6 +2816,7 @@ export class WorkspaceSandboxService {
 		execution: SandboxExecutionDelta,
 		inputs?: Map<string, ResourceInput>,
 		privateView?: FilesystemReadView,
+		verifyUnderLocks?: () => boolean,
 	): Promise<ToolSettlement> {
 		this.assertOpen();
 		const { changes } = execution;
@@ -2816,6 +2833,11 @@ export class WorkspaceSandboxService {
 				return withCommitLocks(
 				changes,
 				async () => {
+					if (verifyUnderLocks && !verifyUnderLocks())
+						throw effectCommitFailure(
+							new Error("inputs changed while acquiring commit locks"),
+							"recoverable",
+						);
 					const staged = new Map<SandboxFileChange, string>();
 					const descriptors = new Map<SandboxFileChange, FileHandle>();
 					const baselines = new Map<
@@ -3221,6 +3243,7 @@ export class WorkspaceSandboxService {
 			options.action,
 			parent,
 			options.validate,
+			options.verifyUnderLocks,
 		);
 	}
 	async capture(
@@ -8993,11 +9016,15 @@ async function assertCommitTarget(
 ): Promise<void> {
 	const root = path.resolve(change.root);
 	const target = path.resolve(change.target);
+	const authorizedMount = change.authorizedMountRoot ? path.resolve(change.authorizedMountRoot) : undefined;
+	const excludedDisallowed = authorizedMount
+		? root !== authorizedMount || isSnapshotExcluded(slash(change.resource))
+		: isSnapshotExcluded(slash(change.resource)) || isSnapshotExcluded(slash(target));
 	if (
 		!containsFilesystemPath(root, target) ||
 		(target === root && !change.validationOnly) ||
 		target !== path.resolve(root, change.resource) ||
-		isSnapshotExcluded(slash(change.resource))
+		excludedDisallowed
 	) {
 		throw new Error(`sandbox commit path escapes workspace: ${change.resource}`);
 	}

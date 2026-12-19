@@ -72,10 +72,6 @@ export interface ExecutionObservation {
 	readonly workspaceWrites?: readonly WorkspaceWriteRecord[];
 	/** Transient in-memory last return wall-clock ms per raw workspace-relative path (`Infinity` when unbounded); never persisted. */
 	readonly observedAt?: ReadonlyMap<string, number>;
-	/** Paths where a write-intent syscall failed with EROFS or EACCES. */
-	readonly deniedWrites?: readonly string[];
-	/** Paths whose first non-ENOENT observation was an exclusive O_CREAT|O_EXCL creation in this run. */
-	readonly selfCreated?: readonly string[];
 	/** Paths outside the workspace it wrote, which a private branch took. */
 	readonly external?: readonly string[];
 	/** Parent directories outside the workspace mutated by creating/removing/renaming children in the sandbox. */
@@ -125,6 +121,8 @@ export interface ExecutionObservationOptions {
 	 * a COW substrate from changing a command result when the Actor filesystem supports the syscall.
 	 */
 	readonly guardFilesystemSemanticsWithin?: readonly string[];
+	/** Subtrees mounted as isolated private overlays inside a guarded root: mutations route to `external`, not workspace `written`. */
+	readonly externalRoots?: readonly string[];
 	/** The capture sockets serving the traced command's output (`socket:[inode]`): naming them reveals no outside peer. */
 	readonly outputEndpoints?: readonly string[];
 	/** Paths proven to be exclusively created and removed within this execution with zero net host effect. */
@@ -1252,7 +1250,6 @@ export interface TraceTail extends AsyncDisposable {
 	readonly blockingUnsupportedSyscall?: string;
 	readonly blockingIpcDetail?: string;
 	readonly lockConflicts?: ReadonlyMap<string, LiveLockConflict>;
-	readonly deniedWrites?: ReadonlySet<string>;
 	readonly metadataChangedPaths?: ReadonlySet<string>;
 	readonly liveStats?: ReadonlyMap<string, StatObservation>;
 	readonly liveStatsByPath?: ReadonlyMap<string, ReadonlySet<string>>;
@@ -1469,7 +1466,6 @@ export function traceTail(
 	let blockingUnsupportedSyscall: string | undefined;
 	let blockingIpcDetail: string | undefined;
 	const lockConflicts = new Map<string, LiveLockConflict>();
-	const deniedWrites = new Set<string>();
 	const liveEphemeralStates = new Map<string, "absent" | "file" | "dir">();
 	const liveCreatedDirs = new Set<string>();
 	const liveCreatedFiles = new Set<string>();
@@ -1681,9 +1677,6 @@ export function traceTail(
 				blockingTaints.add("unsupported_syscall");
 				blockingUnsupportedSyscall ??= unsupportedTrigger;
 			}
-			if (writesFile(record) && (record.result === -30 || record.result === -13)) {
-				for (const target of record.paths ?? []) deniedWrites.add(target);
-			}
 			if (ipcCalls.has(record.name)) {
 				blockingTaints.add("ipc");
 				blockingIpcDetail ??= record.name;
@@ -1854,7 +1847,6 @@ export function traceTail(
 			return blockingIpcDetail;
 		},
 		lockConflicts,
-		deniedWrites,
 		metadataChangedPaths,
 		liveStats,
 		liveStatsByPath,
@@ -2150,7 +2142,10 @@ export async function observeExecution(
 		else if (!diagnostics.has(name)) truncated = true;
 	};
 	const roots = (options.guardFilesystemSemanticsWithin ?? []).map((name) => path.posix.resolve(name));
+	const externalRoots = (options.externalRoots ?? []).map((name) => path.posix.resolve(name));
+	const inExternalRoot = (name: string) => externalRoots.some((root) => containsLogicalPath(root, name));
 	const relative = (name: string) => {
+		if (inExternalRoot(name)) return undefined;
 		const root = roots.find((root) => containsLogicalPath(root, name));
 		if (root === undefined) return undefined;
 		if (isNormalizedAbsolutePosix(root) && isNormalizedAbsolutePosix(name)) {
@@ -2160,6 +2155,7 @@ export async function observeExecution(
 		return path.posix.relative(root, name);
 	};
 	const rawRelative = (name: string): string | undefined => {
+		if (inExternalRoot(name)) return undefined;
 		for (const root of roots) {
 			const prefix = root.length > 1 && root.endsWith("/") ? root.slice(0, -1) : root;
 			if (name === prefix) return "";
@@ -2177,7 +2173,6 @@ export async function observeExecution(
 		if (prev === Infinity) return;
 		observedAt.set(rawLocal, bound === Infinity ? Infinity : Math.max(prev ?? 0, bound));
 	};
-	const deniedWrites = new Set<string>();
 	const external = new Set<string>();
 	const sinks = new Map<string, BigIntStats | undefined>();
 	const nonMetadata = new Map<
@@ -2207,8 +2202,6 @@ export async function observeExecution(
 	const openedPaths = new Set<string>();
 	const createdDirs = new Set<string>();
 	const createdFiles = new Set<string>();
-	const selfCreatedPaths = new Set<string>();
-	const statObservedPaths = new Set<string>();
 	const output: { fd: 1 | 2; data: Buffer }[] = [];
 	let outputBytes = 0;
 	let lastOutputEnd = -Infinity;
@@ -2228,14 +2221,6 @@ export async function observeExecution(
 		listed.add(name);
 		const existing = nonMetadata.get(`${follow ? 1 : 0}\0${name}`);
 		if (existing) existing.listed = true;
-	};
-	const onlyAbsentObserved = (target: string) => {
-		const followEntry = nonMetadata.get(`1\0${target}`);
-		const noFollowEntry = nonMetadata.get(`0\0${target}`);
-		return (
-			(!followEntry || followEntry.failure === "ENOENT") &&
-			(!noFollowEntry || noFollowEntry.failure === "ENOENT")
-		);
 	};
 	const writtenParents = new Set<string>();
 	const markParent = (name: string) => {
@@ -2505,15 +2490,6 @@ export async function observeExecution(
 						(createdDirs.has(path.posix.dirname(target)) && (name === "creat" || (openFlags & LINUX_O_CREAT) !== 0)))
 				) {
 					createdFiles.add(key);
-					if (
-						exclusiveCreate &&
-						paths?.length === 1 &&
-						!ephemeral?.has(target) &&
-						onlyAbsentObserved(target) &&
-						!openedPaths.has(target) &&
-						!statObservedPaths.has(target)
-					)
-						selfCreatedPaths.add(target);
 				}
 			}
 			for (const entry of paths ?? []) openedPaths.add(entry);
@@ -2783,7 +2759,6 @@ export async function observeExecution(
 			const followSymlinks = operandFollowsFinal(record, 0);
 			for (const path of paths) {
 				if (ephemeral?.has(path)) continue;
-				statObservedPaths.add(path);
 				const key = [path, followSymlinks, record.stat.fields?.join(",")].join("\0");
 				const relPath = relative(path);
 				const afterWrite =
@@ -2850,12 +2825,10 @@ export async function observeExecution(
 				: paths?.length === 1 && !writesFile(record) && result === -2
 					? "ENOENT"
 					: undefined;
-		const writeDenied = writesFile(record) && (result === -30 || result === -13);
 		if (name === "fcntl" || name === "flock" || name === "fsync" || name === "fdatasync" || name === "statfs" || name === "fstatfs") continue;
 		for (let slot = 0; slot < (paths?.length ?? 0); slot++) {
 			const file = paths![slot]!;
 			if (ephemeral?.has(file)) continue;
-			if (writeDenied) deniedWrites.add(file);
 			const obsFollow = operandFollowsFinal(record, slot);
 			add(file, isExec(name) ? "executable" : "input", failure, obsFollow);
 			if (
@@ -2945,8 +2918,6 @@ export async function observeExecution(
 		written: [...written].sort(),
 		...(workspaceWrites.size ? { workspaceWrites: [...workspaceWrites.values()] } : {}),
 		...(observedAt.size ? { observedAt } : {}),
-		...(deniedWrites.size ? { deniedWrites: [...deniedWrites].sort() } : {}),
-		...(selfCreatedPaths.size ? { selfCreated: [...selfCreatedPaths].sort() } : {}),
 		external: [...external].sort(),
 		...(() => {
 			const parents = [...writtenParents].filter((dir) => dir.startsWith("/") && relative(dir) === undefined).sort();
