@@ -22,7 +22,7 @@ export const DEFAULT_CONTENT_LIMITS: ContentChunkLimits = Object.freeze({
 	maxReadBytes: DEFAULT_SPECULATIVE_CONFIG.filesystem.maxReadBytes,
 });
 const contentBlockBytes = (manifest: ChunkedContentManifest): number =>
-	manifest.chunkBytes ?? CONTENT_CHUNK_BYTES;
+	manifest.chunkBytes ?? speculativeConfig().filesystem.chunkBytes;
 const verifiedManifests = new WeakSet<ChunkedContentManifest>();
 /** One view owns one bounded, serialized I/O lane and retains each distinct content block once. */
 export class ContentChunkPool {

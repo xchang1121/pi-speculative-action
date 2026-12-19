@@ -1701,7 +1701,7 @@ export async function* walkFilesystemPath(
 		yield { path: current, info, link, terminal };
 		if (!info || terminal) return;
 		if (link !== undefined) {
-			if (++links > 40) throw new Error(`resource_symlink_cycle:${target}`);
+			if (++links > speculativeConfig().filesystem.maxSymlinkDepth) throw new Error(`resource_symlink_cycle:${target}`);
 			const root = path.parse(link).root;
 			pending.unshift(...link.slice(root.length).split(path.sep));
 			current = root || path.dirname(current);

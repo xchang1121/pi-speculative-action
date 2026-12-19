@@ -229,20 +229,25 @@ class CandidateStore<Entry extends CandidateStoreEntry> {
 			...(views ?? []),
 			...inputs.keys(),
 		]);
-		const range = speculativeConfig().runtime.inputDistanceRange;
-		const result: { entry: Entry; match: ActionKeyMatch; recency: number }[] = [];
+		const result: { entry: Entry; match: ActionKeyMatch; tier: number; recency: number }[] = [];
 		for (const row of candidates) {
-			const match =
-				(row.entry.key && actionKeyMatch(row.entry.key, action)) ??
-				(views?.has(row)
-					? { kind: "inputs" as const, distance: Number.MAX_SAFE_INTEGER - range - 1 }
-					: inputs.has(row)
-						? { kind: "inputs" as const, distance: Number.MAX_SAFE_INTEGER - range + (inputs.get(row) ?? 0) }
-						: undefined);
-			if (match) result.push({ entry: row.entry, match, recency: row.recency });
+			const semantic = row.entry.key && actionKeyMatch(row.entry.key, action);
+			if (semantic) {
+				result.push({ entry: row.entry, match: semantic, tier: 0, recency: row.recency });
+			} else if (views?.has(row)) {
+				result.push({ entry: row.entry, match: { kind: "inputs", distance: 0 }, tier: 1, recency: row.recency });
+			} else if (inputs.has(row)) {
+				result.push({
+					entry: row.entry,
+					match: { kind: "inputs", distance: inputs.get(row) ?? 0 },
+					tier: 2,
+					recency: row.recency,
+				});
+			}
 		}
 		return result.sort(
 			(a, b) =>
+				a.tier - b.tier ||
 				a.match.distance - b.match.distance ||
 				(a.entry.phase === "settled" ? 0 : 1) - (b.entry.phase === "settled" ? 0 : 1) ||
 				b.recency - a.recency,

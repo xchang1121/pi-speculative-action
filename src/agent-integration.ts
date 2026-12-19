@@ -1374,11 +1374,15 @@ function assembleAgentExecutionHost(
 				}
 				const changed = before?.manager.changesSince(before);
 				await before?.release();
+				const fsExcludes = speculativeConfig().filesystem.excludes;
+				const isExcludedWorkspacePath = (target: string) =>
+					fsExcludes.length > 0 &&
+					path.relative(options.cwd, target).split(path.sep).some((seg) => fsExcludes.includes(seg));
 				const dirtyPaths = new Set<string>();
 				if (mutatedPaths) for (const p of mutatedPaths) dirtyPaths.add(path.resolve(p));
 				if (changed && !changed.uncertain) {
 					for (const p of changed.paths) {
-						if (!path.relative(options.cwd, p).split(path.sep).includes(".git"))
+						if (!isExcludedWorkspacePath(p))
 							dirtyPaths.add(path.resolve(p));
 					}
 				}
@@ -1644,12 +1648,13 @@ function assembleAgentExecutionHost(
 				let liveMutated = false;
 				const liveMutatedPaths = new Set<string>();
 				let stopLiveMutationWatch: (() => void) | undefined;
+				const fsExcludes = speculativeConfig().filesystem.excludes;
+				const isExcludedActorPath = (target: string) =>
+					fsExcludes.length > 0 &&
+					path.relative(options.cwd, target).split(path.sep).some((seg) => fsExcludes.includes(seg));
 				if (preActorCursor?.watching && local) {
 					stopLiveMutationWatch = preActorCursor.manager.onChange((event) => {
-						if (
-							event.type !== "unknown" &&
-							path.relative(options.cwd, event.path).split(path.sep).includes(".git")
-						)
+						if (event.type !== "unknown" && isExcludedActorPath(event.path))
 							return;
 						liveMutated = true;
 						if (event.type !== "unknown") liveMutatedPaths.add(event.path);
@@ -1675,14 +1680,12 @@ function assembleAgentExecutionHost(
 					if (preActorCursor) {
 						const delta = observePreActorDelta()!;
 						void Promise.resolve(preActorCursor.release()).catch(() => {});
-						const nonGitPaths = delta.paths.filter(
-							(p) => !path.relative(options.cwd, p).split(path.sep).includes(".git"),
-						);
-						if (delta.uncertain || nonGitPaths.length > 0) mutated = true;
+						const nonExcludedPaths = delta.paths.filter((p) => !isExcludedActorPath(p));
+						if (delta.uncertain || nonExcludedPaths.length > 0) mutated = true;
 						if (
 							delta.uncertain ||
 							!preActorCursor.watching ||
-							nonGitPaths.some((p) => !liveMutatedPaths.has(p))
+							nonExcludedPaths.some((p) => !liveMutatedPaths.has(p))
 						)
 							needsFinalInvalidation = true;
 					} else if (isUnboundedActor) {

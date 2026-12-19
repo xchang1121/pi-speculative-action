@@ -5,7 +5,7 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { SpeculativeAgentExecutionWorld } from "../agent-execution-world.ts";
 import { effectCommitFailure, registerExecutionWorld, type ToolSettlement, type WorldBranch, type WorldCheckpoint } from "../execution-world.ts";
 import { canonicalGrepGlob, PI_ACTION_SEMANTICS, resolvePiToolPath, type ActionSemanticsDefinition } from "../action-semantics.ts";
-import { DEFAULT_SPECULATIVE_CONFIG } from "../config-schema.ts";
+import { speculativeConfig } from "../config-schema.ts";
 import { waitForCompletion } from "../runtime-lifecycle.ts";
 import { relativeFilesystemPath } from "../primitives.ts";
 import { observerSetupCommand, resolveSpecdPackage, resolveSpecdSocket, specdDataDirectory, type SpecdPackage } from "./specd-package.ts";
@@ -671,13 +671,14 @@ export function nativeTool(tool: string, args: unknown, cwd: string): SpecdTool 
 }
 
 /** The arguments Pi's tools default, where giving the default and leaving it out show the same. */
-const { readOffset, grepLimit, findLimit, lsLimit } = DEFAULT_SPECULATIVE_CONFIG.search;
-const DEFAULTS: Readonly<Record<string, Readonly<Record<string, unknown>>>> = {
-	read: { offset: readOffset },
-	grep: { ignoreCase: false, literal: false, context: 0, limit: grepLimit },
-	find: { limit: findLimit },
-	ls: { limit: lsLimit },
-};
+function searchToolDefaults(tool: string): Readonly<Record<string, unknown>> | undefined {
+	const { readOffset, grepLimit, findLimit, lsLimit } = speculativeConfig().search;
+	if (tool === "read") return { offset: readOffset };
+	if (tool === "grep") return { ignoreCase: false, literal: false, context: 0, limit: grepLimit };
+	if (tool === "find") return { limit: findLimit };
+	if (tool === "ls") return { limit: lsLimit };
+	return undefined;
+}
 
 /**
  * One spelling of a call's arguments. A speculation's come canonicalized (defaults filled in, the path relative), the
@@ -685,8 +686,9 @@ const DEFAULTS: Readonly<Record<string, Readonly<Record<string, unknown>>>> = {
  * path, which specd takes from the resolved one (read, write and edit quote theirs).
  */
 function sameArguments(tool: string, args: Record<string, unknown>): Record<string, unknown> {
+	const defaults = searchToolDefaults(tool);
 	return Object.fromEntries(Object.entries(args).filter(([name, value]) =>
-		value !== DEFAULTS[tool]?.[name] && !(name === "path" && SEARCH_TOOLS.has(tool))));
+		value !== defaults?.[name] && !(name === "path" && SEARCH_TOOLS.has(tool))));
 }
 
 /** Whether specd runs this grep or find as Pi would; the arguments it refuses are left to Pi without asking. */

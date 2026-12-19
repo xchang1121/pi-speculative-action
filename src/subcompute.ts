@@ -234,9 +234,10 @@ export class SubcomputeService {
 		const general = this.configuration.current.subcomputation.exposeToControlledProcesses;
 		if (!general && ![...this.trusted.values()].some((step) => this.trustedEnabled(step))) return {};
 		const existing = this.scope(base.PI_SUBCOMPUTE_CONTEXT);
+		const timeoutMs = String(this.configuration.current.subcomputation.socketTimeoutMs);
 		const transport =
 			existing && existing.state.kind === "proven" && existing.socket === base.PI_SUBCOMPUTE_SOCKET && existing.currentIdentity() === existing.identity
-				? { PI_SUBCOMPUTE_SOCKET: existing.socket, PI_SUBCOMPUTE_CONTEXT: base.PI_SUBCOMPUTE_CONTEXT! }
+				? { PI_SUBCOMPUTE_SOCKET: existing.socket, PI_SUBCOMPUTE_CONTEXT: base.PI_SUBCOMPUTE_CONTEXT!, PI_SUBCOMPUTE_TIMEOUT_MS: timeoutMs }
 				: await this.environment(general).catch((error: unknown) => {
 						if (general) throw error;
 						return undefined;
@@ -395,7 +396,11 @@ export class SubcomputeService {
 		this.tokens.add(token);
 		channels.set(token, scope);
 		activeOwner?.tokens.add(token);
-		return { PI_SUBCOMPUTE_SOCKET: socket, PI_SUBCOMPUTE_CONTEXT: token };
+		return {
+			PI_SUBCOMPUTE_SOCKET: socket,
+			PI_SUBCOMPUTE_CONTEXT: token,
+			PI_SUBCOMPUTE_TIMEOUT_MS: String(this.configuration.current.subcomputation.socketTimeoutMs),
+		};
 	}
 	releaseDeferredScope(token: string): void {
 		this.releaseScope(token, false);

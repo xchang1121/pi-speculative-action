@@ -120,7 +120,9 @@ def _transport(address, token):
         if client is None:
             sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             try:
-                sock.settimeout(5)
+                raw_timeout = os.environ.get("PI_SUBCOMPUTE_TIMEOUT_MS")
+                timeout_s = max(0.1, int(raw_timeout) / 1000.0) if raw_timeout and raw_timeout.isdigit() else 5.0
+                sock.settimeout(timeout_s)
                 sock.connect(address)
                 stream = sock.makefile("rb")
             except BaseException:
@@ -215,7 +217,7 @@ def _install():
     if not address or not token or sys.implementation.name != "cpython":
         return
     if (sys._xoptions or sys.flags.debug or sys.flags.dev_mode or os.environ.get("PYTHONNODEBUGRANGES")
-            or any(k.startswith("LD_") for k in os.environ)):
+            or any(os.environ.get(k) for k in ("LD_PRELOAD", "LD_AUDIT"))):
         return
     original = SourceFileLoader.source_to_code
     compiler = builtins.compile

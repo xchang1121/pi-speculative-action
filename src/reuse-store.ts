@@ -35,10 +35,10 @@ import {
 	speculativeConfig,
 } from "./config-schema.ts";
 import {
-	CONTENT_CHUNK_BYTES as ARTIFACT_BLOCK_BYTES,
 	validateArtifact,
 	type ArtifactReference,
 } from "./content-chunks.ts";
+const artifactBlockBytes = () => speculativeConfig().filesystem.chunkBytes;
 import {
 	createSealedArtifactImage,
 	FilesystemObjectLease,
@@ -227,12 +227,12 @@ export class ArtifactCAS {
 					return;
 				}
 				const blocks: Buffer[] = [];
-				for (let offset = 0; offset < reference.size; offset += ARTIFACT_BLOCK_BYTES)
+				for (let offset = 0; offset < reference.size; offset += artifactBlockBytes())
 					blocks.push(
 						await source.readRange(
 							reference,
 							offset,
-							Math.min(ARTIFACT_BLOCK_BYTES, reference.size - offset),
+							Math.min(artifactBlockBytes(), reference.size - offset),
 						),
 					);
 				await this.publish(
@@ -513,12 +513,12 @@ export class ArtifactReadView implements VerifiedArtifactClosure {
 		bytes: Buffer,
 		signal?: AbortSignal,
 	): Promise<{ handle: FilesystemObjectHandle; stat: Awaited<ReturnType<FilesystemObjectHandle["stat"]>> }> {
-		if (bytes.length <= ARTIFACT_BLOCK_BYTES) return createSealedArtifactImage(bytes);
+		if (bytes.length <= artifactBlockBytes()) return createSealedArtifactImage(bytes);
 		const snapshot = await openArtifactImage();
 		try {
-			for (let offset = 0; offset < bytes.length; offset += ARTIFACT_BLOCK_BYTES) {
+			for (let offset = 0; offset < bytes.length; offset += artifactBlockBytes()) {
 				signal?.throwIfAborted();
-				await snapshot.writeFile(bytes.subarray(offset, offset + ARTIFACT_BLOCK_BYTES));
+				await snapshot.writeFile(bytes.subarray(offset, offset + artifactBlockBytes()));
 			}
 			if (!sealArtifactImage(snapshot.fd, true)) throw new Error("artifact image sealing failed");
 			return { handle: snapshot, stat: await snapshot.stat({ bigint: true }) };
@@ -636,7 +636,7 @@ export class ArtifactReadView implements VerifiedArtifactClosure {
 			const maxCacheBytes = Math.min(Math.floor(this.limits.maxStoredBytes / 2), this.limits.maxReadBytes);
 			const maxCacheDescriptors = Math.floor(this.limits.maxOpenChunks / 2);
 			try {
-				if (process.platform === "linux" && !supplied && pin && reference.size <= ARTIFACT_BLOCK_BYTES) {
+				if (process.platform === "linux" && !supplied && pin && reference.size <= artifactBlockBytes()) {
 					const artifactPath = this.cas.artifactPath(reference.digest);
 					const takenAtMs = Date.now();
 					const fast = await withFilesystemReadView(undefined, async (view) => {
@@ -700,9 +700,9 @@ export class ArtifactReadView implements VerifiedArtifactClosure {
 				} else {
 					snapshot = await openArtifactImage();
 					const hash = createHash("sha256");
-					for (let offset = 0; offset < reference.size; offset += ARTIFACT_BLOCK_BYTES) {
+					for (let offset = 0; offset < reference.size; offset += artifactBlockBytes()) {
 						signal?.throwIfAborted();
-						const block = Buffer.allocUnsafe(Math.min(ARTIFACT_BLOCK_BYTES, reference.size - offset));
+						const block = Buffer.allocUnsafe(Math.min(artifactBlockBytes(), reference.size - offset));
 						await readArtifactRange(handle!, block, offset, signal);
 						hash.update(block);
 						await snapshot.writeFile(block);
@@ -2312,7 +2312,7 @@ async function readOptionalFast(
 	size: number,
 	readView?: FilesystemReadView,
 ): Promise<Buffer | undefined> {
-	if (process.platform === "linux" && readView?.isNativeFastStat && size <= ARTIFACT_BLOCK_BYTES) {
+	if (process.platform === "linux" && readView?.isNativeFastStat && size <= artifactBlockBytes()) {
 		let info: ReturnType<typeof fstatSync>;
 		try {
 			info = await readView.stat(target, true);
@@ -2377,7 +2377,7 @@ async function publishImmutable(
 		`.${path.basename(target)}.${process.pid}.${randomUUID()}.tmp`,
 	);
 	ensureImmutableDir(dir, reservedRoot);
-	if (process.platform === "linux" && bytes.byteLength <= ARTIFACT_BLOCK_BYTES) {
+	if (process.platform === "linux" && bytes.byteLength <= artifactBlockBytes()) {
 		const openTemp = () => openSync(temporary, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o666);
 		let fd: number;
 		try {

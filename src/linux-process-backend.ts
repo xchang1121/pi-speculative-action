@@ -455,7 +455,12 @@ interface ProcessArguments extends Omit<ProcessLaunchOptions, "outputRoute"> {
 function boundEnvironment(environment: ProcessArguments["environment"]) {
 	const channel = controlledSubcomputeChannel(environment);
 	if (!channel) return { environment };
-	const { PI_SUBCOMPUTE_SOCKET: _socket, PI_SUBCOMPUTE_CONTEXT: _token, ...variables } = environment;
+	const {
+		PI_SUBCOMPUTE_SOCKET: _socket,
+		PI_SUBCOMPUTE_CONTEXT: _token,
+		PI_SUBCOMPUTE_TIMEOUT_MS: _timeout,
+		...variables
+	} = environment;
 	return { environment: variables, stepIdentity: channel.identity };
 }
 type BoundProcessInvocation = ProcessArguments & {
@@ -633,7 +638,6 @@ interface PreparedActorProcess {
 	readonly validate: () => boolean;
 	readonly whole: boolean;
 }
-const MAX_PROCESS_ANCESTOR_DEPTH = 32;
 interface ObservedProcessLineage {
 	readonly pid: number;
 	readonly ancestors: readonly number[];
@@ -643,7 +647,8 @@ function readProcessAncestors(pid: number): readonly number[] {
 	const ancestors: number[] = [];
 	const seen = new Set<number>([pid]);
 	let current = pid;
-	for (let depth = 0; depth < MAX_PROCESS_ANCESTOR_DEPTH; depth++) {
+	const maxDepth = speculativeConfig().nativeBuild.domainParentDepth;
+	for (let depth = 0; depth < maxDepth; depth++) {
 		let statText: string;
 		try {
 			statText = readFileSync(`/proc/${current}/stat`, "utf8");

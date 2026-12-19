@@ -7915,7 +7915,8 @@ function isSnapshotExcluded(relative: string): boolean {
 		.some(
 			(segment) =>
 				(speculativeConfig().filesystem.excludes as readonly string[]).includes(segment) ||
-				(segment.startsWith(SANDBOX_STAGING_FILE_PREFIX) && segment.endsWith(".tmp")),
+				(segment.startsWith(SANDBOX_STAGING_FILE_PREFIX) &&
+					(segment.endsWith(".tmp") || segment.endsWith(".lnk"))),
 		);
 }
 async function collectSandboxChanges(

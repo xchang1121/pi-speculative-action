@@ -11,7 +11,6 @@ import { BoundedRecencyMap, errorMessage, execHostFile, execHostText, resolveHos
 const THINKFS_EPOCH = "thinkfs-fuse-identity-blocks-v1";
 const THINKFS_PROBE_CONTENT = "packed-zstd";
 const THINKFS_PROBE_DURABILITY = "disposable";
-const THINKFS_DEFAULT_STORE_FALLBACK = "/mnt/verity/tmp";
 const THINKFS_SHORT_HASH_CHARS = 12;
 
 export interface ThinkfsCapabilityOptions {
@@ -213,7 +212,7 @@ async function unmountThinkfsPath(mountRoot: string, fusermountBinary: string): 
 
 async function resolveThinkfsStoreCandidates(explicitDir?: string): Promise<string[]> {
 	const configured = explicitDir || speculativeConfig().filesystem.thinkfsStoreDir || process.env.PI_SPEC_THINKFS_STORE_DIR;
-	const raw = [configured, speculativeTempDir(), THINKFS_DEFAULT_STORE_FALLBACK].filter(
+	const raw = [configured, speculativeTempDir()].filter(
 		(candidate): candidate is string => Boolean(candidate && path.isAbsolute(candidate)),
 	);
 	const resolved: string[] = [];
