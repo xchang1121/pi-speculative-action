@@ -455,12 +455,7 @@ interface ProcessArguments extends Omit<ProcessLaunchOptions, "outputRoute"> {
 function boundEnvironment(environment: ProcessArguments["environment"]) {
 	const channel = controlledSubcomputeChannel(environment);
 	if (!channel) return { environment };
-	const {
-		PI_SUBCOMPUTE_SOCKET: _socket,
-		PI_SUBCOMPUTE_CONTEXT: _token,
-		PI_SUBCOMPUTE_TIMEOUT_MS: _timeout,
-		...variables
-	} = environment;
+	const { PI_SUBCOMPUTE_SOCKET: _socket, PI_SUBCOMPUTE_CONTEXT: _token, ...variables } = environment;
 	return { environment: variables, stepIdentity: channel.identity };
 }
 type BoundProcessInvocation = ProcessArguments & {

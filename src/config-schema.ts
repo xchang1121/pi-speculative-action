@@ -429,7 +429,6 @@ export function projectProcessEnvironment(
 				([key]) =>
 					key !== "PI_SUBCOMPUTE_SOCKET" &&
 					key !== "PI_SUBCOMPUTE_CONTEXT" &&
-					key !== "PI_SUBCOMPUTE_TIMEOUT_MS" &&
 					(!keys || keys.has(key) === (mode === "allowlist")),
 			),
 		),

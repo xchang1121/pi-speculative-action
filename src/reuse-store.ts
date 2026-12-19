@@ -227,14 +227,17 @@ export class ArtifactCAS {
 					return;
 				}
 				const blocks: Buffer[] = [];
-				for (let offset = 0; offset < reference.size; offset += artifactBlockBytes())
-					blocks.push(
-						await source.readRange(
-							reference,
-							offset,
-							Math.min(artifactBlockBytes(), reference.size - offset),
-						),
+				const blockBytes = artifactBlockBytes();
+				for (let offset = 0; offset < reference.size; ) {
+					const chunk = await source.readRange(
+						reference,
+						offset,
+						Math.min(blockBytes, reference.size - offset),
 					);
+					if (chunk.length === 0) throw new Error(`short artifact read for ${reference.digest}`);
+					blocks.push(chunk);
+					offset += chunk.length;
+				}
 				await this.publish(
 					this.artifactPath(reference.digest),
 					Buffer.concat(blocks, reference.size),
@@ -513,12 +516,15 @@ export class ArtifactReadView implements VerifiedArtifactClosure {
 		bytes: Buffer,
 		signal?: AbortSignal,
 	): Promise<{ handle: FilesystemObjectHandle; stat: Awaited<ReturnType<FilesystemObjectHandle["stat"]>> }> {
-		if (bytes.length <= artifactBlockBytes()) return createSealedArtifactImage(bytes);
+		const blockBytes = artifactBlockBytes();
+		if (bytes.length <= blockBytes) return createSealedArtifactImage(bytes);
 		const snapshot = await openArtifactImage();
 		try {
-			for (let offset = 0; offset < bytes.length; offset += artifactBlockBytes()) {
+			for (let offset = 0; offset < bytes.length; ) {
 				signal?.throwIfAborted();
-				await snapshot.writeFile(bytes.subarray(offset, offset + artifactBlockBytes()));
+				const slice = bytes.subarray(offset, offset + blockBytes);
+				await snapshot.writeFile(slice);
+				offset += slice.length;
 			}
 			if (!sealArtifactImage(snapshot.fd, true)) throw new Error("artifact image sealing failed");
 			return { handle: snapshot, stat: await snapshot.stat({ bigint: true }) };
@@ -700,12 +706,14 @@ export class ArtifactReadView implements VerifiedArtifactClosure {
 				} else {
 					snapshot = await openArtifactImage();
 					const hash = createHash("sha256");
-					for (let offset = 0; offset < reference.size; offset += artifactBlockBytes()) {
+					const blockBytes = artifactBlockBytes();
+					for (let offset = 0; offset < reference.size; ) {
 						signal?.throwIfAborted();
-						const block = Buffer.allocUnsafe(Math.min(artifactBlockBytes(), reference.size - offset));
+						const block = Buffer.allocUnsafe(Math.min(blockBytes, reference.size - offset));
 						await readArtifactRange(handle!, block, offset, signal);
 						hash.update(block);
 						await snapshot.writeFile(block);
+						offset += block.length;
 					}
 					if (`sha256:${hash.digest("hex")}` !== reference.digest)
 						throw new Error(`artifact integrity check failed for ${reference.digest}`);
