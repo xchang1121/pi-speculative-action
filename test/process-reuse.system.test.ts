@@ -1,4 +1,6 @@
-import { appendFile, mkdir, readFile, symlink, unlink, writeFile } from "node:fs/promises";
+import { execFileSync } from "node:child_process";
+import { existsSync } from "node:fs";
+import { appendFile, mkdir, readFile, rm, symlink, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { afterEach, expect, onTestFinished, test, vi } from "vitest";
 import { resolveSpeculativeConfig, withSpeculativeConfig } from "../src/config-schema.ts";
@@ -976,3 +978,94 @@ test("non-UTF-8 POSIX pathnames fail-closed per record without crashing trace de
 		expect(obs.taints).toContain("network");
 	}
 });
+
+test.skipIf(process.platform !== "linux")(
+	"kernel overlayfs tracks upperdir writes, reuses g++ across pipe->S_IFREG stdio with ephemeral /tmp cleanup, and preserves nested /tmp writes",
+	async () => {
+		const fixture = await createLinuxProcessBenchmark("pi-ovl-gxx-", "overlayfs", {}, os.homedir());
+		const logPath = path.join(os.tmpdir(), `pi-ovl-gxx-${process.pid}-${Date.now()}.log`);
+		const nestedTmpPath = path.join(os.tmpdir(), `pi-nested-tmp-${process.pid}-${Date.now()}.txt`);
+		onTestFinished(async () => {
+			await rm(logPath, { force: true }).catch(() => {});
+			await rm(nestedTmpPath, { force: true }).catch(() => {});
+			await fixture.dispose();
+		});
+		await writeFile(
+			path.join(fixture.workspace, "a.cc"),
+			"#include <vector>\nint foo(int x) { std::vector<int> v(10, x); return (int)v.size() + x; }\n",
+		);
+		await writeFile(path.join(fixture.workspace, "b.cc"), "int bar(int x) { return x * 2; }\n");
+		await writeFile(path.join(fixture.workspace, "Makefile"), "all: a.o b.o\n%.o: %.cc\n\tg++ -O2 -c $< -o $@\n");
+		const cfg = resolveSpeculativeConfig({
+			processReuse: {
+				replayAcceptedTaints: [
+					"clock",
+					"random",
+					"pid_observation",
+					"descriptor_observation",
+					"confinement_observation",
+				],
+			},
+		});
+		await withSpeculativeConfig(cfg, async () => {
+			const { executionFingerprint } = await fixture.prepare();
+			const runSpec = async (command: string, id: string) => {
+				const args = { command };
+				const action = PI_ACTION_SEMANTICS.buildKey("bash", args, fixture.workspace, "ovl-gxx", {
+					fingerprint: executionFingerprint,
+					context: fixture.invocation(args),
+				})!;
+				return fixture.world.speculation.execute({
+					cwd: fixture.workspace,
+					tool: fixture.tool,
+					toolName: "bash",
+					args,
+					action,
+					callID: id,
+					signal: new AbortController().signal,
+					executionScope: { sessionID: "ovl-gxx", turnID: id },
+				});
+			};
+			// 1. Speculate `make -j2 | cat` under kernel overlayfs and verify workspace effects + cross-stdio >log reuse.
+			const b1 = await runSpec("make -j2 | cat", "spec-make");
+			try {
+				expect(b1.effectFree).toBe(false);
+				const v1 = await b1.validate!();
+				expect(v1.status, JSON.stringify(v1)).toBe("valid");
+			} finally {
+				await b1.dispose();
+			}
+			await fixture.tool.execute("actor-make", { command: `make -j2 >${logPath} 2>&1` });
+			expect(fixture.backend.actorMetrics().hits).toBeGreaterThanOrEqual(1);
+			expect(existsSync(path.join(fixture.workspace, "a.o"))).toBe(true);
+			expect(existsSync(path.join(fixture.workspace, "b.o"))).toBe(true);
+			await writeFile(
+				path.join(fixture.workspace, "main.cc"),
+				'#include <cstdio>\nint foo(int);\nint bar(int);\nint main(){ std::printf("%d,%d\\n", foo(5), bar(7)); return 0; }\n',
+			);
+			execFileSync("g++", [
+				path.join(fixture.workspace, "a.o"),
+				path.join(fixture.workspace, "b.o"),
+				path.join(fixture.workspace, "main.cc"),
+				"-o",
+				path.join(fixture.workspace, "app"),
+			]);
+			expect(execFileSync(path.join(fixture.workspace, "app"), { encoding: "utf8" }).trim()).toBe("15,14");
+
+			// 2. Nested child writing to /tmp while parent shell is active must preserve /tmp write in its journal.
+			const pyCmd = `python3 -c 'open(${JSON.stringify(nestedTmpPath)}, "w").write("nested-ok")'`;
+			const b2 = await runSpec(`${pyCmd} && true`, "spec-nested-tmp");
+			try {
+				const v2 = await b2.validate!();
+				expect(v2.status, JSON.stringify(v2)).toBe("valid");
+			} finally {
+				await b2.dispose();
+			}
+			expect(existsSync(nestedTmpPath)).toBe(false);
+			const hitsBefore = fixture.backend.actorMetrics().hits;
+			await fixture.tool.execute("actor-nested-tmp", { command: `${pyCmd} && echo done` });
+			expect(fixture.backend.actorMetrics().hits).toBeGreaterThan(hitsBefore);
+			expect(await readFile(nestedTmpPath, "utf8")).toBe("nested-ok");
+		});
+	},
+);

@@ -1823,7 +1823,12 @@ export async function findEphemeralSubtreeWrites(
 				if (isFileRemove) {
 					states.set(target, "absent");
 					completed.add(target);
-				} else if (isExclFileCreate || isDirCreate || isDirRemove) return undefined;
+				} else if (
+					((name === "open" || name === "openat") && (openFlags & LINUX_O_CREAT_EXCL) === LINUX_O_CREAT_EXCL) ||
+					isDirCreate ||
+					isDirRemove
+				)
+					return undefined;
 			} else {
 				if (isDirRemove) {
 					states.set(target, "absent");
@@ -2155,9 +2160,15 @@ export async function observeExecution(
 			continue;
 		}
 		const socketQuery = socketQueryCalls.has(name);
+		// Non-tty ioctl probes (isatty/TCGETS/TIOCGWINSZ returning -ENOTTY) yield identical results across pipes, sockets, regular files, and /dev/null.
+		const nonTtyProbe =
+			name === "ioctl" &&
+			result === -25 &&
+			(args[1] === 0x5401n || args[1] === 0x5413n || args[1] === 0x802c542an);
 		if (
+			!nonTtyProbe &&
 			(destination >= 0 || inheritedRegularOutput || (!options.outputEndpoints && (fd === 1 || fd === 2))) &&
-			(isStat(name) || streamMetaCalls.has(name) || socketQuery)
+			(isStat(name) || streamMetaCalls.has(name) || socketQuery || result === -11)
 		)
 			streamMetadataObserved = true;
 		if (ok && (name === "mkdir" || name === "mkdirat")) {

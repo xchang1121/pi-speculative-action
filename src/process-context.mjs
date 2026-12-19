@@ -27,6 +27,7 @@ const descriptorTypes = new Map([
 	[0o010000n, "pipe"],
 	[0o140000n, "socket"],
 	[0o020000n, "device"],
+	[0o100000n, "regular"],
 ]);
 /** @typedef {{
  * readonly policy: number, readonly priority: number, readonly nice: number,
@@ -521,7 +522,7 @@ export function byteStreamContextKey(context) {
 			if (!["pipe", "socket", "regular"].includes(descriptor.type)) return;
 			if (descriptor.type === "regular" && (descriptor.flags & 3) === 0) return;
 			descriptor.type = "byte-stream";
-			descriptor.flags &= ~(3 | 0x8000);
+			descriptor.flags &= ~(3 | 0x8000 | 0o4000);
 			delete descriptor.endpoint;
 		}
 	return JSON.stringify(semantic);

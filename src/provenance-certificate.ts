@@ -265,7 +265,7 @@ export function byteStreamPrototype(prototype: ExecPrototype): ExecPrototype | u
 		!context ||
 		prototype.inheritedFDs.some(
 			(descriptor) =>
-				descriptor.fd > 2 || (descriptor.fd > 0 && !["pipe", "socket", "device"].includes(descriptor.type)),
+				descriptor.fd > 2 || (descriptor.fd > 0 && !["pipe", "socket", "regular", "device"].includes(descriptor.type)),
 		)
 	)
 		return;
@@ -294,7 +294,7 @@ export function silentStderrPrototype(prototype: ExecPrototype): ExecPrototype |
 		!context ||
 		prototype.inheritedFDs.some(
 			(descriptor) =>
-				descriptor.fd > 2 || (descriptor.fd > 0 && !["pipe", "socket", "device"].includes(descriptor.type)),
+				descriptor.fd > 2 || (descriptor.fd > 0 && !["pipe", "socket", "regular", "device"].includes(descriptor.type)),
 		)
 	)
 		return;

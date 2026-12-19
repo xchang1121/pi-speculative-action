@@ -2,6 +2,7 @@
 #include "linux-execution-domain.h"
 
 #define PI_ENTRY_OPERATIONS(X) X(mkdir) X(mknod) X(rmdir) X(unlink) X(symlink)
+#define PI_INODE_ENTRY_OPERATIONS(X) X(create) X(mkdir) X(mknod) X(symlink) X(unlink) X(rmdir)
 #define PI_INODE_OPERATIONS(X) X(setattr) X(setxattr) X(removexattr) X(set_acl) X(remove_acl)
 
 struct unknown_key { unsigned long long owner, number, tid, started, image; };
@@ -2009,6 +2010,24 @@ SEC("fentry/security_path_link") int path_link(unsigned long long *args) {
 }
 SEC("kprobe") int inodes_watch(struct pt_regs *args) {
   return watch((void *)BPF_CORE_READ(args, si), 8);
+}
+/* Kernel OverlayFS mutates upperdir via vfs_* without invoking security_path_* on upperdir. */
+SEC("kprobe") int inode_entries_watch(struct pt_regs *args) {
+  inode_watch((void *)BPF_CORE_READ(args, di), 0);
+  return watch((void *)BPF_CORE_READ(args, si), 0);
+}
+SEC("fentry/security_inode_rename") int inode_rename(unsigned long long *args) {
+  inode_watch((void *)args[0], 0);
+  watch((void *)args[1], 32 | 8);
+  inode_watch((void *)args[2], 0);
+  return watch((void *)args[3], 8);
+}
+SEC("fentry/security_inode_link") int inode_link(unsigned long long *args) {
+  watch((void *)args[0], 32);
+  return inode_watch((void *)args[1], 0);
+}
+SEC("fentry/file_modified") int modified_file(unsigned long long *args) {
+  return file_watch((void *)args[0], 0);
 }
 struct mount_change {
   struct pi_domain_inode nodes[PI_DOMAIN_ANCESTORS];
@@ -4032,6 +4051,7 @@ int main(int argc, char **argv) {
 #define ENTRY_SYMBOL(name) "security_path_" #name,
 #define INODE_SYMBOL(name) "security_inode_" #name,
   const char *entry_symbols[] = {PI_ENTRY_OPERATIONS(ENTRY_SYMBOL)};
+  const char *inode_entry_symbols[] = {PI_INODE_ENTRY_OPERATIONS(INODE_SYMBOL)};
   const char *inode_symbols[] = {PI_INODE_OPERATIONS(INODE_SYMBOL)};
   struct bpf_program *program;
   bpf_object__for_each_program(program, object) {
@@ -4042,6 +4062,10 @@ int main(int argc, char **argv) {
     if (!strcmp(bpf_program__name(program), "entries_watch")) {
       symbols = entry_symbols;
       count = sizeof(entry_symbols) / sizeof(*entry_symbols);
+    }
+    if (!strcmp(bpf_program__name(program), "inode_entries_watch")) {
+      symbols = inode_entry_symbols;
+      count = sizeof(inode_entry_symbols) / sizeof(*inode_entry_symbols);
     }
     if (!strcmp(bpf_program__name(program), "inodes_watch")) {
       symbols = inode_symbols;

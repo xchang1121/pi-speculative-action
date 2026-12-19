@@ -548,11 +548,29 @@ type ActiveSession = Awaited<ReturnType<LinuxProcessReuseBackend["allocateSessio
 type PrivatePrestate = Awaited<ReturnType<typeof privateBranch>> & {
 	readonly startedAt: number;
 	versions?: Awaited<ReturnType<WorkspaceStructureCapture["captureVersions"]>>;
+	tmpVersions?: Awaited<ReturnType<WorkspaceStructureCapture["captureVersions"]>>;
 };
-const privateEntry = (before: PrivatePrestate | undefined, target: string) =>
-	before?.versions?.entries.get(target.slice(1));
-const privateFile = (before: PrivatePrestate | undefined, target: string) =>
-	before?.versions?.snapshot.complete ? before.versions.files.get(target.slice(1)) : undefined;
+const isTmpChild = (target: string) => target.startsWith("/tmp/");
+const tmpRelative = (target: string) => target.slice("/tmp/".length);
+const isOverlayWhiteout = (entry: { readonly captured: { readonly info: BigIntStats } } | undefined) =>
+	Boolean(entry?.captured.info.isCharacterDevice() && entry.captured.info.rdev === 0n);
+const privateEntry = (before: PrivatePrestate | undefined, target: string) => {
+	if (before?.tmpVersions && isTmpChild(target)) {
+		const entry = before.tmpVersions.entries.get(tmpRelative(target));
+		return isOverlayWhiteout(entry) ? undefined : entry;
+	}
+	return before?.versions?.entries.get(target.slice(1));
+};
+const privateFile = (before: PrivatePrestate | undefined, target: string) => {
+	if (before?.tmpVersions && isTmpChild(target))
+		return before.tmpVersions.snapshot.complete ? before.tmpVersions.files.get(tmpRelative(target)) : undefined;
+	return before?.versions?.snapshot.complete ? before.versions.files.get(target.slice(1)) : undefined;
+};
+const privateDeleted = (before: PrivatePrestate | undefined, target: string) =>
+	Boolean(
+		(before?.tmpVersions && isTmpChild(target) && isOverlayWhiteout(before.tmpVersions.entries.get(tmpRelative(target)))) ||
+			before?.deleted(target),
+	);
 interface SpawnOutcome {
 	readonly code: number | null;
 	readonly signal: NodeJS.Signals | null;
@@ -2467,13 +2485,18 @@ export class LinuxProcessReuseBackend {
 		await mkdir(privateWork, { recursive: true });
 		const tmpStage = await mkdtemp(path.join("/var/tmp", "pi-spec-ns-"));
 		allocation.defer(() => removeOwnedTree(tmpStage).catch(() => undefined));
+		const tmpUpper = path.join(tmpStage, "upper");
+		await mkdir(tmpUpper, { recursive: true });
+		const hostTmp = await lstat("/tmp", { bigint: true }).catch(() => undefined);
+		if (hostTmp) await chmod(tmpUpper, Number(hostTmp.mode & 0o7777n));
 		const kernelMountNs: {
 			readonly privateWork: string;
 			readonly tmpStage: string;
 			rootPid?: number;
 			rootLaunchPath?: string;
 			rootShellContinued: boolean;
-		} = { privateWork, tmpStage, rootShellContinued: false };
+			reconciled: boolean;
+		} = { privateWork, tmpStage, rootShellContinued: false, reconciled: false };
 		const domain = allocation.adopt(ready.collector.open(), (item) => item.close());
 		const upper = path.join(processRoot, "private", "writes", "upper");
 		const metadata = executionRecords(domain.trace(true), upper);
@@ -2484,10 +2507,21 @@ export class LinuxProcessReuseBackend {
 		await mkdir(upper, { recursive: true });
 		// Match host root's permission bits on the private upper staging root to avoid permission drift.
 		await chmod(upper, Number(hostRoot.mode & 0o7777n));
-		domain.watch([path.join(processRoot, "private")]);
+		domain.watch([path.join(processRoot, "private"), tmpStage]);
 		if (workspaceDomain) allocation.defer(input.workspace.structure.retain!(workspaceDomain));
 		const inputsRoot = path.join(processRoot, "private", "writes", "inputs");
 		const knownInputInodes = new Map<string, string>();
+		const privateContentOptions = {
+			pool: input.workspace.contents,
+			...(input.workspace.contents ? { memory: true as const } : {}),
+			maxFileBytes: input.workspace.contents
+				? Math.min(
+						speculativeConfig().processReuse.maxCaptureBytes,
+						input.workspace.contents.limits.maxLogicalBytes,
+					)
+				: speculativeConfig().processReuse.privateFileBytes,
+			maxBytes: speculativeConfig().processReuse.privateTreeBytes,
+		};
 		const privateStructure = allocation.adopt(
 			new WorkspaceStructureCapture(
 				upper,
@@ -2511,20 +2545,14 @@ export class LinuxProcessReuseBackend {
 						});
 						return counts;
 					},
-					content: {
-						pool: input.workspace.contents,
-						memory: input.workspace.contents ? true : undefined,
-						maxFileBytes: input.workspace.contents
-							? Math.min(
-									speculativeConfig().processReuse.maxCaptureBytes,
-									input.workspace.contents.limits.maxLogicalBytes,
-								)
-							: speculativeConfig().processReuse.privateFileBytes,
-						maxBytes: speculativeConfig().processReuse.privateTreeBytes,
-					},
+					content: privateContentOptions,
 				},
 				domain,
 			),
+			(item) => item.clear(),
+		);
+		const tmpStructure = allocation.adopt(
+			new WorkspaceStructureCapture(tmpUpper, { exclude: [], content: privateContentOptions }, domain),
 			(item) => item.clear(),
 		);
 		committed = true;
@@ -2601,6 +2629,7 @@ export class LinuxProcessReuseBackend {
 			validationCache: createSharedValidationCache(),
 			resources,
 			privateStructure,
+			tmpStructure,
 		};
 		input.onActorWait?.((waitSignal, waitOptions) => {
 			const boost = waitOptions?.boost === true;
@@ -3150,6 +3179,8 @@ export class LinuxProcessReuseBackend {
 							...(await privateBranch(path.join(session.processRoot, "private"))),
 						};
 						privateBefore.versions = await session.privateStructure.captureVersions();
+						if (!session.kernelMountNs.reconciled)
+							privateBefore.tmpVersions = await session.tmpStructure.captureVersions();
 						const image = session.projection.toLogical(executable);
 						const launchPath = request.imageSource ?? image;
 						const logicalCwd = session.projection.toLogical(request.cwd);
@@ -3496,52 +3527,68 @@ export class LinuxProcessReuseBackend {
 							completedObservation
 								? Promise.resolve(completedObservation)
 								: (async () => {
-										let excludedEphemeral: Set<string> | undefined;
+										let ephemeralPaths: Set<string> | undefined;
 										const fsExcludes = speculativeConfig().filesystem.excludes;
-										if (fsExcludes.length) {
-											const isExcludedPath = (raw: string): boolean => {
-												const target = path.posix.resolve(raw);
-												for (const root of [session.sourceRoot, session.workspace.sandboxRoot]) {
-													if (!pathContains(root, target)) continue;
-													const rel = path.posix.relative(root, target);
-													if (rel && rel.split("/").some((segment) => fsExcludes.includes(segment))) return true;
-												}
-												return false;
-											};
-											const snap = await tail.read();
-											if (snap.writes.some((w) => w.paths?.some(isExcludedPath))) {
-												const candidates = await findEphemeralSubtreeWrites(
-													snap,
-													speculativeConfig().processReuse.stableDevices,
-													domain ? { pid: domain.pid, start: 0 } : undefined,
-													session.signal,
-													isExcludedPath,
-												);
-												if (candidates?.size) {
-													let allAbsent = true;
-													for (const target of candidates) {
-														if (candidates.has(path.posix.dirname(target))) continue;
-														const counterpart = pathContains(session.workspace.sandboxRoot, target)
-															? path.join(session.sourceRoot, path.posix.relative(session.workspace.sandboxRoot, target))
-															: pathContains(session.sourceRoot, target)
-																? path.join(session.workspace.sandboxRoot, path.posix.relative(session.sourceRoot, target))
-																: undefined;
-														for (const checkPath of counterpart ? [target, counterpart] : [target]) {
-															try {
-																lstatSync(checkPath, { bigint: true });
+										const isEphemeralCandidate = (raw: string): boolean => {
+											const target = path.posix.resolve(raw);
+											const inSource = pathContains(session.sourceRoot, target);
+											const inSandbox = pathContains(session.workspace.sandboxRoot, target);
+											if (!inSource && !inSandbox) return true;
+											if (!fsExcludes.length) return false;
+											for (const root of [session.sourceRoot, session.workspace.sandboxRoot]) {
+												if (!pathContains(root, target)) continue;
+												const rel = path.posix.relative(root, target);
+												if (rel && rel.split("/").some((segment) => fsExcludes.includes(segment))) return true;
+											}
+											return false;
+										};
+										const snap = await tail.read();
+										if (snap.writes.some((w) => w.paths?.some(isEphemeralCandidate))) {
+											const candidates = await findEphemeralSubtreeWrites(
+												snap,
+												speculativeConfig().processReuse.stableDevices,
+												domain ? { pid: domain.pid, start: 0 } : undefined,
+												session.signal,
+												isEphemeralCandidate,
+											);
+											if (candidates?.size) {
+												const upperRoot = privateUpper(session);
+												const tmpUpperRoot = path.join(session.kernelMountNs.tmpStage, "upper");
+												let allAbsent = true;
+												for (const target of candidates) {
+													if (candidates.has(path.posix.dirname(target))) continue;
+													const checkPaths: string[] = [target];
+													if (pathContains(session.workspace.sandboxRoot, target)) {
+														checkPaths.push(
+															path.join(session.sourceRoot, path.posix.relative(session.workspace.sandboxRoot, target)),
+														);
+													} else if (pathContains(session.sourceRoot, target)) {
+														checkPaths.push(
+															path.join(session.workspace.sandboxRoot, path.posix.relative(session.sourceRoot, target)),
+														);
+													} else {
+														const relFromRoot = target.replace(/^\/+/, "");
+														if (relFromRoot) checkPaths.push(path.join(upperRoot, relFromRoot));
+														if (target.startsWith("/tmp/")) {
+															checkPaths.push(path.join(tmpUpperRoot, target.slice("/tmp/".length)));
+														}
+													}
+													for (const checkPath of checkPaths) {
+														try {
+															const st = lstatSync(checkPath, { bigint: true });
+															if (st.isCharacterDevice() && st.rdev === 0n) continue;
+															allAbsent = false;
+															break;
+														} catch (error) {
+															if (!missing(error)) {
 																allAbsent = false;
 																break;
-															} catch (error) {
-																if (!missing(error)) {
-																	allAbsent = false;
-																	break;
-																}
 															}
 														}
-														if (!allAbsent) break;
 													}
-													if (allAbsent) excludedEphemeral = candidates;
+													if (!allAbsent) break;
 												}
+												if (allAbsent) ephemeralPaths = candidates;
 											}
 										}
 										return observeExecution(tail, image, logicalCwd, {
@@ -3552,7 +3599,7 @@ export class LinuxProcessReuseBackend {
 											brokeredWrites: (pid) => brokeredWrites(session, pid, writer),
 											privateUpper: privateUpper(session),
 											dispatcherSocket: session.boundary.endpoint,
-											...(excludedEphemeral?.size ? { ephemeralPaths: excludedEphemeral } : {}),
+											...(ephemeralPaths?.size ? { ephemeralPaths } : {}),
 											fileEvidence: (line) => {
 												const owner = session.fileEvidence.get(line);
 												if (!owner || owner === writer) return false;
@@ -3630,6 +3677,7 @@ export class LinuxProcessReuseBackend {
 									writer!.endedAt = Date.now();
 								});
 							await reconcileNamespacePrivateWrites(session.processRoot, session.kernelMountNs.tmpStage);
+							session.kernelMountNs.reconciled = true;
 						}
 						if (!domain && outputEndpoints) {
 							session.outputs.nested.delete(outputEndpoints);
@@ -5201,13 +5249,7 @@ async function captureDependencies(
 		role: DependencyRole,
 		listed = true,
 	) => {
-		const [entry, parent] = await Promise.all([
-			before(physical),
-			path.resolve(physical) === path.resolve(session.workspace.sandboxRoot) ||
-			created.has(path.resolve(physical))
-				? undefined
-				: before(path.dirname(physical)),
-		]);
+		const entry = await before(physical);
 		return snapshotDependency(
 			logical,
 			entry?.kind === "file" && entry.aliases
@@ -5216,11 +5258,10 @@ async function captureDependencies(
 						aliases: entry.aliases.map((name) => session.projection.toLogical(name)).sort(),
 					}
 				: entry,
-			parent,
+			undefined,
 			role,
 			{
 				excludedEntries: exclusions(physical),
-				parentExcludedEntries: exclusions(path.dirname(physical)),
 				listed,
 			},
 		);
@@ -5304,7 +5345,7 @@ async function captureDependencies(
 					(write.paths.length > 1 &&
 						write.paths.some(
 							(name) =>
-								pathContains(name, target) || pathContains(name, path.join(privateUpper(session), target)),
+								pathContains(name, target) || pathContains(name, privateBackingPath(session, target)),
 						)),
 			)
 		);
@@ -5609,7 +5650,7 @@ async function captureDependencies(
 								(error) =>
 									missing(error)
 										? captureAbsenceDependency(
-												path.join(privateUpper(session), next),
+												privateBackingPath(session, next),
 												next,
 												false,
 												[],
@@ -6185,6 +6226,10 @@ function captureSessionInterval(session: ActiveSession): Promise<WorkspaceTransa
 		})));
 }
 const privateUpper = (session: ActiveSession) => path.join(session.processRoot, "private", "writes", "upper");
+const privateBackingPath = (session: ActiveSession, target: string) =>
+	!session.kernelMountNs.reconciled && isTmpChild(target)
+		? path.join(session.kernelMountNs.tmpStage, "upper", tmpRelative(target))
+		: path.join(privateUpper(session), target);
 /** The execution domain owns each original input proof; working versions are checked separately at each boundary. */
 async function captureInputProof(directory: string) {
 	const fields = FILESYSTEM_METADATA_FIELDS;
@@ -6227,7 +6272,6 @@ async function privateInputImages(
 	effects = false,
 ) {
 	const root = path.join(session.processRoot, "private", "writes", "inputs");
-	const upper = privateUpper(session);
 	const predecessors = new Set<string>();
 	const file = (
 		target: string,
@@ -6296,7 +6340,7 @@ async function privateInputImages(
 		async (target) => {
 			if (
 				privateEntry(before, target)?.captured.info.isFile() ||
-				(await lstat(path.join(upper, target)).then(
+				(await lstat(privateBackingPath(session, target)).then(
 					(info) => info.isFile(),
 					(error) => {
 						if (!missing(error)) throw error;
@@ -6339,16 +6383,25 @@ async function privateCommits(
 	}
 	const { upper, deleted } = await privateBranch(path.join(session.processRoot, "private"));
 	const after = await session.privateStructure.captureVersions();
+	const tmpAfter =
+		!session.kernelMountNs.reconciled && [...targets].some(isTmpChild)
+			? await session.tmpStructure.captureVersions()
+			: undefined;
+	const afterEntries = new Map(after.snapshot.entries);
 	const entries = new Map(after.snapshot.entries);
 	const deltas: WorkspaceRegularDelta[] = [];
 	const before = new Map<string, DynamicDependency | undefined>();
 	for (const target of targets) {
 		const relative = target.slice(1);
-		const own = after.entries.get(relative);
+		const useTmp = Boolean(tmpAfter && isTmpChild(target));
+		const rawOwn = useTmp ? tmpAfter!.entries.get(tmpRelative(target)) : after.entries.get(relative);
+		const ownWhiteout = isOverlayWhiteout(rawOwn);
+		const own = ownWhiteout ? undefined : rawOwn;
+		const targetDeleted = ownWhiteout || deleted(target);
 		const prior = privateEntry(prestate, target);
 		const initial =
 			prior?.captured ??
-			(prestate?.deleted(target)
+			(privateDeleted(prestate, target)
 				? undefined
 				: await captureFilesystemEntry(target, "directory").catch(ignoreMissing));
 		if (
@@ -6377,7 +6430,11 @@ async function privateCommits(
 						{ stat: initial.info },
 					)
 				: undefined);
-		const afterFile = after.files.get(relative);
+		const afterFile = useTmp
+			? own
+				? tmpAfter!.files.get(tmpRelative(target))
+				: undefined
+			: after.files.get(relative);
 		if ((initial?.info.isFile() && !beforeFile) || (own?.captured.info.isFile() && !afterFile)) continue;
 		before.set(
 			target,
@@ -6388,7 +6445,7 @@ async function privateCommits(
 			),
 		);
 		if (
-			(!own && !deleted(target)) ||
+			(!own && !targetDeleted && !beforeEntry) ||
 			(own?.entry.kind === "directory" && beforeEntry?.kind === "directory") ||
 			(afterFile &&
 				beforeFile &&
@@ -6397,6 +6454,8 @@ async function privateCommits(
 				own!.captured.info.mtimeNs === initial!.info.mtimeNs)
 		)
 			continue;
+		if (own) afterEntries.set(relative, own.entry);
+		else afterEntries.delete(relative);
 		if (beforeEntry) entries.set(relative, beforeEntry);
 		else entries.delete(relative);
 		if (own?.entry.kind === "file" || beforeEntry?.kind === "file")
@@ -6410,7 +6469,7 @@ async function privateCommits(
 	}
 	const diff = diffWorkspaceStructures(
 		{ ...after.snapshot, entries },
-		after.snapshot,
+		{ ...after.snapshot, entries: afterEntries },
 		deltas,
 		new ExecutionPathProjection({ sourceRoot: "/", workspaceRoot: upper }),
 	);
@@ -6466,6 +6525,8 @@ async function privateInterference(
 		for (let name = target; ; name = path.dirname(name)) {
 			targets.add(name);
 			targets.add(path.join(privateUpper(session), name));
+			if (isTmpChild(name))
+				targets.add(path.join(session.kernelMountNs.tmpStage, "upper", tmpRelative(name)));
 			if (name === "/") break;
 		}
 	for (const writer of sessionWriters(session))
