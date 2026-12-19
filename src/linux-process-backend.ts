@@ -879,6 +879,23 @@ export class LinuxProcessReuseBackend {
 		}
 		if (previous !== exitKey) {
 			this.unstableCommands.set(commandKey, true);
+			this.handoffs.retireCommand(commandKey);
+			this.syncHeldExecFilter();
+			const bytesOnly = byteStreamPrototype(certificate.prototype);
+			const silent = silentStderrPrototype(certificate.prototype);
+			const weakKeys = [
+				certificate.weakKey,
+				...(bytesOnly ? [processWeakKey(bytesOnly)] : []),
+				...(silent ? [processWeakKey(silent)] : []),
+			];
+			void this.actorPublications.track(
+				this.store
+					.deleteByWeakKeys(certificate.prototype.executablePath, weakKeys)
+					.then((removed) => {
+						if (removed > 0 && !this.disposal) this.syncHeldExecFilter();
+					})
+					.catch(() => undefined),
+			);
 			return false;
 		}
 		return true;
@@ -975,7 +992,7 @@ export class LinuxProcessReuseBackend {
 		const handoffFilter = this.handoffs.completedFilter();
 		const commands =
 			storeFilter.commands && handoffFilter.commands
-				? [...storeFilter.commands, ...handoffFilter.commands]
+				? [...storeFilter.commands, ...handoffFilter.commands].filter((cmd) => !this.unstableCommands.has(cmd))
 				: undefined;
 		boundary.updateFilter(
 			false,
@@ -1331,6 +1348,8 @@ export class LinuxProcessReuseBackend {
 								)
 							).output;
 							reusableTopLevel = { prototype, scheduling };
+							const commandKey = processCommandKey(prototype.executablePath, prototype.argvDigest);
+							if (this.unstableCommands.has(commandKey)) return;
 							const exactKey = processWeakKey(prototype);
 							const bytesOnly = byteStreamPrototype(prototype);
 							const aliasKey = bytesOnly ? processWeakKey(bytesOnly) : undefined;
@@ -1346,6 +1365,7 @@ export class LinuxProcessReuseBackend {
 								signal: request.signal,
 								lookup: (live, excludedCertificates, artifacts, includeStore) =>
 									this.plan(weakKeys, prototype.executablePath, projection, acceptProducer, {
+										commandKey,
 										live,
 										artifacts,
 										excludedCertificates,
@@ -1920,7 +1940,7 @@ export class LinuxProcessReuseBackend {
 									scope: actorScope,
 									input: certInput,
 									computation: item.computation,
-									commandKey: processCommandKey(item.prototype.executablePath, item.prototype.argvDigest),
+									commandKey: itemCommandKey,
 									aliasKey: byteStreamSealed?.weakKey,
 									silentStderrKey: silentStderrSealed?.weakKey,
 									signal: publishSignal,
@@ -1928,9 +1948,13 @@ export class LinuxProcessReuseBackend {
 									byteStreamCandidate: byteStreamSealed,
 									silentStderrCandidate: silentStderrSealed,
 								});
+								if (this.unstableCommands.has(itemCommandKey)) {
+									this.handoffs.retireCommand(itemCommandKey);
+									admittedLive = false;
+								}
 							}
 							let persisted = false;
-							if (persistCompleted) {
+							if (persistCompleted && !this.unstableCommands.has(itemCommandKey)) {
 								const toPersist = silentStderrSealed ?? byteStreamSealed ?? sealed;
 								persisted = await this.planner.publishCompleted(toPersist, acceptedReplayTaints());
 							}
@@ -2320,7 +2344,7 @@ export class LinuxProcessReuseBackend {
 			};
 			const publishPendingCertificates = () => {
 				if (this.disposal || !session.pendingCertificates.size) return;
-				const certs = [...session.pendingCertificates.values()];
+				const pending = [...session.pendingCertificates.values()];
 				session.pendingCertificates.clear();
 				const accepted = acceptedReplayTaints();
 				const publishSignal = this.actorPublicationController.signal;
@@ -2330,9 +2354,10 @@ export class LinuxProcessReuseBackend {
 							.then(async () => {
 								let publishedAny = false;
 								await this.store.withPublication(async () => {
-									for (const cert of certs) {
+									for (const { commandKey, certificate } of pending) {
 										if (publishSignal.aborted) break;
-										if (await this.planner.publishCompleted(cert, accepted).catch(() => false))
+										if (this.unstableCommands.has(commandKey)) continue;
+										if (await this.planner.publishCompleted(certificate, accepted).catch(() => false))
 											publishedAny = true;
 									}
 								});
@@ -2744,7 +2769,10 @@ export class LinuxProcessReuseBackend {
 						) => Promise<DynamicDependency | undefined>;
 				  }
 				| undefined,
-			pendingCertificates: new Map<Sha256Digest, ProcessProvenanceCertificate>(),
+			pendingCertificates: new Map<
+				Sha256Digest,
+				{ readonly commandKey: string; readonly certificate: ProcessProvenanceCertificate }
+			>(),
 			inputProofs: sharedWalk((key: string) =>
 				captureInputProof(path.join(processRoot, "private", "writes", "inputs", key)),
 			) as ((key: string) => Promise<Awaited<ReturnType<typeof captureInputProof>>>) | undefined,
@@ -3149,7 +3177,7 @@ export class LinuxProcessReuseBackend {
 						candidate.execution.authority === "actor" &&
 						actorReplayProducer(candidate, actorDeniedPaths));
 				const commandKey = processCommandKey(executablePath, observedPrototype.argvDigest);
-				const unstable = this.unstableCommands.has(commandKey);
+				const isStable = () => !this.unstableCommands.has(commandKey);
 				const acquired = await TimelineInterval.outside(() =>
 					this.handoffs.acquire({
 						key: weakKey,
@@ -3157,22 +3185,24 @@ export class LinuxProcessReuseBackend {
 						silentStderrKey,
 						signal,
 						scope: session.scope,
+						join: isStable,
 						producer: {
 							ownership: session.ownership,
 							executablePath,
 							commandKey,
 						},
 						lookup: (live, excludedCertificates, artifacts, includeStore) =>
-							unstable
-								? Promise.resolve(undefined)
-								: this.planPrototype(observedPrototype, session.projection, acceptSpeculativeProducer, {
+							isStable()
+								? this.planPrototype(observedPrototype, session.projection, acceptSpeculativeProducer, {
+										commandKey,
 										session,
 										live,
 										excludedCertificates,
 										artifacts,
 										includeStore,
 										signal,
-									}),
+									})
+								: Promise.resolve(undefined),
 					}),
 				);
 				if (acquired.kind === "hit") {
@@ -4269,14 +4299,30 @@ export class LinuxProcessReuseBackend {
 										const byteStreamSealed = this.projectedCertificate(sealed, "byteStream", true);
 										const silentStderrSealed = this.projectedCertificate(sealed, "silentStderr", true);
 										stage = "handoff_registration";
-										if (await this.handoffs.publish(weakKey, work, input, computation, undefined, undefined, sealed, byteStreamSealed, silentStderrSealed)) {
-											this.add(session, outlet ? "wholeCommandPublished" : "published");
-											this.syncHeldExecFilter();
-										}
-										if (speculativeConfig().processReuse.persistCompletedCertificates) {
-											const persisted = silentStderrSealed ?? byteStreamSealed ?? sealed;
-											await this.store.artifacts.materialize(referencedArtifacts(persisted));
-											session.pendingCertificates.set(persisted.id, persisted);
+										const publishedLive = await this.handoffs.publish(
+											weakKey,
+											work,
+											input,
+											computation,
+											undefined,
+											undefined,
+											sealed,
+											byteStreamSealed,
+											silentStderrSealed,
+										);
+										if (this.unstableCommands.has(commandKey)) {
+											this.handoffs.retireCommand(commandKey);
+										} else {
+											if (publishedLive) {
+												this.add(session, outlet ? "wholeCommandPublished" : "published");
+												this.syncHeldExecFilter();
+											}
+											if (speculativeConfig().processReuse.persistCompletedCertificates) {
+												const persisted = silentStderrSealed ?? byteStreamSealed ?? sealed;
+												await this.store.artifacts.materialize(referencedArtifacts(persisted));
+												if (!this.unstableCommands.has(commandKey))
+													session.pendingCertificates.set(persisted.id, { commandKey, certificate: persisted });
+											}
 										}
 									} else {
 										this.handoffs.complete(weakKey, work);
@@ -4417,7 +4463,8 @@ export class LinuxProcessReuseBackend {
 		const silent = silentStderrPrototype(prototype);
 		const silentKey = silent ? processWeakKey(silent) : undefined;
 		const keys = [exactKey, ...(bytesKey ? [bytesKey] : []), ...(silentKey ? [silentKey] : [])];
-		return this.plan(keys, prototype.executablePath, projection, accept, options);
+		const commandKey = options?.commandKey ?? processCommandKey(prototype.executablePath, prototype.argvDigest);
+		return this.plan(keys, prototype.executablePath, projection, accept, { ...options, commandKey });
 	}
 	private async plan(
 		weakKeys: readonly Sha256Digest[],
@@ -4425,6 +4472,7 @@ export class LinuxProcessReuseBackend {
 		projection: ExecutionPathProjection,
 		acceptProducer: (producer: ProcessProducerProof) => boolean,
 		{
+			commandKey,
 			session,
 			live,
 			artifacts,
@@ -4435,6 +4483,7 @@ export class LinuxProcessReuseBackend {
 			parentProof,
 			validationCache,
 		}: {
+			commandKey?: string;
 			session?: ActiveSession;
 			live?: readonly ProcessProvenanceCertificate[];
 			artifacts?: ReadonlyMap<Sha256Digest, VerifiedArtifactClosure>;
@@ -4446,7 +4495,7 @@ export class LinuxProcessReuseBackend {
 			validationCache?: SharedValidationCache;
 		} = {},
 	): Promise<ReadyProcessPlan | undefined> {
-		if (!weakKeys.length) return;
+		if (!weakKeys.length || (commandKey && this.unstableCommands.has(commandKey))) return;
 		if (!live?.length && !(await this.store.hasAnyWeakKey(weakKeys, executablePath, signal))) return;
 		await using privateReads = session ? FilesystemReadView.ambient() : undefined;
 		let proof = session
@@ -4539,12 +4588,18 @@ export class LinuxProcessReuseBackend {
 				else this.setError(undefined, `actor_${detail}`);
 			}
 			if (plan.kind === "miss") return;
-			const validate =
+			const isStable = () => !commandKey || !this.unstableCommands.has(commandKey);
+			if (!isStable()) {
+				await plan.artifacts.dispose();
+				return;
+			}
+			const validateProof =
 				proof?.seal(plan.certificate.dependencyCertificate.dependencies, (target) =>
 					projection.toPhysical(target),
 				) ?? (() => true);
+			const validate = () => isStable() && validateProof();
 			if (!skipInitialValidate && !validate()) {
-				this.setError(session, `input_admission:${proof?.reason}`);
+				this.setError(session, isStable() ? `input_admission:${proof?.reason}` : "unstable_command");
 				await plan.artifacts.dispose();
 				return;
 			}
@@ -4611,22 +4666,28 @@ export class LinuxProcessReuseBackend {
 			executablePath,
 			available,
 		});
+		const isUnstable = (): boolean => {
+			if (!this.unstableCommands.size) return false;
+			const commandKey = getCommandKey();
+			return Boolean(commandKey && this.unstableCommands.has(commandKey));
+		};
 		const handoffAvailable = (): boolean => {
 			if (!this.handoffs.mayHaveExecutable(executablePath, true)) return false;
 			const commandKey = getCommandKey();
+			if (commandKey && this.unstableCommands.has(commandKey)) return false;
 			return commandKey === undefined || this.handoffs.mayHaveCommand(commandKey, executablePath, true);
 		};
 		if (!reuseEnabled) return awaitStore ? Promise.resolve(resolved(false)) : resolved(false);
 		if (handoffAvailable()) return awaitStore ? Promise.resolve(resolved(true)) : resolved(true);
 		const storeFast = this.store.inspectAvailabilityFast(executablePath, getCommandKey, process.signal);
 		if (storeFast !== undefined) {
-			const res = resolved(storeFast || handoffAvailable());
+			const res = resolved((storeFast && !isUnstable()) || handoffAvailable());
 			return awaitStore ? Promise.resolve(res) : res;
 		}
 		if (!awaitStore) return { kind: "async" as const };
 		return this.store
 			.inspectAvailability(executablePath, getCommandKey, process.signal)
-			.then((found) => resolved(found === undefined ? true : found || handoffAvailable()));
+			.then((found) => resolved(found === undefined ? !isUnstable() : (found && !isUnstable()) || handoffAvailable()));
 	}
 	private decideHeldExec(
 		process: HeldExecProcess,
@@ -4885,6 +4946,7 @@ export class LinuxProcessReuseBackend {
 				signal: process.signal,
 				lookup: (live, excludedCertificates, artifacts, includeStore) =>
 					this.plan(weakKeys, prototype.executablePath, projection, accepted, {
+						commandKey,
 						live,
 						artifacts,
 						excludedCertificates,

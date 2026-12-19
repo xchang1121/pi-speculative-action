@@ -1437,7 +1437,7 @@ interface AcquireOptions<Plan> {
 	readonly scope?: ExecutionScope;
 	readonly signal?: AbortSignal;
 	readonly lookup: ProcessHandoffLookup<Plan>;
-	readonly join?: boolean;
+	readonly join?: boolean | (() => boolean);
 	readonly excludeHandoff?: (handoff: ProcessHandoff) => boolean;
 	readonly producer?: {
 		readonly ownership: ProcessHandoffOwnership;
@@ -1759,14 +1759,14 @@ export class ProcessHandoffRegistry<Invocation = never> {
 					};
 				}
 				// Each producer advances independently; join any compatible in-flight producer bounded only by caller signal.
-				const eligible =
-					request.join === false
-						? []
-						: records.filter((record) => {
-								if (producer && record.ownership === producer.ownership) return false;
-								if (!record.ownership.acceptsScope(record.scope, scope, true)) return false;
-								return record.state.status === "running" || (!producer && Boolean(record.ownership.pendingWhole));
-							});
+				const allowJoin = typeof request.join === "function" ? request.join() : request.join !== false;
+				const eligible = !allowJoin
+					? []
+					: records.filter((record) => {
+							if (producer && record.ownership === producer.ownership) return false;
+							if (!record.ownership.acceptsScope(record.scope, scope, true)) return false;
+							return record.state.status === "running" || (!producer && Boolean(record.ownership.pendingWhole));
+						});
 				if (!eligible.length) {
 					if (producer)
 						return {
@@ -1983,6 +1983,17 @@ export class ProcessHandoffRegistry<Invocation = never> {
 	}
 	clearCompleted(): void {
 		for (const record of this.executions.values()) if (record.state.status !== "running") this.remove(record);
+	}
+	retireCommand(commandKey: string): void {
+		for (const record of [...this.executions.values()]) {
+			if (record.commandKey !== commandKey) continue;
+			if (record.state.status === "completed") {
+				if (!record.borrowers) this.remove(record);
+				else this.wakeRecord(record);
+			} else if (record.state.status === "running") {
+				this.wakeRecord(record);
+			}
+		}
 	}
 	dispose(): Promise<void> {
 		if (this.lifetime.sealed) return this.lifetime.dispose();

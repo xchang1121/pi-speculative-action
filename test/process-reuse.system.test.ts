@@ -1118,3 +1118,201 @@ test.skipIf(process.platform !== "linux")(
 		});
 	},
 );
+
+test("retireCommand wakes in-flight waiters and stops joining unstable commands without affecting other commands", async () => {
+	await using store = disposable(new ProvenanceCertificateStore(await directories.create()));
+	await using registry = disposable(new ProcessHandoffRegistry(store, 1024 * 1024));
+	const scope = { sessionID: "s1", turnID: "t1" };
+	const flakyKey = sha256Digest("flaky-key");
+	const otherKey = sha256Digest("other-key");
+	const flakyCmd = "/bin/tool\0flaky";
+	const otherCmd = "/bin/tool\0other";
+	// Publish a completed certificate for an unrelated command under the same executable.
+	const otherData = await store.artifacts.put("other-ok");
+	const otherCert = sealProcessCertificate({
+		...PROCESS_CERTIFICATE,
+		prototype: { ...PROCESS_CERTIFICATE.prototype, executablePath: "/bin/tool", argvDigest: sha256Digest("other") },
+		result: { ...PROCESS_CERTIFICATE.result, journal: [{ kind: "output", sequence: 0, fd: 1, data: otherData }] },
+	});
+	expect(
+		await registry.admitCompleted({
+			key: otherKey,
+			executablePath: "/bin/tool",
+			commandKey: otherCmd,
+			scope,
+			input: otherCert,
+			computation: { startedAt: 0, completedAt: 1 },
+			sealed: otherCert,
+		}),
+	).toBe(true);
+	// Start an in-flight producer for the flaky command, then join it from a second consumer.
+	const prodA = await registry.acquire({
+		key: flakyKey,
+		scope,
+		lookup: async () => undefined,
+		producer: { ownership: new ProcessHandoffOwnership(), executablePath: "/bin/tool", commandKey: flakyCmd },
+	});
+	if (prodA.kind !== "work") throw new Error("expected initial producer work");
+	let stable = true;
+	const waitingB = registry.acquire({
+		key: flakyKey,
+		scope,
+		join: () => stable,
+		lookup: async () => undefined,
+		producer: { ownership: new ProcessHandoffOwnership(), executablePath: "/bin/tool", commandKey: flakyCmd },
+	});
+	// Turning the command unstable must immediately release the waiter into real execution without breaking prodA.
+	await new Promise((resolve) => setTimeout(resolve, 10));
+	stable = false;
+	registry.retireCommand(flakyCmd);
+	const acquiredB = await waitingB;
+	expect(acquiredB.kind).toBe("work");
+	expect(registry.complete(flakyKey, prodA.work)).toBe(true);
+	if (acquiredB.kind === "work") expect(registry.complete(flakyKey, acquiredB.work)).toBe(true);
+	// Unrelated command under the same executable remains intact in memory.
+	expect(registry.mayHaveCommand(otherCmd, "/bin/tool", true)).toBe(true);
+	// A subsequent caller with stable=false proceeds directly to work without waiting on a running producer.
+	const prodC = await registry.acquire({
+		key: flakyKey,
+		scope,
+		join: () => false,
+		lookup: async () => undefined,
+		producer: { ownership: new ProcessHandoffOwnership(), executablePath: "/bin/tool", commandKey: flakyCmd },
+	});
+	if (prodC.kind !== "work") throw new Error("expected producer C");
+	const directD = await registry.acquire({
+		key: flakyKey,
+		scope,
+		join: () => false,
+		lookup: async () => undefined,
+		producer: { ownership: new ProcessHandoffOwnership(), executablePath: "/bin/tool", commandKey: flakyCmd },
+	});
+	expect(directD.kind).toBe("work");
+	expect(directD.joined).toBe(false);
+	expect(registry.complete(flakyKey, prodC.work)).toBe(true);
+	if (directD.kind === "work") expect(registry.complete(flakyKey, directD.work)).toBe(true);
+});
+
+test.skipIf(process.platform !== "linux")(
+	"conflicting exit status disables top-level replay and invalidates existing plans for that commandKey only",
+	async () => {
+		const fixture = await createLinuxProcessBenchmark("pi-unstable-cmd-", "overlayfs", {}, os.homedir());
+		onTestFinished(async () => {
+			await fixture.dispose();
+		});
+		const cfg = resolveSpeculativeConfig({
+			processReuse: {
+				persistCompletedCertificates: true,
+				replayAcceptedTaints: ["clock", "random", "pid_observation", "descriptor_observation", "confinement_observation"],
+			},
+		});
+		await withSpeculativeConfig(cfg, async () => {
+			await fixture.prepare();
+			const stableArgs = { command: "echo stable-ok" };
+			const flakyArgs = { command: "echo flaky-ok" };
+			const internal = fixture.backend as unknown as {
+				recordObservedStability: (
+					commandKey: string,
+					cert: typeof PROCESS_CERTIFICATE & { weakKey: string; id: string },
+				) => boolean;
+				plan: (
+					weakKeys: readonly string[],
+					executablePath: string,
+					projection: { toPhysical: (p: string) => string; sourceRoot: string },
+					accept: () => boolean,
+					options: { commandKey: string; includeStore: boolean },
+				) => Promise<
+					| {
+							certificate: typeof PROCESS_CERTIFICATE & { weakKey: string; id: string };
+							validate: () => boolean;
+							artifacts: { dispose: () => Promise<void> };
+					  }
+					| undefined
+				>;
+			};
+			const recorded: Array<{
+				commandKey: string;
+				cert: typeof PROCESS_CERTIFICATE & { weakKey: string; id: string };
+			}> = [];
+			const origRecord = internal.recordObservedStability.bind(internal);
+			const spy = vi.spyOn(internal, "recordObservedStability").mockImplementation((commandKey, cert) => {
+				recorded.push({ commandKey, cert });
+				return origRecord(commandKey, cert);
+			});
+			// Prime both commands into L1 and L2 via real actor execution.
+			await fixture.tool.execute("actor-stable-1", stableArgs);
+			await fixture.backend.flushActorPublications();
+			const stableEntry = recorded.find(
+				(entry) => entry.cert.result.exit.kind === "code" && entry.cert.result.exit.code === 0,
+			);
+			expect(stableEntry).toBeDefined();
+			const stableRecordedCount = recorded.length;
+			await fixture.tool.execute("actor-flaky-1", flakyArgs);
+			await fixture.backend.flushActorPublications();
+			spy.mockRestore();
+			const flakyEntry = recorded.slice(stableRecordedCount).find(
+				(entry) => entry.cert.result.exit.kind === "code" && entry.cert.result.exit.code === 0,
+			);
+			expect(flakyEntry).toBeDefined();
+			const { commandKey: flakyCmdKey, cert: flakyCert } = flakyEntry!;
+			const beforeStableHits = fixture.backend.actorMetrics().wholeCommandHits;
+			await fixture.tool.execute("actor-stable-2", stableArgs);
+			expect(fixture.backend.actorMetrics().wholeCommandHits).toBe(beforeStableHits + 1);
+			// Verify flakyArgs hits before conflict, and capture an already-planned replay's validate() gate.
+			const beforeFlakyHits = fixture.backend.actorMetrics().wholeCommandHits;
+			await fixture.tool.execute("actor-flaky-2", flakyArgs);
+			expect(fixture.backend.actorMetrics().wholeCommandHits).toBe(beforeFlakyHits + 1);
+			const prePlan = await internal.plan(
+				[flakyCert.weakKey],
+				flakyCert.prototype.executablePath,
+				{ toPhysical: (p: string) => p, sourceRoot: fixture.workspace },
+				() => true,
+				{ commandKey: flakyCmdKey, includeStore: true },
+			);
+			expect(prePlan).toBeDefined();
+			expect(prePlan!.validate()).toBe(true);
+			try {
+				// Record conflicting exit code for the exact same weakKey + dependencyCertificate.
+				const conflicting = {
+					...flakyCert,
+					result: { ...flakyCert.result, exit: { kind: "code" as const, code: 1 } },
+				};
+				expect(internal.recordObservedStability(flakyCmdKey, conflicting)).toBe(false);
+				// Already-planned replay must now fail final validate().
+				expect(prePlan!.validate()).toBe(false);
+			} finally {
+				await prePlan!.artifacts.dispose();
+			}
+			// Subsequent plan() and top-level completedReplayExecutor must NOT reuse the old L1/L2 certificate.
+			const postPlan = await internal.plan(
+				[flakyCert.weakKey],
+				flakyCert.prototype.executablePath,
+				{ toPhysical: (p: string) => p, sourceRoot: fixture.workspace },
+				() => true,
+				{ commandKey: flakyCmdKey, includeStore: true },
+			);
+			expect(postPlan).toBeUndefined();
+			const hitsAfterConflict = fixture.backend.actorMetrics().wholeCommandHits;
+			const missesAfterConflict = fixture.backend.actorMetrics().wholeCommandMisses;
+			await fixture.tool.execute("actor-flaky-3", flakyArgs);
+			expect(fixture.backend.actorMetrics().wholeCommandHits).toBe(hitsAfterConflict);
+			expect(fixture.backend.actorMetrics().wholeCommandMisses).toBeGreaterThan(missesAfterConflict);
+			// Unrelated command under the same executable (/bin/bash) must STILL hit cleanly!
+			const stableHitsAfter = fixture.backend.actorMetrics().wholeCommandHits;
+			await fixture.tool.execute("actor-stable-3", stableArgs);
+			expect(fixture.backend.actorMetrics().wholeCommandHits).toBe(stableHitsAfter + 1);
+			// Persistent store must have revoked the conflicting certificate (and projections) across backend rebuilds,
+			// while keeping unrelated stable commands intact.
+			await fixture.backend.flushActorPublications();
+			const reopenedStore = disposable(new ProvenanceCertificateStore(fixture.storeRoot));
+			try {
+				expect(await reopenedStore.findByWeakKey(flakyCert.weakKey, flakyCert.prototype.executablePath)).toEqual([]);
+				expect(
+					(await reopenedStore.findByWeakKey(stableEntry!.cert.weakKey, stableEntry!.cert.prototype.executablePath)).length,
+				).toBeGreaterThan(0);
+			} finally {
+				await reopenedStore[Symbol.asyncDispose]();
+			}
+		});
+	},
+);

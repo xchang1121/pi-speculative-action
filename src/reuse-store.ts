@@ -1007,6 +1007,35 @@ export class ProvenanceCertificateStore {
 	get(id: Sha256Digest, signal?: AbortSignal): Promise<ProcessProvenanceCertificate | undefined> {
 		return this.record("certificates", id, decodeCertificate, signal);
 	}
+	/** Revoke persisted certificates matching an executable and weak-key set (including projections) via the candidates index. */
+	async deleteByWeakKeys(executablePath: string, weakKeys: readonly Sha256Digest[]): Promise<number> {
+		const keys = [...new Set(weakKeys)];
+		if (!keys.length) return 0;
+		return this.exclusive(async (database) => {
+			const placeholders = keys.map(() => "?").join(", ");
+			const rows = database
+				.prepare(`SELECT id FROM certificates WHERE executable = ? AND weakKey IN (${placeholders})`)
+				.all(executablePath, ...keys) as Array<{ readonly id?: unknown }>;
+			if (!rows.length) return 0;
+			const removed = Number(
+				database
+					.prepare(`DELETE FROM certificates WHERE executable = ? AND weakKey IN (${placeholders})`)
+					.run(executablePath, ...keys).changes,
+			);
+			const delChange = database.prepare("DELETE FROM changes WHERE path = ?");
+			for (const row of rows) {
+				if (typeof row.id !== "string") continue;
+				const id = row.id as Sha256Digest;
+				delChange.run(`certificate:${id}`);
+				this.decodedCertificatesById.delete(id);
+			}
+			if (removed > 0) {
+				const pub = this.publication.getStore();
+				if (pub) pub.certificateDeleted = true;
+			}
+			return removed;
+		});
+	}
 	/** Input metadata shares certificate publication, retention, and crash recovery; it grants no execution authority. */
 	async putInputVersion(
 		payload: unknown,
@@ -2470,6 +2499,12 @@ class LruByteCache<V> {
 		}
 		this.map.set(key, { value, bytes });
 		this.bytes += bytes;
+	}
+	delete(key: string): void {
+		const entry = this.map.get(key);
+		if (!entry) return;
+		this.map.delete(key);
+		this.bytes -= entry.bytes;
 	}
 	clear(): void {
 		this.map.clear();
