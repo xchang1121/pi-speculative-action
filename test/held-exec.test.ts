@@ -39,7 +39,15 @@ linux.each(["replay", "cancel", "extra-fd"])("settles the staged native handoff 
 			child.once("close", () => resolve());
 		})).catch((error) => { failure = error; });
 		if (mode === "extra-fd") {
-			expect({ offers, output, commits, settlements, failure }).toEqual({ offers: 0, output: "native", commits: 0, settlements: [], failure: undefined });
+			// Untouched extra inherited pipe descriptors (fd >= 3) are intercepted cleanly; actual reads/writes are tainted by execution-observer.
+			expect({ offers, validated, commits, settlements, output, failure }).toEqual({
+				offers: 1,
+				validated: true,
+				commits: 1,
+				settlements: [true],
+				output: "cached",
+				failure: undefined,
+			});
 			return;
 		}
 		expect({ offers, validated, commits, settlements }).toEqual({ offers: 1, validated: true, commits: Number(!cancel), settlements: [!cancel] });

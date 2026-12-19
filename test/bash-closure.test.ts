@@ -4,6 +4,7 @@ import path from "node:path";
 import { createWriteTool } from "@earendil-works/pi-coding-agent";
 import { expect, vi } from "vitest";
 import { PI_ACTION_SEMANTICS } from "../src/action-semantics.ts";
+import { speculativeConfig } from "../src/config-schema.ts";
 import { resolvePiToolInvocation } from "../src/pi-tool-invocation.ts";
 import { WorkspaceSandboxService } from "../src/workspace-sandbox.ts";
 import { FILESYSTEM_OBSERVATION_FIELDS } from "../src/filesystem-evidence.ts";
@@ -86,7 +87,7 @@ processTest("an oversized checkout seals only directories demanded by the proces
 		path.join(os.homedir(), ".cache", "pi-speculative-action", "bash-qualification"));
 	for (const dir of ["unrelated", "src", "src/nested"]) await mkdir(path.join(f.workspace, dir));
 	const large = await open(path.join(f.workspace, "unrelated", "payload"), "wx");
-	try { await large.truncate(513 * 1024 * 1024); } finally { await large.close(); }
+	try { await large.truncate(speculativeConfig().filesystem.maxTreeBytes + 1024 * 1024); } finally { await large.close(); }
 	await f.write("src/nested/input", "original\n");
 	const alias = path.join(f.workspace, "alias");
 	await symlink("src/nested", alias);
