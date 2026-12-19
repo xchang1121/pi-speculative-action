@@ -2089,7 +2089,7 @@ export class LinuxProcessReuseBackend {
 			: undefined;
 	}
 	async open(
-		input: Pick<ExecutionResourceContext, "onOperationAdopted" | "acceptOperationScope" | "onUnadoptable" | "onActorWait"> & {
+		input: Pick<ExecutionResourceContext, "onOperationAdopted" | "acceptOperationScope" | "onUnadoptable" | "onActorWait" | "onActiveWaiters"> & {
 			readonly adoptable?: boolean;
 			readonly inputs?: ResourceObjectInputs;
 			readonly takeInputs?: () => ResourceObjectInputs | undefined;
@@ -2638,6 +2638,10 @@ export class LinuxProcessReuseBackend {
 			privateStructure,
 			tmpStructure,
 		};
+		input.onActiveWaiters?.(
+			() => session.ownership.activeWaiters > 0,
+			(listener) => session.ownership.onWaitersDrained(listener),
+		);
 		input.onActorWait?.((waitSignal, waitOptions) => {
 			const boost = waitOptions?.boost === true;
 			if (boost) session.domain.priority?.(true);
@@ -4940,7 +4944,9 @@ function recordProcessDependency(session: ActiveSession, dependency: TimelineDep
 async function measureProcess<T>(session: ActiveSession, execute: () => Promise<T>, pid?: number) {
 	const first = session.computations.length;
 	const result = await TimelineInterval.measure(execute, () =>
-		session.computations.slice(first).filter((input) => processDependencyPIDs.get(input) === pid),
+		session.computations
+			.slice(first)
+			.filter((input) => pid === undefined || processDependencyPIDs.get(input) === pid),
 	);
 	recordProcessDependency(session, ownedDependency(result.computation), pid);
 	return result.output;

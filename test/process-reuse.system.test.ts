@@ -1115,6 +1115,27 @@ test.skipIf(process.platform !== "linux")(
 				await rm(hostNoise, { force: true }).catch(() => undefined);
 				await rm(tmpTarget, { force: true }).catch(() => undefined);
 			}
+
+			// 5. Intra-tree non-blocking flock(-EAGAIN) on an ephemeral file created & locked inside the same
+			//    process tree (e.g. parent/child JVM hsperfdata) must remain adoptable without false taint:ipc.
+			const intraLockScript = [
+				"import fcntl, os, subprocess, sys, tempfile",
+				"fd, p = tempfile.mkstemp(prefix='pi-intratree-lock-')",
+				"try:",
+				"    fcntl.flock(fd, fcntl.LOCK_EX)",
+				"    r = subprocess.run([sys.executable, '-c', 'import fcntl, errno, sys\\nf=open(sys.argv[1], \"rb\")\\ntry:\\n fcntl.flock(f, fcntl.LOCK_EX|fcntl.LOCK_NB)\\nexcept OSError as e:\\n assert e.errno in (errno.EAGAIN, errno.EWOULDBLOCK)\\nf.close()', p], check=True)",
+				"    print('intratree-ok')",
+				"finally:",
+				"    os.close(fd)",
+				"    os.unlink(p)",
+			].join("\n");
+			const b5 = await runSpec(`python3 -c ${JSON.stringify(intraLockScript)}`, "spec-intratree-lock");
+			try {
+				const v5 = await b5.validate!();
+				expect(v5.status, JSON.stringify(v5)).toBe("valid");
+			} finally {
+				await b5.dispose();
+			}
 		});
 	},
 );

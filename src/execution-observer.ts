@@ -1461,6 +1461,25 @@ export function traceTail(
 				blockingUnsupportedSyscall ??= unsupportedTrigger;
 			}
 			if (ipcCalls.has(record.name)) blockingTaints.add("ipc");
+			const liveLockArg = Number(record.args[1] ?? 0n);
+			const liveFcntlLock = record.name === "fcntl" && [5, 6, 36, 37].includes(liveLockArg);
+			if (liveFcntlLock || record.name === "flock") {
+				const liveQuery = liveFcntlLock && (liveLockArg === 5 || liveLockArg === 36);
+				const liveRelease = record.name === "flock" ? !!(liveLockArg & 8) : !liveQuery && record.lock === 2;
+				if (
+					!liveRelease &&
+					((record.name === "flock" && (liveLockArg & 4)) || liveFcntlLock) &&
+					(!ok || (liveQuery && record.lock !== 2))
+				) {
+					const lockTarget = record.paths?.[0];
+					const localToExecution = Boolean(
+						lockTarget &&
+							(writtenPaths.has(lockTarget) ||
+								semanticRoots.some((r) => containsLogicalPath(r, lockTarget))),
+					);
+					if (!localToExecution) blockingTaints.add("ipc");
+				}
+			}
 			if (ok && record.name === "socket" && record.args[0] === 16n) {
 				const ep = endpoint(record.file);
 				if (ep) netlinkSockets.add(ep);
@@ -2394,10 +2413,16 @@ export async function observeExecution(
 			const release = name === "flock" ? !!(cmd & 8) : !query && record.lock === 2;
 			if (!release && ((name === "flock" && cmd & 4) || (lockCommand && cmd !== 7 && cmd !== 38))) {
 				const target = paths?.[0];
+				const intraTreeOwned = Boolean(
+					(target && ephemeral?.has(target)) ||
+						(file && createdFiles.has(objectKey(file) ?? "")),
+				);
 				if (ok && target && (!query || record.lock === 2)) {
 					if (!ephemeral?.has(target))
 						locks.set(target, !!locks.get(target) || (name === "flock" ? !!(cmd & 2) : record.lock !== 0));
-				} else taints.add("ipc");
+				} else if (!intraTreeOwned || (!query && result !== -11 && result !== -13) || (query && !ok)) {
+					taints.add("ipc");
+				}
 			}
 		}
 		if (destination >= 0 && channel && ok && name === "ioctl" && cmd === 0x5421)

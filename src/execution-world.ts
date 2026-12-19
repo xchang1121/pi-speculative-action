@@ -743,6 +743,11 @@ export interface ExecutionResourceContext {
 			options?: { readonly boost?: boolean },
 		) => (() => void) | void,
 	) => void;
+	/** Optional lifecycle hook: report whether another live candidate is actively joined on this run's subcomputations. */
+	readonly onActiveWaiters?: (
+		hasActiveWaiters: () => boolean,
+		onDrained?: (listener: () => void) => () => void,
+	) => void;
 }
 /** Input-only owners omit output and can serve proven queries, never the source action's result or effects. */
 export type WorldOutput<Output> =

@@ -328,6 +328,8 @@ interface Entry<Output> extends CandidateStoreEntry {
 		options?: { readonly boost?: boolean },
 	) => (() => void) | void;
 	actorWaitAborts?: Set<AbortController>;
+	hasActiveWaiters?: () => boolean;
+	stopWaitersWatch?: () => void;
 	liveWatch?: () => void;
 	disposed?: boolean;
 	inputSource?: object;
@@ -749,12 +751,17 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		return entry.route.partialOutputs === true;
 	}
 	private canKeepDetached(entry: Entry<Output>) {
-		return (
-			entry.phase === "running" &&
-			!this.effectiveParent(entry) &&
-			this.limits().maxEntries > 0 &&
-			(!entry.unadoptable || entry.partialOnly === true)
-		);
+		if (
+			entry.phase !== "running" ||
+			this.effectiveParent(entry) ||
+			this.limits().maxEntries <= 0 ||
+			(entry.unadoptable && entry.partialOnly !== true)
+		)
+			return false;
+		if (entry.route.reuse === "exclusive_branch") {
+			return entry.hasActiveWaiters?.() === true;
+		}
+		return true;
 	}
 	private syncLiveWatch(entry: Entry<Output>) {
 		const shouldWatch =
@@ -953,6 +960,13 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 									entry.actorWaitWatch = watch;
 									this.syncLiveWatch(entry);
 								},
+								onActiveWaiters: (hasActiveWaiters, onDrained) => {
+									entry.hasActiveWaiters = hasActiveWaiters;
+									entry.stopWaitersWatch?.();
+									entry.stopWaitersWatch = onDrained?.(() => {
+										if (entry.phase === "running") this.releaseUnreferenced(entry);
+									});
+								},
 							},
 							parent,
 						),
@@ -1001,6 +1015,9 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			} finally {
 				this.finishRunning(entry);
 				this.syncLiveWatch(entry);
+				entry.stopWaitersWatch?.();
+				entry.stopWaitersWatch = undefined;
+				entry.hasActiveWaiters = undefined;
 				entry.inputSource = undefined;
 				inputs.release();
 			}

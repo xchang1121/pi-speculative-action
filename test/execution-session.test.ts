@@ -417,28 +417,28 @@ test("after reads private writes; only a proved Actor adoption exposes their eff
 	}
 });
 
-test("releasing caller handles withdraws caller wait without aborting independent in-flight cache fills", async () => {
+test("releasing caller handles withdraws caller wait without aborting independent in-flight shared cache fills", async () => {
 	const gates = { old: gated(), shared: gated(), fresh: gated() };
 	const session = new LocalExecutionSession<string>({
 		settings: () => ({ maxConcurrentActions: 4, resourceCacheMaxEntries: 16, resourceCacheMaxBytes: 1 << 20 }),
-		key: async (c) => PI_ACTION_SEMANTICS.buildKey(c.tool, c.input, process.cwd(), "m", { fingerprint: exclusive.fingerprint }),
-		route: async () => exclusive,
+		key: async (c) => PI_ACTION_SEMANTICS.buildKey(c.tool, c.input, process.cwd(), "m", { fingerprint: shared.fingerprint }),
+		route: async () => shared,
 		authorize: async () => ({ ok: true }),
 		capture: async () => undefined,
-		native: async (c) => String(c.input.command),
+		native: async (c) => String(c.input.path),
 		fork: async (c, _k, _r, _id, sig) => {
-			const cmd = String(c.input.command) as keyof typeof gates;
-			await Promise.race([gates[cmd].wait(), aborted(sig, gates[cmd])]);
+			const name = String(c.input.path) as keyof typeof gates;
+			await Promise.race([gates[name].wait(), aborted(sig, gates[name])]);
 			sig.throwIfAborted();
-			return capturedText(cmd, async () => cmd);
+			return capturedText(name, async () => name);
 		},
 	});
 	try {
-		const rOld = session.speculate({ tool: "bash", input: { command: "old" } });
-		const rShared = session.speculate({ tool: "bash", input: { command: "shared" } });
-		const rFresh = session.speculate({ tool: "bash", input: { command: "fresh" } });
+		const rOld = session.speculate(read("old"));
+		const rShared = session.speculate(read("shared"));
+		const rFresh = session.speculate(read("fresh"));
 		await Promise.all([gates.old.entered, gates.shared.entered, gates.fresh.entered]);
-		const rCoOwner = session.speculate({ tool: "bash", input: { command: "shared" } });
+		const rCoOwner = session.speculate(read("shared"));
 		await new Promise((resolve) => setImmediate(resolve));
 		session.release(rOld.runID);
 		session.release(rShared.runID);
@@ -450,7 +450,7 @@ test("releasing caller handles withdraws caller wait without aborting independen
 		expect(await rCoOwner.completion).toMatchObject({ status: "completed", output: "shared" });
 		expect(await rFresh.completion).toMatchObject({ status: "completed", output: "fresh" });
 		await session.flush();
-		expect(await session.execute({ tool: "bash", input: { command: "old" } })).toMatchObject({ served: true, output: "old" });
+		expect(await session.execute(read("old"))).toMatchObject({ served: true, output: "old" });
 	} finally {
 		for (const g of Object.values(gates)) g.release();
 		await session.close();
@@ -1048,6 +1048,67 @@ test("special procfs/sysfs paths classify as clock, binary files skip pattern pr
 		expect(await fresh.completion).toMatchObject({ status: "completed", output: "fresh" });
 	} finally {
 		slotGate.release();
+		await session.close();
+	}
+});
+
+test("released exclusive_branch aborts promptly unless another candidate is actively joined on its subcomputations", async () => {
+	const dir = await directories.create();
+	const idleGate = gated();
+	const joinedGate = gated();
+	let activeWaiters = 1;
+	let notifyDrained: (() => void) | undefined;
+	const abortedCmds: string[] = [];
+	const session = new LocalExecutionSession<string>({
+		settings: () => ({ maxConcurrentActions: 4, resourceCacheMaxEntries: 16, resourceCacheMaxBytes: 1 << 20 }),
+		key: async (c) => PI_ACTION_SEMANTICS.buildKey(c.tool, c.input, dir, "memory", { fingerprint: exclusive.fingerprint }),
+		route: async () => exclusive,
+		authorize: async () => ({ ok: true }),
+		fork: async (c, _k, _r, _id, sig, resources) => {
+			const cmd = String(c.input.command);
+			sig.addEventListener("abort", () => abortedCmds.push(cmd), { once: true });
+			if (cmd === "refuted-idle") {
+				resources.onActiveWaiters?.(() => false);
+				await Promise.race([idleGate.wait(), aborted(sig, idleGate)]);
+				sig.throwIfAborted();
+			} else if (cmd === "refuted-joined") {
+				resources.onActiveWaiters?.(
+					() => activeWaiters > 0,
+					(cb) => {
+						notifyDrained = cb;
+						return () => {
+							if (notifyDrained === cb) notifyDrained = undefined;
+						};
+					},
+				);
+				await Promise.race([joinedGate.wait(), aborted(sig, joinedGate)]);
+				sig.throwIfAborted();
+			}
+			return capturedText(cmd, async () => cmd);
+		},
+		capture: async () => undefined,
+		native: async (c) => String(c.input.command),
+	});
+	try {
+		const idle = session.speculate({ tool: "bash", input: { command: "refuted-idle" } });
+		await idleGate.entered;
+		session.release(idle.runID);
+		expect(await idle.completion).toMatchObject({ status: "cancelled" });
+		await expect.poll(() => abortedCmds.includes("refuted-idle")).toBe(true);
+
+		const joined = session.speculate({ tool: "bash", input: { command: "refuted-joined" } });
+		await joinedGate.entered;
+		session.release(joined.runID);
+		expect(await joined.completion).toMatchObject({ status: "cancelled" });
+		await new Promise((r) => setTimeout(r, 20));
+		expect(abortedCmds.includes("refuted-joined")).toBe(false);
+
+		activeWaiters = 0;
+		notifyDrained?.();
+		await expect.poll(() => abortedCmds.includes("refuted-joined")).toBe(true);
+	} finally {
+		idleGate.release();
+		joinedGate.release();
 		await session.close();
 	}
 });
