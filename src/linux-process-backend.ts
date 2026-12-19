@@ -4057,16 +4057,17 @@ export class LinuxProcessReuseBackend {
 								}
 								return undefined;
 							};
+							const closedWriterPids = (obs: ExecutionObservation) =>
+								obs.complete &&
+								!obs.taints.some((taint) =>
+									["network", "ipc", "unsupported_syscall"].includes(taint),
+								)
+									? obs.pids
+									: undefined;
 							const ownership = () =>
 								observing.then(async (observation) => {
 									own.pids = observation.pids;
-									own.closedPids =
-										observation.complete &&
-										!observation.taints.some((taint) =>
-											["network", "ipc", "unsupported_syscall"].includes(taint),
-										)
-											? observation.pids
-											: undefined;
+									own.closedPids = closedWriterPids(observation);
 									// Direct PID-indexed lookup avoids scanning all historical writers on every leaf settlement.
 									const collectDescendants = () => {
 										const found: SessionWriter[] = [];
@@ -4171,6 +4172,8 @@ export class LinuxProcessReuseBackend {
 								throw error;
 							});
 							try {
+							own.pids ??= observation.pids;
+							own.closedPids ??= closedWriterPids(observation);
 							own.written ??= observation.written ?? [];
 							own.workspaceWrites ??= observation.workspaceWrites ?? [];
 							if (!own.observed) {
@@ -4457,9 +4460,9 @@ export class LinuxProcessReuseBackend {
 									result,
 								};
 								const transferable = !outputOnlyIncomplete && certificateReplayable(input, acceptedReplayTaints());
-								// A child can read an earlier child's private output. Its parent can prove that input from the combined
-								// transaction even when this child, considered alone against the host, could not.
-								if (!evidence.sourceComplete && structuralObservation.complete && external.proof.kind === "complete")
+								// A child can read or race with an outer private file. Its enclosing command can still prove the combined
+								// transaction from its own prestate even when this child, considered alone, could not.
+								if (!outlet && !evidence.sourceComplete && structuralObservation.complete)
 									own.observation = structuralObservation;
 								else if (outlet || transferable) {
 									own.evidence = dependencyCertificate;
@@ -6742,6 +6745,32 @@ type WorkspaceWriteInquiry = {
 	readonly owner?: string;
 	readonly processes?: ReadonlySet<number>;
 };
+function completedClosedPids(
+	writers: Iterable<SessionWriter>,
+	fromBound: number,
+): Map<string, SessionWriter[]> {
+	const completed = new Map<string, SessionWriter[]>();
+	for (const writer of writers)
+		if (writer.endedAt !== undefined && writer.endedAt < fromBound)
+			for (const pid of writer.closedPids ?? []) {
+				const key = `${writer.owner}:${pid}`;
+				const records = completed.get(key) ?? [];
+				records.push(writer);
+				completed.set(key, records);
+			}
+	return completed;
+}
+function isCompletedClosedWrite(
+	completed: ReadonlyMap<string, readonly SessionWriter[]>,
+	owner: string,
+	write: TracedWrite,
+): boolean {
+	if (write.pid === undefined) return false;
+	const records = completed.get(`${owner}:${write.pid}`);
+	if (!records) return false;
+	const writeEnd = Math.max(write.at, write.endAt ?? write.at);
+	return records.some((record) => write.at >= record.startedAt - 1 && writeEnd <= record.endedAt! + 1);
+}
 /** The workspace owner can inspect caller-owned native traces even while that caller is blocked. */
 export async function observeWorkspaceWrites(
 	workspace: SandboxWorkspaceContext,
@@ -6763,15 +6792,7 @@ export async function observeWorkspaceWrites(
 		}
 		return undefined;
 	};
-	const completed = new Map<string, SessionWriter[]>();
-	for (const writer of writers)
-		if (writer.endedAt !== undefined && writer.endedAt < fromBound)
-			for (const pid of writer.closedPids ?? []) {
-				const key = `${writer.owner}:${pid}`;
-				const records = completed.get(key) ?? [];
-				records.push(writer);
-				completed.set(key, records);
-			}
+	const completed = completedClosedPids(writers, fromBound);
 	const overlappingWrites: TracedWrite[] = [];
 	for (const other of writers) {
 		if (
@@ -6786,13 +6807,8 @@ export async function observeWorkspaceWrites(
 		if (unsafe) return true;
 		for (const write of tail) {
 			if (other.owner === input.owner && input.processes?.has(write.pid!)) continue;
+			if (isCompletedClosedWrite(completed, other.owner, write)) continue;
 			const writeEnd = Math.max(write.at, write.endAt ?? write.at);
-			if (
-				completed
-					.get(`${other.owner}:${write.pid}`)
-					?.some((record) => write.at >= record.startedAt - 1 && writeEnd <= record.endedAt! + 1)
-			)
-				continue;
 			// Non-open write intervals [at, endAt] intersect [from, until]; open handles stay live past `at`.
 			if (!write.opened && writeEnd < fromBound) continue;
 			if (write.at > untilBound) continue;
@@ -7194,7 +7210,7 @@ async function privateCommits(
 			: { kind: "incomplete" as const, reason: `external_effects:${diff.reason ?? "incomplete"}` };
 	return { changes, before, proof };
 }
-/** The entry is flushed before a syscall runs; a partial entry seen at capture start stays unsafe after completion. */
+/** Reuse `writesWithin`'s open-handle and finite-interval semantics with exited-tree exclusion via `closedPids`. */
 async function privateInterference(
 	session: ActiveSession,
 	paths: ReadonlySet<string>,
@@ -7202,7 +7218,9 @@ async function privateInterference(
 	owned: readonly SessionWriter[] = [],
 ) {
 	const targets = new Set<string>();
-	const until = Date.now();
+	// Both Date.now() and epoch+hrtime trace timestamps are floored to 1 ms quantization against wall time.
+	const fromBound = since - 1;
+	const untilBound = Date.now() + 1;
 	const processes = new Set(owned.flatMap((writer) => writer.pids ?? []));
 	for (const target of paths)
 		for (let name = target; ; name = path.dirname(name)) {
@@ -7212,20 +7230,22 @@ async function privateInterference(
 				targets.add(path.join(session.kernelMountNs.tmpStage, "upper", tmpRelative(name)));
 			if (name === "/") break;
 		}
-	for (const writer of sessionWriters(session))
-		if (!owned.includes(writer) && (writer.endedAt ?? Infinity) >= since) {
+	const writers = sessionWriters(session);
+	const completed = completedClosedPids(writers, fromBound);
+	for (const writer of writers)
+		if (!owned.includes(writer) && (writer.endedAt ?? Infinity) >= fromBound) {
 			const tail = await readWriterTrace(writer);
+			// Shared parent traces retain an exited child's opens after its complete tree has exited.
+			if ((writer.endedAt ?? Infinity) < fromBound) continue;
 			if (
 				tail.unsafe ||
 				writesWithin(
 					tail.writes.filter(
-						(write) =>
-							!processes.has(write.pid!) &&
-							(!write.paths || Math.max(write.at, write.endAt ?? write.at) >= since || write.mapped),
+						(write) => !processes.has(write.pid!) && !isCompletedClosedWrite(completed, writer.owner, write),
 					),
 					targets,
-					since,
-					until,
+					fromBound,
+					untilBound,
 				)
 			)
 				return true;
