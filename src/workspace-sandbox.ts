@@ -6,6 +6,7 @@ import {
 	constants as fsConstants,
 	fchmodSync,
 	fstatSync,
+	fsyncSync,
 	futimesSync,
 	lstatSync,
 	lutimesSync,
@@ -2855,6 +2856,7 @@ export class WorkspaceSandboxService {
 							"recoverable",
 						);
 					const staged = new Map<SandboxFileChange, string>();
+					const syncBarriers = new Map<bigint, number>();
 					const descriptors = new Map<SandboxFileChange, FileHandle>();
 					const baselines = new Map<
 						SandboxWorkspaceChange,
@@ -2957,25 +2959,33 @@ export class WorkspaceSandboxService {
 							// Ambient adapters settle copy-up or read metadata with their handles held; qualified source views need no such preparation.
 							if (!directories && !readonlySource) await openDescriptors(phase);
 							await mapFilesystem(phase, async (change) => {
+								// A missing baseline needs only a single no-follow ENOENT proof in the locked view.
+								const missing =
+									change.before === undefined && view.isNativeFastStat
+										? view.statIfExistsSync(change.target, false)
+										: undefined;
 								// A file whose identity still stands for the bytes this change replaces needs no rereading to prove them.
 								const unchanged =
-									isSandboxFileChange(change) && change.beforeIdentity && change.before
+									!missing && isSandboxFileChange(change) && change.beforeIdentity && change.before
 										? await view.stat(change.target).then(
 												(info) => (fileIdentity(info) === change.beforeIdentity ? info : undefined),
 												() => undefined,
 											)
 										: undefined;
-								const current = unchanged
-									? {
-											content: (change as SandboxFileChange).before!,
-											mode: Number(unchanged.mode & 511n),
-											identity: unchanged,
-										}
-									: change.kind === "directory"
-										? await readSandboxDirectoryState(change.target, undefined, view)
-										: change.kind === "symlink"
-											? await readSandboxSymlinkState(change.target, view)
-											: await readRegularState(change.target, undefined, view, contents);
+								const current =
+									missing && !missing.stat
+										? undefined
+										: unchanged
+											? {
+													content: (change as SandboxFileChange).before!,
+													mode: Number(unchanged.mode & 511n),
+													identity: unchanged,
+												}
+											: change.kind === "directory"
+												? await readSandboxDirectoryState(change.target, undefined, view)
+												: change.kind === "symlink"
+													? await readSandboxSymlinkState(change.target, view)
+													: await readRegularState(change.target, undefined, view, contents);
 								baselines.set(change, current);
 								if (!matchesSandboxBaseline(change, current))
 									throw new Error(`resource changed before commit: ${change.resource}`);
@@ -3041,7 +3051,12 @@ export class WorkspaceSandboxService {
 								}
 							}
 						}
-						await mapFilesystem(changes, async (change) => {
+						const toStage: {
+							readonly change: SandboxFileChange;
+							readonly stagingDir: string;
+							readonly stageMode: number | undefined;
+						}[] = [];
+						for (const change of changes) {
 							if (
 								!change.validationOnly &&
 								isSandboxFileChange(change) &&
@@ -3053,12 +3068,81 @@ export class WorkspaceSandboxService {
 								const stageMode = objects.has("0:" + change.target)
 									? (change.afterMode ?? 0o644)
 									: resolveCommitMode(baselines.get(change) as RegularFileState | undefined, change);
-								staged.set(change, await stageAtomicWrite(change.after, stageMode, stagingDir));
+								toStage.push({ change, stagingDir, stageMode });
 							}
-						});
+						}
+						// Open per-filesystem errseq_t cursors strictly before any staged write begins so syncfs covers all writebacks.
+						if (toStage.length > 1 && process.platform === "linux" && nativeFilesystem) {
+							const seenDirs = new Set<string>();
+							try {
+								for (const { stagingDir } of toStage) {
+									if (seenDirs.has(stagingDir)) continue;
+									seenDirs.add(stagingDir);
+									const probedDev = view.statIfExistsSync(stagingDir, false)?.stat?.dev;
+									if (probedDev !== undefined && syncBarriers.has(probedDev)) continue;
+									const bfd = openSync(stagingDir, fsConstants.O_RDONLY | fsConstants.O_DIRECTORY);
+									let kept = false;
+									try {
+										const dev = fstatSync(bfd, { bigint: true }).dev;
+										if (!syncBarriers.has(dev)) {
+											syncBarriers.set(dev, bfd);
+											kept = true;
+										}
+									} finally {
+										if (!kept) closeSync(bfd);
+									}
+								}
+							} catch {
+								for (const bfd of syncBarriers.values()) {
+									try {
+										closeSync(bfd);
+									} catch {}
+								}
+								syncBarriers.clear();
+							}
+						}
+						const asyncStage: typeof toStage = [];
+						if (process.platform === "linux") {
+							const stageSlice = createEventLoopSlice();
+							for (const item of toStage) {
+								const yieldStage = stageSlice();
+								if (yieldStage) await yieldStage;
+								const { change, stagingDir, stageMode } = item;
+								const content = change.after!;
+								const direct =
+									content.byteLength === 0
+										? undefined
+										: content instanceof Uint8Array
+											? content
+											: content.pool.readDirect(content.manifest);
+								if (content.byteLength === 0 || direct) {
+									staged.set(change, stageAtomicWriteDirectSync(direct, stageMode, stagingDir, syncBarriers));
+									continue;
+								}
+								asyncStage.push(item);
+							}
+						} else {
+							asyncStage.push(...toStage);
+						}
+						if (asyncStage.length) {
+							await mapFilesystem(asyncStage, async ({ change, stagingDir, stageMode }) => {
+								staged.set(
+									change,
+									await stageAtomicWrite(change.after!, stageMode, stagingDir, syncBarriers),
+								);
+							});
+						}
 						await restoreModifiedTimes(
 							[...staged].map(([change, temporary]) => [temporary, change.afterModified]),
 						);
+						if (syncBarriers.size > 0) {
+							const fdBuf = Buffer.allocUnsafe(4);
+							for (const barrierFd of syncBarriers.values()) {
+								fdBuf.writeInt32LE(barrierFd, 0);
+								const rc = nativeFilesystem!(-20, fdBuf);
+								if (rc !== 0) throw new Error(`sandbox commit durability barrier failed (${String(rc)})`);
+							}
+						}
 						// Pin every source name before any destination is removed or replaced; cycles use the same transaction.
 						for (const change of changes)
 							if (isSandboxFileChange(change) && change.object) {
@@ -3256,6 +3340,12 @@ export class WorkspaceSandboxService {
 						}
 						throw effectCommitFailure(error, "recoverable");
 					} finally {
+						for (const barrierFd of syncBarriers.values()) {
+							try {
+								closeSync(barrierFd);
+							} catch {}
+						}
+						syncBarriers.clear();
 						const closed = await Promise.allSettled(
 							[...descriptors.values()].map((descriptor) => descriptor.close()),
 						);
@@ -9603,24 +9693,63 @@ function sameExecutableMode(left: number, right: number): boolean {
 function isExecutableMode(mode: number): boolean {
 	return (mode & 0o111) !== 0;
 }
+function stageAtomicWriteDirectSync(
+	data: Uint8Array | undefined,
+	mode: number | undefined,
+	stagingDirectory: string,
+	syncBarriers: ReadonlyMap<bigint, number>,
+): string {
+	const temporary = path.join(stagingDirectory, `${SANDBOX_STAGING_FILE_PREFIX}${randomUUID()}.tmp`);
+	const fd = openSync(temporary, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL, mode ?? 0o600);
+	let closed = false;
+	try {
+		if (data) {
+			for (let written = 0; written < data.length; ) {
+				const count = writeSync(fd, data, written, data.length - written);
+				if (!count) throw new Error("content write made no progress");
+				written += count;
+			}
+		}
+		if (mode !== undefined) fchmodSync(fd, mode);
+		const covered = syncBarriers.size > 0 && syncBarriers.has(fstatSync(fd, { bigint: true }).dev);
+		if (!covered) fsyncSync(fd);
+		closed = true;
+		closeSync(fd);
+		return temporary;
+	} catch (error) {
+		if (!closed) {
+			try {
+				closeSync(fd);
+			} catch {}
+		}
+		try {
+			unlinkSync(temporary);
+		} catch {}
+		throw error;
+	}
+}
 async function stageAtomicWrite(
 	content: ContentVersion,
 	mode: number | undefined,
 	stagingDirectory: string,
+	syncBarriers?: ReadonlyMap<bigint, number>,
 ): Promise<string> {
 	const temporary = path.join(stagingDirectory, `${SANDBOX_STAGING_FILE_PREFIX}${randomUUID()}.tmp`);
 	const fileMode = process.platform === "win32" ? undefined : mode;
 	const handle = await open(temporary, "wx", fileMode ?? 0o600);
-	let staged = false;
+	let closed = false;
 	try {
 		await writeContent(handle, content);
-		await handle.sync();
 		if (fileMode !== undefined) await handle.chmod(fileMode);
-		staged = true;
+		const covered = Boolean(syncBarriers?.size && syncBarriers.has((await handle.stat({ bigint: true })).dev));
+		if (!covered) await handle.sync();
+		closed = true;
+		await handle.close();
 		return temporary;
-	} finally {
-		await handle.close().catch(() => undefined);
-		if (!staged) await rm(temporary, { force: true }).catch(() => undefined);
+	} catch (error) {
+		if (!closed) await handle.close().catch(() => undefined);
+		await rm(temporary, { force: true }).catch(() => undefined);
+		throw error;
 	}
 }
 export async function createParentDirectories(

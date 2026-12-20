@@ -710,6 +710,12 @@ static napi_value startup_bridge(napi_env env, napi_callback_info info) {
           }
         }
       }
+    } else if (operation == -20) {
+      int32_t fd_arg;
+      if (length != sizeof(fd_arg))
+        return NULL;
+      memcpy(&fd_arg, bytes, sizeof(fd_arg));
+      value = syncfs((int32_t)le32toh((uint32_t)fd_arg));
     } else if (operation == -15) {
       if (length <= sizeof(struct pi_domain_packet) ||
           strnlen((char *)bytes + sizeof(struct pi_domain_packet),
