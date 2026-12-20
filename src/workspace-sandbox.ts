@@ -40,6 +40,7 @@ import {
 	writeFile,
 } from "node:fs/promises";
 import path from "node:path";
+import { getSystemErrorName } from "node:util";
 import { PI_ACTION_SEMANTICS } from "./action-semantics.ts";
 import type {
 	ResourceObjectInputs,
@@ -2856,7 +2857,6 @@ export class WorkspaceSandboxService {
 							"recoverable",
 						);
 					const staged = new Map<SandboxFileChange, string>();
-					const stagedFiles = new Set<string>();
 					const syncBarriers = new Map<bigint, number>();
 					const descriptors = new Map<SandboxFileChange, FileHandle>();
 					const baselines = new Map<
@@ -2865,7 +2865,6 @@ export class WorkspaceSandboxService {
 					>();
 					const applied: SandboxWorkspaceChange[] = [];
 					const createdDirectories: string[] = [];
-					const parents = new Set<string>();
 					const objects = new Map<
 						string,
 						{
@@ -3073,29 +3072,26 @@ export class WorkspaceSandboxService {
 								toStage.push({ change, stagingDir, stageMode });
 							}
 						}
-						// Qualify batch syncfs and open per-filesystem errseq_t cursors strictly before any staged write begins.
-						const barrierReq = Buffer.allocUnsafe(8);
+						// Qualify batch syncfs by verified mount identity and open per-mount errseq_t cursors before any staged write begins.
 						if (toStage.length > 1 && process.platform === "linux" && nativeFilesystem) {
 							const seenDirs = new Set<string>();
 							try {
 								for (const { stagingDir } of toStage) {
 									if (seenDirs.has(stagingDir)) continue;
 									seenDirs.add(stagingDir);
-									const probedDev = view.statIfExistsSync(stagingDir, false)?.stat?.dev;
-									if (probedDev !== undefined && syncBarriers.has(probedDev)) continue;
 									const bfd = openSync(stagingDir, fsConstants.O_RDONLY | fsConstants.O_DIRECTORY);
 									let kept = false;
 									let unsupportedAbi = false;
 									try {
-										barrierReq.writeInt32LE(bfd, 0);
-										barrierReq.writeUInt32LE(0, 4);
-										const qualified = nativeFilesystem(-20, barrierReq);
+										nativeBarrierRequest.writeInt32LE(bfd, 0);
+										nativeBarrierRequest.writeUInt32LE(0, 4);
+										const qualified = nativeFilesystem(-20, nativeBarrierRequest);
 										if (qualified === undefined) {
 											unsupportedAbi = true;
 										} else if (qualified === 1) {
-											const dev = fstatSync(bfd, { bigint: true }).dev;
-											if (!syncBarriers.has(dev)) {
-												syncBarriers.set(dev, bfd);
+											const mntId = nativeBarrierRequest.readBigUInt64LE(8);
+											if (!syncBarriers.has(mntId)) {
+												syncBarriers.set(mntId, bfd);
 												kept = true;
 											}
 										}
@@ -3113,8 +3109,9 @@ export class WorkspaceSandboxService {
 								syncBarriers.clear();
 							}
 						}
-						const asyncStage: typeof toStage = [];
+						let asyncStage: typeof toStage;
 						if (process.platform === "linux" && syncBarriers.size > 0) {
+							asyncStage = [];
 							const fsCfg = speculativeConfig().filesystem;
 							const syncDirectMaxBytes = Math.min(fsCfg.chunkBytes, fsCfg.maxReadBytes);
 							const stageSlice = createEventLoopSlice();
@@ -3126,23 +3123,21 @@ export class WorkspaceSandboxService {
 								if (direct !== undefined) {
 									const temporary = path.join(stagingDir, `${SANDBOX_STAGING_FILE_PREFIX}${randomUUID()}.tmp`);
 									writeExclusiveDirectSync(temporary, stageMode, direct.data, {
-										onCreated: () => stagedFiles.add(temporary),
+										onCreated: () => staged.set(change, temporary),
 										chmod: true,
 										syncBarriers,
 									});
-									staged.set(change, temporary);
 									continue;
 								}
 								asyncStage.push(item);
 							}
 						} else {
-							asyncStage.push(...toStage);
+							asyncStage = toStage;
 						}
 						if (asyncStage.length) {
 							await mapFilesystem(asyncStage, async ({ change, stagingDir, stageMode }) => {
-								staged.set(
-									change,
-									await stageAtomicWrite(change.after!, stageMode, stagingDir, syncBarriers, stagedFiles),
+								await stageAtomicWrite(change.after!, stageMode, stagingDir, syncBarriers, (temporary) =>
+									staged.set(change, temporary),
 								);
 							});
 						}
@@ -3151,9 +3146,9 @@ export class WorkspaceSandboxService {
 						);
 						if (syncBarriers.size > 0) {
 							for (const barrierFd of syncBarriers.values()) {
-								barrierReq.writeInt32LE(barrierFd, 0);
-								barrierReq.writeUInt32LE(1, 4);
-								const rc = nativeFilesystem!(-20, barrierReq);
+								nativeBarrierRequest.writeInt32LE(barrierFd, 0);
+								nativeBarrierRequest.writeUInt32LE(1, 4);
+								const rc = nativeFilesystem!(-20, nativeBarrierRequest);
 								if (rc !== 0) throw new Error(`sandbox commit durability barrier failed (${String(rc)})`);
 							}
 						}
@@ -3169,7 +3164,6 @@ export class WorkspaceSandboxService {
 								const temporary = path.join(linkDir, `${SANDBOX_STAGING_FILE_PREFIX}${randomUUID()}.tmp`);
 								if (reference.before) nativeStarted = true;
 								await link(source, temporary);
-								stagedFiles.add(temporary);
 								staged.set(change, temporary);
 								if (reference.before) {
 									const linked = await view.stat(temporary);
@@ -3195,19 +3189,18 @@ export class WorkspaceSandboxService {
 						)) {
 							const yieldApply = applySlice();
 							if (yieldApply) await yieldApply;
-							await assertCommitTarget(change, undefined, view);
+							const firstMissing = await assertCommitTarget(change, undefined, view);
+							const ensureParents = () =>
+								firstMissing !== undefined &&
+								(change.kind === "symlink" || firstMissing !== path.resolve(change.target))
+									? createParentDirectories(change.root, change.target, view, createdDirectories, firstMissing)
+									: Promise.resolve();
 							if (change.kind === "directory") {
 								if (!change.after) {
 									await rmdir(change.target);
 									applied.push(change);
 								} else if (!change.before) {
-									await createParentDirectories(
-										change.root,
-										change.target,
-										view,
-										createdDirectories,
-										parents,
-									);
+									await ensureParents();
 									const mode = change.operation === "mkdir" ? undefined : change.after.mode;
 									await mkdir(change.target, { mode });
 									applied.push(change);
@@ -3219,31 +3212,28 @@ export class WorkspaceSandboxService {
 								continue;
 							}
 							if (change.kind === "symlink") {
-								applied.push(change);
 								if (!change.after) {
-									await unlink(change.target).catch((error) => {
+									try {
+										await unlink(change.target);
+										if (change.before !== undefined) applied.push(change);
+									} catch (error) {
 										if (!isMissing(error)) throw error;
-									});
+									}
 								} else {
-									await createParentDirectories(
-										change.root,
-										change.target,
-										view,
-										createdDirectories,
-										parents,
-									);
+									await ensureParents();
 									if (!change.before) {
 										await symlink(change.after.target, change.target);
 									} else {
 										await replaceSymlink(change.after.target, change.target);
 									}
+									applied.push(change);
 								}
 								continue;
 							}
 							if (change.object && !staged.has(change)) continue;
 							if (change.operation && !change.object) {
 								// Native writes are authoritative from their first file effect; created parents still roll back.
-								await createParentDirectories(change.root, change.target, view, createdDirectories, parents);
+								await ensureParents();
 								let descriptor = descriptors.get(change);
 								if (descriptor) {
 									applied.push(change);
@@ -3256,28 +3246,35 @@ export class WorkspaceSandboxService {
 								await writeContent(descriptor, change.after!, change.before);
 								continue;
 							}
-							applied.push(change);
 							const temporary = staged.get(change);
 							if (temporary) {
-								await createParentDirectories(change.root, change.target, view, createdDirectories, parents);
-								try {
-									await replaceFile(temporary, change.target);
-								} catch (error) {
-									if (
-										process.platform !== "win32" ||
-										!(change.object || change.aliases) ||
-										!hasErrorCode(error, "EPERM")
-									)
-										throw error;
-									// NTFS can deny replacement of an open name while allowing its unlink. Retained handles stay on the old object.
-									nativeStarted = true;
-									await unlink(change.target);
-									await replaceFile(temporary, change.target);
+								await ensureParents();
+								if (change.before === undefined) {
+									await publishNewFile(temporary, change.target, () => {
+										applied.push(change);
+									});
+									staged.delete(change);
+								} else {
+									try {
+										await replaceFile(temporary, change.target);
+									} catch (error) {
+										if (
+											process.platform !== "win32" ||
+											!(change.object || change.aliases) ||
+											!hasErrorCode(error, "EPERM")
+										)
+											throw error;
+										// NTFS can deny replacement of an open name while allowing its unlink. Retained handles stay on the old object.
+										nativeStarted = true;
+										await unlink(change.target);
+										await replaceFile(temporary, change.target);
+									}
+									staged.delete(change);
+									applied.push(change);
 								}
-								staged.delete(change);
-								stagedFiles.delete(temporary);
 							} else {
 								await rm(change.target, { force: true });
+								if (change.before !== undefined) applied.push(change);
 							}
 						}
 						await restoreModifiedTimes(
@@ -3369,11 +3366,11 @@ export class WorkspaceSandboxService {
 							[...descriptors.values()].map((descriptor) => descriptor.close()),
 						);
 						let stagingCleanupError: unknown;
-						if (stagedFiles.size > 0) {
+						if (staged.size > 0) {
 							try {
-								await settleFilesystem([...stagedFiles], async (temporary) => {
+								await settleFilesystem([...staged], async ([change, temporary]) => {
 									await rm(temporary, { force: true });
-									stagedFiles.delete(temporary);
+									staged.delete(change);
 								});
 							} catch (cleanupError) {
 								stagingCleanupError = cleanupError;
@@ -9359,7 +9356,7 @@ async function assertCommitTarget(
 	change: SandboxWorkspaceChange,
 	capture?: typeof captureFilesystemEntry,
 	view?: FilesystemReadView,
-): Promise<void> {
+): Promise<string | undefined> {
 	const root = path.resolve(change.root);
 	const target = path.resolve(change.target);
 	const authorizedMount = change.authorizedMountRoot ? path.resolve(change.authorizedMountRoot) : undefined;
@@ -9390,7 +9387,7 @@ async function assertCommitTarget(
 			if (!path.isAbsolute(name) || !containsFilesystemPath(root, name) || path.resolve(name) === root)
 				throw new Error("file object name escapes workspace");
 		}
-	await assertNoSymlinkPath(root, change.kind === "symlink" ? path.dirname(target) : target, capture, view);
+	return assertNoSymlinkPath(root, change.kind === "symlink" ? path.dirname(target) : target, capture, view);
 }
 export async function readRegularState(
 	target: string,
@@ -9732,6 +9729,46 @@ function sameExecutableMode(left: number, right: number): boolean {
 function isExecutableMode(mode: number): boolean {
 	return (mode & 0o111) !== 0;
 }
+const nativeBarrierRequest = Buffer.allocUnsafe(16);
+const nativeRenameBuffer = Buffer.allocUnsafe(8192);
+function fdMountId(fd: number): bigint | undefined {
+	if (!nativeFilesystem) return undefined;
+	nativeBarrierRequest.writeInt32LE(fd, 0);
+	nativeBarrierRequest.writeUInt32LE(2, 4);
+	return nativeFilesystem(-20, nativeBarrierRequest) === 1 ? nativeBarrierRequest.readBigUInt64LE(8) : undefined;
+}
+function nativeRenameNoReplace(source: string, target: string): number | undefined {
+	if (!nativeFilesystem) return undefined;
+	const srcBytes = Buffer.byteLength(source);
+	const dstBytes = Buffer.byteLength(target);
+	const total = 6 + srcBytes + dstBytes;
+	const record =
+		total <= nativeRenameBuffer.length ? nativeRenameBuffer.subarray(0, total) : Buffer.allocUnsafe(total);
+	record.writeUInt32LE(srcBytes, 0);
+	record.write(source, 4, srcBytes, "utf8");
+	record[4 + srcBytes] = 0;
+	record.write(target, 5 + srcBytes, dstBytes, "utf8");
+	record[5 + srcBytes + dstBytes] = 0;
+	return nativeFilesystem(-21, record);
+}
+async function publishNewFile(temporary: string, target: string, onPublished: () => void): Promise<void> {
+	if (process.platform === "linux" && nativeFilesystem) {
+		const rc = nativeRenameNoReplace(temporary, target);
+		if (rc === 0) {
+			onPublished();
+			return;
+		}
+		if (rc !== undefined && rc < 0) {
+			const code = getSystemErrorName(rc);
+			if (code !== "EBADF" && code !== "ENOSYS" && code !== "EINVAL") {
+				throw Object.assign(new Error(`sandbox commit target could not be created: ${target}: ${code}`), { code });
+			}
+		}
+	}
+	await link(temporary, target);
+	onPublished();
+	await unlink(temporary);
+}
 function directSyncContent(
 	content: ContentVersion,
 	maxBytes: number,
@@ -9764,8 +9801,8 @@ function writeExclusiveDirectSync(
 		}
 		if (options?.chmod && mode !== undefined) fchmodSync(fd, mode);
 		if (options?.syncBarriers) {
-			const covered = options.syncBarriers.size > 0 && options.syncBarriers.has(fstatSync(fd, { bigint: true }).dev);
-			if (!covered) fsyncSync(fd);
+			const mntId = options.syncBarriers.size > 0 ? fdMountId(fd) : undefined;
+			if (mntId === undefined || !options.syncBarriers.has(mntId)) fsyncSync(fd);
 		}
 		closed = true;
 		closeSync(fd);
@@ -9783,24 +9820,24 @@ async function stageAtomicWrite(
 	mode: number | undefined,
 	stagingDirectory: string,
 	syncBarriers?: ReadonlyMap<bigint, number>,
-	ownedFiles?: Set<string>,
+	onCreated?: (temporary: string) => void,
 ): Promise<string> {
 	const temporary = path.join(stagingDirectory, `${SANDBOX_STAGING_FILE_PREFIX}${randomUUID()}.tmp`);
 	const fileMode = process.platform === "win32" ? undefined : mode;
 	const handle = await open(temporary, "wx", fileMode ?? 0o600);
-	ownedFiles?.add(temporary);
+	onCreated?.(temporary);
 	let closed = false;
 	try {
 		await writeContent(handle, content);
 		if (fileMode !== undefined) await handle.chmod(fileMode);
-		const covered = Boolean(syncBarriers?.size && syncBarriers.has((await handle.stat({ bigint: true })).dev));
-		if (!covered) await handle.sync();
+		const mntId = syncBarriers?.size ? fdMountId(handle.fd) : undefined;
+		if (mntId === undefined || !syncBarriers?.has(mntId)) await handle.sync();
 		closed = true;
 		await handle.close();
 		return temporary;
 	} catch (error) {
 		if (!closed) await handle.close().catch(() => undefined);
-		if (!ownedFiles) await rm(temporary, { force: true }).catch(() => undefined);
+		if (!onCreated) await rm(temporary, { force: true }).catch(() => undefined);
 		throw error;
 	}
 }
@@ -9809,16 +9846,23 @@ export async function createParentDirectories(
 	target: string,
 	view: FilesystemReadView,
 	created?: string[],
-	ensured?: Set<string>,
+	startAt?: string,
 ): Promise<void> {
 	const root = path.resolve(sourceRoot);
 	const parent = path.dirname(path.resolve(target));
 	const relative = relativeFilesystemPath(root, parent);
 	if (relative === undefined) throw new Error(`sandbox commit path escapes workspace: ${target}`);
+	const start = startAt !== undefined ? path.resolve(startAt) : undefined;
+	if (start !== undefined && !containsFilesystemPath(root, start))
+		throw new Error(`sandbox commit path escapes workspace: ${startAt}`);
 	let current = root;
+	let creating = start === undefined;
 	for (const segment of relative.split(path.sep).filter(Boolean)) {
 		current = path.join(current, segment);
-		if (ensured?.has(current)) continue; // This commit made or found it real; each change's own path check precedes this.
+		if (!creating) {
+			if (current !== start) continue;
+			creating = true;
+		}
 		try {
 			await mkdir(current);
 			created?.push(current);
@@ -9829,7 +9873,6 @@ export async function createParentDirectories(
 				throw new Error(`sandbox commit parent is not a real directory: ${current}`, { cause: error });
 			}
 		}
-		ensured?.add(current);
 	}
 }
 /** Give files back the modification times their producers left, which later readers may have observed. Node sets only

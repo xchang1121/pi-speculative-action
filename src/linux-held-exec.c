@@ -714,26 +714,65 @@ static napi_value startup_bridge(napi_env env, napi_callback_info info) {
       }
     } else if (operation == -20) {
       uint32_t fields[2];
-      if (length != sizeof(fields))
+      if (length != 16)
         return NULL;
       memcpy(fields, bytes, sizeof(fields));
       int32_t target_fd = (int32_t)le32toh(fields[0]);
       uint32_t mode = le32toh(fields[1]);
-      if (mode == 0) {
-        struct statfs sfs;
-        if (fstatfs(target_fd, &sfs) < 0)
-          value = -1;
-        else
-          value = (sfs.f_type == EXT4_SUPER_MAGIC || sfs.f_type == XFS_SUPER_MAGIC ||
-                   sfs.f_type == BTRFS_SUPER_MAGIC || sfs.f_type == F2FS_SUPER_MAGIC)
-                      ? 1
-                      : 0;
+      if (mode == 0 || mode == 2) {
+        if (mode == 0) {
+          struct statfs sfs;
+          if (fstatfs(target_fd, &sfs) < 0) {
+            value = -1;
+            goto op20_done;
+          }
+          if (sfs.f_type != EXT4_SUPER_MAGIC && sfs.f_type != XFS_SUPER_MAGIC &&
+              sfs.f_type != BTRFS_SUPER_MAGIC && sfs.f_type != F2FS_SUPER_MAGIC) {
+            value = 0;
+            goto op20_done;
+          }
+        }
+#ifdef STATX_MNT_ID
+        struct statx stx;
+        if (statx(target_fd, "", AT_EMPTY_PATH | AT_STATX_SYNC_AS_STAT, STATX_MNT_ID, &stx) < 0) {
+          value = (errno == ENOSYS) ? 0 : -1;
+        } else if (!(stx.stx_mask & STATX_MNT_ID)) {
+          value = 0;
+        } else {
+          uint64_t mnt_id = htole64((uint64_t)stx.stx_mnt_id);
+          memcpy((char *)bytes + 8, &mnt_id, sizeof(mnt_id));
+          value = 1;
+        }
+#else
+        value = 0;
+#endif
       } else if (mode == 1) {
         value = syncfs(target_fd);
       } else {
         errno = EINVAL;
         value = -1;
       }
+op20_done:;
+    } else if (operation == -21) {
+      uint32_t src_len;
+      if (length < 8)
+        return NULL;
+      memcpy(&src_len, bytes, sizeof(src_len));
+      src_len = le32toh(src_len);
+      if (src_len == 0 || (size_t)src_len + 6 > length)
+        return NULL;
+      const char *src = (const char *)bytes + 4;
+      const char *dst = src + src_len + 1;
+      size_t dst_len = length - 4 - src_len - 2;
+      if (dst_len == 0 || src[src_len] != '\0' || dst[dst_len] != '\0' ||
+          strnlen(src, src_len) != src_len || strnlen(dst, dst_len) != dst_len)
+        return NULL;
+#ifdef RENAME_NOREPLACE
+      value = renameat2(AT_FDCWD, src, AT_FDCWD, dst, RENAME_NOREPLACE);
+#else
+      errno = ENOSYS;
+      value = -1;
+#endif
     } else if (operation == -15) {
       if (length <= sizeof(struct pi_domain_packet) ||
           strnlen((char *)bytes + sizeof(struct pi_domain_packet),

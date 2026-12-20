@@ -1764,7 +1764,7 @@ export async function assertNoSymlinkPath(
 	target: string,
 	capture?: typeof captureFilesystemEntry,
 	view?: FilesystemReadView,
-): Promise<void> {
+): Promise<string | undefined> {
 	const resolvedRoot = path.resolve(root);
 	const resolvedTarget = path.resolve(target);
 	if (!containsFilesystemPath(resolvedRoot, resolvedTarget))
@@ -1779,20 +1779,21 @@ export async function assertNoSymlinkPath(
 				fellBack = true;
 				break;
 			}
-			if (!verifyNoSymlinkEntry(resolvedRoot, current, observed.stat)) return;
+			if (!verifyNoSymlinkEntry(resolvedRoot, current, observed.stat)) return current;
 			if (i < components.length) {
 				if (!observed.stat!.isDirectory()) throw new Error("filesystem path component is not a directory");
 				current = path.resolve(current, components[i]!);
 			}
 		}
-		if (!fellBack) return;
+		if (!fellBack) return undefined;
 	}
 	for await (const entry of walkFilesystemPath(resolvedTarget, {
 		start: resolvedRoot,
 		...(capture ? { capture } : view ? { view } : {}),
 	})) {
-		if (!verifyNoSymlinkEntry(resolvedRoot, entry.path, entry.info)) break;
+		if (!verifyNoSymlinkEntry(resolvedRoot, entry.path, entry.info)) return entry.path;
 	}
+	return undefined;
 }
 /** Publish an owned JSON stage without deleting the previous snapshot on failure. */
 export async function writeJsonFile(

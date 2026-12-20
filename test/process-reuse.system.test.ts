@@ -425,7 +425,7 @@ test("keeps lookup errno, cwd and the forked child's exit proof in one journal",
 	expect(complete.taints).not.toContain("ipc");
 	expect(complete.paths).toEqual(expect.arrayContaining([
 		{ path: "/work/inside/subdirectory/regular/missing", role: "input", lookupFailure: "ENOTDIR" },
-		{ path: "/work/inside/regular/dst", role: "input", lookupFailure: "ENOTDIR" },
+		{ path: "/work/inside/regular/dst", role: "input", lookupFailure: "ENOTDIR", followSymlinks: false },
 		{ path: "/work/inside/absent", role: "input", lookupFailure: "ENOENT" },
 	]));
 	const root = await directories.create(), resolve = (name: string) => path.join(root, name.slice(1));
