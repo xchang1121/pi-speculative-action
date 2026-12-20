@@ -75,6 +75,7 @@ import type {
 } from "./execution-world.ts";
 import {
 	EffectCommit,
+	EffectCommitFailure,
 	effectCommitFailure,
 	isPoisonedEffectCommit,
 	WORKSPACE_PATH_MUTATION_EFFECTS,
@@ -2856,7 +2857,7 @@ export class WorkspaceSandboxService {
 							new Error(`inputs changed while acquiring commit locks: ${continuityFailure}`),
 							"recoverable",
 						);
-					const staged = new Map<SandboxFileChange, string>();
+					const staged = new Map<SandboxFileChange, BoundRelativeEntry>();
 					const syncBarriers = new Map<bigint, number>();
 					const rootBindings = new Map<string, CommitRootBinding>();
 					const descriptors = new Map<SandboxFileChange, FileHandle>();
@@ -2865,7 +2866,15 @@ export class WorkspaceSandboxService {
 						RegularFileState | SandboxDirectoryState | SandboxSymlinkState | undefined
 					>();
 					const applied: SandboxWorkspaceChange[] = [];
-					const createdDirectories: string[] = [];
+					const createdDirectories: BoundRelativeEntry[] = [];
+					const recordStaged = (change: SandboxFileChange, temporary: string) => {
+						const root = path.resolve(change.root);
+						staged.set(change, {
+							root,
+							relative: relativeFilesystemPath(root, temporary) ?? "",
+							target: temporary,
+						});
+					};
 					const objects = new Map<
 						string,
 						{
@@ -2912,7 +2921,9 @@ export class WorkspaceSandboxService {
 					let hadStaged = false;
 					let committed = false;
 					let rootBindingBroken = false;
-					let commitFailure: unknown;
+					let pendingFailure:
+						| { readonly cause: unknown; readonly disposition: "recoverable" | "poisoned"; readonly message?: string }
+						| undefined;
 					const hasTransactionSideEffects = () =>
 						nativeStarted || applied.length > 0 || createdDirectories.length > 0 || hadStaged;
 					const findBrokenRootBinding = (): string | undefined => {
@@ -2927,26 +2938,22 @@ export class WorkspaceSandboxService {
 						}
 						return undefined;
 					};
+					const checkRootBroken = (): boolean => {
+						if (!rootBindingBroken && rootBindings.size > 0 && findBrokenRootBinding() !== undefined)
+							rootBindingBroken = true;
+						return rootBindingBroken;
+					};
 					const assertRootBindings = () => {
 						if (!rootBindings.size) return;
 						const moved = findBrokenRootBinding();
 						if (moved !== undefined) {
 							rootBindingBroken = true;
-							throw effectCommitFailure(
-								new Error(`sandbox commit root binding changed: ${moved}`),
-								hasTransactionSideEffects() ? "poisoned" : "recoverable",
-							);
+							throw new RootBindingLostError(`sandbox commit root binding changed: ${moved}`);
 						}
 					};
 					const assertRollbackRootBound = () => {
-						if (rootBindingBroken)
+						if (checkRootBroken())
 							throw new RootBindingLostError("sandbox commit root binding changed during rollback");
-						if (!rootBindings.size) return;
-						const moved = findBrokenRootBinding();
-						if (moved !== undefined) {
-							rootBindingBroken = true;
-							throw new RootBindingLostError(`sandbox commit root binding changed during rollback: ${moved}`);
-						}
 					};
 					let useRootPublish = process.platform === "linux" && Boolean(nativeFilesystem);
 					try {
@@ -3236,7 +3243,7 @@ export class WorkspaceSandboxService {
 									hadStaged = true;
 									const temporary = path.join(stagingDir, `${SANDBOX_STAGING_FILE_PREFIX}${randomUUID()}.tmp`);
 									writeExclusiveDirectSync(temporary, stageMode, change.after!, stageScratch, {
-										onCreated: () => staged.set(change, temporary),
+										onCreated: () => recordStaged(change, temporary),
 										chmod: true,
 										syncBarriers,
 									});
@@ -3251,13 +3258,13 @@ export class WorkspaceSandboxService {
 							hadStaged = true;
 							await mapFilesystem(asyncStage, async ({ change, stagingDir, stageMode }) => {
 								await stageAtomicWrite(change.after!, stageMode, stagingDir, syncBarriers, (temporary) =>
-									staged.set(change, temporary),
+									recordStaged(change, temporary),
 								);
 							});
 						}
 						assertRootBindings();
 						await restoreModifiedTimes(
-							[...staged].map(([change, temporary]) => [temporary, change.afterModified]),
+							[...staged].map(([change, entry]) => [entry.target, change.afterModified]),
 						);
 						if (syncBarriers.size > 0) {
 							for (const barrierFd of syncBarriers.values()) {
@@ -3274,13 +3281,13 @@ export class WorkspaceSandboxService {
 								const group = objects.get(`${Number(reference.before)}:${reference.path}`)!;
 								const sourceState = baselines.get(group.source) as RegularFileState | undefined;
 								if (isSameExistingObject(change)) continue;
-								const source = reference.before ? reference.path : staged.get(group.source)!;
+								const source = reference.before ? reference.path : staged.get(group.source)!.target;
 								const linkDir = change.before !== undefined ? path.dirname(change.target) : change.root;
 								const temporary = path.join(linkDir, `${SANDBOX_STAGING_FILE_PREFIX}${randomUUID()}.tmp`);
 								hadStaged = true;
 								if (reference.before) nativeStarted = true;
 								await link(source, temporary);
-								staged.set(change, temporary);
+								recordStaged(change, temporary);
 								if (reference.before) {
 									const linked = await view.stat(temporary);
 									if (linked.dev !== sourceState!.identity!.dev || linked.ino !== sourceState!.identity!.ino)
@@ -3367,38 +3374,94 @@ export class WorkspaceSandboxService {
 								assertRootBindings();
 							}
 							if (useRootPublish) {
-								if (change.kind === "directory" && change.after && !change.before) {
-									const mode = change.operation === "mkdir" ? 0o777 : (change.after.mode & 0o777) | 0x10000;
-									if (tryRootPublish(change, 2, mode, "") === "done") {
+								const entry: BoundRelativeEntry = {
+									root: path.resolve(change.root),
+									relative: change.resource,
+									target: change.target,
+								};
+								if (change.kind === "directory") {
+									if (!change.after) {
+										await removeAtBoundRoot(rootBindings, entry, {
+											isDir: true,
+											requireRegular: false,
+											allowMissing: false,
+											checkRootBroken,
+											fallbackRemove: () => rmdir(change.target),
+											label: "sandbox commit rmdir failed",
+										});
 										applied.push(change);
 										continue;
 									}
-								} else if (change.kind === "symlink" && change.after && !change.before) {
-									if (tryRootPublish(change, 3, 0, change.after.target) === "done") {
+									if (!change.before) {
+										const mode = change.operation === "mkdir" ? 0o777 : (change.after.mode & 0o777) | 0x10000;
+										if (tryRootPublish(change, 2, mode, "") === "done") {
+											applied.push(change);
+											continue;
+										}
+									}
+								} else if (change.kind === "symlink") {
+									if (!change.after) {
+										const removed = await removeAtBoundRoot(rootBindings, entry, {
+											isDir: false,
+											requireRegular: false,
+											allowMissing: true,
+											checkRootBroken,
+											fallbackRemove: () => unlink(change.target),
+											label: "sandbox commit symlink unlink failed",
+										});
+										if (removed === "removed" && change.before !== undefined) applied.push(change);
+										continue;
+									}
+									if (!change.before && tryRootPublish(change, 3, 0, change.after.target) === "done") {
 										applied.push(change);
 										continue;
 									}
 								} else if (isSandboxFileChange(change) && !change.operation) {
 									if (change.object && !staged.has(change)) continue;
-									const temporary = staged.get(change);
-									if (temporary) {
+									const stagedEntry = staged.get(change);
+									if (stagedEntry) {
 										const op: 0 | 1 = change.before === undefined ? 0 : 1;
-										if (tryRootPublish(change, op, 0, temporary) === "done") {
+										if (tryRootPublish(change, op, 0, stagedEntry.target) === "done") {
 											staged.delete(change);
 											applied.push(change);
 											continue;
 										}
+									} else {
+										await removeAtBoundRoot(rootBindings, entry, {
+											isDir: false,
+											requireRegular: true,
+											allowMissing: true,
+											checkRootBroken,
+											fallbackRemove: () => rm(change.target, { force: true }),
+											label: "sandbox commit file delete failed",
+										});
+										if (change.before !== undefined) applied.push(change);
+										continue;
 									}
 								}
 							}
 							if (rootBindings.size > 0) assertRootBindings();
 							needsRootRecheck = true;
 							const firstMissing = await assertCommitTarget(change, undefined, view);
-							const ensureParents = () =>
-								firstMissing !== undefined &&
-								(change.kind === "symlink" || firstMissing !== path.resolve(change.target))
-									? createParentDirectories(change.root, change.target, view, createdDirectories, firstMissing)
-									: Promise.resolve();
+							const ensureParents = async () => {
+								if (
+									firstMissing === undefined ||
+									(change.kind !== "symlink" && firstMissing === path.resolve(change.target))
+								)
+									return;
+								const added: string[] = [];
+								try {
+									await createParentDirectories(change.root, change.target, view, added, firstMissing);
+								} finally {
+									const resolvedRoot = path.resolve(change.root);
+									for (const dir of added)
+										createdDirectories.push({
+											root: resolvedRoot,
+											relative: relativeFilesystemPath(resolvedRoot, dir) ?? "",
+											target: dir,
+										});
+								}
+							};
 							if (change.kind === "directory") {
 								if (!change.after) {
 									await rmdir(change.target);
@@ -3450,7 +3513,7 @@ export class WorkspaceSandboxService {
 								await writeContent(descriptor, change.after!, change.before);
 								continue;
 							}
-							const temporary = staged.get(change);
+							const temporary = staged.get(change)?.target;
 							if (temporary) {
 								await ensureParents();
 								if (change.before === undefined) {
@@ -3518,77 +3581,62 @@ export class WorkspaceSandboxService {
 							if (retain) directoryBytes += bytes;
 							inputs.set(change.target, { names: retain ? names : undefined });
 						}
-						try {
-							await view.verify();
-							assertRootBindings();
-						} catch (error) {
-							throw effectCommitFailure(error, hasTransactionSideEffects() ? "poisoned" : "recoverable");
-						}
+						await view.verify();
+						assertRootBindings();
 						committed = true;
 					} catch (error) {
 						inputs?.clear();
-						if (!rootBindingBroken && rootBindings.size > 0 && findBrokenRootBinding() !== undefined)
-							rootBindingBroken = true;
+						checkRootBroken();
 						if (
 							nativeStarted ||
 							(rootBindingBroken && hasTransactionSideEffects()) ||
 							isPoisonedEffectCommit(error) ||
 							applied.some((change) => isSandboxFileChange(change) && (change.operation || change.aliases))
 						) {
-							commitFailure = effectCommitFailure(
-								error,
-								"poisoned",
-								rootBindingBroken
+							pendingFailure = {
+								cause: error,
+								disposition: "poisoned",
+								message: rootBindingBroken
 									? "sandbox commit root binding changed after writes began; effects cannot be safely rolled back"
 									: "native file write began; its effects cannot be safely replayed or rolled back",
-							);
-							throw commitFailure;
-						}
-						try {
-							await restoreChanges(applied, baselines, view, contents, {
-								bindings: rootBindings,
-								assertBound: assertRollbackRootBound,
-								isBroken: () => rootBindingBroken,
-							});
-							for (const directory of [...new Set(createdDirectories)].sort(
-								(left, right) => right.length - left.length,
-							)) {
-								assertRollbackRootBound();
-								const bound = matchRootBindingPath(rootBindings, directory);
-								if (bound) {
-									const res = nativePublishAtRoot(bound.binding.fd, 5, 0, bound.split.parent, bound.split.base, "");
-									if (res && res.rc === 0) continue;
-									if (
-										res &&
-										getSystemErrorName(res.rc) === "ENOENT" &&
-										!rootBindingBroken &&
-										findBrokenRootBinding() === undefined
-									)
-										continue;
-									throw new Error(
-										`sandbox root-bound rollback rmdir failed: ${directory}${res ? `: ${getSystemErrorName(res.rc)}` : ""}`,
-									);
-								}
-								try {
-									await rmdir(directory);
-								} catch (rmError) {
-									if (!isMissing(rmError)) throw rmError;
+							};
+						} else if (applied.length === 0 && createdDirectories.length === 0) {
+							pendingFailure = { cause: error, disposition: "recoverable" };
+						} else {
+							try {
+								await restoreChanges(applied, baselines, view, contents, {
+									bindings: rootBindings,
+									assertBound: assertRollbackRootBound,
+									checkBroken: checkRootBroken,
+								});
+								const seenDirs = new Set<string>();
+								for (const entry of [...createdDirectories].sort(
+									(left, right) => right.target.length - left.target.length,
+								)) {
+									if (seenDirs.has(entry.target)) continue;
+									seenDirs.add(entry.target);
 									assertRollbackRootBound();
+									await removeAtBoundRoot(rootBindings, entry, {
+										isDir: true,
+										requireRegular: false,
+										allowMissing: true,
+										checkRootBroken,
+										fallbackRemove: () => rmdir(entry.target),
+										label: "sandbox rollback rmdir failed",
+									});
 								}
+								assertRollbackRootBound();
+								pendingFailure = { cause: error, disposition: "recoverable" };
+							} catch (rollbackError) {
+								pendingFailure = {
+									cause: new AggregateError([error, rollbackError], "sandbox commit and rollback both failed", {
+										cause: error,
+									}),
+									disposition: "poisoned",
+									message: "sandbox commit failed and the original workspace could not be fully restored",
+								};
 							}
-							assertRollbackRootBound();
-						} catch (rollbackError) {
-							commitFailure = effectCommitFailure(
-								new AggregateError([error, rollbackError], "sandbox commit and rollback both failed", {
-									cause: error,
-								}),
-								"poisoned",
-								"sandbox commit failed and the original workspace could not be fully restored",
-							);
-							throw commitFailure;
 						}
-						commitFailure = effectCommitFailure(error, "recoverable");
-						throw commitFailure;
 					} finally {
 						for (const barrierFd of syncBarriers.values()) {
 							try {
@@ -3599,66 +3647,77 @@ export class WorkspaceSandboxService {
 						const closed = await Promise.allSettled(
 							[...descriptors.values()].map((descriptor) => descriptor.close()),
 						);
-						if (!rootBindingBroken && rootBindings.size > 0 && findBrokenRootBinding() !== undefined)
-							rootBindingBroken = true;
+						checkRootBroken();
 						let stagingCleanupError: unknown;
 						if (staged.size > 0) {
 							try {
-								await settleFilesystem([...staged], async ([change, temporary]) => {
-									await unlinkStagedFile(
-										rootBindings,
-										path.resolve(change.root),
-										temporary,
-										() => {
-											if (!rootBindingBroken && rootBindings.size > 0 && findBrokenRootBinding() !== undefined)
-												rootBindingBroken = true;
-											return rootBindingBroken;
-										},
-									);
+								await settleFilesystem([...staged], async ([change, entry]) => {
+									await removeAtBoundRoot(rootBindings, entry, {
+										isDir: false,
+										requireRegular: true,
+										allowMissing: true,
+										checkRootBroken,
+										fallbackRemove: () => rm(entry.target, { force: true }),
+										label: "sandbox staging cleanup failed",
+									});
 									staged.delete(change);
 								});
 							} catch (cleanupError) {
 								stagingCleanupError = cleanupError;
 							}
 						}
-						if (!rootBindingBroken && rootBindings.size > 0 && findBrokenRootBinding() !== undefined)
-							rootBindingBroken = true;
+						checkRootBroken();
 						for (const { fd } of rootBindings.values()) {
 							try {
 								closeSync(fd);
 							} catch {}
 						}
 						rootBindings.clear();
+						const closeFailure = closed.find((result) => result.status === "rejected");
 						if (stagingCleanupError !== undefined)
-							throw effectCommitFailure(
-								commitFailure !== undefined
-									? new AggregateError(
-											[commitFailure, stagingCleanupError],
-											"sandbox commit and staging cleanup both failed",
-											{ cause: commitFailure },
-										)
-									: stagingCleanupError,
+							throw new EffectCommitFailure(
 								"poisoned",
 								"sandbox staging cleanup failed; temporary workspace files may remain",
+								pendingFailure !== undefined
+									? new AggregateError(
+											[pendingFailure.cause, stagingCleanupError],
+											"sandbox commit and staging cleanup both failed",
+											{ cause: pendingFailure.cause },
+										)
+									: stagingCleanupError,
 							);
-						if (
-							!committed &&
-							rootBindingBroken &&
-							hasTransactionSideEffects() &&
-							(commitFailure === undefined || !isPoisonedEffectCommit(commitFailure))
-						)
-							throw effectCommitFailure(
-								commitFailure ?? new Error("sandbox commit root binding changed before transaction finalization"),
+						if (!committed && rootBindingBroken && hasTransactionSideEffects())
+							throw new EffectCommitFailure(
 								"poisoned",
-								"sandbox commit root binding changed during transaction teardown; effects cannot be safely retried",
+								pendingFailure?.disposition === "poisoned" && pendingFailure.message
+									? pendingFailure.message
+									: "sandbox commit root binding changed during transaction teardown; effects cannot be safely retried",
+								pendingFailure?.cause ??
+									new Error("sandbox commit root binding changed before transaction finalization"),
 							);
-						const failure = closed.find((result) => result.status === "rejected");
-						if (failure)
-							throw effectCommitFailure(
-								failure.reason,
+						if (closeFailure)
+							throw new EffectCommitFailure(
 								"poisoned",
 								"native file descriptor cleanup failed; completion is unknown",
+								pendingFailure !== undefined
+									? new AggregateError(
+											[pendingFailure.cause, closeFailure.reason],
+											"sandbox commit and descriptor cleanup both failed",
+											{ cause: pendingFailure.cause },
+										)
+									: closeFailure.reason,
 							);
+						if (pendingFailure !== undefined) {
+							if (pendingFailure.disposition === "poisoned")
+								throw isPoisonedEffectCommit(pendingFailure.cause)
+									? pendingFailure.cause
+									: new EffectCommitFailure(
+											"poisoned",
+											pendingFailure.message ?? errorMessage(pendingFailure.cause),
+											pendingFailure.cause,
+										);
+							throw effectCommitFailure(pendingFailure.cause, "recoverable", pendingFailure.message);
+						}
 					}
 					if (inputs)
 						for (const change of changes)
@@ -9893,53 +9952,66 @@ interface CommitRootBinding {
 	readonly dev: bigint;
 	readonly ino: bigint;
 }
+interface BoundRelativeEntry {
+	readonly root: string;
+	readonly relative: string;
+	readonly target: string;
+}
 interface RollbackRootGuard {
 	readonly bindings: ReadonlyMap<string, CommitRootBinding>;
 	readonly assertBound: () => void;
-	readonly isBroken: () => boolean;
+	readonly checkBroken: () => boolean;
 }
 class RootBindingLostError extends Error {}
-function matchRootBindingPath(
+async function removeAtBoundRoot(
 	bindings: ReadonlyMap<string, CommitRootBinding>,
-	targetPath: string,
-): { readonly binding: CommitRootBinding; readonly split: { readonly parent: string; readonly base: string } } | undefined {
-	let bestRootLength = -1;
-	let matched:
-		| { readonly binding: CommitRootBinding; readonly split: { readonly parent: string; readonly base: string } }
-		| undefined;
-	for (const [resolvedRoot, binding] of bindings) {
-		if (resolvedRoot.length <= bestRootLength) continue;
-		const rel = relativeFilesystemPath(resolvedRoot, targetPath);
-		const split = rel ? splitRelativePublishPath(rel) : undefined;
-		if (split) {
-			bestRootLength = resolvedRoot.length;
-			matched = { binding, split };
+	entry: BoundRelativeEntry,
+	options: {
+		readonly isDir: boolean;
+		readonly requireRegular: boolean;
+		readonly allowMissing: boolean;
+		readonly checkRootBroken: () => boolean;
+		readonly fallbackRemove: () => Promise<void>;
+		readonly label: string;
+	},
+): Promise<"removed" | "missing"> {
+	const binding = bindings.get(entry.root);
+	const split = binding ? splitRelativePublishPath(entry.relative) : undefined;
+	if (binding && split) {
+		const res = nativePublishAtRoot(
+			binding.fd,
+			options.isDir ? 5 : 4,
+			options.requireRegular ? 1 : 0,
+			split.parent,
+			split.base,
+			"",
+		);
+		if (res && res.rc === 0) return "removed";
+		if (res) {
+			const code = getSystemErrorName(res.rc);
+			if (code === "ENOENT" && options.allowMissing && !options.checkRootBroken()) return "missing";
+			if (code === "ELOOP")
+				throw new Error(`sandbox path contains symlink: ${slash(entry.relative)}`);
+			if (code === "EXDEV")
+				throw new Error(`sandbox commit path escapes workspace: ${entry.relative}`);
+			throw Object.assign(new Error(`${options.label}: ${entry.target}: ${code}`), { code });
 		}
 	}
-	return matched;
-}
-async function unlinkStagedFile(
-	bindings: ReadonlyMap<string, CommitRootBinding>,
-	resolvedRoot: string,
-	temporary: string,
-	isRootBroken: () => boolean,
-): Promise<void> {
-	const binding = bindings.get(resolvedRoot);
-	const rel = binding ? relativeFilesystemPath(resolvedRoot, temporary) : undefined;
-	const split = rel ? splitRelativePublishPath(rel) : undefined;
-	if (binding && split) {
-		const res = nativePublishAtRoot(binding.fd, 4, 0, split.parent, split.base, "");
-		if (res && res.rc === 0) return;
-		if (res && getSystemErrorName(res.rc) === "ENOENT" && !isRootBroken()) return;
-		throw new Error(
-			`sandbox root-bound staging cleanup failed: ${temporary}${res ? `: ${getSystemErrorName(res.rc)}` : ""}`,
-		);
+	if (options.checkRootBroken())
+		throw new RootBindingLostError(`${options.label}: root binding changed before path removal`);
+	try {
+		await options.fallbackRemove();
+	} catch (error) {
+		if (options.allowMissing && isMissing(error)) {
+			if (options.checkRootBroken())
+				throw new RootBindingLostError(`${options.label}: root binding changed during removal`);
+			return "missing";
+		}
+		throw error;
 	}
-	if (isRootBroken())
-		throw new Error("sandbox commit root binding changed before staging cleanup; refusing path-based removal");
-	await rm(temporary, { force: true });
-	if (isRootBroken())
-		throw new Error("sandbox commit root binding changed during staging cleanup");
+	if (options.checkRootBroken())
+		throw new RootBindingLostError(`${options.label}: root binding changed during removal`);
+	return "removed";
 }
 async function restoreChanges(
 	changes: readonly SandboxWorkspaceChange[],
@@ -9949,20 +10021,21 @@ async function restoreChanges(
 	rootGuard?: RollbackRootGuard,
 ): Promise<void> {
 	const checkRoot = () => rootGuard?.assertBound();
-	const unlinkAtBoundRoot = async (change: SandboxWorkspaceChange, isDir: boolean) => {
+	const checkBroken = () => rootGuard?.checkBroken() ?? false;
+	const removeChangeTarget = async (change: SandboxWorkspaceChange, isDir: boolean, requireRegular: boolean) => {
 		checkRoot();
-		const binding = rootGuard?.bindings.get(path.resolve(change.root));
-		const split = binding ? splitRelativePublishPath(change.resource) : undefined;
-		if (binding && split) {
-			const res = nativePublishAtRoot(binding.fd, isDir ? 5 : 4, 0, split.parent, split.base, "");
-			if (!res || res.rc !== 0)
-				throw new Error(
-					`sandbox root-bound rollback ${isDir ? "rmdir" : "unlink"} failed: ${change.resource}${res ? `: ${getSystemErrorName(res.rc)}` : ""}`,
-				);
-			checkRoot();
-			return;
-		}
-		await (isDir ? rmdir(change.target) : unlink(change.target));
+		await removeAtBoundRoot(
+			rootGuard?.bindings ?? new Map(),
+			{ root: path.resolve(change.root), relative: change.resource, target: change.target },
+			{
+				isDir,
+				requireRegular,
+				allowMissing: false,
+				checkRootBroken: checkBroken,
+				fallbackRemove: () => (isDir ? rmdir(change.target) : unlink(change.target)),
+				label: `sandbox rollback ${isDir ? "rmdir" : "unlink"} failed`,
+			},
+		);
 		checkRoot();
 	};
 	const errors: unknown[] = [];
@@ -9975,7 +10048,7 @@ async function restoreChanges(
 			if (change.kind === "directory") {
 				const directory = baseline as SandboxDirectoryState | undefined;
 				if (!directory) {
-					await unlinkAtBoundRoot(change, true);
+					await removeChangeTarget(change, true, false);
 				} else if (!change.after) {
 					await createParentDirectories(change.root, change.target, view);
 					checkRoot();
@@ -9999,7 +10072,7 @@ async function restoreChanges(
 					checkRoot();
 					if (!current || current.target !== change.after?.target)
 						throw new Error(`sandbox rollback target changed: ${change.resource}`);
-					await unlinkAtBoundRoot(change, false);
+					await removeChangeTarget(change, false, false);
 				} else {
 					await createParentDirectories(change.root, change.target, view);
 					checkRoot();
@@ -10022,7 +10095,7 @@ async function restoreChanges(
 				checkRoot();
 				if (!current || !sameContent(current.content, change.after))
 					throw new Error(`sandbox rollback target changed: ${change.resource}`);
-				await unlinkAtBoundRoot(change, false);
+				await removeChangeTarget(change, false, true);
 			} else {
 				const temporary = await stageAtomicWrite(file.content, file.mode, change.root);
 				let published = false;
@@ -10044,21 +10117,28 @@ async function restoreChanges(
 					checkRoot();
 				} finally {
 					if (!published) {
-						if (rootGuard) {
-							await unlinkStagedFile(rootGuard.bindings, path.resolve(change.root), temporary, () => {
-								try {
-									rootGuard.assertBound();
-								} catch {}
-								return rootGuard.isBroken();
-							});
-						} else {
-							await rm(temporary, { force: true });
-						}
+						const resolvedRoot = path.resolve(change.root);
+						await removeAtBoundRoot(
+							rootGuard?.bindings ?? new Map(),
+							{
+								root: resolvedRoot,
+								relative: relativeFilesystemPath(resolvedRoot, temporary) ?? "",
+								target: temporary,
+							},
+							{
+								isDir: false,
+								requireRegular: true,
+								allowMissing: true,
+								checkRootBroken: checkBroken,
+								fallbackRemove: () => rm(temporary, { force: true }),
+								label: "sandbox rollback staging cleanup failed",
+							},
+						);
 					}
 				}
 			}
 		} catch (error) {
-			if (error instanceof RootBindingLostError || rootGuard?.isBroken()) throw error;
+			if (error instanceof RootBindingLostError || checkBroken()) throw error;
 			errors.push(error);
 		}
 	}
@@ -10076,7 +10156,7 @@ async function restoreChanges(
 			if (!sameSandboxState(current, baseline))
 				throw new Error(`sandbox rollback did not restore: ${change.resource}`);
 		} catch (error) {
-			if (error instanceof RootBindingLostError || rootGuard?.isBroken()) throw error;
+			if (error instanceof RootBindingLostError || checkBroken()) throw error;
 			errors.push(error);
 		}
 	}
