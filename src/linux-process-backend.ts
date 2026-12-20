@@ -2084,12 +2084,15 @@ export class LinuxProcessReuseBackend {
 						this.setError(undefined, `actor_whole:${errorMessage(error)}`);
 					}
 				}
-				if (preparedCertificates.length || (hasWorkspaceInputs && files)) {
+				if (hasWorkspaceInputs && files) {
+					await yieldToForeground();
+					await this.publishFileInputs(files, undefined, view);
+				}
+				if (preparedCertificates.length) {
 					await yieldToForeground();
 					let publishedAny = false;
 					const persistCompleted = speculativeConfig().processReuse.persistCompletedCertificates;
 					await this.store.withPublication(async () => {
-						if (hasWorkspaceInputs && files) await this.publishFileInputs(files, undefined, view);
 						for (const item of preparedCertificates) {
 							const journal: OrderedEffectEvent[] = [];
 							await this.appendOutputJournal(journal, item.observation.output ?? []);

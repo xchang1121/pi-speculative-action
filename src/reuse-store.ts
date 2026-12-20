@@ -1942,7 +1942,7 @@ export class ProvenanceCertificateStore {
 	private publishRoot<T>(
 		key: string,
 		references: readonly ArtifactReference[],
-		publish: (database: DatabaseSync) => T | Promise<T>,
+		publish: (database: DatabaseSync) => T,
 	): Promise<T> {
 		return this.exclusive(
 			async (database) => {
@@ -1957,9 +1957,6 @@ export class ProvenanceCertificateStore {
 								code: "ERR_ARTIFACT_LEASE_BUDGET",
 							});
 					}
-				}
-				const result = await publish(database);
-				if (references.length) {
 					await this.artifacts.materialize(references);
 					const verified = this.publication.getStore()?.verifiedSizes;
 					const unverified = verified
@@ -1981,7 +1978,28 @@ export class ProvenanceCertificateStore {
 							verified?.set(this.artifacts.artifactPath(reference.digest), reference.size);
 					}
 				}
-				return result;
+				const pub = this.publication.getStore();
+				if (pub?.active) {
+					const prevPrepared = pub.preparedUpdates.length;
+					const prevCerts = pub.certificateAdditions.length;
+					const prevDeleted = pub.certificateDeleted;
+					database.exec("SAVEPOINT pi_publish_root");
+					try {
+						const result = publish(database);
+						database.exec("RELEASE SAVEPOINT pi_publish_root");
+						return result;
+					} catch (error) {
+						pub.preparedUpdates.length = prevPrepared;
+						pub.certificateAdditions.length = prevCerts;
+						pub.certificateDeleted = prevDeleted;
+						if (database.isTransaction) {
+							database.exec("ROLLBACK TO SAVEPOINT pi_publish_root");
+							database.exec("RELEASE SAVEPOINT pi_publish_root");
+						}
+						throw error;
+					}
+				}
+				return publish(database);
 			},
 			[key, ...references.map((reference) => this.objectKey(this.artifacts.artifactPath(reference.digest)))],
 		);
