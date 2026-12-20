@@ -16,6 +16,7 @@ import {
 	readFileSync,
 	readlinkSync,
 	renameSync,
+	statSync,
 	unlinkSync,
 	utimesSync,
 	writeSync,
@@ -1727,6 +1728,12 @@ export interface SandboxWorkspaceContext {
 	readonly liveSourceIdentity?: (stat: BigIntStats) => BigIntStats | undefined;
 	/** True when this workspace reads an immutable frozen baseline (ThinkFS) rather than live host lower files. */
 	readonly hasFrozenBaseline?: boolean;
+	/** Return the immutable ThinkFS baseline digest for a provably untouched branch executable. */
+	readonly baselineExecutableDigest?: (
+		executablePhysicalPath: string,
+		imageSourcePath?: string,
+		signal?: AbortSignal,
+	) => Promise<Sha256Digest | undefined>;
 	/** Host baseline stats captured when mounting a live lower view, keyed by normalized relative path. */
 	readonly liveOriginal?: ReadonlyMap<string, BigIntStats>;
 	/** Root entry names owned by the isolation substrate and invisible to effect observation. */
@@ -1992,10 +1999,16 @@ function proveThinkfsBaselineDigest(
 	generation: ThinkfsBaselineGeneration,
 	cache: ThinkfsBaselineProofCache,
 	resource: string,
+	signal?: AbortSignal,
 ): Promise<Sha256Digest | undefined> {
+	if (signal?.aborted) return Promise.reject(signal.reason);
 	const norm = normalizeFrozenBaselinePath(resource);
 	const existing = cache.fileDigests.get(norm);
-	if (existing) return existing;
+	if (existing) {
+		if (!signal) return existing;
+		existing.catch(() => undefined);
+		return awaitWithSignal(existing, signal);
+	}
 	const pending = (async (): Promise<Sha256Digest | undefined> => {
 		const entry = await proveThinkfsBaselineEntry(generation, cache, norm, false);
 		if (!entry || entry.kind !== "file") return undefined;
@@ -2016,7 +2029,9 @@ function proveThinkfsBaselineDigest(
 		throw error;
 	});
 	cache.fileDigests.set(norm, pending);
-	return pending;
+	if (!signal) return pending;
+	pending.catch(() => undefined);
+	return awaitWithSignal(pending, signal);
 }
 
 async function readThinkfsBaselineFile(
@@ -2059,6 +2074,7 @@ function createWorkspaceObservation(
 	sourceChanges: (options?: { readonly includeExcluded?: boolean; readonly afterEpoch?: number }) => ResourceChangeSet,
 	contents?: ContentChunkPool,
 ): WorkspaceObservation {
+	const observedAtMs = Date.now();
 	let workspace!: WorkspaceObservation;
 	const readBase = async (resource: string, maxBytes: number) => {
 		if (data.thinkfsBaseline) {
@@ -2296,6 +2312,65 @@ function createWorkspaceObservation(
 				}
 			: undefined,
 		hasFrozenBaseline: Boolean(data.thinkfsBaseline),
+		baselineExecutableDigest:
+			data.thinkfsBaseline && data.metadata && data.overlay
+				? async (
+						executablePhysicalPath: string,
+						imageSourcePath?: string,
+						signal?: AbortSignal,
+					): Promise<Sha256Digest | undefined> => {
+						signal?.throwIfAborted();
+						const rel = relativeFilesystemPath(data.sandboxRoot, executablePhysicalPath);
+						if (!rel || data.baselineFrontier.has(rel)) return undefined;
+						const norm = normalizeFrozenBaselinePath(rel);
+						if (data.baselineFrontier.has(norm)) return undefined;
+						const orig = data.thinkfsBaseline!.cache.original.get(norm);
+						if (!orig?.isFile()) return undefined;
+						let stat: BigIntStats;
+						try {
+							stat = imageSourcePath
+								? statSync(imageSourcePath, { bigint: true })
+								: lstatSync(executablePhysicalPath, { bigint: true });
+						} catch {
+							return undefined;
+						}
+						const overlayDev = BigInt(data.overlay!.device);
+						const expectedIno =
+							("physicalInoByPath" in data.metadata! ? data.metadata!.physicalInoByPath?.get(norm) : undefined) ??
+							orig.ino;
+						if (!stat.isFile() || stat.dev !== overlayDev || stat.ino !== expectedIno) return undefined;
+						const row =
+							"lookupMapping" in data.metadata!
+								? data.metadata!.lookupMapping(stat)
+								: data.metadata!.mappings.get(`${stat.dev}:${stat.ino}`);
+						if (!row) return undefined;
+						const [physical, source] = row;
+						if (
+							!source.isFile() ||
+							source.ino !== orig.ino ||
+							stat.dev !== physical.dev ||
+							stat.ino !== physical.ino ||
+							stat.mode !== physical.mode ||
+							stat.size !== physical.size ||
+							stat.mtimeNs !== physical.mtimeNs ||
+							stat.ctimeNs !== physical.ctimeNs ||
+							!settledFilesystemStat(stat, observedAtMs, data.sandboxRoot)
+						) {
+							return undefined;
+						}
+						try {
+							return await proveThinkfsBaselineDigest(
+								data.thinkfsBaseline!.generation,
+								data.thinkfsBaseline!.cache,
+								norm,
+								signal,
+							);
+						} catch (error) {
+							if (signal?.aborted) throw error;
+							return undefined;
+						}
+					}
+				: undefined,
 		captureChanges: (frontier: readonly string[]) => collectSandboxChanges(workspace, frontier),
 		readBase: async (
 			resource: string,
