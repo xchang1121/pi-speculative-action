@@ -46,7 +46,6 @@ import {
 	type FilesystemReadView,
 	type FilesystemTypeEvidence,
 	mapFilesystem,
-	openFilesystemReadView,
 	readFilesystemDirectory,
 	rememberCapture,
 	rememberDirectoryNames,
@@ -2202,117 +2201,135 @@ async function watchReadonlyFilesystem(
 			failed(error);
 		}
 	};
-	const refresh = (): Promise<void> => {
+	const refresh = (coalesce = false): Promise<void> => {
 		if (stopped) return stopped === "closed" ? Promise.resolve() : Promise.reject(stopped);
-		return (pending ??= (async () => {
-			while (dirty.size && !stopped) {
-				const { maxHistoryEntries: maxWatches, maxTreeEntries: maxEntries } = speculativeConfig().filesystem;
-				const dirtySet = new Set(dirty);
-				const roots: string[] = [];
-				if (dirtySet.has(root)) {
-					roots.push(root);
-				} else {
-					for (const dir of dirtySet) {
-						let covered = false;
-						for (let cur = path.dirname(dir); cur !== dir; ) {
-							if (dirtySet.has(cur)) {
-								covered = true;
-								break;
-							}
-							if (cur === root) break;
-							const parent = path.dirname(cur);
-							if (parent === cur) break;
-							cur = parent;
-						}
-						if (!covered) roots.push(dir);
-					}
+		return (pending ??= (() => {
+			let failedRun = false;
+			return (async () => {
+				if (coalesce) await watcherTurn();
+				if (stopped || !dirty.size) {
+					if (stopped && stopped !== "closed") throw stopped;
+					return;
 				}
-				dirty.clear();
-				await using filesystem = await openFilesystemReadView();
-				const sourceRoot = await filesystem.realpath(root);
-				const seen = new Set<string>();
-				let scanned = 0;
-				for (const subtree of roots) {
-					if (stopped) break;
-					const paths = [subtree];
-					for (let cursor = 0; cursor < paths.length && !stopped; cursor++) {
-						if (scanned > 0 && scanned % WATCH_SCAN_YIELD_INTERVAL === 0)
-							await new Promise<void>((resolve) => setImmediate(resolve));
-						if (stopped) break;
-						if (scanned >= maxEntries || watched.size >= maxWatches) {
-							fail(new Error("filesystem watcher entry limit exceeded"));
-							break;
-						}
-						scanned++;
-						const target = paths[cursor];
-						let descriptor: number | undefined;
-						try {
-							descriptor = filesystem.open(target, 0x200000 | (target === root ? 0 : constants.O_NOFOLLOW));
-							const stat = fstatSync(descriptor, { bigint: true });
-							if (stat.isSymbolicLink()) continue;
-							if (!containsFilesystemPath(sourceRoot, readlinkSync(`/proc/self/fd/${descriptor}`)))
-								throw new Error("filesystem watcher directory escaped its root");
-							const directory = stat.isDirectory();
-							// Directory watches already report modify/attrib/rename on single-link regular files.
-							if (directory || stat.nlink > 1n) {
-								seen.add(target);
-								const identity = `${stat.dev}:${stat.ino}`;
-								const prior = watched.get(target);
-								if (prior?.identity !== identity) {
-									if (!prior && watched.size >= maxWatches) {
-										fail(new Error("filesystem watcher entry limit exceeded"));
+				await withFilesystemReadView(undefined, async (filesystem) => {
+					const verifiedRoots = new Set<string>();
+					while (dirty.size && !stopped) {
+						const { maxHistoryEntries: maxWatches, maxTreeEntries: maxEntries } = speculativeConfig().filesystem;
+						const dirtySet = new Set(dirty);
+						const roots: string[] = [];
+						if (dirtySet.has(root)) {
+							roots.push(root);
+						} else {
+							for (const dir of dirtySet) {
+								let covered = false;
+								for (let cur = path.dirname(dir); cur !== dir; ) {
+									if (dirtySet.has(cur)) {
+										covered = true;
 										break;
 									}
-									prior?.watcher.close();
-									const watcher = watch(`/proc/self/fd/${descriptor}`, (event, filename) => {
-										if (stopped) return;
-										const entryPath = directory && filename ? path.join(target, filename.toString()) : target;
-										changed(entryPath, event);
-										if (event === "rename") {
-											changed(target, event);
-											dirty.add(directory ? (filename ? entryPath : target) : path.dirname(target));
-											void refresh().catch(fail);
+									if (cur === root) break;
+									const parent = path.dirname(cur);
+									if (parent === cur) break;
+									cur = parent;
+								}
+								if (!covered) roots.push(dir);
+							}
+						}
+						dirty.clear();
+						const sourceRoot = await filesystem.realpath(root);
+						verifiedRoots.add(sourceRoot);
+						for (const item of roots) verifiedRoots.add(item);
+						const seen = new Set<string>();
+						let scanned = 0;
+						for (const subtree of roots) {
+							if (stopped) break;
+							const paths = [subtree];
+							for (let cursor = 0; cursor < paths.length && !stopped; cursor++) {
+								if (scanned > 0 && scanned % WATCH_SCAN_YIELD_INTERVAL === 0)
+									await new Promise<void>((resolve) => setImmediate(resolve));
+								if (stopped) break;
+								if (scanned >= maxEntries || watched.size >= maxWatches) {
+									fail(new Error("filesystem watcher entry limit exceeded"));
+									break;
+								}
+								scanned++;
+								const target = paths[cursor];
+								let descriptor: number | undefined;
+								try {
+									descriptor = filesystem.open(target, 0x200000 | (target === root ? 0 : constants.O_NOFOLLOW));
+									const stat = fstatSync(descriptor, { bigint: true });
+									if (stat.isSymbolicLink()) continue;
+									if (!containsFilesystemPath(sourceRoot, readlinkSync(`/proc/self/fd/${descriptor}`)))
+										throw new Error("filesystem watcher directory escaped its root");
+									const directory = stat.isDirectory();
+									// Directory watches already report modify/attrib/rename on single-link regular files.
+									if (directory || stat.nlink > 1n) {
+										seen.add(target);
+										const identity = `${stat.dev}:${stat.ino}`;
+										const prior = watched.get(target);
+										if (prior?.identity !== identity) {
+											if (!prior && watched.size >= maxWatches) {
+												fail(new Error("filesystem watcher entry limit exceeded"));
+												break;
+											}
+											prior?.watcher.close();
+											const watcher = watch(`/proc/self/fd/${descriptor}`, (event, filename) => {
+												if (stopped) return;
+												const entryPath = directory && filename ? path.join(target, filename.toString()) : target;
+												changed(entryPath, event);
+												if (event === "rename") {
+													changed(target, event);
+													dirty.add(directory ? (filename ? entryPath : target) : path.dirname(target));
+													void refresh(true).catch(fail);
+												}
+											});
+											watcher.on("error", fail);
+											watched.set(target, { watcher, identity });
 										}
-									});
-									watcher.on("error", fail);
-									watched.set(target, { watcher, identity });
+									}
+									if (directory)
+										for (const { name } of await readFilesystemDirectory(target, filesystem))
+											paths.push(path.join(target, name));
+								} catch (error) {
+									if (!missingResource(error)) throw error;
+								} finally {
+									if (descriptor !== undefined) closeSync(descriptor);
 								}
 							}
-							if (directory)
-								for (const { name } of await readFilesystemDirectory(target, filesystem))
-									paths.push(path.join(target, name));
-						} catch (error) {
-							if (!missingResource(error)) throw error;
-						} finally {
-							if (descriptor !== undefined) closeSync(descriptor);
 						}
+						if (stopped) break;
+						const rootSet = new Set(roots);
+						const coversAll = rootSet.has(root);
+						const underRoots = (target: string) => {
+							if (coversAll) return true;
+							let cur = target;
+							while (true) {
+								if (rootSet.has(cur)) return true;
+								if (cur === root) return false;
+								const parent = path.dirname(cur);
+								if (parent === cur) return false;
+								cur = parent;
+							}
+						};
+						for (const [target, entry] of watched)
+							if (!seen.has(target) && underRoots(target)) {
+								entry.watcher.close();
+								watched.delete(target);
+							}
 					}
-				}
-				if (stopped) break;
-				const rootSet = new Set(roots);
-				const coversAll = rootSet.has(root);
-				const underRoots = (target: string) => {
-					if (coversAll) return true;
-					let cur = target;
-					while (true) {
-						if (rootSet.has(cur)) return true;
-						if (cur === root) return false;
-						const parent = path.dirname(cur);
-						if (parent === cur) return false;
-						cur = parent;
-					}
-				};
-				for (const [target, entry] of watched)
-					if (!seen.has(target) && underRoots(target)) {
-						entry.watcher.close();
-						watched.delete(target);
-					}
-				await filesystem.verify([...roots, sourceRoot]);
-			}
-			if (stopped && stopped !== "closed") throw stopped;
-		})().finally(() => {
-			pending = undefined;
-		}));
+					if (!stopped && verifiedRoots.size) await filesystem.verify([...verifiedRoots]);
+				});
+				if (stopped && stopped !== "closed") throw stopped;
+			})()
+				.catch((error) => {
+					failedRun = true;
+					throw error;
+				})
+				.finally(() => {
+					pending = undefined;
+					if (!failedRun && !stopped && dirty.size) void refresh(true).catch(fail);
+				});
+		})());
 	};
 	try {
 		await refresh();
