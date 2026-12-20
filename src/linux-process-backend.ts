@@ -54,6 +54,7 @@ import {
 	captureFileDigest,
 	captureFilesystemEntry,
 	captureStableFile,
+	FILESYSTEM_NON_ATIME_OBSERVATION_FIELDS,
 	FILESYSTEM_OBSERVATION_FIELDS,
 	type FilesystemObservationEvidence,
 	type FilesystemObservationField,
@@ -3859,7 +3860,107 @@ export class LinuxProcessReuseBackend {
 						const checkedListings = new Set<string>();
 						const checkedMetadata = new Set<string>();
 						const checkedHostFileStamps = new Map<string, string>();
-						const checkedExternalWaitKeys = new Set<string>();
+						const checkedExternalWaitKeys = new Map<string, Sha256Digest | null>();
+						let canonicalSourceRoot: string | undefined;
+						let checkpointModifiedSet: ReadonlySet<string> | undefined;
+						const ownWriterTouched = (logicalPath: string, includeDirectChildren = true): boolean => {
+							const rel = relativeFilesystemPath(session.sourceRoot, logicalPath);
+							if (rel === undefined) return false;
+							const norm = slash(rel);
+							const prefix = norm ? `${norm}/` : "";
+							return session.ownWriters.some((w) =>
+								w.written?.some(
+									(p) =>
+										p === norm ||
+										(includeDirectChildren && (prefix ? p.startsWith(prefix) && !p.includes("/", prefix.length) : !p.includes("/"))),
+								),
+							);
+						};
+						const nonAtimeComparison = (
+							fields: readonly FilesystemObservationField[] | undefined,
+							digest: Sha256Digest,
+							nonAtimeDigest?: Sha256Digest,
+						) => {
+							const all = fields ?? FILESYSTEM_OBSERVATION_FIELDS;
+							const hasAtime = all.includes("atimeNs");
+							const expected = hasAtime ? nonAtimeDigest : digest;
+							if (!expected) return undefined;
+							const compareFields =
+								all === FILESYSTEM_OBSERVATION_FIELDS || all === FILESYSTEM_NON_ATIME_OBSERVATION_FIELDS
+									? FILESYSTEM_NON_ATIME_OBSERVATION_FIELDS
+									: hasAtime
+										? all.filter((f) => f !== "atimeNs")
+										: all;
+							return compareFields.length ? { fields: compareFields, expected } : undefined;
+						};
+						// Compare newly observed or inherited workspace metadata against this branch's frozen projection row
+						// in memory; only stat the live host binding when a proven mismatch occurs with no local write.
+						const checkWorkspaceProjectedStat = (
+							snap: TraceTail,
+							rawPath: string,
+							follow: boolean,
+							fields: readonly FilesystemObservationField[] | undefined,
+							digest: Sha256Digest,
+							nonAtimeDigest: Sha256Digest | undefined,
+							sourceTag: "live_stat" | "replayed_child",
+						): LiveAdoptabilityResult | undefined => {
+							if (!session.workspace.frozenProjectedSourceStat || rawPath.split("/").includes("..")) return undefined;
+							const logical = session.projection.toLogical(path.posix.resolve(rawPath));
+							const rel = relativeFilesystemPath(session.sourceRoot, logical);
+							if (
+								rel === undefined ||
+								hasExcludedSegment(rel, speculativeConfig().filesystem.excludes) ||
+								(session.gitDirectory && pathContains(session.gitDirectory, logical)) ||
+								containsAnyFilesystemPath(session.deniedPaths, logical)
+							)
+								return undefined;
+							const cmp = nonAtimeComparison(fields, digest, nonAtimeDigest);
+							if (!cmp) return undefined;
+							const phys = session.projection.toPhysical(logical);
+							if (snap.writtenPaths?.has(logical) || (phys && snap.writtenPaths?.has(phys))) return undefined;
+							checkpointModifiedSet ??= new Set(session.workspace.checkpointModified?.() ?? []);
+							if (checkpointModifiedSet.has(slash(rel))) return undefined;
+							const frozenSource = session.workspace.frozenProjectedSourceStat(rel, follow);
+							if (!frozenSource || filesystemObservationDigest(frozenSource, cmp.fields) === cmp.expected) return undefined;
+							if (ownWriterTouched(logical, frozenSource.isDirectory())) return undefined;
+							if (frozenSource.isDirectory()) {
+								if (checkpointModifiedSet.size) {
+									const normRel = slash(rel);
+									const relPrefix = normRel ? `${normRel}/` : "";
+									for (const mod of checkpointModifiedSet)
+										if (relPrefix ? mod.startsWith(relPrefix) && !mod.includes("/", relPrefix.length) : !mod.includes("/"))
+											return undefined;
+								}
+								if (snap.writtenPaths?.size) {
+									for (const written of snap.writtenPaths)
+										if (path.posix.dirname(session.projection.toLogical(path.posix.resolve(written))) === logical) return undefined;
+								}
+							}
+							const mode = follow ? "stat" : "lstat";
+							let hostStat: BigIntStats;
+							let canonical: string;
+							let expectedCanonical: string;
+							try {
+								const canonRoot = (canonicalSourceRoot ??= realpathSync.native(session.sourceRoot));
+								expectedCanonical = rel ? path.posix.join(canonRoot, rel) : canonRoot;
+								hostStat = follow ? statSync(logical, { bigint: true }) : lstatSync(logical, { bigint: true });
+								canonical = follow
+									? realpathSync.native(logical)
+									: path.posix.join(realpathSync.native(path.posix.dirname(logical)), path.posix.basename(logical));
+							} catch (error) {
+								if (missing(error)) {
+									this.setError(undefined, `actor_running_input_changed:${logical}`);
+									return { reason: `input_changed:${logical} [src=${sourceTag} mode=${mode} host=missing]`, transient: true, waitOnly: true };
+								}
+								return undefined;
+							}
+							if (canonical !== expectedCanonical || filesystemObservationDigest(hostStat, cmp.fields) === cmp.expected)
+								return undefined;
+							const diffFields = cmp.fields.filter((f) => frozenSource[f] !== hostStat[f]);
+							const projDetail = diffFields.length === 0 ? "proj=host_eq" : `proj_vs_host=${diffFields.join("+")}`;
+							this.setError(undefined, `actor_running_input_changed:${logical}`);
+							return { reason: `input_changed:${logical} [src=${sourceTag} mode=${mode} ${projDetail}]`, transient: true, waitOnly: true };
+						};
 						const isExcludedExternalTarget = (
 							target: string,
 							processCfg: ReturnType<typeof speculativeConfig>["processReuse"],
@@ -3892,10 +3993,9 @@ export class LinuxProcessReuseBackend {
 							const processCfg = speculativeConfig().processReuse;
 							if (rawPath.split("/").includes("..")) return undefined;
 							const target = path.posix.resolve(rawPath);
-							const allFields = fields ?? FILESYSTEM_OBSERVATION_FIELDS;
-							const compareFields = allFields.filter((f) => f !== "atimeNs");
-							const expected = allFields.includes("atimeNs") ? nonAtimeDigest : digest;
-							if (!compareFields.length || !expected) return undefined;
+							const cmp = nonAtimeComparison(fields, digest, nonAtimeDigest);
+							if (!cmp) return undefined;
+							const { fields: compareFields, expected } = cmp;
 							const classifyMount = (candidate: string): "skip" | "host" | "private_root" => {
 								if (isExcludedExternalTarget(candidate, processCfg, false)) return "skip";
 								const mount = resolveSessionMount(session.kernelMountNs.mounts, candidate);
@@ -3947,21 +4047,31 @@ export class LinuxProcessReuseBackend {
 							if (snap.version !== lastExternalCheckTailVersion) {
 								if (snap.liveStats) {
 									for (const [statKey, obs] of snap.liveStats) {
-										if (checkedExternalWaitKeys.has(statKey)) continue;
+										const obsDigest = obs.nonAtimeDigest ?? obs.digest;
+										if (checkedExternalWaitKeys.get(statKey) === obsDigest) continue;
 										const sep = statKey.indexOf("\0");
 										if (sep <= 0) {
-											checkedExternalWaitKeys.add(statKey);
+											checkedExternalWaitKeys.set(statKey, obsDigest);
 											continue;
 										}
 										const target = statKey.slice(0, sep);
 										if (snap.writtenPaths?.has(target)) {
-											checkedExternalWaitKeys.add(statKey);
+											checkedExternalWaitKeys.set(statKey, obsDigest);
 											continue;
 										}
 										const follow = statKey.charCodeAt(sep + 1) === 49;
-										const hit = checkFixedExternalStat(target, follow, obs.fields, obs.digest, obs.nonAtimeDigest);
+										const hit =
+											checkWorkspaceProjectedStat(
+												snap,
+												target,
+												follow,
+												obs.fields,
+												obs.digest,
+												obs.nonAtimeDigest,
+												"live_stat",
+											) ?? checkFixedExternalStat(target, follow, obs.fields, obs.digest, obs.nonAtimeDigest);
 										if (hit) return hit;
-										checkedExternalWaitKeys.add(statKey);
+										checkedExternalWaitKeys.set(statKey, obsDigest);
 									}
 								}
 								const processCfg = speculativeConfig().processReuse;
@@ -4019,28 +4129,41 @@ export class LinuxProcessReuseBackend {
 									if (checkedExternalWaitKeys.has(key)) continue;
 									const hit = checkUnqualifiedHostRead(rawRead, Boolean(snap.listedPaths?.has(rawRead)));
 									if (hit) return hit;
-									checkedExternalWaitKeys.add(key);
+									checkedExternalWaitKeys.set(key, null);
 								}
 								for (const rawListed of snap.listedPaths ?? []) {
 									const key = `l_in\0${rawListed}`;
 									if (checkedExternalWaitKeys.has(key)) continue;
 									const hit = checkUnqualifiedHostRead(rawListed, true);
 									if (hit) return hit;
-									checkedExternalWaitKeys.add(key);
+									checkedExternalWaitKeys.set(key, null);
 								}
 								lastExternalCheckTailVersion = snap.version;
 							}
 							while (checkedOwnWriterIndex < session.ownWriters.length) {
-								const writer = session.ownWriters[checkedOwnWriterIndex++]!;
-								if (!writer.replayed || !writer.evidence) continue;
+								const writer = session.ownWriters[checkedOwnWriterIndex]!;
+								if (!writer.replayed || !writer.evidence) {
+									checkedOwnWriterIndex++;
+									continue;
+								}
 								for (const dep of writer.evidence.dependencies) {
 									if (dep.kind !== "metadata") continue;
 									const key = `r\0${dep.path}\0${dep.followSymlinks ? "1" : "0"}\0${dep.fields?.join(",") ?? ""}`;
-									if (checkedExternalWaitKeys.has(key)) continue;
-									checkedExternalWaitKeys.add(key);
-									const hit = checkFixedExternalStat(dep.path, dep.followSymlinks, dep.fields, dep.digest);
+									if (checkedExternalWaitKeys.get(key) === dep.digest) continue;
+									const hit =
+										checkWorkspaceProjectedStat(
+											snap,
+											dep.path,
+											dep.followSymlinks,
+											dep.fields,
+											dep.digest,
+											undefined,
+											"replayed_child",
+										) ?? checkFixedExternalStat(dep.path, dep.followSymlinks, dep.fields, dep.digest);
 									if (hit) return hit;
+									checkedExternalWaitKeys.set(key, dep.digest);
 								}
+								checkedOwnWriterIndex++;
 							}
 							return undefined;
 						};
@@ -4059,19 +4182,6 @@ export class LinuxProcessReuseBackend {
 							if (!changes.paths.length) return undefined;
 							const fsExcludes = speculativeConfig().filesystem.excludes;
 							const maxBytes = speculativeConfig().processReuse.maxRequestBytes;
-							const replayedTouched = (logicalPath: string): boolean => {
-								const rel = relativeFilesystemPath(session.sourceRoot, logicalPath);
-								if (rel === undefined) return false;
-								const norm = slash(rel);
-								const prefix = norm ? `${norm}/` : "";
-								return session.ownWriters.some(
-									(w) =>
-										w.replayed &&
-										w.written?.some(
-											(p) => p === norm || (prefix ? p.startsWith(prefix) && !p.includes("/", prefix.length) : !p.includes("/")),
-										),
-								);
-							};
 							for (const changed of changes.paths) {
 								if (containsAnyFilesystemPath(session.deniedPaths, changed)) continue;
 								const parentDir = path.posix.dirname(changed);
@@ -4082,15 +4192,15 @@ export class LinuxProcessReuseBackend {
 								for (const target of targets) {
 									const phys = session.projection.toPhysical(target);
 									const obsTargets = phys && phys !== target ? [target, phys] : [target];
-									if (!replayedTouched(target)) {
-									for (const obsTarget of obsTargets) {
-										if (snap.writtenPaths?.has(obsTarget)) continue;
-										const statKeys = snap.liveStatsByPath?.get(obsTarget);
-										if (!statKeys?.size) continue;
-										for (const statKey of statKeys) {
-											const obs = snap.liveStats?.get(statKey);
-											if (!obs) continue;
-											const follow = statKey.split("\0")[1] === "1";
+									if (!ownWriterTouched(target)) {
+										const checkChangedHostMeta = (
+											follow: boolean,
+											fields: readonly FilesystemObservationField[] | undefined,
+											digest: Sha256Digest,
+											nonAtimeDigest?: Sha256Digest,
+										): LiveAdoptabilityResult | undefined => {
+											const cmp = nonAtimeComparison(fields, digest, nonAtimeDigest);
+											if (!cmp) return undefined;
 											let hostStat: BigIntStats;
 											try {
 												hostStat = follow
@@ -4098,19 +4208,36 @@ export class LinuxProcessReuseBackend {
 													: lstatSync(target, { bigint: true });
 											} catch (error) {
 												if (missing(error)) return { reason: `input_changed:${target}`, transient: true };
-												continue;
+												return undefined;
 											}
-											const compareFields =
-												obs.nonAtimeDigest !== undefined
-													? (obs.fields ?? FILESYSTEM_OBSERVATION_FIELDS).filter((f) => f !== "atimeNs")
-													: obs.fields;
-											const expected = obs.nonAtimeDigest ?? obs.digest;
-											if (filesystemObservationDigest(hostStat, compareFields) !== expected) {
+											if (filesystemObservationDigest(hostStat, cmp.fields) !== cmp.expected) {
 												this.setError(undefined, `actor_running_input_changed:${target}`);
 												return { reason: `input_changed:${target}`, transient: true };
 											}
+											return undefined;
+										};
+										for (const obsTarget of obsTargets) {
+											if (snap.writtenPaths?.has(obsTarget)) continue;
+											const statKeys = snap.liveStatsByPath?.get(obsTarget);
+											if (!statKeys?.size) continue;
+											for (const statKey of statKeys) {
+												const obs = snap.liveStats?.get(statKey);
+												if (!obs) continue;
+												const follow = statKey.split("\0")[1] === "1";
+												const hit = checkChangedHostMeta(follow, obs.fields, obs.digest, obs.nonAtimeDigest);
+												if (hit) return hit;
+											}
 										}
-									}
+										if (!obsTargets.some((t) => snap.writtenPaths?.has(t))) {
+											for (const writer of session.ownWriters) {
+												if (!writer.replayed || !writer.evidence) continue;
+												for (const dep of writer.evidence.dependencies) {
+													if (dep.kind !== "metadata" || dep.path !== target) continue;
+													const hit = checkChangedHostMeta(dep.followSymlinks, dep.fields, dep.digest);
+													if (hit) return hit;
+												}
+											}
+										}
 									}
 									if (target !== changed || !transaction.readBefore) continue;
 									const relative = relativeFilesystemPath(session.sourceRoot, changed);

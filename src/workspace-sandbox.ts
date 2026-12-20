@@ -498,6 +498,7 @@ interface WorkspaceCapturedVersion {
 export interface WorkspaceContentSnapshot {
 	readonly snapshot: WorkspaceStructureSnapshot;
 	readonly files: ReadonlyMap<string, FileContentVersion | undefined>;
+	readonly entries?: ReadonlyMap<string, { readonly captured: { readonly info: BigIntStats } }>;
 	readonly deferred?: ReadonlySet<string>;
 	readonly capturedBytes?: number;
 }
@@ -1719,6 +1720,8 @@ export interface SandboxWorkspaceContext {
 	/** Mount policy used to project source access times; adoption must revalidate it. */
 	readonly metadataMounts?: string;
 	readonly projectMetadata?: (stat: FilesystemObservationEvidence, physicalPath?: string) => FilesystemObservationEvidence;
+	/** Return this branch's frozen projected source stat for a workspace-relative path (never mutable shared liveOriginal). */
+	readonly frozenProjectedSourceStat?: (relative: string, follow: boolean) => BigIntStats | undefined;
 	/** Map an unmodified live-overlay regular-file stat back to its host lower-inode stat. */
 	readonly liveSourceIdentity?: (stat: BigIntStats) => BigIntStats | undefined;
 	/** True when this workspace reads an immutable frozen baseline (ThinkFS) rather than live host lower files. */
@@ -2248,6 +2251,16 @@ function createWorkspaceObservation(
 				ctimeNs: stat.ctimeNs === physical.ctimeNs ? source.ctimeNs : stat.ctimeNs,
 			};
 		},
+		frozenProjectedSourceStat: data.metadata
+			? (relative: string, follow: boolean): BigIntStats | undefined => {
+					const baselineInfo = data.baseline.entries?.get(relative)?.captured.info;
+					if (!baselineInfo || (follow && baselineInfo.isSymbolicLink())) return undefined;
+					if ("frozenSourceByIno" in data.metadata!) {
+						return data.metadata!.frozenSourceByIno(baselineInfo.ino, relative === "");
+					}
+					return data.metadata!.frozenSources?.get(relative);
+				}
+			: undefined,
 		liveSourceIdentity: data.liveLower
 			? (stat: BigIntStats): BigIntStats | undefined => {
 					if (!stat.isFile()) return undefined;
@@ -8268,6 +8281,7 @@ async function preserveLiveOverlayMetadata(
 		];
 	};
 	let frozen = false;
+	let freezeSucceeded = false;
 	const patchSourceAtimes = (updates: ReadonlyMap<bigint, BigIntStats>): boolean => {
 		if (!updates.size) return true;
 		if (frozen) return false;
@@ -8323,7 +8337,7 @@ async function preserveLiveOverlayMetadata(
 	};
 	// Reconcile same-generation cache.rowsByIno drifts incrementally once at freeze() handoff; fail closed to rebuild if unprovable.
 	const freeze = (): boolean => {
-		if (frozen) return true;
+		if (frozen) return freezeSucceeded;
 		if (cache.atimeVersion !== syncedVersion) {
 			const diff = baseRowsSnapshot ? LayeredMap.diffKeys(baseRowsSnapshot, cache.rowsByIno) : undefined;
 			if (!diff) {
@@ -8359,9 +8373,16 @@ async function preserveLiveOverlayMetadata(
 			}
 		}
 		frozen = true;
+		freezeSucceeded = true;
 		return true;
 	};
-	return { image, mounts, mappings: extraMappings, lookupMapping, freeze, pinnedByResource: undefined, modes: cache.modes };
+	const frozenSourceByIno = (ino: bigint, isRoot: boolean): BigIntStats | undefined => {
+		if (!native || !freezeSucceeded) return undefined;
+		if (isRoot) return rootSource;
+		if (unpatchableInos?.has(ino)) return undefined;
+		return branchRows.get(ino)?.source;
+	};
+	return { image, mounts, mappings: extraMappings, lookupMapping, freeze, frozenSourceByIno, pinnedByResource: undefined, modes: cache.modes };
 }
 function projectOverlayEntry(baseEntry: WorkspaceStructureEntry, stat: BigIntStats): WorkspaceStructureEntry {
 	const change = { changeDigest: statChangeDigest(stat), changeTimeMs: statMilliseconds(stat, "ctime") };
@@ -8512,7 +8533,8 @@ async function preserveSnapshotMetadata(
 	}
 	signal?.throwIfAborted();
 	const translated: [string, BigIntStats][] = [];
-	const seenObjects = new Set<string>();
+	const seenObjects = new Map<string, BigIntStats>();
+	const frozenSources = native ? new Map<string, BigIntStats>() : undefined;
 	const reversed = [...names].reverse();
 	const currentStats: (BigIntStats | undefined)[] = linuxSync
 		? new Array(reversed.length)
@@ -8531,11 +8553,16 @@ async function preserveSnapshotMetadata(
 		const current = currentStats[index];
 		if (!current) continue; // A warmup can predate this name; exact input validation still decides adoption.
 		const objKey = `${current.dev}:${current.ino}`;
-		if (seenObjects.has(objKey)) continue;
+		const existingSource = seenObjects.get(objKey);
+		if (existingSource) {
+			frozenSources?.set(resource, existingSource);
+			continue;
+		}
 		const source = original.get(resource)!;
 		if ((source.mode & POSIX_FILE_TYPE_MASK) !== (current.mode & POSIX_FILE_TYPE_MASK)) throw new Error(`snapshot object type changed: ${resource}`);
 		if (source.uid !== current.uid || source.gid !== current.gid) throw new Error(`snapshot object ownership differs: ${resource}`);
-		seenObjects.add(objKey);
+		seenObjects.set(objKey, source);
+		frozenSources?.set(resource, source);
 		const target = path.join(sandboxRoot, resource);
 		translated.push([target, source]);
 		if (source.isDirectory()) {
@@ -8631,6 +8658,7 @@ async function preserveSnapshotMetadata(
 	}
 	return {
 		image, mounts, mappings: new Map(rows.map((row) => [`${row[0].dev}:${row[0].ino}`, row])), pinnedByResource,
+		...(frozenSources ? { frozenSources } : {}),
 		modes: new Map([...original].map(([name, stat]) => [slash(name), process.platform === "win32" ? 0 : Number(stat.mode & POSIX_PERMISSION_MASK)])),
 	};
 }
