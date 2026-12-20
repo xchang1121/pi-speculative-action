@@ -3775,7 +3775,6 @@ static int handle_ns_setup(struct domain *group, struct pi_domain_packet *messag
   }
 
   group->observing = 0;
-  (void)apply_domain_weight(group->path, 1);
   if (pids_control_enabled && max_procs_str[0] &&
       strspn(max_procs_str, "0123456789") == strlen(max_procs_str))
     (void)write_value(group->path, "pids.max", max_procs_str);

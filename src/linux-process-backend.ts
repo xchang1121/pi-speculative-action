@@ -6199,6 +6199,52 @@ async function captureDependencies(
 	for (const change of external.changes) {
 		if (!change.before || !change.after) externalMutatedEntryDirs.add(path.dirname(change.target));
 	}
+	const bindParentMetadataPrestate = async (
+		meta: Extract<DynamicDependency, { kind: "metadata" }>,
+		externalParentWritten: boolean,
+	): Promise<DynamicDependency | undefined> => {
+		if (externalParentWritten) {
+			const since = privateBefore?.startedAt ?? session.sealing.privateSince;
+			if (!since) return undefined;
+			const hostDir = await hostInput(meta.path, true);
+			if (!hostDir?.info.isDirectory() || !settledFilesystemStat(hostDir.info, since, meta.path))
+				return undefined;
+			return stripExternalAtime({
+				...meta,
+				digest: filesystemObservationDigest(hostDir.info, meta.fields),
+			});
+		}
+		const physical = session.projection.toPhysical(meta.path);
+		const relative = physical && relativeFilesystemPath(snapshot.root, physical);
+		if (!physical || relative === undefined) return undefined;
+		const entry = snapshot.entries.get(relative);
+		if (!entry) return workspaceDependency(physical, meta.path, "input", false);
+		if (entry.kind === "directory" && entry.observed) {
+			const projected = session.workspace.projectMetadata?.(entry.observed) ?? entry.observed;
+			return stripWorkspaceAtime(
+				{
+					...meta,
+					digest: filesystemObservationDigest(projected, meta.fields),
+				},
+				entry,
+				relative,
+			);
+		}
+		if (entry.kind === "file") {
+			const live = session.workspace.liveOriginal?.get(relative);
+			if (live?.isFile()) {
+				return stripWorkspaceAtime(
+					{
+						...meta,
+						digest: filesystemObservationDigest(live, meta.fields),
+					},
+					entry,
+					relative,
+				);
+			}
+		}
+		return undefined;
+	};
 	const atStart = sharedWalk(async (dependency: DynamicDependency) => {
 		if (dependency.kind === "free_port") return dependency;
 		if (dependency.kind !== "lock" && external.before.has(dependency.path)) {
@@ -6226,16 +6272,12 @@ async function captureDependencies(
 				Boolean(session.gitDirectory && pathContains(session.gitDirectory, dependency.path)))
 		) {
 			const accepted = acceptedReplayTaints();
-			const since = privateBefore?.startedAt ?? session.sealing.privateSince;
-			if (since && accepted.includes("clock") && accepted.includes("confinement_observation")) {
-				const hostDir = await hostInput(dependency.path, true);
-				if (hostDir?.info.isDirectory() && settledFilesystemStat(hostDir.info, since, dependency.path)) {
+			if (accepted.includes("clock") && accepted.includes("confinement_observation")) {
+				const bound = await bindParentMetadataPrestate(dependency, true);
+				if (bound) {
 					taints.add("clock");
 					taints.add("confinement_observation");
-					return {
-						...dependency,
-						digest: filesystemObservationDigest(hostDir.info, dependency.fields),
-					};
+					return bound;
 				}
 			}
 		}
@@ -6499,7 +6541,7 @@ async function captureDependencies(
 			safe: boolean;
 		}
 	>();
-	const afterWriteMetadataTargets = new Map<string, string>();
+	const afterWriteMetadataTargets = new Map<string, Extract<DynamicDependency, { kind: "metadata" }>>();
 	const liveInputCandidates: { readonly logical: string; readonly physical: string; readonly expectedDigest: Sha256Digest }[] = [];
 	const seenLiveInputs = new Set<string>();
 	while (pending.length) {
@@ -6565,7 +6607,7 @@ async function captureDependencies(
 			if (afterWrite) {
 				if (!dependencies.has(identity)) {
 					dependencies.set(identity, undefined);
-					afterWriteMetadataTargets.set(identity, depPath);
+					afterWriteMetadataTargets.set(identity, resolvedDep);
 				}
 			} else add(resolvedDep);
 		}
@@ -6673,7 +6715,7 @@ async function captureDependencies(
 				if (res.afterWrite && res.input?.kind === "metadata") {
 					if (!dependencies.has(identity)) {
 						dependencies.set(identity, undefined);
-						afterWriteMetadataTargets.set(identity, res.dependency.path);
+						afterWriteMetadataTargets.set(identity, res.dependency);
 					}
 				} else add(res.input);
 				continue;
@@ -6808,11 +6850,15 @@ async function captureDependencies(
 	const rebased = (
 		await mapFilesystem([...new Set(runs.flatMap((run) => run.dependencies))], atStart)
 	).flatMap((dependency) => dependency ?? (add(undefined, "start_state_unavailable"), []));
-	const parentPrestateTargets = new Set<string>();
-	const externalParentPrestateTargets = new Set<string>();
+	const pendingParentMetadata: {
+		readonly identity: string;
+		readonly meta: Extract<DynamicDependency, { kind: "metadata" }>;
+		readonly external: boolean;
+	}[] = [];
 	for (const [identity, dependency] of dependencies)
 		if (!dependency && !rebased.some((dependency) => dynamicDependencyIdentity(dependency) === identity)) {
-			const target = afterWriteMetadataTargets.get(identity);
+			const meta = afterWriteMetadataTargets.get(identity);
+			const target = meta?.path;
 			const targetPhysical = target ? session.projection.toPhysical(target) : undefined;
 			const selfWritten = Boolean(targetPhysical && (created.has(targetPhysical) || parentWrites.has(targetPhysical)));
 			const externalParentWritten = Boolean(
@@ -6823,6 +6869,7 @@ async function captureDependencies(
 			);
 			const accepted = acceptedReplayTaints();
 			if (
+				meta &&
 				target &&
 				accepted.includes("clock") &&
 				accepted.includes("confinement_observation") &&
@@ -6832,24 +6879,27 @@ async function captureDependencies(
 					externalParentWritten ||
 					external.before.get(target) !== undefined)
 			) {
-				if (!changed.has(target) && (changedParents.has(target) || selfWritten)) parentPrestateTargets.add(target);
+				if (!changed.has(target) && (changedParents.has(target) || selfWritten))
+					pendingParentMetadata.push({ identity, meta, external: false });
 				else if (externalParentWritten && external.before.get(target) === undefined)
-					externalParentPrestateTargets.add(target);
-				// Self-written outputs (and parent directories mutated by creating/removing them)
-				// have their prestate bound by effects/external.before or unlisted directory metadata;
-				// stat() after write only observes clock timestamps and sandbox device/inode identity.
-				taints.add("clock");
-				taints.add("confinement_observation");
+					pendingParentMetadata.push({ identity, meta, external: true });
+				else {
+					// Self-written outputs have their prestate bound by effects/external.before;
+					// stat() after write only observes clock timestamps and sandbox device/inode identity.
+					taints.add("clock");
+					taints.add("confinement_observation");
+				}
 			} else add(undefined, `metadata_after_write:${identity}`);
 		}
-	for (const target of parentPrestateTargets) {
-		const physical = session.projection.toPhysical(target);
-		if (physical) add(await workspaceDependency(physical, target, "input", false));
-	}
-	for (const target of externalParentPrestateTargets) {
-		const dep = await hostObject([target, "input", false, false, true]);
-		if (dep) add(dep);
-		else add(undefined, `mutable:${target}`);
+	for (const { identity, meta, external: isExternal } of pendingParentMetadata) {
+		const bound = await bindParentMetadataPrestate(meta, isExternal);
+		if (bound) {
+			add(bound);
+			taints.add("clock");
+			taints.add("confinement_observation");
+		} else {
+			add(undefined, isExternal ? `mutable:${meta.path}` : `metadata_after_write:${identity}`);
+		}
 	}
 	const sourceComplete = complete && incompleteReasons.size === 0;
 	complete &&= runs.every((run) => run.complete);

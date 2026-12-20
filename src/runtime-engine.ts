@@ -1239,6 +1239,18 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 				}
 				if (waiting.status !== "completed" || waiting.value.status !== "succeeded" || signal.aborted) {
 					skipped?.add(entry);
+					if (
+						!signal.aborted &&
+						waiting.status === "completed" &&
+						waiting.value.status !== "succeeded" &&
+						(actor || match.kind === "exact")
+					) {
+						this.hooks.rejection?.(call, {
+							candidateID: entry.id,
+							match,
+							cause: waiting.value.cause,
+						});
+					}
 					continue;
 				}
 				const execution = waiting.value;
@@ -1279,7 +1291,13 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 								if (match.kind === "exact") output = committed;
 							} catch (error) {
 								this.evictFromPool(entry);
-								if (isPoisonedEffectCommit(effectCommitFailure(error, "poisoned"))) throw error;
+								const failure = effectCommitFailure(error, "poisoned");
+								if (isPoisonedEffectCommit(failure)) throw error;
+								this.hooks.rejection?.(call, {
+									candidateID: entry.id,
+									match,
+									cause: failure.resolutionCause ?? cause("commit", "effect_commit_failed", failure.message),
+								});
 								return undefined;
 							}
 						}
@@ -1305,7 +1323,13 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 								const committed = await execution.output.commit();
 								if (match.kind === "exact") output = committed;
 							} catch (error) {
-								if (isPoisonedEffectCommit(effectCommitFailure(error, "poisoned"))) throw error;
+								const failure = effectCommitFailure(error, "poisoned");
+								if (isPoisonedEffectCommit(failure)) throw error;
+								this.hooks.rejection?.(call, {
+									candidateID: entry.id,
+									match,
+									cause: failure.resolutionCause ?? cause("commit", "effect_commit_failed", failure.message),
+								});
 								return undefined;
 							}
 						}

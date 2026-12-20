@@ -9511,8 +9511,8 @@ async function withCommitLocks<T>(
 					.map((name) => path.resolve(name)),
 			),
 		];
-		const resolve = () =>
-			mapFilesystem(names, (name) =>
+		const resolve = async () => {
+			const leafKeys = await mapFilesystem(names, (name) =>
 				symlinkTargets.has(name)
 					? view
 							.realpath(path.dirname(name))
@@ -9528,14 +9528,26 @@ async function withCommitLocks<T>(
 							throw error;
 						}),
 			);
-		const keys = await resolve();
+			const queueKeys = await mapFilesystem(leafKeys, (key) =>
+				view.realpath(key).catch((error) => {
+					if (isMissing(error) || hasErrorCode(error, "ENOTDIR")) return key;
+					throw error;
+				}),
+			);
+			return { leafKeys, queueKeys };
+		};
+		const initial = await resolve();
 		const { withFileMutationQueue } = await (cachedCodingAgent ??= import("@earendil-works/pi-coding-agent"));
 		const apply = async () => {
-			if ((await resolve()).some((key, index) => key !== keys[index]))
+			const current = await resolve();
+			if (
+				current.leafKeys.some((key, index) => key !== initial.leafKeys[index]) ||
+				current.queueKeys.some((key, index) => key !== initial.queueKeys[index])
+			)
 				throw new Error("commit file names changed while waiting");
 			return run();
 		};
-		return await [...new Set(keys)]
+		return await [...new Set(initial.queueKeys)]
 			.sort()
 			.reduceRight((next, key) => () => withFileMutationQueue(key, next), apply)();
 	} catch (error) {
