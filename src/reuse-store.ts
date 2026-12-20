@@ -831,6 +831,7 @@ export class ProvenanceCertificateStore {
 		preparedUpdates: Array<{ readonly root: string; readonly composite: string; readonly id: Sha256Digest }>;
 		certificateAdditions: Array<{ readonly executable: string; readonly weakKey: string; readonly commandKey: string }>;
 		certificateDeleted: boolean;
+		failed: boolean;
 		active: boolean;
 	}>();
 	private readonly decodedCertificatesById = new LruByteCache<{
@@ -1060,17 +1061,19 @@ export class ProvenanceCertificateStore {
 			});
 		const record = decodeInputVersion(encoded, id);
 		if (!record) throw new Error("invalid persistent input version");
+		const input = record.payload as { root: string; preparations: readonly { binding: string; key: string }[] };
+		if (typeof input?.root !== "string" || !Array.isArray(input.preparations))
+			throw new Error("invalid persistent input scope");
+		const preparations = input.preparations.map(({ binding, key }) => {
+			if (typeof binding !== "string" || typeof key !== "string") throw new Error("invalid preparation key");
+			return { binding, prepKey: digestObject(key) };
+		});
 		return this.publishRoot(`input:${id}`, record.artifacts, (database) => {
-			const input = record.payload as { root: string; preparations: readonly { binding: string; key: string }[] };
-			if (typeof input?.root !== "string" || !Array.isArray(input.preparations))
-				throw new Error("invalid persistent input scope");
 			this.statement(database, "INSERT OR REPLACE INTO input_versions(id, root, value) VALUES (?, ?, ?)")
 				.run(id, input.root, encoded);
 			const index = this.statement(database, "INSERT OR IGNORE INTO input_preparations VALUES (?, ?, ?, ?, ?)");
 			const activePub = this.publication.getStore();
-			for (const { binding, key } of input.preparations) {
-				if (typeof binding !== "string" || typeof key !== "string") throw new Error("invalid preparation key");
-				const prepKey = digestObject(key);
+			for (const { binding, prepKey } of preparations) {
 				index.run(input.root, binding, prepKey, id, record.createdAt);
 				activePub?.preparedUpdates.push({ root: input.root, composite: `${binding}\0${prepKey}`, id });
 			}
@@ -1979,27 +1982,12 @@ export class ProvenanceCertificateStore {
 					}
 				}
 				const pub = this.publication.getStore();
-				if (pub?.active) {
-					const prevPrepared = pub.preparedUpdates.length;
-					const prevCerts = pub.certificateAdditions.length;
-					const prevDeleted = pub.certificateDeleted;
-					database.exec("SAVEPOINT pi_publish_root");
-					try {
-						const result = publish(database);
-						database.exec("RELEASE SAVEPOINT pi_publish_root");
-						return result;
-					} catch (error) {
-						pub.preparedUpdates.length = prevPrepared;
-						pub.certificateAdditions.length = prevCerts;
-						pub.certificateDeleted = prevDeleted;
-						if (database.isTransaction) {
-							database.exec("ROLLBACK TO SAVEPOINT pi_publish_root");
-							database.exec("RELEASE SAVEPOINT pi_publish_root");
-						}
-						throw error;
-					}
+				try {
+					return publish(database);
+				} catch (error) {
+					if (pub) pub.failed = true;
+					throw error;
 				}
-				return publish(database);
 			},
 			[key, ...references.map((reference) => this.objectKey(this.artifacts.artifactPath(reference.digest)))],
 		);
@@ -2175,6 +2163,8 @@ export class ProvenanceCertificateStore {
 	): Promise<T> {
 		const publication = this.publication.getStore();
 		if (publication?.active) {
+			if (publication.failed || !publication.database.isTransaction)
+				throw new Error("publication transaction already aborted");
 			const value = await operation(publication.database);
 			for (const key of touched) publication.touched.add(key);
 			return value;
@@ -2201,11 +2191,13 @@ export class ProvenanceCertificateStore {
 				preparedUpdates: [] as Array<{ readonly root: string; readonly composite: string; readonly id: Sha256Digest }>,
 				certificateAdditions: [] as Array<{ readonly executable: string; readonly weakKey: string; readonly commandKey: string }>,
 				certificateDeleted: false,
+				failed: false,
 				active: true,
 			};
 			// Cancellation ends at admission. Finish owned filesystem work before releasing the transaction.
 			try {
 				const value = await this.publication.run(publication, () => operation(database));
+				if (publication.failed || !database.isTransaction) throw new Error("publication transaction failed");
 				const prevVersion = changeRevision(database);
 				const version = prevVersion + 1;
 				const update = this.statement(
