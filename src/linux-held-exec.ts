@@ -388,6 +388,28 @@ export async function executionDomainCollector(binary: string) {
  * Note: `admit` is an end-of-interval active-writer snapshot and historical 4/16/32
  * flags are ignored when `version <= since`, so a pre-existing writable MAP_SHARED
  * mapping that unmaps before `admit` is outside kernel proof coverage. */
+export interface CapturedBindingNode {
+	readonly dev: bigint;
+	readonly ino: bigint;
+	readonly isSymlink?: boolean;
+}
+export type CapturedPathProof =
+	| {
+			readonly kind: "object";
+			readonly chain: readonly CapturedBindingNode[];
+			readonly resolvedPath?: string;
+			readonly resolvedChain?: readonly CapturedBindingNode[];
+			readonly resolvedMode?: "follow" | "parent";
+	  }
+	| {
+			readonly kind: "absence";
+			readonly existingPrefix: string;
+			readonly firstMissing: string;
+			readonly chain: readonly CapturedBindingNode[];
+			readonly resolvedPath?: string;
+			readonly resolvedChain?: readonly CapturedBindingNode[];
+			readonly resolvedMode?: "follow" | "parent";
+	  };
 export function bindExecutionDomainProof(
 	domain: ReturnType<Awaited<ReturnType<typeof executionDomainCollector>>["open"]>,
 	root: string,
@@ -427,10 +449,8 @@ export function bindExecutionDomainProof(
 				dependencies: readonly DynamicDependency[],
 				resolve: (target: string) => string | undefined,
 				ephemeralAbsences?: ReadonlySet<string>,
-				capturedBindings?: ReadonlyMap<
-					string,
-					readonly { readonly dev: bigint; readonly ino: bigint; readonly isSymlink?: boolean }[]
-				>,
+				capturedProofs?: ReadonlyMap<string, CapturedPathProof>,
+				requireAllCapturedProofs = false,
 			): () => boolean {
 				const objects = new Map<
 					string,
@@ -509,56 +529,83 @@ export function bindExecutionDomainProof(
 					}
 					return hasSymlink;
 				};
-				const verifyCapturedChain = (target: string, wantContents: boolean, needsAtime: boolean): void => {
-					if (!capturedBindings?.size) return;
-					let cur = target;
-					for (;;) {
-						const expected = capturedBindings.get(cur);
-						if (expected) {
-							const leafTarget = cur === target;
-							for (let i = 0; i < expected.length; i++) {
-								const node = expected[i]!;
-								const key = `${node.dev}:${node.ino}`;
-								const prev = bindings.get(key);
-								const leafContents = leafTarget && i === 0 && wantContents;
-								bindings.set(key, {
-									dev: node.dev,
-									ino: node.ino,
-									contents: prev?.contents || leafContents,
-									atime: prev?.atime || (leafContents && needsAtime),
-								});
-							}
-							let checkPath = cur;
-							let idx = 0;
-							for (;;) {
-								const current = lookedUp.get(checkPath);
-								const node = expected[idx];
-								if (
-									!current ||
-									!node ||
-									current.isSymlink !== Boolean(node.isSymlink) ||
-									current.dev !== node.dev ||
-									current.ino !== node.ino
-								) {
-									if (supported) reason = `input_changed:seal_chain:${target}`;
-									supported = false;
-									return;
-								}
-								idx++;
-								const parent = path.dirname(checkPath);
-								if (parent === checkPath) break;
-								checkPath = parent;
-							}
-							if (idx !== expected.length) {
-								if (supported) reason = `input_changed:seal_chain:${target}`;
-								supported = false;
-							}
-							return;
-						}
-						const parent = path.dirname(cur);
-						if (parent === cur) return;
-						cur = parent;
+				const verifyExactChain = (
+					checkRoot: string,
+					expected: readonly CapturedBindingNode[],
+					wantContents: boolean,
+					needsAtime: boolean,
+					failTarget: string,
+					isLeaf = true,
+				): boolean => {
+					for (let i = 0; i < expected.length; i++) {
+						const node = expected[i]!;
+						const key = `${node.dev}:${node.ino}`;
+						const prev = bindings.get(key);
+						const leafContents = isLeaf && i === 0 && wantContents;
+						bindings.set(key, {
+							dev: node.dev,
+							ino: node.ino,
+							contents: prev?.contents || leafContents,
+							atime: prev?.atime || (leafContents && needsAtime),
+						});
 					}
+					let checkPath = checkRoot;
+					let idx = 0;
+					for (;;) {
+						const current = lookedUp.get(checkPath);
+						const node = expected[idx];
+						if (
+							!current ||
+							!node ||
+							current.isSymlink !== Boolean(node.isSymlink) ||
+							current.dev !== node.dev ||
+							current.ino !== node.ino
+						) {
+							if (supported) reason = `input_changed:seal_chain:${failTarget}`;
+							supported = false;
+							return false;
+						}
+						idx++;
+						const parent = path.dirname(checkPath);
+						if (parent === checkPath) break;
+						checkPath = parent;
+					}
+					if (idx !== expected.length) {
+						if (supported) reason = `input_changed:seal_chain:${failTarget}`;
+						supported = false;
+						return false;
+					}
+					return true;
+				};
+				const verifyResolvedEndpoint = (
+					lookupTarget: string,
+					resolvedPath: string,
+					resolvedChain: readonly CapturedBindingNode[],
+					wantContents: boolean,
+					needsAtime: boolean,
+					targetLabel: string,
+					failTarget: string,
+					resolvedMode: "follow" | "parent" = "follow",
+				): void => {
+					let currentResolved: string;
+					try {
+						currentResolved = path.resolve(
+							resolvedMode === "parent"
+								? path.join(realpathSync.native(path.dirname(lookupTarget)), path.basename(lookupTarget))
+								: realpathSync.native(lookupTarget),
+						);
+					} catch {
+						if (supported) reason = `input_changed:seal_chain:${failTarget}`;
+						supported = false;
+						return;
+					}
+					if (currentResolved !== resolvedPath) {
+						if (supported) reason = `input_changed:seal_chain:${failTarget}`;
+						supported = false;
+						return;
+					}
+					observe(resolvedPath, wantContents, needsAtime, targetLabel);
+					verifyExactChain(resolvedPath, resolvedChain, wantContents, needsAtime, failTarget, true);
 				};
 				const locks: Array<{ readonly path: string; readonly exclusive: boolean }> = [];
 				const freePorts: number[] = [];
@@ -577,9 +624,28 @@ export function bindExecutionDomainProof(
 								supported = false;
 								continue;
 							}
-							observe(target, true);
-							verifyCapturedChain(target, true, false);
-							locks.push({ path: target, exclusive: input.exclusive });
+							const normTarget = path.resolve(target);
+							observe(normTarget, true);
+							const lockProof = capturedProofs?.get(normTarget);
+							if (lockProof?.kind === "object") {
+								verifyExactChain(normTarget, lockProof.chain, true, false, normTarget, true);
+								if (lockProof.resolvedPath && lockProof.resolvedChain) {
+									verifyResolvedEndpoint(
+										normTarget,
+										lockProof.resolvedPath,
+										lockProof.resolvedChain,
+										true,
+										false,
+										normTarget,
+										normTarget,
+										lockProof.resolvedMode,
+									);
+								}
+							} else if (requireAllCapturedProofs) {
+								if (supported) reason = `missing_validation_proof:${normTarget}`;
+								supported = false;
+							}
+							locks.push({ path: normTarget, exclusive: input.exclusive });
 							continue;
 						}
 						for (const logical of [input.path, ...(input.kind === "file" ? (input.aliases ?? []) : [])]) {
@@ -589,8 +655,47 @@ export function bindExecutionDomainProof(
 								supported = false;
 								continue;
 							}
+							target = path.resolve(target);
 							const ephemeralAbsence = input.kind === "absence" && Boolean(ephemeralAbsences?.has(logical));
+							const wantContents = !ephemeralAbsence;
 							if (input.kind === "absence") {
+								const absenceProof = capturedProofs?.get(target);
+								if (absenceProof?.kind === "absence") {
+									let stillMissing = false;
+									try {
+										lstatSync(absenceProof.firstMissing);
+									} catch (error) {
+										stillMissing = ["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "");
+									}
+									if (!stillMissing) {
+										if (supported)
+											reason = `input_changed:seal_chain:absence_present:${absenceProof.firstMissing}`;
+										supported = false;
+										continue;
+									}
+									const prefix = absenceProof.existingPrefix;
+									const targetLabel = `absence(${logical})->${prefix}`;
+									observe(prefix, wantContents, false, targetLabel);
+									verifyExactChain(prefix, absenceProof.chain, wantContents, false, target, true);
+									if (absenceProof.resolvedPath && absenceProof.resolvedChain) {
+										verifyResolvedEndpoint(
+											prefix,
+											absenceProof.resolvedPath,
+											absenceProof.resolvedChain,
+											wantContents,
+											false,
+											targetLabel,
+											target,
+											absenceProof.resolvedMode,
+										);
+									}
+									continue;
+								}
+								if (requireAllCapturedProofs) {
+									if (supported) reason = `missing_validation_proof:${target}`;
+									supported = false;
+									continue;
+								}
 								target = path.dirname(target);
 								const walkedMissing: string[] = [];
 								for (;;) {
@@ -617,30 +722,79 @@ export function bindExecutionDomainProof(
 								for (const missingDir of walkedMissing) missingResolved.set(missingDir, target);
 							}
 							const needsAtime = input.kind === "metadata" && (!input.fields || input.fields.includes("atimeNs"));
-							const wantContents = !ephemeralAbsence;
+							const objProof = capturedProofs?.get(target);
+							if (requireAllCapturedProofs && objProof?.kind !== "object") {
+								if (supported) reason = `missing_validation_proof:${target}`;
+								supported = false;
+								continue;
+							}
 							const targetLabel =
 								input.kind === "absence"
 									? `absence(${logical})->${target}`
 									: input.kind === "metadata"
 										? `metadata(${needsAtime ? "atime" : "non_atime"}):${target}`
 										: target;
-							const obsMask = (wantContents ? 1 : 0) | (needsAtime ? 2 : 0) | 4;
+							const obsMask =
+								(wantContents ? 1 : 0) |
+								(needsAtime ? 2 : 0) |
+								4 |
+								(objProof?.kind === "object" && objProof.resolvedPath ? 8 : 0);
 							const prevMask = observedMasks.get(target) ?? 0;
 							if ((prevMask & obsMask) === obsMask) continue;
 							const mayHaveSymlink = observe(target, wantContents, needsAtime, targetLabel);
-							verifyCapturedChain(target, wantContents, needsAtime);
 							let symlinkResolved = true;
-							// Preserve symlink lookup ancestors as well as the resolved object's ancestors.
-							if (mayHaveSymlink || target.includes("/.") || target.includes("//")) {
-								try {
-									const resolved = realpathSync.native(target);
-									if (resolved !== target) {
-										observe(resolved, wantContents, needsAtime, targetLabel);
-										verifyCapturedChain(resolved, wantContents, needsAtime);
+							if (objProof?.kind === "object") {
+								verifyExactChain(target, objProof.chain, wantContents, needsAtime, target, true);
+								if (objProof.resolvedPath && objProof.resolvedChain) {
+									verifyResolvedEndpoint(
+										target,
+										objProof.resolvedPath,
+										objProof.resolvedChain,
+										wantContents,
+										needsAtime,
+										targetLabel,
+										target,
+										objProof.resolvedMode,
+									);
+								} else if (mayHaveSymlink || target.includes("/.") || target.includes("//")) {
+									try {
+										const resolved = realpathSync.native(target);
+										if (resolved !== target) observe(resolved, wantContents, needsAtime, targetLabel);
+									} catch (error) {
+										if (input.kind !== "symlink" || (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+										symlinkResolved = false;
 									}
-								} catch (error) {
-									if (input.kind !== "symlink" || (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-									symlinkResolved = false;
+								}
+							} else {
+								if (capturedProofs?.size && input.kind === "symlink") {
+									const parentPath = path.dirname(target);
+									const parentProof = capturedProofs.get(parentPath);
+									if (parentProof?.kind === "object") {
+										verifyExactChain(parentPath, parentProof.chain, false, false, target, false);
+									}
+								}
+								// Preserve symlink lookup ancestors as well as the resolved object's ancestors.
+								if (mayHaveSymlink || target.includes("/.") || target.includes("//")) {
+									try {
+										const resolved = realpathSync.native(target);
+										if (resolved !== target) {
+											observe(resolved, wantContents, needsAtime, targetLabel);
+											const resolvedProof = capturedProofs?.get(path.resolve(resolved));
+											if (resolvedProof?.kind === "object") {
+												verifyExactChain(
+													path.resolve(resolved),
+													resolvedProof.chain,
+													wantContents,
+													needsAtime,
+													target,
+													true,
+												);
+											}
+										}
+									} catch (error) {
+										if (input.kind !== "symlink" || (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+										symlinkResolved = false;
+									}
 								}
 							}
 							if (symlinkResolved) observedMasks.set(target, prevMask | obsMask);

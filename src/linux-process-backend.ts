@@ -160,7 +160,7 @@ import type {
 	ProcessHandoff,
 	ProcessReusePlan,
 	SharedValidationCache,
-	ValidatedBindingNode,
+	ValidatedPathProof,
 } from "./process-reuse.ts";
 import {
 	captureAbsenceDependency,
@@ -2533,14 +2533,14 @@ export class LinuxProcessReuseBackend {
 						mountTopologyChanged(session.sourceMounts, currentMounts, paths)
 					)
 						return admissionFailure("stale", "source_mount_policy_changed");
-					const validatedBindings = new Map<string, readonly ValidatedBindingNode[]>();
+					const validatedProofs = new Map<string, ValidatedPathProof>();
 					const result = await validateTransferredProcessEvidence(
 						evidence,
 						session.incompleteReasons,
 						await session.hostReads,
 						validateController.signal,
 						session.sealing.dependencyOrigins,
-						validatedBindings,
+						validatedProofs,
 					).catch((error: unknown) => {
 						if (validateController.signal.aborted || currentAdmission().kind === "disposed")
 							return admissionFailure("indeterminate", "process_session_disposed");
@@ -2556,7 +2556,7 @@ export class LinuxProcessReuseBackend {
 							[...session.incompleteReasons].join(","),
 							result.metrics,
 						);
-					const sealedValid = proof.seal(evidence!.dependencies, (target) => target, undefined, validatedBindings);
+					const sealedValid = proof.seal(evidence!.dependencies, (target) => target, undefined, validatedProofs, true);
 					const valid = () => session.incompleteReasons.size === 0 && sealedValid();
 					if (!valid())
 						return admissionFailure(
@@ -5350,7 +5350,7 @@ export class LinuxProcessReuseBackend {
 			: parentProof && !parentProof.reason && parentProof.root === projection.sourceRoot
 				? parentProof.snapshot()
 				: executionDomainProof((await this.resolveReady()).collector, projection.sourceRoot);
-		const validatedBindings = proof ? new Map<string, readonly ValidatedBindingNode[]>() : undefined;
+		const validatedProofs = proof ? new Map<string, ValidatedPathProof>() : undefined;
 		try {
 			// Proof reads belong to the caller's excluded lookup interval, even when file capture emits owned receipts.
 			const plan = (
@@ -5368,7 +5368,7 @@ export class LinuxProcessReuseBackend {
 							transactionalEffects: true,
 						},
 						validation: {
-							validatedBindings,
+							validatedProofs,
 							resolvePath: (logicalPath) => {
 								if (!session) return projection.toPhysical(logicalPath);
 								if (isPrivateOverlayDirty(session, logicalPath)) return undefined;
@@ -5466,7 +5466,8 @@ export class LinuxProcessReuseBackend {
 					plan.certificate.dependencyCertificate.dependencies,
 					(target) => projection.toPhysical(target),
 					undefined,
-					validatedBindings,
+					validatedProofs,
+					true,
 				) ?? (() => true);
 			const validate = () => isStable() && validateProof();
 			if (!skipInitialValidate && !validate()) {
@@ -6380,7 +6381,7 @@ async function captureDependencies(
 		readonly chain: readonly HostBindingNode[];
 	};
 	const selfUid = BigInt(process.getuid?.() ?? -1);
-	const capturedHostChains = new Map<string, readonly HostBindingNode[]>();
+	const capturedHostChains = new Map<string, ValidatedPathProof>();
 	const walkInputWithChain: (target: string) => Promise<QualifiedHostInput | undefined> = sharedWalk(
 		async (target: string): Promise<QualifiedHostInput | undefined> => {
 			if (containsAnyFilesystemPath(volatilePaths, target)) return;
@@ -6399,7 +6400,7 @@ async function captureDependencies(
 				const parent = await walkInputWithChain(path.dirname(target));
 				if (parent) qualified = { entry: captured, chain: [node, ...parent.chain] };
 			}
-			if (qualified) capturedHostChains.set(target, qualified.chain);
+			if (qualified) capturedHostChains.set(path.resolve(target), { kind: "object", chain: qualified.chain });
 			return qualified;
 		},
 	);
@@ -7701,11 +7702,11 @@ async function captureDependencies(
 						? `${dep.role}\0${0}\0${dep.path}`
 						: `input\0${dep.entriesDigest !== undefined ? 1 : 0}\0${dep.path}`;
 				const cached = await objectCache.get(key);
-				if (cached) capturedHostChains.set(dep.path, cached.chain);
+				if (cached) capturedHostChains.set(path.resolve(dep.path), { kind: "object", chain: cached.chain });
 			}
 		}
 		const hostProofView = session.hostProof.at(captureSince);
-		if (!hostProofView.seal(hostDeps, (target) => target, undefined, capturedHostChains)()) {
+		if (!hostProofView.seal(hostDeps, (target) => target, undefined, capturedHostChains, false)()) {
 			taints.add("mutable_input");
 			add(undefined, `mutable:host_discontinuity:${hostProofView.reason || "observer_discontinuity"}`);
 			sourceComplete = false;
@@ -8895,7 +8896,7 @@ export async function validateTransferredProcessEvidence(
 	readView?: FilesystemReadView,
 	signal?: AbortSignal,
 	dependencyOrigins?: ReadonlyMap<string, string>,
-	validatedBindings?: Map<string, readonly ValidatedBindingNode[]>,
+	validatedProofs?: Map<string, ValidatedPathProof>,
 ): Promise<ResourceValidation> {
 	if (!evidence) {
 		return {
@@ -8912,7 +8913,7 @@ export async function validateTransferredProcessEvidence(
 			readView,
 			signal,
 			failFast: true,
-			validatedBindings,
+			validatedProofs,
 		},
 	);
 	const metrics = {

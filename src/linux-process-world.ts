@@ -455,11 +455,14 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 									action: context.action,
 									parentCheckpoint: context.parentCheckpoint,
 									validate: () => session!.validate(),
-									verifyUnderLocks: () => session!.verifyContinuity?.(),
+									verifyUnderLocks: session!.verifyContinuity
+										? () => session!.verifyContinuity!()
+										: undefined,
 								},
 								snapshot,
 							);
 							const commit = branch.commit.bind(branch);
+							const commitValidated = branch.commitValidated?.bind(branch);
 							const dispose = branch.dispose?.bind(branch);
 							return Object.assign(branch, {
 								effectFree: branch.effectFree === true && !(session!.unadoptable?.() ?? false),
@@ -470,10 +473,18 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 										? []
 										: session!.executionBindings().map((binding) => describeOperation(binding, context.action)),
 								),
-								commit: (commitOptions?: { readonly prevalidated?: boolean }) => {
+								commit: () => {
 									if (operation) throw new Error("internal process output cannot commit an enclosing tool");
-									return session!.ownership.commit(() => commit(commitOptions));
+									return session!.ownership.commit(commit);
 								},
+								...(commitValidated
+									? {
+											commitValidated: () => {
+												if (operation) throw new Error("internal process output cannot commit an enclosing tool");
+												return session!.ownership.commit(commitValidated);
+											},
+										}
+									: {}),
 								dispose: async () => {
 									try {
 										await dispose?.();

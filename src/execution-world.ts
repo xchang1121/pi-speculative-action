@@ -292,6 +292,7 @@ function sealEffectTransaction<Output>(
 		validate: validateAndCommit ?? branch.validate?.bind(branch),
 		reconstruct: branch.reconstruct?.bind(branch),
 		commit: branch.commit.bind(branch),
+		commitValidated: branch.commitValidated?.bind(branch),
 		dispose: branch.dispose.bind(branch),
 		takeCommittedInputs: branch.takeCommittedInputs?.bind(branch),
 		takeReadInputs: branch.takeReadInputs?.bind(branch),
@@ -349,8 +350,9 @@ function sealEffectTransaction<Output>(
 			if (validationPromise === pending) validationPromise = undefined;
 		}
 	};
+	const { commitValidated: _commitValidated, ...publicSealed } = sealed;
 	const transaction: EffectTransaction<Output> = {
-		...sealed,
+		...publicSealed,
 		transactionID: attempt.id,
 		get state() {
 			return attempt.stateValue;
@@ -452,7 +454,7 @@ function sealEffectTransaction<Output>(
 							);
 						}
 						attempt.stateValue = "committing";
-						const output = await sealed.commit();
+						const output = await (sealed.commitValidated ?? sealed.commit)();
 						attempt.stateValue = "committed";
 						return shared ? sealed.output : output;
 					} catch (error) {
@@ -829,7 +831,9 @@ export type WorldBranch<Output> = WorldOutput<Output> & {
 	>;
 	/** Shared adoption returns the sealed output; only exclusive effects may return an updated settlement.
 	 * Unknown failures are indeterminate; backends may mark fully restored failures as recoverable. */
-	readonly commit: (options?: { readonly prevalidated?: boolean }) => Promise<Output>;
+	readonly commit: () => Promise<Output>;
+	/** Optional single-use commit consuming a whole-branch validation reserved by the owning EffectTransaction. */
+	readonly commitValidated?: () => Promise<Output>;
 	/** Idempotently release every branch-local handle. Must be safe before or after commit. */
 	readonly dispose: () => void | Promise<void>;
 };

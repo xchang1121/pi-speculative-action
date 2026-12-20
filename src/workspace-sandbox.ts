@@ -2977,12 +2977,24 @@ export class WorkspaceSandboxService {
 		verifyUnderLocks?: () => string | undefined,
 	): WorldBranch<ToolSettlement> {
 		const validateParent = validate;
-		if (snapshot.readInputs)
+		let validatedOnce = false;
+		if (snapshot.readInputs) {
 			validate = async () => {
+				validatedOnce = false;
 				const inputs = await snapshot.readInputs?.validate?.();
 				if (inputs && inputs.status !== "valid") return inputs;
-				return (await validateParent?.()) ?? inputs!;
+				const settled = (await validateParent?.()) ?? inputs!;
+				if (settled.status === "valid") validatedOnce = true;
+				return settled;
 			};
+		} else if (validateParent) {
+			validate = async () => {
+				validatedOnce = false;
+				const settled = await validateParent();
+				if (settled.status === "valid") validatedOnce = true;
+				return settled;
+			};
+		}
 		const { changes } = snapshot;
 		const { executionFingerprint } = action;
 		const backend = "workspace_branch";
@@ -3007,6 +3019,32 @@ export class WorkspaceSandboxService {
 		let inputs: Map<string, ResourceInput> | undefined = new Map();
 		const release = snapshot.dispose ?? retainWorkspaceChanges(changes);
 		let reads: "available" | "claimed" | "transferred" = "available";
+		const runCommit = (consumeValidated: boolean) =>
+			lifetime.track(
+				commit.run(async () => {
+					if (lifetime.sealed)
+						throw effectCommitFailure(new Error("workspace branch is disposed"), "recoverable");
+					const alreadyValidated = consumeValidated && validatedOnce && Boolean(verifyUnderLocks) && !snapshot.readInputs;
+					validatedOnce = false;
+					if (!alreadyValidated) {
+						const current = await validate?.();
+						if (current && current.status !== "valid")
+							throw effectCommitFailure(
+								new Error("workspace inputs changed before commit"),
+								"recoverable",
+								undefined,
+								current.cause,
+							);
+					}
+					return this.commit(snapshot, inputs, undefined, verifyUnderLocks, sourceRoot).then((output) => {
+						// A proven commit anchors future forks in the live workspace, independently of unadopted ancestors.
+						retained.committed = true;
+						retained.parent = undefined;
+						if (lifetime.sealed) inputs?.clear();
+						return output;
+					});
+				}),
+			);
 		return {
 			backend,
 			effectFree: !changes.some((change) => !change.validationOnly),
@@ -3023,30 +3061,8 @@ export class WorkspaceSandboxService {
 				backend,
 				executionFingerprint,
 			}),
-			commit: (options?: { readonly prevalidated?: boolean }) =>
-				lifetime.track(
-					commit.run(async () => {
-						if (lifetime.sealed)
-							throw effectCommitFailure(new Error("workspace branch is disposed"), "recoverable");
-						if (!options?.prevalidated || !verifyUnderLocks || snapshot.readInputs) {
-							const current = await validate?.();
-							if (current && current.status !== "valid")
-								throw effectCommitFailure(
-									new Error("workspace inputs changed before commit"),
-									"recoverable",
-									undefined,
-									current.cause,
-								);
-						}
-						return this.commit(snapshot, inputs, undefined, verifyUnderLocks, sourceRoot).then((output) => {
-							// A proven commit anchors future forks in the live workspace, independently of unadopted ancestors.
-							retained.committed = true;
-							retained.parent = undefined;
-							if (lifetime.sealed) inputs?.clear();
-							return output;
-						});
-					}),
-				),
+			commit: () => runCommit(false),
+			...(verifyUnderLocks && !snapshot.readInputs ? { commitValidated: () => runCommit(true) } : {}),
 			takeReadInputs: (maxBytes) => {
 				if (reads !== "available" || lifetime.sealed || commit.result) return Promise.resolve(undefined);
 				reads = "claimed";
