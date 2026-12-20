@@ -1291,7 +1291,7 @@ export function diffWorkspaceStructures(
 	const rootReason = changedRootMetadata(before.entries.get(""), after.entries.get(""));
 	if (rootReason) return { effects: [], complete: false, reason: rootReason };
 	const byPath = new Map<string, WorkspaceRegularDelta>();
-	const neededObjects = new Set<string>();
+	const anchors = new Map<string, { path: string; before: boolean } | undefined>();
 	for (const delta of deltas) {
 		const relativePath = path.normalize(delta.relativePath);
 		if (
@@ -1313,7 +1313,7 @@ export function diffWorkspaceStructures(
 			};
 		byPath.set(relativePath, delta);
 		const current = after.entries.get(relativePath);
-		if (current?.kind === "file" && current.object) neededObjects.add(current.object);
+		if (current?.kind === "file" && current.object) anchors.set(current.object, undefined);
 	}
 	const effects: WorkspaceTransactionEffect[] = [];
 	const changedNames = new Set<string>(byPath.keys());
@@ -1328,21 +1328,21 @@ export function diffWorkspaceStructures(
 	}
 	if (changedNames.size === 0) return { effects: Object.freeze([]), complete: true };
 	const names = [...changedNames].sort();
-	const buildAnchors = (snapshot: WorkspaceStructureSnapshot) => {
-		const result = new Map<string, string>();
-		for (const [name, entry] of snapshot.entries) {
-			if (!name || entry.kind !== "file" || !entry.object || !neededObjects.has(entry.object)) continue;
-			const prev = result.get(entry.object);
-			if (prev === undefined || name < prev) result.set(entry.object, name);
+	// An old inode may have an unchanged alias outside the delta. A new inode can only
+	// appear at changed names, so its first name in the sorted walk is its anchor.
+	if (anchors.size) {
+		for (const [name, entry] of before.entries) {
+			if (!name || entry.kind !== "file" || !entry.object || !anchors.has(entry.object)) continue;
+			const prior = anchors.get(entry.object);
+			if (!prior || name < prior.path) anchors.set(entry.object, { path: name, before: true });
 		}
-		return result;
-	};
-	let originals: Map<string, string> | undefined;
-	let results: Map<string, string> | undefined;
+	}
 	for (const relativePath of names) {
 		if (!relativePath) continue;
 		const previous = before.entries.get(relativePath);
 		const current = after.entries.get(relativePath);
+		if (current?.kind === "file" && current.object && anchors.has(current.object) && !anchors.get(current.object))
+			anchors.set(current.object, { path: relativePath, before: false });
 		const delta = byPath.get(relativePath);
 		if (delta) {
 			const reason = regularDeltaFailure(relativePath, previous, current, delta);
@@ -1365,11 +1365,8 @@ export function diffWorkspaceStructures(
 						.sort(),
 				};
 			if (current?.kind === "file" && current.object) {
-				originals ??= buildAnchors(before);
-				results ??= buildAnchors(after);
-				const original = originals.get(current.object);
-				const anchor = original ?? results.get(current.object)!;
-				if (original !== undefined || anchor !== relativePath) {
+				const { path: anchor, before: original } = anchors.get(current.object)!;
+				if (original || anchor !== relativePath) {
 					if (!byPath.has(anchor))
 						return {
 							effects: [],
@@ -1380,11 +1377,11 @@ export function diffWorkspaceStructures(
 						...change,
 						object: {
 							path: projection.toLogical(path.join(after.root, anchor)),
-							before: original !== undefined,
+							before: original,
 						},
 					};
 				}
-				const source = original === undefined ? undefined : before.entries.get(original);
+				const source = original ? before.entries.get(anchor) : undefined;
 				if (
 					source?.kind === "file" &&
 					(source.modified !== current.modified || !sameContent(byPath.get(anchor)!.before, delta.after))

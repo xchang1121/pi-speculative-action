@@ -116,6 +116,7 @@ import { definedProcessEnvironment } from "./linux-process-world.ts";
 import type { Sha256Digest } from "./primitives.ts";
 import {
 	BoundedRecencyMap,
+	LayeredMap,
 	containsAnyFilesystemPath,
 	estimateStructuredBytes,
 	releaseOnce,
@@ -8226,8 +8227,9 @@ async function privateCommits(
 			[...liveOverlaysNeeded].map(async (overlay) => [overlay, await overlay.structure.captureVersions()] as const),
 		),
 	);
-	const afterEntries = new Map(after.snapshot.entries);
-	const entries = new Map(after.snapshot.entries);
+	// Both views share the captured tree. Only owned targets differ, and unchanged aliases remain visible.
+	const afterEntries = LayeredMap.fork(after.snapshot.entries);
+	const entries = LayeredMap.fork(after.snapshot.entries);
 	const deltas: WorkspaceRegularDelta[] = [];
 	const before = new Map<string, DynamicDependency | undefined>();
 	const hostBefore = new Set<string>();
