@@ -806,11 +806,8 @@ function assembleAgentExecutionHost(
 		...(options.actorForkPlanSource ? [options.actorForkPlanSource.source] : []),
 	];
 	const remembered = new Map<string, { key: ActionKey; binding: ExecutionOperationBinding }>();
-	const issuedBindingVersion = new Map<string, number>();
-	let workspaceVersion = 0;
 	const forgetRemembered = (id: string) => {
 		remembered.delete(id);
-		issuedBindingVersion.delete(id);
 	};
 	const remember = (
 		key: ActionKey | undefined,
@@ -1387,7 +1384,6 @@ function assembleAgentExecutionHost(
 					}
 				}
 				if (!write && (!changed || (!changed.uncertain && !dirtyPaths.size))) return;
-				const changeVersion = ++workspaceVersion;
 				const candidates: [string, { key: ActionKey; binding: ExecutionOperationBinding }][] = [];
 				for (const entry of remembered.entries()) {
 					const [id, { key, binding }] = entry;
@@ -1410,7 +1406,7 @@ function assembleAgentExecutionHost(
 					entry: [id, { key, binding }],
 					stale,
 				} of checked) {
-					if (!stale || closed || issuedBindingVersion.get(id) === changeVersion) continue;
+					if (!stale || closed) continue;
 					if (binding.available === false || binding.fed) {
 						forgetRemembered(id);
 						continue;
@@ -1420,7 +1416,6 @@ function assembleAgentExecutionHost(
 					const permission = (await resolveBinding(tool.name, key.input, key.schemaHash, tool)).action;
 					const definition = permission && actionSemantics.definition(permission);
 					if (!permission || permission.hash !== binding.permissionHash || !definition || closed) continue;
-					issuedBindingVersion.set(id, changeVersion);
 					const call: ExecutionCall = { tool: tool.name, input: key.input };
 					const epoch = definition.epoch + ":operation:" + binding.backend;
 					const op = buildActionKey({
@@ -1434,7 +1429,7 @@ function assembleAgentExecutionHost(
 						},
 					});
 					calls.set(call, { tool, turnID, binding: { action: op }, rejections: [] });
-					const run = measured(call, () => local.speculate(call));
+					const run = measured(call, () => local.speculate(call, { detached: true }));
 					unreleased.add(run.runID);
 					void pending
 						.track(

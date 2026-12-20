@@ -220,6 +220,7 @@ import type {
 	SandboxWorkspaceChange,
 	SandboxWorkspaceContext,
 	WorkspaceObservedAccess,
+	WorkspaceResolvedTarget,
 	WorkspaceStructureSnapshot,
 	WorkspaceRegularDelta,
 	WorkspaceTransactionCapture,
@@ -559,6 +560,12 @@ function mergeObservedAccess(
 		target.set(name, update);
 		return;
 	}
+	const mergeLists = (a?: readonly string[], b?: readonly string[]) =>
+		a?.length && b?.length ? [...new Set([...a, ...b])] : (a?.length ? a : b);
+	const resolvedPaths = mergeLists(prev.resolvedPaths, update.resolvedPaths);
+	const resolvedObjects = mergeLists(prev.resolvedObjects, update.resolvedObjects);
+	const noFollowResolvedPaths = mergeLists(prev.noFollowResolvedPaths, update.noFollowResolvedPaths);
+	const noFollowResolvedObjects = mergeLists(prev.noFollowResolvedObjects, update.noFollowResolvedObjects);
 	target.set(name, {
 		...(prev.followAt !== undefined || update.followAt !== undefined
 			? { followAt: Math.max(prev.followAt ?? -Infinity, update.followAt ?? -Infinity) }
@@ -572,6 +579,12 @@ function mergeObservedAccess(
 		...(prev.dirNoFollowAt !== undefined || update.dirNoFollowAt !== undefined
 			? { dirNoFollowAt: Math.max(prev.dirNoFollowAt ?? -Infinity, update.dirNoFollowAt ?? -Infinity) }
 			: {}),
+		...(resolvedPaths?.length ? { resolvedPaths } : {}),
+		...(resolvedObjects?.length ? { resolvedObjects } : {}),
+		...(prev.followUnresolved || update.followUnresolved ? { followUnresolved: true as const } : {}),
+		...(noFollowResolvedPaths?.length ? { noFollowResolvedPaths } : {}),
+		...(noFollowResolvedObjects?.length ? { noFollowResolvedObjects } : {}),
+		...(prev.noFollowUnresolved || update.noFollowUnresolved ? { noFollowUnresolved: true as const } : {}),
 	});
 }
 async function readWriterTrace(
@@ -4350,9 +4363,21 @@ export class LinuxProcessReuseBackend {
 														field === "blocks",
 												));
 										const isDir = isListed || entrySensitiveDirMeta;
+										const resolvedInfo = observation.observedResolved?.get(`${follow ? 1 : 0}\0${name}`);
 										mergeObservedAccess(observedMap, name, {
 											...(follow ? { followAt: at } : { noFollowAt: at }),
 											...(isDir ? (isListed || follow ? { dirFollowAt: at } : { dirNoFollowAt: at }) : {}),
+											...(follow
+												? {
+														...(resolvedInfo?.paths?.length ? { resolvedPaths: resolvedInfo.paths } : {}),
+														...(resolvedInfo?.objects?.length ? { resolvedObjects: resolvedInfo.objects } : {}),
+														...(!resolvedInfo || resolvedInfo.unresolved ? { followUnresolved: true as const } : {}),
+													}
+												: {
+														...(resolvedInfo?.paths?.length ? { noFollowResolvedPaths: resolvedInfo.paths } : {}),
+														...(resolvedInfo?.objects?.length ? { noFollowResolvedObjects: resolvedInfo.objects } : {}),
+														...(!resolvedInfo || resolvedInfo.unresolved ? { noFollowUnresolved: true as const } : {}),
+													}),
 										});
 									}
 									own.observed = observedMap;
@@ -4413,6 +4438,8 @@ export class LinuxProcessReuseBackend {
 											noFollowAt: endAt,
 											dirFollowAt: endAt,
 											dirNoFollowAt: endAt,
+											followUnresolved: true,
+											noFollowUnresolved: true,
 										});
 								}
 								own.observed = fallbackObserved;
@@ -4605,6 +4632,7 @@ export class LinuxProcessReuseBackend {
 								external,
 								sources.flatMap((child) => child.evidence ?? []),
 								privateBefore,
+								delta.resolvedTargets,
 							);
 							if (evidence.incompleteReasons.length) {
 								this.setError(session, `evidence:${evidence.incompleteReasons.join(",")}`);
@@ -5821,6 +5849,8 @@ async function sealSessionEvidence(
 			effects,
 			external,
 			writers.flatMap((writer) => writer.evidence ?? []),
+			undefined,
+			capture.resolvedTargets,
 		);
 		const retryableCoverage = Boolean(session.workspace.processCoverage?.plan());
 		for (const reason of evidence.incompleteReasons) {
@@ -5895,6 +5925,7 @@ async function captureDependencies(
 	external: Awaited<ReturnType<typeof privateCommits>>,
 	runs: readonly DynamicDependencyCertificate[] = [],
 	privateBefore?: PrivatePrestate,
+	resolvedTargets?: ReadonlyMap<string, WorkspaceResolvedTarget>,
 ) {
 	if (!effects.complete) throw new Error(`workspace effects are incomplete: ${effects.reason}`);
 	await using privateReads = FilesystemReadView.ambient();
@@ -6556,6 +6587,47 @@ async function captureDependencies(
 		add({ kind: "free_port", path: `/proc/net/port/${port}`, port });
 	}
 	const pending = [...observed];
+	if (resolvedTargets?.size) {
+		const rootPrefixes = [session.workspace.sandboxRoot, session.sourceRoot].map((root) =>
+			root.length > 1 && root.endsWith("/") ? root.slice(0, -1) : root,
+		);
+		const rawRelOf = (target: string): string | undefined => {
+			for (const root of rootPrefixes) {
+				if (target === root) return "";
+				if (target.startsWith(`${root}/`)) return target.slice(root.length + 1);
+			}
+			return undefined;
+		};
+		const toLogical = (rel: string) => (rel ? path.posix.join(session.sourceRoot, rel) : session.sourceRoot);
+		const seenLookups = new Set<string>();
+		const matchedRaw = new Set<string>();
+		for (const resolved of resolvedTargets.values()) {
+			for (const lookup of resolved.baselineLookups) {
+				if (seenLookups.has(lookup)) continue;
+				seenLookups.add(lookup);
+				const lookupPath = toLogical(lookup);
+				if (coverage) cover(lookupPath, false);
+				pending.push({ path: lookupPath, role: "input" as const, followSymlinks: false as const });
+			}
+		}
+		for (const item of observed) {
+			const follow = item.role === "metadata" ? item.followSymlinks : item.followSymlinks !== false;
+			const rawRel = rawRelOf(item.path);
+			const key = rawRel !== undefined ? `${follow ? 1 : 0}\0${rawRel}` : undefined;
+			const resolved = key !== undefined ? resolvedTargets.get(key) : undefined;
+			if (!resolved) continue;
+			matchedRaw.add(key!);
+			const targetPath = toLogical(resolved.target);
+			if (coverage) cover(targetPath, item.role !== "metadata" && Boolean(item.listed));
+			pending.push({ ...item, path: targetPath, followSymlinks: false as const });
+		}
+		for (const [key, resolved] of resolvedTargets) {
+			if (matchedRaw.has(key)) continue;
+			const targetPath = toLogical(resolved.target);
+			if (coverage) cover(targetPath, false);
+			pending.push({ path: targetPath, role: "input" as const, followSymlinks: false as const });
+		}
+	}
 	const seenImages = new Set<string>();
 	const hostPaths = new Map<
 		string,
@@ -7095,6 +7167,12 @@ function writerOwnership(
 					...(access.noFollowAt !== undefined ? { noFollowAt: endAt } : {}),
 					...(access.dirFollowAt !== undefined ? { dirFollowAt: endAt } : {}),
 					...(access.dirNoFollowAt !== undefined ? { dirNoFollowAt: endAt } : {}),
+					...(access.resolvedPaths?.length ? { resolvedPaths: access.resolvedPaths } : {}),
+					...(access.resolvedObjects?.length ? { resolvedObjects: access.resolvedObjects } : {}),
+					...(access.followUnresolved ? { followUnresolved: true as const } : {}),
+					...(access.noFollowResolvedPaths?.length ? { noFollowResolvedPaths: access.noFollowResolvedPaths } : {}),
+					...(access.noFollowResolvedObjects?.length ? { noFollowResolvedObjects: access.noFollowResolvedObjects } : {}),
+					...(access.noFollowUnresolved ? { noFollowUnresolved: true as const } : {}),
 				});
 			} else {
 				mergeObservedAccess(observed, name, access);
@@ -7104,7 +7182,7 @@ function writerOwnership(
 			writer.workspaceWrites ??
 			writer.written!.map((p): WorkspaceWriteRecord => ({ operands: [{ path: p, followFinal: true }] }));
 		for (const op of writerOps) {
-			const key = `${op.naming ?? ""}:${op.externalPeer ? 1 : 0}\0${op.operands.map((o) => `${o.followFinal ? 1 : 0}:${o.path}`).join("\0")}`;
+			const key = `${op.naming ?? ""}:${op.externalPeer ? 1 : 0}:${op.unlinked ? 1 : 0}\0${op.operands.map((o) => `${o.followFinal ? 1 : 0}:${o.path}:${o.resolvedPath ?? ""}:${o.targetObject ?? ""}`).join("\0")}`;
 			if (!writesMap.has(key)) writesMap.set(key, op);
 		}
 	}

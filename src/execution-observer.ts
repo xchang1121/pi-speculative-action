@@ -33,12 +33,29 @@ export type ObservedProcessPath =
 			readonly followSymlinks: boolean;
 			readonly afterWrite?: true;
 	  } & StatObservation);
+/** One workspace write operand with final-symlink semantics and optional kernel operation-time proof. */
+export interface WorkspaceWriteOperand {
+	readonly path: string;
+	readonly followFinal: boolean;
+	/** Kernel operation-time resolved canonical workspace path (`bpf_d_path` on this syscall), when proven. */
+	readonly resolvedPath?: string;
+	/** Kernel operation-time target object identity (`${stat.dev}:${stat.ino}`) on this syscall, when proven. */
+	readonly targetObject?: string;
+}
 /** One workspace write operation with per-operand final-symlink semantics and naming-mutation role. */
 export interface WorkspaceWriteRecord {
-	readonly operands: readonly { readonly path: string; readonly followFinal: boolean }[];
+	readonly operands: readonly WorkspaceWriteOperand[];
 	readonly naming?: "symlink" | "rename" | "link";
+	/** True when this call removes a directory entry (`unlink*`/`rmdir`). */
+	readonly unlinked?: true;
 	/** True when a multi-operand `rename`/`link` had its peer operand outside the workspace roots. */
 	readonly externalPeer?: true;
+}
+/** Operation-time resolved workspace targets recorded for follow-final observations of one raw workspace path. */
+export interface ObservedResolvedTargets {
+	readonly paths?: readonly string[];
+	readonly objects?: readonly string[];
+	readonly unresolved?: true;
 }
 export interface ExecutionObservation {
 	readonly streamMetadataObserved?: boolean;
@@ -72,6 +89,8 @@ export interface ExecutionObservation {
 	readonly workspaceWrites?: readonly WorkspaceWriteRecord[];
 	/** Transient in-memory last return wall-clock ms per raw workspace-relative path (`Infinity` when unbounded); never persisted. */
 	readonly observedAt?: ReadonlyMap<string, number>;
+	/** Transient in-memory kernel operation-time resolved targets keyed by `${follow ? 1 : 0}\0${raw}`; never persisted. */
+	readonly observedResolved?: ReadonlyMap<string, ObservedResolvedTargets>;
 	/** Paths outside the workspace it wrote, which a private branch took. */
 	readonly external?: readonly string[];
 	/** Parent directories outside the workspace mutated by creating/removing/renaming children in the sandbox. */
@@ -248,7 +267,7 @@ type BinaryRecord = {
 	layout: number;
 	operands: (string | undefined)[];
 	anchors: readonly (FileIdentity | undefined)[];
-	resolved: { path: string; file?: FileIdentity }[];
+	resolved: { path?: string; file?: FileIdentity }[];
 	result?: number;
 	file?: FileIdentity;
 	second?: FileIdentity;
@@ -610,7 +629,7 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 						? ""
 						: `${(record.layout >> 12) & 15}:${objectKey(record.anchors[0]) ?? ""}`;
 			const resolvedKey = record.resolved.length
-				? record.resolved.map((item) => `${item.path}\0${objectKey(item.file) ?? ""}`).join("\0")
+				? record.resolved.map((item) => `${item.path ?? ""}\0${objectKey(item.file) ?? ""}`).join("\0")
 				: "";
 			const queryKey = [
 				record.name,
@@ -919,15 +938,20 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 			if (op === undefined) record.incomplete ??= "non_utf8_pathname:" + record.name;
 			else record.operands[kind - 17] = op;
 			record.pathErrors = (record.pathErrors ?? 0) & ~(1 << (kind - 17));
-		} else if (kind === 23 && size > 24) {
+		} else if (kind === 23 && size >= 24) {
 			if (record.resolved === EMPTY_RESOLVED) record.resolved = [];
-			const resolvedPath = tryPathname(body.subarray(24));
-			if (resolvedPath === undefined) record.incomplete ??= "non_utf8_pathname:" + record.name;
-			else
-				record.resolved.push({
-					path: physicalName(resolvedPath, privateUpper),
-					file: identity(body, 0),
-				});
+			const file = identity(body, 0);
+			if (size > 24) {
+				const resolvedPath = tryPathname(body.subarray(24));
+				if (resolvedPath === undefined) record.incomplete ??= "non_utf8_pathname:" + record.name;
+				else
+					record.resolved.push({
+						path: physicalName(resolvedPath, privateUpper),
+						file,
+					});
+			} else if (file) {
+				record.resolved.push({ file });
+			}
 		} else if (kind === 22 && size >= 2) {
 			record.addressFamily = body.readUInt16LE();
 			if (record.addressFamily === 1) {
@@ -1204,6 +1228,12 @@ function linuxDevice(major: bigint, minor: bigint): bigint {
 }
 function sameKernelFile(file: FileIdentity, stat: Pick<BigIntStats, "dev" | "ino">) {
 	return file.inode === stat.ino && linuxDevice(BigInt(file.device >>> 20), BigInt(file.device & 0xfffff)) === stat.dev;
+}
+function kernelObjectId(file?: FileIdentity): string | undefined {
+	if (!file) return undefined;
+	const kind = file.mode & 0xf000;
+	if (kind !== 0x8000 && kind !== 0x4000) return undefined;
+	return `${linuxDevice(BigInt(file.device >>> 20), BigInt(file.device & 0xfffff))}:${file.inode}`;
 }
 /** Match the kernel's installed image to the file stat taken while this exec was stopped. */
 export function installedImageStart(events: readonly BinaryRecord[], image: { dev: bigint; ino: bigint }): number {
@@ -1586,7 +1616,7 @@ export function traceTail(
 			const key = objectKey(record.file);
 			const value =
 				record.paths?.[0] ??
-				record.resolved.find((entry) => filePath(entry.path) && objectKey(entry.file) === key)?.path;
+				record.resolved.find((entry) => entry.path && filePath(entry.path) && objectKey(entry.file) === key)?.path;
 			if (key && value) names.set(key, value);
 			if (key && record.paths?.[0] && !record.broker) {
 				const openFlags =
@@ -2166,12 +2196,71 @@ export async function observeExecution(
 	const written = new Set<string>();
 	const workspaceWrites = new Map<string, WorkspaceWriteRecord>();
 	const observedAt = new Map<string, number>();
+	const observedResolved = new Map<string, { paths: Set<string>; objects: Set<string>; unresolved?: true }>();
 	const recordObservedAt = (target: string, bound: number) => {
 		const rawLocal = rawRelative(target);
 		if (rawLocal === undefined) return;
 		const prev = observedAt.get(rawLocal);
 		if (prev === Infinity) return;
 		observedAt.set(rawLocal, bound === Infinity ? Infinity : Math.max(prev ?? 0, bound));
+	};
+	const recordResolution = (
+		record: BinaryRecord,
+		slot: number,
+	): { readonly resolvedAbs?: string; readonly targetObject?: string } => {
+		if (namingKind(record.name) || slot !== 0) return {};
+		if (isOpen(record.name)) {
+			const key = objectKey(record.file);
+			const matched = [
+				...new Set(
+					record.resolved
+						.filter((e) => e.path && filePath(e.path) && objectKey(e.file) === key)
+						.map((e) => e.path!),
+				),
+			];
+			const targetObject = kernelObjectId(record.file);
+			return {
+				...(matched.length === 1 ? { resolvedAbs: matched[0] } : {}),
+				...(targetObject ? { targetObject } : {}),
+			};
+		}
+		if (record.resolved.length === 1) {
+			const entry = record.resolved[0]!;
+			const resolvedAbs = entry.path && filePath(entry.path) ? entry.path : undefined;
+			const targetObject = kernelObjectId(entry.file);
+			return { ...(resolvedAbs ? { resolvedAbs } : {}), ...(targetObject ? { targetObject } : {}) };
+		}
+		if (
+			(isStat(record.name) || record.name === "getdents" || record.name === "getdents64") &&
+			record.descriptorPath &&
+			filePath(record.descriptorPath)
+		)
+			return { resolvedAbs: record.descriptorPath };
+		const targetObject =
+			record.anchors[0] &&
+			(record.name.startsWith("descriptor_") ||
+				record.name === "mmap" ||
+				record.name.startsWith("write") ||
+				record.name.startsWith("pwrite"))
+				? kernelObjectId(record.anchors[0])
+				: undefined;
+		return targetObject ? { targetObject } : {};
+	};
+	const recordObservedFollow = (
+		target: string,
+		ok: boolean,
+		resolution: { readonly resolvedAbs?: string; readonly targetObject?: string },
+		follow = true,
+	) => {
+		const rawLocal = rawRelative(target);
+		if (rawLocal === undefined) return;
+		const key = `${follow ? 1 : 0}\0${rawLocal}`;
+		let entry = observedResolved.get(key);
+		if (!entry) observedResolved.set(key, (entry = { paths: new Set(), objects: new Set() }));
+		const resolvedLocal = ok && resolution.resolvedAbs ? rawRelative(resolution.resolvedAbs) : undefined;
+		if (resolvedLocal !== undefined) entry.paths.add(resolvedLocal);
+		else if (ok && !resolution.resolvedAbs && resolution.targetObject) entry.objects.add(resolution.targetObject);
+		else entry.unresolved = true;
 	};
 	const external = new Set<string>();
 	const sinks = new Map<string, BigIntStats | undefined>();
@@ -2230,26 +2319,46 @@ export async function observeExecution(
 		if (localDir !== undefined) writtenParents.add(localDir);
 	};
 	const recordWorkspaceWrite = (
-		operands: readonly { readonly path: string; readonly followFinal: boolean }[],
+		operands: readonly WorkspaceWriteOperand[],
 		naming?: "symlink" | "rename" | "link",
 		externalPeer?: true,
+		unlinked?: true,
 	) => {
 		if (!operands.length) return;
-		const key = `${naming ?? ""}:${externalPeer ? 1 : 0}\0${operands.map((o) => `${o.followFinal ? 1 : 0}:${o.path}`).join("\0")}`;
+		const key = `${naming ?? ""}:${externalPeer ? 1 : 0}:${unlinked ? 1 : 0}\0${operands.map((o) => `${o.followFinal ? 1 : 0}:${o.path}:${o.resolvedPath ?? ""}:${o.targetObject ?? ""}`).join("\0")}`;
 		if (!workspaceWrites.has(key))
 			workspaceWrites.set(key, {
 				operands,
 				...(naming ? { naming } : {}),
+				...(unlinked ? { unlinked } : {}),
 				...(externalPeer ? { externalPeer } : {}),
 			});
 	};
-	const mutation = (name: string, followFinal = true): { readonly path: string; readonly followFinal: boolean } | "external" | undefined => {
+	const mutation = (
+		name: string,
+		followFinal = true,
+		resolution?: { readonly resolvedAbs?: string; readonly targetObject?: string },
+	): WorkspaceWriteOperand | "external" | undefined => {
 		markParent(name);
 		if (ephemeral?.has(name)) return undefined;
 		const local = relative(name);
 		if (local !== undefined) {
 			written.add(local);
-			return { path: rawRelative(name) ?? local, followFinal };
+			const resolvedPath =
+				followFinal && resolution?.resolvedAbs ? rawRelative(resolution.resolvedAbs) : undefined;
+			if (followFinal && resolution?.resolvedAbs && resolvedPath === undefined) {
+				external.add(resolution.resolvedAbs);
+			}
+			const targetObject =
+				followFinal && !(resolution?.resolvedAbs && resolvedPath === undefined)
+					? resolution?.targetObject
+					: undefined;
+			return {
+				path: rawRelative(name) ?? local,
+				followFinal,
+				...(resolvedPath !== undefined ? { resolvedPath } : {}),
+				...(targetObject !== undefined ? { targetObject } : {}),
+			};
 		}
 		external.add(name);
 		return "external";
@@ -2301,7 +2410,9 @@ export async function observeExecution(
 		if (record.exec || name === "forked" || name === "terminated") continue;
 		if (name === "image") {
 			if (record !== byPid.get(root.pid)?.[root.start] || !options.launchPath) {
+				const targetObject = kernelObjectId(record.file);
 				for (const file of record.paths ?? []) {
+					recordObservedFollow(file, true, targetObject ? { targetObject } : {});
 					add(file, "executable");
 					openedPaths.add(file);
 				}
@@ -2326,6 +2437,8 @@ export async function observeExecution(
 					if (!srcPath) taints.add("untracked_fd");
 					else if (!ephemeral?.has(srcPath)) {
 						if (roots.length) recordObservedAt(srcPath, recordBound);
+						const targetObject = kernelObjectId(src);
+						recordObservedFollow(srcPath, true, targetObject ? { targetObject } : {});
 						add(srcPath, "input");
 					}
 				}
@@ -2359,7 +2472,8 @@ export async function observeExecution(
 							);
 						}
 						if (!isDiscard) {
-							const op = mutation(dstPath);
+							const targetObject = kernelObjectId(dst);
+							const op = mutation(dstPath, true, targetObject ? { targetObject } : undefined);
 							if (op && op !== "external") recordWorkspaceWrite([op]);
 						}
 					}
@@ -2385,8 +2499,11 @@ export async function observeExecution(
 				taints.add("untracked_fd");
 				incomplete.add("unresolved_fd_write");
 			}
-			const callOperands: { readonly path: string; readonly followFinal: boolean }[] = [];
+			const callOperands: WorkspaceWriteOperand[] = [];
 			let sawExternal = false;
+			const naming = namingKind(name);
+			const unlinked =
+				name === "unlink" || name === "unlinkat" || name === "rmdir" ? (true as const) : undefined;
 			for (let slot = 0; slot < (paths?.length ?? 0); slot++) {
 				const target = paths![slot]!;
 				const sink = isOpen(name) ? record.file : ["descriptor_write", "write", "writev"].includes(name) ? file : undefined;
@@ -2422,12 +2539,13 @@ export async function observeExecution(
 						if (matchedDiscard) continue;
 					}
 				}
-				const op = mutation(target, operandFollowsFinal(record, slot));
+				const followFinal = operandFollowsFinal(record, slot);
+				const resolution = followFinal && !naming ? recordResolution(record, slot) : undefined;
+				const op = mutation(target, followFinal, resolution);
 				if (op === "external") sawExternal = true;
 				else if (op) callOperands.push(op);
 			}
-			const naming = namingKind(name);
-			recordWorkspaceWrite(callOperands, naming, naming && sawExternal ? true : undefined);
+			recordWorkspaceWrite(callOperands, naming, naming && sawExternal ? true : undefined, unlinked);
 		}
 		const channel = endpoint(file) ?? (isStat(name) ? record.descriptorPath : undefined);
 		const destination = channel ? (options.outputEndpoints?.indexOf(channel) ?? -1) : -1;
@@ -2507,6 +2625,7 @@ export async function observeExecution(
 				continue;
 			}
 			if (result === -2 || result === -111 || result === -13) {
+				recordObservedFollow(record.socket, false, {});
 				add(record.socket, "input", result === -2 ? "ENOENT" : undefined);
 				continue;
 			}
@@ -2532,6 +2651,7 @@ export async function observeExecution(
 					? hermeticNet.classify(record, privateChannels) === "hermetic"
 					: false;
 			if (name === "bind" && record.addressFamily === 1 && record.socket?.startsWith("/") && (result === -2 || result === -20)) {
+				recordObservedFollow(record.socket, false, {});
 				add(record.socket, "input", result === -2 ? "ENOENT" : "ENOTDIR");
 			}
 			if (isOptionProbe) {
@@ -2732,6 +2852,7 @@ export async function observeExecution(
 		if (name === "getdents" || name === "getdents64") {
 			if (ok && paths?.length) {
 				if (!ephemeral?.has(paths[0]!)) {
+					recordObservedFollow(paths[0]!, true, recordResolution(record, 0));
 					add(paths[0]!, "input");
 					markListed(paths[0]!, true);
 					taints.add("descriptor_observation");
@@ -2757,8 +2878,10 @@ export async function observeExecution(
 				continue;
 			}
 			const followSymlinks = operandFollowsFinal(record, 0);
+			const statResolution = recordResolution(record, 0);
 			for (const path of paths) {
 				if (ephemeral?.has(path)) continue;
+				recordObservedFollow(path, true, statResolution, followSymlinks);
 				const key = [path, followSymlinks, record.stat.fields?.join(",")].join("\0");
 				const relPath = relative(path);
 				const afterWrite =
@@ -2830,6 +2953,7 @@ export async function observeExecution(
 			const file = paths![slot]!;
 			if (ephemeral?.has(file)) continue;
 			const obsFollow = operandFollowsFinal(record, slot);
+			recordObservedFollow(file, ok, ok ? recordResolution(record, slot) : {}, obsFollow);
 			add(file, isExec(name) ? "executable" : "input", failure, obsFollow);
 			if (
 				(result === -39 || result === -17) &&
@@ -2863,7 +2987,10 @@ export async function observeExecution(
 		}
 	if (ephemeral?.size) {
 		for (const target of ephemeral) {
-			if (!ephemeral.has(path.posix.dirname(target))) add(target, "input", "ENOENT");
+			if (!ephemeral.has(path.posix.dirname(target))) {
+				recordObservedFollow(target, false, {});
+				add(target, "input", "ENOENT");
+			}
 		}
 	}
 	const touched = new Set(
@@ -2890,6 +3017,14 @@ export async function observeExecution(
 		}
 	}
 	if (incomplete.size) taints.add("trace_incomplete");
+	const resolvedObservedMap = new Map<string, ObservedResolvedTargets>();
+	for (const [raw, entry] of observedResolved) {
+		resolvedObservedMap.set(raw, {
+			...(entry.paths.size ? { paths: [...entry.paths] } : {}),
+			...(entry.objects.size ? { objects: [...entry.objects] } : {}),
+			...(entry.unresolved ? { unresolved: true as const } : {}),
+		});
+	}
 	return {
 		complete: !incomplete.size,
 		paths: [
@@ -2918,6 +3053,7 @@ export async function observeExecution(
 		written: [...written].sort(),
 		...(workspaceWrites.size ? { workspaceWrites: [...workspaceWrites.values()] } : {}),
 		...(observedAt.size ? { observedAt } : {}),
+		...(resolvedObservedMap.size ? { observedResolved: resolvedObservedMap } : {}),
 		external: [...external].sort(),
 		...(() => {
 			const parents = [...writtenParents].filter((dir) => dir.startsWith("/") && relative(dir) === undefined).sort();

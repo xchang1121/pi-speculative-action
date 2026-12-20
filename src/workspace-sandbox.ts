@@ -294,6 +294,11 @@ export interface WorkspaceRegularDelta extends WorkspaceFileMutation {
 	/** The identity that stands for the before bytes (see `settledIdentity`): an unchanged file proves its baseline by it. */
 	readonly beforeIdentity?: string;
 }
+/** Proven canonical target and intermediate baseline lookups (symlinks + `..`-crossed dirs) for a mutated-symlink walk. */
+export interface WorkspaceResolvedTarget {
+	readonly target: string;
+	readonly baselineLookups: readonly string[];
+}
 export type WorkspaceTransactionDelta =
 	| {
 			readonly complete: true;
@@ -301,6 +306,8 @@ export type WorkspaceTransactionDelta =
 			readonly changes: readonly WorkspaceRegularDelta[];
 			readonly before: WorkspaceStructureSnapshot;
 			readonly after: WorkspaceStructureSnapshot;
+			/** Raw workspace-relative paths resolved through single-assignment created symlinks, with intermediate baseline symlinks. */
+			readonly resolvedTargets?: ReadonlyMap<string, WorkspaceResolvedTarget>;
 			/** Release retained immutable pre-image references once sealing/dependency capture completes. */
 			readonly release?: () => void;
 	  }
@@ -311,6 +318,7 @@ export type WorkspaceTransactionDelta =
 			readonly changes: readonly [];
 			readonly before: WorkspaceStructureSnapshot;
 			readonly after: WorkspaceStructureSnapshot;
+			readonly resolvedTargets?: ReadonlyMap<string, WorkspaceResolvedTarget>;
 			readonly release?: () => void;
 	  }
 	| {
@@ -341,6 +349,14 @@ export interface WorkspaceObservedAccess {
 	readonly noFollowAt?: number;
 	readonly dirFollowAt?: number;
 	readonly dirNoFollowAt?: number;
+	/** Kernel operation-time resolved targets for follow-final accesses (`followFinal = true`). */
+	readonly resolvedPaths?: readonly string[];
+	readonly resolvedObjects?: readonly string[];
+	readonly followUnresolved?: true;
+	/** Kernel operation-time resolved targets for non-follow-final accesses (`followFinal = false`, e.g. `lstat` through a created parent symlink). */
+	readonly noFollowResolvedPaths?: readonly string[];
+	readonly noFollowResolvedObjects?: readonly string[];
+	readonly noFollowUnresolved?: true;
 }
 /** Interval interference query in workspace-relative paths starting at a transaction's valid checkpoint. */
 export interface WorkspaceWriteCheck {
@@ -2972,30 +2988,6 @@ export class WorkspaceSandboxService {
 										currentFile?.mode !== change.beforeMode
 									)
 										throw new Error(`resource changed before commit: ${change.resource}`);
-									const isCrossObjectLink =
-										!change.validationOnly &&
-										change.after !== undefined &&
-										change.afterMode !== undefined &&
-										((!change.object && objects.has("0:" + change.target)) ||
-											Boolean(change.object && !change.object.before) ||
-											(Boolean(change.object?.before) &&
-												change.target !== change.object!.path &&
-												!change.aliases?.includes(change.object!.path)));
-									if (
-										isCrossObjectLink &&
-										resolveCommitMode(currentFile, change) !== change.afterMode
-									) {
-										const sameExisting =
-											change.object?.before && currentFile?.identity
-												? await view.stat(change.object.path).then(
-														(sourceInfo) =>
-															sourceInfo.dev === currentFile.identity!.dev &&
-															sourceInfo.ino === currentFile.identity!.ino,
-														() => false,
-													)
-												: false;
-										if (!sameExisting) throw new Error("inconsistent linked permissions");
-									}
 								}
 								if (change.accessMode) await access(await view.realpath(change.target), change.accessMode);
 								if (isSandboxFileChange(change) && change.aliases)
@@ -3014,6 +3006,41 @@ export class WorkspaceSandboxService {
 						if (readonlySource) {
 							await openDescriptors(changes.filter((change) => isSandboxFileChange(change)));
 							await mapFilesystem(changes, verifyDescriptor);
+						}
+						const isSameExistingObject = (change: SandboxFileChange): boolean => {
+							const reference = change.object;
+							if (!reference?.before) return false;
+							const group = objects.get(`1:${reference.path}`)!;
+							const prior = baselines.get(change) as RegularFileState | undefined;
+							const sourceState = baselines.get(group.source) as RegularFileState | undefined;
+							return Boolean(
+								prior?.identity &&
+									sourceState?.identity &&
+									prior.identity.dev === sourceState.identity.dev &&
+									prior.identity.ino === sourceState.identity.ino,
+							);
+						};
+						if (process.platform !== "win32") {
+							for (const change of changes) {
+								if (
+									!isSandboxFileChange(change) ||
+									change.validationOnly ||
+									change.after === undefined ||
+									change.afterMode === undefined
+								)
+									continue;
+								const isCrossObjectLink =
+									(!change.object && objects.has("0:" + change.target)) ||
+									Boolean(change.object && !change.object.before) ||
+									(Boolean(change.object?.before) && !isSameExistingObject(change));
+								if (
+									isCrossObjectLink &&
+									resolveCommitMode(baselines.get(change) as RegularFileState | undefined, change) !==
+										change.afterMode
+								) {
+									throw new Error("inconsistent linked permissions");
+								}
+							}
 						}
 						await mapFilesystem(changes, async (change) => {
 							if (
@@ -3038,16 +3065,8 @@ export class WorkspaceSandboxService {
 							if (isSandboxFileChange(change) && change.object) {
 								const reference = change.object;
 								const group = objects.get(`${Number(reference.before)}:${reference.path}`)!;
-								const prior = baselines.get(change) as RegularFileState | undefined;
 								const sourceState = baselines.get(group.source) as RegularFileState | undefined;
-								if (
-									reference.before &&
-									prior?.identity &&
-									sourceState?.identity &&
-									prior.identity.dev === sourceState.identity.dev &&
-									prior.identity.ino === sourceState.identity.ino
-								)
-									continue;
+								if (isSameExistingObject(change)) continue;
 								const source = reference.before ? reference.path : staged.get(group.source)!;
 								const linkDir = change.before !== undefined ? path.dirname(change.target) : change.root;
 								const temporary = path.join(linkDir, `${SANDBOX_STAGING_FILE_PREFIX}${randomUUID()}.tmp`);
@@ -8018,6 +8037,8 @@ async function createWorkspaceTransactionDriver(
 				return `workspace_transaction_capture:${errorMessage(error)}`;
 			}
 		};
+		const resolvedTargets = new Map<string, WorkspaceResolvedTarget>();
+		const resolvedTargetField = () => (resolvedTargets.size ? { resolvedTargets } : {});
 		// An exclusive (or proven zero-foreign-writer) interval owns the full `after` snapshot directly.
 		const finishExclusive = async (skipContent: boolean): Promise<WorkspaceTransactionDelta> => {
 			if (!paths.length && !changedDirs.size && !changedSymlinks.size) {
@@ -8026,6 +8047,7 @@ async function createWorkspaceTransactionDriver(
 					changes: [],
 					before,
 					after,
+					...resolvedTargetField(),
 					release: () => capture.retainedVersions.clear(),
 				};
 			}
@@ -8037,6 +8059,7 @@ async function createWorkspaceTransactionDriver(
 					changes: [],
 					before,
 					after: before,
+					...resolvedTargetField(),
 					release: () => capture.retainedVersions.clear(),
 				};
 			}
@@ -8047,6 +8070,7 @@ async function createWorkspaceTransactionDriver(
 				changes: captured,
 				before,
 				after,
+				...resolvedTargetField(),
 				release: () => capture.retainedVersions.clear(),
 			};
 		};
@@ -8230,7 +8254,99 @@ async function createWorkspaceTransactionDriver(
 		};
 		const ownNamingState = collectIntervalNamingMutations(owned.writes);
 		if (ownNamingState.unprovable) return incomplete("overlapping_workspace_write");
-		// Zero foreign writers proves output ownership, but inputs traversing mutated symlinks/renamed dirs still fail closed.
+		// Track all unlinked/renamed paths so single-assignment symlink & surviving-object proofs stay fail-closed.
+		let unlinkComplete = true;
+		const unlinkedPaths = new Set<string>();
+		for (const write of owned.writes) {
+			if (!write.unlinked && write.naming !== "rename") continue;
+			for (const op of write.operands) {
+				const wB = walkEndpoint(before, walkedBeforeCache, op.path, op.followFinal);
+				const wA = walkEndpoint(after, walkedAfterCache, op.path, op.followFinal);
+				if (
+					wB.unprovable ||
+					wA.unprovable ||
+					hitsNamingState(wB, ownNamingState) ||
+					hitsNamingState(wA, ownNamingState)
+				) {
+					unlinkComplete = false;
+					break;
+				}
+				if (wB.resolved !== undefined) unlinkedPaths.add(wB.resolved);
+				if (wA.resolved !== undefined) unlinkedPaths.add(wA.resolved);
+			}
+			if (!unlinkComplete) break;
+		}
+		const entryObjectId = (entry: WorkspaceStructureEntry | undefined): string | undefined =>
+			entry?.kind === "file"
+				? entry.object
+				: entry?.kind === "directory" && entry.observed
+					? `${entry.observed.dev}:${entry.observed.ino}`
+					: undefined;
+		const isUnlinked = (rel: string) => workspaceAncestors(rel).some((anc) => unlinkedPaths.has(anc));
+		// Prove both intermediate lookup chain (single-assignment created symlinks + captured baseline symlinks)
+		// and kernel operation-time endpoint (`resolvedPath` or surviving `targetObject`) in O(path depth).
+		const proveMutatedPath = (
+			raw: string,
+			followFinal: boolean,
+			resolvedPaths: readonly string[] | undefined,
+			targetObjects: readonly string[] | undefined,
+			state: Exclude<IntervalNamingState, { readonly unprovable: true }>,
+		): WorkspaceResolvedTarget | undefined => {
+			if (!unlinkComplete || (!resolvedPaths?.length && !targetObjects?.length)) return undefined;
+			const wA = walkEndpoint(after, walkedAfterCache, raw, followFinal);
+			if (wA.unprovable || wA.resolved === undefined) return undefined;
+			if (state.dirRenamed.size > 0 && wA.traversedNonFinal.some((d) => state.dirRenamed.has(d))) return undefined;
+			const baselineLookups = new Set<string>();
+			for (const comp of wA.traversed) {
+				if (changedSymlinks.has(comp) || state.symlinkMutated.has(comp)) {
+					if (
+						!state.symlinkMutated.has(comp) ||
+						before.entries.get(comp) !== undefined ||
+						after.entries.get(comp)?.kind !== "symlink" ||
+						isUnlinked(comp)
+					)
+						return undefined;
+				}
+			}
+			const target = wA.resolved;
+			for (const visited of wA.visited) {
+				if (visited !== target && before.entries.get(visited) !== undefined) baselineLookups.add(visited);
+			}
+			if (
+				changedSymlinks.has(target) ||
+				state.symlinkMutated.has(target) ||
+				(followFinal &&
+					(before.entries.get(target)?.kind === "symlink" || after.entries.get(target)?.kind === "symlink"))
+			)
+				return undefined;
+			const wTB = walkEndpoint(before, walkedBeforeCache, target, false);
+			const wTA = walkEndpoint(after, walkedAfterCache, target, false);
+			if (
+				wTB.unprovable ||
+				wTA.unprovable ||
+				wTB.resolved !== target ||
+				wTA.resolved !== target ||
+				hitsNamingState(wTB, state) ||
+				hitsNamingState(wTA, state)
+			)
+				return undefined;
+			for (const rp of resolvedPaths ?? []) if (rp !== target) return undefined;
+			if (targetObjects?.length) {
+				if (isUnlinked(target)) return undefined;
+				const bEntry = before.entries.get(target);
+				const aEntry = after.entries.get(target);
+				const bObj = entryObjectId(bEntry);
+				const aObj = entryObjectId(aEntry);
+				if (!bObj || bObj !== aObj) return undefined;
+				if (bEntry?.kind === "file" && bEntry.links > 1 && !bEntry.aliases?.length) return undefined;
+				for (const obj of targetObjects) if (obj !== bObj) return undefined;
+			}
+			const proven: WorkspaceResolvedTarget = { target, baselineLookups: [...baselineLookups] };
+			const key = `${followFinal ? 1 : 0}\0${raw}`;
+			if (!resolvedTargets.has(key)) resolvedTargets.set(key, proven);
+			return proven;
+		};
+		// Zero foreign writers proves output ownership; inputs traversing mutated symlinks require both intermediate & endpoint proof.
 		if (
 			!capture.foreignOverlap &&
 			capture.fenced &&
@@ -8254,8 +8370,25 @@ async function createWorkspaceTransactionDriver(
 				};
 				for (const [raw, access] of owned.observed) {
 					if (
-						((access.followAt !== undefined || access.dirFollowAt !== undefined) && !checkObserved(raw, true)) ||
-						((access.noFollowAt !== undefined || access.dirNoFollowAt !== undefined) && !checkObserved(raw, false))
+						(access.noFollowAt !== undefined || access.dirNoFollowAt !== undefined) &&
+						!checkObserved(raw, false) &&
+						(access.noFollowUnresolved ||
+							!proveMutatedPath(
+								raw,
+								false,
+								access.noFollowResolvedPaths,
+								access.noFollowResolvedObjects,
+								ownNamingState,
+							))
+					) {
+						inputsSafe = false;
+						break;
+					}
+					if (
+						(access.followAt !== undefined || access.dirFollowAt !== undefined) &&
+						!checkObserved(raw, true) &&
+						(access.followUnresolved ||
+							!proveMutatedPath(raw, true, access.resolvedPaths, access.resolvedObjects, ownNamingState))
 					) {
 						inputsSafe = false;
 						break;
@@ -8269,7 +8402,8 @@ async function createWorkspaceTransactionDriver(
 		const ownWriteTraversed = new Set<string>();
 		if (hasOwnedWrites) {
 			for (const write of owned.writes) {
-				for (const { path: raw, followFinal } of write.operands) {
+				for (const op of write.operands) {
+					const { path: raw, followFinal } = op;
 					const wBefore = walkEndpoint(before, walkedBeforeCache, raw, followFinal);
 					const wAfter = walkEndpoint(after, walkedAfterCache, raw, followFinal);
 					if (
@@ -8277,8 +8411,23 @@ async function createWorkspaceTransactionDriver(
 						wAfter.unprovable ||
 						hitsNamingState(wBefore, ownNamingState) ||
 						hitsNamingState(wAfter, ownNamingState)
-					)
-						return incomplete(`overlapping_workspace_write:naming:${raw}`);
+					) {
+						const proven = !write.naming
+							? proveMutatedPath(
+									raw,
+									followFinal,
+									op.resolvedPath !== undefined ? [op.resolvedPath] : undefined,
+									op.targetObject !== undefined ? [op.targetObject] : undefined,
+									ownNamingState,
+								)
+							: undefined;
+						if (!proven) return incomplete(`overlapping_workspace_write:naming:${raw}`);
+						canonicalWritten.add(proven.target);
+						for (const anc of workspaceAncestors(proven.target)) ownWriteTraversed.add(anc);
+						for (const comp of wBefore.traversed) ownWriteTraversed.add(comp);
+						for (const comp of wAfter.traversed) ownWriteTraversed.add(comp);
+						continue;
+					}
 					if (wBefore.resolved !== undefined) canonicalWritten.add(wBefore.resolved);
 					if (wAfter.resolved !== undefined) canonicalWritten.add(wAfter.resolved);
 					for (const comp of wBefore.traversed) ownWriteTraversed.add(comp);
@@ -8340,9 +8489,34 @@ async function createWorkspaceTransactionDriver(
 			if (!capture.fenced || foreignFiles.size > 0 || foreignSymlinks.size > 0 || changedDirs.size > 0) {
 				const observedMap = new Map<string, number>();
 				const observedDirMap = new Map<string, number>();
-				const recordObservedWalk = (raw: string, followFinal: boolean, pathAt?: number, dirAt?: number): boolean => {
+				const recordObservedWalk = (
+					raw: string,
+					followFinal: boolean,
+					access: WorkspaceObservedAccess,
+					pathAt?: number,
+					dirAt?: number,
+				): boolean => {
 					const walked = walkEndpoint(before, walkedBeforeCache, raw, followFinal);
-					if (walked.unprovable || hitsNamingState(walked, ownNamingState)) return false;
+					if (walked.unprovable || hitsNamingState(walked, ownNamingState)) {
+						const unresolved = followFinal ? access.followUnresolved : access.noFollowUnresolved;
+						const proven = !unresolved
+							? proveMutatedPath(
+									raw,
+									followFinal,
+									followFinal ? access.resolvedPaths : access.noFollowResolvedPaths,
+									followFinal ? access.resolvedObjects : access.noFollowResolvedObjects,
+									ownNamingState,
+								)
+							: undefined;
+						if (!proven) return false;
+						const wAfter = walkEndpoint(after, walkedAfterCache, raw, followFinal);
+						for (const visited of [...walked.visited, ...wAfter.visited, ...workspaceAncestors(proven.target)]) {
+							if (pathAt !== undefined) recordDeadline(observedMap, visited, pathAt);
+							if (dirAt !== undefined) recordDeadline(observedMap, visited, dirAt);
+						}
+						if (dirAt !== undefined) recordDeadline(observedDirMap, proven.target, dirAt);
+						return true;
+					}
 					if (pathAt !== undefined)
 						for (const visited of walked.visited) recordDeadline(observedMap, visited, pathAt);
 					if (dirAt !== undefined) {
@@ -8354,12 +8528,12 @@ async function createWorkspaceTransactionDriver(
 				for (const [raw, access] of owned.observed) {
 					if (
 						(access.followAt !== undefined || access.dirFollowAt !== undefined) &&
-						!recordObservedWalk(raw, true, access.followAt, access.dirFollowAt)
+						!recordObservedWalk(raw, true, access, access.followAt, access.dirFollowAt)
 					)
 						return incomplete(`overlapping_workspace_input:${raw}`);
 					if (
 						(access.noFollowAt !== undefined || access.dirNoFollowAt !== undefined) &&
-						!recordObservedWalk(raw, false, access.noFollowAt, access.dirNoFollowAt)
+						!recordObservedWalk(raw, false, access, access.noFollowAt, access.dirNoFollowAt)
 					)
 						return incomplete(`overlapping_workspace_input:${raw}`);
 				}
@@ -8489,6 +8663,7 @@ async function createWorkspaceTransactionDriver(
 				changes: [],
 				before,
 				after: before,
+				...resolvedTargetField(),
 				release: () => capture.retainedVersions.clear(),
 			};
 		}
@@ -8500,6 +8675,7 @@ async function createWorkspaceTransactionDriver(
 				changes: [],
 				before,
 				after: before,
+				...resolvedTargetField(),
 				release: () => capture.retainedVersions.clear(),
 			};
 		}
@@ -8529,6 +8705,7 @@ async function createWorkspaceTransactionDriver(
 			changes: captured,
 			before,
 			after: nextAfter,
+			...resolvedTargetField(),
 			release: () => capture.retainedVersions.clear(),
 		};
 	}

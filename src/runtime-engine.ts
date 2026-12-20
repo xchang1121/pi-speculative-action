@@ -483,6 +483,7 @@ interface Handle<Output> {
 	parentID?: string;
 	startedAt: number;
 	released: boolean;
+	detached?: boolean;
 	settled?: boolean;
 	entry?: Entry<Output>;
 	completion: Promise<RunCompletion<Output>>;
@@ -597,7 +598,12 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		void this.disposeBranch(entry);
 	}
 	private hasActiveLeases(entry: Entry<Output>) {
-		return entry.pins > 0 || entry.handles.size > 0 || entry.externalRefs > 0 || this.hasParentUsers(entry);
+		return (
+			entry.pins > 0 ||
+			entry.externalRefs > 0 ||
+			this.hasParentUsers(entry) ||
+			[...entry.handles].some((id) => !this.handles.get(id)?.detached)
+		);
 	}
 	private releaseUnreferenced(entry: Entry<Output>) {
 		if (this.hasActiveLeases(entry)) return;
@@ -1375,7 +1381,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 
 	speculate(
 		call: ExecutionCall,
-		options: { after?: string; signal?: AbortSignal; admitSignal?: AbortSignal } = {},
+		options: { after?: string; signal?: AbortSignal; admitSignal?: AbortSignal; detached?: boolean } = {},
 	): SpeculativeRun<Output> {
 		const id = this.nextID();
 		const controller = new AbortController();
@@ -1391,6 +1397,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			parentID: parent ? options.after : undefined,
 			startedAt: performance.now(),
 			released: false,
+			...(options.detached ? { detached: true } : {}),
 			completion: Promise.resolve({ status: "cancelled", reason: "closed" }),
 		};
 		if (
@@ -1576,7 +1583,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 								};
 								collect((o) => o.work.controller.signal.aborted);
 								collect((o) => Boolean(o.unadoptable));
-								collect(() => true);
+								if (!options.detached) collect(() => true);
 								const victims = ranked.slice(0, needed);
 								if (!victims.length) return { status: "rejected", reason: "concurrency_limit" };
 								for (const victim of victims) {
