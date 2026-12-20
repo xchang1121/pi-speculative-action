@@ -44,6 +44,7 @@ import { createPatternPlanSource, patternAwareSettings } from "./pattern-aware.t
 import { piToolErrorSettlement } from "./pi-tool-invocation.ts";
 import { asRecord, immutableSnapshot, isImmutableSnapshot, speculativeTempDir, stableValueHash } from "./primitives.ts";
 import { observeResourceChanges, tryObserveResourceChanges } from "./resource-version.ts";
+import { withRetainedFilesystemReadView } from "./filesystem-evidence.ts";
 import { ProvenanceCertificateStore } from "./reuse-store.ts";
 import type {
 	ActualToolCall,
@@ -1404,12 +1405,19 @@ function assembleAgentExecutionHost(
 					const tool = tools.find((t) => t.name === key.tool);
 					if (tool && stableValueHash(tool.parameters ?? null) === key.schemaHash) candidates.push(entry);
 				}
-				const checked = await Promise.all(
-					candidates.map(async (entry) => ({
-						entry,
-						stale: !closed && !admitSignal.aborted && (await entry[1].binding.stale?.(admitSignal).catch(() => false)) === true,
-					})),
-				);
+				const checked = candidates.length
+					? await withRetainedFilesystemReadView(() =>
+							Promise.all(
+								candidates.map(async (entry) => ({
+									entry,
+									stale:
+										!closed &&
+										!admitSignal.aborted &&
+										(await entry[1].binding.stale?.(admitSignal).catch(() => false)) === true,
+								})),
+							),
+						)
+					: [];
 				if (closed || admitSignal.aborted) return;
 				for (const {
 					entry: [id, { key, binding }],

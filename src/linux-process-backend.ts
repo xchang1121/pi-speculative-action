@@ -960,10 +960,6 @@ export class LinuxProcessReuseBackend {
 	private readonly actorPublicationController = new AbortController();
 	private readonly observedExitByInput: BoundedRecencyMap<string, string>;
 	private readonly unstableCommands: BoundedRecencyMap<string, true>;
-	private readonly maintenanceValidators: BoundedRecencyMap<
-		string,
-		{ readonly proof: ReturnType<typeof executionDomainProof>; readonly cache: SharedValidationCache }
-	>;
 	private readonly replayedCommandConsumers = new Map<string, Set<ActiveSession>>();
 	private readonly counters: MutableLinuxProcessReuseMetrics = emptyWorldReuseMetrics();
 	private readonly actorCounters: MutableLinuxProcessReuseMetrics = emptyWorldReuseMetrics();
@@ -1035,10 +1031,6 @@ export class LinuxProcessReuseBackend {
 		);
 		this.observedExitByInput = new BoundedRecencyMap(speculativeConfig().storage.maxCertificates);
 		this.unstableCommands = new BoundedRecencyMap(speculativeConfig().storage.maxCertificates);
-		this.maintenanceValidators = new BoundedRecencyMap(
-			speculativeConfig().filesystem.maxPinnedObjects,
-			(entry) => entry.proof.close(),
-		);
 		this.configureHandoffs();
 		this.storage = this.configuration.bind({
 			configure: ({ maxEntries, maxBytes }) => {
@@ -1314,22 +1306,6 @@ export class LinuxProcessReuseBackend {
 	executionBindings(scope: ExecutionScope): readonly ProcessExecutionBinding[] {
 		return this.handoffs.bindings(scope);
 	}
-	private maintenanceValidator(sourceRoot: string, collector: ReadyBackend["collector"]) {
-		const existing = this.maintenanceValidators.get(sourceRoot);
-		if (existing && !existing.proof.reason && existing.proof.version() !== undefined) return existing;
-		if (existing) {
-			existing.proof.close();
-			this.maintenanceValidators.delete(sourceRoot);
-		}
-		const proof = executionDomainProof(collector, sourceRoot);
-		if (proof.reason || proof.version() === undefined) {
-			proof.close();
-			return undefined;
-		}
-		const entry = { proof, cache: createSharedValidationCache() };
-		this.maintenanceValidators.set(sourceRoot, entry);
-		return entry;
-	}
 	/** Whether a run of a learned launch would redo work: no result of it, this session's or stored, holds on the workspace now. */
 	async bindingStale(binding: ProcessExecutionBinding, abortSignal?: AbortSignal): Promise<boolean> {
 		if (this.disposal || abortSignal?.aborted) return false;
@@ -1352,54 +1328,39 @@ export class LinuxProcessReuseBackend {
 							.map(processWeakKey),
 					),
 				];
-				const ready = await this.resolveReady();
-				if (this.disposal || signal.aborted) return false;
-				const validator = this.maintenanceValidator(invocation.sourceRoot, ready.collector);
 				const checked = new Set<Sha256Digest>();
 				let sawIndeterminate = false;
-				return withDependencyValidationScope(
-					{
-						signal,
-						...(validator
-							? {
-									sharedCache: validator.cache,
-									cacheVersion: () => validator.proof.version(),
-									cacheChanges: (since, inputs) => validator.proof.changes(since, inputs),
-								}
-							: {}),
-					},
-					async (validate) => {
-						for (const lookupKey of lookupKeys) {
-							for (const candidates of [
-								this.handoffs.results(lookupKey, binding.scope),
-								this.store.candidatesByWeakKey(lookupKey, invocation.executable, checked, signal),
-							])
-								for await (const certificate of candidates) {
-									if (signal.aborted) return false;
-									if (checked.has(certificate.id)) continue;
-									checked.add(certificate.id);
-									const result = await TimelineInterval.collect(() =>
-										// A recorded run suppresses repeated preparation while its inputs hold, including after failure.
-										validate(certificate.dependencyCertificate, {
-											acceptedTaints: certificate.dependencyCertificate.taints,
-											signal,
-											failFast: true,
-										}),
-									).then(
-										(r) => r.output,
-										(error) => {
-											if (signal.aborted) throw error;
-											return undefined;
-										},
-									);
-									if (signal.aborted) return false;
-									if (result?.status === "valid") return false;
-									if (!result || result.status === "indeterminate") sawIndeterminate = true;
-								}
-						}
-						return !signal.aborted && !sawIndeterminate;
-					},
-				);
+				return withDependencyValidationScope({ signal }, async (validate) => {
+					for (const lookupKey of lookupKeys) {
+						for (const candidates of [
+							this.handoffs.results(lookupKey, binding.scope),
+							this.store.candidatesByWeakKey(lookupKey, invocation.executable, checked, signal),
+						])
+							for await (const certificate of candidates) {
+								if (signal.aborted) return false;
+								if (checked.has(certificate.id)) continue;
+								checked.add(certificate.id);
+								const result = await TimelineInterval.collect(() =>
+									// A recorded run suppresses repeated preparation while its inputs hold, including after failure.
+									validate(certificate.dependencyCertificate, {
+										acceptedTaints: certificate.dependencyCertificate.taints,
+										signal,
+										failFast: true,
+									}),
+								).then(
+									(r) => r.output,
+									(error) => {
+										if (signal.aborted) throw error;
+										return undefined;
+									},
+								);
+								if (signal.aborted) return false;
+								if (result?.status === "valid") return false;
+								if (!result || result.status === "indeterminate") sawIndeterminate = true;
+							}
+					}
+					return !signal.aborted && !sawIndeterminate;
+				});
 			}, abortSignal)
 			.catch(() => false);
 		return stale;
@@ -1571,8 +1532,6 @@ export class LinuxProcessReuseBackend {
 		}
 	}
 	resetNativeObservation(): Promise<void> {
-		for (const entry of this.maintenanceValidators.values()) entry.proof.close();
-		this.maintenanceValidators.clear();
 		if (this.nativeRetirement) return this.nativeRetirement;
 		const heldExec = this.heldExec;
 		this.heldExec = undefined;
