@@ -298,9 +298,15 @@ describe("ThinkFS FUSE + identity-blocks fallback driver", () => {
 		expect(disposeResolved).toBe(true);
 
 		// 2. Host renames dir/x.txt -> dir/y.txt (same inode) right after ThinkFS imports F and before host scan G.
-		for (const liveLower of [true, false]) {
-			const repo = path.join(root, liveLower ? "fast-repo" : "slow-repo");
+		const cases = [
+			{ name: "fast-live", liveLower: true, keepFirst: true, expectFastPath: true },
+			{ name: "slow-live", liveLower: true, keepFirst: false, expectFastPath: false },
+			{ name: "non-live", liveLower: false, keepFirst: true, expectFastPath: false },
+		] as const;
+		for (const tc of cases) {
+			const repo = path.join(root, tc.name);
 			await mkdir(path.join(repo, "dir"), { recursive: true });
+			if (tc.keepFirst) await writeFile(path.join(repo, "a-keep.txt"), "keep", "utf8");
 			await writeFile(path.join(repo, "dir", "x.txt"), "AAAA", "utf8");
 
 			const sandbox = new WorkspaceSandboxService();
@@ -320,7 +326,7 @@ describe("ThinkFS FUSE + identity-blocks fallback driver", () => {
 				const capturePromise = sandbox.capture({
 					cwd: repo,
 					driver: "thinkfs",
-					liveLower,
+					liveLower: tc.liveLower,
 					execute: async (ws) => {
 						const tx = await ws.transactions.begin();
 						try {
@@ -331,12 +337,12 @@ describe("ThinkFS FUSE + identity-blocks fallback driver", () => {
 							const delta = await tx.finish();
 							expect(delta.complete).toBe(true);
 							if (delta.complete && !delta.observationOnly) {
-								if (liveLower) {
+								if (tc.expectFastPath) {
 									// Fast path synthesized before from G (dir/y.txt) while F had dir/x.txt.
 									expect(delta.before.entries.get(path.join("dir", "y.txt"))?.kind).toBe("file");
 									expect(delta.before.entries.get(path.join("dir", "x.txt"))).toBeUndefined();
 								} else {
-									// Slow path captured real F structure (dir/x.txt).
+									// Slow/non-live paths captured real F structure (dir/x.txt).
 									expect(delta.before.entries.get(path.join("dir", "x.txt"))?.kind).toBe("file");
 									expect(delta.before.entries.get(path.join("dir", "y.txt"))).toBeUndefined();
 								}
@@ -349,7 +355,7 @@ describe("ThinkFS FUSE + identity-blocks fallback driver", () => {
 						return { result: { content: [], details: {} }, isError: false };
 					},
 				});
-				if (liveLower) {
+				if (tc.expectFastPath) {
 					await expect(capturePromise).rejects.toThrow(/workspace effects are incomplete: delta_before_type:/);
 				} else {
 					const snap = await capturePromise;
