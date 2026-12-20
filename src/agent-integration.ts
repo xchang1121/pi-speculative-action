@@ -1407,7 +1407,7 @@ function assembleAgentExecutionHost(
 				const checked = await Promise.all(
 					candidates.map(async (entry) => ({
 						entry,
-						stale: !closed && !admitSignal.aborted && (await entry[1].binding.stale?.().catch(() => false)) === true,
+						stale: !closed && !admitSignal.aborted && (await entry[1].binding.stale?.(admitSignal).catch(() => false)) === true,
 					})),
 				);
 				if (closed || admitSignal.aborted) return;

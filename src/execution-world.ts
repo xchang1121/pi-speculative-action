@@ -714,7 +714,7 @@ export interface ExecutionOperationBinding {
 	/** Retrieval hint only. The issuing backend must check the current enclosing action's complete K(a). */
 	readonly permissionHash: string;
 	/** Whether a run now would redo it: no result of it the backend holds is still valid for the workspace. */
-	readonly stale?: () => Promise<boolean>;
+	readonly stale?: (signal?: AbortSignal) => Promise<boolean>;
 	/** It reads what another process writes while it runs: alone, it runs only up to that input. */
 	readonly fed?: true;
 }
