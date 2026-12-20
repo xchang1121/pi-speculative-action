@@ -635,6 +635,11 @@ interface LiveAdoptabilityResult {
 	readonly transient?: boolean;
 	readonly waitOnly?: boolean;
 }
+type CommittedReplayedMeta = {
+	readonly dep: Extract<DynamicDependency, { kind: "metadata" }>;
+	readonly pid?: number;
+	readonly ancestors?: readonly number[];
+};
 function registerSessionWriter(session: ActiveSession, writer: SessionWriter): void {
 	session.writers.add(writer);
 	session.ownWriters.push(writer);
@@ -2628,6 +2633,8 @@ export class LinuxProcessReuseBackend {
 				for (const writer of session.ownWriters) session.writers?.delete(writer);
 				session.ownWriters.length = 0;
 				session.writersByPid.clear();
+				session.committedReplayedMeta.length = 0;
+				session.committedReplayedMetaByPath.clear();
 			};
 			const publishBackgroundInputs = (files: ResourceObjectInputs): boolean => {
 				const owned = takeInputs?.();
@@ -3127,6 +3134,8 @@ export class LinuxProcessReuseBackend {
 			writers: workspaceWriterRecords(input.workspace),
 			ownWriters: [] as SessionWriter[],
 			writersByPid: new Map<number, SessionWriter[]>(),
+			committedReplayedMeta: [] as CommittedReplayedMeta[],
+			committedReplayedMetaByPath: new Map<string, CommittedReplayedMeta[]>(),
 			fileEvidence: new WeakMap<object, SessionWriter>(),
 			metrics: emptyWorldReuseMetrics() as MutableLinuxProcessReuseMetrics,
 			// Children write into their parent's captured output sockets.
@@ -3734,9 +3743,23 @@ export class LinuxProcessReuseBackend {
 							await replay
 								.commitEffects()
 								.then(
-									() => acquired.settle?.(true, true),
+									() => {
+										for (const dep of certificate.dependencyCertificate.dependencies) {
+											if (dep.kind !== "metadata") continue;
+											const entry: CommittedReplayedMeta = {
+												dep,
+												...(domain ? { pid: domain.pid, ancestors: domain.ancestors } : {}),
+											};
+											session.committedReplayedMeta.push(entry);
+											let list = session.committedReplayedMetaByPath.get(dep.path);
+											if (!list) session.committedReplayedMetaByPath.set(dep.path, (list = []));
+											list.push(entry);
+										}
+										acquired.settle?.(true, true);
+									},
 									(error) => {
 										writer.observed = undefined;
+										writer.evidence = undefined;
 										acquired.settle?.(
 											!(error instanceof EffectCommitFailure && error.disposition === "recoverable"),
 										);
@@ -3854,113 +3877,26 @@ export class LinuxProcessReuseBackend {
 						let lastHostCheckTailVersion = -1;
 						let stickyVerdict: LiveAdoptabilityResult | undefined;
 						let checkedWriteIndex = 0;
-						let checkedOwnWriterIndex = 0;
+						let checkedCommittedMetaIndex = 0;
 						let lastExternalCheckTailVersion = -1;
 						const checkedReads = new Set<string>();
 						const checkedListings = new Set<string>();
 						const checkedMetadata = new Set<string>();
 						const checkedHostFileStamps = new Map<string, string>();
 						const checkedExternalWaitKeys = new Map<string, Sha256Digest | null>();
+						const changedWorkspacePaths = new Set<string>();
+						const changedWorkspaceFiles = new Set<string>();
 						let canonicalSourceRoot: string | undefined;
 						let checkpointModifiedSet: ReadonlySet<string> | undefined;
-						const ownWriterTouched = (logicalPath: string, includeDirectChildren = true): boolean => {
-							const rel = relativeFilesystemPath(session.sourceRoot, logicalPath);
-							if (rel === undefined) return false;
-							const norm = slash(rel);
-							const prefix = norm ? `${norm}/` : "";
-							return session.ownWriters.some((w) =>
-								w.written?.some(
-									(p) =>
-										p === norm ||
-										(includeDirectChildren && (prefix ? p.startsWith(prefix) && !p.includes("/", prefix.length) : !p.includes("/"))),
-								),
+						const ownsReplayedMeta = (entry: CommittedReplayedMeta) =>
+							!domain || entry.pid === domain.pid || Boolean(entry.ancestors?.includes(domain.pid));
+						const matchesRelOrDirectChild = (norm: string, candidate: string, includeChild: boolean) =>
+							candidate === norm ||
+							(includeChild && (norm ? candidate.startsWith(`${norm}/`) && !candidate.includes("/", norm.length + 1) : !candidate.includes("/")));
+						const ownWriterTouched = (norm: string, includeChild: boolean): boolean =>
+							session.ownWriters.some(
+								(w) => (!w.replayed || w.evidence !== undefined) && w.written?.some((p) => matchesRelOrDirectChild(norm, p, includeChild)),
 							);
-						};
-						const nonAtimeComparison = (
-							fields: readonly FilesystemObservationField[] | undefined,
-							digest: Sha256Digest,
-							nonAtimeDigest?: Sha256Digest,
-						) => {
-							const all = fields ?? FILESYSTEM_OBSERVATION_FIELDS;
-							const hasAtime = all.includes("atimeNs");
-							const expected = hasAtime ? nonAtimeDigest : digest;
-							if (!expected) return undefined;
-							const compareFields =
-								all === FILESYSTEM_OBSERVATION_FIELDS || all === FILESYSTEM_NON_ATIME_OBSERVATION_FIELDS
-									? FILESYSTEM_NON_ATIME_OBSERVATION_FIELDS
-									: hasAtime
-										? all.filter((f) => f !== "atimeNs")
-										: all;
-							return compareFields.length ? { fields: compareFields, expected } : undefined;
-						};
-						// Compare newly observed or inherited workspace metadata against this branch's frozen projection row
-						// in memory; only stat the live host binding when a proven mismatch occurs with no local write.
-						const checkWorkspaceProjectedStat = (
-							snap: TraceTail,
-							rawPath: string,
-							follow: boolean,
-							fields: readonly FilesystemObservationField[] | undefined,
-							digest: Sha256Digest,
-							nonAtimeDigest: Sha256Digest | undefined,
-							sourceTag: "live_stat" | "replayed_child",
-						): LiveAdoptabilityResult | undefined => {
-							if (!session.workspace.frozenProjectedSourceStat || rawPath.split("/").includes("..")) return undefined;
-							const logical = session.projection.toLogical(path.posix.resolve(rawPath));
-							const rel = relativeFilesystemPath(session.sourceRoot, logical);
-							if (
-								rel === undefined ||
-								hasExcludedSegment(rel, speculativeConfig().filesystem.excludes) ||
-								(session.gitDirectory && pathContains(session.gitDirectory, logical)) ||
-								containsAnyFilesystemPath(session.deniedPaths, logical)
-							)
-								return undefined;
-							const cmp = nonAtimeComparison(fields, digest, nonAtimeDigest);
-							if (!cmp) return undefined;
-							const phys = session.projection.toPhysical(logical);
-							if (snap.writtenPaths?.has(logical) || (phys && snap.writtenPaths?.has(phys))) return undefined;
-							checkpointModifiedSet ??= new Set(session.workspace.checkpointModified?.() ?? []);
-							if (checkpointModifiedSet.has(slash(rel))) return undefined;
-							const frozenSource = session.workspace.frozenProjectedSourceStat(rel, follow);
-							if (!frozenSource || filesystemObservationDigest(frozenSource, cmp.fields) === cmp.expected) return undefined;
-							if (ownWriterTouched(logical, frozenSource.isDirectory())) return undefined;
-							if (frozenSource.isDirectory()) {
-								if (checkpointModifiedSet.size) {
-									const normRel = slash(rel);
-									const relPrefix = normRel ? `${normRel}/` : "";
-									for (const mod of checkpointModifiedSet)
-										if (relPrefix ? mod.startsWith(relPrefix) && !mod.includes("/", relPrefix.length) : !mod.includes("/"))
-											return undefined;
-								}
-								if (snap.writtenPaths?.size) {
-									for (const written of snap.writtenPaths)
-										if (path.posix.dirname(session.projection.toLogical(path.posix.resolve(written))) === logical) return undefined;
-								}
-							}
-							const mode = follow ? "stat" : "lstat";
-							let hostStat: BigIntStats;
-							let canonical: string;
-							let expectedCanonical: string;
-							try {
-								const canonRoot = (canonicalSourceRoot ??= realpathSync.native(session.sourceRoot));
-								expectedCanonical = rel ? path.posix.join(canonRoot, rel) : canonRoot;
-								hostStat = follow ? statSync(logical, { bigint: true }) : lstatSync(logical, { bigint: true });
-								canonical = follow
-									? realpathSync.native(logical)
-									: path.posix.join(realpathSync.native(path.posix.dirname(logical)), path.posix.basename(logical));
-							} catch (error) {
-								if (missing(error)) {
-									this.setError(undefined, `actor_running_input_changed:${logical}`);
-									return { reason: `input_changed:${logical} [src=${sourceTag} mode=${mode} host=missing]`, transient: true, waitOnly: true };
-								}
-								return undefined;
-							}
-							if (canonical !== expectedCanonical || filesystemObservationDigest(hostStat, cmp.fields) === cmp.expected)
-								return undefined;
-							const diffFields = cmp.fields.filter((f) => frozenSource[f] !== hostStat[f]);
-							const projDetail = diffFields.length === 0 ? "proj=host_eq" : `proj_vs_host=${diffFields.join("+")}`;
-							this.setError(undefined, `actor_running_input_changed:${logical}`);
-							return { reason: `input_changed:${logical} [src=${sourceTag} mode=${mode} ${projDetail}]`, transient: true, waitOnly: true };
-						};
 						const isExcludedExternalTarget = (
 							target: string,
 							processCfg: ReturnType<typeof speculativeConfig>["processReuse"],
@@ -3972,8 +3908,7 @@ export class LinuxProcessReuseBackend {
 							containsAnyFilesystemPath(processCfg.contentAddressedPaths, target) ||
 							Boolean(classifyObservedSpecialPath(target, processCfg, forInput)) ||
 							(forInput
-								? processCfg.stableDevices.includes(target) ||
-									Boolean(session.gitDirectory && pathContains(session.gitDirectory, target))
+								? processCfg.stableDevices.includes(target) || Boolean(session.gitDirectory && pathContains(session.gitDirectory, target))
 								: containsAnyFilesystemPath(session.deniedPaths, target));
 						const isPrivateShadowedHostTarget = (target: string): boolean => {
 							try {
@@ -3983,64 +3918,132 @@ export class LinuxProcessReuseBackend {
 								return !missing(error);
 							}
 						};
-						const checkFixedExternalStat = (
+						// Unified consumer-scoped stat verdict for workspace (first-observation vs frozen projection and host deltas)
+						// and external metadata; stats live host only on external targets, host change, or proven projection mismatch.
+						const verifyObservedStat = (
+							snap: TraceTail,
 							rawPath: string,
 							follow: boolean,
 							fields: readonly FilesystemObservationField[] | undefined,
 							digest: Sha256Digest,
-							nonAtimeDigest?: Sha256Digest,
+							nonAtimeDigest: Sha256Digest | undefined,
+							sourceTag: "live_stat" | "replayed_child",
+							hostChanged = false,
 						): LiveAdoptabilityResult | undefined => {
-							const processCfg = speculativeConfig().processReuse;
 							if (rawPath.split("/").includes("..")) return undefined;
-							const target = path.posix.resolve(rawPath);
-							const cmp = nonAtimeComparison(fields, digest, nonAtimeDigest);
-							if (!cmp) return undefined;
-							const { fields: compareFields, expected } = cmp;
+							const all = fields ?? FILESYSTEM_OBSERVATION_FIELDS;
+							const hasAtime = all.includes("atimeNs");
+							const expected = hasAtime ? nonAtimeDigest : digest;
+							if (!expected) return undefined;
+							const compareFields =
+								all === FILESYSTEM_OBSERVATION_FIELDS || all === FILESYSTEM_NON_ATIME_OBSERVATION_FIELDS
+									? FILESYSTEM_NON_ATIME_OBSERVATION_FIELDS
+									: hasAtime
+										? all.filter((f) => f !== "atimeNs")
+										: all;
+							if (!compareFields.length) return undefined;
+							const resolved = path.posix.resolve(rawPath);
+							const logical = session.projection.toLogical(resolved);
+							const rel = relativeFilesystemPath(session.sourceRoot, logical);
+							const statHostWithCanonical = (targetPath: string) => {
+								const stat = follow ? statSync(targetPath, { bigint: true }) : lstatSync(targetPath, { bigint: true });
+								const canonical = follow
+									? realpathSync.native(targetPath)
+									: path.posix.join(realpathSync.native(path.posix.dirname(targetPath)), path.posix.basename(targetPath));
+								return { stat, canonical };
+							};
+							if (rel !== undefined) {
+								const changed = hostChanged || changedWorkspacePaths.has(logical);
+								if (
+									!changed &&
+									(!session.workspace.frozenProjectedSourceStat ||
+										hasExcludedSegment(rel, speculativeConfig().filesystem.excludes) ||
+										(session.gitDirectory && pathContains(session.gitDirectory, logical)) ||
+										containsAnyFilesystemPath(session.deniedPaths, logical))
+								)
+									return undefined;
+								const phys = session.projection.toPhysical(logical);
+								if (snap.writtenPaths?.has(logical) || (phys && snap.writtenPaths?.has(phys))) return undefined;
+								const normRel = slash(rel);
+								checkpointModifiedSet ??= new Set(session.workspace.checkpointModified?.() ?? []);
+								if (checkpointModifiedSet.has(normRel)) return undefined;
+								const frozenSource = !changed ? session.workspace.frozenProjectedSourceStat!(rel, follow) : undefined;
+								if (!changed && (!frozenSource || filesystemObservationDigest(frozenSource, compareFields) === expected))
+									return undefined;
+								const isDir = frozenSource?.isDirectory() ?? true;
+								if (ownWriterTouched(normRel, isDir)) return undefined;
+								if (isDir) {
+									for (const mod of checkpointModifiedSet) if (matchesRelOrDirectChild(normRel, mod, true)) return undefined;
+									if (snap.writtenPaths?.size)
+										for (const w of snap.writtenPaths)
+											if (path.posix.dirname(session.projection.toLogical(path.posix.resolve(w))) === logical) return undefined;
+								}
+								const mode = follow ? "stat" : "lstat";
+								const waitOnly = !domain ? { waitOnly: true as const } : {};
+								let hostStat: BigIntStats;
+								try {
+									const live = statHostWithCanonical(logical);
+									hostStat = live.stat;
+									if (!changed) {
+										const canonRoot = (canonicalSourceRoot ??= realpathSync.native(session.sourceRoot));
+										if (live.canonical !== (rel ? path.posix.join(canonRoot, rel) : canonRoot)) return undefined;
+									}
+								} catch (error) {
+									if (!missing(error)) return undefined;
+									this.setError(undefined, `actor_running_input_changed:${logical}`);
+									return { reason: `input_changed:${logical} [src=${sourceTag} mode=${mode} host=missing]`, transient: true, ...waitOnly };
+								}
+								if (filesystemObservationDigest(hostStat, compareFields) === expected) return undefined;
+								const detail = frozenSource
+									? (() => {
+											const diff = compareFields.filter((f) => frozenSource[f] !== hostStat[f]);
+											return diff.length === 0 ? "proj=host_eq" : `proj_vs_host=${diff.join("+")}`;
+										})()
+									: "host_changed";
+								this.setError(undefined, `actor_running_input_changed:${logical}`);
+								return { reason: `input_changed:${logical} [src=${sourceTag} mode=${mode} ${detail}]`, transient: true, ...waitOnly };
+							}
+							if (hostChanged) return undefined;
+							const processCfg = speculativeConfig().processReuse;
 							const classifyMount = (candidate: string): "skip" | "host" | "private_root" => {
 								if (isExcludedExternalTarget(candidate, processCfg, false)) return "skip";
 								const mount = resolveSessionMount(session.kernelMountNs.mounts, candidate);
 								if (mount?.kind !== "private") return "host";
 								return candidate === mount.mountPath && compareFields.includes("ctimeNs") ? "private_root" : "skip";
 							};
-							const targetKind = classifyMount(target);
+							const targetKind = classifyMount(resolved);
 							if (targetKind === "skip") return undefined;
 							let isPrivateMountRoot = targetKind === "private_root";
-							let hostStat: BigIntStats;
-							let canonical: string;
+							let live: { readonly stat: BigIntStats; readonly canonical: string };
 							try {
-								hostStat = follow ? statSync(target, { bigint: true }) : lstatSync(target, { bigint: true });
-								canonical = follow
-									? realpathSync.native(target)
-									: path.posix.join(realpathSync.native(path.posix.dirname(target)), path.posix.basename(target));
+								live = statHostWithCanonical(resolved);
 							} catch (error) {
-								if (missing(error)) {
-									this.setError(undefined, `actor_running_input_changed:${target}`);
-									return { reason: `input_changed:${target}`, transient: true, waitOnly: true };
-								}
-								return undefined;
+								if (!missing(error)) return undefined;
+								this.setError(undefined, `actor_running_input_changed:${resolved}`);
+								return { reason: `input_changed:${resolved}`, transient: true, waitOnly: true };
 							}
-							if (canonical !== target) {
-								const canonKind = classifyMount(canonical);
+							if (live.canonical !== resolved) {
+								const canonKind = classifyMount(live.canonical);
 								if (canonKind === "skip") return undefined;
 								if (canonKind === "private_root") isPrivateMountRoot = true;
 							}
-							if (filesystemObservationDigest(hostStat, compareFields) !== expected) {
+							if (filesystemObservationDigest(live.stat, compareFields) !== expected) {
 								const since = session.sealing.privateSince;
-								if (isPrivateMountRoot && since !== undefined && settledFilesystemStat(hostStat, since, target))
+								if (isPrivateMountRoot && since !== undefined && settledFilesystemStat(live.stat, since, resolved))
 									return undefined;
-								this.setError(undefined, `actor_running_input_changed:${target}`);
-								return { reason: `input_changed:${target}`, transient: true, waitOnly: true };
+								this.setError(undefined, `actor_running_input_changed:${resolved}`);
+								return { reason: `input_changed:${resolved}`, transient: true, waitOnly: true };
 							}
 							return undefined;
 						};
-						// Without targeted external push notifications, check live non-revoked external metadata once at consumer wait
-						// entry and once per newly observed entry during the wait; later external mutations remain covered by final admission.
+						// Check live non-revoked workspace/external metadata and committed replayed deps once at consumer wait
+						// entry and once per newly observed entry during the wait; final admission remains authoritative.
 						const checkConsumerWaitExternalInputs = (snap: TraceTail): LiveAdoptabilityResult | undefined => {
 							if (session.boostRefs <= 0) {
 								if (lastExternalCheckTailVersion !== -1) {
 									lastExternalCheckTailVersion = -1;
 									checkedExternalWaitKeys.clear();
-									checkedOwnWriterIndex = 0;
+									checkedCommittedMetaIndex = 0;
 								}
 								return undefined;
 							}
@@ -4050,26 +4053,14 @@ export class LinuxProcessReuseBackend {
 										const obsDigest = obs.nonAtimeDigest ?? obs.digest;
 										if (checkedExternalWaitKeys.get(statKey) === obsDigest) continue;
 										const sep = statKey.indexOf("\0");
-										if (sep <= 0) {
+										const target = sep > 0 ? statKey.slice(0, sep) : "";
+										if (!target || snap.writtenPaths?.has(target)) {
 											checkedExternalWaitKeys.set(statKey, obsDigest);
 											continue;
 										}
-										const target = statKey.slice(0, sep);
-										if (snap.writtenPaths?.has(target)) {
-											checkedExternalWaitKeys.set(statKey, obsDigest);
-											continue;
-										}
-										const follow = statKey.charCodeAt(sep + 1) === 49;
-										const hit =
-											checkWorkspaceProjectedStat(
-												snap,
-												target,
-												follow,
-												obs.fields,
-												obs.digest,
-												obs.nonAtimeDigest,
-												"live_stat",
-											) ?? checkFixedExternalStat(target, follow, obs.fields, obs.digest, obs.nonAtimeDigest);
+										const hit = verifyObservedStat(
+											snap, target, statKey.charCodeAt(sep + 1) === 49, obs.fields, obs.digest, obs.nonAtimeDigest, "live_stat",
+										);
 										if (hit) return hit;
 										checkedExternalWaitKeys.set(statKey, obsDigest);
 									}
@@ -4140,30 +4131,18 @@ export class LinuxProcessReuseBackend {
 								}
 								lastExternalCheckTailVersion = snap.version;
 							}
-							while (checkedOwnWriterIndex < session.ownWriters.length) {
-								const writer = session.ownWriters[checkedOwnWriterIndex]!;
-								if (!writer.replayed || !writer.evidence) {
-									checkedOwnWriterIndex++;
-									continue;
-								}
-								for (const dep of writer.evidence.dependencies) {
-									if (dep.kind !== "metadata") continue;
+							while (checkedCommittedMetaIndex < session.committedReplayedMeta.length) {
+								const entry = session.committedReplayedMeta[checkedCommittedMetaIndex]!;
+								if (ownsReplayedMeta(entry)) {
+									const dep = entry.dep;
 									const key = `r\0${dep.path}\0${dep.followSymlinks ? "1" : "0"}\0${dep.fields?.join(",") ?? ""}`;
-									if (checkedExternalWaitKeys.get(key) === dep.digest) continue;
-									const hit =
-										checkWorkspaceProjectedStat(
-											snap,
-											dep.path,
-											dep.followSymlinks,
-											dep.fields,
-											dep.digest,
-											undefined,
-											"replayed_child",
-										) ?? checkFixedExternalStat(dep.path, dep.followSymlinks, dep.fields, dep.digest);
-									if (hit) return hit;
-									checkedExternalWaitKeys.set(key, dep.digest);
+									if (checkedExternalWaitKeys.get(key) !== dep.digest) {
+										const hit = verifyObservedStat(snap, dep.path, dep.followSymlinks, dep.fields, dep.digest, undefined, "replayed_child");
+										if (hit) return hit;
+										checkedExternalWaitKeys.set(key, dep.digest);
+									}
 								}
-								checkedOwnWriterIndex++;
+								checkedCommittedMetaIndex++;
 							}
 							return undefined;
 						};
@@ -4173,75 +4152,34 @@ export class LinuxProcessReuseBackend {
 							const sameTail = snap.version === lastHostCheckTailVersion;
 							const changes = session.workspace.sourceChanges?.({
 								includeExcluded: true,
-								...(sameTail && lastHostChangeEpoch >= 0 ? { afterEpoch: lastHostChangeEpoch } : {}),
+								...(lastHostChangeEpoch >= 0 ? { afterEpoch: lastHostChangeEpoch } : {}),
 							});
 							if (!changes || changes.uncertain) return undefined;
 							const hostEpoch = changes.epoch ?? -1;
 							if (hostEpoch >= 0) lastHostChangeEpoch = hostEpoch;
 							lastHostCheckTailVersion = snap.version;
-							if (!changes.paths.length) return undefined;
-							const fsExcludes = speculativeConfig().filesystem.excludes;
-							const maxBytes = speculativeConfig().processReuse.maxRequestBytes;
+							const newlyChangedFiles: string[] = [];
+							const newlyChangedTargets = new Set<string>();
 							for (const changed of changes.paths) {
 								if (containsAnyFilesystemPath(session.deniedPaths, changed)) continue;
+								changedWorkspaceFiles.add(changed);
+								changedWorkspacePaths.add(changed);
+								newlyChangedFiles.push(changed);
+								newlyChangedTargets.add(changed);
 								const parentDir = path.posix.dirname(changed);
-								const targets =
-									parentDir !== changed && pathContains(session.sourceRoot, parentDir)
-										? [changed, parentDir]
-										: [changed];
-								for (const target of targets) {
-									const phys = session.projection.toPhysical(target);
-									const obsTargets = phys && phys !== target ? [target, phys] : [target];
-									if (!ownWriterTouched(target)) {
-										const checkChangedHostMeta = (
-											follow: boolean,
-											fields: readonly FilesystemObservationField[] | undefined,
-											digest: Sha256Digest,
-											nonAtimeDigest?: Sha256Digest,
-										): LiveAdoptabilityResult | undefined => {
-											const cmp = nonAtimeComparison(fields, digest, nonAtimeDigest);
-											if (!cmp) return undefined;
-											let hostStat: BigIntStats;
-											try {
-												hostStat = follow
-													? statSync(target, { bigint: true })
-													: lstatSync(target, { bigint: true });
-											} catch (error) {
-												if (missing(error)) return { reason: `input_changed:${target}`, transient: true };
-												return undefined;
-											}
-											if (filesystemObservationDigest(hostStat, cmp.fields) !== cmp.expected) {
-												this.setError(undefined, `actor_running_input_changed:${target}`);
-												return { reason: `input_changed:${target}`, transient: true };
-											}
-											return undefined;
-										};
-										for (const obsTarget of obsTargets) {
-											if (snap.writtenPaths?.has(obsTarget)) continue;
-											const statKeys = snap.liveStatsByPath?.get(obsTarget);
-											if (!statKeys?.size) continue;
-											for (const statKey of statKeys) {
-												const obs = snap.liveStats?.get(statKey);
-												if (!obs) continue;
-												const follow = statKey.split("\0")[1] === "1";
-												const hit = checkChangedHostMeta(follow, obs.fields, obs.digest, obs.nonAtimeDigest);
-												if (hit) return hit;
-											}
-										}
-										if (!obsTargets.some((t) => snap.writtenPaths?.has(t))) {
-											for (const writer of session.ownWriters) {
-												if (!writer.replayed || !writer.evidence) continue;
-												for (const dep of writer.evidence.dependencies) {
-													if (dep.kind !== "metadata" || dep.path !== target) continue;
-													const hit = checkChangedHostMeta(dep.followSymlinks, dep.fields, dep.digest);
-													if (hit) return hit;
-												}
-											}
-										}
-									}
-									if (target !== changed || !transaction.readBefore) continue;
+								if (parentDir !== changed && pathContains(session.sourceRoot, parentDir)) {
+									changedWorkspacePaths.add(parentDir);
+									newlyChangedTargets.add(parentDir);
+								}
+							}
+							const fsExcludes = speculativeConfig().filesystem.excludes;
+							const maxBytes = speculativeConfig().processReuse.maxRequestBytes;
+							if (transaction.readBefore) {
+								for (const changed of sameTail ? newlyChangedFiles : changedWorkspaceFiles) {
 									const relative = relativeFilesystemPath(session.sourceRoot, changed);
 									if (relative === undefined || hasExcludedSegment(relative, fsExcludes)) continue;
+									const phys = session.projection.toPhysical(changed);
+									const obsTargets = phys && phys !== changed ? [changed, phys] : [changed];
 									if (!obsTargets.some((t) => snap.readPaths?.has(t))) continue;
 									let hostStat: BigIntStats;
 									try {
@@ -4272,6 +4210,37 @@ export class LinuxProcessReuseBackend {
 										checkedHostFileStamps.set(changed, stamp);
 									} catch {
 										return { reason: `input_changed:${changed}`, transient: true };
+									}
+								}
+							}
+							if (domain || session.boostRefs > 0) {
+								const metaTargets = domain && !sameTail ? changedWorkspacePaths : newlyChangedTargets;
+								for (const target of metaTargets) {
+									const phys = session.projection.toPhysical(target);
+									for (const obsTarget of phys && phys !== target ? [target, phys] : [target]) {
+										for (const statKey of snap.liveStatsByPath?.get(obsTarget) ?? []) {
+											const obs = snap.liveStats?.get(statKey);
+											if (!obs) continue;
+											const hit = verifyObservedStat(snap, target, statKey.split("\0")[1] === "1", obs.fields, obs.digest, obs.nonAtimeDigest, "live_stat", true);
+											if (hit) return hit;
+										}
+									}
+									for (const entry of session.committedReplayedMetaByPath.get(target) ?? []) {
+										if (!ownsReplayedMeta(entry)) continue;
+										const { path: depPath, followSymlinks, fields, digest } = entry.dep;
+										const hit = verifyObservedStat(snap, depPath, followSymlinks, fields, digest, undefined, "replayed_child", true);
+										if (hit) return hit;
+									}
+								}
+								if (domain && changedWorkspacePaths.size) {
+									while (checkedCommittedMetaIndex < session.committedReplayedMeta.length) {
+										const entry = session.committedReplayedMeta[checkedCommittedMetaIndex]!;
+										if (ownsReplayedMeta(entry) && changedWorkspacePaths.has(entry.dep.path)) {
+											const { path: depPath, followSymlinks, fields, digest } = entry.dep;
+											const hit = verifyObservedStat(snap, depPath, followSymlinks, fields, digest, undefined, "replayed_child", true);
+											if (hit) return hit;
+										}
+										checkedCommittedMetaIndex++;
 									}
 								}
 							}
@@ -4419,7 +4388,7 @@ export class LinuxProcessReuseBackend {
 								}
 								}
 								const stale = await checkHostInputStale(snap);
-								if (stale) return recordVerdict(stale);
+								if (stale) return stale.waitOnly ? stale : recordVerdict(stale);
 								const externalStale = !domain ? checkConsumerWaitExternalInputs(snap) : undefined;
 								if (externalStale) return externalStale;
 								return undefined;
