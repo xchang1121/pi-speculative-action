@@ -130,6 +130,7 @@ interface LiveOverlayMountOptions extends LinuxOverlayfsOptions, ThinkfsCapabili
 }
 import type { PromotableTask, Sha256Digest } from "./primitives.ts";
 import {
+	awaitWithSignal,
 	BoundedRecencyMap,
 	createEventLoopSlice,
 	createPromotableTask,
@@ -2114,19 +2115,35 @@ function createWorkspaceObservation(
 				},
 				versions,
 			);
-			let baselineIndexCache: ThinkfsJournalBaselineIndex | undefined;
+			let baselineIndexCache: ThinkfsJournalBaselineIndex | null | undefined;
 			const getBaselineIndex = (): ThinkfsJournalBaselineIndex | undefined => {
-				if (baselineIndexCache) return baselineIndexCache;
-				const byHostIno = new Map<bigint, { readonly paths: string[]; isDir: boolean }>();
-				if (data.liveOriginal) {
-					for (const [rel, st] of data.liveOriginal) {
-						const norm = slash(rel);
-						const existing = byHostIno.get(st.ino);
-						if (existing) existing.paths.push(norm);
-						else byHostIno.set(st.ino, { paths: [norm], isDir: st.isDirectory() });
+				if (baselineIndexCache !== undefined) return baselineIndexCache ?? undefined;
+				const pinned = data.metadata?.pinnedByResource;
+				const hasProvenFastBinding = Boolean(data.metadata && "physicalInoByPath" in data.metadata);
+				if (!data.liveOriginal || (!pinned && !hasProvenFastBinding)) return (baselineIndexCache = null), undefined;
+				const physOverrides = hasProvenFastBinding
+					? (data.metadata as { readonly physicalInoByPath?: ReadonlyMap<string, bigint> }).physicalInoByPath
+					: undefined;
+				const byHostIno = new Map<bigint, { readonly paths: string[]; isDir: boolean; readonly sourceIno: bigint }>();
+				for (const [rel, st] of data.liveOriginal) {
+					let physIno: bigint;
+					if (pinned) {
+						const p = pinned.get(rel);
+						if (!p) return (baselineIndexCache = null), undefined;
+						physIno = p.ino;
+					} else {
+						physIno = physOverrides?.get(rel) ?? st.ino;
 					}
-				} else {
-					return undefined;
+					const norm = slash(rel);
+					const existing = byHostIno.get(physIno);
+					if (existing) {
+						if (existing.sourceIno !== st.ino || existing.isDir !== st.isDirectory()) {
+							return (baselineIndexCache = null), undefined;
+						}
+						existing.paths.push(norm);
+					} else {
+						byHostIno.set(physIno, { paths: [norm], isDir: st.isDirectory(), sourceIno: st.ino });
+					}
 				}
 				return (baselineIndexCache = { byHostIno });
 			};
@@ -4577,6 +4594,8 @@ export class WorkspaceSandboxService {
 				overlayRootStat,
 				atimeShield?.paths,
 				driver === "thinkfs" && !overlay.preservesHardlinks,
+				driver === "thinkfs" ? input.liveOverlayCache?.thinkfsPendingVerify : undefined,
+				driver === "thinkfs" ? input.liveOverlayCache?.thinkfsDivergentPaths : undefined,
 			))
 		)
 			return undefined;
@@ -4607,9 +4626,25 @@ export class WorkspaceSandboxService {
 						input.captured.snapshot,
 						base.overlay.preservesHardlinks,
 						thinkfsPhysical,
+						thinkfsPhysical && !input.baseline?.thinkfsGeneration?.isInitialStoreBaseline ? "all" : undefined,
 					);
 		if (input.baseline && input.baseline.liveOverlayCache !== liveOverlayCache) {
 			input.baseline.liveOverlayCache = liveOverlayCache;
+		}
+		let extraPhysicalRows:
+			| Map<string, { readonly physical: BigIntStats; readonly source: BigIntStats }>
+			| undefined;
+		if (thinkfsPhysical) {
+			const reconciled = await reconcileThinkfsPhysicalCache(
+				base.overlay.root,
+				base.overlayRootStat,
+				input.original,
+				liveOverlayCache,
+				base.overlay.preservesHardlinks,
+				signal,
+			);
+			if (!reconciled || signal?.aborted) return undefined;
+			extraPhysicalRows = reconciled.extraPhysicalRows;
 		}
 		const preseeded = await collectPreseededOverlayStats(
 			sourceRoot,
@@ -4628,10 +4663,6 @@ export class WorkspaceSandboxService {
 			knownSourceStats,
 		);
 		if (signal?.aborted) return undefined;
-		const extraPhysicalRows =
-			thinkfsPhysical && !base.overlay.preservesHardlinks
-				? collectThinkfsHardlinkStats(base.overlay.root, input.original)
-				: undefined;
 		const metadata = await preserveLiveOverlayMetadata(
 			sourceRoot,
 			base.overlay.root,
@@ -4658,6 +4689,7 @@ export class WorkspaceSandboxService {
 			preseeded?.stats,
 			preseeded?.synthesizedShield,
 			signal,
+			extraPhysicalRows,
 		);
 		if (preseeded?.hasUpper && base.overlay.driver !== "thinkfs") {
 			initialStructure = await createOverlayStructureCapture(
@@ -5457,7 +5489,13 @@ export class WorkspaceSandboxService {
 							return undefined;
 						}
 						original ??= LayeredMap.fork(new Map([...captured.entries].map(([name, item]) => [name, item.captured.info])));
-						liveOverlayCache ??= buildLiveOverlayCache(original, captured.snapshot, false, driver === "thinkfs");
+						liveOverlayCache ??= buildLiveOverlayCache(
+							original,
+							captured.snapshot,
+							false,
+							driver === "thinkfs",
+							driver === "thinkfs" && !thinkfsGeneration?.isInitialStoreBaseline ? "all" : undefined,
+						);
 						const stored = this.storeSourceBaseline(watchKey, {
 							capturedAtMs,
 							maxTreeBytes: configured.maxTreeBytes,
@@ -6153,6 +6191,7 @@ export class WorkspaceSandboxService {
 						candidateBaseline.captured.snapshot,
 						false,
 						liveDriver === "thinkfs",
+						liveDriver === "thinkfs" && !candidateBaseline.thinkfsGeneration?.isInitialStoreBaseline ? "all" : undefined,
 					));
 					const stillFresh = () => this.isLiveBaselineClean(watchKey, candidateBaseline, versions);
 					let handoffValid = false;
@@ -7361,47 +7400,184 @@ async function canSynthesizeLiveOverlay(
 	overlayRootStat: BigIntStats,
 	shieldedPaths?: ReadonlySet<string>,
 	skipHardlinks = false,
+	pendingVerify?: ReadonlySet<string> | "all",
+	divergentPaths?: ReadonlySet<string>,
 ): Promise<boolean> {
 	const rootStat = original.get("");
 	if (!rootStat) return false;
+	const isSkipped = (resource: string) =>
+		pendingVerify === "all" || Boolean(pendingVerify?.has(resource) || divergentPaths?.has(resource));
 	let sample: [string, BigIntStats] | undefined;
+	let fallbackSample: [string, BigIntStats] | undefined;
 	for (const [resource, stat] of original) {
 		if (stat.dev !== rootStat.dev) return false;
 		if (
-			!sample &&
 			resource &&
 			!shieldedPaths?.has(resource) &&
 			(stat.isDirectory() || (stat.isFile() && (!skipHardlinks || stat.nlink === 1n)))
-		)
-			sample = [resource, stat];
-	}
-	if (!sample) return true;
-	const probed = await lstat(path.join(sandboxRoot, sample[0]), { bigint: true }).catch(() => undefined);
-	return (
-		probed !== undefined &&
-		probed.dev === overlayRootStat.dev &&
-		probed.ino === sample[1].ino &&
-		probed.ctimeNs === sample[1].ctimeNs &&
-		probed.mtimeNs === sample[1].mtimeNs
-	);
-}
-function collectThinkfsHardlinkStats(
-	sandboxRoot: string,
-	original: ReadonlyMap<string, BigIntStats>,
-): Map<string, { readonly physical: BigIntStats; readonly source: BigIntStats }> | undefined {
-	let entries: Map<string, { readonly physical: BigIntStats; readonly source: BigIntStats }> | undefined;
-	for (const [relative, source] of original) {
-		if (!relative || !source.isFile() || source.nlink <= 1n) continue;
-		try {
-			const physical = lstatSync(path.join(sandboxRoot, relative), { bigint: true });
-			if (physical.ino !== source.ino || physical.nlink !== source.nlink) {
-				(entries ??= new Map()).set(relative, { physical, source });
-			}
-		} catch {
-			/* Missing or unreadable sandbox alias is verified during validation. */
+		) {
+			if (!fallbackSample) fallbackSample = [resource, stat];
+			if (!sample && !isSkipped(resource)) sample = [resource, stat];
 		}
 	}
-	return entries;
+	if (sample) {
+		const probed = await lstat(path.join(sandboxRoot, sample[0]), { bigint: true }).catch(() => undefined);
+		return (
+			probed !== undefined &&
+			probed.dev === overlayRootStat.dev &&
+			probed.ino === sample[1].ino &&
+			probed.ctimeNs === sample[1].ctimeNs &&
+			probed.mtimeNs === sample[1].mtimeNs
+		);
+	}
+	if (!fallbackSample) return true;
+	const probed = await lstat(path.join(sandboxRoot, fallbackSample[0]), { bigint: true }).catch(() => undefined);
+	return probed !== undefined && probed.dev === overlayRootStat.dev;
+}
+function sameThinkfsPhysicalStat(actual: BigIntStats, expected: BigIntStats): boolean {
+	return (
+		actual.ino === expected.ino &&
+		actual.mode === expected.mode &&
+		actual.nlink === expected.nlink &&
+		actual.uid === expected.uid &&
+		actual.gid === expected.gid &&
+		actual.rdev === expected.rdev &&
+		actual.size === expected.size &&
+		actual.blocks === expected.blocks &&
+		actual.mtimeNs === expected.mtimeNs &&
+		actual.ctimeNs === expected.ctimeNs
+	);
+}
+function withOverlayDevice(stat: BigIntStats, dev: bigint, blksize: bigint): BigIntStats {
+	return Object.assign(Object.create(Object.getPrototypeOf(stat)), stat, { dev, blksize });
+}
+async function reconcileThinkfsPhysicalCache(
+	sandboxRoot: string,
+	overlayRootStat: BigIntStats,
+	original: ReadonlyMap<string, BigIntStats>,
+	cache: LiveOverlayBaselineCache,
+	preservesHardlinks: boolean,
+	signal?: AbortSignal,
+): Promise<{ readonly extraPhysicalRows?: Map<string, { readonly physical: BigIntStats; readonly source: BigIntStats }> } | undefined> {
+	const overlayDev = overlayRootStat.dev;
+	const overlayBlksize = overlayRootStat.blksize;
+	while (cache.thinkfsReconcilePromise) {
+		await awaitWithSignal(cache.thinkfsReconcilePromise, signal);
+	}
+	if (cache.thinkfsPendingVerify) {
+		const run = (async (): Promise<boolean> => {
+			const pending = cache.thinkfsPendingVerify!;
+			const targets = pending === "all" ? original.keys() : pending;
+			const slice = createEventLoopSlice(signal);
+			const converged = new Map<string, { readonly source: BigIntStats; readonly expected: BigIntStats }>();
+			const sameInoUpdates = new Map<string, { readonly source: BigIntStats; readonly phys: BigIntStats }>();
+			const nextDivergent = new Set<string>(cache.thinkfsDivergentPaths);
+			const nextExtra = new Map<string, BigIntStats>(cache.thinkfsExtraPhysical);
+			let extraMutated = false;
+			for (const rel of targets) {
+				if (!rel) continue;
+				const yieldPromise = slice();
+				if (yieldPromise) await yieldPromise;
+				const source = original.get(rel);
+				if (!source) continue;
+				let phys: BigIntStats;
+				try {
+					phys = lstatSync(path.join(sandboxRoot, rel), { bigint: true });
+				} catch {
+					return false;
+				}
+				if (phys.dev !== overlayDev) return false;
+				const isHardlink = !preservesHardlinks && !source.isDirectory() && source.nlink > 1n;
+				const expectedPhys = overlayPhysicalStats(source, preservesHardlinks || !source.isFile() ? source.nlink : 1n, true);
+				if (sameThinkfsPhysicalStat(phys, expectedPhys)) {
+					nextDivergent.delete(rel);
+					if (nextExtra.delete(rel)) extraMutated = true;
+					const prev = cache.rowsByIno.get(source.ino);
+					if (!isHardlink && prev && !sameThinkfsPhysicalStat(prev.physical, expectedPhys)) {
+						converged.set(rel, { source, expected: expectedPhys });
+					}
+				} else if (!isHardlink && phys.ino === source.ino) {
+					sameInoUpdates.set(rel, { source, phys });
+					nextDivergent.add(rel);
+					if (nextExtra.delete(rel)) extraMutated = true;
+				} else {
+					const prevExtra = nextExtra.get(rel);
+					if (!prevExtra || !sameThinkfsPhysicalStat(prevExtra, phys)) extraMutated = true;
+					nextExtra.set(rel, phys);
+					if (!isHardlink) nextDivergent.add(rel);
+				}
+			}
+			// Verify distinct-object inode uniqueness across extra overrides and base rows before committing.
+			if (nextExtra.size) {
+				const extraByPhysIno = new Map<bigint, { readonly sourceIno: bigint; readonly isDir: boolean }>();
+				let pathsBySourceIno: Map<bigint, string[]> | undefined;
+				for (const [rel, phys] of nextExtra) {
+					const source = original.get(rel);
+					if (!source || phys.ino === overlayRootStat.ino) return false;
+					const seen = extraByPhysIno.get(phys.ino);
+					if (seen) {
+						if (seen.sourceIno !== source.ino || seen.isDir !== source.isDirectory()) return false;
+					} else {
+						extraByPhysIno.set(phys.ino, { sourceIno: source.ino, isDir: source.isDirectory() });
+					}
+					if (phys.ino !== source.ino && cache.rowsByIno.has(phys.ino)) {
+						if (!pathsBySourceIno) {
+							pathsBySourceIno = new Map();
+							for (const [r, st] of original) {
+								if (!r) continue;
+								let list = pathsBySourceIno.get(st.ino);
+								if (!list) pathsBySourceIno.set(st.ino, (list = []));
+								list.push(r);
+							}
+						}
+						const owners = pathsBySourceIno.get(phys.ino) ?? [];
+						if (!owners.length || owners.some((ownerRel) => {
+							const moved = nextExtra.get(ownerRel);
+							return !moved || moved.ino === phys.ino;
+						})) {
+							return false;
+						}
+					}
+				}
+			}
+			for (const [rel, { source, expected }] of converged) {
+				const prev = cache.rowsByIno.get(source.ino);
+				cache.rowsByIno.set(source.ino, liveOverlayMetaTemplateFromPhysical(expected, prev?.source ?? source));
+				cache.digestTemplates.set(rel, liveOverlayDigestTemplate(source));
+			}
+			for (const [rel, { source, phys }] of sameInoUpdates) {
+				const effectiveSource = cache.rowsByIno.get(source.ino)?.source ?? source;
+				cache.rowsByIno.set(source.ino, liveOverlayMetaTemplateFromPhysical(phys, effectiveSource));
+				cache.digestTemplates.set(rel, liveOverlayDigestTemplate(phys));
+			}
+			if (converged.size || sameInoUpdates.size || extraMutated) cache.metaBody = undefined;
+			cache.thinkfsDivergentPaths = nextDivergent.size ? nextDivergent : undefined;
+			cache.thinkfsExtraPhysical = nextExtra.size ? nextExtra : undefined;
+			cache.thinkfsPendingVerify = undefined;
+			return true;
+		})();
+		const settled = run.then(() => undefined, () => undefined);
+		cache.thinkfsReconcilePromise = settled;
+		try {
+			const ok = await run;
+			if (!ok) return undefined;
+		} finally {
+			if (cache.thinkfsReconcilePromise === settled) cache.thinkfsReconcilePromise = undefined;
+		}
+	}
+	let entries: Map<string, { readonly physical: BigIntStats; readonly source: BigIntStats }> | undefined;
+	if (cache.thinkfsExtraPhysical?.size) {
+		for (const [rel, phys] of cache.thinkfsExtraPhysical) {
+			const source = original.get(rel);
+			if (!source) continue;
+			if (phys.ino === overlayRootStat.ino) return undefined;
+			(entries ??= new Map()).set(rel, {
+				physical: withOverlayDevice(phys, overlayDev, overlayBlksize),
+				source,
+			});
+		}
+	}
+	return { extraPhysicalRows: entries };
 }
 function readOverlayAtimePolicies(sourceRoot: string, shieldRoot?: string) {
 	const mountPolicy = parseMountAtimePolicy(readFileSync("/proc/self/mountinfo", "utf8"));
@@ -7463,6 +7639,7 @@ interface LiveOverlayDigestTemplate {
 }
 interface LiveOverlayMetaBodyCache {
 	readonly shield: LiveOverlayAtimeShield | undefined;
+	readonly skippedKey: string;
 	readonly buf: Buffer;
 	readonly length: number;
 	readonly count: number;
@@ -7471,11 +7648,15 @@ interface LiveOverlayMetaBodyCache {
 interface LiveOverlayBaselineCache {
 	readonly modes: ReadonlyMap<string, number>;
 	readonly rowsByIno: LayeredMap<bigint, LiveOverlayMetaTemplate>;
-	readonly digestTemplates: ReadonlyMap<string, LiveOverlayDigestTemplate>;
+	readonly digestTemplates: LayeredMap<string, LiveOverlayDigestTemplate>;
 	readonly preservesHardlinks?: boolean;
 	readonly thinkfsPhysical?: boolean;
 	atimeVersion: number;
 	metaBody?: LiveOverlayMetaBodyCache;
+	thinkfsPendingVerify?: Set<string> | "all";
+	thinkfsDivergentPaths?: Set<string>;
+	thinkfsExtraPhysical?: Map<string, BigIntStats>;
+	thinkfsReconcilePromise?: Promise<void>;
 }
 function overlayPhysicalStats(
 	source: BigIntStats,
@@ -7531,13 +7712,11 @@ function refreshLiveOverlayAtime(
 		}
 	}
 }
-function liveOverlayMetaTemplate(
+function liveOverlayMetaTemplateFromPhysical(
+	physical: BigIntStats,
 	source: BigIntStats,
-	physicalNlink: bigint = source.nlink,
-	thinkfsPhysical = false,
 ): LiveOverlayMetaTemplate {
 	const isDir = source.isDirectory();
-	const physical = overlayPhysicalStats(source, physicalNlink, thinkfsPhysical);
 	const binRow = Buffer.allocUnsafe(METADATA_BINARY_ROW_BYTES);
 	writeMetadataStat(binRow, 0, physical);
 	writeMetadataStat(binRow, METADATA_BINARY_STAT_BYTES, source);
@@ -7550,6 +7729,13 @@ function liveOverlayMetaTemplate(
 		binRow,
 	};
 }
+function liveOverlayMetaTemplate(
+	source: BigIntStats,
+	physicalNlink: bigint = source.nlink,
+	thinkfsPhysical = false,
+): LiveOverlayMetaTemplate {
+	return liveOverlayMetaTemplateFromPhysical(overlayPhysicalStats(source, physicalNlink, thinkfsPhysical), source);
+}
 function liveOverlayDigestTemplate(source: BigIntStats): LiveOverlayDigestTemplate {
 	return {
 		suffix: statChangeDigestSuffix(source),
@@ -7561,11 +7747,20 @@ function buildLiveOverlayCache(
 	baseline: WorkspaceStructureSnapshot,
 	preservesHardlinks = false,
 	thinkfsPhysical = false,
+	thinkfsPendingVerify?: Set<string> | "all",
 ): LiveOverlayBaselineCache {
 	const modes = new Map<string, number>();
 	const rowsByIno = new Map<bigint, LiveOverlayMetaTemplate>();
+	const verifyAll = thinkfsPhysical && thinkfsPendingVerify === "all";
+	let initialPendingSet =
+		thinkfsPhysical && thinkfsPendingVerify && thinkfsPendingVerify !== "all"
+			? new Set(thinkfsPendingVerify)
+			: undefined;
 	for (const [resource, source] of original) {
 		modes.set(slash(resource), process.platform === "win32" ? 0 : Number(source.mode & POSIX_PERMISSION_MASK));
+		if (resource && thinkfsPhysical && !preservesHardlinks && !source.isDirectory() && source.nlink > 1n && !verifyAll) {
+			(initialPendingSet ??= new Set()).add(resource);
+		}
 		if (resource === "" || rowsByIno.has(source.ino)) continue;
 		// Live fuse-overlayfs omits preserve_hardlinks (nlink = 1); kernel overlayfs preserves real source.nlink.
 		rowsByIno.set(
@@ -7573,6 +7768,7 @@ function buildLiveOverlayCache(
 			liveOverlayMetaTemplate(source, preservesHardlinks || !source.isFile() ? source.nlink : 1n, thinkfsPhysical),
 		);
 	}
+	const initialPending: Set<string> | "all" | undefined = verifyAll ? "all" : initialPendingSet;
 	const digestTemplates = new Map<string, LiveOverlayDigestTemplate>();
 	for (const relative of baseline.entries.keys()) {
 		if (relative === "") continue;
@@ -7586,6 +7782,7 @@ function buildLiveOverlayCache(
 		preservesHardlinks,
 		thinkfsPhysical,
 		atimeVersion: 0,
+		...(initialPending ? { thinkfsPendingVerify: initialPending } : {}),
 	};
 }
 function patchLiveOverlayCache(
@@ -7605,16 +7802,37 @@ function patchLiveOverlayCache(
 	if (!priorCache) return { original };
 	const preservesHardlinks = Boolean(priorCache.preservesHardlinks);
 	const thinkfsPhysical = Boolean(priorCache.thinkfsPhysical);
+	const carriedDivergent = new Set<string>();
+	if (thinkfsPhysical && priorCache.thinkfsDivergentPaths?.size) {
+		for (const rel of priorCache.thinkfsDivergentPaths) {
+			if (rel && !removed.has(rel) && original.has(rel)) carriedDivergent.add(rel);
+		}
+	}
+	const nextPendingVerify = (): Set<string> | "all" | undefined => {
+		if (!thinkfsPhysical) return undefined;
+		if (priorCache.thinkfsPendingVerify === "all") return "all";
+		const pending = new Set<string>();
+		if (priorCache.thinkfsPendingVerify) {
+			for (const rel of priorCache.thinkfsPendingVerify) {
+				if (rel && !removed.has(rel) && original.has(rel)) pending.add(rel);
+			}
+		}
+		for (const rel of changed) {
+			if (rel && !removed.has(rel) && original.has(rel)) pending.add(rel);
+		}
+		for (const rel of carriedDivergent) pending.add(rel);
+		return pending.size ? pending : undefined;
+	};
 	for (const rel of removed) {
 		const prev = rel ? priorOriginal.get(rel) : undefined;
 		if (prev && !prev.isDirectory() && prev.nlink > 1n)
-			return { original, cache: buildLiveOverlayCache(original, captured.snapshot, preservesHardlinks, thinkfsPhysical) };
+			return { original, cache: buildLiveOverlayCache(original, captured.snapshot, preservesHardlinks, thinkfsPhysical, nextPendingVerify()) };
 	}
 	for (const rel of changed) {
 		const prev = rel ? priorOriginal.get(rel) : undefined;
 		const next = rel ? captured.entries.get(rel)?.captured.info : undefined;
 		if ((prev && !prev.isDirectory() && prev.nlink > 1n) || (next && !next.isDirectory() && next.nlink > 1n))
-			return { original, cache: buildLiveOverlayCache(original, captured.snapshot, preservesHardlinks, thinkfsPhysical) };
+			return { original, cache: buildLiveOverlayCache(original, captured.snapshot, preservesHardlinks, thinkfsPhysical, nextPendingVerify()) };
 	}
 	const modes = LayeredMap.fork(priorCache.modes);
 	const rowsByIno = LayeredMap.fork(priorCache.rowsByIno);
@@ -7646,15 +7864,27 @@ function patchLiveOverlayCache(
 			digestTemplates.set(rel, liveOverlayDigestTemplate(source));
 		}
 	}
+	let carriedExtra: Map<string, BigIntStats> | undefined;
+	if (thinkfsPhysical && priorCache.thinkfsExtraPhysical?.size) {
+		for (const [rel, phys] of priorCache.thinkfsExtraPhysical) {
+			if (!removed.has(rel) && !changed.has(rel) && original.has(rel)) {
+				(carriedExtra ??= new Map()).set(rel, phys);
+			}
+		}
+	}
+	const pendingVerify = nextPendingVerify();
 	return {
 		original,
 		cache: {
 			modes: modes.compact(),
 			rowsByIno: LayeredMap.fork(rowsByIno.compact()),
-			digestTemplates: digestTemplates.compact(),
+			digestTemplates: LayeredMap.fork(digestTemplates.compact()),
 			preservesHardlinks,
 			thinkfsPhysical,
 			atimeVersion: 0,
+			...(pendingVerify ? { thinkfsPendingVerify: pendingVerify } : {}),
+			...(carriedDivergent.size ? { thinkfsDivergentPaths: carriedDivergent } : {}),
+			...(carriedExtra ? { thinkfsExtraPhysical: carriedExtra } : {}),
 		},
 	};
 }
@@ -7992,6 +8222,16 @@ async function preserveLiveOverlayMetadata(
 					parentPolicy: atimePolicy(path.dirname(sourceRoot), true),
 				}
 			: undefined;
+	const skippedBaseInos = new Set<bigint>();
+	if (extraPhysicalRows?.size) {
+		for (const { physical, source } of extraPhysicalRows.values()) {
+			if (cache.rowsByIno.has(physical.ino)) skippedBaseInos.add(physical.ino);
+			if (source.isDirectory() || source.nlink === 1n) skippedBaseInos.add(source.ino);
+		}
+	}
+	const skippedKey = skippedBaseInos.size
+		? [...skippedBaseInos].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)).join(",")
+		: "";
 	const isRowSourceCurrent = (cur: BigIntStats | undefined, stat: BigIntStats): boolean =>
 		cur !== undefined && (cur === stat || (sameObservedNonAtimeStat(cur, stat) && cur.atimeNs >= stat.atimeNs));
 	const canUseSharedBody = Boolean(
@@ -8074,9 +8314,10 @@ async function preserveLiveOverlayMetadata(
 						markUnpatchable(source.ino);
 						continue;
 					}
-					extraMappings.set(physKey, [physical, effectiveSource, fileAtimePolicy]);
+					const policy = source.isDirectory() ? dirAtimePolicy : fileAtimePolicy;
+					extraMappings.set(physKey, [physical, effectiveSource, policy]);
 					recordExtraKey(source.ino, physKey);
-					appendRow(physical, effectiveSource, fileAtimePolicy, source.ino);
+					appendRow(physical, effectiveSource, policy, source.ino);
 				}
 			}
 			if (staticTrailer.upperStat.dev !== overlayDev || staticTrailer.upperStat.ino !== overlayRootStat.ino) {
@@ -8092,7 +8333,10 @@ async function preserveLiveOverlayMetadata(
 			appendRow(staticTrailer.parentPhysical, staticTrailer.parentSource, staticTrailer.parentPolicy);
 		};
 		if (canUseSharedBody && image && tempImage && trailerStatic) {
-			let body = cache.metaBody?.shield === synthesizedShield ? cache.metaBody : undefined;
+			let body =
+				cache.metaBody?.shield === synthesizedShield && cache.metaBody?.skippedKey === skippedKey
+					? cache.metaBody
+					: undefined;
 			if (!body) {
 				const buildRows = LayeredMap.fork(cache.rowsByIno);
 				const startVersion = cache.atimeVersion;
@@ -8110,6 +8354,7 @@ async function preserveLiveOverlayMetadata(
 				for (const row of buildRows.values()) {
 					const yieldPromise = metaSlice();
 					if (yieldPromise) await yieldPromise;
+					if (skippedBaseInos.has(row.ino)) continue;
 					const step = writeShieldOrBaseRow(
 						bodyBuf, bodyOffset, METADATA_BINARY_HEADER_BYTES, row,
 						synthesizedShield?.bySourceIno.get(row.ino), undefined, recordBodyOffset,
@@ -8133,6 +8378,7 @@ async function preserveLiveOverlayMetadata(
 				}
 				body = cache.metaBody = {
 					shield: synthesizedShield,
+					skippedKey,
 					buf: bodyBuf,
 					length: bodyOffset,
 					count: bodyCount,
@@ -8224,6 +8470,7 @@ async function preserveLiveOverlayMetadata(
 					}
 					continue;
 				}
+				if (skippedBaseInos.has(row.ino)) continue;
 				if (metaBuf) {
 					const step = writeShieldOrBaseRow(
 						metaBuf, metaOffset, 0, row,
@@ -8272,6 +8519,7 @@ async function preserveLiveOverlayMetadata(
 				shielded.isDir ? dirAtimePolicy : fileAtimePolicy,
 			];
 		}
+		if (skippedBaseInos.has(stat.ino)) return undefined;
 		const hit = branchRows.get(stat.ino);
 		if (!hit) return undefined;
 		return [
@@ -8294,7 +8542,12 @@ async function preserveLiveOverlayMetadata(
 			if (image) {
 				const writtenOffsets = (rowOffsetsByIno.get(ino)?.length ?? 0) + (extraOffsetsByIno.get(ino)?.length ?? 0);
 				const shielded = synthesizedShield?.bySourceIno.get(ino);
-				const baseRequired = preseededBySourceIno?.has(ino) ? 0 : shielded && shielded.shieldStat.ino !== ino ? 2 : 1;
+				const baseRequired =
+					preseededBySourceIno?.has(ino) || skippedBaseInos.has(ino)
+						? 0
+						: shielded && shielded.shieldStat.ino !== ino
+							? 2
+							: 1;
 				if (writtenOffsets < Math.max(1, baseRequired + (extraKeys?.size ?? 0))) return false;
 			}
 		}
@@ -8382,7 +8635,16 @@ async function preserveLiveOverlayMetadata(
 		if (unpatchableInos?.has(ino)) return undefined;
 		return branchRows.get(ino)?.source;
 	};
-	return { image, mounts, mappings: extraMappings, lookupMapping, freeze, frozenSourceByIno, pinnedByResource: undefined, modes: cache.modes };
+	let physicalInoByPath: Map<string, bigint> | undefined;
+	if (effectiveOverlayRootStat.ino !== rootSource.ino) {
+		(physicalInoByPath ??= new Map()).set("", effectiveOverlayRootStat.ino);
+	}
+	if (extraPhysicalRows?.size) {
+		for (const [rel, { physical, source }] of extraPhysicalRows) {
+			if (physical.ino !== source.ino) (physicalInoByPath ??= new Map()).set(rel, physical.ino);
+		}
+	}
+	return { image, mounts, mappings: extraMappings, lookupMapping, freeze, frozenSourceByIno, pinnedByResource: undefined, physicalInoByPath, modes: cache.modes };
 }
 function projectOverlayEntry(baseEntry: WorkspaceStructureEntry, stat: BigIntStats): WorkspaceStructureEntry {
 	const change = { changeDigest: statChangeDigest(stat), changeTimeMs: statMilliseconds(stat, "ctime") };
@@ -8411,6 +8673,7 @@ async function synthesizeLiveOverlayStructure(
 	preseededBySourceIno?: ReadonlyMap<bigint, BigIntStats>,
 	synthesizedShield?: LiveOverlayAtimeShield,
 	signal?: AbortSignal,
+	extraPhysicalRows?: ReadonlyMap<string, { readonly physical: BigIntStats; readonly source: BigIntStats }>,
 ): Promise<WorkspaceStructureSnapshot> {
 	const overlayDev = overlayRootStat.dev;
 	const overlayDevStr = String(overlayDev);
@@ -8427,9 +8690,9 @@ async function synthesizeLiveOverlayStructure(
 		const source = original.get(relative);
 		const tpl = cache.digestTemplates.get(relative);
 		if (!source || !tpl) return baseline;
-		const preseeded = preseededBySourceIno?.get(source.ino);
-		if (preseeded) {
-			const projected = projectOverlayEntry(baseEntry, preseeded);
+		const overridePhys = preseededBySourceIno?.get(source.ino) ?? extraPhysicalRows?.get(relative)?.physical;
+		if (overridePhys) {
+			const projected = projectOverlayEntry(baseEntry, overridePhys);
 			entries.set(
 				relative,
 				projected.kind === "file" && projected.aliases
@@ -8439,6 +8702,7 @@ async function synthesizeLiveOverlayStructure(
 			continue;
 		}
 		const shielded = synthesizedShield?.bySourceIno.get(source.ino);
+		const divergedPhys = !shielded && cache.thinkfsDivergentPaths?.has(relative) ? cache.rowsByIno.get(source.ino)?.physical : undefined;
 		const suffix = shielded ? shielded.digestSuffix : tpl.suffix;
 		const changeTimeMs = shielded ? shielded.changeTimeMs : tpl.changeTimeMs;
 		const ino = shielded ? shielded.shieldStat.ino : source.ino;
@@ -8466,7 +8730,14 @@ async function synthesizeLiveOverlayStructure(
 													dev: overlayDev,
 													blksize: overlayBlksize,
 												} as FilesystemObservationEvidence)
-											: { ...baseEntry.observed, dev: overlayDev, blksize: overlayBlksize },
+											: divergedPhys
+												? (Object.fromEntries(
+														FILESYSTEM_OBSERVATION_FIELDS.map((field) => [
+															field,
+															field === "dev" ? overlayDev : field === "blksize" ? overlayBlksize : divergedPhys[field],
+														]),
+													) as FilesystemObservationEvidence)
+												: { ...baseEntry.observed, dev: overlayDev, blksize: overlayBlksize },
 									}
 								: {}),
 						}

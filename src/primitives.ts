@@ -761,7 +761,7 @@ export function hasForegroundWork(): boolean {
 	return foregroundActive > 0 && !isForegroundPriority();
 }
 
-function awaitWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+export function awaitWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
 	if (!signal) return promise;
 	if (signal.aborted) return Promise.reject(signal.reason);
 	return new Promise<T>((resolve, reject) => {
