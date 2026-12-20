@@ -2964,16 +2964,39 @@ export class WorkspaceSandboxService {
 								baselines.set(change, current);
 								if (!matchesSandboxBaseline(change, current))
 									throw new Error(`resource changed before commit: ${change.resource}`);
-								if (
-									process.platform !== "win32" &&
-									!change.validationOnly &&
-									isSandboxFileChange(change) &&
-									change.after !== undefined &&
-									change.afterMode !== undefined &&
-									(change.object || objects.has("0:" + change.target) || objects.has("1:" + change.target)) &&
-									resolveCommitMode(current as RegularFileState | undefined, change) !== change.afterMode
-								)
-									throw new Error("inconsistent linked permissions");
+								if (process.platform !== "win32" && isSandboxFileChange(change)) {
+									const currentFile = current as RegularFileState | undefined;
+									if (
+										objects.has("1:" + change.target) &&
+										change.beforeMode !== undefined &&
+										currentFile?.mode !== change.beforeMode
+									)
+										throw new Error(`resource changed before commit: ${change.resource}`);
+									const isCrossObjectLink =
+										!change.validationOnly &&
+										change.after !== undefined &&
+										change.afterMode !== undefined &&
+										((!change.object && objects.has("0:" + change.target)) ||
+											Boolean(change.object && !change.object.before) ||
+											(Boolean(change.object?.before) &&
+												change.target !== change.object!.path &&
+												!change.aliases?.includes(change.object!.path)));
+									if (
+										isCrossObjectLink &&
+										resolveCommitMode(currentFile, change) !== change.afterMode
+									) {
+										const sameExisting =
+											change.object?.before && currentFile?.identity
+												? await view.stat(change.object.path).then(
+														(sourceInfo) =>
+															sourceInfo.dev === currentFile.identity!.dev &&
+															sourceInfo.ino === currentFile.identity!.ino,
+														() => false,
+													)
+												: false;
+										if (!sameExisting) throw new Error("inconsistent linked permissions");
+									}
+								}
 								if (change.accessMode) await access(await view.realpath(change.target), change.accessMode);
 								if (isSandboxFileChange(change) && change.aliases)
 									await assertFileAliases(
