@@ -9512,9 +9512,13 @@ async function withCommitLocks<T>(
 					.map((name) => path.resolve(name)),
 			),
 		];
-		const rootNames = new Set(changes.map((change) => path.resolve(change.root)));
-		const resolve = async () => {
-			const pairs = await mapFilesystem(names, async (name) => {
+		const resolveQueueKey = (target: string) =>
+			view.realpath(target).catch((error) => {
+				if (isMissing(error) || hasErrorCode(error, "ENOTDIR")) return target;
+				throw error;
+			});
+		const resolve = () =>
+			mapFilesystem(names, async (name) => {
 				if (symlinkTargets.has(name)) {
 					const leaf = await view.realpath(path.dirname(name)).then(
 						(dir) => path.join(dir, path.basename(name)),
@@ -9523,25 +9527,12 @@ async function withCommitLocks<T>(
 							throw error;
 						},
 					);
-					const queue = await view.realpath(leaf).catch((error) => {
-						if (isMissing(error) || hasErrorCode(error, "ENOTDIR")) return leaf;
-						throw error;
-					});
-					return { leaf, queue };
+					return { leaf, queue: await resolveQueueKey(leaf) };
 				}
-				const resolved = await view.realpath(name).catch((error) => {
-					if (isMissing(error) || hasErrorCode(error, "ENOTDIR")) return name;
-					throw error;
-				});
+				const resolved = await resolveQueueKey(name);
 				return { leaf: resolved, queue: resolved };
 			});
-			return pairs;
-		};
 		const initial = await resolve();
-		const rootQueueKeys = new Set<string>();
-		for (let i = 0; i < names.length; i++) {
-			if (rootNames.has(names[i]!)) rootQueueKeys.add(initial[i]!.queue);
-		}
 		const sortedKeys = [...new Set(initial.map((pair) => pair.queue))].sort();
 		const verifyUnchanged = async () => {
 			const current = await resolve();
@@ -9558,11 +9549,11 @@ async function withCommitLocks<T>(
 			return run();
 		};
 		return await sortedKeys.reduceRight<() => Promise<T>>(
-			(next, key, index) => () =>
-				withFileMutationQueue(key, async () => {
-					if (rootQueueKeys.has(key) && index < sortedKeys.length - 1) await verifyUnchanged();
-					return next();
-				}),
+			(next, key, index) => async () => {
+				if (index > 0 && (await resolveQueueKey(key)) !== key)
+					throw new Error("commit file names changed while waiting");
+				return withFileMutationQueue(key, next);
+			},
 			apply,
 		)();
 	} catch (error) {
