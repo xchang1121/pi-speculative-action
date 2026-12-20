@@ -9652,17 +9652,15 @@ async function restoreChanges(
 			if (change.kind === "directory") {
 				const directory = baseline as SandboxDirectoryState | undefined;
 				if (!directory) {
-					try {
-						await rmdir(change.target);
-					} catch (error) {
-						if (!isMissing(error)) throw error;
-					}
+					await rmdir(change.target);
+				} else if (!change.after) {
+					await createParentDirectories(change.root, change.target, view);
+					await mkdir(change.target, { mode: directory.mode });
+					if (process.platform !== "win32") await chmod(change.target, directory.mode);
 				} else {
 					const current = await readSandboxDirectoryState(change.target, undefined, view);
-					if (!current) {
-						await createParentDirectories(change.root, change.target, view);
-						await mkdir(change.target, { mode: directory.mode });
-					}
+					if (!current || (process.platform !== "win32" && current.mode !== change.after.mode))
+						throw new Error(`sandbox rollback target changed: ${change.resource}`);
 					if (process.platform !== "win32") await chmod(change.target, directory.mode);
 				}
 				continue;
@@ -9670,24 +9668,46 @@ async function restoreChanges(
 			if (change.kind === "symlink") {
 				const linkState = baseline as SandboxSymlinkState | undefined;
 				if (!linkState) {
-					await unlink(change.target).catch((error) => {
-						if (!isMissing(error)) throw error;
-					});
+					const current = await readSandboxSymlinkState(change.target, view);
+					if (!current || current.target !== change.after?.target)
+						throw new Error(`sandbox rollback target changed: ${change.resource}`);
+					await unlink(change.target);
 				} else {
 					await createParentDirectories(change.root, change.target, view);
-					await replaceSymlink(linkState.target, change.target);
+					if (!change.after) {
+						await symlink(linkState.target, change.target);
+					} else {
+						const current = await readSandboxSymlinkState(change.target, view);
+						if (!current || current.target !== change.after.target)
+							throw new Error(`sandbox rollback target changed: ${change.resource}`);
+						await replaceSymlink(linkState.target, change.target);
+					}
 				}
 				continue;
 			}
 			const file = baseline as RegularFileState | undefined;
-			if (!file) await rm(change.target, { force: true });
-			else {
+			if (!file) {
+				const current = await readRegularState(change.target, undefined, view, contents);
+				if (!current || !sameContent(current.content, change.after))
+					throw new Error(`sandbox rollback target changed: ${change.resource}`);
+				await unlink(change.target);
+			} else {
 				const temporary = await stageAtomicWrite(file.content, file.mode, change.root);
+				let published = false;
 				try {
 					await createParentDirectories(change.root, change.target, view);
-					await replaceFile(temporary, change.target, file.mode);
+					if (change.after === undefined) {
+						await publishNewFile(temporary, change.target, () => {});
+					} else {
+						// Under the commit-lock boundary, verify immediately before sync rename without adding success-path cost.
+						const current = await readRegularState(change.target, undefined, view, contents);
+						if (!current || !sameContent(current.content, change.after))
+							throw new Error(`sandbox rollback target changed: ${change.resource}`);
+						await replaceFile(temporary, change.target, file.mode);
+					}
+					published = true;
 				} finally {
-					await rm(temporary, { force: true }).catch(() => undefined);
+					if (!published) await rm(temporary, { force: true });
 				}
 			}
 		} catch (error) {
