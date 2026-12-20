@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { speculativeConfig } from "./config-schema.ts";
-import { FilesystemReadView, hashExecutableFile, invalidateSharedFilesystemReadView } from "./filesystem-evidence.ts";
+import { hashExecutableFile, invalidateSharedFilesystemReadView } from "./filesystem-evidence.ts";
 import { BoundedRecencyMap, errorMessage, execHostFile, execHostText, resolveHostExecutable, speculativeTempDir } from "./primitives.ts";
 
 const THINKFS_EPOCH = "thinkfs-fuse-identity-blocks-v1";
@@ -39,8 +39,7 @@ export interface ThinkfsDiffChange {
 }
 
 export interface ThinkfsJournalBaselineIndex {
-	readonly getHostIno: (hostIno: bigint) => { readonly paths: readonly string[]; readonly isDir: boolean } | undefined;
-	readonly prepareHostInos?: (hostInos: ReadonlySet<bigint>) => Promise<void>;
+	readonly byHostIno: ReadonlyMap<bigint, { readonly paths: readonly string[]; readonly isDir: boolean }>;
 }
 
 export interface ThinkfsObjectVersions {
@@ -89,7 +88,6 @@ export interface ThinkfsFrozenRoot {
 	readonly root: string;
 	readonly dev: bigint;
 	readonly fd: number;
-	readonly view: FilesystemReadView;
 }
 
 export interface ThinkfsBaselineGeneration {
@@ -524,7 +522,7 @@ function createThinkfsBranchDeltaTracker(input: {
 				if (ino < 1 || ino > baseCount) return undefined;
 				const hostIno = hostInodes[ino - 1]!;
 				if (hostIno === 0n) return undefined;
-				const mapped = baselineIndex.getHostIno(hostIno);
+				const mapped = baselineIndex.byHostIno.get(hostIno);
 				if (!mapped || mapped.paths.length === 0) return undefined;
 				const set = new Set(mapped.paths);
 				stagedPaths.set(ino, set);
@@ -547,7 +545,6 @@ function createThinkfsBranchDeltaTracker(input: {
 					nextJournalIno = jStat.ino;
 					baseOffset = 0;
 				}
-				const records: ThinkfsJournalRecord[] = [];
 				while (pos < slice.length) {
 					if (pos + 4 > slice.length) return fallbackToCli();
 					const len = slice.readUInt32LE(pos);
@@ -559,29 +556,6 @@ function createThinkfsBranchDeltaTracker(input: {
 					} catch {
 						return fallbackToCli();
 					}
-					records.push(rec);
-					pos = recordEnd;
-				}
-				if (baselineIndex.prepareHostInos && records.length > 0) {
-					const missingHostInos = new Set<bigint>();
-					const collectMissing = (ino: number | null | undefined) => {
-						if (typeof ino !== "number" || ino < 1 || ino > baseCount || inoToPaths.has(ino)) return;
-						const hostIno = hostInodes[ino - 1]!;
-						if (hostIno !== 0n && baselineIndex.getHostIno(hostIno) === undefined) missingHostInos.add(hostIno);
-					};
-					for (const rec of records) {
-						collectMissing(rec.materialized);
-						if (rec.edits) {
-							for (const edit of rec.edits) {
-								collectMissing(edit.parent);
-								collectMissing(edit.before);
-								collectMissing(edit.after);
-							}
-						}
-					}
-					if (missingHostInos.size > 0) await baselineIndex.prepareHostInos(missingHostInos);
-				}
-				for (const rec of records) {
 					if (rec.new_node) {
 						const [newIno, meta] = rec.new_node;
 						if (typeof newIno !== "number") return fallbackToCli("permanent");
@@ -600,18 +574,8 @@ function createThinkfsBranchDeltaTracker(input: {
 						for (const edit of rec.edits) {
 							const parentPaths = resolvePaths(edit.parent);
 							if (!parentPaths || parentPaths.size === 0) return fallbackToCli("permanent");
-							const rawName = Buffer.from(edit.name);
-							const name = rawName.toString("utf8");
-							if (
-								!name ||
-								name === "." ||
-								name === ".." ||
-								name.includes("/") ||
-								name.includes("\0") ||
-								!Buffer.from(name).equals(rawName)
-							) {
-								return fallbackToCli("permanent");
-							}
+							const name = Buffer.from(edit.name).toString("utf8");
+							if (!name) return fallbackToCli("permanent");
 							newlyTouchedInos.add(edit.parent);
 							for (const pp of parentPaths) deltaPaths.add(pp);
 							const childPaths = [...parentPaths].map((pp) => (pp ? `${pp}/${name}` : name));
@@ -668,6 +632,7 @@ function createThinkfsBranchDeltaTracker(input: {
 							for (const cp of childPaths) deltaPaths.add(cp);
 						}
 					}
+					pos = recordEnd;
 				}
 				nextJournalOffset = baseOffset + pos;
 			}
@@ -970,7 +935,6 @@ interface ManagedThinkfsGeneration {
 	frozenDev?: bigint;
 	pinnedRootFd?: number;
 	mounting?: Promise<void>;
-	readonly readerDrainWaiters: (() => void)[];
 }
 
 interface ManagedThinkfsStore {
@@ -1242,32 +1206,20 @@ export class ThinkfsStoreManager {
 		if (gen.destroying) throw new Error(`ThinkFS baseline generation is disposed: ${gen.branchName}`);
 		gen.refs++;
 		gen.activeReaders++;
-		let borrowedView: FilesystemReadView | undefined;
 		try {
 			await this.pinGenerationFrozenRoot(store, gen);
 			signal?.throwIfAborted();
 			if (gen.destroying || gen.pinnedRootFd === undefined || gen.frozenDev === undefined) {
 				throw new Error(`ThinkFS baseline frozen root unavailable: ${gen.branchName}`);
 			}
-			borrowedView = await FilesystemReadView.anchored(gen.pinnedRootFd, gen.treeRoot);
-			signal?.throwIfAborted();
-			if (gen.destroying || gen.pinnedRootFd === undefined || gen.frozenDev === undefined) {
-				throw new Error(`ThinkFS baseline frozen root unavailable: ${gen.branchName}`);
-			}
-			return await op({ root: gen.treeRoot, dev: gen.frozenDev, fd: gen.pinnedRootFd, view: borrowedView });
+			return await op({ root: gen.treeRoot, dev: gen.frozenDev, fd: gen.pinnedRootFd });
 		} finally {
-			if (borrowedView) void borrowedView.close();
 			gen.activeReaders = Math.max(0, gen.activeReaders - 1);
-			if (gen.activeReaders === 0) {
-				if (gen.pinnedRootFd !== undefined) {
-					try {
-						closeSync(gen.pinnedRootFd);
-					} catch {}
-					gen.pinnedRootFd = undefined;
-				}
-				if (gen.readerDrainWaiters.length > 0) {
-					for (const resolve of gen.readerDrainWaiters.splice(0)) resolve();
-				}
+			if (gen.activeReaders === 0 && gen.pinnedRootFd !== undefined) {
+				try {
+					closeSync(gen.pinnedRootFd);
+				} catch {}
+				gen.pinnedRootFd = undefined;
 			}
 			gen.refs = Math.max(0, gen.refs - 1);
 			this.maybeDestroyGeneration(store, gen);
@@ -1331,7 +1283,6 @@ export class ThinkfsStoreManager {
 				refs: 1,
 				activeReaders: 0,
 				destroying: false,
-				readerDrainWaiters: [],
 			};
 			store.generations.add(gen);
 			return this.createGenerationHandle(store, gen);
@@ -1415,12 +1366,7 @@ export class ThinkfsStoreManager {
 		const cliDiff = async (): Promise<readonly ThinkfsDiffChange[]> => {
 			const res = await execThinkfsJson<{
 				readonly comparisons?: ReadonlyArray<{
-					readonly base?: string;
-					readonly head?: string;
-					readonly changes?: ReadonlyArray<{
-						readonly kind?: string;
-						readonly path?: { readonly utf8?: string; readonly base64?: string };
-					}>;
+					readonly changes?: ReadonlyArray<{ readonly kind: string; readonly path?: { readonly utf8?: string } }>;
 				}>;
 			}>(
 				store.binary,
@@ -1439,30 +1385,12 @@ export class ThinkfsStoreManager {
 				],
 				"diff",
 			);
-			if (!Array.isArray(res.comparisons) || res.comparisons.length !== 1) {
-				throw new Error(`thinkfs diff returned incomplete comparison for ${branchName}`);
-			}
-			const comparison = res.comparisons[0]!;
-			if (
-				comparison.base !== `${branchName}@0` ||
-				comparison.head !== branchName ||
-				!Array.isArray(comparison.changes)
-			) {
-				throw new Error(`thinkfs diff returned invalid comparison for ${branchName}`);
-			}
-			const changes: ReadonlyArray<{
-				readonly kind?: string;
-				readonly path?: { readonly utf8?: string; readonly base64?: string };
-			}> = comparison.changes;
-			return changes.map((entry) => {
-				if (typeof entry.kind !== "string" || !entry.kind) {
-					throw new Error(`thinkfs diff returned entry without kind for ${branchName}`);
-				}
-				if (typeof entry.path?.utf8 !== "string" || entry.path.utf8.includes("\0")) {
-					throw new Error(`thinkfs diff contains unrepresentable path for ${branchName}`);
-				}
-				return { kind: entry.kind, path: entry.path.utf8 };
-			});
+			return (res.comparisons?.[0]?.changes ?? [])
+				.map((entry) => ({
+					kind: entry.kind,
+					path: entry.path?.utf8 ?? "",
+				}))
+				.filter((entry) => Boolean(entry.path));
 		};
 		const createDeltaTracker = (): ThinkfsDeltaTracker =>
 			createThinkfsBranchDeltaTracker({ journalPath, dataDir, loadHostInodes, cliDiff });
@@ -1525,17 +1453,10 @@ export class ThinkfsStoreManager {
 				if (!store) return;
 				for (const gen of store.generations) {
 					gen.destroying = true;
+					gen.frozenDev = undefined;
 				}
 				await Promise.allSettled([...store.generations].map((gen) => gen.mounting));
-				await Promise.allSettled(
-					[...store.generations].map((gen) =>
-						gen.activeReaders === 0
-							? Promise.resolve()
-							: new Promise<void>((resolve) => gen.readerDrainWaiters.push(resolve)),
-					),
-				);
 				for (const gen of store.generations) {
-					gen.frozenDev = undefined;
 					if (gen.pinnedRootFd !== undefined) {
 						try {
 							closeSync(gen.pinnedRootFd);
