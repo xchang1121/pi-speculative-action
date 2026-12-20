@@ -88,6 +88,7 @@ struct pi_object_version {
   unsigned long long active;
   unsigned long long uncertain;
   unsigned long long binding;
+  unsigned long long binding_active;
   unsigned long long born;
   unsigned long long filesystem;
   unsigned long long non_atime_version;

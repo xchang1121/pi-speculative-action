@@ -140,6 +140,18 @@ export type DynamicDependency =
 			/** The fields a partial statx reported, in declaration order; absent means all of them. */
 			readonly fields?: readonly FilesystemObservationField[];
 	  };
+export type DependencyContinuityStrength = "binding" | "non_atime" | "version";
+/** Minimum continuity proof required by a recorded dependency: binding < non_atime < version. */
+export function dependencyContinuityStrength(
+	dependency: DynamicDependency,
+	ephemeralAbsence = false,
+): DependencyContinuityStrength {
+	if (dependency.kind === "metadata")
+		return !dependency.fields || dependency.fields.includes("atimeNs") ? "version" : "non_atime";
+	if (dependency.kind === "directory" && dependency.entriesDigest === undefined) return "binding";
+	if (dependency.kind === "absence" && ephemeralAbsence) return "binding";
+	return "non_atime";
+}
 export type ProvenanceTaint = (typeof import("./config-schema.ts").PROVENANCE_TAINTS)[number];
 export interface DynamicDependencyCertificate {
 	readonly complete: boolean;

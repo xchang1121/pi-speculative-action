@@ -172,6 +172,7 @@ struct {
  * unused value at startup. Any allocation failure still marks proof loss. */
 #define PI_SLOT_ASYNC_ONLY 1U
 #define PI_SLOT_ATIME_ONLY 2U
+#define PI_SLOT_BINDING 4U
 #define PI_WATCH_ATIME_ONLY 128U
 #define LINUX_S_ATIME 1U
 #define PI_DOMAIN_PENDING_DIRS 2U
@@ -1818,6 +1819,10 @@ static __always_inline int changed(struct pi_domain_record key, unsigned uncerta
         pending->objects[index].second == key.second) {
       if (!pending->asynchronous) pending->slot_flags[index] &= ~PI_SLOT_ASYNC_ONLY;
       if (!atime_only) pending->slot_flags[index] &= ~PI_SLOT_ATIME_ONLY;
+      if (binding && !(pending->slot_flags[index] & PI_SLOT_BINDING)) {
+        pending->slot_flags[index] |= PI_SLOT_BINDING;
+        __sync_fetch_and_add(&object->binding_active, 1);
+      }
       retained = 1;
       break;
     }
@@ -1825,9 +1830,12 @@ static __always_inline int changed(struct pi_domain_record key, unsigned uncerta
       pending->objects[index] = key;
       pending->slot_flags[index] =
         (pending->asynchronous ? PI_SLOT_ASYNC_ONLY : 0) |
-        (atime_only ? PI_SLOT_ATIME_ONLY : 0);
+        (atime_only ? PI_SLOT_ATIME_ONLY : 0) |
+        (binding ? PI_SLOT_BINDING : 0);
       __sync_fetch_and_add(&object->active, 1);
       __sync_fetch_and_add(&clock->active, 1);
+      if (binding)
+        __sync_fetch_and_add(&object->binding_active, 1);
       retained = 1;
       break;
     }
@@ -1972,7 +1980,7 @@ int created_inode(unsigned long long *args) {
       revoke_owned_inode(inode, 0);
     }
   }
-  return inode_watch(inode, 64);
+  return inode_watch(inode, 64 | 8);
 }
 SEC("fentry/security_inode_free")
 int freed_inode(unsigned long long *args) {
@@ -2072,7 +2080,7 @@ int access_time(unsigned long long *args) {
 }
 SEC("kprobe") int entries_watch(struct pt_regs *args) {
   path_watch((void *)BPF_CORE_READ(args, di));
-  return watch((void *)BPF_CORE_READ(args, si), 0);
+  return watch((void *)BPF_CORE_READ(args, si), 8);
 }
 static __always_inline struct pi_domain_event *begin_target_event(struct pi_domain_state **out_state,
                                                                  int filter) {
@@ -2161,7 +2169,7 @@ SEC("kprobe") int inodes_watch(struct pt_regs *args) {
 /* Kernel OverlayFS mutates upperdir via vfs_* without invoking security_path_* on upperdir. */
 SEC("kprobe") int inode_entries_watch(struct pt_regs *args) {
   inode_watch((void *)BPF_CORE_READ(args, di), 0);
-  return watch((void *)BPF_CORE_READ(args, si), 0);
+  return watch((void *)BPF_CORE_READ(args, si), 8);
 }
 SEC("fentry/security_inode_rename") int inode_rename(unsigned long long *args) {
   inode_watch((void *)args[0], 0);
@@ -2333,6 +2341,10 @@ static long complete_object_slot(unsigned long index, struct complete_ctx *ctx) 
     advance(&object->version, next, ctx->clock);
     if (!(pending->slot_flags[index] & PI_SLOT_ATIME_ONLY))
       advance(&object->non_atime_version, next, ctx->clock);
+    if (pending->slot_flags[index] & PI_SLOT_BINDING) {
+      advance(&object->binding, next, ctx->clock);
+      __sync_fetch_and_sub(&object->binding_active, 1);
+    }
     __sync_fetch_and_sub(&object->active, 1);
     __sync_fetch_and_sub(&ctx->clock->active, 1);
     pending->objects[index] = (struct pi_domain_record){};
@@ -2620,6 +2632,7 @@ static int read_version(struct pi_domain_record key, struct pi_object_version *o
   if (spill.binding > object->binding) object->binding = spill.binding;
   object->uncertain |= spill.uncertain;
   object->active |= spill.active;
+  object->binding_active |= spill.binding_active;
   return 0;
 }
 static int clock_map = -1;
@@ -4226,7 +4239,9 @@ static int respond(struct pi_domain_packet *message, const struct ucred *peer, p
       struct pi_object_version observed;
       struct pi_domain_record key = {1, ancestor.device, ancestor.inode};
       if (read_version(key, &observed)) return errno;
-      if (observed.binding > group->watched) state.uncertain |= 8;
+      if (observed.binding > group->watched || observed.binding_active ||
+          (observed.uncertain & ~(4U | 16U | 32U)))
+        state.uncertain |= 8;
     }
   }
   if (message->operation == PI_DOMAIN_VERSION) {
@@ -4267,8 +4282,13 @@ static int respond(struct pi_domain_packet *message, const struct ucred *peer, p
              (object.version > since || object.active || (object.uncertain & ~(4U | 16U | 32U)))) ||
             ((flags & PI_CHANGE_QUERY_NON_ATIME) &&
              (object.non_atime_version > since || object.active || (object.uncertain & ~(4U | 16U | 32U)))) ||
-            ((flags & PI_CHANGE_QUERY_BINDING) && object.binding > since))
-          message->values[index + 2] |= 1 | (object.active || object.uncertain || object.binding > since ? 2 : 0);
+            ((flags & PI_CHANGE_QUERY_BINDING) &&
+             (object.binding > since || object.binding_active || (object.uncertain & ~(4U | 16U | 32U)))))
+          message->values[index + 2] |=
+              1 | ((((flags & (PI_CHANGE_QUERY_VERSION | PI_CHANGE_QUERY_NON_ATIME)) && object.active) ||
+                    object.binding_active || object.uncertain || object.binding > since)
+                       ? 2
+                       : 0);
       }
     }
     struct pi_domain_record key = {2, 0, state.mount_namespace};

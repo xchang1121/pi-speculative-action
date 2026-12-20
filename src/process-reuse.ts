@@ -31,6 +31,7 @@ import {
 	stableEqual,
 } from "./primitives.ts";
 import type {
+	DependencyContinuityStrength,
 	DependencyRole,
 	DynamicDependency,
 	DynamicDependencyCertificate,
@@ -41,6 +42,7 @@ import type {
 } from "./provenance-certificate.ts";
 import {
 	certificateReplayable,
+	dependencyContinuityStrength,
 	isNormalizedCertificate,
 	isNormalizedDependencyCertificate,
 	processStrongKey,
@@ -74,7 +76,7 @@ export interface ProvenanceValidationContext {
 	readonly cacheVersion?: () => bigint | undefined;
 	readonly cacheChanges?: (
 		since: bigint,
-		inputs: readonly { readonly dev: bigint; readonly ino: bigint; readonly atime?: boolean }[],
+		inputs: readonly { readonly dev: bigint; readonly ino: bigint; readonly contents?: boolean; readonly atime?: boolean }[],
 	) =>
 		| {
 				readonly version: bigint;
@@ -123,7 +125,7 @@ export interface SharedValidationCache {
 	observed: Map<string, CachedObservedDependency>;
 	listSource?: FilesystemReadView;
 	list?: ReturnType<typeof sharedWalk<Promise<Awaited<ReturnType<typeof captureFilesystemEntry>>>, string>>;
-	inodes: Map<string, { readonly dev: bigint; readonly ino: bigint; atime: boolean }>;
+	inodes: Map<string, { readonly dev: bigint; readonly ino: bigint; contents: boolean; atime: boolean }>;
 	depsByInode: Map<string, { readonly stats: Set<string>; readonly observed: Set<string> }>;
 	ephemeralStats: Set<string>;
 	ephemeralObserved: Set<string>;
@@ -230,39 +232,42 @@ function bindSharedCachePath(
 	physicalPath: string,
 	logicalPath: string,
 	follow: boolean,
-	atime: boolean,
+	strength: DependencyContinuityStrength,
 	kind: "stat" | "observed",
 	entryKey: string,
 	proof?: ValidatedPathProof,
 ): boolean {
+	const leafContents = strength !== "binding";
+	const leafAtime = strength === "version";
 	const markEphemeral = () => {
 		if (kind === "stat") cache.ephemeralStats.add(entryKey);
 		else cache.ephemeralObserved.add(entryKey);
 		return false;
 	};
-	const recordInode = (dev: bigint, ino: bigint, leafAtime: boolean) => {
+	const recordInode = (dev: bigint, ino: bigint, contents: boolean, atime: boolean) => {
 		const key = `${dev}:${ino}`;
 		const existing = cache.inodes.get(key);
 		if (existing) {
-			if (leafAtime) existing.atime = true;
+			if (contents) existing.contents = true;
+			if (atime) existing.atime = true;
 		} else {
-			cache.inodes.set(key, { dev, ino, atime: leafAtime });
+			cache.inodes.set(key, { dev, ino, contents, atime });
 		}
 		let deps = cache.depsByInode.get(key);
 		if (!deps) cache.depsByInode.set(key, (deps = { stats: new Set(), observed: new Set() }));
 		if (kind === "stat") deps.stats.add(entryKey);
 		else deps.observed.add(entryKey);
 	};
-	const recordChain = (chain: readonly ValidatedBindingNode[], trackLeafAtime: boolean) => {
+	const recordChain = (chain: readonly ValidatedBindingNode[], trackLeafContents: boolean, trackLeafAtime: boolean) => {
 		for (let i = 0; i < chain.length; i++) {
 			const node = chain[i]!;
-			recordInode(node.dev, node.ino, i === 0 && trackLeafAtime);
+			recordInode(node.dev, node.ino, i === 0 && trackLeafContents, i === 0 && trackLeafAtime);
 		}
 	};
 	const bindOne = (targetPath: string): boolean => {
 		const chain = resolveAncestorChain(targetPath, cache.ancestorCache, lstatBindingNode);
 		if (!chain || !chain.length) return false;
-		recordChain(chain, atime);
+		recordChain(chain, leafContents, leafAtime);
 		const leafSymlink = Boolean(chain[0]!.isSymlink);
 		const ancestorSymlink = chain.slice(1).some((node) => node.isSymlink);
 		const needsResolved =
@@ -275,7 +280,7 @@ function bindSharedCachePath(
 				if (resolved !== targetPath) {
 					const resolvedChain = resolveAncestorChain(resolved, cache.ancestorCache, lstatBindingNode);
 					if (!resolvedChain || !resolvedChain.length) return false;
-					recordChain(resolvedChain, atime);
+					recordChain(resolvedChain, leafContents, leafAtime);
 				}
 			} catch {
 				return false;
@@ -284,8 +289,8 @@ function bindSharedCachePath(
 		return true;
 	};
 	if (proof?.kind === "object") {
-		recordChain(proof.chain, atime);
-		if (proof.resolvedChain) recordChain(proof.resolvedChain, atime);
+		recordChain(proof.chain, leafContents, leafAtime);
+		if (proof.resolvedChain) recordChain(proof.resolvedChain, leafContents, leafAtime);
 	} else if (!bindOne(physicalPath)) {
 		return markEphemeral();
 	}
@@ -691,8 +696,7 @@ async function validateDependenciesInView(
 			return;
 		}
 		const follow = expected.kind === "metadata" ? expected.followSymlinks : false;
-		const atime = expected.kind === "metadata" && (!expected.fields || expected.fields.includes("atimeNs"));
-		bindSharedCachePath(cache, physicalPath, expected.path, follow, atime, "observed", obsKey, proof);
+		bindSharedCachePath(cache, physicalPath, expected.path, follow, dependencyContinuityStrength(expected), "observed", obsKey, proof);
 	};
 	const readStatSync = (
 		view: FilesystemReadView,
@@ -718,7 +722,7 @@ async function validateDependenciesInView(
 					...(proof ? { proof } : {}),
 				});
 				if (scope?.sharedCache)
-					bindSharedCachePath(scope.sharedCache, physicalPath, logicalPath, follow, atime, "stat", statKey, proof);
+					bindSharedCachePath(scope.sharedCache, physicalPath, logicalPath, follow, atime ? "version" : "non_atime", "stat", statKey, proof);
 			}
 			return { ok: true as const, stat: observed.stat, resolvedPath: observed.resolvedPath, proof };
 		} catch (error) {
@@ -764,9 +768,13 @@ async function validateDependenciesInView(
 					: st.value,
 			};
 		}
-		if (expected.kind === "metadata") {
-			const proof = needProof ? (st.proof ?? buildObjectProof(physicalPath, st.stat, follow, st.resolvedPath)) : undefined;
+		const withSyncProof = (followLeaf: boolean) => {
+			const proof = needProof ? (st.proof ?? buildObjectProof(physicalPath, st.stat, followLeaf, st.resolvedPath)) : undefined;
 			recordValidatedProof(physicalPath, proof);
+			return proof;
+		};
+		if (expected.kind === "metadata") {
+			const proof = withSyncProof(follow);
 			const projected = context.projectMetadata ? context.projectMetadata(physicalPath, st.stat) : st.stat;
 			return {
 				physicalPath,
@@ -790,8 +798,7 @@ async function validateDependenciesInView(
 					? cachedCapture(sourceIdentity, expected.path)
 					: undefined);
 			if (!cached) return undefined;
-			const proof = needProof ? (st.proof ?? buildObjectProof(physicalPath, st.stat, false, st.resolvedPath)) : undefined;
-			recordValidatedProof(physicalPath, proof);
+			const proof = withSyncProof(false);
 			const identityStat = sourceIdentity ?? st.stat;
 			return {
 				physicalPath,
@@ -809,8 +816,7 @@ async function validateDependenciesInView(
 		const listed = expected.entriesDigest !== undefined;
 		const entries = listed ? cachedDirectoryEntries(st.stat, physicalPath) : undefined;
 		if (listed && !entries) return undefined;
-		const proof = needProof ? (st.proof ?? buildObjectProof(physicalPath, st.stat, false, st.resolvedPath)) : undefined;
-		recordValidatedProof(physicalPath, proof);
+		const proof = withSyncProof(false);
 		const excluded = expected.excludedEntries?.length ? new Set(expected.excludedEntries) : undefined;
 		return {
 			physicalPath,
@@ -826,11 +832,33 @@ async function validateDependenciesInView(
 			},
 		};
 	};
+	const staleResult = (
+		expected: DynamicDependency,
+		observed: DynamicDependency | undefined,
+		staleStage: "shared_cache" | "sync_fast" | "async_capture",
+	): DynamicDependencyValidation => ({
+		status: "stale",
+		changed: Object.freeze([expected.path]),
+		staleDependency: expected,
+		...(observed ? { staleObserved: observed } : {}),
+		staleStage,
+		dependencies: Object.freeze([]),
+		...metrics(),
+	});
+	const settleFast = (
+		index: number,
+		expected: DynamicDependency,
+		value: DynamicDependency | string | undefined,
+		stage: "shared_cache" | "sync_fast",
+	): DynamicDependencyValidation | undefined => {
+		checks[index] = value;
+		if (context.failFast && typeof value !== "string" && !matchesExpected(value, expected))
+			return staleResult(expected, value, stage);
+	};
 	if (scope && sharedCacheConsistent() && scope.observed.size) {
 		for (let i = 0; i < expectations.length; i++) {
 			const expected = expectations[i]!;
-			const key = obsKeys![i]!;
-			const entry = scope.observed.get(key);
+			const entry = scope.observed.get(obsKeys![i]!);
 			if (!entry) continue;
 			const physicalPath = expected.kind === "free_port" ? expected.path : resolvePhysical(expected.path);
 			if (!physicalPath) {
@@ -842,50 +870,28 @@ async function validateDependenciesInView(
 			if (expected.kind === "file" && expected.aliases?.some((alias) => !resolvePhysical(alias))) continue;
 			if (validatedProofs && expected.kind !== "free_port") {
 				const wantKind = expected.kind === "absence" ? "absence" : "object";
-				if (
-					!entry.proof ||
-					entry.proof.kind !== wantKind ||
-					(expected.kind === "file" && Boolean(expected.aliases?.length))
-				)
+				if (!entry.proof || entry.proof.kind !== wantKind || (expected.kind === "file" && Boolean(expected.aliases?.length)))
 					continue;
 				recordValidatedProof(physicalPath, entry.proof);
 			}
-			checks[i] = entry.value;
 			checked![i] = 1;
-			if (context.failFast && typeof entry.value !== "string" && !matchesExpected(entry.value, expected)) {
-				return {
-					status: "stale",
-					changed: Object.freeze([expected.path]),
-					staleDependency: expected,
-					...(entry.value ? { staleObserved: entry.value } : {}),
-					staleStage: "shared_cache",
-					dependencies: Object.freeze([]),
-					...metrics(),
-				};
-			}
+			const stale = settleFast(i, expected, entry.value, "shared_cache");
+			if (stale) return stale;
 		}
 	}
 	for (let i = 0; i < expectations.length; i++) {
 		if (checked?.[i]) continue;
 		const expected = expectations[i]!;
 		const fast = trySyncExpected(expected);
-		if (fast) {
-			if (scope) recordObserved(obsKeys![i]!, expected, fast.value, fast.physicalPath, fast.proof);
-			checks[i] = fast.value;
-			if (context.failFast && typeof fast.value !== "string" && !matchesExpected(fast.value, expected)) {
-				if (!scope) await borrowed?.verify();
-				return {
-					status: "stale",
-					changed: Object.freeze([expected.path]),
-					staleDependency: expected,
-					...(fast.value ? { staleObserved: fast.value } : {}),
-					staleStage: "sync_fast",
-					dependencies: Object.freeze([]),
-					...metrics(),
-				};
-			}
-		} else {
+		if (!fast) {
 			fallbackIndices.push(i);
+			continue;
+		}
+		if (scope) recordObserved(obsKeys![i]!, expected, fast.value, fast.physicalPath, fast.proof);
+		const stale = settleFast(i, expected, fast.value, "sync_fast");
+		if (stale) {
+			if (!scope) await borrowed?.verify();
+			return stale;
 		}
 	}
 	let fastStale: { readonly expected: DynamicDependency; readonly observed?: DynamicDependency } | undefined;
@@ -986,15 +992,7 @@ async function validateDependenciesInView(
 	}
 	if (fastStale !== undefined) {
 		if (!scope) await borrowed?.verify();
-		return {
-			status: "stale",
-			changed: Object.freeze([fastStale.expected.path]),
-			staleDependency: fastStale.expected,
-			...(fastStale.observed ? { staleObserved: fastStale.observed } : {}),
-			staleStage: "async_capture",
-			dependencies: Object.freeze([]),
-			...metrics(),
-		};
+		return staleResult(fastStale.expected, fastStale.observed, "async_capture");
 	}
 	let firstStale: { readonly expected: DynamicDependency; readonly observed?: DynamicDependency } | undefined;
 	for (const [index, observed] of checks.entries()) {

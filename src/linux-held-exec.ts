@@ -47,7 +47,12 @@ import {
 	resolveLinuxExecHelper,
 	startupScope,
 } from "./process-startup.mjs";
-import { OUTPUT_STATUS_FLAG_MASK, type DynamicDependency } from "./provenance-certificate.ts";
+import {
+	dependencyContinuityStrength,
+	OUTPUT_STATUS_FLAG_MASK,
+	type DependencyContinuityStrength,
+	type DynamicDependency,
+} from "./provenance-certificate.ts";
 import { PendingTasks } from "./runtime-lifecycle.ts";
 export { resolveLinuxExecHelper } from "./process-startup.mjs";
 const PI_DOMAIN_OVERLAY_MOUNT = 15;
@@ -433,7 +438,7 @@ export function bindExecutionDomainProof(
 			},
 			changes(
 				since: bigint,
-				inputs: readonly { readonly dev: bigint; readonly ino: bigint; readonly atime?: boolean }[],
+				inputs: readonly { readonly dev: bigint; readonly ino: bigint; readonly contents?: boolean; readonly atime?: boolean }[],
 			) {
 				return domain.closed ? undefined : domain.changes(since, inputs);
 			},
@@ -480,23 +485,29 @@ export function bindExecutionDomainProof(
 				>();
 				const bindingLabels = new Map<string, string>();
 				let supported = since !== undefined;
-				const observe = (target: string, contents: boolean, atime = false, label = target): boolean => {
+				const observe = (
+					target: string,
+					strength: DependencyContinuityStrength,
+					admitLeaf: boolean,
+					label = target,
+				): boolean => {
 					let first = true;
 					const visited: Array<{ path: string; dev: bigint; ino: bigint; isSymlink: boolean }> = [];
 					let ancestorHasSymlink = false;
 					const recordTarget = (dev: bigint, ino: bigint) => {
 						const key = `${dev}:${ino}`;
 						const prev = bindings.get(key);
-						const leafContents = first && contents;
+						const leafContents = first && strength !== "binding";
+						const leafAtime = first && strength === "version";
 						bindings.set(key, {
 							dev,
 							ino,
 							contents: prev?.contents || leafContents,
-							atime: prev?.atime || (leafContents && atime),
+							atime: prev?.atime || leafAtime,
 						});
-						if (leafContents) objects.set(key, { dev, ino, path: target });
+						if (first && admitLeaf) objects.set(key, { dev, ino, path: target });
 						if (first) {
-							if (!bindingLabels.has(key) || leafContents) bindingLabels.set(key, label);
+							if (!bindingLabels.has(key) || leafContents || !prev) bindingLabels.set(key, label);
 						} else if (!bindingLabels.has(key)) {
 							bindingLabels.set(key, `${target}[ancestor_of:${label}]`);
 						}
@@ -532,8 +543,7 @@ export function bindExecutionDomainProof(
 				const verifyExactChain = (
 					checkRoot: string,
 					expected: readonly CapturedBindingNode[],
-					wantContents: boolean,
-					needsAtime: boolean,
+					strength: DependencyContinuityStrength,
 					failTarget: string,
 					isLeaf = true,
 				): boolean => {
@@ -541,12 +551,13 @@ export function bindExecutionDomainProof(
 						const node = expected[i]!;
 						const key = `${node.dev}:${node.ino}`;
 						const prev = bindings.get(key);
-						const leafContents = isLeaf && i === 0 && wantContents;
+						const leafContents = isLeaf && i === 0 && strength !== "binding";
+						const leafAtime = isLeaf && i === 0 && strength === "version";
 						bindings.set(key, {
 							dev: node.dev,
 							ino: node.ino,
 							contents: prev?.contents || leafContents,
-							atime: prev?.atime || (leafContents && needsAtime),
+							atime: prev?.atime || leafAtime,
 						});
 					}
 					let checkPath = checkRoot;
@@ -581,8 +592,8 @@ export function bindExecutionDomainProof(
 					lookupTarget: string,
 					resolvedPath: string,
 					resolvedChain: readonly CapturedBindingNode[],
-					wantContents: boolean,
-					needsAtime: boolean,
+					strength: DependencyContinuityStrength,
+					admitLeaf: boolean,
 					targetLabel: string,
 					failTarget: string,
 					resolvedMode: "follow" | "parent" = "follow",
@@ -604,8 +615,8 @@ export function bindExecutionDomainProof(
 						supported = false;
 						return;
 					}
-					observe(resolvedPath, wantContents, needsAtime, targetLabel);
-					verifyExactChain(resolvedPath, resolvedChain, wantContents, needsAtime, failTarget, true);
+					observe(resolvedPath, strength, admitLeaf, targetLabel);
+					verifyExactChain(resolvedPath, resolvedChain, strength, failTarget, true);
 				};
 				const locks: Array<{ readonly path: string; readonly exclusive: boolean }> = [];
 				const freePorts: number[] = [];
@@ -625,17 +636,17 @@ export function bindExecutionDomainProof(
 								continue;
 							}
 							const normTarget = path.resolve(target);
-							observe(normTarget, true);
+							observe(normTarget, "non_atime", true);
 							const lockProof = capturedProofs?.get(normTarget);
 							if (lockProof?.kind === "object") {
-								verifyExactChain(normTarget, lockProof.chain, true, false, normTarget, true);
+								verifyExactChain(normTarget, lockProof.chain, "non_atime", normTarget, true);
 								if (lockProof.resolvedPath && lockProof.resolvedChain) {
 									verifyResolvedEndpoint(
 										normTarget,
 										lockProof.resolvedPath,
 										lockProof.resolvedChain,
+										"non_atime",
 										true,
-										false,
 										normTarget,
 										normTarget,
 										lockProof.resolvedMode,
@@ -657,7 +668,8 @@ export function bindExecutionDomainProof(
 							}
 							target = path.resolve(target);
 							const ephemeralAbsence = input.kind === "absence" && Boolean(ephemeralAbsences?.has(logical));
-							const wantContents = !ephemeralAbsence;
+							const strength = dependencyContinuityStrength(input, ephemeralAbsence);
+							const admitLeaf = !ephemeralAbsence;
 							if (input.kind === "absence") {
 								const absenceProof = capturedProofs?.get(target);
 								if (absenceProof?.kind === "absence") {
@@ -675,15 +687,15 @@ export function bindExecutionDomainProof(
 									}
 									const prefix = absenceProof.existingPrefix;
 									const targetLabel = `absence(${logical})->${prefix}`;
-									observe(prefix, wantContents, false, targetLabel);
-									verifyExactChain(prefix, absenceProof.chain, wantContents, false, target, true);
+									observe(prefix, strength, admitLeaf, targetLabel);
+									verifyExactChain(prefix, absenceProof.chain, strength, target, true);
 									if (absenceProof.resolvedPath && absenceProof.resolvedChain) {
 										verifyResolvedEndpoint(
 											prefix,
 											absenceProof.resolvedPath,
 											absenceProof.resolvedChain,
-											wantContents,
-											false,
+											strength,
+											admitLeaf,
 											targetLabel,
 											target,
 											absenceProof.resolvedMode,
@@ -721,7 +733,6 @@ export function bindExecutionDomainProof(
 								}
 								for (const missingDir of walkedMissing) missingResolved.set(missingDir, target);
 							}
-							const needsAtime = input.kind === "metadata" && (!input.fields || input.fields.includes("atimeNs"));
 							const objProof = capturedProofs?.get(target);
 							if (requireAllCapturedProofs && objProof?.kind !== "object") {
 								if (supported) reason = `missing_validation_proof:${target}`;
@@ -732,19 +743,20 @@ export function bindExecutionDomainProof(
 								input.kind === "absence"
 									? `absence(${logical})->${target}`
 									: input.kind === "metadata"
-										? `metadata(${needsAtime ? "atime" : "non_atime"}):${target}`
+										? `metadata(${strength === "version" ? "atime" : "non_atime"}):${target}`
 										: target;
 							const noFollowLeaf =
 								input.kind === "symlink" || (input.kind === "metadata" && !input.followSymlinks);
 							const obsMask =
-								(wantContents ? 1 : 0) |
-								(needsAtime ? 2 : 0) |
-								4 |
+								(strength !== "binding" ? 1 : 0) |
+								(strength === "version" ? 2 : 0) |
+								(admitLeaf ? 4 : 0) |
 								(objProof?.kind === "object" && objProof.resolvedPath ? 8 : 0) |
-								(!noFollowLeaf ? 16 : 0);
+								(!noFollowLeaf ? 16 : 0) |
+								32;
 							const prevMask = observedMasks.get(target) ?? 0;
 							if ((prevMask & obsMask) === obsMask) continue;
-							const mayHaveSymlink = observe(target, wantContents, needsAtime, targetLabel);
+							const mayHaveSymlink = observe(target, strength, admitLeaf, targetLabel);
 							const needsResolve =
 								(noFollowLeaf ? Boolean(lookedUp.get(path.dirname(target))?.hasSymlink) : mayHaveSymlink) ||
 								target.includes("/.") ||
@@ -755,14 +767,14 @@ export function bindExecutionDomainProof(
 									: realpathSync.native(target);
 							let symlinkResolved = true;
 							if (objProof?.kind === "object") {
-								verifyExactChain(target, objProof.chain, wantContents, needsAtime, target, true);
+								verifyExactChain(target, objProof.chain, strength, target, true);
 								if (objProof.resolvedPath && objProof.resolvedChain) {
 									verifyResolvedEndpoint(
 										target,
 										objProof.resolvedPath,
 										objProof.resolvedChain,
-										wantContents,
-										needsAtime,
+										strength,
+										admitLeaf,
 										targetLabel,
 										target,
 										objProof.resolvedMode,
@@ -770,7 +782,7 @@ export function bindExecutionDomainProof(
 								} else if (needsResolve) {
 									try {
 										const resolved = resolveCurrent();
-										if (resolved !== target) observe(resolved, wantContents, needsAtime, targetLabel);
+										if (resolved !== target) observe(resolved, strength, admitLeaf, targetLabel);
 									} catch (error) {
 										if (input.kind !== "symlink" || (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
 										symlinkResolved = false;
@@ -781,7 +793,7 @@ export function bindExecutionDomainProof(
 									const parentPath = path.dirname(target);
 									const parentProof = capturedProofs.get(parentPath);
 									if (parentProof?.kind === "object") {
-										verifyExactChain(parentPath, parentProof.chain, false, false, target, false);
+										verifyExactChain(parentPath, parentProof.chain, "binding", target, false);
 									}
 								}
 								// Preserve symlink lookup ancestors as well as the resolved object's ancestors.
@@ -789,14 +801,13 @@ export function bindExecutionDomainProof(
 									try {
 										const resolved = resolveCurrent();
 										if (resolved !== target) {
-											observe(resolved, wantContents, needsAtime, targetLabel);
+											observe(resolved, strength, admitLeaf, targetLabel);
 											const resolvedProof = capturedProofs?.get(path.resolve(resolved));
 											if (resolvedProof?.kind === "object") {
 												verifyExactChain(
 													path.resolve(resolved),
 													resolvedProof.chain,
-													wantContents,
-													needsAtime,
+													strength,
 													target,
 													true,
 												);
