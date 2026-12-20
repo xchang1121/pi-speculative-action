@@ -574,6 +574,7 @@ interface SessionWriter {
 	observed?: ReadonlyMap<string, WorkspaceObservedAccess>;
 	evidence?: DynamicDependencyCertificate;
 	evidenceOrigins?: ReadonlyMap<string, string>;
+	incompleteReason?: string;
 	observation?: ExecutionObservation;
 	ownershipReady?: Promise<void>;
 }
@@ -4161,7 +4162,9 @@ export class LinuxProcessReuseBackend {
 											? `${t}:${snap.blockingUnsupportedSyscall}`
 											: t === "ipc" && snap.blockingIpcDetail
 												? `${t}:${snap.blockingIpcDetail}`
-												: t,
+												: t === "trace_incomplete" && snap.blockingIncompleteDetail
+													? `${t}:probe:${snap.blockingIncompleteDetail}`
+													: t,
 									);
 									return recordVerdict({ reason: `taint:${detail.join(",")}` });
 								}
@@ -4626,7 +4629,13 @@ export class LinuxProcessReuseBackend {
 										if (outlet) {
 											const transientLockOnly = this.isTransientIpcOnly([obs]);
 											const detail = [...new Set(obsBlocking)]
-												.map((t) => (t === "ipc" && obs.ipcDetail ? `${t}:${obs.ipcDetail}` : t))
+												.map((t) =>
+													t === "ipc" && obs.ipcDetail
+														? `${t}:${obs.ipcDetail}`
+														: t === "trace_incomplete" && earlyStructuralIncomplete[0]
+															? `${t}:observe:${earlyStructuralIncomplete[0]}`
+															: t,
+												)
 												.join(",");
 											const reason = `taint:${detail}`;
 											if (session.invocation)
@@ -4847,8 +4856,18 @@ export class LinuxProcessReuseBackend {
 									const ipcDetail = ipcPart?.ipcDetail
 										? `${ipcPart === ownObservation ? "root:" : "child:"}${ipcPart.ipcDetail}`
 										: undefined;
+									const incompletePart = observed.find((part) => part.incompleteReasons.length > 0);
+									const incompleteDetail = incompletePart?.incompleteReasons[0]
+										? `${incompletePart === ownObservation ? "root:" : "child:"}${incompletePart.incompleteReasons[0]}`
+										: undefined;
 									const detail = earlyBlockingTaints
-										.map((t) => (t === "ipc" && ipcDetail ? `${t}:${ipcDetail}` : t))
+										.map((t) =>
+											t === "ipc" && ipcDetail
+												? `${t}:${ipcDetail}`
+												: t === "trace_incomplete" && incompleteDetail
+													? `${t}:merged:${incompleteDetail}`
+													: t,
+										)
 										.join(",");
 									const reason = `taint:${detail}`;
 									if (session.invocation) markSessionUnadoptable(session, reason, { transient: transientLockOnly });
@@ -5021,6 +5040,12 @@ export class LinuxProcessReuseBackend {
 								else if (outlet || transferable) {
 									own.evidence = dependencyCertificate;
 									own.evidenceOrigins = evidence.dependencyOrigins;
+									if (!evidence.complete) {
+										own.incompleteReason =
+											evidence.incompleteReasons[0] ??
+											sources.find((child) => child.incompleteReason)?.incompleteReason ??
+											(evidence.taints.includes("trace_incomplete") ? "trace_incomplete" : undefined);
+									}
 									const journals = tail.index ? tail.index.byPid.values() : tail.records.map((file) => file.lines);
 									for (const lines of journals)
 										for (const line of lines)
@@ -6248,6 +6273,17 @@ async function sealSessionEvidence(
 			collectWriterDependencyOrigins(writers),
 			{ hostSince: session.sealing.hostSince, allowLocalHostRecapture: false, rootOwner: "session_seal" },
 		);
+		const firstSealIncomplete =
+			evidence.incompleteReasons[0] ??
+			writers.find((writer) => writer.evidence && !writer.evidence.complete && writer.incompleteReason)?.incompleteReason;
+		if (!evidence.complete && session.incompleteReasons.size === 0 && firstSealIncomplete) {
+			forwardRootEvidenceReason(
+				session,
+				firstSealIncomplete,
+				"session_seal",
+				Boolean(session.workspace.processCoverage?.plan()),
+			);
+		}
 		session.sealing.topLevelEvidence = {
 			complete: evidence.complete && session.incompleteReasons.size === 0,
 			dependencies: evidence.dependencies,

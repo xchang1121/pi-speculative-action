@@ -1212,6 +1212,7 @@ export interface TraceTail extends AsyncDisposable {
 	readonly blockingTaints?: ReadonlySet<ProvenanceTaint>;
 	readonly blockingUnsupportedSyscall?: string;
 	readonly blockingIpcDetail?: string;
+	readonly blockingIncompleteDetail?: string;
 	readonly lockConflicts?: ReadonlyMap<string, LiveLockConflict>;
 	readonly metadataChangedPaths?: ReadonlySet<string>;
 	readonly liveStats?: ReadonlyMap<string, StatObservation>;
@@ -1428,6 +1429,7 @@ export function traceTail(
 	const blockingTaints = new Set<ProvenanceTaint>();
 	let blockingUnsupportedSyscall: string | undefined;
 	let blockingIpcDetail: string | undefined;
+	let blockingIncompleteDetail: string | undefined;
 	const lockConflicts = new Map<string, LiveLockConflict>();
 	const liveEphemeralStates = new Map<string, "absent" | "file" | "dir">();
 	const liveCreatedDirs = new Set<string>();
@@ -1536,7 +1538,10 @@ export function traceTail(
 			if (record.paths?.[0]) current.value = record.paths[0];
 			else {
 				unsafe = true;
-				if (targetStarted && !record.broker) blockingTaints.add("trace_incomplete");
+				if (targetStarted && !record.broker) {
+					blockingTaints.add("trace_incomplete");
+					blockingIncompleteDetail ??= `chdir_unproven:${record.name}`;
+				}
 			}
 		}
 		if (ok && (record.name === "mkdir" || record.name === "mkdirat")) {
@@ -1618,7 +1623,10 @@ export function traceTail(
 			(ok && (fileIoctl(record) || unsafeCalls.has(record.name)));
 		if (record.name === "image" && !record.broker) targetStarted = true;
 		if (targetStarted && !record.broker && !(record.result !== undefined && [-512, -513, -514, -516].includes(record.result))) {
-			if (record.incomplete) blockingTaints.add("trace_incomplete");
+			if (record.incomplete) {
+				blockingTaints.add("trace_incomplete");
+				blockingIncompleteDetail ??= record.incomplete;
+			}
 			const unsupportedTrigger =
 				record.unsupported
 					? (record.unsupported.name ?? "unsupported")
@@ -1808,6 +1816,9 @@ export function traceTail(
 		},
 		get blockingIpcDetail() {
 			return blockingIpcDetail;
+		},
+		get blockingIncompleteDetail() {
+			return blockingIncompleteDetail;
 		},
 		lockConflicts,
 		metadataChangedPaths,
