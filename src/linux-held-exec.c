@@ -812,7 +812,7 @@ op20_done:;
         out_flags = htole32(2U);
         memcpy(bytes, &out_flags, sizeof(out_flags));
         int err = 0;
-        if (op == 0 || op == 1) {
+        if (op == 0 || op == 1 || op == 6) {
           if (src_len == 0 || src[0] == '/') {
             err = EINVAL;
           } else {
@@ -858,8 +858,11 @@ op20_done:;
 #else
                 err = ENOSYS;
 #endif
-              } else {
+              } else if (op == 1) {
                 if (renameat2(src_parent_fd, src_base, parent_fd, base, 0) < 0)
+                  err = errno ? errno : EIO;
+              } else {
+                if (linkat(src_parent_fd, src_base, parent_fd, base, 0) < 0)
                   err = errno ? errno : EIO;
               }
             }
@@ -919,6 +922,63 @@ op20_done:;
           value = 0;
         }
       }
+    } else if (operation == -23) {
+      /* Root-bound exclusive staging open: resolve parent strictly beneath root_fd and
+       * openat(O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC), yielding fd to callback. */
+      uint32_t hdr[4];
+      if (length < 18)
+        return NULL;
+      memcpy(hdr, bytes, sizeof(hdr));
+      int32_t root_fd = (int32_t)le32toh(hdr[0]);
+      uint32_t mode = le32toh(hdr[1]);
+      uint32_t rel_len = le32toh(hdr[2]);
+      uint32_t base_len = le32toh(hdr[3]);
+      size_t need = 16 + (size_t)rel_len + 1 + (size_t)base_len + 1;
+      if (base_len == 0 || need > length)
+        return NULL;
+      const char *rel_parent = (const char *)bytes + 16;
+      const char *base = rel_parent + rel_len + 1;
+      if (rel_parent[rel_len] != '\0' || base[base_len] != '\0' ||
+          strnlen(rel_parent, rel_len) != rel_len || strnlen(base, base_len) != base_len ||
+          memchr(base, '/', base_len) != NULL ||
+          (base_len == 1 && base[0] == '.') ||
+          (base_len == 2 && base[0] == '.' && base[1] == '.'))
+        return NULL;
+      struct open_how dir_how = {
+          .flags = O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC,
+          .resolve = RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS,
+      };
+      int parent_fd = rel_len > 0 ? openat2_retry(root_fd, rel_parent, &dir_how) : root_fd;
+      if (parent_fd < 0) {
+        value = -1;
+      } else {
+        int sfd = openat(parent_fd, base, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+                         (mode_t)(mode & 0777U));
+        int err = sfd < 0 ? (errno ? errno : EIO) : 0;
+        if (rel_len > 0)
+          close(parent_fd);
+        if (sfd < 0) {
+          errno = err;
+          value = -1;
+        } else {
+          value = sfd;
+        }
+      }
+    } else if (operation == -24) {
+      /* Set mtime on an open fd via futimens, keeping atime untouched (UTIME_OMIT). */
+      if (length != 24)
+        return NULL;
+      uint32_t fd_hdr[2];
+      uint64_t fields[2];
+      memcpy(fd_hdr, bytes, sizeof(fd_hdr));
+      memcpy(fields, (const char *)bytes + 8, sizeof(fields));
+      int32_t target_fd = (int32_t)le32toh(fd_hdr[0]);
+      struct timespec times[2] = {
+          {.tv_nsec = UTIME_OMIT},
+          {.tv_sec = (int64_t)le64toh(fields[0]), .tv_nsec = (int64_t)le64toh(fields[1])}};
+      if (times[1].tv_nsec < 0 || times[1].tv_nsec > 999999999)
+        return NULL;
+      value = futimens(target_fd, times);
     } else if (operation == -15) {
       if (length <= sizeof(struct pi_domain_packet) ||
           strnlen((char *)bytes + sizeof(struct pi_domain_packet),
@@ -949,7 +1009,7 @@ op20_done:;
         return NULL;
       value = syscall(SYS_getdents64, operation, bytes, length);
     }
-    if (value >= 0 && (operation == -5 || operation == -6 || operation == -13)) {
+    if (value >= 0 && (operation == -5 || operation == -6 || operation == -13 || operation == -23)) {
       /* Native ownership never crosses this synchronous call. Node tracks the
        * adopted duplicate even if its worker terminates while the JavaScript
        * callback runs. */

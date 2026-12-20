@@ -2207,12 +2207,26 @@ async function watchReadonlyFilesystem(
 		return (pending ??= (async () => {
 			while (dirty.size && !stopped) {
 				const { maxHistoryEntries: maxWatches, maxTreeEntries: maxEntries } = speculativeConfig().filesystem;
-				const roots = [...dirty]
-					.sort((a, b) => a.length - b.length)
-					.reduce<string[]>((acc, dir) => {
-						if (!acc.some((parent) => containsFilesystemPath(parent, dir))) acc.push(dir);
-						return acc;
-					}, []);
+				const dirtySet = new Set(dirty);
+				const roots: string[] = [];
+				if (dirtySet.has(root)) {
+					roots.push(root);
+				} else {
+					for (const dir of dirtySet) {
+						let covered = false;
+						for (let cur = path.dirname(dir); cur !== dir; ) {
+							if (dirtySet.has(cur)) {
+								covered = true;
+								break;
+							}
+							if (cur === root) break;
+							const parent = path.dirname(cur);
+							if (parent === cur) break;
+							cur = parent;
+						}
+						if (!covered) roots.push(dir);
+					}
+				}
 				dirty.clear();
 				await using filesystem = await openFilesystemReadView();
 				const sourceRoot = await filesystem.realpath(root);

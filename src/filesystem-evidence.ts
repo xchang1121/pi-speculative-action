@@ -828,7 +828,7 @@ function filesystemDescriptorHandle(fd: number, readable = false): FilesystemObj
 /** Node owns the adopted descriptor, including worker teardown. The native callback closes its
  * temporary descriptor before returning, including when this callback throws. Reopening a fresh
  * OFD here loses no read offset, and following the proc magic link keeps an O_PATH link. */
-function adoptFilesystemDescriptor(nativeDescriptor: number, flags: number): number {
+export function adoptFilesystemDescriptor(nativeDescriptor: number, flags: number): number {
 	let descriptor: number | undefined;
 	try {
 		descriptor = openSync(`/proc/self/fd/${nativeDescriptor}`, flags & ~constants.O_NOFOLLOW);

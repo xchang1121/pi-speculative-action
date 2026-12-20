@@ -1397,26 +1397,34 @@ export class ProcessHandoffOwnership {
 	private state: OwnershipState = { kind: "unclaimed" };
 	private readonly observer?: WeakRef<(adoption: ExecutionOperationAdoption) => void>;
 	private readonly scopeOwner?: WeakRef<(scope: ExecutionScope, salvage?: boolean) => boolean>;
-	private readonly consumerObserver?: WeakRef<(count: number) => void>;
+	private readonly consumerObserver?: WeakRef<(count: number, activeWaiters: number, boostedWaiters: number) => void>;
 	private readonly consumer?: ExecutionScope;
 	private consumerCount = 0;
+	private activeWaiters = 0;
+	private boostedWaiters = 0;
 	constructor(
 		observer?: (adoption: ExecutionOperationAdoption) => void,
 		acceptScope?: (scope: ExecutionScope, salvage?: boolean) => boolean,
 		consumer?: ExecutionScope,
-		onConsumerRefs?: (count: number) => void,
+		onConsumerRefs?: (count: number, activeWaiters: number, boostedWaiters: number) => void,
 	) {
 		this.consumer = snapshotExecutionScope(consumer);
 		if (observer) this.observer = new WeakRef(observer);
 		if (acceptScope) this.scopeOwner = new WeakRef(acceptScope);
 		if (onConsumerRefs) this.consumerObserver = new WeakRef(onConsumerRefs);
 	}
-	retainConsumer(): () => void {
+	retainConsumer(options?: { readonly activeWait?: boolean; readonly boosted?: boolean }): () => void {
+		const activeWait = options?.activeWait === true;
+		const boosted = activeWait && options?.boosted === true;
 		this.consumerCount++;
-		this.consumerObserver?.deref()?.(this.consumerCount);
+		if (activeWait) this.activeWaiters++;
+		if (boosted) this.boostedWaiters++;
+		this.consumerObserver?.deref()?.(this.consumerCount, this.activeWaiters, this.boostedWaiters);
 		return releaseOnce(() => {
 			this.consumerCount = Math.max(0, this.consumerCount - 1);
-			this.consumerObserver?.deref()?.(this.consumerCount);
+			if (activeWait) this.activeWaiters = Math.max(0, this.activeWaiters - 1);
+			if (boosted) this.boostedWaiters = Math.max(0, this.boostedWaiters - 1);
+			this.consumerObserver?.deref()?.(this.consumerCount, this.activeWaiters, this.boostedWaiters);
 		});
 	}
 	/** A live owner may transfer this computation beyond its production turn; age grants no reuse authority. */
@@ -1556,6 +1564,7 @@ interface AcquireOptions<Plan> {
 	readonly signal?: AbortSignal;
 	readonly lookup: ProcessHandoffLookup<Plan>;
 	readonly join?: boolean | (() => boolean);
+	readonly boostedWait?: boolean | (() => boolean);
 	readonly excludeHandoff?: (handoff: ProcessHandoff) => boolean;
 	readonly producer?: {
 		readonly ownership: ProcessHandoffOwnership;
@@ -1902,9 +1911,10 @@ export class ProcessHandoffRegistry<Invocation = never> {
 						};
 					break;
 				}
+				const boostedWait = typeof request.boostedWait === "function" ? request.boostedWait() : request.boostedWait === true;
 				await Promise.allSettled(
 					eligible.map(async (record) => {
-						const releaseConsumer = record.ownership.retainConsumer();
+						const releaseConsumer = record.ownership.retainConsumer({ activeWait: true, boosted: boostedWait });
 						try {
 							const running = record.state.status === "running";
 							const startedAt = performance.now();

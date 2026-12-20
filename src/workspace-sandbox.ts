@@ -83,6 +83,7 @@ import {
 import type { FilesystemObservationEvidence, FilesystemTypeEvidence } from "./filesystem-evidence.ts";
 import type { ObservedResolution, WorkspaceWriteRecord } from "./execution-observer.ts";
 import {
+	adoptFilesystemDescriptor,
 	advanceFilesystemClock,
 	assertNoSymlinkPath,
 	cachedCapture,
@@ -3227,6 +3228,7 @@ export class WorkspaceSandboxService {
 							}
 						}
 						let asyncStage: typeof toStage;
+						const mtimePending: [string, bigint | string | undefined][] = [];
 						if (process.platform === "linux" && syncBarriers.size > 0) {
 							asyncStage = [];
 							const fsCfg = speculativeConfig().filesystem;
@@ -3242,11 +3244,29 @@ export class WorkspaceSandboxService {
 								if (canWriteContentDirectSync(change.after!, stageScratch.length)) {
 									hadStaged = true;
 									const temporary = path.join(stagingDir, `${SANDBOX_STAGING_FILE_PREFIX}${randomUUID()}.tmp`);
-									writeExclusiveDirectSync(temporary, stageMode, change.after!, stageScratch, {
-										onCreated: () => recordStaged(change, temporary),
-										chmod: true,
-										syncBarriers,
-									});
+									const resolvedRoot = path.resolve(change.root);
+									const mtimeApplied = writeExclusiveDirectSync(
+										temporary,
+										stageMode,
+										change.after!,
+										stageScratch,
+										{
+											onCreated: () => recordStaged(change, temporary),
+											chmod: true,
+											syncBarriers,
+											modified: change.afterModified,
+											rootBinding: useRootPublish ? rootBindings.get(resolvedRoot) : undefined,
+											root: resolvedRoot,
+											checkRootBroken,
+											onRootStagingUnsupported: () => {
+												assertRootBindings();
+												useRootPublish = false;
+											},
+										},
+									);
+									if (!mtimeApplied && change.afterModified !== undefined) {
+										mtimePending.push([temporary, change.afterModified]);
+									}
 									continue;
 								}
 								asyncStage.push(item);
@@ -3257,15 +3277,31 @@ export class WorkspaceSandboxService {
 						if (asyncStage.length) {
 							hadStaged = true;
 							await mapFilesystem(asyncStage, async ({ change, stagingDir, stageMode }) => {
-								await stageAtomicWrite(change.after!, stageMode, stagingDir, syncBarriers, (temporary) =>
-									recordStaged(change, temporary),
+								const resolvedRoot = path.resolve(change.root);
+								const { target: temporary, mtimeApplied } = await stageAtomicWrite(
+									change.after!,
+									stageMode,
+									stagingDir,
+									syncBarriers,
+									(createdPath) => recordStaged(change, createdPath),
+									{
+										modified: change.afterModified,
+										rootBinding: useRootPublish ? rootBindings.get(resolvedRoot) : undefined,
+										root: resolvedRoot,
+										checkRootBroken,
+										onRootStagingUnsupported: () => {
+											assertRootBindings();
+											useRootPublish = false;
+										},
+									},
 								);
+								if (!mtimeApplied && change.afterModified !== undefined) {
+									mtimePending.push([temporary, change.afterModified]);
+								}
 							});
 						}
 						assertRootBindings();
-						await restoreModifiedTimes(
-							[...staged].map(([change, entry]) => [entry.target, change.afterModified]),
-						);
+						if (mtimePending.length) await restoreModifiedTimes(mtimePending);
 						if (syncBarriers.size > 0) {
 							for (const barrierFd of syncBarriers.values()) {
 								nativeBarrierRequest.writeInt32LE(barrierFd, 0);
@@ -3286,10 +3322,50 @@ export class WorkspaceSandboxService {
 								const temporary = path.join(linkDir, `${SANDBOX_STAGING_FILE_PREFIX}${randomUUID()}.tmp`);
 								hadStaged = true;
 								if (reference.before) nativeStarted = true;
-								await link(source, temporary);
+								const resolvedRoot = path.resolve(change.root);
+								const binding = useRootPublish ? rootBindings.get(resolvedRoot) : undefined;
+								const relSrc = binding ? relativeFilesystemPath(resolvedRoot, source) : undefined;
+								const relDst = binding ? relativeFilesystemPath(resolvedRoot, temporary) : undefined;
+								const dstSplit = relDst ? splitRelativePublishPath(relDst) : undefined;
+								const normSrc = relSrc ? path.posix.normalize(slash(relSrc)) : undefined;
+								let linkedAtRoot = false;
+								if (
+									binding &&
+									dstSplit &&
+									normSrc &&
+									!normSrc.startsWith("/") &&
+									!normSrc.split("/").includes("..")
+								) {
+									const res = nativePublishAtRoot(binding.fd, 6, 0, dstSplit.parent, dstSplit.base, normSrc);
+									if (!res) {
+										assertRootBindings();
+										useRootPublish = false;
+									} else if (res.rc === 0) {
+										linkedAtRoot = true;
+									} else {
+										const code = getSystemErrorName(res.rc);
+										if (code === "ENOSYS" || code === "EBADF") {
+											assertRootBindings();
+											useRootPublish = false;
+										} else if (code === "ELOOP") {
+											throw new Error(`sandbox path contains symlink: ${slash(relDst!)}`);
+										} else if (code === "EXDEV") {
+											throw new Error(`sandbox commit path escapes workspace: ${relDst!}`);
+										} else {
+											throw Object.assign(new Error(`sandbox staging link failed: ${temporary}: ${code}`), { code });
+										}
+									}
+								}
+								if (!linkedAtRoot) {
+									assertRootBindings();
+									await link(source, temporary);
+									assertRootBindings();
+								}
 								recordStaged(change, temporary);
 								if (reference.before) {
+									assertRootBindings();
 									const linked = await view.stat(temporary);
+									assertRootBindings();
 									if (linked.dev !== sourceState!.identity!.dev || linked.ino !== sourceState!.identity!.ino)
 										throw new Error("file object changed while linking");
 								}
@@ -10101,7 +10177,19 @@ async function restoreChanges(
 					throw new Error(`sandbox rollback target changed: ${change.resource}`);
 				await removeChangeTarget(change, false, true);
 			} else {
-				const temporary = await stageAtomicWrite(file.content, file.mode, change.root);
+				const resolvedRoot = path.resolve(change.root);
+				const { target: temporary } = await stageAtomicWrite(
+					file.content,
+					file.mode,
+					change.root,
+					undefined,
+					undefined,
+					{
+						rootBinding: rootGuard?.bindings.get(resolvedRoot),
+						root: resolvedRoot,
+						checkRootBroken: checkBroken,
+					},
+				);
 				let published = false;
 				try {
 					checkRoot();
@@ -10185,7 +10273,82 @@ function isExecutableMode(mode: number): boolean {
 	return (mode & 0o111) !== 0;
 }
 const nativeBarrierRequest = Buffer.allocUnsafe(16);
+const nativeFdTimeRequest = Buffer.allocUnsafe(24);
 const nativeRenameBuffer = Buffer.allocUnsafe(8192);
+function parseModifiedTimeNs(modified: bigint | string | undefined): { readonly sec: bigint; readonly nsec: bigint } | undefined {
+	if (typeof modified === "bigint") {
+		if (modified < 0n) return undefined;
+		return { sec: modified / 1_000_000_000n, nsec: modified % 1_000_000_000n };
+	}
+	if (modified && /^\d+$/.test(modified)) {
+		const ns = BigInt(modified);
+		return { sec: ns / 1_000_000_000n, nsec: ns % 1_000_000_000n };
+	}
+	return undefined;
+}
+function nativeSetFdModifiedTime(
+	fd: number,
+	modified: bigint | string | undefined,
+	target: string,
+): boolean {
+	const parsed = parseModifiedTimeNs(modified);
+	if (!parsed) return true;
+	if (!nativeFilesystem) return false;
+	nativeFdTimeRequest.writeInt32LE(fd, 0);
+	nativeFdTimeRequest.writeUInt32LE(0, 4);
+	nativeFdTimeRequest.writeBigInt64LE(parsed.sec, 8);
+	nativeFdTimeRequest.writeBigInt64LE(parsed.nsec, 16);
+	const rc = nativeFilesystem(-24, nativeFdTimeRequest);
+	if (rc === 0) return true;
+	if (rc === undefined) return false;
+	if (rc < 0) {
+		const code = getSystemErrorName(rc);
+		if (code === "ENOSYS" || code === "EBADF") return false;
+	}
+	throw new Error(`could not restore modification time: ${target}`);
+}
+function nativeWithStagingFdAtRoot<T>(
+	rootFd: number,
+	mode: number,
+	relParent: string,
+	base: string,
+	target: string,
+	run: (fd: number) => T,
+): { readonly supported: true; readonly value: T } | { readonly supported: false } {
+	if (!nativeFilesystem) return { supported: false };
+	const relBytes = Buffer.byteLength(relParent);
+	const baseBytes = Buffer.byteLength(base);
+	const total = 16 + relBytes + 1 + baseBytes + 1;
+	const record =
+		total <= nativeRenameBuffer.length ? nativeRenameBuffer.subarray(0, total) : Buffer.allocUnsafe(total);
+	record.writeInt32LE(rootFd, 0);
+	record.writeUInt32LE(mode >>> 0, 4);
+	record.writeUInt32LE(relBytes, 8);
+	record.writeUInt32LE(baseBytes, 12);
+	let offset = 16;
+	if (relBytes > 0) record.write(relParent, offset, relBytes, "utf8");
+	record[offset + relBytes] = 0;
+	offset += relBytes + 1;
+	record.write(base, offset, baseBytes, "utf8");
+	record[offset + baseBytes] = 0;
+	let called = false;
+	let value!: T;
+	const rc = nativeFilesystem(-23, record, (fd) => {
+		called = true;
+		value = run(fd);
+		return 1;
+	});
+	if (called) return { supported: true, value };
+	if (rc === undefined) return { supported: false };
+	if (rc < 0) {
+		const code = getSystemErrorName(rc);
+		if (code === "ENOSYS" || code === "EBADF") return { supported: false };
+		if (code === "ELOOP") throw new Error(`sandbox path contains symlink: ${target}`);
+		if (code === "EXDEV") throw new Error(`sandbox commit path escapes workspace: ${target}`);
+		throw Object.assign(new Error(`sandbox staging open failed: ${target}: ${code}`), { code });
+	}
+	throw new Error(`sandbox staging open failed: ${target}`);
+}
 function fdMountId(fd: number): bigint | undefined {
 	if (!nativeFilesystem) return undefined;
 	nativeBarrierRequest.writeInt32LE(fd, 0);
@@ -10202,7 +10365,7 @@ function splitRelativePublishPath(resource: string): { readonly parent: string; 
 }
 function nativePublishAtRoot(
 	rootFd: number,
-	op: 0 | 1 | 2 | 3 | 4 | 5,
+	op: 0 | 1 | 2 | 3 | 4 | 5 | 6,
 	mode: number,
 	relParent: string,
 	base: string,
@@ -10287,12 +10450,15 @@ function writeExclusiveDirectSync(
 		readonly onCreated?: () => void;
 		readonly chmod?: boolean;
 		readonly syncBarriers?: ReadonlyMap<bigint, number>;
+		readonly modified?: bigint | string;
+		readonly rootBinding?: CommitRootBinding;
+		readonly root?: string;
+		readonly checkRootBroken?: () => boolean;
+		readonly onRootStagingUnsupported?: () => void;
 	},
-): void {
-	const fd = openSync(target, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL, mode ?? 0o600);
-	options?.onCreated?.();
-	let closed = false;
-	try {
+): boolean {
+	const writeToFd = (fd: number): boolean => {
+		options?.onCreated?.();
 		if (content.byteLength > 0) {
 			if (content instanceof Uint8Array) {
 				writeBufferAllSync(fd, content);
@@ -10301,12 +10467,38 @@ function writeExclusiveDirectSync(
 			}
 		}
 		if (options?.chmod && mode !== undefined) fchmodSync(fd, mode);
+		const mtimeApplied = nativeSetFdModifiedTime(fd, options?.modified, target);
 		if (options?.syncBarriers) {
 			const mntId = options.syncBarriers.size > 0 ? fdMountId(fd) : undefined;
 			if (mntId === undefined || !options.syncBarriers.has(mntId)) fsyncSync(fd);
 		}
+		return mtimeApplied;
+	};
+	if (options?.rootBinding && options.root) {
+		const rel = relativeFilesystemPath(options.root, target);
+		const split = rel ? splitRelativePublishPath(rel) : undefined;
+		if (split) {
+			const staged = nativeWithStagingFdAtRoot(
+				options.rootBinding.fd,
+				mode ?? 0o600,
+				split.parent,
+				split.base,
+				target,
+				writeToFd,
+			);
+			if (staged.supported) return staged.value;
+			options.onRootStagingUnsupported?.();
+		}
+	}
+	if (options?.checkRootBroken?.())
+		throw new RootBindingLostError(`sandbox staging root binding changed: ${target}`);
+	const fd = openSync(target, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL, mode ?? 0o600);
+	let closed = false;
+	try {
+		const mtimeApplied = writeToFd(fd);
 		closed = true;
 		closeSync(fd);
+		return mtimeApplied;
 	} catch (error) {
 		if (!closed) {
 			try {
@@ -10322,23 +10514,88 @@ async function stageAtomicWrite(
 	stagingDirectory: string,
 	syncBarriers?: ReadonlyMap<bigint, number>,
 	onCreated?: (temporary: string) => void,
-): Promise<string> {
+	options?: {
+		readonly modified?: bigint | string;
+		readonly rootBinding?: CommitRootBinding;
+		readonly root?: string;
+		readonly checkRootBroken?: () => boolean;
+		readonly onRootStagingUnsupported?: () => void;
+	},
+): Promise<{ readonly target: string; readonly mtimeApplied: boolean }> {
 	const temporary = path.join(stagingDirectory, `${SANDBOX_STAGING_FILE_PREFIX}${randomUUID()}.tmp`);
 	const fileMode = process.platform === "win32" ? undefined : mode;
-	const handle = await open(temporary, "wx", fileMode ?? 0o600);
-	onCreated?.(temporary);
-	let closed = false;
+	let handle: FileHandle | undefined;
+	let created = false;
+	let boundSplit: { readonly parent: string; readonly base: string } | undefined;
 	try {
+		if (options?.rootBinding && options.root && process.platform === "linux") {
+			const rel = relativeFilesystemPath(options.root, temporary);
+			const split = rel ? splitRelativePublishPath(rel) : undefined;
+			if (split) {
+				const opened = nativeWithStagingFdAtRoot(
+					options.rootBinding.fd,
+					0o600,
+					split.parent,
+					split.base,
+					temporary,
+					(fd) => {
+						created = true;
+						onCreated?.(temporary);
+						return adoptFilesystemDescriptor(fd, fsConstants.O_WRONLY);
+					},
+				);
+				if (opened.supported) {
+					boundSplit = split;
+					try {
+						handle = await open(`/proc/self/fd/${opened.value}`, fsConstants.O_WRONLY);
+					} finally {
+						closeSync(opened.value);
+					}
+				} else {
+					options.onRootStagingUnsupported?.();
+				}
+			}
+		}
+		if (!handle) {
+			if (options?.checkRootBroken?.())
+				throw new RootBindingLostError(`sandbox staging root binding changed: ${temporary}`);
+			handle = await open(temporary, "wx", fileMode ?? 0o600);
+			created = true;
+			onCreated?.(temporary);
+		}
 		await writeContent(handle, content);
 		if (fileMode !== undefined) await handle.chmod(fileMode);
+		const mtimeApplied = nativeSetFdModifiedTime(handle.fd, options?.modified, temporary);
 		const mntId = syncBarriers?.size ? fdMountId(handle.fd) : undefined;
 		if (mntId === undefined || !syncBarriers?.has(mntId)) await handle.sync();
-		closed = true;
-		await handle.close();
-		return temporary;
+		const closing = handle;
+		handle = undefined;
+		await closing.close();
+		return { target: temporary, mtimeApplied };
 	} catch (error) {
-		if (!closed) await handle.close().catch(() => undefined);
-		if (!onCreated) await rm(temporary, { force: true }).catch(() => undefined);
+		if (handle) await handle.close().catch(() => undefined);
+		if (created && !onCreated) {
+			if (boundSplit && options?.rootBinding && options.root) {
+				await removeAtBoundRoot(
+					new Map([[options.root, options.rootBinding]]),
+					{
+						root: options.root,
+						relative: boundSplit.parent ? `${boundSplit.parent}/${boundSplit.base}` : boundSplit.base,
+						target: temporary,
+					},
+					{
+						isDir: false,
+						requireRegular: true,
+						allowMissing: true,
+						checkRootBroken: () => options.checkRootBroken?.() ?? false,
+						fallbackRemove: () => rm(temporary, { force: true }),
+						label: "sandbox staging cleanup failed",
+					},
+				).catch(() => undefined);
+			} else {
+				await rm(temporary, { force: true }).catch(() => undefined);
+			}
+		}
 		throw error;
 	}
 }
@@ -10384,17 +10641,9 @@ export async function restoreModifiedTimes(
 ): Promise<void> {
 	const pairs: string[] = [];
 	for (const [target, modified] of files) {
-		let sec: bigint;
-		let nsec: bigint;
-		if (typeof modified === "bigint") {
-			if (modified < 0n) continue;
-			sec = modified / 1_000_000_000n;
-			nsec = modified % 1_000_000_000n;
-		} else if (modified && /^\d+$/.test(modified)) {
-			const ns = BigInt(modified);
-			sec = ns / 1_000_000_000n;
-			nsec = ns % 1_000_000_000n;
-		} else continue;
+		const parsed = parseModifiedTimeNs(modified);
+		if (!parsed) continue;
+		const { sec, nsec } = parsed;
 		if (nativeFilesystem) {
 			const pathBytes = Buffer.byteLength(target);
 			const total = 17 + pathBytes;

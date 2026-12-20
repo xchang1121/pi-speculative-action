@@ -130,6 +130,7 @@ import {
 	slash,
 	speculativeTempDir,
 	hasForegroundWork,
+	isForegroundPriority,
 	runDetachedBackground,
 	stableEqual,
 	waitForForegroundDrain,
@@ -374,6 +375,20 @@ interface LivePrivateOverlay {
 	readonly mountPath: string;
 	readonly upperDir: string;
 	readonly structure: WorkspaceStructureCapture;
+	initialUpperStat?: BigIntStats;
+}
+function sameDirRootMetadata(left: BigIntStats, right: BigIntStats): boolean {
+	return (
+		left.dev === right.dev &&
+		left.ino === right.ino &&
+		left.mode === right.mode &&
+		left.nlink === right.nlink &&
+		left.uid === right.uid &&
+		left.gid === right.gid &&
+		left.size === right.size &&
+		left.mtimeNs === right.mtimeNs &&
+		left.ctimeNs === right.ctimeNs
+	);
 }
 
 type SessionMountLayer =
@@ -948,25 +963,46 @@ export class LinuxProcessReuseBackend {
 		for (const wake of [...this.backgroundTurnWaiters]) wake();
 	}
 	private async waitForBackgroundTurn(
-		session: { readonly boostRefs: number; readonly handoffConsumerRefs: number; readonly draining: boolean },
+		session: {
+			readonly boostRefs: number;
+			readonly activeHandoffWaiters: number;
+			readonly draining: boolean;
+		},
 		signal?: AbortSignal,
 	): Promise<void> {
 		while (
 			!signal?.aborted &&
 			!session.draining &&
-			this.boostedSessions.size > 0 &&
+			!isForegroundPriority() &&
 			session.boostRefs === 0 &&
-			session.handoffConsumerRefs === 0
+			session.activeHandoffWaiters === 0 &&
+			(this.boostedSessions.size > 0 || hasForegroundWork())
 		) {
-			await new Promise<void>((resolve) => {
-				const done = () => {
-					this.backgroundTurnWaiters.delete(done);
-					signal?.removeEventListener("abort", done);
-					resolve();
-				};
-				this.backgroundTurnWaiters.add(done);
-				signal?.addEventListener("abort", done, { once: true });
-			});
+			const raceCtrl = new AbortController();
+			const onSignalAbort = () => raceCtrl.abort(signal?.reason);
+			signal?.addEventListener("abort", onSignalAbort, { once: true });
+			let wakeDone: (() => void) | undefined;
+			try {
+				const turnWake = new Promise<void>((resolve) => {
+					wakeDone = () => {
+						this.backgroundTurnWaiters.delete(wakeDone!);
+						resolve();
+					};
+					this.backgroundTurnWaiters.add(wakeDone);
+				});
+				const otherWake =
+					this.boostedSessions.size === 0 && hasForegroundWork()
+						? waitForForegroundIdle(raceCtrl.signal).catch(() => undefined)
+						: new Promise<void>((resolve) => {
+								if (raceCtrl.signal.aborted) resolve();
+								else raceCtrl.signal.addEventListener("abort", () => resolve(), { once: true });
+							});
+				await Promise.race([turnWake, otherWake]);
+			} finally {
+				raceCtrl.abort();
+				if (wakeDone) this.backgroundTurnWaiters.delete(wakeDone);
+				signal?.removeEventListener("abort", onSignalAbort);
+			}
 		}
 	}
 	constructor(options: LinuxProcessBackendOptions) {
@@ -2659,7 +2695,8 @@ export class LinuxProcessReuseBackend {
 				executionBindings: () => orderedBindings(session.executionBindings),
 				unadoptable: () => session.incompleteReasons.size > 0,
 				evidenceBytes: () =>
-					session.sealing.topLevelEvidence ? estimateStructuredBytes(session.sealing.topLevelEvidence) : 0,
+					(session.sealing.topLevelEvidence ? estimateStructuredBytes(session.sealing.topLevelEvidence) : 0) +
+					(session.sealing.dependencyOrigins?.size ? estimateStructuredBytes(session.sealing.dependencyOrigins) : 0),
 				executor: {
 					execute: (request) =>
 						execute("tool", async () => {
@@ -2779,6 +2816,7 @@ export class LinuxProcessReuseBackend {
 							session.stopLiveWatch?.();
 							session.stopLiveWatch = undefined;
 							session.onConsumerRefsHandler = undefined;
+							session.domainBoosted = false;
 							if (this.boostedSessions.delete(session)) this.wakeBackgroundTurns();
 							try {
 								await session.resources.dispose();
@@ -2870,9 +2908,11 @@ export class LinuxProcessReuseBackend {
 		const privateWork = path.join(processRoot, "private", "work");
 		await mkdir(privateWork, { recursive: true });
 		const gitUpper = gitDirectory ? path.join(privateWork, "git-upper") : undefined;
+		let gitInitialUpperStat: BigIntStats | undefined;
 		if (gitUpper && srcGit) {
 			await mkdir(gitUpper, { recursive: true });
 			await chmod(gitUpper, Number(srcGit.mode & 0o7777n));
+			gitInitialUpperStat = await lstat(gitUpper, { bigint: true }).catch(() => undefined);
 		}
 		const tmpStage = await mkdtemp(path.join("/var/tmp", "pi-spec-ns-"));
 		allocation.defer(() => removeOwnedTree(tmpStage).catch(() => undefined));
@@ -2880,6 +2920,7 @@ export class LinuxProcessReuseBackend {
 		await mkdir(tmpUpper, { recursive: true });
 		const hostTmp = await lstat("/tmp", { bigint: true }).catch(() => undefined);
 		if (hostTmp) await chmod(tmpUpper, Number(hostTmp.mode & 0o7777n));
+		const tmpInitialUpperStat = await lstat(tmpUpper, { bigint: true }).catch(() => undefined);
 		const kernelMountNs: {
 			readonly privateWork: string;
 			readonly tmpStage: string;
@@ -2958,9 +2999,23 @@ export class LinuxProcessReuseBackend {
 			...(
 				[
 					{ kind: "workspace", mountPath: sourceRoot },
-					{ kind: "private", mountPath: "/tmp", upperDir: tmpUpper, structure: tmpStructure },
+					{
+						kind: "private",
+						mountPath: "/tmp",
+						upperDir: tmpUpper,
+						structure: tmpStructure,
+						initialUpperStat: tmpInitialUpperStat,
+					},
 					...(gitDirectory && gitUpper && gitStructure
-						? [{ kind: "private" as const, mountPath: gitDirectory, upperDir: gitUpper, structure: gitStructure }]
+						? [
+								{
+									kind: "private" as const,
+									mountPath: gitDirectory,
+									upperDir: gitUpper,
+									structure: gitStructure,
+									initialUpperStat: gitInitialUpperStat,
+								},
+							]
 						: []),
 				] as SessionMountLayer[]
 			).sort((a, b) => b.mountPath.length - a.mountPath.length),
@@ -3040,8 +3095,11 @@ export class LinuxProcessReuseBackend {
 			boostRefs: 0,
 			waitStaleListeners: new Set<(reason: string) => void>(),
 			handoffConsumerRefs: 0,
+			activeHandoffWaiters: 0,
+			boostedHandoffWaiters: 0,
+			domainBoosted: false,
 			draining: false,
-			onConsumerRefsHandler: undefined as ((count: number) => void) | undefined,
+			onConsumerRefsHandler: undefined as ((count: number, activeWaiters: number, boostedWaiters: number) => void) | undefined,
 			stopLiveWatch: undefined as (() => void) | undefined,
 			resolveExternalReleased,
 			// Concurrent writers retain their live trace or settled writes for ownership attribution.
@@ -3115,10 +3173,22 @@ export class LinuxProcessReuseBackend {
 		>,
 		externalReleased: Promise<void>,
 	): void {
+		const syncDomainPriority = () => {
+			const shouldBoost = session.boostRefs > 0 || session.boostedHandoffWaiters > 0;
+			if (shouldBoost === session.domainBoosted) return;
+			session.domainBoosted = shouldBoost;
+			if (session.domain && !session.domain.closed) session.domain.priority?.(shouldBoost);
+			if (shouldBoost) this.boostedSessions.add(session);
+			else this.boostedSessions.delete(session);
+			this.wakeBackgroundTurns();
+		};
 		const onConsumerRefs = callbacks.onConsumerRefs;
-		const onConsumerRefsHandler = (count: number) => {
+		const onConsumerRefsHandler = (count: number, activeWaiters: number, boostedWaiters: number) => {
 			session.handoffConsumerRefs = count;
-			if (count > 0) this.wakeBackgroundTurns();
+			session.activeHandoffWaiters = activeWaiters;
+			session.boostedHandoffWaiters = boostedWaiters;
+			syncDomainPriority();
+			if (activeWaiters > 0 || boostedWaiters > 0) this.wakeBackgroundTurns();
 			onConsumerRefs?.(count);
 		};
 		session.onConsumerRefsHandler = onConsumerRefsHandler;
@@ -3165,11 +3235,7 @@ export class LinuxProcessReuseBackend {
 			let released = false;
 			session.liveWatchRefs++;
 			if (onWaitStale) session.waitStaleListeners.add(onWaitStale);
-			if (boost && ++session.boostRefs === 1) {
-				if (session.domain && !session.domain.closed) session.domain.priority?.(true);
-				this.boostedSessions.add(session);
-				this.wakeBackgroundTurns();
-			}
+			if (boost && ++session.boostRefs === 1) syncDomainPriority();
 			syncSessionLiveWatch();
 			const stop = () => {
 				if (released) return;
@@ -3178,10 +3244,7 @@ export class LinuxProcessReuseBackend {
 				session.signal.removeEventListener("abort", stop);
 				if (onWaitStale) session.waitStaleListeners.delete(onWaitStale);
 				session.liveWatchRefs = Math.max(0, session.liveWatchRefs - 1);
-				if (boost && session.boostRefs > 0 && --session.boostRefs === 0) {
-					if (session.domain && !session.domain.closed) session.domain.priority?.(false);
-					if (this.boostedSessions.delete(session)) this.wakeBackgroundTurns();
-				}
+				if (boost && session.boostRefs > 0 && --session.boostRefs === 0) syncDomainPriority();
 				syncSessionLiveWatch();
 			};
 			if (waitSignal.aborted || session.signal.aborted) stop();
@@ -3382,6 +3445,12 @@ export class LinuxProcessReuseBackend {
 			if (target === ready.dispatcher || target === safeReal(ready.dispatcher)) return native;
 			if (ns.rootLaunchPath && (target === ns.rootLaunchPath || target === safeReal(ns.rootLaunchPath))) {
 				ns.rootShellContinued = true;
+				for (const layer of ns.mounts) {
+					if (layer.kind !== "private") continue;
+					try {
+						layer.initialUpperStat = lstatSync(layer.upperDir, { bigint: true });
+					} catch {}
+				}
 				return native;
 			}
 		}
@@ -3532,6 +3601,7 @@ export class LinuxProcessReuseBackend {
 						signal,
 						scope: session.scope,
 						join: isStable,
+						boostedWait: () => session.boostRefs > 0 || session.boostedHandoffWaiters > 0 || isForegroundPriority(),
 						producer: {
 							ownership: session.ownership,
 							executablePath,
@@ -6121,22 +6191,18 @@ async function rememberLiveWorkspaceFiles(
 		signal,
 	);
 }
-function collectWriterDependencyOrigins(writers: readonly SessionWriter[]): Map<string, string> {
-	const merged = new Map<string, string>();
+function collectWriterDependencyOrigins(writers: readonly SessionWriter[]): Map<string, string> | undefined {
+	let merged: Map<string, string> | undefined;
 	const put = (id: string, tag: string) => {
+		merged ??= new Map<string, string>();
 		const prev = merged.get(id);
 		if (!prev) merged.set(id, tag);
 		else if (!prev.split("+").includes(tag)) merged.set(id, `${prev}+${tag}`);
 	};
 	for (const writer of writers) {
-		if (!writer.evidence) continue;
-		for (const dep of writer.evidence.dependencies) {
-			const id = dynamicDependencyIdentity(dep);
-			if (writer.replayed) put(id, "replayed_child");
-			else {
-				const base = writer.evidenceOrigins?.get(id) ?? "direct";
-				put(id, base.startsWith("child:") || base.startsWith("replayed_child") ? base : `child:${base}`);
-			}
+		if (!writer.evidence || !writer.evidenceOrigins?.size) continue;
+		for (const [id, base] of writer.evidenceOrigins) {
+			put(id, base.startsWith("child:") ? base : `child:${base}`);
 		}
 	}
 	return merged;
@@ -6490,19 +6556,52 @@ async function captureDependencies(
 		externalParentWritten: boolean,
 	): Promise<DynamicDependency | undefined> => {
 		if (externalParentWritten) {
-			const since = privateBefore?.startedAt ?? session.sealing.privateSince;
+			const mount = privateBefore?.overlayVersions
+				? resolveSessionMount(privateBefore.mounts, meta.path)
+				: undefined;
+			const isPrivateMountRoot = mount?.kind === "private" && meta.path === mount.mountPath;
+			// Private mount roots project host lower metadata at NS_SETUP, so lower continuity must span from session projection start.
+			const since = isPrivateMountRoot
+				? session.sealing.privateSince
+				: (privateBefore?.startedAt ?? session.sealing.privateSince);
 			if (!since) return undefined;
 			if (privateBefore) {
-				const preSource = privatePrestateSource(privateBefore, meta.path);
-				if (!preSource.captured?.snapshot.complete || privateBefore.deleted(meta.path)) return undefined;
-				const prefix = preSource.relative ? `${preSource.relative}/` : "";
-				if (
-					preSource.captured.entries.has(preSource.relative) ||
-					[...preSource.captured.entries.keys()].some((entry) =>
-						prefix ? entry.startsWith(prefix) : entry.length > 0,
+				if (privateBefore.deletedAtOrUnder(meta.path)) return undefined;
+				if (isPrivateMountRoot) {
+					const overlayCaptured = privateBefore.overlayVersions!.get(mount);
+					const rootEntry = overlayCaptured?.entries.get("");
+					if (
+						!overlayCaptured?.snapshot.complete ||
+						overlayCaptured.entries.size !== 1 ||
+						!rootEntry ||
+						!mount.initialUpperStat ||
+						!sameDirRootMetadata(rootEntry.captured.info, mount.initialUpperStat)
 					)
-				)
-					return undefined;
+						return undefined;
+					if (privateBefore.versions) {
+						if (!privateBefore.versions.snapshot.complete) return undefined;
+						const genericRel = meta.path.slice(1);
+						const genericPrefix = genericRel ? `${genericRel}/` : "";
+						if (
+							privateBefore.versions.entries.has(genericRel) ||
+							[...privateBefore.versions.entries.keys()].some((entry) =>
+								genericPrefix ? entry.startsWith(genericPrefix) : entry.length > 0,
+							)
+						)
+							return undefined;
+					}
+				} else {
+					const preSource = privatePrestateSource(privateBefore, meta.path);
+					if (!preSource.captured?.snapshot.complete) return undefined;
+					const prefix = preSource.relative ? `${preSource.relative}/` : "";
+					if (
+						preSource.captured.entries.has(preSource.relative) ||
+						[...preSource.captured.entries.keys()].some((entry) =>
+							prefix ? entry.startsWith(prefix) : entry.length > 0,
+						)
+					)
+						return undefined;
+				}
 			}
 			const hostDir = await hostInput(meta.path, true);
 			if (!hostDir?.info.isDirectory() || !settledFilesystemStat(hostDir.info, since, meta.path))
@@ -7260,17 +7359,13 @@ async function captureDependencies(
 	for (const dependency of rebased) add(dependency);
 	await hostReads.verify();
 	const finalDependencies = Object.freeze([...dependencies.values()].flatMap((value) => value ?? []));
-	for (const dep of finalDependencies) {
-		const id = dynamicDependencyIdentity(dep);
-		if (!dependencyOrigins.has(id)) dependencyOrigins.set(id, "direct");
-	}
 	return {
 		complete: complete && incompleteReasons.size === 0,
 		sourceComplete,
 		dependencies: finalDependencies,
 		taints: Object.freeze([...taints]),
 		incompleteReasons: [...incompleteReasons],
-		dependencyOrigins,
+		dependencyOrigins: dependencyOrigins.size ? dependencyOrigins : undefined,
 	};
 }
 /** What the brokered run a traced launcher `pid` started wrote, with its own descendants; a run never answers for itself or its ancestors. */

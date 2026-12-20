@@ -84,6 +84,12 @@ export async function privateBranch(storage: string) {
 		log,
 		deleted: (target: string) =>
 			deletions.some((entry) => target === entry || target.startsWith(`${entry}/`)),
+		deletedAtOrUnder: (target: string) => {
+			const prefix = target === "/" ? "/" : `${target}/`;
+			return deletions.some(
+				(entry) => target === entry || target.startsWith(`${entry}/`) || entry.startsWith(prefix),
+			);
+		},
 	};
 }
 
