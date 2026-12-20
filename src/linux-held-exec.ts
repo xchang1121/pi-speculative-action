@@ -489,6 +489,8 @@ export function executionDomainProof(
 				};
 				const locks: Array<{ readonly path: string; readonly exclusive: boolean }> = [];
 				const freePorts: number[] = [];
+				const missingResolved = new Map<string, string>();
+				const observedMasks = new Map<string, number>();
 				try {
 					for (const input of dependencies) {
 						if (input.kind === "free_port") {
@@ -516,31 +518,48 @@ export function executionDomainProof(
 							const ephemeralAbsence = input.kind === "absence" && Boolean(ephemeralAbsences?.has(logical));
 							if (input.kind === "absence") {
 								target = path.dirname(target);
+								const walkedMissing: string[] = [];
 								for (;;) {
+									if (lookedUp.has(target)) break;
+									const cachedExisting = missingResolved.get(target);
+									if (cachedExisting !== undefined) {
+										target = cachedExisting;
+										break;
+									}
 									try {
 										lstatSync(target);
 										break;
 									} catch (error) {
+										const code = (error as NodeJS.ErrnoException).code ?? "";
 										if (
-											!["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "") ||
+											!["ENOENT", "ENOTDIR"].includes(code) ||
 											target === path.dirname(target)
 										)
 											throw error;
+										if (code === "ENOENT") walkedMissing.push(target);
 										target = path.dirname(target);
 									}
 								}
+								for (const missingDir of walkedMissing) missingResolved.set(missingDir, target);
 							}
 							const needsAtime = input.kind === "metadata" && (!input.fields || input.fields.includes("atimeNs"));
-							const mayHaveSymlink = observe(target, !ephemeralAbsence, needsAtime);
+							const wantContents = !ephemeralAbsence;
+							const obsMask = (wantContents ? 1 : 0) | (needsAtime ? 2 : 0) | 4;
+							const prevMask = observedMasks.get(target) ?? 0;
+							if ((prevMask & obsMask) === obsMask) continue;
+							const mayHaveSymlink = observe(target, wantContents, needsAtime);
+							let symlinkResolved = true;
 							// Preserve symlink lookup ancestors as well as the resolved object's ancestors.
 							if (mayHaveSymlink || target.includes("/.") || target.includes("//")) {
 								try {
 									const resolved = realpathSync.native(target);
-									if (resolved !== target) observe(resolved, !ephemeralAbsence, needsAtime);
+									if (resolved !== target) observe(resolved, wantContents, needsAtime);
 								} catch (error) {
 									if (input.kind !== "symlink" || (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+									symlinkResolved = false;
 								}
 							}
+							if (symlinkResolved) observedMasks.set(target, prevMask | obsMask);
 						}
 					}
 				} catch (error) {

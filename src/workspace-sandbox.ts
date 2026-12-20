@@ -2773,7 +2773,7 @@ export class WorkspaceSandboxService {
 								undefined,
 								current.cause,
 							);
-						return this.commit(snapshot, inputs, undefined, verifyUnderLocks).then((output) => {
+						return this.commit(snapshot, inputs, undefined, verifyUnderLocks, sourceRoot).then((output) => {
 							// A proven commit anchors future forks in the live workspace, independently of unadopted ancestors.
 							retained.committed = true;
 							retained.parent = undefined;
@@ -2833,6 +2833,7 @@ export class WorkspaceSandboxService {
 		inputs?: Map<string, ResourceInput>,
 		privateView?: FilesystemReadView,
 		verifyUnderLocks?: () => string | undefined,
+		inputRoot?: string,
 	): Promise<ToolSettlement> {
 		this.assertOpen();
 		const { changes } = execution;
@@ -2857,6 +2858,7 @@ export class WorkspaceSandboxService {
 						);
 					const staged = new Map<SandboxFileChange, string>();
 					const syncBarriers = new Map<bigint, number>();
+					const rootFds = new Map<string, number>();
 					const descriptors = new Map<SandboxFileChange, FileHandle>();
 					const baselines = new Map<
 						SandboxWorkspaceChange,
@@ -3112,16 +3114,15 @@ export class WorkspaceSandboxService {
 						if (process.platform === "linux" && syncBarriers.size > 0) {
 							asyncStage = [];
 							const fsCfg = speculativeConfig().filesystem;
-							const syncDirectMaxBytes = Math.min(fsCfg.chunkBytes, fsCfg.maxReadBytes);
+							const stageScratch = Buffer.allocUnsafe(Math.max(1, fsCfg.chunkBytes));
 							const stageSlice = createEventLoopSlice();
 							for (const item of toStage) {
 								const yieldStage = stageSlice();
 								if (yieldStage) await yieldStage;
 								const { change, stagingDir, stageMode } = item;
-								const direct = directSyncContent(change.after!, syncDirectMaxBytes);
-								if (direct !== undefined) {
+								if (canWriteContentDirectSync(change.after!, stageScratch.length)) {
 									const temporary = path.join(stagingDir, `${SANDBOX_STAGING_FILE_PREFIX}${randomUUID()}.tmp`);
-									writeExclusiveDirectSync(temporary, stageMode, direct.data, {
+									writeExclusiveDirectSync(temporary, stageMode, change.after!, stageScratch, {
 										onCreated: () => staged.set(change, temporary),
 										chmod: true,
 										syncBarriers,
@@ -3177,6 +3178,67 @@ export class WorkspaceSandboxService {
 								if (group.mode !== undefined && process.platform !== "win32")
 									await group.handle!.chmod(group.mode);
 							}
+						let useRootPublish = process.platform === "linux" && Boolean(nativeFilesystem);
+						if (useRootPublish) {
+							for (const change of changes) {
+								if (change.validationOnly) continue;
+								const resolvedRoot = path.resolve(change.root);
+								if (rootFds.has(resolvedRoot)) continue;
+								try {
+									const viewStat = await view.stat(resolvedRoot);
+									const rfd = openSync(resolvedRoot, 0x200000 | fsConstants.O_DIRECTORY | fsConstants.O_NOFOLLOW);
+									try {
+										const liveStat = fstatSync(rfd, { bigint: true });
+										if (!liveStat.isDirectory() || liveStat.dev !== viewStat.dev || liveStat.ino !== viewStat.ino) {
+											closeSync(rfd);
+											useRootPublish = false;
+											break;
+										}
+										rootFds.set(resolvedRoot, rfd);
+									} catch {
+										closeSync(rfd);
+										useRootPublish = false;
+										break;
+									}
+								} catch {
+									useRootPublish = false;
+									break;
+								}
+							}
+						}
+						const tryRootPublish = (
+							change: SandboxWorkspaceChange,
+							op: 0 | 1 | 2 | 3,
+							mode: number,
+							src: string,
+						): "done" | "fallback" => {
+							if (!useRootPublish) return "fallback";
+							const rfd = rootFds.get(path.resolve(change.root));
+							if (rfd === undefined) return "fallback";
+							const split = splitRelativePublishPath(change.resource);
+							if (!split) return "fallback";
+							const res = nativePublishAtRoot(rfd, op, mode, split.parent, split.base, src);
+							if (!res) {
+								useRootPublish = false;
+								return "fallback";
+							}
+							if (res.rc === 0) return "done";
+							if (op === 2 && res.created) applied.push(change);
+							const code = getSystemErrorName(res.rc);
+							if (code === "ENOENT") return "fallback";
+							if (code === "ENOSYS" || code === "EBADF" || (op === 0 && code === "EINVAL")) {
+								useRootPublish = false;
+								return "fallback";
+							}
+							if (code === "ELOOP")
+								throw new Error(`sandbox path contains symlink: ${slash(change.resource)}`);
+							if (code === "EXDEV")
+								throw new Error(`sandbox commit path escapes workspace: ${change.resource}`);
+							throw Object.assign(
+								new Error(`sandbox commit target failed: ${change.target}: ${code}`),
+								{ code },
+							);
+						};
 						const applySlice = createEventLoopSlice();
 						for (const change of orderWorkspaceChanges(
 							changes.filter((change) => !change.validationOnly),
@@ -3188,6 +3250,31 @@ export class WorkspaceSandboxService {
 						)) {
 							const yieldApply = applySlice();
 							if (yieldApply) await yieldApply;
+							if (useRootPublish) {
+								if (change.kind === "directory" && change.after && !change.before) {
+									const mode = change.operation === "mkdir" ? 0o777 : (change.after.mode & 0o777) | 0x10000;
+									if (tryRootPublish(change, 2, mode, "") === "done") {
+										applied.push(change);
+										continue;
+									}
+								} else if (change.kind === "symlink" && change.after && !change.before) {
+									if (tryRootPublish(change, 3, 0, change.after.target) === "done") {
+										applied.push(change);
+										continue;
+									}
+								} else if (isSandboxFileChange(change) && !change.operation) {
+									if (change.object && !staged.has(change)) continue;
+									const temporary = staged.get(change);
+									if (temporary) {
+										const op: 0 | 1 = change.before === undefined ? 0 : 1;
+										if (tryRootPublish(change, op, 0, temporary) === "done") {
+											staged.delete(change);
+											applied.push(change);
+											continue;
+										}
+									}
+								}
+							}
 							const firstMissing = await assertCommitTarget(change, undefined, view);
 							const ensureParents = () =>
 								firstMissing !== undefined &&
@@ -3305,7 +3392,7 @@ export class WorkspaceSandboxService {
 							}),
 						);
 						for (const { change, names: observed } of listed) {
-							if (!inputs) continue;
+							if (!inputs || (inputRoot !== undefined && path.resolve(change.root) !== inputRoot)) continue;
 							const names = observed ?? createdEntries.get(change.target);
 							const bytes = names ? estimateStructuredBytes(names) : 0;
 							const retain = directoryBytes + bytes <= speculativeConfig().filesystem.maxTreeBytes;
@@ -3355,6 +3442,12 @@ export class WorkspaceSandboxService {
 						commitFailure = effectCommitFailure(error, "recoverable");
 						throw commitFailure;
 					} finally {
+						for (const rfd of rootFds.values()) {
+							try {
+								closeSync(rfd);
+							} catch {}
+						}
+						rootFds.clear();
 						for (const barrierFd of syncBarriers.values()) {
 							try {
 								closeSync(barrierFd);
@@ -3397,7 +3490,11 @@ export class WorkspaceSandboxService {
 					}
 					if (inputs)
 						for (const change of changes)
-							if (!change.validationOnly && (change.kind !== "directory" || !change.after))
+							if (
+								!change.validationOnly &&
+								(inputRoot === undefined || path.resolve(change.root) === inputRoot) &&
+								(isSandboxFileChange(change) || !change.after)
+							)
 								inputs.set(
 									change.target,
 									change.kind === "directory" || change.kind === "symlink" ? null : (change.after ?? null),
@@ -9738,6 +9835,48 @@ function fdMountId(fd: number): bigint | undefined {
 	nativeBarrierRequest.writeUInt32LE(2, 4);
 	return nativeFilesystem(-20, nativeBarrierRequest) === 1 ? nativeBarrierRequest.readBigUInt64LE(8) : undefined;
 }
+function splitRelativePublishPath(resource: string): { readonly parent: string; readonly base: string } | undefined {
+	const rel = path.posix.normalize(slash(resource));
+	if (!rel || rel === "." || rel === ".." || rel.startsWith("/") || rel.split("/").includes("..")) return undefined;
+	const sep = rel.lastIndexOf("/");
+	const base = sep >= 0 ? rel.slice(sep + 1) : rel;
+	if (!base || base === "." || base === "..") return undefined;
+	return { parent: sep >= 0 ? rel.slice(0, sep) : "", base };
+}
+function nativePublishAtRoot(
+	rootFd: number,
+	op: 0 | 1 | 2 | 3,
+	mode: number,
+	relParent: string,
+	base: string,
+	src: string,
+): { readonly rc: number; readonly created: boolean } | undefined {
+	if (!nativeFilesystem) return undefined;
+	const relBytes = Buffer.byteLength(relParent);
+	const baseBytes = Buffer.byteLength(base);
+	const srcBytes = Buffer.byteLength(src);
+	const total = 24 + relBytes + 1 + baseBytes + 1 + srcBytes + 1;
+	const record =
+		total <= nativeRenameBuffer.length ? nativeRenameBuffer.subarray(0, total) : Buffer.allocUnsafe(total);
+	record.writeInt32LE(rootFd, 0);
+	record.writeUInt32LE(op, 4);
+	record.writeUInt32LE(mode >>> 0, 8);
+	record.writeUInt32LE(relBytes, 12);
+	record.writeUInt32LE(baseBytes, 16);
+	record.writeUInt32LE(srcBytes, 20);
+	let offset = 24;
+	if (relBytes > 0) record.write(relParent, offset, relBytes, "utf8");
+	record[offset + relBytes] = 0;
+	offset += relBytes + 1;
+	record.write(base, offset, baseBytes, "utf8");
+	record[offset + baseBytes] = 0;
+	offset += baseBytes + 1;
+	if (srcBytes > 0) record.write(src, offset, srcBytes, "utf8");
+	record[offset + srcBytes] = 0;
+	const rc = nativeFilesystem(-22, record);
+	if (rc === undefined) return undefined;
+	return { rc, created: record.readUInt32LE(0) === 1 };
+}
 function nativeRenameNoReplace(source: string, target: string): number | undefined {
 	if (!nativeFilesystem) return undefined;
 	const srcBytes = Buffer.byteLength(source);
@@ -9770,19 +9909,22 @@ async function publishNewFile(temporary: string, target: string, onPublished: ()
 	onPublished();
 	await unlink(temporary);
 }
-function directSyncContent(
-	content: ContentVersion,
-	maxBytes: number,
-): { readonly data?: Uint8Array } | undefined {
-	if (content.byteLength > maxBytes) return undefined;
-	if (content.byteLength === 0) return {};
-	const data = content instanceof Uint8Array ? content : content.pool.readDirect(content.manifest);
-	return data ? { data } : undefined;
+function canWriteContentDirectSync(content: ContentVersion, scratchBytes: number): boolean {
+	if (content.byteLength === 0 || content instanceof Uint8Array) return true;
+	return content.pool.canWriteDirectSync(content.manifest, scratchBytes);
+}
+function writeBufferAllSync(fd: number, data: Uint8Array): void {
+	for (let written = 0; written < data.length; ) {
+		const count = writeSync(fd, data, written, data.length - written);
+		if (!count) throw new Error("content write made no progress");
+		written += count;
+	}
 }
 function writeExclusiveDirectSync(
 	target: string,
 	mode: number | undefined,
-	data: Uint8Array | undefined,
+	content: ContentVersion,
+	scratch: Buffer,
 	options?: {
 		readonly onCreated?: () => void;
 		readonly chmod?: boolean;
@@ -9793,11 +9935,11 @@ function writeExclusiveDirectSync(
 	options?.onCreated?.();
 	let closed = false;
 	try {
-		if (data) {
-			for (let written = 0; written < data.length; ) {
-				const count = writeSync(fd, data, written, data.length - written);
-				if (!count) throw new Error("content write made no progress");
-				written += count;
+		if (content.byteLength > 0) {
+			if (content instanceof Uint8Array) {
+				writeBufferAllSync(fd, content);
+			} else {
+				content.pool.writeDirectSync(content.manifest, (chunk) => writeBufferAllSync(fd, chunk), scratch);
 			}
 		}
 		if (options?.chmod && mode !== undefined) fchmodSync(fd, mode);
@@ -9965,8 +10107,40 @@ async function withCommitLocks<T>(
 				throw error;
 			});
 		};
-		const resolve = () =>
-			mapFilesystem(names, async (name) => {
+		const resolve = async (): Promise<{ readonly leaf: string; readonly queue: string }[]> => {
+			if (view.isNativeFastStat) {
+				const out = new Array<{ readonly leaf: string; readonly queue: string }>(names.length);
+				const resolveSlice = createEventLoopSlice();
+				for (let index = 0; index < names.length; index++) {
+					const yieldResolve = resolveSlice();
+					if (yieldResolve) await yieldResolve;
+					const name = names[index]!;
+					if (symlinkTargets.has(name)) {
+						const parentDir = path.dirname(name);
+						const fastDir = view.realpathOrSelfSync(parentDir);
+						const leaf =
+							fastDir !== undefined
+								? fastDir === parentDir
+									? name
+									: path.join(fastDir, path.basename(name))
+								: await view.realpath(parentDir).then(
+										(dir) => path.join(dir, path.basename(name)),
+										(error) => {
+											if (isMissing(error) || hasErrorCode(error, "ENOTDIR")) return name;
+											throw error;
+										},
+									);
+						const queue = resolveQueueKey(leaf);
+						out[index] = { leaf, queue: typeof queue === "string" ? queue : await queue };
+						continue;
+					}
+					const resolved = resolveQueueKey(name);
+					const queue = typeof resolved === "string" ? resolved : await resolved;
+					out[index] = { leaf: queue, queue };
+				}
+				return out;
+			}
+			return mapFilesystem(names, async (name) => {
 				if (symlinkTargets.has(name)) {
 					const leaf = await view.realpath(path.dirname(name)).then(
 						(dir) => path.join(dir, path.basename(name)),
@@ -9980,6 +10154,7 @@ async function withCommitLocks<T>(
 				const resolved = await resolveQueueKey(name);
 				return { leaf: resolved, queue: resolved };
 			});
+		};
 		const initial = await resolve();
 		const sortedKeys = [...new Set(initial.map((pair) => pair.queue))].sort();
 		const verifyUnchanged = async () => {
@@ -9997,9 +10172,18 @@ async function withCommitLocks<T>(
 			return run();
 		};
 		return await sortedKeys.reduceRight<() => Promise<T>>(
-			(next, key, index) => async () => {
-				if (index > 0 && (await resolveQueueKey(key)) !== key)
-					throw new Error("commit file names changed while waiting");
+			(next, key, index) => () => {
+				if (index > 0) {
+					const resolved = resolveQueueKey(key);
+					if (typeof resolved === "string") {
+						if (resolved !== key) return Promise.reject(new Error("commit file names changed while waiting"));
+						return withFileMutationQueue(key, next);
+					}
+					return resolved.then((actual) => {
+						if (actual !== key) throw new Error("commit file names changed while waiting");
+						return withFileMutationQueue(key, next);
+					});
+				}
 				return withFileMutationQueue(key, next);
 			},
 			apply,
@@ -10075,15 +10259,14 @@ async function materializeWorkspaceTree(
 	const asyncPrimaryFiles: typeof primaryFiles = [];
 	if (process.platform === "linux") {
 		const fsCfg = speculativeConfig().filesystem;
-		const syncDirectMaxBytes = Math.min(fsCfg.chunkBytes, fsCfg.maxReadBytes);
+		const matScratch = Buffer.allocUnsafe(Math.max(1, fsCfg.chunkBytes));
 		const fileSlice = createEventLoopSlice(signal);
 		for (const item of primaryFiles) {
 			const yieldPromise = fileSlice();
 			if (yieldPromise) await yieldPromise;
 			const { target, mode, content } = item;
-			const direct = directSyncContent(content, syncDirectMaxBytes);
-			if (direct !== undefined) {
-				writeExclusiveDirectSync(target, mode, direct.data);
+			if (canWriteContentDirectSync(content, matScratch.length)) {
+				writeExclusiveDirectSync(target, mode, content, matScratch);
 				continue;
 			}
 			asyncPrimaryFiles.push(item);

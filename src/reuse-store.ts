@@ -178,6 +178,12 @@ export class ArtifactCAS {
 	get capturing(): boolean {
 		return !!this.capture.getStore();
 	}
+	currentCapture(): ArtifactReadView | undefined {
+		return this.capture.getStore();
+	}
+	runWithCapture<T>(view: ArtifactReadView, operation: () => Promise<T>): Promise<T> {
+		return this.capture.run(view, operation);
+	}
 	async put(value: string | Uint8Array): Promise<ArtifactReference> {
 		const bytes = Buffer.from(value);
 		const reference = Object.freeze({
@@ -442,10 +448,31 @@ export class ArtifactReadView implements VerifiedArtifactClosure {
 	has(reference: ArtifactReference): boolean {
 		return this.values.get(reference.digest)?.reference.size === reference.size;
 	}
-	readDirect(reference: ArtifactReference): Buffer | undefined {
+	canReadDirectSync(reference: ArtifactReference): boolean {
+		if (this.lifetime.sealed) return false;
+		const entry = this.values.get(reference.digest);
+		return (
+			entry?.reference.size === reference.size &&
+			(entry.image !== undefined || (entry.inMemory === true && entry.object !== undefined))
+		);
+	}
+	readDirect(reference: ArtifactReference): Buffer | undefined;
+	readDirect(reference: ArtifactReference, scratch: Buffer): Uint8Array | undefined;
+	readDirect(reference: ArtifactReference, scratch?: Buffer): Uint8Array | undefined {
 		if (this.lifetime.sealed) return undefined;
 		const entry = this.values.get(reference.digest);
-		return entry?.reference.size === reference.size ? entry.image : undefined;
+		if (!entry || entry.reference.size !== reference.size) return undefined;
+		if (entry.image) return entry.image;
+		if (scratch && entry.inMemory && entry.object && scratch.length >= reference.size) {
+			const fd = entry.object.handle.fd;
+			for (let count = 0; count < reference.size; ) {
+				const n = readSync(fd, scratch, count, reference.size - count, count);
+				if (!n) throw new Error("artifact truncated");
+				count += n;
+			}
+			return scratch.subarray(0, reference.size);
+		}
+		return undefined;
 	}
 	checkBudget(reference: ArtifactReference): void {
 		validateArtifact(reference);

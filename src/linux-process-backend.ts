@@ -200,7 +200,7 @@ import {
 	silentStderrPrototype,
 } from "./provenance-certificate.ts";
 import type { ProvenanceStoreOptions, VerifiedArtifactClosure } from "./reuse-store.ts";
-import { ProvenanceCertificateStore } from "./reuse-store.ts";
+import { ArtifactReadView, ProvenanceCertificateStore } from "./reuse-store.ts";
 import { withPriorityIO } from "./resource-version.ts";
 import { LeaseScope, PendingTasks, RuntimeLifecycleLane, waitForCompletion } from "./runtime-lifecycle.ts";
 import { cause, zeroValidationMetrics, type ResourceValidation } from "./settlement.ts";
@@ -2545,6 +2545,9 @@ export class LinuxProcessReuseBackend {
 				session.inputProofs = undefined;
 				session.inputs = undefined;
 				session.pendingCertificates.clear();
+				const stalePendingArtifacts = session.pendingArtifacts;
+				session.pendingArtifacts = undefined;
+				if (stalePendingArtifacts) void stalePendingArtifacts.dispose().catch(() => undefined);
 				session.rootProbe = undefined;
 				session.outputs.nested.clear();
 				for (const writer of session.ownWriters) session.writers?.delete(writer);
@@ -2570,7 +2573,13 @@ export class LinuxProcessReuseBackend {
 				return true;
 			};
 			const publishPendingCertificates = () => {
-				if (this.disposal || !session.pendingCertificates.size) return;
+				const artifacts = session.pendingArtifacts;
+				session.pendingArtifacts = undefined;
+				if (this.disposal || !session.pendingCertificates.size) {
+					session.pendingCertificates.clear();
+					if (artifacts) void artifacts.dispose().catch(() => undefined);
+					return;
+				}
 				const pending = [...session.pendingCertificates.values()];
 				session.pendingCertificates.clear();
 				const accepted = acceptedReplayTaints();
@@ -2581,16 +2590,21 @@ export class LinuxProcessReuseBackend {
 							.then(async () => {
 								let publishedAny = false;
 								await this.store.withPublication(async () => {
-									for (const { commandKey, certificate } of pending) {
-										if (publishSignal.aborted) break;
-										if (this.unstableCommands.has(commandKey)) continue;
-										if (await this.planner.publishCompleted(certificate, accepted).catch(() => false))
-											publishedAny = true;
-									}
+									const publishBatch = async () => {
+										for (const { commandKey, certificate } of pending) {
+											if (publishSignal.aborted) break;
+											if (this.unstableCommands.has(commandKey)) continue;
+											if (await this.planner.publishCompleted(certificate, accepted).catch(() => false))
+												publishedAny = true;
+										}
+									};
+									if (artifacts) await this.store.artifacts.runWithCapture(artifacts, publishBatch);
+									else await publishBatch();
 								});
 								if (publishedAny) this.syncHeldExecFilter();
 							})
-							.catch(() => undefined),
+							.catch(() => undefined)
+							.finally(() => artifacts?.dispose().catch(() => undefined)),
 					),
 				);
 			};
@@ -3060,6 +3074,7 @@ export class LinuxProcessReuseBackend {
 				Sha256Digest,
 				{ readonly commandKey: string; readonly certificate: ProcessProvenanceCertificate }
 			>(),
+			pendingArtifacts: undefined as ArtifactReadView | undefined,
 			replayedCommands: new Set<string>(),
 			invalidateReplayedCommand: undefined as ((reason: string) => void) | undefined,
 			inputProofs: sharedWalk((key: string) =>
@@ -4839,8 +4854,19 @@ export class LinuxProcessReuseBackend {
 											}
 											if (speculativeConfig().processReuse.persistCompletedCertificates) {
 												const persisted = silentStderrSealed ?? byteStreamSealed ?? sealed;
-												await this.store.artifacts.materialize(referencedArtifacts(persisted));
-												if (!this.unstableCommands.has(commandKey))
+												const refs = referencedArtifacts(persisted);
+												let retained = refs.length === 0;
+												const currentCapture = this.store.artifacts.currentCapture();
+												if (!retained && currentCapture) {
+													const pendingArtifacts = (session.pendingArtifacts ??= new ArtifactReadView(
+														this.store.artifacts,
+														{ maxStoredBytes: this.store.limits.maxBytes, maxOpenChunks: 0 },
+													));
+													retained = await pendingArtifacts
+														.restore(refs, currentCapture, session.signal)
+														.catch(() => false);
+												}
+												if (retained && !this.unstableCommands.has(commandKey))
 													session.pendingCertificates.set(persisted.id, { commandKey, certificate: persisted });
 											}
 										}

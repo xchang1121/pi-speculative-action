@@ -160,12 +160,45 @@ export class ContentChunkPool {
 			),
 		);
 	}
-	readDirect(manifest: ChunkedContentManifest): Buffer | undefined {
+	readDirect(manifest: ChunkedContentManifest): Buffer | undefined;
+	readDirect(manifest: ChunkedContentManifest, scratch: Buffer): Uint8Array | undefined;
+	readDirect(manifest: ChunkedContentManifest, scratch?: Buffer): Uint8Array | undefined {
 		if (this.lifetime.sealed || manifest.chunks.length !== 1) return undefined;
 		const chunk = manifest.chunks[0];
 		if (!chunk) return undefined;
-		const direct = this.artifacts.readDirect(chunk);
+		const direct = scratch ? this.artifacts.readDirect(chunk, scratch) : this.artifacts.readDirect(chunk);
 		return direct && direct.length === manifest.size ? direct : undefined;
+	}
+	canWriteDirectSync(manifest: ChunkedContentManifest, scratchBytes: number): boolean {
+		if (this.lifetime.sealed) return false;
+		const blockBytes = contentBlockBytes(manifest);
+		if (blockBytes > scratchBytes) return false;
+		for (const chunk of manifest.chunks) {
+			if (chunk !== null && !this.artifacts.canReadDirectSync(chunk)) return false;
+		}
+		return true;
+	}
+	writeDirectSync(
+		manifest: ChunkedContentManifest,
+		writeBlock: (data: Uint8Array) => void,
+		scratch: Buffer,
+	): void {
+		const blockBytes = contentBlockBytes(manifest);
+		let remaining = manifest.size;
+		for (let index = 0; index < manifest.chunks.length && remaining > 0; index++) {
+			const chunk = manifest.chunks[index];
+			const size = Math.min(blockBytes, remaining);
+			if (chunk) {
+				const data = this.artifacts.readDirect(chunk, scratch);
+				if (!data || data.length !== size) throw new Error("direct sync chunk unavailable");
+				writeBlock(data);
+			} else {
+				scratch.fill(0, 0, size);
+				writeBlock(scratch.subarray(0, size));
+			}
+			remaining -= size;
+		}
+		if (remaining !== 0) throw new Error("chunked content size mismatch");
 	}
 	read(manifest: ChunkedContentManifest, maxBytes?: number, offset = 0): Promise<Buffer> {
 		const direct = this.readDirect(manifest);

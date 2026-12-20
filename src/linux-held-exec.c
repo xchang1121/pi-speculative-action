@@ -773,6 +773,106 @@ op20_done:;
       errno = ENOSYS;
       value = -1;
 #endif
+    } else if (operation == -22) {
+      /* Root-bound atomic publish: verify every ancestor beneath root_fd with openat2(RESOLVE_NO_SYMLINKS)
+       * and bind renameat2 / mkdirat+fchmod / symlinkat directly to the verified parent_fd. */
+      uint32_t hdr[6];
+      if (length < 27)
+        return NULL;
+      memcpy(hdr, bytes, sizeof(hdr));
+      int32_t root_fd = (int32_t)le32toh(hdr[0]);
+      uint32_t op = le32toh(hdr[1]);
+      uint32_t mode = le32toh(hdr[2]);
+      uint32_t rel_len = le32toh(hdr[3]);
+      uint32_t base_len = le32toh(hdr[4]);
+      uint32_t src_len = le32toh(hdr[5]);
+      size_t need = 24 + (size_t)rel_len + 1 + (size_t)base_len + 1 + (size_t)src_len + 1;
+      if (base_len == 0 || need > length)
+        return NULL;
+      const char *rel_parent = (const char *)bytes + 24;
+      const char *base = rel_parent + rel_len + 1;
+      const char *src = base + base_len + 1;
+      if (rel_parent[rel_len] != '\0' || base[base_len] != '\0' || src[src_len] != '\0' ||
+          strnlen(rel_parent, rel_len) != rel_len || strnlen(base, base_len) != base_len ||
+          strnlen(src, src_len) != src_len || memchr(base, '/', base_len) != NULL ||
+          (base_len == 1 && base[0] == '.') ||
+          (base_len == 2 && base[0] == '.' && base[1] == '.'))
+        return NULL;
+      uint32_t created_flag = 0;
+      memcpy(bytes, &created_flag, sizeof(created_flag));
+      int parent_fd = root_fd;
+      if (rel_len > 0) {
+        struct open_how how = {
+            .flags = O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC,
+            .resolve = RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS,
+        };
+        parent_fd = openat2_retry(root_fd, rel_parent, &how);
+      }
+      if (parent_fd < 0) {
+        value = -1;
+      } else {
+        int err = 0;
+        if (op == 0) {
+          if (src_len == 0) {
+            err = EINVAL;
+          } else {
+#ifdef RENAME_NOREPLACE
+            if (renameat2(AT_FDCWD, src, parent_fd, base, RENAME_NOREPLACE) < 0)
+              err = errno ? errno : EIO;
+#else
+            err = ENOSYS;
+#endif
+          }
+        } else if (op == 1) {
+          struct stat st;
+          if (src_len == 0) {
+            err = EINVAL;
+          } else if (fstatat(parent_fd, base, &st, AT_SYMLINK_NOFOLLOW) == 0) {
+            if (S_ISLNK(st.st_mode))
+              err = ELOOP;
+            else if (!S_ISREG(st.st_mode))
+              err = EINVAL;
+          } else if (errno != ENOENT) {
+            err = errno ? errno : EIO;
+          }
+          if (!err && renameat2(AT_FDCWD, src, parent_fd, base, 0) < 0)
+            err = errno ? errno : EIO;
+        } else if (op == 2) {
+          mode_t perm = (mode_t)(mode & 0777U);
+          if (mkdirat(parent_fd, base, perm) < 0) {
+            err = errno ? errno : EIO;
+          } else {
+            created_flag = htole32(1U);
+            memcpy(bytes, &created_flag, sizeof(created_flag));
+            if (mode & 0x10000U) {
+              int dfd = openat(parent_fd, base, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+              if (dfd < 0) {
+                err = errno ? errno : EIO;
+              } else {
+                if (fchmod(dfd, perm) < 0)
+                  err = errno ? errno : EIO;
+                close(dfd);
+              }
+            }
+          }
+        } else if (op == 3) {
+          if (src_len == 0) {
+            err = EINVAL;
+          } else if (symlinkat(src, parent_fd, base) < 0) {
+            err = errno ? errno : EIO;
+          }
+        } else {
+          err = EINVAL;
+        }
+        if (rel_len > 0)
+          close(parent_fd);
+        if (err) {
+          errno = err;
+          value = -1;
+        } else {
+          value = 0;
+        }
+      }
     } else if (operation == -15) {
       if (length <= sizeof(struct pi_domain_packet) ||
           strnlen((char *)bytes + sizeof(struct pi_domain_packet),
