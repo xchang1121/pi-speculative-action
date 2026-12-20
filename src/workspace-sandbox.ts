@@ -8949,6 +8949,7 @@ async function createWorkspaceTransactionDriver(
 		Promise<{ readonly file: VerifiedFileCapture; readonly cached?: VerifiedContentEntry } | undefined>
 	>();
 	let verifiedVersionBytes = 0;
+	let verifiedDigestCount = 0;
 	const touchVerifiedEntry = (key: string): VerifiedVersionEntry | undefined => {
 		const hit = verifiedVersions.get(key);
 		if (!hit) return undefined;
@@ -8960,37 +8961,47 @@ async function createWorkspaceTransactionDriver(
 		const hit = touchVerifiedEntry(key);
 		return hit?.kind === "content" ? hit : undefined;
 	};
-	const evictVerifiedOverflow = (extraBytes: number, budget: number): void => {
-		const maxEntries = speculativeConfig().filesystem.maxDigestEntries;
-		while ((verifiedVersionBytes + extraBytes > budget || verifiedVersions.size >= maxEntries) && verifiedVersions.size > 0) {
+	const putCachedVersion = (key: string, file: VerifiedFileCapture): VerifiedContentEntry | undefined => {
+		const budget = speculativeConfig().filesystem.maxTreeBytes;
+		const bytes = contentMemory(file.content);
+		if (bytes > budget) return undefined;
+		const prev = verifiedVersions.get(key);
+		if (prev) {
+			verifiedVersionBytes -= prev.bytes;
+			if (prev.kind === "digest") verifiedDigestCount--;
+			verifiedVersions.delete(key);
+		}
+		while (verifiedVersionBytes + bytes > budget && verifiedVersions.size > 0) {
 			const oldest = verifiedVersions.entries().next().value;
 			if (!oldest) break;
 			verifiedVersions.delete(oldest[0]);
 			verifiedVersionBytes -= oldest[1].bytes;
+			if (oldest[1].kind === "digest") verifiedDigestCount--;
 		}
-	};
-	const putCachedVersion = (key: string, file: VerifiedFileCapture): VerifiedContentEntry | undefined => {
-		const budget = speculativeConfig().filesystem.maxTreeBytes;
-		const bytes = contentMemory(file.content);
-		if (bytes > budget || speculativeConfig().filesystem.maxDigestEntries <= 0) return undefined;
-		const prev = verifiedVersions.get(key);
-		if (prev) {
-			verifiedVersionBytes -= prev.bytes;
-			verifiedVersions.delete(key);
-		}
-		evictVerifiedOverflow(bytes, budget);
 		const stored: VerifiedContentEntry = { kind: "content", file, bytes };
 		verifiedVersions.set(key, stored);
 		verifiedVersionBytes += bytes;
 		return stored;
 	};
 	const putCachedDigest = (key: string, digest: Sha256Digest): void => {
-		if (speculativeConfig().filesystem.maxDigestEntries <= 0) return;
+		const maxEntries = speculativeConfig().filesystem.maxDigestEntries;
+		if (maxEntries <= 0) return;
 		const existing = verifiedVersions.get(key);
 		if (existing?.kind === "content") return;
-		if (existing) verifiedVersions.delete(key);
-		evictVerifiedOverflow(0, speculativeConfig().filesystem.maxTreeBytes);
+		if (existing) {
+			verifiedVersions.delete(key);
+			verifiedDigestCount--;
+		}
+		if (verifiedDigestCount >= maxEntries) {
+			for (const [entryKey, entry] of verifiedVersions) {
+				if (entry.kind !== "digest") continue;
+				verifiedVersions.delete(entryKey);
+				verifiedDigestCount--;
+				if (verifiedDigestCount < maxEntries) break;
+			}
+		}
 		verifiedVersions.set(key, { kind: "digest", digest, bytes: 0 });
+		verifiedDigestCount++;
 	};
 	const captureVerifiedFile = (
 		resource: string,
@@ -10103,6 +10114,7 @@ async function createWorkspaceTransactionDriver(
 			verifiedVersions.clear();
 			inflightVerifiedReads.clear();
 			verifiedVersionBytes = 0;
+			verifiedDigestCount = 0;
 			versions = {
 				snapshot: Object.freeze({ root: sandboxRoot, entries: new Map(), complete: false }),
 				files: new Map(),
