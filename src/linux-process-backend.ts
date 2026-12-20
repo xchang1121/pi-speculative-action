@@ -4816,7 +4816,7 @@ export class LinuxProcessReuseBackend {
 							stage = "workspace_effects";
 							const effects = delta.observationOnly
 								? undefined
-								: diffWorkspaceStructures(before, after, delta.changes, session.projection);
+								: diffWorkspaceStructures(before, after, delta.changes, session.projection, delta.structureChanges);
 							stage = "dependencies";
 							const ownTracedPids = new Set(own.pids ?? []);
 							const sources = evidenceSources([...(own.descendants ?? []), ...proofOwners]).filter(
@@ -6226,7 +6226,13 @@ async function sealSessionEvidence(
 		markSessionUnadoptable(session, `top_capture:${capture.reason}`);
 		return [];
 	}
-	const effects = diffWorkspaceStructures(capture.before, capture.after, capture.changes, session.projection);
+	const effects = diffWorkspaceStructures(
+		capture.before,
+		capture.after,
+		capture.changes,
+		session.projection,
+		capture.structureChanges,
+	);
 	if (!effects.complete) {
 		markSessionUnadoptable(session, `top_effects:${effects.reason ?? "incomplete"}`);
 		throw new Error(`top-level workspace effects are incomplete: ${effects.reason ?? "unknown"}`);

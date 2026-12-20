@@ -313,6 +313,8 @@ export type WorkspaceTransactionDelta =
 			readonly changes: readonly WorkspaceRegularDelta[];
 			readonly before: WorkspaceStructureSnapshot;
 			readonly after: WorkspaceStructureSnapshot;
+			/** Non-root relative paths whose structure entry differs between `before` and `after`. */
+			readonly structureChanges?: readonly string[];
 			/** Raw workspace-relative paths resolved through single-assignment created symlinks, with intermediate baseline symlinks. */
 			readonly resolvedTargets?: ReadonlyMap<string, WorkspaceResolvedTarget>;
 			/** Release retained immutable pre-image references once sealing/dependency capture completes. */
@@ -325,6 +327,7 @@ export type WorkspaceTransactionDelta =
 			readonly changes: readonly [];
 			readonly before: WorkspaceStructureSnapshot;
 			readonly after: WorkspaceStructureSnapshot;
+			readonly structureChanges?: readonly [];
 			readonly resolvedTargets?: ReadonlyMap<string, WorkspaceResolvedTarget>;
 			readonly release?: () => void;
 	  }
@@ -1076,30 +1079,20 @@ export function workspaceStructureSnapshot(
 	complete: boolean,
 	internalLinks?: ReadonlyMap<string, number>,
 	allowExternalLinks = false,
+	onUpdated?: (name: string) => void,
 ): WorkspaceStructureSnapshot {
 	let mutableEntries: LayeredMap<string, WorkspaceStructureEntry> | undefined;
-	const objects = new Map<string, string[]>();
-	for (const [name, entry] of entries)
-		if (entry.kind === "file" && entry.object) {
-			const aliases = objects.get(entry.object) ?? [];
-			aliases.push(name);
-			objects.set(entry.object, aliases);
-		}
-	for (const [object, names] of objects) {
+	const objects = new Map<string, [string, Extract<WorkspaceStructureEntry, { readonly kind: "file" }>][]>();
+	for (const [name, entry] of entries) {
+		if (entry.kind !== "file" || !entry.object) continue;
+		const group = objects.get(entry.object);
+		if (group) group.push([name, entry]);
+		else objects.set(entry.object, [[name, entry]]);
+	}
+	for (const [object, group] of objects) {
 		// A FUSE overlay reports each name's own link count: one below the names found sharing its object is stale, not a hidden name.
-		const links = Math.max(
-			...names.map(
-				(name) =>
-					(
-						entries.get(name) as Extract<
-							WorkspaceStructureEntry,
-							{
-								kind: "file";
-							}
-						>
-					).links,
-			),
-		);
+		let links = 0;
+		for (const [, entry] of group) if (entry.links > links) links = entry.links;
 		const internal = internalLinks?.get(object) ?? 0;
 		const effectiveLinks = links - internal;
 		if (effectiveLinks < 1) {
@@ -1107,22 +1100,30 @@ export function workspaceStructureSnapshot(
 			continue;
 		}
 		if (effectiveLinks < 2 && internal === 0) continue;
-		const closedAliases = effectiveLinks === names.length;
-		if (!closedAliases && (!allowExternalLinks || effectiveLinks < names.length)) complete = false;
+		const closedAliases = effectiveLinks === group.length;
+		if (!closedAliases && (!allowExternalLinks || effectiveLinks < group.length)) complete = false;
 		const aliases =
-			effectiveLinks > 1 && closedAliases ? Object.freeze(names.map((name) => path.join(root, name)).sort()) : undefined;
-		for (const name of names) {
-			const entry = entries.get(name)! as Extract<
-				WorkspaceStructureEntry,
-				{
-					kind: "file";
-				}
-			>;
+			effectiveLinks > 1 && closedAliases
+				? Object.freeze(group.map(([name]) => path.join(root, name)).sort())
+				: undefined;
+		for (const [name, entry] of group) {
+			const nextLinks = internal > 0 ? effectiveLinks : entry.links;
+			const nextAliases = aliases ?? entry.aliases;
+			if (
+				nextLinks === entry.links &&
+				(nextAliases === entry.aliases ||
+					(nextAliases !== undefined &&
+						entry.aliases !== undefined &&
+						nextAliases.length === entry.aliases.length &&
+						nextAliases.every((alias, idx) => alias === entry.aliases![idx])))
+			)
+				continue;
 			(mutableEntries ??= LayeredMap.fork(entries)).set(name, {
 				...entry,
 				...(internal > 0 ? { links: effectiveLinks } : {}),
 				...(aliases ? { aliases } : {}),
 			});
+			onUpdated?.(name);
 		}
 	}
 	return Object.freeze({ root, entries: mutableEntries ? mutableEntries.compact() : entries, complete });
@@ -1228,12 +1229,14 @@ export function diffWorkspaceStructures(
 	after: WorkspaceStructureSnapshot,
 	deltas: readonly WorkspaceRegularDelta[],
 	projection: ExecutionPathProjection,
+	knownChanges?: readonly string[],
 ): WorkspaceTransactionDiff {
 	if (!before.complete || !after.complete) return { effects: [], complete: false, reason: "snapshot_limit" };
 	if (before === after && deltas.length === 0) return { effects: Object.freeze([]), complete: true };
 	const rootReason = changedRootMetadata(before.entries.get(""), after.entries.get(""));
 	if (rootReason) return { effects: [], complete: false, reason: rootReason };
 	const byPath = new Map<string, WorkspaceRegularDelta>();
+	const neededObjects = new Set<string>();
 	for (const delta of deltas) {
 		const relativePath = path.normalize(delta.relativePath);
 		if (
@@ -1254,31 +1257,28 @@ export function diffWorkspaceStructures(
 				reason: `duplicate_delta:${delta.relativePath}`,
 			};
 		byPath.set(relativePath, delta);
+		const current = after.entries.get(relativePath);
+		if (current?.kind === "file" && current.object) neededObjects.add(current.object);
 	}
 	const effects: WorkspaceTransactionEffect[] = [];
 	const changedNames = new Set<string>(byPath.keys());
-	if (before !== after && before.entries !== after.entries) {
-		const candidateKeys = LayeredMap.diffKeys(before.entries, after.entries);
-		if (candidateKeys) {
-			for (const name of candidateKeys) {
-				if (name && before.entries.get(name) !== after.entries.get(name)) changedNames.add(name);
-			}
-		} else {
-			for (const [name, entry] of after.entries) {
-				if (name && before.entries.get(name) !== entry) changedNames.add(name);
-			}
-			for (const name of before.entries.keys()) {
-				if (name && !after.entries.has(name)) changedNames.add(name);
-			}
+	if (knownChanges !== undefined) {
+		for (const name of knownChanges) {
+			if (name && before.entries.get(name) !== after.entries.get(name)) changedNames.add(name);
 		}
+	} else {
+		forEachStructureDiff(before.entries, after.entries, (name) => {
+			if (name) changedNames.add(name);
+		});
 	}
+	if (changedNames.size === 0) return { effects: Object.freeze([]), complete: true };
 	const names = [...changedNames].sort();
 	const buildAnchors = (snapshot: WorkspaceStructureSnapshot) => {
 		const result = new Map<string, string>();
-		for (const name of [...snapshot.entries.keys()].sort()) {
-			if (!name) continue;
-			const entry = snapshot.entries.get(name);
-			if (entry?.kind === "file" && entry.object && !result.has(entry.object)) result.set(entry.object, name);
+		for (const [name, entry] of snapshot.entries) {
+			if (!name || entry.kind !== "file" || !entry.object || !neededObjects.has(entry.object)) continue;
+			const prev = result.get(entry.object);
+			if (prev === undefined || name < prev) result.set(entry.object, name);
 		}
 		return result;
 	};
@@ -2294,24 +2294,55 @@ interface StructureTransitions {
 	readonly paths: readonly string[];
 	readonly directories: ReadonlySet<string>;
 	readonly symlinks: ReadonlySet<string>;
+	readonly changed: readonly string[];
 }
 const EMPTY_STRING_SET: ReadonlySet<string> = new Set();
+function forEachStructureDiff(
+	before: ReadonlyMap<string, WorkspaceStructureEntry>,
+	after: ReadonlyMap<string, WorkspaceStructureEntry>,
+	visit: (
+		relativePath: string,
+		previous: WorkspaceStructureEntry | undefined,
+		current: WorkspaceStructureEntry | undefined,
+	) => boolean | void,
+	skipRightOnly = false,
+): boolean {
+	if (before === after) return true;
+	const candidateKeys = LayeredMap.diffKeys(before, after);
+	if (candidateKeys) {
+		for (const relativePath of candidateKeys) {
+			const previous = before.get(relativePath);
+			const current = after.get(relativePath);
+			if (previous !== current && visit(relativePath, previous, current) === false) return false;
+		}
+		return true;
+	}
+	for (const [relativePath, previous] of before) {
+		const current = after.get(relativePath);
+		if (previous !== current && visit(relativePath, previous, current) === false) return false;
+	}
+	if (!skipRightOnly) {
+		for (const [relativePath, current] of after) {
+			if (!before.has(relativePath) && visit(relativePath, undefined, current) === false) return false;
+		}
+	}
+	return true;
+}
 function collectStructureTransitions(
 	before: WorkspaceStructureSnapshot,
 	after: WorkspaceStructureSnapshot,
 ): StructureTransitions {
 	if (!before.complete || !after.complete) throw new Error("workspace_structure_limit");
-	if (before.entries === after.entries) return { paths: [], directories: EMPTY_STRING_SET, symlinks: EMPTY_STRING_SET };
+	if (before.entries === after.entries)
+		return { paths: [], directories: EMPTY_STRING_SET, symlinks: EMPTY_STRING_SET, changed: [] };
 	const paths: string[] = [];
+	const changed: string[] = [];
 	const directories = new Set<string>();
 	const symlinks = new Set<string>();
 	let unsupported: string | undefined;
-	const inspect = (
-		relativePath: string,
-		previous: WorkspaceStructureEntry | undefined,
-		current: WorkspaceStructureEntry | undefined,
-	) => {
-		if (previous === current || sameStructureEntry(previous, current, "change")) return;
+	forEachStructureDiff(before.entries, after.entries, (relativePath, previous, current) => {
+		if (relativePath) changed.push(relativePath);
+		if (sameStructureEntry(previous, current, "change")) return;
 		if (!relativePath) {
 			directories.add("");
 			return;
@@ -2327,26 +2358,10 @@ function collectStructureTransitions(
 		if (kind === "file") paths.push(relativePath);
 		else if (kind === "directory") directories.add(relativePath);
 		else symlinks.add(relativePath);
-	};
-	const candidateKeys = LayeredMap.diffKeys(before.entries, after.entries);
-	if (candidateKeys) {
-		for (const relativePath of candidateKeys) {
-			inspect(relativePath, before.entries.get(relativePath), after.entries.get(relativePath));
-		}
-	} else {
-		for (const [relativePath, previous] of before.entries) inspect(relativePath, previous, after.entries.get(relativePath));
-		for (const [relativePath, current] of after.entries)
-			if (!before.entries.has(relativePath)) inspect(relativePath, undefined, current);
-	}
+	});
 	if (unsupported !== undefined) throw new Error(`unsupported_workspace_transition:${unsupported}`);
 	paths.sort();
-	return { paths: Object.freeze(paths), directories, symlinks };
-}
-function regularStructureTransitions(
-	before: WorkspaceStructureSnapshot,
-	after: WorkspaceStructureSnapshot,
-): readonly string[] {
-	return collectStructureTransitions(before, after).paths;
+	return { paths: Object.freeze(paths), directories, symlinks, changed: Object.freeze(changed) };
 }
 /** Advance a component-by-component POSIX path walk across one symlink target without normalizing `..` first. */
 export function expandPosixSymlink(pending: string[], target: string, current: string): string {
@@ -2505,21 +2520,12 @@ function sameWorkspaceChangeSnapshot(
 	right: WorkspaceStructureSnapshot,
 ): boolean {
 	if (!left.complete || !right.complete || left.entries.size !== right.entries.size) return false;
-	if (left.entries === right.entries) return true;
-	const candidateKeys = LayeredMap.diffKeys(left.entries, right.entries);
-	if (candidateKeys) {
-		for (const relativePath of candidateKeys) {
-			const entry = left.entries.get(relativePath);
-			const other = right.entries.get(relativePath);
-			if (entry !== other && !sameStructureEntry(entry, other, "change")) return false;
-		}
-		return true;
-	}
-	for (const [relativePath, entry] of left.entries) {
-		const other = right.entries.get(relativePath);
-		if (entry !== other && !sameStructureEntry(entry, other, "change")) return false;
-	}
-	return true;
+	return forEachStructureDiff(
+		left.entries,
+		right.entries,
+		(_relativePath, entry, other) => sameStructureEntry(entry, other, "change"),
+		true,
+	);
 }
 const MOUNT_ATIME_STRICT = 0;
 const MOUNT_ATIME_NONE = 1;
@@ -6463,8 +6469,8 @@ async function captureWorkspaceChanges(
 	before: WorkspaceStructureSnapshot,
 ): Promise<readonly SandboxWorkspaceChange[]> {
 	const after = await workspace.structure.capture();
-	const transitions = regularStructureTransitions(before, after);
-	const deltas = (await collectSandboxChanges(workspace, transitions)).map(
+	const transitions = collectStructureTransitions(before, after);
+	const deltas = (await collectSandboxChanges(workspace, transitions.paths)).map(
 		({ resource: relativePath, ...change }) => ({ ...change, relativePath }),
 	);
 	const effects = diffWorkspaceStructures(
@@ -6475,6 +6481,7 @@ async function captureWorkspaceChanges(
 			sourceRoot: workspace.sourceRoot,
 			workspaceRoot: workspace.sandboxRoot,
 		}),
+		transitions.changed,
 	);
 	if (!sameWorkspaceChangeSnapshot(after, await workspace.structure.capture()))
 		throw new Error("workspace changed while capturing effects");
@@ -8867,9 +8874,7 @@ async function createWorkspaceTransactionDriver(
 					fenced,
 					finishStartedAt,
 					capturedAt: Date.now(),
-					paths: transitions.paths,
-					changedDirs: transitions.directories,
-					changedSymlinks: transitions.symlinks,
+					transitions,
 				};
 			} catch (error) {
 				return {
@@ -8885,7 +8890,9 @@ async function createWorkspaceTransactionDriver(
 				reason: settled.reason,
 				before: settled.before,
 			};
-		const { after, capturedAt, paths, changedDirs, changedSymlinks } = settled;
+		const { after, capturedAt } = settled;
+		const { paths, directories: changedDirs, symlinks: changedSymlinks, changed: structureChanges } =
+			settled.transitions;
 		const before = capture.before!;
 		const incomplete = (reason: string): WorkspaceTransactionDelta => ({
 			complete: false,
@@ -8957,40 +8964,37 @@ async function createWorkspaceTransactionDriver(
 		};
 		const resolvedTargets = new Map<string, WorkspaceResolvedTarget>();
 		const resolvedTargetField = () => (resolvedTargets.size ? { resolvedTargets } : {});
+		const completeDelta = (
+			changes: readonly WorkspaceRegularDelta[],
+			resultAfter: WorkspaceStructureSnapshot,
+			changesList: readonly string[],
+		): WorkspaceTransactionDelta => ({
+			complete: true,
+			changes,
+			before,
+			after: resultAfter,
+			structureChanges: changesList,
+			...resolvedTargetField(),
+			release: () => capture.retainedVersions.clear(),
+		});
+		const observationOnlyDelta = (): WorkspaceTransactionDelta => ({
+			complete: true,
+			observationOnly: true,
+			hasWrites: true,
+			changes: [],
+			before,
+			after: before,
+			structureChanges: [],
+			...resolvedTargetField(),
+			release: () => capture.retainedVersions.clear(),
+		});
 		// An exclusive (or proven zero-foreign-writer) interval owns the full `after` snapshot directly.
 		const finishExclusive = async (skipContent: boolean): Promise<WorkspaceTransactionDelta> => {
-			if (!paths.length && !changedDirs.size && !changedSymlinks.size) {
-				return {
-					complete: true,
-					changes: [],
-					before,
-					after,
-					...resolvedTargetField(),
-					release: () => capture.retainedVersions.clear(),
-				};
-			}
-			if (skipContent) {
-				return {
-					complete: true,
-					observationOnly: true,
-					hasWrites: true,
-					changes: [],
-					before,
-					after: before,
-					...resolvedTargetField(),
-					release: () => capture.retainedVersions.clear(),
-				};
-			}
+			if (!paths.length && !changedDirs.size && !changedSymlinks.size)
+				return completeDelta([], after, structureChanges);
+			if (skipContent) return observationOnlyDelta();
 			const captured = await captureRegularDeltas(paths);
-			if (typeof captured === "string") return incomplete(captured);
-			return {
-				complete: true,
-				changes: captured,
-				before,
-				after,
-				...resolvedTargetField(),
-				release: () => capture.retainedVersions.clear(),
-			};
+			return typeof captured === "string" ? incomplete(captured) : completeDelta(captured, after, structureChanges);
 		};
 		if (capture.status === "exclusive") {
 			const hasChanges = paths.length > 0 || changedDirs.size > 0 || changedSymlinks.size > 0;
@@ -9562,28 +9566,8 @@ async function createWorkspaceTransactionDriver(
 						: "overlapping_workspace_input",
 				);
 		}
-		if (!hasOwnedWrites) {
-			return {
-				complete: true,
-				changes: [],
-				before,
-				after: before,
-				...resolvedTargetField(),
-				release: () => capture.retainedVersions.clear(),
-			};
-		}
-		if (owned.skipContent) {
-			return {
-				complete: true,
-				observationOnly: true,
-				hasWrites: true,
-				changes: [],
-				before,
-				after: before,
-				...resolvedTargetField(),
-				release: () => capture.retainedVersions.clear(),
-			};
-		}
+		if (!hasOwnedWrites) return completeDelta([], before, []);
+		if (owned.skipContent) return observationOnlyDelta();
 		const captured = await captureRegularDeltas(ownFiles);
 		if (typeof captured === "string") return incomplete(captured);
 		const entries = LayeredMap.fork(before.entries);
@@ -9591,11 +9575,13 @@ async function createWorkspaceTransactionDriver(
 		const touchAlias = (item: WorkspaceStructureEntry | undefined) => {
 			if (item?.kind === "file" && (item.links > 1 || Boolean(item.aliases?.length))) aliasesTouched = true;
 		};
+		const projectedChanges = new Set<string>();
 		// Project the exact same owned structural set proved above; everything else stays at `before`.
 		for (const name of projectedNames) {
 			const previous = before.entries.get(name);
 			const entry = after.entries.get(name);
 			if (previous === entry) continue;
+			if (name) projectedChanges.add(name);
 			touchAlias(previous);
 			touchAlias(entry);
 			if (entry) entries.set(name, entry);
@@ -9603,16 +9589,11 @@ async function createWorkspaceTransactionDriver(
 		}
 		const compacted = entries.compact();
 		const nextAfter = aliasesTouched
-			? workspaceStructureSnapshot(after.root, compacted, after.complete, undefined, Boolean(workspace.liveLower))
+			? workspaceStructureSnapshot(after.root, compacted, after.complete, undefined, Boolean(workspace.liveLower), (name) => {
+					if (name) projectedChanges.add(name);
+				})
 			: Object.freeze({ root: after.root, entries: compacted, complete: after.complete });
-		return {
-			complete: true,
-			changes: captured,
-			before,
-			after: nextAfter,
-			...resolvedTargetField(),
-			release: () => capture.retainedVersions.clear(),
-		};
+		return completeDelta(captured, nextAfter, [...projectedChanges]);
 	}
 	async function captureBefore(overlapped = false, eager = !overlapped): Promise<{
 		readonly versions: WorkspaceContentSnapshot;
@@ -9625,8 +9606,8 @@ async function createWorkspaceTransactionDriver(
 			later: WorkspaceStructureSnapshot,
 			startedAt: number,
 		) => {
-			const racing = regularStructureTransitions(earlier, later);
-			regularStructureTransitions(versions.snapshot, later);
+			const racing = collectStructureTransitions(earlier, later).paths;
+			collectStructureTransitions(versions.snapshot, later);
 			fencedMode = "none";
 			versions = await retain(later, false);
 			return { versions, racing, startedAt, fenced: false };
@@ -9645,7 +9626,7 @@ async function createWorkspaceTransactionDriver(
 					if (overlapped) return await settleOverlapped(current, checkpoint, currentAt);
 					continue;
 				}
-				regularStructureTransitions(versions.snapshot, checkpoint);
+				collectStructureTransitions(versions.snapshot, checkpoint);
 				fencedMode = "none";
 				versions = await retain(checkpoint, eager);
 				const verified = await captureStructure();
