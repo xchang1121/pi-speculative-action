@@ -7516,10 +7516,6 @@ async function captureDependencies(
 			new Set(remainingHostPaths.map((item) => item.physical)),
 			privateBefore,
 		);
-		const captureHost = (
-			item: { readonly physical: string; readonly role: DependencyRole; readonly listed: boolean },
-			info: BigIntStats | undefined,
-		) => captureHostObjectDependency(item.physical, slash(item.physical), item.role, item.listed, info, hostReads);
 		const qualified = await mapFilesystem(
 			remainingHostPaths,
 			async (item) => {
@@ -7566,26 +7562,6 @@ async function captureDependencies(
 							};
 						}
 					}
-					if (captureSince !== undefined && !objectCache.has(cacheKey)) {
-						const raw = captureHost(item, current.entry.info);
-						let created!: NonNullable<ReturnType<SessionHostWalkCache["get"]>>;
-						created = raw.then(
-							(dep) => {
-								if (!dep) {
-									if (objectCache.get(cacheKey) === created) objectCache.delete(cacheKey);
-									return undefined;
-								}
-								return { value: dep, info: current.entry.info, chain: current.chain, since: captureSince };
-							},
-							() => {
-								if (objectCache.get(cacheKey) === created) objectCache.delete(cacheKey);
-								return undefined;
-							},
-						);
-						objectCache.set(cacheKey, created);
-						const dep = await raw;
-						return { item, kind: "created" as const, value: dep && [dep] };
-					}
 					return { item, kind: "miss" as const, cacheKey, current };
 				} catch (error) {
 					return { item, kind: "error" as const, error };
@@ -7599,7 +7575,9 @@ async function captureDependencies(
 			Map<string, { readonly dev: bigint; readonly ino: bigint; contents: boolean; atime: boolean }>
 		>();
 		const checkSinceOf = (cachedSince: bigint): bigint =>
-			captureSince !== undefined && captureSince < cachedSince ? captureSince : cachedSince;
+			!continuity.allowLocalHostRecapture && captureSince !== undefined && captureSince <= cachedSince
+				? captureSince
+				: cachedSince;
 		for (const entry of qualified) {
 			if (entry.kind !== "cached_candidate" || !entry.chainMatch || !entry.leafMatch) continue;
 			const sinceKey = checkSinceOf(entry.cached.since);
@@ -7668,15 +7646,29 @@ async function captureDependencies(
 				}
 			}
 		}
+		const captureHost = (
+			item: { readonly physical: string; readonly role: DependencyRole; readonly listed: boolean },
+			info: BigIntStats | undefined,
+		) => captureHostObjectDependency(item.physical, slash(item.physical), item.role, item.listed, info, hostReads);
 		const resolvedHost = await mapFilesystem(preparedHost, async (entry) => {
 			if (entry.kind === "error") return { physical: entry.item.physical, error: entry.error };
 			if (entry.kind === "private")
 				return { physical: entry.item.physical, fromPrivate: true as const, value: entry.value };
-			if (entry.kind === "direct" || entry.kind === "cached_hit" || entry.kind === "created")
+			if (entry.kind === "direct" || entry.kind === "cached_hit")
 				return { physical: entry.item.physical, fromPrivate: false as const, value: entry.value };
 			if (entry.kind === "cached_miss" && !continuity.allowLocalHostRecapture)
 				return { physical: entry.item.physical, discontinuity: entry.discontinuity };
 			try {
+				if (entry.kind === "miss" && captureSince !== undefined && !objectCache.has(entry.cacheKey)) {
+					const created = captureHost(entry.item, entry.current.entry.info).then((dep) =>
+						dep
+							? { value: dep, info: entry.current.entry.info, chain: entry.current.chain, since: captureSince }
+							: undefined,
+					);
+					objectCache.set(entry.cacheKey, created);
+					const res = await created;
+					return { physical: entry.item.physical, fromPrivate: false as const, value: res && [res.value] };
+				}
 				const dep = await captureHost(entry.item, entry.current.entry.info);
 				return { physical: entry.item.physical, fromPrivate: false as const, value: dep && [dep] };
 			} catch (error) {
