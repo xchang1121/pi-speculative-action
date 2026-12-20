@@ -1300,11 +1300,6 @@ export interface TraceTailIndex {
 	readonly parents: ReadonlyMap<number, number>;
 	readonly replaced: ReadonlySet<number>;
 }
-export interface LiveStatRecord {
-	readonly path: string;
-	readonly follow: boolean;
-	readonly stat: StatObservation;
-}
 export interface TraceTail extends AsyncDisposable {
 	readonly version: number;
 	readonly writes: readonly TracedWrite[];
@@ -1316,7 +1311,6 @@ export interface TraceTail extends AsyncDisposable {
 	readonly metadataChangedPaths?: ReadonlySet<string>;
 	readonly liveStats?: ReadonlyMap<string, StatObservation>;
 	readonly liveStatsByPath?: ReadonlyMap<string, ReadonlySet<string>>;
-	readonly liveStatLog?: readonly LiveStatRecord[];
 	readonly readPaths?: ReadonlySet<string>;
 	readonly listedPaths?: ReadonlySet<string>;
 	readonly writtenPaths?: ReadonlySet<string>;
@@ -1541,7 +1535,6 @@ export function traceTail(
 	const listedPaths = new Set<string>();
 	const liveStats = new Map<string, StatObservation>();
 	const liveStatsByPath = new Map<string, Set<string>>();
-	const liveStatLog: LiveStatRecord[] = [];
 	const selfRelatimeKeys = new Set<string>();
 	const metadataChangedPaths = new Set<string>();
 	const clearPathStats = (target: string) => {
@@ -1829,7 +1822,6 @@ export function traceTail(
 						let keys = liveStatsByPath.get(target);
 						if (!keys) liveStatsByPath.set(target, (keys = new Set()));
 						keys.add(statKey);
-						if (prev === undefined) liveStatLog.push({ path: target, follow, stat: record.stat });
 					}
 				}
 			}
@@ -1916,7 +1908,6 @@ export function traceTail(
 		metadataChangedPaths,
 		liveStats,
 		liveStatsByPath,
-		liveStatLog,
 		readPaths,
 		listedPaths,
 		writtenPaths,
@@ -1967,7 +1958,6 @@ export function traceTail(
 			pending.clear();
 			liveStats.clear();
 			liveStatsByPath.clear();
-			liveStatLog.length = 0;
 			selfRelatimeKeys.clear();
 		},
 	};

@@ -757,66 +757,60 @@ export function describeStaleDependency(
 ): string {
 	let mode: string;
 	let fields = "";
-	let mismatch: string;
+	let mismatch = "mismatch";
 	switch (expected.kind) {
 		case "directory":
 			mode = expected.entriesDigest !== undefined ? "listing" : "lookup";
-			mismatch = !observed
-				? "absent"
-				: observed.kind !== "directory"
-					? `kind:${observed.kind}`
-					: expected.entriesDigest !== observed.entriesDigest
-						? "entries"
-						: "metadata";
+			if (observed)
+				mismatch =
+					observed.kind !== "directory"
+						? `kind:${observed.kind}`
+						: expected.entriesDigest !== observed.entriesDigest
+							? "entries"
+							: expected.metadataDigest !== observed.metadataDigest
+								? "metadata"
+								: "mismatch";
 			break;
 		case "absence":
 			mode = expected.parentEntriesDigest !== undefined ? "parent_listing" : "lookup";
-			mismatch = !observed
-				? "absent"
-				: observed.kind === "absence"
-					? "parent_entries"
-					: `present:${observed.kind}`;
+			if (observed) mismatch = observed.kind === "absence" ? "parent_entries" : `present:${observed.kind}`;
 			break;
 		case "metadata": {
 			mode = expected.followSymlinks ? "stat" : "lstat";
-			const fieldLabel = !expected.fields
+			const label = !expected.fields
 				? "all"
 				: expected.fields.length === FILESYSTEM_NON_ATIME_OBSERVATION_FIELDS.length &&
 					  !expected.fields.includes("atimeNs")
 					? "non_atime"
 					: expected.fields.join("+");
-			fields = ` fields=${fieldLabel}`;
-			mismatch = !observed ? "absent" : observed.kind !== "metadata" ? `kind:${observed.kind}` : "digest";
+			fields = ` fields=${label}`;
+			if (observed) mismatch = observed.kind !== "metadata" ? `kind:${observed.kind}` : "digest";
 			break;
 		}
 		case "file":
 			mode = expected.role;
-			mismatch = !observed
-				? "absent"
-				: observed.kind !== "file"
-					? `kind:${observed.kind}`
-					: expected.contentDigest !== observed.contentDigest
-						? "content"
-						: expected.metadataDigest !== observed.metadataDigest
-							? "metadata"
-							: "aliases";
+			if (observed)
+				mismatch =
+					observed.kind !== "file"
+						? `kind:${observed.kind}`
+						: expected.contentDigest !== observed.contentDigest
+							? "content"
+							: expected.metadataDigest !== observed.metadataDigest
+								? "metadata"
+								: "aliases";
 			break;
 		case "symlink":
 			mode = "symlink";
-			mismatch = !observed ? "absent" : observed.kind !== "symlink" ? `kind:${observed.kind}` : "target";
+			if (observed) mismatch = observed.kind !== "symlink" ? `kind:${observed.kind}` : "target";
 			break;
 		case "lock":
 			mode = expected.exclusive ? "exclusive" : "shared";
-			mismatch = "held";
 			break;
 		case "free_port":
 			mode = `port:${expected.port}`;
-			mismatch = "occupied";
 			break;
 	}
-	const originPart = origin ? ` origin=${origin}` : "";
-	const stagePart = stage ? ` stage=${stage}` : "";
-	return `${expected.path} [kind=${expected.kind} mode=${mode}${fields}${originPart}${stagePart} mismatch=${mismatch}]`;
+	return `${expected.path} [kind=${expected.kind} mode=${mode}${fields}${origin ? ` origin=${origin}` : ""}${stage ? ` stage=${stage}` : ""} mismatch=${mismatch}]`;
 }
 /** A lock still holds as a dependency while no one holds one it would conflict with: /proc/locks lists every flock, record and
  * open-file lock by device and inode. A missing file is gone, not made. */

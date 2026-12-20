@@ -607,6 +607,7 @@ interface DomainExecution {
 interface LiveAdoptabilityResult {
 	readonly reason: string;
 	readonly transient?: boolean;
+	readonly waitOnly?: boolean;
 }
 function registerSessionWriter(session: ActiveSession, writer: SessionWriter): void {
 	session.writers.add(writer);
@@ -3136,7 +3137,11 @@ export class LinuxProcessReuseBackend {
 						const probe = session.rootProbe;
 						if (!probe) return false;
 						const hit = await probe(true);
-						if (hit) return markSessionUnadoptable(session, hit.reason, { transient: hit.transient }), true;
+						if (hit) {
+							if (hit.waitOnly) session.onUnadoptable?.(hit.reason, { transient: true });
+							else markSessionUnadoptable(session, hit.reason, { transient: hit.transient });
+							return true;
+						}
 						return false;
 					},
 					session.signal,
@@ -3759,24 +3764,14 @@ export class LinuxProcessReuseBackend {
 						let lastHostCheckTailVersion = -1;
 						let stickyVerdict: LiveAdoptabilityResult | undefined;
 						let checkedWriteIndex = 0;
-						let checkedLiveStatIndex = 0;
 						let checkedOwnWriterIndex = 0;
+						let lastExternalCheckTailVersion = -1;
 						const checkedReads = new Set<string>();
 						const checkedListings = new Set<string>();
 						const checkedMetadata = new Set<string>();
 						const checkedHostFileStamps = new Map<string, string>();
-						const seenExternalWatchKeys = new Set<string>();
-						type WatchedExternalStat = {
-							readonly target: string;
-							readonly follow: boolean;
-							readonly compareFields: readonly FilesystemObservationField[];
-							readonly expected: Sha256Digest;
-							readonly isPrivateMountRoot: boolean;
-						};
-						const watchedExternalInodes = new Map<string, WatchedExternalStat[]>();
-						const watchedExternalInodeList: { readonly dev: bigint; readonly ino: bigint; readonly atime: false }[] = [];
-						let lastExternalDomainVersion: bigint | undefined;
-						const registerFixedExternalStat = (
+						const checkedExternalWaitKeys = new Set<string>();
+						const checkFixedExternalStat = (
 							rawPath: string,
 							follow: boolean,
 							fields: readonly FilesystemObservationField[] | undefined,
@@ -3784,13 +3779,14 @@ export class LinuxProcessReuseBackend {
 							nonAtimeDigest?: Sha256Digest,
 						): LiveAdoptabilityResult | undefined => {
 							const processCfg = speculativeConfig().processReuse;
-							if (processCfg.contentAddressedPaths.length || rawPath.split("/").includes("..")) return undefined;
+							if (rawPath.split("/").includes("..")) return undefined;
 							const target = path.posix.resolve(rawPath);
 							if (
 								pathContains(session.sourceRoot, target) ||
 								pathContains(session.workspace.sandboxRoot, target) ||
 								pathContains(session.processRoot, target) ||
 								containsAnyFilesystemPath(session.deniedPaths, target) ||
+								containsAnyFilesystemPath(processCfg.contentAddressedPaths, target) ||
 								classifyObservedSpecialPath(target, processCfg, false)
 							)
 								return undefined;
@@ -3802,9 +3798,6 @@ export class LinuxProcessReuseBackend {
 							const expected = allFields.includes("atimeNs") ? nonAtimeDigest : digest;
 							if (!compareFields.length || !expected) return undefined;
 							if (isPrivateMountRoot && !compareFields.includes("ctimeNs")) return undefined;
-							const watchKey = `${target}\0${follow ? "1" : "0"}\0${compareFields.join(",")}`;
-							if (seenExternalWatchKeys.has(watchKey)) return undefined;
-							seenExternalWatchKeys.add(watchKey);
 							let hostStat: BigIntStats;
 							let canonical: string;
 							try {
@@ -3815,7 +3808,7 @@ export class LinuxProcessReuseBackend {
 							} catch (error) {
 								if (missing(error)) {
 									this.setError(undefined, `actor_running_input_changed:${target}`);
-									return { reason: `input_changed:${target}`, transient: true };
+									return { reason: `input_changed:${target}`, transient: true, waitOnly: true };
 								}
 								return undefined;
 							}
@@ -3825,6 +3818,7 @@ export class LinuxProcessReuseBackend {
 									pathContains(session.workspace.sandboxRoot, canonical) ||
 									pathContains(session.processRoot, canonical) ||
 									containsAnyFilesystemPath(session.deniedPaths, canonical) ||
+									containsAnyFilesystemPath(processCfg.contentAddressedPaths, canonical) ||
 									classifyObservedSpecialPath(canonical, processCfg, false)
 								)
 									return undefined;
@@ -3840,32 +3834,35 @@ export class LinuxProcessReuseBackend {
 								if (isPrivateMountRoot && since !== undefined && settledFilesystemStat(hostStat, since, target))
 									return undefined;
 								this.setError(undefined, `actor_running_input_changed:${target}`);
-								return { reason: `input_changed:${target}`, transient: true };
+								return { reason: `input_changed:${target}`, transient: true, waitOnly: true };
 							}
-							const inodeKey = `${hostStat.dev}:${hostStat.ino}`;
-							let entries = watchedExternalInodes.get(inodeKey);
-							if (!entries) {
-								entries = [];
-								watchedExternalInodes.set(inodeKey, entries);
-								watchedExternalInodeList.push({ dev: hostStat.dev, ino: hostStat.ino, atime: false });
-							}
-							entries.push({ target, follow, compareFields, expected, isPrivateMountRoot });
-							lastExternalDomainVersion ??= session.domain.version();
 							return undefined;
 						};
-						const checkExternalFixedInputs = (snap: TraceTail): LiveAdoptabilityResult | undefined => {
-							const statLog = snap.liveStatLog;
-							if (statLog) {
-								while (checkedLiveStatIndex < statLog.length) {
-									const rec = statLog[checkedLiveStatIndex++]!;
-									const hit = registerFixedExternalStat(
-										rec.path,
-										rec.follow,
-										rec.stat.fields,
-										rec.stat.digest,
-										rec.stat.nonAtimeDigest,
-									);
-									if (hit) return hit;
+						// Without targeted external push notifications, check live non-revoked external metadata once at consumer wait
+						// entry and once per newly observed entry during the wait; later external mutations remain covered by final admission.
+						const checkConsumerWaitExternalInputs = (snap: TraceTail): LiveAdoptabilityResult | undefined => {
+							if (session.boostRefs <= 0) {
+								if (lastExternalCheckTailVersion !== -1) {
+									lastExternalCheckTailVersion = -1;
+									checkedExternalWaitKeys.clear();
+									checkedOwnWriterIndex = 0;
+								}
+								return undefined;
+							}
+							if (snap.version !== lastExternalCheckTailVersion) {
+								lastExternalCheckTailVersion = snap.version;
+								if (snap.liveStats) {
+									for (const [statKey, obs] of snap.liveStats) {
+										if (checkedExternalWaitKeys.has(statKey)) continue;
+										checkedExternalWaitKeys.add(statKey);
+										const sep = statKey.indexOf("\0");
+										if (sep <= 0) continue;
+										const target = statKey.slice(0, sep);
+										if (snap.writtenPaths?.has(target)) continue;
+										const follow = statKey.charCodeAt(sep + 1) === 49;
+										const hit = checkFixedExternalStat(target, follow, obs.fields, obs.digest, obs.nonAtimeDigest);
+										if (hit) return hit;
+									}
 								}
 							}
 							while (checkedOwnWriterIndex < session.ownWriters.length) {
@@ -3873,45 +3870,11 @@ export class LinuxProcessReuseBackend {
 								if (!writer.replayed || !writer.evidence) continue;
 								for (const dep of writer.evidence.dependencies) {
 									if (dep.kind !== "metadata") continue;
-									const hit = registerFixedExternalStat(dep.path, dep.followSymlinks, dep.fields, dep.digest);
+									const key = `r\0${dep.path}\0${dep.followSymlinks ? "1" : "0"}\0${dep.fields?.join(",") ?? ""}`;
+									if (checkedExternalWaitKeys.has(key)) continue;
+									checkedExternalWaitKeys.add(key);
+									const hit = checkFixedExternalStat(dep.path, dep.followSymlinks, dep.fields, dep.digest);
 									if (hit) return hit;
-								}
-							}
-							if (!watchedExternalInodeList.length || lastExternalDomainVersion === undefined || session.domain.closed)
-								return undefined;
-							const curVer = session.domain.version();
-							if (curVer === undefined || curVer === lastExternalDomainVersion) return undefined;
-							const diff = session.domain.changes(lastExternalDomainVersion, watchedExternalInodeList);
-							if (!diff) return undefined;
-							lastExternalDomainVersion = diff.version;
-							for (const inodeKey of diff.objects) {
-								const entries = watchedExternalInodes.get(inodeKey);
-								if (!entries) continue;
-								for (const entry of entries) {
-									let hostStat: BigIntStats;
-									try {
-										hostStat = entry.follow
-											? statSync(entry.target, { bigint: true })
-											: lstatSync(entry.target, { bigint: true });
-									} catch (error) {
-										if (missing(error)) {
-											this.setError(undefined, `actor_running_input_changed:${entry.target}`);
-											return { reason: `input_changed:${entry.target}`, transient: true };
-										}
-										continue;
-									}
-									if (filesystemObservationDigest(hostStat, entry.compareFields) !== entry.expected) {
-										const since = session.sealing.privateSince;
-										if (
-											entry.isPrivateMountRoot &&
-											`${hostStat.dev}:${hostStat.ino}` === inodeKey &&
-											since !== undefined &&
-											settledFilesystemStat(hostStat, since, entry.target)
-										)
-											continue;
-										this.setError(undefined, `actor_running_input_changed:${entry.target}`);
-										return { reason: `input_changed:${entry.target}`, transient: true };
-									}
 								}
 							}
 							return undefined;
@@ -4171,8 +4134,8 @@ export class LinuxProcessReuseBackend {
 								}
 								const stale = await checkHostInputStale(snap);
 								if (stale) return recordVerdict(stale);
-								const externalStale = !domain ? checkExternalFixedInputs(snap) : undefined;
-								if (externalStale) return recordVerdict(externalStale);
+								const externalStale = !domain ? checkConsumerWaitExternalInputs(snap) : undefined;
+								if (externalStale) return externalStale;
 								return undefined;
 							} catch (error) {
 								if (
@@ -4194,11 +4157,14 @@ export class LinuxProcessReuseBackend {
 						const failRunningHandoff = (hit: LiveAdoptabilityResult) => {
 							stopLiveHandoffWatch?.();
 							stopLiveHandoffWatch = undefined;
-							if (!domain && session.invocation)
-								markSessionUnadoptable(session, hit.reason, { transient: hit.transient });
+							if (!domain && session.invocation) {
+								if (hit.waitOnly) session.onUnadoptable?.(hit.reason, { transient: true });
+								else markSessionUnadoptable(session, hit.reason, { transient: hit.transient });
+							}
 							this.handoffs.complete(weakKey, work);
 							if (
 								!domain &&
+								!hit.waitOnly &&
 								(hit.reason.startsWith("trace:") ||
 									hit.reason === "input_changed" ||
 									hit.reason.startsWith("input_changed:"))
