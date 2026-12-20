@@ -6524,13 +6524,6 @@ async function captureDependencies(
 			if (input.role !== "metadata" && input.listed) recordSelfOpened(input.path);
 		}
 	}
-	for (const run of runs) {
-		for (const dep of run.dependencies) {
-			if (dep.kind === "file" || (dep.kind === "directory" && dep.entriesDigest !== undefined)) {
-				recordSelfOpened(dep.path);
-			}
-		}
-	}
 	const changed = new Set(effects.effects.map((effect) => effect.logicalPath));
 	const changedParents = new Set<string>();
 	for (const target of changed) {
