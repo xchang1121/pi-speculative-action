@@ -454,8 +454,9 @@ export function bindExecutionDomainProof(
 						hasSymlink: boolean;
 					}
 				>();
+				const bindingLabels = new Map<string, string>();
 				let supported = since !== undefined;
-				const observe = (target: string, contents: boolean, atime = false): boolean => {
+				const observe = (target: string, contents: boolean, atime = false, label = target): boolean => {
 					let first = true;
 					const visited: Array<{ path: string; dev: bigint; ino: bigint; isSymlink: boolean }> = [];
 					let ancestorHasSymlink = false;
@@ -470,6 +471,11 @@ export function bindExecutionDomainProof(
 							atime: prev?.atime || (leafContents && atime),
 						});
 						if (leafContents) objects.set(key, { dev, ino, path: target });
+						if (first) {
+							if (!bindingLabels.has(key) || leafContents) bindingLabels.set(key, label);
+						} else if (!bindingLabels.has(key)) {
+							bindingLabels.set(key, `${target}[ancestor_of:${label}]`);
+						}
 					};
 					for (;;) {
 						const previous = lookedUp.get(target);
@@ -530,7 +536,7 @@ export function bindExecutionDomainProof(
 									current.dev !== node.dev ||
 									current.ino !== node.ino
 								) {
-									if (supported) reason = `input_changed:${target}`;
+									if (supported) reason = `input_changed:seal_chain:${target}`;
 									supported = false;
 									return;
 								}
@@ -540,7 +546,7 @@ export function bindExecutionDomainProof(
 								checkPath = parent;
 							}
 							if (idx !== expected.length) {
-								if (supported) reason = `input_changed:${target}`;
+								if (supported) reason = `input_changed:seal_chain:${target}`;
 								supported = false;
 							}
 							return;
@@ -608,10 +614,16 @@ export function bindExecutionDomainProof(
 							}
 							const needsAtime = input.kind === "metadata" && (!input.fields || input.fields.includes("atimeNs"));
 							const wantContents = !ephemeralAbsence;
+							const targetLabel =
+								input.kind === "absence"
+									? `absence(${logical})->${target}`
+									: input.kind === "metadata"
+										? `metadata(${needsAtime ? "atime" : "non_atime"}):${target}`
+										: target;
 							const obsMask = (wantContents ? 1 : 0) | (needsAtime ? 2 : 0) | 4;
 							const prevMask = observedMasks.get(target) ?? 0;
 							if ((prevMask & obsMask) === obsMask) continue;
-							const mayHaveSymlink = observe(target, wantContents, needsAtime);
+							const mayHaveSymlink = observe(target, wantContents, needsAtime, targetLabel);
 							verifyCapturedChain(target, wantContents, needsAtime);
 							let symlinkResolved = true;
 							// Preserve symlink lookup ancestors as well as the resolved object's ancestors.
@@ -619,7 +631,7 @@ export function bindExecutionDomainProof(
 								try {
 									const resolved = realpathSync.native(target);
 									if (resolved !== target) {
-										observe(resolved, wantContents, needsAtime);
+										observe(resolved, wantContents, needsAtime, targetLabel);
 										verifyCapturedChain(resolved, wantContents, needsAtime);
 									}
 								} catch (error) {
@@ -635,27 +647,27 @@ export function bindExecutionDomainProof(
 					supported = false;
 				}
 				const inputs = [...bindings.values()];
-				const describeDiscontinuity = (changed?: ReadonlySet<string>): string => {
+				const describeDiscontinuity = (stage: "seal_changes" | "seal_post_admit", changed?: ReadonlySet<string>): string => {
 					if (!changed || changed.size === 0) return domain.failure || "observer_discontinuity";
 					const firstKey = changed.values().next().value!;
-					const targetPath = objects.get(firstKey)?.path ?? firstKey;
-					return `input_changed:${targetPath}`;
+					const targetLabel = bindingLabels.get(firstKey) ?? objects.get(firstKey)?.path ?? firstKey;
+					return `input_changed:${stage}:${targetLabel}`;
 				};
-				const unchanged = () => {
+				const unchanged = (stage: "seal_changes" | "seal_post_admit") => {
 					const changes = domain.changes(since!, inputs);
 					if (changes && !changes.objects.size) return true;
-					reason = describeDiscontinuity(changes?.objects);
+					reason = describeDiscontinuity(stage, changes?.objects);
 					return false;
 				};
 				return () => {
 					try {
-						if (!supported || domain.closed || !unchanged()) return false;
+						if (!supported || domain.closed || !unchanged("seal_changes")) return false;
 						if (objects.size) {
 							if (!domain.admit([...objects.values()])) {
-								reason = "input_census_unstable_or_unsupported";
+								reason = "seal_admit:input_census_unstable_or_unsupported";
 								return false;
 							}
-							if (!unchanged()) return false;
+							if (!unchanged("seal_post_admit")) return false;
 						}
 						if (locks.length) {
 							const lines = readFileSync("/proc/locks", "utf8").split("\n");

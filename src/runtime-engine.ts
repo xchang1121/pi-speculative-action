@@ -1252,7 +1252,9 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 						match,
 						cause: cause(
 							"freshness",
-							waitStaleReason ? "process_dependency_changed" : "process_provenance_indeterminate",
+							waitStaleReason && !waitStaleReason.startsWith("top_evidence:")
+								? "process_dependency_changed"
+								: "process_provenance_indeterminate",
 							waitAbortReason,
 						),
 					});
