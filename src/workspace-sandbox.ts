@@ -523,6 +523,10 @@ export async function captureWorkspaceContent(
 		readonly lazy?: boolean;
 		readonly baseline?: WorkspaceStructureSnapshot;
 		readonly baselineMemory?: (relative: string) => number;
+		readonly reuse?: (
+			relative: string,
+			entry: Extract<WorkspaceStructureEntry, { kind: "file" }>,
+		) => FileContentVersion | undefined;
 		readonly maxFileBytes?: number;
 		readonly signal?: AbortSignal;
 	},
@@ -580,7 +584,22 @@ export async function captureWorkspaceContent(
 					deferred.delete(relative);
 					return;
 				}
-				if (prevContent && sameStructureEntry(entry, prevEntry, "change")) {
+				const prior = options.reuse?.(relative, entry);
+				if (
+					prior &&
+					statChangeDigest(prior.stat) === entry.changeDigest &&
+					entry.size <= (options.maxFileBytes ?? Infinity)
+				) {
+					const nextBytes = options.memory ? contentMemory(prior.content) : entry.size;
+					if (capturedBytes - prevBytes + nextBytes > options.maxBytes) {
+						if (options.required) throw new Error("workspace transaction after-state exceeds capture limit");
+						capturedBytes -= prevBytes;
+						files.set(relative, undefined);
+						deferred.add(relative);
+						return;
+					}
+					capturedBytes += nextBytes - prevBytes;
+					files.set(relative, prior);
 					deferred.delete(relative);
 					return;
 				}
@@ -643,11 +662,7 @@ export async function captureWorkspaceContent(
 				if (remaining < 0) throw new Error("workspace transaction after-state exceeds capture limit");
 				return;
 			}
-			const reused = previous?.files.get(relative);
-			const prior =
-				reused && sameStructureEntry(entry, previous!.snapshot.entries.get(relative), "change")
-					? reused
-					: undefined;
+			const prior = options.reuse?.(relative, entry);
 			if (lazy && !prior) {
 				files.set(relative, undefined);
 				deferred.add(relative);
@@ -975,48 +990,50 @@ export class WorkspaceStructureCapture {
 			? { root: absoluteRoot, entries, complete }
 			: workspaceStructureSnapshot(absoluteRoot, entries, complete, internalLinks, options.allowExternalLinks);
 		if (required && !snapshot.complete) throw new Error("workspace snapshot exceeds configured limits");
-		if (options.content && !required && this.versions && this.ebpfFiles.size > 0) {
-			let minCachedVersion: bigint | undefined;
-			const cachedInputs: Array<{ readonly dev: bigint; readonly ino: bigint; readonly atime: boolean }> = [];
-			const seenCached = new Set<string>();
-			for (const entry of this.ebpfFiles.values()) {
-				if (minCachedVersion === undefined || entry.version < minCachedVersion) minCachedVersion = entry.version;
-				const key = `${entry.dev}:${entry.ino}`;
-				if (!seenCached.has(key)) {
-					seenCached.add(key);
-					cachedInputs.push({ dev: entry.dev, ino: entry.ino, atime: false });
+		if (options.content && !required) {
+			if (this.settledFiles.size > 0) {
+				for (const relative of this.settledFiles.keys()) {
+					if (entries.get(relative)?.kind !== "file") this.settledFiles.delete(relative);
 				}
 			}
-			const verified = minCachedVersion !== undefined ? this.versions.changes(minCachedVersion, cachedInputs) : undefined;
-			if (!verified) {
-				this.ebpfFiles.clear();
-			} else {
+			if (this.versions && this.ebpfFiles.size > 0) {
+				let minCachedVersion: bigint | undefined;
+				const cachedInputs: Array<{ readonly dev: bigint; readonly ino: bigint; readonly atime: boolean }> = [];
+				const seenCached = new Set<string>();
 				for (const [relative, entry] of this.ebpfFiles) {
+					if (entries.get(relative)?.kind !== "file") {
+						this.ebpfFiles.delete(relative);
+						continue;
+					}
+					if (minCachedVersion === undefined || entry.version < minCachedVersion) minCachedVersion = entry.version;
 					const key = `${entry.dev}:${entry.ino}`;
-					if (verified.objects.has(key) || verified.unstable?.has(key)) this.ebpfFiles.delete(relative);
-					else entry.version = verified.version;
+					if (!seenCached.has(key)) {
+						seenCached.add(key);
+						cachedInputs.push({ dev: entry.dev, ino: entry.ino, atime: false });
+					}
+				}
+				if (this.ebpfFiles.size > 0) {
+					const verified =
+						minCachedVersion !== undefined ? this.versions.changes(minCachedVersion, cachedInputs) : undefined;
+					if (!verified) {
+						this.ebpfFiles.clear();
+					} else {
+						for (const [relative, entry] of this.ebpfFiles) {
+							const key = `${entry.dev}:${entry.ino}`;
+							if (verified.objects.has(key) || verified.unstable?.has(key)) this.ebpfFiles.delete(relative);
+							else entry.version = verified.version;
+						}
+					}
 				}
 			}
 		}
 		const content = options.content
 			? await captureWorkspaceContent(
 					snapshot,
-					retained,
+					undefined,
 					async (relative, entry) => {
 						options.signal?.throwIfAborted();
 						const capturedInfo = capturedEntries.get(relative)!.captured;
-						if (!required) {
-							const cached = this.settledFiles.get(relative);
-							if (cached && cached.changeDigest === entry.changeDigest) return cached.file;
-							const ebpfCached = this.ebpfFiles.get(relative);
-							if (
-								ebpfCached &&
-								ebpfCached.dev === capturedInfo.info.dev &&
-								ebpfCached.ino === capturedInfo.info.ino &&
-								ebpfCached.changeDigest === entry.changeDigest
-							)
-								return ebpfCached.file;
-						}
 						const takenAtMs = Date.now();
 						const target = path.join(absoluteRoot, relative);
 						const file = (
@@ -1031,25 +1048,57 @@ export class WorkspaceStructureCapture {
 								options.signal,
 							)
 						).file;
-						if (!required && this.settledFiles.size < maxFiles && settledFilesystemStat(file.stat, takenAtMs, target))
-							this.settledFiles.set(relative, { changeDigest: entry.changeDigest, file });
-						else if (
-							!required &&
-							admitted &&
-							version !== undefined &&
-							this.ebpfFiles.size < maxFiles &&
-							statChangeDigest(file.stat) === entry.changeDigest
-						)
-							this.ebpfFiles.set(relative, {
-								dev: file.stat.dev,
-								ino: file.stat.ino,
-								changeDigest: entry.changeDigest,
-								version,
-								file,
-							});
+						if (!required) {
+							if (statChangeDigest(file.stat) !== entry.changeDigest) {
+								this.settledFiles.delete(relative);
+								this.ebpfFiles.delete(relative);
+							} else if (settledFilesystemStat(file.stat, takenAtMs, target)) {
+								this.ebpfFiles.delete(relative);
+								if (this.settledFiles.has(relative) || this.settledFiles.size < maxFiles)
+									this.settledFiles.set(relative, { changeDigest: entry.changeDigest, file });
+							} else {
+								this.settledFiles.delete(relative);
+								if (
+									admitted &&
+									version !== undefined &&
+									(this.ebpfFiles.has(relative) || this.ebpfFiles.size < maxFiles)
+								)
+									this.ebpfFiles.set(relative, {
+										dev: file.stat.dev,
+										ino: file.stat.ino,
+										changeDigest: entry.changeDigest,
+										version,
+										file,
+									});
+							}
+						}
 						return file;
 					},
-					{ ...options.content, signal: options.signal },
+					{
+						...options.content,
+						signal: options.signal,
+						reuse: (relative, entry) => {
+							const prior = previous?.get(relative);
+							if (prior && capturedEntries.get(relative) === prior) {
+								const prevFile = retained?.files.get(relative);
+								if (prevFile && sameStructureEntry(entry, retained!.snapshot.entries.get(relative), "change"))
+									return prevFile;
+							}
+							if (required) return undefined;
+							const cached = this.settledFiles.get(relative);
+							if (cached && cached.changeDigest === entry.changeDigest) return cached.file;
+							const capturedInfo = capturedEntries.get(relative)!.captured;
+							const ebpfCached = this.ebpfFiles.get(relative);
+							if (
+								ebpfCached &&
+								ebpfCached.dev === capturedInfo.info.dev &&
+								ebpfCached.ino === capturedInfo.info.ino &&
+								ebpfCached.changeDigest === entry.changeDigest
+							)
+								return ebpfCached.file;
+							return undefined;
+						},
+					},
 				)
 			: { snapshot, files: new Map<string, FileContentVersion | undefined>() };
 		// Keep the starting epoch: writes during this walk are visited again on the next capture.
@@ -8838,7 +8887,14 @@ async function createWorkspaceTransactionDriver(
 ): Promise<WorkspaceTransactionDriver> {
 	// Each interval borrows the domain's original versions. Its writer later attributes overlapping changes.
 	type VerifiedFileCapture = Awaited<ReturnType<typeof captureFileContent>>;
-	type VerifiedVersionEntry = { readonly file: VerifiedFileCapture; readonly bytes: number; digest?: Sha256Digest };
+	type VerifiedVersionEntry = { readonly file: VerifiedFileCapture; readonly bytes: number };
+	const rawDigests = new WeakMap<Uint8Array, Sha256Digest>();
+	const digestOf = (content: ContentVersion): Sha256Digest => {
+		if (content instanceof ChunkedContent) return content.manifest.digest;
+		let digest = rawDigests.get(content);
+		if (!digest) rawDigests.set(content, (digest = contentDigest(content)));
+		return digest;
+	};
 	interface Capture {
 		status: "exclusive" | "overlapping" | "contaminated";
 		readonly enclosing: boolean;
@@ -8874,7 +8930,10 @@ async function createWorkspaceTransactionDriver(
 	// Branch-scoped LRU + in-flight coalescing keyed by verified object version (dev:ino:ctimeNs:mtimeNs:mode:size:nlink:type),
 	// so hardlinks, renames, nested transactions, and stacked exec frames share materialized bytes and digests once.
 	const verifiedVersions = new Map<string, VerifiedVersionEntry>();
-	const inflightVerifiedReads = new Map<string, Promise<VerifiedFileCapture | undefined>>();
+	const inflightVerifiedReads = new Map<
+		string,
+		Promise<{ readonly file: VerifiedFileCapture; readonly cached?: VerifiedVersionEntry } | undefined>
+	>();
 	let verifiedVersionBytes = 0;
 	const getCachedVersionEntry = (key: string): VerifiedVersionEntry | undefined => {
 		const hit = verifiedVersions.get(key);
@@ -8898,35 +8957,47 @@ async function createWorkspaceTransactionDriver(
 			verifiedVersions.delete(oldest[0]);
 			verifiedVersionBytes -= oldest[1].bytes;
 		}
-		const stored: VerifiedVersionEntry = { file, bytes, digest: prev?.digest };
+		const stored: VerifiedVersionEntry = { file, bytes };
 		verifiedVersions.set(key, stored);
 		verifiedVersionBytes += bytes;
 		return stored;
 	};
-	const captureVerifiedFile = (resource: string, entry: Extract<WorkspaceStructureEntry, { kind: "file" }>) => {
+	const captureVerifiedFile = (
+		resource: string,
+		entry: Extract<WorkspaceStructureEntry, { kind: "file" }>,
+		fenced = false,
+	): Promise<{ readonly file: VerifiedFileCapture; readonly cached?: VerifiedVersionEntry } | undefined> => {
 		const key = entry.changeDigest;
 		const cached = getCachedVersionEntry(key);
-		if (cached) return Promise.resolve(cached.file);
-		let pending = inflightVerifiedReads.get(key);
-		if (!pending) {
-			pending = captureFileContent(
-				path.resolve(sandboxRoot, resource),
+		if (cached) return Promise.resolve({ file: cached.file, cached });
+		const target = path.resolve(sandboxRoot, resource);
+		const readOnce = () => {
+			const takenAtMs = Date.now();
+			return captureFileContent(
+				target,
 				Math.min(
 					entry.size,
 					workspace.contents?.limits.maxLogicalBytes ?? speculativeConfig().filesystem.maxTreeBytes,
 				),
 				workspace.contents,
 				{ digest: false },
-			)
-				.then((captured) => {
-					if (captured && statChangeDigest(captured.stat) === entry.changeDigest) {
-						putCachedVersion(key, captured);
-					}
-					return captured;
-				})
-				.finally(() => {
-					if (inflightVerifiedReads.get(key) === pending) inflightVerifiedReads.delete(key);
-				});
+			).then((captured) => {
+				if (!captured) return undefined;
+				const cacheable =
+					statChangeDigest(captured.stat) === entry.changeDigest &&
+					(fenced || settledFilesystemStat(captured.stat, takenAtMs, target));
+				const stored = cacheable
+					? (putCachedVersion(key, captured) ?? { file: captured, bytes: contentMemory(captured.content) })
+					: undefined;
+				return { file: captured, cached: stored };
+			});
+		};
+		if (!fenced) return readOnce();
+		let pending = inflightVerifiedReads.get(key);
+		if (!pending) {
+			pending = readOnce().finally(() => {
+				if (inflightVerifiedReads.get(key) === pending) inflightVerifiedReads.delete(key);
+			});
 			inflightVerifiedReads.set(key, pending);
 		}
 		return pending;
@@ -8935,7 +9006,7 @@ async function createWorkspaceTransactionDriver(
 		captureWorkspaceContent(
 			snapshot,
 			versions,
-			async (resource, entry) => (capture ? captureVerifiedFile(resource, entry) : undefined),
+			async (resource, entry) => (capture ? (await captureVerifiedFile(resource, entry, true))?.file : undefined),
 			{
 				maxBytes: speculativeConfig().filesystem.maxTreeBytes,
 				memory: workspace.contents ? true : undefined,
@@ -8943,6 +9014,12 @@ async function createWorkspaceTransactionDriver(
 				lazy: !capture,
 				baseline: workspace.initialStructure,
 				baselineMemory: (resource) => contentMemory(workspace.baselineFrontier.get(resource)?.content),
+				reuse: (resource, entry) => {
+					const prev = versions.files.get(resource);
+					return prev && sameStructureEntry(entry, versions.snapshot.entries.get(resource), "change")
+						? prev
+						: undefined;
+				},
 			},
 		);
 	const readVersion = async (
@@ -8950,6 +9027,7 @@ async function createWorkspaceTransactionDriver(
 		resource: string,
 		current = false,
 		retainIn?: Map<string, VerifiedVersionEntry>,
+		fenced = false,
 	): Promise<RegularFileState | undefined> => {
 		if (
 			!current &&
@@ -8983,17 +9061,13 @@ async function createWorkspaceTransactionDriver(
 			};
 		}
 		try {
-			const captured = await captureVerifiedFile(resource, entry);
-			if (captured && statChangeDigest(captured.stat) === entry.changeDigest) {
-				const stored = getCachedVersionEntry(entry.changeDigest) ?? {
-					file: captured,
-					bytes: contentMemory(captured.content),
-				};
-				retainIn?.set(entry.changeDigest, stored);
+			const captured = await captureVerifiedFile(resource, entry, fenced);
+			if (captured && statChangeDigest(captured.file.stat) === entry.changeDigest) {
+				if (captured.cached) retainIn?.set(entry.changeDigest, captured.cached);
 				return {
-					content: captured.content,
-					identity: captured.stat,
-					mode: process.platform === "win32" ? 0 : Number(captured.stat.mode & 511n),
+					content: captured.file.content,
+					identity: captured.file.stat,
+					mode: process.platform === "win32" ? 0 : Number(captured.file.stat.mode & 511n),
 				};
 			}
 			if (current) return undefined;
@@ -9075,7 +9149,7 @@ async function createWorkspaceTransactionDriver(
 				const ref = resolveTransactionFile(resource);
 				if (!ref) return undefined;
 				if (ref.entry.size > maxBytes) throw new Error("workspace transaction input exceeds capture limit");
-				return (await readVersion(capture.versions!, resource, false, capture.retainedVersions))?.content;
+				return (await readVersion(capture.versions!, resource, false, capture.retainedVersions, capture.fenced))?.content;
 			};
 			const inputEntry = async (
 				resource: string,
@@ -9112,9 +9186,9 @@ async function createWorkspaceTransactionDriver(
 				const { entry } = ref;
 				const versions = capture.versions!;
 				const cachedVersion = capture.retainedVersions.get(entry.changeDigest) ?? getCachedVersionEntry(entry.changeDigest);
-				if (cachedVersion?.digest) {
+				if (cachedVersion && cachedVersion.file.content.byteLength === entry.size) {
 					capture.retainedVersions.set(entry.changeDigest, cachedVersion);
-					return cachedVersion.digest;
+					return digestOf(cachedVersion.file.content);
 				}
 				const expected =
 					ref.kind === "baseline" && workspace.liveLower && !workspace.baselineFrontier.has(resource)
@@ -9124,12 +9198,9 @@ async function createWorkspaceTransactionDriver(
 					const cached = cachedCapture(expected, path.join(workspace.sourceRoot, resource));
 					if (cached) return `sha256:${cached.hash}`;
 				}
-				const content = (await readVersion(versions, resource, false, capture.retainedVersions))?.content;
+				const content = (await readVersion(versions, resource, false, capture.retainedVersions, capture.fenced))?.content;
 				if (!content || content.byteLength !== entry.size) return undefined;
-				const digest = contentDigest(content);
-				const refreshed = capture.retainedVersions.get(entry.changeDigest) ?? getCachedVersionEntry(entry.changeDigest);
-				if (refreshed) refreshed.digest = digest;
-				return digest;
+				return digestOf(content);
 			};
 			if (capture.before) {
 				workspaceVersions.set(capture.before, input);
@@ -9240,10 +9311,10 @@ async function createWorkspaceTransactionDriver(
 								!(capture.retainedVersions.has(beforeEntry.changeDigest) || getCachedVersionEntry(beforeEntry.changeDigest)))
 						)
 							return (firstFailure = `overlapping_workspace_before:${relativePath}`);
-						const previous = await readVersion(capture.versions!, relativePath, false, capture.retainedVersions);
+						const previous = await readVersion(capture.versions!, relativePath, false, capture.retainedVersions, capture.fenced);
 						signal?.throwIfAborted();
 						const entry = after.entries.get(relativePath);
-						const current = await readVersion(settled.versions, relativePath, true);
+						const current = await readVersion(settled.versions, relativePath, true, undefined, settled.fenced);
 						beforeBytes += contentMemory(previous?.content);
 						afterBytes += contentMemory(current?.content);
 						if (Math.max(beforeBytes, afterBytes) > maxTreeBytes)
