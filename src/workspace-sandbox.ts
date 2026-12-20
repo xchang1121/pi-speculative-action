@@ -1291,7 +1291,7 @@ export function diffWorkspaceStructures(
 	const rootReason = changedRootMetadata(before.entries.get(""), after.entries.get(""));
 	if (rootReason) return { effects: [], complete: false, reason: rootReason };
 	const byPath = new Map<string, WorkspaceRegularDelta>();
-	const anchors = new Map<string, { path: string; before: boolean } | undefined>();
+	const neededObjects = new Set<string>();
 	for (const delta of deltas) {
 		const relativePath = path.normalize(delta.relativePath);
 		if (
@@ -1313,7 +1313,7 @@ export function diffWorkspaceStructures(
 			};
 		byPath.set(relativePath, delta);
 		const current = after.entries.get(relativePath);
-		if (current?.kind === "file" && current.object) anchors.set(current.object, undefined);
+		if (current?.kind === "file" && current.object) neededObjects.add(current.object);
 	}
 	const effects: WorkspaceTransactionEffect[] = [];
 	const changedNames = new Set<string>(byPath.keys());
@@ -1328,21 +1328,21 @@ export function diffWorkspaceStructures(
 	}
 	if (changedNames.size === 0) return { effects: Object.freeze([]), complete: true };
 	const names = [...changedNames].sort();
-	// An old inode may have an unchanged alias outside the delta. A new inode can only
-	// appear at changed names, so its first name in the sorted walk is its anchor.
-	if (anchors.size) {
-		for (const [name, entry] of before.entries) {
-			if (!name || entry.kind !== "file" || !entry.object || !anchors.has(entry.object)) continue;
-			const prior = anchors.get(entry.object);
-			if (!prior || name < prior.path) anchors.set(entry.object, { path: name, before: true });
+	const buildAnchors = (snapshot: WorkspaceStructureSnapshot) => {
+		const result = new Map<string, string>();
+		for (const [name, entry] of snapshot.entries) {
+			if (!name || entry.kind !== "file" || !entry.object || !neededObjects.has(entry.object)) continue;
+			const prev = result.get(entry.object);
+			if (prev === undefined || name < prev) result.set(entry.object, name);
 		}
-	}
+		return result;
+	};
+	let originals: Map<string, string> | undefined;
+	let results: Map<string, string> | undefined;
 	for (const relativePath of names) {
 		if (!relativePath) continue;
 		const previous = before.entries.get(relativePath);
 		const current = after.entries.get(relativePath);
-		if (current?.kind === "file" && current.object && anchors.has(current.object) && !anchors.get(current.object))
-			anchors.set(current.object, { path: relativePath, before: false });
 		const delta = byPath.get(relativePath);
 		if (delta) {
 			const reason = regularDeltaFailure(relativePath, previous, current, delta);
@@ -1365,8 +1365,11 @@ export function diffWorkspaceStructures(
 						.sort(),
 				};
 			if (current?.kind === "file" && current.object) {
-				const { path: anchor, before: original } = anchors.get(current.object)!;
-				if (original || anchor !== relativePath) {
+				originals ??= buildAnchors(before);
+				results ??= buildAnchors(after);
+				const original = originals.get(current.object);
+				const anchor = original ?? results.get(current.object)!;
+				if (original !== undefined || anchor !== relativePath) {
 					if (!byPath.has(anchor))
 						return {
 							effects: [],
@@ -1377,11 +1380,11 @@ export function diffWorkspaceStructures(
 						...change,
 						object: {
 							path: projection.toLogical(path.join(after.root, anchor)),
-							before: original,
+							before: original !== undefined,
 						},
 					};
 				}
-				const source = original ? before.entries.get(anchor) : undefined;
+				const source = original === undefined ? undefined : before.entries.get(original);
 				if (
 					source?.kind === "file" &&
 					(source.modified !== current.modified || !sameContent(byPath.get(anchor)!.before, delta.after))
@@ -1801,13 +1804,7 @@ export const workspaceInputEntry = (
 ): Promise<WorkspaceStructureEntry | undefined> =>
 	workspaceEntries.get(snapshot)?.(resource, options) ?? Promise.resolve(snapshot.entries.get(resource));
 
-interface ThinkfsJournalBinding {
-	readonly rootIno: bigint;
-	readonly overrides?: ReadonlyMap<string, BigIntStats>;
-}
-
 interface ThinkfsBaselineProofCache {
-	journalIndex?: ThinkfsJournalBinding & { readonly index: ThinkfsJournalBaselineIndex };
 	readonly original: ReadonlyMap<string, BigIntStats>;
 	readonly baselineSnapshot: WorkspaceStructureSnapshot;
 	readonly unlistedEntries: Map<string, Promise<WorkspaceStructureEntry | undefined>>;
@@ -2121,22 +2118,22 @@ function createWorkspaceObservation(
 			let baselineIndexCache: ThinkfsJournalBaselineIndex | null | undefined;
 			const getBaselineIndex = (): ThinkfsJournalBaselineIndex | undefined => {
 				if (baselineIndexCache !== undefined) return baselineIndexCache ?? undefined;
-				const { liveOriginal, metadata, thinkfsBaseline } = data;
-				const pinned = metadata?.pinnedByResource;
-				const binding = metadata && "journalBinding" in metadata ? metadata.journalBinding : undefined;
-				if (!liveOriginal || (!pinned && !binding)) return (baselineIndexCache = null), undefined;
-				// Share only the inverse of the same proven projection. Pins and journal cursors belong to one mount.
-				const owner = !pinned && thinkfsBaseline?.cache.original === liveOriginal ? thinkfsBaseline.cache : undefined;
-				const prior = owner?.journalIndex;
-				if (binding && prior && prior.rootIno === binding.rootIno && prior.overrides === binding.overrides) {
-					return (baselineIndexCache = prior.index);
-				}
+				const pinned = data.metadata?.pinnedByResource;
+				const hasProvenFastBinding = Boolean(data.metadata && "physicalInoByPath" in data.metadata);
+				if (!data.liveOriginal || (!pinned && !hasProvenFastBinding)) return (baselineIndexCache = null), undefined;
+				const physOverrides = hasProvenFastBinding
+					? (data.metadata as { readonly physicalInoByPath?: ReadonlyMap<string, bigint> }).physicalInoByPath
+					: undefined;
 				const byHostIno = new Map<bigint, { readonly paths: string[]; isDir: boolean; readonly sourceIno: bigint }>();
-				for (const [rel, st] of liveOriginal) {
-					const physIno = pinned
-						? pinned.get(rel)?.ino
-						: rel ? binding?.overrides?.get(rel)?.ino ?? st.ino : binding?.rootIno;
-					if (physIno === undefined) return (baselineIndexCache = null), undefined;
+				for (const [rel, st] of data.liveOriginal) {
+					let physIno: bigint;
+					if (pinned) {
+						const p = pinned.get(rel);
+						if (!p) return (baselineIndexCache = null), undefined;
+						physIno = p.ino;
+					} else {
+						physIno = physOverrides?.get(rel) ?? st.ino;
+					}
 					const norm = slash(rel);
 					const existing = byHostIno.get(physIno);
 					if (existing) {
@@ -2148,9 +2145,7 @@ function createWorkspaceObservation(
 						byHostIno.set(physIno, { paths: [norm], isDir: st.isDirectory(), sourceIno: st.ino });
 					}
 				}
-				baselineIndexCache = { byHostIno };
-				if (owner && binding) owner.journalIndex = { ...binding, index: baselineIndexCache };
-				return baselineIndexCache;
+				return (baselineIndexCache = { byHostIno });
 			};
 			const overlay =
 				data.overlay &&
@@ -7666,7 +7661,7 @@ interface LiveOverlayBaselineCache {
 	metaBody?: LiveOverlayMetaBodyCache;
 	thinkfsPendingVerify?: Set<string> | "all";
 	thinkfsDivergentPaths?: Set<string>;
-	thinkfsExtraPhysical?: ReadonlyMap<string, BigIntStats>;
+	thinkfsExtraPhysical?: Map<string, BigIntStats>;
 	thinkfsReconcilePromise?: Promise<void>;
 }
 function overlayPhysicalStats(
@@ -8636,11 +8631,16 @@ async function preserveLiveOverlayMetadata(
 		if (unpatchableInos?.has(ino)) return undefined;
 		return branchRows.get(ino)?.source;
 	};
-	// Reconciliation replaces the sparse map atomically. Keep its identity with the mounted root.
-	const journalBinding: ThinkfsJournalBinding | undefined = cache.thinkfsPhysical
-		? { rootIno: effectiveOverlayRootStat.ino, overrides: cache.thinkfsExtraPhysical }
-		: undefined;
-	return { image, mounts, mappings: extraMappings, lookupMapping, freeze, frozenSourceByIno, pinnedByResource: undefined, journalBinding, modes: cache.modes };
+	let physicalInoByPath: Map<string, bigint> | undefined;
+	if (effectiveOverlayRootStat.ino !== rootSource.ino) {
+		(physicalInoByPath ??= new Map()).set("", effectiveOverlayRootStat.ino);
+	}
+	if (extraPhysicalRows?.size) {
+		for (const [rel, { physical, source }] of extraPhysicalRows) {
+			if (physical.ino !== source.ino) (physicalInoByPath ??= new Map()).set(rel, physical.ino);
+		}
+	}
+	return { image, mounts, mappings: extraMappings, lookupMapping, freeze, frozenSourceByIno, pinnedByResource: undefined, physicalInoByPath, modes: cache.modes };
 }
 function projectOverlayEntry(baseEntry: WorkspaceStructureEntry, stat: BigIntStats): WorkspaceStructureEntry {
 	const change = { changeDigest: statChangeDigest(stat), changeTimeMs: statMilliseconds(stat, "ctime") };
