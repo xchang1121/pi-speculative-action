@@ -732,6 +732,7 @@ type SessionAdmissionState =
 			readonly proof: ReturnType<typeof executionDomainProof>;
 			readonly valid: () => boolean;
 			readonly result: ResourceValidation;
+			metricsReported: boolean;
 	  }
 	| { readonly kind: "disposed" };
 type ActiveSession = Awaited<ReturnType<LinuxProcessReuseBackend["allocateSession"]>>["session"];
@@ -2501,7 +2502,13 @@ export class LinuxProcessReuseBackend {
 					return admissionFailure("indeterminate", "execution_domain_unavailable", errorMessage(error));
 				}
 				if (initial.kind === "verified") {
-					if (initial.valid()) return { ...initial.result, metrics: zeroValidationMetrics() };
+					if (initial.valid()) {
+						if (!initial.metricsReported) {
+							initial.metricsReported = true;
+							return initial.result;
+						}
+						return { ...initial.result, metrics: zeroValidationMetrics() };
+					}
 					setAdmission({ kind: "unverified" });
 				}
 				const evidence = session.sealing.topLevelEvidence;
@@ -2560,17 +2567,23 @@ export class LinuxProcessReuseBackend {
 						);
 					// The session owns both this proof and the prepared result; its final commit
 					// rechecks continuity instead of repeating the same dependency reads.
-					setAdmission({ kind: "verified", proof, valid, result });
+					setAdmission({ kind: "verified", proof, valid, result, metricsReported: false });
 					return result;
 				} finally {
 					const settled = currentAdmission();
 					if (settled.kind !== "verified" || settled.proof !== proof) proof.close();
 				}
 			};
-			const validate = () =>
+			const validate = (reportMetrics = true) =>
 				(validating ??= inspectAdmission().finally(() => {
 					validating = undefined;
-				}));
+				})).then((result) => {
+					if (reportMetrics) {
+						const cur = currentAdmission();
+						if (cur.kind === "verified" && !cur.metricsReported) cur.metricsReported = true;
+					}
+					return result;
+				});
 			const clearExecutionState = () => {
 				// Release execution-time trace journals, workspace snapshots, and walk caches once execution ends;
 				// post-seal validation only reads topLevelEvidence, incompleteReasons, sourceMounts, and hostReads.
@@ -2673,7 +2686,20 @@ export class LinuxProcessReuseBackend {
 									);
 									if (external.proof.kind === "incomplete")
 										throw new Error(`unrepresentable writes outside the workspace: ${external.proof.reason}`);
-									return [...(await sealSessionEvidence(session, external)), ...external.changes];
+									const changes = [...(await sealSessionEvidence(session, external)), ...external.changes];
+									if (
+										session.waitStaleListeners.size > 0 &&
+										session.sealing.topLevelEvidence?.complete &&
+										session.incompleteReasons.size === 0 &&
+										!session.signal.aborted
+									) {
+										const admission = await validate(false);
+										if (admission.status === "stale") {
+											const detail = admission.cause?.detail ?? admission.cause?.code ?? "input_changed";
+											for (const notify of [...session.waitStaleListeners]) notify(detail);
+										}
+									}
+									return changes;
 								} finally {
 									try {
 										if (session.inputs && !session.signal.aborted) {
@@ -2781,7 +2807,7 @@ export class LinuxProcessReuseBackend {
 					})),
 				metrics: () => Object.freeze({ ...session.metrics }),
 				seal,
-				validate,
+				validate: () => validate(true),
 				verifyContinuity: () => {
 					const admission = currentAdmission();
 					if (admission.kind !== "verified") return `admission_${admission.kind}`;
@@ -3789,6 +3815,7 @@ export class LinuxProcessReuseBackend {
 					let reusable: boolean | undefined;
 					let transactionFinishing = false;
 					let releaseRunning: (() => void) | undefined;
+					let stopProbe: (() => void) | undefined;
 					let activeProbe: Promise<LiveAdoptabilityResult | undefined> | undefined;
 					let stage = "capture";
 					let dependencyCertificate: DynamicDependencyCertificate | undefined;
@@ -3838,18 +3865,23 @@ export class LinuxProcessReuseBackend {
 							});
 						let stopLiveHandoffWatch: (() => void) | undefined;
 						let probeStopped = false;
+						let processExited = false;
+						let lastSnap: TraceTail | undefined;
 						let lastTailVersion = -1;
 						let lastHostChangeEpoch = -1;
 						let lastHostCheckTailVersion = -1;
 						let stickyVerdict: LiveAdoptabilityResult | undefined;
 						let checkedWriteIndex = 0;
 						let checkedOwnWriterIndex = 0;
-						let lastExternalCheckTailVersion = -1;
-						const checkedReads = new Set<string>();
-						const checkedListings = new Set<string>();
-						const checkedMetadata = new Set<string>();
 						const checkedHostFileStamps = new Map<string, string>();
-						const checkedExternalWaitKeys = new Set<string>();
+						const checkedReplayedExternalKeys = new Set<string>();
+						const metadataDelta = tail.openActiveDelta?.("metadataChanged");
+						const volatileCheckEnabled =
+							!speculativeConfig().processReuse.contentAddressedPaths.length &&
+							speculativeConfig().processReuse.volatilePaths.length > 0;
+						const readDelta = volatileCheckEnabled ? tail.openActiveDelta?.("reads") : undefined;
+						const listedDelta = volatileCheckEnabled ? tail.openActiveDelta?.("listings") : undefined;
+						let liveStatDelta: ReturnType<NonNullable<TraceTail["openActiveDelta"]>> | undefined;
 						const checkFixedExternalStat = (
 							rawPath: string,
 							follow: boolean,
@@ -3918,22 +3950,26 @@ export class LinuxProcessReuseBackend {
 							return undefined;
 						};
 						// Without targeted external push notifications, check live non-revoked external metadata once at consumer wait
-						// entry and once per newly observed entry during the wait; later external mutations remain covered by final admission.
+						// entry (seeded with the current active set) and incrementally per newly registered entry during the wait.
 						const checkConsumerWaitExternalInputs = (snap: TraceTail): LiveAdoptabilityResult | undefined => {
 							if (session.boostRefs <= 0) {
-								if (lastExternalCheckTailVersion !== -1) {
-									lastExternalCheckTailVersion = -1;
-									checkedExternalWaitKeys.clear();
+								if (liveStatDelta) {
+									liveStatDelta.close();
+									liveStatDelta = undefined;
+								}
+								if (checkedOwnWriterIndex !== 0 || checkedReplayedExternalKeys.size > 0) {
 									checkedOwnWriterIndex = 0;
+									checkedReplayedExternalKeys.clear();
 								}
 								return undefined;
 							}
-							if (snap.version !== lastExternalCheckTailVersion) {
-								lastExternalCheckTailVersion = snap.version;
-								if (snap.liveStats) {
-									for (const [statKey, obs] of snap.liveStats) {
-										if (checkedExternalWaitKeys.has(statKey)) continue;
-										checkedExternalWaitKeys.add(statKey);
+							if (!processExited) {
+								liveStatDelta ??= snap.openActiveDelta?.("liveStats");
+								if (liveStatDelta && liveStatDelta.pending.size > 0) {
+									for (const statKey of liveStatDelta.pending) {
+										liveStatDelta.pending.delete(statKey);
+										const obs = snap.liveStats?.get(statKey);
+										if (!obs) continue;
 										const sep = statKey.indexOf("\0");
 										if (sep <= 0) continue;
 										const target = statKey.slice(0, sep);
@@ -3950,8 +3986,8 @@ export class LinuxProcessReuseBackend {
 								for (const dep of writer.evidence.dependencies) {
 									if (dep.kind !== "metadata") continue;
 									const key = `r\0${dep.path}\0${dep.followSymlinks ? "1" : "0"}\0${dep.fields?.join(",") ?? ""}`;
-									if (checkedExternalWaitKeys.has(key)) continue;
-									checkedExternalWaitKeys.add(key);
+									if (checkedReplayedExternalKeys.has(key)) continue;
+									checkedReplayedExternalKeys.add(key);
 									const hit = checkFixedExternalStat(dep.path, dep.followSymlinks, dep.fields, dep.digest);
 									if (hit) return hit;
 								}
@@ -4073,7 +4109,14 @@ export class LinuxProcessReuseBackend {
 							const recordVerdict = (verdict: LiveAdoptabilityResult) => (stickyVerdict = verdict);
 							const run = (async (): Promise<LiveAdoptabilityResult | undefined> => {
 							try {
+								if (processExited) {
+									if (!lastSnap) return undefined;
+									const stale = await checkHostInputStale(lastSnap);
+									if (stale) return recordVerdict(stale);
+									return !domain ? checkConsumerWaitExternalInputs(lastSnap) : undefined;
+								}
 								const snap = await tail.read({ advanceParent });
+								lastSnap = snap;
 								if (probeStopped || session.signal.aborted || work.signal.aborted) return undefined;
 								if (snap.version !== lastTailVersion) {
 								lastTailVersion = snap.version;
@@ -4151,25 +4194,29 @@ export class LinuxProcessReuseBackend {
 										}
 									}
 								}
-								for (const rawChanged of snap.metadataChangedPaths ?? []) {
-									if (checkedMetadata.has(rawChanged)) continue;
-									checkedMetadata.add(rawChanged);
-									const target = path.posix.resolve(rawChanged);
-									if (
-										classifyObservedSpecialPath(target) ||
-										pathContains(session.sourceRoot, target) ||
-										pathContains(session.workspace.sandboxRoot, target) ||
-										pathContains(session.processRoot, target)
-									)
-										continue;
-									try {
-										lstatSync(target, { bigint: true });
-										return recordVerdict({ reason: `metadata_changed:${target}` });
-									} catch {
-										/* Vanished private object or unreadable path is verified at seal time. */
+								if (metadataDelta && metadataDelta.pending.size > 0) {
+									for (const rawChanged of metadataDelta.pending) {
+										metadataDelta.pending.delete(rawChanged);
+										const target = path.posix.resolve(rawChanged);
+										if (
+											classifyObservedSpecialPath(target) ||
+											pathContains(session.sourceRoot, target) ||
+											pathContains(session.workspace.sandboxRoot, target) ||
+											pathContains(session.processRoot, target)
+										)
+											continue;
+										try {
+											lstatSync(target, { bigint: true });
+											return recordVerdict({ reason: `metadata_changed:${target}` });
+										} catch {
+											/* Vanished private object or unreadable path is verified at seal time. */
+										}
 									}
 								}
-								if (!processCfg.contentAddressedPaths.length && processCfg.volatilePaths.length) {
+								if (
+									volatileCheckEnabled &&
+									((readDelta && readDelta.pending.size > 0) || (listedDelta && listedDelta.pending.size > 0))
+								) {
 									let inputsRead = false;
 									const checkVolatile = async (rawPath: string, listed: boolean): Promise<string | undefined> => {
 										const target = path.posix.resolve(rawPath);
@@ -4197,17 +4244,19 @@ export class LinuxProcessReuseBackend {
 										}
 										return undefined;
 									};
-									for (const rawRead of snap.readPaths ?? []) {
-										if (checkedReads.has(rawRead)) continue;
-										checkedReads.add(rawRead);
-										const reason = await checkVolatile(rawRead, Boolean(snap.listedPaths?.has(rawRead)));
-										if (reason) return recordVerdict({ reason });
+									if (readDelta) {
+										for (const rawRead of [...readDelta.pending]) {
+											readDelta.pending.delete(rawRead);
+											const reason = await checkVolatile(rawRead, Boolean(snap.listedPaths?.has(rawRead)));
+											if (reason) return recordVerdict({ reason });
+										}
 									}
-									for (const rawListed of snap.listedPaths ?? []) {
-										if (checkedListings.has(rawListed)) continue;
-										checkedListings.add(rawListed);
-										const reason = await checkVolatile(rawListed, true);
-										if (reason) return recordVerdict({ reason });
+									if (listedDelta) {
+										for (const rawListed of [...listedDelta.pending]) {
+											listedDelta.pending.delete(rawListed);
+											const reason = await checkVolatile(rawListed, true);
+											if (reason) return recordVerdict({ reason });
+										}
 									}
 								}
 								}
@@ -4277,11 +4326,22 @@ export class LinuxProcessReuseBackend {
 							});
 						const releaseAdvance = advancing();
 						releaseRunning = () => {
-							probeStopped = true;
+							processExited = true;
+							liveStatDelta?.close();
+							liveStatDelta = undefined;
 							stopLiveHandoffWatch?.();
 							stopLiveHandoffWatch = undefined;
-							if (session.rootProbe === probeSelfUnadoptable) session.rootProbe = undefined;
 							releaseAdvance();
+							if (domain) probeStopped = true;
+						};
+						stopProbe = () => {
+							probeStopped = true;
+							liveStatDelta?.close();
+							liveStatDelta = undefined;
+							metadataDelta?.close();
+							readDelta?.close();
+							listedDelta?.close();
+							if (session.rootProbe === probeSelfUnadoptable) session.rootProbe = undefined;
 						};
 						let launchArgv: readonly [string, ...string[]] | undefined;
 						if (!domain) {
@@ -5134,6 +5194,7 @@ export class LinuxProcessReuseBackend {
 					} finally {
 						resolveOwnership?.();
 						releaseRunning?.();
+						stopProbe?.();
 						await activeProbe;
 						const durationMs = Math.max(0, performance.now() - started);
 						if (!outlet) this.add(session, "executionMs", durationMs);
