@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { constants as fsConstants, type BigIntStats } from "node:fs";
+import { closeSync, constants as fsConstants, fstatSync, lstatSync, openSync, type BigIntStats } from "node:fs";
 import { access, lstat, mkdir, mkdtemp, open, readdir, readFile, realpath, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -82,6 +82,25 @@ export interface ThinkfsMount {
 	readonly createDeltaTracker: () => ThinkfsDeltaTracker;
 	readonly diffChanges: () => Promise<readonly ThinkfsDiffChange[]>;
 	readonly close: () => Promise<void>;
+}
+
+export interface ThinkfsFrozenRoot {
+	readonly root: string;
+	readonly dev: bigint;
+	readonly fd: number;
+}
+
+export interface ThinkfsBaselineGeneration {
+	readonly storeRoot: string;
+	readonly sourceRoot: string;
+	readonly branchName: string;
+	readonly branchId: string;
+	/** Borrow a pinned, verified FUSE mount handle for `branchName@0` across the duration of `op`. */
+	readonly withFrozenRoot: <T>(op: (frozen: ThinkfsFrozenRoot) => Promise<T>, signal?: AbortSignal) => Promise<T>;
+	/** Acquire an independent refcount lease keeping `branchName` alive until released. */
+	readonly retain: () => ThinkfsBaselineGeneration;
+	/** Release one lease (idempotent). Once unreferenced, `branchName` is unmounted and removed. */
+	readonly release: () => void;
 }
 
 interface ThinkfsCacheEntry {
@@ -906,6 +925,18 @@ export class ThinkfsCapabilityRegistry {
 	}
 }
 
+interface ManagedThinkfsGeneration {
+	readonly branchName: string;
+	readonly branchId: string;
+	readonly treeRoot: string;
+	refs: number;
+	activeReaders: number;
+	destroying: boolean;
+	frozenDev?: bigint;
+	pinnedRootFd?: number;
+	mounting?: Promise<void>;
+}
+
 interface ManagedThinkfsStore {
 	readonly sourceRoot: string;
 	readonly storeRoot: string;
@@ -916,8 +947,7 @@ interface ManagedThinkfsStore {
 	branchSequence: number;
 	initialized: boolean;
 	initPromise?: Promise<void>;
-	baselineBranch?: string;
-	baselineToken?: object;
+	readonly generations: Set<ManagedThinkfsGeneration>;
 	chain: Promise<void>;
 	readonly backgroundTasks: Set<Promise<unknown>>;
 	readonly activeMounts: Set<{ readonly branchName: string; readonly mountRoot: string; readonly close: () => Promise<void> }>;
@@ -980,6 +1010,7 @@ export class ThinkfsStoreManager {
 				fingerprint: cap.fingerprint,
 				branchSequence: 0,
 				initialized: false,
+				generations: new Set(),
 				chain: Promise.resolve(),
 				backgroundTasks: new Set(),
 				activeMounts: new Set(),
@@ -1063,53 +1094,198 @@ export class ThinkfsStoreManager {
 		}
 	}
 
-	private async ensureBaselineLocked(
-		store: ManagedThinkfsStore,
-		baselineToken?: object,
-		force = false,
-		signal?: AbortSignal,
-	): Promise<{ readonly branch: string | undefined; readonly created: boolean }> {
-		let created = false;
-		if (!store.initialized) {
-			await execThinkfsJson(store.binary, thinkfsStoreArgs(store, "init"), "init", undefined, signal);
-			store.initialized = true;
-			created = true;
+	private maybeDestroyGeneration(store: ManagedThinkfsStore, gen: ManagedThinkfsGeneration): void {
+		if (gen.refs > 0 || gen.activeReaders > 0 || gen.destroying) return;
+		gen.destroying = true;
+		gen.frozenDev = undefined;
+		if (gen.pinnedRootFd !== undefined) {
+			try {
+				closeSync(gen.pinnedRootFd);
+			} catch {}
+			gen.pinnedRootFd = undefined;
 		}
-		if (!force) {
-			if (baselineToken && store.baselineBranch && store.baselineToken === baselineToken) {
-				return { branch: store.baselineBranch, created };
-			}
-			if (!baselineToken && store.baselineBranch && store.baselineToken === undefined) {
-				return { branch: store.baselineBranch, created };
-			}
-		}
-		const previous = store.baselineBranch;
-		const baseName = `base-${++store.branchSequence}-${randomUUID().slice(0, 8)}`;
-		await this.createFuseBranchLocked(store, baseName, undefined, signal);
-		store.baselineBranch = baseName;
-		store.baselineToken = baselineToken;
-		if (previous) this.trackStoreBackground(store, this.removeBranch(store, previous));
-		return { branch: baseName, created: true };
+		store.generations.delete(gen);
+		this.trackStoreBackground(
+			store,
+			(async () => {
+				await gen.mounting?.catch(() => undefined);
+				await this.removeBranch(store, gen.branchName).catch(() => {});
+				await unmountThinkfsPath(gen.treeRoot, store.fusermountBinary).catch(() => {});
+				await waitForThinkfsMount(gen.treeRoot, false, speculativeConfig().filesystem.overlayReadyMs).catch(() => {});
+				invalidateSharedFilesystemReadView();
+			})(),
+		);
 	}
 
-	async bindBaselineToken(sourceRoot: string, baselineToken?: object): Promise<void> {
-		const pending = this.stores.get(path.resolve(sourceRoot));
-		if (!pending) return;
-		const store = await pending.catch(() => undefined);
-		if (store && store.baselineBranch) store.baselineToken = baselineToken;
+	private async pinGenerationFrozenRoot(store: ManagedThinkfsStore, gen: ManagedThinkfsGeneration): Promise<void> {
+		if (gen.pinnedRootFd !== undefined && gen.frozenDev !== undefined) return;
+		if (gen.mounting) {
+			await gen.mounting;
+			if (gen.pinnedRootFd !== undefined && gen.frozenDev !== undefined) return;
+		}
+		const pending = (async () => {
+			if (gen.pinnedRootFd !== undefined && gen.frozenDev !== undefined) return;
+			const openDirFlags = fsConstants.O_RDONLY | fsConstants.O_DIRECTORY | fsConstants.O_NOFOLLOW;
+			if (gen.frozenDev !== undefined) {
+				let fd = -1;
+				try {
+					fd = openSync(gen.treeRoot, openDirFlags);
+					const st = fstatSync(fd, { bigint: true });
+					if (st.isDirectory() && st.dev === gen.frozenDev) {
+						gen.pinnedRootFd = fd;
+						fd = -1;
+						return;
+					}
+				} catch {
+					/* Fall through to remount if runtime evicted the idle FUSE mount. */
+				} finally {
+					if (fd >= 0) {
+						try {
+							closeSync(fd);
+						} catch {}
+					}
+				}
+				gen.frozenDev = undefined;
+			}
+			let backingDev: bigint | undefined;
+			try {
+				backingDev = lstatSync(gen.treeRoot, { bigint: true }).dev;
+			} catch {
+				backingDev = undefined;
+			}
+			const trueBin = await resolveHostExecutable(undefined, "true", ["/bin/true", "/usr/bin/true"]).catch(
+				() => "/bin/true",
+			);
+			await execThinkfsJson(
+				store.binary,
+				thinkfsStoreArgs(store, "exec", gen.branchName, "--", trueBin),
+				"exec baseline mount",
+			);
+			const mounted = await waitForThinkfsMount(
+				gen.treeRoot,
+				true,
+				speculativeConfig().filesystem.overlayReadyMs,
+			);
+			if (!mounted) throw new Error(`ThinkFS baseline FUSE mount did not appear at ${gen.treeRoot}`);
+			let fd = openSync(gen.treeRoot, openDirFlags);
+			try {
+				const st = fstatSync(fd, { bigint: true });
+				if (
+					!st.isDirectory() ||
+					(backingDev !== undefined && st.dev === backingDev) ||
+					!(await mountedAsThinkfs(gen.treeRoot))
+				) {
+					throw new Error(`ThinkFS baseline FUSE root could not be confirmed at ${gen.treeRoot}`);
+				}
+				await readdir(gen.treeRoot);
+				gen.frozenDev = st.dev;
+				gen.pinnedRootFd = fd;
+				fd = -1;
+				invalidateSharedFilesystemReadView();
+			} finally {
+				if (fd >= 0) {
+					try {
+						closeSync(fd);
+					} catch {}
+				}
+			}
+		})().finally(() => {
+			if (gen.mounting === pending) gen.mounting = undefined;
+		});
+		gen.mounting = pending;
+		await pending;
+	}
+
+	private async withGenerationFrozenRoot<T>(
+		store: ManagedThinkfsStore,
+		gen: ManagedThinkfsGeneration,
+		op: (frozen: ThinkfsFrozenRoot) => Promise<T>,
+		signal?: AbortSignal,
+	): Promise<T> {
+		signal?.throwIfAborted();
+		if (gen.destroying) throw new Error(`ThinkFS baseline generation is disposed: ${gen.branchName}`);
+		gen.refs++;
+		gen.activeReaders++;
+		try {
+			await this.pinGenerationFrozenRoot(store, gen);
+			signal?.throwIfAborted();
+			if (gen.destroying || gen.pinnedRootFd === undefined || gen.frozenDev === undefined) {
+				throw new Error(`ThinkFS baseline frozen root unavailable: ${gen.branchName}`);
+			}
+			return await op({ root: gen.treeRoot, dev: gen.frozenDev, fd: gen.pinnedRootFd });
+		} finally {
+			gen.activeReaders = Math.max(0, gen.activeReaders - 1);
+			if (gen.activeReaders === 0 && gen.pinnedRootFd !== undefined) {
+				try {
+					closeSync(gen.pinnedRootFd);
+				} catch {}
+				gen.pinnedRootFd = undefined;
+			}
+			gen.refs = Math.max(0, gen.refs - 1);
+			this.maybeDestroyGeneration(store, gen);
+		}
+	}
+
+	private createGenerationHandle(store: ManagedThinkfsStore, gen: ManagedThinkfsGeneration): ThinkfsBaselineGeneration {
+		let released = false;
+		return {
+			storeRoot: store.storeRoot,
+			sourceRoot: store.sourceRoot,
+			branchName: gen.branchName,
+			branchId: gen.branchId,
+			withFrozenRoot: <T>(op: (frozen: ThinkfsFrozenRoot) => Promise<T>, signal?: AbortSignal) => {
+				if (released || gen.destroying)
+					return Promise.reject(new Error(`ThinkFS baseline generation is released: ${gen.branchName}`));
+				return this.withGenerationFrozenRoot(store, gen, op, signal);
+			},
+			retain: () => {
+				if (released || gen.destroying)
+					throw new Error(`ThinkFS baseline generation is released: ${gen.branchName}`);
+				gen.refs++;
+				return this.createGenerationHandle(store, gen);
+			},
+			release: () => {
+				if (released) return;
+				released = true;
+				gen.refs = Math.max(0, gen.refs - 1);
+				this.maybeDestroyGeneration(store, gen);
+			},
+		};
+	}
+
+	private async ensureInitializedLocked(store: ManagedThinkfsStore, signal?: AbortSignal): Promise<void> {
+		if (store.initialized) return;
+		await execThinkfsJson(store.binary, thinkfsStoreArgs(store, "init"), "init", undefined, signal);
+		store.initialized = true;
 	}
 
 	async syncBaseline(
 		sourceRoot: string,
 		options: ThinkfsCapabilityOptions = {},
-		baselineToken?: object,
-		force = false,
 		signal?: AbortSignal,
-	): Promise<boolean> {
+	): Promise<ThinkfsBaselineGeneration> {
 		const store = await this.getStore(sourceRoot, options);
 		return this.serialize(store, async () => {
-			const { created } = await this.ensureBaselineLocked(store, baselineToken, force, signal);
-			return created;
+			await this.ensureInitializedLocked(store, signal);
+			const baseName = `base-${++store.branchSequence}-${randomUUID().slice(0, 8)}`;
+			await this.createFuseBranchLocked(store, baseName, undefined, signal);
+			let branchId: string;
+			try {
+				branchId = this.lookupBranchId(store.storeRoot, baseName);
+			} catch (error) {
+				this.trackStoreBackground(store, this.removeBranch(store, baseName));
+				throw error;
+			}
+			const gen: ManagedThinkfsGeneration = {
+				branchName: baseName,
+				branchId,
+				treeRoot: path.join(store.storeRoot, "branches", branchId, "tree"),
+				refs: 1,
+				activeReaders: 0,
+				destroying: false,
+			};
+			store.generations.add(gen);
+			return this.createGenerationHandle(store, gen);
 		});
 	}
 
@@ -1117,7 +1293,7 @@ export class ThinkfsStoreManager {
 		readonly sourceRoot: string;
 		readonly privateRoot: string;
 		readonly needsInit: boolean;
-		readonly baselineToken?: object;
+		readonly baselineGeneration?: ThinkfsBaselineGeneration;
 		readonly options?: ThinkfsCapabilityOptions;
 		readonly signal?: AbortSignal;
 	}): Promise<ThinkfsMount> {
@@ -1132,22 +1308,30 @@ export class ThinkfsStoreManager {
 
 		const { branchName, branchId, treeRoot } = await this.serialize(store, async () => {
 			input.signal?.throwIfAborted();
-			const { branch: baselineBranch } = await this.ensureBaselineLocked(store, input.baselineToken, false, input.signal);
-			input.signal?.throwIfAborted();
+			await this.ensureInitializedLocked(store, input.signal);
 			const branchName = `b-${++store.branchSequence}-${randomUUID().slice(0, 8)}`;
-			try {
-				await this.createFuseBranchLocked(
-					store,
-					branchName,
-					baselineBranch ? `${baselineBranch}@0` : undefined,
-					input.signal,
-				);
-			} catch (error) {
-				if (!input.signal?.aborted && baselineBranch && store.baselineBranch === baselineBranch) {
-					store.baselineBranch = undefined;
-					store.baselineToken = undefined;
+			if (input.baselineGeneration) {
+				if (input.baselineGeneration.storeRoot !== store.storeRoot) {
+					throw new Error(`ThinkFS baseline generation belongs to a different store: ${input.baselineGeneration.branchName}`);
 				}
-				throw error;
+				const found = [...store.generations].find(
+					(item) =>
+						item.branchName === input.baselineGeneration!.branchName &&
+						item.branchId === input.baselineGeneration!.branchId,
+				);
+				if (!found || found.destroying) {
+					throw new Error(`ThinkFS baseline generation is unavailable: ${input.baselineGeneration.branchName}`);
+				}
+				const leasedHandle = input.baselineGeneration.retain();
+				try {
+					input.signal?.throwIfAborted();
+					await this.createFuseBranchLocked(store, branchName, `${found.branchName}@0`, input.signal);
+				} finally {
+					leasedHandle.release();
+				}
+			} else {
+				input.signal?.throwIfAborted();
+				await this.createFuseBranchLocked(store, branchName, undefined, input.signal);
 			}
 			const branchId = this.lookupBranchId(store.storeRoot, branchName);
 			const treeRoot = path.join(store.storeRoot, "branches", branchId, "tree");
@@ -1267,6 +1451,20 @@ export class ThinkfsStoreManager {
 			pending.map(async (storePromise) => {
 				const store = await storePromise.catch(() => undefined);
 				if (!store) return;
+				for (const gen of store.generations) {
+					gen.destroying = true;
+					gen.frozenDev = undefined;
+				}
+				await Promise.allSettled([...store.generations].map((gen) => gen.mounting));
+				for (const gen of store.generations) {
+					if (gen.pinnedRootFd !== undefined) {
+						try {
+							closeSync(gen.pinnedRootFd);
+						} catch {}
+						gen.pinnedRootFd = undefined;
+					}
+				}
+				store.generations.clear();
 				await Promise.allSettled([...store.activeMounts].map((entry) => entry.close()));
 				await Promise.allSettled([...store.backgroundTasks]);
 				await execThinkfsText(store.binary, [

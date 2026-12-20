@@ -805,7 +805,12 @@ op20_done:;
           .flags = O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC,
           .resolve = RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS,
       };
-      int parent_fd = rel_len > 0 ? openat2_retry(root_fd, rel_parent, &dir_how) : root_fd;
+      int parent_fd = -1;
+      if (root_fd < 0) {
+        errno = EBADF;
+      } else {
+        parent_fd = rel_len > 0 ? openat2_retry(root_fd, rel_parent, &dir_how) : root_fd;
+      }
       if (parent_fd < 0) {
         value = -1;
       } else {
@@ -948,7 +953,12 @@ op20_done:;
           .flags = O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC,
           .resolve = RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS,
       };
-      int parent_fd = rel_len > 0 ? openat2_retry(root_fd, rel_parent, &dir_how) : root_fd;
+      int parent_fd = -1;
+      if (root_fd < 0) {
+        errno = EBADF;
+      } else {
+        parent_fd = rel_len > 0 ? openat2_retry(root_fd, rel_parent, &dir_how) : root_fd;
+      }
       if (parent_fd < 0) {
         value = -1;
       } else {
@@ -1018,7 +1028,11 @@ op20_done:;
       int failed = count != 3 || napi_create_int32(env, value, &fd) ||
                    napi_get_undefined(env, &receiver) ||
                    napi_call_function(env, receiver, arguments[2], 1, &fd, &result);
-      close(value);
+      int close_rc = close(value);
+      if (operation == -23 && !failed && close_rc < 0) {
+        int err = errno ? errno : EIO;
+        return napi_create_int32(env, -err, &result) ? NULL : result;
+      }
       return failed ? NULL : result;
     }
     if (value < 0)

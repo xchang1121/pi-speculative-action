@@ -63,7 +63,31 @@ export function nativeProcessLibrary(binary) {
 	const startup = requireNative(`${binary}.node`);
 	const invalidDescriptor = Buffer.alloc(8);
 	invalidDescriptor.writeInt32LE(-1);
-	if (startup(-1, Buffer.alloc(24)) !== -9 || startup(-14, invalidDescriptor) !== -9)
+	const probePublish = Buffer.alloc(29);
+	probePublish.writeInt32LE(-1, 0);
+	probePublish.writeUInt32LE(2, 4);
+	probePublish.writeUInt32LE(0o700, 8);
+	probePublish.writeUInt32LE(0, 12);
+	probePublish.writeUInt32LE(1, 16);
+	probePublish.writeUInt32LE(0, 20);
+	probePublish[25] = 0x61; // "a\0"
+	const probeStaging = Buffer.alloc(20);
+	probeStaging.writeInt32LE(-1, 0);
+	probeStaging.writeUInt32LE(0o600, 4);
+	probeStaging.writeUInt32LE(1, 8);
+	probeStaging.writeUInt32LE(1, 12);
+	probeStaging[16] = 0x61;
+	probeStaging[18] = 0x62;
+	const probeFutimens = Buffer.alloc(24);
+	probeFutimens.writeInt32LE(-1, 0);
+	if (
+		startup(-1, Buffer.alloc(24)) !== -9 ||
+		startup(-14, invalidDescriptor) !== -9 ||
+		startup(-22, probePublish) !== -9 ||
+		probePublish.readUInt32LE(0) !== 0 ||
+		startup(-23, probeStaging, () => 1) !== -9 ||
+		startup(-24, probeFutimens) !== -9
+	)
 		throw new Error("qualified native filesystem reader unavailable; rebuild the Linux backend");
 	nativeFilesystem = startup;
 	return startup;

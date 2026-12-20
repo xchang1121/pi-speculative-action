@@ -242,6 +242,7 @@ import {
 	sandboxWorkspaceChanges,
 	snapshotDependency,
 	workspaceInputDigest,
+	workspaceInputEntry,
 	workspaceInputVersion,
 	WorkspaceSandboxService,
 	WorkspaceStructureCapture,
@@ -5321,6 +5322,7 @@ export class LinuxProcessReuseBackend {
 														projection.isWorkspacePhysical(physical)
 															? session.workspace.liveSourceIdentity!(stat)
 															: undefined,
+													borrowHostDigest: !session.workspace.hasFrozenBaseline,
 												}
 											: {}),
 									}
@@ -6273,18 +6275,21 @@ async function captureDependencies(
 	const locks = observations.flatMap((part) => part.locks ?? []);
 	const written = observations.flatMap((part) => part.written ?? []);
 	// Original versions belong to the transaction; a later pathname is never its input source.
-	const captureBefore = sharedWalk(async (relative: string) => {
-		const structure = snapshot.entries.get(relative);
-		if (!structure || structure.kind !== "file") return structure;
-		const digest = await workspaceInputDigest(snapshot, relative);
-		if (!digest) throw new Error(`transaction input version is unavailable: ${relative}`);
-		return { ...structure, digest };
-	});
-	const before = (physicalPath: string) => {
+	const captureBefore = sharedWalk(
+		async ([relative, listed]: readonly [string, boolean]) => {
+			const structure = await workspaceInputEntry(snapshot, relative, { listed });
+			if (!structure || structure.kind !== "file") return structure;
+			const digest = await workspaceInputDigest(snapshot, relative);
+			if (!digest) throw new Error(`transaction input version is unavailable: ${relative}`);
+			return { ...structure, digest };
+		},
+		([relative, listed]) => `${listed ? 1 : 0}:${relative}`,
+	);
+	const before = (physicalPath: string, listed = false) => {
 		const relative = relativeFilesystemPath(snapshot.root, physicalPath);
 		return relative === undefined
 			? Promise.reject(new Error(`workspace dependency escapes snapshot: ${physicalPath}`))
-			: captureBefore(relative);
+			: captureBefore([relative, listed]);
 	};
 	// A name it created itself depends only on having been free, not on everything else its directory held.
 	const created = new Set(written.map((name) => path.resolve(session.workspace.sandboxRoot, name)));
@@ -6306,7 +6311,7 @@ async function captureDependencies(
 			if (!absent) return undefined;
 			return captureAbsenceDependency(view.hostPrefix, slash(view.hostPrefix), false, [], undefined, hostReads);
 		}
-		const entry = await before(physical);
+		const entry = await before(physical, listed);
 		return snapshotDependency(
 			logical,
 			entry?.kind === "file" && entry.aliases
@@ -6527,7 +6532,9 @@ async function captureDependencies(
 		const projected =
 			entry && "observed" in entry && entry.observed
 				? (session.workspace.projectMetadata?.(entry.observed) ?? entry.observed)
-				: session.workspace.liveOriginal?.get(relative);
+				: session.workspace.hasFrozenBaseline
+					? undefined
+					: session.workspace.liveOriginal?.get(relative);
 		if (
 			projected &&
 			matchesPreOrPostRelatime(projected, dep, nonAtimeFields, observedAtimeNs, observedNonAtimeDigest)
@@ -6616,7 +6623,7 @@ async function captureDependencies(
 		const physical = session.projection.toPhysical(meta.path);
 		const relative = physical && relativeFilesystemPath(snapshot.root, physical);
 		if (!physical || relative === undefined) return undefined;
-		const entry = snapshot.entries.get(relative);
+		const entry = await workspaceInputEntry(snapshot, relative, { listed: false });
 		if (!entry) return workspaceDependency(physical, meta.path, "input", false);
 		if (entry.kind === "directory" && entry.observed) {
 			const projected = session.workspace.projectMetadata?.(entry.observed) ?? entry.observed;
@@ -6632,8 +6639,12 @@ async function captureDependencies(
 			return rebound;
 		}
 		if (entry.kind === "file") {
-			const live = session.workspace.liveOriginal?.get(relative);
-			if (live?.isFile()) {
+			const live = entry.observed
+				? (session.workspace.projectMetadata?.(entry.observed) ?? entry.observed)
+				: session.workspace.hasFrozenBaseline
+					? undefined
+					: session.workspace.liveOriginal?.get(relative);
+			if (live) {
 				const rebound = stripWorkspaceAtime(
 					{
 						...meta,
@@ -6696,9 +6707,16 @@ async function captureDependencies(
 			hasExcludedSegment(relative, session.workspace.observationExcludes)
 		)
 			return dependency.kind === "metadata" ? stripExternalAtime(dependency) : dependency;
-		const entry = snapshot.entries.get(relative);
+		const entry = await workspaceInputEntry(snapshot, relative, {
+			listed: dependency.kind === "directory" && dependency.entriesDigest !== undefined,
+		});
 		const up = relativeFilesystemPath(snapshot.root, path.dirname(physical));
-		const parent = up === undefined ? undefined : snapshot.entries.get(up);
+		const parent =
+			up === undefined
+				? undefined
+				: await workspaceInputEntry(snapshot, up, {
+						listed: dependency.kind === "absence" && dependency.parentEntriesDigest !== undefined,
+					});
 		if (
 			dependency.kind === "metadata" &&
 			parentWrites.has(physical) &&
@@ -6839,7 +6857,7 @@ async function captureDependencies(
 						: undefined;
 				if (captured === "denied") return undefined;
 				const entry = physical
-					? snapshot.entries.get(relativeFilesystemPath(snapshot.root, physical)!)
+					? await workspaceInputEntry(snapshot, relativeFilesystemPath(snapshot.root, physical)!, { listed: false })
 					: captured?.link !== undefined
 						? { kind: "symlink", target: captured.link }
 						: captured?.info.isDirectory()
@@ -7035,11 +7053,18 @@ async function captureDependencies(
 				!hasExcludedSegment(rel, session.workspace.observationExcludes);
 			let resolvedDep: DynamicDependency = { ...metadata, kind: role, path: depPath };
 			if (inWorkspace) {
-				const entry = snapshot.entries.get(rel!);
-				if (changed.has(depPath) || checkpointWritten.has(depPath) || created.has(depPhysical!)) {
+				if (
+					changed.has(depPath) ||
+					checkpointWritten.has(depPath) ||
+					created.has(depPhysical!) ||
+					(session.workspace.hasFrozenBaseline &&
+						(parentWrites.has(depPhysical!) ||
+							((selfOpenedOrListed.has(depPath) || relatimeOnlyTargets.has(depPath)) && !relatimeArmed)))
+				) {
 					wave.push(item);
 					continue;
 				}
+				const entry = snapshot.entries.get(rel!);
 				if (parentWrites.has(depPhysical!) && entry?.kind === "directory" && entry.observed) {
 					resolvedDep = {
 						...resolvedDep,
@@ -7126,7 +7151,8 @@ async function captureDependencies(
 						rel !== undefined &&
 						!hasExcludedSegment(rel, session.workspace.observationExcludes)
 					) {
-						input = stripWorkspaceAtime(input, snapshot.entries.get(rel), rel, atimeNs, nonAtimeDigest, relatimeArmed);
+						const relEntry = await workspaceInputEntry(snapshot, rel, { listed: false });
+						input = stripWorkspaceAtime(input, relEntry, rel, atimeNs, nonAtimeDigest, relatimeArmed);
 					} else {
 						input = await stripExternalAtime(input, atimeNs, nonAtimeDigest, relatimeArmed);
 					}

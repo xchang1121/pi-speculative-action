@@ -63,8 +63,10 @@ export interface ProvenanceValidationContext {
 	readonly failFast?: boolean;
 	/** Project sandbox stat evidence to match what the execution domain metadata image presents inside the sandbox. */
 	readonly projectMetadata?: (physicalPath: string, stat: BigIntStats) => FilesystemObservationEvidence;
-	/** Map an unmodified live-overlay stat back to its host lower-inode stat for sound digest-cache lookup. */
+	/** Map an unmodified live-overlay stat back to its host lower-inode stat for logical identity/alias projection. */
 	readonly liveSourceIdentity?: (physicalPath: string, stat: BigIntStats) => BigIntStats | undefined;
+	/** Whether liveSourceIdentity also shares live host file bytes (true on OverlayFS; false on frozen ThinkFS branches). */
+	readonly borrowHostDigest?: boolean;
 	/** Taints whose semantics the consumer proves equivalent in its execution domain. */
 	readonly acceptedTaints?: readonly ProvenanceTaint[];
 	/** Optional eBPF-version-gated validation cache shared across lookups in one execution domain. */
@@ -546,7 +548,7 @@ async function validateDependenciesInView(
 			const sourceIdentity = context.liveSourceIdentity?.(physicalPath, st.stat);
 			const cached =
 				cachedCapture(st.stat, physicalPath) ??
-				(sourceIdentity && Number(sourceIdentity.size) === Number(st.stat.size)
+				(context.borrowHostDigest !== false && sourceIdentity && Number(sourceIdentity.size) === Number(st.stat.size)
 					? cachedCapture(sourceIdentity, expected.path)
 					: undefined);
 			if (!cached) return undefined;
@@ -654,6 +656,7 @@ async function validateDependenciesInView(
 									aliases: expected.aliases,
 									resolvePath: context.resolvePath,
 									liveSourceIdentity: context.liveSourceIdentity,
+									borrowHostDigest: context.borrowHostDigest,
 									signal: context.signal,
 									view,
 								});
@@ -898,6 +901,7 @@ export async function captureFileDependency(
 		readonly signal?: AbortSignal;
 		readonly resolvePath?: ProvenanceValidationContext["resolvePath"];
 		readonly liveSourceIdentity?: ProvenanceValidationContext["liveSourceIdentity"];
+		readonly borrowHostDigest?: boolean;
 		readonly view?: FilesystemReadView;
 		readonly knownStat?: BigIntStats;
 	} = {},
@@ -918,7 +922,7 @@ export async function captureFileDependency(
 			true,
 			view,
 			stat,
-			sourceIdentity ? { stat: sourceIdentity, path: logicalPath } : undefined,
+			options.borrowHostDigest !== false && sourceIdentity ? { stat: sourceIdentity, path: logicalPath } : undefined,
 		);
 		const identityStat = options.liveSourceIdentity?.(physicalPath, content.stat) ?? content.stat;
 		let aliases = options.aliases;

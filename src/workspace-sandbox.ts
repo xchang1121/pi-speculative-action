@@ -87,6 +87,7 @@ import {
 	advanceFilesystemClock,
 	assertNoSymlinkPath,
 	cachedCapture,
+	captureFileDigest,
 	captureFilesystemEntry,
 	fileIdentity,
 	FILESYSTEM_OBSERVATION_FIELDS,
@@ -113,6 +114,7 @@ import { LinuxOverlayfsCapabilityRegistry, mountLinuxOverlayfs } from "./linux-o
 import {
 	ThinkfsCapabilityRegistry,
 	ThinkfsStoreManager,
+	type ThinkfsBaselineGeneration,
 	type ThinkfsCapabilityOptions,
 	type ThinkfsDeltaTracker,
 	type ThinkfsJournalBaselineIndex,
@@ -176,6 +178,8 @@ export type WorkspaceTreeEntry = WorkspaceEntryChange &
 				readonly kind: "file";
 				/** Owned byte source when an immutable lower entry is carried into a layered view. */
 				readonly contentPath?: string;
+				/** Kernel prestate observed from an immutable frozen baseline view. */
+				readonly observed?: FilesystemObservationEvidence;
 				readonly digest: Sha256Digest;
 				readonly metadataDigest: Sha256Digest;
 				readonly mode: number;
@@ -1664,6 +1668,8 @@ export interface SandboxWorkspaceContext {
 	readonly projectMetadata?: (stat: FilesystemObservationEvidence, physicalPath?: string) => FilesystemObservationEvidence;
 	/** Map an unmodified live-overlay regular-file stat back to its host lower-inode stat. */
 	readonly liveSourceIdentity?: (stat: BigIntStats) => BigIntStats | undefined;
+	/** True when this workspace reads an immutable frozen baseline (ThinkFS) rather than live host lower files. */
+	readonly hasFrozenBaseline?: boolean;
 	/** Host baseline stats captured when mounting a live lower view, keyed by normalized relative path. */
 	readonly liveOriginal?: ReadonlyMap<string, BigIntStats>;
 	/** Root entry names owned by the isolation substrate and invisible to effect observation. */
@@ -1689,6 +1695,10 @@ export interface SandboxWorkspaceObservation {
 	readonly initialStructure: WorkspaceStructureSnapshot;
 	readonly liveLower?: boolean;
 	readonly liveOriginal?: ReadonlyMap<string, BigIntStats>;
+	readonly thinkfsBaseline?: {
+		readonly generation: ThinkfsBaselineGeneration;
+		readonly cache: ThinkfsBaselineProofCache;
+	};
 	readonly metadata?: Awaited<ReturnType<typeof preserveSnapshotMetadata>> | Awaited<ReturnType<typeof preserveLiveOverlayMetadata>>;
 	readonly modes?: ReadonlyMap<string, number>;
 	readonly liveBase?: WorkspaceStructureSnapshot;
@@ -1717,12 +1727,251 @@ const workspaceDigests = new WeakMap<
 	WorkspaceStructureSnapshot,
 	(resource: string) => Promise<Sha256Digest | undefined>
 >();
+const workspaceEntries = new WeakMap<
+	WorkspaceStructureSnapshot,
+	(resource: string, options?: { readonly listed?: boolean }) => Promise<WorkspaceStructureEntry | undefined>
+>();
 /** The interval borrows its original version, including after a later writer replaces that name. */
 export const workspaceInputVersion = (snapshot: WorkspaceStructureSnapshot, resource: string) =>
 	workspaceVersions.get(snapshot)?.(resource);
 /** Content digest for a transaction input, reusing settled host file digests on live-lower overlays. */
 export const workspaceInputDigest = (snapshot: WorkspaceStructureSnapshot, resource: string) =>
 	workspaceDigests.get(snapshot)?.(resource);
+/** Structure entry for a transaction input, proving untouched ThinkFS baseline entries from `base-N@0`. */
+export const workspaceInputEntry = (
+	snapshot: WorkspaceStructureSnapshot,
+	resource: string,
+	options?: { readonly listed?: boolean },
+): Promise<WorkspaceStructureEntry | undefined> =>
+	workspaceEntries.get(snapshot)?.(resource, options) ?? Promise.resolve(snapshot.entries.get(resource));
+
+interface ThinkfsBaselineProofCache {
+	readonly original: ReadonlyMap<string, BigIntStats>;
+	readonly baselineSnapshot: WorkspaceStructureSnapshot;
+	readonly unlistedEntries: Map<string, Promise<WorkspaceStructureEntry | undefined>>;
+	readonly listedEntries: Map<string, Promise<WorkspaceStructureEntry | undefined>>;
+	readonly fileDigests: Map<string, Promise<Sha256Digest | undefined>>;
+}
+
+function createThinkfsBaselineProofCache(
+	original: ReadonlyMap<string, BigIntStats>,
+	baselineSnapshot: WorkspaceStructureSnapshot,
+): ThinkfsBaselineProofCache {
+	return {
+		original,
+		baselineSnapshot,
+		unlistedEntries: new Map(),
+		listedEntries: new Map(),
+		fileDigests: new Map(),
+	};
+}
+
+const thinkfsSnapshotTouched = new WeakMap<
+	ReadonlyMap<string, WorkspaceStructureEntry>,
+	{ readonly firstTouchedEpoch: ReadonlyMap<string, number>; readonly epoch: number }
+>();
+
+function isThinkfsSnapshotTouched(snapshot: WorkspaceStructureSnapshot, resource: string): boolean {
+	const state = thinkfsSnapshotTouched.get(snapshot.entries);
+	if (!state) return false;
+	const touchedAt = state.firstTouchedEpoch.get(resource);
+	return touchedAt !== undefined && touchedAt <= state.epoch;
+}
+
+function sameNonInodeFileMetadata(left: BigIntStats, right: BigIntStats): boolean {
+	return (
+		left.isFile() &&
+		right.isFile() &&
+		left.mode === right.mode &&
+		left.uid === right.uid &&
+		left.gid === right.gid &&
+		left.size === right.size &&
+		left.mtimeNs === right.mtimeNs &&
+		left.ctimeNs === right.ctimeNs
+	);
+}
+
+function normalizeFrozenBaselinePath(resource: string): string {
+	const normalized = resource ? slash(resource) : "";
+	if (normalized.startsWith("/") || normalized.split("/").includes("..")) {
+		throw new Error(`workspace baseline path escapes frozen root: ${resource}`);
+	}
+	return normalized === "." ? "" : normalized;
+}
+
+function proveThinkfsBaselineEntry(
+	generation: ThinkfsBaselineGeneration,
+	cache: ThinkfsBaselineProofCache,
+	resource: string,
+	listed: boolean,
+): Promise<WorkspaceStructureEntry | undefined> {
+	const norm = normalizeFrozenBaselinePath(resource);
+	const existing = listed
+		? cache.listedEntries.get(norm)
+		: (cache.listedEntries.get(norm) ?? cache.unlistedEntries.get(norm));
+	if (existing) return existing;
+	const map = listed ? cache.listedEntries : cache.unlistedEntries;
+	const pending = (async (): Promise<WorkspaceStructureEntry | undefined> => {
+		if (norm) {
+			const sep = norm.lastIndexOf("/");
+			const parent = sep >= 0 ? norm.slice(0, sep) : "";
+			const parentEntry = await proveThinkfsBaselineEntry(generation, cache, parent, false);
+			if (!parentEntry) return undefined;
+			if (parentEntry.kind === "symlink") {
+				throw new Error(`workspace baseline path traverses symlink: ${resource}`);
+			}
+			if (parentEntry.kind !== "directory") return undefined;
+		}
+		return generation.withFrozenRoot(async (frozen) => {
+			const target = norm ? path.join(frozen.root, norm) : frozen.root;
+			let captured: Awaited<ReturnType<typeof captureFilesystemEntry>>;
+			try {
+				captured = await captureFilesystemEntry(target, listed ? "directory" : undefined);
+			} catch (error) {
+				if (isMissing(error) || hasErrorCode(error, "ENOTDIR")) return undefined;
+				throw error;
+			}
+			if (captured.info.dev !== frozen.dev) {
+				throw new Error(`ThinkFS frozen baseline mount mismatch: ${resource}`);
+			}
+			const stat = captured.info;
+			if (stat.isDirectory()) {
+				const excludes = norm ? [] : speculativeConfig().filesystem.excludes;
+				return listed
+					? captureWorkspaceStructureEntry(captured, excludes)
+					: {
+							kind: "directory",
+							observed: Object.fromEntries(
+								FILESYSTEM_OBSERVATION_FIELDS.map((field) => [field, stat[field]]),
+							) as FilesystemObservationEvidence,
+							entriesDigest: "" as Sha256Digest,
+							metadataDigest: filesystemMetadataDigest(stat),
+							changeDigest: statChangeDigest(stat),
+							changeTimeMs: statMilliseconds(stat, "ctime"),
+							mode: Number(stat.mode & 511n),
+							uid: Number(stat.uid),
+							gid: Number(stat.gid),
+						};
+			}
+			if (stat.isFile()) {
+				const base = captureWorkspaceStructureEntry(captured) as Extract<WorkspaceStructureEntry, { kind: "file" }>;
+				const observed = Object.fromEntries(
+					FILESYSTEM_OBSERVATION_FIELDS.map((field) => [field, stat[field]]),
+				) as FilesystemObservationEvidence;
+				let entry: Extract<WorkspaceStructureEntry, { kind: "file" }> = { ...base, observed };
+				const hostStat = cache.original.get(norm);
+				const synth = cache.baselineSnapshot.entries.get(norm);
+				if (
+					stat.nlink === 1n &&
+					hostStat &&
+					hostStat.nlink > 1n &&
+					stat.ino !== hostStat.ino &&
+					sameNonInodeFileMetadata(stat, hostStat) &&
+					synth?.kind === "file" &&
+					synth.links === Number(hostStat.nlink) &&
+					synth.aliases?.length === synth.links
+				) {
+					let allSiblingsMatch = true;
+					for (const alias of synth.aliases) {
+						const relAlias = relativeFilesystemPath(cache.baselineSnapshot.root, alias);
+						if (!relAlias) {
+							allSiblingsMatch = false;
+							break;
+						}
+						const normAlias = normalizeFrozenBaselinePath(relAlias);
+						const aliasSep = normAlias.lastIndexOf("/");
+						const aliasParent = aliasSep >= 0 ? normAlias.slice(0, aliasSep) : "";
+						const aliasParentEntry = await proveThinkfsBaselineEntry(generation, cache, aliasParent, false);
+						if (aliasParentEntry?.kind !== "directory") {
+							allSiblingsMatch = false;
+							break;
+						}
+						try {
+							const sib = lstatSync(path.join(frozen.root, normAlias), { bigint: true });
+							if (sib.dev !== frozen.dev) {
+								throw new Error(`ThinkFS frozen baseline mount mismatch: ${relAlias}`);
+							}
+							if (!sameNonInodeFileMetadata(sib, hostStat)) {
+								allSiblingsMatch = false;
+								break;
+							}
+						} catch (error) {
+							if (!isMissing(error) && !hasErrorCode(error, "ENOTDIR")) throw error;
+							allSiblingsMatch = false;
+							break;
+						}
+					}
+					if (allSiblingsMatch) {
+						entry = {
+							...entry,
+							links: synth.links,
+							aliases: synth.aliases,
+							metadataDigest: synth.metadataDigest,
+						};
+					}
+				}
+				return entry;
+			}
+			return captureWorkspaceStructureEntry(captured);
+		});
+	})().catch((error) => {
+		if (map.get(norm) === pending) map.delete(norm);
+		throw error;
+	});
+	map.set(norm, pending);
+	return pending;
+}
+
+function proveThinkfsBaselineDigest(
+	generation: ThinkfsBaselineGeneration,
+	cache: ThinkfsBaselineProofCache,
+	resource: string,
+): Promise<Sha256Digest | undefined> {
+	const norm = normalizeFrozenBaselinePath(resource);
+	const existing = cache.fileDigests.get(norm);
+	if (existing) return existing;
+	const pending = (async (): Promise<Sha256Digest | undefined> => {
+		const entry = await proveThinkfsBaselineEntry(generation, cache, norm, false);
+		if (!entry || entry.kind !== "file") return undefined;
+		return generation.withFrozenRoot(async (frozen) => {
+			const captured = await captureFileDigest(
+				path.join(frozen.root, norm),
+				speculativeConfig().filesystem.maxTreeBytes,
+				undefined,
+				true,
+			);
+			if (captured.stat.dev !== frozen.dev) {
+				throw new Error(`ThinkFS frozen baseline mount mismatch: ${resource}`);
+			}
+			return `sha256:${captured.hash}` as Sha256Digest;
+		});
+	})().catch((error) => {
+		if (cache.fileDigests.get(norm) === pending) cache.fileDigests.delete(norm);
+		throw error;
+	});
+	cache.fileDigests.set(norm, pending);
+	return pending;
+}
+
+async function readThinkfsBaselineFile(
+	generation: ThinkfsBaselineGeneration,
+	cache: ThinkfsBaselineProofCache,
+	resource: string,
+	maxBytes: number,
+	contents?: ContentChunkPool,
+): Promise<RegularFileState | undefined> {
+	const norm = normalizeFrozenBaselinePath(resource);
+	const entry = await proveThinkfsBaselineEntry(generation, cache, norm, false);
+	if (!entry || entry.kind !== "file") return undefined;
+	if (entry.size > maxBytes) throw new Error("workspace input exceeds capture limit");
+	return generation.withFrozenRoot(async (frozen) => {
+		const state = await readRegularState(path.join(frozen.root, norm), maxBytes, undefined, contents);
+		if (state && state.identity?.dev !== frozen.dev) {
+			throw new Error(`ThinkFS frozen baseline mount mismatch: ${resource}`);
+		}
+		return state;
+	});
+}
 function createWorkspaceObservation(
 	data: SandboxWorkspaceObservation,
 	sourceChanges: (options?: { readonly includeExcluded?: boolean; readonly afterEpoch?: number }) => ResourceChangeSet,
@@ -1730,6 +1979,15 @@ function createWorkspaceObservation(
 ): WorkspaceObservation {
 	let workspace!: WorkspaceObservation;
 	const readBase = async (resource: string, maxBytes: number) => {
+		if (data.thinkfsBaseline) {
+			return readThinkfsBaselineFile(
+				data.thinkfsBaseline.generation,
+				data.thinkfsBaseline.cache,
+				resource,
+				maxBytes,
+				contents,
+			);
+		}
 		const file = data.baseline.files.get(resource);
 		if (file) {
 			if (file.content.byteLength > maxBytes) throw new Error("workspace input exceeds capture limit");
@@ -1924,6 +2182,7 @@ function createWorkspaceObservation(
 						: undefined;
 				}
 			: undefined,
+		hasFrozenBaseline: Boolean(data.thinkfsBaseline),
 		captureChanges: (frontier: readonly string[]) => collectSandboxChanges(workspace, frontier),
 		readBase: async (
 			resource: string,
@@ -2267,6 +2526,8 @@ interface SourceBaselineEntry {
 	atimeShield?: PromotableTask<SharedLiveOverlayAtimeShield | undefined>;
 	resolvedAtimeShield?: SharedLiveOverlayAtimeShield;
 	readonly baselineCursor?: ResourceVersionToken;
+	readonly thinkfsGeneration?: ThinkfsBaselineGeneration;
+	readonly thinkfsProofCache?: ThinkfsBaselineProofCache;
 	readonly pools: readonly ContentChunkPool[];
 	readonly release: () => Promise<void>;
 }
@@ -2858,7 +3119,6 @@ export class WorkspaceSandboxService {
 							new Error(`inputs changed while acquiring commit locks: ${continuityFailure}`),
 							"recoverable",
 						);
-					const staged = new Map<SandboxFileChange, BoundRelativeEntry>();
 					const syncBarriers = new Map<bigint, number>();
 					const rootBindings = new Map<string, CommitRootBinding>();
 					const descriptors = new Map<SandboxFileChange, FileHandle>();
@@ -2868,14 +3128,6 @@ export class WorkspaceSandboxService {
 					>();
 					const applied: SandboxWorkspaceChange[] = [];
 					const createdDirectories: BoundRelativeEntry[] = [];
-					const recordStaged = (change: SandboxFileChange, temporary: string) => {
-						const root = path.resolve(change.root);
-						staged.set(change, {
-							root,
-							relative: relativeFilesystemPath(root, temporary) ?? "",
-							target: temporary,
-						});
-					};
 					const objects = new Map<
 						string,
 						{
@@ -2956,10 +3208,17 @@ export class WorkspaceSandboxService {
 						if (checkRootBroken())
 							throw new RootBindingLostError("sandbox commit root binding changed during rollback");
 					};
+					const staging = new RootStagingLedger(rootBindings, checkRootBroken);
 					let useRootPublish = process.platform === "linux" && Boolean(nativeFilesystem);
 					try {
 						// Bind each mutated root once under commit locks before observing any baseline preimage.
 						if (useRootPublish) {
+							if (changes.some((change) => !change.validationOnly) && !supportsNativeRootPublish()) {
+								throw effectCommitFailure(
+									new Error("native root-bound commit protocol unavailable; rebuild the Linux backend"),
+									"recoverable",
+								);
+							}
 							for (const change of changes) {
 								if (change.validationOnly) continue;
 								const resolvedRoot = path.resolve(change.root);
@@ -3251,17 +3510,13 @@ export class WorkspaceSandboxService {
 										change.after!,
 										stageScratch,
 										{
-											onCreated: () => recordStaged(change, temporary),
+											onCreated: (bound) => staging.register(change.root, temporary, bound, change),
 											chmod: true,
 											syncBarriers,
 											modified: change.afterModified,
 											rootBinding: useRootPublish ? rootBindings.get(resolvedRoot) : undefined,
 											root: resolvedRoot,
 											checkRootBroken,
-											onRootStagingUnsupported: () => {
-												assertRootBindings();
-												useRootPublish = false;
-											},
 										},
 									);
 									if (!mtimeApplied && change.afterModified !== undefined) {
@@ -3283,16 +3538,12 @@ export class WorkspaceSandboxService {
 									stageMode,
 									stagingDir,
 									syncBarriers,
-									(createdPath) => recordStaged(change, createdPath),
+									(createdPath, bound) => staging.register(change.root, createdPath, bound, change),
 									{
 										modified: change.afterModified,
 										rootBinding: useRootPublish ? rootBindings.get(resolvedRoot) : undefined,
 										root: resolvedRoot,
 										checkRootBroken,
-										onRootStagingUnsupported: () => {
-											assertRootBindings();
-											useRootPublish = false;
-										},
 									},
 								);
 								if (!mtimeApplied && change.afterModified !== undefined) {
@@ -3317,7 +3568,7 @@ export class WorkspaceSandboxService {
 								const group = objects.get(`${Number(reference.before)}:${reference.path}`)!;
 								const sourceState = baselines.get(group.source) as RegularFileState | undefined;
 								if (isSameExistingObject(change)) continue;
-								const source = reference.before ? reference.path : staged.get(group.source)!.target;
+								const source = reference.before ? reference.path : staging.get(group.source)!.target;
 								const linkDir = change.before !== undefined ? path.dirname(change.target) : change.root;
 								const temporary = path.join(linkDir, `${SANDBOX_STAGING_FILE_PREFIX}${randomUUID()}.tmp`);
 								hadStaged = true;
@@ -3338,22 +3589,19 @@ export class WorkspaceSandboxService {
 								) {
 									const res = nativePublishAtRoot(binding.fd, 6, 0, dstSplit.parent, dstSplit.base, normSrc);
 									if (!res) {
-										assertRootBindings();
-										useRootPublish = false;
-									} else if (res.rc === 0) {
+										throw new Error(`sandbox staging link unavailable: ${temporary}`);
+									}
+									if (res.rc === 0) {
 										linkedAtRoot = true;
 									} else {
 										const code = getSystemErrorName(res.rc);
-										if (code === "ENOSYS" || code === "EBADF") {
-											assertRootBindings();
-											useRootPublish = false;
-										} else if (code === "ELOOP") {
+										if (code === "ELOOP") {
 											throw new Error(`sandbox path contains symlink: ${slash(relDst!)}`);
-										} else if (code === "EXDEV") {
-											throw new Error(`sandbox commit path escapes workspace: ${relDst!}`);
-										} else {
-											throw Object.assign(new Error(`sandbox staging link failed: ${temporary}: ${code}`), { code });
 										}
+										if (code === "EXDEV") {
+											throw new Error(`sandbox commit path escapes workspace: ${relDst!}`);
+										}
+										throw Object.assign(new Error(`sandbox staging link failed: ${temporary}: ${code}`), { code });
 									}
 								}
 								if (!linkedAtRoot) {
@@ -3361,7 +3609,7 @@ export class WorkspaceSandboxService {
 									await link(source, temporary);
 									assertRootBindings();
 								}
-								recordStaged(change, temporary);
+								staging.register(change.root, temporary, linkedAtRoot, change);
 								if (reference.before) {
 									assertRootBindings();
 									const linked = await view.stat(temporary);
@@ -3405,8 +3653,11 @@ export class WorkspaceSandboxService {
 							}
 							const res = nativePublishAtRoot(binding.fd, op, mode, split.parent, split.base, payloadSrc);
 							if (!res) {
-								useRootPublish = false;
-								return "fallback";
+								if (!hasTransactionSideEffects()) {
+									useRootPublish = false;
+									return "fallback";
+								}
+								throw new Error(`sandbox commit target unavailable: ${change.target}`);
 							}
 							if (res.rc === 0) return "done";
 							const code = getSystemErrorName(res.rc);
@@ -3421,7 +3672,11 @@ export class WorkspaceSandboxService {
 								assertRootBindings();
 								return "fallback";
 							}
-							if (code === "ENOSYS" || code === "EBADF" || (op === 0 && code === "EINVAL")) {
+							if (op === 0 && code === "EINVAL") {
+								assertRootBindings();
+								return "fallback";
+							}
+							if ((code === "ENOSYS" || code === "EBADF") && !hasTransactionSideEffects()) {
 								assertRootBindings();
 								useRootPublish = false;
 								return "fallback";
@@ -3493,12 +3748,12 @@ export class WorkspaceSandboxService {
 										continue;
 									}
 								} else if (isSandboxFileChange(change) && !change.operation) {
-									if (change.object && !staged.has(change)) continue;
-									const stagedEntry = staged.get(change);
+									if (change.object && !staging.has(change)) continue;
+									const stagedEntry = staging.get(change);
 									if (stagedEntry) {
 										const op: 0 | 1 = change.before === undefined ? 0 : 1;
 										if (tryRootPublish(change, op, 0, stagedEntry.target) === "done") {
-											staged.delete(change);
+											staging.markPublished(stagedEntry, change);
 											applied.push(change);
 											continue;
 										}
@@ -3573,7 +3828,7 @@ export class WorkspaceSandboxService {
 								}
 								continue;
 							}
-							if (change.object && !staged.has(change)) continue;
+							if (change.object && !staging.has(change)) continue;
 							if (change.operation && !change.object) {
 								// Native writes are authoritative from their first file effect; created parents still roll back.
 								await ensureParents();
@@ -3589,14 +3844,15 @@ export class WorkspaceSandboxService {
 								await writeContent(descriptor, change.after!, change.before);
 								continue;
 							}
-							const temporary = staged.get(change)?.target;
-							if (temporary) {
+							const stagedEntry = staging.get(change);
+							if (stagedEntry) {
+								const temporary = stagedEntry.target;
 								await ensureParents();
 								if (change.before === undefined) {
 									await publishNewFile(temporary, change.target, () => {
 										applied.push(change);
 									});
-									staged.delete(change);
+									staging.markPublished(stagedEntry, change);
 								} else {
 									try {
 										await replaceFile(temporary, change.target);
@@ -3612,7 +3868,7 @@ export class WorkspaceSandboxService {
 										await unlink(change.target);
 										await replaceFile(temporary, change.target);
 									}
-									staged.delete(change);
+									staging.markPublished(stagedEntry, change);
 									applied.push(change);
 								}
 							} else {
@@ -3686,6 +3942,7 @@ export class WorkspaceSandboxService {
 							try {
 								await restoreChanges(applied, baselines, view, contents, {
 									bindings: rootBindings,
+									staging,
 									assertBound: assertRollbackRootBound,
 									checkBroken: checkRootBroken,
 								});
@@ -3729,19 +3986,9 @@ export class WorkspaceSandboxService {
 						);
 						checkRootBroken();
 						let stagingCleanupError: unknown;
-						if (staged.size > 0) {
+						if (staging.size > 0) {
 							try {
-								await settleFilesystem([...staged], async ([change, entry]) => {
-									await removeAtBoundRoot(rootBindings, entry, {
-										isDir: false,
-										requireRegular: true,
-										allowMissing: true,
-										checkRootBroken,
-										fallbackRemove: () => rm(entry.target, { force: true }),
-										label: "sandbox staging cleanup failed",
-									});
-									staged.delete(change);
-								});
+								await staging.cleanupAll("sandbox staging cleanup failed");
 							} catch (cleanupError) {
 								stagingCleanupError = cleanupError;
 							}
@@ -3989,6 +4236,7 @@ export class WorkspaceSandboxService {
 			readonly original: ReadonlyMap<string, BigIntStats>;
 			readonly liveOverlayCache?: LiveOverlayBaselineCache;
 			readonly baseline?: SourceBaselineEntry;
+			readonly thinkfsGeneration?: ThinkfsBaselineGeneration;
 		},
 		overlayOpts: LiveOverlayMountOptions,
 		leases: LeaseScope,
@@ -4007,7 +4255,7 @@ export class WorkspaceSandboxService {
 					sourceRoot,
 					privateRoot: root,
 					needsInit: false,
-					baselineToken: input.baseline,
+					baselineGeneration: input.thinkfsGeneration ?? input.baseline?.thinkfsGeneration,
 					options: overlayOpts,
 					signal,
 				}),
@@ -4198,6 +4446,7 @@ export class WorkspaceSandboxService {
 			readonly original: ReadonlyMap<string, BigIntStats>;
 			readonly liveOverlayCache: LiveOverlayBaselineCache;
 			readonly baseline?: SourceBaselineEntry;
+			readonly thinkfsGeneration?: ThinkfsBaselineGeneration;
 		},
 		overlayOpts: LiveOverlayMountOptions,
 		leases: LeaseScope,
@@ -4465,12 +4714,15 @@ export class WorkspaceSandboxService {
 				const cursor = await versions.observeChanges();
 				stagedLeases.adopt(cursor, (item) => item.release());
 				if (!cursor.watching || signal.aborted || this.lifetime.sealed) return;
+				const stagedGen = cachedBaseline.thinkfsGeneration?.retain();
+				if (stagedGen) stagedLeases.defer(() => stagedGen.release());
 				const mounted = await this.mountLiveOverlayBase(
 					sourceRoot,
 					{
 						captured: cachedBaseline.captured,
 						original: cachedBaseline.original,
 						baseline: cachedBaseline,
+						thinkfsGeneration: stagedGen,
 					},
 					overlayOpts,
 					stagedLeases,
@@ -4643,6 +4895,8 @@ export class WorkspaceSandboxService {
 			readonly original: ReadonlyMap<string, BigIntStats>;
 			readonly liveOverlayCache?: LiveOverlayBaselineCache;
 			readonly baselineCursor?: ResourceVersionToken;
+			readonly thinkfsGeneration?: ThinkfsBaselineGeneration;
+			readonly thinkfsProofCache?: ThinkfsBaselineProofCache;
 			readonly pools: readonly ContentChunkPool[];
 			readonly atimeShield?: SharedLiveOverlayAtimeShield;
 		},
@@ -4650,15 +4904,20 @@ export class WorkspaceSandboxService {
 		if (this.lifetime.sealed) {
 			if (entry.baselineCursor) void Promise.resolve(entry.baselineCursor.release()).catch(() => {});
 			if (entry.atimeShield) void entry.atimeShield.releaseOwner().catch(() => {});
+			entry.thinkfsGeneration?.release();
 			return undefined;
 		}
 		this.invalidateStagedOverlays(watchKey);
 		const releases = entry.pools.map((pool) => pool.retain());
 		const priorCached = this.sourceBaselines.get(watchKey);
 		if (priorCached) void priorCached.release().catch(() => {});
-		const { atimeShield: initialShield, ...rest } = entry;
+		const { atimeShield: initialShield, thinkfsProofCache: explicitProofCache, ...rest } = entry;
+		const thinkfsProofCache =
+			explicitProofCache ??
+			(entry.thinkfsGeneration ? createThinkfsBaselineProofCache(entry.original, entry.captured.snapshot) : undefined);
 		const stored: SourceBaselineEntry = {
 			...rest,
+			...(thinkfsProofCache ? { thinkfsProofCache } : {}),
 			...(initialShield
 				? {
 						atimeShield: {
@@ -4670,6 +4929,7 @@ export class WorkspaceSandboxService {
 				: {}),
 			release: async () => {
 				const shield = await stored.atimeShield?.promise.catch(() => undefined);
+				entry.thinkfsGeneration?.release();
 				await Promise.allSettled([
 					...releases.map((fn) => fn()),
 					...(entry.baselineCursor ? [Promise.resolve(entry.baselineCursor.release())] : []),
@@ -4761,6 +5021,7 @@ export class WorkspaceSandboxService {
 			// Acquire the next watcher cursor BEFORE computing the final delta scan and syncing ThinkFS
 			// so concurrent edits arriving during syncBaseline/settle always have epoch > baselineCursor.epoch.
 			let baselineCursor: ResourceVersionToken | undefined;
+			let thinkfsGeneration: ThinkfsBaselineGeneration | undefined;
 			let captured: WorkspaceCapturedVersions | undefined;
 			let original: ReadonlyMap<string, BigIntStats> | undefined;
 			let liveOverlayCache: LiveOverlayBaselineCache | undefined;
@@ -4786,7 +5047,7 @@ export class WorkspaceSandboxService {
 			// Import/sync ThinkFS before capturing host baseline stats so relatime updates from
 			// ThinkFS's own tree read are reflected in the baseline lstat snapshot.
 			if (useThinkfs) {
-				await this.thinkfsManager.syncBaseline(sourceRoot, overlayOpts, undefined, true, signal);
+				thinkfsGeneration = await this.thinkfsManager.syncBaseline(sourceRoot, overlayOpts, signal);
 				signal?.throwIfAborted();
 			}
 			if (matchesConfig && typeof scan === "object") {
@@ -4869,7 +5130,9 @@ export class WorkspaceSandboxService {
 			extendedShield = undefined;
 			const cursorToStore = baselineCursor;
 			baselineCursor = undefined;
-			const stored = this.storeSourceBaseline(watchKey, {
+			const generationToStore = thinkfsGeneration;
+			thinkfsGeneration = undefined;
+			this.storeSourceBaseline(watchKey, {
 				capturedAtMs,
 				maxTreeBytes: configured.maxTreeBytes,
 				excludesKey,
@@ -4878,11 +5141,12 @@ export class WorkspaceSandboxService {
 				original,
 				liveOverlayCache,
 				baselineCursor: cursorToStore,
+				thinkfsGeneration: generationToStore,
 				pools: [],
 				atimeShield: shieldToStore,
 			});
-			if (useThinkfs) await this.thinkfsManager.bindBaselineToken(sourceRoot, stored);
 			} finally {
+				thinkfsGeneration?.release();
 				if (baselineCursor) await Promise.resolve(baselineCursor.release()).catch(() => {});
 				if (extendedShield) await extendedShield.releaseOwner().catch(() => {});
 			}
@@ -5505,15 +5769,19 @@ export class WorkspaceSandboxService {
 			const cachedBaseline = !nextDirectories && reuseWatcher ? this.sourceBaselines.get(watchKey) : undefined;
 			let baselinePools: ContentChunkPool[] | undefined;
 			let baselineCapturedAtMs: number | undefined;
-			let baselineHasContent = !live;
+			let baselineHasContent = !live && driver !== "thinkfs";
 			const baselineUsable =
 				cachedBaseline &&
-				(live || cachedBaseline.hasContent) &&
+				(live || driver === "thinkfs" || cachedBaseline.hasContent) &&
+				(driver !== "thinkfs" || Boolean(cachedBaseline.thinkfsGeneration && cachedBaseline.thinkfsProofCache)) &&
 				cachedBaseline.maxTreeBytes === configured.maxTreeBytes &&
 				cachedBaseline.excludesKey === excludesKey &&
 				cachedBaseline.pools.every((pool) => !pool.closed);
 			let nextBaselineCursor: ResourceVersionToken | undefined;
 			leases.defer(() => (nextBaselineCursor ? Promise.resolve(nextBaselineCursor.release()).catch(() => {}) : undefined));
+			let thinkfsGeneration: ThinkfsBaselineGeneration | undefined;
+			let thinkfsProofCache: ThinkfsBaselineProofCache | undefined;
+			leases.defer(() => thinkfsGeneration?.release());
 			const acquireNextBaselineCursor = async () => {
 				if (!reuseWatcher || nextDirectories || nextBaselineCursor) return;
 				const token = await versions.observeChanges().catch(() => undefined);
@@ -5537,10 +5805,15 @@ export class WorkspaceSandboxService {
 				registerBaselineRefresh();
 				await acquireNextBaselineCursor();
 			}
-			if (driver === "thinkfs" && live && !(baselineUsable && baselineScan === "unchanged")) {
-				registerBaselineRefresh();
-				await this.thinkfsManager.syncBaseline(sourceRoot, options, undefined, true, options.signal);
-				options.signal?.throwIfAborted();
+			if (driver === "thinkfs") {
+				if (baselineUsable && baselineScan === "unchanged") {
+					thinkfsGeneration = cachedBaseline.thinkfsGeneration!.retain();
+					thinkfsProofCache = cachedBaseline.thinkfsProofCache!;
+				} else {
+					registerBaselineRefresh();
+					thinkfsGeneration = await this.thinkfsManager.syncBaseline(sourceRoot, options, options.signal);
+					options.signal?.throwIfAborted();
+				}
 			}
 			if (baselineUsable && baselineScan === "unchanged") {
 				for (const pool of cachedBaseline.pools) leases.defer(pool.retain());
@@ -5561,10 +5834,10 @@ export class WorkspaceSandboxService {
 			) {
 				registerBaselineRefresh();
 				await acquireNextBaselineCursor();
-				const captureContent = !live;
+				const captureContent = !live && driver !== "thinkfs";
 				const settledBaseline = captureContent ? await this.retainSettledBaseline(configured.maxTreeBytes) : undefined;
 				leases.defer(settledBaseline?.release);
-				if (!live) {
+				if (captureContent) {
 					sharedView = await openFilesystemReadView();
 					leases.defer(() => sharedView?.close());
 				}
@@ -5630,10 +5903,10 @@ export class WorkspaceSandboxService {
 					this.sourceBaselines.delete(watchKey);
 					void cachedBaseline.release().catch(() => {});
 				}
-				const captureContent = !live;
+				const captureContent = !live && driver !== "thinkfs";
 				const settledBaseline = captureContent ? await this.retainSettledBaseline(configured.maxTreeBytes) : undefined;
 				leases.defer(settledBaseline?.release);
-				if (!sharedView && !live) {
+				if (!sharedView && captureContent) {
 					sharedView = await openFilesystemReadView();
 					leases.defer(() => sharedView?.close());
 				}
@@ -5700,6 +5973,9 @@ export class WorkspaceSandboxService {
 			}
 			original ??= LayeredMap.fork(new Map([...captured.entries].map(([name, entry]) => [name, entry.captured.info])));
 			if (live) liveOverlayCache ??= buildLiveOverlayCache(original, captured.snapshot, false, driver === "thinkfs");
+			if (thinkfsGeneration && !thinkfsProofCache) {
+				thinkfsProofCache = createThinkfsBaselineProofCache(original, captured.snapshot);
+			}
 			let activeBaseline: SourceBaselineEntry | undefined =
 				baselineUsable && baselineScan === "unchanged" ? cachedBaseline : undefined;
 			if (live && baselineScan !== "unchanged") {
@@ -5719,12 +5995,11 @@ export class WorkspaceSandboxService {
 					original,
 					liveOverlayCache,
 					baselineCursor,
+					thinkfsGeneration: thinkfsGeneration?.retain(),
+					thinkfsProofCache,
 					pools: baselinePools,
 					atimeShield: shieldToStore,
 				});
-				if (driver === "thinkfs" && live) {
-					await this.thinkfsManager.bindBaselineToken(sourceRoot, activeBaseline);
-				}
 			}
 			finishBaselineRefresh();
 			if (nextBaselineCursor) {
@@ -5765,7 +6040,7 @@ export class WorkspaceSandboxService {
 				try {
 					fastMounted = await this.mountFastLiveOverlay(
 						sourceRoot,
-						{ captured, original, liveOverlayCache, baseline: activeBaseline },
+						{ captured, original, liveOverlayCache, baseline: activeBaseline, thinkfsGeneration },
 						{ ...options, driver: driver === "thinkfs" ? "thinkfs" : "overlayfs" },
 						fastLeases,
 						process.platform === "linux" && !!options.liveLower,
@@ -5803,7 +6078,7 @@ export class WorkspaceSandboxService {
 				processRoot = path.join(root, "process");
 				const lowerRoot = path.join(root, "tree");
 				await mkdir(processRoot);
-				if (!live) await materializeWorkspaceTree(captured, lowerRoot, options.signal);
+				if (!live && driver !== "thinkfs") await materializeWorkspaceTree(captured, lowerRoot, options.signal);
 				options.signal?.throwIfAborted();
 				sandboxRoot = lowerRoot;
 				overlay =
@@ -5813,7 +6088,7 @@ export class WorkspaceSandboxService {
 									sourceRoot,
 									privateRoot: root,
 									needsInit: false,
-									baselineToken: activeBaseline,
+									baselineGeneration: thinkfsGeneration,
 									options,
 									signal: options.signal,
 								}),
@@ -5836,7 +6111,7 @@ export class WorkspaceSandboxService {
 				if (overlay) sandboxRoot = overlay.root;
 				leases.defer(() => settleFilesystem(pins, (handle) => handle.close()));
 				overlayRootStat = live ? await lstat(sandboxRoot, { bigint: true }) : undefined;
-				const thinkfsFallback = Boolean(live && overlay?.driver === "thinkfs");
+				const thinkfsFallback = overlay?.driver === "thinkfs";
 				metadata = await preserveSnapshotMetadata(
 					sourceRoot,
 					live && !thinkfsFallback ? overlay!.upperRoot : sandboxRoot,
@@ -5907,13 +6182,19 @@ export class WorkspaceSandboxService {
 				initialStructure,
 				liveLower: !!live,
 				...(live ? { liveOriginal: original } : {}),
+				...(overlay?.driver === "thinkfs" && thinkfsGeneration && thinkfsProofCache
+					? { thinkfsBaseline: { generation: thinkfsGeneration, cache: thinkfsProofCache } }
+					: {}),
 				...(overlay
 					? {
 							overlay: {
 								baseline: initialStructure,
 								device: String((overlayRootStat ?? (await lstat(sandboxRoot, { bigint: true }))).dev),
 								upperRoot: overlay.upperRoot,
-								preserveHardlinks: preserveHardlinks || Boolean(overlay.preservesHardlinks),
+								preserveHardlinks:
+									overlay.driver === "thinkfs"
+										? Boolean(overlay.preservesHardlinks)
+										: preserveHardlinks || Boolean(overlay.preservesHardlinks),
 								...(overlay.driver === "thinkfs" ? { createDeltaTracker: overlay.createDeltaTracker } : {}),
 							},
 						}
@@ -8290,6 +8571,15 @@ async function createWorkspaceTransactionDriver(
 		current = false,
 		retainIn?: Map<string, VerifiedVersionEntry>,
 	): Promise<RegularFileState | undefined> => {
+		if (
+			!current &&
+			workspace.thinkfsBaseline &&
+			!original.files.has(resource) &&
+			!workspace.baselineFrontier.has(resource) &&
+			!isThinkfsSnapshotTouched(original.snapshot, resource)
+		) {
+			return workspace.readBase(resource);
+		}
 		const entry = original.snapshot.entries.get(resource);
 		if (entry?.kind !== "file") return;
 		if (!original.files.has(resource))
@@ -8388,13 +8678,55 @@ async function createWorkspaceTransactionDriver(
 				if (capture.racing.includes(resource)) throw new Error("workspace transaction input is unavailable");
 				return { kind: "deferred" as const, entry };
 			};
+			const overlayDev = workspace.overlay ? BigInt(workspace.overlay.device) : undefined;
+			const isUntouchedThinkfsBaseline = (resource: string): boolean =>
+				Boolean(
+					workspace.thinkfsBaseline &&
+						capture.before &&
+						!workspace.baselineFrontier.has(resource) &&
+						!isThinkfsSnapshotTouched(capture.before, resource),
+				);
 			const input = async (resource: string, maxBytes = Infinity) => {
+				if (capture.status === "contaminated" || !capture.before || !capture.versions)
+					throw new Error("workspace transaction input is unavailable");
+				if (isUntouchedThinkfsBaseline(resource)) {
+					return (await workspace.readBase(resource, maxBytes))?.content;
+				}
 				const ref = resolveTransactionFile(resource);
 				if (!ref) return undefined;
 				if (ref.entry.size > maxBytes) throw new Error("workspace transaction input exceeds capture limit");
 				return (await readVersion(capture.versions!, resource, false, capture.retainedVersions))?.content;
 			};
+			const inputEntry = async (
+				resource: string,
+				options?: { readonly listed?: boolean },
+			): Promise<WorkspaceStructureEntry | undefined> => {
+				if (capture.status === "contaminated" || !capture.before || !capture.versions)
+					throw new Error("workspace transaction input is unavailable");
+				if (isUntouchedThinkfsBaseline(resource)) {
+					const proven = await proveThinkfsBaselineEntry(
+						workspace.thinkfsBaseline!.generation,
+						workspace.thinkfsBaseline!.cache,
+						resource,
+						Boolean(options?.listed),
+					);
+					if (proven && overlayDev !== undefined && "observed" in proven && proven.observed) {
+						return { ...proven, observed: { ...proven.observed, dev: overlayDev } };
+					}
+					return proven;
+				}
+				return capture.before.entries.get(resource);
+			};
 			const inputDigest = async (resource: string): Promise<Sha256Digest | undefined> => {
+				if (capture.status === "contaminated" || !capture.before || !capture.versions)
+					throw new Error("workspace transaction input is unavailable");
+				if (isUntouchedThinkfsBaseline(resource)) {
+					return proveThinkfsBaselineDigest(
+						workspace.thinkfsBaseline!.generation,
+						workspace.thinkfsBaseline!.cache,
+						resource,
+					);
+				}
 				const ref = resolveTransactionFile(resource);
 				if (!ref) return undefined;
 				const { entry } = ref;
@@ -8422,6 +8754,7 @@ async function createWorkspaceTransactionDriver(
 			if (capture.before) {
 				workspaceVersions.set(capture.before, input);
 				workspaceDigests.set(capture.before, inputDigest);
+				workspaceEntries.set(capture.before, inputEntry);
 			}
 			active.add(capture);
 			return {
@@ -9414,6 +9747,7 @@ async function refreshTouchedSiblingAliases(
 	entries: LayeredMap<string, WorkspaceStructureEntry>,
 	refresh: ReadonlySet<string>,
 	touchedObjects: ReadonlySet<string>,
+	onTouched?: (resource: string) => void,
 ): Promise<void> {
 	if (touchedObjects.size === 0) return;
 	// POSIX link()/unlink() updates st_nlink/st_ctime on all hardlink aliases sharing dev:ino even when diff only names one path.
@@ -9430,9 +9764,24 @@ async function refreshTouchedSiblingAliases(
 		const entry = captured
 			? captureWorkspaceStructureEntry(captured, resource ? [] : speculativeConfig().filesystem.excludes)
 			: undefined;
+		onTouched?.(resource);
 		if (entry) entries.set(resource, entry);
 		else entries.delete(resource);
 	});
+}
+function assertLowerHardlinkPreserved(
+	preserveHardlinks: boolean,
+	resource: string,
+	entry: WorkspaceStructureEntry | undefined,
+): void {
+	if (
+		!preserveHardlinks &&
+		resource &&
+		entry?.kind === "file" &&
+		entry.links > 1 &&
+		entry.aliases?.length === entry.links
+	)
+		throw new Error(`lower_hardlink_mutation:${resource}`);
 }
 /** Changed upper objects select the merged paths to read; actual directory names
  * decide visibility without a second implementation of OverlayFS whiteouts. */
@@ -9479,16 +9828,6 @@ function createOverlayStructureCapture(
 			FILESYSTEM_OBSERVATION_FIELDS.every((field) => left[field] === right[field]));
 	const hasAliasImpact = (entry: WorkspaceStructureEntry | undefined) =>
 		entry?.kind === "file" && (entry.links > 1 || Boolean(entry.aliases?.length));
-	const assertLowerHardlinkPreserved = (resource: string, entry: WorkspaceStructureEntry | undefined) => {
-		if (
-			!preserveHardlinks &&
-			resource &&
-			entry?.kind === "file" &&
-			entry.links > 1 &&
-			entry.aliases?.length === entry.links
-		)
-			throw new Error(`lower_hardlink_mutation:${resource}`);
-	};
 	return async (): Promise<WorkspaceStructureSnapshot> => {
 		const retained = previous;
 		const upper = await capture.capture();
@@ -9525,7 +9864,7 @@ function createOverlayStructureCapture(
 		const dirty = new Set<string>();
 		const listings = new Map<string, ReadonlySet<string>>();
 		for (const [resource, entry] of upper.entries) {
-			assertLowerHardlinkPreserved(resource, baseline.entries.get(resource));
+			assertLowerHardlinkPreserved(preserveHardlinks, resource, baseline.entries.get(resource));
 			for (const name of workspaceAncestors(resource)) {
 				refresh.add(name);
 				if (retained?.upper.entries.get(resource) !== entry) dirty.add(name);
@@ -9585,7 +9924,7 @@ function createOverlayStructureCapture(
 				for (let current = name; current; current = path.dirname(current).replace(/^\.$/, "")) {
 					const names = listings.get(path.dirname(current).replace(/^\.$/, ""));
 					if (names && !names.has(path.basename(current))) {
-						assertLowerHardlinkPreserved(name, baseline.entries.get(name));
+						assertLowerHardlinkPreserved(preserveHardlinks, name, baseline.entries.get(name));
 						recordAliasImpact(entries.get(name));
 						entries.delete(name);
 						hasDeletions = true;
@@ -9606,7 +9945,7 @@ function createOverlayStructureCapture(
 /** Capture only incremental ThinkFS-journaled changes on a mounted FUSE worktree without rescanning unmodified directories. */
 function createThinkfsStructureCapture(
 	sandboxRoot: string,
-	{ baseline, device }: NonNullable<SandboxWorkspaceObservation["overlay"]>,
+	{ baseline, device, preserveHardlinks = false }: NonNullable<SandboxWorkspaceObservation["overlay"]>,
 	createDeltaTracker: () => ThinkfsDeltaTracker,
 	versions?: FilesystemVersionSource,
 	getBaselineIndex?: () => ThinkfsJournalBaselineIndex | undefined,
@@ -9619,6 +9958,8 @@ function createThinkfsStructureCapture(
 		allowExternalLinks,
 	);
 	const tracker = createDeltaTracker();
+	let epoch = 0;
+	const firstTouchedEpoch = new Map<string, number>();
 	let previous:
 		| {
 				readonly snapshot: WorkspaceStructureSnapshot;
@@ -9659,6 +10000,7 @@ function createThinkfsStructureCapture(
 		const fullPrune = isFull;
 		const removedDirs = new Set<string>();
 		const touchedObjects = new Set<string>();
+		const newlyTouched = new Set<string>();
 		const recordAliasImpact = (item: WorkspaceStructureEntry | undefined) => {
 			if (item?.kind === "file" && (item.links > 1 || Boolean(item.aliases?.length))) {
 				aliasesAffected = true;
@@ -9668,9 +10010,11 @@ function createThinkfsStructureCapture(
 		try {
 			for (const item of filteredPaths) {
 				const rel = item ? path.normalize(item) : "";
+				assertLowerHardlinkPreserved(preserveHardlinks, rel, baseline.entries.get(rel));
 				for (const name of workspaceAncestors(rel)) refresh.add(name);
 			}
 			await mapFilesystem([...refresh], async (resource) => {
+				newlyTouched.add(resource);
 				const prior = entries.get(resource);
 				const prevListing = listings.get(resource);
 				const captured = await captureFilesystemEntry(path.join(sandboxRoot, resource), "directory").catch((error) => {
@@ -9687,6 +10031,8 @@ function createThinkfsStructureCapture(
 							for (const prevName of prevListing) {
 								if (!curListing.has(prevName)) {
 									const childPath = resource ? path.join(resource, prevName) : prevName;
+									assertLowerHardlinkPreserved(preserveHardlinks, childPath, baseline.entries.get(childPath));
+									newlyTouched.add(childPath);
 									const childEntry = entries.get(childPath);
 									if (childEntry?.kind === "directory") removedDirs.add(childPath);
 									else if (childEntry) {
@@ -9716,6 +10062,8 @@ function createThinkfsStructureCapture(
 					for (let current = name; current; current = path.dirname(current).replace(/^\.$/, "")) {
 						const listing = listings.get(path.dirname(current).replace(/^\.$/, ""));
 						if (listing && !listing.has(path.basename(current))) {
+							assertLowerHardlinkPreserved(preserveHardlinks, name, baseline.entries.get(name));
+							newlyTouched.add(name);
 							recordAliasImpact(entries.get(name));
 							entries.delete(name);
 							listings.delete(name);
@@ -9724,12 +10072,17 @@ function createThinkfsStructureCapture(
 					}
 				}
 			}
-			await refreshTouchedSiblingAliases(sandboxRoot, entries, refresh, touchedObjects);
+			await refreshTouchedSiblingAliases(sandboxRoot, entries, refresh, touchedObjects, (name) => newlyTouched.add(name));
 			const compacted = entries.compact();
 			const complete = base.complete && compacted.size - 1 <= speculativeConfig().filesystem.maxTreeEntries;
 			const snapshot = aliasesAffected
 				? workspaceStructureSnapshot(sandboxRoot, compacted, complete, undefined, allowExternalLinks)
 				: Object.freeze({ root: sandboxRoot, entries: compacted, complete });
+			const nextEpoch = ++epoch;
+			for (const name of newlyTouched) {
+				if (!firstTouchedEpoch.has(name)) firstTouchedEpoch.set(name, nextEpoch);
+			}
+			thinkfsSnapshotTouched.set(snapshot.entries, { firstTouchedEpoch, epoch: nextEpoch });
 			previous = { snapshot, listings: listings.compact() };
 			batch.commit();
 			return snapshot;
@@ -10037,8 +10390,67 @@ interface BoundRelativeEntry {
 	readonly relative: string;
 	readonly target: string;
 }
+interface StagedFileEntry extends BoundRelativeEntry {
+	readonly bound: boolean;
+}
+class RootStagingLedger {
+	private readonly entries = new Set<StagedFileEntry>();
+	private readonly byChange = new Map<SandboxFileChange, StagedFileEntry>();
+	private readonly rootBindings: ReadonlyMap<string, CommitRootBinding>;
+	private readonly checkRootBroken: () => boolean;
+	constructor(
+		rootBindings: ReadonlyMap<string, CommitRootBinding>,
+		checkRootBroken: () => boolean,
+	) {
+		this.rootBindings = rootBindings;
+		this.checkRootBroken = checkRootBroken;
+	}
+	get size(): number {
+		return this.entries.size;
+	}
+	get(change: SandboxFileChange): StagedFileEntry | undefined {
+		return this.byChange.get(change);
+	}
+	has(change: SandboxFileChange): boolean {
+		return this.byChange.has(change);
+	}
+	register(root: string, target: string, bound: boolean, change?: SandboxFileChange): StagedFileEntry {
+		const resolvedRoot = path.resolve(root);
+		const entry: StagedFileEntry = {
+			root: resolvedRoot,
+			relative: relativeFilesystemPath(resolvedRoot, target) ?? "",
+			target,
+			bound,
+		};
+		this.entries.add(entry);
+		if (change) this.byChange.set(change, entry);
+		return entry;
+	}
+	markPublished(entry: StagedFileEntry, change?: SandboxFileChange): void {
+		this.entries.delete(entry);
+		if (change) this.byChange.delete(change);
+	}
+	async cleanupAll(label = "sandbox staging cleanup failed"): Promise<void> {
+		if (!this.entries.size) return;
+		await settleFilesystem([...this.entries], async (entry) => {
+			await removeAtBoundRoot(entry.bound ? this.rootBindings : new Map(), entry, {
+				isDir: false,
+				requireRegular: true,
+				allowMissing: true,
+				checkRootBroken: this.checkRootBroken,
+				fallbackRemove: () => rm(entry.target, { force: true }),
+				label,
+			});
+			this.entries.delete(entry);
+			for (const [key, value] of this.byChange) {
+				if (value === entry) this.byChange.delete(key);
+			}
+		});
+	}
+}
 interface RollbackRootGuard {
 	readonly bindings: ReadonlyMap<string, CommitRootBinding>;
+	readonly staging: RootStagingLedger;
 	readonly assertBound: () => void;
 	readonly checkBroken: () => boolean;
 }
@@ -10178,56 +10590,36 @@ async function restoreChanges(
 				await removeChangeTarget(change, false, true);
 			} else {
 				const resolvedRoot = path.resolve(change.root);
+				let rollbackStaged: StagedFileEntry | undefined;
 				const { target: temporary } = await stageAtomicWrite(
 					file.content,
 					file.mode,
 					change.root,
 					undefined,
-					undefined,
+					(createdPath, bound) => {
+						rollbackStaged = rootGuard?.staging.register(change.root, createdPath, bound);
+					},
 					{
 						rootBinding: rootGuard?.bindings.get(resolvedRoot),
 						root: resolvedRoot,
 						checkRootBroken: checkBroken,
 					},
 				);
-				let published = false;
-				try {
+				checkRoot();
+				await createParentDirectories(change.root, change.target, view);
+				checkRoot();
+				if (change.after === undefined) {
+					await publishNewFile(temporary, change.target, () => {});
+				} else {
+					// Under the commit-lock boundary, verify immediately before sync rename without adding success-path cost.
+					const current = await readRegularState(change.target, undefined, view, contents);
 					checkRoot();
-					await createParentDirectories(change.root, change.target, view);
-					checkRoot();
-					if (change.after === undefined) {
-						await publishNewFile(temporary, change.target, () => {});
-					} else {
-						// Under the commit-lock boundary, verify immediately before sync rename without adding success-path cost.
-						const current = await readRegularState(change.target, undefined, view, contents);
-						checkRoot();
-						if (!current || !sameContent(current.content, change.after))
-							throw new Error(`sandbox rollback target changed: ${change.resource}`);
-						await replaceFile(temporary, change.target, file.mode);
-					}
-					published = true;
-					checkRoot();
-				} finally {
-					if (!published) {
-						const resolvedRoot = path.resolve(change.root);
-						await removeAtBoundRoot(
-							rootGuard?.bindings ?? new Map(),
-							{
-								root: resolvedRoot,
-								relative: relativeFilesystemPath(resolvedRoot, temporary) ?? "",
-								target: temporary,
-							},
-							{
-								isDir: false,
-								requireRegular: true,
-								allowMissing: true,
-								checkRootBroken: checkBroken,
-								fallbackRemove: () => rm(temporary, { force: true }),
-								label: "sandbox rollback staging cleanup failed",
-							},
-						);
-					}
+					if (!current || !sameContent(current.content, change.after))
+						throw new Error(`sandbox rollback target changed: ${change.resource}`);
+					await replaceFile(temporary, change.target, file.mode);
 				}
+				if (rollbackStaged) rootGuard?.staging.markPublished(rollbackStaged);
+				checkRoot();
 			}
 		} catch (error) {
 			if (error instanceof RootBindingLostError || checkBroken()) throw error;
@@ -10307,6 +10699,33 @@ function nativeSetFdModifiedTime(
 	}
 	throw new Error(`could not restore modification time: ${target}`);
 }
+let nativeRootPublishSupportedCache: boolean | undefined;
+function supportsNativeRootPublish(): boolean {
+	if (nativeRootPublishSupportedCache !== undefined) return nativeRootPublishSupportedCache;
+	if (process.platform !== "linux" || !nativeFilesystem) return (nativeRootPublishSupportedCache = false);
+	const probePublish = Buffer.alloc(29);
+	probePublish.writeInt32LE(-1, 0);
+	probePublish.writeUInt32LE(2, 4);
+	probePublish.writeUInt32LE(0o700, 8);
+	probePublish.writeUInt32LE(0, 12);
+	probePublish.writeUInt32LE(1, 16);
+	probePublish.writeUInt32LE(0, 20);
+	probePublish[25] = 0x61; // "a\0"
+	const probeStaging = Buffer.alloc(20);
+	probeStaging.writeInt32LE(-1, 0);
+	probeStaging.writeUInt32LE(0o600, 4);
+	probeStaging.writeUInt32LE(1, 8);
+	probeStaging.writeUInt32LE(1, 12);
+	probeStaging[16] = 0x61;
+	probeStaging[18] = 0x62;
+	const probeFutimens = Buffer.alloc(24);
+	probeFutimens.writeInt32LE(-1, 0);
+	return (nativeRootPublishSupportedCache =
+		nativeFilesystem(-22, probePublish) === -9 &&
+		probePublish.readUInt32LE(0) === 0 &&
+		nativeFilesystem(-23, probeStaging, () => 1) === -9 &&
+		nativeFilesystem(-24, probeFutimens) === -9);
+}
 function nativeWithStagingFdAtRoot<T>(
 	rootFd: number,
 	mode: number,
@@ -10314,8 +10733,8 @@ function nativeWithStagingFdAtRoot<T>(
 	base: string,
 	target: string,
 	run: (fd: number) => T,
-): { readonly supported: true; readonly value: T } | { readonly supported: false } {
-	if (!nativeFilesystem) return { supported: false };
+): T {
+	if (!nativeFilesystem) throw new Error(`sandbox root-bound staging unavailable: ${target}`);
 	const relBytes = Buffer.byteLength(relParent);
 	const baseBytes = Buffer.byteLength(base);
 	const total = 16 + relBytes + 1 + baseBytes + 1;
@@ -10338,11 +10757,16 @@ function nativeWithStagingFdAtRoot<T>(
 		value = run(fd);
 		return 1;
 	});
-	if (called) return { supported: true, value };
-	if (rc === undefined) return { supported: false };
-	if (rc < 0) {
+	if (called) {
+		if (rc === 1) return value;
+		const detail = typeof rc === "number" && rc < 0 ? getSystemErrorName(rc) : String(rc);
+		throw Object.assign(
+			new Error(`sandbox staging close failed: ${target}: ${detail}`),
+			typeof rc === "number" && rc < 0 ? { code: detail } : undefined,
+		);
+	}
+	if (rc !== undefined && rc < 0) {
 		const code = getSystemErrorName(rc);
-		if (code === "ENOSYS" || code === "EBADF") return { supported: false };
 		if (code === "ELOOP") throw new Error(`sandbox path contains symlink: ${target}`);
 		if (code === "EXDEV") throw new Error(`sandbox commit path escapes workspace: ${target}`);
 		throw Object.assign(new Error(`sandbox staging open failed: ${target}: ${code}`), { code });
@@ -10447,18 +10871,17 @@ function writeExclusiveDirectSync(
 	content: ContentVersion,
 	scratch: Buffer,
 	options?: {
-		readonly onCreated?: () => void;
+		readonly onCreated?: (bound: boolean) => void;
 		readonly chmod?: boolean;
 		readonly syncBarriers?: ReadonlyMap<bigint, number>;
 		readonly modified?: bigint | string;
 		readonly rootBinding?: CommitRootBinding;
 		readonly root?: string;
 		readonly checkRootBroken?: () => boolean;
-		readonly onRootStagingUnsupported?: () => void;
 	},
 ): boolean {
-	const writeToFd = (fd: number): boolean => {
-		options?.onCreated?.();
+	const writeToFd = (fd: number, bound: boolean): boolean => {
+		options?.onCreated?.(bound);
 		if (content.byteLength > 0) {
 			if (content instanceof Uint8Array) {
 				writeBufferAllSync(fd, content);
@@ -10477,25 +10900,22 @@ function writeExclusiveDirectSync(
 	if (options?.rootBinding && options.root) {
 		const rel = relativeFilesystemPath(options.root, target);
 		const split = rel ? splitRelativePublishPath(rel) : undefined;
-		if (split) {
-			const staged = nativeWithStagingFdAtRoot(
-				options.rootBinding.fd,
-				mode ?? 0o600,
-				split.parent,
-				split.base,
-				target,
-				writeToFd,
-			);
-			if (staged.supported) return staged.value;
-			options.onRootStagingUnsupported?.();
-		}
+		if (!split) throw new Error(`sandbox commit path escapes workspace: ${target}`);
+		return nativeWithStagingFdAtRoot(
+			options.rootBinding.fd,
+			mode ?? 0o600,
+			split.parent,
+			split.base,
+			target,
+			(fd) => writeToFd(fd, true),
+		);
 	}
 	if (options?.checkRootBroken?.())
 		throw new RootBindingLostError(`sandbox staging root binding changed: ${target}`);
 	const fd = openSync(target, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL, mode ?? 0o600);
 	let closed = false;
 	try {
-		const mtimeApplied = writeToFd(fd);
+		const mtimeApplied = writeToFd(fd, false);
 		closed = true;
 		closeSync(fd);
 		return mtimeApplied;
@@ -10512,56 +10932,44 @@ async function stageAtomicWrite(
 	content: ContentVersion,
 	mode: number | undefined,
 	stagingDirectory: string,
-	syncBarriers?: ReadonlyMap<bigint, number>,
-	onCreated?: (temporary: string) => void,
+	syncBarriers: ReadonlyMap<bigint, number> | undefined,
+	onCreated: (temporary: string, bound: boolean) => void,
 	options?: {
 		readonly modified?: bigint | string;
 		readonly rootBinding?: CommitRootBinding;
 		readonly root?: string;
 		readonly checkRootBroken?: () => boolean;
-		readonly onRootStagingUnsupported?: () => void;
 	},
 ): Promise<{ readonly target: string; readonly mtimeApplied: boolean }> {
 	const temporary = path.join(stagingDirectory, `${SANDBOX_STAGING_FILE_PREFIX}${randomUUID()}.tmp`);
 	const fileMode = process.platform === "win32" ? undefined : mode;
 	let handle: FileHandle | undefined;
-	let created = false;
-	let boundSplit: { readonly parent: string; readonly base: string } | undefined;
 	try {
 		if (options?.rootBinding && options.root && process.platform === "linux") {
 			const rel = relativeFilesystemPath(options.root, temporary);
 			const split = rel ? splitRelativePublishPath(rel) : undefined;
-			if (split) {
-				const opened = nativeWithStagingFdAtRoot(
-					options.rootBinding.fd,
-					0o600,
-					split.parent,
-					split.base,
-					temporary,
-					(fd) => {
-						created = true;
-						onCreated?.(temporary);
-						return adoptFilesystemDescriptor(fd, fsConstants.O_WRONLY);
-					},
-				);
-				if (opened.supported) {
-					boundSplit = split;
-					try {
-						handle = await open(`/proc/self/fd/${opened.value}`, fsConstants.O_WRONLY);
-					} finally {
-						closeSync(opened.value);
-					}
-				} else {
-					options.onRootStagingUnsupported?.();
-				}
+			if (!split) throw new Error(`sandbox commit path escapes workspace: ${temporary}`);
+			const adopted = nativeWithStagingFdAtRoot(
+				options.rootBinding.fd,
+				0o600,
+				split.parent,
+				split.base,
+				temporary,
+				(fd) => {
+					onCreated(temporary, true);
+					return adoptFilesystemDescriptor(fd, fsConstants.O_WRONLY);
+				},
+			);
+			try {
+				handle = await open(`/proc/self/fd/${adopted}`, fsConstants.O_WRONLY);
+			} finally {
+				closeSync(adopted);
 			}
-		}
-		if (!handle) {
+		} else {
 			if (options?.checkRootBroken?.())
 				throw new RootBindingLostError(`sandbox staging root binding changed: ${temporary}`);
 			handle = await open(temporary, "wx", fileMode ?? 0o600);
-			created = true;
-			onCreated?.(temporary);
+			onCreated(temporary, false);
 		}
 		await writeContent(handle, content);
 		if (fileMode !== undefined) await handle.chmod(fileMode);
@@ -10574,28 +10982,6 @@ async function stageAtomicWrite(
 		return { target: temporary, mtimeApplied };
 	} catch (error) {
 		if (handle) await handle.close().catch(() => undefined);
-		if (created && !onCreated) {
-			if (boundSplit && options?.rootBinding && options.root) {
-				await removeAtBoundRoot(
-					new Map([[options.root, options.rootBinding]]),
-					{
-						root: options.root,
-						relative: boundSplit.parent ? `${boundSplit.parent}/${boundSplit.base}` : boundSplit.base,
-						target: temporary,
-					},
-					{
-						isDir: false,
-						requireRegular: true,
-						allowMissing: true,
-						checkRootBroken: () => options.checkRootBroken?.() ?? false,
-						fallbackRemove: () => rm(temporary, { force: true }),
-						label: "sandbox staging cleanup failed",
-					},
-				).catch(() => undefined);
-			} else {
-				await rm(temporary, { force: true }).catch(() => undefined);
-			}
-		}
 		throw error;
 	}
 }

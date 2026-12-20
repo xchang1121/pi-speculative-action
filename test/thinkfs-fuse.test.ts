@@ -1,9 +1,14 @@
-import { execHostText } from "../src/primitives.ts";
+import { execHostText, sha256Digest } from "../src/primitives.ts";
 import { ThinkfsCapabilityRegistry, ThinkfsStoreManager } from "../src/thinkfs-fuse.ts";
-import { WorkspaceSandboxService } from "../src/workspace-sandbox.ts";
+import {
+	directoryEntriesDigest,
+	workspaceInputDigest,
+	workspaceInputEntry,
+	WorkspaceSandboxService,
+} from "../src/workspace-sandbox.ts";
 import { onExit } from "./async.ts";
 import { readText } from "./filesystem.ts";
-import { chmod, link, lstat, mkdir, mkdtemp, readFile, readlink, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, link, lstat, mkdir, mkdtemp, readFile, readlink, rename, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
@@ -137,5 +142,102 @@ describe("ThinkFS FUSE + identity-blocks fallback driver", () => {
 		expect(stBase.ino).toBe(stHard.ino);
 		expect(stBase.nlink).toBe(2);
 		expect(await readlink(path.join(repo, "link.o"))).toBe("base.o");
+	});
+
+	it("isolates concurrent ThinkFS baseline generations and proves frozen files, dir listings, and symlink boundaries", async ({
+		skip,
+	}) => {
+		const registry = new ThinkfsCapabilityRegistry();
+		const manager = new ThinkfsStoreManager(registry);
+		await using _cleanup = onExit(async () => {
+			await manager.dispose();
+			registry.dispose();
+		});
+		const cap = await registry.capability();
+		if (!cap.available) return skip(cap.detail);
+
+		const root = await mkdtemp(path.join(os.tmpdir(), "pi-thinkfs-gen-"));
+		const sourceRoot = path.join(root, "source");
+		const p1 = path.join(root, "p1");
+		const p2 = path.join(root, "p2");
+		await Promise.all([mkdir(path.join(sourceRoot, "dir"), { recursive: true }), mkdir(p1), mkdir(p2)]);
+		await using _rm = onExit(async () => rm(root, { recursive: true, force: true }));
+
+		await writeFile(path.join(sourceRoot, "dir", "x.txt"), "AAAA", "utf8");
+		await symlink("/nonexistent-thinkfs-outside", path.join(sourceRoot, "dir", "escape"));
+
+		const gen1 = await manager.syncBaseline(sourceRoot);
+		await using _g1 = onExit(async () => gen1.release());
+
+		// Host mutates in-place (same length) and renames directory entry before gen2 is synced.
+		await writeFile(path.join(sourceRoot, "dir", "x.txt"), "BBBB", "utf8");
+		await rename(path.join(sourceRoot, "dir", "x.txt"), path.join(sourceRoot, "dir", "y.txt"));
+		const gen2 = await manager.syncBaseline(sourceRoot);
+		await using _g2 = onExit(async () => gen2.release());
+
+		// Mounting from gen1 still forks gen1@0 cleanly without clobbering gen2.
+		const m1 = await manager.mountBranch({ sourceRoot, privateRoot: p1, needsInit: false, baselineGeneration: gen1 });
+		await using _m1 = onExit(() => m1.close());
+		const m2 = await manager.mountBranch({ sourceRoot, privateRoot: p2, needsInit: false, baselineGeneration: gen2 });
+		await using _m2 = onExit(() => m2.close());
+
+		expect(await readText(m1.root, "dir/x.txt")).toBe("AAAA");
+		expect(await readText(m2.root, "dir/y.txt")).toBe("BBBB");
+
+		// Frozen root handle sees gen1@0 even after m1 mutates dir/x.txt and host renamed it.
+		await writeFile(path.join(m1.root, "dir", "x.txt"), "CCCC", "utf8");
+		const frozenContent = await gen1.withFrozenRoot(async (frozen) => {
+			expect(frozen.fd).toBeGreaterThanOrEqual(0);
+			return readFile(path.join(frozen.root, "dir", "x.txt"), "utf8");
+		});
+		expect(frozenContent).toBe("AAAA");
+
+		// Workspace transaction input proofs serve frozen F bytes/dir listing and refuse symlink traversal.
+		const sandbox = new WorkspaceSandboxService();
+		await using _sb = onExit(() => sandbox.dispose());
+		await writeFile(path.join(sourceRoot, "dir", "y.txt"), "1111", "utf8");
+		const snap = await sandbox.capture({
+			cwd: sourceRoot,
+			driver: "thinkfs",
+			execute: async (ws) => {
+				// Mutate host AFTER branch creation: workspace proof must remain pinned to its own generation.
+				await writeFile(path.join(sourceRoot, "dir", "y.txt"), "2222", "utf8");
+				await rename(path.join(sourceRoot, "dir", "y.txt"), path.join(sourceRoot, "dir", "z.txt"));
+				const tx = await ws.transactions.begin();
+				try {
+					const delta = await tx.finish();
+					expect(delta.complete).toBe(true);
+					if (!delta.complete) throw new Error(delta.reason);
+					const dirEntry = await workspaceInputEntry(delta.before, "dir", { listed: true });
+					expect(dirEntry?.kind).toBe("directory");
+					if (dirEntry?.kind === "directory") {
+						const typeEntry = (name: string, kind: "file" | "symlink") => ({
+							name,
+							isDirectory: () => false,
+							isFile: () => kind === "file",
+							isSymbolicLink: () => kind === "symlink",
+							isBlockDevice: () => false,
+							isCharacterDevice: () => false,
+							isFIFO: () => false,
+							isSocket: () => false,
+						});
+						const expectedDirDigest = directoryEntriesDigest([
+							typeEntry("escape", "symlink"),
+							typeEntry("y.txt", "file"),
+						]);
+						expect(dirEntry.entriesDigest).toBe(expectedDirDigest);
+					}
+					expect(await workspaceInputDigest(delta.before, "dir/y.txt")).toBe(sha256Digest("1111"));
+					expect(await workspaceInputEntry(delta.before, "dir/z.txt", { listed: false })).toBeUndefined();
+					await expect(workspaceInputEntry(delta.before, "dir/escape/leaf", { listed: false })).rejects.toThrow(
+						/symlink/,
+					);
+				} finally {
+					await ws.transactions.dispose();
+				}
+				return { result: { content: [], details: {} }, isError: false };
+			},
+		});
+		await snap.dispose?.();
 	});
 });
