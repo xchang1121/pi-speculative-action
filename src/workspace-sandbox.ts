@@ -2982,21 +2982,6 @@ export class WorkspaceSandboxService {
 							await openDescriptors(changes.filter((change) => isSandboxFileChange(change)));
 							await mapFilesystem(changes, verifyDescriptor);
 						}
-						const ensuredStagingDirs = new Set<string>();
-						for (const change of changes)
-							if (
-								!change.validationOnly &&
-								isSandboxFileChange(change) &&
-								!change.operation &&
-								!change.object &&
-								change.after !== undefined
-							) {
-								const stagingDir = change.before !== undefined ? path.dirname(change.target) : change.root;
-								if (!ensuredStagingDirs.has(stagingDir)) {
-									await mkdir(stagingDir, { recursive: true });
-									ensuredStagingDirs.add(stagingDir);
-								}
-							}
 						await mapFilesystem(changes, async (change) => {
 							if (
 								!change.validationOnly &&
@@ -3006,7 +2991,7 @@ export class WorkspaceSandboxService {
 								change.after !== undefined
 							) {
 								const stagingDir = change.before !== undefined ? path.dirname(change.target) : change.root;
-								staged.set(change, await stageAtomicWrite(change.after, change.afterMode, stagingDir, true));
+								staged.set(change, await stageAtomicWrite(change.after, change.afterMode, stagingDir));
 							}
 						});
 						await restoreModifiedTimes(
@@ -3122,6 +3107,7 @@ export class WorkspaceSandboxService {
 								const mode = resolveCommitMode(baselines.get(change) as RegularFileState | undefined, change);
 								const replaceMode =
 									!change.object &&
+									!objects.has("0:" + change.target) &&
 									process.platform !== "win32" &&
 									change.afterMode !== undefined &&
 									mode === change.afterMode
@@ -9420,9 +9406,7 @@ async function stageAtomicWrite(
 	content: ContentVersion,
 	mode: number | undefined,
 	stagingDirectory: string,
-	directoryEnsured = false,
 ): Promise<string> {
-	if (!directoryEnsured) await mkdir(stagingDirectory, { recursive: true });
 	const temporary = path.join(stagingDirectory, `${SANDBOX_STAGING_FILE_PREFIX}${randomUUID()}.tmp`);
 	const fileMode = process.platform === "win32" ? undefined : mode;
 	const handle = await open(temporary, "wx", fileMode ?? 0o600);
