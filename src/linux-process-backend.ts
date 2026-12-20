@@ -4097,13 +4097,13 @@ export class LinuxProcessReuseBackend {
 											if (hasExcludedSegment(relExcluded, fsExcludes)) {
 												const hostExcluded = path.posix.join(session.sourceRoot, relExcluded);
 												if (write.irrevocable)
-													return recordVerdict({ reason: `top_evidence:mutable:${hostExcluded}` });
+													return recordVerdict({ reason: `top_evidence:mutable:excluded_write:probe:${hostExcluded}` });
 												try {
 													lstatSync(hostExcluded, { bigint: true });
-													return recordVerdict({ reason: `top_evidence:mutable:${hostExcluded}` });
+													return recordVerdict({ reason: `top_evidence:mutable:excluded_write:probe:${hostExcluded}` });
 												} catch (error) {
 													if (!missing(error))
-														return recordVerdict({ reason: `top_evidence:mutable:${hostExcluded}` });
+														return recordVerdict({ reason: `top_evidence:mutable:excluded_write:probe:${hostExcluded}` });
 													continue;
 												}
 											}
@@ -4162,7 +4162,7 @@ export class LinuxProcessReuseBackend {
 										try {
 											const hostStat = lstatSync(target, { bigint: true });
 											if (hostStat.isFile() || (listed && hostStat.isDirectory()))
-												return `top_evidence:mutable:${target}`;
+												return `top_evidence:mutable:volatile:probe:${target}`;
 										} catch {
 											/* Absent or private volatile path is verified at seal time. */
 										}
@@ -4647,7 +4647,7 @@ export class LinuxProcessReuseBackend {
 											}
 										}
 										if (outlet && excludedWorkspaceWrite && session.invocation)
-											markSessionUnadoptable(session, `top_evidence:mutable:${excludedWorkspaceWrite}`);
+											markSessionUnadoptable(session, `top_evidence:mutable:excluded_write:ownership:${excludedWorkspaceWrite}`);
 									}
 									const skipContent =
 										ownBlocking.length > 0 ||
@@ -4864,21 +4864,10 @@ export class LinuxProcessReuseBackend {
 								privateBefore,
 								delta.resolvedTargets,
 								collectWriterDependencyOrigins(sources),
-								{ hostSince: runHostSince, allowLocalHostRecapture: !outlet },
+								{ hostSince: runHostSince, allowLocalHostRecapture: !outlet, rootOwner: outlet ? "outlet" : undefined },
 							);
 							if (evidence.incompleteReasons.length) {
 								this.setError(session, `evidence:${evidence.incompleteReasons.join(",")}`);
-								if (outlet) {
-									for (const reason of evidence.incompleteReasons) {
-										if (
-											reason.startsWith("mutable:") ||
-											reason.startsWith("denied:") ||
-											reason.startsWith("external_write:")
-										) {
-											markSessionUnadoptable(session, `top_evidence:${reason}`);
-										}
-									}
-								}
 							}
 							const taints = new Set<ProvenanceTaint>(evidence.taints);
 							dependencyCertificate = {
@@ -4887,53 +4876,36 @@ export class LinuxProcessReuseBackend {
 								taints: [...taints],
 							};
 							checkAborted();
-							stage = "artifacts";
-							await this.store.withPublication(async () => {
-								const journal: OrderedEffectEvent[] = [];
-								for (const { logicalPath, change } of [
-									...effects!.effects,
-									...external.changes.map((change) => ({
-										logicalPath: slash(change.target),
-										change,
-									})),
-								]) {
-									const state = async (side: "before" | "after"): Promise<WorkspaceEffectState> => {
-										if (change.kind === "directory")
-											return change[side]
-												? {
-														kind: "directory",
-														...directoryState(change[side]!),
-													}
-												: { kind: "absent" };
-										if (change.kind === "symlink")
-											return change[side]
-												? {
-														kind: "symlink",
-														target: change[side]!.target,
-														targetDigest: change[side]!.targetDigest,
-													}
-												: { kind: "absent" };
-										const content = change[side];
-										const mode = change[side === "before" ? "beforeMode" : "afterMode"];
-										if (content === undefined) return { kind: "absent" };
-										if (mode === undefined) throw new Error("transaction file mode is unavailable");
-										return {
-											kind: "file",
-											data: await publishContent(content, this.store),
-											mode,
-											...(side === "after" && change.afterModified ? { modified: change.afterModified } : {}),
-										};
-									};
-									journal.push({
-										sequence: journal.length,
-										kind: "workspace",
-										path: logicalPath,
-										before: await state("before"),
-										after: await state("after"),
-										...(change.kind !== "directory" && change.kind !== "symlink" ? projectFileMutation(change) : {}),
-									});
-								}
-								await this.appendOutputJournal(journal, outcome!.output);
+							const exit = exitOutcome(outcome!);
+							// A nested domain process's traced output omits stdout/stderr only when a replayed descendant wrote to its shared output endpoints.
+							const replayedDescendant =
+								Boolean(domain) &&
+								(own.descendants?.some(
+									(child) =>
+										child.replayed &&
+										(child.outputEndpoints === undefined ||
+											child.outputEndpoints.some((ep) => ep !== "/dev/null" && domain!.endpoints.includes(ep))),
+								) ?? false);
+							const transferable =
+								!outputOnlyIncomplete &&
+								certificateReplayable(
+									{
+										prototype: observedPrototype,
+										dependencyCertificate: dependencyCertificate!,
+										result: {
+											replayProfile: "buffered_noninteractive",
+											streamMetadataObserved: observation.streamMetadataObserved,
+											...(observation.outputStatusFlags ? { outputStatusFlags: observation.outputStatusFlags } : {}),
+											observedProcessMs,
+											journal: [],
+											exit,
+										},
+									},
+									acceptedReplayTaints(),
+								);
+							const finalizeExecution = async (
+								publish?: (computation: ReturnType<typeof TimelineInterval.current>) => Promise<void>,
+							) => {
 								const computation = TimelineInterval.current(work.startedAt, performance.now(), [
 									...(preparation ? [ownedDependency(preparation)] : []),
 									...(session.preparation ? [session.preparation] : []),
@@ -4944,27 +4916,11 @@ export class LinuxProcessReuseBackend {
 								]);
 								TimelineInterval.group(computation, session);
 								recordProcessDependency(session, ownedDependency(computation), domain?.pid);
-								const result: ProcessResultRecord = {
-									replayProfile: "buffered_noninteractive",
-									streamMetadataObserved: observation.streamMetadataObserved,
-									...(observation.outputStatusFlags ? { outputStatusFlags: observation.outputStatusFlags } : {}),
-									observedProcessMs,
-									journal,
-									exit: exitOutcome(outcome!),
-									computation: TimelineInterval.serialize(computation),
-								};
 								stage = "certificate";
-								let input: import("./provenance-certificate.ts").ProcessCertificateInput = {
-									prototype: observedPrototype,
-									producer: outlet ? session.producer : session.nestedProducer,
-									dependencyCertificate: dependencyCertificate!,
-									result,
-								};
-								const transferable = !outputOnlyIncomplete && certificateReplayable(input, acceptedReplayTaints());
 								// A child can read or race with an outer private file. Its enclosing command can still prove the combined
 								// transaction from its own prestate even when this child, considered alone, could not.
-								if (!outlet && !evidence.sourceComplete && structuralObservation.complete)
-									own.observation = structuralObservation;
+								if (!outlet && !evidence.sourceComplete && ownObservation.complete)
+									own.observation = ownObservation;
 								else if (outlet || transferable) {
 									own.evidence = dependencyCertificate;
 									own.evidenceOrigins = evidence.dependencyOrigins;
@@ -5000,63 +4956,8 @@ export class LinuxProcessReuseBackend {
 								}
 								stage = "certificate_publication";
 								if (channel && observation.controlledSocketUsed) await channel.validate();
-								// A nested domain process's traced output omits stdout/stderr only when a replayed descendant wrote to its shared output endpoints.
-								const replayedDescendant =
-									Boolean(domain) &&
-									(own.descendants?.some(
-										(child) =>
-											child.replayed &&
-											(child.outputEndpoints === undefined ||
-												child.outputEndpoints.some((ep) => ep !== "/dev/null" && domain!.endpoints.includes(ep))),
-									) ?? false);
-								if (!replayedDescendant && transferable) {
-									const sealed = sealProcessCertificate(input);
-									if (this.recordObservedStability(commandKey, sealed)) {
-										const byteStreamSealed = this.projectedCertificate(sealed, "byteStream", true);
-										const silentStderrSealed = this.projectedCertificate(sealed, "silentStderr", true);
-										stage = "handoff_registration";
-										const publishedLive = await this.handoffs.publish(
-											weakKey,
-											work,
-											input,
-											computation,
-											undefined,
-											undefined,
-											sealed,
-											byteStreamSealed,
-											silentStderrSealed,
-										);
-										if (this.unstableCommands.has(commandKey)) {
-											this.handoffs.retireCommand(commandKey);
-										} else {
-											if (publishedLive) {
-												this.add(session, outlet ? "wholeCommandPublished" : "published");
-												this.syncHeldExecFilter();
-											}
-											if (speculativeConfig().processReuse.persistCompletedCertificates) {
-												const persisted = silentStderrSealed ?? byteStreamSealed ?? sealed;
-												const refs = referencedArtifacts(persisted);
-												let retained = refs.length === 0;
-												const currentCapture = this.store.artifacts.currentCapture();
-												if (!retained && currentCapture) {
-													const pendingArtifacts = (session.pendingArtifacts ??= new ArtifactReadView(
-														this.store.artifacts,
-														{ maxStoredBytes: this.store.limits.maxBytes, maxOpenChunks: 0 },
-													));
-													retained = await pendingArtifacts
-														.restore(refs, currentCapture, session.signal)
-														.catch(() => false);
-												}
-												if (retained && !this.unstableCommands.has(commandKey))
-													session.pendingCertificates.set(persisted.id, { commandKey, certificate: persisted });
-											}
-										}
-									} else {
-										this.handoffs.complete(weakKey, work);
-									}
-								} else {
-									this.handoffs.complete(weakKey, work);
-								}
+								if (publish) await publish(computation);
+								else this.handoffs.complete(weakKey, work);
 								const { streams: _streams, imageSource: _imageSource, domainContext: _domainContext, ...invocation } = request;
 								const binding =
 									!outlet &&
@@ -5076,7 +4977,120 @@ export class LinuxProcessReuseBackend {
 									reusable = transferable;
 									if (reusable) session.preparedResults++;
 								}
-							}, true);
+							};
+							if (!replayedDescendant && transferable) {
+								stage = "artifacts";
+								await this.store.withPublication(async () => {
+									const journal: OrderedEffectEvent[] = [];
+									for (const { logicalPath, change } of [
+										...effects!.effects,
+										...external.changes.map((change) => ({
+											logicalPath: slash(change.target),
+											change,
+										})),
+									]) {
+										const state = async (side: "before" | "after"): Promise<WorkspaceEffectState> => {
+											if (change.kind === "directory")
+												return change[side]
+													? {
+															kind: "directory",
+															...directoryState(change[side]!),
+														}
+													: { kind: "absent" };
+											if (change.kind === "symlink")
+												return change[side]
+													? {
+															kind: "symlink",
+															target: change[side]!.target,
+															targetDigest: change[side]!.targetDigest,
+														}
+													: { kind: "absent" };
+											const content = change[side];
+											const mode = change[side === "before" ? "beforeMode" : "afterMode"];
+											if (content === undefined) return { kind: "absent" };
+											if (mode === undefined) throw new Error("transaction file mode is unavailable");
+											return {
+												kind: "file",
+												data: await publishContent(content, this.store),
+												mode,
+												...(side === "after" && change.afterModified ? { modified: change.afterModified } : {}),
+											};
+										};
+										journal.push({
+											sequence: journal.length,
+											kind: "workspace",
+											path: logicalPath,
+											before: await state("before"),
+											after: await state("after"),
+											...(change.kind !== "directory" && change.kind !== "symlink" ? projectFileMutation(change) : {}),
+										});
+									}
+									await this.appendOutputJournal(journal, outcome!.output);
+									await finalizeExecution(async (computation) => {
+										const result: ProcessResultRecord = {
+											replayProfile: "buffered_noninteractive",
+											streamMetadataObserved: observation.streamMetadataObserved,
+											...(observation.outputStatusFlags ? { outputStatusFlags: observation.outputStatusFlags } : {}),
+											observedProcessMs,
+											journal,
+											exit,
+											computation: TimelineInterval.serialize(computation),
+										};
+										const input: import("./provenance-certificate.ts").ProcessCertificateInput = {
+											prototype: observedPrototype,
+											producer: outlet ? session.producer : session.nestedProducer,
+											dependencyCertificate: dependencyCertificate!,
+											result,
+										};
+										const sealed = sealProcessCertificate(input);
+										if (this.recordObservedStability(commandKey, sealed)) {
+											const byteStreamSealed = this.projectedCertificate(sealed, "byteStream", true);
+											const silentStderrSealed = this.projectedCertificate(sealed, "silentStderr", true);
+											stage = "handoff_registration";
+											const publishedLive = await this.handoffs.publish(
+												weakKey,
+												work,
+												input,
+												computation,
+												undefined,
+												undefined,
+												sealed,
+												byteStreamSealed,
+												silentStderrSealed,
+											);
+											if (this.unstableCommands.has(commandKey)) {
+												this.handoffs.retireCommand(commandKey);
+											} else {
+												if (publishedLive) {
+													this.add(session, outlet ? "wholeCommandPublished" : "published");
+													this.syncHeldExecFilter();
+												}
+												if (speculativeConfig().processReuse.persistCompletedCertificates) {
+													const persisted = silentStderrSealed ?? byteStreamSealed ?? sealed;
+													const refs = referencedArtifacts(persisted);
+													let retained = refs.length === 0;
+													const currentCapture = this.store.artifacts.currentCapture();
+													if (!retained && currentCapture) {
+														const pendingArtifacts = (session.pendingArtifacts ??= new ArtifactReadView(
+															this.store.artifacts,
+															{ maxStoredBytes: this.store.limits.maxBytes, maxOpenChunks: 0 },
+														));
+														retained = await pendingArtifacts
+															.restore(refs, currentCapture, session.signal)
+															.catch(() => false);
+													}
+													if (retained && !this.unstableCommands.has(commandKey))
+														session.pendingCertificates.set(persisted.id, { commandKey, certificate: persisted });
+												}
+											}
+										} else {
+											this.handoffs.complete(weakKey, work);
+										}
+									});
+								}, true);
+							} else {
+								await finalizeExecution();
+							}
 							}
 							} finally {
 								if (delta.complete) delta.release?.();
@@ -6017,6 +6031,33 @@ function reusedComputation(
 		TimelineInterval.unknownReuse(`${certificate.id}:${certificate.createdAt}`);
 	return { computation, shared: acquired?.waiting, reused: true };
 }
+const COVERAGE_INCOMPLETE_REASONS = new Set([
+	"workspace_directory_not_materialized",
+	"partial_workspace_write",
+]);
+function forwardRootEvidenceReason(
+	session: ActiveSession,
+	reason: string,
+	owner: "outlet" | "session_seal",
+	retryableCoverage = false,
+): void {
+	const transient = reason.startsWith("mutable:host_discontinuity:");
+	if (owner === "outlet") {
+		if (
+			reason.startsWith("mutable:") ||
+			reason.startsWith("denied:") ||
+			reason.startsWith("external_write:")
+		) {
+			markSessionUnadoptable(session, `top_evidence:${reason}@outlet`, { transient });
+		}
+		return;
+	}
+	if (retryableCoverage && COVERAGE_INCOMPLETE_REASONS.has(reason)) {
+		session.incompleteReasons.add(`top_evidence:${reason}`);
+	} else {
+		markSessionUnadoptable(session, `top_evidence:${reason}@session_seal`, { transient });
+	}
+}
 function markSessionUnadoptable(
 	session: ActiveSession,
 	reason: string,
@@ -6097,19 +6138,8 @@ async function sealSessionEvidence(
 			undefined,
 			capture.resolvedTargets,
 			collectWriterDependencyOrigins(writers),
-			{ hostSince: session.sealing.hostSince, allowLocalHostRecapture: false },
+			{ hostSince: session.sealing.hostSince, allowLocalHostRecapture: false, rootOwner: "session_seal" },
 		);
-		const retryableCoverage = Boolean(session.workspace.processCoverage?.plan());
-		for (const reason of evidence.incompleteReasons) {
-			if (
-				retryableCoverage &&
-				(reason === "workspace_directory_not_materialized" || reason === "partial_workspace_write")
-			) {
-				session.incompleteReasons.add(`top_evidence:${reason}`);
-			} else {
-				markSessionUnadoptable(session, `top_evidence:${reason}`);
-			}
-		}
 		session.sealing.topLevelEvidence = {
 			complete: evidence.complete && session.incompleteReasons.size === 0,
 			dependencies: evidence.dependencies,
@@ -6215,6 +6245,7 @@ async function captureDependencies(
 	continuity: {
 		readonly hostSince: bigint | undefined;
 		readonly allowLocalHostRecapture?: boolean;
+		readonly rootOwner?: "outlet" | "session_seal";
 	} = { hostSince: session.sealing.hostSince, allowLocalHostRecapture: false },
 ) {
 	if (!effects.complete) throw new Error(`workspace effects are incomplete: ${effects.reason}`);
@@ -6328,14 +6359,24 @@ async function captureDependencies(
 		else if (!prev.split("+").includes(origin)) dependencyOrigins.set(id, `${prev}+${origin}`);
 	};
 	const taints = new Set<ProvenanceTaint>([...observations, ...runs].flatMap((part) => part.taints));
-	const incompleteReasons = new Set(observations.flatMap((part) => part.incompleteReasons));
+	const incompleteReasons = new Set<string>();
+	const recordIncomplete = (reason: string) => {
+		if (incompleteReasons.has(reason)) return;
+		incompleteReasons.add(reason);
+		if (continuity.rootOwner && !COVERAGE_INCOMPLETE_REASONS.has(reason)) {
+			forwardRootEvidenceReason(session, reason, continuity.rootOwner);
+		}
+	};
+	for (const part of observations) {
+		for (const reason of part.incompleteReasons) recordIncomplete(reason);
+	}
 	const coverage = session.workspace.processCoverage;
 	const cover = (target: string, listed: boolean) => {
 		if (!coverage) return;
 		const logical = session.projection.toLogical(target);
 		if (session.gitDirectory && pathContains(session.gitDirectory, logical)) return;
 		const name = relativeFilesystemPath(session.sourceRoot, logical);
-		if (name !== undefined && !coverage.covers(name, listed)) incompleteReasons.add("workspace_directory_not_materialized");
+		if (name !== undefined && !coverage.covers(name, listed)) recordIncomplete("workspace_directory_not_materialized");
 	};
 	if (coverage) {
 		for (const observation of observations) {
@@ -6346,19 +6387,19 @@ async function captureDependencies(
 		for (const run of runs)
 			for (const input of run.dependencies) cover(input.path, input.kind === "directory" && !!input.entriesDigest);
 		if (effects.effects.length || external.changes.length) coverage.observeWrite();
-		if (coverage.plan()?.kind === "full") incompleteReasons.add("partial_workspace_write");
+		if (coverage.plan()?.kind === "full") recordIncomplete("partial_workspace_write");
 	}
-	if (external.proof.kind === "incomplete") incompleteReasons.add(external.proof.reason);
+	if (external.proof.kind === "incomplete") recordIncomplete(external.proof.reason);
 	let complete = observations.every((part) => part.complete);
 	if (!complete) taints.add("trace_incomplete");
 	const add = (dependency: DynamicDependency | undefined, reason = "dependency_unavailable") => {
 		if (!dependency) {
-			incompleteReasons.add(reason);
+			recordIncomplete(reason);
 			return;
 		}
 		const identity = dynamicDependencyIdentity(dependency);
 		const merged = mergeDynamicDependency(dependencies.get(identity), dependency);
-		if (merged === "conflict") incompleteReasons.add(`dependency_changed_during_execution:${identity}`);
+		if (merged === "conflict") recordIncomplete(`dependency_changed_during_execution:${identity}`);
 		else dependencies.set(identity, merged);
 	};
 	const addHost = (dependency: DynamicDependency | undefined, reason = "dependency_unavailable") => {
@@ -6450,7 +6491,7 @@ async function captureDependencies(
 		}
 		if (!(await vanishedPrivateObject(target))) {
 			taints.add("mutable_input");
-			incompleteReasons.add(`metadata_changed:${target}`);
+			recordIncomplete(`metadata_changed:${target}`);
 		}
 	}
 	const matchesPreOrPostRelatime = (
@@ -6555,7 +6596,7 @@ async function captureDependencies(
 	const bindParentMetadataPrestate = async (
 		meta: Extract<DynamicDependency, { kind: "metadata" }>,
 		externalParentWritten: boolean,
-	): Promise<DynamicDependency | undefined> => {
+	): Promise<DynamicDependency | "private_preimage" | undefined> => {
 		if (externalParentWritten) {
 			const mount = privateBefore?.overlayVersions
 				? resolveSessionMount(privateBefore.mounts, meta.path)
@@ -6567,7 +6608,7 @@ async function captureDependencies(
 				: (privateBefore?.startedAt ?? session.sealing.privateSince);
 			if (!since) return undefined;
 			if (privateBefore) {
-				if (privateBefore.deletedAtOrUnder(meta.path)) return undefined;
+				if (privateBefore.deletedAtOrUnder(meta.path)) return "private_preimage";
 				if (isPrivateMountRoot) {
 					const overlayCaptured = privateBefore.overlayVersions!.get(mount);
 					const rootEntry = overlayCaptured?.entries.get("");
@@ -6578,9 +6619,9 @@ async function captureDependencies(
 						!mount.initialUpperStat ||
 						!sameDirRootMetadata(rootEntry.captured.info, mount.initialUpperStat)
 					)
-						return undefined;
+						return "private_preimage";
 					if (privateBefore.versions) {
-						if (!privateBefore.versions.snapshot.complete) return undefined;
+						if (!privateBefore.versions.snapshot.complete) return "private_preimage";
 						const genericRel = meta.path.slice(1);
 						const genericPrefix = genericRel ? `${genericRel}/` : "";
 						if (
@@ -6589,11 +6630,11 @@ async function captureDependencies(
 								genericPrefix ? entry.startsWith(genericPrefix) : entry.length > 0,
 							)
 						)
-							return undefined;
+							return "private_preimage";
 					}
 				} else {
 					const preSource = privatePrestateSource(privateBefore, meta.path);
-					if (!preSource.captured?.snapshot.complete) return undefined;
+					if (!preSource.captured?.snapshot.complete) return "private_preimage";
 					const prefix = preSource.relative ? `${preSource.relative}/` : "";
 					if (
 						preSource.captured.entries.has(preSource.relative) ||
@@ -6601,7 +6642,7 @@ async function captureDependencies(
 							prefix ? entry.startsWith(prefix) : entry.length > 0,
 						)
 					)
-						return undefined;
+						return "private_preimage";
 				}
 			}
 			const hostDir = await hostInput(meta.path, true);
@@ -6692,7 +6733,7 @@ async function captureDependencies(
 				const accepted = acceptedReplayTaints();
 				if (accepted.includes("clock") && accepted.includes("confinement_observation")) {
 					const bound = await bindParentMetadataPrestate(dependency, true);
-					if (bound) {
+					if (bound && bound !== "private_preimage") {
 						taints.add("clock");
 						taints.add("confinement_observation");
 						return { dep: bound, host: true };
@@ -7042,7 +7083,7 @@ async function captureDependencies(
 			const observedPath = path.resolve(item.path);
 			if (containsAnyFilesystemPath(session.deniedPaths, observedPath)) {
 				taints.add("escaped_sandbox");
-				incompleteReasons.add(`denied:${observedPath}`);
+				recordIncomplete(`denied:${observedPath}`);
 				continue;
 			}
 			const physical =
@@ -7204,7 +7245,7 @@ async function captureDependencies(
 			}
 			if (res.status === "denied") {
 				taints.add("escaped_sandbox");
-				incompleteReasons.add(`denied:${res.observedPath}`);
+				recordIncomplete(`denied:${res.observedPath}`);
 				continue;
 			}
 			if (res.status === "content_addressed") {
@@ -7262,7 +7303,7 @@ async function captureDependencies(
 				if (walked!.hostComplete) {
 					if (walked!.leafSymlinkHost) addHost(walked!.leafSymlink);
 					else add(walked!.leafSymlink);
-				} else add(undefined, `mutable:${physical}`);
+				} else add(undefined, `mutable:link:${physical}`);
 				continue;
 			}
 			if (!listed && containsAnyFilesystemPath(volatilePaths, physical)) {
@@ -7449,7 +7490,8 @@ async function captureDependencies(
 				}
 			} else {
 				taints.add("mutable_input");
-				add(undefined, `mutable:${captured.physical}`);
+				const shadowedByPrivate = captured.fromPrivate || isPrivateShadowed(captured.physical);
+				add(undefined, `mutable:${shadowedByPrivate ? "private_preimage" : "external_input"}:${captured.physical}`);
 			}
 		}
 	}
@@ -7500,18 +7542,18 @@ async function captureDependencies(
 		) {
 			if (!changed.has(target) && (changedParents.has(target) || selfWritten)) {
 				const bound = await bindParentMetadataPrestate(meta, false);
-				if (bound) {
+				if (bound && bound !== "private_preimage") {
 					add(bound);
 					taints.add("clock");
 					taints.add("confinement_observation");
 				} else add(undefined, `metadata_after_write:${identity}`);
 			} else if (externalParentWritten && external.before.get(target) === undefined) {
 				const bound = await bindParentMetadataPrestate(meta, true);
-				if (bound) {
+				if (bound && bound !== "private_preimage") {
 					addHost(bound);
 					taints.add("clock");
 					taints.add("confinement_observation");
-				} else add(undefined, `mutable:${target}`);
+				} else add(undefined, `mutable:${bound === "private_preimage" ? "private_preimage" : "external_parent"}:${target}`);
 			} else {
 				// Self-written outputs have their prestate bound by effects/external.before;
 				// stat() after write only observes clock timestamps and sandbox device/inode identity.
@@ -7536,6 +7578,14 @@ async function captureDependencies(
 			taints.add("mutable_input");
 			add(undefined, `mutable:host_discontinuity:${hostProofView.reason || "observer_discontinuity"}`);
 			sourceComplete = false;
+		}
+	}
+	if (continuity.rootOwner === "session_seal") {
+		const retryableCoverage = Boolean(session.workspace.processCoverage?.plan());
+		for (const reason of COVERAGE_INCOMPLETE_REASONS) {
+			if (incompleteReasons.has(reason)) {
+				forwardRootEvidenceReason(session, reason, "session_seal", retryableCoverage);
+			}
 		}
 	}
 	const finalDependencies = Object.freeze([...dependencies.values()].flatMap((value) => value ?? []));
