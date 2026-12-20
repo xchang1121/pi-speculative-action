@@ -933,7 +933,7 @@ export interface ExecutionWorldOperation {
 	/** Idempotent and concurrency-safe; reject while unavailable so resolution can try the next world. */
 	readonly prepare?: (input: ExecutionWorldPreparation) => Promise<void>;
 	/** Lightweight background refresh triggered after workspace writes or on subsequent turns. */
-	readonly refresh?: (cwd: string) => void;
+	readonly refresh?: (cwd: string, writtenPaths?: readonly string[]) => void;
 	/** Read-only health and diagnostics. It must not weaken or bypass route preparation. */
 	readonly diagnostics?: (
 		input: ExecutionWorldDiagnosticsContext,
@@ -1299,6 +1299,13 @@ export class ExecutionWorldRouter<Context, Output, ObservationContext = Context>
 			tasks.push(task);
 		}
 		return tasks.length ? Promise.all(tasks).then(() => undefined) : Promise.resolve();
+	}
+	notifyWrites(cwd: string, paths: readonly string[]): void {
+		if (this.lifecycle.sealed || !cwd || !paths.length) return;
+		const resolvedCwd = path.resolve(cwd);
+		for (const world of this.worldsByID.values()) {
+			if (world.scope === "runtime") world.speculation?.refresh?.(resolvedCwd, paths);
+		}
 	}
 	dispose(): Promise<void> {
 		this.prewarmController.abort();

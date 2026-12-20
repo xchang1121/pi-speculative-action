@@ -2585,6 +2585,24 @@ export class ResourceVersionManager {
 			release,
 		};
 	}
+	/** Clone an active watching notification cursor at its exact epoch so another lease covers the same interval. */
+	cloneObservationCursor(token: ResourceVersionToken): ResourceVersionToken | undefined {
+		if (token.manager !== this || token.root !== this.root || !token.watching || this.status !== "watching")
+			return undefined;
+		const observations = new ResourceObservations(this.persistentInputs?.memory);
+		this.references++;
+		const release = releaseOnce(() => this.releaseCapture(observations));
+		return {
+			root: this.root,
+			physicalRoot: this.root,
+			observations,
+			epoch: token.epoch,
+			watching: true,
+			preciseContent: Object.freeze([]),
+			manager: this,
+			release,
+		};
+	}
 	/** Keep discovery alive between independently rejected or released input records. */
 	acquire(): () => void | Promise<void> {
 		if (!this.open) throw new Error("resource_version_manager_closed");

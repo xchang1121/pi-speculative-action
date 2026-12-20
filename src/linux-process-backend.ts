@@ -2544,6 +2544,10 @@ export class LinuxProcessReuseBackend {
 						validateController.signal,
 						session.sealing.dependencyOrigins,
 						true,
+						(target) => {
+							const rel = relativeFilesystemPath(session.sourceRoot, target);
+							return rel !== undefined ? session.workspace.liveOriginal?.get(rel) : undefined;
+						},
 					).catch((error: unknown) => {
 						if (validateController.signal.aborted || currentAdmission().kind === "disposed")
 							return admissionFailure("indeterminate", "process_session_disposed");
@@ -6863,8 +6867,10 @@ async function captureDependencies(
 					if (
 						!fields.includes("atimeNs") ||
 						(!selfOpenedOrListed.has(dependency.path) && !relatimeOnlyTargets.has(dependency.path))
-					)
+					) {
+						noteOrigin(dependency, !fields.includes("atimeNs") ? "observer_non_atime" : "traced");
 						return { dep: dependency, host: false };
+					}
 				}
 			}
 			const entry = await workspaceInputEntry(snapshot, relative, {
@@ -7665,7 +7671,7 @@ async function captureDependencies(
 			async (dep) => {
 				const inherited = childOrigins?.get(dynamicDependencyIdentity(dep));
 				const result = await atStart(dep);
-				if (result.dep && inherited) noteOrigin(result.dep, inherited);
+				if (result.dep) noteOrigin(result.dep, inherited ? `replayed:${inherited}` : "replayed");
 				return result;
 			},
 		)
@@ -8913,6 +8919,7 @@ export async function validateTransferredProcessEvidence(
 	signal?: AbortSignal,
 	dependencyOrigins?: ReadonlyMap<string, string>,
 	collectProofs = false,
+	baselineStatLookup?: (logicalPath: string) => FilesystemObservationEvidence | undefined,
 ): Promise<
 	ResourceValidation & {
 		readonly proofs?: ReadonlyMap<string, ValidatedPathProof>;
@@ -8945,12 +8952,34 @@ export async function validateTransferredProcessEvidence(
 	if (validation.status === "valid")
 		return { status: "valid", metrics, ...(validation.proofs ? { proofs: validation.proofs } : {}) };
 	if (validation.status === "stale") {
+		let statDetail: string | undefined;
+		if (validation.staleDependency?.kind === "metadata" && validation.staleObservedStat) {
+			const base = baselineStatLookup?.(validation.staleDependency.path);
+			if (base) {
+				const fields = validation.staleDependency.fields ?? FILESYSTEM_OBSERVATION_FIELDS;
+				const obs = validation.staleObservedStat;
+				const diffFields = () =>
+					fields
+						.filter((field) => String(base[field]) !== String(obs[field]))
+						.map((field) => `${field}:${String(base[field])}->${String(obs[field])}`)
+						.join(",");
+				const baseDigest = filesystemObservationDigest(base, fields);
+				if (baseDigest === validation.staleDependency.digest) {
+					statDetail = `base=exp diff=${diffFields()}`;
+				} else if (baseDigest === filesystemObservationDigest(obs, fields)) {
+					statDetail = "base=host";
+				} else {
+					statDetail = `base!=both base_vs_host=${diffFields()}`;
+				}
+			}
+		}
 		const primary = validation.staleDependency
 			? describeStaleDependency(
 					validation.staleDependency,
 					validation.staleObserved,
 					validation.staleStage,
 					dependencyOrigins?.get(dynamicDependencyIdentity(validation.staleDependency)),
+					statDetail,
 				)
 			: undefined;
 		const extras = validation.staleDependency

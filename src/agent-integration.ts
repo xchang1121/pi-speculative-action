@@ -967,7 +967,10 @@ function assembleAgentExecutionHost(
 					}
 				},
 				reject: (output) => output.isError && output.exitCode === undefined,
-				writes: (paths) => service?.invalidate(paths),
+				writes: (paths) => {
+					service?.invalidate(paths);
+					executionGateway.notifyWrites(options.cwd, paths);
+				},
 				observed: async (call, key, branch) => {
 					const state = calls.get(call)!;
 					const observedIds = (state.observedBindingIds ??= new Set());

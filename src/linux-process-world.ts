@@ -344,8 +344,9 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 					});
 					qualifiedDrivers.set(path.resolve(cwd), prepared);
 				},
-				refresh: (cwd) => {
-					workspaceSandbox.prewarm(cwd);
+				refresh: (cwd, writtenPaths) => {
+					if (writtenPaths?.length) workspaceSandbox.recordKnownWrites(cwd, writtenPaths);
+					else workspaceSandbox.prewarm(cwd);
 				},
 				execute: async (context) => {
 					const operation = operationFor(context.action);
