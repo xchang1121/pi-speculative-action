@@ -3299,13 +3299,13 @@ export class WorkspaceSandboxService {
 			});
 			release = contents?.retain();
 			const readonlySource = !privateView && process.platform === "linux";
-			let enteredLocks = false;
-			return await withFilesystemReadView(privateView, async (view) => {
-				enteredLocks = true;
-				return withCommitLocks(
-				changes,
-				async () => {
-					const continuityFailure = verifyUnderLocks?.();
+			let enteredCommit = false;
+			return await withFilesystemReadView(privateView, async (view) =>
+				withCommitLocks(
+					changes,
+					async () => {
+						enteredCommit = true;
+						const continuityFailure = verifyUnderLocks?.();
 					if (continuityFailure !== undefined)
 						throw effectCommitFailure(
 							new Error(`inputs changed while acquiring commit locks: ${continuityFailure}`),
@@ -4302,9 +4302,9 @@ export class WorkspaceSandboxService {
 					return execution.output;
 				},
 				view,
-			);
-			}).catch((error) => {
-				throw enteredLocks ? error : effectCommitFailure(error, "recoverable");
+			),
+			).catch((error) => {
+				throw enteredCommit ? error : effectCommitFailure(error, "recoverable");
 			});
 		})()
 			.catch((error) => {
@@ -11578,115 +11578,111 @@ async function withCommitLocks<T>(
 	view: FilesystemReadView,
 ): Promise<T> {
 	if (!changes.length) return run();
-	try {
-		const symlinkTargets = new Set(
-			changes.filter((change) => change.kind === "symlink").map((change) => path.resolve(change.target)),
-		);
-		const names = [
-			...new Set(
-				changes
-					.flatMap((change) => [
-						change.root,
-						change.target,
-						...(isSandboxFileChange(change)
-							? [...(change.aliases ?? []), ...(change.object ? [change.object.path] : [])]
-							: []),
-					])
-					.map((name) => path.resolve(name)),
-			),
-		];
-		const resolveQueueKey = (target: string): string | Promise<string> => {
-			const fast = view.realpathOrSelfSync(target);
-			if (fast !== undefined) return fast;
-			return view.realpath(target).catch((error) => {
-				if (isMissing(error) || hasErrorCode(error, "ENOTDIR")) return target;
-				throw error;
-			});
-		};
-		const resolve = async (): Promise<{ readonly leaf: string; readonly queue: string }[]> => {
-			if (view.isNativeFastStat) {
-				const out = new Array<{ readonly leaf: string; readonly queue: string }>(names.length);
-				const resolveSlice = createEventLoopSlice();
-				for (let index = 0; index < names.length; index++) {
-					const yieldResolve = resolveSlice();
-					if (yieldResolve) await yieldResolve;
-					const name = names[index]!;
-					if (symlinkTargets.has(name)) {
-						const parentDir = path.dirname(name);
-						const fastDir = view.realpathOrSelfSync(parentDir);
-						const leaf =
-							fastDir !== undefined
-								? fastDir === parentDir
-									? name
-									: path.join(fastDir, path.basename(name))
-								: await view.realpath(parentDir).then(
-										(dir) => path.join(dir, path.basename(name)),
-										(error) => {
-											if (isMissing(error) || hasErrorCode(error, "ENOTDIR")) return name;
-											throw error;
-										},
-									);
-						const queue = resolveQueueKey(leaf);
-						out[index] = { leaf, queue: typeof queue === "string" ? queue : await queue };
-						continue;
-					}
-					const resolved = resolveQueueKey(name);
-					const queue = typeof resolved === "string" ? resolved : await resolved;
-					out[index] = { leaf: queue, queue };
-				}
-				return out;
-			}
-			return mapFilesystem(names, async (name) => {
+	const symlinkTargets = new Set(
+		changes.filter((change) => change.kind === "symlink").map((change) => path.resolve(change.target)),
+	);
+	const names = [
+		...new Set(
+			changes
+				.flatMap((change) => [
+					change.root,
+					change.target,
+					...(isSandboxFileChange(change)
+						? [...(change.aliases ?? []), ...(change.object ? [change.object.path] : [])]
+						: []),
+				])
+				.map((name) => path.resolve(name)),
+		),
+	];
+	const resolveQueueKey = (target: string): string | Promise<string> => {
+		const fast = view.realpathOrSelfSync(target);
+		if (fast !== undefined) return fast;
+		return view.realpath(target).catch((error) => {
+			if (isMissing(error) || hasErrorCode(error, "ENOTDIR")) return target;
+			throw error;
+		});
+	};
+	const resolve = async (): Promise<{ readonly leaf: string; readonly queue: string }[]> => {
+		if (view.isNativeFastStat) {
+			const out = new Array<{ readonly leaf: string; readonly queue: string }>(names.length);
+			const resolveSlice = createEventLoopSlice();
+			for (let index = 0; index < names.length; index++) {
+				const yieldResolve = resolveSlice();
+				if (yieldResolve) await yieldResolve;
+				const name = names[index]!;
 				if (symlinkTargets.has(name)) {
-					const leaf = await view.realpath(path.dirname(name)).then(
-						(dir) => path.join(dir, path.basename(name)),
-						(error) => {
-							if (isMissing(error) || hasErrorCode(error, "ENOTDIR")) return name;
-							throw error;
-						},
-					);
-					return { leaf, queue: await resolveQueueKey(leaf) };
+					const parentDir = path.dirname(name);
+					const fastDir = view.realpathOrSelfSync(parentDir);
+					const leaf =
+						fastDir !== undefined
+							? fastDir === parentDir
+								? name
+								: path.join(fastDir, path.basename(name))
+							: await view.realpath(parentDir).then(
+									(dir) => path.join(dir, path.basename(name)),
+									(error) => {
+										if (isMissing(error) || hasErrorCode(error, "ENOTDIR")) return name;
+										throw error;
+									},
+								);
+					const queue = resolveQueueKey(leaf);
+					out[index] = { leaf, queue: typeof queue === "string" ? queue : await queue };
+					continue;
 				}
-				const resolved = await resolveQueueKey(name);
-				return { leaf: resolved, queue: resolved };
-			});
-		};
-		const initial = await resolve();
-		const sortedKeys = [...new Set(initial.map((pair) => pair.queue))].sort();
-		const verifyUnchanged = async () => {
-			const current = await resolve();
-			if (
-				current.some(
-					(pair, index) => pair.leaf !== initial[index]!.leaf || pair.queue !== initial[index]!.queue,
-				)
+				const resolved = resolveQueueKey(name);
+				const queue = typeof resolved === "string" ? resolved : await resolved;
+				out[index] = { leaf: queue, queue };
+			}
+			return out;
+		}
+		return mapFilesystem(names, async (name) => {
+			if (symlinkTargets.has(name)) {
+				const leaf = await view.realpath(path.dirname(name)).then(
+					(dir) => path.join(dir, path.basename(name)),
+					(error) => {
+						if (isMissing(error) || hasErrorCode(error, "ENOTDIR")) return name;
+						throw error;
+					},
+				);
+				return { leaf, queue: await resolveQueueKey(leaf) };
+			}
+			const resolved = await resolveQueueKey(name);
+			return { leaf: resolved, queue: resolved };
+		});
+	};
+	const initial = await resolve();
+	const sortedKeys = [...new Set(initial.map((pair) => pair.queue))].sort();
+	const verifyUnchanged = async () => {
+		const current = await resolve();
+		if (
+			current.some(
+				(pair, index) => pair.leaf !== initial[index]!.leaf || pair.queue !== initial[index]!.queue,
 			)
-				throw new Error("commit file names changed while waiting");
-		};
-		const { withFileMutationQueue } = await (cachedCodingAgent ??= import("@earendil-works/pi-coding-agent"));
-		const apply = async () => {
-			await verifyUnchanged();
-			return run();
-		};
-		return await sortedKeys.reduceRight<() => Promise<T>>(
-			(next, key, index) => () => {
-				if (index > 0) {
-					const resolved = resolveQueueKey(key);
-					if (typeof resolved === "string") {
-						if (resolved !== key) return Promise.reject(new Error("commit file names changed while waiting"));
-						return withFileMutationQueue(key, next);
-					}
-					return resolved.then((actual) => {
-						if (actual !== key) throw new Error("commit file names changed while waiting");
-						return withFileMutationQueue(key, next);
-					});
+		)
+			throw new Error("commit file names changed while waiting");
+	};
+	const { withFileMutationQueue } = await (cachedCodingAgent ??= import("@earendil-works/pi-coding-agent"));
+	const apply = async () => {
+		await verifyUnchanged();
+		return run();
+	};
+	return await sortedKeys.reduceRight<() => Promise<T>>(
+		(next, key, index) => () => {
+			if (index > 0) {
+				const resolved = resolveQueueKey(key);
+				if (typeof resolved === "string") {
+					if (resolved !== key) return Promise.reject(new Error("commit file names changed while waiting"));
+					return withFileMutationQueue(key, next);
 				}
-				return withFileMutationQueue(key, next);
-			},
-			apply,
-		)();
-	} catch (error) {
-		throw effectCommitFailure(error, "recoverable");
-	}
+				return resolved.then((actual) => {
+					if (actual !== key) throw new Error("commit file names changed while waiting");
+					return withFileMutationQueue(key, next);
+				});
+			}
+			return withFileMutationQueue(key, next);
+		},
+		apply,
+	)();
 }
 /** Materialize the same immutable content records used by reads and transaction deltas. */
 async function materializeWorkspaceTree(
