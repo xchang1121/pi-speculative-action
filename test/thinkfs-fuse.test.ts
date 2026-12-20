@@ -329,15 +329,18 @@ describe("ThinkFS FUSE + identity-blocks fallback driver", () => {
 							expect(after.entries.get(path.join("dir", "x.txt"))?.kind).toBe("file");
 							expect(after.entries.get(path.join("dir", "y.txt"))).toBeUndefined();
 							const delta = await tx.finish();
-							if (liveLower) {
-								// Fast path synthesized before from G while F had dir/x.txt: must fail closed, never drop the write.
-								expect(delta.complete).toBe(false);
-							} else {
-								// Slow path captured real F structure: must capture the exact dir/x.txt mutation.
-								expect(delta.complete).toBe(true);
-								if (delta.complete && !delta.observationOnly) {
-									expect(delta.changes.some((d) => d.relativePath === path.join("dir", "x.txt"))).toBe(true);
+							expect(delta.complete).toBe(true);
+							if (delta.complete && !delta.observationOnly) {
+								if (liveLower) {
+									// Fast path synthesized before from G (dir/y.txt) while F had dir/x.txt.
+									expect(delta.before.entries.get(path.join("dir", "y.txt"))?.kind).toBe("file");
+									expect(delta.before.entries.get(path.join("dir", "x.txt"))).toBeUndefined();
+								} else {
+									// Slow path captured real F structure (dir/x.txt).
+									expect(delta.before.entries.get(path.join("dir", "x.txt"))?.kind).toBe("file");
+									expect(delta.before.entries.get(path.join("dir", "y.txt"))).toBeUndefined();
 								}
+								expect(delta.changes.some((d) => d.relativePath === path.join("dir", "x.txt"))).toBe(true);
 							}
 							executed = true;
 						} finally {
@@ -347,7 +350,7 @@ describe("ThinkFS FUSE + identity-blocks fallback driver", () => {
 					},
 				});
 				if (liveLower) {
-					await expect(capturePromise).rejects.toThrow(/workspace effects are incomplete/);
+					await expect(capturePromise).rejects.toThrow(/workspace effects are incomplete: delta_before_type:/);
 				} else {
 					const snap = await capturePromise;
 					expect(snap.changes.some((c) => c.resource === "dir/x.txt")).toBe(true);
