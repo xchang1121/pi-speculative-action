@@ -80,7 +80,11 @@ import {
 	isPoisonedEffectCommit,
 	WORKSPACE_PATH_MUTATION_EFFECTS,
 } from "./execution-world.ts";
-import type { FilesystemObservationEvidence, FilesystemTypeEvidence } from "./filesystem-evidence.ts";
+import type {
+	FilesystemObservationEvidence,
+	FilesystemTypeEvidence,
+	StableFilesystemCapture,
+} from "./filesystem-evidence.ts";
 import type { ObservedResolution, WorkspaceWriteRecord } from "./execution-observer.ts";
 import {
 	adoptFilesystemDescriptor,
@@ -1970,13 +1974,17 @@ async function readThinkfsBaselineFile(
 		if (state && state.identity?.dev !== frozen.dev) {
 			throw new Error(`ThinkFS frozen baseline mount mismatch: ${resource}`);
 		}
+		// Only authorize a host beforeIdentity when that exact host inode already has a settled digest matching these bytes.
 		const hostStat = cache.original.get(norm);
+		const cachedHost =
+			state?.content && hostStat
+				? cachedCapture(hostStat, path.join(generation.sourceRoot, norm))
+				: undefined;
 		const settled =
-			state?.identity &&
-			hostStat &&
-			sameNonInodeFileMetadata(state.identity, hostStat) &&
-			settledFilesystemStat(hostStat, generation.syncStartedAtMs, path.join(generation.sourceRoot, norm))
-				? fileIdentity(hostStat)
+			cachedHost &&
+			cachedHost.bytesRead === state!.content.byteLength &&
+			`sha256:${cachedHost.hash}` === contentDigest(state!.content)
+				? fileIdentity(hostStat!)
 				: undefined;
 		return state && settled ? { ...state, settled } : state;
 	});
@@ -3215,7 +3223,13 @@ export class WorkspaceSandboxService {
 		this.assertOpen();
 		const { changes } = execution;
 		let release: (() => Promise<void>) | undefined;
+		let releaseChanges: (() => Promise<void>) | undefined;
 		const commit = (async () => {
+			try {
+				releaseChanges = retainWorkspaceChanges(changes);
+			} catch (error) {
+				throw effectCommitFailure(error, "recoverable");
+			}
 			const contents = await this.createContentPool().catch((error) => {
 				throw effectCommitFailure(error, "recoverable");
 			});
@@ -3463,20 +3477,57 @@ export class WorkspaceSandboxService {
 												() => undefined,
 											)
 										: undefined;
-								const current =
-									missing && !missing.stat
-										? undefined
-										: unchanged
-											? {
-													content: (change as SandboxFileChange).before!,
-													mode: Number(unchanged.mode & 511n),
-													identity: unchanged,
-												}
-											: change.kind === "directory"
-												? await readSandboxDirectoryState(change.target, undefined, view)
-												: change.kind === "symlink"
-													? await readSandboxSymlinkState(change.target, view)
-													: await readRegularState(change.target, undefined, view, contents);
+								let current: RegularFileState | SandboxDirectoryState | SandboxSymlinkState | undefined;
+								if (missing && !missing.stat) {
+									current = undefined;
+								} else if (unchanged) {
+									current = {
+										content: (change as SandboxFileChange).before!,
+										mode: process.platform === "win32" ? 0 : Number(unchanged.mode & 511n),
+										identity: unchanged,
+									};
+								} else if (change.kind === "directory") {
+									current = await readSandboxDirectoryState(change.target, undefined, view);
+								} else if (change.kind === "symlink") {
+									current = await readSandboxSymlinkState(change.target, view);
+								} else if (change.before !== undefined) {
+									// Verify locked host size, digest, and live stat without sealing a duplicate chunk copy;
+									// borrow the already-retained immutable `change.before` image for rollback upon exact match.
+									const limit = contents?.limits.maxLogicalBytes ?? speculativeConfig().filesystem.maxTreeBytes;
+									let verified: StableFilesystemCapture | undefined | null;
+									try {
+										const stat = await view.stat(change.target);
+										if (!stat.isFile()) {
+											verified = await captureFileDigest(change.target, limit, undefined, true, view, stat);
+										} else if (stat.size > BigInt(limit)) {
+											throw new Error(`file_too_large:${stat.size}`);
+										} else if (stat.size !== BigInt(change.before.byteLength)) {
+											verified = null;
+										} else {
+											verified = await captureFileDigest(change.target, limit, undefined, true, view, stat);
+										}
+									} catch (error) {
+										if (isMissing(error)) verified = undefined;
+										else throw error;
+									}
+									if (
+										verified === null ||
+										(verified &&
+											(verified.bytesRead !== change.before.byteLength ||
+												`sha256:${verified.hash}` !== contentDigest(change.before)))
+									) {
+										throw new Error(`resource changed before commit: ${change.resource}`);
+									}
+									current = verified
+										? {
+												content: change.before,
+												mode: process.platform === "win32" ? 0 : Number(verified.stat.mode & 511n),
+												identity: verified.stat,
+											}
+										: undefined;
+								} else {
+									current = await readRegularState(change.target, undefined, view, contents);
+								}
 								baselines.set(change, current);
 								if (!matchesSandboxBaseline(change, current))
 									throw new Error(`resource changed before commit: ${change.resource}`);
@@ -4195,7 +4246,9 @@ export class WorkspaceSandboxService {
 			.catch((error) => {
 				throw effectCommitFailure(error, "poisoned");
 			})
-			.finally(() => release?.());
+			.finally(async () => {
+				await Promise.allSettled([release?.(), releaseChanges?.()]);
+			});
 		return this.lifetime.track(commit);
 	}
 	async fork(options: SandboxWorkspaceBranchOptions): Promise<WorldBranch<ToolSettlement>> {
@@ -6117,7 +6170,11 @@ export class WorkspaceSandboxService {
 			} else {
 				const captureContent = !live && driver !== "thinkfs";
 				const cachedBaseline = !nextDirectories && reuseWatcher ? this.sourceBaselines.get(watchKey) : undefined;
-				const preserveLiveBaseline = Boolean(cachedBaseline && !cachedBaseline.hasContent && captureContent && this.liveOverlayOptions.has(watchKey));
+				const isLiveOwned = () => {
+					if (this.liveOverlayOptions.has(watchKey) || this.baselineWarmups.has(watchKey)) return true;
+					const existing = this.sourceBaselines.get(watchKey);
+					return Boolean(existing && !existing.hasContent);
+				};
 				let baselinePools: ContentChunkPool[] | undefined;
 				let baselineCapturedAtMs: number | undefined;
 				const baselineUsable =
@@ -6135,7 +6192,7 @@ export class WorkspaceSandboxService {
 					this.classifyWatchedBaselineDelta(sourceRoot, cachedBaseline, versions, configured.excludes) === "unchanged";
 				if (unchangedQuick) {
 					baselineScan = "unchanged";
-				} else if (reuseWatcher && !nextDirectories && !preserveLiveBaseline) {
+				} else if (reuseWatcher && !nextDirectories && captureContent && !isLiveOwned()) {
 					const token = await versions.observeChanges().catch(() => undefined);
 					if (token?.watching) nextBaselineCursor = token;
 					else if (token) await Promise.resolve(token.release()).catch(() => {});
@@ -6206,7 +6263,7 @@ export class WorkspaceSandboxService {
 					}
 				}
 				if (!captured) {
-					if (cachedBaseline && !preserveLiveBaseline && this.sourceBaselines.get(watchKey) === cachedBaseline) {
+					if (cachedBaseline && captureContent && !isLiveOwned() && this.sourceBaselines.get(watchKey) === cachedBaseline) {
 						this.sourceBaselines.delete(watchKey);
 						void cachedBaseline.release().catch(() => {});
 					}
@@ -6280,19 +6337,28 @@ export class WorkspaceSandboxService {
 				if (thinkfsGeneration && !thinkfsProofCache) {
 					thinkfsProofCache = createThinkfsBaselineProofCache(original, captured.snapshot);
 				}
-				if (!preserveLiveBaseline && baselinePools && baselineCapturedAtMs !== undefined && !nextDirectories && reuseWatcher && captured.snapshot.complete && !this.lifetime.sealed) {
+				const currentShared = this.sourceBaselines.get(watchKey);
+				if (
+					captureContent &&
+					!isLiveOwned() &&
+					(!currentShared || currentShared === cachedBaseline) &&
+					baselinePools &&
+					baselineCapturedAtMs !== undefined &&
+					!nextDirectories &&
+					reuseWatcher &&
+					captured.snapshot.complete &&
+					!this.lifetime.sealed
+				) {
 					const baselineCursor = nextBaselineCursor;
 					nextBaselineCursor = undefined;
 					activeBaseline = this.storeSourceBaseline(watchKey, {
 						capturedAtMs: baselineCapturedAtMs,
 						maxTreeBytes: configured.maxTreeBytes,
 						excludesKey,
-						hasContent: captureContent,
+						hasContent: true,
 						captured,
 						original,
 						baselineCursor,
-						thinkfsGeneration: thinkfsGeneration?.retain(),
-						thinkfsProofCache,
 						pools: baselinePools,
 					});
 				}

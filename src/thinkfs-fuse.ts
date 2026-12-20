@@ -95,7 +95,6 @@ export interface ThinkfsBaselineGeneration {
 	readonly sourceRoot: string;
 	readonly branchName: string;
 	readonly branchId: string;
-	readonly syncStartedAtMs: number;
 	/** Borrow a pinned, verified FUSE mount handle for `branchName@0` across the duration of `op`. */
 	readonly withFrozenRoot: <T>(op: (frozen: ThinkfsFrozenRoot) => Promise<T>, signal?: AbortSignal) => Promise<T>;
 	/** Acquire an independent refcount lease keeping `branchName` alive until released. */
@@ -930,7 +929,6 @@ interface ManagedThinkfsGeneration {
 	readonly branchName: string;
 	readonly branchId: string;
 	readonly treeRoot: string;
-	readonly syncStartedAtMs: number;
 	refs: number;
 	activeReaders: number;
 	destroying: boolean;
@@ -1235,7 +1233,6 @@ export class ThinkfsStoreManager {
 			sourceRoot: store.sourceRoot,
 			branchName: gen.branchName,
 			branchId: gen.branchId,
-			syncStartedAtMs: gen.syncStartedAtMs,
 			withFrozenRoot: <T>(op: (frozen: ThinkfsFrozenRoot) => Promise<T>, signal?: AbortSignal) => {
 				if (released || gen.destroying)
 					return Promise.reject(new Error(`ThinkFS baseline generation is released: ${gen.branchName}`));
@@ -1271,7 +1268,6 @@ export class ThinkfsStoreManager {
 		return this.serialize(store, async () => {
 			await this.ensureInitializedLocked(store, signal);
 			const baseName = `base-${++store.branchSequence}-${randomUUID().slice(0, 8)}`;
-			const syncStartedAtMs = Date.now();
 			await this.createFuseBranchLocked(store, baseName, undefined, signal);
 			let branchId: string;
 			try {
@@ -1284,7 +1280,6 @@ export class ThinkfsStoreManager {
 				branchName: baseName,
 				branchId,
 				treeRoot: path.join(store.storeRoot, "branches", branchId, "tree"),
-				syncStartedAtMs,
 				refs: 1,
 				activeReaders: 0,
 				destroying: false,
