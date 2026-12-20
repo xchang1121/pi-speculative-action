@@ -16,6 +16,7 @@
 #include <stdint.h>
 #include <limits.h>
 #include <linux/kcmp.h>
+#include <linux/magic.h>
 #include <linux/mount.h>
 #include <linux/openat2.h>
 #include <net/if.h>
@@ -43,6 +44,7 @@
 #include <sys/uio.h>
 #include <sys/un.h>
 #include <sys/user.h>
+#include <sys/vfs.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -711,11 +713,27 @@ static napi_value startup_bridge(napi_env env, napi_callback_info info) {
         }
       }
     } else if (operation == -20) {
-      int32_t fd_arg;
-      if (length != sizeof(fd_arg))
+      uint32_t fields[2];
+      if (length != sizeof(fields))
         return NULL;
-      memcpy(&fd_arg, bytes, sizeof(fd_arg));
-      value = syncfs((int32_t)le32toh((uint32_t)fd_arg));
+      memcpy(fields, bytes, sizeof(fields));
+      int32_t target_fd = (int32_t)le32toh(fields[0]);
+      uint32_t mode = le32toh(fields[1]);
+      if (mode == 0) {
+        struct statfs sfs;
+        if (fstatfs(target_fd, &sfs) < 0)
+          value = -1;
+        else
+          value = (sfs.f_type == EXT4_SUPER_MAGIC || sfs.f_type == XFS_SUPER_MAGIC ||
+                   sfs.f_type == BTRFS_SUPER_MAGIC || sfs.f_type == F2FS_SUPER_MAGIC)
+                      ? 1
+                      : 0;
+      } else if (mode == 1) {
+        value = syncfs(target_fd);
+      } else {
+        errno = EINVAL;
+        value = -1;
+      }
     } else if (operation == -15) {
       if (length <= sizeof(struct pi_domain_packet) ||
           strnlen((char *)bytes + sizeof(struct pi_domain_packet),

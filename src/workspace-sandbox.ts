@@ -2856,6 +2856,7 @@ export class WorkspaceSandboxService {
 							"recoverable",
 						);
 					const staged = new Map<SandboxFileChange, string>();
+					const stagedFiles = new Set<string>();
 					const syncBarriers = new Map<bigint, number>();
 					const descriptors = new Map<SandboxFileChange, FileHandle>();
 					const baselines = new Map<
@@ -2908,6 +2909,7 @@ export class WorkspaceSandboxService {
 						}
 					};
 					let nativeStarted = false;
+					let commitFailure: unknown;
 					try {
 						// Nothing has moved yet: every target is checked at this one moment, over one walk of the directories they share.
 						const capture = sharedWalk((target) => captureFilesystemEntry(target, undefined, view));
@@ -3071,7 +3073,8 @@ export class WorkspaceSandboxService {
 								toStage.push({ change, stagingDir, stageMode });
 							}
 						}
-						// Open per-filesystem errseq_t cursors strictly before any staged write begins so syncfs covers all writebacks.
+						// Qualify batch syncfs and open per-filesystem errseq_t cursors strictly before any staged write begins.
+						const barrierReq = Buffer.allocUnsafe(8);
 						if (toStage.length > 1 && process.platform === "linux" && nativeFilesystem) {
 							const seenDirs = new Set<string>();
 							try {
@@ -3082,15 +3085,24 @@ export class WorkspaceSandboxService {
 									if (probedDev !== undefined && syncBarriers.has(probedDev)) continue;
 									const bfd = openSync(stagingDir, fsConstants.O_RDONLY | fsConstants.O_DIRECTORY);
 									let kept = false;
+									let unsupportedAbi = false;
 									try {
-										const dev = fstatSync(bfd, { bigint: true }).dev;
-										if (!syncBarriers.has(dev)) {
-											syncBarriers.set(dev, bfd);
-											kept = true;
+										barrierReq.writeInt32LE(bfd, 0);
+										barrierReq.writeUInt32LE(0, 4);
+										const qualified = nativeFilesystem(-20, barrierReq);
+										if (qualified === undefined) {
+											unsupportedAbi = true;
+										} else if (qualified === 1) {
+											const dev = fstatSync(bfd, { bigint: true }).dev;
+											if (!syncBarriers.has(dev)) {
+												syncBarriers.set(dev, bfd);
+												kept = true;
+											}
 										}
 									} finally {
 										if (!kept) closeSync(bfd);
 									}
+									if (unsupportedAbi) break;
 								}
 							} catch {
 								for (const bfd of syncBarriers.values()) {
@@ -3102,21 +3114,23 @@ export class WorkspaceSandboxService {
 							}
 						}
 						const asyncStage: typeof toStage = [];
-						if (process.platform === "linux") {
+						if (process.platform === "linux" && syncBarriers.size > 0) {
+							const fsCfg = speculativeConfig().filesystem;
+							const syncDirectMaxBytes = Math.min(fsCfg.chunkBytes, fsCfg.maxReadBytes);
 							const stageSlice = createEventLoopSlice();
 							for (const item of toStage) {
 								const yieldStage = stageSlice();
 								if (yieldStage) await yieldStage;
 								const { change, stagingDir, stageMode } = item;
-								const content = change.after!;
-								const direct =
-									content.byteLength === 0
-										? undefined
-										: content instanceof Uint8Array
-											? content
-											: content.pool.readDirect(content.manifest);
-								if (content.byteLength === 0 || direct) {
-									staged.set(change, stageAtomicWriteDirectSync(direct, stageMode, stagingDir, syncBarriers));
+								const direct = directSyncContent(change.after!, syncDirectMaxBytes);
+								if (direct !== undefined) {
+									const temporary = path.join(stagingDir, `${SANDBOX_STAGING_FILE_PREFIX}${randomUUID()}.tmp`);
+									writeExclusiveDirectSync(temporary, stageMode, direct.data, {
+										onCreated: () => stagedFiles.add(temporary),
+										chmod: true,
+										syncBarriers,
+									});
+									staged.set(change, temporary);
 									continue;
 								}
 								asyncStage.push(item);
@@ -3128,7 +3142,7 @@ export class WorkspaceSandboxService {
 							await mapFilesystem(asyncStage, async ({ change, stagingDir, stageMode }) => {
 								staged.set(
 									change,
-									await stageAtomicWrite(change.after!, stageMode, stagingDir, syncBarriers),
+									await stageAtomicWrite(change.after!, stageMode, stagingDir, syncBarriers, stagedFiles),
 								);
 							});
 						}
@@ -3136,10 +3150,10 @@ export class WorkspaceSandboxService {
 							[...staged].map(([change, temporary]) => [temporary, change.afterModified]),
 						);
 						if (syncBarriers.size > 0) {
-							const fdBuf = Buffer.allocUnsafe(4);
 							for (const barrierFd of syncBarriers.values()) {
-								fdBuf.writeInt32LE(barrierFd, 0);
-								const rc = nativeFilesystem!(-20, fdBuf);
+								barrierReq.writeInt32LE(barrierFd, 0);
+								barrierReq.writeUInt32LE(1, 4);
+								const rc = nativeFilesystem!(-20, barrierReq);
 								if (rc !== 0) throw new Error(`sandbox commit durability barrier failed (${String(rc)})`);
 							}
 						}
@@ -3155,6 +3169,7 @@ export class WorkspaceSandboxService {
 								const temporary = path.join(linkDir, `${SANDBOX_STAGING_FILE_PREFIX}${randomUUID()}.tmp`);
 								if (reference.before) nativeStarted = true;
 								await link(source, temporary);
+								stagedFiles.add(temporary);
 								staged.set(change, temporary);
 								if (reference.before) {
 									const linked = await view.stat(temporary);
@@ -3260,6 +3275,7 @@ export class WorkspaceSandboxService {
 									await replaceFile(temporary, change.target);
 								}
 								staged.delete(change);
+								stagedFiles.delete(temporary);
 							} else {
 								await rm(change.target, { force: true });
 							}
@@ -3312,11 +3328,12 @@ export class WorkspaceSandboxService {
 							isPoisonedEffectCommit(error) ||
 							applied.some((change) => isSandboxFileChange(change) && (change.operation || change.aliases))
 						) {
-							throw effectCommitFailure(
+							commitFailure = effectCommitFailure(
 								error,
 								"poisoned",
 								"native file write began; its effects cannot be safely replayed or rolled back",
 							);
+							throw commitFailure;
 						}
 						try {
 							await restoreChanges(applied, baselines, view, contents);
@@ -3330,15 +3347,17 @@ export class WorkspaceSandboxService {
 								}
 							}
 						} catch (rollbackError) {
-							throw effectCommitFailure(
+							commitFailure = effectCommitFailure(
 								new AggregateError([error, rollbackError], "sandbox commit and rollback both failed", {
 									cause: error,
 								}),
 								"poisoned",
 								"sandbox commit failed and the original workspace could not be fully restored",
 							);
+							throw commitFailure;
 						}
-						throw effectCommitFailure(error, "recoverable");
+						commitFailure = effectCommitFailure(error, "recoverable");
+						throw commitFailure;
 					} finally {
 						for (const barrierFd of syncBarriers.values()) {
 							try {
@@ -3349,9 +3368,29 @@ export class WorkspaceSandboxService {
 						const closed = await Promise.allSettled(
 							[...descriptors.values()].map((descriptor) => descriptor.close()),
 						);
-						await Promise.all(
-							[...staged.values()].map((temporary) => rm(temporary, { force: true }).catch(() => undefined)),
-						);
+						let stagingCleanupError: unknown;
+						if (stagedFiles.size > 0) {
+							try {
+								await settleFilesystem([...stagedFiles], async (temporary) => {
+									await rm(temporary, { force: true });
+									stagedFiles.delete(temporary);
+								});
+							} catch (cleanupError) {
+								stagingCleanupError = cleanupError;
+							}
+						}
+						if (stagingCleanupError !== undefined)
+							throw effectCommitFailure(
+								commitFailure !== undefined
+									? new AggregateError(
+											[commitFailure, stagingCleanupError],
+											"sandbox commit and staging cleanup both failed",
+											{ cause: commitFailure },
+										)
+									: stagingCleanupError,
+								"poisoned",
+								"sandbox staging cleanup failed; temporary workspace files may remain",
+							);
 						const failure = closed.find((result) => result.status === "rejected");
 						if (failure)
 							throw effectCommitFailure(
@@ -9693,14 +9732,27 @@ function sameExecutableMode(left: number, right: number): boolean {
 function isExecutableMode(mode: number): boolean {
 	return (mode & 0o111) !== 0;
 }
-function stageAtomicWriteDirectSync(
-	data: Uint8Array | undefined,
+function directSyncContent(
+	content: ContentVersion,
+	maxBytes: number,
+): { readonly data?: Uint8Array } | undefined {
+	if (content.byteLength > maxBytes) return undefined;
+	if (content.byteLength === 0) return {};
+	const data = content instanceof Uint8Array ? content : content.pool.readDirect(content.manifest);
+	return data ? { data } : undefined;
+}
+function writeExclusiveDirectSync(
+	target: string,
 	mode: number | undefined,
-	stagingDirectory: string,
-	syncBarriers: ReadonlyMap<bigint, number>,
-): string {
-	const temporary = path.join(stagingDirectory, `${SANDBOX_STAGING_FILE_PREFIX}${randomUUID()}.tmp`);
-	const fd = openSync(temporary, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL, mode ?? 0o600);
+	data: Uint8Array | undefined,
+	options?: {
+		readonly onCreated?: () => void;
+		readonly chmod?: boolean;
+		readonly syncBarriers?: ReadonlyMap<bigint, number>;
+	},
+): void {
+	const fd = openSync(target, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL, mode ?? 0o600);
+	options?.onCreated?.();
 	let closed = false;
 	try {
 		if (data) {
@@ -9710,21 +9762,19 @@ function stageAtomicWriteDirectSync(
 				written += count;
 			}
 		}
-		if (mode !== undefined) fchmodSync(fd, mode);
-		const covered = syncBarriers.size > 0 && syncBarriers.has(fstatSync(fd, { bigint: true }).dev);
-		if (!covered) fsyncSync(fd);
+		if (options?.chmod && mode !== undefined) fchmodSync(fd, mode);
+		if (options?.syncBarriers) {
+			const covered = options.syncBarriers.size > 0 && options.syncBarriers.has(fstatSync(fd, { bigint: true }).dev);
+			if (!covered) fsyncSync(fd);
+		}
 		closed = true;
 		closeSync(fd);
-		return temporary;
 	} catch (error) {
 		if (!closed) {
 			try {
 				closeSync(fd);
 			} catch {}
 		}
-		try {
-			unlinkSync(temporary);
-		} catch {}
 		throw error;
 	}
 }
@@ -9733,10 +9783,12 @@ async function stageAtomicWrite(
 	mode: number | undefined,
 	stagingDirectory: string,
 	syncBarriers?: ReadonlyMap<bigint, number>,
+	ownedFiles?: Set<string>,
 ): Promise<string> {
 	const temporary = path.join(stagingDirectory, `${SANDBOX_STAGING_FILE_PREFIX}${randomUUID()}.tmp`);
 	const fileMode = process.platform === "win32" ? undefined : mode;
 	const handle = await open(temporary, "wx", fileMode ?? 0o600);
+	ownedFiles?.add(temporary);
 	let closed = false;
 	try {
 		await writeContent(handle, content);
@@ -9748,7 +9800,7 @@ async function stageAtomicWrite(
 		return temporary;
 	} catch (error) {
 		if (!closed) await handle.close().catch(() => undefined);
-		await rm(temporary, { force: true }).catch(() => undefined);
+		if (!ownedFiles) await rm(temporary, { force: true }).catch(() => undefined);
 		throw error;
 	}
 }
@@ -9976,39 +10028,19 @@ async function materializeWorkspaceTree(
 		}
 	}
 	signal?.throwIfAborted();
-	const writeExclusiveSync = (target: string, mode: number, data?: Uint8Array) => {
-		const fd = openSync(target, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL, mode);
-		try {
-			if (data) {
-				for (let written = 0; written < data.length; ) {
-					const count = writeSync(fd, data, written, data.length - written);
-					if (!count) throw new Error("content write made no progress");
-					written += count;
-				}
-			}
-		} finally {
-			closeSync(fd);
-		}
-	};
 	const asyncPrimaryFiles: typeof primaryFiles = [];
 	if (process.platform === "linux") {
-		const syncDirectMaxBytes = speculativeConfig().filesystem.chunkBytes;
+		const fsCfg = speculativeConfig().filesystem;
+		const syncDirectMaxBytes = Math.min(fsCfg.chunkBytes, fsCfg.maxReadBytes);
 		const fileSlice = createEventLoopSlice(signal);
 		for (const item of primaryFiles) {
 			const yieldPromise = fileSlice();
 			if (yieldPromise) await yieldPromise;
 			const { target, mode, content } = item;
-			if (content.byteLength <= syncDirectMaxBytes) {
-				const direct =
-					content.byteLength === 0
-						? undefined
-						: content instanceof Uint8Array
-							? content
-							: content.pool.readDirect(content.manifest);
-				if (content.byteLength === 0 || direct) {
-					writeExclusiveSync(target, mode, direct);
-					continue;
-				}
+			const direct = directSyncContent(content, syncDirectMaxBytes);
+			if (direct !== undefined) {
+				writeExclusiveDirectSync(target, mode, direct.data);
+				continue;
 			}
 			asyncPrimaryFiles.push(item);
 		}
