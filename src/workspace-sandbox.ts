@@ -1866,6 +1866,13 @@ function proveThinkfsBaselineEntry(
 	if (existing) return existing;
 	const map = listed ? cache.listedEntries : cache.unlistedEntries;
 	const pending = (async (): Promise<WorkspaceStructureEntry | undefined> => {
+		if (listed) {
+			const priorUnlisted = cache.unlistedEntries.get(norm);
+			if (priorUnlisted) {
+				const resolved = await priorUnlisted;
+				if (!resolved || resolved.kind !== "directory") return resolved;
+			}
+		}
 		if (norm) {
 			const sep = norm.lastIndexOf("/");
 			const parent = sep >= 0 ? norm.slice(0, sep) : "";
@@ -2023,6 +2030,10 @@ async function readThinkfsBaselineFile(
 		if (state && state.identity?.dev !== frozen.dev) {
 			throw new Error(`ThinkFS frozen baseline mount mismatch: ${resource}`);
 		}
+		const digest = state?.content ? contentDigest(state.content) : undefined;
+		if (digest && !cache.fileDigests.has(norm)) {
+			cache.fileDigests.set(norm, Promise.resolve(digest));
+		}
 		// Only authorize a host beforeIdentity when that exact host inode already has a settled digest matching these bytes.
 		const hostStat = cache.original.get(norm);
 		const cachedHost =
@@ -2032,7 +2043,7 @@ async function readThinkfsBaselineFile(
 		const settled =
 			cachedHost &&
 			cachedHost.bytesRead === state!.content.byteLength &&
-			`sha256:${cachedHost.hash}` === contentDigest(state!.content)
+			`sha256:${cachedHost.hash}` === digest
 				? fileIdentity(hostStat!)
 				: undefined;
 		return state && settled ? { ...state, settled } : state;
@@ -8887,7 +8898,10 @@ async function createWorkspaceTransactionDriver(
 ): Promise<WorkspaceTransactionDriver> {
 	// Each interval borrows the domain's original versions. Its writer later attributes overlapping changes.
 	type VerifiedFileCapture = Awaited<ReturnType<typeof captureFileContent>>;
-	type VerifiedVersionEntry = { readonly file: VerifiedFileCapture; readonly bytes: number };
+	type VerifiedContentEntry = { readonly kind: "content"; readonly file: VerifiedFileCapture; readonly bytes: number };
+	type VerifiedVersionEntry =
+		| VerifiedContentEntry
+		| { readonly kind: "digest"; readonly digest: Sha256Digest; readonly bytes: 0 };
 	const rawDigests = new WeakMap<Uint8Array, Sha256Digest>();
 	const digestOf = (content: ContentVersion): Sha256Digest => {
 		if (content instanceof ChunkedContent) return content.manifest.digest;
@@ -8905,7 +8919,7 @@ async function createWorkspaceTransactionDriver(
 		readonly racing: readonly string[];
 		readonly startedAt: number;
 		readonly fenced: boolean;
-		readonly retainedVersions: Map<string, VerifiedVersionEntry>;
+		readonly retainedVersions: Map<string, VerifiedContentEntry>;
 	}
 	const { sandboxRoot } = workspace;
 	// Discard the entire unaccepted snapshot if a name disappears or an observed object changes during capture.
@@ -8932,41 +8946,57 @@ async function createWorkspaceTransactionDriver(
 	const verifiedVersions = new Map<string, VerifiedVersionEntry>();
 	const inflightVerifiedReads = new Map<
 		string,
-		Promise<{ readonly file: VerifiedFileCapture; readonly cached?: VerifiedVersionEntry } | undefined>
+		Promise<{ readonly file: VerifiedFileCapture; readonly cached?: VerifiedContentEntry } | undefined>
 	>();
 	let verifiedVersionBytes = 0;
-	const getCachedVersionEntry = (key: string): VerifiedVersionEntry | undefined => {
+	const touchVerifiedEntry = (key: string): VerifiedVersionEntry | undefined => {
 		const hit = verifiedVersions.get(key);
 		if (!hit) return undefined;
 		verifiedVersions.delete(key);
 		verifiedVersions.set(key, hit);
 		return hit;
 	};
-	const putCachedVersion = (key: string, file: VerifiedFileCapture): VerifiedVersionEntry | undefined => {
-		const budget = speculativeConfig().filesystem.maxTreeBytes;
-		const bytes = contentMemory(file.content);
-		if (bytes > budget) return undefined;
-		const prev = verifiedVersions.get(key);
-		if (prev) {
-			verifiedVersionBytes -= prev.bytes;
-			verifiedVersions.delete(key);
-		}
-		while (verifiedVersionBytes + bytes > budget && verifiedVersions.size > 0) {
+	const getCachedVersionEntry = (key: string): VerifiedContentEntry | undefined => {
+		const hit = touchVerifiedEntry(key);
+		return hit?.kind === "content" ? hit : undefined;
+	};
+	const evictVerifiedOverflow = (extraBytes: number, budget: number): void => {
+		const maxEntries = speculativeConfig().filesystem.maxDigestEntries;
+		while ((verifiedVersionBytes + extraBytes > budget || verifiedVersions.size >= maxEntries) && verifiedVersions.size > 0) {
 			const oldest = verifiedVersions.entries().next().value;
 			if (!oldest) break;
 			verifiedVersions.delete(oldest[0]);
 			verifiedVersionBytes -= oldest[1].bytes;
 		}
-		const stored: VerifiedVersionEntry = { file, bytes };
+	};
+	const putCachedVersion = (key: string, file: VerifiedFileCapture): VerifiedContentEntry | undefined => {
+		const budget = speculativeConfig().filesystem.maxTreeBytes;
+		const bytes = contentMemory(file.content);
+		if (bytes > budget || speculativeConfig().filesystem.maxDigestEntries <= 0) return undefined;
+		const prev = verifiedVersions.get(key);
+		if (prev) {
+			verifiedVersionBytes -= prev.bytes;
+			verifiedVersions.delete(key);
+		}
+		evictVerifiedOverflow(bytes, budget);
+		const stored: VerifiedContentEntry = { kind: "content", file, bytes };
 		verifiedVersions.set(key, stored);
 		verifiedVersionBytes += bytes;
 		return stored;
+	};
+	const putCachedDigest = (key: string, digest: Sha256Digest): void => {
+		if (speculativeConfig().filesystem.maxDigestEntries <= 0) return;
+		const existing = verifiedVersions.get(key);
+		if (existing?.kind === "content") return;
+		if (existing) verifiedVersions.delete(key);
+		evictVerifiedOverflow(0, speculativeConfig().filesystem.maxTreeBytes);
+		verifiedVersions.set(key, { kind: "digest", digest, bytes: 0 });
 	};
 	const captureVerifiedFile = (
 		resource: string,
 		entry: Extract<WorkspaceStructureEntry, { kind: "file" }>,
 		fenced = false,
-	): Promise<{ readonly file: VerifiedFileCapture; readonly cached?: VerifiedVersionEntry } | undefined> => {
+	): Promise<{ readonly file: VerifiedFileCapture; readonly cached?: VerifiedContentEntry } | undefined> => {
 		const key = entry.changeDigest;
 		const cached = getCachedVersionEntry(key);
 		if (cached) return Promise.resolve({ file: cached.file, cached });
@@ -8986,8 +9016,8 @@ async function createWorkspaceTransactionDriver(
 				const cacheable =
 					statChangeDigest(captured.stat) === entry.changeDigest &&
 					(fenced || settledFilesystemStat(captured.stat, takenAtMs, target));
-				const stored = cacheable
-					? (putCachedVersion(key, captured) ?? { file: captured, bytes: contentMemory(captured.content) })
+				const stored: VerifiedContentEntry | undefined = cacheable
+					? (putCachedVersion(key, captured) ?? { kind: "content", file: captured, bytes: contentMemory(captured.content) })
 					: undefined;
 				return { file: captured, cached: stored };
 			});
@@ -9026,7 +9056,7 @@ async function createWorkspaceTransactionDriver(
 		original: WorkspaceContentSnapshot,
 		resource: string,
 		current = false,
-		retainIn?: Map<string, VerifiedVersionEntry>,
+		retainIn?: Map<string, VerifiedContentEntry>,
 		fenced = false,
 	): Promise<RegularFileState | undefined> => {
 		if (
@@ -9184,12 +9214,20 @@ async function createWorkspaceTransactionDriver(
 				const ref = resolveTransactionFile(resource);
 				if (!ref) return undefined;
 				const { entry } = ref;
-				const versions = capture.versions!;
-				const cachedVersion = capture.retainedVersions.get(entry.changeDigest) ?? getCachedVersionEntry(entry.changeDigest);
-				if (cachedVersion && cachedVersion.file.content.byteLength === entry.size) {
-					capture.retainedVersions.set(entry.changeDigest, cachedVersion);
-					return digestOf(cachedVersion.file.content);
+				if (ref.kind === "captured" && ref.file.content.byteLength === entry.size) {
+					return digestOf(ref.file.content);
 				}
+				const versions = capture.versions!;
+				const retained = capture.retainedVersions.get(entry.changeDigest);
+				if (retained && retained.file.content.byteLength === entry.size) {
+					return digestOf(retained.file.content);
+				}
+				const cachedEntry = touchVerifiedEntry(entry.changeDigest);
+				if (cachedEntry?.kind === "content" && cachedEntry.file.content.byteLength === entry.size) {
+					capture.retainedVersions.set(entry.changeDigest, cachedEntry);
+					return digestOf(cachedEntry.file.content);
+				}
+				if (cachedEntry?.kind === "digest") return cachedEntry.digest;
 				const expected =
 					ref.kind === "baseline" && workspace.liveLower && !workspace.baselineFrontier.has(resource)
 						? workspace.liveOriginal?.get(resource)
@@ -9197,6 +9235,26 @@ async function createWorkspaceTransactionDriver(
 				if (expected?.isFile() && Number(expected.size) === entry.size) {
 					const cached = cachedCapture(expected, path.join(workspace.sourceRoot, resource));
 					if (cached) return `sha256:${cached.hash}`;
+				}
+				if (ref.kind === "deferred") {
+					const target = path.resolve(sandboxRoot, resource);
+					const maxBytes = Math.min(
+						entry.size,
+						workspace.contents?.limits.maxLogicalBytes ?? speculativeConfig().filesystem.maxTreeBytes,
+					);
+					const takenAtMs = Date.now();
+					try {
+						const captured = await captureFileDigest(target, maxBytes, undefined, true);
+						if (statChangeDigest(captured.stat) !== entry.changeDigest || captured.bytesRead !== entry.size)
+							return undefined;
+						const digest = `sha256:${captured.hash}` as Sha256Digest;
+						if (capture.fenced || settledFilesystemStat(captured.stat, takenAtMs, target))
+							putCachedDigest(entry.changeDigest, digest);
+						return digest;
+					} catch (error) {
+						if (isMissing(error) || error instanceof FilesystemCaptureChangedError) return undefined;
+						throw error;
+					}
 				}
 				const content = (await readVersion(versions, resource, false, capture.retainedVersions, capture.fenced))?.content;
 				if (!content || content.byteLength !== entry.size) return undefined;
