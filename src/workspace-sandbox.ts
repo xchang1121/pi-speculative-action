@@ -2354,6 +2354,56 @@ export function expandPosixSymlink(pending: string[], target: string, current: s
 	if (segments.length) pending.unshift(...segments);
 	return target.startsWith("/") ? "/" : current;
 }
+/** Shared component-by-component POSIX path-resolution cursor tracking entered directory frames across symlink expansions and `..` ascents. */
+export class PosixPathCursor<Frame> {
+	readonly pending: string[];
+	readonly stack: Frame[];
+	current: string;
+	requireDir: boolean;
+	hops = 0;
+
+	constructor(rawPath: string, startCurrent = "/", initialStack: readonly Frame[] = [], initialHops = 0) {
+		this.pending = rawPath.split("/").filter((segment) => segment.length > 0 && segment !== ".");
+		this.current = startCurrent;
+		this.stack = initialStack.length ? [...initialStack] : [];
+		this.requireDir = rawPath.length > 1 && rawPath.endsWith("/");
+		this.hops = initialHops;
+	}
+
+	next(): string | undefined {
+		for (;;) {
+			const segment = this.pending.shift();
+			if (segment !== ".") return segment;
+		}
+	}
+
+	shouldFollowLeaf(followFinal: boolean): boolean {
+		return this.pending.length > 0 || followFinal || this.requireDir;
+	}
+
+	enter(nextPath: string, frame: Frame): void {
+		if (path.posix.dirname(nextPath) !== this.current) this.stack.length = 0;
+		this.current = nextPath;
+		this.stack.push(frame);
+	}
+
+	ascend(): { readonly popped?: Frame; readonly atRoot: boolean } {
+		if (this.current === "/") return { atRoot: true };
+		const popped = this.stack.pop();
+		this.current = path.posix.dirname(this.current);
+		return { popped, atRoot: false };
+	}
+
+	follow(target: string, maxDepth: number): boolean {
+		if (++this.hops > maxDepth) return false;
+		if (!this.pending.length && target.length > 1 && target.endsWith("/")) {
+			this.requireDir = true;
+		}
+		this.current = expandPosixSymlink(this.pending, target, this.current);
+		if (target.startsWith("/")) this.stack.length = 0;
+		return true;
+	}
+}
 function walkWorkspaceSnapshotPath(
 	snapshot: WorkspaceStructureSnapshot,
 	rawPath: string,
@@ -2378,49 +2428,50 @@ function walkWorkspaceSnapshotPath(
 	};
 	const isWorkspacePrefix = (abs: string) =>
 		abs === "/" || sandboxNorm.startsWith(`${abs}/`) || sourceNorm.startsWith(`${abs}/`);
-	const pending = rawPath.split("/").filter((segment) => segment.length > 0 && segment !== ".");
-	if (!pending.length) return { visited: [""], traversed: [], traversedNonFinal: [], resolved: "" };
-	let current = sandboxNorm;
-	let links = 0;
+	const cursor = new PosixPathCursor<string | undefined>(rawPath, sandboxNorm);
+	if (!cursor.pending.length) return { visited: [""], traversed: [], traversedNonFinal: [], resolved: "" };
 	const visited: string[] = [];
 	const traversed: string[] = [];
 	const traversedNonFinal: string[] = [];
-	for (let segment = pending.shift(); segment !== undefined; segment = pending.shift()) {
-		if (segment === ".") continue;
+	for (let segment = cursor.next(); segment !== undefined; segment = cursor.next()) {
 		if (segment === "..") {
-			current = path.posix.dirname(current);
+			const { popped, atRoot } = cursor.ascend();
+			if (atRoot) continue;
+			if (popped === undefined || popped === "")
+				return { visited, traversed, traversedNonFinal, unprovable: true };
+			visited.push(popped);
 			continue;
 		}
-		const next = current === "/" ? `/${segment}` : `${current}/${segment}`;
+		const next = cursor.current === "/" ? `/${segment}` : `${cursor.current}/${segment}`;
 		const rel = toRel(next);
 		if (rel === undefined) {
 			if (isWorkspacePrefix(next)) {
-				current = next;
+				cursor.enter(next, undefined);
 				continue;
 			}
 			return { visited, traversed, traversedNonFinal, unprovable: true };
 		}
-		if (pending.length > 0) {
+		if (cursor.pending.length > 0 || cursor.requireDir) {
 			traversedNonFinal.push(rel);
 			traversed.push(rel);
 		} else if (followFinal) {
 			traversed.push(rel);
 		}
 		const entry = snapshot.entries.get(rel);
-		if (entry?.kind === "file" && pending.length > 0) {
+		if (entry?.kind === "file" && (cursor.pending.length > 0 || cursor.requireDir)) {
 			visited.push(rel);
 			return { visited, traversed, traversedNonFinal, resolved: rel };
 		}
-		if (entry?.kind !== "symlink" || (!pending.length && !followFinal)) {
-			current = next;
-			if (!pending.length || pending[0] === "..") visited.push(rel);
+		if (entry?.kind !== "symlink" || !cursor.shouldFollowLeaf(followFinal)) {
+			cursor.enter(next, rel);
+			if (!cursor.pending.length) visited.push(rel);
 			continue;
 		}
 		visited.push(rel);
-		if (++links > maxDepth) return { visited, traversed, traversedNonFinal, unprovable: true };
-		current = expandPosixSymlink(pending, entry.target, current);
+		if (!cursor.follow(entry.target, maxDepth))
+			return { visited, traversed, traversedNonFinal, unprovable: true };
 	}
-	const finalRel = toRel(current);
+	const finalRel = toRel(cursor.current);
 	if (finalRel === undefined) return { visited, traversed, traversedNonFinal, unprovable: true };
 	if (visited[visited.length - 1] !== finalRel) visited.push(finalRel);
 	return { visited, traversed, traversedNonFinal, resolved: finalRel };

@@ -45,8 +45,8 @@ import {
 	createParentDirectories,
 	directoryEntriesDigest,
 	ExecutionPathProjection,
-	expandPosixSymlink,
 	matchesSandboxBaseline,
+	PosixPathCursor,
 	projectFileMutation,
 	readRegularState,
 } from "./workspace-sandbox.ts";
@@ -513,28 +513,36 @@ export function createSymlinkPrefixCollector(view: FilesystemReadView, deniedPat
 	};
 	const inspect = async (observedPathname: string, followFinal = true): Promise<SymlinkPrefixInspection> => {
 		const raw = observedPathname.startsWith("/") ? observedPathname : path.resolve(observedPathname);
-		let requireDir = raw.length > 1 && raw.endsWith("/");
-		const pending = raw.split("/").filter((segment) => segment.length > 0 && segment !== ".");
+		const cursor = new PosixPathCursor<{ readonly path: string; readonly stat: BigIntStats }>(raw, "/");
 		const dependencies: DynamicDependency[] = [];
 		const seenDeps = new Set<string>();
 		const maxDepth = speculativeConfig().filesystem.maxSymlinkDepth;
-		let hops = 0;
-		let current = "/";
 		let leaf: PrefixEntry | undefined;
 		let leafPath: string | undefined;
-		for (let segment = pending.shift(); segment !== undefined; segment = pending.shift()) {
-			if (segment === ".") continue;
+		for (let segment = cursor.next(); segment !== undefined; segment = cursor.next()) {
 			if (segment === "..") {
-				current = path.posix.dirname(current);
+				const { popped, atRoot } = cursor.ascend();
+				if (atRoot) continue;
+				if (!popped) throw new Error(`actor_unprovable_parent:${observedPathname}`);
+				if (!seenDeps.has(`d:${popped.path}`)) {
+					seenDeps.add(`d:${popped.path}`);
+					dependencies.push({
+						kind: "directory",
+						path: popped.path,
+						metadataDigest: filesystemMetadataDigest(popped.stat),
+					});
+				}
 				continue;
 			}
-			const next = current === "/" ? `/${segment}` : `${current}/${segment}`;
+			const next = cursor.current === "/" ? `/${segment}` : `${cursor.current}/${segment}`;
 			if (containsAnyFilesystemPath(deniedPaths, next)) throw new Error(`actor_denied_input:${next}`);
 			const entry = await probeAt(next);
 			if (entry.enotdir) return { dependencies, enotdir: true };
 			if (entry.stat === null) {
 				const missingPath =
-					pending.length && !pending.includes("..") ? path.posix.join(next, ...pending) : next;
+					cursor.pending.length && !cursor.pending.includes("..")
+						? path.posix.join(next, ...cursor.pending)
+						: next;
 				if (missingPath !== next && containsAnyFilesystemPath(deniedPaths, missingPath))
 					throw new Error(`actor_denied_input:${missingPath}`);
 				return {
@@ -545,62 +553,55 @@ export function createSymlinkPrefixCollector(view: FilesystemReadView, deniedPat
 				};
 			}
 			if (entry.link) {
-				if (pending.length > 0 || followFinal || requireDir) {
-					if (++hops > maxDepth) throw new Error(`actor_symlink_loop:${observedPathname}`);
+				if (cursor.shouldFollowLeaf(followFinal)) {
+					if (!cursor.follow(entry.link.target, maxDepth))
+						throw new Error(`actor_symlink_loop:${observedPathname}`);
 					if (!seenDeps.has(`l:${next}`)) {
 						seenDeps.add(`l:${next}`);
 						dependencies.push(entry.link);
 					}
-					if (!pending.length && entry.link.target.length > 1 && entry.link.target.endsWith("/")) {
-						requireDir = true;
-					}
-					current = expandPosixSymlink(pending, entry.link.target, current);
 					continue;
 				}
-				current = next;
+				cursor.current = next;
 				leaf = entry;
 				leafPath = next;
 				continue;
 			}
-			if (!entry.stat.isDirectory() && (pending.length > 0 || requireDir)) {
+			if (!entry.stat.isDirectory() && (cursor.pending.length > 0 || cursor.requireDir)) {
 				return {
 					dependencies,
 					resolvedPath: next,
 					blockedBy: { path: next, stat: entry.stat, resolvedPath: next },
 				};
 			}
-			// A directory popped by `..` leaves the final endpoint's ancestor chain; retain its type/binding without listing entries.
-			if (entry.stat.isDirectory() && pending[0] === ".." && !seenDeps.has(`d:${next}`)) {
-				seenDeps.add(`d:${next}`);
-				dependencies.push({
-					kind: "directory",
-					path: next,
-					metadataDigest: filesystemMetadataDigest(entry.stat),
-				});
+			if (entry.stat.isDirectory()) {
+				cursor.enter(next, { path: next, stat: entry.stat });
+			} else {
+				cursor.current = next;
 			}
-			current = next;
 			leaf = entry;
 			leafPath = next;
 		}
-		if (leafPath !== current) {
-			if (containsAnyFilesystemPath(deniedPaths, current)) throw new Error(`actor_denied_input:${current}`);
-			leaf = await probeAt(current);
+		if (leafPath !== cursor.current) {
+			if (containsAnyFilesystemPath(deniedPaths, cursor.current))
+				throw new Error(`actor_denied_input:${cursor.current}`);
+			leaf = await probeAt(cursor.current);
 			if (leaf.enotdir) return { dependencies, enotdir: true };
 			if (leaf.stat === null)
-				return { dependencies, resolvedPath: current, missingPath: current, leaf: { stat: null } };
-			if (requireDir && !leaf.stat.isDirectory()) {
+				return { dependencies, resolvedPath: cursor.current, missingPath: cursor.current, leaf: { stat: null } };
+			if (cursor.requireDir && !leaf.stat.isDirectory()) {
 				return {
 					dependencies,
-					resolvedPath: current,
-					blockedBy: { path: current, stat: leaf.stat, resolvedPath: current },
+					resolvedPath: cursor.current,
+					blockedBy: { path: cursor.current, stat: leaf.stat, resolvedPath: cursor.current },
 				};
 			}
 		}
 		return {
 			dependencies,
-			resolvedPath: current,
+			resolvedPath: cursor.current,
 			leaf: leaf
-				? { stat: leaf.stat, resolvedPath: current, ...(leaf.link ? { link: leaf.link } : {}) }
+				? { stat: leaf.stat, resolvedPath: cursor.current, ...(leaf.link ? { link: leaf.link } : {}) }
 				: undefined,
 		};
 	};

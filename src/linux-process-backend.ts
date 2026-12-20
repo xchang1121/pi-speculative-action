@@ -241,7 +241,7 @@ import {
 	diffWorkspaceStructures,
 	captureWorkspaceStructureEntry,
 	ExecutionPathProjection,
-	expandPosixSymlink,
+	PosixPathCursor,
 	projectFileMutation,
 	removeOwnedTree,
 	sandboxWorkspaceChanges,
@@ -6961,24 +6961,40 @@ async function captureDependencies(
 	// Kernel pathname walk over the baseline: links are recorded and expanded in place and `..` leaves the directory
 	// actually reached, verifying that the sandbox resolved the exact same object.
 	type WalkLink = { readonly dep: DynamicDependency; readonly host: boolean };
+	type WalkDirFrame =
+		| {
+				readonly kind: "directory";
+				readonly path: string;
+				readonly physical?: string;
+				readonly repository: string;
+				readonly capturedInfo?: BigIntStats;
+		  }
+		| {
+				readonly kind: "missing";
+				readonly path: string;
+				readonly physical?: string;
+				readonly repository: string;
+		  };
 	type WalkResult = {
 		readonly path: string;
 		readonly links: WalkLink[];
+		readonly stack: readonly WalkDirFrame[];
+		readonly hops: number;
 		readonly hostComplete: boolean;
 		readonly blocked?: true;
 		readonly isFile?: boolean;
 		readonly leafSymlink?: DynamicDependency;
 		readonly leafSymlinkHost?: boolean;
 	};
+	const maxSymlinkDepth = speculativeConfig().filesystem.maxSymlinkDepth;
 	const walk: (
 		input: readonly [string, boolean, boolean?, boolean?],
 	) => Promise<WalkResult | undefined> = sharedWalk(
 		async ([logical, follow, absent = false, ancestor = false]: readonly [string, boolean, boolean?, boolean?]): Promise<
 			WalkResult | undefined
 		> => {
-			let pending: string[];
+			let cursor: PosixPathCursor<WalkDirFrame>;
 			let links: WalkLink[];
-			let current: string;
 			let hostComplete: boolean;
 			let leafIsFile = false;
 			if (isNormalizedAbsolutePosix(logical)) {
@@ -6987,31 +7003,72 @@ async function captureDependencies(
 					const parent = await walk([logical.slice(0, sep), true, false, true]);
 					if (!parent) return undefined;
 					if (parent.blocked || parent.isFile)
-						return { path: parent.path, links: parent.links, hostComplete: parent.hostComplete, blocked: true as const };
-					current = parent.path;
+						return {
+							path: parent.path,
+							links: parent.links,
+							stack: parent.stack,
+							hops: parent.hops,
+							hostComplete: parent.hostComplete,
+							blocked: true as const,
+						};
+					cursor = new PosixPathCursor<WalkDirFrame>(logical.slice(sep + 1), parent.path, parent.stack, parent.hops);
 					links = parent.links.length ? [...parent.links] : [];
 					hostComplete = parent.hostComplete;
-					pending = [logical.slice(sep + 1)];
 				} else {
-					current = "/";
+					cursor = new PosixPathCursor<WalkDirFrame>(logical.slice(1), "/");
 					links = [];
 					hostComplete = true;
-					pending = [logical.slice(1)];
 				}
 			} else {
-				pending = logical.split("/").filter(Boolean);
+				cursor = new PosixPathCursor<WalkDirFrame>(logical, "/");
 				links = [];
-				current = "/";
 				hostComplete = true;
 			}
-			for (let segment = pending.shift(); segment !== undefined; segment = pending.shift()) {
-				if (segment === ".") continue;
+			for (let segment = cursor.next(); segment !== undefined; segment = cursor.next()) {
 				if (segment === "..") {
-					current = path.posix.dirname(current);
+					const { popped, atRoot } = cursor.ascend();
 					leafIsFile = false;
+					if (atRoot) continue;
+					if (!popped) return undefined;
+					if (popped.kind === "directory") {
+						const dep = popped.physical
+							? await workspaceDependency(popped.physical, popped.repository, "input", false, false)
+							: popped.capturedInfo
+								? ({
+										kind: "directory",
+										path: popped.path,
+										metadataDigest: filesystemMetadataDigest(popped.capturedInfo),
+									} as const)
+								: undefined;
+						if (dep?.kind !== "directory") return undefined;
+						links.push({ dep, host: !popped.physical });
+					} else {
+						if (!absent) return undefined;
+						const dep = popped.physical
+							? await workspaceDependency(popped.physical, popped.repository, "input", false, true)
+							: await captureDirectoryDependency(popped.path, popped.path, false, [], false, undefined, hostReads).catch(
+									(error) =>
+										missing(error)
+											? captureAbsenceDependency(
+													privateBackingPath(session, popped.path),
+													popped.path,
+													false,
+													[],
+													undefined,
+													privateReads,
+												)
+											: undefined,
+								);
+						if (
+							dep?.kind !== "directory" &&
+							(dep?.kind !== "absence" || created.has(popped.physical ?? popped.path) || own.has(popped.path))
+						)
+							return undefined;
+						links.push({ dep, host: !popped.physical });
+					}
 					continue;
 				}
-				let next = current === "/" ? `/${segment}` : `${current}/${segment}`;
+				let next = cursor.current === "/" ? `/${segment}` : `${cursor.current}/${segment}`;
 				if (coverage) cover(next, false);
 				// The repository is the workspace's own, mounted read-only (also when reached through the overlay): the host walk captures it.
 				const repository = session.projection.isWorkspacePhysical(next)
@@ -7042,44 +7099,12 @@ async function captureDependencies(
 							: captured?.info.isFile()
 								? { kind: "file" }
 								: undefined;
-				if (captured?.info.isDirectory()) hostComplete &&= !!(await hostInput(next, ancestor || pending.length > 0));
-				if (entry?.kind === "file" && pending.length)
-					return { path: next, links, hostComplete, blocked: true as const };
-				// Any directory popped by `..` leaves the endpoint's ancestor chain; retain its type/binding without listing entries.
-				// Failed lookups across `..` also retain absent prefixes so the lookup continues to fail at the same component.
-				if (entry?.kind !== "symlink" && (pending[0] === ".." || (absent && pending.includes("..")))) {
-					const prefix = physical
-						? await workspaceDependency(physical, repository, "input", false, absent)
-						: entry?.kind === "directory" && captured?.info.isDirectory()
-							? ({
-									kind: "directory",
-									path: next,
-									metadataDigest: filesystemMetadataDigest(captured.info),
-								} as const)
-							: absent
-								? await captureDirectoryDependency(next, next, false, [], false, undefined, hostReads).catch(
-										(error) =>
-											missing(error)
-												? captureAbsenceDependency(
-														privateBackingPath(session, next),
-														next,
-														false,
-														[],
-														undefined,
-														privateReads,
-													)
-												: undefined,
-									)
-								: undefined;
-					if (
-						prefix?.kind !== "directory" &&
-						(!absent || prefix?.kind !== "absence" || created.has(physical ?? next) || own.has(next))
-					)
-						return;
-					links.push({ dep: prefix, host: !physical });
-				}
-				if (entry?.kind !== "symlink" || (!pending.length && !follow)) {
-					if (entry?.kind === "symlink" && !pending.length && !follow) {
+				if (captured?.info.isDirectory())
+					hostComplete &&= !!(await hostInput(next, ancestor || cursor.pending.length > 0));
+				if (entry?.kind === "file" && (cursor.pending.length > 0 || cursor.requireDir))
+					return { path: next, links, stack: cursor.stack, hops: cursor.hops, hostComplete, blocked: true as const };
+				if (entry?.kind !== "symlink" || !cursor.shouldFollowLeaf(follow)) {
+					if (entry?.kind === "symlink" && !cursor.shouldFollowLeaf(follow)) {
 						if (captured)
 							hostComplete &&=
 								(captured.info.uid === 0n || captured.info.uid === BigInt(process.getuid?.() ?? -1)) &&
@@ -7090,6 +7115,8 @@ async function captureDependencies(
 						return {
 							path: next,
 							links,
+							stack: cursor.stack,
+							hops: cursor.hops,
 							hostComplete,
 							leafSymlink: {
 								kind: "symlink",
@@ -7100,8 +7127,22 @@ async function captureDependencies(
 							leafSymlinkHost: !physical,
 						};
 					}
-					current = next;
-					leafIsFile = entry?.kind === "file";
+					if (entry?.kind === "directory") {
+						cursor.enter(next, {
+							kind: "directory",
+							path: next,
+							physical,
+							repository,
+							capturedInfo: captured?.info,
+						});
+						leafIsFile = false;
+					} else if (entry?.kind === "file") {
+						cursor.current = next;
+						leafIsFile = true;
+					} else {
+						cursor.enter(next, { kind: "missing", path: next, physical, repository });
+						leafIsFile = false;
+					}
 					continue;
 				}
 				if (captured)
@@ -7109,22 +7150,19 @@ async function captureDependencies(
 						(captured.info.uid === 0n || captured.info.uid === BigInt(process.getuid?.() ?? -1)) &&
 						!!(await hostInput(path.dirname(next), true));
 				const target = entry.target!;
-				if (
-					links.push({
-						dep: {
-							kind: "symlink",
-							path: next,
-							target,
-							targetDigest: sha256Digest(target),
-						},
-						host: !physical,
-					}) > speculativeConfig().filesystem.maxSymlinkDepth
-				)
-					return undefined;
-				current = expandPosixSymlink(pending, target, current);
+				if (!cursor.follow(target, maxSymlinkDepth)) return undefined;
+				links.push({
+					dep: {
+						kind: "symlink",
+						path: physical ? repository : next,
+						target,
+						targetDigest: sha256Digest(target),
+					},
+					host: !physical,
+				});
 				leafIsFile = false;
 			}
-			return { path: current, links, hostComplete, isFile: leafIsFile };
+			return { path: cursor.current, links, stack: cursor.stack, hops: cursor.hops, hostComplete, isFile: leafIsFile };
 		},
 		([logical, follow, absent, ancestor]) => `${follow ? 1 : 0}${absent ? 1 : 0}${ancestor ? 1 : 0}:${logical}`,
 	);
@@ -7283,11 +7321,13 @@ async function captureDependencies(
 			const follow = item.role === "metadata" ? item.followSymlinks : item.followSymlinks !== false;
 			const parents = item.path.split("/").includes("..");
 			// Metadata already contains the returned ABI fields; only `..` needs a normalized-lookup comparison.
-			const walked =
+			const walked: WalkResult | undefined =
 				item.role === "metadata" && !parents && !coverage
 					? {
 							path: path.posix.normalize(item.path),
 							links: [] as WalkLink[],
+							stack: [] as WalkDirFrame[],
+							hops: 0,
 							hostComplete: true,
 							blocked: undefined,
 						}
