@@ -162,6 +162,7 @@ import {
 	captureMetadataDependency,
 	captureSymlinkDependency,
 	createSharedValidationCache,
+	describeStaleDependency,
 	withDependencyValidationScope,
 	ProcessHandoffOwnership,
 	ProcessHandoffRegistry,
@@ -2491,6 +2492,7 @@ export class LinuxProcessReuseBackend {
 						session.incompleteReasons,
 						await session.hostReads,
 						validateController.signal,
+						session.sealing.dependencyOrigins,
 					).catch((error: unknown) => {
 						if (validateController.signal.aborted || currentAdmission().kind === "disposed")
 							return admissionFailure("indeterminate", "process_session_disposed");
@@ -3055,6 +3057,7 @@ export class LinuxProcessReuseBackend {
 				transaction: undefined as Promise<WorkspaceTransactionCapture> | undefined,
 				capture: undefined as Promise<WorkspaceTransactionDelta> | undefined,
 				topLevelEvidence: undefined as DynamicDependencyCertificate | undefined,
+				dependencyOrigins: undefined as ReadonlyMap<string, string> | undefined,
 				privateSince: undefined as number | undefined,
 			},
 			hostReads: undefined as Promise<FilesystemReadView> | undefined,
@@ -3756,10 +3759,163 @@ export class LinuxProcessReuseBackend {
 						let lastHostCheckTailVersion = -1;
 						let stickyVerdict: LiveAdoptabilityResult | undefined;
 						let checkedWriteIndex = 0;
+						let checkedLiveStatIndex = 0;
+						let checkedOwnWriterIndex = 0;
 						const checkedReads = new Set<string>();
 						const checkedListings = new Set<string>();
 						const checkedMetadata = new Set<string>();
 						const checkedHostFileStamps = new Map<string, string>();
+						const seenExternalWatchKeys = new Set<string>();
+						type WatchedExternalStat = {
+							readonly target: string;
+							readonly follow: boolean;
+							readonly compareFields: readonly FilesystemObservationField[];
+							readonly expected: Sha256Digest;
+							readonly isPrivateMountRoot: boolean;
+						};
+						const watchedExternalInodes = new Map<string, WatchedExternalStat[]>();
+						const watchedExternalInodeList: { readonly dev: bigint; readonly ino: bigint; readonly atime: false }[] = [];
+						let lastExternalDomainVersion: bigint | undefined;
+						const registerFixedExternalStat = (
+							rawPath: string,
+							follow: boolean,
+							fields: readonly FilesystemObservationField[] | undefined,
+							digest: Sha256Digest,
+							nonAtimeDigest?: Sha256Digest,
+						): LiveAdoptabilityResult | undefined => {
+							const processCfg = speculativeConfig().processReuse;
+							if (processCfg.contentAddressedPaths.length || rawPath.split("/").includes("..")) return undefined;
+							const target = path.posix.resolve(rawPath);
+							if (
+								pathContains(session.sourceRoot, target) ||
+								pathContains(session.workspace.sandboxRoot, target) ||
+								pathContains(session.processRoot, target) ||
+								containsAnyFilesystemPath(session.deniedPaths, target) ||
+								classifyObservedSpecialPath(target, processCfg, false)
+							)
+								return undefined;
+							const priv = resolvePrivateOverlay(session.kernelMountNs.mounts, target);
+							if (priv && priv.relative !== "") return undefined;
+							let isPrivateMountRoot = Boolean(priv && priv.relative === "");
+							const allFields = fields ?? FILESYSTEM_OBSERVATION_FIELDS;
+							const compareFields = allFields.filter((f) => f !== "atimeNs");
+							const expected = allFields.includes("atimeNs") ? nonAtimeDigest : digest;
+							if (!compareFields.length || !expected) return undefined;
+							if (isPrivateMountRoot && !compareFields.includes("ctimeNs")) return undefined;
+							const watchKey = `${target}\0${follow ? "1" : "0"}\0${compareFields.join(",")}`;
+							if (seenExternalWatchKeys.has(watchKey)) return undefined;
+							seenExternalWatchKeys.add(watchKey);
+							let hostStat: BigIntStats;
+							let canonical: string;
+							try {
+								hostStat = follow ? statSync(target, { bigint: true }) : lstatSync(target, { bigint: true });
+								canonical = follow
+									? realpathSync.native(target)
+									: path.posix.join(realpathSync.native(path.posix.dirname(target)), path.posix.basename(target));
+							} catch (error) {
+								if (missing(error)) {
+									this.setError(undefined, `actor_running_input_changed:${target}`);
+									return { reason: `input_changed:${target}`, transient: true };
+								}
+								return undefined;
+							}
+							if (canonical !== target) {
+								if (
+									pathContains(session.sourceRoot, canonical) ||
+									pathContains(session.workspace.sandboxRoot, canonical) ||
+									pathContains(session.processRoot, canonical) ||
+									containsAnyFilesystemPath(session.deniedPaths, canonical) ||
+									classifyObservedSpecialPath(canonical, processCfg, false)
+								)
+									return undefined;
+								const canonPriv = resolvePrivateOverlay(session.kernelMountNs.mounts, canonical);
+								if (canonPriv && canonPriv.relative !== "") return undefined;
+								if (canonPriv && canonPriv.relative === "") {
+									if (!compareFields.includes("ctimeNs")) return undefined;
+									isPrivateMountRoot = true;
+								}
+							}
+							if (filesystemObservationDigest(hostStat, compareFields) !== expected) {
+								const since = session.sealing.privateSince;
+								if (isPrivateMountRoot && since !== undefined && settledFilesystemStat(hostStat, since, target))
+									return undefined;
+								this.setError(undefined, `actor_running_input_changed:${target}`);
+								return { reason: `input_changed:${target}`, transient: true };
+							}
+							const inodeKey = `${hostStat.dev}:${hostStat.ino}`;
+							let entries = watchedExternalInodes.get(inodeKey);
+							if (!entries) {
+								entries = [];
+								watchedExternalInodes.set(inodeKey, entries);
+								watchedExternalInodeList.push({ dev: hostStat.dev, ino: hostStat.ino, atime: false });
+							}
+							entries.push({ target, follow, compareFields, expected, isPrivateMountRoot });
+							lastExternalDomainVersion ??= session.domain.version();
+							return undefined;
+						};
+						const checkExternalFixedInputs = (snap: TraceTail): LiveAdoptabilityResult | undefined => {
+							const statLog = snap.liveStatLog;
+							if (statLog) {
+								while (checkedLiveStatIndex < statLog.length) {
+									const rec = statLog[checkedLiveStatIndex++]!;
+									const hit = registerFixedExternalStat(
+										rec.path,
+										rec.follow,
+										rec.stat.fields,
+										rec.stat.digest,
+										rec.stat.nonAtimeDigest,
+									);
+									if (hit) return hit;
+								}
+							}
+							while (checkedOwnWriterIndex < session.ownWriters.length) {
+								const writer = session.ownWriters[checkedOwnWriterIndex++]!;
+								if (!writer.replayed || !writer.evidence) continue;
+								for (const dep of writer.evidence.dependencies) {
+									if (dep.kind !== "metadata") continue;
+									const hit = registerFixedExternalStat(dep.path, dep.followSymlinks, dep.fields, dep.digest);
+									if (hit) return hit;
+								}
+							}
+							if (!watchedExternalInodeList.length || lastExternalDomainVersion === undefined || session.domain.closed)
+								return undefined;
+							const curVer = session.domain.version();
+							if (curVer === undefined || curVer === lastExternalDomainVersion) return undefined;
+							const diff = session.domain.changes(lastExternalDomainVersion, watchedExternalInodeList);
+							if (!diff) return undefined;
+							lastExternalDomainVersion = diff.version;
+							for (const inodeKey of diff.objects) {
+								const entries = watchedExternalInodes.get(inodeKey);
+								if (!entries) continue;
+								for (const entry of entries) {
+									let hostStat: BigIntStats;
+									try {
+										hostStat = entry.follow
+											? statSync(entry.target, { bigint: true })
+											: lstatSync(entry.target, { bigint: true });
+									} catch (error) {
+										if (missing(error)) {
+											this.setError(undefined, `actor_running_input_changed:${entry.target}`);
+											return { reason: `input_changed:${entry.target}`, transient: true };
+										}
+										continue;
+									}
+									if (filesystemObservationDigest(hostStat, entry.compareFields) !== entry.expected) {
+										const since = session.sealing.privateSince;
+										if (
+											entry.isPrivateMountRoot &&
+											`${hostStat.dev}:${hostStat.ino}` === inodeKey &&
+											since !== undefined &&
+											settledFilesystemStat(hostStat, since, entry.target)
+										)
+											continue;
+										this.setError(undefined, `actor_running_input_changed:${entry.target}`);
+										return { reason: `input_changed:${entry.target}`, transient: true };
+									}
+								}
+							}
+							return undefined;
+						};
 						const checkHostInputStale = async (
 							snap: TraceTail,
 						): Promise<LiveAdoptabilityResult | undefined> => {
@@ -4015,6 +4171,8 @@ export class LinuxProcessReuseBackend {
 								}
 								const stale = await checkHostInputStale(snap);
 								if (stale) return recordVerdict(stale);
+								const externalStale = !domain ? checkExternalFixedInputs(snap) : undefined;
+								if (externalStale) return recordVerdict(externalStale);
 								return undefined;
 							} catch (error) {
 								if (
@@ -5927,9 +6085,11 @@ async function sealSessionEvidence(
 			}
 		}
 		session.sealing.topLevelEvidence = {
-			...evidence,
 			complete: evidence.complete && session.incompleteReasons.size === 0,
+			dependencies: evidence.dependencies,
+			taints: evidence.taints,
 		};
+		session.sealing.dependencyOrigins = evidence.dependencyOrigins;
 	} catch (error) {
 		markSessionUnadoptable(session, `top_seal:${errorMessage(error)}`);
 	}
@@ -6096,6 +6256,14 @@ async function captureDependencies(
 		);
 	};
 	const dependencies = new Map<string, DynamicDependency | undefined>();
+	const dependencyOrigins = new Map<string, string>();
+	const noteOrigin = (dependency: DynamicDependency | undefined, origin: string) => {
+		if (!dependency) return;
+		const id = dynamicDependencyIdentity(dependency);
+		const prev = dependencyOrigins.get(id);
+		if (!prev) dependencyOrigins.set(id, origin);
+		else if (!prev.split("+").includes(origin)) dependencyOrigins.set(id, `${prev}+${origin}`);
+	};
 	const taints = new Set<ProvenanceTaint>([...observations, ...runs].flatMap((part) => part.taints));
 	const incompleteReasons = new Set(observations.flatMap((part) => part.incompleteReasons));
 	const coverage = session.workspace.processCoverage;
@@ -6254,7 +6422,9 @@ async function captureDependencies(
 		const nonAtimeFields = fields.filter((field) => field !== "atimeNs");
 		if (observedRelatimeArmed && observedNonAtimeDigest) {
 			taints.add("clock");
-			return { ...dep, fields: nonAtimeFields, digest: observedNonAtimeDigest };
+			const stripped = { ...dep, fields: nonAtimeFields, digest: observedNonAtimeDigest };
+			noteOrigin(stripped, "relatime_stripped");
+			return stripped;
 		}
 		const captured = await hostInput(dep.path);
 		if (
@@ -6262,7 +6432,9 @@ async function captureDependencies(
 			matchesPreOrPostRelatime(captured.info, dep, nonAtimeFields, observedAtimeNs, observedNonAtimeDigest)
 		) {
 			taints.add("clock");
-			return { ...dep, fields: nonAtimeFields, digest: filesystemObservationDigest(captured.info, nonAtimeFields) };
+			const stripped = { ...dep, fields: nonAtimeFields, digest: filesystemObservationDigest(captured.info, nonAtimeFields) };
+			noteOrigin(stripped, "relatime_stripped");
+			return stripped;
 		}
 		return dep;
 	};
@@ -6280,7 +6452,9 @@ async function captureDependencies(
 		const nonAtimeFields = fields.filter((field) => field !== "atimeNs");
 		if (observedRelatimeArmed && observedNonAtimeDigest) {
 			taints.add("clock");
-			return { ...dep, fields: nonAtimeFields, digest: observedNonAtimeDigest };
+			const stripped = { ...dep, fields: nonAtimeFields, digest: observedNonAtimeDigest };
+			noteOrigin(stripped, "relatime_stripped");
+			return stripped;
 		}
 		const projected =
 			entry && "observed" in entry && entry.observed
@@ -6291,11 +6465,13 @@ async function captureDependencies(
 			matchesPreOrPostRelatime(projected, dep, nonAtimeFields, observedAtimeNs, observedNonAtimeDigest)
 		) {
 			taints.add("clock");
-			return {
+			const stripped = {
 				...dep,
 				fields: nonAtimeFields,
 				digest: filesystemObservationDigest(projected, nonAtimeFields),
 			};
+			noteOrigin(stripped, "relatime_stripped");
+			return stripped;
 		}
 		return dep;
 	};
@@ -6329,10 +6505,12 @@ async function captureDependencies(
 			const hostDir = await hostInput(meta.path, true);
 			if (!hostDir?.info.isDirectory() || !settledFilesystemStat(hostDir.info, since, meta.path))
 				return undefined;
-			return stripExternalAtime({
+			const rebound = await stripExternalAtime({
 				...meta,
 				digest: filesystemObservationDigest(hostDir.info, meta.fields),
 			});
+			noteOrigin(rebound, "private_parent_rebind");
+			return rebound;
 		}
 		const physical = session.projection.toPhysical(meta.path);
 		const relative = physical && relativeFilesystemPath(snapshot.root, physical);
@@ -6341,7 +6519,7 @@ async function captureDependencies(
 		if (!entry) return workspaceDependency(physical, meta.path, "input", false);
 		if (entry.kind === "directory" && entry.observed) {
 			const projected = session.workspace.projectMetadata?.(entry.observed) ?? entry.observed;
-			return stripWorkspaceAtime(
+			const rebound = stripWorkspaceAtime(
 				{
 					...meta,
 					digest: filesystemObservationDigest(projected, meta.fields),
@@ -6349,11 +6527,13 @@ async function captureDependencies(
 				entry,
 				relative,
 			);
+			noteOrigin(rebound, "workspace_parent_rebind");
+			return rebound;
 		}
 		if (entry.kind === "file") {
 			const live = session.workspace.liveOriginal?.get(relative);
 			if (live?.isFile()) {
-				return stripWorkspaceAtime(
+				const rebound = stripWorkspaceAtime(
 					{
 						...meta,
 						digest: filesystemObservationDigest(live, meta.fields),
@@ -6361,6 +6541,8 @@ async function captureDependencies(
 					entry,
 					relative,
 				);
+				noteOrigin(rebound, "workspace_parent_rebind");
+				return rebound;
 			}
 		}
 		return undefined;
@@ -6372,7 +6554,10 @@ async function captureDependencies(
 			// Only a private object created AND removed by this run can discard its metadata.
 			// A retained output's identity must still agree with the object the Actor will see,
 			// unless replay accepts both clock and confinement_observation taints (matching parent afterWrite).
-			if (dependency.kind !== "metadata" || (await vanishedPrivateObject(dependency.path))) return initial;
+			if (dependency.kind !== "metadata" || (await vanishedPrivateObject(dependency.path))) {
+				noteOrigin(initial, "private_before_rebind");
+				return initial;
+			}
 			const accepted = acceptedReplayTaints();
 			if (
 				initial !== undefined &&
@@ -6381,6 +6566,7 @@ async function captureDependencies(
 			) {
 				taints.add("clock");
 				taints.add("confinement_observation");
+				noteOrigin(initial, "private_before_rebind");
 				return initial;
 			}
 		}
@@ -6417,14 +6603,17 @@ async function captureDependencies(
 			parentWrites.has(physical) &&
 			entry?.kind === "directory" &&
 			entry.observed
-		)
-			return {
+		) {
+			const rebound = {
 				...dependency,
 				digest: filesystemObservationDigest(
 					session.workspace.projectMetadata?.(entry.observed) ?? entry.observed,
 					dependency.fields,
 				),
 			};
+			noteOrigin(rebound, "workspace_parent_rebind");
+			return rebound;
+		}
 		switch (dependency.kind) {
 			case "metadata":
 				if (changed.has(dependency.path) || checkpointWritten?.has(dependency.path) || (entry && created.has(physical))) {
@@ -6758,6 +6947,7 @@ async function captureDependencies(
 							resolvedDep.fields,
 						),
 					};
+					noteOrigin(resolvedDep, "workspace_parent_rebind");
 				} else if (resolvedDep.kind === "metadata") {
 					resolvedDep = stripWorkspaceAtime(resolvedDep, entry, rel!, atimeNs, nonAtimeDigest, relatimeArmed);
 				}
@@ -7065,6 +7255,7 @@ async function captureDependencies(
 		dependencies: Object.freeze([...dependencies.values()].flatMap((value) => value ?? [])),
 		taints: Object.freeze([...taints]),
 		incompleteReasons: [...incompleteReasons],
+		dependencyOrigins,
 	};
 }
 /** What the brokered run a traced launcher `pid` started wrote, with its own descendants; a run never answers for itself or its ancestors. */
@@ -8313,6 +8504,7 @@ export async function validateTransferredProcessEvidence(
 	incompleteReasons: Iterable<string> = [],
 	readView?: FilesystemReadView,
 	signal?: AbortSignal,
+	dependencyOrigins?: ReadonlyMap<string, string>,
 ): Promise<ResourceValidation> {
 	if (!evidence) {
 		return {
@@ -8332,16 +8524,28 @@ export async function validateTransferredProcessEvidence(
 		mode: "exact" as const,
 	};
 	if (validation.status === "valid") return { status: "valid", metrics };
-	if (validation.status === "stale")
+	if (validation.status === "stale") {
+		const primary = validation.staleDependency
+			? describeStaleDependency(
+					validation.staleDependency,
+					validation.staleObserved,
+					validation.staleStage,
+					dependencyOrigins?.get(dynamicDependencyIdentity(validation.staleDependency)),
+				)
+			: undefined;
+		const extras = validation.staleDependency
+			? validation.changed.filter((p) => p !== validation.staleDependency!.path)
+			: validation.changed;
 		return {
 			status: "stale",
 			cause: {
 				stage: "freshness",
 				code: "process_dependency_changed",
-				detail: validation.changed.join(","),
+				detail: [primary, ...extras].filter(Boolean).join(","),
 			},
 			metrics,
 		};
+	}
 	return {
 		status: "indeterminate",
 		cause: {

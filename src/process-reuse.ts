@@ -10,6 +10,7 @@ import {
 	cachedDirectoryEntries,
 	captureFileDigest,
 	captureFilesystemEntry,
+	FILESYSTEM_NON_ATIME_OBSERVATION_FIELDS,
 	filesystemMetadataDigest,
 	filesystemObservationDigest,
 	FilesystemReadView,
@@ -217,6 +218,10 @@ export type DynamicDependencyValidation = (
 			readonly changed: readonly string[];
 			/** First mismatched expectation, when known, avoiding path-only rescans. */
 			readonly staleDependency?: DynamicDependency;
+			/** Actual host observation that mismatched `staleDependency`, when present. */
+			readonly staleObserved?: DynamicDependency;
+			/** Validation proof stage that detected the mismatch. */
+			readonly staleStage?: "shared_cache" | "sync_fast" | "async_capture";
 			/** Current evidence, when the original observation shape could still be captured. */
 			readonly dependencies: readonly DynamicDependency[];
 	  }
@@ -596,6 +601,8 @@ async function validateDependenciesInView(
 					status: "stale",
 					changed: Object.freeze([expected.path]),
 					staleDependency: expected,
+					...(entry.value ? { staleObserved: entry.value } : {}),
+					staleStage: "shared_cache",
 					dependencies: Object.freeze([]),
 					...metrics(),
 				};
@@ -615,6 +622,8 @@ async function validateDependenciesInView(
 					status: "stale",
 					changed: Object.freeze([expected.path]),
 					staleDependency: expected,
+					...(fast.value ? { staleObserved: fast.value } : {}),
+					staleStage: "sync_fast",
 					dependencies: Object.freeze([]),
 					...metrics(),
 				};
@@ -623,7 +632,7 @@ async function validateDependenciesInView(
 			fallbackIndices.push(i);
 		}
 	}
-	let fastStale: DynamicDependency | undefined;
+	let fastStale: { readonly expected: DynamicDependency; readonly observed?: DynamicDependency } | undefined;
 	let occupiedPorts: Promise<ReadonlySet<number>> | undefined;
 	if (fallbackIndices.length) {
 		await mapFilesystem(
@@ -693,7 +702,7 @@ async function validateDependenciesInView(
 				if (scope && !context.signal?.aborted) recordObserved(obsKeys![index]!, expected, result, physicalPath);
 				checks[index] = result;
 				if (context.failFast && typeof result !== "string" && !matchesExpected(result, expected)) {
-					fastStale ??= expected;
+					fastStale ??= { expected, observed: result };
 				}
 			},
 			context.signal,
@@ -703,19 +712,21 @@ async function validateDependenciesInView(
 		if (!scope) await borrowed?.verify();
 		return {
 			status: "stale",
-			changed: Object.freeze([fastStale.path]),
-			staleDependency: fastStale,
+			changed: Object.freeze([fastStale.expected.path]),
+			staleDependency: fastStale.expected,
+			...(fastStale.observed ? { staleObserved: fastStale.observed } : {}),
+			staleStage: "async_capture",
 			dependencies: Object.freeze([]),
 			...metrics(),
 		};
 	}
-	let firstStale: DynamicDependency | undefined;
+	let firstStale: { readonly expected: DynamicDependency; readonly observed?: DynamicDependency } | undefined;
 	for (const [index, observed] of checks.entries()) {
 		if (typeof observed === "string") return { status: "indeterminate", reason: observed, ...metrics() };
 		const expected = expectations[index]!;
 		if (observed) current.push(observed);
 		if (!matchesExpected(observed, expected)) {
-			firstStale ??= expected;
+			firstStale ??= { expected, observed };
 			changed.push(expected.path);
 		}
 	}
@@ -725,12 +736,87 @@ async function validateDependenciesInView(
 			? {
 					status: "stale",
 					changed: Object.freeze([...new Set(changed)]),
-					...(firstStale ? { staleDependency: firstStale } : {}),
+					...(firstStale
+						? {
+								staleDependency: firstStale.expected,
+								...(firstStale.observed ? { staleObserved: firstStale.observed } : {}),
+								staleStage: "async_capture" as const,
+							}
+						: {}),
 				}
 			: { status: "valid" }),
 		dependencies: Object.freeze(current),
 		...metrics(),
 	};
+}
+export function describeStaleDependency(
+	expected: DynamicDependency,
+	observed?: DynamicDependency,
+	stage?: string,
+	origin?: string,
+): string {
+	let mode: string;
+	let fields = "";
+	let mismatch: string;
+	switch (expected.kind) {
+		case "directory":
+			mode = expected.entriesDigest !== undefined ? "listing" : "lookup";
+			mismatch = !observed
+				? "absent"
+				: observed.kind !== "directory"
+					? `kind:${observed.kind}`
+					: expected.entriesDigest !== observed.entriesDigest
+						? "entries"
+						: "metadata";
+			break;
+		case "absence":
+			mode = expected.parentEntriesDigest !== undefined ? "parent_listing" : "lookup";
+			mismatch = !observed
+				? "absent"
+				: observed.kind === "absence"
+					? "parent_entries"
+					: `present:${observed.kind}`;
+			break;
+		case "metadata": {
+			mode = expected.followSymlinks ? "stat" : "lstat";
+			const fieldLabel = !expected.fields
+				? "all"
+				: expected.fields.length === FILESYSTEM_NON_ATIME_OBSERVATION_FIELDS.length &&
+					  !expected.fields.includes("atimeNs")
+					? "non_atime"
+					: expected.fields.join("+");
+			fields = ` fields=${fieldLabel}`;
+			mismatch = !observed ? "absent" : observed.kind !== "metadata" ? `kind:${observed.kind}` : "digest";
+			break;
+		}
+		case "file":
+			mode = expected.role;
+			mismatch = !observed
+				? "absent"
+				: observed.kind !== "file"
+					? `kind:${observed.kind}`
+					: expected.contentDigest !== observed.contentDigest
+						? "content"
+						: expected.metadataDigest !== observed.metadataDigest
+							? "metadata"
+							: "aliases";
+			break;
+		case "symlink":
+			mode = "symlink";
+			mismatch = !observed ? "absent" : observed.kind !== "symlink" ? `kind:${observed.kind}` : "target";
+			break;
+		case "lock":
+			mode = expected.exclusive ? "exclusive" : "shared";
+			mismatch = "held";
+			break;
+		case "free_port":
+			mode = `port:${expected.port}`;
+			mismatch = "occupied";
+			break;
+	}
+	const originPart = origin ? ` origin=${origin}` : "";
+	const stagePart = stage ? ` stage=${stage}` : "";
+	return `${expected.path} [kind=${expected.kind} mode=${mode}${fields}${originPart}${stagePart} mismatch=${mismatch}]`;
 }
 /** A lock still holds as a dependency while no one holds one it would conflict with: /proc/locks lists every flock, record and
  * open-file lock by device and inode. A missing file is gone, not made. */
