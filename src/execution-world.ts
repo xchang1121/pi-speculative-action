@@ -743,7 +743,7 @@ export interface ExecutionResourceContext {
 	readonly onActorWait?: (
 		watch: (
 			signal: AbortSignal,
-			options?: { readonly boost?: boolean },
+			options?: { readonly boost?: boolean; readonly onWaitStale?: (reason: string) => void },
 		) => (() => void) | void,
 	) => void;
 	/** Optional lifecycle hook: resolves once an aborted execution domain is confirmed empty of live processes. */

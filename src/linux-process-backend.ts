@@ -3037,6 +3037,7 @@ export class LinuxProcessReuseBackend {
 			rootProbe: undefined as ((advanceParent?: boolean) => Promise<LiveAdoptabilityResult | undefined>) | undefined,
 			liveWatchRefs: 0,
 			boostRefs: 0,
+			waitStaleListeners: new Set<(reason: string) => void>(),
 			handoffConsumerRefs: 0,
 			draining: false,
 			onConsumerRefsHandler: undefined as ((count: number) => void) | undefined,
@@ -3138,8 +3139,11 @@ export class LinuxProcessReuseBackend {
 						if (!probe) return false;
 						const hit = await probe(true);
 						if (hit) {
-							if (hit.waitOnly) session.onUnadoptable?.(hit.reason, { transient: true });
-							else markSessionUnadoptable(session, hit.reason, { transient: hit.transient });
+							if (hit.waitOnly) {
+								for (const notify of [...session.waitStaleListeners]) notify(hit.reason);
+								return false;
+							}
+							markSessionUnadoptable(session, hit.reason, { transient: hit.transient });
 							return true;
 						}
 						return false;
@@ -3156,8 +3160,10 @@ export class LinuxProcessReuseBackend {
 		callbacks.onActorWait?.((waitSignal, waitOptions) => {
 			if (session.signal.aborted) return () => {};
 			const boost = waitOptions?.boost === true;
+			const onWaitStale = waitOptions?.onWaitStale;
 			let released = false;
 			session.liveWatchRefs++;
+			if (onWaitStale) session.waitStaleListeners.add(onWaitStale);
 			if (boost && ++session.boostRefs === 1) {
 				if (session.domain && !session.domain.closed) session.domain.priority?.(true);
 				this.boostedSessions.add(session);
@@ -3169,6 +3175,7 @@ export class LinuxProcessReuseBackend {
 				released = true;
 				waitSignal.removeEventListener("abort", stop);
 				session.signal.removeEventListener("abort", stop);
+				if (onWaitStale) session.waitStaleListeners.delete(onWaitStale);
 				session.liveWatchRefs = Math.max(0, session.liveWatchRefs - 1);
 				if (boost && session.boostRefs > 0 && --session.boostRefs === 0) {
 					if (session.domain && !session.domain.closed) session.domain.priority?.(false);
@@ -4155,16 +4162,17 @@ export class LinuxProcessReuseBackend {
 							return pending;
 						};
 						const failRunningHandoff = (hit: LiveAdoptabilityResult) => {
+							if (hit.waitOnly) {
+								for (const notify of [...session.waitStaleListeners]) notify(hit.reason);
+								return;
+							}
 							stopLiveHandoffWatch?.();
 							stopLiveHandoffWatch = undefined;
-							if (!domain && session.invocation) {
-								if (hit.waitOnly) session.onUnadoptable?.(hit.reason, { transient: true });
-								else markSessionUnadoptable(session, hit.reason, { transient: hit.transient });
-							}
+							if (!domain && session.invocation)
+								markSessionUnadoptable(session, hit.reason, { transient: hit.transient });
 							this.handoffs.complete(weakKey, work);
 							if (
 								!domain &&
-								!hit.waitOnly &&
 								(hit.reason.startsWith("trace:") ||
 									hit.reason === "input_changed" ||
 									hit.reason.startsWith("input_changed:"))
@@ -4175,14 +4183,17 @@ export class LinuxProcessReuseBackend {
 						const advancing = (advance = async () => true) =>
 							this.handoffs.observeRunning(weakKey, work, async () => {
 								const hit = await probeSelfUnadoptable(true);
-								if (hit) return failRunningHandoff(hit), false;
+								if (hit) {
+									failRunningHandoff(hit);
+									if (!hit.waitOnly) return false;
+								}
 								if (session.workspace.sourceChanges?.()?.uncertain)
 									return failRunningHandoff({ reason: "input_changed" }), false;
 								stopLiveHandoffWatch ??= watchLiveAdoptability(
 									() => !session.signal.aborted && !work.signal.aborted,
 									async () => {
 										const liveHit = await probeSelfUnadoptable(true);
-										if (liveHit) return failRunningHandoff(liveHit), true;
+										if (liveHit) return failRunningHandoff(liveHit), !liveHit.waitOnly;
 										if (session.workspace.sourceChanges?.()?.uncertain)
 											return failRunningHandoff({ reason: "input_changed" }), true;
 										return false;

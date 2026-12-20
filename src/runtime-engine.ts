@@ -334,9 +334,9 @@ interface Entry<Output> extends CandidateStoreEntry {
 	join?: <U>(promise: Promise<U>, signal?: AbortSignal) => Promise<U>;
 	actorWaitWatch?: (
 		signal: AbortSignal,
-		options?: { readonly boost?: boolean },
+		options?: { readonly boost?: boolean; readonly onWaitStale?: (reason: string) => void },
 	) => (() => void) | void;
-	actorWaitAborts?: Set<AbortController>;
+	actorWaitAborts?: Map<AbortController, (reason: string) => void>;
 	lateBoostCleanups?: Set<() => void>;
 	liveWatch?: () => void;
 	disposed?: boolean;
@@ -956,7 +956,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 									if (entry.work.controller.signal.aborted) return;
 									entry.unadoptable ??= reason;
 									if (entry.actorWaitAborts) {
-										for (const waitAbort of [...entry.actorWaitAborts]) waitAbort.abort();
+										for (const waitAbort of [...entry.actorWaitAborts.keys()]) waitAbort.abort();
 									}
 									if (options?.continuePartial && this.hasPartialOutputs(entry)) {
 										entry.partialOnly = true;
@@ -975,9 +975,9 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 									entry.actorWaitWatch = watch;
 									this.syncLiveWatch(entry);
 									if (entry.actorWaitAborts?.size) {
-										for (const waitAbort of entry.actorWaitAborts) {
+										for (const [waitAbort, onWaitStale] of entry.actorWaitAborts) {
 											if (waitAbort.signal.aborted) continue;
-											const stop = watch(waitAbort.signal, { boost: true });
+											const stop = watch(waitAbort.signal, { boost: true, onWaitStale });
 											if (stop) (entry.lateBoostCleanups ??= new Set()).add(stop);
 										}
 									}
@@ -1171,13 +1171,20 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 						}
 					}
 				}
+				let waitStaleReason: string | undefined;
 				const waitSignal = (() => {
 					if (!actor || entry.work.execution.status !== "running") return signal;
 					waitAbort = new AbortController();
-					(entry.actorWaitAborts ??= new Set()).add(waitAbort);
+					const releaseWaitStale = (reason: string) => {
+						if (waitStaleReason !== undefined) return;
+						waitStaleReason = reason;
+						waitAbort!.abort();
+					};
+					(entry.actorWaitAborts ??= new Map()).set(waitAbort, releaseWaitStale);
 					stopBoostWatch =
 						entry.actorWaitWatch?.(waitAbort.signal, {
 							boost: true,
+							onWaitStale: releaseWaitStale,
 						}) ?? undefined;
 					if (actorBudgetMs !== undefined && entry.processExitedAt === undefined) {
 						const armBudget = (fromMs: number) => {
@@ -1237,12 +1244,17 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					});
 					continue;
 				}
-				if (waitAbort?.signal.aborted && !signal.aborted && entry.unadoptable) {
+				const waitAbortReason = waitStaleReason ?? entry.unadoptable;
+				if (waitAbort?.signal.aborted && !signal.aborted && waitAbortReason) {
 					skipped?.add(entry);
 					this.hooks.rejection?.(call, {
 						candidateID: entry.id,
 						match,
-						cause: cause("freshness", "process_provenance_indeterminate", entry.unadoptable),
+						cause: cause(
+							"freshness",
+							waitStaleReason ? "process_dependency_changed" : "process_provenance_indeterminate",
+							waitAbortReason,
+						),
 					});
 					continue;
 				}
