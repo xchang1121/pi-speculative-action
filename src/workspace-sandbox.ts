@@ -2584,7 +2584,8 @@ interface SourceBaselineEntry {
 	liveOverlayCache?: LiveOverlayBaselineCache;
 	atimeShield?: PromotableTask<SharedLiveOverlayAtimeShield | undefined>;
 	resolvedAtimeShield?: SharedLiveOverlayAtimeShield;
-	readonly baselineCursor?: ResourceVersionToken;
+	baselineCursor?: ResourceVersionToken;
+	readonly pendingWrites: Set<string>;
 	readonly thinkfsGeneration?: ThinkfsBaselineGeneration;
 	readonly thinkfsProofCache?: ThinkfsBaselineProofCache;
 	readonly pools: readonly ContentChunkPool[];
@@ -2651,8 +2652,8 @@ export class WorkspaceSandboxService {
 	private readonly watchers = new Map<string, ResourceVersionManager>();
 	private readonly sourceBaselines = new Map<string, SourceBaselineEntry>();
 	private nextBaselineId = 0;
+	private knownWriteSeq = 0;
 	private readonly baselineWarmups = new Map<string, PromotableTask<SourceBaselineEntry | undefined>>();
-	private readonly pendingWrites = new Map<string, Set<string>>();
 	private readonly stagedOverlays = new Map<string, StagedLiveOverlay[]>();
 	private readonly stagedClaimGate = new Map<string, Promise<void>>();
 	private readonly stagingInFlight = new Map<string, number>();
@@ -2739,23 +2740,26 @@ export class WorkspaceSandboxService {
 		}
 		return shared;
 	}
-	/** Record exact workspace mutation paths synchronously so staged mounts invalidate and the next baseline closes over them without rescanning. */
+	/** Record exact workspace mutation paths synchronously on the active baseline generation so staged mounts invalidate and advance cleanly. */
 	recordKnownWrites(cwd: string, paths: readonly string[]): void {
 		if (process.platform !== "linux" || this.lifetime.sealed || !paths.length) return;
 		const sourceRoot = path.resolve(cwd);
 		const watchKey = filesystemPathKey(sourceRoot);
+		const cached = this.sourceBaselines.get(watchKey);
+		if (!cached && !this.liveOverlayOptions.has(watchKey) && !this.baselineWarmups.has(watchKey)) return;
 		const excludes = speculativeConfig().filesystem.excludes;
 		let recorded = false;
 		for (const target of paths) {
 			const resolved = path.resolve(sourceRoot, target);
 			const rel = relativeFilesystemPath(sourceRoot, resolved);
 			if (rel === undefined || (rel && rel.split(path.sep).some((seg) => excludes.includes(seg)))) continue;
-			let set = this.pendingWrites.get(watchKey);
-			if (!set) this.pendingWrites.set(watchKey, (set = new Set()));
-			set.add(resolved);
+			cached?.pendingWrites.add(resolved);
 			recorded = true;
 		}
-		if (recorded) this.invalidateStagedOverlays(watchKey);
+		if (recorded) {
+			this.knownWriteSeq++;
+			this.invalidateStagedOverlays(watchKey);
+		}
 	}
 	/** Warm the reusable Linux directory watcher and any configured live overlay pool ahead of capture. */
 	prewarm(cwd: string): void {
@@ -2853,7 +2857,6 @@ export class WorkspaceSandboxService {
 			const sourceBaselines = [...this.sourceBaselines.values()];
 			this.sourceBaselines.clear();
 			this.baselineWarmups.clear();
-			this.pendingWrites.clear();
 			await Promise.allSettled(sourceBaselines.map((entry) => entry.release()));
 			await this.atimeShieldPool.dispose();
 			this.setOversize(undefined);
@@ -4559,11 +4562,12 @@ export class WorkspaceSandboxService {
 		native: boolean,
 		signal?: AbortSignal,
 		cursorClean = false,
+		verifyFresh?: () => boolean,
 	) {
 		const base = await this.mountLiveOverlayBase(sourceRoot, input, overlayOpts, leases, signal);
 		if (!base || signal?.aborted) return undefined;
 		const finalized = await this.finalizeLiveOverlay(sourceRoot, base, input, native, signal, cursorClean);
-		if (!finalized || !finalized.metadata.freeze()) return undefined;
+		if (!finalized || (verifyFresh && !verifyFresh()) || !finalized.metadata.freeze()) return undefined;
 		return finalized;
 	}
 	private isStagedRootFinalizedFresh(
@@ -4698,7 +4702,7 @@ export class WorkspaceSandboxService {
 			signal?.aborted ||
 			this.lifetime.sealed ||
 			this.sourceBaselines.get(watchKey) !== cachedBaseline ||
-			this.pendingWrites.get(watchKey)?.size ||
+			cachedBaseline.pendingWrites.size > 0 ||
 			postDelta.uncertain ||
 			postDelta.paths.length > 0 ||
 			baselineDelta?.uncertain ||
@@ -4719,18 +4723,20 @@ export class WorkspaceSandboxService {
 		};
 	}
 	private isLiveBaselineClean(
-		sourceRoot: string,
 		watchKey: string,
 		baseline: SourceBaselineEntry,
 		versions: ResourceVersionManager | undefined,
 	): boolean {
-		if (!versions || this.sourceBaselines.get(watchKey) !== baseline || !baseline.baselineCursor) return false;
-		const known = this.pendingWrites.get(watchKey);
-		const clean =
-			this.classifyWatchedBaselineDelta(sourceRoot, baseline, versions, speculativeConfig().filesystem.excludes, known) ===
-			"unchanged";
-		if (clean && known) this.pendingWrites.delete(watchKey);
-		return clean;
+		if (
+			!versions ||
+			this.sourceBaselines.get(watchKey) !== baseline ||
+			!baseline.baselineCursor?.watching ||
+			baseline.baselineCursor.manager !== versions ||
+			baseline.pendingWrites.size > 0
+		)
+			return false;
+		const delta = versions.changesSince(baseline.baselineCursor);
+		return !delta.uncertain && delta.paths.length === 0;
 	}
 	private scheduleStageLiveOverlay(sourceRoot: string, watchKey: string): void {
 		if (process.platform !== "linux" || this.lifetime.sealed) return;
@@ -4746,7 +4752,7 @@ export class WorkspaceSandboxService {
 			return;
 		const refreshIfStale = (versions: ResourceVersionManager | undefined): boolean => {
 			if (!versions || cachedBaseline.baselineCursor?.manager !== versions) return false;
-			if (this.isLiveBaselineClean(sourceRoot, watchKey, cachedBaseline, versions)) return false;
+			if (this.isLiveBaselineClean(watchKey, cachedBaseline, versions)) return false;
 			this.invalidateStagedOverlays(watchKey);
 			if (!this.baselineWarmups.has(watchKey))
 				this.trackBackground(
@@ -4769,7 +4775,7 @@ export class WorkspaceSandboxService {
 				curRootAtimeNs = undefined;
 			}
 			const kept: StagedLiveOverlay[] = [];
-			const baselineClean = this.isLiveBaselineClean(sourceRoot, watchKey, cachedBaseline, watched);
+			const baselineClean = this.isLiveBaselineClean(watchKey, cachedBaseline, watched);
 			for (const staged of existingPool) {
 				const delta = staged.cursor.watching ? staged.versions.changesSince(staged.cursor) : undefined;
 				const clean =
@@ -4917,7 +4923,11 @@ export class WorkspaceSandboxService {
 		this.stagedClaimGate.set(watchKey, tail);
 		let needsFallback: StagedLiveOverlay | undefined;
 		let baselineChanged = false;
-		const isBaselineClean = () => this.isLiveBaselineClean(sourceRoot, watchKey, cachedBaseline, versions);
+		const isClaimClean = (stagedCursor: ResourceVersionToken) => {
+			if (!this.isLiveBaselineClean(watchKey, cachedBaseline, versions)) return false;
+			const delta = versions.changesSince(stagedCursor);
+			return !delta.uncertain && delta.paths.length === 0;
+		};
 		try {
 			if (prevGate) await prevGate;
 			if (signal?.aborted) return undefined;
@@ -4933,8 +4943,7 @@ export class WorkspaceSandboxService {
 						staged.versions === versions &&
 						staged.cursor.watching
 					) {
-						const delta = versions.changesSince(staged.cursor);
-						if (!isBaselineClean() || delta.uncertain || delta.paths.length > 0) {
+						if (!isClaimClean(staged.cursor)) {
 							baselineChanged = true;
 						} else {
 							const curOvl = await lstat(staged.overlay.root, { bigint: true });
@@ -4946,17 +4955,18 @@ export class WorkspaceSandboxService {
 				}
 				if (usable) {
 					try {
-						if (
-							(await this.isStagedFinalizedFresh(sourceRoot, staged, native, signal)) &&
-							staged.finalized?.metadata.freeze()
-						) {
+						const fresh = await this.isStagedFinalizedFresh(sourceRoot, staged, native, signal);
+						if (!isClaimClean(staged.cursor)) {
+							baselineChanged = true;
+						} else if (fresh && staged.finalized?.metadata.freeze()) {
 							return {
 								kind: "claimed",
 								claimed: { ...staged.finalized, cursor: staged.cursor, leases: staged.leases },
 							};
+						} else {
+							needsFallback = staged;
+							break;
 						}
-						needsFallback = staged;
-						break;
 					} catch {
 						// Fall through to release this staged mount and try the next one or mount fresh.
 					}
@@ -4967,7 +4977,7 @@ export class WorkspaceSandboxService {
 			releaseGate();
 		}
 		if (!needsFallback) return baselineChanged ? { kind: "baseline_changed" } : undefined;
-		if (!isBaselineClean()) {
+		if (!isClaimClean(needsFallback.cursor)) {
 			this.trackBackground(needsFallback.close());
 			return { kind: "baseline_changed" };
 		}
@@ -4985,6 +4995,10 @@ export class WorkspaceSandboxService {
 				signal,
 				true,
 			);
+			if (!isClaimClean(needsFallback.cursor)) {
+				this.trackBackground(needsFallback.close());
+				return { kind: "baseline_changed" };
+			}
 			if (finalized && finalized.metadata.freeze()) {
 				return {
 					kind: "claimed",
@@ -5031,6 +5045,7 @@ export class WorkspaceSandboxService {
 		const stored: SourceBaselineEntry = {
 			id: ++this.nextBaselineId,
 			...rest,
+			pendingWrites: new Set(),
 			...(thinkfsProofCache ? { thinkfsProofCache } : {}),
 			...(initialShield
 				? {
@@ -5044,9 +5059,11 @@ export class WorkspaceSandboxService {
 			release: async () => {
 				const shield = await stored.atimeShield?.promise.catch(() => undefined);
 				entry.thinkfsGeneration?.release();
+				const cursorToRelease = stored.baselineCursor;
+				stored.baselineCursor = undefined;
 				await Promise.allSettled([
 					...releases.map((fn) => fn()),
-					...(entry.baselineCursor ? [Promise.resolve(entry.baselineCursor.release())] : []),
+					...(cursorToRelease ? [Promise.resolve(cursorToRelease.release())] : []),
 					...(shield ? [shield.releaseOwner()] : []),
 				]);
 			},
@@ -5066,13 +5083,13 @@ export class WorkspaceSandboxService {
 		cachedBaseline: SourceBaselineEntry,
 		versions: ResourceVersionManager,
 		excludes: readonly string[],
-		extraPaths?: ReadonlySet<string>,
 	): SourceBaselineScan | undefined {
 		if (!cachedBaseline.baselineCursor?.watching || cachedBaseline.baselineCursor.manager !== versions)
 			return undefined;
 		const watched = versions.changesSince(cachedBaseline.baselineCursor);
 		if (watched.uncertain) return undefined;
-		if (watched.paths.length === 0 && !extraPaths?.size) return "unchanged";
+		const extraPaths = cachedBaseline.pendingWrites;
+		if (watched.paths.length === 0 && !extraPaths.size) return "unchanged";
 		const dirtyDirSet = new Set<string>();
 		const dirtyFileSet = new Set<string>();
 		const classifyPath = (changedPath: string): boolean => {
@@ -5103,7 +5120,7 @@ export class WorkspaceSandboxService {
 			return true;
 		};
 		for (const changedPath of watched.paths) if (!classifyPath(changedPath)) return undefined;
-		if (extraPaths?.size) {
+		if (extraPaths.size) {
 			for (const changedPath of extraPaths) if (!classifyPath(changedPath)) return undefined;
 		}
 		if (dirtyDirSet.size + dirtyFileSet.size >= cachedBaseline.captured.entries.size)
@@ -5135,7 +5152,7 @@ export class WorkspaceSandboxService {
 		if (matchesDriver && !refreshStale)
 			return { promise: Promise.resolve(cached), join: () => Promise.resolve(cached) };
 		const versions = process.platform === "linux" ? this.getWatcher(sourceRoot) : undefined;
-		if (matchesDriver && this.isLiveBaselineClean(sourceRoot, watchKey, cached!, versions))
+		if (matchesDriver && this.isLiveBaselineClean(watchKey, cached!, versions))
 			return { promise: Promise.resolve(cached), join: () => Promise.resolve(cached) };
 		const task = createPromotableTask(() =>
 			(async (): Promise<SourceBaselineEntry | undefined> => {
@@ -5161,61 +5178,54 @@ export class WorkspaceSandboxService {
 					);
 					const canReuseDriver =
 						canReuseHost && (driver !== "thinkfs" || Boolean(currentCached!.thinkfsGeneration && currentCached!.thinkfsProofCache));
-					const takenWrites = this.pendingWrites.get(watchKey);
-					if (takenWrites) this.pendingWrites.delete(watchKey);
-					const restoreWrites = () => {
-						if (!takenWrites?.size) return;
-						let set = this.pendingWrites.get(watchKey);
-						if (!set) this.pendingWrites.set(watchKey, (set = new Set()));
-						for (const item of takenWrites) set.add(item);
-					};
-					const combinedKnown = (): ReadonlySet<string> | undefined => {
-						const newer = this.pendingWrites.get(watchKey);
-						if (!takenWrites?.size) return newer;
-						if (!newer?.size) return takenWrites;
-						return new Set([...takenWrites, ...newer]);
-					};
+					const startWriteSeq = this.knownWriteSeq;
 					let baselineCursor: ResourceVersionToken | undefined;
 					let thinkfsGeneration: ThinkfsBaselineGeneration | undefined;
 					let extendedShield: SharedLiveOverlayAtimeShield | undefined;
-					let committed = false;
+					const intervalChanged = (): boolean => {
+						if (this.knownWriteSeq !== startWriteSeq) return true;
+						if (!baselineCursor?.watching || !versions) return false;
+						const delta = versions.changesSince(baselineCursor);
+						return delta.uncertain || delta.paths.length > 0;
+					};
 					try {
 						if (versions) {
 							const token = await versions.observeChanges().catch(() => undefined);
 							if (token?.watching) baselineCursor = token;
 							else if (token) await Promise.resolve(token.release()).catch(() => {});
 						}
-						if (
-							canReuseDriver &&
-							versions &&
-							this.classifyWatchedBaselineDelta(sourceRoot, currentCached!, versions, configured.excludes, combinedKnown()) ===
-								"unchanged"
-						) {
-							committed = true;
+						if (canReuseDriver && this.isLiveBaselineClean(watchKey, currentCached!, versions)) {
 							return currentCached;
 						}
 						// Sync ThinkFS before closing the host delta so relatime updates and concurrent writes are covered.
 						if (driver === "thinkfs") {
 							thinkfsGeneration = await this.thinkfsManager.syncBaseline(sourceRoot, overlayOpts);
 						}
-						const postSyncDelta = baselineCursor && versions ? versions.changesSince(baselineCursor) : undefined;
-						const mutatedDuringSync =
-							Boolean(this.pendingWrites.get(watchKey)?.size) ||
-							Boolean(postSyncDelta && (postSyncDelta.uncertain || postSyncDelta.paths.length > 0));
-						if (driver === "thinkfs" && mutatedDuringSync && attempt < maxAttempts) {
-							restoreWrites();
-							continue;
+						if (intervalChanged()) {
+							if (attempt < maxAttempts) continue;
+							return undefined;
 						}
 						let scan: SourceBaselineScan = "full";
 						if (canReuseHost && currentCached) {
 							const settledScan = versions
-								? this.classifyWatchedBaselineDelta(sourceRoot, currentCached, versions, configured.excludes, combinedKnown())
+								? this.classifyWatchedBaselineDelta(sourceRoot, currentCached, versions, configured.excludes)
 								: undefined;
 							scan =
 								settledScan ??
 								(await scanSourceBaselineChanges(sourceRoot, currentCached.captured, currentCached.capturedAtMs));
 							if (scan === "unchanged" && canReuseDriver) {
-								committed = true;
+								if (intervalChanged() || this.sourceBaselines.get(watchKey) !== currentCached) {
+									if (attempt < maxAttempts) continue;
+									return undefined;
+								}
+								// Full re-verify closed cleanly with a watching cursor: restore incremental watchability on this generation.
+								if (baselineCursor?.watching) {
+									const oldCursor = currentCached.baselineCursor;
+									currentCached.baselineCursor = baselineCursor;
+									baselineCursor = undefined;
+									currentCached.pendingWrites.clear();
+									if (oldCursor) void Promise.resolve(oldCursor.release()).catch(() => {});
+								}
 								return currentCached;
 							}
 						}
@@ -5296,6 +5306,11 @@ export class WorkspaceSandboxService {
 							}
 							return undefined;
 						}
+						// Verify ownership and closed interval after the final await before committing this generation.
+						if (intervalChanged() || this.sourceBaselines.get(watchKey) !== currentCached) {
+							if (attempt < maxAttempts) continue;
+							return undefined;
+						}
 						original ??= LayeredMap.fork(new Map([...captured.entries].map(([name, item]) => [name, item.captured.info])));
 						liveOverlayCache ??= buildLiveOverlayCache(original, captured.snapshot, false, driver === "thinkfs");
 						const stored = this.storeSourceBaseline(watchKey, {
@@ -5314,10 +5329,8 @@ export class WorkspaceSandboxService {
 						baselineCursor = undefined;
 						thinkfsGeneration = undefined;
 						extendedShield = undefined;
-						committed = true;
 						return stored;
 					} finally {
-						if (!committed) restoreWrites();
 						thinkfsGeneration?.release();
 						if (baselineCursor) await Promise.resolve(baselineCursor.release()).catch(() => {});
 						if (extendedShield) await extendedShield.releaseOwner().catch(() => {});
@@ -5948,7 +5961,6 @@ export class WorkspaceSandboxService {
 			const preserveHardlinks = Boolean(options.preserveHardlinks) || !live;
 			let captured: WorkspaceCapturedVersions | undefined;
 			let original: ReadonlyMap<string, BigIntStats> | undefined;
-			let liveOverlayCache: LiveOverlayBaselineCache | undefined;
 			let sharedView: FilesystemReadView | undefined;
 			let thinkfsGeneration: ThinkfsBaselineGeneration | undefined;
 			let thinkfsProofCache: ThinkfsBaselineProofCache | undefined;
@@ -5967,80 +5979,102 @@ export class WorkspaceSandboxService {
 					thinkfsStoreDir: options.thinkfsStoreDir,
 				};
 				this.liveOverlayOptions.set(watchKey, liveOpts);
-				for (let handoff = 0; handoff < 2; handoff++) {
-					activeBaseline = await this.ensureLiveOverlayBaseline(sourceRoot, watchKey, liveDriver, liveOpts, options.signal);
-					options.signal?.throwIfAborted();
-					if (this.oversize !== prior) {
-						const postWarmupOversize = await this.checkOversize(
-							this.oversize,
-							sourceRoot,
-							configured.maxTreeBytes,
-							configured.maxTreeEntries,
-							configured.excludes,
-						);
-						if (postWarmupOversize) throw postWarmupOversize;
-					}
-					if (!activeBaseline) break;
-					thinkfsGeneration?.release();
-					thinkfsGeneration = activeBaseline.thinkfsGeneration?.retain();
-					if (branchCursor) {
-						const prevCursor = branchCursor;
-						branchCursor = undefined;
-						void Promise.resolve(prevCursor.release()).catch(() => {});
-					}
-					branchCursor = activeBaseline.baselineCursor
-						? versions.cloneObservationCursor(activeBaseline.baselineCursor)
+				const candidateBaseline = await this.ensureLiveOverlayBaseline(
+					sourceRoot,
+					watchKey,
+					liveDriver,
+					liveOpts,
+					options.signal,
+				);
+				options.signal?.throwIfAborted();
+				if (this.oversize !== prior) {
+					const postWarmupOversize = await this.checkOversize(
+						this.oversize,
+						sourceRoot,
+						configured.maxTreeBytes,
+						configured.maxTreeEntries,
+						configured.excludes,
+					);
+					if (postWarmupOversize) throw postWarmupOversize;
+				}
+				if (candidateBaseline && this.isLiveBaselineClean(watchKey, candidateBaseline, versions)) {
+					const gen = candidateBaseline.thinkfsGeneration?.retain();
+					const clonedCursor = candidateBaseline.baselineCursor
+						? versions.cloneObservationCursor(candidateBaseline.baselineCursor)
 						: undefined;
-					captured = activeBaseline.captured;
-					original = activeBaseline.original;
-					liveOverlayCache = activeBaseline.liveOverlayCache ??= buildLiveOverlayCache(
-						original,
-						captured.snapshot,
+					const candidateCache = (candidateBaseline.liveOverlayCache ??= buildLiveOverlayCache(
+						candidateBaseline.original,
+						candidateBaseline.captured.snapshot,
 						false,
 						liveDriver === "thinkfs",
-					);
-					thinkfsProofCache = activeBaseline.thinkfsProofCache;
-					if (preserveHardlinks) break;
-					const claimResult = await this.claimStagedLiveOverlay(
-						sourceRoot,
-						watchKey,
-						versions,
-						activeBaseline,
-						process.platform === "linux" && !!options.liveLower,
-						liveDriver,
-						options.signal,
-					);
-					if (claimResult?.kind === "claimed") {
-						const ownedLeases = claimResult.claimed.leases.move();
-						leases.defer(() => ownedLeases.dispose());
-						readyLive = claimResult.claimed;
-						break;
-					}
-					if (claimResult?.kind === "baseline_changed" && handoff === 0) continue;
-					const stillClean = this.isLiveBaselineClean(sourceRoot, watchKey, activeBaseline, versions);
-					if (!stillClean && handoff === 0) continue;
-					const fastLeases = new LeaseScope();
+					));
+					const stillFresh = () => this.isLiveBaselineClean(watchKey, candidateBaseline, versions);
+					let handoffValid = false;
 					try {
-						const fastMounted = await this.mountFastLiveOverlay(
-							sourceRoot,
-							{ captured, original, liveOverlayCache, baseline: activeBaseline, thinkfsGeneration },
-							{ ...options, driver: liveDriver },
-							fastLeases,
-							process.platform === "linux" && !!options.liveLower,
-							options.signal,
-							stillClean,
-						);
-						if (fastMounted) {
-							const ownedFast = fastLeases.move();
-							leases.defer(() => ownedFast.dispose());
-							readyLive = fastMounted;
+						if (preserveHardlinks) {
+							handoffValid = stillFresh();
+						} else {
+							const claimResult = await this.claimStagedLiveOverlay(
+								sourceRoot,
+								watchKey,
+								versions,
+								candidateBaseline,
+								process.platform === "linux" && !!options.liveLower,
+								liveDriver,
+								options.signal,
+							);
+							if (claimResult?.kind === "claimed") {
+								const ownedLeases = claimResult.claimed.leases.move();
+								leases.defer(() => ownedLeases.dispose());
+								readyLive = claimResult.claimed;
+								handoffValid = true;
+							} else if (claimResult?.kind !== "baseline_changed" && stillFresh()) {
+								const fastLeases = new LeaseScope();
+								try {
+									const fastMounted = await this.mountFastLiveOverlay(
+										sourceRoot,
+										{
+											captured: candidateBaseline.captured,
+											original: candidateBaseline.original,
+											liveOverlayCache: candidateCache,
+											baseline: candidateBaseline,
+											thinkfsGeneration: gen,
+										},
+										{ ...options, driver: liveDriver },
+										fastLeases,
+										process.platform === "linux" && !!options.liveLower,
+										options.signal,
+										true,
+										stillFresh,
+									);
+									if (fastMounted) {
+										const ownedFast = fastLeases.move();
+										leases.defer(() => ownedFast.dispose());
+										readyLive = fastMounted;
+										handoffValid = true;
+									}
+								} finally {
+									if (!readyLive) await fastLeases.dispose().catch(() => {});
+								}
+							}
+						}
+						if (handoffValid) {
+							activeBaseline = candidateBaseline;
+							captured = candidateBaseline.captured;
+							original = candidateBaseline.original;
+							thinkfsGeneration = gen;
+							thinkfsProofCache = candidateBaseline.thinkfsProofCache;
+							branchCursor = clonedCursor;
 						}
 					} finally {
-						if (!readyLive) await fastLeases.dispose().catch(() => {});
+						if (!handoffValid) {
+							gen?.release();
+							if (clonedCursor) void Promise.resolve(clonedCursor.release()).catch(() => {});
+						}
 					}
-					break;
 				}
-			} else {
+			}
+			if (!captured) {
 				const cachedBaseline = !nextDirectories && reuseWatcher ? this.sourceBaselines.get(watchKey) : undefined;
 				let baselinePools: ContentChunkPool[] | undefined;
 				let baselineCapturedAtMs: number | undefined;
@@ -6061,28 +6095,28 @@ export class WorkspaceSandboxService {
 					else if (token) await Promise.resolve(token.release()).catch(() => {});
 				};
 				let baselineScan: SourceBaselineScan = "full";
-				if (baselineUsable) {
-					const quickScan = this.classifyWatchedBaselineDelta(sourceRoot, cachedBaseline, versions, configured.excludes);
-					if (quickScan === "unchanged") {
-						baselineScan = "unchanged";
-					} else {
-						await acquireNextBaselineCursor();
-						const settledScan = this.classifyWatchedBaselineDelta(sourceRoot, cachedBaseline, versions, configured.excludes);
-						baselineScan =
-							settledScan ??
-							(await scanSourceBaselineChanges(sourceRoot, cachedBaseline.captured, cachedBaseline.capturedAtMs, options.signal));
-					}
+				const unchangedQuick =
+					baselineUsable &&
+					this.classifyWatchedBaselineDelta(sourceRoot, cachedBaseline, versions, configured.excludes) === "unchanged";
+				if (unchangedQuick) {
+					baselineScan = "unchanged";
 				} else {
 					await acquireNextBaselineCursor();
 				}
 				if (driver === "thinkfs") {
-					if (baselineUsable && baselineScan === "unchanged") {
+					if (unchangedQuick) {
 						thinkfsGeneration = cachedBaseline.thinkfsGeneration!.retain();
 						thinkfsProofCache = cachedBaseline.thinkfsProofCache!;
 					} else {
 						thinkfsGeneration = await this.thinkfsManager.syncBaseline(sourceRoot, options, options.signal);
 						options.signal?.throwIfAborted();
 					}
+				}
+				if (baselineUsable && !unchangedQuick) {
+					const settledScan = this.classifyWatchedBaselineDelta(sourceRoot, cachedBaseline, versions, configured.excludes);
+					baselineScan =
+						settledScan ??
+						(await scanSourceBaselineChanges(sourceRoot, cachedBaseline.captured, cachedBaseline.capturedAtMs, options.signal));
 				}
 				if (baselineUsable && baselineScan === "unchanged") {
 					for (const pool of cachedBaseline.pools) leases.defer(pool.retain());
@@ -6235,6 +6269,9 @@ export class WorkspaceSandboxService {
 					const orphan = nextBaselineCursor;
 					nextBaselineCursor = undefined;
 					void Promise.resolve(orphan.release()).catch(() => {});
+				}
+				if (activeBaseline?.baselineCursor) {
+					branchCursor = versions.cloneObservationCursor(activeBaseline.baselineCursor);
 				}
 			}
 			if (!captured) throw new Error("workspace snapshot exceeds configured limits");
@@ -8134,15 +8171,22 @@ async function preserveLiveOverlayMetadata(
 			}
 			const updates = new Map<bigint, BigIntStats>();
 			for (const ino of diff) {
+				const base = baseRowsSnapshot!.get(ino);
 				const cur = cache.rowsByIno.get(ino);
+				if (base === cur || (base && cur && base.source === cur.source)) continue;
 				const existing = branchRows.get(ino);
 				if (!cur || !existing) {
 					frozen = true;
 					return false;
 				}
 				if (existing.source === cur.source) continue;
-				if (branchLocalInos?.has(ino) && isRowSourceCurrent(existing.source, cur.source)) continue;
-				if (!sameFilesystemIdentity(existing.source, cur.source)) {
+				if (branchLocalInos?.has(ino)) {
+					if (isRowSourceCurrent(existing.source, cur.source)) continue;
+					if (!isRowSourceCurrent(cur.source, existing.source)) {
+						frozen = true;
+						return false;
+					}
+				} else if (!sameFilesystemIdentity(existing.source, cur.source)) {
 					frozen = true;
 					return false;
 				}
@@ -8152,8 +8196,6 @@ async function preserveLiveOverlayMetadata(
 				frozen = true;
 				return false;
 			}
-			baseRowsSnapshot = LayeredMap.fork(cache.rowsByIno);
-			syncedVersion = cache.atimeVersion;
 		}
 		frozen = true;
 		return true;
