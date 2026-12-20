@@ -2823,8 +2823,11 @@ export class WorkspaceSandboxService {
 		snapshot: WorkspaceExecutionSnapshot,
 	): WorldBranch<ToolSettlement> {
 		this.assertOpen();
+		const owned = immutableSandboxChanges.has(snapshot.changes)
+			? snapshot
+			: { ...snapshot, changes: ownSandboxChanges(snapshot.changes) };
 		return this.createBranch(
-			snapshot,
+			owned,
 			path.resolve(options.cwd),
 			options.action,
 			this.checkpoint(options.parentCheckpoint, options.cwd),
@@ -10644,11 +10647,12 @@ function sandboxChangeBytes(change: SandboxWorkspaceChange | undefined): number 
 		? 0
 		: contentMemory(change.before) + contentMemory(change.after);
 }
+const immutableSandboxChanges = new WeakSet<readonly SandboxWorkspaceChange[]>();
 /** Take ownership once, before cleanup or commit locks can yield to a retained caller reference. */
 function ownSandboxChanges(
 	changes: readonly SandboxWorkspaceChange[],
 	project = (name: string) => path.resolve(name),
-): SandboxWorkspaceChange[] {
+): readonly SandboxWorkspaceChange[] {
 	const result = new Map<string, SandboxWorkspaceChange>();
 	for (const change of changes) {
 		const key = filesystemPathKey(change.target);
@@ -10695,37 +10699,49 @@ function ownSandboxChanges(
 			accessMode: (previous.accessMode ?? 0) | (change.accessMode ?? 0),
 		} as SandboxWorkspaceChange);
 	}
-	return [...result.values()]
-		.map((change): SandboxWorkspaceChange => {
-			const target = {
-				root: project(change.root),
-				target: project(change.target),
-			};
-			if (change.kind === "directory") {
-				return {
+	let hasMutableBytes = false;
+	const owned = Object.freeze(
+		[...result.values()]
+			.map((change): SandboxWorkspaceChange => {
+				const target = {
+					root: project(change.root),
+					target: project(change.target),
+				};
+				if (change.kind === "directory") {
+					return Object.freeze({
+						...change,
+						...target,
+						before: change.before && Object.freeze({ ...change.before }),
+						after: change.after && Object.freeze({ ...change.after }),
+					});
+				}
+				if (change.kind === "symlink") {
+					return Object.freeze({
+						...change,
+						...target,
+						before: change.before && Object.freeze({ ...change.before }),
+						after: change.after && Object.freeze({ ...change.after }),
+					});
+				}
+				const mutation = projectFileMutation(change, project);
+				if (mutation.object) Object.freeze(mutation.object);
+				if (mutation.aliases) Object.freeze(mutation.aliases);
+				if (mutation.afterAliases) Object.freeze(mutation.afterAliases);
+				const before = ownContent(change.before);
+				const after = ownContent(change.after);
+				if (before instanceof Uint8Array || after instanceof Uint8Array) hasMutableBytes = true;
+				return Object.freeze({
 					...change,
 					...target,
-					before: change.before && { ...change.before },
-					after: change.after && { ...change.after },
-				};
-			}
-			if (change.kind === "symlink") {
-				return {
-					...change,
-					...target,
-					before: change.before && { ...change.before },
-					after: change.after && { ...change.after },
-				};
-			}
-			return {
-				...change,
-				...target,
-				...projectFileMutation(change, project),
-				before: ownContent(change.before),
-				after: ownContent(change.after),
-			};
-		})
-		.sort((left, right) => filesystemPathKey(left.target).localeCompare(filesystemPathKey(right.target)));
+					...mutation,
+					before,
+					after,
+				});
+			})
+			.sort((left, right) => filesystemPathKey(left.target).localeCompare(filesystemPathKey(right.target))),
+	);
+	if (!hasMutableBytes) immutableSandboxChanges.add(owned);
+	return owned;
 }
 async function replaceSymlink(linkTarget: string, target: string): Promise<void> {
 	const temporary = path.join(path.dirname(target), `${SANDBOX_STAGING_FILE_PREFIX}${randomUUID()}.lnk`);
