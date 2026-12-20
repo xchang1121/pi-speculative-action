@@ -3581,8 +3581,12 @@ export class WorkspaceSandboxService {
 							if (retain) directoryBytes += bytes;
 							inputs.set(change.target, { names: retain ? names : undefined });
 						}
-						await view.verify();
-						assertRootBindings();
+						try {
+							await view.verify();
+							assertRootBindings();
+						} catch (error) {
+							throw effectCommitFailure(error, hasTransactionSideEffects() ? "poisoned" : "recoverable");
+						}
 						committed = true;
 					} catch (error) {
 						inputs?.clear();
