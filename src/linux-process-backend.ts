@@ -550,6 +550,7 @@ interface SessionWriter {
 	descendants?: readonly SessionWriter[];
 	observed?: ReadonlyMap<string, WorkspaceObservedAccess>;
 	evidence?: DynamicDependencyCertificate;
+	evidenceOrigins?: ReadonlyMap<string, string>;
 	observation?: ExecutionObservation;
 	ownershipReady?: Promise<void>;
 }
@@ -3797,9 +3798,9 @@ export class LinuxProcessReuseBackend {
 								classifyObservedSpecialPath(target, processCfg, false)
 							)
 								return undefined;
-							const priv = resolvePrivateOverlay(session.kernelMountNs.mounts, target);
-							if (priv && priv.relative !== "") return undefined;
-							let isPrivateMountRoot = Boolean(priv && priv.relative === "");
+							const mount = resolveSessionMount(session.kernelMountNs.mounts, target);
+							if (mount?.kind === "private" && target !== mount.mountPath) return undefined;
+							let isPrivateMountRoot = mount?.kind === "private" && target === mount.mountPath;
 							const allFields = fields ?? FILESYSTEM_OBSERVATION_FIELDS;
 							const compareFields = allFields.filter((f) => f !== "atimeNs");
 							const expected = allFields.includes("atimeNs") ? nonAtimeDigest : digest;
@@ -3829,9 +3830,9 @@ export class LinuxProcessReuseBackend {
 									classifyObservedSpecialPath(canonical, processCfg, false)
 								)
 									return undefined;
-								const canonPriv = resolvePrivateOverlay(session.kernelMountNs.mounts, canonical);
-								if (canonPriv && canonPriv.relative !== "") return undefined;
-								if (canonPriv && canonPriv.relative === "") {
+								const canonMount = resolveSessionMount(session.kernelMountNs.mounts, canonical);
+								if (canonMount?.kind === "private" && canonical !== canonMount.mountPath) return undefined;
+								if (canonMount?.kind === "private" && canonical === canonMount.mountPath) {
 									if (!compareFields.includes("ctimeNs")) return undefined;
 									isPrivateMountRoot = true;
 								}
@@ -4820,6 +4821,7 @@ export class LinuxProcessReuseBackend {
 								sources.flatMap((child) => child.evidence ?? []),
 								privateBefore,
 								delta.resolvedTargets,
+								collectWriterDependencyOrigins(sources),
 							);
 							if (evidence.incompleteReasons.length) {
 								this.setError(session, `evidence:${evidence.incompleteReasons.join(",")}`);
@@ -4922,6 +4924,7 @@ export class LinuxProcessReuseBackend {
 									own.observation = structuralObservation;
 								else if (outlet || transferable) {
 									own.evidence = dependencyCertificate;
+									own.evidenceOrigins = evidence.dependencyOrigins;
 									const journals = tail.index ? tail.index.byPid.values() : tail.records.map((file) => file.lines);
 									for (const lines of journals)
 										for (const line of lines)
@@ -6049,6 +6052,7 @@ async function sealSessionEvidence(
 			writers.flatMap((writer) => writer.evidence ?? []),
 			undefined,
 			capture.resolvedTargets,
+			collectWriterDependencyOrigins(writers),
 		);
 		const retryableCoverage = Boolean(session.workspace.processCoverage?.plan());
 		for (const reason of evidence.incompleteReasons) {
@@ -6117,6 +6121,26 @@ async function rememberLiveWorkspaceFiles(
 		signal,
 	);
 }
+function collectWriterDependencyOrigins(writers: readonly SessionWriter[]): Map<string, string> {
+	const merged = new Map<string, string>();
+	const put = (id: string, tag: string) => {
+		const prev = merged.get(id);
+		if (!prev) merged.set(id, tag);
+		else if (!prev.split("+").includes(tag)) merged.set(id, `${prev}+${tag}`);
+	};
+	for (const writer of writers) {
+		if (!writer.evidence) continue;
+		for (const dep of writer.evidence.dependencies) {
+			const id = dynamicDependencyIdentity(dep);
+			if (writer.replayed) put(id, "replayed_child");
+			else {
+				const base = writer.evidenceOrigins?.get(id) ?? "direct";
+				put(id, base.startsWith("child:") || base.startsWith("replayed_child") ? base : `child:${base}`);
+			}
+		}
+	}
+	return merged;
+}
 async function captureDependencies(
 	session: ActiveSession,
 	snapshot: WorkspaceStructureSnapshot,
@@ -6126,6 +6150,7 @@ async function captureDependencies(
 	runs: readonly DynamicDependencyCertificate[] = [],
 	privateBefore?: PrivatePrestate,
 	resolvedTargets?: ReadonlyMap<string, WorkspaceResolvedTarget>,
+	childOrigins?: ReadonlyMap<string, string>,
 ) {
 	if (!effects.complete) throw new Error(`workspace effects are incomplete: ${effects.reason}`);
 	await using privateReads = FilesystemReadView.ambient();
@@ -7176,7 +7201,15 @@ async function captureDependencies(
 	}
 	for (const [target, dependency] of external.before) add(dependency, `external_write:${target}`);
 	const rebased = (
-		await mapFilesystem([...new Set(runs.flatMap((run) => run.dependencies))], atStart)
+		await mapFilesystem(
+			[...new Set(runs.flatMap((run) => run.dependencies))],
+			async (dep) => {
+				const inherited = childOrigins?.get(dynamicDependencyIdentity(dep));
+				const result = await atStart(dep);
+				if (result && inherited) noteOrigin(result, inherited);
+				return result;
+			},
+		)
 	).flatMap((dependency) => dependency ?? (add(undefined, "start_state_unavailable"), []));
 	const rebasedIdentities = new Set(rebased.map(dynamicDependencyIdentity));
 	const accepted = acceptedReplayTaints();
@@ -7226,10 +7259,15 @@ async function captureDependencies(
 	complete &&= runs.every((run) => run.complete);
 	for (const dependency of rebased) add(dependency);
 	await hostReads.verify();
+	const finalDependencies = Object.freeze([...dependencies.values()].flatMap((value) => value ?? []));
+	for (const dep of finalDependencies) {
+		const id = dynamicDependencyIdentity(dep);
+		if (!dependencyOrigins.has(id)) dependencyOrigins.set(id, "direct");
+	}
 	return {
 		complete: complete && incompleteReasons.size === 0,
 		sourceComplete,
-		dependencies: Object.freeze([...dependencies.values()].flatMap((value) => value ?? [])),
+		dependencies: finalDependencies,
 		taints: Object.freeze([...taints]),
 		incompleteReasons: [...incompleteReasons],
 		dependencyOrigins,

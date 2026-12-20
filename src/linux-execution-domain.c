@@ -420,7 +420,7 @@ static __always_inline int apply_stat_projection(__u64 owner, struct pi_stat_fie
   }
   return 0;
 }
-static __always_inline void project_stat_result(__u64 owner, unsigned long number,
+static __always_inline long project_stat_result(__u64 owner, unsigned long number,
                                                 unsigned char *bytes, void *user_addr) {
   struct pi_stat_fields f = {};
   if (number == __NR_statx) {
@@ -442,7 +442,7 @@ static __always_inline void project_stat_result(__u64 owner, unsigned long numbe
     f.ctime_sec = sx->stx_ctime.tv_sec;
     f.ctime_nsec = sx->stx_ctime.tv_nsec;
     if (!apply_stat_projection(owner, &f))
-      return;
+      return 0;
     sx->stx_dev_major = pi_dev_major(f.dev);
     sx->stx_dev_minor = pi_dev_minor(f.dev);
     sx->stx_ino = f.ino;
@@ -461,8 +461,7 @@ static __always_inline void project_stat_result(__u64 owner, unsigned long numbe
     sx->stx_mtime.tv_nsec = f.mtime_nsec;
     sx->stx_ctime.tv_sec = f.ctime_sec;
     sx->stx_ctime.tv_nsec = f.ctime_nsec;
-    (void)bpf_probe_write_user(user_addr, bytes, sizeof(*sx));
-    return;
+    return bpf_probe_write_user(user_addr, bytes, sizeof(*sx));
   }
   struct pi_linux_stat *s = (struct pi_linux_stat *)bytes;
   f.dev = s->st_dev;
@@ -482,7 +481,7 @@ static __always_inline void project_stat_result(__u64 owner, unsigned long numbe
   f.ctime_sec = s->st_ctime_sec;
   f.ctime_nsec = (__u32)s->st_ctime_nsec;
   if (!apply_stat_projection(owner, &f))
-    return;
+    return 0;
   s->st_dev = f.dev;
   s->st_ino = f.ino;
   s->st_nlink = f.nlink;
@@ -499,7 +498,7 @@ static __always_inline void project_stat_result(__u64 owner, unsigned long numbe
   s->st_mtime_nsec = (__s64)f.mtime_nsec;
   s->st_ctime_sec = f.ctime_sec;
   s->st_ctime_nsec = (__s64)f.ctime_nsec;
-  (void)bpf_probe_write_user(user_addr, bytes, sizeof(*s));
+  return bpf_probe_write_user(user_addr, bytes, sizeof(*s));
 }
 struct linux_binprm {
   const char *filename;
@@ -1518,7 +1517,7 @@ int metadata_return(struct bpf_raw_tracepoint_args *context) {
   else if (result->size) {
     event->error = bpf_probe_read_user(result->bytes, result->size, (void *)result->address);
     if (!event->error && metadata_number(number))
-      project_stat_result(owner, number, result->bytes, (void *)result->address);
+      event->error = project_stat_result(owner, number, result->bytes, (void *)result->address);
   }
   metadata_emit(event, state);
   bpf_map_delete_elem(&metadata_calls, &pid);
