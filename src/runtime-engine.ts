@@ -1207,11 +1207,15 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					return AbortSignal.any([signal, waitAbort.signal]);
 				})();
 				const waiting = await (async () => {
-					try {
-						return await waitForCompletion(
+					const joinCompletion = () =>
+						waitForCompletion(
 							entry.join ? entry.join(entry.work.completion, waitSignal) : entry.work.completion,
 							waitSignal,
 						);
+					try {
+						return await (actor && entry.work.execution.status === "running"
+							? withForegroundPriority(joinCompletion)
+							: joinCompletion());
 					} finally {
 						if (budgetTimer !== undefined) clearTimeout(budgetTimer);
 						if (timingListener) entry.processTimingListeners?.delete(timingListener);

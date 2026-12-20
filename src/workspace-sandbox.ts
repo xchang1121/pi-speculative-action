@@ -2895,11 +2895,17 @@ export class WorkspaceSandboxService {
 						// Nothing has moved yet: every target is checked at this one moment, over one walk of the directories they share.
 						const capture = sharedWalk((target) => captureFilesystemEntry(target, undefined, view));
 						await mapFilesystem(changes, (change) => assertCommitTarget(change, capture));
+						let changesByTarget: Map<string, SandboxWorkspaceChange> | undefined;
 						for (const change of changes)
 							if (isSandboxFileChange(change) && change.object) {
 								const reference = change.object;
 								const key = `${Number(reference.before)}:${reference.path}`;
-								const source = changes.find((candidate) => candidate.target === reference.path);
+								if (!changesByTarget) {
+									changesByTarget = new Map();
+									for (const candidate of changes)
+										if (!changesByTarget.has(candidate.target)) changesByTarget.set(candidate.target, candidate);
+								}
+								const source = changesByTarget.get(reference.path);
 								if (
 									!source ||
 									!isSandboxFileChange(source) ||
@@ -7960,7 +7966,7 @@ async function createWorkspaceTransactionDriver(
 							entry?.kind === "file" &&
 							(!current?.identity || statChangeDigest(current.identity) !== entry.changeDigest)
 						)
-							return (firstFailure = `overlapping_workspace_write:${relativePath}`);
+							return (firstFailure = `overlapping_workspace_write:after:${relativePath}`);
 						return {
 							relativePath,
 							...(previous ? { before: previous.content, beforeMode: previous.mode } : {}),
@@ -8234,7 +8240,7 @@ async function createWorkspaceTransactionDriver(
 						hitsNamingState(wBefore, ownNamingState) ||
 						hitsNamingState(wAfter, ownNamingState)
 					)
-						return incomplete(`overlapping_workspace_write:${raw}`);
+						return incomplete(`overlapping_workspace_write:naming:${raw}`);
 					if (wBefore.resolved !== undefined) canonicalWritten.add(wBefore.resolved);
 					if (wAfter.resolved !== undefined) canonicalWritten.add(wAfter.resolved);
 					for (const comp of wBefore.traversed) ownWriteTraversed.add(comp);
@@ -8283,7 +8289,7 @@ async function createWorkspaceTransactionDriver(
 		if (hasOwnedWrites && !owned.skipContent) {
 			for (const resource of projectedNames) {
 				if (Math.floor(after.entries.get(resource)?.changeTimeMs ?? -Infinity) > owned.endedAt)
-					return incomplete(`overlapping_workspace_write:${resource}`);
+					return incomplete(`overlapping_workspace_write:late:${resource}`);
 			}
 		}
 		const pathDeadlines = new Map<string, number>();
@@ -8373,7 +8379,7 @@ async function createWorkspaceTransactionDriver(
 		if (hasOwnedWrites && !owned.skipContent) {
 			for (const target of new Set([...canonicalWritten, ...projectedNames, ...ownWriteTraversed])) {
 				if (!expandTargetWithAliases(target, capturedAt, pathDeadlines))
-					return incomplete(`overlapping_workspace_write:${target}`);
+					return incomplete(`overlapping_workspace_write:alias:${target}`);
 			}
 			for (const dir of ownDirs) recordDeadline(directoryDeadlines, dir, capturedAt);
 		}
