@@ -701,7 +701,7 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 		}
 		retired.set(id, materialize(record, processReuse));
 	};
-	const fail = (error: unknown): never => {
+	const reset = () => {
 		journal.length = 0;
 		releaseAccounting();
 		unsupportedCalls.clear();
@@ -715,9 +715,13 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 		seenMissingLinksByPid.clear();
 		executing.clear();
 		inputs.clear();
+		pins.clear();
 		inputFrames.clear();
 		pendingBatches.length = 0;
 		pendingFrames = undefined;
+	};
+	const fail = (error: unknown): never => {
+		reset();
 		throw (failure = error instanceof Error ? error : new Error(String(error)));
 	};
 	const append = (
@@ -1154,19 +1158,7 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 			}
 		},
 		clear() {
-			journal.length = 0;
-			releaseAccounting();
-			unsupportedCalls.clear();
-			calls.clear();
-			deferred.clear();
-			seenStatsByPid.clear();
-			seenLinksByPid.clear();
-			executing.clear();
-			inputs.clear();
-			pins.clear();
-			inputFrames.clear();
-			pendingBatches.length = 0;
-			pendingFrames = undefined;
+			reset();
 		},
 	};
 	traceRecordFinalizer.register(api, accounting);

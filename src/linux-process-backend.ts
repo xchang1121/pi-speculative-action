@@ -2372,14 +2372,26 @@ export class LinuxProcessReuseBackend {
 		},
 	): Promise<LinuxProcessSession> {
 		return this.withProducer(async (): Promise<LinuxProcessSession> => {
-			const { session, ready, readyAt, controller } = await this.allocateSession(input);
+			const externalSignal = input.signal;
+			const takeInputs = input.takeInputs;
+			const allocated = await this.allocateSession(input);
+			return this.createSession(allocated, externalSignal, takeInputs);
+		});
+	}
+	private createSession(
+		allocated: Awaited<ReturnType<LinuxProcessReuseBackend["allocateSession"]>>,
+		externalSignal: AbortSignal | undefined,
+		takeInputs: (() => ResourceObjectInputs | undefined) | undefined,
+	): LinuxProcessSession {
+		const { session, ready, readyAt, controller } = allocated;
 			type SessionPhase =
 				| { readonly kind: "idle" }
 				| { readonly kind: "active"; readonly boundary: "tool" | "operation" }
 				| {
 						readonly kind: "sealing";
 						readonly promise: Promise<readonly SandboxWorkspaceChange[]>;
-				  };
+				  }
+				| { readonly kind: "closed" };
 			let phase: SessionPhase = { kind: "idle" };
 			this.producers++;
 			const setAdmission = (next: SessionAdmissionState) => {
@@ -2401,6 +2413,7 @@ export class LinuxProcessReuseBackend {
 				if (
 					session.lifecycle.sealed ||
 					phase.kind === "sealing" ||
+					phase.kind === "closed" ||
 					(phase.kind === "active" && (phase.boundary === "operation" || phase.boundary !== kind))
 				)
 					return Promise.reject(new Error("process session execution boundary is already consumed"));
@@ -2517,7 +2530,8 @@ export class LinuxProcessReuseBackend {
 			const clearExecutionState = () => {
 				// Release execution-time trace journals, workspace snapshots, and walk caches once execution ends;
 				// post-seal validation only reads topLevelEvidence, incompleteReasons, sourceMounts, and hostReads.
-				session.metadata.clear();
+				takeInputs = undefined;
+				session.metadata?.clear();
 				if (session.sealing.capture)
 					void session.sealing.capture.then((d) => {
 						if (d.complete) d.release?.();
@@ -2530,12 +2544,12 @@ export class LinuxProcessReuseBackend {
 				session.pendingCertificates.clear();
 				session.rootProbe = undefined;
 				session.outputs.nested.clear();
-				for (const writer of session.ownWriters) session.writers.delete(writer);
+				for (const writer of session.ownWriters) session.writers?.delete(writer);
 				session.ownWriters.length = 0;
 				session.writersByPid.clear();
 			};
 			const publishBackgroundInputs = (files: ResourceObjectInputs): boolean => {
-				const owned = input.takeInputs?.();
+				const owned = takeInputs?.();
 				if (!owned) return false;
 				this.add(session, "fileInputHits", files.hits);
 				const publishSignal = this.actorPublicationController.signal;
@@ -2578,6 +2592,7 @@ export class LinuxProcessReuseBackend {
 				);
 			};
 			const seal = (_changes: readonly SandboxWorkspaceChange[] = []) => {
+				if (phase.kind === "closed") return Promise.reject(new Error("Linux process session is closed"));
 				if (phase.kind !== "sealing") {
 					phase = {
 						kind: "sealing",
@@ -2718,13 +2733,15 @@ export class LinuxProcessReuseBackend {
 				},
 				close: () =>
 					session.lifecycle.close(async () => {
-						const aborted = Boolean(input.signal?.aborted || controller.signal.aborted);
+						const aborted = Boolean(externalSignal?.aborted || controller.signal.aborted);
 						controller.abort(new Error("Linux process session closed"));
 						if (aborted) session.domain.kill();
 						try {
 							if (!aborted && phase.kind === "active") {
 								await seal([]).catch(() => undefined);
-							} else if (phase.kind !== "sealing") {
+							} else if (phase.kind === "sealing") {
+								await phase.promise.catch(() => undefined);
+							} else {
 								session.draining = true;
 								this.wakeBackgroundTurns();
 								await session.lifecycle.drain();
@@ -2737,6 +2754,7 @@ export class LinuxProcessReuseBackend {
 								clearExecutionState();
 							}
 						} finally {
+							phase = { kind: "closed" };
 							session.stopLiveWatch?.();
 							session.stopLiveWatch = undefined;
 							session.onConsumerRefsHandler = undefined;
@@ -2744,6 +2762,17 @@ export class LinuxProcessReuseBackend {
 							try {
 								await session.resources.dispose();
 							} finally {
+								// Detach disposed execution-time objects so settled cached branches retain only delivery proofs.
+								const mutable = session as Record<string, unknown>;
+								mutable.workspace = undefined;
+								mutable.metadata = undefined;
+								mutable.domain = undefined;
+								mutable.resources = undefined;
+								mutable.writers = undefined;
+								mutable.projection = undefined;
+								mutable.kernelMountNs = undefined;
+								mutable.invocation = undefined;
+								mutable.nestedProducer = undefined;
 								session.resolveExternalReleased();
 								this.producers--;
 							}
@@ -2752,6 +2781,7 @@ export class LinuxProcessReuseBackend {
 				dispose: async () => {
 					this.untrackReplayedCommandConsumer(session);
 					session.invalidateReplayedCommand = undefined;
+					session.onUnadoptable = undefined;
 					setAdmission({ kind: "disposed" });
 					validateController.abort();
 					try {
@@ -2766,7 +2796,6 @@ export class LinuxProcessReuseBackend {
 				},
 			};
 			return result;
-		});
 	}
 	private async allocateSession(input: Parameters<LinuxProcessReuseBackend["open"]>[0]) {
 		if (this.disposal) throw new Error("Linux process backend is disposed");

@@ -1850,8 +1850,14 @@ function createWorkspaceObservation(
 				await disposal;
 				throw new Error("workspace transaction driver is disposed");
 			},
-			dispose: () =>
-				(disposal ??= transactionDriver?.then((driver) => driver.dispose()) ?? Promise.resolve()),
+			dispose: () => {
+				if (!disposal) {
+					const pending = transactionDriver;
+					transactionDriver = undefined;
+					disposal = pending ? pending.then((driver) => driver.dispose()) : Promise.resolve();
+				}
+				return disposal;
+			},
 		},
 		sourceChanges,
 		observationExcludes: speculativeConfig().filesystem.excludes,
@@ -2090,8 +2096,9 @@ function walkWorkspaceSnapshotPath(
 	snapshot: WorkspaceStructureSnapshot,
 	rawPath: string,
 	followFinal: boolean,
-	sandboxRoot: string,
-	sourceRoot: string,
+	sandboxNorm: string,
+	sourceNorm: string,
+	maxDepth: number,
 ): {
 	readonly visited: readonly string[];
 	/** Every traversed component whose symlink binding affects resolution (all non-final components, plus final when followed). */
@@ -2101,10 +2108,6 @@ function walkWorkspaceSnapshotPath(
 	readonly resolved?: string;
 	readonly unprovable?: true;
 } {
-	const maxDepth = speculativeConfig().filesystem.maxSymlinkDepth;
-	const trimRoot = (root: string) => (root.length > 1 && root.endsWith("/") ? root.slice(0, -1) : root);
-	const sandboxNorm = trimRoot(slash(sandboxRoot));
-	const sourceNorm = trimRoot(slash(sourceRoot));
 	const toRel = (abs: string): string | undefined => {
 		if (abs === sandboxNorm || abs === sourceNorm) return "";
 		if (abs.startsWith(`${sandboxNorm}/`)) return abs.slice(sandboxNorm.length + 1);
@@ -7805,8 +7808,10 @@ async function createWorkspaceTransactionDriver(
 			poisonReason = `workspace_transaction_clock:${errorMessage(error)}`;
 		}
 	}
+	let disposed = false;
 	const begin = (options?: { readonly enclosing?: boolean; readonly owner?: string }): Promise<WorkspaceTransactionCapture> =>
 		lock.serialize(async () => {
+			if (disposed) throw new Error("workspace transaction driver is disposed");
 			const enclosing = options?.enclosing === true;
 			const owner = options?.owner;
 			const overlapped = active.size > 0;
@@ -8077,22 +8082,12 @@ async function createWorkspaceTransactionDriver(
 		}
 		const owned = await ownership!().catch(() => undefined);
 		if (!owned) return incomplete("overlapping_workspace_transaction");
-		const walkedBeforeCache = new Map<string, ReturnType<typeof walkWorkspaceSnapshotPath>>();
-		const walkedAfterCache = new Map<string, ReturnType<typeof walkWorkspaceSnapshotPath>>();
-		const walkEndpoint = (
-			snapshot: WorkspaceStructureSnapshot,
-			cache: Map<string, ReturnType<typeof walkWorkspaceSnapshotPath>>,
-			raw: string,
-			followFinal: boolean,
-		) => {
-			const key = `${followFinal ? 1 : 0}\0${raw}`;
-			let result = cache.get(key);
-			if (!result) {
-				result = walkWorkspaceSnapshotPath(snapshot, raw, followFinal, workspace.sandboxRoot, workspace.sourceRoot);
-				cache.set(key, result);
-			}
-			return result;
-		};
+		const trimRoot = (root: string) => (root.length > 1 && root.endsWith("/") ? root.slice(0, -1) : root);
+		const sandboxNorm = trimRoot(slash(workspace.sandboxRoot));
+		const sourceNorm = trimRoot(slash(workspace.sourceRoot));
+		const maxSymlinkDepth = speculativeConfig().filesystem.maxSymlinkDepth;
+		const walkEndpoint = (snapshot: WorkspaceStructureSnapshot, raw: string, followFinal: boolean) =>
+			walkWorkspaceSnapshotPath(snapshot, raw, followFinal, sandboxNorm, sourceNorm, maxSymlinkDepth);
 		const recordDeadline = (map: Map<string, number>, key: string, deadline: number) => {
 			const prev = map.get(key);
 			if (prev === undefined || deadline > prev) map.set(key, deadline);
@@ -8153,8 +8148,8 @@ async function createWorkspaceTransactionDriver(
 				if (!write.naming) continue;
 				const resolvedSlots: string[][] = [];
 				for (const op of write.operands) {
-					const wBefore = walkEndpoint(before, walkedBeforeCache, op.path, op.followFinal);
-					const wAfter = walkEndpoint(after, walkedAfterCache, op.path, op.followFinal);
+					const wBefore = walkEndpoint(before, op.path, op.followFinal);
+					const wAfter = walkEndpoint(after, op.path, op.followFinal);
 					if (
 						wBefore.unprovable ||
 						wAfter.unprovable ||
@@ -8256,8 +8251,8 @@ async function createWorkspaceTransactionDriver(
 		for (const write of owned.writes) {
 			if (!write.unlinked && write.naming !== "rename") continue;
 			for (const op of write.operands) {
-				const wB = walkEndpoint(before, walkedBeforeCache, op.path, op.followFinal);
-				const wA = walkEndpoint(after, walkedAfterCache, op.path, op.followFinal);
+				const wB = walkEndpoint(before, op.path, op.followFinal);
+				const wA = walkEndpoint(after, op.path, op.followFinal);
 				if (
 					wB.unprovable ||
 					wA.unprovable ||
@@ -8286,6 +8281,7 @@ async function createWorkspaceTransactionDriver(
 			followFinal: boolean,
 			resolution: ObservedResolution | undefined,
 			state: Exclude<IntervalNamingState, { readonly unprovable: true }>,
+			knownAfter?: ReturnType<typeof walkWorkspaceSnapshotPath>,
 		): WorkspaceResolvedTarget | undefined => {
 			if (
 				!unlinkComplete ||
@@ -8294,7 +8290,7 @@ async function createWorkspaceTransactionDriver(
 				(resolution.path === undefined && resolution.object === undefined)
 			)
 				return undefined;
-			const wA = walkEndpoint(after, walkedAfterCache, raw, followFinal);
+			const wA = knownAfter ?? walkEndpoint(after, raw, followFinal);
 			if (wA.unprovable || wA.resolved === undefined) return undefined;
 			if (state.dirRenamed.size > 0 && wA.traversedNonFinal.some((d) => state.dirRenamed.has(d))) return undefined;
 			const baselineLookups = new Set<string>();
@@ -8320,8 +8316,8 @@ async function createWorkspaceTransactionDriver(
 					(before.entries.get(target)?.kind === "symlink" || after.entries.get(target)?.kind === "symlink"))
 			)
 				return undefined;
-			const wTB = walkEndpoint(before, walkedBeforeCache, target, false);
-			const wTA = walkEndpoint(after, walkedAfterCache, target, false);
+			const wTB = walkEndpoint(before, target, false);
+			const wTA = walkEndpoint(after, target, false);
 			if (
 				wTB.unprovable ||
 				wTA.unprovable ||
@@ -8358,29 +8354,29 @@ async function createWorkspaceTransactionDriver(
 		) {
 			let inputsSafe = true;
 			if (ownNamingState.symlinkMutated.size > 0 || ownNamingState.dirRenamed.size > 0 || changedSymlinks.size > 0) {
-				const checkObserved = (raw: string, followFinal: boolean) => {
-					const wBefore = walkEndpoint(before, walkedBeforeCache, raw, followFinal);
-					const wAfter = walkEndpoint(after, walkedAfterCache, raw, followFinal);
-					return (
+				const verifyObserved = (raw: string, followFinal: boolean, resolution: ObservedResolution | undefined) => {
+					const wBefore = walkEndpoint(before, raw, followFinal);
+					const wAfter = walkEndpoint(after, raw, followFinal);
+					if (
 						!wBefore.unprovable &&
 						!wAfter.unprovable &&
 						!hitsNamingState(wBefore, ownNamingState) &&
 						!hitsNamingState(wAfter, ownNamingState)
-					);
+					)
+						return true;
+					return Boolean(proveMutatedPath(raw, followFinal, resolution, ownNamingState, wAfter));
 				};
 				for (const [raw, access] of owned.observed) {
 					if (
 						(access.noFollowAt !== undefined || access.dirNoFollowAt !== undefined) &&
-						!checkObserved(raw, false) &&
-						!proveMutatedPath(raw, false, access.noFollowResolution, ownNamingState)
+						!verifyObserved(raw, false, access.noFollowResolution)
 					) {
 						inputsSafe = false;
 						break;
 					}
 					if (
 						(access.followAt !== undefined || access.dirFollowAt !== undefined) &&
-						!checkObserved(raw, true) &&
-						!proveMutatedPath(raw, true, access.followResolution, ownNamingState)
+						!verifyObserved(raw, true, access.followResolution)
 					) {
 						inputsSafe = false;
 						break;
@@ -8396,8 +8392,8 @@ async function createWorkspaceTransactionDriver(
 			for (const write of owned.writes) {
 				for (const op of write.operands) {
 					const { path: raw, followFinal } = op;
-					const wBefore = walkEndpoint(before, walkedBeforeCache, raw, followFinal);
-					const wAfter = walkEndpoint(after, walkedAfterCache, raw, followFinal);
+					const wBefore = walkEndpoint(before, raw, followFinal);
+					const wAfter = walkEndpoint(after, raw, followFinal);
 					if (
 						wBefore.unprovable ||
 						wAfter.unprovable ||
@@ -8413,6 +8409,7 @@ async function createWorkspaceTransactionDriver(
 										...(op.targetObject !== undefined ? { object: op.targetObject } : {}),
 									},
 									ownNamingState,
+									wAfter,
 								)
 							: undefined;
 						if (!proven) return incomplete(`overlapping_workspace_write:naming:${raw}`);
@@ -8490,16 +8487,17 @@ async function createWorkspaceTransactionDriver(
 					pathAt?: number,
 					dirAt?: number,
 				): boolean => {
-					const walked = walkEndpoint(before, walkedBeforeCache, raw, followFinal);
+					const walked = walkEndpoint(before, raw, followFinal);
 					if (walked.unprovable || hitsNamingState(walked, ownNamingState)) {
+						const wAfter = walkEndpoint(after, raw, followFinal);
 						const proven = proveMutatedPath(
 							raw,
 							followFinal,
 							followFinal ? access.followResolution : access.noFollowResolution,
 							ownNamingState,
+							wAfter,
 						);
 						if (!proven) return false;
-						const wAfter = walkEndpoint(after, walkedAfterCache, raw, followFinal);
 						for (const visited of [...walked.visited, ...wAfter.visited, ...workspaceAncestors(proven.target)]) {
 							if (pathAt !== undefined) recordDeadline(observedMap, visited, pathAt);
 							if (dirAt !== undefined) recordDeadline(observedMap, visited, dirAt);
@@ -8602,8 +8600,8 @@ async function createWorkspaceTransactionDriver(
 				if (combinedNamingState.unprovable) return true;
 				for (const write of foreignWrites) {
 					for (const op of write.operands) {
-						const wBefore = walkEndpoint(before, walkedBeforeCache, op.path, op.followFinal);
-						const wAfter = walkEndpoint(after, walkedAfterCache, op.path, op.followFinal);
+						const wBefore = walkEndpoint(before, op.path, op.followFinal);
+						const wAfter = walkEndpoint(after, op.path, op.followFinal);
 						if (
 							wBefore.unprovable ||
 							wAfter.unprovable ||
@@ -8759,6 +8757,7 @@ async function createWorkspaceTransactionDriver(
 		});
 	const dispose = (): Promise<void> =>
 		lock.serialize(async () => {
+			disposed = true;
 			for (const capture of active) {
 				capture.status = "contaminated";
 				capture.retainedVersions.clear();
@@ -8767,6 +8766,11 @@ async function createWorkspaceTransactionDriver(
 			verifiedVersions.clear();
 			inflightVerifiedReads.clear();
 			verifiedVersionBytes = 0;
+			versions = {
+				snapshot: Object.freeze({ root: sandboxRoot, entries: new Map(), complete: false }),
+				files: new Map(),
+				deferred: new Set(),
+			};
 			const closingClock = clock;
 			clock = undefined;
 			await closingClock?.handle.close();
