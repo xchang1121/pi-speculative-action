@@ -1982,6 +1982,8 @@ export class ProvenanceCertificateStore {
 					}
 				}
 				const pub = this.publication.getStore();
+				if (pub && (!pub.active || pub.failed || !database.isTransaction))
+					throw new Error("publication transaction already aborted");
 				try {
 					return publish(database);
 				} catch (error) {
