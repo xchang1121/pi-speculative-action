@@ -1300,11 +1300,6 @@ export interface TraceTailIndex {
 	readonly parents: ReadonlyMap<number, number>;
 	readonly replaced: ReadonlySet<number>;
 }
-export type TraceActiveDeltaKind = "liveStats" | "metadataChanged" | "reads" | "listings";
-export interface TraceActiveDelta {
-	readonly pending: Set<string>;
-	close(): void;
-}
 export interface TraceTail extends AsyncDisposable {
 	readonly version: number;
 	readonly writes: readonly TracedWrite[];
@@ -1319,8 +1314,6 @@ export interface TraceTail extends AsyncDisposable {
 	readonly readPaths?: ReadonlySet<string>;
 	readonly listedPaths?: ReadonlySet<string>;
 	readonly writtenPaths?: ReadonlySet<string>;
-	/** Subscribe to incremental additions to a live active set; seeded once with current active keys and pruned on revocation. */
-	openActiveDelta?(kind: TraceActiveDeltaKind): TraceActiveDelta;
 	readonly records: readonly TraceFile[];
 	readonly index?: TraceTailIndex;
 	journal(pid: number): readonly BinaryRecord[] | undefined;
@@ -1544,25 +1537,12 @@ export function traceTail(
 	const liveStatsByPath = new Map<string, Set<string>>();
 	const selfRelatimeKeys = new Set<string>();
 	const metadataChangedPaths = new Set<string>();
-	const deltaSubscribers: Record<TraceActiveDeltaKind, Set<Set<string>>> = {
-		liveStats: new Set(),
-		metadataChanged: new Set(),
-		reads: new Set(),
-		listings: new Set(),
-	};
-	const addActiveDelta = (kind: TraceActiveDeltaKind, key: string) => {
-		for (const pending of deltaSubscribers[kind]) pending.add(key);
-	};
-	const deleteActiveDelta = (kind: TraceActiveDeltaKind, key: string) => {
-		for (const pending of deltaSubscribers[kind]) pending.delete(key);
-	};
 	const clearPathStats = (target: string) => {
 		const keys = liveStatsByPath.get(target);
 		if (!keys) return;
 		for (const key of keys) {
 			liveStats.delete(key);
 			selfRelatimeKeys.delete(key);
-			deleteActiveDelta("liveStats", key);
 		}
 		liveStatsByPath.delete(target);
 	};
@@ -1705,12 +1685,12 @@ export function traceTail(
 				const dir = path.posix.dirname(target);
 				writtenPaths.add(target);
 				writtenPaths.add(dir);
-				if (readPaths.delete(target)) deleteActiveDelta("reads", target);
-				if (readPaths.delete(dir)) deleteActiveDelta("reads", dir);
-				if (listedPaths.delete(target)) deleteActiveDelta("listings", target);
-				if (listedPaths.delete(dir)) deleteActiveDelta("listings", dir);
-				if (metadataChangedPaths.delete(target)) deleteActiveDelta("metadataChanged", target);
-				if (metadataChangedPaths.delete(dir)) deleteActiveDelta("metadataChanged", dir);
+				readPaths.delete(target);
+				readPaths.delete(dir);
+				listedPaths.delete(target);
+				listedPaths.delete(dir);
+				metadataChangedPaths.delete(target);
+				metadataChangedPaths.delete(dir);
 				clearPathStats(target);
 				clearPathStats(dir);
 			}
@@ -1723,15 +1703,8 @@ export function traceTail(
 			const isListing = record.name === "getdents" || record.name === "getdents64";
 			for (const target of record.paths ?? []) {
 				if (writtenPaths.has(target)) continue;
-				if (isListing) {
-					if (!listedPaths.has(target)) {
-						listedPaths.add(target);
-						addActiveDelta("listings", target);
-					}
-				} else if (!readPaths.has(target)) {
-					readPaths.add(target);
-					addActiveDelta("reads", target);
-				}
+				if (isListing) listedPaths.add(target);
+				else readPaths.add(target);
 			}
 		}
 		unsafe ||=
@@ -1842,13 +1815,9 @@ export function traceTail(
 					if (selfRelatime) {
 						selfRelatimeKeys.add(statKey);
 					} else if (prev !== undefined && prev.digest !== record.stat.digest && !selfRelatimeKeys.has(statKey)) {
-						if (!metadataChangedPaths.has(target)) {
-							metadataChangedPaths.add(target);
-							addActiveDelta("metadataChanged", target);
-						}
+						metadataChangedPaths.add(target);
 					}
 					liveStats.set(statKey, record.stat);
-					if (prev === undefined) addActiveDelta("liveStats", statKey);
 					if (!selfRelatimeKeys.has(statKey)) {
 						let keys = liveStatsByPath.get(target);
 						if (!keys) liveStatsByPath.set(target, (keys = new Set()));
@@ -1942,26 +1911,6 @@ export function traceTail(
 		readPaths,
 		listedPaths,
 		writtenPaths,
-		openActiveDelta(kind) {
-			const source =
-				kind === "liveStats"
-					? liveStats.keys()
-					: kind === "metadataChanged"
-						? metadataChangedPaths
-						: kind === "reads"
-							? readPaths
-							: listedPaths;
-			const pending = new Set<string>(source);
-			const group = deltaSubscribers[kind];
-			group.add(pending);
-			return {
-				pending,
-				close() {
-					group.delete(pending);
-					pending.clear();
-				},
-			};
-		},
 		get unsafe() {
 			return (
 				unsafe ||
@@ -2010,10 +1959,6 @@ export function traceTail(
 			liveStats.clear();
 			liveStatsByPath.clear();
 			selfRelatimeKeys.clear();
-			for (const group of Object.values(deltaSubscribers)) {
-				for (const pending of group) pending.clear();
-				group.clear();
-			}
 		},
 	};
 	return tail;
