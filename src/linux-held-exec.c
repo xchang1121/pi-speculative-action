@@ -890,6 +890,12 @@ op20_done:;
           } else if (symlinkat(src, parent_fd, base) < 0) {
             err = errno ? errno : EIO;
           }
+        } else if (op == 4) {
+          if (unlinkat(parent_fd, base, 0) < 0)
+            err = errno ? errno : EIO;
+        } else if (op == 5) {
+          if (unlinkat(parent_fd, base, AT_REMOVEDIR) < 0)
+            err = errno ? errno : EIO;
         } else {
           err = EINVAL;
         }

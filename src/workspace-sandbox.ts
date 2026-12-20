@@ -2858,7 +2858,7 @@ export class WorkspaceSandboxService {
 						);
 					const staged = new Map<SandboxFileChange, string>();
 					const syncBarriers = new Map<bigint, number>();
-					const rootBindings = new Map<string, { readonly fd: number; readonly dev: bigint; readonly ino: bigint }>();
+					const rootBindings = new Map<string, CommitRootBinding>();
 					const descriptors = new Map<SandboxFileChange, FileHandle>();
 					const baselines = new Map<
 						SandboxWorkspaceChange,
@@ -2909,8 +2909,12 @@ export class WorkspaceSandboxService {
 						}
 					};
 					let nativeStarted = false;
+					let hadStaged = false;
+					let committed = false;
 					let rootBindingBroken = false;
 					let commitFailure: unknown;
+					const hasTransactionSideEffects = () =>
+						nativeStarted || applied.length > 0 || createdDirectories.length > 0 || hadStaged;
 					const findBrokenRootBinding = (): string | undefined => {
 						for (const [resolvedRoot, binding] of rootBindings) {
 							try {
@@ -2930,11 +2934,91 @@ export class WorkspaceSandboxService {
 							rootBindingBroken = true;
 							throw effectCommitFailure(
 								new Error(`sandbox commit root binding changed: ${moved}`),
-								nativeStarted || applied.length || createdDirectories.length ? "poisoned" : "recoverable",
+								hasTransactionSideEffects() ? "poisoned" : "recoverable",
 							);
 						}
 					};
+					const assertRollbackRootBound = () => {
+						if (rootBindingBroken)
+							throw new RootBindingLostError("sandbox commit root binding changed during rollback");
+						if (!rootBindings.size) return;
+						const moved = findBrokenRootBinding();
+						if (moved !== undefined) {
+							rootBindingBroken = true;
+							throw new RootBindingLostError(`sandbox commit root binding changed during rollback: ${moved}`);
+						}
+					};
+					let useRootPublish = process.platform === "linux" && Boolean(nativeFilesystem);
 					try {
+						// Bind each mutated root once under commit locks before observing any baseline preimage.
+						if (useRootPublish) {
+							for (const change of changes) {
+								if (change.validationOnly) continue;
+								const resolvedRoot = path.resolve(change.root);
+								if (rootBindings.has(resolvedRoot)) continue;
+								let viewStat: BigIntStats;
+								try {
+									viewStat = await view.stat(resolvedRoot);
+								} catch {
+									useRootPublish = false;
+									break;
+								}
+								if (!viewStat.isDirectory()) {
+									useRootPublish = false;
+									break;
+								}
+								let rfd: number;
+								try {
+									rfd = openSync(resolvedRoot, 0x200000 | fsConstants.O_DIRECTORY | fsConstants.O_NOFOLLOW);
+								} catch (openError) {
+									if (
+										hasErrorCode(openError, "EINVAL") ||
+										hasErrorCode(openError, "ENOSYS") ||
+										hasErrorCode(openError, "EOPNOTSUPP")
+									) {
+										useRootPublish = false;
+										break;
+									}
+									rootBindingBroken = true;
+									throw effectCommitFailure(
+										new Error(`sandbox commit root binding changed: ${resolvedRoot}`, { cause: openError }),
+										"recoverable",
+									);
+								}
+								let liveStat: BigIntStats;
+								try {
+									liveStat = fstatSync(rfd, { bigint: true });
+								} catch (statError) {
+									try {
+										closeSync(rfd);
+									} catch {}
+									rootBindingBroken = true;
+									throw effectCommitFailure(
+										new Error(`sandbox commit root binding changed: ${resolvedRoot}`, { cause: statError }),
+										"recoverable",
+									);
+								}
+								if (!liveStat.isDirectory() || liveStat.dev !== viewStat.dev || liveStat.ino !== viewStat.ino) {
+									try {
+										closeSync(rfd);
+									} catch {}
+									rootBindingBroken = true;
+									throw effectCommitFailure(
+										new Error(`sandbox commit root binding changed: ${resolvedRoot}`),
+										"recoverable",
+									);
+								}
+								rootBindings.set(resolvedRoot, { fd: rfd, dev: liveStat.dev, ino: liveStat.ino });
+							}
+							if (!useRootPublish) {
+								for (const { fd } of rootBindings.values()) {
+									try {
+										closeSync(fd);
+									} catch {}
+								}
+								rootBindings.clear();
+							}
+						}
 						// Nothing has moved yet: every target is checked at this one moment, over one walk of the directories they share.
 						const capture = sharedWalk((target) => captureFilesystemEntry(target, undefined, view));
 						await mapFilesystem(changes, (change) => assertCommitTarget(change, capture));
@@ -3037,42 +3121,7 @@ export class WorkspaceSandboxService {
 							});
 						}
 						await view.verify();
-						let useRootPublish = process.platform === "linux" && Boolean(nativeFilesystem);
-						if (useRootPublish) {
-							for (const change of changes) {
-								if (change.validationOnly) continue;
-								const resolvedRoot = path.resolve(change.root);
-								if (rootBindings.has(resolvedRoot)) continue;
-								try {
-									const viewStat = await view.stat(resolvedRoot);
-									const rfd = openSync(resolvedRoot, 0x200000 | fsConstants.O_DIRECTORY | fsConstants.O_NOFOLLOW);
-									try {
-										const liveStat = fstatSync(rfd, { bigint: true });
-										if (!liveStat.isDirectory() || liveStat.dev !== viewStat.dev || liveStat.ino !== viewStat.ino) {
-											closeSync(rfd);
-											useRootPublish = false;
-											break;
-										}
-										rootBindings.set(resolvedRoot, { fd: rfd, dev: liveStat.dev, ino: liveStat.ino });
-									} catch {
-										closeSync(rfd);
-										useRootPublish = false;
-										break;
-									}
-								} catch {
-									useRootPublish = false;
-									break;
-								}
-							}
-							if (!useRootPublish) {
-								for (const { fd } of rootBindings.values()) {
-									try {
-										closeSync(fd);
-									} catch {}
-								}
-								rootBindings.clear();
-							}
-						}
+						assertRootBindings();
 						// Read-only source proofs finish before opening writable objects; every adapter validates before staging names.
 						if (readonlySource) {
 							await openDescriptors(changes.filter((change) => isSandboxFileChange(change)));
@@ -3184,6 +3233,7 @@ export class WorkspaceSandboxService {
 								}
 								const { change, stagingDir, stageMode } = item;
 								if (canWriteContentDirectSync(change.after!, stageScratch.length)) {
+									hadStaged = true;
 									const temporary = path.join(stagingDir, `${SANDBOX_STAGING_FILE_PREFIX}${randomUUID()}.tmp`);
 									writeExclusiveDirectSync(temporary, stageMode, change.after!, stageScratch, {
 										onCreated: () => staged.set(change, temporary),
@@ -3198,6 +3248,7 @@ export class WorkspaceSandboxService {
 							asyncStage = toStage;
 						}
 						if (asyncStage.length) {
+							hadStaged = true;
 							await mapFilesystem(asyncStage, async ({ change, stagingDir, stageMode }) => {
 								await stageAtomicWrite(change.after!, stageMode, stagingDir, syncBarriers, (temporary) =>
 									staged.set(change, temporary),
@@ -3226,6 +3277,7 @@ export class WorkspaceSandboxService {
 								const source = reference.before ? reference.path : staged.get(group.source)!;
 								const linkDir = change.before !== undefined ? path.dirname(change.target) : change.root;
 								const temporary = path.join(linkDir, `${SANDBOX_STAGING_FILE_PREFIX}${randomUUID()}.tmp`);
+								hadStaged = true;
 								if (reference.before) nativeStarted = true;
 								await link(source, temporary);
 								staged.set(change, temporary);
@@ -3470,15 +3522,16 @@ export class WorkspaceSandboxService {
 							await view.verify();
 							assertRootBindings();
 						} catch (error) {
-							throw effectCommitFailure(error, nativeStarted || applied.length ? "poisoned" : "recoverable");
+							throw effectCommitFailure(error, hasTransactionSideEffects() ? "poisoned" : "recoverable");
 						}
+						committed = true;
 					} catch (error) {
 						inputs?.clear();
 						if (!rootBindingBroken && rootBindings.size > 0 && findBrokenRootBinding() !== undefined)
 							rootBindingBroken = true;
 						if (
 							nativeStarted ||
-							(rootBindingBroken && (applied.length > 0 || createdDirectories.length > 0)) ||
+							(rootBindingBroken && hasTransactionSideEffects()) ||
 							isPoisonedEffectCommit(error) ||
 							applied.some((change) => isSandboxFileChange(change) && (change.operation || change.aliases))
 						) {
@@ -3492,16 +3545,38 @@ export class WorkspaceSandboxService {
 							throw commitFailure;
 						}
 						try {
-							await restoreChanges(applied, baselines, view, contents);
+							await restoreChanges(applied, baselines, view, contents, {
+								bindings: rootBindings,
+								assertBound: assertRollbackRootBound,
+								isBroken: () => rootBindingBroken,
+							});
 							for (const directory of [...new Set(createdDirectories)].sort(
 								(left, right) => right.length - left.length,
 							)) {
+								assertRollbackRootBound();
+								const bound = matchRootBindingPath(rootBindings, directory);
+								if (bound) {
+									const res = nativePublishAtRoot(bound.binding.fd, 5, 0, bound.split.parent, bound.split.base, "");
+									if (res && res.rc === 0) continue;
+									if (
+										res &&
+										getSystemErrorName(res.rc) === "ENOENT" &&
+										!rootBindingBroken &&
+										findBrokenRootBinding() === undefined
+									)
+										continue;
+									throw new Error(
+										`sandbox root-bound rollback rmdir failed: ${directory}${res ? `: ${getSystemErrorName(res.rc)}` : ""}`,
+									);
+								}
 								try {
 									await rmdir(directory);
-								} catch (error) {
-									if (!isMissing(error)) throw error;
+								} catch (rmError) {
+									if (!isMissing(rmError)) throw rmError;
+									assertRollbackRootBound();
 								}
 							}
+							assertRollbackRootBound();
 						} catch (rollbackError) {
 							commitFailure = effectCommitFailure(
 								new AggregateError([error, rollbackError], "sandbox commit and rollback both failed", {
@@ -3515,14 +3590,6 @@ export class WorkspaceSandboxService {
 						commitFailure = effectCommitFailure(error, "recoverable");
 						throw commitFailure;
 					} finally {
-						if (!rootBindingBroken && rootBindings.size > 0 && findBrokenRootBinding() !== undefined)
-							rootBindingBroken = true;
-						for (const { fd } of rootBindings.values()) {
-							try {
-								closeSync(fd);
-							} catch {}
-						}
-						rootBindings.clear();
 						for (const barrierFd of syncBarriers.values()) {
 							try {
 								closeSync(barrierFd);
@@ -3532,23 +3599,36 @@ export class WorkspaceSandboxService {
 						const closed = await Promise.allSettled(
 							[...descriptors.values()].map((descriptor) => descriptor.close()),
 						);
+						if (!rootBindingBroken && rootBindings.size > 0 && findBrokenRootBinding() !== undefined)
+							rootBindingBroken = true;
 						let stagingCleanupError: unknown;
 						if (staged.size > 0) {
-							if (rootBindingBroken) {
-								stagingCleanupError = new Error(
-									"sandbox commit root binding changed before staging cleanup; refusing path-based removal",
-								);
-							} else {
-								try {
-									await settleFilesystem([...staged], async ([change, temporary]) => {
-										await rm(temporary, { force: true });
-										staged.delete(change);
-									});
-								} catch (cleanupError) {
-									stagingCleanupError = cleanupError;
-								}
+							try {
+								await settleFilesystem([...staged], async ([change, temporary]) => {
+									await unlinkStagedFile(
+										rootBindings,
+										path.resolve(change.root),
+										temporary,
+										() => {
+											if (!rootBindingBroken && rootBindings.size > 0 && findBrokenRootBinding() !== undefined)
+												rootBindingBroken = true;
+											return rootBindingBroken;
+										},
+									);
+									staged.delete(change);
+								});
+							} catch (cleanupError) {
+								stagingCleanupError = cleanupError;
 							}
 						}
+						if (!rootBindingBroken && rootBindings.size > 0 && findBrokenRootBinding() !== undefined)
+							rootBindingBroken = true;
+						for (const { fd } of rootBindings.values()) {
+							try {
+								closeSync(fd);
+							} catch {}
+						}
+						rootBindings.clear();
 						if (stagingCleanupError !== undefined)
 							throw effectCommitFailure(
 								commitFailure !== undefined
@@ -3560,6 +3640,17 @@ export class WorkspaceSandboxService {
 									: stagingCleanupError,
 								"poisoned",
 								"sandbox staging cleanup failed; temporary workspace files may remain",
+							);
+						if (
+							!committed &&
+							rootBindingBroken &&
+							hasTransactionSideEffects() &&
+							(commitFailure === undefined || !isPoisonedEffectCommit(commitFailure))
+						)
+							throw effectCommitFailure(
+								commitFailure ?? new Error("sandbox commit root binding changed before transaction finalization"),
+								"poisoned",
+								"sandbox commit root binding changed during transaction teardown; effects cannot be safely retried",
 							);
 						const failure = closed.find((result) => result.status === "rejected");
 						if (failure)
@@ -9797,30 +9888,107 @@ async function replaceSymlink(linkTarget: string, target: string): Promise<void>
 		throw error;
 	}
 }
+interface CommitRootBinding {
+	readonly fd: number;
+	readonly dev: bigint;
+	readonly ino: bigint;
+}
+interface RollbackRootGuard {
+	readonly bindings: ReadonlyMap<string, CommitRootBinding>;
+	readonly assertBound: () => void;
+	readonly isBroken: () => boolean;
+}
+class RootBindingLostError extends Error {}
+function matchRootBindingPath(
+	bindings: ReadonlyMap<string, CommitRootBinding>,
+	targetPath: string,
+): { readonly binding: CommitRootBinding; readonly split: { readonly parent: string; readonly base: string } } | undefined {
+	let bestRootLength = -1;
+	let matched:
+		| { readonly binding: CommitRootBinding; readonly split: { readonly parent: string; readonly base: string } }
+		| undefined;
+	for (const [resolvedRoot, binding] of bindings) {
+		if (resolvedRoot.length <= bestRootLength) continue;
+		const rel = relativeFilesystemPath(resolvedRoot, targetPath);
+		const split = rel ? splitRelativePublishPath(rel) : undefined;
+		if (split) {
+			bestRootLength = resolvedRoot.length;
+			matched = { binding, split };
+		}
+	}
+	return matched;
+}
+async function unlinkStagedFile(
+	bindings: ReadonlyMap<string, CommitRootBinding>,
+	resolvedRoot: string,
+	temporary: string,
+	isRootBroken: () => boolean,
+): Promise<void> {
+	const binding = bindings.get(resolvedRoot);
+	const rel = binding ? relativeFilesystemPath(resolvedRoot, temporary) : undefined;
+	const split = rel ? splitRelativePublishPath(rel) : undefined;
+	if (binding && split) {
+		const res = nativePublishAtRoot(binding.fd, 4, 0, split.parent, split.base, "");
+		if (res && res.rc === 0) return;
+		if (res && getSystemErrorName(res.rc) === "ENOENT" && !isRootBroken()) return;
+		throw new Error(
+			`sandbox root-bound staging cleanup failed: ${temporary}${res ? `: ${getSystemErrorName(res.rc)}` : ""}`,
+		);
+	}
+	if (isRootBroken())
+		throw new Error("sandbox commit root binding changed before staging cleanup; refusing path-based removal");
+	await rm(temporary, { force: true });
+	if (isRootBroken())
+		throw new Error("sandbox commit root binding changed during staging cleanup");
+}
 async function restoreChanges(
 	changes: readonly SandboxWorkspaceChange[],
 	baselines: ReadonlyMap<SandboxWorkspaceChange, RegularFileState | SandboxDirectoryState | SandboxSymlinkState | undefined>,
 	view: FilesystemReadView,
 	contents?: ContentChunkPool,
+	rootGuard?: RollbackRootGuard,
 ): Promise<void> {
+	const checkRoot = () => rootGuard?.assertBound();
+	const unlinkAtBoundRoot = async (change: SandboxWorkspaceChange, isDir: boolean) => {
+		checkRoot();
+		const binding = rootGuard?.bindings.get(path.resolve(change.root));
+		const split = binding ? splitRelativePublishPath(change.resource) : undefined;
+		if (binding && split) {
+			const res = nativePublishAtRoot(binding.fd, isDir ? 5 : 4, 0, split.parent, split.base, "");
+			if (!res || res.rc !== 0)
+				throw new Error(
+					`sandbox root-bound rollback ${isDir ? "rmdir" : "unlink"} failed: ${change.resource}${res ? `: ${getSystemErrorName(res.rc)}` : ""}`,
+				);
+			checkRoot();
+			return;
+		}
+		await (isDir ? rmdir(change.target) : unlink(change.target));
+		checkRoot();
+	};
 	const errors: unknown[] = [];
 	for (const change of [...changes].reverse()) {
+		checkRoot();
 		try {
 			await assertCommitTarget(change, (target, read) => captureFilesystemEntry(target, read, view));
+			checkRoot();
 			const baseline = baselines.get(change);
 			if (change.kind === "directory") {
 				const directory = baseline as SandboxDirectoryState | undefined;
 				if (!directory) {
-					await rmdir(change.target);
+					await unlinkAtBoundRoot(change, true);
 				} else if (!change.after) {
 					await createParentDirectories(change.root, change.target, view);
+					checkRoot();
 					await mkdir(change.target, { mode: directory.mode });
 					if (process.platform !== "win32") await chmod(change.target, directory.mode);
+					checkRoot();
 				} else {
 					const current = await readSandboxDirectoryState(change.target, undefined, view);
+					checkRoot();
 					if (!current || (process.platform !== "win32" && current.mode !== change.after.mode))
 						throw new Error(`sandbox rollback target changed: ${change.resource}`);
 					if (process.platform !== "win32") await chmod(change.target, directory.mode);
+					checkRoot();
 				}
 				continue;
 			}
@@ -9828,52 +9996,74 @@ async function restoreChanges(
 				const linkState = baseline as SandboxSymlinkState | undefined;
 				if (!linkState) {
 					const current = await readSandboxSymlinkState(change.target, view);
+					checkRoot();
 					if (!current || current.target !== change.after?.target)
 						throw new Error(`sandbox rollback target changed: ${change.resource}`);
-					await unlink(change.target);
+					await unlinkAtBoundRoot(change, false);
 				} else {
 					await createParentDirectories(change.root, change.target, view);
+					checkRoot();
 					if (!change.after) {
 						await symlink(linkState.target, change.target);
 					} else {
 						const current = await readSandboxSymlinkState(change.target, view);
+						checkRoot();
 						if (!current || current.target !== change.after.target)
 							throw new Error(`sandbox rollback target changed: ${change.resource}`);
 						await replaceSymlink(linkState.target, change.target);
 					}
+					checkRoot();
 				}
 				continue;
 			}
 			const file = baseline as RegularFileState | undefined;
 			if (!file) {
 				const current = await readRegularState(change.target, undefined, view, contents);
+				checkRoot();
 				if (!current || !sameContent(current.content, change.after))
 					throw new Error(`sandbox rollback target changed: ${change.resource}`);
-				await unlink(change.target);
+				await unlinkAtBoundRoot(change, false);
 			} else {
 				const temporary = await stageAtomicWrite(file.content, file.mode, change.root);
 				let published = false;
 				try {
+					checkRoot();
 					await createParentDirectories(change.root, change.target, view);
+					checkRoot();
 					if (change.after === undefined) {
 						await publishNewFile(temporary, change.target, () => {});
 					} else {
 						// Under the commit-lock boundary, verify immediately before sync rename without adding success-path cost.
 						const current = await readRegularState(change.target, undefined, view, contents);
+						checkRoot();
 						if (!current || !sameContent(current.content, change.after))
 							throw new Error(`sandbox rollback target changed: ${change.resource}`);
 						await replaceFile(temporary, change.target, file.mode);
 					}
 					published = true;
+					checkRoot();
 				} finally {
-					if (!published) await rm(temporary, { force: true });
+					if (!published) {
+						if (rootGuard) {
+							await unlinkStagedFile(rootGuard.bindings, path.resolve(change.root), temporary, () => {
+								try {
+									rootGuard.assertBound();
+								} catch {}
+								return rootGuard.isBroken();
+							});
+						} else {
+							await rm(temporary, { force: true });
+						}
+					}
 				}
 			}
 		} catch (error) {
+			if (error instanceof RootBindingLostError || rootGuard?.isBroken()) throw error;
 			errors.push(error);
 		}
 	}
 	for (const change of changes) {
+		checkRoot();
 		try {
 			const baseline = baselines.get(change);
 			const current =
@@ -9882,9 +10072,11 @@ async function restoreChanges(
 					: change.kind === "symlink"
 						? await readSandboxSymlinkState(change.target, view)
 						: await readRegularState(change.target, undefined, view, contents);
+			checkRoot();
 			if (!sameSandboxState(current, baseline))
 				throw new Error(`sandbox rollback did not restore: ${change.resource}`);
 		} catch (error) {
+			if (error instanceof RootBindingLostError || rootGuard?.isBroken()) throw error;
 			errors.push(error);
 		}
 	}
@@ -9926,7 +10118,7 @@ function splitRelativePublishPath(resource: string): { readonly parent: string; 
 }
 function nativePublishAtRoot(
 	rootFd: number,
-	op: 0 | 1 | 2 | 3,
+	op: 0 | 1 | 2 | 3 | 4 | 5,
 	mode: number,
 	relParent: string,
 	base: string,
