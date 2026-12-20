@@ -829,7 +829,7 @@ export type WorldBranch<Output> = WorldOutput<Output> & {
 	>;
 	/** Shared adoption returns the sealed output; only exclusive effects may return an updated settlement.
 	 * Unknown failures are indeterminate; backends may mark fully restored failures as recoverable. */
-	readonly commit: () => Promise<Output>;
+	readonly commit: (options?: { readonly prevalidated?: boolean }) => Promise<Output>;
 	/** Idempotently release every branch-local handle. Must be safe before or after commit. */
 	readonly dispose: () => void | Promise<void>;
 };

@@ -470,9 +470,9 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 										? []
 										: session!.executionBindings().map((binding) => describeOperation(binding, context.action)),
 								),
-								commit: () => {
+								commit: (commitOptions?: { readonly prevalidated?: boolean }) => {
 									if (operation) throw new Error("internal process output cannot commit an enclosing tool");
-									return session!.ownership.commit(commit);
+									return session!.ownership.commit(() => commit(commitOptions));
 								},
 								dispose: async () => {
 									try {

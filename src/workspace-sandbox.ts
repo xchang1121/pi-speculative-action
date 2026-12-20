@@ -3023,19 +3023,21 @@ export class WorkspaceSandboxService {
 				backend,
 				executionFingerprint,
 			}),
-			commit: () =>
+			commit: (options?: { readonly prevalidated?: boolean }) =>
 				lifetime.track(
 					commit.run(async () => {
 						if (lifetime.sealed)
 							throw effectCommitFailure(new Error("workspace branch is disposed"), "recoverable");
-						const current = await validate?.();
-						if (current && current.status !== "valid")
-							throw effectCommitFailure(
-								new Error("workspace inputs changed before commit"),
-								"recoverable",
-								undefined,
-								current.cause,
-							);
+						if (!options?.prevalidated || !verifyUnderLocks || snapshot.readInputs) {
+							const current = await validate?.();
+							if (current && current.status !== "valid")
+								throw effectCommitFailure(
+									new Error("workspace inputs changed before commit"),
+									"recoverable",
+									undefined,
+									current.cause,
+								);
+						}
 						return this.commit(snapshot, inputs, undefined, verifyUnderLocks, sourceRoot).then((output) => {
 							// A proven commit anchors future forks in the live workspace, independently of unadopted ancestors.
 							retained.committed = true;

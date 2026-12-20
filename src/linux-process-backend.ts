@@ -155,7 +155,13 @@ import {
 	silentStderrContextKey,
 	validProcessContext,
 } from "./process-context.mjs";
-import type { ProcessExecutionBinding, ProcessHandoff, ProcessReusePlan, SharedValidationCache } from "./process-reuse.ts";
+import type {
+	ProcessExecutionBinding,
+	ProcessHandoff,
+	ProcessReusePlan,
+	SharedValidationCache,
+	ValidatedBindingNode,
+} from "./process-reuse.ts";
 import {
 	captureAbsenceDependency,
 	captureDirectoryDependency,
@@ -2527,12 +2533,14 @@ export class LinuxProcessReuseBackend {
 						mountTopologyChanged(session.sourceMounts, currentMounts, paths)
 					)
 						return admissionFailure("stale", "source_mount_policy_changed");
+					const validatedBindings = new Map<string, readonly ValidatedBindingNode[]>();
 					const result = await validateTransferredProcessEvidence(
 						evidence,
 						session.incompleteReasons,
 						await session.hostReads,
 						validateController.signal,
 						session.sealing.dependencyOrigins,
+						validatedBindings,
 					).catch((error: unknown) => {
 						if (validateController.signal.aborted || currentAdmission().kind === "disposed")
 							return admissionFailure("indeterminate", "process_session_disposed");
@@ -2548,7 +2556,7 @@ export class LinuxProcessReuseBackend {
 							[...session.incompleteReasons].join(","),
 							result.metrics,
 						);
-					const sealedValid = proof.seal(evidence!.dependencies, (target) => target);
+					const sealedValid = proof.seal(evidence!.dependencies, (target) => target, undefined, validatedBindings);
 					const valid = () => session.incompleteReasons.size === 0 && sealedValid();
 					if (!valid())
 						return admissionFailure(
@@ -5342,6 +5350,7 @@ export class LinuxProcessReuseBackend {
 			: parentProof && !parentProof.reason && parentProof.root === projection.sourceRoot
 				? parentProof.snapshot()
 				: executionDomainProof((await this.resolveReady()).collector, projection.sourceRoot);
+		const validatedBindings = proof ? new Map<string, readonly ValidatedBindingNode[]>() : undefined;
 		try {
 			// Proof reads belong to the caller's excluded lookup interval, even when file capture emits owned receipts.
 			const plan = (
@@ -5359,6 +5368,7 @@ export class LinuxProcessReuseBackend {
 							transactionalEffects: true,
 						},
 						validation: {
+							validatedBindings,
 							resolvePath: (logicalPath) => {
 								if (!session) return projection.toPhysical(logicalPath);
 								if (isPrivateOverlayDirty(session, logicalPath)) return undefined;
@@ -5452,8 +5462,11 @@ export class LinuxProcessReuseBackend {
 				return;
 			}
 			const validateProof =
-				proof?.seal(plan.certificate.dependencyCertificate.dependencies, (target) =>
-					projection.toPhysical(target),
+				proof?.seal(
+					plan.certificate.dependencyCertificate.dependencies,
+					(target) => projection.toPhysical(target),
+					undefined,
+					validatedBindings,
 				) ?? (() => true);
 			const validate = () => isStable() && validateProof();
 			if (!skipInitialValidate && !validate()) {
@@ -8882,6 +8895,7 @@ export async function validateTransferredProcessEvidence(
 	readView?: FilesystemReadView,
 	signal?: AbortSignal,
 	dependencyOrigins?: ReadonlyMap<string, string>,
+	validatedBindings?: Map<string, readonly ValidatedBindingNode[]>,
 ): Promise<ResourceValidation> {
 	if (!evidence) {
 		return {
@@ -8893,7 +8907,13 @@ export async function validateTransferredProcessEvidence(
 	const blockingTaints = evidence.taints.filter((taint) => !acceptedReplayTaints().includes(taint));
 	const validation = await validateDynamicDependencyCertificate(
 		{ ...evidence, taints: blockingTaints },
-		{ maxFileBytes: speculativeConfig().filesystem.maxLogicalBytes, readView, signal, failFast: true },
+		{
+			maxFileBytes: speculativeConfig().filesystem.maxLogicalBytes,
+			readView,
+			signal,
+			failFast: true,
+			validatedBindings,
+		},
 	);
 	const metrics = {
 		bytesRead: validation.bytesRead,

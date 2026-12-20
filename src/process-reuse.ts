@@ -82,6 +82,13 @@ export interface ProvenanceValidationContext {
 				readonly unstable?: ReadonlySet<string>;
 		  }
 		| undefined;
+	/** Optional map populated with leaf + ancestor `(dev, ino, isSymlink)` chains observed during this validation. */
+	readonly validatedBindings?: Map<string, readonly ValidatedBindingNode[]>;
+}
+export interface ValidatedBindingNode {
+	readonly dev: bigint;
+	readonly ino: bigint;
+	readonly isSymlink?: boolean;
 }
 export interface CachedObservedDependency {
 	readonly value: DynamicDependency | string | undefined;
@@ -433,6 +440,113 @@ async function validateDependenciesInView(
 			scope.sharedCache.observed === scope.observed &&
 			scope.sharedCache.syncStats === scope.syncStats);
 	const syncStats = sharedCacheConsistent() ? (scope?.syncStats ?? new Map<string, BigIntStats | null>()) : new Map<string, BigIntStats | null>();
+	const validatedBindings = context.validatedBindings;
+	const syncResolved = validatedBindings ? new Map<string, string>() : undefined;
+	const validatedAncestors = validatedBindings ? new Map<string, ValidatedBindingNode>() : undefined;
+	const statBindingNode = (targetPath: string): ValidatedBindingNode | undefined => {
+		const cached = validatedAncestors!.get(targetPath);
+		if (cached) return cached;
+		try {
+			const view = readView(targetPath);
+			const st = view.statWithPathSync(targetPath, false)?.stat ?? lstatSync(targetPath, { bigint: true });
+			const node: ValidatedBindingNode = { dev: st.dev, ino: st.ino, isSymlink: st.isSymbolicLink() };
+			validatedAncestors!.set(targetPath, node);
+			return node;
+		} catch {
+			return undefined;
+		}
+	};
+	const resolveBindingChain = (startPath: string): readonly ValidatedBindingNode[] | undefined => {
+		const paths: string[] = [];
+		const nodes: ValidatedBindingNode[] = [];
+		let cur = path.resolve(startPath);
+		for (;;) {
+			const node = statBindingNode(cur);
+			if (!node) return undefined;
+			paths.push(cur);
+			nodes.push(node);
+			const parent = path.dirname(cur);
+			if (parent === cur) break;
+			cur = parent;
+		}
+		for (let i = 0; i < paths.length; i++) {
+			const key = paths[i]!;
+			if (!validatedBindings!.has(key)) validatedBindings!.set(key, nodes.slice(i));
+		}
+		return nodes;
+	};
+	const recordValidatedBinding = (
+		targetPath: string,
+		leafStat: BigIntStats,
+		follow = false,
+		resolvedPath?: string,
+	): void => {
+		if (!validatedBindings) return;
+		const normalized = path.resolve(targetPath);
+		const leafNode: ValidatedBindingNode = {
+			dev: leafStat.dev,
+			ino: leafStat.ino,
+			isSymlink: leafStat.isSymbolicLink(),
+		};
+		const recordLeafChain = (leafPath: string): readonly ValidatedBindingNode[] | undefined => {
+			const existing = validatedBindings.get(leafPath);
+			if (existing) return existing;
+			const parent = path.dirname(leafPath);
+			if (parent === leafPath) {
+				const chain = [leafNode];
+				validatedBindings.set(leafPath, chain);
+				return chain;
+			}
+			const parentChain = resolveBindingChain(parent);
+			if (!parentChain) return undefined;
+			const chain = [leafNode, ...parentChain];
+			validatedBindings.set(leafPath, chain);
+			return chain;
+		};
+		if (!follow) {
+			const chain = recordLeafChain(normalized);
+			let resolvedNorm = resolvedPath ? path.resolve(resolvedPath) : undefined;
+			if (!resolvedNorm && !leafNode.isSymlink && chain?.some((node) => node.isSymlink)) {
+				try {
+					resolvedNorm = path.resolve(realpathSync.native(normalized));
+				} catch {
+					resolvedNorm = undefined;
+				}
+			}
+			if (resolvedNorm && resolvedNorm !== normalized) recordLeafChain(resolvedNorm);
+			return;
+		}
+		// For followSymlinks, bind the lookup pathname's lstat chain AND the followed target's exact stat.
+		const hadNormalized = validatedBindings.has(normalized);
+		const lookupChain = resolveBindingChain(normalized);
+		let resolvedNorm = resolvedPath ? path.resolve(resolvedPath) : undefined;
+		if (!resolvedNorm && lookupChain?.some((node) => node.isSymlink)) {
+			try {
+				resolvedNorm = path.resolve(realpathSync.native(normalized));
+			} catch {
+				resolvedNorm = undefined;
+			}
+		}
+		if (resolvedNorm && resolvedNorm !== normalized) {
+			recordLeafChain(resolvedNorm);
+		} else if (!hadNormalized && lookupChain && !lookupChain.some((node) => node.isSymlink)) {
+			// Ensure the followed leaf uses the exact stat observed during validation rather than a separate lstat.
+			validatedBindings.set(normalized, [leafNode, ...lookupChain.slice(1)]);
+		}
+	};
+	const recordValidatedAbsence = (physicalPath: string): void => {
+		if (!validatedBindings) return;
+		let cur = path.dirname(path.resolve(physicalPath));
+		for (;;) {
+			if (statBindingNode(cur)) {
+				resolveBindingChain(cur);
+				return;
+			}
+			const parent = path.dirname(cur);
+			if (parent === cur) return;
+			cur = parent;
+		}
+	};
 	const resolvePhysical = (logicalPath: string) =>
 		context.resolvePath
 			? context.resolvePath(logicalPath)
@@ -482,16 +596,19 @@ async function validateDependenciesInView(
 		const statKey = `${follow ? 1 : 0}\0${atime ? 1 : 0}\0${physicalPath}`;
 		const cached = syncStats.get(statKey);
 		if (cached !== undefined)
-			return cached ? { ok: true as const, stat: cached } : { ok: false as const, value: undefined };
+			return cached
+				? { ok: true as const, stat: cached, resolvedPath: syncResolved?.get(statKey) }
+				: { ok: false as const, value: undefined };
 		try {
 			const observed = view.statWithPathSync(physicalPath, follow);
 			if (!observed) return undefined;
 			if (sharedCacheConsistent()) {
 				syncStats.set(statKey, observed.stat);
+				if (syncResolved && observed.resolvedPath) syncResolved.set(statKey, observed.resolvedPath);
 				if (scope?.sharedCache)
 					bindSharedCachePath(scope.sharedCache, physicalPath, logicalPath, follow, atime, "stat", statKey);
 			}
-			return { ok: true as const, stat: observed.stat };
+			return { ok: true as const, stat: observed.stat, resolvedPath: observed.resolvedPath };
 		} catch (error) {
 			context.signal?.throwIfAborted();
 			if (missing(error)) {
@@ -522,6 +639,7 @@ async function validateDependenciesInView(
 		const st = readStatSync(view, physicalPath, expected.path, follow, needsAtime);
 		if (!st) return undefined;
 		if (!st.ok) {
+			if (expected.kind === "absence" && st.value === undefined) recordValidatedAbsence(physicalPath);
 			return {
 				physicalPath,
 				value: expected.kind === "absence" && st.value === undefined
@@ -530,6 +648,7 @@ async function validateDependenciesInView(
 			};
 		}
 		if (expected.kind === "metadata") {
+			recordValidatedBinding(physicalPath, st.stat, follow, st.resolvedPath);
 			const projected = context.projectMetadata ? context.projectMetadata(physicalPath, st.stat) : st.stat;
 			return {
 				physicalPath,
@@ -552,6 +671,7 @@ async function validateDependenciesInView(
 					? cachedCapture(sourceIdentity, expected.path)
 					: undefined);
 			if (!cached) return undefined;
+			recordValidatedBinding(physicalPath, st.stat, false, st.resolvedPath);
 			const identityStat = sourceIdentity ?? st.stat;
 			return {
 				physicalPath,
@@ -568,6 +688,7 @@ async function validateDependenciesInView(
 		const listed = expected.entriesDigest !== undefined;
 		const entries = listed ? cachedDirectoryEntries(st.stat, physicalPath) : undefined;
 		if (listed && !entries) return undefined;
+		recordValidatedBinding(physicalPath, st.stat, false, st.resolvedPath);
 		const excluded = expected.excludedEntries?.length ? new Set(expected.excludedEntries) : undefined;
 		return {
 			physicalPath,
@@ -598,6 +719,29 @@ async function validateDependenciesInView(
 			if (expected.kind === "file" && expected.aliases?.some((alias) => !resolvePhysical(alias))) continue;
 			checks[i] = entry.value;
 			checked![i] = 1;
+			if (
+				validatedBindings &&
+				scope.sharedCache &&
+				expected.kind !== "absence" &&
+				expected.kind !== "free_port" &&
+				!validatedBindings.has(physicalPath)
+			) {
+				const nodes: ValidatedBindingNode[] = [];
+				let cur = path.resolve(physicalPath);
+				let complete = true;
+				for (;;) {
+					const cachedNode = scope.sharedCache.ancestorCache.get(cur);
+					if (!cachedNode) {
+						complete = false;
+						break;
+					}
+					nodes.push(cachedNode);
+					const parent = path.dirname(cur);
+					if (parent === cur) break;
+					cur = parent;
+				}
+				if (complete && nodes.length) validatedBindings.set(path.resolve(physicalPath), nodes);
+			}
 			if (context.failFast && typeof entry.value !== "string" && !matchesExpected(entry.value, expected)) {
 				return {
 					status: "stale",
@@ -648,6 +792,7 @@ async function validateDependenciesInView(
 					if (!physicalPath) result = `path_unmapped:${expected.path}`;
 					else {
 						const view = readView(physicalPath);
+						const onStat = validatedBindings ? recordValidatedBinding : undefined;
 						switch (expected.kind) {
 							case "file": {
 								const captured = await captureFileDependency(physicalPath, expected.path, expected.role, {
@@ -659,6 +804,7 @@ async function validateDependenciesInView(
 									borrowHostDigest: context.borrowHostDigest,
 									signal: context.signal,
 									view,
+									onStat,
 								});
 								filesRead += captured.filesRead;
 								bytesRead += captured.bytesRead;
@@ -668,26 +814,27 @@ async function validateDependenciesInView(
 							case "directory":
 								result = await captureDirectoryDependency(
 									physicalPath, expected.path, expected.metadataDigest !== undefined,
-									expected.excludedEntries, expected.entriesDigest !== undefined, list, view,
+									expected.excludedEntries, expected.entriesDigest !== undefined, list, view, undefined, onStat,
 								);
 								break;
 							case "absence":
 								result = await captureAbsenceDependency(
 									physicalPath, expected.path, expected.parentEntriesDigest !== undefined,
-									expected.parentExcludedEntries, list, view,
+									expected.parentExcludedEntries, list, view, onStat,
 								);
+								if (result) recordValidatedAbsence(physicalPath);
 								break;
 							case "symlink":
-								result = await captureSymlinkDependency(physicalPath, expected.path, view);
+								result = await captureSymlinkDependency(physicalPath, expected.path, view, onStat);
 								break;
 							case "metadata":
 								result = await captureMetadataDependency(
 									physicalPath, expected.path, expected.followSymlinks,
-									expected.fields, view, undefined, context.projectMetadata,
+									expected.fields, view, undefined, context.projectMetadata, onStat,
 								);
 								break;
 							case "lock":
-								result = await probeLock(physicalPath, expected.path, expected.exclusive, view);
+								result = await probeLock(physicalPath, expected.path, expected.exclusive, view, onStat);
 								break;
 							case "free_port":
 								result = await probeFreePort(expected.path, expected.port, () => (occupiedPorts ??= readOccupiedHostPorts()));
@@ -823,8 +970,10 @@ async function probeLock(
 	logicalPath: string,
 	exclusive: boolean,
 	view: FilesystemReadView,
+	onStat?: (physicalPath: string, stat: BigIntStats, follow?: boolean, resolvedPath?: string) => void,
 ): Promise<DependencyOf<"lock"> | undefined> {
 	const info = await view.stat(physicalPath);
+	onStat?.(physicalPath, info, false);
 	const { dev } = info;
 	const hex = (value: bigint) => value.toString(16).padStart(2, "0");
 	const object = `${hex(((dev >> 8n) & 0xfffn) | ((dev >> 32n) & ~0xfffn))}:${hex((dev & 0xffn) | ((dev >> 12n) & ~0xffn))}:${info.ino}`;
@@ -867,8 +1016,10 @@ export async function captureMetadataDependency(
 	view?: FilesystemReadView,
 	knownStat?: BigIntStats,
 	projectMetadata?: (physicalPath: string, stat: BigIntStats) => FilesystemObservationEvidence,
+	onStat?: (physicalPath: string, stat: BigIntStats, follow?: boolean, resolvedPath?: string) => void,
 ): Promise<DependencyOf<"metadata">> {
 	if (knownStat) {
+		onStat?.(physicalPath, knownStat, followSymlinks);
 		const projected = projectMetadata ? projectMetadata(physicalPath, knownStat) : knownStat;
 		return {
 			kind: "metadata",
@@ -879,7 +1030,8 @@ export async function captureMetadataDependency(
 		};
 	}
 	return withFilesystemReadView(view, async (view) => {
-		const observed = await view.stat(physicalPath, followSymlinks);
+		const { stat: observed, resolvedPath } = await view.statWithPath(physicalPath, followSymlinks);
+		onStat?.(physicalPath, observed, followSymlinks, resolvedPath);
 		const projected = projectMetadata ? projectMetadata(physicalPath, observed) : observed;
 		return {
 			kind: "metadata",
@@ -904,6 +1056,7 @@ export async function captureFileDependency(
 		readonly borrowHostDigest?: boolean;
 		readonly view?: FilesystemReadView;
 		readonly knownStat?: BigIntStats;
+		readonly onStat?: (physicalPath: string, stat: BigIntStats, follow?: boolean, resolvedPath?: string) => void;
 	} = {},
 ): Promise<{
 	readonly dependency: DependencyOf<"file">;
@@ -924,6 +1077,7 @@ export async function captureFileDependency(
 			stat,
 			options.borrowHostDigest !== false && sourceIdentity ? { stat: sourceIdentity, path: logicalPath } : undefined,
 		);
+		options.onStat?.(physicalPath, content.stat, false);
 		const identityStat = options.liveSourceIdentity?.(physicalPath, content.stat) ?? content.stat;
 		let aliases = options.aliases;
 		if (aliases) {
@@ -933,6 +1087,7 @@ export async function captureFileDependency(
 					const physical = options.resolvePath ? options.resolvePath(logical) : path.resolve(logical);
 					if (!physical) throw new Error(`alias_unmapped:${logical}`);
 					const raw = await view.stat(physical);
+					options.onStat?.(physical, raw, false);
 					return options.liveSourceIdentity?.(physical, raw) ?? raw;
 				},
 				options.signal,
@@ -966,9 +1121,11 @@ export async function captureDirectoryDependency(
 	list?: (target: string) => ReturnType<typeof captureFilesystemEntry>,
 	view?: FilesystemReadView,
 	knownStat?: BigIntStats,
+	onStat?: (physicalPath: string, stat: BigIntStats, follow?: boolean, resolvedPath?: string) => void,
 ): Promise<DependencyOf<"directory">> {
 	if (!listed && knownStat) {
 		if (!knownStat.isDirectory()) throw new Error("not_directory");
+		onStat?.(physicalPath, knownStat, false);
 		return {
 			kind: "directory",
 			path: logicalPath,
@@ -980,6 +1137,7 @@ export async function captureDirectoryDependency(
 			? list(physicalPath)
 			: captureFilesystemEntry(physicalPath, listed ? "directory" : undefined, view));
 		if (!info.isDirectory() || (listed && !entries)) throw new Error("not_directory");
+		onStat?.(physicalPath, info, false);
 		const excluded = new Set(excludedEntries);
 		return {
 			kind: "directory",
@@ -1001,6 +1159,7 @@ export async function captureAbsenceDependency(
 	parentExcludedEntries: readonly string[] = [],
 	list?: Parameters<typeof captureDirectoryDependency>[5],
 	view?: FilesystemReadView,
+	onStat?: (physicalPath: string, stat: BigIntStats, follow?: boolean, resolvedPath?: string) => void,
 ): Promise<DependencyOf<"absence"> | undefined> {
 	return withFilesystemReadView(view, async (view) => {
 		try {
@@ -1018,6 +1177,8 @@ export async function captureAbsenceDependency(
 					true,
 					list,
 					view,
+					undefined,
+					onStat,
 				)
 			: undefined;
 		return {
@@ -1036,10 +1197,12 @@ export async function captureSymlinkDependency(
 	physicalPath: string,
 	logicalPath: string,
 	view?: FilesystemReadView,
+	onStat?: (physicalPath: string, stat: BigIntStats, follow?: boolean, resolvedPath?: string) => void,
 ): Promise<DependencyOf<"symlink">> {
 	return withFilesystemReadView(view, async (view) => {
-		const { link: target } = await captureFilesystemEntry(physicalPath, undefined, view);
+		const { info, link: target } = await captureFilesystemEntry(physicalPath, undefined, view);
 		if (target === undefined) throw new Error("not_symlink");
+		onStat?.(physicalPath, info, false);
 		return {
 			kind: "symlink",
 			path: logicalPath,

@@ -1310,7 +1310,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					if (actor && entry.route.reuse === "exclusive_branch") {
 						if (!view.validate) {
 							try {
-								const committed = await execution.output.commit();
+								const committed = await execution.output.commit({ prevalidated: true });
 								if (match.kind === "exact") output = committed;
 							} catch (error) {
 								this.evictFromPool(entry);
@@ -1343,7 +1343,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					} else {
 						if (actor && !view.validate) {
 							try {
-								const committed = await execution.output.commit();
+								const committed = await execution.output.commit({ prevalidated: true });
 								if (match.kind === "exact") output = committed;
 							} catch (error) {
 								const failure = effectCommitFailure(error, "poisoned");

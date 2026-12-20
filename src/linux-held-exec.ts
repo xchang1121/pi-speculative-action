@@ -427,7 +427,10 @@ export function bindExecutionDomainProof(
 				dependencies: readonly DynamicDependency[],
 				resolve: (target: string) => string | undefined,
 				ephemeralAbsences?: ReadonlySet<string>,
-				capturedBindings?: ReadonlyMap<string, readonly { readonly dev: bigint; readonly ino: bigint }[]>,
+				capturedBindings?: ReadonlyMap<
+					string,
+					readonly { readonly dev: bigint; readonly ino: bigint; readonly isSymlink?: boolean }[]
+				>,
 			): () => boolean {
 				const objects = new Map<
 					string,
@@ -451,6 +454,7 @@ export function bindExecutionDomainProof(
 					{
 						dev: bigint;
 						ino: bigint;
+						isSymlink: boolean;
 						hasSymlink: boolean;
 					}
 				>();
@@ -501,7 +505,7 @@ export function bindExecutionDomainProof(
 					for (let index = visited.length - 1; index >= 0; index--) {
 						const item = visited[index]!;
 						hasSymlink = hasSymlink || item.isSymlink;
-						lookedUp.set(item.path, { dev: item.dev, ino: item.ino, hasSymlink });
+						lookedUp.set(item.path, { dev: item.dev, ino: item.ino, isSymlink: item.isSymlink, hasSymlink });
 					}
 					return hasSymlink;
 				};
@@ -532,7 +536,7 @@ export function bindExecutionDomainProof(
 								if (
 									!current ||
 									!node ||
-									current.hasSymlink ||
+									current.isSymlink !== Boolean(node.isSymlink) ||
 									current.dev !== node.dev ||
 									current.ino !== node.ino
 								) {
