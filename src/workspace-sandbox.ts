@@ -99,7 +99,6 @@ import {
 	pinFilesystemObject,
 	pinFilesystemObjectSync,
 	readFilesystemDirectory,
-	rememberCapture,
 	sameFilesystemIdentity,
 	settledFilesystemStat,
 	settleFilesystem,
@@ -8002,26 +8001,8 @@ async function createWorkspaceTransactionDriver(
 						? workspace.liveOriginal?.get(resource)
 						: undefined;
 				if (expected?.isFile() && Number(expected.size) === entry.size) {
-					const fullPath = path.join(workspace.sourceRoot, resource);
-					const cached = cachedCapture(expected, fullPath);
+					const cached = cachedCapture(expected, path.join(workspace.sourceRoot, resource));
 					if (cached) return `sha256:${cached.hash}`;
-					const takenAtMs = Date.now();
-					const state = await readVersion(versions, resource, false, capture.retainedVersions);
-					if (!state || state.content.byteLength !== entry.size) return undefined;
-					const digest = contentDigest(state.content);
-					const pinned = capture.retainedVersions.get(entry.changeDigest) ?? cachedVersion;
-					if (pinned) pinned.digest = digest;
-					if (state.identity && settledFilesystemStat(state.identity, takenAtMs, fullPath))
-						rememberCapture({ identity: fileIdentity(state.identity), hash: digest.slice(7) }, takenAtMs);
-					if (
-						state.identity &&
-						state.identity.size === expected.size &&
-						state.identity.mtimeNs === expected.mtimeNs &&
-						state.identity.ctimeNs === expected.ctimeNs &&
-						settledFilesystemStat(expected, takenAtMs, fullPath)
-					)
-						rememberCapture({ identity: fileIdentity(expected), hash: digest.slice(7) }, takenAtMs);
-					return digest;
 				}
 				const content = (await readVersion(versions, resource, false, capture.retainedVersions))?.content;
 				if (!content || content.byteLength !== entry.size) return undefined;

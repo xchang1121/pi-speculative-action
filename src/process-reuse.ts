@@ -215,6 +215,8 @@ export type DynamicDependencyValidation = (
 	| {
 			readonly status: "stale";
 			readonly changed: readonly string[];
+			/** First mismatched expectation, when known, avoiding path-only rescans. */
+			readonly staleDependency?: DynamicDependency;
 			/** Current evidence, when the original observation shape could still be captured. */
 			readonly dependencies: readonly DynamicDependency[];
 	  }
@@ -590,7 +592,13 @@ async function validateDependenciesInView(
 			checks[i] = entry.value;
 			checked![i] = 1;
 			if (context.failFast && typeof entry.value !== "string" && !matchesExpected(entry.value, expected)) {
-				return { status: "stale", changed: Object.freeze([expected.path]), dependencies: Object.freeze([]), ...metrics() };
+				return {
+					status: "stale",
+					changed: Object.freeze([expected.path]),
+					staleDependency: expected,
+					dependencies: Object.freeze([]),
+					...metrics(),
+				};
 			}
 		}
 	}
@@ -603,19 +611,25 @@ async function validateDependenciesInView(
 			checks[i] = fast.value;
 			if (context.failFast && typeof fast.value !== "string" && !matchesExpected(fast.value, expected)) {
 				if (!scope) await borrowed?.verify();
-				return { status: "stale", changed: Object.freeze([expected.path]), dependencies: Object.freeze([]), ...metrics() };
+				return {
+					status: "stale",
+					changed: Object.freeze([expected.path]),
+					staleDependency: expected,
+					dependencies: Object.freeze([]),
+					...metrics(),
+				};
 			}
 		} else {
 			fallbackIndices.push(i);
 		}
 	}
-	let fastStalePath: string | undefined;
+	let fastStale: DynamicDependency | undefined;
 	let occupiedPorts: Promise<ReadonlySet<number>> | undefined;
 	if (fallbackIndices.length) {
 		await mapFilesystem(
 			fallbackIndices,
 			async (index): Promise<void> => {
-				if (fastStalePath !== undefined) return;
+				if (fastStale !== undefined) return;
 				const expected = expectations[index]!;
 				let result: DynamicDependency | string | undefined;
 				const physicalPath = expected.kind === "free_port" ? expected.path : resolvePhysical(expected.path);
@@ -679,26 +693,40 @@ async function validateDependenciesInView(
 				if (scope && !context.signal?.aborted) recordObserved(obsKeys![index]!, expected, result, physicalPath);
 				checks[index] = result;
 				if (context.failFast && typeof result !== "string" && !matchesExpected(result, expected)) {
-					fastStalePath ??= expected.path;
+					fastStale ??= expected;
 				}
 			},
 			context.signal,
 		);
 	}
-	if (fastStalePath !== undefined) {
+	if (fastStale !== undefined) {
 		if (!scope) await borrowed?.verify();
-		return { status: "stale", changed: Object.freeze([fastStalePath]), dependencies: Object.freeze([]), ...metrics() };
+		return {
+			status: "stale",
+			changed: Object.freeze([fastStale.path]),
+			staleDependency: fastStale,
+			dependencies: Object.freeze([]),
+			...metrics(),
+		};
 	}
+	let firstStale: DynamicDependency | undefined;
 	for (const [index, observed] of checks.entries()) {
 		if (typeof observed === "string") return { status: "indeterminate", reason: observed, ...metrics() };
 		const expected = expectations[index]!;
 		if (observed) current.push(observed);
-		if (!matchesExpected(observed, expected)) changed.push(expected.path);
+		if (!matchesExpected(observed, expected)) {
+			firstStale ??= expected;
+			changed.push(expected.path);
+		}
 	}
 	if (!scope) await borrowed?.verify();
 	return {
 		...(changed.length
-			? { status: "stale", changed: Object.freeze([...new Set(changed)]) }
+			? {
+					status: "stale",
+					changed: Object.freeze([...new Set(changed)]),
+					...(firstStale ? { staleDependency: firstStale } : {}),
+				}
 			: { status: "valid" }),
 		dependencies: Object.freeze(current),
 		...metrics(),
@@ -1106,15 +1134,12 @@ export class ProcessReusePlanner {
 				return;
 			}
 			if (observation.status === "stale") {
-				if (observation.changed.length) {
-					const changedPath = observation.changed[0]!;
-					const failed = evidence.dependencies.find((dep) => "path" in dep && dep.path === changedPath);
-					if (failed) {
-						this.staleWitnesses.delete(certificate.id);
-						this.staleWitnesses.set(certificate.id, { witness: failed, taints: evidence.taints });
-						while (this.staleWitnesses.size > this.store.limits.maxCertificates)
-							this.staleWitnesses.delete(this.staleWitnesses.keys().next().value!);
-					}
+				const failed = observation.staleDependency;
+				if (failed) {
+					this.staleWitnesses.delete(certificate.id);
+					this.staleWitnesses.set(certificate.id, { witness: failed, taints: evidence.taints });
+					while (this.staleWitnesses.size > this.store.limits.maxCertificates)
+						this.staleWitnesses.delete(this.staleWitnesses.keys().next().value!);
 				}
 				for (const changed of observation.changed) changedDependencies.add(changed);
 				reasons.add("dependency_changed");

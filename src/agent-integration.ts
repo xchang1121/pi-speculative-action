@@ -1042,7 +1042,7 @@ function assembleAgentExecutionHost(
 	const retryPending = new Set<string>();
 	const inFlight = new Map<string, Promise<boolean>>();
 	const turnHandles = new WeakMap<GeneratorTurn, Set<string>>();
-	const terminalTurns = new WeakSet<GeneratorTurn>();
+	let taskAdmission = new AbortController();
 	const finalizedOutputs = new WeakMap<GeneratorTurn, readonly ActionKey[]>();
 	const continuationControllers = new Map<number, AbortController>();
 	const turnContinuations = new WeakMap<GeneratorTurn, Map<string, AbortController>>();
@@ -1342,6 +1342,7 @@ function assembleAgentExecutionHost(
 		turnID: string,
 		tools: readonly AgentTool[],
 		write: boolean,
+		admitSignal: AbortSignal,
 		excludeIds?: ReadonlySet<string>,
 		mutatedPaths?: readonly string[],
 	) => {
@@ -1351,6 +1352,7 @@ function assembleAgentExecutionHost(
 				if (
 					!local ||
 					closed ||
+					admitSignal.aborted ||
 					!settings.enabled ||
 					settings.reuseEnabled === false ||
 					!settings.prepareObservedOperations ||
@@ -1358,7 +1360,7 @@ function assembleAgentExecutionHost(
 				)
 					return;
 				if (workspaceCursorInit) await workspaceCursorInit;
-				if (closed) return;
+				if (closed || admitSignal.aborted) return;
 				const before = workspaceCursor;
 				workspaceCursor = before
 					? tryObserveResourceChanges(options.cwd)
@@ -1367,6 +1369,10 @@ function assembleAgentExecutionHost(
 					await before?.release();
 					await workspaceCursor?.release();
 					workspaceCursor = undefined;
+					return;
+				}
+				if (admitSignal.aborted) {
+					await before?.release();
 					return;
 				}
 				const changed = before?.manager.changesSince(before);
@@ -1398,15 +1404,15 @@ function assembleAgentExecutionHost(
 				const checked = await Promise.all(
 					candidates.map(async (entry) => ({
 						entry,
-						stale: !closed && (await entry[1].binding.stale?.().catch(() => false)) === true,
+						stale: !closed && !admitSignal.aborted && (await entry[1].binding.stale?.().catch(() => false)) === true,
 					})),
 				);
-				if (closed) return;
+				if (closed || admitSignal.aborted) return;
 				for (const {
 					entry: [id, { key, binding }],
 					stale,
 				} of checked) {
-					if (!stale || closed) continue;
+					if (!stale || closed || admitSignal.aborted) continue;
 					if (binding.available === false || binding.fed) {
 						forgetRemembered(id);
 						continue;
@@ -1415,7 +1421,8 @@ function assembleAgentExecutionHost(
 					if (!tool) continue;
 					const permission = (await resolveBinding(tool.name, key.input, key.schemaHash, tool)).action;
 					const definition = permission && actionSemantics.definition(permission);
-					if (!permission || permission.hash !== binding.permissionHash || !definition || closed) continue;
+					if (!permission || permission.hash !== binding.permissionHash || !definition || closed || admitSignal.aborted)
+						continue;
 					const call: ExecutionCall = { tool: tool.name, input: key.input };
 					const epoch = definition.epoch + ":operation:" + binding.backend;
 					const op = buildActionKey({
@@ -1429,7 +1436,7 @@ function assembleAgentExecutionHost(
 						},
 					});
 					calls.set(call, { tool, turnID, binding: { action: op }, rejections: [] });
-					const run = measured(call, () => local.speculate(call, { detached: true }));
+					const run = measured(call, () => local.speculate(call, { detached: true, admitSignal }));
 					unreleased.add(run.runID);
 					void pending
 						.track(
@@ -1452,7 +1459,6 @@ function assembleAgentExecutionHost(
 	const finishTurn = async (turnID: string, terminal = false) => {
 		const turn = turns.get(turnID);
 		if (turn) {
-			if (terminal) terminalTurns.add(turn);
 			controllers.get(turn)?.abort();
 			const seq = turnSequences.get(turn) ?? decision;
 			turns.delete(turnID);
@@ -1516,6 +1522,8 @@ function assembleAgentExecutionHost(
 		}
 		await Promise.all(executionWorlds.filter(inClosure).map((w) => w.finishTurn?.(turnID)));
 		if (terminal) {
+			taskAdmission.abort();
+			taskAdmission = new AbortController();
 			local?.invalidateWorkspace({ beforeMs: Infinity, abortAll: true });
 			event(turnID, { type: "task", timing: timeline.measure(performance.now()) });
 			timeline = new TaskTimeline(performance.now());
@@ -1700,14 +1708,16 @@ function assembleAgentExecutionHost(
 					const shouldPrepare = Boolean(currentSettings.prepareObservedOperations && toolsForPrep && remembered.size);
 					if (shouldPrewarm || shouldPrepare) {
 						const prepTurnID = callState?.turnID ?? "";
+						const admitSignal = taskAdmission.signal;
 						setImmediate(() => {
-							if (closed) return;
+							if (closed || admitSignal.aborted) return;
 							if (shouldPrewarm) void executionGateway.prewarm(options.cwd);
 							if (shouldPrepare && toolsForPrep) {
 								void prepareOperations(
 									prepTurnID,
 									toolsForPrep,
 									mutated,
+									admitSignal,
 									excludedForPrep,
 									mutatedPaths,
 								);
@@ -1883,6 +1893,7 @@ function assembleAgentExecutionHost(
 		dispose: async () => {
 			if (closed) return;
 			closed = true;
+			taskAdmission.abort();
 			try {
 				for (const contCtrl of continuationControllers.values()) contCtrl.abort();
 				continuationControllers.clear();
