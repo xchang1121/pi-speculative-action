@@ -2003,8 +2003,8 @@ export interface SandboxWorkspaceBranchOptions extends WorkspaceSandboxOptions {
 	readonly executionMetrics?: () => WorldExecutionMetrics;
 	/** Optional exact freshness proof captured by the operation-specific execution substrate. */
 	readonly validate?: () => Promise<ResourceValidation>;
-	/** Optional O(1) continuity check re-verified inside commit locks before the first host side effect. */
-	readonly verifyUnderLocks?: () => boolean;
+	/** Optional continuity check re-verified inside commit locks before the first host side effect; returns a failure reason when broken. */
+	readonly verifyUnderLocks?: () => string | undefined;
 }
 export interface PrepareSandboxWorkspaceOptions extends WorkspaceSandboxOptions {
 	readonly signal?: AbortSignal;
@@ -2465,7 +2465,7 @@ export class WorkspaceSandboxService {
 	async commitDelta(
 		delta: SandboxExecutionDelta,
 		privateView?: FilesystemReadView,
-		verifyUnderLocks?: () => boolean,
+		verifyUnderLocks?: () => string | undefined,
 	): Promise<ToolSettlement> {
 		this.assertOpen();
 		const changes = ownSandboxChanges(delta.changes);
@@ -2695,7 +2695,7 @@ export class WorkspaceSandboxService {
 		action: SpeculativeToolExecutionContext["action"],
 		parent?: WorkspaceCheckpoint,
 		validate?: () => Promise<ResourceValidation>,
-		verifyUnderLocks?: () => boolean,
+		verifyUnderLocks?: () => string | undefined,
 	): WorldBranch<ToolSettlement> {
 		const validateParent = validate;
 		if (snapshot.readInputs)
@@ -2816,7 +2816,7 @@ export class WorkspaceSandboxService {
 		execution: SandboxExecutionDelta,
 		inputs?: Map<string, ResourceInput>,
 		privateView?: FilesystemReadView,
-		verifyUnderLocks?: () => boolean,
+		verifyUnderLocks?: () => string | undefined,
 	): Promise<ToolSettlement> {
 		this.assertOpen();
 		const { changes } = execution;
@@ -2833,9 +2833,10 @@ export class WorkspaceSandboxService {
 				return withCommitLocks(
 				changes,
 				async () => {
-					if (verifyUnderLocks && !verifyUnderLocks())
+					const continuityFailure = verifyUnderLocks?.();
+					if (continuityFailure !== undefined)
 						throw effectCommitFailure(
-							new Error("inputs changed while acquiring commit locks"),
+							new Error(`inputs changed while acquiring commit locks: ${continuityFailure}`),
 							"recoverable",
 						);
 					const staged = new Map<SandboxFileChange, string>();
@@ -9511,45 +9512,59 @@ async function withCommitLocks<T>(
 					.map((name) => path.resolve(name)),
 			),
 		];
+		const rootNames = new Set(changes.map((change) => path.resolve(change.root)));
 		const resolve = async () => {
-			const leafKeys = await mapFilesystem(names, (name) =>
-				symlinkTargets.has(name)
-					? view
-							.realpath(path.dirname(name))
-							.then(
-								(dir) => path.join(dir, path.basename(name)),
-								(error) => {
-									if (isMissing(error) || hasErrorCode(error, "ENOTDIR")) return name;
-									throw error;
-								},
-							)
-					: view.realpath(name).catch((error) => {
+			const pairs = await mapFilesystem(names, async (name) => {
+				if (symlinkTargets.has(name)) {
+					const leaf = await view.realpath(path.dirname(name)).then(
+						(dir) => path.join(dir, path.basename(name)),
+						(error) => {
 							if (isMissing(error) || hasErrorCode(error, "ENOTDIR")) return name;
 							throw error;
-						}),
-			);
-			const queueKeys = await mapFilesystem(leafKeys, (key) =>
-				view.realpath(key).catch((error) => {
-					if (isMissing(error) || hasErrorCode(error, "ENOTDIR")) return key;
+						},
+					);
+					const queue = await view.realpath(leaf).catch((error) => {
+						if (isMissing(error) || hasErrorCode(error, "ENOTDIR")) return leaf;
+						throw error;
+					});
+					return { leaf, queue };
+				}
+				const resolved = await view.realpath(name).catch((error) => {
+					if (isMissing(error) || hasErrorCode(error, "ENOTDIR")) return name;
 					throw error;
-				}),
-			);
-			return { leafKeys, queueKeys };
+				});
+				return { leaf: resolved, queue: resolved };
+			});
+			return pairs;
 		};
 		const initial = await resolve();
-		const { withFileMutationQueue } = await (cachedCodingAgent ??= import("@earendil-works/pi-coding-agent"));
-		const apply = async () => {
+		const rootQueueKeys = new Set<string>();
+		for (let i = 0; i < names.length; i++) {
+			if (rootNames.has(names[i]!)) rootQueueKeys.add(initial[i]!.queue);
+		}
+		const sortedKeys = [...new Set(initial.map((pair) => pair.queue))].sort();
+		const verifyUnchanged = async () => {
 			const current = await resolve();
 			if (
-				current.leafKeys.some((key, index) => key !== initial.leafKeys[index]) ||
-				current.queueKeys.some((key, index) => key !== initial.queueKeys[index])
+				current.some(
+					(pair, index) => pair.leaf !== initial[index]!.leaf || pair.queue !== initial[index]!.queue,
+				)
 			)
 				throw new Error("commit file names changed while waiting");
+		};
+		const { withFileMutationQueue } = await (cachedCodingAgent ??= import("@earendil-works/pi-coding-agent"));
+		const apply = async () => {
+			await verifyUnchanged();
 			return run();
 		};
-		return await [...new Set(initial.queueKeys)]
-			.sort()
-			.reduceRight((next, key) => () => withFileMutationQueue(key, next), apply)();
+		return await sortedKeys.reduceRight<() => Promise<T>>(
+			(next, key, index) => () =>
+				withFileMutationQueue(key, async () => {
+					if (rootQueueKeys.has(key) && index < sortedKeys.length - 1) await verifyUnchanged();
+					return next();
+				}),
+			apply,
+		)();
 	} catch (error) {
 		throw effectCommitFailure(error, "recoverable");
 	}

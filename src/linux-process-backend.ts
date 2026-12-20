@@ -481,8 +481,8 @@ export interface LinuxProcessSession {
 	readonly seal: (changes?: readonly SandboxWorkspaceChange[]) => Promise<readonly SandboxWorkspaceChange[]>;
 	/** Revalidate every observed input immediately before Actor adoption. */
 	readonly validate: () => Promise<ResourceValidation>;
-	/** O(1) continuity check against the already-sealed admission proof inside commit locks. */
-	readonly verifyContinuity?: () => boolean;
+	/** Continuity check against the already-sealed admission proof inside commit locks; returns a failure reason when broken. */
+	readonly verifyContinuity?: () => string | undefined;
 	readonly close: () => Promise<void>;
 	/** Release retained session evidence after its ownership is no longer needed. */
 	readonly dispose?: () => Promise<void>;
@@ -2693,7 +2693,11 @@ export class LinuxProcessReuseBackend {
 				validate,
 				verifyContinuity: () => {
 					const admission = currentAdmission();
-					return admission.kind === "verified" && admission.valid();
+					if (admission.kind !== "verified") return `admission_${admission.kind}`;
+					if (admission.valid()) return undefined;
+					return session.incompleteReasons.size > 0
+						? `incomplete:${[...session.incompleteReasons].join(",")}`
+						: admission.proof.reason || "continuity_lost";
 				},
 				close: () =>
 					session.lifecycle.close(async () => {
@@ -4894,7 +4898,7 @@ export class LinuxProcessReuseBackend {
 					options.privateStorage,
 					{
 						externalRoots,
-						verifyUnderLocks: validate,
+						verifyUnderLocks: () => (validate() ? undefined : "replay_inputs_changed"),
 					},
 				),
 		};
@@ -6206,6 +6210,18 @@ async function captureDependencies(
 		if (externalParentWritten) {
 			const since = privateBefore?.startedAt ?? session.sealing.privateSince;
 			if (!since) return undefined;
+			if (privateBefore) {
+				const preSource = privatePrestateSource(privateBefore, meta.path);
+				if (!preSource.captured?.snapshot.complete || privateBefore.deleted(meta.path)) return undefined;
+				const prefix = preSource.relative ? `${preSource.relative}/` : "";
+				if (
+					preSource.captured.entries.has(preSource.relative) ||
+					[...preSource.captured.entries.keys()].some((entry) =>
+						prefix ? entry.startsWith(prefix) : entry.length > 0,
+					)
+				)
+					return undefined;
+			}
 			const hostDir = await hostInput(meta.path, true);
 			if (!hostDir?.info.isDirectory() || !settledFilesystemStat(hostDir.info, since, meta.path))
 				return undefined;
@@ -6850,56 +6866,49 @@ async function captureDependencies(
 	const rebased = (
 		await mapFilesystem([...new Set(runs.flatMap((run) => run.dependencies))], atStart)
 	).flatMap((dependency) => dependency ?? (add(undefined, "start_state_unavailable"), []));
-	const pendingParentMetadata: {
-		readonly identity: string;
-		readonly meta: Extract<DynamicDependency, { kind: "metadata" }>;
-		readonly external: boolean;
-	}[] = [];
-	for (const [identity, dependency] of dependencies)
-		if (!dependency && !rebased.some((dependency) => dynamicDependencyIdentity(dependency) === identity)) {
-			const meta = afterWriteMetadataTargets.get(identity);
-			const target = meta?.path;
-			const targetPhysical = target ? session.projection.toPhysical(target) : undefined;
-			const selfWritten = Boolean(targetPhysical && (created.has(targetPhysical) || parentWrites.has(targetPhysical)));
-			const externalParentWritten = Boolean(
-				target &&
-					(!pathContains(session.sourceRoot, target) ||
-						Boolean(session.gitDirectory && pathContains(session.gitDirectory, target))) &&
-					externalParentWrites.has(target),
-			);
-			const accepted = acceptedReplayTaints();
-			if (
-				meta &&
-				target &&
-				accepted.includes("clock") &&
-				accepted.includes("confinement_observation") &&
-				(changed.has(target) ||
-					changedParents.has(target) ||
-					selfWritten ||
-					externalParentWritten ||
-					external.before.get(target) !== undefined)
-			) {
-				if (!changed.has(target) && (changedParents.has(target) || selfWritten))
-					pendingParentMetadata.push({ identity, meta, external: false });
-				else if (externalParentWritten && external.before.get(target) === undefined)
-					pendingParentMetadata.push({ identity, meta, external: true });
-				else {
-					// Self-written outputs have their prestate bound by effects/external.before;
-					// stat() after write only observes clock timestamps and sandbox device/inode identity.
+	const rebasedIdentities = new Set(rebased.map(dynamicDependencyIdentity));
+	const accepted = acceptedReplayTaints();
+	const acceptsClockAndConfinement =
+		accepted.includes("clock") && accepted.includes("confinement_observation");
+	for (const [identity, meta] of afterWriteMetadataTargets) {
+		if (dependencies.get(identity) || rebasedIdentities.has(identity)) continue;
+		const target = meta.path;
+		const targetPhysical = session.projection.toPhysical(target);
+		const selfWritten = Boolean(targetPhysical && (created.has(targetPhysical) || parentWrites.has(targetPhysical)));
+		const externalParentWritten = Boolean(
+			(!pathContains(session.sourceRoot, target) ||
+				Boolean(session.gitDirectory && pathContains(session.gitDirectory, target))) &&
+				externalParentWrites.has(target),
+		);
+		if (
+			acceptsClockAndConfinement &&
+			(changed.has(target) ||
+				changedParents.has(target) ||
+				selfWritten ||
+				externalParentWritten ||
+				external.before.get(target) !== undefined)
+		) {
+			if (!changed.has(target) && (changedParents.has(target) || selfWritten)) {
+				const bound = await bindParentMetadataPrestate(meta, false);
+				if (bound) {
+					add(bound);
 					taints.add("clock");
 					taints.add("confinement_observation");
-				}
-			} else add(undefined, `metadata_after_write:${identity}`);
-		}
-	for (const { identity, meta, external: isExternal } of pendingParentMetadata) {
-		const bound = await bindParentMetadataPrestate(meta, isExternal);
-		if (bound) {
-			add(bound);
-			taints.add("clock");
-			taints.add("confinement_observation");
-		} else {
-			add(undefined, isExternal ? `mutable:${meta.path}` : `metadata_after_write:${identity}`);
-		}
+				} else add(undefined, `metadata_after_write:${identity}`);
+			} else if (externalParentWritten && external.before.get(target) === undefined) {
+				const bound = await bindParentMetadataPrestate(meta, true);
+				if (bound) {
+					add(bound);
+					taints.add("clock");
+					taints.add("confinement_observation");
+				} else add(undefined, `mutable:${target}`);
+			} else {
+				// Self-written outputs have their prestate bound by effects/external.before;
+				// stat() after write only observes clock timestamps and sandbox device/inode identity.
+				taints.add("clock");
+				taints.add("confinement_observation");
+			}
+		} else add(undefined, `metadata_after_write:${identity}`);
 	}
 	const sourceComplete = complete && incompleteReasons.size === 0;
 	complete &&= runs.every((run) => run.complete);

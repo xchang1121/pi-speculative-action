@@ -107,7 +107,7 @@ export async function replayFilesystemEffects(
 	privateStorage?: string,
 	options?: {
 		readonly externalRoots?: readonly string[];
-		readonly verifyUnderLocks?: () => boolean;
+		readonly verifyUnderLocks?: () => string | undefined;
 	},
 ) {
 	await using privateReads = privateStorage ? FilesystemReadView.ambient() : undefined;
@@ -209,7 +209,7 @@ export async function privateReplay(
 	view: FilesystemReadView,
 	contents?: ContentChunkPool,
 	workspace: readonly SandboxWorkspaceChange[] = [],
-	verifyUnderLocks?: () => boolean,
+	verifyUnderLocks?: () => string | undefined,
 ) {
 	const { upper, log, deleted } = await privateBranch(storage);
 	const physical = (target: string) => path.join(upper, target);
