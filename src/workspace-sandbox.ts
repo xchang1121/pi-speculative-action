@@ -7434,16 +7434,21 @@ async function canSynthesizeLiveOverlay(
 	const probed = await lstat(path.join(sandboxRoot, fallbackSample[0]), { bigint: true }).catch(() => undefined);
 	return probed !== undefined && probed.dev === overlayRootStat.dev;
 }
-function sameThinkfsPhysicalStat(actual: BigIntStats, expected: BigIntStats): boolean {
+function matchesThinkfsExpectedShape(actual: BigIntStats, expected: BigIntStats): boolean {
 	return (
-		actual.ino === expected.ino &&
 		actual.mode === expected.mode &&
 		actual.nlink === expected.nlink &&
 		actual.uid === expected.uid &&
 		actual.gid === expected.gid &&
 		actual.rdev === expected.rdev &&
 		actual.size === expected.size &&
-		actual.blocks === expected.blocks &&
+		actual.blocks === expected.blocks
+	);
+}
+function sameThinkfsPhysicalStat(actual: BigIntStats, expected: BigIntStats): boolean {
+	return (
+		matchesThinkfsExpectedShape(actual, expected) &&
+		actual.ino === expected.ino &&
 		actual.mtimeNs === expected.mtimeNs &&
 		actual.ctimeNs === expected.ctimeNs
 	);
@@ -7486,11 +7491,12 @@ async function reconcileThinkfsPhysicalCache(
 				} catch {
 					return false;
 				}
-				if (phys.dev !== overlayDev) return false;
 				const isHardlink = !preservesHardlinks && !source.isDirectory() && source.nlink > 1n;
 				const expectedPhys = overlayPhysicalStats(source, preservesHardlinks || !source.isFile() ? source.nlink : 1n, true);
-				if (sameThinkfsPhysicalStat(phys, expectedPhys)) {
-					nextDivergent.delete(rel);
+				if (phys.dev !== overlayDev || !matchesThinkfsExpectedShape(phys, expectedPhys)) return false;
+				if (phys.ino === expectedPhys.ino && phys.mtimeNs === expectedPhys.mtimeNs && phys.ctimeNs === expectedPhys.ctimeNs) {
+					if (isHardlink) nextDivergent.add(rel);
+					else nextDivergent.delete(rel);
 					if (nextExtra.delete(rel)) extraMutated = true;
 					const prev = cache.rowsByIno.get(source.ino);
 					if (!isHardlink && prev && !sameThinkfsPhysicalStat(prev.physical, expectedPhys)) {
@@ -7504,7 +7510,7 @@ async function reconcileThinkfsPhysicalCache(
 					const prevExtra = nextExtra.get(rel);
 					if (!prevExtra || !sameThinkfsPhysicalStat(prevExtra, phys)) extraMutated = true;
 					nextExtra.set(rel, phys);
-					if (!isHardlink) nextDivergent.add(rel);
+					nextDivergent.add(rel);
 				}
 			}
 			// Verify distinct-object inode uniqueness across extra overrides and base rows before committing.
@@ -7803,26 +7809,25 @@ function patchLiveOverlayCache(
 	const preservesHardlinks = Boolean(priorCache.preservesHardlinks);
 	const thinkfsPhysical = Boolean(priorCache.thinkfsPhysical);
 	const carriedDivergent = new Set<string>();
+	const nextPendingVerify = (): Set<string> | "all" | undefined => {
+		if (!thinkfsPhysical) return undefined;
+		if (priorCache.thinkfsPendingVerify === "all") return "all";
+		const pending = new Set<string>();
+		const addLive = (items?: Iterable<string>) => {
+			if (!items) return;
+			for (const rel of items) if (rel && !removed.has(rel) && original.has(rel)) pending.add(rel);
+		};
+		addLive(priorCache.thinkfsPendingVerify);
+		addLive(changed);
+		addLive(priorCache.thinkfsDivergentPaths);
+		addLive(priorCache.thinkfsExtraPhysical?.keys());
+		return pending.size ? pending : undefined;
+	};
 	if (thinkfsPhysical && priorCache.thinkfsDivergentPaths?.size) {
 		for (const rel of priorCache.thinkfsDivergentPaths) {
 			if (rel && !removed.has(rel) && original.has(rel)) carriedDivergent.add(rel);
 		}
 	}
-	const nextPendingVerify = (): Set<string> | "all" | undefined => {
-		if (!thinkfsPhysical) return undefined;
-		if (priorCache.thinkfsPendingVerify === "all") return "all";
-		const pending = new Set<string>();
-		if (priorCache.thinkfsPendingVerify) {
-			for (const rel of priorCache.thinkfsPendingVerify) {
-				if (rel && !removed.has(rel) && original.has(rel)) pending.add(rel);
-			}
-		}
-		for (const rel of changed) {
-			if (rel && !removed.has(rel) && original.has(rel)) pending.add(rel);
-		}
-		for (const rel of carriedDivergent) pending.add(rel);
-		return pending.size ? pending : undefined;
-	};
 	for (const rel of removed) {
 		const prev = rel ? priorOriginal.get(rel) : undefined;
 		if (prev && !prev.isDirectory() && prev.nlink > 1n)
@@ -7864,14 +7869,6 @@ function patchLiveOverlayCache(
 			digestTemplates.set(rel, liveOverlayDigestTemplate(source));
 		}
 	}
-	let carriedExtra: Map<string, BigIntStats> | undefined;
-	if (thinkfsPhysical && priorCache.thinkfsExtraPhysical?.size) {
-		for (const [rel, phys] of priorCache.thinkfsExtraPhysical) {
-			if (!removed.has(rel) && !changed.has(rel) && original.has(rel)) {
-				(carriedExtra ??= new Map()).set(rel, phys);
-			}
-		}
-	}
 	const pendingVerify = nextPendingVerify();
 	return {
 		original,
@@ -7884,7 +7881,6 @@ function patchLiveOverlayCache(
 			atimeVersion: 0,
 			...(pendingVerify ? { thinkfsPendingVerify: pendingVerify } : {}),
 			...(carriedDivergent.size ? { thinkfsDivergentPaths: carriedDivergent } : {}),
-			...(carriedExtra ? { thinkfsExtraPhysical: carriedExtra } : {}),
 		},
 	};
 }
