@@ -8145,16 +8145,17 @@ async function privateCommits(
 				));
 			if (hostLowerExists) continue;
 		}
-		const beforeFile =
-			privateFile(prestate, target) ??
-			(!prior && initial?.info.isFile()
+		const beforeTakenAtMs = Date.now();
+		const hostBeforeFile =
+			!privateFile(prestate, target) && !prior && initial?.info.isFile()
 				? await captureFileContent(
 						target,
 						speculativeConfig().processReuse.maxCaptureBytes,
 						session.workspace.contents,
 						{ stat: initial.info },
 					)
-				: undefined);
+				: undefined;
+		const beforeFile = privateFile(prestate, target) ?? hostBeforeFile;
 		const afterFile = own ? afterSource.files.get(sourceRel) : undefined;
 		if ((initial?.info.isFile() && !beforeFile) || (own?.captured.info.isFile() && !afterFile)) continue;
 		before.set(
@@ -8180,11 +8181,16 @@ async function privateCommits(
 		else afterEntries.delete(relative);
 		if (beforeEntry) entries.set(relative, beforeEntry);
 		else entries.delete(relative);
+		const beforeIdentity =
+			hostBeforeFile && settledFilesystemStat(hostBeforeFile.stat, beforeTakenAtMs, target)
+				? fileIdentity(hostBeforeFile.stat)
+				: undefined;
 		if (own?.entry.kind === "file" || beforeEntry?.kind === "file")
 			deltas.push({
 				relativePath: relative,
 				before: beforeFile?.content,
 				beforeMode: beforeEntry?.kind === "file" ? beforeEntry.mode : undefined,
+				...(beforeIdentity ? { beforeIdentity } : {}),
 				after: afterFile?.content,
 				afterMode: own?.entry.kind === "file" ? own.entry.mode : undefined,
 			});
