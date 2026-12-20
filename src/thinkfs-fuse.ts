@@ -95,6 +95,8 @@ export interface ThinkfsBaselineGeneration {
 	readonly sourceRoot: string;
 	readonly branchName: string;
 	readonly branchId: string;
+	/** True only for the first baseline generation ever created in this fresh ThinkFS store. */
+	readonly isInitialStoreBaseline: boolean;
 	/** Borrow a pinned, verified FUSE mount handle for `branchName@0` across the duration of `op`. */
 	readonly withFrozenRoot: <T>(op: (frozen: ThinkfsFrozenRoot) => Promise<T>, signal?: AbortSignal) => Promise<T>;
 	/** Acquire an independent refcount lease keeping `branchName` alive until released. */
@@ -929,6 +931,7 @@ interface ManagedThinkfsGeneration {
 	readonly branchName: string;
 	readonly branchId: string;
 	readonly treeRoot: string;
+	readonly isInitialStoreBaseline: boolean;
 	refs: number;
 	activeReaders: number;
 	destroying: boolean;
@@ -1233,6 +1236,7 @@ export class ThinkfsStoreManager {
 			sourceRoot: store.sourceRoot,
 			branchName: gen.branchName,
 			branchId: gen.branchId,
+			isInitialStoreBaseline: gen.isInitialStoreBaseline,
 			withFrozenRoot: <T>(op: (frozen: ThinkfsFrozenRoot) => Promise<T>, signal?: AbortSignal) => {
 				if (released || gen.destroying)
 					return Promise.reject(new Error(`ThinkFS baseline generation is released: ${gen.branchName}`));
@@ -1267,7 +1271,8 @@ export class ThinkfsStoreManager {
 		const store = await this.getStore(sourceRoot, options);
 		return this.serialize(store, async () => {
 			await this.ensureInitializedLocked(store, signal);
-			const baseName = `base-${++store.branchSequence}-${randomUUID().slice(0, 8)}`;
+			const seq = ++store.branchSequence;
+			const baseName = `base-${seq}-${randomUUID().slice(0, 8)}`;
 			await this.createFuseBranchLocked(store, baseName, undefined, signal);
 			let branchId: string;
 			try {
@@ -1280,6 +1285,7 @@ export class ThinkfsStoreManager {
 				branchName: baseName,
 				branchId,
 				treeRoot: path.join(store.storeRoot, "branches", branchId, "tree"),
+				isInitialStoreBaseline: seq === 1,
 				refs: 1,
 				activeReaders: 0,
 				destroying: false,
