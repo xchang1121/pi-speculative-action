@@ -4146,38 +4146,77 @@ export class LinuxProcessReuseBackend {
 										/* Vanished private object or unreadable path is verified at seal time. */
 									}
 								}
-								if (!processCfg.contentAddressedPaths.length && processCfg.volatilePaths.length) {
-									const checkVolatile = (rawPath: string, listed: boolean): string | undefined => {
+								{
+									const hostStatCache = new Map<string, BigIntStats | null>();
+									const selfUid = BigInt(process.getuid?.() ?? -1);
+									const lstatHostCached = (targetPath: string): BigIntStats | null => {
+										const cached = hostStatCache.get(targetPath);
+										if (cached !== undefined) return cached;
+										try {
+											const stat = lstatSync(targetPath, { bigint: true });
+											hostStatCache.set(targetPath, stat);
+											return stat;
+										} catch {
+											hostStatCache.set(targetPath, null);
+											return null;
+										}
+									};
+									const checkUnprovableHostInput = (rawPath: string, listed: boolean): string | undefined => {
+										if (rawPath.includes("..")) return undefined;
 										const target = path.posix.resolve(rawPath);
 										if (
-											!containsAnyFilesystemPath(processCfg.volatilePaths, target) ||
 											snap.writtenPaths?.has(target) ||
 											stableDevices.includes(target) ||
 											classifyObservedSpecialPath(target, processCfg, true) ||
+											containsAnyFilesystemPath(processCfg.contentAddressedPaths, target) ||
 											pathContains(session.sourceRoot, target) ||
 											pathContains(session.workspace.sandboxRoot, target) ||
-											pathContains(session.processRoot, target)
+											pathContains(session.processRoot, target) ||
+											(session.gitDirectory && pathContains(session.gitDirectory, target))
 										)
 											return undefined;
 										try {
-											const hostStat = lstatSync(target, { bigint: true });
-											if (hostStat.isFile() || (listed && hostStat.isDirectory()))
-												return `top_evidence:mutable:volatile:probe:${target}`;
-										} catch {
-											/* Absent or private volatile path is verified at seal time. */
+											lstatSync(privateBackingPath(session, target), { bigint: true });
+											return undefined;
+										} catch (error) {
+											if (!missing(error)) return undefined;
 										}
+										const hostStat = lstatHostCached(target);
+										if (
+											!hostStat ||
+											hostStat.isSymbolicLink() ||
+											(!hostStat.isFile() && !(listed && hostStat.isDirectory()))
+										)
+											return undefined;
+										let unqualified = false;
+										let cur = target;
+										let info: BigIntStats = hostStat;
+										for (;;) {
+											if (info.isSymbolicLink()) return undefined;
+											if (!isQualifiedHostInputStat(info, selfUid)) unqualified = true;
+											const parent = path.posix.dirname(cur);
+											if (parent === cur) break;
+											cur = parent;
+											const parentStat = lstatHostCached(cur);
+											if (!parentStat) return undefined;
+											info = parentStat;
+										}
+										if (containsAnyFilesystemPath(processCfg.volatilePaths, target))
+											return `top_evidence:mutable:volatile:probe:${target}`;
+										if (unqualified)
+											return `top_evidence:mutable:external_input:probe:${target}`;
 										return undefined;
 									};
 									for (const rawRead of snap.readPaths ?? []) {
 										if (checkedReads.has(rawRead)) continue;
 										checkedReads.add(rawRead);
-										const reason = checkVolatile(rawRead, Boolean(snap.listedPaths?.has(rawRead)));
+										const reason = checkUnprovableHostInput(rawRead, Boolean(snap.listedPaths?.has(rawRead)));
 										if (reason) return recordVerdict({ reason });
 									}
 									for (const rawListed of snap.listedPaths ?? []) {
 										if (checkedListings.has(rawListed)) continue;
 										checkedListings.add(rawListed);
-										const reason = checkVolatile(rawListed, true);
+										const reason = checkUnprovableHostInput(rawListed, true);
 										if (reason) return recordVerdict({ reason });
 									}
 								}
@@ -6232,6 +6271,13 @@ function sameBindingChain(a: readonly HostBindingNode[], b: readonly HostBinding
 	}
 	return true;
 }
+function isQualifiedHostInputStat(info: BigIntStats, selfUid: bigint): boolean {
+	return (
+		(info.uid === 0n || info.uid === selfUid) &&
+		((info.mode & 18n) === 0n || (info.isDirectory() && (info.mode & 0o1000n) !== 0n)) &&
+		(info.isFile() || info.isDirectory())
+	);
+}
 async function captureDependencies(
 	session: ActiveSession,
 	snapshot: WorkspaceStructureSnapshot,
@@ -6268,6 +6314,7 @@ async function captureDependencies(
 		readonly entry: Awaited<ReturnType<typeof hostEntry>>;
 		readonly chain: readonly HostBindingNode[];
 	};
+	const selfUid = BigInt(process.getuid?.() ?? -1);
 	const capturedHostChains = new Map<string, readonly HostBindingNode[]>();
 	const walkInputWithChain: (target: string) => Promise<QualifiedHostInput | undefined> = sharedWalk(
 		async (target: string): Promise<QualifiedHostInput | undefined> => {
@@ -6276,11 +6323,8 @@ async function captureDependencies(
 			if (
 				!captured ||
 				captured === "denied" ||
-				(captured.info.uid !== 0n && captured.info.uid !== BigInt(process.getuid?.() ?? -1)) ||
 				captured.link !== undefined ||
-				((captured.info.mode & 18n) !== 0n &&
-					!(captured.info.isDirectory() && (captured.info.mode & 0o1000n) !== 0n)) ||
-				(!captured.info.isFile() && !captured.info.isDirectory())
+				!isQualifiedHostInputStat(captured.info, selfUid)
 			)
 				return;
 			const node: HostBindingNode = { dev: captured.info.dev, ino: captured.info.ino };
