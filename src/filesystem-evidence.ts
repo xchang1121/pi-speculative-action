@@ -433,21 +433,34 @@ export class FilesystemReadView {
 	private readonly observed = new Set<string>(["/"]);
 	private readonly reader: typeof nativeFilesystem;
 	private readonly borrowed: boolean;
+	private readonly anchorRoot?: string;
 	private constructor(
 		descriptor: number | "ambient",
 		mounts: string,
 		reader = nativeFilesystem,
 		borrowed = false,
+		anchorRoot?: string,
 	) {
 		this.descriptor = descriptor;
 		this.mounts = mounts;
 		this.reader = reader;
 		this.borrowed = borrowed;
+		this.anchorRoot = anchorRoot;
 	}
 	/** Lightweight per-caller view sharing the detached mount tree fd with isolated observed-path tracking. */
 	forkScope(): FilesystemReadView {
 		if (this.descriptor === "closed") throw new Error("read-only filesystem view is closed");
-		return new FilesystemReadView(this.descriptor, this.mounts, this.reader, true);
+		return new FilesystemReadView(this.descriptor, this.mounts, this.reader, true, this.anchorRoot);
+	}
+	private resolveDescriptorPath(target: string): string {
+		const absolute = path.isAbsolute(target) ? target : `${process.cwd()}/${target}`;
+		if (absolute.includes("\0")) throw new Error("invalid filesystem pathname");
+		if (!this.anchorRoot) return absolute;
+		const resolved = path.resolve(absolute);
+		if (resolved === this.anchorRoot) return "/";
+		const prefix = this.anchorRoot.endsWith(path.sep) ? this.anchorRoot : `${this.anchorRoot}${path.sep}`;
+		if (!resolved.startsWith(prefix)) throw new Error(`anchored filesystem path escapes root: ${target}`);
+		return `/${slash(resolved.slice(prefix.length))}`;
 	}
 	private get ambient(): boolean {
 		if (this.descriptor === "closed") throw new Error("read-only filesystem view is closed");
@@ -459,6 +472,12 @@ export class FilesystemReadView {
 	}
 	static ambient(): FilesystemReadView {
 		return new FilesystemReadView("ambient", "");
+	}
+	/** Borrow an already-pinned directory fd as a root-anchored openat2(RESOLVE_IN_ROOT) read view. */
+	static async anchored(descriptor: number, rootPath: string): Promise<FilesystemReadView> {
+		const reader = await ensureNativeFilesystem();
+		if (!reader) return FilesystemReadView.ambient();
+		return new FilesystemReadView(descriptor, "", reader, true, path.resolve(rootPath));
 	}
 	static async open(): Promise<FilesystemReadView> {
 		const reader = await ensureNativeFilesystem();
@@ -484,13 +503,12 @@ export class FilesystemReadView {
 	): number {
 		if (typeof this.descriptor !== "number" || !this.reader)
 			throw new Error("read-only filesystem view is closed or unavailable");
-		const absolute = path.isAbsolute(target) ? target : `${process.cwd()}/${target}`;
-		if (absolute.includes("\0")) throw new Error("invalid filesystem pathname");
-		this.observed.add(absolute);
-		const request = Buffer.alloc(9 + Buffer.byteLength(absolute));
+		const lookup = this.resolveDescriptorPath(target);
+		this.observed.add(lookup);
+		const request = Buffer.alloc(9 + Buffer.byteLength(lookup));
 		request.writeInt32LE(this.descriptor);
 		request.writeUInt32LE(flags, 4);
-		request.write(absolute, 8);
+		request.write(lookup, 8);
 		const descriptor = this.reader(-6, request, (fd) => {
 			const resolved = readlinkSync(`/proc/self/fd/${fd}`);
 			this.observed.add(resolved);
@@ -517,17 +535,16 @@ export class FilesystemReadView {
 	): { readonly stat?: BigIntStats; readonly resolved?: string; readonly missing?: true } | undefined {
 		if (typeof this.descriptor !== "number" || !this.reader)
 			throw new Error("read-only filesystem view is closed or unavailable");
-		const absolute = path.isAbsolute(target) ? target : `${process.cwd()}/${target}`;
-		if (absolute.includes("\0")) throw new Error("invalid filesystem pathname");
-		const pathBytes = Buffer.byteLength(absolute);
+		const lookup = this.resolveDescriptorPath(target);
+		const pathBytes = Buffer.byteLength(lookup);
 		if (NATIVE_PATH_OFFSET + pathBytes + 1 > NATIVE_IO_BYTES - 512) return undefined;
-		this.observed.add(absolute);
+		this.observed.add(lookup);
 		const flags = 0x200000 | (follow ? 0 : constants.O_NOFOLLOW);
 		nativeIoBuffer.writeInt32LE(this.descriptor, 0);
 		nativeIoBuffer.writeUInt32LE(flags, 4);
 		nativeIoBuffer.writeUInt32LE(needStat ? 1 : 0, 8);
 		nativeIoBuffer.writeUInt32LE(pathBytes, 12);
-		nativeIoBuffer.write(absolute, NATIVE_PATH_OFFSET, pathBytes, "utf8");
+		nativeIoBuffer.write(lookup, NATIVE_PATH_OFFSET, pathBytes, "utf8");
 		nativeIoBuffer[NATIVE_PATH_OFFSET + pathBytes] = 0;
 		const rlen = this.reader(-18, nativeIoBuffer);
 		if (!Number.isInteger(rlen)) throw new Error("native filesystem stat unavailable");
@@ -662,14 +679,13 @@ export class FilesystemReadView {
 		}
 		if (typeof this.descriptor !== "number" || !this.reader)
 			throw new Error("read-only filesystem view is closed or unavailable");
-		const absolute = path.isAbsolute(target) ? target : `${process.cwd()}/${target}`;
-		if (absolute.includes("\0")) throw new Error("invalid filesystem pathname");
-		const pathBytes = Buffer.byteLength(absolute);
+		const lookup = this.resolveDescriptorPath(target);
+		const pathBytes = Buffer.byteLength(lookup);
 		if (NATIVE_PATH_OFFSET + pathBytes + 1 <= NATIVE_IO_BYTES - 512) {
-			this.observed.add(absolute);
+			this.observed.add(lookup);
 			nativeIoBuffer.writeInt32LE(this.descriptor, 0);
 			nativeIoBuffer.writeUInt32LE(pathBytes, 4);
-			nativeIoBuffer.write(absolute, NATIVE_PATH_OFFSET, pathBytes, "utf8");
+			nativeIoBuffer.write(lookup, NATIVE_PATH_OFFSET, pathBytes, "utf8");
 			nativeIoBuffer[NATIVE_PATH_OFFSET + pathBytes] = 0;
 			const status = this.reader(-19, nativeIoBuffer);
 			if (!Number.isInteger(status)) throw new Error("native directory scan unavailable");
@@ -730,7 +746,7 @@ export class FilesystemReadView {
 	}
 	/** Observe lookup ancestors by default; explicit roots also include mounts below them. */
 	async verify(targets?: Iterable<string>): Promise<void> {
-		if (this.ambient) return;
+		if (this.ambient || this.anchorRoot) return;
 		// /proc/self/mountinfo is a small kernel procfs pseudo-file (~3KB in RAM); reading synchronously
 		// avoids saturating libuv's 4-thread pool under high concurrent verification load.
 		const current = readFileSync("/proc/self/mountinfo", "utf8");

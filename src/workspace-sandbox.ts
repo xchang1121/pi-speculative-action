@@ -117,6 +117,7 @@ import {
 	type ThinkfsBaselineGeneration,
 	type ThinkfsCapabilityOptions,
 	type ThinkfsDeltaTracker,
+	type ThinkfsFrozenRoot,
 	type ThinkfsJournalBaselineIndex,
 	type ThinkfsMount,
 } from "./thinkfs-fuse.ts";
@@ -1069,6 +1070,28 @@ export class WorkspaceStructureCapture {
 		});
 	}
 }
+const snapshotObjectGroups = new WeakMap<
+	ReadonlyMap<string, WorkspaceStructureEntry>,
+	ReadonlyMap<string, readonly string[]>
+>();
+function getSnapshotObjectGroups(
+	entries: ReadonlyMap<string, WorkspaceStructureEntry>,
+): ReadonlyMap<string, readonly string[]> {
+	const cached = snapshotObjectGroups.get(entries);
+	if (cached) return cached;
+	const groups = new Map<string, string[]>();
+	for (const [name, entry] of entries) {
+		if (!name || entry.kind !== "file" || !entry.object) continue;
+		const names = groups.get(entry.object);
+		if (names) names.push(name);
+		else groups.set(entry.object, [name]);
+	}
+	for (const names of groups.values()) {
+		if (names.length > 1) names.sort();
+	}
+	snapshotObjectGroups.set(entries, groups);
+	return groups;
+}
 /** Resolve namespace aliases in the same captured structure, including layered mutation frontiers. */
 export function workspaceStructureSnapshot(
 	root: string,
@@ -1078,13 +1101,7 @@ export function workspaceStructureSnapshot(
 	allowExternalLinks = false,
 ): WorkspaceStructureSnapshot {
 	let mutableEntries: LayeredMap<string, WorkspaceStructureEntry> | undefined;
-	const objects = new Map<string, string[]>();
-	for (const [name, entry] of entries)
-		if (entry.kind === "file" && entry.object) {
-			const aliases = objects.get(entry.object) ?? [];
-			aliases.push(name);
-			objects.set(entry.object, aliases);
-		}
+	const objects = getSnapshotObjectGroups(entries);
 	for (const [object, names] of objects) {
 		// A FUSE overlay reports each name's own link count: one below the names found sharing its object is stale, not a hidden name.
 		const links = Math.max(
@@ -1125,7 +1142,9 @@ export function workspaceStructureSnapshot(
 			});
 		}
 	}
-	return Object.freeze({ root, entries: mutableEntries ? mutableEntries.compact() : entries, complete });
+	const resultEntries = mutableEntries ? mutableEntries.compact() : entries;
+	if (resultEntries !== entries) snapshotObjectGroups.set(resultEntries, objects);
+	return Object.freeze({ root, entries: resultEntries, complete });
 }
 export function captureWorkspaceStructureEntry(
 	{ info: stat, link: linkTarget, entries: children }: Awaited<ReturnType<typeof captureFilesystemEntry>>,
@@ -1273,17 +1292,21 @@ export function diffWorkspaceStructures(
 		}
 	}
 	const names = [...changedNames].sort();
-	const buildAnchors = (snapshot: WorkspaceStructureSnapshot) => {
-		const result = new Map<string, string>();
-		for (const name of [...snapshot.entries.keys()].sort()) {
-			if (!name) continue;
-			const entry = snapshot.entries.get(name);
-			if (entry?.kind === "file" && entry.object && !result.has(entry.object)) result.set(entry.object, name);
+	let originalGroups: ReadonlyMap<string, readonly string[]> | undefined;
+	let newObjectAnchors: Map<string, string> | undefined;
+	const getNewObjectAnchor = (object: string): string => {
+		if (!newObjectAnchors) {
+			newObjectAnchors = new Map<string, string>();
+			for (const name of names) {
+				if (!name) continue;
+				const entry = after.entries.get(name);
+				if (entry?.kind === "file" && entry.object && !newObjectAnchors.has(entry.object)) {
+					newObjectAnchors.set(entry.object, name);
+				}
+			}
 		}
-		return result;
+		return newObjectAnchors.get(object)!;
 	};
-	let originals: Map<string, string> | undefined;
-	let results: Map<string, string> | undefined;
 	for (const relativePath of names) {
 		if (!relativePath) continue;
 		const previous = before.entries.get(relativePath);
@@ -1310,10 +1333,9 @@ export function diffWorkspaceStructures(
 						.sort(),
 				};
 			if (current?.kind === "file" && current.object) {
-				originals ??= buildAnchors(before);
-				results ??= buildAnchors(after);
-				const original = originals.get(current.object);
-				const anchor = original ?? results.get(current.object)!;
+				originalGroups ??= getSnapshotObjectGroups(before.entries);
+				const original = originalGroups.get(current.object)?.[0];
+				const anchor = original ?? getNewObjectAnchor(current.object);
 				if (original !== undefined || anchor !== relativePath) {
 					if (!byPath.has(anchor))
 						return {
@@ -1693,6 +1715,7 @@ export interface SandboxWorkspaceObservation {
 	readonly baselineFrontier: Map<string, RegularFileState | undefined>;
 	readonly sourceDevice: bigint;
 	readonly initialStructure: WorkspaceStructureSnapshot;
+	readonly realInitialStructure?: boolean;
 	readonly liveLower?: boolean;
 	readonly liveOriginal?: ReadonlyMap<string, BigIntStats>;
 	readonly thinkfsBaseline?: {
@@ -1745,12 +1768,17 @@ export const workspaceInputEntry = (
 ): Promise<WorkspaceStructureEntry | undefined> =>
 	workspaceEntries.get(snapshot)?.(resource, options) ?? Promise.resolve(snapshot.entries.get(resource));
 
+type ThinkfsJournalHostInoEntry = { readonly paths: readonly string[]; readonly isDir: boolean };
+
 interface ThinkfsBaselineProofCache {
 	readonly original: ReadonlyMap<string, BigIntStats>;
 	readonly baselineSnapshot: WorkspaceStructureSnapshot;
 	readonly unlistedEntries: Map<string, Promise<WorkspaceStructureEntry | undefined>>;
 	readonly listedEntries: Map<string, Promise<WorkspaceStructureEntry | undefined>>;
 	readonly fileDigests: Map<string, Promise<Sha256Digest | undefined>>;
+	candidateHostInos?: Map<bigint, string[]>;
+	readonly resolvedJournalInos: Map<bigint, ThinkfsJournalHostInoEntry | null>;
+	readonly pendingJournalInos: Map<bigint, Promise<void>>;
 }
 
 function createThinkfsBaselineProofCache(
@@ -1763,7 +1791,17 @@ function createThinkfsBaselineProofCache(
 		unlistedEntries: new Map(),
 		listedEntries: new Map(),
 		fileDigests: new Map(),
+		resolvedJournalInos: new Map(),
+		pendingJournalInos: new Map(),
 	};
+}
+
+function withActiveFrozen<T>(
+	generation: ThinkfsBaselineGeneration,
+	activeFrozen: ThinkfsFrozenRoot | undefined,
+	op: (frozen: ThinkfsFrozenRoot) => Promise<T>,
+): Promise<T> {
+	return activeFrozen ? op(activeFrozen) : generation.withFrozenRoot(op);
 }
 
 const thinkfsSnapshotTouched = new WeakMap<
@@ -1804,6 +1842,7 @@ function proveThinkfsBaselineEntry(
 	cache: ThinkfsBaselineProofCache,
 	resource: string,
 	listed: boolean,
+	activeFrozen?: ThinkfsFrozenRoot,
 ): Promise<WorkspaceStructureEntry | undefined> {
 	const norm = normalizeFrozenBaselinePath(resource);
 	const existing = listed
@@ -1811,115 +1850,214 @@ function proveThinkfsBaselineEntry(
 		: (cache.listedEntries.get(norm) ?? cache.unlistedEntries.get(norm));
 	if (existing) return existing;
 	const map = listed ? cache.listedEntries : cache.unlistedEntries;
-	const pending = (async (): Promise<WorkspaceStructureEntry | undefined> => {
+	const pending = withActiveFrozen(generation, activeFrozen, async (frozen): Promise<WorkspaceStructureEntry | undefined> => {
 		if (norm) {
 			const sep = norm.lastIndexOf("/");
 			const parent = sep >= 0 ? norm.slice(0, sep) : "";
-			const parentEntry = await proveThinkfsBaselineEntry(generation, cache, parent, false);
+			const parentEntry = await proveThinkfsBaselineEntry(generation, cache, parent, false, frozen);
 			if (!parentEntry) return undefined;
 			if (parentEntry.kind === "symlink") {
 				throw new Error(`workspace baseline path traverses symlink: ${resource}`);
 			}
 			if (parentEntry.kind !== "directory") return undefined;
 		}
-		return generation.withFrozenRoot(async (frozen) => {
-			const target = norm ? path.join(frozen.root, norm) : frozen.root;
-			let captured: Awaited<ReturnType<typeof captureFilesystemEntry>>;
-			try {
-				captured = await captureFilesystemEntry(target, listed ? "directory" : undefined);
-			} catch (error) {
-				if (isMissing(error) || hasErrorCode(error, "ENOTDIR")) return undefined;
-				throw error;
-			}
-			if (captured.info.dev !== frozen.dev) {
-				throw new Error(`ThinkFS frozen baseline mount mismatch: ${resource}`);
-			}
-			const stat = captured.info;
-			if (stat.isDirectory()) {
-				const excludes = norm ? [] : speculativeConfig().filesystem.excludes;
-				return listed
-					? captureWorkspaceStructureEntry(captured, excludes)
-					: {
-							kind: "directory",
-							observed: Object.fromEntries(
-								FILESYSTEM_OBSERVATION_FIELDS.map((field) => [field, stat[field]]),
-							) as FilesystemObservationEvidence,
-							entriesDigest: "" as Sha256Digest,
-							metadataDigest: filesystemMetadataDigest(stat),
-							changeDigest: statChangeDigest(stat),
-							changeTimeMs: statMilliseconds(stat, "ctime"),
-							mode: Number(stat.mode & 511n),
-							uid: Number(stat.uid),
-							gid: Number(stat.gid),
-						};
-			}
-			if (stat.isFile()) {
-				const base = captureWorkspaceStructureEntry(captured) as Extract<WorkspaceStructureEntry, { kind: "file" }>;
-				const observed = Object.fromEntries(
-					FILESYSTEM_OBSERVATION_FIELDS.map((field) => [field, stat[field]]),
-				) as FilesystemObservationEvidence;
-				let entry: Extract<WorkspaceStructureEntry, { kind: "file" }> = { ...base, observed };
-				const hostStat = cache.original.get(norm);
-				const synth = cache.baselineSnapshot.entries.get(norm);
-				if (
-					stat.nlink === 1n &&
-					hostStat &&
-					hostStat.nlink > 1n &&
-					stat.ino !== hostStat.ino &&
-					sameNonInodeFileMetadata(stat, hostStat) &&
-					synth?.kind === "file" &&
-					synth.links === Number(hostStat.nlink) &&
-					synth.aliases?.length === synth.links
-				) {
-					let allSiblingsMatch = true;
-					for (const alias of synth.aliases) {
-						const relAlias = relativeFilesystemPath(cache.baselineSnapshot.root, alias);
-						if (!relAlias) {
-							allSiblingsMatch = false;
-							break;
-						}
-						const normAlias = normalizeFrozenBaselinePath(relAlias);
-						const aliasSep = normAlias.lastIndexOf("/");
-						const aliasParent = aliasSep >= 0 ? normAlias.slice(0, aliasSep) : "";
-						const aliasParentEntry = await proveThinkfsBaselineEntry(generation, cache, aliasParent, false);
-						if (aliasParentEntry?.kind !== "directory") {
-							allSiblingsMatch = false;
-							break;
-						}
-						try {
-							const sib = lstatSync(path.join(frozen.root, normAlias), { bigint: true });
-							if (sib.dev !== frozen.dev) {
-								throw new Error(`ThinkFS frozen baseline mount mismatch: ${relAlias}`);
-							}
-							if (!sameNonInodeFileMetadata(sib, hostStat)) {
-								allSiblingsMatch = false;
-								break;
-							}
-						} catch (error) {
-							if (!isMissing(error) && !hasErrorCode(error, "ENOTDIR")) throw error;
-							allSiblingsMatch = false;
-							break;
-						}
+		const target = norm ? path.join(frozen.root, norm) : frozen.root;
+		let captured: Awaited<ReturnType<typeof captureFilesystemEntry>>;
+		try {
+			captured = await captureFilesystemEntry(target, listed ? "directory" : undefined, frozen.view);
+		} catch (error) {
+			if (isMissing(error) || hasErrorCode(error, "ENOTDIR")) return undefined;
+			throw error;
+		}
+		if (captured.info.dev !== frozen.dev) {
+			throw new Error(`ThinkFS frozen baseline mount mismatch: ${resource}`);
+		}
+		const stat = captured.info;
+		if (stat.isDirectory()) {
+			const excludes = norm ? [] : speculativeConfig().filesystem.excludes;
+			return listed
+				? captureWorkspaceStructureEntry(captured, excludes)
+				: {
+						kind: "directory",
+						observed: Object.fromEntries(
+							FILESYSTEM_OBSERVATION_FIELDS.map((field) => [field, stat[field]]),
+						) as FilesystemObservationEvidence,
+						entriesDigest: "" as Sha256Digest,
+						metadataDigest: filesystemMetadataDigest(stat),
+						changeDigest: statChangeDigest(stat),
+						changeTimeMs: statMilliseconds(stat, "ctime"),
+						mode: Number(stat.mode & 511n),
+						uid: Number(stat.uid),
+						gid: Number(stat.gid),
+					};
+		}
+		if (stat.isFile()) {
+			const base = captureWorkspaceStructureEntry(captured) as Extract<WorkspaceStructureEntry, { kind: "file" }>;
+			const observed = Object.fromEntries(
+				FILESYSTEM_OBSERVATION_FIELDS.map((field) => [field, stat[field]]),
+			) as FilesystemObservationEvidence;
+			let entry: Extract<WorkspaceStructureEntry, { kind: "file" }> = { ...base, observed };
+			const hostStat = cache.original.get(norm);
+			const synth = cache.baselineSnapshot.entries.get(norm);
+			if (
+				stat.nlink === 1n &&
+				hostStat &&
+				hostStat.nlink > 1n &&
+				stat.ino !== hostStat.ino &&
+				sameNonInodeFileMetadata(stat, hostStat) &&
+				synth?.kind === "file" &&
+				synth.links === Number(hostStat.nlink) &&
+				synth.aliases?.length === synth.links
+			) {
+				let allSiblingsMatch = true;
+				for (const alias of synth.aliases) {
+					const relAlias = relativeFilesystemPath(cache.baselineSnapshot.root, alias);
+					if (!relAlias) {
+						allSiblingsMatch = false;
+						break;
 					}
-					if (allSiblingsMatch) {
-						entry = {
-							...entry,
-							links: synth.links,
-							aliases: synth.aliases,
-							metadataDigest: synth.metadataDigest,
-						};
+					const normAlias = normalizeFrozenBaselinePath(relAlias);
+					const aliasSep = normAlias.lastIndexOf("/");
+					const aliasParent = aliasSep >= 0 ? normAlias.slice(0, aliasSep) : "";
+					let aliasParentEntry: WorkspaceStructureEntry | undefined;
+					try {
+						aliasParentEntry = await proveThinkfsBaselineEntry(generation, cache, aliasParent, false, frozen);
+					} catch (error) {
+						if (/traverses symlink/.test(errorMessage(error))) {
+							allSiblingsMatch = false;
+							break;
+						}
+						throw error;
+					}
+					if (aliasParentEntry?.kind !== "directory") {
+						allSiblingsMatch = false;
+						break;
+					}
+					try {
+						const sib = await frozen.view.stat(path.join(frozen.root, normAlias), false);
+						if (sib.dev !== frozen.dev) {
+							throw new Error(`ThinkFS frozen baseline mount mismatch: ${relAlias}`);
+						}
+						if (!sameNonInodeFileMetadata(sib, hostStat)) {
+							allSiblingsMatch = false;
+							break;
+						}
+					} catch (error) {
+						if (!isMissing(error) && !hasErrorCode(error, "ENOTDIR")) throw error;
+						allSiblingsMatch = false;
+						break;
 					}
 				}
-				return entry;
+				if (allSiblingsMatch) {
+					entry = {
+						...entry,
+						links: synth.links,
+						aliases: synth.aliases,
+						metadataDigest: synth.metadataDigest,
+					};
+				}
 			}
-			return captureWorkspaceStructureEntry(captured);
-		});
-	})().catch((error) => {
+			return entry;
+		}
+		return captureWorkspaceStructureEntry(captured);
+	}).catch((error) => {
 		if (map.get(norm) === pending) map.delete(norm);
 		throw error;
 	});
 	map.set(norm, pending);
 	return pending;
+}
+
+async function prepareThinkfsJournalHostInos(
+	generation: ThinkfsBaselineGeneration,
+	cache: ThinkfsBaselineProofCache,
+	hostInos: ReadonlySet<bigint>,
+): Promise<void> {
+	const joinPending: Promise<void>[] = [];
+	const toVerify: { readonly hostIno: bigint; readonly candPaths: readonly string[] }[] = [];
+	let candidates = cache.candidateHostInos;
+	for (const hostIno of hostInos) {
+		if (cache.resolvedJournalInos.has(hostIno)) continue;
+		const inflight = cache.pendingJournalInos.get(hostIno);
+		if (inflight) {
+			joinPending.push(inflight);
+			continue;
+		}
+		if (!candidates) {
+			candidates = new Map<bigint, string[]>();
+			for (const [rel, st] of cache.original) {
+				const norm = slash(rel);
+				const list = candidates.get(st.ino);
+				if (list) list.push(norm);
+				else candidates.set(st.ino, [norm]);
+			}
+			cache.candidateHostInos = candidates;
+		}
+		const candPaths = candidates.get(hostIno);
+		if (!candPaths || candPaths.length === 0) {
+			cache.resolvedJournalInos.set(hostIno, null);
+			continue;
+		}
+		toVerify.push({ hostIno, candPaths });
+	}
+	if (toVerify.length > 0) {
+		const batch = generation
+			.withFrozenRoot(async (frozen) => {
+				for (const { hostIno, candPaths } of toVerify) {
+					const matched: { readonly norm: string; readonly isDir: boolean; readonly nlink: bigint }[] = [];
+					let rejectedBySymlink = false;
+					for (const rel of candPaths) {
+						const norm = normalizeFrozenBaselinePath(rel);
+						if (norm) {
+							const sep = norm.lastIndexOf("/");
+							const parent = sep >= 0 ? norm.slice(0, sep) : "";
+							let parentEntry: WorkspaceStructureEntry | undefined;
+							try {
+								parentEntry = await proveThinkfsBaselineEntry(generation, cache, parent, false, frozen);
+							} catch (error) {
+								if (/traverses symlink/.test(errorMessage(error))) {
+									rejectedBySymlink = true;
+									break;
+								}
+								throw error;
+							}
+							if (parentEntry?.kind !== "directory") continue;
+						}
+						const target = norm ? path.join(frozen.root, norm) : frozen.root;
+						let st: BigIntStats;
+						try {
+							st = await frozen.view.stat(target, false);
+						} catch (error) {
+							if (isMissing(error) || hasErrorCode(error, "ENOTDIR")) continue;
+							throw error;
+						}
+						if (st.dev !== frozen.dev) {
+							throw new Error(`ThinkFS frozen baseline mount mismatch: ${rel}`);
+						}
+						if (st.ino !== hostIno) continue;
+						matched.push({ norm, isDir: st.isDirectory(), nlink: st.nlink });
+					}
+					let resolved: ThinkfsJournalHostInoEntry | null = null;
+					if (!rejectedBySymlink && matched.length > 0) {
+						const first = matched[0]!;
+						if (first.isDir) {
+							if (matched.length === 1) resolved = { paths: [first.norm], isDir: true };
+						} else if (!matched.some((item) => item.isDir) && first.nlink === BigInt(matched.length)) {
+							resolved = { paths: matched.map((item) => item.norm), isDir: false };
+						}
+					}
+					cache.resolvedJournalInos.set(hostIno, resolved);
+				}
+			})
+			.finally(() => {
+				for (const { hostIno } of toVerify) {
+					if (cache.pendingJournalInos.get(hostIno) === batch) cache.pendingJournalInos.delete(hostIno);
+				}
+			});
+		for (const { hostIno } of toVerify) cache.pendingJournalInos.set(hostIno, batch);
+		joinPending.push(batch);
+	}
+	if (joinPending.length > 0) await Promise.all(joinPending);
 }
 
 function proveThinkfsBaselineDigest(
@@ -1931,14 +2069,20 @@ function proveThinkfsBaselineDigest(
 	const existing = cache.fileDigests.get(norm);
 	if (existing) return existing;
 	const pending = (async (): Promise<Sha256Digest | undefined> => {
-		const entry = await proveThinkfsBaselineEntry(generation, cache, norm, false);
-		if (!entry || entry.kind !== "file") return undefined;
+		const known = cache.listedEntries.get(norm) ?? cache.unlistedEntries.get(norm);
+		if (known) {
+			const resolved = await known;
+			if (!resolved || resolved.kind !== "file") return undefined;
+		}
 		return generation.withFrozenRoot(async (frozen) => {
+			const entry = await proveThinkfsBaselineEntry(generation, cache, norm, false, frozen);
+			if (!entry || entry.kind !== "file") return undefined;
 			const captured = await captureFileDigest(
 				path.join(frozen.root, norm),
 				speculativeConfig().filesystem.maxTreeBytes,
 				undefined,
 				true,
+				frozen.view,
 			);
 			if (captured.stat.dev !== frozen.dev) {
 				throw new Error(`ThinkFS frozen baseline mount mismatch: ${resource}`);
@@ -1961,11 +2105,17 @@ async function readThinkfsBaselineFile(
 	contents?: ContentChunkPool,
 ): Promise<RegularFileState | undefined> {
 	const norm = normalizeFrozenBaselinePath(resource);
-	const entry = await proveThinkfsBaselineEntry(generation, cache, norm, false);
-	if (!entry || entry.kind !== "file") return undefined;
-	if (entry.size > maxBytes) throw new Error("workspace input exceeds capture limit");
+	const known = cache.listedEntries.get(norm) ?? cache.unlistedEntries.get(norm);
+	if (known) {
+		const resolved = await known;
+		if (!resolved || resolved.kind !== "file") return undefined;
+		if (resolved.size > maxBytes) throw new Error("workspace input exceeds capture limit");
+	}
 	return generation.withFrozenRoot(async (frozen) => {
-		const state = await readRegularState(path.join(frozen.root, norm), maxBytes, undefined, contents);
+		const entry = await proveThinkfsBaselineEntry(generation, cache, norm, false, frozen);
+		if (!entry || entry.kind !== "file") return undefined;
+		if (entry.size > maxBytes) throw new Error("workspace input exceeds capture limit");
+		const state = await readRegularState(path.join(frozen.root, norm), maxBytes, frozen.view, contents);
 		if (state && state.identity?.dev !== frozen.dev) {
 			throw new Error(`ThinkFS frozen baseline mount mismatch: ${resource}`);
 		}
@@ -2031,18 +2181,40 @@ function createWorkspaceObservation(
 			let baselineIndexCache: ThinkfsJournalBaselineIndex | undefined;
 			const getBaselineIndex = (): ThinkfsJournalBaselineIndex | undefined => {
 				if (baselineIndexCache) return baselineIndexCache;
-				const byHostIno = new Map<bigint, { readonly paths: string[]; isDir: boolean }>();
-				if (data.liveOriginal) {
-					for (const [rel, st] of data.liveOriginal) {
+				if (data.realInitialStructure) {
+					const byHostIno = new Map<bigint, ThinkfsJournalHostInoEntry>();
+					const duplicateInos = new Set<bigint>();
+					for (const [rel, entry] of data.initialStructure.entries) {
 						const norm = slash(rel);
-						const existing = byHostIno.get(st.ino);
-						if (existing) existing.paths.push(norm);
-						else byHostIno.set(st.ino, { paths: [norm], isDir: st.isDirectory() });
+						let ino: bigint | undefined;
+						let isDir = false;
+						if (entry.kind === "directory" && entry.observed) {
+							ino = entry.observed.ino;
+							isDir = true;
+						} else if (entry.kind === "file" && entry.object && entry.links === 1) {
+							const sep = entry.object.indexOf(":");
+							if (sep >= 0) ino = BigInt(entry.object.slice(sep + 1));
+						}
+						if (ino === undefined || duplicateInos.has(ino)) continue;
+						if (byHostIno.has(ino)) {
+							byHostIno.delete(ino);
+							duplicateInos.add(ino);
+							continue;
+						}
+						byHostIno.set(ino, { paths: [norm], isDir });
 					}
-				} else {
-					return undefined;
+					return (baselineIndexCache = {
+						getHostIno: (hostIno) => byHostIno.get(hostIno),
+					});
 				}
-				return (baselineIndexCache = { byHostIno });
+				if (data.thinkfsBaseline) {
+					const { generation, cache } = data.thinkfsBaseline;
+					return (baselineIndexCache = {
+						getHostIno: (hostIno) => cache.resolvedJournalInos.get(hostIno) ?? undefined,
+						prepareHostInos: (hostInos) => prepareThinkfsJournalHostInos(generation, cache, hostInos),
+					});
+				}
+				return undefined;
 			};
 			const overlay =
 				data.overlay &&
@@ -3213,12 +3385,6 @@ export class WorkspaceSandboxService {
 					try {
 						// Bind each mutated root once under commit locks before observing any baseline preimage.
 						if (useRootPublish) {
-							if (changes.some((change) => !change.validationOnly) && !supportsNativeRootPublish()) {
-								throw effectCommitFailure(
-									new Error("native root-bound commit protocol unavailable; rebuild the Linux backend"),
-									"recoverable",
-								);
-							}
 							for (const change of changes) {
 								if (change.validationOnly) continue;
 								const resolvedRoot = path.resolve(change.root);
@@ -6032,6 +6198,7 @@ export class WorkspaceSandboxService {
 			let overlayRootStat: BigIntStats | undefined;
 			let metadata: Awaited<ReturnType<typeof preserveLiveOverlayMetadata>> | Awaited<ReturnType<typeof preserveSnapshotMetadata>>;
 			let initialStructure: WorkspaceStructureSnapshot | undefined;
+			let realInitialStructure = false;
 			let clock: { readonly path: string; readonly links: 0 | 1; readonly roots: string[] };
 			let sourceChanges: (options?: { readonly includeExcluded?: boolean; readonly afterEpoch?: number }) => ResourceChangeSet;
 			let fastMounted: Awaited<ReturnType<WorkspaceSandboxService["mountFastLiveOverlay"]>> | undefined;
@@ -6152,6 +6319,7 @@ export class WorkspaceSandboxService {
 						captured.snapshot,
 						metadata.pinnedByResource,
 					);
+					if (initialStructure) realInitialStructure = true;
 				}
 				if (initialStructure) {
 					const clockHandle = await openWorkspaceChangeClock(storage);
@@ -6163,6 +6331,7 @@ export class WorkspaceSandboxService {
 				}
 				if (!initialStructure) {
 					initialStructure = await captureSandboxStructure(storage, true, options.signal, sharedView);
+					realInitialStructure = true;
 					await sharedView?.verify();
 				}
 				if (sharedView) {
@@ -6180,6 +6349,7 @@ export class WorkspaceSandboxService {
 				baselineFrontier: new Map(),
 				metadata,
 				initialStructure,
+				...(realInitialStructure ? { realInitialStructure: true } : {}),
 				liveLower: !!live,
 				...(live ? { liveOriginal: original } : {}),
 				...(overlay?.driver === "thinkfs" && thinkfsGeneration && thinkfsProofCache
@@ -9744,6 +9914,7 @@ function createProjectedStructureBase(
 }
 async function refreshTouchedSiblingAliases(
 	sandboxRoot: string,
+	baseEntries: ReadonlyMap<string, WorkspaceStructureEntry>,
 	entries: LayeredMap<string, WorkspaceStructureEntry>,
 	refresh: ReadonlySet<string>,
 	touchedObjects: ReadonlySet<string>,
@@ -9752,9 +9923,25 @@ async function refreshTouchedSiblingAliases(
 	if (touchedObjects.size === 0) return;
 	// POSIX link()/unlink() updates st_nlink/st_ctime on all hardlink aliases sharing dev:ino even when diff only names one path.
 	const siblingAliases: string[] = [];
-	for (const [name, item] of entries) {
-		if (!refresh.has(name) && item.kind === "file" && item.object && touchedObjects.has(item.object))
-			siblingAliases.push(name);
+	const diff = LayeredMap.diffKeys(baseEntries, entries);
+	if (diff) {
+		const baseGroups = getSnapshotObjectGroups(baseEntries);
+		const candidates = new Set<string>();
+		for (const object of touchedObjects) {
+			const names = baseGroups.get(object);
+			if (names) for (const name of names) candidates.add(name);
+		}
+		for (const name of diff) candidates.add(name);
+		for (const name of candidates) {
+			if (refresh.has(name)) continue;
+			const item = entries.get(name);
+			if (item?.kind === "file" && item.object && touchedObjects.has(item.object)) siblingAliases.push(name);
+		}
+	} else {
+		for (const [name, item] of entries) {
+			if (!refresh.has(name) && item.kind === "file" && item.object && touchedObjects.has(item.object))
+				siblingAliases.push(name);
+		}
 	}
 	if (siblingAliases.length === 0) return;
 	await mapFilesystem(siblingAliases, async (resource) => {
@@ -9932,7 +10119,7 @@ function createOverlayStructureCapture(
 					}
 				}
 		}
-		await refreshTouchedSiblingAliases(sandboxRoot, entries, refresh, touchedObjects);
+		await refreshTouchedSiblingAliases(sandboxRoot, base.entries, entries, refresh, touchedObjects);
 		const compacted = entries.compact();
 		const complete = base.complete && compacted.size - 1 <= speculativeConfig().filesystem.maxTreeEntries;
 		const merged = aliasesAffected
@@ -9993,7 +10180,8 @@ function createThinkfsStructureCapture(
 			batch.commit();
 			return snapshot;
 		}
-		const entries = LayeredMap.fork(!isFull && previous ? previous.snapshot.entries : base.entries);
+		const baseEntries = !isFull && previous ? previous.snapshot.entries : base.entries;
+		const entries = LayeredMap.fork(baseEntries);
 		const listings = LayeredMap.fork(!isFull && previous ? previous.listings : new Map<string, ReadonlySet<string>>());
 		const refresh = new Set<string>();
 		let aliasesAffected = false;
@@ -10072,7 +10260,7 @@ function createThinkfsStructureCapture(
 					}
 				}
 			}
-			await refreshTouchedSiblingAliases(sandboxRoot, entries, refresh, touchedObjects, (name) => newlyTouched.add(name));
+			await refreshTouchedSiblingAliases(sandboxRoot, baseEntries, entries, refresh, touchedObjects, (name) => newlyTouched.add(name));
 			const compacted = entries.compact();
 			const complete = base.complete && compacted.size - 1 <= speculativeConfig().filesystem.maxTreeEntries;
 			const snapshot = aliasesAffected
@@ -10392,6 +10580,7 @@ interface BoundRelativeEntry {
 }
 interface StagedFileEntry extends BoundRelativeEntry {
 	readonly bound: boolean;
+	readonly change?: SandboxFileChange;
 }
 class RootStagingLedger {
 	private readonly entries = new Set<StagedFileEntry>();
@@ -10421,14 +10610,15 @@ class RootStagingLedger {
 			relative: relativeFilesystemPath(resolvedRoot, target) ?? "",
 			target,
 			bound,
+			change,
 		};
 		this.entries.add(entry);
 		if (change) this.byChange.set(change, entry);
 		return entry;
 	}
-	markPublished(entry: StagedFileEntry, change?: SandboxFileChange): void {
+	markPublished(entry: StagedFileEntry, change = entry.change): void {
 		this.entries.delete(entry);
-		if (change) this.byChange.delete(change);
+		if (change && this.byChange.get(change) === entry) this.byChange.delete(change);
 	}
 	async cleanupAll(label = "sandbox staging cleanup failed"): Promise<void> {
 		if (!this.entries.size) return;
@@ -10442,8 +10632,8 @@ class RootStagingLedger {
 				label,
 			});
 			this.entries.delete(entry);
-			for (const [key, value] of this.byChange) {
-				if (value === entry) this.byChange.delete(key);
+			if (entry.change && this.byChange.get(entry.change) === entry) {
+				this.byChange.delete(entry.change);
 			}
 		});
 	}
@@ -10698,33 +10888,6 @@ function nativeSetFdModifiedTime(
 		if (code === "ENOSYS" || code === "EBADF") return false;
 	}
 	throw new Error(`could not restore modification time: ${target}`);
-}
-let nativeRootPublishSupportedCache: boolean | undefined;
-function supportsNativeRootPublish(): boolean {
-	if (nativeRootPublishSupportedCache !== undefined) return nativeRootPublishSupportedCache;
-	if (process.platform !== "linux" || !nativeFilesystem) return (nativeRootPublishSupportedCache = false);
-	const probePublish = Buffer.alloc(29);
-	probePublish.writeInt32LE(-1, 0);
-	probePublish.writeUInt32LE(2, 4);
-	probePublish.writeUInt32LE(0o700, 8);
-	probePublish.writeUInt32LE(0, 12);
-	probePublish.writeUInt32LE(1, 16);
-	probePublish.writeUInt32LE(0, 20);
-	probePublish[25] = 0x61; // "a\0"
-	const probeStaging = Buffer.alloc(20);
-	probeStaging.writeInt32LE(-1, 0);
-	probeStaging.writeUInt32LE(0o600, 4);
-	probeStaging.writeUInt32LE(1, 8);
-	probeStaging.writeUInt32LE(1, 12);
-	probeStaging[16] = 0x61;
-	probeStaging[18] = 0x62;
-	const probeFutimens = Buffer.alloc(24);
-	probeFutimens.writeInt32LE(-1, 0);
-	return (nativeRootPublishSupportedCache =
-		nativeFilesystem(-22, probePublish) === -9 &&
-		probePublish.readUInt32LE(0) === 0 &&
-		nativeFilesystem(-23, probeStaging, () => 1) === -9 &&
-		nativeFilesystem(-24, probeFutimens) === -9);
 }
 function nativeWithStagingFdAtRoot<T>(
 	rootFd: number,

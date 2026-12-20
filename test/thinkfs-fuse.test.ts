@@ -74,6 +74,21 @@ describe("ThinkFS FUSE + identity-blocks fallback driver", () => {
 		const mounts = await readFile("/proc/self/mountinfo", "utf8");
 		expect(mounts.includes(mounted.root)).toBe(false);
 		expect(await readText(sourceRoot, "lower.txt")).toBe("hello-lower\n");
+
+		// Strict CLI diff contract: preserves root "" metadata changes and fails closed on non-UTF-8 paths.
+		const privateRoot2 = path.join(root, "private2");
+		await mkdir(privateRoot2);
+		const mounted2 = await manager.mountBranch({
+			sourceRoot,
+			privateRoot: privateRoot2,
+			needsInit: false,
+		});
+		await using _mount2 = onExit(async () => mounted2.close());
+		await chmod(mounted2.root, 0o700);
+		const rootDiffs = await mounted2.diffChanges();
+		expect(rootDiffs.some((d) => d.path === "" && d.kind === "modified")).toBe(true);
+		await writeFile(Buffer.concat([Buffer.from(mounted2.root), Buffer.from("/bad"), Buffer.from([0xff]), Buffer.from("name")]), "x");
+		await expect(mounted2.diffChanges()).rejects.toThrow(/unrepresentable path/);
 	});
 
 	it("integrates with WorkspaceSandboxService git status capture without host mutation", async ({ skip }) => {
@@ -239,5 +254,110 @@ describe("ThinkFS FUSE + identity-blocks fallback driver", () => {
 			},
 		});
 		await snap.dispose?.();
+	});
+
+	it("catches host same-inode renames between ThinkFS import and snapshot and drains frozen readers on dispose", async ({
+		skip,
+	}) => {
+		const registry = new ThinkfsCapabilityRegistry();
+		const manager = new ThinkfsStoreManager(registry);
+		await using _cleanup = onExit(async () => {
+			await manager.dispose();
+			registry.dispose();
+		});
+		const cap = await registry.capability();
+		if (!cap.available) return skip(cap.detail);
+
+		const root = await mkdtemp(path.join(os.tmpdir(), "pi-thinkfs-rename-"));
+		await using _rm = onExit(async () => rm(root, { recursive: true, force: true }));
+
+		// 1. Anchored frozen view rejects root escapes and manager.dispose() drains in-flight readers before closing fd.
+		const drainSrc = path.join(root, "drain-src");
+		await mkdir(path.join(drainSrc, "dir"), { recursive: true });
+		await writeFile(path.join(drainSrc, "dir", "x.txt"), "AAAA", "utf8");
+		const drainGen = await manager.syncBaseline(drainSrc);
+		let disposeResolved = false;
+		let disposePromise!: Promise<void>;
+		await drainGen.withFrozenRoot(async (frozen) => {
+			expect(frozen.view.isNativeFastStat).toBe(true);
+			const st = await frozen.view.stat(path.join(frozen.root, "dir", "x.txt"), false);
+			expect(st.dev).toBe(frozen.dev);
+			await expect(frozen.view.stat("/etc/passwd", false)).rejects.toThrow(/escapes root/);
+
+			disposePromise = manager.dispose().then(() => {
+				disposeResolved = true;
+			});
+			await new Promise((resolve) => setTimeout(resolve, 40));
+			expect(disposeResolved).toBe(false);
+			await expect(drainGen.withFrozenRoot(async () => "nope")).rejects.toThrow(/disposed|released/);
+			// In-flight reader still owns the open anchored fd until callback exits.
+			const stWhileDraining = await frozen.view.stat(path.join(frozen.root, "dir", "x.txt"), false);
+			expect(stWhileDraining.dev).toBe(frozen.dev);
+		});
+		await disposePromise;
+		expect(disposeResolved).toBe(true);
+
+		// 2. Host renames dir/x.txt -> dir/y.txt (same inode) right after ThinkFS imports F and before host scan G.
+		for (const liveLower of [true, false]) {
+			const repo = path.join(root, liveLower ? "fast-repo" : "slow-repo");
+			await mkdir(path.join(repo, "dir"), { recursive: true });
+			await writeFile(path.join(repo, "dir", "x.txt"), "AAAA", "utf8");
+
+			const sandbox = new WorkspaceSandboxService();
+			await using _sb = onExit(() => sandbox.dispose());
+			const originalSync = ThinkfsStoreManager.prototype.syncBaseline;
+			let injected = false;
+			ThinkfsStoreManager.prototype.syncBaseline = async function (...args) {
+				const gen = await originalSync.apply(this, args);
+				if (!injected && path.resolve(args[0]) === path.resolve(repo)) {
+					injected = true;
+					await rename(path.join(repo, "dir", "x.txt"), path.join(repo, "dir", "y.txt"));
+				}
+				return gen;
+			};
+			try {
+				let executed = false;
+				const capturePromise = sandbox.capture({
+					cwd: repo,
+					driver: "thinkfs",
+					liveLower,
+					execute: async (ws) => {
+						const tx = await ws.transactions.begin();
+						try {
+							await writeFile(path.join(ws.sandboxRoot, "dir", "x.txt"), "BBBB", "utf8");
+							const after = await ws.structure.capture();
+							expect(after.entries.get(path.join("dir", "x.txt"))?.kind).toBe("file");
+							expect(after.entries.get(path.join("dir", "y.txt"))).toBeUndefined();
+							const delta = await tx.finish();
+							if (liveLower) {
+								// Fast path synthesized before from G while F had dir/x.txt: must fail closed, never drop the write.
+								expect(delta.complete).toBe(false);
+							} else {
+								// Slow path captured real F structure: must capture the exact dir/x.txt mutation.
+								expect(delta.complete).toBe(true);
+								if (delta.complete && !delta.observationOnly) {
+									expect(delta.changes.some((d) => d.relativePath === path.join("dir", "x.txt"))).toBe(true);
+								}
+							}
+							executed = true;
+						} finally {
+							await ws.transactions.dispose();
+						}
+						return { result: { content: [], details: {} }, isError: false };
+					},
+				});
+				if (liveLower) {
+					await expect(capturePromise).rejects.toThrow(/workspace effects are incomplete/);
+				} else {
+					const snap = await capturePromise;
+					expect(snap.changes.some((c) => c.resource === "dir/x.txt")).toBe(true);
+					await snap.dispose?.();
+				}
+				expect(executed).toBe(true);
+			} finally {
+				ThinkfsStoreManager.prototype.syncBaseline = originalSync;
+			}
+			expect(injected).toBe(true);
+		}
 	});
 });
