@@ -2763,6 +2763,7 @@ export class LinuxProcessReuseBackend {
 								await session.resources.dispose();
 							} finally {
 								// Detach disposed execution-time objects so settled cached branches retain only delivery proofs.
+								const resolveExternal = session.resolveExternalReleased;
 								const mutable = session as Record<string, unknown>;
 								mutable.workspace = undefined;
 								mutable.metadata = undefined;
@@ -2773,7 +2774,11 @@ export class LinuxProcessReuseBackend {
 								mutable.kernelMountNs = undefined;
 								mutable.invocation = undefined;
 								mutable.nestedProducer = undefined;
-								session.resolveExternalReleased();
+								mutable.privateStructure = undefined;
+								mutable.workspaceDomain = undefined;
+								mutable.validationCache = undefined;
+								mutable.resolveExternalReleased = undefined;
+								resolveExternal?.();
 								this.producers--;
 							}
 						}
@@ -3065,19 +3070,41 @@ export class LinuxProcessReuseBackend {
 			resources,
 			privateStructure,
 		};
+		this.wireSessionCallbacks(
+			session,
+			{
+				onOperationAdopted: input.onOperationAdopted,
+				acceptOperationScope: input.acceptOperationScope,
+				onConsumerRefs: input.onConsumerRefs,
+				onExternalReleased: input.onExternalReleased,
+				onActorWait: input.onActorWait,
+			},
+			externalReleased,
+		);
+		return { session, ready, readyAt, controller };
+	}
+	private wireSessionCallbacks(
+		session: ActiveSession,
+		callbacks: Pick<
+			ExecutionResourceContext,
+			"onOperationAdopted" | "acceptOperationScope" | "onConsumerRefs" | "onExternalReleased" | "onActorWait"
+		>,
+		externalReleased: Promise<void>,
+	): void {
+		const onConsumerRefs = callbacks.onConsumerRefs;
 		const onConsumerRefsHandler = (count: number) => {
 			session.handoffConsumerRefs = count;
 			if (count > 0) this.wakeBackgroundTurns();
-			input.onConsumerRefs?.(count);
+			onConsumerRefs?.(count);
 		};
 		session.onConsumerRefsHandler = onConsumerRefsHandler;
 		session.ownership = new ProcessHandoffOwnership(
-			input.onOperationAdopted,
-			input.acceptOperationScope,
+			callbacks.onOperationAdopted,
+			callbacks.acceptOperationScope,
 			undefined,
 			onConsumerRefsHandler,
 		);
-		input.onExternalReleased?.(externalReleased);
+		callbacks.onExternalReleased?.(externalReleased);
 		const syncSessionLiveWatch = () => {
 			const active = session.liveWatchRefs > 0 && !session.signal.aborted && session.incompleteReasons.size === 0;
 			if (active && !session.stopLiveWatch) {
@@ -3100,12 +3127,13 @@ export class LinuxProcessReuseBackend {
 				stop();
 			}
 		};
-		input.onActorWait?.((waitSignal, waitOptions) => {
+		callbacks.onActorWait?.((waitSignal, waitOptions) => {
+			if (session.signal.aborted) return () => {};
 			const boost = waitOptions?.boost === true;
 			let released = false;
 			session.liveWatchRefs++;
 			if (boost && ++session.boostRefs === 1) {
-				session.domain.priority?.(true);
+				if (session.domain && !session.domain.closed) session.domain.priority?.(true);
 				this.boostedSessions.add(session);
 				this.wakeBackgroundTurns();
 			}
@@ -3114,18 +3142,21 @@ export class LinuxProcessReuseBackend {
 				if (released) return;
 				released = true;
 				waitSignal.removeEventListener("abort", stop);
+				session.signal.removeEventListener("abort", stop);
 				session.liveWatchRefs = Math.max(0, session.liveWatchRefs - 1);
-				if (boost && --session.boostRefs === 0) {
-					session.domain.priority?.(false);
+				if (boost && session.boostRefs > 0 && --session.boostRefs === 0) {
+					if (session.domain && !session.domain.closed) session.domain.priority?.(false);
 					if (this.boostedSessions.delete(session)) this.wakeBackgroundTurns();
 				}
 				syncSessionLiveWatch();
 			};
-			if (waitSignal.aborted) stop();
-			else waitSignal.addEventListener("abort", stop, { once: true });
+			if (waitSignal.aborted || session.signal.aborted) stop();
+			else {
+				waitSignal.addEventListener("abort", stop, { once: true });
+				session.signal.addEventListener("abort", stop, { once: true });
+			}
 			return stop;
 		});
-		return { session, ready, readyAt, controller };
 	}
 	dispose(): Promise<void> {
 		return (this.disposal ??= Promise.resolve().then(() => {

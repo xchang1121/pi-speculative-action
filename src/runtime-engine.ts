@@ -588,6 +588,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 	private remove(entry: Entry<Output>) {
 		if (entry.phase === "removed") return;
 		entry.phase = "removed";
+		this.syncLiveWatch(entry);
 		this.dropFromPool(entry);
 		for (const id of entry.handles) {
 			const handle = this.handles.get(id);
@@ -789,6 +790,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			entry.liveWatch = undefined;
 			stop();
 		}
+		if (entry.phase !== "running") entry.actorWaitWatch = undefined;
 	}
 	private syncAllLiveWatches() {
 		for (const entry of this.running) this.syncLiveWatch(entry);
@@ -823,6 +825,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		const limits = this.limits();
 		entry.estimatedBytes = estimateStructuredBytes(branch.output) + inputIndexBytes(branch) + branch.capturedBytes;
 		entry.phase = "settled";
+		this.syncLiveWatch(entry);
 		entry.work.succeed(branch, execution, execution.completedAt - execution.startedAt);
 		if (
 			limits.maxEntries <= 0 ||
