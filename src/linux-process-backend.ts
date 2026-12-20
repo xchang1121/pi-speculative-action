@@ -2603,6 +2603,7 @@ export class LinuxProcessReuseBackend {
 				session.pendingArtifacts = undefined;
 				if (stalePendingArtifacts) void stalePendingArtifacts.dispose().catch(() => undefined);
 				session.rootProbe = undefined;
+				session.onBoostRefsChanged = undefined;
 				session.outputs.nested.clear();
 				for (const writer of session.ownWriters) session.writers?.delete(writer);
 				session.ownWriters.length = 0;
@@ -2693,7 +2694,7 @@ export class LinuxProcessReuseBackend {
 										session.incompleteReasons.size === 0 &&
 										!session.signal.aborted
 									) {
-										const admission = await validate(false);
+										const admission = await TimelineInterval.outside(() => validate(false));
 										if (admission.status === "stale") {
 											const detail = admission.cause?.detail ?? admission.cause?.code ?? "input_changed";
 											for (const notify of [...session.waitStaleListeners]) notify(detail);
@@ -3118,6 +3119,7 @@ export class LinuxProcessReuseBackend {
 			onUnadoptable: input.onUnadoptable,
 			onProcessTiming: input.onProcessTiming,
 			rootProbe: undefined as ((advanceParent?: boolean) => Promise<LiveAdoptabilityResult | undefined>) | undefined,
+			onBoostRefsChanged: undefined as ((active: boolean) => void) | undefined,
 			liveWatchRefs: 0,
 			boostRefs: 0,
 			waitStaleListeners: new Set<(reason: string) => void>(),
@@ -3262,7 +3264,10 @@ export class LinuxProcessReuseBackend {
 			let released = false;
 			session.liveWatchRefs++;
 			if (onWaitStale) session.waitStaleListeners.add(onWaitStale);
-			if (boost && ++session.boostRefs === 1) syncDomainPriority();
+			if (boost && ++session.boostRefs === 1) {
+				syncDomainPriority();
+				session.onBoostRefsChanged?.(true);
+			}
 			syncSessionLiveWatch();
 			const stop = () => {
 				if (released) return;
@@ -3271,7 +3276,10 @@ export class LinuxProcessReuseBackend {
 				session.signal.removeEventListener("abort", stop);
 				if (onWaitStale) session.waitStaleListeners.delete(onWaitStale);
 				session.liveWatchRefs = Math.max(0, session.liveWatchRefs - 1);
-				if (boost && session.boostRefs > 0 && --session.boostRefs === 0) syncDomainPriority();
+				if (boost && session.boostRefs > 0 && --session.boostRefs === 0) {
+					syncDomainPriority();
+					session.onBoostRefsChanged?.(false);
+				}
 				syncSessionLiveWatch();
 			};
 			if (waitSignal.aborted || session.signal.aborted) stop();
@@ -3875,13 +3883,29 @@ export class LinuxProcessReuseBackend {
 						let checkedOwnWriterIndex = 0;
 						const checkedHostFileStamps = new Map<string, string>();
 						const checkedReplayedExternalKeys = new Set<string>();
-						const metadataDelta = tail.openActiveDelta?.("metadataChanged");
 						const volatileCheckEnabled =
 							!speculativeConfig().processReuse.contentAddressedPaths.length &&
 							speculativeConfig().processReuse.volatilePaths.length > 0;
-						const readDelta = volatileCheckEnabled ? tail.openActiveDelta?.("reads") : undefined;
-						const listedDelta = volatileCheckEnabled ? tail.openActiveDelta?.("listings") : undefined;
+						let metadataDelta: ReturnType<NonNullable<TraceTail["openActiveDelta"]>> | undefined;
+						let readDelta: ReturnType<NonNullable<TraceTail["openActiveDelta"]>> | undefined;
+						let listedDelta: ReturnType<NonNullable<TraceTail["openActiveDelta"]>> | undefined;
 						let liveStatDelta: ReturnType<NonNullable<TraceTail["openActiveDelta"]>> | undefined;
+						const resetExternalWaitState = () => {
+							liveStatDelta?.close();
+							liveStatDelta = undefined;
+							checkedOwnWriterIndex = 0;
+							checkedReplayedExternalKeys.clear();
+						};
+						const onBoostRefsChanged = !domain
+							? (active: boolean) => {
+									if (!active) resetExternalWaitState();
+									else if (!processExited && !probeStopped) liveStatDelta ??= tail.openActiveDelta?.("liveStats");
+								}
+							: undefined;
+						if (onBoostRefsChanged) {
+							session.onBoostRefsChanged = onBoostRefsChanged;
+							if (session.boostRefs > 0) liveStatDelta = tail.openActiveDelta?.("liveStats");
+						}
 						const checkFixedExternalStat = (
 							rawPath: string,
 							follow: boolean,
@@ -3952,17 +3976,7 @@ export class LinuxProcessReuseBackend {
 						// Without targeted external push notifications, check live non-revoked external metadata once at consumer wait
 						// entry (seeded with the current active set) and incrementally per newly registered entry during the wait.
 						const checkConsumerWaitExternalInputs = (snap: TraceTail): LiveAdoptabilityResult | undefined => {
-							if (session.boostRefs <= 0) {
-								if (liveStatDelta) {
-									liveStatDelta.close();
-									liveStatDelta = undefined;
-								}
-								if (checkedOwnWriterIndex !== 0 || checkedReplayedExternalKeys.size > 0) {
-									checkedOwnWriterIndex = 0;
-									checkedReplayedExternalKeys.clear();
-								}
-								return undefined;
-							}
+							if (session.boostRefs <= 0) return undefined;
 							if (!processExited) {
 								liveStatDelta ??= snap.openActiveDelta?.("liveStats");
 								if (liveStatDelta && liveStatDelta.pending.size > 0) {
@@ -4194,6 +4208,7 @@ export class LinuxProcessReuseBackend {
 										}
 									}
 								}
+								metadataDelta ??= snap.openActiveDelta?.("metadataChanged");
 								if (metadataDelta && metadataDelta.pending.size > 0) {
 									for (const rawChanged of metadataDelta.pending) {
 										metadataDelta.pending.delete(rawChanged);
@@ -4212,6 +4227,10 @@ export class LinuxProcessReuseBackend {
 											/* Vanished private object or unreadable path is verified at seal time. */
 										}
 									}
+								}
+								if (volatileCheckEnabled) {
+									readDelta ??= snap.openActiveDelta?.("reads");
+									listedDelta ??= snap.openActiveDelta?.("listings");
 								}
 								if (
 									volatileCheckEnabled &&
@@ -4336,11 +4355,15 @@ export class LinuxProcessReuseBackend {
 						};
 						stopProbe = () => {
 							probeStopped = true;
-							liveStatDelta?.close();
-							liveStatDelta = undefined;
+							if (onBoostRefsChanged && session.onBoostRefsChanged === onBoostRefsChanged)
+								session.onBoostRefsChanged = undefined;
+							resetExternalWaitState();
 							metadataDelta?.close();
+							metadataDelta = undefined;
 							readDelta?.close();
+							readDelta = undefined;
 							listedDelta?.close();
+							listedDelta = undefined;
 							if (session.rootProbe === probeSelfUnadoptable) session.rootProbe = undefined;
 						};
 						let launchArgv: readonly [string, ...string[]] | undefined;
