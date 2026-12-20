@@ -2982,6 +2982,21 @@ export class WorkspaceSandboxService {
 							await openDescriptors(changes.filter((change) => isSandboxFileChange(change)));
 							await mapFilesystem(changes, verifyDescriptor);
 						}
+						const ensuredStagingDirs = new Set<string>();
+						for (const change of changes)
+							if (
+								!change.validationOnly &&
+								isSandboxFileChange(change) &&
+								!change.operation &&
+								!change.object &&
+								change.after !== undefined
+							) {
+								const stagingDir = change.before !== undefined ? path.dirname(change.target) : change.root;
+								if (!ensuredStagingDirs.has(stagingDir)) {
+									await mkdir(stagingDir, { recursive: true });
+									ensuredStagingDirs.add(stagingDir);
+								}
+							}
 						await mapFilesystem(changes, async (change) => {
 							if (
 								!change.validationOnly &&
@@ -2991,7 +3006,7 @@ export class WorkspaceSandboxService {
 								change.after !== undefined
 							) {
 								const stagingDir = change.before !== undefined ? path.dirname(change.target) : change.root;
-								staged.set(change, await stageAtomicWrite(change.after, change.afterMode, stagingDir));
+								staged.set(change, await stageAtomicWrite(change.after, change.afterMode, stagingDir, true));
 							}
 						});
 						await restoreModifiedTimes(
@@ -3039,7 +3054,7 @@ export class WorkspaceSandboxService {
 								key: filesystemPathKey(change.target),
 							}),
 						)) {
-							await assertCommitTarget(change, (target, read) => captureFilesystemEntry(target, read, view));
+							await assertCommitTarget(change, undefined, view);
 							if (change.kind === "directory") {
 								if (!change.after) {
 									await rmdir(change.target);
@@ -3105,8 +3120,15 @@ export class WorkspaceSandboxService {
 							if (temporary) {
 								await createParentDirectories(change.root, change.target, view, createdDirectories, parents);
 								const mode = resolveCommitMode(baselines.get(change) as RegularFileState | undefined, change);
+								const replaceMode =
+									!change.object &&
+									process.platform !== "win32" &&
+									change.afterMode !== undefined &&
+									mode === change.afterMode
+										? undefined
+										: mode;
 								try {
-									await replaceFile(temporary, change.target, mode);
+									await replaceFile(temporary, change.target, replaceMode);
 								} catch (error) {
 									if (
 										process.platform !== "win32" ||
@@ -3117,7 +3139,7 @@ export class WorkspaceSandboxService {
 									// NTFS can deny replacement of an open name while allowing its unlink. Retained handles stay on the old object.
 									nativeStarted = true;
 									await unlink(change.target);
-									await replaceFile(temporary, change.target, mode);
+									await replaceFile(temporary, change.target, replaceMode);
 								}
 								staged.delete(change);
 							} else {
@@ -9020,6 +9042,7 @@ function createThinkfsStructureCapture(
 async function assertCommitTarget(
 	change: SandboxWorkspaceChange,
 	capture?: typeof captureFilesystemEntry,
+	view?: FilesystemReadView,
 ): Promise<void> {
 	const root = path.resolve(change.root);
 	const target = path.resolve(change.target);
@@ -9051,7 +9074,7 @@ async function assertCommitTarget(
 			if (!path.isAbsolute(name) || !containsFilesystemPath(root, name) || path.resolve(name) === root)
 				throw new Error("file object name escapes workspace");
 		}
-	await assertNoSymlinkPath(root, change.kind === "symlink" ? path.dirname(target) : target, capture);
+	await assertNoSymlinkPath(root, change.kind === "symlink" ? path.dirname(target) : target, capture, view);
 }
 export async function readRegularState(
 	target: string,
@@ -9397,8 +9420,9 @@ async function stageAtomicWrite(
 	content: ContentVersion,
 	mode: number | undefined,
 	stagingDirectory: string,
+	directoryEnsured = false,
 ): Promise<string> {
-	await mkdir(stagingDirectory, { recursive: true });
+	if (!directoryEnsured) await mkdir(stagingDirectory, { recursive: true });
 	const temporary = path.join(stagingDirectory, `${SANDBOX_STAGING_FILE_PREFIX}${randomUUID()}.tmp`);
 	const fileMode = process.platform === "win32" ? undefined : mode;
 	const handle = await open(temporary, "wx", fileMode ?? 0o600);
@@ -9518,11 +9542,14 @@ async function withCommitLocks<T>(
 					.map((name) => path.resolve(name)),
 			),
 		];
-		const resolveQueueKey = (target: string) =>
-			view.realpath(target).catch((error) => {
+		const resolveQueueKey = (target: string): string | Promise<string> => {
+			const fast = view.realpathOrSelfSync(target);
+			if (fast !== undefined) return fast;
+			return view.realpath(target).catch((error) => {
 				if (isMissing(error) || hasErrorCode(error, "ENOTDIR")) return target;
 				throw error;
 			});
+		};
 		const resolve = () =>
 			mapFilesystem(names, async (name) => {
 				if (symlinkTargets.has(name)) {

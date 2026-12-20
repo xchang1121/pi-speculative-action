@@ -464,7 +464,10 @@ export async function writeContent(
 	const next = after instanceof ChunkedContent ? after.manifest : undefined;
 	const chunkBytes = next ? contentBlockBytes(next) : speculativeConfig().filesystem.chunkBytes;
 	let written = false;
-	if (!before || before.byteLength < after.byteLength) {
+	const needsPreTruncate = before
+		? before.byteLength < after.byteLength
+		: after.byteLength === 0 || Boolean(next?.chunks.some((chunk) => chunk === null));
+	if (needsPreTruncate) {
 		await handle.truncate(after.byteLength);
 		written = true;
 	}

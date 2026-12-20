@@ -513,7 +513,8 @@ export class FilesystemReadView {
 		target: string,
 		follow: boolean,
 		needStat: boolean,
-	): { readonly stat?: BigIntStats; readonly resolved: string } | undefined {
+		ignoreError?: "enoent" | "missing",
+	): { readonly stat?: BigIntStats; readonly resolved?: string; readonly missing?: true } | undefined {
 		if (typeof this.descriptor !== "number" || !this.reader)
 			throw new Error("read-only filesystem view is closed or unavailable");
 		const absolute = path.isAbsolute(target) ? target : `${process.cwd()}/${target}`;
@@ -530,7 +531,13 @@ export class FilesystemReadView {
 		nativeIoBuffer[NATIVE_PATH_OFFSET + pathBytes] = 0;
 		const rlen = this.reader(-18, nativeIoBuffer);
 		if (!Number.isInteger(rlen)) throw new Error("native filesystem stat unavailable");
-		if (rlen < 0) throw filesystemReadError(`filesystem open failed: ${target} (flags=${flags})`, rlen);
+		if (rlen < 0) {
+			if (ignoreError) {
+				const code = getSystemErrorName(rlen);
+				if (code === "ENOENT" || (ignoreError === "missing" && code === "ENOTDIR")) return { missing: true };
+			}
+			throw filesystemReadError(`filesystem open failed: ${target} (flags=${flags})`, rlen);
+		}
 		const resolved = nativeIoBuffer.toString("utf8", NATIVE_PATH_OFFSET, NATIVE_PATH_OFFSET + rlen);
 		this.observed.add(resolved);
 		return needStat
@@ -564,11 +571,31 @@ export class FilesystemReadView {
 			return { stat: (follow ? statSync : lstatSync)(target, { bigint: true }) };
 		}
 		const fast = this.fastStatOrPath(target, follow, true);
-		if (!fast) return undefined;
+		if (!fast || !fast.resolved) return undefined;
 		return {
 			stat: fast.stat!,
 			resolvedPath: fast.resolved.endsWith(" (deleted)") ? undefined : fast.resolved,
 		};
+	}
+	statIfExistsSync(target: string, follow = false): { readonly stat?: BigIntStats } | undefined {
+		if (this.ambient) {
+			if (process.platform !== "linux") return undefined;
+			try {
+				return { stat: (follow ? statSync : lstatSync)(target, { bigint: true }) };
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
+				throw error;
+			}
+		}
+		const fast = this.fastStatOrPath(target, follow, true, "enoent");
+		if (!fast) return undefined;
+		return fast.missing ? {} : { stat: fast.stat! };
+	}
+	realpathOrSelfSync(target: string): string | undefined {
+		if (this.ambient) return undefined;
+		const fast = this.fastStatOrPath(target, true, false, "missing");
+		if (!fast) return undefined;
+		return fast.missing ? target : fast.resolved!;
 	}
 	async statWithPath(
 		target: string,
@@ -588,7 +615,7 @@ export class FilesystemReadView {
 	async realpath(target: string): Promise<string> {
 		if (this.ambient) return process.platform === "linux" ? realpathSync(target) : fs.realpath(target);
 		const fast = this.fastStatOrPath(target, true, false);
-		if (fast) return fast.resolved;
+		if (fast?.resolved) return fast.resolved;
 		return this.observe(target, true, (_fd, resolved) => resolved);
 	}
 	async readlink(target: string): Promise<string> {
@@ -1728,14 +1755,43 @@ export async function assertNoSymlinkPath(
 	root: string,
 	target: string,
 	capture?: typeof captureFilesystemEntry,
+	view?: FilesystemReadView,
 ): Promise<void> {
 	const resolvedRoot = path.resolve(root);
 	const resolvedTarget = path.resolve(target);
 	if (!containsFilesystemPath(resolvedRoot, resolvedTarget))
 		throw new Error(`sandbox path escapes workspace: ${resolvedTarget}`);
+	if (!capture && view?.isNativeFastStat) {
+		const components = resolvedTarget.slice(resolvedRoot.length).split(path.sep).filter(Boolean);
+		let current = resolvedRoot;
+		let fellBack = false;
+		for (let i = 0; i <= components.length; i++) {
+			const observed = view.statIfExistsSync(current, false);
+			if (!observed) {
+				fellBack = true;
+				break;
+			}
+			const info = observed.stat;
+			const first = i === 0;
+			if (!info) {
+				if (first) throw new Error(`sandbox workspace root does not exist: ${resolvedRoot}`);
+				return;
+			}
+			if (first && (info.isSymbolicLink() || !info.isDirectory()))
+				throw new Error("sandbox workspace root must be a real directory");
+			if (info.isSymbolicLink())
+				throw new Error(`sandbox path contains symlink: ${slash(path.relative(resolvedRoot, current))}`);
+			if (!info.isFile() && !info.isDirectory()) throw new Error("sandbox path contains a special file");
+			if (i < components.length) {
+				if (!info.isDirectory()) throw new Error("filesystem path component is not a directory");
+				current = path.resolve(current, components[i]!);
+			}
+		}
+		if (!fellBack) return;
+	}
 	for await (const entry of walkFilesystemPath(resolvedTarget, {
 		start: resolvedRoot,
-		...(capture ? { capture } : {}),
+		...(capture ? { capture } : view ? { view } : {}),
 	})) {
 		const first = entry.path === resolvedRoot;
 		const info = entry.info;
