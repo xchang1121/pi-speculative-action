@@ -337,8 +337,6 @@ export type DynamicDependencyValidation = (
 			readonly staleDependency?: DynamicDependency;
 			/** Actual host observation that mismatched `staleDependency`, when present. */
 			readonly staleObserved?: DynamicDependency;
-			/** Observed stat fields from the same call that detected a metadata mismatch, when available. */
-			readonly staleObservedStat?: FilesystemObservationEvidence;
 			/** Validation proof stage that detected the mismatch. */
 			readonly staleStage?: "shared_cache" | "sync_fast" | "async_capture";
 			/** Current evidence, when the original observation shape could still be captured. */
@@ -777,7 +775,6 @@ async function validateDependenciesInView(
 				readonly value: DynamicDependency | string | undefined;
 				readonly physicalPath?: string;
 				readonly proof?: ValidatedPathProof;
-				readonly observedStat?: FilesystemObservationEvidence;
 		  }
 		| undefined => {
 		if (expected.kind === "symlink" || expected.kind === "lock" || expected.kind === "free_port") return undefined;
@@ -816,7 +813,6 @@ async function validateDependenciesInView(
 			return {
 				physicalPath,
 				proof,
-				observedStat: projected,
 				value: {
 					kind: "metadata",
 					path: expected.path,
@@ -874,13 +870,11 @@ async function validateDependenciesInView(
 		expected: DynamicDependency,
 		observed: DynamicDependency | undefined,
 		staleStage: "shared_cache" | "sync_fast" | "async_capture",
-		observedStat?: FilesystemObservationEvidence,
 	): DynamicDependencyValidation => ({
 		status: "stale",
 		changed: Object.freeze([expected.path]),
 		staleDependency: expected,
 		...(observed ? { staleObserved: observed } : {}),
-		...(observedStat ? { staleObservedStat: observedStat } : {}),
 		staleStage,
 		dependencies: Object.freeze([]),
 		...metrics(),
@@ -890,11 +884,10 @@ async function validateDependenciesInView(
 		expected: DynamicDependency,
 		value: DynamicDependency | string | undefined,
 		stage: "shared_cache" | "sync_fast",
-		observedStat?: FilesystemObservationEvidence,
 	): DynamicDependencyValidation | undefined => {
 		checks[index] = value;
 		if (context.failFast && typeof value !== "string" && !matchesExpected(value, expected))
-			return staleResult(expected, value, stage, observedStat);
+			return staleResult(expected, value, stage);
 	};
 	if (scope && sharedCacheConsistent() && scope.observed.size) {
 		for (let i = 0; i < expectations.length; i++) {
@@ -929,7 +922,7 @@ async function validateDependenciesInView(
 			continue;
 		}
 		if (scope) recordObserved(obsKeys![i]!, expected, fast.value, fast.physicalPath, fast.proof);
-		const stale = settleFast(i, expected, fast.value, "sync_fast", fast.observedStat);
+		const stale = settleFast(i, expected, fast.value, "sync_fast");
 		if (stale) {
 			if (!scope) await borrowed?.verify();
 			return stale;
@@ -939,10 +932,8 @@ async function validateDependenciesInView(
 		| {
 				readonly expected: DynamicDependency;
 				readonly observed?: DynamicDependency;
-				readonly observedStat?: FilesystemObservationEvidence;
 		  }
 		| undefined;
-	const fallbackObservedStats = new Map<number, FilesystemObservationEvidence>();
 	let occupiedPorts: Promise<ReadonlySet<number>> | undefined;
 	if (fallbackIndices.length) {
 		await mapFilesystem(
@@ -1007,19 +998,12 @@ async function validateDependenciesInView(
 							case "symlink":
 								result = await captureSymlinkDependency(physicalPath, expected.path, view, onStat);
 								break;
-							case "metadata": {
-								let observedMetaStat: FilesystemObservationEvidence | undefined;
-								const onMetaStat = (target: string, stat: BigIntStats, follow = false, resolvedPath?: string) => {
-									onStat?.(target, stat, follow, resolvedPath);
-									observedMetaStat = context.projectMetadata ? context.projectMetadata(target, stat) : stat;
-								};
+							case "metadata":
 								result = await captureMetadataDependency(
 									physicalPath, expected.path, expected.followSymlinks,
-									expected.fields, view, undefined, context.projectMetadata, onMetaStat,
+									expected.fields, view, undefined, context.projectMetadata, onStat,
 								);
-								if (observedMetaStat) fallbackObservedStats.set(index, observedMetaStat);
 								break;
-							}
 							case "lock":
 								result = await probeLock(physicalPath, expected.path, expected.exclusive, view, onStat);
 								break;
@@ -1039,7 +1023,7 @@ async function validateDependenciesInView(
 				if (scope && !context.signal?.aborted) recordObserved(obsKeys![index]!, expected, result, physicalPath, capturedProof);
 				checks[index] = result;
 				if (context.failFast && typeof result !== "string" && !matchesExpected(result, expected)) {
-					fastStale ??= { expected, observed: result, observedStat: fallbackObservedStats.get(index) };
+					fastStale ??= { expected, observed: result };
 				}
 			},
 			context.signal,
@@ -1047,13 +1031,12 @@ async function validateDependenciesInView(
 	}
 	if (fastStale !== undefined) {
 		if (!scope) await borrowed?.verify();
-		return staleResult(fastStale.expected, fastStale.observed, "async_capture", fastStale.observedStat);
+		return staleResult(fastStale.expected, fastStale.observed, "async_capture");
 	}
 	let firstStale:
 		| {
 				readonly expected: DynamicDependency;
 				readonly observed?: DynamicDependency;
-				readonly observedStat?: FilesystemObservationEvidence;
 		  }
 		| undefined;
 	for (const [index, observed] of checks.entries()) {
@@ -1061,7 +1044,7 @@ async function validateDependenciesInView(
 		const expected = expectations[index]!;
 		if (observed) current.push(observed);
 		if (!matchesExpected(observed, expected)) {
-			firstStale ??= { expected, observed, observedStat: fallbackObservedStats.get(index) };
+			firstStale ??= { expected, observed };
 			changed.push(expected.path);
 		}
 	}
@@ -1078,7 +1061,6 @@ async function validateDependenciesInView(
 						? {
 								staleDependency: firstStale.expected,
 								...(firstStale.observed ? { staleObserved: firstStale.observed } : {}),
-								...(firstStale.observedStat ? { staleObservedStat: firstStale.observedStat } : {}),
 								staleStage: "async_capture" as const,
 							}
 						: {}),
@@ -1093,7 +1075,6 @@ export function describeStaleDependency(
 	observed?: DynamicDependency,
 	stage?: string,
 	origin?: string,
-	statDetail?: string,
 ): string {
 	let mode: string;
 	let fields = "";
@@ -1150,7 +1131,7 @@ export function describeStaleDependency(
 			mode = `port:${expected.port}`;
 			break;
 	}
-	return `${expected.path} [kind=${expected.kind} mode=${mode}${fields}${origin ? ` origin=${origin}` : ""}${stage ? ` stage=${stage}` : ""} mismatch=${mismatch}${statDetail ? ` ${statDetail}` : ""}]`;
+	return `${expected.path} [kind=${expected.kind} mode=${mode}${fields}${origin ? ` origin=${origin}` : ""}${stage ? ` stage=${stage}` : ""} mismatch=${mismatch}]`;
 }
 /** A lock still holds as a dependency while no one holds one it would conflict with: /proc/locks lists every flock, record and
  * open-file lock by device and inode. A missing file is gone, not made. */

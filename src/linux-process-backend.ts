@@ -2544,10 +2544,6 @@ export class LinuxProcessReuseBackend {
 						validateController.signal,
 						session.sealing.dependencyOrigins,
 						true,
-						(target) => {
-							const rel = relativeFilesystemPath(session.sourceRoot, target);
-							return rel !== undefined ? session.workspace.liveOriginal?.get(rel) : undefined;
-						},
 					).catch((error: unknown) => {
 						if (validateController.signal.aborted || currentAdmission().kind === "disposed")
 							return admissionFailure("indeterminate", "process_session_disposed");
@@ -7653,13 +7649,17 @@ async function captureDependencies(
 			}
 		}
 	}
-	for (const effect of effects.effects) {
+	const effectDeps = await mapFilesystem(effects.effects, async (effect) => {
 		const physical = session.projection.toPhysical(effect.logicalPath);
-		if (!physical) {
-			add(undefined, `effect_unmapped:${effect.logicalPath}`);
-			continue;
-		}
-		add(await workspaceDependency(physical, effect.logicalPath, "input"));
+		if (!physical) return { logicalPath: effect.logicalPath, unmapped: true as const };
+		return {
+			logicalPath: effect.logicalPath,
+			dep: await workspaceDependency(physical, effect.logicalPath, "input"),
+		};
+	});
+	for (const item of effectDeps) {
+		if ("unmapped" in item) add(undefined, `effect_unmapped:${item.logicalPath}`);
+		else add(item.dep);
 	}
 	for (const [target, dependency] of external.before) {
 		if (external.hostBefore.has(target)) addHost(dependency, `external_write:${target}`);
@@ -8925,7 +8925,6 @@ export async function validateTransferredProcessEvidence(
 	signal?: AbortSignal,
 	dependencyOrigins?: ReadonlyMap<string, string>,
 	collectProofs = false,
-	baselineStatLookup?: (logicalPath: string) => FilesystemObservationEvidence | undefined,
 ): Promise<
 	ResourceValidation & {
 		readonly proofs?: ReadonlyMap<string, ValidatedPathProof>;
@@ -8958,34 +8957,12 @@ export async function validateTransferredProcessEvidence(
 	if (validation.status === "valid")
 		return { status: "valid", metrics, ...(validation.proofs ? { proofs: validation.proofs } : {}) };
 	if (validation.status === "stale") {
-		let statDetail: string | undefined;
-		if (validation.staleDependency?.kind === "metadata" && validation.staleObservedStat) {
-			const base = baselineStatLookup?.(validation.staleDependency.path);
-			if (base) {
-				const fields = validation.staleDependency.fields ?? FILESYSTEM_OBSERVATION_FIELDS;
-				const obs = validation.staleObservedStat;
-				const diffFields = () =>
-					fields
-						.filter((field) => String(base[field]) !== String(obs[field]))
-						.map((field) => `${field}:${String(base[field])}->${String(obs[field])}`)
-						.join(",");
-				const baseDigest = filesystemObservationDigest(base, fields);
-				if (baseDigest === validation.staleDependency.digest) {
-					statDetail = `base=exp diff=${diffFields()}`;
-				} else if (baseDigest === filesystemObservationDigest(obs, fields)) {
-					statDetail = "base=host";
-				} else {
-					statDetail = `base!=both base_vs_host=${diffFields()}`;
-				}
-			}
-		}
 		const primary = validation.staleDependency
 			? describeStaleDependency(
 					validation.staleDependency,
 					validation.staleObserved,
 					validation.staleStage,
 					dependencyOrigins?.get(dynamicDependencyIdentity(validation.staleDependency)),
-					statDetail,
 				)
 			: undefined;
 		const extras = validation.staleDependency
