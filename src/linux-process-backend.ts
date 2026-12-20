@@ -3592,8 +3592,6 @@ export class LinuxProcessReuseBackend {
 									executable,
 									channel?.identity,
 									domain?.scheduling ?? session.scheduling,
-									session.workspace,
-									signal,
 								),
 							),
 						);
@@ -6114,7 +6112,7 @@ export class LinuxProcessReuseBackend {
 			: invocation.environment;
 		const request = { ...invocation, cwd, environment };
 		const identity = launch ? controlledSubcomputeChannel(environment)?.identity : invocation.stepIdentity;
-		const prototype = await this.prototype(projection, request, executable, identity, undefined, undefined, signal);
+		const prototype = await this.prototype(projection, request, executable, identity);
 		if (processWeakKey(prototype) !== binding.key) throw new Error("bound process execution context changed");
 		signal.throwIfAborted();
 		return { request, executable, prototype };
@@ -6125,14 +6123,9 @@ export class LinuxProcessReuseBackend {
 		executable: string,
 		stepIdentity = controlledSubcomputeChannel(request.environment)?.identity,
 		scheduling?: ProcessSchedulingContext,
-		workspace?: SandboxWorkspaceContext,
-		signal?: AbortSignal,
 	): Promise<ExecPrototype> {
-		const resolveDigest = async () =>
-			(await workspace?.baselineExecutableDigest?.(executable, request.imageSource, signal)) ??
-			(await hashExecutableFile(request.imageSource ?? executable, signal));
 		const [digest, ready, effectiveScheduling] = await Promise.all([
-			resolveDigest(),
+			hashExecutableFile(request.imageSource ?? executable),
 			this.resolveReady(),
 			scheduling ? Promise.resolve(scheduling) : captureProcessScheduling(process.pid).then(forkedProcessScheduling),
 		]);

@@ -16,7 +16,6 @@ import {
 	readFileSync,
 	readlinkSync,
 	renameSync,
-	statSync,
 	unlinkSync,
 	utimesSync,
 	writeSync,
@@ -1728,12 +1727,6 @@ export interface SandboxWorkspaceContext {
 	readonly liveSourceIdentity?: (stat: BigIntStats) => BigIntStats | undefined;
 	/** True when this workspace reads an immutable frozen baseline (ThinkFS) rather than live host lower files. */
 	readonly hasFrozenBaseline?: boolean;
-	/** Return the immutable ThinkFS baseline digest for a provably untouched branch executable. */
-	readonly baselineExecutableDigest?: (
-		executablePhysicalPath: string,
-		imageSourcePath?: string,
-		signal?: AbortSignal,
-	) => Promise<Sha256Digest | undefined>;
 	/** Host baseline stats captured when mounting a live lower view, keyed by normalized relative path. */
 	readonly liveOriginal?: ReadonlyMap<string, BigIntStats>;
 	/** Root entry names owned by the isolation substrate and invisible to effect observation. */
@@ -1877,126 +1870,116 @@ function proveThinkfsBaselineEntry(
 		: (cache.listedEntries.get(norm) ?? cache.unlistedEntries.get(norm));
 	if (existing) return existing;
 	const map = listed ? cache.listedEntries : cache.unlistedEntries;
-	let lease: ThinkfsBaselineGeneration;
-	try {
-		lease = generation.retain();
-	} catch (error) {
-		return Promise.reject(error);
-	}
 	const pending = (async (): Promise<WorkspaceStructureEntry | undefined> => {
-		try {
-			if (listed) {
-				const priorUnlisted = cache.unlistedEntries.get(norm);
-				if (priorUnlisted) {
-					const resolved = await priorUnlisted;
-					if (!resolved || resolved.kind !== "directory") return resolved;
-				}
+		if (listed) {
+			const priorUnlisted = cache.unlistedEntries.get(norm);
+			if (priorUnlisted) {
+				const resolved = await priorUnlisted;
+				if (!resolved || resolved.kind !== "directory") return resolved;
 			}
-			if (norm) {
-				const sep = norm.lastIndexOf("/");
-				const parent = sep >= 0 ? norm.slice(0, sep) : "";
-				const parentEntry = await proveThinkfsBaselineEntry(lease, cache, parent, false);
-				if (!parentEntry) return undefined;
-				if (parentEntry.kind === "symlink") {
-					throw new Error(`workspace baseline path traverses symlink: ${resource}`);
-				}
-				if (parentEntry.kind !== "directory") return undefined;
+		}
+		if (norm) {
+			const sep = norm.lastIndexOf("/");
+			const parent = sep >= 0 ? norm.slice(0, sep) : "";
+			const parentEntry = await proveThinkfsBaselineEntry(generation, cache, parent, false);
+			if (!parentEntry) return undefined;
+			if (parentEntry.kind === "symlink") {
+				throw new Error(`workspace baseline path traverses symlink: ${resource}`);
 			}
-			return await lease.withFrozenRoot(async (frozen) => {
-				const target = norm ? path.join(frozen.root, norm) : frozen.root;
-				let captured: Awaited<ReturnType<typeof captureFilesystemEntry>>;
-				try {
-					captured = await captureFilesystemEntry(target, listed ? "directory" : undefined);
-				} catch (error) {
-					if (isMissing(error) || hasErrorCode(error, "ENOTDIR")) return undefined;
-					throw error;
-				}
-				if (captured.info.dev !== frozen.dev) {
-					throw new Error(`ThinkFS frozen baseline mount mismatch: ${resource}`);
-				}
-				const stat = captured.info;
-				if (stat.isDirectory()) {
-					const excludes = norm ? [] : speculativeConfig().filesystem.excludes;
-					return listed
-						? captureWorkspaceStructureEntry(captured, excludes)
-						: {
-								kind: "directory",
-								observed: Object.fromEntries(
-									FILESYSTEM_OBSERVATION_FIELDS.map((field) => [field, stat[field]]),
-								) as FilesystemObservationEvidence,
-								entriesDigest: "" as Sha256Digest,
-								metadataDigest: filesystemMetadataDigest(stat),
-								changeDigest: statChangeDigest(stat),
-								changeTimeMs: statMilliseconds(stat, "ctime"),
-								mode: Number(stat.mode & 511n),
-								uid: Number(stat.uid),
-								gid: Number(stat.gid),
-							};
-				}
-				if (stat.isFile()) {
-					const base = captureWorkspaceStructureEntry(captured) as Extract<WorkspaceStructureEntry, { kind: "file" }>;
-					const observed = Object.fromEntries(
-						FILESYSTEM_OBSERVATION_FIELDS.map((field) => [field, stat[field]]),
-					) as FilesystemObservationEvidence;
-					let entry: Extract<WorkspaceStructureEntry, { kind: "file" }> = { ...base, observed };
-					const hostStat = cache.original.get(norm);
-					const synth = cache.baselineSnapshot.entries.get(norm);
-					if (
-						stat.nlink === 1n &&
-						hostStat &&
-						hostStat.nlink > 1n &&
-						stat.ino !== hostStat.ino &&
-						sameNonInodeFileMetadata(stat, hostStat) &&
-						synth?.kind === "file" &&
-						synth.links === Number(hostStat.nlink) &&
-						synth.aliases?.length === synth.links
-					) {
-						let allSiblingsMatch = true;
-						for (const alias of synth.aliases) {
-							const relAlias = relativeFilesystemPath(cache.baselineSnapshot.root, alias);
-							if (!relAlias) {
-								allSiblingsMatch = false;
-								break;
-							}
-							const normAlias = normalizeFrozenBaselinePath(relAlias);
-							const aliasSep = normAlias.lastIndexOf("/");
-							const aliasParent = aliasSep >= 0 ? normAlias.slice(0, aliasSep) : "";
-							const aliasParentEntry = await proveThinkfsBaselineEntry(lease, cache, aliasParent, false);
-							if (aliasParentEntry?.kind !== "directory") {
-								allSiblingsMatch = false;
-								break;
-							}
-							try {
-								const sib = lstatSync(path.join(frozen.root, normAlias), { bigint: true });
-								if (sib.dev !== frozen.dev) {
-									throw new Error(`ThinkFS frozen baseline mount mismatch: ${relAlias}`);
-								}
-								if (!sameNonInodeFileMetadata(sib, hostStat)) {
-									allSiblingsMatch = false;
-									break;
-								}
-							} catch (error) {
-								if (!isMissing(error) && !hasErrorCode(error, "ENOTDIR")) throw error;
-								allSiblingsMatch = false;
-								break;
-							}
+			if (parentEntry.kind !== "directory") return undefined;
+		}
+		return generation.withFrozenRoot(async (frozen) => {
+			const target = norm ? path.join(frozen.root, norm) : frozen.root;
+			let captured: Awaited<ReturnType<typeof captureFilesystemEntry>>;
+			try {
+				captured = await captureFilesystemEntry(target, listed ? "directory" : undefined);
+			} catch (error) {
+				if (isMissing(error) || hasErrorCode(error, "ENOTDIR")) return undefined;
+				throw error;
+			}
+			if (captured.info.dev !== frozen.dev) {
+				throw new Error(`ThinkFS frozen baseline mount mismatch: ${resource}`);
+			}
+			const stat = captured.info;
+			if (stat.isDirectory()) {
+				const excludes = norm ? [] : speculativeConfig().filesystem.excludes;
+				return listed
+					? captureWorkspaceStructureEntry(captured, excludes)
+					: {
+							kind: "directory",
+							observed: Object.fromEntries(
+								FILESYSTEM_OBSERVATION_FIELDS.map((field) => [field, stat[field]]),
+							) as FilesystemObservationEvidence,
+							entriesDigest: "" as Sha256Digest,
+							metadataDigest: filesystemMetadataDigest(stat),
+							changeDigest: statChangeDigest(stat),
+							changeTimeMs: statMilliseconds(stat, "ctime"),
+							mode: Number(stat.mode & 511n),
+							uid: Number(stat.uid),
+							gid: Number(stat.gid),
+						};
+			}
+			if (stat.isFile()) {
+				const base = captureWorkspaceStructureEntry(captured) as Extract<WorkspaceStructureEntry, { kind: "file" }>;
+				const observed = Object.fromEntries(
+					FILESYSTEM_OBSERVATION_FIELDS.map((field) => [field, stat[field]]),
+				) as FilesystemObservationEvidence;
+				let entry: Extract<WorkspaceStructureEntry, { kind: "file" }> = { ...base, observed };
+				const hostStat = cache.original.get(norm);
+				const synth = cache.baselineSnapshot.entries.get(norm);
+				if (
+					stat.nlink === 1n &&
+					hostStat &&
+					hostStat.nlink > 1n &&
+					stat.ino !== hostStat.ino &&
+					sameNonInodeFileMetadata(stat, hostStat) &&
+					synth?.kind === "file" &&
+					synth.links === Number(hostStat.nlink) &&
+					synth.aliases?.length === synth.links
+				) {
+					let allSiblingsMatch = true;
+					for (const alias of synth.aliases) {
+						const relAlias = relativeFilesystemPath(cache.baselineSnapshot.root, alias);
+						if (!relAlias) {
+							allSiblingsMatch = false;
+							break;
 						}
-						if (allSiblingsMatch) {
-							entry = {
-								...entry,
-								links: synth.links,
-								aliases: synth.aliases,
-								metadataDigest: synth.metadataDigest,
-							};
+						const normAlias = normalizeFrozenBaselinePath(relAlias);
+						const aliasSep = normAlias.lastIndexOf("/");
+						const aliasParent = aliasSep >= 0 ? normAlias.slice(0, aliasSep) : "";
+						const aliasParentEntry = await proveThinkfsBaselineEntry(generation, cache, aliasParent, false);
+						if (aliasParentEntry?.kind !== "directory") {
+							allSiblingsMatch = false;
+							break;
+						}
+						try {
+							const sib = lstatSync(path.join(frozen.root, normAlias), { bigint: true });
+							if (sib.dev !== frozen.dev) {
+								throw new Error(`ThinkFS frozen baseline mount mismatch: ${relAlias}`);
+							}
+							if (!sameNonInodeFileMetadata(sib, hostStat)) {
+								allSiblingsMatch = false;
+								break;
+							}
+						} catch (error) {
+							if (!isMissing(error) && !hasErrorCode(error, "ENOTDIR")) throw error;
+							allSiblingsMatch = false;
+							break;
 						}
 					}
-					return entry;
+					if (allSiblingsMatch) {
+						entry = {
+							...entry,
+							links: synth.links,
+							aliases: synth.aliases,
+							metadataDigest: synth.metadataDigest,
+						};
+					}
 				}
-				return captureWorkspaceStructureEntry(captured);
-			});
-		} finally {
-			lease.release();
-		}
+				return entry;
+			}
+			return captureWorkspaceStructureEntry(captured);
+		});
 	})().catch((error) => {
 		if (map.get(norm) === pending) map.delete(norm);
 		throw error;
@@ -2009,49 +1992,31 @@ function proveThinkfsBaselineDigest(
 	generation: ThinkfsBaselineGeneration,
 	cache: ThinkfsBaselineProofCache,
 	resource: string,
-	signal?: AbortSignal,
 ): Promise<Sha256Digest | undefined> {
-	if (signal?.aborted) return Promise.reject(signal.reason);
 	const norm = normalizeFrozenBaselinePath(resource);
 	const existing = cache.fileDigests.get(norm);
-	if (existing) {
-		if (!signal) return existing;
-		existing.catch(() => undefined);
-		return awaitWithSignal(existing, signal);
-	}
-	let lease: ThinkfsBaselineGeneration;
-	try {
-		lease = generation.retain();
-	} catch (error) {
-		return Promise.reject(error);
-	}
+	if (existing) return existing;
 	const pending = (async (): Promise<Sha256Digest | undefined> => {
-		try {
-			const entry = await proveThinkfsBaselineEntry(lease, cache, norm, false);
-			if (!entry || entry.kind !== "file") return undefined;
-			return await lease.withFrozenRoot(async (frozen) => {
-				const captured = await captureFileDigest(
-					path.join(frozen.root, norm),
-					speculativeConfig().filesystem.maxTreeBytes,
-					undefined,
-					true,
-				);
-				if (captured.stat.dev !== frozen.dev) {
-					throw new Error(`ThinkFS frozen baseline mount mismatch: ${resource}`);
-				}
-				return `sha256:${captured.hash}` as Sha256Digest;
-			});
-		} finally {
-			lease.release();
-		}
+		const entry = await proveThinkfsBaselineEntry(generation, cache, norm, false);
+		if (!entry || entry.kind !== "file") return undefined;
+		return generation.withFrozenRoot(async (frozen) => {
+			const captured = await captureFileDigest(
+				path.join(frozen.root, norm),
+				speculativeConfig().filesystem.maxTreeBytes,
+				undefined,
+				true,
+			);
+			if (captured.stat.dev !== frozen.dev) {
+				throw new Error(`ThinkFS frozen baseline mount mismatch: ${resource}`);
+			}
+			return `sha256:${captured.hash}` as Sha256Digest;
+		});
 	})().catch((error) => {
 		if (cache.fileDigests.get(norm) === pending) cache.fileDigests.delete(norm);
 		throw error;
 	});
 	cache.fileDigests.set(norm, pending);
-	if (!signal) return pending;
-	pending.catch(() => undefined);
-	return awaitWithSignal(pending, signal);
+	return pending;
 }
 
 async function readThinkfsBaselineFile(
@@ -2094,7 +2059,6 @@ function createWorkspaceObservation(
 	sourceChanges: (options?: { readonly includeExcluded?: boolean; readonly afterEpoch?: number }) => ResourceChangeSet,
 	contents?: ContentChunkPool,
 ): WorkspaceObservation {
-	const observedAtMs = Date.now();
 	let workspace!: WorkspaceObservation;
 	const readBase = async (resource: string, maxBytes: number) => {
 		if (data.thinkfsBaseline) {
@@ -2332,65 +2296,6 @@ function createWorkspaceObservation(
 				}
 			: undefined,
 		hasFrozenBaseline: Boolean(data.thinkfsBaseline),
-		baselineExecutableDigest:
-			data.thinkfsBaseline && data.metadata && data.overlay
-				? async (
-						executablePhysicalPath: string,
-						imageSourcePath?: string,
-						signal?: AbortSignal,
-					): Promise<Sha256Digest | undefined> => {
-						signal?.throwIfAborted();
-						const rel = relativeFilesystemPath(data.sandboxRoot, executablePhysicalPath);
-						if (!rel || data.baselineFrontier.has(rel)) return undefined;
-						const norm = normalizeFrozenBaselinePath(rel);
-						if (data.baselineFrontier.has(norm)) return undefined;
-						const orig = data.thinkfsBaseline!.cache.original.get(norm);
-						if (!orig?.isFile()) return undefined;
-						let stat: BigIntStats;
-						try {
-							stat = imageSourcePath
-								? statSync(imageSourcePath, { bigint: true })
-								: lstatSync(executablePhysicalPath, { bigint: true });
-						} catch {
-							return undefined;
-						}
-						const overlayDev = BigInt(data.overlay!.device);
-						const expectedIno =
-							("physicalInoByPath" in data.metadata! ? data.metadata!.physicalInoByPath?.get(norm) : undefined) ??
-							orig.ino;
-						if (!stat.isFile() || stat.dev !== overlayDev || stat.ino !== expectedIno) return undefined;
-						const row =
-							"lookupMapping" in data.metadata!
-								? data.metadata!.lookupMapping(stat)
-								: data.metadata!.mappings.get(`${stat.dev}:${stat.ino}`);
-						if (!row) return undefined;
-						const [physical, source] = row;
-						if (
-							!source.isFile() ||
-							source.ino !== orig.ino ||
-							stat.dev !== physical.dev ||
-							stat.ino !== physical.ino ||
-							stat.mode !== physical.mode ||
-							stat.size !== physical.size ||
-							stat.mtimeNs !== physical.mtimeNs ||
-							stat.ctimeNs !== physical.ctimeNs ||
-							!settledFilesystemStat(stat, observedAtMs, data.sandboxRoot)
-						) {
-							return undefined;
-						}
-						try {
-							return await proveThinkfsBaselineDigest(
-								data.thinkfsBaseline!.generation,
-								data.thinkfsBaseline!.cache,
-								norm,
-								signal,
-							);
-						} catch (error) {
-							if (signal?.aborted) throw error;
-							return undefined;
-						}
-					}
-				: undefined,
 		captureChanges: (frontier: readonly string[]) => collectSandboxChanges(workspace, frontier),
 		readBase: async (
 			resource: string,
