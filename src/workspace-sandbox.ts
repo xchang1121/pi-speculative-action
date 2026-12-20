@@ -78,7 +78,7 @@ import {
 	WORKSPACE_PATH_MUTATION_EFFECTS,
 } from "./execution-world.ts";
 import type { FilesystemObservationEvidence, FilesystemTypeEvidence } from "./filesystem-evidence.ts";
-import type { WorkspaceWriteRecord } from "./execution-observer.ts";
+import type { ObservedResolution, WorkspaceWriteRecord } from "./execution-observer.ts";
 import {
 	advanceFilesystemClock,
 	assertNoSymlinkPath,
@@ -349,14 +349,10 @@ export interface WorkspaceObservedAccess {
 	readonly noFollowAt?: number;
 	readonly dirFollowAt?: number;
 	readonly dirNoFollowAt?: number;
-	/** Kernel operation-time resolved targets for follow-final accesses (`followFinal = true`). */
-	readonly resolvedPaths?: readonly string[];
-	readonly resolvedObjects?: readonly string[];
-	readonly followUnresolved?: true;
-	/** Kernel operation-time resolved targets for non-follow-final accesses (`followFinal = false`, e.g. `lstat` through a created parent symlink). */
-	readonly noFollowResolvedPaths?: readonly string[];
-	readonly noFollowResolvedObjects?: readonly string[];
-	readonly noFollowUnresolved?: true;
+	/** Kernel operation-time resolved target summary for `followFinal = true` accesses. */
+	readonly followResolution?: ObservedResolution;
+	/** Kernel operation-time resolved target summary for `followFinal = false` accesses. */
+	readonly noFollowResolution?: ObservedResolution;
 }
 /** Interval interference query in workspace-relative paths starting at a transaction's valid checkpoint. */
 export interface WorkspaceWriteCheck {
@@ -8283,16 +8279,21 @@ async function createWorkspaceTransactionDriver(
 					? `${entry.observed.dev}:${entry.observed.ino}`
 					: undefined;
 		const isUnlinked = (rel: string) => workspaceAncestors(rel).some((anc) => unlinkedPaths.has(anc));
-		// Prove both intermediate lookup chain (single-assignment created symlinks + captured baseline symlinks)
-		// and kernel operation-time endpoint (`resolvedPath` or surviving `targetObject`) in O(path depth).
+		// Prove both intermediate lookup chain (single-assignment created symlinks + captured baseline lookups)
+		// and kernel operation-time endpoint (`resolution.path` and/or surviving `resolution.object`) in O(path depth).
 		const proveMutatedPath = (
 			raw: string,
 			followFinal: boolean,
-			resolvedPaths: readonly string[] | undefined,
-			targetObjects: readonly string[] | undefined,
+			resolution: ObservedResolution | undefined,
 			state: Exclude<IntervalNamingState, { readonly unprovable: true }>,
 		): WorkspaceResolvedTarget | undefined => {
-			if (!unlinkComplete || (!resolvedPaths?.length && !targetObjects?.length)) return undefined;
+			if (
+				!unlinkComplete ||
+				!resolution ||
+				resolution.unresolved ||
+				(resolution.path === undefined && resolution.object === undefined)
+			)
+				return undefined;
 			const wA = walkEndpoint(after, walkedAfterCache, raw, followFinal);
 			if (wA.unprovable || wA.resolved === undefined) return undefined;
 			if (state.dirRenamed.size > 0 && wA.traversedNonFinal.some((d) => state.dirRenamed.has(d))) return undefined;
@@ -8330,16 +8331,15 @@ async function createWorkspaceTransactionDriver(
 				hitsNamingState(wTA, state)
 			)
 				return undefined;
-			for (const rp of resolvedPaths ?? []) if (rp !== target) return undefined;
-			if (targetObjects?.length) {
+			if (resolution.path !== undefined && resolution.path !== target) return undefined;
+			if (resolution.object !== undefined) {
 				if (isUnlinked(target)) return undefined;
 				const bEntry = before.entries.get(target);
 				const aEntry = after.entries.get(target);
 				const bObj = entryObjectId(bEntry);
 				const aObj = entryObjectId(aEntry);
-				if (!bObj || bObj !== aObj) return undefined;
+				if (!bObj || bObj !== aObj || resolution.object !== bObj) return undefined;
 				if (bEntry?.kind === "file" && bEntry.links > 1 && !bEntry.aliases?.length) return undefined;
-				for (const obj of targetObjects) if (obj !== bObj) return undefined;
 			}
 			const proven: WorkspaceResolvedTarget = { target, baselineLookups: [...baselineLookups] };
 			const key = `${followFinal ? 1 : 0}\0${raw}`;
@@ -8372,14 +8372,7 @@ async function createWorkspaceTransactionDriver(
 					if (
 						(access.noFollowAt !== undefined || access.dirNoFollowAt !== undefined) &&
 						!checkObserved(raw, false) &&
-						(access.noFollowUnresolved ||
-							!proveMutatedPath(
-								raw,
-								false,
-								access.noFollowResolvedPaths,
-								access.noFollowResolvedObjects,
-								ownNamingState,
-							))
+						!proveMutatedPath(raw, false, access.noFollowResolution, ownNamingState)
 					) {
 						inputsSafe = false;
 						break;
@@ -8387,8 +8380,7 @@ async function createWorkspaceTransactionDriver(
 					if (
 						(access.followAt !== undefined || access.dirFollowAt !== undefined) &&
 						!checkObserved(raw, true) &&
-						(access.followUnresolved ||
-							!proveMutatedPath(raw, true, access.resolvedPaths, access.resolvedObjects, ownNamingState))
+						!proveMutatedPath(raw, true, access.followResolution, ownNamingState)
 					) {
 						inputsSafe = false;
 						break;
@@ -8416,8 +8408,10 @@ async function createWorkspaceTransactionDriver(
 							? proveMutatedPath(
 									raw,
 									followFinal,
-									op.resolvedPath !== undefined ? [op.resolvedPath] : undefined,
-									op.targetObject !== undefined ? [op.targetObject] : undefined,
+									{
+										...(op.resolvedPath !== undefined ? { path: op.resolvedPath } : {}),
+										...(op.targetObject !== undefined ? { object: op.targetObject } : {}),
+									},
 									ownNamingState,
 								)
 							: undefined;
@@ -8498,16 +8492,12 @@ async function createWorkspaceTransactionDriver(
 				): boolean => {
 					const walked = walkEndpoint(before, walkedBeforeCache, raw, followFinal);
 					if (walked.unprovable || hitsNamingState(walked, ownNamingState)) {
-						const unresolved = followFinal ? access.followUnresolved : access.noFollowUnresolved;
-						const proven = !unresolved
-							? proveMutatedPath(
-									raw,
-									followFinal,
-									followFinal ? access.resolvedPaths : access.noFollowResolvedPaths,
-									followFinal ? access.resolvedObjects : access.noFollowResolvedObjects,
-									ownNamingState,
-								)
-							: undefined;
+						const proven = proveMutatedPath(
+							raw,
+							followFinal,
+							followFinal ? access.followResolution : access.noFollowResolution,
+							ownNamingState,
+						);
 						if (!proven) return false;
 						const wAfter = walkEndpoint(after, walkedAfterCache, raw, followFinal);
 						for (const visited of [...walked.visited, ...wAfter.visited, ...workspaceAncestors(proven.target)]) {

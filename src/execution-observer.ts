@@ -51,11 +51,47 @@ export interface WorkspaceWriteRecord {
 	/** True when a multi-operand `rename`/`link` had its peer operand outside the workspace roots. */
 	readonly externalPeer?: true;
 }
-/** Operation-time resolved workspace targets recorded for follow-final observations of one raw workspace path. */
-export interface ObservedResolvedTargets {
-	readonly paths?: readonly string[];
-	readonly objects?: readonly string[];
+/** Unambiguous NUL-delimited dedup key for a `WorkspaceWriteRecord` preserving optional-field presence. */
+export function workspaceWriteRecordKey(record: WorkspaceWriteRecord): string {
+	return [
+		record.naming ?? "",
+		record.externalPeer ? "1" : "0",
+		record.unlinked ? "1" : "0",
+		...record.operands.flatMap((o) => [
+			o.followFinal ? "1" : "0",
+			o.path,
+			o.resolvedPath === undefined ? "0" : `1${o.resolvedPath}`,
+			o.targetObject === undefined ? "0" : `1${o.targetObject}`,
+		]),
+	].join("\0");
+}
+/** Single-target kernel operation-time resolution for observations of one `(raw, follow)` workspace key. */
+export interface ObservedResolution {
+	readonly path?: string;
+	readonly object?: string;
 	readonly unresolved?: true;
+}
+/** Merge two operation-time resolution summaries; any conflict or missing proof marks the key unresolved. */
+export function mergeObservedResolution(
+	prev: ObservedResolution | undefined,
+	next: ObservedResolution | undefined,
+): ObservedResolution | undefined {
+	if (!prev) return next;
+	if (!next) return prev;
+	if (prev.unresolved || next.unresolved) return { unresolved: true };
+	const resolvedPath =
+		prev.path !== undefined && next.path !== undefined ? (prev.path === next.path ? prev.path : null) : (prev.path ?? next.path);
+	const object =
+		prev.object !== undefined && next.object !== undefined
+			? prev.object === next.object
+				? prev.object
+				: null
+			: (prev.object ?? next.object);
+	if (resolvedPath === null || object === null) return { unresolved: true };
+	return {
+		...(resolvedPath !== undefined ? { path: resolvedPath } : {}),
+		...(object !== undefined ? { object } : {}),
+	};
 }
 export interface ExecutionObservation {
 	readonly streamMetadataObserved?: boolean;
@@ -89,8 +125,8 @@ export interface ExecutionObservation {
 	readonly workspaceWrites?: readonly WorkspaceWriteRecord[];
 	/** Transient in-memory last return wall-clock ms per raw workspace-relative path (`Infinity` when unbounded); never persisted. */
 	readonly observedAt?: ReadonlyMap<string, number>;
-	/** Transient in-memory kernel operation-time resolved targets keyed by `${follow ? 1 : 0}\0${raw}`; never persisted. */
-	readonly observedResolved?: ReadonlyMap<string, ObservedResolvedTargets>;
+	/** Transient in-memory kernel operation-time resolved target keyed by `${follow ? 1 : 0}\0${raw}`; never persisted. */
+	readonly observedResolved?: ReadonlyMap<string, ObservedResolution>;
 	/** Paths outside the workspace it wrote, which a private branch took. */
 	readonly external?: readonly string[];
 	/** Parent directories outside the workspace mutated by creating/removing/renaming children in the sandbox. */
@@ -2196,7 +2232,7 @@ export async function observeExecution(
 	const written = new Set<string>();
 	const workspaceWrites = new Map<string, WorkspaceWriteRecord>();
 	const observedAt = new Map<string, number>();
-	const observedResolved = new Map<string, { paths: Set<string>; objects: Set<string>; unresolved?: true }>();
+	const observedResolved = new Map<string, ObservedResolution>();
 	const recordObservedAt = (target: string, bound: number) => {
 		const rawLocal = rawRelative(target);
 		if (rawLocal === undefined) return;
@@ -2255,12 +2291,14 @@ export async function observeExecution(
 		const rawLocal = rawRelative(target);
 		if (rawLocal === undefined) return;
 		const key = `${follow ? 1 : 0}\0${rawLocal}`;
-		let entry = observedResolved.get(key);
-		if (!entry) observedResolved.set(key, (entry = { paths: new Set(), objects: new Set() }));
 		const resolvedLocal = ok && resolution.resolvedAbs ? rawRelative(resolution.resolvedAbs) : undefined;
-		if (resolvedLocal !== undefined) entry.paths.add(resolvedLocal);
-		else if (ok && !resolution.resolvedAbs && resolution.targetObject) entry.objects.add(resolution.targetObject);
-		else entry.unresolved = true;
+		const next: ObservedResolution =
+			resolvedLocal !== undefined
+				? { path: resolvedLocal }
+				: ok && !resolution.resolvedAbs && resolution.targetObject
+					? { object: resolution.targetObject }
+					: { unresolved: true };
+		observedResolved.set(key, mergeObservedResolution(observedResolved.get(key), next)!);
 	};
 	const external = new Set<string>();
 	const sinks = new Map<string, BigIntStats | undefined>();
@@ -2325,14 +2363,14 @@ export async function observeExecution(
 		unlinked?: true,
 	) => {
 		if (!operands.length) return;
-		const key = `${naming ?? ""}:${externalPeer ? 1 : 0}:${unlinked ? 1 : 0}\0${operands.map((o) => `${o.followFinal ? 1 : 0}:${o.path}:${o.resolvedPath ?? ""}:${o.targetObject ?? ""}`).join("\0")}`;
-		if (!workspaceWrites.has(key))
-			workspaceWrites.set(key, {
-				operands,
-				...(naming ? { naming } : {}),
-				...(unlinked ? { unlinked } : {}),
-				...(externalPeer ? { externalPeer } : {}),
-			});
+		const record: WorkspaceWriteRecord = {
+			operands,
+			...(naming ? { naming } : {}),
+			...(unlinked ? { unlinked } : {}),
+			...(externalPeer ? { externalPeer } : {}),
+		};
+		const key = workspaceWriteRecordKey(record);
+		if (!workspaceWrites.has(key)) workspaceWrites.set(key, record);
 	};
 	const mutation = (
 		name: string,
@@ -3017,14 +3055,6 @@ export async function observeExecution(
 		}
 	}
 	if (incomplete.size) taints.add("trace_incomplete");
-	const resolvedObservedMap = new Map<string, ObservedResolvedTargets>();
-	for (const [raw, entry] of observedResolved) {
-		resolvedObservedMap.set(raw, {
-			...(entry.paths.size ? { paths: [...entry.paths] } : {}),
-			...(entry.objects.size ? { objects: [...entry.objects] } : {}),
-			...(entry.unresolved ? { unresolved: true as const } : {}),
-		});
-	}
 	return {
 		complete: !incomplete.size,
 		paths: [
@@ -3053,7 +3083,7 @@ export async function observeExecution(
 		written: [...written].sort(),
 		...(workspaceWrites.size ? { workspaceWrites: [...workspaceWrites.values()] } : {}),
 		...(observedAt.size ? { observedAt } : {}),
-		...(resolvedObservedMap.size ? { observedResolved: resolvedObservedMap } : {}),
+		...(observedResolved.size ? { observedResolved } : {}),
 		external: [...external].sort(),
 		...(() => {
 			const parents = [...writtenParents].filter((dir) => dir.startsWith("/") && relative(dir) === undefined).sort();

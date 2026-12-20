@@ -209,9 +209,11 @@ import {
 	executionRecords,
 	findEphemeralSubtreeWrites,
 	installedImageStart,
+	mergeObservedResolution,
 	observeExecution,
 	traceTail,
 	UTSNAME_BYTES,
+	workspaceWriteRecordKey,
 	writesWithin,
 } from "./execution-observer.ts";
 import type { TimelineDependency } from "./task-timing.ts";
@@ -560,12 +562,8 @@ function mergeObservedAccess(
 		target.set(name, update);
 		return;
 	}
-	const mergeLists = (a?: readonly string[], b?: readonly string[]) =>
-		a?.length && b?.length ? [...new Set([...a, ...b])] : (a?.length ? a : b);
-	const resolvedPaths = mergeLists(prev.resolvedPaths, update.resolvedPaths);
-	const resolvedObjects = mergeLists(prev.resolvedObjects, update.resolvedObjects);
-	const noFollowResolvedPaths = mergeLists(prev.noFollowResolvedPaths, update.noFollowResolvedPaths);
-	const noFollowResolvedObjects = mergeLists(prev.noFollowResolvedObjects, update.noFollowResolvedObjects);
+	const followResolution = mergeObservedResolution(prev.followResolution, update.followResolution);
+	const noFollowResolution = mergeObservedResolution(prev.noFollowResolution, update.noFollowResolution);
 	target.set(name, {
 		...(prev.followAt !== undefined || update.followAt !== undefined
 			? { followAt: Math.max(prev.followAt ?? -Infinity, update.followAt ?? -Infinity) }
@@ -579,12 +577,8 @@ function mergeObservedAccess(
 		...(prev.dirNoFollowAt !== undefined || update.dirNoFollowAt !== undefined
 			? { dirNoFollowAt: Math.max(prev.dirNoFollowAt ?? -Infinity, update.dirNoFollowAt ?? -Infinity) }
 			: {}),
-		...(resolvedPaths?.length ? { resolvedPaths } : {}),
-		...(resolvedObjects?.length ? { resolvedObjects } : {}),
-		...(prev.followUnresolved || update.followUnresolved ? { followUnresolved: true as const } : {}),
-		...(noFollowResolvedPaths?.length ? { noFollowResolvedPaths } : {}),
-		...(noFollowResolvedObjects?.length ? { noFollowResolvedObjects } : {}),
-		...(prev.noFollowUnresolved || update.noFollowUnresolved ? { noFollowUnresolved: true as const } : {}),
+		...(followResolution ? { followResolution } : {}),
+		...(noFollowResolution ? { noFollowResolution } : {}),
 	});
 }
 async function readWriterTrace(
@@ -3500,7 +3494,9 @@ export class LinuxProcessReuseBackend {
 									(dependency.kind === "directory" && dependency.entriesDigest !== undefined) ||
 									dependency.kind === "metadata";
 								mergeObservedAccess(replayedObserved, rel, {
-									...(noFollow ? { noFollowAt: startedAt } : { followAt: startedAt }),
+									...(noFollow
+										? { noFollowAt: startedAt, noFollowResolution: { unresolved: true } }
+										: { followAt: startedAt, followResolution: { unresolved: true } }),
 									...(isDir ? (noFollow ? { dirNoFollowAt: startedAt } : { dirFollowAt: startedAt }) : {}),
 								});
 							}
@@ -4306,6 +4302,45 @@ export class LinuxProcessReuseBackend {
 								)
 									? obs.pids
 									: undefined;
+							const buildObservedMap = (observation: ExecutionObservation) => {
+								const openedNames = new Set((observation.opened ?? []).flatMap((target) => named(target) ?? []));
+								const observedMap = new Map<string, WorkspaceObservedAccess>();
+								for (const item of observation.paths) {
+									const name = named(item.path);
+									if (name === undefined) continue;
+									const isListed = "listed" in item && Boolean(item.listed);
+									const follow =
+										item.role === "metadata" ? item.followSymlinks : item.followSymlinks !== false;
+									// Opened or listed descriptors can keep reading until exit; missing/unbounded records fall back to endedAt.
+									const rawAt = observation.observedAt?.get(name);
+									const at =
+										openedNames.has(name) || isListed || rawAt === undefined || !Number.isFinite(rawAt)
+											? own.endedAt!
+											: rawAt;
+									const entrySensitiveDirMeta =
+										item.role === "metadata" &&
+										(!item.fields ||
+											item.fields.some(
+												(field) =>
+													field === "mtimeNs" ||
+													field === "ctimeNs" ||
+													field === "nlink" ||
+													field === "size" ||
+													field === "blocks",
+											));
+									const isDir = isListed || entrySensitiveDirMeta;
+									const resolution = observation.observedResolved?.get(`${follow ? 1 : 0}\0${name}`) ?? {
+										unresolved: true as const,
+									};
+									mergeObservedAccess(observedMap, name, {
+										...(follow
+											? { followAt: at, followResolution: resolution }
+											: { noFollowAt: at, noFollowResolution: resolution }),
+										...(isDir ? (isListed || follow ? { dirFollowAt: at } : { dirNoFollowAt: at }) : {}),
+									});
+								}
+								return observedMap;
+							};
 							const ownership = () =>
 								observing.then(async (observation) => {
 									own.pids = observation.pids;
@@ -4335,52 +4370,7 @@ export class LinuxProcessReuseBackend {
 									]);
 									own.written = observation.written ?? [];
 									own.workspaceWrites = observation.workspaceWrites ?? [];
-									const openedNames = new Set((observation.opened ?? []).flatMap((target) => named(target) ?? []));
-									const observedMap = new Map<string, WorkspaceObservedAccess>();
-									for (const item of observation.paths) {
-										const name = named(item.path);
-										if (name === undefined) continue;
-										const isListed = "listed" in item && Boolean(item.listed);
-										const follow =
-											item.role === "metadata"
-												? item.followSymlinks
-												: item.followSymlinks !== false;
-										// Opened or listed descriptors can keep reading until exit; missing/unbounded records fall back to endedAt.
-										const rawAt = observation.observedAt?.get(name);
-										const at =
-											openedNames.has(name) || isListed || rawAt === undefined || !Number.isFinite(rawAt)
-												? own.endedAt!
-												: rawAt;
-										const entrySensitiveDirMeta =
-											item.role === "metadata" &&
-											(!item.fields ||
-												item.fields.some(
-													(field) =>
-														field === "mtimeNs" ||
-														field === "ctimeNs" ||
-														field === "nlink" ||
-														field === "size" ||
-														field === "blocks",
-												));
-										const isDir = isListed || entrySensitiveDirMeta;
-										const resolvedInfo = observation.observedResolved?.get(`${follow ? 1 : 0}\0${name}`);
-										mergeObservedAccess(observedMap, name, {
-											...(follow ? { followAt: at } : { noFollowAt: at }),
-											...(isDir ? (isListed || follow ? { dirFollowAt: at } : { dirNoFollowAt: at }) : {}),
-											...(follow
-												? {
-														...(resolvedInfo?.paths?.length ? { resolvedPaths: resolvedInfo.paths } : {}),
-														...(resolvedInfo?.objects?.length ? { resolvedObjects: resolvedInfo.objects } : {}),
-														...(!resolvedInfo || resolvedInfo.unresolved ? { followUnresolved: true as const } : {}),
-													}
-												: {
-														...(resolvedInfo?.paths?.length ? { noFollowResolvedPaths: resolvedInfo.paths } : {}),
-														...(resolvedInfo?.objects?.length ? { noFollowResolvedObjects: resolvedInfo.objects } : {}),
-														...(!resolvedInfo || resolvedInfo.unresolved ? { noFollowUnresolved: true as const } : {}),
-													}),
-										});
-									}
-									own.observed = observedMap;
+									own.observed = buildObservedMap(observation);
 									ownershipSettled.resolve();
 									const acceptedNow = acceptedReplayTaints();
 									const ownStructuralIncomplete = observation.incompleteReasons.filter(
@@ -4427,23 +4417,7 @@ export class LinuxProcessReuseBackend {
 							own.closedPids ??= closedWriterPids(observation);
 							own.written ??= observation.written ?? [];
 							own.workspaceWrites ??= observation.workspaceWrites ?? [];
-							if (!own.observed) {
-								const fallbackObserved = new Map<string, WorkspaceObservedAccess>();
-								const endAt = own.endedAt!;
-								for (const item of observation.paths) {
-									const name = named(item.path);
-									if (name !== undefined)
-										mergeObservedAccess(fallbackObserved, name, {
-											followAt: endAt,
-											noFollowAt: endAt,
-											dirFollowAt: endAt,
-											dirNoFollowAt: endAt,
-											followUnresolved: true,
-											noFollowUnresolved: true,
-										});
-								}
-								own.observed = fallbackObserved;
-							}
+							own.observed ??= buildObservedMap(observation);
 							own.external = observation.external ?? [];
 							ownershipSettled.resolve();
 							const structuralIncomplete = observation.incompleteReasons.filter(
@@ -7167,12 +7141,8 @@ function writerOwnership(
 					...(access.noFollowAt !== undefined ? { noFollowAt: endAt } : {}),
 					...(access.dirFollowAt !== undefined ? { dirFollowAt: endAt } : {}),
 					...(access.dirNoFollowAt !== undefined ? { dirNoFollowAt: endAt } : {}),
-					...(access.resolvedPaths?.length ? { resolvedPaths: access.resolvedPaths } : {}),
-					...(access.resolvedObjects?.length ? { resolvedObjects: access.resolvedObjects } : {}),
-					...(access.followUnresolved ? { followUnresolved: true as const } : {}),
-					...(access.noFollowResolvedPaths?.length ? { noFollowResolvedPaths: access.noFollowResolvedPaths } : {}),
-					...(access.noFollowResolvedObjects?.length ? { noFollowResolvedObjects: access.noFollowResolvedObjects } : {}),
-					...(access.noFollowUnresolved ? { noFollowUnresolved: true as const } : {}),
+					...(access.followResolution ? { followResolution: access.followResolution } : {}),
+					...(access.noFollowResolution ? { noFollowResolution: access.noFollowResolution } : {}),
 				});
 			} else {
 				mergeObservedAccess(observed, name, access);
@@ -7182,7 +7152,7 @@ function writerOwnership(
 			writer.workspaceWrites ??
 			writer.written!.map((p): WorkspaceWriteRecord => ({ operands: [{ path: p, followFinal: true }] }));
 		for (const op of writerOps) {
-			const key = `${op.naming ?? ""}:${op.externalPeer ? 1 : 0}:${op.unlinked ? 1 : 0}\0${op.operands.map((o) => `${o.followFinal ? 1 : 0}:${o.path}:${o.resolvedPath ?? ""}:${o.targetObject ?? ""}`).join("\0")}`;
+			const key = workspaceWriteRecordKey(op);
 			if (!writesMap.has(key)) writesMap.set(key, op);
 		}
 	}

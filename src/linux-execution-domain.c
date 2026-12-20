@@ -2076,7 +2076,7 @@ SEC("kprobe") int entries_watch(struct pt_regs *args) {
   return watch((void *)BPF_CORE_READ(args, si), 0);
 }
 static __always_inline struct pi_domain_event *begin_target_event(struct pi_domain_state **out_state,
-                                                                 int skip_open) {
+                                                                 int filter) {
   __u64 owner = 0;
   struct pi_domain_state *state = metadata_state(&owner);
   if (!state)
@@ -2084,17 +2084,21 @@ static __always_inline struct pi_domain_event *begin_target_event(struct pi_doma
   __u32 pid = (__u32)metadata_task(state);
   struct metadata_call *call = bpf_map_lookup_elem(&metadata_calls, &pid);
   if (!call || call->owner != owner || call->task != (__u64)bpf_get_current_task_btf() ||
-      call->resolved ||
-      (skip_open && (call->number == __NR_open || call->number == __NR_openat ||
-                     call->number == __NR_openat2 || call->number == __NR_creat)))
+      call->resolved)
+    return 0;
+  if (filter == 1 && (call->number == __NR_open || call->number == __NR_openat ||
+                      call->number == __NR_openat2 || call->number == __NR_creat))
+    return 0;
+  if (filter == 2 && call->number != __NR_access && call->number != __NR_faccessat &&
+      call->number != __NR_faccessat2)
     return 0;
   call->resolved = 1;
   *out_state = state;
   return metadata_begin(owner, call->id, PI_OPEN_FILE, state);
 }
-static __always_inline void emit_target_inode(struct inode *inode) {
+static __always_inline void emit_target_inode(struct inode *inode, int filter) {
   struct pi_domain_state *state = 0;
-  struct pi_domain_event *event = inode ? begin_target_event(&state, 1) : 0;
+  struct pi_domain_event *event = inode ? begin_target_event(&state, filter) : 0;
   if (!event)
     return;
   struct pi_event_file head = event_inode(inode);
@@ -2123,13 +2127,21 @@ int path_truncate(unsigned long long *args) {
 }
 SEC("fentry/security_path_chmod") int path_chmod(unsigned long long *args) {
   struct dentry *dentry = BPF_CORE_READ((struct path *)args[0], dentry);
-  emit_target_inode(BPF_CORE_READ(dentry, d_inode));
+  emit_target_inode(BPF_CORE_READ(dentry, d_inode), 1);
   return watch(dentry, 8);
 }
 SEC("fentry/security_path_chown") int path_chown(unsigned long long *args) {
   struct dentry *dentry = BPF_CORE_READ((struct path *)args[0], dentry);
-  emit_target_inode(BPF_CORE_READ(dentry, d_inode));
+  emit_target_inode(BPF_CORE_READ(dentry, d_inode), 1);
   return watch(dentry, 8);
+}
+SEC("fexit/filename_lookup") int lookup_target(unsigned long long *args) {
+  __u64 result = 0;
+  if (bpf_get_func_ret(args, &result) || (long)result != 0)
+    return 0;
+  struct path *resolved = (void *)args[3];
+  emit_target_inode(resolved ? BPF_CORE_READ(resolved, dentry, d_inode) : 0, 2);
+  return 0;
 }
 /* Imported names may predate observation and already have a mapped writer. */
 SEC("fentry/security_path_rename") int path_rename(unsigned long long *args) {
@@ -2144,7 +2156,7 @@ SEC("fentry/security_path_link") int path_link(unsigned long long *args) {
 }
 SEC("kprobe") int inodes_watch(struct pt_regs *args) {
   struct dentry *dentry = (void *)BPF_CORE_READ(args, si);
-  emit_target_inode(BPF_CORE_READ(dentry, d_inode));
+  emit_target_inode(BPF_CORE_READ(dentry, d_inode), 1);
   return watch(dentry, 8);
 }
 /* Kernel OverlayFS mutates upperdir via vfs_* without invoking security_path_* on upperdir. */
