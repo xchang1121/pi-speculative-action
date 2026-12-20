@@ -427,6 +427,7 @@ export function bindExecutionDomainProof(
 				dependencies: readonly DynamicDependency[],
 				resolve: (target: string) => string | undefined,
 				ephemeralAbsences?: ReadonlySet<string>,
+				capturedBindings?: ReadonlyMap<string, readonly { readonly dev: bigint; readonly ino: bigint }[]>,
 			): () => boolean {
 				const objects = new Map<
 					string,
@@ -498,6 +499,57 @@ export function bindExecutionDomainProof(
 					}
 					return hasSymlink;
 				};
+				const verifyCapturedChain = (target: string, wantContents: boolean, needsAtime: boolean): void => {
+					if (!capturedBindings?.size) return;
+					let cur = target;
+					for (;;) {
+						const expected = capturedBindings.get(cur);
+						if (expected) {
+							const leafTarget = cur === target;
+							for (let i = 0; i < expected.length; i++) {
+								const node = expected[i]!;
+								const key = `${node.dev}:${node.ino}`;
+								const prev = bindings.get(key);
+								const leafContents = leafTarget && i === 0 && wantContents;
+								bindings.set(key, {
+									dev: node.dev,
+									ino: node.ino,
+									contents: prev?.contents || leafContents,
+									atime: prev?.atime || (leafContents && needsAtime),
+								});
+							}
+							let checkPath = cur;
+							let idx = 0;
+							for (;;) {
+								const current = lookedUp.get(checkPath);
+								const node = expected[idx];
+								if (
+									!current ||
+									!node ||
+									current.hasSymlink ||
+									current.dev !== node.dev ||
+									current.ino !== node.ino
+								) {
+									if (supported) reason = `input_changed:${target}`;
+									supported = false;
+									return;
+								}
+								idx++;
+								const parent = path.dirname(checkPath);
+								if (parent === checkPath) break;
+								checkPath = parent;
+							}
+							if (idx !== expected.length) {
+								if (supported) reason = `input_changed:${target}`;
+								supported = false;
+							}
+							return;
+						}
+						const parent = path.dirname(cur);
+						if (parent === cur) return;
+						cur = parent;
+					}
+				};
 				const locks: Array<{ readonly path: string; readonly exclusive: boolean }> = [];
 				const freePorts: number[] = [];
 				const missingResolved = new Map<string, string>();
@@ -516,6 +568,7 @@ export function bindExecutionDomainProof(
 								continue;
 							}
 							observe(target, true);
+							verifyCapturedChain(target, true, false);
 							locks.push({ path: target, exclusive: input.exclusive });
 							continue;
 						}
@@ -559,12 +612,16 @@ export function bindExecutionDomainProof(
 							const prevMask = observedMasks.get(target) ?? 0;
 							if ((prevMask & obsMask) === obsMask) continue;
 							const mayHaveSymlink = observe(target, wantContents, needsAtime);
+							verifyCapturedChain(target, wantContents, needsAtime);
 							let symlinkResolved = true;
 							// Preserve symlink lookup ancestors as well as the resolved object's ancestors.
 							if (mayHaveSymlink || target.includes("/.") || target.includes("//")) {
 								try {
 									const resolved = realpathSync.native(target);
-									if (resolved !== target) observe(resolved, wantContents, needsAtime);
+									if (resolved !== target) {
+										observe(resolved, wantContents, needsAtime);
+										verifyCapturedChain(resolved, wantContents, needsAtime);
+									}
 								} catch (error) {
 									if (input.kind !== "symlink" || (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
 									symlinkResolved = false;

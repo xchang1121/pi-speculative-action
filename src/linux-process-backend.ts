@@ -6268,6 +6268,7 @@ async function captureDependencies(
 		readonly entry: Awaited<ReturnType<typeof hostEntry>>;
 		readonly chain: readonly HostBindingNode[];
 	};
+	const capturedHostChains = new Map<string, readonly HostBindingNode[]>();
 	const walkInputWithChain: (target: string) => Promise<QualifiedHostInput | undefined> = sharedWalk(
 		async (target: string): Promise<QualifiedHostInput | undefined> => {
 			if (containsAnyFilesystemPath(volatilePaths, target)) return;
@@ -6283,9 +6284,14 @@ async function captureDependencies(
 			)
 				return;
 			const node: HostBindingNode = { dev: captured.info.dev, ino: captured.info.ino };
-			if (target === path.dirname(target)) return { entry: captured, chain: [node] };
-			const parent = await walkInputWithChain(path.dirname(target));
-			return parent ? { entry: captured, chain: [node, ...parent.chain] } : undefined;
+			let qualified: QualifiedHostInput | undefined;
+			if (target === path.dirname(target)) qualified = { entry: captured, chain: [node] };
+			else {
+				const parent = await walkInputWithChain(path.dirname(target));
+				if (parent) qualified = { entry: captured, chain: [node, ...parent.chain] };
+			}
+			if (qualified) capturedHostChains.set(target, qualified.chain);
+			return qualified;
 		},
 	);
 	const hostInput = async (target: string, _ancestor?: boolean) => (await walkInputWithChain(target))?.entry;
@@ -7573,8 +7579,19 @@ async function captureDependencies(
 		.map((id) => dependencies.get(id))
 		.filter((dep): dep is DynamicDependency => dep !== undefined);
 	if (hostDeps.length) {
+		if (!continuity.allowLocalHostRecapture && objectCache.size) {
+			for (const dep of hostDeps) {
+				if ((dep.kind !== "file" && dep.kind !== "directory") || capturedHostChains.has(dep.path)) continue;
+				const key =
+					dep.kind === "file"
+						? `${dep.role}\0${0}\0${dep.path}`
+						: `input\0${dep.entriesDigest !== undefined ? 1 : 0}\0${dep.path}`;
+				const cached = await objectCache.get(key);
+				if (cached) capturedHostChains.set(dep.path, cached.chain);
+			}
+		}
 		const hostProofView = session.hostProof.at(captureSince);
-		if (!hostProofView.seal(hostDeps, (target) => target)()) {
+		if (!hostProofView.seal(hostDeps, (target) => target, undefined, capturedHostChains)()) {
 			taints.add("mutable_input");
 			add(undefined, `mutable:host_discontinuity:${hostProofView.reason || "observer_discontinuity"}`);
 			sourceComplete = false;
