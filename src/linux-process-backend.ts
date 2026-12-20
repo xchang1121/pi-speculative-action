@@ -133,6 +133,7 @@ import {
 	runDetachedBackground,
 	stableEqual,
 	waitForForegroundDrain,
+	waitForForegroundIdle,
 	withForegroundPriority,
 } from "./primitives.ts";
 import type {
@@ -1203,6 +1204,15 @@ export class LinuxProcessReuseBackend {
 	actorMetrics(): LinuxProcessReuseMetrics {
 		return Object.freeze({ ...this.actorCounters });
 	}
+	private async waitForActorPublicationTurn(signal: AbortSignal): Promise<void> {
+		const gate = { prioritized: false, prioritize: Promise.withResolvers<void>() };
+		this.pendingActorPublicationGates.add(gate);
+		try {
+			if (!gate.prioritized) await Promise.race([waitForForegroundIdle(signal), gate.prioritize.promise]);
+		} finally {
+			this.pendingActorPublicationGates.delete(gate);
+		}
+	}
 	/** Wait for any off-critical-path Actor provenance publications to settle. */
 	async flushActorPublications(signal?: AbortSignal): Promise<void> {
 		for (const gate of this.pendingActorPublicationGates) {
@@ -1857,7 +1867,7 @@ export class LinuxProcessReuseBackend {
 			const pubGate = { prioritized: false, prioritize: Promise.withResolvers<void>() };
 			const yieldToForeground = async () => {
 				if (pubGate.prioritized) return;
-				await Promise.race([waitForForegroundDrain(publishSignal), pubGate.prioritize.promise]);
+				await Promise.race([waitForForegroundIdle(publishSignal), pubGate.prioritize.promise]);
 			};
 			const finishObservation = async () => {
 			await yieldToForeground();
@@ -2524,7 +2534,7 @@ export class LinuxProcessReuseBackend {
 				const publishSignal = this.actorPublicationController.signal;
 				void this.actorPublications.track(
 					runDetachedBackground(() =>
-						waitForForegroundDrain(publishSignal)
+						this.waitForActorPublicationTurn(publishSignal)
 							.then(() => TimelineInterval.outside(() => owned.publish(undefined, publishSignal).catch(() => 0)))
 							.then((count) => {
 								if (count > 0) this.add(session, "fileInputsPublished", count);
@@ -2543,7 +2553,7 @@ export class LinuxProcessReuseBackend {
 				const publishSignal = this.actorPublicationController.signal;
 				void this.actorPublications.track(
 					runDetachedBackground(() =>
-						waitForForegroundDrain(publishSignal)
+						this.waitForActorPublicationTurn(publishSignal)
 							.then(async () => {
 								let publishedAny = false;
 								await this.store.withPublication(async () => {

@@ -578,15 +578,7 @@ export class FilesystemReadView {
 		};
 	}
 	statIfExistsSync(target: string, follow = false): { readonly stat?: BigIntStats } | undefined {
-		if (this.ambient) {
-			if (process.platform !== "linux") return undefined;
-			try {
-				return { stat: (follow ? statSync : lstatSync)(target, { bigint: true }) };
-			} catch (error) {
-				if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
-				throw error;
-			}
-		}
+		if (this.ambient) return undefined;
 		const fast = this.fastStatOrPath(target, follow, true, "enoent");
 		if (!fast) return undefined;
 		return fast.missing ? {} : { stat: fast.stat! };
@@ -1751,6 +1743,19 @@ export function sharedWalk<Capture, Input = string>(
 		return walked.get(name) ?? walked.set(name, capture(target)).get(name)!;
 	};
 }
+function verifyNoSymlinkEntry(resolvedRoot: string, current: string, info: BigIntStats | undefined): boolean {
+	const first = current === resolvedRoot;
+	if (!info) {
+		if (first) throw new Error(`sandbox workspace root does not exist: ${resolvedRoot}`);
+		return false;
+	}
+	if (first && (info.isSymbolicLink() || !info.isDirectory()))
+		throw new Error("sandbox workspace root must be a real directory");
+	if (info.isSymbolicLink())
+		throw new Error(`sandbox path contains symlink: ${slash(path.relative(resolvedRoot, current))}`);
+	if (!info.isFile() && !info.isDirectory()) throw new Error("sandbox path contains a special file");
+	return true;
+}
 export async function assertNoSymlinkPath(
 	root: string,
 	target: string,
@@ -1771,19 +1776,9 @@ export async function assertNoSymlinkPath(
 				fellBack = true;
 				break;
 			}
-			const info = observed.stat;
-			const first = i === 0;
-			if (!info) {
-				if (first) throw new Error(`sandbox workspace root does not exist: ${resolvedRoot}`);
-				return;
-			}
-			if (first && (info.isSymbolicLink() || !info.isDirectory()))
-				throw new Error("sandbox workspace root must be a real directory");
-			if (info.isSymbolicLink())
-				throw new Error(`sandbox path contains symlink: ${slash(path.relative(resolvedRoot, current))}`);
-			if (!info.isFile() && !info.isDirectory()) throw new Error("sandbox path contains a special file");
+			if (!verifyNoSymlinkEntry(resolvedRoot, current, observed.stat)) return;
 			if (i < components.length) {
-				if (!info.isDirectory()) throw new Error("filesystem path component is not a directory");
+				if (!observed.stat!.isDirectory()) throw new Error("filesystem path component is not a directory");
 				current = path.resolve(current, components[i]!);
 			}
 		}
@@ -1793,17 +1788,7 @@ export async function assertNoSymlinkPath(
 		start: resolvedRoot,
 		...(capture ? { capture } : view ? { view } : {}),
 	})) {
-		const first = entry.path === resolvedRoot;
-		const info = entry.info;
-		if (!info) {
-			if (first) throw new Error(`sandbox workspace root does not exist: ${resolvedRoot}`);
-			break;
-		}
-		if (first && (info.isSymbolicLink() || !info.isDirectory()))
-			throw new Error("sandbox workspace root must be a real directory");
-		if (info.isSymbolicLink())
-			throw new Error(`sandbox path contains symlink: ${slash(path.relative(resolvedRoot, entry.path))}`);
-		if (!info.isFile() && !info.isDirectory()) throw new Error("sandbox path contains a special file");
+		if (!verifyNoSymlinkEntry(resolvedRoot, entry.path, entry.info)) break;
 	}
 }
 /** Publish an owned JSON stage without deleting the previous snapshot on failure. */

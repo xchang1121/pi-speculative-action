@@ -750,6 +750,7 @@ function yieldBackgroundSlice(signal?: AbortSignal): Promise<void> {
 }
 const foregroundContext = new AsyncLocalStorage<ForegroundStore>();
 let foregroundActive = 0;
+const foregroundIdleWaiters = new Set<() => void>();
 
 export function isForegroundPriority(): boolean {
 	const store = foregroundContext.getStore();
@@ -797,7 +798,10 @@ export async function withForegroundScope<T>(fn: (setForeground: (active: boolea
 		if (token.active === active) return;
 		token.active = active;
 		if (active) foregroundActive++;
-		else foregroundActive--;
+		else if (--foregroundActive === 0 && foregroundIdleWaiters.size) {
+			for (const wake of [...foregroundIdleWaiters]) wake();
+			foregroundIdleWaiters.clear();
+		}
 	};
 	const token: ForegroundStore = { active: false, setActive: setForeground };
 	try {
@@ -860,6 +864,25 @@ export function createPromotableTask<T>(run: () => Promise<T>): PromotableTask<T
 export function waitForForegroundDrain(signal?: AbortSignal): Promise<void> {
 	if (isForegroundPriority() || foregroundActive === 0) return Promise.resolve();
 	return yieldBackgroundSlice(signal);
+}
+
+/** Pause detached fire-and-forget background work until no foreground Actor critical path is active. */
+export function waitForForegroundIdle(signal?: AbortSignal): Promise<void> {
+	if (isForegroundPriority() || foregroundActive === 0) return Promise.resolve();
+	if (signal?.aborted) return Promise.reject(signal.reason);
+	return new Promise<void>((resolve, reject) => {
+		const done = () => {
+			foregroundIdleWaiters.delete(done);
+			signal?.removeEventListener("abort", onAbort);
+			resolve();
+		};
+		const onAbort = () => {
+			foregroundIdleWaiters.delete(done);
+			reject(signal!.reason);
+		};
+		foregroundIdleWaiters.add(done);
+		signal?.addEventListener("abort", onAbort, { once: true });
+	});
 }
 
 /** Cooperative 4ms time-slicing helper to prevent large synchronous loops from starving the event loop. */

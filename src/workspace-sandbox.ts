@@ -2852,9 +2852,11 @@ export class WorkspaceSandboxService {
 						string,
 						{
 							source: SandboxFileChange;
+							members?: SandboxFileChange[];
 							write?: SandboxFileChange;
 							handle?: FileHandle;
 							mode?: number;
+							stagedMode?: number;
 						}
 					>();
 					const openDescriptors = (phase: readonly SandboxWorkspaceChange[]) =>
@@ -2915,7 +2917,7 @@ export class WorkspaceSandboxService {
 										: source.after === undefined || source.object)
 								)
 									throw new Error("file object anchor is unavailable");
-								const group = objects.get(key) ?? { source };
+								const group = objects.get(key) ?? { source, ...(reference.before ? {} : { members: [source] }) };
 								if (reference.before) {
 									if (change.operation) {
 										if (
@@ -2934,6 +2936,7 @@ export class WorkspaceSandboxService {
 									}
 								} else if (!sameContent(source.after, change.after) || source.afterMode !== change.afterMode)
 									throw new Error("inconsistent linked contents");
+								else group.members!.push(change);
 								objects.set(key, group);
 							}
 						// Capture directories before writable file handles trigger OverlayFS copy-up and change their times.
@@ -2982,6 +2985,21 @@ export class WorkspaceSandboxService {
 							await openDescriptors(changes.filter((change) => isSandboxFileChange(change)));
 							await mapFilesystem(changes, verifyDescriptor);
 						}
+						if (process.platform !== "win32") {
+							for (const group of objects.values()) {
+								if (!group.members) continue;
+								let decided: number | undefined;
+								for (const member of group.members) {
+									const memberMode = resolveCommitMode(
+										baselines.get(member) as RegularFileState | undefined,
+										member,
+									);
+									if (decided === undefined) decided = memberMode;
+									else if (decided !== memberMode) throw new Error("inconsistent linked permissions");
+								}
+								group.stagedMode = decided;
+							}
+						}
 						await mapFilesystem(changes, async (change) => {
 							if (
 								!change.validationOnly &&
@@ -2991,7 +3009,11 @@ export class WorkspaceSandboxService {
 								change.after !== undefined
 							) {
 								const stagingDir = change.before !== undefined ? path.dirname(change.target) : change.root;
-								staged.set(change, await stageAtomicWrite(change.after, change.afterMode, stagingDir));
+								const group = objects.get("0:" + change.target);
+								const stageMode = group
+									? group.stagedMode
+									: resolveCommitMode(baselines.get(change) as RegularFileState | undefined, change);
+								staged.set(change, await stageAtomicWrite(change.after, stageMode, stagingDir));
 							}
 						});
 						await restoreModifiedTimes(
@@ -3031,6 +3053,7 @@ export class WorkspaceSandboxService {
 								if (group.mode !== undefined && process.platform !== "win32")
 									await group.handle!.chmod(group.mode);
 							}
+						const applySlice = createEventLoopSlice();
 						for (const change of orderWorkspaceChanges(
 							changes.filter((change) => !change.validationOnly),
 							(change) => ({
@@ -3039,6 +3062,8 @@ export class WorkspaceSandboxService {
 								key: filesystemPathKey(change.target),
 							}),
 						)) {
+							const yieldApply = applySlice();
+							if (yieldApply) await yieldApply;
 							await assertCommitTarget(change, undefined, view);
 							if (change.kind === "directory") {
 								if (!change.after) {
@@ -3104,15 +3129,10 @@ export class WorkspaceSandboxService {
 							const temporary = staged.get(change);
 							if (temporary) {
 								await createParentDirectories(change.root, change.target, view, createdDirectories, parents);
-								const mode = resolveCommitMode(baselines.get(change) as RegularFileState | undefined, change);
 								const replaceMode =
-									!change.object &&
-									!objects.has("0:" + change.target) &&
-									process.platform !== "win32" &&
-									change.afterMode !== undefined &&
-									mode === change.afterMode
+									process.platform !== "win32" && (!change.object || !change.object.before)
 										? undefined
-										: mode;
+										: resolveCommitMode(baselines.get(change) as RegularFileState | undefined, change);
 								try {
 									await replaceFile(temporary, change.target, replaceMode);
 								} catch (error) {
@@ -9498,6 +9518,11 @@ export async function restoreModifiedTimes(
 		]);
 }
 async function replaceFile(temporary: string, target: string, mode?: number): Promise<void> {
+	if (process.platform === "linux") {
+		renameSync(temporary, target);
+		if (mode !== undefined) chmodSync(target, mode);
+		return;
+	}
 	await rename(temporary, target);
 	if (mode !== undefined && process.platform !== "win32") await chmod(target, mode);
 }
