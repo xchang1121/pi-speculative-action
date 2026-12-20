@@ -388,6 +388,7 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 										executionMetrics: () => ({ reuse: session?.metrics() }),
 										validate: () => session!.validate(),
 										execute: async (workspace) => {
+											const baselineId = workspace.baselineId;
 											session = await backend.open({
 												sourceRoot,
 												adoptable,
@@ -404,6 +405,14 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 												onExternalReleased: context.onExternalReleased,
 												onConsumerRefs: context.onConsumerRefs,
 												onProcessTiming: context.onProcessTiming,
+												onStaleMetadata:
+													baselineId !== undefined
+														? (target) => {
+																const rel = path.relative(sourceRoot, path.resolve(target));
+																if (rel && !rel.startsWith("..") && !path.isAbsolute(rel))
+																	workspaceSandbox.refreshSourceMetadataProjection(sourceRoot, rel, baselineId);
+															}
+														: undefined,
 											});
 											try {
 												if (operation) {

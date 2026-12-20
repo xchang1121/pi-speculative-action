@@ -878,7 +878,7 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 				record.pathErrors = (record.pathErrors ?? 0) | (1 << (kind - 17));
 				return;
 			}
-			record.incomplete = "unreadable_execution_record:" + record.name;
+			record.incomplete = `unreadable_execution_record:${record.name}:${kind}:${error}`;
 			if (kind === 20 || kind === 6) {
 				record.returned = true;
 				record.order = stamp;

@@ -7,6 +7,7 @@ import type { BigIntStats } from "node:fs";
 import {
 	closeSync,
 	constants,
+	fstatSync,
 	ftruncateSync,
 	lstatSync,
 	openSync,
@@ -251,20 +252,38 @@ export async function executionDomainCollector(binary: string) {
 						readonly dev: bigint;
 						readonly ino: bigint;
 						readonly path: string;
+						readonly blocks?: bigint;
+						readonly blksize?: bigint;
 					}[],
 				) => {
+					if (failure?.startsWith("seal_admit:")) failure = undefined;
 					if (phase !== "watching") return false;
 					try {
 						for (let index = 0; index < objects.length; index += changeBatch) {
+							const batch = objects.slice(index, index + changeBatch);
 							const descriptors: number[] = [];
 							const values: (number | bigint)[] = [];
 							try {
-								for (const info of objects.slice(index, index + changeBatch)) {
+								for (const info of batch) {
 									const descriptor = openSync(info.path, 0x200000 | constants.O_NOFOLLOW);
 									descriptors.push(descriptor);
 									values.push(descriptor, info.dev, info.ino);
 								}
 								request(13, id, values);
+								for (let i = 0; i < batch.length; i++) {
+									const info = batch[i]!;
+									if (info.blocks === undefined && info.blksize === undefined) continue;
+									const live = fstatSync(descriptors[i]!, { bigint: true });
+									if (
+										live.dev !== info.dev ||
+										live.ino !== info.ino ||
+										(info.blocks !== undefined && live.blocks !== info.blocks) ||
+										(info.blksize !== undefined && live.blksize !== info.blksize)
+									) {
+										failure = `seal_admit:metadata_changed:${info.path}`;
+										return false;
+									}
+								}
 							} finally {
 								for (const descriptor of descriptors) closeSync(descriptor);
 							}
@@ -293,6 +312,7 @@ export async function executionDomainCollector(binary: string) {
 						readonly atime?: boolean;
 					}[],
 				) => {
+					if (failure?.startsWith("seal_admit:")) failure = undefined;
 					if (phase !== "watching") return;
 					const objects = new Set<string>();
 					const unstable = new Set<string>();
@@ -397,6 +417,8 @@ export interface CapturedBindingNode {
 	readonly dev: bigint;
 	readonly ino: bigint;
 	readonly isSymlink?: boolean;
+	readonly blocks?: bigint;
+	readonly blksize?: bigint;
 }
 export type CapturedPathProof =
 	| {
@@ -463,6 +485,8 @@ export function bindExecutionDomainProof(
 						dev: bigint;
 						ino: bigint;
 						path: string;
+						blocks?: bigint;
+						blksize?: bigint;
 					}
 				>();
 				const bindings = new Map<
@@ -485,6 +509,64 @@ export function bindExecutionDomainProof(
 				>();
 				const bindingLabels = new Map<string, string>();
 				let supported = since !== undefined;
+				const mergeBinding = (
+					dev: bigint,
+					ino: bigint,
+					leafContents: boolean,
+					leafAtime: boolean,
+					label?: string,
+					isLeaf = false,
+				) => {
+					const key = `${dev}:${ino}`;
+					const prev = bindings.get(key);
+					const nextAtime = Boolean(prev?.atime || leafAtime);
+					bindings.set(key, {
+						dev,
+						ino,
+						contents: Boolean(prev?.contents || leafContents),
+						atime: nextAtime,
+					});
+					if (label === undefined) return;
+					if (isLeaf) {
+						if (!bindingLabels.has(key) || (leafAtime && !prev?.atime) || (leafContents && !nextAtime))
+							bindingLabels.set(key, label);
+					} else if (!bindingLabels.has(key)) {
+						bindingLabels.set(key, label);
+					}
+				};
+				const admitObject = (
+					dev: bigint,
+					ino: bigint,
+					objPath: string,
+					reqBlocks = false,
+					reqBlksize = false,
+					node?: CapturedBindingNode,
+				) => {
+					const key = `${dev}:${ino}`;
+					let entry = objects.get(key);
+					if (!entry) {
+						entry = { dev, ino, path: objPath };
+						objects.set(key, entry);
+					}
+					for (const [req, field] of [
+						[reqBlocks, "blocks"],
+						[reqBlksize, "blksize"],
+					] as const) {
+						if (!req) continue;
+						const next = node?.[field];
+						if (next === undefined) {
+							if (requireAllCapturedProofs) {
+								if (supported) reason = `missing_validation_proof:${field}:${objPath}`;
+								supported = false;
+							}
+						} else if (entry[field] !== undefined && entry[field] !== next) {
+							if (supported) reason = `input_changed:seal_chain:${field}:${objPath}`;
+							supported = false;
+						} else {
+							entry[field] = next;
+						}
+					}
+				};
 				const observe = (
 					target: string,
 					strength: DependencyContinuityStrength,
@@ -495,22 +577,15 @@ export function bindExecutionDomainProof(
 					const visited: Array<{ path: string; dev: bigint; ino: bigint; isSymlink: boolean }> = [];
 					let ancestorHasSymlink = false;
 					const recordTarget = (dev: bigint, ino: bigint) => {
-						const key = `${dev}:${ino}`;
-						const prev = bindings.get(key);
-						const leafContents = first && strength !== "binding";
-						const leafAtime = first && strength === "version";
-						bindings.set(key, {
+						mergeBinding(
 							dev,
 							ino,
-							contents: prev?.contents || leafContents,
-							atime: prev?.atime || leafAtime,
-						});
-						if (first && admitLeaf) objects.set(key, { dev, ino, path: target });
-						if (first) {
-							if (!bindingLabels.has(key) || leafContents || !prev) bindingLabels.set(key, label);
-						} else if (!bindingLabels.has(key)) {
-							bindingLabels.set(key, `${target}[ancestor_of:${label}]`);
-						}
+							first && strength !== "binding",
+							first && strength === "version",
+							first ? label : `${target}[ancestor_of:${label}]`,
+							first,
+						);
+						if (first && admitLeaf) admitObject(dev, ino, target);
 					};
 					for (;;) {
 						const previous = lookedUp.get(target);
@@ -549,16 +624,7 @@ export function bindExecutionDomainProof(
 				): boolean => {
 					for (let i = 0; i < expected.length; i++) {
 						const node = expected[i]!;
-						const key = `${node.dev}:${node.ino}`;
-						const prev = bindings.get(key);
-						const leafContents = isLeaf && i === 0 && strength !== "binding";
-						const leafAtime = isLeaf && i === 0 && strength === "version";
-						bindings.set(key, {
-							dev: node.dev,
-							ino: node.ino,
-							contents: prev?.contents || leafContents,
-							atime: prev?.atime || leafAtime,
-						});
+						mergeBinding(node.dev, node.ino, isLeaf && i === 0 && strength !== "binding", isLeaf && i === 0 && strength === "version");
 					}
 					let checkPath = checkRoot;
 					let idx = 0;
@@ -747,13 +813,17 @@ export function bindExecutionDomainProof(
 										: target;
 							const noFollowLeaf =
 								input.kind === "symlink" || (input.kind === "metadata" && !input.followSymlinks);
+							const reqBlocks = input.kind === "metadata" && (!input.fields || input.fields.includes("blocks"));
+							const reqBlksize = input.kind === "metadata" && (!input.fields || input.fields.includes("blksize"));
 							const obsMask =
 								(strength !== "binding" ? 1 : 0) |
 								(strength === "version" ? 2 : 0) |
 								(admitLeaf ? 4 : 0) |
 								(objProof?.kind === "object" && objProof.resolvedPath ? 8 : 0) |
 								(!noFollowLeaf ? 16 : 0) |
-								32;
+								32 |
+								(reqBlocks ? (noFollowLeaf ? 64 : 256) : 0) |
+								(reqBlksize ? (noFollowLeaf ? 128 : 512) : 0);
 							const prevMask = observedMasks.get(target) ?? 0;
 							if ((prevMask & obsMask) === obsMask) continue;
 							const mayHaveSymlink = observe(target, strength, admitLeaf, targetLabel);
@@ -787,6 +857,13 @@ export function bindExecutionDomainProof(
 										if (input.kind !== "symlink" || (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
 										symlinkResolved = false;
 									}
+								}
+								if (admitLeaf && (reqBlocks || reqBlksize)) {
+									const followedTerminal = !noFollowLeaf && objProof.resolvedPath && objProof.resolvedChain && objProof.resolvedMode === "follow";
+									const terminalPath = followedTerminal ? objProof.resolvedPath! : target;
+									const terminalNode = followedTerminal ? objProof.resolvedChain![0] : objProof.chain[0];
+									if (terminalNode)
+										admitObject(terminalNode.dev, terminalNode.ino, terminalPath, reqBlocks, reqBlksize, terminalNode);
 								}
 							} else {
 								if (capturedProofs?.size && input.kind === "symlink") {
@@ -844,7 +921,7 @@ export function bindExecutionDomainProof(
 						if (!supported || domain.closed || !unchanged("seal_changes")) return false;
 						if (objects.size) {
 							if (!domain.admit([...objects.values()])) {
-								reason = "seal_admit:input_census_unstable_or_unsupported";
+								reason = domain.failure || "seal_admit:input_census_unstable_or_unsupported";
 								return false;
 							}
 							if (!unchanged("seal_post_admit")) return false;

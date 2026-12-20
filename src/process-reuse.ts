@@ -91,6 +91,8 @@ export interface ValidatedBindingNode {
 	readonly dev: bigint;
 	readonly ino: bigint;
 	readonly isSymlink?: boolean;
+	readonly blocks?: bigint;
+	readonly blksize?: bigint;
 }
 export type ValidatedPathProof =
 	| {
@@ -187,45 +189,69 @@ function lstatBindingNode(targetPath: string): { readonly dev: bigint; readonly 
 		return undefined;
 	}
 }
-function sameValidatedChain(
+function mergeValidatedChain(
 	a: readonly ValidatedBindingNode[] | undefined,
 	b: readonly ValidatedBindingNode[] | undefined,
-): boolean {
-	if (a === b) return true;
-	if (!a || !b || a.length !== b.length) return false;
+): readonly ValidatedBindingNode[] | undefined {
+	if (a === b) return a;
+	if (!a || !b || a.length !== b.length) return undefined;
+	let merged: ValidatedBindingNode[] | undefined;
 	for (let i = 0; i < a.length; i++) {
+		const left = a[i]!;
+		const right = b[i]!;
 		if (
-			a[i]!.dev !== b[i]!.dev ||
-			a[i]!.ino !== b[i]!.ino ||
-			Boolean(a[i]!.isSymlink) !== Boolean(b[i]!.isSymlink)
+			left.dev !== right.dev ||
+			left.ino !== right.ino ||
+			Boolean(left.isSymlink) !== Boolean(right.isSymlink) ||
+			(left.blocks !== undefined && right.blocks !== undefined && left.blocks !== right.blocks) ||
+			(left.blksize !== undefined && right.blksize !== undefined && left.blksize !== right.blksize)
 		)
-			return false;
+			return undefined;
+		if (
+			(left.blocks === undefined && right.blocks !== undefined) ||
+			(left.blksize === undefined && right.blksize !== undefined)
+		) {
+			merged ??= [...a];
+			merged[i] = {
+				...left,
+				...(right.blocks !== undefined ? { blocks: right.blocks } : {}),
+				...(right.blksize !== undefined ? { blksize: right.blksize } : {}),
+			};
+		}
 	}
-	return true;
+	return merged ?? a;
 }
 function mergePathProof(
 	existing: ValidatedPathProof | undefined,
 	incoming: ValidatedPathProof,
 ): ValidatedPathProof | undefined {
 	if (!existing) return incoming;
-	if (existing.kind !== incoming.kind || !sameValidatedChain(existing.chain, incoming.chain)) return undefined;
+	if (existing.kind !== incoming.kind) return undefined;
+	const chain = mergeValidatedChain(existing.chain, incoming.chain);
+	if (!chain) return undefined;
 	if (existing.kind === "absence" && incoming.kind === "absence") {
-		return existing.existingPrefix === incoming.existingPrefix &&
-			existing.firstMissing === incoming.firstMissing &&
-			existing.resolvedPath === incoming.resolvedPath &&
-			sameValidatedChain(existing.resolvedChain, incoming.resolvedChain)
+		if (existing.existingPrefix !== incoming.existingPrefix || existing.firstMissing !== incoming.firstMissing)
+			return undefined;
+		if (existing.resolvedPath !== incoming.resolvedPath) return undefined;
+		const resolvedChain = mergeValidatedChain(existing.resolvedChain, incoming.resolvedChain);
+		if (existing.resolvedPath && !resolvedChain) return undefined;
+		return chain === existing.chain && resolvedChain === existing.resolvedChain
 			? existing
-			: undefined;
+			: { ...existing, chain, ...(resolvedChain ? { resolvedChain } : {}) };
 	}
 	if (existing.kind !== "object" || incoming.kind !== "object") return undefined;
-	if (!incoming.resolvedPath) return existing;
-	if (!existing.resolvedPath) return incoming;
-	if (existing.resolvedMode === "parent" && incoming.resolvedMode !== "parent") return incoming;
-	if (incoming.resolvedMode === "parent" && existing.resolvedMode !== "parent") return existing;
-	return existing.resolvedPath === incoming.resolvedPath &&
-		sameValidatedChain(existing.resolvedChain, incoming.resolvedChain)
+	if (!incoming.resolvedPath) return chain === existing.chain ? existing : { ...existing, chain };
+	if (!existing.resolvedPath) return chain === incoming.chain ? incoming : { ...incoming, chain };
+	if (existing.resolvedMode === "parent" && incoming.resolvedMode !== "parent")
+		return chain === incoming.chain ? incoming : { ...incoming, chain };
+	if (incoming.resolvedMode === "parent" && existing.resolvedMode !== "parent")
+		return chain === existing.chain ? existing : { ...existing, chain };
+	if (existing.resolvedPath !== incoming.resolvedPath) return undefined;
+	const resolvedChain = mergeValidatedChain(existing.resolvedChain, incoming.resolvedChain);
+	if (!resolvedChain) return undefined;
+	return chain === existing.chain && resolvedChain === existing.resolvedChain
 		? existing
-		: undefined;
+		: { ...existing, chain, resolvedChain };
 }
 function bindSharedCachePath(
 	cache: SharedValidationCache,
@@ -559,6 +585,8 @@ async function validateDependenciesInView(
 			dev: leafStat.dev,
 			ino: leafStat.ino,
 			isSymlink: leafStat.isSymbolicLink(),
+			blocks: leafStat.blocks,
+			blksize: leafStat.blksize,
 		};
 		if (!follow) {
 			const chain = resolveParentChain(normalized, leafNode);

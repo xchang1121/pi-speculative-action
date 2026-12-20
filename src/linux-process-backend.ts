@@ -2419,19 +2419,22 @@ export class LinuxProcessReuseBackend {
 			readonly invocation: ToolProcessInvocation | ProcessExecutionBinding;
 			readonly scope?: ExecutionScope;
 			readonly signal?: AbortSignal;
+			readonly onStaleMetadata?: (target: string) => void;
 		},
 	): Promise<LinuxProcessSession> {
 		return this.withProducer(async (): Promise<LinuxProcessSession> => {
 			const externalSignal = input.signal;
 			const takeInputs = input.takeInputs;
+			const onStaleMetadata = input.onStaleMetadata;
 			const allocated = await this.allocateSession(input);
-			return this.createSession(allocated, externalSignal, takeInputs);
+			return this.createSession(allocated, externalSignal, takeInputs, onStaleMetadata);
 		});
 	}
 	private createSession(
 		allocated: Awaited<ReturnType<LinuxProcessReuseBackend["allocateSession"]>>,
 		externalSignal: AbortSignal | undefined,
 		takeInputs: (() => ResourceObjectInputs | undefined) | undefined,
+		onStaleMetadata?: (target: string) => void,
 	): LinuxProcessSession {
 		const { session, ready, readyAt, controller } = allocated;
 			type SessionPhase =
@@ -2546,7 +2549,12 @@ export class LinuxProcessReuseBackend {
 							return admissionFailure("indeterminate", "process_session_disposed");
 						throw error;
 					});
-					if (result.status !== "valid") return result;
+					if (result.status !== "valid") {
+						if (result.status === "stale" && "staleDependency" in result && result.staleDependency?.kind === "metadata") {
+							onStaleMetadata?.(result.staleDependency.path);
+						}
+						return { status: result.status, cause: result.cause, metrics: result.metrics };
+					}
 					if (currentAdmission().kind === "disposed")
 						return admissionFailure("indeterminate", "process_session_disposed");
 					if (session.incompleteReasons.size > 0)
@@ -8905,7 +8913,12 @@ export async function validateTransferredProcessEvidence(
 	signal?: AbortSignal,
 	dependencyOrigins?: ReadonlyMap<string, string>,
 	collectProofs = false,
-): Promise<ResourceValidation & { readonly proofs?: ReadonlyMap<string, ValidatedPathProof> }> {
+): Promise<
+	ResourceValidation & {
+		readonly proofs?: ReadonlyMap<string, ValidatedPathProof>;
+		readonly staleDependency?: DynamicDependency;
+	}
+> {
 	if (!evidence) {
 		return {
 			status: "indeterminate",
@@ -8951,6 +8964,7 @@ export async function validateTransferredProcessEvidence(
 				detail: [primary, ...extras].filter(Boolean).join(","),
 			},
 			metrics,
+			...(validation.staleDependency ? { staleDependency: validation.staleDependency } : {}),
 		};
 	}
 	return {

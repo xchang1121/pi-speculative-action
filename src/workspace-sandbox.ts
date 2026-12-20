@@ -1680,6 +1680,8 @@ export interface SandboxWorkspaceContext {
 	readonly transactions: WorkspaceTransactionDriver;
 	/** Capture named object/namespace transitions omitted by a content-only change index. */
 	readonly captureChanges?: (frontier: readonly string[]) => Promise<readonly SandboxFileChange[]>;
+	/** Monotonic source-baseline generation ID used to scope metadata projection refreshes to the same generation. */
+	readonly baselineId?: number;
 	/** Source notifications since this fork's baseline; lookup hints, never freshness authority. */
 	readonly sourceChanges?: (options?: { readonly includeExcluded?: boolean; readonly afterEpoch?: number }) => ResourceChangeSet;
 }
@@ -2573,6 +2575,7 @@ interface SharedLiveOverlayAtimeShield extends LiveOverlayAtimeShield {
 	releaseOwner(): Promise<void>;
 }
 interface SourceBaselineEntry {
+	readonly id: number;
 	readonly capturedAtMs: number;
 	readonly maxTreeBytes: number;
 	readonly excludesKey: string;
@@ -2648,6 +2651,7 @@ export class WorkspaceSandboxService {
 	private readonly contents = new Set<ContentChunkPool>();
 	private readonly watchers = new Map<string, ResourceVersionManager>();
 	private readonly sourceBaselines = new Map<string, SourceBaselineEntry>();
+	private nextBaselineId = 0;
 	private readonly baselineWarmups = new Map<string, PromotableTask<void>>();
 	private readonly stagedOverlays = new Map<string, StagedLiveOverlay[]>();
 	private readonly stagedClaimGate = new Map<string, Promise<void>>();
@@ -4283,7 +4287,7 @@ export class WorkspaceSandboxService {
 						undefined,
 						undefined,
 						undefined,
-						(rel, liveStat) => refreshLiveOverlayAtime(baseline.original, baseline.liveOverlayCache, rel, liveStat),
+						(rel, liveStat) => refreshLiveOverlayAtime(baseline.original, baseline.liveOverlayCache, rel, liveStat, baseline.captured.snapshot),
 						this.atimeShieldPool,
 					);
 					if (!built) {
@@ -4359,7 +4363,7 @@ export class WorkspaceSandboxService {
 					signal,
 					undefined,
 					undefined,
-					(rel, liveStat) => refreshLiveOverlayAtime(input.original, input.liveOverlayCache ?? input.baseline?.liveOverlayCache, rel, liveStat),
+					(rel, liveStat) => refreshLiveOverlayAtime(input.original, input.liveOverlayCache ?? input.baseline?.liveOverlayCache, rel, liveStat, input.captured.snapshot),
 					this.atimeShieldPool,
 				);
 				if (built) {
@@ -4443,7 +4447,7 @@ export class WorkspaceSandboxService {
 			signal,
 			base.atimeShield,
 			(rel, liveStat) => {
-				refreshLiveOverlayAtime(input.original, liveOverlayCache, rel, liveStat);
+				refreshLiveOverlayAtime(input.original, liveOverlayCache, rel, liveStat, input.captured.snapshot);
 				observedAtimes?.set(rel, liveStat);
 			},
 			cursorClean,
@@ -4579,8 +4583,8 @@ export class WorkspaceSandboxService {
 				} catch {
 					return false;
 				}
-				if (curSrc.atimeNs !== expectedAtime) {
-					const orig = staged.baseline.original.get(rel);
+				const orig = staged.baseline.original.get(rel);
+				if (curSrc.atimeNs !== expectedAtime || (orig && !sameObservedNonAtimeStat(orig, curSrc))) {
 					if (
 						!orig ||
 						!sameFilesystemIdentity(orig, curSrc) ||
@@ -4588,13 +4592,19 @@ export class WorkspaceSandboxService {
 						!staged.finalized
 					) {
 						if (orig && sameFilesystemIdentity(orig, curSrc)) {
-							refreshLiveOverlayAtime(staged.baseline.original, staged.baseline.liveOverlayCache, rel, curSrc);
+							refreshLiveOverlayAtime(staged.baseline.original, staged.baseline.liveOverlayCache, rel, curSrc, staged.baseline.captured.snapshot);
 						}
 						return false;
 					}
-					refreshLiveOverlayAtime(staged.baseline.original, staged.baseline.liveOverlayCache, rel, curSrc);
+					const updatedRels = refreshLiveOverlayAtime(
+						staged.baseline.original,
+						staged.baseline.liveOverlayCache,
+						rel,
+						curSrc,
+						staged.baseline.captured.snapshot,
+					);
 					(patchedAtimes ??= new Map()).set(orig.ino, curSrc);
-					(armedUpdates ??= []).push([rel, curSrc]);
+					for (const updatedRel of updatedRels) (armedUpdates ??= []).push([updatedRel, curSrc]);
 				}
 			}
 			if (patchedAtimes?.size) {
@@ -4658,7 +4668,7 @@ export class WorkspaceSandboxService {
 			beforeSec,
 			signal,
 			undefined,
-			(rel, curSrc) => refreshLiveOverlayAtime(cachedBaseline.original, cachedBaseline.liveOverlayCache, rel, curSrc),
+			(rel, curSrc) => refreshLiveOverlayAtime(cachedBaseline.original, cachedBaseline.liveOverlayCache, rel, curSrc, cachedBaseline.captured.snapshot),
 			undefined,
 			finalizedArmedSrc,
 			beforeSrcStats,
@@ -4991,6 +5001,7 @@ export class WorkspaceSandboxService {
 			explicitProofCache ??
 			(entry.thinkfsGeneration ? createThinkfsBaselineProofCache(entry.original, entry.captured.snapshot) : undefined);
 		const stored: SourceBaselineEntry = {
+			id: ++this.nextBaselineId,
 			...rest,
 			...(thinkfsProofCache ? { thinkfsProofCache } : {}),
 			...(initialShield
@@ -5233,6 +5244,56 @@ export class WorkspaceSandboxService {
 		);
 		this.baselineWarmups.set(watchKey, task);
 		return task;
+	}
+	/** Refresh one unfrozen baseline projection entry and its aliases after proving same-generation, same-object metadata drift. */
+	refreshSourceMetadataProjection(sourceRoot: string, relativePath: string, expectedBaselineId?: number): boolean {
+		if (this.lifetime.sealed || !relativePath || expectedBaselineId === undefined) return false;
+		const resolvedRoot = path.resolve(sourceRoot);
+		const watchKey = filesystemPathKey(resolvedRoot);
+		const cached = this.sourceBaselines.get(watchKey);
+		if (!cached || cached.id !== expectedBaselineId) return false;
+		const orig = cached.original.get(relativePath);
+		if (!orig) return false;
+		let liveStat: BigIntStats;
+		try {
+			liveStat = lstatSync(path.join(resolvedRoot, relativePath), { bigint: true });
+		} catch {
+			return false;
+		}
+		if (
+			!sameFilesystemIdentity(orig, liveStat) ||
+			!sameNonAtimeStat(orig, liveStat) ||
+			(sameObservedNonAtimeStat(orig, liveStat) && orig.atimeNs === liveStat.atimeNs)
+		)
+			return false;
+		const updatedRels = refreshLiveOverlayAtime(
+			cached.original,
+			cached.liveOverlayCache,
+			relativePath,
+			liveStat,
+			cached.captured.snapshot,
+		);
+		const pool = this.stagedOverlays.get(watchKey);
+		if (pool?.length) {
+			const patch = new Map([[orig.ino, liveStat]]);
+			const nowSec = BigInt(Math.floor(Date.now() / 1000));
+			const armedUpdates = updatedRels.map((rel) => [rel, liveStat] as const);
+			let policies: ReturnType<typeof readOverlayAtimePolicies> | undefined;
+			for (let i = pool.length - 1; i >= 0; i--) {
+				const peer = pool[i]!;
+				if (peer.baseline !== cached || !peer.finalized) continue;
+				if (peer.finalized.metadata.patchSourceAtimes?.(patch)) {
+					if (peer.finalizedArmedSrc?.size) {
+						policies ??= readOverlayAtimePolicies(resolvedRoot);
+						updateArmedAtimes(peer.finalizedArmedSrc, armedUpdates, policies, nowSec);
+					}
+				} else {
+					pool.splice(i, 1);
+					this.trackBackground(peer.close());
+				}
+			}
+		}
+		return true;
 	}
 	async prepare(
 		cwd: string,
@@ -6311,7 +6372,13 @@ export class WorkspaceSandboxService {
 						: ({ kind: "directories", directories: new Map(nextDirectories) } as const);
 				},
 			} : undefined;
-			return { ...workspace, dispose, pinObject, processCoverage };
+			return {
+				...workspace,
+				...(activeBaseline ? { baselineId: activeBaseline.id } : {}),
+				dispose,
+				pinObject,
+				processCoverage,
+			};
 		} catch (error) {
 			await dispose();
 			throw error;
@@ -7166,8 +7233,21 @@ function refreshLiveOverlayAtime(
 	cache: LiveOverlayBaselineCache | undefined,
 	resource: string,
 	liveStat: BigIntStats,
-): void {
-	(original as Map<string, BigIntStats>).set(resource, liveStat);
+	snapshot?: WorkspaceStructureSnapshot,
+): readonly string[] {
+	const mutable = original as Map<string, BigIntStats>;
+	mutable.set(resource, liveStat);
+	const updated: string[] = [resource];
+	const entry = snapshot?.entries.get(resource);
+	if (entry?.kind === "file" && entry.aliases?.length) {
+		for (const aliasAbs of entry.aliases) {
+			const aliasRel = relativeFilesystemPath(snapshot!.root, aliasAbs);
+			if (aliasRel && aliasRel !== resource && mutable.get(aliasRel)?.ino === liveStat.ino) {
+				mutable.set(aliasRel, liveStat);
+				updated.push(aliasRel);
+			}
+		}
+	}
 	if (cache && resource !== "") {
 		const prev = cache.rowsByIno.get(liveStat.ino);
 		const nextRow = prev
@@ -7187,6 +7267,7 @@ function refreshLiveOverlayAtime(
 			}
 		}
 	}
+	return updated;
 }
 function liveOverlayMetaTemplate(
 	source: BigIntStats,
@@ -7383,7 +7464,7 @@ async function refreshArmedSourceAtimes(
 		}
 		beforeOut?.set(rel, curSrc);
 		if (
-			curSrc.atimeNs !== cachedSrc.atimeNs &&
+			(!sameObservedNonAtimeStat(cachedSrc, curSrc) || curSrc.atimeNs !== cachedSrc.atimeNs) &&
 			sameFilesystemIdentity(cachedSrc, curSrc) &&
 			sameNonAtimeStat(cachedSrc, curSrc)
 		) {
@@ -7576,6 +7657,9 @@ async function collectPreseededOverlayStats(
 	}
 	return { stats: bySourceIno, sources: liveSourcesByIno, hasUpper: topUpper.length > 0, synthesizedShield };
 }
+function sameObservedNonAtimeStat(left: BigIntStats, right: BigIntStats): boolean {
+	return sameNonAtimeStat(left, right) && left.blocks === right.blocks && left.blksize === right.blksize;
+}
 function sameNonAtimeStat(left: BigIntStats, right: BigIntStats): boolean {
 	return (
 		left.dev === right.dev &&
@@ -7662,7 +7746,7 @@ async function preserveLiveOverlayMetadata(
 				}
 			: undefined;
 	const isRowSourceCurrent = (cur: BigIntStats | undefined, stat: BigIntStats): boolean =>
-		cur !== undefined && (cur === stat || (sameNonAtimeStat(cur, stat) && cur.atimeNs >= stat.atimeNs));
+		cur !== undefined && (cur === stat || (sameObservedNonAtimeStat(cur, stat) && cur.atimeNs >= stat.atimeNs));
 	const canUseSharedBody = Boolean(
 		native &&
 			image &&
