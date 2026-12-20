@@ -2533,14 +2533,13 @@ export class LinuxProcessReuseBackend {
 						mountTopologyChanged(session.sourceMounts, currentMounts, paths)
 					)
 						return admissionFailure("stale", "source_mount_policy_changed");
-					const validatedProofs = new Map<string, ValidatedPathProof>();
 					const result = await validateTransferredProcessEvidence(
 						evidence,
 						session.incompleteReasons,
 						await session.hostReads,
 						validateController.signal,
 						session.sealing.dependencyOrigins,
-						validatedProofs,
+						true,
 					).catch((error: unknown) => {
 						if (validateController.signal.aborted || currentAdmission().kind === "disposed")
 							return admissionFailure("indeterminate", "process_session_disposed");
@@ -2556,7 +2555,13 @@ export class LinuxProcessReuseBackend {
 							[...session.incompleteReasons].join(","),
 							result.metrics,
 						);
-					const sealedValid = proof.seal(evidence!.dependencies, (target) => target, undefined, validatedProofs, true);
+					const sealedValid = proof.seal(
+						evidence!.dependencies,
+						(target) => target,
+						undefined,
+						"proofs" in result ? result.proofs : undefined,
+						true,
+					);
 					const valid = () => session.incompleteReasons.size === 0 && sealedValid();
 					if (!valid())
 						return admissionFailure(
@@ -2569,8 +2574,9 @@ export class LinuxProcessReuseBackend {
 						);
 					// The session owns both this proof and the prepared result; its final commit
 					// rechecks continuity instead of repeating the same dependency reads.
-					setAdmission({ kind: "verified", proof, valid, result });
-					return result;
+					const validationResult: ResourceValidation = { status: "valid", metrics: result.metrics };
+					setAdmission({ kind: "verified", proof, valid, result: validationResult });
+					return validationResult;
 				} finally {
 					const settled = currentAdmission();
 					if (settled.kind !== "verified" || settled.proof !== proof) proof.close();
@@ -5350,7 +5356,6 @@ export class LinuxProcessReuseBackend {
 			: parentProof && !parentProof.reason && parentProof.root === projection.sourceRoot
 				? parentProof.snapshot()
 				: executionDomainProof((await this.resolveReady()).collector, projection.sourceRoot);
-		const validatedProofs = proof ? new Map<string, ValidatedPathProof>() : undefined;
 		try {
 			// Proof reads belong to the caller's excluded lookup interval, even when file capture emits owned receipts.
 			const plan = (
@@ -5368,7 +5373,7 @@ export class LinuxProcessReuseBackend {
 							transactionalEffects: true,
 						},
 						validation: {
-							validatedProofs,
+							collectProofs: Boolean(proof),
 							resolvePath: (logicalPath) => {
 								if (!session) return projection.toPhysical(logicalPath);
 								if (isPrivateOverlayDirty(session, logicalPath)) return undefined;
@@ -5466,7 +5471,7 @@ export class LinuxProcessReuseBackend {
 					plan.certificate.dependencyCertificate.dependencies,
 					(target) => projection.toPhysical(target),
 					undefined,
-					validatedProofs,
+					plan.validation.proofs,
 					true,
 				) ?? (() => true);
 			const validate = () => isStable() && validateProof();
@@ -7040,30 +7045,38 @@ async function captureDependencies(
 				if (captured?.info.isDirectory()) hostComplete &&= !!(await hostInput(next, ancestor || pending.length > 0));
 				if (entry?.kind === "file" && pending.length)
 					return { path: next, links, hostComplete, blocked: true as const };
-				// A failed lookup needs both its original prefixes and the normalized target to retain their observed states.
-				if (absent && pending.includes("..") && entry?.kind !== "symlink") {
+				// Any directory popped by `..` leaves the endpoint's ancestor chain; retain its type/binding without listing entries.
+				// Failed lookups across `..` also retain absent prefixes so the lookup continues to fail at the same component.
+				if (entry?.kind !== "symlink" && (pending[0] === ".." || (absent && pending.includes("..")))) {
 					const prefix = physical
-						? await workspaceDependency(physical, next, "input", false, true)
-						: await captureDirectoryDependency(next, next, false, [], false, undefined, hostReads).catch(
-								(error) =>
-									missing(error)
-										? captureAbsenceDependency(
-												privateBackingPath(session, next),
-												next,
-												false,
-												[],
-												undefined,
-												privateReads,
-											)
-										: undefined,
-							);
+						? await workspaceDependency(physical, repository, "input", false, absent)
+						: entry?.kind === "directory" && captured?.info.isDirectory()
+							? ({
+									kind: "directory",
+									path: next,
+									metadataDigest: filesystemMetadataDigest(captured.info),
+								} as const)
+							: absent
+								? await captureDirectoryDependency(next, next, false, [], false, undefined, hostReads).catch(
+										(error) =>
+											missing(error)
+												? captureAbsenceDependency(
+														privateBackingPath(session, next),
+														next,
+														false,
+														[],
+														undefined,
+														privateReads,
+													)
+												: undefined,
+									)
+								: undefined;
 					if (
 						prefix?.kind !== "directory" &&
-						(prefix?.kind !== "absence" || created.has(physical ?? next) || own.has(next))
+						(!absent || prefix?.kind !== "absence" || created.has(physical ?? next) || own.has(next))
 					)
 						return;
-					if (physical) add(prefix);
-					else addHost(prefix);
+					links.push({ dep: prefix, host: !physical });
 				}
 				if (entry?.kind !== "symlink" || (!pending.length && !follow)) {
 					if (entry?.kind === "symlink" && !pending.length && !follow) {
@@ -7355,7 +7368,7 @@ async function captureDependencies(
 				continue;
 			}
 			if (coverage) cover(walked!.path, "listed" in item && !!item.listed);
-			for (const link of item.role === "metadata" ? [] : walked!.links) {
+			for (const link of walked!.links) {
 				if (link.host) addHost(link.dep);
 				else add(link.dep);
 			}
@@ -7500,19 +7513,23 @@ async function captureDependencies(
 			bigint,
 			Map<string, { readonly dev: bigint; readonly ino: bigint; contents: boolean; atime: boolean }>
 		>();
+		const checkSinceOf = (cachedSince: bigint): bigint =>
+			!continuity.allowLocalHostRecapture && captureSince !== undefined && captureSince <= cachedSince
+				? captureSince
+				: cachedSince;
 		for (const entry of qualified) {
 			if (entry.kind !== "cached_candidate" || !entry.bindingMatch) continue;
-			let bucket = pendingChecks.get(entry.cached.since);
-			if (!bucket) pendingChecks.set(entry.cached.since, (bucket = new Map()));
+			const sinceKey = checkSinceOf(entry.cached.since);
+			let bucket = pendingChecks.get(sinceKey);
+			if (!bucket) pendingChecks.set(sinceKey, (bucket = new Map()));
 			for (let i = 0; i < entry.cached.chain.length; i++) {
 				const node = entry.cached.chain[i]!;
 				const key = `${node.dev}:${node.ino}`;
 				const prev = bucket.get(key);
-				const leafContents = i === 0;
 				bucket.set(key, {
 					dev: node.dev,
 					ino: node.ino,
-					contents: prev?.contents || leafContents,
+					contents: prev?.contents || i === 0,
 					atime: false,
 				});
 			}
@@ -7521,32 +7538,55 @@ async function captureDependencies(
 			const res = session.domain.closed ? undefined : session.domain.changes(sinceKey, [...bucket.values()]);
 			changedBySince.set(sinceKey, res ? res.objects : "unavailable");
 		}
-		const resolvedHost = await mapFilesystem(qualified, async (entry) => {
+		const preparedHost = qualified.map((entry) => {
+			if (entry.kind !== "cached_candidate") return entry;
+			const check = entry.bindingMatch ? changedBySince.get(checkSinceOf(entry.cached.since)) : "unavailable";
+			if (
+				entry.bindingMatch &&
+				check !== undefined &&
+				check !== "unavailable" &&
+				!entry.cached.chain.some((node) => check.has(`${node.dev}:${node.ino}`))
+			) {
+				return { kind: "cached_hit" as const, item: entry.item, value: [entry.cached.value] };
+			}
+			const stage = !entry.bindingMatch
+				? "binding_mismatch"
+				: check === undefined || check === "unavailable"
+					? "changes_unavailable"
+					: "object_changed";
+			return {
+				kind: "cached_miss" as const,
+				item: entry.item,
+				current: entry.current,
+				discontinuity: `input_changed:host_cache:${stage}:${entry.item.physical}`,
+			};
+		});
+		if (!continuity.allowLocalHostRecapture) {
+			for (const entry of preparedHost) {
+				if (entry.kind === "cached_miss") {
+					taints.add("mutable_input");
+					add(undefined, `mutable:host_discontinuity:${entry.discontinuity}`);
+				} else if (entry.kind === "error") {
+					taints.add("trace_incomplete");
+					add(undefined, `capture:${entry.item.physical}:${errorMessage(entry.error)}`);
+				} else if (entry.kind === "direct" && !entry.value) {
+					taints.add("mutable_input");
+					add(
+						undefined,
+						`mutable:${isPrivateShadowed(entry.item.physical) ? "private_preimage" : "external_input"}:${entry.item.physical}`,
+					);
+				}
+			}
+		}
+		const resolvedHost = await mapFilesystem(preparedHost, async (entry) => {
 			if (entry.kind === "error") return { physical: entry.item.physical, error: entry.error };
 			if (entry.kind === "private")
 				return { physical: entry.item.physical, fromPrivate: true as const, value: entry.value };
-			if (entry.kind === "direct")
+			if (entry.kind === "direct" || entry.kind === "cached_hit")
 				return { physical: entry.item.physical, fromPrivate: false as const, value: entry.value };
-			if (entry.kind === "cached_candidate") {
-				const check = entry.bindingMatch ? changedBySince.get(entry.cached.since) : "unavailable";
-				const originalUnchanged =
-					entry.bindingMatch &&
-					check !== undefined &&
-					check !== "unavailable" &&
-					!entry.cached.chain.some((node) => check.has(`${node.dev}:${node.ino}`));
-				if (originalUnchanged) {
-					return { physical: entry.item.physical, fromPrivate: false as const, value: [entry.cached.value] };
-				}
+			if (entry.kind === "cached_miss") {
 				if (!continuity.allowLocalHostRecapture) {
-					const stage = !entry.bindingMatch
-						? "binding_mismatch"
-						: check === undefined || check === "unavailable"
-							? "changes_unavailable"
-							: "object_changed";
-					return {
-						physical: entry.item.physical,
-						discontinuity: `input_changed:host_cache:${stage}:${entry.item.physical}`,
-					};
+					return { physical: entry.item.physical, discontinuity: entry.discontinuity };
 				}
 				// Re-capture locally for a child whose execution started after an earlier cached binding changed,
 				// without mutating session.hostWalk for earlier root evidence.
@@ -7696,13 +7736,14 @@ async function captureDependencies(
 	if (hostDeps.length) {
 		if (!continuity.allowLocalHostRecapture && objectCache.size) {
 			for (const dep of hostDeps) {
-				if ((dep.kind !== "file" && dep.kind !== "directory") || capturedHostChains.has(dep.path)) continue;
+				const resolvedDepPath = path.resolve(dep.path);
+				if ((dep.kind !== "file" && dep.kind !== "directory") || capturedHostChains.has(resolvedDepPath)) continue;
 				const key =
 					dep.kind === "file"
 						? `${dep.role}\0${0}\0${dep.path}`
 						: `input\0${dep.entriesDigest !== undefined ? 1 : 0}\0${dep.path}`;
 				const cached = await objectCache.get(key);
-				if (cached) capturedHostChains.set(path.resolve(dep.path), { kind: "object", chain: cached.chain });
+				if (cached) capturedHostChains.set(resolvedDepPath, { kind: "object", chain: cached.chain });
 			}
 		}
 		const hostProofView = session.hostProof.at(captureSince);
@@ -8696,8 +8737,9 @@ async function captureActorDependencies(
 			observedPath: string,
 		): Promise<{ items: DynamicDependency[]; sharedComputation?: TimelineInterval }> => {
 			signal?.throwIfAborted();
-			const inspected = await collectSymlinkPrefixes.inspect(input.path);
-			const items = [...inspected.links];
+			const follow = input.role === "metadata" ? input.followSymlinks : input.followSymlinks !== false;
+			const inspected = await collectSymlinkPrefixes.inspect(input.path, follow);
+			const items = [...inspected.dependencies];
 			let sharedComputation: TimelineInterval | undefined;
 			const appendRegularFile = async (target: string, statInfo: BigIntStats, role: DependencyRole) => {
 				if (containsAnyFilesystemPath(deniedPaths, target))
@@ -8726,44 +8768,30 @@ async function captureActorDependencies(
 					throw new Error(`actor_path_blocked:${input.path}`);
 				const blocked = inspected.blockedBy;
 				if (!blocked.stat.isFile()) throw new Error(`actor_special_input:${blocked.path}`);
-				const target = blocked.resolvedPath ?? (await view.realpath(blocked.path));
+				const target = blocked.resolvedPath ?? blocked.path;
 				const contentAddressed = await captureContentAddressedDependency(target, "input", view, settings);
 				if (contentAddressed) items.push(contentAddressed);
 				else await appendRegularFile(target, blocked.stat, "input");
 				return { items, sharedComputation };
 			}
-			const contentAddressed = await captureContentAddressedDependency(observedPath, input.role, view, settings);
+			const resolvedPath = inspected.resolvedPath ?? observedPath;
+			const contentAddressed = await captureContentAddressedDependency(resolvedPath, input.role, view, settings);
 			if (contentAddressed) {
 				items.push(contentAddressed);
 				return { items, sharedComputation };
 			}
-			const follow = input.role === "metadata" ? input.followSymlinks : input.followSymlinks !== false;
-			const leaf = inspected.leaf;
-			let info: BigIntStats | undefined;
-			let resolvedPath: string | undefined;
-			let leafConfirmedMissing = false;
-			if (leaf && leaf.stat === null && input.path === observedPath) {
-				// lstat on the exact canonical path already returned ENOENT (not a dangling symlink).
-				info = undefined;
-				leafConfirmedMissing = true;
-			} else if (leaf?.stat && input.path === observedPath && (!follow || !leaf.stat.isSymbolicLink())) {
-				info = leaf.stat;
-				resolvedPath = leaf.resolvedPath;
-			} else {
-				const statResult = await view.statWithPath(input.path, follow).catch(ignoreMissing);
-				info = statResult?.stat;
-				resolvedPath = statResult?.resolvedPath;
-			}
+			const info = inspected.leaf?.stat ?? undefined;
 			if (!info) {
-				const absence = leafConfirmedMissing
-					? ({ kind: "absence", path: input.path } as const)
-					: await captureHostObjectDependency(input.path, input.path, "input", false, undefined, view);
-				if (!absence) throw new Error(`actor_absence_changed:${input.path}`);
-				items.push(absence);
+				if (input.role === "metadata") throw new Error(`actor_metadata_changed:${input.path}`);
+				items.push({ kind: "absence", path: inspected.missingPath ?? input.path });
 			} else if (input.role === "metadata") {
+				const metaPath =
+					(input.path.length > 1 && input.path.endsWith("/")) || input.path.split("/").includes("..")
+						? resolvedPath
+						: input.path;
 				const item = await captureMetadataDependency(
-					input.path,
-					input.path,
+					metaPath,
+					metaPath,
 					input.followSymlinks,
 					input.fields,
 					view,
@@ -8787,17 +8815,15 @@ async function captureActorDependencies(
 					items.push(item);
 				}
 			} else if (info.isDirectory()) {
-				const target = resolvedPath ?? (await view.realpath(input.path));
-				if (containsAnyFilesystemPath(deniedPaths, target))
-					throw new Error(`actor_denied_input:${target}`);
+				if (containsAnyFilesystemPath(deniedPaths, resolvedPath))
+					throw new Error(`actor_denied_input:${resolvedPath}`);
 				items.push(
-					(await captureHostObjectDependency(target, target, input.role, !!input.listed, info, view, {}))!,
+					(await captureHostObjectDependency(resolvedPath, resolvedPath, input.role, !!input.listed, info, view, {}))!,
 				);
 			} else if (info.isFile()) {
-				const target = resolvedPath ?? (await view.realpath(input.path));
-				await appendRegularFile(target, info, input.role);
+				await appendRegularFile(resolvedPath, info, input.role);
 			} else if (!follow && info.isSymbolicLink()) {
-				items.push(await captureSymlinkDependency(input.path, resolvedPath ?? observedPath, view));
+				items.push(inspected.leaf?.link ?? (await captureSymlinkDependency(input.path, resolvedPath, view)));
 			} else throw new Error(`actor_special_input:${input.path}`);
 			return { items, sharedComputation };
 		};
@@ -8841,13 +8867,12 @@ async function captureActorDependencies(
 			const lockPath = path.resolve(lock.path);
 			if (containsAnyFilesystemPath(deniedPaths, lockPath))
 				throw new Error(`actor_denied_input:${lockPath}`);
-			const inspected = await collectSymlinkPrefixes.inspect(lock.path);
-			for (const link of inspected.links) add(link);
-			const target = (await view.realpath(lock.path).catch(ignoreMissing)) ?? lockPath;
+			const inspected = await collectSymlinkPrefixes.inspect(lock.path, true);
+			for (const dep of inspected.dependencies) add(dep);
+			const target = inspected.resolvedPath ?? lockPath;
 			if (containsAnyFilesystemPath(deniedPaths, target))
 				throw new Error(`actor_denied_input:${target}`);
-			const info = await view.stat(target, false).catch(ignoreMissing);
-			if (!info?.isFile()) throw new Error(`actor_lock_target_changed:${target}`);
+			if (!inspected.leaf?.stat?.isFile()) throw new Error(`actor_lock_target_changed:${target}`);
 			add({ kind: "lock", path: target, exclusive: lock.exclusive });
 		}
 		return { dependencies: [...dependencies.values()], taints: [...taints].sort() };
@@ -8896,8 +8921,8 @@ export async function validateTransferredProcessEvidence(
 	readView?: FilesystemReadView,
 	signal?: AbortSignal,
 	dependencyOrigins?: ReadonlyMap<string, string>,
-	validatedProofs?: Map<string, ValidatedPathProof>,
-): Promise<ResourceValidation> {
+	collectProofs = false,
+): Promise<ResourceValidation & { readonly proofs?: ReadonlyMap<string, ValidatedPathProof> }> {
 	if (!evidence) {
 		return {
 			status: "indeterminate",
@@ -8913,7 +8938,7 @@ export async function validateTransferredProcessEvidence(
 			readView,
 			signal,
 			failFast: true,
-			validatedProofs,
+			collectProofs,
 		},
 	);
 	const metrics = {
@@ -8921,7 +8946,8 @@ export async function validateTransferredProcessEvidence(
 		filesRead: validation.filesRead,
 		mode: "exact" as const,
 	};
-	if (validation.status === "valid") return { status: "valid", metrics };
+	if (validation.status === "valid")
+		return { status: "valid", metrics, ...(validation.proofs ? { proofs: validation.proofs } : {}) };
 	if (validation.status === "stale") {
 		const primary = validation.staleDependency
 			? describeStaleDependency(

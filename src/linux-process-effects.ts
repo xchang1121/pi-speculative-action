@@ -12,6 +12,7 @@ import { EffectCommitFailure, isPoisonedEffectCommit } from "./execution-world.t
 import {
 	assertNoSymlinkPath,
 	captureFilesystemEntry,
+	filesystemMetadataDigest,
 	filesystemObservationDigest,
 	FilesystemReadView,
 	settledFilesystemStat,
@@ -21,6 +22,7 @@ import {
 	containsFilesystemPath as pathContains,
 	hasErrorCode,
 	ignoreMissing,
+	sha256Digest,
 	slash,
 	stableEqual,
 } from "./primitives.ts";
@@ -28,7 +30,6 @@ import {
 	captureAbsenceDependency,
 	captureDirectoryDependency,
 	captureFileDependency,
-	captureSymlinkDependency,
 } from "./process-reuse.ts";
 import type {
 	DependencyRole,
@@ -44,6 +45,7 @@ import {
 	createParentDirectories,
 	directoryEntriesDigest,
 	ExecutionPathProjection,
+	expandPosixSymlink,
 	matchesSandboxBaseline,
 	projectFileMutation,
 	readRegularState,
@@ -451,10 +453,14 @@ export function classifyObservedSpecialPath(
 }
 
 export interface SymlinkPrefixInspection {
-	readonly links: DynamicDependency[];
+	/** Symlink hops and popped (`..`) non-listed directories traversed to reach the target. */
+	readonly dependencies: DynamicDependency[];
+	readonly resolvedPath?: string;
+	readonly missingPath?: string;
 	readonly leaf?: {
 		readonly stat: BigIntStats | null;
 		readonly resolvedPath?: string;
+		readonly link?: Extract<DynamicDependency, { kind: "symlink" }>;
 	};
 	readonly blockedBy?: {
 		readonly path: string;
@@ -468,8 +474,7 @@ export function createSymlinkPrefixCollector(view: FilesystemReadView, deniedPat
 	type PrefixEntry = {
 		readonly stat: BigIntStats | null;
 		readonly resolvedPath?: string;
-		readonly link?: DynamicDependency;
-		readonly resolvedLink?: string;
+		readonly link?: Extract<DynamicDependency, { kind: "symlink" }>;
 		readonly enotdir?: true;
 	};
 	const prefixes = new Map<string, Promise<PrefixEntry>>();
@@ -489,62 +494,117 @@ export function createSymlinkPrefixCollector(view: FilesystemReadView, deniedPat
 						if (result === "enotdir") return { stat: null, enotdir: true };
 						if (!result) return { stat: null };
 						if (result.stat.isSymbolicLink()) {
-							const [link, resolvedLink] = await Promise.all([
-								captureSymlinkDependency(prefix, prefix, view),
-								view.realpath(prefix).catch((error: unknown) => {
-									if (hasErrorCode(error, "ENOENT") || hasErrorCode(error, "ENOTDIR")) return undefined;
-									throw error;
-								}),
-							]);
-							return { stat: result.stat, resolvedPath: result.resolvedPath, link, resolvedLink };
+							const target = await view.readlink(prefix);
+							return {
+								stat: result.stat,
+								resolvedPath: result.resolvedPath ?? prefix,
+								link: {
+									kind: "symlink",
+									path: prefix,
+									target,
+									targetDigest: sha256Digest(target),
+								},
+							};
 						}
-						return { stat: result.stat, resolvedPath: result.resolvedPath };
+						return { stat: result.stat, resolvedPath: result.resolvedPath ?? prefix };
 					})),
 			);
 		return pending;
 	};
-	const inspect = async (observedPathname: string): Promise<SymlinkPrefixInspection> => {
-		const links: DynamicDependency[] = [];
-		let prefix = path.parse(observedPathname).root;
-		const segments = observedPathname.slice(prefix.length).split(path.sep).filter(Boolean);
+	const inspect = async (observedPathname: string, followFinal = true): Promise<SymlinkPrefixInspection> => {
+		const raw = observedPathname.startsWith("/") ? observedPathname : path.resolve(observedPathname);
+		let requireDir = raw.length > 1 && raw.endsWith("/");
+		const pending = raw.split("/").filter((segment) => segment.length > 0 && segment !== ".");
+		const dependencies: DynamicDependency[] = [];
+		const seenDeps = new Set<string>();
+		const maxDepth = speculativeConfig().filesystem.maxSymlinkDepth;
+		let hops = 0;
+		let current = "/";
 		let leaf: PrefixEntry | undefined;
-		let prev: PrefixEntry | undefined;
-		for (let i = 0; i < segments.length; i++) {
-			prefix = path.join(prefix, segments[i]!);
-			const entry = await probeAt(prefix);
-			if (entry.enotdir) {
-				if (prev?.resolvedLink) {
-					const target = await view.statWithPath(prev.resolvedLink, false).catch(ignoreMissing);
-					if (target && !target.stat.isDirectory() && !target.stat.isSymbolicLink()) {
-						return {
-							links,
-							blockedBy: { path: prev.resolvedLink, stat: target.stat, resolvedPath: target.resolvedPath },
-						};
-					}
-				}
-				return { links, enotdir: true };
+		let leafPath: string | undefined;
+		for (let segment = pending.shift(); segment !== undefined; segment = pending.shift()) {
+			if (segment === ".") continue;
+			if (segment === "..") {
+				current = path.posix.dirname(current);
+				continue;
 			}
-			leaf = entry;
-			if (entry.stat === null) break;
-			if (entry.link) {
-				if (entry.resolvedLink && containsAnyFilesystemPath(deniedPaths, entry.resolvedLink!))
-					throw new Error(`actor_denied_input:${entry.resolvedLink}`);
-				links.push(entry.link);
-			} else if (!entry.stat.isDirectory() && i < segments.length - 1) {
+			const next = current === "/" ? `/${segment}` : `${current}/${segment}`;
+			if (containsAnyFilesystemPath(deniedPaths, next)) throw new Error(`actor_denied_input:${next}`);
+			const entry = await probeAt(next);
+			if (entry.enotdir) return { dependencies, enotdir: true };
+			if (entry.stat === null) {
+				const missingPath =
+					pending.length && !pending.includes("..") ? path.posix.join(next, ...pending) : next;
+				if (missingPath !== next && containsAnyFilesystemPath(deniedPaths, missingPath))
+					throw new Error(`actor_denied_input:${missingPath}`);
 				return {
-					links,
-					blockedBy: { path: prefix, stat: entry.stat, resolvedPath: entry.resolvedPath },
+					dependencies,
+					resolvedPath: next,
+					missingPath,
+					leaf: { stat: null },
 				};
 			}
-			prev = entry;
+			if (entry.link) {
+				if (pending.length > 0 || followFinal || requireDir) {
+					if (++hops > maxDepth) throw new Error(`actor_symlink_loop:${observedPathname}`);
+					if (!seenDeps.has(`l:${next}`)) {
+						seenDeps.add(`l:${next}`);
+						dependencies.push(entry.link);
+					}
+					if (!pending.length && entry.link.target.length > 1 && entry.link.target.endsWith("/")) {
+						requireDir = true;
+					}
+					current = expandPosixSymlink(pending, entry.link.target, current);
+					continue;
+				}
+				current = next;
+				leaf = entry;
+				leafPath = next;
+				continue;
+			}
+			if (!entry.stat.isDirectory() && (pending.length > 0 || requireDir)) {
+				return {
+					dependencies,
+					resolvedPath: next,
+					blockedBy: { path: next, stat: entry.stat, resolvedPath: next },
+				};
+			}
+			// A directory popped by `..` leaves the final endpoint's ancestor chain; retain its type/binding without listing entries.
+			if (entry.stat.isDirectory() && pending[0] === ".." && !seenDeps.has(`d:${next}`)) {
+				seenDeps.add(`d:${next}`);
+				dependencies.push({
+					kind: "directory",
+					path: next,
+					metadataDigest: filesystemMetadataDigest(entry.stat),
+				});
+			}
+			current = next;
+			leaf = entry;
+			leafPath = next;
+		}
+		if (leafPath !== current) {
+			if (containsAnyFilesystemPath(deniedPaths, current)) throw new Error(`actor_denied_input:${current}`);
+			leaf = await probeAt(current);
+			if (leaf.enotdir) return { dependencies, enotdir: true };
+			if (leaf.stat === null)
+				return { dependencies, resolvedPath: current, missingPath: current, leaf: { stat: null } };
+			if (requireDir && !leaf.stat.isDirectory()) {
+				return {
+					dependencies,
+					resolvedPath: current,
+					blockedBy: { path: current, stat: leaf.stat, resolvedPath: current },
+				};
+			}
 		}
 		return {
-			links,
-			leaf: leaf ? { stat: leaf.stat, resolvedPath: leaf.resolvedPath } : undefined,
+			dependencies,
+			resolvedPath: current,
+			leaf: leaf
+				? { stat: leaf.stat, resolvedPath: current, ...(leaf.link ? { link: leaf.link } : {}) }
+				: undefined,
 		};
 	};
-	const collect = async (observedPathname: string): Promise<DynamicDependency[]> => (await inspect(observedPathname)).links;
-	return Object.assign(collect, { inspect });
+	return { inspect };
 }
 
 function sensitivePathExistsSync(target: string): boolean {

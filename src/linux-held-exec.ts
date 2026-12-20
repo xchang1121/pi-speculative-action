@@ -734,14 +734,25 @@ export function bindExecutionDomainProof(
 									: input.kind === "metadata"
 										? `metadata(${needsAtime ? "atime" : "non_atime"}):${target}`
 										: target;
+							const noFollowLeaf =
+								input.kind === "symlink" || (input.kind === "metadata" && !input.followSymlinks);
 							const obsMask =
 								(wantContents ? 1 : 0) |
 								(needsAtime ? 2 : 0) |
 								4 |
-								(objProof?.kind === "object" && objProof.resolvedPath ? 8 : 0);
+								(objProof?.kind === "object" && objProof.resolvedPath ? 8 : 0) |
+								(!noFollowLeaf ? 16 : 0);
 							const prevMask = observedMasks.get(target) ?? 0;
 							if ((prevMask & obsMask) === obsMask) continue;
 							const mayHaveSymlink = observe(target, wantContents, needsAtime, targetLabel);
+							const needsResolve =
+								(noFollowLeaf ? Boolean(lookedUp.get(path.dirname(target))?.hasSymlink) : mayHaveSymlink) ||
+								target.includes("/.") ||
+								target.includes("//");
+							const resolveCurrent = () =>
+								noFollowLeaf
+									? path.resolve(path.join(realpathSync.native(path.dirname(target)), path.basename(target)))
+									: realpathSync.native(target);
 							let symlinkResolved = true;
 							if (objProof?.kind === "object") {
 								verifyExactChain(target, objProof.chain, wantContents, needsAtime, target, true);
@@ -756,9 +767,9 @@ export function bindExecutionDomainProof(
 										target,
 										objProof.resolvedMode,
 									);
-								} else if (mayHaveSymlink || target.includes("/.") || target.includes("//")) {
+								} else if (needsResolve) {
 									try {
-										const resolved = realpathSync.native(target);
+										const resolved = resolveCurrent();
 										if (resolved !== target) observe(resolved, wantContents, needsAtime, targetLabel);
 									} catch (error) {
 										if (input.kind !== "symlink" || (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
@@ -774,9 +785,9 @@ export function bindExecutionDomainProof(
 									}
 								}
 								// Preserve symlink lookup ancestors as well as the resolved object's ancestors.
-								if (mayHaveSymlink || target.includes("/.") || target.includes("//")) {
+								if (needsResolve) {
 									try {
-										const resolved = realpathSync.native(target);
+										const resolved = resolveCurrent();
 										if (resolved !== target) {
 											observe(resolved, wantContents, needsAtime, targetLabel);
 											const resolvedProof = capturedProofs?.get(path.resolve(resolved));
