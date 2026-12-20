@@ -3,6 +3,7 @@ import { isUtf8 } from "node:buffer";
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { on, once } from "node:events";
+import type { BigIntStats } from "node:fs";
 import {
 	closeSync,
 	constants,
@@ -383,14 +384,20 @@ export async function executionDomainCollector(binary: string) {
 	return collector;
 }
 /** Bind a lookup to the collector's continuous history. The final check runs only
- * after the native consumer has staged its immutable bytes and before it is armed. */
-export function executionDomainProof(
-	collector: Awaited<ReturnType<typeof executionDomainCollector>>,
+ * after the native consumer has staged its immutable bytes and before it is armed.
+ * Note: `admit` is an end-of-interval active-writer snapshot and historical 4/16/32
+ * flags are ignored when `version <= since`, so a pre-existing writable MAP_SHARED
+ * mapping that unmaps before `admit` is outside kernel proof coverage. */
+export function bindExecutionDomainProof(
+	domain: ReturnType<Awaited<ReturnType<typeof executionDomainCollector>>["open"]>,
 	root: string,
+	initReason = "",
+	options: {
+		readonly owned?: boolean;
+		readonly namespace?: BigIntStats;
+	} = {},
 ) {
-	const namespace = statSync("/proc/self/ns/mnt", { bigint: true });
-	const domain = collector.open();
-	const initReason = domain.watch([root]) ?? "";
+	const namespace = options.namespace ?? statSync("/proc/self/ns/mnt", { bigint: true });
 	const bind = (since: bigint | undefined, initialReason: string, owned: boolean) => {
 		let reason = initialReason;
 		if (since === undefined) reason ||= domain.failure || "observer_unavailable";
@@ -411,6 +418,10 @@ export function executionDomainProof(
 			snapshot() {
 				if (domain.closed) return bind(undefined, "execution record owner is closed", false);
 				return bind(domain.version(), initReason, false);
+			},
+			at(customSince: bigint | undefined) {
+				if (domain.closed) return bind(undefined, "execution record owner is closed", false);
+				return bind(customSince, initReason, false);
 			},
 			seal(
 				dependencies: readonly DynamicDependency[],
@@ -582,11 +593,13 @@ export function executionDomainProof(
 				return () => {
 					try {
 						if (!supported || domain.closed || !unchanged()) return false;
-						if (!domain.admit([...objects.values()])) {
-							reason = "input_census_unstable_or_unsupported";
-							return false;
+						if (objects.size) {
+							if (!domain.admit([...objects.values()])) {
+								reason = "input_census_unstable_or_unsupported";
+								return false;
+							}
+							if (!unchanged()) return false;
 						}
-						if (!unchanged()) return false;
 						if (locks.length) {
 							const lines = readFileSync("/proc/locks", "utf8").split("\n");
 							const hex = (value: bigint) => value.toString(16).padStart(2, "0");
@@ -655,7 +668,16 @@ export function executionDomainProof(
 			},
 		};
 	};
-	return bind(domain.version(), initReason, true);
+	return bind(domain.version(), initReason, options.owned ?? false);
+}
+export function executionDomainProof(
+	collector: Awaited<ReturnType<typeof executionDomainCollector>>,
+	root: string,
+) {
+	const namespace = statSync("/proc/self/ns/mnt", { bigint: true });
+	const domain = collector.open();
+	const initReason = domain.watch([root]) ?? "";
+	return bindExecutionDomainProof(domain, root, initReason, { owned: true, namespace });
 }
 export interface HeldExecProcess {
 	/** Host-owned launch identity and ordered exec event; never a reusable bare PID. */

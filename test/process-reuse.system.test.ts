@@ -547,7 +547,7 @@ test.for(["quota", "orphan", "truncated"])("consumes a fragmented exit then reje
 		const consume = async () => consumeObservedProcess("/child", await observe());
 		await expect(consume()).rejects.toThrow(diagnostic);
 		expect(source.journal).toHaveLength(0);
-		expect(() => source.inputs).toThrow(diagnostic);
+		expect(() => source.read()).toThrow(diagnostic);
 		await expect(consume()).rejects.toThrow(diagnostic);
 	});
 });

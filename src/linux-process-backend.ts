@@ -13,7 +13,6 @@ import {
 	mkdtemp,
 	open,
 	readdir,
-	readFile,
 	readlink,
 	rename,
 	rm,
@@ -55,7 +54,6 @@ import {
 	captureFileDigest,
 	captureFilesystemEntry,
 	captureStableFile,
-	FILESYSTEM_METADATA_FIELDS,
 	FILESYSTEM_OBSERVATION_FIELDS,
 	type FilesystemObservationEvidence,
 	type FilesystemObservationField,
@@ -81,6 +79,7 @@ import type {
 	HeldExecTiming,
 } from "./linux-held-exec.ts";
 import {
+	bindExecutionDomainProof,
 	executionDomainCollector,
 	executionDomainProof,
 	inheritedTracer,
@@ -257,6 +256,7 @@ const OBSERVER_FINGERPRINT = digestObject(
 	[
 		"linux-process-backend",
 		"linux-process-effects",
+		"linux-held-exec",
 		"execution-observer",
 		"process-reuse",
 		"reuse-store",
@@ -2470,6 +2470,7 @@ export class LinuxProcessReuseBackend {
 							session.computations.push({ ...session.preparation, owned: true });
 						}
 						session.sealing.privateSince ??= Date.now();
+						session.sealing.hostSince ??= session.hostProof.version();
 						await (session.sealing.transaction ??= session.workspace.transactions.begin({
 							enclosing: true,
 							owner: session.token,
@@ -2583,7 +2584,6 @@ export class LinuxProcessReuseBackend {
 				session.sealing.capture = undefined;
 				session.sealing.transaction = undefined;
 				session.hostWalk = undefined;
-				session.inputProofs = undefined;
 				session.inputs = undefined;
 				session.pendingCertificates.clear();
 				const stalePendingArtifacts = session.pendingArtifacts;
@@ -2837,6 +2837,7 @@ export class LinuxProcessReuseBackend {
 								mutable.privateStructure = undefined;
 								mutable.workspaceDomain = undefined;
 								mutable.validationCache = undefined;
+								mutable.hostProof = undefined;
 								mutable.resolveExternalReleased = undefined;
 								resolveExternal?.();
 								this.producers--;
@@ -2906,8 +2907,11 @@ export class LinuxProcessReuseBackend {
 			lstat(path.join(input.workspace.sandboxRoot, ".git"), { bigint: true }).catch(() => undefined),
 		]);
 		const gitDirectory = srcGit?.isDirectory() && sbGit?.isDirectory() ? path.join(sourceRoot, ".git") : undefined;
-		const privateWork = path.join(processRoot, "private", "work");
-		await mkdir(privateWork, { recursive: true });
+		const privateRoot = path.join(processRoot, "private");
+		await mkdir(privateRoot, { recursive: true, mode: 0o700 });
+		await chmod(privateRoot, 0o700);
+		const privateWork = path.join(privateRoot, "work");
+		await mkdir(privateWork, { recursive: true, mode: 0o700 });
 		const gitUpper = gitDirectory ? path.join(privateWork, "git-upper") : undefined;
 		let gitInitialUpperStat: BigIntStats | undefined;
 		if (gitUpper && srcGit) {
@@ -2916,6 +2920,7 @@ export class LinuxProcessReuseBackend {
 			gitInitialUpperStat = await lstat(gitUpper, { bigint: true }).catch(() => undefined);
 		}
 		const tmpStage = await mkdtemp(path.join("/var/tmp", "pi-spec-ns-"));
+		await chmod(tmpStage, 0o700);
 		allocation.defer(() => removeOwnedTree(tmpStage).catch(() => undefined));
 		const tmpUpper = path.join(tmpStage, "upper");
 		await mkdir(tmpUpper, { recursive: true });
@@ -2941,10 +2946,9 @@ export class LinuxProcessReuseBackend {
 		await mkdir(upper, { recursive: true });
 		// Match host root's permission bits on the private upper staging root to avoid permission drift.
 		await chmod(upper, Number(hostRoot.mode & 0o7777n));
-		domain.watch([path.join(processRoot, "private"), tmpStage]);
+		const domainWatchReason = domain.watch([privateRoot, tmpStage]) ?? "";
+		const hostProof = bindExecutionDomainProof(domain, sourceRoot, domainWatchReason, { owned: false });
 		if (workspaceDomain) allocation.defer(input.workspace.structure.retain!(workspaceDomain));
-		const inputsRoot = path.join(processRoot, "private", "writes", "inputs");
-		const knownInputInodes = new Map<string, string>();
 		const privateContentOptions = {
 			pool: input.workspace.contents,
 			...(input.workspace.contents ? { memory: true as const } : {}),
@@ -2961,24 +2965,6 @@ export class LinuxProcessReuseBackend {
 				upper,
 				{
 					exclude: [],
-					internalLinks: async () => {
-						const keys = await readdir(inputsRoot).catch(() => [] as string[]);
-						const counts = new Map<string, number>();
-						if (!keys.length) return counts;
-						await mapFilesystem(keys, async (key) => {
-							let object = knownInputInodes.get(key);
-							if (object === undefined) {
-								const info = await lstat(path.join(inputsRoot, key, "working"), { bigint: true }).catch(
-									() => undefined,
-								);
-								if (!info?.isFile()) return;
-								object = `${info.dev}:${info.ino}`;
-								knownInputInodes.set(key, object);
-							}
-							counts.set(object, (counts.get(object) ?? 0) + 1);
-						});
-						return counts;
-					},
 					content: privateContentOptions,
 				},
 				domain,
@@ -3121,20 +3107,11 @@ export class LinuxProcessReuseBackend {
 				topLevelEvidence: undefined as DynamicDependencyCertificate | undefined,
 				dependencyOrigins: undefined as ReadonlyMap<string, string> | undefined,
 				privateSince: undefined as number | undefined,
+				hostSince: undefined as bigint | undefined,
 			},
 			hostReads: undefined as Promise<FilesystemReadView> | undefined,
-			hostWalk: undefined as
-				| {
-						readonly entry: (target: string) => Promise<Awaited<ReturnType<typeof captureFilesystemEntry>>>;
-						readonly input: (
-							target: string,
-							ancestor?: boolean,
-						) => Promise<Awaited<ReturnType<typeof captureFilesystemEntry>> | undefined>;
-						readonly object: (
-							args: readonly [string, DependencyRole, boolean, boolean, boolean],
-						) => Promise<DynamicDependency | undefined>;
-				  }
-				| undefined,
+			hostProof,
+			hostWalk: undefined as SessionHostWalkCache | undefined,
 			pendingCertificates: new Map<
 				Sha256Digest,
 				{ readonly commandKey: string; readonly certificate: ProcessProvenanceCertificate }
@@ -3142,9 +3119,6 @@ export class LinuxProcessReuseBackend {
 			pendingArtifacts: undefined as ArtifactReadView | undefined,
 			replayedCommands: new Set<string>(),
 			invalidateReplayedCommand: undefined as ((reason: string) => void) | undefined,
-			inputProofs: sharedWalk((key: string) =>
-				captureInputProof(path.join(processRoot, "private", "writes", "inputs", key)),
-			) as ((key: string) => Promise<Awaited<ReturnType<typeof captureInputProof>>>) | undefined,
 			domain,
 			metadata,
 			kernelMountNs,
@@ -3809,6 +3783,9 @@ export class LinuxProcessReuseBackend {
 							taints: dependencyCertificate?.taints,
 						})}`;
 					try {
+						const runHostSince = outlet
+							? (session.sealing.hostSince ?? session.hostProof.version())
+							: session.hostProof.version();
 						const privateBefore: PrivatePrestate = {
 							startedAt: Date.now(),
 							...(!session.kernelMountNs.reconciled ? { mounts: session.kernelMountNs.mounts } : {}),
@@ -4170,8 +4147,7 @@ export class LinuxProcessReuseBackend {
 									}
 								}
 								if (!processCfg.contentAddressedPaths.length && processCfg.volatilePaths.length) {
-									let inputsRead = false;
-									const checkVolatile = async (rawPath: string, listed: boolean): Promise<string | undefined> => {
+									const checkVolatile = (rawPath: string, listed: boolean): string | undefined => {
 										const target = path.posix.resolve(rawPath);
 										if (
 											!containsAnyFilesystemPath(processCfg.volatilePaths, target) ||
@@ -4183,11 +4159,6 @@ export class LinuxProcessReuseBackend {
 											pathContains(session.processRoot, target)
 										)
 											return undefined;
-										if (!inputsRead) {
-											await session.metadata.readAsync();
-											inputsRead = true;
-										}
-										if (session.metadata.inputs.get(target)?.image) return undefined;
 										try {
 											const hostStat = lstatSync(target, { bigint: true });
 											if (hostStat.isFile() || (listed && hostStat.isDirectory()))
@@ -4200,13 +4171,13 @@ export class LinuxProcessReuseBackend {
 									for (const rawRead of snap.readPaths ?? []) {
 										if (checkedReads.has(rawRead)) continue;
 										checkedReads.add(rawRead);
-										const reason = await checkVolatile(rawRead, Boolean(snap.listedPaths?.has(rawRead)));
+										const reason = checkVolatile(rawRead, Boolean(snap.listedPaths?.has(rawRead)));
 										if (reason) return recordVerdict({ reason });
 									}
 									for (const rawListed of snap.listedPaths ?? []) {
 										if (checkedListings.has(rawListed)) continue;
 										checkedListings.add(rawListed);
-										const reason = await checkVolatile(rawListed, true);
+										const reason = checkVolatile(rawListed, true);
 										if (reason) return recordVerdict({ reason });
 									}
 								}
@@ -4893,6 +4864,7 @@ export class LinuxProcessReuseBackend {
 								privateBefore,
 								delta.resolvedTargets,
 								collectWriterDependencyOrigins(sources),
+								{ hostSince: runHostSince, allowLocalHostRecapture: !outlet },
 							);
 							if (evidence.incompleteReasons.length) {
 								this.setError(session, `evidence:${evidence.incompleteReasons.join(",")}`);
@@ -6125,6 +6097,7 @@ async function sealSessionEvidence(
 			undefined,
 			capture.resolvedTargets,
 			collectWriterDependencyOrigins(writers),
+			{ hostSince: session.sealing.hostSince, allowLocalHostRecapture: false },
 		);
 		const retryableCoverage = Boolean(session.workspace.processCoverage?.plan());
 		for (const reason of evidence.incompleteReasons) {
@@ -6209,6 +6182,26 @@ function collectWriterDependencyOrigins(writers: readonly SessionWriter[]): Map<
 	}
 	return merged;
 }
+type HostBindingNode = { readonly dev: bigint; readonly ino: bigint };
+type SessionHostWalkCache = Map<
+	string,
+	Promise<
+		| {
+				readonly value: DynamicDependency;
+				readonly info: BigIntStats;
+				readonly chain: readonly HostBindingNode[];
+				readonly since: bigint;
+		  }
+		| undefined
+	>
+>;
+function sameBindingChain(a: readonly HostBindingNode[], b: readonly HostBindingNode[]): boolean {
+	if (a.length !== b.length) return false;
+	for (let i = 0; i < a.length; i++) {
+		if (a[i]!.dev !== b[i]!.dev || a[i]!.ino !== b[i]!.ino) return false;
+	}
+	return true;
+}
 async function captureDependencies(
 	session: ActiveSession,
 	snapshot: WorkspaceStructureSnapshot,
@@ -6219,6 +6212,10 @@ async function captureDependencies(
 	privateBefore?: PrivatePrestate,
 	resolvedTargets?: ReadonlyMap<string, WorkspaceResolvedTarget>,
 	childOrigins?: ReadonlyMap<string, string>,
+	continuity: {
+		readonly hostSince: bigint | undefined;
+		readonly allowLocalHostRecapture?: boolean;
+	} = { hostSince: session.sealing.hostSince, allowLocalHostRecapture: false },
 ) {
 	if (!effects.complete) throw new Error(`workspace effects are incomplete: ${effects.reason}`);
 	await using privateReads = FilesystemReadView.ambient();
@@ -6226,51 +6223,41 @@ async function captureDependencies(
 	const processReuseCfg = speculativeConfig().processReuse;
 	const volatilePaths = processReuseCfg.volatilePaths;
 	const hasContentAddressed = processReuseCfg.contentAddressedPaths.length > 0;
-	let hostWalk = session.hostWalk;
-	if (!hostWalk) {
-		const entry = sharedWalk((target: string) => captureFilesystemEntry(target, undefined, hostReads));
-		const ignoreMissingOrDenied = (error: unknown) => {
-			if (missing(error)) return undefined;
-			const code = (error as NodeJS.ErrnoException | undefined)?.code;
-			if (code === "EACCES" || code === "EPERM") return "denied" as const;
-			throw error;
-		};
-		// The pathname walk resolves links once. Qualified prefixes are shared by every terminal input in this cut.
-		const walkInput = sharedWalk(
-			async (target: string): Promise<Awaited<ReturnType<typeof entry>> | undefined> => {
-				if (containsAnyFilesystemPath(volatilePaths, target)) return;
-				const captured = await entry(target).catch(ignoreMissingOrDenied);
-				if (
-					!captured ||
-					captured === "denied" ||
-					(captured.info.uid !== 0n && captured.info.uid !== BigInt(process.getuid?.() ?? -1)) ||
-					captured.link !== undefined ||
-					((captured.info.mode & 18n) !== 0n &&
-						!(captured.info.isDirectory() && (captured.info.mode & 0o1000n) !== 0n)) ||
-					(!captured.info.isFile() && !captured.info.isDirectory())
-				)
-					return;
-				return target === path.dirname(target) || (await walkInput(path.dirname(target)))
-					? captured
-					: undefined;
-			},
-		);
-		const input = (target: string, _ancestor?: boolean) => walkInput(target);
-		const object = sharedWalk(
-			async ([physical, role, listed, absent, safe]: readonly [string, DependencyRole, boolean, boolean, boolean]) => {
-				const captured = safe && !absent ? await input(physical, !listed) : undefined;
-				return absent || captured
-					? captureHostObjectDependency(physical, slash(physical), role, listed, captured?.info, hostReads)
-					: undefined;
-			},
-			([physical, role, listed, absent, safe]) =>
-				`${role}\0${listed ? 1 : 0}\0${absent ? 1 : 0}\0${safe ? 1 : 0}\0${physical}`,
-		);
-		hostWalk = session.hostWalk = { entry, input, object };
-	}
-	const hostEntry = hostWalk.entry;
-	const hostInput = hostWalk.input;
-	const hostObject = hostWalk.object;
+	const objectCache: SessionHostWalkCache = (session.hostWalk ??= new Map());
+	const captureSince = continuity.hostSince;
+	const ignoreMissingOrDenied = (error: unknown) => {
+		if (missing(error)) return undefined;
+		const code = (error as NodeJS.ErrnoException | undefined)?.code;
+		if (code === "EACCES" || code === "EPERM") return "denied" as const;
+		throw error;
+	};
+	const hostEntry = sharedWalk((target: string) => captureFilesystemEntry(target, undefined, hostReads));
+	// Per-call pathname qualification records current (dev, ino) bindings up to `/` without cross-call stale permissions.
+	type QualifiedHostInput = {
+		readonly entry: Awaited<ReturnType<typeof hostEntry>>;
+		readonly chain: readonly HostBindingNode[];
+	};
+	const walkInputWithChain: (target: string) => Promise<QualifiedHostInput | undefined> = sharedWalk(
+		async (target: string): Promise<QualifiedHostInput | undefined> => {
+			if (containsAnyFilesystemPath(volatilePaths, target)) return;
+			const captured = await hostEntry(target).catch(ignoreMissingOrDenied);
+			if (
+				!captured ||
+				captured === "denied" ||
+				(captured.info.uid !== 0n && captured.info.uid !== BigInt(process.getuid?.() ?? -1)) ||
+				captured.link !== undefined ||
+				((captured.info.mode & 18n) !== 0n &&
+					!(captured.info.isDirectory() && (captured.info.mode & 0o1000n) !== 0n)) ||
+				(!captured.info.isFile() && !captured.info.isDirectory())
+			)
+				return;
+			const node: HostBindingNode = { dev: captured.info.dev, ino: captured.info.ino };
+			if (target === path.dirname(target)) return { entry: captured, chain: [node] };
+			const parent = await walkInputWithChain(path.dirname(target));
+			return parent ? { entry: captured, chain: [node, ...parent.chain] } : undefined;
+		},
+	);
+	const hostInput = async (target: string, _ancestor?: boolean) => (await walkInputWithChain(target))?.entry;
 	const observed = observations.flatMap((part) => part.paths);
 	const locks = observations.flatMap((part) => part.locks ?? []);
 	const written = observations.flatMap((part) => part.written ?? []);
@@ -6309,7 +6296,9 @@ async function captureDependencies(
 		if (view.kind === "opaque") return undefined;
 		if (view.kind === "excluded_absent") {
 			if (!absent) return undefined;
-			return captureAbsenceDependency(view.hostPrefix, slash(view.hostPrefix), false, [], undefined, hostReads);
+			const dep = await captureAbsenceDependency(view.hostPrefix, slash(view.hostPrefix), false, [], undefined, hostReads);
+			if (dep) hostBacked.add(dynamicDependencyIdentity(dep));
+			return dep;
 		}
 		const entry = await before(physical, listed);
 		return snapshotDependency(
@@ -6329,6 +6318,7 @@ async function captureDependencies(
 		);
 	};
 	const dependencies = new Map<string, DynamicDependency | undefined>();
+	const hostBacked = new Set<string>();
 	const dependencyOrigins = new Map<string, string>();
 	const noteOrigin = (dependency: DynamicDependency | undefined, origin: string) => {
 		if (!dependency) return;
@@ -6370,6 +6360,10 @@ async function captureDependencies(
 		const merged = mergeDynamicDependency(dependencies.get(identity), dependency);
 		if (merged === "conflict") incompleteReasons.add(`dependency_changed_during_execution:${identity}`);
 		else dependencies.set(identity, merged);
+	};
+	const addHost = (dependency: DynamicDependency | undefined, reason = "dependency_unavailable") => {
+		add(dependency, reason);
+		if (dependency) hostBacked.add(dynamicDependencyIdentity(dependency));
 	};
 	// Rebase owned inputs; metadata survives unless its private object vanished within this transaction.
 	const selfOpenedOrListed = new Set<string>();
@@ -6659,139 +6653,160 @@ async function captureDependencies(
 		}
 		return undefined;
 	};
-	const atStart = sharedWalk(async (dependency: DynamicDependency) => {
-		if (dependency.kind === "free_port") return dependency;
-		if (dependency.kind !== "lock" && external.before.has(dependency.path)) {
-			const initial = external.before.get(dependency.path);
-			// Only a private object created AND removed by this run can discard its metadata.
-			// A retained output's identity must still agree with the object the Actor will see,
-			// unless replay accepts both clock and confinement_observation taints (matching parent afterWrite).
-			if (dependency.kind !== "metadata" || (await vanishedPrivateObject(dependency.path))) {
-				noteOrigin(initial, "private_before_rebind");
-				return initial;
-			}
-			const accepted = acceptedReplayTaints();
-			if (
-				initial !== undefined &&
-				accepted.includes("clock") &&
-				accepted.includes("confinement_observation")
-			) {
-				taints.add("clock");
-				taints.add("confinement_observation");
-				noteOrigin(initial, "private_before_rebind");
-				return initial;
-			}
-		}
-		if (
-			dependency.kind === "metadata" &&
-			externalParentWrites.has(dependency.path) &&
-			externalMutatedEntryDirs.has(dependency.path) &&
-			(!pathContains(session.sourceRoot, dependency.path) ||
-				Boolean(session.gitDirectory && pathContains(session.gitDirectory, dependency.path)))
-		) {
-			const accepted = acceptedReplayTaints();
-			if (accepted.includes("clock") && accepted.includes("confinement_observation")) {
-				const bound = await bindParentMetadataPrestate(dependency, true);
-				if (bound) {
+	const isPrivateShadowed = (target: string) =>
+		Boolean(privateEntry(privateBefore, target) || privateDeleted(privateBefore, target));
+	const atStart = sharedWalk(
+		async (
+			dependency: DynamicDependency,
+		): Promise<{ readonly dep: DynamicDependency | undefined; readonly host: boolean }> => {
+			if (dependency.kind === "free_port") return { dep: dependency, host: false };
+			if (dependency.kind !== "lock" && external.before.has(dependency.path)) {
+				const initial = external.before.get(dependency.path);
+				const host = external.hostBefore.has(dependency.path);
+				// Only a private object created AND removed by this run can discard its metadata.
+				// A retained output's identity must still agree with the object the Actor will see,
+				// unless replay accepts both clock and confinement_observation taints (matching parent afterWrite).
+				if (dependency.kind !== "metadata" || (await vanishedPrivateObject(dependency.path))) {
+					noteOrigin(initial, "private_before_rebind");
+					return { dep: initial, host };
+				}
+				const accepted = acceptedReplayTaints();
+				if (
+					initial !== undefined &&
+					accepted.includes("clock") &&
+					accepted.includes("confinement_observation")
+				) {
 					taints.add("clock");
 					taints.add("confinement_observation");
-					return bound;
+					noteOrigin(initial, "private_before_rebind");
+					return { dep: initial, host };
 				}
 			}
-		}
-		const physical = session.projection.toPhysical(dependency.path);
-		const relative = physical && relativeFilesystemPath(snapshot.root, physical);
-		if (
-			!physical ||
-			relative === undefined ||
-			hasExcludedSegment(relative, session.workspace.observationExcludes)
-		)
-			return dependency.kind === "metadata" ? stripExternalAtime(dependency) : dependency;
-		const entry = await workspaceInputEntry(snapshot, relative, {
-			listed: dependency.kind === "directory" && dependency.entriesDigest !== undefined,
-		});
-		const up = relativeFilesystemPath(snapshot.root, path.dirname(physical));
-		const parent =
-			up === undefined
-				? undefined
-				: await workspaceInputEntry(snapshot, up, {
-						listed: dependency.kind === "absence" && dependency.parentEntriesDigest !== undefined,
-					});
-		if (
-			dependency.kind === "metadata" &&
-			parentWrites.has(physical) &&
-			entry?.kind === "directory" &&
-			entry.observed
-		) {
-			const rebound = {
-				...dependency,
-				digest: filesystemObservationDigest(
-					session.workspace.projectMetadata?.(entry.observed) ?? entry.observed,
-					dependency.fields,
-				),
-			};
-			noteOrigin(rebound, "workspace_parent_rebind");
-			return rebound;
-		}
-		switch (dependency.kind) {
-			case "metadata":
-				if (changed.has(dependency.path) || checkpointWritten?.has(dependency.path) || (entry && created.has(physical))) {
-					const accepted = acceptedReplayTaints();
-					if (accepted.includes("clock") && accepted.includes("confinement_observation")) {
+			if (
+				dependency.kind === "metadata" &&
+				externalParentWrites.has(dependency.path) &&
+				externalMutatedEntryDirs.has(dependency.path) &&
+				(!pathContains(session.sourceRoot, dependency.path) ||
+					Boolean(session.gitDirectory && pathContains(session.gitDirectory, dependency.path)))
+			) {
+				const accepted = acceptedReplayTaints();
+				if (accepted.includes("clock") && accepted.includes("confinement_observation")) {
+					const bound = await bindParentMetadataPrestate(dependency, true);
+					if (bound) {
 						taints.add("clock");
 						taints.add("confinement_observation");
-						return workspaceDependency(physical, dependency.path, "input");
+						return { dep: bound, host: true };
 					}
-					return dependency;
 				}
-				if (entry || !created.has(physical)) return stripWorkspaceAtime(dependency, entry, relative);
-				break;
-			case "absence":
-				if (
-					!entry &&
-					(dependency.parentEntriesDigest === undefined ||
-						(parent?.kind === "directory" && parent.entriesDigest === dependency.parentEntriesDigest))
-				)
-					return dependency;
-				break;
-			case "directory":
-				if (
-					entry?.kind === "directory" &&
-					entry.metadataDigest === dependency.metadataDigest &&
-					(dependency.entriesDigest ?? entry.entriesDigest) === entry.entriesDigest
-				)
-					return dependency;
-				break;
-			case "symlink":
-				if (entry?.kind === "symlink" && entry.target === dependency.target) return dependency;
-				break;
-			case "lock":
-				if (entry?.kind === "file") return dependency;
-				break;
-			default:
-				if (
-					!changed.has(dependency.path) &&
-					entry?.kind === "file" &&
-					entry.metadataDigest === dependency.metadataDigest
-				)
-					return dependency;
-		}
-		return workspaceDependency(
-			physical,
-			dependency.path,
-			dependency.kind === "file" ? dependency.role : "input",
-			dependency.kind === "directory" && !!dependency.entriesDigest,
-		);
-	}, JSON.stringify);
+			}
+			const physical = session.projection.toPhysical(dependency.path);
+			const relative = physical && relativeFilesystemPath(snapshot.root, physical);
+			if (
+				!physical ||
+				relative === undefined ||
+				hasExcludedSegment(relative, session.workspace.observationExcludes)
+			) {
+				const result = dependency.kind === "metadata" ? await stripExternalAtime(dependency) : dependency;
+				return { dep: result, host: !isPrivateShadowed(dependency.path) };
+			}
+			const entry = await workspaceInputEntry(snapshot, relative, {
+				listed: dependency.kind === "directory" && dependency.entriesDigest !== undefined,
+			});
+			const up = relativeFilesystemPath(snapshot.root, path.dirname(physical));
+			const parent =
+				up === undefined
+					? undefined
+					: await workspaceInputEntry(snapshot, up, {
+							listed: dependency.kind === "absence" && dependency.parentEntriesDigest !== undefined,
+						});
+			if (
+				dependency.kind === "metadata" &&
+				parentWrites.has(physical) &&
+				entry?.kind === "directory" &&
+				entry.observed
+			) {
+				const rebound = {
+					...dependency,
+					digest: filesystemObservationDigest(
+						session.workspace.projectMetadata?.(entry.observed) ?? entry.observed,
+						dependency.fields,
+					),
+				};
+				noteOrigin(rebound, "workspace_parent_rebind");
+				return { dep: rebound, host: false };
+			}
+			switch (dependency.kind) {
+				case "metadata":
+					if (
+						changed.has(dependency.path) ||
+						checkpointWritten?.has(dependency.path) ||
+						(entry && created.has(physical))
+					) {
+						const accepted = acceptedReplayTaints();
+						if (accepted.includes("clock") && accepted.includes("confinement_observation")) {
+							taints.add("clock");
+							taints.add("confinement_observation");
+							return { dep: await workspaceDependency(physical, dependency.path, "input"), host: false };
+						}
+						return { dep: dependency, host: false };
+					}
+					if (entry || !created.has(physical))
+						return { dep: stripWorkspaceAtime(dependency, entry, relative), host: false };
+					break;
+				case "absence":
+					if (
+						!entry &&
+						(dependency.parentEntriesDigest === undefined ||
+							(parent?.kind === "directory" && parent.entriesDigest === dependency.parentEntriesDigest))
+					)
+						return { dep: dependency, host: false };
+					break;
+				case "directory":
+					if (
+						entry?.kind === "directory" &&
+						entry.metadataDigest === dependency.metadataDigest &&
+						(dependency.entriesDigest ?? entry.entriesDigest) === entry.entriesDigest
+					)
+						return { dep: dependency, host: false };
+					break;
+				case "symlink":
+					if (entry?.kind === "symlink" && entry.target === dependency.target)
+						return { dep: dependency, host: false };
+					break;
+				case "lock":
+					if (entry?.kind === "file") return { dep: dependency, host: false };
+					break;
+				default:
+					if (
+						!changed.has(dependency.path) &&
+						entry?.kind === "file" &&
+						entry.metadataDigest === dependency.metadataDigest
+					)
+						return { dep: dependency, host: false };
+			}
+			return {
+				dep: await workspaceDependency(
+					physical,
+					dependency.path,
+					dependency.kind === "file" ? dependency.role : "input",
+					dependency.kind === "directory" && !!dependency.entriesDigest,
+				),
+				host: false,
+			};
+		},
+		JSON.stringify,
+	);
 	// Kernel pathname walk over the baseline: links are recorded and expanded in place and `..` leaves the directory
 	// actually reached, verifying that the sandbox resolved the exact same object.
+	type WalkLink = { readonly dep: DynamicDependency; readonly host: boolean };
 	type WalkResult = {
 		readonly path: string;
-		readonly links: DynamicDependency[];
+		readonly links: WalkLink[];
 		readonly hostComplete: boolean;
 		readonly blocked?: true;
 		readonly isFile?: boolean;
 		readonly leafSymlink?: DynamicDependency;
+		readonly leafSymlinkHost?: boolean;
 	};
 	const walk: (
 		input: readonly [string, boolean, boolean?, boolean?],
@@ -6800,7 +6815,7 @@ async function captureDependencies(
 			WalkResult | undefined
 		> => {
 			let pending: string[];
-			let links: DynamicDependency[];
+			let links: WalkLink[];
 			let current: string;
 			let hostComplete: boolean;
 			let leafIsFile = false;
@@ -6890,7 +6905,8 @@ async function captureDependencies(
 						(prefix?.kind !== "absence" || created.has(physical ?? next) || own.has(next))
 					)
 						return;
-					add(prefix);
+					if (physical) add(prefix);
+					else addHost(prefix);
 				}
 				if (entry?.kind !== "symlink" || (!pending.length && !follow)) {
 					if (entry?.kind === "symlink" && !pending.length && !follow) {
@@ -6911,6 +6927,7 @@ async function captureDependencies(
 								target: entry.target!,
 								targetDigest: sha256Digest(entry.target!),
 							},
+							leafSymlinkHost: !physical,
 						};
 					}
 					current = next;
@@ -6924,10 +6941,13 @@ async function captureDependencies(
 				const target = entry.target!;
 				if (
 					links.push({
-						kind: "symlink",
-						path: next,
-						target,
-						targetDigest: sha256Digest(target),
+						dep: {
+							kind: "symlink",
+							path: next,
+							target,
+							targetDigest: sha256Digest(target),
+						},
+						host: !physical,
 					}) > speculativeConfig().filesystem.maxSymlinkDepth
 				)
 					return undefined;
@@ -6940,20 +6960,18 @@ async function captureDependencies(
 	);
 	const own = new Set(external.before.keys());
 	// A lock on a file it made itself no one else could have held; on one that was there, another holder would have refused it.
-	for (const lock of locks)
-		if (
-			await (session.projection.isWorkspacePhysical(lock.path)
-				? before(lock.path)
-				: lstat(lock.path).catch(() => undefined))
-		) {
-			add({
+	for (const lock of locks) {
+		const inWorkspaceLock = session.projection.isWorkspacePhysical(lock.path);
+		if (await (inWorkspaceLock ? before(lock.path) : lstat(lock.path).catch(() => undefined))) {
+			const dep: DynamicDependency = {
 				kind: "lock",
-				path: session.projection.isWorkspacePhysical(lock.path)
-					? session.projection.toLogical(lock.path)
-					: slash(lock.path),
+				path: inWorkspaceLock ? session.projection.toLogical(lock.path) : slash(lock.path),
 				exclusive: lock.exclusive,
-			});
+			};
+			if (inWorkspaceLock) add(dep);
+			else addHost(dep);
 		}
+	}
 	for (const port of new Set(observations.flatMap((part) => part.hermeticFixedPorts ?? []))) {
 		add({ kind: "free_port", path: `/proc/net/port/${port}`, port });
 	}
@@ -7086,7 +7104,8 @@ async function captureDependencies(
 					dependencies.set(identity, undefined);
 					afterWriteMetadataTargets.set(identity, resolvedDep);
 				}
-			} else add(resolvedDep);
+			} else if (!inWorkspace && !isPrivateShadowed(resolvedDep.path)) addHost(resolvedDep);
+			else add(resolvedDep);
 		}
 		if (!wave.length) continue;
 		const walkedWave = await mapFilesystem(wave, async (item) => {
@@ -7098,7 +7117,7 @@ async function captureDependencies(
 				item.role === "metadata" && !parents && !coverage
 					? {
 							path: path.posix.normalize(item.path),
-							links: [] as DynamicDependency[],
+							links: [] as WalkLink[],
 							hostComplete: true,
 							blocked: undefined,
 						}
@@ -7128,7 +7147,13 @@ async function captureDependencies(
 			const contentAddressed = hasContentAddressed
 				? await captureContentAddressedDependency(physical, item.role, hostReads)
 				: undefined;
-			if (contentAddressed) return { ...entry, status: "content_addressed" as const, contentAddressed };
+			if (contentAddressed)
+				return {
+					...entry,
+					status: "content_addressed" as const,
+					contentAddressed,
+					host: !session.projection.isWorkspacePhysical(physical),
+				};
 			// What it wrote outside the workspace rests on its effects' baselines in `external.before`.
 			if (own.has(physical) && item.role !== "metadata") return { ...entry, status: "skip" as const };
 			const special = classifyObservedSpecialPath(observedPath, processReuseCfg, item.role !== "metadata");
@@ -7142,7 +7167,8 @@ async function captureDependencies(
 						? session.projection.toLogical(physical)
 						: slash(physical),
 				};
-				let input = await atStart(dependency);
+				const started = await atStart(dependency);
+				let input = started.dep;
 				if (input?.kind === "metadata" && input.digest === dependency.digest && atimeNs !== undefined && nonAtimeDigest !== undefined) {
 					const depPhysical = session.projection.toPhysical(input.path);
 					const rel = depPhysical && relativeFilesystemPath(snapshot.root, depPhysical);
@@ -7157,7 +7183,7 @@ async function captureDependencies(
 						input = await stripExternalAtime(input, atimeNs, nonAtimeDigest, relatimeArmed);
 					}
 				}
-				return { ...entry, status: "metadata" as const, dependency, input, afterWrite };
+				return { ...entry, status: "metadata" as const, dependency, input, inputHost: started.host, afterWrite };
 			}
 			const wsDep = session.projection.isWorkspacePhysical(physical)
 				? await workspaceDependency(physical, session.projection.toLogical(physical), item.role, !!item.listed, entry.absent)
@@ -7172,14 +7198,18 @@ async function captureDependencies(
 				continue;
 			}
 			if (coverage) cover(walked!.path, "listed" in item && !!item.listed);
-			for (const link of item.role === "metadata" ? [] : walked!.links) add(link);
+			for (const link of item.role === "metadata" ? [] : walked!.links) {
+				if (link.host) addHost(link.dep);
+				else add(link.dep);
+			}
 			if (res.status === "denied") {
 				taints.add("escaped_sandbox");
 				incompleteReasons.add(`denied:${res.observedPath}`);
 				continue;
 			}
 			if (res.status === "content_addressed") {
-				add(res.contentAddressed);
+				if (res.host) addHost(res.contentAddressed);
+				else add(res.contentAddressed);
 				continue;
 			}
 			if (res.status === "skip") continue;
@@ -7195,7 +7225,8 @@ async function captureDependencies(
 						dependencies.set(identity, undefined);
 						afterWriteMetadataTargets.set(identity, res.dependency);
 					}
-				} else add(res.input);
+				} else if (res.inputHost) addHost(res.input);
+				else add(res.input);
 				continue;
 			}
 			// The kernel itself opens a script's interpreter and an ELF's loader, which no traced syscall names.
@@ -7228,8 +7259,10 @@ async function captureDependencies(
 				continue;
 			}
 			if (walked!.leafSymlink) {
-				if (walked!.hostComplete) add(walked!.leafSymlink);
-				else add(undefined, `mutable:${physical}`);
+				if (walked!.hostComplete) {
+					if (walked!.leafSymlinkHost) addHost(walked!.leafSymlink);
+					else add(walked!.leafSymlink);
+				} else add(undefined, `mutable:${physical}`);
 				continue;
 			}
 			if (!listed && containsAnyFilesystemPath(volatilePaths, physical)) {
@@ -7266,51 +7299,155 @@ async function captureDependencies(
 			new Set(remainingHostPaths.map((item) => item.physical)),
 			privateBefore,
 		);
-		for (const captured of await mapFilesystem(
+		const qualified = await mapFilesystem(
 			remainingHostPaths,
-			async ({ physical, role, listed, absent, safe }) => {
+			async (item) => {
 				try {
-					if (images.has(physical))
+					if (images.has(item.physical)) {
 						return {
-							physical,
+							item,
+							kind: "private" as const,
 							value: images
-								.get(physical)
-								?.map((dependency) => (dependency.kind === "file" ? { ...dependency, role } : dependency)),
+								.get(item.physical)
+								?.map((dependency) => (dependency.kind === "file" ? { ...dependency, role: item.role } : dependency)),
 						};
-					const pin = session.metadata.pins.get(physical);
-					if (pin === "ambiguous") {
-						const info = !listed && safe && !absent ? (await hostInput(physical, true))?.info : undefined;
-						if (!info?.isDirectory()) return { physical, value: undefined };
-					} else if (pin) {
-						const info = safe && !absent ? (await hostInput(physical, !listed))?.info : undefined;
-						const directoryTraversalOnly = Boolean(!listed && info?.isDirectory());
-						if (
-							!info ||
-							info.dev !== pin[0] ||
-							info.ino !== pin[1] ||
-							info.mode !== pin[2] ||
-							info.uid !== pin[4] ||
-							info.gid !== pin[5] ||
-							(!directoryTraversalOnly &&
-								(info.nlink !== pin[3] ||
-									info.size !== pin[6] ||
-									info.mtimeNs !== pin[7] ||
-									info.ctimeNs !== pin[8]))
-						)
-							return { physical, value: undefined };
 					}
-					const dependency = await hostObject([physical, role, listed, absent, safe]);
-					return { physical, value: dependency && [dependency] };
+					if (item.absent || !item.safe) {
+						const dep = item.absent
+							? await captureHostObjectDependency(item.physical, slash(item.physical), item.role, item.listed, undefined, hostReads)
+							: undefined;
+						return { item, kind: "direct" as const, value: dep && [dep] };
+					}
+					const current = await walkInputWithChain(item.physical);
+					if (!current) return { item, kind: "direct" as const, value: undefined };
+					const cacheKey = `${item.role}\0${item.listed ? 1 : 0}\0${item.physical}`;
+					const existing = objectCache.get(cacheKey);
+					if (existing) {
+						const cached = await existing;
+						if (cached) {
+							const bindingMatch =
+								sameFilesystemIdentity(cached.info, current.entry.info) &&
+								sameBindingChain(cached.chain, current.chain);
+							return { item, kind: "cached_candidate" as const, cacheKey, current, cached, bindingMatch };
+						}
+					}
+					return { item, kind: "miss" as const, cacheKey, current };
 				} catch (error) {
-					return { physical, error };
+					return { item, kind: "error" as const, error };
 				}
 			},
-		)) {
+		);
+		// Batch-verify original leaf + ancestor bindings of cached hostWalk entries before reusing digests.
+		const changedBySince = new Map<bigint, ReadonlySet<string> | "unavailable">();
+		const pendingChecks = new Map<
+			bigint,
+			Map<string, { readonly dev: bigint; readonly ino: bigint; contents: boolean; atime: boolean }>
+		>();
+		for (const entry of qualified) {
+			if (entry.kind !== "cached_candidate" || !entry.bindingMatch) continue;
+			let bucket = pendingChecks.get(entry.cached.since);
+			if (!bucket) pendingChecks.set(entry.cached.since, (bucket = new Map()));
+			for (let i = 0; i < entry.cached.chain.length; i++) {
+				const node = entry.cached.chain[i]!;
+				const key = `${node.dev}:${node.ino}`;
+				const prev = bucket.get(key);
+				const leafContents = i === 0;
+				bucket.set(key, {
+					dev: node.dev,
+					ino: node.ino,
+					contents: prev?.contents || leafContents,
+					atime: false,
+				});
+			}
+		}
+		for (const [sinceKey, bucket] of pendingChecks) {
+			const res = session.domain.closed ? undefined : session.domain.changes(sinceKey, [...bucket.values()]);
+			changedBySince.set(sinceKey, res ? res.objects : "unavailable");
+		}
+		const resolvedHost = await mapFilesystem(qualified, async (entry) => {
+			if (entry.kind === "error") return { physical: entry.item.physical, error: entry.error };
+			if (entry.kind === "private")
+				return { physical: entry.item.physical, fromPrivate: true as const, value: entry.value };
+			if (entry.kind === "direct")
+				return { physical: entry.item.physical, fromPrivate: false as const, value: entry.value };
+			if (entry.kind === "cached_candidate") {
+				const check = entry.bindingMatch ? changedBySince.get(entry.cached.since) : "unavailable";
+				const originalUnchanged =
+					entry.bindingMatch &&
+					check !== undefined &&
+					check !== "unavailable" &&
+					!entry.cached.chain.some((node) => check.has(`${node.dev}:${node.ino}`));
+				if (originalUnchanged) {
+					return { physical: entry.item.physical, fromPrivate: false as const, value: [entry.cached.value] };
+				}
+				if (!continuity.allowLocalHostRecapture) {
+					return {
+						physical: entry.item.physical,
+						discontinuity: `input_changed:${entry.item.physical}`,
+					};
+				}
+				// Re-capture locally for a child whose execution started after an earlier cached binding changed,
+				// without mutating session.hostWalk for earlier root evidence.
+				try {
+					const dep = await captureHostObjectDependency(
+						entry.item.physical,
+						slash(entry.item.physical),
+						entry.item.role,
+						entry.item.listed,
+						entry.current.entry.info,
+						hostReads,
+					);
+					return { physical: entry.item.physical, fromPrivate: false as const, value: dep && [dep] };
+				} catch (error) {
+					return { physical: entry.item.physical, error };
+				}
+			}
+			// Cache miss: capture freshly and populate session.hostWalk only when absent and versioned.
+			try {
+				if (captureSince !== undefined && !objectCache.has(entry.cacheKey)) {
+					const created = (async () => {
+						const dep = await captureHostObjectDependency(
+							entry.item.physical,
+							slash(entry.item.physical),
+							entry.item.role,
+							entry.item.listed,
+							entry.current.entry.info,
+							hostReads,
+						);
+						return dep
+							? { value: dep, info: entry.current.entry.info, chain: entry.current.chain, since: captureSince }
+							: undefined;
+					})();
+					objectCache.set(entry.cacheKey, created);
+					const res = await created;
+					return { physical: entry.item.physical, fromPrivate: false as const, value: res && [res.value] };
+				}
+				const dep = await captureHostObjectDependency(
+					entry.item.physical,
+					slash(entry.item.physical),
+					entry.item.role,
+					entry.item.listed,
+					entry.current.entry.info,
+					hostReads,
+				);
+				return { physical: entry.item.physical, fromPrivate: false as const, value: dep && [dep] };
+			} catch (error) {
+				return { physical: entry.item.physical, error };
+			}
+		});
+		for (const captured of resolvedHost) {
 			if ("error" in captured) {
 				taints.add("trace_incomplete");
 				add(undefined, `capture:${captured.physical}:${errorMessage(captured.error)}`);
-			} else if (captured.value) for (const dependency of captured.value) add(dependency);
-			else {
+			} else if ("discontinuity" in captured) {
+				taints.add("mutable_input");
+				add(undefined, `mutable:host_discontinuity:${captured.discontinuity}`);
+			} else if (captured.value) {
+				for (const dependency of captured.value) {
+					if (captured.fromPrivate) add(dependency);
+					else addHost(dependency);
+				}
+			} else {
 				taints.add("mutable_input");
 				add(undefined, `mutable:${captured.physical}`);
 			}
@@ -7324,19 +7461,22 @@ async function captureDependencies(
 		}
 		add(await workspaceDependency(physical, effect.logicalPath, "input"));
 	}
-	for (const [target, dependency] of external.before) add(dependency, `external_write:${target}`);
+	for (const [target, dependency] of external.before) {
+		if (external.hostBefore.has(target)) addHost(dependency, `external_write:${target}`);
+		else add(dependency, `external_write:${target}`);
+	}
 	const rebased = (
 		await mapFilesystem(
 			[...new Set(runs.flatMap((run) => run.dependencies))],
 			async (dep) => {
 				const inherited = childOrigins?.get(dynamicDependencyIdentity(dep));
 				const result = await atStart(dep);
-				if (result && inherited) noteOrigin(result, inherited);
+				if (result.dep && inherited) noteOrigin(result.dep, inherited);
 				return result;
 			},
 		)
-	).flatMap((dependency) => dependency ?? (add(undefined, "start_state_unavailable"), []));
-	const rebasedIdentities = new Set(rebased.map(dynamicDependencyIdentity));
+	).flatMap((entry) => (entry.dep ? [entry as { readonly dep: DynamicDependency; readonly host: boolean }] : (add(undefined, "start_state_unavailable"), [])));
+	const rebasedIdentities = new Set(rebased.map((entry) => dynamicDependencyIdentity(entry.dep)));
 	const accepted = acceptedReplayTaints();
 	const acceptsClockAndConfinement =
 		accepted.includes("clock") && accepted.includes("confinement_observation");
@@ -7368,7 +7508,7 @@ async function captureDependencies(
 			} else if (externalParentWritten && external.before.get(target) === undefined) {
 				const bound = await bindParentMetadataPrestate(meta, true);
 				if (bound) {
-					add(bound);
+					addHost(bound);
 					taints.add("clock");
 					taints.add("confinement_observation");
 				} else add(undefined, `mutable:${target}`);
@@ -7380,10 +7520,24 @@ async function captureDependencies(
 			}
 		} else add(undefined, `metadata_after_write:${identity}`);
 	}
-	const sourceComplete = complete && incompleteReasons.size === 0;
+	let sourceComplete = complete && incompleteReasons.size === 0;
 	complete &&= runs.every((run) => run.complete);
-	for (const dependency of rebased) add(dependency);
+	for (const entry of rebased) {
+		if (entry.host) addHost(entry.dep);
+		else add(entry.dep);
+	}
 	await hostReads.verify();
+	const hostDeps = [...hostBacked]
+		.map((id) => dependencies.get(id))
+		.filter((dep): dep is DynamicDependency => dep !== undefined);
+	if (hostDeps.length) {
+		const hostProofView = session.hostProof.at(captureSince);
+		if (!hostProofView.seal(hostDeps, (target) => target)()) {
+			taints.add("mutable_input");
+			add(undefined, `mutable:host_discontinuity:${hostProofView.reason || "observer_discontinuity"}`);
+			sourceComplete = false;
+		}
+	}
 	const finalDependencies = Object.freeze([...dependencies.values()].flatMap((value) => value ?? []));
 	return {
 		complete: complete && incompleteReasons.size === 0,
@@ -7629,48 +7783,13 @@ const privateBackingPath = (session: ActiveSession, target: string) => {
 		: undefined;
 	return live ? path.join(live.overlay.upperDir, live.relative) : path.join(privateUpper(session), target);
 };
-/** The execution domain owns each original input proof; working versions are checked separately at each boundary. */
-async function captureInputProof(directory: string) {
-	const fields = FILESYSTEM_METADATA_FIELDS;
-	const decode = (values: unknown) => {
-		if (
-			!Array.isArray(values) ||
-			values.length !== fields.length ||
-			values.some((value) => typeof value !== "string" || !/^-?\d{1,40}$/.test(value))
-		)
-			throw new Error("invalid input image identity");
-		return Object.fromEntries(fields.map((field, index) => [field, BigInt(values[index])])) as Record<
-			(typeof fields)[number],
-			bigint
-		>;
-	};
-	const row = JSON.parse(await readFile(path.join(directory, "proof.json"), "utf8")) as {
-		path: string;
-		physical: unknown;
-		original: unknown;
-	};
-	const original = decode(row.original);
-	const physical = decode(row.physical);
-	if (
-		!path.isAbsolute(row.path) ||
-		(original.mode & 61440n) !== 32768n ||
-		original.nlink !== 1n ||
-		original.size < 0n ||
-		original.size > BigInt(speculativeConfig().processReuse.privateFileBytes)
-	)
-		throw new Error("invalid input image proof");
-	const baseline = await captureFileDigest(path.join(directory, "baseline"), Number(original.size));
-	if (baseline.stat.size !== original.size) throw new Error("input image owner changed");
-	return { path: row.path, original, physical, hash: baseline.hash };
-}
-/** Native images prove first reads; retained preimages prove earlier writes, with traced interference excluded. */
+/** Retained private-overlay preimages prove earlier writes, with traced interference excluded. */
 async function privateInputImages(
 	session: ActiveSession,
 	needed: ReadonlySet<string>,
 	before?: PrivatePrestate,
 	effects = false,
 ) {
-	const root = path.join(session.processRoot, "private", "writes", "inputs");
 	const predecessors = new Set<string>();
 	const file = (
 		target: string,
@@ -7686,73 +7805,24 @@ async function privateInputImages(
 			metadataDigest: filesystemMetadataDigest(metadata),
 		};
 	};
-	const capture = sharedWalk(async (key: string) => {
-		const row = await session.inputProofs!(key);
-		const { original, physical } = row;
-		const previous = privateFile(before, row.path);
-		if (previous)
-			return previous.stat.dev === physical.dev && previous.stat.ino === physical.ino
-				? file(row.path, previous.hash, {
-						...previous.stat,
-						nlink: original.nlink + previous.stat.nlink - physical.nlink,
-					})
-				: undefined;
-		const working = await captureFileDigest(
-			path.join(root, key, "working"),
-			speculativeConfig().processReuse.privateFileBytes,
-		);
-		if (working.stat.dev !== physical.dev || working.stat.ino !== physical.ino)
-			throw new Error("input image owner changed");
-		return !privateEntry(before, row.path) &&
-			working.hash === row.hash &&
-			sameFilesystemIdentity(working.stat, physical)
-			? file(row.path, row.hash, original)
-			: undefined;
-	});
 	const images = new Map<string, DynamicDependency[] | undefined>();
 	await session.metadata.readAsync();
-	const indices = session.metadata.inputs;
 	await mapFilesystem([...needed], async (target) => {
-		const index = indices.get(target);
-		if (!index) return;
-		if (!index.image || !index.sealed) throw new Error("unsealed input image");
-		const input = await capture(index.image);
-		images.set(
-			target,
-			input
-				? [
-						...index.links.map(
-							([path, target]): DynamicDependency => ({
-								kind: "symlink",
-								path,
-								target,
-								targetDigest: sha256Digest(target),
-							}),
-						),
-						input,
-					]
-				: undefined,
-		);
+		if (
+			privateEntry(before, target)?.captured.info.isFile() ||
+			(await lstat(privateBackingPath(session, target)).then(
+				(info) => info.isFile(),
+				(error) => {
+					if (!missing(error)) throw error;
+					return false;
+				},
+			))
+		) {
+			const previous =
+				privateEntry(before, target)?.captured.info.nlink === 1n && privateFile(before, target);
+			images.set(target, previous ? [file(target, previous.hash, previous.stat)] : undefined);
+		}
 	});
-	await mapFilesystem(
-		[...needed].filter((target) => !images.has(target)),
-		async (target) => {
-			if (
-				privateEntry(before, target)?.captured.info.isFile() ||
-				(await lstat(privateBackingPath(session, target)).then(
-					(info) => info.isFile(),
-					(error) => {
-						if (!missing(error)) throw error;
-						return false;
-					},
-				))
-			) {
-				const previous =
-					privateEntry(before, target)?.captured.info.nlink === 1n && privateFile(before, target);
-				images.set(target, previous ? [file(target, previous.hash, previous.stat)] : undefined);
-			}
-		},
-	);
 	if (!effects && predecessors.size && (await privateInterference(session, predecessors, before!.startedAt)))
 		for (const [target, dependencies] of images)
 			if (dependencies?.some((dependency) => dependency.kind === "file" && predecessors.has(dependency.path)))
@@ -7777,6 +7847,7 @@ async function privateCommits(
 		return {
 			changes: [] as SandboxWorkspaceChange[],
 			before: new Map<string, DynamicDependency | undefined>(),
+			hostBefore: new Set<string>(),
 			proof: { kind: "complete" as const },
 		};
 	}
@@ -7798,6 +7869,7 @@ async function privateCommits(
 	const entries = new Map(after.snapshot.entries);
 	const deltas: WorkspaceRegularDelta[] = [];
 	const before = new Map<string, DynamicDependency | undefined>();
+	const hostBefore = new Set<string>();
 	for (const target of targets) {
 		const relative = target.slice(1);
 		const live = !session.kernelMountNs.reconciled
@@ -7873,6 +7945,7 @@ async function privateCommits(
 				undefined,
 			),
 		);
+		if (!prior && !privateDeleted(prestate, target)) hostBefore.add(target);
 		if (
 			(!own && !targetDeleted && !beforeEntry) ||
 			(own?.entry.kind === "directory" && beforeEntry?.kind === "directory") ||
@@ -7946,7 +8019,7 @@ async function privateCommits(
 		: diff.complete
 			? { kind: "complete" as const }
 			: { kind: "incomplete" as const, reason: `external_effects:${diff.reason ?? "incomplete"}` };
-	return { changes, before, proof };
+	return { changes, before, hostBefore, proof };
 }
 /** Reuse `writesWithin`'s open-handle and finite-interval semantics with exited-tree exclusion via `closedPids`. */
 async function privateInterference(

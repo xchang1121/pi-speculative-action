@@ -9,7 +9,7 @@ import {
 	type FilesystemObservationField,
 	filesystemObservationDigest,
 } from "./filesystem-evidence.ts";
-import { type Sha256Digest, containsLogicalPath, createEventLoopSlice, isNormalizedAbsolutePosix, sha256Digest, stableEqual } from "./primitives.ts";
+import { type Sha256Digest, containsLogicalPath, createEventLoopSlice, isNormalizedAbsolutePosix, sha256Digest } from "./primitives.ts";
 import { forkedProcessScheduling } from "./process-context.mjs";
 import { type DependencyRole, type ProvenanceTaint } from "./provenance-certificate.ts";
 // Linux new_utsname contains six 65-byte fields, including their padding.
@@ -590,12 +590,6 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 		seenMissingLinksByPid.delete(pid);
 	};
 	const executing = new Map<number, BinaryRecord>();
-	const inputs = new Map<
-		string,
-		{ image?: string; sealed: boolean; links: readonly (readonly [string, string])[] }
-	>();
-	const pins = new Map<string, readonly bigint[] | "ambiguous">();
-	const inputFrames = new Map<bigint, { chunks: Buffer[]; bytes: number }>();
 	const epoch = Date.now() - Number(process.hrtime.bigint()) / 1e6;
 	let failure: Error | undefined;
 	let domain: bigint | undefined;
@@ -714,9 +708,6 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 		seenLinksByPid.clear();
 		seenMissingLinksByPid.clear();
 		executing.clear();
-		inputs.clear();
-		pins.clear();
-		inputFrames.clear();
 		pendingBatches.length = 0;
 		pendingFrames = undefined;
 	};
@@ -762,7 +753,6 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 	};
 	const processFrame = (
 		frame: Buffer,
-		nativeBuild: ReturnType<typeof speculativeConfig>["nativeBuild"],
 		processReuse: ReturnType<typeof speculativeConfig>["processReuse"],
 	) => {
 		const owner = frame.readBigUInt64LE(0);
@@ -776,83 +766,8 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 		if (!id || !task || owner !== domain) throw new Error("invalid execution record envelope");
 		const body = frame.subarray(48, 48 + size);
 		const pid = Number(task & 0xffffffffn);
-		if (kind === 10 || kind === 11 || kind === 138 || kind === 139) {
-			let pendingFrame = inputFrames.get(id);
-			if (error || !size || !!pendingFrame !== ((kind & 127) === 11))
-				throw new Error("invalid native input frame");
-			if (!pendingFrame) inputFrames.set(id, (pendingFrame = { chunks: [], bytes: 0 }));
-			pendingFrame.bytes += size;
-			pendingFrame.chunks.push(Buffer.from(body));
-			if (
-				pendingFrame.bytes > nativeBuild.domainInputBytes ||
-				inputFrames.size > nativeBuild.domainInputFrames
-			)
-				throw new Error("native input record exceeds its bound");
-			if (!(kind & 128)) return;
-			const row = JSON.parse(decoder.decode(Buffer.concat(pendingFrame.chunks))) as {
-				path: string;
-				image?: string;
-				sealed?: boolean;
-				ambiguous?: boolean;
-				links?: [string, string][];
-				pin?: string[];
-			};
-			inputFrames.delete(id);
-			if (typeof row.path !== "string" || !path.posix.isAbsolute(row.path) || row.path.includes("\0"))
-				throw new Error("invalid native input pathname");
-			const previous = inputs.get(row.path);
-			if (row.ambiguous === true) {
-				if (previous) inputs.set(row.path, { sealed: false, links: [] });
-				if (pins.has(row.path)) pins.set(row.path, "ambiguous");
-				return;
-			}
-			if (row.pin !== undefined) {
-				if (
-					!Array.isArray(row.pin) ||
-					row.pin.length !== 9 ||
-					row.pin.some((value) => typeof value !== "string" || !/^-?\d{1,40}$/.test(value))
-				)
-					throw new Error("invalid native input pin");
-				const parsed = Object.freeze(row.pin.map((value) => BigInt(value)));
-				const prevPin = pins.get(row.path);
-				if (!prevPin) {
-					if (pins.size >= processReuse.maxObservedInputs)
-						throw new Error("native input index exceeds its bound");
-					pins.set(row.path, parsed);
-				} else if (prevPin !== "ambiguous" && prevPin.some((v, idx) => v !== parsed[idx])) {
-					pins.set(row.path, "ambiguous");
-				}
-				return;
-			}
-			if (
-				typeof row.image !== "string" ||
-				!/^[0-9a-f]{16}$/.test(row.image) ||
-				typeof row.sealed !== "boolean" ||
-				!Array.isArray(row.links) ||
-				row.links.length > speculativeConfig().filesystem.maxSymlinkDepth ||
-				row.links.some(
-					(link) =>
-						!Array.isArray(link) ||
-						link.length !== 2 ||
-						typeof link[0] !== "string" ||
-						!path.posix.isAbsolute(link[0]) ||
-						typeof link[1] !== "string" ||
-						link.some((value) => value.includes("\0")),
-				)
-			)
-				throw new Error("invalid native input index");
-			if (!previous && inputs.size >= processReuse.maxObservedInputs)
-				throw new Error("native input index exceeds its bound");
-			const agreeing = previous?.image === row.image && stableEqual(previous.links, row.links);
-			if (agreeing && previous!.sealed === row.sealed) return;
-			inputs.set(
-				row.path,
-				previous && !agreeing
-					? { sealed: false, links: [] }
-					: { image: row.image, sealed: row.sealed, links: row.links },
-			);
-			return;
-		}
+		if (kind === 10 || kind === 11 || kind === 138 || kind === 139)
+			throw new Error(`unsupported legacy native input frame ${kind}`);
 		if (kind === 26 || kind === 27) {
 			if (error || size !== (kind === 26 ? 8 : 0)) throw new Error("invalid unsupported syscall record");
 			let call = unsupportedCalls.get(id);
@@ -1112,23 +1027,13 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 	};
 	const api = {
 		journal,
-		get inputs(): ReadonlyMap<string, ReturnType<typeof inputs.get>> {
-			if (failure) throw failure;
-			if (inputFrames.size) throw new Error("incomplete execution input record");
-			return inputs;
-		},
-		get pins(): ReadonlyMap<string, ReturnType<typeof pins.get>> {
-			if (failure) throw failure;
-			if (inputFrames.size) throw new Error("incomplete execution input record");
-			return pins;
-		},
 		read() {
 			if (failure) throw failure;
 			try {
 				const { nativeBuild, processReuse } = speculativeConfig();
 				enqueueBatch();
 				for (let frame = nextPendingFrame(nativeBuild.domainEventBytes); frame; frame = nextPendingFrame(nativeBuild.domainEventBytes))
-					processFrame(frame, nativeBuild, processReuse);
+					processFrame(frame, processReuse);
 			} catch (error) {
 				fail(error);
 			}
@@ -1144,7 +1049,7 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 					for (let frame = nextPendingFrame(nativeBuild.domainEventBytes); frame; frame = nextPendingFrame(nativeBuild.domainEventBytes)) {
 						const yieldPromise = slice();
 						if (yieldPromise) await yieldPromise;
-						processFrame(frame, nativeBuild, processReuse);
+						processFrame(frame, processReuse);
 					}
 				} catch (error) {
 					fail(error);
