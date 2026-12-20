@@ -2852,11 +2852,9 @@ export class WorkspaceSandboxService {
 						string,
 						{
 							source: SandboxFileChange;
-							members?: SandboxFileChange[];
 							write?: SandboxFileChange;
 							handle?: FileHandle;
 							mode?: number;
-							stagedMode?: number;
 						}
 					>();
 					const openDescriptors = (phase: readonly SandboxWorkspaceChange[]) =>
@@ -2917,7 +2915,7 @@ export class WorkspaceSandboxService {
 										: source.after === undefined || source.object)
 								)
 									throw new Error("file object anchor is unavailable");
-								const group = objects.get(key) ?? { source, ...(reference.before ? {} : { members: [source] }) };
+								const group = objects.get(key) ?? { source };
 								if (reference.before) {
 									if (change.operation) {
 										if (
@@ -2936,7 +2934,6 @@ export class WorkspaceSandboxService {
 									}
 								} else if (!sameContent(source.after, change.after) || source.afterMode !== change.afterMode)
 									throw new Error("inconsistent linked contents");
-								else group.members!.push(change);
 								objects.set(key, group);
 							}
 						// Capture directories before writable file handles trigger OverlayFS copy-up and change their times.
@@ -2967,6 +2964,16 @@ export class WorkspaceSandboxService {
 								baselines.set(change, current);
 								if (!matchesSandboxBaseline(change, current))
 									throw new Error(`resource changed before commit: ${change.resource}`);
+								if (
+									process.platform !== "win32" &&
+									!change.validationOnly &&
+									isSandboxFileChange(change) &&
+									change.after !== undefined &&
+									change.afterMode !== undefined &&
+									(change.object || objects.has("0:" + change.target) || objects.has("1:" + change.target)) &&
+									resolveCommitMode(current as RegularFileState | undefined, change) !== change.afterMode
+								)
+									throw new Error("inconsistent linked permissions");
 								if (change.accessMode) await access(await view.realpath(change.target), change.accessMode);
 								if (isSandboxFileChange(change) && change.aliases)
 									await assertFileAliases(
@@ -2985,21 +2992,6 @@ export class WorkspaceSandboxService {
 							await openDescriptors(changes.filter((change) => isSandboxFileChange(change)));
 							await mapFilesystem(changes, verifyDescriptor);
 						}
-						if (process.platform !== "win32") {
-							for (const group of objects.values()) {
-								if (!group.members) continue;
-								let decided: number | undefined;
-								for (const member of group.members) {
-									const memberMode = resolveCommitMode(
-										baselines.get(member) as RegularFileState | undefined,
-										member,
-									);
-									if (decided === undefined) decided = memberMode;
-									else if (decided !== memberMode) throw new Error("inconsistent linked permissions");
-								}
-								group.stagedMode = decided;
-							}
-						}
 						await mapFilesystem(changes, async (change) => {
 							if (
 								!change.validationOnly &&
@@ -3009,9 +3001,8 @@ export class WorkspaceSandboxService {
 								change.after !== undefined
 							) {
 								const stagingDir = change.before !== undefined ? path.dirname(change.target) : change.root;
-								const group = objects.get("0:" + change.target);
-								const stageMode = group
-									? group.stagedMode
+								const stageMode = objects.has("0:" + change.target)
+									? (change.afterMode ?? 0o644)
 									: resolveCommitMode(baselines.get(change) as RegularFileState | undefined, change);
 								staged.set(change, await stageAtomicWrite(change.after, stageMode, stagingDir));
 							}
@@ -3129,12 +3120,8 @@ export class WorkspaceSandboxService {
 							const temporary = staged.get(change);
 							if (temporary) {
 								await createParentDirectories(change.root, change.target, view, createdDirectories, parents);
-								const replaceMode =
-									process.platform !== "win32" && (!change.object || !change.object.before)
-										? undefined
-										: resolveCommitMode(baselines.get(change) as RegularFileState | undefined, change);
 								try {
-									await replaceFile(temporary, change.target, replaceMode);
+									await replaceFile(temporary, change.target);
 								} catch (error) {
 									if (
 										process.platform !== "win32" ||
@@ -3145,7 +3132,7 @@ export class WorkspaceSandboxService {
 									// NTFS can deny replacement of an open name while allowing its unlink. Retained handles stay on the old object.
 									nativeStarted = true;
 									await unlink(change.target);
-									await replaceFile(temporary, change.target, replaceMode);
+									await replaceFile(temporary, change.target);
 								}
 								staged.delete(change);
 							} else {

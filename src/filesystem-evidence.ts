@@ -868,14 +868,17 @@ export function invalidateSharedFilesystemReadView(): void {
 }
 const scopedReadView = new AsyncLocalStorage<{
 	held?: typeof sharedReadView;
+	closed?: boolean;
 }>();
 /** Keep one detached mount tree warm across sequential captures inside one execution scope; each capture still verifies mount topology. */
 export async function withRetainedFilesystemReadView<T>(work: () => Promise<T>): Promise<T> {
-	if (scopedReadView.getStore()) return work();
-	const holder: { held?: typeof sharedReadView } = {};
+	const existing = scopedReadView.getStore();
+	if (existing && !existing.closed) return work();
+	const holder: { held?: typeof sharedReadView; closed?: boolean } = {};
 	try {
 		return await scopedReadView.run(holder, work);
 	} finally {
+		holder.closed = true;
 		const held = holder.held;
 		if (held) {
 			holder.held = undefined;
@@ -904,7 +907,7 @@ export async function withFilesystemReadView<T>(
 	try {
 		const owned = await shared.view;
 		const scope = scopedReadView.getStore();
-		if (scope && sharedReadView === shared && scope.held !== shared) {
+		if (scope && !scope.closed && sharedReadView === shared && scope.held !== shared) {
 			const previous = scope.held;
 			shared.references++;
 			scope.held = shared;

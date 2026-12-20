@@ -1207,15 +1207,11 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					return AbortSignal.any([signal, waitAbort.signal]);
 				})();
 				const waiting = await (async () => {
-					const joinCompletion = () =>
-						waitForCompletion(
+					try {
+						return await waitForCompletion(
 							entry.join ? entry.join(entry.work.completion, waitSignal) : entry.work.completion,
 							waitSignal,
 						);
-					try {
-						return await (actor && entry.work.execution.status === "running"
-							? withForegroundPriority(joinCompletion)
-							: joinCompletion());
 					} finally {
 						if (budgetTimer !== undefined) clearTimeout(budgetTimer);
 						if (timingListener) entry.processTimingListeners?.delete(timingListener);
@@ -1349,9 +1345,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					}
 					return { output, view };
 				};
-				const adopted = actor
-					? await withForegroundPriority(() => withRetainedFilesystemReadView(adoptMatched))
-					: await adoptMatched();
+				const adopted = actor ? await withRetainedFilesystemReadView(adoptMatched) : await adoptMatched();
 				if (!adopted) continue;
 				const { output, view } = adopted;
 				if (actor) await this.hooks.observed?.(call, key, execution.output).catch(() => {});
@@ -1747,16 +1741,8 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			while (!backend && key && this.limits().maxEntries) {
 				signal.throwIfAborted();
 				const seen = new Set(this.pool.lookup(key, false).map(({ entry }) => entry));
-				const selected = await this.select(
-					call,
-					key,
-					signal,
-					true,
-					undefined,
-					undefined,
-					exhausted,
-					skipped,
-					includeInputs,
+				const selected = await withForegroundPriority(() =>
+					this.select(call, key, signal, true, undefined, undefined, exhausted, skipped, includeInputs),
 				);
 				if (selected) return selected;
 				const opening = this.capturing.get(key.key);
