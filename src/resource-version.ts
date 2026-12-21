@@ -2214,8 +2214,7 @@ async function watchReadonlyFilesystem(
 				await withFilesystemReadView(undefined, async (filesystem) => {
 					const verifiedRoots = new Set<string>();
 					while (dirty.size && !stopped) {
-						const { maxTreeEntries: maxEntries } = speculativeConfig().filesystem;
-						const maxWatches = maxEntries;
+						const { maxHistoryEntries: maxWatches, maxTreeEntries: maxEntries } = speculativeConfig().filesystem;
 						const dirtySet = new Set(dirty);
 						const roots: string[] = [];
 						if (dirtySet.has(root)) {
