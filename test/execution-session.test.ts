@@ -683,12 +683,17 @@ test("exclusive_branch skips in-flight unbounded runs without aborting producers
 	const rejections: string[] = [];
 	const boostEvents: string[] = [];
 	let transientAttempts = 0;
+	const joined = Promise.withResolvers<void>();
+	const runningBad = Promise.withResolvers<{ signal: AbortSignal; invalidate(): void; release(): void }>();
 	const session = new LocalExecutionSession<string>({
 		settings: () => ({ maxConcurrentActions: 4, resourceCacheMaxEntries: 16, resourceCacheMaxBytes: 4096 }),
 		key: async (call) => PI_ACTION_SEMANTICS.buildKey(call.tool, call.input, process.cwd(), undefined, { fingerprint: "sandbox" }),
 		effect: (key) => PI_ACTION_SEMANTICS.effect(key),
 		route: async () => route,
-		authorize: async () => ({ ok: true }),
+		authorize: async (call, _key, _route, _signal, reuse) => {
+			if (reuse && call.input.command === "bad") joined.resolve();
+			return { ok: true };
+		},
 		capture: async () => undefined,
 		native: async (call) => `native:${call.tool}:${(call.input as { command?: string; path?: string }).command ?? (call.input as { path?: string }).path}`,
 		fork: async (call, _key, _route, _runID, signal, resources) => {
@@ -712,7 +717,12 @@ test("exclusive_branch skips in-flight unbounded runs without aborting producers
 				resources.onProcessTiming?.("started", start);
 				resources.onProcessTiming?.("exited", start + 2_500);
 			} else if (cmd === "bad") {
-				resources.onUnadoptable?.("mutable_host_input");
+				resources.onConsumerRefs?.(1);
+				runningBad.resolve({
+					signal,
+					invalidate: () => resources.onUnadoptable?.("mutable_host_input"),
+					release: () => resources.onConsumerRefs?.(0),
+				});
 				await Promise.race([gates.unadopt.wait(), aborted(signal, gates.unadopt)]);
 			} else if (cmd === "transient_lock") {
 				if (++transientAttempts === 1) {
@@ -768,9 +778,15 @@ test("exclusive_branch skips in-flight unbounded runs without aborting producers
 
 		const badCall: ExecutionCall = { tool: "bash", input: { command: "bad" } };
 		const h3 = session.speculate(badCall);
-		await gates.unadopt.entered;
-		// Proven unadoptable exclusive_branch aborts immediately and rejects repeat speculation until workspace write.
-		expect(await h3.completion).toMatchObject({ status: "rejected", reason: "process_provenance_indeterminate" });
+		const running = await runningBad.promise;
+		const peer = session.speculate(badCall);
+		await joined.promise;
+		running.invalidate();
+		for (const handle of [h3, peer])
+			expect(await handle.completion).toMatchObject({ status: "rejected", reason: "process_provenance_indeterminate" });
+		expect(running.signal.aborted).toBe(false);
+		running.release();
+		expect(running.signal.aborted).toBe(true);
 		const h3Dup = session.speculate(badCall);
 		expect(await h3Dup.completion).toMatchObject({ status: "rejected", reason: "process_provenance_indeterminate" });
 		const t0 = performance.now();
