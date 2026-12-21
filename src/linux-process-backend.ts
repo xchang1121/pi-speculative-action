@@ -4888,11 +4888,7 @@ export class LinuxProcessReuseBackend {
 									own.observed = buildObservedMap(observation);
 									ownershipSettled.resolve();
 									const acceptedNow = acceptedReplayTaints();
-									const ownStructuralIncomplete = observation.incompleteReasons.filter(
-										(reason) => !OUTPUT_CAPTURE_INCOMPLETE_REASONS.has(reason),
-									);
-									const ownOutputOnly =
-										observation.incompleteReasons.length > 0 && ownStructuralIncomplete.length === 0;
+									const { outputOnly: ownOutputOnly } = classifyObservationIncomplete(observation);
 									const ownBlocking = observation.taints.filter(
 										(taint) => !(ownOutputOnly && taint === "trace_incomplete") && !acceptedNow.includes(taint),
 									);
@@ -4939,11 +4935,8 @@ export class LinuxProcessReuseBackend {
 							own.observed ??= buildObservedMap(observation);
 							own.external = observation.external ?? [];
 							ownershipSettled.resolve();
-							const structuralIncomplete = observation.incompleteReasons.filter(
-								(reason) => !OUTPUT_CAPTURE_INCOMPLETE_REASONS.has(reason),
-							);
-							const outputOnlyIncomplete =
-								observation.incompleteReasons.length > 0 && structuralIncomplete.length === 0;
+							const { structural: structuralIncomplete, outputOnly: outputOnlyIncomplete } =
+								classifyObservationIncomplete(observation);
 							if (observation.incompleteReasons.length) {
 								this.setError(session, `trace:${observation.incompleteReasons.join(",")}`);
 								if (outlet) {
@@ -5008,16 +5001,13 @@ export class LinuxProcessReuseBackend {
 									if (session.invocation) markSessionUnadoptable(session, `taint:${detail}`, { transient: transientLockOnly });
 									if (!session.metrics.lastError) this.setError(session, `taint:${detail}`);
 								}
-								const computation = TimelineInterval.current(work.startedAt, performance.now(), [
-									...(preparation ? [ownedDependency(preparation)] : []),
-									...(session.preparation ? [session.preparation] : []),
-									...session.computations.filter((input) => {
-										const pid = processDependencyPIDs.get(input);
-										return pid !== undefined && observation.pids?.includes(pid);
-									}),
-								]);
-								TimelineInterval.group(computation, session);
-								recordProcessDependency(session, ownedDependency(computation), domain?.pid);
+								const computation = recordExecutionComputation(
+									session,
+									work.startedAt,
+									preparation,
+									observation.pids,
+									domain?.pid,
+								);
 								if (
 									!outputOnlyIncomplete &&
 									!earlyBlockingTaints.length &&
@@ -5108,34 +5098,17 @@ export class LinuxProcessReuseBackend {
 								) ?? false);
 							const transferable =
 								!outputOnlyIncomplete &&
-								certificateReplayable(
-									{
-										prototype: observedPrototype,
-										dependencyCertificate: dependencyCertificate!,
-										result: {
-											replayProfile: "buffered_noninteractive",
-											streamMetadataObserved: observation.streamMetadataObserved,
-											...(observation.outputStatusFlags ? { outputStatusFlags: observation.outputStatusFlags } : {}),
-											observedProcessMs,
-											journal: [],
-											exit,
-										},
-									},
-									acceptedReplayTaints(),
-								);
+								isObservationReplayable(observedPrototype, dependencyCertificate!, observation, observedProcessMs, exit);
 							const finalizeExecution = async (
 								publish?: (computation: ReturnType<typeof TimelineInterval.current>) => Promise<void>,
 							) => {
-								const computation = TimelineInterval.current(work.startedAt, performance.now(), [
-									...(preparation ? [ownedDependency(preparation)] : []),
-									...(session.preparation ? [session.preparation] : []),
-									...session.computations.filter((input) => {
-										const pid = processDependencyPIDs.get(input);
-										return pid !== undefined && observation.pids?.includes(pid);
-									}),
-								]);
-								TimelineInterval.group(computation, session);
-								recordProcessDependency(session, ownedDependency(computation), domain?.pid);
+								const computation = recordExecutionComputation(
+									session,
+									work.startedAt,
+									preparation,
+									observation.pids,
+									domain?.pid,
+								);
 								stage = "certificate";
 								// A child can read or race with an outer private file. Its enclosing command can still prove the combined
 								// transaction from its own prestate even when this child, considered alone, could not.
@@ -5530,22 +5503,12 @@ export class LinuxProcessReuseBackend {
 				session.sealing.topLevelEvidence = dependencyCertificate;
 				session.sealing.dependencyOrigins = evidence.dependencyOrigins;
 				if (pendingOutlet && session.sealing.executions === 1) {
-					const transferable = certificateReplayable(
-						{
-							prototype: pendingOutlet.prototype,
-							dependencyCertificate,
-							result: {
-								replayProfile: "buffered_noninteractive",
-								streamMetadataObserved: pendingOutlet.observation.streamMetadataObserved,
-								...(pendingOutlet.observation.outputStatusFlags
-									? { outputStatusFlags: pendingOutlet.observation.outputStatusFlags }
-									: {}),
-								observedProcessMs: pendingOutlet.observedProcessMs,
-								journal: [],
-								exit: pendingOutlet.exit,
-							},
-						},
-						acceptedReplayTaints(),
+					const transferable = isObservationReplayable(
+						pendingOutlet.prototype,
+						dependencyCertificate,
+						pendingOutlet.observation,
+						pendingOutlet.observedProcessMs,
+						pendingOutlet.exit,
 					);
 					if (evidence.taints.length && !session.metrics.lastError) {
 						this.setError(session, `tainted:${evidence.taints.join(",")}`);
@@ -8206,6 +8169,52 @@ function writerOwnership(
 			});
 		},
 	};
+}
+function classifyObservationIncomplete(observation: ExecutionObservation) {
+	const structural = observation.incompleteReasons.filter((reason) => !OUTPUT_CAPTURE_INCOMPLETE_REASONS.has(reason));
+	return { structural, outputOnly: observation.incompleteReasons.length > 0 && structural.length === 0 };
+}
+function recordExecutionComputation(
+	session: ActiveSession,
+	startedAt: number,
+	preparation: TimelineInterval | undefined,
+	pids: readonly number[] | undefined,
+	pid: number | undefined,
+): TimelineInterval {
+	const computation = TimelineInterval.current(startedAt, performance.now(), [
+		...(preparation ? [ownedDependency(preparation)] : []),
+		...(session.preparation ? [session.preparation] : []),
+		...session.computations.filter((input) => {
+			const inputPid = processDependencyPIDs.get(input);
+			return inputPid !== undefined && pids?.includes(inputPid);
+		}),
+	]);
+	TimelineInterval.group(computation, session);
+	recordProcessDependency(session, ownedDependency(computation), pid);
+	return computation;
+}
+function isObservationReplayable(
+	prototype: ExecPrototype,
+	dependencyCertificate: DynamicDependencyCertificate,
+	observation: Pick<ExecutionObservation, "streamMetadataObserved" | "outputStatusFlags">,
+	observedProcessMs: number,
+	exit: ProcessResultRecord["exit"],
+): boolean {
+	return certificateReplayable(
+		{
+			prototype,
+			dependencyCertificate,
+			result: {
+				replayProfile: "buffered_noninteractive",
+				streamMetadataObserved: observation.streamMetadataObserved,
+				...(observation.outputStatusFlags ? { outputStatusFlags: observation.outputStatusFlags } : {}),
+				observedProcessMs,
+				journal: [],
+				exit,
+			},
+		},
+		acceptedReplayTaints(),
+	);
 }
 function captureSessionInterval(session: ActiveSession): Promise<WorkspaceTransactionDelta> {
 	return (session.sealing.capture ??= Promise.resolve(session.sealing.transaction)

@@ -707,27 +707,6 @@ export class FilesystemReadView {
 		});
 		return entries;
 	}
-	async readDirectory(target: string): Promise<FileHandle> {
-		if (this.ambient)
-			return fs
-				.open(target, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOATIME)
-				.catch((error) => {
-					if (error.code !== "EPERM") throw error;
-					return fs.open(target, constants.O_RDONLY | constants.O_DIRECTORY);
-				});
-		let descriptor: number;
-		try {
-			descriptor = this.open(target, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOATIME);
-		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code !== "EPERM") throw error;
-			descriptor = this.open(target, constants.O_RDONLY | constants.O_DIRECTORY);
-		}
-		try {
-			return await fs.open(`/proc/self/fd/${descriptor}`, constants.O_RDONLY | constants.O_DIRECTORY);
-		} finally {
-			closeSync(descriptor);
-		}
-	}
 	/** Observe lookup ancestors by default; explicit roots also include mounts below them. */
 	async verify(targets?: Iterable<string>): Promise<void> {
 		if (this.ambient) return;

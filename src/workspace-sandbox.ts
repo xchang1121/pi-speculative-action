@@ -546,184 +546,149 @@ export async function captureWorkspaceContent(
 		previous && previous.capturedBytes !== undefined
 			? LayeredMap.diffKeys(previous.snapshot.entries, snapshot.entries)
 			: undefined;
-	if (diffKeys !== undefined && previous) {
-		const files = LayeredMap.fork(previous.files);
-		let unresolvedCount = prevUnresolved;
-		const touched = new Set<string>(diffKeys);
-		if (!lazy && unresolvedCount > 0) {
-			for (const [key, value] of previous.files) if (!value) touched.add(key);
+	const incremental = diffKeys !== undefined && previous !== undefined;
+	const files: Map<string, FileContentVersion | undefined> | LayeredMap<string, FileContentVersion | undefined> =
+		incremental ? LayeredMap.fork(previous.files) : new Map();
+	let unresolvedCount = incremental ? prevUnresolved : 0;
+	let capturedBytes = incremental ? previous.capturedBytes! : 0;
+	let reservedBytes = capturedBytes;
+	const touched: Iterable<string> = incremental
+		? (() => {
+				const keys = new Set<string>(diffKeys);
+				if (!lazy && unresolvedCount > 0) for (const [key, value] of previous.files) if (!value) keys.add(key);
+				return keys;
+			})()
+		: snapshot.entries.keys();
+	const accountSize = (
+		relative: string,
+		entry: WorkspaceStructureEntry | undefined,
+		content: FileContentVersion | undefined,
+		wasBaseline: boolean,
+	): number => {
+		if (!entry || entry.kind !== "file") return 0;
+		if (wasBaseline) return options.baselineMemory?.(relative) ?? 0;
+		return options.memory ? (content ? contentMemory(content.content) : 0) : content ? entry.size : 0;
+	};
+	const setFile = (relative: string, value: FileContentVersion | undefined | "delete", prevWasUnresolved: boolean) => {
+		if (value === "delete") {
+			files.delete(relative);
+			if (prevWasUnresolved) unresolvedCount--;
+		} else if (value) {
+			files.set(relative, value);
+			if (prevWasUnresolved) unresolvedCount--;
+		} else {
+			files.set(relative, undefined);
+			if (!prevWasUnresolved) unresolvedCount++;
 		}
-		let capturedBytes = previous.capturedBytes!;
-		const accountSize = (relative: string, entry: WorkspaceStructureEntry | undefined, content: FileContentVersion | undefined, wasBaseline: boolean): number => {
-			if (!entry || entry.kind !== "file") return 0;
-			if (wasBaseline) return options.baselineMemory?.(relative) ?? 0;
-			if (options.memory) return content ? contentMemory(content.content) : 0;
-			return content ? entry.size : 0;
-		};
-		const setFile = (relative: string, value: FileContentVersion | undefined | "delete", prevWasUnresolved: boolean) => {
-			if (value === "delete") {
-				files.delete(relative);
-				if (prevWasUnresolved) unresolvedCount--;
-			} else if (value) {
-				files.set(relative, value);
-				if (prevWasUnresolved) unresolvedCount--;
-			} else {
-				files.set(relative, undefined);
-				if (!prevWasUnresolved) unresolvedCount++;
-			}
-		};
-		const toRead: {
-			readonly relative: string;
-			readonly entry: Extract<WorkspaceStructureEntry, { kind: "file" }>;
-			readonly prevBytes: number;
-			readonly prevWasUnresolved: boolean;
-		}[] = [];
-		for (const relative of touched) {
-			options.signal?.throwIfAborted();
-			const prevEntry = previous.snapshot.entries.get(relative);
-			const prevHadKey = previous.files.has(relative);
-			const prevContent = previous.files.get(relative);
-			const prevWasUnresolved = prevHadKey && !prevContent;
-			const prevBytes = accountSize(relative, prevEntry, prevContent, Boolean(prevEntry?.kind === "file" && !prevHadKey));
-			const entry = snapshot.entries.get(relative);
-			if (!entry || entry.kind !== "file") {
+	};
+	const toRead: {
+		readonly relative: string;
+		readonly entry: Extract<WorkspaceStructureEntry, { kind: "file" }>;
+		readonly prevBytes: number;
+		readonly prevWasUnresolved: boolean;
+	}[] = [];
+	for (const relative of touched) {
+		options.signal?.throwIfAborted();
+		const prevEntry = incremental ? previous.snapshot.entries.get(relative) : undefined;
+		const prevHadKey = incremental && previous.files.has(relative);
+		const prevContent = incremental ? previous.files.get(relative) : undefined;
+		const prevWasUnresolved = prevHadKey && !prevContent;
+		const prevBytes = incremental
+			? accountSize(relative, prevEntry, prevContent, Boolean(prevEntry?.kind === "file" && !prevHadKey))
+			: 0;
+		const entry = snapshot.entries.get(relative);
+		if (!entry || entry.kind !== "file") {
+			if (incremental) {
 				capturedBytes -= prevBytes;
+				reservedBytes -= prevBytes;
 				setFile(relative, "delete", prevWasUnresolved);
+			}
+			continue;
+		}
+		if (
+			!(previous?.files.has(relative) ?? false) &&
+			options.baseline &&
+			sameStructureEntry(entry, options.baseline.entries.get(relative), "change")
+		) {
+			const nextBytes = options.baselineMemory?.(relative) ?? 0;
+			capturedBytes += nextBytes - prevBytes;
+			reservedBytes += nextBytes - prevBytes;
+			if (capturedBytes > options.maxBytes) throw new Error("workspace transaction after-state exceeds capture limit");
+			if (incremental) setFile(relative, "delete", prevWasUnresolved);
+			continue;
+		}
+		const prior = options.reuse?.(relative, entry);
+		if (
+			prior &&
+			statChangeDigest(prior.stat) === entry.changeDigest &&
+			entry.size <= (options.maxFileBytes ?? Infinity)
+		) {
+			const nextBytes = options.memory ? contentMemory(prior.content) : entry.size;
+			if (capturedBytes - prevBytes + nextBytes > options.maxBytes) {
+				if (options.required) throw new Error("workspace transaction after-state exceeds capture limit");
+				capturedBytes -= prevBytes;
+				reservedBytes -= prevBytes;
+				setFile(relative, undefined, prevWasUnresolved);
 				continue;
 			}
-			if (
-				!prevHadKey &&
-				options.baseline &&
-				sameStructureEntry(entry, options.baseline.entries.get(relative), "change")
-			) {
-				const nextBytes = options.baselineMemory?.(relative) ?? 0;
-				capturedBytes += nextBytes - prevBytes;
-				if (capturedBytes > options.maxBytes) throw new Error("workspace transaction after-state exceeds capture limit");
-				setFile(relative, "delete", prevWasUnresolved);
-				continue;
-			}
-			const prior = options.reuse?.(relative, entry);
-			if (
-				prior &&
-				statChangeDigest(prior.stat) === entry.changeDigest &&
-				entry.size <= (options.maxFileBytes ?? Infinity)
-			) {
-				const nextBytes = options.memory ? contentMemory(prior.content) : entry.size;
+			capturedBytes += nextBytes - prevBytes;
+			reservedBytes += nextBytes - prevBytes;
+			setFile(relative, prior, prevWasUnresolved);
+			continue;
+		}
+		if (lazy) {
+			capturedBytes -= prevBytes;
+			reservedBytes -= prevBytes;
+			setFile(relative, undefined, prevWasUnresolved);
+			continue;
+		}
+		if (
+			entry.size > (options.maxFileBytes ?? Infinity) ||
+			(!options.memory && reservedBytes - prevBytes + entry.size > options.maxBytes)
+		) {
+			if (options.required) throw new Error("workspace transaction after-state exceeds capture limit");
+			capturedBytes -= prevBytes;
+			reservedBytes -= prevBytes;
+			setFile(relative, undefined, prevWasUnresolved);
+			continue;
+		}
+		if (!options.memory) reservedBytes += entry.size - prevBytes;
+		toRead.push({ relative, entry, prevBytes, prevWasUnresolved });
+	}
+	if (toRead.length > 0) {
+		await mapFilesystem(
+			toRead,
+			async ({ relative, entry, prevBytes, prevWasUnresolved }) => {
+				options.signal?.throwIfAborted();
+				let content: FileContentVersion | undefined;
+				try {
+					content = await read(relative, entry);
+				} catch (error) {
+					if (options.required || !(isMissing(error) || error instanceof FilesystemCaptureChangedError)) throw error;
+				}
+				if (content && statChangeDigest(content.stat) !== entry.changeDigest) {
+					if (options.required) throw new Error(`workspace file version changed: ${relative}`);
+					content = undefined;
+				}
+				const nextBytes = options.memory ? (content ? contentMemory(content.content) : 0) : content ? entry.size : 0;
 				if (capturedBytes - prevBytes + nextBytes > options.maxBytes) {
 					if (options.required) throw new Error("workspace transaction after-state exceeds capture limit");
-					capturedBytes -= prevBytes;
-					setFile(relative, undefined, prevWasUnresolved);
-					continue;
-				}
-				capturedBytes += nextBytes - prevBytes;
-				setFile(relative, prior, prevWasUnresolved);
-				continue;
-			}
-			if (lazy) {
-				capturedBytes -= prevBytes;
-				setFile(relative, undefined, prevWasUnresolved);
-				continue;
-			}
-			if (entry.size > (options.maxFileBytes ?? Infinity) || (!options.memory && capturedBytes - prevBytes + entry.size > options.maxBytes)) {
-				if (options.required) throw new Error("workspace transaction after-state exceeds capture limit");
-				capturedBytes -= prevBytes;
-				setFile(relative, undefined, prevWasUnresolved);
-				continue;
-			}
-			toRead.push({ relative, entry, prevBytes, prevWasUnresolved });
-		}
-		if (toRead.length > 0) {
-			await mapFilesystem(
-				toRead,
-				async ({ relative, entry, prevBytes, prevWasUnresolved }) => {
-					options.signal?.throwIfAborted();
-					let content: FileContentVersion | undefined;
-					try {
-						content = await read(relative, entry);
-					} catch (error) {
-						if (options.required || !(isMissing(error) || error instanceof FilesystemCaptureChangedError)) throw error;
-					}
-					if (content && statChangeDigest(content.stat) !== entry.changeDigest) {
-						if (options.required) throw new Error(`workspace file version changed: ${relative}`);
-						content = undefined;
-					}
-					const nextBytes = options.memory ? (content ? contentMemory(content.content) : 0) : content ? entry.size : 0;
-					if (capturedBytes - prevBytes + nextBytes > options.maxBytes) {
-						if (options.required) throw new Error("workspace transaction after-state exceeds capture limit");
-						content = undefined;
-						capturedBytes -= prevBytes;
-					} else {
-						capturedBytes += nextBytes - prevBytes;
-					}
-					setFile(relative, content, prevWasUnresolved);
-				},
-				options.signal,
-			);
-		}
-		return { snapshot, files: files.compact(), unresolvedCount, capturedBytes: Math.max(0, capturedBytes) };
-	}
-	const files = new Map<string, FileContentVersion | undefined>();
-	let unresolvedCount = 0;
-	let capturedBytes = 0;
-	let remaining = options.maxBytes;
-	await mapFilesystem(
-		[...snapshot.entries],
-		async ([relative, entry]) => {
-			options.signal?.throwIfAborted();
-			if (entry.kind !== "file") return;
-			if (
-				!previous?.files.has(relative) &&
-				options.baseline &&
-				sameStructureEntry(entry, options.baseline.entries.get(relative), "change")
-			) {
-				const bBytes = options.baselineMemory?.(relative) ?? 0;
-				remaining -= bBytes;
-				capturedBytes += bBytes;
-				if (remaining < 0) throw new Error("workspace transaction after-state exceeds capture limit");
-				return;
-			}
-			const prior = options.reuse?.(relative, entry);
-			if (lazy && !prior) {
-				files.set(relative, undefined);
-				unresolvedCount++;
-				return;
-			}
-			if (entry.size > (options.maxFileBytes ?? Infinity) || (!options.memory && entry.size > remaining)) {
-				if (options.required) throw new Error("workspace transaction after-state exceeds capture limit");
-				files.set(relative, undefined);
-				unresolvedCount++;
-				return;
-			}
-			if (!options.memory) {
-				remaining -= entry.size;
-				capturedBytes += entry.size;
-			}
-			let content: FileContentVersion | undefined;
-			try {
-				content = prior ?? (await read(relative, entry));
-			} catch (error) {
-				if (options.required || !(isMissing(error) || error instanceof FilesystemCaptureChangedError)) throw error;
-			}
-			if (content && statChangeDigest(content.stat) !== entry.changeDigest) {
-				if (options.required) throw new Error(`workspace file version changed: ${relative}`);
-				content = undefined;
-			}
-			if (options.memory && content) {
-				const cBytes = contentMemory(content.content);
-				remaining -= cBytes;
-				capturedBytes += cBytes;
-				if (remaining < 0) {
-					if (options.required) throw new Error("workspace transaction after-state exceeds capture limit");
 					content = undefined;
-					capturedBytes -= cBytes;
+					capturedBytes -= prevBytes;
+				} else {
+					capturedBytes += nextBytes - prevBytes;
 				}
-			}
-			files.set(relative, content);
-			if (!content) unresolvedCount++;
-		},
-		options.signal,
-	);
-	return { snapshot, files, unresolvedCount, capturedBytes };
+				setFile(relative, content, prevWasUnresolved);
+			},
+			options.signal,
+		);
+	}
+	return {
+		snapshot,
+		files: files instanceof LayeredMap ? files.compact() : files,
+		unresolvedCount,
+		capturedBytes: Math.max(0, capturedBytes),
+	};
 }
 export interface FilesystemVersionSource {
 	readonly watch: (roots: readonly string[]) => void;
@@ -9408,6 +9373,13 @@ async function createWorkspaceTransactionDriver(
 				},
 			},
 		);
+	const isUntouchedThinkfsBaseline = (snapshot: WorkspaceStructureSnapshot | undefined, resource: string): boolean =>
+		Boolean(
+			workspace.thinkfsBaseline &&
+				snapshot &&
+				!workspace.baselineFrontier.has(resource) &&
+				!isThinkfsSnapshotTouched(snapshot, resource),
+		);
 	const readVersion = async (
 		original: WorkspaceContentSnapshot,
 		resource: string,
@@ -9415,13 +9387,7 @@ async function createWorkspaceTransactionDriver(
 		retainIn?: Map<string, VerifiedVersionEntry>,
 		fenced = false,
 	): Promise<RegularFileState | undefined> => {
-		if (
-			!current &&
-			workspace.thinkfsBaseline &&
-			!original.files.has(resource) &&
-			!workspace.baselineFrontier.has(resource) &&
-			!isThinkfsSnapshotTouched(original.snapshot, resource)
-		)
+		if (!current && !original.files.has(resource) && isUntouchedThinkfsBaseline(original.snapshot, resource))
 			return workspace.readBase(resource);
 		const entry = original.snapshot.entries.get(resource);
 		if (entry?.kind !== "file") return;
@@ -9481,16 +9447,9 @@ async function createWorkspaceTransactionDriver(
 			if (capture.racing.includes(resource)) throw new Error("workspace transaction input is unavailable");
 			return { kind: "deferred" as const, entry };
 		};
-		const isUntouchedThinkfsBaseline = (resource: string): boolean =>
-			Boolean(
-				workspace.thinkfsBaseline &&
-					capture.before &&
-					!workspace.baselineFrontier.has(resource) &&
-					!isThinkfsSnapshotTouched(capture.before, resource),
-			);
 		const input = async (resource: string, maxBytes = Infinity) => {
 			assertAvailable();
-			if (isUntouchedThinkfsBaseline(resource)) return (await workspace.readBase(resource, maxBytes))?.content;
+			if (isUntouchedThinkfsBaseline(capture.before, resource)) return (await workspace.readBase(resource, maxBytes))?.content;
 			const ref = resolveTransactionFile(resource);
 			if (!ref) return undefined;
 			if (ref.entry.size > maxBytes) throw new Error("workspace transaction input exceeds capture limit");
@@ -9498,7 +9457,7 @@ async function createWorkspaceTransactionDriver(
 		};
 		const inputEntry = async (resource: string, options?: { readonly listed?: boolean }): Promise<WorkspaceStructureEntry | undefined> => {
 			assertAvailable();
-			if (isUntouchedThinkfsBaseline(resource)) {
+			if (isUntouchedThinkfsBaseline(capture.before, resource)) {
 				const proven = await proveThinkfsBaselineEntry(
 					workspace.thinkfsBaseline!.generation,
 					workspace.thinkfsBaseline!.cache,
@@ -9513,7 +9472,7 @@ async function createWorkspaceTransactionDriver(
 		};
 		const inputDigest = async (resource: string): Promise<Sha256Digest | undefined> => {
 			assertAvailable();
-			if (isUntouchedThinkfsBaseline(resource)) {
+			if (isUntouchedThinkfsBaseline(capture.before, resource)) {
 				return proveThinkfsBaselineDigest(workspace.thinkfsBaseline!.generation, workspace.thinkfsBaseline!.cache, resource);
 			}
 			const ref = resolveTransactionFile(resource);
@@ -10648,6 +10607,32 @@ function assertLowerHardlinkPreserved(
 	)
 		throw new Error(`lower_hardlink_mutation:${resource}`);
 }
+function pruneMissingDirectoryEntries(
+	entries: LayeredMap<string, WorkspaceStructureEntry>,
+	listings: ReadonlyMap<string, ReadonlySet<string>>,
+	baseline: WorkspaceStructureSnapshot,
+	preserveHardlinks: boolean,
+	recordAliasImpact: (entry: WorkspaceStructureEntry | undefined) => void,
+	prefixes?: readonly string[],
+	onDeleted?: (name: string) => void,
+): boolean {
+	let deleted = false;
+	for (const name of entries.keys()) {
+		if (prefixes?.length && !prefixes.some((p) => !p || name.startsWith(p))) continue;
+		for (let current = name; current; current = path.dirname(current).replace(/^\.$/, "")) {
+			const names = listings.get(path.dirname(current).replace(/^\.$/, ""));
+			if (names && !names.has(path.basename(current))) {
+				assertLowerHardlinkPreserved(preserveHardlinks, name, baseline.entries.get(name));
+				recordAliasImpact(entries.get(name));
+				entries.delete(name);
+				onDeleted?.(name);
+				deleted = true;
+				break;
+			}
+		}
+	}
+	return deleted;
+}
 /** Changed upper objects select the merged paths to read; actual directory names
  * decide visibility without a second implementation of OverlayFS whiteouts. */
 function createOverlayStructureCapture(
@@ -10783,20 +10768,9 @@ function createOverlayStructureCapture(
 			if (entry) entries.set(resource, entry);
 			else entries.delete(resource);
 		});
-		let hasDeletions = false;
-		if (dirListingsChanged) {
-			for (const name of entries.keys())
-				for (let current = name; current; current = path.dirname(current).replace(/^\.$/, "")) {
-					const names = listings.get(path.dirname(current).replace(/^\.$/, ""));
-					if (names && !names.has(path.basename(current))) {
-						assertLowerHardlinkPreserved(preserveHardlinks, name, baseline.entries.get(name));
-						recordAliasImpact(entries.get(name));
-						entries.delete(name);
-						hasDeletions = true;
-						break;
-					}
-				}
-		}
+		const hasDeletions = dirListingsChanged
+			? pruneMissingDirectoryEntries(entries, listings, baseline, preserveHardlinks, recordAliasImpact)
+			: false;
 		await refreshTouchedSiblingAliases(sandboxRoot, entries, refresh, touchedObjects);
 		const compacted = entries.compact();
 		const complete = base.complete && compacted.size - 1 <= speculativeConfig().filesystem.maxTreeEntries;
@@ -10921,21 +10895,18 @@ function createThinkfsStructureCapture(
 				else entries.delete(resource);
 			});
 			if (fullPrune || removedDirs.size > 0) {
-				const prefixes = [...removedDirs].map((dir) => (dir ? `${dir}${path.sep}` : ""));
-				for (const name of entries.keys()) {
-					if (!fullPrune && prefixes.length > 0 && !prefixes.some((p) => !p || name.startsWith(p))) continue;
-					for (let current = name; current; current = path.dirname(current).replace(/^\.$/, "")) {
-						const listing = listings.get(path.dirname(current).replace(/^\.$/, ""));
-						if (listing && !listing.has(path.basename(current))) {
-							assertLowerHardlinkPreserved(preserveHardlinks, name, baseline.entries.get(name));
-							newlyTouched.add(name);
-							recordAliasImpact(entries.get(name));
-							entries.delete(name);
-							listings.delete(name);
-							break;
-						}
-					}
-				}
+				pruneMissingDirectoryEntries(
+					entries,
+					listings,
+					baseline,
+					preserveHardlinks,
+					recordAliasImpact,
+					fullPrune ? undefined : [...removedDirs].map((dir) => (dir ? `${dir}${path.sep}` : "")),
+					(name) => {
+						newlyTouched.add(name);
+						listings.delete(name);
+					},
+				);
 			}
 			await refreshTouchedSiblingAliases(sandboxRoot, entries, refresh, touchedObjects, (name) => newlyTouched.add(name));
 			const compacted = entries.compact();
