@@ -406,6 +406,7 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 												onUnadoptable: context.onUnadoptable,
 												onActorWait: context.onActorWait,
 												onExternalReleased: context.onExternalReleased,
+												onRetryAfterDelivery: context.onRetryAfterDelivery,
 												onConsumerRefs: context.onConsumerRefs,
 												onProcessTiming: context.onProcessTiming,
 												onStaleMetadata:

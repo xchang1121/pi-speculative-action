@@ -856,6 +856,9 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 										if (entry.controller.signal.aborted) this.finishRunning(entry);
 									});
 								},
+								onRetryAfterDelivery: () => {
+									if (!parent && !entry.handles.size && !entry.pins && !entry.externalRefs) controller.abort();
+								},
 								onConsumerRefs: (count) => {
 									entry.externalRefs = count;
 									if (count === 0) this.releaseUnreferenced(entry);

@@ -1145,48 +1145,46 @@ test("retireCommand wakes in-flight waiters and stops joining unstable commands 
 			sealed: otherCert,
 		}),
 	).toBe(true);
-	// Start an in-flight producer for the flaky command, then join it from a second consumer.
-	const prodA = await registry.acquire({
-		key: flakyKey,
-		scope,
-		lookup: async () => undefined,
+	const request = () => ({
+		key: flakyKey, scope, lookup: async () => undefined,
 		producer: { ownership: new ProcessHandoffOwnership(), executablePath: "/bin/tool", commandKey: flakyCmd },
 	});
-	if (prodA.kind !== "work") throw new Error("expected initial producer work");
-	let stable = true;
-	const waitingB = registry.acquire({
-		key: flakyKey,
-		scope,
-		join: () => stable,
-		lookup: async () => undefined,
-		producer: { ownership: new ProcessHandoffOwnership(), executablePath: "/bin/tool", commandKey: flakyCmd },
-	});
-	// Turning the command unstable must immediately release the waiter into real execution without breaking prodA.
-	await new Promise((resolve) => setTimeout(resolve, 10));
-	stable = false;
-	registry.retireCommand(flakyCmd);
-	const acquiredB = await waitingB;
-	expect(acquiredB.kind).toBe("work");
-	expect(registry.complete(flakyKey, prodA.work)).toBe(true);
-	if (acquiredB.kind === "work") expect(registry.complete(flakyKey, acquiredB.work)).toBe(true);
+	for (const delivered of [false, true]) {
+		const producer = await registry.acquire(request());
+		if (producer.kind !== "work") throw new Error("expected initial producer work");
+		const joined = Promise.withResolvers<void>();
+		registry.observeRunning(flakyKey, producer.work, async () => {
+			joined.resolve();
+			return true;
+		});
+		const owner = new AbortController();
+		let stable = true;
+		const waiter = registry.acquire({
+			...request(), signal: owner.signal, join: () => stable,
+			onRetryAfterDelivery: () => owner.abort(),
+		});
+		await joined.promise;
+		if (delivered) {
+			registry.delivered(producer.work);
+			expect(registry.complete(flakyKey, producer.work)).toBe(true);
+			await expect(waiter).rejects.toMatchObject({ name: "AbortError" });
+			expect(owner.signal.aborted).toBe(true);
+			expect(registry.mayHaveCommand(flakyCmd, "/bin/tool")).toBe(false);
+		} else {
+			stable = false;
+			registry.retireCommand(flakyCmd);
+			const acquired = await waiter;
+			expect(acquired.kind).toBe("work");
+			expect(registry.complete(flakyKey, producer.work)).toBe(true);
+			if (acquired.kind === "work") expect(registry.complete(flakyKey, acquired.work)).toBe(true);
+		}
+	}
 	// Unrelated command under the same executable remains intact in memory.
 	expect(registry.mayHaveCommand(otherCmd, "/bin/tool", true)).toBe(true);
 	// A subsequent caller with stable=false proceeds directly to work without waiting on a running producer.
-	const prodC = await registry.acquire({
-		key: flakyKey,
-		scope,
-		join: () => false,
-		lookup: async () => undefined,
-		producer: { ownership: new ProcessHandoffOwnership(), executablePath: "/bin/tool", commandKey: flakyCmd },
-	});
+	const prodC = await registry.acquire({ ...request(), join: false });
 	if (prodC.kind !== "work") throw new Error("expected producer C");
-	const directD = await registry.acquire({
-		key: flakyKey,
-		scope,
-		join: () => false,
-		lookup: async () => undefined,
-		producer: { ownership: new ProcessHandoffOwnership(), executablePath: "/bin/tool", commandKey: flakyCmd },
-	});
+	const directD = await registry.acquire({ ...request(), join: false });
 	expect(directD.kind).toBe("work");
 	expect(directD.joined).toBe(false);
 	expect(registry.complete(flakyKey, prodC.work)).toBe(true);

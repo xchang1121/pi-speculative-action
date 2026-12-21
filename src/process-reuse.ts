@@ -1923,6 +1923,7 @@ interface AcquireOptions<Plan> extends HandoffKeys {
 	readonly join?: boolean | (() => boolean);
 	readonly boostedWait?: boolean | (() => boolean);
 	readonly excludeHandoff?: (handoff: ProcessHandoff) => boolean;
+	readonly onRetryAfterDelivery?: () => void;
 	readonly producer?: ProcessProducer;
 }
 /** Owns completed process evidence and pending producers. */
@@ -2146,7 +2147,7 @@ export class ProcessHandoffRegistry<Invocation = never> {
 	>({ scope, producer, ...request }: AcquireOptions<Plan>): Promise<ProcessHandoffAcquisition<Plan>> {
 		scope = snapshotExecutionScope(scope);
 		const waits: {
-			readonly handoff: ProcessHandoff;
+			readonly handoff: HandoffRecord;
 			readonly interval: TimelineInterval;
 		}[] = [];
 		const consideredIds = new Set<Sha256Digest>();
@@ -2258,13 +2259,18 @@ export class ProcessHandoffRegistry<Invocation = never> {
 							return record.state.status === "running" || (!producer && Boolean(record.ownership.pendingWhole));
 						});
 				if (!eligible.length) {
-					if (producer)
-						return {
-							kind: "work",
-							work: this.begin({ ...request, scope }, producer),
-							joined: waits.length > 0,
-						};
-					break;
+					if (!producer) break;
+					if (request.onRetryAfterDelivery && waits.some(({ handoff }) =>
+						handoff.delivered && handoff.key === request.key && sameScope(handoff.scope, scope),
+					)) {
+						request.onRetryAfterDelivery();
+						request.signal?.throwIfAborted();
+					}
+					return {
+						kind: "work",
+						work: this.begin({ ...request, scope }, producer),
+						joined: waits.length > 0,
+					};
 				}
 				const boostedWait = typeof request.boostedWait === "function" ? request.boostedWait() : request.boostedWait === true;
 				await Promise.allSettled(
@@ -2401,6 +2407,11 @@ export class ProcessHandoffRegistry<Invocation = never> {
 		if (handoff) throw new Error("process handoff has no complete owned result");
 		return false;
 	}
+	/** Delivery closes a demand, never grants replay authority. */
+	delivered(handoff: ProcessHandoff): void {
+		const record = this.executions.get(handoff);
+		if (record) record.delivered = true;
+	}
 	complete(key: Sha256Digest, handoff: ProcessHandoff, result?: HandoffResult): boolean {
 		const record = this.record(key, handoff);
 		if (!record || record.state.status !== "running") return false;
@@ -2483,6 +2494,7 @@ export class ProcessHandoffRegistry<Invocation = never> {
 			state: { status: "running" } as HandoffState,
 			controller,
 			signal: controller.signal as AbortSignal,
+			delivered: false,
 			borrowers: 0,
 			binding: undefined as ProcessExecutionBinding | undefined,
 			get advance(): ProcessHandoff["advance"] {

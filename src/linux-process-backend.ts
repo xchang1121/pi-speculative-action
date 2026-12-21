@@ -2128,6 +2128,8 @@ export class LinuxProcessReuseBackend {
 			}
 			};
 			if (output && !request.signal?.aborted && !this.disposal) {
+				const delivered = prototype && reservations.get(prototype);
+				if (delivered && output.code !== null && !output.signal) this.handoffs.delivered(delivered.work);
 				lifetime.defer(channel?.retain());
 				const publication = lifetime.move();
 				void this.actorPublications.track(
@@ -2236,10 +2238,7 @@ export class LinuxProcessReuseBackend {
 			: undefined;
 	}
 	async open(
-		input: Pick<
-			ExecutionResourceContext,
-			"onOperationAdopted" | "acceptOperationScope" | "onUnadoptable" | "onActorWait" | "onExternalReleased" | "onConsumerRefs" | "onProcessTiming"
-		> & {
+		input: Omit<ExecutionResourceContext, "inputs" | "onInputSource"> & {
 			readonly adoptable?: boolean;
 			readonly inputs?: ResourceObjectInputs;
 			readonly takeInputs?: () => ResourceObjectInputs | undefined;
@@ -2925,6 +2924,7 @@ export class LinuxProcessReuseBackend {
 			preparation: undefined as TimelineDependency | undefined,
 			incompleteReasons: new Set<string>(),
 			onUnadoptable: input.onUnadoptable,
+			onRetryAfterDelivery: input.onRetryAfterDelivery,
 			onProcessTiming: input.onProcessTiming,
 			probes: new SessionProbes(),
 			onActorWait: input.onActorWait,
@@ -3344,6 +3344,7 @@ export class LinuxProcessReuseBackend {
 						signal,
 						scope: session.scope,
 						join: isStable,
+						onRetryAfterDelivery: outlet ? session.onRetryAfterDelivery : undefined,
 						boostedWait: () => session.boostedHandoffWaiters > 0 || isForegroundPriority(),
 						producer: {
 							ownership: session.ownership,
