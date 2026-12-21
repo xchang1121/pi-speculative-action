@@ -2,8 +2,6 @@ import { execHostText, sha256Digest } from "../src/primitives.ts";
 import { ThinkfsCapabilityRegistry, ThinkfsStoreManager } from "../src/thinkfs-fuse.ts";
 import {
 	directoryEntriesDigest,
-	workspaceInputDigest,
-	workspaceInputEntry,
 	WorkspaceSandboxService,
 } from "../src/workspace-sandbox.ts";
 import { onExit } from "./async.ts";
@@ -208,7 +206,7 @@ describe("ThinkFS FUSE + identity-blocks fallback driver", () => {
 					const delta = await tx.finish();
 					expect(delta.complete).toBe(true);
 					if (!delta.complete) throw new Error(delta.reason);
-					const dirEntry = await workspaceInputEntry(delta.before, "dir", { listed: true });
+					const dirEntry = await delta.before.entry("dir", { listed: true });
 					expect(dirEntry?.kind).toBe("directory");
 					if (dirEntry?.kind === "directory") {
 						const typeEntry = (name: string, kind: "file" | "symlink") => ({
@@ -227,9 +225,9 @@ describe("ThinkFS FUSE + identity-blocks fallback driver", () => {
 						]);
 						expect(dirEntry.entriesDigest).toBe(expectedDirDigest);
 					}
-					expect(await workspaceInputDigest(delta.before, "dir/y.txt")).toBe(sha256Digest("1111"));
-					expect(await workspaceInputEntry(delta.before, "dir/z.txt", { listed: false })).toBeUndefined();
-					await expect(workspaceInputEntry(delta.before, "dir/escape/leaf", { listed: false })).rejects.toThrow(
+					expect(await delta.before.digest("dir/y.txt")).toBe(sha256Digest("1111"));
+					expect(await delta.before.entry("dir/z.txt", { listed: false })).toBeUndefined();
+					await expect(delta.before.entry("dir/escape/leaf", { listed: false })).rejects.toThrow(
 						/symlink/,
 					);
 				} finally {

@@ -383,6 +383,7 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 										...workspaceOptions,
 										adoptable,
 										inputs,
+										tracksChanges: true,
 										cwd: sourceRoot,
 										driver: selected.driver,
 										signal: context.signal,

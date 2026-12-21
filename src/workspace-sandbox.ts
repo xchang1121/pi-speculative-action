@@ -310,15 +310,22 @@ export interface WorkspaceResolvedTarget {
 	readonly target: string;
 	readonly baselineLookups: readonly string[];
 }
+/** Opaque read-only reference to a transaction's starting workspace version. */
+export interface WorkspaceVersionView {
+	readonly root: string;
+	readonly entry: (
+		relative: string,
+		options?: { readonly listed?: boolean },
+	) => Promise<WorkspaceStructureEntry | undefined>;
+	readonly digest: (relative: string) => Promise<Sha256Digest | undefined>;
+	readonly version: (relative: string) => Promise<ContentVersion | undefined>;
+}
 export type WorkspaceTransactionDelta =
 	| {
 			readonly complete: true;
 			readonly observationOnly?: false;
-			readonly changes: readonly WorkspaceRegularDelta[];
-			readonly before: WorkspaceStructureSnapshot;
-			readonly after: WorkspaceStructureSnapshot;
-			/** Non-root relative paths whose structure entry differs between `before` and `after`. */
-			readonly structureChanges?: readonly string[];
+			readonly before: WorkspaceVersionView;
+			readonly effects: WorkspaceTransactionDiff;
 			/** Raw workspace-relative paths resolved through single-assignment created symlinks, with intermediate baseline symlinks. */
 			readonly resolvedTargets?: ReadonlyMap<string, WorkspaceResolvedTarget>;
 			/** Release retained immutable pre-image references once sealing/dependency capture completes. */
@@ -328,19 +335,15 @@ export type WorkspaceTransactionDelta =
 			readonly complete: true;
 			readonly observationOnly: true;
 			readonly hasWrites: boolean;
-			readonly changes: readonly [];
-			readonly before: WorkspaceStructureSnapshot;
-			readonly after: WorkspaceStructureSnapshot;
-			readonly structureChanges?: readonly [];
+			readonly before: WorkspaceVersionView;
+			readonly effects?: undefined;
 			readonly resolvedTargets?: ReadonlyMap<string, WorkspaceResolvedTarget>;
 			readonly release?: () => void;
 	  }
 	| {
 			readonly complete: false;
-			readonly changes: readonly WorkspaceRegularDelta[];
 			readonly reason: string;
-			readonly before?: WorkspaceStructureSnapshot;
-			readonly after?: WorkspaceStructureSnapshot;
+			readonly before?: WorkspaceVersionView;
 	  };
 /**
  * One mutation interval in a workspace. A driver may reject attribution when another interval
@@ -1777,31 +1780,6 @@ export interface SandboxWorkspaceObservation {
 interface WorkspaceObservation extends SandboxWorkspaceContext, SandboxWorkspaceObservation {
 	readonly readBase: (resource: string, maxBytes?: number) => Promise<RegularFileState | undefined>;
 }
-const workspaceVersions = new WeakMap<
-	WorkspaceStructureSnapshot,
-	(resource: string) => Promise<ContentVersion | undefined>
->();
-const workspaceDigests = new WeakMap<
-	WorkspaceStructureSnapshot,
-	(resource: string) => Promise<Sha256Digest | undefined>
->();
-const workspaceEntries = new WeakMap<
-	WorkspaceStructureSnapshot,
-	(resource: string, options?: { readonly listed?: boolean }) => Promise<WorkspaceStructureEntry | undefined>
->();
-/** The interval borrows its original version, including after a later writer replaces that name. */
-export const workspaceInputVersion = (snapshot: WorkspaceStructureSnapshot, resource: string) =>
-	workspaceVersions.get(snapshot)?.(resource);
-/** Content digest for a transaction input, reusing settled host file digests on live-lower overlays. */
-export const workspaceInputDigest = (snapshot: WorkspaceStructureSnapshot, resource: string) =>
-	workspaceDigests.get(snapshot)?.(resource);
-/** Structure entry for a transaction input, proving untouched ThinkFS baseline entries from `base-N@0`. */
-export const workspaceInputEntry = (
-	snapshot: WorkspaceStructureSnapshot,
-	resource: string,
-	options?: { readonly listed?: boolean },
-): Promise<WorkspaceStructureEntry | undefined> =>
-	workspaceEntries.get(snapshot)?.(resource, options) ?? Promise.resolve(snapshot.entries.get(resource));
 
 interface ThinkfsBaselineProofCache {
 	readonly original: ReadonlyMap<string, BigIntStats>;
@@ -2380,6 +2358,8 @@ export interface SandboxWorkspaceBranchOptions extends WorkspaceSandboxOptions {
 	readonly parentCheckpoint?: WorldCheckpoint;
 	/** An operation boundary may supply its complete input/effect delta, avoiding a second tree scan. */
 	readonly execute: (workspace: SandboxWorkspaceContext) => Promise<ToolSettlement | SandboxExecutionDelta>;
+	/** When true, `execute` manages its own workspace transaction fence and must return `{ output, changes }`. */
+	readonly tracksChanges?: boolean;
 	/** Optional backend metrics collected during execute/capture and sealed into the branch. */
 	readonly executionMetrics?: () => WorldExecutionMetrics;
 	/** Optional exact freshness proof captured by the operation-specific execution substrate. */
@@ -4371,21 +4351,26 @@ export class WorkspaceSandboxService {
 				async (workspace) => {
 					options.signal?.throwIfAborted();
 					const capturePre = () => captureSandboxStructure(workspace, true, options.signal);
-					const before = parent
-						? resolvedDriver.driver === "in_memory"
-							? await withRetainedFilesystemReadView(capturePre)
-							: await capturePre()
-						: workspace.initialStructure;
+					const before = options.tracksChanges
+						? undefined
+						: parent
+							? resolvedDriver.driver === "in_memory"
+								? await withRetainedFilesystemReadView(capturePre)
+								: await capturePre()
+							: workspace.initialStructure;
 					options.signal?.throwIfAborted();
 					const result = await options.execute(workspace);
 					options.signal?.throwIfAborted();
 					const finalizeCapture = async () => {
+						if (options.tracksChanges && !("output" in result)) {
+							throw new Error("self-tracked workspace execution omitted captured changes");
+						}
 						const captured =
 							"output" in result
 								? result
 								: {
 										output: result,
-										changes: await captureWorkspaceChanges(workspace, before),
+										changes: await captureWorkspaceChanges(workspace, before!),
 									};
 						const changes = ownSandboxChanges(captured.changes);
 						if (workspace.processCoverage) {
@@ -9037,6 +9022,7 @@ async function createWorkspaceTransactionDriver(
 		readonly owner?: string;
 		foreignOverlap: boolean;
 		readonly before?: WorkspaceStructureSnapshot;
+		beforeView?: WorkspaceVersionView;
 		readonly versions?: WorkspaceContentSnapshot;
 		readonly racing: readonly string[];
 		readonly startedAt: number;
@@ -9044,6 +9030,10 @@ async function createWorkspaceTransactionDriver(
 		readonly retainedVersions: Map<string, VerifiedVersionEntry>;
 	}
 	const { sandboxRoot } = workspace;
+	const projection = new ExecutionPathProjection({
+		sourceRoot: workspace.sourceRoot,
+		workspaceRoot: sandboxRoot,
+	});
 	// Discard the entire unaccepted snapshot if a name disappears or an observed object changes during capture.
 	const captureStructure = async (attempt = 1): Promise<WorkspaceStructureSnapshot> => {
 		const last = attempt >= speculativeConfig().filesystem.stabilityAttempts;
@@ -9383,9 +9373,12 @@ async function createWorkspaceTransactionDriver(
 				return digestOf(content);
 			};
 			if (capture.before) {
-				workspaceVersions.set(capture.before, input);
-				workspaceDigests.set(capture.before, inputDigest);
-				workspaceEntries.set(capture.before, inputEntry);
+				capture.beforeView = {
+					root: capture.before.root,
+					entry: inputEntry,
+					digest: inputDigest,
+					version: input,
+				};
 			}
 			active.add(capture);
 			return {
@@ -9441,20 +9434,18 @@ async function createWorkspaceTransactionDriver(
 		if (settled.reason !== undefined)
 			return {
 				complete: false,
-				changes: [],
 				reason: settled.reason,
-				before: settled.before,
+				...(capture.beforeView ? { before: capture.beforeView } : {}),
 			};
 		const { after, capturedAt } = settled;
 		const { paths, directories: changedDirs, symlinks: changedSymlinks, changed: structureChanges } =
 			settled.transitions;
 		const before = capture.before!;
+		const beforeView = capture.beforeView!;
 		const incomplete = (reason: string): WorkspaceTransactionDelta => ({
 			complete: false,
-			changes: [],
 			reason,
-			before,
-			after,
+			before: beforeView,
 		});
 		const racing = new Set(capture.racing);
 		const captureRegularDeltas = async (
@@ -9531,10 +9522,8 @@ async function createWorkspaceTransactionDriver(
 			changesList: readonly string[],
 		): WorkspaceTransactionDelta => ({
 			complete: true,
-			changes,
-			before,
-			after: resultAfter,
-			structureChanges: changesList,
+			before: beforeView,
+			effects: diffWorkspaceStructures(before, resultAfter, changes, projection, changesList),
 			...resolvedTargetField(),
 			release: () => capture.retainedVersions.clear(),
 		});
@@ -9542,10 +9531,7 @@ async function createWorkspaceTransactionDriver(
 			complete: true,
 			observationOnly: true,
 			hasWrites: true,
-			changes: [],
-			before,
-			after: before,
-			structureChanges: [],
+			before: beforeView,
 			...resolvedTargetField(),
 			release: () => capture.retainedVersions.clear(),
 		});

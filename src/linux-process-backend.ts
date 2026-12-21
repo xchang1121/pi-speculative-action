@@ -240,12 +240,13 @@ import type {
 	SandboxWorkspaceContext,
 	WorkspaceObservedAccess,
 	WorkspaceResolvedTarget,
-	WorkspaceStructureSnapshot,
+	WorkspaceStructureEntry,
 	WorkspaceRegularDelta,
 	WorkspaceTransactionCapture,
 	WorkspaceTransactionDelta,
 	WorkspaceTransactionDiff,
 	WorkspaceTransactionOwnership,
+	WorkspaceVersionView,
 } from "./workspace-sandbox.ts";
 import {
 	diffWorkspaceStructures,
@@ -256,9 +257,6 @@ import {
 	removeOwnedTree,
 	sandboxWorkspaceChanges,
 	snapshotDependency,
-	workspaceInputDigest,
-	workspaceInputEntry,
-	workspaceInputVersion,
 	WorkspaceSandboxService,
 	WorkspaceStructureCapture,
 } from "./workspace-sandbox.ts";
@@ -2505,6 +2503,8 @@ export class LinuxProcessReuseBackend {
 				)
 					return Promise.reject(new Error("process session execution boundary is already consumed"));
 				if (phase.kind === "idle") phase = { kind: "active", boundary: kind };
+				session.sealing.executions++;
+				releasePendingOutlet();
 				return session.lifecycle.admit(() =>
 					measureProcess(session, async () => {
 						session.signal?.throwIfAborted();
@@ -2630,10 +2630,16 @@ export class LinuxProcessReuseBackend {
 				(validating ??= inspectAdmission().finally(() => {
 					validating = undefined;
 				}));
+			const releasePendingOutlet = () => {
+				const pending = session.sealing.pendingOutlet;
+				session.sealing.pendingOutlet = undefined;
+				if (pending) this.handoffs.complete(pending.weakKey, pending.work);
+			};
 			const clearExecutionState = () => {
 				// Release execution-time trace journals, workspace snapshots, and walk caches once execution ends;
 				// post-seal validation only reads topLevelEvidence, incompleteReasons, sourceMounts, and hostReads.
 				takeInputs = undefined;
+				releasePendingOutlet();
 				session.metadata?.clear();
 				if (session.sealing.capture)
 					void session.sealing.capture.then((d) => {
@@ -2720,21 +2726,10 @@ export class LinuxProcessReuseBackend {
 								this.wakeBackgroundTurns();
 								await session.lifecycle.drain();
 								try {
-									publishPendingCertificates();
 									session.signal.throwIfAborted();
-									if (!session.kernelMountNs.reconciled) {
-										await reconcileNamespacePrivateWrites(session.processRoot, session.kernelMountNs.mounts);
-										session.kernelMountNs.reconciled = true;
-									}
-									const external = await privateCommits(
-										session,
-										session.sealing.privateSince ?? 0,
-										sessionWriters(session),
-									);
-									if (external.proof.kind === "incomplete")
-										throw new Error(`unrepresentable writes outside the workspace: ${external.proof.reason}`);
-									return [...(await sealSessionEvidence(session, external)), ...external.changes];
+									return await this.sealSessionEvidence(session);
 								} finally {
+									publishPendingCertificates();
 									try {
 										if (session.inputs && !session.signal.aborted) {
 											if (!publishBackgroundInputs(session.inputs))
@@ -3165,6 +3160,20 @@ export class LinuxProcessReuseBackend {
 			sealing: {
 				admission: { kind: "unverified" } as SessionAdmissionState,
 				transaction: undefined as Promise<WorkspaceTransactionCapture> | undefined,
+				executions: 0,
+				pendingOutlet: undefined as
+					| {
+							readonly weakKey: Sha256Digest;
+							readonly work: ProcessHandoff;
+							readonly commandKey: string;
+							readonly prototype: ExecPrototype;
+							readonly output: readonly { readonly fd: 1 | 2; readonly data: Buffer }[];
+							readonly exit: ProcessResultRecord["exit"];
+							readonly observation: ExecutionObservation;
+							readonly observedProcessMs: number;
+							readonly computation: TimelineInterval;
+					  }
+					| undefined,
 				capture: undefined as Promise<WorkspaceTransactionDelta> | undefined,
 				topLevelEvidence: undefined as DynamicDependencyCertificate | undefined,
 				dependencyOrigins: undefined as ReadonlyMap<string, string> | undefined,
@@ -3830,13 +3839,17 @@ export class LinuxProcessReuseBackend {
 				}
 				if (acquired.kind !== "work") throw new Error("process work reservation failed");
 				this.add(session, outlet ? "wholeCommandMisses" : "misses");
+				let handoffOwned = true;
 				try {
 					TimelineInterval.group(preparation, session);
 					recordProcessDependency(session, ownedDependency(preparation), domain?.pid);
 					const work = acquired.work;
 					const ready = await this.resolveReady();
 					const started = performance.now();
-					const transaction = await session.workspace.transactions.begin({ owner: session.token });
+					// Top-level outlet shares the session's enclosing transaction read-only; session.seal() owns finishing it.
+					const transaction = outlet
+						? await session.sealing.transaction!
+						: await session.workspace.transactions.begin({ owner: session.token });
 					let outcome: SpawnOutcome | undefined;
 					let reusable: boolean | undefined;
 					let transactionFinishing = false;
@@ -3864,20 +3877,23 @@ export class LinuxProcessReuseBackend {
 						const runHostSince = outlet
 							? (session.sealing.hostSince ?? session.hostProof.version())
 							: session.hostProof.version();
-						const privateBefore: PrivatePrestate = {
-							startedAt: Date.now(),
-							...(!session.kernelMountNs.reconciled ? { mounts: session.kernelMountNs.mounts } : {}),
-							...(await privateBranch(path.join(session.processRoot, "private"))),
-						};
-						privateBefore.versions = await session.privateStructure.captureVersions();
-						if (!session.kernelMountNs.reconciled) {
-							privateBefore.overlayVersions = new Map(
-								await Promise.all(
-									session.kernelMountNs.mounts
-										.filter((layer): layer is LivePrivateOverlay => layer.kind === "private")
-										.map(async (overlay) => [overlay, await overlay.structure.captureVersions()] as const),
-								),
-							);
+						let privateBefore: PrivatePrestate | undefined;
+						if (!outlet) {
+							privateBefore = {
+								startedAt: Date.now(),
+								...(!session.kernelMountNs.reconciled ? { mounts: session.kernelMountNs.mounts } : {}),
+								...(await privateBranch(path.join(session.processRoot, "private"))),
+							};
+							privateBefore.versions = await session.privateStructure.captureVersions();
+							if (!session.kernelMountNs.reconciled) {
+								privateBefore.overlayVersions = new Map(
+									await Promise.all(
+										session.kernelMountNs.mounts
+											.filter((layer): layer is LivePrivateOverlay => layer.kind === "private")
+											.map(async (overlay) => [overlay, await overlay.structure.captureVersions()] as const),
+									),
+								);
+							}
 						}
 						const image = session.projection.toLogical(executable);
 						const launchPath = request.imageSource ?? image;
@@ -4892,25 +4908,29 @@ export class LinuxProcessReuseBackend {
 										if (outlet && excludedWorkspaceWrite && session.invocation)
 											markSessionUnadoptable(session, `top_evidence:mutable:excluded_write:ownership:${excludedWorkspaceWrite}`);
 									}
-									const skipContent =
-										ownBlocking.length > 0 ||
-										Boolean(excludedWorkspaceWrite) ||
-										(outlet && !session.adoptable);
+									const skipContent = ownBlocking.length > 0 || Boolean(excludedWorkspaceWrite);
 									const owned = writerOwnership(session, [own, ...descendants]);
 									return owned && skipContent ? { ...owned, skipContent: true } : owned;
 								});
-							const captures = [transaction.finish(ownership, drainSignal), observing] as const;
-							const [delta, observation] = await Promise.all(captures).catch(async (error: unknown) => {
-								// Both captures own live workspace/trace resources until they settle.
-								stage = (await Promise.allSettled(captures))
-									.flatMap((result, index) =>
-										result.status === "rejected"
-											? [index === 0 ? "transaction_capture" : "trace_capture"]
-											: [],
-									)
-									.join("+");
-								throw error;
-							});
+							let delta: WorkspaceTransactionDelta | undefined;
+							let observation: ExecutionObservation;
+							if (outlet) {
+								await ownership();
+								observation = await observing;
+							} else {
+								const captures = [transaction.finish(ownership, drainSignal), observing] as const;
+								[delta, observation] = await Promise.all(captures).catch(async (error: unknown) => {
+									// Both captures own live workspace/trace resources until they settle.
+									stage = (await Promise.allSettled(captures))
+										.flatMap((result, index) =>
+											result.status === "rejected"
+												? [index === 0 ? "transaction_capture" : "trace_capture"]
+												: [],
+										)
+										.join("+");
+									throw error;
+								});
+							}
 							try {
 							own.pids ??= observation.pids;
 							own.closedPids ??= closedWriterPids(observation);
@@ -4927,9 +4947,8 @@ export class LinuxProcessReuseBackend {
 							if (observation.incompleteReasons.length) {
 								this.setError(session, `trace:${observation.incompleteReasons.join(",")}`);
 								if (outlet) {
-									for (const reason of structuralIncomplete) {
+									for (const reason of structuralIncomplete)
 										markSessionUnadoptable(session, `nested_trace:${reason}`);
-									}
 								}
 							}
 							const structuralObservation: ExecutionObservation = outputOnlyIncomplete
@@ -4944,18 +4963,6 @@ export class LinuxProcessReuseBackend {
 								channel && structuralObservation.controlledSocketUsed
 									? await channel.observe(structuralObservation)
 									: structuralObservation;
-							if (!outlet && ownObservation.complete && !ownObservation.incompleteReasons.length)
-								unattributed = ownObservation;
-							if (!delta.complete) {
-								stage = "transaction_capture";
-								throw new Error(`workspace transaction is incomplete: ${delta.reason}`);
-							}
-							const { before, after } = delta;
-							stage = "workspace_effects";
-							const effects = delta.observationOnly
-								? undefined
-								: diffWorkspaceStructures(before, after, delta.changes, session.projection, delta.structureChanges);
-							stage = "dependencies";
 							const ownTracedPids = new Set(own.pids ?? []);
 							const sources = evidenceSources([...(own.descendants ?? []), ...proofOwners]).filter(
 								(child) =>
@@ -4969,13 +4976,6 @@ export class LinuxProcessReuseBackend {
 								ownObservation,
 								...sources.flatMap((child) => child.observation ?? []),
 							];
-							checkAborted();
-							const external = await privateCommits(
-								session,
-								own.startedAt,
-								[own, ...(own.descendants ?? [])],
-								privateBefore,
-							);
 							const accepted = acceptedReplayTaints();
 							const earlyBlockingTaints = [
 								...new Set(
@@ -4984,10 +4984,9 @@ export class LinuxProcessReuseBackend {
 										.filter((taint) => !accepted.includes(taint)),
 								),
 							];
-							if (earlyBlockingTaints.length > 0) {
-								// Wake any Actor waiting on this child handoff immediately rather than after dependency capture.
-								this.handoffs.complete(weakKey, work);
-								if (outlet) {
+							if (outlet) {
+								own.observation = ownObservation;
+								if (earlyBlockingTaints.length > 0) {
 									const transientLockOnly = this.isTransientIpcOnly(observed);
 									const ipcPart = observed.find((part) => part.ipcDetail);
 									const ipcDetail = ipcPart?.ipcDetail
@@ -5006,76 +5005,8 @@ export class LinuxProcessReuseBackend {
 													: t,
 										)
 										.join(",");
-									const reason = `taint:${detail}`;
-									if (session.invocation) markSessionUnadoptable(session, reason, { transient: transientLockOnly });
-								}
-							}
-							if ((!outlet && earlyBlockingTaints.length > 0) || delta.observationOnly) {
-								if ((effects && effects.effects.length) || (delta.observationOnly && delta.hasWrites) || external.changes.length)
-									session.workspace.processCoverage?.observeWrite();
-								if (!outlet && earlyBlockingTaints.length > 0) {
-									this.add(session, "tainted");
-									if (!session.metrics.lastError)
-										this.setError(session, `tainted:${earlyBlockingTaints.join(",")}`);
-								}
-								reusable = false;
-							} else if (
-								outlet &&
-								!session.adoptable &&
-								(!observation.complete || earlyBlockingTaints.length > 0)
-							) {
-								const coverage = session.workspace.processCoverage;
-								if (coverage) {
-									for (const part of observed) {
-										for (const input of part.paths) {
-											for (const candidate of [input.path, path.posix.normalize(input.path)]) {
-												const logical = session.projection.toLogical(candidate);
-												if (session.gitDirectory && pathContains(session.gitDirectory, logical)) continue;
-												const name = relativeFilesystemPath(session.sourceRoot, logical);
-												if (name !== undefined) coverage.covers(name, "listed" in input && !!input.listed);
-											}
-										}
-										for (const lock of part.locks ?? []) {
-											const logical = session.projection.toLogical(lock.path);
-											const name = relativeFilesystemPath(session.sourceRoot, logical);
-											if (name !== undefined) coverage.covers(name, false);
-										}
-										if (part.written?.length) coverage.observeWrite();
-									}
-									for (const run of sources.flatMap((child) => child.evidence ?? []))
-										for (const input of run.dependencies) {
-											const name = relativeFilesystemPath(session.sourceRoot, input.path);
-											if (name !== undefined)
-												coverage.covers(name, input.kind === "directory" && !!input.entriesDigest);
-										}
-									if (effects!.effects.length || external.changes.length) coverage.observeWrite();
-								}
-								if (session.inputs && session.workspace.baselineFile) {
-									for (const input of observed.flatMap((part) => part.paths)) {
-										if (input.role === "metadata" || input.lookupFailure) continue;
-										const logical = session.projection.toLogical(path.posix.normalize(input.path));
-										if (
-											!pathContains(session.sourceRoot, logical) ||
-											(session.gitDirectory && pathContains(session.gitDirectory, logical))
-										)
-											continue;
-										const relative = relativeFilesystemPath(session.sourceRoot, logical);
-										const original = relative ? session.workspace.baselineFile(relative) : undefined;
-										if (!original) continue;
-										const physical = session.projection.toPhysical(logical);
-										const snapshotRelative = physical && relativeFilesystemPath(before.root, physical);
-										const current =
-											snapshotRelative !== undefined
-												? await workspaceInputVersion(before, snapshotRelative)
-												: undefined;
-										if (
-											current &&
-											(original.content === current ||
-												contentDigest(original.content) === contentDigest(current))
-										) {
-											session.inputs.remember(logical, original);
-										}
-									}
+									if (session.invocation) markSessionUnadoptable(session, `taint:${detail}`, { transient: transientLockOnly });
+									if (!session.metrics.lastError) this.setError(session, `taint:${detail}`);
 								}
 								const computation = TimelineInterval.current(work.startedAt, performance.now(), [
 									...(preparation ? [ownedDependency(preparation)] : []),
@@ -5087,8 +5018,57 @@ export class LinuxProcessReuseBackend {
 								]);
 								TimelineInterval.group(computation, session);
 								recordProcessDependency(session, ownedDependency(computation), domain?.pid);
-								if (!session.metrics.lastError && earlyBlockingTaints.length)
-									this.setError(session, `tainted:${earlyBlockingTaints.join(",")}`);
+								if (
+									!outputOnlyIncomplete &&
+									!earlyBlockingTaints.length &&
+									session.sealing.executions === 1 &&
+									!session.signal.aborted
+								) {
+									if (channel && observation.controlledSocketUsed) await channel.validate();
+									if (session.sealing.executions === 1 && !session.signal.aborted) {
+										handoffOwned = false;
+										session.sealing.pendingOutlet = {
+											weakKey,
+											work,
+											commandKey,
+											prototype: observedPrototype,
+											output: outcome!.output,
+											exit: exitOutcome(outcome!),
+											observation: ownObservation,
+											observedProcessMs,
+											computation,
+										};
+									}
+								}
+							} else {
+							if (ownObservation.complete && !ownObservation.incompleteReasons.length)
+								unattributed = ownObservation;
+							if (!delta!.complete) {
+								stage = "transaction_capture";
+								throw new Error(`workspace transaction is incomplete: ${delta!.reason}`);
+							}
+							const { before, effects } = delta!;
+							stage = "dependencies";
+							checkAborted();
+							const external = await privateCommits(
+								session,
+								own.startedAt,
+								[own, ...(own.descendants ?? [])],
+								privateBefore,
+							);
+							if (earlyBlockingTaints.length > 0) {
+								// Wake any Actor waiting on this child handoff immediately rather than after dependency capture.
+								this.handoffs.complete(weakKey, work);
+							}
+							if (earlyBlockingTaints.length > 0 || delta!.observationOnly) {
+								if ((effects && effects.effects.length) || (delta!.observationOnly && delta!.hasWrites) || external.changes.length)
+									session.workspace.processCoverage?.observeWrite();
+								if (earlyBlockingTaints.length > 0) {
+									this.add(session, "tainted");
+									if (!session.metrics.lastError)
+										this.setError(session, `tainted:${earlyBlockingTaints.join(",")}`);
+								}
+								reusable = false;
 							} else {
 							checkAborted();
 							await waitForForegroundDrain(work.signal);
@@ -5102,9 +5082,9 @@ export class LinuxProcessReuseBackend {
 								external,
 								sources.flatMap((child) => child.evidence ?? []),
 								privateBefore,
-								delta.resolvedTargets,
+								delta!.resolvedTargets,
 								collectWriterDependencyOrigins(sources),
-								{ hostSince: runHostSince, allowLocalHostRecapture: !outlet, rootOwner: outlet ? "outlet" : undefined },
+								{ hostSince: runHostSince, allowLocalHostRecapture: true },
 							);
 							if (evidence.incompleteReasons.length) {
 								this.setError(session, `evidence:${evidence.incompleteReasons.join(",")}`);
@@ -5159,9 +5139,9 @@ export class LinuxProcessReuseBackend {
 								stage = "certificate";
 								// A child can read or race with an outer private file. Its enclosing command can still prove the combined
 								// transaction from its own prestate even when this child, considered alone, could not.
-								if (!outlet && !evidence.sourceComplete && ownObservation.complete)
+								if (!evidence.sourceComplete && ownObservation.complete)
 									own.observation = ownObservation;
-								else if (outlet || transferable) {
+								else if (transferable) {
 									own.evidence = dependencyCertificate;
 									own.evidenceOrigins = evidence.dependencyOrigins;
 									if (!evidence.complete) {
@@ -5176,7 +5156,7 @@ export class LinuxProcessReuseBackend {
 											if (!session.fileEvidence.has(line)) session.fileEvidence.set(line, own);
 								}
 								if (taints.size) {
-									if (!outlet) this.add(session, "tainted");
+									this.add(session, "tainted");
 									// Transferable input categories must not hide existing failures. Diagnostics never change sealed evidence.
 									const reasons = (stage: string, values: readonly string[]) =>
 										values
@@ -5197,7 +5177,7 @@ export class LinuxProcessReuseBackend {
 										...reasons("trace", observation.incompleteReasons),
 										...reasons("dependency", evidence.incompleteReasons),
 									].join("; ");
-									if (!session.metrics.lastError || (!outlet && !transferable))
+									if (!session.metrics.lastError || !transferable)
 										this.setError(session, detail);
 								}
 								stage = "certificate_publication";
@@ -5206,7 +5186,6 @@ export class LinuxProcessReuseBackend {
 								else this.handoffs.complete(weakKey, work);
 								const { streams: _streams, imageSource: _imageSource, domainContext: _domainContext, ...invocation } = request;
 								const binding =
-									!outlet &&
 									outputRoute &&
 									this.handoffs.bind(weakKey, work, {
 										...invocation,
@@ -5218,128 +5197,40 @@ export class LinuxProcessReuseBackend {
 										producer: session.nestedProducer,
 									});
 								if (binding) session.executionBindings.set(requestID, binding);
-								if (!outlet) {
-									// A sealed frontier or input seed remains useful even when its result cannot enter history.
-									reusable = transferable;
-									if (reusable) session.preparedResults++;
-								}
+								// A sealed frontier or input seed remains useful even when its result cannot enter history.
+								reusable = transferable;
+								if (reusable) session.preparedResults++;
 							};
 							if (!replayedDescendant && transferable) {
 								stage = "artifacts";
-								await this.store.withPublication(async () => {
-									const journal: OrderedEffectEvent[] = [];
-									for (const { logicalPath, change } of [
-										...effects!.effects,
-										...external.changes.map((change) => ({
-											logicalPath: slash(change.target),
-											change,
-										})),
-									]) {
-										const state = async (side: "before" | "after"): Promise<WorkspaceEffectState> => {
-											if (change.kind === "directory")
-												return change[side]
-													? {
-															kind: "directory",
-															...directoryState(change[side]!),
-														}
-													: { kind: "absent" };
-											if (change.kind === "symlink")
-												return change[side]
-													? {
-															kind: "symlink",
-															target: change[side]!.target,
-															targetDigest: change[side]!.targetDigest,
-														}
-													: { kind: "absent" };
-											const content = change[side];
-											const mode = change[side === "before" ? "beforeMode" : "afterMode"];
-											if (content === undefined) return { kind: "absent" };
-											if (mode === undefined) throw new Error("transaction file mode is unavailable");
-											return {
-												kind: "file",
-												data: await publishContent(content, this.store),
-												mode,
-												...(side === "after" && change.afterModified ? { modified: change.afterModified } : {}),
-											};
-										};
-										journal.push({
-											sequence: journal.length,
-											kind: "workspace",
-											path: logicalPath,
-											before: await state("before"),
-											after: await state("after"),
-											...(change.kind !== "directory" && change.kind !== "symlink" ? projectFileMutation(change) : {}),
-										});
-									}
-									await this.appendOutputJournal(journal, outcome!.output);
-									await finalizeExecution(async (computation) => {
-										const result: ProcessResultRecord = {
-											replayProfile: "buffered_noninteractive",
-											streamMetadataObserved: observation.streamMetadataObserved,
-											...(observation.outputStatusFlags ? { outputStatusFlags: observation.outputStatusFlags } : {}),
-											observedProcessMs,
-											journal,
-											exit,
-											computation: TimelineInterval.serialize(computation),
-										};
-										const input: import("./provenance-certificate.ts").ProcessCertificateInput = {
-											prototype: observedPrototype,
-											producer: outlet ? session.producer : session.nestedProducer,
-											dependencyCertificate: dependencyCertificate!,
-											result,
-										};
-										const sealed = sealProcessCertificate(input);
-										if (this.recordObservedStability(commandKey, sealed)) {
-											const byteStreamSealed = this.projectedCertificate(sealed, "byteStream", true);
-											const silentStderrSealed = this.projectedCertificate(sealed, "silentStderr", true);
-											stage = "handoff_registration";
-											const publishedLive = await this.handoffs.publish(
-												weakKey,
-												work,
-												input,
-												computation,
-												undefined,
-												undefined,
-												sealed,
-												byteStreamSealed,
-												silentStderrSealed,
-											);
-											if (this.unstableCommands.has(commandKey)) {
-												this.handoffs.retireCommand(commandKey);
-											} else {
-												if (publishedLive) {
-													this.add(session, outlet ? "wholeCommandPublished" : "published");
-													this.syncHeldExecFilter();
-												}
-												if (speculativeConfig().processReuse.persistCompletedCertificates) {
-													const persisted = silentStderrSealed ?? byteStreamSealed ?? sealed;
-													const refs = referencedArtifacts(persisted);
-													let retained = refs.length === 0;
-													const currentCapture = this.store.artifacts.currentCapture();
-													if (!retained && currentCapture) {
-														const pendingArtifacts = (session.pendingArtifacts ??= new ArtifactReadView(
-															this.store.artifacts,
-															{ maxStoredBytes: this.store.limits.maxBytes, maxOpenChunks: 0 },
-														));
-														retained = await pendingArtifacts
-															.restore(refs, currentCapture, session.signal)
-															.catch(() => false);
-													}
-													if (retained && !this.unstableCommands.has(commandKey))
-														session.pendingCertificates.set(persisted.id, { commandKey, certificate: persisted });
-												}
-											}
-										} else {
-											this.handoffs.complete(weakKey, work);
-										}
-									});
-								}, true);
+								await this.publishProcessCertificate(
+									session,
+									{
+										weakKey,
+										work,
+										commandKey,
+										prototype: observedPrototype,
+										dependencyCertificate: dependencyCertificate!,
+										effects: effects!,
+										external,
+										output: outcome!.output,
+										exit,
+										observation,
+										observedProcessMs,
+										wholeCommand: false,
+										onStage: (next) => {
+											stage = next;
+										},
+									},
+									finalizeExecution,
+								);
 							} else {
 								await finalizeExecution();
 							}
 							}
+							}
 							} finally {
-								if (delta.complete) delta.release?.();
+								if (delta?.complete) delta.release?.();
 							}
 						} catch (error) {
 							// The process already ran. Certificate failure must never cause dispatcher fallback/re-execution.
@@ -5369,8 +5260,9 @@ export class LinuxProcessReuseBackend {
 						await activeProbe;
 						const durationMs = Math.max(0, performance.now() - started);
 						if (!outlet) this.add(session, "executionMs", durationMs);
-						if (!transactionFinishing)
+						if (!outlet && !transactionFinishing) {
 							await transaction.abort(stage === "capture" ? true : undefined).catch(() => undefined);
+						}
 						if (writer) {
 							writer.endedAt ??= Date.now();
 							if (writer.trace.kind === "traced") {
@@ -5400,11 +5292,281 @@ export class LinuxProcessReuseBackend {
 						}
 					}
 				} finally {
-					this.handoffs.complete(weakKey, acquired.work);
+					if (handoffOwned) this.handoffs.complete(weakKey, acquired.work);
 				}
 			},
 			domain?.pid,
 		);
+	}
+	private async publishProcessCertificate(
+		session: ActiveSession,
+		params: {
+			readonly weakKey: Sha256Digest;
+			readonly work: ProcessHandoff;
+			readonly commandKey: string;
+			readonly prototype: ExecPrototype;
+			readonly dependencyCertificate: DynamicDependencyCertificate;
+			readonly effects: WorkspaceTransactionDiff;
+			readonly external: Awaited<ReturnType<typeof privateCommits>>;
+			readonly output: readonly { readonly fd: 1 | 2; readonly data: Buffer }[];
+			readonly exit: ProcessResultRecord["exit"];
+			readonly observation: ExecutionObservation;
+			readonly observedProcessMs: number;
+			readonly wholeCommand: boolean;
+			readonly computation?: TimelineInterval;
+			readonly onStage?: (stage: string) => void;
+		},
+		finalize?: (publish: (computation: TimelineInterval) => Promise<void>) => Promise<void>,
+	): Promise<void> {
+		const {
+			weakKey,
+			work,
+			commandKey,
+			prototype,
+			dependencyCertificate,
+			effects,
+			external,
+			output,
+			exit,
+			observation,
+			observedProcessMs,
+			wholeCommand,
+			onStage,
+		} = params;
+		await this.store.withPublication(async () => {
+			const journal: OrderedEffectEvent[] = [];
+			for (const { logicalPath, change } of [
+				...effects.effects,
+				...external.changes.map((change) => ({
+					logicalPath: slash(change.target),
+					change,
+				})),
+			]) {
+				const state = async (side: "before" | "after"): Promise<WorkspaceEffectState> => {
+					if (change.kind === "directory")
+						return change[side]
+							? { kind: "directory", ...directoryState(change[side]!) }
+							: { kind: "absent" };
+					if (change.kind === "symlink")
+						return change[side]
+							? { kind: "symlink", target: change[side]!.target, targetDigest: change[side]!.targetDigest }
+							: { kind: "absent" };
+					const content = change[side];
+					const mode = change[side === "before" ? "beforeMode" : "afterMode"];
+					if (content === undefined) return { kind: "absent" };
+					if (mode === undefined) throw new Error("transaction file mode is unavailable");
+					return {
+						kind: "file",
+						data: await publishContent(content, this.store),
+						mode,
+						...(side === "after" && change.afterModified ? { modified: change.afterModified } : {}),
+					};
+				};
+				journal.push({
+					sequence: journal.length,
+					kind: "workspace",
+					path: logicalPath,
+					before: await state("before"),
+					after: await state("after"),
+					...(change.kind !== "directory" && change.kind !== "symlink" ? projectFileMutation(change) : {}),
+				});
+			}
+			await this.appendOutputJournal(journal, output);
+			const commit = async (computation: TimelineInterval) => {
+				const result: ProcessResultRecord = {
+					replayProfile: "buffered_noninteractive",
+					streamMetadataObserved: observation.streamMetadataObserved,
+					...(observation.outputStatusFlags ? { outputStatusFlags: observation.outputStatusFlags } : {}),
+					observedProcessMs,
+					journal,
+					exit,
+					computation: TimelineInterval.serialize(computation),
+				};
+				const input: import("./provenance-certificate.ts").ProcessCertificateInput = {
+					prototype,
+					producer: wholeCommand ? session.producer : session.nestedProducer,
+					dependencyCertificate,
+					result,
+				};
+				const sealed = sealProcessCertificate(input);
+				if (this.recordObservedStability(commandKey, sealed)) {
+					const byteStreamSealed = this.projectedCertificate(sealed, "byteStream", true);
+					const silentStderrSealed = this.projectedCertificate(sealed, "silentStderr", true);
+					onStage?.("handoff_registration");
+					const publishedLive = await this.handoffs.publish(
+						weakKey,
+						work,
+						input,
+						computation,
+						undefined,
+						undefined,
+						sealed,
+						byteStreamSealed,
+						silentStderrSealed,
+					);
+					if (this.unstableCommands.has(commandKey)) {
+						this.handoffs.retireCommand(commandKey);
+					} else {
+						if (publishedLive) {
+							this.add(session, wholeCommand ? "wholeCommandPublished" : "published");
+							this.syncHeldExecFilter();
+						}
+						if (speculativeConfig().processReuse.persistCompletedCertificates) {
+							const persisted = silentStderrSealed ?? byteStreamSealed ?? sealed;
+							const refs = referencedArtifacts(persisted);
+							let retained = refs.length === 0;
+							const currentCapture = this.store.artifacts.currentCapture();
+							if (!retained && currentCapture) {
+								const pendingArtifacts = (session.pendingArtifacts ??= new ArtifactReadView(
+									this.store.artifacts,
+									{ maxStoredBytes: this.store.limits.maxBytes, maxOpenChunks: 0 },
+								));
+								retained = await pendingArtifacts
+									.restore(refs, currentCapture, session.signal)
+									.catch(() => false);
+							}
+							if (retained && !this.unstableCommands.has(commandKey))
+								session.pendingCertificates.set(persisted.id, { commandKey, certificate: persisted });
+						}
+					}
+				} else {
+					this.handoffs.complete(weakKey, work);
+				}
+			};
+			if (finalize) await finalize(commit);
+			else await commit(params.computation!);
+		}, true);
+	}
+	private async sealSessionEvidence(session: ActiveSession): Promise<SandboxWorkspaceChange[]> {
+		const pendingOutlet = session.sealing.pendingOutlet;
+		session.sealing.pendingOutlet = undefined;
+		try {
+			await waitForForegroundDrain(session.signal);
+			session.sealing.topLevelEvidence = {
+				complete: false,
+				dependencies: [],
+				taints: ["trace_incomplete"],
+			};
+			if (!session.kernelMountNs.reconciled) {
+				await reconcileNamespacePrivateWrites(session.processRoot, session.kernelMountNs.mounts);
+				session.kernelMountNs.reconciled = true;
+			}
+			const external = await privateCommits(session, session.sealing.privateSince ?? 0, sessionWriters(session));
+			if (external.proof.kind === "incomplete")
+				throw new Error(`unrepresentable writes outside the workspace: ${external.proof.reason}`);
+			const capture = await captureSessionInterval(session);
+			if (!capture.complete || capture.observationOnly) {
+				markSessionUnadoptable(session, `top_capture:${capture.complete ? "observation_only" : capture.reason}`);
+				return [...external.changes];
+			}
+			const effects = capture.effects;
+			if (!effects.complete) {
+				markSessionUnadoptable(session, `top_effects:${effects.reason ?? "incomplete"}`);
+				throw new Error(`top-level workspace effects are incomplete: ${effects.reason ?? "unknown"}`);
+			}
+			const committedChanges = sandboxWorkspaceChanges(session.sourceRoot, effects);
+			const writers = evidenceSources(sessionWriters(session));
+			const observations = writers.flatMap((writer) => writer.observation ?? []);
+			if (!session.adoptable || session.incompleteReasons.size > 0) {
+				if (session.inputs && session.workspace.baselineFile) {
+					for (const input of observations.flatMap((part) => part.paths)) {
+						if (input.role === "metadata" || input.lookupFailure) continue;
+						const logical = session.projection.toLogical(path.posix.normalize(input.path));
+						if (
+							!pathContains(session.sourceRoot, logical) ||
+							(session.gitDirectory && pathContains(session.gitDirectory, logical))
+						)
+							continue;
+						const relative = relativeFilesystemPath(session.sourceRoot, logical);
+						const original = relative ? session.workspace.baselineFile(relative) : undefined;
+						if (!original) continue;
+						const physical = session.projection.toPhysical(logical);
+						const snapshotRelative = physical && relativeFilesystemPath(capture.before.root, physical);
+						const current =
+							snapshotRelative !== undefined ? await capture.before.version(snapshotRelative) : undefined;
+						if (
+							current &&
+							(original.content === current || contentDigest(original.content) === contentDigest(current))
+						) {
+							session.inputs.remember(logical, original);
+						}
+					}
+				}
+				if (committedChanges.length || external.changes.length) session.workspace.processCoverage?.observeWrite();
+				return [...committedChanges, ...external.changes];
+			}
+			try {
+				const evidence = await captureDependencies(
+					session,
+					capture.before,
+					observations,
+					effects,
+					external,
+					writers.flatMap((writer) => writer.evidence ?? []),
+					undefined,
+					capture.resolvedTargets,
+					collectWriterDependencyOrigins(writers),
+					{ hostSince: session.sealing.hostSince, allowLocalHostRecapture: false, sessionSeal: true },
+				);
+				if (evidence.incompleteReasons.length) {
+					this.setError(session, `evidence:${evidence.incompleteReasons.join(",")}`);
+				}
+				const firstSealIncomplete =
+					evidence.incompleteReasons[0] ??
+					writers.find((writer) => writer.evidence && !writer.evidence.complete && writer.incompleteReason)
+						?.incompleteReason;
+				if (!evidence.complete && session.incompleteReasons.size === 0 && firstSealIncomplete) {
+					forwardRootEvidenceReason(
+						session,
+						firstSealIncomplete,
+						Boolean(session.workspace.processCoverage?.plan()),
+					);
+				}
+				const dependencyCertificate: DynamicDependencyCertificate = {
+					complete: evidence.complete && session.incompleteReasons.size === 0,
+					dependencies: evidence.dependencies,
+					taints: evidence.taints,
+				};
+				session.sealing.topLevelEvidence = dependencyCertificate;
+				session.sealing.dependencyOrigins = evidence.dependencyOrigins;
+				if (pendingOutlet && session.sealing.executions === 1) {
+					const transferable = certificateReplayable(
+						{
+							prototype: pendingOutlet.prototype,
+							dependencyCertificate,
+							result: {
+								replayProfile: "buffered_noninteractive",
+								streamMetadataObserved: pendingOutlet.observation.streamMetadataObserved,
+								...(pendingOutlet.observation.outputStatusFlags
+									? { outputStatusFlags: pendingOutlet.observation.outputStatusFlags }
+									: {}),
+								observedProcessMs: pendingOutlet.observedProcessMs,
+								journal: [],
+								exit: pendingOutlet.exit,
+							},
+						},
+						acceptedReplayTaints(),
+					);
+					if (evidence.taints.length && !session.metrics.lastError) {
+						this.setError(session, `tainted:${evidence.taints.join(",")}`);
+					}
+					if (transferable) {
+						await this.publishProcessCertificate(session, {
+							...pendingOutlet,
+							dependencyCertificate,
+							effects,
+							external,
+							wholeCommand: true,
+						});
+					}
+				}
+			} catch (error) {
+				markSessionUnadoptable(session, `top_seal:${errorMessage(error)}`);
+			}
+			return [...committedChanges, ...external.changes];
+		} finally {
+			if (pendingOutlet) this.handoffs.complete(pendingOutlet.weakKey, pendingOutlet.work);
+		}
 	}
 	private prepareReplay(
 		plan: ReadyProcessPlan,
@@ -6289,20 +6451,9 @@ const COVERAGE_INCOMPLETE_REASONS = new Set([
 function forwardRootEvidenceReason(
 	session: ActiveSession,
 	reason: string,
-	owner: "outlet" | "session_seal",
 	retryableCoverage = false,
 ): void {
 	const transient = reason.startsWith("mutable:host_discontinuity:");
-	if (owner === "outlet") {
-		if (
-			reason.startsWith("mutable:") ||
-			reason.startsWith("denied:") ||
-			reason.startsWith("external_write:")
-		) {
-			markSessionUnadoptable(session, `top_evidence:${reason}@outlet`, { transient });
-		}
-		return;
-	}
 	if (retryableCoverage && COVERAGE_INCOMPLETE_REASONS.has(reason)) {
 		session.incompleteReasons.add(`top_evidence:${reason}`);
 	} else {
@@ -6377,73 +6528,6 @@ function watchLiveAdoptability(
 	}
 	return { stop, trigger };
 }
-async function sealSessionEvidence(
-	session: ActiveSession,
-	external: Awaited<ReturnType<typeof privateCommits>>,
-) {
-	await waitForForegroundDrain(session.signal);
-	const capture = await captureSessionInterval(session);
-	session.sealing.topLevelEvidence = {
-		complete: false,
-		dependencies: [],
-		taints: ["trace_incomplete"],
-	};
-	if (!capture.complete) {
-		markSessionUnadoptable(session, `top_capture:${capture.reason}`);
-		return [];
-	}
-	const effects = diffWorkspaceStructures(
-		capture.before,
-		capture.after,
-		capture.changes,
-		session.projection,
-		capture.structureChanges,
-	);
-	if (!effects.complete) {
-		markSessionUnadoptable(session, `top_effects:${effects.reason ?? "incomplete"}`);
-		throw new Error(`top-level workspace effects are incomplete: ${effects.reason ?? "unknown"}`);
-	}
-	const committedChanges = sandboxWorkspaceChanges(session.sourceRoot, effects);
-	if (!session.adoptable || session.incompleteReasons.size > 0) {
-		if (committedChanges.length || external.changes.length) session.workspace.processCoverage?.observeWrite();
-		return committedChanges;
-	}
-	try {
-		const writers = evidenceSources(sessionWriters(session));
-		const evidence = await captureDependencies(
-			session,
-			capture.before,
-			writers.flatMap((writer) => writer.observation ?? []),
-			effects,
-			external,
-			writers.flatMap((writer) => writer.evidence ?? []),
-			undefined,
-			capture.resolvedTargets,
-			collectWriterDependencyOrigins(writers),
-			{ hostSince: session.sealing.hostSince, allowLocalHostRecapture: false, rootOwner: "session_seal" },
-		);
-		const firstSealIncomplete =
-			evidence.incompleteReasons[0] ??
-			writers.find((writer) => writer.evidence && !writer.evidence.complete && writer.incompleteReason)?.incompleteReason;
-		if (!evidence.complete && session.incompleteReasons.size === 0 && firstSealIncomplete) {
-			forwardRootEvidenceReason(
-				session,
-				firstSealIncomplete,
-				"session_seal",
-				Boolean(session.workspace.processCoverage?.plan()),
-			);
-		}
-		session.sealing.topLevelEvidence = {
-			complete: evidence.complete && session.incompleteReasons.size === 0,
-			dependencies: evidence.dependencies,
-			taints: evidence.taints,
-		};
-		session.sealing.dependencyOrigins = evidence.dependencyOrigins;
-	} catch (error) {
-		markSessionUnadoptable(session, `top_seal:${errorMessage(error)}`);
-	}
-	return committedChanges;
-}
 function collectWriterDependencyOrigins(writers: readonly SessionWriter[]): Map<string, string> | undefined {
 	let merged: Map<string, string> | undefined;
 	const put = (id: string, tag: string) => {
@@ -6489,7 +6573,7 @@ function isQualifiedHostInputStat(info: BigIntStats, selfUid: bigint): boolean {
 }
 async function captureDependencies(
 	session: ActiveSession,
-	snapshot: WorkspaceStructureSnapshot,
+	beforeView: WorkspaceVersionView,
 	observations: readonly ExecutionObservation[],
 	effects: WorkspaceTransactionDiff,
 	external: Awaited<ReturnType<typeof privateCommits>>,
@@ -6500,7 +6584,7 @@ async function captureDependencies(
 	continuity: {
 		readonly hostSince: bigint | undefined;
 		readonly allowLocalHostRecapture?: boolean;
-		readonly rootOwner?: "outlet" | "session_seal";
+		readonly sessionSeal?: boolean;
 	} = { hostSince: session.sealing.hostSince, allowLocalHostRecapture: false },
 ) {
 	if (!effects.complete) throw new Error(`workspace effects are incomplete: ${effects.reason}`);
@@ -6554,16 +6638,16 @@ async function captureDependencies(
 	// Original versions belong to the transaction; a later pathname is never its input source.
 	const captureBefore = sharedWalk(
 		async ([relative, listed]: readonly [string, boolean]) => {
-			const structure = await workspaceInputEntry(snapshot, relative, { listed });
+			const structure = await beforeView.entry(relative, { listed });
 			if (!structure || structure.kind !== "file") return structure;
-			const digest = await workspaceInputDigest(snapshot, relative);
+			const digest = await beforeView.digest(relative);
 			if (!digest) throw new Error(`transaction input version is unavailable: ${relative}`);
 			return { ...structure, digest };
 		},
 		([relative, listed]) => `${listed ? 1 : 0}:${relative}`,
 	);
 	const before = (physicalPath: string, listed = false) => {
-		const relative = relativeFilesystemPath(snapshot.root, physicalPath);
+		const relative = relativeFilesystemPath(beforeView.root, physicalPath);
 		return relative === undefined
 			? Promise.reject(new Error(`workspace dependency escapes snapshot: ${physicalPath}`))
 			: captureBefore([relative, listed]);
@@ -6622,8 +6706,8 @@ async function captureDependencies(
 	const recordIncomplete = (reason: string) => {
 		if (incompleteReasons.has(reason)) return;
 		incompleteReasons.add(reason);
-		if (continuity.rootOwner && !COVERAGE_INCOMPLETE_REASONS.has(reason)) {
-			forwardRootEvidenceReason(session, reason, continuity.rootOwner);
+		if (continuity.sessionSeal && !COVERAGE_INCOMPLETE_REASONS.has(reason)) {
+			forwardRootEvidenceReason(session, reason);
 		}
 	};
 	for (const part of observations) {
@@ -6804,7 +6888,7 @@ async function captureDependencies(
 			? stripWith(filesystemObservationDigest(baseline, nonAtimeFields))
 			: dep;
 	};
-	const workspaceMetadataBaseline = (entry: ReturnType<typeof snapshot.entries.get>, relative: string) =>
+	const workspaceMetadataBaseline = (entry: WorkspaceStructureEntry | undefined, relative: string) =>
 		entry && "observed" in entry && entry.observed
 			? (session.workspace.projectMetadata?.(entry.observed) ?? entry.observed)
 			: session.workspace.hasFrozenBaseline
@@ -6826,7 +6910,7 @@ async function captureDependencies(
 	};
 	const stripWorkspaceAtime = (
 		dep: Extract<DynamicDependency, { kind: "metadata" }>,
-		entry: ReturnType<typeof snapshot.entries.get>,
+		entry: WorkspaceStructureEntry | undefined,
 		relative: string,
 		observedAtimeNs?: bigint,
 		observedNonAtimeDigest?: Sha256Digest,
@@ -6910,9 +6994,9 @@ async function captureDependencies(
 			return rebound;
 		}
 		const physical = session.projection.toPhysical(meta.path);
-		const relative = physical && relativeFilesystemPath(snapshot.root, physical);
+		const relative = physical && relativeFilesystemPath(beforeView.root, physical);
 		if (!physical || relative === undefined) return undefined;
-		const entry = await workspaceInputEntry(snapshot, relative, { listed: false });
+		const entry = await beforeView.entry(relative, { listed: false });
 		if (!entry) return workspaceDependency(physical, meta.path, "input", false);
 		if (entry.kind === "directory" && entry.observed) {
 			const projected = session.workspace.projectMetadata?.(entry.observed) ?? entry.observed;
@@ -6991,7 +7075,7 @@ async function captureDependencies(
 				}
 			}
 			const physical = session.projection.toPhysical(dependency.path);
-			const relative = physical && relativeFilesystemPath(snapshot.root, physical);
+			const relative = physical && relativeFilesystemPath(beforeView.root, physical);
 			if (
 				!physical ||
 				relative === undefined ||
@@ -7014,7 +7098,7 @@ async function captureDependencies(
 					}
 				}
 			}
-			const entry = await workspaceInputEntry(snapshot, relative, {
+			const entry = await beforeView.entry(relative, {
 				listed: dependency.kind === "directory" && dependency.entriesDigest !== undefined,
 			});
 			if (
@@ -7054,9 +7138,9 @@ async function captureDependencies(
 				case "absence": {
 					if (!entry) {
 						if (dependency.parentEntriesDigest === undefined) return { dep: dependency, host: false };
-						const up = relativeFilesystemPath(snapshot.root, path.dirname(physical));
+						const up = relativeFilesystemPath(beforeView.root, path.dirname(physical));
 						const parent =
-							up === undefined ? undefined : await workspaceInputEntry(snapshot, up, { listed: true });
+							up === undefined ? undefined : await beforeView.entry(up, { listed: true });
 						if (parent?.kind === "directory" && parent.entriesDigest === dependency.parentEntriesDigest)
 							return { dep: dependency, host: false };
 					}
@@ -7230,7 +7314,7 @@ async function captureDependencies(
 						: undefined;
 				if (captured === "denied") return undefined;
 				const entry = physical
-					? await workspaceInputEntry(snapshot, relativeFilesystemPath(snapshot.root, physical)!, { listed: false })
+					? await beforeView.entry(relativeFilesystemPath(beforeView.root, physical)!, { listed: false })
 					: captured?.link !== undefined
 						? { kind: "symlink", target: captured.link }
 						: captured?.info.isDirectory()
@@ -7492,13 +7576,13 @@ async function captureDependencies(
 					(selfOpenedOrListed.has(input.path) || relatimeOnlyTargets.has(input.path))
 				) {
 					const depPhysical = session.projection.toPhysical(input.path);
-					const rel = depPhysical && relativeFilesystemPath(snapshot.root, depPhysical);
+					const rel = depPhysical && relativeFilesystemPath(beforeView.root, depPhysical);
 					if (
 						depPhysical &&
 						rel !== undefined &&
 						!hasExcludedSegment(rel, session.workspace.observationExcludes)
 					) {
-						const relEntry = relatimeArmed ? undefined : await workspaceInputEntry(snapshot, rel, { listed: false });
+						const relEntry = relatimeArmed ? undefined : await beforeView.entry(rel, { listed: false });
 						input = stripWorkspaceAtime(input, relEntry, rel, atimeNs, nonAtimeDigest, relatimeArmed);
 					} else {
 						input = await stripExternalAtime(input, atimeNs, nonAtimeDigest, relatimeArmed);
@@ -7890,11 +7974,11 @@ async function captureDependencies(
 			sourceComplete = false;
 		}
 	}
-	if (continuity.rootOwner === "session_seal") {
+	if (continuity.sessionSeal) {
 		const retryableCoverage = Boolean(session.workspace.processCoverage?.plan());
 		for (const reason of COVERAGE_INCOMPLETE_REASONS) {
 			if (incompleteReasons.has(reason)) {
-				forwardRootEvidenceReason(session, reason, "session_seal", retryableCoverage);
+				forwardRootEvidenceReason(session, reason, retryableCoverage);
 			}
 		}
 	}
@@ -8128,11 +8212,10 @@ function captureSessionInterval(session: ActiveSession): Promise<WorkspaceTransa
 		.then((capture) =>
 			capture
 				? capture.finish(async () => writerOwnership(session, sessionWriters(session)))
-				: { complete: false as const, changes: [], reason: "not_run" },
+				: { complete: false as const, reason: "not_run" },
 		)
 		.catch((error) => ({
 			complete: false,
-			changes: [],
 			reason: errorMessage(error),
 		})));
 }
