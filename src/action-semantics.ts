@@ -213,6 +213,11 @@ export function buildActionKey(
 		...(semantics ? { semantics } : {}),
 	});
 }
+/** The process execution ceiling constrains delivery even though it is omitted from the computation key. */
+export function actionExecutionLimitMs(action: ActionKey): number | undefined {
+	const timeout = action.tool === "bash" ? finiteNumber(asRecord(action.input)?.timeout) : undefined;
+	return timeout !== undefined && timeout > 0 ? timeout * 1000 : undefined;
+}
 export function actionKeyMatch(speculative: ActionKey, actor: ActionKey): ExactActionKeyMatch | undefined {
 	return speculative.key === actor.key ? { kind: "exact", distance: 0 } : undefined;
 }
