@@ -7482,7 +7482,13 @@ async function captureDependencies(
 				};
 				const started = await atStart(dependency);
 				let input = started.dep;
-				if (input?.kind === "metadata" && input.digest === dependency.digest && atimeNs !== undefined && nonAtimeDigest !== undefined) {
+				if (
+					input?.kind === "metadata" &&
+					input.digest === dependency.digest &&
+					atimeNs !== undefined &&
+					nonAtimeDigest !== undefined &&
+					(selfOpenedOrListed.has(input.path) || relatimeOnlyTargets.has(input.path))
+				) {
 					const depPhysical = session.projection.toPhysical(input.path);
 					const rel = depPhysical && relativeFilesystemPath(snapshot.root, depPhysical);
 					if (

@@ -960,7 +960,10 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 				}
 			}
 		} else if (kind === 5) {
-			record.incomplete ??= "native_metadata_rejected";
+			const restartErrno =
+				record.returned &&
+				(record.result === -512 || record.result === -513 || record.result === -514 || record.result === -516);
+			if (!restartErrno) record.incomplete ??= "native_metadata_rejected";
 			record.response ??= { valid: false };
 			record.pending = false;
 			record.endAt = Math.max(record.endAt ?? record.at, epoch + stamp);
@@ -1534,9 +1537,23 @@ export function traceTail(
 		if (Array.isArray(source.journal)) record.paths = paths(record, current.value);
 		if (record.child) cwds.set(record.child, record.sharedFS ? current : { ...current });
 		const ok = record.result !== undefined && record.result >= 0;
+		const resolvedCanonicalPath = (expectedKey?: string): string | undefined => {
+			let unique: string | undefined;
+			for (const entry of record.resolved) {
+				if (!entry.path || !filePath(entry.path)) continue;
+				if (expectedKey !== undefined && objectKey(entry.file) !== expectedKey) continue;
+				if (unique === undefined) unique = entry.path;
+				else if (unique !== entry.path) return undefined;
+			}
+			return unique;
+		};
 		if (ok && (record.name === "chdir" || record.name === "fchdir")) {
-			if (record.paths?.[0]) current.value = record.paths[0];
-			else {
+			if (record.paths?.[0]) {
+				current.value =
+					(record.name === "fchdir" && filePath(record.descriptorPath) ? record.descriptorPath : undefined) ??
+					resolvedCanonicalPath() ??
+					record.paths[0];
+			} else {
 				unsafe = true;
 				if (targetStarted && !record.broker) {
 					blockingTaints.add("trace_incomplete");
@@ -1552,9 +1569,7 @@ export function traceTail(
 		}
 		if (ok && isOpen(record.name)) {
 			const key = objectKey(record.file);
-			const value =
-				record.paths?.[0] ??
-				record.resolved.find((entry) => entry.path && filePath(entry.path) && objectKey(entry.file) === key)?.path;
+			const value = (key ? resolvedCanonicalPath(key) : undefined) ?? record.paths?.[0];
 			if (key && value) names.set(key, value);
 			if (key && record.paths?.[0] && !record.broker) {
 				const openFlags =
@@ -2133,8 +2148,11 @@ export async function observeExecution(
 		for (const root of roots) {
 			const prefix = root.length > 1 && root.endsWith("/") ? root.slice(0, -1) : root;
 			if (name === prefix) return "";
-			if (name.startsWith(`${prefix}/`)) return name.slice(prefix.length + 1);
+			if (prefix === "/") {
+				if (name.startsWith("/")) return name.slice(1);
+			} else if (name.startsWith(`${prefix}/`)) return name.slice(prefix.length + 1);
 		}
+		if (isNormalizedAbsolutePosix(name)) return undefined;
 		return relative(name);
 	};
 	const written = new Set<string>();

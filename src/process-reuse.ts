@@ -1920,7 +1920,7 @@ interface AcquireOptions<Plan> {
 /** Owns completed process evidence and pending producers. */
 export class ProcessHandoffRegistry<Invocation = never> {
 	private readonly executions = new Map<ProcessHandoff, HandoffRecord>();
-	private readonly byKey = new Map<Sha256Digest, readonly HandoffRecord[]>();
+	private readonly byKey = new Map<Sha256Digest, Set<HandoffRecord>>();
 	private readonly waiters = new Map<Sha256Digest, Set<() => void>>();
 	private readonly invocations = new WeakMap<
 		ProcessExecutionBinding,
@@ -2077,7 +2077,7 @@ export class ProcessHandoffRegistry<Invocation = never> {
 		return false;
 	}
 	mayHaveAnyKey(keys: readonly Sha256Digest[]): boolean {
-		for (const key of keys) if (this.candidates(key).length > 0) return true;
+		for (const key of keys) if (this.byKey.has(key)) return true;
 		return false;
 	}
 	mayHaveCommand(commandKey: string, executablePath: string, completedOnly = false): boolean {
@@ -2433,14 +2433,14 @@ export class ProcessHandoffRegistry<Invocation = never> {
 			const nextSilent =
 				rawSilent && rawSilent !== record.key && rawSilent !== record.aliasKey ? rawSilent : undefined;
 			if (nextSilent !== prevSilentKey) {
-				if (prevSilentKey) this.byKey.delete(prevSilentKey);
+				if (prevSilentKey) this.unindexKey(prevSilentKey, record);
 				record.silentStderrKey = nextSilent;
-				if (nextSilent) this.byKey.delete(nextSilent);
+				if (nextSilent) this.indexKey(nextSilent, record);
 			}
 		} else {
 			record.state = { status: "retained" };
 			if (prevSilentKey) {
-				this.byKey.delete(prevSilentKey);
+				this.unindexKey(prevSilentKey, record);
 				record.silentStderrKey = undefined;
 			}
 		}
@@ -2518,10 +2518,21 @@ export class ProcessHandoffRegistry<Invocation = never> {
 			},
 		};
 		this.executions.set(record, record);
-		this.byKey.delete(key);
-		if (secondary) this.byKey.delete(secondary);
-		if (silent) this.byKey.delete(silent);
+		this.indexKey(key, record);
+		if (secondary) this.indexKey(secondary, record);
+		if (silent) this.indexKey(silent, record);
 		return record;
+	}
+	private indexKey(key: Sha256Digest, record: HandoffRecord): void {
+		let set = this.byKey.get(key);
+		if (!set) this.byKey.set(key, (set = new Set()));
+		set.add(record);
+	}
+	private unindexKey(key: Sha256Digest, record: HandoffRecord): void {
+		const set = this.byKey.get(key);
+		if (!set) return;
+		set.delete(record);
+		if (!set.size) this.byKey.delete(key);
 	}
 	private record(key: Sha256Digest, handoff: ProcessHandoff): HandoffRecord | undefined {
 		const record = this.executions.get(handoff);
@@ -2529,13 +2540,8 @@ export class ProcessHandoffRegistry<Invocation = never> {
 	}
 	/** Queries index existing executions; publication and release never create another lifetime. */
 	private candidates(key: Sha256Digest): readonly HandoffRecord[] {
-		const records =
-			this.byKey.get(key) ??
-			[...this.executions.values()].filter(
-				(record) => record.key === key || record.aliasKey === key || record.silentStderrKey === key,
-			);
-		if (records.length) this.byKey.set(key, records);
-		return records;
+		const records = this.byKey.get(key);
+		return records ? [...records] : [];
 	}
 	private wake(key: Sha256Digest): void {
 		for (const waiter of this.waiters.get(key) ?? []) waiter();
@@ -2552,13 +2558,13 @@ export class ProcessHandoffRegistry<Invocation = never> {
 			this.invocations.delete(record.binding);
 			record.binding = undefined;
 		}
+		this.unindexKey(record.key, record);
+		if (record.aliasKey) this.unindexKey(record.aliasKey, record);
+		if (record.silentStderrKey) this.unindexKey(record.silentStderrKey, record);
 		if (this.executions.delete(record)) {
 			if (record.state.status !== "running") this.completedCount--;
 			this.wakeRecord(record);
 		}
-		this.byKey.delete(record.key);
-		if (record.aliasKey) this.byKey.delete(record.aliasKey);
-		if (record.silentStderrKey) this.byKey.delete(record.silentStderrKey);
 	}
 	private trim(limit = this.maxCompleted): void {
 		const records = [...this.executions.values()];
