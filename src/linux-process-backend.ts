@@ -578,6 +578,7 @@ interface SessionWriter {
 	incompleteReason?: string;
 	observation?: ExecutionObservation;
 	ownershipReady?: Promise<void>;
+	evidenceReady?: Promise<void>;
 }
 function mergeObservedAccess(
 	target: Map<string, WorkspaceObservedAccess>,
@@ -3827,6 +3828,7 @@ export class LinuxProcessReuseBackend {
 					let unattributed: ExecutionObservation | undefined;
 					let writer: SessionWriter | undefined;
 					let resolveOwnership: (() => void) | undefined;
+					let resolveEvidence: (() => void) | undefined;
 					const failureDetail = (error: unknown) =>
 						`${errorMessage(error)}; process=${JSON.stringify({
 							stage,
@@ -4514,8 +4516,11 @@ export class LinuxProcessReuseBackend {
 							];
 						}
 						const processStarted = performance.now();
+						let processEnded: number | undefined;
 						const ownershipSettled = Promise.withResolvers<void>();
+						const evidenceSettled = Promise.withResolvers<void>();
 						resolveOwnership = ownershipSettled.resolve;
+						resolveEvidence = evidenceSettled.resolve;
 						writer = {
 							channel,
 							id: `${session.token}:${requestID}`,
@@ -4524,6 +4529,7 @@ export class LinuxProcessReuseBackend {
 							startedAt: Date.now(),
 							trace: { kind: "traced", tail },
 							ownershipReady: ownershipSettled.promise,
+							evidenceReady: evidenceSettled.promise,
 							...(domain ? { pid: domain.pid } : {}),
 						};
 						registerSessionWriter(session, writer);
@@ -4636,7 +4642,26 @@ export class LinuxProcessReuseBackend {
 							const exited = await waitForCompletion(domain.exit, session.signal);
 							session.signal.throwIfAborted();
 							if (exited.status !== "completed") throw new Error("execution domain closed");
+							processEnded = performance.now();
 							writer.endedAt = Date.now();
+							releaseRunning();
+							// Let inner exec frames on the same PID seal first so outer frames reuse their fileEvidence and cached versions.
+							const awaitedSuccessors = new Set<SessionWriter>([writer]);
+							for (;;) {
+								const successors = (session.writersByPid.get(domain.pid) ?? []).filter(
+									(other) =>
+										other.order > writer!.order &&
+										!awaitedSuccessors.has(other) &&
+										other.evidenceReady !== undefined,
+								);
+								if (!successors.length) break;
+								for (const successor of successors) awaitedSuccessors.add(successor);
+								await waitForCompletion(
+									Promise.allSettled(successors.map((successor) => successor.evidenceReady)),
+									session.signal,
+								);
+								session.signal.throwIfAborted();
+							}
 							completedObservation = await observe();
 							const signal = exited.value & 127;
 							outcome = {
@@ -4708,7 +4733,7 @@ export class LinuxProcessReuseBackend {
 									fd: outputRoute![0] === event.fd ? 1 : 2,
 								})),
 							};
-						const observedProcessMs = Math.max(0, performance.now() - processStarted);
+						const observedProcessMs = Math.max(0, (processEnded ?? performance.now()) - processStarted);
 						releaseRunning();
 						checkAborted();
 						await waitForForegroundDrain(drainSignal);
@@ -5345,39 +5370,43 @@ export class LinuxProcessReuseBackend {
 						this.setError(session, failureDetail(error), "bypasses");
 						return { kind: "bypass" };
 					} finally {
-						resolveOwnership?.();
-						releaseRunning?.();
-						await activeProbe;
-						const durationMs = Math.max(0, performance.now() - started);
-						if (!outlet) this.add(session, "executionMs", durationMs);
-						if (!transactionFinishing)
-							await transaction.abort(stage === "capture" ? true : undefined).catch(() => undefined);
-						if (writer) {
-							writer.endedAt ??= Date.now();
-							if (writer.trace.kind === "traced") {
-								const activeTail = writer.trace.tail;
-								if (session.signal.aborted || (outlet && work.signal.aborted)) {
-									// Aborted sessions are discarded and never sealed; avoid parsing large BPF trace tails
-									// synchronously on the JS event loop while the Actor is waiting to run.
-									writer.trace = {
-										kind: "settled",
-										writes: [{ at: writer!.startedAt, opened: true }],
-									};
-								} else {
-									writer.trace = await activeTail.read().then(
-										(snapshot): WriterTraceState => ({
-											kind: "settled",
-											writes: snapshot.writes,
-											unsafe: snapshot.unsafe,
-										}),
-										(): WriterTraceState => ({
+						try {
+							resolveOwnership?.();
+							releaseRunning?.();
+							await activeProbe;
+							const durationMs = Math.max(0, performance.now() - started);
+							if (!outlet) this.add(session, "executionMs", durationMs);
+							if (!transactionFinishing)
+								await transaction.abort(stage === "capture" ? true : undefined).catch(() => undefined);
+							if (writer) {
+								writer.endedAt ??= Date.now();
+								if (writer.trace.kind === "traced") {
+									const activeTail = writer.trace.tail;
+									if (session.signal.aborted || (outlet && work.signal.aborted)) {
+										// Aborted sessions are discarded and never sealed; avoid parsing large BPF trace tails
+										// synchronously on the JS event loop while the Actor is waiting to run.
+										writer.trace = {
 											kind: "settled",
 											writes: [{ at: writer!.startedAt, opened: true }],
-										}),
-									);
+										};
+									} else {
+										writer.trace = await activeTail.read().then(
+											(snapshot): WriterTraceState => ({
+												kind: "settled",
+												writes: snapshot.writes,
+												unsafe: snapshot.unsafe,
+											}),
+											(): WriterTraceState => ({
+												kind: "settled",
+												writes: [{ at: writer!.startedAt, opened: true }],
+											}),
+										);
+									}
+									await activeTail[Symbol.asyncDispose]();
 								}
-								await activeTail[Symbol.asyncDispose]();
 							}
+						} finally {
+							resolveEvidence?.();
 						}
 					}
 				} finally {
