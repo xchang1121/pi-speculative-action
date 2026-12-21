@@ -13,11 +13,9 @@ import {
 	asRecord,
 	errorDetail,
 	nonNegativeCount as finiteCount,
-	nonNegativeFinite as metric,
 } from "./primitives.ts";
 import { waitForCompletion } from "./runtime-lifecycle.ts";
-import type { SpeculativeTaskTiming, SubcomputeMetrics, ToolComputationTiming } from "./task-timing.ts";
-import { TimelineInterval } from "./task-timing.ts";
+import type { SpeculativeTaskTiming, SubcomputeMetrics, ToolComputationTiming, TimelineInterval } from "./task-timing.ts";
 export type ResolutionStage =
 	| "source"
 	| "admission"
@@ -528,124 +526,17 @@ export interface CandidateReservationLease {
 	release(): boolean;
 	adopt(): boolean;
 }
-/** Owns execution and reservation as independent, monotonic facts. */
-export class CandidateExecution<Output> {
+/** Public type for consumers of the original execution contract. The cache owns live entries. */
+export interface CandidateExecution<Output> {
 	readonly controller: AbortController;
-	private readonly completionState = Promise.withResolvers<CandidateExecutionSettlement<Output>>();
-	readonly completion = this.completionState.promise;
-	private readonly released?: () => void;
-	private executionValue: CandidateExecutionState<Output> = Object.freeze({
-		status: "created",
-	});
-	private reservationValue: CandidateReservation;
-	constructor(reuse: "shared" | "exclusive", controller = new AbortController(), released?: () => void) {
-		this.controller = controller;
-		this.released = released;
-		this.reservationValue =
-			reuse === "shared"
-				? Object.freeze({ kind: "shared", owners: Object.freeze([]) })
-				: Object.freeze({ kind: "exclusive", status: "available" });
-	}
-	get execution(): CandidateExecutionState<Output> {
-		return this.executionValue;
-	}
-	get reservation(): CandidateReservation {
-		return this.reservationValue;
-	}
-	start(startedAt: number): boolean {
-		if (this.executionValue.status !== "created") return false;
-		this.executionValue = Object.freeze({
-			status: "running",
-			startedAt: metric(startedAt),
-		});
-		return true;
-	}
-	succeed(output: Output, toolExecution: TimelineInterval, executionMs: number): boolean {
-		return this.finish({
-			status: "succeeded",
-			output,
-			toolExecution,
-			executionMs,
-		});
-	}
-	fail(cause: ResolutionCause, executionMs: number): boolean {
-		return this.finish({ status: "failed", cause, executionMs });
-	}
-	cancel(cause: ResolutionCause, executionMs: number): boolean {
-		const changed = this.finish({ status: "cancelled", cause, executionMs });
-		if (changed) this.controller.abort(cause);
-		return changed;
-	}
-	acquire(owner: string): CandidateReservationLease | undefined {
-		if (this.executionValue.status === "failed" || this.executionValue.status === "cancelled")
-			return undefined;
-		const reservation = this.reservationValue;
-		if (reservation.kind === "shared") {
-			if (reservation.owners.includes(owner)) return undefined;
-			this.reservationValue = Object.freeze({
-				kind: "shared",
-				owners: Object.freeze([...reservation.owners, owner]),
-			});
-		} else {
-			if (reservation.status !== "available") return undefined;
-			this.reservationValue = Object.freeze({
-				kind: "exclusive",
-				status: "reserved",
-				turnID: owner,
-			});
-		}
-		const kind = reservation.kind;
-		let state: CandidateReservationLeaseState = "active";
-		const settle = (adopt: boolean) => {
-			if (state !== "active") return false;
-			const consumed = adopt && kind === "exclusive";
-			if (consumed && this.executionValue.status !== "succeeded") return false;
-			const current = this.reservationValue;
-			this.reservationValue = Object.freeze(
-				current.kind === "shared"
-					? {
-							kind: "shared",
-							owners: Object.freeze(current.owners.filter((value) => value !== owner)),
-						}
-					: { kind: "exclusive", status: consumed ? "consumed" : "available" },
-			);
-			state = consumed ? "consumed" : "released";
-			if (kind === "exclusive") this.released?.();
-			return true;
-		};
-		return {
-			owner,
-			kind,
-			get state() {
-				return state;
-			},
-			get active() {
-				return state === "active";
-			},
-			release: () => settle(false),
-			adopt: () => settle(true),
-		};
-	}
-	private finish(settlement: CandidateExecutionSettlement<Output>): boolean {
-		if (
-			this.executionValue.status !== "running" &&
-			(this.executionValue.status !== "created" || settlement.status === "succeeded")
-		)
-			return false;
-		const owned =
-			settlement.status === "succeeded"
-				? {
-						...settlement,
-						toolExecution: TimelineInterval.from(settlement.toolExecution),
-					}
-				: { ...settlement, cause: Object.freeze({ ...settlement.cause }) };
-		this.executionValue = Object.freeze({
-			...owned,
-			executionMs: metric(owned.executionMs),
-		});
-		this.completionState.resolve(this.executionValue);
-		return true;
-	}
+	readonly completion: Promise<CandidateExecutionSettlement<Output>>;
+	readonly execution: CandidateExecutionState<Output>;
+	readonly reservation: CandidateReservation;
+	start(startedAt: number): boolean;
+	succeed(output: Output, toolExecution: TimelineInterval, executionMs: number): boolean;
+	fail(cause: ResolutionCause, executionMs: number): boolean;
+	cancel(cause: ResolutionCause, executionMs: number): boolean;
+	acquire(owner: string): CandidateReservationLease | undefined;
 }
 export type ActorStreamPreview = {
 	readonly type: "call";
