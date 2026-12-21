@@ -113,11 +113,12 @@ import type {
 	ProcessRouteSnapshot,
 } from "./linux-process-world.ts";
 import { definedProcessEnvironment } from "./linux-process-world.ts";
-import type { Sha256Digest } from "./primitives.ts";
+import type { FilesystemPathIndex, Sha256Digest } from "./primitives.ts";
 import {
 	BoundedRecencyMap,
 	containsAnyFilesystemPath,
 	estimateStructuredBytes,
+	filesystemPathIndex,
 	releaseOnce,
 	ignoreMissing,
 	digestObject,
@@ -6698,24 +6699,29 @@ async function captureDependencies(
 	const retainedExternal = new Set(
 		external.changes.filter((change) => change.after).map((change) => change.target),
 	);
-	let privateWrites: Promise<readonly TracedWrite[] | undefined> | undefined;
+	let privateMovedPaths: Promise<FilesystemPathIndex | undefined> | undefined;
 	const privateObjectUnmoved = async (target: string) => {
 		// A rename/link of this name or an ancestor can retain its object elsewhere.
 		// Unrelated multi-path writes do not extend the lifetime of this private object.
-		const writes = await (privateWrites ??= Promise.all(sessionWriters(session).map(readWriterTrace)).then((traces) =>
-			traces.some((trace) => trace.unsafe) ? undefined : traces.flatMap((trace) => trace.writes),
+		const index = await (privateMovedPaths ??= Promise.all(sessionWriters(session).map(readWriterTrace)).then(
+			(traces) => {
+				const moved = new Set<string>();
+				for (const trace of traces) {
+					if (trace.unsafe) return undefined;
+					for (const write of trace.writes) {
+						if (!write.paths) return undefined;
+						if (write.paths.length > 1) {
+							for (const name of write.paths) moved.add(name);
+						}
+					}
+				}
+				return filesystemPathIndex([...moved]);
+			},
 		));
 		return (
-			writes !== undefined &&
-			!writes.some(
-				(write) =>
-					!write.paths ||
-					(write.paths.length > 1 &&
-						write.paths.some(
-							(name) =>
-								pathContains(name, target) || pathContains(name, privateBackingPath(session, target)),
-						)),
-			)
+			index !== undefined &&
+			!index.hasAncestorOrSelf(target) &&
+			!index.hasAncestorOrSelf(privateBackingPath(session, target))
 		);
 	};
 	const vanishedPrivateObject = async (target: string) =>
