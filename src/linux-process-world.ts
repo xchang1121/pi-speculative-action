@@ -260,7 +260,7 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 			actorMetrics: () => backend.actorMetrics(),
 			observeOperations: options.completedOnly
 				? undefined
-				: ({ action, scope, learn, inputs, cwd, signal, enabled, reuseEnabled }, execute, observe) =>
+				: ({ action, scope, learn, inputs, cwd, signal, enabled, reuseEnabled, acceptOperationScope }, execute, observe) =>
 						backend.observeBindings(
 							scope,
 							() => (enabled && cwd ? backend.observeNative(cwd, scope, signal, execute) : execute()),
@@ -271,6 +271,7 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 							learn,
 							inputs,
 							reuseEnabled,
+							acceptOperationScope,
 						),
 			speculation: {
 				tools: options.completedOnly ? options.tools : undefined,

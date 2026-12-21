@@ -1982,7 +1982,7 @@ export class ProcessHandoffRegistry<Invocation = never> {
 		if (!isImmutableSnapshot(snapshot)) return;
 		for (const previous of this.candidates(key))
 			if (
-				previous.state.status === "retained" &&
+				previous.state.status !== "running" &&
 				previous.scope?.sessionID === scope.sessionID &&
 				previous.executablePath === executablePath &&
 				previous.binding &&
@@ -2081,21 +2081,19 @@ export class ProcessHandoffRegistry<Invocation = never> {
 	}
 	/** Retrieval hint for live records; completedOnly restricts to records eligible for non-joining adoption. */
 	mayHaveExecutable(executablePath: string, completedOnly = false): boolean {
-		for (const record of this.executions.values()) {
-			if (record.executablePath !== executablePath) continue;
-			if (completedOnly ? record.state.status === "completed" : record.state.status !== "retained") return true;
-		}
+		return this.mayHaveCommand(undefined, executablePath, completedOnly);
+	}
+	mayHaveAnyKey(keys: readonly Sha256Digest[], completedOnly = false): boolean {
+		for (const key of keys)
+			for (const record of this.byKey.get(key) ?? [])
+				if (!completedOnly || record.state.status === "completed") return true;
 		return false;
 	}
-	mayHaveAnyKey(keys: readonly Sha256Digest[]): boolean {
-		for (const key of keys) if (this.byKey.has(key)) return true;
-		return false;
-	}
-	mayHaveCommand(commandKey: string, executablePath: string, completedOnly = false): boolean {
+	mayHaveCommand(commandKey: string | undefined, executablePath: string, completedOnly = false): boolean {
 		for (const record of this.executions.values()) {
 			if (record.executablePath !== executablePath) continue;
 			if (completedOnly ? record.state.status !== "completed" : record.state.status === "retained") continue;
-			if (!record.commandKey || record.commandKey === commandKey) return true;
+			if (commandKey === undefined || !record.commandKey || record.commandKey === commandKey) return true;
 		}
 		return false;
 	}

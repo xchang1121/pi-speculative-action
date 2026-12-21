@@ -26,6 +26,7 @@ import {
 import type { DrafterPlanSnapshot, DrafterTaskBudget } from "./drafter-plan-source.ts";
 import { createDrafterPlanSource } from "./drafter-plan-source.ts";
 import type {
+	ExecutionScope,
 	ExecutionOperationBinding,
 	ExecutionWorldDiagnosticSnapshot,
 	SpeculativeExecutionRoute,
@@ -502,6 +503,7 @@ function assembleAgentExecutionHost(
 		operation: "speculation" | "observation" | "observeOperations",
 	) => string | undefined,
 ): SpeculativeActionHost {
+	const acceptOperationScope = (scope: ExecutionScope) => scope.sessionID === sessionID;
 	const actionSemantics = options.actionSemantics ?? PI_ACTION_SEMANTICS;
 	let inputMaxBytes = speculativeConfig().runtime.resourceCacheMaxBytes;
 	const executionWorlds = options.executionSession ? [] : [...new Set(options.executionWorlds ?? [])];
@@ -894,7 +896,7 @@ function assembleAgentExecutionHost(
 								callID,
 								signal,
 								executionScope: scope,
-								acceptOperationScope: (s) => s.sessionID === sessionID,
+								acceptOperationScope,
 								parentCheckpoint: parent?.checkpoint,
 							},
 						);
@@ -969,7 +971,7 @@ function assembleAgentExecutionHost(
 									},
 									currentSettings.prepareObservedOperations,
 									resources.inputs,
-									{ cwd: options.cwd, signal, reuseEnabled: currentSettings.reuseEnabled },
+									{ cwd: options.cwd, signal, reuseEnabled: currentSettings.reuseEnabled, acceptOperationScope },
 								),
 							{
 								computationDependencies: () => observedSteps,

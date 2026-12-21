@@ -973,7 +973,8 @@ interface ExecutionWorldLifecycle<Context, Output, ObservationContext> {
 			readonly action: ActionKey | undefined;
 			readonly scope: ExecutionScope;
 			readonly learn?: boolean;
-			readonly inputs?: (path?: string) => Iterable<object>;
+			readonly inputs?: ExecutionResourceContext["inputs"];
+			readonly acceptOperationScope?: ExecutionResourceContext["acceptOperationScope"];
 			readonly cwd?: string;
 			readonly signal?: AbortSignal;
 			readonly enabled?: boolean;
@@ -1210,6 +1211,7 @@ export class ExecutionWorldRouter<Context, Output, ObservationContext = Context>
 		context?: {
 			readonly cwd: string;
 			readonly signal?: AbortSignal;
+			readonly acceptOperationScope?: ExecutionResourceContext["acceptOperationScope"];
 			readonly reuseEnabled?: boolean;
 		},
 	): Promise<Value> {

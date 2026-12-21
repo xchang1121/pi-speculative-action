@@ -927,7 +927,7 @@ function dominantBindings(
 }
 const orderedBindings = (bindings: ReadonlyMap<number, ProcessExecutionBinding>) =>
 	Object.freeze([...bindings].sort(([left], [right]) => left - right).map(([, binding]) => binding));
-interface NativeObservation {
+interface NativeObservation extends Pick<ExecutionResourceContext, "inputs" | "acceptOperationScope"> {
 	readonly scope?: ExecutionScope;
 	ordering: Int32Array;
 	closed: boolean;
@@ -936,7 +936,6 @@ interface NativeObservation {
 	pending: number;
 	readonly reuseEnabled: boolean;
 	readonly learned: Map<string, number>;
-	readonly inputs?: ExecutionResourceContext["inputs"];
 	readonly bindings: Map<number, ProcessExecutionBinding>;
 	readonly bindingLineage: Map<number, ObservedProcessLineage>;
 	readonly computations: TimelineDependency[];
@@ -976,6 +975,7 @@ export class LinuxProcessReuseBackend {
 		learn = false,
 		inputs?: ExecutionResourceContext["inputs"],
 		reuseEnabled = true,
+		acceptOperationScope?: ExecutionResourceContext["acceptOperationScope"],
 	): Promise<Value> {
 		const observation: NativeObservation = {
 			scope: snapshotExecutionScope(scope),
@@ -987,6 +987,7 @@ export class LinuxProcessReuseBackend {
 			pending: 0,
 			learned: new Map(),
 			inputs: reuseEnabled ? inputs : undefined,
+			acceptOperationScope,
 			bindings: new Map<number, ProcessExecutionBinding>(),
 			bindingLineage: new Map<number, ObservedProcessLineage>(),
 			computations: [] as TimelineDependency[],
@@ -1783,7 +1784,7 @@ export class LinuxProcessReuseBackend {
 			const actorScope = nativeObs?.scope ?? request.scope;
 			const canPublishCompleted = Boolean(actorScope) || speculativeConfig().processReuse.persistCompletedCertificates;
 			const pubGate = new AbortController();
-			const ownership = new ProcessHandoffOwnership();
+			const ownership = new ProcessHandoffOwnership(undefined, nativeObs?.acceptOperationScope);
 			const register = (image: ExecPrototype, whole: boolean) => {
 				if (reservations.has(image) || !actorScope || publishSignal.aborted || request.signal?.aborted) return;
 				const commandKey = processCommandKey(image.executablePath, image.argvDigest);
@@ -5544,7 +5545,7 @@ export class LinuxProcessReuseBackend {
 			const commandKey = processCommandKey(prototype.executablePath, prototype.argvDigest);
 			if (
 				this.unstableCommands.has(commandKey) ||
-				(!this.handoffs.mayHaveAnyKey(weakKeys) &&
+				(!this.handoffs.mayHaveAnyKey(weakKeys, true) &&
 					this.store.hasAnyWeakKeyFast(weakKeys, prototype.executablePath, process.signal) === false)
 			) {
 				this.add(undefined, "misses");
