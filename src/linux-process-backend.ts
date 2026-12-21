@@ -3611,9 +3611,6 @@ export class LinuxProcessReuseBackend {
 						actorReplayProducer(candidate, actorDeniedPaths));
 				const commandKey = processCommandKey(executablePath, observedPrototype.argvDigest);
 				const isStable = () => !this.unstableCommands.has(commandKey);
-				const hasLiveInputStream =
-					request.domainContext?.descriptorTypes[0] === "pipe" ||
-					request.domainContext?.descriptorTypes[0] === "socket";
 				const acquired = await TimelineInterval.outside(() =>
 					this.handoffs.acquire({
 						key: weakKey,
@@ -3621,7 +3618,7 @@ export class LinuxProcessReuseBackend {
 						silentStderrKey,
 						signal,
 						scope: session.scope,
-						join: () => !hasLiveInputStream && isStable(),
+						join: isStable,
 						boostedWait: () => session.boostRefs > 0 || session.boostedHandoffWaiters > 0 || isForegroundPriority(),
 						producer: {
 							ownership: session.ownership,
@@ -6403,7 +6400,6 @@ async function sealSessionEvidence(
 	}
 	return committedChanges;
 }
-const claimedLiveInputs = new WeakMap<ResourceObjectInputs, Set<string>>();
 async function rememberLiveWorkspaceFiles(
 	session: ActiveSession,
 	candidates: readonly { readonly logical: string; readonly physical: string; readonly expectedDigest?: Sha256Digest }[],
@@ -6412,14 +6408,11 @@ async function rememberLiveWorkspaceFiles(
 	const files = session.inputs;
 	const sourceIdentity = session.workspace.liveSourceIdentity;
 	if (!files || !sourceIdentity || !candidates.length) return;
-	let claimed = claimedLiveInputs.get(files);
-	if (!claimed) claimedLiveInputs.set(files, (claimed = new Set()));
 	const maxReadBytes = speculativeConfig().filesystem.maxReadBytes;
 	await mapFilesystem(
 		candidates,
 		async ({ logical, physical, expectedDigest }) => {
-			if (files.hasSeen(logical) || claimed.has(logical) || files.remainingEntries <= 0 || files.remainingBytes <= 0) return;
-			claimed.add(logical);
+			if (files.hasSeen(logical) || files.remainingEntries <= 0 || files.remainingBytes <= 0) return;
 			try {
 				const ovlStat = await lstat(physical, { bigint: true });
 				const hostStat = sourceIdentity(ovlStat);
@@ -6446,7 +6439,6 @@ async function rememberLiveWorkspaceFiles(
 					rememberCapture({ identity: fileIdentity(captured.stat), hash: captured.hash }, takenAtMs);
 				files.remember(logical, captured);
 			} catch {
-				if (signal?.aborted) claimed.delete(logical);
 				signal?.throwIfAborted();
 			}
 		},
