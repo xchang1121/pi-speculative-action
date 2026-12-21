@@ -312,7 +312,7 @@ interface NamespaceSpecInput {
 	readonly sockets: readonly string[];
 	readonly deniedPaths: readonly string[];
 	readonly cwd: string;
-	readonly writables: readonly string[];
+	readonly mounts?: SessionMountLayer[];
 }
 
 async function writeNamespaceSpecFile(specPath: string, spec: NamespaceSpecInput): Promise<void> {
@@ -332,7 +332,17 @@ async function writeNamespaceSpecFile(specPath: string, spec: NamespaceSpecInput
 		String(spec.deniedPaths.length),
 		...spec.deniedPaths,
 	]);
-	const tail = encodeStrings([spec.cwd, String(spec.writables.length), ...spec.writables]);
+	// The staged overlays already have dedicated upper directories. The rest
+	// of the writable mounts share one private tree, with the same logical names.
+	const roots = [...(spec.homeDir ? [spec.homeDir] : []), "/tmp", "/var/tmp"];
+	if (spec.mounts) {
+		for (const mountPath of roots) {
+			if (!resolveSessionMount(spec.mounts, mountPath))
+				spec.mounts.push({ kind: "tree", mountPath, upperDir: path.join(spec.privateUpper, mountPath) });
+		}
+	}
+	const writables = new Set([spec.sourceRoot, ...roots, ...speculativeConfig().processReuse.stableDevices, ...spec.sockets]);
+	const tail = encodeStrings([spec.cwd, String(writables.size), ...writables]);
 	const header = Buffer.allocUnsafe(4);
 	header.writeUInt32LE(payload.length, 0);
 	await writeFile(specPath, Buffer.concat([header, payload, tail]), { mode: 0o600 });
@@ -413,6 +423,7 @@ function sameDirRootMetadata(left: BigIntStats, right: BigIntStats): boolean {
 
 type SessionMountLayer =
 	| { readonly kind: "workspace"; readonly mountPath: string }
+	| { readonly kind: "tree"; readonly mountPath: string; readonly upperDir: string }
 	| LivePrivateOverlay;
 
 function resolveSessionMount(
@@ -672,7 +683,7 @@ function isPrivateOverlayDirty(
 	logicalPath: string,
 ): boolean {
 	const matched = resolveSessionMount(session.kernelMountNs.mounts, logicalPath);
-	if (!matched || matched.kind !== "private") return false;
+	if (!matched || matched.kind === "workspace") return false;
 	if (session.kernelMountNs.reconciled) return true;
 	const rel = relativeFilesystemPath(matched.mountPath, logicalPath);
 	if (rel === undefined) return false;
@@ -3216,16 +3227,6 @@ export class LinuxProcessReuseBackend {
 				const probeEnv = definedProcessEnvironment(process.env);
 				const homeDir = resolveUserHomeDir(probeEnv);
 				const sockets = [collector.socket];
-				const writables = [
-					...new Set([
-						logicalRoot,
-						...(homeDir ? [homeDir] : []),
-						"/tmp",
-						"/var/tmp",
-						...speculativeConfig().processReuse.stableDevices,
-						...sockets,
-					]),
-				];
 				await writeNamespaceSpecFile(specPath, {
 					sourceRoot: logicalRoot,
 					sandboxRoot: physicalRoot,
@@ -3237,7 +3238,6 @@ export class LinuxProcessReuseBackend {
 					sockets,
 					deniedPaths: [],
 					cwd: logicalRoot,
-					writables,
 				});
 				const nsOutcome = await runSpawn(
 					probeDomain.launchNamespace(specPath, [
@@ -4082,16 +4082,6 @@ export class LinuxProcessReuseBackend {
 									...(channel ? [channel.socket] : []),
 								]),
 							];
-							const writables = [
-								...new Set([
-									session.sourceRoot,
-									...(homeDir ? [homeDir] : []),
-									"/tmp",
-									"/var/tmp",
-									...speculativeConfig().processReuse.stableDevices,
-									...sockets,
-								]),
-							];
 							await writeNamespaceSpecFile(specPath, {
 								sourceRoot: session.sourceRoot,
 								sandboxRoot: session.workspace.sandboxRoot,
@@ -4105,7 +4095,7 @@ export class LinuxProcessReuseBackend {
 								sockets,
 								deniedPaths: session.deniedPaths,
 								cwd: logicalCwd,
-								writables,
+								mounts: session.kernelMountNs.mounts,
 							});
 							launchArgv = [
 								ready.dispatcher,
@@ -5208,11 +5198,12 @@ export class LinuxProcessReuseBackend {
 			if (
 				session &&
 				!session.kernelMountNs.reconciled &&
-				plan.certificate.result.journal.some(
-					(event) =>
-						event.kind === "workspace" &&
-						resolvePrivateOverlay(session.kernelMountNs.mounts, event.path) !== undefined,
-				)
+				plan.certificate.result.journal.some((event) => {
+					if (event.kind !== "workspace") return false;
+					const layer = resolveSessionMount(session.kernelMountNs.mounts, event.path);
+					// Editing an upper behind a live mount cannot replay a namespace mutation.
+					return layer ? layer.kind !== "workspace" : session.kernelMountNs.rootPid !== undefined;
+				})
 			) {
 				await plan.artifacts.dispose();
 				return;

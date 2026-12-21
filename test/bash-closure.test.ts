@@ -1,4 +1,4 @@
-import { link, lstat, lutimes, mkdir, open, readFile, symlink } from "node:fs/promises";
+import { link, lstat, lutimes, mkdir, open, readFile, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { createWriteTool } from "@earendil-works/pi-coding-agent";
@@ -224,4 +224,31 @@ processTest.for(["failure", "timeout", "cancel"])("preserves default Bash failur
 		expect(await lstat(path.join(f.workspace, "effect")).catch((e) => e.code)).toBe("ENOENT");
 	}
 	await h.finish();
+});
+
+processTest("nested process reuse observes writes and deletions in the parent mount", async ({ benchmark }) => {
+	const f = await benchmark("pi-mount-view-", "thinkfs", {}, os.homedir());
+	await f.write("seed", "seed");
+	await f.commit("base");
+	await f.prepare();
+	const file = path.join(f.root, "input");
+	await writeFile(file, "original");
+	const target = `'${file.replaceAll("'", "'\\''")}'`;
+	const read = `cat ${target}`;
+	const remove = `unlink ${target} && [[ ! -f ${target} ]] && printf ' gone'`;
+	const seen = async (command: string) => {
+		const branch = await f.fork(command);
+		try {
+			return { output: textOutput(branch.output.result), status: (await branch.validate!()).status };
+		} finally {
+			await branch.dispose();
+		}
+	};
+	const expected = { output: "original gone", status: "valid" };
+	expect(await seen(`${read}; ${remove}`)).toEqual(expected);
+	const hits = f.backend.metrics().hits;
+	expect(await seen(`true; ${read}; ${remove}`)).toEqual(expected);
+	expect(f.backend.metrics().hits).toBeGreaterThan(hits);
+	expect((await seen(`printf changed > ${target}; ${read}`)).output).toBe("changed");
+	expect(await readFile(file, "utf8")).toBe("original");
 });
