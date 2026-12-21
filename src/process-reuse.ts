@@ -589,6 +589,9 @@ async function validateDependenciesInView(
 			blksize: leafStat.blksize,
 		};
 		if (!follow) {
+			if (!scope?.sharedCache && !leafNode.isSymlink && leafStat.isDirectory() && !ancestorNodes.has(normalized)) {
+				ancestorNodes.set(normalized, { dev: leafNode.dev, ino: leafNode.ino, isSymlink: false });
+			}
 			const chain = resolveParentChain(normalized, leafNode);
 			if (!chain) return undefined;
 			const resolvedMode: "follow" | "parent" = leafNode.isSymlink ? "parent" : "follow";
@@ -733,7 +736,9 @@ async function validateDependenciesInView(
 		follow: boolean,
 		atime: boolean,
 	) => {
-		const statKey = `${follow ? 1 : 0}\0${atime ? 1 : 0}\0${physicalPath}`;
+		const statKey = scope?.sharedCache
+			? `${follow ? 1 : 0}\0${atime ? 1 : 0}\0${physicalPath}`
+			: `${follow ? 1 : 0}\0${physicalPath}`;
 		const cached = syncStats.get(statKey);
 		if (cached !== undefined)
 			return cached

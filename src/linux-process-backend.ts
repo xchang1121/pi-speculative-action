@@ -2604,6 +2604,7 @@ export class LinuxProcessReuseBackend {
 						undefined,
 						"proofs" in result ? result.proofs : undefined,
 						true,
+						{ trustCapturedChains: true },
 					);
 					const valid = () => session.incompleteReasons.size === 0 && sealedValid();
 					if (!valid())

@@ -478,6 +478,7 @@ export function bindExecutionDomainProof(
 				ephemeralAbsences?: ReadonlySet<string>,
 				capturedProofs?: ReadonlyMap<string, CapturedPathProof>,
 				requireAllCapturedProofs = false,
+				sealOptions?: { readonly trustCapturedChains?: boolean },
 			): () => boolean {
 				const objects = new Map<
 					string,
@@ -826,10 +827,40 @@ export function bindExecutionDomainProof(
 								(reqBlksize ? (noFollowLeaf ? 128 : 512) : 0);
 							const prevMask = observedMasks.get(target) ?? 0;
 							if ((prevMask & obsMask) === obsMask) continue;
+							const trustedDirectChain =
+								sealOptions?.trustCapturedChains === true &&
+								input.kind !== "absence" &&
+								input.kind !== "symlink" &&
+								objProof?.kind === "object" &&
+								!objProof.resolvedPath &&
+								objProof.chain.length > 0 &&
+								objProof.chain.every((node) => node.isSymlink === false) &&
+								(!admitLeaf ||
+									((!reqBlocks || objProof.chain[0]!.blocks !== undefined) &&
+										(!reqBlksize || objProof.chain[0]!.blksize !== undefined)));
+							if (trustedDirectChain) {
+								for (let i = 0; i < objProof.chain.length; i++) {
+									const node = objProof.chain[i]!;
+									mergeBinding(
+										node.dev,
+										node.ino,
+										i === 0 && strength !== "binding",
+										i === 0 && strength === "version",
+										i === 0 ? targetLabel : `${target}[ancestor_of:${targetLabel}]`,
+										i === 0,
+									);
+								}
+								if (admitLeaf) {
+									const leaf = objProof.chain[0]!;
+									admitObject(leaf.dev, leaf.ino, target, reqBlocks, reqBlksize, leaf);
+								}
+								observedMasks.set(target, prevMask | obsMask);
+								continue;
+							}
 							const mayHaveSymlink = observe(target, strength, admitLeaf, targetLabel);
 							const needsResolve =
 								(noFollowLeaf ? Boolean(lookedUp.get(path.dirname(target))?.hasSymlink) : mayHaveSymlink) ||
-								target.includes("/.") ||
+								/(?:^|\/)\.\.?(?:\/|$)/.test(target) ||
 								target.includes("//");
 							const resolveCurrent = () =>
 								noFollowLeaf
