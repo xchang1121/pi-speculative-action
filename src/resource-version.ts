@@ -295,6 +295,21 @@ class ResourceObservations extends Map<string, ResourceObservation> {
 			throw error;
 		}
 	}
+	/** Reserve the complete extension before publishing any part of a borrowed proof. */
+	extend(entries: ReadonlyMap<string, ResourceObservation>): boolean {
+		let bytes = 0;
+		for (const [key, entry] of entries) {
+			const prior = this.get(key);
+			if (!prior) bytes += observationBytes(key, entry);
+			else if (prior.fingerprint !== entry.fingerprint || prior.stamp !== entry.stamp) return false;
+		}
+		if (bytes) {
+			this.memory?.change(bytes);
+			this.bytes += bytes;
+			for (const [key, entry] of entries) if (!this.has(key)) super.set(key, entry);
+		}
+		return true;
+	}
 	get byteLength() { return this.bytes; }
 	override set(key: string, value: ResourceObservation): this {
 		const prior = this.get(key);
@@ -1373,22 +1388,13 @@ export class ResourceReadView {
 						}
 					},
 				};
+				const held = retainResourceProofs((input) => {
+					const proof = input.manager.retain(input, undefined, this.memory);
+					(pending.proofs ??= []).push(proof);
+					return proof;
+				});
 				const retainProofs = (proofs: Iterable<ResourceVersionToken>) => {
-					const existing = pending.proofs;
-					for (const proof of mergeProofTokens(proofs)) {
-						if (
-							existing?.some(
-								(held) =>
-									held.manager === proof.manager &&
-									held.root === proof.root &&
-									held.physicalRoot === proof.physicalRoot &&
-									held.epoch === proof.epoch &&
-									observationsSubset(proof.observations, held.observations),
-							)
-						)
-							continue;
-						(pending.proofs ??= []).push(proof.manager.retain(proof, undefined, this.memory));
-					}
+					for (const proof of proofs) if (proof.observations.size) held(proof);
 				};
 				const entries = this.bindingEntries(prepared, identity);
 				if (
@@ -3891,49 +3897,34 @@ function lookupPersistentEntry(entries: unknown[], target: string) {
 	}
 	return index.get(target);
 }
-export function observationsCompatible(
-	left: ReadonlyMap<string, ResourceObservation>,
-	right: ReadonlyMap<string, ResourceObservation>,
-): boolean {
-	for (const [k, obs] of left) {
-		const other = right.get(k);
-		if (other && (other.fingerprint !== obs.fingerprint || other.stamp !== obs.stamp)) return false;
+export function sameResourceScope(owner: ResourceVersionToken | undefined, input: ResourceVersionToken) {
+	return owner !== undefined && owner.manager === input.manager && owner.root === input.root &&
+		owner.physicalRoot === input.physicalRoot && owner.epoch === input.epoch;
+}
+export function coversResourceProof(owner: ResourceVersionToken | undefined, input: ResourceVersionToken) {
+	if (!owner || !sameResourceScope(owner, input)) return false;
+	for (const [key, entry] of input.observations) {
+		const prior = owner.observations.get(key);
+		if (!prior || prior.fingerprint !== entry.fingerprint || prior.stamp !== entry.stamp) return false;
 	}
 	return true;
 }
-function observationsSubset(
-	subset: ReadonlyMap<string, ResourceObservation>,
-	superset: ReadonlyMap<string, ResourceObservation>,
-): boolean {
-	for (const [k, obs] of subset) {
-		const cur = superset.get(k);
-		if (cur === undefined || cur.fingerprint !== obs.fingerprint || cur.stamp !== obs.stamp) return false;
-	}
-	return true;
-}
-function mergeProofTokens(proofs: Iterable<ResourceVersionToken>): ResourceVersionToken[] {
-	type Bucket = ResourceVersionToken & { observations: Map<string, ResourceObservation> };
-	const merged: Bucket[] = [];
-	const byOwner = new Map<ResourceVersionManager, Bucket[]>();
-	for (const proof of proofs) {
-		if (!proof.observations.size) continue;
-		let buckets = byOwner.get(proof.manager);
-		if (!buckets) byOwner.set(proof.manager, (buckets = []));
-		let target = buckets.find(
-			(c) =>
-				c.root === proof.root &&
-				c.physicalRoot === proof.physicalRoot &&
-				c.epoch === proof.epoch &&
-				observationsCompatible(proof.observations, c.observations),
-		);
-		if (!target) {
-			target = { ...proof, observations: new Map(), view: undefined };
-			buckets.push(target);
-			merged.push(target);
+/** Extend only the proof owned by this capture. Callers supply the lifetime of each new owner. */
+export function retainResourceProofs(retain: (input: ResourceVersionToken) => ResourceVersionToken) {
+	const groups = new Map<ResourceVersionManager, ResourceVersionToken[]>();
+	return (input: ResourceVersionToken): ResourceVersionToken => {
+		let group = groups.get(input.manager);
+		if (!group) groups.set(input.manager, (group = []));
+		for (const token of group) {
+			if (!sameResourceScope(token, input)) continue;
+			const owned = token.observations;
+			if (!(owned instanceof ResourceObservations)) throw new Error("resource_version_owner_changed");
+			if (owned.extend(input.observations)) return token;
 		}
-		for (const [key, obs] of proof.observations) target.observations.set(key, obs);
-	}
-	return merged;
+		const held = retain(input);
+		group.push(held);
+		return held;
+	};
 }
 export function resourceProofBytes(versions: readonly Pick<ResourceVersionToken, "observations">[]): number {
 	let bytes = 0;
