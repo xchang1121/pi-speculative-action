@@ -5050,10 +5050,7 @@ export class LinuxProcessReuseBackend {
 										}
 									if (effects!.effects.length || external.changes.length) coverage.observeWrite();
 								}
-								if (session.inputs) {
-									const writtenSet = new Set(effects!.effects.map((effect) => effect.logicalPath));
-									const liveCandidates: { readonly logical: string; readonly physical: string }[] = [];
-									const seenLive = new Set<string>();
+								if (session.inputs && session.workspace.baselineFile) {
 									for (const input of observed.flatMap((part) => part.paths)) {
 										if (input.role === "metadata" || input.lookupFailure) continue;
 										const logical = session.projection.toLogical(path.posix.normalize(input.path));
@@ -5063,32 +5060,22 @@ export class LinuxProcessReuseBackend {
 										)
 											continue;
 										const relative = relativeFilesystemPath(session.sourceRoot, logical);
-										const original = relative ? session.workspace.baselineFile?.(relative) : undefined;
+										const original = relative ? session.workspace.baselineFile(relative) : undefined;
+										if (!original) continue;
 										const physical = session.projection.toPhysical(logical);
-										if (original) {
-											const snapshotRelative = physical && relativeFilesystemPath(before.root, physical);
-											const current =
-												snapshotRelative !== undefined
-													? await workspaceInputVersion(before, snapshotRelative)
-													: undefined;
-											if (
-												current &&
-												(original.content === current ||
-													contentDigest(original.content) === contentDigest(current))
-											) {
-												session.inputs.remember(logical, original);
-											}
-										} else if (
-											physical &&
-											session.workspace.liveSourceIdentity &&
-											!writtenSet.has(logical) &&
-											!seenLive.has(logical)
+										const snapshotRelative = physical && relativeFilesystemPath(before.root, physical);
+										const current =
+											snapshotRelative !== undefined
+												? await workspaceInputVersion(before, snapshotRelative)
+												: undefined;
+										if (
+											current &&
+											(original.content === current ||
+												contentDigest(original.content) === contentDigest(current))
 										) {
-											seenLive.add(logical);
-											liveCandidates.push({ logical, physical });
+											session.inputs.remember(logical, original);
 										}
 									}
-									if (liveCandidates.length) await rememberLiveWorkspaceFiles(session, liveCandidates, signal);
 								}
 								const computation = TimelineInterval.current(work.startedAt, performance.now(), [
 									...(preparation ? [ownedDependency(preparation)] : []),
@@ -6457,51 +6444,6 @@ async function sealSessionEvidence(
 	}
 	return committedChanges;
 }
-async function rememberLiveWorkspaceFiles(
-	session: ActiveSession,
-	candidates: readonly { readonly logical: string; readonly physical: string; readonly expectedDigest?: Sha256Digest }[],
-	signal?: AbortSignal,
-): Promise<void> {
-	const files = session.inputs;
-	const sourceIdentity = session.workspace.liveSourceIdentity;
-	if (!files || !sourceIdentity || !candidates.length) return;
-	const maxReadBytes = speculativeConfig().filesystem.maxReadBytes;
-	await mapFilesystem(
-		candidates,
-		async ({ logical, physical, expectedDigest }) => {
-			if (files.hasSeen(logical) || files.remainingEntries <= 0 || files.remainingBytes <= 0) return;
-			try {
-				const ovlStat = await lstat(physical, { bigint: true });
-				const hostStat = sourceIdentity(ovlStat);
-				if (!hostStat) return;
-				const bytes = Number(hostStat.size);
-				if (bytes > maxReadBytes || bytes > files.remainingBytes) return;
-				const borrowed = await files.borrowDigest(logical, hostStat, files.contents);
-				if (borrowed) {
-					if (!expectedDigest || `sha256:${borrowed.hash}` === expectedDigest) files.remember(logical, borrowed);
-					return;
-				}
-				if (files.remainingEntries <= 0 || bytes > files.remainingBytes) return;
-				const takenAtMs = Date.now();
-				const captured = await captureFileContent(
-					logical,
-					bytes,
-					files.contents,
-					{ stat: hostStat, realPath: logical },
-					signal,
-				);
-				if (!sameFilesystemIdentity(captured.stat, hostStat)) return;
-				if (expectedDigest && contentDigest(captured.content) !== expectedDigest) return;
-				if (settledFilesystemStat(captured.stat, takenAtMs, logical))
-					rememberCapture({ identity: fileIdentity(captured.stat), hash: captured.hash }, takenAtMs);
-				files.remember(logical, captured);
-			} catch {
-				signal?.throwIfAborted();
-			}
-		},
-		signal,
-	);
-}
 function collectWriterDependencyOrigins(writers: readonly SessionWriter[]): Map<string, string> | undefined {
 	let merged: Map<string, string> | undefined;
 	const put = (id: string, tag: string) => {
@@ -7477,8 +7419,6 @@ async function captureDependencies(
 		}
 	>();
 	const afterWriteMetadataTargets = new Map<string, Extract<DynamicDependency, { kind: "metadata" }>>();
-	const liveInputCandidates: { readonly logical: string; readonly physical: string; readonly expectedDigest: Sha256Digest }[] = [];
-	const seenLiveInputs = new Set<string>();
 	while (pending.length) {
 		const wave = pending.splice(0, pending.length);
 		const walkedWave = await mapFilesystem(wave, async (item) => {
@@ -7623,18 +7563,10 @@ async function captureDependencies(
 			if (session.projection.isWorkspacePhysical(physical)) {
 				const logical = session.projection.toLogical(physical);
 				add(res.wsDep);
-				if (res.wsDep?.kind === "file" && session.inputs) {
-					const original = session.workspace.baselineFile?.(path.relative(session.sourceRoot, logical));
+				if (res.wsDep?.kind === "file" && session.inputs && session.workspace.baselineFile) {
+					const original = session.workspace.baselineFile(path.relative(session.sourceRoot, logical));
 					if (original && contentDigest(original.content) === res.wsDep.contentDigest) {
 						session.inputs.remember(logical, original);
-					} else if (
-						!original &&
-						session.workspace.liveSourceIdentity &&
-						!changed.has(logical) &&
-						!seenLiveInputs.has(logical)
-					) {
-						seenLiveInputs.add(logical);
-						liveInputCandidates.push({ logical, physical, expectedDigest: res.wsDep.contentDigest });
 					}
 				}
 				continue;
@@ -7671,7 +7603,6 @@ async function captureDependencies(
 				if (interpreter?.startsWith("/")) pending.push({ path: interpreter, role: "executable" });
 		}
 	}
-	if (liveInputCandidates.length) await rememberLiveWorkspaceFiles(session, liveInputCandidates);
 	// Capture independent external inputs concurrently, preserving trace order.
 	{
 		const remainingHostPaths = [...hostPaths.values()];
