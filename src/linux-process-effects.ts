@@ -1,5 +1,5 @@
 import { lstatSync, type BigIntStats } from "node:fs";
-import { link, lstat, mkdir, open, readFile, rm, rmdir, writeFile } from "node:fs/promises";
+import { link, lstat, mkdir, open, rm, rmdir } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { speculativeConfig } from "./config-schema.ts";
@@ -67,40 +67,38 @@ export function loadOutputEvents(
 	);
 }
 
-/** A session's private branch under `storage`: its upper directory, its whiteout log and the host paths that log hides. */
-export async function privateBranch(storage: string) {
-	const upper = path.join(storage, "writes", "upper");
-	const log = path.join(storage, "writes", "deleted.log");
-	const deletions = ((await readFile(log, "utf8").catch(ignoreMissing)) ?? "")
-		.split("\n")
-		.filter(Boolean)
-		.map(
-			(line) =>
-				`/${line.replace(/\\(.)/g, (_, escaped: string) => (escaped === "n" ? "\n" : escaped === "r" ? "\r" : escaped))}`,
-		);
-	return {
-		upper,
-		log,
-		deleted: (target: string) =>
-			deletions.some((entry) => target === entry || target.startsWith(`${entry}/`)),
-		deletedAtOrUnder: (target: string) => {
-			const prefix = target === "/" ? "/" : `${target}/`;
-			return deletions.some(
-				(entry) => target === entry || target.startsWith(`${entry}/`) || entry.startsWith(prefix),
-			);
-		},
-	};
+/** Detached effects precede the first process. Snapshots retain the removal set they observed. */
+export interface PrivateStorage {
+	readonly upper: string;
+	removed: ReadonlySet<string>;
+}
+export function replayRemoved(removed: ReadonlySet<string>, target: string) {
+	if (!removed.size) return false;
+	for (let name = target; ; name = path.dirname(name)) {
+		if (removed.has(name)) return true;
+		if (path.dirname(name) === name) return false;
+	}
 }
 
-/** The nearest directory above `target` the host holds: where a change outside the workspace stages and commits. */
-export async function hostRoot(target: string) {
-	for (let directory = path.dirname(target); ; directory = path.dirname(directory)) {
-		if (
-			(await lstat(directory).catch(() => undefined))?.isDirectory() ||
-			directory === path.dirname(directory)
-		)
-			return directory;
-	}
+/** Select one surviving commit root per directory for the entire transaction. */
+export function hostRootResolver(removals: readonly string[]) {
+	const deleted = new Set(removals);
+	const roots = new Map<string, Promise<string>>();
+	const rootFor = async (directory: string): Promise<string> => {
+		if (directory === path.dirname(directory)) return directory;
+		if (!deleted.has(directory) && (await lstat(directory).catch(ignoreMissing))?.isDirectory()) return directory;
+		return resolve(directory);
+	};
+	const resolve = (target: string): Promise<string> => {
+		const directory = path.dirname(target);
+		let root = roots.get(directory);
+		if (!root) {
+			root = rootFor(directory);
+			roots.set(directory, root);
+		}
+		return root;
+	};
+	return resolve;
 }
 
 export async function replayFilesystemEffects(
@@ -109,7 +107,7 @@ export async function replayFilesystemEffects(
 	artifacts: VerifiedArtifactClosure,
 	journal: readonly OrderedEffectEvent[],
 	projection: ExecutionPathProjection,
-	privateStorage?: string,
+	privateStorage?: PrivateStorage,
 	options?: {
 		readonly externalRoots?: readonly string[];
 		readonly verifyUnderLocks?: () => string | undefined;
@@ -121,6 +119,9 @@ export async function replayFilesystemEffects(
 		const changes: SandboxWorkspaceChange[] = [];
 		const { workspaceRoot } = projection;
 		const externalRoots = (options?.externalRoots ?? []).map((root) => path.resolve(root));
+		const hostRoot = hostRootResolver(journal.flatMap((event) =>
+			event.kind === "workspace" && event.before.kind === "directory" && event.after.kind === "absent" ? [event.path] : [],
+		));
 		for (const event of journal) {
 			if (event.kind === "output") continue;
 			const authorizedMountRoot = externalRoots.find((root) => pathContains(root, event.path));
@@ -205,18 +206,18 @@ export async function replayFilesystemEffects(
 	}
 }
 
-/** Apply changes in a session's private branch as its sandboxes would have: over the merged view's state, into its upper
- * directory, a removal of a host object as a whiteout its sandboxes read. */
-export async function privateReplay(
+/** Apply detached effects before a process mounts its branch. */
+async function privateReplay(
 	owner: Pick<WorkspaceSandboxService, "commitDelta">,
-	storage: string,
+	storage: PrivateStorage,
 	changes: readonly SandboxWorkspaceChange[],
 	view: FilesystemReadView,
 	contents?: ContentChunkPool,
 	workspace: readonly SandboxWorkspaceChange[] = [],
 	verifyUnderLocks?: () => string | undefined,
 ) {
-	const { upper, log, deleted } = await privateBranch(storage);
+	const { upper, removed } = storage;
+	const deleted = (target: string) => replayRemoved(removed, target);
 	const physical = (target: string) => path.join(upper, target);
 	const projected = [...workspace];
 	const seeds = new Map<string, NonNullable<Awaited<ReturnType<typeof readRegularState>>>>();
@@ -299,12 +300,7 @@ export async function privateReplay(
 			}
 			projected.push({ ...change, ...address, ...projectFileMutation({ ...change, aliases }, physical) });
 		}
-		if (!change.after && lower && (await lstat(change.target).catch(ignoreMissing)))
-			whiteouts.push(
-				change.target
-					.slice(1)
-					.replace(/[\\\n\r]/g, (char) => ({ "\n": "\\n", "\r": "\\r", "\\": "\\\\" })[char]!),
-			);
+		if (!change.after && lower && (await lstat(change.target).catch(ignoreMissing))) whiteouts.push(change.target);
 	}
 	const seeded: string[] = [];
 	const parents: string[] = [];
@@ -334,7 +330,7 @@ export async function privateReplay(
 				verifyUnderLocks,
 			);
 		committed = true;
-		if (whiteouts.length) await writeFile(log, whiteouts.join("\n") + "\n", { flag: "a" });
+		if (whiteouts.length) storage.removed = new Set([...storage.removed, ...whiteouts]);
 	} catch (error) {
 		if (committed)
 			throw new EffectCommitFailure("poisoned", "private whiteouts could not be published", error);

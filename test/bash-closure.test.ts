@@ -251,4 +251,17 @@ processTest("nested process reuse observes writes and deletions in the parent mo
 	expect(f.backend.metrics().hits).toBeGreaterThan(hits);
 	expect((await seen(`printf changed > ${target}; ${read}`)).output).toBe("changed");
 	expect(await readFile(file, "utf8")).toBe("original");
+	const directory = file + ".dir";
+	await mkdir(directory);
+	await writeFile(path.join(directory, "child"), "data");
+	const branch = await f.fork(`unlink ${target}.dir/child && rmdir ${target}.dir && ln ${target} ${target}.link`);
+	try {
+		expect((await branch.validate!()).status).toBe("valid");
+		expect(await readFile(path.join(directory, "child"), "utf8")).toBe("data");
+		await branch.commit!();
+		await expect(lstat(directory)).rejects.toMatchObject({ code: "ENOENT" });
+		expect((await lstat(file + ".link")).ino).toBe((await lstat(file)).ino);
+	} finally {
+		await branch.dispose();
+	}
 });
