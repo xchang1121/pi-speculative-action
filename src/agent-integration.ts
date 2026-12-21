@@ -715,19 +715,32 @@ function assembleAgentExecutionHost(
 		| { readonly kind: "running"; readonly settled: Promise<void> }
 		| { readonly kind: "completed"; readonly producerRunID: string }
 		| { readonly kind: "terminated" };
+	type PreviewEntry = {
+		readonly input?: string;
+		readonly controller: AbortController;
+		readonly signal: AbortSignal;
+		readonly write?: ProposalBranch;
+		readonly run: Promise<SpeculativeRun<ToolSettlement> | undefined>;
+		completed?: CompletedCall;
+	};
+	type ActiveTurn = {
+		readonly turn: GeneratorTurn;
+		readonly controller: AbortController;
+		readonly sequence: number;
+		readonly previews: Map<string | symbol, PreviewEntry>;
+		readonly continuations: Map<string, AbortController>;
+		readonly actualObservations: (readonly [string, string] | undefined)[];
+		finalizedOutputs?: readonly ActionKey[];
+		lastActor?: AgentRuntimeEvents["actor_materialized"]["identity"];
+		finished?: boolean;
+		actualContKey?: string;
+	};
 	const calls = new WeakMap<ExecutionCall, CallRecord>();
 	const measured = <T>(call: ExecutionCall, execute: () => T) =>
 		service ? service.withMetrics(calls.get(call)!.steps ??= new Map(), execute) : execute();
 	const subscriptions = new RuntimeSubscriptions<AgentRuntimeEvents>();
 	const pending = new PendingTasks();
-	const turns = new Map<string, GeneratorTurn>();
-	const previews = new WeakMap<
-		GeneratorTurn,
-		Map<string, { input: string; run: Promise<SpeculativeRun<ToolSettlement> | undefined> }>
-	>();
-	const completedPreviews = new WeakMap<GeneratorTurn, Map<string, CompletedCall>>();
-	const previewBranches = new WeakMap<GeneratorTurn, ProposalBranch>();
-	const controllers = new WeakMap<GeneratorTurn, AbortController>();
+	const turns = new Map<string, ActiveTurn>();
 	let currentSettings: SpeculativeActionSettings = {
 		enabled: false,
 		resourceCacheMaxEntries: speculativeConfig().runtime.resourceCacheMaxEntries,
@@ -757,7 +770,6 @@ function assembleAgentExecutionHost(
 			state: PredictionState;
 		}
 	>();
-	const lastActor = new Map<string, AgentRuntimeEvents["actor_materialized"]["identity"]>();
 	const emptyCache = (): SpeculativeCacheSnapshot => ({
 		cacheCapacity: currentSettings.resourceCacheMaxEntries,
 		cacheEntries: 0,
@@ -1075,58 +1087,32 @@ function assembleAgentExecutionHost(
 		currentSettings = await resolveSettings();
 	};
 	const unreleased = new Set<string>();
-	const retryPending = new Set<string>();
-	const inFlight = new Map<string, Promise<boolean>>();
-	const turnHandles = new WeakMap<GeneratorTurn, Set<string>>();
+	const pendingReleases = new PendingTasks();
+	let releaseFailure: unknown;
+	const recordReleaseFailure = (error: unknown) => {
+		releaseFailure ??= error;
+	};
 	let taskAdmission = new AbortController();
-	const finalizedOutputs = new WeakMap<GeneratorTurn, readonly ActionKey[]>();
 	const continuationControllers = new Map<number, AbortController>();
-	const turnContinuations = new WeakMap<GeneratorTurn, Map<string, AbortController>>();
-	const turnActualObservations = new WeakMap<GeneratorTurn, Array<readonly [string, string]>>();
-	const turnSequences = new WeakMap<GeneratorTurn, number>();
-	const abortTurnContinuation = (turn: GeneratorTurn, contKey: string) => {
-		const map = turnContinuations.get(turn);
-		const ctrl = map?.get(contKey);
-		if (!ctrl) return;
-		map!.delete(contKey);
-		ctrl.abort();
+	const combineSignals = (a?: AbortSignal, b?: AbortSignal): AbortSignal | undefined =>
+		a && b && a !== b ? AbortSignal.any([a, b]) : (a ?? b);
+	const previewCalls = (state: ActiveTurn) => [...state.previews.values()].flatMap((entry) => entry.completed ?? []);
+	const abortCompletedPreviewBatch = (state: ActiveTurn) => {
+		const calls = previewCalls(state);
+		if (!calls.length) return;
+		const key = stableValueHash(calls.map((p) => [p.key.key, canonicalToolObservation(p.output, p.key).key]));
+		state.continuations.get(key)?.abort();
+		state.continuations.delete(key);
 	};
-	const ownForTurn = (turn: GeneratorTurn, id: string) => {
-		let ids = turnHandles.get(turn);
-		if (!ids) turnHandles.set(turn, (ids = new Set()));
-		ids.add(id);
-	};
-	const releaseRun = (id: string): Promise<boolean> => {
-		if (!unreleased.has(id)) return Promise.resolve(true);
-		const active = inFlight.get(id);
-		if (active) return active;
-		retryPending.delete(id);
-		const settle = (ok: boolean) => {
-			inFlight.delete(id);
-			if (ok) unreleased.delete(id);
-			else if (unreleased.has(id)) retryPending.add(id);
-			return ok;
-		};
+	const releaseRun = (id: string): void => {
+		if (!unreleased.delete(id)) return;
 		try {
 			const out = session.release(id);
-			if (!out || typeof out.then !== "function") return Promise.resolve(settle(true));
-			const task = out.then(() => settle(true), () => settle(false));
-			inFlight.set(id, task);
-			return task;
-		} catch {
-			return Promise.resolve(settle(false));
+			if (out && typeof out.then === "function")
+				pendingReleases.track(out.then(undefined, recordReleaseFailure));
+		} catch (error) {
+			recordReleaseFailure(error);
 		}
-	};
-	const turnSession: ExecutionSession<ToolSettlement> = {
-		speculate: (call, opts) => {
-			const run = session.speculate(call, opts);
-			unreleased.add(run.runID);
-			return run;
-		},
-		execute: (call, opts) => session.execute(call, opts),
-		release: (id) => releaseRun(id).then(() => undefined),
-		flush: () => session.flush(),
-		close: () => session.close(),
 	};
 	const settlePrediction = (
 		id: string,
@@ -1136,15 +1122,10 @@ function assembleAgentExecutionHost(
 		retiringTurn?: GeneratorTurn,
 	) => {
 		predictions.delete(id);
-		const ownerTurn = retiringTurn ?? turns.get(p.turnID);
-		const retire = () => {
-			if (closed || !unreleased.has(id)) return;
-			if (p.state.kind !== "running" && ownerTurn) ownForTurn(ownerTurn, id);
-			else void releaseRun(id);
-		};
-		if (ownerTurn && !ownerTurn.signal.aborted)
-			ownerTurn.signal.addEventListener("abort", retire, { once: true });
-		else retire();
+		const ownerTurn = retiringTurn ?? turns.get(p.turnID)?.turn;
+		if (!ownerTurn || ownerTurn.signal.aborted) releaseRun(id);
+		else if (p.lastDecision > p.startDecision)
+			ownerTurn.signal.addEventListener("abort", () => releaseRun(id), { once: true });
 		if (predictionLearning(settlement, served).matched === false) p.refuted?.abort();
 		const info = { sessionID, turnID: p.turnID, tool: p.prediction.tool, action: p.key, settlement, served };
 		void subscriptions.publish("prediction_settled", info);
@@ -1168,35 +1149,36 @@ function assembleAgentExecutionHost(
 		const { turnID } = startInput;
 		const controller = new AbortController();
 		const continuationController = new AbortController();
-		const signal = external ? AbortSignal.any([controller.signal, external]) : controller.signal;
-		const continuationSignal = external ? AbortSignal.any([continuationController.signal, external]) : continuationController.signal;
+		const signal = combineSignals(controller.signal, external)!;
+		const continuationSignal = combineSignals(continuationController.signal, external)!;
 		const data = catalog(startInput.tools);
 		const sequenceAtStart = ++decision;
 		continuationControllers.set(sequenceAtStart, continuationController);
 		const settings = currentSettings;
+		const continuations = new Map<string, AbortController>();
+		let activeTurn!: ActiveTurn;
 		const turn: GeneratorTurn = {
 			startInput,
 			data,
 			signal,
 			continuationSignal,
 			continuationSignalFor: (contKey: string) => {
-				let map = turnContinuations.get(turn);
-				if (!map) turnContinuations.set(turn, (map = new Map()));
-				let ctrl = map.get(contKey);
+				let ctrl = continuations.get(contKey);
 				if (!ctrl) {
 					ctrl = new AbortController();
-					map.set(contKey, ctrl);
-					if (continuationSignal.aborted) ctrl.abort();
+					continuations.set(contKey, ctrl);
+					if (continuationSignal.aborted || (activeTurn.finished && activeTurn.actualContKey !== contKey)) ctrl.abort();
 					else continuationSignal.addEventListener("abort", () => ctrl!.abort(), { once: true });
 				}
 				return ctrl.signal;
 			},
-			session: turnSession,
 			settings,
 			async issue(prediction, opts = {}) {
 				const preview = prediction.source === "actor_preview";
-				const activeSignal = !preview && (prediction.horizon ?? 0) > 0 ? continuationSignal : signal;
+				const crossTurn = !preview && (prediction.latestHorizon ?? prediction.horizon ?? 0) > 0;
+				const activeSignal = crossTurn ? continuationSignal : signal;
 				if (
+					closed ||
 					activeSignal.aborted ||
 					opts.signal?.aborted ||
 					(!preview && (!settings.enabled || (settings.tools && !settings.tools.includes(prediction.tool))))
@@ -1208,8 +1190,8 @@ function assembleAgentExecutionHost(
 				if (args === undefined) return;
 				const binding = await resolveBinding(tool.name, args, data.schemaHashes[tool.name], tool);
 				const key = binding.action;
-				if (!key || activeSignal.aborted || opts.signal?.aborted) return;
-				const finalized = finalizedOutputs.get(turn);
+				if (!key || closed || activeSignal.aborted || opts.signal?.aborted) return;
+				const finalized = activeTurn.finalizedOutputs;
 				if (
 					!preview &&
 					finalized &&
@@ -1222,23 +1204,16 @@ function assembleAgentExecutionHost(
 				calls.set(call, { tool, turnID, binding, prediction, rejections: [] });
 				const effect = actionSemantics.effect(key) ?? "unbounded";
 				const after = effect !== "observation" ? (opts.previousWrite ?? opts.after) : opts.after;
-				const runSignal = opts.signal ? (external ? AbortSignal.any([opts.signal, external]) : opts.signal) : external;
-				const run = measured(call, () =>
-					local && session === local
-						? local.speculate(call, {
-								after,
-								signal: runSignal,
-								admitSignal: preview ? undefined : (prediction.horizon ?? 0) > 0 ? opts.signal : signal,
-							})
-						: session.speculate(call, { after, signal: runSignal }),
-				);
+				const runSignal = crossTurn
+					? combineSignals(opts.signal, external)
+					: combineSignals(signal, opts.signal);
+				const run = measured(call, () => session.speculate(call, { after, signal: runSignal }));
 				unreleased.add(run.runID);
-				if (opts.signal) {
-					const onCancel = () => void releaseRun(run.runID);
-					if (opts.signal.aborted) onCancel();
-					else opts.signal.addEventListener("abort", onCancel, { once: true });
+				if (runSignal) {
+					const onCancel = () => releaseRun(run.runID);
+					if (runSignal.aborted) onCancel();
+					else runSignal.addEventListener("abort", onCancel, { once: true });
 				}
-				if (preview) ownForTurn(turn, run.runID);
 				let refuted: AbortController | undefined;
 				if (!preview) {
 					refuted = new AbortController();
@@ -1315,39 +1290,43 @@ function assembleAgentExecutionHost(
 				const chainReads = opts.chainReads ?? false;
 				const matchesWrite = (effect: ActionEffect) =>
 					writeMode === "mutation" ? effect === "workspace_mutation" : effect !== "observation";
-				let writeGate: Promise<string | undefined> = Promise.resolve(undefined);
-				return {
-					issue(prediction, callOpts = {}) {
-						const defEffect = actionSemantics.definition(prediction.tool)?.effect;
-						const mightWrite = defEffect === undefined || matchesWrite(defEffect);
-						const priorWrite = writeGate;
-						const nextWrite = mightWrite ? Promise.withResolvers<string | undefined>() : undefined;
-						if (nextWrite) writeGate = nextWrite.promise;
-						let task!: Promise<GeneratedCall | undefined>;
-						task = (async () => {
-							let prevWrite: string | undefined;
-							let issued: GeneratedCall | undefined;
-							try {
-								prevWrite = mightWrite || chainReads ? await priorWrite : undefined;
-								const after = chainReads ? (prevWrite ?? opts.after) : opts.after;
-								const existing = callOpts.reuse?.(after, task);
-								if (existing) return (issued = await existing);
-								const sig =
-									callOpts.signal && opts.signal
-										? AbortSignal.any([opts.signal, callOpts.signal])
-										: (callOpts.signal ?? opts.signal);
-								return (issued = await turn.issue(prediction, {
-									after,
-									previousWrite: prevWrite,
-									signal: sig,
-								}));
-							} finally {
-								nextWrite?.resolve(issued && matchesWrite(issued.effect) ? issued.run.runID : prevWrite);
-							}
-						})();
-						return task;
-					},
+				const create = (
+					initialWrite: Promise<string | undefined>,
+					branchSignal?: AbortSignal,
+				): ProposalBranch => {
+					let writeGate = initialWrite;
+					return {
+						signal: branchSignal,
+						fork(forkOpts = {}) {
+							return create(writeGate, combineSignals(branchSignal, forkOpts.signal));
+						},
+						issue(prediction, callOpts = {}) {
+							const defEffect = actionSemantics.definition(prediction.tool)?.effect;
+							const mightWrite = defEffect === undefined || matchesWrite(defEffect);
+							const priorWrite = writeGate;
+							const nextWrite = mightWrite ? Promise.withResolvers<string | undefined>() : undefined;
+							if (nextWrite) writeGate = nextWrite.promise;
+							return (async () => {
+								let prevWrite: string | undefined;
+								let issued: GeneratedCall | undefined;
+								try {
+									prevWrite = mightWrite || chainReads ? await priorWrite : undefined;
+									const after = chainReads ? (prevWrite ?? opts.after) : opts.after;
+									const sig = combineSignals(branchSignal, callOpts.signal);
+									if (sig?.aborted) return undefined;
+									return (issued = await turn.issue(prediction, {
+										after,
+										previousWrite: prevWrite,
+										signal: sig,
+									}));
+								} finally {
+									nextWrite?.resolve(issued && matchesWrite(issued.effect) ? issued.run.runID : prevWrite);
+								}
+							})();
+						},
+					};
 				};
+				return create(Promise.resolve(undefined), opts.signal);
 			},
 			peers: (source, calls) => {
 				if (!continuationSignal.aborted)
@@ -1377,9 +1356,15 @@ function assembleAgentExecutionHost(
 				);
 			},
 		};
-		turns.set(turnID, turn);
-		controllers.set(turn, controller);
-		turnSequences.set(turn, sequenceAtStart);
+		activeTurn = {
+			turn,
+			controller,
+			sequence: sequenceAtStart,
+			previews: new Map(),
+			continuations,
+			actualObservations: [],
+		};
+		turns.set(turnID, activeTurn);
 		await subscriptions.publish("turn_started", {
 			startInput,
 			data,
@@ -1524,7 +1509,7 @@ function assembleAgentExecutionHost(
 										forgetRemembered(id);
 								})
 								.finally(() => {
-									void releaseRun(run.runID);
+									releaseRun(run.runID);
 									if (binding.available === false) forgetRemembered(id);
 								}),
 						)
@@ -1535,12 +1520,12 @@ function assembleAgentExecutionHost(
 		return maintenance;
 	};
 	const finishTurn = async (turnID: string, terminal = false) => {
-		const turn = turns.get(turnID);
-		if (turn) {
-			controllers.get(turn)?.abort();
-			const seq = turnSequences.get(turn) ?? decision;
+		const activeTurn = turns.get(turnID);
+		if (activeTurn) {
+			const { turn, sequence: seq } = activeTurn;
+			activeTurn.controller.abort();
 			turns.delete(turnID);
-			const actor = lastActor.get(turnID);
+			const actor = activeTurn.lastActor;
 			for (const [id, p] of predictions)
 				if (terminal || p.lastDecision <= decision) {
 					settlePrediction(
@@ -1562,15 +1547,14 @@ function assembleAgentExecutionHost(
 						turn,
 					);
 				}
-			const executedObs = turnActualObservations.get(turn);
-			const actualContKey = !terminal && executedObs?.length ? stableValueHash(executedObs) : undefined;
-			const contMap = turnContinuations.get(turn);
-			if (contMap) {
-				for (const [contKey, contCtrl] of [...contMap]) {
-					if (terminal || !actualContKey || contKey !== actualContKey) {
-						contMap.delete(contKey);
-						contCtrl.abort();
-					}
+			const actual = activeTurn.actualObservations;
+			const actualContKey = !terminal && actual.length && actual.every(Boolean) ? stableValueHash(actual) : undefined;
+			activeTurn.finished = true;
+			activeTurn.actualContKey = actualContKey;
+			for (const [contKey, contCtrl] of [...activeTurn.continuations]) {
+				if (terminal || !actualContKey || contKey !== actualContKey) {
+					activeTurn.continuations.delete(contKey);
+					contCtrl.abort();
 				}
 			}
 			for (const [startSeq, contCtrl] of continuationControllers) {
@@ -1581,19 +1565,6 @@ function assembleAgentExecutionHost(
 				) {
 					contCtrl.abort();
 					continuationControllers.delete(startSeq);
-				}
-			}
-			lastActor.delete(turnID);
-			const own = turnHandles.get(turn);
-			turnHandles.delete(turn);
-			if (!closed) {
-				for (const id of new Set([...(own ?? []), ...retryPending])) {
-					const active = own?.has(id) ? inFlight.get(id) : undefined;
-					if (active)
-						void active.then((ok) => {
-							if (!ok && !closed) void releaseRun(id);
-						});
-					else if (!inFlight.has(id)) void releaseRun(id);
 				}
 			}
 			await subscriptions.publish("turn_finished", { ...turn, terminal });
@@ -1618,70 +1589,57 @@ function assembleAgentExecutionHost(
 		},
 		startTurn: (input, signal) => startTurn({ ...input, sessionID }, signal),
 		previewActorCall: async (input, signal) => {
-			const turn = turns.get(input.turnID);
-			if (!turn || currentSettings.reuseEnabled === false || signal?.aborted) return;
-			let previewBranch = previewBranches.get(turn);
-			if (!previewBranch) {
-				previewBranch = turn.branch({ chainReads: true, writeMode: "mutation" });
-				previewBranches.set(turn, previewBranch);
+			const state = turns.get(input.turnID);
+			if (!state || currentSettings.reuseEnabled === false || signal?.aborted) return;
+			const id = input.id ?? Symbol();
+			const signature = input.id !== undefined ? stableValueHash([input.tool, input.args]) : undefined;
+			const prior = state.previews.get(id);
+			if (prior && !prior.signal.aborted && prior.input === signature) return prior.run;
+			const effect = actionSemantics.definition(input.tool)?.effect;
+			const writes = effect === undefined || effect === "workspace_mutation";
+			// Call order fixes each predecessor. Only a write changes the version its successors see.
+			let predecessor: ProposalBranch | undefined;
+			let replacing = false;
+			for (const entry of state.previews.values()) {
+				if (entry === prior) replacing = true;
+				if (entry.signal.aborted) continue;
+				if (!replacing) predecessor = entry.write ?? predecessor;
+				else if (entry === prior || writes) entry.controller.abort();
 			}
-			const submit = (signature?: string) =>
-				previewBranch!
-					.issue(
-						{
-							source: "actor_preview",
-							group: "preview",
-							id: input.id ?? "preview",
-							tool: input.tool,
-							input: asRecord(input.args) ?? {},
-						},
-						{ signal },
-					)
-					.then((issued) => {
-						if (issued) {
-							void issued.run.completion.then(
-								(completion) => {
-									if (
-										completion.status === "completed" &&
-										!closed &&
-										!(turn.continuationSignal ?? turn.signal).aborted &&
-										(!input.id || previews.get(turn)?.get(input.id)?.input === signature)
-									) {
-										let batch = completedPreviews.get(turn);
-										if (!batch) completedPreviews.set(turn, (batch = new Map()));
-										if (batch.size > 0) {
-											abortTurnContinuation(
-												turn,
-												stableValueHash(
-													[...batch.values()].map((p) => [p.key.key, canonicalToolObservation(p.output, p.key).key]),
-												),
-											);
-										}
-										batch.set(input.id ?? issued.run.runID, {
-											...issued,
-											output: completion.output,
-											...(completion.effectFree !== undefined ? { effectFree: completion.effectFree } : {}),
-										});
-										turn.peers("actor_preview", [...batch.values()]);
-									}
-								},
-								() => undefined,
-							);
-						}
-						return issued?.run;
-					});
-			if (!input.id) return submit();
-			let issued = previews.get(turn);
-			if (!issued) previews.set(turn, (issued = new Map()));
-			const signature = stableValueHash([input.tool, input.args]);
-			const prior = issued.get(input.id);
-			if (prior?.input === signature) return prior.run;
-			if (prior) {
-				completedPreviews.get(turn)?.delete(input.id);
-				void prior.run.then((run) => (run ? releaseRun(run.runID) : undefined), () => undefined);
-			}
-			const run = submit(signature);
-			issued.set(input.id, { input: signature, run });
+			const controller = new AbortController();
+			const own = combineSignals(controller.signal, signal);
+			const branch = predecessor
+				? predecessor.fork({ signal: own })
+				: state.turn.branch({ chainReads: true, writeMode: "mutation", signal: own });
+			const scope = branch.signal!;
+			const lifetime = state.turn.continuationSignal ?? state.turn.signal;
+			const run = branch.issue({
+				source: "actor_preview",
+				group: "preview",
+				id: input.id ?? "preview",
+				tool: input.tool,
+				input: asRecord(input.args) ?? {},
+			}).then((issued) => {
+				if (issued) void issued.run.completion.then((result) => {
+					if (result.status !== "completed" || closed || scope.aborted || lifetime.aborted) return;
+					abortCompletedPreviewBatch(state);
+					entry.completed = {
+						...issued,
+						output: result.output,
+						...(result.effectFree !== undefined ? { effectFree: result.effectFree } : {}),
+					};
+					state.turn.peers("actor_preview", previewCalls(state));
+				}, () => undefined);
+				return issued?.run;
+			});
+			const entry: PreviewEntry = { input: signature, controller, signal: scope, write: writes ? branch : undefined, run };
+			state.previews.set(id, entry);
+			scope.addEventListener("abort", () => {
+				if (entry.completed) {
+					abortCompletedPreviewBatch(state);
+					entry.completed = undefined;
+				}
+			}, { once: true, signal: lifetime });
 			return run;
 		},
 		execute: async (input, signal, executor) => {
@@ -1689,7 +1647,10 @@ function assembleAgentExecutionHost(
 			const finish = timeline.startToolWait(issued);
 			try {
 				const turnID = input.turnID ?? "";
-				const turn = turns.get(turnID);
+				const activeTurn = turns.get(turnID);
+				// The agent returns parallel calls in declaration order, regardless of completion order.
+				const ordinal = activeTurn && activeTurn.actualObservations.push(undefined) - 1;
+				const turn = activeTurn?.turn;
 				const tool = input.tools.find((t) => t.name === input.tool);
 				const args = immutableSnapshot(input.args);
 				const identity = {
@@ -1812,11 +1773,9 @@ function assembleAgentExecutionHost(
 						void pending.track(p.state.settled.then(credit));
 					} else credit();
 				}
-				lastActor.set(turnID, identity);
-				if (turn) {
-					let executed = turnActualObservations.get(turn);
-					if (!executed) turnActualObservations.set(turn, (executed = []));
-					executed.push([action?.key ?? call.tool, canonicalToolObservation(result.output, action).key]);
+				if (activeTurn && ordinal !== undefined) {
+					activeTurn.lastActor = identity;
+					activeTurn.actualObservations[ordinal] = [action?.key ?? call.tool, canonicalToolObservation(result.output, action).key];
 				}
 
 				const settlement: AgentRuntimeEvents["actor_settled"]["settlement"] = {
@@ -1886,8 +1845,8 @@ function assembleAgentExecutionHost(
 		finishTurn,
 		reconcileActorOutput: async (turnID, toolCalls, tools) => {
 			if (closed) return;
-			const turn = turns.get(turnID);
-			if (!turn) return;
+			const activeTurn = turns.get(turnID);
+			if (!activeTurn) return;
 			const data = catalog(tools);
 			const finalizedActions: ActionKey[] = [];
 			for (const call of toolCalls) {
@@ -1900,24 +1859,21 @@ function assembleAgentExecutionHost(
 				);
 				if (binding?.action) finalizedActions.push(binding.action);
 			}
-			finalizedOutputs.set(turn, finalizedActions);
-			const turnSeq = turnSequences.get(turn);
-			if (turnSeq !== undefined) {
-				for (const [startSeq, contCtrl] of continuationControllers) {
-					if (startSeq < turnSeq) {
-						contCtrl.abort();
-						continuationControllers.delete(startSeq);
-					}
+			activeTurn.finalizedOutputs = finalizedActions;
+			const turnSeq = activeTurn.sequence;
+			for (const [startSeq, contCtrl] of continuationControllers) {
+				if (startSeq < turnSeq) {
+					contCtrl.abort();
+					continuationControllers.delete(startSeq);
 				}
 			}
 			for (const [id, p] of [...predictions]) {
 				if (
-					turnSeq !== undefined &&
 					p.lastDecision <= turnSeq &&
 					!finalizedActions.some((target) => actionKeyMatch(p.key, target))
 				) {
 					p.refuted?.abort();
-					if (p.state.kind === "running") void releaseRun(id);
+					if (p.state.kind === "running") releaseRun(id);
 				}
 			}
 		},
@@ -1934,12 +1890,19 @@ function assembleAgentExecutionHost(
 				workspaceCursor = undefined;
 				await cursorToRelease?.release();
 				await maintenance;
-				await Promise.all([...unreleased].map((id) => releaseRun(id)));
-				await Promise.all(inFlight.values());
-				await session.close();
-				await Promise.all(inFlight.values());
+				for (const id of [...unreleased]) releaseRun(id);
+				await pendingReleases.drain();
+				let closeFailure: unknown;
+				try {
+					await session.close();
+				} catch (error) {
+					closeFailure = error;
+				}
+				await pendingReleases.drain();
 				await pending.drain();
 				await subscriptions.publish("session_closed", { sessionID, terminal: true });
+				if (closeFailure !== undefined) throw closeFailure;
+				if (releaseFailure !== undefined) throw releaseFailure;
 			} finally {
 				disconnect();
 				drafterPlans.finish();

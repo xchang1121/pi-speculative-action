@@ -66,13 +66,16 @@ interface PendingFork {
 }
 interface ForkStreamBranch {
 	readonly branch: ProposalBranch;
-	nextPosition: number;
 	readonly buffered: Map<number, { readonly batch: ActorForkActionBatch; readonly call: ActorForkActionCall }>;
+	readonly emitted: {
+		readonly signature: string;
+		readonly task: Promise<GeneratedCall | undefined>;
+		readonly after: ProposalBranch;
+	}[];
 }
 interface ForkAttemptScope {
 	readonly controller: AbortController;
 	readonly signal: AbortSignal;
-	readonly issued: Map<string, Promise<GeneratedCall | undefined>>;
 	readonly streams: Map<string, ForkStreamBranch>;
 }
 /** Single-slot backpressure Actor probe source: probes continuously as new stream deltas arrive while at most one fork is in flight. */
@@ -98,6 +101,7 @@ export class ActorForkPlanSource {
 				const pendingIssues: Promise<unknown>[] = [];
 				const batchSeqKey = (calls: readonly ActorForkActionCall[]) =>
 					stableStringify(calls.map((c) => [c.tool, c.input]));
+				const callSignature = (call: ActorForkActionCall) => stableStringify([call.tool, call.input]);
 				const scopeFor = (attempt: number): ForkAttemptScope => {
 					let scope = attempts.get(attempt);
 					if (!scope) {
@@ -105,7 +109,6 @@ export class ActorForkPlanSource {
 						scope = {
 							controller,
 							signal: AbortSignal.any([signal, controller.signal]),
-							issued: new Map(),
 							streams: new Map(),
 						};
 						attempts.set(attempt, scope);
@@ -113,51 +116,19 @@ export class ActorForkPlanSource {
 					return scope;
 				};
 				const issueCall = (
-					scope: ForkAttemptScope,
 					branch: ProposalBranch,
 					batch: ActorForkActionBatch,
 					call: ActorForkActionCall,
 				): Promise<GeneratedCall | undefined> => {
-					if (scope.signal.aborted) return Promise.resolve(undefined);
-					let ownedKey: string | undefined;
-					const task = branch.issue(
-						{ ...call, source: "self-speculation", group: "self-speculation:" + turnID + ":" + batch.id, feedback },
-						{
-							signal: scope.signal,
-							reuse: (after, current) => {
-								if (scope.signal.aborted) return Promise.resolve(undefined);
-								const key = stableStringify([call.tool, call.input, after ?? null]);
-								const existing = scope.issued.get(key);
-								if (existing) return existing;
-								ownedKey = key;
-								scope.issued.set(key, current);
-								return undefined;
+					const settled = branch
+						.issue({ ...call, source: "self-speculation", group: "self-speculation:" + turnID + ":" + batch.id, feedback })
+						.then(
+							(item) => {
+								if (item) count++;
+								return item;
 							},
-						},
-					);
-					const settled = task.then(
-						(item) => {
-							if (!ownedKey) return item;
-							if (!item) {
-								if (scope.issued.get(ownedKey) === task) scope.issued.delete(ownedKey);
-								return undefined;
-							}
-							count++;
-							void item.run.completion.then(
-								(done) => {
-									if (done.status !== "completed" && scope.issued.get(ownedKey!) === task) scope.issued.delete(ownedKey!);
-								},
-								() => {
-									if (scope.issued.get(ownedKey!) === task) scope.issued.delete(ownedKey!);
-								},
-							);
-							return item;
-						},
-						() => {
-							if (ownedKey && scope.issued.get(ownedKey) === task) scope.issued.delete(ownedKey);
-							return undefined;
-						},
-					);
+							() => undefined,
+						);
 					pendingIssues.push(settled);
 					return settled;
 				};
@@ -184,36 +155,55 @@ export class ActorForkPlanSource {
 						const attempt = batch.probeAttempt ?? 0;
 						if (batch.probeAttempt !== undefined && attempt < latestAttempt) continue;
 						const scope = scopeFor(attempt);
+						const branchName = batch.branch ?? "primary";
 						if (batch.streaming) {
-							const branchName = batch.branch ?? "primary";
 							let state = scope.streams.get(branchName);
 							if (!state) {
-								state = { branch: turn.branch({ chainReads: true, signal: scope.signal }), nextPosition: 0, buffered: new Map() };
+								state = {
+									branch: turn.branch({ chainReads: true, signal: scope.signal }),
+									buffered: new Map(),
+									emitted: [],
+								};
 								scope.streams.set(branchName, state);
 							}
-							if (batch.position !== undefined && batch.calls.length === 1) {
-								const pos = batch.position;
-								if (pos < state.nextPosition) continue;
-								if (pos > state.nextPosition) {
-									if (!state.buffered.has(pos)) state.buffered.set(pos, { batch, call: batch.calls[0]! });
-									continue;
-								}
-								issueCall(scope, state.branch, batch, batch.calls[0]!);
-								state.nextPosition++;
-								while (state.buffered.has(state.nextPosition)) {
-									const next = state.buffered.get(state.nextPosition)!;
-									state.buffered.delete(state.nextPosition);
-									issueCall(scope, state.branch, next.batch, next.call);
-									state.nextPosition++;
-								}
-								continue;
+							const emitStreamed = (entryBatch: ActorForkActionBatch, call: ActorForkActionCall) => {
+								const task = issueCall(state!.branch, entryBatch, call);
+								state!.emitted.push({ signature: callSignature(call), task, after: state!.branch.fork() });
+							};
+							// Both sequenced and ordinary deltas extend the same emitted prefix.
+							const start = batch.position ?? state.emitted.length;
+							for (const [offset, call] of batch.calls.entries()) {
+								const position = start + offset;
+								if (position >= state.emitted.length && !state.buffered.has(position))
+									state.buffered.set(position, { batch, call });
 							}
-							for (const call of batch.calls) issueCall(scope, state.branch, batch, call);
+							while (state.buffered.has(state.emitted.length)) {
+								const next = state.buffered.get(state.emitted.length)!;
+								state.buffered.delete(state.emitted.length);
+								emitStreamed(next.batch, next.call);
+							}
 							continue;
 						}
-						const branch = turn.branch({ chainReads: true, signal: scope.signal });
+						const stream = scope.streams.get(branchName);
+						let matched = 0;
+						if (stream) {
+							while (
+								matched < batch.calls.length &&
+								matched < stream.emitted.length &&
+								stream.emitted[matched]!.signature === callSignature(batch.calls[matched]!)
+							)
+								matched++;
+						}
 						const seqKey = batchSeqKey(batch.calls);
-						const batchPromises = batch.calls.map((call) => issueCall(scope, branch, batch, call));
+						const batchPromises: Promise<GeneratedCall | undefined>[] = stream
+							? stream.emitted.slice(0, matched).map((entry) => entry.task)
+							: [];
+						if (matched < batch.calls.length) {
+							const branch = matched > 0
+								? stream!.emitted[matched - 1]!.after.fork()
+								: turn.branch({ chainReads: true, signal: scope.signal });
+							for (const call of batch.calls.slice(matched)) batchPromises.push(issueCall(branch, batch, call));
+						}
 						if (superseding && batch.probeAttempt === committedAttempt) newAttemptTasks.push(...batchPromises);
 						if (batchPromises.length > 0) {
 							void Promise.all(batchPromises).then(async (issuedItems) => {
@@ -225,28 +215,30 @@ export class ActorForkPlanSource {
 										const done = await item!.run.completion;
 										if (done.status !== "completed" || item!.refuted?.aborted || contSignal.aborted) return undefined;
 										return {
-											...item!,
-											output: done.output,
-											...(done.effectFree !== undefined ? { effectFree: done.effectFree } : {}),
+											call: {
+												...item!,
+												output: done.output,
+												...(done.effectFree !== undefined ? { effectFree: done.effectFree } : {}),
+											},
+											producerRunID: done.producerRunID ?? item!.run.runID,
 										};
 									}),
 								);
 								if (contSignal.aborted || !completed.every((item) => Boolean(item))) return;
 								if (batch.probeAttempt !== undefined && attempt < latestAttempt) return;
 								const ready = completed.filter((item): item is NonNullable<typeof item> => Boolean(item));
-								const peerKey = stableStringify(ready.map((item) => [item.run.runID, item.key.key]));
+								const peerKey = stableStringify(ready.map((item) => [item.producerRunID, item.call.key.key]));
 								if (dispatchedPeerBatches.has(peerKey)) return;
 								dispatchedPeerBatches.add(peerKey);
 								const contController = new AbortController();
 								const contEntry = { attempt, seqKey, controller: contController };
 								activeContinuations.add(contEntry);
-								contSignal.addEventListener("abort", () => activeContinuations.delete(contEntry), { once: true });
 								turn.peers(
 									"self-speculation",
-									ready.map((item) => ({
-										...item,
-										refuted: item.refuted
-											? AbortSignal.any([item.refuted, contController.signal])
+									ready.map(({ call }) => ({
+										...call,
+										refuted: call.refuted
+											? AbortSignal.any([call.refuted, contController.signal])
 											: contController.signal,
 									})),
 								);

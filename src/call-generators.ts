@@ -1,6 +1,6 @@
 import type { ActionEffect, ActionKey } from "./action-semantics.ts";
 import type { AgentStartInput, AgentStateData } from "./agent-integration.ts";
-import type { ExecutionSession, SpeculativeRun } from "./execution-session.ts";
+import type { SpeculativeRun } from "./execution-session.ts";
 import type { ToolSettlement } from "./execution-world.ts";
 import type {
 	MaterializedSpeculativeCandidate,
@@ -34,16 +34,14 @@ export interface Prediction
 	onIssued?(): void;
 }
 export interface ProposalBranch {
+	readonly signal?: AbortSignal;
 	issue(
 		prediction: Prediction,
 		options?: {
 			readonly signal?: AbortSignal;
-			readonly reuse?: (
-				after: string | undefined,
-				current: Promise<GeneratedCall | undefined>,
-			) => Promise<GeneratedCall | undefined> | undefined;
 		},
 	): Promise<GeneratedCall | undefined>;
+	fork(options?: { readonly signal?: AbortSignal }): ProposalBranch;
 }
 /** Private to the generators and their learning/telemetry; only concrete calls cross the session. */
 export interface GeneratorTurn extends RuntimeTurnContext<AgentStartInput, AgentStateData> {
@@ -52,7 +50,6 @@ export interface GeneratorTurn extends RuntimeTurnContext<AgentStartInput, Agent
 	readonly continuationSignal?: AbortSignal;
 	/** Per-continuation signal aborted immediately when this turn finishes with a different executed batch. */
 	continuationSignalFor?(contKey: string): AbortSignal;
-	readonly session: ExecutionSession<ToolSettlement>;
 	issue(
 		prediction: Prediction,
 		options?: { after?: string; previousWrite?: string; signal?: AbortSignal },
