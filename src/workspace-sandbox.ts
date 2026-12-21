@@ -96,6 +96,7 @@ import {
 	fileIdentity,
 	FILESYSTEM_OBSERVATION_FIELDS,
 	FilesystemCaptureChangedError,
+	sameDirectoryBinding,
 	filesystemEntryType,
 	filesystemModeType,
 	filesystemMetadataDigest,
@@ -807,17 +808,9 @@ export class WorkspaceStructureCapture {
 	private readonly options: WorkspaceStructureCaptureOptions;
 	private readonly versions?: FilesystemVersionSource;
 	private readonly captureLane = new RuntimeLifecycleLane();
-	private readonly settledFiles = new Map<string, { readonly changeDigest: string; readonly file: FileContentVersion }>();
-	private readonly ebpfFiles = new Map<
-		string,
-		{
-			readonly dev: bigint;
-			readonly ino: bigint;
-			readonly changeDigest: string;
-			version: bigint;
-			readonly file: FileContentVersion;
-		}
-	>();
+	// The content snapshot already owns the bytes. Keep only the proof that accompanied the read.
+	private readonly settled = new WeakSet<FileContentVersion>();
+	private content?: { readonly files: WorkspaceContentSnapshot["files"]; readonly version?: bigint };
 	constructor(
 		root: string,
 		options: WorkspaceStructureCaptureOptions = {},
@@ -829,8 +822,7 @@ export class WorkspaceStructureCapture {
 	}
 	clear(): void {
 		this.retained = undefined;
-		this.settledFiles.clear();
-		this.ebpfFiles.clear();
+		this.content = undefined;
 	}
 	async capture(
 		observeStat?: WorkspaceStructureCaptureOptions["observeStat"],
@@ -855,8 +847,9 @@ export class WorkspaceStructureCapture {
 		const changes = since === undefined ? undefined : this.versions?.changes(since, retained?.objects ?? []);
 		const version = changes?.version;
 		const objects = changes?.objects;
+		const unstable = changes?.unstable;
 		const previous = changes ? retained?.entries : undefined;
-		if (retained && objects && !objects.size) {
+		if (retained && objects && !objects.size && !unstable?.size) {
 			this.retained = { ...retained, version: changes!.version };
 			if (observeStat)
 				await mapFilesystem([...retained.entries], async ([relative, { captured }]) =>
@@ -865,6 +858,9 @@ export class WorkspaceStructureCapture {
 			return retained;
 		}
 		return withFilesystemReadView(options.view, async (view) => {
+		const cached = this.content;
+		const tracked = version !== undefined && !options.directories ? new Map<string, { dev: bigint; ino: bigint }>() : undefined;
+		const recheck = new Map<string, { dev: bigint; ino: bigint; atime: false }>();
 		const capturedEntries = new Map<string, WorkspaceCapturedVersion>();
 		const admission: {
 			dev: bigint;
@@ -890,8 +886,9 @@ export class WorkspaceStructureCapture {
 					options.signal?.throwIfAborted();
 					subtree ||= options.directories?.get(relative) === "subtree";
 					const prior = previous?.get(relative);
-					const reused =
-						prior && !replaced && !objects!.has(`${prior.captured.info.dev}:${prior.captured.info.ino}`);
+					const priorKey = prior && `${prior.captured.info.dev}:${prior.captured.info.ino}`;
+					const unchanged = priorKey && !objects!.has(priorKey) && !unstable?.has(priorKey);
+					const reused = prior && unchanged && !replaced;
 					let captured: Awaited<ReturnType<typeof captureFilesystemEntry>>;
 					if (reused) {
 						captured = prior.captured;
@@ -929,14 +926,21 @@ export class WorkspaceStructureCapture {
 						[...excludes],
 					);
 					capturedEntries.set(relative, reused ? prior : { captured, entry });
-					const moved =
-						replaced ||
-						(!!prior &&
-							(captured.info.dev !== prior.captured.info.dev ||
-								captured.info.ino !== prior.captured.info.ino)) ||
-						(captured.info.isDirectory() &&
-							!!changes?.unstable?.has(`${captured.info.dev}:${captured.info.ino}`));
-					return { relative, entry, children, replaced: moved, subtree };
+					const { dev, ino } = captured.info;
+					const key = `${dev}:${ino}`;
+					tracked?.set(key, { dev, ino });
+					// A directory change can rebind a name without changing its former inode.
+					// Check direct children again. Unchanged subdirectories keep their own proofs.
+					const rebind = captured.info.isDirectory() && Boolean(
+						(prior && priorKey !== key) || objects?.has(key) || unstable?.has(key),
+					);
+					if (entry.kind === "file" && cached?.version !== undefined) {
+						const file = cached.files.get(relative);
+						if (file && !this.settled.has(file) && (!unchanged || file !== retained?.files.get(relative)))
+							recheck.set(key, { dev, ino, atime: false });
+					}
+					const stableParent = priorKey === key && !unstable?.has(key) ? captured.info : undefined;
+					return { relative, entry, children, replaced: rebind, stableParent, subtree };
 				},
 				options.signal,
 			);
@@ -964,7 +968,10 @@ export class WorkspaceStructureCapture {
 					files++;
 					if (options.visitEntry && !(await options.visitEntry(path.join(relative, child.name), child)))
 						continue;
-					pending.push({ relative: path.join(relative, child.name), replaced, subtree });
+					const name = path.join(relative, child.name);
+					const recheckName = replaced && (!item.stableParent ||
+						!sameDirectoryBinding(item.stableParent, child, previous?.get(name)?.captured.info));
+					pending.push({ relative: name, replaced: recheckName, subtree });
 				}
 			}
 		}
@@ -975,43 +982,10 @@ export class WorkspaceStructureCapture {
 			? { root: absoluteRoot, entries, complete }
 			: workspaceStructureSnapshot(absoluteRoot, entries, complete, internalLinks, options.allowExternalLinks);
 		if (required && !snapshot.complete) throw new Error("workspace snapshot exceeds configured limits");
-		if (options.content && !required) {
-			if (this.settledFiles.size > 0) {
-				for (const relative of this.settledFiles.keys()) {
-					if (entries.get(relative)?.kind !== "file") this.settledFiles.delete(relative);
-				}
-			}
-			if (this.versions && this.ebpfFiles.size > 0) {
-				let minCachedVersion: bigint | undefined;
-				const cachedInputs: Array<{ readonly dev: bigint; readonly ino: bigint; readonly atime: boolean }> = [];
-				const seenCached = new Set<string>();
-				for (const [relative, entry] of this.ebpfFiles) {
-					if (entries.get(relative)?.kind !== "file") {
-						this.ebpfFiles.delete(relative);
-						continue;
-					}
-					if (minCachedVersion === undefined || entry.version < minCachedVersion) minCachedVersion = entry.version;
-					const key = `${entry.dev}:${entry.ino}`;
-					if (!seenCached.has(key)) {
-						seenCached.add(key);
-						cachedInputs.push({ dev: entry.dev, ino: entry.ino, atime: false });
-					}
-				}
-				if (this.ebpfFiles.size > 0) {
-					const verified =
-						minCachedVersion !== undefined ? this.versions.changes(minCachedVersion, cachedInputs) : undefined;
-					if (!verified) {
-						this.ebpfFiles.clear();
-					} else {
-						for (const [relative, entry] of this.ebpfFiles) {
-							const key = `${entry.dev}:${entry.ino}`;
-							if (verified.objects.has(key) || verified.unstable?.has(key)) this.ebpfFiles.delete(relative);
-							else entry.version = verified.version;
-						}
-					}
-				}
-			}
-		}
+		// Only content without a structural proof needs the narrower check which ignores atime.
+		const checked = recheck.size && cached?.version !== undefined
+			? this.versions?.changes(cached.version, [...recheck.values()])
+			: undefined;
 		const content = options.content
 			? await captureWorkspaceContent(
 					snapshot,
@@ -1033,30 +1007,7 @@ export class WorkspaceStructureCapture {
 								options.signal,
 							)
 						).file;
-						if (!required) {
-							if (statChangeDigest(file.stat) !== entry.changeDigest) {
-								this.settledFiles.delete(relative);
-								this.ebpfFiles.delete(relative);
-							} else if (settledFilesystemStat(file.stat, takenAtMs, target)) {
-								this.ebpfFiles.delete(relative);
-								if (this.settledFiles.has(relative) || this.settledFiles.size < maxFiles)
-									this.settledFiles.set(relative, { changeDigest: entry.changeDigest, file });
-							} else {
-								this.settledFiles.delete(relative);
-								if (
-									admitted &&
-									version !== undefined &&
-									(this.ebpfFiles.has(relative) || this.ebpfFiles.size < maxFiles)
-								)
-									this.ebpfFiles.set(relative, {
-										dev: file.stat.dev,
-										ino: file.stat.ino,
-										changeDigest: entry.changeDigest,
-										version,
-										file,
-									});
-							}
-						}
+						if (!required && settledFilesystemStat(file.stat, takenAtMs, target)) this.settled.add(file);
 						return file;
 					},
 					{
@@ -1064,44 +1015,29 @@ export class WorkspaceStructureCapture {
 						signal: options.signal,
 						reuse: (relative, entry) => {
 							const prior = previous?.get(relative);
-							if (prior && capturedEntries.get(relative) === prior) {
-								const prevFile = retained?.files.get(relative);
-								if (prevFile && sameStructureEntry(entry, retained!.snapshot.entries.get(relative), "change"))
-									return prevFile;
+							if (prior) {
+								const { dev, ino } = prior.captured.info;
+								const key = `${dev}:${ino}`;
+								if (!objects!.has(key) && !unstable?.has(key)) {
+									const file = retained!.files.get(relative);
+									if (file && sameStructureEntry(entry, retained!.snapshot.entries.get(relative), "change")) return file;
+								}
 							}
-							if (required) return undefined;
-							const cached = this.settledFiles.get(relative);
-							if (cached && cached.changeDigest === entry.changeDigest) return cached.file;
-							const capturedInfo = capturedEntries.get(relative)!.captured;
-							const ebpfCached = this.ebpfFiles.get(relative);
-							if (
-								ebpfCached &&
-								ebpfCached.dev === capturedInfo.info.dev &&
-								ebpfCached.ino === capturedInfo.info.ino &&
-								ebpfCached.changeDigest === entry.changeDigest
-							)
-								return ebpfCached.file;
-							return undefined;
+							const file = cached?.files.get(relative);
+							if (!file || this.settled.has(file)) return file;
+							const key = `${file.stat.dev}:${file.stat.ino}`;
+							return checked && recheck.has(key) && !checked.objects.has(key) && !checked.unstable?.has(key)
+								? file
+								: undefined;
 						},
 					},
 				)
 			: { snapshot, files: new Map<string, FileContentVersion | undefined>() };
 		// Keep the starting epoch: writes during this walk are visited again on the next capture.
 		// A temporarily busy writer cannot revoke the older observations of unrelated objects.
-		if (!options.directories && snapshot.complete && version !== undefined)
-			this.retained = {
-				version,
-				...content,
-				entries: capturedEntries,
-				objects: [
-					...new Map(
-						[...capturedEntries.values()].map(({ captured: { info } }) => [
-							`${info.dev}:${info.ino}`,
-							{ dev: info.dev, ino: info.ino },
-						]),
-					).values(),
-				],
-			};
+		if (options.content && !required) this.content = { files: content.files, version: admitted ? version : undefined };
+		if (tracked && snapshot.complete && version !== undefined)
+			this.retained = { version, ...content, entries: capturedEntries, objects: [...tracked.values()] };
 		const partial = options.directories && [...capturedEntries.values()].some(
 			({ captured }) => captured.info.isDirectory() && !captured.entries,
 		);

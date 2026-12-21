@@ -92,9 +92,14 @@ export function filesystemEntryType(entry: FilesystemTypeEvidence): string {
 class DirectoryTypeEntry implements FilesystemTypeEvidence {
 	readonly name: string;
 	readonly kind: number;
-	constructor(name: string, kind: number) {
+	readonly #inode: bigint;
+	constructor(name: string, kind: number, inode: bigint) {
+		this.#inode = inode;
 		this.name = name;
 		this.kind = kind;
+	}
+	get inode(): bigint {
+		return this.#inode;
 	}
 	isFile(): boolean {
 		return this.kind === 8;
@@ -117,6 +122,11 @@ class DirectoryTypeEntry implements FilesystemTypeEvidence {
 	isBlockDevice(): boolean {
 		return this.kind === 6;
 	}
+}
+/** Directory inode numbers describe entries on the directory's own filesystem. */
+export function sameDirectoryBinding(parent: BigIntStats, name: FilesystemTypeEvidence, prior?: BigIntStats) {
+	return name instanceof DirectoryTypeEntry && name.inode !== 0n && prior?.dev === parent.dev &&
+		name.inode === prior.ino && filesystemEntryType(name) === filesystemEntryType(prior);
 }
 export const composeUnixTimestampNs = (sec: bigint, nsec: number | bigint): bigint =>
 	sec * 1_000_000_000n + BigInt(nsec);
@@ -1291,7 +1301,7 @@ function directoryImage(
 			content.fill(0, zero + 1, end);
 		}
 		const type = content[offset + 18]!;
-		if (decoded !== "." && decoded !== "..") entries.push(new DirectoryTypeEntry(decoded, type));
+		if (decoded !== "." && decoded !== "..") entries.push(new DirectoryTypeEntry(decoded, type, content.readBigUInt64LE(offset)));
 		offset = end;
 	}
 	return sort ? entries.sort((a, b) => compareUtf8Names(a.name, b.name)) : entries;
@@ -1610,7 +1620,11 @@ export async function captureFilesystemDirectory<Value = undefined>(
 			!info.isDirectory() ||
 			!sameFilesystemIdentity(before, info) ||
 			image.length !== afterEntries.length ||
-			image.some((entry, index) => entry !== identity(afterEntries[index]!))
+			image.some((entry, index) => {
+				const before = entries[index]!, after = afterEntries[index]!;
+				return entry !== identity(after) ||
+					(before instanceof DirectoryTypeEntry && after instanceof DirectoryTypeEntry && before.inode !== after.inode);
+			})
 		) {
 			const reason = !info.isDirectory()
 				? "not_directory"
