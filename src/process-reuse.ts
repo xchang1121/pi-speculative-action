@@ -1906,27 +1906,31 @@ export type ProcessHandoffLookup<Plan> = (
 	artifacts?: ReadonlyMap<Sha256Digest, VerifiedArtifactClosure>,
 	includeStore?: boolean,
 ) => Promise<Plan | undefined>;
-interface AcquireOptions<Plan> {
+interface HandoffKeys {
 	readonly key: Sha256Digest;
 	readonly aliasKey?: Sha256Digest;
 	readonly silentStderrKey?: Sha256Digest;
 	readonly scope?: ExecutionScope;
+}
+interface ProcessProducer {
+	readonly ownership: ProcessHandoffOwnership;
+	readonly executablePath: string;
+	readonly commandKey?: string;
+}
+interface AcquireOptions<Plan> extends HandoffKeys {
 	readonly signal?: AbortSignal;
 	readonly lookup: ProcessHandoffLookup<Plan>;
 	readonly join?: boolean | (() => boolean);
 	readonly boostedWait?: boolean | (() => boolean);
 	readonly excludeHandoff?: (handoff: ProcessHandoff) => boolean;
-	readonly producer?: {
-		readonly ownership: ProcessHandoffOwnership;
-		readonly executablePath: string;
-		readonly commandKey?: string;
-	};
+	readonly producer?: ProcessProducer;
 }
 /** Owns completed process evidence and pending producers. */
 export class ProcessHandoffRegistry<Invocation = never> {
 	private readonly executions = new Map<ProcessHandoff, HandoffRecord>();
 	private readonly byKey = new Map<Sha256Digest, Set<HandoffRecord>>();
 	private readonly waiters = new Map<Sha256Digest, Set<() => void>>();
+	private readonly offers = new Map<string, Set<(scope?: ExecutionScope) => void>>();
 	private readonly invocations = new WeakMap<
 		ProcessExecutionBinding,
 		{
@@ -1971,6 +1975,7 @@ export class ProcessHandoffRegistry<Invocation = never> {
 		invocation: Invocation,
 		executionMs: number,
 		aliasKey?: Sha256Digest,
+	handoff?: ProcessHandoff,
 	): ProcessExecutionBinding | undefined {
 		if (this.lifetime.sealed || !Number.isFinite(executionMs) || executionMs < 0 || this.maxRetainedBytes <= 0) return;
 		const snapshot = immutableSnapshot(invocation);
@@ -1986,13 +1991,14 @@ export class ProcessHandoffRegistry<Invocation = never> {
 				this.invocations.get(previous.binding)!.executionMs = executionMs;
 				return previous.binding;
 			}
+		const launched = handoff && this.record(key, handoff);
+		if (launched?.state.status === "running" && !launched.binding && sameScope(launched.scope, scope) &&
+			launched.executablePath === executablePath)
+			return this.retainBinding(key, launched, snapshot, executionMs);
 		const record = this.reserve(key, executablePath, new ProcessHandoffOwnership(), snapshotExecutionScope(scope), aliasKey);
-		record.state = { status: "retained" };
-		this.completedCount++;
-		record.settle();
 		const binding = this.retainBinding(key, record, snapshot, executionMs);
-		if (!binding) this.remove(record);
-		return binding;
+		this.complete(key, record);
+		return binding?.available ? binding : undefined;
 	}
 	private retainBinding(
 		key: Sha256Digest,
@@ -2093,6 +2099,21 @@ export class ProcessHandoffRegistry<Invocation = never> {
 		}
 		return false;
 	}
+	/** Defer a cold image until demand. The command can only request a full identity, never license a wait. */
+	offer(command: string, resolve: (scope?: ExecutionScope) => boolean): () => void {
+		if (this.lifetime.sealed) return () => {};
+		const pending = this.offers.get(command) ?? new Set<(scope?: ExecutionScope) => void>();
+		const withdraw = () => {
+			if (pending.delete(probe) && !pending.size) this.offers.delete(command);
+		};
+		const probe = (scope?: ExecutionScope) => {
+			try { if (resolve(scope)) withdraw(); }
+			catch { withdraw(); }
+		};
+		pending.add(probe);
+		this.offers.set(command, pending);
+		return withdraw;
+	}
 	/** Running capabilities are observable state; completion or withdrawal revokes even a borrowed callback. */
 	observeRunning(
 		key: Sha256Digest,
@@ -2112,6 +2133,11 @@ export class ProcessHandoffRegistry<Invocation = never> {
 				this.wakeRecord(record);
 			}
 		};
+	}
+	/** Registration publishes lookup keys only. Joining and replay still require the consumer's contract and proof. */
+	begin(request: HandoffKeys, producer: ProcessProducer): ProcessHandoff {
+		return this.reserve(request.key, producer.executablePath, producer.ownership, snapshotExecutionScope(request.scope),
+			request.aliasKey, producer.commandKey, request.silentStderrKey);
 	}
 	async acquire<
 		Plan extends {
@@ -2138,6 +2164,8 @@ export class ProcessHandoffRegistry<Invocation = never> {
 			this.waiters.set(watchKey, waiters);
 		}
 		try {
+			if (producer?.commandKey && !request.signal?.aborted)
+				for (const activate of this.offers.get(producer.commandKey) ?? []) activate(scope);
 			while (!this.lifetime.sealed && !request.signal?.aborted) {
 				// One subscription spans the lookup; a change invalidates only this pass's negative evidence.
 				if (changed.signal.aborted) {
@@ -2210,14 +2238,16 @@ export class ProcessHandoffRegistry<Invocation = never> {
 									waiting: waits.filter((wait) => wait.handoff === matched.record).map((wait) => wait.interval),
 								}
 							: {}),
-						settle: () => {
+						settle: releaseOnce((consumed: boolean) => {
+							if (consumed && matched && this.executions.delete(matched.record))
+								this.executions.set(matched.record, matched.record);
 							void this.lifetime.track(
 								Promise.resolve()
 									.then(() => keepArtifacts?.dispose())
 									.catch(() => undefined)
 									.finally(() => keepClaim?.()),
 							);
-						},
+						}),
 					};
 				}
 				// Each producer advances independently; join any compatible in-flight producer bounded only by caller signal.
@@ -2233,15 +2263,7 @@ export class ProcessHandoffRegistry<Invocation = never> {
 					if (producer)
 						return {
 							kind: "work",
-							work: this.reserve(
-								request.key,
-								producer.executablePath,
-								producer.ownership,
-								scope,
-								request.aliasKey,
-								producer.commandKey,
-								request.silentStderrKey,
-							),
+							work: this.begin({ ...request, scope }, producer),
 							joined: waits.length > 0,
 						};
 					break;
@@ -2364,15 +2386,9 @@ export class ProcessHandoffRegistry<Invocation = never> {
 			await artifacts.dispose();
 			return decline();
 		}
-		const record = handoff ?? this.reserve(
-			key,
-			options.executablePath,
-			new ProcessHandoffOwnership(),
-			snapshotExecutionScope(scope),
-			options.aliasKey,
-			options.commandKey,
-			options.silentStderrKey,
-		);
+		const record = handoff ?? this.begin(options, {
+			executablePath: options.executablePath, ownership: new ProcessHandoffOwnership(), commandKey: options.commandKey,
+		});
 		if (this.complete(key, record, {
 			artifacts,
 			bytes,
@@ -2390,16 +2406,18 @@ export class ProcessHandoffRegistry<Invocation = never> {
 	complete(key: Sha256Digest, handoff: ProcessHandoff, result?: HandoffResult): boolean {
 		const record = this.record(key, handoff);
 		if (!record || record.state.status !== "running") return false;
-		if (!result || !record.scope) {
+		if (!record.scope || (!result && (!record.binding || this.lifetime.sealed))) {
 			this.remove(record);
 			if (result) void this.lifetime.release(result.artifacts);
 			return true;
 		}
-		this.retainedBytes += result.bytes;
-		this.storedBytes += result.artifacts.bytes;
-		record.state = { status: "completed", result };
+		if (result) {
+			this.retainedBytes += result.bytes;
+			this.storedBytes += result.artifacts.bytes;
+			record.state = { status: "completed", result };
+		} else record.state = { status: "retained" };
 		const prevSilentKey = record.silentStderrKey;
-		const rawSilent = result.silentStderrCandidate?.weakKey;
+		const rawSilent = result?.silentStderrCandidate?.weakKey;
 		const nextSilent = rawSilent && rawSilent !== record.key && rawSilent !== record.aliasKey ? rawSilent : undefined;
 		if (nextSilent !== prevSilentKey) {
 			if (prevSilentKey) this.unindexKey(prevSilentKey, record);
@@ -2430,10 +2448,11 @@ export class ProcessHandoffRegistry<Invocation = never> {
 	dispose(): Promise<void> {
 		if (this.lifetime.sealed) return this.lifetime.dispose();
 		const closing = this.lifetime.dispose();
+		this.offers.clear();
 		for (const key of this.waiters.keys()) this.wake(key);
 		for (const record of this.executions.values()) {
 			if (record.state.status === "running") record.controller.abort(new Error("process handoff disposed"));
-			if (!this.complete(record.key, record)) this.remove(record);
+			this.remove(record);
 		}
 		return closing;
 	}
