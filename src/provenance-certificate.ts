@@ -270,9 +270,9 @@ export function createExecPrototype(input: ProcessPrototypeInput): ExecPrototype
 		),
 	});
 }
-/** Project only a producer whose complete trace proved byte-only output and default SIGPIPE behavior. */
-export function byteStreamPrototype(prototype: ExecPrototype): ExecPrototype | undefined {
-	const context = prototype.byteStreamContextDigest;
+/** Project byte-only output, optionally requiring distinct observed stderr with no emitted bytes. */
+function streamPrototype(prototype: ExecPrototype, silentStderr: boolean): ExecPrototype | undefined {
+	const context = silentStderr ? prototype.silentStderrContextDigest : prototype.byteStreamContextDigest;
 	if (
 		!context ||
 		prototype.inheritedFDs.some(
@@ -284,49 +284,28 @@ export function byteStreamPrototype(prototype: ExecPrototype): ExecPrototype | u
 	return normalizePrototype({
 		...prototype,
 		processContextDigest: context,
-		silentStderrContextDigest: undefined,
-		distinctObservedStderr: undefined,
-		observedOutputStreams: undefined,
-		silentStderr: undefined,
-		streamMetadataObserved: false,
-		// Every descriptor digest includes the entire context. Re-key stdin too;
-		// its own type, flags and identity remain exact inside the projected context.
-		inheritedFDs: prototype.inheritedFDs.map((descriptor) => ({
-			...(descriptor.fd === 0 || descriptor.type === "device"
-				? descriptor
-				: { fd: descriptor.fd, type: "pipe" as const }),
-			flagsDigest: sha256Digest(context + "\0" + descriptor.fd),
-		})),
-	});
-}
-/** Project a byte-only producer whose distinct observed stderr emitted zero bytes; matches any stderr routing. */
-export function silentStderrPrototype(prototype: ExecPrototype): ExecPrototype | undefined {
-	const context = prototype.silentStderrContextDigest;
-	if (
-		!context ||
-		prototype.inheritedFDs.some(
-			(descriptor) =>
-				descriptor.fd > 2 || (descriptor.fd > 0 && !["pipe", "socket", "regular", "device"].includes(descriptor.type)),
-		)
-	)
-		return;
-	return normalizePrototype({
-		...prototype,
-		processContextDigest: context,
-		byteStreamContextDigest: undefined,
+		byteStreamContextDigest: silentStderr ? undefined : context,
+		silentStderrContextDigest: silentStderr ? context : undefined,
 		distinctObservedStderr: undefined,
 		observedOutputStreams: undefined,
 		streamMetadataObserved: false,
-		silentStderr: true,
+		silentStderr: silentStderr ? true : undefined,
+		// All descriptor digests include the context. Retain stdin and unrelated device identities.
 		inheritedFDs: prototype.inheritedFDs.map((descriptor) => ({
-			...(descriptor.fd === 0 || (descriptor.fd === 1 && descriptor.type === "device")
-				? descriptor
-				: descriptor.fd === 2
-					? { fd: 2, type: "null" as const }
+			...(silentStderr && descriptor.fd === 2
+				? { fd: 2, type: "null" as const }
+				: descriptor.fd === 0 || descriptor.type === "device"
+					? descriptor
 					: { fd: descriptor.fd, type: "pipe" as const }),
 			flagsDigest: sha256Digest(context + "\0" + descriptor.fd),
 		})),
 	});
+}
+export function byteStreamPrototype(prototype: ExecPrototype): ExecPrototype | undefined {
+	return streamPrototype(prototype, false);
+}
+export function silentStderrPrototype(prototype: ExecPrototype): ExecPrototype | undefined {
+	return streamPrototype(prototype, true);
 }
 export function processWeakKey(prototype: ExecPrototype): Sha256Digest {
 	return digestObject({ prototype: normalizePrototype(prototype) });

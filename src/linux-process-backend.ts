@@ -807,15 +807,38 @@ type ActorImageRecorder = (
 	installed: { dev: bigint; ino: bigint },
 	clock: HeldExecClock,
 ) => void | Promise<void>;
-interface PreparedActorProcess {
+interface ObservedProcessResult {
 	readonly prototype: ExecPrototype;
 	readonly observation: ExecutionObservation;
 	readonly exit: ExitOutcome;
+	readonly observedProcessMs: number;
+}
+interface ProvenProcess extends ObservedProcessResult {
+	readonly dependencyCertificate: DynamicDependencyCertificate;
+	readonly wholeCommand: boolean;
+}
+interface PreparedActorProcess extends ProvenProcess {
 	readonly computation: TimelineInterval;
-	readonly dependencies: readonly DynamicDependency[];
-	readonly taints: readonly ProvenanceTaint[];
 	readonly validate: () => boolean;
-	readonly whole: boolean;
+}
+interface ReservedProcess extends ObservedProcessResult {
+	readonly weakKey: Sha256Digest;
+	readonly work: ProcessHandoff;
+	readonly commandKey: string;
+	readonly output: readonly { readonly fd: 1 | 2; readonly data: Buffer }[];
+	readonly onStage?: (stage: string) => void;
+}
+/** The live registry and history must query the same projections, including after a wake. */
+function processLookupKeys(prototype: ExecPrototype) {
+	const weakKey = processWeakKey(prototype);
+	const bytes = byteStreamPrototype(prototype);
+	const silent = silentStderrPrototype(prototype);
+	const aliasKey = bytes && processWeakKey(bytes);
+	const silentStderrKey = silent && processWeakKey(silent);
+	const weakKeys = [weakKey];
+	if (aliasKey) weakKeys.push(aliasKey);
+	if (silentStderrKey) weakKeys.push(silentStderrKey);
+	return { weakKey, aliasKey, silentStderrKey, weakKeys };
 }
 interface ObservedProcessLineage {
 	readonly pid: number;
@@ -1093,13 +1116,7 @@ export class LinuxProcessReuseBackend {
 				}
 			}
 			this.syncHeldExecFilter();
-			const bytesOnly = byteStreamPrototype(certificate.prototype);
-			const silent = silentStderrPrototype(certificate.prototype);
-			const weakKeys = [
-				certificate.weakKey,
-				...(bytesOnly ? [processWeakKey(bytesOnly)] : []),
-				...(silent ? [processWeakKey(silent)] : []),
-			];
+			const { weakKeys } = processLookupKeys(certificate.prototype);
 			void this.actorPublications.track(
 				this.store
 					.deleteByWeakKeys(certificate.prototype.executablePath, weakKeys)
@@ -1335,13 +1352,7 @@ export class LinuxProcessReuseBackend {
 					this.boundRequest(binding, invocation, projection, signal),
 				);
 				if (this.disposal || signal.aborted) return false;
-				const lookupKeys = [
-					...new Set(
-						[output.prototype, byteStreamPrototype(output.prototype), silentStderrPrototype(output.prototype)]
-							.filter((item): item is ExecPrototype => Boolean(item))
-							.map(processWeakKey),
-					),
-				];
+				const lookupKeys = new Set(processLookupKeys(output.prototype).weakKeys);
 				const checked = new Set<Sha256Digest>();
 				let sawIndeterminate = false;
 				return withDependencyValidationScope({ signal }, async (validate) => {
@@ -1607,14 +1618,9 @@ export class LinuxProcessReuseBackend {
 							reusableTopLevel = { prototype, scheduling };
 							const commandKey = processCommandKey(prototype.executablePath, prototype.argvDigest);
 							if (this.unstableCommands.has(commandKey)) return;
-							const exactKey = processWeakKey(prototype);
-							const bytesOnly = byteStreamPrototype(prototype);
-							const aliasKey = bytesOnly ? processWeakKey(bytesOnly) : undefined;
-							const silent = silentStderrPrototype(prototype);
-							const silentStderrKey = silent ? processWeakKey(silent) : undefined;
-							const weakKeys = [exactKey, ...(aliasKey ? [aliasKey] : []), ...(silentStderrKey ? [silentStderrKey] : [])];
+							const { weakKey, aliasKey, silentStderrKey, weakKeys } = processLookupKeys(prototype);
 							const acquired = await this.handoffs.acquire({
-								key: exactKey,
+								key: weakKey,
 								aliasKey,
 								silentStderrKey,
 								scope: this.observations.getStore()?.scope ?? request.scope,
@@ -2151,59 +2157,9 @@ export class LinuxProcessReuseBackend {
 							await this.appendOutputJournal(journal, item.observation.output ?? []);
 							if (channel && item.observation.controlledSocketUsed) await channel.validate();
 							if (!item.validate()) continue;
-							const certInput: import("./provenance-certificate.ts").ProcessCertificateInput = {
-								prototype: item.prototype,
-								producer: {
-									observer: { provider: "execution_domain", fingerprint: OBSERVER_FINGERPRINT },
-									execution: { authority: "actor" },
-								},
-								dependencyCertificate: { complete: true, dependencies: item.dependencies, taints: item.taints },
-								result: {
-									replayProfile: "buffered_noninteractive",
-									journal,
-									exit: item.exit,
-									streamMetadataObserved: item.observation.streamMetadataObserved,
-									...(item.observation.outputStatusFlags ? { outputStatusFlags: item.observation.outputStatusFlags } : {}),
-									observedProcessMs: item.computation.completedAt - item.computation.startedAt,
-									computation: TimelineInterval.serialize(item.computation),
-								},
-							};
-							const allowByteStream = !item.whole;
-							const sealed = sealProcessCertificate(certInput);
-							const itemCommandKey = processCommandKey(item.prototype.executablePath, item.prototype.argvDigest);
-							if (!this.recordObservedStability(itemCommandKey, sealed)) continue;
-							const byteStreamSealed = this.projectedCertificate(sealed, "byteStream", allowByteStream);
-							const silentStderrSealed = this.projectedCertificate(sealed, "silentStderr", allowByteStream);
-							let admittedLive = false;
-							if (actorScope) {
-								admittedLive = await this.handoffs.admitCompleted({
-									key: sealed.weakKey,
-									executablePath: item.prototype.executablePath,
-									scope: actorScope,
-									input: certInput,
-									computation: item.computation,
-									commandKey: itemCommandKey,
-									aliasKey: byteStreamSealed?.weakKey,
-									silentStderrKey: silentStderrSealed?.weakKey,
-									signal: publishSignal,
-									sealed,
-									byteStreamCandidate: byteStreamSealed,
-									silentStderrCandidate: silentStderrSealed,
-								});
-								if (this.unstableCommands.has(itemCommandKey)) {
-									this.handoffs.retireCommand(itemCommandKey);
-									admittedLive = false;
-								}
-							}
-							let persisted = false;
-							if (persistCompleted && !this.unstableCommands.has(itemCommandKey)) {
-								const toPersist = silentStderrSealed ?? byteStreamSealed ?? sealed;
-								persisted = await this.planner.publishCompleted(toPersist, acceptedReplayTaints());
-							}
-							if (admittedLive || persisted) {
-								publishedAny = true;
-								this.add(undefined, item.whole ? "wholeCommandPublished" : "published");
-							}
+							if (await this.admitProcess(item, journal, item.computation, {
+								scope: actorScope, signal: publishSignal, persistCompleted,
+							})) publishedAny = true;
 						}
 					});
 					if (publishedAny) this.syncHeldExecFilter();
@@ -2321,7 +2277,12 @@ export class LinuxProcessReuseBackend {
 		}
 		const validate = proof.seal(dependencies, (target) => target, ephemeralPaths);
 		if (!validate()) return undefined;
-		return { prototype, observation, exit, computation, dependencies, taints, validate, whole };
+		return {
+			prototype, observation, exit, computation, validate,
+			observedProcessMs: computation.completedAt - computation.startedAt,
+			dependencyCertificate: { complete: true, dependencies, taints },
+			wholeCommand: whole,
+		};
 	}
 	private async captureActorFiles(
 		observation: ExecutionObservation,
@@ -3136,19 +3097,7 @@ export class LinuxProcessReuseBackend {
 				admission: { kind: "unverified" } as SessionAdmissionState,
 				transaction: undefined as Promise<WorkspaceTransactionCapture> | undefined,
 				executions: 0,
-				pendingOutlet: undefined as
-					| {
-							readonly weakKey: Sha256Digest;
-							readonly work: ProcessHandoff;
-							readonly commandKey: string;
-							readonly prototype: ExecPrototype;
-							readonly output: readonly { readonly fd: 1 | 2; readonly data: Buffer }[];
-							readonly exit: ProcessResultRecord["exit"];
-							readonly observation: ExecutionObservation;
-							readonly observedProcessMs: number;
-							readonly computation: TimelineInterval;
-					  }
-					| undefined,
+				pendingOutlet: undefined as (ReservedProcess & { readonly computation: TimelineInterval }) | undefined,
 				capture: undefined as Promise<WorkspaceTransactionDelta> | undefined,
 				topLevelEvidence: undefined as DynamicDependencyCertificate | undefined,
 				dependencyOrigins: undefined as ReadonlyMap<string, string> | undefined,
@@ -3589,11 +3538,7 @@ export class LinuxProcessReuseBackend {
 							),
 						);
 				const { computation: preparation, output: observedPrototype } = captured;
-				const weakKey = processWeakKey(observedPrototype);
-				const bytesPrototype = byteStreamPrototype(observedPrototype);
-				const aliasKey = bytesPrototype ? processWeakKey(bytesPrototype) : undefined;
-				const silentPrototype = silentStderrPrototype(observedPrototype);
-				const silentStderrKey = silentPrototype ? processWeakKey(silentPrototype) : undefined;
+				const { weakKey, aliasKey, silentStderrKey, weakKeys } = processLookupKeys(observedPrototype);
 				const executablePath = observedPrototype.executablePath;
 				const actorDeniedPaths = sensitivePaths(this.options.storeRoot, this.options.deniedPaths);
 				const acceptSpeculativeProducer = (candidate: ProcessProducerProof) =>
@@ -3620,7 +3565,7 @@ export class LinuxProcessReuseBackend {
 						},
 						lookup: (live, excludedCertificates, artifacts, includeStore) =>
 							isStable()
-								? this.planPrototype(observedPrototype, session.projection, acceptSpeculativeProducer, {
+								? this.plan(weakKeys, executablePath, session.projection, acceptSpeculativeProducer, {
 										commandKey,
 										session,
 										live,
@@ -4992,39 +4937,14 @@ export class LinuxProcessReuseBackend {
 	}
 	private async publishProcessCertificate(
 		session: ActiveSession,
-		params: {
-			readonly weakKey: Sha256Digest;
-			readonly work: ProcessHandoff;
-			readonly commandKey: string;
-			readonly prototype: ExecPrototype;
-			readonly dependencyCertificate: DynamicDependencyCertificate;
+		params: ReservedProcess & ProvenProcess & {
 			readonly effects: WorkspaceTransactionDiff;
 			readonly external: Awaited<ReturnType<typeof privateCommits>>;
-			readonly output: readonly { readonly fd: 1 | 2; readonly data: Buffer }[];
-			readonly exit: ProcessResultRecord["exit"];
-			readonly observation: ExecutionObservation;
-			readonly observedProcessMs: number;
-			readonly wholeCommand: boolean;
 			readonly computation?: TimelineInterval;
-			readonly onStage?: (stage: string) => void;
 		},
 		finalize?: (publish: (computation: TimelineInterval) => Promise<void>) => Promise<void>,
 	): Promise<void> {
-		const {
-			weakKey,
-			work,
-			commandKey,
-			prototype,
-			dependencyCertificate,
-			effects,
-			external,
-			output,
-			exit,
-			observation,
-			observedProcessMs,
-			wholeCommand,
-			onStage,
-		} = params;
+		const { effects, external, output } = params;
 		await this.store.withPublication(async () => {
 			const journal: OrderedEffectEvent[] = [];
 			for (const { logicalPath, change } of [
@@ -5065,69 +4985,95 @@ export class LinuxProcessReuseBackend {
 			}
 			await this.appendOutputJournal(journal, output);
 			const commit = async (computation: TimelineInterval) => {
-				const result: ProcessResultRecord = {
-					replayProfile: "buffered_noninteractive",
-					streamMetadataObserved: observation.streamMetadataObserved,
-					...(observation.outputStatusFlags ? { outputStatusFlags: observation.outputStatusFlags } : {}),
-					observedProcessMs,
-					journal,
-					exit,
-					computation: TimelineInterval.serialize(computation),
-				};
-				const input: import("./provenance-certificate.ts").ProcessCertificateInput = {
-					prototype,
-					producer: wholeCommand ? session.producer : session.nestedProducer,
-					dependencyCertificate,
-					result,
-				};
-				const sealed = sealProcessCertificate(input);
-				if (this.recordObservedStability(commandKey, sealed)) {
-					const byteStreamSealed = this.projectedCertificate(sealed, "byteStream", true);
-					const silentStderrSealed = this.projectedCertificate(sealed, "silentStderr", true);
-					onStage?.("handoff_registration");
-					const publishedLive = await this.handoffs.publish(
-						weakKey,
-						work,
-						input,
-						computation,
-						undefined,
-						undefined,
-						sealed,
-						byteStreamSealed,
-						silentStderrSealed,
-					);
-					if (this.unstableCommands.has(commandKey)) {
-						this.handoffs.retireCommand(commandKey);
-					} else {
-						if (publishedLive) {
-							this.add(session, wholeCommand ? "wholeCommandPublished" : "published");
-							this.syncHeldExecFilter();
-						}
-						if (speculativeConfig().processReuse.persistCompletedCertificates) {
-							const persisted = silentStderrSealed ?? byteStreamSealed ?? sealed;
-							const refs = referencedArtifacts(persisted);
-							let retained = refs.length === 0;
-							const currentCapture = this.store.artifacts.currentCapture();
-							if (!retained && currentCapture) {
-								const pendingArtifacts = (session.pendingArtifacts ??= new ArtifactReadView(
-									this.store.artifacts,
-									{ maxStoredBytes: this.store.limits.maxBytes, maxOpenChunks: 0 },
-								));
-								retained = await pendingArtifacts
-									.restore(refs, currentCapture, session.signal)
-									.catch(() => false);
-							}
-							if (retained && !this.unstableCommands.has(commandKey))
-								session.pendingCertificates.set(persisted.id, { commandKey, certificate: persisted });
-						}
-					}
-				} else {
-					this.handoffs.complete(weakKey, work);
-				}
+				await this.admitProcess(params, journal, computation, { session, reservation: params });
 			};
 			if (finalize) await finalize(commit);
 			else await commit(params.computation!);
 		}, true);
+	}
+	/** Proof construction ends here. Live reservations and post-execution observations share one sealed result. */
+	private async admitProcess(
+		item: ProvenProcess,
+		journal: OrderedEffectEvent[],
+		computation: TimelineInterval,
+		target: { readonly session: ActiveSession; readonly reservation: ReservedProcess } |
+			{ readonly scope?: ExecutionScope; readonly signal: AbortSignal; readonly persistCompleted: boolean },
+	): Promise<boolean> {
+		const { prototype, observation, dependencyCertificate, exit, observedProcessMs, wholeCommand } = item;
+		const reservation = "reservation" in target ? target.reservation : undefined;
+		const commandKey = reservation?.commandKey ?? processCommandKey(prototype.executablePath, prototype.argvDigest);
+		const sealed = sealProcessCertificate({
+			prototype,
+			producer: "session" in target ? (wholeCommand ? target.session.producer : target.session.nestedProducer) : {
+				observer: { provider: "execution_domain", fingerprint: OBSERVER_FINGERPRINT },
+				execution: { authority: "actor" },
+			},
+			dependencyCertificate,
+			result: {
+				replayProfile: "buffered_noninteractive",
+				streamMetadataObserved: observation.streamMetadataObserved,
+				...(observation.outputStatusFlags ? { outputStatusFlags: observation.outputStatusFlags } : {}),
+				observedProcessMs,
+				journal,
+				exit,
+				computation: TimelineInterval.serialize(computation),
+			},
+		});
+		if (!this.recordObservedStability(commandKey, sealed)) {
+			if (reservation) this.handoffs.complete(reservation.weakKey, reservation.work);
+			return false;
+		}
+		const project = Boolean(reservation) || !wholeCommand;
+		const bytes = this.projectedCertificate(sealed, "byteStream", project);
+		const silent = this.projectedCertificate(sealed, "silentStderr", project);
+		reservation?.onStage?.("handoff_registration");
+		const admitted = await this.handoffs.admitCompleted({
+			key: reservation?.weakKey ?? sealed.weakKey,
+			handoff: reservation?.work,
+			executablePath: prototype.executablePath,
+			...("session" in target ? {} : { scope: target.scope, signal: target.signal }),
+			input: sealed,
+			sealed,
+			computation,
+			commandKey,
+			aliasKey: bytes?.weakKey,
+			silentStderrKey: silent?.weakKey,
+			byteStreamCandidate: bytes,
+			silentStderrCandidate: silent,
+		});
+		if (this.unstableCommands.has(commandKey)) {
+			this.handoffs.retireCommand(commandKey);
+			return false;
+		}
+		const certificate = silent ?? bytes ?? sealed;
+		const metric = wholeCommand ? "wholeCommandPublished" : "published";
+		if (!("session" in target)) {
+			const persisted = target.persistCompleted &&
+				await this.planner.publishCompleted(certificate, acceptedReplayTaints());
+			if (admitted || persisted) this.add(undefined, metric);
+			return admitted || persisted;
+		}
+		const { session } = target;
+		if (admitted) {
+			this.add(session, metric);
+			this.syncHeldExecFilter();
+		}
+		// A reserved result may enter history only when its session reaches the sealing boundary.
+		if (speculativeConfig().processReuse.persistCompletedCertificates) {
+			const refs = referencedArtifacts(certificate);
+			let retained = refs.length === 0;
+			const capture = this.store.artifacts.currentCapture();
+			if (!retained && capture) {
+				const artifacts = (session.pendingArtifacts ??= new ArtifactReadView(
+					this.store.artifacts,
+					{ maxStoredBytes: this.store.limits.maxBytes, maxOpenChunks: 0 },
+				));
+				retained = await artifacts.restore(refs, capture, session.signal).catch(() => false);
+			}
+			if (retained && !this.unstableCommands.has(commandKey))
+				session.pendingCertificates.set(certificate.id, { commandKey, certificate });
+		}
+		return admitted;
 	}
 	private async sealSessionEvidence(session: ActiveSession): Promise<SandboxWorkspaceChange[]> {
 		const pendingOutlet = session.sealing.pendingOutlet;
@@ -5288,21 +5234,6 @@ export class LinuxProcessReuseBackend {
 					},
 				),
 		};
-	}
-	private async planPrototype(
-		prototype: ExecPrototype,
-		projection: ExecutionPathProjection,
-		accept: (producer: ProcessProducerProof) => boolean,
-		options: Parameters<LinuxProcessReuseBackend["plan"]>[4],
-	) {
-		const exactKey = processWeakKey(prototype);
-		const bytesOnly = byteStreamPrototype(prototype);
-		const bytesKey = bytesOnly ? processWeakKey(bytesOnly) : undefined;
-		const silent = silentStderrPrototype(prototype);
-		const silentKey = silent ? processWeakKey(silent) : undefined;
-		const keys = [exactKey, ...(bytesKey ? [bytesKey] : []), ...(silentKey ? [silentKey] : [])];
-		const commandKey = options?.commandKey ?? processCommandKey(prototype.executablePath, prototype.argvDigest);
-		return this.plan(keys, prototype.executablePath, projection, accept, { ...options, commandKey });
 	}
 	private async plan(
 		weakKeys: readonly Sha256Digest[],
@@ -5774,12 +5705,7 @@ export class LinuxProcessReuseBackend {
 				platformFingerprint,
 				stepContext,
 			);
-			const weakKey = processWeakKey(prototype);
-			const bytesPrototype = byteStreamPrototype(prototype);
-			const aliasKey = bytesPrototype ? processWeakKey(bytesPrototype) : undefined;
-			const silentPrototype = silentStderrPrototype(prototype);
-			const silentStderrKey = silentPrototype ? processWeakKey(silentPrototype) : undefined;
-			const weakKeys = [weakKey, ...(aliasKey ? [aliasKey] : []), ...(silentStderrKey ? [silentStderrKey] : [])];
+			const { weakKey, aliasKey, silentStderrKey, weakKeys } = processLookupKeys(prototype);
 			const continued = () => measured({
 				kind: "continue",
 				observeCompletion: (learning || completionRecorder) ? async (durationMs, clock) => {

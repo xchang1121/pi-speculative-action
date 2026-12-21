@@ -2308,46 +2308,6 @@ export class ProcessHandoffRegistry<Invocation = never> {
 			this.trim();
 		});
 	}
-	private async prepareCompletedResult(
-		input: ProcessCertificateInput,
-		computation: TimelineInterval,
-		source?: ArtifactSource,
-		signal?: AbortSignal,
-		sealed?: ProcessProvenanceCertificate,
-		byteStreamCandidate?: ProcessProvenanceCertificate,
-		silentStderrCandidate?: ProcessProvenanceCertificate,
-	): Promise<HandoffResult | undefined> {
-		if (!certificateReplayable(input, speculativeConfig().processReuse.replayAcceptedTaints)) return;
-		const candidate =
-			sealed ??
-			sealProcessCertificate({
-				...input,
-				result: {
-					...input.result,
-					computation: input.result.computation ?? TimelineInterval.serialize(computation),
-				},
-			});
-		const metadata = Buffer.byteLength(JSON.stringify(candidate));
-		const artifacts =
-			metadata <= this.maxRetainedBytes
-				? await this.store.loadArtifacts(referencedArtifacts(candidate), signal, source)
-				: undefined;
-		const bytes = metadata + (artifacts?.memoryBytes ?? 0);
-		if (!artifacts || bytes > this.maxRetainedBytes) {
-			if (artifacts) await artifacts.dispose();
-			return;
-		}
-		return {
-			artifacts,
-			bytes,
-			computation,
-			candidate,
-			...(byteStreamCandidate ? { byteStreamCandidate } : {}),
-			...(silentStderrCandidate ? { silentStderrCandidate } : {}),
-			complete: candidate.dependencyCertificate.complete,
-			executionMs: candidate.result.observedProcessMs ?? 0,
-		};
-	}
 	/** Register the producer's retained versions; extending their lifetime into history is an explicit store operation. */
 	async publish(
 		key: Sha256Digest,
@@ -2360,30 +2320,23 @@ export class ProcessHandoffRegistry<Invocation = never> {
 		byteStreamCandidate?: ProcessProvenanceCertificate,
 		silentStderrCandidate?: ProcessProvenanceCertificate,
 	): Promise<boolean> {
-		if (this.record(key, handoff)?.state.status !== "running")
-			throw new Error("process handoff is no longer running");
-		const prepared = await this.prepareCompletedResult(
+		return this.admitCompleted({
+			key,
+			handoff,
+			executablePath: input.prototype.executablePath,
 			input,
-			computation ?? new TimelineInterval(handoff.startedAt, performance.now()),
+			computation: computation ?? new TimelineInterval(handoff.startedAt, performance.now()),
 			source,
-			AbortSignal.any([handoff.signal, signal]),
+			signal,
 			sealed,
 			byteStreamCandidate,
 			silentStderrCandidate,
-		);
-		if (!prepared) {
-			this.complete(key, handoff);
-			return false;
-		}
-		if (!this.complete(key, handoff, prepared)) {
-			await prepared.artifacts.dispose();
-			throw new Error("process handoff has no complete owned result");
-		}
-		return true;
+		});
 	}
-	/** Admit an already-completed, independently proven certificate directly into live memory under its real scope. */
+	/** Complete a reservation or retain an independently proven result under its actual scope. */
 	async admitCompleted(options: {
 		readonly key: Sha256Digest;
+		readonly handoff?: ProcessHandoff;
 		readonly executablePath: string;
 		readonly scope?: ExecutionScope;
 		readonly input: ProcessCertificateInput;
@@ -2397,35 +2350,57 @@ export class ProcessHandoffRegistry<Invocation = never> {
 		readonly byteStreamCandidate?: ProcessProvenanceCertificate;
 		readonly silentStderrCandidate?: ProcessProvenanceCertificate;
 	}): Promise<boolean> {
-		if (this.lifetime.sealed || options.signal?.aborted || !options.scope) return false;
-		const prepared = await this.prepareCompletedResult(
-			options.input,
-			options.computation,
-			options.source,
-			options.signal,
-			options.sealed,
-			options.byteStreamCandidate,
-			options.silentStderrCandidate,
-		);
-		if (!prepared) return false;
-		if (this.lifetime.sealed || options.signal?.aborted) {
-			await prepared.artifacts.dispose();
+		const { key, handoff, input, computation, scope, source } = options;
+		if (handoff) {
+			if (this.record(key, handoff)?.state.status !== "running")
+				throw new Error("process handoff is no longer running");
+		} else if (this.lifetime.sealed || options.signal?.aborted || !scope) return false;
+		const signal = handoff && options.signal && options.signal !== handoff.signal
+			? AbortSignal.any([handoff.signal, options.signal])
+			: handoff?.signal ?? options.signal;
+		const decline = () => {
+			if (handoff) this.complete(key, handoff);
 			return false;
+		};
+		if (!certificateReplayable(input, speculativeConfig().processReuse.replayAcceptedTaints)) return decline();
+		const candidate = options.sealed ?? sealProcessCertificate({
+			...input,
+			result: {
+				...input.result,
+				computation: input.result.computation ?? TimelineInterval.serialize(computation),
+			},
+		});
+		const metadata = Buffer.byteLength(JSON.stringify(candidate));
+		if (metadata > this.maxRetainedBytes) return decline();
+		const artifacts = await this.store.loadArtifacts(referencedArtifacts(candidate), signal, source);
+		if (!artifacts) return decline();
+		const bytes = metadata + artifacts.memoryBytes;
+		if (bytes > this.maxRetainedBytes || (!handoff && (this.lifetime.sealed || signal?.aborted))) {
+			await artifacts.dispose();
+			return decline();
 		}
-		const record = this.reserve(
-			options.key,
+		const record = handoff ?? this.reserve(
+			key,
 			options.executablePath,
 			new ProcessHandoffOwnership(),
-			snapshotExecutionScope(options.scope),
+			snapshotExecutionScope(scope),
 			options.aliasKey,
 			options.commandKey,
 			options.silentStderrKey,
 		);
-		if (!this.complete(options.key, record, prepared)) {
-			await prepared.artifacts.dispose();
-			return false;
-		}
-		return true;
+		if (this.complete(key, record, {
+			artifacts,
+			bytes,
+			computation,
+			candidate,
+			byteStreamCandidate: options.byteStreamCandidate,
+			silentStderrCandidate: options.silentStderrCandidate,
+			complete: candidate.dependencyCertificate.complete,
+			executionMs: candidate.result.observedProcessMs ?? 0,
+		})) return true;
+		await artifacts.dispose();
+		if (handoff) throw new Error("process handoff has no complete owned result");
+		return false;
 	}
 	complete(key: Sha256Digest, handoff: ProcessHandoff, result?: HandoffResult): boolean {
 		const record = this.record(key, handoff);
