@@ -558,11 +558,7 @@ interface DispatcherResponse {
 	readonly reusable?: boolean;
 }
 type WriterTraceState =
-	| {
-			readonly kind: "traced";
-			readonly tail: TraceTail;
-			readonly execution?: { readonly pid: number; readonly start: number };
-	  }
+	| { readonly kind: "traced"; readonly tail: TraceTail }
 	| { readonly kind: "settled"; readonly writes: readonly TracedWrite[]; readonly unsafe?: boolean };
 let sessionWriterSequence = 0;
 /** A brokered run writing into a session's workspace: its launcher's pid and, once known, what it and the runs brokered from its tree wrote. */
@@ -575,7 +571,7 @@ interface SessionWriter {
 	readonly replayed?: true;
 	readonly outputEndpoints?: readonly string[];
 	endedAt?: number;
-	trace: WriterTraceState;
+	trace?: WriterTraceState;
 	readonly pid?: number;
 	pids?: readonly number[];
 	closedPids?: readonly number[];
@@ -622,13 +618,12 @@ function mergeObservedAccess(
 async function readWriterTrace(
 	writer: SessionWriter,
 ): Promise<{ readonly writes: readonly TracedWrite[]; readonly unsafe?: boolean }> {
-	const state = writer.trace;
+	const state = writer.trace!;
 	if (state.kind === "settled") return state;
 	try {
-		const snap = await state.tail.read();
-		return state.execution ? summarizeExecutionInterval(snap, state.execution) : snap;
+		return await state.tail.read();
 	} catch (error) {
-		if (writer.trace.kind === "settled") return writer.trace;
+		if (writer.trace?.kind === "settled") return writer.trace;
 		throw error;
 	}
 }
@@ -3386,7 +3381,7 @@ export class LinuxProcessReuseBackend {
 		held: HeldExecProcess,
 	): Promise<HeldExecDecision> {
 		const native = { kind: "continue" } as const;
-		if (owner.trace.kind !== "traced" || session.lifecycle.sealed) return native;
+		if (owner.trace?.kind !== "traced" || session.lifecycle.sealed) return native;
 		const source = owner.trace.tail;
 		const ns = session.kernelMountNs;
 		ns.rootPid ??= held.pid;
@@ -4215,9 +4210,8 @@ export class LinuxProcessReuseBackend {
 							owner: session.token,
 							order: ++sessionWriterSequence,
 							startedAt: Date.now(),
-							trace: { kind: "traced", tail, ...(domain ? { execution: domain.execution } : {}) },
 							ownershipReady: ownershipSettled.promise,
-							...(domain ? { pid: domain.pid } : {}),
+							...(domain ? { pid: domain.pid } : { trace: { kind: "traced", tail } }),
 						};
 						registerSessionWriter(session, writer);
 						stage = "execution";
@@ -4340,7 +4334,6 @@ export class LinuxProcessReuseBackend {
 							session.signal.throwIfAborted();
 							if (exited.status !== "completed") throw new Error("execution domain closed");
 							writer.endedAt = Date.now();
-							completedObservation = await observe();
 							const signal = exited.value & 127;
 							outcome = {
 								code: signal ? null : exited.value >> 8,
@@ -4349,7 +4342,7 @@ export class LinuxProcessReuseBackend {
 											([, number]) => number === signal,
 										)?.[0] as NodeJS.Signals) ?? "SIGKILL")
 									: null,
-								output: completedObservation.output ?? [],
+								output: [],
 							};
 						} else {
 							outcome = await session.boundary
@@ -4583,6 +4576,7 @@ export class LinuxProcessReuseBackend {
 								});
 							}
 							try {
+							if (domain && observation.output) outcome = { ...outcome, output: observation.output };
 							own.pids ??= observation.pids;
 							own.closedPids ??= closedWriterPids(observation);
 							own.written ??= observation.written ?? [];
@@ -4898,34 +4892,24 @@ export class LinuxProcessReuseBackend {
 						}
 						if (writer) {
 							writer.endedAt ??= Date.now();
-							if (writer.trace.kind === "traced") {
-								const { tail: activeTail, execution } = writer.trace;
-								if (session.signal.aborted || (outlet && work.signal.aborted)) {
-									// Aborted sessions are discarded and never sealed; avoid parsing large BPF trace tails
-									// synchronously on the JS event loop while the Actor is waiting to run.
-									writer.trace = {
-										kind: "settled",
-										writes: [{ at: writer!.startedAt, opened: true }],
-									};
-								} else if (execution && observedSubtree && observedSubtree.incompleteProcesses.length === 0) {
-									writer.trace = {
-										kind: "settled",
-										writes: observedSubtree.writes,
-										unsafe: observedSubtree.unsafe,
-									};
-								} else {
-									writer.trace = await activeTail.read().then(
-										(snapshot): WriterTraceState => {
-											const summary = execution ? summarizeExecutionInterval(snapshot, execution) : snapshot;
-											return { kind: "settled", writes: summary.writes, unsafe: summary.unsafe };
-										},
-										(): WriterTraceState => ({
-											kind: "settled",
-											writes: [{ at: writer!.startedAt, opened: true }],
-										}),
-									);
-								}
-								if (!execution) await activeTail[Symbol.asyncDispose]();
+							if (writer.trace?.kind === "traced") {
+								const { tail: activeTail } = writer.trace;
+								const fallback: WriterTraceState = {
+									kind: "settled",
+									writes: [{ at: writer.startedAt, opened: true }],
+								};
+								writer.trace =
+									session.signal.aborted || (outlet && work.signal.aborted)
+										? fallback
+										: await activeTail.read().then(
+												(snapshot): WriterTraceState => ({
+													kind: "settled",
+													writes: snapshot.writes,
+													unsafe: snapshot.unsafe,
+												}),
+												() => fallback,
+											);
+								await activeTail[Symbol.asyncDispose]();
 							}
 						}
 					}
@@ -6394,7 +6378,11 @@ async function captureDependencies(
 	const privateObjectUnmoved = async (target: string) => {
 		// A rename/link of this name or an ancestor can retain its object elsewhere.
 		// Unrelated multi-path writes do not extend the lifetime of this private object.
-		const index = await (privateMovedPaths ??= Promise.all(sessionWriters(session).map(readWriterTrace)).then(
+		const index = await (privateMovedPaths ??= Promise.all(
+			sessionWriters(session)
+				.filter((writer) => writer.trace)
+				.map(readWriterTrace),
+		).then(
 			(traces) => {
 				const moved = new Set<string>();
 				for (const trace of traces) {
@@ -7707,6 +7695,7 @@ export async function observeWorkspaceWrites(
 	const workspaceWrites: (WorkspaceWriteRecord & { readonly at: number })[] = [];
 	for (const other of writers) {
 		if (
+			!other.trace ||
 			input.exclude.includes(other.id) ||
 			other.startedAt > untilBound ||
 			(other.endedAt ?? Infinity) < fromBound
@@ -8145,7 +8134,7 @@ async function privateInterference(
 	const writers = sessionWriters(session);
 	const completed = completedClosedPids(writers, fromBound);
 	for (const writer of writers)
-		if (!owned.includes(writer) && (writer.endedAt ?? Infinity) >= fromBound) {
+		if (writer.trace && !owned.includes(writer) && (writer.endedAt ?? Infinity) >= fromBound) {
 			const tail = await readWriterTrace(writer);
 			// Shared parent traces retain an exited child's opens after its complete tree has exited.
 			if ((writer.endedAt ?? Infinity) < fromBound) continue;
