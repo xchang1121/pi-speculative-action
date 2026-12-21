@@ -130,7 +130,6 @@ interface LiveOverlayMountOptions extends LinuxOverlayfsOptions, ThinkfsCapabili
 }
 import type { PromotableTask, Sha256Digest } from "./primitives.ts";
 import {
-	BoundedRecencyMap,
 	createEventLoopSlice,
 	createPromotableTask,
 	ignoreMissing,
@@ -502,7 +501,7 @@ export interface WorkspaceContentSnapshot {
 	readonly snapshot: WorkspaceStructureSnapshot;
 	readonly files: ReadonlyMap<string, FileContentVersion | undefined>;
 	readonly entries?: ReadonlyMap<string, { readonly captured: { readonly info: BigIntStats } }>;
-	readonly deferred?: ReadonlySet<string>;
+	readonly unresolvedCount?: number;
 	readonly capturedBytes?: number;
 }
 interface WorkspaceCapturedVersions extends WorkspaceContentSnapshot {
@@ -538,12 +537,10 @@ export async function captureWorkspaceContent(
 ): Promise<WorkspaceContentSnapshot> {
 	options.signal?.throwIfAborted();
 	const lazy = options.lazy === true;
-	const prevDeferred = previous?.deferred;
-	const prevHasDeferred = prevDeferred ? prevDeferred.size > 0 : previous ? [...previous.files.values()].some((v) => !v) : false;
-	if (
-		previous?.snapshot.entries === snapshot.entries &&
-		(lazy || !options.required || !prevHasDeferred)
-	)
+	const prevUnresolved =
+		previous?.unresolvedCount ??
+		(previous ? [...previous.files.values()].reduce((count, v) => count + (v ? 0 : 1), 0) : 0);
+	if (previous?.snapshot.entries === snapshot.entries && (lazy || !options.required || prevUnresolved === 0))
 		return previous;
 	const diffKeys =
 		previous && previous.capturedBytes !== undefined
@@ -551,9 +548,11 @@ export async function captureWorkspaceContent(
 			: undefined;
 	if (diffKeys !== undefined && previous) {
 		const files = LayeredMap.fork(previous.files);
-		const deferred = new Set<string>(prevDeferred ?? []);
+		let unresolvedCount = prevUnresolved;
 		const touched = new Set<string>(diffKeys);
-		if (!lazy && deferred.size > 0) for (const key of deferred) touched.add(key);
+		if (!lazy && unresolvedCount > 0) {
+			for (const [key, value] of previous.files) if (!value) touched.add(key);
+		}
 		let capturedBytes = previous.capturedBytes!;
 		const accountSize = (relative: string, entry: WorkspaceStructureEntry | undefined, content: FileContentVersion | undefined, wasBaseline: boolean): number => {
 			if (!entry || entry.kind !== "file") return 0;
@@ -561,94 +560,110 @@ export async function captureWorkspaceContent(
 			if (options.memory) return content ? contentMemory(content.content) : 0;
 			return content ? entry.size : 0;
 		};
-		await mapFilesystem(
-			[...touched],
-			async (relative) => {
-				options.signal?.throwIfAborted();
-				const prevEntry = previous.snapshot.entries.get(relative);
-				const prevHadKey = previous.files.has(relative);
-				const prevContent = previous.files.get(relative);
-				const prevWasBaseline = Boolean(prevEntry?.kind === "file" && !prevHadKey);
-				const prevBytes = accountSize(relative, prevEntry, prevContent, prevWasBaseline);
-				const entry = snapshot.entries.get(relative);
-				if (!entry || entry.kind !== "file") {
-					capturedBytes -= prevBytes;
-					files.delete(relative);
-					deferred.delete(relative);
-					return;
-				}
-				if (
-					!prevHadKey &&
-					options.baseline &&
-					sameStructureEntry(entry, options.baseline.entries.get(relative), "change")
-				) {
-					const nextBytes = options.baselineMemory?.(relative) ?? 0;
-					capturedBytes += nextBytes - prevBytes;
-					if (capturedBytes > options.maxBytes) throw new Error("workspace transaction after-state exceeds capture limit");
-					files.delete(relative);
-					deferred.delete(relative);
-					return;
-				}
-				const prior = options.reuse?.(relative, entry);
-				if (
-					prior &&
-					statChangeDigest(prior.stat) === entry.changeDigest &&
-					entry.size <= (options.maxFileBytes ?? Infinity)
-				) {
-					const nextBytes = options.memory ? contentMemory(prior.content) : entry.size;
-					if (capturedBytes - prevBytes + nextBytes > options.maxBytes) {
-						if (options.required) throw new Error("workspace transaction after-state exceeds capture limit");
-						capturedBytes -= prevBytes;
-						files.set(relative, undefined);
-						deferred.add(relative);
-						return;
-					}
-					capturedBytes += nextBytes - prevBytes;
-					files.set(relative, prior);
-					deferred.delete(relative);
-					return;
-				}
-				if (lazy) {
-					capturedBytes -= prevBytes;
-					files.set(relative, undefined);
-					deferred.add(relative);
-					return;
-				}
-				if (entry.size > (options.maxFileBytes ?? Infinity) || (!options.memory && capturedBytes - prevBytes + entry.size > options.maxBytes)) {
-					if (options.required) throw new Error("workspace transaction after-state exceeds capture limit");
-					capturedBytes -= prevBytes;
-					files.set(relative, undefined);
-					deferred.add(relative);
-					return;
-				}
-				let content: FileContentVersion | undefined;
-				try {
-					content = await read(relative, entry);
-				} catch (error) {
-					if (options.required || !(isMissing(error) || error instanceof FilesystemCaptureChangedError)) throw error;
-				}
-				if (content && statChangeDigest(content.stat) !== entry.changeDigest) {
-					if (options.required) throw new Error(`workspace file version changed: ${relative}`);
-					content = undefined;
-				}
-				const nextBytes = options.memory ? (content ? contentMemory(content.content) : 0) : content ? entry.size : 0;
+		const setFile = (relative: string, value: FileContentVersion | undefined | "delete", prevWasUnresolved: boolean) => {
+			if (value === "delete") {
+				files.delete(relative);
+				if (prevWasUnresolved) unresolvedCount--;
+			} else if (value) {
+				files.set(relative, value);
+				if (prevWasUnresolved) unresolvedCount--;
+			} else {
+				files.set(relative, undefined);
+				if (!prevWasUnresolved) unresolvedCount++;
+			}
+		};
+		const toRead: {
+			readonly relative: string;
+			readonly entry: Extract<WorkspaceStructureEntry, { kind: "file" }>;
+			readonly prevBytes: number;
+			readonly prevWasUnresolved: boolean;
+		}[] = [];
+		for (const relative of touched) {
+			options.signal?.throwIfAborted();
+			const prevEntry = previous.snapshot.entries.get(relative);
+			const prevHadKey = previous.files.has(relative);
+			const prevContent = previous.files.get(relative);
+			const prevWasUnresolved = prevHadKey && !prevContent;
+			const prevBytes = accountSize(relative, prevEntry, prevContent, Boolean(prevEntry?.kind === "file" && !prevHadKey));
+			const entry = snapshot.entries.get(relative);
+			if (!entry || entry.kind !== "file") {
+				capturedBytes -= prevBytes;
+				setFile(relative, "delete", prevWasUnresolved);
+				continue;
+			}
+			if (
+				!prevHadKey &&
+				options.baseline &&
+				sameStructureEntry(entry, options.baseline.entries.get(relative), "change")
+			) {
+				const nextBytes = options.baselineMemory?.(relative) ?? 0;
+				capturedBytes += nextBytes - prevBytes;
+				if (capturedBytes > options.maxBytes) throw new Error("workspace transaction after-state exceeds capture limit");
+				setFile(relative, "delete", prevWasUnresolved);
+				continue;
+			}
+			const prior = options.reuse?.(relative, entry);
+			if (
+				prior &&
+				statChangeDigest(prior.stat) === entry.changeDigest &&
+				entry.size <= (options.maxFileBytes ?? Infinity)
+			) {
+				const nextBytes = options.memory ? contentMemory(prior.content) : entry.size;
 				if (capturedBytes - prevBytes + nextBytes > options.maxBytes) {
 					if (options.required) throw new Error("workspace transaction after-state exceeds capture limit");
-					content = undefined;
 					capturedBytes -= prevBytes;
-				} else {
-					capturedBytes += nextBytes - prevBytes;
+					setFile(relative, undefined, prevWasUnresolved);
+					continue;
 				}
-				files.set(relative, content);
-				if (content) deferred.delete(relative);
-				else deferred.add(relative);
-			},
-			options.signal,
-		);
-		return { snapshot, files: files.compact(), deferred, capturedBytes: Math.max(0, capturedBytes) };
+				capturedBytes += nextBytes - prevBytes;
+				setFile(relative, prior, prevWasUnresolved);
+				continue;
+			}
+			if (lazy) {
+				capturedBytes -= prevBytes;
+				setFile(relative, undefined, prevWasUnresolved);
+				continue;
+			}
+			if (entry.size > (options.maxFileBytes ?? Infinity) || (!options.memory && capturedBytes - prevBytes + entry.size > options.maxBytes)) {
+				if (options.required) throw new Error("workspace transaction after-state exceeds capture limit");
+				capturedBytes -= prevBytes;
+				setFile(relative, undefined, prevWasUnresolved);
+				continue;
+			}
+			toRead.push({ relative, entry, prevBytes, prevWasUnresolved });
+		}
+		if (toRead.length > 0) {
+			await mapFilesystem(
+				toRead,
+				async ({ relative, entry, prevBytes, prevWasUnresolved }) => {
+					options.signal?.throwIfAborted();
+					let content: FileContentVersion | undefined;
+					try {
+						content = await read(relative, entry);
+					} catch (error) {
+						if (options.required || !(isMissing(error) || error instanceof FilesystemCaptureChangedError)) throw error;
+					}
+					if (content && statChangeDigest(content.stat) !== entry.changeDigest) {
+						if (options.required) throw new Error(`workspace file version changed: ${relative}`);
+						content = undefined;
+					}
+					const nextBytes = options.memory ? (content ? contentMemory(content.content) : 0) : content ? entry.size : 0;
+					if (capturedBytes - prevBytes + nextBytes > options.maxBytes) {
+						if (options.required) throw new Error("workspace transaction after-state exceeds capture limit");
+						content = undefined;
+						capturedBytes -= prevBytes;
+					} else {
+						capturedBytes += nextBytes - prevBytes;
+					}
+					setFile(relative, content, prevWasUnresolved);
+				},
+				options.signal,
+			);
+		}
+		return { snapshot, files: files.compact(), unresolvedCount, capturedBytes: Math.max(0, capturedBytes) };
 	}
 	const files = new Map<string, FileContentVersion | undefined>();
-	const deferred = new Set<string>();
+	let unresolvedCount = 0;
 	let capturedBytes = 0;
 	let remaining = options.maxBytes;
 	await mapFilesystem(
@@ -670,13 +685,13 @@ export async function captureWorkspaceContent(
 			const prior = options.reuse?.(relative, entry);
 			if (lazy && !prior) {
 				files.set(relative, undefined);
-				deferred.add(relative);
+				unresolvedCount++;
 				return;
 			}
 			if (entry.size > (options.maxFileBytes ?? Infinity) || (!options.memory && entry.size > remaining)) {
 				if (options.required) throw new Error("workspace transaction after-state exceeds capture limit");
 				files.set(relative, undefined);
-				deferred.add(relative);
+				unresolvedCount++;
 				return;
 			}
 			if (!options.memory) {
@@ -704,11 +719,11 @@ export async function captureWorkspaceContent(
 				}
 			}
 			files.set(relative, content);
-			if (!content) deferred.add(relative);
+			if (!content) unresolvedCount++;
 		},
 		options.signal,
 	);
-	return { snapshot, files, deferred, capturedBytes };
+	return { snapshot, files, unresolvedCount, capturedBytes };
 }
 export interface FilesystemVersionSource {
 	readonly watch: (roots: readonly string[]) => void;
@@ -2012,16 +2027,19 @@ async function readThinkfsBaselineFile(
 		if (state && state.identity?.dev !== frozen.dev) {
 			throw new Error(`ThinkFS frozen baseline mount mismatch: ${resource}`);
 		}
-		const digest = state?.content ? contentDigest(state.content) : undefined;
-		if (digest && !cache.fileDigests.has(norm)) {
-			cache.fileDigests.set(norm, Promise.resolve(digest));
-		}
 		// Only authorize a host beforeIdentity when that exact host inode already has a settled digest matching these bytes.
 		const hostStat = cache.original.get(norm);
 		const cachedHost =
 			state?.content && hostStat
 				? cachedCapture(hostStat, path.join(generation.sourceRoot, norm))
 				: undefined;
+		const digest =
+			state?.content && (!cache.fileDigests.has(norm) || cachedHost)
+				? contentDigest(state.content)
+				: undefined;
+		if (digest && !cache.fileDigests.has(norm)) {
+			cache.fileDigests.set(norm, Promise.resolve(digest));
+		}
 		const settled =
 			cachedHost &&
 			cachedHost.bytesRead === state!.content.byteLength &&
@@ -2345,9 +2363,12 @@ async function openWorkspaceChangeClock({
 async function advanceWorkspaceChangeClock(
 	clock: Awaited<ReturnType<typeof openWorkspaceChangeClock>> | undefined,
 	snapshot: WorkspaceStructureSnapshot,
+	knownBoundary?: number,
 ): Promise<void> {
-	let boundary = Number.NEGATIVE_INFINITY;
-	for (const entry of snapshot.entries.values()) boundary = Math.max(boundary, entry.changeTimeMs);
+	let boundary = knownBoundary ?? Number.NEGATIVE_INFINITY;
+	if (knownBoundary === undefined) {
+		for (const entry of snapshot.entries.values()) boundary = Math.max(boundary, entry.changeTimeMs);
+	}
 	if (!Number.isFinite(boundary)) throw new Error("workspace change clock boundary is unavailable");
 	if (!clock) throw new Error("workspace transaction clock is unavailable");
 	await advanceFilesystemClock(clock.handle, boundary, clock.identity);
@@ -9009,31 +9030,238 @@ async function createWorkspaceTransactionDriver(
 	// Each interval borrows the domain's original versions. Its writer later attributes overlapping changes.
 	type VerifiedFileCapture = Awaited<ReturnType<typeof captureFileContent>>;
 	type VerifiedVersionEntry = { readonly file: VerifiedFileCapture; readonly bytes: number };
-	const rawDigests = new WeakMap<Uint8Array, Sha256Digest>();
-	const digestOf = (content: ContentVersion): Sha256Digest => {
-		if (content instanceof ChunkedContent) return content.manifest.digest;
-		let digest = rawDigests.get(content);
-		if (!digest) rawDigests.set(content, (digest = contentDigest(content)));
-		return digest;
-	};
+	type BoundaryResult = { readonly versions: WorkspaceContentSnapshot; readonly racing: readonly string[]; readonly startedAt: number; readonly fenced: boolean };
+	type SettledFinish =
+		| { readonly reason: string; readonly before?: WorkspaceStructureSnapshot }
+		| {
+				readonly reason?: undefined;
+				readonly after: WorkspaceStructureSnapshot;
+				readonly versions: WorkspaceContentSnapshot;
+				readonly fenced: boolean;
+				readonly finishStartedAt: number;
+				readonly capturedAt: number;
+				readonly transitions: StructureTransitions;
+		  };
 	interface Capture {
 		status: "exclusive" | "overlapping" | "contaminated";
 		readonly enclosing: boolean;
 		readonly owner?: string;
 		foreignOverlap: boolean;
-		readonly before?: WorkspaceStructureSnapshot;
+		before?: WorkspaceStructureSnapshot;
 		beforeView?: WorkspaceVersionView;
-		readonly versions?: WorkspaceContentSnapshot;
-		readonly racing: readonly string[];
-		readonly startedAt: number;
-		readonly fenced: boolean;
+		versions?: WorkspaceContentSnapshot;
+		racing: readonly string[];
+		startedAt: number;
+		fenced: boolean;
 		readonly retainedVersions: Map<string, VerifiedVersionEntry>;
 	}
 	const { sandboxRoot } = workspace;
-	const projection = new ExecutionPathProjection({
-		sourceRoot: workspace.sourceRoot,
-		workspaceRoot: sandboxRoot,
-	});
+	const projection = new ExecutionPathProjection({ sourceRoot: workspace.sourceRoot, workspaceRoot: sandboxRoot });
+	// Single branch-scoped record table keyed by verified object version (changeDigest):
+	// one record owns cached bytes, digest, and fenced in-flight read/digest promises for each object version.
+	interface ObjectVersionRecord {
+		file?: VerifiedFileCapture;
+		bytes: number;
+		digest?: Sha256Digest;
+		pendingRead?: Promise<{ readonly file: VerifiedFileCapture; readonly cached?: VerifiedVersionEntry } | undefined>;
+		pendingDigest?: Promise<Sha256Digest | undefined>;
+	}
+	const rawDigests = new WeakMap<Uint8Array, Sha256Digest>();
+	const records = new Map<string, ObjectVersionRecord>();
+	const contentLru = new Set<string>();
+	const digestLru = new Set<string>();
+	let versionBytes = 0;
+	const knownDigestOf = (content: ContentVersion): Sha256Digest | undefined =>
+		content instanceof ChunkedContent ? content.manifest.digest : rawDigests.get(content);
+	const digestOf = (content: ContentVersion): Sha256Digest => {
+		const known = knownDigestOf(content);
+		if (known) return known;
+		const computed = contentDigest(content);
+		rawDigests.set(content as Uint8Array, computed);
+		return computed;
+	};
+	const touchLru = (lru: Set<string>, key: string): void => {
+		lru.delete(key);
+		lru.add(key);
+	};
+	const ensureRecord = (key: string): ObjectVersionRecord => {
+		let rec = records.get(key);
+		if (!rec) records.set(key, (rec = { bytes: 0 }));
+		return rec;
+	};
+	const pruneRecord = (key: string, rec: ObjectVersionRecord): void => {
+		if (!rec.file && !rec.digest && !rec.pendingRead && !rec.pendingDigest) records.delete(key);
+	};
+	const trimDigestOnly = (): void => {
+		const limit = Math.max(0, speculativeConfig().filesystem.maxDigestEntries);
+		while (digestLru.size > limit) {
+			const oldest = digestLru.values().next().value!;
+			digestLru.delete(oldest);
+			const rec = records.get(oldest);
+			if (rec) {
+				rec.digest = undefined;
+				pruneRecord(oldest, rec);
+			}
+		}
+	};
+	const putDigest = (key: string, digest: Sha256Digest): void => {
+		if (speculativeConfig().filesystem.maxDigestEntries <= 0 && !records.get(key)?.file) {
+			trimDigestOnly();
+			return;
+		}
+		const rec = ensureRecord(key);
+		rec.digest = digest;
+		if (!rec.file) touchLru(digestLru, key);
+		trimDigestOnly();
+	};
+	const getVersion = (key: string, retainIn?: Map<string, VerifiedVersionEntry>): VerifiedVersionEntry | undefined => {
+		const retained = retainIn?.get(key);
+		if (retained) return retained;
+		const rec = records.get(key);
+		if (!rec?.file) return undefined;
+		touchLru(contentLru, key);
+		const hit: VerifiedVersionEntry = { file: rec.file, bytes: rec.bytes };
+		retainIn?.set(key, hit);
+		return hit;
+	};
+	const getDigest = (key: string): Sha256Digest | undefined => {
+		const rec = records.get(key);
+		if (!rec?.digest) return undefined;
+		touchLru(rec.file ? contentLru : digestLru, key);
+		return rec.digest;
+	};
+	const putVersion = (key: string, file: VerifiedFileCapture): VerifiedVersionEntry | undefined => {
+		const budget = speculativeConfig().filesystem.maxTreeBytes;
+		const bytes = contentMemory(file.content);
+		const digest = knownDigestOf(file.content);
+		const existing = records.get(key);
+		if (existing?.file) {
+			versionBytes -= existing.bytes;
+			existing.file = undefined;
+			existing.bytes = 0;
+			contentLru.delete(key);
+		}
+		if (bytes > budget) {
+			if (digest) putDigest(key, digest);
+			else if (existing) {
+				if (existing.digest) {
+					touchLru(digestLru, key);
+					trimDigestOnly();
+				} else {
+					pruneRecord(key, existing);
+				}
+			}
+			return undefined;
+		}
+		while (versionBytes + bytes > budget && contentLru.size > 0) {
+			const oldest = contentLru.values().next().value!;
+			contentLru.delete(oldest);
+			const other = records.get(oldest);
+			if (!other?.file) continue;
+			versionBytes -= other.bytes;
+			other.digest ??= knownDigestOf(other.file.content);
+			other.file = undefined;
+			other.bytes = 0;
+			if (other.digest) touchLru(digestLru, oldest);
+			else pruneRecord(oldest, other);
+		}
+		const rec = ensureRecord(key);
+		digestLru.delete(key);
+		rec.file = file;
+		rec.bytes = bytes;
+		if (digest) rec.digest = digest;
+		versionBytes += bytes;
+		touchLru(contentLru, key);
+		trimDigestOnly();
+		return { file, bytes };
+	};
+	const captureVerifiedFile = (
+		resource: string,
+		entry: Extract<WorkspaceStructureEntry, { kind: "file" }>,
+		fenced = false,
+	): Promise<{ readonly file: VerifiedFileCapture; readonly cached?: VerifiedVersionEntry } | undefined> => {
+		const key = entry.changeDigest;
+		const cached = getVersion(key);
+		if (cached) return Promise.resolve({ file: cached.file, cached });
+		const target = path.resolve(sandboxRoot, resource);
+		const readOnce = () => {
+			const takenAtMs = Date.now();
+			return captureFileContent(
+				target,
+				Math.min(entry.size, workspace.contents?.limits.maxLogicalBytes ?? speculativeConfig().filesystem.maxTreeBytes),
+				workspace.contents,
+				{ digest: false },
+			).then((captured) => {
+				if (!captured) return undefined;
+				const cacheable =
+					statChangeDigest(captured.stat) === key &&
+					(fenced || settledFilesystemStat(captured.stat, takenAtMs, target));
+				const stored = cacheable ? (putVersion(key, captured) ?? { file: captured, bytes: contentMemory(captured.content) }) : undefined;
+				return { file: captured, cached: stored };
+			});
+		};
+		if (!fenced) return readOnce();
+		const rec = ensureRecord(key);
+		if (!rec.pendingRead) {
+			const pending = readOnce().finally(() => {
+				if (rec.pendingRead === pending) {
+					rec.pendingRead = undefined;
+					pruneRecord(key, rec);
+				}
+			});
+			rec.pendingRead = pending;
+		}
+		return rec.pendingRead;
+	};
+	const captureDeferredDigest = async (
+		resource: string,
+		entry: Extract<WorkspaceStructureEntry, { kind: "file" }>,
+		fenced: boolean,
+		retainIn?: Map<string, VerifiedVersionEntry>,
+	): Promise<Sha256Digest | undefined> => {
+		const key = entry.changeDigest;
+		const cachedVersion = getVersion(key, retainIn);
+		if (cachedVersion && cachedVersion.file.content.byteLength === entry.size) return digestOf(cachedVersion.file.content);
+		const existing = records.get(key);
+		if (existing?.digest) {
+			touchLru(existing.file ? contentLru : digestLru, key);
+			return existing.digest;
+		}
+		if (fenced && existing?.pendingRead) {
+			const readResult = await existing.pendingRead.catch(() => undefined);
+			if (readResult && statChangeDigest(readResult.file.stat) === key && readResult.file.content.byteLength === entry.size) {
+				if (readResult.cached) retainIn?.set(key, readResult.cached);
+				return digestOf(readResult.file.content);
+			}
+		}
+		const hashOnce = async (): Promise<Sha256Digest | undefined> => {
+			const target = path.resolve(sandboxRoot, resource);
+			const maxBytes = Math.min(entry.size, workspace.contents?.limits.maxLogicalBytes ?? speculativeConfig().filesystem.maxTreeBytes);
+			const takenAtMs = Date.now();
+			try {
+				const captured = await captureFileDigest(target, maxBytes, undefined, true);
+				if (statChangeDigest(captured.stat) !== key || captured.bytesRead !== entry.size) return undefined;
+				const digest = `sha256:${captured.hash}` as Sha256Digest;
+				if (fenced || settledFilesystemStat(captured.stat, takenAtMs, target)) putDigest(key, digest);
+				return digest;
+			} catch (error) {
+				if (isMissing(error) || error instanceof FilesystemCaptureChangedError) return undefined;
+				throw error;
+			}
+		};
+		if (!fenced) return hashOnce();
+		const rec = ensureRecord(key);
+		if (!rec.pendingDigest) {
+			const pending = hashOnce().finally(() => {
+				if (rec.pendingDigest === pending) {
+					rec.pendingDigest = undefined;
+					pruneRecord(key, rec);
+				}
+			});
+			rec.pendingDigest = pending;
+		}
+		return rec.pendingDigest;
+	};
 	// Discard the entire unaccepted snapshot if a name disappears or an observed object changes during capture.
 	const captureStructure = async (attempt = 1): Promise<WorkspaceStructureSnapshot> => {
 		const last = attempt >= speculativeConfig().filesystem.stabilityAttempts;
@@ -9042,10 +9270,38 @@ async function createWorkspaceTransactionDriver(
 		});
 		return snapshot && (snapshot.complete || last) ? snapshot : captureStructure(attempt + 1);
 	};
+	let boundarySnapshot: WorkspaceStructureSnapshot | undefined;
+	let boundaryMaxChangeTimeMs = Number.NEGATIVE_INFINITY;
+	const snapshotMaxChangeTimeMs = (snapshot: WorkspaceStructureSnapshot): number => {
+		if (boundarySnapshot && snapshot.entries === boundarySnapshot.entries) return boundaryMaxChangeTimeMs;
+		const diffKeys =
+			boundarySnapshot && Number.isFinite(boundaryMaxChangeTimeMs)
+				? LayeredMap.diffKeys(boundarySnapshot.entries, snapshot.entries)
+				: undefined;
+		if (diffKeys !== undefined && boundarySnapshot) {
+			let nextMax = boundaryMaxChangeTimeMs;
+			let invalidated = false;
+			for (const key of diffKeys) {
+				const prev = boundarySnapshot.entries.get(key);
+				const cur = snapshot.entries.get(key);
+				if (cur && cur.changeTimeMs > nextMax) nextMax = cur.changeTimeMs;
+				if (prev && prev.changeTimeMs >= boundaryMaxChangeTimeMs && (!cur || cur.changeTimeMs < prev.changeTimeMs))
+					invalidated = true;
+			}
+			if (!invalidated || nextMax > boundaryMaxChangeTimeMs) {
+				boundarySnapshot = snapshot;
+				return (boundaryMaxChangeTimeMs = nextMax);
+			}
+		}
+		let max = Number.NEGATIVE_INFINITY;
+		for (const entry of snapshot.entries.values()) if (entry.changeTimeMs > max) max = entry.changeTimeMs;
+		boundarySnapshot = snapshot;
+		return (boundaryMaxChangeTimeMs = max);
+	};
 	let versions: WorkspaceContentSnapshot = {
 		snapshot: workspace.initialStructure,
 		files: new Map(),
-		deferred: new Set(),
+		unresolvedCount: 0,
 		capturedBytes: workspace.baselineFrontier.size === 0 ? 0 : undefined,
 	};
 	let fencedMode: "none" | "lazy" | "eager" = versions.snapshot.complete && !workspace.liveLower ? "eager" : "none";
@@ -9053,100 +9309,6 @@ async function createWorkspaceTransactionDriver(
 	const lock = new RuntimeLifecycleLane();
 	let poisonReason = versions.snapshot.complete ? undefined : "workspace_structure_limit";
 	let clock: Awaited<ReturnType<typeof openWorkspaceChangeClock>> | undefined;
-	// Branch-scoped LRU + in-flight coalescing keyed by verified object version (dev:ino:ctimeNs:mtimeNs:mode:size:nlink:type),
-	// so hardlinks, renames, nested transactions, and stacked exec frames share materialized bytes and digests once.
-	const verifiedVersions = new Map<string, VerifiedVersionEntry>();
-	let verifiedDigests: BoundedRecencyMap<string, Sha256Digest> | undefined;
-	let verifiedDigestsCapacity = 0;
-	const inflightVerifiedReads = new Map<
-		string,
-		Promise<{ readonly file: VerifiedFileCapture; readonly cached?: VerifiedVersionEntry } | undefined>
-	>();
-	let verifiedVersionBytes = 0;
-	const getCachedVersionEntry = (key: string): VerifiedVersionEntry | undefined => {
-		const hit = verifiedVersions.get(key);
-		if (!hit) return undefined;
-		verifiedVersions.delete(key);
-		verifiedVersions.set(key, hit);
-		return hit;
-	};
-	const putCachedVersion = (key: string, file: VerifiedFileCapture): VerifiedVersionEntry | undefined => {
-		const budget = speculativeConfig().filesystem.maxTreeBytes;
-		const bytes = contentMemory(file.content);
-		if (bytes > budget) return undefined;
-		verifiedDigests?.delete(key);
-		const prev = verifiedVersions.get(key);
-		if (prev) {
-			verifiedVersionBytes -= prev.bytes;
-			verifiedVersions.delete(key);
-		}
-		while (verifiedVersionBytes + bytes > budget && verifiedVersions.size > 0) {
-			const oldest = verifiedVersions.entries().next().value;
-			if (!oldest) break;
-			verifiedVersions.delete(oldest[0]);
-			verifiedVersionBytes -= oldest[1].bytes;
-		}
-		const stored: VerifiedVersionEntry = { file, bytes };
-		verifiedVersions.set(key, stored);
-		verifiedVersionBytes += bytes;
-		return stored;
-	};
-	const putCachedDigest = (key: string, digest: Sha256Digest): void => {
-		if (verifiedVersions.has(key)) return;
-		const maxEntries = speculativeConfig().filesystem.maxDigestEntries;
-		if (maxEntries <= 0) {
-			verifiedDigests = undefined;
-			verifiedDigestsCapacity = 0;
-			return;
-		}
-		if (!verifiedDigests || verifiedDigestsCapacity !== maxEntries) {
-			const prev = verifiedDigests;
-			verifiedDigests = new BoundedRecencyMap(maxEntries);
-			verifiedDigestsCapacity = maxEntries;
-			if (prev) for (const [k, v] of prev) verifiedDigests.set(k, v);
-		}
-		verifiedDigests.set(key, digest);
-	};
-	const captureVerifiedFile = (
-		resource: string,
-		entry: Extract<WorkspaceStructureEntry, { kind: "file" }>,
-		fenced = false,
-	): Promise<{ readonly file: VerifiedFileCapture; readonly cached?: VerifiedVersionEntry } | undefined> => {
-		const key = entry.changeDigest;
-		const cached = getCachedVersionEntry(key);
-		if (cached) return Promise.resolve({ file: cached.file, cached });
-		const target = path.resolve(sandboxRoot, resource);
-		const readOnce = () => {
-			const takenAtMs = Date.now();
-			return captureFileContent(
-				target,
-				Math.min(
-					entry.size,
-					workspace.contents?.limits.maxLogicalBytes ?? speculativeConfig().filesystem.maxTreeBytes,
-				),
-				workspace.contents,
-				{ digest: false },
-			).then((captured) => {
-				if (!captured) return undefined;
-				const cacheable =
-					statChangeDigest(captured.stat) === entry.changeDigest &&
-					(fenced || settledFilesystemStat(captured.stat, takenAtMs, target));
-				const stored = cacheable
-					? (putCachedVersion(key, captured) ?? { file: captured, bytes: contentMemory(captured.content) })
-					: undefined;
-				return { file: captured, cached: stored };
-			});
-		};
-		if (!fenced) return readOnce();
-		let pending = inflightVerifiedReads.get(key);
-		if (!pending) {
-			pending = readOnce().finally(() => {
-				if (inflightVerifiedReads.get(key) === pending) inflightVerifiedReads.delete(key);
-			});
-			inflightVerifiedReads.set(key, pending);
-		}
-		return pending;
-	};
 	const retain = (snapshot: WorkspaceStructureSnapshot, capture = true) =>
 		captureWorkspaceContent(
 			snapshot,
@@ -9180,9 +9342,8 @@ async function createWorkspaceTransactionDriver(
 			!original.files.has(resource) &&
 			!workspace.baselineFrontier.has(resource) &&
 			!isThinkfsSnapshotTouched(original.snapshot, resource)
-		) {
+		)
 			return workspace.readBase(resource);
-		}
 		const entry = original.snapshot.entries.get(resource);
 		if (entry?.kind !== "file") return;
 		if (!original.files.has(resource))
@@ -9190,30 +9351,19 @@ async function createWorkspaceTransactionDriver(
 				? workspace.baselineFrontier.get(resource)
 				: workspace.readBase(resource);
 		const file = original.files.get(resource);
-		if (file)
-			return {
-				content: file.content,
-				identity: file.stat,
-				mode: process.platform === "win32" ? 0 : Number(file.stat.mode & 511n),
-			};
-		const cached = retainIn?.get(entry.changeDigest) ?? getCachedVersionEntry(entry.changeDigest);
-		if (cached) {
-			retainIn?.set(entry.changeDigest, cached);
-			return {
-				content: cached.file.content,
-				identity: cached.file.stat,
-				mode: process.platform === "win32" ? 0 : Number(cached.file.stat.mode & 511n),
-			};
-		}
+		const toState = (captured: FileContentVersion): RegularFileState => ({
+			content: captured.content,
+			identity: captured.stat,
+			mode: process.platform === "win32" ? 0 : Number(captured.stat.mode & 511n),
+		});
+		if (file) return toState(file);
+		const cached = getVersion(entry.changeDigest, retainIn);
+		if (cached) return toState(cached.file);
 		try {
 			const captured = await captureVerifiedFile(resource, entry, fenced);
 			if (captured && statChangeDigest(captured.file.stat) === entry.changeDigest) {
 				if (captured.cached) retainIn?.set(entry.changeDigest, captured.cached);
-				return {
-					content: captured.file.content,
-					identity: captured.file.stat,
-					mode: process.platform === "win32" ? 0 : Number(captured.file.stat.mode & 511n),
-				};
+				return toState(captured.file);
 			}
 			if (current) return undefined;
 		} catch (error) {
@@ -9231,169 +9381,233 @@ async function createWorkspaceTransactionDriver(
 		}
 	}
 	let disposed = false;
-	const begin = (options?: { readonly enclosing?: boolean; readonly owner?: string }): Promise<WorkspaceTransactionCapture> =>
-		lock.serialize(async () => {
-			if (disposed) throw new Error("workspace transaction driver is disposed");
-			const enclosing = options?.enclosing === true;
-			const owner = options?.owner;
-			const overlapped = active.size > 0;
-			let foreignOverlap = owner === undefined;
-			// Nested transactions inside an enclosing session still overlap each other,
-			// but never degrade or contaminate the session-enclosing capture that owns the whole sandbox.
-			for (const other of active) {
-				if (other.status === "exclusive" && (enclosing || !other.enclosing)) other.status = "overlapping";
-				if (owner === undefined || other.owner !== owner) {
-					other.foreignOverlap = true;
-					foreignOverlap = true;
-				}
-			}
-			const beginAt = Date.now();
-			const start = poisonReason
-				? undefined
-				: await captureBefore(overlapped).catch((error) => {
-						poisonReason = `workspace_transaction_sync:${errorMessage(error)}`;
-						return undefined;
-					});
-			const capture: Capture = {
-				status: overlapped ? "overlapping" : "exclusive",
-				enclosing,
-				owner,
-				foreignOverlap,
-				before: start && { ...start.versions.snapshot },
-				versions: start?.versions,
-				racing: start?.racing ?? [],
-				startedAt: start?.startedAt ?? beginAt,
-				fenced: start?.fenced ?? false,
-				retainedVersions: new Map(),
-			};
-			const resolveTransactionFile = (resource: string) => {
-				if (capture.status === "contaminated" || !capture.before || !capture.versions)
-					throw new Error("workspace transaction input is unavailable");
-				const entry = capture.before.entries.get(resource);
-				if (entry?.kind !== "file") return undefined;
-				if (!capture.versions.files.has(resource)) return { kind: "baseline" as const, entry };
-				const file = capture.versions.files.get(resource);
-				if (file) return { kind: "captured" as const, entry, file };
-				if (capture.racing.includes(resource)) throw new Error("workspace transaction input is unavailable");
-				return { kind: "deferred" as const, entry };
-			};
-			const overlayDev = workspace.overlay ? BigInt(workspace.overlay.device) : undefined;
-			const isUntouchedThinkfsBaseline = (resource: string): boolean =>
-				Boolean(
-					workspace.thinkfsBaseline &&
-						capture.before &&
-						!workspace.baselineFrontier.has(resource) &&
-						!isThinkfsSnapshotTouched(capture.before, resource),
+	const overlayDev = workspace.overlay ? BigInt(workspace.overlay.device) : undefined;
+	const createCaptureHandle = (capture: Capture, start: BoundaryResult | undefined, beginAt: number): WorkspaceTransactionCapture => {
+		capture.before = start && { ...start.versions.snapshot };
+		capture.versions = start?.versions;
+		capture.racing = start?.racing ?? [];
+		capture.startedAt = start?.startedAt ?? beginAt;
+		capture.fenced = start?.fenced ?? false;
+		const assertAvailable = () => {
+			if (capture.status === "contaminated" || !capture.before || !capture.versions)
+				throw new Error("workspace transaction input is unavailable");
+		};
+		const resolveTransactionFile = (resource: string) => {
+			assertAvailable();
+			const entry = capture.before!.entries.get(resource);
+			if (entry?.kind !== "file") return undefined;
+			if (!capture.versions!.files.has(resource)) return { kind: "baseline" as const, entry };
+			const file = capture.versions!.files.get(resource);
+			if (file) return { kind: "captured" as const, entry, file };
+			if (capture.racing.includes(resource)) throw new Error("workspace transaction input is unavailable");
+			return { kind: "deferred" as const, entry };
+		};
+		const isUntouchedThinkfsBaseline = (resource: string): boolean =>
+			Boolean(
+				workspace.thinkfsBaseline &&
+					capture.before &&
+					!workspace.baselineFrontier.has(resource) &&
+					!isThinkfsSnapshotTouched(capture.before, resource),
+			);
+		const input = async (resource: string, maxBytes = Infinity) => {
+			assertAvailable();
+			if (isUntouchedThinkfsBaseline(resource)) return (await workspace.readBase(resource, maxBytes))?.content;
+			const ref = resolveTransactionFile(resource);
+			if (!ref) return undefined;
+			if (ref.entry.size > maxBytes) throw new Error("workspace transaction input exceeds capture limit");
+			return (await readVersion(capture.versions!, resource, false, capture.retainedVersions, capture.fenced))?.content;
+		};
+		const inputEntry = async (resource: string, options?: { readonly listed?: boolean }): Promise<WorkspaceStructureEntry | undefined> => {
+			assertAvailable();
+			if (isUntouchedThinkfsBaseline(resource)) {
+				const proven = await proveThinkfsBaselineEntry(
+					workspace.thinkfsBaseline!.generation,
+					workspace.thinkfsBaseline!.cache,
+					resource,
+					Boolean(options?.listed),
 				);
-			const input = async (resource: string, maxBytes = Infinity) => {
-				if (capture.status === "contaminated" || !capture.before || !capture.versions)
-					throw new Error("workspace transaction input is unavailable");
-				if (isUntouchedThinkfsBaseline(resource)) {
-					return (await workspace.readBase(resource, maxBytes))?.content;
-				}
-				const ref = resolveTransactionFile(resource);
-				if (!ref) return undefined;
-				if (ref.entry.size > maxBytes) throw new Error("workspace transaction input exceeds capture limit");
-				return (await readVersion(capture.versions!, resource, false, capture.retainedVersions, capture.fenced))?.content;
-			};
-			const inputEntry = async (
-				resource: string,
-				options?: { readonly listed?: boolean },
-			): Promise<WorkspaceStructureEntry | undefined> => {
-				if (capture.status === "contaminated" || !capture.before || !capture.versions)
-					throw new Error("workspace transaction input is unavailable");
-				if (isUntouchedThinkfsBaseline(resource)) {
-					const proven = await proveThinkfsBaselineEntry(
-						workspace.thinkfsBaseline!.generation,
-						workspace.thinkfsBaseline!.cache,
-						resource,
-						Boolean(options?.listed),
-					);
-					if (proven && overlayDev !== undefined && "observed" in proven && proven.observed) {
-						return { ...proven, observed: { ...proven.observed, dev: overlayDev } };
-					}
-					return proven;
-				}
-				return capture.before.entries.get(resource);
-			};
-			const inputDigest = async (resource: string): Promise<Sha256Digest | undefined> => {
-				if (capture.status === "contaminated" || !capture.before || !capture.versions)
-					throw new Error("workspace transaction input is unavailable");
-				if (isUntouchedThinkfsBaseline(resource)) {
-					return proveThinkfsBaselineDigest(
-						workspace.thinkfsBaseline!.generation,
-						workspace.thinkfsBaseline!.cache,
-						resource,
-					);
-				}
-				const ref = resolveTransactionFile(resource);
-				if (!ref) return undefined;
-				const { entry } = ref;
-				if (ref.kind === "captured" && ref.file.content.byteLength === entry.size) {
-					return digestOf(ref.file.content);
-				}
-				const versions = capture.versions!;
-				const cachedVersion = capture.retainedVersions.get(entry.changeDigest) ?? getCachedVersionEntry(entry.changeDigest);
-				if (cachedVersion && cachedVersion.file.content.byteLength === entry.size) {
-					capture.retainedVersions.set(entry.changeDigest, cachedVersion);
-					return digestOf(cachedVersion.file.content);
-				}
-				const cachedDigest = verifiedDigests?.get(entry.changeDigest);
-				if (cachedDigest) return cachedDigest;
-				const expected =
-					ref.kind === "baseline" && workspace.liveLower && !workspace.baselineFrontier.has(resource)
-						? workspace.liveOriginal?.get(resource)
-						: undefined;
-				if (expected?.isFile() && Number(expected.size) === entry.size) {
-					const cached = cachedCapture(expected, path.join(workspace.sourceRoot, resource));
-					if (cached) return `sha256:${cached.hash}`;
-				}
-				if (ref.kind === "deferred") {
-					const target = path.resolve(sandboxRoot, resource);
-					const maxBytes = Math.min(
-						entry.size,
-						workspace.contents?.limits.maxLogicalBytes ?? speculativeConfig().filesystem.maxTreeBytes,
-					);
-					const takenAtMs = Date.now();
-					try {
-						const captured = await captureFileDigest(target, maxBytes, undefined, true);
-						if (statChangeDigest(captured.stat) !== entry.changeDigest || captured.bytesRead !== entry.size)
-							return undefined;
-						const digest = `sha256:${captured.hash}` as Sha256Digest;
-						if (capture.fenced || settledFilesystemStat(captured.stat, takenAtMs, target))
-							putCachedDigest(entry.changeDigest, digest);
-						return digest;
-					} catch (error) {
-						if (isMissing(error) || error instanceof FilesystemCaptureChangedError) return undefined;
-						throw error;
-					}
-				}
-				const content = (await readVersion(versions, resource, false, capture.retainedVersions, capture.fenced))?.content;
-				if (!content || content.byteLength !== entry.size) return undefined;
-				return digestOf(content);
-			};
-			if (capture.before) {
-				capture.beforeView = {
-					root: capture.before.root,
-					entry: inputEntry,
-					digest: inputDigest,
-					version: input,
-				};
+				return proven && overlayDev !== undefined && "observed" in proven && proven.observed
+					? { ...proven, observed: { ...proven.observed, dev: overlayDev } }
+					: proven;
 			}
-			active.add(capture);
-			return {
-				readBefore: (resource, maxBytes) =>
-					lock.serialize(async () => {
-						if (!active.has(capture)) throw new Error("workspace transaction input is unavailable");
-						if (!isSafeCount(maxBytes)) throw new Error("workspace transaction input budget is invalid");
-						const content = await input(resource, maxBytes);
-						if (content && content.byteLength > maxBytes)
-							throw new Error("workspace transaction input exceeds capture limit");
-						return content && readContent(content, 0, content.byteLength);
-					}),
-				finish: (ownership, finishSignal) => finish(capture, ownership, finishSignal),
-				abort: (unchanged) => abort(capture, unchanged),
-			};
+			return capture.before!.entries.get(resource);
+		};
+		const inputDigest = async (resource: string): Promise<Sha256Digest | undefined> => {
+			assertAvailable();
+			if (isUntouchedThinkfsBaseline(resource)) {
+				return proveThinkfsBaselineDigest(workspace.thinkfsBaseline!.generation, workspace.thinkfsBaseline!.cache, resource);
+			}
+			const ref = resolveTransactionFile(resource);
+			if (!ref) return undefined;
+			const { entry } = ref;
+			if (ref.kind === "captured" && ref.file.content.byteLength === entry.size) return digestOf(ref.file.content);
+			if (ref.kind === "deferred") return captureDeferredDigest(resource, entry, capture.fenced, capture.retainedVersions);
+			const cachedVersion = getVersion(entry.changeDigest, capture.retainedVersions);
+			if (cachedVersion && cachedVersion.file.content.byteLength === entry.size) return digestOf(cachedVersion.file.content);
+			const cachedDigest = getDigest(entry.changeDigest);
+			if (cachedDigest) return cachedDigest;
+			const expected = workspace.liveLower && !workspace.baselineFrontier.has(resource) ? workspace.liveOriginal?.get(resource) : undefined;
+			if (expected?.isFile() && Number(expected.size) === entry.size) {
+				const cached = cachedCapture(expected, path.join(workspace.sourceRoot, resource));
+				if (cached) return `sha256:${cached.hash}`;
+			}
+			const content = (await readVersion(capture.versions!, resource, false, capture.retainedVersions, capture.fenced))?.content;
+			return content && content.byteLength === entry.size ? digestOf(content) : undefined;
+		};
+		if (capture.before) {
+			capture.beforeView = { root: capture.before.root, entry: inputEntry, digest: inputDigest, version: input };
+		}
+		return {
+			readBefore: (resource, maxBytes) =>
+				serializeExclusive(async () => {
+					if (!active.has(capture)) throw new Error("workspace transaction input is unavailable");
+					if (!isSafeCount(maxBytes)) throw new Error("workspace transaction input budget is invalid");
+					const content = await input(resource, maxBytes);
+					if (content && content.byteLength > maxBytes) throw new Error("workspace transaction input exceeds capture limit");
+					return content && readContent(content, 0, content.byteLength);
+				}),
+			finish: (ownership, finishSignal) => finish(capture, ownership, finishSignal),
+			abort: (unchanged) => abort(capture, unchanged),
+		};
+	};
+	const admitBeginIntoActive = (enclosing: boolean, owner: string | undefined): Capture => {
+		const overlapped = active.size > 0;
+		let foreignOverlap = owner === undefined;
+		// Nested transactions inside an enclosing session still overlap each other,
+		// but never degrade or contaminate the session-enclosing capture that owns the whole sandbox.
+		for (const other of active) {
+			if (other.status === "exclusive" && (enclosing || !other.enclosing)) other.status = "overlapping";
+			if (owner === undefined || other.owner !== owner) {
+				other.foreignOverlap = true;
+				foreignOverlap = true;
+			}
+		}
+		const capture: Capture = {
+			status: overlapped ? "overlapping" : "exclusive",
+			enclosing,
+			owner,
+			foreignOverlap,
+			racing: [],
+			startedAt: 0,
+			fenced: false,
+			retainedVersions: new Map(),
+		};
+		active.add(capture);
+		return capture;
+	};
+	type WaveItem =
+		| { readonly kind: "begin"; readonly enclosing: boolean; readonly owner?: string; readonly resolve: (v: WorkspaceTransactionCapture) => void; readonly reject: (e: unknown) => void }
+		| { readonly kind: "finish"; readonly capture: Capture; readonly hasOwnership: boolean; readonly resolve: (v: SettledFinish) => void };
+	let pendingWave: WaveItem[] | undefined;
+	const flushGroup = async (
+		finishes: Extract<WaveItem, { kind: "finish" }>[],
+		begins: { readonly item: Extract<WaveItem, { kind: "begin" }>; readonly capture: Capture }[],
+		overlapped: boolean,
+		eager: boolean,
+	): Promise<void> => {
+		if (!finishes.length && !begins.length) return;
+		const startedAt = Date.now();
+		let boundary: BoundaryResult | undefined;
+		let boundaryError: unknown;
+		try {
+			boundary = await captureBefore(overlapped, eager);
+		} catch (error) {
+			boundaryError = error;
+		}
+		const capturedAt = Date.now();
+		if (boundary) {
+			const after = boundary.versions.snapshot;
+			for (const fin of finishes) {
+				try {
+					fin.resolve({
+						after,
+						versions: boundary.versions,
+						fenced: boundary.fenced,
+						finishStartedAt: startedAt,
+						capturedAt,
+						transitions: collectStructureTransitions(fin.capture.before!, after),
+					});
+				} catch (error) {
+					fin.resolve({ reason: `workspace_transaction_capture:${errorMessage(error)}`, before: fin.capture.before });
+				}
+			}
+			for (const beg of begins) beg.item.resolve(createCaptureHandle(beg.capture, boundary, startedAt));
+			return;
+		}
+		for (const fin of finishes) {
+			fin.resolve({ reason: `workspace_transaction_capture:${errorMessage(boundaryError)}`, before: fin.capture.before });
+		}
+		if (begins.length > 0) {
+			poisonReason ??= `workspace_transaction_sync:${errorMessage(boundaryError)}`;
+			for (const beg of begins) beg.item.resolve(createCaptureHandle(beg.capture, undefined, startedAt));
+		}
+	};
+	const runWave = async (wave: WaveItem[]): Promise<void> => {
+		// Seal synchronously upon entering `lock` so later arrivals cannot borrow this wave's snapshot.
+		if (pendingWave === wave) pendingWave = undefined;
+		let groupFinishes: Extract<WaveItem, { kind: "finish" }>[] = [];
+		let groupBegins: { readonly item: Extract<WaveItem, { kind: "begin" }>; readonly capture: Capture }[] = [];
+		const flushPending = async () => {
+			if (!groupFinishes.length && !groupBegins.length) return;
+			const f = groupFinishes;
+			const b = groupBegins;
+			groupFinishes = [];
+			groupBegins = [];
+			await flushGroup(f, b, true, false);
+		};
+		for (const item of wave) {
+			if (item.kind === "begin") {
+				if (disposed) {
+					await flushPending();
+					item.reject(new Error("workspace transaction driver is disposed"));
+					continue;
+				}
+				const overlapped = active.size > 0;
+				const shareable = !item.enclosing && overlapped && !poisonReason;
+				if (!shareable) await flushPending();
+				const capture = admitBeginIntoActive(item.enclosing, item.owner);
+				if (poisonReason) item.resolve(createCaptureHandle(capture, undefined, Date.now()));
+				else if (shareable) groupBegins.push({ item, capture });
+				else await flushGroup([], [{ item, capture }], overlapped, !overlapped);
+				continue;
+			}
+			const { capture } = item;
+			if (!active.has(capture)) {
+				item.resolve({ reason: "transaction_already_settled" });
+				continue;
+			}
+			const shareable = !capture.enclosing && item.hasOwnership && capture.status === "overlapping" && capture.before !== undefined;
+			if (!shareable) await flushPending();
+			active.delete(capture);
+			if (capture.enclosing && active.size > 0 && capture.status === "exclusive") capture.status = "overlapping";
+			if (capture.status === "contaminated" || (capture.status === "overlapping" && !item.hasOwnership)) {
+				item.resolve({ reason: "overlapping_workspace_transaction" });
+			} else if (!capture.before) {
+				item.resolve({ reason: poisonReason ?? "workspace_transaction_unavailable" });
+			} else if (shareable) {
+				groupFinishes.push(item);
+			} else {
+				await flushGroup([item], [], capture.status === "overlapping", false);
+			}
+		}
+		await flushPending();
+	};
+	const enqueueWave = (item: WaveItem): void => {
+		if (pendingWave) {
+			pendingWave.push(item);
+			return;
+		}
+		const wave: WaveItem[] = [item];
+		pendingWave = wave;
+		void lock.serialize(() => runWave(wave));
+	};
+	const serializeExclusive = <T>(operation: () => T | Promise<T>): Promise<T> => {
+		pendingWave = undefined;
+		return lock.serialize(operation);
+	};
+	const begin = (options?: { readonly enclosing?: boolean; readonly owner?: string }): Promise<WorkspaceTransactionCapture> =>
+		new Promise<WorkspaceTransactionCapture>((resolve, reject) => {
+			enqueueWave({ kind: "begin", enclosing: options?.enclosing === true, owner: options?.owner, resolve, reject });
 		});
 	/**
 	 * Attribute an overlapped interval by its writer's trace: its changes are the paths it wrote, other changes are foreign and
@@ -9404,32 +9618,8 @@ async function createWorkspaceTransactionDriver(
 		ownership?: () => Promise<WorkspaceTransactionOwnership | undefined>,
 		signal?: AbortSignal,
 	): Promise<WorkspaceTransactionDelta> {
-		const settled = await lock.serialize(async () => {
-			if (!active.delete(capture)) return { reason: "transaction_already_settled" };
-			if (capture.enclosing && active.size > 0 && capture.status === "exclusive")
-				capture.status = "overlapping";
-			if (capture.status === "contaminated" || (capture.status === "overlapping" && !ownership))
-				return { reason: "overlapping_workspace_transaction" };
-			if (!capture.before) return { reason: poisonReason ?? "workspace_transaction_unavailable" };
-			try {
-				const finishStartedAt = Date.now();
-				const { versions, fenced } = await captureBefore(capture.status === "overlapping", false);
-				const after = versions.snapshot;
-				const transitions = collectStructureTransitions(capture.before, after);
-				return {
-					after,
-					versions,
-					fenced,
-					finishStartedAt,
-					capturedAt: Date.now(),
-					transitions,
-				};
-			} catch (error) {
-				return {
-					reason: `workspace_transaction_capture:${errorMessage(error)}`,
-					before: capture.before,
-				};
-			}
+		const settled = await new Promise<SettledFinish>((resolve) => {
+			enqueueWave({ kind: "finish", capture, hasOwnership: Boolean(ownership), resolve });
 		});
 		if (settled.reason !== undefined)
 			return {
@@ -9478,8 +9668,7 @@ async function createWorkspaceTransactionDriver(
 							capture.versions!.files.has(relativePath) &&
 							!capture.versions!.files.get(relativePath) &&
 							beforeEntry?.kind === "file" &&
-							(racing.has(relativePath) ||
-								!(capture.retainedVersions.has(beforeEntry.changeDigest) || getCachedVersionEntry(beforeEntry.changeDigest)))
+							(racing.has(relativePath) || !getVersion(beforeEntry.changeDigest, capture.retainedVersions))
 						)
 							return (firstFailure = `overlapping_workspace_before:${relativePath}`);
 						const previous = await readVersion(capture.versions!, relativePath, false, capture.retainedVersions, capture.fenced);
@@ -10142,12 +10331,7 @@ async function createWorkspaceTransactionDriver(
 			: Object.freeze({ root: after.root, entries: compacted, complete: after.complete });
 		return completeDelta(captured, nextAfter, [...projectedChanges]);
 	}
-	async function captureBefore(overlapped = false, eager = !overlapped): Promise<{
-		readonly versions: WorkspaceContentSnapshot;
-		readonly racing: readonly string[];
-		readonly startedAt: number;
-		readonly fenced: boolean;
-	}> {
+	async function captureBefore(overlapped = false, eager = !overlapped): Promise<BoundaryResult> {
 		const settleOverlapped = async (
 			earlier: WorkspaceStructureSnapshot,
 			later: WorkspaceStructureSnapshot,
@@ -10166,7 +10350,7 @@ async function createWorkspaceTransactionDriver(
 				const fencedSatisfied = eager ? fencedMode === "eager" : fencedMode !== "none";
 				if (fencedSatisfied && sameWorkspaceChangeSnapshot(current, versions.snapshot))
 					return { versions, racing: [], startedAt: currentAt, fenced: true };
-				await advanceWorkspaceChangeClock(clock, current);
+				await advanceWorkspaceChangeClock(clock, current, snapshotMaxChangeTimeMs(current));
 				const checkpointAt = Date.now();
 				const checkpoint = await captureStructure();
 				if (!sameWorkspaceChangeSnapshot(current, checkpoint)) {
@@ -10176,10 +10360,12 @@ async function createWorkspaceTransactionDriver(
 				collectStructureTransitions(versions.snapshot, checkpoint);
 				fencedMode = "none";
 				versions = await retain(checkpoint, eager);
-				const verified = await captureStructure();
-				if (!sameWorkspaceChangeSnapshot(checkpoint, verified)) {
-					if (overlapped) return await settleOverlapped(checkpoint, verified, checkpointAt);
-					continue;
+				if (eager) {
+					const verified = await captureStructure();
+					if (!sameWorkspaceChangeSnapshot(checkpoint, verified)) {
+						if (overlapped) return await settleOverlapped(checkpoint, verified, checkpointAt);
+						continue;
+					}
 				}
 				fencedMode = eager ? "eager" : "lazy";
 				return { versions, racing: [], startedAt: checkpointAt, fenced: true };
@@ -10190,34 +10376,34 @@ async function createWorkspaceTransactionDriver(
 			// A still-moving start keeps its racing names unread until their writers can prove ownership.
 			const fallbackAt = Date.now();
 			const current = await captureStructure();
-			await advanceWorkspaceChangeClock(clock, current);
+			await advanceWorkspaceChangeClock(clock, current, snapshotMaxChangeTimeMs(current));
 			return await settleOverlapped(current, await captureStructure(), fallbackAt);
 		}
 	}
 	const abort = (capture: Capture, unchanged?: true): Promise<void> =>
-		lock.serialize(async () => {
+		serializeExclusive(async () => {
 			capture.retainedVersions.clear();
 			if (active.delete(capture) && !unchanged)
 				for (const other of active) if (capture.enclosing || !other.enclosing) other.status = "contaminated";
 		});
 	const dispose = (): Promise<void> =>
-		lock.serialize(async () => {
+		serializeExclusive(async () => {
 			disposed = true;
 			for (const capture of active) {
 				capture.status = "contaminated";
 				capture.retainedVersions.clear();
 			}
 			active.clear();
-			verifiedVersions.clear();
-			verifiedDigests?.clear();
-			verifiedDigests = undefined;
-			verifiedDigestsCapacity = 0;
-			inflightVerifiedReads.clear();
-			verifiedVersionBytes = 0;
+			records.clear();
+			contentLru.clear();
+			digestLru.clear();
+			versionBytes = 0;
+			boundarySnapshot = undefined;
+			boundaryMaxChangeTimeMs = Number.NEGATIVE_INFINITY;
 			versions = {
 				snapshot: Object.freeze({ root: sandboxRoot, entries: new Map(), complete: false }),
 				files: new Map(),
-				deferred: new Set(),
+				unresolvedCount: 0,
 			};
 			const closingClock = clock;
 			clock = undefined;
