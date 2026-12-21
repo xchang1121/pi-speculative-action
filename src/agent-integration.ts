@@ -709,6 +709,7 @@ function assembleAgentExecutionHost(
 		rejections: CandidateRejection[];
 		steps?: Map<string, SubcomputeCounts>;
 		observedBindingIds?: Set<string>;
+		nativeMutated?: boolean;
 	};
 	type PredictionState =
 		| { readonly kind: "running"; readonly settled: Promise<void> }
@@ -826,6 +827,10 @@ function assembleAgentExecutionHost(
 			if (remembered.size > currentSettings.resourceCacheMaxEntries)
 				forgetRemembered(remembered.keys().next().value!);
 		}
+	};
+	const isExcludedWorkspacePath = (target: string) => {
+		const excludes = speculativeConfig().filesystem.excludes;
+		return excludes.length > 0 && path.relative(options.cwd, target).split(path.sep).some((seg) => excludes.includes(seg));
 	};
 	const local: LocalExecutionSession<ToolSettlement> | undefined = options.executionSession
 		? undefined
@@ -971,6 +976,33 @@ function assembleAgentExecutionHost(
 				writes: (paths) => {
 					service?.invalidate(paths);
 					executionGateway.notifyWrites(options.cwd, paths);
+				},
+				observeNativeWorkspace: (call, key) => {
+					if (options.exclusiveExecutionWorlds || !key || actionSemantics.effect(key) !== "unbounded") return undefined;
+					const cursor = tryObserveResourceChanges(options.cwd);
+					const state = calls.get(call);
+					if (!cursor) {
+						return {
+							finish: () => {
+								if (state) state.nativeMutated = true;
+								return { mutated: true, uncertain: true };
+							},
+						};
+					}
+					return {
+						finish: () => {
+							const delta = cursor.manager.changesSince(cursor);
+							void Promise.resolve(cursor.release()).catch(() => {});
+							const nonExcluded = delta.paths.filter((p) => !isExcludedWorkspacePath(p));
+							const mutated = delta.uncertain || nonExcluded.length > 0;
+							if (state) state.nativeMutated = mutated;
+							return {
+								mutated,
+								paths: delta.uncertain ? undefined : delta.paths,
+								uncertain: delta.uncertain || !cursor.watching,
+							};
+						},
+					};
 				},
 				observed: async (call, key, branch) => {
 					const state = calls.get(call)!;
@@ -1381,10 +1413,6 @@ function assembleAgentExecutionHost(
 				}
 				const changed = before?.manager.changesSince(before);
 				await before?.release();
-				const fsExcludes = speculativeConfig().filesystem.excludes;
-				const isExcludedWorkspacePath = (target: string) =>
-					fsExcludes.length > 0 &&
-					path.relative(options.cwd, target).split(path.sep).some((seg) => fsExcludes.includes(seg));
 				const dirtyPaths = new Set<string>();
 				if (mutatedPaths) for (const p of mutatedPaths) dirtyPaths.add(path.resolve(p));
 				if (changed && !changed.uncertain) {
@@ -1535,7 +1563,7 @@ function assembleAgentExecutionHost(
 		if (terminal) {
 			taskAdmission.abort();
 			taskAdmission = new AbortController();
-			local?.invalidateWorkspace({ beforeMs: Infinity, abortAll: true });
+			local?.invalidateWorkspace({ abortAll: true });
 			event(turnID, { type: "task", timing: timeline.measure(performance.now()) });
 			timeline = new TaskTimeline(performance.now());
 		}
@@ -1658,56 +1686,15 @@ function assembleAgentExecutionHost(
 					});
 				const actorEffect = action && actionSemantics.effect(action);
 				const isUnboundedActor = !options.exclusiveExecutionWorlds && actorEffect === "unbounded";
-				const preActorCursor = isUnboundedActor ? tryObserveResourceChanges(options.cwd) : undefined;
-				let liveMutated = false;
-				const liveMutatedPaths = new Set<string>();
-				let stopLiveMutationWatch: (() => void) | undefined;
-				const fsExcludes = speculativeConfig().filesystem.excludes;
-				const isExcludedActorPath = (target: string) =>
-					fsExcludes.length > 0 &&
-					path.relative(options.cwd, target).split(path.sep).some((seg) => fsExcludes.includes(seg));
-				if (preActorCursor?.watching && local) {
-					stopLiveMutationWatch = preActorCursor.manager.onChange((event) => {
-						if (event.type !== "unknown" && isExcludedActorPath(event.path))
-							return;
-						liveMutated = true;
-						if (event.type !== "unknown") liveMutatedPaths.add(event.path);
-						if (local.hasRunningExclusive()) local.invalidateWorkspace({ beforeMs: performance.now() });
-					});
-				}
-				let preActorDelta: ReturnType<NonNullable<typeof preActorCursor>["manager"]["changesSince"]> | undefined;
-				const observePreActorDelta = () =>
-					preActorCursor ? (preActorDelta ??= preActorCursor.manager.changesSince(preActorCursor)) : undefined;
-				const writtenPaths = isUnboundedActor
-					? () => {
-							const delta = observePreActorDelta();
-							return delta && !delta.uncertain ? delta.paths : undefined;
-						}
-					: undefined;
-				let result: Awaited<ReturnType<typeof session.execute>>;
+				let executed: Awaited<ReturnType<typeof session.execute>> | undefined;
 				try {
-					result = await measured(call, () => session.execute(call, { signal, writtenPaths }));
+					executed = await measured(call, () => session.execute(call, { signal }));
 				} finally {
-					stopLiveMutationWatch?.();
-					let mutated = actorEffect === "workspace_mutation" || liveMutated;
-					let needsFinalInvalidation = actorEffect === "workspace_mutation";
-					if (preActorCursor) {
-						const delta = observePreActorDelta()!;
-						void Promise.resolve(preActorCursor.release()).catch(() => {});
-						const nonExcludedPaths = delta.paths.filter((p) => !isExcludedActorPath(p));
-						if (delta.uncertain || nonExcludedPaths.length > 0) mutated = true;
-						if (
-							delta.uncertain ||
-							!preActorCursor.watching ||
-							nonExcludedPaths.some((p) => !liveMutatedPaths.has(p))
-						)
-							needsFinalInvalidation = true;
-					} else if (isUnboundedActor) {
-						mutated = true;
-						needsFinalInvalidation = true;
-					}
-					if (!options.exclusiveExecutionWorlds && needsFinalInvalidation && local?.hasRunningExclusive())
-						local.invalidateWorkspace({ beforeMs: performance.now() });
+					const mutated =
+						actorEffect === "workspace_mutation" ||
+						(executed?.served
+							? executed.effectFree !== true && isUnboundedActor
+							: (state.nativeMutated ?? isUnboundedActor));
 					const shouldPrewarm = (mutated || isUnboundedActor) && !closed;
 					const callState = calls.get(call);
 					const toolsForPrep = callState?.tools;
@@ -1736,6 +1723,7 @@ function assembleAgentExecutionHost(
 						});
 					}
 				}
+				const result = executed!;
 				const durationMs = result.toolExecution.completedAt - result.toolExecution.startedAt;
 				const roots = [{ computation: result.toolExecution, reused: result.reusedInterval ?? result.served }];
 				const computation = timeline.recordCall(roots, issued, performance.now());

@@ -362,6 +362,11 @@ test("after reads private writes; only a proved Actor adoption exposes their eff
 		expect(forkSpy).not.toHaveBeenCalled();
 		expect(await session.execute({ tool: "write", input: { path: "A", content: "v2" } })).toMatchObject({ served: true });
 		expect(await session.execute({ tool: "write", input: { path: "A", content: "v3" } })).toMatchObject({ served: true });
+		// Releasing an adopted reparented child handle still allows successors (`after: e2`) to run on the committed live workspace.
+		session.release(e2.runID);
+		const afterE2 = session.speculate(read("A"), { after: e2.runID });
+		expect(await afterE2.completion).toMatchObject({ status: "completed", output: content("v3") });
+		session.release(afterE2.runID);
 		expect(await session.execute(read("A"))).toMatchObject({ served: true, output: content("v3") });
 		expect(await readFile(target, "utf8")).toBe("v3");
 		await link(target, path.join(cwd, "A-alias"));
