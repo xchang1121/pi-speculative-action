@@ -12,7 +12,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import { rm } from "node:fs/promises";
 import path from "node:path";
-import type { ActionKey, ActionSemanticsRegistry } from "./action-semantics.ts";
+import type { ActionEffect, ActionKey, ActionSemanticsRegistry } from "./action-semantics.ts";
 import { actionKeyMatch, buildActionKey, PI_ACTION_SEMANTICS } from "./action-semantics.ts";
 import type { AgentExecutionWorld, SpeculativeToolExecutionContext } from "./agent-execution-world.ts";
 import { createResourceSnapshotExecutionWorld } from "./agent-execution-world.ts";
@@ -61,7 +61,7 @@ import type {
 } from "./settlement.ts";
 import { LocalExecutionSession } from "./runtime-engine.ts";
 import type { ExecutionCall, ExecutionSession, SpeculativeRun } from "./execution-session.ts";
-import type { CallGenerator, CompletedCall, GeneratorTurn, Prediction } from "./call-generators.ts";
+import type { CallGenerator, CompletedCall, GeneratedCall, GeneratorTurn, Prediction, ProposalBranch } from "./call-generators.ts";
 import { cause, diagnosticAction, predictionLearning, RuntimeSubscriptions, runSourceRequest } from "./settlement.ts";
 import { PendingTasks } from "./runtime-lifecycle.ts";
 import type { ActorForkPlanSource, SelfSpeculationSettingsInput } from "./self-speculation.ts";
@@ -726,7 +726,7 @@ function assembleAgentExecutionHost(
 		Map<string, { input: string; run: Promise<SpeculativeRun<ToolSettlement> | undefined> }>
 	>();
 	const completedPreviews = new WeakMap<GeneratorTurn, Map<string, CompletedCall>>();
-	const previewWrite = new WeakMap<GeneratorTurn, Promise<string | undefined>>();
+	const previewBranches = new WeakMap<GeneratorTurn, ProposalBranch>();
 	const controllers = new WeakMap<GeneratorTurn, AbortController>();
 	let currentSettings: SpeculativeActionSettings = {
 		enabled: false,
@@ -1310,6 +1310,45 @@ function assembleAgentExecutionHost(
 					...(refuted ? { refuted: refuted.signal } : {}),
 				};
 			},
+			branch(opts = {}) {
+				const writeMode = opts.writeMode ?? "non_observation";
+				const chainReads = opts.chainReads ?? false;
+				const matchesWrite = (effect: ActionEffect) =>
+					writeMode === "mutation" ? effect === "workspace_mutation" : effect !== "observation";
+				let writeGate: Promise<string | undefined> = Promise.resolve(undefined);
+				return {
+					issue(prediction, callOpts = {}) {
+						const defEffect = actionSemantics.definition(prediction.tool)?.effect;
+						const mightWrite = defEffect === undefined || matchesWrite(defEffect);
+						const priorWrite = writeGate;
+						const nextWrite = mightWrite ? Promise.withResolvers<string | undefined>() : undefined;
+						if (nextWrite) writeGate = nextWrite.promise;
+						let task!: Promise<GeneratedCall | undefined>;
+						task = (async () => {
+							let prevWrite: string | undefined;
+							let issued: GeneratedCall | undefined;
+							try {
+								prevWrite = mightWrite || chainReads ? await priorWrite : undefined;
+								const after = chainReads ? (prevWrite ?? opts.after) : opts.after;
+								const existing = callOpts.reuse?.(after, task);
+								if (existing) return (issued = await existing);
+								const sig =
+									callOpts.signal && opts.signal
+										? AbortSignal.any([opts.signal, callOpts.signal])
+										: (callOpts.signal ?? opts.signal);
+								return (issued = await turn.issue(prediction, {
+									after,
+									previousWrite: prevWrite,
+									signal: sig,
+								}));
+							} finally {
+								nextWrite?.resolve(issued && matchesWrite(issued.effect) ? issued.run.runID : prevWrite);
+							}
+						})();
+						return task;
+					},
+				};
+			},
 			peers: (source, calls) => {
 				if (!continuationSignal.aborted)
 					for (const generator of generators)
@@ -1581,62 +1620,56 @@ function assembleAgentExecutionHost(
 		previewActorCall: async (input, signal) => {
 			const turn = turns.get(input.turnID);
 			if (!turn || currentSettings.reuseEnabled === false || signal?.aborted) return;
-			const isMutation = actionSemantics.definition(input.tool)?.effect === "workspace_mutation";
-			const submit = (signature?: string) => {
-				const priorWrite = previewWrite.get(turn);
-				const nextWrite = isMutation ? Promise.withResolvers<string | undefined>() : undefined;
-				if (nextWrite) previewWrite.set(turn, nextWrite.promise);
-				return (async () => {
-					let issued: Awaited<ReturnType<GeneratorTurn["issue"]>>;
-					try {
-						const after = priorWrite ? await priorWrite : undefined;
-						if (signal?.aborted) return undefined;
-						issued = await turn.issue(
-							{
-								source: "actor_preview",
-								group: "preview",
-								id: input.id ?? "preview",
-								tool: input.tool,
-								input: asRecord(input.args) ?? {},
-							},
-							{ after, signal },
-						);
-					} finally {
-						nextWrite?.resolve(issued?.run.runID);
-					}
-					if (issued) {
-						void issued.run.completion.then(
-							(completion) => {
-								if (
-									completion.status === "completed" &&
-									!closed &&
-									!(turn.continuationSignal ?? turn.signal).aborted &&
-									(!input.id || previews.get(turn)?.get(input.id)?.input === signature)
-								) {
-									let batch = completedPreviews.get(turn);
-									if (!batch) completedPreviews.set(turn, (batch = new Map()));
-									if (batch.size > 0) {
-										abortTurnContinuation(
-											turn,
-											stableValueHash(
-												[...batch.values()].map((p) => [p.key.key, canonicalToolObservation(p.output, p.key).key]),
-											),
-										);
+			let previewBranch = previewBranches.get(turn);
+			if (!previewBranch) {
+				previewBranch = turn.branch({ chainReads: true, writeMode: "mutation" });
+				previewBranches.set(turn, previewBranch);
+			}
+			const submit = (signature?: string) =>
+				previewBranch!
+					.issue(
+						{
+							source: "actor_preview",
+							group: "preview",
+							id: input.id ?? "preview",
+							tool: input.tool,
+							input: asRecord(input.args) ?? {},
+						},
+						{ signal },
+					)
+					.then((issued) => {
+						if (issued) {
+							void issued.run.completion.then(
+								(completion) => {
+									if (
+										completion.status === "completed" &&
+										!closed &&
+										!(turn.continuationSignal ?? turn.signal).aborted &&
+										(!input.id || previews.get(turn)?.get(input.id)?.input === signature)
+									) {
+										let batch = completedPreviews.get(turn);
+										if (!batch) completedPreviews.set(turn, (batch = new Map()));
+										if (batch.size > 0) {
+											abortTurnContinuation(
+												turn,
+												stableValueHash(
+													[...batch.values()].map((p) => [p.key.key, canonicalToolObservation(p.output, p.key).key]),
+												),
+											);
+										}
+										batch.set(input.id ?? issued.run.runID, {
+											...issued,
+											output: completion.output,
+											...(completion.effectFree !== undefined ? { effectFree: completion.effectFree } : {}),
+										});
+										turn.peers("actor_preview", [...batch.values()]);
 									}
-									batch.set(input.id ?? issued.run.runID, {
-										...issued,
-										output: completion.output,
-										...(completion.effectFree !== undefined ? { effectFree: completion.effectFree } : {}),
-									});
-									turn.peers("actor_preview", [...batch.values()]);
-								}
-							},
-							() => undefined,
-						);
-					}
-					return issued?.run;
-				})();
-			};
+								},
+								() => undefined,
+							);
+						}
+						return issued?.run;
+					});
 			if (!input.id) return submit();
 			let issued = previews.get(turn);
 			if (!issued) previews.set(turn, (issued = new Map()));

@@ -897,16 +897,15 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			key?: ActionKey;
 			branch?: WorldBranch<Output>;
 			writtenPaths?: readonly string[];
-			abortExclusive?: boolean;
 			abortAll?: boolean;
 			protectedEntries?: ReadonlySet<Entry<Output>>;
 		} = {},
 	): void {
-		const { key, branch, writtenPaths, abortExclusive, abortAll, protectedEntries } = options;
+		const { key, branch, writtenPaths, abortAll, protectedEntries } = options;
 		if (key && ((this.hooks.effect?.(key) ?? key.semantics?.effect) === "observation" || branch?.effectFree)) return;
 		this.unadoptableKeys.clear();
 		this.failedKeys.clear();
-		if (key || writtenPaths?.length || abortExclusive || abortAll) {
+		if (key || writtenPaths?.length || abortAll) {
 			this.adoptedHandles.clear();
 			const paths =
 				writtenPaths ??
@@ -927,18 +926,6 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		if (abortAll) {
 			for (const entry of [...this.running]) {
 				if (protectedEntries?.has(entry) || entry.pins) continue;
-				this.syncLiveWatch(entry);
-				entry.work.controller.abort();
-			}
-		} else if (abortExclusive) {
-			for (const entry of [...this.running]) {
-				if (
-					protectedEntries?.has(entry) ||
-					entry.parent ||
-					entry.route.reuse !== "exclusive_branch" ||
-					this.hasActiveLeases(entry)
-				)
-					continue;
 				this.syncLiveWatch(entry);
 				entry.work.controller.abort();
 			}
@@ -1348,9 +1335,6 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 							key,
 							branch: execution.output,
 							protectedEntries,
-							abortExclusive:
-								effect === "workspace_mutation" ||
-								(execution.output.resources.length > 0 && execution.output.effectFree !== true),
 						});
 						if (!entry.parent) {
 							this.adoptedHandles.add(entry.id);
@@ -1887,12 +1871,11 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					if (finalizedInvalidation || backend) return;
 					finalizedInvalidation = true;
 					const summary = nativeObserved?.finish();
-					const needsAbort = nativeEffect === "workspace_mutation" || Boolean(summary?.mutated || summary?.uncertain);
-					if (completed ? Boolean(key || needsAbort || summary?.paths?.length) : Boolean(needsAbort)) {
+					const mutated = nativeEffect === "workspace_mutation" || Boolean(summary?.mutated || summary?.uncertain);
+					if (completed ? Boolean(key || mutated || summary?.paths?.length) : mutated) {
 						this.invalidateWorkspace({
 							key,
 							writtenPaths: summary ? (!summary.uncertain ? summary.paths : undefined) : options.writtenPaths?.(),
-							abortExclusive: needsAbort,
 						});
 					}
 				};

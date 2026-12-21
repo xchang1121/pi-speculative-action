@@ -190,10 +190,10 @@ export function createDrafterPlanSource(
 				issued?: GeneratedCall;
 				started: number;
 			})[] = [];
-			let previousWrite: string | undefined;
 			const streamedIDs = new Set<string>();
 			let duplicateStreamedID = false;
-			let issueChain: Promise<void> = Promise.resolve();
+			const branch = turn.branch({ after, signal: runSignal });
+			const pendingIssues: Promise<void>[] = [];
 			const enqueueCall = (call: AgentToolCall) => {
 				if (streamedIDs.has(call.id)) {
 					duplicateStreamedID = true;
@@ -201,11 +201,11 @@ export function createDrafterPlanSource(
 				}
 				const index = streamedIDs.size;
 				streamedIDs.add(call.id);
-				issueChain = issueChain.then(async () => {
-					if (runSignal?.aborted) return;
-					const member: (typeof members)[number] = { call, started: performance.now() };
-					const issued = await turn.issue(
-						{
+				const member: (typeof members)[number] = { call, started: performance.now() };
+				members.push(member);
+				pendingIssues.push(
+					branch
+						.issue({
 							group,
 							id: String(index),
 							source: "drafter",
@@ -214,14 +214,15 @@ export function createDrafterPlanSource(
 							depth,
 							horizon: depth,
 							latestHorizon: depth,
-						},
-						{ after, previousWrite, ...(runSignal ? { signal: runSignal } : {}) },
-					);
-					member.action = issued?.key;
-					member.issued = issued;
-					members.push(member);
-					if (issued && issued.effect !== "observation") previousWrite = issued.run.runID;
-				});
+						})
+						.then(
+							(issued) => {
+								member.action = issued?.key;
+								member.issued = issued;
+							},
+							() => undefined,
+						),
+				);
 			};
 			const message = await completeRequest(
 				batch,
@@ -236,7 +237,7 @@ export function createDrafterPlanSource(
 				branchIndex,
 			);
 			if (!message) {
-				await issueChain;
+				await Promise.allSettled(pendingIssues);
 				return members.filter((m) => m.issued).length;
 			}
 			const calls = message.content.filter((item): item is AgentToolCall => item.type === "toolCall");
@@ -246,7 +247,7 @@ export function createDrafterPlanSource(
 					if (!streamedIDs.has(call.id)) enqueueCall(call);
 				}
 			}
-			await issueChain;
+			await Promise.allSettled(pendingIssues);
 			if (!calls.length || !uniqueIDs || duplicateStreamedID) return 0;
 			if (runSignal?.aborted) return 0;
 			const results = members.map(async (member): Promise<CompletedCall | undefined> => {

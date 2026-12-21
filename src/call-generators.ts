@@ -33,6 +33,18 @@ export interface Prediction
 	readonly feedback?: unknown;
 	onIssued?(): void;
 }
+export interface ProposalBranch {
+	issue(
+		prediction: Prediction,
+		options?: {
+			readonly signal?: AbortSignal;
+			readonly reuse?: (
+				after: string | undefined,
+				current: Promise<GeneratedCall | undefined>,
+			) => Promise<GeneratedCall | undefined> | undefined;
+		},
+	): Promise<GeneratedCall | undefined>;
+}
 /** Private to the generators and their learning/telemetry; only concrete calls cross the session. */
 export interface GeneratorTurn extends RuntimeTurnContext<AgentStartInput, AgentStateData> {
 	readonly signal: AbortSignal;
@@ -45,6 +57,12 @@ export interface GeneratorTurn extends RuntimeTurnContext<AgentStartInput, Agent
 		prediction: Prediction,
 		options?: { after?: string; previousWrite?: string; signal?: AbortSignal },
 	): Promise<GeneratedCall | undefined>;
+	branch(options?: {
+		readonly after?: string;
+		readonly chainReads?: boolean;
+		readonly writeMode?: "non_observation" | "mutation";
+		readonly signal?: AbortSignal;
+	}): ProposalBranch;
 	peers(source: string, calls: readonly CompletedCall[]): void;
 	request(
 		source: string,
