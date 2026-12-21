@@ -184,6 +184,8 @@ export interface ExecutionObservationOptions {
 	readonly ephemeralPaths?: ReadonlySet<string>;
 	/** True when the execution runs inside a private CLONE_NEWNET with only isolated loopback (lo) up. */
 	readonly hermeticNetwork?: boolean;
+	/** Preselected subtree view for the exact same drained sealing boundary and execution root. */
+	readonly subtree?: ExecutionSubtreeSelection;
 }
 // Linux x86-64 syscall numbers carried by the collector ABI.
 // Each row starts at its first Linux x86-64 syscall number. Gaps have no entry.
@@ -1208,6 +1210,16 @@ export interface TraceTailIndex {
 	readonly parents: ReadonlyMap<number, number>;
 	readonly replaced: ReadonlySet<number>;
 }
+export interface ExecutionSubtreeSelection {
+	readonly snap: TraceTail;
+	readonly byPid: ReadonlyMap<number, readonly BinaryRecord[]>;
+	readonly parents: ReadonlyMap<number, number>;
+	readonly replaced: ReadonlySet<number>;
+	readonly root: { readonly pid: number; readonly start: number };
+	readonly selected: ReadonlyMap<number, number>;
+	readonly ordered: readonly BinaryRecord[];
+	readonly incompleteProcesses: readonly string[];
+}
 export interface TraceTail extends AsyncDisposable {
 	readonly version: number;
 	readonly writes: readonly TracedWrite[];
@@ -1959,6 +1971,76 @@ const EPHEMERAL_RENAME_CALLS = new Set(["rename", "renameat", "renameat2"]);
 function isIgnoredDeviceTarget(target: string, stableDevices: readonly string[]): boolean {
 	return stableDevices.includes(target) || /^\/(?:dev\/fd|proc\/(?:self|thread-self|\d+)\/fd)\/\d+$/.test(target);
 }
+function readTailIndex(snap: TraceTail): TraceTailIndex {
+	if (snap.index) return snap.index;
+	const parents = new Map<number, number>();
+	const replaced = new Set<number>();
+	const byPid = new Map(snap.records.map((file) => [file.pid, file.lines]));
+	for (const file of snap.records) {
+		for (const record of file.lines) {
+			if (record.child) parents.set(record.child, file.pid);
+			if (record.name === "image" && record.previous && record.previous !== record.pid)
+				replaced.add(record.previous);
+		}
+	}
+	return { byPid, parents, replaced };
+}
+function resolveExecutionRoot(
+	byPid: ReadonlyMap<number, readonly BinaryRecord[]>,
+	parents: ReadonlyMap<number, number>,
+	target: string,
+): { readonly pid: number; readonly start: number } | undefined {
+	const candidates: { pid: number; start: number; depth: number }[] = [];
+	for (const [pid, lines] of byPid) {
+		const start = lines.findIndex(
+			(record) =>
+				record.name === "image" &&
+				!record.broker &&
+				(record.paths?.includes(target) || record.image === target),
+		);
+		if (start < 0) continue;
+		let parent = pid;
+		const visited = new Set<number>();
+		while (parents.has(parent) && !visited.has(parent)) {
+			visited.add(parent);
+			parent = parents.get(parent)!;
+		}
+		candidates.push({ pid, start, depth: visited.size });
+	}
+	candidates.sort((a, b) => a.depth - b.depth);
+	return candidates[0]?.depth !== candidates[1]?.depth ? candidates[0] : undefined;
+}
+/** Select and order one resolved execution subtree once at a single drained sealing boundary. */
+export async function selectExecutionSubtree(
+	snap: TraceTail,
+	root: { readonly pid: number; readonly start: number },
+	signal?: AbortSignal,
+	index?: TraceTailIndex,
+): Promise<ExecutionSubtreeSelection | undefined> {
+	const { byPid, parents, replaced } = index ?? readTailIndex(snap);
+	if (!byPid.has(root.pid)) return undefined;
+	const slice = createEventLoopSlice(signal);
+	const selected = new Map([[root.pid, root.start]]);
+	const ordered: BinaryRecord[] = [];
+	const incompleteProcesses: string[] = [];
+	for (const [pid, start] of selected) {
+		const lines = byPid.get(pid);
+		let terminated = false;
+		if (lines) {
+			for (let i = start; i < lines.length; i++) {
+				const yieldPromise = slice();
+				if (yieldPromise) await yieldPromise;
+				const record = lines[i]!;
+				if (record.name === "terminated") terminated = true;
+				if (record.child && !selected.has(record.child)) selected.set(record.child, 0);
+				ordered.push(record);
+			}
+		}
+		if (!replaced.has(pid) && !terminated) incompleteProcesses.push("process_exit_unproven:" + pid);
+	}
+	if (ordered.length > 1) ordered.sort((a, b) => a.order - b.order);
+	return { snap, byPid, parents, replaced, root, selected, ordered, incompleteProcesses };
+}
 /**
  * Prove whether every non-device write in an execution subtree only touched paths that were
  * exclusively created, never escaped via rename/link, never touched outside the subtree, and
@@ -1970,41 +2052,43 @@ export async function findEphemeralSubtreeWrites(
 	execution?: { readonly pid: number; readonly start: number },
 	signal?: AbortSignal,
 	pathFilter?: (target: string) => boolean,
+	preselected?: ExecutionSubtreeSelection,
 ): Promise<Set<string> | undefined> {
-	const byPid = snap.index?.byPid;
+	const byPid = preselected?.byPid ?? snap.index?.byPid;
 	if (!byPid) return undefined;
 	const slice = createEventLoopSlice(signal);
-	const selected = new Map<number, number>();
-	const ordered: BinaryRecord[] = [];
+	let selected: ReadonlyMap<number, number>;
+	let ordered: readonly BinaryRecord[];
 	if (execution) {
-		if (!byPid.has(execution.pid)) return undefined;
-		selected.set(execution.pid, execution.start);
-		for (const [pid, start] of selected) {
-			const lines = byPid.get(pid);
-			if (!lines) continue;
-			for (let i = start; i < lines.length; i++) {
-				const yieldPromise = slice();
-				if (yieldPromise) await yieldPromise;
-				const record = lines[i]!;
-				if (record.child && !selected.has(record.child)) selected.set(record.child, 0);
-				if (!record.broker) ordered.push(record);
-			}
-		}
+		const view =
+			preselected &&
+			preselected.root.pid === execution.pid &&
+			preselected.root.start === execution.start
+				? preselected
+				: await selectExecutionSubtree(snap, execution, signal);
+		if (!view) return undefined;
+		selected = view.selected;
+		ordered = view.ordered;
 	} else {
+		const mutableSelected = new Map<number, number>();
+		const mutableOrdered: BinaryRecord[] = [];
 		for (const [pid, lines] of byPid) {
-			selected.set(pid, 0);
+			mutableSelected.set(pid, 0);
 			for (const record of lines) {
 				const yieldPromise = slice();
 				if (yieldPromise) await yieldPromise;
-				if (!record.broker) ordered.push(record);
+				if (!record.broker) mutableOrdered.push(record);
 			}
 		}
+		if (mutableOrdered.length > 1) mutableOrdered.sort((a, b) => a.order - b.order);
+		selected = mutableSelected;
+		ordered = mutableOrdered;
 	}
-	ordered.sort((a, b) => a.order - b.order);
 	const writtenPaths = new Set<string>();
 	for (const record of ordered) {
 		const yieldPromise = slice();
 		if (yieldPromise) await yieldPromise;
+		if (record.broker) continue;
 		const ok = record.result !== undefined && record.result >= 0;
 		if (!ok || !writesFile(record)) continue;
 		if (!record.paths?.length) {
@@ -2022,6 +2106,7 @@ export async function findEphemeralSubtreeWrites(
 	for (const record of ordered) {
 		const yieldPromise = slice();
 		if (yieldPromise) await yieldPromise;
+		if (record.broker) continue;
 		if (record.incomplete || record.unsupported || record.pending) {
 			if (!record.paths?.length || record.paths.some((p) => writtenPaths.has(p))) return undefined;
 			continue;
@@ -2053,49 +2138,14 @@ export async function observeExecution(
 	cwd: string,
 	options: ExecutionObservationOptions = {},
 ): Promise<ExecutionObservation> {
-	const snap = await source.read();
-	let byPid: ReadonlyMap<number, readonly BinaryRecord[]>;
-	let parents: ReadonlyMap<number, number>;
-	let replaced: ReadonlySet<number>;
-	if (snap.index) {
-		({ byPid, parents, replaced } = snap.index);
-	} else {
-		const builtParents = new Map<number, number>();
-		const builtReplaced = new Set<number>();
-		byPid = new Map(snap.records.map((file) => [file.pid, file.lines]));
-		for (const file of snap.records)
-			for (const record of file.lines) {
-				if (record.child) builtParents.set(record.child, file.pid);
-				if (record.name === "image" && record.previous && record.previous !== record.pid)
-					builtReplaced.add(record.previous);
-			}
-		parents = builtParents;
-		replaced = builtReplaced;
-	}
+	const preselected = options.subtree;
+	const snap = preselected ? preselected.snap : await source.read();
+	const index = preselected
+		? { byPid: preselected.byPid, parents: preselected.parents, replaced: preselected.replaced }
+		: readTailIndex(snap);
 	const target = options.launchPath ?? path.posix.resolve(cwd, executable);
-	let root = options.execution;
-	if (!root) {
-		const candidates: { pid: number; start: number; depth: number }[] = [];
-		for (const [pid, lines] of byPid) {
-			const start = lines.findIndex(
-				(record) =>
-					record.name === "image" &&
-					!record.broker &&
-					(record.paths?.includes(target) || record.image === target),
-			);
-			if (start < 0) continue;
-			let parent = pid;
-			const visited = new Set<number>();
-			while (parents.has(parent) && !visited.has(parent)) {
-				visited.add(parent);
-				parent = parents.get(parent)!;
-			}
-			candidates.push({ pid, start, depth: visited.size });
-		}
-		candidates.sort((a, b) => a.depth - b.depth);
-		if (candidates[0]?.depth !== candidates[1]?.depth) root = candidates[0];
-	}
-	if (!root || !byPid.has(root.pid))
+	const root = options.execution ?? resolveExecutionRoot(index.byPid, index.parents, target);
+	if (!root || !index.byPid.has(root.pid))
 		return {
 			complete: false,
 			paths: [],
@@ -2103,24 +2153,14 @@ export async function observeExecution(
 			tracedProcesses: 0,
 			incompleteReasons: [root ? "execution_trace_missing" : "target_exec_not_found"],
 		};
+	const view =
+		preselected && preselected.root.pid === root.pid && preselected.root.start === root.start
+			? preselected
+			: (await selectExecutionSubtree(snap, root, undefined, index))!;
 	const slice = createEventLoopSlice();
-	const selected = new Map([[root.pid, root.start]]);
+	const { byPid, selected, ordered } = view;
 	const incomplete = new Set<string>(options.previewBytes === undefined ? [] : ["preview_only"]);
-	const ordered: BinaryRecord[] = [];
-	for (const [pid, start] of selected) {
-		const lines = byPid.get(pid);
-		if (!replaced.has(pid) && !lines?.some((line) => line.name === "terminated"))
-			incomplete.add("process_exit_unproven:" + pid);
-		if (!lines) continue;
-		for (let i = start; i < lines.length; i++) {
-			const yieldPromise = slice();
-			if (yieldPromise) await yieldPromise;
-			const record = lines[i]!;
-			if (record.child && !selected.has(record.child)) selected.set(record.child, 0);
-			ordered.push(record);
-		}
-	}
-	if (selected.size > 1) ordered.sort((a, b) => a.order - b.order);
+	for (const reason of view.incompleteProcesses) incomplete.add(reason);
 	const taints = new Set<ProvenanceTaint>(["clock", "random"]);
 	const diagnostics = new Set<string>();
 	let truncated = false;
@@ -2131,26 +2171,30 @@ export async function observeExecution(
 		else if (!diagnostics.has(name)) truncated = true;
 	};
 	const roots = (options.guardFilesystemSemanticsWithin ?? []).map((name) => path.posix.resolve(name));
+	const rootMatchers = roots.map((rootPath) => {
+		const prefix = rootPath.length > 1 && rootPath.endsWith("/") ? rootPath.slice(0, -1) : rootPath;
+		return { prefix, slashPrefix: prefix === "/" ? "/" : `${prefix}/` };
+	});
 	const externalRoots = (options.externalRoots ?? []).map((name) => path.posix.resolve(name));
-	const inExternalRoot = (name: string) => externalRoots.some((root) => containsLogicalPath(root, name));
+	const inExternalRoot = (name: string) => externalRoots.some((rootPath) => containsLogicalPath(rootPath, name));
 	const relative = (name: string) => {
 		if (inExternalRoot(name)) return undefined;
-		const root = roots.find((root) => containsLogicalPath(root, name));
-		if (root === undefined) return undefined;
-		if (isNormalizedAbsolutePosix(root) && isNormalizedAbsolutePosix(name)) {
-			if (root === "/") return name === "/" ? "" : name.slice(1);
-			return name === root ? "" : name.slice(root.length + 1);
+		const matchedRoot = roots.find((rootPath) => containsLogicalPath(rootPath, name));
+		if (matchedRoot === undefined) return undefined;
+		if (isNormalizedAbsolutePosix(matchedRoot) && isNormalizedAbsolutePosix(name)) {
+			if (matchedRoot === "/") return name === "/" ? "" : name.slice(1);
+			return name === matchedRoot ? "" : name.slice(matchedRoot.length + 1);
 		}
-		return path.posix.relative(root, name);
+		return path.posix.relative(matchedRoot, name);
 	};
 	const rawRelative = (name: string): string | undefined => {
-		if (inExternalRoot(name)) return undefined;
-		for (const root of roots) {
-			const prefix = root.length > 1 && root.endsWith("/") ? root.slice(0, -1) : root;
-			if (name === prefix) return "";
+		for (const { prefix, slashPrefix } of rootMatchers) {
+			if (name === prefix) return inExternalRoot(name) ? undefined : "";
 			if (prefix === "/") {
-				if (name.startsWith("/")) return name.slice(1);
-			} else if (name.startsWith(`${prefix}/`)) return name.slice(prefix.length + 1);
+				if (name.startsWith("/")) return inExternalRoot(name) ? undefined : name.slice(1);
+			} else if (name.startsWith(slashPrefix)) {
+				return inExternalRoot(name) ? undefined : name.slice(slashPrefix.length);
+			}
 		}
 		if (isNormalizedAbsolutePosix(name)) return undefined;
 		return relative(name);

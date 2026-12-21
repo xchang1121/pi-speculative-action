@@ -214,13 +214,20 @@ import { ArtifactReadView, ProvenanceCertificateStore } from "./reuse-store.ts";
 import { withPriorityIO } from "./resource-version.ts";
 import { LeaseScope, PendingTasks, RuntimeLifecycleLane, waitForCompletion } from "./runtime-lifecycle.ts";
 import { cause, zeroValidationMetrics, type ResourceValidation } from "./settlement.ts";
-import type { ExecutionObservation, TracedWrite, TraceTail, WorkspaceWriteRecord } from "./execution-observer.ts";
+import type {
+	ExecutionObservation,
+	ExecutionSubtreeSelection,
+	TracedWrite,
+	TraceTail,
+	WorkspaceWriteRecord,
+} from "./execution-observer.ts";
 import {
 	executionRecords,
 	findEphemeralSubtreeWrites,
 	installedImageStart,
 	mergeObservedResolution,
 	observeExecution,
+	selectExecutionSubtree,
 	traceTail,
 	UTSNAME_BYTES,
 	workspaceWriteRecordKey,
@@ -2071,10 +2078,19 @@ export class LinuxProcessReuseBackend {
 								)
 									return undefined;
 								const hasWrites = subtreeHasWrites(entry.pid, start, events);
+								let childSubtree: ExecutionSubtreeSelection | undefined;
 								let childEphemeral: Set<string> | undefined;
 								if (hasWrites) {
+									childSubtree = await selectExecutionSubtree(snapshotTrace, { pid: entry.pid, start }, publishSignal);
 									childEphemeral = await verifyEphemeralPaths(
-										await findEphemeralSubtreeWrites(snapshotTrace, stableDevices, { pid: entry.pid, start }, publishSignal),
+										await findEphemeralSubtreeWrites(
+											snapshotTrace,
+											stableDevices,
+											{ pid: entry.pid, start },
+											publishSignal,
+											undefined,
+											childSubtree,
+										),
 										view,
 									);
 									if (!childEphemeral) {
@@ -2087,6 +2103,7 @@ export class LinuxProcessReuseBackend {
 									execution: { pid: entry.pid, start },
 									captureOutput: true,
 									...(childEphemeral?.size ? { ephemeralPaths: childEphemeral } : {}),
+									...(childSubtree ? { subtree: childSubtree } : {}),
 									outputEndpoints: endpoints,
 									outputFlags: entry.image.outputFlags ?? [0, 0],
 									platformFingerprint,
@@ -4549,13 +4566,20 @@ export class LinuxProcessReuseBackend {
 											return true;
 										};
 										const snap = await tail.read();
-										if (snap.writes.some((w) => w.paths?.some(isEphemeralCandidate))) {
+										const childExecution = domain ? { pid: domain.pid, start: 0 } : undefined;
+										const childSubtree = childExecution
+											? await selectExecutionSubtree(snap, childExecution, session.signal)
+											: undefined;
+										const closedChildSubtree =
+											childSubtree && childSubtree.incompleteProcesses.length === 0 ? childSubtree : undefined;
+										if ((!childExecution || closedChildSubtree) && snap.writes.some((w) => w.paths?.some(isEphemeralCandidate))) {
 											const candidates = await findEphemeralSubtreeWrites(
 												snap,
 												speculativeConfig().processReuse.stableDevices,
-												domain ? { pid: domain.pid, start: 0 } : undefined,
+												childExecution,
 												session.signal,
 												isEphemeralCandidate,
+												closedChildSubtree,
 											);
 											if (candidates?.size) {
 												const upperRoot = privateUpper(session);
@@ -4609,6 +4633,7 @@ export class LinuxProcessReuseBackend {
 											privateUpper: privateUpper(session),
 											dispatcherSocket: session.boundary.endpoint,
 											...(ephemeralPaths?.size ? { ephemeralPaths } : {}),
+											...(closedChildSubtree ? { subtree: closedChildSubtree } : {}),
 											fileEvidence: (line) => {
 												const owner = session.fileEvidence.get(line);
 												if (!owner || owner === writer) return false;
