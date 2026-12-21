@@ -2849,7 +2849,7 @@ export class WorkspaceSandboxService {
 		snapshot: WorkspaceExecutionSnapshot,
 	): WorldBranch<ToolSettlement> {
 		this.assertOpen();
-		const owned = immutableSandboxChanges.has(snapshot.changes)
+		const owned = changeVersions.get(snapshot.changes)?.immutable
 			? snapshot
 			: { ...snapshot, changes: ownSandboxChanges(snapshot.changes) };
 		return this.createBranch(
@@ -2881,12 +2881,7 @@ export class WorkspaceSandboxService {
 	): Promise<ToolSettlement> {
 		this.assertOpen();
 		const changes = ownSandboxChanges(delta.changes);
-		const release = retainPools(collectChangePools(changes));
-		try {
-			return await this.commit({ output: delta.output, changes }, undefined, privateView, verifyUnderLocks);
-		} finally {
-			await release();
-		}
+		return this.commit({ output: delta.output, changes }, undefined, privateView, verifyUnderLocks);
 	}
 	dispose(): Promise<void> {
 		return this.lifetime.dispose(async () => {
@@ -3126,7 +3121,7 @@ export class WorkspaceSandboxService {
 			lineage: parent?.token.lineage ?? id,
 			depth: (parent?.token.depth ?? -1) + 1,
 		});
-		const pools = [...collectChangePools(changes)];
+		const { pools } = changeVersions.get(changes)!;
 		const retained: WorkspaceCheckpoint = {
 			token: checkpoint,
 			sourceRoot,
@@ -3246,7 +3241,7 @@ export class WorkspaceSandboxService {
 		let releaseChanges: (() => Promise<void>) | undefined;
 		const commit = (async () => {
 			try {
-				releaseChanges = retainPools(collectChangePools(changes));
+				releaseChanges = retainPools(changeVersions.get(changes)!.pools);
 			} catch (error) {
 				throw effectCommitFailure(error, "recoverable");
 			}
@@ -4306,8 +4301,6 @@ export class WorkspaceSandboxService {
 	): Promise<WorkspaceExecutionSnapshot> {
 		this.assertOpen();
 		const sourceRoot = path.resolve(options.cwd);
-		const parentPools = collectCheckpointPools(parent);
-		const releaseParent = retainPools(parentPools);
 		let capturedSnapshot: WorkspaceExecutionSnapshot | undefined;
 		try {
 			const resolvedDriver = await this.resolveDriver(
@@ -4361,7 +4354,7 @@ export class WorkspaceSandboxService {
 							output: captured.output,
 							changes,
 							executionMetrics: { ...options.executionMetrics?.() },
-							dispose: retainPools(new Set([...collectChangePools(changes), ...parentPools])),
+							dispose: retainPools(changeVersions.get(changes)!.pools),
 						});
 					};
 					return resolvedDriver.driver === "in_memory"
@@ -4374,8 +4367,6 @@ export class WorkspaceSandboxService {
 		} catch (error) {
 			await capturedSnapshot?.dispose?.();
 			throw error;
-		} finally {
-			await releaseParent();
 		}
 	}
 	private sharedAtimeShield(
@@ -5283,18 +5274,10 @@ export class WorkspaceSandboxService {
 		}
 		return Object.freeze(qualified);
 	}
-	private inMemoryAncestorOverlay(parent: WorkspaceCheckpoint): {
-		readonly overlay: Map<string, { readonly content: ContentVersion; readonly mode: number }>;
-		readonly ancestors: readonly SandboxWorkspaceChange[];
-	} | undefined {
-		const lineage: WorkspaceCheckpoint[] = [];
-		for (let current: WorkspaceCheckpoint | undefined = parent; current; current = current.parent) {
-			if (current.committed) break;
-			lineage.push(current);
-		}
+	private inMemoryAncestorOverlay(parent: WorkspaceCheckpoint, leases: LeaseScope): InMemoryFileOverlay | undefined {
 		const overlay = new Map<string, { readonly content: ContentVersion; readonly mode: number }>();
-		const ancestors: SandboxWorkspaceChange[] = [];
-		for (const ancestor of lineage.reverse()) {
+		const pools = new Set<ContentChunkPool>();
+		for (let ancestor: WorkspaceCheckpoint | undefined = parent; ancestor && !ancestor.committed; ancestor = ancestor.parent) {
 			for (const change of ancestor.changes) {
 				if (change.validationOnly) continue;
 				// Only pure in-place regular-file content updates keep directory listings, symlinks, modes, and existence intact.
@@ -5310,11 +5293,14 @@ export class WorkspaceSandboxService {
 					change.afterModified !== undefined
 				)
 					return undefined;
-				ancestors.push(change);
-				overlay.set(filesystemPathKey(change.target), { content: change.after, mode: change.beforeMode });
+				const key = filesystemPathKey(change.target);
+				if (overlay.has(key)) continue;
+				if (change.after instanceof ChunkedContent) pools.add(change.after.pool);
+				overlay.set(key, { content: change.after, mode: change.beforeMode });
 			}
 		}
-		return { overlay, ancestors };
+		leases.defer(retainPools(pools));
+		return overlay;
 	}
 	private async executeMutation(
 		context: SpeculativeToolExecutionContext,
@@ -5326,21 +5312,18 @@ export class WorkspaceSandboxService {
 		const parent = this.checkpoint(context.parentCheckpoint, sourceRoot);
 		// Root and pure in-place chained mutations keep writes in memory; hard links and structural ancestors need a private workspace.
 		if (options.inPlaceMutations !== false) {
-			const inherited = parent ? this.inMemoryAncestorOverlay(parent) : { overlay: undefined, ancestors: undefined };
-			if (inherited) {
-				const parentPools = collectCheckpointPools(parent);
-				const releaseAncestors = parentPools.size ? retainPools(parentPools) : undefined;
+			await using borrowed = parent ? new LeaseScope() : undefined;
+			const overlay = parent && this.inMemoryAncestorOverlay(parent, borrowed!);
+			if (!parent || overlay) {
 				try {
 					return this.createBranch(
-						await this.executeFilesystemMutation(context, execute, undefined, inherited.overlay, inherited.ancestors, parentPools),
+						await this.executeFilesystemMutation(context, execute, undefined, overlay),
 						sourceRoot,
 						context.action,
 						parent,
 					);
 				} catch (error) {
 					if (error !== LINKED_INPUT) throw error;
-				} finally {
-					await releaseAncestors?.();
 				}
 			}
 		}
@@ -5359,8 +5342,6 @@ export class WorkspaceSandboxService {
 		execute: NonNullable<ToolInvocation["filesystem"]>,
 		workspace?: SandboxWorkspaceContext,
 		overlay?: InMemoryFileOverlay,
-		ancestors?: readonly SandboxWorkspaceChange[],
-		parentPools?: ReadonlySet<ContentChunkPool>,
 	): Promise<WorkspaceExecutionSnapshot> {
 		const contents = workspace?.contents ?? (await this.createContentPool());
 		const release = contents?.retain();
@@ -5630,7 +5611,11 @@ export class WorkspaceSandboxService {
 										change.aliases?.some((alias) => filesystemPathKey(alias) === key)) ||
 								(descendants && containsFilesystemPath(target, change.target)));
 						for (const change of changes.values()) if (overlaps(change)) return true;
-						if (ancestors?.some(overlaps)) return true;
+						// An in-memory lineage contains only in-place regular file updates. Exact hits were checked above.
+						if (overlay) {
+							if (descendants) for (const file of overlay.keys()) if (containsFilesystemPath(target, file)) return true;
+							return false;
+						}
 						for (
 							let parent = this.checkpoint(context.parentCheckpoint, sourceRoot);
 							parent;
@@ -5742,12 +5727,13 @@ export class WorkspaceSandboxService {
 						session?.configuration,
 					)
 				: undefined;
+			const delta = workspace ? captured : ownSandboxChanges(captured);
 			const snapshot = {
 				output,
-				changes: workspace ? captured : ownSandboxChanges(captured),
+				changes: delta,
 				readInputs,
 				executionMetrics: {},
-				dispose: workspace ? undefined : retainPools(new Set([...collectChangePools(captured), ...(parentPools ?? [])])),
+				dispose: workspace ? undefined : retainPools(changeVersions.get(delta)!.pools),
 			};
 			if (readInputs) readVersions = [];
 			return snapshot;
@@ -6347,9 +6333,10 @@ export class WorkspaceSandboxService {
 		checkpoint?: WorkspaceCheckpoint,
 		processDirectories?: WorkspaceDirectoryReads,
 	): Promise<T> {
+		await using borrowed = checkpoint ? new LeaseScope() : undefined;
 		const workspace = await this.createPrivateSandboxWorkspace(cwd, driver, overlayOptions, processDirectories);
 		try {
-			if (checkpoint) await this.materializeCheckpoint(workspace, checkpoint);
+			if (checkpoint) await this.materializeCheckpoint(workspace, checkpoint, borrowed!);
 			return await run(workspace);
 		} finally {
 			await workspace.dispose();
@@ -6358,12 +6345,17 @@ export class WorkspaceSandboxService {
 	private async materializeCheckpoint(
 		workspace: PrivateSandboxWorkspace,
 		checkpoint: WorkspaceCheckpoint,
+		borrowed: LeaseScope,
 	): Promise<void> {
 		await using view = FilesystemReadView.ambient();
+		// Pin the lineage actually being read. A concurrent commit may sever its parent links.
 		const lineage: WorkspaceCheckpoint[] = [];
-		for (let current: WorkspaceCheckpoint | undefined = checkpoint; current; current = current.parent) {
-			lineage.push(current);
+		const pools = new Set<ContentChunkPool>();
+		for (let node: WorkspaceCheckpoint | undefined = checkpoint; node; node = node.parent) {
+			lineage.push(node);
+			for (const pool of node.pools) pools.add(pool);
 		}
+		borrowed.defer(retainPools(pools));
 		for (const ancestor of lineage.reverse()) {
 			const workspaceChanges = ancestor.changes.filter((change) => {
 				const relative = relativeFilesystemPath(ancestor.sourceRoot, change.target);
@@ -6512,22 +6504,6 @@ export class WorkspaceSandboxService {
 			});
 		}
 	}
-}
-function collectChangePools(changes: readonly SandboxWorkspaceChange[]): Set<ContentChunkPool> {
-	const pools = new Set<ContentChunkPool>();
-	for (const change of changes) {
-		if (!isSandboxFileChange(change)) continue;
-		if (change.before instanceof ChunkedContent) pools.add(change.before.pool);
-		if (change.after instanceof ChunkedContent) pools.add(change.after.pool);
-	}
-	return pools;
-}
-function collectCheckpointPools(parent: WorkspaceCheckpoint | undefined): Set<ContentChunkPool> {
-	const pools = new Set<ContentChunkPool>();
-	for (let current = parent; current; current = current.parent) {
-		for (const pool of current.pools) pools.add(pool);
-	}
-	return pools;
 }
 function retainPools(pools: Iterable<ContentChunkPool>): () => Promise<void> {
 	const releases: (() => Promise<void>)[] = [];
@@ -10761,7 +10737,11 @@ function sandboxChangeBytes(change: SandboxWorkspaceChange | undefined): number 
 		? 0
 		: contentMemory(change.before) + contentMemory(change.after);
 }
-const immutableSandboxChanges = new WeakSet<readonly SandboxWorkspaceChange[]>();
+// Record the direct content owners while freezing the delta, before releasing any borrowed versions.
+const changeVersions = new WeakMap<
+	readonly SandboxWorkspaceChange[],
+	{ readonly immutable: boolean; readonly pools: readonly ContentChunkPool[] }
+>();
 /** Take ownership once, before cleanup or commit locks can yield to a retained caller reference. */
 function ownSandboxChanges(
 	changes: readonly SandboxWorkspaceChange[],
@@ -10814,6 +10794,7 @@ function ownSandboxChanges(
 		} as SandboxWorkspaceChange);
 	}
 	let hasMutableBytes = false;
+	const pools = new Set<ContentChunkPool>();
 	const owned = Object.freeze(
 		[...result.values()]
 			.map((change): SandboxWorkspaceChange => {
@@ -10843,6 +10824,8 @@ function ownSandboxChanges(
 				if (mutation.afterAliases) Object.freeze(mutation.afterAliases);
 				const before = ownContent(change.before);
 				const after = ownContent(change.after);
+				if (before instanceof ChunkedContent) pools.add(before.pool);
+				if (after instanceof ChunkedContent) pools.add(after.pool);
 				if (before instanceof Uint8Array || after instanceof Uint8Array) hasMutableBytes = true;
 				return Object.freeze({
 					...change,
@@ -10854,7 +10837,7 @@ function ownSandboxChanges(
 			})
 			.sort((left, right) => filesystemPathKey(left.target).localeCompare(filesystemPathKey(right.target))),
 	);
-	if (!hasMutableBytes) immutableSandboxChanges.add(owned);
+	changeVersions.set(owned, { immutable: !hasMutableBytes, pools: [...pools] });
 	return owned;
 }
 async function replaceSymlink(linkTarget: string, target: string): Promise<void> {
