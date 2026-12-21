@@ -116,6 +116,7 @@ import type { FilesystemPathIndex, Sha256Digest } from "./primitives.ts";
 import {
 	BoundedRecencyMap,
 	containsAnyFilesystemPath,
+	createEventLoopSlice,
 	estimateStructuredBytes,
 	filesystemPathIndex,
 	releaseOnce,
@@ -7880,47 +7881,50 @@ const privateBackingPath = (session: ActiveSession, target: string) => {
 		: undefined;
 	return live ? path.join(live.overlay.upperDir, live.relative) : path.join(privateUpper(session), target);
 };
+function privateRegularFileDependency(
+	before: PrivatePrestate | undefined,
+	target: string,
+): DynamicDependency | undefined {
+	const entry = privateEntry(before, target);
+	const previous =
+		entry?.captured.info.isFile() && entry.captured.info.nlink === 1n ? privateFile(before, target) : undefined;
+	return previous
+		? {
+				kind: "file",
+				path: slash(target),
+				role: "input",
+				contentDigest: `sha256:${previous.hash}`,
+				metadataDigest: filesystemMetadataDigest(previous.stat),
+			}
+		: undefined;
+}
 /** Retained private-overlay preimages prove earlier writes, with traced interference excluded. */
 async function privateInputImages(
 	session: ActiveSession,
 	needed: ReadonlySet<string>,
 	before?: PrivatePrestate,
-	effects = false,
 ) {
 	const predecessors = new Set<string>();
-	const file = (
-		target: string,
-		hash: string,
-		metadata: Pick<BigIntStats, "mode" | "uid" | "gid" | "size" | "nlink">,
-	): DynamicDependency => {
-		if (privateFile(before, target)) predecessors.add(target);
-		return {
-			kind: "file",
-			path: slash(target),
-			role: "input",
-			contentDigest: `sha256:${hash}`,
-			metadataDigest: filesystemMetadataDigest(metadata),
-		};
-	};
 	const images = new Map<string, DynamicDependency[] | undefined>();
-	await session.metadata.readAsync();
-	await mapFilesystem([...needed], async (target) => {
-		if (
-			privateEntry(before, target)?.captured.info.isFile() ||
-			(await lstat(privateBackingPath(session, target)).then(
-				(info) => info.isFile(),
-				(error) => {
-					if (!missing(error)) throw error;
-					return false;
-				},
-			))
-		) {
-			const previous =
-				privateEntry(before, target)?.captured.info.nlink === 1n && privateFile(before, target);
-			images.set(target, previous ? [file(target, previous.hash, previous.stat)] : undefined);
+	const slice = createEventLoopSlice();
+	for (const target of needed) {
+		const yieldPromise = slice();
+		if (yieldPromise) await yieldPromise;
+		let present = Boolean(privateEntry(before, target)?.captured.info.isFile());
+		if (!present) {
+			try {
+				present = lstatSync(privateBackingPath(session, target)).isFile();
+			} catch (error) {
+				if (!missing(error)) throw error;
+			}
 		}
-	});
-	if (!effects && predecessors.size && (await privateInterference(session, predecessors, before!.startedAt)))
+		if (present) {
+			const dep = privateRegularFileDependency(before, target);
+			if (dep) predecessors.add(dep.path);
+			images.set(target, dep ? [dep] : undefined);
+		}
+	}
+	if (predecessors.size && (await privateInterference(session, predecessors, before!.startedAt)))
 		for (const [target, dependencies] of images)
 			if (dependencies?.some((dependency) => dependency.kind === "file" && predecessors.has(dependency.path)))
 				images.set(target, undefined);
@@ -8032,16 +8036,19 @@ async function privateCommits(
 						{ stat: initial.info },
 					)
 				: undefined;
-		const beforeFile = privateFile(prestate, target) ?? hostBeforeFile;
+		const privateBeforeFile = privateFile(prestate, target);
+		const beforeFile = privateBeforeFile ?? hostBeforeFile;
 		const afterFile = own ? afterSource.files.get(sourceRel) : undefined;
 		if ((initial?.info.isFile() && !beforeFile) || (own?.captured.info.isFile() && !afterFile)) continue;
 		before.set(
 			target,
-			snapshotDependency(
-				target,
-				beforeEntry?.kind === "file" ? { ...beforeEntry, digest: `sha256:${beforeFile!.hash}` } : beforeEntry,
-				undefined,
-			),
+			privateBeforeFile
+				? privateRegularFileDependency(prestate, target)
+				: snapshotDependency(
+						target,
+						beforeEntry?.kind === "file" ? { ...beforeEntry, digest: `sha256:${beforeFile!.hash}` } : beforeEntry,
+						undefined,
+					),
 		);
 		if (!prior && !privateDeleted(prestate, target)) hostBefore.add(target);
 		if (
@@ -8098,18 +8105,6 @@ async function privateCommits(
 			)
 		: [];
 
-	if (prestate)
-		for (const [target, dependencies] of await privateInputImages(
-			session,
-			new Set([...before.keys()].filter((target) => privateFile(prestate, target))),
-			prestate,
-			true,
-		)) {
-			before.set(
-				target,
-				dependencies?.find((dependency) => dependency.kind === "file" && dependency.path === target),
-			);
-		}
 	if (
 		prestate &&
 		before.size &&
