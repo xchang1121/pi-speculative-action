@@ -228,6 +228,7 @@ import {
 	mergeObservedResolution,
 	observeExecution,
 	selectExecutionSubtree,
+	summarizeExecutionInterval,
 	traceTail,
 	UTSNAME_BYTES,
 	workspaceWriteRecordKey,
@@ -557,7 +558,11 @@ interface DispatcherResponse {
 	readonly reusable?: boolean;
 }
 type WriterTraceState =
-	| { readonly kind: "traced"; readonly tail: TraceTail }
+	| {
+			readonly kind: "traced";
+			readonly tail: TraceTail;
+			readonly execution?: { readonly pid: number; readonly start: number };
+	  }
 	| { readonly kind: "settled"; readonly writes: readonly TracedWrite[]; readonly unsafe?: boolean };
 let sessionWriterSequence = 0;
 /** A brokered run writing into a session's workspace: its launcher's pid and, once known, what it and the runs brokered from its tree wrote. */
@@ -620,7 +625,8 @@ async function readWriterTrace(
 	const state = writer.trace;
 	if (state.kind === "settled") return state;
 	try {
-		return await state.tail.read();
+		const snap = await state.tail.read();
+		return state.execution ? summarizeExecutionInterval(snap, state.execution) : snap;
 	} catch (error) {
 		if (writer.trace.kind === "settled") return writer.trace;
 		throw error;
@@ -630,7 +636,8 @@ interface DomainExecution {
 	readonly channel?: ReturnType<typeof controlledSubcomputeChannel>;
 	readonly pid: number;
 	readonly ancestors: readonly number[];
-	readonly trace: TraceTail;
+	readonly rootTrace: TraceTail;
+	readonly execution: { readonly pid: number; readonly start: number };
 	readonly endpoints: readonly [string, string];
 	readonly scheduling: ProcessSchedulingContext;
 	readonly resume: () => void;
@@ -1971,28 +1978,25 @@ export class LinuxProcessReuseBackend {
 				return candidates;
 			};
 			const commitView = async (view?: FilesystemReadView, cache?: ActorDependencyCaptureCache) => {
-				const writesByPid = new Map<number, number>();
 				const stableDevices = speculativeConfig().processReuse.stableDevices;
-				if (snapshotTrace) {
-					for (const write of snapshotTrace.writes) {
-						if (write.pid === undefined) continue;
-						const realWrite =
+				const hasNonDeviceWrite = (writes: readonly TracedWrite[]): boolean =>
+					writes.some(
+						(write) =>
 							Boolean(write.paths?.length) &&
 							write.paths!.some(
 								(target) =>
 									!stableDevices.includes(target) &&
 									!/^\/(?:dev\/fd|proc\/(?:self|thread-self|\d+)\/fd)\/\d+$/.test(target),
-							);
-						if (realWrite) writesByPid.set(write.pid, Math.max(writesByPid.get(write.pid) ?? -Infinity, write.at));
-					}
-				}
+							),
+					);
+				const wholeHasWrites = Boolean(snapshotTrace && hasNonDeviceWrite(snapshotTrace.writes));
 				await yieldToForeground();
 				const wholeEphemeral =
-					canAdopt && output!.captureComplete !== false && writesByPid.size > 0 && snapshotTrace
+					canAdopt && output!.captureComplete !== false && wholeHasWrites && snapshotTrace
 						? await verifyEphemeralPaths(await findEphemeralSubtreeWrites(snapshotTrace, stableDevices, undefined, publishSignal), view)
 						: undefined;
 				const captureWholeOutput =
-					canAdopt && output!.captureComplete !== false && (writesByPid.size === 0 || Boolean(wholeEphemeral));
+					canAdopt && output!.captureComplete !== false && (!wholeHasWrites || Boolean(wholeEphemeral));
 				const wholeObservationPromise = (async () => {
 					let obs = await observeExecution(finalTraceSource, invocation.shell, request.cwd, {
 						platformFingerprint,
@@ -2030,30 +2034,6 @@ export class LinuxProcessReuseBackend {
 				};
 				const preparedCertificates: PreparedActorProcess[] = [];
 				if (snapshotTrace && recordedChildren.length && !publishSignal.aborted) {
-					const subtreeHasWrites = (
-						rootPid: number,
-						start: number,
-						rootEvents: readonly { readonly child?: number; readonly at: number }[],
-					): boolean => {
-						const startAt = rootEvents[start]?.at ?? -Infinity;
-						const rootWrite = writesByPid.get(rootPid);
-						if (rootWrite !== undefined && rootWrite >= startAt) return true;
-						const stack: number[] = [];
-						for (let i = start; i < rootEvents.length; i++) {
-							const child = rootEvents[i]!.child;
-							if (child !== undefined) stack.push(child);
-						}
-						const seen = new Set<number>([rootPid]);
-						while (stack.length) {
-							const pid = stack.pop()!;
-							if (seen.has(pid)) continue;
-							seen.add(pid);
-							if (writesByPid.has(pid)) return true;
-							for (const rec of snapshotTrace.journal(pid) ?? [])
-								if (rec.child !== undefined) stack.push(rec.child);
-						}
-						return false;
-					};
 					const preparedChildren = await mapFilesystem(
 						recordedChildren,
 						async (entry): Promise<PreparedActorProcess | undefined> => {
@@ -2075,11 +2055,10 @@ export class LinuxProcessReuseBackend {
 									events.slice(0, start).some((event) => event.name === "terminated")
 								)
 									return undefined;
-								const hasWrites = subtreeHasWrites(entry.pid, start, events);
-								let childSubtree: ExecutionSubtreeSelection | undefined;
+								const childSubtree = await selectExecutionSubtree(snapshotTrace, { pid: entry.pid, start }, publishSignal);
+								const hasWrites = Boolean(childSubtree && hasNonDeviceWrite(childSubtree.writes));
 								let childEphemeral: Set<string> | undefined;
 								if (hasWrites) {
-									childSubtree = await selectExecutionSubtree(snapshotTrace, { pid: entry.pid, start }, publishSignal);
 									childEphemeral = await verifyEphemeralPaths(
 										await findEphemeralSubtreeWrites(
 											snapshotTrace,
@@ -2654,6 +2633,8 @@ export class LinuxProcessReuseBackend {
 				session.pendingArtifacts = undefined;
 				if (stalePendingArtifacts) void stalePendingArtifacts.dispose().catch(() => undefined);
 				session.rootProbe = undefined;
+				session.handoffProbes.clear();
+				session.syncLiveWatch?.();
 				session.outputs.nested.clear();
 				for (const writer of session.ownWriters) session.writers?.delete(writer);
 				session.ownWriters.length = 0;
@@ -3132,7 +3113,10 @@ export class LinuxProcessReuseBackend {
 			incompleteReasons: new Set<string>(),
 			onUnadoptable: input.onUnadoptable,
 			onProcessTiming: input.onProcessTiming,
-			rootProbe: undefined as ((advanceParent?: boolean) => Promise<LiveAdoptabilityResult | undefined>) | undefined,
+			rootTrace: undefined as TraceTail | undefined,
+			rootProbe: undefined as ((snap?: TraceTail) => Promise<LiveAdoptabilityResult | undefined>) | undefined,
+			handoffProbes: new Set<(snap?: TraceTail) => Promise<boolean>>(),
+			syncLiveWatch: undefined as (() => void) | undefined,
 			liveWatchRefs: 0,
 			boostRefs: 0,
 			waitStaleListeners: new Set<(reason: string) => void>(),
@@ -3246,34 +3230,39 @@ export class LinuxProcessReuseBackend {
 		);
 		callbacks.onExternalReleased?.(externalReleased);
 		const syncSessionLiveWatch = () => {
-			const active = session.liveWatchRefs > 0 && !session.signal.aborted && session.incompleteReasons.size === 0;
-			if (active && !session.liveWatch) {
+			const needsRoot = () => session.liveWatchRefs > 0 && session.incompleteReasons.size === 0;
+			const active = () => !session.signal.aborted && (needsRoot() || session.handoffProbes.size > 0);
+			if (active() && !session.liveWatch) {
 				session.liveWatch = watchLiveAdoptability(
-					() => session.liveWatchRefs > 0 && !session.signal.aborted && session.incompleteReasons.size === 0,
+					active,
 					async () => {
-						// Single-stream tree probe: root's traceTail observes every descendant PID with complete parent creation history.
-						const probe = session.rootProbe;
-						if (!probe) return false;
-						const hit = await probe(true);
-						if (hit) {
-							if (hit.waitOnly) {
-								for (const notify of [...session.waitStaleListeners]) notify(hit.reason);
-								return false;
+						// Single session-owned timer drains the root trace once per tick for root and handoff probes.
+						const snap = session.rootTrace ? await session.rootTrace.read().catch(() => undefined) : undefined;
+						if (needsRoot() && session.rootProbe) {
+							const hit = await session.rootProbe(snap);
+							if (hit) {
+								if (hit.waitOnly) {
+									for (const notify of [...session.waitStaleListeners]) notify(hit.reason);
+								} else {
+									markSessionUnadoptable(session, hit.reason, { transient: hit.transient });
+								}
 							}
-							markSessionUnadoptable(session, hit.reason, { transient: hit.transient });
-							return true;
 						}
-						return false;
+						for (const probeHandoff of [...session.handoffProbes]) {
+							if (await probeHandoff(snap)) session.handoffProbes.delete(probeHandoff);
+						}
+						return !active();
 					},
 					session.signal,
 					{ ignoreForeground: true },
 				);
-			} else if (!active && session.liveWatch) {
+			} else if (!active() && session.liveWatch) {
 				const watch = session.liveWatch;
 				session.liveWatch = undefined;
 				watch.stop();
 			}
 		};
+		session.syncLiveWatch = syncSessionLiveWatch;
 		callbacks.onActorWait?.((waitSignal, waitOptions) => {
 			if (session.signal.aborted) return () => {};
 			const boost = waitOptions?.boost === true;
@@ -3547,15 +3536,12 @@ export class LinuxProcessReuseBackend {
 			const exited = Promise.withResolvers<number>();
 			const start = (await source.read()).journal(held.pid)?.length;
 			if (start === undefined) return native;
-			const domain = {
+			const domain: DomainExecution = {
 				channel: owner.channel,
 				pid: held.pid,
 				ancestors: readProcessAncestors(held.pid),
-				trace: traceTail(source, session.projection.toLogical(cwd), {
-					execution: { pid: held.pid, start },
-					guardFilesystemSemanticsWithin: [session.workspace.sandboxRoot, session.sourceRoot],
-					hermeticNetwork: true,
-				}),
+				rootTrace: source,
+				execution: { pid: held.pid, start },
 				endpoints: context.outputEndpoints,
 				scheduling: context.scheduling,
 				resume: resumed.resolve,
@@ -3860,6 +3846,7 @@ export class LinuxProcessReuseBackend {
 					let certificateID: Sha256Digest | undefined;
 					let unattributed: ExecutionObservation | undefined;
 					let writer: SessionWriter | undefined;
+					let observedSubtree: ExecutionSubtreeSelection | undefined;
 					let resolveOwnership: (() => void) | undefined;
 					const failureDetail = (error: unknown) =>
 						`${errorMessage(error)}; process=${JSON.stringify({
@@ -3900,19 +3887,57 @@ export class LinuxProcessReuseBackend {
 						const logicalCwd = session.projection.toLogical(request.cwd);
 						let rootPid: number | undefined;
 						const tail =
-							domain?.trace ??
+							domain?.rootTrace ??
 							traceTail(session.metadata, logicalCwd, {
 								rootPid: () => rootPid,
 								launchPath,
 								guardFilesystemSemanticsWithin: [session.workspace.sandboxRoot, session.sourceRoot],
 								hermeticNetwork: true,
 							});
-						let stopLiveHandoffWatch: LiveAdoptabilityWatch | undefined;
+						let registeredHandoffProbe: ((snap?: TraceTail) => Promise<boolean>) | undefined;
 						let probeStopped = false;
-						let lastTailVersion = -1;
-						let lastHostChangeEpoch = -1;
-						let lastHostCheckTailVersion = -1;
 						let stickyVerdict: LiveAdoptabilityResult | undefined;
+						let lastHostChangeEpoch = -1;
+						const changedWorkspacePaths = new Set<string>();
+						let lastChildTailVersion = -1;
+						let cachedChildSummary: ReturnType<typeof summarizeExecutionInterval> | undefined;
+						const runProbeBody: (prefetchedSnap?: TraceTail) => Promise<LiveAdoptabilityResult | undefined> = domain
+							? async (prefetchedSnap?: TraceTail) => {
+									const snap = prefetchedSnap === tail ? prefetchedSnap : await tail.read();
+									if (probeStopped || session.signal.aborted || work.signal.aborted) return undefined;
+									if (snap.version !== lastChildTailVersion) {
+										lastChildTailVersion = snap.version;
+										cachedChildSummary = summarizeExecutionInterval(snap, domain.execution, acceptedReplayTaints());
+										if (cachedChildSummary.blockingReason)
+											return (stickyVerdict = { reason: cachedChildSummary.blockingReason });
+									}
+									const changes = session.workspace.sourceChanges?.({
+										includeExcluded: true,
+										...(lastHostChangeEpoch >= 0 ? { afterEpoch: lastHostChangeEpoch } : {}),
+									});
+									if (changes && !changes.uncertain) {
+										if (changes.epoch !== undefined && changes.epoch >= 0) lastHostChangeEpoch = changes.epoch;
+										for (const changed of changes.paths)
+											if (!containsAnyFilesystemPath(session.deniedPaths, changed)) changedWorkspacePaths.add(changed);
+										for (const changed of changedWorkspacePaths) {
+											const phys = session.projection.toPhysical(changed);
+											if (
+												cachedChildSummary?.readPaths?.has(changed) ||
+												(phys && cachedChildSummary?.readPaths?.has(phys)) ||
+												session.committedReplayedMetaByPath
+													.get(changed)
+													?.some((e) => e.pid === domain.pid || e.ancestors?.includes(domain.pid))
+											) {
+												this.setError(undefined, `actor_running_input_changed:${changed}`);
+												return (stickyVerdict = { reason: `input_changed:${changed}`, transient: true });
+											}
+										}
+									}
+									return undefined;
+								}
+							: (() => {
+						let lastTailVersion = -1;
+						let lastHostCheckTailVersion = -1;
 						let checkedWriteIndex = 0;
 						let checkedCommittedMetaIndex = 0;
 						let lastExternalCheckTailVersion = -1;
@@ -3921,12 +3946,9 @@ export class LinuxProcessReuseBackend {
 						const checkedMetadata = new Set<string>();
 						const checkedHostFileStamps = new Map<string, string>();
 						const checkedExternalWaitKeys = new Map<string, Sha256Digest | null>();
-						const changedWorkspacePaths = new Set<string>();
 						const changedWorkspaceFiles = new Set<string>();
 						let canonicalSourceRoot: string | undefined;
 						let checkpointModifiedSet: ReadonlySet<string> | undefined;
-						const ownsReplayedMeta = (entry: CommittedReplayedMeta) =>
-							!domain || entry.pid === domain.pid || Boolean(entry.ancestors?.includes(domain.pid));
 						const matchesRelOrDirectChild = (norm: string, candidate: string, includeChild: boolean) =>
 							candidate === norm ||
 							(includeChild && (norm ? candidate.startsWith(`${norm}/`) && !candidate.includes("/", norm.length + 1) : !candidate.includes("/")));
@@ -4016,7 +4038,6 @@ export class LinuxProcessReuseBackend {
 											if (path.posix.dirname(session.projection.toLogical(path.posix.resolve(w))) === logical) return undefined;
 								}
 								const mode = follow ? "stat" : "lstat";
-								const waitOnly = !domain ? { waitOnly: true as const } : {};
 								let hostStat: BigIntStats;
 								try {
 									const live = statHostWithCanonical(logical);
@@ -4028,7 +4049,7 @@ export class LinuxProcessReuseBackend {
 								} catch (error) {
 									if (!missing(error)) return undefined;
 									this.setError(undefined, `actor_running_input_changed:${logical}`);
-									return { reason: `input_changed:${logical} [src=${sourceTag} mode=${mode} host=missing]`, transient: true, ...waitOnly };
+									return { reason: `input_changed:${logical} [src=${sourceTag} mode=${mode} host=missing]`, transient: true, waitOnly: true };
 								}
 								if (filesystemObservationDigest(hostStat, compareFields) === expected) return undefined;
 								const detail = frozenSource
@@ -4038,7 +4059,7 @@ export class LinuxProcessReuseBackend {
 										})()
 									: "host_changed";
 								this.setError(undefined, `actor_running_input_changed:${logical}`);
-								return { reason: `input_changed:${logical} [src=${sourceTag} mode=${mode} ${detail}]`, transient: true, ...waitOnly };
+								return { reason: `input_changed:${logical} [src=${sourceTag} mode=${mode} ${detail}]`, transient: true, waitOnly: true };
 							}
 							if (hostChanged) return undefined;
 							const processCfg = speculativeConfig().processReuse;
@@ -4152,32 +4173,28 @@ export class LinuxProcessReuseBackend {
 										return { reason: `top_evidence:mutable:external_input:probe:${target}`, waitOnly: true };
 									return undefined;
 								};
-								for (const rawRead of snap.readPaths ?? []) {
-									const key = `r_in\0${rawRead}`;
-									if (checkedExternalWaitKeys.has(key)) continue;
-									const hit = checkUnqualifiedHostRead(rawRead, Boolean(snap.listedPaths?.has(rawRead)));
-									if (hit) return hit;
-									checkedExternalWaitKeys.set(key, null);
-								}
-								for (const rawListed of snap.listedPaths ?? []) {
-									const key = `l_in\0${rawListed}`;
-									if (checkedExternalWaitKeys.has(key)) continue;
-									const hit = checkUnqualifiedHostRead(rawListed, true);
-									if (hit) return hit;
-									checkedExternalWaitKeys.set(key, null);
+								for (const [prefix, paths, forceListed] of [
+									["r_in", snap.readPaths, false],
+									["l_in", snap.listedPaths, true],
+								] as const) {
+									for (const rawPath of paths ?? []) {
+										const key = `${prefix}\0${rawPath}`;
+										if (checkedExternalWaitKeys.has(key)) continue;
+										const hit = checkUnqualifiedHostRead(rawPath, forceListed || Boolean(snap.listedPaths?.has(rawPath)));
+										if (hit) return hit;
+										checkedExternalWaitKeys.set(key, null);
+									}
 								}
 								lastExternalCheckTailVersion = snap.version;
 							}
 							while (checkedCommittedMetaIndex < session.committedReplayedMeta.length) {
 								const entry = session.committedReplayedMeta[checkedCommittedMetaIndex]!;
-								if (ownsReplayedMeta(entry)) {
-									const dep = entry.dep;
-									const key = `r\0${dep.path}\0${dep.followSymlinks ? "1" : "0"}\0${dep.fields?.join(",") ?? ""}`;
-									if (checkedExternalWaitKeys.get(key) !== dep.digest) {
-										const hit = verifyObservedStat(snap, dep.path, dep.followSymlinks, dep.fields, dep.digest, undefined, "replayed_child");
-										if (hit) return hit;
-										checkedExternalWaitKeys.set(key, dep.digest);
-									}
+								const dep = entry.dep;
+								const key = `r\0${dep.path}\0${dep.followSymlinks ? "1" : "0"}\0${dep.fields?.join(",") ?? ""}`;
+								if (checkedExternalWaitKeys.get(key) !== dep.digest) {
+									const hit = verifyObservedStat(snap, dep.path, dep.followSymlinks, dep.fields, dep.digest, undefined, "replayed_child");
+									if (hit) return hit;
+									checkedExternalWaitKeys.set(key, dep.digest);
 								}
 								checkedCommittedMetaIndex++;
 							}
@@ -4250,9 +4267,8 @@ export class LinuxProcessReuseBackend {
 									}
 								}
 							}
-							if (domain || session.boostRefs > 0) {
-								const metaTargets = domain && !sameTail ? changedWorkspacePaths : newlyChangedTargets;
-								for (const target of metaTargets) {
+							if (session.boostRefs > 0) {
+								for (const target of newlyChangedTargets) {
 									const phys = session.projection.toPhysical(target);
 									for (const obsTarget of phys && phys !== target ? [target, phys] : [target]) {
 										for (const statKey of snap.liveStatsByPath?.get(obsTarget) ?? []) {
@@ -4263,37 +4279,18 @@ export class LinuxProcessReuseBackend {
 										}
 									}
 									for (const entry of session.committedReplayedMetaByPath.get(target) ?? []) {
-										if (!ownsReplayedMeta(entry)) continue;
 										const { path: depPath, followSymlinks, fields, digest } = entry.dep;
 										const hit = verifyObservedStat(snap, depPath, followSymlinks, fields, digest, undefined, "replayed_child", true);
 										if (hit) return hit;
 									}
 								}
-								if (domain && changedWorkspacePaths.size) {
-									while (checkedCommittedMetaIndex < session.committedReplayedMeta.length) {
-										const entry = session.committedReplayedMeta[checkedCommittedMetaIndex]!;
-										if (ownsReplayedMeta(entry) && changedWorkspacePaths.has(entry.dep.path)) {
-											const { path: depPath, followSymlinks, fields, digest } = entry.dep;
-											const hit = verifyObservedStat(snap, depPath, followSymlinks, fields, digest, undefined, "replayed_child", true);
-											if (hit) return hit;
-										}
-										checkedCommittedMetaIndex++;
-									}
-								}
 							}
 							return undefined;
 						};
-						const probeSelfUnadoptable = (
-							advanceParent = true,
-						): Promise<LiveAdoptabilityResult | undefined> => {
-							if (stickyVerdict) return Promise.resolve(stickyVerdict);
-							if (probeStopped || session.signal.aborted || work.signal.aborted) return Promise.resolve(undefined);
-							if (activeProbe) return activeProbe;
+						return async (prefetchedSnap?: TraceTail): Promise<LiveAdoptabilityResult | undefined> => {
 							const recordVerdict = (verdict: LiveAdoptabilityResult) => (stickyVerdict = verdict);
-							const run = (async (): Promise<LiveAdoptabilityResult | undefined> => {
-							try {
-								const snap = await tail.read({ advanceParent });
-								if (probeStopped || session.signal.aborted || work.signal.aborted) return undefined;
+							const snap = prefetchedSnap === tail ? prefetchedSnap : await tail.read();
+							if (probeStopped || session.signal.aborted || work.signal.aborted) return undefined;
 								if (snap.version !== lastTailVersion) {
 								lastTailVersion = snap.version;
 								const accepted = acceptedReplayTaints();
@@ -4426,33 +4423,36 @@ export class LinuxProcessReuseBackend {
 								}
 								const stale = await checkHostInputStale(snap);
 								if (stale) return stale.waitOnly ? stale : recordVerdict(stale);
-								const externalStale = !domain ? checkConsumerWaitExternalInputs(snap) : undefined;
-								if (externalStale) return externalStale;
-								return undefined;
-							} catch (error) {
-								if (
-									probeStopped ||
-									session.signal.aborted ||
-									work.signal.aborted ||
-									errorMessage(error) === "execution trace closed"
-								)
-									return undefined;
-								return recordVerdict({ reason: `trace:${errorMessage(error)}` });
-							}
-							})();
-							const pending = run.finally(() => {
-								if (activeProbe === pending) activeProbe = undefined;
-							});
-							activeProbe = pending;
-							return pending;
+								return checkConsumerWaitExternalInputs(snap);
+						};
+						})();
+						const probeSelfUnadoptable = (prefetchedSnap?: TraceTail): Promise<LiveAdoptabilityResult | undefined> => {
+							if (stickyVerdict) return Promise.resolve(stickyVerdict);
+							if (probeStopped || session.signal.aborted || work.signal.aborted) return Promise.resolve(undefined);
+							if (activeProbe) return activeProbe;
+							const pending = runProbeBody(prefetchedSnap)
+								.catch((error) => {
+									if (probeStopped || session.signal.aborted || work.signal.aborted || errorMessage(error) === "execution trace closed")
+										return undefined;
+									return (stickyVerdict = { reason: `trace:${errorMessage(error)}` });
+								})
+								.finally(() => {
+									if (activeProbe === pending) activeProbe = undefined;
+								});
+							return (activeProbe = pending);
+						};
+						const clearHandoffProbe = () => {
+							if (!registeredHandoffProbe) return;
+							session.handoffProbes.delete(registeredHandoffProbe);
+							registeredHandoffProbe = undefined;
+							session.syncLiveWatch?.();
 						};
 						const failRunningHandoff = (hit: LiveAdoptabilityResult) => {
 							if (hit.waitOnly) {
 								for (const notify of [...session.waitStaleListeners]) notify(hit.reason);
 								return;
 							}
-							stopLiveHandoffWatch?.stop();
-							stopLiveHandoffWatch = undefined;
+							clearHandoffProbe();
 							if (!domain && session.invocation)
 								markSessionUnadoptable(session, hit.reason, { transient: hit.transient });
 							this.handoffs.complete(weakKey, work);
@@ -4465,38 +4465,39 @@ export class LinuxProcessReuseBackend {
 								session.controller.abort();
 						};
 						if (!domain) {
+							session.rootTrace = tail;
 							session.rootProbe = probeSelfUnadoptable;
 							if (session.boostRefs > 0) session.liveWatch?.trigger();
 						}
 						const advancing = (advance = async () => true) =>
 							this.handoffs.observeRunning(weakKey, work, async () => {
-								const hit = await probeSelfUnadoptable(true);
-								if (hit) {
-									failRunningHandoff(hit);
-									if (!hit.waitOnly) return false;
+								const check = async (prefetchedSnap?: TraceTail): Promise<boolean> => {
+									if (session.signal.aborted || work.signal.aborted) return true;
+									const hit = await probeSelfUnadoptable(prefetchedSnap);
+									if (hit) {
+										failRunningHandoff(hit);
+										if (!hit.waitOnly) return true;
+									}
+									if (session.workspace.sourceChanges?.()?.uncertain) {
+										failRunningHandoff({ reason: "input_changed" });
+										return true;
+									}
+									return false;
+								};
+								if (await check()) return false;
+								if (!registeredHandoffProbe) {
+									registeredHandoffProbe = check;
+									session.handoffProbes.add(check);
+									session.syncLiveWatch?.();
 								}
-								if (session.workspace.sourceChanges?.()?.uncertain)
-									return failRunningHandoff({ reason: "input_changed" }), false;
-								stopLiveHandoffWatch ??= watchLiveAdoptability(
-									() => !session.signal.aborted && !work.signal.aborted,
-									async () => {
-										const liveHit = await probeSelfUnadoptable(true);
-										if (liveHit) return failRunningHandoff(liveHit), !liveHit.waitOnly;
-										if (session.workspace.sourceChanges?.()?.uncertain)
-											return failRunningHandoff({ reason: "input_changed" }), true;
-										return false;
-									},
-									undefined,
-									{ ignoreForeground: true },
-								);
 								return advance();
 							});
 						const releaseAdvance = advancing();
 						releaseRunning = () => {
 							probeStopped = true;
-							stopLiveHandoffWatch?.stop();
-							stopLiveHandoffWatch = undefined;
+							clearHandoffProbe();
 							if (session.rootProbe === probeSelfUnadoptable) session.rootProbe = undefined;
+							if (!domain && session.rootTrace === tail) session.rootTrace = undefined;
 							releaseAdvance();
 						};
 						let launchArgv: readonly [string, ...string[]] | undefined;
@@ -4562,7 +4563,7 @@ export class LinuxProcessReuseBackend {
 							owner: session.token,
 							order: ++sessionWriterSequence,
 							startedAt: Date.now(),
-							trace: { kind: "traced", tail },
+							trace: { kind: "traced", tail, ...(domain ? { execution: domain.execution } : {}) },
 							ownershipReady: ownershipSettled.promise,
 							...(domain ? { pid: domain.pid } : {}),
 						};
@@ -4588,13 +4589,15 @@ export class LinuxProcessReuseBackend {
 											return true;
 										};
 										const snap = await tail.read();
-										const childExecution = domain ? { pid: domain.pid, start: 0 } : undefined;
+										const childExecution = domain?.execution;
 										const childSubtree = childExecution
 											? await selectExecutionSubtree(snap, childExecution, session.signal)
 											: undefined;
+										if (childSubtree) observedSubtree = childSubtree;
 										const closedChildSubtree =
 											childSubtree && childSubtree.incompleteProcesses.length === 0 ? childSubtree : undefined;
-										if ((!childExecution || closedChildSubtree) && snap.writes.some((w) => w.paths?.some(isEphemeralCandidate))) {
+										const intervalWrites = closedChildSubtree ? closedChildSubtree.writes : snap.writes;
+										if ((!childExecution || closedChildSubtree) && intervalWrites.some((w) => w.paths?.some(isEphemeralCandidate))) {
 											const candidates = await findEphemeralSubtreeWrites(
 												snap,
 												speculativeConfig().processReuse.stableDevices,
@@ -4655,16 +4658,16 @@ export class LinuxProcessReuseBackend {
 											privateUpper: privateUpper(session),
 											dispatcherSocket: session.boundary.endpoint,
 											...(ephemeralPaths?.size ? { ephemeralPaths } : {}),
-											...(closedChildSubtree ? { subtree: closedChildSubtree } : {}),
+											...(childSubtree ? { subtree: childSubtree } : {}),
 											fileEvidence: (line) => {
 												const owner = session.fileEvidence.get(line);
 												if (!owner || owner === writer) return false;
 												proofOwners.add(owner);
 												return true;
 											},
-											...(domain
+											...(childExecution
 												? {
-														execution: { pid: domain.pid, start: 0 },
+														execution: childExecution,
 														captureOutput: true as const,
 														outputFlags: request.outputFlags ?? ([0, 0] as const),
 													}
@@ -5123,10 +5126,15 @@ export class LinuxProcessReuseBackend {
 											sources.find((child) => child.incompleteReason)?.incompleteReason ??
 											(evidence.taints.includes("trace_incomplete") ? "trace_incomplete" : undefined);
 									}
-									const journals = tail.index ? tail.index.byPid.values() : tail.records.map((file) => file.lines);
-									for (const lines of journals)
-										for (const line of lines)
+									if (observedSubtree) {
+										for (const line of observedSubtree.ordered)
 											if (!session.fileEvidence.has(line)) session.fileEvidence.set(line, own);
+									} else {
+										const journals = tail.index ? tail.index.byPid.values() : tail.records.map((file) => file.lines);
+										for (const lines of journals)
+											for (const line of lines)
+												if (!session.fileEvidence.has(line)) session.fileEvidence.set(line, own);
+									}
 								}
 								if (taints.size) {
 									this.add(session, "tainted");
@@ -5239,7 +5247,7 @@ export class LinuxProcessReuseBackend {
 						if (writer) {
 							writer.endedAt ??= Date.now();
 							if (writer.trace.kind === "traced") {
-								const activeTail = writer.trace.tail;
+								const { tail: activeTail, execution } = writer.trace;
 								if (session.signal.aborted || (outlet && work.signal.aborted)) {
 									// Aborted sessions are discarded and never sealed; avoid parsing large BPF trace tails
 									// synchronously on the JS event loop while the Actor is waiting to run.
@@ -5247,20 +5255,25 @@ export class LinuxProcessReuseBackend {
 										kind: "settled",
 										writes: [{ at: writer!.startedAt, opened: true }],
 									};
+								} else if (execution && observedSubtree && observedSubtree.incompleteProcesses.length === 0) {
+									writer.trace = {
+										kind: "settled",
+										writes: observedSubtree.writes,
+										unsafe: observedSubtree.unsafe,
+									};
 								} else {
 									writer.trace = await activeTail.read().then(
-										(snapshot): WriterTraceState => ({
-											kind: "settled",
-											writes: snapshot.writes,
-											unsafe: snapshot.unsafe,
-										}),
+										(snapshot): WriterTraceState => {
+											const summary = execution ? summarizeExecutionInterval(snapshot, execution) : snapshot;
+											return { kind: "settled", writes: summary.writes, unsafe: summary.unsafe };
+										},
 										(): WriterTraceState => ({
 											kind: "settled",
 											writes: [{ at: writer!.startedAt, opened: true }],
 										}),
 									);
 								}
-								await activeTail[Symbol.asyncDispose]();
+								if (!execution) await activeTail[Symbol.asyncDispose]();
 							}
 						}
 					}

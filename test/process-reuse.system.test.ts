@@ -18,7 +18,7 @@ import { PI_ACTION_SEMANTICS } from "../src/action-semantics.ts";
 import { loadOutputEvents, sensitivePaths } from "../src/linux-process-effects.ts";
 import { systemHost } from "./agent-system-fixture.ts";
 import { createLinuxProcessBenchmark, textOutput } from "./linux-process-fixture.ts";
-import { executionRecords, observeExecution, traceTail, writesWithin, type ExecutionObservation } from "../src/execution-observer.ts";
+import { executionRecords, observeExecution, summarizeExecutionInterval, traceTail, writesWithin, type ExecutionObservation } from "../src/execution-observer.ts";
 import { disposable, gated } from "./async.ts";
 import { temporaryDirectories } from "./filesystem.ts";
 import { effectCommitFailure } from "../src/execution-world.ts";
@@ -195,12 +195,11 @@ test("attributes domain-interned syscalls to each image that uses them", async (
 	image("/tools/launcher");
 	for (const nr of [10, 329, 70000]) frame(26, nr, u64(nr));
 	image("/tools/child", 102);
-	await using child = traceTail(tail, "/work", { execution: { pid: 102, start: 0 } });
-	expect((await child.read()).unsafe).toBe(false);
+	expect(summarizeExecutionInterval(await tail.read(), { pid: 102, start: 0 }).unsafe).toBe(false);
 	for (const id of [10, 70000, 70001]) frame(27, id, Buffer.alloc(0), 102);
 	frame(26, 70001, u64(70001)); exit(102);
-	expect((await child.read()).unsafe).toBe(true);
-	const result = await observeExecution(child, "/tools/child", "/work");
+	expect(summarizeExecutionInterval(await tail.read(), { pid: 102, start: 0 }).unsafe).toBe(true);
+	const result = await observeExecution(tail, "/tools/child", "/work", { execution: { pid: 102, start: 0 } });
 	expect(result.complete, result.incompleteReasons.join(",")).toBe(true);
 	expect(result.taints).toContain("unsupported_syscall");
 	expect(result.unsupportedSyscalls).toEqual(["mprotect", "syscall_70000", "syscall_70001"]);
@@ -338,21 +337,22 @@ test("distinguishes adding a sibling from removing and restoring a pathname bind
 	expect(writesWithin(tail.writes, new Set(["/work"]), 0, Infinity)).toBe(true);
 
 	image("/tools/parent"); image("/tools/child", 102);
-	await using child = traceTail(tail, "/work", { execution: { pid: 102, start: 1 } });
+	const childInterval = { pid: 102, start: 1 };
 	finish(begin(257, 0x1021, [-100, 0, 65], ["foreign"]), 5);
 	const data = Buffer.alloc(70_000, "x");
 	const writing = begin(1, 0x1001, [1, 0, data.length], [], 21, 102);
-	expect((await child.read()).unsafe).toBe(true);
+	expect(summarizeExecutionInterval(await tail.read(), childInterval).unsafe).toBe(true);
 	for (let offset = 0; offset < data.length; offset += 4096) frame(21, writing, data.subarray(offset, offset + 4096), 102);
 	finish(writing, data.length, 102); finish(begin(257, 0x1021, [-100, 0, 65], ["owned"], 0, 102), 5, 102); exit(102);
-	const observation = await observeExecution(child, "/tools/child", "/work", {
-		execution: { pid: 102, start: 0 }, captureOutput: true,
+	const observation = await observeExecution(tail, "/tools/child", "/work", {
+		execution: childInterval, captureOutput: true,
 		outputEndpoints: ["socket:[21]", "socket:[23]"], guardFilesystemSemanticsWithin: ["/work"],
 	});
 	expect(observation.complete, observation.incompleteReasons.join(",")).toBe(true);
 	expect(observation.output).toEqual([{ fd: 1, data }]); expect(observation.written).toEqual(["owned"]);
-	expect((await child.read()).unsafe).toBe(false);
-	expect(writesWithin(child.writes, new Set(["/work/foreign"]), 0, Infinity)).toBe(false);
+	const settled = summarizeExecutionInterval(await tail.read(), childInterval);
+	expect(settled.unsafe).toBe(false);
+	expect(writesWithin(settled.writes, new Set(["/work/foreign"]), 0, Infinity)).toBe(false);
 	await verifyActorDenial(observation, "unsealed_writes");
 }, 60000);
 

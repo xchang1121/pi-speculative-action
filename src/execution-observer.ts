@@ -342,6 +342,9 @@ type BinaryRecord = {
 	utsFingerprint?: Sha256Digest;
 	beforeExec?: BinaryRecord;
 	exec?: boolean;
+	tracedWrite?: TracedWrite;
+	unsafeRecord?: true;
+	blockingTaint?: readonly [ProvenanceTaint, string];
 };
 type TraceFile = { pid: number; lines: BinaryRecord[] };
 type StatObservation = {
@@ -1219,6 +1222,8 @@ export interface ExecutionSubtreeSelection {
 	readonly selected: ReadonlyMap<number, number>;
 	readonly ordered: readonly BinaryRecord[];
 	readonly incompleteProcesses: readonly string[];
+	readonly writes: readonly TracedWrite[];
+	readonly unsafe: boolean;
 }
 export interface TraceTail extends AsyncDisposable {
 	readonly version: number;
@@ -1238,7 +1243,7 @@ export interface TraceTail extends AsyncDisposable {
 	readonly records: readonly TraceFile[];
 	readonly index?: TraceTailIndex;
 	journal(pid: number): readonly BinaryRecord[] | undefined;
-	read(options?: { readonly advanceParent?: boolean }): Promise<TraceTail>;
+	read(): Promise<TraceTail>;
 }
 const NO_FOLLOW_ENTRY_CALLS = new Set([
 	"rename",
@@ -1420,19 +1425,71 @@ function stepEphemeralState(
 	}
 	return true;
 }
+function isUnsafePendingRecord(record: BinaryRecord): boolean {
+	return writesFile(record) || unsafeCalls.has(record.name) || record.name === "ioctl";
+}
+export function summarizeExecutionInterval(
+	snap: TraceTail,
+	execution: { readonly pid: number; readonly start: number },
+	acceptedTaints?: readonly ProvenanceTaint[],
+): {
+	readonly writes: readonly TracedWrite[];
+	readonly unsafe: boolean;
+	readonly blockingReason?: string;
+	readonly readPaths?: ReadonlySet<string>;
+} {
+	const writes: TracedWrite[] = [];
+	let unsafe = false;
+	let blockingReason: string | undefined;
+	let readPaths: Set<string> | undefined;
+	const { byPid } = readTailIndex(snap);
+	const selected = new Map([[execution.pid, execution.start]]);
+	for (const [pid, start] of selected) {
+		const lines = byPid.get(pid);
+		if (!lines) continue;
+		for (let i = start; i < lines.length; i++) {
+			const record = lines[i]!;
+			if (record.child && !selected.has(record.child)) selected.set(record.child, 0);
+			if (record.pending) {
+				if (isUnsafePendingRecord(record)) unsafe = true;
+				continue;
+			}
+			if (record.unsafeRecord) unsafe = true;
+			if (record.tracedWrite) writes.push(record.tracedWrite);
+			if (!acceptedTaints || record.broker) continue;
+			if (!blockingReason && record.blockingTaint && !acceptedTaints.includes(record.blockingTaint[0])) {
+				blockingReason = `taint:${record.blockingTaint[1]}`;
+			}
+			if (
+				record.result !== undefined &&
+				record.result >= 0 &&
+				record.paths?.length &&
+				(isOpen(record.name) ||
+					isExec(record.name) ||
+					isStat(record.name) ||
+					record.name === "getdents" ||
+					record.name === "getdents64")
+			) {
+				readPaths ??= new Set();
+				for (const target of record.paths) readPaths.add(target);
+			}
+		}
+	}
+	return { writes, unsafe, ...(blockingReason ? { blockingReason } : {}), ...(readPaths ? { readPaths } : {}) };
+}
 export function traceTail(
-	source: ReturnType<typeof executionRecords> | TraceTail,
+	source: ReturnType<typeof executionRecords>,
 	cwd: string,
 	options: {
-		execution?: { pid: number; start: number };
 		rootPid?: () => number | undefined;
 		launchPath?: string;
 		guardFilesystemSemanticsWithin?: readonly string[];
 		hermeticNetwork?: boolean;
 	} = {},
 ): TraceTail {
+	const native = source;
 	const semanticRoots = (options.guardFilesystemSemanticsWithin ?? []).map((name) => path.posix.resolve(name));
-	const positions = new Map<number, number>();
+	const ownedPids = new Set<number>();
 	const files = new Map<number, BinaryRecord[]>();
 	const parents = new Map<number, number>();
 	const replaced = new Set<number>();
@@ -1468,15 +1525,13 @@ export function traceTail(
 		}
 		liveStatsByPath.delete(target);
 	};
-	let targetStarted = Boolean(options.execution || options.launchPath);
+	let targetStarted = Boolean(options.launchPath);
 	let offset = 0;
-	let lastParentVersion = -1;
 	let version = 0;
 	let closed = false;
 	let unsafe = false;
 	let reading: Promise<TraceTail> | undefined;
 	let queued: Promise<TraceTail> | undefined;
-	if (options.execution) positions.set(options.execution.pid, options.execution.start);
 	function paths(record: BinaryRecord, current: string): string[] | undefined {
 		if (record.name === "descriptor_read" || record.name === "descriptor_write") {
 			const name = names.get(objectKey(record.anchors[0]) ?? "");
@@ -1546,7 +1601,7 @@ export function traceTail(
 			const resolvedSock = lookupPath(record.socket, current.value);
 			if (resolvedSock) record.socket = resolvedSock;
 		}
-		if (Array.isArray(source.journal)) record.paths = paths(record, current.value);
+		record.paths = paths(record, current.value);
 		if (record.child) cwds.set(record.child, record.sharedFS ? current : { ...current });
 		const ok = record.result !== undefined && record.result >= 0;
 		const resolvedCanonicalPath = (expectedKey?: string): string | undefined => {
@@ -1567,9 +1622,11 @@ export function traceTail(
 					record.paths[0];
 			} else {
 				unsafe = true;
+				record.unsafeRecord = true;
 				if (targetStarted && !record.broker) {
 					blockingTaints.add("trace_incomplete");
 					blockingIncompleteDetail ??= `chdir_unproven:${record.name}`;
+					record.blockingTaint ??= ["trace_incomplete", `trace_incomplete:probe:chdir_unproven:${record.name}`];
 				}
 			}
 		}
@@ -1607,7 +1664,7 @@ export function traceTail(
 			const writePaths = record.paths?.length ? record.paths : undefined;
 			const followFlags = writePaths?.map((_, slot) => operandFollowsFinal(record, slot));
 			const naming = namingKind(record.name);
-			writes.push({
+			const tracedWrite: TracedWrite = {
 				at: record.at,
 				endAt: Math.max(record.at, record.endAt ?? record.at),
 				pid: record.pid,
@@ -1617,7 +1674,9 @@ export function traceTail(
 				...(writePaths ? { paths: writePaths } : {}),
 				...(followFlags?.some((follow) => !follow) ? { followFinal: followFlags } : {}),
 				...(!record.broker && writePaths && !ephemeralOk ? { irrevocable: true as const } : {}),
-			});
+			};
+			record.tracedWrite = tracedWrite;
+			writes.push(tracedWrite);
 			for (const target of record.paths ?? []) {
 				const dir = path.posix.dirname(target);
 				writtenPaths.add(target);
@@ -1644,15 +1703,16 @@ export function traceTail(
 				else readPaths.add(target);
 			}
 		}
-		unsafe ||=
-			!!record.unsupported ||
-			!!record.incomplete ||
-			(ok && (fileIoctl(record) || unsafeCalls.has(record.name)));
+		if (record.unsupported || record.incomplete || (ok && (fileIoctl(record) || unsafeCalls.has(record.name)))) {
+			unsafe = true;
+			record.unsafeRecord = true;
+		}
 		if (record.name === "image" && !record.broker) targetStarted = true;
 		if (targetStarted && !record.broker && !(record.result !== undefined && [-512, -513, -514, -516].includes(record.result))) {
 			if (record.incomplete) {
 				blockingTaints.add("trace_incomplete");
 				blockingIncompleteDetail ??= record.incomplete;
+				record.blockingTaint ??= ["trace_incomplete", `trace_incomplete:probe:${record.incomplete}`];
 			}
 			const unsupportedTrigger =
 				record.unsupported
@@ -1674,10 +1734,12 @@ export function traceTail(
 			if (unsupportedTrigger) {
 				blockingTaints.add("unsupported_syscall");
 				blockingUnsupportedSyscall ??= unsupportedTrigger;
+				record.blockingTaint ??= ["unsupported_syscall", `unsupported_syscall:${unsupportedTrigger}`];
 			}
 			if (ipcCalls.has(record.name)) {
 				blockingTaints.add("ipc");
 				blockingIpcDetail ??= record.name;
+				record.blockingTaint ??= ["ipc", `ipc:${record.name}`];
 			}
 			const liveLockArg = Number(record.args[1] ?? 0n);
 			const liveFcntlLock = record.name === "fcntl" && [5, 6, 36, 37].includes(liveLockArg);
@@ -1700,14 +1762,18 @@ export function traceTail(
 						if (!lockTarget || (!liveQuery && res !== -11 && res !== -13) || (liveQuery && !ok)) {
 							blockingTaints.add("ipc");
 							blockingIpcDetail ??= `${record.name}:${res}:${lockTarget ?? "unknown"}`;
-						} else if (!lockConflicts.has(lockTarget)) {
-							lockConflicts.set(lockTarget, {
-								path: lockTarget,
-								syscall: record.name,
-								result: res,
-								order: record.order,
-								at: record.at,
-							});
+							record.blockingTaint ??= ["ipc", `ipc:${record.name}:${res}:${lockTarget ?? "unknown"}`];
+						} else {
+							if (!lockConflicts.has(lockTarget)) {
+								lockConflicts.set(lockTarget, {
+									path: lockTarget,
+									syscall: record.name,
+									result: res,
+									order: record.order,
+									at: record.at,
+								});
+							}
+							record.blockingTaint ??= ["ipc", `ipc:${record.name}:${res}:${lockTarget}`];
 						}
 					}
 				}
@@ -1740,8 +1806,10 @@ export function traceTail(
 					record.name === "listen" ||
 					record.name === "accept" ||
 					record.name === "accept4")
-			)
+			) {
 				blockingTaints.add("network");
+				record.blockingTaint ??= ["network", "network"];
+			}
 			if (ok && isStat(record.name) && record.stat && record.paths?.length === 1) {
 				const target = record.paths[0]!;
 				if (!writtenPaths.has(target)) {
@@ -1767,39 +1835,20 @@ export function traceTail(
 			}
 		}
 	}
-	async function advance(advanceParent = true) {
+	async function advance() {
 		if (closed) throw new Error("execution trace closed");
-		let fresh: BinaryRecord[];
-		if (Array.isArray(source.journal)) {
-			const native = source as ReturnType<typeof executionRecords>;
-			await native.readAsync();
-			fresh = native.journal.slice(offset);
-			offset = native.journal.length;
-		} else {
-			const parentTail = source as TraceTail;
-			const parent = advanceParent ? await parentTail.read() : parentTail;
-			if (parent.version === lastParentVersion && pending.size === 0) return tail;
-			lastParentVersion = parent.version;
-			fresh = [];
-			for (const [pid, start] of positions) {
-				const items = parent.journal(pid)?.slice(start) ?? [];
-				positions.set(pid, start + items.length);
-				for (const record of items) {
-					fresh.push(record);
-					if (record.child && !positions.has(record.child)) positions.set(record.child, 0);
-				}
-			}
-			fresh.sort((a, b) => a.start - b.start);
-		}
+		await native.readAsync();
+		const fresh = native.journal.slice(offset);
+		offset = native.journal.length;
 		const owner = options.rootPid?.();
-		if (owner && !positions.has(owner)) positions.set(owner, 0);
+		if (owner) ownedPids.add(owner);
 		const ready: BinaryRecord[] = [];
 		const slice = createEventLoopSlice();
 		for (const record of fresh) {
 			const yieldPromise = slice();
 			if (yieldPromise) await yieldPromise;
-			if (owner && !positions.has(record.pid)) continue;
-			if (owner && record.child) positions.set(record.child, 0);
+			if (owner && !ownedPids.has(record.pid)) continue;
+			if (owner && record.child) ownedPids.add(record.child);
 			if (options.launchPath) {
 				if (
 					!members.size &&
@@ -1829,7 +1878,7 @@ export function traceTail(
 			if (yieldPromise) await yieldPromise;
 			consume(record);
 		}
-		if (ready.length > 0) version++;
+		if (fresh.length > 0 || ready.length > 0) version++;
 		return tail;
 	}
 	const tail: TraceTail = {
@@ -1855,12 +1904,7 @@ export function traceTail(
 		listedPaths,
 		writtenPaths,
 		get unsafe() {
-			return (
-				unsafe ||
-				[...pending].some(
-					(record) => writesFile(record) || unsafeCalls.has(record.name) || record.name === "ioctl",
-				)
-			);
+			return unsafe || [...pending].some(isUnsafePendingRecord);
 		},
 		get records() {
 			return [...files].map(([pid, lines]) => ({ pid, lines }));
@@ -1869,10 +1913,9 @@ export function traceTail(
 		journal(pid) {
 			return files.get(pid);
 		},
-		read(options?: { readonly advanceParent?: boolean }) {
-			const advanceParent = options?.advanceParent !== false;
+		read() {
 			if (!reading) {
-				const current = advance(advanceParent).finally(() => {
+				const current = advance().finally(() => {
 					if (reading === current) reading = undefined;
 				});
 				return (reading = current);
@@ -1880,7 +1923,7 @@ export function traceTail(
 			return (queued ??= reading.then(
 				() => {
 					queued = undefined;
-					return tail.read(options);
+					return tail.read();
 				},
 				(error) => {
 					queued = undefined;
@@ -2023,6 +2066,7 @@ export async function selectExecutionSubtree(
 	const selected = new Map([[root.pid, root.start]]);
 	const ordered: BinaryRecord[] = [];
 	const incompleteProcesses: string[] = [];
+	let unsafe = false;
 	for (const [pid, start] of selected) {
 		const lines = byPid.get(pid);
 		let terminated = false;
@@ -2033,13 +2077,16 @@ export async function selectExecutionSubtree(
 				const record = lines[i]!;
 				if (record.name === "terminated") terminated = true;
 				if (record.child && !selected.has(record.child)) selected.set(record.child, 0);
+				if (record.pending ? isUnsafePendingRecord(record) : record.unsafeRecord) unsafe = true;
 				ordered.push(record);
 			}
 		}
 		if (!replaced.has(pid) && !terminated) incompleteProcesses.push("process_exit_unproven:" + pid);
 	}
 	if (ordered.length > 1) ordered.sort((a, b) => a.order - b.order);
-	return { snap, byPid, parents, replaced, root, selected, ordered, incompleteProcesses };
+	const writes: TracedWrite[] = [];
+	for (const record of ordered) if (!record.pending && record.tracedWrite) writes.push(record.tracedWrite);
+	return { snap, byPid, parents, replaced, root, selected, ordered, incompleteProcesses, writes, unsafe };
 }
 /**
  * Prove whether every non-device write in an execution subtree only touched paths that were
