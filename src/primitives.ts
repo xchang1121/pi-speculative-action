@@ -182,13 +182,14 @@ export function relativeFilesystemPath(root: string, target: string): string | u
 export const containsFilesystemPath = (root: string, target: string): boolean =>
 	relativeFilesystemPath(root, target) !== undefined;
 export interface FilesystemPathIndex {
+	readonly visitOverlaps: (names: readonly string[], visit: (path: string, covered: boolean) => void) => void;
 	readonly hasExact: (target: string) => boolean;
 	readonly hasChildOrSelf: (target: string) => boolean;
 	readonly hasDirectChildOrSelf: (target: string) => boolean;
 	readonly hasAncestorOrSelf: (target: string) => boolean;
 	readonly overlaps: (target: string) => boolean;
 }
-const normalizeIndexKey = (value: string): string => {
+export const normalizeIndexKey = (value: string): string => {
 	const key = filesystemPathKey(value);
 	return process.platform === "win32" ? key.replace(/^[a-z](?=:)/u, (letter) => letter.toUpperCase()) : key;
 };
@@ -202,6 +203,18 @@ const parentIndexKey = (key: string): string | undefined => {
 	return parent === key ? undefined : parent;
 };
 const filesystemPathIndices = new WeakMap<readonly string[], FilesystemPathIndex>();
+/** Find the first entry in lexical order at or after a complete path or directory prefix. */
+function pathLowerBound(names: readonly string[], key: string): number {
+	let lo = 0;
+	let hi = names.length;
+	while (lo < hi) {
+		const mid = lo + Math.floor((hi - lo) / 2);
+		if (names[mid]! < key) lo = mid + 1;
+		else hi = mid;
+	}
+	return lo;
+}
+const directoryPrefix = (name: string) => name.endsWith("/") ? name : name + "/";
 /** Precomputed O(depth) exact/ancestor/descendant index cached per changed-path array. */
 export function filesystemPathIndex(paths: readonly string[]): FilesystemPathIndex {
 	const cached = filesystemPathIndices.get(paths);
@@ -219,13 +232,28 @@ export function filesystemPathIndex(paths: readonly string[]): FilesystemPathInd
 			ancestors.add(cur);
 		}
 	}
+	let roots: string[] | undefined;
+	const prefixes = () => {
+		if (roots) return roots;
+		roots = [];
+		for (const prefix of [...exact].map(directoryPrefix).sort())
+			if (!roots.length || !prefix.startsWith(roots[roots.length - 1]!)) roots.push(prefix);
+		return roots;
+	};
 	const hasAncestorOrSelfKey = (key: string): boolean => {
-		for (let cur: string | undefined = key; cur !== undefined; cur = parentIndexKey(cur)) {
-			if (exact.has(cur)) return true;
-		}
-		return false;
+		const roots = prefixes();
+		const index = pathLowerBound(roots, key);
+		if (index > 0 && key.startsWith(roots[index - 1]!)) return true;
+		return exact.has(key);
 	};
 	const index: FilesystemPathIndex = {
+		/** Visit only observed paths that intersect a change. Directory prefixes are disjoint. */
+		visitOverlaps: (names, visit) => {
+			for (const key of ancestors) visit(key, exact.has(key));
+			for (const prefix of prefixes())
+				for (let i = pathLowerBound(names, prefix); i < names.length && names[i]!.startsWith(prefix); i++)
+					visit(names[i]!, true);
+		},
 		hasExact: (target) => exact.has(normalizeIndexKey(target)),
 		hasChildOrSelf: (target) => ancestors.has(normalizeIndexKey(target)),
 		hasDirectChildOrSelf: (target) => {
@@ -238,53 +266,13 @@ export function filesystemPathIndex(paths: readonly string[]): FilesystemPathInd
 			return ancestors.has(key) || hasAncestorOrSelfKey(key);
 		},
 	};
-	filesystemPathIndices.set(paths, index);
+	if (paths.every((name) => path.isAbsolute(name))) filesystemPathIndices.set(paths, index);
 	return index;
 }
-const posixPrefixMatchers = new WeakMap<readonly string[], (target: string) => boolean>();
-/** Fast membership check for whether `target` is inside any root in `roots` (cached per array instance on POSIX). */
 export function containsAnyFilesystemPath(roots: readonly string[], target: string): boolean {
 	if (!roots.length) return false;
 	if (path.sep !== "/") return roots.some((root) => containsFilesystemPath(root, target));
-	let matcher = posixPrefixMatchers.get(roots);
-	if (!matcher) {
-		if (roots.every((r) => r === "/" || isNormalizedAbsolutePosix(r))) {
-			const hasSlashRoot = roots.includes("/");
-			const byFirst = new Map<string, string[]>();
-			for (const r of roots) {
-				if (r === "/") continue;
-				const end = r.indexOf("/", 1);
-				const seg = end === -1 ? r.slice(1) : r.slice(1, end);
-				let bucket = byFirst.get(seg);
-				if (!bucket) byFirst.set(seg, (bucket = []));
-				bucket.push(r);
-			}
-			matcher = (candidate: string) => {
-				if (!isNormalizedAbsolutePosix(candidate)) {
-					if (candidate === "/") return hasSlashRoot;
-					return roots.some((root) => containsFilesystemPath(root, candidate));
-				}
-				if (hasSlashRoot) return true;
-				const end = candidate.indexOf("/", 1);
-				const seg = end === -1 ? candidate.slice(1) : candidate.slice(1, end);
-				const bucket = byFirst.get(seg);
-				if (!bucket) return false;
-				for (let i = 0; i < bucket.length; i++) {
-					const r = bucket[i]!;
-					if (
-						candidate === r ||
-						(candidate.length > r.length && candidate.charCodeAt(r.length) === 47 && candidate.startsWith(r))
-					)
-						return true;
-				}
-				return false;
-			};
-		} else {
-			matcher = (candidate: string) => roots.some((root) => containsFilesystemPath(root, candidate));
-		}
-		posixPrefixMatchers.set(roots, matcher);
-	}
-	return matcher(target);
+	return filesystemPathIndex(roots).hasAncestorOrSelf(target);
 }
 export function containsLogicalPath(root: string, target: string): boolean {
 	if (isNormalizedAbsolutePosix(root) && isNormalizedAbsolutePosix(target)) {

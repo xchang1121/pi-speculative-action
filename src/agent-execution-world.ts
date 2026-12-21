@@ -40,7 +40,7 @@ import { containsFilesystemPath, estimateStructuredBytes, relativeFilesystemPath
 import {
 	captureResourceVersion,
 	collectResourceComputation,
-	invalidateResourceInputs,
+	resourceInputIndex,
 	observationsCompatible,
 	releaseResourceVersion,
 	ResourceInputSession,
@@ -880,23 +880,15 @@ export function resourceSnapshotBranch<Outcome extends WorldOutput<ToolSettlemen
 		throw new Error("resource_inputs_empty");
 	// Input revocation releases data, not the old result's immutable freshness evidence.
 	const version = versions[0]!;
-	const proofBytes = resourceProofBytes(versions);
+	let owned: ReturnType<typeof resourceInputIndex> | undefined = resourceInputIndex(versions);
+	const proofBytes = owned.bytes;
 	const executionFingerprint = action?.executionFingerprint;
 	resourceVersions.set(inputSource, () => versions);
-	let owned: readonly ResourceVersionToken[] | undefined = versions;
 	const branch: Omit<WorldBranch<ToolSettlement>, "output" | "inputsOnly"> = {
 		backend: "resource_version",
 		inputSource,
 		resources: Object.freeze([]),
-		invalidateInputs: (paths) => {
-			if (!owned) return [];
-			const removed = invalidateResourceInputs(owned, paths);
-			if (!removed.length) return removed;
-			const remaining = new Set(
-				owned.flatMap((token) => token.view?.resources.map((input) => input.path) ?? []),
-			);
-			return removed.filter((target) => !remaining.has(target));
-		},
+		invalidateInputs: (paths) => owned?.invalidate(paths) ?? [],
 		inputResources: version.view && versions.flatMap((token) => token.view?.resources ?? []),
 		reconstructionScope: "current_action",
 		get capturedBytes() {
@@ -917,13 +909,13 @@ export function resourceSnapshotBranch<Outcome extends WorldOutput<ToolSettlemen
 					},
 		),
 		validate: async () => {
-			const { expired, reason, changed, ...metrics } = await validateResourceInputs(owned);
+			const { expired, reason, changed, ...metrics } = await validateResourceInputs(owned?.tokens);
 			return expired
 				? {
 						status: "stale",
 						cause: cause("freshness", reason ?? "resource_changed"),
 						metrics,
-						...(changed?.length && owned?.some((token) => token.view?.hasPreparedInputs)
+						...(changed?.length && owned?.tokens.some((token) => token.view?.hasPreparedInputs)
 							? { reconstruct: true as const }
 							: {}),
 					}

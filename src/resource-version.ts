@@ -57,6 +57,7 @@ import {
 } from "./filesystem-evidence.ts";
 import {
 	containsFilesystemPath,
+	normalizeIndexKey,
 	filesystemPathIndex,
 	filesystemPathKey,
 	hasErrorCode,
@@ -294,6 +295,7 @@ class ResourceObservations extends Map<string, ResourceObservation> {
 			throw error;
 		}
 	}
+	get byteLength() { return this.bytes; }
 	override set(key: string, value: ResourceObservation): this {
 		const prior = this.get(key);
 		const bytes = observationBytes(key, value) - (prior ? observationBytes(key, prior) : 0);
@@ -3835,32 +3837,42 @@ export async function validateResourceVersion(
 		);
 	}
 }
-export function invalidateResourceInputs(
-	tokens: readonly ResourceVersionToken[],
-	paths: readonly string[],
-): readonly string[] {
-	if (!paths.length) return [];
-	const changed = filesystemPathIndex(paths);
-	const dependencies = new Set<string>();
-	for (const token of tokens)
-		for (const [key, dependency] of token.observations) {
-			const hit =
-				dependency.scope === "binding"
-					? changed.hasExact(dependency.path)
-					: dependency.scope === "resolution" ||
-							dependency.scope === "content" ||
-							dependency.scope === "stat" ||
-							dependency.scope === "type" ||
-							dependency.scope === "entry" ||
-							dependency.scope === "exists"
-						? changed.hasAncestorOrSelf(dependency.path)
-						: dependency.scope === "entries" || dependency.scope === "names"
-							? changed.hasDirectChildOrSelf(dependency.path)
-							: changed.hasChildOrSelf(dependency.path);
-			if (hit) dependencies.add(key);
+const RESOURCE_INDEX_LINK_BYTES = 40; // Array header, key and observation, and the reference in its path bucket.
+const RESOURCE_INDEX_PATH_BYTES = 40; // Bucket header, two map references and the sorted path reference.
+/** A sealed result keeps its immutable observations when an overlapping input is revoked. */
+export function resourceInputIndex(tokens: readonly ResourceVersionToken[]) {
+	const byPath = new Map<string, [string, ResourceObservation][]>();
+	for (const { observations } of tokens)
+		for (const pair of observations) {
+			const name = normalizeIndexKey(pair[1].path);
+			let dependencies = byPath.get(name);
+			if (!dependencies) byPath.set(name, (dependencies = []));
+			dependencies.push(pair);
 		}
-	if (!dependencies.size) return [];
-	return [...new Set(tokens.flatMap((token) => token.view?.invalidate(dependencies) ?? []))];
+	const names = [...byPath.keys()].sort();
+	const invalidate = (paths: readonly string[]) => {
+		const changed = filesystemPathIndex(paths);
+		const dependencies = new Set<string>();
+		changed.visitOverlaps(names, (name, covered) => {
+			for (const [key, { scope }] of byPath.get(name) ?? []) {
+				const hit = scope === "binding" ? changed.hasExact(name)
+					: scope === "entries" || scope === "names" ? changed.hasDirectChildOrSelf(name)
+					: scope === "tree_entries" || scope === "tree_content" ? changed.hasChildOrSelf(name)
+					: covered;
+				if (hit) dependencies.add(key);
+			}
+		});
+		if (!dependencies.size) return [];
+		const removed = new Set(tokens.flatMap((token) => token.view?.invalidate(dependencies) ?? []));
+		if (removed.size)
+			for (const { view } of tokens)
+				for (const input of view?.resources ?? []) removed.delete(input.path);
+		return [...removed];
+	};
+	// Keys and observations are retained by the token. Charge only the pair slots and directory index.
+	const links = tokens.reduce((count, token) => count + token.observations.size, 0);
+	const bytes = resourceProofBytes(tokens) + links * RESOURCE_INDEX_LINK_BYTES + names.length * RESOURCE_INDEX_PATH_BYTES;
+	return { tokens, bytes, invalidate };
 }
 const persistentEntriesByArray = new WeakMap<
 	object,
@@ -3925,8 +3937,10 @@ function mergeProofTokens(proofs: Iterable<ResourceVersionToken>): ResourceVersi
 }
 export function resourceProofBytes(versions: readonly Pick<ResourceVersionToken, "observations">[]): number {
 	let bytes = 0;
-	for (const token of versions)
-		for (const [key, entry] of token.observations) bytes += observationBytes(key, entry);
+	for (const { observations } of versions) {
+		if (observations instanceof ResourceObservations) bytes += observations.byteLength;
+		else for (const [key, entry] of observations) bytes += observationBytes(key, entry);
+	}
 	return bytes;
 }
 export function releaseResourceVersion(token: unknown): void | Promise<void> {
