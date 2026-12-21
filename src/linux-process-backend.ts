@@ -3884,6 +3884,48 @@ export class LinuxProcessReuseBackend {
 						const checkedMetadata = new Set<string>();
 						const checkedHostFileStamps = new Map<string, string>();
 						const checkedExternalWaitKeys = new Map<string, Sha256Digest | null>();
+						const watchedHostBindings = new Map<
+							string,
+							{
+								readonly dev: bigint;
+								readonly ino: bigint;
+								readonly path: string;
+								readonly isPrivateMountRoot: boolean;
+								readonly follow: boolean;
+								strictAtime: boolean;
+								obsAtimeNs?: bigint;
+							}
+						>();
+						let lastCheckedHostProofVersion: bigint | undefined;
+						let hostBindingsDirty = false;
+						const recordWatchedHostBinding = (
+							stat: BigIntStats,
+							targetPath: string,
+							isPrivateMountRoot: boolean,
+							follow: boolean,
+							strictAtime: boolean,
+							obsAtimeNs?: bigint,
+						) => {
+							if (domain || runHostSince === undefined) return;
+							const key = `${stat.dev}:${stat.ino}`;
+							const prev = watchedHostBindings.get(key);
+							if (!prev) {
+								watchedHostBindings.set(key, {
+									dev: stat.dev,
+									ino: stat.ino,
+									path: targetPath,
+									isPrivateMountRoot,
+									follow,
+									strictAtime: strictAtime && obsAtimeNs !== undefined,
+									obsAtimeNs: strictAtime ? obsAtimeNs : undefined,
+								});
+								hostBindingsDirty = true;
+							} else if (strictAtime && obsAtimeNs !== undefined && !prev.strictAtime) {
+								prev.strictAtime = true;
+								prev.obsAtimeNs = obsAtimeNs;
+								hostBindingsDirty = true;
+							}
+						};
 						const changedWorkspacePaths = new Set<string>();
 						const changedWorkspaceFiles = new Set<string>();
 						let canonicalSourceRoot: string | undefined;
@@ -3929,6 +3971,8 @@ export class LinuxProcessReuseBackend {
 							nonAtimeDigest: Sha256Digest | undefined,
 							sourceTag: "live_stat" | "replayed_child",
 							hostChanged = false,
+							observedAtimeNs?: bigint,
+							observedRelatimeArmed?: boolean,
 						): LiveAdoptabilityResult | undefined => {
 							if (rawPath.split("/").includes("..")) return undefined;
 							const all = fields ?? FILESYSTEM_OBSERVATION_FIELDS;
@@ -4034,16 +4078,35 @@ export class LinuxProcessReuseBackend {
 								this.setError(undefined, `actor_running_input_changed:${resolved}`);
 								return { reason: `input_changed:${resolved}`, transient: true, waitOnly: true };
 							}
+							if (
+								!domain &&
+								!snap.writtenPaths?.has(resolved) &&
+								!containsAnyFilesystemPath(processCfg.volatilePaths, resolved) &&
+								!containsAnyFilesystemPath(processCfg.volatilePaths, live.canonical) &&
+								(isPrivateMountRoot || !isPrivateShadowedHostTarget(resolved))
+							) {
+								recordWatchedHostBinding(
+									live.stat,
+									resolved,
+									isPrivateMountRoot,
+									follow,
+									hasAtime && observedAtimeNs !== undefined && observedRelatimeArmed === false,
+									observedAtimeNs,
+								);
+							}
 							return undefined;
 						};
 						// Check live non-revoked workspace/external metadata and committed replayed deps once at consumer wait
 						// entry and once per newly observed entry during the wait; final admission remains authoritative.
 						const checkConsumerWaitExternalInputs = (snap: TraceTail): LiveAdoptabilityResult | undefined => {
 							if (session.boostRefs <= 0) {
-								if (lastExternalCheckTailVersion !== -1) {
+								if (lastExternalCheckTailVersion !== -1 || watchedHostBindings.size > 0) {
 									lastExternalCheckTailVersion = -1;
 									checkedExternalWaitKeys.clear();
 									checkedCommittedMetaIndex = 0;
+									watchedHostBindings.clear();
+									lastCheckedHostProofVersion = undefined;
+									hostBindingsDirty = false;
 								}
 								return undefined;
 							}
@@ -4059,7 +4122,16 @@ export class LinuxProcessReuseBackend {
 											continue;
 										}
 										const hit = verifyObservedStat(
-											snap, target, statKey.charCodeAt(sep + 1) === 49, obs.fields, obs.digest, obs.nonAtimeDigest, "live_stat",
+											snap,
+											target,
+											statKey.charCodeAt(sep + 1) === 49,
+											obs.fields,
+											obs.digest,
+											obs.nonAtimeDigest,
+											"live_stat",
+											false,
+											obs.atimeNs,
+											obs.relatimeArmed,
 										);
 										if (hit) return hit;
 										checkedExternalWaitKeys.set(statKey, obsDigest);
@@ -4113,6 +4185,12 @@ export class LinuxProcessReuseBackend {
 									}
 									if (unqualified)
 										return { reason: `top_evidence:mutable:external_input:probe:${target}`, waitOnly: true };
+									if (
+										!containsAnyFilesystemPath(session.deniedPaths, target) &&
+										resolveSessionMount(session.kernelMountNs.mounts, target)?.kind !== "private"
+									) {
+										recordWatchedHostBinding(hostStat, target, false, false, false);
+									}
 									return undefined;
 								};
 								for (const rawRead of snap.readPaths ?? []) {
@@ -4143,6 +4221,57 @@ export class LinuxProcessReuseBackend {
 									}
 								}
 								checkedCommittedMetaIndex++;
+							}
+							// Query session.hostProof (same authority as hostProofView.seal) when host version advances or bindings grow.
+							if (watchedHostBindings.size > 0 && runHostSince !== undefined) {
+								const hostVersion = session.hostProof.version();
+								if (hostVersion === undefined) {
+									return {
+										reason: "top_evidence:mutable:host_discontinuity:observer_history_incomplete",
+										transient: true,
+										waitOnly: true,
+									};
+								}
+								if (hostVersion !== lastCheckedHostProofVersion || hostBindingsDirty) {
+									lastCheckedHostProofVersion = hostVersion;
+									hostBindingsDirty = false;
+									const bindings = [...watchedHostBindings.values()];
+									const isUnshadowed = (b: (typeof bindings)[number]) =>
+										!snap.writtenPaths?.has(b.path) &&
+										(b.isPrivateMountRoot || !isPrivateShadowedHostTarget(b.path));
+									const nonAtime = session.hostProof.changes(
+										runHostSince,
+										bindings.map((b) => ({ dev: b.dev, ino: b.ino, contents: true, atime: false })),
+									);
+									if (!nonAtime)
+										return { reason: "top_evidence:mutable:host_discontinuity:observer_discontinuity", transient: true, waitOnly: true };
+									for (const key of nonAtime.objects) {
+										const b = watchedHostBindings.get(key);
+										if (b && isUnshadowed(b))
+											return { reason: `top_evidence:mutable:host_discontinuity:live_host:${b.path}`, transient: true, waitOnly: true };
+									}
+									const strictAtime = bindings.filter((b) => b.strictAtime && b.obsAtimeNs !== undefined);
+									if (strictAtime.length > 0) {
+										const atimeChanges = session.hostProof.changes(
+											runHostSince,
+											strictAtime.map((b) => ({ dev: b.dev, ino: b.ino, contents: true, atime: true })),
+										);
+										if (!atimeChanges)
+											return { reason: "top_evidence:mutable:host_discontinuity:observer_discontinuity", transient: true, waitOnly: true };
+										for (const key of atimeChanges.objects) {
+											const b = watchedHostBindings.get(key);
+											if (!b || !b.strictAtime || b.obsAtimeNs === undefined || !isUnshadowed(b)) continue;
+											try {
+												const live = b.follow ? statSync(b.path, { bigint: true }) : lstatSync(b.path, { bigint: true });
+												const diff = live.atimeNs > b.obsAtimeNs ? live.atimeNs - b.obsAtimeNs : b.obsAtimeNs - live.atimeNs;
+												if (live.atimeNs !== b.obsAtimeNs && diff < 86_400_000_000_000n)
+													return { reason: `top_evidence:mutable:host_discontinuity:live_host:atime:${b.path}`, transient: true, waitOnly: true };
+											} catch {
+												return { reason: `top_evidence:mutable:host_discontinuity:live_host:${b.path}`, transient: true, waitOnly: true };
+											}
+										}
+									}
+								}
 							}
 							return undefined;
 						};
