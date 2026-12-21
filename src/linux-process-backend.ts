@@ -2450,9 +2450,7 @@ export class LinuxProcessReuseBackend {
 				const stalePendingArtifacts = session.pendingArtifacts;
 				session.pendingArtifacts = undefined;
 				if (stalePendingArtifacts) void stalePendingArtifacts.dispose().catch(() => undefined);
-				session.rootProbe = undefined;
-				session.handoffProbes.clear();
-				session.syncLiveWatch?.();
+				session.probes.clear();
 				session.outputs.nested.clear();
 				for (const writer of session.ownWriters) session.writers?.delete(writer);
 				session.ownWriters.length = 0;
@@ -2667,8 +2665,7 @@ export class LinuxProcessReuseBackend {
 							}
 						} finally {
 							phase = { kind: "closed" };
-							session.liveWatch?.stop();
-							session.liveWatch = undefined;
+							session.probes.clear();
 							session.onConsumerRefsHandler = undefined;
 							session.domainBoosted = false;
 							if (this.boostedSessions.delete(session)) this.wakeBackgroundTurns();
@@ -2929,18 +2926,14 @@ export class LinuxProcessReuseBackend {
 			incompleteReasons: new Set<string>(),
 			onUnadoptable: input.onUnadoptable,
 			onProcessTiming: input.onProcessTiming,
-			rootTrace: undefined as TraceTail | undefined,
-			rootProbe: undefined as ((snap?: TraceTail) => Promise<LiveAdoptabilityResult | undefined>) | undefined,
-			handoffProbes: new Set<(snap?: TraceTail) => Promise<boolean>>(),
-			syncLiveWatch: undefined as (() => void) | undefined,
-			liveWatchRefs: 0,
+			probes: new SessionProbes(),
+			onActorWait: input.onActorWait,
 			handoffConsumerRefs: 0,
 			activeHandoffWaiters: 0,
 			boostedHandoffWaiters: 0,
 			domainBoosted: false,
 			draining: false,
 			onConsumerRefsHandler: undefined as ((count: number, activeWaiters: number, boostedWaiters: number) => void) | undefined,
-			liveWatch: undefined as LiveAdoptabilityWatch | undefined,
 			resolveExternalReleased,
 			// Concurrent writers retain their live trace or settled writes for ownership attribution.
 			writers: workspaceWriterRecords(input.workspace),
@@ -2984,24 +2977,15 @@ export class LinuxProcessReuseBackend {
 			privateStructure,
 			privateStorage: { upper, removed: new Set<string>() } as PrivateStorage,
 		};
-		this.wireSessionCallbacks(
-			session,
-			{
-				onOperationAdopted: input.onOperationAdopted,
-				acceptOperationScope: input.acceptOperationScope,
-				onConsumerRefs: input.onConsumerRefs,
-				onExternalReleased: input.onExternalReleased,
-				onActorWait: input.onActorWait,
-			},
-			externalReleased,
-		);
+		session.signal.addEventListener("abort", () => session.probes.clear(), { once: true });
+		this.wireSessionCallbacks(session, input, externalReleased);
 		return { session, ready, readyAt, controller };
 	}
 	private wireSessionCallbacks(
 		session: ActiveSession,
 		callbacks: Pick<
 			ExecutionResourceContext,
-			"onOperationAdopted" | "acceptOperationScope" | "onConsumerRefs" | "onExternalReleased" | "onActorWait"
+			"onOperationAdopted" | "acceptOperationScope" | "onConsumerRefs" | "onExternalReleased"
 		>,
 		externalReleased: Promise<void>,
 	): void {
@@ -3031,54 +3015,6 @@ export class LinuxProcessReuseBackend {
 			onConsumerRefsHandler,
 		);
 		callbacks.onExternalReleased?.(externalReleased);
-		const syncSessionLiveWatch = () => {
-			const needsRoot = () => session.liveWatchRefs > 0 && session.incompleteReasons.size === 0;
-			const active = () => !session.signal.aborted && (needsRoot() || session.handoffProbes.size > 0);
-			if (active() && !session.liveWatch) {
-				session.liveWatch = watchLiveAdoptability(
-					active,
-					async () => {
-						// Single session-owned timer drains the root trace once per tick for root and handoff probes.
-						const snap = session.rootTrace ? await session.rootTrace.read().catch(() => undefined) : undefined;
-						if (needsRoot() && session.rootProbe) {
-							const hit = await session.rootProbe(snap);
-							if (hit) markSessionUnadoptable(session, hit.reason, { transient: hit.transient });
-						}
-						for (const probeHandoff of [...session.handoffProbes]) {
-							if (await probeHandoff(snap)) session.handoffProbes.delete(probeHandoff);
-						}
-						return !active();
-					},
-					session.signal,
-					{ ignoreForeground: true },
-				);
-			} else if (!active() && session.liveWatch) {
-				const watch = session.liveWatch;
-				session.liveWatch = undefined;
-				watch.stop();
-			}
-		};
-		session.syncLiveWatch = syncSessionLiveWatch;
-		callbacks.onActorWait?.((waitSignal) => {
-			if (session.signal.aborted) return () => {};
-			let released = false;
-			session.liveWatchRefs++;
-			syncSessionLiveWatch();
-			const stop = () => {
-				if (released) return;
-				released = true;
-				waitSignal.removeEventListener("abort", stop);
-				session.signal.removeEventListener("abort", stop);
-				session.liveWatchRefs = Math.max(0, session.liveWatchRefs - 1);
-				syncSessionLiveWatch();
-			};
-			if (waitSignal.aborted || session.signal.aborted) stop();
-			else {
-				waitSignal.addEventListener("abort", stop, { once: true });
-				session.signal.addEventListener("abort", stop, { once: true });
-			}
-			return stop;
-		});
 	}
 	dispose(): Promise<void> {
 		return (this.disposal ??= Promise.resolve().then(() => {
@@ -3648,7 +3584,7 @@ export class LinuxProcessReuseBackend {
 								guardFilesystemSemanticsWithin: [session.workspace.sandboxRoot, session.sourceRoot],
 								hermeticNetwork: true,
 							});
-						let registeredHandoffProbe: ((snap?: TraceTail) => Promise<boolean>) | undefined;
+						let stopHandoff: (() => void) | undefined;
 						let probeStopped = false;
 						let stickyVerdict: LiveAdoptabilityResult | undefined;
 						let lastHostChangeEpoch = -1;
@@ -3931,14 +3867,8 @@ export class LinuxProcessReuseBackend {
 								});
 							return (activeProbe = pending);
 						};
-						const clearHandoffProbe = () => {
-							if (!registeredHandoffProbe) return;
-							session.handoffProbes.delete(registeredHandoffProbe);
-							registeredHandoffProbe = undefined;
-							session.syncLiveWatch?.();
-						};
 						const failRunningHandoff = (hit: LiveAdoptabilityResult) => {
-							clearHandoffProbe();
+							stopHandoff?.();
 							if (!domain && session.invocation)
 								markSessionUnadoptable(session, hit.reason, { transient: hit.transient });
 							this.handoffs.complete(weakKey, work);
@@ -3950,39 +3880,41 @@ export class LinuxProcessReuseBackend {
 							)
 								session.controller.abort();
 						};
-						if (!domain) {
-							session.rootTrace = tail;
-							session.rootProbe = probeSelfUnadoptable;
-						}
-						const advancing = (advance = async () => true) =>
-							this.handoffs.observeRunning(weakKey, work, async () => {
-								const check = async (prefetchedSnap?: TraceTail): Promise<boolean> => {
-									if (session.signal.aborted || work.signal.aborted) return true;
-									const hit = await probeSelfUnadoptable(prefetchedSnap);
-									if (hit) {
-										failRunningHandoff(hit);
-										return true;
-									}
-									if (session.workspace.sourceChanges?.()?.uncertain) {
-										failRunningHandoff({ reason: "input_changed" });
-										return true;
-									}
-									return false;
-								};
-								if (await check()) return false;
-								if (!registeredHandoffProbe) {
-									registeredHandoffProbe = check;
-									session.handoffProbes.add(check);
-									session.syncLiveWatch?.();
-								}
-								return advance();
+						let stopRoot: (() => void) | undefined;
+						if (!domain && session.onActorWait) {
+							const probe: LiveProbe = async (snap) => {
+								if (probeStopped || session.incompleteReasons.size || session.signal.aborted) return true;
+								const hit = await probeSelfUnadoptable(snap);
+								if (hit && !probeStopped) markSessionUnadoptable(session, hit.reason, { transient: hit.transient });
+								return !!hit;
+							};
+							stopRoot = () => session.probes.remove(probe);
+							session.onActorWait((signal) => {
+								if (!probeStopped && !session.signal.aborted) return session.probes.watch(tail, probe, signal);
 							});
-						const releaseAdvance = advancing();
+						}
+						const releaseAdvance = this.handoffs.observeRunning(weakKey, work, async () => {
+							const check: LiveProbe = async (prefetchedSnap) => {
+								if (probeStopped || session.signal.aborted || work.signal.aborted) return true;
+								const hit = await probeSelfUnadoptable(prefetchedSnap);
+								if (hit) {
+									failRunningHandoff(hit);
+									return true;
+								}
+								if (session.workspace.sourceChanges?.()?.uncertain) {
+									failRunningHandoff({ reason: "input_changed" });
+									return true;
+								}
+								return false;
+							};
+							if (await check()) return false;
+							if (!probeStopped) stopHandoff ??= session.probes.watch(tail, check);
+							return true;
+						});
 						releaseRunning = () => {
 							probeStopped = true;
-							clearHandoffProbe();
-							if (session.rootProbe === probeSelfUnadoptable) session.rootProbe = undefined;
-							if (!domain && session.rootTrace === tail) session.rootTrace = undefined;
+							stopHandoff?.();
+							stopRoot?.();
 							releaseAdvance();
 						};
 						let launchArgv: readonly [string, ...string[]] | undefined;
@@ -5832,55 +5764,60 @@ function markSessionUnadoptable(
 		});
 	}
 }
-interface LiveAdoptabilityWatch {
-	readonly stop: () => void;
-	readonly trigger: () => void;
-}
-function watchLiveAdoptability(
-	active: () => boolean,
-	probe: () => Promise<boolean>,
-	signal?: AbortSignal,
-	options?: { readonly ignoreForeground?: boolean },
-): LiveAdoptabilityWatch {
-	let stopped = !active();
-	let checking = false;
-	let pendingTrigger = false;
-	const tick = () => {
-		if (stopped || checking || (!options?.ignoreForeground && hasForegroundWork()) || !active()) return;
-		checking = true;
-		pendingTrigger = false;
-		void probe()
-			.then((hit) => {
-				if (hit) stop();
-			})
-			.finally(() => {
-				checking = false;
-				if (pendingTrigger && !stopped) {
-					pendingTrigger = false;
-					tick();
-				}
-			});
-	};
-	const trigger = () => {
-		if (stopped) return;
-		if (checking) {
-			pendingTrigger = true;
-			return;
+type LiveProbe = (snap?: TraceTail) => Promise<boolean>;
+
+// One read per distinct trace, one verdict per probe, independent consumer lifetimes.
+class SessionProbes {
+	private readonly probes = new Map<LiveProbe, { tail: TraceTail; releases: Set<() => void> }>();
+	private timer?: ReturnType<typeof setInterval>;
+	private checking = false;
+
+	watch(tail: TraceTail, probe: LiveProbe, signal?: AbortSignal): () => void {
+		const group = this.probes.get(probe) ?? { tail, releases: new Set<() => void>() };
+		const release = () => {
+			signal?.removeEventListener("abort", release);
+			if (!group.releases.delete(release) || group.releases.size) return;
+			this.probes.delete(probe);
+			if (!this.probes.size) {
+				clearInterval(this.timer);
+				this.timer = undefined;
+			}
+		};
+		if (signal?.aborted) return release;
+		group.releases.add(release);
+		this.probes.set(probe, group);
+		signal?.addEventListener("abort", release, { once: true });
+		if (!this.timer) {
+			this.timer = setInterval(() => void this.tick(), speculativeConfig().nativeBuild.domainPollMs);
+			this.timer.unref();
+			void this.tick();
 		}
-		tick();
-	};
-	const timer = stopped ? undefined : setInterval(tick, speculativeConfig().nativeBuild.domainPollMs);
-	timer?.unref?.();
-	const stop = () => {
-		stopped = true;
-		pendingTrigger = false;
-		if (timer) clearInterval(timer);
-	};
-	if (!stopped) {
-		tick();
-		signal?.addEventListener("abort", stop, { once: true });
+		return release;
 	}
-	return { stop, trigger };
+
+	remove(probe: LiveProbe): void {
+		this.probes.get(probe)?.releases.forEach((release) => release());
+	}
+
+	clear(): void {
+		for (const probe of this.probes.keys()) this.remove(probe);
+	}
+
+	private async tick(): Promise<void> {
+		if (this.checking) return;
+		this.checking = true;
+		try {
+			const reads = new Map<TraceTail, TraceTail | undefined>();
+			for (const [probe, group] of [...this.probes]) {
+				if (!group.releases.size) continue;
+				const { tail } = group;
+				if (!reads.has(tail)) reads.set(tail, await tail.read().catch(() => undefined));
+				if (group.releases.size && await probe(reads.get(tail)) && group.releases.size) this.remove(probe);
+			}
+		} finally {
+			this.checking = false;
+		}
+	}
 }
 function collectWriterDependencyOrigins(writers: readonly SessionWriter[]): Map<string, string> | undefined {
 	let merged: Map<string, string> | undefined;
