@@ -2175,6 +2175,17 @@ export async function findEphemeralSubtreeWrites(
 	}
 	return writtenPaths;
 }
+/** Keep raw operands intact. A symlink may change the meaning of a following '..'. */
+export function workspaceOperand(roots: readonly string[]) {
+	const prefixes = roots.map((root) => root.length > 1 && root.endsWith("/") ? root.slice(0, -1) : root);
+	return (name: string): string | undefined => {
+		for (const root of prefixes) {
+			if (name === root) return "";
+			const prefix = root === "/" ? root : root + "/";
+			if (name.startsWith(prefix)) return name.slice(prefix.length);
+		}
+	};
+}
 export async function observeExecution(
 	source: TraceTail,
 	executable: string,
@@ -2214,10 +2225,7 @@ export async function observeExecution(
 		else if (!diagnostics.has(name)) truncated = true;
 	};
 	const roots = (options.guardFilesystemSemanticsWithin ?? []).map((name) => path.posix.resolve(name));
-	const rootMatchers = roots.map((rootPath) => {
-		const prefix = rootPath.length > 1 && rootPath.endsWith("/") ? rootPath.slice(0, -1) : rootPath;
-		return { prefix, slashPrefix: prefix === "/" ? "/" : `${prefix}/` };
-	});
+	const operand = workspaceOperand(roots);
 	const externalRoots = (options.externalRoots ?? []).map((name) => path.posix.resolve(name));
 	const inExternalRoot = (name: string) => externalRoots.some((rootPath) => containsLogicalPath(rootPath, name));
 	const relative = (name: string) => {
@@ -2231,14 +2239,8 @@ export async function observeExecution(
 		return path.posix.relative(matchedRoot, name);
 	};
 	const rawRelative = (name: string): string | undefined => {
-		for (const { prefix, slashPrefix } of rootMatchers) {
-			if (name === prefix) return inExternalRoot(name) ? undefined : "";
-			if (prefix === "/") {
-				if (name.startsWith("/")) return inExternalRoot(name) ? undefined : name.slice(1);
-			} else if (name.startsWith(slashPrefix)) {
-				return inExternalRoot(name) ? undefined : name.slice(slashPrefix.length);
-			}
-		}
+		const raw = operand(name);
+		if (raw !== undefined) return inExternalRoot(name) ? undefined : raw;
 		if (isNormalizedAbsolutePosix(name)) return undefined;
 		return relative(name);
 	};
@@ -2340,6 +2342,13 @@ export async function observeExecution(
 	const hermeticNet = options.hermeticNetwork ? new HermeticNetworkTracker() : undefined;
 	const opened = new Map<string, string | undefined>();
 	const openedPaths = new Set<string>();
+	const recordOpened = (name: string) => {
+		if (openedPaths.has(name)) return;
+		openedPaths.add(name);
+		// A descriptor can still be read until the owner exits, even across exec.
+		const raw = operand(name);
+		if (raw !== undefined) observedAt.set(raw, Infinity);
+	};
 	const createdDirs = new Set<string>();
 	const createdFiles = new Set<string>();
 	const output: { fd: 1 | 2; data: Buffer }[] = [];
@@ -2465,7 +2474,7 @@ export async function observeExecution(
 				for (const file of record.paths ?? []) {
 					recordObservedFollow(file, true, targetObject ? { targetObject } : {});
 					add(file, "executable");
-					openedPaths.add(file);
+					recordOpened(file);
 				}
 			}
 			continue;
@@ -2661,9 +2670,9 @@ export async function observeExecution(
 					createdFiles.add(key);
 				}
 			}
-			for (const entry of paths ?? []) openedPaths.add(entry);
+			for (const entry of paths ?? []) recordOpened(entry);
 		}
-		if (isExec(name) && ok) for (const target of paths ?? []) openedPaths.add(target);
+		if (isExec(name) && ok) for (const target of paths ?? []) recordOpened(target);
 		if ((name === "pipe" || name === "pipe2" || name === "socketpair") && ok)
 			for (const file of [record.file, record.second]) {
 				const key = endpoint(file);
@@ -3044,14 +3053,18 @@ export async function observeExecution(
 			}
 		}
 	}
-	const touched = new Set(
-		[
-			...external,
-			...(ephemeral ?? []),
-			...[...written].flatMap((name) => roots.map((root) => path.posix.join(root, name))),
-		].flatMap((name) => [name, path.posix.dirname(name)]),
-	);
-	const metadataChanges = [...changed].filter((name) => !touched.has(name)).sort();
+	// Only recorded metadata changes need to be classified against writes.
+	const clearChanged = (name: string) => {
+		changed.delete(name);
+		changed.delete(path.posix.dirname(name));
+	};
+	if (changed.size) for (const name of external) clearChanged(name);
+	if (changed.size && ephemeral) for (const name of ephemeral) clearChanged(name);
+	for (const name of written) {
+		if (!changed.size) break;
+		for (const root of roots) clearChanged(path.posix.join(root, name));
+	}
+	const metadataChanges = [...changed].sort();
 	const relatimeMetadataChanges = metadataChanges.filter((name) => !nonRelatimeChanged.has(name));
 	const metadataPaths: Extract<ObservedProcessPath, { role: "metadata" }>[] = [];
 	for (const { relatimeArmed, ...entry } of metadata.values()) {

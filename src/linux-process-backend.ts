@@ -230,6 +230,7 @@ import {
 	summarizeExecutionInterval,
 	traceTail,
 	UTSNAME_BYTES,
+	workspaceOperand,
 	workspaceWriteRecordKey,
 	writesWithin,
 } from "./execution-observer.ts";
@@ -4325,18 +4326,8 @@ export class LinuxProcessReuseBackend {
 								},
 								() => undefined,
 							);
-							const rootPrefixes = [session.workspace.sandboxRoot, session.sourceRoot].map((root) =>
-								root.length > 1 && root.endsWith("/") ? root.slice(0, -1) : root,
-							);
 							const own = writer!;
-							// Keep raw workspace-relative segments intact so symlink expansion precedes `..` resolution.
-							const named = (target: string): string | undefined => {
-								for (const root of rootPrefixes) {
-									if (target === root) return "";
-									if (target.startsWith(`${root}/`)) return target.slice(root.length + 1);
-								}
-								return undefined;
-							};
+							const named = workspaceOperand([session.workspace.sandboxRoot, session.sourceRoot]);
 							const closedWriterPids = (obs: ExecutionObservation) =>
 								obs.complete &&
 								!obs.taints.some((taint) =>
@@ -4345,7 +4336,6 @@ export class LinuxProcessReuseBackend {
 									? obs.pids
 									: undefined;
 							const buildObservedMap = (observation: ExecutionObservation) => {
-								const openedNames = new Set((observation.opened ?? []).flatMap((target) => named(target) ?? []));
 								const observedMap = new Map<string, WorkspaceObservedAccess>();
 								for (const item of observation.paths) {
 									const name = named(item.path);
@@ -4355,10 +4345,7 @@ export class LinuxProcessReuseBackend {
 										item.role === "metadata" ? item.followSymlinks : item.followSymlinks !== false;
 									// Opened or listed descriptors can keep reading until exit; missing/unbounded records fall back to endedAt.
 									const rawAt = observation.observedAt?.get(name);
-									const at =
-										openedNames.has(name) || isListed || rawAt === undefined || !Number.isFinite(rawAt)
-											? own.endedAt!
-											: rawAt;
+									const at = isListed || rawAt === undefined || !Number.isFinite(rawAt) ? own.endedAt! : rawAt;
 									const entrySensitiveDirMeta =
 										item.role === "metadata" &&
 										(!item.fields ||
@@ -6239,23 +6226,34 @@ function nativeIntervalEffects(observation: ExecutionObservation, unsealedWrites
 }
 async function checkObservedMetadataChanges(
 	observations: readonly ExecutionObservation[],
-	selfOpenedOrListed: ReadonlySet<string>,
 	taints: Set<ProvenanceTaint>,
 	recordIncomplete: (reason: string) => void,
 	options?: {
+		readonly projection?: ExecutionPathProjection;
 		readonly allowRelatimeTarget?: (resolvedTarget: string) => Promise<boolean>;
 		readonly allowVanishedTarget?: (target: string) => Promise<boolean>;
 	},
-): Promise<Set<string>> {
-	const relatimeChanges = new Set(observations.flatMap((part) => part.relatimeMetadataChanges ?? []));
-	const nonRelatimeChanges = new Set(
-		observations.flatMap((part) => {
-			const rt = new Set(part.relatimeMetadataChanges ?? []);
-			return (part.metadataChanges ?? []).filter((name) => !rt.has(name));
-		}),
-	);
-	const relatimeOnlyTargets = new Set<string>();
-	for (const target of observations.flatMap((part) => part.metadataChanges ?? [])) {
+): Promise<(target: string) => boolean> {
+	const changes = new Map<string, boolean>();
+	let opened: Set<string> | undefined;
+	const selfAccess = (target: string) => {
+		if (!opened) {
+			opened = new Set();
+			const project = (name: string) => options?.projection?.toLogical(name) ?? path.resolve(name);
+			for (const part of observations) {
+				for (const path of part.opened ?? []) opened.add(project(path));
+				for (const input of part.paths)
+					if (input.role !== "metadata" && input.listed) opened.add(project(input.path));
+			}
+		}
+		return opened.has(target);
+	};
+	for (const part of observations) {
+		const rt = new Set(part.relatimeMetadataChanges);
+		for (const name of part.metadataChanges ?? []) changes.set(name, rt.has(name) && changes.get(name) !== false);
+	}
+	const allowed = new Set<string>();
+	for (const [target, relatime] of changes) {
 		const resolvedTarget = path.resolve(target);
 		const special = classifyObservedSpecialPath(resolvedTarget);
 		if (special) {
@@ -6263,15 +6261,12 @@ async function checkObservedMetadataChanges(
 			continue;
 		}
 		if (
-			relatimeChanges.has(target) &&
-			!nonRelatimeChanges.has(target) &&
-			(selfOpenedOrListed.has(target) ||
-				selfOpenedOrListed.has(resolvedTarget) ||
-				Boolean(await options?.allowRelatimeTarget?.(resolvedTarget)))
+			relatime &&
+			(selfAccess(target) || selfAccess(resolvedTarget) || Boolean(await options?.allowRelatimeTarget?.(resolvedTarget)))
 		) {
 			taints.add("clock");
-			relatimeOnlyTargets.add(target);
-			relatimeOnlyTargets.add(resolvedTarget);
+			allowed.add(target);
+			allowed.add(resolvedTarget);
 			continue;
 		}
 		if (!(await options?.allowVanishedTarget?.(target))) {
@@ -6279,7 +6274,7 @@ async function checkObservedMetadataChanges(
 			recordIncomplete(`metadata_changed:${target}`);
 		}
 	}
-	return relatimeOnlyTargets;
+	return (target) => allowed.has(target) || selfAccess(target);
 }
 type DependencyCaptureEnv =
 	| {
@@ -6396,7 +6391,6 @@ async function captureDependencies(
 	const hostInput = async (target: string, _ancestor?: boolean) => (await walkInputWithChain(target))?.entry;
 	const observed = observations.flatMap((part) => part.paths);
 	const locks = observations.flatMap((part) => part.locks ?? []);
-	const written = observations.flatMap((part) => part.written ?? []);
 	// Original versions belong to the transaction; a later pathname is never its input source.
 	const captureBefore = sharedWalk(
 		async ([relative, listed]: readonly [string, boolean]) => {
@@ -6415,8 +6409,16 @@ async function captureDependencies(
 			: captureBefore([relative, listed]);
 	};
 	// A name it created itself depends only on having been free, not on everything else its directory held.
-	const created = new Set(written.map((name) => path.resolve(session.workspace.sandboxRoot, name)));
-	const parentWrites = new Set([...created].map((name) => path.dirname(name)));
+	const created = new Set<string>();
+	const parentWrites = new Set<string>();
+	for (const part of observations) {
+		for (const name of part.written ?? []) {
+			const raw = session.workspace.sandboxRoot + "/" + name;
+			const target = isNormalizedAbsolutePosix(raw) ? raw : path.resolve(session.workspace.sandboxRoot, name);
+			created.add(target);
+			parentWrites.add(path.dirname(target));
+		}
+	}
 	const exclusions = (target: string) =>
 		path.resolve(target) === path.resolve(session.workspace.sandboxRoot)
 			? session.workspace.observationExcludes
@@ -6511,22 +6513,6 @@ async function captureDependencies(
 		add(dependency, reason);
 		if (dependency) hostBacked.add(dynamicDependencyIdentity(dependency));
 	};
-	// Rebase owned inputs; metadata survives unless its private object vanished within this transaction.
-	const selfOpenedOrListed = new Set<string>();
-	const recordSelfOpened = (raw: string) => {
-		const normalized = path.resolve(raw);
-		selfOpenedOrListed.add(
-			session.projection.isWorkspacePhysical(normalized)
-				? session.projection.toLogical(normalized)
-				: normalized,
-		);
-	};
-	for (const observation of observations) {
-		for (const target of observation.opened ?? []) recordSelfOpened(target);
-		for (const input of observation.paths) {
-			if (input.role !== "metadata" && input.listed) recordSelfOpened(input.path);
-		}
-	}
 	const changed = new Set(effects.effects.map((effect) => effect.logicalPath));
 	const changedParents = new Set<string>();
 	for (const target of changed) {
@@ -6576,7 +6562,8 @@ async function captureDependencies(
 		external.before.get(target)?.kind === "absence" &&
 		!retainedExternal.has(target) &&
 		(await privateObjectUnmoved(target));
-	const relatimeOnlyTargets = await checkObservedMetadataChanges(observations, selfOpenedOrListed, taints, recordIncomplete, {
+	const selfAccess = await checkObservedMetadataChanges(observations, taints, recordIncomplete, {
+		projection: session.projection,
 		allowRelatimeTarget: async (resolvedTarget) =>
 			!pathContains(session.sourceRoot, resolvedTarget) && (await hostInput(resolvedTarget)) !== undefined,
 		allowVanishedTarget: vanishedPrivateObject,
@@ -6612,7 +6599,7 @@ async function captureDependencies(
 		observedNonAtimeDigest?: Sha256Digest,
 		observedRelatimeArmed?: boolean,
 	): Extract<DynamicDependency, { kind: "metadata" }> => {
-		if (!selfOpenedOrListed.has(dep.path) && !relatimeOnlyTargets.has(dep.path)) return dep;
+		if (!selfAccess(dep.path)) return dep;
 		const fields = dep.fields ?? FILESYSTEM_OBSERVATION_FIELDS;
 		if (!fields.includes("atimeNs")) return dep;
 		const nonAtimeFields = fields.filter((field) => field !== "atimeNs");
@@ -6640,7 +6627,7 @@ async function captureDependencies(
 		observedRelatimeArmed?: boolean,
 	) => {
 		if (
-			(!selfOpenedOrListed.has(dep.path) && !relatimeOnlyTargets.has(dep.path)) ||
+			!selfAccess(dep.path) ||
 			!(dep.fields ?? FILESYSTEM_OBSERVATION_FIELDS).includes("atimeNs")
 		)
 			return dep;
@@ -6830,7 +6817,7 @@ async function captureDependencies(
 					const fields = dependency.fields ?? FILESYSTEM_OBSERVATION_FIELDS;
 					if (
 						!fields.includes("atimeNs") ||
-						(!selfOpenedOrListed.has(dependency.path) && !relatimeOnlyTargets.has(dependency.path))
+						!selfAccess(dependency.path)
 					) {
 						noteOrigin(dependency, !fields.includes("atimeNs") ? "observer_non_atime" : "traced");
 						return { dep: dependency, host: false };
@@ -7046,16 +7033,7 @@ async function captureDependencies(
 	}
 	const pending = [...observed];
 	if (resolvedTargets?.size) {
-		const rootPrefixes = [session.workspace.sandboxRoot, session.sourceRoot].map((root) =>
-			root.length > 1 && root.endsWith("/") ? root.slice(0, -1) : root,
-		);
-		const rawRelOf = (target: string): string | undefined => {
-			for (const root of rootPrefixes) {
-				if (target === root) return "";
-				if (target.startsWith(`${root}/`)) return target.slice(root.length + 1);
-			}
-			return undefined;
-		};
+		const rawRelOf = workspaceOperand([session.workspace.sandboxRoot, session.sourceRoot]);
 		const toLogical = (rel: string) => (rel ? path.posix.join(session.sourceRoot, rel) : session.sourceRoot);
 		const seenLookups = new Set<string>();
 		const matchedRaw = new Set<string>();
@@ -7161,7 +7139,7 @@ async function captureDependencies(
 					input.digest === dependency.digest &&
 					atimeNs !== undefined &&
 					nonAtimeDigest !== undefined &&
-					(selfOpenedOrListed.has(input.path) || relatimeOnlyTargets.has(input.path))
+					selfAccess(input.path)
 				) {
 					const depPhysical = session.projection.toPhysical(input.path);
 					const rel = depPhysical && relativeFilesystemPath(beforeView.root, depPhysical);
@@ -7672,17 +7650,8 @@ export async function observeWorkspaceWrites(
 	// Both Date.now() and epoch+hrtime trace timestamps are floored to 1 ms quantization against wall time.
 	const fromBound = input.from - 1;
 	const untilBound = input.until + 1;
-	const rootPrefixes = [workspace.sandboxRoot, workspace.sourceRoot].map((root) =>
-		root.length > 1 && root.endsWith("/") ? root.slice(0, -1) : root,
-	);
-	const toWorkspaceRelative = (rawTarget: string): string | undefined => {
-		const trimmed = rawTarget.length > 1 && rawTarget.endsWith("/") ? rawTarget.slice(0, -1) : rawTarget;
-		for (const root of rootPrefixes) {
-			if (trimmed === root) return "";
-			if (trimmed.startsWith(`${root}/`)) return trimmed.slice(root.length + 1);
-		}
-		return undefined;
-	};
+	const operand = workspaceOperand([workspace.sandboxRoot, workspace.sourceRoot]);
+	const toWorkspaceRelative = (raw: string) => operand(raw.length > 1 && raw.endsWith("/") ? raw.slice(0, -1) : raw);
 	const completed = completedClosedPids(writers, fromBound);
 	const workspaceWrites: (WorkspaceWriteRecord & { readonly at: number })[] = [];
 	for (const other of writers) {
@@ -8585,12 +8554,7 @@ async function captureNativeDependencies(
 				return pending;
 			},
 		});
-		const selfOpenedOrListed = new Set<string>();
-		for (const part of observations) {
-			for (const target of part.opened ?? []) selfOpenedOrListed.add(path.resolve(target));
-			for (const input of part.paths) if (input.role !== "metadata" && input.listed) selfOpenedOrListed.add(path.resolve(input.path));
-		}
-		await checkObservedMetadataChanges(observations, selfOpenedOrListed, taints, (r) => incompleteReasons.add(r));
+		await checkObservedMetadataChanges(observations, taints, (r) => incompleteReasons.add(r));
 		for (const port of new Set(observations.flatMap((part) => part.hermeticFixedPorts ?? [])))
 			add({ kind: "free_port", path: `/proc/net/port/${port}`, port });
 		const seenInputs = new Set<string>();
