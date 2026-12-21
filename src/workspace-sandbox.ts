@@ -163,7 +163,7 @@ import {
 	type ToolFilesystemOperations,
 } from "./resource-version.ts";
 import { ProvenanceCertificateStore } from "./reuse-store.ts";
-import { LeaseScope, RuntimeLifecycleLane, waitForCompletion } from "./runtime-lifecycle.ts";
+import { LeaseScope, PendingTasks, RuntimeLifecycleLane, waitForCompletion } from "./runtime-lifecycle.ts";
 import type { ResourceValidation } from "./settlement.ts";
 interface WorkspaceEntryChange {
 	readonly changeDigest: string;
@@ -2642,17 +2642,15 @@ interface SourceBaselineEntry {
 	readonly pendingWrites: Set<string>;
 	readonly thinkfsGeneration?: ThinkfsBaselineGeneration;
 	readonly thinkfsProofCache?: ThinkfsBaselineProofCache;
-	readonly mounts: BaselineMountPool;
+	stagedMount?: BaselineMountTask;
 	readonly pools: readonly ContentChunkPool[];
 	readonly release: () => Promise<void>;
 }
 interface BaselineMountLease {
-	readonly driver: "overlayfs" | "thinkfs";
-	readonly versions: ResourceVersionManager;
 	readonly cursor: ResourceVersionToken;
 	readonly base: NonNullable<Awaited<ReturnType<WorkspaceSandboxService["mountLiveOverlayBase"]>>>;
 	readonly leases: LeaseScope;
-	readonly finalized?: {
+	finalized?: {
 		readonly result: NonNullable<Awaited<ReturnType<WorkspaceSandboxService["finalizeLiveOverlay"]>>>;
 		readonly native: boolean;
 		readonly atSec: bigint;
@@ -2661,11 +2659,10 @@ interface BaselineMountLease {
 		readonly armedShield?: ReadonlyMap<string, readonly [string, bigint]>;
 	};
 }
-interface BaselineMountPool {
-	readonly ready: BaselineMountLease[];
-	readonly inFlight: Set<Promise<void>>;
-	controller?: AbortController;
-	readonly invalidate: () => Promise<void>;
+interface BaselineMountTask {
+	readonly driver: "overlayfs" | "thinkfs";
+	readonly task: PromotableTask<BaselineMountLease | undefined>;
+	readonly discard: () => Promise<void>;
 }
 const LINUX_O_NOATIME =
 	(fsConstants as Record<string, number | undefined>).O_NOATIME ??
@@ -2709,7 +2706,7 @@ export class WorkspaceSandboxService {
 	private nextBaselineId = 0;
 	private knownWriteSeq = 0;
 	private readonly baselineWarmups = new Map<string, PromotableTask<SourceBaselineEntry | undefined>>();
-	private readonly stagingTasks = new Set<Promise<void>>();
+	private readonly stagingTasks = new PendingTasks();
 	private readonly liveOverlayOptions = new Map<string, LiveOverlayMountOptions>();
 	private baseline?: {
 		readonly pool: ContentChunkPool;
@@ -2808,7 +2805,7 @@ export class WorkspaceSandboxService {
 		}
 		if (recorded) {
 			this.knownWriteSeq++;
-			void cached?.mounts.invalidate();
+			if (cached) void this.invalidateMount(cached);
 		}
 	}
 	/** Warm the reusable Linux directory watcher and any configured live overlay pool ahead of capture. */
@@ -2831,7 +2828,7 @@ export class WorkspaceSandboxService {
 		if (this.liveOverlayOptions.has(watchKey)) {
 			if (this.sourceBaselines.has(watchKey)) this.warmBaselineMounts(sourceRoot, watchKey);
 			else
-				this.trackBackground(
+				this.stagingTasks.track(
 					this.warmLiveOverlayBaseline(sourceRoot).promise.then(() => this.warmBaselineMounts(sourceRoot, watchKey)),
 				);
 		}
@@ -2897,11 +2894,8 @@ export class WorkspaceSandboxService {
 			const sourceBaselines = [...this.sourceBaselines.values()];
 			this.sourceBaselines.clear();
 			this.baselineWarmups.clear();
-			for (const entry of sourceBaselines) entry.mounts.controller?.abort();
-			await Promise.allSettled([
-				...sourceBaselines.map((entry) => entry.release()),
-				...this.stagingTasks,
-			]);
+			await Promise.allSettled(sourceBaselines.map((entry) => entry.release()));
+			await this.stagingTasks.drain();
 			await this.atimeShieldPool.dispose();
 			this.setOversize(undefined);
 			for (const watcher of this.watchers.values()) watcher.close();
@@ -4384,13 +4378,6 @@ export class WorkspaceSandboxService {
 			await releaseParent();
 		}
 	}
-	private trackBackground(task: Promise<unknown>): void {
-		const tracked = task.then(() => undefined, () => undefined);
-		this.stagingTasks.add(tracked);
-		void tracked.finally(() => {
-			this.stagingTasks.delete(tracked);
-		});
-	}
 	private sharedAtimeShield(
 		sourceRoot: string,
 		baseline: SourceBaselineEntry,
@@ -4461,7 +4448,7 @@ export class WorkspaceSandboxService {
 					signal,
 				}),
 				(mount) => {
-					this.trackBackground(mount.close());
+					this.stagingTasks.track(mount.close());
 				},
 			);
 		} else {
@@ -4544,8 +4531,7 @@ export class WorkspaceSandboxService {
 		native: boolean,
 		signal?: AbortSignal,
 		cursorClean = false,
-		knownSourceStats?: ReadonlyMap<string, BigIntStats>,
-		observedAtimes?: Map<string, BigIntStats>,
+		armedSrc?: Map<string, bigint>,
 	) {
 		const thinkfsPhysical = base.overlay.driver === "thinkfs";
 		const liveOverlayCache =
@@ -4574,11 +4560,11 @@ export class WorkspaceSandboxService {
 			base.atimeShield,
 			(rel, liveStat) => {
 				refreshLiveOverlayAtime(input.original, liveOverlayCache, rel, liveStat, input.captured.snapshot);
-				observedAtimes?.set(rel, liveStat);
+				if (armedSrc?.has(rel)) armedSrc.set(rel, liveStat.atimeNs);
 			},
 			cursorClean,
 			base.primedDirs,
-			knownSourceStats,
+			armedSrc,
 		);
 		if (signal?.aborted) return undefined;
 		const metadata = await preserveLiveOverlayMetadata(
@@ -4657,20 +4643,6 @@ export class WorkspaceSandboxService {
 		const delta = versions.changesSince(baseline.baselineCursor);
 		return !delta.uncertain && delta.paths.length === 0;
 	}
-	private isRootFinalizedFresh(
-		finalized: BaselineMountLease["finalized"],
-		nowSec: bigint,
-		rootAtimeNs: bigint | undefined,
-		native = true,
-	): boolean {
-		return Boolean(
-			finalized &&
-				finalized.native === native &&
-				nowSec - finalized.atSec < RELATIME_SAFETY_MARGIN_SECONDS &&
-				rootAtimeNs !== undefined &&
-				rootAtimeNs === finalized.rootAtimeNs,
-		);
-	}
 	private async isMountFinalizedFresh(
 		sourceRoot: string,
 		baseline: SourceBaselineEntry,
@@ -4685,11 +4657,18 @@ export class WorkspaceSandboxService {
 		} catch {
 			return false;
 		}
-		if (!this.isRootFinalizedFresh(finalized, nowSec, rootAtimeNs, native)) return false;
-		if (finalized!.armedSrc?.size) {
+		if (
+			!finalized ||
+			finalized.native !== native ||
+			nowSec < finalized.atSec ||
+			nowSec - finalized.atSec >= RELATIME_SAFETY_MARGIN_SECONDS ||
+			rootAtimeNs !== finalized.rootAtimeNs
+		)
+			return false;
+		if (finalized.armedSrc?.size) {
 			const rootPrefix = sourceRoot.endsWith(path.sep) ? sourceRoot : `${sourceRoot}${path.sep}`;
 			const slice = createEventLoopSlice(signal);
-			for (const [rel, expectedAtime] of finalized!.armedSrc) {
+			for (const [rel, expectedAtime] of finalized.armedSrc) {
 				const yieldPromise = slice();
 				if (yieldPromise) await yieldPromise;
 				let curSrc: BigIntStats;
@@ -4705,9 +4684,9 @@ export class WorkspaceSandboxService {
 				}
 			}
 		}
-		if (finalized!.armedShield?.size) {
+		if (finalized.armedShield?.size) {
 			const slice = createEventLoopSlice(signal);
-			for (const [, [shieldPath, expectedAtime]] of finalized!.armedShield) {
+			for (const [, [shieldPath, expectedAtime]] of finalized.armedShield) {
 				const yieldPromise = slice();
 				if (yieldPromise) await yieldPromise;
 				if (lstatSync(shieldPath, { bigint: true }).atimeNs !== expectedAtime) return false;
@@ -4718,159 +4697,111 @@ export class WorkspaceSandboxService {
 	private warmBaselineMounts(sourceRoot: string, watchKey: string): void {
 		if (process.platform !== "linux" || this.lifetime.sealed) return;
 		const baseline = this.sourceBaselines.get(watchKey);
-		const overlayOpts = this.liveOverlayOptions.get(watchKey);
+		const options = this.liveOverlayOptions.get(watchKey);
+		const versions = this.watchers.get(watchKey);
 		if (
-			!baseline ||
-			!overlayOpts ||
-			!baseline.liveOverlayCache ||
+			!baseline?.liveOverlayCache ||
 			!baseline.captured.snapshot.complete ||
-			!baseline.baselineCursor?.watching
+			!options ||
+			!versions ||
+			!baseline.baselineCursor?.watching ||
+			baseline.baselineCursor.manager !== versions
 		)
 			return;
-		const refreshIfStale = (versions: ResourceVersionManager | undefined): boolean => {
-			if (!versions || baseline.baselineCursor?.manager !== versions) return false;
-			if (this.isLiveBaselineClean(watchKey, baseline, versions)) return false;
-			void baseline.mounts.invalidate();
+		if (!this.isLiveBaselineClean(watchKey, baseline, versions)) {
+			void this.invalidateMount(baseline);
 			if (!this.baselineWarmups.has(watchKey))
-				this.trackBackground(
+				this.stagingTasks.track(
 					this.warmLiveOverlayBaseline(sourceRoot, true).promise.then(() => {
 						if (this.sourceBaselines.get(watchKey) !== baseline && !this.lifetime.sealed)
 							setImmediate(() => this.warmBaselineMounts(sourceRoot, watchKey));
 					}),
 				);
-			return true;
-		};
-		const watched = this.watchers.get(watchKey);
-		if (refreshIfStale(watched)) return;
-		const pool = baseline.mounts;
-		const driver = overlayOpts.driver ?? "overlayfs";
-		if (pool.ready.length) {
-			const nowSec = BigInt(Math.floor(Date.now() / 1000));
-			let curRootAtimeNs: bigint | undefined;
-			try {
-				curRootAtimeNs = lstatSync(sourceRoot, { bigint: true }).atimeNs;
-			} catch {
-				curRootAtimeNs = undefined;
-			}
-			const baselineClean = this.isLiveBaselineClean(watchKey, baseline, watched);
-			const kept: BaselineMountLease[] = [];
-			for (const lease of pool.ready) {
-				const delta = lease.cursor.watching ? lease.versions.changesSince(lease.cursor) : undefined;
-				const clean =
-					baselineClean &&
-					lease.versions === watched &&
-					lease.driver === driver &&
-					delta !== undefined &&
-					!delta.uncertain &&
-					delta.paths.length === 0 &&
-					this.isRootFinalizedFresh(lease.finalized, nowSec, curRootAtimeNs);
-				if (clean) kept.push(lease);
-				else this.trackBackground(lease.leases.dispose());
-			}
-			pool.ready.splice(0, pool.ready.length, ...kept);
+			return;
 		}
-		const maxStaged = driver === "thinkfs" ? 1 : SANDBOX_MAX_BASELINES;
-		const maxStagers = Math.min(2, maxStaged);
-		if (pool.inFlight.size >= maxStagers || pool.ready.length + pool.inFlight.size >= maxStaged) return;
-		if (!pool.controller || pool.controller.signal.aborted) pool.controller = new AbortController();
-		const signal = pool.controller.signal;
-		while (pool.inFlight.size < maxStagers && pool.ready.length + pool.inFlight.size < maxStaged) {
-			let stored = false;
-			const task = (async () => {
-				const stagedLeases = new LeaseScope();
-				try {
-					if (signal.aborted || this.lifetime.sealed || this.sourceBaselines.get(watchKey) !== baseline) return;
-					const versions = this.getWatcher(sourceRoot);
-					if (baseline.baselineCursor?.manager !== versions || refreshIfStale(versions)) return;
-					const cursor = await versions.observeChanges();
-					stagedLeases.adopt(cursor, (item) => item.release());
-					if (!cursor.watching || signal.aborted || this.lifetime.sealed) return;
-					const stagedGen = baseline.thinkfsGeneration?.retain();
-					if (stagedGen) stagedLeases.defer(() => stagedGen.release());
-					const base = await this.mountLiveOverlayBase(
-						sourceRoot,
-						{ captured: baseline.captured, original: baseline.original, baseline, thinkfsGeneration: stagedGen },
-						overlayOpts,
-						stagedLeases,
-						signal,
-					);
-					if (!base || signal.aborted || this.lifetime.sealed || this.sourceBaselines.get(watchKey) !== baseline) return;
-					const beforeRootAtimeNs = lstatSync(sourceRoot, { bigint: true }).atimeNs;
-					const policies = readOverlayAtimePolicies(sourceRoot, base.atimeShield?.roots[0]);
-					const beforeSec = BigInt(Math.floor(Date.now() / 1000));
-					const beforeSrcStats = new Map<string, BigIntStats>();
-					const armedSrc = new Map<string, bigint>();
-					let armedShield: Map<string, readonly [string, bigint]> | undefined;
-					await refreshArmedSourceAtimes(
-						sourceRoot,
-						baseline.original,
-						policies,
-						beforeSec,
-						signal,
-						undefined,
-						(rel, curSrc) => refreshLiveOverlayAtime(baseline.original, baseline.liveOverlayCache, rel, curSrc, baseline.captured.snapshot),
-						undefined,
-						armedSrc,
-						beforeSrcStats,
-					);
-					if (base.atimeShield?.entries.size) {
-						armedShield = new Map();
-						for (const [rel, entry] of base.atimeShield.entries) {
-							const shieldPolicy = entry.isDir ? policies.shieldDir : policies.shieldFile;
-							if (entry.shieldPath && !isRelatimeDisarmed(entry.shieldStat, shieldPolicy, beforeSec))
-								armedShield.set(rel, [entry.shieldPath, entry.shieldStat.atimeNs]);
-						}
+		if (baseline.stagedMount) return;
+		const controller = new AbortController();
+		const task: PromotableTask<BaselineMountLease | undefined> = createPromotableTask(() =>
+			this.openBaselineMount(sourceRoot, watchKey, versions, baseline, options, controller.signal, () =>
+				baseline.stagedMount?.task === task,
+			),
+		);
+		const discard = () => {
+			controller.abort();
+			const closing = task.promise.then((lease) => lease?.leases.dispose()).catch(() => {});
+			this.stagingTasks.track(closing);
+			return closing;
+		};
+		baseline.stagedMount = { driver: options.driver ?? "overlayfs", task, discard };
+		this.stagingTasks.track(
+			task.promise.catch(() => undefined).then((lease) => {
+				if (!lease && baseline.stagedMount?.task === task) baseline.stagedMount = undefined;
+			}),
+		);
+	}
+	private invalidateMount(baseline: SourceBaselineEntry): Promise<void> {
+		const staged = baseline.stagedMount;
+		baseline.stagedMount = undefined;
+		return staged?.discard() ?? Promise.resolve();
+	}
+	/** A writable mount belongs to exactly one consumer, even while its creation is still in flight. */
+	private async openBaselineMount(
+		sourceRoot: string,
+		watchKey: string,
+		versions: ResourceVersionManager,
+		baseline: SourceBaselineEntry,
+		options: LiveOverlayMountOptions,
+		signal?: AbortSignal,
+		unclaimed?: () => boolean,
+	): Promise<BaselineMountLease | undefined> {
+		const cursor = baseline.baselineCursor && versions.cloneObservationCursor(baseline.baselineCursor);
+		if (!cursor) return;
+		const leases = new LeaseScope();
+		leases.adopt(cursor, (item) => item.release());
+		let transferred = false;
+		try {
+			const generation = baseline.thinkfsGeneration?.retain();
+			if (generation) leases.defer(() => generation.release());
+			const base = await this.mountLiveOverlayBase(
+				sourceRoot,
+				{ captured: baseline.captured, original: baseline.original, baseline, thinkfsGeneration: generation },
+				options,
+				leases,
+				signal,
+			);
+			if (!base || signal?.aborted || !this.isLiveBaselineClean(watchKey, baseline, versions)) return;
+			const lease: BaselineMountLease = { cursor, base, leases };
+			if (unclaimed?.() && baseline.liveOverlayCache) {
+				const beforeRootAtimeNs = lstatSync(sourceRoot, { bigint: true }).atimeNs;
+				const beforeSec = BigInt(Math.floor(Date.now() / 1000));
+				const armedSrc = new Map<string, bigint>();
+				let armedShield: Map<string, readonly [string, bigint]> | undefined;
+				if (base.atimeShield?.entries.size) {
+					const policies = readOverlayAtimePolicies(sourceRoot, base.atimeShield.roots[0]);
+					armedShield = new Map();
+					for (const [rel, entry] of base.atimeShield.entries) {
+						const shieldPolicy = entry.isDir ? policies.shieldDir : policies.shieldFile;
+						if (entry.shieldPath && !isRelatimeDisarmed(entry.shieldStat, shieldPolicy, beforeSec))
+							armedShield.set(rel, [entry.shieldPath, entry.shieldStat.atimeNs]);
 					}
-					const observedAtimes = new Map<string, BigIntStats>();
-					const result = await this.finalizeLiveOverlay(
-						sourceRoot,
-						base,
-						{ captured: baseline.captured, original: baseline.original, liveOverlayCache: baseline.liveOverlayCache!, baseline },
-						true,
-						signal,
-						true,
-						beforeSrcStats,
-						observedAtimes,
-					);
-					const postDelta = versions.changesSince(cursor);
-					if (
-						!result ||
-						signal.aborted ||
-						this.lifetime.sealed ||
-						!this.isLiveBaselineClean(watchKey, baseline, versions) ||
-						postDelta.uncertain ||
-						postDelta.paths.length > 0 ||
-						pool.ready.length >= maxStaged
-					)
-						return;
-					const rootAtimeNs = lstatSync(sourceRoot, { bigint: true }).atimeNs;
-					let finalized: BaselineMountLease["finalized"];
-					if (rootAtimeNs === beforeRootAtimeNs) {
-						if (armedSrc.size && observedAtimes.size)
-							updateArmedAtimes(armedSrc, observedAtimes, policies, BigInt(Math.floor(Date.now() / 1000)));
-						finalized = { result, native: true, atSec: beforeSec, rootAtimeNs, armedSrc, armedShield };
-					}
-					pool.ready.push({ driver, versions, cursor, base, leases: stagedLeases, finalized });
-					stored = true;
-				} catch {
-					// Best-effort background warmup; foreground mount remains authoritative.
-				} finally {
-					if (!stored) await stagedLeases.dispose().catch(() => {});
 				}
-			})();
-			const tracked = task.finally(() => {
-				pool.inFlight.delete(tracked);
-				if (
-					stored &&
-					!signal.aborted &&
-					!this.lifetime.sealed &&
-					this.sourceBaselines.get(watchKey) === baseline &&
-					pool.ready.length < maxStaged
-				)
-					setImmediate(() => this.warmBaselineMounts(sourceRoot, watchKey));
-			});
-			pool.inFlight.add(tracked);
-			this.trackBackground(tracked);
+				const result = await this.finalizeLiveOverlay(
+					sourceRoot,
+					base,
+					{ captured: baseline.captured, original: baseline.original, liveOverlayCache: baseline.liveOverlayCache, baseline },
+					true,
+					signal,
+					true,
+					armedSrc,
+				);
+				const rootAtimeNs = lstatSync(sourceRoot, { bigint: true }).atimeNs;
+				if (result && beforeRootAtimeNs === rootAtimeNs)
+					lease.finalized = { result, native: true, atSec: beforeSec, rootAtimeNs, armedSrc, armedShield };
+			}
+			transferred = true;
+			return lease;
+		} finally {
+			if (!transferred) await leases.dispose().catch(() => {});
 		}
 	}
 	private async acquireLiveOverlayMount(
@@ -4879,7 +4810,6 @@ export class WorkspaceSandboxService {
 		versions: ResourceVersionManager,
 		baseline: SourceBaselineEntry,
 		liveOverlayCache: LiveOverlayBaselineCache,
-		thinkfsGeneration: ThinkfsBaselineGeneration | undefined,
 		overlayOpts: LiveOverlayMountOptions,
 		native: boolean,
 		signal?: AbortSignal,
@@ -4892,76 +4822,46 @@ export class WorkspaceSandboxService {
 		| { readonly kind: "baseline_changed" }
 		| undefined
 	> {
-		const driver = overlayOpts.driver ?? "overlayfs";
-		const stillFresh = () => this.isLiveBaselineClean(watchKey, baseline, versions);
-		const isLeaseClean = (lease: BaselineMountLease) => {
-			if (!stillFresh()) return false;
-			const delta = versions.changesSince(lease.cursor);
-			return !delta.uncertain && delta.paths.length === 0;
-		};
-		// Synchronously claim at most one already-ready eligible lease so foreground never chases background refills.
+		const staged = baseline.stagedMount;
+		baseline.stagedMount = undefined;
 		let claimed: BaselineMountLease | undefined;
-		while (!claimed && baseline.mounts.ready.length) {
-			const candidate = baseline.mounts.ready.shift()!;
-			if (candidate.driver === driver && candidate.versions === versions && candidate.cursor.watching) {
-				claimed = candidate;
-			} else {
-				this.trackBackground(candidate.leases.dispose());
-			}
-		}
-		if (claimed) {
-			setImmediate(() => this.warmBaselineMounts(sourceRoot, watchKey));
-			if (!isLeaseClean(claimed)) {
-				this.trackBackground(claimed.leases.dispose());
-				return { kind: "baseline_changed" };
-			}
+		if (staged && staged.driver === (overlayOpts.driver ?? "overlayfs")) {
 			try {
-				if (!signal?.aborted) {
-					const curOvl = await lstat(claimed.base.overlay.root, { bigint: true });
-					if (curOvl.dev === claimed.base.overlayRootStat.dev && curOvl.ino === claimed.base.overlayRootStat.ino) {
-						const fresh = await this.isMountFinalizedFresh(sourceRoot, baseline, claimed.finalized, native, signal);
-						if (!isLeaseClean(claimed)) {
-							this.trackBackground(claimed.leases.dispose());
-							return { kind: "baseline_changed" };
-						}
-						if (fresh && claimed.finalized?.result.metadata.freeze()) {
-							return { kind: "mounted", mounted: claimed.finalized.result, leases: claimed.leases.move() };
-						}
-						const rebuilt = await this.finalizeLiveOverlay(
-							sourceRoot,
-							claimed.base,
-							{ captured: baseline.captured, original: baseline.original, liveOverlayCache, baseline },
-							native,
-							signal,
-							true,
-						);
-						if (!isLeaseClean(claimed)) {
-							this.trackBackground(claimed.leases.dispose());
-							return { kind: "baseline_changed" };
-						}
-						if (rebuilt && rebuilt.metadata.freeze()) {
-							return { kind: "mounted", mounted: rebuilt, leases: claimed.leases.move() };
-						}
-					}
-				}
+				claimed = await staged.task.join(signal);
 			} catch {
-				// Release unusable lease and fall straight through to foreground mount.
+				void staged.discard();
+				signal?.throwIfAborted();
 			}
-			this.trackBackground(claimed.leases.dispose());
-		}
-		if (!stillFresh() || signal?.aborted) return undefined;
-		const foregroundLeases = new LeaseScope();
-		let handoff: LeaseScope | undefined;
+		} else if (staged) void staged.discard();
+		if (!claimed && !this.isLiveBaselineClean(watchKey, baseline, versions)) return { kind: "baseline_changed" };
+		claimed ??= await this.openBaselineMount(sourceRoot, watchKey, versions, baseline, overlayOpts, signal);
+		if (!claimed) return;
+		const { base, cursor, finalized, leases } = claimed;
+		let transferred = false;
 		try {
-			const input = { captured: baseline.captured, original: baseline.original, liveOverlayCache, baseline, thinkfsGeneration };
-			const base = await this.mountLiveOverlayBase(sourceRoot, input, overlayOpts, foregroundLeases, signal);
-			if (!base || signal?.aborted) return undefined;
-			const finalized = await this.finalizeLiveOverlay(sourceRoot, base, input, native, signal, true);
-			if (!finalized || !stillFresh() || !finalized.metadata.freeze()) return undefined;
-			handoff = foregroundLeases.move();
-			return { kind: "mounted", mounted: finalized, leases: handoff };
+			signal?.throwIfAborted();
+			const clean = () => {
+				if (!this.isLiveBaselineClean(watchKey, baseline, versions)) return false;
+				const delta = versions.changesSince(cursor);
+				return !delta.uncertain && !delta.paths.length;
+			};
+			if (!clean()) return { kind: "baseline_changed" };
+			if (staged) {
+				const root = await lstat(base.overlay.root, { bigint: true }).catch(() => undefined);
+				if (!root || root.dev !== base.overlayRootStat.dev || root.ino !== base.overlayRootStat.ino) return;
+			}
+			const fresh = finalized && (await this.isMountFinalizedFresh(sourceRoot, baseline, finalized, native, signal));
+			if (!clean()) return { kind: "baseline_changed" };
+			const input = { captured: baseline.captured, original: baseline.original, liveOverlayCache, baseline };
+			let mounted = fresh ? finalized.result : undefined;
+			if (!mounted?.metadata.freeze()) {
+				mounted = await this.finalizeLiveOverlay(sourceRoot, base, input, native, signal, true);
+				if (!mounted || !clean() || !mounted.metadata.freeze()) return;
+			}
+			transferred = true;
+			return { kind: "mounted", mounted, leases };
 		} finally {
-			if (!handoff) await foregroundLeases.dispose().catch(() => {});
+			if (!transferred) this.stagingTasks.track(leases.dispose());
 		}
 	}
 	private storeSourceBaseline(
@@ -4994,28 +4894,10 @@ export class WorkspaceSandboxService {
 		const thinkfsProofCache =
 			explicitProofCache ??
 			(entry.thinkfsGeneration ? createThinkfsBaselineProofCache(entry.original, entry.captured.snapshot) : undefined);
-		const mounts: BaselineMountPool = {
-			ready: [],
-			inFlight: new Set(),
-			invalidate: () => {
-				if (mounts.controller) {
-					mounts.controller.abort();
-					mounts.controller = undefined;
-				}
-				const pending: Promise<unknown>[] = [...mounts.inFlight];
-				for (const lease of mounts.ready.splice(0)) {
-					const closing = lease.leases.dispose();
-					this.trackBackground(closing);
-					pending.push(closing);
-				}
-				return pending.length ? Promise.allSettled(pending).then(() => undefined) : Promise.resolve();
-			},
-		};
 		const stored: SourceBaselineEntry = {
 			id: ++this.nextBaselineId,
 			...rest,
 			pendingWrites: new Set(),
-			mounts,
 			...(thinkfsProofCache ? { thinkfsProofCache } : {}),
 			...(initialShield
 				? {
@@ -5027,7 +4909,7 @@ export class WorkspaceSandboxService {
 					}
 				: {}),
 			release: async () => {
-				await mounts.invalidate();
+				await this.invalidateMount(stored);
 				const shield = await stored.atimeShield?.promise.catch(() => undefined);
 				entry.thinkfsGeneration?.release();
 				const cursorToRelease = stored.baselineCursor;
@@ -5235,7 +5117,7 @@ export class WorkspaceSandboxService {
 								original = patched.original;
 								liveOverlayCache = patched.cache;
 								if (currentCached.resolvedAtimeShield) {
-									const drained = currentCached.mounts.invalidate();
+									const drained = this.invalidateMount(currentCached);
 									if (refreshed.removed.size) await withoutForegroundPriority(() => waitForCompletion(drained));
 									extendedShield = await extendSharedAtimeShield(
 										sourceRoot,
@@ -5997,7 +5879,6 @@ export class WorkspaceSandboxService {
 								versions,
 								candidateBaseline,
 								candidateCache,
-								gen,
 								{ ...options, driver: liveDriver },
 								process.platform === "linux" && !!options.liveLower,
 								options.signal,
@@ -6300,7 +6181,7 @@ export class WorkspaceSandboxService {
 									signal: options.signal,
 								}),
 								(mount) => {
-									this.trackBackground(mount.close());
+									this.stagingTasks.track(mount.close());
 								},
 							)
 						: driver === "overlayfs"
@@ -7348,19 +7229,6 @@ function readOverlayAtimePolicies(sourceRoot: string, shieldRoot?: string) {
 		shieldDir: shieldRoot ? mountPolicy(shieldRoot, true) : 0,
 	};
 }
-function updateArmedAtimes(
-	armed: Map<string, bigint>,
-	updates: Iterable<readonly [string, BigIntStats]>,
-	policies: { readonly srcFile: number; readonly srcDir: number },
-	nowSec: bigint,
-): void {
-	for (const [rel, curSrc] of updates) {
-		if (!armed.has(rel)) continue;
-		const policy = curSrc.isDirectory() ? policies.srcDir : policies.srcFile;
-		if (isRelatimeDisarmed(curSrc, policy, nowSec)) armed.delete(rel);
-		else armed.set(rel, curSrc.atimeNs);
-	}
-}
 export function parseMountAtimePolicy(mounts: string | undefined) {
 	const policies = mounts
 		? mounts
@@ -7625,45 +7493,6 @@ async function canSynthesizeShieldOverlay(
 	}
 	return true;
 }
-async function refreshArmedSourceAtimes(
-	sourceRoot: string,
-	original: ReadonlyMap<string, BigIntStats>,
-	policies: { readonly srcFile: number; readonly srcDir: number },
-	nowSec: bigint,
-	signal?: AbortSignal,
-	knownSourceStats?: ReadonlyMap<string, BigIntStats>,
-	onLiveAtime?: (resource: string, stat: BigIntStats) => void,
-	liveSourcesByIno?: Map<bigint, BigIntStats>,
-	armedOut?: Map<string, bigint>,
-	beforeOut?: Map<string, BigIntStats>,
-): Promise<void> {
-	const rootPrefix = sourceRoot.endsWith(path.sep) ? sourceRoot : `${sourceRoot}${path.sep}`;
-	const slice = createEventLoopSlice(signal);
-	for (const [rel, cachedSrc] of original) {
-		if (!rel) continue;
-		const srcPolicy = cachedSrc.isDirectory() ? policies.srcDir : policies.srcFile;
-		if (isRelatimeDisarmed(cachedSrc, srcPolicy, nowSec)) continue;
-		const yieldPromise = slice();
-		if (yieldPromise) await yieldPromise;
-		let curSrc = knownSourceStats?.get(rel);
-		if (!curSrc) {
-			try {
-				curSrc = lstatSync(rootPrefix + rel, { bigint: true });
-			} catch {
-				continue;
-			}
-		}
-		beforeOut?.set(rel, curSrc);
-		if (
-			(!sameObservedNonAtimeStat(cachedSrc, curSrc) || curSrc.atimeNs !== cachedSrc.atimeNs) &&
-			sameFilesystemIdentity(cachedSrc, curSrc)
-		) {
-			liveSourcesByIno?.set(cachedSrc.ino, curSrc);
-			onLiveAtime?.(rel, curSrc);
-		}
-		if (!isRelatimeDisarmed(curSrc, srcPolicy, nowSec)) armedOut?.set(rel, curSrc.atimeNs);
-	}
-}
 async function collectPreseededOverlayStats(
 	sourceRoot: string,
 	sandboxRoot: string,
@@ -7675,7 +7504,7 @@ async function collectPreseededOverlayStats(
 	onLiveAtime?: (resource: string, stat: BigIntStats) => void,
 	cursorClean = false,
 	primedDirs?: Set<string>,
-	knownSourceStats?: ReadonlyMap<string, BigIntStats>,
+	armedSrc?: Map<string, bigint>,
 ): Promise<
 	| {
 			readonly stats: ReadonlyMap<bigint, BigIntStats>;
@@ -7689,19 +7518,34 @@ async function collectPreseededOverlayStats(
 	const hasShield = Boolean(shield && shield.entries.size > 0);
 	const bySourceIno = new Map<bigint, BigIntStats>();
 	const liveSourcesByIno = new Map<bigint, BigIntStats>();
-	if (!hasShield) {
+	// Warm leases keep the exact armed subset of this same pass for the handoff check.
+	const knownSourceStats = hasShield && armedSrc ? new Map<string, BigIntStats>() : undefined;
+	if (!hasShield || armedSrc) {
 		const policies = readOverlayAtimePolicies(sourceRoot);
-		await refreshArmedSourceAtimes(
-			sourceRoot,
-			original,
-			policies,
-			BigInt(Math.floor(Date.now() / 1000)),
-			signal,
-			knownSourceStats,
-			onLiveAtime,
-			liveSourcesByIno,
-		);
-		if (!topUpper.length && !liveSourcesByIno.size) return undefined;
+		const nowSec = BigInt(Math.floor(Date.now() / 1000));
+		const prefix = sourceRoot.endsWith(path.sep) ? sourceRoot : sourceRoot + path.sep;
+		const slice = createEventLoopSlice(signal);
+		for (const [rel, cached] of original) {
+			if (!rel) continue;
+			const policy = cached.isDirectory() ? policies.srcDir : policies.srcFile;
+			if (isRelatimeDisarmed(cached, policy, nowSec)) continue;
+			const pending = slice();
+			if (pending) await pending;
+			let current: BigIntStats;
+			try {
+				current = lstatSync(prefix + rel, { bigint: true });
+			} catch {
+				continue;
+			}
+			knownSourceStats?.set(rel, current);
+			if (!isRelatimeDisarmed(current, policy, nowSec)) armedSrc?.set(rel, current.atimeNs);
+			if (sameFilesystemIdentity(cached, current) &&
+				(!sameObservedNonAtimeStat(cached, current) || cached.atimeNs !== current.atimeNs)) {
+				if (!hasShield) liveSourcesByIno.set(cached.ino, current);
+				onLiveAtime?.(rel, current);
+			}
+		}
+		if (!hasShield && !topUpper.length && !liveSourcesByIno.size) return undefined;
 	}
 	const collectRoot = async (layerRoot: string, initial: readonly string[]) => {
 		const queue = initial.slice();

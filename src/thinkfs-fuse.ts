@@ -7,6 +7,7 @@ import { DatabaseSync } from "node:sqlite";
 import { speculativeConfig } from "./config-schema.ts";
 import { hashExecutableFile, invalidateSharedFilesystemReadView } from "./filesystem-evidence.ts";
 import { BoundedRecencyMap, errorMessage, execHostFile, execHostText, resolveHostExecutable, speculativeTempDir } from "./primitives.ts";
+import { LeaseScope, RuntimeLifecycleLane } from "./runtime-lifecycle.ts";
 
 const THINKFS_EPOCH = "thinkfs-fuse-identity-blocks-v1";
 const THINKFS_PROBE_CONTENT = "packed-zstd";
@@ -927,10 +928,14 @@ export class ThinkfsCapabilityRegistry {
 	}
 }
 
-interface ManagedThinkfsGeneration {
+interface ManagedThinkfsBranch {
 	readonly branchName: string;
 	readonly branchId: string;
 	readonly treeRoot: string;
+	readonly close: () => Promise<void>;
+}
+
+interface ManagedThinkfsGeneration extends ManagedThinkfsBranch {
 	readonly isInitialStoreBaseline: boolean;
 	refs: number;
 	activeReaders: number;
@@ -949,11 +954,8 @@ interface ManagedThinkfsStore {
 	readonly fingerprint: string;
 	branchSequence: number;
 	initialized: boolean;
-	initPromise?: Promise<void>;
-	readonly generations: Set<ManagedThinkfsGeneration>;
-	chain: Promise<void>;
-	readonly backgroundTasks: Set<Promise<unknown>>;
-	readonly activeMounts: Set<{ readonly branchName: string; readonly mountRoot: string; readonly close: () => Promise<void> }>;
+	readonly generations: Map<string, ManagedThinkfsGeneration>;
+	readonly lifetime: RuntimeLifecycleLane;
 }
 
 /** Owns per-workspace ThinkFS FUSE stores, persistent runtimes, and branch mount lifecycles. */
@@ -964,12 +966,6 @@ export class ThinkfsStoreManager {
 
 	constructor(capabilities: ThinkfsCapabilityRegistry) {
 		this.capabilities = capabilities;
-	}
-
-	private serialize<T>(store: ManagedThinkfsStore, op: () => Promise<T>): Promise<T> {
-		const next = store.chain.then(op, op);
-		store.chain = next.then(() => undefined, () => undefined);
-		return next;
 	}
 
 	private async openStore(sourceRoot: string, options: ThinkfsCapabilityOptions): Promise<ManagedThinkfsStore> {
@@ -1013,10 +1009,8 @@ export class ThinkfsStoreManager {
 				fingerprint: cap.fingerprint,
 				branchSequence: 0,
 				initialized: false,
-				generations: new Set(),
-				chain: Promise.resolve(),
-				backgroundTasks: new Set(),
-				activeMounts: new Set(),
+				generations: new Map(),
+				lifetime: new RuntimeLifecycleLane(),
 			};
 		} catch (error) {
 			await execThinkfsText(cap.binary, ["--store", storeRoot, "-C", sourceRoot, "--json", "runtime", "stop"]).catch(() => {});
@@ -1039,49 +1033,86 @@ export class ThinkfsStoreManager {
 		return pending;
 	}
 
-	private trackStoreBackground(store: ManagedThinkfsStore, task: Promise<unknown>): void {
-		const tracked = task.then(() => undefined, () => undefined);
-		store.backgroundTasks.add(tracked);
-		void tracked.finally(() => {
-			store.backgroundTasks.delete(tracked);
-		});
-	}
-
-	private removeBranch(store: ManagedThinkfsStore, branchName: string): Promise<string> {
-		return execThinkfsText(store.binary, thinkfsStoreArgs(store, "branch", "rm", branchName));
-	}
-
+	/** Allocate a named FUSE branch once. Its cleanup belongs to the store before the mount is exposed. */
 	private async createFuseBranchLocked(
 		store: ManagedThinkfsStore,
-		branchName: string,
-		fromSnapshot?: string,
+		kind: "base" | "b",
 		signal?: AbortSignal,
-	): Promise<void> {
-		const args = thinkfsStoreArgs(
-			store,
-			"branch",
-			"create",
-			branchName,
-			...(fromSnapshot ? ["--from", fromSnapshot] : []),
-			"--worktree",
-			"fuse",
-		);
-		let created: {
-			readonly worktrees?: ReadonlyArray<{ readonly name: string; readonly worktree: string; readonly worktree_fallback?: string | null }>;
-		};
+		parent?: ThinkfsBaselineGeneration,
+	): Promise<ManagedThinkfsBranch> {
+		signal?.throwIfAborted();
+		await this.ensureInitializedLocked(store, signal);
+		if (parent) {
+			if (parent.storeRoot !== store.storeRoot)
+				throw new Error(`ThinkFS baseline generation belongs to a different store: ${parent.branchName}`);
+			const gen = store.generations.get(parent.branchId);
+			if (!gen || gen.branchName !== parent.branchName || gen.destroying)
+				throw new Error(`ThinkFS baseline generation is unavailable: ${parent.branchName}`);
+		}
+		signal?.throwIfAborted();
+		const branchName = `${kind}-${++store.branchSequence}-${randomUUID().slice(0, 8)}`;
+		const source = parent?.retain();
 		try {
-			created = await execThinkfsJson(store.binary, args, "branch create", undefined, signal);
+			const args = thinkfsStoreArgs(
+				store,
+				"branch",
+				"create",
+				branchName,
+				...(source ? ["--from", `${source.branchName}@0`] : []),
+				"--worktree",
+				"fuse",
+			);
+			const created = await execThinkfsJson<{
+				readonly worktrees?: readonly { readonly worktree: string; readonly worktree_fallback?: string | null }[];
+			}>(store.binary, args, "branch create", undefined, signal);
+			const info = created.worktrees?.[0];
+			if (info?.worktree !== "fuse") {
+				const reason = info?.worktree_fallback ?? "ThinkFS FUSE worktree fell back to native";
+				this.capabilities.markDegraded(store.fingerprint, reason);
+				throw new Error(reason);
+			}
+			const branchId = this.lookupBranchId(store.storeRoot, branchName);
+			const treeRoot = path.join(store.storeRoot, "branches", branchId, "tree");
+			const lease = store.lifetime.own(new LeaseScope());
+			lease.defer(() => this.removeBranch(store, branchName, treeRoot));
+			return {
+				branchName,
+				branchId,
+				treeRoot,
+				close: () => {
+					const closing = lease.dispose();
+					void store.lifetime.release(lease);
+					return closing;
+				},
+			};
 		} catch (error) {
-			if (signal?.aborted) this.trackStoreBackground(store, this.removeBranch(store, branchName));
+			store.lifetime.track(this.removeBranch(store, branchName));
 			throw error;
+		} finally {
+			source?.release();
 		}
-		const info = created.worktrees?.[0];
-		if (!info || info.worktree !== "fuse") {
-			await this.removeBranch(store, branchName).catch(() => {});
-			const reason = info?.worktree_fallback ?? "ThinkFS FUSE worktree fell back to native";
-			this.capabilities.markDegraded(store.fingerprint, reason);
-			throw new Error(reason);
-		}
+	}
+	private async removeBranch(store: ManagedThinkfsStore, name: string, treeRoot?: string): Promise<void> {
+		// Removing a sandbox directly avoids persisting its dirty head into later generations.
+		await execThinkfsText(store.binary, thinkfsStoreArgs(store, "branch", "rm", name)).catch(() => {});
+		if (!treeRoot) return;
+		await unmountThinkfsPath(treeRoot, store.fusermountBinary).catch(() => {});
+		if (!(await waitForThinkfsMount(treeRoot, false, speculativeConfig().filesystem.overlayReadyMs)))
+			throw new Error(`ThinkFS mount remained active at ${treeRoot}`);
+		invalidateSharedFilesystemReadView();
+	}
+	private async activateMount(store: ManagedThinkfsStore, branch: ManagedThinkfsBranch, signal?: AbortSignal): Promise<void> {
+		signal?.throwIfAborted();
+		const trueBin = await resolveHostExecutable(undefined, "true", ["/bin/true", "/usr/bin/true"]).catch(() => "/bin/true");
+		await execThinkfsJson(
+			store.binary,
+			thinkfsStoreArgs(store, "exec", branch.branchName, "--", trueBin),
+			"exec mount",
+			undefined,
+			signal,
+		);
+		if (!(await waitForThinkfsMount(branch.treeRoot, true, speculativeConfig().filesystem.overlayReadyMs, signal)))
+			throw new Error(`ThinkFS FUSE mount did not appear at ${branch.treeRoot}`);
 	}
 
 	private lookupBranchId(storeRoot: string, branchName: string): string {
@@ -1100,24 +1131,8 @@ export class ThinkfsStoreManager {
 	private maybeDestroyGeneration(store: ManagedThinkfsStore, gen: ManagedThinkfsGeneration): void {
 		if (gen.refs > 0 || gen.activeReaders > 0 || gen.destroying) return;
 		gen.destroying = true;
-		gen.frozenDev = undefined;
-		if (gen.pinnedRootFd !== undefined) {
-			try {
-				closeSync(gen.pinnedRootFd);
-			} catch {}
-			gen.pinnedRootFd = undefined;
-		}
-		store.generations.delete(gen);
-		this.trackStoreBackground(
-			store,
-			(async () => {
-				await gen.mounting?.catch(() => undefined);
-				await this.removeBranch(store, gen.branchName).catch(() => {});
-				await unmountThinkfsPath(gen.treeRoot, store.fusermountBinary).catch(() => {});
-				await waitForThinkfsMount(gen.treeRoot, false, speculativeConfig().filesystem.overlayReadyMs).catch(() => {});
-				invalidateSharedFilesystemReadView();
-			})(),
-		);
+		store.generations.delete(gen.branchId);
+		void gen.close().catch(() => {});
 	}
 
 	private async pinGenerationFrozenRoot(store: ManagedThinkfsStore, gen: ManagedThinkfsGeneration): Promise<void> {
@@ -1156,20 +1171,7 @@ export class ThinkfsStoreManager {
 			} catch {
 				backingDev = undefined;
 			}
-			const trueBin = await resolveHostExecutable(undefined, "true", ["/bin/true", "/usr/bin/true"]).catch(
-				() => "/bin/true",
-			);
-			await execThinkfsJson(
-				store.binary,
-				thinkfsStoreArgs(store, "exec", gen.branchName, "--", trueBin),
-				"exec baseline mount",
-			);
-			const mounted = await waitForThinkfsMount(
-				gen.treeRoot,
-				true,
-				speculativeConfig().filesystem.overlayReadyMs,
-			);
-			if (!mounted) throw new Error(`ThinkFS baseline FUSE mount did not appear at ${gen.treeRoot}`);
+			await this.activateMount(store, gen);
 			let fd = openSync(gen.treeRoot, openDirFlags);
 			try {
 				const st = fstatSync(fd, { bigint: true });
@@ -1207,7 +1209,6 @@ export class ThinkfsStoreManager {
 	): Promise<T> {
 		signal?.throwIfAborted();
 		if (gen.destroying) throw new Error(`ThinkFS baseline generation is disposed: ${gen.branchName}`);
-		gen.refs++;
 		gen.activeReaders++;
 		try {
 			await this.pinGenerationFrozenRoot(store, gen);
@@ -1224,7 +1225,6 @@ export class ThinkfsStoreManager {
 				} catch {}
 				gen.pinnedRootFd = undefined;
 			}
-			gen.refs = Math.max(0, gen.refs - 1);
 			this.maybeDestroyGeneration(store, gen);
 		}
 	}
@@ -1238,12 +1238,12 @@ export class ThinkfsStoreManager {
 			branchId: gen.branchId,
 			isInitialStoreBaseline: gen.isInitialStoreBaseline,
 			withFrozenRoot: <T>(op: (frozen: ThinkfsFrozenRoot) => Promise<T>, signal?: AbortSignal) => {
-				if (released || gen.destroying)
+				if (released || gen.destroying || store.lifetime.sealed)
 					return Promise.reject(new Error(`ThinkFS baseline generation is released: ${gen.branchName}`));
-				return this.withGenerationFrozenRoot(store, gen, op, signal);
+				return store.lifetime.track(this.withGenerationFrozenRoot(store, gen, op, signal));
 			},
 			retain: () => {
-				if (released || gen.destroying)
+				if (released || gen.destroying || store.lifetime.sealed)
 					throw new Error(`ThinkFS baseline generation is released: ${gen.branchName}`);
 				gen.refs++;
 				return this.createGenerationHandle(store, gen);
@@ -1269,28 +1269,16 @@ export class ThinkfsStoreManager {
 		signal?: AbortSignal,
 	): Promise<ThinkfsBaselineGeneration> {
 		const store = await this.getStore(sourceRoot, options);
-		return this.serialize(store, async () => {
-			await this.ensureInitializedLocked(store, signal);
-			const seq = ++store.branchSequence;
-			const baseName = `base-${seq}-${randomUUID().slice(0, 8)}`;
-			await this.createFuseBranchLocked(store, baseName, undefined, signal);
-			let branchId: string;
-			try {
-				branchId = this.lookupBranchId(store.storeRoot, baseName);
-			} catch (error) {
-				this.trackStoreBackground(store, this.removeBranch(store, baseName));
-				throw error;
-			}
+		return store.lifetime.serialize(async () => {
+			const branch = await this.createFuseBranchLocked(store, "base", signal);
 			const gen: ManagedThinkfsGeneration = {
-				branchName: baseName,
-				branchId,
-				treeRoot: path.join(store.storeRoot, "branches", branchId, "tree"),
-				isInitialStoreBaseline: seq === 1,
+				...branch,
+				isInitialStoreBaseline: store.branchSequence === 1,
 				refs: 1,
 				activeReaders: 0,
 				destroying: false,
 			};
-			store.generations.add(gen);
+			store.generations.set(gen.branchId, gen);
 			return this.createGenerationHandle(store, gen);
 		});
 	}
@@ -1312,57 +1300,22 @@ export class ThinkfsStoreManager {
 			mkdir(workRoot, { recursive: true }),
 		]);
 
-		const { branchName, branchId, treeRoot } = await this.serialize(store, async () => {
-			input.signal?.throwIfAborted();
-			await this.ensureInitializedLocked(store, input.signal);
-			const branchName = `b-${++store.branchSequence}-${randomUUID().slice(0, 8)}`;
-			if (input.baselineGeneration) {
-				if (input.baselineGeneration.storeRoot !== store.storeRoot) {
-					throw new Error(`ThinkFS baseline generation belongs to a different store: ${input.baselineGeneration.branchName}`);
-				}
-				const found = [...store.generations].find(
-					(item) =>
-						item.branchName === input.baselineGeneration!.branchName &&
-						item.branchId === input.baselineGeneration!.branchId,
-				);
-				if (!found || found.destroying) {
-					throw new Error(`ThinkFS baseline generation is unavailable: ${input.baselineGeneration.branchName}`);
-				}
-				const leasedHandle = input.baselineGeneration.retain();
-				try {
-					input.signal?.throwIfAborted();
-					await this.createFuseBranchLocked(store, branchName, `${found.branchName}@0`, input.signal);
-				} finally {
-					leasedHandle.release();
-				}
-			} else {
-				input.signal?.throwIfAborted();
-				await this.createFuseBranchLocked(store, branchName, undefined, input.signal);
-			}
-			const branchId = this.lookupBranchId(store.storeRoot, branchName);
-			const treeRoot = path.join(store.storeRoot, "branches", branchId, "tree");
-			return { branchName, branchId, treeRoot };
-		});
-
-		input.signal?.throwIfAborted();
-		// Materialize the FUSE worktree mount in the store's persistent runtime pool outside the branch-create lock.
-		const trueBin = await resolveHostExecutable(undefined, "true", ["/bin/true", "/usr/bin/true"]).catch(() => "/bin/true");
-		try {
-			await execThinkfsJson(
-				store.binary,
-				thinkfsStoreArgs(store, "exec", branchName, "--", trueBin),
-				"exec mount",
-				undefined,
-				input.signal,
+		// Only catalogue changes need serialization. Mount startup can overlap independent branches.
+		const { branchName, branchId, treeRoot, close } = await store.lifetime.admit(async () => {
+			const branch = await store.lifetime.serialize(() =>
+				this.createFuseBranchLocked(store, "b", input.signal, input.baselineGeneration),
 			);
-			const mounted = await waitForThinkfsMount(treeRoot, true, speculativeConfig().filesystem.overlayReadyMs, input.signal);
-			if (!mounted) throw new Error(`ThinkFS FUSE mount did not appear at ${treeRoot}`);
-			invalidateSharedFilesystemReadView();
-		} catch (error) {
-			this.trackStoreBackground(store, this.removeBranch(store, branchName));
-			throw error;
-		}
-		await readdir(treeRoot);
+			try {
+				await this.activateMount(store, branch, input.signal);
+				invalidateSharedFilesystemReadView();
+				await readdir(branch.treeRoot);
+				input.signal?.throwIfAborted();
+				return branch;
+			} catch (error) {
+				void branch.close().catch(() => {});
+				throw error;
+			}
+		});
 		const sharedDir = path.join(store.storeRoot, "branches", branchId, "shared");
 		const journalPath = path.join(sharedDir, "journal");
 		const hostInodesPath = path.join(sharedDir, "host-inodes");
@@ -1376,19 +1329,7 @@ export class ThinkfsStoreManager {
 				}>;
 			}>(
 				store.binary,
-				[
-					"--store",
-					store.storeRoot,
-					"-C",
-					store.sourceRoot,
-					"--runtime",
-					"auto",
-					"--json",
-					"diff",
-					"--stat",
-					`${branchName}@0`,
-					branchName,
-				],
+				thinkfsStoreArgs(store, "diff", "--stat", branchName + "@0", branchName),
 				"diff",
 			);
 			return (res.comparisons?.[0]?.changes ?? [])
@@ -1400,38 +1341,6 @@ export class ThinkfsStoreManager {
 		};
 		const createDeltaTracker = (): ThinkfsDeltaTracker =>
 			createThinkfsBranchDeltaTracker({ journalPath, dataDir, loadHostInodes, cliDiff });
-
-		let closing: Promise<void> | undefined;
-		const close = (): Promise<void> =>
-			(closing ??= (async () => {
-				try {
-					// Ephemeral sandbox branches are removed directly without `branch deactivate`:
-					// saving a dirty FUSE head into ThinkFS's persistent runtime causes synthetic
-					// branch inodes and stale ctimes to leak into future baseline branches.
-					await execThinkfsText(store.binary, [
-						"--store",
-						store.storeRoot,
-						"-C",
-						store.sourceRoot,
-						"--runtime",
-						"auto",
-						"--json",
-						"branch",
-						"rm",
-						branchName,
-					]).catch(() => {});
-					await unmountThinkfsPath(treeRoot, store.fusermountBinary).catch(() => {});
-					if (!(await waitForThinkfsMount(treeRoot, false, speculativeConfig().filesystem.overlayReadyMs))) {
-						throw new Error(`ThinkFS mount remained active at ${treeRoot}`);
-					}
-					invalidateSharedFilesystemReadView();
-				} finally {
-					store.activeMounts.delete(record);
-				}
-			})());
-
-		const record = { branchName, mountRoot: treeRoot, close };
-		store.activeMounts.add(record);
 
 		return {
 			root: treeRoot,
@@ -1457,22 +1366,8 @@ export class ThinkfsStoreManager {
 			pending.map(async (storePromise) => {
 				const store = await storePromise.catch(() => undefined);
 				if (!store) return;
-				for (const gen of store.generations) {
-					gen.destroying = true;
-					gen.frozenDev = undefined;
-				}
-				await Promise.allSettled([...store.generations].map((gen) => gen.mounting));
-				for (const gen of store.generations) {
-					if (gen.pinnedRootFd !== undefined) {
-						try {
-							closeSync(gen.pinnedRootFd);
-						} catch {}
-						gen.pinnedRootFd = undefined;
-					}
-				}
+				await store.lifetime.dispose();
 				store.generations.clear();
-				await Promise.allSettled([...store.activeMounts].map((entry) => entry.close()));
-				await Promise.allSettled([...store.backgroundTasks]);
 				await execThinkfsText(store.binary, [
 					"--store",
 					store.storeRoot,
