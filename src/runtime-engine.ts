@@ -45,20 +45,6 @@ import {
 	type SpeculativeCacheSnapshot,
 } from "./settlement.ts";
 import { TimelineInterval, type TimelineDependency } from "./task-timing.ts";
-interface CandidateStoreEntry {
-	readonly id: string;
-	readonly key?: ActionKey;
-	readonly estimatedBytes: number;
-	readonly phase: EntryPhase;
-}
-interface IndexedEntry<Entry> {
-	readonly entry: Entry;
-	readonly memberships: Set<string>;
-	parentID?: string;
-	inputs?: boolean;
-	recency: number;
-	cached?: boolean;
-}
 interface ResultCacheLimits {
 	readonly maxEntries: number;
 	readonly maxBytes: number;
@@ -70,14 +56,13 @@ type Admission =
 	| { readonly actor: true; executing: boolean; opening?: Promise<void> }
 	| { readonly actor: false; opening: Promise<void>; capacity: AbortController; withdraw?: () => void };
 /** Exact calls, reusable inputs and already reconstructed results share one session-local index. */
-class CandidateStore<Entry extends CandidateStoreEntry> {
-	private readonly entries = new Map<string, IndexedEntry<Entry>>();
-	private readonly cachedOrder = new Map<string, IndexedEntry<Entry>>();
-	private readonly partitions = new Map<string, Set<IndexedEntry<Entry>>>();
-	private readonly children = new Map<string, Set<Entry>>();
+class CandidateStore<Output> {
+	readonly cached = new Set<Entry<Output>>();
+	private readonly partitions = new Map<string, Set<Entry<Output>>>();
 	private readonly admissions = new Map<string, Set<Admission>>();
 	private recency = 0;
-	private totalCachedBytes = 0;
+	// An evicted entry is still charged until its last borrower releases the branch.
+	private residentBytes = 0;
 	reserve(key: string, admission: Admission) {
 		let records = this.admissions.get(key);
 		if (!records) this.admissions.set(key, (records = new Set()));
@@ -108,124 +93,57 @@ class CandidateStore<Entry extends CandidateStoreEntry> {
 		}
 		return pending;
 	}
-	private record(entry: Entry) {
-		const indexed = this.entries.get(entry.id);
-		return indexed?.entry === entry ? indexed : undefined;
-	}
-	has(entry: Entry) {
-		return !!this.record(entry);
-	}
-	isCached(entry: Entry) {
-		return Boolean(this.record(entry)?.cached);
-	}
-	values() {
-		return [...this.entries.values()].map(({ entry }) => entry);
-	}
-	cached() {
-		return [...this.cachedOrder.values()].map(({ entry }) => entry);
-	}
-	childrenOf(entry: Entry): Entry[] {
-		return [...(this.children.get(entry.id) ?? [])];
-	}
-	private linkChild(entry: Entry, parentID?: string) {
-		if (!parentID) return;
-		let set = this.children.get(parentID);
-		if (!set) this.children.set(parentID, (set = new Set()));
-		set.add(entry);
-	}
-	private unlinkChild(entry: Entry, parentID?: string) {
-		if (!parentID) return;
-		const set = this.children.get(parentID);
-		if (!set) return;
-		set.delete(entry);
-		if (!set.size) this.children.delete(parentID);
-	}
-	private index(row: IndexedEntry<Entry>, name: string) {
-		if (row.memberships.has(name)) return;
+	private index(entry: Entry<Output>, name: string) {
+		if (entry.memberships.has(name)) return;
 		let members = this.partitions.get(name);
 		if (!members) this.partitions.set(name, (members = new Set()));
-		members.add(row);
-		row.memberships.add(name);
+		members.add(entry);
+		entry.memberships.add(name);
 	}
-	private unindex(row: IndexedEntry<Entry>, name: string) {
-		if (!row.memberships.delete(name)) return;
+	private unindex(entry: Entry<Output>, name: string) {
+		if (!entry.memberships.delete(name)) return;
 		const members = this.partitions.get(name)!;
-		members.delete(row);
+		members.delete(entry);
 		if (!members.size) this.partitions.delete(name);
 	}
-	insert(entry: Entry, parentID?: string) {
-		let row = this.entries.get(entry.id);
-		if (!row) {
-			row = { entry, memberships: new Set(), parentID, recency: ++this.recency };
-			this.entries.set(entry.id, row);
-			if (entry.key) this.index(row, `exact:${entry.key.key}`);
-			this.linkChild(entry, parentID);
-		}
-		return row;
+	insert(entry: Entry<Output>) {
+		entry.recency = ++this.recency;
+		if (entry.key) this.index(entry, `exact:${entry.key.key}`);
 	}
-	reparentChildren(entry: Entry, newParentID?: string) {
-		const kids = this.children.get(entry.id);
-		if (!kids) return;
-		this.children.delete(entry.id);
-		for (const child of kids) {
-			const row = this.record(child);
-			if (!row) continue;
-			row.parentID = newParentID;
-			this.linkChild(child, newParentID);
-		}
+	delete(entry: Entry<Output>) {
+		this.cached.delete(entry);
+		for (const name of entry.memberships) this.unindex(entry, name);
 	}
-	delete(entry: Entry) {
-		const row = this.record(entry);
-		if (!row) return;
-		this.entries.delete(entry.id);
-		if (row.cached) {
-			row.cached = false;
-			this.cachedOrder.delete(entry.id);
-			this.totalCachedBytes = Math.max(0, this.totalCachedBytes - finiteValue(entry.estimatedBytes));
-		}
-		this.unlinkChild(entry, row.parentID);
-		this.children.delete(entry.id);
-		for (const name of row.memberships) this.unindex(row, name);
-	}
-	settle(entry: Entry, branch: WorldBranch<unknown>, shared: boolean, parentID?: string) {
-		const row = this.insert(entry, parentID);
-		if (!row.cached) {
-			row.cached = true;
-			this.totalCachedBytes += finiteValue(entry.estimatedBytes);
-		}
-		row.recency = ++this.recency;
-		this.cachedOrder.delete(entry.id);
-		this.cachedOrder.set(entry.id, row);
-		if (shared && (branch.inputSource || branch.reconstruct)) {
-			row.inputs = true;
-			if (!branch.inputResources) this.index(row, "inputs:unindexed");
+	settle(entry: Entry<Output>, branch: WorldBranch<Output>, bytes: number) {
+		this.insert(entry);
+		this.cached.add(entry);
+		this.charge(entry, bytes);
+		if (entry.route.reuse === "shared_result" && (branch.inputSource || branch.reconstruct)) {
+			entry.inputs = true;
+			if (!branch.inputResources) this.index(entry, "inputs:unindexed");
 			for (const input of branch.inputResources ?? [])
-				this.index(row, inputPartition(input.path, input.descendants));
+				this.index(entry, inputPartition(input.path, input.descendants));
 		}
 	}
-	updateBytes(entry: Entry, delta: number) {
-		const row = this.record(entry);
-		if (row?.cached) this.totalCachedBytes = Math.max(0, this.totalCachedBytes + delta);
+	charge(entry: Entry<Output>, delta: number) {
+		entry.estimatedBytes += delta;
+		this.residentBytes += delta;
 	}
-	indexView(entry: Entry, key: string, retained: boolean) {
-		const row = this.record(entry);
-		if (!row) return;
-		if (retained) this.index(row, `view:${key}`);
-		else this.unindex(row, `view:${key}`);
+	indexView(entry: Entry<Output>, key: string, retained: boolean) {
+		if (retained) this.index(entry, `view:${key}`);
+		else this.unindex(entry, `view:${key}`);
 	}
-	invalidateInputs(entry: Entry, paths: readonly string[]) {
-		const row = this.record(entry);
-		if (!row) return;
+	invalidateInputs(entry: Entry<Output>, paths: readonly string[]) {
 		for (const path of paths) {
-			this.unindex(row, inputPartition(path));
-			this.unindex(row, inputPartition(path, true));
+			this.unindex(entry, inputPartition(path));
+			this.unindex(entry, inputPartition(path, true));
 		}
 	}
 	private inputRecords(resources?: readonly string[]) {
-		const distances = new Map<IndexedEntry<Entry>, number>();
+		const distances = new Map<Entry<Output>, number>();
 		const range = speculativeConfig().runtime.inputDistanceRange;
 		if (!resources?.length) {
-			for (const row of this.entries.values()) if (row.inputs) distances.set(row, range);
+			for (const row of this.cached) if (row.inputs) distances.set(row, range);
 			return distances;
 		}
 		for (const row of this.partitions.get("inputs:unindexed") ?? []) distances.set(row, range);
@@ -248,63 +166,48 @@ class CandidateStore<Entry extends CandidateStoreEntry> {
 	lookupInputs(resources?: readonly string[]) {
 		return [...this.inputRecords(resources)]
 			.sort(([a, x], [b, y]) => x - y || b.recency - a.recency)
-			.map(([{ entry }]) => entry);
+			.map(([entry]) => entry);
 	}
 	lookup(action: ActionKey, includeInputs = true) {
-		const paths = action.resources.flatMap((resource) =>
-			action.resourceRoot !== undefined || path.isAbsolute(resource)
-				? [path.resolve(action.resourceRoot ?? "", resource)]
-				: [],
-		);
-		const inputs = includeInputs ? this.inputRecords(paths) : new Map<IndexedEntry<Entry>, number>();
+		const inputs = includeInputs ? this.inputRecords(
+			action.resources.flatMap((resource) =>
+				action.resourceRoot !== undefined || path.isAbsolute(resource)
+					? [path.resolve(action.resourceRoot ?? "", resource)]
+					: [],
+			),
+		) : undefined;
 		const views = this.partitions.get(`view:${action.key}`);
 		const candidates = new Set([
 			...(this.partitions.get(`exact:${action.key}`) ?? []),
 			...(views ?? []),
-			...inputs.keys(),
+			...(inputs?.keys() ?? []),
 		]);
-		const result: { entry: Entry; match: ActionKeyMatch; tier: number; recency: number }[] = [];
-		for (const row of candidates) {
-			const semantic = row.entry.key && actionKeyMatch(row.entry.key, action);
-			if (semantic) {
-				result.push({ entry: row.entry, match: semantic, tier: 0, recency: row.recency });
-			} else if (views?.has(row)) {
-				result.push({ entry: row.entry, match: { kind: "inputs", distance: 0 }, tier: 1, recency: row.recency });
-			} else if (inputs.has(row)) {
-				result.push({
-					entry: row.entry,
-					match: { kind: "inputs", distance: inputs.get(row) ?? 0 },
-					tier: 2,
-					recency: row.recency,
-				});
-			}
+		const result: { entry: Entry<Output>; match: ActionKeyMatch; tier: number }[] = [];
+		for (const entry of candidates) {
+			const semantic = entry.key && actionKeyMatch(entry.key, action);
+			if (semantic) result.push({ entry, match: semantic, tier: 0 });
+			else if (views?.has(entry)) result.push({ entry, match: { kind: "inputs", distance: 0 }, tier: 1 });
+			else if (inputs?.has(entry))
+				result.push({ entry, match: { kind: "inputs", distance: inputs.get(entry)! }, tier: 2 });
 		}
 		return result.sort(
 			(a, b) =>
 				a.tier - b.tier ||
 				a.match.distance - b.match.distance ||
 				(a.entry.phase === "settled" ? 0 : 1) - (b.entry.phase === "settled" ? 0 : 1) ||
-				b.recency - a.recency,
+				b.entry.recency - a.entry.recency,
 		);
 	}
-	recordHit(entry: Entry) {
-		const row = this.record(entry);
-		if (!row?.cached) return;
-		row.recency = ++this.recency;
-		this.cachedOrder.delete(entry.id);
-		this.cachedOrder.set(entry.id, row);
+	recordHit(entry: Entry<Output>) {
+		if (!this.cached.delete(entry)) return;
+		entry.recency = ++this.recency;
+		this.cached.add(entry);
 	}
-	trim(
-		limits: ResultCacheLimits,
-		canEvict: (entry: Entry) => boolean,
-		onEvict: (entry: Entry) => void,
-		extraBytes: () => number,
-	) {
-		if (this.cachedOrder.size <= limits.maxEntries && this.totalCachedBytes + extraBytes() <= limits.maxBytes) return;
-		for (const row of [...this.cachedOrder.values()]) {
-			if (this.cachedOrder.size <= limits.maxEntries && this.totalCachedBytes + extraBytes() <= limits.maxBytes) break;
-			if (!this.cachedOrder.has(row.entry.id) || !canEvict(row.entry)) continue;
-			onEvict(row.entry);
+	trim(limits: ResultCacheLimits, evict: (entry: Entry<Output>) => void) {
+		if (this.cached.size <= limits.maxEntries && this.residentBytes <= limits.maxBytes) return;
+		for (const entry of [...this.cached]) {
+			if (this.cached.size <= limits.maxEntries && this.residentBytes <= limits.maxBytes) break;
+			if (!entry.pins && this.cached.has(entry)) evict(entry);
 		}
 	}
 }
@@ -347,21 +250,24 @@ type RetainedResultView<Output> = Omit<
 
 type EntryPhase = "running" | "settled" | "adopted" | "removed";
 type WaitWatch = Parameters<NonNullable<ExecutionResourceContext["onActorWait"]>>[0];
-interface Entry<Output> extends CandidateStoreEntry {
+interface Entry<Output> {
+	readonly id: string;
+	readonly key?: ActionKey;
+	readonly memberships: Set<string>;
+	recency: number;
+	inputs?: boolean;
 	call: ExecutionCall;
 	route: SpeculativeExecutionRoute;
 	work: CandidateExecution<WorldBranch<Output>>;
 	parent?: Entry<Output>;
-	handles: Set<string>;
+	children?: Set<Entry<Output>>;
+	readonly handles: Set<Handle<Output>>;
 	pins: number;
-	childPins: number;
 	externalRefs: number;
 	phase: EntryPhase;
 	processStartedAt?: number;
 	processExitedAt?: number;
 	partialOnly?: boolean;
-	cacheCharged?: boolean;
-	borrowedBytes?: number;
 	unadoptable?: string;
 	join?: <U>(promise: Promise<U>, signal?: AbortSignal) => Promise<U>;
 	actorWaitWatch?: WaitWatch;
@@ -517,7 +423,6 @@ interface Handle<Output> {
 	id: string;
 	controller: AbortController;
 	parentUsers: number;
-	parentID?: string;
 	released: boolean;
 	detached?: boolean;
 	settled?: boolean;
@@ -527,7 +432,7 @@ interface Handle<Output> {
 }
 /** Transparent computation cache serving authoritative and speculative callers with unified lifecycle ownership. */
 export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
-	private readonly pool = new CandidateStore<Entry<Output>>();
+	private readonly pool = new CandidateStore<Output>();
 	private readonly lifetime = new RuntimeLifecycleLane();
 	private readonly controller = new AbortController();
 	private readonly handles = new Map<string, Handle<Output>>();
@@ -537,7 +442,6 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 	private readonly adoptedHandles = new Set<string>();
 	private readonly unadoptableKeys = new Map<string, { readonly id: string; readonly reason: string }>();
 	private readonly failedKeys = new Map<string, { readonly id: string; readonly reason: string }>();
-	private borrowedBytes = 0;
 	private sequence = 0;
 	private readonly hooks: LocalExecutionHooks<Output>;
 	constructor(hooks: LocalExecutionHooks<Output>) {
@@ -578,107 +482,72 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 	private disposeBranch(entry: Entry<Output>) {
 		if (entry.disposed) return Promise.resolve();
 		entry.disposed = true;
-		if (entry.borrowedBytes) {
-			this.borrowedBytes = Math.max(0, this.borrowedBytes - entry.borrowedBytes);
-			entry.borrowedBytes = 0;
-		}
+		this.pool.charge(entry, -entry.estimatedBytes);
 		return this.lifetime.release(candidateBranch(entry));
 	}
 	private isCacheRetained(entry: Entry<Output>) {
-		for (let cur: Entry<Output> | undefined = entry; cur; cur = cur.parent)
-			if (!this.pool.isCached(cur)) return false;
+		for (let current: Entry<Output> | undefined = entry; current; current = current.parent)
+			if (!this.pool.cached.has(current)) return false;
 		return true;
 	}
-	private collectDescendants(root: Entry<Output>): Set<Entry<Output>> {
-		const descendants = new Set<Entry<Output>>([root]);
-		for (const entry of descendants) {
-			for (const child of this.pool.childrenOf(entry)) descendants.add(child);
-			for (const active of this.running) if (active.parent === entry) descendants.add(active);
-		}
-		return descendants;
+	private link(entry: Entry<Output>, parent?: Entry<Output>) {
+		entry.parent?.children?.delete(entry);
+		entry.parent = parent;
+		if (parent) (parent.children ??= new Set()).add(entry);
 	}
 	private dropFromPool(entry: Entry<Output>) {
 		for (const key of entry.resultViews?.keys() ?? []) this.setView(entry, key);
-		const children = this.pool.childrenOf(entry);
-		const wasCached = this.pool.isCached(entry);
-		if (entry.phase === "adopted") {
-			const nextParent = entry.parent;
-			for (const child of children) child.parent = nextParent;
-			for (const active of this.running) if (active.parent === entry) active.parent = nextParent;
-			this.pool.reparentChildren(entry, nextParent?.id);
-		}
 		this.pool.delete(entry);
-		if (wasCached && entry.cacheCharged && !entry.disposed && !entry.borrowedBytes) {
-			entry.borrowedBytes = finiteValue(entry.estimatedBytes);
-			this.borrowedBytes += entry.borrowedBytes;
-		}
-		if (entry.phase !== "adopted") {
-			for (const child of children)
-				if (this.pool.isCached(child) && !this.isCacheRetained(child)) this.evictFromPool(child);
-		}
+		if (entry.phase !== "adopted")
+			for (const child of entry.children ?? [])
+				if (this.pool.cached.has(child)) this.evictFromPool(child);
+	}
+	/** A commit makes the version live. Its successors inherit the remaining parent in one step. */
+	private adopt(entry: Entry<Output>) {
+		entry.phase = "adopted";
+		this.dropFromPool(entry);
+		for (const child of entry.children ?? []) this.link(child, entry.parent);
+		entry.parent?.children?.delete(entry);
+	}
+	private rememberAdopted(entry: Entry<Output>) {
+		this.adoptedHandles.add(entry.id);
+		for (const handle of entry.handles) this.adoptedHandles.add(handle.id);
 	}
 	private remove(entry: Entry<Output>) {
 		if (entry.phase === "removed") return;
 		entry.phase = "removed";
 		this.dropFromPool(entry);
-		for (const id of entry.handles) {
-			const handle = this.handles.get(id);
-			handle?.detach?.();
-			this.handles.delete(id);
+		entry.parent?.children?.delete(entry);
+		for (const handle of entry.handles) {
+			handle.detach?.();
+			this.handles.delete(handle.id);
 		}
 		entry.handles.clear();
 		void this.disposeBranch(entry);
 	}
-	private hasActiveLeases(entry: Entry<Output>) {
-		return (
-			entry.pins > 0 ||
-			entry.externalRefs > 0 ||
-			this.hasParentUsers(entry) ||
-			[...entry.handles].some((id) => !this.handles.get(id)?.detached)
-		);
+	private hasActiveLeases(entry: Entry<Output>, consumersOnly = false) {
+		if (entry.pins || entry.externalRefs) return true;
+		for (const handle of entry.handles)
+			if (handle.parentUsers || (!consumersOnly && !handle.detached)) return true;
+		return false;
 	}
-	private abortIfIdle(entry: Entry<Output>) {
-		if (
-			entry.phase === "running" &&
-			!entry.pins &&
-			!entry.externalRefs &&
-			!this.hasParentUsers(entry) &&
-			this.running.has(entry)
-		) {
-			entry.work.controller.abort();
-		}
+	private unpin(entry: Entry<Output>, retire = false) {
+		if (--entry.pins === 0 && entry.phase === "adopted") return this.disposeBranch(entry);
+		this.releaseUnreferenced(entry, retire);
 	}
-	private releaseUnreferenced(entry: Entry<Output>) {
-		if (entry.phase === "running" && entry.unadoptable && !entry.partialOnly) {
-			this.abortIfIdle(entry);
-			return;
-		}
-		if (this.hasActiveLeases(entry)) return;
+	private releaseUnreferenced(entry: Entry<Output>, retire = false) {
+		const rejected = retire || (entry.phase === "running" && !!entry.unadoptable && !entry.partialOnly);
+		if (this.hasActiveLeases(entry, rejected)) return;
 		if (entry.phase === "running") {
-			if (this.canKeepDetached(entry)) return;
-			this.abortIfIdle(entry);
-			return;
-		}
-		if (entry.phase === "settled" && !this.isCacheRetained(entry)) {
-			this.remove(entry);
-		}
+			if (this.running.has(entry) && (rejected || !this.canKeepDetached(entry))) entry.work.controller.abort();
+		} else if (entry.phase === "settled" && !this.isCacheRetained(entry)) this.remove(entry);
 	}
 	private evictFromPool(entry: Entry<Output>) {
 		this.dropFromPool(entry);
 		this.releaseUnreferenced(entry);
 	}
-	private hasParentUsers(entry: Entry<Output>) {
-		return (
-			entry.childPins > 0 || [...entry.handles].some((id) => (this.handles.get(id)?.parentUsers ?? 0) > 0)
-		);
-	}
 	private trim() {
-		this.pool.trim(
-			this.limits(),
-			(entry) => !entry.pins && entry.phase !== "running",
-			(entry) => this.evictFromPool(entry),
-			() => this.borrowedBytes,
-		);
+		this.pool.trim(this.limits(), (entry) => this.evictFromPool(entry));
 	}
 	private releaseView(resource?: ViewResource) {
 		if (resource && --resource.references === 0) void this.lifetime.release(resource);
@@ -689,8 +558,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		if (view) (entry.resultViews ??= new Map()).set(key, view);
 		else entry.resultViews?.delete(key);
 		const delta = (view?.bytes ?? 0) - (prior?.bytes ?? 0);
-		entry.estimatedBytes += delta;
-		this.pool.updateBytes(entry, delta);
+		this.pool.charge(entry, delta);
 		this.pool.indexView(entry, key, !!view);
 		this.releaseView(prior?.resource);
 	}
@@ -739,10 +607,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			},
 			release: () => {
 				released = true;
-				for (const entry of leases) {
-					entry.pins--;
-					this.releaseUnreferenced(entry);
-				}
+				for (const entry of leases) session.unpin(entry);
 				leases.clear();
 				this.trim();
 			},
@@ -820,7 +685,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 	}
 	private attach(handle: Handle<Output>, entry: Entry<Output>) {
 		handle.entry = entry;
-		entry.handles.add(handle.id);
+		entry.handles.add(handle);
 	}
 	private makeEntry(
 		call: ExecutionCall,
@@ -836,7 +701,8 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			work: new CandidateExecution(route.reuse === "exclusive_branch" ? "exclusive" : "shared"),
 			handles: new Set(),
 			pins: 0,
-			childPins: 0,
+			memberships: new Set(),
+			recency: 0,
 			externalRefs: 0,
 			estimatedBytes: 0,
 			phase: "running",
@@ -844,20 +710,19 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 	}
 	private retain(entry: Entry<Output>, branch: WorldBranch<Output>, execution: TimelineInterval) {
 		const limits = this.limits();
-		entry.estimatedBytes = estimateStructuredBytes(branch.output) + inputIndexBytes(branch) + branch.capturedBytes;
+		const bytes = estimateStructuredBytes(branch.output) + inputIndexBytes(branch) + branch.capturedBytes;
 		entry.phase = "settled";
 		entry.work.succeed(branch, execution, execution.completedAt - execution.startedAt);
 		if (
 			limits.maxEntries <= 0 ||
-			entry.estimatedBytes > limits.maxBytes ||
+			bytes > limits.maxBytes ||
 			(entry.key && this.hooks.cacheable?.(entry.call, entry.key) === false) ||
 			(entry.route.reuse === "exclusive_branch" && entry.route.adoptable?.() === false)
 		) {
 			this.evictFromPool(entry);
 			return;
 		}
-		entry.cacheCharged = true;
-		this.pool.settle(entry, branch, entry.route.reuse === "shared_result", entry.parent?.id);
+		this.pool.settle(entry, branch, finiteValue(bytes));
 		this.trim();
 	}
 	private async keepInputs(
@@ -917,7 +782,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					: []);
 			if (paths.length) {
 				this.hooks.writes?.(paths);
-				for (const entry of this.pool.cached()) {
+				for (const entry of [...this.pool.cached]) {
 					if (protectedEntries?.has(entry)) continue;
 					const revoked = candidateBranch(entry)?.invalidateInputs?.(paths);
 					if (revoked?.length) this.pool.invalidateInputs(entry, revoked);
@@ -1235,55 +1100,34 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					resultView = view;
 					signal.throwIfAborted();
 					let output = view.output;
+					if (actor && !view.validate) {
+						try {
+							const committed = await execution.output.commit();
+							if (match.kind === "exact") output = committed;
+						} catch (error) {
+							if (entry.route.reuse === "exclusive_branch") this.evictFromPool(entry);
+							const failure = effectCommitFailure(error, "poisoned");
+							if (isPoisonedEffectCommit(failure)) throw error;
+							this.hooks.rejection?.(call, {
+								candidateID: entry.id,
+								match,
+								cause: failure.resolutionCause ?? cause("commit", "effect_commit_failed", failure.message),
+							});
+							return undefined;
+						}
+					}
 					if (actor && entry.route.reuse === "exclusive_branch") {
-						if (!view.validate) {
-							try {
-								const committed = await execution.output.commit();
-								if (match.kind === "exact") output = committed;
-							} catch (error) {
-								this.evictFromPool(entry);
-								const failure = effectCommitFailure(error, "poisoned");
-								if (isPoisonedEffectCommit(failure)) throw error;
-								this.hooks.rejection?.(call, {
-									candidateID: entry.id,
-									match,
-									cause: failure.resolutionCause ?? cause("commit", "effect_commit_failed", failure.message),
-								});
-								return undefined;
-							}
-						}
 						lease!.adopt();
-						const protectedEntries = this.collectDescendants(entry);
-						entry.phase = "adopted";
-						this.dropFromPool(entry);
-						this.invalidateWorkspace({
-							key,
-							branch: execution.output,
-							protectedEntries,
-						});
-						if (!entry.parent) {
-							this.adoptedHandles.add(entry.id);
-							for (const handleID of entry.handles) this.adoptedHandles.add(handleID);
-						}
+						const protectedEntries = new Set([entry]);
+						for (const current of protectedEntries)
+							for (const child of current.children ?? []) protectedEntries.add(child);
+						this.adopt(entry);
+						this.invalidateWorkspace({ key, branch: execution.output, protectedEntries });
+						if (!entry.parent) this.rememberAdopted(entry);
 						await this.keepInputs(entry, execution.output, execution.toolExecution, true);
 					} else {
-						if (actor && !view.validate) {
-							try {
-								const committed = await execution.output.commit();
-								if (match.kind === "exact") output = committed;
-							} catch (error) {
-								const failure = effectCommitFailure(error, "poisoned");
-								if (isPoisonedEffectCommit(failure)) throw error;
-								this.hooks.rejection?.(call, {
-									candidateID: entry.id,
-									match,
-									cause: failure.resolutionCause ?? cause("commit", "effect_commit_failed", failure.message),
-								});
-								return undefined;
-							}
-						}
 						if (handle) this.attach(handle, entry);
-						if (this.pool.isCached(entry)) {
+						if (this.pool.cached.has(entry)) {
 							try {
 								this.retainView(entry, key, view);
 							} catch {
@@ -1310,11 +1154,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			} finally {
 				this.releaseView(resultView?.resource);
 				lease?.release();
-				entry.pins--;
-				if (entry.phase === "adopted" && !this.pool.has(entry) && !entry.pins)
-					void this.disposeBranch(entry);
-				else if (retire) this.abortIfIdle(entry);
-				else this.releaseUnreferenced(entry);
+				this.unpin(entry, retire);
 				this.trim();
 			}
 		}
@@ -1335,7 +1175,6 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			id,
 			controller,
 			parentUsers: 0,
-			parentID: parent ? options.after : undefined,
 			released: false,
 			...(options.detached ? { detached: true } : {}),
 			completion: Promise.resolve({ status: "cancelled", reason: "closed" }),
@@ -1367,10 +1206,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			if (!pinned) return;
 			const prior = pinned;
 			pinned = undefined;
-			prior.childPins--;
-			if (--prior.pins === 0 && prior.phase === "adopted" && !this.pool.has(prior))
-				await this.disposeBranch(prior);
-			else this.releaseUnreferenced(prior);
+			await this.unpin(prior);
 		};
 		handle.completion = this.lifetime.track(
 			(async (): Promise<RunCompletion<Output>> => {
@@ -1405,7 +1241,6 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 							if (base) {
 								pinned = base;
 								pinned.pins++;
-								pinned.childPins++;
 								this.pool.recordHit(base);
 							}
 						}
@@ -1505,8 +1340,8 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 							if (blockedByActor()) return { status: "rejected", reason: "actor_executing" };
 							if (!this.atCapacity()) {
 								entry = this.makeEntry(call, key, route, id);
-								entry.parent = base;
-								this.pool.insert(entry, base?.id);
+								this.link(entry, base);
+								this.pool.insert(entry);
 								this.running.add(entry);
 								break;
 							}
@@ -1575,10 +1410,8 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 				for (const entry of matches) {
 					const branch = candidateBranch(entry)!;
 					if (entry.route.reuse === "exclusive_branch" && branch.resources.length) {
-						entry.phase = "adopted";
-						this.dropFromPool(entry);
-						this.adoptedHandles.add(entry.id);
-						for (const id of entry.handles) this.adoptedHandles.add(id);
+						this.adopt(entry);
+						this.rememberAdopted(entry);
 					} else this.pool.recordHit(entry);
 				}
 				return {
@@ -1743,11 +1576,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					inputs.release();
 				}
 			} finally {
-				for (const entry of pinned) {
-					entry.pins--;
-					if (entry.phase === "adopted" && !entry.pins) void this.disposeBranch(entry);
-					else this.releaseUnreferenced(entry);
-				}
+				for (const entry of pinned) this.unpin(entry);
 				if (pinned.length) this.trim();
 			}
 			} finally {
@@ -1766,11 +1595,11 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		this.handles.delete(id);
 		handle.controller.abort();
 		if (!entry) return;
-		entry.handles.delete(id);
+		entry.handles.delete(handle);
 		this.releaseUnreferenced(entry);
 	}
 	snapshot(): SpeculativeCacheSnapshot {
-		const entries = this.pool.cached();
+		const entries = [...this.pool.cached];
 		const exclusive = entries.filter((entry) => entry.route.reuse === "exclusive_branch");
 		return {
 			cacheCapacity: this.limits().maxEntries,
@@ -1799,7 +1628,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		return this.lifetime.close(async () => {
 			await this.lifetime.drain();
 			for (const handle of [...this.handles.values()]) if (handle.entry) this.remove(handle.entry);
-			for (const entry of this.pool.values()) this.remove(entry);
+			for (const entry of [...this.pool.cached]) this.remove(entry);
 			this.handles.clear();
 		});
 	}
