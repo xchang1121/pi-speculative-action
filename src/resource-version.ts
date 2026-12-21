@@ -1254,9 +1254,15 @@ export class ResourceReadView {
 						if (readiness.status !== "completed" || !readiness.value) return undefined;
 						if (registration && !registration.accepts(cached.value))
 							throw new Error("resource_preparation_data_invalid");
-						// Foreign observations belong to their source. Only a local step extends this owner's read set.
+						// Once a step moves, it carries its source evidence even on a direct destination lookup.
 						const local = cached.origin === owner ? cached.dependencies : undefined;
-						const foreign = source && cached.origin !== owner;
+						const moved =
+							cached.origin !== cached.destination &&
+							cached.dependencies !== undefined &&
+							cached.sharing.kind === "settled" &&
+							cached.sharing.shareable &&
+							context?.acceptProofs !== undefined;
+						const foreign = cached.origin !== owner && (source !== undefined || moved);
 						const incremental = Boolean(context?.incrementalValidation && context?.dependencies && (foreign || local));
 						let toValidateLocal: Set<string> | undefined;
 						let dependencies: ReadonlySet<string> | undefined;
@@ -1276,16 +1282,8 @@ export class ResourceReadView {
 						}
 						const sourceDependencies =
 							source && cached.origin.entries === source.view.entries ? cached.dependencies : undefined;
-						// Relocated preparations retain their own input proofs; their new owner may also contain unrelated effects.
-						const independent =
-							source &&
-							cached.origin.entries !== source.view.entries &&
-							cached.dependencies &&
-							[...cached.dependencies].every((key) =>
-								cached.proofs?.some((proof) => proof.observations.has(key)),
-							);
 						const proofs = [
-							...(!independent ? (source?.observed(sourceDependencies, false) ?? []) : []),
+							...(moved ? [] : (source?.observed(sourceDependencies, false) ?? [])),
 							...(cached.proofs ?? []),
 						];
 						return await cached.destination.prepared!.lifetime.admit(async () => {
@@ -1308,7 +1306,7 @@ export class ResourceReadView {
 							const transferred =
 								context?.acceptProofs &&
 								proofs.length &&
-								(source || cached.phase !== "retained" || cached.destination !== owner);
+								(source || moved || cached.phase !== "retained" || cached.destination !== owner);
 							if (transferred) {
 								for (const proof of context.acceptProofs!(proofs))
 									context.collectProofs?.set(proof.observations, proof);
@@ -1429,20 +1427,18 @@ export class ResourceReadView {
 						(observed, commit) => {
 							if (commit === false) return observed && context?.observed?.(observed, false);
 							pending.dependencies = observed;
-							if (owner.sealed && context?.missing && observed) {
-								const proofs = context.observed?.(observed, false);
-								if (
-									!proofs ||
-									[...observed].some((key) => !proofs.some((proof) => proof.observations.has(key)))
-								)
-									pending.dependencies = undefined;
-								else retainProofs(proofs);
-							}
 						},
 					).then(async () => {
 						if (!resource) throw new Error("resource_preparation_missing");
 						if (registration && !registration.accepts(resource.value))
 							throw new Error("resource_preparation_data_invalid");
+						const relocate = owner.sealed && context?.missing;
+						if (relocate && pending.dependencies) {
+							const proofs = context.observed?.(pending.dependencies, false);
+							if (proofs && [...pending.dependencies].every((key) => proofs.some((p) => p.observations.has(key))))
+								retainProofs(proofs);
+							else pending.dependencies = undefined;
+						}
 						const data = registration && snapshotPreparation(resource.value);
 						pending.value = data ? data.value : resource.value;
 						pending.data = data?.data;
@@ -1452,8 +1448,7 @@ export class ResourceReadView {
 							resourceProofBytes(pending.proofs ?? []) +
 							preparationMetadataBytes(key, name, pending.dependencies ?? []);
 						if (!isSafeCount(resource.bytes)) throw new Error("resource_snapshot_budget_invalid");
-						const destination = (pending.destination =
-							owner.sealed && context?.missing ? (await context.missing()).view : owner);
+						const destination = (pending.destination = relocate ? (await relocate()).view : owner);
 						pending.cancellation.signal.throwIfAborted();
 						this.assertComplete();
 						destination.assertComplete();

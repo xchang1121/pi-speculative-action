@@ -473,22 +473,73 @@ export async function evaluateResourceQuery<Output>(
 					return token;
 				});
 				const proofs = new Map<ResourceVersionToken, Map<string, ResourceObservation>>([[version, new Map()]]);
-				// Deduplicate already-validated and in-flight (manager, dependency, fingerprint) checks inside one non-prepared query.
-				const validatedObs =
-					validation !== "prepared"
-						? new Map<
-								ResourceVersionToken["manager"],
-								Map<string, { readonly fingerprint: string; readonly proof: ResourceVersionToken }>
-							>()
-						: undefined;
-				const inflightObs =
-					validation !== "prepared"
-						? new Map<ResourceVersionToken["manager"], Map<string, { fingerprint: string; promise: Promise<void> }>>()
-						: undefined;
-				const getOrCreate = <K, V>(map: Map<K, Map<string, V>>, key: K) => {
-					let inner = map.get(key);
-					if (!inner) map.set(key, (inner = new Map()));
-					return inner;
+				// Each query owns one slot for both pending and completed checks of a dependency.
+				type Check = {
+					readonly proof: ResourceVersionToken & { observations: Map<string, ResourceObservation> };
+					pending?: Promise<void>;
+				};
+				const checks = validation === "prepared" ? undefined : new Map<ResourceVersionToken["manager"], Map<string, Check>>();
+				const validate = async (items: readonly ResourceVersionToken[]) => {
+					if (acceptObservation)
+						for (const { observations } of items)
+							for (const value of observations.values())
+								if (!acceptObservation(value)) throw new Error("resource_input_changed_in_transaction");
+					if (!checks) {
+						await validateResourceInputs(items, true, fsView);
+						return;
+					}
+					const batch: Check[] = [];
+					const extra: ResourceVersionToken[] = [];
+					const waits = new Set<Promise<void>>();
+					for (const proof of items) {
+						let known = checks.get(proof.manager);
+						if (!known) checks.set(proof.manager, (known = new Map()));
+						const own = sameResourceScope(captured, proof) ? captured : undefined;
+						let check: Check | undefined;
+						for (const [key, observation] of proof.observations) {
+							const current = known.get(key);
+							const prior = current?.proof ?? own;
+							const prev = prior?.observations.get(key);
+							if (prior && prev) {
+								if (current?.pending) waits.add(current.pending);
+								if (
+									!sameResourceScope(prior, proof) ||
+									prev.fingerprint !== observation.fingerprint ||
+									prev.stamp !== observation.stamp
+								) {
+									// Let exact validation resolve a conflict. Never overwrite a live check.
+									extra.push(
+										{ ...prior, observations: new Map([[key, prev]]), view: undefined },
+										{ ...proof, observations: new Map([[key, observation]]) },
+									);
+								}
+								continue;
+							}
+							if (!check) {
+								check = { proof: { ...proof, observations: new Map() } };
+								batch.push(check);
+							}
+							check.proof.observations.set(key, observation);
+							known.set(key, check);
+						}
+					}
+					if (batch.length || extra.length) {
+						const run = validateResourceInputs([...batch.map(({ proof }) => proof), ...extra], true, fsView).then(
+							() => {
+								for (const check of batch) check.pending = undefined;
+							},
+							(error) => {
+								for (const { proof } of batch) {
+									const known = checks.get(proof.manager)!;
+									for (const key of proof.observations.keys()) known.delete(key);
+								}
+								throw error;
+							},
+						);
+						for (const check of batch) check.pending = run;
+						waits.add(run);
+					}
+					if (waits.size) await Promise.all(waits);
 				};
 				const observe = (
 					token: ResourceVersionToken,
@@ -596,93 +647,9 @@ export async function evaluateResourceQuery<Output>(
 											// A step receives its own slice, even if a later step extends the same proof.
 											return { ...holder, observations: new Map(input.observations), view: undefined };
 										}),
-									async (items) => {
-										if (
-											acceptObservation &&
-											items.some((proof) =>
-												[...proof.observations.values()].some(
-													(observation) => !acceptObservation(observation),
-												),
-											)
-										)
-											throw new Error("resource_input_changed_in_transaction");
-										if (!validatedObs) {
-											await validateResourceInputs(items, true, fsView);
-											return;
-										}
-										const unvalidated: ResourceVersionToken[] = [];
-										const waitFor = new Set<Promise<void>>();
-										const seenInBatch = new Map<ResourceVersionToken["manager"], Map<string, string>>();
-										for (const proof of items) {
-											const batchMap = getOrCreate(seenInBatch, proof.manager);
-											const cached = validatedObs.get(proof.manager);
-											const inflight = inflightObs!.get(proof.manager);
-											const isOwn = sameResourceScope(captured, proof);
-											let filtered: Map<string, ResourceObservation> | undefined;
-											for (const [depKey, obs] of proof.observations) {
-												const prev = batchMap.get(depKey);
-												if (prev !== undefined && prev !== obs.fingerprint) {
-													await validateResourceInputs(items, true, fsView);
-													return;
-												}
-												batchMap.set(depKey, obs.fingerprint);
-												const prevValidated = cached?.get(depKey);
-												if (prevValidated) {
-													if (prevValidated.fingerprint === obs.fingerprint) continue;
-													await validateResourceInputs([prevValidated.proof, ...items], true, fsView);
-													return;
-												}
-												const capObs = isOwn ? captured!.observations.get(depKey) : undefined;
-												if (capObs) {
-													if (capObs.fingerprint === obs.fingerprint) continue;
-													await validateResourceInputs(
-														[{ ...captured!, observations: new Map([[depKey, capObs]]), view: undefined }, ...items],
-														true,
-														fsView,
-													);
-													return;
-												}
-												const pending = inflight?.get(depKey);
-												if (pending) {
-													if (pending.fingerprint === obs.fingerprint) {
-														waitFor.add(pending.promise);
-														continue;
-													}
-													waitFor.add(pending.promise);
-												}
-												(filtered ??= new Map()).set(depKey, obs);
-											}
-											if (filtered?.size) unvalidated.push({ ...proof, observations: filtered });
-										}
-										if (unvalidated.length) {
-											const run = validateResourceInputs(unvalidated, true, fsView).then(() => {
-												for (const proof of unvalidated) {
-													const cached = getOrCreate(validatedObs, proof.manager);
-													for (const [depKey, obs] of proof.observations) {
-														cached.set(depKey, {
-															fingerprint: obs.fingerprint,
-															proof: { ...proof, observations: new Map([[depKey, obs]]), view: undefined },
-														});
-													}
-												}
-											});
-											const registered: Array<[Map<string, { fingerprint: string; promise: Promise<void> }>, string, { fingerprint: string; promise: Promise<void> }]> = [];
-											for (const proof of unvalidated) {
-												const inflight = getOrCreate(inflightObs!, proof.manager);
-												for (const [depKey, obs] of proof.observations) {
-													const entry = { fingerprint: obs.fingerprint, promise: run };
-													inflight.set(depKey, entry);
-													registered.push([inflight, depKey, entry]);
-												}
-											}
-											waitFor.add(run.finally(() => {
-												for (const [map, key, entry] of registered) if (map.get(key) === entry) map.delete(key);
-											}));
-										}
-										if (waitFor.size) await Promise.all(waitFor);
-									},
+									validate,
 									session?.memory,
-									Boolean(validatedObs),
+									Boolean(checks),
 								);
 								completed = true;
 							} finally {
