@@ -2730,6 +2730,7 @@ export interface WorkspaceCheckpoint {
 	readonly sourceRoot: string;
 	parent?: WorkspaceCheckpoint;
 	readonly changes: readonly SandboxWorkspaceChange[];
+	readonly pools: readonly ContentChunkPool[];
 	committed: boolean;
 }
 // A handed-out checkpoint outlives its branch. Service disposal also closes every pool.
@@ -2935,7 +2936,7 @@ export class WorkspaceSandboxService {
 	): Promise<ToolSettlement> {
 		this.assertOpen();
 		const changes = ownSandboxChanges(delta.changes);
-		const release = retainWorkspaceChanges(changes);
+		const release = retainPools(collectChangePools(changes));
 		try {
 			return await this.commit({ output: delta.output, changes }, undefined, privateView, verifyUnderLocks);
 		} finally {
@@ -3192,19 +3193,21 @@ export class WorkspaceSandboxService {
 			lineage: parent?.token.lineage ?? id,
 			depth: (parent?.token.depth ?? -1) + 1,
 		});
+		const pools = [...collectChangePools(changes)];
 		const retained: WorkspaceCheckpoint = {
 			token: checkpoint,
 			sourceRoot,
 			parent,
 			changes,
+			pools,
 			committed: false,
 		};
-		retiredWorkspaceCheckpoints.register(checkpoint, retainWorkspaceChanges(changes));
+		retiredWorkspaceCheckpoints.register(checkpoint, retainPools(pools));
 		this.checkpoints.set(checkpoint, retained);
 		const commit = new EffectCommit<ToolSettlement>();
 		const lifetime = new RuntimeLifecycleLane();
 		let inputs: Map<string, ResourceInput> | undefined = new Map();
-		const release = snapshot.dispose ?? retainWorkspaceChanges(changes);
+		const release = snapshot.dispose ?? retainPools(pools);
 		let reads: "available" | "claimed" | "transferred" = "available";
 		const runCommit = (consumeValidated: boolean) =>
 			lifetime.track(
@@ -3302,6 +3305,7 @@ export class WorkspaceSandboxService {
 		privateView?: FilesystemReadView,
 		verifyUnderLocks?: () => string | undefined,
 		inputRoot?: string,
+		writtenIdentities?: Map<SandboxFileChange, BigIntStats>,
 	): Promise<ToolSettlement> {
 		this.assertOpen();
 		const { changes } = execution;
@@ -3309,7 +3313,7 @@ export class WorkspaceSandboxService {
 		let releaseChanges: (() => Promise<void>) | undefined;
 		const commit = (async () => {
 			try {
-				releaseChanges = retainWorkspaceChanges(changes);
+				releaseChanges = retainPools(collectChangePools(changes));
 			} catch (error) {
 				throw effectCommitFailure(error, "recoverable");
 			}
@@ -3358,12 +3362,15 @@ export class WorkspaceSandboxService {
 							if (isSandboxFileChange(change) && (group || (writing && change.before !== undefined))) {
 								if (!(await view.stat(change.target)).isFile())
 									throw new Error("file object predecessor is not regular");
+								const writable = Boolean(writing || group?.write);
 								const descriptor = await open(
 									change.target,
-									(writing || group?.write ? fsConstants.O_RDWR : fsConstants.O_RDONLY) |
+									(writable ? fsConstants.O_RDWR : fsConstants.O_RDONLY) |
 										(fsConstants.O_NOFOLLOW ?? 0) |
 										(fsConstants.O_NONBLOCK ?? 0),
 								);
+								// Settle lazy FUSE copy-up attributes on writable private handles before baseline reads.
+								if (writable && !readonlySource) await descriptor.read(Buffer.allocUnsafe(1), 0, 1, 0);
 								descriptors.set(change, descriptor);
 								if (group) group.handle = descriptor;
 							}
@@ -3866,10 +3873,16 @@ export class WorkspaceSandboxService {
 										throw new Error("file object changed while linking");
 								}
 							}
+						const writtenDescriptors: [SandboxFileChange, FileHandle][] = [];
 						for (const group of objects.values())
 							if (group.write || group.mode !== undefined) {
 								nativeStarted = true;
-								if (group.write) await writeContent(group.handle!, group.write.after!, group.source.before);
+								if (group.write) {
+									await writeContent(group.handle!, group.write.after!, group.source.before);
+									if (writtenIdentities && !group.write.validationOnly) {
+										writtenDescriptors.push([group.write, group.handle!]);
+									}
+								}
 								if (group.mode !== undefined && process.platform !== "win32")
 									await group.handle!.chmod(group.mode);
 							}
@@ -4090,6 +4103,7 @@ export class WorkspaceSandboxService {
 									applied.push(change);
 								}
 								await writeContent(descriptor, change.after!, change.before);
+								if (writtenIdentities) writtenDescriptors.push([change, descriptor]);
 								continue;
 							}
 							const stagedEntry = staging.get(change);
@@ -4166,6 +4180,11 @@ export class WorkspaceSandboxService {
 							assertRootBindings();
 						} catch (error) {
 							throw effectCommitFailure(error, hasTransactionSideEffects() ? "poisoned" : "recoverable");
+						}
+						if (writtenIdentities && writtenDescriptors.length) {
+							await mapFilesystem(writtenDescriptors, async ([change, descriptor]) => {
+								writtenIdentities.set(change, await descriptor.stat({ bigint: true }));
+							});
 						}
 						committed = true;
 					} catch (error) {
@@ -4354,10 +4373,8 @@ export class WorkspaceSandboxService {
 	): Promise<WorkspaceExecutionSnapshot> {
 		this.assertOpen();
 		const sourceRoot = path.resolve(options.cwd);
-		const ancestors: SandboxWorkspaceChange[] = [];
-		for (let checkpoint = parent; checkpoint; checkpoint = checkpoint.parent)
-			ancestors.push(...checkpoint.changes);
-		const releaseParent = retainWorkspaceChanges(ancestors);
+		const parentPools = collectCheckpointPools(parent);
+		const releaseParent = retainPools(parentPools);
 		let capturedSnapshot: WorkspaceExecutionSnapshot | undefined;
 		try {
 			const resolvedDriver = await this.resolveDriver(
@@ -4411,7 +4428,7 @@ export class WorkspaceSandboxService {
 							output: captured.output,
 							changes,
 							executionMetrics: { ...options.executionMetrics?.() },
-							dispose: retainWorkspaceChanges([...changes, ...ancestors]),
+							dispose: retainPools(new Set([...collectChangePools(changes), ...parentPools])),
 						});
 					};
 					return resolvedDriver.driver === "in_memory"
@@ -5631,10 +5648,11 @@ export class WorkspaceSandboxService {
 		if (options.inPlaceMutations !== false) {
 			const inherited = parent ? this.inMemoryAncestorOverlay(parent) : { overlay: undefined, ancestors: undefined };
 			if (inherited) {
-				const releaseAncestors = inherited.ancestors?.length ? retainWorkspaceChanges(inherited.ancestors) : undefined;
+				const parentPools = collectCheckpointPools(parent);
+				const releaseAncestors = parentPools.size ? retainPools(parentPools) : undefined;
 				try {
 					return this.createBranch(
-						await this.executeFilesystemMutation(context, execute, undefined, inherited.overlay, inherited.ancestors),
+						await this.executeFilesystemMutation(context, execute, undefined, inherited.overlay, inherited.ancestors, parentPools),
 						sourceRoot,
 						context.action,
 						parent,
@@ -5662,6 +5680,7 @@ export class WorkspaceSandboxService {
 		workspace?: SandboxWorkspaceContext,
 		overlay?: InMemoryFileOverlay,
 		ancestors?: readonly SandboxWorkspaceChange[],
+		parentPools?: ReadonlySet<ContentChunkPool>,
 	): Promise<WorkspaceExecutionSnapshot> {
 		const contents = workspace?.contents ?? (await this.createContentPool());
 		const release = contents?.retain();
@@ -6048,7 +6067,7 @@ export class WorkspaceSandboxService {
 				changes: workspace ? captured : ownSandboxChanges(captured),
 				readInputs,
 				executionMetrics: {},
-				dispose: workspace ? undefined : retainWorkspaceChanges(ancestors?.length ? [...captured, ...ancestors] : captured),
+				dispose: workspace ? undefined : retainPools(new Set([...collectChangePools(captured), ...(parentPools ?? [])])),
 			};
 			if (readInputs) readVersions = [];
 			return snapshot;
@@ -6731,14 +6750,39 @@ export class WorkspaceSandboxService {
 											initialEntry.targetDigest === change.after.targetDigest;
 								return initialMatches && sameSandboxState(current, change.after);
 							}
-							const current = await readRegularState(change.target, undefined, view, workspace.contents);
-							if (change.after !== undefined)
+							let current: RegularFileState | undefined;
+							if (change.after === undefined) {
+								const exists = await view.stat(change.target).then(() => true, (error) => {
+									if (isMissing(error)) return false;
+									throw error;
+								});
+								if (exists) return false;
+							} else {
+								const limit = workspace.contents?.limits.maxLogicalBytes ?? speculativeConfig().filesystem.maxTreeBytes;
+								const stat = await view.stat(change.target).catch((error) => {
+									if (isMissing(error)) return undefined;
+									throw error;
+								});
+								if (!stat?.isFile() || stat.size !== BigInt(change.after.byteLength) || stat.size > BigInt(limit))
+									return false;
+								const verified = await captureFileDigest(change.target, limit, undefined, true, view, stat);
+								if (
+									verified.bytesRead !== change.after.byteLength ||
+									`sha256:${verified.hash}` !== contentDigest(change.after)
+								)
+									return false;
 								await assertFileAliases(
 									change.root,
 									change.target,
 									change.afterAliases ?? (change.operation ? change.aliases : undefined) ?? [change.target],
-									current?.identity,
+									verified.stat,
 								);
+								current = {
+									content: change.after,
+									mode: process.platform === "win32" ? 0 : Number(verified.stat.mode & 511n),
+									identity: verified.stat,
+								};
+							}
 							const normalized = path.normalize(change.resource);
 							const initialEntry = workspace.initialStructure.entries.get(normalized);
 							const initialMatches =
@@ -6748,17 +6792,10 @@ export class WorkspaceSandboxService {
 										current !== undefined &&
 										initialEntry.size === current.content.byteLength &&
 										(!current.identity || initialEntry.changeDigest === statChangeDigest(current.identity));
+							const expectedMode = change.afterMode ?? change.beforeMode ?? 0;
 							if (
 								!initialMatches ||
-								!sameSandboxState(
-									current,
-									change.after === undefined
-										? undefined
-										: {
-												content: change.after,
-												mode: change.afterMode ?? change.beforeMode ?? 0,
-											},
-								) ||
+								(current !== undefined && expectedMode !== 0 && !sameExecutableMode(current.mode, expectedMode)) ||
 								(process.platform === "linux" &&
 									change.afterModified !== undefined &&
 									String(current?.identity?.mtimeNs) !== change.afterModified)
@@ -6774,12 +6811,13 @@ export class WorkspaceSandboxService {
 					).catch(() => [false])
 				).every(Boolean)
 			) {
-				for (const [normalized, item] of verifiedCommitted) {
+				await mapFilesystem([...verifiedCommitted], async ([normalized, item]) => {
 					if (item.hasAfter) await workspace.pinObject(item.target);
 					workspace.baselineFrontier.set(normalized, item.state);
-				}
+				});
 				continue;
 			}
+			const writtenIdentities = new Map<SandboxFileChange, BigIntStats>();
 			await this.commit(
 				{
 					output: { result: { content: [], details: {} }, isError: false },
@@ -6787,28 +6825,63 @@ export class WorkspaceSandboxService {
 				},
 				undefined,
 				view,
+				undefined,
+				undefined,
+				writtenIdentities,
 			);
-			for (const change of changes)
-				if (!change.validationOnly && isSandboxFileChange(change)) {
-					if (change.after !== undefined) await workspace.pinObject(change.target);
-					workspace.baselineFrontier.set(
-						path.normalize(change.resource),
-						await readRegularState(change.target, undefined, view, workspace.contents),
-					);
+			const fileChanges = changes.filter(
+				(change): change is SandboxFileChange => !change.validationOnly && isSandboxFileChange(change),
+			);
+			const maxBytes = workspace.contents?.limits.maxLogicalBytes ?? speculativeConfig().filesystem.maxTreeBytes;
+			await mapFilesystem(fileChanges, async (change) => {
+				const normalized = path.normalize(change.resource);
+				if (change.after === undefined) {
+					workspace.baselineFrontier.set(normalized, undefined);
+					return;
 				}
+				const pinned = await workspace.pinObject(change.target);
+				const written = writtenIdentities.get(change);
+				let identity = pinned;
+				if (!written || !sameFilesystemIdentity(written, pinned)) {
+					const verified = await captureFileDigest(change.target, maxBytes, undefined, true, view, pinned);
+					if (
+						verified.bytesRead !== change.after.byteLength ||
+						`sha256:${verified.hash}` !== contentDigest(change.after)
+					) {
+						throw new Error(`materialized checkpoint file changed: ${change.resource}`);
+					}
+					identity = verified.stat;
+				}
+				workspace.baselineFrontier.set(normalized, {
+					content: change.after,
+					mode: process.platform === "win32" ? 0 : Number(identity.mode & 511n),
+					identity,
+				});
+			});
 		}
 	}
 }
-function retainWorkspaceChanges(changes: readonly SandboxWorkspaceChange[]): () => Promise<void> {
-	const pools = new Set(
-		changes
-			.flatMap((change) => (isSandboxFileChange(change) ? [change.before, change.after] : []))
-			.filter((value): value is ChunkedContent => value instanceof ChunkedContent)
-			.map((value) => value.pool),
-	);
-	const releases = [...pools].map((pool) => pool.retain());
+function collectChangePools(changes: readonly SandboxWorkspaceChange[]): Set<ContentChunkPool> {
+	const pools = new Set<ContentChunkPool>();
+	for (const change of changes) {
+		if (!isSandboxFileChange(change)) continue;
+		if (change.before instanceof ChunkedContent) pools.add(change.before.pool);
+		if (change.after instanceof ChunkedContent) pools.add(change.after.pool);
+	}
+	return pools;
+}
+function collectCheckpointPools(parent: WorkspaceCheckpoint | undefined): Set<ContentChunkPool> {
+	const pools = new Set<ContentChunkPool>();
+	for (let current = parent; current; current = current.parent) {
+		for (const pool of current.pools) pools.add(pool);
+	}
+	return pools;
+}
+function retainPools(pools: Iterable<ContentChunkPool>): () => Promise<void> {
+	const releases: (() => Promise<void>)[] = [];
+	for (const pool of pools) releases.push(pool.retain());
 	return async () => {
-		await Promise.all(releases.map((release) => release()));
+		if (releases.length) await Promise.all(releases.map((release) => release()));
 	};
 }
 async function captureWorkspaceChanges(
@@ -9298,11 +9371,17 @@ async function createWorkspaceTransactionDriver(
 		boundarySnapshot = snapshot;
 		return (boundaryMaxChangeTimeMs = max);
 	};
+	let initialBaselineBytes = 0;
+	for (const [resource, state] of workspace.baselineFrontier) {
+		if (workspace.initialStructure.entries.get(resource)?.kind === "file") {
+			initialBaselineBytes += contentMemory(state?.content);
+		}
+	}
 	let versions: WorkspaceContentSnapshot = {
 		snapshot: workspace.initialStructure,
 		files: new Map(),
 		unresolvedCount: 0,
-		capturedBytes: workspace.baselineFrontier.size === 0 ? 0 : undefined,
+		capturedBytes: initialBaselineBytes,
 	};
 	let fencedMode: "none" | "lazy" | "eager" = versions.snapshot.complete && !workspace.liveLower ? "eager" : "none";
 	const active = new Set<Capture>();
