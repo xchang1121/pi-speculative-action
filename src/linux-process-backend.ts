@@ -2874,8 +2874,8 @@ export class LinuxProcessReuseBackend {
 							}
 						} finally {
 							phase = { kind: "closed" };
-							session.stopLiveWatch?.();
-							session.stopLiveWatch = undefined;
+							session.liveWatch?.stop();
+							session.liveWatch = undefined;
 							session.onConsumerRefsHandler = undefined;
 							session.domainBoosted = false;
 							if (this.boostedSessions.delete(session)) this.wakeBackgroundTurns();
@@ -3147,7 +3147,7 @@ export class LinuxProcessReuseBackend {
 			domainBoosted: false,
 			draining: false,
 			onConsumerRefsHandler: undefined as ((count: number, activeWaiters: number, boostedWaiters: number) => void) | undefined,
-			stopLiveWatch: undefined as (() => void) | undefined,
+			liveWatch: undefined as LiveAdoptabilityWatch | undefined,
 			resolveExternalReleased,
 			// Concurrent writers retain their live trace or settled writes for ownership attribution.
 			writers: workspaceWriterRecords(input.workspace),
@@ -3238,8 +3238,8 @@ export class LinuxProcessReuseBackend {
 		callbacks.onExternalReleased?.(externalReleased);
 		const syncSessionLiveWatch = () => {
 			const active = session.liveWatchRefs > 0 && !session.signal.aborted && session.incompleteReasons.size === 0;
-			if (active && !session.stopLiveWatch) {
-				session.stopLiveWatch = watchLiveAdoptability(
+			if (active && !session.liveWatch) {
+				session.liveWatch = watchLiveAdoptability(
 					() => session.liveWatchRefs > 0 && !session.signal.aborted && session.incompleteReasons.size === 0,
 					async () => {
 						// Single-stream tree probe: root's traceTail observes every descendant PID with complete parent creation history.
@@ -3259,10 +3259,10 @@ export class LinuxProcessReuseBackend {
 					session.signal,
 					{ ignoreForeground: true },
 				);
-			} else if (!active && session.stopLiveWatch) {
-				const stop = session.stopLiveWatch;
-				session.stopLiveWatch = undefined;
-				stop();
+			} else if (!active && session.liveWatch) {
+				const watch = session.liveWatch;
+				session.liveWatch = undefined;
+				watch.stop();
 			}
 		};
 		callbacks.onActorWait?.((waitSignal, waitOptions) => {
@@ -3270,10 +3270,12 @@ export class LinuxProcessReuseBackend {
 			const boost = waitOptions?.boost === true;
 			const onWaitStale = waitOptions?.onWaitStale;
 			let released = false;
+			const hadWatch = Boolean(session.liveWatch);
 			session.liveWatchRefs++;
 			if (onWaitStale) session.waitStaleListeners.add(onWaitStale);
 			if (boost && ++session.boostRefs === 1) syncDomainPriority();
 			syncSessionLiveWatch();
+			if (hadWatch && (boost || onWaitStale)) session.liveWatch?.trigger();
 			const stop = () => {
 				if (released) return;
 				released = true;
@@ -3889,7 +3891,7 @@ export class LinuxProcessReuseBackend {
 								guardFilesystemSemanticsWithin: [session.workspace.sandboxRoot, session.sourceRoot],
 								hermeticNetwork: true,
 							});
-						let stopLiveHandoffWatch: (() => void) | undefined;
+						let stopLiveHandoffWatch: LiveAdoptabilityWatch | undefined;
 						let probeStopped = false;
 						let lastTailVersion = -1;
 						let lastHostChangeEpoch = -1;
@@ -4433,7 +4435,7 @@ export class LinuxProcessReuseBackend {
 								for (const notify of [...session.waitStaleListeners]) notify(hit.reason);
 								return;
 							}
-							stopLiveHandoffWatch?.();
+							stopLiveHandoffWatch?.stop();
 							stopLiveHandoffWatch = undefined;
 							if (!domain && session.invocation)
 								markSessionUnadoptable(session, hit.reason, { transient: hit.transient });
@@ -4446,7 +4448,10 @@ export class LinuxProcessReuseBackend {
 							)
 								session.controller.abort();
 						};
-						if (!domain) session.rootProbe = probeSelfUnadoptable;
+						if (!domain) {
+							session.rootProbe = probeSelfUnadoptable;
+							if (session.boostRefs > 0) session.liveWatch?.trigger();
+						}
 						const advancing = (advance = async () => true) =>
 							this.handoffs.observeRunning(weakKey, work, async () => {
 								const hit = await probeSelfUnadoptable(true);
@@ -4473,7 +4478,7 @@ export class LinuxProcessReuseBackend {
 						const releaseAdvance = advancing();
 						releaseRunning = () => {
 							probeStopped = true;
-							stopLiveHandoffWatch?.();
+							stopLiveHandoffWatch?.stop();
 							stopLiveHandoffWatch = undefined;
 							if (session.rootProbe === probeSelfUnadoptable) session.rootProbe = undefined;
 							releaseAdvance();
@@ -6335,30 +6340,55 @@ function markSessionUnadoptable(
 		});
 	}
 }
+interface LiveAdoptabilityWatch {
+	readonly stop: () => void;
+	readonly trigger: () => void;
+}
 function watchLiveAdoptability(
 	active: () => boolean,
 	probe: () => Promise<boolean>,
 	signal?: AbortSignal,
 	options?: { readonly ignoreForeground?: boolean },
-): () => void {
+): LiveAdoptabilityWatch {
 	let stopped = !active();
 	let checking = false;
+	let pendingTrigger = false;
 	const tick = () => {
 		if (stopped || checking || (!options?.ignoreForeground && hasForegroundWork()) || !active()) return;
 		checking = true;
-		void probe().then((hit) => { if (hit) stop(); }).finally(() => { checking = false; });
+		pendingTrigger = false;
+		void probe()
+			.then((hit) => {
+				if (hit) stop();
+			})
+			.finally(() => {
+				checking = false;
+				if (pendingTrigger && !stopped) {
+					pendingTrigger = false;
+					tick();
+				}
+			});
+	};
+	const trigger = () => {
+		if (stopped) return;
+		if (checking) {
+			pendingTrigger = true;
+			return;
+		}
+		tick();
 	};
 	const timer = stopped ? undefined : setInterval(tick, speculativeConfig().nativeBuild.domainPollMs);
 	timer?.unref?.();
 	const stop = () => {
 		stopped = true;
+		pendingTrigger = false;
 		if (timer) clearInterval(timer);
 	};
 	if (!stopped) {
 		tick();
 		signal?.addEventListener("abort", stop, { once: true });
 	}
-	return stop;
+	return { stop, trigger };
 }
 async function sealSessionEvidence(
 	session: ActiveSession,

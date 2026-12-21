@@ -607,6 +607,12 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		);
 	}
 	private releaseUnreferenced(entry: Entry<Output>) {
+		if (entry.phase === "running" && entry.unadoptable && !entry.partialOnly) {
+			if (!entry.pins && !entry.externalRefs && !this.hasParentUsers(entry) && this.running.has(entry)) {
+				entry.work.controller.abort();
+			}
+			return;
+		}
 		if (this.hasActiveLeases(entry)) return;
 		if (entry.phase === "running") {
 			if (this.canKeepDetached(entry)) return;
@@ -954,22 +960,22 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 								},
 								onUnadoptable: (reason, options) => {
 									if (entry.work.controller.signal.aborted) return;
+									const alreadyNonPartial = entry.unadoptable !== undefined && !entry.partialOnly;
 									entry.unadoptable ??= reason;
 									if (entry.actorWaitAborts) {
 										for (const waitAbort of [...entry.actorWaitAborts.keys()]) waitAbort.abort();
 									}
-									if (options?.continuePartial && this.hasPartialOutputs(entry)) {
+									this.dropFromPool(entry);
+									if (!alreadyNonPartial && options?.continuePartial && this.hasPartialOutputs(entry)) {
 										entry.partialOnly = true;
 										this.syncLiveWatch(entry);
-										this.dropFromPool(entry);
 										return;
 									}
+									entry.partialOnly = false;
 									this.syncLiveWatch(entry);
 									if (!options?.transient && !entry.parent && entry.key && entry.route.reuse === "exclusive_branch")
 										this.rememberEpochKey(this.unadoptableKeys, entry.key.key, entry.id, reason);
-									if (!entry.pins && !entry.externalRefs && !this.hasParentUsers(entry)) {
-										entry.work.controller.abort();
-									}
+									this.releaseUnreferenced(entry);
 								},
 								onActorWait: (watch) => {
 									entry.actorWaitWatch = watch;
