@@ -54,7 +54,6 @@ import {
 	captureFileDigest,
 	captureFilesystemEntry,
 	captureStableFile,
-	FILESYSTEM_NON_ATIME_OBSERVATION_FIELDS,
 	FILESYSTEM_OBSERVATION_FIELDS,
 	type FilesystemObservationEvidence,
 	type FilesystemObservationField,
@@ -646,11 +645,9 @@ interface DomainExecution {
 interface LiveAdoptabilityResult {
 	readonly reason: string;
 	readonly transient?: boolean;
-	readonly waitOnly?: boolean;
 }
 type CommittedReplayedMeta = {
-	readonly dep: Extract<DynamicDependency, { kind: "metadata" }>;
-	readonly pid?: number;
+	readonly pid: number;
 	readonly ancestors?: readonly number[];
 };
 function registerSessionWriter(session: ActiveSession, writer: SessionWriter): void {
@@ -992,7 +989,6 @@ export class LinuxProcessReuseBackend {
 	}
 	private async waitForBackgroundTurn(
 		session: {
-			readonly boostRefs: number;
 			readonly activeHandoffWaiters: number;
 			readonly draining: boolean;
 		},
@@ -1002,7 +998,6 @@ export class LinuxProcessReuseBackend {
 			!signal?.aborted &&
 			!session.draining &&
 			!isForegroundPriority() &&
-			session.boostRefs === 0 &&
 			session.activeHandoffWaiters === 0 &&
 			(this.boostedSessions.size > 0 || hasForegroundWork())
 		) {
@@ -2639,7 +2634,6 @@ export class LinuxProcessReuseBackend {
 				for (const writer of session.ownWriters) session.writers?.delete(writer);
 				session.ownWriters.length = 0;
 				session.writersByPid.clear();
-				session.committedReplayedMeta.length = 0;
 				session.committedReplayedMetaByPath.clear();
 			};
 			const publishBackgroundInputs = (files: ResourceObjectInputs): boolean => {
@@ -3118,8 +3112,6 @@ export class LinuxProcessReuseBackend {
 			handoffProbes: new Set<(snap?: TraceTail) => Promise<boolean>>(),
 			syncLiveWatch: undefined as (() => void) | undefined,
 			liveWatchRefs: 0,
-			boostRefs: 0,
-			waitStaleListeners: new Set<(reason: string) => void>(),
 			handoffConsumerRefs: 0,
 			activeHandoffWaiters: 0,
 			boostedHandoffWaiters: 0,
@@ -3132,7 +3124,6 @@ export class LinuxProcessReuseBackend {
 			writers: workspaceWriterRecords(input.workspace),
 			ownWriters: [] as SessionWriter[],
 			writersByPid: new Map<number, SessionWriter[]>(),
-			committedReplayedMeta: [] as CommittedReplayedMeta[],
 			committedReplayedMetaByPath: new Map<string, CommittedReplayedMeta[]>(),
 			fileEvidence: new WeakMap<object, SessionWriter>(),
 			metrics: emptyWorldReuseMetrics() as MutableLinuxProcessReuseMetrics,
@@ -3204,7 +3195,7 @@ export class LinuxProcessReuseBackend {
 		externalReleased: Promise<void>,
 	): void {
 		const syncDomainPriority = () => {
-			const shouldBoost = session.boostRefs > 0 || session.boostedHandoffWaiters > 0;
+			const shouldBoost = session.boostedHandoffWaiters > 0;
 			if (shouldBoost === session.domainBoosted) return;
 			session.domainBoosted = shouldBoost;
 			if (session.domain && !session.domain.closed) session.domain.priority?.(shouldBoost);
@@ -3240,13 +3231,7 @@ export class LinuxProcessReuseBackend {
 						const snap = session.rootTrace ? await session.rootTrace.read().catch(() => undefined) : undefined;
 						if (needsRoot() && session.rootProbe) {
 							const hit = await session.rootProbe(snap);
-							if (hit) {
-								if (hit.waitOnly) {
-									for (const notify of [...session.waitStaleListeners]) notify(hit.reason);
-								} else {
-									markSessionUnadoptable(session, hit.reason, { transient: hit.transient });
-								}
-							}
+							if (hit) markSessionUnadoptable(session, hit.reason, { transient: hit.transient });
 						}
 						for (const probeHandoff of [...session.handoffProbes]) {
 							if (await probeHandoff(snap)) session.handoffProbes.delete(probeHandoff);
@@ -3263,25 +3248,17 @@ export class LinuxProcessReuseBackend {
 			}
 		};
 		session.syncLiveWatch = syncSessionLiveWatch;
-		callbacks.onActorWait?.((waitSignal, waitOptions) => {
+		callbacks.onActorWait?.((waitSignal) => {
 			if (session.signal.aborted) return () => {};
-			const boost = waitOptions?.boost === true;
-			const onWaitStale = waitOptions?.onWaitStale;
 			let released = false;
-			const hadWatch = Boolean(session.liveWatch);
 			session.liveWatchRefs++;
-			if (onWaitStale) session.waitStaleListeners.add(onWaitStale);
-			if (boost && ++session.boostRefs === 1) syncDomainPriority();
 			syncSessionLiveWatch();
-			if (hadWatch && (boost || onWaitStale)) session.liveWatch?.trigger();
 			const stop = () => {
 				if (released) return;
 				released = true;
 				waitSignal.removeEventListener("abort", stop);
 				session.signal.removeEventListener("abort", stop);
-				if (onWaitStale) session.waitStaleListeners.delete(onWaitStale);
 				session.liveWatchRefs = Math.max(0, session.liveWatchRefs - 1);
-				if (boost && session.boostRefs > 0 && --session.boostRefs === 0) syncDomainPriority();
 				syncSessionLiveWatch();
 			};
 			if (waitSignal.aborted || session.signal.aborted) stop();
@@ -3635,7 +3612,7 @@ export class LinuxProcessReuseBackend {
 						signal,
 						scope: session.scope,
 						join: isStable,
-						boostedWait: () => session.boostRefs > 0 || session.boostedHandoffWaiters > 0 || isForegroundPriority(),
+						boostedWait: () => session.boostedHandoffWaiters > 0 || isForegroundPriority(),
 						producer: {
 							ownership: session.ownership,
 							executablePath,
@@ -3760,16 +3737,14 @@ export class LinuxProcessReuseBackend {
 								.commitEffects()
 								.then(
 									() => {
-										for (const dep of certificate.dependencyCertificate.dependencies) {
-											if (dep.kind !== "metadata") continue;
-											const entry: CommittedReplayedMeta = {
-												dep,
-												...(domain ? { pid: domain.pid, ancestors: domain.ancestors } : {}),
-											};
-											session.committedReplayedMeta.push(entry);
-											let list = session.committedReplayedMetaByPath.get(dep.path);
-											if (!list) session.committedReplayedMetaByPath.set(dep.path, (list = []));
-											list.push(entry);
+										if (domain) {
+											for (const dep of certificate.dependencyCertificate.dependencies) {
+												if (dep.kind !== "metadata") continue;
+												const entry: CommittedReplayedMeta = { pid: domain.pid, ancestors: domain.ancestors };
+												let list = session.committedReplayedMetaByPath.get(dep.path);
+												if (!list) session.committedReplayedMetaByPath.set(dep.path, (list = []));
+												list.push(entry);
+											}
 										}
 										acquired.settle?.(true, true);
 									},
@@ -3939,36 +3914,22 @@ export class LinuxProcessReuseBackend {
 						let lastTailVersion = -1;
 						let lastHostCheckTailVersion = -1;
 						let checkedWriteIndex = 0;
-						let checkedCommittedMetaIndex = 0;
-						let lastExternalCheckTailVersion = -1;
 						const checkedReads = new Set<string>();
 						const checkedListings = new Set<string>();
 						const checkedMetadata = new Set<string>();
 						const checkedHostFileStamps = new Map<string, string>();
-						const checkedExternalWaitKeys = new Map<string, Sha256Digest | null>();
 						const changedWorkspaceFiles = new Set<string>();
-						let canonicalSourceRoot: string | undefined;
-						let checkpointModifiedSet: ReadonlySet<string> | undefined;
-						const matchesRelOrDirectChild = (norm: string, candidate: string, includeChild: boolean) =>
-							candidate === norm ||
-							(includeChild && (norm ? candidate.startsWith(`${norm}/`) && !candidate.includes("/", norm.length + 1) : !candidate.includes("/")));
-						const ownWriterTouched = (norm: string, includeChild: boolean): boolean =>
-							session.ownWriters.some(
-								(w) => (!w.replayed || w.evidence !== undefined) && w.written?.some((p) => matchesRelOrDirectChild(norm, p, includeChild)),
-							);
-						const isExcludedExternalTarget = (
+						const isExcludedExternalInput = (
 							target: string,
 							processCfg: ReturnType<typeof speculativeConfig>["processReuse"],
-							forInput: boolean,
 						) =>
 							pathContains(session.sourceRoot, target) ||
 							pathContains(session.workspace.sandboxRoot, target) ||
 							pathContains(session.processRoot, target) ||
 							containsAnyFilesystemPath(processCfg.contentAddressedPaths, target) ||
-							Boolean(classifyObservedSpecialPath(target, processCfg, forInput)) ||
-							(forInput
-								? processCfg.stableDevices.includes(target) || Boolean(session.gitDirectory && pathContains(session.gitDirectory, target))
-								: containsAnyFilesystemPath(session.deniedPaths, target));
+							Boolean(classifyObservedSpecialPath(target, processCfg, true)) ||
+							processCfg.stableDevices.includes(target) ||
+							Boolean(session.gitDirectory && pathContains(session.gitDirectory, target));
 						const isPrivateShadowedHostTarget = (target: string): boolean => {
 							try {
 								lstatSync(privateBackingPath(session, target), { bigint: true });
@@ -3976,229 +3937,6 @@ export class LinuxProcessReuseBackend {
 							} catch (error) {
 								return !missing(error);
 							}
-						};
-						// Unified consumer-scoped stat verdict for workspace (first-observation vs frozen projection and host deltas)
-						// and external metadata; stats live host only on external targets, host change, or proven projection mismatch.
-						const verifyObservedStat = (
-							snap: TraceTail,
-							rawPath: string,
-							follow: boolean,
-							fields: readonly FilesystemObservationField[] | undefined,
-							digest: Sha256Digest,
-							nonAtimeDigest: Sha256Digest | undefined,
-							sourceTag: "live_stat" | "replayed_child",
-							hostChanged = false,
-						): LiveAdoptabilityResult | undefined => {
-							if (rawPath.split("/").includes("..")) return undefined;
-							const all = fields ?? FILESYSTEM_OBSERVATION_FIELDS;
-							const hasAtime = all.includes("atimeNs");
-							const expected = hasAtime ? nonAtimeDigest : digest;
-							if (!expected) return undefined;
-							const compareFields =
-								all === FILESYSTEM_OBSERVATION_FIELDS || all === FILESYSTEM_NON_ATIME_OBSERVATION_FIELDS
-									? FILESYSTEM_NON_ATIME_OBSERVATION_FIELDS
-									: hasAtime
-										? all.filter((f) => f !== "atimeNs")
-										: all;
-							if (!compareFields.length) return undefined;
-							const resolved = path.posix.resolve(rawPath);
-							const logical = session.projection.toLogical(resolved);
-							const rel = relativeFilesystemPath(session.sourceRoot, logical);
-							const statHostWithCanonical = (targetPath: string) => {
-								const stat = follow ? statSync(targetPath, { bigint: true }) : lstatSync(targetPath, { bigint: true });
-								const canonical = follow
-									? realpathSync.native(targetPath)
-									: path.posix.join(realpathSync.native(path.posix.dirname(targetPath)), path.posix.basename(targetPath));
-								return { stat, canonical };
-							};
-							if (rel !== undefined) {
-								const changed = hostChanged || changedWorkspacePaths.has(logical);
-								if (
-									!changed &&
-									(!session.workspace.frozenProjectedSourceStat ||
-										hasExcludedSegment(rel, speculativeConfig().filesystem.excludes) ||
-										(session.gitDirectory && pathContains(session.gitDirectory, logical)) ||
-										containsAnyFilesystemPath(session.deniedPaths, logical))
-								)
-									return undefined;
-								const phys = session.projection.toPhysical(logical);
-								if (snap.writtenPaths?.has(logical) || (phys && snap.writtenPaths?.has(phys))) return undefined;
-								const normRel = slash(rel);
-								checkpointModifiedSet ??= new Set(session.workspace.checkpointModified?.() ?? []);
-								if (checkpointModifiedSet.has(normRel)) return undefined;
-								const frozenSource = !changed ? session.workspace.frozenProjectedSourceStat!(rel, follow) : undefined;
-								if (!changed && (!frozenSource || filesystemObservationDigest(frozenSource, compareFields) === expected))
-									return undefined;
-								const isDir = frozenSource?.isDirectory() ?? true;
-								if (ownWriterTouched(normRel, isDir)) return undefined;
-								if (isDir) {
-									for (const mod of checkpointModifiedSet) if (matchesRelOrDirectChild(normRel, mod, true)) return undefined;
-									if (snap.writtenPaths?.size)
-										for (const w of snap.writtenPaths)
-											if (path.posix.dirname(session.projection.toLogical(path.posix.resolve(w))) === logical) return undefined;
-								}
-								const mode = follow ? "stat" : "lstat";
-								let hostStat: BigIntStats;
-								try {
-									const live = statHostWithCanonical(logical);
-									hostStat = live.stat;
-									if (!changed) {
-										const canonRoot = (canonicalSourceRoot ??= realpathSync.native(session.sourceRoot));
-										if (live.canonical !== (rel ? path.posix.join(canonRoot, rel) : canonRoot)) return undefined;
-									}
-								} catch (error) {
-									if (!missing(error)) return undefined;
-									this.setError(undefined, `actor_running_input_changed:${logical}`);
-									return { reason: `input_changed:${logical} [src=${sourceTag} mode=${mode} host=missing]`, transient: true, waitOnly: true };
-								}
-								if (filesystemObservationDigest(hostStat, compareFields) === expected) return undefined;
-								const detail = frozenSource
-									? (() => {
-											const diff = compareFields.filter((f) => frozenSource[f] !== hostStat[f]);
-											return diff.length === 0 ? "proj=host_eq" : `proj_vs_host=${diff.join("+")}`;
-										})()
-									: "host_changed";
-								this.setError(undefined, `actor_running_input_changed:${logical}`);
-								return { reason: `input_changed:${logical} [src=${sourceTag} mode=${mode} ${detail}]`, transient: true, waitOnly: true };
-							}
-							if (hostChanged) return undefined;
-							const processCfg = speculativeConfig().processReuse;
-							const classifyMount = (candidate: string): "skip" | "host" | "private_root" => {
-								if (isExcludedExternalTarget(candidate, processCfg, false)) return "skip";
-								const mount = resolveSessionMount(session.kernelMountNs.mounts, candidate);
-								if (mount?.kind !== "private") return "host";
-								return candidate === mount.mountPath && compareFields.includes("ctimeNs") ? "private_root" : "skip";
-							};
-							const targetKind = classifyMount(resolved);
-							if (targetKind === "skip") return undefined;
-							let isPrivateMountRoot = targetKind === "private_root";
-							let live: { readonly stat: BigIntStats; readonly canonical: string };
-							try {
-								live = statHostWithCanonical(resolved);
-							} catch (error) {
-								if (!missing(error)) return undefined;
-								this.setError(undefined, `actor_running_input_changed:${resolved}`);
-								return { reason: `input_changed:${resolved}`, transient: true, waitOnly: true };
-							}
-							if (live.canonical !== resolved) {
-								const canonKind = classifyMount(live.canonical);
-								if (canonKind === "skip") return undefined;
-								if (canonKind === "private_root") isPrivateMountRoot = true;
-							}
-							if (filesystemObservationDigest(live.stat, compareFields) !== expected) {
-								const since = session.sealing.privateSince;
-								if (isPrivateMountRoot && since !== undefined && settledFilesystemStat(live.stat, since, resolved))
-									return undefined;
-								this.setError(undefined, `actor_running_input_changed:${resolved}`);
-								return { reason: `input_changed:${resolved}`, transient: true, waitOnly: true };
-							}
-							return undefined;
-						};
-						// Check live non-revoked workspace/external metadata and committed replayed deps once at consumer wait
-						// entry and once per newly observed entry during the wait; final admission remains authoritative.
-						const checkConsumerWaitExternalInputs = (snap: TraceTail): LiveAdoptabilityResult | undefined => {
-							if (session.boostRefs <= 0) {
-								if (lastExternalCheckTailVersion !== -1) {
-									lastExternalCheckTailVersion = -1;
-									checkedExternalWaitKeys.clear();
-									checkedCommittedMetaIndex = 0;
-								}
-								return undefined;
-							}
-							if (snap.version !== lastExternalCheckTailVersion) {
-								if (snap.liveStats) {
-									for (const [statKey, obs] of snap.liveStats) {
-										const obsDigest = obs.nonAtimeDigest ?? obs.digest;
-										if (checkedExternalWaitKeys.get(statKey) === obsDigest) continue;
-										const sep = statKey.indexOf("\0");
-										const target = sep > 0 ? statKey.slice(0, sep) : "";
-										if (!target || snap.writtenPaths?.has(target)) {
-											checkedExternalWaitKeys.set(statKey, obsDigest);
-											continue;
-										}
-										const hit = verifyObservedStat(
-											snap, target, statKey.charCodeAt(sep + 1) === 49, obs.fields, obs.digest, obs.nonAtimeDigest, "live_stat",
-										);
-										if (hit) return hit;
-										checkedExternalWaitKeys.set(statKey, obsDigest);
-									}
-								}
-								const processCfg = speculativeConfig().processReuse;
-								const selfUid = BigInt(process.getuid?.() ?? -1);
-								let hostStatCache: Map<string, BigIntStats | null> | undefined;
-								const lstatHostCached = (targetPath: string): BigIntStats | null => {
-									hostStatCache ??= new Map();
-									const cached = hostStatCache.get(targetPath);
-									if (cached !== undefined) return cached;
-									try {
-										const stat = lstatSync(targetPath, { bigint: true });
-										hostStatCache.set(targetPath, stat);
-										return stat;
-									} catch {
-										hostStatCache.set(targetPath, null);
-										return null;
-									}
-								};
-								const checkUnqualifiedHostRead = (rawPath: string, listed: boolean): LiveAdoptabilityResult | undefined => {
-									if (rawPath.split("/").includes("..")) return undefined;
-									const target = path.posix.resolve(rawPath);
-									if (
-										snap.writtenPaths?.has(target) ||
-										containsAnyFilesystemPath(processCfg.volatilePaths, target) ||
-										isExcludedExternalTarget(target, processCfg, true) ||
-										isPrivateShadowedHostTarget(target)
-									)
-										return undefined;
-									const hostStat = lstatHostCached(target);
-									if (
-										!hostStat ||
-										hostStat.isSymbolicLink() ||
-										(!hostStat.isFile() && !(listed && hostStat.isDirectory()))
-									)
-										return undefined;
-									let unqualified = false;
-									let cur = target;
-									let info: BigIntStats = hostStat;
-									for (;;) {
-										if (info.isSymbolicLink()) return undefined;
-										if (!isQualifiedHostInputStat(info, selfUid)) unqualified = true;
-										const parent = path.posix.dirname(cur);
-										if (parent === cur) break;
-										cur = parent;
-										const parentStat = lstatHostCached(cur);
-										if (!parentStat) return undefined;
-										info = parentStat;
-									}
-									if (unqualified)
-										return { reason: `top_evidence:mutable:external_input:probe:${target}`, waitOnly: true };
-									return undefined;
-								};
-								for (const [prefix, paths, forceListed] of [
-									["r_in", snap.readPaths, false],
-									["l_in", snap.listedPaths, true],
-								] as const) {
-									for (const rawPath of paths ?? []) {
-										const key = `${prefix}\0${rawPath}`;
-										if (checkedExternalWaitKeys.has(key)) continue;
-										const hit = checkUnqualifiedHostRead(rawPath, forceListed || Boolean(snap.listedPaths?.has(rawPath)));
-										if (hit) return hit;
-										checkedExternalWaitKeys.set(key, null);
-									}
-								}
-								lastExternalCheckTailVersion = snap.version;
-							}
-							while (checkedCommittedMetaIndex < session.committedReplayedMeta.length) {
-								const entry = session.committedReplayedMeta[checkedCommittedMetaIndex]!;
-								const dep = entry.dep;
-								const key = `r\0${dep.path}\0${dep.followSymlinks ? "1" : "0"}\0${dep.fields?.join(",") ?? ""}`;
-								if (checkedExternalWaitKeys.get(key) !== dep.digest) {
-									const hit = verifyObservedStat(snap, dep.path, dep.followSymlinks, dep.fields, dep.digest, undefined, "replayed_child");
-									if (hit) return hit;
-									checkedExternalWaitKeys.set(key, dep.digest);
-								}
-								checkedCommittedMetaIndex++;
-							}
-							return undefined;
 						};
 						const checkHostInputStale = async (
 							snap: TraceTail,
@@ -4213,18 +3951,10 @@ export class LinuxProcessReuseBackend {
 							if (hostEpoch >= 0) lastHostChangeEpoch = hostEpoch;
 							lastHostCheckTailVersion = snap.version;
 							const newlyChangedFiles: string[] = [];
-							const newlyChangedTargets = new Set<string>();
 							for (const changed of changes.paths) {
 								if (containsAnyFilesystemPath(session.deniedPaths, changed)) continue;
 								changedWorkspaceFiles.add(changed);
-								changedWorkspacePaths.add(changed);
 								newlyChangedFiles.push(changed);
-								newlyChangedTargets.add(changed);
-								const parentDir = path.posix.dirname(changed);
-								if (parentDir !== changed && pathContains(session.sourceRoot, parentDir)) {
-									changedWorkspacePaths.add(parentDir);
-									newlyChangedTargets.add(parentDir);
-								}
 							}
 							const fsExcludes = speculativeConfig().filesystem.excludes;
 							const maxBytes = speculativeConfig().processReuse.maxRequestBytes;
@@ -4264,24 +3994,6 @@ export class LinuxProcessReuseBackend {
 										checkedHostFileStamps.set(changed, stamp);
 									} catch {
 										return { reason: `input_changed:${changed}`, transient: true };
-									}
-								}
-							}
-							if (session.boostRefs > 0) {
-								for (const target of newlyChangedTargets) {
-									const phys = session.projection.toPhysical(target);
-									for (const obsTarget of phys && phys !== target ? [target, phys] : [target]) {
-										for (const statKey of snap.liveStatsByPath?.get(obsTarget) ?? []) {
-											const obs = snap.liveStats?.get(statKey);
-											if (!obs) continue;
-											const hit = verifyObservedStat(snap, target, statKey.split("\0")[1] === "1", obs.fields, obs.digest, obs.nonAtimeDigest, "live_stat", true);
-											if (hit) return hit;
-										}
-									}
-									for (const entry of session.committedReplayedMetaByPath.get(target) ?? []) {
-										const { path: depPath, followSymlinks, fields, digest } = entry.dep;
-										const hit = verifyObservedStat(snap, depPath, followSymlinks, fields, digest, undefined, "replayed_child", true);
-										if (hit) return hit;
 									}
 								}
 							}
@@ -4394,7 +4106,7 @@ export class LinuxProcessReuseBackend {
 										if (
 											!containsAnyFilesystemPath(processCfg.volatilePaths, target) ||
 											snap.writtenPaths?.has(target) ||
-											isExcludedExternalTarget(target, processCfg, true) ||
+											isExcludedExternalInput(target, processCfg) ||
 											isPrivateShadowedHostTarget(target)
 										)
 											return undefined;
@@ -4422,8 +4134,7 @@ export class LinuxProcessReuseBackend {
 								}
 								}
 								const stale = await checkHostInputStale(snap);
-								if (stale) return stale.waitOnly ? stale : recordVerdict(stale);
-								return checkConsumerWaitExternalInputs(snap);
+								return stale ? recordVerdict(stale) : undefined;
 						};
 						})();
 						const probeSelfUnadoptable = (prefetchedSnap?: TraceTail): Promise<LiveAdoptabilityResult | undefined> => {
@@ -4448,10 +4159,6 @@ export class LinuxProcessReuseBackend {
 							session.syncLiveWatch?.();
 						};
 						const failRunningHandoff = (hit: LiveAdoptabilityResult) => {
-							if (hit.waitOnly) {
-								for (const notify of [...session.waitStaleListeners]) notify(hit.reason);
-								return;
-							}
 							clearHandoffProbe();
 							if (!domain && session.invocation)
 								markSessionUnadoptable(session, hit.reason, { transient: hit.transient });
@@ -4467,7 +4174,6 @@ export class LinuxProcessReuseBackend {
 						if (!domain) {
 							session.rootTrace = tail;
 							session.rootProbe = probeSelfUnadoptable;
-							if (session.boostRefs > 0) session.liveWatch?.trigger();
 						}
 						const advancing = (advance = async () => true) =>
 							this.handoffs.observeRunning(weakKey, work, async () => {
@@ -4476,7 +4182,7 @@ export class LinuxProcessReuseBackend {
 									const hit = await probeSelfUnadoptable(prefetchedSnap);
 									if (hit) {
 										failRunningHandoff(hit);
-										if (!hit.waitOnly) return true;
+										return true;
 									}
 									if (session.workspace.sourceChanges?.()?.uncertain) {
 										failRunningHandoff({ reason: "input_changed" });

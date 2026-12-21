@@ -671,7 +671,7 @@ test("handles unadoptable exclusive branches, preserves active parent branches, 
 		expect(host.actors.at(-1)?.computation?.hiddenComputeMs).toBeGreaterThan(0);
 	} finally { await host.dispose(); await sandbox.dispose(); }
 });
-test("exclusive_branch joins exact in-flight runs with boost, adopts settled runs, wakes immediately on unadoptable, and keeps transient lock conflicts unpoisoned", async () => {
+test("exclusive_branch skips in-flight unbounded runs without aborting producers, adopts settled runs with timeout checks, joins workspace_mutation in-flight, and keeps transient lock conflicts unpoisoned", async () => {
 	const route: SpeculativeExecutionRoute = {
 		backend: "linux_process_reuse",
 		fingerprint: "sandbox",
@@ -707,6 +707,10 @@ test("exclusive_branch joins exact in-flight runs with boost, adopts settled run
 					return () => { boostEvents.push("bash:stop"); };
 				});
 				await Promise.race([gates.running.wait(), aborted(signal, gates.running)]);
+			} else if (cmd === "settled_slow") {
+				const start = performance.now();
+				resources.onProcessTiming?.("started", start);
+				resources.onProcessTiming?.("exited", start + 2_500);
 			} else if (cmd === "bad") {
 				resources.onUnadoptable?.("mutable_host_input");
 				await Promise.race([gates.unadopt.wait(), aborted(signal, gates.unadopt)]);
@@ -729,18 +733,28 @@ test("exclusive_branch joins exact in-flight runs with boost, adopts settled run
 		rejection: (_call, r) => { rejections.push(r.cause.code); },
 	});
 	try {
-		// Exact-match in-flight exclusive_branch joins with priority boost regardless of tool effect category.
+		// Unsettled unbounded exclusive_branch is not waited on by Actor, stays alive for peers/settlement, and is not destroyed.
 		const runCall: ExecutionCall = { tool: "bash", input: { command: "running" } };
 		const h1 = session.speculate(runCall);
 		await gates.running.entered;
-		setTimeout(() => gates.running.release(), 25);
-		expect(await session.execute(runCall)).toMatchObject({ output: "spec", served: true });
-		await h1.completion;
+		const h1Peer = session.speculate(runCall);
+		expect(await session.execute(runCall)).toMatchObject({ output: "native:bash:running", served: false });
+		gates.running.release();
+		expect(await h1.completion).toMatchObject({ status: "completed", output: "spec" });
+		expect(await h1Peer.completion).toMatchObject({ status: "completed", output: "spec", served: true });
 
-		// Settled exclusive_branch is adopted immediately from cache.
+		// Settled exclusive_branch is adopted immediately from cache, while sealed timeout budget is still enforced.
 		const settledCall: ExecutionCall = { tool: "bash", input: { command: "settled" } };
 		expect(await session.speculate(settledCall).completion).toMatchObject({ status: "completed" });
 		expect(await session.execute(settledCall)).toMatchObject({ output: "spec", served: true });
+
+		const slowCall: ExecutionCall = { tool: "bash", input: { command: "settled_slow" } };
+		expect(await session.speculate(slowCall).completion).toMatchObject({ status: "completed" });
+		expect(await session.execute({ tool: "bash", input: { command: "settled_slow", timeout: 1 } })).toMatchObject({
+			output: "native:bash:settled_slow",
+			served: false,
+		});
+		expect(rejections).toContain("timeout_budget_exceeded");
 
 		// In-process workspace_mutation exclusive_branch joins in-flight with priority boost and deduplicates peers.
 		const writeCall: ExecutionCall = { tool: "write", input: { path: "in-flight.txt", content: "hi" } };
@@ -750,7 +764,7 @@ test("exclusive_branch joins exact in-flight runs with boost, adopts settled run
 		setTimeout(() => gates.write.release(), 25);
 		expect(await session.execute(writeCall)).toMatchObject({ output: "spec", served: true });
 		await Promise.all([hw1.completion, hw2.completion]);
-		expect(boostEvents).toEqual(["bash:start", "bash:stop", "start:true", "stop"]);
+		expect(boostEvents).toEqual(["start:true", "stop"]);
 
 		const badCall: ExecutionCall = { tool: "bash", input: { command: "bad" } };
 		const h3 = session.speculate(badCall);

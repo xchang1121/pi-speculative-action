@@ -983,10 +983,10 @@ test.skipIf(process.platform !== "linux")(
 	"kernel overlayfs tracks upperdir writes, reuses g++ across pipe->S_IFREG stdio with ephemeral /tmp cleanup, and preserves nested /tmp writes",
 	async () => {
 		const fixture = await createLinuxProcessBenchmark("pi-ovl-gxx-", "overlayfs", {}, os.homedir());
-		const logPath = path.join(os.tmpdir(), `pi-ovl-gxx-${process.pid}-${Date.now()}.log`);
+		// Creating the redirected log must leave the compiler's observed temporary directory unchanged.
+		const logPath = path.join(fixture.root, "actor.log");
 		const nestedTmpPath = path.join(os.tmpdir(), `pi-nested-tmp-${process.pid}-${Date.now()}.txt`);
 		onTestFinished(async () => {
-			await rm(logPath, { force: true }).catch(() => {});
 			await rm(nestedTmpPath, { force: true }).catch(() => {});
 			await fixture.dispose();
 		});
@@ -1035,7 +1035,7 @@ test.skipIf(process.platform !== "linux")(
 			} finally {
 				await b1.dispose();
 			}
-			await fixture.tool.execute("actor-make", { command: `make -j2 >${logPath} 2>&1` });
+			await fixture.tool.execute("actor-make", { command: `make -j2 >${JSON.stringify(logPath)} 2>&1` });
 			expect(fixture.backend.actorMetrics().hits).toBeGreaterThanOrEqual(1);
 			expect(existsSync(path.join(fixture.workspace, "a.o"))).toBe(true);
 			expect(existsSync(path.join(fixture.workspace, "b.o"))).toBe(true);

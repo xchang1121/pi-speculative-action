@@ -325,7 +325,6 @@ interface Entry<Output> extends CandidateStoreEntry {
 	phase: EntryPhase;
 	processStartedAt?: number;
 	processExitedAt?: number;
-	processTimingListeners?: Set<(event: "started" | "exited", at: number) => void>;
 	partialOnly?: boolean;
 	cacheCharged?: boolean;
 	borrowedBytes?: number;
@@ -996,9 +995,6 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 								onProcessTiming: (event, at) => {
 									if (event === "started") entry.processStartedAt = at;
 									else entry.processExitedAt = at;
-									if (entry.processTimingListeners) {
-										for (const listener of [...entry.processTimingListeners]) listener(event, at);
-									}
 								},
 							},
 							parent,
@@ -1126,14 +1122,10 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					const runningExclusive =
 						entry.work.execution.status === "running" && entry.route.reuse === "exclusive_branch";
 					if (
-						(runningExclusive && (entry.unadoptable !== undefined || match.kind !== "exact")) ||
+						(runningExclusive &&
+							(entry.unadoptable !== undefined || effect !== "workspace_mutation" || match.kind !== "exact")) ||
 						(entry.work.execution.status === "running" && actor && entry.route.separateAuthoritative === true)
 					) {
-						if (
-							(entry.unadoptable !== undefined && !entry.partialOnly) ||
-							(!this.hasPartialOutputs(entry) && match.kind === "exact")
-						)
-							retire = true;
 						skipped?.add(entry);
 						if (entry.unadoptable) {
 							this.hooks.rejection?.(call, {
@@ -1157,23 +1149,6 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 						: undefined;
 				let waitAbort: AbortController | undefined;
 				let stopBoostWatch: (() => void) | undefined;
-				let consumerTimedOut = false;
-				let budgetTimer: ReturnType<typeof setTimeout> | undefined;
-				let timingListener: ((event: "started" | "exited", at: number) => void) | undefined;
-				if (actor && actorBudgetMs !== undefined && entry.work.execution.status === "running") {
-					if (entry.processStartedAt !== undefined) {
-						const endRef = entry.processExitedAt ?? performance.now();
-						if (Math.max(0, endRef - entry.processStartedAt) >= actorBudgetMs) {
-							skipped?.add(entry);
-							this.hooks.rejection?.(call, {
-								candidateID: entry.id,
-								match,
-								cause: cause("compatibility", "timeout_budget_exceeded"),
-							});
-							continue;
-						}
-					}
-				}
 				let waitStaleReason: string | undefined;
 				const waitSignal = (() => {
 					if (!actor || entry.work.execution.status !== "running") return signal;
@@ -1189,40 +1164,6 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 							boost: true,
 							onWaitStale: releaseWaitStale,
 						}) ?? undefined;
-					if (actorBudgetMs !== undefined && entry.processExitedAt === undefined) {
-						const armBudget = (fromMs: number) => {
-							if (budgetTimer !== undefined) clearTimeout(budgetTimer);
-							const remainingMs = actorBudgetMs - Math.max(0, performance.now() - fromMs);
-							if (remainingMs <= 0) {
-								consumerTimedOut = true;
-								waitAbort!.abort();
-								return;
-							}
-							budgetTimer = setTimeout(() => {
-								budgetTimer = undefined;
-								if (entry.processExitedAt !== undefined) return;
-								consumerTimedOut = true;
-								waitAbort!.abort();
-							}, remainingMs);
-							budgetTimer.unref?.();
-						};
-						if (entry.processStartedAt !== undefined) armBudget(entry.processStartedAt);
-						timingListener = (event, at) => {
-							if (event === "started") {
-								armBudget(at);
-								return;
-							}
-							if (budgetTimer !== undefined) {
-								clearTimeout(budgetTimer);
-								budgetTimer = undefined;
-							}
-							if (entry.processStartedAt !== undefined && Math.max(0, at - entry.processStartedAt) >= actorBudgetMs) {
-								consumerTimedOut = true;
-								waitAbort!.abort();
-							}
-						};
-						(entry.processTimingListeners ??= new Set()).add(timingListener);
-					}
 					return AbortSignal.any([signal, waitAbort.signal]);
 				})();
 				const waiting = await (async () => {
@@ -1232,21 +1173,10 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 							waitSignal,
 						);
 					} finally {
-						if (budgetTimer !== undefined) clearTimeout(budgetTimer);
-						if (timingListener) entry.processTimingListeners?.delete(timingListener);
 						if (waitAbort) entry.actorWaitAborts?.delete(waitAbort);
 						stopBoostWatch?.();
 					}
 				})();
-				if (consumerTimedOut && !signal.aborted) {
-					skipped?.add(entry);
-					this.hooks.rejection?.(call, {
-						candidateID: entry.id,
-						match,
-						cause: cause("compatibility", "timeout_budget_exceeded"),
-					});
-					continue;
-				}
 				const waitAbortReason = waitStaleReason ?? entry.unadoptable;
 				if (waitAbort?.signal.aborted && !signal.aborted && waitAbortReason) {
 					skipped?.add(entry);
