@@ -142,6 +142,7 @@ import {
 	estimateStructuredBytes,
 	execHostFile,
 	filesystemPathKey,
+	filesystemPathIndex,
 	hasErrorCode,
 	isForegroundPriority,
 	isMissing,
@@ -499,6 +500,8 @@ export interface WorkspaceContentSnapshot {
 }
 interface WorkspaceCapturedVersions extends WorkspaceContentSnapshot {
 	readonly entries: ReadonlyMap<string, WorkspaceCapturedVersion>;
+	/** A partial boundary can prove independent names, never the whole tree. */
+	readonly covers?: (relative: string) => boolean;
 }
 /** A boundary retains original file versions; unchanged names share them across all later intervals. */
 export async function captureWorkspaceContent(
@@ -981,11 +984,37 @@ export class WorkspaceStructureCapture {
 			}
 		}
 		const admitted = this.versions?.admit?.(admission) !== false;
-		complete &&= admitted;
 		const internalLinks = !options.layered && options.internalLinks ? await options.internalLinks() : undefined;
-		const snapshot = options.layered
+		const structure = options.layered
 			? { root: absoluteRoot, entries, complete }
 			: workspaceStructureSnapshot(absoluteRoot, entries, complete, internalLinks, options.allowExternalLinks);
+		let covers: WorkspaceCapturedVersions["covers"];
+		if (!admitted && structure.complete && version !== undefined && options.content && !required &&
+			!options.directories && !options.layered && tracked?.size === capturedEntries.size) {
+			// Only independently named regular files may be missing. A failed lookup, alias or
+			// unstable namespace still invalidates the entire boundary. Never retain a projection.
+			const census = this.versions;
+			const blocked = new Set<typeof admission[number]>();
+			const isolate = (batch: typeof admission): boolean => {
+				if (census.admit!(batch)) return true;
+				if (batch.length > 1) {
+					const mid = Math.floor(batch.length / 2);
+					return isolate(batch.slice(0, mid)) && isolate(batch.slice(mid));
+				}
+				const file = batch[0] && capturedEntries.get(path.relative(absoluteRoot, batch[0].path))?.captured.info;
+				if (!file?.isFile() || file.nlink !== 1n) return false;
+				blocked.add(batch[0]!);
+				return true;
+			};
+			if (isolate(admission) && blocked.size && census.admit!(admission.filter(item => !blocked.has(item)))) {
+				const final = census.changes(version, [...tracked.values()]);
+				if (final && !final.objects.size && !final.unstable?.size) {
+					const paths = filesystemPathIndex(Array.from(blocked, item => item.path));
+					covers = name => !paths.overlaps(path.join(absoluteRoot, name));
+				}
+			}
+		}
+		const snapshot = admitted ? structure : { ...structure, complete: false };
 		if (required && !snapshot.complete) throw new Error("workspace snapshot exceeds configured limits");
 		// Only content without a structural proof needs the narrower check which ignores atime.
 		const checked = recheck.size && cached?.version !== undefined
@@ -1046,7 +1075,7 @@ export class WorkspaceStructureCapture {
 		const partial = options.directories && [...capturedEntries.values()].some(
 			({ captured }) => captured.info.isDirectory() && !captured.entries,
 		);
-		return { ...content, snapshot: partial ? { ...snapshot, complete: false } : snapshot, entries: capturedEntries };
+		return { ...content, covers, snapshot: partial ? { ...snapshot, complete: false } : snapshot, entries: capturedEntries };
 		});
 	}
 }

@@ -57,7 +57,7 @@ import { directoryEntriesDigest } from "./workspace-sandbox.ts";
 export interface ProvenanceValidationContext {
 	readonly signal?: AbortSignal;
 	/** Map a stable logical path from the certificate into the current physical execution world. */
-	readonly resolvePath?: (logicalPath: string) => string | undefined;
+	readonly resolvePath?: (logicalPath: string, expected?: DynamicDependency) => string | undefined;
 	readonly maxFileBytes?: number;
 	/** Borrow only a view owned by the current execution world; other paths use this validation's source view. */
 	readonly readView?: FilesystemReadView | ((physicalPath: string) => FilesystemReadView | undefined);
@@ -690,9 +690,9 @@ async function validateDependenciesInView(
 		}
 		validatedProofs.set(key, merged);
 	};
-	const resolvePhysical = (logicalPath: string) =>
+	const resolvePhysical = (logicalPath: string, expected?: DynamicDependency) =>
 		context.resolvePath
-			? context.resolvePath(logicalPath)
+			? context.resolvePath(logicalPath, expected)
 			: path.isAbsolute(logicalPath)
 				? path.resolve(logicalPath)
 				: undefined;
@@ -783,7 +783,7 @@ async function validateDependenciesInView(
 		  }
 		| undefined => {
 		if (expected.kind === "symlink" || expected.kind === "lock" || expected.kind === "free_port") return undefined;
-		const physicalPath = resolvePhysical(expected.path);
+		const physicalPath = resolvePhysical(expected.path, expected);
 		if (!physicalPath) return { value: `path_unmapped:${expected.path}` };
 		const view = readView(physicalPath);
 		if (!view.isNativeFastStat && process.platform !== "linux") return undefined;
@@ -899,7 +899,7 @@ async function validateDependenciesInView(
 			const expected = expectations[i]!;
 			const entry = scope.observed.get(obsKeys![i]!);
 			if (!entry) continue;
-			const physicalPath = expected.kind === "free_port" ? expected.path : resolvePhysical(expected.path);
+			const physicalPath = expected.kind === "free_port" ? expected.path : resolvePhysical(expected.path, expected);
 			if (!physicalPath) {
 				checks[i] = `path_unmapped:${expected.path}`;
 				checked![i] = 1;
@@ -948,7 +948,7 @@ async function validateDependenciesInView(
 				const expected = expectations[index]!;
 				let result: DynamicDependency | string | undefined;
 				let capturedProof: ValidatedPathProof | undefined;
-				const physicalPath = expected.kind === "free_port" ? expected.path : resolvePhysical(expected.path);
+				const physicalPath = expected.kind === "free_port" ? expected.path : resolvePhysical(expected.path, expected);
 				try {
 					if (!physicalPath) result = `path_unmapped:${expected.path}`;
 					else {

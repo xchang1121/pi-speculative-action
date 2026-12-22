@@ -588,33 +588,32 @@ function resolveGitExternalRoot(sourceRoot: string): string | undefined {
 		return undefined;
 	}
 }
-function isPrivateOverlayDirty(
-	session: Pick<ActiveSession, "mounts">,
-	logicalPath: string,
-): boolean {
-	const matched = resolveSessionMount(session.mounts, logicalPath);
-	if (!matched || matched.kind === "workspace") return false;
-	const rel = relativeFilesystemPath(matched.mountPath, logicalPath);
-	if (rel === undefined) return false;
-	if (rel === "") {
-		try {
-			return readdirSync(matched.upperDir).length > 0;
-		} catch {
-			return true;
-		}
+/** Only an owned regular file can replace an opaque private name in a validation. */
+function versionedInput(session: ActiveSession, target: string, use: (physical: string, stat: BigIntStats) => string | undefined) {
+	const layer = resolveSessionMount(session.mounts, target);
+	if (!layer || layer.kind === "workspace") {
+		const view = resolveWorkspaceMountView(session, target);
+		if (view.kind === "opaque") return;
+		return view.kind === "excluded_absent" ? view.hostPrefix : view.path;
 	}
-	let cursor = matched.upperDir;
-	const segments = rel.split("/");
-	for (let i = 0; i < segments.length; i++) {
-		cursor = path.join(cursor, segments[i]!);
-		try {
-			const st = lstatSync(cursor, { bigint: true });
-			if (i === segments.length - 1 || !st.isDirectory()) return true;
-		} catch (error) {
-			return !missing(error);
+	const rel = relativeFilesystemPath(layer.mountPath, target);
+	if (rel === undefined) return;
+	let untouched = true;
+	try {
+		if (!rel) return readdirSync(layer.upperDir).length ? undefined : target;
+		let cursor = layer.upperDir;
+		const segments = rel.split("/");
+		for (const [i, name] of segments.entries()) {
+			cursor = path.join(cursor, name);
+			const stat = lstatSync(cursor, { bigint: true });
+			untouched = false;
+			if (i + 1 === segments.length)
+				return stat.isFile() && stat.nlink === 1n ? use(cursor, stat) : undefined;
+			if (!stat.isDirectory()) return;
 		}
+	} catch (error) {
+		if (untouched && rel && missing(error)) return target;
 	}
-	return false;
 }
 function hasExcludedSegment(relativePath: string, excludes: readonly string[]): boolean {
 	return firstExcludedPrefix(relativePath, excludes) !== undefined;
@@ -769,21 +768,15 @@ const isOverlayWhiteout = (entry: { readonly captured: { readonly info: BigIntSt
 	Boolean(entry?.captured.info.isCharacterDevice() && entry.captured.info.rdev === 0n);
 const privateSource = (before: PrivateView | undefined, target: string) => {
 	const live = resolvePrivateOverlay(before?.mounts, target);
-	if (live) return { captured: before!.overlayVersions.get(live.overlay), relative: live.relative };
-	return { captured: before?.versions, relative: target.slice(1) };
+	const captured = live ? before!.overlayVersions.get(live.overlay) : before?.versions;
+	const relative = live?.relative ?? target.slice(1);
+	const covered = captured?.snapshot.complete || captured?.covers?.(relative);
+	const raw = captured?.entries.get(relative);
+	const entry = isOverlayWhiteout(raw) ? undefined : raw;
+	const file = covered && entry?.captured.info.isFile() ? captured?.files.get(relative) : undefined;
+	return { captured, relative, covered, entry, file };
 };
-const privateEntry = (before: PrivateView | undefined, target: string) => {
-	const { captured, relative } = privateSource(before, target);
-	const entry = captured?.entries.get(relative);
-	return isOverlayWhiteout(entry) ? undefined : entry;
-};
-const privateFile = (before: PrivateView | undefined, target: string) => {
-	const { captured, relative } = privateSource(before, target);
-	return captured?.snapshot.complete ? captured.files.get(relative) : undefined;
-};
-const privateDeleted = (before: PrivateView | undefined, target: string) => {
-	if (!before) return false;
-	const { captured, relative } = privateSource(before, target);
+const privateDeleted = ({ captured, relative }: ReturnType<typeof privateSource>) => {
 	for (let key = relative; key && key !== "."; key = path.dirname(key)) {
 		const entry = captured?.entries.get(key);
 		if (entry) return isOverlayWhiteout(entry);
@@ -4470,6 +4463,10 @@ export class LinuxProcessReuseBackend {
 				? parentProof.snapshot()
 				: executionDomainProof((await this.resolveReady()).collector, projection.sourceRoot);
 		try {
+			// Borrow only the settled names actually read. Seal their backing objects with
+			// the same domain proof used at commit, starting before the first validation.
+			let privateInputs: Map<string, string> | undefined;
+			let privateSince = 0;
 			// Proof reads belong to the caller's excluded lookup interval, even when file capture emits owned receipts.
 			const plan = (
 				await TimelineInterval.collect(() =>
@@ -4488,12 +4485,22 @@ export class LinuxProcessReuseBackend {
 						validation: {
 							collectProofs: Boolean(proof),
 							maxFileBytes: computation && !session ? speculativeConfig().filesystem.maxLogicalBytes : undefined,
-							resolvePath: (logicalPath) => {
-								if (!session) return projection.toPhysical(logicalPath);
-								if (isPrivateOverlayDirty(session, logicalPath)) return undefined;
-								const view = resolveWorkspaceMountView(session, logicalPath);
-								if (view.kind === "opaque") return undefined;
-								return view.kind === "excluded_absent" ? view.hostPrefix : view.path;
+							resolvePath: (logical, expected) => {
+								if (!session) return projection.toPhysical(logical);
+								return versionedInput(session, logical, (physical, stat) => {
+									if (expected?.kind !== "file" || expected.aliases || expected.role !== "input" ||
+										expected.path !== logical || path.resolve(logical) !== logical) return;
+									if (!session.task.ownWriters.some(w => w.owner === session.token && w.endedAt !== undefined && w.trace?.kind === "settled" &&
+										w.evidence?.complete && w.external?.includes(logical))) return;
+									if (!proof) {
+										privateSince = Date.now();
+										proof = session.hostProof.snapshot();
+									}
+									if (proof.reason || realpathSync.native(physical) !== physical ||
+										!sameFilesystemIdentity(stat, lstatSync(physical, { bigint: true }))) return;
+									(privateInputs ??= new Map()).set(logical, physical);
+									return physical;
+								});
 							},
 							acceptedTaints: acceptedReplayTaints(),
 							...(session
@@ -4563,17 +4570,20 @@ export class LinuxProcessReuseBackend {
 				else this.setError(undefined, `actor_${detail}`);
 			}
 			if (plan.kind === "miss") return;
-			if (!isStable()) {
+			const inputs = plan.certificate.dependencyCertificate.dependencies;
+			const used = privateInputs ? inputs.filter(dep => dep.kind === "file" && privateInputs!.has(dep.path)) : inputs;
+			if (!isStable() || (session && privateInputs && used.length &&
+				await privateInterference(session, new Set(privateInputs.keys()), privateSince).catch(() => true))) {
 				await plan.artifacts.dispose();
 				return;
 			}
 			const validateProof =
 				proof?.seal(
-					plan.certificate.dependencyCertificate.dependencies,
-					(target) => projection.toPhysical(target),
+					used,
+					(target) => session ? privateInputs?.get(target) : projection.toPhysical(target),
 					undefined,
 					plan.validation.proofs,
-					true,
+					!session,
 				) ?? (() => true);
 			const validate = () => isStable() && validateProof();
 			const result = { ...plan, validate, proof };
@@ -6397,7 +6407,8 @@ async function captureDependencies(
 				: (privateBefore?.startedAt ?? session.sealing.privateSince);
 			if (!since) return undefined;
 			if (privateBefore) {
-				if (privateDeleted(privateBefore, meta.path)) return "private_preimage";
+				const preSource = privateSource(privateBefore, meta.path);
+				if (privateDeleted(preSource)) return "private_preimage";
 				if (isPrivateMountRoot) {
 					const overlayCaptured = privateBefore.overlayVersions.get(mount);
 					const rootEntry = overlayCaptured?.entries.get("");
@@ -6410,7 +6421,6 @@ async function captureDependencies(
 					)
 						return "private_preimage";
 				}
-				const preSource = privateSource(privateBefore, meta.path);
 				if (!preSource.captured?.snapshot.complete) return "private_preimage";
 				const prefix = preSource.relative ? `${preSource.relative}/` : "";
 				if (preSource.captured.entries.has(preSource.relative) ||
@@ -6462,8 +6472,10 @@ async function captureDependencies(
 		}
 		return undefined;
 	};
-	const isPrivateShadowed = (target: string) =>
-		Boolean(privateEntry(privateBefore, target) || privateDeleted(privateBefore, target));
+	const isPrivateShadowed = (target: string) => {
+		const source = privateSource(privateBefore, target);
+		return !!source.entry || privateDeleted(source);
+	};
 	const atStart = sharedWalk(
 		async (
 			dependency: DynamicDependency,
@@ -6713,8 +6725,9 @@ async function captureDependencies(
 				}
 				return;
 			}
-			if (isPrivateShadowed(target)) {
-				if (privateEntry(privateBefore, target)) add(dep);
+			const source = privateSource(privateBefore, target);
+			if (source.entry || privateDeleted(source)) {
+				if (source.entry) add(dep);
 				return;
 			}
 			try {
@@ -7218,13 +7231,8 @@ const privateBackingPath = (session: ActiveSession, target: string) => {
 	const live = resolvePrivateOverlay(session.mounts, target);
 	return live ? path.join(live.overlay.upperDir, live.relative) : path.join(session.privateUpper, target);
 };
-function privateRegularFileDependency(
-	before: PrivateView | undefined,
-	target: string,
-): DynamicDependency | undefined {
-	const entry = privateEntry(before, target);
-	const previous =
-		entry?.captured.info.isFile() && entry.captured.info.nlink === 1n ? privateFile(before, target) : undefined;
+function privateRegularFileDependency(source: ReturnType<typeof privateSource>, target: string): DynamicDependency | undefined {
+	const previous = source.entry?.captured.info.nlink === 1n ? source.file : undefined;
 	return previous
 		? {
 				kind: "file",
@@ -7247,7 +7255,8 @@ async function privateInputImages(
 	for (const target of needed) {
 		const yieldPromise = slice();
 		if (yieldPromise) await yieldPromise;
-		let present = Boolean(privateEntry(before, target)?.captured.info.isFile());
+		const source = privateSource(before, target);
+		let present = Boolean(source.entry?.captured.info.isFile());
 		if (!present) {
 			try {
 				present = lstatSync(privateBackingPath(session, target)).isFile();
@@ -7256,7 +7265,7 @@ async function privateInputImages(
 			}
 		}
 		if (present) {
-			const dep = privateRegularFileDependency(before, target);
+			const dep = privateRegularFileDependency(source, target);
 			if (dep) predecessors.add(dep.path);
 			images.set(target, dep ? [dep] : undefined);
 		}
@@ -7301,26 +7310,19 @@ async function privateCommits(
 	const hostBefore = new Set<string>();
 	for (const target of targets) {
 		const relative = target.slice(1);
-		const { captured: afterSource, relative: sourceRel } = privateSource(after, target);
-		if (!afterSource || !afterSource.snapshot.complete) {
+		const next = privateSource(after, target);
+		const prev = privateSource(prestate, target);
+		if (!next.covered || (prestate && !prev.covered)) {
 			before.set(target, undefined);
 			continue;
 		}
-		if (prestate) {
-			const preSource = privateSource(prestate, target);
-			if (preSource.captured && !preSource.captured.snapshot.complete) {
-				before.set(target, undefined);
-				continue;
-			}
-		}
-		const rawOwn = afterSource.entries.get(sourceRel);
-		const ownWhiteout = isOverlayWhiteout(rawOwn);
-		const own = ownWhiteout ? undefined : rawOwn;
-		const targetDeleted = !own && privateDeleted(after, target);
-		const prior = privateEntry(prestate, target);
+		const { entry: own, file: afterFile } = next;
+		const { entry: prior, file: privateBeforeFile } = prev;
+		const deleted = privateDeleted(prev);
+		const targetDeleted = !own && privateDeleted(next);
 		const initial =
 			prior?.captured ??
-			(privateDeleted(prestate, target)
+			(deleted
 				? undefined
 				: await captureFilesystemEntry(target, "directory").catch(ignoreMissing));
 		if (
@@ -7343,7 +7345,7 @@ async function privateCommits(
 		if (!own && !targetDeleted && beforeEntry) {
 			if (!prior) continue;
 			const hostLowerExists =
-				!privateDeleted(prestate, target) &&
+				!deleted &&
 				(await lstat(target).then(
 					() => true,
 					(error) => (missing(error) ? false : true),
@@ -7352,7 +7354,7 @@ async function privateCommits(
 		}
 		const beforeTakenAtMs = Date.now();
 		const hostBeforeFile =
-			!privateFile(prestate, target) && !prior && initial?.info.isFile()
+			!prior && initial?.info.isFile()
 				? await captureFileContent(
 						target,
 						speculativeConfig().processReuse.maxCaptureBytes,
@@ -7360,21 +7362,19 @@ async function privateCommits(
 						{ stat: initial.info },
 					)
 				: undefined;
-		const privateBeforeFile = privateFile(prestate, target);
 		const beforeFile = privateBeforeFile ?? hostBeforeFile;
-		const afterFile = own ? afterSource.files.get(sourceRel) : undefined;
 		if ((initial?.info.isFile() && !beforeFile) || (own?.captured.info.isFile() && !afterFile)) continue;
 		before.set(
 			target,
 			privateBeforeFile
-				? privateRegularFileDependency(prestate, target)
+				? privateRegularFileDependency(prev, target)
 				: snapshotDependency(
 						target,
 						beforeEntry?.kind === "file" ? { ...beforeEntry, digest: `sha256:${beforeFile!.hash}` } : beforeEntry,
 						undefined,
 					),
 		);
-		if (!prior && !privateDeleted(prestate, target)) hostBefore.add(target);
+		if (!prior && !deleted) hostBefore.add(target);
 		if (
 			(!own && !targetDeleted && !beforeEntry) ||
 			(own?.entry.kind === "directory" && beforeEntry?.kind === "directory") ||
@@ -7405,7 +7405,7 @@ async function privateCommits(
 	// Only the writer's names participate. A missing alias makes this projected snapshot incomplete.
 	const layers = [after.versions, ...after.overlayVersions.values()];
 	const { filesystem, processReuse } = speculativeConfig();
-	const complete = layers.every((v) => v.snapshot.complete) &&
+	const complete = layers.every((v) => v.snapshot.complete || v.covers) &&
 		layers.reduce((n, v) => n + v.entries.size - 1, 0) <= filesystem.maxTreeEntries &&
 		layers.reduce((n, v) => n + (v.capturedBytes ?? 0), 0) <= processReuse.privateTreeBytes;
 	const diff = diffWorkspaceStructures(

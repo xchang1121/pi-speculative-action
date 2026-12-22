@@ -195,6 +195,30 @@ test("an oversize workspace is rechecked without walking it and becomes eligible
 	expect(full.mock.calls.length).toBeGreaterThan(calls);
 });
 
+test("an unproved private file cannot certify an overlapping name or invalidate a separate file", async () => {
+	const f = await fixture();
+	try {
+		const dir = path.join(f.root, "dir"), busy = path.join(dir, "busy");
+		await mkdir(dir);
+		await writeFile(busy, "a");
+		await writeFile(path.join(f.root, "other"), "b");
+		const content = { maxBytes: memoryBudget, maxFileBytes: memoryBudget };
+		const capture = (reject = busy, changed = false) => new WorkspaceStructureCapture(f.root, { content }, {
+			watch() {}, version: () => 0n,
+			admit: batch => batch.every(item => item.path !== reject),
+			changes: (_, batch) => ({ version: 1n, objects: new Set(changed && batch.length ? ["changed"] : []), unstable: new Set() }),
+		}).captureVersions();
+		const { snapshot, covers } = await capture();
+		expect(snapshot.complete).toBe(false);
+		expect(["", "dir", "dir/busy", "dir/busy/x", "other"].map(name => covers?.(name))).toEqual([false, false, false, false, true]);
+		expect((await capture(dir)).covers).toBeUndefined();
+		expect((await capture(busy, true)).covers).toBeUndefined();
+		await link(busy, path.join(f.root, "alias"));
+		expect((await capture()).covers).toBeUndefined();
+	} finally {
+		await f.close();
+	}
+});
 test("required workspace snapshots reject excess names and bytes before reading file bodies", async () => {
 	const f = await fixture();
 	const inputs = new ResourceObjectInputs(f.root, f.store, new AbortController().signal);
