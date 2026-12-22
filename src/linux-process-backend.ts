@@ -7734,11 +7734,11 @@ async function privateCommits(
 	)
 		for (const target of before.keys()) before.set(target, undefined);
 	const unproven = [...before].find(([, dependency]) => !dependency);
-	const proof = unproven
-		? { kind: "incomplete" as const, reason: `external_write:${unproven[0]}` }
-		: diff.complete
-			? { kind: "complete" as const }
-			: { kind: "incomplete" as const, reason: `external_effects:${diff.reason ?? "incomplete"}` };
+	const proof = !diff.complete
+		? { kind: "incomplete" as const, reason: `external_effects:${diff.reason ?? "incomplete"}` }
+		: unproven
+			? { kind: "incomplete" as const, reason: `external_write:${unproven[0]}` }
+			: { kind: "complete" as const };
 	return { changes, before, hostBefore, proof };
 }
 /** Reuse `writesWithin`'s open-handle and finite-interval semantics with exited-tree exclusion via `closedPids`. */
