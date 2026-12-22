@@ -5,7 +5,7 @@ import path from "node:path";
 import type { ActionKey } from "./action-semantics.ts";
 import type { SpeculativeAgentExecutionWorld } from "./agent-execution-world.ts";
 import { projectProcessEnvironment, speculativeConfig } from "./config-schema.ts";
-import type { ExecutionOperationBinding, ExecutionScope, ToolInvocation, ToolSettlement } from "./execution-world.ts";
+import type { ExecutionOperationBinding, ExecutionScope, ToolInvocation, ToolSettlement, WorldCheckpoint } from "./execution-world.ts";
 import {
 	currentExecutionScope,
 	isPoisonedEffectCommit,
@@ -20,7 +20,7 @@ import { isRecord } from "./primitives.ts";
 import type { ProcessExecutionBinding } from "./process-reuse.ts";
 import { spawnControlled } from "./process-startup.mjs";
 import { controlledRuntimeEnvironment } from "./subcompute.ts";
-import type { WorkspaceCheckpoint, WorkspaceDirectoryReads, WorkspaceSandboxOptions } from "./workspace-sandbox.ts";
+import type { WorkspaceCheckpoint, WorkspaceDirectoryReads, WorkspaceExecutionSnapshot, WorkspaceSandboxOptions } from "./workspace-sandbox.ts";
 import { UnprovenWorkspaceRead, WorkspaceSandboxService } from "./workspace-sandbox.ts";
 let cachedProcessHelpers: Promise<[any, any]> | undefined;
 const loadProcessHelpers = () =>
@@ -250,6 +250,43 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 		qualifiedDrivers.set(root, selected);
 		return selected;
 	};
+	const sealBranch = (
+		sourceRoot: string, action: ActionKey, parentCheckpoint: WorldCheckpoint | undefined,
+		snapshot: WorkspaceExecutionSnapshot, session: LinuxProcessSession, isOperation: boolean, adoptable: boolean,
+	) => {
+		const valid = !session.unadoptable?.();
+		const commitBase = !isOperation && adoptable && valid ? ("live" as const) : undefined;
+		const branch = workspaceSandbox.branch(
+			{
+				cwd: sourceRoot, action, parentCheckpoint,
+				validate: () => session.validate(),
+				verifyUnderLocks: session.verifyContinuity ? () => session.verifyContinuity!() : undefined,
+			},
+			commitBase ? { ...snapshot, commitBase } : snapshot,
+		);
+		const deliver = (commit: () => Promise<ToolSettlement>) => () => {
+			if (isOperation) throw new Error("internal process output cannot commit an enclosing tool");
+			return session.ownership.commit(commit);
+		};
+		const dispose = branch.dispose?.bind(branch);
+		return Object.assign(branch, {
+			effectFree: branch.effectFree === true && valid,
+			capturedBytes: branch.capturedBytes + (session.evidenceBytes?.() ?? 0),
+			computationDependencies: session.computationDependencies(),
+			operations: Object.freeze(
+				options.completedOnly ? [] : session.executionBindings().map((binding) => describeOperation(binding, action)),
+			),
+			commit: deliver(branch.commit.bind(branch)),
+			...(branch.commitValidated ? { commitValidated: deliver(branch.commitValidated.bind(branch)) } : {}),
+			dispose: async () => {
+				try {
+					await dispose?.();
+				} finally {
+					await session.dispose?.();
+				}
+			},
+		});
+	};
 	return registerExecutionWorld(
 		{
 			id: options.completedOnly ? "linux_completed_process" : "linux_process_reuse",
@@ -462,50 +499,7 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 									directories,
 								),
 							);
-							const branch = workspaceSandbox.branch(
-								{
-									cwd: sourceRoot,
-									action: context.action,
-									parentCheckpoint: context.parentCheckpoint,
-									validate: () => session!.validate(),
-									verifyUnderLocks: session!.verifyContinuity
-										? () => session!.verifyContinuity!()
-										: undefined,
-								},
-								snapshot,
-							);
-							const commit = branch.commit.bind(branch);
-							const commitValidated = branch.commitValidated?.bind(branch);
-							const dispose = branch.dispose?.bind(branch);
-							return Object.assign(branch, {
-								effectFree: branch.effectFree === true && !(session!.unadoptable?.() ?? false),
-								capturedBytes: branch.capturedBytes + (session!.evidenceBytes?.() ?? 0),
-								computationDependencies: session!.computationDependencies(),
-								operations: Object.freeze(
-									options.completedOnly
-										? []
-										: session!.executionBindings().map((binding) => describeOperation(binding, context.action)),
-								),
-								commit: () => {
-									if (operation) throw new Error("internal process output cannot commit an enclosing tool");
-									return session!.ownership.commit(commit);
-								},
-								...(commitValidated
-									? {
-											commitValidated: () => {
-												if (operation) throw new Error("internal process output cannot commit an enclosing tool");
-												return session!.ownership.commit(commitValidated);
-											},
-										}
-									: {}),
-								dispose: async () => {
-									try {
-										await dispose?.();
-									} finally {
-										await session!.dispose?.();
-									}
-								},
-							});
+							return sealBranch(sourceRoot, context.action, context.parentCheckpoint, snapshot, session!, Boolean(operation), adoptable);
 						} catch (error) {
 							await session?.dispose?.();
 							context.signal.throwIfAborted();

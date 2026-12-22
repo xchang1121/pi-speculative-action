@@ -1921,6 +1921,7 @@ interface ProcessProducer {
 	readonly ownership: ProcessHandoffOwnership;
 	readonly executablePath: string;
 	readonly commandKey?: string;
+	readonly projectOutputs?: boolean;
 	readonly advance?: ProcessHandoff["advance"];
 }
 interface AcquireOptions<Plan> extends HandoffKeys {
@@ -2125,6 +2126,21 @@ export class ProcessHandoffRegistry<Invocation = never> {
 		if (record.key) this.complete(record.key, work);
 		else this.remove(record);
 	}
+	/** Pre-launch only. A newer, compatible producer may have appeared while this request prepared its execution. */
+	yieldToSuccessor(work: ProcessHandoff): boolean {
+		const record = this.executions.get(work);
+		if (!record?.key || record.state.status !== "running") return false;
+		let newer = false;
+		for (const other of this.byKey.get(record.key) ?? []) {
+			if (other === record) newer = true;
+			else if (newer && other.key === record.key && other.ownership !== record.ownership &&
+				other.state.status !== "retained" && other.ownership.acceptsScope(other.scope, record.scope, true)) {
+				this.withdraw(record);
+				return true;
+			}
+		}
+		return false;
+	}
 	/** Defer a cold image until demand. The command can only request a full identity, never license a wait. */
 	offer(command: string, resolve: (scope?: ExecutionScope) => boolean): () => void {
 		if (this.lifetime.sealed) return () => {};
@@ -2298,7 +2314,7 @@ export class ProcessHandoffRegistry<Invocation = never> {
 					}
 					return {
 						kind: "work",
-						work: this.begin({ ...request, scope }, producer),
+						work: this.begin(producer.projectOutputs === false ? { key: request.key, scope } : { ...request, scope }, producer),
 						joined: waits.length > 0,
 					};
 				}

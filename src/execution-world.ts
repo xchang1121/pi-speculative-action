@@ -294,6 +294,7 @@ function sealEffectTransaction<Output>(
 		reconstruct: branch.reconstruct?.bind(branch),
 		commit: branch.commit.bind(branch),
 		commitValidated: branch.commitValidated?.bind(branch),
+		retireCheckpoint: branch.retireCheckpoint?.bind(branch),
 		dispose: branch.dispose.bind(branch),
 		takeCommittedInputs: branch.takeCommittedInputs?.bind(branch),
 		takeReadInputs: branch.takeReadInputs?.bind(branch),
@@ -784,6 +785,8 @@ export type WorldBranch<Output> = WorldOutput<Output> & {
 	readonly operations?: readonly ExecutionOperationBinding[];
 	readonly computationDependencies?: readonly TimelineDependency[];
 	readonly checkpoint?: WorldCheckpoint;
+	/** Drop checkpoint ancestry once this branch can no longer seed new forks; live delivery remains intact. */
+	readonly retireCheckpoint?: () => void;
 	/** A complete effect proof against live inputs, independent of any uncommitted checkpoint ancestors. */
 	readonly commitBase?: "live";
 	readonly resources: readonly string[];

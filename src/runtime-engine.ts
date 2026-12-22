@@ -251,6 +251,7 @@ interface Entry<Output> {
 	readonly completion: PromiseWithResolvers<Outcome<Output>>;
 	outcome?: Outcome<Output>;
 	retired?: "adopted" | "removed";
+	unforkable?: boolean;
 	committing?: boolean;
 	parent?: Entry<Output>;
 	children?: Set<Entry<Output>>;
@@ -469,9 +470,14 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		return this.lifetime.release(candidateBranch(entry));
 	}
 	private isCacheRetained(entry: Entry<Output>) {
-		for (let current: Entry<Output> | undefined = entry; current; current = current.parent)
-			if (!this.pool.cached.has(current)) return false;
-		return true;
+		return this.pool.cached.has(entry) && (!entry.parent || this.pool.cached.has(entry.parent));
+	}
+	private canFork(entry: Entry<Output>) {
+		return phase(entry) === "settled" && !entry.unforkable;
+	}
+	private retireForkable(entry: Entry<Output>) {
+		entry.unforkable = true;
+		if (!entry.pins) candidateBranch(entry)?.retireCheckpoint?.();
 	}
 	private link(entry: Entry<Output>, parent?: Entry<Output>) {
 		entry.parent?.children?.delete(entry);
@@ -481,9 +487,20 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 	private dropFromPool(entry: Entry<Output>) {
 		for (const key of entry.resultViews?.keys() ?? []) this.setView(entry, key);
 		this.pool.delete(entry);
-		if (phase(entry) !== "adopted")
-			for (const child of entry.children ?? [])
-				if (this.pool.cached.has(child)) this.evictFromPool(child);
+		if (phase(entry) === "adopted") return;
+		const queue = [...(entry.children ?? [])];
+		for (const child of queue) {
+			this.retireForkable(child);
+			const branch = candidateBranch(child);
+			if (branch && branch.commitBase !== "live") {
+				this.link(child, undefined);
+				if (this.pool.cached.has(child)) {
+					this.evictFromPool(child);
+					continue;
+				}
+			} else if (branch && child.parent === entry) this.link(child, undefined);
+			queue.push(...(child.children ?? []));
+		}
 	}
 	/** A commit makes the version live. Its successors inherit the remaining parent in one step. */
 	private adopt(entry: Entry<Output>) {
@@ -500,7 +517,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		if (phase(entry) === "removed") return;
 		entry.retired = "removed";
 		this.dropFromPool(entry);
-		entry.parent?.children?.delete(entry);
+		this.link(entry, undefined);
 		for (const handle of entry.handles) {
 			handle.detach?.();
 			this.handles.delete(handle.id);
@@ -516,7 +533,10 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		return false;
 	}
 	private unpin(entry: Entry<Output>, retire = false) {
-		if (--entry.pins === 0 && phase(entry) === "adopted") return this.disposeBranch(entry);
+		if (--entry.pins === 0) {
+			if (entry.unforkable) candidateBranch(entry)?.retireCheckpoint?.();
+			if (phase(entry) === "adopted") return this.disposeBranch(entry);
+		}
 		this.releaseUnreferenced(entry, retire);
 	}
 	private releaseUnreferenced(entry: Entry<Output>, retire = false) {
@@ -714,11 +734,17 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			toolExecution: TimelineInterval.from(execution),
 			executionMs: finiteValue(execution.completedAt - execution.startedAt),
 		});
+		const orphaned = Boolean(entry.parent && !this.pool.cached.has(entry.parent));
+		if (entry.unforkable || (orphaned && branch.commitBase === "live")) {
+			if (branch.commitBase !== "live" || orphaned) this.link(entry, undefined);
+			this.retireForkable(entry);
+		}
 		if (
 			limits.maxEntries <= 0 ||
 			bytes > limits.maxBytes ||
 			(entry.key && this.hooks.cacheable?.(entry.call, entry.key) === false) ||
-			(entry.route.reuse === "exclusive_branch" && entry.route.adoptable?.() === false)
+			(entry.route.reuse === "exclusive_branch" && entry.route.adoptable?.() === false) ||
+			(entry.unforkable && branch.commitBase !== "live")
 		) {
 			this.evictFromPool(entry);
 			return;
@@ -915,6 +941,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			} finally {
 				this.finishRunning(entry);
 				endObservation();
+				entry.join = undefined;
 				entry.inputSource = undefined;
 				inputs.release();
 				// Admission transfers this specific version. Adoption may already have relinked entry.parent.
@@ -1086,8 +1113,10 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					if (!lease.ok) {
 						if (rebuild && lease.cause.code === "input_budget_exhausted")
 							exhausted?.add(lease.snapshotScoped ? entry : entry.route.fingerprint);
-						if (delivery && match.kind === "exact" && entry.route.reuse === "exclusive_branch")
-							this.evictFromPool(entry);
+						if (delivery && match.kind === "exact" && entry.route.reuse === "exclusive_branch") {
+							if (entry.parent) skipped?.add(entry);
+							else this.evictFromPool(entry);
+						}
 						if (delivery || match.kind === "exact")
 							this.hooks.rejection?.(call, { candidateID: entry.id, match, cause: lease.cause });
 						return undefined;
@@ -1101,8 +1130,11 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 							const committed = await execution.output.commit();
 							if (match.kind === "exact") output = committed;
 						} catch (error) {
-							if (entry.route.reuse === "exclusive_branch") this.evictFromPool(entry);
 							const failure = effectCommitFailure(error, "poisoned");
+							if (entry.route.reuse === "exclusive_branch") {
+								if (entry.parent && !isPoisonedEffectCommit(failure)) skipped?.add(entry);
+								else this.evictFromPool(entry);
+							}
 							if (isPoisonedEffectCommit(failure)) throw error;
 							this.hooks.rejection?.(call, {
 								candidateID: entry.id,
@@ -1224,18 +1256,18 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					const specEffect = this.hooks.effect?.(key) ?? key.semantics?.effect;
 					let entry: Entry<Output> | undefined;
 					prepare: for (;;) {
-						while (
-							base &&
-							(base.route.reuse === "shared_result" ||
-								phase(base) === "adopted" ||
-								candidateBranch(base)?.effectFree === true)
-						)
+						// Retirement revokes derivation even if an effect-free result can still be delivered.
+						while (base) {
+							if (phase(base) !== "adopted") {
+								if (!this.canFork(base)) return { status: "rejected", reason: "parent_unavailable" };
+								if (base.route.reuse !== "shared_result" && !candidateBranch(base)?.effectFree) break;
+							}
 							base = base.parent;
-						if (base && phase(base) !== "settled")
-							return { status: "rejected", reason: "parent_unavailable" };
+						}
 						if (pinned !== base) {
 							await releasePinned();
 							if (base) {
+								if (!this.canFork(base)) continue;
 								pinned = base;
 								pinned.pins++;
 								this.pool.recordHit(base);
@@ -1255,10 +1287,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 							const joined = await this.select(call, key, admission, { parent: base, handle, includeInputs });
 							if (joined) return { status: "completed", ...joined };
 							admission.throwIfAborted();
-							if (base && phase(base) !== "settled") {
-								if (phase(base) === "adopted") continue;
-								return { status: "rejected", reason: "parent_unavailable" };
-							}
+							if (base && !this.canFork(base)) continue;
 							const failedExact = [...seen].find(
 								(item) =>
 									item.parent === base &&
@@ -1277,10 +1306,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 						if (base && !branch) return { status: "rejected", reason: "parent_unavailable" };
 						const route = await this.hooks.route(call, key, admission, branch);
 						admission.throwIfAborted();
-						if (base && phase(base) !== "settled") {
-							if (phase(base) === "adopted") continue;
-							return { status: "rejected", reason: "parent_unavailable" };
-						}
+						if (base && !this.canFork(base)) continue;
 						if (!route || (base && (!branch?.checkpoint || route.reuse === "shared_result")))
 							return { status: "rejected", reason: "execution_route_missing" };
 						if (!base && !route.partialOutputs && route.reuse === "exclusive_branch" && this.unadoptableKeys.has(key.key))
@@ -1293,10 +1319,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 						// Authorization and capacity waits can both expose a new producer, including a sealed one.
 						// Recheck the same cache before claiming a slot, with no await between lookup and insertion.
 						for (;;) {
-							if (base && phase(base) !== "settled") {
-								if (phase(base) === "adopted") continue prepare;
-								return { status: "rejected", reason: "parent_unavailable" };
-							}
+							if (base && !this.canFork(base)) continue prepare;
 							// A producer may have appeared during authorization or a capacity wait. Give it the
 							// same validation, timeout and lease handling as any other hit.
 							if (this.pool.lookup(key, false).some(({ entry: item }) =>

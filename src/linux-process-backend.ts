@@ -759,6 +759,7 @@ interface ProcessConsumer {
 	readonly parentProof?: ReturnType<typeof executionDomainProof>;
 	readonly validationCache?: SharedValidationCache;
 	readonly delivery: "ready" | { boostedWait: () => boolean; onRetryAfterDelivery?: () => void };
+	readonly producer?: Pick<ProcessHandoff, "ownership" | "advance">;
 }
 interface ObservedImage {
 	readonly pid: number;
@@ -1613,128 +1614,41 @@ export class LinuxProcessReuseBackend {
 					return execute(request);
 				this.add(undefined, "wholeCommandRequests");
 				return withRetainedFilesystemReadView(async () => {
-					let reusableTopLevel:
-						| { readonly prototype: ExecPrototype; readonly scheduling: ProcessSchedulingContext }
-						| undefined;
-					const result = await TimelineInterval.outside(async () => {
-						let committed = false;
-						let settle: ((consumed: boolean, forward?: boolean) => void) | undefined;
-						try {
-							request.signal?.throwIfAborted();
-							const invocation = options.invocation(request);
-							if (
-								!invocation ||
-								(!this.handoffs.mayHaveExecutable(invocation.shell, true) &&
-									!(await this.store.mayHaveCertificates(invocation.shell, request.signal)))
-							)
-								return;
-							assertInvocationMatches(invocation, request);
-							const projection = new ExecutionPathProjection({
-								sourceRoot,
-								workspaceRoot: sourceRoot,
-							});
-							const scheduling = forkedProcessScheduling(await captureProcessScheduling(process.pid));
-							const prototype = (
-								await TimelineInterval.collect(() =>
-									this.topLevelPrototype(invocation, request, projection, undefined, scheduling),
-								)
-							).output;
-							reusableTopLevel = { prototype, scheduling };
-							const keys = processLookupKeys(prototype);
-							if (this.unstableCommands.has(keys.commandKey)) return;
-							const acquired = await this.acquireProcess(keys, {
-								projection, scope: this.observations.getStore()?.scope ?? request.scope,
-								signal: request.signal, delivery: "ready",
-							});
-							if (acquired.kind !== "hit") return;
-							settle = acquired.settle;
-							const { plan } = acquired;
-							if (this.disposal || !plan.certificate.result.exit) return;
-							request.signal?.throwIfAborted();
-							const replay = this.prepareReplay(plan, projection, { acquired });
-							if (!replay.validate()) return;
-							const hasWorkspaceEffects = plan.certificate.result.journal.some((item) => item.kind === "workspace");
-							if (
-								hasWorkspaceEffects &&
-								acquired.producer &&
-								plan.certificate.producer.execution.authority === "speculative" &&
-								!acquired.producer.ownership.wholeClaimed
-							) {
-								await acquired.producer.ownership.commit(() => replay.commitEffects());
-							} else {
-								await replay.commitEffects();
-							}
-							committed = true;
-							for (const event of replay.output) request.onData(event.data);
-							TimelineInterval.use(replay.computation.computation);
-							this.add(undefined, "wholeCommandReusedProcessMs", replay.observedMs);
-							this.add(undefined, "wholeCommandHits");
-							return { exitCode: replay.exit.kind === "code" ? replay.exit.code : null };
-						} catch (error) {
-							this.setError(undefined, `actor_replay:${errorMessage(error)}`);
-							if (committed || isPoisonedEffectCommit(error)) throw error;
-						} finally {
-							settle?.(committed);
-						}
-					});
-					if (result) return result;
-					this.add(undefined, "wholeCommandMisses");
-					if (speculativeConfig().processReuse.actorObservationMode === "provenance") {
-						const observed = await this.captureActorExecution(request, options, reusableTopLevel);
-						if (observed) return observed;
-					}
-					return execute(request);
+					const result = await this.captureActorExecution(request, options);
+					return result ?? execute(request);
 				});
 			},
 		});
 	}
-	private async captureActorExecution(
-		request: ProcessExecutionRequest,
-		options: CompletedProcessReplayOptions,
-		prepared?: { readonly prototype: ExecPrototype; readonly scheduling: ProcessSchedulingContext },
-	): Promise<
-		| {
-				exitCode: number | null;
-		  }
-		| undefined
-	> {
-		const invocation = options.invocation(request);
-		if (!invocation) return;
-		return withRetainedFilesystemReadView(async () => {
-		const channel = controlledSubcomputeChannel(request.environment);
+	private async captureActorExecution(request: ProcessExecutionRequest, options: CompletedProcessReplayOptions) {
 		const nativeObs = this.observations.getStore();
-		const learning = Boolean(nativeObs?.learn);
+		const actorScope = nativeObs?.scope ?? request.scope;
+		const observe = speculativeConfig().processReuse.actorObservationMode === "provenance";
+		const canAdopt = observe && canReplayObservedProcess();
 		const publishSignal = AbortSignal.any([this.store.signal, this.publicationController.signal]);
 		await using lifetime = new LeaseScope();
 		let output: SpawnOutcome | undefined;
 		let started = false;
-		const files = this.fileInputs(
-			options.sourceRoot,
-			publishSignal,
-			this.observations.getStore()?.inputs,
-		);
-		lifetime.defer(() => Promise.resolve(files?.[Symbol.asyncDispose]()).catch(() => undefined));
+		let committed = false;
 		try {
+			request.signal?.throwIfAborted();
+			const invocation = options.invocation(request);
+			if (!invocation) return;
 			assertInvocationMatches(invocation, request);
-			const ready = await this.resolveReady();
-			const canAdopt = canReplayObservedProcess();
-			const projection = new ExecutionPathProjection({
-				sourceRoot: options.sourceRoot,
-				workspaceRoot: options.sourceRoot,
-			});
-			const scheduling = canAdopt
-				? (prepared?.scheduling ?? forkedProcessScheduling(await captureProcessScheduling(process.pid)))
-				: undefined;
-			const prototype = canAdopt
-				? (prepared?.prototype ??
-					(await this.topLevelPrototype(invocation, request, projection, undefined, scheduling)))
-				: undefined;
-			// Watch from before execution; post-exit hashes alone cannot establish what the process read.
-			const proof = lifetime.adopt(executionDomainProof(ready.collector, options.sourceRoot), p => p.close());
-			if (proof.reason) throw new Error(proof.reason);
-			const validationCache = createSharedValidationCache();
-			const recording = lifetime.adopt(ready.collector.open(), recorder => recorder.close());
-			const trace = lifetime.adopt(traceTail(executionRecords(recording.trace()), request.cwd), tail => Promise.resolve(tail[Symbol.asyncDispose]()).catch(() => undefined));
+			const sourceRoot = path.resolve(options.sourceRoot);
+			const projection = new ExecutionPathProjection({ sourceRoot, workspaceRoot: sourceRoot });
+			const cached = await TimelineInterval.outside(async () => this.handoffs.mayHaveExecutable(invocation.shell, true) ||
+				this.store.mayHaveCertificates(invocation.shell, request.signal));
+			const prepare = async () => {
+				const scheduling = forkedProcessScheduling(await captureProcessScheduling(process.pid));
+				const prototype = await this.topLevelPrototype(invocation, request, projection, undefined, scheduling);
+				return { prototype, scheduling };
+			};
+			// Only an existing lookup owns preparation time. The native cold path keeps its original clock.
+			const identity = cached ? (await TimelineInterval.outside(() => TimelineInterval.collect(prepare))).output
+				: canAdopt ? await prepare() : undefined;
+			const prototype = canAdopt ? identity?.prototype : undefined;
+			const scheduling = canAdopt ? identity?.scheduling : undefined;
 			const pending = new Set<ProcessHandoff>();
 			const withdraw = (work?: ProcessHandoff) => {
 				if (work && pending.delete(work)) this.handoffs.withdraw(work);
@@ -1742,12 +1656,6 @@ export class LinuxProcessReuseBackend {
 			};
 			const release = () => { for (const work of pending) withdraw(work); };
 			lifetime.defer(release);
-			const command = recording.launch([invocation.shell, ...shellArguments(invocation, request.command)]);
-			const began = performance.now();
-			let outputEndpoints: readonly [string, string] | undefined;
-			const replayed = new Map<number, ReplayedActorChild>();
-			const actorScope = nativeObs?.scope ?? request.scope;
-			const canPublishCompleted = Boolean(actorScope) || speculativeConfig().processReuse.persistCompletedCertificates;
 			const pubGate = new AbortController();
 			const ownership = new ProcessHandoffOwnership(undefined, nativeObs?.acceptOperationScope);
 			const advance = async () => {
@@ -1755,6 +1663,73 @@ export class LinuxProcessReuseBackend {
 				pubGate.abort();
 				return true;
 			};
+			let top: ProcessHandoff | undefined;
+			if (identity) {
+				const keys = processLookupKeys(identity.prototype);
+				const result = await TimelineInterval.outside(async () => {
+					let settle: ((consumed: boolean, forward?: boolean) => void) | undefined;
+					try {
+						if (this.unstableCommands.has(keys.commandKey)) return;
+						const acquired = await this.acquireProcess(keys, {
+							projection, scope: actorScope, signal: request.signal, delivery: "ready",
+							producer: prototype && actorScope && !publishSignal.aborted ? { ownership, advance } : undefined,
+						});
+						if (acquired.kind === "work") {
+							top = acquired.work;
+							pending.add(top);
+							return;
+						}
+						if (acquired.kind !== "hit") return;
+						settle = acquired.settle;
+						const { plan } = acquired;
+						if (this.disposal || !plan.certificate.result.exit) return;
+						request.signal?.throwIfAborted();
+						const replay = this.prepareReplay(plan, projection, { acquired });
+						if (!replay.validate()) return;
+						const hasWorkspaceEffects = plan.certificate.result.journal.some((item) => item.kind === "workspace");
+						if (
+							hasWorkspaceEffects &&
+							acquired.producer &&
+							plan.certificate.producer.execution.authority === "speculative" &&
+							!acquired.producer.ownership.wholeClaimed
+						) {
+							await acquired.producer.ownership.commit(() => replay.commitEffects());
+						} else {
+							await replay.commitEffects();
+						}
+						committed = true;
+						for (const event of replay.output) request.onData(event.data);
+						TimelineInterval.use(replay.computation.computation);
+						this.add(undefined, "wholeCommandReusedProcessMs", replay.observedMs);
+						this.add(undefined, "wholeCommandHits");
+						return { exitCode: replay.exit.kind === "code" ? replay.exit.code : null };
+					} catch (error) {
+						this.setError(undefined, `actor_replay:${errorMessage(error)}`);
+						if (committed || isPoisonedEffectCommit(error)) throw error;
+					} finally {
+						settle?.(committed);
+					}
+				});
+				if (result) return result;
+			}
+			if (!observe) return;
+			request.signal?.throwIfAborted();
+			const ready = await this.resolveReady();
+			const channel = controlledSubcomputeChannel(request.environment);
+			const learning = Boolean(nativeObs?.learn);
+			const files = this.fileInputs(options.sourceRoot, publishSignal, nativeObs?.inputs);
+			lifetime.defer(() => Promise.resolve(files?.[Symbol.asyncDispose]()).catch(() => undefined));
+			// Watch from before execution; post-exit hashes alone cannot establish what the process read.
+			const proof = lifetime.adopt(executionDomainProof(ready.collector, options.sourceRoot), p => p.close());
+			if (proof.reason) throw new Error(proof.reason);
+			const validationCache = createSharedValidationCache();
+			const recording = lifetime.adopt(ready.collector.open(), recorder => recorder.close());
+			const trace = lifetime.adopt(traceTail(executionRecords(recording.trace()), request.cwd), tail => Promise.resolve(tail[Symbol.asyncDispose]()).catch(() => undefined));
+			const command = recording.launch([invocation.shell, ...shellArguments(invocation, request.command)]);
+			const began = performance.now();
+			let outputEndpoints: readonly [string, string] | undefined;
+			const replayed = new Map<number, ReplayedActorChild>();
+			const canPublishCompleted = Boolean(actorScope) || speculativeConfig().processReuse.persistCompletedCertificates;
 			const register = (image: ExecPrototype | ObservedImage) => {
 				if (!actorScope || publishSignal.aborted || request.signal?.aborted) return;
 				const commandKey = "current" in image ? image.commandKey : processCommandKey(image.executablePath, image.argvDigest);
@@ -1773,7 +1748,7 @@ export class LinuxProcessReuseBackend {
 				pending.add(work);
 				return work;
 			};
-			const top = prototype && register(prototype);
+			top ??= prototype && register(prototype);
 			const mayIntercept =
 				canAdopt ||
 				learning ||
@@ -2152,10 +2127,11 @@ export class LinuxProcessReuseBackend {
 			}
 		} catch (error) {
 			this.setError(undefined, `actor_observation:${errorMessage(error)}`);
-			if (started && !output) throw error;
+			if (committed || isPoisonedEffectCommit(error) || (started && !output)) throw error;
+		} finally {
+			if (!committed) this.add(undefined, "wholeCommandMisses");
 		}
 		return output ? { exitCode: output.code } : undefined;
-		});
 	}
 	private async captureActorFiles(
 		observations: readonly ExecutionObservation[],
@@ -3271,7 +3247,11 @@ export class LinuxProcessReuseBackend {
 				const { computation: preparation, output: observedPrototype } = captured;
 				const keys = processLookupKeys(observedPrototype);
 				const { weakKey, commandKey } = keys;
-				const acquired = await TimelineInterval.outside(() =>
+				const image = session.projection.toLogical(executable);
+				const launchPath = request.imageSource ?? image;
+				const logicalCwd = session.projection.toLogical(request.cwd);
+				let launchArgv: readonly [string, ...string[]] | undefined;
+				const acquire = () => TimelineInterval.outside(() =>
 					this.acquireProcess(keys, {
 						projection: session.projection, scope: session.scope, session, signal,
 						delivery: {
@@ -3280,6 +3260,62 @@ export class LinuxProcessReuseBackend {
 						},
 					}),
 				);
+				let acquired = await acquire();
+				let started: number | undefined;
+				if (acquired.kind === "work" && !domain) {
+					const work = acquired.work;
+					try {
+						const ready = await this.resolveReady();
+						started = performance.now();
+						if (!outputRoute) throw new Error("process_output_route_missing");
+						const execStdioRoute =
+							outputRoute.join("") +
+							(request.stackLimit !== undefined ? `:${request.stackLimit}` : "") +
+							(request.outputFlags ? `,${request.outputFlags.join(",")}` : "");
+						const execArgs: [string, ...string[]] = [
+							request.closeStdin ? "--exec-closed-input" : "--exec",
+							execStdioRoute,
+							request.argv0,
+							launchPath,
+							...request.args,
+						];
+						const specPath = path.join(session.processRoot, `ns-spec-${requestID}.bin`);
+						const homeDir = resolveUserHomeDir(request.environment);
+						const sockets = [
+							...new Set([
+								ready.collector.socket,
+								session.boundary.endpoint,
+								...(channel ? [channel.socket] : []),
+							]),
+						];
+						await writeNamespaceSpecFile(specPath, {
+							sourceRoot: session.sourceRoot,
+							sandboxRoot: session.workspace.sandboxRoot,
+							gitDirectory: session.gitDirectory,
+							metadataImage: session.workspace.metadataImage,
+							privateUpper: session.privateStorage.upper,
+							privateWork: session.kernelMountNs.privateWork,
+							tmpStage: session.kernelMountNs.tmpStage,
+							homeDir,
+							maxProcesses: speculativeConfig().processReuse.maxProcesses,
+							sockets,
+							deniedPaths: session.deniedPaths,
+							cwd: logicalCwd,
+							mounts: session.kernelMountNs.mounts,
+						});
+						launchArgv = [
+							ready.dispatcher,
+							"--output-channel=3",
+							...session.domain.launchNamespace(specPath, execArgs),
+						];
+						signal.throwIfAborted();
+						work.signal.throwIfAborted();
+						if (this.handoffs.yieldToSuccessor(work)) acquired = await acquire();
+					} catch (error) {
+						this.handoffs.withdraw(work);
+						throw error;
+					}
+				}
 				if (acquired.kind === "hit") {
 					const plan = acquired.plan;
 					const binding = acquired.producer?.binding;
@@ -3453,8 +3489,7 @@ export class LinuxProcessReuseBackend {
 					TimelineInterval.group(preparation, session);
 					recordProcessDependency(session, ownedDependency(preparation), domain?.pid);
 					const work = acquired.work;
-					const ready = await this.resolveReady();
-					const started = performance.now();
+					started ??= performance.now();
 					// Top-level outlet shares the session's enclosing transaction read-only; session.seal() owns finishing it.
 					const transaction = outlet
 						? await session.sealing.transaction!
@@ -3488,9 +3523,6 @@ export class LinuxProcessReuseBackend {
 							? (session.sealing.hostSince ?? session.hostProof.version())
 							: session.hostProof.version();
 						const privateBefore = outlet ? undefined : await capturePrivateState(session);
-						const image = session.projection.toLogical(executable);
-						const launchPath = request.imageSource ?? image;
-						const logicalCwd = session.projection.toLogical(request.cwd);
 						let rootPid: number | undefined;
 						const tail =
 							domain?.rootTrace ??
@@ -3829,50 +3861,6 @@ export class LinuxProcessReuseBackend {
 							stopRoot?.();
 							releaseAdvance();
 						};
-						let launchArgv: readonly [string, ...string[]] | undefined;
-						if (!domain) {
-							if (!outputRoute) throw new Error("process_output_route_missing");
-							const execStdioRoute =
-								outputRoute.join("") +
-								(request.stackLimit !== undefined ? `:${request.stackLimit}` : "") +
-								(request.outputFlags ? `,${request.outputFlags.join(",")}` : "");
-							const execArgs: [string, ...string[]] = [
-								request.closeStdin ? "--exec-closed-input" : "--exec",
-								execStdioRoute,
-								request.argv0,
-								launchPath,
-								...request.args,
-							];
-							const specPath = path.join(session.processRoot, `ns-spec-${requestID}.bin`);
-							const homeDir = resolveUserHomeDir(request.environment);
-							const sockets = [
-								...new Set([
-									ready.collector.socket,
-									session.boundary.endpoint,
-									...(channel ? [channel.socket] : []),
-								]),
-							];
-							await writeNamespaceSpecFile(specPath, {
-								sourceRoot: session.sourceRoot,
-								sandboxRoot: session.workspace.sandboxRoot,
-								gitDirectory: session.gitDirectory,
-								metadataImage: session.workspace.metadataImage,
-								privateUpper: session.privateStorage.upper,
-								privateWork: session.kernelMountNs.privateWork,
-								tmpStage: session.kernelMountNs.tmpStage,
-								homeDir,
-								maxProcesses: speculativeConfig().processReuse.maxProcesses,
-								sockets,
-								deniedPaths: session.deniedPaths,
-								cwd: logicalCwd,
-								mounts: session.kernelMountNs.mounts,
-							});
-							launchArgv = [
-								ready.dispatcher,
-								"--output-channel=3",
-								...session.domain.launchNamespace(specPath, execArgs),
-							];
-						}
 						const processStarted = performance.now();
 						const ownershipSettled = Promise.withResolvers<void>();
 						resolveOwnership = ownershipSettled.resolve;
@@ -4800,7 +4788,9 @@ export class LinuxProcessReuseBackend {
 		return this.handoffs.acquire({
 			key, aliasKey, silentStderrKey, commandKey, scope, signal,
 			...(delivery === "ready" ? { join: false } : { ...delivery, join: () => !this.unstableCommands.has(commandKey) }),
-			producer: session && { ownership: session.ownership, executablePath, commandKey },
+			producer: consumer.producer
+				? { ...consumer.producer, executablePath, commandKey, projectOutputs: false }
+				: session && { ownership: session.ownership, executablePath, commandKey },
 			lookup: (...entries) => this.plan(keys, consumer, ...entries),
 		});
 	}

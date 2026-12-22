@@ -3041,20 +3041,13 @@ export class WorkspaceSandboxService {
 	): WorldBranch<ToolSettlement> {
 		const validateParent = validate;
 		let validatedOnce = false;
-		if (snapshot.readInputs) {
+		if (snapshot.readInputs || validateParent) {
 			validate = async () => {
 				validatedOnce = false;
-				const inputs = await snapshot.readInputs?.validate?.();
+				const inputs = snapshot.readInputs && await snapshot.readInputs.validate?.();
 				if (inputs && inputs.status !== "valid") return inputs;
 				const settled = (await validateParent?.()) ?? inputs!;
-				if (settled.status === "valid") validatedOnce = true;
-				return settled;
-			};
-		} else if (validateParent) {
-			validate = async () => {
-				validatedOnce = false;
-				const settled = await validateParent();
-				if (settled.status === "valid") validatedOnce = true;
+				validatedOnce = settled.status === "valid";
 				return settled;
 			};
 		}
@@ -3115,6 +3108,10 @@ export class WorkspaceSandboxService {
 			effectFree: !changes.some((change) => !change.validationOnly),
 			...(snapshot.commitBase ? { commitBase: snapshot.commitBase } : {}),
 			checkpoint,
+			retireCheckpoint: () => {
+				retained.parent = undefined;
+				this.checkpoints.delete(checkpoint);
+			},
 			output: snapshot.output,
 			validate,
 			resources: Object.freeze([
