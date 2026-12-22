@@ -251,6 +251,20 @@ processTest("nested process reuse observes writes and deletions in the parent mo
 	expect(f.backend.metrics().hits).toBeGreaterThan(hits);
 	expect((await seen(`printf changed > ${target}; ${read}`)).output).toBe("changed");
 	expect(await readFile(file, "utf8")).toBe("original");
+	await writeFile(file + ".extra", "external");
+	const removeExternal = `unlink ${target}.extra`;
+	expect(await seen(`${removeExternal} && printf first`)).toEqual({ output: "first", status: "valid" });
+	const beforeRemoval = f.backend.metrics().hits;
+	const replayed = await f.fork(`${removeExternal} && printf second`);
+	try {
+		expect(f.backend.metrics().hits).toBeGreaterThan(beforeRemoval);
+		expect((await replayed.validate!()).status).toBe("valid");
+		expect(await readFile(file + ".extra", "utf8")).toBe("external");
+		expect(textOutput((await replayed.commit!()).result)).toBe("second");
+		await expect(lstat(file + ".extra")).rejects.toMatchObject({ code: "ENOENT" });
+	} finally {
+		await replayed.dispose();
+	}
 	const directory = file + ".dir";
 	await mkdir(directory);
 	await writeFile(path.join(directory, "child"), "data");

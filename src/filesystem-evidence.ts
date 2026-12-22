@@ -736,10 +736,39 @@ export class FilesystemReadView {
 	}
 }
 function mountPointFromLine(line: string): string {
-	const raw = line.split(" ")[4] ?? "";
+	return decodeMountInfoPath(line.split(" ")[4] ?? "");
+}
+export function decodeMountInfoPath(raw: string): string {
 	return raw.indexOf("\\") === -1
 		? raw
 		: raw.replace(/\\([0-7]{3})/g, (_match, octal: string) => String.fromCharCode(Number.parseInt(octal, 8)));
+}
+export function mountInfoEntries(info: string) {
+	return info.trimEnd().split("\n").flatMap((line) => {
+		const separator = line.indexOf(" - ");
+		if (separator < 0) return [];
+		const [id, , , , point] = line.slice(0, separator).split(" ");
+		const [type, , options] = line.slice(separator + 3).split(" ");
+		return [{ id, point: decodeMountInfoPath(point ?? ""), type, options }];
+	});
+}
+export function mountState(...types: string[]) {
+	const mounted = async (root: string) => {
+		const target = path.resolve(root);
+		const match = mountInfoEntries(await fs.readFile("/proc/self/mountinfo", "utf8")).find((row) => row.point === target);
+		return !!match?.type && types.includes(match.type);
+	};
+	const wait = async (root: string, expected: boolean, timeout: number, pending?: () => void, signal?: AbortSignal) => {
+		const deadline = performance.now() + timeout;
+		for (;;) {
+			signal?.throwIfAborted();
+			if ((await mounted(root)) === expected) return true;
+			pending?.();
+			if (performance.now() >= deadline) return false;
+			await new Promise<void>((resolve) => setTimeout(resolve, speculativeConfig().filesystem.overlayPollMs));
+		}
+	};
+	return { mounted, wait };
 }
 function fastMountContains(parent: string, target: string, posix: boolean): boolean {
 	if (!posix) return containsFilesystemPath(parent, target);

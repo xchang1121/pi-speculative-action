@@ -3,7 +3,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { on, once } from "node:events";
 import type { BigIntStats } from "node:fs";
-import { lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync } from "node:fs";
+import { closeSync, constants as fsConstants, openSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync } from "node:fs";
 import {
 	chmod,
 	copyFile,
@@ -59,6 +59,8 @@ import {
 	filesystemMetadataDigest,
 	mountTopologyChanged,
 	filesystemObservationDigest,
+	mountInfoEntries,
+	decodeMountInfoPath,
 	FilesystemReadView,
 	hashExecutableFile,
 	mapFilesystem,
@@ -97,8 +99,6 @@ import {
 	imageInterpreter,
 	loadOutputEvents,
 	mergeDynamicDependency,
-	type PrivateStorage,
-	replayRemoved,
 	replayChanges,
 	replayFilesystemEffects,
 	sensitivePaths,
@@ -249,6 +249,7 @@ import type {
 	WorkspaceVersionView,
 } from "./workspace-sandbox.ts";
 import {
+	fdMountId,
 	diffWorkspaceStructures,
 	workspaceStructureSnapshot,
 	captureWorkspaceStructureEntry,
@@ -594,10 +595,10 @@ function resolveGitExternalRoot(sourceRoot: string): string | undefined {
 	}
 }
 function isPrivateOverlayDirty(
-	session: Pick<ActiveSession, "kernelMountNs">,
+	session: Pick<ActiveSession, "mounts">,
 	logicalPath: string,
 ): boolean {
-	const matched = resolveSessionMount(session.kernelMountNs.mounts, logicalPath);
+	const matched = resolveSessionMount(session.mounts, logicalPath);
 	if (!matched || matched.kind === "workspace") return false;
 	const rel = relativeFilesystemPath(matched.mountPath, logicalPath);
 	if (rel === undefined) return false;
@@ -754,9 +755,8 @@ function mountsChanged(session: ProcessComputation) {
 type ActiveSession = Awaited<ReturnType<LinuxProcessReuseBackend["allocateSession"]>>["session"];
 /** Preimages and final effects use the same mount-relative versions, even after process exit. */
 async function capturePrivateState(session: ActiveSession, targets?: ReadonlySet<string>) {
-	const { mounts } = session.kernelMountNs;
+	const { mounts } = session;
 	const startedAt = Date.now();
-	const { removed } = session.privateStorage;
 	const overlays = new Set<LivePrivateOverlay>();
 	if (targets) {
 		for (const target of targets) {
@@ -770,7 +770,7 @@ async function capturePrivateState(session: ActiveSession, targets?: ReadonlySet
 	const overlayVersions = new Map(await Promise.all(
 		[...overlays].map(async (overlay) => [overlay, await overlay.structure.captureVersions()] as const),
 	));
-	return { startedAt, mounts, removed, versions, overlayVersions };
+	return { startedAt, mounts, versions, overlayVersions };
 }
 type PrivateView = Awaited<ReturnType<typeof capturePrivateState>>;
 const isOverlayWhiteout = (entry: { readonly captured: { readonly info: BigIntStats } } | undefined) =>
@@ -791,7 +791,6 @@ const privateFile = (before: PrivateView | undefined, target: string) => {
 };
 const privateDeleted = (before: PrivateView | undefined, target: string) => {
 	if (!before) return false;
-	if (replayRemoved(before.removed, target)) return true;
 	const { captured, relative } = privateSource(before, target);
 	for (let key = relative; key && key !== "."; key = path.dirname(key)) {
 		const entry = captured?.entries.get(key);
@@ -804,6 +803,77 @@ interface SpawnOutcome {
 	readonly signal: NodeJS.Signals | null;
 	readonly output: readonly BufferedOutput[];
 	readonly captureComplete?: boolean;
+}
+/** The bootstrap images and first entry belong to one launch, even in a multi-call session. */
+function launchImages(executable: string, bootstrap: readonly string[], entered?: () => void) {
+	const resolved = (target: string) => {
+		try { return realpathSync(target); } catch { return target; }
+	};
+	const helpers = new Set(bootstrap.map(resolved));
+	let pending = true;
+	return {
+		pid: undefined as number | undefined,
+		executable: resolved(executable),
+		skip(pid: number, image?: string) {
+			this.pid ??= pid;
+			if (!pending || pid !== this.pid) return false;
+			try { image ??= readlinkSync(`/proc/${pid}/exe`); } catch { return false; }
+			if (helpers.has(image)) return true;
+			if (image !== this.executable) return false;
+			pending = false;
+			entered?.();
+			return true;
+		},
+	};
+}
+/** Bind the entire mutation, including aliases, to the consumer's owned mount before granting an effect. */
+function replayDestinations(
+	session: ActiveSession,
+	pid: number,
+	journal: readonly OrderedEffectEvent[],
+	lease: DisposableStack,
+) {
+	const { mounts } = session;
+	const targets = new Map<string, ExecutionPathProjection>();
+	const routes = new Map<SessionMountLayer, { projection: ExecutionPathProjection; nested: ReturnType<typeof mountInfoEntries> }>();
+	const root = lease.adopt(openSync(`/proc/${pid}/root`, fsConstants.O_DIRECTORY), closeSync);
+	const table = mountInfoEntries(readFileSync(`/proc/${pid}/mountinfo`, "utf8"));
+	for (const event of journal) {
+		if (event.kind !== "workspace") continue;
+		const layer = resolveSessionMount(mounts, event.path);
+		if (!layer) return;
+		const names = [event.path, ...(event.aliases ?? []), ...(event.afterAliases ?? [])];
+		if (event.object) names.push(event.object.path);
+		if (names.some((name) => name === layer.mountPath || resolveSessionMount(mounts, name) !== layer)) return;
+		if (layer.kind === "workspace") continue;
+		let route = routes.get(layer);
+		if (!route) {
+			const workspaceRoot = path.join(`/proc/self/fd/${root}`, layer.mountPath);
+			const fd = openSync(workspaceRoot, fsConstants.O_DIRECTORY | fsConstants.O_NOFOLLOW);
+			try {
+				const id = fdMountId(fd);
+				const record = id && table.find((row) => row.id === String(id));
+				if (!record || record.point !== layer.mountPath || record.type !== "overlay" ||
+					!record.options?.split(",").some((arg) => decodeMountInfoPath(arg) === `upperdir=${layer.upperDir}`)) return;
+			} finally {
+				closeSync(fd);
+			}
+			const nested = table.filter(({ point }) => point !== layer.mountPath && pathContains(layer.mountPath, point));
+			route = { projection: new ExecutionPathProjection({ sourceRoot: layer.mountPath, workspaceRoot }), nested };
+			routes.set(layer, route);
+		}
+		if (route.nested.some(({ point }) => names.some((name) => pathContains(point, name) || pathContains(name, point)))) return;
+		targets.set(event.path, route.projection);
+	}
+	return targets;
+}
+function snapshotPrivateRoots(mounts: readonly SessionMountLayer[]) {
+	for (const layer of mounts) {
+		if (layer.kind !== "private") continue;
+		try {
+			layer.initialUpperStat = lstatSync(layer.upperDir, { bigint: true });
+		} catch {}
+	}
 }
 type ReadyProcessPlan = Exclude<ProcessReusePlan, { kind: "miss" }> & {
 	readonly validate: () => boolean;
@@ -2074,20 +2144,13 @@ export class LinuxProcessReuseBackend {
 				if (this.store.knownFilterFast(request.signal) === undefined)
 					await this.store.mayHaveCertificates(undefined, request.signal).catch(() => false);
 				const native = this.nativeObservation(options.sourceRoot, actorScope, request.signal);
-				const safeRealpath = (target: string) => {
-					try { return realpathSync(target); } catch { return target; }
-				};
-				const dispatcherExecutable = safeRealpath(ready.dispatcher);
-				const collectorExecutable = safeRealpath(command[0]!);
-				const shellExecutable = safeRealpath(invocation.shell);
-				let rootPid: number | undefined;
-				let rootShellContinued = false;
+				const root = launchImages(invocation.shell, [ready.dispatcher, command[0]!]);
 				const isPublishableOutputEndpoints = (endpoints: readonly string[]): boolean =>
 					endpoints.every((name) => name === "/dev/null" || /^(socket|pipe):\[\d+\]$/.test(name));
 				// A child with a consumer can seal before the enclosing command. The launch never waits for evidence.
 				const record: ActorImageRecorder | undefined = canAdopt ? (child) => {
 					const { pid, image } = child;
-					if ((pid === rootPid && image.executable === shellExecutable) || replayed.has(pid) ||
+					if ((pid === root.pid && image.executable === root.executable) || replayed.has(pid) ||
 						!isPublishableOutputEndpoints(image.context.outputEndpoints)) return;
 					let requested = false;
 					const work = register(child, async () => {
@@ -2104,24 +2167,8 @@ export class LinuxProcessReuseBackend {
 					};
 				} : undefined;
 				let syncLocalIntercept = () => {};
-				const skipRootHelper = (pid: number): boolean => {
-					rootPid ??= pid;
-					if (pid !== rootPid || rootShellContinued) return false;
-					let exe: string | undefined;
-					try {
-						exe = readlinkSync(`/proc/${pid}/exe`);
-					} catch {
-						exe = undefined;
-					}
-					if (exe === dispatcherExecutable || exe === collectorExecutable) return true;
-					if (exe === shellExecutable) {
-						rootShellContinued = true;
-						return true;
-					}
-					return false;
-				};
 				const runHeldDecision = async (held: HeldExecProcess, preBarrier: boolean): Promise<HeldExecDecision> => {
-					if (skipRootHelper(held.pid)) return { kind: "continue" };
+					if (root.skip(held.pid)) return { kind: "continue" };
 					let replayedInfo: ReplayedActorChild | undefined;
 					const activeRecord = recordings < maxRecordedChildren ? record : undefined;
 					if (activeRecord) {
@@ -2689,14 +2736,7 @@ export class LinuxProcessReuseBackend {
 		const hostTmp = await lstat("/tmp", { bigint: true }).catch(() => undefined);
 		if (hostTmp) await chmod(tmpUpper, Number(hostTmp.mode & 0o7777n));
 		const tmpInitialUpperStat = await lstat(tmpUpper, { bigint: true }).catch(() => undefined);
-		const kernelMountNs: {
-			readonly privateWork: string;
-			readonly tmpStage: string;
-			readonly mounts: SessionMountLayer[];
-			rootPid?: number;
-			rootLaunchPath?: string;
-			rootShellContinued: boolean;
-		} = { privateWork, tmpStage, mounts: [], rootShellContinued: false };
+		const mounts: SessionMountLayer[] = [];
 		const domain = allocation.adopt(ready.collector.open(), (item) => item.close());
 		const upper = path.join(processRoot, "private", "writes", "upper");
 		const metadata = executionRecords(domain.trace(true), upper);
@@ -2743,7 +2783,7 @@ export class LinuxProcessReuseBackend {
 				)
 			: undefined;
 		// Deepest covering mount root first (including workspace) so nested mounts (e.g. /tmp/repo/src vs /tmp/repo/.git) dispatch unambiguously.
-		kernelMountNs.mounts.push(
+		mounts.push(
 			...(
 				[
 					{ kind: "workspace", mountPath: sourceRoot },
@@ -2861,12 +2901,12 @@ export class LinuxProcessReuseBackend {
 			hostWalk: undefined as SessionHostWalkCache | undefined,
 			domain,
 			metadata,
-			kernelMountNs,
+			mounts, privateWork, tmpStage,
 			workspaceDomain,
 			validationCache: createSharedValidationCache(),
 			resources,
 			privateStructure,
-			privateStorage: { upper, removed: new Set<string>() } as PrivateStorage,
+			privateUpper: upper,
 		};
 		computation.setPriority = (priority) => {
 			if (!domain.closed) domain.priority?.(priority);
@@ -3031,13 +3071,12 @@ export class LinuxProcessReuseBackend {
 		session: ActiveSession,
 		owner: SessionWriter,
 		held: HeldExecProcess,
+		root: ReturnType<typeof launchImages>,
+		ready: ReadyBackend,
 	): Promise<HeldExecDecision> {
 		const native = { kind: "continue" } as const;
 		if (owner.trace?.kind !== "traced" || session.lifecycle.sealed) return native;
 		const source = owner.trace.tail;
-		const ns = session.kernelMountNs;
-		ns.rootPid ??= held.pid;
-		const ready = await this.resolveReady();
 		let target: string;
 		let logicalCwd: string;
 		try {
@@ -3045,26 +3084,7 @@ export class LinuxProcessReuseBackend {
 		} catch {
 			return native;
 		}
-		const safeReal = (p: string) => {
-			try {
-				return realpathSync(p);
-			} catch {
-				return p;
-			}
-		};
-		if (held.pid === ns.rootPid && !ns.rootShellContinued) {
-			if (target === ready.dispatcher || target === safeReal(ready.dispatcher)) return native;
-			if (ns.rootLaunchPath && (target === ns.rootLaunchPath || target === safeReal(ns.rootLaunchPath))) {
-				ns.rootShellContinued = true;
-				for (const layer of ns.mounts) {
-					if (layer.kind !== "private") continue;
-					try {
-						layer.initialUpperStat = lstatSync(layer.upperDir, { bigint: true });
-					} catch {}
-				}
-				return native;
-			}
-		}
+		if (root.skip(held.pid, target)) return native;
 		try {
 			logicalCwd = await readlink(`/proc/${held.pid}/cwd`);
 		} catch {
@@ -3206,75 +3226,77 @@ export class LinuxProcessReuseBackend {
 					session.reserved = undefined;
 					if (reserved.key !== weakKey) this.handoffs.withdraw(reserved.work);
 				}
-				let acquired: Awaited<ReturnType<typeof acquire>> = reserved?.key === weakKey ? reserved : await acquire();
+				let lookup: Awaited<ReturnType<typeof acquire>> = reserved?.key === weakKey ? reserved : await acquire();
 				let started: number | undefined;
-				if (acquired.kind === "work" && !domain) {
-					const work = acquired.work;
+				const namespace = async (command: readonly [string, ...string[]]) => {
+					const ready = await this.resolveReady();
+					const specPath = path.join(session.processRoot, `ns-spec-${requestID}.bin`);
+					const homeDir = resolveUserHomeDir(request.environment);
+					const sockets = [
+						...new Set([
+							ready.collector.socket,
+							session.boundary.endpoint,
+							...(channel ? [channel.socket] : []),
+						]),
+					];
+					await writeNamespaceSpecFile(specPath, {
+						sourceRoot: session.sourceRoot,
+						sandboxRoot: session.workspace.sandboxRoot,
+						gitDirectory: session.gitDirectory,
+						metadataImage: session.workspace.metadataImage,
+						privateUpper: session.privateUpper,
+						privateWork: session.privateWork,
+						tmpStage: session.tmpStage,
+						homeDir,
+						maxProcesses: speculativeConfig().processReuse.maxProcesses,
+						sockets,
+						deniedPaths: session.deniedPaths,
+						cwd: logicalCwd,
+						mounts: session.mounts,
+					});
+					signal.throwIfAborted();
+					return session.domain.launchNamespace(specPath, command);
+				};
+				const prepareLaunch = async (): Promise<readonly [string, ...string[]]> => {
+					const ready = await this.resolveReady();
+					started = performance.now();
+					if (!outputRoute) throw new Error("process_output_route_missing");
+					const execStdioRoute =
+						outputRoute.join("") +
+						(request.stackLimit !== undefined ? `:${request.stackLimit}` : "") +
+						(request.outputFlags ? `,${request.outputFlags.join(",")}` : "");
+					const execArgs: [string, ...string[]] = [
+						request.closeStdin ? "--exec-closed-input" : "--exec",
+						execStdioRoute,
+						request.argv0,
+						launchPath,
+						...request.args,
+					];
+					return [ready.dispatcher, "--output-channel=3", ...await namespace(execArgs)];
+				};
+				if (lookup.kind === "work" && !domain) {
+					const work = lookup.work;
 					try {
-						const ready = await this.resolveReady();
-						started = performance.now();
-						if (!outputRoute) throw new Error("process_output_route_missing");
-						const execStdioRoute =
-							outputRoute.join("") +
-							(request.stackLimit !== undefined ? `:${request.stackLimit}` : "") +
-							(request.outputFlags ? `,${request.outputFlags.join(",")}` : "");
-						const execArgs: [string, ...string[]] = [
-							request.closeStdin ? "--exec-closed-input" : "--exec",
-							execStdioRoute,
-							request.argv0,
-							launchPath,
-							...request.args,
-						];
-						const specPath = path.join(session.processRoot, `ns-spec-${requestID}.bin`);
-						const homeDir = resolveUserHomeDir(request.environment);
-						const sockets = [
-							...new Set([
-								ready.collector.socket,
-								session.boundary.endpoint,
-								...(channel ? [channel.socket] : []),
-							]),
-						];
-						await writeNamespaceSpecFile(specPath, {
-							sourceRoot: session.sourceRoot,
-							sandboxRoot: session.workspace.sandboxRoot,
-							gitDirectory: session.gitDirectory,
-							metadataImage: session.workspace.metadataImage,
-							privateUpper: session.privateStorage.upper,
-							privateWork: session.kernelMountNs.privateWork,
-							tmpStage: session.kernelMountNs.tmpStage,
-							homeDir,
-							maxProcesses: speculativeConfig().processReuse.maxProcesses,
-							sockets,
-							deniedPaths: session.deniedPaths,
-							cwd: logicalCwd,
-							mounts: session.kernelMountNs.mounts,
-						});
-						launchArgv = [
-							ready.dispatcher,
-							"--output-channel=3",
-							...session.domain.launchNamespace(specPath, execArgs),
-						];
-						signal.throwIfAborted();
+						launchArgv = await prepareLaunch();
 						work.signal.throwIfAborted();
-						if (this.handoffs.yieldToSuccessor(work)) acquired = await acquire();
+						if (this.handoffs.yieldToSuccessor(work)) lookup = await acquire();
 					} catch (error) {
 						this.handoffs.withdraw(work);
 						throw error;
 					}
 				}
-				if (acquired.kind === "hit") {
-					const plan = acquired.plan;
+				if (lookup.kind === "hit") {
+					const acquired = lookup;
+					const { plan } = acquired;
 					const binding = acquired.producer?.binding;
-					return TimelineInterval.outside(async (): Promise<DispatcherResponse> => {
+					const response = await TimelineInterval.outside(async (): Promise<DispatcherResponse | undefined> => {
 						const { certificate } = plan;
 						const replay = this.prepareReplay(plan, session.projection, {
-							workspace: this.replayWorkspace,
-							privateStorage: session.privateStorage,
 							externalRoots: session.gitDirectory ? [session.gitDirectory] : undefined,
 							acquired,
 						});
 						const { output, computation } = replay;
-						const commit = async () => {
+						const commit = async (destinations: ReadonlyMap<string, ExecutionPathProjection>) => {
 							const startedAt = Date.now();
 							const external: string[] = [], written: string[] = [], plain: string[] = [];
 							const workspaceWrites: WorkspaceWriteRecord[] = [], writes: TracedWrite[] = [];
@@ -3313,7 +3335,7 @@ export class LinuxProcessReuseBackend {
 							this.trackReplayedCommandConsumer(commandKey, session.task);
 							registerSessionWriter(session, writer);
 							await replay
-								.commitEffects()
+								.commitEffects(destinations)
 								.then(
 									() => {
 										if (domain) {
@@ -3365,22 +3387,61 @@ export class LinuxProcessReuseBackend {
 							if (!outlet && binding && this.handoffs.resolveBinding(binding, session.task.scope))
 								session.task.executionBindings.set(requestID, binding);
 						};
-						if (domain && replay.exit.kind === "code")
+						const mounted = certificate.result.journal.some((event) =>
+							event.kind === "workspace" && resolveSessionMount(session.mounts, event.path)?.kind !== "workspace");
+						let committed = false;
+						const decision = (pid: number, code: number): HeldExecDecision => {
+							const lease = new DisposableStack();
+							let destinations = new Map<string, ExecutionPathProjection>();
 							return {
-								kind: "hit",
-								held: {
-									kind: "replay",
-									validate: replay.validate,
-									output,
-									exitCode: replay.exit.code,
-									...(replay.outputStatusFlags ? { outputStatusFlags: replay.outputStatusFlags } : {}),
-									commit,
-									settle: (consumed) => acquired.settle?.(consumed),
+								kind: "replay",
+								validate: () => {
+									if (!replay.validate()) return false;
+									if (mounted) {
+										const bound = replayDestinations(session, pid, certificate.result.journal, lease);
+										if (!bound) return false;
+										destinations = bound;
+									}
+									return true;
+								},
+								output: domain ? output : [],
+								exitCode: code,
+								...(domain && replay.outputStatusFlags ? { outputStatusFlags: replay.outputStatusFlags } : {}),
+								commit: async () => {
+									try {
+										await commit(destinations);
+										committed = true;
+									} finally {
+										lease.dispose();
+									}
+								},
+								settle: (consumed) => {
+									lease.dispose();
+									acquired.settle?.(consumed);
 								},
 							};
+						};
+						if (domain && replay.exit.kind === "code")
+							return { kind: "hit", held: decision(domain.pid, replay.exit.code) };
 						try {
-							if (domain || !replay.validate()) return { kind: "bypass" };
-							await commit();
+							if (domain) return { kind: "bypass" };
+							if (!replay.validate()) return;
+							if (mounted) {
+								// Hold only the new filesystem view. The outlet already owns the result and output.
+								const { dispatcher } = await this.resolveReady();
+								const argv = await namespace([dispatcher, "--probe-clean-fds"]);
+								await session.boundary.trace({
+									sourceRoot: session.sourceRoot, scope: session.task.scope, signal, descriptors: false,
+									decide: async ({ pid }) => {
+										snapshotPrivateRoots(session.mounts);
+										return decision(pid, 0);
+									},
+								}, () => runSpawn(argv, {
+									held: true, cwd: request.cwd, environment: request.environment, signal,
+									onAbort: () => session.domain.kill(), timeout: outlet?.timeout,
+								}));
+								if (!committed) return;
+							} else await commit(new Map());
 							return { kind: "hit", output, exit: replay.exit };
 						} finally {
 							acquired.settle?.(false);
@@ -3389,7 +3450,14 @@ export class LinuxProcessReuseBackend {
 						acquired.settle?.(false);
 						throw error;
 					});
+					if (response) return response;
+					signal.throwIfAborted();
+					const work = this.handoffs.begin({ ...keys, key: weakKey, scope: session.task.scope }, {
+						ownership: session.task.ownership, executablePath: keys.executablePath, commandKey,
+					});
+					lookup = { kind: "work", work, joined: lookup.joined };
 				}
+				const acquired = lookup;
 				if (acquired.kind !== "work") throw new Error("process work reservation failed");
 				this.add(session.task, outlet ? "wholeCommandMisses" : "misses");
 				let handoffOwned = true;
@@ -3397,6 +3465,7 @@ export class LinuxProcessReuseBackend {
 					TimelineInterval.group(preparation, session);
 					recordProcessDependency(session.task, ownedDependency(preparation), domain?.pid);
 					const work = acquired.work;
+					if (!domain) launchArgv ??= await prepareLaunch();
 					started ??= performance.now();
 					// A reservation may predate workspace allocation. Only charge the execution interval.
 					const executionStart = reserved?.work === work ? started : work.startedAt;
@@ -3795,7 +3864,7 @@ export class LinuxProcessReuseBackend {
 										const fsExcludes = speculativeConfig().filesystem.excludes;
 										const sourcePrefix = session.sourceRoot === "/" ? "/" : `${session.sourceRoot}/`;
 										const sandboxPrefix = session.workspace.sandboxRoot === "/" ? "/" : `${session.workspace.sandboxRoot}/`;
-										const upperRoot = session.privateStorage.upper;
+										const upperRoot = session.privateUpper;
 										const isEphemeralCandidate = (raw: string): boolean => {
 											const relSandbox = relativeUnderNormalizedRoot(session.workspace.sandboxRoot, sandboxPrefix, raw);
 											if (relSandbox !== undefined) return hasExcludedSegment(relSandbox, fsExcludes);
@@ -3805,7 +3874,7 @@ export class LinuxProcessReuseBackend {
 										};
 										const checkEphemeralAbsent = (target: string): boolean => {
 											const checkPaths: string[] = [target];
-											const liveOverlay = resolvePrivateOverlay(session.kernelMountNs.mounts, target);
+											const liveOverlay = resolvePrivateOverlay(session.mounts, target);
 											if (liveOverlay) {
 												const relFromRoot = target.replace(/^\/+/, "");
 												if (relFromRoot) checkPaths.push(path.join(upperRoot, relFromRoot));
@@ -3884,6 +3953,8 @@ export class LinuxProcessReuseBackend {
 								output: [],
 							};
 						} else {
+							const ready = await this.resolveReady();
+							const root = launchImages(launchPath, [ready.dispatcher], () => snapshotPrivateRoots(session.mounts));
 							outcome = await session.boundary
 								.trace(
 									{
@@ -3891,17 +3962,14 @@ export class LinuxProcessReuseBackend {
 										scope: session.task.scope,
 										signal,
 										descriptors: false,
-										decide: (held) => this.dispatchHeld(session, writer!, held),
+										decide: (held) => this.dispatchHeld(session, writer!, held, root, ready),
 									},
 									() =>
 										runSpawn(launchArgv!, {
 											held: true,
 											onSpawn: (child) => {
 												if (outlet) child.once("spawn", () => this.handoffs.launched(work, session.onProcessTransfer));
-												rootPid = child.pid;
-												session.kernelMountNs.rootPid = child.pid;
-												session.kernelMountNs.rootLaunchPath = launchPath;
-												session.kernelMountNs.rootShellContinued = false;
+												root.pid = rootPid = child.pid;
 											},
 											onOutputEndpoints: (endpoints) => {
 												session.outputs.nested.add((outputEndpoints = endpoints));
@@ -4566,7 +4634,6 @@ export class LinuxProcessReuseBackend {
 		projection: ExecutionPathProjection,
 		options: {
 			workspace?: Pick<WorkspaceSandboxService, "commitDelta">;
-			privateStorage?: PrivateStorage;
 			externalRoots?: readonly string[];
 			acquired?: {
 				readonly producer?: ProcessHandoff;
@@ -4585,16 +4652,15 @@ export class LinuxProcessReuseBackend {
 			output: loadOutputEvents(artifacts, certificate.result.journal),
 			hasEffects: certificate.result.journal.some((event) => event.kind !== "output"),
 			computation: reusedComputation(certificate, options.acquired),
-			commitEffects: () =>
+			commitEffects: (destinations?: ReadonlyMap<string, ExecutionPathProjection>) =>
 				replayFilesystemEffects(
 					options.workspace ?? this.replayWorkspace,
 					this.store,
 					artifacts,
 					certificate.result.journal,
 					projection,
-					options.privateStorage,
 					{
-						externalRoots,
+						externalRoots, destinations,
 						verifyUnderLocks: () => (validate() ? undefined : "replay_inputs_changed"),
 					},
 				),
@@ -4731,18 +4797,6 @@ export class LinuxProcessReuseBackend {
 				else this.setError(undefined, `actor_${detail}`);
 			}
 			if (plan.kind === "miss") return;
-			if (
-				session &&
-				plan.certificate.result.journal.some((event) => {
-					if (event.kind !== "workspace") return false;
-					const layer = resolveSessionMount(session.kernelMountNs.mounts, event.path);
-					// Editing an upper behind a live mount cannot replay a namespace mutation.
-					return layer ? layer.kind !== "workspace" : session.kernelMountNs.rootPid !== undefined;
-				})
-			) {
-				await plan.artifacts.dispose();
-				return;
-			}
 			if (!isStable()) {
 				await plan.artifacts.dispose();
 				return;
@@ -6589,8 +6643,7 @@ async function captureDependencies(
 				: (privateBefore?.startedAt ?? session.sealing.privateSince);
 			if (!since) return undefined;
 			if (privateBefore) {
-				if (privateDeleted(privateBefore, meta.path) ||
-					[...privateBefore.removed].some((entry) => pathContains(meta.path, entry))) return "private_preimage";
+				if (privateDeleted(privateBefore, meta.path)) return "private_preimage";
 				if (isPrivateMountRoot) {
 					const overlayCaptured = privateBefore.overlayVersions.get(mount);
 					const rootEntry = overlayCaptured?.entries.get("");
@@ -7409,8 +7462,8 @@ function captureSessionInterval(session: ActiveSession): Promise<WorkspaceTransa
 		})));
 }
 const privateBackingPath = (session: ActiveSession, target: string) => {
-	const live = resolvePrivateOverlay(session.kernelMountNs.mounts, target);
-	return live ? path.join(live.overlay.upperDir, live.relative) : path.join(session.privateStorage.upper, target);
+	const live = resolvePrivateOverlay(session.mounts, target);
+	return live ? path.join(live.overlay.upperDir, live.relative) : path.join(session.privateUpper, target);
 };
 function privateRegularFileDependency(
 	before: PrivateView | undefined,
@@ -7657,8 +7710,8 @@ async function privateInterference(
 	for (const target of paths)
 		for (let name = target; ; name = path.dirname(name)) {
 			targets.add(name);
-			targets.add(path.join(session.privateStorage.upper, name));
-			const liveOverlay = resolvePrivateOverlay(session.kernelMountNs.mounts, name);
+			targets.add(path.join(session.privateUpper, name));
+			const liveOverlay = resolvePrivateOverlay(session.mounts, name);
 			if (liveOverlay)
 				targets.add(path.join(liveOverlay.overlay.upperDir, liveOverlay.relative));
 			if (name === "/") break;

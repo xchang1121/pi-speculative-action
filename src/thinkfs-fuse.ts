@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { speculativeConfig } from "./config-schema.ts";
-import { hashExecutableFile, invalidateSharedFilesystemReadView } from "./filesystem-evidence.ts";
+import { hashExecutableFile, invalidateSharedFilesystemReadView, mountState } from "./filesystem-evidence.ts";
 import { BoundedRecencyMap, errorMessage, execHostFile, execHostText, resolveHostExecutable, speculativeTempDir } from "./primitives.ts";
 import { LeaseScope, RuntimeLifecycleLane } from "./runtime-lifecycle.ts";
 
@@ -164,40 +164,7 @@ async function execThinkfsJson<T = Record<string, unknown>>(
 	return parseThinkfsJson<T>(stdout, action);
 }
 
-function decodeMountInfoPath(value: string): string {
-	return value.replace(/\\([0-7]{3})/g, (_match, octal: string) =>
-		String.fromCharCode(Number.parseInt(octal, 8)),
-	);
-}
-
-async function mountedAsThinkfs(root: string): Promise<boolean> {
-	const target = path.resolve(root);
-	const mountInfo = await readFile("/proc/self/mountinfo", "utf8");
-	for (const line of mountInfo.split("\n")) {
-		const separator = line.indexOf(" - ");
-		if (separator === -1) continue;
-		const left = line.slice(0, separator).split(" ");
-		const right = line.slice(separator + 3).split(" ");
-		if (decodeMountInfoPath(left[4] ?? "") !== target) continue;
-		return right[0] === "fuse.thinkfs";
-	}
-	return false;
-}
-
-async function waitForThinkfsMount(
-	mountRoot: string,
-	mounted: boolean,
-	timeoutMs: number,
-	signal?: AbortSignal,
-): Promise<boolean> {
-	const deadline = performance.now() + timeoutMs;
-	for (;;) {
-		signal?.throwIfAborted();
-		if ((await mountedAsThinkfs(mountRoot)) === mounted) return true;
-		if (performance.now() >= deadline) return false;
-		await new Promise<void>((resolve) => setTimeout(resolve, speculativeConfig().filesystem.overlayPollMs));
-	}
-}
+const { mounted: mountedAsThinkfs, wait: waitForThinkfsMount } = mountState("fuse.thinkfs");
 
 async function unmountThinkfsPath(mountRoot: string, fusermountBinary: string): Promise<void> {
 	const deadline = performance.now() + speculativeConfig().filesystem.overlayExitMs;
@@ -1111,7 +1078,7 @@ export class ThinkfsStoreManager {
 			undefined,
 			signal,
 		);
-		if (!(await waitForThinkfsMount(branch.treeRoot, true, speculativeConfig().filesystem.overlayReadyMs, signal)))
+		if (!(await waitForThinkfsMount(branch.treeRoot, true, speculativeConfig().filesystem.overlayReadyMs, undefined, signal)))
 			throw new Error(`ThinkFS FUSE mount did not appear at ${branch.treeRoot}`);
 	}
 

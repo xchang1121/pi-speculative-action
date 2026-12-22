@@ -11,6 +11,7 @@ import {
 	hashExecutableFile,
 	invalidateSharedFilesystemReadView,
 	mapFilesystem,
+	mountState,
 	openAnonymousFilesystemFile,
 } from "./filesystem-evidence.ts";
 import {
@@ -533,38 +534,7 @@ async function startLinuxOverlayfs(
 		throw error;
 	}
 }
-async function waitForMountState(
-	mountRoot: string,
-	mounted: boolean,
-	timeout: number,
-	pending?: () => void,
-): Promise<boolean> {
-	const deadline = performance.now() + timeout;
-	for (;;) {
-		if ((await mountedAsFuseOverlayfs(mountRoot)) === mounted) return true;
-		pending?.();
-		if (performance.now() >= deadline) return false;
-		await new Promise<void>((resolve) => setTimeout(resolve, speculativeConfig().filesystem.overlayPollMs));
-	}
-}
-async function mountedAsFuseOverlayfs(root: string): Promise<boolean> {
-	const target = path.resolve(root);
-	const mountInfo = await readFile("/proc/self/mountinfo", "utf8");
-	for (const line of mountInfo.split("\n")) {
-		const separator = line.indexOf(" - ");
-		if (separator === -1) continue;
-		const left = line.slice(0, separator).split(" ");
-		const right = line.slice(separator + 3).split(" ");
-		if (decodeMountInfoPath(left[4] ?? "") !== target) continue;
-		return right[0] === "fuse.fuse-overlayfs" || right[0] === "fuse-overlayfs";
-	}
-	return false;
-}
-function decodeMountInfoPath(value: string): string {
-	return value.replace(/\\([0-7]{3})/g, (_match, octal: string) =>
-		String.fromCharCode(Number.parseInt(octal, 8)),
-	);
-}
+const { mounted: mountedAsFuseOverlayfs, wait: waitForMountState } = mountState("fuse.fuse-overlayfs", "fuse-overlayfs");
 async function resolveKernelOverlayfs(): Promise<ResolvedOverlayfs | undefined> {
 	const kernelControl = await kernelOverlayControl();
 	if (!kernelControl) return undefined;

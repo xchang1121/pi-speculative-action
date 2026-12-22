@@ -1,17 +1,13 @@
 import { lstatSync, type BigIntStats } from "node:fs";
-import { link, lstat, mkdir, open, rm, rmdir } from "node:fs/promises";
+import { lstat, open } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { speculativeConfig } from "./config-schema.ts";
 import {
 	ContentChunkPool,
 	restoreArtifactContent,
-	writeContent,
 } from "./content-chunks.ts";
-import { EffectCommitFailure, isPoisonedEffectCommit } from "./execution-world.ts";
 import {
-	assertNoSymlinkPath,
-	captureFilesystemEntry,
 	filesystemObservationDigest,
 	FilesystemReadView,
 	settledFilesystemStat,
@@ -38,14 +34,8 @@ import type {
 import type { ProvenanceCertificateStore, VerifiedArtifactClosure } from "./reuse-store.ts";
 import type { SandboxDirectoryState, SandboxWorkspaceChange, WorkspaceSandboxService } from "./workspace-sandbox.ts";
 import {
-	assertFileAliases,
-	captureWorkspaceStructureEntry,
-	createParentDirectories,
-	directoryEntriesDigest,
 	ExecutionPathProjection,
-	matchesSandboxBaseline,
 	projectFileMutation,
-	readRegularState,
 } from "./workspace-sandbox.ts";
 
 export interface BufferedOutput {
@@ -65,19 +55,6 @@ export function loadOutputEvents(
 	return journal.flatMap((event) =>
 		event.kind === "output" ? [{ fd: event.fd, data: artifacts.read(event.data) }] : [],
 	);
-}
-
-/** Detached effects precede the first process. Snapshots retain the removal set they observed. */
-export interface PrivateStorage {
-	readonly upper: string;
-	removed: ReadonlySet<string>;
-}
-export function replayRemoved(removed: ReadonlySet<string>, target: string) {
-	if (!removed.size) return false;
-	for (let name = target; ; name = path.dirname(name)) {
-		if (removed.has(name)) return true;
-		if (path.dirname(name) === name) return false;
-	}
 }
 
 /** Select one surviving commit root per directory for the entire transaction. */
@@ -107,6 +84,7 @@ export async function replayChanges(
 	journal: readonly OrderedEffectEvent[],
 	projection: ExecutionPathProjection,
 	externalRoots: readonly string[],
+	destinations?: ReadonlyMap<string, ExecutionPathProjection>,
 ) {
 	const changes: SandboxWorkspaceChange[] = [];
 	const { workspaceRoot } = projection;
@@ -116,17 +94,17 @@ export async function replayChanges(
 	));
 	for (const event of journal) {
 		if (event.kind === "output") continue;
-		const authorizedMountRoot = roots.find((root) => pathContains(root, event.path));
-		const target = authorizedMountRoot ? path.resolve(event.path) : projection.toPhysical(event.path);
-		const inside = !authorizedMountRoot && !!target && pathContains(workspaceRoot, target);
-		if (
-			!target ||
-			target === path.resolve(workspaceRoot) ||
-			(!inside && !authorizedMountRoot && pathContains(projection.sourceRoot, target))
-		) {
+		const mount = destinations?.get(event.path);
+		const route = mount ?? projection;
+		const authorized = roots.find((root) => pathContains(root, event.path));
+		const target = !mount && authorized ? path.resolve(event.path) : route.toPhysical(event.path);
+		const inside = !authorized && !!target && pathContains(workspaceRoot, target);
+		if (!target || target === workspaceRoot ||
+			(mount ? target === mount.workspaceRoot || !pathContains(mount.workspaceRoot, target)
+				: !inside && (destinations || (!authorized && pathContains(projection.sourceRoot, target)))))
 			throw new Error(`replay effect escapes workspace: ${event.path}`);
-		}
-		const root = inside ? workspaceRoot : (authorizedMountRoot ?? (await hostRoot(target)));
+		const authorizedMountRoot = authorized ? mount?.workspaceRoot ?? authorized : undefined;
+		const root = mount?.workspaceRoot ?? (inside ? workspaceRoot : (authorized ?? (await hostRoot(target))));
 		const address = {
 			root,
 			target,
@@ -163,7 +141,7 @@ export async function replayChanges(
 		}
 		changes.push({
 			...address,
-			...projectFileMutation(event, (name) => projection.toPhysical(name)!),
+			...projectFileMutation(event, (name) => route.toPhysical(name)!),
 			...(event.before.kind === "file"
 				? {
 						before: await restoreArtifactContent(contents, event.before.data, artifacts),
@@ -188,169 +166,24 @@ export async function replayFilesystemEffects(
 	artifacts: VerifiedArtifactClosure,
 	journal: readonly OrderedEffectEvent[],
 	projection: ExecutionPathProjection,
-	privateStorage?: PrivateStorage,
 	options?: {
 		readonly externalRoots?: readonly string[];
+		readonly destinations?: ReadonlyMap<string, ExecutionPathProjection>;
 		readonly verifyUnderLocks?: () => string | undefined;
 	},
 ) {
-	await using privateReads = privateStorage ? FilesystemReadView.ambient() : undefined;
+	await using view = options?.destinations ? FilesystemReadView.ambient() : undefined;
 	const contents = new ContentChunkPool(store);
 	try {
-		const { workspaceRoot } = projection;
-		const changes = await replayChanges(contents, artifacts, journal, projection, options?.externalRoots ?? []);
-		// Inside a speculative session, what lies outside the workspace belongs to its private branch until adoption.
-		const { private: external, workspace = [] } = Object.groupBy(changes, (change) =>
-			privateStorage && (change.authorizedMountRoot !== undefined || !pathContains(workspaceRoot, change.target))
-				? "private"
-				: "workspace",
-		);
-		if (external)
-			await privateReplay(owner, privateStorage!, external, privateReads!, contents, workspace, options?.verifyUnderLocks);
-		else if (workspace.length)
+		const changes = await replayChanges(contents, artifacts, journal, projection, options?.externalRoots ?? [], options?.destinations);
+		if (changes.length)
 			await owner.commitDelta(
-				{ changes: workspace, output: { result: { content: [], details: {} }, isError: false } },
-				privateReads,
+				{ changes, output: { result: { content: [], details: {} }, isError: false } },
+				view,
 				options?.verifyUnderLocks,
 			);
 	} finally {
 		await contents.dispose();
-	}
-}
-
-/** Apply detached effects before a process mounts its branch. */
-async function privateReplay(
-	owner: Pick<WorkspaceSandboxService, "commitDelta">,
-	storage: PrivateStorage,
-	changes: readonly SandboxWorkspaceChange[],
-	view: FilesystemReadView,
-	contents?: ContentChunkPool,
-	workspace: readonly SandboxWorkspaceChange[] = [],
-	verifyUnderLocks?: () => string | undefined,
-) {
-	const { upper, removed } = storage;
-	const deleted = (target: string) => replayRemoved(removed, target);
-	const physical = (target: string) => path.join(upper, target);
-	const projected = [...workspace];
-	const seeds = new Map<string, NonNullable<Awaited<ReturnType<typeof readRegularState>>>>();
-	const whiteouts: string[] = [];
-	await mkdir(upper, { recursive: true });
-	for (const change of changes) {
-		const target = physical(change.target);
-		await assertNoSymlinkPath(upper, change.kind === "symlink" ? path.dirname(target) : target);
-		const own = await lstat(target).catch(ignoreMissing);
-		const lower = !deleted(change.target);
-		const source = own ? target : lower ? change.target : undefined;
-		const address = { root: upper, target, resource: path.relative(upper, target) };
-		if (change.kind === "symlink") {
-			const captured = source && (await captureFilesystemEntry(source, undefined, view).catch(ignoreMissing));
-			const entry = captured ? captureWorkspaceStructureEntry(captured) : undefined;
-			if (entry && entry.kind !== "symlink")
-				throw new Error(`private replay expected symlink: ${change.target}`);
-			const state = entry ? { target: entry.target, targetDigest: entry.targetDigest } : undefined;
-			if (!matchesSandboxBaseline(change, state))
-				throw new Error(`resource changed before replay: ${change.target}`);
-			if (own || change.after)
-				projected.push({
-					...change,
-					...address,
-					before: own ? state : undefined,
-				});
-		} else if (change.kind === "directory") {
-			const captured =
-				source && (await captureFilesystemEntry(source, "directory", view).catch(ignoreMissing));
-			const entry = captured ? captureWorkspaceStructureEntry(captured) : undefined;
-			if (entry && entry.kind !== "directory")
-				throw new Error(`private replay expected directory: ${change.target}`);
-			const state = entry && directoryState(entry);
-			let visible = state;
-			if (own && lower && state && captured) {
-				const inherited = (
-					await captureFilesystemEntry(change.target, "directory", view).catch(ignoreMissing)
-				)?.entries;
-				if (inherited?.length) {
-					const names = new Map(
-						inherited
-							.filter((item) => !deleted(path.join(change.target, item.name)))
-							.map((item) => [item.name, item]),
-					);
-					for (const item of captured.entries!) names.set(item.name, item);
-					visible = { ...state, entriesDigest: directoryEntriesDigest([...names.values()]) };
-				}
-			}
-			if (!matchesSandboxBaseline(change, visible))
-				throw new Error(`resource changed before replay: ${change.target}`);
-			const { before, after } = change;
-			const modeChange =
-				before && after && before.mode !== after.mode && before.entriesDigest === after.entriesDigest;
-			if (own || after)
-				projected.push({
-					...change,
-					...address,
-					before: own ? state : undefined,
-					operation: change.operation === "mkdir" || modeChange ? "copy_up" : change.operation,
-				});
-		} else {
-			const state = source
-				? await readRegularState(source, change.before?.byteLength, view, contents)
-				: undefined;
-			if (!matchesSandboxBaseline(change, state))
-				throw new Error(`resource changed before replay: ${change.target}`);
-			let aliases = change.aliases;
-			if (!own && state) {
-				const names = aliases ?? [change.target];
-				if (aliases) await assertFileAliases(change.root, change.target, aliases, state.identity, view);
-				const visible: string[] = [];
-				for (const name of names) {
-					const destination = physical(name);
-					if (name !== change.target && (deleted(name) || (await lstat(destination).catch(ignoreMissing))))
-						continue;
-					visible.push(name);
-					seeds.set(destination, state);
-				}
-				if (aliases) aliases = visible;
-			}
-			projected.push({ ...change, ...address, ...projectFileMutation({ ...change, aliases }, physical) });
-		}
-		if (!change.after && lower && (await lstat(change.target).catch(ignoreMissing))) whiteouts.push(change.target);
-	}
-	const seeded: string[] = [];
-	const parents: string[] = [];
-	let committed = false;
-	try {
-		const objects = new Map<string, string>();
-		for (const [target, state] of seeds) {
-			await assertNoSymlinkPath(upper, target);
-			await createParentDirectories(upper, target, view, parents);
-			const key = `${state.identity!.dev}:${state.identity!.ino}`;
-			const anchor = objects.get(key);
-			if (anchor) {
-				await link(anchor, target);
-				seeded.push(target);
-			} else {
-				await using handle = await open(target, "wx", state.mode);
-				seeded.push(target);
-				await writeContent(handle, state.content);
-				await handle.chmod(state.mode);
-				objects.set(key, target);
-			}
-		}
-		if (projected.length)
-			await owner.commitDelta(
-				{ changes: projected, output: { result: { content: [], details: {} }, isError: false } },
-				view,
-				verifyUnderLocks,
-			);
-		committed = true;
-		if (whiteouts.length) storage.removed = new Set([...storage.removed, ...whiteouts]);
-	} catch (error) {
-		if (committed)
-			throw new EffectCommitFailure("poisoned", "private whiteouts could not be published", error);
-		if (!isPoisonedEffectCommit(error)) {
-			for (const target of seeded.reverse()) await rm(target, { force: true });
-			for (const target of parents.reverse()) await rmdir(target);
-		}
-		throw error;
 	}
 }
 

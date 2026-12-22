@@ -93,6 +93,7 @@ import {
 	cachedCapture,
 	captureFileDigest,
 	captureFilesystemEntry,
+	decodeMountInfoPath,
 	fileIdentity,
 	FILESYSTEM_OBSERVATION_FIELDS,
 	FilesystemCaptureChangedError,
@@ -3402,7 +3403,10 @@ export class WorkspaceSandboxService {
 						}
 						// Nothing has moved yet: every target is checked at this one moment, over one walk of the directories they share.
 						const capture = sharedWalk((target) => captureFilesystemEntry(target, undefined, view));
-						await mapFilesystem(changes, (change) => assertCommitTarget(change, capture));
+						const stagingDirs = await mapFilesystem(changes, async (change) => {
+							const firstMissing = await assertCommitTarget(change, capture);
+							return firstMissing === path.resolve(change.root) ? change.root : path.dirname(firstMissing ?? change.target);
+						});
 						let changesByTarget: Map<string, SandboxWorkspaceChange> | undefined;
 						for (const change of changes)
 							if (isSandboxFileChange(change) && change.object) {
@@ -3585,7 +3589,7 @@ export class WorkspaceSandboxService {
 							readonly stagingDir: string;
 							readonly stageMode: number | undefined;
 						}[] = [];
-						for (const change of changes) {
+						for (const [index, change] of changes.entries()) {
 							if (
 								!change.validationOnly &&
 								isSandboxFileChange(change) &&
@@ -3593,7 +3597,7 @@ export class WorkspaceSandboxService {
 								!change.object &&
 								change.after !== undefined
 							) {
-								const stagingDir = change.before !== undefined ? path.dirname(change.target) : change.root;
+								const stagingDir = stagingDirs[index]!;
 								const stageMode = objects.has("0:" + change.target)
 									? (change.afterMode ?? 0o644)
 									: resolveCommitMode(baselines.get(change) as RegularFileState | undefined, change);
@@ -3713,14 +3717,14 @@ export class WorkspaceSandboxService {
 							}
 						}
 						// Pin every source name before any destination is removed or replaced; cycles use the same transaction.
-						for (const change of changes)
+						for (const [index, change] of changes.entries())
 							if (isSandboxFileChange(change) && change.object) {
 								const reference = change.object;
 								const group = objects.get(`${Number(reference.before)}:${reference.path}`)!;
 								const sourceState = baselines.get(group.source) as RegularFileState | undefined;
 								if (isSameExistingObject(change)) continue;
 								const source = reference.before ? reference.path : staging.get(group.source)!.target;
-								const linkDir = change.before !== undefined ? path.dirname(change.target) : change.root;
+								const linkDir = stagingDirs[index]!;
 								const temporary = path.join(linkDir, `${SANDBOX_STAGING_FILE_PREFIX}${randomUUID()}.tmp`);
 								hadStaged = true;
 								if (reference.before) nativeStarted = true;
@@ -7090,9 +7094,7 @@ export function parseMountAtimePolicy(mounts: string | undefined) {
 				.map((line) => {
 					const fields = line.split(" ");
 					return {
-						root: fields[4]!.replace(/\\([0-7]{3})/g, (_, octal: string) =>
-							String.fromCharCode(Number.parseInt(octal, 8)),
-						),
+						root: decodeMountInfoPath(fields[4]!),
 						flags: fields[5]!.split(","),
 					};
 				})
@@ -11137,7 +11139,7 @@ function nativeWithStagingFdAtRoot<T>(
 	}
 	throw new Error(`sandbox staging open failed: ${target}`);
 }
-function fdMountId(fd: number): bigint | undefined {
+export function fdMountId(fd: number): bigint | undefined {
 	if (!nativeFilesystem) return undefined;
 	nativeBarrierRequest.writeInt32LE(fd, 0);
 	nativeBarrierRequest.writeUInt32LE(2, 4);
