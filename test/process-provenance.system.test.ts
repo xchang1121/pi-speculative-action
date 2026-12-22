@@ -348,6 +348,29 @@ test.skipIf(process.platform !== "linux")("native Actor children feed later Bash
 	expect(fixture.backend.actorMetrics().hits).toBe(second.hits);
 });
 
+linux("uses the actual held process signal state for both publication and reuse", async () => {
+	await using b = await openBench("pi-held-context-", {
+		config: { processReuse: { replayAcceptedTaints: [...BASE_TAINTS] } },
+	}, { prepareObservedOperations: false });
+	await b.fixture.compile("disposition", {
+		code: `#include <signal.h>
+#include <stdio.h>
+int main(void) {
+    struct sigaction sa;
+    if (sigaction(SIGUSR1, NULL, &sa)) return 1;
+    puts(sa.sa_handler == SIG_IGN ? "ignored" : "default");
+}`,
+	});
+	await b.fixture.prepare();
+	await b.host.start();
+	await b.host.preview("bash", { command: "trap '' USR1; ./disposition; printf preview" });
+	await b.host.ready();
+	expect(await b.run("trap '' USR1; ./disposition; printf same")).toBe("ignored\nsame");
+	expect(b.fixture.backend.actorMetrics().hits).toBe(1);
+	expect(await b.run("./disposition; printf different")).toBe("default\ndifferent");
+	expect(b.fixture.backend.actorMetrics().hits).toBe(1);
+});
+
 linux("Actor provenance reuses execve chains, /dev/null redirects, subtrees, and 2>&1 streams without cross-stream aliasing", { timeout: 60000 }, async () => {
 	const fixture = await createLinuxProcessBenchmark("pi-actor-expanded-", "in_memory", {}, os.homedir());
 	const external = path.join(fixture.root, "external.txt");

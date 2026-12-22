@@ -34,7 +34,7 @@ const descriptorTypes = new Map([
  * readonly cpus: string, readonly memoryNodes: string, readonly resetOnFork?: "unprobed"
  * }} ProcessSchedulingContext */
 /** @typedef {{
- * readonly key: string, readonly launchKey: string, readonly umask: number,
+ * readonly key: string, readonly umask: number,
  * readonly scheduling: ProcessSchedulingContext,
  * readonly descriptorTypes: readonly [DescriptorType, DescriptorType, DescriptorType],
  * readonly outputEndpoints: readonly [string, string]
@@ -116,7 +116,8 @@ export function captureProcessContextSync(
 		const flags = /^flags:\s*([0-7]+)/m.exec(fdinfo)?.[1];
 		if (!flags) throw new Error(`held descriptor ${fd} flags unavailable`);
 		const parsedFlags = Number.parseInt(flags, 8) & ~0o2000000;
-		if (requireReplayable && fd > 0 && type === "regular" && (parsedFlags & 3) === 0)
+		if ((!fd && type === "device" && endpoint !== "/dev/null") ||
+			(fd > 0 && type === "regular" && (parsedFlags & 3) === 0))
 			throw new Error("held process descriptors are not replayable");
 		if (fd) outputEndpoints[fd - 1] = endpoint;
 		return {
@@ -334,8 +335,8 @@ export function forkedProcessScheduling(scheduling) {
 }
 /** Status flags a launcher sets again on a target's routed outputs (its parent's own, like make's O_APPEND); the rest pin the stream. */
 const OUTPUT_STATUS_FLAGS = 0o2000 | 0o4000;
-/** Reproducible launch state, shared by held-child dispatch and learned bindings. @param {ProcessExecutionContext} context @param {readonly string[]} [endpoints] @returns {ProcessLaunchOptions | undefined} */
-export function processLaunchOptions(context, endpoints) {
+/** @param {ProcessExecutionContext} context @returns {ProcessLaunchOptions} */
+export function processLaunchOptions(context) {
 	const semantic = JSON.parse(context.key);
 	const [, output, error] = semantic.descriptors;
 	const flags = /** @type {[number, number]} */ ([
@@ -343,23 +344,11 @@ export function processLaunchOptions(context, endpoints) {
 		error.flags & OUTPUT_STATUS_FLAGS,
 	]);
 	const pipes = /** @type {[boolean, boolean]} */ (
-		context.outputEndpoints.map(
-			(endpoint) => /^pipe:\[\d+\]$/.test(endpoint) && !endpoints?.includes(endpoint),
-		)
+		context.outputEndpoints.map((endpoint) => /^pipe:\[\d+\]$/.test(endpoint))
 	);
-	const outlets = endpoints ?? context.outputEndpoints;
-	/** @param {string} endpoint @param {1 | 2} fd */
-	const route = (endpoint, fd) => {
-		if (endpoint === "/dev/null") return 0;
-		if (pipes[fd - 1]) return fd === 2 && endpoint === context.outputEndpoints[0] ? 1 : fd;
-		if (endpoint === outlets[0]) return 1;
-		if (endpoint === outlets[1]) return 2;
-	};
-	const stdout = route(context.outputEndpoints[0], 1);
-	const stderr = route(context.outputEndpoints[1], 2);
-	if (stdout === undefined || stderr === undefined) return;
+	const [stdout, stderr] = context.outputEndpoints;
 	return {
-		outputRoute: [stdout, stderr],
+		outputRoute: [stdout === "/dev/null" ? 0 : 1, stderr === "/dev/null" ? 0 : stderr === stdout ? 1 : 2],
 		closeStdin: context.descriptorTypes[0] === "closed",
 		...(pipes.some(Boolean) ? { outputPipes: pipes } : {}),
 		...(flags.some(Boolean) ? { outputFlags: flags } : {}),
@@ -445,9 +434,6 @@ export function validProcessContext(value) {
 		typeof context.key === "string" &&
 		context.key.length > 0 &&
 		Buffer.byteLength(context.key) <= speculativeConfig().processReuse.contextKeyBytes &&
-		typeof context.launchKey === "string" &&
-		context.launchKey.length > 0 &&
-		Buffer.byteLength(context.launchKey) <= speculativeConfig().processReuse.contextKeyBytes &&
 		typeof context.umask === "number" &&
 		Number.isSafeInteger(context.umask) &&
 		context.umask >= 0 &&
@@ -491,14 +477,8 @@ function contextKeys(semantic) {
 		if (!aliases.has(descriptor.alias)) aliases.set(descriptor.alias, aliases.size);
 		descriptor.alias = aliases.get(descriptor.alias);
 	}
-	const launch = {
-		...semantic,
-		credentials: { ...semantic.credentials, groups: "broker-preserved" },
-		signals: "broker-normalized",
-	};
 	return {
 		key: JSON.stringify(semantic),
-		launchKey: JSON.stringify(launch),
 		descriptorTypes: /** @type {[DescriptorType, DescriptorType, DescriptorType]} */ (
 			semantic.descriptors.map(({ type }) => type)
 		),

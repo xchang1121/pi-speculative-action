@@ -149,7 +149,6 @@ import {
 	forkedProcessScheduling,
 	hasDistinctObservedStderr,
 	hasObservedOutputStreams,
-	processLaunchOptions,
 	routedProcessIdentity,
 	silentStderrContextKey,
 	validProcessContext,
@@ -469,7 +468,6 @@ export interface LinuxProcessSession extends ProcessDelivery {
 type ReadyBackend = Awaited<ReturnType<LinuxProcessReuseBackend["probe"]>>;
 interface ProcessArguments extends Omit<ProcessLaunchOptions, "outputRoute"> {
 	readonly outputRoute?: ProcessLaunchOptions["outputRoute"];
-	readonly domainContext?: ProcessExecutionContext;
 	readonly argv0: string;
 	readonly args: readonly string[];
 	readonly cwd: string;
@@ -563,8 +561,7 @@ interface DomainExecution {
 	readonly pid: number;
 	readonly rootTrace: TraceTail;
 	readonly execution: { readonly pid: number; readonly start: number };
-	readonly endpoints: readonly [string, string];
-	readonly scheduling: ProcessSchedulingContext;
+	readonly context: ProcessExecutionContext;
 	readonly resume: () => Promise<HeldExecClock | undefined>;
 }
 interface LiveAdoptabilityResult {
@@ -2726,11 +2723,6 @@ export class LinuxProcessReuseBackend {
 			writers: workspaceWriterRecords(input.workspace),
 			writersByPid: new Map<number, SessionWriter[]>(),
 			fileEvidence: new WeakMap<object, SessionWriter>(),
-			// Children write into their parent's captured output sockets.
-			outputs: {
-				topLevel: undefined as readonly [string, string] | undefined,
-				nested: new Set<readonly [string, string]>(),
-			},
 			hostProof,
 			hostWalk: undefined as SessionHostWalkCache | undefined,
 			domain,
@@ -2906,7 +2898,7 @@ export class LinuxProcessReuseBackend {
 		owner: SessionWriter,
 		held: HeldExecProcess,
 		root: ReturnType<typeof launchImages>,
-		ready: ReadyBackend,
+		outlets: ProcessExecutionContext["outputEndpoints"] | undefined,
 	): Promise<HeldExecDecision> {
 		const native = { kind: "continue" } as const;
 		if (owner.trace?.kind !== "traced" || session.lifecycle.sealed) return native;
@@ -2951,13 +2943,13 @@ export class LinuxProcessReuseBackend {
 			]);
 			if (!exeExists || !cwdExists) return native;
 			const snapshot = await inspectHeldExecProcess(held.pid, executable);
-			const { context, environment, invocation, argv } = snapshot;
+			const { context, argv, ...request } = snapshot;
 			const args = argv.slice(1);
 			this.add(session.task, "requests");
 			const requestID = session.task.metrics.requests;
-			const eligibility = eligibleRequest(session, context, cwd, args, ready.executionContext, session.scheduling);
-			if (typeof eligibility === "string") {
-				this.setError(session.task, `process_bypass:${eligibility}`, "bypasses");
+			const reason = heldRequestIssue(session, context, cwd, args, outlets);
+			if (reason) {
+				this.setError(session.task, `process_bypass:${reason}`, "bypasses");
 				return native;
 			}
 			const resumed = Promise.withResolvers<void>();
@@ -2969,8 +2961,7 @@ export class LinuxProcessReuseBackend {
 				pid: held.pid,
 				rootTrace: source,
 				execution: { pid: held.pid, start },
-				endpoints: context.outputEndpoints,
-				scheduling: context.scheduling,
+				context,
 				resume: () => {
 					const stop = held.signal ?? session.signal;
 					stop.throwIfAborted();
@@ -2983,7 +2974,7 @@ export class LinuxProcessReuseBackend {
 			};
 			const completed = this.executeRequest(
 				session,
-				{ argv0: argv[0]!, args, cwd, environment, invocation, imageSource, ...eligibility },
+				{ ...request, argv0: argv[0]!, args, cwd, imageSource },
 				executable,
 				requestID,
 				{ domain },
@@ -3028,15 +3019,13 @@ export class LinuxProcessReuseBackend {
 				const captured = "prototype" in options
 					? { output: options.prototype, computation: options.preparation }
 					: await TimelineInterval.outside(() =>
-							TimelineInterval.measure(() =>
-								this.prototype(
-									session.projection,
-									request,
-									executable,
-									channel?.identity,
-									domain?.scheduling ?? session.scheduling,
-								),
-							),
+							TimelineInterval.measure(async () => bufferedProcessPrototype(
+								{ ...request, executable, argv: [request.argv0, ...request.args], context: options.domain.context },
+								session.projection,
+								await hashExecutableFile(request.imageSource ?? executable),
+								await this.resolvePlatformFingerprint(),
+								channel?.identity,
+							)),
 						);
 				const { computation: preparation, output: observedPrototype } = captured;
 				const keys = processLookupKeys(observedPrototype);
@@ -3051,7 +3040,7 @@ export class LinuxProcessReuseBackend {
 						inputs: version,
 						projection: session.projection, scope: session.task.scope, session, signal,
 						// A live stream depends on its own reader making progress. It can consume a proven result, never wait for a different stream.
-						delivery: liveInput(request.domainContext) ? "ready" : {
+						delivery: liveInput(domain?.context) ? "ready" : {
 							onRetryAfterDelivery: outlet ? session.onRetryAfterDelivery : undefined,
 							boostedWait: () => session.task.domainBoosted || isForegroundPriority(),
 						},
@@ -3162,7 +3151,7 @@ export class LinuxProcessReuseBackend {
 								replayed: true,
 								outputEndpoints:
 									output.some((item) => item.data.length > 0) || Boolean(certificate.result.outputStatusFlags)
-										? domain?.endpoints
+										? domain?.context.outputEndpoints
 										: [],
 								pid: domain?.pid,
 								evidence: certificate.dependencyCertificate,
@@ -3633,7 +3622,7 @@ export class LinuxProcessReuseBackend {
 						};
 						registerSessionWriter(session, writer);
 						stage = "execution";
-						let outputEndpoints = domain?.endpoints;
+						let outputEndpoints = domain?.context.outputEndpoints;
 						let completedObservation: ExecutionObservation | undefined;
 						const proofOwners = new Set<SessionWriter>();
 						const observe = () =>
@@ -3684,7 +3673,7 @@ export class LinuxProcessReuseBackend {
 												outputFlags: domain?.execution ? (request.outputFlags ?? ([0, 0] as const)) : undefined,
 												captureOutput: Boolean(domain?.execution || outputEndpoints),
 												platformFingerprint: observedPrototype.platformFingerprint,
-												scheduling: domain ? domain.scheduling : session.scheduling, signal: sealSignal,
+												scheduling: domain?.context.scheduling ?? session.scheduling, signal: sealSignal,
 											},
 											{
 												guardFilesystemSemanticsWithin: [session.workspace.sandboxRoot, session.sourceRoot],
@@ -3742,16 +3731,13 @@ export class LinuxProcessReuseBackend {
 										scope: session.task.scope,
 										signal,
 										descriptors: false,
-										decide: (held) => this.dispatchHeld(session, writer!, held, root, ready),
+										decide: (held) => this.dispatchHeld(session, writer!, held, root, outputEndpoints),
 									},
 									() =>
 										runSpawn(launchArgv!, {
 											held: true,
 											onSpawn: (child) => { root.pid = rootPid = child.pid; },
-											onOutputEndpoints: (endpoints) => {
-												session.outputs.nested.add((outputEndpoints = endpoints));
-												session.outputs.topLevel = endpoints;
-											},
+											onOutputEndpoints: (endpoints) => { outputEndpoints = endpoints; },
 											cwd: request.cwd,
 											environment: request.environment,
 											signal: AbortSignal.any([
@@ -3775,7 +3761,6 @@ export class LinuxProcessReuseBackend {
 							sealSignal.throwIfAborted();
 						}
 						if (!domain && outputEndpoints) {
-							session.outputs.nested.delete(outputEndpoints);
 							completedObservation = verifyProcessOutput(await observe(), outcome.output, outcome.captureComplete !== false);
 							if (completedObservation.complete && completedObservation.output)
 								outcome = { ...outcome, output: completedObservation.output };
@@ -4033,7 +4018,7 @@ export class LinuxProcessReuseBackend {
 										(child) =>
 											child.replayed &&
 											(child.outputEndpoints === undefined ||
-												child.outputEndpoints.some((ep) => ep !== "/dev/null" && domain.endpoints.includes(ep))),
+												child.outputEndpoints.some((ep) => ep !== "/dev/null" && domain.context.outputEndpoints.includes(ep))),
 									) ?? false;
 									const input = outputOnlyIncomplete ? undefined :
 										replayableInput(session.nestedProducer, observedPrototype, dependencyCertificate, observation, observedProcessMs, exit);
@@ -4111,16 +4096,16 @@ export class LinuxProcessReuseBackend {
 										this.handoffs.complete(weakKey, work);
 									}
 									if (!session.signal.aborted) {
-										const { streams: _streams, imageSource: _imageSource, domainContext: _domainContext, ...invocation } = request;
-										const binding =
-											outputRoute &&
+										const { streams: _streams, imageSource: _imageSource, ...invocation } = request;
+										const route = work.computation && await this.restartRoute(domain.context, request, session.scheduling);
+										const binding = route &&
 											this.handoffs.bind(weakKey, work, {
 												...invocation,
 												...boundEnvironment(invocation.environment),
 												cwd: logicalCwd,
 												executable: image,
 												sourceRoot: session.sourceRoot,
-												outputRoute,
+												outputRoute: route,
 												producer: session.nestedProducer,
 											});
 										if (binding) own.binding = binding;
@@ -4700,22 +4685,15 @@ export class LinuxProcessReuseBackend {
 			}
 			const platformFingerprint = this.resolvedPlatformFingerprint ?? (await this.resolvePlatformFingerprint());
 			const stepContext = controlledSubcomputeChannel(snapshot.environment)?.identity ?? parentSteps;
-			const recordLearnedBinding = (launch: NativeLaunch, prototype: ExecPrototype, durationMs: number, reservation?: ProcessReservation) => {
-				const dtypes = snapshot.context.descriptorTypes;
-				if (
-					observation!.closed ||
-					!snapshot.outputRoute ||
-					liveInput(snapshot.context) ||
-					dtypes[1] === "regular" ||
-					dtypes[2] === "regular"
-				)
-					return;
+			const recordLearnedBinding = async (launch: NativeLaunch, prototype: ExecPrototype, durationMs: number, reservation?: ProcessReservation) => {
+				const route = await this.restartRoute(snapshot.context, snapshot);
+				if (observation!.closed || !route) return;
 				const weakKey = reservation?.weakKey ?? processWeakKey(prototype);
 				const { argv, context: _context, ...invocation } = snapshot;
 				launch.binding = this.handoffs.observe(weakKey, executablePath, scope!, {
 					...invocation, ...boundEnvironment(invocation.environment), argv0: argv[0]!, args: argv.slice(1),
 					cwd: projection.toLogical(snapshot.cwd), executable: executablePath, sourceRoot,
-					outputRoute: snapshot.outputRoute,
+					outputRoute: route,
 				}, durationMs, undefined, reservation?.work);
 			};
 			const cachedExe = installedStat.nlink ? cachedCapture(installedStat, executable) : undefined;
@@ -4910,7 +4888,14 @@ export class LinuxProcessReuseBackend {
 		const observation = !session && this.observations.getStore();
 		if (observation && !observation.closed) observation.metrics.lastError = detail;
 	}
-	/** Retain the learned launch authority and the input evidence used for local preparation. */
+	/** Only restarting a process requires reproducing the observed context. */
+	private async restartRoute(context: ProcessExecutionContext, launch: Partial<ProcessLaunchOptions>, scheduling = context.scheduling) {
+		const { outputRoute } = launch;
+		if (!outputRoute || liveInput(context) || context.descriptorTypes.includes("regular")) return;
+		const expected = (await this.ready)?.executionContext;
+		if (!expected || expected.umask !== context.umask) return;
+		return routedProcessIdentity(expected, { ...launch, outputRoute }, scheduling).key === context.key ? outputRoute : undefined;
+	}
 	private async boundRequest(
 		binding: ProcessExecutionBinding,
 		invocation: BoundProcessInvocation,
@@ -4931,41 +4916,21 @@ export class LinuxProcessReuseBackend {
 			: invocation.environment;
 		const request = { ...invocation, cwd, environment };
 		const identity = controlledSubcomputeChannel(environment)?.identity;
-		const prototype = await this.prototype(projection, request, executable, identity);
+		const [digest, ready, scheduling] = await Promise.all([
+			hashExecutableFile(executable),
+			this.resolveReady(),
+			captureProcessScheduling(process.pid).then(forkedProcessScheduling),
+		]);
+		const prototype = bufferedProcessPrototype(
+			{
+				...request, executable, argv: [request.argv0, ...request.args],
+				context: routedProcessIdentity(ready.executionContext, request, scheduling),
+			},
+			projection, digest, await this.resolvePlatformFingerprint(), identity,
+		);
 		if (processWeakKey(prototype) !== binding.key) throw new Error("bound process execution context changed");
 		signal.throwIfAborted();
 		return { request, executable, prototype };
-	}
-	private async prototype(
-		projection: ExecutionPathProjection,
-		request: ProcessArguments,
-		executable: string,
-		stepIdentity = controlledSubcomputeChannel(request.environment)?.identity,
-		scheduling?: ProcessSchedulingContext,
-	): Promise<ExecPrototype> {
-		const [digest, ready, effectiveScheduling] = await Promise.all([
-			hashExecutableFile(request.imageSource ?? executable),
-			this.resolveReady(),
-			scheduling ? Promise.resolve(scheduling) : captureProcessScheduling(process.pid).then(forkedProcessScheduling),
-		]);
-		return bufferedProcessPrototype(
-			{
-				...request,
-				executable,
-				argv: [request.argv0, ...request.args],
-				context:
-					request.domainContext ??
-					routedProcessIdentity(
-						ready.executionContext,
-						{ ...request, outputRoute: request.outputRoute! },
-						effectiveScheduling,
-					),
-			},
-			projection,
-			digest,
-			await this.resolvePlatformFingerprint(),
-			stepIdentity,
-		);
 	}
 }
 function bufferedProcessPrototype(
@@ -7712,13 +7677,12 @@ function liveInput(context?: Pick<ProcessExecutionContext, "descriptorTypes">) {
 	const stdin = context?.descriptorTypes[0];
 	return stdin === "pipe" || stdin === "socket";
 }
-function eligibleRequest(
+function heldRequestIssue(
 	session: ActiveSession,
 	context: ProcessExecutionContext,
 	cwd: string,
 	args: readonly string[],
-	expectedContext: ProcessExecutionContext,
-	scheduling: ProcessSchedulingContext,
+	outlets: ProcessExecutionContext["outputEndpoints"] | undefined,
 ) {
 	if (!validProcessContext(context)) return "process_context_unsupported";
 	if (!pathContains(session.workspace.sandboxRoot, cwd)) return "cwd_outside_workspace";
@@ -7728,26 +7692,10 @@ function eligibleRequest(
 		speculativeConfig().processReuse.maxArgumentBytes
 	)
 		return "argument_bytes_limit";
-	if (!session.outputs.topLevel) return "output_endpoint_capture_missing";
+	if (!outlets) return "output_endpoint_capture_missing";
 	if (context.outputEndpoints.some((endpoint) => !endpoint)) return "request_output_endpoint_missing";
-	// The launch key below still checks a discarded descriptor's type and flags. Both outlets belong to one captured process.
-	const endpoints =
-		[session.outputs.topLevel, ...session.outputs.nested].find((pair) =>
-			context.outputEndpoints.every(
-				(endpoint) => pair.includes(endpoint) || endpoint === "/dev/null",
-			),
-		) ?? session.outputs.topLevel;
-	const launch = processLaunchOptions(context, endpoints);
-	const canRunInPlace =
-		liveInput(context) ||
-		context.descriptorTypes[1] === "regular" ||
-		context.descriptorTypes[2] === "regular";
-	if (!launch) return canRunInPlace ? { domainContext: context } : "output_endpoint_mismatch";
-	const routed = routedProcessIdentity(expectedContext, launch, scheduling);
-	if (context.launchKey !== routed.launchKey)
-		return canRunInPlace ? { domainContext: context } : "launch_key_mismatch";
-	if (context.umask !== routed.umask) return "umask_mismatch";
-	return launch;
+	if (context.outputEndpoints.some((endpoint, i) => context.descriptorTypes[i + 1] === "socket" && !outlets.includes(endpoint)))
+		return "output_endpoint_mismatch";
 }
 function shellArguments(invocation: ToolProcessInvocation, command: string) {
 	return invocation.commandTransport === "argv"
