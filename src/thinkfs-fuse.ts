@@ -67,7 +67,6 @@ export interface ThinkfsDeltaBatch {
 
 export interface ThinkfsDeltaTracker {
 	poll(baselineIndex?: ThinkfsJournalBaselineIndex, versions?: ThinkfsObjectVersions): Promise<ThinkfsDeltaBatch>;
-	reset(): void;
 }
 
 export interface ThinkfsMount {
@@ -326,13 +325,6 @@ function createThinkfsBranchDeltaTracker(input: {
 		pendingUnstable.clear();
 	};
 
-	const reset = () => {
-		clearIncremental();
-		hasCommitted = false;
-		fallbackOnly = false;
-		lastFullStamp = undefined;
-	};
-
 	const readFullStamp = async (): Promise<string | undefined> => {
 		try {
 			const [jStat, dStat, names] = await Promise.all([
@@ -401,7 +393,6 @@ function createThinkfsBranchDeltaTracker(input: {
 	};
 
 	return {
-		reset,
 		poll: async (baselineIndex, versions): Promise<ThinkfsDeltaBatch> => {
 			if (fallbackOnly || !baselineIndex) return fallbackToCli();
 			const hostInodes = await loadHostInodes();

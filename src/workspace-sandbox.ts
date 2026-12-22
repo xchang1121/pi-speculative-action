@@ -327,21 +327,11 @@ export interface WorkspaceVersionView {
 export type WorkspaceTransactionDelta =
 	| {
 			readonly complete: true;
-			readonly observationOnly?: false;
 			readonly before: WorkspaceVersionView;
 			readonly effects: WorkspaceTransactionDiff;
 			/** Raw workspace-relative paths resolved through single-assignment created symlinks, with intermediate baseline symlinks. */
 			readonly resolvedTargets?: ReadonlyMap<string, WorkspaceResolvedTarget>;
 			/** Release retained immutable pre-image references once sealing/dependency capture completes. */
-			readonly release?: () => void;
-	  }
-	| {
-			readonly complete: true;
-			readonly observationOnly: true;
-			readonly hasWrites: boolean;
-			readonly before: WorkspaceVersionView;
-			readonly effects?: undefined;
-			readonly resolvedTargets?: ReadonlyMap<string, WorkspaceResolvedTarget>;
 			readonly release?: () => void;
 	  }
 	| {
@@ -397,8 +387,6 @@ export interface WorkspaceTransactionOwnership {
 	readonly interfered: (check: WorkspaceWriteCheck) => Promise<boolean>;
 	/** True when any writer outside this ownership set was alive or overlapped `[from, until]` (fail closed). */
 	readonly hasForeignWriters?: (from: number, until: number) => boolean;
-	/** Caller already proved this interval's effects cannot be published or adopted; skip regular-file byte capture. */
-	readonly skipContent?: boolean;
 }
 /** Generic mutation journal installed by the concrete workspace implementation. */
 export interface WorkspaceTransactionDriver {
@@ -8576,6 +8564,7 @@ async function createWorkspaceTransactionDriver(
 		  };
 	interface Capture {
 		handle?: WorkspaceTransactionCapture;
+		boundaryFailure?: string;
 		status: "exclusive" | "overlapping" | "contaminated";
 		readonly enclosing: boolean;
 		readonly owner?: string;
@@ -8843,7 +8832,7 @@ async function createWorkspaceTransactionDriver(
 	};
 	const active = new Set<Capture>();
 	const lock = new RuntimeLifecycleLane();
-	let poisonReason = versions.snapshot.complete ? undefined : "workspace_structure_limit";
+	let initialFailure = versions.snapshot.complete ? undefined : "workspace_structure_limit";
 	let clock: Awaited<ReturnType<typeof openWorkspaceChangeClock>> | undefined;
 	const advance = (snapshot: WorkspaceStructureSnapshot) => {
 		if (!clock) throw new Error("workspace transaction clock is unavailable");
@@ -8927,11 +8916,11 @@ async function createWorkspaceTransactionDriver(
 		if (current) return undefined;
 		throw new Error("workspace transaction input is unavailable");
 	};
-	if (!poisonReason) {
+	if (!initialFailure) {
 		try {
 			clock = await openWorkspaceChangeClock(workspace);
 		} catch (error) {
-			poisonReason = `workspace_transaction_clock:${errorMessage(error)}`;
+			initialFailure = `workspace_transaction_clock:${errorMessage(error)}`;
 		}
 	}
 	const initialFenced = versions.snapshot.complete && !!clock && clock.identity.ctimeMs > initialBoundary;
@@ -9092,9 +9081,10 @@ async function createWorkspaceTransactionDriver(
 		for (const fin of finishes) {
 			fin.resolve({ reason: `workspace_transaction_capture:${errorMessage(boundaryError)}`, before: fin.capture.before });
 		}
-		if (begins.length > 0) {
-			poisonReason ??= `workspace_transaction_sync:${errorMessage(boundaryError)}`;
-			for (const beg of begins) beg.item.resolve(createCaptureHandle(beg.capture, undefined, startedAt));
+		// A rejected boundary invalidates only intervals that needed that start version.
+		for (const { item, capture } of begins) {
+			capture.boundaryFailure = `workspace_transaction_sync:${errorMessage(boundaryError)}`;
+			item.resolve(createCaptureHandle(capture, undefined, startedAt));
 		}
 	};
 	const runWave = async (wave: WaveItem[]): Promise<void> => {
@@ -9118,10 +9108,10 @@ async function createWorkspaceTransactionDriver(
 					continue;
 				}
 				const overlapped = active.size > 0;
-				const shareable = !item.enclosing && overlapped && !poisonReason;
+				const shareable = !item.enclosing && overlapped && !initialFailure;
 				if (!shareable) await flushPending();
 				const capture = admitBeginIntoActive(item.enclosing, item.owner);
-				if (poisonReason) item.resolve(createCaptureHandle(capture, undefined, Date.now()));
+				if (initialFailure) item.resolve(createCaptureHandle(capture, undefined, Date.now()));
 				else if (shareable) groupBegins.push({ item, capture });
 				else await flushGroup([], [{ item, capture }], overlapped, !overlapped);
 				continue;
@@ -9138,7 +9128,7 @@ async function createWorkspaceTransactionDriver(
 			if (capture.status === "contaminated" || (capture.status === "overlapping" && !item.hasOwnership)) {
 				item.resolve({ reason: "overlapping_workspace_transaction" });
 			} else if (!capture.before) {
-				item.resolve({ reason: poisonReason ?? "workspace_transaction_unavailable" });
+				item.resolve({ reason: capture.boundaryFailure ?? initialFailure ?? "workspace_transaction_unavailable" });
 			} else if (shareable) {
 				groupFinishes.push(item);
 			} else {
@@ -9271,27 +9261,14 @@ async function createWorkspaceTransactionDriver(
 			...resolvedTargetField(),
 			release: () => capture.retainedVersions.clear(),
 		});
-		const observationOnlyDelta = (): WorkspaceTransactionDelta => ({
-			complete: true,
-			observationOnly: true,
-			hasWrites: true,
-			before: beforeView,
-			...resolvedTargetField(),
-			release: () => capture.retainedVersions.clear(),
-		});
 		// An exclusive (or proven zero-foreign-writer) interval owns the full `after` snapshot directly.
-		const finishExclusive = async (skipContent: boolean): Promise<WorkspaceTransactionDelta> => {
+		const finishExclusive = async (): Promise<WorkspaceTransactionDelta> => {
 			if (!paths.length && !changedDirs.size && !changedSymlinks.size)
 				return completeDelta([], after, structureChanges);
-			if (skipContent) return observationOnlyDelta();
 			const captured = await captureRegularDeltas(paths);
 			return typeof captured === "string" ? incomplete(captured) : completeDelta(captured, after, structureChanges);
 		};
-		if (capture.status === "exclusive") {
-			const hasChanges = paths.length > 0 || changedDirs.size > 0 || changedSymlinks.size > 0;
-			const exclusiveOwnership = hasChanges && ownership ? await ownership().catch(() => undefined) : undefined;
-			return finishExclusive(Boolean(exclusiveOwnership?.skipContent));
-		}
+		if (capture.status === "exclusive") return finishExclusive();
 		const owned = await ownership!().catch(() => undefined);
 		if (!owned) return incomplete("overlapping_workspace_transaction");
 		const trimRoot = (root: string) => (root.length > 1 && root.endsWith("/") ? root.slice(0, -1) : root);
@@ -9595,7 +9572,7 @@ async function createWorkspaceTransactionDriver(
 					}
 				}
 			}
-			if (inputsSafe) return finishExclusive(Boolean(owned.skipContent));
+			if (inputsSafe) return finishExclusive();
 		}
 		const hasOwnedWrites = owned.writes.length > 0;
 		const canonicalWritten = new Set<string>();
@@ -9676,7 +9653,7 @@ async function createWorkspaceTransactionDriver(
 			: [];
 		const ownFileNames = new Set(ownFiles);
 		const projectedNames = new Set<string>([...ownFiles, ...ownSymlinks, ...ownDirs]);
-		if (hasOwnedWrites && !owned.skipContent) {
+		if (hasOwnedWrites) {
 			for (const resource of projectedNames) {
 				if (Math.floor(after.entries.get(resource)?.changeTimeMs ?? -Infinity) > owned.endedAt)
 					return incomplete(`overlapping_workspace_write:late:${resource}`);
@@ -9788,7 +9765,7 @@ async function createWorkspaceTransactionDriver(
 				}
 			}
 		}
-		if (hasOwnedWrites && !owned.skipContent) {
+		if (hasOwnedWrites) {
 			for (const target of new Set([...canonicalWritten, ...projectedNames, ...ownWriteTraversed])) {
 				if (!expandTargetWithAliases(target, capturedAt, pathDeadlines))
 					return incomplete(`overlapping_workspace_write:alias:${target}`);
@@ -9850,15 +9827,10 @@ async function createWorkspaceTransactionDriver(
 				})
 			)
 				return incomplete(
-					hasOwnedWrites && !owned.skipContent
-						? checkedInputs
-							? "overlapping_workspace_interference"
-							: "overlapping_workspace_write"
-						: "overlapping_workspace_input",
+					hasOwnedWrites ? (checkedInputs ? "overlapping_workspace_interference" : "overlapping_workspace_write") : "overlapping_workspace_input",
 				);
 		}
 		if (!hasOwnedWrites) return completeDelta([], before, []);
-		if (owned.skipContent) return observationOnlyDelta();
 		const captured = await captureRegularDeltas(ownFiles);
 		if (typeof captured === "string") return incomplete(captured);
 		const entries = LayeredMap.fork(before.entries);
@@ -10331,12 +10303,9 @@ function createThinkfsStructureCapture(
 		const batch = await tracker.poll(getBaselineIndex?.(), versions);
 		const { delta } = batch;
 		if (delta.kind === "unchanged") {
-			if (previous) {
-				batch.commit();
-				return previous.snapshot;
-			}
-			tracker.reset();
-			return capture();
+			if (!previous) throw new Error("unchanged ThinkFS batch without a committed snapshot");
+			batch.commit();
+			return previous.snapshot;
 		}
 		const base = getProjectedBase();
 		const isFull = delta.kind === "full";
@@ -10368,87 +10337,82 @@ function createThinkfsStructureCapture(
 				if (item.object) touchedObjects.add(item.object);
 			}
 		};
-		try {
-			for (const item of filteredPaths) {
-				const rel = item ? path.normalize(item) : "";
-				assertLowerHardlinkPreserved(preserveHardlinks, rel, baseline.entries.get(rel));
-				for (const name of workspaceAncestors(rel)) refresh.add(name);
-			}
-			await mapFilesystem([...refresh], async (resource) => {
-				newlyTouched.add(resource);
-				const prior = entries.get(resource);
-				const prevListing = listings.get(resource);
-				const captured = await captureFilesystemEntry(path.join(sandboxRoot, resource), "directory").catch((error) => {
-					if (!isMissing(error)) throw error;
-				});
-				const entry = captured
-					? captureWorkspaceStructureEntry(captured, resource ? [] : speculativeConfig().filesystem.excludes)
-					: undefined;
-				if (entry?.kind === "directory") {
-					const curListing = new Set(captured?.entries?.map((child) => child.name));
-					listings.set(resource, curListing);
-					if (!fullPrune && prior?.kind === "directory" && prior.entriesDigest !== entry.entriesDigest) {
-						if (prevListing) {
-							for (const prevName of prevListing) {
-								if (!curListing.has(prevName)) {
-									const childPath = resource ? path.join(resource, prevName) : prevName;
-									assertLowerHardlinkPreserved(preserveHardlinks, childPath, baseline.entries.get(childPath));
-									newlyTouched.add(childPath);
-									const childEntry = entries.get(childPath);
-									if (childEntry?.kind === "directory") removedDirs.add(childPath);
-									else if (childEntry) {
-										recordAliasImpact(childEntry);
-										entries.delete(childPath);
-										listings.delete(childPath);
-									}
+		// The poll is provisional. Only a complete projection advances the cursor and its parent snapshot.
+		for (const item of filteredPaths) {
+			const rel = item ? path.normalize(item) : "";
+			assertLowerHardlinkPreserved(preserveHardlinks, rel, baseline.entries.get(rel));
+			for (const name of workspaceAncestors(rel)) refresh.add(name);
+		}
+		await mapFilesystem([...refresh], async (resource) => {
+			newlyTouched.add(resource);
+			const prior = entries.get(resource);
+			const prevListing = listings.get(resource);
+			const captured = await captureFilesystemEntry(path.join(sandboxRoot, resource), "directory").catch((error) => {
+				if (!isMissing(error)) throw error;
+			});
+			const entry = captured
+				? captureWorkspaceStructureEntry(captured, resource ? [] : speculativeConfig().filesystem.excludes)
+				: undefined;
+			if (entry?.kind === "directory") {
+				const curListing = new Set(captured?.entries?.map((child) => child.name));
+				listings.set(resource, curListing);
+				if (!fullPrune && prior?.kind === "directory" && prior.entriesDigest !== entry.entriesDigest) {
+					if (prevListing) {
+						for (const prevName of prevListing) {
+							if (!curListing.has(prevName)) {
+								const childPath = resource ? path.join(resource, prevName) : prevName;
+								assertLowerHardlinkPreserved(preserveHardlinks, childPath, baseline.entries.get(childPath));
+								newlyTouched.add(childPath);
+								const childEntry = entries.get(childPath);
+								if (childEntry?.kind === "directory") removedDirs.add(childPath);
+								else if (childEntry) {
+									recordAliasImpact(childEntry);
+									entries.delete(childPath);
+									listings.delete(childPath);
 								}
 							}
-						} else if (!isFull && delta.hasDeletions) {
-							removedDirs.add(resource);
 						}
+					} else if (!isFull && delta.hasDeletions) {
+						removedDirs.add(resource);
 					}
-				} else {
-					listings.delete(resource);
-					if (prior?.kind === "directory") removedDirs.add(resource);
 				}
-				recordAliasImpact(prior);
-				recordAliasImpact(entry);
-				if (entry) entries.set(resource, entry);
-				else entries.delete(resource);
-			});
-			if (fullPrune || removedDirs.size > 0) {
-				pruneMissingDirectoryEntries(
-					entries,
-					listings,
-					baseline,
-					preserveHardlinks,
-					recordAliasImpact,
-					fullPrune ? undefined : [...removedDirs].map((dir) => (dir ? `${dir}${path.sep}` : "")),
-					(name) => {
-						newlyTouched.add(name);
-						listings.delete(name);
-					},
-				);
+			} else {
+				listings.delete(resource);
+				if (prior?.kind === "directory") removedDirs.add(resource);
 			}
-			await refreshTouchedSiblingAliases(sandboxRoot, entries, refresh, touchedObjects, (name) => newlyTouched.add(name));
-			const compacted = entries.compact();
-			const complete = base.complete && compacted.size - 1 <= speculativeConfig().filesystem.maxTreeEntries;
-			const snapshot = aliasesAffected
-				? workspaceStructureSnapshot(sandboxRoot, compacted, complete, undefined, allowExternalLinks)
-				: Object.freeze({ root: sandboxRoot, entries: compacted, complete });
-			const nextEpoch = ++epoch;
-			for (const name of newlyTouched) {
-				if (!firstTouchedEpoch.has(name)) firstTouchedEpoch.set(name, nextEpoch);
-			}
-			thinkfsSnapshotTouched.set(snapshot.entries, { firstTouchedEpoch, epoch: nextEpoch });
-			previous = { snapshot, listings: listings.compact() };
-			batch.commit();
-			return snapshot;
-		} catch (error) {
-			tracker.reset();
-			previous = undefined;
-			throw error;
+			recordAliasImpact(prior);
+			recordAliasImpact(entry);
+			if (entry) entries.set(resource, entry);
+			else entries.delete(resource);
+		});
+		if (fullPrune || removedDirs.size > 0) {
+			pruneMissingDirectoryEntries(
+				entries,
+				listings,
+				baseline,
+				preserveHardlinks,
+				recordAliasImpact,
+				fullPrune ? undefined : [...removedDirs].map((dir) => (dir ? `${dir}${path.sep}` : "")),
+				(name) => {
+					newlyTouched.add(name);
+					listings.delete(name);
+				},
+			);
 		}
+		await refreshTouchedSiblingAliases(sandboxRoot, entries, refresh, touchedObjects, (name) => newlyTouched.add(name));
+		const compacted = entries.compact();
+		const complete = base.complete && compacted.size - 1 <= speculativeConfig().filesystem.maxTreeEntries;
+		const snapshot = aliasesAffected
+			? workspaceStructureSnapshot(sandboxRoot, compacted, complete, undefined, allowExternalLinks)
+			: Object.freeze({ root: sandboxRoot, entries: compacted, complete });
+		const nextEpoch = ++epoch;
+		for (const name of newlyTouched) {
+			if (!firstTouchedEpoch.has(name)) firstTouchedEpoch.set(name, nextEpoch);
+		}
+		thinkfsSnapshotTouched.set(snapshot.entries, { firstTouchedEpoch, epoch: nextEpoch });
+		previous = { snapshot, listings: listings.compact() };
+		batch.commit();
+		return snapshot;
 	};
 	return capture;
 }

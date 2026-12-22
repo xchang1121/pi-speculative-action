@@ -3961,41 +3961,21 @@ export class LinuxProcessReuseBackend {
 						releaseRunning();
 						await yieldSeal();
 						try {
-							transactionFinishing = true;
-							const observing = observe();
-							// Notify waiters immediately once trace parsing detects blocking taints, before transaction.finish / privateCommits.
-							void observing.then(
-								(obs) => {
-									const acceptedNow = acceptedReplayTaints();
-									const earlyStructuralIncomplete = obs.incompleteReasons.filter(
-										(reason) => !OUTPUT_CAPTURE_INCOMPLETE_REASONS.has(reason),
-									);
-									const earlyOutputOnly =
-										obs.incompleteReasons.length > 0 && earlyStructuralIncomplete.length === 0;
-									const obsBlocking = obs.taints.filter(
-										(t) => !(earlyOutputOnly && t === "trace_incomplete") && !acceptedNow.includes(t),
-									);
-									if (obsBlocking.length > 0) {
-										this.handoffs.complete(weakKey, work);
-										if (outlet) {
-											const transientLockOnly = this.isTransientIpcOnly([obs]);
-											const detail = [...new Set(obsBlocking)]
-												.map((t) =>
-													t === "ipc" && obs.ipcDetail
-														? `${t}:${obs.ipcDetail}`
-														: t === "trace_incomplete" && earlyStructuralIncomplete[0]
-															? `${t}:observe:${earlyStructuralIncomplete[0]}`
-															: t,
-												)
-												.join(",");
-											const reason = `taint:${detail}`;
-											if (session.invocation)
-												markSessionUnadoptable(session.task, reason, { transient: transientLockOnly });
-										}
-									}
-								},
-								() => undefined,
-							);
+							stage = "trace_capture";
+							const observation = await observe();
+							const accepted = acceptedReplayTaints();
+							const { structural: structuralIncomplete, outputOnly: outputOnlyIncomplete } =
+								classifyObservationIncomplete(observation);
+							const structuralObservation: ExecutionObservation = outputOnlyIncomplete
+								? {
+									...observation,
+									complete: true,
+									incompleteReasons: [],
+									taints: observation.taints.filter((taint) => taint !== "trace_incomplete"),
+								}
+								: observation;
+							if (structuralObservation.taints.some((taint) => !accepted.includes(taint)))
+								this.handoffs.complete(weakKey, work);
 							const own = writer!;
 							const named = workspaceOperand([session.workspace.sandboxRoot, session.sourceRoot]);
 							const closedWriterPids = (obs: ExecutionObservation) =>
@@ -4040,88 +4020,49 @@ export class LinuxProcessReuseBackend {
 								}
 								return observedMap;
 							};
-							const ownership = () =>
-								observing.then(async (observation) => {
-									own.pids = observation.pids;
-									own.closedPids = closedWriterPids(observation);
-									// Direct PID-indexed lookup avoids scanning all historical writers on every leaf settlement.
-									const collectDescendants = () => {
-										const found: SessionWriter[] = [];
-										for (const pid of observation.pids ?? []) {
-											const entries = session.writersByPid.get(pid);
-											if (!entries) continue;
-											for (const other of entries) if (other.order > own.order) found.push(other);
-										}
-										return found;
-									};
-									const awaited = new Set<SessionWriter>([own]);
-									for (;;) {
-										const pendingChildren = collectDescendants().filter(
-											(other) => !awaited.has(other) && other.ownershipReady !== undefined,
-										);
-										if (!pendingChildren.length) break;
-										for (const child of pendingChildren) awaited.add(child);
-										await Promise.allSettled(pendingChildren.map((child) => child.ownershipReady));
-									}
-									const children = collectDescendants();
-									const descendants = (own.descendants = [
-										...new Set(children.flatMap((child) => [child, ...(child.descendants ?? [])])),
-									]);
-									own.written = observation.written ?? [];
-									own.workspaceWrites = observation.workspaceWrites ?? [];
-									own.observed = buildObservedMap(observation);
-									ownershipSettled.resolve();
-									const acceptedNow = acceptedReplayTaints();
-									const { outputOnly: ownOutputOnly } = classifyObservationIncomplete(observation);
-									const ownBlocking = observation.taints.filter(
-										(taint) => !(ownOutputOnly && taint === "trace_incomplete") && !acceptedNow.includes(taint),
-									);
-									let excludedWorkspaceWrite: string | undefined;
-									const fsExcludes = speculativeConfig().filesystem.excludes;
-									if (fsExcludes.length) {
-										for (const name of [...own.written, ...descendants.flatMap((d) => d.written ?? [])]) {
-											if (hasExcludedSegment(name, fsExcludes)) {
-												excludedWorkspaceWrite = path.join(session.sourceRoot, name);
-												break;
-											}
-										}
-										if (outlet && excludedWorkspaceWrite && session.invocation)
-											markSessionUnadoptable(session.task, `top_evidence:mutable:excluded_write:ownership:${excludedWorkspaceWrite}`);
-									}
-									const skipContent = ownBlocking.length > 0 || Boolean(excludedWorkspaceWrite);
-									const owned = writerOwnership(session, [own, ...descendants]);
-									return owned && skipContent ? { ...owned, skipContent: true } : owned;
-								});
-							let delta: WorkspaceTransactionDelta | undefined;
-							let observation: ExecutionObservation;
-							if (outlet) {
-								await ownership();
-								observation = await observing;
-							} else {
-								const captures = [transaction.finish(ownership, sealSignal), observing] as const;
-								[delta, observation] = await Promise.all(captures).catch(async (error: unknown) => {
-									// Both captures own live workspace/trace resources until they settle.
-									stage = (await Promise.allSettled(captures))
-										.flatMap((result, index) =>
-											result.status === "rejected"
-												? [index === 0 ? "transaction_capture" : "trace_capture"]
-												: [],
-										)
-										.join("+");
-									throw error;
-								});
+							own.pids = observation.pids;
+							own.closedPids = closedWriterPids(observation);
+							// Direct PID-indexed lookup avoids scanning all historical writers on every leaf settlement.
+							const collectDescendants = () => {
+								const found: SessionWriter[] = [];
+								for (const pid of observation.pids ?? []) {
+									const entries = session.writersByPid.get(pid);
+									if (!entries) continue;
+									for (const other of entries) if (other.order > own.order) found.push(other);
+								}
+								return found;
+							};
+							const awaited = new Set<SessionWriter>([own]);
+							for (;;) {
+								const pendingChildren = collectDescendants().filter(
+									(other) => !awaited.has(other) && other.ownershipReady !== undefined,
+								);
+								if (!pendingChildren.length) break;
+								for (const child of pendingChildren) awaited.add(child);
+								await Promise.allSettled(pendingChildren.map((child) => child.ownershipReady));
 							}
-							try {
-							if (domain && observation.output) outcome = { ...outcome, output: observation.output };
-							own.pids ??= observation.pids;
-							own.closedPids ??= closedWriterPids(observation);
-							own.written ??= observation.written ?? [];
-							own.workspaceWrites ??= observation.workspaceWrites ?? [];
-							own.observed ??= buildObservedMap(observation);
+							const children = collectDescendants();
+							const descendants = (own.descendants = [
+								...new Set(children.flatMap((child) => [child, ...(child.descendants ?? [])])),
+							]);
+							own.written = observation.written ?? [];
+							own.workspaceWrites = observation.workspaceWrites ?? [];
+							own.observed = buildObservedMap(observation);
 							own.external = observation.external ?? [];
 							ownershipSettled.resolve();
-							const { structural: structuralIncomplete, outputOnly: outputOnlyIncomplete } =
-								classifyObservationIncomplete(observation);
+							let excludedWorkspaceWrite: string | undefined;
+							const fsExcludes = speculativeConfig().filesystem.excludes;
+							if (fsExcludes.length) {
+								for (const name of [...own.written, ...descendants.flatMap((d) => d.written ?? [])]) {
+									if (hasExcludedSegment(name, fsExcludes)) {
+										excludedWorkspaceWrite = path.join(session.sourceRoot, name);
+										break;
+									}
+								}
+								if (outlet && excludedWorkspaceWrite && session.invocation)
+									markSessionUnadoptable(session.task, `top_evidence:mutable:excluded_write:ownership:${excludedWorkspaceWrite}`);
+							}
+							if (domain && observation.output) outcome = { ...outcome, output: observation.output };
 							if (observation.incompleteReasons.length) {
 								this.setError(session.task, `trace:${observation.incompleteReasons.join(",")}`);
 								if (outlet) {
@@ -4129,20 +4070,12 @@ export class LinuxProcessReuseBackend {
 										markSessionUnadoptable(session.task, `nested_trace:${reason}`);
 								}
 							}
-							const structuralObservation: ExecutionObservation = outputOnlyIncomplete
-								? {
-										...observation,
-										complete: true,
-										incompleteReasons: [],
-										taints: observation.taints.filter((taint) => taint !== "trace_incomplete"),
-									}
-								: observation;
 							const ownObservation =
 								channel && structuralObservation.controlledSocketUsed
 									? await channel.observe(structuralObservation)
 									: structuralObservation;
 							const ownTracedPids = new Set(own.pids ?? []);
-							const sources = evidenceSources([...(own.descendants ?? []), ...proofOwners]).filter(
+							const sources = evidenceSources([...descendants, ...proofOwners]).filter(
 								(child) =>
 									child.evidence !== undefined ||
 									child.replayed ||
@@ -4154,7 +4087,6 @@ export class LinuxProcessReuseBackend {
 								ownObservation,
 								...sources.flatMap((child) => child.observation ?? []),
 							];
-							const accepted = acceptedReplayTaints();
 							const earlyBlockingTaints = [
 								...new Set(
 									observed
@@ -4215,28 +4147,11 @@ export class LinuxProcessReuseBackend {
 										};
 									}
 								}
-							} else {
-							if (ownObservation.complete && !ownObservation.incompleteReasons.length)
-								unattributed = ownObservation;
-							if (!delta!.complete) {
-								stage = "transaction_capture";
-								throw new Error(`workspace transaction is incomplete: ${delta!.reason}`);
-							}
-							const { before, effects } = delta!;
-							stage = "dependencies";
-							sealSignal.throwIfAborted();
-							const external = await privateCommits(
-								session,
-								own.startedAt,
-								[own, ...(own.descendants ?? [])],
-								privateBefore,
-							);
-							if (earlyBlockingTaints.length > 0) {
-								// Wake any Actor waiting on this child handoff immediately rather than after dependency capture.
+							} else if (earlyBlockingTaints.length || excludedWorkspaceWrite) {
+								// Only the enclosing transaction can attest this interval. Its trace retains all reads and writes.
 								this.handoffs.complete(weakKey, work);
-							}
-							if (earlyBlockingTaints.length > 0 || delta!.observationOnly) {
-								if ((effects && effects.effects.length) || (delta!.observationOnly && delta!.hasWrites) || external.changes.length)
+								own.observation = ownObservation;
+								if ([own, ...descendants].some((w) => w.written?.length || w.external?.length))
 									session.workspace.processCoverage?.observeWrite();
 								if (earlyBlockingTaints.length > 0) {
 									this.add(session.task, "tainted");
@@ -4245,132 +4160,147 @@ export class LinuxProcessReuseBackend {
 								}
 								reusable = false;
 							} else {
-							await yieldSeal();
-							const evidence = await captureDependencies(
-								{
-									kind: "sandbox", session, beforeView: before, effects: effects!, external, privateBefore,
-									resolvedTargets: delta!.resolvedTargets, childOrigins: collectWriterDependencyOrigins(sources),
-									continuity: { hostSince: runHostSince, allowLocalHostRecapture: true },
-								},
-								observed,
-								sources.flatMap((child) => child.evidence ?? []),
-							);
-							if (evidence.incompleteReasons.length) {
-								this.setError(session.task, `evidence:${evidence.incompleteReasons.join(",")}`);
-							}
-							const taints = new Set<ProvenanceTaint>(evidence.taints);
-							dependencyCertificate = {
-								complete: evidence.complete,
-								dependencies: evidence.dependencies,
-								taints: [...taints],
-							};
-							const exit = exitOutcome(outcome!);
-							// A nested domain process's traced output omits stdout/stderr only when a replayed descendant wrote to its shared output endpoints.
-							const replayedDescendant =
-								Boolean(domain) &&
-								(own.descendants?.some(
-									(child) =>
-										child.replayed &&
-										(child.outputEndpoints === undefined ||
-											child.outputEndpoints.some((ep) => ep !== "/dev/null" && domain!.endpoints.includes(ep))),
-								) ?? false);
-							const input = outputOnlyIncomplete ? undefined :
-								replayableInput(session.nestedProducer, observedPrototype, dependencyCertificate, observation, observedProcessMs, exit);
-							const transferable = !!input;
-							const publishable = transferable && !replayedDescendant;
-							const ownsProof = () => !sealSignal.aborted && (!session.signal.aborted || publishable);
-							if (!ownsProof()) throw new Error("aborted");
-							const account = (observedAt: number) => {
-								const computation = recordExecutionComputation(
-									session,
-									executionStart,
-									preparation,
-									observation.pids,
-									domain?.pid, observedAt,
-								);
-								if (session.signal.aborted) return computation;
-								stage = "certificate";
-								// A child can read or race with an outer private file. Its enclosing command can still prove the combined
-								// transaction from its own prestate even when this child, considered alone, could not.
-								if (!evidence.sourceComplete && ownObservation.complete)
-									own.observation = ownObservation;
-								else if (transferable) {
-									own.evidence = dependencyCertificate;
-									own.evidenceOrigins = evidence.dependencyOrigins;
-									if (observedSubtree) {
-										for (const line of observedSubtree.ordered)
-											if (!session.fileEvidence.has(line)) session.fileEvidence.set(line, own);
-									} else {
-										const journals = tail.byPid.values();
-										for (const lines of journals)
-											for (const line of lines)
-												if (!session.fileEvidence.has(line)) session.fileEvidence.set(line, own);
+								if (ownObservation.complete && !ownObservation.incompleteReasons.length)
+									unattributed = ownObservation;
+								stage = "transaction_capture";
+								transactionFinishing = true;
+								const delta = await transaction.finish(async () => writerOwnership(session, [own, ...descendants]), sealSignal);
+								if (!delta.complete) throw new Error(`workspace transaction is incomplete: ${delta.reason}`);
+								try {
+									const { before, effects } = delta;
+									stage = "dependencies";
+									sealSignal.throwIfAborted();
+									const external = await privateCommits(
+										session,
+										own.startedAt,
+										[own, ...descendants],
+										privateBefore,
+									);
+									await yieldSeal();
+									const evidence = await captureDependencies(
+										{
+											kind: "sandbox", session, beforeView: before, effects: effects, external, privateBefore,
+											resolvedTargets: delta.resolvedTargets, childOrigins: collectWriterDependencyOrigins(sources),
+											continuity: { hostSince: runHostSince, allowLocalHostRecapture: true },
+										},
+										observed,
+										sources.flatMap((child) => child.evidence ?? []),
+									);
+									if (evidence.incompleteReasons.length) {
+										this.setError(session.task, `evidence:${evidence.incompleteReasons.join(",")}`);
 									}
+									const taints = new Set<ProvenanceTaint>(evidence.taints);
+									dependencyCertificate = {
+										complete: evidence.complete,
+										dependencies: evidence.dependencies,
+										taints: [...taints],
+									};
+									const exit = exitOutcome(outcome!);
+									// A nested domain process's traced output omits stdout/stderr only when a replayed descendant wrote to its shared output endpoints.
+									const replayedDescendant =
+										Boolean(domain) &&
+										(own.descendants?.some(
+											(child) =>
+												child.replayed &&
+												(child.outputEndpoints === undefined ||
+													child.outputEndpoints.some((ep) => ep !== "/dev/null" && domain!.endpoints.includes(ep))),
+										) ?? false);
+									const input = outputOnlyIncomplete ? undefined :
+										replayableInput(session.nestedProducer, observedPrototype, dependencyCertificate, observation, observedProcessMs, exit);
+									const transferable = !!input;
+									const publishable = transferable && !replayedDescendant;
+									const ownsProof = () => !sealSignal.aborted && (!session.signal.aborted || publishable);
+									if (!ownsProof()) throw new Error("aborted");
+									const account = (observedAt: number) => {
+										const computation = recordExecutionComputation(
+											session,
+											executionStart,
+											preparation,
+											observation.pids,
+											domain?.pid, observedAt,
+										);
+										if (session.signal.aborted) return computation;
+										stage = "certificate";
+										// A child can read or race with an outer private file. Its enclosing command can still prove the combined
+										// transaction from its own prestate even when this child, considered alone, could not.
+										if (!evidence.sourceComplete && ownObservation.complete)
+											own.observation = ownObservation;
+										else if (transferable) {
+											own.evidence = dependencyCertificate;
+											own.evidenceOrigins = evidence.dependencyOrigins;
+											if (observedSubtree) {
+												for (const line of observedSubtree.ordered)
+													if (!session.fileEvidence.has(line)) session.fileEvidence.set(line, own);
+											} else {
+												const journals = tail.byPid.values();
+												for (const lines of journals)
+													for (const line of lines)
+														if (!session.fileEvidence.has(line)) session.fileEvidence.set(line, own);
+											}
+										}
+										if (taints.size) {
+											this.add(session.task, "tainted");
+											// Transferable input categories must not hide existing failures. Diagnostics never change sealed evidence.
+											const reasons = (stage: string, values: readonly string[]) =>
+												values
+													.slice(0, speculativeConfig().processReuse.diagnosticReasons)
+													.map((value) => `${stage}:${value}`)
+													.concat(
+														values.length > speculativeConfig().processReuse.diagnosticReasons
+															? [`${stage}:more_reasons`]
+															: [],
+													);
+											const detail = [
+												`tainted:${[...taints].join(",")}`,
+												...(observation.unsupportedSyscalls?.length
+													? [
+															`syscalls:${observation.unsupportedSyscalls.join(",")}${observation.unsupportedSyscallsTruncated ? ",…" : ""}`,
+														]
+													: []),
+												...reasons("trace", observation.incompleteReasons),
+												...reasons("dependency", evidence.incompleteReasons),
+											].join("; ");
+											if (!session.task.metrics.lastError || !transferable)
+												this.setError(session.task, detail);
+										}
+										stage = "certificate_publication";
+										return computation;
+									};
+									if (publishable) {
+										stage = "artifacts";
+										await this.publishIntervalCertificates([{
+											input, whole: false, output: outcome.output, computation: account,
+											effects: { kind: "proven", workspace: effects, external },
+											task: session.task, signal: session.task.publication, validate: ownsProof,
+											controlledSocket: observation.controlledSocketUsed ? channel : undefined,
+											reservation: { weakKey, work, commandKey, onStage: (next) => { stage = next; } },
+										}]);
+									} else {
+										account(performance.now());
+										if (channel && observation.controlledSocketUsed) await channel.validate();
+										this.handoffs.complete(weakKey, work);
+									}
+									if (!session.signal.aborted) {
+										const { streams: _streams, imageSource: _imageSource, domainContext: _domainContext, ...invocation } = request;
+										const binding =
+											outputRoute &&
+											this.handoffs.bind(weakKey, work, {
+												...invocation,
+												...boundEnvironment(invocation.environment),
+												cwd: logicalCwd,
+												executable: image,
+												sourceRoot: session.sourceRoot,
+												outputRoute,
+												producer: session.nestedProducer,
+											});
+										if (binding) session.task.executionBindings.set(requestID, binding);
+										// A sealed frontier or input seed remains useful even when its result cannot enter history.
+										reusable = transferable;
+										if (reusable) session.preparedResults++;
+									}
+								} finally {
+									delta.release?.();
 								}
-								if (taints.size) {
-									this.add(session.task, "tainted");
-									// Transferable input categories must not hide existing failures. Diagnostics never change sealed evidence.
-									const reasons = (stage: string, values: readonly string[]) =>
-										values
-											.slice(0, speculativeConfig().processReuse.diagnosticReasons)
-											.map((value) => `${stage}:${value}`)
-											.concat(
-												values.length > speculativeConfig().processReuse.diagnosticReasons
-													? [`${stage}:more_reasons`]
-													: [],
-											);
-									const detail = [
-										`tainted:${[...taints].join(",")}`,
-										...(observation.unsupportedSyscalls?.length
-											? [
-													`syscalls:${observation.unsupportedSyscalls.join(",")}${observation.unsupportedSyscallsTruncated ? ",…" : ""}`,
-												]
-											: []),
-										...reasons("trace", observation.incompleteReasons),
-										...reasons("dependency", evidence.incompleteReasons),
-									].join("; ");
-									if (!session.task.metrics.lastError || !transferable)
-										this.setError(session.task, detail);
-								}
-								stage = "certificate_publication";
-								return computation;
-							};
-							if (publishable) {
-								stage = "artifacts";
-								await this.publishIntervalCertificates([{
-									input, whole: false, output: outcome.output, computation: account,
-									effects: { kind: "proven", workspace: effects!, external },
-									task: session.task, signal: session.task.publication, validate: ownsProof,
-									controlledSocket: observation.controlledSocketUsed ? channel : undefined,
-									reservation: { weakKey, work, commandKey, onStage: (next) => { stage = next; } },
-								}]);
-							} else {
-								account(performance.now());
-								if (channel && observation.controlledSocketUsed) await channel.validate();
-								this.handoffs.complete(weakKey, work);
-							}
-							if (!session.signal.aborted) {
-								const { streams: _streams, imageSource: _imageSource, domainContext: _domainContext, ...invocation } = request;
-								const binding =
-									outputRoute &&
-									this.handoffs.bind(weakKey, work, {
-										...invocation,
-										...boundEnvironment(invocation.environment),
-										cwd: logicalCwd,
-										executable: image,
-										sourceRoot: session.sourceRoot,
-										outputRoute,
-										producer: session.nestedProducer,
-									});
-								if (binding) session.task.executionBindings.set(requestID, binding);
-								// A sealed frontier or input seed remains useful even when its result cannot enter history.
-								reusable = transferable;
-								if (reusable) session.preparedResults++;
-							}
-							}
-							}
-							} finally {
-								if (delta?.complete) delta.release?.();
 							}
 						} catch (error) {
 							// The process already ran. Certificate failure must never cause dispatcher fallback/re-execution.
@@ -4500,8 +4430,8 @@ export class LinuxProcessReuseBackend {
 			if (external.proof.kind === "incomplete")
 				throw new Error(`unrepresentable writes outside the workspace: ${external.proof.reason}`);
 			const capture = await captureSessionInterval(session);
-			if (!capture.complete || capture.observationOnly) {
-				markSessionUnadoptable(session.task, `top_capture:${capture.complete ? "observation_only" : capture.reason}`);
+			if (!capture.complete) {
+				markSessionUnadoptable(session.task, `top_capture:${capture.reason}`);
 				return [...external.changes];
 			}
 			const effects = capture.effects;
