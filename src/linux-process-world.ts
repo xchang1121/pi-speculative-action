@@ -258,6 +258,7 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 		sourceRoot: string, action: ActionKey, parentCheckpoint: WorldCheckpoint | undefined,
 		snapshot: WorkspaceExecutionSnapshot, session: ProcessDelivery, isOperation: boolean, adoptable: boolean,
 	) => {
+		const permission = (action.executionContext as ToolInvocation | undefined)?.operation?.permission ?? action;
 		const valid = !session.unadoptable?.();
 		const commitBase = !isOperation && adoptable && valid ? ("live" as const) : undefined;
 		const branch = workspaceSandbox.branch(
@@ -278,7 +279,7 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 			capturedBytes: branch.capturedBytes + (session.evidenceBytes?.() ?? 0),
 			computationDependencies: session.computationDependencies(),
 			operations: Object.freeze(
-				options.completedOnly ? [] : session.executionBindings().map((binding) => describeOperation(binding, action)),
+				options.completedOnly ? [] : session.executionBindings().map((binding) => describeOperation(binding, permission)),
 			),
 			commit: deliver(branch.commit.bind(branch)),
 			...(branch.commitValidated ? { commitValidated: deliver(branch.commitValidated.bind(branch)) } : {}),

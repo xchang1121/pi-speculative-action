@@ -528,6 +528,7 @@ interface SessionWriter {
 	observation?: ExecutionObservation;
 	ownershipReady?: Promise<void>;
 	production?: Promise<void>;
+	binding?: ProcessExecutionBinding;
 }
 function mergeObservedAccess(
 	target: Map<string, WorkspaceObservedAccess>,
@@ -717,7 +718,7 @@ function processComputation(input: ProcessComputationInput, publication: AbortSi
 		adoptable: input.adoptable !== false,
 		scope: snapshotExecutionScope(input.scope),
 		ownWriters: [] as SessionWriter[],
-		executionBindings: new Map<number, ProcessExecutionBinding>(),
+		executionBindings: [] as ProcessExecutionBinding[],
 		computations: [] as TimelineDependency[],
 		incompleteReasons: new Set<string>(),
 		onUnadoptable: input.onUnadoptable,
@@ -1010,10 +1011,8 @@ function dominantBindings(bindings: ReadonlyMap<number, ObservedBinding>): reado
 		if (subsumed) continue;
 		filtered.set(order, binding);
 	}
-	return orderedBindings(filtered);
+	return Object.freeze([...filtered].sort(([left], [right]) => left - right).map(([, binding]) => binding));
 }
-const orderedBindings = (bindings: ReadonlyMap<number, ProcessExecutionBinding>) =>
-	Object.freeze([...bindings].sort(([left], [right]) => left - right).map(([, binding]) => binding));
 interface NativeObservation extends Pick<ExecutionResourceContext, "inputs" | "acceptOperationScope"> {
 	readonly scope?: ExecutionScope;
 	ordering: number;
@@ -2462,7 +2461,7 @@ export class LinuxProcessReuseBackend {
 		return {
 			ownership: session.ownership,
 			computationDependencies: () => Object.freeze([...session.computations]),
-			executionBindings: () => orderedBindings(session.executionBindings),
+			executionBindings: () => Object.freeze([...session.executionBindings]),
 			unadoptable: () => session.incompleteReasons.size > 0,
 			evidenceBytes: () =>
 				(session.topLevelEvidence ? estimateStructuredBytes(session.topLevelEvidence) : 0) +
@@ -2550,7 +2549,13 @@ export class LinuxProcessReuseBackend {
 					});
 				session.inputs = undefined;
 				session.probes.clear();
-				for (const writer of session.task.ownWriters) session.writers?.delete(writer);
+				// Registration is parent-first. Publication can finish in either order.
+				for (const writer of session.task.ownWriters) {
+					session.writers.delete(writer);
+					if (!writer.binding?.available) continue;
+					session.task.executionBindings.push(writer.binding);
+					for (const child of writer.descendants ?? []) child.binding = undefined;
+				}
 				session.task.ownWriters.length = 0;
 				this.pendingCertificates?.release();
 				if (files && !this.disposal) return this.publishFileInputs(files, session, undefined, take);
@@ -3377,7 +3382,7 @@ export class LinuxProcessReuseBackend {
 							this.recordHit(session.task, acquired, replay.observedMs, !!outlet);
 							recordProcessDependency(session.task, computation, domain?.pid);
 							if (!outlet && binding && this.handoffs.resolveBinding(binding, session.task.scope))
-								session.task.executionBindings.set(writer.order, binding);
+								writer.binding = binding;
 						};
 						const mounted = certificate.result.journal.some((event) =>
 							event.kind === "workspace" && resolveSessionMount(session.mounts, event.path)?.kind !== "workspace");
@@ -4311,11 +4316,7 @@ export class LinuxProcessReuseBackend {
 												outputRoute,
 												producer: session.nestedProducer,
 											});
-										if (binding) {
-											// Keep each result reusable. The enclosing producer can prepare the entire subtree on the next version.
-											for (const child of descendants) session.task.executionBindings.delete(child.order);
-											session.task.executionBindings.set(own.order, binding);
-										}
+										if (binding) own.binding = binding;
 										// A sealed frontier or input seed remains useful even when its result cannot enter history.
 										reusable = transferable;
 										if (reusable) session.preparedResults++;

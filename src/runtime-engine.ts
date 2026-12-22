@@ -182,6 +182,7 @@ class CandidateStore<Output> {
 		]);
 		const result: { entry: Entry<Output>; match: ActionKeyMatch; rebuild: boolean }[] = [];
 		for (const entry of candidates) {
+			if (entry.outcome?.status !== "succeeded" && entry.controller.signal.aborted) continue;
 			const exact = entry.key && actionKeyMatch(entry.key, action);
 			const ready = views?.has(entry);
 			if (exact && !candidateBranch(entry)?.inputsOnly) result.push({ entry, match: exact, rebuild: false });
@@ -345,6 +346,7 @@ export interface LocalExecutionHooks<Output> {
 	servedActor?(backend: string, callID: string): boolean;
 	effect?(key: ActionKey): ActionEffect | undefined;
 	adoptable?(call: ExecutionCall, key: ActionKey): boolean;
+	cacheable?(call: ExecutionCall, key: ActionKey): boolean;
 	/** A prefill owns a reservation for this version. Only its backend retains the result. */
 	prefill?(key: ActionKey): ExecutionOperationBinding | undefined;
 	key(call: ExecutionCall, actor: boolean): Promise<ActionKey | undefined>;
@@ -547,6 +549,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		this.releaseUnreferenced(entry, retire);
 	}
 	private fulfilled(entry: Entry<Output>) {
+		if (entry.partialOnly) this.pool.delete(entry);
 		if (entry.parent || !this.running.has(entry)) return;
 		entry.fulfilled = true;
 		this.releaseUnreferenced(entry);
@@ -755,7 +758,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		if (
 			limits.maxEntries <= 0 ||
 			bytes > limits.maxBytes ||
-			(entry.key && this.hooks.prefill?.(entry.key)) ||
+			(entry.key && (this.hooks.prefill?.(entry.key) || this.hooks.cacheable?.(entry.call, entry.key) === false)) ||
 			(entry.route.reuse === "exclusive_branch" && entry.route.adoptable?.() === false) ||
 			(entry.forkRetirement && branch.commitBase !== "live")
 		) {
@@ -815,15 +818,14 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 							key.resourceRoot || path.isAbsolute(value) ? [path.resolve(key.resourceRoot ?? "", value)] : [],
 						)
 					: []);
-			// Withdraw only the reservation on the superseded version. Existing readers keep their leases.
+			// Keep leases on old work, but never deduplicate a new base against an unproven root.
+			for (const entry of this.running) {
+				if (entry.parent || protectedEntries?.has(entry) || !entry.key) continue;
+				const superseded = paths.length && this.hooks.prefill?.(entry.key)?.change?.(paths) === "direct";
+				if (entry.partialOnly || superseded) this.pool.delete(entry);
+				if (superseded) this.fulfilled(entry);
+			}
 			if (paths.length) {
-				for (const entry of this.running) {
-					if (entry.parent || protectedEntries?.has(entry) || !entry.key) continue;
-					const prefill = this.hooks.prefill?.(entry.key);
-					if (prefill?.change?.(paths) !== "direct") continue;
-					this.pool.delete(entry);
-					this.fulfilled(entry);
-				}
 				this.hooks.writes?.(paths, options.call);
 				for (const entry of [...this.pool.cached]) {
 					if (protectedEntries?.has(entry)) continue;
@@ -880,9 +882,9 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 										if (outputs?.length) void Promise.allSettled(outputs).then(() => this.fulfilled(entry));
 										else entry.fulfilled = true;
 									}
+									if (entry.fulfilled) this.dropFromPool(entry);
 									if (!entry.outcome) {
 										endObservation();
-										this.dropFromPool(entry);
 										settle(entry, {
 											status: "failed",
 											cause: Object.freeze(cause("freshness", "process_provenance_indeterminate", reason)),
@@ -990,7 +992,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		for (const { entry, match, rebuild: missing } of this.pool.lookup(key, includeInputs)) {
 			if (signal.aborted) return;
 			if (skipped?.has(entry) || (delivery && candidateBranch(entry)?.servedTo)) continue;
-			if (phase(entry) === "running" && entry.controller.signal.aborted) continue;
+			if (entry.outcome?.status === "failed") continue;
 			if (phase(entry) === "adopted" && entry.route.reuse === "exclusive_branch") continue;
 			if (entry.parent !== parent) {
 				// A fork inherits the full checkpoint. Only direct delivery can consume a separately proven delta.
@@ -1022,7 +1024,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 						});
 					continue;
 				}
-				if (delivery && entry.outcome?.status !== "failed") {
+				if (delivery) {
 					if (entry.route.reuse === "exclusive_branch" && entry.route.adoptable?.() === false) {
 						if (phase(entry) === "running") {
 							this.dropFromPool(entry);
@@ -1344,9 +1346,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 							// same validation, timeout and lease handling as any other hit.
 							if (this.pool.lookup(key, false).some(({ entry: item }) =>
 								item.parent === base && !seen.has(item) &&
-								(item.outcome?.status === "succeeded" ||
-									(!item.outcome && !item.controller.signal.aborted &&
-										item.route.fingerprint === route.fingerprint)),
+								(item.outcome?.status === "succeeded" || item.route.fingerprint === route.fingerprint),
 							)) {
 								admitted?.();
 								admitted = undefined;

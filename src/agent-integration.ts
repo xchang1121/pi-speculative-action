@@ -826,24 +826,18 @@ function assembleAgentExecutionHost(
 		...(options.actorForkPlanSource ? [options.actorForkPlanSource.source] : []),
 	];
 	const remembered = new Map<string, { key: ActionKey; binding: ExecutionOperationBinding }>();
-	const forgetRemembered = (id: string) => {
-		remembered.delete(id);
-	};
-	const remember = (
-		key: ActionKey | undefined,
-		tool: AgentTool | undefined,
-		bindings: readonly ExecutionOperationBinding[] = [],
-		recordIds?: Set<string>,
-	) => {
-		if (!key || !tool) return;
+	const operationId = (binding: ExecutionOperationBinding) =>
+		JSON.stringify([binding.backend, binding.identity, binding.permissionHash]);
+	const remember = (key: ActionKey | undefined, bindings: readonly ExecutionOperationBinding[] = [], recordIds?: Set<string>) => {
+		if (!key || closed || !currentSettings.prepareObservedOperations) return;
 		for (const binding of bindings) {
 			if (binding.permissionHash !== key.hash || binding.available === false || binding.fed) continue;
-			const id = JSON.stringify([key.hash, binding.identity]);
+			const id = operationId(binding);
 			recordIds?.add(id);
 			remembered.delete(id);
 			remembered.set(id, { key, binding });
 			if (remembered.size > currentSettings.resourceCacheMaxEntries)
-				forgetRemembered(remembered.keys().next().value!);
+				remembered.delete(remembered.keys().next().value!);
 		}
 	};
 	const isExcludedWorkspacePath = (target: string) => {
@@ -904,7 +898,9 @@ function assembleAgentExecutionHost(
 								parentCheckpoint: parent?.checkpoint,
 							},
 						);
-					return service ? service.run(() => measured(call, runFork)) : runFork();
+					const branch = await (service ? service.run(() => measured(call, runFork)) : runFork());
+					remember((action.executionContext as ToolInvocation | undefined)?.operation?.permission ?? action, branch.operations);
+					return branch;
 				},
 				capture: async (call, action, signal) => {
 					const { tool, turnID, binding } = calls.get(call)!;
@@ -972,7 +968,7 @@ function assembleAgentExecutionHost(
 									scope,
 									invoke,
 									(bindings, steps) => {
-										remember(action, tool, bindings, (state.observedBindingIds ??= new Set()));
+										remember(action, bindings, (state.observedBindingIds ??= new Set()));
 										if (steps) observedSteps.push(...steps);
 									},
 									currentSettings.prepareObservedOperations,
@@ -1025,10 +1021,8 @@ function assembleAgentExecutionHost(
 						},
 					};
 				},
-				observed: async (call, key, branch) => {
-					const state = calls.get(call)!;
-					const observedIds = (state.observedBindingIds ??= new Set());
-					remember(key, state.tool, branch?.operations, observedIds);
+				observed: async (call, _key, branch) => {
+					if (branch?.operations?.length) calls.get(call)!.observedBindingIds = new Set(branch.operations.map(operationId));
 				},
 				rejection: (call, rejection) => calls.get(call)?.rejections.push(rejection),
 				event: (call, id, route, status, ms, branch, failure) => {
@@ -1409,7 +1403,7 @@ function assembleAgentExecutionHost(
 		void pending.track(Promise.allSettled(
 			[...remembered].map(async ([id, item]) => {
 				const { key, binding } = item;
-				if (binding.available === false || binding.fed) return forgetRemembered(id);
+				if (binding.available === false || binding.fed) return remembered.delete(id);
 				if (observedBindingIds?.has(id) || admitSignal.aborted) return;
 				const tool = tools.find((t) => t.name === key.tool);
 				if (!tool || stableValueHash(tool.parameters ?? null) !== key.schemaHash) return;
@@ -1436,13 +1430,7 @@ function assembleAgentExecutionHost(
 				calls.set(call, { tool, turnID, binding: { action: op }, rejections: [] });
 				const run = measured(call, () => session.speculate(call, { detached: true, admitSignal }));
 				unreleased.add(run.runID);
-				try {
-					const result = await run.completion;
-					if (remembered.get(id) === item && result.status === "rejected" && result.reason === "process_provenance_indeterminate")
-						forgetRemembered(id);
-				} finally {
-					releaseRun(run.runID);
-				}
+				await run.completion.finally(() => releaseRun(run.runID));
 			}),
 		));
 	};
