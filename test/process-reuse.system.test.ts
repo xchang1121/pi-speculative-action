@@ -18,7 +18,7 @@ import { PI_ACTION_SEMANTICS } from "../src/action-semantics.ts";
 import { loadOutputEvents, sensitivePaths } from "../src/linux-process-effects.ts";
 import { systemHost } from "./agent-system-fixture.ts";
 import { createLinuxProcessBenchmark, textOutput } from "./linux-process-fixture.ts";
-import { executionRecords, observeExecution, summarizeExecutionInterval, traceTail, writesWithin, type ExecutionObservation } from "../src/execution-observer.ts";
+import { executionRecords, observeExecution, selectExecutionSubtree, watchExecutionInputs, traceTail, writesWithin, type ExecutionObservation } from "../src/execution-observer.ts";
 import { disposable, gated } from "./async.ts";
 import { temporaryDirectories } from "./filesystem.ts";
 import { effectCommitFailure } from "../src/execution-world.ts";
@@ -190,15 +190,30 @@ async function consumeObservedProcess(image: string, observed: ExecutionObservat
 		return { published, served: true, output: loadOutputEvents(artifacts, plan.certificate.result.journal) };
 	});
 }
+test("follows pending reads across image boundaries without folding in other intervals", async () => {
+	const { tail, image, begin, finish } = executionTrace();
+	image("/tools/first");
+	finish(begin(257, 0x1021, [-100, 0, 0], ["prefix"]), 3);
+	const start = (await tail.read()).byPid.get(101)!.length;
+	image("/tools/next");
+	const poll = watchExecutionInputs({ pid: 101, start }, []);
+	const pending = begin(257, 0x1021, [-100, 0, 0], ["late"]);
+	finish(begin(257, 0x1021, [-100, 0, 0], ["first"]), 4);
+	finish(begin(257, 0x1021, [-100, 0, 0], ["foreign"], 0, 102), 5, 102);
+	expect(poll(await tail.read()).readPaths).toEqual(new Set(["/work/first"]));
+	finish(pending, 3);
+	expect(poll(await tail.read()).readPaths).toEqual(new Set(["/work/first", "/work/late"]));
+});
+
 test("attributes domain-interned syscalls to each image that uses them", async () => {
 	const { u64, tail, frame, image, exit } = executionTrace();
 	image("/tools/launcher");
 	for (const nr of [10, 329, 70000]) frame(26, nr, u64(nr));
 	image("/tools/child", 102);
-	expect(summarizeExecutionInterval(await tail.read(), { pid: 102, start: 0 }).unsafe).toBe(false);
+	expect((await selectExecutionSubtree(await tail.read(), { pid: 102, start: 0 }))!.unsafe).toBe(false);
 	for (const id of [10, 70000, 70001]) frame(27, id, Buffer.alloc(0), 102);
 	frame(26, 70001, u64(70001)); exit(102);
-	expect(summarizeExecutionInterval(await tail.read(), { pid: 102, start: 0 }).unsafe).toBe(true);
+	expect((await selectExecutionSubtree(await tail.read(), { pid: 102, start: 0 }))!.unsafe).toBe(true);
 	const result = await observeExecution(tail, "/tools/child", "/work", { execution: { pid: 102, start: 0 } });
 	expect(result.complete, result.incompleteReasons.join(",")).toBe(true);
 	expect(result.taints).toContain("unsupported_syscall");
@@ -341,7 +356,7 @@ test("distinguishes adding a sibling from removing and restoring a pathname bind
 	finish(begin(257, 0x1021, [-100, 0, 65], ["foreign"]), 5);
 	const data = Buffer.alloc(70_000, "x");
 	const writing = begin(1, 0x1001, [1, 0, data.length], [], 21, 102);
-	expect(summarizeExecutionInterval(await tail.read(), childInterval).unsafe).toBe(true);
+	expect((await selectExecutionSubtree(await tail.read(), childInterval))!.unsafe).toBe(true);
 	for (let offset = 0; offset < data.length; offset += 4096) frame(21, writing, data.subarray(offset, offset + 4096), 102);
 	finish(writing, data.length, 102); finish(begin(257, 0x1021, [-100, 0, 65], ["owned"], 0, 102), 5, 102); exit(102);
 	const observation = await observeExecution(tail, "/tools/child", "/work", {
@@ -350,7 +365,7 @@ test("distinguishes adding a sibling from removing and restoring a pathname bind
 	});
 	expect(observation.complete, observation.incompleteReasons.join(",")).toBe(true);
 	expect(observation.output).toEqual([{ fd: 1, data }]); expect(observation.written).toEqual(["owned"]);
-	const settled = summarizeExecutionInterval(await tail.read(), childInterval);
+	const settled = (await selectExecutionSubtree(await tail.read(), childInterval))!;
 	expect(settled.unsafe).toBe(false);
 	expect(writesWithin(settled.writes, new Set(["/work/foreign"]), 0, Infinity)).toBe(false);
 	await verifyActorDenial(observation, "unsealed_writes");
@@ -826,19 +841,7 @@ test("observeExecution marks stat on a parent directory after child mutation as 
 		},
 	];
 	const fakeTrace: any = {
-		records: [{ pid: 42, lines: journal }],
-		journal: () => journal,
-		read: async () => ({
-			records: [{ pid: 42, lines: journal }],
-			writes: [],
-			blockingTaints: [],
-			metadataChangedPaths: [],
-			readPaths: new Set(),
-			listedPaths: new Set(),
-			writtenPaths: new Set(),
-			unsafe: false,
-			complete: true,
-		}),
+		read: async () => ({ byPid: new Map([[42, journal]]), parents: new Map(), replaced: new Set() }),
 	};
 	const obs = await observeExecution(fakeTrace, "/bin/sh", root, {
 		execution: { pid: 42, start: 0 },

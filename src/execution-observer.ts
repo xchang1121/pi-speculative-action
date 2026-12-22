@@ -310,7 +310,8 @@ type BinaryRecord = {
 	file?: FileIdentity;
 	second?: FileIdentity;
 	lock?: number;
-	paths?: string[];
+	/** Undefined until interpreted, null when no pathname could be resolved. */
+	paths?: string[] | null;
 	child?: number;
 	childTgid?: number;
 	parentTgid?: number;
@@ -346,7 +347,6 @@ type BinaryRecord = {
 	unsafeRecord?: true;
 	blockingTaint?: readonly [ProvenanceTaint, string];
 };
-type TraceFile = { pid: number; lines: BinaryRecord[] };
 type StatObservation = {
 	readonly digest: Sha256Digest;
 	readonly fields?: readonly FilesystemObservationField[];
@@ -1208,16 +1208,8 @@ export interface TracedWrite {
 	/** True when this write cannot be undone as a self-created ephemeral subtree write. */
 	readonly irrevocable?: true;
 }
-export interface TraceTailIndex {
-	readonly byPid: ReadonlyMap<number, readonly BinaryRecord[]>;
-	readonly parents: ReadonlyMap<number, number>;
-	readonly replaced: ReadonlySet<number>;
-}
 export interface ExecutionSubtreeSelection {
 	readonly snap: TraceTail;
-	readonly byPid: ReadonlyMap<number, readonly BinaryRecord[]>;
-	readonly parents: ReadonlyMap<number, number>;
-	readonly replaced: ReadonlySet<number>;
 	readonly root: { readonly pid: number; readonly start: number };
 	readonly selected: ReadonlyMap<number, number>;
 	readonly ordered: readonly BinaryRecord[];
@@ -1238,9 +1230,9 @@ export interface TraceTail extends AsyncDisposable {
 	readonly readPaths?: ReadonlySet<string>;
 	readonly listedPaths?: ReadonlySet<string>;
 	readonly writtenPaths?: ReadonlySet<string>;
-	readonly records: readonly TraceFile[];
-	readonly index?: TraceTailIndex;
-	journal(pid: number): readonly BinaryRecord[] | undefined;
+	readonly byPid: ReadonlyMap<number, readonly BinaryRecord[]>;
+	readonly parents: ReadonlyMap<number, number>;
+	readonly replaced: ReadonlySet<number>;
 	read(): Promise<TraceTail>;
 }
 const NO_FOLLOW_ENTRY_CALLS = new Set([
@@ -1426,54 +1418,42 @@ function stepEphemeralState(
 function isUnsafePendingRecord(record: BinaryRecord): boolean {
 	return writesFile(record) || unsafeCalls.has(record.name) || record.name === "ioctl";
 }
-export function summarizeExecutionInterval(
-	snap: TraceTail,
-	execution: { readonly pid: number; readonly start: number },
-	acceptedTaints?: readonly ProvenanceTaint[],
-): {
-	readonly writes: readonly TracedWrite[];
-	readonly unsafe: boolean;
-	readonly blockingReason?: string;
-	readonly readPaths?: ReadonlySet<string>;
-} {
-	const writes: TracedWrite[] = [];
-	let unsafe = false;
+/** Follow completed reads in one running interval. Unfinished records keep their own place until resolved. */
+export function watchExecutionInputs(root: { pid: number; start: number }, accepted: readonly ProvenanceTaint[]) {
+	const positions = new Map([[root.pid, root.start]]);
+	const pending = new Set<BinaryRecord>();
+	const readPaths = new Set<string>();
+	let version: number | undefined;
 	let blockingReason: string | undefined;
-	let readPaths: Set<string> | undefined;
-	const { byPid } = readTailIndex(snap);
-	const selected = new Map([[execution.pid, execution.start]]);
-	for (const [pid, start] of selected) {
-		const lines = byPid.get(pid);
-		if (!lines) continue;
-		for (let i = start; i < lines.length; i++) {
-			const record = lines[i]!;
-			if (record.child && !selected.has(record.child)) selected.set(record.child, 0);
-			if (record.pending) {
-				if (isUnsafePendingRecord(record)) unsafe = true;
-				continue;
-			}
-			if (record.unsafeRecord) unsafe = true;
-			if (record.tracedWrite) writes.push(record.tracedWrite);
-			if (!acceptedTaints || record.broker) continue;
-			if (!blockingReason && record.blockingTaint && !acceptedTaints.includes(record.blockingTaint[0])) {
-				blockingReason = `taint:${record.blockingTaint[1]}`;
-			}
-			if (
-				record.result !== undefined &&
-				record.result >= 0 &&
-				record.paths?.length &&
-				(isOpen(record.name) ||
-					isExec(record.name) ||
-					isStat(record.name) ||
-					record.name === "getdents" ||
-					record.name === "getdents64")
-			) {
-				readPaths ??= new Set();
+	const consume = (record: BinaryRecord) => {
+		if (record.child && !positions.has(record.child)) positions.set(record.child, 0);
+		if (record.paths === undefined || record.pending) pending.add(record);
+		else if (!record.broker) {
+			if (record.blockingTaint && !accepted.includes(record.blockingTaint[0]))
+				blockingReason ??= `taint:${record.blockingTaint[1]}`;
+			if (record.result !== undefined && record.result >= 0 && record.paths?.length &&
+				(isOpen(record.name) || isExec(record.name) || isStat(record.name) ||
+					record.name === "getdents" || record.name === "getdents64"))
 				for (const target of record.paths) readPaths.add(target);
+		}
+	};
+	return (snap: TraceTail) => {
+		if (snap.version !== version) {
+			version = snap.version;
+			for (const record of pending) {
+				if (record.pending || record.paths === undefined) continue;
+				pending.delete(record);
+				consume(record);
+			}
+			for (const [pid, start] of positions) {
+				const lines = snap.byPid.get(pid);
+				if (!lines || start >= lines.length) continue;
+				for (let i = start; i < lines.length; i++) consume(lines[i]!);
+				positions.set(pid, lines.length);
 			}
 		}
-	}
-	return { writes, unsafe, ...(blockingReason ? { blockingReason } : {}), ...(readPaths ? { readPaths } : {}) };
+		return { readPaths, blockingReason };
+	};
 }
 export function traceTail(
 	source: ReturnType<typeof executionRecords>,
@@ -1599,7 +1579,7 @@ export function traceTail(
 			const resolvedSock = lookupPath(record.socket, current.value);
 			if (resolvedSock) record.socket = resolvedSock;
 		}
-		record.paths = paths(record, current.value);
+		record.paths = paths(record, current.value) ?? null;
 		if (record.child) cwds.set(record.child, record.sharedFS ? current : { ...current });
 		const ok = record.result !== undefined && record.result >= 0;
 		const resolvedCanonicalPath = (expectedKey?: string): string | undefined => {
@@ -1902,13 +1882,7 @@ export function traceTail(
 		get unsafe() {
 			return unsafe || [...pending].some(isUnsafePendingRecord);
 		},
-		get records() {
-			return [...files].map(([pid, lines]) => ({ pid, lines }));
-		},
-		index: { byPid: files, parents, replaced },
-		journal(pid) {
-			return files.get(pid);
-		},
+		byPid: files, parents, replaced,
 		read() {
 			if (!reading) {
 				const current = advance().finally(() => {
@@ -2010,20 +1984,6 @@ const EPHEMERAL_RENAME_CALLS = new Set(["rename", "renameat", "renameat2"]);
 function isIgnoredDeviceTarget(target: string, stableDevices: readonly string[]): boolean {
 	return stableDevices.includes(target) || /^\/(?:dev\/fd|proc\/(?:self|thread-self|\d+)\/fd)\/\d+$/.test(target);
 }
-function readTailIndex(snap: TraceTail): TraceTailIndex {
-	if (snap.index) return snap.index;
-	const parents = new Map<number, number>();
-	const replaced = new Set<number>();
-	const byPid = new Map(snap.records.map((file) => [file.pid, file.lines]));
-	for (const file of snap.records) {
-		for (const record of file.lines) {
-			if (record.child) parents.set(record.child, file.pid);
-			if (record.name === "image" && record.previous && record.previous !== record.pid)
-				replaced.add(record.previous);
-		}
-	}
-	return { byPid, parents, replaced };
-}
 function resolveExecutionRoot(
 	byPid: ReadonlyMap<number, readonly BinaryRecord[]>,
 	parents: ReadonlyMap<number, number>,
@@ -2054,9 +2014,8 @@ export async function selectExecutionSubtree(
 	snap: TraceTail,
 	root: { readonly pid: number; readonly start: number },
 	signal?: AbortSignal,
-	index?: TraceTailIndex,
 ): Promise<ExecutionSubtreeSelection | undefined> {
-	const { byPid, parents, replaced } = index ?? readTailIndex(snap);
+	const { byPid, replaced } = snap;
 	if (!byPid.has(root.pid)) return undefined;
 	const slice = createEventLoopSlice(signal);
 	const selected = new Map([[root.pid, root.start]]);
@@ -2082,7 +2041,7 @@ export async function selectExecutionSubtree(
 	if (ordered.length > 1) ordered.sort((a, b) => a.order - b.order);
 	const writes: TracedWrite[] = [];
 	for (const record of ordered) if (!record.pending && record.tracedWrite) writes.push(record.tracedWrite);
-	return { snap, byPid, parents, replaced, root, selected, ordered, incompleteProcesses, writes, unsafe };
+	return { snap, root, selected, ordered, incompleteProcesses, writes, unsafe };
 }
 /**
  * Prove whether every non-device write in an execution subtree only touched paths that were
@@ -2097,8 +2056,7 @@ export async function findEphemeralSubtreeWrites(
 	pathFilter?: (target: string) => boolean,
 	preselected?: ExecutionSubtreeSelection,
 ): Promise<Set<string> | undefined> {
-	const byPid = preselected?.byPid ?? snap.index?.byPid;
-	if (!byPid) return undefined;
+	const { byPid } = snap;
 	const slice = createEventLoopSlice(signal);
 	let selected: ReadonlyMap<number, number>;
 	let ordered: readonly BinaryRecord[];
@@ -2194,12 +2152,10 @@ export async function observeExecution(
 ): Promise<ExecutionObservation> {
 	const preselected = options.subtree;
 	const snap = preselected ? preselected.snap : await source.read();
-	const index = preselected
-		? { byPid: preselected.byPid, parents: preselected.parents, replaced: preselected.replaced }
-		: readTailIndex(snap);
+	const { byPid, parents } = snap;
 	const target = options.launchPath ?? path.posix.resolve(cwd, executable);
-	const root = options.execution ?? resolveExecutionRoot(index.byPid, index.parents, target);
-	if (!root || !index.byPid.has(root.pid))
+	const root = options.execution ?? resolveExecutionRoot(byPid, parents, target);
+	if (!root || !byPid.has(root.pid))
 		return {
 			complete: false,
 			paths: [],
@@ -2210,9 +2166,9 @@ export async function observeExecution(
 	const view =
 		preselected && preselected.root.pid === root.pid && preselected.root.start === root.start
 			? preselected
-			: (await selectExecutionSubtree(snap, root, undefined, index))!;
+			: (await selectExecutionSubtree(snap, root))!;
 	const slice = createEventLoopSlice();
-	const { byPid, selected, ordered } = view;
+	const { selected, ordered } = view;
 	const incomplete = new Set<string>(options.previewBytes === undefined ? [] : ["preview_only"]);
 	for (const reason of view.incompleteProcesses) incomplete.add(reason);
 	const taints = new Set<ProvenanceTaint>(["clock", "random"]);

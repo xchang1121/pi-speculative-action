@@ -224,7 +224,7 @@ import {
 	mergeObservedResolution,
 	observeExecution,
 	selectExecutionSubtree,
-	summarizeExecutionInterval,
+	watchExecutionInputs,
 	traceTail,
 	UTSNAME_BYTES,
 	workspaceOperand,
@@ -2006,7 +2006,7 @@ export class LinuxProcessReuseBackend {
 							await yieldToForeground();
 							if (publishSignal.aborted || replayed.has(entry.pid)) return undefined;
 							try {
-								const events = snapshotTrace.journal(entry.pid);
+								const events = snapshotTrace.byPid.get(entry.pid);
 								const endpoints = entry.image.context.outputEndpoints;
 								if (!events || !endpoints.every((name) => name === "/dev/null" || /^(socket|pipe):\[\d+\]$/.test(name)))
 									return undefined;
@@ -3228,7 +3228,7 @@ export class LinuxProcessReuseBackend {
 			}
 			const resumed = Promise.withResolvers<void>();
 			const exited = Promise.withResolvers<number>();
-			const start = (await source.read()).journal(held.pid)?.length;
+			const start = (await source.read()).byPid.get(held.pid)?.length;
 			if (start === undefined) return native;
 			const domain: DomainExecution = {
 				channel: owner.channel,
@@ -3256,7 +3256,7 @@ export class LinuxProcessReuseBackend {
 						kind: "continue",
 						observeCompletion: async (_, clock) => {
 							try {
-								const events = (await source.read()).journal(held.pid);
+								const events = (await source.read()).byPid.get(held.pid);
 								const status = events?.findLast((event) => event.name === "terminated")?.result;
 								if (!clock || status === undefined) throw new Error("process_exit_unproven");
 								exited.resolve(status);
@@ -3571,18 +3571,14 @@ export class LinuxProcessReuseBackend {
 						let stickyVerdict: LiveAdoptabilityResult | undefined;
 						let lastHostChangeEpoch = -1;
 						const changedWorkspacePaths = new Set<string>();
-						let lastChildTailVersion = -1;
-						let cachedChildSummary: ReturnType<typeof summarizeExecutionInterval> | undefined;
+						let observeInputs: ReturnType<typeof watchExecutionInputs> | undefined;
 						const runProbeBody: (prefetchedSnap?: TraceTail) => Promise<LiveAdoptabilityResult | undefined> = domain
 							? async (prefetchedSnap?: TraceTail) => {
 									const snap = prefetchedSnap === tail ? prefetchedSnap : await tail.read();
 									if (probeStopped || session.signal.aborted || work.signal.aborted) return undefined;
-									if (snap.version !== lastChildTailVersion) {
-										lastChildTailVersion = snap.version;
-										cachedChildSummary = summarizeExecutionInterval(snap, domain.execution, acceptedReplayTaints());
-										if (cachedChildSummary.blockingReason)
-											return (stickyVerdict = { reason: cachedChildSummary.blockingReason });
-									}
+									observeInputs ??= watchExecutionInputs(domain.execution, acceptedReplayTaints());
+									const { blockingReason, readPaths } = observeInputs(snap);
+									if (blockingReason) return (stickyVerdict = { reason: blockingReason });
 									const changes = session.workspace.sourceChanges?.({
 										includeExcluded: true,
 										...(lastHostChangeEpoch >= 0 ? { afterEpoch: lastHostChangeEpoch } : {}),
@@ -3594,8 +3590,8 @@ export class LinuxProcessReuseBackend {
 										for (const changed of changedWorkspacePaths) {
 											const phys = session.projection.toPhysical(changed);
 											if (
-												cachedChildSummary?.readPaths?.has(changed) ||
-												(phys && cachedChildSummary?.readPaths?.has(phys)) ||
+												readPaths.has(changed) ||
+												(phys && readPaths.has(phys)) ||
 												session.committedReplayedMetaByPath
 													.get(changed)
 													?.some((e) => e.pid === domain.pid || e.ancestors?.includes(domain.pid))
@@ -4467,7 +4463,7 @@ export class LinuxProcessReuseBackend {
 										for (const line of observedSubtree.ordered)
 											if (!session.fileEvidence.has(line)) session.fileEvidence.set(line, own);
 									} else {
-										const journals = tail.index ? tail.index.byPid.values() : tail.records.map((file) => file.lines);
+										const journals = tail.byPid.values();
 										for (const lines of journals)
 											for (const line of lines)
 												if (!session.fileEvidence.has(line)) session.fileEvidence.set(line, own);
