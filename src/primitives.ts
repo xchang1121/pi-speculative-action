@@ -745,10 +745,6 @@ export function isForegroundPriority(): boolean {
 	return store?.active === true || (store?.promoted?.count ?? 0) > 0;
 }
 
-export function hasForegroundWork(): boolean {
-	return foregroundActive > 0 && !isForegroundPriority();
-}
-
 function awaitWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
 	if (!signal) return promise;
 	if (signal.aborted) return Promise.reject(signal.reason);
@@ -854,22 +850,23 @@ export function waitForForegroundDrain(signal?: AbortSignal): Promise<void> {
 	return yieldBackgroundSlice(signal);
 }
 
-/** Pause detached fire-and-forget background work until no foreground Actor critical path is active. */
-export function waitForForegroundIdle(signal?: AbortSignal): Promise<void> {
-	if (isForegroundPriority() || foregroundActive === 0) return Promise.resolve();
+/** Yield detached work until idle, promoted by a join, or explicitly needed for delivery or drain. */
+export function waitForForegroundIdle(signal?: AbortSignal, demand?: AbortSignal): Promise<void> {
 	if (signal?.aborted) return Promise.reject(signal.reason);
+	if (foregroundActive === 0 || demand?.aborted || isForegroundPriority()) return Promise.resolve();
+	const promoted = foregroundContext.getStore()?.promoted;
+	const wake = signal && demand ? AbortSignal.any([signal, demand]) : signal ?? demand;
 	return new Promise<void>((resolve, reject) => {
 		const done = () => {
 			foregroundIdleWaiters.delete(done);
-			signal?.removeEventListener("abort", onAbort);
-			resolve();
-		};
-		const onAbort = () => {
-			foregroundIdleWaiters.delete(done);
-			reject(signal!.reason);
+			promoted?.waiters.delete(done);
+			wake?.removeEventListener("abort", done);
+			if (signal?.aborted) reject(signal.reason);
+			else resolve();
 		};
 		foregroundIdleWaiters.add(done);
-		signal?.addEventListener("abort", onAbort, { once: true });
+		promoted?.waiters.add(done);
+		wake?.addEventListener("abort", done, { once: true });
 	});
 }
 

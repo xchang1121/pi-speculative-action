@@ -127,7 +127,6 @@ import {
 	sha256Digest,
 	slash,
 	speculativeTempDir,
-	hasForegroundWork,
 	isForegroundPriority,
 	runDetachedBackground,
 	stableEqual,
@@ -977,52 +976,6 @@ export class LinuxProcessReuseBackend {
 	private readonly replayWorkspace: WorkspaceSandboxService;
 	private disposal?: Promise<void>;
 	private producers = 0;
-	private readonly boostedSessions = new Set<object>();
-	private readonly backgroundTurnWaiters = new Set<() => void>();
-	private wakeBackgroundTurns(): void {
-		for (const wake of [...this.backgroundTurnWaiters]) wake();
-	}
-	private async waitForBackgroundTurn(
-		session: {
-			readonly activeHandoffWaiters: number;
-			readonly draining: boolean;
-		},
-		signal?: AbortSignal,
-	): Promise<void> {
-		while (
-			!signal?.aborted &&
-			!session.draining &&
-			!isForegroundPriority() &&
-			session.activeHandoffWaiters === 0 &&
-			(this.boostedSessions.size > 0 || hasForegroundWork())
-		) {
-			const raceCtrl = new AbortController();
-			const onSignalAbort = () => raceCtrl.abort(signal?.reason);
-			signal?.addEventListener("abort", onSignalAbort, { once: true });
-			let wakeDone: (() => void) | undefined;
-			try {
-				const turnWake = new Promise<void>((resolve) => {
-					wakeDone = () => {
-						this.backgroundTurnWaiters.delete(wakeDone!);
-						resolve();
-					};
-					this.backgroundTurnWaiters.add(wakeDone);
-				});
-				const otherWake =
-					this.boostedSessions.size === 0 && hasForegroundWork()
-						? waitForForegroundIdle(raceCtrl.signal).catch(() => undefined)
-						: new Promise<void>((resolve) => {
-								if (raceCtrl.signal.aborted) resolve();
-								else raceCtrl.signal.addEventListener("abort", () => resolve(), { once: true });
-							});
-				await Promise.race([turnWake, otherWake]);
-			} finally {
-				raceCtrl.abort();
-				if (wakeDone) this.backgroundTurnWaiters.delete(wakeDone);
-				signal?.removeEventListener("abort", onSignalAbort);
-			}
-		}
-	}
 	constructor(options: LinuxProcessBackendOptions) {
 		this.configuration.bind(this);
 		this.options = {
@@ -1261,14 +1214,6 @@ export class LinuxProcessReuseBackend {
 	/** Actor-path counters, excluding child reuse performed inside speculative worlds. */
 	actorMetrics(): LinuxProcessReuseMetrics {
 		return Object.freeze({ ...this.actorCounters });
-	}
-	private async waitForActorPublicationTurn(signal: AbortSignal, demand = this.publicationDemand.signal): Promise<void> {
-		if (demand.aborted) return;
-		try {
-			await waitForForegroundIdle(AbortSignal.any([signal, demand]));
-		} catch (error) {
-			if (!demand.aborted || signal.aborted) throw error;
-		}
 	}
 	/** Wait for any off-critical-path Actor provenance publications to settle. */
 	async flushActorPublications(signal?: AbortSignal): Promise<void> {
@@ -1910,7 +1855,7 @@ export class LinuxProcessReuseBackend {
 			}
 			const activeTrace = trace;
 			const demand = AbortSignal.any([pubGate.signal, this.publicationDemand.signal]);
-			const yieldToForeground = () => this.waitForActorPublicationTurn(publishSignal, demand);
+			const yieldToForeground = () => waitForForegroundIdle(publishSignal, demand);
 			const finishObservation = async () => {
 			await yieldToForeground();
 			if (publishSignal.aborted || (!recordedChildren.length && !canAdopt && !files)) return;
@@ -2444,7 +2389,7 @@ export class LinuxProcessReuseBackend {
 				const publishSignal = this.actorPublicationController.signal;
 				void this.actorPublications.track(
 					runDetachedBackground(() =>
-						this.waitForActorPublicationTurn(publishSignal)
+						waitForForegroundIdle(publishSignal, this.publicationDemand.signal)
 							.then(() => TimelineInterval.outside(() => owned.publish(undefined, publishSignal).catch(() => 0)))
 							.then((count) => {
 								if (count > 0) this.add(session, "fileInputsPublished", count);
@@ -2469,7 +2414,7 @@ export class LinuxProcessReuseBackend {
 				const publishSignal = this.actorPublicationController.signal;
 				void this.actorPublications.track(
 					runDetachedBackground(() =>
-						this.waitForActorPublicationTurn(publishSignal)
+						waitForForegroundIdle(publishSignal, this.publicationDemand.signal)
 							.then(async () => {
 								let publishedAny = false;
 								await this.store.withPublication(async () => {
@@ -2491,6 +2436,11 @@ export class LinuxProcessReuseBackend {
 					),
 				);
 			};
+			const drain = () => {
+				session.demand?.abort();
+				session.demand = undefined;
+				return session.lifecycle.drain();
+			};
 			const seal = (_changes: readonly SandboxWorkspaceChange[] = []) => {
 				if (phase.kind === "closed") return Promise.reject(new Error("Linux process session is closed"));
 				if (phase.kind !== "sealing") {
@@ -2498,9 +2448,7 @@ export class LinuxProcessReuseBackend {
 						kind: "sealing",
 						promise: this.withProducer(() =>
 							withRetainedFilesystemReadView(async () => {
-								session.draining = true;
-								this.wakeBackgroundTurns();
-								await session.lifecycle.drain();
+								await drain();
 								try {
 									session.signal.throwIfAborted();
 									return await this.sealSessionEvidence(session);
@@ -2632,9 +2580,7 @@ export class LinuxProcessReuseBackend {
 							} else if (phase.kind === "sealing") {
 								await phase.promise.catch(() => undefined);
 							} else {
-								session.draining = true;
-								this.wakeBackgroundTurns();
-								await session.lifecycle.drain();
+								await drain();
 								if (!this.disposal) {
 									publishPendingCertificates();
 									if (session.inputs) publishBackgroundInputs(session.inputs);
@@ -2647,8 +2593,6 @@ export class LinuxProcessReuseBackend {
 							phase = { kind: "closed" };
 							session.probes.clear();
 							session.onConsumerRefsHandler = undefined;
-							session.domainBoosted = false;
-							if (this.boostedSessions.delete(session)) this.wakeBackgroundTurns();
 							try {
 								await session.resources.dispose();
 							} finally {
@@ -2909,11 +2853,8 @@ export class LinuxProcessReuseBackend {
 			onProcessTiming: input.onProcessTiming,
 			probes: new SessionProbes(),
 			onActorWait: input.onActorWait,
-			handoffConsumerRefs: 0,
-			activeHandoffWaiters: 0,
-			boostedHandoffWaiters: 0,
+			demand: new AbortController() as AbortController | undefined,
 			domainBoosted: false,
-			draining: false,
 			onConsumerRefsHandler: undefined as ((count: number, activeWaiters: number, boostedWaiters: number) => void) | undefined,
 			resolveExternalReleased,
 			// Concurrent writers retain their live trace or settled writes for ownership attribution.
@@ -2970,22 +2911,15 @@ export class LinuxProcessReuseBackend {
 		>,
 		externalReleased: Promise<void>,
 	): void {
-		const syncDomainPriority = () => {
-			const shouldBoost = session.boostedHandoffWaiters > 0;
-			if (shouldBoost === session.domainBoosted) return;
-			session.domainBoosted = shouldBoost;
-			if (session.domain && !session.domain.closed) session.domain.priority?.(shouldBoost);
-			if (shouldBoost) this.boostedSessions.add(session);
-			else this.boostedSessions.delete(session);
-			this.wakeBackgroundTurns();
-		};
 		const onConsumerRefs = callbacks.onConsumerRefs;
-		const onConsumerRefsHandler = (count: number, activeWaiters: number, boostedWaiters: number) => {
-			session.handoffConsumerRefs = count;
-			session.activeHandoffWaiters = activeWaiters;
-			session.boostedHandoffWaiters = boostedWaiters;
-			syncDomainPriority();
-			if (activeWaiters > 0 || boostedWaiters > 0) this.wakeBackgroundTurns();
+		const onConsumerRefsHandler = (count: number, waiting: number, boosted: number) => {
+			if (waiting > 0) session.demand?.abort();
+			else if (session.demand?.signal.aborted) session.demand = new AbortController();
+			const priority = boosted > 0;
+			if (session.domainBoosted !== priority) {
+				session.domainBoosted = priority;
+				if (session.domain && !session.domain.closed) session.domain.priority?.(priority);
+			}
 			onConsumerRefs?.(count);
 		};
 		session.onConsumerRefsHandler = onConsumerRefsHandler;
@@ -3326,7 +3260,7 @@ export class LinuxProcessReuseBackend {
 						scope: session.scope,
 						join: isStable,
 						onRetryAfterDelivery: outlet ? session.onRetryAfterDelivery : undefined,
-						boostedWait: () => session.boostedHandoffWaiters > 0 || isForegroundPriority(),
+						boostedWait: () => session.domainBoosted || isForegroundPriority(),
 						producer: {
 							ownership: session.ownership,
 							executablePath,
@@ -4112,7 +4046,7 @@ export class LinuxProcessReuseBackend {
 						releaseRunning();
 						checkAborted();
 						await waitForForegroundDrain(drainSignal);
-						await this.waitForBackgroundTurn(session, drainSignal);
+						if (session.demand) await waitForForegroundIdle(drainSignal, session.demand.signal);
 						checkAborted();
 						try {
 							transactionFinishing = true;
@@ -4401,7 +4335,7 @@ export class LinuxProcessReuseBackend {
 							} else {
 							checkAborted();
 							await waitForForegroundDrain(work.signal);
-							await this.waitForBackgroundTurn(session, work.signal);
+							if (session.demand) await waitForForegroundIdle(work.signal, session.demand.signal);
 							checkAborted();
 							const evidence = await captureDependencies(
 								{

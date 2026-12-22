@@ -25,6 +25,7 @@ import { resolvePiToolInvocation } from "../src/pi-tool-invocation.ts";
 import {
 	createPromotableTask,
 	resourceBudgetError,
+	waitForForegroundIdle,
 	waitForForegroundDrain,
 	withForegroundPriority,
 	withoutForegroundPriority,
@@ -807,6 +808,18 @@ test("exclusive_branch skips in-flight unbounded runs without aborting producers
 		gates.transient.release();
 		await session.close();
 	}
+});
+test("joining an already parked producer wakes only that producer during foreground work", async () => {
+	let unrelatedFinished = false;
+	const unrelated = await withForegroundPriority(async () => {
+		const background = createPromotableTask(() => waitForForegroundIdle().then(() => { unrelatedFinished = true; }));
+		const needed = createPromotableTask(() => waitForForegroundIdle());
+		await needed.join();
+		expect(unrelatedFinished).toBe(false);
+		return background;
+	});
+	await unrelated.promise;
+	expect(unrelatedFinished).toBe(true);
 });
 test("foreground joining a background promotable task inherits priority without deadlocking on waitForForegroundDrain", async () => {
 	const started = gated();
