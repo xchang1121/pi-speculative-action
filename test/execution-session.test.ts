@@ -376,6 +376,31 @@ test("independent effects can commit out of order without exposing their pending
 	expect(f.actors.at(-1)?.settlement.provider).toMatchObject({ origin: "preview" });
 	await f.finish(true);
 });
+test("retiring a checkpoint preserves the complete workspace of its existing descendants", async () => {
+	const cwd = await directories.create();
+	await using sandbox = disposable(new WorkspaceSandboxService());
+	const world = sandbox.createExecutionWorld().speculation;
+	const fork = async (call: ExecutionCall, parent?: WorldBranch<ToolSettlement>) => {
+		const { tool: toolName, input: args } = call;
+		const action = PI_ACTION_SEMANTICS.buildKey(toolName, args, cwd, "stock", {
+			fingerprint: "stock", context: resolvePiToolInvocation(toolName, args, { cwd, environment: {} }),
+		})!;
+		return world.execute({
+			action, cwd, callID: toolName + args.path, signal: new AbortController().signal, parentCheckpoint: parent?.checkpoint,
+			tool: toolName === "read" ? createReadTool(cwd) : createWriteTool(cwd), toolName, args,
+		});
+	};
+	const write = (name: string) => ({ tool: "write", input: { path: name, content: name } });
+	for (const name of ["A", "B", "C"]) await writeFile(path.join(cwd, name), "before");
+	await using a = disposable(await fork(write("A")));
+	await using b = disposable(await fork(write("B"), a));
+	await using c = disposable(await fork(write("C"), b));
+	b.retireCheckpoint!();
+	expect(sandbox.acceptsCheckpoint(b.checkpoint!, cwd)).toBe(false);
+	await using result = disposable(await fork(read("A"), c));
+	expect(result.output).toMatchObject({ result: { content: [fauxText("A")] } });
+	expect(await readFile(path.join(cwd, "A"), "utf8")).toBe("before");
+});
 test("after reads private writes; only a proved Actor adoption exposes their effects", async () => {
 	const cwd = await directories.create();
 	const readTool = createReadTool(cwd);

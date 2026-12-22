@@ -789,7 +789,7 @@ export type WorldBranch<Output> = WorldOutput<Output> & {
 	readonly operations?: readonly ExecutionOperationBinding[];
 	readonly computationDependencies?: readonly TimelineDependency[];
 	readonly checkpoint?: WorldCheckpoint;
-	/** Drop checkpoint ancestry once this branch can no longer seed new forks; live delivery remains intact. */
+	/** Revoke new forks from this checkpoint. Existing descendants and live delivery keep their own leases. */
 	readonly retireCheckpoint?: () => void;
 	/** A complete effect proof against live inputs, independent of any uncommitted checkpoint ancestors. */
 	readonly commitBase?: "live";

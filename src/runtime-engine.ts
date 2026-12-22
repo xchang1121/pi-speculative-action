@@ -252,7 +252,7 @@ interface Entry<Output> {
 	outcome?: Outcome<Output>;
 	retired?: "adopted" | "removed";
 	fulfilled?: boolean;
-	unforkable?: boolean;
+	forkRetirement?: "pending" | "retired";
 	committing?: boolean;
 	parent?: Entry<Output>;
 	children?: Set<Entry<Output>>;
@@ -468,6 +468,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 	private disposeBranch(entry: Entry<Output>) {
 		if (entry.disposed) return Promise.resolve();
 		entry.disposed = true;
+		this.retireCheckpoint(entry);
 		this.pool.charge(entry, -entry.estimatedBytes);
 		return this.lifetime.release(candidateBranch(entry));
 	}
@@ -475,11 +476,13 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		return this.pool.cached.has(entry) && (!entry.parent || this.pool.cached.has(entry.parent));
 	}
 	private canFork(entry: Entry<Output>) {
-		return phase(entry) === "settled" && !entry.unforkable;
+		return phase(entry) === "settled" && !entry.forkRetirement;
 	}
-	private retireForkable(entry: Entry<Output>) {
-		entry.unforkable = true;
-		if (!entry.pins) candidateBranch(entry)?.retireCheckpoint?.();
+	private retireCheckpoint(entry: Entry<Output>) {
+		if (entry.forkRetirement === "retired") return;
+		const branch = candidateBranch(entry);
+		entry.forkRetirement = entry.pins || !branch ? "pending" : "retired";
+		if (entry.forkRetirement === "retired") branch?.retireCheckpoint?.();
 	}
 	private link(entry: Entry<Output>, parent?: Entry<Output>) {
 		entry.parent?.children?.delete(entry);
@@ -492,7 +495,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		if (phase(entry) === "adopted") return;
 		const queue = [...(entry.children ?? [])];
 		for (const child of queue) {
-			this.retireForkable(child);
+			this.retireCheckpoint(child);
 			const branch = candidateBranch(child);
 			if (branch && branch.commitBase !== "live") {
 				this.link(child, undefined);
@@ -536,7 +539,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 	}
 	private unpin(entry: Entry<Output>, retire = false) {
 		if (--entry.pins === 0) {
-			if (entry.unforkable) candidateBranch(entry)?.retireCheckpoint?.();
+			if (entry.forkRetirement) this.retireCheckpoint(entry);
 			if (phase(entry) === "adopted") return this.disposeBranch(entry);
 		}
 		this.releaseUnreferenced(entry, retire);
@@ -742,16 +745,16 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			executionMs: finiteValue(execution.completedAt - execution.startedAt),
 		});
 		const orphaned = Boolean(entry.parent && !this.pool.cached.has(entry.parent));
-		if (entry.unforkable || (orphaned && branch.commitBase === "live")) {
+		if (entry.forkRetirement || (orphaned && branch.commitBase === "live")) {
 			if (branch.commitBase !== "live" || orphaned) this.link(entry, undefined);
-			this.retireForkable(entry);
+			this.retireCheckpoint(entry);
 		}
 		if (
 			limits.maxEntries <= 0 ||
 			bytes > limits.maxBytes ||
 			(entry.key && this.hooks.cacheable?.(entry.call, entry.key) === false) ||
 			(entry.route.reuse === "exclusive_branch" && entry.route.adoptable?.() === false) ||
-			(entry.unforkable && branch.commitBase !== "live")
+			(entry.forkRetirement && branch.commitBase !== "live")
 		) {
 			this.evictFromPool(entry);
 			return;

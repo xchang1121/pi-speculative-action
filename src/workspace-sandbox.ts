@@ -147,6 +147,7 @@ import {
 	isNormalizedAbsolutePosix,
 	isSafeCount,
 	relativeFilesystemPath,
+	releaseOnce,
 	sha256Digest,
 	slash,
 	speculativeTempDir,
@@ -1950,6 +1951,52 @@ async function readThinkfsBaselineFile(
 		return state && settled ? { ...state, settled } : state;
 	});
 }
+function workspaceMapping(data: SandboxWorkspaceObservation, stat: FilesystemObservationEvidence) {
+	return data.metadata && "lookupMapping" in data.metadata
+	? data.metadata.lookupMapping(stat)
+	: data.metadata?.mappings.get(`${stat.dev}:${stat.ino}`);
+}
+// Compare recorded effects in exactly the metadata view observed by a process.
+function projectedMetadata(
+	data: SandboxWorkspaceObservation,
+	stat: FilesystemObservationEvidence,
+	row: ReturnType<typeof workspaceMapping>,
+): FilesystemObservationEvidence {
+	if (!row) return { ...stat, dev: data.sourceDevice };
+	const [physical, source, atimePolicy] = row;
+	const links = source.nlink + stat.nlink - physical.nlink;
+	const unchanged =
+		stat.size === physical.size && stat.mtimeNs === physical.mtimeNs && stat.ctimeNs === physical.ctimeNs;
+	// Copying gives an object a new ctime, which can spuriously trigger relatime on its first read.
+	const copiedAccess =
+		unchanged &&
+		stat.atimeNs > physical.atimeNs &&
+		(atimePolicy === 1 ||
+			(atimePolicy === 2 &&
+				source.atimeNs > source.mtimeNs &&
+				source.atimeNs > source.ctimeNs &&
+				stat.atimeNs / NS_PER_SECOND_BIGINT - source.atimeNs / NS_PER_SECOND_BIGINT < RELATIME_DAY_SECONDS));
+	return {
+		dev: data.sourceDevice,
+		ino: source.ino,
+		mode: stat.mode === physical.mode ? source.mode : stat.mode,
+		nlink: links < 0n ? 0n : links,
+		uid: stat.uid === physical.uid ? source.uid : stat.uid,
+		gid: stat.gid === physical.gid ? source.gid : stat.gid,
+		rdev: stat.rdev === physical.rdev ? source.rdev : stat.rdev,
+		size: stat.size === physical.size ? source.size : stat.size,
+		blksize: stat.blksize === physical.blksize ? source.blksize : stat.blksize,
+		blocks: stat.blocks === physical.blocks && unchanged ? source.blocks : stat.blocks,
+		atimeNs:
+			stat.atimeNs === physical.atimeNs ||
+			copiedAccess ||
+			(unchanged && stat.atimeNs < physical.atimeNs)
+				? source.atimeNs
+				: stat.atimeNs,
+		mtimeNs: stat.mtimeNs === physical.mtimeNs ? source.mtimeNs : stat.mtimeNs,
+		ctimeNs: stat.ctimeNs === physical.ctimeNs ? source.ctimeNs : stat.ctimeNs,
+	};
+}
 function createWorkspaceObservation(
 	data: SandboxWorkspaceObservation,
 	sourceChanges: (options?: { readonly includeExcluded?: boolean; readonly afterEpoch?: number }) => ResourceChangeSet,
@@ -2113,54 +2160,13 @@ function createWorkspaceObservation(
 		observationExcludes: speculativeConfig().filesystem.excludes,
 		metadataImage: data.metadata?.image,
 		metadataMounts: data.metadata?.mounts,
-		projectMetadata: (stat: FilesystemObservationEvidence, physicalPath?: string): FilesystemObservationEvidence => {
-			const row =
-				(data.metadata && "lookupMapping" in data.metadata
-					? data.metadata.lookupMapping(stat)
-					: data.metadata?.mappings.get(`${stat.dev}:${stat.ino}`)) ??
-				resolveExcludedRow(stat, physicalPath);
-			if (!row) return { ...stat, dev: data.sourceDevice };
-			const [physical, source, atimePolicy] = row;
-			const links = source.nlink + stat.nlink - physical.nlink;
-			const unchanged =
-				stat.size === physical.size && stat.mtimeNs === physical.mtimeNs && stat.ctimeNs === physical.ctimeNs;
-			// Copying gives an object a new ctime, which can spuriously trigger relatime on its first read.
-			const copiedAccess =
-				unchanged &&
-				stat.atimeNs > physical.atimeNs &&
-				(atimePolicy === 1 ||
-					(atimePolicy === 2 &&
-						source.atimeNs > source.mtimeNs &&
-						source.atimeNs > source.ctimeNs &&
-						stat.atimeNs / NS_PER_SECOND_BIGINT - source.atimeNs / NS_PER_SECOND_BIGINT < RELATIME_DAY_SECONDS));
-			return {
-				dev: data.sourceDevice,
-				ino: source.ino,
-				mode: stat.mode === physical.mode ? source.mode : stat.mode,
-				nlink: links < 0n ? 0n : links,
-				uid: stat.uid === physical.uid ? source.uid : stat.uid,
-				gid: stat.gid === physical.gid ? source.gid : stat.gid,
-				rdev: stat.rdev === physical.rdev ? source.rdev : stat.rdev,
-				size: stat.size === physical.size ? source.size : stat.size,
-				blksize: stat.blksize === physical.blksize ? source.blksize : stat.blksize,
-				blocks: stat.blocks === physical.blocks && unchanged ? source.blocks : stat.blocks,
-				atimeNs:
-					stat.atimeNs === physical.atimeNs ||
-					copiedAccess ||
-					(unchanged && stat.atimeNs < physical.atimeNs)
-						? source.atimeNs
-						: stat.atimeNs,
-				mtimeNs: stat.mtimeNs === physical.mtimeNs ? source.mtimeNs : stat.mtimeNs,
-				ctimeNs: stat.ctimeNs === physical.ctimeNs ? source.ctimeNs : stat.ctimeNs,
-			};
-		},
+		projectMetadata: (stat, physicalPath) => projectedMetadata(
+			data, stat, workspaceMapping(data, stat) ?? resolveExcludedRow(stat, physicalPath),
+		),
 		liveSourceIdentity: data.liveLower
 			? (stat: BigIntStats): BigIntStats | undefined => {
 					if (!stat.isFile()) return undefined;
-					const row =
-						data.metadata && "lookupMapping" in data.metadata
-							? data.metadata.lookupMapping(stat)
-							: data.metadata?.mappings.get(`${stat.dev}:${stat.ino}`);
+					const row = workspaceMapping(data, stat);
 					if (!row) return undefined;
 					const [physical, source] = row;
 					return stat.size === physical.size &&
@@ -2620,16 +2626,33 @@ type InMemoryFileOverlay = ReadonlyMap<string, { readonly content: ContentVersio
 export interface WorkspaceCheckpoint {
 	readonly token: WorldCheckpoint;
 	readonly sourceRoot: string;
-	parent?: WorkspaceCheckpoint;
+	readonly parent?: WorkspaceCheckpoint;
+	readonly retain: () => () => Promise<void> | undefined;
 	readonly changes: readonly SandboxWorkspaceChange[];
 	readonly pools: readonly ContentChunkPool[];
-	committed: boolean;
+	readonly committed: boolean;
 }
 function pendingAncestor(node?: WorkspaceCheckpoint): WorkspaceCheckpoint | undefined {
 	while (node?.committed) node = node.parent;
 	return node;
 }
-// A handed-out checkpoint outlives its branch. Service disposal also closes every pool.
+// A version owns its direct content and one edge to its causal parent. This closure must not
+// hold the public token: external callers can keep it after disposing the result branch.
+function ownWorkspaceVersion(pools: readonly ContentChunkPool[], parent?: WorkspaceCheckpoint) {
+	const inherited = parent?.retain();
+	const release = retainPools(pools);
+	let owners = 1;
+	const drop = async () => {
+		if (--owners === 0) await Promise.all([release(), inherited?.()]);
+	};
+	const retain = () => {
+		if (!owners) throw new Error("Workspace version has retired");
+		owners++;
+		return releaseOnce(drop);
+	};
+	return { drop, retain };
+}
+// The cache returns its token explicitly. Only escaped standalone tokens need a GC fallback.
 const retiredWorkspaceCheckpoints = new FinalizationRegistry<() => Promise<void>>((release) => {
 	void release().catch(() => {});
 });
@@ -2827,7 +2850,10 @@ export class WorkspaceSandboxService {
 	): Promise<ToolSettlement> {
 		this.assertOpen();
 		const changes = ownSandboxChanges(delta.changes);
-		return this.commit({ output: delta.output, changes }, undefined, privateView, verifyUnderLocks);
+		const { output } = delta;
+		const version = { changes, pools: changeVersions.get(changes)!.pools };
+		await this.applyChanges(version, { privateView, verifyUnderLocks });
+		return output;
 	}
 	dispose(): Promise<void> {
 		return this.lifetime.dispose(async () => {
@@ -3061,16 +3087,13 @@ export class WorkspaceSandboxService {
 			depth: (parent?.token.depth ?? -1) + 1,
 		});
 		const { pools } = changeVersions.get(changes)!;
-		const retained: WorkspaceCheckpoint = {
-			token: checkpoint,
-			sourceRoot,
-			parent,
-			changes,
-			pools,
-			committed: false,
-		};
-		retiredWorkspaceCheckpoints.register(checkpoint, retainPools(pools));
-		this.checkpoints.set(checkpoint, retained);
+		const { drop, retain } = ownWorkspaceVersion(pools, parent);
+		const retained = { changes, pools, committed: false };
+		retiredWorkspaceCheckpoints.register(checkpoint, drop, checkpoint);
+		this.checkpoints.set(checkpoint, {
+			token: checkpoint, sourceRoot, parent, changes, pools, retain,
+			get committed() { return retained.committed; },
+		});
 		const commit = new EffectCommit<ToolSettlement>();
 		const lifetime = new RuntimeLifecycleLane();
 		let inputs: Map<string, ResourceInput> | undefined = new Map();
@@ -3093,13 +3116,11 @@ export class WorkspaceSandboxService {
 								current.cause,
 							);
 					}
-					return this.commit(snapshot, inputs, undefined, verifyUnderLocks, sourceRoot).then((output) => {
-						// An independent delta may commit before its ancestors. Forks still need their uncommitted changes.
-						retained.committed = true;
-						retained.parent = pendingAncestor(retained.parent);
-						if (lifetime.sealed) inputs?.clear();
-						return output;
-					});
+					await this.applyChanges(retained, { inputs, verifyUnderLocks, inputRoot: sourceRoot });
+					// An independent delta may commit before its ancestors. Forks still need their uncommitted changes.
+					retained.committed = true;
+					if (lifetime.sealed) inputs?.clear();
+					return snapshot.output;
 				}),
 			);
 		return {
@@ -3108,8 +3129,10 @@ export class WorkspaceSandboxService {
 			...(snapshot.commitBase ? { commitBase: snapshot.commitBase } : {}),
 			checkpoint,
 			retireCheckpoint: () => {
-				retained.parent = undefined;
-				this.checkpoints.delete(checkpoint);
+				if (this.checkpoints.delete(checkpoint)) {
+					retiredWorkspaceCheckpoints.unregister(checkpoint);
+					void this.lifetime.track(drop()).catch(() => {});
+				}
 			},
 			output: snapshot.output,
 			validate,
@@ -3171,21 +3194,22 @@ export class WorkspaceSandboxService {
 			},
 		};
 	}
-	private async commit(
-		execution: SandboxExecutionDelta,
-		inputs?: Map<string, ResourceInput>,
-		privateView?: FilesystemReadView,
-		verifyUnderLocks?: () => string | undefined,
-		inputRoot?: string,
-		writtenIdentities?: Map<SandboxFileChange, BigIntStats>,
-	): Promise<ToolSettlement> {
+	private async applyChanges(
+		{ changes, pools }: Pick<WorkspaceCheckpoint, "changes" | "pools">,
+		{ inputs, privateView, verifyUnderLocks, inputRoot, writtenIdentities }: {
+			inputs?: Map<string, ResourceInput>;
+			privateView?: FilesystemReadView;
+			verifyUnderLocks?: () => string | undefined;
+			inputRoot?: string;
+			writtenIdentities?: Map<SandboxFileChange, BigIntStats>;
+		},
+	): Promise<void> {
 		this.assertOpen();
-		const { changes } = execution;
 		let release: (() => Promise<void>) | undefined;
 		let releaseChanges: (() => Promise<void>) | undefined;
 		const commit = (async () => {
 			try {
-				releaseChanges = retainPools(changeVersions.get(changes)!.pools);
+				releaseChanges = retainPools(pools);
 			} catch (error) {
 				throw effectCommitFailure(error, "recoverable");
 			}
@@ -4196,6 +4220,8 @@ export class WorkspaceSandboxService {
 									change.target,
 									change.kind === "directory" || change.kind === "symlink" ? null : (change.after ?? null),
 								);
+					// Applying a private version must never publish a workspace generation or allocate a host watcher.
+					if (!readonlySource || this.lifetime.sealed) return;
 					const mutatedByRoot = new Map<string, string[]>();
 					for (const change of changes) {
 						if (change.validationOnly) continue;
@@ -4203,13 +4229,12 @@ export class WorkspaceSandboxService {
 						if (!list) mutatedByRoot.set(change.root, (list = []));
 						list.push(change.target);
 					}
-					if (mutatedByRoot.size && process.platform === "linux" && !this.lifetime.sealed) {
+					if (mutatedByRoot.size) {
 						for (const [root, targets] of mutatedByRoot) this.recordKnownWrites(root, targets);
 						setImmediate(() => {
 							for (const root of mutatedByRoot.keys()) this.prewarm(root);
 						});
 					}
-					return execution.output;
 				},
 				view,
 			),
@@ -5211,9 +5236,8 @@ export class WorkspaceSandboxService {
 		}
 		return Object.freeze(qualified);
 	}
-	private inMemoryAncestorOverlay(parent: WorkspaceCheckpoint, leases: LeaseScope): InMemoryFileOverlay | undefined {
+	private inMemoryAncestorOverlay(parent: WorkspaceCheckpoint): InMemoryFileOverlay | undefined {
 		const overlay = new Map<string, { readonly content: ContentVersion; readonly mode: number }>();
-		const pools = new Set<ContentChunkPool>();
 		for (let ancestor = pendingAncestor(parent); ancestor; ancestor = pendingAncestor(ancestor.parent)) {
 			for (const change of ancestor.changes) {
 				if (change.validationOnly) continue;
@@ -5232,11 +5256,9 @@ export class WorkspaceSandboxService {
 					return undefined;
 				const key = filesystemPathKey(change.target);
 				if (overlay.has(key)) continue;
-				if (change.after instanceof ChunkedContent) pools.add(change.after.pool);
 				overlay.set(key, { content: change.after, mode: change.beforeMode });
 			}
 		}
-		leases.defer(retainPools(pools));
 		return overlay;
 	}
 	private async executeMutation(
@@ -5250,7 +5272,8 @@ export class WorkspaceSandboxService {
 		// Root and pure in-place chained mutations keep writes in memory; hard links and structural ancestors need a private workspace.
 		if (options.inPlaceMutations !== false) {
 			await using borrowed = parent ? new LeaseScope() : undefined;
-			const overlay = parent && this.inMemoryAncestorOverlay(parent, borrowed!);
+			borrowed?.defer(parent?.retain());
+			const overlay = parent && this.inMemoryAncestorOverlay(parent);
 			if (!parent || overlay) {
 				try {
 					return this.createBranch(
@@ -5716,6 +5739,11 @@ export class WorkspaceSandboxService {
 			: undefined;
 		if (priorOversize) throw priorOversize;
 		await using borrowed = checkpoint ? new LeaseScope() : undefined;
+		borrowed?.defer(checkpoint?.retain());
+		// Select the complete parent view before allocation can yield to a concurrent commit.
+		const lineage: WorkspaceCheckpoint[] = [];
+		for (let node = checkpoint; node; node = node.committed ? pendingAncestor(node.parent) : node.parent)
+			lineage.push(node);
 		const leases = new LeaseScope();
 		const pins: Awaited<ReturnType<typeof pinFilesystemObject>>[] = [];
 		const pinObject = async (target: string) => {
@@ -6209,7 +6237,7 @@ export class WorkspaceSandboxService {
 			const initial = readyLive?.boundary ?? structureBoundary(initialStructure);
 			if (!readyLive) await fenceWorkspace(data, initial);
 			const written = checkpoint
-				? await this.materializeCheckpoint({ ...data, contents, pinObject }, checkpoint, borrowed!)
+				? await this.materializeCheckpoint({ ...data, contents, pinObject }, lineage)
 				: Number.NEGATIVE_INFINITY;
 			const boundary = Math.max(initial, written);
 			if (Number.isFinite(written)) await fenceWorkspace(data, boundary);
@@ -6261,165 +6289,94 @@ export class WorkspaceSandboxService {
 	}
 	private async materializeCheckpoint(
 		workspace: SandboxWorkspaceObservation & { readonly contents?: ContentChunkPool; readonly pinObject: (target: string) => Promise<BigIntStats> },
-		checkpoint: WorkspaceCheckpoint,
-		borrowed: LeaseScope,
+		lineage: WorkspaceCheckpoint[],
 	): Promise<number> {
 		await using view = FilesystemReadView.ambient();
 		let through = Number.NEGATIVE_INFINITY;
-		// Pin the lineage actually being read. A concurrent commit may sever its parent links.
-		const lineage: WorkspaceCheckpoint[] = [];
-		const pools = new Set<ContentChunkPool>();
-		for (let node: WorkspaceCheckpoint | undefined = checkpoint; node; node = node.parent) {
-			lineage.push(node);
-			for (const pool of node.pools) pools.add(pool);
-		}
-		borrowed.defer(retainPools(pools));
+		const maxBytes = workspace.contents?.limits.maxLogicalBytes ?? speculativeConfig().filesystem.maxTreeBytes;
+		const verifyFile = async (change: SandboxFileChange, stat: BigIntStats) => {
+			if (change.after !== undefined && stat.isFile() && stat.size === BigInt(change.after.byteLength) && stat.size <= BigInt(maxBytes)) {
+				const verified = await captureFileDigest(change.target, maxBytes, undefined, true, view, stat);
+				if (verified.bytesRead === change.after.byteLength && "sha256:" + verified.hash === contentDigest(change.after))
+					return verified.stat;
+			}
+			throw new Error("materialized checkpoint file changed: " + change.resource);
+		};
+		const fileMode = (stat: Pick<BigIntStats, "mode">) => process.platform === "win32" ? 0 : Number(stat.mode & POSIX_PERMISSION_MASK);
 		for (const ancestor of lineage.reverse()) {
-			const workspaceChanges = ancestor.changes.filter((change) => {
-				const relative = relativeFilesystemPath(ancestor.sourceRoot, change.target);
-				if (relative === undefined) {
-					if (!ancestor.committed) throw new Error("checkpoint object escapes workspace");
-					return false;
-				}
-				return true;
-			});
-			const changes = ownSandboxChanges(workspaceChanges, (name) =>
-				path.resolve(workspace.sandboxRoot, relativeFilesystemPath(ancestor.sourceRoot, name)!),
-			);
+			// The version already owns ordered, coalesced changes and their content pools. Project names once.
+			const project = (name: string) => {
+				const relative = relativeFilesystemPath(ancestor.sourceRoot, name);
+				if (relative === undefined) throw new Error("checkpoint object escapes workspace");
+				return path.resolve(workspace.sandboxRoot, relative);
+			};
+			const changes: SandboxWorkspaceChange[] = [];
+			for (const change of ancestor.changes) {
+				if (ancestor.committed && relativeFilesystemPath(ancestor.sourceRoot, change.target) === undefined) continue;
+				const address = { root: project(change.root), target: project(change.target) };
+				changes.push(isSandboxFileChange(change)
+					? { ...change, ...address, ...projectFileMutation(change, project), before: ownContent(change.before), after: ownContent(change.after) }
+					: { ...change, ...address });
+			}
 			// Allocation may precede commit: prove the resulting bytes, namespace, times and initialStructure
 			// before skipping an adopted root, and still record verified file states in baselineFrontier.
-			const verifiedCommitted = new Map<string, { readonly target: string; readonly hasAfter: boolean; readonly state: RegularFileState | undefined }>();
-			if (
-				ancestor.committed &&
-				(
-					await mapFilesystem(
-						changes.filter((change) => !change.validationOnly),
-						async (change) => {
-							await assertCommitTarget(change);
-							if (change.kind === "directory") {
-								await verifySandboxDirectoryAfter(change);
-								return true;
-							}
-							if (change.kind === "symlink") {
-								const current = await readSandboxSymlinkState(change.target, view);
-								const normalized = path.normalize(change.resource);
-								const initialEntry = workspace.initialStructure.entries.get(normalized);
-								const initialMatches =
-									change.after === undefined
-										? initialEntry === undefined
-										: initialEntry?.kind === "symlink" &&
-											initialEntry.target === change.after.target &&
-											initialEntry.targetDigest === change.after.targetDigest;
-								return initialMatches && sameSandboxState(current, change.after);
-							}
-							let current: RegularFileState | undefined;
-							if (change.after === undefined) {
-								const exists = await view.stat(change.target).then(() => true, (error) => {
-									if (isMissing(error)) return false;
-									throw error;
-								});
-								if (exists) return false;
-							} else {
-								const limit = workspace.contents?.limits.maxLogicalBytes ?? speculativeConfig().filesystem.maxTreeBytes;
-								const stat = await view.stat(change.target).catch((error) => {
-									if (isMissing(error)) return undefined;
-									throw error;
-								});
-								if (!stat?.isFile() || stat.size !== BigInt(change.after.byteLength) || stat.size > BigInt(limit))
-									return false;
-								const verified = await captureFileDigest(change.target, limit, undefined, true, view, stat);
-								if (
-									verified.bytesRead !== change.after.byteLength ||
-									`sha256:${verified.hash}` !== contentDigest(change.after)
-								)
-									return false;
-								await assertFileAliases(
-									change.root,
-									change.target,
-									change.afterAliases ?? (change.operation ? change.aliases : undefined) ?? [change.target],
-									verified.stat,
-								);
-								current = {
-									content: change.after,
-									mode: process.platform === "win32" ? 0 : Number(verified.stat.mode & 511n),
-									identity: verified.stat,
-								};
-							}
-							const normalized = path.normalize(change.resource);
-							const initialEntry = workspace.initialStructure.entries.get(normalized);
-							const initialMatches =
-								change.after === undefined
-									? initialEntry === undefined
-									: initialEntry?.kind === "file" &&
-										current !== undefined &&
-										initialEntry.size === current.content.byteLength &&
-										(!current.identity || initialEntry.changeDigest === statChangeDigest(current.identity));
-							const expectedMode = change.afterMode ?? change.beforeMode ?? 0;
-							if (
-								!initialMatches ||
-								(current !== undefined && expectedMode !== 0 && !sameExecutableMode(current.mode, expectedMode)) ||
-								(process.platform === "linux" &&
-									change.afterModified !== undefined &&
-									String(current?.identity?.mtimeNs) !== change.afterModified)
-							)
-								return false;
-							verifiedCommitted.set(normalized, {
-								target: change.target,
-								hasAfter: change.after !== undefined,
-								state: current,
-							});
-							return true;
-						},
-					).catch(() => [false])
-				).every(Boolean)
-			) {
-				await mapFilesystem([...verifiedCommitted], async ([normalized, item]) => {
-					if (item.hasAfter) await workspace.pinObject(item.target);
-					workspace.baselineFrontier.set(normalized, item.state);
-				});
-				continue;
+			const identities = new Map<SandboxFileChange, BigIntStats>();
+			const effects = changes.filter((change) => !change.validationOnly);
+			const matchesPostState = async (change: SandboxWorkspaceChange) => {
+				await assertCommitTarget(change);
+				if (change.kind === "directory") {
+					await verifySandboxDirectoryAfter(change);
+					return true;
+				}
+				const initial = workspace.initialStructure.entries.get(path.normalize(change.resource));
+				if (change.kind === "symlink") {
+					const current = await readSandboxSymlinkState(change.target, view);
+					return sameSandboxState(current, change.after) && (change.after === undefined
+						? initial === undefined
+						: initial?.kind === "symlink" && initial.target === change.after.target && initial.targetDigest === change.after.targetDigest);
+				}
+				const current = await view.stat(change.target).catch(ignoreMissing);
+				if (change.after === undefined)
+					return !current && !initial && (process.platform !== "linux" || change.afterModified === undefined);
+				if (!current || initial?.kind !== "file" || initial.size !== change.after.byteLength) return false;
+				const verified = await verifyFile(change, current);
+				const observed = projectedMetadata(workspace, verified, workspaceMapping(workspace, verified));
+				const mode = change.afterMode ?? change.beforeMode ?? 0;
+				if (
+					initial.changeDigest !== statChangeDigest(verified) ||
+					(mode !== 0 && !sameExecutableMode(fileMode(observed), mode)) ||
+					(process.platform === "linux" && change.afterModified !== undefined && String(observed.mtimeNs) !== change.afterModified)
+				) return false;
+				await assertFileAliases(
+					change.root,
+					change.target,
+					change.afterAliases ?? (change.operation ? change.aliases : undefined) ?? [change.target],
+					verified,
+					view,
+				);
+				identities.set(change, verified);
+				return true;
+			};
+			const inherited = ancestor.committed &&
+				(await mapFilesystem(effects, matchesPostState).catch(() => [false])).every(Boolean);
+			if (!inherited) {
+				identities.clear();
+				await this.applyChanges({ changes, pools: ancestor.pools }, { privateView: view, writtenIdentities: identities });
 			}
-			const writtenIdentities = new Map<SandboxFileChange, BigIntStats>();
-			await this.commit(
-				{
-					output: { result: { content: [], details: {} }, isError: false },
-					changes,
-				},
-				undefined,
-				view,
-				undefined,
-				undefined,
-				writtenIdentities,
-			);
-			const fileChanges = changes.filter(
-				(change): change is SandboxFileChange => !change.validationOnly && isSandboxFileChange(change),
-			);
-			const maxBytes = workspace.contents?.limits.maxLogicalBytes ?? speculativeConfig().filesystem.maxTreeBytes;
-			await mapFilesystem(fileChanges, async (change) => {
+			await mapFilesystem(effects.filter(isSandboxFileChange), async (change) => {
 				const normalized = path.normalize(change.resource);
 				if (change.after === undefined) {
 					workspace.baselineFrontier.set(normalized, undefined);
 					return;
 				}
 				const pinned = await workspace.pinObject(change.target);
-				const written = writtenIdentities.get(change);
-				let identity = pinned;
-				if (!written || !sameFilesystemIdentity(written, pinned)) {
-					const verified = await captureFileDigest(change.target, maxBytes, undefined, true, view, pinned);
-					if (
-						verified.bytesRead !== change.after.byteLength ||
-						`sha256:${verified.hash}` !== contentDigest(change.after)
-					) {
-						throw new Error(`materialized checkpoint file changed: ${change.resource}`);
-					}
-					identity = verified.stat;
-				}
-				through = Math.max(through, statMilliseconds(identity, "ctime"));
-				workspace.baselineFrontier.set(normalized, {
-					content: change.after,
-					mode: process.platform === "win32" ? 0 : Number(identity.mode & 511n),
-					identity,
-				});
+				const known = identities.get(change);
+				const same = known && sameFilesystemIdentity(known, pinned);
+				// A different object would invalidate the inherited namespace and initial-structure proof.
+				if (inherited && !same) throw new Error("checkpoint identity changed: " + change.resource);
+				const identity = same ? pinned : await verifyFile(change, pinned);
+				if (!inherited) through = Math.max(through, statMilliseconds(identity, "ctime"));
+				workspace.baselineFrontier.set(normalized, { content: change.after, mode: fileMode(identity), identity });
 			});
 		}
 		return through;
@@ -10692,10 +10649,8 @@ const changeVersions = new WeakMap<
 	{ readonly immutable: boolean; readonly pools: readonly ContentChunkPool[] }
 >();
 /** Take ownership once, before cleanup or commit locks can yield to a retained caller reference. */
-function ownSandboxChanges(
-	changes: readonly SandboxWorkspaceChange[],
-	project = (name: string) => path.resolve(name),
-): readonly SandboxWorkspaceChange[] {
+function ownSandboxChanges(changes: readonly SandboxWorkspaceChange[]): readonly SandboxWorkspaceChange[] {
+	const project = (name: string) => path.resolve(name);
 	const result = new Map<string, SandboxWorkspaceChange>();
 	for (const change of changes) {
 		const key = filesystemPathKey(change.target);
@@ -10744,6 +10699,11 @@ function ownSandboxChanges(
 	}
 	let hasMutableBytes = false;
 	const pools = new Set<ContentChunkPool>();
+	const ownNamespace = <T extends SandboxDirectoryChange | SandboxSymlinkChange>(change: T): T => Object.freeze<T>({
+		...change,
+		before: change.before && Object.freeze({ ...change.before }),
+		after: change.after && Object.freeze({ ...change.after }),
+	});
 	const owned = Object.freeze(
 		[...result.values()]
 			.map((change): SandboxWorkspaceChange => {
@@ -10751,22 +10711,7 @@ function ownSandboxChanges(
 					root: project(change.root),
 					target: project(change.target),
 				};
-				if (change.kind === "directory") {
-					return Object.freeze({
-						...change,
-						...target,
-						before: change.before && Object.freeze({ ...change.before }),
-						after: change.after && Object.freeze({ ...change.after }),
-					});
-				}
-				if (change.kind === "symlink") {
-					return Object.freeze({
-						...change,
-						...target,
-						before: change.before && Object.freeze({ ...change.before }),
-						after: change.after && Object.freeze({ ...change.after }),
-					});
-				}
+				if (!isSandboxFileChange(change)) return ownNamespace({ ...change, ...target });
 				const mutation = projectFileMutation(change, project);
 				if (mutation.object) Object.freeze(mutation.object);
 				if (mutation.aliases) Object.freeze(mutation.aliases);
