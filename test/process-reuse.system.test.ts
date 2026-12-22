@@ -1188,6 +1188,7 @@ test("retention starts at completion and an admitted binding survives until rele
 	const root = registry.begin({ key, scope }, { executablePath, ownership: new ProcessHandoffOwnership() });
 	const observe = () => registry.observe(sha256Digest("other"), executablePath, scope, "other", 0);
 	const other = observe()!;
+	expect(registry.mayHaveAnyKey([other.key])).toBe(false);
 	expect(await registry.publish(key, root, PROCESS_CERTIFICATE)).toBe(true);
 	expect(other.available).toBe(false);
 	const binding = registry.bind(key, root, "root")!;
@@ -1199,6 +1200,14 @@ test("retention starts at completion and an admitted binding survives until rele
 	}
 	expect(observe()?.available).toBe(true);
 	expect(binding.available).toBe(false);
+	const launch = registry.begin({ key, scope }, { executablePath, ownership: new ProcessHandoffOwnership() });
+	const learned = registry.observe(key, executablePath, scope, "learning", 4, undefined, launch)!;
+	using held = registry.borrowBinding(learned, scope);
+	registry.withdraw(launch);
+	expect(registry.hasResults).toBe(false);
+	expect(registry.mayHaveAnyKey([key])).toBe(false);
+	expect(registry.resolveBinding(held.binding, scope)).toBe("learning");
+	expect(observe()).toBeUndefined();
 });
 test("a consumer declining an incompatible input version can run without withdrawing the producer", async () => {
 	await using store = disposable(new ProvenanceCertificateStore(await directories.create()));

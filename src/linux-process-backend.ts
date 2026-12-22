@@ -4711,14 +4711,12 @@ export class LinuxProcessReuseBackend {
 				)
 					return;
 				const weakKey = reservation?.weakKey ?? processWeakKey(prototype);
-				const bytesPrototype = !reservation && byteStreamPrototype(prototype);
-				const aliasKey = reservation?.aliasKey ?? (bytesPrototype ? processWeakKey(bytesPrototype) : undefined);
 				const { argv, context: _context, ...invocation } = snapshot;
 				launch.binding = this.handoffs.observe(weakKey, executablePath, scope!, {
 					...invocation, ...boundEnvironment(invocation.environment), argv0: argv[0]!, args: argv.slice(1),
 					cwd: projection.toLogical(snapshot.cwd), executable: executablePath, sourceRoot,
 					outputRoute: snapshot.outputRoute,
-				}, durationMs, aliasKey, reservation?.work);
+				}, durationMs, undefined, reservation?.work);
 			};
 			const cachedExe = installedStat.nlink ? cachedCapture(installedStat, executable) : undefined;
 			let identity: ExecPrototype | undefined;

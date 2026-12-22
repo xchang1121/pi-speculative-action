@@ -1891,8 +1891,15 @@ type HandoffResult = {
 type HandoffState =
 	| { readonly status: "running"; advance?: ProcessHandoff["advance"]; readonly transfer?: (id: string) => void }
 	| { readonly status: "completed"; readonly result: HandoffResult }
-	| { readonly status: "retained" };
+	| { readonly status: "closed" };
 type HandoffRecord = ReturnType<ProcessHandoffRegistry["reserve"]>;
+/** One capacity lease. A learned invocation can outlive its execution, never its session. */
+interface ProcessResident {
+	readonly executablePath: string;
+	borrowers: number;
+	binding?: ProcessExecutionBinding;
+	work?: HandoffRecord;
+}
 export type ProcessHandoffAcquisition<Plan> =
 	| {
 			readonly kind: "hit";
@@ -1952,14 +1959,14 @@ interface AcquireOptions<Plan> extends HandoffKeys {
 }
 /** Owns completed process evidence and pending producers. */
 export class ProcessHandoffRegistry<Invocation = never> {
-	private readonly executions = new Map<ProcessHandoff, HandoffRecord>();
+	private readonly residents = new Map<ProcessHandoff | ProcessResident, ProcessResident>();
 	private readonly byKey = new Map<Sha256Digest, Set<HandoffRecord>>();
 	private readonly waiters = new Map<Sha256Digest, Set<() => void>>();
 	private readonly byCommand = new Map<string, Set<(scope?: ExecutionScope) => void>>();
 	private readonly invocations = new WeakMap<
 		ProcessExecutionBinding,
 		{
-			readonly record: HandoffRecord;
+			readonly resident: ProcessResident;
 			readonly value: Invocation;
 			readonly bytes: number;
 			executionMs: number;
@@ -1992,7 +1999,7 @@ export class ProcessHandoffRegistry<Invocation = never> {
 		const record = this.record(key, handoff);
 		if (!record || record.state.status !== "completed" || !record.state.result.complete) return;
 		if (!record.scope || record.binding || this.maxRetainedBytes <= 0) return;
-		return this.retainBinding(key, record, immutableSnapshot(invocation), record.state.result.executionMs);
+		return this.retainBinding(key, record.resident, record.scope, immutableSnapshot(invocation), record.state.result.executionMs);
 	}
 	/** A completed native launch teaches preparation only; it has no result or adoption authority. */
 	observe(
@@ -2001,18 +2008,18 @@ export class ProcessHandoffRegistry<Invocation = never> {
 		scope: ExecutionScope,
 		invocation: Invocation,
 		executionMs: number,
-		aliasKey?: Sha256Digest,
-	handoff?: ProcessHandoff,
+		_aliasKey?: Sha256Digest,
+		handoff?: ProcessHandoff,
 	): ProcessExecutionBinding | undefined {
 		if (this.lifetime.sealed || !Number.isFinite(executionMs) || executionMs < 0 || this.maxRetainedBytes <= 0) return;
 		const snapshot = immutableSnapshot(invocation);
 		if (!isImmutableSnapshot(snapshot)) return;
-		for (const previous of this.candidates(key))
+		for (const previous of this.residents.values())
 			if (
-				previous.state.status !== "running" &&
-				previous.scope?.sessionID === scope.sessionID &&
+				previous.binding?.key === key &&
+				previous.binding.scope.sessionID === scope.sessionID &&
+				previous.work?.state.status !== "running" &&
 				previous.executablePath === executablePath &&
-				previous.binding &&
 				stableEqual(this.invocations.get(previous.binding)?.value, snapshot)
 			) {
 				this.invocations.get(previous.binding)!.executionMs = executionMs;
@@ -2021,27 +2028,26 @@ export class ProcessHandoffRegistry<Invocation = never> {
 		const launched = handoff && this.record(key, handoff);
 		if (launched?.state.status === "running" && !launched.binding && sameScope(launched.scope, scope) &&
 			launched.executablePath === executablePath)
-			return this.retainBinding(key, launched, snapshot, executionMs);
-		const record = this.reserve({ key, aliasKey, scope }, { executablePath, ownership: new ProcessHandoffOwnership() });
-		const binding = this.retainBinding(key, record, snapshot, executionMs);
-		this.complete(key, record);
-		return binding?.available ? binding : undefined;
+			return this.retainBinding(key, launched.resident, launched.scope!, snapshot, executionMs);
+		const owner = snapshotExecutionScope(scope);
+		return owner && this.retainBinding(key, { executablePath, borrowers: 0 }, owner, snapshot, executionMs);
 	}
 	private retainBinding(
 		key: Sha256Digest,
-		record: HandoffRecord,
+		resident: ProcessResident,
+		scope: ExecutionScope,
 		value: Invocation,
 		executionMs: number,
 	): ProcessExecutionBinding | undefined {
-		if (!record.scope || !isImmutableSnapshot(value)) return;
+		if (!isImmutableSnapshot(value)) return;
 		const bytes = Buffer.byteLength(JSON.stringify(value));
 		if (bytes > this.maxRetainedBytes) return;
 		const owner = new WeakRef(this.invocations);
 		const binding = Object.freeze({
 			key,
-			writesVersion: record.state.status === "completed" &&
-				record.state.result.candidate.result.journal.some(event => event.kind === "workspace"),
-			scope: record.scope,
+			writesVersion: resident.work?.state.status === "completed" &&
+				resident.work.state.result.candidate.result.journal.some(event => event.kind === "workspace"),
+			scope,
 			get executionMs(): number {
 				return owner.deref()?.get(this)?.executionMs ?? 0;
 			},
@@ -2049,10 +2055,11 @@ export class ProcessHandoffRegistry<Invocation = never> {
 				return owner.deref()?.has(this) ?? false;
 			},
 		});
-		this.invocations.set(binding, { record, value, bytes, executionMs });
-		record.binding = binding;
+		this.invocations.set(binding, { resident, value, bytes, executionMs });
+		resident.binding = binding;
 		this.retainedBytes += bytes;
-		this.trim();
+		if (!resident.work) this.retain(resident);
+		else this.trim();
 		return this.invocations.has(binding) ? binding : undefined;
 	}
 	private projection(record: HandoffRecord, key: Sha256Digest, alias?: Sha256Digest, silent?: Sha256Digest) {
@@ -2074,7 +2081,7 @@ export class ProcessHandoffRegistry<Invocation = never> {
 	}
 	bindings(scope: ExecutionScope): readonly ProcessExecutionBinding[] {
 		return Object.freeze(
-			[...this.executions.values()].flatMap((record) =>
+			[...this.residents.values()].flatMap((record) =>
 				record.binding?.scope.sessionID === scope.sessionID ? [record.binding] : [],
 			),
 		);
@@ -2090,7 +2097,7 @@ export class ProcessHandoffRegistry<Invocation = never> {
 	}
 	/** Conservative availability hint; scope, ownership and evidence still decide acquisition. */
 	get hasResults(): boolean {
-		for (const record of this.executions.values()) if (record.state.status !== "retained") return true;
+		for (const { work } of this.residents.values()) if (work) return true;
 		return false;
 	}
 	/** Exact executable and command sets currently holding completed in-memory certificates. */
@@ -2098,8 +2105,8 @@ export class ProcessHandoffRegistry<Invocation = never> {
 		const executables = new Set<string>();
 		const commands = new Set<string>();
 		let commandsComplete = true;
-		for (const record of this.executions.values()) {
-			if (record.state.status !== "completed") continue;
+		for (const { work: record } of this.residents.values()) {
+			if (record?.state.status !== "completed") continue;
 			executables.add(record.executablePath);
 			if (commandsComplete) {
 				if (record.commandKey) commands.add(record.commandKey);
@@ -2119,16 +2126,15 @@ export class ProcessHandoffRegistry<Invocation = never> {
 		return false;
 	}
 	mayHaveCommand(commandKey: string | undefined, executablePath: string, completedOnly = false): boolean {
-		for (const record of this.executions.values()) {
-			if (record.executablePath !== executablePath) continue;
-			if (completedOnly ? record.state.status !== "completed" : record.state.status === "retained") continue;
+		for (const { work: record } of this.residents.values()) {
+			if (record?.executablePath !== executablePath || (completedOnly && record.state.status !== "completed")) continue;
 			if (commandKey === undefined || !record.commandKey || record.commandKey === commandKey) return true;
 		}
 		return false;
 	}
 	/** The command index can only locate producers. Waiting requires their resolved process keys. */
 	identify(work: ProcessHandoff) {
-		const record = this.executions.get(work);
+		const record = this.residents.get(work)?.work;
 		if (!record || record.state.status !== "running") return;
 		if (record.pending) {
 			const keys = record.pending.identify();
@@ -2141,20 +2147,20 @@ export class ProcessHandoffRegistry<Invocation = never> {
 			return { weakKey: record.key, aliasKey: record.aliasKey, commandKey: record.commandKey, work };
 	}
 	withdraw(work: ProcessHandoff) {
-		const record = this.executions.get(work);
+		const record = this.residents.get(work)?.work;
 		if (record?.state.status !== "running") return;
 		if (record.key) this.complete(record.key, work);
-		else this.remove(record);
+		else this.remove(record.resident);
 	}
 	/** Pre-launch only. A newer, compatible producer may have appeared while this request prepared its execution. */
 	yieldToSuccessor(work: ProcessHandoff): boolean {
-		const record = this.executions.get(work);
+		const record = this.residents.get(work)?.work;
 		if (!record?.key || record.state.status !== "running") return false;
 		let newer = false;
 		for (const other of this.byKey.get(record.key) ?? []) {
 			if (other === record) newer = true;
 			else if (newer && other.key === record.key && other.ownership !== record.ownership &&
-				other.state.status !== "retained" && other.ownership.acceptsScope(other.scope, record.scope, true)) {
+				other.ownership.acceptsScope(other.scope, record.scope, true)) {
 				this.withdraw(record);
 				return true;
 			}
@@ -2182,7 +2188,7 @@ export class ProcessHandoffRegistry<Invocation = never> {
 		handoff: ProcessHandoff,
 		invoke: NonNullable<ProcessHandoff["advance"]>,
 	): () => void {
-		const record = this.executions.get(handoff);
+		const record = this.residents.get(handoff)?.work;
 		const state = record?.state;
 		if (!record || record.key !== key || state?.status !== "running") return () => {};
 		const owned = (wait?: ProcessWait) =>
@@ -2261,7 +2267,7 @@ export class ProcessHandoffRegistry<Invocation = never> {
 					const record = records[idx]!;
 					const candidate = this.projection(record, request.key, request.aliasKey, request.silentStderrKey);
 					if (!candidate || record.state.status !== "completed" || consideredIds.has(candidate.id)) continue;
-					const releaseClaim = this.claim(record);
+					const releaseClaim = this.claim(record.resident);
 					consideredIds.add(candidate.id);
 					liveBatch.push(candidate);
 					artifactsMap.set(candidate.id, record.state.result.artifacts);
@@ -2292,7 +2298,7 @@ export class ProcessHandoffRegistry<Invocation = never> {
 					if (this.lifetime.sealed || request.signal?.aborted) break;
 					const matched = plan.source === "l2" ? undefined : byCertId.get(plan.certificate.id);
 					if (plan.source === "live" && !matched) continue;
-					if (matched && (matched.record.state !== matched.state || !this.executions.has(matched.record)))
+					if (matched && (matched.record.state !== matched.state || !this.residents.has(matched.record)))
 						continue;
 					releaseUnusedClaims(matched?.record ? plan.certificate.id : undefined);
 					const keepClaim = matched?.releaseClaim;
@@ -2308,7 +2314,7 @@ export class ProcessHandoffRegistry<Invocation = never> {
 								}
 							: {}),
 						settle: releaseOnce((consumed: boolean) => {
-							if (consumed && matched) this.touch(matched.record);
+							if (consumed && matched) this.touch(matched.record.resident);
 							void this.lifetime.track(
 								Promise.resolve()
 									.then(release)
@@ -2387,15 +2393,21 @@ export class ProcessHandoffRegistry<Invocation = never> {
 	/** A running refresh holds the same lease as a consumer of a sealed result. */
 	borrowBinding(binding: ProcessExecutionBinding, scope?: ExecutionScope) {
 		if (!this.resolveBinding(binding, scope)) throw new Error("process execution binding is unavailable in this scope");
-		return { binding, [Symbol.dispose]: this.claim(this.invocations.get(binding)!.record) };
+		return { binding, [Symbol.dispose]: this.claim(this.invocations.get(binding)!.resident) };
 	}
-	private touch(record: HandoffRecord): void {
-		if (this.executions.delete(record)) this.executions.set(record, record);
+	private retain(resident: ProcessResident) {
+		this.residents.set(resident, resident);
+		this.completedCount++;
+		this.trim();
 	}
-	private claim(record: HandoffRecord) {
-		record.borrowers++;
+	private touch(resident: ProcessResident): void {
+		const key = resident.work ?? resident;
+		if (this.residents.delete(key)) this.residents.set(key, resident);
+	}
+	private claim(resident: ProcessResident) {
+		resident.borrowers++;
 		return releaseOnce(() => {
-			record.borrowers--;
+			resident.borrowers--;
 			this.trim();
 		});
 	}
@@ -2489,7 +2501,7 @@ export class ProcessHandoffRegistry<Invocation = never> {
 	}
 	/** A launched replacement takes one exact demand, even if the earlier owner is still preparing. */
 	launched(work: ProcessHandoff) {
-		const record = this.executions.get(work);
+		const record = this.residents.get(work)?.work;
 		if (!record?.key || record.state.status !== "running") return;
 		if (!record.scope?.callID) return;
 		for (const prior of this.byKey.get(record.key) ?? []) {
@@ -2500,29 +2512,27 @@ export class ProcessHandoffRegistry<Invocation = never> {
 	}
 	/** Delivery closes a demand, never grants replay authority. */
 	delivered(handoff: ProcessHandoff): void {
-		const record = this.executions.get(handoff);
+		const record = this.residents.get(handoff)?.work;
 		if (record) record.delivered = true;
 	}
 	complete(key: Sha256Digest, handoff: ProcessHandoff, result?: HandoffResult): boolean {
 		const record = this.record(key, handoff);
 		if (!record || record.state.status !== "running") return false;
-		if (!record.scope || (!result && (!record.binding || this.lifetime.sealed))) {
-			this.remove(record);
+		if (!record.scope || !result) {
+			this.remove(record.resident, !this.lifetime.sealed);
 			if (result) void this.lifetime.release(result.artifacts);
 			return true;
 		}
-		if (result) {
-			this.account(result, 1);
-			record.state = { status: "completed", result };
-		} else record.state = { status: "retained" };
+		this.account(result, 1);
+		record.state = { status: "completed", result };
 		// Replace provisional output aliases with the keys justified by the sealed result.
 		this.index(record, {
 			key,
-			aliasKey: result?.byteStreamCandidate?.weakKey ?? result?.candidate.weakKey,
-			silentStderrKey: result?.silentStderrCandidate?.weakKey,
+			aliasKey: result.byteStreamCandidate?.weakKey ?? result.candidate.weakKey,
+			silentStderrKey: result.silentStderrCandidate?.weakKey,
 		});
 		// A long producer first becomes evictable at completion, not when it was reserved.
-		this.touch(record);
+		this.touch(record.resident);
 		this.completedCount++;
 		record.settle();
 		this.wakeRecord(record);
@@ -2530,17 +2540,14 @@ export class ProcessHandoffRegistry<Invocation = never> {
 		return true;
 	}
 	clearCompleted(): void {
-		for (const record of this.executions.values()) if (record.state.status !== "running") this.remove(record);
+		for (const slot of this.residents.values()) if (slot.work?.state.status !== "running") this.remove(slot);
 	}
 	retireCommand(commandKey: string): void {
-		for (const record of [...this.executions.values()]) {
-			if (record.commandKey !== commandKey) continue;
-			if (record.state.status === "completed") {
-				if (!record.borrowers) this.remove(record);
-				else this.wakeRecord(record);
-			} else if (record.state.status === "running") {
-				this.wakeRecord(record);
-			}
+		for (const slot of this.residents.values()) {
+			const record = slot.work;
+			if (record?.commandKey !== commandKey) continue;
+			if (record.state.status === "completed" && !slot.borrowers) this.remove(slot);
+			else this.wakeRecord(record);
 		}
 	}
 	dispose(): Promise<void> {
@@ -2548,9 +2555,9 @@ export class ProcessHandoffRegistry<Invocation = never> {
 		const closing = this.lifetime.dispose();
 		this.byCommand.clear();
 		for (const key of this.waiters.keys()) this.wake(key);
-		for (const record of this.executions.values()) {
-			if (record.state.status === "running") record.controller.abort(new Error("process handoff disposed"));
-			this.remove(record);
+		for (const slot of this.residents.values()) {
+			if (slot.work?.state.status === "running") slot.work.controller.abort(new Error("process handoff disposed"));
+			this.remove(slot);
 		}
 		return closing;
 	}
@@ -2558,6 +2565,7 @@ export class ProcessHandoffRegistry<Invocation = never> {
 		if (this.lifetime.sealed) throw new Error("process handoff registry is disposed");
 		const { promise: completion, resolve: settle } = Promise.withResolvers<void>();
 		const controller: AbortController = new AbortController();
+		const resident: ProcessResident = { borrowers: 0, executablePath: producer.executablePath };
 		const record = {
 			key: undefined as Sha256Digest | undefined,
 			aliasKey: undefined as Sha256Digest | undefined,
@@ -2574,8 +2582,8 @@ export class ProcessHandoffRegistry<Invocation = never> {
 			controller,
 			signal: controller.signal as AbortSignal,
 			delivered: false,
-			borrowers: 0,
-			binding: undefined as ProcessExecutionBinding | undefined,
+			resident,
+			get binding() { return resident.binding; },
 			get advance(): ProcessHandoff["advance"] {
 				return record.state.status === "running" ? record.state.advance : undefined;
 			},
@@ -2583,7 +2591,8 @@ export class ProcessHandoffRegistry<Invocation = never> {
 				return record.state.status === "completed" ? record.state.result.computation : undefined;
 			},
 		};
-		this.executions.set(record, record);
+		resident.work = record;
+		this.residents.set(record, resident);
 		if ("identify" in request) {
 			const remove = this.offer(request.commandKey, scope =>
 				record.ownership.acceptsScope(record.scope, scope, true) && !!this.identify(record));
@@ -2614,7 +2623,7 @@ export class ProcessHandoffRegistry<Invocation = never> {
 		if (!set.size) this.byKey.delete(key);
 	}
 	private record(key: Sha256Digest, handoff: ProcessHandoff): HandoffRecord | undefined {
-		const record = this.executions.get(handoff);
+		const record = this.residents.get(handoff)?.work;
 		return record?.key === key ? record : undefined;
 	}
 	/** Queries index existing executions; publication and release never create another lifetime. */
@@ -2633,33 +2642,37 @@ export class ProcessHandoffRegistry<Invocation = never> {
 		this.retainedBytes += change * (result.bytes - shared.memory);
 		this.storedBytes += change * (result.artifacts.bytes - shared.storage);
 	}
-	private remove(record: HandoffRecord): void {
-		if (!this.executions.delete(record)) return;
-		const { state } = record;
-		record.state = { status: "retained" };
-		if (state.status === "running") record.settle();
-		else this.completedCount--;
-		if (state.status === "completed") {
-			this.account(state.result, -1);
-			void this.lifetime.release(state.result.artifacts);
+	private remove(slot: ProcessResident, keepBinding = false): void {
+		const record = slot.work;
+		if (!this.residents.delete(record ?? slot)) return;
+		if (record?.state.status !== "running") this.completedCount--;
+		if (record) {
+			const { state } = record;
+			record.state = { status: "closed" };
+			if (state.status === "running") record.settle();
+			if (state.status === "completed") {
+				this.account(state.result, -1);
+				void this.lifetime.release(state.result.artifacts);
+			}
+			record.pending?.remove();
+			record.pending = undefined;
+			for (const key of record.keys) this.unindexKey(key, record);
+			this.wakeRecord(record);
+			slot.work = undefined;
 		}
-		if (record.binding) {
-			this.retainedBytes -= this.invocations.get(record.binding)?.bytes ?? 0;
-			this.invocations.delete(record.binding);
-			record.binding = undefined;
-		}
-		record.pending?.remove();
-		record.pending = undefined;
-		for (const key of record.keys) this.unindexKey(key, record);
-		this.wakeRecord(record);
+		if (!slot.binding) return;
+		if (keepBinding) return this.retain(slot);
+		this.retainedBytes -= this.invocations.get(slot.binding)!.bytes;
+		this.invocations.delete(slot.binding);
+		slot.binding = undefined;
 	}
 	fits(entries: number, bytes: number) {
 		return entries <= this.maxCompleted && bytes <= this.maxRetainedBytes;
 	}
 	private trim(): void {
-		for (const record of this.executions.values()) {
+		for (const slot of this.residents.values()) {
 			if (this.fits(this.completedCount, this.retainedBytes) && this.storedBytes <= this.store.limits.maxBytes) break;
-			if (!record.borrowers && record.state.status !== "running") this.remove(record);
+			if (!slot.borrowers && slot.work?.state.status !== "running") this.remove(slot);
 		}
 	}
 }
