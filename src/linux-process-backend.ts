@@ -2068,6 +2068,7 @@ export class LinuxProcessReuseBackend {
 				started = true;
 				return runSpawn([ready.dispatcher, "--output-channel=3", ...command], {
 					...request, held, streamBeyondCaptureLimit: true,
+					onSpawn: child => { if (top) child.once("spawn", () => this.handoffs.launched(top!)); },
 					onOutputEndpoints: (endpoints) => { outputEndpoints = endpoints; },
 					...(invocation.commandTransport === "stdin" ? { stdin: Buffer.from(request.command) } : {}),
 				});
@@ -2900,6 +2901,7 @@ export class LinuxProcessReuseBackend {
 				hostSince: undefined as bigint | undefined,
 			},
 			onRetryAfterDelivery: input.onRetryAfterDelivery,
+			onProcessTransfer: input.onProcessTransfer,
 			onProcessTiming: input.onProcessTiming,
 			reserved: prepared?.reservation,
 			token,
@@ -3977,6 +3979,7 @@ export class LinuxProcessReuseBackend {
 										runSpawn(launchArgv!, {
 											held: true,
 											onSpawn: (child) => {
+												if (outlet) child.once("spawn", () => this.handoffs.launched(work, session.onProcessTransfer));
 												rootPid = child.pid;
 												session.kernelMountNs.rootPid = child.pid;
 												session.kernelMountNs.rootLaunchPath = launchPath;

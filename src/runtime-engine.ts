@@ -409,6 +409,7 @@ interface Handle<Output> {
 	controller: AbortController;
 	parentUsers: number;
 	released: boolean;
+	occurrence?: { id: string; admission: AbortSignal };
 	detached?: boolean;
 	settled?: boolean;
 	entry?: Entry<Output>;
@@ -548,7 +549,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 	private releaseUnreferenced(entry: Entry<Output>, retire = false) {
 		if (this.hasActiveLeases(entry, retire)) return;
 		if (this.running.has(entry)) {
-			if (retire || entry.fulfilled || (entry.outcome && !entry.partialOnly) || entry.parent || !this.limits().maxEntries)
+			if (retire || (entry.fulfilled && entry.processExitedAt === undefined) || (entry.outcome && !entry.partialOnly) || entry.parent || !this.limits().maxEntries)
 				entry.controller.abort(new ExecutionRetired());
 		} else if (candidateBranch(entry) && phase(entry) === "settled" && !this.isCacheRetained(entry))
 			this.remove(entry);
@@ -889,6 +890,13 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 									});
 								},
 								onRetryAfterDelivery: parent ? undefined : () => this.fulfilled(entry),
+								onProcessTransfer: parent ? undefined : (callID) => {
+									for (const handle of entry.handles) {
+										if (handle.occurrence?.id !== callID || !handle.occurrence.admission.aborted) continue;
+										this.fulfilled(entry);
+										this.release(handle.id);
+									}
+								},
 								onConsumerRefs: (count) => {
 									entry.externalRefs = count;
 									if (count === 0) this.releaseUnreferenced(entry);
@@ -1209,6 +1217,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			controller,
 			parentUsers: 0,
 			released: false,
+			occurrence: call.id && options.admitSignal ? { id: call.id, admission: options.admitSignal } : undefined,
 			...(options.detached ? { detached: true } : {}),
 			completion: Promise.resolve({ status: "cancelled", reason: "closed" }),
 		};

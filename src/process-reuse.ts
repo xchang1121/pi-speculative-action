@@ -1878,7 +1878,7 @@ type HandoffResult = {
 	readonly computation: TimelineInterval;
 };
 type HandoffState =
-	| { readonly status: "running"; advance?: () => Promise<boolean> }
+	| { readonly status: "running"; advance?: () => Promise<boolean>; transfer?: (id: string) => void }
 	| { readonly status: "completed"; readonly result: HandoffResult }
 	| { readonly status: "retained" };
 type HandoffRecord = ReturnType<ProcessHandoffRegistry["reserve"]>;
@@ -2457,6 +2457,18 @@ export class ProcessHandoffRegistry<Invocation = never> {
 		await artifacts.dispose();
 		if (handoff) throw new Error("process handoff has no complete owned result");
 		return false;
+	}
+	/** Transfer demand only between exact launched roots. A projection cannot replace its producer. */
+	launched(work: ProcessHandoff, transfer?: (id: string) => void) {
+		const record = this.executions.get(work);
+		if (!record?.key || record.state.status !== "running") return;
+		record.state.transfer = transfer;
+		if (!record.scope?.callID) return;
+		for (const prior of this.byKey.get(record.key) ?? []) {
+			if (prior === record) break;
+			if (prior.state.status === "running" && prior.key === record.key && prior.ownership !== record.ownership &&
+				sameScope(prior.scope, record.scope)) prior.state.transfer?.(record.scope.callID);
+		}
 	}
 	/** Delivery closes a demand, never grants replay authority. */
 	delivered(handoff: ProcessHandoff): void {
