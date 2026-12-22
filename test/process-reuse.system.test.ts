@@ -515,6 +515,11 @@ test("findEphemeralSubtreeWrites accepts intra-subtree regular-file renames and 
 	intra.exit();
 	const intraPaths = await observer.findEphemeralSubtreeWrites(await intra.tail.read(), []);
 	expect(intraPaths).toEqual(new Set(["/tmp/go-build-2", "/tmp/go-build-2/pkg.tmp", "/tmp/go-build-2/pkg.a"]));
+	const interval = { pid: 101, start: 0 };
+	expect(await observer.findEphemeralSubtreeWrites(await intra.tail.read(), [], interval)).toEqual(intraPaths);
+	// A failed access by a different process still observes the temporary name.
+	intra.finish(intra.begin(257, 0x1021, [-100, 0, 0], ["/tmp/go-build-2/pkg.a"], 0, 102), -2, 102);
+	expect(await observer.findEphemeralSubtreeWrites(await intra.tail.read(), [], interval)).toBeUndefined();
 
 	const escape = executionTrace();
 	escape.image("/tools/go");

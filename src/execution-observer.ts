@@ -1231,6 +1231,8 @@ export interface TraceTail extends AsyncDisposable {
 	readonly readPaths?: ReadonlySet<string>;
 	readonly listedPaths?: ReadonlySet<string>;
 	readonly writtenPaths?: ReadonlySet<string>;
+	/** Occurrences of each resolved operand in exactly this tail, including failed calls and broker records. */
+	readonly pathUses: ReadonlyMap<string, number>;
 	readonly byPid: ReadonlyMap<number, readonly BinaryRecord[]>;
 	readonly parents: ReadonlyMap<number, number>;
 	readonly replaced: ReadonlySet<number>;
@@ -1470,6 +1472,7 @@ export function traceTail(
 	const semanticRoots = (options.guardFilesystemSemanticsWithin ?? []).map((name) => path.posix.resolve(name));
 	const ownedPids = new Set<number>();
 	const files = new Map<number, BinaryRecord[]>();
+	const pathUses = new Map<string, number>();
 	const parents = new Map<number, number>();
 	const replaced = new Set<number>();
 	const writes: TracedWrite[] = [];
@@ -1581,6 +1584,7 @@ export function traceTail(
 			if (resolvedSock) record.socket = resolvedSock;
 		}
 		record.paths = paths(record, current.value) ?? null;
+		for (const name of record.paths ?? []) pathUses.set(name, (pathUses.get(name) ?? 0) + 1);
 		if (record.child) cwds.set(record.child, record.sharedFS ? current : { ...current });
 		const ok = record.result !== undefined && record.result >= 0;
 		const resolvedCanonicalPath = (expectedKey?: string): string | undefined => {
@@ -1883,7 +1887,7 @@ export function traceTail(
 		get unsafe() {
 			return unsafe || [...pending].some(isUnsafePendingRecord);
 		},
-		byPid: files, parents, replaced,
+		byPid: files, parents, replaced, pathUses,
 		read() {
 			if (!reading) {
 				const current = advance().finally(() => {
@@ -1907,6 +1911,7 @@ export function traceTail(
 			await reading?.catch(() => undefined);
 			await queued?.catch(() => undefined);
 			files.clear();
+			pathUses.clear();
 			parents.clear();
 			replaced.clear();
 			cwds.clear();
@@ -2059,23 +2064,19 @@ export async function findEphemeralSubtreeWrites(
 ): Promise<Set<string> | undefined> {
 	const { byPid } = snap;
 	const slice = createEventLoopSlice(signal);
-	let selected: ReadonlyMap<number, number>;
 	let ordered: readonly BinaryRecord[];
 	if (execution) {
 		const view =
-			preselected &&
+			preselected?.snap === snap &&
 			preselected.root.pid === execution.pid &&
 			preselected.root.start === execution.start
 				? preselected
 				: await selectExecutionSubtree(snap, execution, signal);
 		if (!view) return undefined;
-		selected = view.selected;
 		ordered = view.ordered;
 	} else {
-		const mutableSelected = new Map<number, number>();
 		const mutableOrdered: BinaryRecord[] = [];
-		for (const [pid, lines] of byPid) {
-			mutableSelected.set(pid, 0);
+		for (const lines of byPid.values()) {
 			for (const record of lines) {
 				const yieldPromise = slice();
 				if (yieldPromise) await yieldPromise;
@@ -2083,7 +2084,6 @@ export async function findEphemeralSubtreeWrites(
 			}
 		}
 		if (mutableOrdered.length > 1) mutableOrdered.sort((a, b) => a.order - b.order);
-		selected = mutableSelected;
 		ordered = mutableOrdered;
 	}
 	const writtenPaths = new Set<string>();
@@ -2105,9 +2105,13 @@ export async function findEphemeralSubtreeWrites(
 	if (!writtenPaths.size) return writtenPaths;
 	const states = new Map<string, "absent" | "file" | "dir">();
 	const completed = new Set<string>();
+	// A subtree owns all observations of a temporary name iff its count matches the full trace.
+	const localUses = execution ? new Map<string, number>() : undefined;
 	for (const record of ordered) {
 		const yieldPromise = slice();
 		if (yieldPromise) await yieldPromise;
+		if (localUses) for (const name of record.paths ?? [])
+			if (writtenPaths.has(name)) localUses.set(name, (localUses.get(name) ?? 0) + 1);
 		if (record.broker) continue;
 		if (record.incomplete || record.unsupported || record.pending) {
 			if (!record.paths?.length || record.paths.some((p) => writtenPaths.has(p))) return undefined;
@@ -2118,19 +2122,7 @@ export async function findEphemeralSubtreeWrites(
 	}
 	for (const target of writtenPaths) {
 		if (states.get(target) !== "absent" || !completed.has(target)) return undefined;
-	}
-	if (execution) {
-		for (const [pid, lines] of byPid) {
-			const cutoff = selected.get(pid);
-			const end = cutoff === undefined ? lines.length : cutoff;
-			for (let i = 0; i < end; i++) {
-				const yieldPromise = slice();
-				if (yieldPromise) await yieldPromise;
-				for (const target of lines[i]!.paths ?? []) {
-					if (writtenPaths.has(target)) return undefined;
-				}
-			}
-		}
+		if (localUses && localUses.get(target) !== snap.pathUses.get(target)) return undefined;
 	}
 	return writtenPaths;
 }
