@@ -207,7 +207,7 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 			readonly permissionKey: string;
 		}
 	>();
-	const describeOperation = (binding: ProcessExecutionBinding, permission: ActionKey) => {
+	const describeOperation = (binding: ProcessExecutionBinding, permission: ActionKey, applied = true) => {
 		const reference = new WeakRef(binding);
 		const descriptor = Object.freeze({
 			backend: "linux_process_reuse",
@@ -217,15 +217,15 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 				effect: "unbounded" as const,
 				requirements: UNRESTRICTED_PROCESS_EFFECTS,
 			}),
-			writesVersion: binding.writesVersion,
+			outputs: applied && binding.outputs ? () => reference.deref()?.outputs?.() : undefined,
 			executionMs: binding.executionMs,
 			get available() {
 				const current = reference.deref();
 				return current ? backend.bindingAvailable(current) : false;
 			},
-			change: (paths: readonly string[]) => {
+			change: (paths: readonly string[], applied?: ReadonlyMap<string, unknown>) => {
 				const current = reference.deref();
-				return current ? backend.bindingChange(current, paths) : "unknown" as const;
+				return current ? backend.bindingChange(current, paths, applied) : "unknown" as const;
 			},
 		});
 		operations.set(descriptor, {
@@ -299,8 +299,8 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 						backend.observeBindings(
 							scope,
 							() => (enabled && cwd ? backend.observeNative(cwd, scope, signal, execute) : execute()),
-							(bindings, computations) => {
-								const described = action ? bindings.map((binding) => describeOperation(binding, action)) : [];
+							(bindings, computations, applied) => {
+								const described = action ? bindings.map((binding) => describeOperation(binding, action, applied.has(binding))) : [];
 								observe(described, computations);
 							},
 							learn,

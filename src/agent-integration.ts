@@ -43,7 +43,7 @@ import {
 import type { PatternAwareSettings, PatternAwareStore } from "./pattern-aware.ts";
 import { createPatternPlanSource, patternAwareSettings } from "./pattern-aware.ts";
 import { piToolErrorSettlement } from "./pi-tool-invocation.ts";
-import { asRecord, immutableSnapshot, isImmutableSnapshot, speculativeTempDir, stableValueHash } from "./primitives.ts";
+import { asRecord, immutableSnapshot, isImmutableSnapshot, speculativeTempDir, stableEqual, stableValueHash } from "./primitives.ts";
 import { type ResourceVersionToken, tryObserveResourceChanges } from "./resource-version.ts";
 import { ProvenanceCertificateStore } from "./reuse-store.ts";
 import type {
@@ -715,6 +715,7 @@ function assembleAgentExecutionHost(
 		admission?: AbortController;
 		nativeMutated?: boolean;
 		writtenPaths?: readonly string[];
+		delivered?: readonly ExecutionOperationBinding[];
 		nativeCursor?: ResourceVersionToken;
 	};
 	type PredictionState =
@@ -766,10 +767,8 @@ function assembleAgentExecutionHost(
 			turnID: string;
 			startDecision: number;
 			lastDecision: number;
-			run: SpeculativeRun<ToolSettlement>;
-			startedAt: number;
 			after?: string;
-			refuted?: AbortController;
+			refuted: AbortController;
 			descriptor?: CandidateEventDescriptor;
 			state: PredictionState;
 		}
@@ -834,7 +833,7 @@ function assembleAgentExecutionHost(
 			const requested = consumed || operations.get(id)?.requested === true;
 			// A cached result alone owns no future execution. A delivery or independent
 			// output version can carry the operation forward across an input change.
-			if (!requested && !binding.writesVersion) continue;
+			if (!requested && !binding.outputs) continue;
 			operations.delete(id);
 			operations.set(id, { key, binding, requested });
 			if (operations.size > currentSettings.resourceCacheMaxEntries)
@@ -969,6 +968,7 @@ function assembleAgentExecutionHost(
 									scope,
 									invoke,
 									(bindings, steps) => {
+										state.delivered = bindings;
 										recordOperations(action, bindings, true);
 										if (steps) observedSteps.push(...steps);
 									},
@@ -1022,8 +1022,11 @@ function assembleAgentExecutionHost(
 						},
 					};
 				},
-				observed: async (_call, key, branch) => {
-					if (branch?.operations) recordOperations(key, branch.operations, true);
+				observed: async (call, key, branch) => {
+					if (branch?.operations) {
+						calls.get(call)!.delivered = branch.operations;
+						recordOperations(key, branch.operations, true);
+					}
 				},
 				rejection: (call, rejection) => calls.get(call)?.rejections.push(rejection),
 				event: (call, id, route, status, ms, branch, failure) => {
@@ -1090,12 +1093,6 @@ function assembleAgentExecutionHost(
 	const refresh = async () => {
 		currentSettings = await resolveSettings();
 	};
-	const unreleased = new Set<string>();
-	const pendingReleases = new PendingTasks();
-	let releaseFailure: unknown;
-	const recordReleaseFailure = (error: unknown) => {
-		releaseFailure ??= error;
-	};
 	let taskAdmission = new AbortController();
 	const windows = new Map<number, ContinuationWindow>();
 	const windowFor = (sequence: number) => {
@@ -1113,15 +1110,12 @@ function assembleAgentExecutionHost(
 	};
 	const combineSignals = (a?: AbortSignal, b?: AbortSignal): AbortSignal | undefined =>
 		a && b && a !== b ? AbortSignal.any([a, b]) : (a ?? b);
-	const releaseRun = (id: string): void => {
-		if (!unreleased.delete(id)) return;
-		try {
-			const out = session.release(id);
-			if (out && typeof out.then === "function")
-				pendingReleases.track(out.then(undefined, recordReleaseFailure));
-		} catch (error) {
-			recordReleaseFailure(error);
-		}
+	let releaseFailure: unknown;
+	const withdraw = (id: string) => {
+		if (local) return local.release(id);
+		void pending.track((async () => {
+			try { await session.release(id); } catch (error) { releaseFailure ??= error; }
+		})());
 	};
 	const settlePrediction = (
 		id: string,
@@ -1134,10 +1128,10 @@ function assembleAgentExecutionHost(
 		const ownerTurn = retiringTurn ?? turns.get(p.turnID)?.turn;
 		if (!ownerTurn || ownerTurn.signal.aborted || (settlement.observation === "observed" &&
 			settlement.match.matched && settlement.match.relation.kind === "exact" && !p.after && p.lastDecision <= decision))
-			releaseRun(id);
+			withdraw(id);
 		else if (p.lastDecision > p.startDecision)
-			ownerTurn.signal.addEventListener("abort", () => releaseRun(id), { once: true });
-		if (predictionLearning(settlement, served).matched === false) p.refuted?.abort();
+			ownerTurn.signal.addEventListener("abort", () => withdraw(id), { once: true });
+		if (predictionLearning(settlement, served).matched === false) p.refuted.abort();
 		const info = { sessionID, turnID: p.turnID, tool: p.prediction.tool, action: p.key, settlement, served };
 		void subscriptions.publish("prediction_settled", info);
 		void subscriptions.publish("prediction_feedback", {
@@ -1206,20 +1200,9 @@ function assembleAgentExecutionHost(
 				calls.set(call, { tool, turnID, binding, prediction, rejections: [] });
 				const effect = actionSemantics.effect(key) ?? "unbounded";
 				const after = effect !== "observation" ? (opts.previousWrite ?? opts.after) : opts.after;
-				const runSignal = crossTurn
-					? combineSignals(opts.signal, external)
-					: combineSignals(signal, opts.signal);
+				const runSignal = combineSignals(crossTurn ? lifetime : signal, opts.signal);
 				const occurrence = after ? undefined : opts.occurrence;
 				const run = measured(call, () => session.speculate(call, { after, signal: runSignal, admitSignal: occurrence?.admit.signal }));
-				unreleased.add(run.runID);
-				if (occurrence) void occurrence.observed.promise.then((live) => {
-					if (live?.key === key.key) releaseRun(run.runID);
-				});
-				if (runSignal) {
-					const onCancel = () => releaseRun(run.runID);
-					if (runSignal.aborted) onCancel();
-					else runSignal.addEventListener("abort", onCancel, { once: true });
-				}
 				let refuted: AbortController | undefined;
 				if (!preview) {
 					refuted = new AbortController();
@@ -1234,8 +1217,6 @@ function assembleAgentExecutionHost(
 						prediction,
 						key,
 						turnID,
-						run,
-						startedAt: performance.now(),
 						after,
 						refuted,
 						startDecision: sequenceAtStart,
@@ -1401,16 +1382,25 @@ function assembleAgentExecutionHost(
 		if (!local || !tools || !currentSettings.enabled || !currentSettings.prepareObservedOperations ||
 			currentSettings.reuseEnabled === false || closed || admitSignal.aborted) return;
 		const session = local;
+		// A commit may materialize only part of a different producer's output version.
+		const applied = new Map<string, unknown>();
+		for (const item of state.delivered ?? [])
+			for (const output of item.outputs?.() ?? []) applied.set(output.path, output);
 		void pending.track(Promise.allSettled(
 			[...operations].map(async ([id, item]) => {
 				const { key, binding, requested } = item;
 				if (binding.available === false || binding.fed) return operations.delete(id);
-				// The current demand already executed this action. Its own changes are not a new demand.
-				if (key.key === state.binding.action?.key || admitSignal.aborted) return;
+				if (admitSignal.aborted) return;
+				const same = key.key === state.binding.action?.key;
+				if (same && (!applied.size || !binding.outputs)) return;
+				if (!requested && applied.size) {
+					const outputs = binding.outputs?.();
+					if (outputs?.length && outputs.every(e => stableEqual(e, applied.get(e.path)))) return operations.delete(id);
+				}
 				const tool = tools.find((t) => t.name === key.tool);
 				if (!tool || stableValueHash(tool.parameters ?? null) !== key.schemaHash) return;
-				const change = writtenPaths && binding.change?.(writtenPaths);
-				if (change === "disjoint" || (change !== "direct" && !requested)) return;
+				const change = writtenPaths && binding.change?.(writtenPaths, applied);
+				if (change === "disjoint" || (change !== "direct" && (!requested || same))) return;
 				const permission = (await resolveBinding(tool.name, key.input, key.schemaHash, tool)).action;
 				const definition = permission && actionSemantics.definition(permission);
 				if (!permission || permission.key !== key.key || permission.hash !== binding.permissionHash || !definition || closed || admitSignal.aborted || operations.get(id) !== item)
@@ -1428,9 +1418,7 @@ function assembleAgentExecutionHost(
 					},
 				});
 				calls.set(call, { tool, turnID, binding: { action: op }, rejections: [] });
-				const run = measured(call, () => session.speculate(call, { detached: true, admitSignal }));
-				unreleased.add(run.runID);
-				await run.completion.finally(() => releaseRun(run.runID));
+				await measured(call, () => session.speculate(call, { detached: true, admitSignal })).completion;
 			}),
 		));
 	};
@@ -1745,13 +1733,13 @@ function assembleAgentExecutionHost(
 			activeTurn.finalizedOutputs = finalizedActions;
 			const turnSeq = activeTurn.sequence;
 			closeContinuations(turnSeq);
-			for (const [id, p] of [...predictions]) {
+			for (const [id, p] of predictions) {
 				if (
 					p.lastDecision <= turnSeq &&
 					!finalizedActions.some((target) => actionKeyMatch(p.key, target))
 				) {
-					p.refuted?.abort();
-					if (p.state.kind === "running") releaseRun(id);
+					p.refuted.abort();
+					if (p.state.kind === "running") withdraw(id);
 				}
 			}
 		},
@@ -1763,15 +1751,12 @@ function assembleAgentExecutionHost(
 			try {
 				closeContinuations();
 				for (const id of [...turns.keys()]) await finishTurn(id);
-				for (const id of [...unreleased]) releaseRun(id);
-				await pendingReleases.drain();
 				let closeFailure: unknown;
 				try {
 					await session.close();
 				} catch (error) {
 					closeFailure = error;
 				}
-				await pendingReleases.drain();
 				await pending.drain();
 				await subscriptions.publish("session_closed", { sessionID, terminal: true });
 				if (closeFailure !== undefined) throw closeFailure;

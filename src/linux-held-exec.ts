@@ -420,23 +420,16 @@ export interface CapturedBindingNode {
 	readonly blocks?: bigint;
 	readonly blksize?: bigint;
 }
-export type CapturedPathProof =
-	| {
-			readonly kind: "object";
-			readonly chain: readonly CapturedBindingNode[];
-			readonly resolvedPath?: string;
-			readonly resolvedChain?: readonly CapturedBindingNode[];
-			readonly resolvedMode?: "follow" | "parent";
-	  }
-	| {
-			readonly kind: "absence";
-			readonly existingPrefix: string;
-			readonly firstMissing: string;
-			readonly chain: readonly CapturedBindingNode[];
-			readonly resolvedPath?: string;
-			readonly resolvedChain?: readonly CapturedBindingNode[];
-			readonly resolvedMode?: "follow" | "parent";
-	  };
+export type CapturedPathProof = {
+	readonly chain: readonly CapturedBindingNode[];
+	readonly resolvedPath?: string;
+	readonly resolvedChain?: readonly CapturedBindingNode[];
+	readonly resolvedMode?: "follow" | "parent";
+} & ({ readonly kind: "object" } | {
+	readonly kind: "absence";
+	readonly existingPrefix: string;
+	readonly firstMissing: string;
+});
 export function bindExecutionDomainProof(
 	domain: ReturnType<Awaited<ReturnType<typeof executionDomainCollector>>["open"]>,
 	root: string,
@@ -688,6 +681,8 @@ export function bindExecutionDomainProof(
 				const locks: Array<{ readonly path: string; readonly exclusive: boolean }> = [];
 				const freePorts: number[] = [];
 				const missingResolved = new Map<string, string>();
+				const checkedNames = new Set<string>();
+				const checkedPrefixes = new Map<string, { proof: CapturedPathProof; strength: DependencyContinuityStrength; admit: boolean }>();
 				const observedMasks = new Map<string, number>();
 				try {
 					for (const input of dependencies) {
@@ -740,19 +735,23 @@ export function bindExecutionDomainProof(
 							if (input.kind === "absence") {
 								const absenceProof = capturedProofs?.get(target);
 								if (absenceProof?.kind === "absence") {
-									let stillMissing = false;
-									try {
-										lstatSync(absenceProof.firstMissing);
-									} catch (error) {
-										stillMissing = ["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "");
+									const { firstMissing, existingPrefix: prefix } = absenceProof;
+									if (!checkedNames.has(firstMissing)) {
+										let absent = false;
+										try { absent = lstatSync(firstMissing, { throwIfNoEntry: false }) === undefined; }
+										catch { /* Only ENOENT proves absence. */ }
+										if (!absent) {
+											if (supported) reason = `input_changed:seal_chain:absence_present:${firstMissing}`;
+											supported = false;
+											continue;
+										}
+										checkedNames.add(firstMissing);
 									}
-									if (!stillMissing) {
-										if (supported)
-											reason = `input_changed:seal_chain:absence_present:${absenceProof.firstMissing}`;
-										supported = false;
-										continue;
-									}
-									const prefix = absenceProof.existingPrefix;
+									const prior = checkedPrefixes.get(prefix);
+									if (prior && prior.strength === strength && prior.admit === admitLeaf &&
+										prior.proof.chain === absenceProof.chain && prior.proof.resolvedPath === absenceProof.resolvedPath &&
+										prior.proof.resolvedChain === absenceProof.resolvedChain && prior.proof.resolvedMode === absenceProof.resolvedMode) continue;
+									checkedPrefixes.set(prefix, { proof: absenceProof, strength, admit: admitLeaf });
 									const targetLabel = `absence(${logical})->${prefix}`;
 									observe(prefix, strength, admitLeaf, targetLabel);
 									verifyExactChain(prefix, absenceProof.chain, strength, target, true);

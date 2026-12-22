@@ -550,6 +550,15 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		entry.fulfilled = true;
 		this.releaseUnreferenced(entry);
 	}
+	private releaseOccurrence(entry: Entry<Output>, callID: string): boolean {
+		let released = false;
+		for (const handle of [...entry.handles]) {
+			if (handle.occurrence?.id !== callID || !handle.occurrence.admission.aborted) continue;
+			released = true;
+			this.release(handle.id);
+		}
+		return released;
+	}
 	private releaseUnreferenced(entry: Entry<Output>, retire = false) {
 		if (this.hasActiveLeases(entry, retire)) return;
 		if (this.running.has(entry)) {
@@ -899,11 +908,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 								},
 								onRetryAfterDelivery: parent ? undefined : (callID) => {
 									if (callID === undefined) return this.fulfilled(entry);
-									for (const handle of entry.handles) {
-										if (handle.occurrence?.id !== callID || !handle.occurrence.admission.aborted) continue;
-										this.fulfilled(entry);
-										this.release(handle.id);
-									}
+									if (this.releaseOccurrence(entry, callID)) this.fulfilled(entry);
 								},
 								onConsumerRefs: (count) => {
 									entry.externalRefs = count;
@@ -1181,7 +1186,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 				const adopted = delivery ? await withRetainedFilesystemReadView(adoptMatched) : await adoptMatched();
 				if (!adopted) continue;
 				const { output, view } = adopted;
-				if (delivery) await this.hooks.observed?.(call, key, execution.output).catch(() => {});
+				if (delivery && !view.validate) await this.hooks.observed?.(call, key, execution.output).catch(() => {});
 				return {
 					output,
 					served: true,
@@ -1391,7 +1396,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					admitted?.();
 					await releasePinned();
 					handle.settled = true;
-					if (!handle.entry || handle.released) this.release(id);
+					if (!handle.entry || handle.released || handle.detached) this.release(id);
 					if (parent && --parent.parentUsers === 0 && parent.released) this.release(parent.id);
 				}
 			})(),
@@ -1457,7 +1462,10 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			const delivered = () => {
 				// Demand is tied to producers seen by this lookup, never a later occupant of the same key.
 				if (key && !signal.aborted) for (const entry of skipped)
-					if (entry.key?.key === key.key) this.fulfilled(entry);
+					if (entry.key?.key === key.key) {
+						this.fulfilled(entry);
+						if (call.id) this.releaseOccurrence(entry, call.id);
+					}
 			};
 			while (!backend && key && this.limits().maxEntries) {
 				signal.throwIfAborted();
@@ -1537,6 +1545,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					if (backend && call.id) {
 						const hit = await this.backendHit(backend, call.id, pinned, signal);
 						if (hit) return { output, ...hit };
+						for (const entry of pinned) this.releaseOccurrence(entry, call.id);
 					}
 					if (backend && effect !== "observation") this.adoptedHandles.clear();
 					delivered();

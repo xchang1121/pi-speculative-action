@@ -944,6 +944,7 @@ function processLookupKeys(prototype: ExecPrototype) {
 }
 interface BindingLaunch {
 	binding?: ProcessExecutionBinding;
+	readonly replay?: boolean;
 	readonly descendants?: readonly BindingLaunch[];
 }
 /** Resolve preparation once in launch order, after publication. Each child keeps its own certificate. */
@@ -952,6 +953,9 @@ function bindingRoots(launches: readonly BindingLaunch[], limit = Infinity): rea
 	for (const launch of launches) {
 		if (!covered.has(launch)) {
 			if (!launch.binding?.available) continue;
+			// A wrapper whose only child supplied the committed version has no stronger rebuild evidence.
+			const children = launch.descendants;
+			if (children?.length === 1 && children[0]?.replay && children[0].binding?.outputs) continue;
 			if (roots.size >= limit) break;
 			roots.set(launch.binding.key, launch.binding);
 		}
@@ -965,11 +969,11 @@ interface NativeLaunch extends BindingLaunch {
 	descendants?: NativeLaunch[];
 }
 /** Only links preparation intents. Never infer a computation identity or a proof from process ancestry. */
-function nativeLaunch(observation: NativeObservation, process: HeldExecProcess, order: number, binding?: ProcessExecutionBinding) {
+function nativeLaunch(observation: NativeObservation, process: HeldExecProcess, order: number, replay = false) {
 	const { live, launches } = observation;
 	let pid = process.pid;
-	let task = !binding || live.size ? processStat(pid) : undefined;
-	const launch: NativeLaunch = { birth: task?.birth, binding, order };
+	let task = !replay || live.size ? processStat(pid) : undefined;
+	const launch: NativeLaunch = { birth: task?.birth, replay, order };
 	launches.push(launch);
 	for (let depth = 0; live.size && task && depth < speculativeConfig().nativeBuild.domainParentDepth; depth++) {
 		const parent = live.get(pid);
@@ -981,7 +985,7 @@ function nativeLaunch(observation: NativeObservation, process: HeldExecProcess, 
 		if (!(pid > 1)) break;
 		task = processStat(pid);
 	}
-	if (!binding && launch.birth) live.set(process.pid, launch);
+	if (!replay && launch.birth) live.set(process.pid, launch);
 	return launch;
 }
 interface NativeObservation extends Pick<ExecutionResourceContext, "inputs" | "acceptOperationScope"> {
@@ -1025,6 +1029,7 @@ export class LinuxProcessReuseBackend {
 		observe: (
 			bindings: readonly ProcessExecutionBinding[],
 			computations: readonly TimelineDependency[],
+			applied: ReadonlySet<ProcessExecutionBinding>,
 		) => void,
 		learn = false,
 		inputs?: ExecutionResourceContext["inputs"],
@@ -1054,6 +1059,7 @@ export class LinuxProcessReuseBackend {
 				observe(
 					bindingRoots(observation.launches.sort((a, b) => a.order - b.order), this.store.limits.maxCertificates),
 					Object.freeze([...observation.computations, ...observation.heldClock.dependencies()]),
+					new Set(observation.launches.flatMap(l => l.replay && l.binding?.outputs ? [l.binding] : [])),
 				);
 			} catch {
 				/* Learning cannot replace the native result or error. */
@@ -1422,12 +1428,18 @@ export class LinuxProcessReuseBackend {
 	executionBindings(scope: ExecutionScope): readonly ProcessExecutionBinding[] {
 		return this.handoffs.bindings(scope);
 	}
-	bindingChange(binding: ProcessExecutionBinding, paths: readonly string[]): "direct" | "disjoint" | "unknown" {
+	bindingChange(binding: ProcessExecutionBinding, paths: readonly string[], applied?: ReadonlyMap<string, unknown>): "direct" | "disjoint" | "unknown" {
 		const invocation = this.handoffs.resolveBinding(binding, binding.scope);
 		const latest = this.handoffs.results(binding.key, binding.scope)[0];
 		if (!invocation || !latest?.dependencyCertificate.complete) return "unknown";
-		const changed = filesystemPathIndex(paths);
-		// Parent directory notifications may name a changed sibling. They only warrant a lookup.
+		// Only a refresh supplies a delivery. Live invalidation still sees all paths.
+		const delivered = new Set<string>();
+		if (applied?.size) for (const e of latest.result.journal) {
+			if (e.kind !== "workspace" || !stableEqual(applied.get(e.path), e)) continue;
+			delivered.add(e.path);
+			delivered.add(path.dirname(e.path));
+		}
+		const changed = filesystemPathIndex(delivered.size ? paths.filter(p => !delivered.has(p)) : paths);
 		let overlap = changed.hasAncestorOrSelf(invocation.cwd) || changed.hasAncestorOrSelf(invocation.executable);
 		for (const dep of latest.dependencyCertificate.dependencies) {
 			if (dep.kind === "free_port") continue;
@@ -4783,6 +4795,11 @@ export class LinuxProcessReuseBackend {
 				acquired,
 			});
 			const { output, computation } = replay;
+			// Resolve ancestry while the process is held. Only an acknowledgement can attach the binding.
+			const binding = acquired.producer?.binding;
+			const launch = binding && observation && !observation.closed && sameScope(observation.scope, scope) &&
+				observation.launches.length < this.store.limits.maxCertificates
+				? nativeLaunch(observation, process, order, true) : undefined;
 			const decision = measured({
 				kind: "replay",
 				exitCode: (replay.exit as { kind: "code"; code: number }).code,
@@ -4821,10 +4838,8 @@ export class LinuxProcessReuseBackend {
 						}
 					: {}),
 				adopted: () => {
-					const binding = acquired.producer?.binding;
 					if (observation && !observation.closed && sameScope(observation.scope, scope)) {
-						if (binding && observation.launches.length < this.store.limits.maxCertificates &&
-							this.handoffs.resolveBinding(binding, scope)) nativeLaunch(observation, process, order, binding);
+						if (launch && binding && this.handoffs.resolveBinding(binding, scope)) launch.binding = binding;
 						// Native acknowledgement consumes borrowed inputs; lookup alone is validation.
 						observation.computations.push(computation);
 					}

@@ -6,6 +6,7 @@ import { executionDomainCollector, executionDomainProof, LinuxHeldExecBoundary, 
 import { isPoisonedEffectCommit } from "../src/execution-world.ts";
 import { nativeProcessLibrary, spawnControlled } from "../src/process-startup.mjs";
 import { sha256Digest } from "../src/primitives.ts";
+import { createSharedValidationCache, withDependencyValidationScope } from "../src/process-reuse.ts";
 import { WorkspaceStructureCapture } from "../src/workspace-sandbox.ts";
 
 const linux = test.skipIf(process.platform !== "linux");
@@ -107,6 +108,36 @@ linux("probes non-matching execs without descriptor barrier and acquires barrier
 	}
 });
 
+linux("rebinds missing names when only their unregistered ancestors change", async () => {
+	const root = await mkdtemp(path.join(os.homedir(), "pi-rebind-")), parent = path.join(root, "parent");
+	const binary = await resolveLinuxExecHelper(process.env.PI_SPEC_HELD_EXEC);
+	nativeProcessLibrary(binary);
+	const proof = executionDomainProof(await executionDomainCollector(binary), root);
+	const sharedCache = createSharedValidationCache();
+	const file = { kind: "file", role: "input", path: path.join(root, "known"), contentDigest: sha256Digest("known") } as const;
+	const absent = { kind: "absence", path: path.join(parent, "dir/missing/leaf") } as const;
+	const check = async () => {
+		const snapshot = proof.snapshot();
+		const result = await withDependencyValidationScope({
+			sharedCache, cacheVersion: () => proof.version(), cacheChanges: (v, inputs) => proof.changes(v, inputs),
+		}, validate => validate({ complete: true, taints: [], dependencies: [file, absent] }, { collectProofs: true }));
+		expect(result.status === "valid" && snapshot.seal([absent], p => p, undefined, result.proofs, true)()).toBe(true);
+	};
+	try {
+		await writeFile(file.path, "known");
+		await mkdir(path.join(parent, "dir"), { recursive: true });
+		await check();
+		await rename(parent, parent + "-old");
+		await mkdir(path.join(parent, "dir"), { recursive: true });
+		await check();
+		await rename(parent, parent + "-new");
+		await symlink(parent + "-old", parent);
+		await check();
+	} finally {
+		proof.close();
+		await rm(root, { recursive: true, force: true });
+	}
+});
 linux.each([1, 1366])("keeps continuous input proof across %s dependencies", { timeout: 30_000 }, async (count) => {
 	const root = await mkdtemp(path.join(os.homedir(), "pi-input-proof-")), directory = path.join(root, "inputs");
 	const binary = await resolveLinuxExecHelper(process.env.PI_SPEC_HELD_EXEC);

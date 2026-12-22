@@ -4,6 +4,7 @@ import path from "node:path";
 import { speculativeConfig } from "./config-schema.ts";
 import type { ExecutionOperationAdoption, ExecutionScope } from "./execution-world.ts";
 import { EffectCommitFailure, effectCommitFailure, snapshotExecutionScope } from "./execution-world.ts";
+import type { CapturedBindingNode as ValidatedBindingNode, CapturedPathProof as ValidatedPathProof } from "./linux-held-exec.ts";
 import type { FilesystemObservationEvidence, FilesystemObservationField } from "./filesystem-evidence.ts";
 import {
 	cachedCapture,
@@ -87,30 +88,7 @@ export interface ProvenanceValidationContext {
 	/** When true, return per-certificate lookup, resolved-endpoint, and absence-prefix proofs on valid results. */
 	readonly collectProofs?: boolean;
 }
-export interface ValidatedBindingNode {
-	readonly dev: bigint;
-	readonly ino: bigint;
-	readonly isSymlink?: boolean;
-	readonly blocks?: bigint;
-	readonly blksize?: bigint;
-}
-export type ValidatedPathProof =
-	| {
-			readonly kind: "object";
-			readonly chain: readonly ValidatedBindingNode[];
-			readonly resolvedPath?: string;
-			readonly resolvedChain?: readonly ValidatedBindingNode[];
-			readonly resolvedMode?: "follow" | "parent";
-	  }
-	| {
-			readonly kind: "absence";
-			readonly existingPrefix: string;
-			readonly firstMissing: string;
-			readonly chain: readonly ValidatedBindingNode[];
-			readonly resolvedPath?: string;
-			readonly resolvedChain?: readonly ValidatedBindingNode[];
-			readonly resolvedMode?: "follow" | "parent";
-	  };
+export type { ValidatedBindingNode, ValidatedPathProof };
 export interface CachedObservedDependency {
 	readonly value: DynamicDependency | string | undefined;
 	readonly physicalPath?: string;
@@ -154,7 +132,6 @@ function resetSharedValidationCache(cache: SharedValidationCache, version: bigin
 	cache.depsByInode.clear();
 	cache.ephemeralStats.clear();
 	cache.ephemeralObserved.clear();
-	cache.ancestorCache.clear();
 }
 function resolveAncestorChain(
 	startPath: string,
@@ -380,6 +357,8 @@ export async function withDependencyValidationScope<T>(
 				if (currentVersion !== undefined) {
 					const cache = context.sharedCache;
 					if (cache.version !== currentVersion) {
+						// A lookup can visit ancestors before it registers any inode. They belong to this epoch.
+						cache.ancestorCache = new Map();
 						if (cache.version !== undefined && context.cacheChanges && cache.inodes.size > 0) {
 							const delta = context.cacheChanges(cache.version, [...cache.inodes.values()]);
 							if (!delta) {
@@ -394,17 +373,14 @@ export async function withDependencyValidationScope<T>(
 								const dirty = delta.unstable?.size
 									? new Set([...delta.objects, ...delta.unstable])
 									: delta.objects;
-								if (dirty.size > 0) {
-									cache.ancestorCache.clear();
-									for (const inodeKey of dirty) {
-										const deps = cache.depsByInode.get(inodeKey);
-										if (deps) {
-											for (const statKey of deps.stats) cache.syncStats.delete(statKey);
-											for (const obsKey of deps.observed) cache.observed.delete(obsKey);
-											cache.depsByInode.delete(inodeKey);
-										}
-										cache.inodes.delete(inodeKey);
+								for (const inodeKey of dirty) {
+									const deps = cache.depsByInode.get(inodeKey);
+									if (deps) {
+										for (const statKey of deps.stats) cache.syncStats.delete(statKey);
+										for (const obsKey of deps.observed) cache.observed.delete(obsKey);
+										cache.depsByInode.delete(inodeKey);
 									}
+									cache.inodes.delete(inodeKey);
 								}
 								cache.version = delta.version;
 							}
@@ -639,38 +615,43 @@ async function validateDependenciesInView(
 		// No symlink along lookup: preserve the exact validated stat on the leaf rather than a separate lstat.
 		return { kind: "object", chain: [leafNode, ...lookupChain.slice(1)] };
 	};
+	// A missing name and its ancestors are facts of this one validation view only.
+	type Absence = Extract<ValidatedPathProof, { kind: "absence" }>;
+	const absenceParents = new Map<string, Absence>();
 	const buildAbsenceProof = (physicalPath: string): ValidatedPathProof | undefined => {
 		const normalized = path.resolve(physicalPath);
+		const directory = path.dirname(normalized);
 		let firstMissing = normalized;
-		let cur = path.dirname(normalized);
+		let cur = directory;
 		for (;;) {
+			const known = absenceParents.get(cur);
+			if (known) {
+				const proof = known.existingPrefix === cur ? { ...known, firstMissing } : known;
+				if (cur !== directory) absenceParents.set(directory, proof);
+				return proof;
+			}
 			try {
 				const view = readView(cur);
-				const st = view.statWithPathSync(cur, false)?.stat ?? lstatSync(cur, { bigint: true });
-				const leafNode: ValidatedBindingNode = { dev: st.dev, ino: st.ino, isSymlink: st.isSymbolicLink() };
-				const chain = resolveParentChain(cur, leafNode);
-				if (!chain) return undefined;
-				let resolvedPath: string | undefined;
-				let resolvedChain: readonly ValidatedBindingNode[] | undefined;
-				if (chain.some((node) => node.isSymlink)) {
-					try {
-						const resolved = path.resolve(realpathSync.native(cur));
-						if (resolved !== cur) {
-							resolvedPath = resolved;
-							resolvedChain = resolveAncestorChain(resolved, ancestorNodes, statBindingNode);
-							if (!resolvedChain) return undefined;
-						}
-					} catch {
-						return undefined;
+				const observed = view.statIfExistsSync(cur);
+				const st = observed ? observed.stat : view.statWithPathSync(cur, false)?.stat ?? lstatSync(cur, { bigint: true });
+				if (st) {
+					const chain = resolveParentChain(cur, { dev: st.dev, ino: st.ino, isSymlink: st.isSymbolicLink() });
+					if (!chain) return undefined;
+					let resolved = cur;
+					if (chain.some(n => n.isSymlink)) {
+						try { resolved = path.resolve(realpathSync.native(cur)); }
+						catch { return undefined; }
 					}
+					const resolvedChain = resolved !== cur ? resolveAncestorChain(resolved, ancestorNodes, statBindingNode) : undefined;
+					if (resolved !== cur && !resolvedChain) return undefined;
+					const proof: Absence = {
+						kind: "absence", existingPrefix: cur, firstMissing, chain,
+						...(resolvedChain ? { resolvedPath: resolved, resolvedChain } : {}),
+					};
+					absenceParents.set(cur, proof);
+					if (directory !== cur) absenceParents.set(directory, proof);
+					return proof;
 				}
-				return {
-					kind: "absence",
-					existingPrefix: cur,
-					firstMissing,
-					chain,
-					...(resolvedPath && resolvedChain ? { resolvedPath, resolvedChain } : {}),
-				};
 			} catch (error) {
 				if (!missing(error)) return undefined;
 			}
@@ -732,10 +713,11 @@ async function validateDependenciesInView(
 	const readStatSync = (
 		view: FilesystemReadView,
 		physicalPath: string,
-		logicalPath: string,
+		expected: DynamicDependency,
 		follow: boolean,
-		atime: boolean,
 	) => {
+		const logicalPath = expected.path;
+		const atime = expected.kind === "metadata" && (!expected.fields || expected.fields.includes("atimeNs"));
 		const statKey = scope?.sharedCache
 			? `${follow ? 1 : 0}\0${atime ? 1 : 0}\0${physicalPath}`
 			: `${follow ? 1 : 0}\0${physicalPath}`;
@@ -745,6 +727,12 @@ async function validateDependenciesInView(
 				? { ok: true as const, stat: cached.stat, resolvedPath: cached.resolvedPath, proof: cached.proof }
 				: { ok: false as const, value: undefined };
 		try {
+			if (expected.kind === "absence") {
+				const lookup = view.statIfExistsSync(physicalPath);
+				if (lookup) return lookup.stat
+					? { ok: true as const, stat: lookup.stat, proof: undefined, resolvedPath: undefined }
+					: { ok: false as const, value: undefined };
+			}
 			const observed = view.statWithPathSync(physicalPath, follow);
 			if (!observed) return undefined;
 			const proof = needProof ? buildObjectProof(physicalPath, observed.stat, follow, observed.resolvedPath) : undefined;
@@ -790,8 +778,7 @@ async function validateDependenciesInView(
 		if (expected.kind === "absence" && expected.parentEntriesDigest !== undefined) return undefined;
 		if (expected.kind === "file" && expected.aliases) return undefined;
 		const follow = expected.kind === "metadata" ? expected.followSymlinks : false;
-		const needsAtime = expected.kind === "metadata" && (!expected.fields || expected.fields.includes("atimeNs"));
-		const st = readStatSync(view, physicalPath, expected.path, follow, needsAtime);
+		const st = readStatSync(view, physicalPath, expected, follow);
 		if (!st) return undefined;
 		if (!st.ok) {
 			const proof =
@@ -1875,7 +1862,7 @@ export interface ProcessExecutionBinding {
 	/** Latest completed native observation, or the owned result's execution time. */
 	readonly executionMs: number;
 	readonly scope: ExecutionScope;
-	readonly writesVersion?: boolean;
+	readonly outputs?: () => readonly { readonly path: string }[] | undefined;
 	readonly available: boolean;
 }
 type HandoffResult = {
@@ -2043,10 +2030,13 @@ export class ProcessHandoffRegistry<Invocation = never> {
 		const bytes = Buffer.byteLength(JSON.stringify(value));
 		if (bytes > this.maxRetainedBytes) return;
 		const owner = new WeakRef(this.invocations);
-		const binding = Object.freeze({
+		const binding: ProcessExecutionBinding = Object.freeze({
 			key,
-			writesVersion: resident.work?.state.status === "completed" &&
-				resident.work.state.result.candidate.result.journal.some(event => event.kind === "workspace"),
+			outputs: resident.work?.state.status === "completed" &&
+				resident.work.state.result.candidate.result.journal.some(event => event.kind === "workspace") ? () => {
+					const state = owner.deref()?.get(binding)?.resident.work?.state;
+					return state?.status === "completed" ? state.result.candidate.result.journal.filter(e => e.kind === "workspace") : undefined;
+				} : undefined,
 			scope,
 			get executionMs(): number {
 				return owner.deref()?.get(this)?.executionMs ?? 0;
