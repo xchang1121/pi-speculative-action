@@ -555,7 +555,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		if (this.hasActiveLeases(entry, retire)) return;
 		if (this.running.has(entry)) {
 			// Demand for child computations outlives the root receipt. Retiring execution preserves sealed intervals.
-			if (retire || ((entry.fulfilled || entry.outcome || entry.parent) && entry.processExitedAt === undefined) || !this.limits().maxEntries)
+			if (retire || ((entry.fulfilled || entry.parent) && entry.processExitedAt === undefined) || !this.limits().maxEntries)
 				entry.controller.abort(new ExecutionRetired());
 		} else if (candidateBranch(entry) && phase(entry) === "settled" && !this.isCacheRetained(entry))
 			this.remove(entry);
@@ -874,6 +874,12 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 									// Resolve all consumers together. Only the producer owns the remaining work and its lease.
 									entry.partialOnly = (!entry.outcome || !!entry.partialOnly) &&
 										!!options?.continuePartial && route.partialOutputs === true;
+									// Only producers already registered when the receipt fails may outlive their caller.
+									if (!entry.outcome || !entry.partialOnly) {
+										const outputs = entry.partialOnly ? options?.pendingOutputs : undefined;
+										if (outputs?.length) void Promise.allSettled(outputs).then(() => this.fulfilled(entry));
+										else entry.fulfilled = true;
+									}
 									if (!entry.outcome) {
 										endObservation();
 										this.dropFromPool(entry);

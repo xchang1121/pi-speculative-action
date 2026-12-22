@@ -527,6 +527,7 @@ interface SessionWriter {
 	evidenceOrigins?: ReadonlyMap<string, string>;
 	observation?: ExecutionObservation;
 	ownershipReady?: Promise<void>;
+	production?: Promise<void>;
 }
 function mergeObservedAccess(
 	target: Map<string, WorkspaceObservedAccess>,
@@ -573,7 +574,7 @@ interface LiveAdoptabilityResult {
 }
 function registerSessionWriter(session: ActiveSession, writer: SessionWriter): void {
 	session.writers.add(writer);
-	session.ownWriters.push(writer);
+	session.task.ownWriters.push(writer);
 	if (writer.pid !== undefined) {
 		let list = session.writersByPid.get(writer.pid);
 		if (!list) session.writersByPid.set(writer.pid, (list = []));
@@ -715,6 +716,7 @@ function processComputation(input: ProcessComputationInput, publication: AbortSi
 		setPriority: undefined as ((priority: boolean) => void) | undefined,
 		adoptable: input.adoptable !== false,
 		scope: snapshotExecutionScope(input.scope),
+		ownWriters: [] as SessionWriter[],
 		executionBindings: new Map<number, ProcessExecutionBinding>(),
 		computations: [] as TimelineDependency[],
 		incompleteReasons: new Set<string>(),
@@ -2548,7 +2550,8 @@ export class LinuxProcessReuseBackend {
 					});
 				session.inputs = undefined;
 				session.probes.clear();
-				for (const writer of session.ownWriters) session.writers?.delete(writer);
+				for (const writer of session.task.ownWriters) session.writers?.delete(writer);
+				session.task.ownWriters.length = 0;
 				this.pendingCertificates?.release();
 				if (files && !this.disposal) return this.publishFileInputs(files, session, undefined, take);
 			};
@@ -2891,7 +2894,6 @@ export class LinuxProcessReuseBackend {
 			resolveExternalReleased,
 			// Concurrent writers retain their live trace or settled writes for ownership attribution.
 			writers: workspaceWriterRecords(input.workspace),
-			ownWriters: [] as SessionWriter[],
 			writersByPid: new Map<number, SessionWriter[]>(),
 			fileEvidence: new WeakMap<object, SessionWriter>(),
 			// Children write into their parent's captured output sockets.
@@ -3812,6 +3814,7 @@ export class LinuxProcessReuseBackend {
 							order: ++sessionWriterSequence,
 							startedAt: Date.now(),
 							ownershipReady: ownershipSettled.promise,
+							production: domain ? work.completion : undefined,
 							...(domain ? { pid: domain.pid } : { trace: { kind: "traced", tail } }),
 						};
 						registerSessionWriter(session, writer);
@@ -4344,6 +4347,7 @@ export class LinuxProcessReuseBackend {
 						this.setError(session.task, failureDetail(error), "bypasses");
 						return { kind: "bypass" };
 					} finally {
+						if (writer) writer.production = undefined;
 						resolveOwnership?.();
 						releaseRunning?.();
 						await activeProbe;
@@ -4445,7 +4449,7 @@ export class LinuxProcessReuseBackend {
 				dependencies: [],
 				taints: ["trace_incomplete"],
 			};
-			const external = await privateCommits(session, session.sealing.privateSince ?? 0, sessionWriters(session));
+			const external = await privateCommits(session, session.sealing.privateSince ?? 0, session.task.ownWriters);
 			if (external.proof.kind === "incomplete")
 				throw new Error(`unrepresentable writes outside the workspace: ${external.proof.reason}`);
 			const capture = await captureSessionInterval(session);
@@ -4459,7 +4463,7 @@ export class LinuxProcessReuseBackend {
 				throw new Error(`top-level workspace effects are incomplete: ${effects.reason ?? "unknown"}`);
 			}
 			const committedChanges = sandboxWorkspaceChanges(session.sourceRoot, effects);
-			const writers = evidenceSources(sessionWriters(session));
+			const writers = evidenceSources(session.task.ownWriters);
 			const observations = writers.flatMap((writer) => writer.observation ?? []);
 			if (!session.task.adoptable || session.task.incompleteReasons.size > 0) {
 				if (session.inputs && capture.before.materialized) {
@@ -5286,6 +5290,7 @@ function markSessionUnadoptable(
 	session.incompleteReasons.add(reason);
 	if (session.adoptable) {
 		session.onUnadoptable?.(reason, {
+			get pendingOutputs() { return session.ownWriters.flatMap((writer) => writer.production ?? []); },
 			continuePartial:
 				reason.startsWith("external_write:") ||
 				reason.startsWith("top_evidence:external_write:") ||
@@ -6435,7 +6440,7 @@ async function captureDependencies(
 		// A rename/link of this name or an ancestor can retain its object elsewhere.
 		// Unrelated multi-path writes do not extend the lifetime of this private object.
 		const index = await (privateMovedPaths ??= Promise.all(
-			sessionWriters(session)
+			session.task.ownWriters
 				.filter((writer) => writer.trace)
 				.map(readWriterTrace),
 		).then(
@@ -7126,7 +7131,6 @@ function brokeredWrites(session: ActiveSession, pid: number, self?: SessionWrite
 			]
 		: undefined;
 }
-const sessionWriters = (session: ActiveSession) => session.ownWriters;
 function evidenceSources(records: readonly SessionWriter[]): SessionWriter[] {
 	const included = new Set<SessionWriter>();
 	for (const record of records) {
@@ -7347,7 +7351,7 @@ function captureSessionInterval(session: ActiveSession): Promise<WorkspaceTransa
 	return (session.sealing.capture ??= Promise.resolve(session.sealing.transaction)
 		.then((capture) =>
 			capture
-				? capture.finish(async () => writerOwnership(session, sessionWriters(session)))
+				? capture.finish(async () => writerOwnership(session, session.task.ownWriters))
 				: { complete: false as const, reason: "not_run" },
 		)
 		.catch((error) => ({
@@ -7610,7 +7614,7 @@ async function privateInterference(
 				targets.add(path.join(liveOverlay.overlay.upperDir, liveOverlay.relative));
 			if (name === "/") break;
 		}
-	const writers = sessionWriters(session);
+	const writers = session.task.ownWriters;
 	const completed = completedClosedPids(writers, fromBound);
 	for (const writer of writers)
 		if (writer.trace && !owned.includes(writer) && (writer.endedAt ?? Infinity) >= fromBound) {

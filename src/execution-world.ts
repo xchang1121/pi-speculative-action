@@ -749,7 +749,7 @@ export interface ExecutionResourceContext {
 	/** Optional lifecycle hook: backend already proved this exclusive branch cannot be adopted whole. */
 	readonly onUnadoptable?: (
 		reason: string,
-		options?: { readonly continuePartial?: boolean; readonly transient?: boolean },
+		options?: { readonly continuePartial?: boolean; readonly pendingOutputs?: readonly Promise<void>[]; readonly transient?: boolean },
 	) => void;
 	/** Optional lifecycle hook: register a watcher activated while an Actor is waiting to adopt this run. */
 	readonly onActorWait?: (
