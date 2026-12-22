@@ -731,6 +731,10 @@ export interface ExecutionOperationAdoption {
 	/** The exact successful-consumption receipt also passed to authoritative computation accounting. */
 	readonly computation?: TimelineDependency;
 }
+/** Release this workspace execution. A completed child can still own an independent proof. */
+export class ExecutionRetired extends DOMException {
+	constructor() { super("Execution retired", "AbortError"); }
+}
 /** Backend resources remain scoped and revocable; discovery alone grants no adoption authority. */
 export interface ExecutionResourceContext {
 	readonly inputs?: (path?: string) => Iterable<object>;

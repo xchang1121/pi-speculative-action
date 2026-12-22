@@ -41,6 +41,7 @@ import type {
 } from "./execution-world.ts";
 import {
 	EffectCommitFailure,
+	ExecutionRetired,
 	emptyWorldReuseMetrics,
 	isPoisonedEffectCommit,
 	snapshotExecutionScope,
@@ -206,7 +207,7 @@ import {
 import type { ProvenanceStoreOptions, VerifiedArtifactClosure } from "./reuse-store.ts";
 import { ArtifactReadView, ProvenanceCertificateStore } from "./reuse-store.ts";
 import { withPriorityIO } from "./resource-version.ts";
-import { LeaseScope, PendingTasks, RuntimeLifecycleLane, waitForCompletion } from "./runtime-lifecycle.ts";
+import { LeaseScope, RuntimeLifecycleLane, waitForCompletion } from "./runtime-lifecycle.ts";
 import { cause, zeroValidationMetrics, type ResourceValidation } from "./settlement.ts";
 import type {
 	ExecutionObservation,
@@ -518,7 +519,6 @@ interface SessionWriter {
 	observed?: ReadonlyMap<string, WorkspaceObservedAccess>;
 	evidence?: DynamicDependencyCertificate;
 	evidenceOrigins?: ReadonlyMap<string, string>;
-	incompleteReason?: string;
 	observation?: ExecutionObservation;
 	ownershipReady?: Promise<void>;
 }
@@ -797,7 +797,7 @@ type IntervalEffectsProof =
 interface IntervalCertificateCandidate extends ProvenProcess {
 	readonly effects: IntervalEffectsProof;
 	readonly output: readonly BufferedOutput[];
-	readonly computation?: TimelineInterval;
+	readonly computation: TimelineInterval | ((observedAt: number) => TimelineInterval);
 	readonly controlledSocket?: ReturnType<typeof controlledSubcomputeChannel>;
 	/** Final continuity validation executed inside store.withPublication() right before admitProcess(). */
 	readonly validateBeforeAdmit?: () => boolean;
@@ -807,7 +807,7 @@ interface ProcessAdmissionTarget {
 	readonly reservation?: ProcessReservation;
 	readonly session?: ActiveSession;
 	readonly scope?: ExecutionScope;
-	readonly signal: AbortSignal;
+	readonly signal?: AbortSignal;
 	readonly persistCompleted: boolean;
 }
 /** The live registry and history must query the same projections, including after a wake. */
@@ -990,9 +990,11 @@ export class LinuxProcessReuseBackend {
 	private interceptAllRefs = 0;
 	private nativeRetirement?: Promise<void>;
 	private readonly handoffs: ProcessHandoffRegistry<NativeProcessInvocation>;
-	private readonly actorPublications = new PendingTasks();
+	private readonly publications = new RuntimeLifecycleLane();
 	private publicationDemand = new AbortController();
-	private readonly actorPublicationController = new AbortController();
+	private flushDemands = 0;
+	private publicationController = new AbortController();
+	private pendingCertificates?: ReturnType<LinuxProcessReuseBackend["certificateBuffer"]>;
 	private readonly observedExitByInput: BoundedRecencyMap<string, string>;
 	private readonly unstableCommands: BoundedRecencyMap<string, true>;
 	private readonly replayedCommandConsumers = new Map<string, Set<ActiveSession>>();
@@ -1027,10 +1029,13 @@ export class LinuxProcessReuseBackend {
 			maintain: async (operation) => {
 				this.handoffs.clearCompleted();
 				if (operation === "clear") {
+					this.pendingCertificates = undefined;
+					this.publicationController.abort();
+					if (!this.disposal) this.publicationController = new AbortController();
 					this.observedExitByInput.clear();
 					this.unstableCommands.clear();
 				}
-				const result = await (operation === "gc" ? this.store.gc() : this.store.clear());
+				const result = await (operation === "gc" ? this.store.gc() : this.publications.serialize(() => this.store.clear()));
 				this.syncHeldExecFilter();
 				return {
 					removedEntries: result.removedCertificates + result.removedInputVersions,
@@ -1057,6 +1062,10 @@ export class LinuxProcessReuseBackend {
 		if (previous !== exitKey) {
 			this.unstableCommands.set(commandKey, true);
 			this.handoffs.retireCommand(commandKey);
+			const buffer = this.pendingCertificates;
+			if (buffer) for (const group of buffer.groups) for (const [id, item] of group.entries) {
+				if (item.commandKey === commandKey && group.entries.delete(id) && group !== buffer.group) buffer.count--;
+			}
 			const consumers = this.replayedCommandConsumers.get(commandKey);
 			if (consumers) {
 				this.replayedCommandConsumers.delete(commandKey);
@@ -1067,7 +1076,7 @@ export class LinuxProcessReuseBackend {
 			}
 			this.syncHeldExecFilter();
 			const { weakKeys } = processLookupKeys(certificate.prototype);
-			void this.actorPublications.track(
+			void this.publications.track(
 				this.store
 					.deleteByWeakKeys(certificate.prototype.executablePath, weakKeys)
 					.then(
@@ -1082,6 +1091,79 @@ export class LinuxProcessReuseBackend {
 			return false;
 		}
 		return true;
+	}
+	/** A single bounded write buffer spans producer lifetimes. The store consumes immutable groups in order. */
+	private certificateBuffer() {
+		const signal = this.publicationController.signal;
+		const ready = Promise.withResolvers<void>();
+		const open = () => ({
+			entries: new Map<Sha256Digest, { commandKey: string; certificate: ProcessProvenanceCertificate }>(),
+			artifacts: new ArtifactReadView(this.store.artifacts, { maxStoredBytes: this.store.limits.maxBytes, maxOpenChunks: 0 }),
+		});
+		const group = open();
+		const groups = new Set([group]);
+		const buffer = { groups, group, open, bytes: 0, count: 0, release: ready.resolve };
+		const flush = async () => {
+			try {
+				if (!this.flushDemands) await waitForCompletion(ready.promise, signal);
+				await waitForForegroundIdle(signal, this.publicationDemand.signal).catch(() => undefined);
+				if (this.pendingCertificates === buffer) this.pendingCertificates = undefined;
+				const accepted = acceptedReplayTaints();
+				for (const chunk of groups) {
+					const { entries, artifacts } = chunk;
+					if (signal.aborted) break;
+					if (!entries.size) continue;
+					let published = false;
+					await this.store.withPublication(() => this.store.artifacts.runWithCapture(artifacts, async () => {
+						for (const { certificate, commandKey } of entries.values()) {
+							if (signal.aborted) break;
+							if (this.unstableCommands.has(commandKey)) continue;
+							if (await this.planner.publishCompleted(certificate, accepted).catch(() => false)) published = true;
+						}
+					}));
+					if (published && !signal.aborted) this.syncHeldExecFilter();
+					await artifacts.dispose();
+					groups.delete(chunk);
+				}
+			} finally {
+				await Promise.all([...groups].map(group => group.artifacts.dispose()));
+			}
+		};
+		// A producer's temporary capture would cause withPublication to skip its SQLite transaction.
+		void this.publications.serialize(() => this.store.artifacts.runWithCapture(undefined, () =>
+			runDetachedBackground(() => TimelineInterval.outside(flush)),
+		)).catch(error => this.setError(undefined, `history:${errorMessage(error)}`));
+		return buffer;
+	}
+	private retainCertificate(commandKey: string, certificate: ProcessProvenanceCertificate, source: ArtifactReadView) {
+		const refs = referencedArtifacts(certificate);
+		const buffer = this.pendingCertificates ??= this.certificateBuffer();
+		let group = buffer.group;
+		const projected = () => refs.reduce((bytes, ref) => bytes + (group.artifacts.has(ref) ? 0 : ref.size), group.artifacts.bytes);
+		let bytes = projected();
+		if (group.entries.has(certificate.id)) return;
+		if ((group.entries.size || group.artifacts.bytes) &&
+			(bytes > this.store.limits.maxBytes || !this.handoffs.fits(group.entries.size + 1, bytes))) {
+			buffer.count += group.entries.size;
+			buffer.bytes += group.artifacts.bytes;
+			group = buffer.group = buffer.open();
+			buffer.groups.add(group);
+			bytes = projected();
+		}
+		// Evict oldest queued history under storage pressure. Never block an admitted result on the foreground.
+		const { maxBytes, maxCertificates } = this.store.limits;
+		if (bytes > maxBytes || !maxCertificates) return;
+		for (const old of buffer.groups) {
+			if (old === group || (buffer.bytes + bytes <= maxBytes && buffer.count + group.entries.size < maxCertificates)) break;
+			buffer.bytes -= old.artifacts.bytes;
+			buffer.count -= old.entries.size;
+			buffer.groups.delete(old);
+			void old.artifacts.dispose();
+			buffer.release();
+		}
+		group.artifacts.retainCaptured(refs, source);
+		group.entries.set(certificate.id, { commandKey, certificate });
+		if (!this.handoffs.fits(group.entries.size + 1, bytes)) buffer.release();
 	}
 	private trackReplayedCommandConsumer(commandKey: string, session: ActiveSession): void {
 		if (this.unstableCommands.has(commandKey)) {
@@ -1240,11 +1322,16 @@ export class LinuxProcessReuseBackend {
 	actorMetrics(): LinuxProcessReuseMetrics {
 		return Object.freeze({ ...this.actorCounters });
 	}
-	/** Wait for any off-critical-path Actor provenance publications to settle. */
+	/** Explicit delivery demand spans work that arrives while the cache is draining. */
 	async flushActorPublications(signal?: AbortSignal): Promise<void> {
+		this.flushDemands++;
 		this.publicationDemand.abort();
-		this.publicationDemand = new AbortController();
-		await waitForCompletion(this.actorPublications.drain(), signal);
+		this.pendingCertificates?.release();
+		try {
+			await waitForCompletion(this.publications.drain(), signal);
+		} finally {
+			if (--this.flushDemands === 0) this.publicationDemand = new AbortController();
+		}
 	}
 	/** The issued operation owns its launch context independently of the enclosing tool's implementation. */
 	bindingAvailable(binding: ProcessExecutionBinding): boolean {
@@ -1617,7 +1704,7 @@ export class LinuxProcessReuseBackend {
 		const channel = controlledSubcomputeChannel(request.environment);
 		const nativeObs = this.observations.getStore();
 		const learning = Boolean(nativeObs?.learn);
-		const publishSignal = AbortSignal.any([this.store.signal, this.actorPublicationController.signal]);
+		const publishSignal = AbortSignal.any([this.store.signal, this.publicationController.signal]);
 		await using lifetime = new LeaseScope();
 		let output: SpawnOutcome | undefined;
 		let started = false;
@@ -1672,15 +1759,15 @@ export class LinuxProcessReuseBackend {
 				if (!actorScope || publishSignal.aborted || request.signal?.aborted) return;
 				const commandKey = "current" in image ? image.commandKey : processCommandKey(image.executablePath, image.argvDigest);
 				if (this.unstableCommands.has(commandKey)) return;
-				const keys = (current: ExecPrototype) => {
+				// Only offer output projections which this interval can actually publish.
+				const identify = () => {
+					const current = "current" in image && image.current();
+					if (!current) return;
 					const { weakKey: key, aliasKey, silentStderrKey } = processLookupKeys(current);
-					return { key, aliasKey, silentStderrKey, scope: actorScope };
+					return { key, aliasKey, silentStderrKey };
 				};
 				const work = this.handoffs.begin(
-					"current" in image ? { commandKey, scope: actorScope, identify: () => {
-						const current = image.current();
-						return current && keys(current);
-					} } : keys(image),
+					"current" in image ? { commandKey, scope: actorScope, identify } : { key: processWeakKey(image), scope: actorScope },
 					{ executablePath: image.executablePath, ownership, commandKey, advance },
 				);
 				pending.add(work);
@@ -2040,6 +2127,7 @@ export class LinuxProcessReuseBackend {
 					await this.publishIntervalCertificates(entries.filter(item => item !== undefined));
 				} finally {
 					release();
+					this.pendingCertificates?.release();
 					if (files) {
 						if (!collectWhole)
 							await this.captureActorFiles([observation], options.sourceRoot, files, proof, view, false, workspaceFiles);
@@ -2053,7 +2141,7 @@ export class LinuxProcessReuseBackend {
 				if (top && output.code !== null && !output.signal) this.handoffs.delivered(top);
 				lifetime.defer(channel?.retain());
 				const publication = lifetime.move();
-				void this.actorPublications.track(
+				void this.publications.track(
 					runDetachedBackground(() => withRetainedFilesystemReadView(finishObservation))
 						.finally(() => publication.dispose())
 						.catch(error => this.setError(undefined, `actor_observation:${errorMessage(error)}`)),
@@ -2151,9 +2239,23 @@ export class LinuxProcessReuseBackend {
 		files: ResourceObjectInputs,
 		session?: ActiveSession,
 		readView?: FilesystemReadView,
+		take?: () => ResourceObjectInputs | undefined,
 	) {
+		const owned = take?.();
+		if (!owned && session?.signal.aborted) return;
 		this.add(session, "fileInputHits", files.hits);
-		this.add(session, "fileInputsPublished", await TimelineInterval.outside(() => files.publish(readView).catch(() => 0)));
+		const publish = async (signal?: AbortSignal) => {
+			const count = await TimelineInterval.outside(() => (owned ?? files).publish(readView, signal).catch(() => 0));
+			this.add(session, "fileInputsPublished", count);
+		};
+		if (!owned) return publish();
+		const signal = this.publicationController.signal;
+		void this.publications.track(runDetachedBackground(() =>
+			waitForForegroundIdle(signal, this.publicationDemand.signal)
+				.then(() => publish(signal))
+				.catch(() => undefined)
+				.finally(() => owned[Symbol.asyncDispose]()),
+		));
 	}
 	fileInputs(workspace: string, signal: AbortSignal, lookup?: ExecutionResourceContext["inputs"]) {
 		const limits = this.configuration.current.runtime;
@@ -2358,6 +2460,7 @@ export class LinuxProcessReuseBackend {
 			const clearExecutionState = () => {
 				// Release execution-time trace journals, workspace snapshots, and walk caches once execution ends;
 				// post-seal validation only reads topLevelEvidence, incompleteReasons, sourceMounts, and hostReads.
+				const files = session.inputs, take = takeInputs;
 				takeInputs = undefined;
 				releasePendingOutlet();
 				session.metadata?.clear();
@@ -2369,70 +2472,14 @@ export class LinuxProcessReuseBackend {
 				session.sealing.transaction = undefined;
 				session.hostWalk = undefined;
 				session.inputs = undefined;
-				session.pendingCertificates.clear();
-				const stalePendingArtifacts = session.pendingArtifacts;
-				session.pendingArtifacts = undefined;
-				if (stalePendingArtifacts) void stalePendingArtifacts.dispose().catch(() => undefined);
 				session.probes.clear();
 				session.outputs.nested.clear();
 				for (const writer of session.ownWriters) session.writers?.delete(writer);
 				session.ownWriters.length = 0;
 				session.writersByPid.clear();
 				session.committedReplayedMetaByPath.clear();
-			};
-			const publishBackgroundInputs = (files: ResourceObjectInputs): boolean => {
-				const owned = takeInputs?.();
-				if (!owned) return false;
-				this.add(session, "fileInputHits", files.hits);
-				const publishSignal = this.actorPublicationController.signal;
-				void this.actorPublications.track(
-					runDetachedBackground(() =>
-						waitForForegroundIdle(publishSignal, this.publicationDemand.signal)
-							.then(() => TimelineInterval.outside(() => owned.publish(undefined, publishSignal).catch(() => 0)))
-							.then((count) => {
-								if (count > 0) this.add(session, "fileInputsPublished", count);
-							})
-							.catch(() => undefined)
-							.finally(() => owned[Symbol.asyncDispose]()),
-					),
-				);
-				return true;
-			};
-			const publishPendingCertificates = () => {
-				const artifacts = session.pendingArtifacts;
-				session.pendingArtifacts = undefined;
-				if (this.disposal || !session.pendingCertificates.size) {
-					session.pendingCertificates.clear();
-					if (artifacts) void artifacts.dispose().catch(() => undefined);
-					return;
-				}
-				const pending = [...session.pendingCertificates.values()];
-				session.pendingCertificates.clear();
-				const accepted = acceptedReplayTaints();
-				const publishSignal = this.actorPublicationController.signal;
-				void this.actorPublications.track(
-					runDetachedBackground(() =>
-						waitForForegroundIdle(publishSignal, this.publicationDemand.signal)
-							.then(async () => {
-								let publishedAny = false;
-								await this.store.withPublication(async () => {
-									const publishBatch = async () => {
-										for (const { commandKey, certificate } of pending) {
-											if (publishSignal.aborted) break;
-											if (this.unstableCommands.has(commandKey)) continue;
-											if (await this.planner.publishCompleted(certificate, accepted).catch(() => false))
-												publishedAny = true;
-										}
-									};
-									if (artifacts) await this.store.artifacts.runWithCapture(artifacts, publishBatch);
-									else await publishBatch();
-								});
-								if (publishedAny) this.syncHeldExecFilter();
-							})
-							.catch(() => undefined)
-							.finally(() => artifacts?.dispose().catch(() => undefined)),
-					),
-				);
+				this.pendingCertificates?.release();
+				if (files && !this.disposal) return this.publishFileInputs(files, session, undefined, take);
 			};
 			const drain = () => {
 				session.demand?.abort();
@@ -2451,15 +2498,7 @@ export class LinuxProcessReuseBackend {
 									session.signal.throwIfAborted();
 									return await this.sealSessionEvidence(session);
 								} finally {
-									publishPendingCertificates();
-									try {
-										if (session.inputs && !this.disposal) {
-											if (!publishBackgroundInputs(session.inputs) && !session.signal.aborted)
-												await this.publishFileInputs(session.inputs, session);
-										}
-									} finally {
-										clearExecutionState();
-									}
+									await clearExecutionState();
 								}
 							}),
 						),
@@ -2579,13 +2618,9 @@ export class LinuxProcessReuseBackend {
 								await phase.promise.catch(() => undefined);
 							} else {
 								await drain();
-								if (!this.disposal) {
-									publishPendingCertificates();
-									if (session.inputs) publishBackgroundInputs(session.inputs);
-								}
 								const tx = await session.sealing.transaction?.catch(() => undefined);
 								await tx?.abort(true).catch(() => undefined);
-								clearExecutionState();
+								await clearExecutionState();
 							}
 						} finally {
 							phase = { kind: "closed" };
@@ -2793,7 +2828,7 @@ export class LinuxProcessReuseBackend {
 		const startExternalReleaseMonitor = () => {
 			if (externalReleaseStarted) return;
 			externalReleaseStarted = true;
-			if (!controller.signal.aborted) controller.abort(new Error("Linux process session aborted"));
+			if (!controller.signal.aborted) controller.abort(input.signal?.reason);
 			const poll = () => {
 				externalReleaseTimer = undefined;
 				const killed = domain.kill();
@@ -2881,11 +2916,6 @@ export class LinuxProcessReuseBackend {
 			hostReads: undefined as Promise<FilesystemReadView> | undefined,
 			hostProof,
 			hostWalk: undefined as SessionHostWalkCache | undefined,
-			pendingCertificates: new Map<
-				Sha256Digest,
-				{ readonly commandKey: string; readonly certificate: ProcessProvenanceCertificate }
-			>(),
-			pendingArtifacts: undefined as ArtifactReadView | undefined,
 			replayedCommands: new Set<string>(),
 			invalidateReplayedCommand: undefined as ((reason: string) => void) | undefined,
 			domain,
@@ -2932,10 +2962,11 @@ export class LinuxProcessReuseBackend {
 	dispose(): Promise<void> {
 		return (this.disposal ??= Promise.resolve().then(() => {
 			this.replayedCommandConsumers.clear();
-			this.actorPublicationController.abort();
+			this.pendingCertificates = undefined;
+			this.publicationController.abort();
 			const handoffs = this.handoffs.dispose();
 			return this.resetNativeObservation()
-				.finally(() => this.actorPublications.drain())
+				.finally(() => this.publications.drain())
 				.finally(() =>
 					Promise.all([this.replayWorkspace.dispose(), this.store.dispose(), handoffs]),
 				);
@@ -4303,8 +4334,8 @@ export class LinuxProcessReuseBackend {
 								reusable = false;
 							} else {
 							checkAborted();
-							await waitForForegroundDrain(work.signal);
-							if (session.demand) await waitForForegroundIdle(work.signal, session.demand.signal);
+							await waitForForegroundDrain(drainSignal);
+							if (session.demand) await waitForForegroundIdle(drainSignal, session.demand.signal);
 							checkAborted();
 							const evidence = await captureDependencies(
 								{
@@ -4324,7 +4355,6 @@ export class LinuxProcessReuseBackend {
 								dependencies: evidence.dependencies,
 								taints: [...taints],
 							};
-							checkAborted();
 							const exit = exitOutcome(outcome!);
 							// A nested domain process's traced output omits stdout/stderr only when a replayed descendant wrote to its shared output endpoints.
 							const replayedDescendant =
@@ -4338,16 +4368,20 @@ export class LinuxProcessReuseBackend {
 							const transferable =
 								!outputOnlyIncomplete &&
 								isObservationReplayable(observedPrototype, dependencyCertificate!, observation, observedProcessMs, exit);
-							const finalizeExecution = async (
-								publish?: (computation: ReturnType<typeof TimelineInterval.current>) => Promise<void>,
-							) => {
+							const publishable = transferable && !replayedDescendant;
+							// Retirement releases the branch, not the completed child's independent proof.
+							const ownsProof = () => !work.signal.aborted &&
+								(!session.signal.aborted || (publishable && session.signal.reason instanceof ExecutionRetired));
+							if (!ownsProof()) throw new Error("aborted");
+							const account = (observedAt: number) => {
 								const computation = recordExecutionComputation(
 									session,
 									work.startedAt,
 									preparation,
 									observation.pids,
-									domain?.pid,
+									domain?.pid, observedAt,
 								);
+								if (session.signal.aborted) return computation;
 								stage = "certificate";
 								// A child can read or race with an outer private file. Its enclosing command can still prove the combined
 								// transaction from its own prestate even when this child, considered alone, could not.
@@ -4356,12 +4390,6 @@ export class LinuxProcessReuseBackend {
 								else if (transferable) {
 									own.evidence = dependencyCertificate;
 									own.evidenceOrigins = evidence.dependencyOrigins;
-									if (!evidence.complete) {
-										own.incompleteReason =
-											evidence.incompleteReasons[0] ??
-											sources.find((child) => child.incompleteReason)?.incompleteReason ??
-											(evidence.taints.includes("trace_incomplete") ? "trace_incomplete" : undefined);
-									}
 									if (observedSubtree) {
 										for (const line of observedSubtree.ordered)
 											if (!session.fileEvidence.has(line)) session.fileEvidence.set(line, own);
@@ -4398,9 +4426,29 @@ export class LinuxProcessReuseBackend {
 										this.setError(session, detail);
 								}
 								stage = "certificate_publication";
+								return computation;
+							};
+							if (publishable) {
+								stage = "artifacts";
+								await this.publishIntervalCertificates([{
+									candidate: {
+										prototype: observedPrototype, dependencyCertificate,
+										effects: { kind: "proven", workspace: effects!, external }, output: outcome.output,
+										exit, observation, observedProcessMs, wholeCommand: false, computation: account,
+										controlledSocket: channel, validateBeforeAdmit: ownsProof,
+									},
+									target: {
+										producer: session.nestedProducer, session,
+										reservation: { weakKey, work, commandKey, onStage: (next) => { stage = next; } },
+										persistCompleted: speculativeConfig().processReuse.persistCompletedCertificates,
+									},
+								}]);
+							} else {
+								account(performance.now());
 								if (channel && observation.controlledSocketUsed) await channel.validate();
-								if (publish) await publish(computation);
-								else this.handoffs.complete(weakKey, work);
+								this.handoffs.complete(weakKey, work);
+							}
+							if (!session.signal.aborted) {
 								const { streams: _streams, imageSource: _imageSource, domainContext: _domainContext, ...invocation } = request;
 								const binding =
 									outputRoute &&
@@ -4417,24 +4465,6 @@ export class LinuxProcessReuseBackend {
 								// A sealed frontier or input seed remains useful even when its result cannot enter history.
 								reusable = transferable;
 								if (reusable) session.preparedResults++;
-							};
-							if (!replayedDescendant && transferable) {
-								stage = "artifacts";
-								await this.publishIntervalCertificates([{
-									candidate: {
-										prototype: observedPrototype, dependencyCertificate: dependencyCertificate!,
-										effects: { kind: "proven", workspace: effects!, external }, output: outcome!.output,
-										exit, observation, observedProcessMs, wholeCommand: false,
-									},
-									target: {
-										producer: session.nestedProducer, session,
-										reservation: { weakKey, work, commandKey, onStage: (next) => { stage = next; } },
-										signal: session.signal, persistCompleted: speculativeConfig().processReuse.persistCompletedCertificates,
-									},
-									finalize: finalizeExecution,
-								}], true);
-							} else {
-								await finalizeExecution();
 							}
 							}
 							}
@@ -4506,14 +4536,14 @@ export class LinuxProcessReuseBackend {
 		entries: readonly {
 			readonly candidate: IntervalCertificateCandidate;
 			readonly target: ProcessAdmissionTarget;
-			readonly finalize?: (publish: (computation: TimelineInterval) => Promise<void>) => Promise<void>;
 		}[],
-		holdSessionArtifacts = false,
 	): Promise<boolean> {
 		if (!entries.length) return false;
 		let publishedAny = false;
+		const publication = this.publicationController.signal;
 		await this.store.withPublication(async () => {
-			for (const { candidate, target, finalize } of entries) {
+			for (const { candidate, target } of entries) {
+				const generation = target.signal ?? publication;
 				const { effects, output, controlledSocket, validateBeforeAdmit } = candidate;
 				if (effects.kind === "unproven") {
 					if (target.reservation) this.handoffs.complete(target.reservation.weakKey, target.reservation.work);
@@ -4549,19 +4579,17 @@ export class LinuxProcessReuseBackend {
 					}
 				}
 				await this.appendOutputJournal(journal, output);
-				const commit = async (computation: TimelineInterval) => {
-					if (controlledSocket && candidate.observation.controlledSocketUsed) await controlledSocket.validate();
-					if (validateBeforeAdmit && !validateBeforeAdmit()) {
-						if (target.reservation) this.handoffs.complete(target.reservation.weakKey, target.reservation.work);
-						return;
-					}
-					if (await this.admitProcess(candidate, journal, computation, target)) publishedAny = true;
-				};
-				if (finalize) await finalize(commit);
-				else await commit(candidate.computation!);
+				const observedAt = performance.now();
+				if (controlledSocket && candidate.observation.controlledSocketUsed) await controlledSocket.validate();
+				if (generation.aborted || (validateBeforeAdmit && !validateBeforeAdmit())) {
+					if (target.reservation) this.handoffs.complete(target.reservation.weakKey, target.reservation.work);
+					continue;
+				}
+				const computation = typeof candidate.computation === "function" ? candidate.computation(observedAt) : candidate.computation;
+				if (await this.admitProcess(candidate, journal, computation, target, generation)) publishedAny = true;
 			}
-		}, holdSessionArtifacts);
-		if (publishedAny && entries.some((entry) => !entry.target.session)) this.syncHeldExecFilter();
+		}, entries.every(({ target }) => target.reservation));
+		if (publishedAny) this.syncHeldExecFilter();
 		return publishedAny;
 	}
 	/** Proof construction ends here. Live reservations and post-execution observations share one sealed result. */
@@ -4570,6 +4598,7 @@ export class LinuxProcessReuseBackend {
 		journal: OrderedEffectEvent[],
 		computation: TimelineInterval,
 		target: ProcessAdmissionTarget,
+	generation: AbortSignal,
 	): Promise<boolean> {
 		const { prototype, observation, dependencyCertificate, exit, observedProcessMs, wholeCommand } = item;
 		const { reservation, session } = target;
@@ -4598,43 +4627,26 @@ export class LinuxProcessReuseBackend {
 			key: reservation?.weakKey ?? sealed.weakKey,
 			handoff: reservation?.work,
 			executablePath: prototype.executablePath,
-			...(session ? {} : { scope: target.scope, signal: target.signal }),
+			scope: target.scope, signal: generation,
 			input: sealed, sealed, computation, commandKey,
 			aliasKey: bytes?.weakKey, silentStderrKey: silent?.weakKey,
 			byteStreamCandidate: bytes, silentStderrCandidate: silent,
 		});
+		if (generation.aborted) return false;
 		if (this.unstableCommands.has(commandKey)) {
 			this.handoffs.retireCommand(commandKey);
 			return false;
 		}
 		const certificate = silent ?? bytes ?? sealed;
 		const metric = wholeCommand ? "wholeCommandPublished" : "published";
-		if (!session) {
-			const persisted = target.persistCompleted &&
-				await this.planner.publishCompleted(certificate, acceptedReplayTaints());
-			if (admitted || persisted) this.add(undefined, metric);
-			return admitted || persisted;
-		}
-		if (admitted) {
-			this.add(session, metric);
-			this.syncHeldExecFilter();
-		}
-		// A reserved result may enter history only when its session reaches the sealing boundary.
+		let published = admitted;
 		if (target.persistCompleted) {
-			const refs = referencedArtifacts(certificate);
-			let retained = refs.length === 0;
-			const capture = this.store.artifacts.currentCapture();
-			if (!retained && capture) {
-				const artifacts = (session.pendingArtifacts ??= new ArtifactReadView(
-					this.store.artifacts,
-					{ maxStoredBytes: this.store.limits.maxBytes, maxOpenChunks: 0 },
-				));
-				retained = await artifacts.restore(refs, capture, session.signal).catch(() => false);
-			}
-			if (retained && !this.unstableCommands.has(commandKey))
-				session.pendingCertificates.set(certificate.id, { commandKey, certificate });
+			const source = this.store.artifacts.currentCapture();
+			if (source) this.retainCertificate(commandKey, certificate, source);
+			else published = (await this.planner.publishCompleted(certificate, acceptedReplayTaints())) || admitted;
 		}
-		return admitted;
+		if (published) this.add(session, metric);
+		return published;
 	}
 	private async sealSessionEvidence(session: ActiveSession): Promise<SandboxWorkspaceChange[]> {
 		const pendingOutlet = session.sealing.pendingOutlet;
@@ -4690,10 +4702,7 @@ export class LinuxProcessReuseBackend {
 				if (evidence.incompleteReasons.length) {
 					this.setError(session, `evidence:${evidence.incompleteReasons.join(",")}`);
 				}
-				const firstSealIncomplete =
-					evidence.incompleteReasons[0] ??
-					writers.find((writer) => writer.evidence && !writer.evidence.complete && writer.incompleteReason)
-						?.incompleteReason;
+				const firstSealIncomplete = evidence.incompleteReasons[0];
 				if (!evidence.complete && session.incompleteReasons.size === 0 && firstSealIncomplete) {
 					forwardRootEvidenceReason(
 						session,
@@ -4733,9 +4742,9 @@ export class LinuxProcessReuseBackend {
 									weakKey: pendingOutlet.weakKey, work: pendingOutlet.work,
 									commandKey: pendingOutlet.commandKey, onStage: pendingOutlet.onStage,
 								},
-								signal: session.signal, persistCompleted: speculativeConfig().processReuse.persistCompletedCertificates,
+								persistCompleted: speculativeConfig().processReuse.persistCompletedCertificates,
 							},
-						}], true);
+						}]);
 					}
 				}
 			} catch (error) {
@@ -7365,8 +7374,9 @@ function recordExecutionComputation(
 	preparation: TimelineInterval | undefined,
 	pids: readonly number[] | undefined,
 	pid: number | undefined,
+	observedAt = performance.now(),
 ): TimelineInterval {
-	const computation = TimelineInterval.current(startedAt, performance.now(), [
+	const computation = TimelineInterval.current(startedAt, observedAt, [
 		...(preparation ? [ownedDependency(preparation)] : []),
 		...(session.preparation ? [session.preparation] : []),
 		...session.computations.filter((input) => {

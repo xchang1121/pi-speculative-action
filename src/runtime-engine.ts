@@ -13,7 +13,7 @@ import type {
 	WorldBranch,
 	WorldCompatibilityEvidence,
 } from "./execution-world.ts";
-import { effectCommitFailure, isPoisonedEffectCommit, validateWorldBranch } from "./execution-world.ts";
+import { effectCommitFailure, ExecutionRetired, isPoisonedEffectCommit, validateWorldBranch } from "./execution-world.ts";
 import { withRetainedFilesystemReadView } from "./filesystem-evidence.ts";
 import { withPriorityIO } from "./resource-version.ts";
 import type {
@@ -456,7 +456,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		}
 		const need = this.running.size - this.capacityLimit() + 1;
 		const victims = [...draining, ...rejected, ...idle].slice(0, need);
-		for (const victim of victims) victim.controller.abort();
+		for (const victim of victims) victim.controller.abort(new ExecutionRetired());
 		return victims.length > 0;
 	}
 	private nextID() {
@@ -523,7 +523,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		if (this.hasActiveLeases(entry, retire)) return;
 		if (this.running.has(entry)) {
 			if (retire || (entry.outcome && !entry.partialOnly) || entry.parent || !this.limits().maxEntries)
-				entry.controller.abort();
+				entry.controller.abort(new ExecutionRetired());
 		} else if (candidateBranch(entry) && phase(entry) === "settled" && !this.isCacheRetained(entry))
 			this.remove(entry);
 	}
@@ -856,7 +856,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 									});
 								},
 								onRetryAfterDelivery: () => {
-									if (!parent && !entry.handles.size && !entry.pins && !entry.externalRefs) controller.abort();
+									if (!parent && !entry.handles.size && !entry.pins && !entry.externalRefs) controller.abort(new ExecutionRetired());
 								},
 								onConsumerRefs: (count) => {
 									entry.externalRefs = count;

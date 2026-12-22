@@ -181,8 +181,8 @@ export class ArtifactCAS {
 	currentCapture(): ArtifactReadView | undefined {
 		return this.capture.getStore();
 	}
-	runWithCapture<T>(view: ArtifactReadView, operation: () => Promise<T>): Promise<T> {
-		return this.capture.run(view, operation);
+	runWithCapture<T>(view: ArtifactReadView | undefined, operation: () => Promise<T>): Promise<T> {
+		return view ? this.capture.run(view, operation) : this.capture.exit(operation);
 	}
 	async put(value: string | Uint8Array): Promise<ArtifactReference> {
 		const bytes = Buffer.from(value);
@@ -447,6 +447,16 @@ export class ArtifactReadView implements VerifiedArtifactClosure {
 	}
 	has(reference: ArtifactReference): boolean {
 		return this.values.get(reference.digest)?.reference.size === reference.size;
+	}
+	/** Only a buffered capture can lend its immutable images directly to another owner. */
+	retainCaptured(references: readonly ArtifactReference[], source: ArtifactReadView): void {
+		if (this.lifetime.sealed) throw new Error("artifact lease is closed");
+		for (const reference of references) {
+			if (this.has(reference)) continue;
+			const image = source.readDirect(reference);
+			if (!image) throw new Error("incomplete buffered artifact capture");
+			this.commitValue(reference, { image });
+		}
 	}
 	canReadDirectSync(reference: ArtifactReference): boolean {
 		if (this.lifetime.sealed) return false;

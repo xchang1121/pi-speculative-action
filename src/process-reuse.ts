@@ -2416,7 +2416,7 @@ export class ProcessHandoffRegistry<Invocation = never> {
 		const artifacts = await this.store.loadArtifacts(referencedArtifacts(candidate), signal, source);
 		if (!artifacts) return decline();
 		const bytes = metadata + artifacts.memoryBytes;
-		if (bytes > this.maxRetainedBytes || (!handoff && (this.lifetime.sealed || signal?.aborted))) {
+		if (bytes > this.maxRetainedBytes || this.lifetime.sealed || signal?.aborted) {
 			await artifacts.dispose();
 			return decline();
 		}
@@ -2591,10 +2591,12 @@ export class ProcessHandoffRegistry<Invocation = never> {
 		if (record.silentStderrKey) this.unindexKey(record.silentStderrKey, record);
 		this.wakeRecord(record);
 	}
+	fits(entries: number, bytes: number) {
+		return entries <= this.maxCompleted && bytes <= this.maxRetainedBytes;
+	}
 	private trim(): void {
 		for (const record of this.executions.values()) {
-			if (this.completedCount <= this.maxCompleted && this.retainedBytes <= this.maxRetainedBytes &&
-				this.storedBytes <= this.store.limits.maxBytes) break;
+			if (this.fits(this.completedCount, this.retainedBytes) && this.storedBytes <= this.store.limits.maxBytes) break;
 			if (!record.borrowers && record.state.status !== "running") this.remove(record);
 		}
 	}
