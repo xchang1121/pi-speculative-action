@@ -940,78 +940,47 @@ function processLookupKeys(prototype: ExecPrototype) {
 	const { executablePath, argvDigest } = prototype;
 	return { weakKey, aliasKey, silentStderrKey, weakKeys, executablePath, commandKey: processCommandKey(executablePath, argvDigest) };
 }
-interface ObservedProcessLineage {
-	readonly pid: number;
-	readonly ancestors: readonly number[];
-	readonly exitOrder: number;
+interface BindingLaunch {
+	binding?: ProcessExecutionBinding;
+	readonly descendants?: readonly BindingLaunch[];
 }
-function readProcessAncestors(pid: number): readonly number[] {
-	const ancestors: number[] = [];
-	const seen = new Set<number>([pid]);
-	let current = pid;
-	const maxDepth = speculativeConfig().nativeBuild.domainParentDepth;
-	for (let depth = 0; depth < maxDepth; depth++) {
-		let statText: string;
-		try {
-			statText = readFileSync(`/proc/${current}/stat`, "utf8");
-		} catch {
+/** Resolve preparation once in launch order, after publication. Each child keeps its own certificate. */
+function bindingRoots(launches: readonly BindingLaunch[], limit = Infinity): readonly ProcessExecutionBinding[] {
+	const covered = new Set<BindingLaunch>(), roots = new Map<Sha256Digest, ProcessExecutionBinding>();
+	for (const launch of launches) {
+		if (!covered.has(launch)) {
+			if (!launch.binding?.available) continue;
+			if (roots.size >= limit) break;
+			roots.set(launch.binding.key, launch.binding);
+		}
+		for (const child of launch.descendants ?? []) covered.add(child);
+	}
+	return Object.freeze([...roots.values()]);
+}
+interface NativeLaunch extends BindingLaunch {
+	readonly order: number;
+	readonly birth?: string;
+	descendants?: NativeLaunch[];
+}
+/** Only links preparation intents. Never infer a computation identity or a proof from process ancestry. */
+function nativeLaunch(observation: NativeObservation, process: HeldExecProcess, order: number, binding?: ProcessExecutionBinding) {
+	const { live, launches } = observation;
+	let pid = process.pid;
+	let task = !binding || live.size ? processStat(pid) : undefined;
+	const launch: NativeLaunch = { birth: task?.birth, binding, order };
+	launches.push(launch);
+	for (let depth = 0; live.size && task && depth < speculativeConfig().nativeBuild.domainParentDepth; depth++) {
+		const parent = live.get(pid);
+		if (parent?.birth && parent.birth === task.birth) {
+			(parent.descendants ??= []).push(launch);
 			break;
 		}
-		const end = statText.lastIndexOf(")");
-		if (end < 0) break;
-		const ppid = Number.parseInt(statText.slice(end + 2).split(" ", 2)[1] ?? "", 10);
-		if (!Number.isSafeInteger(ppid) || ppid <= 1 || seen.has(ppid)) break;
-		seen.add(ppid);
-		ancestors.push(ppid);
-		current = ppid;
+		pid = task.parent;
+		if (!(pid > 1)) break;
+		task = processStat(pid);
 	}
-	return ancestors;
-}
-interface ObservedBinding {
-	readonly binding: ProcessExecutionBinding;
-	readonly lineage?: ObservedProcessLineage;
-}
-function retainBinding(
-	observation: NativeObservation,
-	order: number,
-	binding: ProcessExecutionBinding,
-	lineage: Omit<ObservedProcessLineage, "exitOrder"> | undefined,
-	limit: number,
-	learnedKey?: string,
-): void {
-	const { bindings, learned } = observation;
-	if (learnedKey !== undefined) {
-		limit = Math.min(limit, speculativeConfig().processReuse.learnedLaunches);
-		const victim = learned.has(learnedKey) ? learnedKey : bindings.size >= limit ? learned.keys().next().value : undefined;
-		if (victim !== undefined) {
-			bindings.delete(learned.get(victim)!);
-			learned.delete(victim);
-		}
-	}
-	if (bindings.size >= limit) return;
-	bindings.set(order, { binding, ...(lineage && { lineage: { ...lineage, exitOrder: observation.ordering } }) });
-	if (learnedKey !== undefined) learned.set(learnedKey, order);
-}
-/** Drop learned child launches whose enclosing ancestor process is already retained in the same native observation. */
-function dominantBindings(bindings: ReadonlyMap<number, ObservedBinding>): readonly ProcessExecutionBinding[] {
-	const activeByPid = new Map<number, Array<{ readonly startOrder: number; readonly exitOrder: number }>>();
-	for (const [order, { lineage: info }] of bindings) {
-		if (!info) continue;
-		const spans = activeByPid.get(info.pid) ?? [];
-		spans.push({ startOrder: order, exitOrder: info.exitOrder });
-		activeByPid.set(info.pid, spans);
-	}
-	const filtered = new Map<number, ProcessExecutionBinding>();
-	for (const [order, { binding, lineage: info }] of bindings) {
-		const subsumed = info?.ancestors.some((ancestorPid) =>
-			activeByPid
-				.get(ancestorPid)
-				?.some((span) => span.startOrder < order && order <= span.exitOrder),
-		);
-		if (subsumed) continue;
-		filtered.set(order, binding);
-	}
-	return Object.freeze([...filtered].sort(([left], [right]) => left - right).map(([, binding]) => binding));
+	if (!binding && launch.birth) live.set(process.pid, launch);
+	return launch;
 }
 interface NativeObservation extends Pick<ExecutionResourceContext, "inputs" | "acceptOperationScope"> {
 	readonly scope?: ExecutionScope;
@@ -1020,8 +989,8 @@ interface NativeObservation extends Pick<ExecutionResourceContext, "inputs" | "a
 	readonly learn: boolean;
 	discovered: number;
 	readonly reuseEnabled: boolean;
-	readonly learned: Map<string, number>;
-	readonly bindings: Map<number, ObservedBinding>;
+	readonly live: Map<number, NativeLaunch>;
+	readonly launches: NativeLaunch[];
 	readonly computations: TimelineDependency[];
 	readonly heldClock: ActorHeldClock;
 	readonly metrics: MutableLinuxProcessReuseMetrics;
@@ -1067,10 +1036,10 @@ export class LinuxProcessReuseBackend {
 			learn,
 			reuseEnabled,
 			discovered: 0,
-			learned: new Map(),
+			live: new Map(),
 			inputs: reuseEnabled ? inputs : undefined,
 			acceptOperationScope,
-			bindings: new Map(),
+			launches: [],
 			computations: [] as TimelineDependency[],
 			heldClock: new ActorHeldClock(),
 			metrics: emptyWorldReuseMetrics(),
@@ -1081,7 +1050,7 @@ export class LinuxProcessReuseBackend {
 			observation.closed = true;
 			try {
 				observe(
-					dominantBindings(observation.bindings),
+					bindingRoots(observation.launches.sort((a, b) => a.order - b.order), this.store.limits.maxCertificates),
 					Object.freeze([...observation.computations, ...observation.heldClock.dependencies()]),
 				);
 			} catch {
@@ -2549,13 +2518,8 @@ export class LinuxProcessReuseBackend {
 					});
 				session.inputs = undefined;
 				session.probes.clear();
-				// Registration is parent-first. Publication can finish in either order.
-				for (const writer of session.task.ownWriters) {
-					session.writers.delete(writer);
-					if (!writer.binding?.available) continue;
-					session.task.executionBindings.push(writer.binding);
-					for (const child of writer.descendants ?? []) child.binding = undefined;
-				}
+				session.task.executionBindings.push(...bindingRoots(session.task.ownWriters));
+				for (const writer of session.task.ownWriters) session.writers.delete(writer);
 				session.task.ownWriters.length = 0;
 				this.pendingCertificates?.release();
 				if (files && !this.disposal) return this.publishFileInputs(files, session, undefined, take);
@@ -4876,14 +4840,10 @@ export class LinuxProcessReuseBackend {
 			}
 			const platformFingerprint = this.resolvedPlatformFingerprint ?? (await this.resolvePlatformFingerprint());
 			const stepContext = controlledSubcomputeChannel(snapshot.environment)?.identity ?? parentSteps;
-			const lineage: Omit<ObservedProcessLineage, "exitOrder"> | undefined =
-				learning && observation && !observation.closed
-					? { pid: process.pid, ancestors: readProcessAncestors(process.pid) }
-					: undefined;
-			const recordLearnedBinding = (prototype: ExecPrototype, durationMs: number, reservation?: ProcessReservation) => {
+			const recordLearnedBinding = (launch: NativeLaunch, prototype: ExecPrototype, durationMs: number, reservation?: ProcessReservation) => {
+				if (observation!.closed) return;
 				const dtypes = snapshot.context.descriptorTypes;
 				if (
-					!learning ||
 					observation!.closed ||
 					!snapshot.outputRoute ||
 					(dtypes[0] !== "device" && dtypes[0] !== "closed") ||
@@ -4895,12 +4855,11 @@ export class LinuxProcessReuseBackend {
 				const bytesPrototype = !reservation && byteStreamPrototype(prototype);
 				const aliasKey = reservation?.aliasKey ?? (bytesPrototype ? processWeakKey(bytesPrototype) : undefined);
 				const { argv, context: _context, ...invocation } = snapshot;
-				const binding = this.handoffs.observe(weakKey, executablePath, scope!, {
+				launch.binding = this.handoffs.observe(weakKey, executablePath, scope!, {
 					...invocation, ...boundEnvironment(invocation.environment), argv0: argv[0]!, args: argv.slice(1),
 					cwd: projection.toLogical(snapshot.cwd), executable: executablePath, sourceRoot,
 					outputRoute: snapshot.outputRoute,
 				}, durationMs, aliasKey, reservation?.work);
-				if (binding) retainBinding(observation!, order, binding, lineage, this.store.limits.maxCertificates, weakKey);
 			};
 			const cachedExe = installedStat.nlink ? cachedCapture(installedStat, executable) : undefined;
 			let identity: ExecPrototype | undefined;
@@ -4930,13 +4889,15 @@ export class LinuxProcessReuseBackend {
 					pid: process.pid, image: snapshot, installed: installedStat, executablePath, current, resolve,
 					commandKey: processCommandKey(executablePath, identity?.argvDigest ?? snapshot.argv),
 				});
+				const launch = learning ? nativeLaunch(observation!, process, order) : undefined;
 				return measured({
 					kind: "continue",
 					observeCompletion: learning || completionRecorder ? async (durationMs, clock) => {
+						if (launch && observation!.live.get(process.pid) === launch) observation!.live.delete(process.pid);
 						if (durationMs === undefined || process.signal?.aborted) return void finish?.();
-						if (learning && !observation!.closed && snapshot.outputRoute) {
+						if (launch && !observation!.closed && snapshot.outputRoute) {
 							const built = await resolve();
-							if (built) return recordLearnedBinding(built, durationMs, finish?.(clock, built));
+							if (built) return recordLearnedBinding(launch, built, durationMs, finish?.(clock, built));
 						}
 						finish?.(clock);
 					} : undefined,
@@ -5025,8 +4986,8 @@ export class LinuxProcessReuseBackend {
 				adopted: () => {
 					const binding = acquired.producer?.binding;
 					if (observation && !observation.closed && sameScope(observation.scope, scope)) {
-						if (binding && this.handoffs.resolveBinding(binding, scope))
-							retainBinding(observation, order, binding, lineage, this.store.limits.maxCertificates);
+						if (binding && observation.launches.length < this.store.limits.maxCertificates &&
+							this.handoffs.resolveBinding(binding, scope)) nativeLaunch(observation, process, order, binding);
 						// Native acknowledgement consumes borrowed inputs; lookup alone is validation.
 						observation.computations.push(computation);
 					}
@@ -7695,14 +7656,19 @@ function verifyProcessOutput(
 		incompleteReasons: [...observation.incompleteReasons, "output_bytes_unproven"],
 	};
 }
-function readProcessGroup(pid: number): number | undefined {
+function processStat(pid: number) {
 	try {
 		const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
 		const end = stat.lastIndexOf(")");
 		if (end < 0) return undefined;
+		// After comm, /proc/<pid>/stat starts at state (field 3). Keep starttime in kernel ticks.
 		const fields = stat.slice(end + 2).split(" ");
 		const pgid = Number(fields[2]);
-		return Number.isSafeInteger(pgid) && pgid > 1 ? pgid : undefined;
+		return {
+			parent: Number(fields[1]),
+			group: Number.isSafeInteger(pgid) && pgid > 1 ? pgid : undefined,
+			birth: fields[19], // starttime, field 22
+		};
 	} catch {
 		return undefined;
 	}
@@ -7745,14 +7711,14 @@ function killProcessTree(rootPid: number): void {
 			/* Process or group may already have exited. */
 		}
 	};
-	const hostPgid = process.platform === "linux" ? readProcessGroup(process.pid) : undefined;
+	const hostPgid = process.platform === "linux" ? processStat(process.pid)?.group : undefined;
 	const killDescendants = () => {
 		if (process.platform !== "linux") return;
 		const descendants = collectDescendantPids(rootPid);
 		const pgids = new Set<number>();
 		if (hostPgid !== undefined) {
 			for (const pid of descendants) {
-				const pgid = readProcessGroup(pid);
+				const pgid = processStat(pid)?.group;
 				if (pgid && pgid !== rootPid && pgid !== hostPgid && pgid !== process.pid) pgids.add(pgid);
 			}
 		}
