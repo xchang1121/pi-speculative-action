@@ -1510,6 +1510,24 @@ export class LinuxProcessReuseBackend {
 	executionBindings(scope: ExecutionScope): readonly ProcessExecutionBinding[] {
 		return this.handoffs.bindings(scope);
 	}
+	bindingChange(binding: ProcessExecutionBinding, paths: readonly string[]): "direct" | "disjoint" | "unknown" {
+		const invocation = this.handoffs.resolveBinding(binding, binding.scope);
+		const latest = this.handoffs.results(binding.key, binding.scope)[0];
+		if (!invocation || !latest?.dependencyCertificate.complete) return "unknown";
+		const changed = filesystemPathIndex(paths);
+		// Parent directory notifications may name a changed sibling. They only warrant a lookup.
+		let overlap = changed.hasAncestorOrSelf(invocation.cwd) || changed.hasAncestorOrSelf(invocation.executable);
+		for (const dep of latest.dependencyCertificate.dependencies) {
+			if (dep.kind === "free_port") continue;
+			if (changed.hasExact(dep.path) || (dep.kind === "file" && dep.aliases?.some(changed.hasExact))) return "direct";
+			overlap ||= changed.hasAncestorOrSelf(dep.path) ||
+				(dep.kind === "file" && !!dep.aliases?.some(changed.hasAncestorOrSelf)) ||
+				(dep.kind === "directory" && dep.entriesDigest !== undefined && changed.hasChildOrSelf(dep.path)) ||
+				(dep.kind === "absence" && dep.parentEntriesDigest !== undefined && changed.hasChildOrSelf(path.dirname(dep.path))) ||
+				((dep.kind === "metadata" || dep.kind === "absence") && changed.hasChildOrSelf(dep.path));
+		}
+		return overlap ? "unknown" : "disjoint";
+	}
 	/** Whether a run of a learned launch would redo work: no result of it, this session's or stored, holds on the workspace now. */
 	async bindingStale(binding: ProcessExecutionBinding, abortSignal?: AbortSignal): Promise<boolean> {
 		if (this.disposal || abortSignal?.aborted) return false;
@@ -3357,7 +3375,7 @@ export class LinuxProcessReuseBackend {
 							this.recordHit(session.task, acquired, replay.observedMs, !!outlet);
 							recordProcessDependency(session.task, computation, domain?.pid);
 							if (!outlet && binding && this.handoffs.resolveBinding(binding, session.task.scope))
-								session.task.executionBindings.set(requestID, binding);
+								session.task.executionBindings.set(writer.order, binding);
 						};
 						const mounted = certificate.result.journal.some((event) =>
 							event.kind === "workspace" && resolveSessionMount(session.mounts, event.path)?.kind !== "workspace");
@@ -3926,7 +3944,7 @@ export class LinuxProcessReuseBackend {
 											]),
 											onAbort: () => session.domain.kill(),
 											onData: outlet?.onData,
-											...(outlet && session.onProcessTiming ? { onProcessTiming: session.onProcessTiming } : {}),
+											onProcessTiming: session.onProcessTiming,
 											timeout: outlet?.timeout,
 											...(outlet && session.invocation?.commandTransport === "stdin"
 												? { stdin: Buffer.from(outlet.command, "utf8") }
@@ -4290,7 +4308,11 @@ export class LinuxProcessReuseBackend {
 												outputRoute,
 												producer: session.nestedProducer,
 											});
-										if (binding) session.task.executionBindings.set(requestID, binding);
+										if (binding) {
+											// Keep each result reusable. The enclosing producer can prepare the entire subtree on the next version.
+											for (const child of descendants) session.task.executionBindings.delete(child.order);
+											session.task.executionBindings.set(own.order, binding);
+										}
 										// A sealed frontier or input seed remains useful even when its result cannot enter history.
 										reusable = transferable;
 										if (reusable) session.preparedResults++;

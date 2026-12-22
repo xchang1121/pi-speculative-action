@@ -44,7 +44,7 @@ import type { PatternAwareSettings, PatternAwareStore } from "./pattern-aware.ts
 import { createPatternPlanSource, patternAwareSettings } from "./pattern-aware.ts";
 import { piToolErrorSettlement } from "./pi-tool-invocation.ts";
 import { asRecord, immutableSnapshot, isImmutableSnapshot, speculativeTempDir, stableValueHash } from "./primitives.ts";
-import { observeResourceChanges, tryObserveResourceChanges } from "./resource-version.ts";
+import { type ResourceVersionToken, tryObserveResourceChanges } from "./resource-version.ts";
 import { withRetainedFilesystemReadView } from "./filesystem-evidence.ts";
 import { ProvenanceCertificateStore } from "./reuse-store.ts";
 import type {
@@ -716,6 +716,8 @@ function assembleAgentExecutionHost(
 		observedBindingIds?: Set<string>;
 		admission?: AbortController;
 		nativeMutated?: boolean;
+		writtenPaths?: readonly string[];
+		nativeCursor?: ResourceVersionToken;
 	};
 	type PredictionState =
 		| { readonly kind: "running"; readonly settled: Promise<void> }
@@ -868,7 +870,7 @@ function assembleAgentExecutionHost(
 				servedActor: (backend, id) => executionWorlds.find(world => world.id === backend)
 					?.speculation?.servedActor?.(id) === true,
 				adoptable: (call, key) => canAdoptSpeculation(call.tool, key),
-				cacheable: (_call, key) => !(key.executionContext as ToolInvocation | undefined)?.operation,
+				prefill: (key) => (key.executionContext as ToolInvocation | undefined)?.operation?.binding,
 				key: async (call) => calls.get(call)?.binding.action,
 				route: async (_call, key, signal, parent) =>
 					resolveExecutionRoute(key.tool, signal, key, parent?.checkpoint),
@@ -991,7 +993,8 @@ function assembleAgentExecutionHost(
 					}
 				},
 				reject: (output) => output.isError && output.exitCode === undefined,
-				writes: (paths) => {
+				writes: (paths, call) => {
+					if (call) calls.get(call)!.writtenPaths = paths;
 					service?.invalidate(paths);
 					executionGateway.notifyWrites(options.cwd, paths);
 				},
@@ -1010,10 +1013,10 @@ function assembleAgentExecutionHost(
 					return {
 						finish: () => {
 							const delta = cursor.manager.changesSince(cursor);
-							void Promise.resolve(cursor.release()).catch(() => {});
-							const nonExcluded = delta.paths.filter((p) => !isExcludedWorkspacePath(p));
-							const mutated = delta.uncertain || nonExcluded.length > 0;
+							const mutated = delta.uncertain || delta.paths.some((p) => !isExcludedWorkspacePath(p));
 							if (state) state.nativeMutated = mutated;
+							if (state && !mutated && currentSettings.prepareObservedOperations && remembered.size) state.nativeCursor = cursor;
+							else void Promise.resolve(cursor.release()).catch(() => {});
 							return {
 								mutated,
 								paths: delta.uncertain ? undefined : delta.paths,
@@ -1397,140 +1400,51 @@ function assembleAgentExecutionHost(
 				.track(executionGateway.prewarm(options.cwd, startInput.tools.map((tool) => tool.name)))
 				.catch(() => {});
 		}
-		if (!options.exclusiveExecutionWorlds && settings.enabled && settings.reuseEnabled !== false && settings.prepareObservedOperations && !workspaceCursorInit) {
-			workspaceCursorInit = observeResourceChanges(options.cwd)
-				.then((cursor) => {
-					if (closed) return Promise.resolve(cursor.release()).catch(() => {});
-					workspaceCursor ??= cursor;
-				})
-				.catch(() => undefined);
-			void pending.track(workspaceCursorInit).catch(() => {});
-		}
 	};
-	let workspaceCursor: import("./resource-version.ts").ResourceVersionToken | undefined;
-	let workspaceCursorInit: Promise<void> | undefined;
-	let maintenance = Promise.resolve();
-	/** Independent event-driven fill producer for previously observed bindings after real dependency changes. */
-	const prepareOperations = (
-		turnID: string,
-		tools: readonly AgentTool[],
-		write: boolean,
-		admitSignal: AbortSignal,
-		excludeIds?: ReadonlySet<string>,
-		mutatedPaths?: readonly string[],
-	) => {
-		maintenance = maintenance
-			.then(async () => {
-				const settings = currentSettings;
-				if (
-					!local ||
-					closed ||
-					admitSignal.aborted ||
-					!settings.enabled ||
-					settings.reuseEnabled === false ||
-					!settings.prepareObservedOperations ||
-					!remembered.size
-				)
+	const prepareOperations = (state: CallRecord, admitSignal: AbortSignal) => {
+		const { tools, turnID, observedBindingIds, writtenPaths } = state;
+		if (!local || !tools || !currentSettings.enabled || !currentSettings.prepareObservedOperations ||
+			currentSettings.reuseEnabled === false || closed || admitSignal.aborted) return;
+		const session = local;
+		void pending.track(Promise.allSettled(
+			[...remembered].map(async ([id, item]) => {
+				const { key, binding } = item;
+				if (binding.available === false || binding.fed) return forgetRemembered(id);
+				if (observedBindingIds?.has(id) || admitSignal.aborted) return;
+				const tool = tools.find((t) => t.name === key.tool);
+				if (!tool || stableValueHash(tool.parameters ?? null) !== key.schemaHash) return;
+				const change = writtenPaths && binding.change?.(writtenPaths);
+				if (change === "disjoint") return;
+				if (change !== "direct" && !(await withRetainedFilesystemReadView(async () => binding.stale?.(admitSignal)))) return;
+				if (closed || admitSignal.aborted || remembered.get(id) !== item) return;
+				const permission = (await resolveBinding(tool.name, key.input, key.schemaHash, tool)).action;
+				const definition = permission && actionSemantics.definition(permission);
+				if (!permission || permission.hash !== binding.permissionHash || !definition || closed || admitSignal.aborted)
 					return;
-				if (workspaceCursorInit) await workspaceCursorInit;
-				if (closed || admitSignal.aborted) return;
-				const before = workspaceCursor;
-				workspaceCursor = before
-					? tryObserveResourceChanges(options.cwd)
-					: await observeResourceChanges(options.cwd).catch(() => undefined);
-				if (closed) {
-					await before?.release();
-					await workspaceCursor?.release();
-					workspaceCursor = undefined;
-					return;
-				}
-				if (admitSignal.aborted) {
-					await before?.release();
-					return;
-				}
-				const changed = before?.manager.changesSince(before);
-				await before?.release();
-				const dirtyPaths = new Set<string>();
-				if (mutatedPaths) for (const p of mutatedPaths) dirtyPaths.add(path.resolve(p));
-				if (changed && !changed.uncertain) {
-					for (const p of changed.paths) {
-						if (!isExcludedWorkspacePath(p))
-							dirtyPaths.add(path.resolve(p));
-					}
-				}
-				if (!write && (!changed || (!changed.uncertain && !dirtyPaths.size))) return;
-				const candidates: [string, { key: ActionKey; binding: ExecutionOperationBinding }][] = [];
-				for (const entry of remembered.entries()) {
-					const [id, { key, binding }] = entry;
-					if (binding.available === false || binding.fed) {
+				const call: ExecutionCall = { tool: tool.name, input: key.input };
+				const epoch = definition.epoch + ":operation:" + binding.backend;
+				const op = buildActionKey({
+					...permission,
+					input: { operation: binding.identity },
+					semanticsEpoch: epoch,
+					semantics: { ...definition, resourceScope: undefined, ...binding.semantics, epoch },
+					executionContext: {
+						...(permission.executionContext as ToolInvocation),
+						operation: { binding, permission },
+					},
+				});
+				calls.set(call, { tool, turnID, binding: { action: op }, rejections: [] });
+				const run = measured(call, () => session.speculate(call, { detached: true, admitSignal }));
+				unreleased.add(run.runID);
+				try {
+					const result = await run.completion;
+					if (remembered.get(id) === item && result.status === "rejected" && result.reason === "process_provenance_indeterminate")
 						forgetRemembered(id);
-						continue;
-					}
-					if (excludeIds?.has(id)) continue;
-					const tool = tools.find((t) => t.name === key.tool);
-					if (tool && stableValueHash(tool.parameters ?? null) === key.schemaHash) candidates.push(entry);
+				} finally {
+					releaseRun(run.runID);
 				}
-				const checked = candidates.length
-					? await withRetainedFilesystemReadView(() =>
-							Promise.all(
-								candidates.map(async (entry) => ({
-									entry,
-									stale:
-										!closed &&
-										!admitSignal.aborted &&
-										(await entry[1].binding.stale?.(admitSignal).catch(() => false)) === true,
-								})),
-							),
-						)
-					: [];
-				if (closed || admitSignal.aborted) return;
-				for (const {
-					entry: [id, { key, binding }],
-					stale,
-				} of checked) {
-					if (!stale || closed || admitSignal.aborted) continue;
-					if (binding.available === false || binding.fed) {
-						forgetRemembered(id);
-						continue;
-					}
-					const tool = tools.find((t) => t.name === key.tool);
-					if (!tool) continue;
-					const permission = (await resolveBinding(tool.name, key.input, key.schemaHash, tool)).action;
-					const definition = permission && actionSemantics.definition(permission);
-					if (!permission || permission.hash !== binding.permissionHash || !definition || closed || admitSignal.aborted)
-						continue;
-					const call: ExecutionCall = { tool: tool.name, input: key.input };
-					const epoch = definition.epoch + ":operation:" + binding.backend;
-					const op = buildActionKey({
-						...permission,
-						input: { operation: binding.identity },
-						semanticsEpoch: epoch,
-						semantics: { ...definition, resourceScope: undefined, ...binding.semantics, epoch },
-						executionContext: {
-							...(permission.executionContext as ToolInvocation),
-							operation: { binding, permission },
-						},
-					});
-					calls.set(call, { tool, turnID, binding: { action: op }, rejections: [] });
-					const run = measured(call, () => local.speculate(call, { detached: true, admitSignal }));
-					unreleased.add(run.runID);
-					void pending
-						.track(
-							run.completion
-								.then((res) => {
-									if (res.status === "rejected" && res.reason === "process_provenance_indeterminate")
-										forgetRemembered(id);
-								})
-								.finally(() => {
-									releaseRun(run.runID);
-									if (binding.available === false) forgetRemembered(id);
-								}),
-						)
-						.catch(() => {});
-				}
-			})
-			.catch(() => {});
-		return maintenance;
+			}),
+		));
 	};
 	const finishTurn = async (turnID: string, terminal = false) => {
 		const activeTurn = turns.get(turnID);
@@ -1676,31 +1590,19 @@ function assembleAgentExecutionHost(
 						(executed?.served
 							? executed.effectFree !== true && isUnboundedActor
 							: (state.nativeMutated ?? isUnboundedActor));
-					const shouldPrewarm = (mutated || isUnboundedActor) && !closed;
-					const callState = calls.get(call);
-					const toolsForPrep = callState?.tools;
-					const excludedForPrep = callState?.observedBindingIds;
-					const mutatedPaths =
-						actorEffect === "workspace_mutation" && action
-							? action.resources.map((r) => path.resolve(action.resourceRoot ?? options.cwd, r))
-							: undefined;
-					const shouldPrepare = Boolean(currentSettings.prepareObservedOperations && toolsForPrep && remembered.size);
-					if (shouldPrewarm || shouldPrepare) {
-						const prepTurnID = callState?.turnID ?? "";
+					const cursor = state.nativeCursor;
+					state.nativeCursor = undefined;
+					if (cursor || (!closed && (mutated || isUnboundedActor))) {
 						const admitSignal = taskAdmission.signal;
 						setImmediate(() => {
+							// A short command may finish before its filesystem notifications are dispatched.
+							const late = cursor?.manager.changesSince(cursor);
+							if (cursor) void Promise.resolve(cursor.release()).catch(() => {});
 							if (closed || admitSignal.aborted) return;
-							if (shouldPrewarm) void executionGateway.prewarm(options.cwd);
-							if (shouldPrepare && toolsForPrep) {
-								void prepareOperations(
-									prepTurnID,
-									toolsForPrep,
-									mutated,
-									admitSignal,
-									excludedForPrep,
-									mutatedPaths,
-								);
-							}
+							void executionGateway.prewarm(options.cwd);
+							if (late?.paths.length && !late.uncertain) state.writtenPaths = late.paths;
+							if (mutated || late?.uncertain || late?.paths.some((p) => !isExcludedWorkspacePath(p)))
+								prepareOperations(state, admitSignal);
 						});
 					}
 				}
@@ -1873,10 +1775,6 @@ function assembleAgentExecutionHost(
 			try {
 				closeContinuations();
 				for (const id of [...turns.keys()]) await finishTurn(id);
-				const cursorToRelease = workspaceCursor;
-				workspaceCursor = undefined;
-				await cursorToRelease?.release();
-				await maintenance;
 				for (const id of [...unreleased]) releaseRun(id);
 				await pendingReleases.drain();
 				let closeFailure: unknown;

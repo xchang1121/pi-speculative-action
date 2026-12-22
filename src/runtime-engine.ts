@@ -8,6 +8,7 @@ import {
 } from "./action-semantics.ts";
 import { speculativeConfig } from "./config-schema.ts";
 import type {
+	ExecutionOperationBinding,
 	ExecutionResourceContext,
 	SpeculativeExecutionRoute,
 	WorldBranch,
@@ -344,7 +345,8 @@ export interface LocalExecutionHooks<Output> {
 	servedActor?(backend: string, callID: string): boolean;
 	effect?(key: ActionKey): ActionEffect | undefined;
 	adoptable?(call: ExecutionCall, key: ActionKey): boolean;
-	cacheable?(call: ExecutionCall, key: ActionKey): boolean;
+	/** A prefill owns a reservation for this version. Only its backend retains the result. */
+	prefill?(key: ActionKey): ExecutionOperationBinding | undefined;
 	key(call: ExecutionCall, actor: boolean): Promise<ActionKey | undefined>;
 	route(
 		call: ExecutionCall,
@@ -381,7 +383,7 @@ export interface LocalExecutionHooks<Output> {
 		dependencies: TimelineDependency[],
 	): Promise<Output>;
 	reject?(output: Output): boolean;
-	writes?(paths: readonly string[]): void;
+	writes?(paths: readonly string[], call?: ExecutionCall): void;
 	observeNativeWorkspace?(
 		call: ExecutionCall,
 		key: ActionKey | undefined,
@@ -495,6 +497,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		const queue = [...(entry.children ?? [])];
 		for (const child of queue) {
 			this.retireCheckpoint(child);
+			if (this.running.has(child)) this.releaseUnreferenced(child);
 			const branch = candidateBranch(child);
 			if (branch && branch.commitBase !== "live") {
 				this.link(child, undefined);
@@ -552,7 +555,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		if (this.hasActiveLeases(entry, retire)) return;
 		if (this.running.has(entry)) {
 			// Demand for child computations outlives the root receipt. Retiring execution preserves sealed intervals.
-			if (retire || ((entry.fulfilled || entry.outcome) && entry.processExitedAt === undefined) || entry.parent || !this.limits().maxEntries)
+			if (retire || ((entry.fulfilled || entry.outcome || entry.parent) && entry.processExitedAt === undefined) || !this.limits().maxEntries)
 				entry.controller.abort(new ExecutionRetired());
 		} else if (candidateBranch(entry) && phase(entry) === "settled" && !this.isCacheRetained(entry))
 			this.remove(entry);
@@ -752,7 +755,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		if (
 			limits.maxEntries <= 0 ||
 			bytes > limits.maxBytes ||
-			(entry.key && this.hooks.cacheable?.(entry.call, entry.key) === false) ||
+			(entry.key && this.hooks.prefill?.(entry.key)) ||
 			(entry.route.reuse === "exclusive_branch" && entry.route.adoptable?.() === false) ||
 			(entry.forkRetirement && branch.commitBase !== "live")
 		) {
@@ -792,6 +795,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 	}
 	invalidateWorkspace(
 		options: {
+			call?: ExecutionCall;
 			key?: ActionKey;
 			branch?: WorldBranch<Output>;
 			writtenPaths?: readonly string[];
@@ -811,8 +815,16 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 							key.resourceRoot || path.isAbsolute(value) ? [path.resolve(key.resourceRoot ?? "", value)] : [],
 						)
 					: []);
+			// Withdraw only the reservation on the superseded version. Existing readers keep their leases.
 			if (paths.length) {
-				this.hooks.writes?.(paths);
+				for (const entry of this.running) {
+					if (entry.parent || protectedEntries?.has(entry) || !entry.key) continue;
+					const prefill = this.hooks.prefill?.(entry.key);
+					if (prefill?.change?.(paths) !== "direct") continue;
+					this.pool.delete(entry);
+					this.fulfilled(entry);
+				}
+				this.hooks.writes?.(paths, options.call);
 				for (const entry of [...this.pool.cached]) {
 					if (protectedEntries?.has(entry)) continue;
 					const revoked = candidateBranch(entry)?.invalidateInputs?.(paths);
@@ -1152,7 +1164,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 						for (const current of protectedEntries)
 							for (const child of current.children ?? []) protectedEntries.add(child);
 						this.adopt(entry);
-						this.invalidateWorkspace({ key, branch: execution.output, protectedEntries });
+						this.invalidateWorkspace({ call, key, branch: execution.output, protectedEntries });
 						if (!entry.parent) this.rememberAdopted(entry);
 						await this.keepInputs(entry, execution.output, execution.toolExecution, true);
 					} else {
@@ -1516,7 +1528,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					const mutated = effect === "workspace_mutation" || Boolean(summary?.mutated || summary?.uncertain);
 					if (completed ? Boolean(key || mutated || summary?.paths?.length) : mutated) {
 						this.invalidateWorkspace({
-							key,
+							call, key,
 							writtenPaths: summary ? (!summary.uncertain ? summary.paths : undefined) : options.writtenPaths?.(),
 						});
 					}

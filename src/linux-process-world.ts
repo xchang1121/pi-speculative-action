@@ -222,6 +222,10 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 				const current = reference.deref();
 				return current ? backend.bindingAvailable(current) : false;
 			},
+			change: (paths: readonly string[]) => {
+				const current = reference.deref();
+				return current ? backend.bindingChange(current, paths) : "unknown" as const;
+			},
 			stale: (signal?: AbortSignal) => {
 				const current = reference.deref();
 				return current ? backend.bindingStale(current, signal) : Promise.resolve(false);
