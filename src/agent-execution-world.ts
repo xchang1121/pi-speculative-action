@@ -28,7 +28,7 @@ import {
 import {
 	cachedCapture,
 	captureFileDigest,
-	type FilesystemReadView,
+	FilesystemReadView,
 	mapFilesystem,
 	openFilesystemFile,
 	sameFilesystemIdentity,
@@ -289,26 +289,27 @@ export class ResourceObjectInputs {
 		if (!stat.isFile() || !containsFilesystemPath(this.workspace, target)) return;
 		let current = cachedCapture(stat, target);
 		if (!current && !settledFilesystemStat(stat, Date.now(), target)) return;
+		const fsView = view ?? FilesystemReadView.ambient();
 		try {
 			for await (const input of this.versions(target)) {
 				const persisted = "manifest" in input;
 				if (stat.size !== BigInt(persisted ? input.manifest.size : input.content.byteLength)) continue;
 				const digest = persisted ? input.manifest.digest : contentDigest(input.content);
-				current ??= await captureFileDigest(target, this.session.maxBytes, this.signal, true, view, stat);
+				current ??= await captureFileDigest(target, this.session.maxBytes, this.signal, true, fsView, stat);
 				if (!sameFilesystemIdentity(stat, current.stat) || digest !== `sha256:${current.hash}`) continue;
 				if (persisted && digestOnly) {
 					const borrowed: BorrowedFileDigest = { ...current, shared: true, computation: input.computation };
 					this.persisted.add(borrowed);
 					return borrowed;
 				}
-				const { handle, binding, stat: opened } = await openFilesystemFile(target, true);
+				const { handle, binding, stat: opened } = await openFilesystemFile(target, true, fsView);
 				try {
 					if (!sameFilesystemIdentity(stat, opened)) return;
 					const content = persisted
 						? await destination.restore(input.manifest, undefined, this.signal)
 						: await captureContent(destination, input.content);
 					this.signal.throwIfAborted();
-					if (!sameFilesystemIdentity(stat, await fs.lstat(target, { bigint: true }))) return;
+					if (!sameFilesystemIdentity(stat, await fsView.stat(target, false))) return;
 					const borrowed: FileContentVersion = { ...current, shared: true, content, computation: input.computation };
 					if (persisted) this.persisted.add(borrowed);
 					return borrowed;

@@ -115,6 +115,62 @@ test("joins independent handles at capacity, admits an Actor, and validates reta
 	} finally { gate.release(); captureGate.release(); actorGate.release(); await session.close(); }
 });
 
+test("one reconstruction serves concurrent and later reads of an input-only capture, each with its own proof", async () => {
+	const cwd = await directories.create();
+	const gate = gated(), late = gated(), commit = vi.fn(async () => "unproven");
+	let current = "first";
+	const validate = vi.fn(async () => current);
+	const reconstruct = vi.fn(async () => {
+		const output = current;
+		await gate.wait();
+		return { output, validate: capturedText(output, validate).validate };
+	});
+	const session = new LocalExecutionSession<string>({
+		settings: () => ({ enabled: true, maxConcurrentActions: 1, resourceCacheMaxEntries: 1 }),
+		key: async (call) => PI_ACTION_SEMANTICS.buildKey(call.tool, call.input, cwd, "disk", { fingerprint: shared.fingerprint }),
+		effect: () => "observation",
+		route: async () => shared,
+		authorize: async () => ({ ok: true }),
+		fork: async () => { throw new Error("unexpected fork"); },
+		native: async () => "native",
+		capture: async () => ({
+			route: shared, inputsOnly: true, dispose() {},
+			seal: async () => ({
+				backend: shared.backend, inputsOnly: true, resources: [], capturedBytes: 0, executionMetrics: {},
+				compatibility: { status: "compatible", backend: shared.backend, executionFingerprint: shared.fingerprint },
+				reconstructionScope: "current_action", reconstruct, commit, dispose() {},
+			}),
+		}),
+	});
+	try {
+		const call = read("file");
+		expect((await session.execute(call)).served).toBe(false);
+		const producer = session.speculate(call);
+		await gate.entered;
+		const consumer = session.execute(call);
+		await new Promise<void>((resolve) => setImmediate(resolve));
+		gate.release();
+		expect(await producer.completion).toMatchObject({ status: "completed", output: "first" });
+		expect(await consumer).toMatchObject({ served: true, output: "first", reuseKind: "inputs", reusedInterval: true });
+		expect(await session.execute(call)).toMatchObject({ output: "first", reusedInterval: true });
+		expect(reconstruct).toHaveBeenCalledTimes(1);
+		expect(validate).toHaveBeenCalledTimes(3);
+		validate.mockImplementationOnce(async () => {
+			const seen = current;
+			await late.wait();
+			return seen;
+		});
+		const old = session.execute(call);
+		await late.entered;
+		current = "changed";
+		expect(await session.execute(call)).toMatchObject({ output: current, reusedInterval: false });
+		late.release();
+		await old;
+		expect(await session.execute(call)).toMatchObject({ output: current, reusedInterval: true });
+		expect(reconstruct).toHaveBeenCalledTimes(2);
+		expect(commit).not.toHaveBeenCalled();
+	} finally { gate.release(); late.release(); await session.close(); }
+});
 test("closing a session drains late Actor acquisitions and finalizes shared resources once", async () => {
 	const acquire = gated(2);
 	const release = gated();

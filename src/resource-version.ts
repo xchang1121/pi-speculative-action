@@ -504,17 +504,12 @@ const preparationMetadataBytes = (
 	for (const dep of dependencies) bytes += Buffer.byteLength(dep) + 8;
 	return bytes;
 };
-const parsedResourcePayloads = new WeakMap<object, Map<string, PersistentResourcePayload>>();
 const PERSISTENT_SCOPES = new Set([
 	"content", "tree_content", "entries", "tree_entries", "stat",
 	"type", "entry", "exists", "names", "resolution",
 ]);
 const PERSISTENT_ENTRY_TYPES = new Set(["file", "directory", "alias", "special", "missing"]);
 function parsePersistentResourcePayload(value: unknown, root: string): PersistentResourcePayload {
-	if (value && typeof value === "object") {
-		const cached = parsedResourcePayloads.get(value)?.get(root);
-		if (cached) return cached;
-	}
 	const payload = value as PersistentResourcePayload;
 	const invalid = () => {
 		throw new Error("invalid persistent input closure");
@@ -656,22 +651,13 @@ function parsePersistentResourcePayload(value: unknown, root: string): Persisten
 		if (identities.has(identity)) return invalid();
 		identities.add(identity);
 	}
-	const parsed: PersistentResourcePayload = {
+	return {
 		root,
 		physicalRoot: payload.physicalRoot,
 		observations: payload.observations,
 		entries,
 		preparations,
 	};
-	if (value && typeof value === "object") {
-		let byRoot = parsedResourcePayloads.get(value);
-		if (!byRoot) {
-			byRoot = new Map();
-			parsedResourcePayloads.set(value, byRoot);
-		}
-		byRoot.set(root, parsed);
-	}
-	return parsed;
 }
 type PreparationLookup = { readonly binding?: string; readonly key: string };
 type ResourceInputLookup = (
@@ -2356,6 +2342,7 @@ type ParsedVerifiedRecord =
 			readonly root: string;
 			readonly invalid?: undefined;
 			readonly payload: PersistentResourcePayload;
+			readonly entriesByTarget: ReadonlyMap<string, PersistentResourceEntry>;
 			readonly observationsByKey: ReadonlyMap<string, ResourceObservation>;
 			readonly preparationsByKey: ReadonlyMap<string, PersistentPreparation>;
 	  }
@@ -2373,8 +2360,10 @@ function parseVerifiedPersistentRecord(record: StoredInputVersion, root: string)
 	try {
 		const payload = parsePersistentResourcePayload(record.payload, root);
 		const references = new Map<Sha256Digest, number>();
-		for (const [, entry] of payload.entries) {
-			for (const reference of entry.content?.chunks ?? [])
+		const entriesByTarget = new Map<string, PersistentResourceEntry>();
+		for (const item of payload.entries) {
+			entriesByTarget.set(item[0], item);
+			for (const reference of item[1].content?.chunks ?? [])
 				if (reference) validateArtifact(reference, references);
 		}
 		const preparationsByKey = new Map<string, PersistentPreparation>();
@@ -2390,7 +2379,7 @@ function parseVerifiedPersistentRecord(record: StoredInputVersion, root: string)
 			throw new Error("persistent input artifact closure mismatch");
 		const observationsByKey = new Map<string, ResourceObservation>();
 		for (const obs of payload.observations) observationsByKey.set(dependencyKey(obs), obs);
-		const entry = { root, payload, observationsByKey, preparationsByKey };
+		const entry = { root, payload, entriesByTarget, observationsByKey, preparationsByKey };
 		parsedPersistentPayloads.set(record, entry);
 		return entry;
 	} catch (error) {
@@ -2699,20 +2688,20 @@ export class ResourceVersionManager {
 		await this.assertPersistentStore();
 		const { store, limits } = this.persistentInputs;
 		return store.read(async (signal) => {
-			const verified = parseVerifiedPersistentRecord(record, this.root);
-			const { payload, observationsByKey, preparationsByKey } = verified;
+			const { payload, entriesByTarget, observationsByKey, preparationsByKey } = parseVerifiedPersistentRecord(
+				record,
+				this.root,
+			);
 			const selected = preparation && preparationsByKey.get(`${preparation.binding}\0${preparation.key}`);
 			if (preparation && !selected) return;
 			const targetKey =
 				!preparation && target !== undefined
 					? filesystemPathKey(path.resolve(this.root, target))
 					: undefined;
+			const targetCandidate = targetKey !== undefined ? entriesByTarget.get(targetKey) : undefined;
 			const targetEntry =
-				targetKey !== undefined
-					? payload.entries.find(
-							([name, entry]) =>
-								name === targetKey && entry.type === "file" && !!entry.content && !!entry.dependency,
-						)
+				targetCandidate && targetCandidate[1].type === "file" && targetCandidate[1].content && targetCandidate[1].dependency
+					? targetCandidate
 					: undefined;
 			if (targetKey !== undefined && !targetEntry) return;
 			const boundaryDependency = dependencyKey({ path: this.root, scope: "resolution" });
@@ -2726,17 +2715,7 @@ export class ResourceVersionManager {
 						]
 					: undefined;
 			const required = keys
-				? (() => {
-						const out: ResourceObservation[] = [];
-						const seen = new Set<string>();
-						for (const key of keys) {
-							if (seen.has(key)) continue;
-							seen.add(key);
-							const obs = observationsByKey.get(key);
-							if (obs) out.push(obs);
-						}
-						return out;
-					})()
+				? [...new Set(keys)].map((key) => observationsByKey.get(key)).filter((obs): obs is ResourceObservation => obs !== undefined)
 				: payload.observations;
 			const proofBytes = required.reduce(
 				(sum, entry) => sum + observationBytes(dependencyKey(entry), entry),
@@ -2805,7 +2784,7 @@ export class ResourceVersionManager {
 					inputView: new WeakRef(view),
 					release,
 				};
-				// A step-only view exposes its verified value. Full restores also expose and compare file images.
+				// Verify final live state after CAS/preparation materialization in one pass (including concurrent overwrites).
 				const proof = selected ? undefined : new ResourceReadView(retainBytes, { verifyingInputs: true });
 				try {
 					if ((await this.inspect(token, false, proof, !!selected)).expired) {
@@ -2865,27 +2844,19 @@ export class ResourceVersionManager {
 			signal?.throwIfAborted();
 			store.signal.throwIfAborted();
 			if (!this.open) throw new Error("persistent input owner changed");
-			const payload = record.payload as Partial<PersistentResourcePayload> | null;
-			if (payload?.root !== this.root) continue;
-			if (preparation && !payload.preparations?.some((item) =>
-				item.binding === preparation.binding && item.key === preparation.key)) continue;
+			let verified: Extract<ParsedVerifiedRecord, { readonly invalid?: undefined }>;
+			try {
+				verified = parseVerifiedPersistentRecord(record, this.root);
+			} catch {
+				continue;
+			}
+			if (preparation && !verified.preparationsByKey.has(`${preparation.binding}\0${preparation.key}`)) continue;
 			if (
 				!preparation &&
 				target !== undefined &&
-				Array.isArray(payload.entries) &&
-				Array.isArray(payload.preparations) &&
-				!payload.entries.some(
-					(entry) =>
-						Array.isArray(entry) &&
-						typeof entry[0] === "string" &&
-						(entry[0] === target || (entry[1]?.type === "alias" && containsFilesystemPath(entry[0], target))),
-				) &&
-				!payload.preparations.some(
-					(preparation) =>
-						!preparation ||
-						typeof preparation.resource !== "string" ||
-						containsFilesystemPath(preparation.resource, target),
-				)
+				!verified.entriesByTarget.has(target) &&
+				!verified.payload.entries.some(([name, entry]) => entry.type === "alias" && containsFilesystemPath(name, target)) &&
+				!verified.payload.preparations.some((item) => !item.resource || containsFilesystemPath(item.resource, target))
 			)
 				continue;
 			let token: ResourceVersionToken | undefined;
@@ -3322,6 +3293,23 @@ function unregisterWatchingManager(manager: ResourceVersionManager): void {
 	active.delete(manager);
 	if (!active.size) watchingManagers.delete(key);
 }
+function sharePromise<Key, Value>(
+	cache: Map<Key, Promise<Value>>,
+	key: Key,
+	run: () => Promise<Value>,
+	maxCached = Infinity,
+): Promise<Value> {
+	let pending = cache.get(key);
+	if (!pending) {
+		if (cache.size >= maxCached) cache.clear();
+		pending = run().catch((error) => {
+			if (cache.get(key) === pending) cache.delete(key);
+			throw error;
+		});
+		cache.set(key, pending);
+	}
+	return pending;
+}
 /** One call's finite input leases; records, proof checks and publication stay with the existing manager/store. */
 export class ResourceInputSession {
 	private readonly lifecycle = new RuntimeLifecycleLane();
@@ -3391,71 +3379,53 @@ export class ResourceInputSession {
 			this.persistence,
 		);
 	}
-	private fileCandidates(root: string, signal: AbortSignal) {
+	private lazyCatalog<T>(root: string, load: (manager: ResourceVersionManager, limit: number) => Promise<T>) {
 		const manager = this.root(root);
 		const store = this.configuration.store;
-		let catalog: ReturnType<typeof store.inputPathIndex> | undefined;
-		return async (target: string, contentOnly = false) => {
+		let catalog: Promise<T> | undefined;
+		return () => {
 			if (!catalog) {
 				const limit = Math.min(store.limits.maxCertificates, speculativeConfig().filesystem.maxHistoryEntries);
 				const pending = manager
 					.assertPersistentStore()
-					.then(() => store.inputPathIndex(manager.root, limit, signal))
+					.then(() => load(manager, limit))
 					.catch((error) => {
 						if (catalog === pending) catalog = undefined;
 						throw error;
 					});
 				catalog = pending;
 			}
-			const lookup = await catalog;
-			return lookup(filesystemPathKey(path.resolve(manager.root, target)), contentOnly);
+			return catalog;
 		};
 	}
-	private preparedCandidates(root: string, signal: AbortSignal) {
+	private targetRecords(root: string, signal: AbortSignal, maxCached = Infinity) {
 		const manager = this.root(root);
 		const store = this.configuration.store;
-		let catalog: ReturnType<typeof store.preparedInputIndex> | undefined;
-		return async (binding: string, prepKey: string) => {
-			if (!catalog) {
-				const limit = Math.min(store.limits.maxCertificates, speculativeConfig().filesystem.maxHistoryEntries);
-				const pending = manager
-					.assertPersistentStore()
-					.then(() => store.preparedInputIndex(manager.root, limit, signal))
-					.catch((error) => {
-						if (catalog === pending) catalog = undefined;
-						throw error;
-					});
-				catalog = pending;
-			}
-			const lookup = await catalog;
-			return lookup(binding, prepKey);
+		const catalog = this.lazyCatalog(root, (owner, limit) => store.inputPathIndex(owner.root, limit, signal));
+		const records = new Map<Sha256Digest, Promise<StoredInputVersion | undefined>>();
+		return {
+			manager,
+			loadRecord: (id: Sha256Digest) =>
+				sharePromise(records, id, () => store.getInputVersion(id, signal), maxCached),
+			candidates: async (target: string, contentOnly = false) =>
+				(await catalog())(filesystemPathKey(path.resolve(manager.root, target)), contentOnly),
 		};
 	}
 	/** A native reader verifies its own live file digest. It only needs that file's immutable blocks and receipt. */
 	fileContentReader(root: string, signal: AbortSignal) {
-		const candidates = this.fileCandidates(root, signal);
-		const store = this.configuration.store;
-		const load = async (id: Sha256Digest) => {
-			const record = await store.getInputVersion(id, signal);
-			if (!record) return;
-			const sizes = new Map(record.artifacts.map((ref) => [ref.digest, ref.size]));
-			const entries = parsePersistentResourcePayload(record.payload, root).entries;
-			return new Map(entries.filter(([, file]) =>
-				file.content?.chunks.every((ref) => !ref || sizes.get(ref.digest) === ref.size)));
-		};
 		// Consecutive paths often belong to one multi-file record. Retain at most that one metadata row.
-		let last: { id: Sha256Digest; files: ReturnType<typeof load> } | undefined;
+		const { manager, candidates, loadRecord } = this.targetRecords(root, signal, 1);
+		const store = this.configuration.store;
 		return async function* (target: string) {
 			const name = filesystemPathKey(target);
 			for (const id of await candidates(name, true)) {
 				signal.throwIfAborted();
-				if (last?.id !== id) last = { id, files: load(id) };
-				const attempt = last;
 				try {
-					const file = (await attempt.files)?.get(name);
-					if (file?.content) yield { manifest: file.content, computation: TimelineInterval.restore(file.computation) };
+					const record = await loadRecord(id);
+					if (!record) continue;
+					const entry = parseVerifiedPersistentRecord(record, manager.root).entriesByTarget.get(name)?.[1];
+					if (entry?.content) yield { manifest: entry.content, computation: TimelineInterval.restore(entry.computation) };
 				} catch {
-					if (last === attempt) last = undefined;
 					signal.throwIfAborted();
 					store.signal.throwIfAborted();
 				}
@@ -3464,99 +3434,55 @@ export class ResourceInputSession {
 	}
 	/** Concurrent reads in one evaluation share discovery and a single validated lease per closure. */
 	reader(root: string, signal: AbortSignal, retain = (token: ResourceVersionToken) => { this.lifecycle.own({ dispose: token.release }); }) {
-		const manager = this.root(root);
+		const { manager, candidates, loadRecord } = this.targetRecords(root, signal);
 		const store = this.configuration.store;
-		const candidates = this.fileCandidates(root, signal);
-		const prepared = this.preparedCandidates(root, signal);
-		const records = new Map<Sha256Digest, Promise<StoredInputVersion | undefined>>();
-		const restored = new Map<Sha256Digest, Promise<{ record?: StoredInputVersion; token?: ResourceVersionToken }>>();
+		const prepared = this.lazyCatalog(root, (owner, limit) => store.preparedInputIndex(owner.root, limit, signal));
+		const restored = new Map<Sha256Digest, Promise<ResourceVersionToken | undefined>>();
 		const restoredTargets = new Map<string, Promise<ResourceVersionToken | undefined>>();
 		const singleRestoresPerRecord = new Map<Sha256Digest, number>();
 		const session = this;
-		const loadRecord = (id: Sha256Digest) => {
-			let pending = records.get(id);
-			if (!pending) {
-				pending = store.getInputVersion(id, signal).catch((error) => {
-					if (records.get(id) === pending) records.delete(id);
-					throw error;
-				});
-				records.set(id, pending);
-			}
-			return pending;
-		};
-		const restore = async (id: Sha256Digest) => {
-			const record = await loadRecord(id);
-			if (!record) return {};
+		const restoreLeased = async (
+			record: StoredInputVersion,
+			preparation?: PreparationLookup,
+			target?: string,
+			skipPreparations = false,
+		) => {
+			let token: ResourceVersionToken | undefined;
 			try {
-				// Preparation lookups use manager.recover above; target lookups only read entries/observations.
-				const token = await manager.restore(record, session.remainingBytes, signal, undefined, undefined, true);
-				if (token) retain(token);
-				return { record, token };
-			} catch {
+				token = await manager.restore(record, session.remainingBytes, signal, preparation, target, skipPreparations);
 				signal.throwIfAborted();
 				store.signal.throwIfAborted();
-				// A structurally invalid record cannot satisfy any single-target slice either.
-				const parsed = parsedPersistentPayloads.get(record);
-				if (parsed && parsed.root === manager.root && parsed.invalid !== undefined) return {};
-				// An invalid historical input leaves the current filesystem authoritative.
-				return { record };
-			}
-		};
-		const restoreTarget = async (record: StoredInputVersion, target: string) => {
-			try {
-				const token = await manager.restore(record, session.remainingBytes, signal, undefined, target);
 				if (token) retain(token);
 				return token;
 			} catch {
+				await token?.release();
 				signal.throwIfAborted();
 				store.signal.throwIfAborted();
 			}
 		};
 		const runSingleTarget = (id: Sha256Digest, record: StoredInputVersion, resolvedTarget: string, target: string) => {
 			const targetKey = `${id}\0${resolvedTarget}`;
-			let single = restoredTargets.get(targetKey);
-			if (!single) {
+			if (!restoredTargets.has(targetKey))
 				singleRestoresPerRecord.set(id, (singleRestoresPerRecord.get(id) ?? 0) + 1);
-				single = restoreTarget(record, target).catch((error) => {
-					if (restoredTargets.get(targetKey) === single) restoredTargets.delete(targetKey);
-					throw error;
-				});
-				restoredTargets.set(targetKey, single);
-			}
-			return single;
+			return sharePromise(restoredTargets, targetKey, () => restoreLeased(record, undefined, target));
 		};
 		return async function* (target?: string, preparation?: PreparationLookup, contentOnly = false) {
 			if (preparation && !session.persistence.inputs && typeof store.preparedInputIndex === "function") {
 				if (!preparation.binding) return;
 				const prepKey = digestObject(preparation.key);
-				for (const id of await prepared(preparation.binding, prepKey)) {
+				for (const id of (await prepared())(preparation.binding, prepKey)) {
 					signal.throwIfAborted();
 					store.signal.throwIfAborted();
 					const record = await loadRecord(id);
 					if (!record) continue;
-					const payload = record.payload as Partial<PersistentResourcePayload> | null;
-					if (
-						payload?.root !== manager.root ||
-						!payload.preparations?.some(
-							(item) => item.binding === preparation.binding && item.key === preparation.key,
-						)
-					)
-						continue;
-					let token: ResourceVersionToken | undefined;
 					try {
-						token = await manager.restore(record, session.remainingBytes, signal, preparation);
-						signal.throwIfAborted();
-						store.signal.throwIfAborted();
+						if (!parseVerifiedPersistentRecord(record, manager.root).preparationsByKey.has(`${preparation.binding}\0${preparation.key}`))
+							continue;
 					} catch {
-						await token?.release();
-						signal.throwIfAborted();
-						store.signal.throwIfAborted();
 						continue;
 					}
-					if (token) {
-						retain(token);
-						yield token;
-					}
+					const token = await restoreLeased(record, preparation);
+					if (token) yield token;
 				}
 				return;
 			}
@@ -3574,59 +3500,47 @@ export class ResourceInputSession {
 				const existingFull = restored.get(id);
 				if (existingFull) {
 					const full = await existingFull;
-					if (full.token) {
-						yield full.token;
+					if (full) {
+						yield full;
 						continue;
 					}
-					if (!full.record) continue;
 				}
 				const record = await loadRecord(id);
 				if (!record) continue;
-				const knownInvalid = parsedPersistentPayloads.get(record);
-				if (knownInvalid && knownInvalid.root === manager.root && knownInvalid.invalid !== undefined) continue;
-				const entries = (record.payload as { entries?: unknown[] } | null)?.entries;
-				const preparations = (record.payload as { preparations?: unknown[] } | null)?.preparations;
-				const worthSlicing =
-					Array.isArray(entries) &&
-					(entries.length > 2 || (entries.length > 1 && Array.isArray(preparations) && preparations.length > 0));
-				const slicedEntry = worthSlicing ? lookupPersistentEntry(entries, resolvedTarget) : undefined;
+				let verified: Extract<ParsedVerifiedRecord, { readonly invalid?: undefined }>;
+				try {
+					verified = parseVerifiedPersistentRecord(record, manager.root);
+				} catch {
+					continue;
+				}
+				const { entries, preparations } = verified.payload;
+				const worthSlicing = entries.length > 2 || (entries.length > 1 && preparations.length > 0);
+				const slicedEntry = worthSlicing ? verified.entriesByTarget.get(resolvedTarget)?.[1] : undefined;
 				const canSliceTarget =
 					slicedEntry !== undefined &&
 					slicedEntry.type === "file" &&
 					Boolean(slicedEntry.content) &&
 					slicedEntry.dependency === contentDep &&
-					(slicedEntry.realPath === undefined ||
-						(typeof slicedEntry.realPath === "string" && filesystemPathKey(slicedEntry.realPath) === resolvedTarget));
+					(slicedEntry.realPath === undefined || filesystemPathKey(slicedEntry.realPath) === resolvedTarget);
 				if (canSliceTarget && (existingFull !== undefined || (singleRestoresPerRecord.get(id) ?? 0) < 2)) {
 					const token = await runSingleTarget(id, record, resolvedTarget, target);
 					if (token) yield token;
 					continue;
 				}
-				let pending = restored.get(id);
-				if (!pending) {
-					pending = restore(id).catch((error) => {
-						if (restored.get(id) === pending) restored.delete(id);
-						throw error;
-					});
-					restored.set(id, pending);
-				}
-				const full = await pending;
-				if (full.token) {
-					yield full.token;
+				// Preparation lookups use manager.recover above; target lookups only read entries/observations.
+				const full = await sharePromise(restored, id, () => restoreLeased(record, undefined, undefined, true));
+				if (full) {
+					yield full;
 					continue;
 				}
-				if (!full.record || !Array.isArray(entries) || entries.length <= 1) continue;
-				const token = await runSingleTarget(id, full.record, resolvedTarget, target);
+				if (entries.length <= 1) continue;
+				const token = await runSingleTarget(id, record, resolvedTarget, target);
 				if (token) yield token;
 			}
 		};
 	}
-	publishBackground(
-		token: ResourceVersionToken,
-		signal?: AbortSignal,
-		inputs: readonly ResourceVersionToken[] = [],
-	): void {
-		if (
+	private canPublish(token: ResourceVersionToken, signal?: AbortSignal): boolean {
+		return !(
 			signal?.aborted ||
 			this.lifecycle.sealed ||
 			this.published.has(token) ||
@@ -3634,8 +3548,14 @@ export class ResourceInputSession {
 			!token.view?.retained ||
 			token.view.contents !== this.contents ||
 			!(token.view.resources.length || token.view.hasPreparedInputs)
-		)
-			return;
+		);
+	}
+	publishBackground(
+		token: ResourceVersionToken,
+		signal?: AbortSignal,
+		inputs: readonly ResourceVersionToken[] = [],
+	): void {
+		if (!this.canPublish(token, signal)) return;
 		this.published.add(token);
 		let releaseContents: (() => Promise<void>) | undefined;
 		let releaseManager: (() => void | Promise<void>) | undefined;
@@ -3645,8 +3565,8 @@ export class ResourceInputSession {
 			releaseManager = token.manager.acquire();
 			const tokenSnap: ResourceVersionToken = { ...token, observations: new Map(token.observations) };
 			const inputSnaps: ResourceVersionToken[] = [];
-			const pinnedViews = new Set<ResourceReadView>([token.view]);
-			unpins.push(token.view.pinForPublish());
+			const pinnedViews = new Set<ResourceReadView>([token.view!]);
+			unpins.push(token.view!.pinForPublish());
 			for (const input of inputs) {
 				if (!input.view?.retained) continue;
 				inputSnaps.push({ ...input, observations: new Map(input.observations) });
@@ -3683,16 +3603,7 @@ export class ResourceInputSession {
 		inputs: readonly ResourceVersionToken[] = [],
 		strict = false,
 	): Promise<boolean> {
-		if (
-			signal?.aborted ||
-			this.lifecycle.sealed ||
-			this.published.has(token) ||
-			this.bytes > this.maxBytes ||
-			!token.view?.retained ||
-			token.view.contents !== this.contents ||
-			!(token.view.resources.length || token.view.hasPreparedInputs)
-		)
-			return false;
+		if (!this.canPublish(token, signal)) return false;
 		try {
 			await token.manager.persist(token, inputs);
 			this.published.add(token);
@@ -3874,23 +3785,6 @@ export function resourceInputIndex(tokens: readonly ResourceVersionToken[]) {
 	const links = tokens.reduce((count, token) => count + token.observations.size, 0);
 	const bytes = resourceProofBytes(tokens) + links * RESOURCE_INDEX_LINK_BYTES + names.length * RESOURCE_INDEX_PATH_BYTES;
 	return { tokens, bytes, invalidate };
-}
-const persistentEntriesByArray = new WeakMap<
-	object,
-	Map<string, { type?: unknown; content?: unknown; dependency?: unknown; realPath?: unknown }>
->();
-function lookupPersistentEntry(entries: unknown[], target: string) {
-	let index = persistentEntriesByArray.get(entries);
-	if (!index) {
-		index = new Map();
-		for (const item of entries) {
-			if (Array.isArray(item) && typeof item[0] === "string" && item[1] && typeof item[1] === "object") {
-				index.set(item[0], item[1] as { type?: unknown; content?: unknown; dependency?: unknown; realPath?: unknown });
-			}
-		}
-		persistentEntriesByArray.set(entries, index);
-	}
-	return index.get(target);
 }
 export function sameResourceScope(owner: ResourceVersionToken | undefined, input: ResourceVersionToken) {
 	return owner !== undefined && owner.manager === input.manager && owner.root === input.root &&
@@ -4133,7 +4027,7 @@ async function fingerprintDependencies(
 				}
 			}
 			const metaScope = scope === "stat" || scope === "type" || scope === "entry" || scope === "exists";
-			if (view && !metaScope) return undefined;
+			if (view && !metaScope && !view.verifyingInputs) return undefined;
 			let entry = syncEntries.get(keyPath);
 			if (!entry) {
 				try {
@@ -4173,6 +4067,14 @@ async function fingerprintDependencies(
 				const cached = cachedCapture(info, resolvedPath);
 				if (!cached) return undefined;
 				assertInside(realRoot, cached.realPath);
+				if (view?.verifyingInputs) {
+					view.capture(dependency.path, {
+						type: "file",
+						realPath: cached.realPath,
+						dependency: dependencyKey(dependency),
+						version: { hash: cached.hash, size: cached.bytesRead },
+					});
+				}
 				const memoKey = `c\0${statStamp(info)}`;
 				const hit = settledFingerprints.get(memoKey);
 				if (hit && hit.keyPath === keyPath && hit.resolved === identity && hit.payload === cached.hash) {
@@ -4185,6 +4087,14 @@ async function fingerprintDependencies(
 			} else if (scope === "names" && info.isDirectory()) {
 				const cached = cachedDirectoryNames(info, resolvedPath);
 				if (!cached) return undefined;
+				if (view?.verifyingInputs) {
+					view.capture(dependency.path, {
+						type: "directory",
+						realPath: resolvedPath,
+						dependency: dependencyKey(dependency),
+						entries: cached,
+					});
+				}
 				const memoKey = `n\0${statStamp(info)}`;
 				const hit = settledFingerprints.get(memoKey);
 				if (hit && hit.keyPath === keyPath && hit.resolved === identity && hit.payload === cached) {

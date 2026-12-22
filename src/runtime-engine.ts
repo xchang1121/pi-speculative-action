@@ -25,6 +25,8 @@ import type {
 } from "./execution-session.ts";
 import {
 	cloneSharedData,
+	createPromotableTask,
+	type PromotableTask,
 	errorDetail,
 	estimateStructuredBytes,
 	hasErrorCode,
@@ -34,7 +36,7 @@ import {
 	withForegroundPriority,
 	withPromotablePriority,
 } from "./primitives.ts";
-import { RuntimeLifecycleLane, waitForCompletion } from "./runtime-lifecycle.ts";
+import { RuntimeLifecycleLane, SharedAbortScope, waitForCompletion } from "./runtime-lifecycle.ts";
 import {
 	type CandidateExecutionSettlement,
 	cause,
@@ -177,18 +179,19 @@ class CandidateStore<Output> {
 			...(views ?? []),
 			...(inputs?.keys() ?? []),
 		]);
-		const result: { entry: Entry<Output>; match: ActionKeyMatch; tier: number }[] = [];
+		const result: { entry: Entry<Output>; match: ActionKeyMatch; rebuild: boolean }[] = [];
 		for (const entry of candidates) {
-			const semantic = entry.key && actionKeyMatch(entry.key, action);
-			if (semantic) result.push({ entry, match: semantic, tier: 0 });
-			else if (views?.has(entry)) result.push({ entry, match: { kind: "inputs", distance: 0 }, tier: 1 });
-			else if (inputs?.has(entry))
-				result.push({ entry, match: { kind: "inputs", distance: inputs.get(entry)! }, tier: 2 });
+			const exact = entry.key && actionKeyMatch(entry.key, action);
+			const ready = views?.has(entry);
+			if (exact && !candidateBranch(entry)?.inputsOnly) result.push({ entry, match: exact, rebuild: false });
+			else if (ready || (inputs && (exact || inputs.has(entry))))
+				result.push({ entry, match: { kind: "inputs", distance: ready || exact ? 0 : inputs!.get(entry)! }, rebuild: !ready });
 		}
 		return result.sort(
 			(a, b) =>
 				Number(!a.entry.outcome) - Number(!b.entry.outcome) ||
-				a.tier - b.tier ||
+				Number(a.rebuild) - Number(b.rebuild) ||
+				Number(b.match.kind === "exact") - Number(a.match.kind === "exact") ||
 				a.match.distance - b.match.distance ||
 				b.entry.recency - a.entry.recency,
 		);
@@ -213,35 +216,25 @@ interface ViewResource {
 	readonly dispose: () => void | Promise<void>;
 	references: number;
 }
-type ResultView<Output> =
-	| {
-			readonly ok: true;
-			readonly output: Output;
-			readonly execution?: TimelineInterval;
-			readonly reused?: true;
-			readonly compatibility?: WorldBranch<Output>["compatibility"];
-			readonly validate?: WorldBranch<Output>["validate"];
-			readonly capturedBytes?: number;
-			readonly requiresQueryValidation?: true;
-			readonly resource?: ViewResource;
-	  }
-	| {
-			readonly ok: false;
-			readonly cause: ResolutionCause;
-			readonly snapshotScoped?: true;
-	  };
-type RetainedResultView<Output> = Omit<
-	Extract<
-		ResultView<Output>,
-		{
-			ok: true;
-		}
-	>,
-	"ok" | "execution" | "reused"
-> & {
+type QueryFailure = { readonly ok: false; readonly cause: ResolutionCause; readonly snapshotScoped?: true };
+type ResultView<Output> = ({ readonly ok: true } & QueryOutput<Output>) | QueryFailure;
+interface QueryOutput<Output> {
+	readonly output: Output;
+	readonly execution?: TimelineInterval;
+	readonly reused?: true;
+	readonly compatibility?: WorldBranch<Output>["compatibility"];
+	readonly validate?: WorldBranch<Output>["validate"];
+	readonly capturedBytes?: number;
+	readonly resource?: ViewResource;
+}
+interface RetainedResultView<Output> extends QueryOutput<Output> {
 	readonly bytes: number;
 	readonly execution: TimelineInterval;
-};
+}
+interface PendingResultView<Output> {
+	readonly scope: SharedAbortScope;
+	readonly task: PromotableTask<ResultView<Output>>;
+}
 
 type Outcome<Output> = CandidateExecutionSettlement<WorldBranch<Output>>;
 const rejectedOutput = new Error("output_rejected");
@@ -273,7 +266,7 @@ interface Entry<Output> {
 	disposed?: boolean;
 	inputSource?: object;
 	estimatedBytes: number;
-	resultViews?: Map<string, RetainedResultView<Output>>;
+	resultViews?: Map<string, RetainedResultView<Output> | PendingResultView<Output>>;
 }
 function phase<Output>(entry: Entry<Output>) {
 	return entry.retired ?? (entry.outcome ? "settled" : "running");
@@ -290,31 +283,16 @@ function settle<Output>(entry: Entry<Output>, outcome: Outcome<Output>) {
 function compatible(evidence: WorldCompatibilityEvidence, key: ActionKey) {
 	return evidence.status === "compatible" && evidence.executionFingerprint === key.executionFingerprint;
 }
-async function resolveResultView<Output>(
-	candidate: Entry<Output>,
-	actor: ActionKey,
-	match: ActionKeyMatch,
+async function reconstruct<Output>(
+	branch: WorldBranch<Output>,
 	request: Parameters<NonNullable<WorldBranch<Output>["reconstruct"]>>[0],
-	mode: "cached" | "output" | "inputs" = "cached",
 ): Promise<ResultView<Output>> {
-	const branch = candidateBranch(candidate)!;
-	if (branch.inputsOnly && match.kind !== "inputs" && mode !== "inputs")
-		return { ok: false, cause: cause("reconstruction", "input_only_branch") };
-	const retained = mode === "cached" && candidate.resultViews?.get(actor.key);
-	// A view kept without its proof is served only by a branch that can still commit and validate as a whole.
-	if (retained && (retained.validate || !branch.inputsOnly)) {
-		const output = cloneSharedData(retained.output);
-		if (retained.resource) retained.resource.references++;
-		return { ok: true, ...retained, output, reused: true };
-	}
-	if (!branch.inputsOnly && match.kind === "exact" && mode !== "inputs")
-		return { ok: true, output: branch.output };
 	let rebuilt: Awaited<ReturnType<NonNullable<typeof branch.reconstruct>>>;
 	try {
 		const { computation: execution } = await TimelineInterval.measure(async () => {
 			rebuilt = await branch.reconstruct?.(request);
 		});
-		if ((rebuilt?.requiresQueryValidation || mode === "inputs") && !rebuilt?.validate)
+		if ((branch.inputsOnly || rebuilt?.requiresQueryValidation) && !rebuilt?.validate)
 			return { ok: false, cause: cause("reconstruction", "query_proof_missing") };
 		if (rebuilt?.output === undefined)
 			return { ok: false, cause: cause("reconstruction", "view_not_covered") };
@@ -326,7 +304,6 @@ async function resolveResultView<Output>(
 			compatibility: rebuilt.compatibility,
 			validate: rebuilt.validate,
 			capturedBytes: rebuilt.capturedBytes,
-			requiresQueryValidation: rebuilt.requiresQueryValidation,
 			resource,
 		};
 		rebuilt = undefined;
@@ -561,7 +538,8 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		if (resource && --resource.references === 0) void this.lifetime.release(resource);
 	}
 	private setView(entry: Entry<Output>, key: string, view?: RetainedResultView<Output>) {
-		const prior = entry.resultViews?.get(key);
+		const slot = entry.resultViews?.get(key);
+		const prior = slot && "bytes" in slot ? slot : undefined;
 		if (view?.resource) view.resource.references++;
 		if (view) (entry.resultViews ??= new Map()).set(key, view);
 		else entry.resultViews?.delete(key);
@@ -570,22 +548,25 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		this.pool.indexView(entry, key, !!view);
 		this.releaseView(prior?.resource);
 	}
-	private retainView(entry: Entry<Output>, key: ActionKey, view: Extract<ResultView<Output>, { ok: true }>) {
-		if (!view.execution || view.reused) return;
+	private retainView(entry: Entry<Output>, key: ActionKey, view: QueryOutput<Output>) {
+		if (!view.execution) return;
 		const limits = this.limits();
 		if (!limits.maxEntries) return;
 		const output = cloneSharedData(view.output);
 		const bytes = estimateStructuredBytes(output) + Buffer.byteLength(key.key) + finiteValue(view.capturedBytes);
-		let existingViewsBytes = 0;
-		for (const item of entry.resultViews?.values() ?? []) existingViewsBytes += item.bytes;
-		const baseBytes = entry.estimatedBytes - existingViewsBytes;
+		const retained: string[] = [];
+		let baseBytes = entry.estimatedBytes;
+		for (const [name, item] of entry.resultViews ?? []) {
+			if (!("bytes" in item)) continue;
+			baseBytes -= item.bytes;
+			if (name !== key.key) retained.push(name);
+		}
 		if (baseBytes + bytes > limits.maxBytes) return;
 		this.setView(entry, key.key);
-		while (
-			entry.resultViews?.size &&
-			(entry.resultViews.size >= limits.maxEntries || entry.estimatedBytes + bytes > limits.maxBytes)
-		)
-			this.setView(entry, entry.resultViews.keys().next().value!);
+		for (const [i, name] of retained.entries()) {
+			if (retained.length - i < limits.maxEntries && entry.estimatedBytes + bytes <= limits.maxBytes) break;
+			this.setView(entry, name);
+		}
 		this.setView(entry, key.key, { ...view, execution: view.execution, output, bytes });
 	}
 	private borrow(exclude?: Entry<Output>) {
@@ -622,64 +603,82 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			},
 		};
 	}
-	private async view(
-		entry: Entry<Output>,
-		call: ExecutionCall,
-		key: ActionKey,
-		match: ActionKeyMatch,
-		signal: AbortSignal,
-	) {
-		const branch = candidateBranch(entry)!;
+	/** A single owner lends its input leases to the query until it finishes, including cancellation drain. */
+	private rebuild(entry: Entry<Output>, call: ExecutionCall, key: ActionKey) {
+		const scope = new SharedAbortScope();
 		const inputs = this.borrow(entry);
-		try {
-			let mode: "cached" | "output" | "inputs" =
-				branch.inputsOnly && match.kind === "exact" ? "inputs" : "cached";
-			while (!signal.aborted) {
-				const result = await resolveResultView(
-					entry,
-					key,
-					mode === "inputs" ? { kind: "inputs", distance: match.distance } : match,
-					{
-						action: key,
-						args: call.input,
-						callID: call.id ?? key.hash,
-						signal,
-						inputs: inputs.lookup,
-					},
-					mode,
-				);
-				if (!result.ok) return result;
-				const evidence =
-					match.kind === "inputs" && branch.reconstructionScope === "current_action"
-						? (result.compatibility ?? branch.compatibility)
-						: branch.compatibility;
-				if (!compatible(evidence, key)) {
-					this.releaseView(result.resource);
-					return { ok: false as const, cause: cause("compatibility", "execution_fingerprint_changed") };
+		entry.pins++;
+		const task = createPromotableTask(() => reconstruct(candidateBranch(entry)!, {
+			action: key, args: call.input, callID: call.id ?? key.hash, signal: scope.signal, inputs: inputs.lookup,
+		}));
+		const slot = { scope, task };
+		(entry.resultViews ??= new Map()).set(key.key, slot);
+		scope.signal.addEventListener("abort", () => {
+			if (entry.resultViews?.get(key.key) === slot) entry.resultViews.delete(key.key);
+			void this.lifetime.track(task.promise.then((view) => {
+				if (view.ok) this.releaseView(view.resource);
+			}).finally(() => {
+				inputs.release();
+				this.unpin(entry);
+				this.trim();
+			}));
+		}, { once: true });
+		return slot;
+	}
+	private async view(
+		entry: Entry<Output>, call: ExecutionCall, key: ActionKey, match: ActionKeyMatch, signal: AbortSignal, allowRebuild: boolean,
+	): Promise<QueryFailure | { ok: true; view: QueryOutput<Output>; release?: () => void; retain: () => void }> {
+		const branch = candidateBranch(entry)!;
+		let requireProof = false;
+		while (!signal.aborted) {
+			let slot = entry.resultViews?.get(key.key);
+			const cached = slot && "bytes" in slot ? slot : undefined;
+			let release: (() => void) | undefined;
+			try {
+				let result: ResultView<Output>;
+				if (cached) {
+					result = { ok: true, ...cached, output: cloneSharedData(cached.output), reused: true };
+					if (cached.resource) cached.resource.references++;
+					release = () => this.releaseView(cached.resource);
+				} else if (!branch.inputsOnly && match.kind === "exact" && !requireProof) {
+					result = { ok: true, output: branch.output };
+				} else {
+					if (!allowRebuild) return { ok: false, cause: cause("reconstruction", "view_not_covered") };
+					const pending = slot && "task" in slot ? slot : undefined;
+					const work = pending ?? this.rebuild(entry, call, key);
+					slot = work;
+					release = work.scope.acquire();
+					const view = await work.task.join(signal);
+					if (!view.ok) return view;
+					signal.throwIfAborted();
+					result = pending ? { ...view, output: cloneSharedData(view.output), reused: true } : view;
 				}
-				const proof = await validateWorldBranch(
-					result.validate ? { validate: result.validate } : branch,
-					entry.route.reuse,
-				);
-				if (proof.status === "valid") return result;
-				this.releaseView(result.resource);
-				if (proof.status === "stale" && result.reused) {
-					this.setView(entry, key.key);
-					mode = "output";
-				} else if (
-					proof.status === "stale" &&
-					mode !== "inputs" &&
-					branch.reconstructionScope === "current_action" &&
-					entry.route.reuse === "shared_result" &&
-					(this.hooks.effect?.(key) ?? key.semantics?.effect) === "observation"
-				)
-					mode = "inputs";
-				else return { ok: false as const, cause: proof.cause };
+				if (requireProof && !result.validate) return { ok: false, cause: cause("reconstruction", "query_proof_missing") };
+				const evidence = match.kind === "inputs" && branch.reconstructionScope === "current_action"
+					? (result.compatibility ?? branch.compatibility) : branch.compatibility;
+				if (!compatible(evidence, key))
+					return { ok: false, cause: cause("compatibility", "execution_fingerprint_changed") };
+				const proof = await validateWorldBranch(result.validate ? { validate: result.validate } : branch, entry.route.reuse);
+				if (proof.status === "valid") {
+					const lease = { ok: true as const, view: result, release, retain: () => {
+						if (slot && !cached && entry.resultViews?.get(key.key) === slot)
+							this.retainView(entry, key, result);
+					} };
+					release = undefined;
+					return lease;
+				}
+				if (proof.status !== "stale") return { ok: false, cause: proof.cause };
+				if (slot && entry.resultViews?.get(key.key) === slot) this.setView(entry, key.key);
+				if (!allowRebuild) return { ok: false, cause: proof.cause };
+				if (cached) continue;
+				if (!requireProof && branch.reconstructionScope === "current_action" &&
+					(this.hooks.effect?.(key) ?? key.semantics?.effect) === "observation") requireProof = true;
+				else return { ok: false, cause: proof.cause };
+			} finally {
+				release?.();
 			}
-			return { ok: false as const, cause: cause("control", "aborted") };
-		} finally {
-			inputs.release();
 		}
+		return { ok: false, cause: cause("control", "aborted") };
 	}
 	private attach(handle: Handle<Output>, entry: Entry<Output>) {
 		handle.entry = entry;
@@ -941,7 +940,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		const effect = this.hooks.effect?.(key) ?? key.semantics?.effect;
 		const { exhausted, skipped } = delivery ?? {};
 		const ceiling = actionExecutionLimitMs(key);
-		for (const { entry, match } of this.pool.lookup(key, includeInputs)) {
+		for (const { entry, match, rebuild: missing } of this.pool.lookup(key, includeInputs)) {
 			if (signal.aborted) return;
 			if (skipped?.has(entry) || (delivery && candidateBranch(entry)?.servedTo)) continue;
 			if (phase(entry) === "running" && entry.controller.signal.aborted) continue;
@@ -953,12 +952,11 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			}
 			if (parent && match.kind === "inputs") continue;
 			if (match.kind === "inputs" && effect !== undefined && effect !== "observation") continue;
-			const rebuild = match.kind === "inputs" && candidateBranch(entry)?.reconstructionScope === "current_action" &&
-				!entry.resultViews?.has(key.key);
+			const rebuild = missing && candidateBranch(entry)?.reconstructionScope === "current_action";
 			if (rebuild && (exhausted?.has(entry) || exhausted?.has(entry.route.fingerprint))) continue;
 			entry.pins++;
 			let claimed = false;
-			let resultView: Extract<ResultView<Output>, { ok: true }> | undefined;
+			let releaseView: (() => void) | undefined;
 			let retire = false;
 			try {
 				const authorization = await this.hooks.authorize(call, key, entry.route, signal, true);
@@ -1083,17 +1081,19 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					}
 				}
 				const adoptMatched = async () => {
-					const view = await this.view(entry, call, key, match, signal);
-					if (!view.ok) {
-						if (rebuild && view.cause.code === "input_budget_exhausted")
-							exhausted?.add(view.snapshotScoped ? entry : entry.route.fingerprint);
+					const lease = await this.view(entry, call, key, match, signal,
+						includeInputs && entry.route.reuse === "shared_result");
+					if (!lease.ok) {
+						if (rebuild && lease.cause.code === "input_budget_exhausted")
+							exhausted?.add(lease.snapshotScoped ? entry : entry.route.fingerprint);
 						if (delivery && match.kind === "exact" && entry.route.reuse === "exclusive_branch")
 							this.evictFromPool(entry);
 						if (delivery || match.kind === "exact")
-							this.hooks.rejection?.(call, { candidateID: entry.id, match, cause: view.cause });
+							this.hooks.rejection?.(call, { candidateID: entry.id, match, cause: lease.cause });
 						return undefined;
 					}
-					resultView = view;
+					const { view } = lease;
+					releaseView = lease.release;
 					signal.throwIfAborted();
 					let output = view.output;
 					if (delivery && !view.validate) {
@@ -1124,7 +1124,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 						if (handle) this.attach(handle, entry);
 						if (this.pool.cached.has(entry)) {
 							try {
-								this.retainView(entry, key, view);
+								lease.retain();
 							} catch {
 								/* An opaque result cannot be retained. */
 							}
@@ -1147,7 +1147,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					effectFree: entry.route.reuse === "shared_result" || execution.output.effectFree === true,
 				};
 			} finally {
-				this.releaseView(resultView?.resource);
+				releaseView?.();
 				if (claimed) entry.committing = false;
 				this.unpin(entry, retire);
 				this.trim();
