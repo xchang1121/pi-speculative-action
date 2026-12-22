@@ -407,6 +407,7 @@ linux("Actor provenance reuses execve chains, /dev/null redirects, subtrees, and
 	expect(await run('out=$(sh -c \'printf out; printf err >&2\'); printf "<%s>" "$out"')).toBe("err<out>");
 	// Distinct observed silent stderr reuses across 2>/dev/null and 2>&1, while non-empty stderr never aliases.
 	expect(await run("./emit; printf S1")).toBe("hello\nS1");
+	await fixture.backend.flushActorPublications();
 	expect(await expectChild("./emit 2>/dev/null; printf S2", path.join(fixture.workspace, "emit"))).toBe("hello\nS2");
 	expect(await expectChild("./emit 2>&1; printf S3", path.join(fixture.workspace, "emit"))).toBe("hello\nS3");
 	await fixture.read("source.txt");

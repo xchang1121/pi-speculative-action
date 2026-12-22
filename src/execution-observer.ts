@@ -2187,7 +2187,7 @@ export function workspaceOperand(roots: readonly string[]) {
 	};
 }
 export async function observeExecution(
-	source: TraceTail,
+	source: Pick<TraceTail, "read">,
 	executable: string,
 	cwd: string,
 	options: ExecutionObservationOptions = {},
