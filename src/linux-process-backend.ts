@@ -222,6 +222,7 @@ import {
 	executionRecords,
 	findEphemeralSubtreeWrites,
 	installedImageStart,
+	isSelfRelatimeAdvance,
 	mergeObservedResolution,
 	observeExecution,
 	selectExecutionSubtree,
@@ -1928,7 +1929,7 @@ export class LinuxProcessReuseBackend {
 						prototype, observation, exit, computation, effects, whole, ephemeralPaths, replayed: extraReplayed, work,
 					}: Eligible): Promise<ProcessPublication | undefined> => {
 						const evidence = await captureDependencies(
-							{ kind: "native", cache, proof: evidenceProof, ephemeralPaths, signal: publishSignal },
+							{ kind: "native", hostFacts, proof: evidenceProof, ephemeralPaths, signal: publishSignal },
 							[observation],
 							extraReplayed.map((child) => ({
 								complete: true, dependencies: child.dependencies, taints: child.taints,
@@ -2001,8 +2002,6 @@ export class LinuxProcessReuseBackend {
 							if (item) intervals.push(item);
 						}
 					}
-					const inputs = intervals.map((item) => item.observation);
-					let remaining: ExecutionObservation | undefined;
 					const wholeObserved = await wholeObservedPromise;
 					if (wholeObserved && output) {
 						const observation = wholeObserved.observation!;
@@ -2013,23 +2012,18 @@ export class LinuxProcessReuseBackend {
 								prototype, observation, exit: exitOutcome(output), computation: new TimelineInterval(began, ended),
 								work: top, effects, whole: true, ephemeralPaths: wholeObserved.ephemeralPaths, replayed: wholeReplayed,
 							});
-							if (effects.kind === "empty" && observation.complete) inputs.push(observation);
-							else remaining = observation;
 						} else {
 							withdraw(top);
-							remaining = observation;
 						}
 					}
 					const eligible = intervals.filter(admissible);
 					await yieldToForeground();
-					// All intervals use one immutable input set. Each seals its own dependencies and checks them again at admission.
-					const workspaceFiles = files && inputs.length
-						? await this.captureActorFiles(inputs, options.sourceRoot, files, evidenceProof, view, true)
-						: undefined;
-					const cache: NativeEvidenceCache = {
-						view, deniedPaths: sensitivePaths(this.options.storeRoot, this.options.deniedPaths),
-						files: workspaceFiles, entries: new Map(), probed: new Map(),
-					};
+					// All intervals share one read-only host-fact cache; each seals its own continuity proof.
+					const hostFacts = new HostFactCache({
+						view, sourceRoot: options.sourceRoot,
+						deniedPaths: sensitivePaths(this.options.storeRoot, this.options.deniedPaths),
+						files, signal: publishSignal,
+					});
 					const entries = await mapFilesystem(eligible, item =>
 						prepare(item.work, item.whole ? "whole" : "child", () => sealNative(item)), publishSignal);
 					// Deliver or release every process before publishing unrelated file inputs.
@@ -2041,7 +2035,9 @@ export class LinuxProcessReuseBackend {
 						if (output) {
 							release();
 							if (files) {
-								if (remaining) await this.captureActorFiles([remaining], options.sourceRoot, files, evidenceProof, view, false, workspaceFiles);
+								const fallback = eligible.filter((_, i) => !entries[i]).map((item) => item.observation);
+								if (wholeObserved && !eligible.some((item) => item.whole)) fallback.push(wholeObserved.observation!);
+								if (fallback.length && !publishSignal.aborted) await hostFacts.rememberObservedFiles(fallback);
 								await yieldToForeground();
 								await this.publishFileInputs(files, undefined, view);
 							}
@@ -2203,84 +2199,6 @@ export class LinuxProcessReuseBackend {
 			if (!committed) this.add(undefined, "wholeCommandMisses");
 		}
 		return output ? { exitCode: output.code } : undefined;
-	}
-	private async captureActorFiles(
-		observations: readonly ExecutionObservation[],
-		root: string,
-		files: ResourceObjectInputs,
-		proof: ReturnType<typeof executionDomainProof>,
-		view: FilesystemReadView,
-		sealDependencies: boolean,
-		existing?: ReadonlyMap<string, BorrowedFileDigest>,
-	) {
-		const captured = new Map<string, BorrowedFileDigest>();
-		const denied = sensitivePaths(this.options.storeRoot, this.options.deniedPaths);
-		const names = new Map<string, DependencyRole>();
-		let count = 0;
-		for (const observation of observations) {
-			for (const input of observation.paths) {
-				if (input.role === "metadata" || input.lookupFailure || !pathContains(root, input.path)) continue;
-				if (!sealDependencies && ++count > speculativeConfig().processReuse.maxObservedInputs) return captured;
-				names.set(input.path, input.role);
-			}
-		}
-		if (!names.size) return captured;
-		const named = await mapFilesystem([...names], async ([name, role]) => {
-			try {
-				const { stat, resolvedPath } = await view.statWithPath(name, true);
-				const target = resolvedPath ?? (await view.realpath(name));
-				if (!pathContains(root, target) || denied.some((dir) => pathContains(dir, target))) return;
-				if (stat.isFile() && stat.size <= BigInt(speculativeConfig().filesystem.maxReadBytes))
-					return { target, stat, role };
-			} catch { this.store.signal.throwIfAborted(); }
-		}, this.store.signal);
-		const seen = new Set<string>();
-		const unique = named.filter((item): item is NonNullable<typeof item> => {
-			if (!item || seen.has(item.target)) return false;
-			seen.add(item.target);
-			return true;
-		});
-		let budget = files.remainingBytes;
-		let entryBudget = files.remainingEntries;
-		const values = await mapFilesystem(unique, async ({ target, stat, role }) => {
-			try {
-				const prior = existing?.get(target);
-				let file: BorrowedFileDigest | undefined =
-					prior && sameFilesystemIdentity(stat, prior.stat)
-						? prior
-						: await files.borrowDigest(target, stat, files.contents, view);
-				if (!file) {
-					if (!sealDependencies && entryBudget <= 0) return;
-					const bytes = Number(stat.size);
-					if (bytes > budget) return;
-					budget -= bytes;
-					if (!sealDependencies) entryBudget--;
-					file = await captureFileContent(target, bytes, files.contents, { stat, realPath: target, view });
-				}
-				const digest = file.content ? contentDigest(file.content) : (`sha256:${file.hash}` as Sha256Digest);
-				const dependency = { kind: "file", path: target, role, contentDigest: digest } as const;
-				return { target, file, dependency };
-			} catch { this.store.signal.throwIfAborted(); }
-		}, this.store.signal);
-		const candidates = values.filter((item): item is NonNullable<typeof item> => item !== undefined);
-		for (const { target, file } of candidates) {
-			await files.remember(target, file);
-		}
-		if (sealDependencies) {
-			// Isolate changes without repeating every pathname walk for a single racing file.
-			const admit = (group: typeof candidates) => {
-				if (!group.length) return;
-				if (proof.seal(group.map((item) => item.dependency), (name) => name)()) {
-					for (const { target, file } of group) captured.set(target, file);
-				} else if (group.length > 1) {
-					const middle = Math.ceil(group.length / 2);
-					admit(group.slice(0, middle));
-					admit(group.slice(middle));
-				}
-			};
-			admit(candidates);
-		}
-		return captured;
 	}
 	private async publishFileInputs(
 		files: ResourceObjectInputs,
@@ -5808,36 +5726,609 @@ type DependencyCaptureEnv =
 	| {
 			readonly kind: "native";
 			readonly proof: ReturnType<typeof executionDomainProof>;
-			readonly cache: NativeEvidenceCache;
+			readonly hostFacts: HostFactCache;
 			readonly ephemeralPaths?: ReadonlySet<string>;
 			readonly signal?: AbortSignal;
 	  };
 type HostBindingNode = { readonly dev: bigint; readonly ino: bigint };
 type SessionHostWalkCache = Map<
 	string,
-	Promise<
-		| {
-				readonly value: DynamicDependency;
-				readonly info: BigIntStats;
-				readonly chain: readonly HostBindingNode[];
-				readonly since: bigint;
-		  }
-		| undefined
-	>
+	Promise<{ readonly value: DynamicDependency; readonly info: BigIntStats; readonly chain: readonly HostBindingNode[]; readonly since: bigint } | undefined>
 >;
-function sameBindingChain(a: readonly HostBindingNode[], b: readonly HostBindingNode[]): boolean {
-	if (a.length !== b.length) return false;
-	for (let i = 0; i < a.length; i++) {
-		if (a[i]!.dev !== b[i]!.dev || a[i]!.ino !== b[i]!.ino) return false;
-	}
-	return true;
-}
-function isQualifiedHostInputStat(info: BigIntStats, selfUid: bigint): boolean {
-	return (
-		(info.uid === 0n || info.uid === selfUid) &&
-		((info.mode & 18n) === 0n || (info.isDirectory() && (info.mode & 0o1000n) !== 0n)) &&
-		(info.isFile() || info.isDirectory())
+type HostEntryResult = Awaited<ReturnType<typeof captureFilesystemEntry>>;
+type QualifiedHostInput = { readonly entry: HostEntryResult; readonly chain: readonly HostBindingNode[] };
+type ObservedHostPathRequest = { readonly physical: string; readonly role: DependencyRole; readonly listed: boolean; readonly absent: boolean; readonly safe: boolean };
+type ObservedPathItem = ExecutionObservation["paths"][number];
+const ignoreMissingOrDenied = (error: unknown) => {
+	if (missing(error)) return undefined;
+	const code = (error as NodeJS.ErrnoException | undefined)?.code;
+	if (code === "EACCES" || code === "EPERM") return "denied" as const;
+	throw error;
+};
+const sameBindingChain = (a: readonly HostBindingNode[], b: readonly HostBindingNode[]) =>
+	a.length === b.length && a.every((node, i) => node.dev === b[i]!.dev && node.ino === b[i]!.ino);
+const isQualifiedHostInputStat = (info: BigIntStats, selfUid: bigint) =>
+	(info.uid === 0n || info.uid === selfUid) &&
+	((info.mode & 18n) === 0n || (info.isDirectory() && (info.mode & 0o1000n) !== 0n)) &&
+	(info.isFile() || info.isDirectory());
+/** Checks Linux relatime advancement with explicit sample order (`pre` baseline vs `post` execution stat). */
+function matchesRelatimeDelta(
+	reference: FilesystemObservationEvidence,
+	dep: Pick<Extract<DynamicDependency, { kind: "metadata" }>, "fields" | "digest">,
+	nonAtimeFields: readonly FilesystemObservationField[],
+	observedAtimeNs: bigint | undefined,
+	observedNonAtimeDigest: Sha256Digest | undefined,
+	sampleOrder: "pre" | "post",
+): boolean {
+	if (filesystemObservationDigest(reference, dep.fields) === dep.digest)
+		return reference.atimeNs <= reference.mtimeNs || reference.atimeNs <= reference.ctimeNs;
+	const current = { atimeNs: reference.atimeNs, nonAtimeDigest: filesystemObservationDigest(reference, nonAtimeFields) };
+	const observed = { atimeNs: observedAtimeNs, nonAtimeDigest: observedNonAtimeDigest };
+	const before = sampleOrder === "pre" ? current : observed;
+	const after = sampleOrder === "pre" ? observed : current;
+	return before.atimeNs !== undefined && isSelfRelatimeAdvance(
+		before, after, before.atimeNs <= reference.mtimeNs || before.atimeNs <= reference.ctimeNs,
 	);
+}
+const isUnresolvedProcessPath = (observedPath: string) =>
+	/^\/proc\/(?:self|thread-self|\d+)\/(?:task\/\d+\/)?(?:cwd|root|fd|map_files)\//.test(observedPath) ||
+	/^\/dev\/fd\/\d+\//.test(observedPath);
+const observedPathDedupKey = (item: ObservedPathItem) =>
+	item.role === "metadata"
+		? `m\0${item.path}\0${item.followSymlinks}\0${item.fields?.join(",") ?? ""}\0${item.digest}\0${item.afterWrite ? 1 : 0}\0${item.relatimeArmed ? 1 : 0}`
+		: `p\0${item.path}\0${item.role}\0${item.followSymlinks !== false ? 1 : 0}\0${Boolean(item.listed)}\0${item.lookupFailure ?? ""}`;
+type HostFileFact = { readonly stat: BigIntStats; readonly contentDigest: Sha256Digest; readonly metadataDigest: Sha256Digest };
+interface HostCaptureOptions {
+	readonly view: FilesystemReadView;
+	readonly deniedPaths: readonly string[];
+	readonly sourceRoot?: string;
+	readonly files?: ResourceObjectInputs;
+	readonly volatilePaths?: readonly string[];
+	readonly signal?: AbortSignal;
+}
+/** Interval-scoped read-only host fact cache: single-pass file reads, pathname probes, and chain memos. */
+class HostFactCache {
+	readonly options: HostCaptureOptions;
+	readonly selfUid = BigInt(process.getuid?.() ?? -1);
+	readonly capturedChains = new Map<string, ValidatedPathProof>();
+	readonly entry: (target: string) => Promise<HostEntryResult>;
+	readonly walkQualifiedChain: (target: string) => Promise<QualifiedHostInput | undefined>;
+	private readonly fileFacts = new Map<string, Promise<HostFileFact | undefined>>();
+	private readonly inputSlots = { bytes: 0, entries: 0 };
+
+	constructor(options: HostCaptureOptions) {
+		this.options = options;
+		const { view, volatilePaths = [] } = options;
+		this.entry = sharedWalk((target: string) => captureFilesystemEntry(target, undefined, view));
+		this.walkQualifiedChain = sharedWalk(async (target: string): Promise<QualifiedHostInput | undefined> => {
+			if (containsAnyFilesystemPath(volatilePaths, target)) return;
+			const captured = await this.entry(target).catch(ignoreMissingOrDenied);
+			if (!captured || captured === "denied" || captured.link !== undefined || !isQualifiedHostInputStat(captured.info, this.selfUid)) return;
+			const node: HostBindingNode = { dev: captured.info.dev, ino: captured.info.ino };
+			const parent = target === path.dirname(target) ? undefined : await this.walkQualifiedChain(path.dirname(target));
+			if (target !== path.dirname(target) && !parent) return;
+			const qualified: QualifiedHostInput = { entry: captured, chain: parent ? [node, ...parent.chain] : [node] };
+			this.capturedChains.set(path.resolve(target), { kind: "object", chain: qualified.chain });
+			return qualified;
+		});
+	}
+
+	async hostInput(target: string): Promise<HostEntryResult | undefined> {
+		return (await this.walkQualifiedChain(target))?.entry;
+	}
+
+	async probeSegment(next: string): Promise<ObservedWalkProbe> {
+		if (containsAnyFilesystemPath(this.options.deniedPaths, next)) return { kind: "denied", target: next };
+		let captured: HostEntryResult;
+		try {
+			captured = await this.entry(next);
+		} catch (error) {
+			if (hasErrorCode(error, "ENOENT")) return { kind: "missing", path: next, repository: next };
+			if (hasErrorCode(error, "ENOTDIR")) return { kind: "enotdir" };
+			throw error;
+		}
+		if (captured.link !== undefined)
+			return { kind: "symlink", path: next, repository: next, target: captured.link, info: captured.info };
+		const kind = captured.info.isDirectory() ? "directory" : captured.info.isFile() ? "file" : "special";
+		return { kind, path: next, repository: next, info: captured.info };
+	}
+
+	async captureFile(
+		target: string,
+		statInfo: BigIntStats,
+		role: DependencyRole,
+		options?: { readonly maxFileBytes?: number; readonly persistInputOnly?: boolean },
+	): Promise<Extract<DynamicDependency, { kind: "file" }> | undefined> {
+		const readFact = async () => {
+			const { files, sourceRoot, view, deniedPaths, signal } = this.options;
+			if (files && sourceRoot && pathContains(sourceRoot, target) && !containsAnyFilesystemPath(deniedPaths, target)) {
+				let file: BorrowedFileDigest | undefined = await files.borrowDigest(target, statInfo, files.contents, view);
+				let reservedBytes = 0;
+				let reservedEntry = false;
+				try {
+					const bytes = Number(statInfo.size);
+					if (
+						!file &&
+						statInfo.size <= BigInt(speculativeConfig().filesystem.maxReadBytes) &&
+						bytes <= files.remainingBytes - this.inputSlots.bytes &&
+						files.remainingEntries - this.inputSlots.entries > 0
+					) {
+						reservedBytes = bytes;
+						reservedEntry = true;
+						this.inputSlots.bytes += bytes;
+						this.inputSlots.entries++;
+						file = await captureFileContent(target, bytes, files.contents, { stat: statInfo, realPath: target, view });
+					}
+					if (file) await files.remember(target, file);
+				} finally {
+					this.inputSlots.bytes -= reservedBytes;
+					if (reservedEntry) this.inputSlots.entries--;
+				}
+				if (file) {
+					const digest = file.content ? contentDigest(file.content) : (`sha256:${file.hash}` as Sha256Digest);
+					return { stat: file.stat, contentDigest: digest, metadataDigest: filesystemMetadataDigest(file.stat) };
+				}
+			}
+			if (options?.persistInputOnly) return undefined;
+			const dep = await captureHostObjectDependency(target, target, role, false, statInfo, view, {
+				signal, maxFileBytes: options?.maxFileBytes,
+			});
+			return dep?.kind === "file"
+				? { stat: statInfo, contentDigest: dep.contentDigest, metadataDigest: dep.metadataDigest ?? filesystemMetadataDigest(statInfo) }
+				: undefined;
+		};
+		let fact: HostFileFact | undefined;
+		const prior = this.fileFacts.get(target);
+		if (prior) {
+			const existing = await prior;
+			if (existing && sameFilesystemIdentity(statInfo, existing.stat)) fact = existing;
+		}
+		if (!fact) {
+			const next = readFact().catch((error) => {
+				if (this.fileFacts.get(target) === next) this.fileFacts.delete(target);
+				throw error;
+			});
+			if (!prior) this.fileFacts.set(target, next);
+			fact = await next;
+			if (fact && !sameFilesystemIdentity(statInfo, fact.stat)) return undefined;
+		}
+		return fact ? { kind: "file", path: target, role, contentDigest: fact.contentDigest, metadataDigest: fact.metadataDigest } : undefined;
+	}
+
+	async rememberObservedFiles(observations: readonly ExecutionObservation[]): Promise<void> {
+		const { files, sourceRoot, view, deniedPaths, signal } = this.options;
+		if (!files || !sourceRoot || signal?.aborted) return;
+		const names = new Map<string, DependencyRole>();
+		const { maxObservedInputs } = speculativeConfig().processReuse;
+		const maxReadBytes = BigInt(speculativeConfig().filesystem.maxReadBytes);
+		for (const observation of observations) {
+			for (const input of observation.paths) {
+				if (input.role === "metadata" || input.lookupFailure || !pathContains(sourceRoot, input.path)) continue;
+				if (names.size >= maxObservedInputs) break;
+				names.set(input.path, input.role);
+			}
+			if (names.size >= maxObservedInputs) break;
+		}
+		if (!names.size) return;
+		const seen = new Set<string>();
+		const resolved = await mapFilesystem([...names], async ([name, role]) => {
+			try {
+				const { stat, resolvedPath } = await view.statWithPath(name, true);
+				const target = resolvedPath ?? (await view.realpath(name));
+				if (!pathContains(sourceRoot, target) || containsAnyFilesystemPath(deniedPaths, target) || !stat.isFile() || stat.size > maxReadBytes)
+					return;
+				return { target, stat, role };
+			} catch {
+				return undefined;
+			}
+		}, signal);
+		const unique = resolved.filter((item): item is NonNullable<typeof item> =>
+			Boolean(item && !seen.has(item.target) && !this.fileFacts.has(item.target) && seen.add(item.target)),
+		);
+		await mapFilesystem(unique, async ({ target, stat, role }) => {
+			try {
+				await this.captureFile(target, stat, role, { persistInputOnly: true });
+			} catch {
+				/* Ignore transient errors on independent best-effort file inputs. */
+			}
+		}, signal);
+	}
+}
+/** Cross-interval session host continuity lookup and adjudication, isolated from interval fact capture. */
+async function resolveSessionHostInputs(
+	hostFacts: HostFactCache,
+	remainingHostPaths: readonly ObservedHostPathRequest[],
+	options: {
+		readonly session: ActiveSession;
+		readonly objectCache: SessionHostWalkCache;
+		readonly privateBefore?: PrivateView;
+		readonly captureSince: bigint | undefined;
+		readonly allowLocalHostRecapture?: boolean;
+		readonly isPrivateShadowed: (target: string) => boolean;
+		readonly taints: Set<ProvenanceTaint>;
+		readonly add: (dependency: DynamicDependency | undefined, reason?: string) => void;
+		readonly addHost: (dependency: DynamicDependency | undefined, reason?: string) => void;
+	},
+): Promise<void> {
+	const { session, objectCache, privateBefore, captureSince, allowLocalHostRecapture, isPrivateShadowed, taints, add, addHost } = options;
+	const images = await privateInputImages(session, new Set(remainingHostPaths.map((item) => item.physical)), privateBefore);
+	const qualified = await mapFilesystem(remainingHostPaths, async (item) => {
+		try {
+			if (images.has(item.physical))
+				return { item, kind: "private" as const, value: images.get(item.physical)?.map((dep) => (dep.kind === "file" ? { ...dep, role: item.role } : dep)) };
+			if (item.absent || !item.safe) {
+				const dep = item.absent ? await captureHostObjectDependency(item.physical, slash(item.physical), item.role, item.listed, undefined, hostFacts.options.view) : undefined;
+				return { item, kind: "direct" as const, value: dep && [dep] };
+			}
+			const current = await hostFacts.walkQualifiedChain(item.physical);
+			if (!current) return { item, kind: "direct" as const, value: undefined };
+			const leafStrength: DependencyContinuityStrength = !item.listed && current.entry.info.isDirectory() ? "binding" : "non_atime";
+			const cacheKey = `${item.role}\0${item.listed ? 1 : 0}\0${item.physical}`;
+			const cached = await objectCache.get(cacheKey);
+			if (cached) {
+				const chainMatch = sameBindingChain(cached.chain, current.chain);
+				const leafMatch = leafStrength === "binding"
+					? cached.info.isDirectory() && filesystemMetadataDigest(cached.info) === filesystemMetadataDigest(current.entry.info)
+					: sameFilesystemIdentity(cached.info, current.entry.info);
+				return { item, kind: "cached_candidate" as const, cacheKey, current, cached, leafStrength, chainMatch, leafMatch };
+			}
+			return { item, kind: "miss" as const, cacheKey, current };
+		} catch (error) {
+			return { item, kind: "error" as const, error };
+		}
+	});
+	const changedBySince = new Map<bigint, ReadonlySet<string> | "unavailable">();
+	const pendingChecks = new Map<bigint, Map<string, { readonly dev: bigint; readonly ino: bigint; contents: boolean; atime: boolean }>>();
+	const checkSinceOf = (cachedSince: bigint) =>
+		!allowLocalHostRecapture && captureSince !== undefined && captureSince <= cachedSince ? captureSince : cachedSince;
+	for (const entry of qualified) {
+		if (entry.kind !== "cached_candidate" || !entry.chainMatch || !entry.leafMatch) continue;
+		const sinceKey = checkSinceOf(entry.cached.since);
+		const bucket = pendingChecks.get(sinceKey) ?? pendingChecks.set(sinceKey, new Map()).get(sinceKey)!;
+		for (let i = 0; i < entry.cached.chain.length; i++) {
+			const node = entry.cached.chain[i]!;
+			const key = `${node.dev}:${node.ino}`;
+			bucket.set(key, { dev: node.dev, ino: node.ino, contents: bucket.get(key)?.contents || (i === 0 && entry.leafStrength !== "binding"), atime: false });
+		}
+	}
+	for (const [sinceKey, bucket] of pendingChecks) {
+		const res = session.domain.closed ? undefined : session.domain.changes(sinceKey, [...bucket.values()]);
+		changedBySince.set(sinceKey, res ? res.objects : "unavailable");
+	}
+	const captureHost = (item: Pick<ObservedHostPathRequest, "physical" | "role" | "listed">, info: BigIntStats | undefined) =>
+		info?.isFile()
+			? hostFacts.captureFile(slash(item.physical), info, item.role)
+			: captureHostObjectDependency(item.physical, slash(item.physical), item.role, item.listed, info, hostFacts.options.view);
+	const resolvedHost = await mapFilesystem(qualified, async (entry) => {
+		if (entry.kind === "error") return { physical: entry.item.physical, error: entry.error };
+		if (entry.kind === "private") return { physical: entry.item.physical, fromPrivate: true as const, value: entry.value };
+		if (entry.kind === "direct") return { physical: entry.item.physical, fromPrivate: false as const, value: entry.value };
+		if (entry.kind === "cached_candidate") {
+			const okMatch = entry.chainMatch && entry.leafMatch;
+			const check = okMatch ? changedBySince.get(checkSinceOf(entry.cached.since)) : "unavailable";
+			if (okMatch && check !== undefined && check !== "unavailable" && !entry.cached.chain.some((node) => check.has(`${node.dev}:${node.ino}`)))
+				return { physical: entry.item.physical, fromPrivate: false as const, value: [entry.cached.value] };
+			if (!allowLocalHostRecapture) {
+				const stage = !entry.chainMatch ? "chain_rebinding"
+					: !entry.leafMatch ? (entry.leafStrength === "binding" ? "dir_metadata_changed" : entry.item.listed ? "listed_dir_changed" : "file_identity_changed")
+					: check === undefined || check === "unavailable" ? "changes_unavailable" : "object_changed";
+				return { physical: entry.item.physical, discontinuity: `input_changed:host_cache:${stage}:${entry.item.physical}` };
+			}
+		}
+		try {
+			if (entry.kind === "miss" && captureSince !== undefined && !objectCache.has(entry.cacheKey)) {
+				const created = captureHost(entry.item, entry.current.entry.info).then((dep) =>
+					dep ? { value: dep, info: entry.current.entry.info, chain: entry.current.chain, since: captureSince } : undefined,
+				);
+				objectCache.set(entry.cacheKey, created);
+				const res = await created;
+				return { physical: entry.item.physical, fromPrivate: false as const, value: res && [res.value] };
+			}
+			const dep = await captureHost(entry.item, entry.current.entry.info);
+			return { physical: entry.item.physical, fromPrivate: false as const, value: dep && [dep] };
+		} catch (error) {
+			return { physical: entry.item.physical, error };
+		}
+	});
+	for (const captured of resolvedHost) {
+		if ("error" in captured) {
+			taints.add("trace_incomplete");
+			add(undefined, `capture:${captured.physical}:${errorMessage(captured.error)}`);
+		} else if ("discontinuity" in captured) {
+			taints.add("mutable_input");
+			add(undefined, `mutable:host_discontinuity:${captured.discontinuity}`);
+		} else if (captured.value) {
+			for (const dep of captured.value) (captured.fromPrivate ? add : addHost)(dep);
+		} else {
+			taints.add("mutable_input");
+			add(undefined, `mutable:${captured.fromPrivate || isPrivateShadowed(captured.physical) ? "private_preimage" : "external_input"}:${captured.physical}`);
+		}
+	}
+}
+async function backfillSessionHostChains(
+	capturedChains: Map<string, ValidatedPathProof>,
+	hostDeps: readonly DynamicDependency[],
+	objectCache: SessionHostWalkCache,
+	captureSince: bigint | undefined,
+): Promise<void> {
+	if (!objectCache.size || captureSince === undefined) return;
+	for (const dep of hostDeps) {
+		const resolved = path.resolve(dep.path);
+		if ((dep.kind !== "file" && dep.kind !== "directory") || capturedChains.has(resolved)) continue;
+		const key = dep.kind === "file" ? `${dep.role}\0${0}\0${dep.path}` : `input\0${dep.entriesDigest !== undefined ? 1 : 0}\0${dep.path}`;
+		const cached = await objectCache.get(key);
+		if (cached && captureSince <= cached.since && stableEqual(cached.value, dep))
+			capturedChains.set(resolved, { kind: "object", chain: cached.chain });
+	}
+}
+function createDependencyAccumulator(
+	observations: readonly ExecutionObservation[],
+	runs: readonly DynamicDependencyCertificate[],
+	onIncomplete?: (reason: string) => void,
+) {
+	const dependencies = new Map<string, DynamicDependency | undefined>();
+	const taints = new Set<ProvenanceTaint>([...observations, ...runs].flatMap((part) => part.taints));
+	const incompleteReasons = new Set<string>();
+	const recordIncomplete = (reason: string) => {
+		if (incompleteReasons.has(reason)) return;
+		incompleteReasons.add(reason);
+		onIncomplete?.(reason);
+	};
+	for (const part of observations) for (const reason of part.incompleteReasons) recordIncomplete(reason);
+	const add = (dependency: DynamicDependency | undefined, reason = "dependency_unavailable") => {
+		if (!dependency) return recordIncomplete(reason);
+		const identity = dynamicDependencyIdentity(dependency);
+		const merged = mergeDynamicDependency(dependencies.get(identity), dependency);
+		if (merged === "conflict") recordIncomplete(`dependency_changed_during_execution:${identity}`);
+		else dependencies.set(identity, merged);
+	};
+	for (const port of new Set(observations.flatMap((part) => part.hermeticFixedPorts ?? [])))
+		add({ kind: "free_port", path: `/proc/net/port/${port}`, port });
+	return { dependencies, taints, incompleteReasons, recordIncomplete, add };
+}
+type ObservedWaveOutcome<M, L> =
+	| { readonly status: "walk_failed"; readonly reason?: string }
+	| { readonly status: "denied"; readonly target: string }
+	| { readonly status: "content_addressed"; readonly dep: DynamicDependency; readonly host: boolean }
+	| { readonly status: "skip" }
+	| { readonly status: "special"; readonly taint: ProvenanceTaint | "ignored" }
+	| { readonly status: "metadata"; readonly value: M }
+	| { readonly status: "leaf"; readonly value: L; readonly executable?: string }
+	| { readonly status: "error"; readonly reason: string };
+async function runObservedPathWave<M, L>(
+	initial: readonly ObservedPathItem[],
+	options: {
+		readonly signal?: AbortSignal;
+		readonly deniedPaths: readonly string[];
+		readonly contentAddressedView?: FilesystemReadView;
+		readonly includeStableDevices: (item: ObservedPathItem) => boolean;
+		readonly taints: Set<ProvenanceTaint>;
+		readonly recordIncomplete: (reason: string) => void;
+		readonly addDep: (dep: DynamicDependency, host: boolean) => void;
+		readonly precheck?: (item: ObservedPathItem) => Extract<ObservedWaveOutcome<M, L>, { status: "denied" | "special" }> | undefined;
+		readonly walkItem: (item: ObservedPathItem) => Promise<{ readonly walked?: ObservedWalkResult; readonly failedReason?: string }>;
+		readonly resolveTarget: (item: ObservedPathItem, walked: ObservedWalkResult) => {
+			readonly observedPath: string; readonly physical: string; readonly isWorkspace: boolean; readonly caRole?: ObservedPathItem["role"];
+		};
+		readonly shouldSkip?: (item: ObservedPathItem, physical: string, walked: ObservedWalkResult) => boolean;
+		readonly captureMetadata: (item: Extract<ObservedPathItem, { role: "metadata" }>, walked: ObservedWalkResult, physical: string) => Promise<ObservedWaveOutcome<M, L>>;
+		readonly captureLeaf: (item: Exclude<ObservedPathItem, { role: "metadata" }>, walked: ObservedWalkResult, physical: string, isWorkspace: boolean) => Promise<ObservedWaveOutcome<M, L>>;
+		readonly onWalked?: (item: ObservedPathItem, walked: ObservedWalkResult) => void;
+		readonly applyMetadata: (value: M) => void;
+		readonly applyLeaf: (item: Exclude<ObservedPathItem, { role: "metadata" }>, walked: ObservedWalkResult, value: L) => void;
+	},
+): Promise<void> {
+	const settings = speculativeConfig().processReuse;
+	const pending = [...initial];
+	const seenInputs = new Set<string>();
+	const seenImages = new Set<string>();
+	while (pending.length) {
+		const wave: ObservedPathItem[] = [];
+		for (const item of pending.splice(0, pending.length)) {
+			options.signal?.throwIfAborted();
+			if (isUnresolvedProcessPath(item.path)) {
+				options.recordIncomplete(`unresolved_process_path:${item.path}`);
+				continue;
+			}
+			const key = observedPathDedupKey(item);
+			if (seenInputs.has(key)) continue;
+			seenInputs.add(key);
+			wave.push(item);
+		}
+		if (!wave.length) continue;
+		const resolved = await mapFilesystem(wave, async (item): Promise<{ item: ObservedPathItem; walked?: ObservedWalkResult; outcome: ObservedWaveOutcome<M, L> }> => {
+			options.signal?.throwIfAborted();
+			const pre = options.precheck?.(item);
+			if (pre) return { item, outcome: pre };
+			const { walked, failedReason } = await options.walkItem(item);
+			if (!walked) return { item, outcome: { status: "walk_failed", reason: failedReason } };
+			if (walked.denied) return { item, walked, outcome: { status: "denied", target: walked.denied } };
+			const { observedPath, physical, isWorkspace, caRole } = options.resolveTarget(item, walked);
+			if (containsAnyFilesystemPath(options.deniedPaths, observedPath))
+				return { item, walked, outcome: { status: "denied", target: observedPath } };
+			if (options.contentAddressedView && settings.contentAddressedPaths.length > 0) {
+				const ca = await captureContentAddressedDependency(physical, caRole ?? item.role, options.contentAddressedView, settings);
+				if (ca) return { item, walked, outcome: { status: "content_addressed", dep: ca, host: !isWorkspace } };
+			}
+			if (options.shouldSkip?.(item, physical, walked)) return { item, walked, outcome: { status: "skip" } };
+			const special = classifyObservedSpecialPath(observedPath, settings, options.includeStableDevices(item));
+			if (special) return { item, walked, outcome: { status: "special", taint: special } };
+			const outcome = item.role === "metadata"
+				? await options.captureMetadata(item, walked, physical)
+				: await options.captureLeaf(item, walked, physical, isWorkspace);
+			return { item, walked, outcome };
+		}, options.signal);
+		const executables: string[] = [];
+		for (const { item, walked, outcome } of resolved) {
+			if (outcome.status === "walk_failed") {
+				options.recordIncomplete(outcome.reason ?? `pathname_walk:${item.path}`);
+				continue;
+			}
+			if (walked && !walked.denied) {
+				options.onWalked?.(item, walked);
+				for (const link of walked.links) options.addDep(link.dep, link.host);
+			}
+			if (outcome.status === "denied") {
+				options.taints.add("escaped_sandbox");
+				options.recordIncomplete(`denied:${outcome.target}`);
+			} else if (outcome.status === "error") {
+				options.recordIncomplete(outcome.reason);
+			} else if (outcome.status === "content_addressed") {
+				options.addDep(outcome.dep, outcome.host);
+			} else if (outcome.status === "special") {
+				if (outcome.taint !== "ignored") options.taints.add(outcome.taint);
+			} else if (outcome.status === "metadata") {
+				options.applyMetadata(outcome.value);
+			} else if (outcome.status === "leaf") {
+				options.applyLeaf(item as Exclude<ObservedPathItem, { role: "metadata" }>, walked!, outcome.value);
+				if (outcome.executable) executables.push(outcome.executable);
+			}
+		}
+		const newExecutables = executables.filter((p) => seenImages.size < settings.interpreterImages && !seenImages.has(p) && Boolean(seenImages.add(p)));
+		if (newExecutables.length) {
+			for (const interpreter of await mapFilesystem(newExecutables, (physical) => imageInterpreter(physical), options.signal))
+				if (interpreter?.startsWith("/")) pending.push({ path: interpreter, role: "executable" });
+		}
+	}
+}
+async function walkObservedLocks(
+	observations: readonly ExecutionObservation[],
+	options: {
+		readonly walk: (input: readonly [string, boolean, boolean?, boolean?]) => Promise<ObservedWalkResult | undefined>;
+		readonly deniedPaths: readonly string[];
+		readonly signal?: AbortSignal;
+		readonly onLink: (link: WalkLink) => void;
+		readonly onDenied: (target: string) => void;
+		readonly onWalkFailed: (lockPath: string) => void;
+		readonly onTarget: (walked: ObservedWalkResult, lock: NonNullable<ExecutionObservation["locks"]>[number]) => Promise<void>;
+	},
+): Promise<void> {
+	for (const lock of observations.flatMap((part) => part.locks ?? [])) {
+		options.signal?.throwIfAborted();
+		const target = path.resolve(lock.path);
+		if (containsAnyFilesystemPath(options.deniedPaths, target)) { options.onDenied(target); continue; }
+		const walked = await options.walk([lock.path, true, false]);
+		if (!walked || walked.blocked || walked.enotdir) { options.onWalkFailed(lock.path); continue; }
+		if (walked.denied) { options.onDenied(walked.denied); continue; }
+		for (const link of walked.links) options.onLink(link);
+		if (containsAnyFilesystemPath(options.deniedPaths, walked.path)) { options.onDenied(walked.path); continue; }
+		await options.onTarget(walked, lock);
+	}
+}
+async function captureNativeDependencies(
+	env: Extract<DependencyCaptureEnv, { kind: "native" }>,
+	observations: readonly ExecutionObservation[],
+	runs: readonly DynamicDependencyCertificate[] = [],
+) {
+	const { signal, hostFacts, ephemeralPaths, proof } = env;
+	const { view, deniedPaths } = hostFacts.options;
+	const settings = speculativeConfig().processReuse;
+	const { dependencies, taints, incompleteReasons, recordIncomplete, add } = createDependencyAccumulator(observations, runs);
+	const walk = createObservedPathWalker({
+		shortCircuitMissing: true,
+		probeUnvisitedLeaf: true,
+		onAscendDirectory: (popped) =>
+			popped.info ? { dep: { kind: "directory", path: popped.path, metadataDigest: filesystemMetadataDigest(popped.info) }, host: true } : undefined,
+		onMissingPath: (missingPath) => (containsAnyFilesystemPath(deniedPaths, missingPath) ? missingPath : undefined),
+		probeSegment: (next) => hostFacts.probeSegment(next),
+	});
+	await checkObservedMetadataChanges(observations, taints, recordIncomplete);
+	await runObservedPathWave<{ readonly dep: DynamicDependency; readonly clock?: true }, DynamicDependency>(
+		observations.flatMap((part) => part.paths),
+		{
+			signal, deniedPaths, contentAddressedView: view, includeStableDevices: () => true,
+			taints, recordIncomplete, addDep: (dep) => add(dep),
+			precheck: (item) => {
+				const raw = path.resolve(item.path);
+				if (containsAnyFilesystemPath(deniedPaths, raw)) return { status: "denied", target: raw };
+				const special = classifyObservedSpecialPath(raw, settings);
+				return special ? { status: "special", taint: special } : undefined;
+			},
+			walkItem: async (item) => {
+				const follow = item.role === "metadata" ? item.followSymlinks : item.followSymlinks !== false;
+				const walked = await walk([item.path, follow, item.role !== "metadata" && item.lookupFailure === "ENOENT"]);
+				if (!walked) return { failedReason: `pathname_walk:${item.path}` };
+				if (walked.enotdir || (walked.blocked && (item.role === "metadata" || item.lookupFailure !== "ENOTDIR" || !walked.leafInfo)))
+					return { failedReason: `path_blocked:${item.path}` };
+				return { walked };
+			},
+			resolveTarget: (item, walked) => {
+				const resolved = walked.path || path.resolve(item.path);
+				return { observedPath: resolved, physical: resolved, isWorkspace: false, caRole: walked.blocked ? "input" : item.role };
+			},
+			captureMetadata: async (item, walked, physical) => {
+				if (walked.leafMissing || !walked.leafInfo) return { status: "error", reason: `metadata_changed:${item.path}` };
+				const metaPath = (item.path.length > 1 && item.path.endsWith("/")) || item.path.split("/").includes("..") ? physical : item.path;
+				const dep = await captureMetadataDependency(metaPath, metaPath, item.followSymlinks, item.fields, view, walked.leafInfo);
+				if (dep.digest === item.digest) return { status: "metadata", value: { dep } };
+				const fields = item.fields ?? FILESYSTEM_OBSERVATION_FIELDS;
+				const nonAtime = fields.includes("atimeNs") ? fields.filter((f) => f !== "atimeNs") : undefined;
+				if (nonAtime && item.nonAtimeDigest !== undefined && matchesRelatimeDelta(walked.leafInfo, item, nonAtime, item.atimeNs, item.nonAtimeDigest, "post"))
+					return { status: "metadata", value: { dep: { ...dep, fields: nonAtime, digest: item.nonAtimeDigest }, clock: true } };
+				return { status: "error", reason: `metadata_changed:${item.path}` };
+			},
+			captureLeaf: async (item, walked, physical) => {
+				if (walked.blocked) {
+					if (!walked.leafInfo?.isFile()) return { status: "error", reason: `special_input:${physical}` };
+					const dep = await hostFacts.captureFile(physical, walked.leafInfo, "input", { maxFileBytes: settings.maxCaptureBytes });
+					return dep ? { status: "leaf", value: dep } : { status: "error", reason: `file_changed:${physical}` };
+				}
+				if (walked.leafMissing || !walked.leafInfo)
+					return { status: "leaf", value: { kind: "absence", path: walked.missingPath ?? item.path } };
+				if (walked.leafSymlink) return { status: "leaf", value: walked.leafSymlink };
+				if (walked.leafInfo.isDirectory()) {
+					const dep = await captureHostObjectDependency(physical, physical, item.role, !!item.listed, walked.leafInfo, view, {});
+					return dep ? { status: "leaf", value: dep } : { status: "error", reason: `directory_unavailable:${physical}` };
+				}
+				if (walked.leafInfo.isFile()) {
+					const dep = await hostFacts.captureFile(physical, walked.leafInfo, item.role, { maxFileBytes: settings.maxCaptureBytes });
+					return dep
+						? { status: "leaf", value: dep, executable: item.role === "executable" ? physical : undefined }
+						: { status: "error", reason: `file_changed:${physical}` };
+				}
+				return { status: "error", reason: `special_input:${item.path}` };
+			},
+			applyMetadata: ({ dep, clock }) => { if (clock) taints.add("clock"); add(dep); },
+			applyLeaf: (_, __, dep) => add(dep),
+		},
+	);
+	await walkObservedLocks(observations, {
+		walk, deniedPaths, signal,
+		onLink: (link) => add(link.dep),
+		onDenied: (target) => { taints.add("escaped_sandbox"); recordIncomplete(`denied:${target}`); },
+		onWalkFailed: (lockPath) => recordIncomplete(`pathname_walk:${lockPath}`),
+		onTarget: async (walked, lock) => {
+			const target = walked.path || path.resolve(lock.path);
+			if (walked.leafMissing || !walked.leafInfo?.isFile()) recordIncomplete(`lock_target_changed:${target}`);
+			else add({ kind: "lock", path: target, exclusive: lock.exclusive });
+		},
+	});
+	if (runs.length) {
+		const extraDeps = new Map<string, DynamicDependency>();
+		for (const run of runs) for (const dep of run.dependencies) {
+			const key = dynamicDependencyIdentity(dep);
+			add(dep);
+			const merged = dependencies.get(key);
+			if (merged) extraDeps.set(key, merged);
+		}
+		if (!incompleteReasons.size && extraDeps.size) {
+			const recheck = await validateDynamicDependencyCertificate(
+				{ complete: true, dependencies: [...extraDeps.values()], taints: [] },
+				{ signal, readView: view, failFast: true },
+			);
+			if (recheck.status !== "valid") recordIncomplete("replayed_dependency_stale");
+		}
+	}
+	const finalDependencies = Object.freeze([...dependencies.values()].flatMap((value) => value ?? []));
+	const complete = observations.every((p) => p.complete) && runs.every((r) => r.complete) && incompleteReasons.size === 0;
+	const validateProof = complete ? proof.seal(finalDependencies, (target) => target, ephemeralPaths) : undefined;
+	if (validateProof && !validateProof()) recordIncomplete("host_discontinuity");
+	const finalComplete = complete && incompleteReasons.size === 0;
+	return {
+		complete: finalComplete, sourceComplete: finalComplete, dependencies: finalDependencies,
+		taints: Object.freeze([...taints].sort()), incompleteReasons: [...incompleteReasons],
+		validateProof: finalComplete ? validateProof : undefined,
+	};
 }
 async function captureDependencies(
 	env: DependencyCaptureEnv,
@@ -5862,45 +6353,11 @@ async function captureDependencies(
 	const hasContentAddressed = processReuseCfg.contentAddressedPaths.length > 0;
 	const objectCache: SessionHostWalkCache = (session.hostWalk ??= new Map());
 	const captureSince = continuity.hostSince;
-	const ignoreMissingOrDenied = (error: unknown) => {
-		if (missing(error)) return undefined;
-		const code = (error as NodeJS.ErrnoException | undefined)?.code;
-		if (code === "EACCES" || code === "EPERM") return "denied" as const;
-		throw error;
-	};
-	const hostEntry = sharedWalk((target: string) => captureFilesystemEntry(target, undefined, hostReads));
-	// Per-call pathname qualification records current (dev, ino) bindings up to `/` without cross-call stale permissions.
-	type QualifiedHostInput = {
-		readonly entry: Awaited<ReturnType<typeof hostEntry>>;
-		readonly chain: readonly HostBindingNode[];
-	};
-	const selfUid = BigInt(process.getuid?.() ?? -1);
-	const capturedHostChains = new Map<string, ValidatedPathProof>();
-	const walkInputWithChain: (target: string) => Promise<QualifiedHostInput | undefined> = sharedWalk(
-		async (target: string): Promise<QualifiedHostInput | undefined> => {
-			if (containsAnyFilesystemPath(volatilePaths, target)) return;
-			const captured = await hostEntry(target).catch(ignoreMissingOrDenied);
-			if (
-				!captured ||
-				captured === "denied" ||
-				captured.link !== undefined ||
-				!isQualifiedHostInputStat(captured.info, selfUid)
-			)
-				return;
-			const node: HostBindingNode = { dev: captured.info.dev, ino: captured.info.ino };
-			let qualified: QualifiedHostInput | undefined;
-			if (target === path.dirname(target)) qualified = { entry: captured, chain: [node] };
-			else {
-				const parent = await walkInputWithChain(path.dirname(target));
-				if (parent) qualified = { entry: captured, chain: [node, ...parent.chain] };
-			}
-			if (qualified) capturedHostChains.set(path.resolve(target), { kind: "object", chain: qualified.chain });
-			return qualified;
-		},
-	);
-	const hostInput = async (target: string, _ancestor?: boolean) => (await walkInputWithChain(target))?.entry;
+	const hostFacts = new HostFactCache({ view: hostReads, deniedPaths: session.deniedPaths, volatilePaths });
+	const hostEntry = hostFacts.entry;
+	const selfUid = hostFacts.selfUid;
+	const hostInput = (target: string, _ancestor?: boolean) => hostFacts.hostInput(target);
 	const observed = observations.flatMap((part) => part.paths);
-	const locks = observations.flatMap((part) => part.locks ?? []);
 	// Original versions belong to the transaction; a later pathname is never its input source.
 	const captureBefore = sharedWalk(
 		async ([relative, listed]: readonly [string, boolean]) => {
@@ -5965,7 +6422,15 @@ async function captureDependencies(
 			},
 		);
 	};
-	const dependencies = new Map<string, DynamicDependency | undefined>();
+	const { dependencies, taints, incompleteReasons, recordIncomplete, add } = createDependencyAccumulator(
+		observations,
+		runs,
+		continuity.sessionSeal
+			? (reason) => {
+					if (!COVERAGE_INCOMPLETE_REASONS.has(reason)) forwardRootEvidenceReason(session, reason);
+				}
+			: undefined,
+	);
 	const hostBacked = new Set<string>();
 	const dependencyOrigins = new Map<string, string>();
 	const noteOrigin = (dependency: DynamicDependency | undefined, origin: string) => {
@@ -5975,18 +6440,6 @@ async function captureDependencies(
 		if (!prev) dependencyOrigins.set(id, origin);
 		else if (!prev.split("+").includes(origin)) dependencyOrigins.set(id, `${prev}+${origin}`);
 	};
-	const taints = new Set<ProvenanceTaint>([...observations, ...runs].flatMap((part) => part.taints));
-	const incompleteReasons = new Set<string>();
-	const recordIncomplete = (reason: string) => {
-		if (incompleteReasons.has(reason)) return;
-		incompleteReasons.add(reason);
-		if (continuity.sessionSeal && !COVERAGE_INCOMPLETE_REASONS.has(reason)) {
-			forwardRootEvidenceReason(session, reason);
-		}
-	};
-	for (const part of observations) {
-		for (const reason of part.incompleteReasons) recordIncomplete(reason);
-	}
 	const coverage = session.workspace.processCoverage;
 	const cover = (target: string, listed: boolean) => {
 		if (!coverage) return;
@@ -6009,16 +6462,6 @@ async function captureDependencies(
 	if (external.proof.kind === "incomplete") recordIncomplete(external.proof.reason);
 	let complete = observations.every((part) => part.complete);
 	if (!complete) taints.add("trace_incomplete");
-	const add = (dependency: DynamicDependency | undefined, reason = "dependency_unavailable") => {
-		if (!dependency) {
-			recordIncomplete(reason);
-			return;
-		}
-		const identity = dynamicDependencyIdentity(dependency);
-		const merged = mergeDynamicDependency(dependencies.get(identity), dependency);
-		if (merged === "conflict") recordIncomplete(`dependency_changed_during_execution:${identity}`);
-		else dependencies.set(identity, merged);
-	};
 	const addHost = (dependency: DynamicDependency | undefined, reason = "dependency_unavailable") => {
 		add(dependency, reason);
 		if (dependency) hostBacked.add(dynamicDependencyIdentity(dependency));
@@ -6078,33 +6521,10 @@ async function captureDependencies(
 			!pathContains(session.sourceRoot, resolvedTarget) && (await hostInput(resolvedTarget)) !== undefined,
 		allowVanishedTarget: vanishedPrivateObject,
 	});
-	const matchesPreOrPostRelatime = (
-		baseline: FilesystemObservationEvidence,
-		dep: Extract<DynamicDependency, { kind: "metadata" }>,
-		nonAtimeFields: readonly FilesystemObservationField[],
-		observedAtimeNs?: bigint,
-		observedNonAtimeDigest?: Sha256Digest,
-	): boolean => {
-		if (filesystemObservationDigest(baseline, dep.fields) === dep.digest) {
-			return baseline.atimeNs <= baseline.mtimeNs || baseline.atimeNs <= baseline.ctimeNs;
-		}
-		if (
-			observedAtimeNs === undefined ||
-			observedAtimeNs === baseline.atimeNs ||
-			observedNonAtimeDigest !== filesystemObservationDigest(baseline, nonAtimeFields)
-		)
-			return false;
-		const earlier = observedAtimeNs < baseline.atimeNs ? observedAtimeNs : baseline.atimeNs;
-		const later = observedAtimeNs > baseline.atimeNs ? observedAtimeNs : baseline.atimeNs;
-		return (
-			earlier <= baseline.mtimeNs ||
-			earlier <= baseline.ctimeNs ||
-			later - earlier >= 86_400_000_000_000n
-		);
-	};
 	const stripRelatimeWithBaseline = (
 		dep: Extract<DynamicDependency, { kind: "metadata" }>,
 		baseline: FilesystemObservationEvidence | undefined,
+		sampleOrder: "pre" | "post",
 		observedAtimeNs?: bigint,
 		observedNonAtimeDigest?: Sha256Digest,
 		observedRelatimeArmed?: boolean,
@@ -6120,7 +6540,7 @@ async function captureDependencies(
 			return stripped;
 		};
 		if (observedRelatimeArmed && observedNonAtimeDigest) return stripWith(observedNonAtimeDigest);
-		return baseline && matchesPreOrPostRelatime(baseline, dep, nonAtimeFields, observedAtimeNs, observedNonAtimeDigest)
+		return baseline && matchesRelatimeDelta(baseline, dep, nonAtimeFields, observedAtimeNs, observedNonAtimeDigest, sampleOrder)
 			? stripWith(filesystemObservationDigest(baseline, nonAtimeFields))
 			: dep;
 	};
@@ -6136,13 +6556,9 @@ async function captureDependencies(
 		observedNonAtimeDigest?: Sha256Digest,
 		observedRelatimeArmed?: boolean,
 	) => {
-		if (
-			!selfAccess(dep.path) ||
-			!(dep.fields ?? FILESYSTEM_OBSERVATION_FIELDS).includes("atimeNs")
-		)
-			return dep;
+		if (!selfAccess(dep.path) || !(dep.fields ?? FILESYSTEM_OBSERVATION_FIELDS).includes("atimeNs")) return dep;
 		const baseline = observedRelatimeArmed && observedNonAtimeDigest ? undefined : (await hostInput(dep.path))?.info;
-		return stripRelatimeWithBaseline(dep, baseline, observedAtimeNs, observedNonAtimeDigest, observedRelatimeArmed);
+		return stripRelatimeWithBaseline(dep, baseline, "post", observedAtimeNs, observedNonAtimeDigest, observedRelatimeArmed);
 	};
 	const stripWorkspaceAtime = (
 		dep: Extract<DynamicDependency, { kind: "metadata" }>,
@@ -6151,14 +6567,7 @@ async function captureDependencies(
 		observedAtimeNs?: bigint,
 		observedNonAtimeDigest?: Sha256Digest,
 		observedRelatimeArmed?: boolean,
-	) =>
-		stripRelatimeWithBaseline(
-			dep,
-			workspaceMetadataBaseline(entry, relative),
-			observedAtimeNs,
-			observedNonAtimeDigest,
-			observedRelatimeArmed,
-		);
+	) => stripRelatimeWithBaseline(dep, workspaceMetadataBaseline(entry, relative), "pre", observedAtimeNs, observedNonAtimeDigest, observedRelatimeArmed);
 	const externalParentWrites = new Set(observations.flatMap((part) => part.externalWrittenParents ?? []));
 	const externalMutatedEntryDirs = new Set<string>();
 	for (const [target, dep] of external.before) {
@@ -6465,64 +6874,56 @@ async function captureDependencies(
 	});
 	const own = new Set(external.before.keys());
 	// A lock on a file it made itself no one else could have held; resolve through the same mount view as all other inputs.
-	for (const lock of locks) {
-		const walked = await walk([lock.path, true, false]);
-		if (!walked || walked.blocked || walked.enotdir) {
-			add(undefined, `pathname_walk:${lock.path}`);
-			continue;
-		}
-		for (const link of walked.links) {
-			if (link.host) addHost(link.dep);
-			else add(link.dep);
-		}
-		if (containsAnyFilesystemPath(session.deniedPaths, walked.path)) {
+	await walkObservedLocks(observations, {
+		walk, deniedPaths: session.deniedPaths,
+		onLink: (link) => (link.host ? addHost(link.dep) : add(link.dep)),
+		onDenied: (target) => {
 			taints.add("escaped_sandbox");
-			recordIncomplete(`denied:${walked.path}`);
-			continue;
-		}
-		const repository = session.projection.isWorkspacePhysical(walked.path)
-			? session.projection.toLogical(walked.path)
-			: walked.path;
-		const mountView = resolveWorkspaceMountView(session, repository);
-		if (mountView.kind === "opaque") {
-			add(undefined, `pathname_walk:${lock.path}`);
-			continue;
-		}
-		if (mountView.kind === "workspace") {
-			if (await before(mountView.path)) add({ kind: "lock", path: repository, exclusive: lock.exclusive });
-			continue;
-		}
-		const target = slash(repository);
-		const dep: DynamicDependency = { kind: "lock", path: target, exclusive: lock.exclusive };
-		if (own.has(target)) {
-			const pre = external.before.get(target);
-			if (pre === undefined) add(undefined, `mutable:lock:${target}`);
-			else if (pre.kind !== "absence") {
-				if (external.hostBefore.has(target)) addHost(dep);
-				else add(dep);
+			recordIncomplete(`denied:${target}`);
+		},
+		onWalkFailed: (lockPath) => add(undefined, `pathname_walk:${lockPath}`),
+		onTarget: async (walked, lock) => {
+			const repository = session.projection.isWorkspacePhysical(walked.path)
+				? session.projection.toLogical(walked.path)
+				: walked.path;
+			const mountView = resolveWorkspaceMountView(session, repository);
+			if (mountView.kind === "opaque") {
+				add(undefined, `pathname_walk:${lock.path}`);
+				return;
 			}
-			continue;
-		}
-		if (isPrivateShadowed(target)) {
-			if (privateEntry(privateBefore, target)) add(dep);
-			continue;
-		}
-		try {
-			const host = await hostEntry(target).catch(ignoreMissingOrDenied);
-			if (host === "denied") {
-				taints.add("escaped_sandbox");
-				recordIncomplete(`denied:${target}`);
-			} else if (host) {
-				addHost(dep);
+			if (mountView.kind === "workspace") {
+				if (await before(mountView.path)) add({ kind: "lock", path: repository, exclusive: lock.exclusive });
+				return;
 			}
-		} catch (error) {
-			taints.add("trace_incomplete");
-			add(undefined, `capture:lock:${target}:${errorMessage(error)}`);
-		}
-	}
-	for (const port of new Set(observations.flatMap((part) => part.hermeticFixedPorts ?? []))) {
-		add({ kind: "free_port", path: `/proc/net/port/${port}`, port });
-	}
+			const target = slash(repository);
+			const dep: DynamicDependency = { kind: "lock", path: target, exclusive: lock.exclusive };
+			if (own.has(target)) {
+				const pre = external.before.get(target);
+				if (pre === undefined) add(undefined, `mutable:lock:${target}`);
+				else if (pre.kind !== "absence") {
+					if (external.hostBefore.has(target)) addHost(dep);
+					else add(dep);
+				}
+				return;
+			}
+			if (isPrivateShadowed(target)) {
+				if (privateEntry(privateBefore, target)) add(dep);
+				return;
+			}
+			try {
+				const host = await hostEntry(target).catch(ignoreMissingOrDenied);
+				if (host === "denied") {
+					taints.add("escaped_sandbox");
+					recordIncomplete(`denied:${target}`);
+				} else if (host) {
+					addHost(dep);
+				}
+			} catch (error) {
+				taints.add("trace_incomplete");
+				add(undefined, `capture:lock:${target}:${errorMessage(error)}`);
+			}
+		},
+	});
 	const pending = [...observed];
 	if (resolvedTargets?.size) {
 		const rawRelOf = workspaceOperand([session.workspace.sandboxRoot, session.sourceRoot]);
@@ -6556,374 +6957,102 @@ async function captureDependencies(
 			pending.push({ path: targetPath, role: "input" as const, followSymlinks: false as const });
 		}
 	}
-	const seenImages = new Set<string>();
-	const hostPaths = new Map<
-		string,
-		{
-			physical: string;
-			role: DependencyRole;
-			listed: boolean;
-			absent: boolean;
-			safe: boolean;
-		}
-	>();
+	const hostPaths = new Map<string, ObservedHostPathRequest>();
 	const afterWriteMetadataTargets = new Map<string, Extract<DynamicDependency, { kind: "metadata" }>>();
-	while (pending.length) {
-		const wave = pending.splice(0, pending.length);
-		const walkedWave = await mapFilesystem(wave, async (item) => {
+	type SandboxMetaOutcome = { readonly dependency: Extract<DynamicDependency, { kind: "metadata" }>; readonly input: DynamicDependency | undefined; readonly inputHost: boolean; readonly afterWrite?: boolean };
+	type SandboxLeafOutcome = { readonly isWorkspace: true; readonly wsDep: DynamicDependency | undefined } | { readonly isWorkspace: false; readonly physical: string };
+	await runObservedPathWave<SandboxMetaOutcome, SandboxLeafOutcome>(pending, {
+		deniedPaths: session.deniedPaths,
+		contentAddressedView: hasContentAddressed ? hostReads : undefined,
+		includeStableDevices: (item) => item.role !== "metadata",
+		taints, recordIncomplete,
+		addDep: (dep, host) => (host ? addHost(dep) : add(dep)),
+		onWalked: coverage ? (item, walked) => cover(walked.path, "listed" in item && !!item.listed) : undefined,
+		walkItem: async (item) => {
 			const absent = item.role !== "metadata" && item.lookupFailure === "ENOENT";
 			const follow = item.role === "metadata" ? item.followSymlinks : item.followSymlinks !== false;
 			const parents = item.path.split("/").includes("..");
-			// Metadata already contains the returned ABI fields; only `..` needs a normalized-lookup comparison.
 			const walked: ObservedWalkResult | undefined =
 				item.role === "metadata" && !parents && !coverage
 					? { path: path.posix.normalize(item.path), links: [], stack: [], hops: 0, hostComplete: true }
 					: await walk([item.path, follow, absent]);
-			// A blocking file must reproduce the observed ENOTDIR; every other walk must reach the same object after normalization.
-			const normalized =
-				!walked?.blocked && parents ? await walk([path.posix.normalize(item.path), follow]) : walked;
-			return { item, absent, walked, normalized };
-		});
-		const capturedWave = await mapFilesystem(walkedWave, async (entry) => {
-			const { item, walked, normalized } = entry;
-			if (
-				!walked ||
-				(walked.blocked && (item.role === "metadata" || item.lookupFailure !== "ENOTDIR")) ||
-				(normalized?.blocked && !walked.blocked) ||
-				walked.path !== normalized?.path
-			)
-				return { ...entry, status: "walk_failed" as const };
+			const normalized = !walked?.blocked && parents ? await walk([path.posix.normalize(item.path), follow]) : walked;
+			if (!walked || (walked.blocked && (item.role === "metadata" || item.lookupFailure !== "ENOTDIR")) || (normalized?.blocked && !walked.blocked) || walked.path !== normalized?.path)
+				return {};
+			return { walked };
+		},
+		resolveTarget: (item, walked) => {
 			const observedPath = item.role === "metadata" ? path.resolve(item.path) : walked.path;
-			if (containsAnyFilesystemPath(session.deniedPaths, observedPath))
-				return { ...entry, status: "denied" as const, observedPath };
-			const physical =
-				pathContains(session.sourceRoot, observedPath) &&
-				!(session.gitDirectory && pathContains(session.gitDirectory, observedPath))
-					? (session.projection.toPhysical(observedPath) ?? observedPath)
-					: observedPath;
-			const contentAddressed = hasContentAddressed
-				? await captureContentAddressedDependency(physical, item.role, hostReads)
-				: undefined;
-			if (contentAddressed)
-				return {
-					...entry,
-					status: "content_addressed" as const,
-					contentAddressed,
-					host: !session.projection.isWorkspacePhysical(physical),
-				};
-			// What it wrote outside the workspace rests on its effects' baselines in `external.before`.
-			if (own.has(physical) && item.role !== "metadata") return { ...entry, status: "skip" as const };
-			const special = classifyObservedSpecialPath(observedPath, processReuseCfg, item.role !== "metadata");
-			if (special) return { ...entry, status: "special" as const, special };
-			if (item.role === "metadata") {
-				const { role, path: _path, afterWrite, atimeNs, nonAtimeDigest, relatimeArmed, ...metadata } = item;
-				const dependency = {
-					...metadata,
-					kind: role,
-					path: session.projection.isWorkspacePhysical(physical)
-						? session.projection.toLogical(physical)
-						: slash(physical),
-				};
-				const started = await atStart(dependency);
-				let input = started.dep;
-				if (
-					input?.kind === "metadata" &&
-					input.digest === dependency.digest &&
-					atimeNs !== undefined &&
-					nonAtimeDigest !== undefined &&
-					selfAccess(input.path)
-				) {
-					const depPhysical = session.projection.toPhysical(input.path);
-					const rel = depPhysical && relativeFilesystemPath(beforeView.root, depPhysical);
-					if (
-						depPhysical &&
-						rel !== undefined &&
-						!hasExcludedSegment(rel, session.workspace.observationExcludes)
-					) {
-						const relEntry = relatimeArmed ? undefined : await beforeView.entry(rel, { listed: false });
-						input = stripWorkspaceAtime(input, relEntry, rel, atimeNs, nonAtimeDigest, relatimeArmed);
-					} else {
-						input = await stripExternalAtime(input, atimeNs, nonAtimeDigest, relatimeArmed);
-					}
+			const physical = pathContains(session.sourceRoot, observedPath) && !(session.gitDirectory && pathContains(session.gitDirectory, observedPath))
+				? (session.projection.toPhysical(observedPath) ?? observedPath)
+				: observedPath;
+			return { observedPath, physical, isWorkspace: session.projection.isWorkspacePhysical(physical) };
+		},
+		shouldSkip: (item, physical) => own.has(physical) && item.role !== "metadata",
+		captureMetadata: async (item, _, physical) => {
+			const { role, path: _path, afterWrite, atimeNs, nonAtimeDigest, relatimeArmed, ...metadata } = item;
+			const dependency = { ...metadata, kind: role, path: session.projection.isWorkspacePhysical(physical) ? session.projection.toLogical(physical) : slash(physical) };
+			const started = await atStart(dependency);
+			let input = started.dep;
+			if (input?.kind === "metadata" && input.digest === dependency.digest && atimeNs !== undefined && nonAtimeDigest !== undefined && selfAccess(input.path)) {
+				const depPhysical = session.projection.toPhysical(input.path);
+				const rel = depPhysical && relativeFilesystemPath(beforeView.root, depPhysical);
+				if (depPhysical && rel !== undefined && !hasExcludedSegment(rel, session.workspace.observationExcludes)) {
+					const relEntry = relatimeArmed ? undefined : await beforeView.entry(rel, { listed: false });
+					input = stripWorkspaceAtime(input, relEntry, rel, atimeNs, nonAtimeDigest, relatimeArmed);
+				} else {
+					input = await stripExternalAtime(input, atimeNs, nonAtimeDigest, relatimeArmed);
 				}
-				return { ...entry, status: "metadata" as const, dependency, input, inputHost: started.host, afterWrite };
 			}
-			const wsDep = session.projection.isWorkspacePhysical(physical)
-				? await workspaceDependency(physical, session.projection.toLogical(physical), item.role, !!item.listed, entry.absent)
-				: undefined;
-			return { ...entry, status: "input" as const, role: item.role, listed: !!item.listed, physical, wsDep };
-		});
-		const newExecutables: string[] = [];
-		for (const res of capturedWave) {
-			const { item, absent, walked } = res;
-			if (res.status === "walk_failed") {
-				add(undefined, `pathname_walk:${item.path}`);
-				continue;
+			return { status: "metadata", value: { dependency, input, inputHost: started.host, afterWrite } };
+		},
+		captureLeaf: async (item, walked, physical, isWorkspace) => {
+			const executable = item.role === "executable" && !walked.blocked ? physical : undefined;
+			if (isWorkspace) {
+				const wsDep = await workspaceDependency(physical, session.projection.toLogical(physical), item.role, !!item.listed, item.lookupFailure === "ENOENT");
+				return { status: "leaf", value: { isWorkspace: true, wsDep }, executable };
 			}
-			if (coverage) cover(walked!.path, "listed" in item && !!item.listed);
-			for (const link of walked!.links) {
-				if (link.host) addHost(link.dep);
-				else add(link.dep);
+			return { status: "leaf", value: { isWorkspace: false, physical }, executable };
+		},
+		applyMetadata: ({ dependency, input, inputHost, afterWrite }) => {
+			const identity = dynamicDependencyIdentity(dependency);
+			if (afterWrite && input?.kind === "metadata") {
+				if (!dependencies.has(identity)) {
+					dependencies.set(identity, undefined);
+					afterWriteMetadataTargets.set(identity, dependency);
+				}
+			} else (inputHost ? addHost : add)(input);
+		},
+		applyLeaf: (item, walked, value) => {
+			if (value.isWorkspace) return add(value.wsDep);
+			const { physical } = value;
+			if (walked.leafSymlink) {
+				if (walked.hostComplete) (walked.leafSymlinkHost ? addHost : add)(walked.leafSymlink);
+				else add(undefined, `mutable:link:${physical}`);
+				return;
 			}
-			if (res.status === "denied") {
-				taints.add("escaped_sandbox");
-				recordIncomplete(`denied:${res.observedPath}`);
-				continue;
-			}
-			if (res.status === "content_addressed") {
-				if (res.host) addHost(res.contentAddressed);
-				else add(res.contentAddressed);
-				continue;
-			}
-			if (res.status === "skip") continue;
-			if (res.status === "special") {
-				if (res.special !== "ignored") taints.add(res.special);
-				continue;
-			}
-			if (res.status === "metadata") {
-				const identity = dynamicDependencyIdentity(res.dependency);
-				// A missing slot needs these fields bound before the write, possibly by a brokered child.
-				if (res.afterWrite && res.input?.kind === "metadata") {
-					if (!dependencies.has(identity)) {
-						dependencies.set(identity, undefined);
-						afterWriteMetadataTargets.set(identity, res.dependency);
-					}
-				} else if (res.inputHost) addHost(res.input);
-				else add(res.input);
-				continue;
-			}
-			// The kernel itself opens a script's interpreter and an ELF's loader, which no traced syscall names.
-			const { physical, role, listed } = res;
-			if (
-				role === "executable" &&
-				seenImages.size < speculativeConfig().processReuse.interpreterImages &&
-				!seenImages.has(physical)
-			) {
-				seenImages.add(physical);
-				newExecutables.push(physical);
-			}
-			if (session.projection.isWorkspacePhysical(physical)) {
-				add(res.wsDep);
-				continue;
-			}
-			if (walked!.leafSymlink) {
-				if (walked!.hostComplete) {
-					if (walked!.leafSymlinkHost) addHost(walked!.leafSymlink);
-					else add(walked!.leafSymlink);
-				} else add(undefined, `mutable:link:${physical}`);
-				continue;
-			}
+			const listed = !!item.listed;
 			if (!listed && containsAnyFilesystemPath(volatilePaths, physical)) {
 				let isHostRegularFile = false;
-				try {
-					isHostRegularFile = lstatSync(physical, { bigint: true }).isFile();
-				} catch {
-					isHostRegularFile = false;
-				}
-				if (!isHostRegularFile) continue;
+				try { isHostRegularFile = lstatSync(physical, { bigint: true }).isFile(); } catch { isHostRegularFile = false; }
+				if (!isHostRegularFile) return;
 			}
-			const key = `${role}\0${physical}`;
+			const key = `${item.role}\0${physical}`;
 			const previous = hostPaths.get(key);
 			hostPaths.set(key, {
-				physical,
-				role,
+				physical, role: item.role,
 				listed: listed || !!previous?.listed,
-				absent: absent && previous?.absent !== false,
-				safe: previous?.safe !== false && walked!.hostComplete,
+				absent: item.lookupFailure === "ENOENT" && previous?.absent !== false,
+				safe: previous?.safe !== false && walked.hostComplete,
 			});
-		}
-		if (newExecutables.length) {
-			const interpreters = await mapFilesystem(newExecutables, (physical) => imageInterpreter(physical));
-			for (const interpreter of interpreters)
-				if (interpreter?.startsWith("/")) pending.push({ path: interpreter, role: "executable" });
-		}
-	}
+		},
+	});
 	// Capture independent external inputs concurrently, preserving trace order.
-	{
-		const remainingHostPaths = [...hostPaths.values()];
-		const images = await privateInputImages(
-			session,
-			new Set(remainingHostPaths.map((item) => item.physical)),
-			privateBefore,
-		);
-		const qualified = await mapFilesystem(
-			remainingHostPaths,
-			async (item) => {
-				try {
-					if (images.has(item.physical)) {
-						return {
-							item,
-							kind: "private" as const,
-							value: images
-								.get(item.physical)
-								?.map((dependency) => (dependency.kind === "file" ? { ...dependency, role: item.role } : dependency)),
-						};
-					}
-					if (item.absent || !item.safe) {
-						const dep = item.absent
-							? await captureHostObjectDependency(item.physical, slash(item.physical), item.role, item.listed, undefined, hostReads)
-							: undefined;
-						return { item, kind: "direct" as const, value: dep && [dep] };
-					}
-					const current = await walkInputWithChain(item.physical);
-					if (!current) return { item, kind: "direct" as const, value: undefined };
-					const leafStrength: DependencyContinuityStrength =
-						!item.listed && current.entry.info.isDirectory() ? "binding" : "non_atime";
-					const cacheKey = `${item.role}\0${item.listed ? 1 : 0}\0${item.physical}`;
-					const existing = objectCache.get(cacheKey);
-					if (existing) {
-						const cached = await existing;
-						if (cached) {
-							const chainMatch = sameBindingChain(cached.chain, current.chain);
-							const leafMatch =
-								leafStrength === "binding"
-									? cached.info.isDirectory() &&
-										filesystemMetadataDigest(cached.info) === filesystemMetadataDigest(current.entry.info)
-									: sameFilesystemIdentity(cached.info, current.entry.info);
-							return {
-								item,
-								kind: "cached_candidate" as const,
-								cacheKey,
-								current,
-								cached,
-								leafStrength,
-								chainMatch,
-								leafMatch,
-							};
-						}
-					}
-					return { item, kind: "miss" as const, cacheKey, current };
-				} catch (error) {
-					return { item, kind: "error" as const, error };
-				}
-			},
-		);
-		// Batch-verify original leaf + ancestor bindings of cached hostWalk entries before reusing digests.
-		const changedBySince = new Map<bigint, ReadonlySet<string> | "unavailable">();
-		const pendingChecks = new Map<
-			bigint,
-			Map<string, { readonly dev: bigint; readonly ino: bigint; contents: boolean; atime: boolean }>
-		>();
-		const checkSinceOf = (cachedSince: bigint): bigint =>
-			!continuity.allowLocalHostRecapture && captureSince !== undefined && captureSince <= cachedSince
-				? captureSince
-				: cachedSince;
-		for (const entry of qualified) {
-			if (entry.kind !== "cached_candidate" || !entry.chainMatch || !entry.leafMatch) continue;
-			const sinceKey = checkSinceOf(entry.cached.since);
-			let bucket = pendingChecks.get(sinceKey);
-			if (!bucket) pendingChecks.set(sinceKey, (bucket = new Map()));
-			for (let i = 0; i < entry.cached.chain.length; i++) {
-				const node = entry.cached.chain[i]!;
-				const key = `${node.dev}:${node.ino}`;
-				const prev = bucket.get(key);
-				bucket.set(key, {
-					dev: node.dev,
-					ino: node.ino,
-					contents: prev?.contents || (i === 0 && entry.leafStrength !== "binding"),
-					atime: false,
-				});
-			}
-		}
-		for (const [sinceKey, bucket] of pendingChecks) {
-			const res = session.domain.closed ? undefined : session.domain.changes(sinceKey, [...bucket.values()]);
-			changedBySince.set(sinceKey, res ? res.objects : "unavailable");
-		}
-		const preparedHost = qualified.map((entry) => {
-			if (entry.kind !== "cached_candidate") return entry;
-			const okMatch = entry.chainMatch && entry.leafMatch;
-			const check = okMatch ? changedBySince.get(checkSinceOf(entry.cached.since)) : "unavailable";
-			if (
-				okMatch &&
-				check !== undefined &&
-				check !== "unavailable" &&
-				!entry.cached.chain.some((node) => check.has(`${node.dev}:${node.ino}`))
-			) {
-				return { kind: "cached_hit" as const, item: entry.item, value: [entry.cached.value] };
-			}
-			const stage = !entry.chainMatch
-				? "chain_rebinding"
-				: !entry.leafMatch
-					? entry.leafStrength === "binding"
-						? "dir_metadata_changed"
-						: entry.item.listed
-							? "listed_dir_changed"
-							: "file_identity_changed"
-					: check === undefined || check === "unavailable"
-						? "changes_unavailable"
-						: "object_changed";
-			return {
-				kind: "cached_miss" as const,
-				item: entry.item,
-				current: entry.current,
-				discontinuity: `input_changed:host_cache:${stage}:${entry.item.physical}`,
-			};
-		});
-		if (!continuity.allowLocalHostRecapture) {
-			for (const entry of preparedHost) {
-				if (entry.kind === "cached_miss") {
-					taints.add("mutable_input");
-					add(undefined, `mutable:host_discontinuity:${entry.discontinuity}`);
-				} else if (entry.kind === "error") {
-					taints.add("trace_incomplete");
-					add(undefined, `capture:${entry.item.physical}:${errorMessage(entry.error)}`);
-				} else if (entry.kind === "direct" && !entry.value) {
-					taints.add("mutable_input");
-					add(
-						undefined,
-						`mutable:${isPrivateShadowed(entry.item.physical) ? "private_preimage" : "external_input"}:${entry.item.physical}`,
-					);
-				}
-			}
-		}
-		const captureHost = (
-			item: { readonly physical: string; readonly role: DependencyRole; readonly listed: boolean },
-			info: BigIntStats | undefined,
-		) => captureHostObjectDependency(item.physical, slash(item.physical), item.role, item.listed, info, hostReads);
-		const resolvedHost = await mapFilesystem(preparedHost, async (entry) => {
-			if (entry.kind === "error") return { physical: entry.item.physical, error: entry.error };
-			if (entry.kind === "private")
-				return { physical: entry.item.physical, fromPrivate: true as const, value: entry.value };
-			if (entry.kind === "direct" || entry.kind === "cached_hit")
-				return { physical: entry.item.physical, fromPrivate: false as const, value: entry.value };
-			if (entry.kind === "cached_miss" && !continuity.allowLocalHostRecapture)
-				return { physical: entry.item.physical, discontinuity: entry.discontinuity };
-			try {
-				if (entry.kind === "miss" && captureSince !== undefined && !objectCache.has(entry.cacheKey)) {
-					const created = captureHost(entry.item, entry.current.entry.info).then((dep) =>
-						dep
-							? { value: dep, info: entry.current.entry.info, chain: entry.current.chain, since: captureSince }
-							: undefined,
-					);
-					objectCache.set(entry.cacheKey, created);
-					const res = await created;
-					return { physical: entry.item.physical, fromPrivate: false as const, value: res && [res.value] };
-				}
-				const dep = await captureHost(entry.item, entry.current.entry.info);
-				return { physical: entry.item.physical, fromPrivate: false as const, value: dep && [dep] };
-			} catch (error) {
-				return { physical: entry.item.physical, error };
-			}
-		});
-		for (const captured of resolvedHost) {
-			if ("error" in captured) {
-				taints.add("trace_incomplete");
-				add(undefined, `capture:${captured.physical}:${errorMessage(captured.error)}`);
-			} else if ("discontinuity" in captured) {
-				taints.add("mutable_input");
-				add(undefined, `mutable:host_discontinuity:${captured.discontinuity}`);
-			} else if (captured.value) {
-				for (const dependency of captured.value) {
-					if (captured.fromPrivate) add(dependency);
-					else addHost(dependency);
-				}
-			} else {
-				taints.add("mutable_input");
-				const shadowedByPrivate = captured.fromPrivate || isPrivateShadowed(captured.physical);
-				add(undefined, `mutable:${shadowedByPrivate ? "private_preimage" : "external_input"}:${captured.physical}`);
-			}
-		}
-	}
+	await resolveSessionHostInputs(hostFacts, [...hostPaths.values()], {
+		session, objectCache, privateBefore, captureSince,
+		allowLocalHostRecapture: continuity.allowLocalHostRecapture,
+		isPrivateShadowed, taints, add, addHost,
+	});
 	const effectDeps = await mapFilesystem(effects.effects, async (effect) => {
 		const physical = session.projection.toPhysical(effect.logicalPath);
 		if (!physical) return { logicalPath: effect.logicalPath, unmapped: true as const };
@@ -7006,21 +7135,9 @@ async function captureDependencies(
 		.map((id) => dependencies.get(id))
 		.filter((dep): dep is DynamicDependency => dep !== undefined);
 	if (hostDeps.length) {
-		if (!continuity.allowLocalHostRecapture && objectCache.size && captureSince !== undefined) {
-			for (const dep of hostDeps) {
-				const resolvedDepPath = path.resolve(dep.path);
-				if ((dep.kind !== "file" && dep.kind !== "directory") || capturedHostChains.has(resolvedDepPath)) continue;
-				const key =
-					dep.kind === "file"
-						? `${dep.role}\0${0}\0${dep.path}`
-						: `input\0${dep.entriesDigest !== undefined ? 1 : 0}\0${dep.path}`;
-				const cached = await objectCache.get(key);
-				if (cached && captureSince <= cached.since && stableEqual(cached.value, dep))
-					capturedHostChains.set(resolvedDepPath, { kind: "object", chain: cached.chain });
-			}
-		}
+		if (!continuity.allowLocalHostRecapture) await backfillSessionHostChains(hostFacts.capturedChains, hostDeps, objectCache, captureSince);
 		const hostProofView = session.hostProof.at(captureSince);
-		if (!hostProofView.seal(hostDeps, (target) => target, undefined, capturedHostChains, false)()) {
+		if (!hostProofView.seal(hostDeps, (target) => target, undefined, hostFacts.capturedChains, false)()) {
 			taints.add("mutable_input");
 			add(undefined, `mutable:host_discontinuity:${hostProofView.reason || "observer_discontinuity"}`);
 			sourceComplete = false;
@@ -7944,212 +8061,6 @@ async function topLevelProcessPrototype(
 		],
 		platformFingerprint,
 	});
-}
-interface NativeEvidenceCache {
-	readonly view: FilesystemReadView;
-	readonly files?: ReadonlyMap<string, BorrowedFileDigest>;
-	readonly deniedPaths: readonly string[];
-	readonly entries: Map<string, Promise<{ readonly items: readonly DynamicDependency[]; readonly executable?: string; readonly clock?: true }>>;
-	readonly probed: Map<string, Promise<ObservedWalkProbe>>;
-}
-function shareNativeRead<T>(entries: Map<string, Promise<T>>, key: string, read: () => Promise<T>): Promise<T> {
-	const prior = entries.get(key);
-	if (prior) return prior;
-	const next = read().catch((error) => {
-		entries.delete(key);
-		throw error;
-	});
-	entries.set(key, next);
-	return next;
-}
-async function captureNativeDependencies(
-	env: Extract<DependencyCaptureEnv, { kind: "native" }>,
-	observations: readonly ExecutionObservation[],
-	runs: readonly DynamicDependencyCertificate[] = [],
-) {
-	const { signal, cache, ephemeralPaths, proof } = env;
-	const { view, files, probed: probedCache, deniedPaths: activeDenied } = cache;
-	const dependencies = new Map<string, DynamicDependency>();
-	const taints = new Set<ProvenanceTaint>([...observations, ...runs].flatMap((part) => part.taints));
-	const incompleteReasons = new Set<string>();
-	const settings = speculativeConfig().processReuse;
-	const add = (dependency: DynamicDependency) => {
-		const key = dynamicDependencyIdentity(dependency);
-		const merged = mergeDynamicDependency(dependencies.get(key), dependency);
-		if (merged === "conflict") incompleteReasons.add(`dependency_changed_during_execution:${key}`);
-		else dependencies.set(key, merged);
-	};
-	const walk = createObservedPathWalker({
-		shortCircuitMissing: true,
-		probeUnvisitedLeaf: true,
-		onAscendDirectory: (popped) =>
-			popped.info
-				? { dep: { kind: "directory", path: popped.path, metadataDigest: filesystemMetadataDigest(popped.info) }, host: true }
-				: undefined,
-		onMissingPath: (missingPath) => (containsAnyFilesystemPath(activeDenied, missingPath) ? missingPath : undefined),
-		probeSegment: (next) => shareNativeRead(probedCache, next, async (): Promise<ObservedWalkProbe> => {
-			if (containsAnyFilesystemPath(activeDenied, next)) return { kind: "denied", target: next };
-			let stat: BigIntStats;
-			try {
-				stat = (await view.statWithPath(next, false)).stat;
-			} catch (error) {
-				if (hasErrorCode(error, "ENOENT")) return { kind: "missing", path: next, repository: next };
-				if (hasErrorCode(error, "ENOTDIR")) return { kind: "enotdir" };
-				throw error;
-			}
-			if (stat.isSymbolicLink())
-				return { kind: "symlink", path: next, repository: next, target: await view.readlink(next), info: stat };
-			return { kind: stat.isDirectory() ? "directory" : stat.isFile() ? "file" : "special", path: next, repository: next, info: stat };
-		}),
-	});
-	await checkObservedMetadataChanges(observations, taints, (r) => incompleteReasons.add(r));
-	for (const port of new Set(observations.flatMap((part) => part.hermeticFixedPorts ?? [])))
-		add({ kind: "free_port", path: `/proc/net/port/${port}`, port });
-	const seenInputs = new Set<string>();
-	const seenImages = new Set<string>();
-	const pending = observations.flatMap((part) => part.paths);
-	const captureOne = async (input: ExecutionObservation["paths"][number], observedPath: string) => {
-		signal?.throwIfAborted();
-		const follow = input.role === "metadata" ? input.followSymlinks : input.followSymlinks !== false;
-		const walked = await walk([input.path, follow, input.role !== "metadata" && input.lookupFailure === "ENOENT"]);
-		if (!walked) throw new Error(`actor_pathname_walk:${input.path}`);
-		if (walked.denied) throw new Error(`actor_denied_input:${walked.denied}`);
-		const items: DynamicDependency[] = walked.links.map((link) => link.dep);
-		const appendRegularFile = async (target: string, statInfo: BigIntStats, role: DependencyRole) => {
-			if (containsAnyFilesystemPath(activeDenied, target)) throw new Error(`actor_denied_input:${target}`);
-			const file = files?.get(target);
-			if (file && sameFilesystemIdentity(statInfo, file.stat)) {
-				items.push({
-					kind: "file", path: target, role, metadataDigest: filesystemMetadataDigest(statInfo),
-					contentDigest: file.content ? contentDigest(file.content) : (`sha256:${file.hash}` as Sha256Digest),
-				});
-			} else {
-				items.push((await captureHostObjectDependency(target, target, role, false, statInfo, view, { signal, maxFileBytes: settings.maxCaptureBytes }))!);
-			}
-		};
-		if (walked.blocked || walked.enotdir) {
-			if (input.role === "metadata" || input.lookupFailure !== "ENOTDIR" || !walked.blocked || !walked.leafInfo)
-				throw new Error(`actor_path_blocked:${input.path}`);
-			if (!walked.leafInfo.isFile()) throw new Error(`actor_special_input:${walked.path}`);
-			const ca = await captureContentAddressedDependency(walked.path, "input", view, settings);
-			if (ca) items.push(ca);
-			else await appendRegularFile(walked.path, walked.leafInfo, "input");
-			return { items };
-		}
-		const resolvedPath = walked.path || observedPath;
-		const ca = await captureContentAddressedDependency(resolvedPath, input.role, view, settings);
-		if (ca) return { items: [...items, ca] };
-		if (walked.leafMissing || !walked.leafInfo) {
-			if (input.role === "metadata") throw new Error(`actor_metadata_changed:${input.path}`);
-			return { items: [...items, { kind: "absence" as const, path: walked.missingPath ?? input.path }] };
-		}
-		if (input.role === "metadata") {
-			const metaPath = (input.path.length > 1 && input.path.endsWith("/")) || input.path.split("/").includes("..") ? resolvedPath : input.path;
-			const item = await captureMetadataDependency(metaPath, metaPath, input.followSymlinks, input.fields, view, walked.leafInfo);
-			if (item.digest !== input.digest) {
-				const fields = input.fields ?? FILESYSTEM_OBSERVATION_FIELDS;
-				const nonAtime = fields.includes("atimeNs") ? fields.filter((f) => f !== "atimeNs") : undefined;
-				if (nonAtime && input.atimeNs !== undefined && walked.leafInfo.atimeNs > input.atimeNs && input.nonAtimeDigest === filesystemObservationDigest(walked.leafInfo, nonAtime)) {
-					return { items: [...items, { ...item, fields: nonAtime, digest: input.nonAtimeDigest }], clock: true as const };
-				}
-				throw new Error(`actor_metadata_changed:${input.path}`);
-			}
-			return { items: [...items, item] };
-		}
-		if (walked.leafSymlink) return { items: [...items, walked.leafSymlink] };
-		if (walked.leafInfo.isDirectory()) {
-			if (containsAnyFilesystemPath(activeDenied, resolvedPath)) throw new Error(`actor_denied_input:${resolvedPath}`);
-			return { items: [...items, (await captureHostObjectDependency(resolvedPath, resolvedPath, input.role, !!input.listed, walked.leafInfo, view, {}))!] };
-		}
-		if (walked.leafInfo.isFile()) {
-			await appendRegularFile(resolvedPath, walked.leafInfo, input.role);
-			return { items, executable: input.role === "executable" ? resolvedPath : undefined };
-		}
-		throw new Error(`actor_special_input:${input.path}`);
-	};
-	while (pending.length) {
-		const relevant: Array<{ input: ExecutionObservation["paths"][number]; dedupKey: string; observedPath: string }> = [];
-		for (const input of pending.splice(0, pending.length)) {
-			signal?.throwIfAborted();
-			const observedPath = path.resolve(input.path);
-			if (containsAnyFilesystemPath(activeDenied, observedPath)) throw new Error(`actor_denied_input:${observedPath}`);
-			if (/^\/proc\/(?:self|thread-self|\d+)\/(?:task\/\d+\/)?(?:cwd|root|fd|map_files)\//.test(input.path) || /^\/dev\/fd\/\d+\//.test(input.path))
-				throw new Error(`actor_unresolved_process_path:${input.path}`);
-			const special = classifyObservedSpecialPath(observedPath, settings);
-			if (special) {
-				if (special !== "ignored") taints.add(special);
-				continue;
-			}
-			const dedupKey = input.role === "metadata"
-				? `m\0${input.path}\0${input.followSymlinks}\0${input.fields?.join(",") ?? ""}\0${input.digest}`
-				: `p\0${input.path}\0${input.role}\0${input.followSymlinks !== false ? 1 : 0}\0${Boolean(input.listed)}\0${input.lookupFailure ?? ""}`;
-			if (seenInputs.has(dedupKey)) continue;
-			seenInputs.add(dedupKey);
-			relevant.push({ input, dedupKey, observedPath });
-		}
-		const captured = await mapFilesystem(relevant, ({ input, dedupKey, observedPath }) =>
-			shareNativeRead(cache.entries, dedupKey, () => captureOne(input, observedPath)), signal);
-		const newExecutables: string[] = [];
-		for (const res of captured) {
-			if (res.clock) taints.add("clock");
-			for (const item of res.items) add(item);
-			if (res.executable && seenImages.size < settings.interpreterImages && !seenImages.has(res.executable)) {
-				seenImages.add(res.executable);
-				newExecutables.push(res.executable);
-			}
-		}
-		if (newExecutables.length) {
-			for (const interpreter of await mapFilesystem(newExecutables, (physical) => imageInterpreter(physical), signal))
-				if (interpreter?.startsWith("/")) pending.push({ path: interpreter, role: "executable" });
-		}
-	}
-	for (const lock of observations.flatMap((part) => part.locks ?? [])) {
-		signal?.throwIfAborted();
-		const lockPath = path.resolve(lock.path);
-		if (containsAnyFilesystemPath(activeDenied, lockPath)) throw new Error(`actor_denied_input:${lockPath}`);
-		const walked = await walk([lock.path, true, false]);
-		if (!walked || walked.blocked || walked.enotdir) throw new Error(`actor_pathname_walk:${lock.path}`);
-		if (walked.denied) throw new Error(`actor_denied_input:${walked.denied}`);
-		for (const link of walked.links) add(link.dep);
-		const target = walked.path || lockPath;
-		if (containsAnyFilesystemPath(activeDenied, target)) throw new Error(`actor_denied_input:${target}`);
-		if (walked.leafMissing || !walked.leafInfo?.isFile()) throw new Error(`actor_lock_target_changed:${target}`);
-		add({ kind: "lock", path: target, exclusive: lock.exclusive });
-	}
-	if (runs.length) {
-		const extraDeps = new Map<string, DynamicDependency>();
-		for (const run of runs) {
-			for (const dep of run.dependencies) {
-				const key = dynamicDependencyIdentity(dep);
-				const next = mergeDynamicDependency(dependencies.get(key), dep);
-				if (next === "conflict") incompleteReasons.add(`dependency_changed_during_execution:${key}`);
-				else {
-					dependencies.set(key, next);
-					extraDeps.set(key, next);
-				}
-			}
-		}
-		if (!incompleteReasons.size && extraDeps.size) {
-			const recheck = await validateDynamicDependencyCertificate(
-				{ complete: true, dependencies: [...extraDeps.values()], taints: [] },
-				{ signal, readView: view, failFast: true },
-			);
-			if (recheck.status !== "valid") incompleteReasons.add("replayed_dependency_stale");
-		}
-	}
-	const finalDependencies = Object.freeze([...dependencies.values()]);
-	const complete = observations.every((p) => p.complete) && runs.every((r) => r.complete) && incompleteReasons.size === 0;
-	const validateProof = complete ? proof.seal(finalDependencies, (target) => target, ephemeralPaths) : undefined;
-	if (validateProof && !validateProof()) incompleteReasons.add("host_discontinuity");
-	const finalComplete = complete && incompleteReasons.size === 0;
-	return {
-		complete: finalComplete,
-		sourceComplete: finalComplete,
-		dependencies: finalDependencies,
-		taints: Object.freeze([...taints].sort()),
-		incompleteReasons: [...incompleteReasons],
-		validateProof: finalComplete ? validateProof : undefined,
-	};
 }
 function actorReplayProducer(producer: ProcessProducerProof, deniedPaths: readonly string[]) {
 	if (

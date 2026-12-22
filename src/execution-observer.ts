@@ -354,7 +354,8 @@ type StatObservation = {
 	readonly nonAtimeDigest?: Sha256Digest;
 	readonly relatimeArmed?: boolean;
 };
-function isSelfRelatimeAdvance(
+const RELATIME_DAY_NS = 86_400_000_000_000n;
+export function isSelfRelatimeAdvance(
 	before: Pick<StatObservation, "atimeNs" | "nonAtimeDigest">,
 	after: Pick<StatObservation, "atimeNs" | "nonAtimeDigest">,
 	selfOpened: boolean,
@@ -366,7 +367,7 @@ function isSelfRelatimeAdvance(
 		after.atimeNs !== undefined &&
 		after.atimeNs > before.atimeNs &&
 		// Linux fs/inode.c relatime_need_update(): updates atime if atime <= mtime/ctime (selfOpened) or >= 24h old.
-		(selfOpened || after.atimeNs - before.atimeNs >= 86_400_000_000_000n)
+		(selfOpened || after.atimeNs - before.atimeNs >= RELATIME_DAY_NS)
 	);
 }
 const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
