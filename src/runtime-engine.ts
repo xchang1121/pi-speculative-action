@@ -448,21 +448,18 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 	private capacityLimit() {
 		return this.hooks.settings().maxConcurrentActions ?? speculativeConfig().runtime.maxConcurrentActions;
 	}
-	private atCapacity() {
-		return this.running.size >= this.capacityLimit();
-	}
-	private reclaimCapacity(detached?: boolean) {
+	private reclaimCapacity(detached?: boolean, abort = true) {
+		const need = this.running.size - this.capacityLimit() + this.capacityWaiters.size + 1;
+		if (need <= 0 || detached) return need <= 0;
 		const draining: Entry<Output>[] = [], rejected: Entry<Output>[] = [], idle: Entry<Output>[] = [];
 		for (const entry of this.running) {
-			if (this.hasActiveLeases(entry)) continue;
 			if (entry.controller.signal.aborted) draining.push(entry);
-			else if (entry.outcome?.status === "failed") rejected.push(entry);
-			else if (!detached) idle.push(entry);
+			else if (!this.hasActiveLeases(entry)) (entry.outcome?.status === "failed" ? rejected : idle).push(entry);
 		}
-		const need = this.running.size - this.capacityLimit() + 1;
 		const victims = [...draining, ...rejected, ...idle].slice(0, need);
-		for (const victim of victims) victim.controller.abort(new ExecutionRetired());
-		return victims.length > 0;
+		if (victims.length < need) return false;
+		if (abort) for (const victim of victims) victim.controller.abort(new ExecutionRetired());
+		return true;
 	}
 	private nextID() {
 		return "run-" + ++this.sequence;
@@ -1262,7 +1259,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					if (!key) return { status: "rejected", reason: "action_not_keyable" };
 					let base: Entry<Output> | undefined;
 					if (parent) {
-						if (!parent.settled && this.atCapacity())
+						if (!parent.settled && !this.reclaimCapacity(options.detached, false))
 							return { status: "rejected", reason: "concurrency_limit" };
 						const ready = await waitForCompletion(parent.completion, admission);
 						admission.throwIfAborted();
@@ -1345,7 +1342,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 								admitted = undefined;
 								continue prepare;
 							}
-							if (!this.atCapacity()) {
+							if (this.running.size + (options.detached ? this.capacityWaiters.size : 0) < this.capacityLimit()) {
 								entry = this.makeEntry(call, key, route, id);
 								this.link(entry, base);
 								this.pool.insert(entry);
@@ -1354,7 +1351,6 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 							}
 							if (capacity.signal.aborted || !this.reclaimCapacity(options.detached))
 								return { status: "rejected", reason: "concurrency_limit" };
-							if (!this.atCapacity()) continue;
 							const slot = Promise.withResolvers<void>();
 							this.capacityWaiters.add(slot.resolve);
 							try {

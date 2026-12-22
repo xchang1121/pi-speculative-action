@@ -1238,6 +1238,8 @@ expect(await session.speculate({ tool: "bash", input: { command: "empty" } }).co
 		expect(await stale.completion).toMatchObject({ status: "rejected", reason: "process_provenance_indeterminate" });
 		expect(await session.speculate({ tool: "bash", input: { command: "stale" } }).completion).toMatchObject({ status: "rejected", reason: "process_provenance_indeterminate" });
 		expect(partialSignal?.aborted).toBe(false);
+		expect(await session.speculate({ tool: "bash", input: { command: "bg" } }, { detached: true }).completion).toMatchObject({ status: "rejected", reason: "concurrency_limit" });
+		expect(partialSignal?.aborted).toBe(false);
 		const fresh = session.speculate({ tool: "bash", input: { command: "fresh" } });
 		expect(await fresh.completion).toMatchObject({ status: "completed", output: "fresh" });
 		expect(partialSignal?.aborted).toBe(true);
@@ -1247,5 +1249,41 @@ expect(await session.speculate({ tool: "bash", input: { command: "empty" } }).co
 		emptyGate.release();
 		slotGate.release();
 		await session.close();
+	}
+	// Concurrent foreground callers reclaim distinct detached slots in parallel without detached callers stealing draining slots.
+	const gates = { d1: gated(), d2: gated(), drain1: gated(), drain2: gated() };
+	const abortedDetached: string[] = [];
+	const s2 = new LocalExecutionSession<string>({
+		settings: () => ({ maxConcurrentActions: 2, resourceCacheMaxEntries: 16, resourceCacheMaxBytes: 1 << 20 }),
+		key: async (c) => PI_ACTION_SEMANTICS.buildKey(c.tool, c.input, dir, "memory", { fingerprint: exclusive.fingerprint }),
+		route: async () => exclusive, authorize: async () => ({ ok: true }), capture: async () => undefined, native: async (c) => String(c.input.command),
+		fork: async (c, _k, _r, _id, sig, res) => {
+			const cmd = String(c.input.command);
+			if (cmd === "d1" || cmd === "d2") {
+				const gate = cmd === "d1" ? gates.d1 : gates.d2;
+				const drain = cmd === "d1" ? gates.drain1 : gates.drain2;
+				res.onExternalReleased?.(drain.wait());
+				sig.addEventListener("abort", () => abortedDetached.push(cmd), { once: true });
+				await Promise.race([gate.wait(), aborted(sig, gate)]);
+				if (sig.aborted) await drain.wait();
+				sig.throwIfAborted();
+			}
+			return capturedText(cmd, async () => cmd);
+		},
+	});
+	try {
+		s2.speculate({ tool: "bash", input: { command: "d1" } }, { detached: true });
+		s2.speculate({ tool: "bash", input: { command: "d2" } }, { detached: true });
+		await Promise.all([gates.d1.entered, gates.d2.entered]);
+		const f1 = s2.speculate({ tool: "bash", input: { command: "f1" } });
+		const f2 = s2.speculate({ tool: "bash", input: { command: "f2" } });
+		await expect.poll(() => abortedDetached).toEqual(["d1", "d2"]);
+		gates.drain1.release();
+		expect(await s2.speculate({ tool: "bash", input: { command: "d3" } }, { detached: true }).completion).toMatchObject({ status: "rejected", reason: "concurrency_limit" });
+		gates.drain2.release();
+		expect(await Promise.all([f1.completion, f2.completion])).toMatchObject([{ status: "completed", output: "f1" }, { status: "completed", output: "f2" }]);
+	} finally {
+		for (const g of Object.values(gates)) g.release();
+		await s2.close();
 	}
 });
