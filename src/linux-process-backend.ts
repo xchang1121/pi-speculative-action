@@ -2284,10 +2284,10 @@ export class LinuxProcessReuseBackend {
 			const admission = this.delivery(session, ready);
 			let accepted = false;
 			try {
-				if (request) this.trackReplayedCommandConsumer(keys.commandKey, session);
+				this.trackReplayedCommandConsumer(keys.commandKey, session);
 				const replay = this.prepareReplay(plan, projection, { acquired: reserved });
 				let changes: SandboxWorkspaceChange[] = [];
-				if (request && replay.hasEffects) {
+				if (replay.hasEffects) {
 					const contents = new ContentChunkPool(this.store);
 					session.release = contents.retain();
 					changes = await replay.changes(contents);
@@ -2297,10 +2297,8 @@ export class LinuxProcessReuseBackend {
 				const { proof, validate } = plan;
 				const valid = () => session.incompleteReasons.size === 0 && validate();
 				if (!proof || mountsChanged(session) || !valid()) return;
-				if (request) {
-					plan.proof = undefined;
-					session.admission = { kind: "verified", proof, valid };
-				}
+				plan.proof = undefined;
+				session.admission = { kind: "verified", proof, valid };
 				recordProcessDependency(session, replay.computation);
 				this.add(session, request ? "wholeCommandRequests" : "requests");
 				this.recordHit(session, reserved, replay.observedMs, !!request);
