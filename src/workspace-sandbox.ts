@@ -1953,6 +1953,7 @@ async function readThinkfsBaselineFile(
 function createWorkspaceObservation(
 	data: SandboxWorkspaceObservation,
 	sourceChanges: (options?: { readonly includeExcluded?: boolean; readonly afterEpoch?: number }) => ResourceChangeSet,
+	initialBoundary: number,
 	contents?: ContentChunkPool,
 	inputs?: ResourceObjectInputs,
 ): WorkspaceObservation {
@@ -2093,7 +2094,7 @@ function createWorkspaceObservation(
 		transactions: {
 			begin: async (options) => {
 				if (!disposal) {
-					const driver = await (transactionDriver ??= createWorkspaceTransactionDriver(workspace));
+					const driver = await (transactionDriver ??= createWorkspaceTransactionDriver(workspace, initialBoundary));
 					if (!disposal) return driver.begin(options);
 				}
 				await disposal;
@@ -2218,14 +2219,7 @@ async function captureSandboxStructure(
 				view,
 			}));
 	signal?.throwIfAborted();
-	if (fence) {
-		const clock = await openWorkspaceChangeClock(data);
-		try {
-			await advanceWorkspaceChangeClock(clock, snapshot);
-		} finally {
-			await clock.handle.close();
-		}
-	}
+	if (fence) await fenceWorkspace(data, structureBoundary(snapshot));
 	return snapshot;
 }
 async function openWorkspaceChangeClock({
@@ -2256,18 +2250,24 @@ async function openWorkspaceChangeClock({
 		throw error;
 	}
 }
-async function advanceWorkspaceChangeClock(
-	clock: Awaited<ReturnType<typeof openWorkspaceChangeClock>> | undefined,
-	snapshot: WorkspaceStructureSnapshot,
-	knownBoundary?: number,
-): Promise<void> {
-	let boundary = knownBoundary ?? Number.NEGATIVE_INFINITY;
-	if (knownBoundary === undefined) {
-		for (const entry of snapshot.entries.values()) boundary = Math.max(boundary, entry.changeTimeMs);
+function mountedClock(overlay: MountedLiveOverlay): SandboxWorkspaceObservation["clock"] {
+	return overlay.driver === "thinkfs"
+		? { path: overlay.sharedDir, links: 0, roots: [overlay.sharedDir, path.join(overlay.sharedDir, "data")] }
+		: { path: overlay.upperRoot, links: 0, roots: [overlay.upperRoot, overlay.workRoot] };
+}
+function structureBoundary(snapshot: WorkspaceStructureSnapshot) {
+	let max = Number.NEGATIVE_INFINITY;
+	for (const entry of snapshot.entries.values()) max = Math.max(max, entry.changeTimeMs);
+	if (!Number.isFinite(max)) throw new Error("workspace change clock boundary is unavailable");
+	return max;
+}
+async function fenceWorkspace(data: Pick<SandboxWorkspaceObservation, "sandboxRoot" | "clock">, boundary: number) {
+	const clock = await openWorkspaceChangeClock(data);
+	try {
+		await advanceFilesystemClock(clock.handle, boundary, clock.identity);
+	} finally {
+		await clock.handle.close();
 	}
-	if (!Number.isFinite(boundary)) throw new Error("workspace change clock boundary is unavailable");
-	if (!clock) throw new Error("workspace transaction clock is unavailable");
-	await advanceFilesystemClock(clock.handle, boundary, clock.identity);
 }
 export interface SandboxWorkspaceBranchOptions extends WorkspaceSandboxOptions {
 	readonly cwd: string;
@@ -2287,7 +2287,6 @@ export interface SandboxWorkspaceBranchOptions extends WorkspaceSandboxOptions {
 export interface PrepareSandboxWorkspaceOptions extends WorkspaceSandboxOptions {
 	readonly signal?: AbortSignal;
 }
-type PrivateSandboxWorkspace = Awaited<ReturnType<WorkspaceSandboxService["createPrivateSandboxWorkspace"]>>;
 interface StructureTransitions {
 	readonly paths: readonly string[];
 	readonly directories: ReadonlySet<string>;
@@ -4544,23 +4543,16 @@ export class WorkspaceSandboxService {
 				true,
 			)();
 		}
-		const clock =
-			base.overlay.driver === "thinkfs"
-				? { path: base.overlay.sharedDir, links: 0 as const, roots: [base.overlay.sharedDir, path.join(base.overlay.sharedDir, "data")] }
-				: { path: base.overlay.upperRoot, links: 0 as const, roots: [base.overlay.upperRoot, base.overlay.workRoot] };
-		const clockHandle = await openWorkspaceChangeClock({ sandboxRoot: base.overlay.root, clock });
-		try {
-			await advanceWorkspaceChangeClock(clockHandle, initialStructure);
-		} finally {
-			await clockHandle.handle.close();
-		}
+		const clock = mountedClock(base.overlay);
+		const boundary = structureBoundary(initialStructure);
+		await fenceWorkspace({ sandboxRoot: base.overlay.root, clock }, boundary);
 		return {
 			root: base.root,
 			processRoot: base.processRoot,
 			overlay: base.overlay,
 			overlayRootStat: base.overlayRootStat,
 			metadata,
-			initialStructure,
+			initialStructure, clock, boundary,
 		};
 	}
 	private isLiveBaselineClean(
@@ -5701,12 +5693,14 @@ export class WorkspaceSandboxService {
 			await release?.();
 		});
 	}
-	private async createPrivateSandboxWorkspace(
+	private async withPrivateWorkspace<T>(
 		cwd: string,
 		driver: QualifiedWorkspaceSandboxDriver["driver"],
 		options: WorkspaceSandboxOptions,
+		run: (workspace: WorkspaceObservation) => Promise<T>,
+		checkpoint?: WorkspaceCheckpoint,
 		processDirectories?: WorkspaceDirectoryReads,
-	) {
+	): Promise<T> {
 		const sourceRoot = path.resolve(cwd);
 		options.signal?.throwIfAborted();
 		const configured = speculativeConfig().filesystem;
@@ -5721,6 +5715,7 @@ export class WorkspaceSandboxService {
 				)
 			: undefined;
 		if (priorOversize) throw priorOversize;
+		await using borrowed = checkpoint ? new LeaseScope() : undefined;
 		const leases = new LeaseScope();
 		const pins: Awaited<ReturnType<typeof pinFilesystemObject>>[] = [];
 		const pinObject = async (target: string) => {
@@ -6087,8 +6082,7 @@ export class WorkspaceSandboxService {
 			let overlayRootStat: BigIntStats | undefined;
 			let metadata: Awaited<ReturnType<typeof preserveLiveOverlayMetadata>> | Awaited<ReturnType<typeof preserveSnapshotMetadata>>;
 			let initialStructure: WorkspaceStructureSnapshot | undefined;
-			let clock: { readonly path: string; readonly links: 0 | 1; readonly roots: string[] };
-			let sourceChanges: (options?: { readonly includeExcluded?: boolean; readonly afterEpoch?: number }) => ResourceChangeSet;
+			let clock: SandboxWorkspaceObservation["clock"];
 			if (readyLive) {
 				processRoot = readyLive.processRoot;
 				overlay = readyLive.overlay;
@@ -6096,11 +6090,7 @@ export class WorkspaceSandboxService {
 				overlayRootStat = readyLive.overlayRootStat;
 				metadata = readyLive.metadata;
 				initialStructure = readyLive.initialStructure;
-				clock =
-					overlay.driver === "thinkfs"
-						? { path: overlay.sharedDir, links: 0 as const, roots: [overlay.sharedDir, path.join(overlay.sharedDir, "data")] }
-						: { path: overlay.upperRoot, links: 0 as const, roots: [overlay.upperRoot, overlay.workRoot] };
-				sourceChanges = (opts) => versions.changesSince(branchCursor ?? cursor, opts);
+				clock = readyLive.clock;
 				if (!nextDirectories && reuseWatcher && activeBaseline)
 					setImmediate(() => this.warmBaselineMounts(sourceRoot, watchKey));
 			} else {
@@ -6157,21 +6147,10 @@ export class WorkspaceSandboxService {
 					!live || thinkfsFallback,
 				);
 				options.signal?.throwIfAborted();
-				clock = overlay
-					? overlay.driver === "thinkfs"
-						? { path: overlay.sharedDir, links: 0 as const, roots: [overlay.sharedDir, path.join(overlay.sharedDir, "data")] }
-						: {
-								path: overlay.upperRoot,
-								links: 0 as const,
-								roots: [overlay.upperRoot, overlay.workRoot],
-							}
-					: {
-							path: path.join(processRoot, "workspace-transaction.clock"),
-							links: 1 as const,
-							roots: [sandboxRoot, processRoot],
-						};
+				clock = overlay ? mountedClock(overlay) : {
+					path: path.join(processRoot, "workspace-transaction.clock"), links: 1, roots: [sandboxRoot, processRoot],
+				};
 				const storage = { sandboxRoot, clock, liveLower: live };
-				sourceChanges = (opts) => versions.changesSince(branchCursor ?? cursor, opts);
 				if (
 					!live &&
 					process.platform === "linux" &&
@@ -6185,16 +6164,8 @@ export class WorkspaceSandboxService {
 						metadata.pinnedByResource,
 					);
 				}
-				if (initialStructure) {
-					const clockHandle = await openWorkspaceChangeClock(storage);
-					try {
-						await advanceWorkspaceChangeClock(clockHandle, initialStructure);
-					} finally {
-						await clockHandle.handle.close();
-					}
-				}
 				if (!initialStructure) {
-					initialStructure = await captureSandboxStructure(storage, true, options.signal, sharedView);
+					initialStructure = await captureSandboxStructure(storage, false, options.signal, sharedView);
 					await sharedView?.verify();
 				}
 				if (sharedView) {
@@ -6202,9 +6173,9 @@ export class WorkspaceSandboxService {
 					sharedView = undefined;
 				}
 			}
-			const storage = { sandboxRoot, clock };
+			const sourceChanges: WorkspaceObservation["sourceChanges"] = (opts) => versions.changesSince(branchCursor ?? cursor, opts);
 			const data: SandboxWorkspaceObservation = {
-				...storage,
+				sandboxRoot, clock,
 				id: randomUUID(),
 				sourceRoot,
 				processRoot,
@@ -6234,7 +6205,15 @@ export class WorkspaceSandboxService {
 				sourceDevice: original.get("")!.dev,
 				hints: sourceChanges(),
 			};
-			const workspace = leases.adopt(createWorkspaceObservation(data, sourceChanges, contents, options.inputs), (obs) =>
+			// Keep the workspace private until the initial tree and all materialized inputs share a proven boundary.
+			const initial = readyLive?.boundary ?? structureBoundary(initialStructure);
+			if (!readyLive) await fenceWorkspace(data, initial);
+			const written = checkpoint
+				? await this.materializeCheckpoint({ ...data, contents, pinObject }, checkpoint, borrowed!)
+				: Number.NEGATIVE_INFINITY;
+			const boundary = Math.max(initial, written);
+			if (Number.isFinite(written)) await fenceWorkspace(data, boundary);
+			const workspace = leases.adopt(createWorkspaceObservation(data, sourceChanges, boundary, contents, options.inputs), (obs) =>
 				obs.transactions.dispose(),
 			);
 			let state: { kind: "covered" | "directories" | "full" } = { kind: "covered" };
@@ -6268,44 +6247,25 @@ export class WorkspaceSandboxService {
 						: ({ kind: "directories", directories: new Map(nextDirectories) } as const);
 				},
 			} : undefined;
-			return {
+			return await run({
 				...workspace,
 				...(activeBaseline ? { baselineId: activeBaseline.id } : {}),
-				dispose,
-				pinObject,
 				processCoverage,
-			};
-		} catch (error) {
+			});
+		} finally {
 			await dispose();
-			throw error;
 		}
 	}
 	private assertOpen(): void {
 		if (this.lifetime.sealed) throw new Error("Workspace sandbox service is disposed");
 	}
-	private async withPrivateWorkspace<T>(
-		cwd: string,
-		driver: QualifiedWorkspaceSandboxDriver["driver"],
-		overlayOptions: WorkspaceSandboxOptions,
-		run: (workspace: PrivateSandboxWorkspace) => Promise<T>,
-		checkpoint?: WorkspaceCheckpoint,
-		processDirectories?: WorkspaceDirectoryReads,
-	): Promise<T> {
-		await using borrowed = checkpoint ? new LeaseScope() : undefined;
-		const workspace = await this.createPrivateSandboxWorkspace(cwd, driver, overlayOptions, processDirectories);
-		try {
-			if (checkpoint) await this.materializeCheckpoint(workspace, checkpoint, borrowed!);
-			return await run(workspace);
-		} finally {
-			await workspace.dispose();
-		}
-	}
 	private async materializeCheckpoint(
-		workspace: PrivateSandboxWorkspace,
+		workspace: SandboxWorkspaceObservation & { readonly contents?: ContentChunkPool; readonly pinObject: (target: string) => Promise<BigIntStats> },
 		checkpoint: WorkspaceCheckpoint,
 		borrowed: LeaseScope,
-	): Promise<void> {
+	): Promise<number> {
 		await using view = FilesystemReadView.ambient();
+		let through = Number.NEGATIVE_INFINITY;
 		// Pin the lineage actually being read. A concurrent commit may sever its parent links.
 		const lineage: WorkspaceCheckpoint[] = [];
 		const pools = new Set<ContentChunkPool>();
@@ -6454,6 +6414,7 @@ export class WorkspaceSandboxService {
 					}
 					identity = verified.stat;
 				}
+				through = Math.max(through, statMilliseconds(identity, "ctime"));
 				workspace.baselineFrontier.set(normalized, {
 					content: change.after,
 					mode: process.platform === "win32" ? 0 : Number(identity.mode & 511n),
@@ -6461,6 +6422,7 @@ export class WorkspaceSandboxService {
 				});
 			});
 		}
+		return through;
 	}
 }
 function retainPools(pools: Iterable<ContentChunkPool>): () => Promise<void> {
@@ -8636,6 +8598,7 @@ function synthesizeInitialSandboxStructure(
 }
 async function createWorkspaceTransactionDriver(
 	workspace: ReturnType<typeof createWorkspaceObservation>,
+	initialBoundary: number,
 ): Promise<WorkspaceTransactionDriver> {
 	// Each interval borrows the domain's original versions. Its writer later attributes overlapping changes.
 	type VerifiedFileCapture = Awaited<ReturnType<typeof captureFileContent>>;
@@ -8880,8 +8843,8 @@ async function createWorkspaceTransactionDriver(
 		});
 		return snapshot && (snapshot.complete || last) ? snapshot : captureStructure(attempt + 1);
 	};
-	let boundarySnapshot: WorkspaceStructureSnapshot | undefined;
-	let boundaryMaxChangeTimeMs = Number.NEGATIVE_INFINITY;
+	let boundarySnapshot: WorkspaceStructureSnapshot | undefined = workspace.initialStructure;
+	let boundaryMaxChangeTimeMs = initialBoundary;
 	const snapshotMaxChangeTimeMs = (snapshot: WorkspaceStructureSnapshot): number => {
 		if (boundarySnapshot && snapshot.entries === boundarySnapshot.entries) return boundaryMaxChangeTimeMs;
 		const diffKeys =
@@ -8903,10 +8866,8 @@ async function createWorkspaceTransactionDriver(
 				return (boundaryMaxChangeTimeMs = nextMax);
 			}
 		}
-		let max = Number.NEGATIVE_INFINITY;
-		for (const entry of snapshot.entries.values()) if (entry.changeTimeMs > max) max = entry.changeTimeMs;
 		boundarySnapshot = snapshot;
-		return (boundaryMaxChangeTimeMs = max);
+		return (boundaryMaxChangeTimeMs = structureBoundary(snapshot));
 	};
 	let initialBaselineBytes = 0;
 	for (const [resource, state] of workspace.baselineFrontier) {
@@ -8920,31 +8881,47 @@ async function createWorkspaceTransactionDriver(
 		unresolvedCount: 0,
 		capturedBytes: initialBaselineBytes,
 	};
-	let fencedMode: "none" | "lazy" | "eager" = versions.snapshot.complete && !workspace.liveLower ? "eager" : "none";
 	const active = new Set<Capture>();
 	const lock = new RuntimeLifecycleLane();
 	let poisonReason = versions.snapshot.complete ? undefined : "workspace_structure_limit";
 	let clock: Awaited<ReturnType<typeof openWorkspaceChangeClock>> | undefined;
-	const retain = (snapshot: WorkspaceStructureSnapshot, capture = true) =>
-		captureWorkspaceContent(
+	const advance = (snapshot: WorkspaceStructureSnapshot) => {
+		if (!clock) throw new Error("workspace transaction clock is unavailable");
+		return advanceFilesystemClock(clock.handle, snapshotMaxChangeTimeMs(snapshot), clock.identity);
+	};
+	const retain = async (snapshot: WorkspaceStructureSnapshot, eager: boolean) => {
+		let readFiles = false;
+		versions = await captureWorkspaceContent(
 			snapshot,
 			versions,
-			async (resource, entry) => (capture ? (await captureVerifiedFile(resource, entry, true))?.file : undefined),
+			async (resource, entry) => {
+				readFiles = true;
+				return (await captureVerifiedFile(resource, entry, true))?.file;
+			},
 			{
 				maxBytes: speculativeConfig().filesystem.maxTreeBytes,
+				maxFileBytes: workspace.contents?.limits.maxLogicalBytes ?? speculativeConfig().filesystem.maxTreeBytes,
 				memory: workspace.contents ? true : undefined,
 				required: true,
-				lazy: !capture,
+				lazy: !eager,
 				baseline: workspace.initialStructure,
 				baselineMemory: (resource) => contentMemory(workspace.baselineFrontier.get(resource)?.content),
 				reuse: (resource, entry) => {
 					const prev = versions.files.get(resource);
-					return prev && sameStructureEntry(entry, versions.snapshot.entries.get(resource), "change")
-						? prev
-						: undefined;
+					if (prev && sameStructureEntry(entry, versions.snapshot.entries.get(resource), "change")) return prev;
+					if (!initialFenced || versions.snapshot !== workspace.initialStructure) return;
+					const inherited = workspace.baselineFrontier.get(resource);
+					if (!inherited?.identity || inherited.content.byteLength !== entry.size) return;
+					// captureWorkspaceContent validates the exact object, link count, change digest and byte budget.
+					return {
+						content: inherited.content, stat: inherited.identity, bytesRead: inherited.content.byteLength,
+						hash: digestOf(inherited.content).slice("sha256:".length), realPath: path.resolve(sandboxRoot, resource),
+					};
 				},
 			},
 		);
+		return readFiles;
+	};
 	const isUntouchedThinkfsBaseline = (snapshot: WorkspaceStructureSnapshot | undefined, resource: string): boolean =>
 		Boolean(
 			workspace.thinkfsBaseline &&
@@ -8997,6 +8974,8 @@ async function createWorkspaceTransactionDriver(
 			poisonReason = `workspace_transaction_clock:${errorMessage(error)}`;
 		}
 	}
+	const initialFenced = versions.snapshot.complete && !!clock && clock.identity.ctimeMs > initialBoundary;
+	let fencedMode: "none" | "lazy" | "eager" = initialFenced ? "eager" : "none";
 	let disposed = false;
 	const overlayDev = workspace.overlay ? BigInt(workspace.overlay.device) : undefined;
 	const createCaptureHandle = (capture: Capture, start: BoundaryResult | undefined, beginAt: number): WorkspaceTransactionCapture => {
@@ -9954,7 +9933,7 @@ async function createWorkspaceTransactionDriver(
 			const racing = collectStructureTransitions(earlier, later).paths;
 			collectStructureTransitions(versions.snapshot, later);
 			fencedMode = "none";
-			versions = await retain(later, false);
+			await retain(later, false);
 			return { versions, racing, startedAt, fenced: false };
 		};
 		try {
@@ -9964,7 +9943,7 @@ async function createWorkspaceTransactionDriver(
 				const fencedSatisfied = eager ? fencedMode === "eager" : fencedMode !== "none";
 				if (fencedSatisfied && sameWorkspaceChangeSnapshot(current, versions.snapshot))
 					return { versions, racing: [], startedAt: currentAt, fenced: true };
-				await advanceWorkspaceChangeClock(clock, current, snapshotMaxChangeTimeMs(current));
+				await advance(current);
 				const checkpointAt = Date.now();
 				const checkpoint = await captureStructure();
 				if (!sameWorkspaceChangeSnapshot(current, checkpoint)) {
@@ -9973,8 +9952,8 @@ async function createWorkspaceTransactionDriver(
 				}
 				collectStructureTransitions(versions.snapshot, checkpoint);
 				fencedMode = "none";
-				versions = await retain(checkpoint, eager);
-				if (eager) {
+				const readFiles = await retain(checkpoint, eager);
+				if (readFiles) {
 					const verified = await captureStructure();
 					if (!sameWorkspaceChangeSnapshot(checkpoint, verified)) {
 						if (overlapped) return await settleOverlapped(checkpoint, verified, checkpointAt);
@@ -9990,7 +9969,7 @@ async function createWorkspaceTransactionDriver(
 			// A still-moving start keeps its racing names unread until their writers can prove ownership.
 			const fallbackAt = Date.now();
 			const current = await captureStructure();
-			await advanceWorkspaceChangeClock(clock, current, snapshotMaxChangeTimeMs(current));
+			await advance(current);
 			return await settleOverlapped(current, await captureStructure(), fallbackAt);
 		}
 	}
