@@ -1148,6 +1148,27 @@ test.skipIf(process.platform !== "linux")(
 	},
 );
 
+test("retention starts at completion and an admitted binding survives until release", async () => {
+	await using store = disposable(new ProvenanceCertificateStore(await directories.create()));
+	await using registry = disposable(new ProcessHandoffRegistry<string>(store, 1024 * 1024));
+	registry.configure(1);
+	const scope = { sessionID: "s", turnID: "t" };
+	const { weakKey: key, prototype: { executablePath } } = PROCESS_CERTIFICATE;
+	const root = registry.begin({ key, scope }, { executablePath, ownership: new ProcessHandoffOwnership() });
+	const observe = () => registry.observe(sha256Digest("other"), executablePath, scope, "other", 0);
+	const other = observe()!;
+	expect(await registry.publish(key, root, PROCESS_CERTIFICATE)).toBe(true);
+	expect(other.available).toBe(false);
+	const binding = registry.bind(key, root, "root")!;
+	expect(() => registry.borrowBinding(binding, { ...scope, sessionID: "different" })).toThrow();
+	{
+		using active = registry.borrowBinding(binding, scope);
+		expect(observe()).toBeUndefined();
+		expect(registry.resolveBinding(active.binding, scope)).toBe("root");
+	}
+	expect(observe()?.available).toBe(true);
+	expect(binding.available).toBe(false);
+});
 test("a process starting during a history miss is discovered before new work is reserved", async () => {
 	await using store = disposable(new ProvenanceCertificateStore(await directories.create()));
 	await using registry = disposable(new ProcessHandoffRegistry(store, 1024 * 1024));

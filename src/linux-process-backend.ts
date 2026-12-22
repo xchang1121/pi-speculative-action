@@ -1433,6 +1433,9 @@ export class LinuxProcessReuseBackend {
 			if (--this.flushDemands === 0) this.publicationDemand = new AbortController();
 		}
 	}
+	borrowBinding(binding: ProcessExecutionBinding | undefined, scope?: ExecutionScope) {
+		return binding && this.handoffs.borrowBinding(binding, scope);
+	}
 	/** The issued operation owns its launch context independently of the enclosing tool's implementation. */
 	bindingAvailable(binding: ProcessExecutionBinding): boolean {
 		if (!binding.available) return false;

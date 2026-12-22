@@ -384,7 +384,8 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 					else workspaceSandbox.prewarm(cwd);
 				},
 				execute: async (context) => {
-					const operation = operationFor(context.action);
+					using lease = backend.borrowBinding(operationFor(context.action), context.executionScope);
+					const operation = lease?.binding;
 					const invocation = operation ?? processInvocation(context.action.executionContext);
 					if (!invocation) throw new Error("execution action has no process invocation");
 					const sourceRoot = path.resolve(context.cwd);

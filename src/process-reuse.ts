@@ -1948,6 +1948,7 @@ export class ProcessHandoffRegistry<Invocation = never> {
 	private readonly invocations = new WeakMap<
 		ProcessExecutionBinding,
 		{
+			readonly record: HandoffRecord;
 			readonly value: Invocation;
 			readonly bytes: number;
 			executionMs: number;
@@ -2037,7 +2038,7 @@ export class ProcessHandoffRegistry<Invocation = never> {
 				return owner.deref()?.has(this) ?? false;
 			},
 		});
-		this.invocations.set(binding, { value, bytes, executionMs });
+		this.invocations.set(binding, { record, value, bytes, executionMs });
 		record.binding = binding;
 		this.retainedBytes += bytes;
 		this.trim();
@@ -2249,7 +2250,6 @@ export class ProcessHandoffRegistry<Invocation = never> {
 					const candidate = this.projection(record, request.key, request.aliasKey, request.silentStderrKey);
 					if (!candidate || record.state.status !== "completed" || consideredIds.has(candidate.id)) continue;
 					const releaseClaim = this.claim(record);
-					if (!releaseClaim) continue;
 					consideredIds.add(candidate.id);
 					liveBatch.push(candidate);
 					artifactsMap.set(candidate.id, record.state.result.artifacts);
@@ -2296,8 +2296,7 @@ export class ProcessHandoffRegistry<Invocation = never> {
 								}
 							: {}),
 						settle: releaseOnce((consumed: boolean) => {
-							if (consumed && matched && this.executions.delete(matched.record))
-								this.executions.set(matched.record, matched.record);
+							if (consumed && matched) this.touch(matched.record);
 							void this.lifetime.track(
 								Promise.resolve()
 									.then(release)
@@ -2368,8 +2367,15 @@ export class ProcessHandoffRegistry<Invocation = never> {
 			changed.abort();
 		}
 	}
-	private claim(record: HandoffRecord): (() => void) | undefined {
-		if (record.state.status !== "completed") return;
+	/** A running refresh holds the same lease as a consumer of a sealed result. */
+	borrowBinding(binding: ProcessExecutionBinding, scope?: ExecutionScope) {
+		if (!this.resolveBinding(binding, scope)) throw new Error("process execution binding is unavailable in this scope");
+		return { binding, [Symbol.dispose]: this.claim(this.invocations.get(binding)!.record) };
+	}
+	private touch(record: HandoffRecord): void {
+		if (this.executions.delete(record)) this.executions.set(record, record);
+	}
+	private claim(record: HandoffRecord) {
 		record.borrowers++;
 		return releaseOnce(() => {
 			record.borrowers--;
@@ -2498,6 +2504,8 @@ export class ProcessHandoffRegistry<Invocation = never> {
 			aliasKey: result?.byteStreamCandidate?.weakKey ?? result?.candidate.weakKey,
 			silentStderrKey: result?.silentStderrCandidate?.weakKey,
 		});
+		// A long producer first becomes evictable at completion, not when it was reserved.
+		this.touch(record);
 		this.completedCount++;
 		record.settle();
 		this.wakeRecord(record);
