@@ -268,8 +268,8 @@ export function createDrafterPlanSource(
 			const batch = await prepare(turn);
 			if (!batch) return;
 			const peers = completed.calls;
-			const calls = peers.map(({ key, input, callID }, index) => ({
-				type: "toolCall" as const, id: callID ?? ("peer:" + index), name: key.tool, arguments: { ...(input ?? key.input) },
+			const calls = peers.map(({ key, input, occurrence }, index) => ({
+				type: "toolCall" as const, id: occurrence?.id ?? ("peer:" + index), name: key.tool, arguments: { ...(input ?? key.input) },
 			}));
 			const message = {
 				...fauxAssistantMessage(calls, { stopReason: "toolUse" }),

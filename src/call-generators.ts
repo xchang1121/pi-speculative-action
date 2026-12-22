@@ -10,18 +10,23 @@ import type {
 	SourceRequestKind,
 } from "./settlement.ts";
 
+type Observation = { observation: ReturnType<typeof canonicalToolObservation>; output: ToolSettlement };
+
+/** Only the owner of a concrete invocation can supply its live observation before admission. */
+export function callOccurrence(id: string) {
+	return { id, admit: new AbortController(), observed: Promise.withResolvers<(Observation & { key: string }) | undefined>() };
+}
 export interface GeneratedCall {
 	readonly key: ActionKey;
 	readonly input?: Readonly<Record<string, unknown>>;
-	readonly callID?: string;
+	readonly occurrence?: ReturnType<typeof callOccurrence>;
 	readonly effect: ActionEffect;
 	readonly run: SpeculativeRun<ToolSettlement>;
 	readonly refuted?: AbortSignal;
 }
-export interface CompletedCall extends GeneratedCall {
-	readonly observation: ReturnType<typeof canonicalToolObservation>;
-	readonly output: ToolSettlement;
+export interface CompletedCall extends GeneratedCall, Observation {
 	readonly effectFree?: boolean;
+	readonly after?: string;
 }
 export interface CompletedBatch {
 	readonly key: string;
@@ -56,9 +61,16 @@ export class ContinuationWindow {
 		if (!call || call.refuted?.aborted || this.requests.signal.aborted) return;
 		let observed = this.observations.get(call);
 		if (!observed) {
-			observed = call.run.completion.then((done) => {
-				if (done.status !== "completed" || call.refuted?.aborted || this.requests.signal.aborted) return;
-				return { ...call, output: done.output, effectFree: done.effectFree, observation: canonicalToolObservation(done.output, call.key) };
+			observed = call.run.completion.then(async (done) => {
+				if (call.refuted?.aborted || this.requests.signal.aborted) return;
+				if (done.status !== "completed") {
+					if (done.status !== "cancelled" || done.reason !== "admission_withdrawn" || !call.occurrence) return;
+					const live = await call.occurrence.observed.promise;
+					if (live?.key === call.key.key) return { ...call, output: live.output, observation: live.observation };
+					return;
+				}
+				const after = call.effect !== "observation" && !done.effectFree ? call.run.runID : undefined;
+				return { ...call, after, output: done.output, effectFree: done.effectFree, observation: canonicalToolObservation(done.output, call.key) };
 			});
 			this.observations.set(call, observed);
 		}
@@ -75,8 +87,8 @@ export class ContinuationWindow {
 		if (!calls.every((call) => call !== undefined)) return;
 		const key = stableValueHash(calls.map((c) => [c.key.key, c.observation.key]));
 		if (this.actual !== undefined && this.actual !== key) return;
-		const writer = calls.findLast((c) => c.effect !== "observation" && !c.effectFree);
-		const after = writer?.run.runID ?? parent?.after;
+		const writer = calls.findLast((c) => c.after);
+		const after = writer?.after ?? parent?.after;
 		const id = parent || after ? stableValueHash([parent?.key, key, after]) : key;
 		const support = AbortSignal.any([signal, parent?.refuted, ...calls.map((c) => c.refuted)].filter((s) => s !== undefined));
 		if (support.aborted) return;
@@ -92,7 +104,7 @@ export class ContinuationWindow {
 		const window = this;
 		return {
 			key: id, calls, depth: (parent?.depth ?? 0) + 1, refuted,
-			get after() { return window.actual === key ? undefined : writer?.run.runID ?? parent?.after; },
+			get after() { return window.actual === key ? undefined : writer?.after ?? parent?.after; },
 			signal: AbortSignal.any([this.requests.signal, refuted]),
 		};
 	}
@@ -110,14 +122,13 @@ export interface Prediction
 	readonly feedback?: unknown;
 	onIssued?(): void;
 }
+interface IssueOptions {
+	readonly signal?: AbortSignal;
+	readonly occurrence?: ReturnType<typeof callOccurrence>;
+}
 export interface ProposalBranch {
 	readonly signal?: AbortSignal;
-	issue(
-		prediction: Prediction,
-		options?: {
-			readonly signal?: AbortSignal;
-		},
-	): Promise<GeneratedCall | undefined>;
+	issue(prediction: Prediction, options?: IssueOptions): Promise<GeneratedCall | undefined>;
 	fork(options?: { readonly signal?: AbortSignal }): ProposalBranch;
 }
 /** A final batch reuses only the ordered prefix actually issued on this branch. */
@@ -153,7 +164,7 @@ export interface GeneratorTurn extends RuntimeTurnContext<AgentStartInput, Agent
 	readonly continuationSignal?: AbortSignal;
 	issue(
 		prediction: Prediction,
-		options?: { after?: string; previousWrite?: string; signal?: AbortSignal },
+		options?: IssueOptions & { after?: string; previousWrite?: string },
 	): Promise<GeneratedCall | undefined>;
 	branch(options?: {
 		readonly after?: string;

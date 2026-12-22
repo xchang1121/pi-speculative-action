@@ -33,7 +33,7 @@ export interface SpeculativeRun<Output> {
 export interface ExecutionSession<Output> {
 	speculate(
 		call: ExecutionCall,
-		options?: { after?: string; signal?: AbortSignal },
+		options?: { after?: string; signal?: AbortSignal; admitSignal?: AbortSignal },
 	): SpeculativeRun<Output>;
 	execute(
 		call: ExecutionCall,

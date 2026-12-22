@@ -1178,7 +1178,6 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			this.lifetime.sealed ||
 			this.controller.signal.aborted ||
 			options.signal?.aborted ||
-			options.admitSignal?.aborted ||
 			(options.after && !adoptedLiveParent && (!parent || parent.released))
 		)
 			return {
@@ -1194,6 +1193,8 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		options.signal?.addEventListener("abort", abort, { once: true });
 		handle.detach = () => options.signal?.removeEventListener("abort", abort);
 		const signal = AbortSignal.any([controller.signal, this.controller.signal]);
+		// Admission can be withdrawn by the request owner. After insertion only the consumer and session remain.
+		const admission = options.admitSignal ? AbortSignal.any([signal, options.admitSignal]) : signal;
 		let admitted: (() => void) | undefined;
 		const capacity = new AbortController();
 		let pinned: Entry<Output> | undefined;
@@ -1206,14 +1207,16 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		handle.completion = this.lifetime.track(
 			(async (): Promise<RunCompletion<Output>> => {
 				try {
+					admission.throwIfAborted();
 					const key = await this.hooks.key(call, false);
-					signal.throwIfAborted();
+					admission.throwIfAborted();
 					if (!key) return { status: "rejected", reason: "action_not_keyable" };
 					let base: Entry<Output> | undefined;
 					if (parent) {
 						if (!parent.settled && this.atCapacity())
 							return { status: "rejected", reason: "concurrency_limit" };
-						const ready = await waitForCompletion(parent.completion, signal);
+						const ready = await waitForCompletion(parent.completion, admission);
+						admission.throwIfAborted();
 						if (ready.status !== "completed" || ready.value.status !== "completed" || !parent.entry)
 							return { status: "rejected", reason: "parent_unavailable" };
 						base = parent.entry;
@@ -1241,19 +1244,17 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 						if (!base) {
 							const opening = this.pool.pending(key.key);
 							if (opening.length) {
-								const admitWait = options.admitSignal ? AbortSignal.any([signal, options.admitSignal]) : signal;
-								await waitForCompletion(Promise.all(opening), admitWait);
-								signal.throwIfAborted();
-								if (options.admitSignal?.aborted) return { status: "cancelled", reason: "released" };
+								await waitForCompletion(Promise.all(opening), admission);
+								admission.throwIfAborted();
 							}
 						}
 						// Reuse a cached result before reserving another producer.
 						const includeInputs = !base && specEffect === "observation";
 						const seen = new Set(this.pool.lookup(key, includeInputs).map(({ entry: item }) => item));
 						if (seen.size) {
-							const joined = await this.select(call, key, signal, { parent: base, handle, includeInputs });
+							const joined = await this.select(call, key, admission, { parent: base, handle, includeInputs });
 							if (joined) return { status: "completed", ...joined };
-							signal.throwIfAborted();
+							admission.throwIfAborted();
 							if (base && phase(base) !== "settled") {
 								if (phase(base) === "adopted") continue;
 								return { status: "rejected", reason: "parent_unavailable" };
@@ -1267,15 +1268,15 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 							if (failedExact?.outcome?.status === "failed")
 								return { status: "rejected", reason: failedExact.outcome.cause.code };
 						}
-						if (options.admitSignal?.aborted) return { status: "cancelled", reason: "released" };
+						admission.throwIfAborted();
 						if (!base)
 							admitted = this.pool.open(key.key, {
 								capacity, canDeliver: specEffect !== "unbounded" && this.hooks.adoptable?.(call, key) !== false,
 							});
 						const branch = base ? candidateBranch(base) : undefined;
 						if (base && !branch) return { status: "rejected", reason: "parent_unavailable" };
-						const route = await this.hooks.route(call, key, signal, branch);
-						signal.throwIfAborted();
+						const route = await this.hooks.route(call, key, admission, branch);
+						admission.throwIfAborted();
 						if (base && phase(base) !== "settled") {
 							if (phase(base) === "adopted") continue;
 							return { status: "rejected", reason: "parent_unavailable" };
@@ -1286,8 +1287,8 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 							return { status: "rejected", reason: "process_provenance_indeterminate" };
 						const knownFailed = this.failedKeys.get(`${base?.id ?? ""}\0${key.key}`);
 						if (knownFailed) return { status: "rejected", reason: knownFailed.reason };
-						const permission = await this.hooks.authorize(call, key, route, signal, false);
-						signal.throwIfAborted();
+						const permission = await this.hooks.authorize(call, key, route, admission, false);
+						admission.throwIfAborted();
 						if (!permission.ok) return { status: "rejected", reason: permission.reason };
 						// Authorization and capacity waits can both expose a new producer, including a sealed one.
 						// Recheck the same cache before claiming a slot, with no await between lookup and insertion.
@@ -1308,7 +1309,6 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 								admitted = undefined;
 								continue prepare;
 							}
-							if (options.admitSignal?.aborted) return { status: "cancelled", reason: "released" };
 							if (!this.atCapacity()) {
 								entry = this.makeEntry(call, key, route, id);
 								this.link(entry, base);
@@ -1322,13 +1322,11 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 							const slot = Promise.withResolvers<void>();
 							this.capacityWaiters.add(slot.resolve);
 							try {
-								const drain = options.admitSignal ? [signal, capacity.signal, options.admitSignal] : [signal, capacity.signal];
-								await waitForCompletion(slot.promise, AbortSignal.any(drain));
+								await waitForCompletion(slot.promise, AbortSignal.any([admission, capacity.signal]));
 							} finally {
 								this.capacityWaiters.delete(slot.resolve);
 							}
-							signal.throwIfAborted();
-							if (options.admitSignal?.aborted) return { status: "cancelled", reason: "released" };
+							admission.throwIfAborted();
 							if (capacity.signal.aborted) return { status: "rejected", reason: "concurrency_limit" };
 						}
 						this.attach(handle, entry);
@@ -1352,10 +1350,11 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 						effectFree: entry.route.reuse === "shared_result" || done.output.effectFree === true,
 					};
 				} catch (error) {
-					return {
-						status: signal.aborted ? "cancelled" : "rejected",
-						reason: signal.aborted ? "released" : errorDetail(error),
-					};
+					if (!handle.entry && !signal.aborted && options.admitSignal?.aborted)
+						return { status: "cancelled", reason: "admission_withdrawn" };
+					return signal.aborted
+						? { status: "cancelled", reason: "released" }
+						: { status: "rejected", reason: errorDetail(error) };
 				} finally {
 					admitted?.();
 					await releasePinned();

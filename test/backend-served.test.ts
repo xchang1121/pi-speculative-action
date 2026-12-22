@@ -1,7 +1,8 @@
 import { createBashTool } from "@earendil-works/pi-coding-agent";
 import { afterEach, expect, test } from "vitest";
 import type { SpeculativeAgentExecutionWorld } from "../src/agent-execution-world.ts";
-import { deferred, onExit } from "./async.ts";
+import { deferred, gated, onExit } from "./async.ts";
+import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import { temporaryDirectories } from "./filesystem.ts";
 import { registerExecutionWorld } from "../src/execution-world.ts";
 import { toolUse } from "./model.ts";
@@ -75,6 +76,40 @@ function host(cwd: string, backend: ReturnType<typeof servingBackend>) {
 
 const providers = (f: ReturnType<typeof host>) => f.actors.map(({ settlement: { provider } }) => "origin" in provider ? provider.origin : provider.kind);
 
+test("delivery replaces only its own unadmitted preview and still supplies the observed tool result", async () => {
+	const cwd = await directories.create(), backend = servingBackend(cwd), binding = gated();
+	let first = true;
+	const observed: string[] = [];
+	await using f = systemHost(cwd, [backend.bash], {
+		exclusiveExecutionWorlds: true, executionWorlds: [backend.world],
+		resolveInvocation: async () => {
+			if (first) {
+				first = false;
+				await binding.wait();
+			}
+			return { executor: "serving", identity: { cwd } };
+		},
+		complete: async (_model, context, options) => {
+			const last = context.messages.at(-1);
+			if (options?.continuation && last?.role === "toolResult" && last.content[0]?.type === "text")
+				observed.push(last.content[0].text);
+			return fauxAssistantMessage("done");
+		},
+	}, { drafterEnabled: true, drafterMaxDepth: 1 });
+	await using _release = onExit(async () => binding.release());
+	await f.start();
+	const args = { command: "same" };
+	const preview = f.preview("bash", args, undefined, "first");
+	await binding.entered;
+	await Promise.all(["first", "second"].map((id) => f.execute("bash", args, undefined, id)));
+	binding.release();
+	expect(await (await preview)?.completion).toMatchObject({ status: "cancelled", reason: "admission_withdrawn" });
+	await expect.poll(() => observed).toEqual(["ran same"]);
+	expect(backend.speculated).toEqual([]);
+	expect(backend.ran).toEqual(["same", "same"]);
+	expect(providers(f)).toEqual(["fallback", "fallback"]);
+	await f.finish(true);
+});
 test("credits the preview the backend served the Actor's call from, and runs nothing again", { timeout: 20_000 }, async () => {
 	const cwd = await directories.create(), backend = servingBackend(cwd), gate = deferred();
 	backend.gates.set("slow a", gate);

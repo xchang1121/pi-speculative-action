@@ -62,7 +62,10 @@ import type {
 } from "./settlement.ts";
 import { LocalExecutionSession } from "./runtime-engine.ts";
 import type { ExecutionCall, ExecutionSession, SpeculativeRun } from "./execution-session.ts";
-import { ContinuationWindow, type CallGenerator, type GeneratedCall, type GeneratorTurn, type Prediction, type ProposalBranch } from "./call-generators.ts";
+import {
+	ContinuationWindow, callOccurrence,
+	type CallGenerator, type GeneratedCall, type GeneratorTurn, type Prediction, type ProposalBranch,
+} from "./call-generators.ts";
 import { cause, diagnosticAction, predictionLearning, RuntimeSubscriptions, runSourceRequest } from "./settlement.ts";
 import { PendingTasks } from "./runtime-lifecycle.ts";
 import type { ActorForkPlanSource, SelfSpeculationSettingsInput } from "./self-speculation.ts";
@@ -711,6 +714,7 @@ function assembleAgentExecutionHost(
 		rejections: CandidateRejection[];
 		steps?: Map<string, SubcomputeCounts>;
 		observedBindingIds?: Set<string>;
+		admission?: AbortController;
 		nativeMutated?: boolean;
 	};
 	type PredictionState =
@@ -722,6 +726,7 @@ function assembleAgentExecutionHost(
 		readonly controller: AbortController;
 		readonly signal: AbortSignal;
 		readonly write?: ProposalBranch;
+		readonly occurrence?: ReturnType<typeof callOccurrence>;
 		readonly issued: Promise<GeneratedCall | undefined>;
 	};
 	type ActiveTurn = {
@@ -935,6 +940,8 @@ function assembleAgentExecutionHost(
 				},
 				native: async (call, action, signal, resources, dependencies) => {
 					const state = calls.get(call)!;
+					// Once delivery falls through to execution it owns this occurrence. Already admitted work is unaffected.
+					state.admission?.abort();
 					const { tool, turnID, binding, executor } = state;
 					const scope = { sessionID, turnID, callID: call.id };
 					const operation: AgentToolOperation = {
@@ -1202,7 +1209,8 @@ function assembleAgentExecutionHost(
 				const runSignal = crossTurn
 					? combineSignals(opts.signal, external)
 					: combineSignals(signal, opts.signal);
-				const run = measured(call, () => session.speculate(call, { after, signal: runSignal }));
+				const occurrence = after ? undefined : opts.occurrence;
+				const run = measured(call, () => session.speculate(call, { after, signal: runSignal, admitSignal: occurrence?.admit.signal }));
 				unreleased.add(run.runID);
 				if (runSignal) {
 					const onCancel = () => releaseRun(run.runID);
@@ -1274,7 +1282,7 @@ function assembleAgentExecutionHost(
 				return {
 					key,
 					input: call.input,
-					...(preview && prediction.id !== "preview" ? { callID: prediction.id } : {}),
+					occurrence: opts.occurrence,
 					run,
 					effect,
 					...(refuted ? { refuted: refuted.signal } : {}),
@@ -1310,6 +1318,7 @@ function assembleAgentExecutionHost(
 									const sig = combineSignals(branchSignal, callOpts.signal);
 									if (sig?.aborted) return undefined;
 									return (issued = await turn.issue(prediction, {
+										occurrence: callOpts.occurrence,
 										after,
 										previousWrite: prevWrite,
 										signal: sig,
@@ -1593,14 +1602,15 @@ function assembleAgentExecutionHost(
 			const branch = predecessor
 				? predecessor.fork({ signal: own })
 				: state.turn.branch({ chainReads: true, writeMode: "mutation", signal: own });
+			const occurrence = input.id === undefined ? undefined : callOccurrence(input.id);
 			const issued = branch.issue({
 				source: "actor_preview",
 				group: "preview",
 				id: input.id ?? "preview",
 				tool: input.tool,
 				input: asRecord(input.args) ?? {},
-			});
-			state.previews.set(id, { input: signature, controller, signal: branch.signal!, write: writes ? branch : undefined, issued });
+			}, { occurrence });
+			state.previews.set(id, { input: signature, controller, signal: branch.signal!, write: writes ? branch : undefined, issued, occurrence });
 			state.previewBatch?.abort();
 			const revision = state.previewBatch = new AbortController();
 			const entries = [...state.previews.values()];
@@ -1616,9 +1626,10 @@ function assembleAgentExecutionHost(
 		execute: async (input, signal, executor) => {
 			const issued = performance.now();
 			const finish = timeline.startToolWait(issued);
+			const turnID = input.turnID ?? "";
+			const activeTurn = turns.get(turnID);
+			const occurrence = input.id === undefined ? undefined : activeTurn?.previews.get(input.id)?.occurrence;
 			try {
-				const turnID = input.turnID ?? "";
-				const activeTurn = turns.get(turnID);
 				// The agent returns parallel calls in declaration order, regardless of completion order.
 				const ordinal = activeTurn && activeTurn.actualObservations.push(undefined) - 1;
 				const turn = activeTurn?.turn;
@@ -1637,7 +1648,7 @@ function assembleAgentExecutionHost(
 					tool && stableValueHash(tool.parameters ?? null),
 					tool,
 				);
-				const state: CallRecord = { binding, tool, turnID, tools: input.tools, executor, rejections: [] };
+				const state: CallRecord = { binding, tool, turnID, tools: input.tools, executor, rejections: [], admission: occurrence?.admit };
 				calls.set(call, state);
 				const action = binding.action;
 				if (action)
@@ -1746,7 +1757,12 @@ function assembleAgentExecutionHost(
 				}
 				if (activeTurn && ordinal !== undefined) {
 					activeTurn.lastActor = identity;
-					activeTurn.actualObservations[ordinal] = [action?.key ?? call.tool, canonicalToolObservation(result.output, action).key];
+					const observation = canonicalToolObservation(result.output, action);
+					activeTurn.actualObservations[ordinal] = [action?.key ?? call.tool, observation.key];
+					if (action && occurrence?.admit.signal.aborted) {
+						const { result: { content }, isError } = result.output;
+						occurrence.observed.resolve({ key: action.key, observation, output: { result: { content, details: undefined }, isError } });
+					}
 				}
 
 				const settlement: AgentRuntimeEvents["actor_settled"]["settlement"] = {
@@ -1810,6 +1826,7 @@ function assembleAgentExecutionHost(
 					);
 				return result.output.result;
 			} finally {
+				occurrence?.observed.resolve(undefined);
 				finish(performance.now());
 			}
 		},
