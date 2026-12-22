@@ -1876,7 +1876,7 @@ type HandoffResult = {
 	readonly computation: TimelineInterval;
 };
 type HandoffState =
-	| { readonly status: "running"; advance?: ProcessHandoff["advance"]; readonly transfer?: (id: string) => void }
+	| { readonly status: "running"; advance?: ProcessHandoff["advance"] }
 	| { readonly status: "completed"; readonly result: HandoffResult }
 	| { readonly status: "closed" };
 type HandoffRecord = ReturnType<ProcessHandoffRegistry["reserve"]>;
@@ -1931,7 +1931,6 @@ interface ProcessProducer {
 	readonly commandKey?: string;
 	readonly projectOutputs?: boolean;
 	readonly advance?: ProcessHandoff["advance"];
-	readonly transfer?: (callID: string) => void;
 }
 interface AcquireOptions<Plan> extends HandoffKeys {
 	readonly commandKey?: string;
@@ -2489,17 +2488,6 @@ export class ProcessHandoffRegistry<Invocation = never> {
 		if (handoff) throw new Error("process handoff has no complete owned result");
 		return false;
 	}
-	/** A launched replacement takes one exact demand, even if the earlier owner is still preparing. */
-	launched(work: ProcessHandoff) {
-		const record = this.residents.get(work)?.work;
-		if (!record?.key || record.state.status !== "running") return;
-		if (!record.scope?.callID) return;
-		for (const prior of this.byKey.get(record.key) ?? []) {
-			if (prior === record) break;
-			if (prior.state.status === "running" && prior.key === record.key && prior.ownership !== record.ownership &&
-				sameScope(prior.scope, record.scope)) prior.state.transfer?.(record.scope.callID);
-		}
-	}
 	/** Delivery closes a demand, never grants replay authority. */
 	delivered(handoff: ProcessHandoff): void {
 		const record = this.residents.get(handoff)?.work;
@@ -2568,7 +2556,7 @@ export class ProcessHandoffRegistry<Invocation = never> {
 			ownership: producer.ownership,
 			settle,
 			startedAt: performance.now(),
-			state: { status: "running", transfer: producer.transfer } as HandoffState,
+			state: { status: "running" } as HandoffState,
 			controller,
 			signal: controller.signal as AbortSignal,
 			delivered: false,

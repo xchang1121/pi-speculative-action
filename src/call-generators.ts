@@ -14,7 +14,7 @@ type Observation = { observation: ReturnType<typeof canonicalToolObservation>; o
 
 /** Only the owner of a concrete invocation can supply its live observation before admission. */
 export function callOccurrence(id: string) {
-	return { id, admit: new AbortController(), observed: Promise.withResolvers<(Observation & { key: string }) | undefined>() };
+	return { id, runID: undefined as string | undefined, admit: new AbortController(), observed: Promise.withResolvers<(Observation & { key: string }) | undefined>() };
 }
 export interface GeneratedCall {
 	readonly key: ActionKey;

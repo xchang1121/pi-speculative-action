@@ -412,7 +412,6 @@ interface Handle<Output> {
 	controller: AbortController;
 	parentUsers: number;
 	released: boolean;
-	occurrence?: { id: string; admission: AbortSignal };
 	detached?: boolean;
 	settled?: boolean;
 	entry?: Entry<Output>;
@@ -550,14 +549,13 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		entry.fulfilled = true;
 		this.releaseUnreferenced(entry);
 	}
-	private releaseOccurrence(entry: Entry<Output>, callID: string): boolean {
-		let released = false;
-		for (const handle of [...entry.handles]) {
-			if (handle.occurrence?.id !== callID || !handle.occurrence.admission.aborted) continue;
-			released = true;
-			this.release(handle.id);
-		}
-		return released;
+	/** A concrete request releases only its own submission, never another user of the same computation. */
+	fulfill(id: string, key: ActionKey) {
+		const handle = this.handles.get(id);
+		const entry = handle?.entry;
+		if (!entry || handle.released || entry.parent || entry.key?.key !== key.key) return;
+		this.release(id);
+		this.fulfilled(entry);
 	}
 	private releaseUnreferenced(entry: Entry<Output>, retire = false) {
 		if (this.hasActiveLeases(entry, retire)) return;
@@ -906,10 +904,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 										if (entry.controller.signal.aborted) this.finishRunning(entry);
 									});
 								},
-								onRetryAfterDelivery: parent ? undefined : (callID) => {
-									if (callID === undefined) return this.fulfilled(entry);
-									if (this.releaseOccurrence(entry, callID)) this.fulfilled(entry);
-								},
+								onRetryAfterDelivery: parent ? undefined : () => this.fulfilled(entry),
 								onConsumerRefs: (count) => {
 									entry.externalRefs = count;
 									if (count === 0) this.releaseUnreferenced(entry);
@@ -1221,7 +1216,6 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			controller,
 			parentUsers: 0,
 			released: false,
-			occurrence: call.id && options.admitSignal ? { id: call.id, admission: options.admitSignal } : undefined,
 			...(options.detached ? { detached: true } : {}),
 			completion: Promise.resolve({ status: "cancelled", reason: "closed" }),
 		};
@@ -1462,10 +1456,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			const delivered = () => {
 				// Demand is tied to producers seen by this lookup, never a later occupant of the same key.
 				if (key && !signal.aborted) for (const entry of skipped)
-					if (entry.key?.key === key.key) {
-						this.fulfilled(entry);
-						if (call.id) this.releaseOccurrence(entry, call.id);
-					}
+					if (entry.key?.key === key.key) this.fulfilled(entry);
 			};
 			while (!backend && key && this.limits().maxEntries) {
 				signal.throwIfAborted();
@@ -1545,7 +1536,6 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					if (backend && call.id) {
 						const hit = await this.backendHit(backend, call.id, pinned, signal);
 						if (hit) return { output, ...hit };
-						for (const entry of pinned) this.releaseOccurrence(entry, call.id);
 					}
 					if (backend && effect !== "observation") this.adoptedHandles.clear();
 					delivered();

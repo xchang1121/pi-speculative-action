@@ -666,14 +666,6 @@ function relativeUnderNormalizedRoot(root: string, prefix: string, rawPath: stri
 	return resolved.startsWith(prefix) ? resolved.slice(prefix.length) : undefined;
 }
 const workspaceWriters = new WeakMap<SandboxWorkspaceContext["transactions"], Set<SessionWriter>>();
-type SessionAdmissionState =
-	| { readonly kind: "unverified" }
-	| {
-			readonly kind: "verified";
-			readonly proof: ReturnType<typeof executionDomainProof>;
-			readonly valid: () => boolean;
-	  }
-	| { readonly kind: "disposed" };
 interface PreparedProcess {
 	readonly computation: ProcessComputation;
 	readonly reservation: { kind: "work"; readonly key: Sha256Digest; readonly work: ProcessHandoff; readonly joined: boolean };
@@ -719,7 +711,6 @@ function processComputation(input: ProcessComputationInput, publication: AbortSi
 		onUnadoptable: input.onUnadoptable,
 		domainBoosted: false,
 		metrics: emptyWorldReuseMetrics() as MutableLinuxProcessReuseMetrics,
-		admission: { kind: "unverified" } as SessionAdmissionState,
 		topLevelEvidence: undefined as DynamicDependencyCertificate | undefined,
 		dependencyOrigins: undefined as ReadonlyMap<string, string> | undefined,
 		hostReads: undefined as Promise<FilesystemReadView> | undefined,
@@ -883,7 +874,7 @@ interface ProcessConsumer {
 	readonly computation?: ProcessComputation;
 	readonly parentProof?: ReturnType<typeof executionDomainProof>;
 	readonly validationCache?: SharedValidationCache;
-	readonly delivery: "ready" | { boostedWait: () => boolean; onRetryAfterDelivery?: (callID?: string) => void };
+	readonly delivery: "ready" | { boostedWait: () => boolean; onRetryAfterDelivery?: () => void };
 	readonly producer?: Pick<ProcessHandoff, "ownership" | "advance">;
 }
 interface ObservedImage {
@@ -989,6 +980,7 @@ function nativeLaunch(observation: NativeObservation, process: HeldExecProcess, 
 	return launch;
 }
 interface NativeObservation extends Pick<ExecutionResourceContext, "inputs" | "acceptOperationScope"> {
+	readonly onLaunched?: () => void;
 	readonly scope?: ExecutionScope;
 	ordering: number;
 	closed: boolean;
@@ -1035,6 +1027,7 @@ export class LinuxProcessReuseBackend {
 		inputs?: ExecutionResourceContext["inputs"],
 		reuseEnabled = true,
 		acceptOperationScope?: ExecutionResourceContext["acceptOperationScope"],
+		onLaunched?: () => void,
 	): Promise<Value> {
 		const observation: NativeObservation = {
 			scope: snapshotExecutionScope(scope),
@@ -1046,6 +1039,7 @@ export class LinuxProcessReuseBackend {
 			live: new Map(),
 			inputs: reuseEnabled ? inputs : undefined,
 			acceptOperationScope,
+			onLaunched,
 			launches: [],
 			computations: [] as TimelineDependency[],
 			heldClock: new ActorHeldClock(),
@@ -2012,9 +2006,14 @@ export class LinuxProcessReuseBackend {
 			});
 			const spawn = (held: boolean) => {
 				started = true;
+				const onLaunched = nativeObs && !nativeObs.closed && nativeObs.scope?.callID &&
+					(!request.scope || (sameScope(nativeObs.scope, request.scope) && nativeObs.scope.callID === request.scope.callID))
+					? nativeObs.onLaunched : undefined;
 				return runSpawn([ready.dispatcher, "--output-channel=3", ...command], {
 					...request, held, streamBeyondCaptureLimit: true,
-					onSpawn: child => { if (top) child.once("spawn", () => this.handoffs.launched(top!)); },
+					onSpawn: onLaunched && (child => child.once("spawn", () => {
+					if (!nativeObs?.closed && !request.signal?.aborted) onLaunched();
+				})),
 					onOutputEndpoints: (endpoints) => { outputEndpoints = endpoints; },
 					...(invocation.commandTransport === "stdin" ? { stdin: Buffer.from(request.command) } : {}),
 				});
@@ -2194,7 +2193,7 @@ export class LinuxProcessReuseBackend {
 		}
 		return TimelineInterval.outside(async () => {
 			const { plan } = reserved;
-			const admission = this.delivery(session, ready);
+			const admission = this.delivery(session, ready, undefined, plan);
 			let accepted = false;
 			try {
 				this.trackReplayedCommandConsumer(keys.commandKey, session);
@@ -2206,12 +2205,7 @@ export class LinuxProcessReuseBackend {
 					changes = await replay.changes(contents);
 				}
 				signal.throwIfAborted();
-				session.topLevelEvidence = plan.certificate.dependencyCertificate;
-				const { proof, validate } = plan;
-				const valid = () => session.incompleteReasons.size === 0 && validate();
-				if (!proof || mountsChanged(session) || !valid()) return;
-				plan.proof = undefined;
-				session.admission = { kind: "verified", proof, valid };
+				if (mountsChanged(session) || admission.verifyContinuity()) return;
 				recordProcessDependency(session, replay.computation);
 				this.add(session, request ? "wholeCommandRequests" : "requests");
 				this.recordHit(session, reserved, replay.observedMs, !!request);
@@ -2230,22 +2224,33 @@ export class LinuxProcessReuseBackend {
 		session: ProcessComputation,
 		ready: ReadyBackend,
 		onStaleMetadata?: (target: string) => void,
-	): ProcessDelivery {
-		const setAdmission = (next: SessionAdmissionState) => {
-			const previous = session.admission;
-			if (previous.kind === "verified" && (next.kind !== "verified" || next.proof !== previous.proof))
-				previous.proof.close();
-			session.admission = next;
+		replay?: ReadyProcessPlan,
+	) {
+		const controller = new AbortController();
+		const { signal } = controller;
+		// Only the delivery owns the live proof. Replaying an existing version transfers
+		// that proof without keeping its plan or its artifact leases alive.
+		let admission = replay?.proof ? { proof: replay.proof, validate: replay.validate } : undefined;
+		if (replay) {
+			session.topLevelEvidence = replay.certificate.dependencyCertificate;
+			replay.proof = undefined;
+		}
+		const withdraw = () => {
+			admission?.proof.close();
+			admission = undefined;
+		};
+		const verifyContinuity = () => {
+			if (!admission) return signal.aborted ? "admission_disposed" : "admission_unverified";
+			if (session.incompleteReasons.size) return `incomplete:${[...session.incompleteReasons].join(",")}`;
+			if (!admission.validate()) return admission.proof.reason || "continuity_lost";
 		};
 		session.invalidateReplayedCommand = (reason: string) => {
 			markSessionUnadoptable(session, reason, { transient: true });
 			if (session.topLevelEvidence)
 				session.topLevelEvidence = { ...session.topLevelEvidence, complete: false };
-			if (currentAdmission().kind === "verified") setAdmission({ kind: "unverified" });
+			withdraw();
 		};
-		const validateController = new AbortController();
 		let validating: Promise<ResourceValidation> | undefined;
-		const currentAdmission = () => session.admission;
 		const admissionFailure = (
 			status: "stale" | "indeterminate",
 			code: string,
@@ -2257,74 +2262,52 @@ export class LinuxProcessReuseBackend {
 			metrics,
 		});
 		const inspectAdmission = async (): Promise<ResourceValidation> => {
-			const initial = currentAdmission();
-			if (initial.kind === "disposed") return admissionFailure("indeterminate", "process_session_disposed");
+			if (signal.aborted) return admissionFailure("indeterminate", "process_session_disposed");
 			try {
 				ready.collector.check();
 			} catch (error) {
 				return admissionFailure("indeterminate", "execution_domain_unavailable", errorMessage(error));
 			}
-			if (initial.kind === "verified") {
-				if (initial.valid()) return { status: "valid", metrics: zeroValidationMetrics() };
-				setAdmission({ kind: "unverified" });
-			}
+			if (!verifyContinuity()) return { status: "valid", metrics: zeroValidationMetrics() };
+			withdraw();
 			const evidence = session.topLevelEvidence;
+			if (!evidence) return admissionFailure("indeterminate", "process_evidence_missing");
+			if (mountsChanged(session)) return admissionFailure("stale", "source_mount_policy_changed");
 			const proof = executionDomainProof(ready.collector, session.sourceRoot);
 			try {
-				if (mountsChanged(session))
-					return admissionFailure("stale", "source_mount_policy_changed");
-				const result = await validateTransferredProcessEvidence(
-					evidence,
-					session.incompleteReasons,
-					await session.hostReads,
-					validateController.signal,
-					session.dependencyOrigins,
-					true,
-				).catch((error: unknown) => {
-					if (validateController.signal.aborted || currentAdmission().kind === "disposed")
-						return admissionFailure("indeterminate", "process_session_disposed");
-					throw error;
+				const result = await validateDynamicDependencyCertificate(evidence, {
+					acceptedTaints: acceptedReplayTaints(),
+					maxFileBytes: speculativeConfig().filesystem.maxLogicalBytes,
+					readView: await session.hostReads,
+					signal, failFast: true, collectProofs: true,
 				});
-				if (result.status !== "valid") {
-					if (result.status === "stale" && "staleDependency" in result && result.staleDependency?.kind === "metadata") {
-						onStaleMetadata?.(result.staleDependency.path);
-					}
-					return { status: result.status, cause: result.cause, metrics: result.metrics };
+				if (signal.aborted) return admissionFailure("indeterminate", "process_session_disposed");
+				const metrics = { mode: "exact" as const, filesRead: result.filesRead, bytesRead: result.bytesRead };
+				if (result.status === "stale") {
+					const { staleDependency: dep, staleObserved, staleStage, changed } = result;
+					if (dep?.kind === "metadata") onStaleMetadata?.(dep.path);
+					const detail = dep ? [
+						describeStaleDependency(dep, staleObserved, staleStage, session.dependencyOrigins?.get(dynamicDependencyIdentity(dep))),
+						...changed.filter(p => p !== dep.path),
+					] : changed;
+					return admissionFailure("stale", "process_dependency_changed", detail.filter(Boolean).join(","), metrics);
 				}
-				if (currentAdmission().kind === "disposed")
-					return admissionFailure("indeterminate", "process_session_disposed");
-				if (session.incompleteReasons.size > 0)
-					return admissionFailure(
-						"indeterminate",
-						"process_provenance_indeterminate",
-						[...session.incompleteReasons].join(","),
-						result.metrics,
-					);
-				const sealedValid = proof.seal(
-					evidence!.dependencies,
-					(target) => target,
-					undefined,
-					"proofs" in result ? result.proofs : undefined,
-					true,
-					{ trustCapturedChains: true },
-				);
-				const valid = () => session.incompleteReasons.size === 0 && sealedValid();
-				if (!valid())
-					return admissionFailure(
-						session.incompleteReasons.size > 0 ? "indeterminate" : "stale",
-						session.incompleteReasons.size > 0
-							? "process_provenance_indeterminate"
-							: "process_inputs_changed_during_admission",
-						session.incompleteReasons.size > 0 ? [...session.incompleteReasons].join(",") : proof.reason,
-						result.metrics,
-					);
-				// The session owns both this proof and the prepared result; its final commit
-				// rechecks continuity instead of repeating the same dependency reads.
-				setAdmission({ kind: "verified", proof, valid });
-				return { status: "valid", metrics: result.metrics };
+				if (result.status === "indeterminate" || session.incompleteReasons.size) {
+					const reasons = [...session.incompleteReasons];
+					if (result.status === "indeterminate") reasons.unshift(result.reason);
+					return admissionFailure("indeterminate", "process_provenance_indeterminate", reasons.join(","), metrics);
+				}
+				const validate = proof.seal(evidence.dependencies, target => target, undefined, result.proofs, true, {
+					trustCapturedChains: true,
+				});
+				if (!validate()) return admissionFailure("stale", "process_inputs_changed_during_admission", proof.reason, metrics);
+				admission = { proof, validate };
+				return { status: "valid", metrics };
+			} catch (error) {
+				if (signal.aborted) return admissionFailure("indeterminate", "process_session_disposed");
+				throw error;
 			} finally {
-				const settled = currentAdmission();
-				if (settled.kind !== "verified" || settled.proof !== proof) proof.close();
+				if (admission?.proof !== proof) proof.close();
 			}
 		};
 		const validate = () =>
@@ -2341,20 +2324,13 @@ export class LinuxProcessReuseBackend {
 				(session.dependencyOrigins?.size ? estimateStructuredBytes(session.dependencyOrigins) : 0),
 			metrics: () => Object.freeze({ ...session.metrics }),
 			validate,
-			verifyContinuity: () => {
-				const admission = currentAdmission();
-				if (admission.kind !== "verified") return `admission_${admission.kind}`;
-				if (admission.valid()) return undefined;
-				return session.incompleteReasons.size > 0
-					? `incomplete:${[...session.incompleteReasons].join(",")}`
-					: admission.proof.reason || "continuity_lost";
-			},
+			verifyContinuity,
 			dispose: async () => {
 				this.untrackReplayedCommandConsumer(session);
 				session.invalidateReplayedCommand = undefined;
 				session.onUnadoptable = undefined;
-				setAdmission({ kind: "disposed" });
-				validateController.abort();
+				controller.abort();
+				withdraw();
 				try {
 					await session.release?.();
 				} finally {
@@ -2365,7 +2341,7 @@ export class LinuxProcessReuseBackend {
 					);
 				}
 			},
-		};
+		} satisfies ProcessDelivery;
 	}
 	private createSession(
 		allocated: Awaited<ReturnType<LinuxProcessReuseBackend["allocateSession"]>>,
@@ -3281,7 +3257,6 @@ export class LinuxProcessReuseBackend {
 					signal.throwIfAborted();
 					const work = this.handoffs.begin({ ...keys, key: weakKey, scope: session.task.scope }, {
 						ownership: session.task.ownership, executablePath: keys.executablePath, commandKey,
-						transfer: outlet ? session.onRetryAfterDelivery : undefined,
 					});
 					lookup = { kind: "work", work, joined: lookup.joined };
 				}
@@ -4381,7 +4356,7 @@ export class LinuxProcessReuseBackend {
 			...(delivery === "ready" ? { join: false } : { ...delivery, join: () => !this.unstableCommands.has(commandKey) }),
 			producer: consumer.producer
 				? { ...consumer.producer, executablePath, commandKey, projectOutputs: false }
-				: owner && { ownership: owner.ownership, executablePath, commandKey, transfer: delivery === "ready" ? undefined : delivery.onRetryAfterDelivery },
+				: owner && { ownership: owner.ownership, executablePath, commandKey },
 			lookup: (...entries) => this.plan(keys, consumer, ...entries),
 		});
 	}
@@ -7830,75 +7805,4 @@ function assertInvocationMatches(invocation: ToolProcessInvocation, request: Pro
 	};
 	for (const [field, valid] of Object.entries(matches))
 		if (!valid) throw new Error(`process ${field} differs from the action execution context`);
-}
-export async function validateTransferredProcessEvidence(
-	evidence: DynamicDependencyCertificate | undefined,
-	incompleteReasons: Iterable<string> = [],
-	readView?: FilesystemReadView,
-	signal?: AbortSignal,
-	dependencyOrigins?: ReadonlyMap<string, string>,
-	collectProofs = false,
-): Promise<
-	ResourceValidation & {
-		readonly proofs?: ReadonlyMap<string, ValidatedPathProof>;
-		readonly staleDependency?: DynamicDependency;
-	}
-> {
-	if (!evidence) {
-		return {
-			status: "indeterminate",
-			cause: cause("freshness", "process_evidence_missing"),
-			metrics: zeroValidationMetrics(),
-		};
-	}
-	const validation = await validateDynamicDependencyCertificate(
-		evidence,
-		{
-			acceptedTaints: acceptedReplayTaints(),
-			maxFileBytes: speculativeConfig().filesystem.maxLogicalBytes,
-			readView,
-			signal,
-			failFast: true,
-			collectProofs,
-		},
-	);
-	const metrics = {
-		bytesRead: validation.bytesRead,
-		filesRead: validation.filesRead,
-		mode: "exact" as const,
-	};
-	if (validation.status === "valid")
-		return { status: "valid", metrics, ...(validation.proofs ? { proofs: validation.proofs } : {}) };
-	if (validation.status === "stale") {
-		const primary = validation.staleDependency
-			? describeStaleDependency(
-					validation.staleDependency,
-					validation.staleObserved,
-					validation.staleStage,
-					dependencyOrigins?.get(dynamicDependencyIdentity(validation.staleDependency)),
-				)
-			: undefined;
-		const extras = validation.staleDependency
-			? validation.changed.filter((p) => p !== validation.staleDependency!.path)
-			: validation.changed;
-		return {
-			status: "stale",
-			cause: {
-				stage: "freshness",
-				code: "process_dependency_changed",
-				detail: [primary, ...extras].filter(Boolean).join(","),
-			},
-			metrics,
-			...(validation.staleDependency ? { staleDependency: validation.staleDependency } : {}),
-		};
-	}
-	return {
-		status: "indeterminate",
-		cause: {
-			stage: "freshness",
-			code: "process_provenance_indeterminate",
-			detail: [validation.reason, ...incompleteReasons].join(","),
-		},
-		metrics,
-	};
 }

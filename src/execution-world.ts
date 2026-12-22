@@ -759,8 +759,8 @@ export interface ExecutionResourceContext {
 	) => void;
 	/** Optional lifecycle hook: resolves once an aborted execution domain is confirmed empty of live processes. */
 	readonly onExternalReleased?: (released: Promise<void>) => void;
-	/** Another execution served this request, or took over the indicated occurrence. */
-	readonly onRetryAfterDelivery?: (callID?: string) => void;
+	/** Another execution served this request. */
+	readonly onRetryAfterDelivery?: () => void;
 	/** Optional lifecycle hook: reports active external sub-computation consumer count on this branch. */
 	readonly onConsumerRefs?: (count: number) => void;
 	/** Optional lifecycle hook: reports actual OS process start and exit timestamps (excluding sealing). */
@@ -988,6 +988,7 @@ interface ExecutionWorldLifecycle<Context, Output, ObservationContext> {
 			readonly learn?: boolean;
 			readonly inputs?: ExecutionResourceContext["inputs"];
 			readonly acceptOperationScope?: ExecutionResourceContext["acceptOperationScope"];
+			readonly onLaunched?: () => void;
 			readonly cwd?: string;
 			readonly signal?: AbortSignal;
 			readonly enabled?: boolean;
@@ -1225,6 +1226,7 @@ export class ExecutionWorldRouter<Context, Output, ObservationContext = Context>
 			readonly cwd: string;
 			readonly signal?: AbortSignal;
 			readonly acceptOperationScope?: ExecutionResourceContext["acceptOperationScope"];
+			readonly onLaunched?: () => void;
 			readonly reuseEnabled?: boolean;
 		},
 	): Promise<Value> {

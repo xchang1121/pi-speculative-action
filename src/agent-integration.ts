@@ -712,7 +712,7 @@ function assembleAgentExecutionHost(
 		error?: { value: unknown };
 		rejections: CandidateRejection[];
 		steps?: Map<string, SubcomputeCounts>;
-		admission?: AbortController;
+		occurrence?: ReturnType<typeof callOccurrence>;
 		nativeMutated?: boolean;
 		writtenPaths?: readonly string[];
 		delivered?: readonly ExecutionOperationBinding[];
@@ -939,7 +939,13 @@ function assembleAgentExecutionHost(
 				native: async (call, action, signal, resources, dependencies) => {
 					const state = calls.get(call)!;
 					// Once delivery falls through to execution it owns this occurrence. Already admitted work is unaffected.
-					state.admission?.abort();
+					const { occurrence } = state;
+					occurrence?.admit.abort();
+					const onLaunched = occurrence && action && local ? () => {
+						if (!occurrence.runID || signal.aborted) return;
+						local.fulfill(occurrence.runID, action);
+						occurrence.runID = undefined;
+					} : undefined;
 					const { tool, turnID, binding, executor } = state;
 					const scope = { sessionID, turnID, callID: call.id };
 					const operation: AgentToolOperation = {
@@ -974,7 +980,7 @@ function assembleAgentExecutionHost(
 									},
 									currentSettings.prepareObservedOperations,
 									resources.inputs,
-									{ cwd: options.cwd, signal, reuseEnabled: currentSettings.reuseEnabled, acceptOperationScope },
+									{ cwd: options.cwd, signal, reuseEnabled: currentSettings.reuseEnabled, acceptOperationScope, onLaunched },
 								),
 							{
 								computationDependencies: () => observedSteps,
@@ -1203,6 +1209,7 @@ function assembleAgentExecutionHost(
 				const runSignal = combineSignals(crossTurn ? lifetime : signal, opts.signal);
 				const occurrence = after ? undefined : opts.occurrence;
 				const run = measured(call, () => session.speculate(call, { after, signal: runSignal, admitSignal: occurrence?.admit.signal }));
+				if (occurrence) occurrence.runID = run.runID;
 				let refuted: AbortController | undefined;
 				if (!preview) {
 					refuted = new AbortController();
@@ -1543,7 +1550,7 @@ function assembleAgentExecutionHost(
 					tool && stableValueHash(tool.parameters ?? null),
 					tool,
 				);
-				const state: CallRecord = { binding, tool, turnID, tools: input.tools, executor, rejections: [], admission: occurrence?.admit };
+				const state: CallRecord = { binding, tool, turnID, tools: input.tools, executor, rejections: [], occurrence };
 				calls.set(call, state);
 				const action = binding.action;
 				if (action)
@@ -1583,6 +1590,8 @@ function assembleAgentExecutionHost(
 					}
 				}
 				const result = executed!;
+				if (!result.served && occurrence?.runID && occurrence.admit.signal.aborted && action && !signal?.aborted)
+					local?.fulfill(occurrence.runID, action);
 				const durationMs = result.toolExecution.completedAt - result.toolExecution.startedAt;
 				const roots = [{ computation: result.toolExecution, reused: result.reusedInterval ?? result.served }];
 				const computation = timeline.recordCall(roots, issued, performance.now());

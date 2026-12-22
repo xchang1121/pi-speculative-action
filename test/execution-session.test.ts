@@ -552,7 +552,10 @@ test("releasing caller handles withdraws caller wait without aborting independen
 		const rCoOwner = session.speculate({ tool: "bash", input: { command: "shared" } });
 		await new Promise((resolve) => setImmediate(resolve));
 		session.release(rOld.runID);
-		session.release(rShared.runID);
+		const key = PI_ACTION_SEMANTICS.buildKey("bash", { command: "shared" }, process.cwd(), "m", { fingerprint: exclusive.fingerprint })!;
+		session.fulfill(rFresh.runID, key); // The same caller changing its command cannot retire a different version.
+		session.fulfill(rShared.runID, key);
+		session.fulfill(rShared.runID, key); // A late receipt cannot release the remaining consumer.
 		expect(await rOld.completion).toMatchObject({ status: "cancelled" });
 		expect(await rShared.completion).toMatchObject({ status: "cancelled" });
 		gates.old.release();
