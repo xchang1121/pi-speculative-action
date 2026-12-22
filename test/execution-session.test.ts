@@ -3,7 +3,7 @@ import { aborted, promisify } from "node:util";
 import { cp, link, mkdtemp, open, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { afterEach, expect, test, vi } from "vitest";
-import { fauxText, fauxAssistantMessage } from "@earendil-works/pi-ai";
+import { fauxText, fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { createEditTool, createReadTool, createWriteTool } from "@earendil-works/pi-coding-agent";
 import { PI_ACTION_SEMANTICS } from "../src/action-semantics.ts";
 import { LocalExecutionSession } from "../src/runtime-engine.ts";
@@ -1002,6 +1002,29 @@ test("effect-free exclusive branches unwind dependent continuations to root whil
 		expect(tx.effectFree).toBe(true);
 		await gw.dispose();
 	} finally { await session.close(); }
+});
+test("a revised streamed argument uses the final call's observation for the next decision", async () => {
+	const dir = await directories.create();
+	for (const file of ["a", "b"]) await writeFile(path.join(dir, file), "from-" + file);
+	const observations: string[] = [];
+	await using host = disposable(systemHost(dir, [createReadTool(dir)], {
+		complete: async (_model, context, options) => {
+			if (!options?.continuation) {
+				options?.onToolCall?.(fauxToolCall("read", { path: "a" }, { id: "x" }));
+				return fauxAssistantMessage(fauxToolCall("read", { path: "b" }, { id: "x" }), { stopReason: "toolUse" });
+			}
+			for (const message of context.messages) {
+				if (message.role === "toolResult" && message.content[0]?.type === "text")
+					observations.push(message.content[0].text);
+			}
+			return fauxAssistantMessage("done");
+		},
+	}, { drafterEnabled: true, drafterMaxDepth: 1 }));
+	await host.start();
+	await expect.poll(() => observations).toEqual(["from-b"]);
+	await host.execute("read", { path: "b" });
+	expect(host.fallbacks).toEqual([]);
+	await host.finish(true);
 });
 test("finishTurn aborts refuted partial continuations while keeping exact-matching batch continuations alive", async () => {
 	const dir = await directories.create();

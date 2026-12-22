@@ -2,7 +2,7 @@ import { closeSync, openSync, readSync, statSync } from "node:fs";
 import path from "node:path";
 import type { ActionKey, ActionSemanticsRegistry } from "./action-semantics.ts";
 import type { AgentRuntime, AgentRuntimeEvents, AgentStartInput } from "./agent-integration.ts";
-import type { CallGenerator, CompletedCall, GeneratorTurn } from "./call-generators.ts";
+import type { CallGenerator, GeneratorTurn } from "./call-generators.ts";
 import { DEFAULT_SPECULATIVE_CONFIG, settingsParser, speculativeConfig } from "./config-schema.ts";
 import type { ToolSettlement } from "./execution-world.ts";
 import { asRecord, BoundedRecencyMap, relativeFilesystemPath, slash, stableStringify, stableValueHash } from "./primitives.ts";
@@ -313,15 +313,14 @@ export function createPatternPlanSource({
 				return candidates.length;
 			});
 		},
-		async peers(turn, peerSource, calls: readonly CompletedCall[]) {
+		async peers(turn, peerSource, { calls, signal: contSignal }) {
 			const policy = policyFor(turn.settings);
 			if (
 				(peerSource !== "actor_preview" && peerSource !== "self-speculation") ||
 				!policy.enabled || !turn.settings.enabled || !calls.length ||
-				calls.some((p) => (p.effect !== "observation" && !p.effectFree) || p.refuted?.aborted)
+				calls.some((p) => p.effect !== "observation" && !p.effectFree)
 			)
 				return;
-			const contSignal = turn.continuationSignal ?? turn.signal;
 			if (contSignal.aborted) return;
 			const store = await resolveStore();
 			if (contSignal.aborted || !store.patternCount) return;

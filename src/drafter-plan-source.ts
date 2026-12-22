@@ -9,9 +9,8 @@ import type {
 	ToolResultMessage,
 } from "@earendil-works/pi-ai";
 import { clampThinkingLevel, fauxAssistantMessage } from "@earendil-works/pi-ai";
-import type { ActionKey } from "./action-semantics.ts";
 import type { DrafterCompleteOptions, DrafterModelOptions } from "./agent-integration.ts";
-import type { CallGenerator, CompletedCall, GeneratedCall, GeneratorTurn } from "./call-generators.ts";
+import { proposalStream, type CallGenerator, type CompletedBatch, type CompletedCall, type GeneratorTurn } from "./call-generators.ts";
 import type { DrafterRequestSettings } from "./config-schema.ts";
 import {
 	clampCandidateLimit,
@@ -19,9 +18,7 @@ import {
 	drafterRequestTemperature,
 	normalizeDrafterRequestSettings,
 } from "./config-schema.ts";
-import type { ToolSettlement } from "./execution-world.ts";
-import { canonicalToolObservation } from "./execution-world.ts";
-import { immutableSnapshot, stableValueHash } from "./primitives.ts";
+import { immutableSnapshot } from "./primitives.ts";
 import { waitForCompletion } from "./runtime-lifecycle.ts";
 export interface DrafterBudgetSnapshot {
 	readonly requests: number;
@@ -74,15 +71,6 @@ interface DrafterBatch {
 	readonly options: SimpleStreamOptions;
 	readonly budgetPolicy: DrafterRequestSettings;
 }
-interface DrafterObservation {
-	readonly message: ToolResultMessage;
-	readonly key: string;
-}
-interface DrafterCall {
-	readonly call: AgentToolCall;
-	action?: ActionKey;
-	result?: DrafterObservation;
-}
 export interface DrafterPlanSnapshot {
 	readonly budget: DrafterBudgetSnapshot;
 }
@@ -92,12 +80,7 @@ export function createDrafterPlanSource(
 	},
 ) {
 	const batches = new WeakMap<GeneratorTurn, Promise<DrafterBatch | undefined>>();
-	const turnState = new WeakMap<GeneratorTurn, Map<string, { branches: number; context: Context }>>();
-	const continuedFor = (turn: GeneratorTurn) => {
-		let continued = turnState.get(turn);
-		if (!continued) turnState.set(turn, (continued = new Map()));
-		return continued;
-	};
+	const continued = new WeakMap<AbortSignal, { branches: number; context: Context }>();
 	const budget = input.drafterBudget ?? new DrafterTaskBudget();
 	const completeRequest = async (
 		batch: DrafterBatch, context: Context, signal: AbortSignal,
@@ -172,142 +155,43 @@ export function createDrafterPlanSource(
 	const draft = async (
 		turn: GeneratorTurn,
 		batch: DrafterBatch,
-		signal: AbortSignal | undefined,
 		group: string,
-		depth = 0,
-		after?: string,
+		parent?: CompletedBatch,
 		allowCascade = true,
-		llmSignal?: AbortSignal,
 		branchCount = 1,
 		branchGroup?: string,
 		branchIndex?: number,
 	): Promise<void> => {
-		const requestSignal =
-			signal && llmSignal ? AbortSignal.any([signal, llmSignal]) : (llmSignal ?? signal ?? turn.signal);
-		await turn.request("drafter", depth ? "continuation" : "proposal", requestSignal, async (reqSignal, report) => {
-			const runSignal = llmSignal ? signal : reqSignal;
-			const members: (DrafterCall & {
-				issued?: GeneratedCall;
-				started: number;
-			})[] = [];
-			const streamedIDs = new Set<string>();
-			let duplicateStreamedID = false;
-			const branch = turn.branch({ after, signal: runSignal });
-			const pendingIssues: Promise<void>[] = [];
+		const depth = parent?.depth ?? 0;
+		await turn.request("drafter", depth ? "continuation" : "proposal", parent?.signal ?? turn.signal, async (reqSignal, report) => {
+			const branch = turn.branch({ get after() { return parent?.after; }, signal: parent?.refuted ?? reqSignal });
+			const stream = proposalStream(branch);
+			const prediction = (call: AgentToolCall, index: number) => ({
+				group, id: String(index), source: "drafter", tool: call.name, input: call.arguments,
+				depth, horizon: depth, latestHorizon: depth,
+			});
+			const emitted = new Set<string>();
 			const enqueueCall = (call: AgentToolCall) => {
-				if (streamedIDs.has(call.id)) {
-					duplicateStreamedID = true;
-					return;
-				}
-				const index = streamedIDs.size;
-				streamedIDs.add(call.id);
-				const member: (typeof members)[number] = { call, started: performance.now() };
-				members.push(member);
-				pendingIssues.push(
-					branch
-						.issue({
-							group,
-							id: String(index),
-							source: "drafter",
-							tool: call.name,
-							input: call.arguments,
-							depth,
-							horizon: depth,
-							latestHorizon: depth,
-						})
-						.then(
-							(issued) => {
-								member.action = issued?.key;
-								member.issued = issued;
-							},
-							() => undefined,
-						),
-				);
+				if (emitted.has(call.id)) return;
+				emitted.add(call.id);
+				stream.append(prediction(call, stream.length));
 			};
 			const message = await completeRequest(
-				batch,
-				batch.context,
-				reqSignal,
-				report,
-				true,
-				enqueueCall,
-				depth > 0,
-				branchCount,
-				branchGroup,
-				branchIndex,
+				batch, batch.context, reqSignal, report, true, enqueueCall, depth > 0, branchCount, branchGroup, branchIndex,
 			);
-			if (!message) {
-				await Promise.allSettled(pendingIssues);
-				return members.filter((m) => m.issued).length;
+			const calls = message?.content.filter((item): item is AgentToolCall => item.type === "toolCall") ?? [];
+			if (new Set(calls.map((c) => c.id)).size !== calls.length || branch.signal?.aborted) return 0;
+			const members = stream.finish(message ? calls.map(prediction) : undefined);
+			const count = (await Promise.all(members)).filter(Boolean).length;
+			if (message && calls.length && allowCascade && depth < batch.budgetPolicy.drafterMaxDepth && count === calls.length) {
+				turn.batch("drafter", members, {
+					parent,
+					consume: (completed) => continueFrom(
+						turn, batch, completed, calls, message, group + "/" + calls.map((c) => c.id).join(",") + "/" + depth, true,
+					),
+				});
 			}
-			const calls = message.content.filter((item): item is AgentToolCall => item.type === "toolCall");
-			const uniqueIDs = new Set(calls.map((call) => call.id)).size === calls.length;
-			if (!duplicateStreamedID && uniqueIDs) {
-				for (const call of calls) {
-					if (!streamedIDs.has(call.id)) enqueueCall(call);
-				}
-			}
-			await Promise.allSettled(pendingIssues);
-			if (!calls.length || !uniqueIDs || duplicateStreamedID) return 0;
-			if (runSignal?.aborted) return 0;
-			const results = members.map(async (member): Promise<CompletedCall | undefined> => {
-				if (!member.issued) return;
-				const result = await member.issued.run.completion;
-				if (result.status !== "completed") return;
-				member.result = privateObservation(member.call, result.output, member.action);
-				return {
-					...member.issued,
-					output: result.output,
-					...(result.effectFree !== undefined ? { effectFree: result.effectFree } : {}),
-				};
-			});
-			const continued = continuedFor(turn);
-			if (
-				allowCascade &&
-				depth < batch.budgetPolicy.drafterMaxDepth &&
-				members.length > 0 &&
-				members.every((m) => Boolean(m.issued))
-			) {
-				const continueAfterActual = async () => {
-					const refutedSignals = members.map((m) => m.issued?.refuted).filter((s): s is AbortSignal => !!s);
-					const baseLlmSignal = depth === 0 && turn.continuationSignal ? turn.continuationSignal : (llmSignal ?? signal);
-					const refuted = refutedSignals.length ? AbortSignal.any(refutedSignals) : undefined;
-					const settled = await Promise.all(results);
-					if (baseLlmSignal?.aborted || refuted?.aborted || settled.some((v) => !v)) return;
-					const contKey = stableValueHash(
-						members.map((m) => [m.action?.key ?? m.call.name, m.result?.key ?? ""]),
-					);
-					const scopedContSignal = turn.continuationSignalFor?.(contKey);
-					const nextLlmSignal =
-						scopedContSignal && baseLlmSignal
-							? AbortSignal.any([baseLlmSignal, scopedContSignal])
-							: (scopedContSignal ?? baseLlmSignal);
-					if (nextLlmSignal?.aborted || refuted?.aborted || (continued.get(contKey)?.branches ?? 0) >= 1) return;
-					const context = continuationContext(
-						batch.context,
-						message,
-						members.map((m) => m.result!.message),
-					);
-					continued.set(contKey, { branches: 1, context });
-					const nextAfter =
-						settled
-							.filter((item): item is CompletedCall => Boolean(item && item.effect !== "observation" && !item.effectFree))
-							.at(-1)?.run.runID ?? after;
-					await draft(
-						turn,
-						{ ...batch, context },
-						refuted,
-						group + "/" + calls.map((c) => c.id).join(",") + "/" + depth,
-						depth + 1,
-						nextAfter,
-						allowCascade,
-						nextLlmSignal,
-						1,
-					);
-				};
-				void continueAfterActual().catch(() => {});
-			}
-			return members.filter((m) => m.issued).length;
+			return count;
 		});
 	};
 	const enabled = (turn: GeneratorTurn) =>
@@ -316,62 +200,38 @@ export function createDrafterPlanSource(
 		turn.settings.tools?.length !== 0;
 	const continueFrom = async (
 		turn: GeneratorTurn,
+		batch: DrafterBatch,
+		completed: CompletedBatch,
 		calls: readonly AgentToolCall[],
-		results: readonly ToolResultMessage[],
-		contKey: string,
+		message: AssistantMessage,
 		group: string,
-		after?: string,
-		temperature?: number,
-		llmSignal?: AbortSignal,
-		refutedSignals?: readonly AbortSignal[],
-		branchCount = 1,
-	) => {
-		const basePeerSignal = turn.continuationSignalFor?.(contKey) ?? turn.continuationSignal ?? turn.signal;
-		const effectiveLlmSignal = llmSignal ? AbortSignal.any([basePeerSignal, llmSignal]) : basePeerSignal;
-		const refuted = refutedSignals?.length ? AbortSignal.any([...refutedSignals]) : undefined;
-		const batch = await prepare(turn);
-		if (!batch || effectiveLlmSignal.aborted || refuted?.aborted || batch.budgetPolicy.drafterMaxDepth < 1) return;
-		const branches = Math.max(1, branchCount);
-		const continued = continuedFor(turn);
-		const prior = continued.get(contKey);
+		allowCascade: boolean,
+		branches = 1,
+	): Promise<void> => {
+		const { signal, refuted, key } = completed;
+		if (signal.aborted || batch.budgetPolicy.drafterMaxDepth < completed.depth) return;
+		const prior = continued.get(refuted);
 		const startIndex = prior?.branches ?? 0;
 		if (startIndex >= branches) return;
-		const context =
-			prior?.context ??
-			continuationContext(
-				batch.context,
-				{
-					...fauxAssistantMessage([...calls], { stopReason: "toolUse" }),
-					api: batch.model.api,
-					provider: batch.model.provider,
-					model: batch.model.id,
-				},
-				[...results],
-			);
-		continued.set(contKey, { branches, context });
-		const batchGroupID = `${turn.startInput.turnID}:${group}:${contKey}`;
+		const context = prior?.context ?? continuationContext(
+			batch.context, message, calls.map((call, i) => privateObservation(call, completed.calls[i]!)),
+		);
+		continued.set(refuted, { branches, context });
+		const batchGroupID = `${turn.startInput.turnID}:${group}:${key}`;
 		await Promise.all(
 			Array.from({ length: branches - startIndex }, async (_, offset) => {
 				const index = startIndex + offset;
 				if (branches > 1 && index > 0) await new Promise<void>((resolve) => setImmediate(resolve));
-				if (effectiveLlmSignal.aborted || refuted?.aborted) return;
-				const temp =
-					temperature !== undefined
-						? temperature
-						: branches > 1
-							? drafterRequestTemperature(index, branches, batch.budgetPolicy)
-							: batch.options.temperature;
-				const options = temp === undefined ? batch.options : { ...batch.options, temperature: temp };
-				const branchGroup = branches > 1 ? `${group}:${index}` : group;
+				if (signal.aborted) return;
+				const options = branches > 1
+					? { ...batch.options, temperature: drafterRequestTemperature(index, branches, batch.budgetPolicy) }
+					: batch.options;
 				return draft(
 					turn,
 					{ ...batch, context, options },
-					refuted,
-					branchGroup,
-					1,
-					after,
-					false,
-					effectiveLlmSignal,
+					branches > 1 ? `${group}:${index}` : group,
+					completed,
+					allowCascade,
 					branches,
 					branches > 1 ? batchGroupID : undefined,
 					branches > 1 ? index : undefined,
@@ -393,11 +253,9 @@ export function createDrafterPlanSource(
 					return draft(
 						turn,
 						{ ...batch, options: { ...batch.options, temperature: drafterRequestTemperature(index, count, batch.budgetPolicy) } },
-						turn.signal,
 						"drafter:" + turn.startInput.turnID + ":" + index,
-						0, undefined,
-						true,
 						undefined,
+						true,
 						count,
 						count > 1 ? rootBatchID : undefined,
 						count > 1 ? index : undefined,
@@ -405,28 +263,23 @@ export function createDrafterPlanSource(
 				}),
 			);
 		},
-		async peers(turn, source, peers) {
-			if ((source !== "actor_preview" && source !== "self-speculation") || !enabled(turn) || !peers.length) return;
-			const refutedSignals = peers.map((p) => p.refuted).filter((s): s is AbortSignal => !!s);
-			if (refutedSignals.some((s) => s.aborted)) return;
-			const writers = peers.filter((p) => p.effect !== "observation" && !p.effectFree);
+		async peers(turn, source, completed) {
+			if (!enabled(turn) || completed.signal.aborted) return;
+			const batch = await prepare(turn);
+			if (!batch) return;
+			const peers = completed.calls;
 			const calls = peers.map(({ key, input, callID }, index) => ({
 				type: "toolCall" as const, id: callID ?? ("peer:" + index), name: key.tool, arguments: { ...(input ?? key.input) },
 			}));
-			const obs = peers.map((p, i) => privateObservation(calls[i]!, p.output, p.key));
-			const maxBranches = clampCandidateLimit(turn.settings.candidateLimit ?? DEFAULTS.candidateLimit);
-			const count = source === "actor_preview" ? maxBranches : 1;
+			const message = {
+				...fauxAssistantMessage(calls, { stopReason: "toolUse" }),
+				api: batch.model.api,
+				provider: batch.model.provider,
+				model: batch.model.id,
+			};
+			const count = source === "actor_preview" ? clampCandidateLimit(turn.settings.candidateLimit ?? DEFAULTS.candidateLimit) : 1;
 			await continueFrom(
-				turn,
-				calls,
-				obs.map((o) => o.message),
-				stableValueHash(peers.map((p, i) => [p.key.key, obs[i]!.key])),
-				"drafter:peer:" + peers.map((p) => p.run.runID).join(","),
-				writers.at(-1)?.run.runID,
-				undefined,
-				undefined,
-				refutedSignals,
-				count,
+				turn, batch, completed, calls, message, "drafter:peer:" + peers.map((p) => p.run.runID).join(","), false, count,
 			);
 		},
 	};
@@ -463,22 +316,14 @@ const FORCED_TOOL_CHOICE: Readonly<Record<string, unknown>> = {
 	"azure-openai-responses": "required",
 	"openai-codex-responses": "required",
 };
-function privateObservation(
-	call: AgentToolCall,
-	output: ToolSettlement,
-	action?: ActionKey,
-): DrafterObservation {
-	const { key, content } = canonicalToolObservation(output, action);
+function privateObservation(call: AgentToolCall, { output, observation }: CompletedCall): ToolResultMessage {
 	return {
-		key,
-		message: {
-			role: "toolResult",
-			toolCallId: call.id,
-			toolName: call.name,
-			content: immutableSnapshot(content),
-			isError: output.isError,
-			timestamp: Date.now(),
-		},
+		role: "toolResult",
+		toolCallId: call.id,
+		toolName: call.name,
+		content: immutableSnapshot(observation.content),
+		isError: output.isError,
+		timestamp: Date.now(),
 	};
 }
 function continuationContext(
