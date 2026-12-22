@@ -639,6 +639,37 @@ async function publishOutput(
 	};
 }
 
+test("a sealed result stays readable across commit without keeping its batch alive", async () => {
+	await using store = disposable(new ProvenanceCertificateStore(await directories.create()));
+	const planner = new ProcessReusePlanner({ store });
+	const writer = store.certificateWriter(store.signal, () => true);
+	const { weakKey, prototype: { executablePath } } = await store.withPublication(async () => {
+		const data = await store.artifacts.put("output");
+		const certificate = sealProcessCertificate({
+			...PROCESS_CERTIFICATE,
+			result: { ...PROCESS_CERTIFICATE.result, journal: [{ kind: "output", sequence: 0, fd: 1, data }] },
+		});
+		expect(writer.add(certificate)).toBe(true);
+		return certificate;
+	}, true);
+	const plan = () => planner.plan({ weakKey, executablePath, contract });
+	const resume = Promise.withResolvers<void>(), written = Promise.withResolvers<void>();
+	const persist = writer.flush(async certificate => {
+		const saved = await planner.publishCompleted(certificate).finally(written.resolve);
+		await resume.promise;
+		return saved;
+	}, () => true, () => {});
+	const during = await Promise.race([written.promise, persist]).then(plan).finally(resume.resolve);
+	await persist;
+	await writer.dispose();
+	for (const hit of [during, await plan()]) {
+		if (hit.kind !== "completed_replay") throw new Error("publication gap");
+		const event = hit.certificate.result.journal[0]!;
+		if (event.kind !== "output") throw new Error("missing output");
+		expect(hit.artifacts.read(event.data).toString()).toBe("output");
+		await hit.artifacts.dispose();
+	}
+});
 test("overlapping process results share bytes while keeping independent claims", async () => {
 	const text = "shared", suffix = "+";
 	await using store = disposable(new ProvenanceCertificateStore(await directories.create(), {

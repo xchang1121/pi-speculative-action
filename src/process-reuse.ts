@@ -1599,7 +1599,7 @@ export class ProcessReusePlanner {
 			let artifacts: VerifiedArtifactClosure | undefined;
 			try {
 				artifacts = await this.store.loadArtifacts(
-					referencedArtifacts(certificate),
+					certificate,
 					signal,
 					fromLive ? request.live?.artifacts?.get(certificate.id) : undefined,
 				);

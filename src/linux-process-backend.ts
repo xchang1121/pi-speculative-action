@@ -201,12 +201,11 @@ import {
 	processCommandKey,
 	processWeakKey,
 	normalizeDependencyCertificate,
-	referencedArtifacts,
 	sealProcessCertificate,
 	silentStderrPrototype,
 } from "./provenance-certificate.ts";
 import type { ProvenanceStoreOptions, VerifiedArtifactClosure } from "./reuse-store.ts";
-import { ArtifactReadView, ProvenanceCertificateStore } from "./reuse-store.ts";
+import { ProvenanceCertificateStore } from "./reuse-store.ts";
 import { withPriorityIO } from "./resource-version.ts";
 import { LeaseScope, RuntimeLifecycleLane, waitForCompletion } from "./runtime-lifecycle.ts";
 import { ContentChunkPool } from "./content-chunks.ts";
@@ -1069,7 +1068,7 @@ export class LinuxProcessReuseBackend {
 	private publicationDemand = new AbortController();
 	private flushDemands = 0;
 	private publicationController = new AbortController();
-	private pendingCertificates?: ReturnType<LinuxProcessReuseBackend["certificateBuffer"]>;
+	private pendingCertificates?: ReturnType<ProvenanceCertificateStore["certificateWriter"]>;
 	private readonly observedExitByInput: BoundedRecencyMap<string, string>;
 	private readonly unstableCommands: BoundedRecencyMap<string, true>;
 	private readonly replayedCommandConsumers = new Map<string, Set<ProcessComputation>>();
@@ -1137,10 +1136,7 @@ export class LinuxProcessReuseBackend {
 		if (previous !== exitKey) {
 			this.unstableCommands.set(commandKey, true);
 			this.handoffs.retireCommand(commandKey);
-			const buffer = this.pendingCertificates;
-			if (buffer) for (const group of buffer.groups) for (const [id, item] of group.entries) {
-				if (item.commandKey === commandKey && group.entries.delete(id) && group !== buffer.group) buffer.count--;
-			}
+			this.store.discardQueued(commandKey);
 			const consumers = this.replayedCommandConsumers.get(commandKey);
 			if (consumers) {
 				this.replayedCommandConsumers.delete(commandKey);
@@ -1167,81 +1163,29 @@ export class LinuxProcessReuseBackend {
 		}
 		return true;
 	}
-	/** A single bounded write buffer spans producer lifetimes. The store consumes immutable groups in order. */
-	private certificateBuffer() {
+	private historyWriter() {
 		const signal = this.publicationController.signal;
-		const ready = Promise.withResolvers<void>();
-		const open = () => ({
-			entries: new Map<Sha256Digest, { commandKey: string; certificate: ProcessProvenanceCertificate; confirm?: () => void }>(),
-			artifacts: new ArtifactReadView(this.store.artifacts, { maxStoredBytes: this.store.limits.maxBytes, maxOpenChunks: 0 }),
-		});
-		const group = open();
-		const groups = new Set([group]);
-		const buffer = { groups, group, open, bytes: 0, count: 0, release: ready.resolve };
+		const writer = this.store.certificateWriter(signal, (count, bytes) => this.handoffs.fits(count, bytes));
 		const flush = async () => {
 			try {
-				if (!this.flushDemands) await waitForCompletion(ready.promise, signal);
+				if (!this.flushDemands) await waitForCompletion(writer.ready, signal);
 				await waitForForegroundIdle(signal, this.publicationDemand.signal).catch(() => undefined);
-				if (this.pendingCertificates === buffer) this.pendingCertificates = undefined;
+				if (this.pendingCertificates === writer) this.pendingCertificates = undefined;
 				const accepted = acceptedReplayTaints();
-				for (const chunk of groups) {
-					const { entries, artifacts } = chunk;
-					if (signal.aborted) break;
-					if (!entries.size) continue;
-					await this.store.withPublication(() => this.store.artifacts.runWithCapture(artifacts, async () => {
-						for (const [id, { certificate, commandKey }] of entries) {
-							if (signal.aborted) break;
-							if (this.unstableCommands.has(commandKey) || !(await this.planner.publishCompleted(certificate, accepted).catch(() => false)))
-								entries.delete(id);
-						}
-					}));
-					if (!signal.aborted && entries.size) {
-						for (const { commandKey, confirm } of entries.values())
-							if (!this.unstableCommands.has(commandKey)) confirm?.();
-						this.syncHeldExecFilter();
-					}
-					await artifacts.dispose();
-					groups.delete(chunk);
-				}
+				await writer.flush(
+					certificate => this.planner.publishCompleted(certificate, accepted),
+					key => !this.unstableCommands.has(key),
+					() => this.syncHeldExecFilter(),
+				);
 			} finally {
-				await Promise.all([...groups].map(group => group.artifacts.dispose()));
+				await writer.dispose();
 			}
 		};
 		// A producer's temporary capture would cause withPublication to skip its SQLite transaction.
 		void this.publications.serialize(() => this.store.artifacts.runWithCapture(undefined, () =>
 			runDetachedBackground(() => TimelineInterval.outside(flush)),
 		)).catch(error => this.setError(undefined, `history:${errorMessage(error)}`));
-		return buffer;
-	}
-	private retainCertificate(commandKey: string, certificate: ProcessProvenanceCertificate, confirm?: () => void) {
-		const refs = referencedArtifacts(certificate);
-		const buffer = this.pendingCertificates ??= this.certificateBuffer();
-		let group = buffer.group;
-		const projected = () => refs.reduce((bytes, ref) => bytes + (group.artifacts.has(ref) ? 0 : ref.size), group.artifacts.bytes);
-		let bytes = projected();
-		if (group.entries.has(certificate.id)) return;
-		if ((group.entries.size || group.artifacts.bytes) &&
-			(bytes > this.store.limits.maxBytes || !this.handoffs.fits(group.entries.size + 1, bytes))) {
-			buffer.count += group.entries.size;
-			buffer.bytes += group.artifacts.bytes;
-			group = buffer.group = buffer.open();
-			buffer.groups.add(group);
-			bytes = projected();
-		}
-		// Evict oldest queued history under storage pressure. Never block an admitted result on the foreground.
-		const { maxBytes, maxCertificates } = this.store.limits;
-		if (bytes > maxBytes || !maxCertificates) return;
-		for (const old of buffer.groups) {
-			if (old === group || (buffer.bytes + bytes <= maxBytes && buffer.count + group.entries.size < maxCertificates)) break;
-			buffer.bytes -= old.artifacts.bytes;
-			buffer.count -= old.entries.size;
-			buffer.groups.delete(old);
-			void old.artifacts.dispose();
-			buffer.release();
-		}
-		group.artifacts.retainCaptured(refs, this.store.artifacts.currentCapture()!);
-		group.entries.set(certificate.id, { commandKey, certificate, confirm });
-		if (!this.handoffs.fits(group.entries.size + 1, bytes)) buffer.release();
+		return writer;
 	}
 	private trackReplayedCommandConsumer(commandKey: string, session: ProcessComputation): void {
 		if (this.unstableCommands.has(commandKey)) {
@@ -3342,7 +3286,7 @@ export class LinuxProcessReuseBackend {
 					let outcome: SpawnOutcome | undefined;
 					let transactionFinishing = false;
 					let releaseRunning: (() => void) | undefined;
-					let activeProbe: Promise<LiveAdoptabilityResult | undefined> | undefined;
+					let activeProbe: Promise<boolean> | undefined;
 					let stage = "capture";
 					let dependencyCertificate: DynamicDependencyCertificate | undefined;
 					let certificateID: Sha256Digest | undefined;
@@ -3374,18 +3318,15 @@ export class LinuxProcessReuseBackend {
 								guardFilesystemSemanticsWithin: [session.workspace.sandboxRoot, session.sourceRoot],
 								hermeticNetwork: true,
 							});
-						let stopHandoff: (() => void) | undefined;
 						let probeStopped = false;
-						let stickyVerdict: LiveAdoptabilityResult | undefined;
+						let demanded = false;
+						const stopped = () => probeStopped || session.signal.aborted || work.signal.aborted;
 						let observeInputs: ReturnType<typeof watchExecutionInputs> | undefined;
-						const runProbeBody: (prefetchedSnap?: TraceTail) => Promise<LiveAdoptabilityResult | undefined> = domain
-							? async (prefetchedSnap?: TraceTail) => {
-									const snap = prefetchedSnap === tail ? prefetchedSnap : await tail.read();
-									if (probeStopped || session.signal.aborted || work.signal.aborted) return undefined;
+						const inspect = domain
+							? (snap: TraceTail) => {
 									observeInputs ??= watchExecutionInputs(domain.execution, acceptedReplayTaints());
 									const { blockingReason } = observeInputs(snap);
-									if (blockingReason) return (stickyVerdict = { reason: blockingReason });
-									return undefined;
+									return blockingReason ? { reason: blockingReason } : undefined;
 								}
 							: (() => {
 						let lastHostChangeEpoch = -1;
@@ -3477,11 +3418,8 @@ export class LinuxProcessReuseBackend {
 							}
 							return undefined;
 						};
-						return async (prefetchedSnap?: TraceTail): Promise<LiveAdoptabilityResult | undefined> => {
-							const recordVerdict = (verdict: LiveAdoptabilityResult) => (stickyVerdict = verdict);
-							const snap = prefetchedSnap === tail ? prefetchedSnap : await tail.read();
-							if (probeStopped || session.signal.aborted || work.signal.aborted) return undefined;
-								if (snap.version !== lastTailVersion) {
+						return async (snap: TraceTail): Promise<LiveAdoptabilityResult | undefined> => {
+							if (snap.version !== lastTailVersion) {
 								lastTailVersion = snap.version;
 								const accepted = acceptedReplayTaints();
 								const blocking = [...(snap.blockingTaints ?? [])].filter((t) => !accepted.includes(t));
@@ -3495,14 +3433,14 @@ export class LinuxProcessReuseBackend {
 													? `${t}:probe:${snap.blockingIncompleteDetail}`
 													: t,
 									);
-									return recordVerdict({ reason: `taint:${detail.join(",")}` });
+									return { reason: `taint:${detail.join(",")}` };
 								}
 								if (snap.lockConflicts?.size && !accepted.includes("ipc")) {
 									const first = snap.lockConflicts.values().next().value!;
-									return recordVerdict({
+									return {
 										reason: `taint:ipc:${first.syscall}:${first.result}:${first.path}`,
 										transient: true,
-									});
+									};
 								}
 								const processCfg = speculativeConfig().processReuse;
 								const stableDevices = processCfg.stableDevices;
@@ -3528,13 +3466,13 @@ export class LinuxProcessReuseBackend {
 											if (hasExcludedSegment(relExcluded, fsExcludes)) {
 												const hostExcluded = path.posix.join(session.sourceRoot, relExcluded);
 												if (write.irrevocable)
-													return recordVerdict({ reason: `top_evidence:mutable:excluded_write:probe:${hostExcluded}` });
+													return { reason: `top_evidence:mutable:excluded_write:probe:${hostExcluded}` };
 												try {
 													lstatSync(hostExcluded, { bigint: true });
-													return recordVerdict({ reason: `top_evidence:mutable:excluded_write:probe:${hostExcluded}` });
+													return { reason: `top_evidence:mutable:excluded_write:probe:${hostExcluded}` };
 												} catch (error) {
 													if (!missing(error))
-														return recordVerdict({ reason: `top_evidence:mutable:excluded_write:probe:${hostExcluded}` });
+														return { reason: `top_evidence:mutable:excluded_write:probe:${hostExcluded}` };
 													continue;
 												}
 											}
@@ -3553,7 +3491,7 @@ export class LinuxProcessReuseBackend {
 												(!hostStat.isDirectory() && since > 0 && Number(hostStat.ctimeMs) > since) ||
 												(!hostStat.isFile() && !hostStat.isDirectory())
 											)
-												return recordVerdict({ reason: `external_write:${target}` });
+												return { reason: `external_write:${target}` };
 										} catch {
 											/* Missing or unreadable external path is verified at seal time. */
 										}
@@ -3572,7 +3510,7 @@ export class LinuxProcessReuseBackend {
 										continue;
 									try {
 										lstatSync(target, { bigint: true });
-										return recordVerdict({ reason: `metadata_changed:${target}` });
+										return { reason: `metadata_changed:${target}` };
 									} catch {
 										/* Vanished private object or unreadable path is verified at seal time. */
 									}
@@ -3601,77 +3539,55 @@ export class LinuxProcessReuseBackend {
 										if (checkedReads.has(rawRead)) continue;
 										checkedReads.add(rawRead);
 										const reason = checkVolatile(rawRead, Boolean(snap.listedPaths?.has(rawRead)));
-										if (reason) return recordVerdict({ reason });
+										if (reason) return { reason };
 									}
 									for (const rawListed of snap.listedPaths ?? []) {
 										if (checkedListings.has(rawListed)) continue;
 										checkedListings.add(rawListed);
 										const reason = checkVolatile(rawListed, true);
-										if (reason) return recordVerdict({ reason });
+										if (reason) return { reason };
 									}
 								}
 								}
-								const stale = outlet && await checkHostInputStale(snap);
-								return stale ? recordVerdict(stale) : undefined;
+							return outlet ? checkHostInputStale(snap) : undefined;
 						};
 						})();
-						const probeSelfUnadoptable = (prefetchedSnap?: TraceTail): Promise<LiveAdoptabilityResult | undefined> => {
-							if (stickyVerdict) return Promise.resolve(stickyVerdict);
-							if (probeStopped || session.signal.aborted || work.signal.aborted) return Promise.resolve(undefined);
-							if (activeProbe) return activeProbe;
-							const pending = runProbeBody(prefetchedSnap)
-								.catch((error) => {
-									if (probeStopped || session.signal.aborted || work.signal.aborted || errorMessage(error) === "execution trace closed")
-										return undefined;
-									return (stickyVerdict = { reason: `trace:${errorMessage(error)}` });
-								})
-								.finally(() => {
-									if (activeProbe === pending) activeProbe = undefined;
-								});
-							return (activeProbe = pending);
-						};
-						const failRunningHandoff = (hit: LiveAdoptabilityResult) => {
-							stopHandoff?.();
-							if (!domain || outlet)
-								markSessionUnadoptable(session.task, hit.reason, { transient: hit.transient });
+						// Root delivery and process consumers observe the same running interval.
+						const check = async (snap?: TraceTail) => {
+							let hit: LiveAdoptabilityResult | undefined;
+							try {
+								snap ??= await tail.read();
+								if (stopped()) return false;
+								hit = await inspect(snap);
+								if (!hit && demanded && outlet && session.workspace.sourceChanges?.()?.uncertain)
+									hit = { reason: "input_changed", transient: true };
+							} catch (error) {
+								if (stopped() || errorMessage(error) === "execution trace closed") return false;
+								hit = { reason: `trace:${errorMessage(error)}` };
+							}
+							if (!hit || stopped()) return false;
+							probeStopped = true;
+							if (!domain || outlet) markSessionUnadoptable(session.task, hit.reason, { transient: hit.transient });
 							this.handoffs.complete(weakKey, work);
 							if (!domain && hit.reason.startsWith("trace:")) session.controller.abort();
-						};
-						let stopRoot: (() => void) | undefined;
-						if (!domain && session.onActorWait) {
-							const probe: LiveProbe = async (snap) => {
-								if (probeStopped || session.task.incompleteReasons.size || session.signal.aborted) return true;
-								const hit = await probeSelfUnadoptable(snap);
-								if (hit && !probeStopped) failRunningHandoff(hit);
-								return !!hit;
-							};
-							stopRoot = () => session.probes.remove(probe);
-							session.onActorWait((signal) => {
-								if (!probeStopped && !session.signal.aborted) return session.probes.watch(tail, probe, signal);
-							});
-						}
-						const releaseAdvance = this.handoffs.observeRunning(weakKey, work, async () => {
-							const check: LiveProbe = async (prefetchedSnap) => {
-								if (probeStopped || session.signal.aborted || work.signal.aborted) return true;
-								const hit = await probeSelfUnadoptable(prefetchedSnap);
-								if (hit) {
-									failRunningHandoff(hit);
-									return true;
-								}
-								if (outlet && session.workspace.sourceChanges?.()?.uncertain) {
-									failRunningHandoff({ reason: "input_changed", transient: true });
-									return true;
-								}
-								return false;
-							};
-							if (await check()) return false;
-							if (!probeStopped) stopHandoff ??= session.probes.watch(tail, check);
 							return true;
+						};
+						const probe: LiveProbe = (snap) => {
+							if (stopped() || (!demanded && session.task.incompleteReasons.size)) return Promise.resolve(true);
+							return activeProbe ??= check(snap).finally(() => { activeProbe = undefined; });
+						};
+						const releaseAdvance = this.handoffs.observeRunning(weakKey, work, async () => {
+							demanded = true;
+							if (await probe()) return false;
+							if (!stopped()) session.probes.watch(tail, probe);
+							return true;
+						});
+						if (!domain) session.onActorWait?.((signal) => {
+							if (!stopped() && !signal.aborted) session.probes.watch(tail, probe);
 						});
 						releaseRunning = () => {
 							probeStopped = true;
-							stopHandoff?.();
-							stopRoot?.();
+							session.probes.remove(probe);
 							releaseAdvance();
 						};
 						const processStarted = performance.now();
@@ -4291,7 +4207,7 @@ export class LinuxProcessReuseBackend {
 				if (speculativeConfig().processReuse.persistCompletedCertificates) {
 					// Count a disk-only result on acknowledgement, without retaining the execution.
 					const confirm = admitted ? undefined : this.add.bind(this, task && { metrics: task.metrics }, metric, 1, this.sharedMetrics(task));
-					this.retainCertificate(commandKey, sealed, confirm);
+					if ((this.pendingCertificates ??= this.historyWriter()).add(sealed, confirm)) published = true;
 				}
 				}, true, this.handoffs.residentArtifacts);
 		}
@@ -5171,41 +5087,29 @@ function markSessionUnadoptable(
 }
 type LiveProbe = (snap?: TraceTail) => Promise<boolean>;
 
-// One read per distinct trace, one verdict per probe, independent consumer lifetimes.
+// The running interval owns its subscription. Each distinct trace is read once per tick.
 class SessionProbes {
-	private readonly probes = new Map<LiveProbe, { tail: TraceTail; releases: Set<() => void> }>();
+	private readonly probes = new Map<LiveProbe, TraceTail>();
 	private timer?: ReturnType<typeof setInterval>;
 	private checking = false;
 
-	watch(tail: TraceTail, probe: LiveProbe, signal?: AbortSignal): () => void {
-		const group = this.probes.get(probe) ?? { tail, releases: new Set<() => void>() };
-		const release = () => {
-			signal?.removeEventListener("abort", release);
-			if (!group.releases.delete(release) || group.releases.size) return;
-			this.probes.delete(probe);
-			if (!this.probes.size) {
-				clearInterval(this.timer);
-				this.timer = undefined;
-			}
-		};
-		if (signal?.aborted) return release;
-		group.releases.add(release);
-		this.probes.set(probe, group);
-		signal?.addEventListener("abort", release, { once: true });
+	watch(tail: TraceTail, probe: LiveProbe): void {
+		this.probes.set(probe, tail);
 		if (!this.timer) {
 			this.timer = setInterval(() => void this.tick(), speculativeConfig().nativeBuild.domainPollMs);
 			this.timer.unref();
 			void this.tick();
 		}
-		return release;
 	}
 
 	remove(probe: LiveProbe): void {
-		this.probes.get(probe)?.releases.forEach((release) => release());
+		if (this.probes.delete(probe) && !this.probes.size) this.clear();
 	}
 
 	clear(): void {
-		for (const probe of this.probes.keys()) this.remove(probe);
+		this.probes.clear();
+		clearInterval(this.timer);
+		this.timer = undefined;
 	}
 
 	private async tick(): Promise<void> {
@@ -5213,11 +5117,10 @@ class SessionProbes {
 		this.checking = true;
 		try {
 			const reads = new Map<TraceTail, TraceTail | undefined>();
-			for (const [probe, group] of [...this.probes]) {
-				if (!group.releases.size) continue;
-				const { tail } = group;
+			for (const [probe, tail] of [...this.probes]) {
+				if (!this.probes.has(probe)) continue;
 				if (!reads.has(tail)) reads.set(tail, await tail.read().catch(() => undefined));
-				if (group.releases.size && await probe(reads.get(tail)) && group.releases.size) this.remove(probe);
+				if (this.probes.has(probe) && await probe(reads.get(tail))) this.remove(probe);
 			}
 		} finally {
 			this.checking = false;
