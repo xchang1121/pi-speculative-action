@@ -566,8 +566,7 @@ interface DomainExecution {
 	readonly execution: { readonly pid: number; readonly start: number };
 	readonly endpoints: readonly [string, string];
 	readonly scheduling: ProcessSchedulingContext;
-	readonly resume: () => void;
-	readonly exit: Promise<number>;
+	readonly resume: () => Promise<HeldExecClock | undefined>;
 }
 interface LiveAdoptabilityResult {
 	readonly reason: string;
@@ -3127,7 +3126,7 @@ export class LinuxProcessReuseBackend {
 				return native;
 			}
 			const resumed = Promise.withResolvers<void>();
-			const exited = Promise.withResolvers<number>();
+			const exited = Promise.withResolvers<HeldExecClock | undefined>();
 			const start = (await source.read()).byPid.get(held.pid)?.length;
 			if (start === undefined) return native;
 			const domain: DomainExecution = {
@@ -3138,8 +3137,14 @@ export class LinuxProcessReuseBackend {
 				execution: { pid: held.pid, start },
 				endpoints: context.outputEndpoints,
 				scheduling: context.scheduling,
-				resume: resumed.resolve,
-				exit: exited.promise,
+				resume: () => {
+					session.signal.throwIfAborted();
+					// A terminal receipt transfers this interval from live execution to independent sealing.
+					const retire = () => exited.resolve(undefined);
+					session.signal.addEventListener("abort", retire, { once: true });
+					resumed.resolve();
+					return exited.promise.finally(() => session.signal.removeEventListener("abort", retire));
+				},
 			};
 			const completed = this.executeRequest(
 				session,
@@ -3155,14 +3160,7 @@ export class LinuxProcessReuseBackend {
 					(): HeldExecDecision => ({
 						kind: "continue",
 						observeCompletion: async (_, clock) => {
-							try {
-								const events = (await source.read()).byPid.get(held.pid);
-								const status = events?.findLast((event) => event.name === "terminated")?.result;
-								if (!clock || status === undefined) throw new Error("process_exit_unproven");
-								exited.resolve(status);
-							} catch (error) {
-								exited.reject(error);
-							}
+							exited.resolve(clock);
 							await running;
 						},
 					}),
@@ -3937,14 +3935,16 @@ export class LinuxProcessReuseBackend {
 							sealSignal.throwIfAborted();
 						};
 						if (domain) {
-							domain.resume();
-							const exited = await waitForCompletion(domain.exit, session.signal);
-							session.signal.throwIfAborted();
-							if (exited.status !== "completed") throw new Error("execution domain closed");
+							const clock = await domain.resume();
+							if (!clock) throw session.signal.reason ?? new Error("process_exit_unproven");
+							sealSignal.throwIfAborted();
+							const events = (await domain.rootTrace.read()).byPid.get(domain.pid);
+							const status = events?.findLast((event) => event.name === "terminated")?.result;
+							if (status === undefined) throw new Error("process_exit_unproven");
 							writer.endedAt = Date.now();
-							const signal = exited.value & 127;
+							const signal = status & 127;
 							outcome = {
-								code: signal ? null : exited.value >> 8,
+								code: signal ? null : status >> 8,
 								signal: signal
 									? ((Object.entries(os.constants.signals).find(
 											([, number]) => number === signal,
