@@ -800,6 +800,7 @@ export class WorkspaceStructureCapture {
 	private readonly options: WorkspaceStructureCaptureOptions;
 	private readonly versions?: FilesystemVersionSource;
 	private readonly captureLane = new RuntimeLifecycleLane();
+	private pendingCapture?: Promise<WorkspaceCapturedVersions>;
 	// The content snapshot already owns the bytes. Keep only the proof that accompanied the read.
 	private readonly settled = new WeakSet<FileContentVersion>();
 	private content?: { readonly files: WorkspaceContentSnapshot["files"]; readonly version?: bigint };
@@ -813,6 +814,7 @@ export class WorkspaceStructureCapture {
 		this.versions = versions;
 	}
 	clear(): void {
+		this.pendingCapture = undefined;
 		this.retained = undefined;
 		this.content = undefined;
 	}
@@ -826,7 +828,18 @@ export class WorkspaceStructureCapture {
 		observeStat?: WorkspaceStructureCaptureOptions["observeStat"],
 		inputs?: ResourceObjectInputs,
 	): Promise<WorkspaceCapturedVersions> {
-		return this.captureLane.serialize(() => this.captureVersionsSerialized(observeStat, inputs));
+		// Share only requests admitted before the first observation, never an in-progress scan.
+		if (observeStat || inputs || this.options.observeStat || this.options.visitEntry) {
+			this.pendingCapture = undefined;
+			return this.captureLane.serialize(() => this.captureVersionsSerialized(observeStat, inputs));
+		}
+		if (this.pendingCapture) return this.pendingCapture;
+		const pending = this.captureLane.serialize(() => {
+			if (this.pendingCapture === pending) this.pendingCapture = undefined;
+			return this.captureVersionsSerialized();
+		});
+		this.pendingCapture = pending;
+		return pending;
 	}
 	private async captureVersionsSerialized(
 		observeStat?: WorkspaceStructureCaptureOptions["observeStat"],
@@ -1591,6 +1604,8 @@ export interface SandboxExecutionDelta {
 	readonly changes: readonly SandboxWorkspaceChange[];
 }
 export interface WorkspaceExecutionSnapshot extends SandboxExecutionDelta {
+	/** Only the read preimages may escape this execution. No commit or checkpoint is issued. */
+	readonly publication?: "inputs";
 	readonly commitBase?: "live";
 	readonly readInputs?: WorldBranch<ToolSettlement> & {
 		readonly inputsOnly: true;
@@ -3066,79 +3081,22 @@ export class WorkspaceSandboxService {
 			};
 		}
 		const { changes } = snapshot;
-		const { executionFingerprint } = action;
 		const backend = "workspace_branch";
-		const id = randomUUID();
-		const checkpoint = Object.freeze({
-			backend,
-			id,
-			lineage: parent?.token.lineage ?? id,
-			depth: (parent?.token.depth ?? -1) + 1,
-		});
 		const { pools } = changeVersions.get(changes)!;
-		const { drop, retain } = ownWorkspaceVersion(pools, parent);
-		const retained = { changes, pools, committed: false };
-		retiredWorkspaceCheckpoints.register(checkpoint, drop, checkpoint);
-		this.checkpoints.set(checkpoint, {
-			token: checkpoint, sourceRoot, parent, changes, pools, retain,
-			get committed() { return retained.committed; },
-		});
-		const commit = new EffectCommit<ToolSettlement>();
 		const lifetime = new RuntimeLifecycleLane();
-		let inputs: Map<string, ResourceInput> | undefined = new Map();
+		let inputs: Map<string, ResourceInput> | undefined;
 		const release = snapshot.dispose ?? retainPools(pools);
 		let reads: "available" | "claimed" | "transferred" = "available";
-		const runCommit = (consumeValidated: boolean) =>
-			lifetime.track(
-				commit.run(async () => {
-					if (lifetime.sealed)
-						throw effectCommitFailure(new Error("workspace branch is disposed"), "recoverable");
-					const alreadyValidated = consumeValidated && validatedOnce && Boolean(verifyUnderLocks) && !snapshot.readInputs;
-					validatedOnce = false;
-					if (!alreadyValidated) {
-						const current = await validate?.();
-						if (current && current.status !== "valid")
-							throw effectCommitFailure(
-								new Error("workspace inputs changed before commit"),
-								"recoverable",
-								undefined,
-								current.cause,
-							);
-					}
-					await this.applyChanges(retained, { inputs, verifyUnderLocks, inputRoot: sourceRoot });
-					// An independent delta may commit before its ancestors. Forks still need their uncommitted changes.
-					retained.committed = true;
-					if (lifetime.sealed) inputs?.clear();
-					return snapshot.output;
-				}),
-			);
-		return {
+		let commit: EffectCommit<ToolSettlement> | undefined;
+		const result = {
 			backend,
-			effectFree: !changes.some((change) => !change.validationOnly),
-			...(snapshot.commitBase ? { commitBase: snapshot.commitBase } : {}),
-			checkpoint,
-			retireCheckpoint: () => {
-				if (this.checkpoints.delete(checkpoint)) {
-					retiredWorkspaceCheckpoints.unregister(checkpoint);
-					void this.lifetime.track(drop()).catch(() => {});
-				}
-			},
 			output: snapshot.output,
 			validate,
-			resources: Object.freeze([
-				...new Set(changes.filter((change) => !change.validationOnly).map((change) => change.resource)),
-			]),
 			capturedBytes: changes.reduce((total, change) => total + sandboxChangeBytes(change), 0),
 			executionMetrics: Object.freeze({ ...snapshot.executionMetrics }),
-			compatibility: Object.freeze({
-				status: "compatible" as const,
-				backend,
-				executionFingerprint,
-			}),
-			commit: () => runCommit(false),
-			...(verifyUnderLocks && !snapshot.readInputs ? { commitValidated: () => runCommit(true) } : {}),
-			takeReadInputs: (maxBytes) => {
-				if (reads !== "available" || lifetime.sealed || commit.result) return Promise.resolve(undefined);
+			compatibility: Object.freeze({ status: "compatible" as const, backend, executionFingerprint: action.executionFingerprint }),
+			takeReadInputs: (maxBytes: number) => {
+				if (reads !== "available" || lifetime.sealed || commit?.result) return Promise.resolve(undefined);
 				reads = "claimed";
 				return lifetime.admit(async () => {
 					if (snapshot.readInputs && snapshot.readInputs.capturedBytes <= maxBytes) {
@@ -3163,7 +3121,74 @@ export class WorkspaceSandboxService {
 					return undefined;
 				});
 			},
-			takeCommittedInputs: async (maxBytes) => {
+			dispose() {
+				inputs?.clear();
+				return lifetime.dispose(async () => {
+					if (reads !== "transferred") await snapshot.readInputs?.dispose();
+					await release();
+				});
+			},
+		};
+		if (snapshot.publication === "inputs") return {
+			...result, resources: Object.freeze([]),
+			commit() { throw new Error("a publication cannot commit workspace effects"); },
+		};
+		inputs = new Map();
+		const id = randomUUID();
+		const checkpoint = Object.freeze({
+			backend,
+			id,
+			lineage: parent?.token.lineage ?? id,
+			depth: (parent?.token.depth ?? -1) + 1,
+		});
+		const { drop, retain } = ownWorkspaceVersion(pools, parent);
+		const retained = { changes, pools, committed: false };
+		retiredWorkspaceCheckpoints.register(checkpoint, drop, checkpoint);
+		this.checkpoints.set(checkpoint, {
+			token: checkpoint, sourceRoot, parent, changes, pools, retain,
+			get committed() { return retained.committed; },
+		});
+		const runCommit = (consumeValidated: boolean) =>
+			lifetime.track(
+				(commit ??= new EffectCommit<ToolSettlement>()).run(async () => {
+					if (lifetime.sealed)
+						throw effectCommitFailure(new Error("workspace branch is disposed"), "recoverable");
+					const alreadyValidated = consumeValidated && validatedOnce && Boolean(verifyUnderLocks) && !snapshot.readInputs;
+					validatedOnce = false;
+					if (!alreadyValidated) {
+						const current = await validate?.();
+						if (current && current.status !== "valid")
+							throw effectCommitFailure(
+								new Error("workspace inputs changed before commit"),
+								"recoverable",
+								undefined,
+								current.cause,
+							);
+					}
+					await this.applyChanges(retained, { inputs, verifyUnderLocks, inputRoot: sourceRoot });
+					// An independent delta may commit before its ancestors. Forks still need their uncommitted changes.
+					retained.committed = true;
+					if (lifetime.sealed) inputs?.clear();
+					return snapshot.output;
+				}),
+			);
+		return {
+			...result,
+			effectFree: !changes.some((change) => !change.validationOnly),
+			...(snapshot.commitBase ? { commitBase: snapshot.commitBase } : {}),
+			checkpoint,
+			retireCheckpoint: () => {
+				if (this.checkpoints.delete(checkpoint)) {
+					retiredWorkspaceCheckpoints.unregister(checkpoint);
+					void this.lifetime.track(drop()).catch(() => {});
+				}
+			},
+			resources: Object.freeze([
+				...new Set(changes.filter((change) => !change.validationOnly).map((change) => change.resource)),
+			]),
+			commit: () => runCommit(false),
+			...(verifyUnderLocks && !snapshot.readInputs ? { commitValidated: () => runCommit(true) } : {}),
+			takeCommittedInputs: async (maxBytes: number) => {
 				if (lifetime.sealed || !retained.committed || !inputs?.size) return undefined;
 				const committed = inputs;
 				inputs = undefined;
@@ -3172,13 +3197,6 @@ export class WorkspaceSandboxService {
 					if (!lifetime.sealed) return branch;
 					await branch.dispose();
 					return undefined;
-				});
-			},
-			dispose() {
-				inputs?.clear();
-				return lifetime.dispose(async () => {
-					if (reads !== "transferred") await snapshot.readInputs?.dispose();
-					await release();
 				});
 			},
 		};
@@ -8552,7 +8570,7 @@ async function createWorkspaceTransactionDriver(
 	type VerifiedVersionEntry = { readonly file: VerifiedFileCapture; readonly bytes: number };
 	type BoundaryResult = { readonly versions: WorkspaceContentSnapshot; readonly racing: readonly string[]; readonly startedAt: number; readonly fenced: boolean };
 	type SettledFinish =
-		| { readonly reason: string; readonly before?: WorkspaceStructureSnapshot }
+		| { readonly reason: string }
 		| {
 				readonly reason?: undefined;
 				readonly after: WorkspaceStructureSnapshot;
@@ -9043,62 +9061,41 @@ async function createWorkspaceTransactionDriver(
 		| { readonly kind: "begin"; readonly enclosing: boolean; readonly owner?: string; readonly resolve: (v: WorkspaceTransactionCapture) => void; readonly reject: (e: unknown) => void }
 		| { readonly kind: "finish"; readonly capture: Capture; readonly hasOwnership: boolean; readonly resolve: (v: SettledFinish) => void };
 	let pendingWave: WaveItem[] | undefined;
-	const flushGroup = async (
-		finishes: Extract<WaveItem, { kind: "finish" }>[],
-		begins: { readonly item: Extract<WaveItem, { kind: "begin" }>; readonly capture: Capture }[],
-		overlapped: boolean,
-		eager: boolean,
-	): Promise<void> => {
-		if (!finishes.length && !begins.length) return;
-		const startedAt = Date.now();
-		let boundary: BoundaryResult | undefined;
-		let boundaryError: unknown;
-		try {
-			boundary = await captureBefore(overlapped, eager);
-		} catch (error) {
-			boundaryError = error;
-		}
-		const capturedAt = Date.now();
-		if (boundary) {
-			const after = boundary.versions.snapshot;
-			for (const fin of finishes) {
-				try {
-					fin.resolve({
-						after,
-						versions: boundary.versions,
-						fenced: boundary.fenced,
-						finishStartedAt: startedAt,
-						capturedAt,
-						transitions: collectStructureTransitions(fin.capture.before!, after),
-					});
-				} catch (error) {
-					fin.resolve({ reason: `workspace_transaction_capture:${errorMessage(error)}`, before: fin.capture.before });
-				}
-			}
-			for (const beg of begins) beg.item.resolve(createCaptureHandle(beg.capture, boundary, startedAt));
-			return;
-		}
-		for (const fin of finishes) {
-			fin.resolve({ reason: `workspace_transaction_capture:${errorMessage(boundaryError)}`, before: fin.capture.before });
-		}
-		// A rejected boundary invalidates only intervals that needed that start version.
-		for (const { item, capture } of begins) {
-			capture.boundaryFailure = `workspace_transaction_sync:${errorMessage(boundaryError)}`;
-			item.resolve(createCaptureHandle(capture, undefined, startedAt));
-		}
-	};
 	const runWave = async (wave: WaveItem[]): Promise<void> => {
 		// Seal synchronously upon entering `lock` so later arrivals cannot borrow this wave's snapshot.
 		if (pendingWave === wave) pendingWave = undefined;
-		let groupFinishes: Extract<WaveItem, { kind: "finish" }>[] = [];
-		let groupBegins: { readonly item: Extract<WaveItem, { kind: "begin" }>; readonly capture: Capture }[] = [];
-		const flushPending = async () => {
-			if (!groupFinishes.length && !groupBegins.length) return;
-			const f = groupFinishes;
-			const b = groupBegins;
-			groupFinishes = [];
-			groupBegins = [];
-			await flushGroup(f, b, true, false);
+		const group: { item: WaveItem; capture: Capture }[] = [];
+		const flushPending = async (overlapped = true, eager = false) => {
+			if (!group.length) return;
+			const finishStartedAt = Date.now();
+			let boundary: BoundaryResult | undefined;
+			let failure: string | undefined;
+			try {
+				boundary = await captureBefore(overlapped, eager);
+			} catch (error) {
+				failure = errorMessage(error);
+			}
+			const capturedAt = Date.now();
+			for (const { item, capture } of group) {
+				if (item.kind === "begin") {
+					if (!boundary) capture.boundaryFailure = `workspace_transaction_sync:${failure}`;
+					item.resolve(createCaptureHandle(capture, boundary, finishStartedAt));
+				} else if (!boundary) {
+					item.resolve({ reason: `workspace_transaction_capture:${failure}` });
+				} else {
+					try {
+						const { versions, fenced } = boundary;
+						const after = versions.snapshot;
+						item.resolve({
+							after, versions, fenced, finishStartedAt, capturedAt,
+							transitions: collectStructureTransitions(capture.before!, after),
+						});
+					} catch (error) {
+						item.resolve({ reason: `workspace_transaction_capture:${errorMessage(error)}` });
+					}
+				}
+			}
+			group.length = 0;
 		};
 		for (const item of wave) {
 			if (item.kind === "begin") {
@@ -9112,8 +9109,10 @@ async function createWorkspaceTransactionDriver(
 				if (!shareable) await flushPending();
 				const capture = admitBeginIntoActive(item.enclosing, item.owner);
 				if (initialFailure) item.resolve(createCaptureHandle(capture, undefined, Date.now()));
-				else if (shareable) groupBegins.push({ item, capture });
-				else await flushGroup([], [{ item, capture }], overlapped, !overlapped);
+				else {
+					group.push({ item, capture });
+					if (!shareable) await flushPending(overlapped, !overlapped);
+				}
 				continue;
 			}
 			const { capture } = item;
@@ -9129,10 +9128,9 @@ async function createWorkspaceTransactionDriver(
 				item.resolve({ reason: "overlapping_workspace_transaction" });
 			} else if (!capture.before) {
 				item.resolve({ reason: capture.boundaryFailure ?? initialFailure ?? "workspace_transaction_unavailable" });
-			} else if (shareable) {
-				groupFinishes.push(item);
 			} else {
-				await flushGroup([item], [], capture.status === "overlapping", false);
+				group.push({ item, capture });
+				if (!shareable) await flushPending(capture.status === "overlapping");
 			}
 		}
 		await flushPending();

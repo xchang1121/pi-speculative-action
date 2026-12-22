@@ -748,22 +748,22 @@ function mountsChanged(session: ProcessComputation) {
 type ActiveSession = Awaited<ReturnType<LinuxProcessReuseBackend["allocateSession"]>>["session"];
 /** Preimages and final effects use the same mount-relative versions, even after process exit. */
 async function capturePrivateState(session: ActiveSession, targets?: ReadonlySet<string>) {
-	const { mounts } = session;
+	const { mounts, privateStructure } = session;
 	const startedAt = Date.now();
-	const overlays = new Set<LivePrivateOverlay>();
+	const layers = new Set<LivePrivateOverlay>();
 	if (targets) {
 		for (const target of targets) {
 			const live = resolvePrivateOverlay(mounts, target);
-			if (live) overlays.add(live.overlay);
+			if (live) layers.add(live.overlay);
 		}
 	} else {
-		for (const layer of mounts) if (layer.kind === "private") overlays.add(layer);
+		for (const layer of mounts) if (layer.kind === "private") layers.add(layer);
 	}
-	const versions = await session.privateStructure.captureVersions();
-	const overlayVersions = new Map(await Promise.all(
-		[...overlays].map(async (overlay) => [overlay, await overlay.structure.captureVersions()] as const),
-	));
-	return { startedAt, mounts, versions, overlayVersions };
+	const [versions, ...entries] = await Promise.all([
+		privateStructure.captureVersions(),
+		...Array.from(layers, async (layer) => [layer, await layer.structure.captureVersions()] as const),
+	] as const);
+	return { startedAt, mounts, versions, overlayVersions: new Map(entries) };
 }
 type PrivateView = Awaited<ReturnType<typeof capturePrivateState>>;
 const isOverlayWhiteout = (entry: { readonly captured: { readonly info: BigIntStats } } | undefined) =>
@@ -2699,7 +2699,6 @@ export class LinuxProcessReuseBackend {
 		const hostTmp = await lstat("/tmp", { bigint: true }).catch(() => undefined);
 		if (hostTmp) await chmod(tmpUpper, Number(hostTmp.mode & 0o7777n));
 		const tmpInitialUpperStat = await lstat(tmpUpper, { bigint: true }).catch(() => undefined);
-		const mounts: SessionMountLayer[] = [];
 		const domain = allocation.adopt(ready.collector.open(), (item) => item.close());
 		const upper = path.join(processRoot, "private", "writes", "upper");
 		const metadata = executionRecords(domain.trace(true), upper);
@@ -2724,53 +2723,21 @@ export class LinuxProcessReuseBackend {
 				: speculativeConfig().processReuse.privateFileBytes,
 			maxBytes: speculativeConfig().processReuse.privateTreeBytes,
 		};
-		const privateStructure = allocation.adopt(
-			new WorkspaceStructureCapture(
-				upper,
-				{
-					exclude: [],
-					content: privateContentOptions,
-				},
-				domain,
-			),
-			(item) => item.clear(),
+		const captureLayer = (root: string) => allocation.adopt(
+			new WorkspaceStructureCapture(root, { exclude: [], content: privateContentOptions }, domain),
+			item => item.clear(),
 		);
-		const tmpStructure = allocation.adopt(
-			new WorkspaceStructureCapture(tmpUpper, { exclude: [], content: privateContentOptions }, domain),
-			(item) => item.clear(),
-		);
-		const gitStructure = gitUpper
-			? allocation.adopt(
-					new WorkspaceStructureCapture(gitUpper, { exclude: [], content: privateContentOptions }, domain),
-					(item) => item.clear(),
-				)
-			: undefined;
-		// Deepest covering mount root first (including workspace) so nested mounts (e.g. /tmp/repo/src vs /tmp/repo/.git) dispatch unambiguously.
-		mounts.push(
-			...(
-				[
-					{ kind: "workspace", mountPath: sourceRoot },
-					{
-						kind: "private",
-						mountPath: "/tmp",
-						upperDir: tmpUpper,
-						structure: tmpStructure,
-						initialUpperStat: tmpInitialUpperStat,
-					},
-					...(gitDirectory && gitUpper && gitStructure
-						? [
-								{
-									kind: "private" as const,
-									mountPath: gitDirectory,
-									upperDir: gitUpper,
-									structure: gitStructure,
-									initialUpperStat: gitInitialUpperStat,
-								},
-							]
-						: []),
-				] as SessionMountLayer[]
-			).sort((a, b) => b.mountPath.length - a.mountPath.length),
-		);
+		const privateStructure = captureLayer(upper);
+		const mounts: SessionMountLayer[] = [
+			{ kind: "workspace", mountPath: sourceRoot },
+			{ kind: "private", mountPath: "/tmp", upperDir: tmpUpper, structure: captureLayer(tmpUpper), initialUpperStat: tmpInitialUpperStat },
+		];
+		if (gitDirectory && gitUpper) mounts.push({
+			kind: "private", mountPath: gitDirectory, upperDir: gitUpper,
+			structure: captureLayer(gitUpper), initialUpperStat: gitInitialUpperStat,
+		});
+		// Bind nested names to the most specific mount.
+		mounts.sort((a, b) => b.mountPath.length - a.mountPath.length);
 		let resolveExternalReleased!: () => void;
 		const externalReleased = new Promise<void>((resolve) => {
 			resolveExternalReleased = resolve;

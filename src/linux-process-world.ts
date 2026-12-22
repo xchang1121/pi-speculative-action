@@ -256,32 +256,28 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 	};
 	const sealBranch = (
 		sourceRoot: string, action: ActionKey, parentCheckpoint: WorldCheckpoint | undefined,
-		snapshot: WorkspaceExecutionSnapshot, session: ProcessDelivery, isOperation: boolean, adoptable: boolean,
+		snapshot: WorkspaceExecutionSnapshot, session: ProcessDelivery, adoptable: boolean,
 	) => {
-		const permission = (action.executionContext as ToolInvocation | undefined)?.operation?.permission ?? action;
+		const operation = (action.executionContext as ToolInvocation | undefined)?.operation;
 		const valid = !session.unadoptable?.();
-		const commitBase = !isOperation && adoptable && valid ? ("live" as const) : undefined;
 		const branch = workspaceSandbox.branch(
 			{
 				cwd: sourceRoot, action, parentCheckpoint,
 				validate: () => session.validate(),
 				verifyUnderLocks: session.verifyContinuity ? () => session.verifyContinuity!() : undefined,
 			},
-			commitBase ? { ...snapshot, commitBase } : snapshot,
+			operation ? { ...snapshot, publication: "inputs" } : adoptable && valid ? { ...snapshot, commitBase: "live" } : snapshot,
 		);
-		const deliver = (commit: () => Promise<ToolSettlement>) => () => {
-			if (isOperation) throw new Error("internal process output cannot commit an enclosing tool");
-			return session.ownership.commit(commit);
-		};
+		const deliver = (commit: () => Promise<ToolSettlement>) => () => session.ownership.commit(commit);
 		const dispose = branch.dispose?.bind(branch);
 		return Object.assign(branch, {
 			effectFree: branch.effectFree === true && valid,
 			capturedBytes: branch.capturedBytes + (session.evidenceBytes?.() ?? 0),
 			computationDependencies: session.computationDependencies(),
-			operations: Object.freeze(
-				options.completedOnly ? [] : session.executionBindings().map((binding) => describeOperation(binding, permission)),
-			),
-			commit: deliver(branch.commit.bind(branch)),
+			operations: Object.freeze(options.completedOnly ? [] : session.executionBindings().map((binding) =>
+				describeOperation(binding, operation?.permission ?? action),
+			)),
+			commit: operation ? branch.commit : deliver(branch.commit.bind(branch)),
 			...(branch.commitValidated ? { commitValidated: deliver(branch.commitValidated.bind(branch)) } : {}),
 			dispose: async () => {
 				try {
@@ -504,7 +500,7 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 									await inputs?.[Symbol.asyncDispose]();
 								}
 							});
-							return sealBranch(sourceRoot, context.action, context.parentCheckpoint, snapshot, admission!, Boolean(operation), adoptable);
+							return sealBranch(sourceRoot, context.action, context.parentCheckpoint, snapshot, admission!, adoptable);
 						} catch (error) {
 							await (admission as ProcessDelivery | undefined)?.dispose?.();
 							context.signal.throwIfAborted();

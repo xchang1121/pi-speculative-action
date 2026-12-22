@@ -141,7 +141,7 @@ processTest("one private retry covers recursive enumeration of a newly observed 
 	await mkdir(path.join(f.workspace, "tree", "one", "two", "three"), { recursive: true });
 	await f.write("tree/one/two/three/file", "hello");
 	const command = 'walk(){ local p; for p in "$1"/*; do if [ -d "$p" ]; then walk "$p"; else printf "%s\\n" "$p"; fi; done; }; d=tr; walk "${d}ee"';
-	await f.tool.execute("oracle", { command });
+	// The native oracle publishes its result. Exercise the private retry before warming the shared key.
 	await f.prepare();
 	const capture = vi.spyOn(WorkspaceSandboxService.prototype, "capture");
 	try {
@@ -150,6 +150,7 @@ processTest("one private retry covers recursive enumeration of a newly observed 
 		expect(textOutput(branch.output.result)).toBe("tree/one/two/three/file\n");
 		expect((await branch.validate!()).status).toBe("valid");
 		expect(capture).toHaveBeenCalledTimes(2);
+		expect(textOutput(await f.tool.execute("oracle", { command }))).toBe(textOutput(branch.output.result));
 	} finally {
 		capture.mockRestore();
 	}
