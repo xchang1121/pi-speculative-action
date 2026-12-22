@@ -560,8 +560,8 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 	private releaseUnreferenced(entry: Entry<Output>, retire = false) {
 		if (this.hasActiveLeases(entry, retire)) return;
 		if (this.running.has(entry)) {
-			// Demand for child computations outlives the root receipt. Retiring execution preserves sealed intervals.
-			if (retire || ((entry.fulfilled || entry.parent) && entry.processExitedAt === undefined) || !this.limits().maxEntries)
+			// The cache owns a fill while its version is usable. Losing a proposal only removes its lease.
+			if (retire || ((entry.fulfilled || entry.forkRetirement) && entry.processExitedAt === undefined) || !this.limits().maxEntries)
 				entry.controller.abort(new ExecutionRetired());
 		} else if (candidateBranch(entry) && phase(entry) === "settled" && !this.isCacheRetained(entry))
 			this.remove(entry);

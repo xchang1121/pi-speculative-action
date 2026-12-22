@@ -1030,6 +1030,7 @@ test("hard concurrency limits apply equally without source preemption and adopte
 	}
 });
 test("effect-free exclusive branches unwind dependent continuations to root while mutating branches preserve parent isolation", async () => {
+	const started = gated();
 	let childForks = 0;
 	let nativeCalls = 0;
 	const session = new LocalExecutionSession<string>({
@@ -1039,6 +1040,7 @@ test("effect-free exclusive branches unwind dependent continuations to root whil
 		route: async () => exclusive,
 		authorize: async () => ({ ok: true }),
 		fork: async (c, _k, _r, id, _sig, _resources, parent) => {
+			if (c.input.command === "successor") await started.wait();
 			if (c.input.command === "child") childForks++;
 			const effectFree = c.input.command !== "mutate";
 			return {
@@ -1069,6 +1071,15 @@ test("effect-free exclusive branches unwind dependent continuations to root whil
 		expect(await underMut.completion).toMatchObject({ status: "completed", output: "after-mut" });
 		expect(await session.execute({ tool: "bash", input: { command: "after-mut" } })).toMatchObject({ served: false, output: "native:after-mut" });
 		expect(nativeCalls).toBe(1);
+		const successor = { tool: "bash", input: { command: "successor" } };
+		const offer = session.speculate(successor, { after: mut.runID });
+		await started.entered;
+		session.release(offer.runID);
+		expect(await offer.completion).toMatchObject({ status: "cancelled" });
+		expect((await session.execute({ tool: "bash", input: { command: "mutate" } })).served).toBe(true);
+		started.release();
+		await session.flush();
+		expect(await session.execute(successor)).toMatchObject({ served: true, output: "successor", producerRunID: offer.runID });
 		// Verify EffectTransaction sealing preserves effectFree through the ToolExecutionGateway boundary.
 		const gw = new ToolExecutionGateway([
 			{
@@ -1085,7 +1096,7 @@ test("effect-free exclusive branches unwind dependent continuations to root whil
 		const tx = await gw.executeSpeculative({ tool: "bash", callID: "ef-1", input: { command: "ls" } }, gwRoute, {});
 		expect(tx.effectFree).toBe(true);
 		await gw.dispose();
-	} finally { await session.close(); }
+	} finally { started.release(); await session.close(); }
 });
 test("a revised streamed argument uses the final call's observation for the next decision", async () => {
 	const dir = await directories.create();
