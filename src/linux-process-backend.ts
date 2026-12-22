@@ -115,7 +115,6 @@ import {
 	createEventLoopSlice,
 	estimateStructuredBytes,
 	filesystemPathIndex,
-	releaseOnce,
 	ignoreMissing,
 	digestObject,
 	errorMessage,
@@ -840,22 +839,42 @@ function readProcessAncestors(pid: number): readonly number[] {
 	}
 	return ancestors;
 }
+interface ObservedBinding {
+	readonly binding: ProcessExecutionBinding;
+	readonly lineage?: ObservedProcessLineage;
+}
+function retainBinding(
+	observation: NativeObservation,
+	order: number,
+	binding: ProcessExecutionBinding,
+	lineage: Omit<ObservedProcessLineage, "exitOrder"> | undefined,
+	limit: number,
+	learnedKey?: string,
+): void {
+	const { bindings, learned } = observation;
+	if (learnedKey !== undefined) {
+		limit = Math.min(limit, speculativeConfig().processReuse.learnedLaunches);
+		const victim = learned.has(learnedKey) ? learnedKey : bindings.size >= limit ? learned.keys().next().value : undefined;
+		if (victim !== undefined) {
+			bindings.delete(learned.get(victim)!);
+			learned.delete(victim);
+		}
+	}
+	if (bindings.size >= limit) return;
+	bindings.set(order, { binding, ...(lineage && { lineage: { ...lineage, exitOrder: observation.ordering } }) });
+	if (learnedKey !== undefined) learned.set(learnedKey, order);
+}
 /** Drop learned child launches whose enclosing ancestor process is already retained in the same native observation. */
-function dominantBindings(
-	bindings: ReadonlyMap<number, ProcessExecutionBinding>,
-	lineage: ReadonlyMap<number, ObservedProcessLineage>,
-): readonly ProcessExecutionBinding[] {
+function dominantBindings(bindings: ReadonlyMap<number, ObservedBinding>): readonly ProcessExecutionBinding[] {
 	const activeByPid = new Map<number, Array<{ readonly startOrder: number; readonly exitOrder: number }>>();
-	for (const order of bindings.keys()) {
-		const info = lineage.get(order);
+	for (const [order, { lineage: info }] of bindings) {
 		if (!info) continue;
 		const spans = activeByPid.get(info.pid) ?? [];
 		spans.push({ startOrder: order, exitOrder: info.exitOrder });
 		activeByPid.set(info.pid, spans);
 	}
 	const filtered = new Map<number, ProcessExecutionBinding>();
-	for (const [order, binding] of bindings) {
-		const info = lineage.get(order);
+	for (const [order, { binding, lineage: info }] of bindings) {
 		const subsumed = info?.ancestors.some((ancestorPid) =>
 			activeByPid
 				.get(ancestorPid)
@@ -870,20 +889,17 @@ const orderedBindings = (bindings: ReadonlyMap<number, ProcessExecutionBinding>)
 	Object.freeze([...bindings].sort(([left], [right]) => left - right).map(([, binding]) => binding));
 interface NativeObservation extends Pick<ExecutionResourceContext, "inputs" | "acceptOperationScope"> {
 	readonly scope?: ExecutionScope;
-	ordering: Int32Array;
+	ordering: number;
 	closed: boolean;
 	readonly learn: boolean;
 	discovered: number;
-	pending: number;
 	readonly reuseEnabled: boolean;
 	readonly learned: Map<string, number>;
-	readonly bindings: Map<number, ProcessExecutionBinding>;
-	readonly bindingLineage: Map<number, ObservedProcessLineage>;
+	readonly bindings: Map<number, ObservedBinding>;
 	readonly computations: TimelineDependency[];
 	readonly heldClock: ActorHeldClock;
 	readonly metrics: MutableLinuxProcessReuseMetrics;
 	syncIntercept?: () => void;
-	claims?: Int32Array;
 	effects?: Pick<WorkspaceSandboxService, "commitDelta">;
 }
 const OUTPUT_CAPTURE_INCOMPLETE_REASONS: ReadonlySet<string> = new Set([
@@ -920,17 +936,15 @@ export class LinuxProcessReuseBackend {
 	): Promise<Value> {
 		const observation: NativeObservation = {
 			scope: snapshotExecutionScope(scope),
-			ordering: new Int32Array(new SharedArrayBuffer(4)),
+			ordering: 0,
 			closed: false,
 			learn,
 			reuseEnabled,
 			discovered: 0,
-			pending: 0,
 			learned: new Map(),
 			inputs: reuseEnabled ? inputs : undefined,
 			acceptOperationScope,
-			bindings: new Map<number, ProcessExecutionBinding>(),
-			bindingLineage: new Map<number, ObservedProcessLineage>(),
+			bindings: new Map(),
 			computations: [] as TimelineDependency[],
 			heldClock: new ActorHeldClock(),
 			metrics: emptyWorldReuseMetrics(),
@@ -941,7 +955,7 @@ export class LinuxProcessReuseBackend {
 			observation.closed = true;
 			try {
 				observe(
-					dominantBindings(observation.bindings, observation.bindingLineage),
+					dominantBindings(observation.bindings),
 					Object.freeze([...observation.computations, ...observation.heldClock.dependencies()]),
 				);
 			} catch {
@@ -5005,9 +5019,8 @@ export class LinuxProcessReuseBackend {
 		}
 	}
 	private isLearningHeldExec(observation: ReturnType<LinuxProcessReuseBackend["observations"]["getStore"]>, scope?: ExecutionScope): boolean {
-		const limit = speculativeConfig().processReuse.learnedLaunches;
-		return Boolean(observation?.learn) && !observation!.closed && sameScope(observation!.scope, scope) &&
-			observation!.discovered < limit && observation!.pending < limit;
+		return !!observation?.learn && !observation.closed && sameScope(observation.scope, scope) &&
+			observation.discovered < speculativeConfig().processReuse.learnedLaunches;
 	}
 	private inspectHeldExecTarget(process: HeldExecProcess, reuseEnabled: boolean, awaitStore: false):
 		| { readonly kind: "bypass" }
@@ -5103,35 +5116,7 @@ export class LinuxProcessReuseBackend {
 		validationCache?: SharedValidationCache,
 	): Promise<HeldExecDecision> {
 		const observation = this.observations.getStore();
-		let releaseLearning: (() => void) | undefined;
 		const measured = (decision: HeldExecDecision): HeldExecDecision => {
-			if (decision.kind === "replay" && observation?.claims) {
-				const settle = decision.settle;
-				const claims = observation.claims;
-				Atomics.add(claims, 0, 1);
-				decision = {
-					...decision,
-					settle: releaseOnce((consumed: boolean) => {
-						if (!consumed) Atomics.sub(claims, 0, 1);
-						return settle?.(consumed);
-					}),
-				};
-			}
-			if (releaseLearning && decision.kind === "continue" && decision.observeCompletion) {
-				const complete = decision.observeCompletion;
-				const release = releaseLearning;
-				releaseLearning = undefined;
-				decision = {
-					...decision,
-					observeCompletion: async (...args) => {
-						try {
-							await complete(...args);
-						} finally {
-							release();
-						}
-					},
-				};
-			}
 			decision =
 				decision.kind === "continue"
 					? { ...decision, observeCompletion: decision.observeCompletion && AsyncLocalStorage.bind(decision.observeCompletion) }
@@ -5150,7 +5135,7 @@ export class LinuxProcessReuseBackend {
 				: { ...decision, observeTiming: (timing) => { if (!observation.closed) observation.heldClock.record(timing); } };
 		};
 		const learning = this.isLearningHeldExec(observation, scope);
-		const order = observation ? Atomics.add(observation.ordering, 0, 1) + 1 : 0;
+		const order = observation ? ++observation.ordering : 0;
 		let settle: ((consumed: boolean) => void | Promise<void>) | undefined;
 		this.add(undefined, "requests");
 		try {
@@ -5178,17 +5163,9 @@ export class LinuxProcessReuseBackend {
 			const completionRecorder = record ?? passiveRecord;
 			const descriptorNames = checkReplayableDescriptors(process.pid);
 			installedStat ??= statSync(installed, { bigint: true });
-			if (learning) {
-				const learnLimit = speculativeConfig().processReuse.learnedLaunches;
-				observation!.discovered++;
-				observation!.pending++;
-				if (observation!.discovered >= learnLimit || observation!.pending >= learnLimit)
-					observation!.syncIntercept?.();
-				releaseLearning = releaseOnce(() => {
-					observation!.pending--;
-					if (observation!.discovered < learnLimit && observation!.pending < learnLimit)
-						observation!.syncIntercept?.();
-				});
+			if (learning && observation) {
+				observation.discovered++;
+				if (observation.discovered >= speculativeConfig().processReuse.learnedLaunches) observation.syncIntercept?.();
 			}
 			const prefetched = { cwd, argv: prefetchedArgv, statusText: process.statusText };
 			const snapshot =
@@ -5225,25 +5202,7 @@ export class LinuxProcessReuseBackend {
 					cwd: projection.toLogical(snapshot.cwd), executable: executablePath, sourceRoot,
 					outputRoute: snapshot.outputRoute,
 				}, durationMs, aliasKey, reservation?.work);
-				if (!binding) return;
-				const limit = Math.min(this.store.limits.maxCertificates, speculativeConfig().processReuse.learnedLaunches);
-				const victim = observation!.learned.has(weakKey) ? weakKey :
-					observation!.bindings.size >= limit ? observation!.learned.keys().next().value : undefined;
-				if (victim !== undefined) {
-					const victimOrder = observation!.learned.get(victim)!;
-					observation!.bindings.delete(victimOrder);
-					observation!.bindingLineage.delete(victimOrder);
-					observation!.learned.delete(victim);
-				}
-				if (observation!.bindings.size < limit) {
-					observation!.bindings.set(order, binding);
-					if (lineage)
-						observation!.bindingLineage.set(order, {
-							...lineage,
-							exitOrder: Atomics.load(observation!.ordering, 0),
-						});
-					observation!.learned.set(weakKey, order);
-				}
+				if (binding) retainBinding(observation!, order, binding, lineage, this.store.limits.maxCertificates, weakKey);
 			};
 			const cachedExe = installedStat.nlink ? cachedCapture(installedStat, executable) : undefined;
 			let identity: ExecPrototype | undefined;
@@ -5387,18 +5346,8 @@ export class LinuxProcessReuseBackend {
 				adopted: () => {
 					const binding = acquired.producer?.binding;
 					if (observation && !observation.closed && sameScope(observation.scope, scope)) {
-						if (
-							binding &&
-							this.handoffs.resolveBinding(binding, scope) &&
-							observation.bindings.size < this.store.limits.maxCertificates
-						) {
-							observation.bindings.set(order, binding);
-							if (lineage)
-								observation.bindingLineage.set(order, {
-									...lineage,
-									exitOrder: Atomics.load(observation.ordering, 0),
-								});
-						}
+						if (binding && this.handoffs.resolveBinding(binding, scope))
+							retainBinding(observation, order, binding, lineage, this.store.limits.maxCertificates);
 						// Native acknowledgement consumes borrowed inputs; lookup alone is validation.
 						observation.computations.push(computation);
 					}
@@ -5428,11 +5377,7 @@ export class LinuxProcessReuseBackend {
 			this.setError(undefined, `actor_child:${errorMessage(error)}`, "bypasses");
 			return measured({ kind: "continue" });
 		} finally {
-			try {
-				await settle?.(false);
-			} finally {
-				releaseLearning?.();
-			}
+			await settle?.(false);
 		}
 	}
 	private add(session: ActiveSession | undefined, metric: CountedReuseMetric, value = 1): void {
