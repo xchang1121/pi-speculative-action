@@ -167,7 +167,6 @@ import {
 	captureMetadataDependency,
 	createSharedValidationCache,
 	describeStaleDependency,
-	withDependencyValidationScope,
 	ProcessHandoffOwnership,
 	ProcessHandoffRegistry,
 	ProcessReusePlanner,
@@ -1489,59 +1488,6 @@ export class LinuxProcessReuseBackend {
 		}
 		return overlap ? "unknown" : "disjoint";
 	}
-	/** Whether a run of a learned launch would redo work: no result of it, this session's or stored, holds on the workspace now. */
-	async bindingStale(binding: ProcessExecutionBinding, abortSignal?: AbortSignal): Promise<boolean> {
-		if (this.disposal || abortSignal?.aborted) return false;
-		const invocation = this.handoffs.resolveBinding(binding, binding.scope);
-		if (!invocation) return false;
-		const stale = await this.store
-			.read(async (signal) => {
-				const projection = new ExecutionPathProjection({
-					sourceRoot: invocation.sourceRoot,
-					workspaceRoot: invocation.sourceRoot,
-				});
-				const { output } = await TimelineInterval.collect(() =>
-					this.boundRequest(binding, invocation, projection, signal),
-				);
-				if (this.disposal || signal.aborted) return false;
-				const lookupKeys = new Set(processLookupKeys(output.prototype).weakKeys);
-				const checked = new Set<Sha256Digest>();
-				let sawIndeterminate = false;
-				return withDependencyValidationScope({ signal }, async (validate) => {
-					for (const lookupKey of lookupKeys) {
-						for (const candidates of [
-							this.handoffs.results(lookupKey, binding.scope),
-							this.store.candidatesByWeakKey(lookupKey, invocation.executable, checked, signal),
-						])
-							for await (const certificate of candidates) {
-								if (signal.aborted) return false;
-								if (checked.has(certificate.id)) continue;
-								checked.add(certificate.id);
-								const result = await TimelineInterval.collect(() =>
-									// A recorded run suppresses repeated preparation while its inputs hold, including after failure.
-									validate(certificate.dependencyCertificate, {
-										acceptedTaints: certificate.dependencyCertificate.taints,
-										signal,
-										failFast: true,
-									}),
-								).then(
-									(r) => r.output,
-									(error) => {
-										if (signal.aborted) throw error;
-										return undefined;
-									},
-								);
-								if (signal.aborted) return false;
-								if (result?.status === "valid") return false;
-								if (!result || result.status === "indeterminate") sawIndeterminate = true;
-							}
-					}
-					return !signal.aborted && !sawIndeterminate;
-				});
-			}, abortSignal)
-			.catch(() => false);
-		return stale;
-	}
 	/** Keep possible publication visible through preparation, execution, and final evidence capture. */
 	async withProducer<Value>(run: () => Promise<Value>): Promise<Value> {
 		this.producers++;
@@ -2267,7 +2213,7 @@ export class LinuxProcessReuseBackend {
 				(bound.producer && !stableEqual(bound.producer,
 					speculativeProducerProof(ready, sensitivePaths(this.options.storeRoot, this.options.deniedPaths), LEAF_POLICY_ID))))
 				throw new Error("process execution binding is unavailable in this scope");
-			return (await this.boundRequest(invocation, bound, projection, signal, true)).prototype;
+			return withSubcomputeScope(async () => (await this.boundRequest(invocation, bound, projection, signal)).prototype);
 		});
 		const keys = processLookupKeys(prototype);
 		const reserved = await TimelineInterval.outside(() => this.acquireProcess(keys, {
@@ -2278,7 +2224,10 @@ export class LinuxProcessReuseBackend {
 			kind: "work" as const,
 			computation: session, reservation: { ...reserved, key: keys.weakKey }, release: () => this.handoffs.withdraw(reserved.work),
 		};
-		if (reserved.kind !== "hit") throw new Error("process work reservation failed");
+		if (reserved.kind !== "hit") {
+			signal.throwIfAborted();
+			throw new Error("process work reservation failed");
+		}
 		return TimelineInterval.outside(async () => {
 			const { plan } = reserved;
 			const admission = this.delivery(session, ready);
@@ -2588,7 +2537,7 @@ export class LinuxProcessReuseBackend {
 							computation: preparation,
 						} = await TimelineInterval.outside(() =>
 							TimelineInterval.measure(() =>
-								this.boundRequest(binding, invocation, session.projection, session.signal, true),
+								this.boundRequest(binding, invocation, session.projection, session.signal),
 							),
 						);
 						this.add(session.task, "requests");
@@ -5012,24 +4961,21 @@ export class LinuxProcessReuseBackend {
 		invocation: BoundProcessInvocation,
 		projection: ExecutionPathProjection,
 		signal: AbortSignal,
-		launch = false,
 	) {
 		const cwd = projection.toPhysical(invocation.cwd);
 		const executable = projection.toPhysical(invocation.executable);
 		if (!cwd || !executable) throw new Error("bound process paths are unmapped");
-		if (launch) {
-			try {
-				if (!statSync(cwd).isDirectory()) throw new Error(`bound process cwd is not a directory: ${invocation.cwd}`);
-			} catch (error) {
-				if (error instanceof Error && error.message.startsWith("bound process cwd")) throw error;
-				throw new Error(`bound process cwd is unavailable: ${invocation.cwd}`);
-			}
+		try {
+			if (!statSync(cwd).isDirectory()) throw new Error(`bound process cwd is not a directory: ${invocation.cwd}`);
+		} catch (error) {
+			if (error instanceof Error && error.message.startsWith("bound process cwd")) throw error;
+			throw new Error(`bound process cwd is unavailable: ${invocation.cwd}`);
 		}
-		const environment = launch && invocation.stepIdentity
+		const environment = invocation.stepIdentity
 			? { ...invocation.environment, ...await controlledRuntimeEnvironment(invocation.environment, false) }
 			: invocation.environment;
 		const request = { ...invocation, cwd, environment };
-		const identity = launch ? controlledSubcomputeChannel(environment)?.identity : invocation.stepIdentity;
+		const identity = controlledSubcomputeChannel(environment)?.identity;
 		const prototype = await this.prototype(projection, request, executable, identity);
 		if (processWeakKey(prototype) !== binding.key) throw new Error("bound process execution context changed");
 		signal.throwIfAborted();

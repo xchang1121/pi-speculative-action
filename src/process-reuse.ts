@@ -1865,6 +1865,7 @@ export interface ProcessExecutionBinding {
 	/** Latest completed native observation, or the owned result's execution time. */
 	readonly executionMs: number;
 	readonly scope: ExecutionScope;
+	readonly writesVersion?: boolean;
 	readonly available: boolean;
 }
 type HandoffResult = {
@@ -2026,6 +2027,8 @@ export class ProcessHandoffRegistry<Invocation = never> {
 		const owner = new WeakRef(this.invocations);
 		const binding = Object.freeze({
 			key,
+			writesVersion: record.state.status === "completed" &&
+				record.state.result.candidate.result.journal.some(event => event.kind === "workspace"),
 			scope: record.scope,
 			get executionMs(): number {
 				return owner.deref()?.get(this)?.executionMs ?? 0;

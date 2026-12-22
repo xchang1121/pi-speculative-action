@@ -45,7 +45,6 @@ import { createPatternPlanSource, patternAwareSettings } from "./pattern-aware.t
 import { piToolErrorSettlement } from "./pi-tool-invocation.ts";
 import { asRecord, immutableSnapshot, isImmutableSnapshot, speculativeTempDir, stableValueHash } from "./primitives.ts";
 import { type ResourceVersionToken, tryObserveResourceChanges } from "./resource-version.ts";
-import { withRetainedFilesystemReadView } from "./filesystem-evidence.ts";
 import { ProvenanceCertificateStore } from "./reuse-store.ts";
 import type {
 	ActualToolCall,
@@ -713,7 +712,6 @@ function assembleAgentExecutionHost(
 		error?: { value: unknown };
 		rejections: CandidateRejection[];
 		steps?: Map<string, SubcomputeCounts>;
-		observedBindingIds?: Set<string>;
 		admission?: AbortController;
 		nativeMutated?: boolean;
 		writtenPaths?: readonly string[];
@@ -825,19 +823,22 @@ function assembleAgentExecutionHost(
 		drafterPlans.source,
 		...(options.actorForkPlanSource ? [options.actorForkPlanSource.source] : []),
 	];
-	const remembered = new Map<string, { key: ActionKey; binding: ExecutionOperationBinding }>();
-	const operationId = (binding: ExecutionOperationBinding) =>
-		JSON.stringify([binding.backend, binding.identity, binding.permissionHash]);
-	const remember = (key: ActionKey | undefined, bindings: readonly ExecutionOperationBinding[] = [], recordIds?: Set<string>) => {
+	// One refresh subscription per operation. Replace the entire (permission, capability)
+	// pair together. The index authorizes neither launch nor replay.
+	const operations = new Map<string, { key: ActionKey; binding: ExecutionOperationBinding; requested: boolean }>();
+	const recordOperations = (key: ActionKey | undefined, bindings: readonly ExecutionOperationBinding[] = [], consumed = false) => {
 		if (!key || closed || !currentSettings.prepareObservedOperations) return;
 		for (const binding of bindings) {
 			if (binding.permissionHash !== key.hash || binding.available === false || binding.fed) continue;
-			const id = operationId(binding);
-			recordIds?.add(id);
-			remembered.delete(id);
-			remembered.set(id, { key, binding });
-			if (remembered.size > currentSettings.resourceCacheMaxEntries)
-				remembered.delete(remembered.keys().next().value!);
+			const id = JSON.stringify([binding.backend, binding.identity]);
+			const requested = consumed || operations.get(id)?.requested === true;
+			// A cached result alone owns no future execution. A delivery or independent
+			// output version can carry the operation forward across an input change.
+			if (!requested && !binding.writesVersion) continue;
+			operations.delete(id);
+			operations.set(id, { key, binding, requested });
+			if (operations.size > currentSettings.resourceCacheMaxEntries)
+				operations.delete(operations.keys().next().value!);
 		}
 	};
 	const isExcludedWorkspacePath = (target: string) => {
@@ -899,7 +900,7 @@ function assembleAgentExecutionHost(
 							},
 						);
 					const branch = await (service ? service.run(() => measured(call, runFork)) : runFork());
-					remember((action.executionContext as ToolInvocation | undefined)?.operation?.permission ?? action, branch.operations);
+					recordOperations((action.executionContext as ToolInvocation | undefined)?.operation?.permission ?? action, branch.operations);
 					return branch;
 				},
 				capture: async (call, action, signal) => {
@@ -968,7 +969,7 @@ function assembleAgentExecutionHost(
 									scope,
 									invoke,
 									(bindings, steps) => {
-										remember(action, bindings, (state.observedBindingIds ??= new Set()));
+										recordOperations(action, bindings, true);
 										if (steps) observedSteps.push(...steps);
 									},
 									currentSettings.prepareObservedOperations,
@@ -1011,7 +1012,7 @@ function assembleAgentExecutionHost(
 							const delta = cursor.manager.changesSince(cursor);
 							const mutated = delta.uncertain || delta.paths.some((p) => !isExcludedWorkspacePath(p));
 							if (state) state.nativeMutated = mutated;
-							if (state && !mutated && currentSettings.prepareObservedOperations && remembered.size) state.nativeCursor = cursor;
+							if (state && !mutated && currentSettings.prepareObservedOperations && operations.size) state.nativeCursor = cursor;
 							else void Promise.resolve(cursor.release()).catch(() => {});
 							return {
 								mutated,
@@ -1021,8 +1022,8 @@ function assembleAgentExecutionHost(
 						},
 					};
 				},
-				observed: async (call, _key, branch) => {
-					if (branch?.operations?.length) calls.get(call)!.observedBindingIds = new Set(branch.operations.map(operationId));
+				observed: async (_call, key, branch) => {
+					if (branch?.operations) recordOperations(key, branch.operations, true);
 				},
 				rejection: (call, rejection) => calls.get(call)?.rejections.push(rejection),
 				event: (call, id, route, status, ms, branch, failure) => {
@@ -1395,25 +1396,24 @@ function assembleAgentExecutionHost(
 				.catch(() => {});
 		}
 	};
-	const prepareOperations = (state: CallRecord, admitSignal: AbortSignal) => {
-		const { tools, turnID, observedBindingIds, writtenPaths } = state;
+	const refreshOperations = (state: CallRecord, admitSignal: AbortSignal) => {
+		const { tools, turnID, writtenPaths } = state;
 		if (!local || !tools || !currentSettings.enabled || !currentSettings.prepareObservedOperations ||
 			currentSettings.reuseEnabled === false || closed || admitSignal.aborted) return;
 		const session = local;
 		void pending.track(Promise.allSettled(
-			[...remembered].map(async ([id, item]) => {
-				const { key, binding } = item;
-				if (binding.available === false || binding.fed) return remembered.delete(id);
-				if (observedBindingIds?.has(id) || admitSignal.aborted) return;
+			[...operations].map(async ([id, item]) => {
+				const { key, binding, requested } = item;
+				if (binding.available === false || binding.fed) return operations.delete(id);
+				// The current demand already executed this action. Its own changes are not a new demand.
+				if (key.key === state.binding.action?.key || admitSignal.aborted) return;
 				const tool = tools.find((t) => t.name === key.tool);
 				if (!tool || stableValueHash(tool.parameters ?? null) !== key.schemaHash) return;
 				const change = writtenPaths && binding.change?.(writtenPaths);
-				if (change === "disjoint") return;
-				if (change !== "direct" && !(await withRetainedFilesystemReadView(async () => binding.stale?.(admitSignal)))) return;
-				if (closed || admitSignal.aborted || remembered.get(id) !== item) return;
+				if (change === "disjoint" || (change !== "direct" && !requested)) return;
 				const permission = (await resolveBinding(tool.name, key.input, key.schemaHash, tool)).action;
 				const definition = permission && actionSemantics.definition(permission);
-				if (!permission || permission.hash !== binding.permissionHash || !definition || closed || admitSignal.aborted)
+				if (!permission || permission.key !== key.key || permission.hash !== binding.permissionHash || !definition || closed || admitSignal.aborted || operations.get(id) !== item)
 					return;
 				const call: ExecutionCall = { tool: tool.name, input: key.input };
 				const epoch = definition.epoch + ":operation:" + binding.backend;
@@ -1590,7 +1590,7 @@ function assembleAgentExecutionHost(
 							void executionGateway.prewarm(options.cwd);
 							if (late?.paths.length && !late.uncertain) state.writtenPaths = late.paths;
 							if (mutated || late?.uncertain || late?.paths.some((p) => !isExcludedWorkspacePath(p)))
-								prepareOperations(state, admitSignal);
+								refreshOperations(state, admitSignal);
 						});
 					}
 				}

@@ -709,14 +709,14 @@ export interface ExecutionOperationBinding {
 	readonly semantics: Pick<ActionSemanticsDefinition, "effect" | "requirements" | "resourceScope">;
 	/** Live preparation hint only; true never replaces backend permission or dependency checks. */
 	readonly available?: boolean;
+	/** This output carries an independent filesystem version, even before delivery. */
+	readonly writesVersion?: boolean;
 	/** Latest observed execution duration (ms) for prioritizing expensive operations during preparation. */
 	readonly executionMs?: number;
 	/** Retrieval hint only. The issuing backend must check the current enclosing action's complete K(a). */
 	readonly permissionHash: string;
 	/** An input may overlap a known mutation. Does not validate results. */
 	readonly change?: (paths: readonly string[]) => "direct" | "disjoint" | "unknown";
-	/** Whether a run now would redo it: no result of it the backend holds is still valid for the workspace. */
-	readonly stale?: (signal?: AbortSignal) => Promise<boolean>;
 	/** It reads what another process writes while it runs: alone, it runs only up to that input. */
 	readonly fed?: true;
 }
