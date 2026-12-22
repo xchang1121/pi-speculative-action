@@ -561,7 +561,6 @@ async function readWriterTrace(
 interface DomainExecution {
 	readonly channel?: ReturnType<typeof controlledSubcomputeChannel>;
 	readonly pid: number;
-	readonly ancestors: readonly number[];
 	readonly rootTrace: TraceTail;
 	readonly execution: { readonly pid: number; readonly start: number };
 	readonly endpoints: readonly [string, string];
@@ -572,10 +571,6 @@ interface LiveAdoptabilityResult {
 	readonly reason: string;
 	readonly transient?: boolean;
 }
-type CommittedReplayedMeta = {
-	readonly pid: number;
-	readonly ancestors?: readonly number[];
-};
 function registerSessionWriter(session: ActiveSession, writer: SessionWriter): void {
 	session.writers.add(writer);
 	session.ownWriters.push(writer);
@@ -699,12 +694,10 @@ interface ProcessSessionInput extends ProcessComputationInput {
 	readonly workspace: SandboxWorkspaceContext;
 	readonly onStaleMetadata?: (target: string) => void;
 }
-// The reservation, admission and demand belong to a computation, even if it never needs a process tree.
+// The reservation belongs to a computation, even if it never needs a process tree.
 function processComputation(input: ProcessComputationInput, publication: AbortSignal) {
 	const notify = input.onConsumerRefs;
-	const onConsumerRefsHandler = (count: number, waiting: number, boosted: number) => {
-		if (waiting > 0) session.demand?.abort();
-		else if (session.demand?.signal.aborted) session.demand = new AbortController();
+	const onConsumerRefsHandler = (count: number, _waiting: number, boosted: number) => {
 		const priority = boosted > 0;
 		if (session.domainBoosted !== priority) {
 			session.domainBoosted = priority;
@@ -726,7 +719,6 @@ function processComputation(input: ProcessComputationInput, publication: AbortSi
 		computations: [] as TimelineDependency[],
 		incompleteReasons: new Set<string>(),
 		onUnadoptable: input.onUnadoptable,
-		demand: new AbortController() as AbortController | undefined,
 		domainBoosted: false,
 		metrics: emptyWorldReuseMetrics() as MutableLinuxProcessReuseMetrics,
 		admission: { kind: "unverified" } as SessionAdmissionState,
@@ -2542,14 +2534,9 @@ export class LinuxProcessReuseBackend {
 				this.pendingCertificates?.release();
 				if (files && !this.disposal) return this.publishFileInputs(files, session, undefined, take);
 			};
-			const drain = () => {
-				session.task.demand?.abort();
-				session.task.demand = undefined;
-				return session.lifecycle.drain();
-			};
 			const seal = () => sealing ??= this.withProducer(() =>
 				withRetainedFilesystemReadView(async () => {
-					await drain();
+					await session.lifecycle.drain();
 					try {
 						session.signal.throwIfAborted();
 						return await this.sealSessionEvidence(session);
@@ -2651,7 +2638,7 @@ export class LinuxProcessReuseBackend {
 						try {
 							if (sealing || (!aborted && boundary)) await seal().catch(() => undefined);
 							else {
-								await drain();
+								await session.lifecycle.drain();
 								const tx = await session.sealing.transaction?.catch(() => undefined);
 								await tx?.abort(true).catch(() => undefined);
 								await clearExecutionState();
@@ -2889,7 +2876,6 @@ export class LinuxProcessReuseBackend {
 			writers: workspaceWriterRecords(input.workspace),
 			ownWriters: [] as SessionWriter[],
 			writersByPid: new Map<number, SessionWriter[]>(),
-			committedReplayedMetaByPath: new Map<string, CommittedReplayedMeta[]>(),
 			fileEvidence: new WeakMap<object, SessionWriter>(),
 			// Children write into their parent's captured output sockets.
 			outputs: {
@@ -3132,18 +3118,18 @@ export class LinuxProcessReuseBackend {
 			const domain: DomainExecution = {
 				channel: owner.channel,
 				pid: held.pid,
-				ancestors: readProcessAncestors(held.pid),
 				rootTrace: source,
 				execution: { pid: held.pid, start },
 				endpoints: context.outputEndpoints,
 				scheduling: context.scheduling,
 				resume: () => {
-					session.signal.throwIfAborted();
+					const stop = held.signal ?? session.signal;
+					stop.throwIfAborted();
 					// A terminal receipt transfers this interval from live execution to independent sealing.
 					const retire = () => exited.resolve(undefined);
-					session.signal.addEventListener("abort", retire, { once: true });
+					stop.addEventListener("abort", retire, { once: true });
 					resumed.resolve();
-					return exited.promise.finally(() => session.signal.removeEventListener("abort", retire));
+					return exited.promise.finally(() => stop.removeEventListener("abort", retire));
 				},
 			};
 			const completed = this.executeRequest(
@@ -3335,18 +3321,7 @@ export class LinuxProcessReuseBackend {
 							await replay
 								.commitEffects(destinations)
 								.then(
-									() => {
-										if (domain) {
-											for (const dep of certificate.dependencyCertificate.dependencies) {
-												if (dep.kind !== "metadata") continue;
-												const entry: CommittedReplayedMeta = { pid: domain.pid, ancestors: domain.ancestors };
-												let list = session.committedReplayedMetaByPath.get(dep.path);
-												if (!list) session.committedReplayedMetaByPath.set(dep.path, (list = []));
-												list.push(entry);
-											}
-										}
-										acquired.settle?.(true, true);
-									},
+									() => acquired.settle?.(true, true),
 									(error) => {
 										writer.evidence = undefined;
 										acquired.settle?.(
@@ -3512,41 +3487,18 @@ export class LinuxProcessReuseBackend {
 						let stopHandoff: (() => void) | undefined;
 						let probeStopped = false;
 						let stickyVerdict: LiveAdoptabilityResult | undefined;
-						let lastHostChangeEpoch = -1;
-						const changedWorkspacePaths = new Set<string>();
 						let observeInputs: ReturnType<typeof watchExecutionInputs> | undefined;
 						const runProbeBody: (prefetchedSnap?: TraceTail) => Promise<LiveAdoptabilityResult | undefined> = domain
 							? async (prefetchedSnap?: TraceTail) => {
 									const snap = prefetchedSnap === tail ? prefetchedSnap : await tail.read();
 									if (probeStopped || session.signal.aborted || work.signal.aborted) return undefined;
 									observeInputs ??= watchExecutionInputs(domain.execution, acceptedReplayTaints());
-									const { blockingReason, readPaths } = observeInputs(snap);
+									const { blockingReason } = observeInputs(snap);
 									if (blockingReason) return (stickyVerdict = { reason: blockingReason });
-									const changes = session.workspace.sourceChanges?.({
-										includeExcluded: true,
-										...(lastHostChangeEpoch >= 0 ? { afterEpoch: lastHostChangeEpoch } : {}),
-									});
-									if (changes && !changes.uncertain) {
-										if (changes.epoch !== undefined && changes.epoch >= 0) lastHostChangeEpoch = changes.epoch;
-										for (const changed of changes.paths)
-											if (!containsAnyFilesystemPath(session.deniedPaths, changed)) changedWorkspacePaths.add(changed);
-										for (const changed of changedWorkspacePaths) {
-											const phys = session.projection.toPhysical(changed);
-											if (
-												readPaths.has(changed) ||
-												(phys && readPaths.has(phys)) ||
-												session.committedReplayedMetaByPath
-													.get(changed)
-													?.some((e) => e.pid === domain.pid || e.ancestors?.includes(domain.pid))
-											) {
-												this.setError(undefined, `actor_running_input_changed:${changed}`);
-												return (stickyVerdict = { reason: `input_changed:${changed}`, transient: true });
-											}
-										}
-									}
 									return undefined;
 								}
 							: (() => {
+						let lastHostChangeEpoch = -1;
 						let lastTailVersion = -1;
 						let lastHostCheckTailVersion = -1;
 						let checkedWriteIndex = 0;
@@ -3769,7 +3721,7 @@ export class LinuxProcessReuseBackend {
 									}
 								}
 								}
-								const stale = await checkHostInputStale(snap);
+								const stale = outlet && await checkHostInputStale(snap);
 								return stale ? recordVerdict(stale) : undefined;
 						};
 						})();
@@ -3790,16 +3742,10 @@ export class LinuxProcessReuseBackend {
 						};
 						const failRunningHandoff = (hit: LiveAdoptabilityResult) => {
 							stopHandoff?.();
-							if (!domain && session.invocation)
+							if (outlet)
 								markSessionUnadoptable(session.task, hit.reason, { transient: hit.transient });
 							this.handoffs.complete(weakKey, work);
-							if (
-								!domain &&
-								(hit.reason.startsWith("trace:") ||
-									hit.reason === "input_changed" ||
-									hit.reason.startsWith("input_changed:"))
-							)
-								session.controller.abort();
+							if (!domain && hit.reason.startsWith("trace:")) session.controller.abort();
 						};
 						let stopRoot: (() => void) | undefined;
 						if (!domain && session.onActorWait) {
@@ -3822,7 +3768,7 @@ export class LinuxProcessReuseBackend {
 									failRunningHandoff(hit);
 									return true;
 								}
-								if (session.workspace.sourceChanges?.()?.uncertain) {
+								if (outlet && session.workspace.sourceChanges?.()?.uncertain) {
 									failRunningHandoff({ reason: "input_changed" });
 									return true;
 								}
@@ -3931,7 +3877,6 @@ export class LinuxProcessReuseBackend {
 						const yieldSeal = async () => {
 							sealSignal.throwIfAborted();
 							await waitForForegroundDrain(sealSignal);
-							if (session.task.demand) await waitForForegroundIdle(sealSignal, session.task.demand.signal);
 							sealSignal.throwIfAborted();
 						};
 						if (domain) {
