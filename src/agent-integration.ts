@@ -1408,6 +1408,7 @@ function assembleAgentExecutionHost(
 				if (!tool || stableValueHash(tool.parameters ?? null) !== key.schemaHash) return;
 				const change = writtenPaths && binding.change?.(writtenPaths, applied);
 				if (change === "disjoint" || (change !== "direct" && (!requested || same))) return;
+				using _version = binding.retain?.({ sessionID, turnID });
 				const permission = (await resolveBinding(tool.name, key.input, key.schemaHash, tool)).action;
 				const definition = permission && actionSemantics.definition(permission);
 				if (!permission || permission.key !== key.key || permission.hash !== binding.permissionHash || !definition || closed || admitSignal.aborted || operations.get(id) !== item)

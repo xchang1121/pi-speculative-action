@@ -709,6 +709,8 @@ export interface ExecutionOperationBinding {
 	readonly semantics: Pick<ActionSemanticsDefinition, "effect" | "requirements" | "resourceScope">;
 	/** Live preparation hint only; true never replaces backend permission or dependency checks. */
 	readonly available?: boolean;
+	/** Keep the selected version alive while the consumer resolves and runs its request. */
+	readonly retain?: (scope: ExecutionScope) => Disposable;
 	/** This output carries an independent filesystem version, even before delivery. */
 	readonly outputs?: () => readonly { readonly path: string }[] | undefined;
 	/** Latest observed execution duration (ms) for prioritizing expensive operations during preparation. */

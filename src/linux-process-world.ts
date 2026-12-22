@@ -200,15 +200,8 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 		thinkfsStoreDir,
 		liveLower: true,
 	};
-	const operations = new WeakMap<
-		ExecutionOperationBinding,
-		{
-			readonly binding: WeakRef<ProcessExecutionBinding>;
-			readonly permissionKey: string;
-		}
-	>();
+	const operations = new WeakMap<ExecutionOperationBinding, { binding: ProcessExecutionBinding; permissionKey: string }>();
 	const describeOperation = (binding: ProcessExecutionBinding, permission: ActionKey, applied = true) => {
-		const reference = new WeakRef(binding);
 		const descriptor = Object.freeze({
 			backend: "linux_process_reuse",
 			identity: binding.key,
@@ -217,28 +210,20 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 				effect: "unbounded" as const,
 				requirements: UNRESTRICTED_PROCESS_EFFECTS,
 			}),
-			outputs: applied && binding.outputs ? () => reference.deref()?.outputs?.() : undefined,
+			outputs: applied ? binding.outputs : undefined,
 			executionMs: binding.executionMs,
-			get available() {
-				const current = reference.deref();
-				return current ? backend.bindingAvailable(current) : false;
-			},
-			change: (paths: readonly string[], applied?: ReadonlyMap<string, unknown>) => {
-				const current = reference.deref();
-				return current ? backend.bindingChange(current, paths, applied) : "unknown" as const;
-			},
+			retain: (scope: ExecutionScope) => ({ [Symbol.dispose]: backend.borrowBinding(binding, scope)![Symbol.dispose] }),
+			get available() { return backend.bindingAvailable(binding); },
+			change: (paths: readonly string[], applied?: ReadonlyMap<string, unknown>) => backend.bindingChange(binding, paths, applied),
 		});
-		operations.set(descriptor, {
-			binding: reference,
-			permissionKey: permission.key,
-		});
+		operations.set(descriptor, { binding, permissionKey: permission.key });
 		return descriptor;
 	};
 	const operationFor = (action: ActionKey) => {
 		const operation = (action.executionContext as ToolInvocation | undefined)?.operation;
 		if (!operation) return undefined;
 		const issued = operations.get(operation.binding);
-		const binding = issued?.binding.deref();
+		const binding = issued?.binding;
 		if (!binding || !backend.bindingAvailable(binding) || operation.permission.key !== issued?.permissionKey)
 			throw new Error("internal process binding is unavailable");
 		return binding;
