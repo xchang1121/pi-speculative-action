@@ -366,7 +366,7 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 						initialPrep.kind === "observed" ? initialPrep.directories : undefined;
 					let triedObservedOperation = false;
 					for (;;) {
-						let inputs = !parent ? backend.fileInputs(sourceRoot, context.signal, context.inputs) : undefined;
+						let inputs = backend.fileInputs(sourceRoot, context.signal, context.inputs);
 						const takeInputs = () => {
 							const owned = inputs;
 							inputs = undefined;

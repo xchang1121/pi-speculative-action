@@ -100,7 +100,7 @@ linux("native workspace captures and filesystem tools exchange independent file 
 	expect((await readContent(borrowed!.content)).toString()).toBe("format_as");
 	expect(borrowed!.computation).toBeDefined();
 	for (const name of [target, other])
-		native.remember(name, await captureFileContent(name, memoryBudget, native.contents));
+		await native.remember(name, await captureFileContent(name, memoryBudget, native.contents));
 	await writeFile(target, "format_is");
 	await native.publish();
 	expect(await native.borrow(target, await lstat(target, { bigint: true }), native.contents)).toBeUndefined();
@@ -144,7 +144,7 @@ test.each([false, true])("a native reader keeps the consumed file's receipt afte
 	expect(hit?.shared).toBe(true);
 	expect((await readContent(hit!.content)).toString()).toBe("first");
 	expect(TimelineInterval.serialize(hit!.computation!)?.root).toBe(receipt);
-	native.remember(target, hit!);
+	await native.remember(target, hit!);
 	expect(await readContent((await borrow(second))!.content)).toEqual(Buffer.from("second"));
 	expect(fetch).toHaveBeenCalledOnce();
 	expect(await native.publish()).toBe(0);
@@ -224,12 +224,16 @@ test("a private workspace materializes distinct blocks beyond its open descripto
 	await using sandbox = disposable(configuration.run(() => new WorkspaceSandboxService(f.store)));
 	for (let i = 0; i < 8; i++) await writeFile(path.join(f.root, String(i)), String(i));
 	await sandbox.withWorkspace(f.root, async (workspace) => {
-		for (let i = 0; i < 8; i++) {
-			const file = workspace.baselineFile!(String(i))!;
-			expect((await readContent(file.content)).toString()).toBe(String(i));
+		const tx = await workspace.transactions.begin();
+		try {
+			for (let i = 0; i < 8; i++) {
+				expect(Buffer.from((await tx.readBefore!(String(i), 1024))!).toString()).toBe(String(i));
+			}
+			await writeFile(path.join(workspace.sandboxRoot, "7"), "private");
+			expect(Buffer.from((await tx.readBefore!("7", 1024))!).toString()).toBe("7");
+		} finally {
+			await tx.abort(true);
 		}
-		await writeFile(path.join(workspace.sandboxRoot, "7"), "private");
-		expect((await readContent(workspace.baselineFile!("7")!.content)).toString()).toBe("7");
 	});
 });
 
@@ -532,7 +536,7 @@ linux("a failed file input batch rolls back every row and releases the captured 
 	for (const name of ["one", "two"]) {
 		const target = path.join(f.root, name);
 		await writeFile(target, name);
-		files.remember(target, await captureFileContent(target, memoryBudget, files.contents));
+		await files.remember(target, await captureFileContent(target, memoryBudget, files.contents));
 	}
 	const capture = ResourceInputSession.prototype.capture;
 	const released: ReturnType<typeof vi.fn>[] = [];
@@ -597,13 +601,13 @@ linux("borrows persisted file versions on cold start without redundant SQLite wr
 					const b = await native.borrow(target, await lstat(target, { bigint: true }), native.contents);
 					if (!b?.shared || !b.computation) throw new Error('cold borrow missed ' + target);
 					borrowedValues.push((await readContent(b.content)).toString());
-					if (!native.remember(target, b)) throw new Error('remember rejected');
+					if (!(await native.remember(target, b))) throw new Error('remember rejected');
 				}
 				hits = native.hits; republished = await native.publish();
 			}
 			const afterBorrowStats = await store.stats(), borrowCommits = commits; commits = 0; let batchPublished = 0;
 			{ await using native = new ResourceObjectInputs(workspace, store, signal);
-				for (const target of [third, fourth]) native.remember(target, await captureFileContent(target, 262144, native.contents));
+				for (const target of [third, fourth]) await native.remember(target, await captureFileContent(target, 262144, native.contents));
 				batchPublished = await native.publish();
 			}
 			const batchCommits = commits; await writeFile(third, 'mutated\\n'); await utimes(third, 915148800, 946684900);
@@ -745,7 +749,7 @@ test("isolates oversized file closures during batch input publication and releas
 	await writeFile(fresh, "fresh\n");
 	await config.run(async () => {
 		await using inputs = new ResourceObjectInputs(f.root, store, sig());
-		for (const file of [small, hugeName]) inputs.remember(file, await captureFileContent(file, 8 * 1024 * 1024, inputs.contents));
+		for (const file of [small, hugeName]) await inputs.remember(file, await captureFileContent(file, 8 * 1024 * 1024, inputs.contents));
 		expect(await inputs.publish()).toBe(1);
 		await using session = disposable(new ResourceInputSession({ store, internalCache: true }, memoryBudget));
 		const seed = await evaluateResourceQuery(undefined, { signal: sig() }, f.root, async (v) => (await v.readFile(small)).toString(), PI_ACTION_SEMANTICS, memoryBudget, true, "output", undefined, session);
@@ -835,12 +839,17 @@ linux("sourceBaselines incrementally refreshes edited, added, deleted, and hardl
 		});
 		const readTree = () =>
 			sandbox.withWorkspace(f.root, async (ws) => {
-				const out: Record<string, string | undefined> = {};
-				for (const rel of ["keep.txt", "sub/edit.txt", "sub/gone.txt", "sub/added.txt", "sub/alias.txt"]) {
-					const b = ws.baselineFile!(rel);
-					out[rel] = b ? (await readContent(b.content)).toString() : undefined;
+				const tx = await ws.transactions.begin();
+				try {
+					const out: Record<string, string | undefined> = {};
+					for (const rel of ["keep.txt", "sub/edit.txt", "sub/gone.txt", "sub/added.txt", "sub/alias.txt"]) {
+						const b = await tx.readBefore!(rel, 1024);
+						out[rel] = b ? Buffer.from(b).toString() : undefined;
+					}
+					return out;
+				} finally {
+					await tx.abort(true);
 				}
-				return out;
 			});
 		expect(await readTree()).toEqual({ "keep.txt": "stay", "sub/edit.txt": "v1", "sub/gone.txt": "drop", "sub/added.txt": undefined, "sub/alias.txt": undefined });
 		expect(sourceCaptures).toBe(1);

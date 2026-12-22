@@ -6,7 +6,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { PI_ACTION_SEMANTICS, type ActionKey, type ActionSemanticsRegistry } from "./action-semantics.ts";
 import { DEFAULTS, speculativeConfig } from "./config-schema.ts";
-import { captureContent, contentDigest, type ContentChunkPool, type FileContentVersion } from "./content-chunks.ts";
+import { captureContent, ChunkedContent, contentDigest, type ContentChunkPool, type FileContentVersion } from "./content-chunks.ts";
 import type { ProvenanceCertificateStore } from "./reuse-store.ts";
 import type {
 	ExecutionResourceContext,
@@ -228,6 +228,7 @@ export class ResourceObjectInputs {
 	private readonly captured = new Map<string, ResourceInput>();
 	private readonly seen = new Set<string>();
 	private readonly persisted = new WeakSet<object>();
+	private transfers = 0;
 	private bytes = 0;
 	hits = 0;
 	private readonly root: string;
@@ -326,18 +327,29 @@ export class ResourceObjectInputs {
 		}
 	}
 	/** Only publish immutable inputs from the current workspace; each consumer validates its own read. */
-	remember(target: string, file: Pick<BorrowedFileDigest, "content" | "computation" | "shared">) {
-		if (this.seen.has(target) || !containsFilesystemPath(this.workspace, target)) return;
-		const persisted = this.persisted.has(file);
-		if (!persisted) {
-			if (!file.content || this.captured.size >= this.maxEntries) return;
-			if (file.content.byteLength > this.session.maxBytes - this.bytes) return;
-		}
-		this.seen.add(target);
-		if (!persisted && file.content) {
-			this.bytes += file.content.byteLength;
-			this.captured.set(target, file.computation ? { content: file.content, computation: file.computation } : file.content);
-		}
+	async remember(target: string, file: Pick<BorrowedFileDigest, "content" | "computation" | "shared">) {
+		if (this.contents.closed || this.seen.has(target) || !containsFilesystemPath(this.workspace, target)) return;
+		if (!this.persisted.has(file)) {
+			let content = file.content;
+			if (!content || !this.remainingEntries || content.byteLength > this.remainingBytes) return;
+			this.seen.add(target);
+			this.bytes += content.byteLength;
+			if (content instanceof ChunkedContent && content.pool !== this.contents) {
+				// Reserve the path and budget before yielding. Own only these chunks, not their source workspace.
+				this.transfers++;
+				try {
+					content = await this.contents.restore(content.manifest, content.pool, this.signal);
+				} catch {
+					this.bytes -= content.byteLength;
+					this.seen.delete(target);
+					return;
+				} finally {
+					this.transfers--;
+				}
+				if (this.contents.closed) return;
+			}
+			this.captured.set(target, file.computation ? { content, computation: file.computation } : content);
+		} else this.seen.add(target);
 		if (file.shared) this.hits++;
 		return true;
 	}
@@ -345,7 +357,7 @@ export class ResourceObjectInputs {
 		return this.session.maxBytes - this.bytes;
 	}
 	get remainingEntries() {
-		return Math.max(0, this.maxEntries - this.captured.size);
+		return Math.max(0, this.maxEntries - this.captured.size - this.transfers);
 	}
 	get contents() {
 		return this.session.contents;

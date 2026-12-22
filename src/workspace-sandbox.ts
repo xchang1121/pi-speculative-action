@@ -318,6 +318,8 @@ export interface WorkspaceVersionView {
 		options?: { readonly listed?: boolean },
 	) => Promise<WorkspaceStructureEntry | undefined>;
 	readonly digest: (relative: string) => Promise<Sha256Digest | undefined>;
+	/** Materialized before-images only. Never read a file to recover inputs for a rejected interval. */
+	readonly materialized?: (relative: string) => FileContentVersion | undefined;
 	readonly version: (relative: string) => Promise<ContentVersion | undefined>;
 }
 export type WorkspaceTransactionDelta =
@@ -1627,7 +1629,6 @@ export interface SandboxWorkspaceContext {
 	readonly sourceRoot: string;
 	readonly sandboxRoot: string;
 	readonly processRoot: string;
-	readonly baselineFile?: (relative: string) => FileContentVersion | undefined;
 	readonly checkpointModified?: () => Iterable<string>;
 	/** A traced private read may discover a directory needed by a fresh isolated attempt. */
 	readonly processCoverage?: {
@@ -1953,6 +1954,7 @@ function createWorkspaceObservation(
 	data: SandboxWorkspaceObservation,
 	sourceChanges: (options?: { readonly includeExcluded?: boolean; readonly afterEpoch?: number }) => ResourceChangeSet,
 	contents?: ContentChunkPool,
+	inputs?: ResourceObjectInputs,
 ): WorkspaceObservation {
 	let workspace!: WorkspaceObservation;
 	const readBase = async (resource: string, maxBytes: number) => {
@@ -2087,7 +2089,6 @@ function createWorkspaceObservation(
 		...data,
 		contents,
 		structure,
-		baselineFile: (relative) => data.baseline.files.get(relative),
 		checkpointModified: () => data.baselineFrontier.keys(),
 		transactions: {
 			begin: async (options) => {
@@ -2178,6 +2179,11 @@ function createWorkspaceObservation(
 			const state = await (versions ? versions(resource) : readBase(resource, maxBytes));
 			if (state && state.content.byteLength > maxBytes)
 				throw new Error("workspace input exceeds capture limit");
+			if (state && inputs && !isSnapshotExcluded(slash(resource))) {
+				// Retain the immutable bytes only. Publication proves the corresponding host version independently.
+				const file = data.baseline.files.get(resource);
+				await inputs.remember(path.resolve(data.sourceRoot, resource), file?.content === state.content ? file : state);
+			}
 			const mode = data.liveBase
 				? undefined
 				: (data.metadata?.modes.get(slash(resource)) ?? data.modes?.get(slash(resource)));
@@ -6231,7 +6237,7 @@ export class WorkspaceSandboxService {
 				sourceDevice: original.get("")!.dev,
 				hints: sourceChanges(),
 			};
-			const workspace = leases.adopt(createWorkspaceObservation(data, sourceChanges, contents), (obs) =>
+			const workspace = leases.adopt(createWorkspaceObservation(data, sourceChanges, contents, options.inputs), (obs) =>
 				obs.transactions.dispose(),
 			);
 			let state: { kind: "covered" | "directories" | "full" } = { kind: "covered" };
@@ -9062,7 +9068,11 @@ async function createWorkspaceTransactionDriver(
 			return content && content.byteLength === entry.size ? digestOf(content) : undefined;
 		};
 		if (capture.before) {
-			capture.beforeView = { root: capture.before.root, entry: inputEntry, digest: inputDigest, version: input };
+			const materialized = workspace.baseline.files.size ? (relative: string) => {
+				const file = workspace.baseline.files.get(relative);
+				if (file && !workspace.baselineFrontier.has(relative) && resolveTransactionFile(relative)?.kind === "baseline") return file;
+			} : undefined;
+			capture.beforeView = { root: capture.before.root, entry: inputEntry, digest: inputDigest, version: input, materialized };
 		}
 		return {
 			readBefore: (resource, maxBytes) =>

@@ -1122,6 +1122,31 @@ test.skipIf(process.platform !== "linux")(
 	},
 );
 
+test("a process starting during a history miss is discovered before new work is reserved", async () => {
+	await using store = disposable(new ProvenanceCertificateStore(await directories.create()));
+	await using registry = disposable(new ProcessHandoffRegistry(store, 1024 * 1024));
+	const { weakKey: key, prototype: { executablePath } } = PROCESS_CERTIFICATE;
+	const scope = { sessionID: "same", turnID: "turn" };
+	const commandKey = "pending";
+	const owner = new ProcessHandoffOwnership();
+	let started = false;
+	const hit = await registry.acquire({
+		key, scope, producer: { executablePath, commandKey, ownership: new ProcessHandoffOwnership() },
+		lookup: async (live) => {
+			if (live?.length) return { certificate: live[0]! };
+			if (started) throw new Error("publication lost");
+			started = true;
+			const work = registry.begin({ commandKey, scope, identify: () => ({ key }) }, {
+				executablePath, ownership: owner, advance: () => registry.publish(key, work, PROCESS_CERTIFICATE),
+			});
+		},
+	});
+	if (hit.kind !== "hit") throw new Error("duplicate execution");
+	expect(hit.joined).toBe(true);
+	expect(hit.producer?.ownership).toBe(owner);
+	hit.settle?.(true);
+});
+
 test("retireCommand wakes in-flight waiters and stops joining unstable commands without affecting other commands", async () => {
 	await using store = disposable(new ProvenanceCertificateStore(await directories.create()));
 	await using registry = disposable(new ProcessHandoffRegistry(store, 1024 * 1024));
