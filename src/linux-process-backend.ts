@@ -99,6 +99,7 @@ import {
 	mergeDynamicDependency,
 	type PrivateStorage,
 	replayRemoved,
+	replayChanges,
 	replayFilesystemEffects,
 	sensitivePaths,
 	type BufferedOutput,
@@ -208,6 +209,7 @@ import type { ProvenanceStoreOptions, VerifiedArtifactClosure } from "./reuse-st
 import { ArtifactReadView, ProvenanceCertificateStore } from "./reuse-store.ts";
 import { withPriorityIO } from "./resource-version.ts";
 import { LeaseScope, RuntimeLifecycleLane, waitForCompletion } from "./runtime-lifecycle.ts";
+import { ContentChunkPool } from "./content-chunks.ts";
 import { cause, zeroValidationMetrics, type ResourceValidation } from "./settlement.ts";
 import type {
 	ExecutionObservation,
@@ -434,31 +436,33 @@ type MutableLinuxProcessReuseMetrics = {
 } & {
 	lastError?: string;
 };
-export interface LinuxProcessSession {
-	readonly executor: ProcessExecutor;
+export interface ProcessDelivery {
 	readonly computationDependencies: () => readonly TimelineDependency[];
 	/** Captured exec units in dispatcher arrival order, still speculative until the enclosing branch is adopted. */
 	readonly executionBindings: () => readonly ProcessExecutionBinding[];
-	/** Execute one retained exec unit in this fresh sandbox; its output is not the enclosing tool's result. */
-	readonly executeBinding: (binding: ProcessExecutionBinding) => Promise<{
-		readonly output: readonly BufferedOutput[];
-		readonly exit: ExitOutcome;
-	}>;
 	readonly ownership: ProcessHandoffOwnership;
 	readonly metrics: () => LinuxProcessReuseMetrics;
 	/** True once the session already recorded an irrecoverable whole-branch provenance failure. */
 	readonly unadoptable?: () => boolean;
 	/** Approximate in-memory size of retained top-level admission evidence for cache-budget accounting. */
 	readonly evidenceBytes?: () => number;
-	/** Seal the session's owned workspace interval before validation. */
-	readonly seal: (changes?: readonly SandboxWorkspaceChange[]) => Promise<readonly SandboxWorkspaceChange[]>;
 	/** Revalidate every observed input immediately before Actor adoption. */
 	readonly validate: () => Promise<ResourceValidation>;
 	/** Continuity check against the already-sealed admission proof inside commit locks; returns a failure reason when broken. */
 	readonly verifyContinuity?: () => string | undefined;
-	readonly close: () => Promise<void>;
 	/** Release retained session evidence after its ownership is no longer needed. */
 	readonly dispose?: () => Promise<void>;
+}
+export interface LinuxProcessSession extends ProcessDelivery {
+	readonly executor: ProcessExecutor;
+	/** Execute one retained exec unit in this fresh sandbox; its output is not the enclosing tool's result. */
+	readonly executeBinding: (binding: ProcessExecutionBinding) => Promise<{
+		readonly output: readonly BufferedOutput[];
+		readonly exit: ExitOutcome;
+	}>;
+	/** Seal the session's owned workspace interval before validation. */
+	readonly seal: (changes?: readonly SandboxWorkspaceChange[]) => Promise<readonly SandboxWorkspaceChange[]>;
+	readonly close: () => Promise<void>;
 }
 type ReadyBackend = Awaited<ReturnType<LinuxProcessReuseBackend["probe"]>>;
 interface ProcessArguments extends Omit<ProcessLaunchOptions, "outputRoute"> {
@@ -528,28 +532,17 @@ function mergeObservedAccess(
 	update: WorkspaceObservedAccess,
 ): void {
 	const prev = target.get(name);
-	if (!prev) {
-		target.set(name, update);
-		return;
+	if (!prev) return void target.set(name, update);
+	const access = { ...prev, ...update };
+	for (const field of ["followAt", "noFollowAt", "dirFollowAt", "dirNoFollowAt"] as const) {
+		const first = prev[field], next = update[field];
+		if (first !== undefined && next !== undefined) access[field] = Math.max(first, next);
 	}
-	const followResolution = mergeObservedResolution(prev.followResolution, update.followResolution);
-	const noFollowResolution = mergeObservedResolution(prev.noFollowResolution, update.noFollowResolution);
-	target.set(name, {
-		...(prev.followAt !== undefined || update.followAt !== undefined
-			? { followAt: Math.max(prev.followAt ?? -Infinity, update.followAt ?? -Infinity) }
-			: {}),
-		...(prev.noFollowAt !== undefined || update.noFollowAt !== undefined
-			? { noFollowAt: Math.max(prev.noFollowAt ?? -Infinity, update.noFollowAt ?? -Infinity) }
-			: {}),
-		...(prev.dirFollowAt !== undefined || update.dirFollowAt !== undefined
-			? { dirFollowAt: Math.max(prev.dirFollowAt ?? -Infinity, update.dirFollowAt ?? -Infinity) }
-			: {}),
-		...(prev.dirNoFollowAt !== undefined || update.dirNoFollowAt !== undefined
-			? { dirNoFollowAt: Math.max(prev.dirNoFollowAt ?? -Infinity, update.dirNoFollowAt ?? -Infinity) }
-			: {}),
-		...(followResolution ? { followResolution } : {}),
-		...(noFollowResolution ? { noFollowResolution } : {}),
-	});
+	for (const field of ["followResolution", "noFollowResolution"] as const) {
+		const resolution = mergeObservedResolution(prev[field], update[field]);
+		if (resolution) access[field] = resolution;
+	}
+	target.set(name, access);
 }
 async function readWriterTrace(
 	writer: SessionWriter,
@@ -686,9 +679,77 @@ type SessionAdmissionState =
 			readonly kind: "verified";
 			readonly proof: ReturnType<typeof executionDomainProof>;
 			readonly valid: () => boolean;
-			readonly result: ResourceValidation;
 	  }
 	| { readonly kind: "disposed" };
+interface PreparedProcess {
+	readonly computation: ProcessComputation;
+	readonly reservation: { kind: "work"; readonly key: Sha256Digest; readonly work: ProcessHandoff; readonly joined: boolean };
+}
+interface ProcessComputationInput extends Omit<ExecutionResourceContext, "inputs" | "onInputSource"> {
+	readonly adoptable?: boolean;
+	readonly sourceRoot: string;
+	readonly invocation: ToolProcessInvocation | ProcessExecutionBinding;
+	readonly scope?: ExecutionScope;
+	readonly signal?: AbortSignal;
+}
+interface ProcessSessionInput extends ProcessComputationInput {
+	readonly inputs?: ResourceObjectInputs;
+	readonly takeInputs?: () => ResourceObjectInputs | undefined;
+	readonly workspace: SandboxWorkspaceContext;
+	readonly onStaleMetadata?: (target: string) => void;
+}
+// The reservation, admission and demand belong to a computation, even if it never needs a process tree.
+function processComputation(input: ProcessComputationInput, publication: AbortSignal) {
+	const notify = input.onConsumerRefs;
+	const onConsumerRefsHandler = (count: number, waiting: number, boosted: number) => {
+		if (waiting > 0) session.demand?.abort();
+		else if (session.demand?.signal.aborted) session.demand = new AbortController();
+		const priority = boosted > 0;
+		if (session.domainBoosted !== priority) {
+			session.domainBoosted = priority;
+			session.setPriority?.(priority);
+		}
+		notify?.(count);
+	};
+	const session = {
+		sourceRoot: path.resolve(input.sourceRoot),
+		sourceMounts: readFileSync("/proc/self/mountinfo", "utf8"),
+		publication,
+		ownership: new ProcessHandoffOwnership(input.onOperationAdopted, input.acceptOperationScope, undefined, onConsumerRefsHandler),
+		onConsumerRefsHandler: onConsumerRefsHandler as typeof onConsumerRefsHandler | undefined,
+		release: undefined as (() => Promise<void>) | undefined,
+		setPriority: undefined as ((priority: boolean) => void) | undefined,
+		adoptable: input.adoptable !== false,
+		scope: snapshotExecutionScope(input.scope),
+		executionBindings: new Map<number, ProcessExecutionBinding>(),
+		computations: [] as TimelineDependency[],
+		incompleteReasons: new Set<string>(),
+		onUnadoptable: input.onUnadoptable,
+		demand: new AbortController() as AbortController | undefined,
+		domainBoosted: false,
+		metrics: emptyWorldReuseMetrics() as MutableLinuxProcessReuseMetrics,
+		admission: { kind: "unverified" } as SessionAdmissionState,
+		topLevelEvidence: undefined as DynamicDependencyCertificate | undefined,
+		dependencyOrigins: undefined as ReadonlyMap<string, string> | undefined,
+		hostReads: undefined as Promise<FilesystemReadView> | undefined,
+		replayedCommands: new Set<string>(),
+		invalidateReplayedCommand: undefined as ((reason: string) => void) | undefined,
+	};
+	return session;
+}
+type ProcessComputation = ReturnType<typeof processComputation>;
+function mountsChanged(session: ProcessComputation) {
+	const paths: string[] = [];
+	for (const dep of session.topLevelEvidence?.dependencies ?? []) {
+		if (!("path" in dep)) continue;
+		paths.push(dep.path);
+		if (dep.kind === "file") for (const alias of dep.aliases ?? []) paths.push(alias);
+		if (dep.kind === "symlink") paths.push(path.resolve(path.dirname(dep.path), dep.target));
+	}
+	const currentMounts = readFileSync("/proc/self/mountinfo", "utf8");
+	return mountTopologyChanged(session.sourceMounts, currentMounts, [session.sourceRoot], true) ||
+		mountTopologyChanged(session.sourceMounts, currentMounts, paths);
+}
 type ActiveSession = Awaited<ReturnType<LinuxProcessReuseBackend["allocateSession"]>>["session"];
 /** Preimages and final effects use the same mount-relative versions, even after process exit. */
 async function capturePrivateState(session: ActiveSession, targets?: ReadonlySet<string>) {
@@ -743,19 +804,16 @@ interface SpawnOutcome {
 	readonly output: readonly BufferedOutput[];
 	readonly captureComplete?: boolean;
 }
-type ReadyProcessPlan = Exclude<
-	ProcessReusePlan,
-	{
-		kind: "miss";
-	}
-> & {
+type ReadyProcessPlan = Exclude<ProcessReusePlan, { kind: "miss" }> & {
 	readonly validate: () => boolean;
+	proof?: ReturnType<typeof executionDomainProof>;
 };
 interface ProcessConsumer {
 	readonly projection: ExecutionPathProjection;
 	readonly scope?: ExecutionScope;
 	readonly signal?: AbortSignal;
 	readonly session?: ActiveSession;
+	readonly computation?: ProcessComputation;
 	readonly parentProof?: ReturnType<typeof executionDomainProof>;
 	readonly validationCache?: SharedValidationCache;
 	readonly delivery: "ready" | { boostedWait: () => boolean; onRetryAfterDelivery?: () => void };
@@ -998,7 +1056,7 @@ export class LinuxProcessReuseBackend {
 	private pendingCertificates?: ReturnType<LinuxProcessReuseBackend["certificateBuffer"]>;
 	private readonly observedExitByInput: BoundedRecencyMap<string, string>;
 	private readonly unstableCommands: BoundedRecencyMap<string, true>;
-	private readonly replayedCommandConsumers = new Map<string, Set<ActiveSession>>();
+	private readonly replayedCommandConsumers = new Map<string, Set<ProcessComputation>>();
 	private readonly counters: MutableLinuxProcessReuseMetrics = emptyWorldReuseMetrics();
 	private readonly actorCounters: MutableLinuxProcessReuseMetrics = emptyWorldReuseMetrics();
 	private readonly replayWorkspace: WorkspaceSandboxService;
@@ -1166,7 +1224,7 @@ export class LinuxProcessReuseBackend {
 		group.entries.set(certificate.id, { commandKey, certificate });
 		if (!this.handoffs.fits(group.entries.size + 1, bytes)) buffer.release();
 	}
-	private trackReplayedCommandConsumer(commandKey: string, session: ActiveSession): void {
+	private trackReplayedCommandConsumer(commandKey: string, session: ProcessComputation): void {
 		if (this.unstableCommands.has(commandKey)) {
 			session.invalidateReplayedCommand?.("replayed_command_unstable");
 			return;
@@ -1180,7 +1238,7 @@ export class LinuxProcessReuseBackend {
 		}
 		consumers.add(session);
 	}
-	private untrackReplayedCommandConsumer(session: ActiveSession): void {
+	private untrackReplayedCommandConsumer(session: ProcessComputation): void {
 		for (const commandKey of session.replayedCommands) {
 			const consumers = this.replayedCommandConsumers.get(commandKey);
 			if (!consumers) continue;
@@ -1700,8 +1758,7 @@ export class LinuxProcessReuseBackend {
 						committed = true;
 						for (const event of replay.output) request.onData(event.data);
 						TimelineInterval.use(replay.computation.computation);
-						this.add(undefined, "wholeCommandReusedProcessMs", replay.observedMs);
-						this.add(undefined, "wholeCommandHits");
+						this.recordHit(undefined, acquired, replay.observedMs, true);
 						return { exitCode: replay.exit.kind === "code" ? replay.exit.code : null };
 					} catch (error) {
 						this.setError(undefined, `actor_replay:${errorMessage(error)}`);
@@ -2215,10 +2272,10 @@ export class LinuxProcessReuseBackend {
 	) {
 		const owned = take?.();
 		if (!owned && session?.signal.aborted) return;
-		this.add(session, "fileInputHits", files.hits);
+		this.add(session?.task, "fileInputHits", files.hits);
 		const publish = async (signal?: AbortSignal) => {
 			const count = await TimelineInterval.outside(() => (owned ?? files).publish(readView, signal).catch(() => 0));
-			this.add(session, "fileInputsPublished", count);
+			this.add(session?.task, "fileInputsPublished", count);
 		};
 		if (!owned) return publish();
 		const signal = this.publicationController.signal;
@@ -2235,68 +2292,232 @@ export class LinuxProcessReuseBackend {
 			? new ResourceObjectInputs(workspace, this.store, signal, lookup, limits.resourceCacheMaxEntries)
 			: undefined;
 	}
-	async open(
-		input: Omit<ExecutionResourceContext, "inputs" | "onInputSource"> & {
-			readonly adoptable?: boolean;
-			readonly inputs?: ResourceObjectInputs;
-			readonly takeInputs?: () => ResourceObjectInputs | undefined;
-			readonly sourceRoot: string;
-			readonly workspace: SandboxWorkspaceContext;
-			readonly invocation: ToolProcessInvocation | ProcessExecutionBinding;
-			readonly scope?: ExecutionScope;
-			readonly signal?: AbortSignal;
-			readonly onStaleMetadata?: (target: string) => void;
-		},
-	): Promise<LinuxProcessSession> {
-		return this.withProducer(async (): Promise<LinuxProcessSession> => {
-			const externalSignal = input.signal;
-			const takeInputs = input.takeInputs;
-			const onStaleMetadata = input.onStaleMetadata;
-			const allocated = await this.allocateSession(input);
-			return this.createSession(allocated, externalSignal, takeInputs, onStaleMetadata);
+	/** Resolve the actual outlet on the current version. A parent delta requires its own projected view. */
+	async prepareProcess(input: ProcessComputationInput, request?: ProcessExecutionRequest) {
+		if (this.disposal) throw new Error("Linux process backend is disposed");
+		const signal = request?.signal && input.signal ? AbortSignal.any([request.signal, input.signal])
+			: request?.signal ?? input.signal ?? this.store.signal;
+		signal.throwIfAborted();
+		const session = processComputation(input, this.publicationController.signal);
+		const { sourceRoot, scope } = session;
+		const projection = new ExecutionPathProjection({ sourceRoot, workspaceRoot: sourceRoot });
+		const { invocation } = input;
+		const ready = await this.resolveReady();
+		const prototype = await TimelineInterval.outside(async () => {
+			if ("environment" in invocation) {
+				if (!request || !pathContains(sourceRoot, path.resolve(request.cwd))) throw new Error("process cwd is unmapped");
+				assertInvocationMatches(invocation, request);
+				return this.topLevelPrototype(invocation, request, projection);
+			}
+			const bound = this.boundInvocation(invocation, scope);
+			if (bound.sourceRoot !== sourceRoot ||
+				(bound.producer && !stableEqual(bound.producer,
+					speculativeProducerProof(ready, sensitivePaths(this.options.storeRoot, this.options.deniedPaths), LEAF_POLICY_ID))))
+				throw new Error("process execution binding is unavailable in this scope");
+			return (await this.boundRequest(invocation, bound, projection, signal, true)).prototype;
 		});
+		const keys = processLookupKeys(prototype);
+		const reserved = await TimelineInterval.outside(() => this.acquireProcess(keys, {
+			projection, scope, signal, computation: session,
+			delivery: { onRetryAfterDelivery: request && input.onRetryAfterDelivery, boostedWait: () => session.domainBoosted || isForegroundPriority() },
+		}));
+		if (reserved.kind === "work") return {
+			kind: "work" as const,
+			computation: session, reservation: { ...reserved, key: keys.weakKey }, release: () => this.handoffs.withdraw(reserved.work),
+		};
+		if (reserved.kind !== "hit") throw new Error("process work reservation failed");
+		return TimelineInterval.outside(async () => {
+			const { plan } = reserved;
+			const admission = this.delivery(session, ready);
+			let accepted = false;
+			try {
+				this.trackReplayedCommandConsumer(keys.commandKey, session);
+				const replay = this.prepareReplay(plan, projection, { acquired: reserved });
+				let changes: SandboxWorkspaceChange[] = [];
+				if (replay.hasEffects) {
+					const contents = new ContentChunkPool(this.store);
+					session.release = contents.retain();
+					changes = await replay.changes(contents);
+				}
+				signal.throwIfAborted();
+				session.topLevelEvidence = plan.certificate.dependencyCertificate;
+				const { proof, validate } = plan;
+				const valid = () => session.incompleteReasons.size === 0 && validate();
+				if (!proof || mountsChanged(session) || !valid()) return;
+				plan.proof = undefined;
+				session.admission = { kind: "verified", proof, valid };
+				recordProcessDependency(session, replay.computation);
+				this.add(session, request ? "wholeCommandRequests" : "requests");
+				this.recordHit(session, reserved, replay.observedMs, !!request);
+				accepted = true;
+				return { kind: "hit" as const, admission, changes, output: replay.output, exit: replay.exit };
+			} finally {
+				reserved.settle?.(accepted);
+				if (!accepted) await admission.dispose?.();
+			}
+		});
+	}
+	async open(input: ProcessSessionInput, prepared?: PreparedProcess) {
+		return this.withProducer(async () => this.createSession(await this.allocateSession(input, prepared), input.signal, input.takeInputs, input.onStaleMetadata));
+	}
+	private delivery(
+		session: ProcessComputation,
+		ready: ReadyBackend,
+		onStaleMetadata?: (target: string) => void,
+	): ProcessDelivery {
+		const setAdmission = (next: SessionAdmissionState) => {
+			const previous = session.admission;
+			if (previous.kind === "verified" && (next.kind !== "verified" || next.proof !== previous.proof))
+				previous.proof.close();
+			session.admission = next;
+		};
+		session.invalidateReplayedCommand = (reason: string) => {
+			markSessionUnadoptable(session, reason, { transient: true });
+			if (session.topLevelEvidence)
+				session.topLevelEvidence = { ...session.topLevelEvidence, complete: false };
+			if (currentAdmission().kind === "verified") setAdmission({ kind: "unverified" });
+		};
+		const validateController = new AbortController();
+		let validating: Promise<ResourceValidation> | undefined;
+		const currentAdmission = () => session.admission;
+		const admissionFailure = (
+			status: "stale" | "indeterminate",
+			code: string,
+			detail?: string,
+			metrics = zeroValidationMetrics(),
+		): ResourceValidation => ({
+			status,
+			cause: detail === undefined ? cause("freshness", code) : { stage: "freshness", code, detail },
+			metrics,
+		});
+		const inspectAdmission = async (): Promise<ResourceValidation> => {
+			const initial = currentAdmission();
+			if (initial.kind === "disposed") return admissionFailure("indeterminate", "process_session_disposed");
+			try {
+				ready.collector.check();
+			} catch (error) {
+				return admissionFailure("indeterminate", "execution_domain_unavailable", errorMessage(error));
+			}
+			if (initial.kind === "verified") {
+				if (initial.valid()) return { status: "valid", metrics: zeroValidationMetrics() };
+				setAdmission({ kind: "unverified" });
+			}
+			const evidence = session.topLevelEvidence;
+			const proof = executionDomainProof(ready.collector, session.sourceRoot);
+			try {
+				if (mountsChanged(session))
+					return admissionFailure("stale", "source_mount_policy_changed");
+				const result = await validateTransferredProcessEvidence(
+					evidence,
+					session.incompleteReasons,
+					await session.hostReads,
+					validateController.signal,
+					session.dependencyOrigins,
+					true,
+				).catch((error: unknown) => {
+					if (validateController.signal.aborted || currentAdmission().kind === "disposed")
+						return admissionFailure("indeterminate", "process_session_disposed");
+					throw error;
+				});
+				if (result.status !== "valid") {
+					if (result.status === "stale" && "staleDependency" in result && result.staleDependency?.kind === "metadata") {
+						onStaleMetadata?.(result.staleDependency.path);
+					}
+					return { status: result.status, cause: result.cause, metrics: result.metrics };
+				}
+				if (currentAdmission().kind === "disposed")
+					return admissionFailure("indeterminate", "process_session_disposed");
+				if (session.incompleteReasons.size > 0)
+					return admissionFailure(
+						"indeterminate",
+						"process_provenance_indeterminate",
+						[...session.incompleteReasons].join(","),
+						result.metrics,
+					);
+				const sealedValid = proof.seal(
+					evidence!.dependencies,
+					(target) => target,
+					undefined,
+					"proofs" in result ? result.proofs : undefined,
+					true,
+					{ trustCapturedChains: true },
+				);
+				const valid = () => session.incompleteReasons.size === 0 && sealedValid();
+				if (!valid())
+					return admissionFailure(
+						session.incompleteReasons.size > 0 ? "indeterminate" : "stale",
+						session.incompleteReasons.size > 0
+							? "process_provenance_indeterminate"
+							: "process_inputs_changed_during_admission",
+						session.incompleteReasons.size > 0 ? [...session.incompleteReasons].join(",") : proof.reason,
+						result.metrics,
+					);
+				// The session owns both this proof and the prepared result; its final commit
+				// rechecks continuity instead of repeating the same dependency reads.
+				setAdmission({ kind: "verified", proof, valid });
+				return { status: "valid", metrics: result.metrics };
+			} finally {
+				const settled = currentAdmission();
+				if (settled.kind !== "verified" || settled.proof !== proof) proof.close();
+			}
+		};
+		const validate = () =>
+			(validating ??= inspectAdmission().finally(() => {
+				validating = undefined;
+			}));
+		return {
+			ownership: session.ownership,
+			computationDependencies: () => Object.freeze([...session.computations]),
+			executionBindings: () => orderedBindings(session.executionBindings),
+			unadoptable: () => session.incompleteReasons.size > 0,
+			evidenceBytes: () =>
+				(session.topLevelEvidence ? estimateStructuredBytes(session.topLevelEvidence) : 0) +
+				(session.dependencyOrigins?.size ? estimateStructuredBytes(session.dependencyOrigins) : 0),
+			metrics: () => Object.freeze({ ...session.metrics }),
+			validate,
+			verifyContinuity: () => {
+				const admission = currentAdmission();
+				if (admission.kind !== "verified") return `admission_${admission.kind}`;
+				if (admission.valid()) return undefined;
+				return session.incompleteReasons.size > 0
+					? `incomplete:${[...session.incompleteReasons].join(",")}`
+					: admission.proof.reason || "continuity_lost";
+			},
+			dispose: async () => {
+				this.untrackReplayedCommandConsumer(session);
+				session.invalidateReplayedCommand = undefined;
+				session.onUnadoptable = undefined;
+				setAdmission({ kind: "disposed" });
+				validateController.abort();
+				try {
+					await session.release?.();
+				} finally {
+					await validating?.catch(() => undefined);
+					await session.hostReads?.then(
+						(view) => view.close(),
+						() => undefined,
+					);
+				}
+			},
+		};
 	}
 	private createSession(
 		allocated: Awaited<ReturnType<LinuxProcessReuseBackend["allocateSession"]>>,
 		externalSignal: AbortSignal | undefined,
 		takeInputs: (() => ResourceObjectInputs | undefined) | undefined,
 		onStaleMetadata?: (target: string) => void,
-	): LinuxProcessSession {
+	) {
 		const { session, ready, readyAt, controller } = allocated;
-			type SessionPhase =
-				| { readonly kind: "idle" }
-				| { readonly kind: "active"; readonly boundary: "tool" | "operation" }
-				| {
-						readonly kind: "sealing";
-						readonly promise: Promise<readonly SandboxWorkspaceChange[]>;
-				  }
-				| { readonly kind: "closed" };
-			let phase: SessionPhase = { kind: "idle" };
+			let boundary: "tool" | "operation" | undefined;
+			let sealing: Promise<readonly SandboxWorkspaceChange[]> | undefined;
 			this.producers++;
-			const setAdmission = (next: SessionAdmissionState) => {
-				const previous = session.sealing.admission;
-				if (previous.kind === "verified" && (next.kind !== "verified" || next.proof !== previous.proof))
-					previous.proof.close();
-				session.sealing.admission = next;
-			};
-			session.invalidateReplayedCommand = (reason: string) => {
-				markSessionUnadoptable(session, reason, { transient: true });
-				if (session.sealing.topLevelEvidence)
-					session.sealing.topLevelEvidence = { ...session.sealing.topLevelEvidence, complete: false };
-				if (currentAdmission().kind === "verified") setAdmission({ kind: "unverified" });
-			};
 			const execute = <Value>(
 				kind: "tool" | "operation",
 				operation: () => Promise<Value>,
 			): Promise<Value> => {
-				if (
-					session.lifecycle.sealed ||
-					phase.kind === "sealing" ||
-					phase.kind === "closed" ||
-					(phase.kind === "active" && (phase.boundary === "operation" || phase.boundary !== kind))
-				)
+				if (session.lifecycle.sealed || sealing || (boundary && (kind !== "tool" || boundary !== kind)))
 					return Promise.reject(new Error("process session execution boundary is already consumed"));
-				if (phase.kind === "idle") phase = { kind: "active", boundary: kind };
+				boundary = kind;
 				session.sealing.executions++;
 				releasePendingOutlet();
 				return session.lifecycle.admit(() =>
@@ -2305,7 +2526,7 @@ export class LinuxProcessReuseBackend {
 						if (!session.preparation) {
 							TimelineInterval.group(creation, session);
 							session.preparation = { computation: creation, shared: [creation] };
-							session.computations.push({ ...session.preparation, owned: true });
+							session.task.computations.push({ ...session.preparation, owned: true });
 						}
 						session.sealing.privateSince ??= Date.now();
 						session.sealing.hostSince ??= session.hostProof.version();
@@ -2318,120 +2539,13 @@ export class LinuxProcessReuseBackend {
 				);
 			};
 			const creation = new TimelineInterval(readyAt, performance.now());
-			const validateController = new AbortController();
-			let validating: Promise<ResourceValidation> | undefined;
-			const currentAdmission = () => session.sealing.admission;
-			const admissionFailure = (
-				status: "stale" | "indeterminate",
-				code: string,
-				detail?: string,
-				metrics = zeroValidationMetrics(),
-			): ResourceValidation => ({
-				status,
-				cause: detail === undefined ? cause("freshness", code) : { stage: "freshness", code, detail },
-				metrics,
-			});
-			const inspectAdmission = async (): Promise<ResourceValidation> => {
-				const initial = currentAdmission();
-				if (initial.kind === "disposed") return admissionFailure("indeterminate", "process_session_disposed");
-				try {
-					ready.collector.check();
-				} catch (error) {
-					return admissionFailure("indeterminate", "execution_domain_unavailable", errorMessage(error));
-				}
-				if (initial.kind === "verified") {
-					if (initial.valid()) return { ...initial.result, metrics: zeroValidationMetrics() };
-					setAdmission({ kind: "unverified" });
-				}
-				const evidence = session.sealing.topLevelEvidence;
-				const paths =
-					evidence?.dependencies.flatMap((dependency) =>
-						"path" in dependency
-							? [
-									dependency.path,
-									...(dependency.kind === "file"
-										? (dependency.aliases ?? [])
-										: dependency.kind === "symlink"
-											? [path.resolve(path.dirname(dependency.path), dependency.target)]
-											: []),
-								]
-							: [],
-					) ?? [];
-				const proof = executionDomainProof(ready.collector, session.sourceRoot);
-				try {
-					const currentMounts = readFileSync("/proc/self/mountinfo", "utf8");
-					if (
-						mountTopologyChanged(session.sourceMounts, currentMounts, [session.sourceRoot], true) ||
-						mountTopologyChanged(session.sourceMounts, currentMounts, paths)
-					)
-						return admissionFailure("stale", "source_mount_policy_changed");
-					const result = await validateTransferredProcessEvidence(
-						evidence,
-						session.incompleteReasons,
-						await session.hostReads,
-						validateController.signal,
-						session.sealing.dependencyOrigins,
-						true,
-					).catch((error: unknown) => {
-						if (validateController.signal.aborted || currentAdmission().kind === "disposed")
-							return admissionFailure("indeterminate", "process_session_disposed");
-						throw error;
-					});
-					if (result.status !== "valid") {
-						if (result.status === "stale" && "staleDependency" in result && result.staleDependency?.kind === "metadata") {
-							onStaleMetadata?.(result.staleDependency.path);
-						}
-						return { status: result.status, cause: result.cause, metrics: result.metrics };
-					}
-					if (currentAdmission().kind === "disposed")
-						return admissionFailure("indeterminate", "process_session_disposed");
-					if (session.incompleteReasons.size > 0)
-						return admissionFailure(
-							"indeterminate",
-							"process_provenance_indeterminate",
-							[...session.incompleteReasons].join(","),
-							result.metrics,
-						);
-					const sealedValid = proof.seal(
-						evidence!.dependencies,
-						(target) => target,
-						undefined,
-						"proofs" in result ? result.proofs : undefined,
-						true,
-						{ trustCapturedChains: true },
-					);
-					const valid = () => session.incompleteReasons.size === 0 && sealedValid();
-					if (!valid())
-						return admissionFailure(
-							session.incompleteReasons.size > 0 ? "indeterminate" : "stale",
-							session.incompleteReasons.size > 0
-								? "process_provenance_indeterminate"
-								: "process_inputs_changed_during_admission",
-							session.incompleteReasons.size > 0 ? [...session.incompleteReasons].join(",") : proof.reason,
-							result.metrics,
-						);
-					// The session owns both this proof and the prepared result; its final commit
-					// rechecks continuity instead of repeating the same dependency reads.
-					const validationResult: ResourceValidation = { status: "valid", metrics: result.metrics };
-					setAdmission({ kind: "verified", proof, valid, result: validationResult });
-					return validationResult;
-				} finally {
-					const settled = currentAdmission();
-					if (settled.kind !== "verified" || settled.proof !== proof) proof.close();
-				}
-			};
-			const validate = () =>
-				(validating ??= inspectAdmission().finally(() => {
-					validating = undefined;
-				}));
 			const releasePendingOutlet = () => {
 				const pending = session.sealing.pendingOutlet;
 				session.sealing.pendingOutlet = undefined;
 				if (pending) this.handoffs.complete(pending.weakKey, pending.work);
 			};
 			const clearExecutionState = () => {
-				// Release execution-time trace journals, workspace snapshots, and walk caches once execution ends;
-				// post-seal validation only reads topLevelEvidence, incompleteReasons, sourceMounts, and hostReads.
+				// Only evidence and the read view transfer to delivery.
 				const files = session.inputs, take = takeInputs;
 				takeInputs = undefined;
 				releasePendingOutlet();
@@ -2440,52 +2554,31 @@ export class LinuxProcessReuseBackend {
 					void session.sealing.capture.then((d) => {
 						if (d.complete) d.release?.();
 					});
-				session.sealing.capture = undefined;
-				session.sealing.transaction = undefined;
-				session.hostWalk = undefined;
 				session.inputs = undefined;
 				session.probes.clear();
-				session.outputs.nested.clear();
 				for (const writer of session.ownWriters) session.writers?.delete(writer);
-				session.ownWriters.length = 0;
-				session.writersByPid.clear();
-				session.committedReplayedMetaByPath.clear();
 				this.pendingCertificates?.release();
 				if (files && !this.disposal) return this.publishFileInputs(files, session, undefined, take);
 			};
 			const drain = () => {
-				session.demand?.abort();
-				session.demand = undefined;
+				session.task.demand?.abort();
+				session.task.demand = undefined;
 				return session.lifecycle.drain();
 			};
-			const seal = (_changes: readonly SandboxWorkspaceChange[] = []) => {
-				if (phase.kind === "closed") return Promise.reject(new Error("Linux process session is closed"));
-				if (phase.kind !== "sealing") {
-					phase = {
-						kind: "sealing",
-						promise: this.withProducer(() =>
-							withRetainedFilesystemReadView(async () => {
-								await drain();
-								try {
-									session.signal.throwIfAborted();
-									return await this.sealSessionEvidence(session);
-								} finally {
-									await clearExecutionState();
-								}
-							}),
-						),
-					};
-				}
-				return phase.promise;
-			};
-			const result: LinuxProcessSession = {
-				ownership: session.ownership,
-				computationDependencies: () => Object.freeze([...session.computations]),
-				executionBindings: () => orderedBindings(session.executionBindings),
-				unadoptable: () => session.incompleteReasons.size > 0,
-				evidenceBytes: () =>
-					(session.sealing.topLevelEvidence ? estimateStructuredBytes(session.sealing.topLevelEvidence) : 0) +
-					(session.sealing.dependencyOrigins?.size ? estimateStructuredBytes(session.sealing.dependencyOrigins) : 0),
+			const seal = () => sealing ??= this.withProducer(() =>
+				withRetainedFilesystemReadView(async () => {
+					await drain();
+					try {
+						session.signal.throwIfAborted();
+						return await this.sealSessionEvidence(session);
+					} finally {
+						await clearExecutionState();
+					}
+				}),
+			);
+			const delivery = this.delivery(session.task, ready, onStaleMetadata);
+			const result: LinuxProcessSession & { readonly delivery: ProcessDelivery } = {
+				...delivery, delivery,
 				executor: {
 					execute: (request) =>
 						execute("tool", async () => {
@@ -2506,7 +2599,7 @@ export class LinuxProcessReuseBackend {
 									this.topLevelPrototype(invocation, request, session.projection, environment, session.scheduling),
 								),
 							);
-							this.add(session, "wholeCommandRequests");
+							this.add(session.task, "wholeCommandRequests");
 							const result = await this.executeRequest(
 								session,
 								{
@@ -2517,7 +2610,7 @@ export class LinuxProcessReuseBackend {
 									outputRoute: [1, 2],
 								},
 								invocation.shell,
-								-session.metrics.wholeCommandRequests,
+								-session.task.metrics.wholeCommandRequests,
 								{ prototype, preparation, outlet: request },
 							);
 							if (result.kind === "hit") for (const event of result.output ?? []) request.onData(event.data);
@@ -2528,7 +2621,7 @@ export class LinuxProcessReuseBackend {
 				},
 				executeBinding: (binding) =>
 					withSubcomputeScope(() => execute("operation", async () => {
-						const invocation = this.boundInvocation(binding, session.scope);
+						const invocation = this.boundInvocation(binding, session.task.scope);
 						if (
 							invocation.sourceRoot !== session.sourceRoot ||
 							(invocation.producer && !stableEqual(session.nestedProducer, invocation.producer))
@@ -2543,12 +2636,12 @@ export class LinuxProcessReuseBackend {
 							),
 						);
 						const resultsBefore = session.preparedResults;
-						this.add(session, "requests");
+						this.add(session.task, "requests");
 						const result = await this.executeRequest(
 							session,
 							request,
 							executable,
-							session.metrics.requests,
+							session.task.metrics.requests,
 							{ prototype, preparation },
 						);
 						session.signal.throwIfAborted();
@@ -2559,7 +2652,7 @@ export class LinuxProcessReuseBackend {
 							session.preparedResults === resultsBefore
 						) {
 							throw new Error(
-								`bound process preparation produced no reusable result${session.metrics.lastError ? `: ${session.metrics.lastError}` : ""}`,
+								`bound process preparation produced no reusable result${session.task.metrics.lastError ? `: ${session.task.metrics.lastError}` : ""}`,
 							);
 						}
 						return {
@@ -2567,90 +2660,44 @@ export class LinuxProcessReuseBackend {
 							exit: result.exit!,
 						};
 					})),
-				metrics: () => Object.freeze({ ...session.metrics }),
-				seal,
-				validate,
-				verifyContinuity: () => {
-					const admission = currentAdmission();
-					if (admission.kind !== "verified") return `admission_${admission.kind}`;
-					if (admission.valid()) return undefined;
-					return session.incompleteReasons.size > 0
-						? `incomplete:${[...session.incompleteReasons].join(",")}`
-						: admission.proof.reason || "continuity_lost";
-				},
+				seal: () => session.lifecycle.sealed ? Promise.reject(new Error("Linux process session is closed")) : seal(),
 				close: () =>
 					session.lifecycle.close(async () => {
 						const aborted = Boolean(externalSignal?.aborted || controller.signal.aborted);
 						controller.abort(new Error("Linux process session closed"));
 						if (aborted) session.domain.kill();
 						try {
-							if (!aborted && phase.kind === "active") {
-								await seal([]).catch(() => undefined);
-							} else if (phase.kind === "sealing") {
-								await phase.promise.catch(() => undefined);
-							} else {
+							if (sealing || (!aborted && boundary)) await seal().catch(() => undefined);
+							else {
 								await drain();
 								const tx = await session.sealing.transaction?.catch(() => undefined);
 								await tx?.abort(true).catch(() => undefined);
 								await clearExecutionState();
 							}
 						} finally {
-							phase = { kind: "closed" };
-							session.probes.clear();
-							session.onConsumerRefsHandler = undefined;
+							session.task.onConsumerRefsHandler = session.task.setPriority = undefined;
 							try {
 								await session.resources.dispose();
 							} finally {
-								// Detach disposed execution-time objects so settled cached branches retain only delivery proofs.
-								const resolveExternal = session.resolveExternalReleased;
-								const mutable = session as Record<string, unknown>;
-								mutable.workspace = undefined;
-								mutable.metadata = undefined;
-								mutable.domain = undefined;
-								mutable.resources = undefined;
-								mutable.writers = undefined;
-								mutable.projection = undefined;
-								mutable.kernelMountNs = undefined;
-								mutable.invocation = undefined;
-								mutable.nestedProducer = undefined;
-								mutable.privateStructure = undefined;
-								mutable.workspaceDomain = undefined;
-								mutable.validationCache = undefined;
-								mutable.hostProof = undefined;
-								mutable.resolveExternalReleased = undefined;
-								resolveExternal?.();
+								session.task.release = undefined;
+								session.resolveExternalReleased();
 								this.producers--;
 							}
 						}
 					}),
-				dispose: async () => {
-					this.untrackReplayedCommandConsumer(session);
-					session.invalidateReplayedCommand = undefined;
-					session.onUnadoptable = undefined;
-					setAdmission({ kind: "disposed" });
-					validateController.abort();
-					try {
-						await result.close();
-					} finally {
-						await validating?.catch(() => undefined);
-						await session.hostReads?.then(
-							(view) => view.close(),
-							() => undefined,
-						);
-					}
-				},
 			};
+			session.task.release = result.close;
 			return result;
 	}
-	private async allocateSession(input: Parameters<LinuxProcessReuseBackend["open"]>[0]) {
+	private async allocateSession(input: ProcessSessionInput, prepared?: PreparedProcess) {
 		if (this.disposal) throw new Error("Linux process backend is disposed");
 		const ready = await TimelineInterval.outside(
 			async () => (await TimelineInterval.collect(() => this.resolveReady())).output,
 		);
 		const readyAt = performance.now();
 		input.signal?.throwIfAborted();
-		const sourceRoot = path.resolve(input.sourceRoot);
-		const sourceMounts = readFileSync("/proc/self/mountinfo", "utf8");
+		const computation = prepared?.computation ?? processComputation(input, this.publicationController.signal);
+		const { sourceRoot, sourceMounts } = computation;
 		if (
 			input.workspace.metadataMounts !== undefined &&
 			mountTopologyChanged(input.workspace.metadataMounts, sourceMounts, [sourceRoot], true)
@@ -2800,7 +2847,8 @@ export class LinuxProcessReuseBackend {
 		const startExternalReleaseMonitor = () => {
 			if (externalReleaseStarted) return;
 			externalReleaseStarted = true;
-			if (!controller.signal.aborted) controller.abort(input.signal?.reason);
+			// Retiring the entry stops its execution. Only cancellation revokes completed child intervals too.
+			if (!(input.signal?.reason instanceof ExecutionRetired)) controller.abort(input.signal?.reason);
 			const poll = () => {
 				externalReleaseTimer = undefined;
 				const killed = domain.kill();
@@ -2825,10 +2873,20 @@ export class LinuxProcessReuseBackend {
 		committed = true;
 		const resources = allocation.move();
 		const session = {
+			task: computation, sourceRoot,
+			sealing: {
+				transaction: undefined as Promise<WorkspaceTransactionCapture> | undefined,
+				executions: 0,
+				pendingOutlet: undefined as (ReservedProcess & { readonly computation: TimelineInterval }) | undefined,
+				capture: undefined as Promise<WorkspaceTransactionDelta> | undefined,
+				privateSince: undefined as number | undefined,
+				hostSince: undefined as bigint | undefined,
+			},
+			onRetryAfterDelivery: input.onRetryAfterDelivery,
+			onProcessTiming: input.onProcessTiming,
+			reserved: prepared?.reservation,
 			token,
 			processRoot,
-			sourceRoot,
-			sourceMounts,
 			projection,
 			deniedPaths,
 			producer,
@@ -2837,30 +2895,19 @@ export class LinuxProcessReuseBackend {
 			scheduling,
 			// The workspace's own repository stays read-only instead of exposing the snapshot's repository.
 			...(gitDirectory ? { gitDirectory } : {}),
-			adoptable: input.adoptable !== false,
 			workspace: input.workspace,
 			inputs: input.inputs,
 			invocation,
-			scope: snapshotExecutionScope(input.scope),
 			controller,
-			signal: AbortSignal.any([controller.signal, ...(input.signal ? [input.signal] : [])]),
+			signal: input.signal ? AbortSignal.any([controller.signal, input.signal]) : controller.signal,
+			sealSignal: AbortSignal.any([controller.signal, computation.publication, ...(input.lifetimeSignal ? [input.lifetimeSignal] : [])]),
 			lifecycle: new RuntimeLifecycleLane(),
-			ownership: undefined as unknown as ProcessHandoffOwnership,
 			// Completed reusable children and retained live frontiers produced by this preparation.
 			preparedResults: 0,
-			executionBindings: new Map<number, ProcessExecutionBinding>(),
-			computations: [] as TimelineDependency[],
 			// One physical session setup, shared by every result that depended on it.
 			preparation: undefined as TimelineDependency | undefined,
-			incompleteReasons: new Set<string>(),
-			onUnadoptable: input.onUnadoptable,
-			onRetryAfterDelivery: input.onRetryAfterDelivery,
-			onProcessTiming: input.onProcessTiming,
 			probes: new SessionProbes(),
 			onActorWait: input.onActorWait,
-			demand: new AbortController() as AbortController | undefined,
-			domainBoosted: false,
-			onConsumerRefsHandler: undefined as ((count: number, activeWaiters: number, boostedWaiters: number) => void) | undefined,
 			resolveExternalReleased,
 			// Concurrent writers retain their live trace or settled writes for ownership attribution.
 			writers: workspaceWriterRecords(input.workspace),
@@ -2868,28 +2915,13 @@ export class LinuxProcessReuseBackend {
 			writersByPid: new Map<number, SessionWriter[]>(),
 			committedReplayedMetaByPath: new Map<string, CommittedReplayedMeta[]>(),
 			fileEvidence: new WeakMap<object, SessionWriter>(),
-			metrics: emptyWorldReuseMetrics() as MutableLinuxProcessReuseMetrics,
 			// Children write into their parent's captured output sockets.
 			outputs: {
 				topLevel: undefined as readonly [string, string] | undefined,
 				nested: new Set<readonly [string, string]>(),
 			},
-			sealing: {
-				admission: { kind: "unverified" } as SessionAdmissionState,
-				transaction: undefined as Promise<WorkspaceTransactionCapture> | undefined,
-				executions: 0,
-				pendingOutlet: undefined as (ReservedProcess & { readonly computation: TimelineInterval }) | undefined,
-				capture: undefined as Promise<WorkspaceTransactionDelta> | undefined,
-				topLevelEvidence: undefined as DynamicDependencyCertificate | undefined,
-				dependencyOrigins: undefined as ReadonlyMap<string, string> | undefined,
-				privateSince: undefined as number | undefined,
-				hostSince: undefined as bigint | undefined,
-			},
-			hostReads: undefined as Promise<FilesystemReadView> | undefined,
 			hostProof,
 			hostWalk: undefined as SessionHostWalkCache | undefined,
-			replayedCommands: new Set<string>(),
-			invalidateReplayedCommand: undefined as ((reason: string) => void) | undefined,
 			domain,
 			metadata,
 			kernelMountNs,
@@ -2899,37 +2931,13 @@ export class LinuxProcessReuseBackend {
 			privateStructure,
 			privateStorage: { upper, removed: new Set<string>() } as PrivateStorage,
 		};
-		session.signal.addEventListener("abort", () => session.probes.clear(), { once: true });
-		this.wireSessionCallbacks(session, input, externalReleased);
-		return { session, ready, readyAt, controller };
-	}
-	private wireSessionCallbacks(
-		session: ActiveSession,
-		callbacks: Pick<
-			ExecutionResourceContext,
-			"onOperationAdopted" | "acceptOperationScope" | "onConsumerRefs" | "onExternalReleased"
-		>,
-		externalReleased: Promise<void>,
-	): void {
-		const onConsumerRefs = callbacks.onConsumerRefs;
-		const onConsumerRefsHandler = (count: number, waiting: number, boosted: number) => {
-			if (waiting > 0) session.demand?.abort();
-			else if (session.demand?.signal.aborted) session.demand = new AbortController();
-			const priority = boosted > 0;
-			if (session.domainBoosted !== priority) {
-				session.domainBoosted = priority;
-				if (session.domain && !session.domain.closed) session.domain.priority?.(priority);
-			}
-			onConsumerRefs?.(count);
+		computation.setPriority = (priority) => {
+			if (!domain.closed) domain.priority?.(priority);
 		};
-		session.onConsumerRefsHandler = onConsumerRefsHandler;
-		session.ownership = new ProcessHandoffOwnership(
-			callbacks.onOperationAdopted,
-			callbacks.acceptOperationScope,
-			undefined,
-			onConsumerRefsHandler,
-		);
-		callbacks.onExternalReleased?.(externalReleased);
+		if (computation.domainBoosted) computation.setPriority(true);
+		session.signal.addEventListener("abort", () => session.probes.clear(), { once: true });
+		input.onExternalReleased?.(externalReleased);
+		return { session, ready, readyAt, controller };
 	}
 	dispose(): Promise<void> {
 		return (this.disposal ??= Promise.resolve().then(() => {
@@ -3154,11 +3162,11 @@ export class LinuxProcessReuseBackend {
 			const snapshot = await inspectHeldExecProcess(held.pid, executable);
 			const { context, environment, invocation, argv } = snapshot;
 			const args = argv.slice(1);
-			this.add(session, "requests");
-			const requestID = session.metrics.requests;
+			this.add(session.task, "requests");
+			const requestID = session.task.metrics.requests;
 			const eligibility = eligibleRequest(session, context, cwd, args, ready.executionContext, session.scheduling);
 			if (typeof eligibility === "string") {
-				this.setError(session, `process_bypass:${eligibility}`, "bypasses");
+				this.setError(session.task, `process_bypass:${eligibility}`, "bypasses");
 				return native;
 			}
 			const resumed = Promise.withResolvers<void>();
@@ -3249,14 +3257,19 @@ export class LinuxProcessReuseBackend {
 				let launchArgv: readonly [string, ...string[]] | undefined;
 				const acquire = () => TimelineInterval.outside(() =>
 					this.acquireProcess(keys, {
-						projection: session.projection, scope: session.scope, session, signal,
+						projection: session.projection, scope: session.task.scope, session, signal,
 						delivery: {
 							onRetryAfterDelivery: outlet ? session.onRetryAfterDelivery : undefined,
-							boostedWait: () => session.domainBoosted || isForegroundPriority(),
+							boostedWait: () => session.task.domainBoosted || isForegroundPriority(),
 						},
 					}),
 				);
-				let acquired = await acquire();
+				const reserved = domain ? undefined : session.reserved;
+				if (reserved) {
+					session.reserved = undefined;
+					if (reserved.key !== weakKey) this.handoffs.withdraw(reserved.work);
+				}
+				let acquired: Awaited<ReturnType<typeof acquire>> = reserved?.key === weakKey ? reserved : await acquire();
 				let started: number | undefined;
 				if (acquired.kind === "work" && !domain) {
 					const work = acquired.work;
@@ -3324,67 +3337,28 @@ export class LinuxProcessReuseBackend {
 							acquired,
 						});
 						const { output, computation } = replay;
-						const workspaceEvents = certificate.result.journal.filter(
-							(event): event is Extract<(typeof certificate.result.journal)[number], { kind: "workspace" }> =>
-								event.kind === "workspace",
-						);
-						const isWorkspaceEvent = (event: (typeof workspaceEvents)[number]) =>
-							pathContains(session.sourceRoot, event.path) &&
-							!(session.gitDirectory && pathContains(session.gitDirectory, event.path));
-						const replayedWsEvents = workspaceEvents.filter(isWorkspaceEvent);
-						const tracePathsForEvent = (event: (typeof workspaceEvents)[number]): string[] => {
-							const physical = isWorkspaceEvent(event) ? session.projection.toPhysical(event.path) : undefined;
-							return physical && physical !== event.path ? [event.path, physical] : [event.path];
-						};
 						const commit = async () => {
 							const startedAt = Date.now();
-							const replayedObserved = new Map<string, WorkspaceObservedAccess>();
-							for (const dependency of certificate.dependencyCertificate.dependencies) {
-								if (!("path" in dependency) || !pathContains(session.sourceRoot, dependency.path)) continue;
-								const rel = slash(path.relative(session.sourceRoot, dependency.path));
-								const noFollow =
-									dependency.kind === "symlink" ||
-									(dependency.kind === "metadata" && !dependency.followSymlinks);
-								const isDir =
-									(dependency.kind === "directory" && dependency.entriesDigest !== undefined) ||
-									dependency.kind === "metadata";
-								mergeObservedAccess(replayedObserved, rel, {
-									...(noFollow
-										? { noFollowAt: startedAt, noFollowResolution: { unresolved: true } }
-										: { followAt: startedAt, followResolution: { unresolved: true } }),
-									...(isDir ? (noFollow ? { dirNoFollowAt: startedAt } : { dirFollowAt: startedAt }) : {}),
-								});
+							const external: string[] = [], written: string[] = [], plain: string[] = [];
+							const workspaceWrites: WorkspaceWriteRecord[] = [], writes: TracedWrite[] = [];
+							const trace = (paths: string[], naming?: "symlink") =>
+								writes.push({ at: startedAt, endAt: Infinity, opened: false, naming, paths, followFinal: paths.map(() => false) });
+							for (const event of certificate.result.journal) {
+								if (event.kind !== "workspace") continue;
+								const target = event.path;
+								const paths = [target];
+								const symlink = event.before.kind === "symlink" || event.after.kind === "symlink";
+								if (pathContains(session.sourceRoot, target) && !(session.gitDirectory && pathContains(session.gitDirectory, target))) {
+									const physical = session.projection.toPhysical(target);
+									if (physical && physical !== target) paths.push(physical);
+									const relative = slash(path.relative(session.sourceRoot, target));
+									written.push(relative);
+									workspaceWrites.push({ operands: [{ path: relative, followFinal: false }], ...(symlink ? { naming: "symlink" } : {}) });
+								} else external.push(target);
+								if (symlink) trace(paths, "symlink");
+								else plain.push(...paths);
 							}
-							const replayedPlainPaths = workspaceEvents
-								.filter((event) => event.before.kind !== "symlink" && event.after.kind !== "symlink")
-								.flatMap(tracePathsForEvent);
-							const replayedSymlinkWrites: TracedWrite[] = workspaceEvents
-								.filter((event) => event.before.kind === "symlink" || event.after.kind === "symlink")
-								.map((event) => {
-									const eventPaths = tracePathsForEvent(event);
-									return {
-										at: startedAt,
-										endAt: Infinity,
-										opened: false,
-										naming: "symlink" as const,
-										followFinal: eventPaths.map(() => false),
-										paths: eventPaths,
-									};
-								});
-							const replayedWrites: TracedWrite[] = [
-								...(replayedPlainPaths.length
-									? [
-											{
-												at: startedAt,
-												endAt: Infinity,
-												opened: false,
-												followFinal: replayedPlainPaths.map(() => false),
-												paths: replayedPlainPaths,
-											},
-										]
-									: []),
-								...replayedSymlinkWrites,
-							];
+							if (plain.length) trace(plain);
 							const writer: SessionWriter = {
 								id: `${session.token}:${requestID}`,
 								owner: session.token,
@@ -3397,21 +3371,9 @@ export class LinuxProcessReuseBackend {
 										: [],
 								pid: domain?.pid,
 								evidence: certificate.dependencyCertificate,
-								external: workspaceEvents.filter((event) => !isWorkspaceEvent(event)).map((event) => event.path),
-								written: replayedWsEvents.map((event) => slash(path.relative(session.sourceRoot, event.path))),
-								workspaceWrites: replayedWsEvents.map((event) => ({
-									operands: [{ path: slash(path.relative(session.sourceRoot, event.path)), followFinal: false }],
-									...(event.before.kind === "symlink" || event.after.kind === "symlink"
-										? { naming: "symlink" as const }
-										: {}),
-								})),
-								trace: {
-									kind: "settled",
-									writes: replayedWrites,
-								},
-								observed: replayedObserved,
+								external, written, workspaceWrites, trace: { kind: "settled", writes },
 							};
-							this.trackReplayedCommandConsumer(commandKey, session);
+							this.trackReplayedCommandConsumer(commandKey, session.task);
 							registerSessionWriter(session, writer);
 							await replay
 								.commitEffects()
@@ -3429,7 +3391,6 @@ export class LinuxProcessReuseBackend {
 										acquired.settle?.(true, true);
 									},
 									(error) => {
-										writer.observed = undefined;
 										writer.evidence = undefined;
 										acquired.settle?.(
 											!(error instanceof EffectCommitFailure && error.disposition === "recoverable"),
@@ -3440,18 +3401,32 @@ export class LinuxProcessReuseBackend {
 								.finally(() => {
 									const endedAt = Date.now();
 									writer.endedAt = endedAt;
-									writer.trace = {
-										kind: "settled",
-										writes: replayedWrites.map((write) => ({ ...write, endAt: endedAt })),
-									};
+									writer.trace = { kind: "settled", writes: writes.map((write) => ({ ...write, endAt: endedAt })) };
+									if (writer.evidence) {
+										const replayedObserved = new Map<string, WorkspaceObservedAccess>();
+										for (const dependency of writer.evidence.dependencies) {
+											if (!("path" in dependency) || !pathContains(session.sourceRoot, dependency.path)) continue;
+											const rel = slash(path.relative(session.sourceRoot, dependency.path));
+											const noFollow =
+												dependency.kind === "symlink" ||
+												(dependency.kind === "metadata" && !dependency.followSymlinks);
+											const isDir =
+												(dependency.kind === "directory" && dependency.entriesDigest !== undefined) ||
+												dependency.kind === "metadata";
+											mergeObservedAccess(replayedObserved, rel, {
+												...(noFollow
+													? { noFollowAt: endedAt, noFollowResolution: { unresolved: true } }
+													: { followAt: endedAt, followResolution: { unresolved: true } }),
+												...(isDir ? (noFollow ? { dirNoFollowAt: endedAt } : { dirFollowAt: endedAt }) : {}),
+											});
+										}
+										writer.observed = replayedObserved;
+									}
 								});
-							if (outlet) this.add(session, "wholeCommandHits");
-							else this.recordHit(acquired.producer?.scope, acquired.joined, session);
-							recordProcessDependency(session, computation, domain?.pid);
-							if (certificate.result.observedProcessMs !== undefined)
-								this.add(session, outlet ? "wholeCommandReusedProcessMs" : "reusedProcessMs", replay.observedMs);
-							if (!outlet && binding && this.handoffs.resolveBinding(binding, session.scope))
-								session.executionBindings.set(requestID, binding);
+							this.recordHit(session.task, acquired, replay.observedMs, !!outlet);
+							recordProcessDependency(session.task, computation, domain?.pid);
+							if (!outlet && binding && this.handoffs.resolveBinding(binding, session.task.scope))
+								session.task.executionBindings.set(requestID, binding);
 						};
 						if (domain && replay.exit.kind === "code")
 							return {
@@ -3479,13 +3454,15 @@ export class LinuxProcessReuseBackend {
 					});
 				}
 				if (acquired.kind !== "work") throw new Error("process work reservation failed");
-				this.add(session, outlet ? "wholeCommandMisses" : "misses");
+				this.add(session.task, outlet ? "wholeCommandMisses" : "misses");
 				let handoffOwned = true;
 				try {
 					TimelineInterval.group(preparation, session);
-					recordProcessDependency(session, ownedDependency(preparation), domain?.pid);
+					recordProcessDependency(session.task, ownedDependency(preparation), domain?.pid);
 					const work = acquired.work;
 					started ??= performance.now();
+					// A reservation may predate workspace allocation. Only charge the execution interval.
+					const executionStart = reserved?.work === work ? started : work.startedAt;
 					// Top-level outlet shares the session's enclosing transaction read-only; session.seal() owns finishing it.
 					const transaction = outlet
 						? await session.sealing.transaction!
@@ -3507,7 +3484,7 @@ export class LinuxProcessReuseBackend {
 							stage,
 							requestID,
 							weakKey,
-							scope: session.scope,
+							scope: session.task.scope,
 							workspace: session.workspace.sandboxRoot,
 							executable: observedPrototype.executablePath,
 							certificateID,
@@ -3810,7 +3787,7 @@ export class LinuxProcessReuseBackend {
 						const failRunningHandoff = (hit: LiveAdoptabilityResult) => {
 							stopHandoff?.();
 							if (!domain && session.invocation)
-								markSessionUnadoptable(session, hit.reason, { transient: hit.transient });
+								markSessionUnadoptable(session.task, hit.reason, { transient: hit.transient });
 							this.handoffs.complete(weakKey, work);
 							if (
 								!domain &&
@@ -3823,9 +3800,9 @@ export class LinuxProcessReuseBackend {
 						let stopRoot: (() => void) | undefined;
 						if (!domain && session.onActorWait) {
 							const probe: LiveProbe = async (snap) => {
-								if (probeStopped || session.incompleteReasons.size || session.signal.aborted) return true;
+								if (probeStopped || session.task.incompleteReasons.size || session.signal.aborted) return true;
 								const hit = await probeSelfUnadoptable(snap);
-								if (hit && !probeStopped) markSessionUnadoptable(session, hit.reason, { transient: hit.transient });
+								if (hit && !probeStopped) markSessionUnadoptable(session.task, hit.reason, { transient: hit.transient });
 								return !!hit;
 							};
 							stopRoot = () => session.probes.remove(probe);
@@ -3922,7 +3899,7 @@ export class LinuxProcessReuseBackend {
 												outputFlags: domain?.execution ? (request.outputFlags ?? ([0, 0] as const)) : undefined,
 												captureOutput: Boolean(domain?.execution || outputEndpoints),
 												platformFingerprint: observedPrototype.platformFingerprint,
-												scheduling: domain ? domain.scheduling : session.scheduling, signal: session.signal,
+												scheduling: domain ? domain.scheduling : session.scheduling, signal: sealSignal,
 											},
 											{
 												guardFilesystemSemanticsWithin: [session.workspace.sandboxRoot, session.sourceRoot],
@@ -3946,10 +3923,13 @@ export class LinuxProcessReuseBackend {
 										if (res.subtree) observedSubtree = res.subtree;
 										return res.observation!;
 									})();
-						const checkAborted = () => {
-							if (session.signal.aborted || (outlet && work.signal.aborted)) throw new Error("aborted");
+						const sealSignal = AbortSignal.any([outlet ? session.signal : session.sealSignal, work.signal]);
+						const yieldSeal = async () => {
+							sealSignal.throwIfAborted();
+							await waitForForegroundDrain(sealSignal);
+							if (session.task.demand) await waitForForegroundIdle(sealSignal, session.task.demand.signal);
+							sealSignal.throwIfAborted();
 						};
-						const drainSignal = AbortSignal.any([session.signal, work.signal]);
 						if (domain) {
 							domain.resume();
 							const exited = await waitForCompletion(domain.exit, session.signal);
@@ -3971,7 +3951,7 @@ export class LinuxProcessReuseBackend {
 								.trace(
 									{
 										sourceRoot: session.sourceRoot,
-										scope: session.scope,
+										scope: session.task.scope,
 										signal,
 										descriptors: false,
 										decide: (held) => this.dispatchHeld(session, writer!, held),
@@ -4008,11 +3988,11 @@ export class LinuxProcessReuseBackend {
 								.finally(() => {
 									writer!.endedAt = Date.now();
 								});
-							checkAborted();
+							session.signal.throwIfAborted();
+							sealSignal.throwIfAborted();
 						}
 						if (!domain && outputEndpoints) {
 							session.outputs.nested.delete(outputEndpoints);
-							checkAborted();
 							completedObservation = verifyProcessOutput(await observe(), outcome.output, outcome.captureComplete !== false);
 							if (completedObservation.complete && completedObservation.output)
 								outcome = { ...outcome, output: completedObservation.output };
@@ -4028,10 +4008,7 @@ export class LinuxProcessReuseBackend {
 							};
 						const observedProcessMs = Math.max(0, performance.now() - processStarted);
 						releaseRunning();
-						checkAborted();
-						await waitForForegroundDrain(drainSignal);
-						if (session.demand) await waitForForegroundIdle(drainSignal, session.demand.signal);
-						checkAborted();
+						await yieldSeal();
 						try {
 							transactionFinishing = true;
 							const observing = observe();
@@ -4062,7 +4039,7 @@ export class LinuxProcessReuseBackend {
 												.join(",");
 											const reason = `taint:${detail}`;
 											if (session.invocation)
-												markSessionUnadoptable(session, reason, { transient: transientLockOnly });
+												markSessionUnadoptable(session.task, reason, { transient: transientLockOnly });
 										}
 									}
 								},
@@ -4158,7 +4135,7 @@ export class LinuxProcessReuseBackend {
 											}
 										}
 										if (outlet && excludedWorkspaceWrite && session.invocation)
-											markSessionUnadoptable(session, `top_evidence:mutable:excluded_write:ownership:${excludedWorkspaceWrite}`);
+											markSessionUnadoptable(session.task, `top_evidence:mutable:excluded_write:ownership:${excludedWorkspaceWrite}`);
 									}
 									const skipContent = ownBlocking.length > 0 || Boolean(excludedWorkspaceWrite);
 									const owned = writerOwnership(session, [own, ...descendants]);
@@ -4170,7 +4147,7 @@ export class LinuxProcessReuseBackend {
 								await ownership();
 								observation = await observing;
 							} else {
-								const captures = [transaction.finish(ownership, drainSignal), observing] as const;
+								const captures = [transaction.finish(ownership, sealSignal), observing] as const;
 								[delta, observation] = await Promise.all(captures).catch(async (error: unknown) => {
 									// Both captures own live workspace/trace resources until they settle.
 									stage = (await Promise.allSettled(captures))
@@ -4195,10 +4172,10 @@ export class LinuxProcessReuseBackend {
 							const { structural: structuralIncomplete, outputOnly: outputOnlyIncomplete } =
 								classifyObservationIncomplete(observation);
 							if (observation.incompleteReasons.length) {
-								this.setError(session, `trace:${observation.incompleteReasons.join(",")}`);
+								this.setError(session.task, `trace:${observation.incompleteReasons.join(",")}`);
 								if (outlet) {
 									for (const reason of structuralIncomplete)
-										markSessionUnadoptable(session, `nested_trace:${reason}`);
+										markSessionUnadoptable(session.task, `nested_trace:${reason}`);
 								}
 							}
 							const structuralObservation: ExecutionObservation = outputOnlyIncomplete
@@ -4255,12 +4232,12 @@ export class LinuxProcessReuseBackend {
 													: t,
 										)
 										.join(",");
-									if (session.invocation) markSessionUnadoptable(session, `taint:${detail}`, { transient: transientLockOnly });
-									if (!session.metrics.lastError) this.setError(session, `taint:${detail}`);
+									if (session.invocation) markSessionUnadoptable(session.task, `taint:${detail}`, { transient: transientLockOnly });
+									if (!session.task.metrics.lastError) this.setError(session.task, `taint:${detail}`);
 								}
 								const computation = recordExecutionComputation(
 									session,
-									work.startedAt,
+									executionStart,
 									preparation,
 									observation.pids,
 									domain?.pid,
@@ -4296,7 +4273,7 @@ export class LinuxProcessReuseBackend {
 							}
 							const { before, effects } = delta!;
 							stage = "dependencies";
-							checkAborted();
+							sealSignal.throwIfAborted();
 							const external = await privateCommits(
 								session,
 								own.startedAt,
@@ -4311,16 +4288,13 @@ export class LinuxProcessReuseBackend {
 								if ((effects && effects.effects.length) || (delta!.observationOnly && delta!.hasWrites) || external.changes.length)
 									session.workspace.processCoverage?.observeWrite();
 								if (earlyBlockingTaints.length > 0) {
-									this.add(session, "tainted");
-									if (!session.metrics.lastError)
-										this.setError(session, `tainted:${earlyBlockingTaints.join(",")}`);
+									this.add(session.task, "tainted");
+									if (!session.task.metrics.lastError)
+										this.setError(session.task, `tainted:${earlyBlockingTaints.join(",")}`);
 								}
 								reusable = false;
 							} else {
-							checkAborted();
-							await waitForForegroundDrain(drainSignal);
-							if (session.demand) await waitForForegroundIdle(drainSignal, session.demand.signal);
-							checkAborted();
+							await yieldSeal();
 							const evidence = await captureDependencies(
 								{
 									kind: "sandbox", session, beforeView: before, effects: effects!, external, privateBefore,
@@ -4331,7 +4305,7 @@ export class LinuxProcessReuseBackend {
 								sources.flatMap((child) => child.evidence ?? []),
 							);
 							if (evidence.incompleteReasons.length) {
-								this.setError(session, `evidence:${evidence.incompleteReasons.join(",")}`);
+								this.setError(session.task, `evidence:${evidence.incompleteReasons.join(",")}`);
 							}
 							const taints = new Set<ProvenanceTaint>(evidence.taints);
 							dependencyCertificate = {
@@ -4353,14 +4327,12 @@ export class LinuxProcessReuseBackend {
 								!outputOnlyIncomplete &&
 								isObservationReplayable(observedPrototype, dependencyCertificate!, observation, observedProcessMs, exit);
 							const publishable = transferable && !replayedDescendant;
-							// Retirement releases the branch, not the completed child's independent proof.
-							const ownsProof = () => !work.signal.aborted &&
-								(!session.signal.aborted || (publishable && session.signal.reason instanceof ExecutionRetired));
+							const ownsProof = () => !sealSignal.aborted && (!session.signal.aborted || publishable);
 							if (!ownsProof()) throw new Error("aborted");
 							const account = (observedAt: number) => {
 								const computation = recordExecutionComputation(
 									session,
-									work.startedAt,
+									executionStart,
 									preparation,
 									observation.pids,
 									domain?.pid, observedAt,
@@ -4385,7 +4357,7 @@ export class LinuxProcessReuseBackend {
 									}
 								}
 								if (taints.size) {
-									this.add(session, "tainted");
+									this.add(session.task, "tainted");
 									// Transferable input categories must not hide existing failures. Diagnostics never change sealed evidence.
 									const reasons = (stage: string, values: readonly string[]) =>
 										values
@@ -4406,8 +4378,8 @@ export class LinuxProcessReuseBackend {
 										...reasons("trace", observation.incompleteReasons),
 										...reasons("dependency", evidence.incompleteReasons),
 									].join("; ");
-									if (!session.metrics.lastError || !transferable)
-										this.setError(session, detail);
+									if (!session.task.metrics.lastError || !transferable)
+										this.setError(session.task, detail);
 								}
 								stage = "certificate_publication";
 								return computation;
@@ -4445,7 +4417,7 @@ export class LinuxProcessReuseBackend {
 										outputRoute,
 										producer: session.nestedProducer,
 									});
-								if (binding) session.executionBindings.set(requestID, binding);
+								if (binding) session.task.executionBindings.set(requestID, binding);
 								// A sealed frontier or input seed remains useful even when its result cannot enter history.
 								reusable = transferable;
 								if (reusable) session.preparedResults++;
@@ -4458,12 +4430,12 @@ export class LinuxProcessReuseBackend {
 						} catch (error) {
 							// The process already ran. Certificate failure must never cause dispatcher fallback/re-execution.
 							const detail = failureDetail(error);
-							if (!outlet || !session.incompleteReasons.size)
-								this.setError(session, `post_execution_capture:${detail}`);
+							if (!outlet || !session.task.incompleteReasons.size)
+								this.setError(session.task, `post_execution_capture:${detail}`);
 							// Its command captures the effects whole: what it observed joins the command's evidence, measured from the command's start.
 							if (unattributed?.complete && !unattributed.incompleteReasons.length)
 								writer!.observation = unattributed;
-							else markSessionUnadoptable(session, `nested_capture:${detail}`);
+							else markSessionUnadoptable(session.task, `nested_capture:${detail}`);
 						}
 						const exit = exitOutcome(outcome);
 						return {
@@ -4475,16 +4447,18 @@ export class LinuxProcessReuseBackend {
 					} catch (error) {
 						if (stage !== "capture" || !domain || session.signal.aborted || work.signal.aborted)
 							throw error;
-						this.setError(session, failureDetail(error), "bypasses");
+						this.setError(session.task, failureDetail(error), "bypasses");
 						return { kind: "bypass" };
 					} finally {
 						resolveOwnership?.();
 						releaseRunning?.();
 						await activeProbe;
 						const durationMs = Math.max(0, performance.now() - started);
-						if (!outlet) this.add(session, "executionMs", durationMs);
+						if (!outlet) this.add(session.task, "executionMs", durationMs);
 						if (!outlet && !transactionFinishing) {
-							await transaction.abort(stage === "capture" ? true : undefined).catch(() => undefined);
+							// A traced child relinquishes only its attribution. The enclosing trace still witnesses its writes.
+							const coverage = stage === "capture" ? true : domain && await session.sealing.transaction;
+							await transaction.abort(coverage).catch(() => undefined);
 						}
 						if (writer) {
 							writer.endedAt ??= Date.now();
@@ -4527,7 +4501,7 @@ export class LinuxProcessReuseBackend {
 		const publication = this.publicationController.signal;
 		await this.store.withPublication(async () => {
 			for (const { candidate, target } of entries) {
-				const generation = target.signal ?? publication;
+				const generation = target.signal ?? target.session?.task.publication ?? publication;
 				const { effects, output, controlledSocket, validateBeforeAdmit } = candidate;
 				if (effects.kind === "unproven") {
 					if (target.reservation) this.handoffs.complete(target.reservation.weakKey, target.reservation.work);
@@ -4629,7 +4603,7 @@ export class LinuxProcessReuseBackend {
 			if (source) this.retainCertificate(commandKey, certificate, source);
 			else published = (await this.planner.publishCompleted(certificate, acceptedReplayTaints())) || admitted;
 		}
-		if (published) this.add(session, metric);
+		if (published) this.add(session?.task, metric);
 		return published;
 	}
 	private async sealSessionEvidence(session: ActiveSession): Promise<SandboxWorkspaceChange[]> {
@@ -4637,7 +4611,7 @@ export class LinuxProcessReuseBackend {
 		session.sealing.pendingOutlet = undefined;
 		try {
 			await waitForForegroundDrain(session.signal);
-			session.sealing.topLevelEvidence = {
+			session.task.topLevelEvidence = {
 				complete: false,
 				dependencies: [],
 				taints: ["trace_incomplete"],
@@ -4647,18 +4621,18 @@ export class LinuxProcessReuseBackend {
 				throw new Error(`unrepresentable writes outside the workspace: ${external.proof.reason}`);
 			const capture = await captureSessionInterval(session);
 			if (!capture.complete || capture.observationOnly) {
-				markSessionUnadoptable(session, `top_capture:${capture.complete ? "observation_only" : capture.reason}`);
+				markSessionUnadoptable(session.task, `top_capture:${capture.complete ? "observation_only" : capture.reason}`);
 				return [...external.changes];
 			}
 			const effects = capture.effects;
 			if (!effects.complete) {
-				markSessionUnadoptable(session, `top_effects:${effects.reason ?? "incomplete"}`);
+				markSessionUnadoptable(session.task, `top_effects:${effects.reason ?? "incomplete"}`);
 				throw new Error(`top-level workspace effects are incomplete: ${effects.reason ?? "unknown"}`);
 			}
 			const committedChanges = sandboxWorkspaceChanges(session.sourceRoot, effects);
 			const writers = evidenceSources(sessionWriters(session));
 			const observations = writers.flatMap((writer) => writer.observation ?? []);
-			if (!session.adoptable || session.incompleteReasons.size > 0) {
+			if (!session.task.adoptable || session.task.incompleteReasons.size > 0) {
 				if (session.inputs && capture.before.materialized) {
 					const relative = workspaceOperand([capture.before.root, session.sourceRoot]);
 					for (const part of observations) for (const input of part.paths) {
@@ -4684,10 +4658,10 @@ export class LinuxProcessReuseBackend {
 					writers.flatMap((writer) => writer.evidence ?? []),
 				);
 				if (evidence.incompleteReasons.length) {
-					this.setError(session, `evidence:${evidence.incompleteReasons.join(",")}`);
+					this.setError(session.task, `evidence:${evidence.incompleteReasons.join(",")}`);
 				}
 				const firstSealIncomplete = evidence.incompleteReasons[0];
-				if (!evidence.complete && session.incompleteReasons.size === 0 && firstSealIncomplete) {
+				if (!evidence.complete && session.task.incompleteReasons.size === 0 && firstSealIncomplete) {
 					forwardRootEvidenceReason(
 						session,
 						firstSealIncomplete,
@@ -4695,12 +4669,12 @@ export class LinuxProcessReuseBackend {
 					);
 				}
 				const dependencyCertificate: DynamicDependencyCertificate = {
-					complete: evidence.complete && session.incompleteReasons.size === 0,
+					complete: evidence.complete && session.task.incompleteReasons.size === 0,
 					dependencies: evidence.dependencies,
 					taints: evidence.taints,
 				};
-				session.sealing.topLevelEvidence = dependencyCertificate;
-				session.sealing.dependencyOrigins = evidence.dependencyOrigins;
+				session.task.topLevelEvidence = dependencyCertificate;
+				session.task.dependencyOrigins = evidence.dependencyOrigins;
 				if (pendingOutlet && session.sealing.executions === 1) {
 					const transferable = isObservationReplayable(
 						pendingOutlet.prototype,
@@ -4709,8 +4683,8 @@ export class LinuxProcessReuseBackend {
 						pendingOutlet.observedProcessMs,
 						pendingOutlet.exit,
 					);
-					if (evidence.taints.length && !session.metrics.lastError) {
-						this.setError(session, `tainted:${evidence.taints.join(",")}`);
+					if (evidence.taints.length && !session.task.metrics.lastError) {
+						this.setError(session.task, `tainted:${evidence.taints.join(",")}`);
 					}
 					if (transferable) {
 						await this.publishIntervalCertificates([{
@@ -4732,7 +4706,7 @@ export class LinuxProcessReuseBackend {
 					}
 				}
 			} catch (error) {
-				markSessionUnadoptable(session, `top_seal:${errorMessage(error)}`);
+				markSessionUnadoptable(session.task, `top_seal:${errorMessage(error)}`);
 			}
 			return [...committedChanges, ...external.changes];
 		} finally {
@@ -4776,23 +4750,25 @@ export class LinuxProcessReuseBackend {
 						verifyUnderLocks: () => (validate() ? undefined : "replay_inputs_changed"),
 					},
 				),
+		changes: (contents: ContentChunkPool) => replayChanges(contents, artifacts, certificate.result.journal, projection, externalRoots ?? []),
 		};
 	}
 	private acquireProcess(keys: ReturnType<typeof processLookupKeys>, consumer: ProcessConsumer) {
 		const { weakKey: key, aliasKey, silentStderrKey, executablePath, commandKey } = keys;
 		const { scope, signal, session, delivery } = consumer;
+		const owner = consumer.computation ?? session?.task;
 		return this.handoffs.acquire({
 			key, aliasKey, silentStderrKey, commandKey, scope, signal,
 			...(delivery === "ready" ? { join: false } : { ...delivery, join: () => !this.unstableCommands.has(commandKey) }),
 			producer: consumer.producer
 				? { ...consumer.producer, executablePath, commandKey, projectOutputs: false }
-				: session && { ownership: session.ownership, executablePath, commandKey },
+				: owner && { ownership: owner.ownership, executablePath, commandKey },
 			lookup: (...entries) => this.plan(keys, consumer, ...entries),
 		});
 	}
 	private async plan(
 		{ weakKeys, executablePath, commandKey }: ReturnType<typeof processLookupKeys>,
-		{ projection, session, signal, parentProof, validationCache }: ProcessConsumer,
+		{ projection, session, computation = session?.task, signal, parentProof, validationCache }: ProcessConsumer,
 		live?: readonly ProcessProvenanceCertificate[],
 		excludedCertificates?: ReadonlySet<Sha256Digest>,
 		artifacts?: ReadonlyMap<Sha256Digest, VerifiedArtifactClosure>,
@@ -4831,6 +4807,7 @@ export class LinuxProcessReuseBackend {
 						},
 						validation: {
 							collectProofs: Boolean(proof),
+							maxFileBytes: computation && !session ? speculativeConfig().filesystem.maxLogicalBytes : undefined,
 							resolvePath: (logicalPath) => {
 								if (!session) return projection.toPhysical(logicalPath);
 								if (isPrivateOverlayDirty(session, logicalPath)) return undefined;
@@ -4898,11 +4875,11 @@ export class LinuxProcessReuseBackend {
 				["validationArtifactsLoaded", plan.lookup.artifactsLoaded],
 				["validationArtifactBytesRead", plan.lookup.artifactBytesRead],
 			] as const) {
-				this.add(session, metric, value);
+				this.add(computation, metric, value);
 			}
 			if (plan.kind === "miss" && plan.lookup.candidateCertificates > 0) {
 				const detail = `reuse_miss:${plan.reasons.join(",")}${plan.indeterminateReasons?.length ? `(${plan.indeterminateReasons.join(",")})` : ""}${plan.changedDependencies?.length ? `:${plan.changedDependencies.join(",")}` : ""}`;
-				if (session) this.setError(session, detail);
+				if (computation) this.setError(computation, detail);
 				else this.setError(undefined, `actor_${detail}`);
 			}
 			if (plan.kind === "miss") return;
@@ -4931,16 +4908,9 @@ export class LinuxProcessReuseBackend {
 					true,
 				) ?? (() => true);
 			const validate = () => isStable() && validateProof();
-			if (proof) {
-				// This closure belongs to this lookup alone; its existing artifact lifetime also owns the proof.
-				const dispose = plan.artifacts.dispose.bind(plan.artifacts);
-				const { close } = proof;
-				Object.defineProperty(plan.artifacts, "dispose", {
-					value: () => dispose().finally(close),
-				});
-				proof = undefined;
-			}
-			return { ...plan, validate };
+			const result = { ...plan, validate, proof };
+			proof = undefined;
+			return result;
 		} finally {
 			proof?.close();
 		}
@@ -5259,8 +5229,7 @@ export class LinuxProcessReuseBackend {
 						// Native acknowledgement consumes borrowed inputs; lookup alone is validation.
 						observation.computations.push(computation);
 					}
-					this.recordHit(acquired.producer?.scope, acquired.joined, undefined, scope);
-					this.add(undefined, "reusedProcessMs", replay.observedMs);
+					this.recordHit(undefined, acquired, replay.observedMs, false, scope);
 					onReplay?.({
 						outputEndpoints: snapshot.context.outputEndpoints,
 						hasWorkspaceEffects: plan.certificate.result.journal.some((item) => item.kind === "workspace"),
@@ -5288,30 +5257,29 @@ export class LinuxProcessReuseBackend {
 			await settle?.(false);
 		}
 	}
-	private add(session: ActiveSession | undefined, metric: CountedReuseMetric, value = 1): void {
+	private add(session: ProcessComputation | undefined, metric: CountedReuseMetric, value = 1): void {
 		if (session) this.counters[metric] += value;
 		(session?.metrics ?? this.actorCounters)[metric] += value;
 		const observation = !session && this.observations.getStore();
 		if (observation && !observation.closed) observation.metrics[metric] += value;
 	}
 	private recordHit(
-		producer: ExecutionScope | undefined,
-		joined: boolean,
-		session?: ActiveSession,
-		scope: ExecutionScope | undefined = session?.scope,
+		session: ProcessComputation | undefined,
+		{ producer, joined }: { readonly producer?: ProcessHandoff; readonly joined: boolean },
+		observedMs: number,
+		whole: boolean,
+		scope = session?.scope,
 	): void {
+		this.add(session, whole ? "wholeCommandReusedProcessMs" : "reusedProcessMs", observedMs);
+		if (whole) return this.add(session, "wholeCommandHits");
 		for (const metric of [
 			"hits",
 			...(joined ? (["joinedHits"] as const) : []),
-			producer && scope
-				? sameScope(producer, scope)
-					? "sameTurnHits"
-					: "crossTurnHits"
-				: "unattributedHits",
+			producer?.scope && scope ? (sameScope(producer.scope, scope) ? "sameTurnHits" : "crossTurnHits") : "unattributedHits",
 		] as const)
 			this.add(session, metric);
 	}
-	private setError(session: ActiveSession | undefined, detail: string, countedAs?: CountedReuseMetric): void {
+	private setError(session: ProcessComputation | undefined, detail: string, countedAs?: CountedReuseMetric): void {
 		if (countedAs) this.add(session, countedAs);
 		const limit = speculativeConfig().processReuse.diagnosticCharacters;
 		detail = detail.length > limit ? `${detail.slice(0, Math.max(0, limit - 1))}…` : detail;
@@ -5423,18 +5391,18 @@ const ownedDependency = (computation: TimelineInterval): TimelineDependency => (
 	owned: true,
 	shared: [computation],
 });
-function recordProcessDependency(session: ActiveSession, dependency: TimelineDependency, pid?: number) {
+function recordProcessDependency(session: ProcessComputation, dependency: TimelineDependency, pid?: number) {
 	if (pid !== undefined) processDependencyPIDs.set(dependency, pid);
 	session.computations.push(dependency);
 }
 async function measureProcess<T>(session: ActiveSession, execute: () => Promise<T>, pid?: number) {
-	const first = session.computations.length;
+	const first = session.task.computations.length;
 	const result = await TimelineInterval.measure(execute, () =>
-		session.computations
+		session.task.computations
 			.slice(first)
 			.filter((input) => pid === undefined || processDependencyPIDs.get(input) === pid),
 	);
-	recordProcessDependency(session, ownedDependency(result.computation), pid);
+	recordProcessDependency(session.task, ownedDependency(result.computation), pid);
 	return result.output;
 }
 /** Optimistic execution boundaries: control wins over sibling overlap; original producers keep their own clocks. */
@@ -5506,13 +5474,13 @@ function forwardRootEvidenceReason(
 ): void {
 	const transient = reason.startsWith("mutable:host_discontinuity:");
 	if (retryableCoverage && COVERAGE_INCOMPLETE_REASONS.has(reason)) {
-		session.incompleteReasons.add(`top_evidence:${reason}`);
+		session.task.incompleteReasons.add(`top_evidence:${reason}`);
 	} else {
-		markSessionUnadoptable(session, `top_evidence:${reason}@session_seal`, { transient });
+		markSessionUnadoptable(session.task, `top_evidence:${reason}@session_seal`, { transient });
 	}
 }
 function markSessionUnadoptable(
-	session: ActiveSession,
+	session: ProcessComputation,
 	reason: string,
 	options?: { readonly transient?: boolean },
 ): void {
@@ -5955,7 +5923,7 @@ async function captureDependencies(
 	const { session, beforeView, effects, external, privateBefore, resolvedTargets, childOrigins, continuity } = env;
 	if (!effects.complete) throw new Error(`workspace effects are incomplete: ${effects.reason}`);
 	await using privateReads = FilesystemReadView.ambient();
-	const hostReads = await (session.hostReads ??= FilesystemReadView.open());
+	const hostReads = await (session.task.hostReads ??= FilesystemReadView.open());
 	const processReuseCfg = speculativeConfig().processReuse;
 	const volatilePaths = processReuseCfg.volatilePaths;
 	const hasContentAddressed = processReuseCfg.contentAddressedPaths.length > 0;
@@ -7290,21 +7258,7 @@ function writerOwnership(
 	const writesMap = new Map<string, WorkspaceWriteRecord>();
 	const startedAt = Math.min(...writers.map((writer) => writer.startedAt));
 	for (const writer of writers) {
-		for (const [name, access] of writer.observed!) {
-			if (writer.replayed) {
-				const endAt = writer.endedAt!;
-				mergeObservedAccess(observed, name, {
-					...(access.followAt !== undefined ? { followAt: endAt } : {}),
-					...(access.noFollowAt !== undefined ? { noFollowAt: endAt } : {}),
-					...(access.dirFollowAt !== undefined ? { dirFollowAt: endAt } : {}),
-					...(access.dirNoFollowAt !== undefined ? { dirNoFollowAt: endAt } : {}),
-					...(access.followResolution ? { followResolution: access.followResolution } : {}),
-					...(access.noFollowResolution ? { noFollowResolution: access.noFollowResolution } : {}),
-				});
-			} else {
-				mergeObservedAccess(observed, name, access);
-			}
-		}
+		for (const [name, access] of writer.observed!) mergeObservedAccess(observed, name, access);
 		const writerOps =
 			writer.workspaceWrites ??
 			writer.written!.map((p): WorkspaceWriteRecord => ({ operands: [{ path: p, followFinal: true }] }));
@@ -7365,13 +7319,13 @@ function recordExecutionComputation(
 	const computation = TimelineInterval.current(startedAt, observedAt, [
 		...(preparation ? [ownedDependency(preparation)] : []),
 		...(session.preparation ? [session.preparation] : []),
-		...session.computations.filter((input) => {
+		...session.task.computations.filter((input) => {
 			const inputPid = processDependencyPIDs.get(input);
 			return inputPid !== undefined && pids?.includes(inputPid);
 		}),
 	]);
 	TimelineInterval.group(computation, session);
-	recordProcessDependency(session, ownedDependency(computation), pid);
+	recordProcessDependency(session.task, ownedDependency(computation), pid);
 	return computation;
 }
 function isObservationReplayable(

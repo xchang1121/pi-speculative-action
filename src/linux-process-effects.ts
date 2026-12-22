@@ -101,6 +101,87 @@ export function hostRootResolver(removals: readonly string[]) {
 	return resolve;
 }
 
+export async function replayChanges(
+	contents: ContentChunkPool,
+	artifacts: VerifiedArtifactClosure,
+	journal: readonly OrderedEffectEvent[],
+	projection: ExecutionPathProjection,
+	externalRoots: readonly string[],
+) {
+	const changes: SandboxWorkspaceChange[] = [];
+	const { workspaceRoot } = projection;
+	const roots = externalRoots.map((root) => path.resolve(root));
+	const hostRoot = hostRootResolver(journal.flatMap((event) =>
+		event.kind === "workspace" && event.before.kind === "directory" && event.after.kind === "absent" ? [event.path] : [],
+	));
+	for (const event of journal) {
+		if (event.kind === "output") continue;
+		const authorizedMountRoot = roots.find((root) => pathContains(root, event.path));
+		const target = authorizedMountRoot ? path.resolve(event.path) : projection.toPhysical(event.path);
+		const inside = !authorizedMountRoot && !!target && pathContains(workspaceRoot, target);
+		if (
+			!target ||
+			target === path.resolve(workspaceRoot) ||
+			(!inside && !authorizedMountRoot && pathContains(projection.sourceRoot, target))
+		) {
+			throw new Error(`replay effect escapes workspace: ${event.path}`);
+		}
+		const root = inside ? workspaceRoot : (authorizedMountRoot ?? (await hostRoot(target)));
+		const address = {
+			root,
+			target,
+			resource: slash(path.relative(root, target)),
+			...(authorizedMountRoot ? { authorizedMountRoot } : {}),
+		};
+		if (event.before.kind === "symlink" || event.after.kind === "symlink") {
+			if ([event.before, event.after].some((state) => state.kind !== "absent" && state.kind !== "symlink"))
+				throw new Error(`unsupported replay type change: ${event.path}`);
+			changes.push({
+				...address,
+				kind: "symlink",
+				...(event.before.kind === "symlink"
+					? { before: { target: event.before.target, targetDigest: event.before.targetDigest } }
+					: {}),
+				...(event.after.kind === "symlink"
+					? { after: { target: event.after.target, targetDigest: event.after.targetDigest } }
+					: {}),
+			});
+			continue;
+		}
+		if (event.before.kind === "directory" || event.after.kind === "directory") {
+			if (
+				[event.before, event.after].some((state) => state.kind !== "absent" && state.kind !== "directory")
+			)
+				throw new Error(`unsupported replay type change: ${event.path}`);
+			changes.push({
+				...address,
+				kind: "directory",
+				...(event.before.kind === "directory" ? { before: directoryState(event.before) } : {}),
+				...(event.after.kind === "directory" ? { after: directoryState(event.after) } : {}),
+			});
+			continue;
+		}
+		changes.push({
+			...address,
+			...projectFileMutation(event, (name) => projection.toPhysical(name)!),
+			...(event.before.kind === "file"
+				? {
+						before: await restoreArtifactContent(contents, event.before.data, artifacts),
+						beforeMode: event.before.mode,
+					}
+				: {}),
+			...(event.after.kind === "file"
+				? {
+						after: await restoreArtifactContent(contents, event.after.data, artifacts),
+						afterMode: event.after.mode,
+						afterModified: event.after.modified,
+					}
+				: {}),
+		});
+	}
+	return changes;
+}
+
 export async function replayFilesystemEffects(
 	owner: Pick<WorkspaceSandboxService, "commitDelta">,
 	store: ProvenanceCertificateStore,
@@ -116,77 +197,8 @@ export async function replayFilesystemEffects(
 	await using privateReads = privateStorage ? FilesystemReadView.ambient() : undefined;
 	const contents = new ContentChunkPool(store);
 	try {
-		const changes: SandboxWorkspaceChange[] = [];
 		const { workspaceRoot } = projection;
-		const externalRoots = (options?.externalRoots ?? []).map((root) => path.resolve(root));
-		const hostRoot = hostRootResolver(journal.flatMap((event) =>
-			event.kind === "workspace" && event.before.kind === "directory" && event.after.kind === "absent" ? [event.path] : [],
-		));
-		for (const event of journal) {
-			if (event.kind === "output") continue;
-			const authorizedMountRoot = externalRoots.find((root) => pathContains(root, event.path));
-			const target = authorizedMountRoot ? path.resolve(event.path) : projection.toPhysical(event.path);
-			const inside = !authorizedMountRoot && !!target && pathContains(workspaceRoot, target);
-			if (
-				!target ||
-				target === path.resolve(workspaceRoot) ||
-				(!inside && !authorizedMountRoot && pathContains(projection.sourceRoot, target))
-			) {
-				throw new Error(`replay effect escapes workspace: ${event.path}`);
-			}
-			const root = inside ? workspaceRoot : (authorizedMountRoot ?? (await hostRoot(target)));
-			const address = {
-				root,
-				target,
-				resource: slash(path.relative(root, target)),
-				...(authorizedMountRoot ? { authorizedMountRoot } : {}),
-			};
-			if (event.before.kind === "symlink" || event.after.kind === "symlink") {
-				if ([event.before, event.after].some((state) => state.kind !== "absent" && state.kind !== "symlink"))
-					throw new Error(`unsupported replay type change: ${event.path}`);
-				changes.push({
-					...address,
-					kind: "symlink",
-					...(event.before.kind === "symlink"
-						? { before: { target: event.before.target, targetDigest: event.before.targetDigest } }
-						: {}),
-					...(event.after.kind === "symlink"
-						? { after: { target: event.after.target, targetDigest: event.after.targetDigest } }
-						: {}),
-				});
-				continue;
-			}
-			if (event.before.kind === "directory" || event.after.kind === "directory") {
-				if (
-					[event.before, event.after].some((state) => state.kind !== "absent" && state.kind !== "directory")
-				)
-					throw new Error(`unsupported replay type change: ${event.path}`);
-				changes.push({
-					...address,
-					kind: "directory",
-					...(event.before.kind === "directory" ? { before: directoryState(event.before) } : {}),
-					...(event.after.kind === "directory" ? { after: directoryState(event.after) } : {}),
-				});
-				continue;
-			}
-			changes.push({
-				...address,
-				...projectFileMutation(event, (name) => projection.toPhysical(name)!),
-				...(event.before.kind === "file"
-					? {
-							before: await restoreArtifactContent(contents, event.before.data, artifacts),
-							beforeMode: event.before.mode,
-						}
-					: {}),
-				...(event.after.kind === "file"
-					? {
-							after: await restoreArtifactContent(contents, event.after.data, artifacts),
-							afterMode: event.after.mode,
-							afterModified: event.after.modified,
-						}
-					: {}),
-			});
-		}
+		const changes = await replayChanges(contents, artifacts, journal, projection, options?.externalRoots ?? []);
 		// Inside a speculative session, what lies outside the workspace belongs to its private branch until adoption.
 		const { private: external, workspace = [] } = Object.groupBy(changes, (change) =>
 			privateStorage && (change.authorizedMountRoot !== undefined || !pathContains(workspaceRoot, change.target))

@@ -14,7 +14,7 @@ import {
 	toolErrorSettlement,
 	UNRESTRICTED_PROCESS_EFFECTS,
 } from "./execution-world.ts";
-import type { LinuxProcessBackendOptions, LinuxProcessSession } from "./linux-process-backend.ts";
+import type { LinuxProcessBackendOptions, ProcessDelivery } from "./linux-process-backend.ts";
 import { LinuxProcessReuseBackend } from "./linux-process-backend.ts";
 import { isRecord } from "./primitives.ts";
 import type { ProcessExecutionBinding } from "./process-reuse.ts";
@@ -252,7 +252,7 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 	};
 	const sealBranch = (
 		sourceRoot: string, action: ActionKey, parentCheckpoint: WorldCheckpoint | undefined,
-		snapshot: WorkspaceExecutionSnapshot, session: LinuxProcessSession, isOperation: boolean, adoptable: boolean,
+		snapshot: WorkspaceExecutionSnapshot, session: ProcessDelivery, isOperation: boolean, adoptable: boolean,
 	) => {
 		const valid = !session.unadoptable?.();
 		const commitBase = !isOperation && adoptable && valid ? ("live" as const) : undefined;
@@ -402,50 +402,73 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 					let lastObserved: WorkspaceDirectoryReads | undefined =
 						initialPrep.kind === "observed" ? initialPrep.directories : undefined;
 					let triedObservedOperation = false;
+					let materialize = !!parent;
+					const repeat = new Error("multiple process launches require a shared workspace");
+					const operationOutput = (exit: unknown): ToolSettlement => ({ result: { content: [], details: { exit } }, isError: false });
 					for (;;) {
-						let inputs = backend.fileInputs(sourceRoot, context.signal, context.inputs);
-						const takeInputs = () => {
-							const owned = inputs;
-							inputs = undefined;
-							return owned;
-						};
 						const directories = preparation.kind === "observed" ? preparation.directories : undefined;
 						const adoptable = Boolean(operation) || backend.canAdoptProcess();
-						let session: LinuxProcessSession | undefined;
-						let launches = 0;
-						let exitCode: number | null | undefined;
+						const input = { ...context, sourceRoot, adoptable, invocation, scope: context.executionScope };
+						let admission: ProcessDelivery | undefined;
 						try {
-							const snapshot = await backend.withProducer(() =>
-								workspaceSandbox.capture(
-									{
-										...workspaceOptions,
-										adoptable,
-										inputs,
-										tracksChanges: true,
-										cwd: sourceRoot,
-										driver: selected.driver,
-										signal: context.signal,
-										executionMetrics: () => ({ reuse: session?.metrics() }),
-										validate: () => session!.validate(),
+							const snapshot = await backend.withProducer(async (): Promise<WorkspaceExecutionSnapshot> => {
+								const first = Promise.withResolvers<ProcessExecutionRequest>();
+								const outlet = Promise.withResolvers<ProcessExecutor>();
+								let launches = 0;
+								let exitCode: number | null | undefined;
+								const tool = operation ? undefined : (async (): Promise<ToolSettlement> => {
+									try {
+										const result = await coordinator.runWith({
+											execute: async (request) => {
+												launches++;
+												first.resolve(request);
+												return ({ exitCode } = await (await outlet.promise).execute(request));
+											},
+										}, () => context.tool.execute(context.callID, context.args as never, context.signal));
+										return { result, isError: false };
+									} catch (error) {
+										if (launches !== 1 || typeof exitCode !== "number" || exitCode === 0) throw error;
+										return { ...toolErrorSettlement(error), exitCode };
+									}
+								})();
+								const request = tool ? await Promise.race([first.promise, tool.then(() => {
+									throw new Error("process-backed tool bypassed the process execution outlet");
+								})]) : undefined;
+								let prepared: Extract<Awaited<ReturnType<typeof backend.prepareProcess>>, { kind: "work" }> | undefined;
+								let inputs: ReturnType<typeof backend.fileInputs>;
+								try {
+									if (!materialize) {
+										const ready = await backend.prepareProcess(input, request);
+										if (ready?.kind === "hit") {
+											admission = ready.admission;
+											outlet.resolve({ execute: async (current) => {
+												if (current !== request || launches !== 1) throw repeat;
+												for (const event of ready.output) current.onData(event.data);
+												return { exitCode: ready.exit.kind === "code" ? ready.exit.code : null };
+											} });
+											const output = tool ? await tool : operationOutput(ready.exit);
+											if (launches > 1) throw repeat;
+											context.signal.throwIfAborted();
+											return { output, changes: ready.changes, executionMetrics: { reuse: admission.metrics() } };
+										}
+										prepared = ready;
+									}
+									inputs = backend.fileInputs(sourceRoot, context.signal, context.inputs);
+									const work = prepared;
+									return await workspaceSandbox.capture({
+										...workspaceOptions, adoptable, inputs, tracksChanges: true,
+										cwd: sourceRoot, driver: selected.driver, signal: context.signal,
+										executionMetrics: () => ({ reuse: admission?.metrics() }),
+										validate: () => admission!.validate(),
 										execute: async (workspace) => {
 											const baselineId = workspace.baselineId;
-											session = await backend.open({
-												sourceRoot,
-												adoptable,
-												inputs,
-												takeInputs,
-												workspace,
-												invocation,
-												scope: context.executionScope,
-												signal: context.signal,
-												onOperationAdopted: context.onOperationAdopted,
-												acceptOperationScope: context.acceptOperationScope,
-												onUnadoptable: context.onUnadoptable,
-												onActorWait: context.onActorWait,
-												onExternalReleased: context.onExternalReleased,
-												onRetryAfterDelivery: context.onRetryAfterDelivery,
-												onConsumerRefs: context.onConsumerRefs,
-												onProcessTiming: context.onProcessTiming,
+											const session = await backend.open({
+												...input, inputs, workspace,
+												takeInputs: () => {
+													const owned = inputs;
+													inputs = undefined;
+													return owned;
+												},
 												onStaleMetadata:
 													baselineId !== undefined
 														? (target) => {
@@ -454,55 +477,34 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 																	workspaceSandbox.refreshSourceMetadataProjection(sourceRoot, rel, baselineId);
 															}
 														: undefined,
-											});
+											}, work);
+											admission = session.delivery;
 											try {
-												if (operation) {
-													const result = await session.executeBinding(operation);
-													const changes = await session.seal([]);
-													return {
-														output: {
-															result: {
-																content: [],
-																details: { exit: result.exit },
-															},
-															isError: false,
-														},
-														changes,
-													};
-												}
-												let output: ToolSettlement;
-												try {
-													const result = await coordinator.runWith(
-														{
-															execute: async (request) => {
-																launches++;
-																return ({ exitCode } = await session!.executor.execute(request));
-															},
-														},
-														() => context.tool.execute(context.callID, context.args as never, context.signal),
-													);
-													if (!launches)
-														throw new Error("process-backed tool bypassed the process execution outlet");
-													output = { result, isError: false };
-												} catch (error) {
-													if (launches !== 1 || typeof exitCode !== "number" || exitCode === 0) throw error;
-													output = { ...toolErrorSettlement(error), exitCode };
-												}
-												const changes = await session.seal([]);
-												return { output, changes };
+												outlet.resolve(session.executor);
+												const output = operation ? operationOutput((await session.executeBinding(operation)).exit) : await tool!;
+												return { output, changes: await session.seal() };
 											} finally {
 												await session.close();
 											}
 										},
-									},
-									parent,
-									directories,
-								),
-							);
-							return sealBranch(sourceRoot, context.action, context.parentCheckpoint, snapshot, session!, Boolean(operation), adoptable);
+									}, parent, directories);
+								} catch (error) {
+									if (request) {
+										outlet.reject(error);
+										await tool?.catch(() => undefined);
+									}
+									throw error;
+								} finally {
+									prepared?.release();
+									await inputs?.[Symbol.asyncDispose]();
+								}
+							});
+							return sealBranch(sourceRoot, context.action, context.parentCheckpoint, snapshot, admission!, Boolean(operation), adoptable);
 						} catch (error) {
-							await session?.dispose?.();
+							await (admission as ProcessDelivery | undefined)?.dispose?.();
 							context.signal.throwIfAborted();
+							materialize = true;
+							if (error === repeat) continue;
 							if (
 								preparation.kind === "full" &&
 								error instanceof Error &&
@@ -548,8 +550,6 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 								lastObserved = undefined;
 								preparation = { kind: "full" };
 							}
-						} finally {
-							await inputs?.[Symbol.asyncDispose]();
 						}
 					}
 				},

@@ -738,6 +738,8 @@ export class ExecutionRetired extends DOMException {
 }
 /** Backend resources remain scoped and revocable; discovery alone grants no adoption authority. */
 export interface ExecutionResourceContext {
+	/** The cache can close after it has retired this request and detached already-completed work. */
+	readonly lifetimeSignal?: AbortSignal;
 	readonly inputs?: (path?: string) => Iterable<object>;
 	readonly onInputSource?: (source: object) => void;
 	readonly onOperationAdopted?: (adoption: ExecutionOperationAdoption) => void;

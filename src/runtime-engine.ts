@@ -846,6 +846,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 							id,
 							controller.signal,
 							{
+								lifetimeSignal: this.controller.signal,
 								inputs: !parent ? inputs.lookup : undefined,
 								onInputSource: (source) => {
 									entry.inputSource = source;
@@ -1097,7 +1098,8 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					const elapsedMs =
 						entry.processExitedAt !== undefined && entry.processStartedAt !== undefined
 							? Math.max(0, entry.processExitedAt - entry.processStartedAt)
-							: Math.max(0, execution.toolExecution.completedAt - execution.toolExecution.startedAt);
+							: Math.max(execution.output.executionMetrics?.reuse?.wholeCommandReusedProcessMs ?? 0,
+								execution.toolExecution.completedAt - execution.toolExecution.startedAt);
 					if (elapsedMs >= ceiling) {
 						this.hooks.rejection?.(call, {
 							candidateID: entry.id,

@@ -359,8 +359,8 @@ export interface WorkspaceTransactionCapture {
 		ownership?: () => Promise<WorkspaceTransactionOwnership | undefined>,
 		signal?: AbortSignal,
 	) => Promise<WorkspaceTransactionDelta>;
-	/** `unchanged` is valid only when the operation never started mutating this workspace. */
-	readonly abort: (unchanged?: true) => Promise<void>;
+	/** True means no mutation began. Otherwise only a live enclosing capture can carry the child’s trace. */
+	readonly abort: (coverage?: true | WorkspaceTransactionCapture) => Promise<void>;
 }
 /** Per-path observation deadlines (wall-clock ms) across final-symlink follow and directory-entry sensitivity modes. */
 export interface WorkspaceObservedAccess {
@@ -8616,6 +8616,7 @@ async function createWorkspaceTransactionDriver(
 				readonly transitions: StructureTransitions;
 		  };
 	interface Capture {
+		handle?: WorkspaceTransactionCapture;
 		status: "exclusive" | "overlapping" | "contaminated";
 		readonly enclosing: boolean;
 		readonly owner?: string;
@@ -9050,7 +9051,7 @@ async function createWorkspaceTransactionDriver(
 			} : undefined;
 			capture.beforeView = { root: capture.before.root, entry: inputEntry, digest: inputDigest, version: input, materialized };
 		}
-		return {
+		const handle: WorkspaceTransactionCapture = {
 			readBefore: (resource, maxBytes) =>
 				serializeExclusive(async () => {
 					if (!active.has(capture)) throw new Error("workspace transaction input is unavailable");
@@ -9060,8 +9061,10 @@ async function createWorkspaceTransactionDriver(
 					return content && readContent(content, 0, content.byteLength);
 				}),
 			finish: (ownership, finishSignal) => finish(capture, ownership, finishSignal),
-			abort: (unchanged) => abort(capture, unchanged),
+			abort: (coverage) => abort(capture, coverage),
 		};
+		if (capture.enclosing) capture.handle = handle;
+		return handle;
 	};
 	const admitBeginIntoActive = (enclosing: boolean, owner: string | undefined): Capture => {
 		const overlapped = active.size > 0;
@@ -9973,11 +9976,16 @@ async function createWorkspaceTransactionDriver(
 			return await settleOverlapped(current, await captureStructure(), fallbackAt);
 		}
 	}
-	const abort = (capture: Capture, unchanged?: true): Promise<void> =>
+	const abort = (capture: Capture, coverage: Parameters<WorkspaceTransactionCapture["abort"]>[0]): Promise<void> =>
 		serializeExclusive(async () => {
 			capture.retainedVersions.clear();
-			if (active.delete(capture) && !unchanged)
-				for (const other of active) if (capture.enclosing || !other.enclosing) other.status = "contaminated";
+			if (!active.delete(capture) || coverage === true) return;
+			const covered = !capture.enclosing && coverage && capture.owner !== undefined &&
+				[...active].some((other) => other.handle === coverage && other.owner === capture.owner && other.status !== "contaminated");
+			for (const other of active) {
+				if (!capture.enclosing && (other.enclosing || (covered && other.owner === capture.owner))) continue;
+				other.status = "contaminated";
+			}
 		});
 	const dispose = (): Promise<void> =>
 		serializeExclusive(async () => {

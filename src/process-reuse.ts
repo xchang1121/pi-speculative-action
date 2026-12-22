@@ -2186,6 +2186,7 @@ export class ProcessHandoffRegistry<Invocation = never> {
 		Plan extends {
 			readonly certificate: ProcessProvenanceCertificate;
 			readonly artifacts?: VerifiedArtifactClosure;
+			readonly proof?: { close(): void };
 			readonly source?: "live" | "l2";
 		},
 	>({ scope, producer, ...request }: AcquireOptions<Plan>): Promise<ProcessHandoffAcquisition<Plan>> {
@@ -2264,7 +2265,12 @@ export class ProcessHandoffRegistry<Invocation = never> {
 						includeStore,
 					);
 					if (!plan) continue;
-					attempt.defer(() => plan.artifacts?.dispose());
+					// A delivery may take ownership of the continuity proof before settling the artifact lease.
+					const release = () => {
+						plan.proof?.close();
+						return plan.artifacts?.dispose();
+					};
+					attempt.defer(release);
 					if (this.lifetime.sealed || request.signal?.aborted) break;
 					const matched = plan.source === "l2" ? undefined : byCertId.get(plan.certificate.id);
 					if (plan.source === "live" && !matched) continue;
@@ -2272,7 +2278,6 @@ export class ProcessHandoffRegistry<Invocation = never> {
 						continue;
 					releaseUnusedClaims(matched?.record ? plan.certificate.id : undefined);
 					const keepClaim = matched?.releaseClaim;
-					const keepArtifacts = plan.artifacts;
 					attempt.move();
 					return {
 						kind: "hit",
@@ -2289,7 +2294,7 @@ export class ProcessHandoffRegistry<Invocation = never> {
 								this.executions.set(matched.record, matched.record);
 							void this.lifetime.track(
 								Promise.resolve()
-									.then(() => keepArtifacts?.dispose())
+									.then(release)
 									.catch(() => undefined)
 									.finally(() => keepClaim?.()),
 							);
