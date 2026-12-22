@@ -1663,6 +1663,7 @@ export interface SandboxWorkspaceContext {
 	readonly sourceRoot: string;
 	readonly sandboxRoot: string;
 	readonly processRoot: string;
+	readonly baselineFrontier?: Pick<ReadonlyMap<string, unknown>, "size" | "has">;
 	readonly checkpointModified?: () => Iterable<string>;
 	/** A traced private read may discover a directory needed by a fresh isolated attempt. */
 	readonly processCoverage?: {
@@ -1727,9 +1728,9 @@ export interface SandboxWorkspaceObservation {
 	};
 	readonly hints: ResourceChangeSet;
 }
-interface WorkspaceObservation extends SandboxWorkspaceContext, SandboxWorkspaceObservation {
+type WorkspaceObservation = SandboxWorkspaceContext & SandboxWorkspaceObservation & {
 	readonly readBase: (resource: string, maxBytes?: number) => Promise<RegularFileState | undefined>;
-}
+};
 
 interface ThinkfsBaselineProofCache {
 	readonly original: ReadonlyMap<string, BigIntStats>;

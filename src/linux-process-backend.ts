@@ -157,6 +157,7 @@ import {
 import type {
 	ProcessExecutionBinding,
 	ProcessHandoff,
+	ProcessWait,
 	ProcessReusePlan,
 	SharedValidationCache,
 	ValidatedPathProof,
@@ -744,6 +745,18 @@ function mountsChanged(session: ProcessComputation) {
 }
 type ActiveSession = Awaited<ReturnType<LinuxProcessReuseBackend["allocateSession"]>>["session"];
 /** Preimages and final effects use the same mount-relative versions, even after process exit. */
+function processInputView(session: ActiveSession, trace: TraceTail) {
+	const { sourceRoot, baselineFrontier } = session.workspace;
+	return {
+		root: session.projection.workspaceRoot,
+		modified: (path: string) => {
+			if (trace.writtenPaths?.has(path)) return true;
+			if (!baselineFrontier?.size) return false;
+			const rel = relativeFilesystemPath(sourceRoot, path);
+			return rel !== undefined && baselineFrontier.has(slash(rel));
+		},
+	};
+}
 async function capturePrivateState(session: ActiveSession, targets?: ReadonlySet<string>) {
 	const { mounts, privateStructure } = session;
 	const startedAt = Date.now();
@@ -868,6 +881,7 @@ interface ProcessConsumer {
 	readonly scope?: ExecutionScope;
 	readonly signal?: AbortSignal;
 	readonly session?: ActiveSession;
+	readonly inputs?: ProcessWait["inputs"];
 	readonly computation?: ProcessComputation;
 	readonly parentProof?: ReturnType<typeof executionDomainProof>;
 	readonly validationCache?: SharedValidationCache;
@@ -3030,9 +3044,11 @@ export class LinuxProcessReuseBackend {
 				const image = session.projection.toLogical(executable);
 				const launchPath = request.imageSource ?? image;
 				const logicalCwd = session.projection.toLogical(request.cwd);
+				const version = domain && processInputView(session, domain.rootTrace);
 				let launchArgv: readonly [string, ...string[]] | undefined;
 				const acquire = () => TimelineInterval.outside(() =>
 					this.acquireProcess(keys, {
+						inputs: version,
 						projection: session.projection, scope: session.task.scope, session, signal,
 						// A live stream depends on its own reader making progress. It can consume a proven result, never wait for a different stream.
 						delivery: liveInput(request.domainContext) ? "ready" : {
@@ -3319,14 +3335,53 @@ export class LinuxProcessReuseBackend {
 								hermeticNetwork: true,
 							});
 						let probeStopped = false;
-						let demanded = false;
+						let waiting: Map<ProcessWait, number> | undefined;
 						const stopped = () => probeStopped || session.signal.aborted || work.signal.aborted;
 						let observeInputs: ReturnType<typeof watchExecutionInputs> | undefined;
-						const inspect = domain
-							? (snap: TraceTail) => {
+						// A conflict ends only this wait. A matching preimage never authorizes replay.
+						const compare = async (logical: string, root: string, stamps?: Map<string, string>) => {
+							const relative = relativeFilesystemPath(session.sourceRoot, logical);
+							if (!transaction.readBefore || !relative || hasExcludedSegment(relative, speculativeConfig().filesystem.excludes) ||
+								containsAnyFilesystemPath(session.deniedPaths, logical)) return;
+							const target = path.join(root, relative);
+							const maxBytes = speculativeConfig().processReuse.maxRequestBytes;
+							const original = () => transaction.readBefore!(slash(relative), maxBytes).catch(() => undefined);
+							let stat: BigIntStats;
+							try {
+								stat = lstatSync(target, { bigint: true });
+							} catch (error) {
+								return missing(error) && !!(await original());
+							}
+							const stamp = `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+							if (stamps?.get(logical) === stamp) return;
+							const before = await original();
+							if (!before) return;
+							await assertNoSymlinkPath(root, target);
+							const current = await captureStableFile(target, maxBytes);
+							this.add(undefined, "validationFilesRead", current.shared ? 0 : 1);
+							this.add(undefined, "validationBytesRead", current.shared ? 0 : current.bytesRead);
+							if (sha256Digest(before) !== `sha256:${current.hash}`) return true;
+							stamps?.set(logical, stamp);
+						};
+						const inspect = domain && version
+							? async (snap: TraceTail) => {
 									observeInputs ??= watchExecutionInputs(domain.execution, acceptedReplayTaints());
-									const { blockingReason } = observeInputs(snap);
-									return blockingReason ? { reason: blockingReason } : undefined;
+									const { blockingReason, observed } = observeInputs(snap);
+									if (blockingReason) return { reason: blockingReason };
+									if (!waiting) return;
+									for (const [wait, cursor] of waiting) {
+										if (!wait.inputs) continue;
+										for (let i = cursor; i < observed.length; i++) {
+											if (wait.signal.aborted || stopped()) break;
+											const target = session.projection.toLogical(observed[i]!);
+											if (!version.modified(target) && !wait.inputs.modified(target)) continue;
+											if (await compare(target, wait.inputs.root).catch(() => false)) {
+												wait.decline();
+												break;
+											}
+										}
+										if (!wait.signal.aborted) waiting.set(wait, observed.length);
+									}
 								}
 							: (() => {
 						let lastHostChangeEpoch = -1;
@@ -3375,45 +3430,12 @@ export class LinuxProcessReuseBackend {
 								changedWorkspaceFiles.add(changed);
 								newlyChangedFiles.push(changed);
 							}
-							const fsExcludes = speculativeConfig().filesystem.excludes;
-							const maxBytes = speculativeConfig().processReuse.maxRequestBytes;
-							if (transaction.readBefore) {
-								for (const changed of sameTail ? newlyChangedFiles : changedWorkspaceFiles) {
-									const relative = relativeFilesystemPath(session.sourceRoot, changed);
-									if (relative === undefined || hasExcludedSegment(relative, fsExcludes)) continue;
-									const phys = session.projection.toPhysical(changed);
-									const obsTargets = phys && phys !== changed ? [changed, phys] : [changed];
-									if (!obsTargets.some((t) => snap.readPaths?.has(t))) continue;
-									let hostStat: BigIntStats;
-									try {
-										hostStat = lstatSync(changed, { bigint: true });
-									} catch (error) {
-										if (missing(error)) {
-											const before = await transaction.readBefore(slash(relative), maxBytes).catch(() => undefined);
-											if (before) {
-												this.setError(undefined, `actor_running_input_changed:${changed}`);
-												return { reason: `input_changed:${changed}`, transient: true };
-											}
-										}
-										continue;
-									}
-									const stamp = `${hostStat.dev}:${hostStat.ino}:${hostStat.size}:${hostStat.mtimeNs}:${hostStat.ctimeNs}`;
-									if (checkedHostFileStamps.get(changed) === stamp) continue;
-									const before = await transaction.readBefore(slash(relative), maxBytes).catch(() => undefined);
-									if (!before) continue;
-									try {
-										await assertNoSymlinkPath(session.sourceRoot, changed);
-										const current = await captureStableFile(changed, maxBytes);
-										this.add(undefined, "validationFilesRead", current.shared ? 0 : 1);
-										this.add(undefined, "validationBytesRead", current.shared ? 0 : current.bytesRead);
-										if (sha256Digest(before) !== `sha256:${current.hash}`) {
-											this.setError(undefined, `actor_running_input_changed:${changed}`);
-											return { reason: `input_changed:${changed}`, transient: true };
-										}
-										checkedHostFileStamps.set(changed, stamp);
-									} catch {
-										return { reason: `input_changed:${changed}`, transient: true };
-									}
+							for (const changed of sameTail ? newlyChangedFiles : changedWorkspaceFiles) {
+								const phys = session.projection.toPhysical(changed);
+								if (!snap.readPaths?.has(changed) && (!phys || !snap.readPaths?.has(phys))) continue;
+								if (await compare(changed, session.sourceRoot, checkedHostFileStamps).catch(() => true)) {
+									this.setError(undefined, `actor_running_input_changed:${changed}`);
+									return { reason: `input_changed:${changed}`, transient: true };
 								}
 							}
 							return undefined;
@@ -3559,7 +3581,7 @@ export class LinuxProcessReuseBackend {
 								snap ??= await tail.read();
 								if (stopped()) return false;
 								hit = await inspect(snap);
-								if (!hit && demanded && outlet && session.workspace.sourceChanges?.()?.uncertain)
+								if (!hit && waiting?.size && outlet && session.workspace.sourceChanges?.()?.uncertain)
 									hit = { reason: "input_changed", transient: true };
 							} catch (error) {
 								if (stopped() || errorMessage(error) === "execution trace closed") return false;
@@ -3573,13 +3595,19 @@ export class LinuxProcessReuseBackend {
 							return true;
 						};
 						const probe: LiveProbe = (snap) => {
-							if (stopped() || (!demanded && session.task.incompleteReasons.size)) return Promise.resolve(true);
+							if (stopped() || (!waiting?.size && session.task.incompleteReasons.size)) return Promise.resolve(true);
 							return activeProbe ??= check(snap).finally(() => { activeProbe = undefined; });
 						};
-						const releaseAdvance = this.handoffs.observeRunning(weakKey, work, async () => {
-							demanded = true;
+						const releaseAdvance = this.handoffs.observeRunning(weakKey, work, async (wait) => {
+							if (!wait || wait.signal.aborted) return false;
+							const observers = waiting ??= new Map();
+							observers.set(wait, 0);
+							wait.signal.addEventListener("abort", () => {
+								observers.delete(wait);
+								if (domain && !observers.size) session.probes.remove(probe);
+							}, { once: true });
 							if (await probe()) return false;
-							if (!stopped()) session.probes.watch(tail, probe);
+							if (!wait.signal.aborted && !stopped()) session.probes.watch(tail, probe);
 							return true;
 						});
 						if (!domain) session.onActorWait?.((signal) => {
@@ -4350,7 +4378,7 @@ export class LinuxProcessReuseBackend {
 		const { scope, signal, session, delivery } = consumer;
 		const owner = consumer.computation ?? session?.task;
 		return this.handoffs.acquire({
-			key, aliasKey, silentStderrKey, commandKey, scope, signal,
+			key, aliasKey, silentStderrKey, commandKey, scope, signal, inputs: consumer.inputs,
 			...(delivery === "ready" ? { join: false } : { ...delivery, join: () => !this.unstableCommands.has(commandKey) }),
 			producer: consumer.producer
 				? { ...consumer.producer, executablePath, commandKey, projectOutputs: false }

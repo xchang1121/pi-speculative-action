@@ -1200,6 +1200,32 @@ test("retention starts at completion and an admitted binding survives until rele
 	expect(observe()?.available).toBe(true);
 	expect(binding.available).toBe(false);
 });
+test("a consumer declining an incompatible input version can run without withdrawing the producer", async () => {
+	await using store = disposable(new ProvenanceCertificateStore(await directories.create()));
+	await using registry = disposable(new ProcessHandoffRegistry(store, store.limits.maxBytes));
+	const { weakKey: key, prototype: { executablePath } } = PROCESS_CERTIFICATE;
+	const scope = { sessionID: "same", turnID: "turn" };
+	const producer = () => ({ executablePath, ownership: new ProcessHandoffOwnership() });
+	const source = registry.begin({ key, scope }, producer());
+	const decision = Promise.withResolvers<() => void>();
+	registry.observeRunning(key, source, async wait => {
+		decision.resolve(wait!.decline);
+		return true;
+	});
+	const pending = registry.acquire({ key, scope, producer: producer(), lookup: async () => undefined });
+	(await decision.promise)();
+	const fresh = await pending;
+	if (fresh.kind !== "work") throw new Error("incompatible wait prevented independent production");
+	expect(fresh.work).not.toBe(source);
+	registry.withdraw(fresh.work);
+	expect(await registry.publish(key, source, PROCESS_CERTIFICATE)).toBe(true);
+	const compatible = await registry.acquire({
+		key, scope, lookup: async candidates => candidates?.length ? { certificate: candidates[0]! } : undefined,
+	});
+	if (compatible.kind !== "hit") throw new Error("consumer withdrew another producer");
+	expect(compatible.producer).toBe(source);
+	compatible.settle?.(true);
+});
 test("a process starting during a history miss is discovered before new work is reserved", async () => {
 	await using store = disposable(new ProvenanceCertificateStore(await directories.create()));
 	await using registry = disposable(new ProcessHandoffRegistry(store, 1024 * 1024));

@@ -1847,6 +1847,16 @@ export class ProcessHandoffOwnership {
 		return state.result as Promise<T>;
 	}
 }
+interface ProcessInputView {
+	readonly root: string;
+	readonly modified: (target: string) => boolean;
+}
+export interface ProcessWait {
+	readonly inputs?: ProcessInputView;
+	readonly signal: AbortSignal;
+	/** Decline this consumer only. The producer and its eventual result stay available. */
+	readonly decline: () => void;
+}
 export interface ProcessHandoff {
 	/** The registry owns production; disposal revokes work as well as its lookup capability. */
 	readonly signal: AbortSignal;
@@ -1857,7 +1867,7 @@ export interface ProcessHandoff {
 	readonly scope: ExecutionScope | undefined;
 	readonly startedAt: number;
 	/** Advance owned work toward a result. False declines this join; true still needs a sealed, validated result. */
-	readonly advance?: () => Promise<boolean>;
+	readonly advance?: (wait?: ProcessWait) => Promise<boolean>;
 }
 /** In-memory capability for another isolated execution, never a proof of result equivalence. */
 export interface ProcessExecutionBinding {
@@ -1879,7 +1889,7 @@ type HandoffResult = {
 	readonly computation: TimelineInterval;
 };
 type HandoffState =
-	| { readonly status: "running"; advance?: () => Promise<boolean>; readonly transfer?: (id: string) => void }
+	| { readonly status: "running"; advance?: ProcessHandoff["advance"]; readonly transfer?: (id: string) => void }
 	| { readonly status: "completed"; readonly result: HandoffResult }
 	| { readonly status: "retained" };
 type HandoffRecord = ReturnType<ProcessHandoffRegistry["reserve"]>;
@@ -1935,6 +1945,7 @@ interface AcquireOptions<Plan> extends HandoffKeys {
 	readonly lookup: ProcessHandoffLookup<Plan>;
 	readonly join?: boolean | (() => boolean);
 	readonly boostedWait?: boolean | (() => boolean);
+	readonly inputs?: ProcessInputView;
 	readonly excludeHandoff?: (handoff: ProcessHandoff) => boolean;
 	readonly onRetryAfterDelivery?: () => void;
 	readonly producer?: ProcessProducer;
@@ -2174,8 +2185,8 @@ export class ProcessHandoffRegistry<Invocation = never> {
 		const record = this.executions.get(handoff);
 		const state = record?.state;
 		if (!record || record.key !== key || state?.status !== "running") return () => {};
-		const owned = () =>
-			record.state === state && state.advance === owned ? invoke() : Promise.resolve(false);
+		const owned = (wait?: ProcessWait) =>
+			record.state === state && state.advance === owned ? invoke(wait) : Promise.resolve(false);
 		state.advance = owned;
 		this.wakeRecord(record);
 		return () => {
@@ -2205,6 +2216,7 @@ export class ProcessHandoffRegistry<Invocation = never> {
 			readonly interval: TimelineInterval;
 		}[] = [];
 		const consideredIds = new Set<Sha256Digest>();
+		let declined: Set<ProcessHandoff> | undefined;
 		let changed = new AbortController();
 		let historyChecked = false;
 		const wake = () => changed.abort();
@@ -2310,7 +2322,7 @@ export class ProcessHandoffRegistry<Invocation = never> {
 				const eligible = !allowJoin
 					? []
 					: records.filter((record) => {
-							if (producer && record.ownership === producer.ownership) return false;
+							if (declined?.has(record) || record.ownership === producer?.ownership) return false;
 							if (!record.ownership.acceptsScope(record.scope, scope, true)) return false;
 							return record.state.status === "running" || (!producer && Boolean(record.ownership.pendingWhole));
 						});
@@ -2335,8 +2347,13 @@ export class ProcessHandoffRegistry<Invocation = never> {
 						try {
 							const running = record.state.status === "running";
 							const startedAt = performance.now();
+							const decline = () => {
+								if (stop.aborted) return;
+								(declined ??= new Set()).add(record);
+								wake();
+							};
 							const ready = running
-								? (record.advance?.() ?? Promise.resolve(true)).then(
+								? (record.advance?.({ inputs: request.inputs, signal: stop, decline }) ?? Promise.resolve(true)).then(
 										(advanced) => advanced && record.completion.then(() => true),
 									)
 								: (record.ownership.pendingWhole?.then(
@@ -2344,7 +2361,7 @@ export class ProcessHandoffRegistry<Invocation = never> {
 										() => true,
 									) ?? new Promise<never>(() => {}));
 							const advanced = await waitForCompletion(ready, stop);
-							if (advanced.status === "completed" && !advanced.value) return;
+							if (advanced.status === "completed" && !advanced.value) return decline();
 							waits.push({
 								handoff: record,
 								interval: new TimelineInterval(startedAt, performance.now()),

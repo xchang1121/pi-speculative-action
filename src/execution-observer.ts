@@ -1426,6 +1426,7 @@ export function watchExecutionInputs(root: { pid: number; start: number }, accep
 	const positions = new Map([[root.pid, root.start]]);
 	const pending = new Set<BinaryRecord>();
 	const readPaths = new Set<string>();
+	const observed: string[] = [];
 	let version: number | undefined;
 	let blockingReason: string | undefined;
 	const consume = (record: BinaryRecord) => {
@@ -1437,7 +1438,10 @@ export function watchExecutionInputs(root: { pid: number; start: number }, accep
 			if (record.result !== undefined && record.result >= 0 && record.paths?.length &&
 				(isOpen(record.name) || isExec(record.name) || isStat(record.name) ||
 					record.name === "getdents" || record.name === "getdents64"))
-				for (const target of record.paths) readPaths.add(target);
+				for (const target of record.paths) if (!readPaths.has(target)) {
+					readPaths.add(target);
+					observed.push(target);
+				}
 		}
 	};
 	return (snap: TraceTail) => {
@@ -1455,7 +1459,7 @@ export function watchExecutionInputs(root: { pid: number; start: number }, accep
 				positions.set(pid, lines.length);
 			}
 		}
-		return { readPaths, blockingReason };
+		return { readPaths, observed, blockingReason };
 	};
 }
 export function traceTail(
