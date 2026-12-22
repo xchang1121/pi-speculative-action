@@ -17,6 +17,7 @@ import {
 	stat,
 	writeFile,
 } from "node:fs/promises";
+import { Socket } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { finished } from "node:stream/promises";
@@ -3736,6 +3737,7 @@ export class LinuxProcessReuseBackend {
 									() =>
 										runSpawn(launchArgv!, {
 											held: true,
+											outputPipes: request.outputPipes,
 											onSpawn: (child) => { root.pid = rootPid = child.pid; },
 											onOutputEndpoints: (endpoints) => { outputEndpoints = endpoints; },
 											cwd: request.cwd,
@@ -7522,12 +7524,28 @@ function killProcessTree(rootPid: number): void {
 	if (rootPid > 1 && rootPid !== hostPgid && rootPid !== process.pid) tryKill(-rootPid);
 	tryKill(rootPid);
 }
+const CREATE_OUTPUT_PIPE = -25;
+function capturePipe(readers: DisposableStack, writers: DisposableStack) {
+	const pair = Buffer.alloc(2 * Int32Array.BYTES_PER_ELEMENT);
+	if (nativeFilesystem?.(CREATE_OUTPUT_PIPE, pair) !== 0)
+		throw new Error("POSIX output pipe unavailable; rebuild the Linux backend");
+	const read = pair.readInt32LE(0);
+	const fd = writers.adopt(pair.readInt32LE(Int32Array.BYTES_PER_ELEMENT), closeSync);
+	try {
+		const source = readers.adopt(new Socket({ fd: read, readable: true, writable: false }), stream => stream.destroy());
+		return { fd, source };
+	} catch (error) {
+		closeSync(read);
+		throw error;
+	}
+}
 async function runSpawn(
 	[executable, ...args]: readonly [string, ...string[]],
 	options: Pick<ProcessExecutionRequest, "cwd" | "environment" | "signal" | "timeout"> & {
 		readonly stdin?: Buffer;
 		readonly streamBeyondCaptureLimit?: boolean;
 		readonly held?: boolean;
+		readonly outputPipes?: ProcessLaunchOptions["outputPipes"];
 		readonly onData?: (data: Buffer) => void;
 		readonly onSpawn?: (child: ChildProcess) => void;
 		readonly onProcessTiming?: (event: "started" | "exited", timestampMs: number) => void;
@@ -7540,18 +7558,24 @@ async function runSpawn(
 	},
 ): Promise<SpawnOutcome> {
 	options.signal?.throwIfAborted();
+	// Node normally exposes a socket pair. A learned pipe must remain a pipe to the target.
+	using readers = options.outputPipes && new DisposableStack();
+	using writers = options.outputPipes && new DisposableStack();
+	const pipes = options.outputPipes?.map(enabled => enabled ? capturePipe(readers!, writers!) : undefined);
 	const child = (options.held ? spawnControlled : spawn)(executable, args, {
 		cwd: options.cwd,
 		env: options.environment,
 		detached: true,
 		stdio: [
 			options.stdin ? "pipe" : "ignore",
-			"pipe",
-			"pipe",
+			pipes?.[0]?.fd ?? "pipe",
+			pipes?.[1]?.fd ?? "pipe",
 			...(options.onControl ? ["pipe" as const] : []),
 			...(options.onOutputEndpoints ? ["pipe" as const] : []),
 		],
 	});
+	writers?.dispose();
+	const outputs = [pipes?.[0]?.source ?? child.stdout!, pipes?.[1]?.source ?? child.stderr!];
 	options.onSpawn?.(child);
 	const output: BufferedOutput[] = [];
 	const limits = speculativeConfig().processReuse;
@@ -7588,10 +7612,8 @@ async function runSpawn(
 					bytes = Buffer.concat([bytes, chunk]);
 					if (bytes.length > 16) throw new Error("invalid output endpoint record");
 					if (bytes.length === 16) {
-						options.onOutputEndpoints!([
-							`socket:[${bytes.readBigUInt64LE(0)}]`,
-							`socket:[${bytes.readBigUInt64LE(8)}]`,
-						]);
+						const endpoint = (i: number) => `${options.outputPipes?.[i] ? "pipe" : "socket"}:[${bytes.readBigUInt64LE(i * 8)}]`;
+						options.onOutputEndpoints!([endpoint(0), endpoint(1)]);
 						channel.end("R");
 					}
 				}
@@ -7600,7 +7622,7 @@ async function runSpawn(
 		: Promise.resolve();
 	const drained = Promise.all([
 		endpoints,
-		...[child.stdout!, child.stderr!].map((source, index) => {
+		...outputs.map((source, index) => {
 			source.on("data", (value: Buffer) => append(index === 0 ? 1 : 2, value));
 			return finished(source, {
 				readable: true,
@@ -7613,6 +7635,7 @@ async function runSpawn(
 	if (options.stdin) child.stdin?.end(options.stdin);
 	let terminated = false;
 	const destroyStreams = () => {
+		readers?.dispose();
 		for (const stream of child.stdio) {
 			if (stream && typeof (stream as { destroy?: () => void }).destroy === "function")
 				(stream as { destroy: () => void }).destroy();

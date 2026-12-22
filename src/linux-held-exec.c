@@ -472,6 +472,7 @@ static int openat2_retry(int dirfd, const char *pathname, const struct open_how 
 
 /* Open a gate (0), bind its observer PID (>0), or release the parent ends (-1).
  * Thread-local state cannot lend one worker's launch to another callback. */
+enum { PI_CREATE_OUTPUT_PIPE = -25 };
 static napi_value startup_bridge(napi_env env, napi_callback_info info) {
   size_t count = 3;
   napi_value arguments[3];
@@ -974,6 +975,13 @@ op20_done:;
           value = sfd;
         }
       }
+    } else if (operation == PI_CREATE_OUTPUT_PIPE) {
+      int fds[2];
+      if (length != sizeof(fds))
+        return NULL;
+      value = pipe2(fds, O_CLOEXEC);
+      if (!value)
+        memcpy(bytes, fds, sizeof(fds));
     } else if (operation == -24) {
       /* Set mtime on an open fd via futimens, keeping atime untouched (UTIME_OMIT). */
       if (length != 24)
@@ -2794,7 +2802,7 @@ int main(int argc, char **argv) {
     struct stat state;
     char ready;
     for (unsigned index = 0; index < 2; index++) {
-      if (fstat(index + 1, &state) || !S_ISSOCK(state.st_mode))
+      if (fstat(index + 1, &state) || (!S_ISSOCK(state.st_mode) && !S_ISFIFO(state.st_mode)))
         return 70;
       endpoints[index] = htole64(state.st_ino);
     }

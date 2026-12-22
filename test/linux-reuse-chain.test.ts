@@ -25,7 +25,7 @@ async function chainWorld(files: readonly (readonly [string, string])[], loops: 
 		for (const [file, text] of [
 			...files,
 			[".gitignore", "slow\n"],
-			["slow.c", `#include <stdio.h>\n#include <fcntl.h>\n#include <unistd.h>\nint main(int argc, char **argv) { int f = open(argv[1], O_RDONLY); if (f < 0) return 1; unsigned long h = 5381; unsigned char c;\n while (read(f, &c, 1) == 1) h = h * 33 + c; close(f);\n for (volatile unsigned long i = 0; i < ${loops}ul; i++) h ^= i; if (argc > 2) getpid(); printf("%s %lx\\n", argv[1], h); return 0; }\n`],
+			["slow.c", `#include <stdio.h>\n#include <sys/stat.h>\n#include <fcntl.h>\n#include <unistd.h>\nint main(int argc, char **argv) { int f = open(argv[1], O_RDONLY); if (f < 0) return 1; unsigned long h = 5381; unsigned char c;\n while (read(f, &c, 1) == 1) h = h * 33 + c; close(f);\n for (volatile unsigned long i = 0; i < ${loops}ul; i++) h ^= i; if (argc > 2) getpid(); struct stat st; if (fstat(1, &st)) return 2; printf("%s %lx %d\\n", argv[1], h, S_ISFIFO(st.st_mode)); return 0; }\n`],
 		] as const)
 			await writeFile(path.join(workspace, file), text);
 		await fixture.compile("slow");
