@@ -427,7 +427,6 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 	private readonly running = new Set<Entry<Output>>();
 	private readonly adoptedHandles = new Set<string>();
 	private readonly unadoptableKeys = new Map<string, { readonly id: string; readonly reason: string }>();
-	private readonly failedKeys = new Map<string, { readonly id: string; readonly reason: string }>();
 	private sequence = 0;
 	private readonly hooks: LocalExecutionHooks<Output>;
 	constructor(hooks: LocalExecutionHooks<Output>) {
@@ -532,7 +531,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 	}
 	private hasActiveLeases(entry: Entry<Output>, consumersOnly = false) {
 		if (entry.pins || entry.externalRefs) return true;
-		if (entry.outcome?.status === "failed") return false;
+		if (entry.outcome?.status === "failed" && !entry.partialOnly) return false;
 		for (const handle of entry.handles)
 			if (handle.parentUsers || (!consumersOnly && !handle.detached)) return true;
 		return false;
@@ -552,7 +551,8 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 	private releaseUnreferenced(entry: Entry<Output>, retire = false) {
 		if (this.hasActiveLeases(entry, retire)) return;
 		if (this.running.has(entry)) {
-			if (retire || (entry.fulfilled && entry.processExitedAt === undefined) || (entry.outcome && !entry.partialOnly) || entry.parent || !this.limits().maxEntries)
+			// Demand for child computations outlives the root receipt. Retiring execution preserves sealed intervals.
+			if (retire || ((entry.fulfilled || entry.outcome) && entry.processExitedAt === undefined) || entry.parent || !this.limits().maxEntries)
 				entry.controller.abort(new ExecutionRetired());
 		} else if (candidateBranch(entry) && phase(entry) === "settled" && !this.isCacheRetained(entry))
 			this.remove(entry);
@@ -782,17 +782,13 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		});
 		this.retain(owner, inputs, timing);
 	}
-	private rememberEpochKey(
-		map: Map<string, { readonly id: string; readonly reason: string }>,
-		key: string,
-		id: string,
-		reason: string,
-	) {
+	private rememberRejection(key: string, id: string, reason: string) {
 		const max = this.limits().maxEntries;
 		if (!max) return;
-		map.delete(key);
-		map.set(key, { id, reason });
-		while (map.size > max) map.delete(map.keys().next().value!);
+		const entries = this.unadoptableKeys;
+		entries.delete(key);
+		entries.set(key, { id, reason });
+		while (entries.size > max) entries.delete(entries.keys().next().value!);
 	}
 	invalidateWorkspace(
 		options: {
@@ -806,7 +802,6 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		const { key, branch, writtenPaths, abortAll, protectedEntries } = options;
 		if (key && ((this.hooks.effect?.(key) ?? key.semantics?.effect) === "observation" || branch?.effectFree)) return;
 		this.unadoptableKeys.clear();
-		this.failedKeys.clear();
 		if (key || writtenPaths?.length || abortAll) {
 			this.adoptedHandles.clear();
 			const paths =
@@ -877,7 +872,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 										});
 									}
 									if (!entry.partialOnly && !options?.transient && !entry.parent && key && route.reuse === "exclusive_branch")
-										this.rememberEpochKey(this.unadoptableKeys, key.key, id, reason);
+										this.rememberRejection(key.key, id, reason);
 									this.releaseUnreferenced(entry);
 								},
 								onActorWait: (watch) => {
@@ -929,15 +924,6 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 				const failure = entry.outcome?.status === "failed"
 					? entry.outcome.cause
 					: cause("execution", "candidate_failed", errorDetail(error));
-				if (
-					!controller.signal.aborted &&
-					!entry.outcome &&
-					entry.key &&
-					error !== rejectedOutput &&
-					!(error && typeof error === "object" && "code" in error && error.code === "ERR_RESOURCE_BUDGET")
-				) {
-					this.rememberEpochKey(this.failedKeys, `${entry.parent?.id ?? ""}\0${entry.key.key}`, entry.id, failure.code);
-				}
 				settle(entry, {
 					status: "failed",
 					cause: Object.freeze(failure),
@@ -1329,8 +1315,6 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 							return { status: "rejected", reason: "execution_route_missing" };
 						if (!base && !route.partialOutputs && route.reuse === "exclusive_branch" && this.unadoptableKeys.has(key.key))
 							return { status: "rejected", reason: "process_provenance_indeterminate" };
-						const knownFailed = this.failedKeys.get(`${base?.id ?? ""}\0${key.key}`);
-						if (knownFailed) return { status: "rejected", reason: knownFailed.reason };
 						const permission = await this.hooks.authorize(call, key, route, admission, false);
 						admission.throwIfAborted();
 						if (!permission.ok) return { status: "rejected", reason: permission.reason };
@@ -1400,7 +1384,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					admitted?.();
 					await releasePinned();
 					handle.settled = true;
-					if (!handle.entry || handle.released || handle.entry.outcome?.status === "failed") this.release(id);
+					if (!handle.entry || handle.released) this.release(id);
 					if (parent && --parent.parentUsers === 0 && parent.released) this.release(parent.id);
 				}
 			})(),
@@ -1633,7 +1617,6 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 	close() {
 		this.controller.abort();
 		this.unadoptableKeys.clear();
-		this.failedKeys.clear();
 		for (const handle of [...this.handles.values()]) this.release(handle.id);
 		for (const entry of this.running) entry.controller.abort();
 		return this.lifetime.close(async () => {

@@ -1196,6 +1196,7 @@ test("special procfs/sysfs paths classify as clock, binary files skip pattern pr
 	expect(extractOutputRegularFiles({ content: [{ type: "text", text: "app.bin ok.txt" }] }, { path: "." }, dir)).toEqual(["ok.txt"]);
 
 	const slotGate = gated();
+	let partialSignal: AbortSignal | undefined;
 	const session = new LocalExecutionSession<string>({
 		settings: () => ({ maxConcurrentActions: 1, resourceCacheMaxEntries: 16, resourceCacheMaxBytes: 1 << 20 }),
 		key: async (c) => PI_ACTION_SEMANTICS.buildKey(c.tool, c.input, dir, "memory", { fingerprint: exclusive.fingerprint }),
@@ -1203,6 +1204,7 @@ test("special procfs/sysfs paths classify as clock, binary files skip pattern pr
 		authorize: async () => ({ ok: true }),
 		fork: async (c, _k, _r, _id, sig, resources) => {
 			if (c.input.command === "stale") {
+				partialSignal = sig;
 				resources.onUnadoptable?.("top_evidence:mutable:/tmp/x", { continuePartial: true });
 				await Promise.race([slotGate.wait(), aborted(sig, slotGate)]);
 				sig.throwIfAborted();
@@ -1215,7 +1217,9 @@ test("special procfs/sysfs paths classify as clock, binary files skip pattern pr
 	try {
 		const stale = session.speculate({ tool: "bash", input: { command: "stale" } });
 		await slotGate.entered;
+		expect(partialSignal?.aborted).toBe(false);
 		session.release(stale.runID);
+		expect(partialSignal?.aborted).toBe(true);
 		expect(await stale.completion).toMatchObject({ status: "cancelled" });
 		const fresh = session.speculate({ tool: "bash", input: { command: "fresh" } });
 		expect(await fresh.completion).toMatchObject({ status: "completed", output: "fresh" });
