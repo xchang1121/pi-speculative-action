@@ -1195,17 +1195,26 @@ test("special procfs/sysfs paths classify as clock, binary files skip pattern pr
 	await writeFile(path.join(dir, "app.bin"), Buffer.from([0x7f, 0x45, 0x4c, 0x46, 0x00, 0x01]));
 	expect(extractOutputRegularFiles({ content: [{ type: "text", text: "app.bin ok.txt" }] }, { path: "." }, dir)).toEqual(["ok.txt"]);
 
+	const emptyGate = gated();
 	const slotGate = gated();
+	let emptySignal: AbortSignal | undefined;
 	let partialSignal: AbortSignal | undefined;
+	let attempts = 0;
+	const pendingChild = Promise.withResolvers<void>();
 	const session = new LocalExecutionSession<string>({
 		settings: () => ({ maxConcurrentActions: 1, resourceCacheMaxEntries: 16, resourceCacheMaxBytes: 1 << 20 }),
 		key: async (c) => PI_ACTION_SEMANTICS.buildKey(c.tool, c.input, dir, "memory", { fingerprint: exclusive.fingerprint }),
-		route: async () => ({ ...exclusive, partialOutputs: true }),
+		route: async () => exclusive,
 		authorize: async () => ({ ok: true }),
 		fork: async (c, _k, _r, _id, sig, resources) => {
-			if (c.input.command === "stale") {
+			if (c.input.command === "empty" && !attempts++) {
+				emptySignal = sig;
+				resources.onUnadoptable?.("stale_receipt", { pendingOutputs: [] });
+				await Promise.race([emptyGate.wait(), aborted(sig, emptyGate)]);
+				sig.throwIfAborted();
+			} else if (c.input.command === "stale") {
 				partialSignal = sig;
-				resources.onUnadoptable?.("top_evidence:mutable:/tmp/x", { continuePartial: true });
+				resources.onUnadoptable?.("stale_receipt", { pendingOutputs: [pendingChild.promise] });
 				await Promise.race([slotGate.wait(), aborted(sig, slotGate)]);
 				sig.throwIfAborted();
 			}
@@ -1215,15 +1224,27 @@ test("special procfs/sysfs paths classify as clock, binary files skip pattern pr
 		native: async (c) => String(c.input.command),
 	});
 	try {
+		// Without registered child outputs or external consumers, a failed root retires immediately even if its handle stays open.
+		const empty = session.speculate({ tool: "bash", input: { command: "empty" } });
+		expect(await empty.completion).toMatchObject({ status: "rejected", reason: "process_provenance_indeterminate" });
+		expect(emptySignal?.aborted).toBe(true);
+		session.release(empty.runID);
+expect(await session.speculate({ tool: "bash", input: { command: "empty" } }).completion).toMatchObject({ status: "completed" });
+
+		// With a registered child output, the branch stays alive until displaced for capacity (or until the child settles).
 		const stale = session.speculate({ tool: "bash", input: { command: "stale" } });
 		await slotGate.entered;
 		expect(partialSignal?.aborted).toBe(false);
-		session.release(stale.runID);
-		expect(partialSignal?.aborted).toBe(true);
-		expect(await stale.completion).toMatchObject({ status: "cancelled" });
+		expect(await stale.completion).toMatchObject({ status: "rejected", reason: "process_provenance_indeterminate" });
+		expect(await session.speculate({ tool: "bash", input: { command: "stale" } }).completion).toMatchObject({ status: "rejected", reason: "process_provenance_indeterminate" });
+		expect(partialSignal?.aborted).toBe(false);
 		const fresh = session.speculate({ tool: "bash", input: { command: "fresh" } });
 		expect(await fresh.completion).toMatchObject({ status: "completed", output: "fresh" });
+		expect(partialSignal?.aborted).toBe(true);
+		session.release(stale.runID);
 	} finally {
+		pendingChild.resolve();
+		emptyGate.release();
 		slotGate.release();
 		await session.close();
 	}

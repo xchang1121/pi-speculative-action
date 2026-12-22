@@ -2610,7 +2610,9 @@ export class LinuxProcessReuseBackend {
 				close: () =>
 					session.lifecycle.close(async () => {
 						const aborted = Boolean(externalSignal?.aborted || controller.signal.aborted);
-						controller.abort(new Error("Linux process session closed"));
+						// Retirement stops execution immediately but lets completed intervals finish publication.
+						const retiring = externalSignal?.reason instanceof ExecutionRetired;
+						if (!retiring) controller.abort(new Error("Linux process session closed"));
 						if (aborted) session.domain.kill();
 						try {
 							if (sealing || (!aborted && boundary)) await seal().catch(() => undefined);
@@ -2621,6 +2623,7 @@ export class LinuxProcessReuseBackend {
 								await clearExecutionState();
 							}
 						} finally {
+							if (retiring) controller.abort(new Error("Linux process session closed"));
 							session.task.onConsumerRefsHandler = session.task.setPriority = undefined;
 							try {
 								await session.resources.dispose();
@@ -3684,7 +3687,7 @@ export class LinuxProcessReuseBackend {
 						};
 						const failRunningHandoff = (hit: LiveAdoptabilityResult) => {
 							stopHandoff?.();
-							if (outlet)
+							if (!domain || outlet)
 								markSessionUnadoptable(session.task, hit.reason, { transient: hit.transient });
 							this.handoffs.complete(weakKey, work);
 							if (!domain && hit.reason.startsWith("trace:")) session.controller.abort();
@@ -3694,7 +3697,7 @@ export class LinuxProcessReuseBackend {
 							const probe: LiveProbe = async (snap) => {
 								if (probeStopped || session.task.incompleteReasons.size || session.signal.aborted) return true;
 								const hit = await probeSelfUnadoptable(snap);
-								if (hit && !probeStopped) markSessionUnadoptable(session.task, hit.reason, { transient: hit.transient });
+								if (hit && !probeStopped) failRunningHandoff(hit);
 								return !!hit;
 							};
 							stopRoot = () => session.probes.remove(probe);
@@ -3711,7 +3714,7 @@ export class LinuxProcessReuseBackend {
 									return true;
 								}
 								if (outlet && session.workspace.sourceChanges?.()?.uncertain) {
-									failRunningHandoff({ reason: "input_changed" });
+									failRunningHandoff({ reason: "input_changed", transient: true });
 									return true;
 								}
 								return false;
@@ -5203,12 +5206,6 @@ function markSessionUnadoptable(
 	if (session.adoptable) {
 		session.onUnadoptable?.(reason, {
 			get pendingOutputs() { return session.ownWriters.flatMap((writer) => writer.production ?? []); },
-			continuePartial:
-				reason.startsWith("external_write:") ||
-				reason.startsWith("top_evidence:external_write:") ||
-				reason.startsWith("top_evidence:mutable:") ||
-				reason.startsWith("metadata_changed:") ||
-				reason.startsWith("top_evidence:metadata_changed:"),
 			...(options?.transient ? { transient: true } : {}),
 		});
 	}

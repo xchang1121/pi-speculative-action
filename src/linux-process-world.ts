@@ -316,7 +316,6 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 				capabilities: UNRESTRICTED_PROCESS_EFFECTS.capabilities,
 				acceptsCheckpoint: (checkpoint, cwd) => workspaceSandbox.acceptsCheckpoint(checkpoint, cwd),
 				adoptable: (request) => Boolean(request.action && operationFor(request.action)) || backend.canAdoptProcess(),
-				partialOutputs: !options.completedOnly,
 				fingerprint: async (request) => {
 					backendChecked = true;
 					const { action } = request;
@@ -409,7 +408,10 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 					for (;;) {
 						const directories = preparation.kind === "observed" ? preparation.directories : undefined;
 						const adoptable = Boolean(operation) || backend.canAdoptProcess();
-						const input = { ...context, sourceRoot, adoptable, invocation, scope: context.executionScope };
+						const onUnadoptable: typeof context.onUnadoptable = options.completedOnly
+							? (reason, state) => context.onUnadoptable?.(reason, { transient: state?.transient })
+							: context.onUnadoptable;
+						const input = { ...context, sourceRoot, adoptable, invocation, scope: context.executionScope, onUnadoptable };
 						let admission: ProcessDelivery | undefined;
 						try {
 							const snapshot = await backend.withProducer(async (): Promise<WorkspaceExecutionSnapshot> => {

@@ -263,7 +263,6 @@ interface Entry<Output> {
 	externalRefs: number;
 	processStartedAt?: number;
 	processExitedAt?: number;
-	partialOnly?: boolean;
 	join?: <U>(promise: Promise<U>, signal?: AbortSignal) => Promise<U>;
 	actorWaitWatch?: WaitWatch;
 	waiters?: Set<(watch: WaitWatch) => void>;
@@ -430,7 +429,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 	private readonly capacityWaiters = new Set<() => void>();
 	private readonly running = new Set<Entry<Output>>();
 	private readonly adoptedHandles = new Set<string>();
-	private readonly unadoptableKeys = new Map<string, { readonly id: string; readonly reason: string }>();
+	private readonly unadoptableKeys = new Map<string, { readonly id: string; readonly reason: string; readonly deniedRoute?: string }>();
 	private sequence = 0;
 	private readonly hooks: LocalExecutionHooks<Output>;
 	constructor(hooks: LocalExecutionHooks<Output>) {
@@ -536,7 +535,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 	}
 	private hasActiveLeases(entry: Entry<Output>, consumersOnly = false) {
 		if (entry.pins || entry.externalRefs) return true;
-		if (entry.outcome?.status === "failed" && !entry.partialOnly) return false;
+		if (entry.outcome?.status === "failed") return false;
 		for (const handle of entry.handles)
 			if (handle.parentUsers || (!consumersOnly && !handle.detached)) return true;
 		return false;
@@ -549,7 +548,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		this.releaseUnreferenced(entry, retire);
 	}
 	private fulfilled(entry: Entry<Output>) {
-		if (entry.partialOnly) this.pool.delete(entry);
+		if (entry.outcome?.status === "failed") this.pool.delete(entry);
 		if (entry.parent || !this.running.has(entry)) return;
 		entry.fulfilled = true;
 		this.releaseUnreferenced(entry);
@@ -788,12 +787,12 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		});
 		this.retain(owner, inputs, timing);
 	}
-	private rememberRejection(key: string, id: string, reason: string) {
+	private rememberRejection(key: string, id: string, reason: string, deniedRoute?: string) {
 		const max = this.limits().maxEntries;
 		if (!max) return;
 		const entries = this.unadoptableKeys;
 		entries.delete(key);
-		entries.set(key, { id, reason });
+		entries.set(key, { id, reason, deniedRoute });
 		while (entries.size > max) entries.delete(entries.keys().next().value!);
 	}
 	invalidateWorkspace(
@@ -818,11 +817,11 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 							key.resourceRoot || path.isAbsolute(value) ? [path.resolve(key.resourceRoot ?? "", value)] : [],
 						)
 					: []);
-			// Keep leases on old work, but never deduplicate a new base against an unproven root.
+			// Keep the previous version's leases without merging its failed receipt into the next version.
 			for (const entry of this.running) {
 				if (entry.parent || protectedEntries?.has(entry) || !entry.key) continue;
 				const superseded = paths.length && this.hooks.prefill?.(entry.key)?.change?.(paths) === "direct";
-				if (entry.partialOnly || superseded) this.pool.delete(entry);
+				if (entry.outcome?.status === "failed" || superseded) this.pool.delete(entry);
 				if (superseded) this.fulfilled(entry);
 			}
 			if (paths.length) {
@@ -873,26 +872,20 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 								onUnadoptable: (reason, options) => {
 									if (controller.signal.aborted) return;
 									if (entry.outcome?.status === "succeeded") return this.evictFromPool(entry);
-									// Resolve all consumers together. Only the producer owns the remaining work and its lease.
-									entry.partialOnly = (!entry.outcome || !!entry.partialOnly) &&
-										!!options?.continuePartial && route.partialOutputs === true;
-									// Only producers already registered when the receipt fails may outlive their caller.
-									if (!entry.outcome || !entry.partialOnly) {
-										const outputs = entry.partialOnly ? options?.pendingOutputs : undefined;
-										if (outputs?.length) void Promise.allSettled(outputs).then(() => this.fulfilled(entry));
-										else entry.fulfilled = true;
-									}
-									if (entry.fulfilled) this.dropFromPool(entry);
-									if (!entry.outcome) {
-										endObservation();
-										settle(entry, {
-											status: "failed",
-											cause: Object.freeze(cause("freshness", "process_provenance_indeterminate", reason)),
-											executionMs: finiteValue(performance.now() - started),
-										});
-									}
-									if (!entry.partialOnly && !options?.transient && !entry.parent && key && route.reuse === "exclusive_branch")
-										this.rememberRejection(key.key, id, reason);
+									if (entry.outcome) return;
+									// Only productions registered at the loss of the root receipt can extend its lifetime.
+									const outputs = entry.parent ? undefined : options?.pendingOutputs;
+									if (!entry.fulfilled && outputs?.length) void Promise.allSettled(outputs).then(() => this.fulfilled(entry));
+									else entry.fulfilled = true;
+									if (entry.fulfilled || options?.transient) this.dropFromPool(entry);
+									endObservation();
+									settle(entry, {
+										status: "failed",
+										cause: Object.freeze(cause("freshness", "process_provenance_indeterminate", reason)),
+										executionMs: finiteValue(performance.now() - started),
+									});
+									if (!options?.transient && !entry.parent && key && route.reuse === "exclusive_branch")
+										this.rememberRejection(key.key, id, reason, outputs ? undefined : route.fingerprint);
 									this.releaseUnreferenced(entry);
 								},
 								onActorWait: (watch) => {
@@ -1333,7 +1326,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 						if (base && !this.canFork(base)) continue;
 						if (!route || (base && (!branch?.checkpoint || route.reuse === "shared_result")))
 							return { status: "rejected", reason: "execution_route_missing" };
-						if (!base && !route.partialOutputs && route.reuse === "exclusive_branch" && this.unadoptableKeys.has(key.key))
+						if (!base && this.unadoptableKeys.get(key.key)?.deniedRoute === route.fingerprint)
 							return { status: "rejected", reason: "process_provenance_indeterminate" };
 						const permission = await this.hooks.authorize(call, key, route, admission, false);
 						admission.throwIfAborted();

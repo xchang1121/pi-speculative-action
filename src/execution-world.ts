@@ -633,8 +633,6 @@ export interface SpeculativeExecutionRoute {
 	readonly acceptsCheckpoint?: (checkpoint: WorldCheckpoint) => boolean;
 	/** Live policy check for whether an exclusive branch on this route can be adopted by the Actor. */
 	readonly adoptable?: () => boolean;
-	/** Whether the backend continues producing independently proven sub-results even if the whole branch cannot be adopted. */
-	readonly partialOutputs?: boolean;
 	/** Whether speculative capture uses a heavier proof path distinct from the native authoritative path. */
 	readonly separateAuthoritative?: boolean;
 }
@@ -746,10 +744,11 @@ export interface ExecutionResourceContext {
 	readonly onInputSource?: (source: object) => void;
 	readonly onOperationAdopted?: (adoption: ExecutionOperationAdoption) => void;
 	readonly acceptOperationScope?: (scope: ExecutionScope, salvage?: boolean) => boolean;
-	/** Optional lifecycle hook: backend already proved this exclusive branch cannot be adopted whole. */
+	/** A failed root receipt. Backends with independent publications report the current set,
+	 * including an empty set. Only a root-only route can reject the entire computation. */
 	readonly onUnadoptable?: (
 		reason: string,
-		options?: { readonly continuePartial?: boolean; readonly pendingOutputs?: readonly Promise<void>[]; readonly transient?: boolean },
+		options?: { readonly pendingOutputs?: readonly Promise<void>[]; readonly transient?: boolean },
 	) => void;
 	/** Optional lifecycle hook: register a watcher activated while an Actor is waiting to adopt this run. */
 	readonly onActorWait?: (
@@ -964,8 +963,6 @@ export interface ExecutionWorldSpeculation<Context, Output> extends ExecutionWor
 	readonly acceptsCheckpoint?: (checkpoint: WorldCheckpoint, cwd: string) => boolean;
 	/** Whether an exclusive branch produced for this request can pass Actor adoption under current policy. */
 	readonly adoptable?: (request: ExecutionWorldRequest) => boolean;
-	/** Whether isolated execution can still publish independently verified subcomputations when the enclosing action is unadoptable or stale. */
-	readonly partialOutputs?: boolean;
 	/** Whether speculative capture uses a heavier proof path distinct from the native authoritative path. */
 	readonly separateAuthoritative?: (request: ExecutionWorldRequest) => boolean;
 	readonly execute: (context: Context) => Promise<WorldBranch<Output>>;
@@ -1427,9 +1424,6 @@ export class ExecutionWorldRouter<Context, Output, ObservationContext = Context>
 						Object.defineProperty(route, "adoptable", {
 							value: () => lifetime.deref()?.sealed === false && owner.deref()?.(boundRequest) !== false,
 						});
-					}
-					if (kind === "speculation" && world.speculation?.partialOutputs) {
-						Object.defineProperty(route, "partialOutputs", { value: true });
 					}
 					if (kind === "speculation" && world.speculation?.separateAuthoritative?.(request)) {
 						Object.defineProperty(route, "separateAuthoritative", { value: true });
