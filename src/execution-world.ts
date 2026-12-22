@@ -554,8 +554,8 @@ export interface ToolInvocation {
 	readonly process?: ToolProcessInvocation;
 	/** Explicit read-only input boundary; omitted operations remain confined to the host workspace. */
 	readonly filesystemRoot?: string;
-	/** Decline a live-workspace capture before collecting evidence when its declared budget is exhausted. */
-	readonly checkCaptureBudget?: (request: { readonly args: unknown; readonly signal: AbortSignal }) => Promise<void>;
+	/** Speculative capture uses a heavier proof path than `authoritative`; delivery adopts settled results only. */
+	readonly separateAuthoritative?: true;
 	/** Decide whether a sealed input snapshot holds reusable evidence worth reconstructing for this action. */
 	readonly canReconstruct?: (
 		inputs: {

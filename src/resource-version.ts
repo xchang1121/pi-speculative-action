@@ -764,6 +764,7 @@ type ResourceViewOptions = Partial<
 		readonly evaluation: ResourceEvaluationContext;
 	}
 >;
+const DISPOSED_SNAPSHOT = new Error("resource_snapshot_disposed");
 /** Token-owned input data, not a filesystem cache or authority to execute host functions. */
 export class ResourceReadView {
 	computeStep = <Value>(
@@ -1151,7 +1152,7 @@ export class ResourceReadView {
 		return collectResourceComputation(
 			async () => {
 				const entry = this.sealed
-					? await this.get(target, this.entry(target).entry?.type === "directory" ? "names" : "content")
+					? await this.get(target, this.resolveEntry(target, true).entry?.type === "directory" ? "names" : "content")
 					: this.entries.get(filesystemPathKey(target));
 				const result = await entry?.object?.borrow(consume);
 				if (result !== undefined) TimelineInterval.use(entry?.computation);
@@ -1805,7 +1806,7 @@ export class ResourceReadView {
 	}
 	dispose(): void | Promise<void> {
 		if (this.owner) {
-			this.failure = new Error("resource_snapshot_disposed");
+			this.failure = DISPOSED_SNAPSHOT;
 			return;
 		}
 		if (this.persistPins > 0) {
@@ -1815,7 +1816,7 @@ export class ResourceReadView {
 		return this.finishDispose();
 	}
 	private finishDispose(): void | Promise<void> {
-		this.failure = new Error("resource_snapshot_disposed");
+		this.failure = DISPOSED_SNAPSHOT;
 		this.contentOwners.clear();
 		this.entries.clear();
 		this.objectCount = 0;
@@ -1885,7 +1886,7 @@ export class ResourceReadView {
 					continue;
 				}
 				const needed = batch.filter(({ dependency: { path: target, scope } }) => {
-					const { entry } = this.entry(target, followsResource(scope));
+					const { entry } = this.resolveEntry(target, followsResource(scope));
 					return !resourceCovers(entry, scope);
 				});
 				try {
@@ -1900,54 +1901,87 @@ export class ResourceReadView {
 			this.pending = undefined;
 		}
 	}
+	private async ensureLoaded(target: string, scope: ResourceDependency["scope"]): Promise<void> {
+		if (this.mode === "read_through" && this.owner && !this.owner.sealed) await this.owner.ensureLoaded(target, scope);
+		if (!this.load || this.sealed) return;
+		const { entry } = this.resolveEntry(target, followsResource(scope));
+		// Existing input evidence also owns the metadata derivable from those bytes or names.
+		if (!resourceCovers(entry, scope)) {
+			const settled = Promise.withResolvers<void>();
+			this.queuedLoads.push({ dependency: { path: target, scope }, settled });
+			this.pending ??= this.drainLoads();
+			await settled.promise;
+		}
+	}
+	private probeEntry(
+		target: string,
+		scope: ResourceDependency["scope"],
+		boundary: ResourceReadView["boundary"],
+	): { entry?: CapturedResource; resolved: string; dependencies: Set<string> | undefined; aliases: TimelineInterval[] } {
+		this.assertComplete();
+		const follow = followsResource(scope);
+		let dependencies: Set<string> | undefined = new Set();
+		const aliases: TimelineInterval[] = [];
+		const result = this.resolveEntry(target, follow, (entry) => {
+			if (
+				boundary &&
+				entry?.realPath &&
+				entry.type !== "alias" &&
+				!containsFilesystemPath(boundary.physicalRoot, entry.realPath)
+			)
+				throw new Error(`resource_access_unproven:${entry.realPath}`);
+			if (entry?.type === "alias" && entry.computation) aliases.push(entry.computation);
+			if (entry && dependencies) {
+				const dependency =
+					entry.type !== "alias" &&
+					(scope === "type" ||
+						scope === "exists" ||
+						((scope === "entry" || scope === "stat") &&
+							!(entry.type === "file" && entry.content !== undefined)))
+						? (entry.metadata?.dependency ?? entry.dependency)
+						: entry.dependency;
+				if (dependency) dependencies.add(dependency);
+				else dependencies = undefined;
+			}
+		});
+		return { ...result, dependencies, aliases };
+	}
+	private useEntry(entry: CapturedResource, scope: ResourceDependency["scope"], aliases?: readonly TimelineInterval[]) {
+		if (aliases) for (const computation of aliases) TimelineInterval.use(computation);
+		TimelineInterval.use(
+			["stat", "type", "entry", "exists"].includes(scope)
+				? entry.metadata?.computation
+				: entry.computation,
+		);
+		return entry;
+	}
 	private async get(target: string, scope: ResourceDependency["scope"]): Promise<CapturedResource> {
 		this.assertComplete();
 		if (this.owner && this.boundary && !containsFilesystemPath(this.boundary.root, target))
 			this.unproven(target);
-		if (this.mode === "read_through" && this.owner && !this.owner.sealed) await this.owner.get(target, scope);
-		if (this.load && !this.sealed) {
-			const { entry } = this.entry(target, followsResource(scope));
-			// Existing input evidence also owns the metadata derivable from those bytes or names.
-			if (!resourceCovers(entry, scope)) {
-				const settled = Promise.withResolvers<void>();
-				this.queuedLoads.push({ dependency: { path: target, scope }, settled });
-				this.pending ??= this.drainLoads();
-				await settled.promise;
-			}
-		}
+		await this.ensureLoaded(target, scope);
 		let entry: CapturedResource | undefined;
 		let resolved = filesystemPathKey(target);
 		const evaluation = this.evaluation;
-		try {
-			// Probe only this read; rejected aliases leave neither dependencies nor computation receipts.
-			({ entry, resolved } = evaluation?.validateInputs
-				? await this.evaluate(
-						async (view) => {
-							const input = view.entry(target, followsResource(scope), scope);
-							if (input.entry || input.resolved !== resolved)
-								await TimelineInterval.outside(() =>
-									evaluation.validateInputs!(evaluation.observed?.(view.evaluation?.dependencies, false) ?? []),
-								);
-							return input;
-						},
-						(observed) => {
-							if (!observed) evaluation.dependencies = undefined;
-							else if (evaluation.dependencies)
-								for (const dependency of observed) evaluation.dependencies.add(dependency);
-						},
-						this.boundary,
-					)
-				: this.entry(target, followsResource(scope), scope));
-		} catch {
-			this.assertComplete();
-		}
-		if (resourceCovers(entry, scope)) {
-			TimelineInterval.use(
-				["stat", "type", "entry", "exists"].includes(scope)
-					? entry?.metadata?.computation
-					: entry?.computation,
-			);
-			return entry!;
+		if (this.entries.size) {
+			try {
+				// Probe only this read; rejected aliases leave neither dependencies nor computation receipts.
+				const probed = this.probeEntry(target, scope, evaluation?.validateInputs || this.owner ? this.boundary : undefined);
+				if (evaluation?.validateInputs && (probed.entry || probed.resolved !== resolved))
+					await TimelineInterval.outside(() =>
+						evaluation.validateInputs!(evaluation.observed?.(probed.dependencies, false) ?? []),
+					);
+				if (evaluation) {
+					if (!probed.dependencies) evaluation.dependencies = undefined;
+					else if (evaluation.dependencies)
+						for (const dependency of probed.dependencies) evaluation.dependencies.add(dependency);
+				}
+				for (const computation of probed.aliases) TimelineInterval.use(computation);
+				({ entry, resolved } = probed);
+			} catch {
+				this.assertComplete();
+			}
+			if (resourceCovers(entry, scope)) return this.useEntry(entry!, scope);
 		}
 		// The local alias proof owns this translation; the source owns the resolved resource.
 		for (const query of resolved === filesystemPathKey(target) ? [target] : [resolved, target])
@@ -1969,17 +2003,16 @@ export class ResourceReadView {
 									physicalRoot: this.boundary.physicalRoot,
 								}
 							: this.boundary;
-					return await source.view.evaluate(
-						async (view) => {
-							const entry = await view.get(query, scope);
-							await TimelineInterval.outside(() =>
-								evaluation?.validateInputs?.(source.observed(view.evaluation?.dependencies, false) ?? []),
-							);
-							return entry;
-						},
-						this.observeSource(source),
-						boundary,
+					if (boundary && !containsFilesystemPath(boundary.root, query))
+						throw new Error(`resource_access_unproven:${query}`);
+					const probed = source.view.probeEntry(query, scope, boundary);
+					if (!resourceCovers(probed.entry, scope)) continue;
+					await TimelineInterval.outside(() =>
+						evaluation?.validateInputs?.(source.observed(probed.dependencies, false) ?? []),
 					);
+					source.view.assertComplete(true);
+					this.observeSource(source)(probed.dependencies);
+					return this.useEntry(probed.entry!, scope, probed.aliases);
 				} catch {
 					/* An indexed name alone grants no coverage; another sealed owner may supply it. */
 				}
@@ -1987,11 +2020,13 @@ export class ResourceReadView {
 		if (evaluation?.missing) {
 			try {
 				const source = await evaluation.missing();
-				return await source.view.evaluate(
-					(view) => view.get(target, scope),
-					this.observeSource(source),
-					this.boundary,
-				);
+				if (this.boundary && !containsFilesystemPath(this.boundary.root, target))
+					throw new Error(`resource_access_unproven:${target}`);
+				await source.view.ensureLoaded(target, scope);
+				const probed = source.view.probeEntry(target, scope, this.boundary);
+				if (!resourceCovers(probed.entry, scope)) throw new Error(`resource_access_unproven:${target}`);
+				this.observeSource(source)(probed.dependencies);
+				return this.useEntry(probed.entry!, scope, probed.aliases);
 			} catch (error) {
 				throw (this.failure ??= error instanceof Error ? error : new Error(String(error)));
 			}
@@ -2047,46 +2082,6 @@ export class ResourceReadView {
 			current = filesystemPathKey(path.resolve(alias.target, path.relative(parent, current)));
 		}
 		return { resolved: current };
-	}
-	private entry(
-		target: string,
-		follow = true,
-		scope: ResourceDependency["scope"] = "content",
-	): {
-		entry?: CapturedResource;
-		resolved: string;
-	} {
-		this.assertComplete();
-		return this.resolveEntry(target, follow, (entry) => {
-			this.observe(entry, entry?.type === "alias" ? undefined : scope);
-		});
-	}
-	private observe(
-		entry: CapturedResource | undefined,
-		scope?: ResourceDependency["scope"],
-	): CapturedResource | undefined {
-		if (
-			this.owner &&
-			this.boundary &&
-			entry?.realPath &&
-			(entry.type !== "alias" || (scope !== undefined && !followsResource(scope))) &&
-			!containsFilesystemPath(this.boundary.physicalRoot, entry.realPath)
-		)
-			this.unproven(entry.realPath);
-		if (entry?.type === "alias") TimelineInterval.use(entry.computation);
-		if (entry && this.evaluation?.dependencies) {
-			const dependency =
-				entry.type !== "alias" &&
-				(scope === "type" ||
-					scope === "exists" ||
-					((scope === "entry" || scope === "stat") &&
-						!(entry.type === "file" && entry.content !== undefined)))
-					? (entry.metadata?.dependency ?? entry.dependency)
-					: entry.dependency;
-			if (dependency) this.evaluation.dependencies.add(dependency);
-			else this.evaluation.dependencies = undefined;
-		}
-		return entry;
 	}
 	private unproven(target: string): never {
 		throw (this.failure ??= new Error(`resource_access_unproven:${target}`));
@@ -2388,6 +2383,19 @@ function parseVerifiedPersistentRecord(record: StoredInputVersion, root: string)
 		throw error;
 	}
 }
+/** A projection may omit siblings only when every fact belongs to this exact name. */
+function independentInput(record: ReturnType<typeof parseVerifiedPersistentRecord>, name: string) {
+	const item = record.entriesByTarget.get(name);
+	const entry = item?.[1];
+	if (!entry?.dependency || entry.type === "alias" || (entry.realPath && filesystemPathKey(entry.realPath) !== name)) return;
+	for (const key of [entry.dependency, entry.metadata?.dependency]) {
+		if (!key) continue;
+		const evidence = record.observationsByKey.get(key);
+		if (!evidence || filesystemPathKey(evidence.path) !== name ||
+			evidence.scope === "tree_content" || evidence.scope === "tree_entries") return;
+	}
+	return item;
+}
 type SharedWatcherSubscriber = {
 	readonly onEvent: (target: string, type: "change" | "rename") => void;
 	readonly onFail: () => void;
@@ -2680,7 +2688,7 @@ export class ResourceVersionManager {
 		retainBytes: number,
 		signal?: AbortSignal,
 		preparation?: PreparationLookup,
-		target?: string,
+		target?: string | readonly string[],
 		skipPreparations = false,
 	): Promise<ResourceVersionToken | undefined> {
 		if (!this.open || !this.persistentInputs || this.snapshotExcludes.size)
@@ -2688,35 +2696,26 @@ export class ResourceVersionManager {
 		await this.assertPersistentStore();
 		const { store, limits } = this.persistentInputs;
 		return store.read(async (signal) => {
-			const { payload, entriesByTarget, observationsByKey, preparationsByKey } = parseVerifiedPersistentRecord(
-				record,
-				this.root,
-			);
+			const verified = parseVerifiedPersistentRecord(record, this.root);
+			const { payload, observationsByKey, preparationsByKey } = verified;
 			const selected = preparation && preparationsByKey.get(`${preparation.binding}\0${preparation.key}`);
 			if (preparation && !selected) return;
-			const targetKey =
-				!preparation && target !== undefined
-					? filesystemPathKey(path.resolve(this.root, target))
-					: undefined;
-			const targetCandidate = targetKey !== undefined ? entriesByTarget.get(targetKey) : undefined;
-			const targetEntry =
-				targetCandidate && targetCandidate[1].type === "file" && targetCandidate[1].content && targetCandidate[1].dependency
-					? targetCandidate
-					: undefined;
-			if (targetKey !== undefined && !targetEntry) return;
 			const boundaryDependency = dependencyKey({ path: this.root, scope: "resolution" });
-			const keys = selected
-				? selected.dependencies
-				: targetEntry
-					? [
-							boundaryDependency,
-							targetEntry[1].dependency!,
-							...(targetEntry[1].metadata?.dependency ? [targetEntry[1].metadata.dependency] : []),
-						]
-					: undefined;
-			const required = keys
-				? [...new Set(keys)].map((key) => observationsByKey.get(key)).filter((obs): obs is ResourceObservation => obs !== undefined)
-				: payload.observations;
+			const selectedEntries: PersistentResourceEntry[] = [];
+			let keys: Set<string> | undefined;
+			if (selected) keys = new Set(selected.dependencies);
+			else if (target !== undefined) {
+				keys = new Set([boundaryDependency]);
+				for (const name of typeof target === "string" ? [target] : target) {
+					const item = independentInput(verified, filesystemPathKey(path.resolve(this.root, name)));
+					if (!item?.[1].dependency || (typeof target === "string" && !item[1].content)) return;
+					selectedEntries.push(item);
+					keys.add(item[1].dependency);
+					if (item[1].metadata?.dependency) keys.add(item[1].metadata.dependency);
+				}
+				if (!selectedEntries.length) return;
+			}
+			const required = keys ? Array.from(keys, (key) => observationsByKey.get(key)!) : payload.observations;
 			const proofBytes = required.reduce(
 				(sum, entry) => sum + observationBytes(dependencyKey(entry), entry),
 				0,
@@ -2745,19 +2744,15 @@ export class ResourceVersionManager {
 			this.references++;
 			const release = releaseOnce(() => this.releaseCapture(observations, view));
 			try {
-				const selectedEntries: PersistentResourceEntry[] = selected
-					? []
-					: targetEntry
-						? [targetEntry]
-						: [...payload.entries];
+				const files = keys ? selectedEntries : payload.entries;
 				const restoredContents = await mapFilesystem(
-					selectedEntries,
+					files,
 					([, entry]) =>
 						entry.content ? contents.restore(entry.content, undefined, signal) : Promise.resolve(undefined),
 					signal,
 				);
-				for (let index = 0; index < selectedEntries.length; index++) {
-					const [entryTarget, entry] = selectedEntries[index]!;
+				for (let index = 0; index < files.length; index++) {
+					const [entryTarget, entry] = files[index]!;
 					const content = restoredContents[index];
 					view.capture(entryTarget, {
 						...entry,
@@ -2767,7 +2762,7 @@ export class ResourceVersionManager {
 					view.assertComplete();
 				}
 				await view.restorePreparations(
-					selected ? [selected] : targetEntry || skipPreparations ? [] : payload.preparations,
+					selected ? [selected] : keys || skipPreparations ? [] : payload.preparations,
 					store,
 					signal,
 				);
@@ -3293,6 +3288,24 @@ function unregisterWatchingManager(manager: ResourceVersionManager): void {
 	active.delete(manager);
 	if (!active.size) watchingManagers.delete(key);
 }
+/** Share a proof for concurrent reads. Detach the group before any I/O so late requests cannot change its inputs. */
+export function batchResourceReads<Key, Input, Result>(read: (key: Key, inputs: readonly Input[]) => Promise<Result>) {
+	const pending = new Map<Key, { inputs: Input[]; result: Promise<Result> }>();
+	return (key: Key, input: Input) => {
+		let group = pending.get(key);
+		if (!group) {
+			const inputs: Input[] = [];
+			const result = Promise.resolve().then(() => {
+				pending.delete(key);
+				return read(key, inputs);
+			});
+			group = { inputs, result };
+			pending.set(key, group);
+		}
+		group.inputs.push(input);
+		return group.result;
+	};
+}
 function sharePromise<Key, Value>(
 	cache: Map<Key, Promise<Value>>,
 	key: Key,
@@ -3437,14 +3450,12 @@ export class ResourceInputSession {
 		const { manager, candidates, loadRecord } = this.targetRecords(root, signal);
 		const store = this.configuration.store;
 		const prepared = this.lazyCatalog(root, (owner, limit) => store.preparedInputIndex(owner.root, limit, signal));
-		const restored = new Map<Sha256Digest, Promise<ResourceVersionToken | undefined>>();
-		const restoredTargets = new Map<string, Promise<ResourceVersionToken | undefined>>();
-		const singleRestoresPerRecord = new Map<Sha256Digest, number>();
+		const restored = new Map<string, Promise<ResourceVersionToken | undefined>>();
 		const session = this;
 		const restoreLeased = async (
 			record: StoredInputVersion,
 			preparation?: PreparationLookup,
-			target?: string,
+			target?: string | readonly string[],
 			skipPreparations = false,
 		) => {
 			let token: ResourceVersionToken | undefined;
@@ -3460,12 +3471,13 @@ export class ResourceInputSession {
 				store.signal.throwIfAborted();
 			}
 		};
-		const runSingleTarget = (id: Sha256Digest, record: StoredInputVersion, resolvedTarget: string, target: string) => {
-			const targetKey = `${id}\0${resolvedTarget}`;
-			if (!restoredTargets.has(targetKey))
-				singleRestoresPerRecord.set(id, (singleRestoresPerRecord.get(id) ?? 0) + 1);
-			return sharePromise(restoredTargets, targetKey, () => restoreLeased(record, undefined, target));
-		};
+		const readTargets = batchResourceReads(async (record: StoredInputVersion, names: readonly string[]) => {
+			const verified = parseVerifiedPersistentRecord(record, manager.root);
+			const token = names.every((name) => independentInput(verified, name))
+				? await restoreLeased(record, undefined, names)
+				: await sharePromise(restored, record.id, () => restoreLeased(record, undefined, undefined, true));
+			return { token, retry: names.length > 1 };
+		});
 		return async function* (target?: string, preparation?: PreparationLookup, contentOnly = false) {
 			if (preparation && !session.persistence.inputs && typeof store.preparedInputIndex === "function") {
 				if (!preparation.binding) return;
@@ -3494,48 +3506,26 @@ export class ResourceInputSession {
 				return;
 			}
 			const resolvedTarget = filesystemPathKey(path.resolve(manager.root, target));
-			const contentDep = dependencyKey({ path: resolvedTarget, scope: "content" });
 			for (const id of await candidates(target, contentOnly)) {
 				signal.throwIfAborted();
-				const existingFull = restored.get(id);
-				if (existingFull) {
-					const full = await existingFull;
-					if (full) {
-						yield full;
-						continue;
-					}
-				}
-				const record = await loadRecord(id);
-				if (!record) continue;
-				let verified: Extract<ParsedVerifiedRecord, { readonly invalid?: undefined }>;
-				try {
-					verified = parseVerifiedPersistentRecord(record, manager.root);
-				} catch {
-					continue;
-				}
-				const { entries, preparations } = verified.payload;
-				const worthSlicing = entries.length > 2 || (entries.length > 1 && preparations.length > 0);
-				const slicedEntry = worthSlicing ? verified.entriesByTarget.get(resolvedTarget)?.[1] : undefined;
-				const canSliceTarget =
-					slicedEntry !== undefined &&
-					slicedEntry.type === "file" &&
-					Boolean(slicedEntry.content) &&
-					slicedEntry.dependency === contentDep &&
-					(slicedEntry.realPath === undefined || filesystemPathKey(slicedEntry.realPath) === resolvedTarget);
-				if (canSliceTarget && (existingFull !== undefined || (singleRestoresPerRecord.get(id) ?? 0) < 2)) {
-					const token = await runSingleTarget(id, record, resolvedTarget, target);
-					if (token) yield token;
-					continue;
-				}
-				// Preparation lookups use manager.recover above; target lookups only read entries/observations.
-				const full = await sharePromise(restored, id, () => restoreLeased(record, undefined, undefined, true));
+				const pending = restored.get(id);
+				const full = pending && await pending;
 				if (full) {
 					yield full;
 					continue;
 				}
-				if (entries.length <= 1) continue;
-				const token = await runSingleTarget(id, record, resolvedTarget, target);
-				if (token) yield token;
+				const record = await loadRecord(id);
+				if (!record) continue;
+				try {
+					const selected = await sharePromise(restored, `${id}\0${resolvedTarget}`, async () => {
+						const { token, retry } = await readTargets(record, resolvedTarget);
+						return !token && retry ? restoreLeased(record, undefined, [resolvedTarget]) : token;
+					});
+					if (selected) yield selected;
+				} catch {
+					signal.throwIfAborted();
+					store.signal.throwIfAborted();
+				}
 			}
 		};
 	}

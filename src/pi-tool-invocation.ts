@@ -83,7 +83,7 @@ const UTF16_BE_BOM_1 = 0xff;
 const UNICODE_SURROGATE_MIN = 0xd800;
 const UNICODE_SURROGATE_MAX = 0xdfff;
 const UNICODE_BMP_MAX = 0xffff;
-const GREP_BATCH_BINDING_VERSION = 2;
+const GREP_BATCH_BINDING_VERSION = 3;
 const GREP_PLAIN_ALTERNATION = /^[^\\.+*?()[\]{}^$|]+(?:\|[^\\.+*?()[\]{}^$|]+)*$/;
 const GREP_ASCII_PUNCTUATION = /^[\x21-\x2f\x3a-\x40\x5b-\x60\x7b-\x7e]$/;
 const GREP_SINGLE_CHAR_ESCAPE = /^[sSwWdDbBAznrtfv]$/;
@@ -493,8 +493,7 @@ export async function createClosedSearchProfile(cwd: string) {
 						filesystem: (view: ToolFilesystemOperations, request: Parameters<NonNullable<ToolInvocation["filesystem"]>>[1]) =>
 							runCapturedGrep(view, cwd, request.args as GrepInput, request.signal, engine!),
 						filesystemRoot: root,
-						checkCaptureBudget: (request: { readonly args: unknown; readonly signal: AbortSignal }) =>
-							engine!.checkCaptureBudget(cwd, request.args as GrepInput, request.signal),
+						separateAuthoritative: true as const,
 						canReconstruct: (
 							inputs: { readonly hasPrepared: (binding: object, predicate?: (key: string) => boolean) => boolean },
 							args: unknown,
@@ -676,10 +675,16 @@ async function walkSearchInputs(
 		layers.set(directory, result);
 		return result;
 	};
-	const walk = async (
+	type WalkNode = {
+		readonly file: string;
+		readonly prefetched?: Awaited<ReturnType<NonNullable<typeof view.stat>>>;
+	};
+	let level: WalkNode[] = [{ file: target }];
+	let limitHit = false;
+	const classify = async (
 		file: string,
-		prefetched?: Awaited<ReturnType<NonNullable<typeof view.stat>>>,
-	): Promise<boolean> => {
+		prefetched: WalkNode["prefetched"],
+	): Promise<{ readonly directory: boolean; readonly descend: boolean }> => {
 		signal.throwIfAborted();
 		const stat = prefetched ?? (await view.stat!(file, "entry", false));
 		const root = file === target;
@@ -689,7 +694,7 @@ async function walkSearchInputs(
 					if (engine) await engine.execute(engine.root, ["--", expression!, "missing"], signal, file);
 					throw error;
 				});
-			return true;
+			return { directory: false, descend: false };
 		}
 		const directory = (stat.type === "symlink" ? await view.stat!(file, "type", false) : stat).isDirectory();
 		const relative = slash(path.relative(target, file));
@@ -701,47 +706,27 @@ async function walkSearchInputs(
 		let ignored = false;
 		if (!root) {
 			if ((directory && path.basename(file) === ".git") || (!grep && path.basename(file) === "node_modules"))
-				return true;
+				return { directory, descend: false };
 			for (const rule of await rules(path.dirname(file))) {
 				const result = rule.matcher.test(slash(path.relative(rule.directory, file)) + (directory ? "/" : ""));
 				if (result.ignored || result.unignored) ignored = result.ignored;
 			}
 			if (grep && matcher && matches) ignored = !!negative;
-			if (ignored) return true;
+			if (ignored) return { directory, descend: false };
 		}
 		if (directory) {
 			if (!grep && relative && matches) selected.push(file + path.sep);
-			if (
+			const pruned = Boolean(
 				relative &&
-				matcher &&
-				(!grep
-					? matcher.globParts.every((parts) => parts.length > 1) &&
-						!spellings.some((spelling) => matcher.match(spelling.replace(/\/$/u, ""), true))
-					: prunableGrepGlob && name !== "" && !name.startsWith("..") && !matcher.match(name, true))
-			)
-				return true;
-			const names = await view.readdir!(file);
-			await rules(
-				file,
-				process.platform === "linux" ? new Set(names) : undefined,
-				new Set(names.map((entry) => entry.toLowerCase())),
+					matcher &&
+					(!grep
+						? matcher.globParts.every((parts) => parts.length > 1) &&
+							!spellings.some((spelling) => matcher.match(spelling.replace(/\/$/u, ""), true))
+						: prunableGrepGlob && name !== "" && !name.startsWith("..") && !matcher.match(name, true)),
 			);
-			// Every listed child requires an entry observation, including ones later excluded by a rule.
-			if ((entries += names.length) > entryLimit) return false;
-			const children = names.map((name) => {
-				assert.ok(path.basename(name) === name && name !== "." && name !== "..", "invalid directory entry");
-				return path.join(file, name);
-			});
-			const stats =
-				children.length > 1
-					? await Promise.all(
-							children.map((child) => Promise.resolve(view.stat!(child, "entry", false)).catch(() => undefined)),
-						)
-					: undefined;
-			for (let index = 0; index < children.length; index++) {
-				if (!await walk(children[index]!, stats?.[index])) return false;
-			}
-		} else if (grep ? root || !matcher || negative || matches : matches) {
+			return { directory: true, descend: !pruned };
+		}
+		if (grep ? root || !matcher || negative || matches : matches) {
 			if (grep)
 				assert.ok(
 					(nameBytes += Buffer.byteLength(file) + 1) <= limits.maxResultBytes,
@@ -749,9 +734,56 @@ async function walkSearchInputs(
 				);
 			selected.push(file);
 		}
-		return true;
+		return { directory: false, descend: false };
 	};
-	if (!await walk(target)) return { kind: "entry_limit" };
+	while (level.length) {
+		signal.throwIfAborted();
+		const nextLevel: WalkNode[] = [];
+		await mapFilesystem(
+			level,
+			async ({ file, prefetched }) => {
+				if (limitHit) return;
+				const { directory, descend } = await classify(file, prefetched);
+				if (!directory || !descend || limitHit) return;
+				const names = await view.readdir!(file);
+				if (limitHit) return;
+				await rules(
+					file,
+					process.platform === "linux" ? new Set(names) : undefined,
+					new Set(names.map((entry) => entry.toLowerCase())),
+				);
+				// Every listed child requires an entry observation, including ones later excluded by a rule.
+				if (limitHit || (entries += names.length) > entryLimit) {
+					limitHit = true;
+					return;
+				}
+				const children = names.map((name) => {
+					assert.ok(path.basename(name) === name && name !== "." && name !== "..", "invalid directory entry");
+					return path.join(file, name);
+				});
+				const stats =
+					children.length > 1
+						? await Promise.all(
+								children.map((child) => Promise.resolve(view.stat!(child, "entry", false)).catch(() => undefined)),
+							)
+						: undefined;
+				if (limitHit) return;
+				for (let index = 0; index < children.length; index++) {
+					const child = children[index]!;
+					const stat = stats?.[index];
+					if (stat && !stat.isDirectory() && stat.type !== "symlink") {
+						await classify(child, stat);
+					} else {
+						nextLevel.push({ file: child, prefetched: stat });
+					}
+				}
+			},
+			signal,
+		);
+		if (limitHit) return { kind: "entry_limit" };
+		level = nextLevel;
+	}
+	ruleInputs?.sort((left, right) => (left[0] < right[0] ? -1 : left[0] > right[0] ? 1 : 0));
 	const files = (grep ? selected.map((file) => path.join(original, path.relative(target, file))) : selected).sort(
 		(a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)),
 	);
@@ -923,84 +955,6 @@ async function prepareGrepEngine() {
 			...(glob ? ["--glob", glob] : []),
 			...(directory ? ["--glob", "!.git/"] : []),
 		];
-		const withinRawEntryBudget = async (
-			dirRoot: string,
-			limit: number,
-			maxNameBytes: number,
-			signal: AbortSignal,
-		): Promise<boolean> => {
-			const stack = [dirRoot];
-			let entries = 1;
-			let nameBytes = 0;
-			try {
-				while (stack.length) {
-					signal.throwIfAborted();
-					const dir = stack.pop()!;
-					for (const entry of await fs.readdir(dir, { withFileTypes: true })) {
-						if (++entries > limit) return false;
-						const full = path.join(dir, entry.name);
-						if (entry.name !== ".git" && entry.isDirectory()) stack.push(full);
-						else if (!entry.isDirectory() && (nameBytes += Buffer.byteLength(full) + 1) > maxNameBytes) return false;
-					}
-				}
-				return true;
-			} catch {
-				return false;
-			}
-		};
-		const checkCaptureBudget = async (cwd: string, query: GrepInput, signal: AbortSignal) => {
-			signal.throwIfAborted();
-			const target = resolvePiToolPath(query.path || ".", cwd);
-			if (!await fs.stat(target).then((stat) => stat.isDirectory(), () => false)) return;
-			const searchCfg = speculativeConfig().search;
-			const limit = searchCfg.maxEntries;
-			const maxNameBytes = searchCfg.maxResultBytes;
-			if (!limit) throw resourceBudgetError("search entry budget");
-			if (await withinRawEntryBudget(target, limit, maxNameBytes, signal)) return;
-			// Count both files and their unique unseen parent directories to match walkSearchInputs' entryLimit.
-			let entries = 1;
-			let nameBytes = 0;
-			const checkNameBytes = !query.glob;
-			const seenDirs = new Set<string>([target]);
-			let remainder = "";
-			const parsed = parseGrepGlob(query.glob, searchCfg.braceExpandMax);
-			const budgetGlob =
-				query.glob && (parsed?.negative || (parsed?.prunable && relativeFilesystemPath(cwd, target) !== undefined))
-					? query.glob
-					: undefined;
-			const child = spawn(executable, ["--no-config", "--hidden", ...paths(budgetGlob, true), "--files", "--null", "--", target], {
-				cwd, env: environment, signal, windowsHide: true, stdio: ["ignore", "pipe", "ignore"],
-			});
-			const exceeded = () => entries > limit || (checkNameBytes && nameBytes > maxNameBytes);
-			const recordFile = (filePath: string) => {
-				if (!filePath || exceeded()) return;
-				entries++;
-				if (checkNameBytes) nameBytes += Buffer.byteLength(filePath) + 1;
-				for (let dir = path.dirname(filePath); dir && dir !== path.dirname(dir) && !seenDirs.has(dir); dir = path.dirname(dir)) {
-					seenDirs.add(dir);
-					if (++entries > limit) break;
-				}
-				if (exceeded()) child.kill();
-			};
-			await new Promise<void>((resolve, reject) => {
-				child.once("error", reject);
-				child.once("close", () => resolve());
-				child.stdout.on("data", (chunk: Buffer) => {
-					if (exceeded()) return;
-					const text = remainder + chunk.toString("utf8");
-					const parts = text.split("\0");
-					remainder = parts.pop() ?? "";
-					for (const part of parts) {
-						recordFile(part);
-						if (exceeded()) break;
-					}
-				});
-			});
-			if (remainder) recordFile(remainder);
-			signal.throwIfAborted();
-			if (entries > limit) throw resourceBudgetError("search entry budget");
-			if (checkNameBytes && nameBytes > maxNameBytes) throw resourceBudgetError("selected name budget");
-		};
 		const search = async (cwd: string, query: GrepInput, signal: AbortSignal) => {
 			const target = resolvePiToolPath(query.path || ".", cwd);
 			const directory = await fs.stat(target).then((s) => s.isDirectory(), () => {
@@ -1044,7 +998,7 @@ async function prepareGrepEngine() {
 				await closed.catch(() => {});
 			}
 		};
-		return { root, emptyFile, identity, matchesBinding, selectionBinding, execute, search, checkCaptureBudget, cleanup, release, jj };
+		return { root, emptyFile, identity, matchesBinding, selectionBinding, execute, search, cleanup, release, jj };
 	} catch (error) {
 		await release();
 		throw error;
@@ -1068,8 +1022,16 @@ function acceptsGrepMatches(value: unknown): boolean {
 	);
 }
 
+type GrepMatchBatch = { readonly matches: GrepMatch[][]; readonly sizes: number[] };
 function acceptsGrepMatchBatch(value: unknown): boolean {
-	return Array.isArray(value) && value.every(acceptsGrepMatches);
+	return (
+		isRecord(value) &&
+		Array.isArray(value.matches) &&
+		Array.isArray(value.sizes) &&
+		value.matches.length === value.sizes.length &&
+		value.matches.every(acceptsGrepMatches) &&
+		value.sizes.every((size) => isSafeCount(size))
+	);
 }
 
 async function runCapturedGrep(
@@ -1193,7 +1155,7 @@ async function runCapturedGrep(
 		slice: readonly string[],
 		inputs: ToolFilesystemOperations,
 		batchSignal: AbortSignal,
-	): Promise<GrepMatch[][]> => {
+	): Promise<GrepMatchBatch> => {
 		inFlightReaders++;
 		let readerDone = false;
 		const finishReader = () => {
@@ -1203,13 +1165,14 @@ async function runCapturedGrep(
 			}
 		};
 		let candidates: { index: number; content: Buffer }[];
+		let sizes: number[];
 		try {
 			const stats = await Promise.all(
 				slice.map((source) =>
 					source ? Promise.resolve(inputs.stat!(source, "type")) : Promise.resolve({ size: 0 }),
 				),
 			);
-			const sizes = slice.map((source, index) => {
+			sizes = slice.map((source, index) => {
 				batchSignal.throwIfAborted();
 				if (!source) return 0;
 				const { size } = stats[index]!;
@@ -1238,29 +1201,25 @@ async function runCapturedGrep(
 		}
 		if (!candidates.length && regexValidated) {
 			finishReader();
-			return slice.map(() => []);
+			return { matches: slice.map(() => []), sizes };
 		}
 		const pending = Promise.withResolvers<Map<string, GrepMatch[]>>();
 		pendingRg.push({ candidates, signal: batchSignal, resolve: pending.resolve, reject: pending.reject });
 		finishReader();
 		const byFile = await pending.promise;
-		if (!candidates.length) return slice.map(() => []);
-		return slice.map((_, index) => byFile.get(String(index)) ?? []);
+		if (!candidates.length) return { matches: slice.map(() => []), sizes };
+		return { matches: slice.map((_, index) => byFile.get(String(index)) ?? []), sizes };
 	};
 	const matchesForBatch = (slice: readonly string[]) => {
 		const build = async (inputs: ToolFilesystemOperations, batchSignal: AbortSignal) => {
 			const value = await runBatch(slice, inputs, batchSignal);
 			return { value, bytes: estimateStructuredBytes(value), dispose: () => {} };
 		};
-		const consume = async (rowsByFile: GrepMatch[][]) => {
-			const uncharged = slice.filter((source) => source && !admitted.has(source));
-			if (uncharged.length) {
-				const stats = await Promise.all(uncharged.map((source) => Promise.resolve(view.stat!(source, "type"))));
-				for (let i = 0; i < uncharged.length; i++) {
-					const { size } = stats[i]!;
-					if (!isSafeCount(size)) throw new Error("search input size unavailable");
-					charge(uncharged[i]!, size);
-				}
+		const consume = async ({ matches: rowsByFile, sizes }: GrepMatchBatch) => {
+			assert.equal(sizes.length, slice.length, "search batch size count changed");
+			for (let i = 0; i < slice.length; i++) {
+				const source = slice[i];
+				if (source && !admitted.has(source)) charge(source, sizes[i]!);
 			}
 			return rowsByFile;
 		};

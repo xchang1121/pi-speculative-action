@@ -38,6 +38,7 @@ import {
 } from "./filesystem-evidence.ts";
 import { containsFilesystemPath, estimateStructuredBytes, relativeFilesystemPath, resourceBudgetError } from "./primitives.ts";
 import {
+	batchResourceReads,
 	captureResourceVersion,
 	collectResourceComputation,
 	resourceInputIndex,
@@ -158,7 +159,7 @@ export function createResourceSnapshotExecutionWorld(
 		speculation: {
 			...route,
 			separateAuthoritative: (request) =>
-				Boolean(((request.action?.executionContext ?? request.executionContext) as ToolInvocation | undefined)?.checkCaptureBudget),
+				Boolean(((request.action?.executionContext ?? request.executionContext) as ToolInvocation | undefined)?.separateAuthoritative),
 			fingerprint: (request) => {
 				if (request.action && !readonlyResourceInvocation(request.action, actionSemantics))
 					throw new Error("Resource execution requires an explicitly bound read-only operation");
@@ -169,7 +170,6 @@ export function createResourceSnapshotExecutionWorld(
 				const execute = invocation?.filesystem;
 				if (!execute || context.parentCheckpoint)
 					throw new Error("Resource execution context is not supported");
-				await invocation.checkCaptureBudget?.(context);
 				const session = persistence && new ResourceInputSession(persistence, operations.maxBytes());
 				try {
 					const evaluate = () =>
@@ -480,6 +480,13 @@ export async function evaluateResourceQuery<Output>(
 					pending?: Promise<void>;
 				};
 				const checks = validation === "prepared" ? undefined : new Map<ResourceVersionToken["manager"], Map<string, Check>>();
+				const together = batchResourceReads(async (filesystem: FilesystemReadView, groups: readonly (readonly ResourceVersionToken[])[]) =>
+					groups.length > 1 && !(await validateResourceVersion(groups.flat(), false, filesystem)).expired,
+				);
+				const validateBatched = async (tokens: readonly ResourceVersionToken[]) => {
+					// A failed combined proof grants nothing. Check each original request before revoking its inputs.
+					if (!(await together(fsView, tokens))) await validateResourceInputs(tokens, true, fsView);
+				};
 				const validate = async (items: readonly ResourceVersionToken[]) => {
 					if (acceptObservation)
 						for (const { observations } of items)
@@ -525,7 +532,7 @@ export async function evaluateResourceQuery<Output>(
 						}
 					}
 					if (batch.length || extra.length) {
-						const run = validateResourceInputs([...batch.map(({ proof }) => proof), ...extra], true, fsView).then(
+						const run = validateBatched([...batch.map(({ proof }) => proof), ...extra]).then(
 							() => {
 								for (const check of batch) check.pending = undefined;
 							},
@@ -854,7 +861,6 @@ export function resourceSnapshotBranch<Outcome extends WorldOutput<ToolSettlemen
 							)
 						)
 							return undefined;
-						await invocation.checkCaptureBudget?.(request);
 						const maxBytes = Math.max(0, version.view!.remainingBytes - inputBytes(versions.slice(1)));
 						const session =
 							persistence && maxBytes > 0 ? new ResourceInputSession(persistence, maxBytes) : undefined;
@@ -982,11 +988,10 @@ export function bindResourceOperation(
 	root: string,
 	native?: NonNullable<ToolInvocation["authoritative"]>,
 	completeObservation: boolean | "single_query" = false,
-	checkCaptureBudget?: ToolInvocation["checkCaptureBudget"],
 	canReconstruct?: ToolInvocation["canReconstruct"],
 ): Pick<
 	ToolInvocation,
-	"authoritative" | "captureInputs" | "filesystem" | "filesystemRoot" | "checkCaptureBudget" | "canReconstruct"
+	"authoritative" | "captureInputs" | "filesystem" | "filesystemRoot" | "canReconstruct"
 > {
 	type Capture = {
 		maxBytes: number;
@@ -1004,7 +1009,6 @@ export function bindResourceOperation(
 	return {
 		filesystem: execute,
 		filesystemRoot: root,
-		checkCaptureBudget,
 		...(canReconstruct ? { canReconstruct } : {}),
 		captureInputs: (action, maxBytes, callID, session) => {
 			if (active.has(callID) || !Number.isFinite(maxBytes) || maxBytes <= 0)
@@ -1124,7 +1128,6 @@ export function bindResourceOperation(
 				native: () => Promise<Value>,
 			) => {
 				try {
-					await checkCaptureBudget?.(request);
 					const result = await query(execute, request.signal, "output");
 					if (result) return result.output;
 				} catch {
