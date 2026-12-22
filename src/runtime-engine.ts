@@ -946,7 +946,12 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			if (skipped?.has(entry) || (delivery && candidateBranch(entry)?.servedTo)) continue;
 			if (phase(entry) === "running" && entry.controller.signal.aborted) continue;
 			if (phase(entry) === "adopted" && entry.route.reuse === "exclusive_branch") continue;
-			if (entry.parent !== parent || (parent && match.kind === "inputs")) continue;
+			if (entry.parent !== parent) {
+				// A fork inherits the full checkpoint. Only direct delivery can consume a separately proven delta.
+				if (!delivery || parent || match.kind !== "exact" || entry.route.reuse !== "exclusive_branch" ||
+					candidateBranch(entry)?.commitBase !== "live") continue;
+			}
+			if (parent && match.kind === "inputs") continue;
 			if (match.kind === "inputs" && effect !== undefined && effect !== "observation") continue;
 			const rebuild = match.kind === "inputs" && candidateBranch(entry)?.reconstructionScope === "current_action" &&
 				!entry.resultViews?.has(key.key);

@@ -4,7 +4,7 @@ import { cp, link, mkdtemp, open, readFile, rm, writeFile } from "node:fs/promis
 import path from "node:path";
 import { afterEach, expect, test, vi } from "vitest";
 import { fauxText, fauxAssistantMessage } from "@earendil-works/pi-ai";
-import { createReadTool, createWriteTool } from "@earendil-works/pi-coding-agent";
+import { createEditTool, createReadTool, createWriteTool } from "@earendil-works/pi-coding-agent";
 import { PI_ACTION_SEMANTICS } from "../src/action-semantics.ts";
 import { LocalExecutionSession } from "../src/runtime-engine.ts";
 import type { ExecutionCall } from "../src/execution-session.ts";
@@ -296,6 +296,30 @@ test("authoritative writes seal once, return their settled output and transfer o
 	expect(commit).not.toHaveBeenCalled();
 });
 
+test("independent effects can commit out of order without exposing their pending parent to a reader", async () => {
+	const dir = await directories.create();
+	for (const file of ["a", "b"]) await writeFile(path.join(dir, file), "old\n");
+	const sandbox = new WorkspaceSandboxService();
+	await using f = disposable(systemHost(dir, [createEditTool(dir), createReadTool(dir)], {
+		executionWorlds: [sandbox.createExecutionWorld(), resourceWorld()],
+	}));
+	await f.start();
+	const edit = (path: string) => ({ path, edits: [{ oldText: "old", newText: path }] });
+	for (const name of ["a", "b"])
+		expect(await (await f.preview("edit", edit(name)))?.completion).toMatchObject({ status: "completed" });
+	const readA = { path: "a" };
+	expect(await (await f.preview("read", readA))?.completion).toMatchObject({
+		status: "completed", output: { result: { content: [fauxText("a\n")] } },
+	});
+	await f.execute("edit", edit("b"));
+	expect(f.fallbacks).toEqual([]);
+	expect(await readFile(path.join(dir, "b"), "utf8")).toBe("b\n");
+	expect((await f.execute("read", readA)).content).toEqual([fauxText("old\n")]);
+	await f.execute("edit", edit("a"));
+	expect((await f.execute("read", readA)).content).toEqual([fauxText("a\n")]);
+	expect(f.actors.at(-1)?.settlement.provider).toMatchObject({ origin: "preview" });
+	await f.finish(true);
+});
 test("after reads private writes; only a proved Actor adoption exposes their effects", async () => {
 	const cwd = await directories.create();
 	const readTool = createReadTool(cwd);

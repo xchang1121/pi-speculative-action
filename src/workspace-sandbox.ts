@@ -1599,6 +1599,7 @@ export interface SandboxExecutionDelta {
 	readonly changes: readonly SandboxWorkspaceChange[];
 }
 export interface WorkspaceExecutionSnapshot extends SandboxExecutionDelta {
+	readonly commitBase?: "live";
 	readonly readInputs?: WorldBranch<ToolSettlement> & {
 		readonly inputsOnly: true;
 	};
@@ -2619,6 +2620,10 @@ export interface WorkspaceCheckpoint {
 	readonly pools: readonly ContentChunkPool[];
 	committed: boolean;
 }
+function pendingAncestor(node?: WorkspaceCheckpoint): WorkspaceCheckpoint | undefined {
+	while (node?.committed) node = node.parent;
+	return node;
+}
 // A handed-out checkpoint outlives its branch. Service disposal also closes every pool.
 const retiredWorkspaceCheckpoints = new FinalizationRegistry<() => Promise<void>>((release) => {
 	void release().catch(() => {});
@@ -2856,7 +2861,7 @@ export class WorkspaceSandboxService {
 		)
 			return false;
 		// Uncommitted external or private-mount changes live in a sibling process private branch that another world cannot see.
-		for (let current: WorkspaceCheckpoint | undefined = owned; current && !current.committed; current = current.parent) {
+		for (let current = pendingAncestor(owned); current; current = pendingAncestor(current.parent)) {
 			if (
 				current.changes.some(
 					(change) =>
@@ -3091,9 +3096,9 @@ export class WorkspaceSandboxService {
 							);
 					}
 					return this.commit(snapshot, inputs, undefined, verifyUnderLocks, sourceRoot).then((output) => {
-						// A proven commit anchors future forks in the live workspace, independently of unadopted ancestors.
+						// An independent delta may commit before its ancestors. Forks still need their uncommitted changes.
 						retained.committed = true;
-						retained.parent = undefined;
+						retained.parent = pendingAncestor(retained.parent);
 						if (lifetime.sealed) inputs?.clear();
 						return output;
 					});
@@ -3102,6 +3107,7 @@ export class WorkspaceSandboxService {
 		return {
 			backend,
 			effectFree: !changes.some((change) => !change.validationOnly),
+			...(snapshot.commitBase ? { commitBase: snapshot.commitBase } : {}),
 			checkpoint,
 			output: snapshot.output,
 			validate,
@@ -5213,7 +5219,7 @@ export class WorkspaceSandboxService {
 	private inMemoryAncestorOverlay(parent: WorkspaceCheckpoint, leases: LeaseScope): InMemoryFileOverlay | undefined {
 		const overlay = new Map<string, { readonly content: ContentVersion; readonly mode: number }>();
 		const pools = new Set<ContentChunkPool>();
-		for (let ancestor: WorkspaceCheckpoint | undefined = parent; ancestor && !ancestor.committed; ancestor = ancestor.parent) {
+		for (let ancestor = pendingAncestor(parent); ancestor; ancestor = pendingAncestor(ancestor.parent)) {
 			for (const change of ancestor.changes) {
 				if (change.validationOnly) continue;
 				// Only pure in-place regular-file content updates keep directory listings, symlinks, modes, and existence intact.
@@ -5291,6 +5297,12 @@ export class WorkspaceSandboxService {
 			await using privateReads = workspace ? FilesystemReadView.ambient() : undefined;
 			const view = privateReads ?? source;
 			const changes = new Map<string, SandboxWorkspaceChange>();
+			let inheritedInput = false;
+			const ancestorFile = (key: string) => {
+				const entry = overlay?.get(key);
+				if (entry) inheritedInput = true;
+				return entry;
+			};
 			const lifetime = new RuntimeLifecycleLane();
 			let bytes = 0;
 			let failure:
@@ -5347,7 +5359,7 @@ export class WorkspaceSandboxService {
 				const previous = changes.get(key);
 				if (previous && !isSandboxFileChange(previous)) throw new Error("Workspace file input changed type");
 				// Reuse the preimage until a private write requires reading the new physical state.
-				const inherited = !previous && !workspace ? overlay?.get(key) : undefined;
+				const inherited = !previous && !workspace ? ancestorFile(key) : undefined;
 				if (inherited) {
 					const disk = await view.stat(file).catch(ignoreMissing);
 					if (!disk?.isFile() || disk.nlink > 1n) throw LINKED_INPUT;
@@ -5496,7 +5508,7 @@ export class WorkspaceSandboxService {
 								code: "ENOENT",
 							});
 						const known = changes.get(key)!;
-						if (!workspace && isSandboxFileChange(known) && (!known.validationOnly || overlay?.has(key)))
+						if (!workspace && isSandboxFileChange(known) && (!known.validationOnly || ancestorFile(key)))
 							return {
 								isDirectory: () => false,
 								type: "file",
@@ -5536,7 +5548,7 @@ export class WorkspaceSandboxService {
 						const target = path.resolve(sourceRoot, logical);
 						const key = filesystemPathKey(target);
 						const known = changes.get(key);
-						if ((known && !known.validationOnly) || overlay?.has(key)) return true;
+						if ((known && !known.validationOnly) || ancestorFile(key)) return true;
 						const descendants = ["names", "entries", "tree_entries", "tree_content"].includes(scope);
 						const overlaps = (change: SandboxWorkspaceChange) =>
 							!change.validationOnly &&
@@ -5549,7 +5561,12 @@ export class WorkspaceSandboxService {
 						for (const change of changes.values()) if (overlaps(change)) return true;
 						// An in-memory lineage contains only in-place regular file updates. Exact hits were checked above.
 						if (overlay) {
-							if (descendants) for (const file of overlay.keys()) if (containsFilesystemPath(target, file)) return true;
+							if (descendants) for (const file of overlay.keys()) {
+								if (containsFilesystemPath(target, file)) {
+									inheritedInput = true;
+									return true;
+								}
+							}
 							return false;
 						}
 						for (
@@ -5666,6 +5683,8 @@ export class WorkspaceSandboxService {
 			const delta = workspace ? captured : ownSandboxChanges(captured);
 			const snapshot = {
 				output,
+				// An overlay contains only in-place writes. Unused ancestors affect no other names or metadata.
+				...(overlay && !inheritedInput ? { commitBase: "live" as const } : {}),
 				changes: delta,
 				readInputs,
 				executionMetrics: {},

@@ -271,6 +271,7 @@ function sealEffectTransaction<Output>(
 		...immutableSnapshot({
 			backend: branch.backend,
 			...(branch.effectFree !== undefined ? { effectFree: branch.effectFree } : {}),
+			...(branch.commitBase ? { commitBase: branch.commitBase } : {}),
 			resources: branch.resources,
 			inputResources: shared ? branch.inputResources : undefined,
 			capturedBytes: branch.capturedBytes,
@@ -779,6 +780,8 @@ export type WorldBranch<Output> = WorldOutput<Output> & {
 	readonly operations?: readonly ExecutionOperationBinding[];
 	readonly computationDependencies?: readonly TimelineDependency[];
 	readonly checkpoint?: WorldCheckpoint;
+	/** A complete effect proof against live inputs, independent of any uncommitted checkpoint ancestors. */
+	readonly commitBase?: "live";
 	readonly resources: readonly string[];
 	/** Optional lookup priority hints; neither completeness nor adoption authority. */
 	readonly inputResources?: readonly {
