@@ -380,20 +380,22 @@ export type ProcessCertificateInput = Pick<
 > & {
 	readonly createdAt?: number;
 };
+export function normalizeDependencyCertificate(evidence: DynamicDependencyCertificate): DynamicDependencyCertificate {
+	if (normalizedDependencyCertificates.has(evidence)) return evidence;
+	const dependencyCertificate = deepFreeze({
+		complete: evidence.complete === true,
+		dependencies: normalizeDependencies(evidence.dependencies),
+		taints: [...new Set(evidence.taints)].sort(),
+	});
+	normalizedDependencyCertificates.add(dependencyCertificate);
+	return dependencyCertificate;
+}
 export function sealProcessCertificate(input: ProcessCertificateInput): ProcessProvenanceCertificate {
 	if (normalizedCertificates.has(input)) return input as ProcessProvenanceCertificate;
 	const prototype = normalizePrototype(input.prototype);
 	const producer = normalizeProducerProof(input.producer);
 	normalizedProducers.add(producer);
-	const evidence = input.dependencyCertificate;
-	const dependencyCertificate: DynamicDependencyCertificate = normalizedDependencyCertificates.has(evidence)
-		? evidence
-		: deepFreeze({
-				complete: evidence.complete === true,
-				dependencies: normalizeDependencies(evidence.dependencies),
-				taints: [...new Set(evidence.taints)].sort(),
-			});
-	normalizedDependencyCertificates.add(dependencyCertificate);
+	const dependencyCertificate = normalizeDependencyCertificate(input.dependencyCertificate);
 	const result = normalizedResults.has(input.result) ? input.result : normalizeResult(input.result, prototype);
 	normalizedResults.add(result);
 	// These records are already captured and validated; public key functions still normalize raw callers.

@@ -1912,6 +1912,9 @@ interface HandoffKeys {
 	readonly silentStderrKey?: Sha256Digest;
 	readonly scope?: ExecutionScope;
 }
+function lookupKeys({ key, aliasKey, silentStderrKey }: HandoffKeys) {
+	return [...new Set([key, aliasKey, silentStderrKey].filter((k): k is Sha256Digest => Boolean(k)))];
+}
 interface PendingImage {
 	readonly scope: ExecutionScope;
 	readonly commandKey: string;
@@ -2039,10 +2042,10 @@ export class ProcessHandoffRegistry<Invocation = never> {
 	}
 	private projection(record: HandoffRecord, key: Sha256Digest, alias?: Sha256Digest, silent?: Sha256Digest) {
 		if (record.state.status !== "completed") return;
-		const { result } = record.state;
-		if (record.key === key) return result.candidate;
-		if (alias && record.aliasKey === alias) return result.byteStreamCandidate;
-		if (silent && record.silentStderrKey === silent) return result.silentStderrCandidate;
+		const { candidate, byteStreamCandidate, silentStderrCandidate } = record.state.result;
+		if (record.key === key || candidate.weakKey === alias || candidate.weakKey === silent) return candidate;
+		if (alias && byteStreamCandidate?.weakKey === alias) return byteStreamCandidate;
+		if (silentStderrCandidate?.weakKey === silent) return silentStderrCandidate;
 	}
 	/** Results of `key` this session produced, newest first: what a run of it could still reuse, never an adoption. */
 	results(key: Sha256Digest, scope: ExecutionScope): readonly ProcessProvenanceCertificate[] {
@@ -2201,9 +2204,7 @@ export class ProcessHandoffRegistry<Invocation = never> {
 		let changed = new AbortController();
 		let historyChecked = false;
 		const wake = () => changed.abort();
-		const watchKeys = [
-			...new Set([request.key, request.aliasKey, request.silentStderrKey].filter((k): k is Sha256Digest => Boolean(k))),
-		];
+		const watchKeys = lookupKeys(request);
 		for (const watchKey of watchKeys) {
 			const waiters = this.waiters.get(watchKey) ?? new Set<() => void>();
 			waiters.add(wake);
@@ -2488,18 +2489,15 @@ export class ProcessHandoffRegistry<Invocation = never> {
 			this.account(result, 1);
 			record.state = { status: "completed", result };
 		} else record.state = { status: "retained" };
-		const prevSilentKey = record.silentStderrKey;
-		const rawSilent = result?.silentStderrCandidate?.weakKey;
-		const nextSilent = rawSilent && rawSilent !== record.key && rawSilent !== record.aliasKey ? rawSilent : undefined;
-		if (nextSilent !== prevSilentKey) {
-			if (prevSilentKey) this.unindexKey(prevSilentKey, record);
-			record.silentStderrKey = nextSilent;
-			if (nextSilent) this.indexKey(nextSilent, record);
-		}
+		// Replace provisional output aliases with the keys justified by the sealed result.
+		this.index(record, {
+			key,
+			aliasKey: result?.byteStreamCandidate?.weakKey ?? result?.candidate.weakKey,
+			silentStderrKey: result?.silentStderrCandidate?.weakKey,
+		});
 		this.completedCount++;
 		record.settle();
 		this.wakeRecord(record);
-		if (prevSilentKey && prevSilentKey !== record.silentStderrKey) this.wake(prevSilentKey);
 		this.trim();
 		return true;
 	}
@@ -2535,7 +2533,7 @@ export class ProcessHandoffRegistry<Invocation = never> {
 		const record = {
 			key: undefined as Sha256Digest | undefined,
 			aliasKey: undefined as Sha256Digest | undefined,
-			silentStderrKey: undefined as Sha256Digest | undefined,
+			keys: [] as Sha256Digest[],
 			pending: undefined as { identify: PendingImage["identify"]; remove: () => void } | undefined,
 			completion,
 			executablePath: producer.executablePath,
@@ -2565,13 +2563,16 @@ export class ProcessHandoffRegistry<Invocation = never> {
 		} else this.index(record, request);
 		return record;
 	}
-	private index(record: HandoffRecord, { key, aliasKey, silentStderrKey }: HandoffKeys) {
-		record.key = key;
-		record.aliasKey = aliasKey !== key ? aliasKey : undefined;
-		record.silentStderrKey = silentStderrKey !== key && silentStderrKey !== aliasKey ? silentStderrKey : undefined;
-		this.indexKey(key, record);
-		if (record.aliasKey) this.indexKey(record.aliasKey, record);
-		if (record.silentStderrKey) this.indexKey(record.silentStderrKey, record);
+	private index(record: HandoffRecord, keys: HandoffKeys) {
+		const previous = record.keys;
+		record.key = keys.key;
+		record.aliasKey = keys.aliasKey !== keys.key ? keys.aliasKey : undefined;
+		record.keys = lookupKeys(keys);
+		for (const key of previous) if (!record.keys.includes(key)) {
+			this.unindexKey(key, record);
+			this.wake(key);
+		}
+		for (const key of record.keys) this.indexKey(key, record);
 	}
 	private indexKey(key: Sha256Digest, record: HandoffRecord): void {
 		let set = this.byKey.get(key);
@@ -2597,9 +2598,7 @@ export class ProcessHandoffRegistry<Invocation = never> {
 		for (const waiter of this.waiters.get(key) ?? []) waiter();
 	}
 	private wakeRecord(record: HandoffRecord): void {
-		if (record.key) this.wake(record.key);
-		if (record.aliasKey) this.wake(record.aliasKey);
-		if (record.silentStderrKey) this.wake(record.silentStderrKey);
+		for (const key of record.keys) this.wake(key);
 	}
 	private account(result: HandoffResult, change: 1 | -1) {
 		const shared = this.residentArtifacts.shared(result.artifacts, change);
@@ -2623,9 +2622,7 @@ export class ProcessHandoffRegistry<Invocation = never> {
 		}
 		record.pending?.remove();
 		record.pending = undefined;
-		if (record.key) this.unindexKey(record.key, record);
-		if (record.aliasKey) this.unindexKey(record.aliasKey, record);
-		if (record.silentStderrKey) this.unindexKey(record.silentStderrKey, record);
+		for (const key of record.keys) this.unindexKey(key, record);
 		this.wakeRecord(record);
 	}
 	fits(entries: number, bytes: number) {
