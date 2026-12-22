@@ -22,6 +22,7 @@ static inline unsigned version_bucket(struct pi_domain_record key, unsigned long
 #ifdef PI_BPF_OBJECT
 #include <linux/bpf.h>
 
+#include <asm/ioctls.h>
 #include <asm/prctl.h>
 #include <asm/unistd.h>
 #include <bpf/bpf_core_read.h>
@@ -173,6 +174,7 @@ struct {
 #define PI_SLOT_ASYNC_ONLY 1U
 #define PI_SLOT_ATIME_ONLY 2U
 #define PI_SLOT_BINDING 4U
+#define PI_WATCH_UNKNOWN_IOCTL 2U
 #define PI_WATCH_ATIME_ONLY 128U
 #define LINUX_S_ATIME 1U
 #define PI_DOMAIN_PENDING_DIRS 2U
@@ -2016,10 +2018,13 @@ int truncate_file(unsigned long long *args) {
 }
 static int ioctl_watch(unsigned long long *args) {
   unsigned command = args[1];
-  return command == 0x5401 || command == 0x5405 || command == 0x5413 || command == 0x541b ||
-                 command == 0x5450 || command == 0x5451
-             ? 0
-             : file_watch((void *)args[0], command == FICLONE || command == FICLONERANGE ? 0 : 2);
+  if (command == TCGETS || command == TCGETA || command == TIOCGWINSZ ||
+      command == FIONREAD || command == FIONCLEX || command == FIOCLEX)
+    return 0;
+  /* Track the entire syscall, but a terminal process-group query cannot
+   * leave a pending file mutation after it returns on a redirected fd. */
+  unsigned synchronous = command == TIOCGPGRP || command == FICLONE || command == FICLONERANGE;
+  return file_watch((void *)args[0], synchronous ? 0 : PI_WATCH_UNKNOWN_IOCTL);
 }
 SEC("fentry/security_file_ioctl") int ioctl_file(unsigned long long *args) {
   return ioctl_watch(args);

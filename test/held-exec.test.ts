@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { chmod, link, mkdir, mkdtemp, rename, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -155,6 +156,16 @@ linux.each([1, 1366])("keeps continuous input proof across %s dependencies", { t
 	try {
 		await mkdir(directory, { mode: 0o700 });
 		for (const input of dependencies) await writeFile(input.path, "original");
+		const beforeProbe = fresh();
+		execFileSync("python3", ["-c", [
+			"import errno, os, sys",
+			"with open(sys.argv[1]) as f:",
+			"    try: os.tcgetpgrp(f.fileno())",
+			"    except OSError as e: assert e.errno == errno.ENOTTY",
+			"    else: raise AssertionError('expected a regular file')",
+		].join("\n"), dependencies[0]!.path]);
+		expect(beforeProbe()).toBe(false);
+		expect(fresh()()).toBe(true);
 		await symlink("inputs", path.join(root, "linked"));
 		const linked = fresh(dependencies.map((i) => ({ ...i, path: path.join(root, "linked", path.basename(i.path)) })));
 		const unchanged = fresh();
