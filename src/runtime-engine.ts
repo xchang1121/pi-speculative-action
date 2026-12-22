@@ -251,6 +251,7 @@ interface Entry<Output> {
 	readonly completion: PromiseWithResolvers<Outcome<Output>>;
 	outcome?: Outcome<Output>;
 	retired?: "adopted" | "removed";
+	fulfilled?: boolean;
 	unforkable?: boolean;
 	committing?: boolean;
 	parent?: Entry<Output>;
@@ -539,10 +540,15 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		}
 		this.releaseUnreferenced(entry, retire);
 	}
+	private fulfilled(entry: Entry<Output>) {
+		if (entry.parent || !this.running.has(entry)) return;
+		entry.fulfilled = true;
+		this.releaseUnreferenced(entry);
+	}
 	private releaseUnreferenced(entry: Entry<Output>, retire = false) {
 		if (this.hasActiveLeases(entry, retire)) return;
 		if (this.running.has(entry)) {
-			if (retire || (entry.outcome && !entry.partialOnly) || entry.parent || !this.limits().maxEntries)
+			if (retire || entry.fulfilled || (entry.outcome && !entry.partialOnly) || entry.parent || !this.limits().maxEntries)
 				entry.controller.abort(new ExecutionRetired());
 		} else if (candidateBranch(entry) && phase(entry) === "settled" && !this.isCacheRetained(entry))
 			this.remove(entry);
@@ -882,9 +888,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 										if (entry.controller.signal.aborted) this.finishRunning(entry);
 									});
 								},
-								onRetryAfterDelivery: () => {
-									if (!parent && !entry.handles.size && !entry.pins && !entry.externalRefs) controller.abort(new ExecutionRetired());
-								},
+								onRetryAfterDelivery: parent ? undefined : () => this.fulfilled(entry),
 								onConsumerRefs: (count) => {
 									entry.externalRefs = count;
 									if (count === 0) this.releaseUnreferenced(entry);
@@ -1447,13 +1451,21 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			const includeInputs = needsInputs && route?.separateAuthoritative !== true;
 			const exhausted = new Set<Entry<Output> | string>();
 			const skipped = new Set<Entry<Output>>();
+			const delivered = () => {
+				// Demand is tied to producers seen by this lookup, never a later occupant of the same key.
+				if (key && !signal.aborted) for (const entry of skipped)
+					if (entry.key?.key === key.key) this.fulfilled(entry);
+			};
 			while (!backend && key && this.limits().maxEntries) {
 				signal.throwIfAborted();
 				const seen = new Set(this.pool.lookup(key, false).map(({ entry }) => entry));
 				const selected = await withForegroundPriority(() =>
 					this.select(call, key, signal, { delivery: { exhausted, skipped }, includeInputs }),
 				);
-				if (selected) return selected;
+				if (selected) {
+					delivered();
+					return selected;
+				}
 				const admissions = this.pool.pending(key.key, "result");
 				if (admissions.length) {
 					await waitForCompletion(Promise.all(admissions), signal);
@@ -1524,6 +1536,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 						if (hit) return { output, ...hit };
 					}
 					if (backend && effect !== "observation") this.adoptedHandles.clear();
+					delivered();
 					finalizeNativeInvalidation(true);
 					if (
 						capture &&

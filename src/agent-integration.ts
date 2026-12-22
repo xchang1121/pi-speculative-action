@@ -1134,7 +1134,9 @@ function assembleAgentExecutionHost(
 	) => {
 		predictions.delete(id);
 		const ownerTurn = retiringTurn ?? turns.get(p.turnID)?.turn;
-		if (!ownerTurn || ownerTurn.signal.aborted) releaseRun(id);
+		if (!ownerTurn || ownerTurn.signal.aborted || (settlement.observation === "observed" &&
+			settlement.match.matched && settlement.match.relation.kind === "exact" && !p.after && p.lastDecision <= decision))
+			releaseRun(id);
 		else if (p.lastDecision > p.startDecision)
 			ownerTurn.signal.addEventListener("abort", () => releaseRun(id), { once: true });
 		if (predictionLearning(settlement, served).matched === false) p.refuted?.abort();
@@ -1212,6 +1214,9 @@ function assembleAgentExecutionHost(
 				const occurrence = after ? undefined : opts.occurrence;
 				const run = measured(call, () => session.speculate(call, { after, signal: runSignal, admitSignal: occurrence?.admit.signal }));
 				unreleased.add(run.runID);
+				if (occurrence) void occurrence.observed.promise.then((live) => {
+					if (live?.key === key.key) releaseRun(run.runID);
+				});
 				if (runSignal) {
 					const onCancel = () => releaseRun(run.runID);
 					if (runSignal.aborted) onCancel();

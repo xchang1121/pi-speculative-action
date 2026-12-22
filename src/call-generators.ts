@@ -64,7 +64,7 @@ export class ContinuationWindow {
 			observed = call.run.completion.then(async (done) => {
 				if (call.refuted?.aborted || this.requests.signal.aborted) return;
 				if (done.status !== "completed") {
-					if (done.status !== "cancelled" || done.reason !== "admission_withdrawn" || !call.occurrence) return;
+					if (done.status !== "cancelled" || !call.occurrence?.admit.signal.aborted) return;
 					const live = await call.occurrence.observed.promise;
 					if (live?.key === call.key.key) return { ...call, output: live.output, observation: live.observation };
 					return;

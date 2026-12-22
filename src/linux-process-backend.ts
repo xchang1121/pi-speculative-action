@@ -190,7 +190,7 @@ import type {
 	OrderedEffectEvent,
 	ProcessProducerProof,
 	ProcessProvenanceCertificate,
-	ProcessResultRecord,
+	ProcessCertificateInput,
 	ProvenanceTaint,
 	WorkspaceEffectState,
 } from "./provenance-certificate.ts";
@@ -842,10 +842,6 @@ interface ProcessReservation {
 	readonly commandKey: string;
 	readonly onStage?: (stage: string) => void;
 }
-interface ProvenProcess extends ObservedProcessResult {
-	readonly dependencyCertificate: DynamicDependencyCertificate;
-	readonly wholeCommand: boolean;
-}
 interface ReservedProcess extends ObservedProcessResult, ProcessReservation {
 	readonly output: readonly { readonly fd: 1 | 2; readonly data: Buffer }[];
 }
@@ -853,21 +849,18 @@ type IntervalEffectsProof =
 	| { readonly kind: "proven"; readonly workspace: WorkspaceTransactionDiff; readonly external: Awaited<ReturnType<typeof privateCommits>> }
 	| { readonly kind: "empty" }
 	| { readonly kind: "unproven"; readonly reason: string };
-interface IntervalCertificateCandidate extends ProvenProcess {
-	readonly effects: IntervalEffectsProof;
+interface ProcessPublication {
+	readonly input: ProcessCertificateInput;
+	readonly whole: boolean;
+	readonly effects: Exclude<IntervalEffectsProof, { kind: "unproven" }>;
 	readonly output: readonly BufferedOutput[];
 	readonly computation: TimelineInterval | ((observedAt: number) => TimelineInterval);
 	readonly controlledSocket?: ReturnType<typeof controlledSubcomputeChannel>;
-	/** Final continuity validation executed inside store.withPublication() right before admitProcess(). */
-	readonly validateBeforeAdmit?: () => boolean;
-}
-interface ProcessAdmissionTarget {
-	readonly producer: ProcessProducerProof;
+	readonly validate?: () => boolean;
 	readonly reservation?: ProcessReservation;
-	readonly session?: ActiveSession;
+	readonly task?: ProcessComputation;
 	readonly scope?: ExecutionScope;
-	readonly signal?: AbortSignal;
-	readonly persistCompleted: boolean;
+	readonly signal: AbortSignal;
 }
 /** The live registry and history must query the same projections, including after a wake. */
 function processLookupKeys(prototype: ExecPrototype) {
@@ -1156,7 +1149,7 @@ export class LinuxProcessReuseBackend {
 		const signal = this.publicationController.signal;
 		const ready = Promise.withResolvers<void>();
 		const open = () => ({
-			entries: new Map<Sha256Digest, { commandKey: string; certificate: ProcessProvenanceCertificate }>(),
+			entries: new Map<Sha256Digest, { commandKey: string; certificate: ProcessProvenanceCertificate; confirm?: () => void }>(),
 			artifacts: new ArtifactReadView(this.store.artifacts, { maxStoredBytes: this.store.limits.maxBytes, maxOpenChunks: 0 }),
 		});
 		const group = open();
@@ -1172,15 +1165,18 @@ export class LinuxProcessReuseBackend {
 					const { entries, artifacts } = chunk;
 					if (signal.aborted) break;
 					if (!entries.size) continue;
-					let published = false;
 					await this.store.withPublication(() => this.store.artifacts.runWithCapture(artifacts, async () => {
-						for (const { certificate, commandKey } of entries.values()) {
+						for (const [id, { certificate, commandKey }] of entries) {
 							if (signal.aborted) break;
-							if (this.unstableCommands.has(commandKey)) continue;
-							if (await this.planner.publishCompleted(certificate, accepted).catch(() => false)) published = true;
+							if (this.unstableCommands.has(commandKey) || !(await this.planner.publishCompleted(certificate, accepted).catch(() => false)))
+								entries.delete(id);
 						}
 					}));
-					if (published && !signal.aborted) this.syncHeldExecFilter();
+					if (!signal.aborted && entries.size) {
+						for (const { commandKey, confirm } of entries.values())
+							if (!this.unstableCommands.has(commandKey)) confirm?.();
+						this.syncHeldExecFilter();
+					}
 					await artifacts.dispose();
 					groups.delete(chunk);
 				}
@@ -1194,7 +1190,7 @@ export class LinuxProcessReuseBackend {
 		)).catch(error => this.setError(undefined, `history:${errorMessage(error)}`));
 		return buffer;
 	}
-	private retainCertificate(commandKey: string, certificate: ProcessProvenanceCertificate, source: ArtifactReadView) {
+	private retainCertificate(commandKey: string, certificate: ProcessProvenanceCertificate, confirm?: () => void) {
 		const refs = referencedArtifacts(certificate);
 		const buffer = this.pendingCertificates ??= this.certificateBuffer();
 		let group = buffer.group;
@@ -1220,8 +1216,8 @@ export class LinuxProcessReuseBackend {
 			void old.artifacts.dispose();
 			buffer.release();
 		}
-		group.artifacts.retainCaptured(refs, source);
-		group.entries.set(certificate.id, { commandKey, certificate });
+		group.artifacts.retainCaptured(refs, this.store.artifacts.currentCapture()!);
+		group.entries.set(certificate.id, { commandKey, certificate, confirm });
 		if (!this.handoffs.fits(group.entries.size + 1, bytes)) buffer.release();
 	}
 	private trackReplayedCommandConsumer(commandKey: string, session: ProcessComputation): void {
@@ -1289,7 +1285,36 @@ export class LinuxProcessReuseBackend {
 			scheduling ?? forkedProcessScheduling(await captureProcessScheduling(process.pid)),
 		);
 	}
-	private async appendOutputJournal(journal: OrderedEffectEvent[], events: readonly BufferedOutput[]) {
+	private async processJournal(effects: ProcessPublication["effects"], events: readonly BufferedOutput[]) {
+		const journal: OrderedEffectEvent[] = [];
+		if (effects.kind === "proven") {
+			for (const { logicalPath, change } of [
+				...effects.workspace.effects,
+				...effects.external.changes.map((change) => ({ logicalPath: slash(change.target), change })),
+			]) {
+				const state = async (side: "before" | "after"): Promise<WorkspaceEffectState> => {
+					if (change.kind === "directory")
+						return change[side] ? { kind: "directory", ...directoryState(change[side]!) } : { kind: "absent" };
+					if (change.kind === "symlink")
+						return change[side]
+							? { kind: "symlink", target: change[side]!.target, targetDigest: change[side]!.targetDigest }
+							: { kind: "absent" };
+					const content = change[side];
+					const mode = change[side === "before" ? "beforeMode" : "afterMode"];
+					if (content === undefined) return { kind: "absent" };
+					if (mode === undefined) throw new Error("transaction file mode is unavailable");
+					return {
+						kind: "file", data: await publishContent(content, this.store), mode,
+						...(side === "after" && change.afterModified ? { modified: change.afterModified } : {}),
+					};
+				};
+				journal.push({
+					sequence: journal.length, kind: "workspace", path: logicalPath,
+					before: await state("before"), after: await state("after"),
+					...(change.kind !== "directory" && change.kind !== "symlink" ? projectFileMutation(change) : {}),
+				});
+			}
+		}
 		for (const event of events)
 			journal.push({
 				sequence: journal.length,
@@ -1297,9 +1322,10 @@ export class LinuxProcessReuseBackend {
 				fd: event.fd,
 				data: await this.store.artifacts.put(event.data),
 			});
+		return journal;
 	}
 	private projectedCertificate(
-		input: import("./provenance-certificate.ts").ProcessCertificateInput,
+		input: ProcessCertificateInput,
 		kind: "byteStream" | "silentStderr",
 		allowByteStream = true,
 	) {
@@ -1873,10 +1899,13 @@ export class LinuxProcessReuseBackend {
 						ephemeralPaths?: ReadonlySet<string>; replayed: readonly ReplayedActorChild[];
 					};
 					const intervals: Interval[] = [];
-					const admissible = ({ work, observation, effects, whole }: Interval) => {
+					type Eligible = Interval & { effects: ProcessPublication["effects"] };
+					const admissible = (item: Interval): item is Eligible => {
+						const { work, observation, effects, whole } = item;
 						const fail = (reason: string) => {
 							this.setError(undefined, `actor_${whole ? "command" : "child"}_unpublished:${reason}`, "tainted");
-							return withdraw(work);
+							withdraw(work);
+							return false;
 						};
 						if (effects.kind === "unproven") return fail(effects.reason);
 						const blockingTaints = observation.taints.filter((t) => !acceptedReplayTaints().includes(t));
@@ -1896,9 +1925,8 @@ export class LinuxProcessReuseBackend {
 						}
 					};
 					const sealNative = async ({
-						prototype: childProto, observation, exit, computation, effects, whole, ephemeralPaths, replayed: extraReplayed,
-					}: Interval): Promise<IntervalCertificateCandidate | undefined> => {
-						const tag = whole ? "command" : "child";
+						prototype, observation, exit, computation, effects, whole, ephemeralPaths, replayed: extraReplayed, work,
+					}: Eligible): Promise<ProcessPublication | undefined> => {
 						const evidence = await captureDependencies(
 							{ kind: "native", cache, proof: evidenceProof, ephemeralPaths, signal: publishSignal },
 							[observation],
@@ -1906,19 +1934,17 @@ export class LinuxProcessReuseBackend {
 								complete: true, dependencies: child.dependencies, taints: child.taints,
 							})),
 						);
-						const dependencyCertificate: DynamicDependencyCertificate = {
-							complete: evidence.complete, dependencies: evidence.dependencies, taints: evidence.taints,
-						};
-						const observedProcessMs = computation.completedAt - computation.startedAt;
-						if (!evidence.validateProof || !isObservationReplayable(childProto, dependencyCertificate, observation, observedProcessMs, exit)) {
+						const input = replayableInput(ACTOR_PRODUCER, prototype, evidence, observation, computation.completedAt - computation.startedAt, exit);
+						if (!evidence.validateProof || !input) {
+							const tag = whole ? "command" : "child";
 							const late = [...evidence.taints.filter((t) => !acceptedReplayTaints().includes(t)), ...evidence.incompleteReasons];
 							if (late.length) this.setError(undefined, `actor_${tag}_unpublished:${late.join(",")}`, "tainted");
 							return undefined;
 						}
 						return {
-							prototype: childProto, observation, exit, observedProcessMs, dependencyCertificate,
-							wholeCommand: whole, effects, output: observation.output ?? [], computation,
-							controlledSocket: channel, validateBeforeAdmit: evidence.validateProof,
+							input, whole, effects, output: observation.output ?? [], computation, signal: publishSignal, scope: actorScope,
+							reservation: work && this.handoffs.identify(work), validate: evidence.validateProof,
+							controlledSocket: observation.controlledSocketUsed ? channel : undefined,
 						};
 					};
 					if (children.length && !publishSignal.aborted) {
@@ -2004,17 +2030,8 @@ export class LinuxProcessReuseBackend {
 						view, deniedPaths: sensitivePaths(this.options.storeRoot, this.options.deniedPaths),
 						files: workspaceFiles, entries: new Map(), probed: new Map(),
 					};
-					const persistCompleted = speculativeConfig().processReuse.persistCompletedCertificates;
 					const entries = await mapFilesystem(eligible, item =>
-						prepare(item.work, item.whole ? "whole" : "child", async () => {
-							const candidate = await sealNative(item);
-							if (!candidate) return;
-							const reservation = item.work && this.handoffs.identify(item.work);
-							return {
-								candidate,
-								target: { producer: ACTOR_PRODUCER, scope: actorScope, signal: publishSignal, persistCompleted, reservation },
-							};
-						}), publishSignal);
+						prepare(item.work, item.whole ? "whole" : "child", () => sealNative(item)), publishSignal);
 					// Deliver or release every process before publishing unrelated file inputs.
 					try {
 						await yieldToForeground();
@@ -4323,9 +4340,9 @@ export class LinuxProcessReuseBackend {
 										(child.outputEndpoints === undefined ||
 											child.outputEndpoints.some((ep) => ep !== "/dev/null" && domain!.endpoints.includes(ep))),
 								) ?? false);
-							const transferable =
-								!outputOnlyIncomplete &&
-								isObservationReplayable(observedPrototype, dependencyCertificate!, observation, observedProcessMs, exit);
+							const input = outputOnlyIncomplete ? undefined :
+								replayableInput(session.nestedProducer, observedPrototype, dependencyCertificate, observation, observedProcessMs, exit);
+							const transferable = !!input;
 							const publishable = transferable && !replayedDescendant;
 							const ownsProof = () => !sealSignal.aborted && (!session.signal.aborted || publishable);
 							if (!ownsProof()) throw new Error("aborted");
@@ -4387,17 +4404,11 @@ export class LinuxProcessReuseBackend {
 							if (publishable) {
 								stage = "artifacts";
 								await this.publishIntervalCertificates([{
-									candidate: {
-										prototype: observedPrototype, dependencyCertificate,
-										effects: { kind: "proven", workspace: effects!, external }, output: outcome.output,
-										exit, observation, observedProcessMs, wholeCommand: false, computation: account,
-										controlledSocket: channel, validateBeforeAdmit: ownsProof,
-									},
-									target: {
-										producer: session.nestedProducer, session,
-										reservation: { weakKey, work, commandKey, onStage: (next) => { stage = next; } },
-										persistCompleted: speculativeConfig().processReuse.persistCompletedCertificates,
-									},
+									input, whole: false, output: outcome.output, computation: account,
+									effects: { kind: "proven", workspace: effects!, external },
+									task: session.task, signal: session.task.publication, validate: ownsProof,
+									controlledSocket: observation.controlledSocketUsed ? channel : undefined,
+									reservation: { weakKey, work, commandKey, onStage: (next) => { stage = next; } },
 								}]);
 							} else {
 								account(performance.now());
@@ -4490,121 +4501,56 @@ export class LinuxProcessReuseBackend {
 			domain?.pid,
 		);
 	}
-	private async publishIntervalCertificates(
-		entries: readonly {
-			readonly candidate: IntervalCertificateCandidate;
-			readonly target: ProcessAdmissionTarget;
-		}[],
-	): Promise<boolean> {
-		if (!entries.length) return false;
-		let publishedAny = false;
-		const publication = this.publicationController.signal;
-		await this.store.withPublication(async () => {
-			for (const { candidate, target } of entries) {
-				const generation = target.signal ?? target.session?.task.publication ?? publication;
-				const { effects, output, controlledSocket, validateBeforeAdmit } = candidate;
-				if (effects.kind === "unproven") {
-					if (target.reservation) this.handoffs.complete(target.reservation.weakKey, target.reservation.work);
-					continue;
-				}
-				const journal: OrderedEffectEvent[] = [];
-				if (effects.kind === "proven") {
-					for (const { logicalPath, change } of [
-						...effects.workspace.effects,
-						...effects.external.changes.map((change) => ({ logicalPath: slash(change.target), change })),
-					]) {
-						const state = async (side: "before" | "after"): Promise<WorkspaceEffectState> => {
-							if (change.kind === "directory")
-								return change[side] ? { kind: "directory", ...directoryState(change[side]!) } : { kind: "absent" };
-							if (change.kind === "symlink")
-								return change[side]
-									? { kind: "symlink", target: change[side]!.target, targetDigest: change[side]!.targetDigest }
-									: { kind: "absent" };
-							const content = change[side];
-							const mode = change[side === "before" ? "beforeMode" : "afterMode"];
-							if (content === undefined) return { kind: "absent" };
-							if (mode === undefined) throw new Error("transaction file mode is unavailable");
-							return {
-								kind: "file", data: await publishContent(content, this.store), mode,
-								...(side === "after" && change.afterModified ? { modified: change.afterModified } : {}),
-							};
-						};
-						journal.push({
-							sequence: journal.length, kind: "workspace", path: logicalPath,
-							before: await state("before"), after: await state("after"),
-							...(change.kind !== "directory" && change.kind !== "symlink" ? projectFileMutation(change) : {}),
-						});
-					}
-				}
-				await this.appendOutputJournal(journal, output);
-				const observedAt = performance.now();
-				if (controlledSocket && candidate.observation.controlledSocketUsed) await controlledSocket.validate();
-				if (generation.aborted || (validateBeforeAdmit && !validateBeforeAdmit())) {
-					if (target.reservation) this.handoffs.complete(target.reservation.weakKey, target.reservation.work);
-					continue;
-				}
-				const computation = typeof candidate.computation === "function" ? candidate.computation(observedAt) : candidate.computation;
-				if (await this.admitProcess(candidate, journal, computation, target, generation)) publishedAny = true;
+	private async publishIntervalCertificates(entries: readonly ProcessPublication[]) {
+		let published = false;
+		for (const entry of entries) {
+			const { reservation, signal, input, task, whole } = entry;
+			const decline = () => { if (reservation) this.handoffs.complete(reservation.weakKey, reservation.work); };
+			if (signal.aborted) {
+				decline();
+				continue;
 			}
-		}, entries.every(({ target }) => target.reservation));
-		if (publishedAny) this.syncHeldExecFilter();
-		return publishedAny;
-	}
-	/** Proof construction ends here. Live reservations and post-execution observations share one sealed result. */
-	private async admitProcess(
-		item: ProvenProcess,
-		journal: OrderedEffectEvent[],
-		computation: TimelineInterval,
-		target: ProcessAdmissionTarget,
-	generation: AbortSignal,
-	): Promise<boolean> {
-		const { prototype, observation, dependencyCertificate, exit, observedProcessMs, wholeCommand } = item;
-		const { reservation, session } = target;
-		const commandKey = reservation?.commandKey ?? processCommandKey(prototype.executablePath, prototype.argvDigest);
-		const sealed = sealProcessCertificate({
-			prototype,
-			producer: target.producer,
-			dependencyCertificate,
-			result: {
-				replayProfile: "buffered_noninteractive",
-				streamMetadataObserved: observation.streamMetadataObserved,
-				...(observation.outputStatusFlags ? { outputStatusFlags: observation.outputStatusFlags } : {}),
-				observedProcessMs, journal, exit, computation: TimelineInterval.serialize(computation),
-			},
-		});
-		if (!this.recordObservedStability(commandKey, sealed)) {
-			if (reservation) this.handoffs.complete(reservation.weakKey, reservation.work);
-			return false;
+			// Capture exactly one interval at a time. A large sibling cannot exhaust a shared capture.
+			await this.store.withPublication(async () => {
+				const journal = await this.processJournal(entry.effects, entry.output);
+				const observedAt = performance.now();
+				if (entry.controlledSocket) await entry.controlledSocket.validate();
+				if (signal.aborted || (entry.validate && !entry.validate())) return decline();
+				const computation = typeof entry.computation === "function" ? entry.computation(observedAt) : entry.computation;
+				const { prototype } = input;
+				const commandKey = reservation?.commandKey ?? processCommandKey(prototype.executablePath, prototype.argvDigest);
+				const sealed = sealProcessCertificate({
+					...input, result: { ...input.result, journal, computation: TimelineInterval.serialize(computation) },
+				});
+				if (!this.recordObservedStability(commandKey, sealed)) return decline();
+					const project = Boolean(task) || !whole;
+					const bytes = this.projectedCertificate(sealed, "byteStream", project);
+					const silent = this.projectedCertificate(sealed, "silentStderr", project);
+					reservation?.onStage?.("handoff_registration");
+					const admitted = await this.handoffs.admitCompleted({
+						key: reservation?.weakKey ?? sealed.weakKey,
+						handoff: reservation?.work,
+						executablePath: prototype.executablePath,
+						scope: entry.scope, signal,
+						input: sealed, sealed, computation, commandKey,
+						aliasKey: bytes?.weakKey, silentStderrKey: silent?.weakKey,
+						byteStreamCandidate: bytes, silentStderrCandidate: silent,
+					});
+					if (signal.aborted) return;
+					if (this.unstableCommands.has(commandKey)) return this.handoffs.retireCommand(commandKey);
+					const metric = whole ? "wholeCommandPublished" : "published";
+					if (admitted) {
+						this.add(task, metric);
+						published = true;
+					}
+					if (speculativeConfig().processReuse.persistCompletedCertificates) {
+						// Count a disk-only result on acknowledgement, without retaining the execution.
+						const confirm = admitted ? undefined : this.add.bind(this, task && { metrics: task.metrics }, metric, 1, this.sharedMetrics(task));
+						this.retainCertificate(commandKey, silent ?? bytes ?? sealed, confirm);
+					}
+				}, true);
 		}
-		// Never expand byteStream/silentStderr projection for native wholeCommand solely because a reservation is attached.
-		const project = Boolean(session) || !wholeCommand;
-		const bytes = this.projectedCertificate(sealed, "byteStream", project);
-		const silent = this.projectedCertificate(sealed, "silentStderr", project);
-		reservation?.onStage?.("handoff_registration");
-		const admitted = await this.handoffs.admitCompleted({
-			key: reservation?.weakKey ?? sealed.weakKey,
-			handoff: reservation?.work,
-			executablePath: prototype.executablePath,
-			scope: target.scope, signal: generation,
-			input: sealed, sealed, computation, commandKey,
-			aliasKey: bytes?.weakKey, silentStderrKey: silent?.weakKey,
-			byteStreamCandidate: bytes, silentStderrCandidate: silent,
-		});
-		if (generation.aborted) return false;
-		if (this.unstableCommands.has(commandKey)) {
-			this.handoffs.retireCommand(commandKey);
-			return false;
-		}
-		const certificate = silent ?? bytes ?? sealed;
-		const metric = wholeCommand ? "wholeCommandPublished" : "published";
-		let published = admitted;
-		if (target.persistCompleted) {
-			const source = this.store.artifacts.currentCapture();
-			if (source) this.retainCertificate(commandKey, certificate, source);
-			else published = (await this.planner.publishCompleted(certificate, acceptedReplayTaints())) || admitted;
-		}
-		if (published) this.add(session?.task, metric);
-		return published;
+		if (published) this.syncHeldExecFilter();
 	}
 	private async sealSessionEvidence(session: ActiveSession): Promise<SandboxWorkspaceChange[]> {
 		const pendingOutlet = session.sealing.pendingOutlet;
@@ -4676,34 +4622,15 @@ export class LinuxProcessReuseBackend {
 				session.task.topLevelEvidence = dependencyCertificate;
 				session.task.dependencyOrigins = evidence.dependencyOrigins;
 				if (pendingOutlet && session.sealing.executions === 1) {
-					const transferable = isObservationReplayable(
-						pendingOutlet.prototype,
-						dependencyCertificate,
-						pendingOutlet.observation,
-						pendingOutlet.observedProcessMs,
-						pendingOutlet.exit,
-					);
-					if (evidence.taints.length && !session.task.metrics.lastError) {
-						this.setError(session.task, `tainted:${evidence.taints.join(",")}`);
-					}
-					if (transferable) {
-						await this.publishIntervalCertificates([{
-							candidate: {
-								prototype: pendingOutlet.prototype, observation: pendingOutlet.observation,
-								exit: pendingOutlet.exit, observedProcessMs: pendingOutlet.observedProcessMs,
-								dependencyCertificate, effects: { kind: "proven", workspace: effects, external },
-								output: pendingOutlet.output, computation: pendingOutlet.computation, wholeCommand: true,
-							},
-							target: {
-								producer: session.producer, session,
-								reservation: {
-									weakKey: pendingOutlet.weakKey, work: pendingOutlet.work,
-									commandKey: pendingOutlet.commandKey, onStage: pendingOutlet.onStage,
-								},
-								persistCompleted: speculativeConfig().processReuse.persistCompletedCertificates,
-							},
-						}]);
-					}
+					const input = replayableInput(session.producer, pendingOutlet.prototype, dependencyCertificate,
+						pendingOutlet.observation, pendingOutlet.observedProcessMs, pendingOutlet.exit);
+					if (evidence.taints.length && !session.task.metrics.lastError)
+						this.setError(session.task, "tainted:" + evidence.taints.join(","));
+					if (input) await this.publishIntervalCertificates([{
+						input, whole: true, output: pendingOutlet.output, computation: pendingOutlet.computation,
+						effects: { kind: "proven", workspace: effects, external },
+						task: session.task, signal: session.task.publication, reservation: pendingOutlet,
+					}]);
 				}
 			} catch (error) {
 				markSessionUnadoptable(session.task, `top_seal:${errorMessage(error)}`);
@@ -5257,11 +5184,14 @@ export class LinuxProcessReuseBackend {
 			await settle?.(false);
 		}
 	}
-	private add(session: ProcessComputation | undefined, metric: CountedReuseMetric, value = 1): void {
-		if (session) this.counters[metric] += value;
+	private sharedMetrics(session?: Pick<ProcessComputation, "metrics">) {
+		if (session) return this.counters;
+		const observation = this.observations.getStore();
+		return observation && !observation.closed ? observation.metrics : null;
+	}
+	private add(session: Pick<ProcessComputation, "metrics"> | undefined, metric: CountedReuseMetric, value = 1, shared = this.sharedMetrics(session)): void {
 		(session?.metrics ?? this.actorCounters)[metric] += value;
-		const observation = !session && this.observations.getStore();
-		if (observation && !observation.closed) observation.metrics[metric] += value;
+		if (shared) shared[metric] += value;
 	}
 	private recordHit(
 		session: ProcessComputation | undefined,
@@ -7328,28 +7258,23 @@ function recordExecutionComputation(
 	recordProcessDependency(session.task, ownedDependency(computation), pid);
 	return computation;
 }
-function isObservationReplayable(
+function replayableInput(
+	producer: ProcessProducerProof,
 	prototype: ExecPrototype,
-	dependencyCertificate: DynamicDependencyCertificate,
-	observation: Pick<ExecutionObservation, "streamMetadataObserved" | "outputStatusFlags">,
+	{ complete, dependencies, taints }: DynamicDependencyCertificate,
+	observation: ExecutionObservation,
 	observedProcessMs: number,
-	exit: ProcessResultRecord["exit"],
-): boolean {
-	return certificateReplayable(
-		{
-			prototype,
-			dependencyCertificate,
-			result: {
-				replayProfile: "buffered_noninteractive",
-				streamMetadataObserved: observation.streamMetadataObserved,
-				...(observation.outputStatusFlags ? { outputStatusFlags: observation.outputStatusFlags } : {}),
-				observedProcessMs,
-				journal: [],
-				exit,
-			},
+	exit: ExitOutcome,
+): ProcessCertificateInput | undefined {
+	const input: ProcessCertificateInput = {
+		producer, prototype, dependencyCertificate: { complete, dependencies, taints },
+		result: {
+			replayProfile: "buffered_noninteractive", streamMetadataObserved: observation.streamMetadataObserved,
+			...(observation.outputStatusFlags ? { outputStatusFlags: observation.outputStatusFlags } : {}),
+			observedProcessMs, journal: [], exit,
 		},
-		acceptedReplayTaints(),
-	);
+	};
+	return certificateReplayable(input, acceptedReplayTaints()) ? input : undefined;
 }
 function captureSessionInterval(session: ActiveSession): Promise<WorkspaceTransactionDelta> {
 	return (session.sealing.capture ??= Promise.resolve(session.sealing.transaction)
