@@ -1878,7 +1878,7 @@ type HandoffResult = {
 	readonly computation: TimelineInterval;
 };
 type HandoffState =
-	| { readonly status: "running"; advance?: () => Promise<boolean>; transfer?: (id: string) => void }
+	| { readonly status: "running"; advance?: () => Promise<boolean>; readonly transfer?: (id: string) => void }
 	| { readonly status: "completed"; readonly result: HandoffResult }
 	| { readonly status: "retained" };
 type HandoffRecord = ReturnType<ProcessHandoffRegistry["reserve"]>;
@@ -1923,6 +1923,7 @@ interface ProcessProducer {
 	readonly commandKey?: string;
 	readonly projectOutputs?: boolean;
 	readonly advance?: ProcessHandoff["advance"];
+	readonly transfer?: (callID: string) => void;
 }
 interface AcquireOptions<Plan> extends HandoffKeys {
 	readonly commandKey?: string;
@@ -2459,11 +2460,10 @@ export class ProcessHandoffRegistry<Invocation = never> {
 		if (handoff) throw new Error("process handoff has no complete owned result");
 		return false;
 	}
-	/** Transfer demand only between exact launched roots. A projection cannot replace its producer. */
-	launched(work: ProcessHandoff, transfer?: (id: string) => void) {
+	/** A launched replacement takes one exact demand, even if the earlier owner is still preparing. */
+	launched(work: ProcessHandoff) {
 		const record = this.executions.get(work);
 		if (!record?.key || record.state.status !== "running") return;
-		record.state.transfer = transfer;
 		if (!record.scope?.callID) return;
 		for (const prior of this.byKey.get(record.key) ?? []) {
 			if (prior === record) break;
@@ -2544,7 +2544,7 @@ export class ProcessHandoffRegistry<Invocation = never> {
 			ownership: producer.ownership,
 			settle,
 			startedAt: performance.now(),
-			state: { status: "running" } as HandoffState,
+			state: { status: "running", transfer: producer.transfer } as HandoffState,
 			controller,
 			signal: controller.signal as AbortSignal,
 			delivered: false,

@@ -878,7 +878,7 @@ interface ProcessConsumer {
 	readonly computation?: ProcessComputation;
 	readonly parentProof?: ReturnType<typeof executionDomainProof>;
 	readonly validationCache?: SharedValidationCache;
-	readonly delivery: "ready" | { boostedWait: () => boolean; onRetryAfterDelivery?: () => void };
+	readonly delivery: "ready" | { boostedWait: () => boolean; onRetryAfterDelivery?: (callID?: string) => void };
 	readonly producer?: Pick<ProcessHandoff, "ownership" | "advance">;
 }
 interface ObservedImage {
@@ -2845,7 +2845,6 @@ export class LinuxProcessReuseBackend {
 				hostSince: undefined as bigint | undefined,
 			},
 			onRetryAfterDelivery: input.onRetryAfterDelivery,
-			onProcessTransfer: input.onProcessTransfer,
 			onProcessTiming: input.onProcessTiming,
 			reserved: prepared?.reservation,
 			token,
@@ -3427,6 +3426,7 @@ export class LinuxProcessReuseBackend {
 					signal.throwIfAborted();
 					const work = this.handoffs.begin({ ...keys, key: weakKey, scope: session.task.scope }, {
 						ownership: session.task.ownership, executablePath: keys.executablePath, commandKey,
+						transfer: outlet ? session.onRetryAfterDelivery : undefined,
 					});
 					lookup = { kind: "work", work, joined: lookup.joined };
 				}
@@ -3912,10 +3912,7 @@ export class LinuxProcessReuseBackend {
 									() =>
 										runSpawn(launchArgv!, {
 											held: true,
-											onSpawn: (child) => {
-												if (outlet) child.once("spawn", () => this.handoffs.launched(work, session.onProcessTransfer));
-												root.pid = rootPid = child.pid;
-											},
+											onSpawn: (child) => { root.pid = rootPid = child.pid; },
 											onOutputEndpoints: (endpoints) => {
 												session.outputs.nested.add((outputEndpoints = endpoints));
 												session.outputs.topLevel = endpoints;
@@ -4551,7 +4548,7 @@ export class LinuxProcessReuseBackend {
 			...(delivery === "ready" ? { join: false } : { ...delivery, join: () => !this.unstableCommands.has(commandKey) }),
 			producer: consumer.producer
 				? { ...consumer.producer, executablePath, commandKey, projectOutputs: false }
-				: owner && { ownership: owner.ownership, executablePath, commandKey },
+				: owner && { ownership: owner.ownership, executablePath, commandKey, transfer: delivery === "ready" ? undefined : delivery.onRetryAfterDelivery },
 			lookup: (...entries) => this.plan(keys, consumer, ...entries),
 		});
 	}

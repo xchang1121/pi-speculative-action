@@ -887,8 +887,8 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 										if (entry.controller.signal.aborted) this.finishRunning(entry);
 									});
 								},
-								onRetryAfterDelivery: parent ? undefined : () => this.fulfilled(entry),
-								onProcessTransfer: parent ? undefined : (callID) => {
+								onRetryAfterDelivery: parent ? undefined : (callID) => {
+									if (callID === undefined) return this.fulfilled(entry);
 									for (const handle of entry.handles) {
 										if (handle.occurrence?.id !== callID || !handle.occurrence.admission.aborted) continue;
 										this.fulfilled(entry);

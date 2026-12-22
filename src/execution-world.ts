@@ -758,10 +758,8 @@ export interface ExecutionResourceContext {
 	) => void;
 	/** Optional lifecycle hook: resolves once an aborted execution domain is confirmed empty of live processes. */
 	readonly onExternalReleased?: (released: Promise<void>) => void;
-	/** Called before starting duplicate work after a joined computation served its request without a reusable result. */
-	readonly onRetryAfterDelivery?: () => void;
-	/** A second physical launch took over one caller's demand for this process. */
-	readonly onProcessTransfer?: (callID: string) => void;
+	/** Another execution served this request, or took over the indicated occurrence. */
+	readonly onRetryAfterDelivery?: (callID?: string) => void;
 	/** Optional lifecycle hook: reports active external sub-computation consumer count on this branch. */
 	readonly onConsumerRefs?: (count: number) => void;
 	/** Optional lifecycle hook: reports actual OS process start and exit timestamps (excluding sealing). */
