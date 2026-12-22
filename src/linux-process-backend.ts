@@ -4482,7 +4482,7 @@ export class LinuxProcessReuseBackend {
 						const confirm = admitted ? undefined : this.add.bind(this, task && { metrics: task.metrics }, metric, 1, this.sharedMetrics(task));
 						this.retainCertificate(commandKey, silent ?? bytes ?? sealed, confirm);
 					}
-				}, true);
+				}, true, this.handoffs.residentArtifacts);
 		}
 		if (published) this.syncHeldExecFilter();
 	}

@@ -50,7 +50,7 @@ import {
 	sealProcessCertificate,
 } from "./provenance-certificate.ts";
 import type { ArtifactSource, VerifiedArtifactClosure } from "./reuse-store.ts";
-import { ProvenanceCertificateStore } from "./reuse-store.ts";
+import { ArtifactReadView, ProvenanceCertificateStore } from "./reuse-store.ts";
 import { LeaseScope, RuntimeLifecycleLane, waitForCompletion } from "./runtime-lifecycle.ts";
 import { TimelineInterval } from "./task-timing.ts";
 import { directoryEntriesDigest } from "./workspace-sandbox.ts";
@@ -1951,6 +1951,7 @@ export class ProcessHandoffRegistry<Invocation = never> {
 	private readonly store: ProvenanceCertificateStore;
 	private maxCompleted: number;
 	private maxRetainedBytes: number;
+	readonly residentArtifacts = ArtifactReadView.residentPool();
 	private retainedBytes = 0;
 	private storedBytes = 0;
 	private completedCount = 0;
@@ -2434,7 +2435,7 @@ export class ProcessHandoffRegistry<Invocation = never> {
 		});
 		const metadata = Buffer.byteLength(JSON.stringify(candidate));
 		if (metadata > this.maxRetainedBytes) return decline();
-		const artifacts = await this.store.loadArtifacts(referencedArtifacts(candidate), signal, source);
+		const artifacts = await this.store.loadArtifacts(referencedArtifacts(candidate), signal, source, this.residentArtifacts);
 		if (!artifacts) return decline();
 		const bytes = metadata + artifacts.memoryBytes;
 		if (bytes > this.maxRetainedBytes || this.lifetime.sealed || signal?.aborted) {
@@ -2484,8 +2485,7 @@ export class ProcessHandoffRegistry<Invocation = never> {
 			return true;
 		}
 		if (result) {
-			this.retainedBytes += result.bytes;
-			this.storedBytes += result.artifacts.bytes;
+			this.account(result, 1);
 			record.state = { status: "completed", result };
 		} else record.state = { status: "retained" };
 		const prevSilentKey = record.silentStderrKey;
@@ -2601,6 +2601,11 @@ export class ProcessHandoffRegistry<Invocation = never> {
 		if (record.aliasKey) this.wake(record.aliasKey);
 		if (record.silentStderrKey) this.wake(record.silentStderrKey);
 	}
+	private account(result: HandoffResult, change: 1 | -1) {
+		const shared = this.residentArtifacts.shared(result.artifacts, change);
+		this.retainedBytes += change * (result.bytes - shared.memory);
+		this.storedBytes += change * (result.artifacts.bytes - shared.storage);
+	}
 	private remove(record: HandoffRecord): void {
 		if (!this.executions.delete(record)) return;
 		const { state } = record;
@@ -2608,8 +2613,7 @@ export class ProcessHandoffRegistry<Invocation = never> {
 		if (state.status === "running") record.settle();
 		else this.completedCount--;
 		if (state.status === "completed") {
-			this.retainedBytes -= state.result.bytes;
-			this.storedBytes -= state.result.artifacts.bytes;
+			this.account(state.result, -1);
 			void this.lifetime.release(state.result.artifacts);
 		}
 		if (record.binding) {

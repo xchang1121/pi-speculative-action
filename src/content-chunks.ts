@@ -201,21 +201,14 @@ export class ContentChunkPool {
 		if (remaining !== 0) throw new Error("chunked content size mismatch");
 	}
 	read(manifest: ChunkedContentManifest, maxBytes?: number, offset = 0): Promise<Buffer> {
-		const direct = this.readDirect(manifest);
-		if (direct) {
-			if (!isSafeCount(offset) || (maxBytes !== undefined && !isSafeCount(maxBytes)))
-				return Promise.reject(new Error("invalid content read budget"));
-			const size = Math.min(Math.max(0, manifest.size - offset), maxBytes ?? manifest.size);
-			if (size > this.limits.maxReadBytes)
-				return Promise.reject(new Error("content read budget exceeded; request a bounded prefix"));
-			return Promise.resolve(Buffer.from(direct.subarray(offset, offset + size)));
-		}
 		return this.lifetime.admit(async () => {
 			if (!isSafeCount(offset) || (maxBytes !== undefined && !isSafeCount(maxBytes)))
 				throw new Error("invalid content read budget");
 			const size = Math.min(Math.max(0, manifest.size - offset), maxBytes ?? manifest.size);
 			if (size > this.limits.maxReadBytes)
 				throw new Error("content read budget exceeded; request a bounded prefix");
+			const only = manifest.chunks.length === 1 && manifest.chunks[0];
+			if (only && size) return this.artifacts.readRange(only, offset, size);
 			const result = Buffer.allocUnsafe(size);
 			const chunkBytes = contentBlockBytes(manifest);
 			for (let copied = 0; copied < size;) {

@@ -142,21 +142,20 @@ interface CachedArtifactValue {
 	readonly inMemory?: boolean;
 	owners: number;
 }
+function releaseArtifact(value: CachedArtifactValue) {
+	return --value.owners ? undefined : value.object?.dispose();
+}
 interface VerifiedCachedArtifact {
 	readonly value: CachedArtifactValue;
 	readonly stat: BigIntStats;
 	readonly takenAtMs: number;
 	readonly realPath: string;
 }
+const persistCaptured = Symbol("persistCaptured");
 /** Immutable effects; use store.artifacts to participate in a shared store's publication and retention lifecycle. */
 export class ArtifactCAS {
 	readonly root: string;
-	private readonly publish: (
-		target: string,
-		bytes: Uint8Array,
-		reservedRoot?: string,
-		readView?: FilesystemReadView,
-	) => Promise<boolean>;
+	private readonly publish: typeof publishImmutable;
 	private readonly readers = new Set<ArtifactReadView>();
 	private readonly capture = new AsyncLocalStorage<ArtifactReadView>();
 	private readonly inflightPuts = new Map<string, Promise<ArtifactReference>>();
@@ -165,15 +164,13 @@ export class ArtifactCAS {
 	private cachedDescriptors = 0;
 	constructor(
 		root: string,
-		publish: (
-			target: string,
-			bytes: Uint8Array,
-			reservedRoot?: string,
-			readView?: FilesystemReadView,
-		) => Promise<boolean> = publishImmutable,
+		publish: typeof publishImmutable | { [persistCaptured]: typeof publishImmutable } = { [persistCaptured]: publishImmutable },
 	) {
 		this.root = path.resolve(root);
-		this.publish = publish;
+		// Only the store's immutable writer can borrow an image held by other live certificates.
+		this.publish = typeof publish === "function"
+			? (target, bytes, ...rest) => publish(target, Buffer.from(bytes), ...rest)
+			: publish[persistCaptured];
 	}
 	get capturing(): boolean {
 		return !!this.capture.getStore();
@@ -207,7 +204,7 @@ export class ArtifactCAS {
 		}
 	}
 	/** A producer owns its versions directly. Only an accepted persistent root writes them to history. */
-	async withCapture<T>(operation: () => Promise<T>, limits: Partial<ArtifactReadLimits>): Promise<T> {
+	async withCapture<T>(operation: () => Promise<T>, limits: ArtifactReadOptions): Promise<T> {
 		if (this.capture.getStore()) return operation();
 		const view = new ArtifactReadView(this, limits);
 		try {
@@ -227,7 +224,7 @@ export class ArtifactCAS {
 		if (!pending.length) return;
 		await withFilesystemReadView(undefined, (readView) =>
 			mapFilesystem(pending, async (reference) => {
-				const direct = source.readDirect(reference);
+				const direct = source[persistCaptured](reference);
 				if (direct) {
 					await this.publish(this.artifactPath(reference.digest), direct, undefined, readView);
 					return;
@@ -280,8 +277,9 @@ export class ArtifactCAS {
 		references: readonly ArtifactReference[],
 		signal?: AbortSignal,
 		retained?: ArtifactSource,
-		limits?: Partial<ArtifactReadLimits>,
+		limits?: ArtifactReadOptions,
 	): Promise<VerifiedArtifactClosure | undefined> {
+		if (retained && limits?.resident) limits = { ...limits, resident: undefined };
 		const view = new ArtifactReadView(this, limits, () => this.readers.delete(view));
 		let complete = false;
 		this.readers.add(view);
@@ -298,7 +296,7 @@ export class ArtifactCAS {
 		this.verifiedCache.delete(digest);
 		this.cachedBytes = Math.max(0, this.cachedBytes - item.value.reference.size);
 		if (item.value.object) this.cachedDescriptors = Math.max(0, this.cachedDescriptors - 1);
-		return --item.value.owners ? undefined : item.value.object?.dispose();
+		return releaseArtifact(item.value);
 	}
 	async borrowCached(reference: ArtifactReference, signal?: AbortSignal): Promise<CachedArtifactValue | undefined> {
 		const hit = this.verifiedCache.get(reference.digest);
@@ -392,6 +390,8 @@ export type ArtifactTransfer = {
 	  }
 );
 export type ArtifactSource = VerifiedArtifactClosure | readonly ArtifactTransfer[];
+type ResidentArtifactPool = ReturnType<typeof ArtifactReadView.residentPool>;
+type ArtifactReadOptions = Partial<ArtifactReadLimits> & { readonly resident?: ResidentArtifactPool };
 interface ArtifactReadLimits {
 	readonly maxReadBytes: number;
 	readonly maxStoredBytes: number;
@@ -420,7 +420,9 @@ export class ArtifactReadView implements VerifiedArtifactClosure {
 	private readonly cas: ArtifactCAS;
 	private readonly released?: () => void;
 	private readonly limits: ArtifactReadLimits;
-	constructor(cas: ArtifactCAS, limits: Partial<ArtifactReadLimits> = {}, released?: () => void) {
+	private readonly resident?: ResidentArtifactPool;
+	constructor(cas: ArtifactCAS, limits: ArtifactReadOptions = {}, released?: () => void) {
+		this.resident = limits.resident;
 		this.cas = cas;
 		this.released = released;
 		this.limits = Object.freeze({
@@ -430,6 +432,41 @@ export class ArtifactReadView implements VerifiedArtifactClosure {
 		});
 		if (Object.values(this.limits).some((value) => !isSafeCount(value)))
 			throw new Error("invalid artifact lease budget");
+	}
+	/** Each certificate owns its validation and names. Only verified payloads share storage. */
+	static residentPool() {
+		const images = new Map<Sha256Digest, { value: CachedArtifactValue; readers: number }>();
+		const objects: typeof images = new Map();
+		return {
+			borrow(reference: ArtifactReference, destination: ArtifactReadView, source?: ArtifactReadView) {
+				const image = images.get(reference.digest);
+				if (!image && source?.values.get(reference.digest)?.image) return false;
+				const item = (image ?? objects.get(reference.digest))?.value;
+				return item?.reference.size === reference.size && destination.retainValue(item);
+			},
+			shared(closure: VerifiedArtifactClosure, change: 1 | -1) {
+				let storage = 0, memory = 0;
+				if (closure instanceof ArtifactReadView) for (const [digest, value] of closure.values) {
+					const owners = value.image ? images : objects;
+					const current = owners.get(digest);
+					const other = (value.image ? objects : images).get(digest);
+					if (current && current.value.reference.size !== value.reference.size) continue;
+					const readers = (current?.readers ?? 0) + change;
+					const shared = !!current && readers > 0;
+					if (shared || other?.value.reference.size === value.reference.size) storage += value.reference.size;
+					if (shared && value.image) memory += value.reference.size;
+					if (!current) {
+						if (change > 0) owners.set(digest, { value, readers });
+					} else if ((current.readers = readers) === 0) owners.delete(digest);
+					else if (change > 0 && value !== current.value) {
+						current.value.owners++;
+						void releaseArtifact(value)?.catch(() => {});
+						closure.values.set(digest, current.value);
+					}
+				}
+				return { storage, memory };
+			},
+		};
 	}
 	get maxReadBytes(): number {
 		return this.limits.maxReadBytes;
@@ -448,14 +485,17 @@ export class ArtifactReadView implements VerifiedArtifactClosure {
 	has(reference: ArtifactReference): boolean {
 		return this.values.get(reference.digest)?.reference.size === reference.size;
 	}
+	[persistCaptured](reference: ArtifactReference): Buffer | undefined {
+		return !this.lifetime.sealed && this.has(reference) ? this.value(reference).image : undefined;
+	}
 	/** Only a buffered capture can lend its immutable images directly to another owner. */
 	retainCaptured(references: readonly ArtifactReference[], source: ArtifactReadView): void {
 		if (this.lifetime.sealed) throw new Error("artifact lease is closed");
 		for (const reference of references) {
 			if (this.has(reference)) continue;
-			const image = source.readDirect(reference);
-			if (!image) throw new Error("incomplete buffered artifact capture");
-			this.commitValue(reference, { image });
+			const value = source.values.get(reference.digest);
+			if (source.lifetime.sealed || !value?.image || !source.has(reference) || !this.retainValue(value))
+				throw new Error("incomplete buffered artifact capture");
 		}
 	}
 	canReadDirectSync(reference: ArtifactReference): boolean {
@@ -472,7 +512,11 @@ export class ArtifactReadView implements VerifiedArtifactClosure {
 		if (this.lifetime.sealed) return undefined;
 		const entry = this.values.get(reference.digest);
 		if (!entry || entry.reference.size !== reference.size) return undefined;
-		if (entry.image) return entry.image;
+		if (entry.image) {
+			if (!scratch || scratch.length < reference.size) return Buffer.from(entry.image);
+			entry.image.copy(scratch);
+			return scratch.subarray(0, reference.size);
+		}
 		if (scratch && entry.inMemory && entry.object && scratch.length >= reference.size) {
 			const fd = entry.object.handle.fd;
 			for (let count = 0; count < reference.size; ) {
@@ -515,6 +559,16 @@ export class ArtifactReadView implements VerifiedArtifactClosure {
 			for (const digest of sizes.keys()) {
 				if (!supplied.has(digest)) return false;
 			}
+		}
+		if (sizes.size && !supplied && this.resident) {
+			if (this.lifetime.sealed || source?.lifetime.sealed) throw new Error("artifact lease is closed");
+			signal?.throwIfAborted();
+			const explicit = source === this.cas.currentCapture() ? undefined : source;
+			for (const [digest, size] of sizes) {
+				const ref = { digest, size };
+				if (this.has(ref) || ((!explicit || explicit.has(ref)) && this.resident.borrow(ref, this, source))) sizes.delete(digest);
+			}
+			if (!sizes.size) return true;
 		}
 		let complete = true;
 		await mapFilesystem(
@@ -576,30 +630,18 @@ export class ArtifactReadView implements VerifiedArtifactClosure {
 			signal?.throwIfAborted();
 			validateArtifact(reference);
 			if (bytes.length !== reference.size) throw new Error("artifact integrity check failed: length");
-			if (this.values.has(reference.digest)) {
-				if (!this.has(reference)) throw new Error("conflicting artifact size");
-				return true;
-			}
-			this.checkBudget(reference);
-			const pin = this.canPinDescriptor();
-			if (!pin) {
-				this.commitValue(reference, { image: bytes });
-				return true;
-			}
-			this.pendingDescriptors++;
-			let handle: FilesystemObjectHandle | undefined;
-			try {
-				const sealed = await this.sealToImage(bytes, signal);
-				handle = sealed.handle;
-				signal?.throwIfAborted();
-				const object = new FilesystemObjectLease(handle, sealed.stat, true);
-				if (this.commitValue(reference, { object, inMemory: true })) handle = undefined;
-				return true;
-			} finally {
-				this.pendingDescriptors--;
-				await handle?.close();
-			}
+			this.commitValue(reference, { image: bytes });
+			return true;
 		});
+	}
+	private retainValue(value: CachedArtifactValue): boolean {
+		if (this.lifetime.sealed || this.values.has(value.reference.digest) || (value.object && !this.canPinDescriptor())) return false;
+		this.checkBudget(value.reference);
+		value.owners++;
+		if (value.object) this.acquireDescriptor();
+		this.values.set(value.reference.digest, value);
+		this.storedBytes += value.reference.size;
+		return true;
 	}
 	async add(
 		reference: ArtifactReference,
@@ -619,15 +661,9 @@ export class ArtifactReadView implements VerifiedArtifactClosure {
 			if (supplied instanceof ArtifactReadView) {
 				if (supplied.has(reference)) {
 					const value = supplied.value(reference);
-					if (!value.object || this.canPinDescriptor()) {
-						value.owners++;
-						if (value.object) this.acquireDescriptor();
-						this.values.set(reference.digest, value);
-						this.storedBytes += reference.size;
-						return true;
-					}
+					if (this.retainValue(value)) return true;
 					const bytes = Buffer.allocUnsafe(reference.size);
-					await value.object.borrow(async (handle) => {
+					await value.object!.borrow(async (handle) => {
 						if (value.inMemory) {
 							for (let count = 0; count < bytes.length; ) {
 								const n = readSync(handle.fd, bytes, count, bytes.length - count, count);
@@ -652,24 +688,15 @@ export class ArtifactReadView implements VerifiedArtifactClosure {
 			if (!supplied) {
 				const cached = await this.cas.borrowCached(reference, signal);
 				if (cached) {
-					if (this.values.has(reference.digest)) {
-						if (--cached.owners === 0) void cached.object?.dispose().catch(() => {});
-						if (!this.has(reference)) throw new Error("conflicting artifact size");
-						return true;
-					}
-					if (!cached.object || this.canPinDescriptor()) {
-						try {
-							this.checkBudget(reference);
-						} catch (error) {
-							if (--cached.owners === 0) void cached.object?.dispose().catch(() => {});
-							throw error;
+					try {
+						if (this.values.has(reference.digest)) {
+							if (!this.has(reference)) throw new Error("conflicting artifact size");
+							return true;
 						}
-						if (cached.object) this.acquireDescriptor();
-						this.values.set(reference.digest, cached);
-						this.storedBytes += reference.size;
-						return true;
+						if (this.retainValue(cached)) return true;
+					} finally {
+						void releaseArtifact(cached)?.catch(() => {});
 					}
-					if (--cached.owners === 0) void cached.object?.dispose().catch(() => {});
 				}
 			}
 			const pin = this.canPinDescriptor();
@@ -818,7 +845,7 @@ export class ArtifactReadView implements VerifiedArtifactClosure {
 	dispose(): Promise<void> {
 		return this.lifetime.dispose(async () => {
 			await Promise.all(
-				[...this.values.values()].map((value) => (--value.owners ? undefined : value.object?.dispose())),
+				[...this.values.values()].map(releaseArtifact),
 			);
 			this.values.clear();
 			processOpenArtifactDescriptors = Math.max(0, processOpenArtifactDescriptors - this.descriptors);
@@ -922,22 +949,24 @@ export class ProvenanceCertificateStore {
 		this.root = path.resolve(root);
 		this.configure(options);
 		this.reservedRoot = options.reservedRoot === true;
-		this.artifacts = new ArtifactCAS(path.join(this.root, "cas"), (target, bytes, _reservedRoot, readView) => {
-			if (this.publication.getStore()?.verifiedSizes.get(target) === bytes.byteLength) return Promise.resolve(false);
-			return this.exclusive(
-				async () => {
-					if (this.publication.getStore()?.verifiedSizes.get(target) === bytes.byteLength) return false;
-					const created = await publishImmutable(
-						target,
-						bytes,
-						this.reservedRoot ? this.root : undefined,
-						readView,
-					);
-					this.publication.getStore()?.verifiedSizes.set(target, bytes.byteLength);
-					return created;
-				},
-				[this.objectKey(target)],
-			);
+		this.artifacts = new ArtifactCAS(path.join(this.root, "cas"), {
+			[persistCaptured]: (target, bytes, _reservedRoot, readView) => {
+				if (this.publication.getStore()?.verifiedSizes.get(target) === bytes.byteLength) return Promise.resolve(false);
+				return this.exclusive(
+					async () => {
+						if (this.publication.getStore()?.verifiedSizes.get(target) === bytes.byteLength) return false;
+						const created = await publishImmutable(
+							target,
+							bytes,
+							this.reservedRoot ? this.root : undefined,
+							readView,
+						);
+						this.publication.getStore()?.verifiedSizes.set(target, bytes.byteLength);
+						return created;
+					},
+					[this.objectKey(target)],
+				);
+			},
 		});
 		this.acceptedTaints = options.acceptedTaints && Object.freeze([...options.acceptedTaints]);
 		this.configuration.bind(this);
@@ -983,24 +1012,25 @@ export class ProvenanceCertificateStore {
 		references: readonly ArtifactReference[],
 		signal?: AbortSignal,
 		retained?: ArtifactSource,
+		resident?: ResidentArtifactPool,
 	): Promise<VerifiedArtifactClosure | undefined> {
 		return this.read(
 			(signal) =>
 				this.artifacts.load(references, signal, retained, {
-					maxStoredBytes: this.limits.maxBytes,
+					maxStoredBytes: this.limits.maxBytes, resident,
 				}),
 			signal,
 		);
 	}
 	/** A finite publication owns its payloads until sealing; other processes cannot collect between its writes. */
-	withPublication<T>(operation: () => Promise<T>, owned = false): Promise<T> {
+	withPublication<T>(operation: () => Promise<T>, owned = false, resident?: ResidentArtifactPool): Promise<T> {
 		return this.artifacts.capturing
 			? operation()
 			: owned
 				? this.read(() =>
 						this.artifacts.withCapture(operation, {
 							maxStoredBytes: this.limits.maxBytes,
-							maxOpenChunks: 0,
+							maxOpenChunks: 0, resident,
 						}),
 					)
 				: this.exclusive(() => operation());
@@ -1997,14 +2027,12 @@ export class ProvenanceCertificateStore {
 								code: "ERR_ARTIFACT_LEASE_BUDGET",
 							});
 					}
-					await this.artifacts.materialize(references);
 					const verified = this.publication.getStore()?.verifiedSizes;
-					const unverified = verified
-						? references.filter(
-								(reference) =>
-									verified.get(this.artifacts.artifactPath(reference.digest)) !== reference.size,
-							)
-						: references;
+					const missing = (ref: ArtifactReference) =>
+						verified?.get(this.artifacts.artifactPath(ref.digest)) !== ref.size;
+					const pending = references.filter(missing);
+					await this.artifacts.materialize(pending);
+					const unverified = pending.filter(missing);
 					if (unverified.length) {
 						const closure = await this.read((signal) =>
 							this.artifacts.load(unverified, signal, undefined, {

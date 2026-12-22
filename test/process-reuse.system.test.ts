@@ -594,13 +594,15 @@ test("keeps file admission and change detection after a digest is cached", async
 });
 
 async function publishOutput(
-	store: ProvenanceCertificateStore, registry: ProcessHandoffRegistry, text: string,
+	store: ProvenanceCertificateStore, registry: ProcessHandoffRegistry, text: string, suffix = "",
 ) {
 	const data = await store.artifacts.put(text);
+	const journal = [{ kind: "output" as const, sequence: 0, fd: 1 as const, data }];
+	if (suffix) journal.push({ ...journal[0]!, sequence: 1, data: await store.artifacts.put(suffix) });
 	const certificate = sealProcessCertificate({
 		...PROCESS_CERTIFICATE,
-		prototype: { ...PROCESS_CERTIFICATE.prototype, argvDigest: sha256Digest(text) },
-		result: { ...PROCESS_CERTIFICATE.result, journal: [{ kind: "output", sequence: 0, fd: 1, data }] },
+		prototype: { ...PROCESS_CERTIFICATE.prototype, argvDigest: sha256Digest(text + suffix) },
+		result: { ...PROCESS_CERTIFICATE.result, journal },
 	});
 	const scope = { sessionID: "s1", turnID: "t1" };
 	const key = certificate.weakKey;
@@ -632,6 +634,25 @@ async function publishOutput(
 	};
 }
 
+test("overlapping process results share bytes while keeping independent claims", async () => {
+	const text = "shared", suffix = "+";
+	await using store = disposable(new ProvenanceCertificateStore(await directories.create(), {
+		maxBytes: Buffer.byteLength(text + suffix),
+	}));
+	await using registry = disposable(new ProcessHandoffRegistry(store, 1024 * 1024));
+	const publish = (tail?: string) => store.withPublication(
+		() => publishOutput(store, registry, text, tail), true, registry.residentArtifacts,
+	);
+	const first = await publish();
+	const second = await publish(suffix);
+	const a = await first();
+	expect(a.output.toString()).toBe(text);
+	a.settle?.(true);
+	const b = await second();
+	expect(b.owner).not.toBe(a.owner);
+	expect(b.output.toString()).toBe(text);
+	b.settle?.(true);
+});
 test("shared child claims hold a replayed whole output until exactly one sink commit succeeds", async () => {
 	await using store = disposable(new ProvenanceCertificateStore(await directories.create()));
 	await using registry = disposable(new ProcessHandoffRegistry(store, 1024 * 1024));
