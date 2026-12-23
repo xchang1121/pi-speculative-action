@@ -91,22 +91,24 @@ function executionTrace() {
 		record.writeBigUInt64LE(BigInt(kind), 32); record.writeUInt32LE(data.length, 40);
 		data.copy(record, 48); frames.push(record);
 	};
-	const begin = (nr: number, layout: number, args: number[], paths: string[], anchor: number | { inode: number; mode: number } = 0, pid = 101) => {
+	const begin = (nr: number, layout: number, args: number[], paths: string[], anchor: number | { inode: number; mode: number; flags?: number } = 0, pid = 101) => {
 		const key = ++id, data = Buffer.alloc(104);
 		data.writeUInt32LE(nr); data.writeUInt32LE(layout, 4);
 		args.forEach((arg, i) => data.writeBigInt64LE(BigInt(arg), 8 + 8 * i));
 		if (anchor) {
 			const { inode, mode } = typeof anchor === "number" ? { inode: anchor, mode: 0xc000 } : anchor;
 			data.writeBigUInt64LE(BigInt(inode), 56); data.writeUInt16LE(mode, 68);
+			if (typeof anchor !== "number") data.writeUInt32LE(anchor.flags ?? 0, 72);
 		}
 		frame(16, key, data, pid);
 		paths.forEach((p, i) => frame(17 + i, key, Buffer.from(p + "\0"), pid));
 		return key;
 	};
-	const finish = (key: number, result: number, pid = 101, inode = 0, mode = 0, lock = 0) => {
+	const finish = (key: number, result: number, pid = 101, inode = 0, mode = 0, lock = 0, flags = 0) => {
 		const data = Buffer.alloc(64);
 		data.writeBigInt64LE(BigInt(result)); data.writeBigUInt64LE(BigInt(inode), 8);
 		data.writeUInt16LE(mode, 20); data.writeInt32LE(lock, 56);
+		data.writeUInt32LE(flags, 24);
 		frame(20, key, data, pid);
 	};
 	const image = (name: string, pid = 101) => {
@@ -252,6 +254,24 @@ test.for([false, true])("resolves fd writes when the broker confirms the open la
 	await verifyActorDenial(observation, "unsealed_writes");
 });
 
+test("ties anonymous file writes to their creating interval across inode reuse", async () => {
+	const { tail, image, begin, finish, forkChild, exit } = executionTrace();
+	const tmp = 0o20200002, exclusive = 0o200, file = { inode: 71, mode: 0x8000, flags: tmp };
+	image("/tools/creator");
+	finish(begin(257, 0x1021, [-100, 0, tmp | exclusive], ["scratch"]), 7, 101, file.inode, file.mode, 0, tmp);
+	forkChild(102); image("/tools/child", 102);
+	finish(begin(77, 0x1001, [7, 21], [], file, 102), 0, 102); exit(102);
+	finish(begin(257, 0x1021, [-100, 0, 0], ["visible"]), 8, 101, file.inode, file.mode);
+	finish(begin(77, 0x1001, [8, 2], [], { ...file, flags: 0 }), 0);
+	finish(begin(257, 0x1021, [-100, 0, tmp], ["linkable"]), 9, 101, 72, file.mode, 0, tmp);
+	exit();
+	const observe = (tool: string) => observeExecution(tail, tool, "/work", { guardFilesystemSemanticsWithin: ["/work"] });
+	const root = await observe("/tools/creator");
+	expect(root.complete, root.incompleteReasons.join(",")).toBe(true);
+	expect(root.written).toEqual(["linkable", "visible"]);
+	expect(root.paths).toContainEqual(expect.objectContaining({ path: "/work/scratch", role: "input" }));
+	expect((await observe("/tools/child")).incompleteReasons).toContain("unowned_anonymous_file");
+});
 test.for([[77, "ftruncate"], [91, "fchmod"], [93, "fchown"], [280, "utimensat"], [9, "mmap"]] as const)(
 	"requires a resolved path for a successful inherited fd mutation (%s)", { timeout: 60000 }, async ([nr]) => {
 	const { tail, image, begin, finish, exit } = executionTrace();

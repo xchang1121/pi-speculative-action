@@ -1854,7 +1854,7 @@ export class LinuxProcessReuseBackend {
 							withdraw(work);
 							return false;
 						};
-						if (effects.kind === "unproven") return fail(effects.reason);
+						if (effects.kind === "unproven") return fail([...observation.incompleteReasons, effects.reason].join(","));
 						const blockingTaints = observation.taints.filter((t) => !acceptedReplayTaints().includes(t));
 						if (!observation.complete || observation.incompleteReasons.length || blockingTaints.length)
 							return fail([...observation.incompleteReasons, ...blockingTaints].join(","));

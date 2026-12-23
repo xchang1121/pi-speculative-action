@@ -1,4 +1,4 @@
-import type { BigIntStats } from "node:fs";
+import { constants as fsFlags, type BigIntStats } from "node:fs";
 import { lstat } from "node:fs/promises";
 import path from "node:path";
 import { DEFAULT_SPECULATIVE_CONFIG, speculativeConfig } from "./config-schema.ts";
@@ -289,6 +289,33 @@ function identity(data: Buffer, offset: number): FileIdentity | undefined {
 function objectKey(file?: FileIdentity) {
 	return file && file.device + ":" + file.inode;
 }
+/** A descriptor may refer to an unnamed open instead of a path. */
+class FileBindings extends Map<string, string | FileIdentity | undefined> {
+	private readonly directories = new Set<string>();
+	readonly created = new Set<string>();
+	observe(record: BinaryRecord, confirmed: boolean, resolve?: (key: string) => string | undefined) {
+		const { name, args, paths, file, unnamed } = record;
+		if (name === "mkdir" || name === "mkdirat") {
+			for (const target of paths ?? []) this.directories.add(target);
+		} else if (name === "rmdir" || (name === "unlinkat" && (Number(args[2] ?? 0n) & LINUX_AT_REMOVEDIR) !== 0)) {
+			for (const target of paths ?? []) this.directories.delete(target);
+		} else if (isOpen(name) && file) {
+			const key = objectKey(file)!;
+			const target = paths?.[0];
+			this.set(key, unnamed ?? resolve?.(key) ?? target);
+			if (unnamed) this.created.delete(key);
+			if (!confirmed || !target || unnamed) return;
+			const flags = openFlagsOf(record);
+			if ((flags & LINUX_O_CREAT_EXCL) === LINUX_O_CREAT_EXCL ||
+				((name === "creat" || (flags & LINUX_O_CREAT) !== 0) && this.directories.has(path.posix.dirname(target))))
+				this.created.add(key);
+		}
+	}
+	path(file?: FileIdentity) {
+		const value = this.get(objectKey(file) ?? "");
+		return typeof value === "string" ? value : undefined;
+	}
+}
 function endpoint(file?: FileIdentity) {
 	const type = file && file.mode & 0xf000;
 	if (type === 0x1000 || type === 0xc000)
@@ -343,6 +370,8 @@ type BinaryRecord = {
 	utsFingerprint?: Sha256Digest;
 	beforeExec?: BinaryRecord;
 	exec?: boolean;
+	/** Identity of the creating open, distinct even across inode reuse. */
+	unnamed?: FileIdentity;
 	tracedWrite?: TracedWrite;
 	unsafeRecord?: true;
 	blockingTaint?: readonly [ProvenanceTaint, string];
@@ -582,7 +611,7 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 		seenStatsByPid.clear();
 		const createsPath =
 			record.name === "creat" ||
-			(isOpen(record.name) && (Number(record.args[record.name === "open" ? 1 : 2] ?? 0n) & 64) !== 0);
+			(isOpen(record.name) && (Number(record.args[record.name === "open" ? 1 : 2] ?? 0n) & LINUX_O_CREAT) !== 0);
 		if (!DATA_ONLY_WRITES.has(record.name) && !isOpen(record.name)) {
 			seenLinksByPid.clear();
 			seenMissingLinksByPid.clear();
@@ -1279,6 +1308,12 @@ function namingKind(name: string): "symlink" | "rename" | "link" | undefined {
 	if (name === "link" || name === "linkat") return "link";
 	return undefined;
 }
+function openFlagsOf({ name, args }: BinaryRecord) {
+	return name === "open" ? Number(args[1] ?? 0n) : name === "openat" ? Number(args[2] ?? 0n) : 0;
+}
+function temporaryFile(file?: FileIdentity) {
+	return file && (file.mode & fsFlags.S_IFMT) === fsFlags.S_IFREG && (file.flags & LINUX_O_TMPFILE) === LINUX_O_TMPFILE;
+}
 function operandFollowsFinal(record: BinaryRecord, slot = 0): boolean {
 	const { name, args } = record;
 	if (name === "linkat") return slot === 0 && (Number(args[4] ?? 0n) & 0x400) !== 0;
@@ -1290,16 +1325,17 @@ function operandFollowsFinal(record: BinaryRecord, slot = 0): boolean {
 		return (Number(args[3] ?? 0n) & 0x100) === 0;
 	if (name === "fchownat" || name === "execveat") return (Number(args[4] ?? 0n) & 0x100) === 0;
 	if (name === "open" || name === "openat") {
-		const flags = Number(args[name === "open" ? 1 : 2] ?? 0n);
-		return (flags & 0x20000) === 0 && (flags & 0xc0) !== 0xc0;
+		const flags = openFlagsOf(record);
+		return (flags & fsFlags.O_NOFOLLOW) === 0 && (flags & LINUX_O_CREAT_EXCL) !== LINUX_O_CREAT_EXCL;
 	}
 	return true;
 }
 function writesFile(record: BinaryRecord) {
+	if (record.unnamed) return false;
 	if (record.name === "descriptor_write") return (record.anchors[0]?.mode ?? 0) >> 12 === 8;
 	if (isOpen(record.name)) {
 		const flags = Number(record.args[record.name === "open" ? 1 : 2] ?? 0n);
-		return record.name === "creat" || !!(flags & (3 | 64 | 512));
+		return record.name === "creat" || !!(flags & LINUX_WRITE_OPEN);
 	}
 	return writeCalls.has(record.name);
 }
@@ -1383,7 +1419,7 @@ function stepEphemeralState(
 			if (state === "absent" && record.result !== -2 && record.result !== -20) return false;
 			continue;
 		}
-		const openFlags = name === "open" ? Number(args[1] ?? 0n) : name === "openat" ? Number(args[2] ?? 0n) : 0;
+		const openFlags = openFlagsOf(record);
 		const parentOwnedDir = states.get(path.posix.dirname(target)) === "dir";
 		const isExclFileCreate =
 			((name === "open" || name === "openat") &&
@@ -1481,7 +1517,7 @@ export function traceTail(
 	const replaced = new Set<number>();
 	const writes: TracedWrite[] = [];
 	const cwds = new Map<number, { value: string }>();
-	const names = new Map<string, string>();
+	const names = new FileBindings();
 	const members = new Set<number>();
 	const pending = new Set<BinaryRecord>();
 	const blockingTaints = new Set<ProvenanceTaint>();
@@ -1490,8 +1526,6 @@ export function traceTail(
 	let blockingIncompleteDetail: string | undefined;
 	const lockConflicts = new Map<string, LiveLockConflict>();
 	const liveEphemeralStates = new Map<string, "absent" | "file" | "dir">();
-	const liveCreatedDirs = new Set<string>();
-	const liveCreatedFiles = new Set<string>();
 	const netlinkSockets = new Set<string>();
 	const liveHermetic = options.hermeticNetwork ? new HermeticNetworkTracker() : undefined;
 	const livePrivateChannels = new Set<string>();
@@ -1519,12 +1553,21 @@ export function traceTail(
 	let reading: Promise<TraceTail> | undefined;
 	let queued: Promise<TraceTail> | undefined;
 	function paths(record: BinaryRecord, current: string): string[] | undefined {
+		const anchor = record.anchors[0];
+		if (temporaryFile(anchor) && !record.operands.length && !record.pathErrors && !TWO_FD_COPY_CALLS.has(record.name) &&
+			(DATA_ONLY_WRITES.has(record.name) || record.name === "descriptor_read" || record.name === "fstat")) {
+			const origin = names.get(objectKey(anchor)!);
+			if (origin && typeof origin !== "string") {
+				record.unnamed = origin;
+				return [];
+			}
+		}
 		if (record.name === "descriptor_read" || record.name === "descriptor_write") {
-			const name = names.get(objectKey(record.anchors[0]) ?? "");
+			const name = names.path(anchor);
 			return name ? [name] : [];
 		}
 		if (TWO_FD_COPY_CALLS.has(record.name)) {
-			const dst = names.get(objectKey(record.anchors[1]) ?? "");
+			const dst = names.path(record.anchors[1]);
 			return dst ? [dst] : [];
 		}
 		if (record.name === "image")
@@ -1543,7 +1586,7 @@ export function traceTail(
 			const arg = (record.layout >> (12 + 4 * slot)) & 15;
 			const fd = arg ? Number(BigInt.asIntN(32, record.args[arg - 1]!)) : -100;
 			const key = objectKey(record.anchors[slot]);
-			const base = fd === -100 ? current : key && names.get(key);
+			const base = fd === -100 ? current : names.path(record.anchors[slot]);
 			if (name) {
 				const value = lookupPath(name, base);
 				if (!value) {
@@ -1572,7 +1615,7 @@ export function traceTail(
 		}
 		if (!found.length && writesFile(record) && !isOpen(record.name) && !record.operands.some(Boolean)) {
 			for (const anchor of record.anchors) {
-				const bound = names.get(objectKey(anchor) ?? "");
+				const bound = names.path(anchor);
 				if (bound) found.push(bound);
 			}
 		}
@@ -1617,30 +1660,12 @@ export function traceTail(
 				}
 			}
 		}
-		if (ok && (record.name === "mkdir" || record.name === "mkdirat")) {
-			for (const target of record.paths ?? []) liveCreatedDirs.add(target);
-		}
-		if (ok && (record.name === "rmdir" || (record.name === "unlinkat" && (Number(record.args[2] ?? 0n) & LINUX_AT_REMOVEDIR) !== 0))) {
-			for (const target of record.paths ?? []) liveCreatedDirs.delete(target);
-		}
-		if (ok && isOpen(record.name)) {
-			const key = objectKey(record.file);
-			const value = (key ? resolvedCanonicalPath(key) : undefined) ?? record.paths?.[0];
-			if (key && value) names.set(key, value);
-			if (key && record.paths?.[0] && !record.broker) {
-				const openFlags =
-					record.name === "open"
-						? Number(record.args[1] ?? 0n)
-						: record.name === "openat"
-							? Number(record.args[2] ?? 0n)
-							: 0;
-				if (
-					(openFlags & LINUX_O_CREAT_EXCL) === LINUX_O_CREAT_EXCL ||
-					(liveCreatedDirs.has(path.posix.dirname(record.paths[0]!)) &&
-						(record.name === "creat" || (openFlags & LINUX_O_CREAT) !== 0))
-				)
-					liveCreatedFiles.add(key);
-			}
+		if (ok) {
+			// O_EXCL prevents linking this file. Its directory remains a lookup input.
+			if (isOpen(record.name) && temporaryFile(record.file) && !record.broker && !record.pathErrors &&
+				record.paths?.length === 1 && (openFlagsOf(record) & LINUX_O_EXCLUSIVE_TMPFILE) === LINUX_O_EXCLUSIVE_TMPFILE)
+				record.unnamed = record.file;
+			names.observe(record, !record.broker, resolvedCanonicalPath);
 		}
 		if (
 			ok &&
@@ -1742,7 +1767,7 @@ export function traceTail(
 					const lockFile = record.anchors[0];
 					const intraTreeOwned = Boolean(
 						(lockTarget && liveEphemeralStates.get(lockTarget) === "file") ||
-							(lockFile && liveCreatedFiles.has(objectKey(lockFile) ?? "")),
+							(lockFile && names.created.has(objectKey(lockFile) ?? "")),
 					);
 					const res = record.result ?? 0;
 					if (!intraTreeOwned || (!liveQuery && res !== -11 && res !== -13) || (liveQuery && !ok)) {
@@ -1980,8 +2005,11 @@ function isUnmodeledSyscall(record: BinaryRecord): boolean {
 	}
 	return unmodeled.has(record.name) || (record.name === "fallocate" && (record.args[1] ?? 0n) !== 0n);
 }
-const LINUX_O_CREAT = 0o100;
-const LINUX_O_CREAT_EXCL = 0o300;
+const LINUX_O_CREAT = fsFlags.O_CREAT;
+const LINUX_O_CREAT_EXCL = LINUX_O_CREAT | fsFlags.O_EXCL;
+const LINUX_O_TMPFILE = 0o20200000;
+const LINUX_O_EXCLUSIVE_TMPFILE = LINUX_O_TMPFILE | fsFlags.O_EXCL;
+const LINUX_WRITE_OPEN = fsFlags.O_WRONLY | fsFlags.O_RDWR | LINUX_O_CREAT | fsFlags.O_TRUNC;
 const LINUX_AT_REMOVEDIR = 0x200;
 const LINUX_F_GETPIPE_SZ = 1032;
 const LINUX_P_PID = 1n;
@@ -2212,7 +2240,7 @@ export async function observeExecution(
 		record: BinaryRecord,
 		slot: number,
 	): { readonly resolvedAbs?: string; readonly targetObject?: string } => {
-		if (namingKind(record.name) || slot !== 0) return {};
+		if (record.unnamed || namingKind(record.name) || slot !== 0) return {};
 		if (isOpen(record.name)) {
 			const key = objectKey(record.file);
 			const matched = [
@@ -2293,7 +2321,7 @@ export async function observeExecution(
 	const unconnectedSockets = new Set<string>();
 	const netlinkSockets = new Set<string>();
 	const hermeticNet = options.hermeticNetwork ? new HermeticNetworkTracker() : undefined;
-	const opened = new Map<string, string | undefined>();
+	const opened = new FileBindings();
 	const openedPaths = new Set<string>();
 	const recordOpened = (name: string) => {
 		if (openedPaths.has(name)) return;
@@ -2302,8 +2330,6 @@ export async function observeExecution(
 		const raw = operand(name);
 		if (raw !== undefined) observedAt.set(raw, Infinity);
 	};
-	const createdDirs = new Set<string>();
-	const createdFiles = new Set<string>();
 	const output: { fd: 1 | 2; data: Buffer }[] = [];
 	let outputBytes = 0;
 	let lastOutputEnd = -Infinity;
@@ -2434,6 +2460,8 @@ export async function observeExecution(
 		}
 		const fd = Number(BigInt.asIntN(32, args[0] ?? 0n));
 		const file = anchors[0];
+		if (record.unnamed && !isOpen(name) && opened.get(objectKey(file)!) !== record.unnamed)
+			incomplete.add("unowned_anonymous_file");
 		if (TWO_FD_COPY_CALLS.has(name)) {
 			const src = anchors[0];
 			const dst = anchors[1];
@@ -2446,7 +2474,7 @@ export async function observeExecution(
 						else addNonLockIpc(`copy_src:${name}`);
 					}
 				} else if (src && (src.mode & 0xf000) === 0x8000) {
-					const srcPath = opened.get(objectKey(src) ?? "");
+					const srcPath = opened.path(src);
 					if (!srcPath) taints.add("untracked_fd");
 					else if (!ephemeral?.has(srcPath)) {
 						if (roots.length) recordObservedAt(srcPath, recordBound);
@@ -2465,7 +2493,7 @@ export async function observeExecution(
 						else addNonLockIpc(`copy_dst:${name}`);
 					}
 				} else if (result > 0) {
-					const dstPath = opened.get(objectKey(dst) ?? "") ?? record.paths?.[0];
+					const dstPath = opened.path(dst) ?? record.paths?.[0];
 					if (!dstPath) {
 						taints.add("untracked_fd");
 						incomplete.add("unresolved_fd_write");
@@ -2500,7 +2528,7 @@ export async function observeExecution(
 			(writes || METADATA_MUTATORS.has(name)) &&
 			!isOpen(name) &&
 			!record.operands.some(Boolean) &&
-			opened.get(objectKey(file) ?? "");
+			opened.path(file);
 		const paths = record.paths?.length || !bound ? record.paths : [bound];
 		if (bound && !record.paths?.length && roots.length) recordObservedAt(bound, recordBound);
 		if (
@@ -2601,30 +2629,8 @@ export async function observeExecution(
 			(isStat(name) || streamMetaCalls.has(name) || socketQuery || result === -11)
 		)
 			streamMetadataObserved = true;
-		if (ok && (name === "mkdir" || name === "mkdirat")) {
-			for (const target of paths ?? []) createdDirs.add(target);
-		}
-		if (ok && (name === "rmdir" || (name === "unlinkat" && (Number(args[2] ?? 0n) & LINUX_AT_REMOVEDIR) !== 0))) {
-			for (const target of paths ?? []) createdDirs.delete(target);
-		}
-		if (isOpen(name) && ok) {
-			const key = objectKey(record.file);
-			const target = paths?.[0];
-			if (key) {
-				opened.set(key, target);
-				const openFlags =
-					name === "open" ? Number(args[1] ?? 0n) : name === "openat" ? Number(args[2] ?? 0n) : 0;
-				const exclusiveCreate = (openFlags & LINUX_O_CREAT_EXCL) === LINUX_O_CREAT_EXCL;
-				if (
-					target &&
-					(exclusiveCreate ||
-						(createdDirs.has(path.posix.dirname(target)) && (name === "creat" || (openFlags & LINUX_O_CREAT) !== 0)))
-				) {
-					createdFiles.add(key);
-				}
-			}
-			for (const entry of paths ?? []) recordOpened(entry);
-		}
+		if (ok) opened.observe(record, true);
+		if (ok && isOpen(name) && !record.unnamed) for (const entry of paths ?? []) recordOpened(entry);
 		if (isExec(name) && ok) for (const target of paths ?? []) recordOpened(target);
 		if ((name === "pipe" || name === "pipe2" || name === "socketpair") && ok)
 			for (const file of [record.file, record.second]) {
@@ -2790,7 +2796,7 @@ export async function observeExecution(
 				ok &&
 				!(
 					paths?.length &&
-					(paths.every((target) => ephemeral?.has(target)) || createdFiles.has(objectKey(file) ?? ""))
+					(paths.every((target) => ephemeral?.has(target)) || opened.created.has(objectKey(file) ?? ""))
 				)) ||
 			fileIoctl(record)
 		)
@@ -2831,7 +2837,7 @@ export async function observeExecution(
 				const target = paths?.[0];
 				const intraTreeOwned = Boolean(
 					(target && ephemeral?.has(target)) ||
-						(file && createdFiles.has(objectKey(file) ?? "")),
+						(file && opened.created.has(objectKey(file) ?? "")),
 				);
 				if (ok && target && (!query || record.lock === 2)) {
 					if (!ephemeral?.has(target))
@@ -2879,7 +2885,7 @@ export async function observeExecution(
 		if (options.fileEvidence?.(record)) continue;
 		if (isStat(name) && ok) {
 			if (
-				record.nullDevice ||
+				record.nullDevice || (record.unnamed && record.stat) ||
 				(!paths?.length && file && (file.mode & 0xf000) !== 0x8000 && (file.mode & 0xf000) !== 0x4000)
 			) {
 				taints.add("descriptor_observation");
