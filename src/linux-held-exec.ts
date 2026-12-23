@@ -63,6 +63,37 @@ export interface KernelOverlayControl {
 	mount(lowerRoot: string, upperRoot: string, workRoot: string, mergedRoot: string): bigint;
 	umount(id: bigint): void;
 }
+function createDomainRpcClient(
+	socket: string,
+	capacities: ReturnType<typeof speculativeConfig>["nativeBuild"],
+	errorPrefix: string,
+	limitError: string,
+	formatError?: (operation: number, code: string) => string | undefined,
+) {
+	const packet = Buffer.concat([Buffer.alloc(16 + capacities.domainValues * 8), Buffer.from(`${socket}\0`)]);
+	return (operation: number, domain = 0n, values: readonly (number | bigint)[] | Buffer = []) => {
+		const count = Buffer.isBuffer(values) ? Math.ceil(values.length / 8) : values.length;
+		if (count > capacities.domainValues) throw new Error(limitError);
+		packet.writeUInt32LE(operation, 0);
+		packet.writeUInt32LE(count, 4);
+		packet.writeBigUInt64LE(domain, 8);
+		if (Buffer.isBuffer(values)) {
+			values.copy(packet, 16);
+			const end = 16 + values.length;
+			const padded = 16 + count * 8;
+			if (end < padded) packet.fill(0, end, padded);
+		} else {
+			for (let index = 0; index < values.length; index++)
+				packet.writeBigUInt64LE(BigInt(values[index]!), 16 + index * 8);
+		}
+		const status = nativeFilesystem?.(-15, packet);
+		if (status !== 0) {
+			const code = typeof status === "number" && status < 0 ? getSystemErrorName(status) : "EPROTO";
+			throw new Error(formatError?.(operation, code) || `${errorPrefix}:${code}`);
+		}
+		return packet;
+	};
+}
 /** Request kernel OverlayFS mount/umount through the active execution domain daemon when available. */
 export async function kernelOverlayControl(): Promise<KernelOverlayControl | undefined> {
 	const socket = process.env.PI_SPEC_DOMAIN_SOCKET;
@@ -72,28 +103,12 @@ export async function kernelOverlayControl(): Promise<KernelOverlayControl | und
 	} catch {
 		return undefined;
 	}
-	const capacities = speculativeConfig().nativeBuild;
-	const packetBodyBytes = 16 + capacities.domainValues * 8;
-	const packet = Buffer.concat([Buffer.alloc(packetBodyBytes), Buffer.from(`${socket}\0`)]);
-	const exchange = (operation: number, domain: bigint, payload?: Buffer) => {
-		const count = payload ? Math.ceil(payload.length / 8) : 0;
-		if (count > capacities.domainValues) throw new Error("overlay mount request exceeds domain packet limit");
-		packet.writeUInt32LE(operation, 0);
-		packet.writeUInt32LE(count, 4);
-		packet.writeBigUInt64LE(domain, 8);
-		if (payload) {
-			payload.copy(packet, 16);
-			const end = 16 + payload.length;
-			const padded = 16 + count * 8;
-			if (end < padded) packet.fill(0, end, padded);
-		}
-		const status = nativeFilesystem?.(-15, packet);
-		if (status !== 0) {
-			const code = typeof status === "number" && status < 0 ? getSystemErrorName(status) : "EPROTO";
-			throw new Error(`kernel_overlay_unavailable:${code}`);
-		}
-		return packet;
-	};
+	const exchange = createDomainRpcClient(
+		socket,
+		speculativeConfig().nativeBuild,
+		"kernel_overlay_unavailable",
+		"overlay mount request exceeds domain packet limit",
+	);
 	return {
 		mount(lowerRoot: string, upperRoot: string, workRoot: string, mergedRoot: string): bigint {
 			const payload = Buffer.from(`${lowerRoot}\0${upperRoot}\0${workRoot}\0${mergedRoot}\0`);
@@ -114,41 +129,20 @@ export async function executionDomainCollector(binary: string) {
 			"execution_domain_missing: start Pi through pi-speculative-domain --user <uid>; cgroup v2, kernel BTF and eBPF hooks are required",
 		);
 	if (!nativeFilesystem) nativeProcessLibrary(binary);
-	const packetBodyBytes = 16 + capacities.domainValues * 8;
-	const packet = Buffer.concat([Buffer.alloc(packetBodyBytes), Buffer.from(`${socket}\0`)]);
-	const request = (operation: number, domain = 0n, values: readonly (number | bigint)[] | Buffer = []) => {
-		const count = Buffer.isBuffer(values) ? Math.ceil(values.length / 8) : values.length;
-		if (count > capacities.domainValues) throw new Error("execution domain query exceeds its batch limit");
-		packet.writeUInt32LE(operation, 0);
-		packet.writeUInt32LE(count, 4);
-		packet.writeBigUInt64LE(domain, 8);
-		if (Buffer.isBuffer(values)) {
-			values.copy(packet, 16);
-			const end = 16 + values.length;
-			const padded = 16 + count * 8;
-			if (end < padded) packet.fill(0, end, padded);
-		} else {
-			for (let index = 0; index < values.length; index++)
-				packet.writeBigUInt64LE(BigInt(values[index]!), 16 + index * 8);
-		}
-		const status = nativeFilesystem?.(-15, packet);
-		if (status !== 0) {
-			const code = typeof status === "number" && status < 0 ? getSystemErrorName(status) : "EPROTO";
-			const reason =
-				operation === 5 &&
-				(
-					{
-						EACCES: "root_permissions: root must be caller-owned and not group/other writable",
-						E2BIG: `root_depth_limit: at most ${capacities.domainAncestors} levels and distinct parent directories`,
-						ENOSPC: `root_count_limit: at most ${capacities.domainRoots} roots`,
-						ENAMETOOLONG: "root_path_limit: path must fit PATH_MAX",
-						EINVAL: "root_not_canonical: use the resolved absolute directory",
-					} as Record<string, string>
-				)[code];
-			throw new Error(reason || `execution_domain_unavailable:${code}`);
-		}
-		return packet;
+	const rootErrors: Record<string, string> = {
+		EACCES: "root_permissions: root must be caller-owned and not group/other writable",
+		E2BIG: `root_depth_limit: at most ${capacities.domainAncestors} levels and distinct parent directories`,
+		ENOSPC: `root_count_limit: at most ${capacities.domainRoots} roots`,
+		ENAMETOOLONG: "root_path_limit: path must fit PATH_MAX",
+		EINVAL: "root_not_canonical: use the resolved absolute directory",
 	};
+	const request = createDomainRpcClient(
+		socket,
+		capacities,
+		"execution_domain_unavailable",
+		"execution domain query exceeds its batch limit",
+		(operation, code) => (operation === 5 ? rootErrors[code] : undefined),
+	);
 	const fingerprint = sha256Digest(
 		Buffer.concat([
 			...(await Promise.all(
@@ -556,6 +550,23 @@ export function bindExecutionDomainProof(
 				>();
 				const bindingLabels = new Map<string, string>();
 				let supported = since !== undefined;
+				const fail = (message: string): false => {
+					if (supported) reason = message;
+					supported = false;
+					return false;
+				};
+				const isMissingNow = (target: string): boolean => {
+					try {
+						return lstatSync(target, { throwIfNoEntry: false }) === undefined;
+					} catch {
+						return false;
+					}
+				};
+				const canTrustDirectChain = (proof: CapturedPathProof): boolean =>
+					sealOptions?.trustCapturedChains === true &&
+					!proof.resolvedPath &&
+					proof.chain.length > 0 &&
+					proof.chain.every((node) => node.isSymlink === false);
 				const mergeBinding = (
 					dev: bigint,
 					ino: bigint,
@@ -602,13 +613,9 @@ export function bindExecutionDomainProof(
 						if (!req) continue;
 						const next = node?.[field];
 						if (next === undefined) {
-							if (requireAllCapturedProofs) {
-								if (supported) reason = `missing_validation_proof:${field}:${objPath}`;
-								supported = false;
-							}
+							if (requireAllCapturedProofs) fail(`missing_validation_proof:${field}:${objPath}`);
 						} else if (entry[field] !== undefined && entry[field] !== next) {
-							if (supported) reason = `input_changed:seal_chain:${field}:${objPath}`;
-							supported = false;
+							fail(`input_changed:seal_chain:${field}:${objPath}`);
 						} else {
 							entry[field] = next;
 						}
@@ -684,22 +691,14 @@ export function bindExecutionDomainProof(
 							current.isSymlink !== Boolean(node.isSymlink) ||
 							current.dev !== node.dev ||
 							current.ino !== node.ino
-						) {
-							if (supported) reason = `input_changed:seal_chain:${failTarget}`;
-							supported = false;
-							return false;
-						}
+						)
+							return fail(`input_changed:seal_chain:${failTarget}`);
 						idx++;
 						const parent = path.dirname(checkPath);
 						if (parent === checkPath) break;
 						checkPath = parent;
 					}
-					if (idx !== expected.length) {
-						if (supported) reason = `input_changed:seal_chain:${failTarget}`;
-						supported = false;
-						return false;
-					}
-					return true;
+					return idx === expected.length || fail(`input_changed:seal_chain:${failTarget}`);
 				};
 				const verifyResolvedEndpoint = (
 					lookupTarget: string,
@@ -719,17 +718,37 @@ export function bindExecutionDomainProof(
 								: realpathSync.native(lookupTarget),
 						);
 					} catch {
-						if (supported) reason = `input_changed:seal_chain:${failTarget}`;
-						supported = false;
+						fail(`input_changed:seal_chain:${failTarget}`);
 						return;
 					}
 					if (currentResolved !== resolvedPath) {
-						if (supported) reason = `input_changed:seal_chain:${failTarget}`;
-						supported = false;
+						fail(`input_changed:seal_chain:${failTarget}`);
 						return;
 					}
 					observe(resolvedPath, strength, admitLeaf, targetLabel);
 					verifyExactChain(resolvedPath, resolvedChain, strength, failTarget, true);
+				};
+				const verifyCapturedProof = (
+					checkPath: string,
+					proof: CapturedPathProof,
+					strength: DependencyContinuityStrength,
+					admitLeaf: boolean,
+					targetLabel: string,
+					failTarget: string,
+				) => {
+					verifyExactChain(checkPath, proof.chain, strength, failTarget, true);
+					if (proof.resolvedPath && proof.resolvedChain) {
+						verifyResolvedEndpoint(
+							checkPath,
+							proof.resolvedPath,
+							proof.resolvedChain,
+							strength,
+							admitLeaf,
+							targetLabel,
+							failTarget,
+							proof.resolvedMode,
+						);
+					}
 				};
 				const recordTrustedChain = (
 					chain: readonly CapturedBindingNode[],
@@ -776,24 +795,8 @@ export function bindExecutionDomainProof(
 							const normTarget = path.resolve(target);
 							observe(normTarget, "non_atime", true);
 							const lockProof = capturedProofs?.get(normTarget);
-							if (lockProof?.kind === "object") {
-								verifyExactChain(normTarget, lockProof.chain, "non_atime", normTarget, true);
-								if (lockProof.resolvedPath && lockProof.resolvedChain) {
-									verifyResolvedEndpoint(
-										normTarget,
-										lockProof.resolvedPath,
-										lockProof.resolvedChain,
-										"non_atime",
-										true,
-										normTarget,
-										normTarget,
-										lockProof.resolvedMode,
-									);
-								}
-							} else if (requireAllCapturedProofs) {
-								if (supported) reason = `missing_validation_proof:${normTarget}`;
-								supported = false;
-							}
+							if (lockProof?.kind === "object") verifyCapturedProof(normTarget, lockProof, "non_atime", true, normTarget, normTarget);
+							else if (requireAllCapturedProofs) fail(`missing_validation_proof:${normTarget}`);
 							locks.push({ path: normTarget, exclusive: input.exclusive });
 							continue;
 						}
@@ -813,15 +816,7 @@ export function bindExecutionDomainProof(
 								if (absenceProof?.kind === "absence") {
 									const { firstMissing, existingPrefix: prefix } = absenceProof;
 									if (ephemeralAbsence) ephemeralCheckedNames.add(firstMissing);
-									const trustedAbsenceChain =
-										sealOptions?.trustCapturedChains === true &&
-										!ephemeralAbsence &&
-										admitLeaf &&
-										strength !== "binding" &&
-										!absenceProof.resolvedPath &&
-										absenceProof.chain.length > 0 &&
-										absenceProof.chain.every((node) => node.isSymlink === false);
-									if (trustedAbsenceChain) {
+									if (!ephemeralAbsence && admitLeaf && strength !== "binding" && canTrustDirectChain(absenceProof)) {
 										const prior = checkedPrefixes.get(prefix);
 										if (prior && prior.strength === strength && prior.admit === admitLeaf && prior.proof.chain === absenceProof.chain) continue;
 										checkedPrefixes.set(prefix, { proof: absenceProof, strength, admit: admitLeaf });
@@ -829,12 +824,8 @@ export function bindExecutionDomainProof(
 										continue;
 									}
 									if (!checkedNames.has(firstMissing)) {
-										let absent = false;
-										try { absent = lstatSync(firstMissing, { throwIfNoEntry: false }) === undefined; }
-										catch { /* Only ENOENT proves absence. */ }
-										if (!absent) {
-											if (supported) reason = `input_changed:seal_chain:absence_present:${firstMissing}`;
-											supported = false;
+										if (!isMissingNow(firstMissing)) {
+											fail(`input_changed:seal_chain:absence_present:${firstMissing}`);
 											continue;
 										}
 										checkedNames.add(firstMissing);
@@ -846,24 +837,11 @@ export function bindExecutionDomainProof(
 									checkedPrefixes.set(prefix, { proof: absenceProof, strength, admit: admitLeaf });
 									const targetLabel = `absence(${logical})->${prefix}`;
 									observe(prefix, strength, admitLeaf, targetLabel);
-									verifyExactChain(prefix, absenceProof.chain, strength, target, true);
-									if (absenceProof.resolvedPath && absenceProof.resolvedChain) {
-										verifyResolvedEndpoint(
-											prefix,
-											absenceProof.resolvedPath,
-											absenceProof.resolvedChain,
-											strength,
-											admitLeaf,
-											targetLabel,
-											target,
-											absenceProof.resolvedMode,
-										);
-									}
+									verifyCapturedProof(prefix, absenceProof, strength, admitLeaf, targetLabel, target);
 									continue;
 								}
 								if (requireAllCapturedProofs) {
-									if (supported) reason = `missing_validation_proof:${target}`;
-									supported = false;
+									fail(`missing_validation_proof:${target}`);
 									continue;
 								}
 								let firstMissing = target;
@@ -898,8 +876,7 @@ export function bindExecutionDomainProof(
 							}
 							const objProof = capturedProofs?.get(target);
 							if (requireAllCapturedProofs && objProof?.kind !== "object") {
-								if (supported) reason = `missing_validation_proof:${target}`;
-								supported = false;
+								fail(`missing_validation_proof:${target}`);
 								continue;
 							}
 							const targetLabel =
@@ -924,13 +901,10 @@ export function bindExecutionDomainProof(
 							const prevMask = observedMasks.get(target) ?? 0;
 							if ((prevMask & obsMask) === obsMask) continue;
 							const trustedDirectChain =
-								sealOptions?.trustCapturedChains === true &&
 								input.kind !== "absence" &&
 								input.kind !== "symlink" &&
 								objProof?.kind === "object" &&
-								!objProof.resolvedPath &&
-								objProof.chain.length > 0 &&
-								objProof.chain.every((node) => node.isSymlink === false) &&
+								canTrustDirectChain(objProof) &&
 								(!admitLeaf ||
 									((!reqBlocks || objProof.chain[0]!.blocks !== undefined) &&
 										(!reqBlksize || objProof.chain[0]!.blksize !== undefined)));
@@ -949,28 +923,9 @@ export function bindExecutionDomainProof(
 									? path.resolve(path.join(realpathSync.native(path.dirname(target)), path.basename(target)))
 									: realpathSync.native(target);
 							let symlinkResolved = true;
-							if (objProof?.kind === "object") {
-								verifyExactChain(target, objProof.chain, strength, target, true);
-								if (objProof.resolvedPath && objProof.resolvedChain) {
-									verifyResolvedEndpoint(
-										target,
-										objProof.resolvedPath,
-										objProof.resolvedChain,
-										strength,
-										admitLeaf,
-										targetLabel,
-										target,
-										objProof.resolvedMode,
-									);
-								} else if (needsResolve) {
-									try {
-										const resolved = resolveCurrent();
-										if (resolved !== target) observe(resolved, strength, admitLeaf, targetLabel);
-									} catch (error) {
-										if (input.kind !== "symlink" || (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-										symlinkResolved = false;
-									}
-								}
+							const hasObjProof = objProof?.kind === "object";
+							if (hasObjProof) {
+								verifyCapturedProof(target, objProof, strength, admitLeaf, targetLabel, target);
 								if (admitLeaf && (reqBlocks || reqBlksize)) {
 									const followedTerminal = !noFollowLeaf && objProof.resolvedPath && objProof.resolvedChain && objProof.resolvedMode === "follow";
 									const terminalPath = followedTerminal ? objProof.resolvedPath! : target;
@@ -978,35 +933,27 @@ export function bindExecutionDomainProof(
 									if (terminalNode)
 										admitObject(terminalNode.dev, terminalNode.ino, terminalPath, reqBlocks, reqBlksize, terminalNode);
 								}
-							} else {
-								if (capturedProofs?.size && input.kind === "symlink") {
-									const parentPath = path.dirname(target);
-									const parentProof = capturedProofs.get(parentPath);
-									if (parentProof?.kind === "object") {
-										verifyExactChain(parentPath, parentProof.chain, "binding", target, false);
-									}
-								}
-								// Preserve symlink lookup ancestors as well as the resolved object's ancestors.
-								if (needsResolve) {
-									try {
-										const resolved = resolveCurrent();
-										if (resolved !== target) {
-											observe(resolved, strength, admitLeaf, targetLabel);
+							} else if (capturedProofs?.size && input.kind === "symlink") {
+								const parentPath = path.dirname(target);
+								const parentProof = capturedProofs.get(parentPath);
+								if (parentProof?.kind === "object")
+									verifyExactChain(parentPath, parentProof.chain, "binding", target, false);
+							}
+							// Preserve symlink lookup ancestors as well as the resolved object's ancestors.
+							if (needsResolve && !(hasObjProof && objProof.resolvedPath && objProof.resolvedChain)) {
+								try {
+									const resolved = resolveCurrent();
+									if (resolved !== target) {
+										observe(resolved, strength, admitLeaf, targetLabel);
+										if (!hasObjProof) {
 											const resolvedProof = capturedProofs?.get(path.resolve(resolved));
-											if (resolvedProof?.kind === "object") {
-												verifyExactChain(
-													path.resolve(resolved),
-													resolvedProof.chain,
-													strength,
-													target,
-													true,
-												);
-											}
+											if (resolvedProof?.kind === "object")
+												verifyExactChain(path.resolve(resolved), resolvedProof.chain, strength, target, true);
 										}
-									} catch (error) {
-										if (input.kind !== "symlink" || (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-										symlinkResolved = false;
 									}
+								} catch (error) {
+									if (input.kind !== "symlink" || (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+									symlinkResolved = false;
 								}
 							}
 							if (symlinkResolved) observedMasks.set(target, prevMask | obsMask);
@@ -1042,13 +989,7 @@ export function bindExecutionDomainProof(
 							admitted = true;
 						}
 						for (const missingName of ephemeralCheckedNames) {
-							let absent = false;
-							try {
-								absent = lstatSync(missingName, { throwIfNoEntry: false }) === undefined;
-							} catch {
-								/* Only ENOENT proves absence. */
-							}
-							if (!absent) {
+							if (!isMissingNow(missingName)) {
 								reason = `input_changed:seal_chain:absence_present:${missingName}`;
 								return false;
 							}
