@@ -571,13 +571,14 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		entry.fulfilled = true;
 		this.releaseUnreferenced(entry);
 	}
-	/** A concrete request releases only its own submission, never another user of the same computation. */
+	/** A subscription owns its choice from the first lookup pin through publication. */
 	fulfill(id: string, key: ActionKey) {
 		const handle = this.handles.get(id);
 		const entry = handle?.entry;
-		if (!entry || handle.released || entry.parent || entry.key?.key !== key.key) return;
+		if (!entry || handle.released || entry.parent || entry.key?.key !== key.key) return false;
 		this.release(id);
 		this.fulfilled(entry);
+		return true;
 	}
 	private releaseUnreferenced(entry: Entry<Output>, retire = false) {
 		if (this.hasActiveLeases(entry, retire)) return;
@@ -1019,6 +1020,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			const rebuild = missing && candidateBranch(entry)?.reconstructionScope === "current_action";
 			if (rebuild && (exhausted?.has(entry) || exhausted?.has(entry.route.fingerprint))) continue;
 			entry.pins++;
+			if (handle && match.kind === "exact") handle.entry = entry;
 			let claimed = false;
 			let releaseView: (() => void) | undefined;
 			let retire = false;
@@ -1220,6 +1222,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			} finally {
 				releaseView?.();
 				if (claimed) entry.committing = false;
+				if (handle?.entry === entry && !entry.handles.has(handle)) handle.entry = undefined;
 				this.unpin(entry, retire);
 				this.trim();
 			}

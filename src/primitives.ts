@@ -878,8 +878,9 @@ export function createEventLoopSlice(signal?: AbortSignal): () => Promise<void> 
 		const idx = step++;
 		if ((idx & EVENT_LOOP_ABORT_CHECK_MASK) === 0) signal?.throwIfAborted();
 		if (idx === 0 || (idx & EVENT_LOOP_YIELD_CHECK_MASK) !== 0) return undefined;
-		if (performance.now() - sliceStart >= EVENT_LOOP_SLICE_MS) {
-			const wait = isForegroundPriority() ? yieldEventLoop() : yieldBackgroundSlice(signal);
+		const foreground = isForegroundPriority();
+		if ((!foreground && foregroundActive) || performance.now() - sliceStart >= EVENT_LOOP_SLICE_MS) {
+			const wait = foreground ? yieldEventLoop() : yieldBackgroundSlice(signal);
 			return wait.then(() => {
 				signal?.throwIfAborted();
 				sliceStart = performance.now();

@@ -766,6 +766,7 @@ function assembleAgentExecutionHost(
 			key: ActionKey;
 			turnID: string;
 			startDecision: number;
+			delivery?: ExecutionCall;
 			lastDecision: number;
 			after?: string;
 			refuted: AbortController;
@@ -941,10 +942,18 @@ function assembleAgentExecutionHost(
 					// Once delivery falls through to execution it owns this occurrence. Already admitted work is unaffected.
 					const { occurrence } = state;
 					occurrence?.admit.abort();
-					const onLaunched = occurrence && action && local ? () => {
-						if (!occurrence.runID || signal.aborted) return;
-						local.fulfill(occurrence.runID, action);
-						occurrence.runID = undefined;
+					const horizon = turns.get(state.turnID)?.sequence ?? decision;
+					const onLaunched = action && local ? () => {
+						if (signal.aborted) return;
+						if (occurrence?.runID) {
+							local.fulfill(occurrence.runID, action);
+							occurrence.runID = undefined;
+						}
+						// A root whose last predicted use is starting has spent its demand. Keep the receipt for attribution.
+						for (const [id, p] of predictions) {
+							if (p.delivery || p.after || p.lastDecision > horizon || p.key.key !== action.key || p.state.kind !== "running") continue;
+							if (local.fulfill(id, action)) p.delivery = call;
+						}
 					} : undefined;
 					const { tool, turnID, binding, executor } = state;
 					const scope = { sessionID, turnID, callID: call.id };
@@ -1236,7 +1245,7 @@ function assembleAgentExecutionHost(
 									p.state = { kind: "completed", producerRunID: completion.producerRunID ?? run.runID };
 								else {
 									p.state = { kind: "terminated" };
-									if (predictions.has(run.runID))
+									if (predictions.has(run.runID) && !p.delivery)
 										settlePrediction(
 											run.runID,
 											p,
@@ -1614,6 +1623,7 @@ function assembleAgentExecutionHost(
 						),
 					);
 				for (const [id, p] of predictions) {
+					if (p.delivery && p.delivery !== call) continue;
 					const relation = action && actionKeyMatch(p.key, action);
 					if (relation) matched.push(p.identity);
 					const credit = () => {

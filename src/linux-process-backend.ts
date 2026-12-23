@@ -1944,8 +1944,10 @@ export class LinuxProcessReuseBackend {
 							publishSignal,
 						);
 						for (const [i, item] of preparedChildren.entries()) {
-							if (item === "pending") return children[i];
-							if (item) intervals.push(item);
+							if (item === "pending") {
+								const child = children[i]!;
+								recordedChildren.set(child.source, child);
+							} else if (item) intervals.push(item);
 						}
 					}
 					const wholeObserved = await wholeObservedPromise;
@@ -1991,20 +1993,24 @@ export class LinuxProcessReuseBackend {
 					}
 				});
 			};
-			// A request transfers the closed image to the same lane as final publication. Once closed,
-			// the lane owns every remaining image, including any returned by an earlier partial read.
+			// One observation frontier serves all closed intervals requested before the drain.
+			let requestedChildren: Child[] = [];
 			const deliver = AsyncLocalStorage.bind((source: ObservedImage, entry = recordedChildren.get(source)) => {
 				if (!entry || sealing.sealed) return;
 				recordedChildren.delete(source);
-				void sealing.serialize(async () => {
+				if (requestedChildren.push(entry) !== 1) return;
+				void sealing.serialize(() => runDetachedPublication(async () => {
+					await waitForForegroundDrain();
+					const ready = requestedChildren;
+					requestedChildren = [];
 					try {
-						const pending = await runDetachedPublication(() => withRetainedFilesystemReadView(() => seal([entry])));
-						if (pending) return void recordedChildren.set(source, pending);
+						await withRetainedFilesystemReadView(() => seal(ready));
 					} catch (error) {
 						this.setError(undefined, "actor_child:" + errorMessage(error));
+					} finally {
+						for (const child of ready) if (!recordedChildren.has(child.source)) withdraw(child.work);
 					}
-					withdraw(entry.work);
-				});
+				}));
 			});
 			const spawn = (held: boolean) => {
 				started = true;
