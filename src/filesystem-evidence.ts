@@ -23,6 +23,7 @@ import { getSystemErrorName } from "node:util";
 import { speculativeConfig } from "./config-schema.ts";
 import {
 	containsFilesystemPath,
+	createEventLoopSlice,
 	isNormalizedAbsolutePosix,
 	sha256Digest,
 	slash,
@@ -970,6 +971,7 @@ export async function mapFilesystem<Input, Output>(
 	run: (value: Input) => Promise<Output>,
 	signal?: AbortSignal,
 ) {
+	const slice = createEventLoopSlice(signal);
 	const output: Output[] = [];
 	let cursor = 0;
 	const pending = Array.from(
@@ -977,9 +979,12 @@ export async function mapFilesystem<Input, Output>(
 			length: Math.min(speculativeConfig().filesystem.concurrency, values.length),
 		},
 		async () => {
-			while (cursor < values.length) {
+			for (;;) {
+				const pause = slice();
+				if (pause) await pause;
 				signal?.throwIfAborted();
 				const index = cursor++;
+				if (index >= values.length) break;
 				output[index] = await run(values[index]);
 			}
 		},

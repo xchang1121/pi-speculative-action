@@ -884,13 +884,18 @@ export class WorkspaceStructureCapture {
 		const pending = [{ relative: "", replaced: false, subtree: false }];
 		let files = 0;
 		let complete = !this.versions || changes !== undefined;
+		const captureSlice = createEventLoopSlice(options.signal);
 		for (let cursor = 0; cursor < pending.length;) {
+			const batchPause = captureSlice();
+			if (batchPause) await batchPause;
 			options.signal?.throwIfAborted();
 			const batch = pending.slice(cursor, cursor + speculativeConfig().filesystem.concurrency);
 			cursor += batch.length;
 			const captured = await mapFilesystem(
 				batch,
 				async ({ relative, replaced, subtree }) => {
+					const itemPause = captureSlice();
+					if (itemPause) await itemPause;
 					options.signal?.throwIfAborted();
 					subtree ||= options.directories?.get(relative) === "subtree";
 					const prior = previous?.get(relative);
@@ -5827,25 +5832,31 @@ export class WorkspaceSandboxService {
 			if (sharedLive) {
 				const liveDriver: "thinkfs" | "overlayfs" = driver === "thinkfs" ? "thinkfs" : "overlayfs";
 				const liveOpts = this.bindLiveSource(watchKey, liveDriver, options);
-				const candidateBaseline = await this.ensureLiveOverlayBaseline(
-					sourceRoot,
-					watchKey,
-					liveDriver,
-					liveOpts,
-					options.signal,
-				);
-				options.signal?.throwIfAborted();
-				if (this.oversize !== prior) {
-					const postWarmupOversize = await this.checkOversize(
-						this.oversize,
+				const maxAttempts = Math.max(1, configured.stabilityAttempts);
+				for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+					const candidateBaseline = await this.ensureLiveOverlayBaseline(
 						sourceRoot,
-						configured.maxTreeBytes,
-						configured.maxTreeEntries,
-						configured.excludes,
+						watchKey,
+						liveDriver,
+						liveOpts,
+						options.signal,
 					);
-					if (postWarmupOversize) throw postWarmupOversize;
-				}
-				if (candidateBaseline && this.isLiveBaselineClean(watchKey, candidateBaseline, versions)) {
+					options.signal?.throwIfAborted();
+					if (this.oversize !== prior) {
+						const postWarmupOversize = await this.checkOversize(
+							this.oversize,
+							sourceRoot,
+							configured.maxTreeBytes,
+							configured.maxTreeEntries,
+							configured.excludes,
+						);
+						if (postWarmupOversize) throw postWarmupOversize;
+					}
+					if (!candidateBaseline) break;
+					if (!this.isLiveBaselineClean(watchKey, candidateBaseline, versions)) {
+						if (attempt < maxAttempts) continue;
+						break;
+					}
 					const gen = candidateBaseline.thinkfsGeneration?.retain();
 					const clonedCursor = candidateBaseline.baselineCursor
 						? versions.cloneObservationCursor(candidateBaseline.baselineCursor)
@@ -5858,8 +5869,8 @@ export class WorkspaceSandboxService {
 					));
 					const stillFresh = () => this.isLiveBaselineClean(watchKey, candidateBaseline, versions);
 					let handoffValid = false;
+					let baselineInvalidated = false;
 					try {
-						let baselineInvalidated = false;
 						if (!preserveHardlinks) {
 							const acquired = await this.acquireLiveOverlayMount(
 								sourceRoot,
@@ -5888,6 +5899,7 @@ export class WorkspaceSandboxService {
 							thinkfsGeneration = gen;
 							thinkfsProofCache = candidateBaseline.thinkfsProofCache;
 							branchCursor = clonedCursor;
+							break;
 						}
 					} finally {
 						if (!handoffValid) {
@@ -5895,6 +5907,8 @@ export class WorkspaceSandboxService {
 							if (clonedCursor) void Promise.resolve(clonedCursor.release()).catch(() => {});
 						}
 					}
+					if ((baselineInvalidated || !stillFresh()) && attempt < maxAttempts) continue;
+					break;
 				}
 				if (!captured) {
 					// Single-publisher rule: never mutate or delete shared `sourceBaselines` from fallback; take one private capture.
