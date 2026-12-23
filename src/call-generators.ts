@@ -127,35 +127,68 @@ interface IssueOptions {
 	readonly occurrence?: ReturnType<typeof callOccurrence>;
 }
 export interface ProposalBranch {
+	readonly version: object;
 	readonly signal?: AbortSignal;
 	issue(prediction: Prediction, options?: IssueOptions): Promise<GeneratedCall | undefined>;
 	fork(options?: { readonly signal?: AbortSignal }): ProposalBranch;
 }
-/** A final batch reuses only the ordered prefix actually issued on this branch. */
-export function proposalStream(
-	root: ProposalBranch,
-	issue: (branch: ProposalBranch, call: Prediction) => Promise<GeneratedCall | undefined> =
-		(branch, call) => branch.issue(call).catch(() => undefined),
-) {
-	const prefix: { key: string; task: Promise<GeneratedCall | undefined>; after: ProposalBranch }[] = [];
-	const signature = (call: Prediction) => stableStringify([call.tool, call.input]);
-	return {
-		get length() { return prefix.length; },
-		append(call: Prediction) {
-			const after = (prefix.at(-1)?.after ?? root).fork();
-			prefix.push({ key: signature(call), task: issue(after, call), after });
-		},
-		finish(calls?: readonly Prediction[]) {
-			if (!calls) return prefix.map((entry) => entry.task);
-			let suffix: ProposalBranch | undefined;
-			return calls.map((call, index) => {
-				const prior = prefix[index];
-				if (!suffix && prior?.key === signature(call)) return prior.task;
-				suffix ??= (prefix[index - 1]?.after ?? root).fork();
-				return issue(suffix, call);
-			});
-		},
+/** A revision retains each live call in the same causal version, including its original run handle. */
+export function proposalStream(root: ProposalBranch, track?: (task: ReturnType<ProposalBranch["issue"]>) => void) {
+	type Demand = {
+		id: number; refs: number; after: ProposalBranch; controller: AbortController;
+		task: ReturnType<ProposalBranch["issue"]>; forget(): void;
 	};
+	const versions = new WeakMap<object, Map<string, Demand>>();
+	let serial = 0;
+	function create() {
+		let members: Demand[] = [];
+		const occurrences = new Map<string, number>();
+		const append = (call: Prediction) => {
+			const prior = members.at(-1)?.after ?? root;
+			const index = versions.get(prior.version) ?? new Map<string, Demand>();
+			versions.set(prior.version, index);
+			const signature = stableStringify([call.tool, call.input]);
+			const position = occurrences.get(signature) ?? 0;
+			occurrences.set(signature, position + 1);
+			const key = position + ":" + signature;
+			let item = index.get(key);
+			if (!item) {
+				const after = prior.fork(), controller = new AbortController();
+				const task = after.issue(call, { signal: controller.signal }).catch(() => undefined);
+				const forget = () => { if (index.get(key)?.task === task) index.delete(key); };
+				item = { id: ++serial, refs: 0, task, after, controller, forget };
+				index.set(key, item);
+				track?.(task);
+				void task.then((issued) => {
+					if (!issued) return forget();
+					void issued.run.completion.then((done) => { if (done.status !== "completed") forget(); }, forget);
+				});
+			}
+			if (item.after.version !== prior.version) occurrences.clear();
+			item.refs++;
+			members.push(item);
+		};
+		const replace = (calls: readonly Prediction[]) => {
+			const prior = members;
+			members = [];
+			occurrences.clear();
+			for (const call of calls) append(call);
+			for (const item of prior) if (!--item.refs) {
+				item.forget();
+				item.controller.abort();
+			}
+		};
+		return {
+			get length() { return members.length; },
+			get key() { return members.map(item => item.id).join(","); },
+			fork: create, append, release: () => replace([]),
+			finish(calls?: readonly Prediction[]) {
+				if (calls) replace(calls);
+				return members.map(item => item.task);
+			},
+		};
+	}
+	return create();
 }
 /** Private to the generators and their learning/telemetry; only concrete calls cross the session. */
 export interface GeneratorTurn extends RuntimeTurnContext<AgentStartInput, AgentStateData> {

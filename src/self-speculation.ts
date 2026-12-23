@@ -1,7 +1,7 @@
 import type { Api, AssistantMessageEvent, Context, Model } from "@earendil-works/pi-ai";
 import { hash, randomUUID } from "node:crypto";
 import type { ActionKey } from "./action-semantics.ts";
-import { proposalStream, type CallGenerator, type Prediction, type ProposalBranch } from "./call-generators.ts";
+import { proposalStream, type CallGenerator, type Prediction } from "./call-generators.ts";
 import {
 	DEFAULT_SPECULATIVE_CONFIG,
 	speculativeConfig,
@@ -65,13 +65,9 @@ interface PendingFork {
 	stopped: boolean;
 }
 interface ForkStreamBranch {
+	readonly attempt: number;
 	readonly issued: ReturnType<typeof proposalStream>;
 	readonly buffered: Map<number, { readonly batch: ActorForkActionBatch; readonly call: ActorForkActionCall }>;
-}
-interface ForkAttemptScope {
-	readonly controller: AbortController;
-	readonly signal: AbortSignal;
-	readonly streams: Map<string, ForkStreamBranch>;
 }
 /** Single-slot backpressure Actor probe source: probes continuously as new stream deltas arrive while at most one fork is in flight. */
 export class ActorForkPlanSource {
@@ -84,65 +80,26 @@ export class ActorForkPlanSource {
 			if (!pending) return;
 			const feedback = pending.reuseFeedback;
 			await turn.request("self-speculation","proposal",turn.signal, async signal => {
-				let count = 0;
 				let latestAttempt = -1;
-				const attempts = new Map<number, ForkAttemptScope>();
-				const batchesBySequence = new Map<string, { attempt: number; controller: AbortController }>();
 				const pendingIssues: Promise<unknown>[] = [];
-				const batchSeqKey = (calls: readonly ActorForkActionCall[]) =>
-					stableStringify(calls.map((c) => [c.tool, c.input]));
-				const scopeFor = (attempt: number): ForkAttemptScope => {
-					let scope = attempts.get(attempt);
-					if (!scope) {
-						const controller = new AbortController();
-						scope = {
-							controller,
-							signal: AbortSignal.any([signal, controller.signal]),
-							streams: new Map(),
-						};
-						attempts.set(attempt, scope);
-					}
-					return scope;
-				};
+				const proposals = proposalStream(turn.branch({ signal }), task => pendingIssues.push(task));
+				const streams = new Map<string, ForkStreamBranch>();
+				const batchesBySequence = new Map<string, {
+					attempt: number; issued: ForkStreamBranch["issued"]; controller: AbortController;
+				}>();
 				const proposal = (batch: ActorForkActionBatch, call: ActorForkActionCall): Prediction => ({
 					...call, source: "self-speculation", group: "self-speculation:" + turnID + ":" + batch.id, feedback,
 				});
-				const issueCall = (branch: ProposalBranch, call: Prediction) => {
-					const settled = branch.issue(call).then(
-							(item) => {
-								if (item) count++;
-								return item;
-							},
-							() => undefined,
-						);
-					pendingIssues.push(settled);
-					return settled;
-				};
 				const issueBatches = (batches: readonly ActorForkActionBatch[], additive: boolean) => {
-					let committedAttempt: number | undefined;
-					for (const batch of batches) {
-						if (!batch.streaming && batch.probeAttempt !== undefined) {
-							if (committedAttempt === undefined || batch.probeAttempt > committedAttempt)
-								committedAttempt = batch.probeAttempt;
-						}
-					}
-					const superseding = committedAttempt !== undefined && committedAttempt > latestAttempt;
-					if (committedAttempt !== undefined && committedAttempt < latestAttempt) return;
-					if (superseding) latestAttempt = committedAttempt!;
-					const newAttemptTasks: Promise<unknown>[] = [];
+					const previous = latestAttempt;
 					for (const batch of batches) {
 						const attempt = batch.probeAttempt ?? 0;
-						if (batch.probeAttempt !== undefined && attempt < latestAttempt) continue;
-						const scope = scopeFor(attempt);
-						const branchName = batch.branch ?? "primary";
-						const stream = () => proposalStream(turn.branch({ signal: scope.signal }), issueCall);
-						let state = scope.streams.get(branchName);
+						if (attempt < latestAttempt) continue;
+						const id = attempt + ":" + (batch.branch ?? "primary");
+						const state = streams.get(id) ?? { attempt, issued: proposals.fork(), buffered: new Map() };
+						const { issued, buffered } = state;
 						if (batch.streaming) {
-							if (!state) {
-								state = { issued: stream(), buffered: new Map() };
-								scope.streams.set(branchName, state);
-							}
-							const { issued, buffered } = state;
+							streams.set(id, state);
 							const start = batch.position ?? issued.length;
 							for (const [offset, call] of batch.calls.entries()) {
 								const position = start + offset;
@@ -155,35 +112,28 @@ export class ActorForkPlanSource {
 							}
 							continue;
 						}
-						const seqKey = batchSeqKey(batch.calls);
-						const batchPromises = (state?.issued ?? stream()).finish(batch.calls.map((call) => proposal(batch, call)));
-						if (superseding && batch.probeAttempt === committedAttempt) newAttemptTasks.push(...batchPromises);
-						if (batchPromises.length) {
-							const pending = batchesBySequence.get(seqKey) ?? { attempt, controller: new AbortController() };
-							pending.attempt = attempt;
-							batchesBySequence.set(seqKey, pending);
-							turn.batch("self-speculation", batchPromises, { signal: pending.controller.signal });
+						streams.delete(id);
+						if (!additive) latestAttempt = attempt;
+						const tasks = issued.finish(batch.calls.map(call => proposal(batch, call)));
+						const prior = batchesBySequence.get(issued.key);
+						if (prior) {
+							prior.attempt = Math.max(prior.attempt, attempt);
+							issued.release();
+						} else {
+							const controller = new AbortController();
+							batchesBySequence.set(issued.key, { attempt, issued, controller });
+							turn.batch("self-speculation", tasks, { signal: controller.signal });
 						}
 					}
-					if (superseding && !additive) {
-						// Wait for the replacement attempt's handles to attach before withdrawing superseded attempts' leases.
-						const targetAttempt = committedAttempt!;
-						pendingIssues.push(
-							Promise.allSettled(newAttemptTasks).then(() => {
-								for (const [oldAttempt, oldScope] of [...attempts]) {
-									if (oldAttempt < targetAttempt) {
-										attempts.delete(oldAttempt);
-										oldScope.controller.abort();
-									}
-								}
-								for (const [key, batch] of batchesBySequence) {
-									if (batch.attempt < targetAttempt) {
-										batchesBySequence.delete(key);
-										batch.controller.abort();
-									}
-								}
-							}),
-						);
+					if (latestAttempt <= previous) return;
+					for (const [key, batch] of batchesBySequence) if (batch.attempt < latestAttempt) {
+						batchesBySequence.delete(key);
+						batch.controller.abort();
+						batch.issued.release();
+					}
+					for (const [key, stream] of streams) if (stream.attempt < latestAttempt) {
+						streams.delete(key);
+						stream.issued.release();
 					}
 				};
 				for (const queued of pending.queuedBatches.splice(0)) issueBatches(queued.batches, queued.additive);
@@ -202,8 +152,7 @@ export class ActorForkPlanSource {
 					});
 					if (pending.onBatches === issueBatches) pending.onBatches = undefined;
 				}
-				await Promise.allSettled(pendingIssues);
-				return count;
+				return (await Promise.all(pendingIssues)).filter(Boolean).length;
 			});
 		},
 	};

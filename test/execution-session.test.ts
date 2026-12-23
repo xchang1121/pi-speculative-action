@@ -782,12 +782,15 @@ test("handles unadoptable exclusive branches, preserves active parent branches, 
 		expect(host.fallbacks).toHaveLength(2); await host.finish();
 		hostBytes = 65536; readSpy.mockClear(); host.fallbacks.length = 0;
 		fork.startTurn("t-wr"); await host.start("t-wr");
-		fork.publish("t-wr", [{ id: "g", calls: [{ id: "w", index: 0, tool: "write", input: { path: "note.txt", content: "fresh\n" } }] }]);
+		const write = { id: "w", index: 0, tool: "write", input: { path: "note.txt", content: "fresh\n" } };
+		fork.emit("t-wr", [{ id: "g1", probeAttempt: 1, calls: [write] }]);
 		await host.ready(["note.txt"]);
+		fork.publish("t-wr", [{ id: "g2", probeAttempt: 2, calls: [write] }]);
 		await host.execute("write", { path: "note.txt", content: "fresh\n" }, undefined, "aw");
 		expect((await host.execute("read", { path: "note.txt" }, undefined, "ar")).content[0]).toMatchObject({ type: "text", text: expect.stringContaining("fresh") });
 		expect(readSpy).not.toHaveBeenCalled();
 		expect(host.actors.at(-1)?.settlement.provider).toMatchObject({ kind: "speculative", match: { kind: "inputs" } });
+		expect(host.materialized.filter(c => c.turnID === "t-wr" && c.source === "self-speculation")).toHaveLength(1);
 		await host.finish();
 		hostCap = 512; fork.startTurn("t-roots"); await host.start("t-roots");
 		fork.publish("t-roots", [{ id: "roots", calls: [

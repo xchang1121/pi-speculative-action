@@ -1292,6 +1292,7 @@ function assembleAgentExecutionHost(
 				// Only a declared mutation advances the predicted workspace. Forks keep the prefix they received.
 				const create = (version: Promise<string | undefined>, signal?: AbortSignal): ProposalBranch => ({
 					signal,
+					get version() { return version; },
 					fork: (own) => create(version, combineSignals(signal, own?.signal)),
 					issue(prediction, own) {
 						const prior = version;
