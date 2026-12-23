@@ -275,22 +275,16 @@ test("streams NDJSON fork calls before completion and deduplicates across final 
 		});
 		// First tool_call executes while the fork NDJSON stream is still open.
 		await host.ready(["first.txt"], "self-speculation");
-		streamRes.write(JSON.stringify({
-			event: "tool_call", index: 1,
-			call: { name: "read", arguments: { path: "second.txt" } },
-		}) + "\n");
+		// The final action survives even when the D3 prefix only identifies the first call.
+		const first = { name: "read", arguments: { path: "first.txt" }, index: 0 };
 		streamRes.end(JSON.stringify({
 			event: "done",
 			receipt: {
 				registered: true, draft_token_count: 12,
-				details: { bundle: { candidate_count: 1, candidates: [{
-					candidate_ids: ["self:stream"], sources: ["self-speculation"],
-					tool_calls: [
-						{ name: "read", arguments: { path: "first.txt" }, index: 0 },
-						{ name: "read", arguments: { path: "second.txt" }, index: 1 },
-					],
-					fork: { total_ms: 9 },
-				}] } },
+				details: {
+					fork_branches: [{ branch: "primary", calls: [first, { name: "read", arguments: { path: "second.txt" }, index: 1 }] }],
+					bundle: { candidates: [{ candidate_ids: ["self:stream"], sources: ["self-speculation"], tool_calls: [first] }] },
+				},
 			},
 		}) + "\n");
 		await host.ready(["second.txt"], "self-speculation");
