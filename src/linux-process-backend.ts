@@ -131,7 +131,6 @@ import {
 	sha256Digest,
 	slash,
 	speculativeTempDir,
-	isForegroundPriority,
 	stableEqual,
 	waitForForegroundDrain,
 	waitForForegroundIdle,
@@ -541,7 +540,7 @@ export interface ProcessDelivery {
 export interface LinuxProcessSession extends ProcessDelivery {
 	readonly executor: ProcessExecutor;
 	/** Seal the session's owned workspace interval before validation. */
-	readonly seal: (changes?: readonly SandboxWorkspaceChange[]) => Promise<readonly SandboxWorkspaceChange[]>;
+	readonly seal: () => Promise<readonly SandboxWorkspaceChange[]>;
 	readonly close: () => Promise<void>;
 }
 type ReadyBackend = Awaited<ReturnType<LinuxProcessReuseBackend["probe"]>>;
@@ -804,7 +803,7 @@ function processComputation(input: ProcessComputationInput, publication: AbortSi
 		sourceMounts: readFileSync("/proc/self/mountinfo", "utf8"),
 		publication,
 		lease,
-		ownership: new ProcessHandoffOwnership(input.onOperationAdopted, input.acceptOperationScope, undefined, lease),
+		ownership: new ProcessHandoffOwnership(input.acceptOperationScope, lease),
 		release: undefined as (() => Promise<void>) | undefined,
 		adoptable: input.adoptable !== false,
 		scope: snapshotExecutionScope(input.scope),
@@ -1018,7 +1017,6 @@ interface ProcessConsumer {
 	readonly parentProof?: ReturnType<typeof executionDomainProof>;
 	readonly validationCache?: SharedValidationCache;
 	readonly delivery: "ready" | {
-		boostedWait: () => boolean;
 		onRetryAfterDelivery?: () => void;
 		acquireExecution?: ExecutionResourceContext["acquireExecution"];
 	};
@@ -1081,7 +1079,6 @@ function processLookupKeys(prototype: ExecPrototype) {
 }
 interface NativeObservation extends Pick<ExecutionResourceContext, "inputs" | "acceptOperationScope"> {
 	readonly scope?: ExecutionScope;
-	ordering: number;
 	closed: boolean;
 	readonly reuseEnabled: boolean;
 	readonly computations: TimelineDependency[];
@@ -1119,7 +1116,6 @@ export class LinuxProcessReuseBackend {
 	): Promise<Value> {
 		const observation: NativeObservation = {
 			scope: snapshotExecutionScope(scope),
-			ordering: 0,
 			closed: false,
 			reuseEnabled,
 			inputs: reuseEnabled ? inputs : undefined,
@@ -1480,9 +1476,6 @@ export class LinuxProcessReuseBackend {
 		metrics.lastError ??= this.actorCounters.lastError;
 		return Object.freeze(metrics);
 	}
-	producerMetrics(): LinuxProcessReuseMetrics {
-		return { ...this.counters };
-	}
 	/** Actor-path counters, excluding child reuse performed inside speculative worlds. */
 	actorMetrics(): LinuxProcessReuseMetrics {
 		return Object.freeze({ ...this.actorCounters });
@@ -1710,14 +1703,14 @@ export class LinuxProcessReuseBackend {
 				: canAdopt ? await prepare() : undefined;
 			const prototype = canAdopt ? identity?.prototype : undefined;
 			const scheduling = canAdopt ? identity?.scheduling : undefined;
-			const ownership = new ProcessHandoffOwnership(undefined, nativeObs?.acceptOperationScope);
+			const ownership = new ProcessHandoffOwnership(nativeObs?.acceptOperationScope);
 			const release = () => this.handoffs.withdrawOwner(ownership);
 			lifetime.defer(release);
 			let top: ProcessHandoff | undefined;
 			if (identity) {
 				const keys = processLookupKeys(identity.prototype);
 				const result = await TimelineInterval.outside(async () => {
-					let settle: ((consumed: boolean, forward?: boolean) => void) | undefined;
+					let settle: ((consumed: boolean) => void) | undefined;
 					try {
 						if (this.unstableCommands.has(keys.commandKey)) return;
 						const acquired = await this.acquireProcess(keys, {
@@ -2232,7 +2225,6 @@ export class LinuxProcessReuseBackend {
 			producer: inherited ? undefined : { ownership: session.ownership },
 			delivery: inherited ? "ready" : {
 				acquireExecution: input.acquireExecution, onRetryAfterDelivery: request && input.onRetryAfterDelivery,
-				boostedWait: () => session.lease.isBoosted || isForegroundPriority(),
 			},
 		}));
 		if (reserved.kind === "work") return {
@@ -2430,16 +2422,13 @@ export class LinuxProcessReuseBackend {
 		onStaleMetadata?: (target: string) => void,
 	) {
 		const { session, ready, readyAt, controller } = allocated;
-			let boundary: "tool" | "operation" | undefined;
 			let sealing: Promise<readonly SandboxWorkspaceChange[]> | undefined;
 			this.producers++;
 			const execute = <Value>(
-				kind: "tool" | "operation",
 				operation: () => Promise<Value>,
 			): Promise<Value> => {
-				if (session.lifecycle.sealed || sealing || (boundary && (kind !== "tool" || boundary !== kind)))
+				if (session.lifecycle.sealed || sealing)
 					return Promise.reject(new Error("process session execution boundary is already consumed"));
-				boundary = kind;
 				session.sealing.executions++;
 				releasePendingOutlet();
 				return session.lifecycle.admit(() =>
@@ -2498,7 +2487,7 @@ export class LinuxProcessReuseBackend {
 				...delivery, delivery,
 				executor: {
 					execute: (request) =>
-						execute("tool", async () => {
+						execute(async () => {
 							const { invocation } = session;
 							if (!invocation) throw new Error("process session has no whole-tool invocation");
 							if (session.lifecycle.sealed) throw new Error("Linux process session is closed");
@@ -2545,7 +2534,7 @@ export class LinuxProcessReuseBackend {
 						if (!retiring) controller.abort(new Error("Linux process session closed"));
 						if (aborted) session.domain.kill();
 						try {
-							if (sealing || (!aborted && boundary) || (retiring && session.sealing.pendingOutlet)) await seal().catch(() => undefined);
+							if (sealing || (!aborted && session.sealing.executions > 0) || (retiring && session.sealing.pendingOutlet)) await seal().catch(() => undefined);
 							else {
 								await session.lifecycle.drain();
 								const tx = await session.sealing.transaction?.catch(() => undefined);
@@ -3069,7 +3058,6 @@ export class LinuxProcessReuseBackend {
 						// A live stream depends on its own reader making progress. It can consume a proven result, never wait for a different stream.
 						delivery: liveInput(domain?.context) ? "ready" : {
 							onRetryAfterDelivery: outlet ? session.onRetryAfterDelivery : undefined,
-							boostedWait: () => session.task.lease.isBoosted || isForegroundPriority(),
 						},
 					}),
 				);
@@ -3188,7 +3176,7 @@ export class LinuxProcessReuseBackend {
 							await replay
 								.commitEffects(destinations)
 								.then(
-									() => acquired.settle?.(true, true),
+									() => acquired.settle?.(true),
 									(error) => {
 										writer.evidence = undefined;
 										acquired.settle?.(
@@ -4706,7 +4694,6 @@ export class LinuxProcessReuseBackend {
 				? decision
 				: { ...decision, observeTiming: (timing) => { if (!observation.closed) observation.heldClock.record(timing); } };
 		};
-		const order = observation ? ++observation.ordering : 0;
 		let settle: ((consumed: boolean) => void | Promise<void>) | undefined;
 		this.add(undefined, "requests");
 		try {
@@ -4792,7 +4779,7 @@ export class LinuxProcessReuseBackend {
 					).output;
 			const prototype = describe(digest);
 			const keys = processLookupKeys(prototype);
-			const { weakKey, weakKeys, commandKey } = keys;
+			const { weakKeys, commandKey } = keys;
 			if (
 				this.unstableCommands.has(commandKey) ||
 				(!this.handoffs.mayHaveAnyKey(weakKeys, true) &&
@@ -4866,16 +4853,6 @@ export class LinuxProcessReuseBackend {
 						dependencies: plan.certificate.dependencyCertificate.dependencies,
 						taints: plan.certificate.dependencyCertificate.taints,
 					});
-					if (scope)
-						acquired.producer?.ownership.adopted({
-							scope,
-							id: process.id,
-							sequence: order,
-							backend: "linux_process_reuse",
-							operationIdentity: weakKey,
-							executionMs: replay.observedMs,
-							computation,
-						});
 				},
 			});
 			settle = undefined;
@@ -7800,19 +7777,13 @@ function verifyProcessOutput(
 		incompleteReasons: [...observation.incompleteReasons, "output_bytes_unproven"],
 	};
 }
-function processStat(pid: number) {
+function processGroup(pid: number): number | undefined {
 	try {
 		const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
 		const end = stat.lastIndexOf(")");
 		if (end < 0) return undefined;
-		// After comm, /proc/<pid>/stat starts at state (field 3). Keep starttime in kernel ticks.
-		const fields = stat.slice(end + 2).split(" ");
-		const pgid = Number(fields[2]);
-		return {
-			parent: Number(fields[1]),
-			group: Number.isSafeInteger(pgid) && pgid > 1 ? pgid : undefined,
-			birth: fields[19], // starttime, field 22
-		};
+		const pgid = Number(stat.slice(end + 2).split(" ")[2]);
+		return Number.isSafeInteger(pgid) && pgid > 1 ? pgid : undefined;
 	} catch {
 		return undefined;
 	}
@@ -7855,14 +7826,14 @@ function killProcessTree(rootPid: number): void {
 			/* Process or group may already have exited. */
 		}
 	};
-	const hostPgid = process.platform === "linux" ? processStat(process.pid)?.group : undefined;
+	const hostPgid = process.platform === "linux" ? processGroup(process.pid) : undefined;
 	const killDescendants = () => {
 		if (process.platform !== "linux") return;
 		const descendants = collectDescendantPids(rootPid);
 		const pgids = new Set<number>();
 		if (hostPgid !== undefined) {
 			for (const pid of descendants) {
-				const pgid = processStat(pid)?.group;
+				const pgid = processGroup(pid);
 				if (pgid && pgid !== rootPid && pgid !== hostPgid && pgid !== process.pid) pgids.add(pgid);
 			}
 		}
@@ -7903,10 +7874,7 @@ async function runSpawn(
 		readonly onProcessTiming?: (event: "started" | "exited", timestampMs: number) => void;
 		readonly onAbort?: () => void;
 		readonly onOutputEndpoints?: (endpoints: readonly [string, string]) => void;
-		readonly onControl?: (
-			channel: import("node:stream").Duplex,
-			wake: () => boolean,
-		) => () => void | Promise<void>;
+		readonly onControl?: (channel: import("node:stream").Duplex) => () => void | Promise<void>;
 	},
 ): Promise<SpawnOutcome> {
 	options.signal?.throwIfAborted();
@@ -8023,10 +7991,7 @@ async function runSpawn(
 	);
 	let releaseControl: (() => void | Promise<void>) | undefined;
 	try {
-		if (options.onControl)
-			releaseControl = options.onControl(child.stdio[3] as import("node:stream").Duplex, () =>
-				child.kill("SIGUSR2"),
-			);
+		if (options.onControl) releaseControl = options.onControl(child.stdio[3] as import("node:stream").Duplex);
 		const [result] = await Promise.all([completed, drained]);
 		if (options.signal?.aborted) throw new Error("aborted");
 		if (timedOut) throw new Error(`timeout:${options.timeout}`);

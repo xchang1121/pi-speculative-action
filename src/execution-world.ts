@@ -564,18 +564,6 @@ export interface WorldCheckpoint {
 	readonly lineage: string;
 	readonly depth: number;
 }
-/** Delivered only after the authoritative OS boundary confirms the internal result was consumed. */
-export interface ExecutionOperationAdoption {
-	readonly scope: ExecutionScope;
-	readonly id: string;
-	readonly sequence: number;
-	readonly backend: string;
-	readonly operationIdentity: string;
-	/** What producing the adopted result took, which the adopting call did not spend. */
-	readonly executionMs?: number;
-	/** The exact successful-consumption receipt also passed to authoritative computation accounting. */
-	readonly computation?: TimelineDependency;
-}
 /** Release this workspace execution. A completed child can still own an independent proof. */
 export class ExecutionRetired extends DOMException {
 	constructor() { super("Execution retired", "AbortError"); }
@@ -685,7 +673,6 @@ export interface ExecutionResourceContext {
 	readonly lease?: ComputationLease;
 	readonly inputs?: (path?: string) => Iterable<object>;
 	readonly onInputSource?: (source: object) => void;
-	readonly onOperationAdopted?: (adoption: ExecutionOperationAdoption) => void;
 	readonly acceptOperationScope?: (scope: ExecutionScope, salvage?: boolean) => boolean;
 	/** A failed root receipt. Backends with independent publications report the current set,
 	 * including an empty set. Only a root-only route can reject the entire computation. */

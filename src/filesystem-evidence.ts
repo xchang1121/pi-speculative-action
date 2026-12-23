@@ -1039,13 +1039,6 @@ export type StableFilesystemCapture = {
 	/** Optional real open file description, owned by the input version rather than its pathname. */
 	readonly object?: CapturedFilesystemObject;
 };
-export interface FilesystemObjectTransfer {
-	readonly fd: number;
-	readonly active: SharedArrayBuffer;
-	readonly process: number;
-	readonly identity: Readonly<Pick<BigIntStats, "dev" | "ino">>;
-	readonly readable: boolean;
-}
 /** Kernel-object ownership is independent of content and observation proofs. Loans only cross this process's thread boundary. */
 export class FilesystemObjectLease {
 	private readonly lifetime = new RuntimeLifecycleLane();

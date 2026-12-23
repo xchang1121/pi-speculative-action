@@ -1,7 +1,7 @@
 import { lstatSync, realpathSync, type BigIntStats } from "node:fs";
 import path from "node:path";
 import { speculativeConfig } from "./config-schema.ts";
-import type { ComputationLease, ExecutionOperationAdoption, ExecutionScope } from "./execution-world.ts";
+import type { ComputationLease, ExecutionScope } from "./execution-world.ts";
 import { EffectCommitFailure, effectCommitFailure, snapshotExecutionScope } from "./execution-world.ts";
 import {
 	isFileLockHeldSync,
@@ -27,6 +27,7 @@ import {
 import type { Sha256Digest } from "./primitives.ts";
 import {
 	errorMessage,
+	isForegroundPriority,
 	releaseOnce,
 	isSha256Digest,
 	isMissing as missing,
@@ -1829,18 +1830,12 @@ type OwnershipState =
 /** One-shot children and their enclosing branch share adoption authority. */
 export class ProcessHandoffOwnership {
 	private state: OwnershipState = { kind: "unclaimed" };
-	private readonly observer?: WeakRef<(adoption: ExecutionOperationAdoption) => void>;
 	private readonly scopeOwner?: WeakRef<(scope: ExecutionScope, salvage?: boolean) => boolean>;
 	private readonly lease?: WeakRef<ComputationLease>;
-	private readonly consumer?: ExecutionScope;
 	constructor(
-		observer?: (adoption: ExecutionOperationAdoption) => void,
 		acceptScope?: (scope: ExecutionScope, salvage?: boolean) => boolean,
-		consumer?: ExecutionScope,
 		lease?: ComputationLease,
 	) {
-		this.consumer = snapshotExecutionScope(consumer);
-		if (observer) this.observer = new WeakRef(observer);
 		if (acceptScope) this.scopeOwner = new WeakRef(acceptScope);
 		if (lease) this.lease = new WeakRef(lease);
 	}
@@ -1857,14 +1852,9 @@ export class ProcessHandoffOwnership {
 		salvage = false,
 	): boolean {
 		if (!producer || !consumer || producer.sessionID !== consumer.sessionID) return false;
-		if (this.consumer) return sameScope(this.consumer, consumer) && this.consumer.callID === consumer.callID;
 		return this.scopeOwner
 			? this.scopeOwner.deref()?.(consumer, salvage) === true
 			: sameScope(producer, consumer);
-	}
-	/** Observational only; a retained certificate must not keep an expired runtime alive. */
-	adopted(adoption: ExecutionOperationAdoption): void {
-		this.observer?.deref()?.(adoption);
 	}
 	get wholeClaimed(): boolean {
 		return this.state.kind === "whole";
@@ -1914,8 +1904,6 @@ export interface ProcessHandoff {
 type HandoffResult = {
 	readonly artifacts: VerifiedArtifactClosure;
 	readonly candidate: ProcessProvenanceCertificate;
-	readonly complete: boolean;
-	readonly executionMs: number;
 	readonly bytes: number;
 	readonly computation: TimelineInterval;
 };
@@ -1931,7 +1919,7 @@ export type ProcessHandoffAcquisition<Plan> =
 			readonly joined: boolean;
 			readonly producer?: ProcessHandoff;
 			readonly waiting?: readonly TimelineInterval[];
-			readonly settle?: (consumed: boolean, forward?: boolean) => void;
+			readonly settle?: (consumed: boolean) => void;
 	  }
 	| {
 			readonly kind: "work";
@@ -1969,7 +1957,6 @@ interface AcquireOptions<Plan> extends HandoffKeys {
 	readonly signal?: AbortSignal;
 	readonly lookup: ProcessHandoffLookup<Plan>;
 	readonly join?: boolean | (() => boolean);
-	readonly boostedWait?: boolean | (() => boolean);
 	readonly inputs?: ProcessInputView;
 	readonly waiterOwnership?: ProcessHandoffOwnership;
 	readonly excludeHandoff?: (handoff: ProcessHandoff) => boolean;
@@ -2253,11 +2240,11 @@ export class ProcessHandoffRegistry {
 						joined: waits.length > 0,
 					};
 				}
-				const boostedWait = typeof request.boostedWait === "function" ? request.boostedWait() : request.boostedWait === true;
+				const foreground = isForegroundPriority();
 				await Promise.allSettled(
 					eligible.map(async (record) => {
 						const releaseEdge = waiterOwner ? this.trackWaitEdge(waiterOwner, record.ownership) : undefined;
-						const releaseConsumer = record.ownership.retainConsumer({ boosted: boostedWait, signal: stop });
+						const releaseConsumer = record.ownership.retainConsumer({ boosted: foreground, signal: stop });
 						let releaseBoost: (() => void) | undefined;
 						const syncBoost = (active: boolean) => {
 							if (active) {
@@ -2269,7 +2256,7 @@ export class ProcessHandoffRegistry {
 								release?.();
 							}
 						};
-						const stopBoost = !boostedWait && waiterOwner ? waiterOwner.onBoost(syncBoost) : undefined;
+						const stopBoost = !foreground && waiterOwner ? waiterOwner.onBoost(syncBoost) : undefined;
 						try {
 							const startedAt = performance.now();
 							const decline = () => {
@@ -2377,8 +2364,6 @@ export class ProcessHandoffRegistry {
 			bytes,
 			computation,
 			candidate,
-			complete: candidate.dependencyCertificate.complete,
-			executionMs: candidate.result.observedProcessMs ?? 0,
 		})) return true;
 		await artifacts.dispose();
 		if (handoff) throw new Error("process handoff has no complete owned result");
@@ -2505,7 +2490,6 @@ export class ProcessHandoffRegistry {
 		this.active.set(producer.ownership, active);
 		const record = {
 			key: undefined as Sha256Digest | undefined,
-			aliasKey: undefined as Sha256Digest | undefined,
 			keys: [] as Sha256Digest[],
 			completion,
 			executablePath: producer.executablePath,
@@ -2565,7 +2549,6 @@ export class ProcessHandoffRegistry {
 	private index(record: HandoffRecord, keys: HandoffKeys) {
 		const previous = record.keys;
 		record.key = keys.key;
-		record.aliasKey = keys.aliasKey !== keys.key ? keys.aliasKey : undefined;
 		record.keys = lookupKeys(keys);
 		for (const key of previous) if (!record.keys.includes(key)) {
 			this.unindexKey(key, record);

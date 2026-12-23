@@ -1695,8 +1695,6 @@ export interface SandboxWorkspaceObservation {
 		readonly cache: ThinkfsBaselineProofCache;
 	};
 	readonly metadata?: Awaited<ReturnType<typeof preserveSnapshotMetadata>> | Awaited<ReturnType<typeof preserveLiveOverlayMetadata>>;
-	readonly modes?: ReadonlyMap<string, number>;
-	readonly liveBase?: WorkspaceStructureSnapshot;
 	readonly overlay?: {
 		readonly upperRoot: string;
 		readonly device: string;
@@ -1709,7 +1707,6 @@ export interface SandboxWorkspaceObservation {
 		readonly links: 0 | 1;
 		readonly roots: readonly string[];
 	};
-	readonly hints: ResourceChangeSet;
 }
 type WorkspaceObservation = SandboxWorkspaceContext & SandboxWorkspaceObservation & {
 	readonly readBase: (resource: string, maxBytes?: number) => Promise<RegularFileState | undefined>;
@@ -2327,9 +2324,7 @@ function createWorkspaceObservation(
 				const file = data.baseline.files.get(resource);
 				await inputs.remember(path.resolve(data.sourceRoot, resource), file?.content === state.content ? file : state);
 			}
-			const mode = data.liveBase
-				? undefined
-				: (data.metadata?.modes.get(slash(resource)) ?? data.modes?.get(slash(resource)));
+			const mode = data.metadata?.modes.get(slash(resource));
 			return state && mode !== undefined ? { ...state, mode } : state;
 		},
 	};
@@ -2951,7 +2946,6 @@ export class WorkspaceSandboxService {
 	}
 	async qualify(
 		options: WorkspaceSandboxOptions,
-		_sourceRoot?: string,
 	): Promise<QualifiedWorkspaceSandboxDriver> {
 		this.assertOpen();
 		return await this.resolveDriver(options);
@@ -6374,7 +6368,6 @@ export class WorkspaceSandboxService {
 						}
 					: {}),
 				sourceDevice: original.get("")!.dev,
-				hints: sourceChanges(),
 			};
 			// Keep the workspace private until the initial tree and all materialized inputs share a proven boundary.
 			const initial = readyLive?.boundary ?? structureBoundary(initialStructure);

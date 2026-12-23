@@ -37,6 +37,7 @@ import {
 	estimateStructuredBytes,
 	hasErrorCode,
 	filesystemPathKey,
+	isForegroundPriority,
 	nonNegativeFinite as finiteValue,
 	positiveCount,
 	withForegroundPriority,
@@ -265,7 +266,6 @@ interface Entry<Output> {
 	parent?: Entry<Output>;
 	children?: Set<Entry<Output>>;
 	readonly handles: Set<Handle<Output>>;
-	join?: <U>(promise: Promise<U>, signal?: AbortSignal) => Promise<U>;
 	disposed?: boolean;
 	inputSource?: object;
 	estimatedBytes: number;
@@ -874,8 +874,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		detached: boolean,
 		capacity: AbortSignal,
 	): Promise<void> {
-		return withPromotablePriority(async (join, setBoosted) => {
-			entry.join = join;
+		return withPromotablePriority(async (setBoosted) => {
 			const stopBoost = entry.lease.onBoost(setBoosted);
 			const { call, key, route, id, controller } = entry;
 			const started = performance.now();
@@ -965,7 +964,6 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			} finally {
 				stopBoost();
 				this.finishRunning(entry);
-				entry.join = undefined;
 				entry.inputSource = undefined;
 				inputs.release();
 				// Admission transfers this specific version. Adoption may already have relinked entry.parent.
@@ -1099,12 +1097,10 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 							})
 						: undefined;
 				if (waitAbort && entry.lease.processStartedAt !== undefined) armBudget(entry.lease.processStartedAt);
-				const releaseWait = waitAbort ? entry.lease.retain({ boosted: true, signal: waitSignal }) : undefined;
+				const boostWait = Boolean(waitAbort) || (!entry.outcome && isForegroundPriority());
+				const releaseWait = boostWait ? entry.lease.retain({ boosted: true, signal: waitSignal }) : undefined;
 				try {
-					waiting = await waitForCompletion(
-						entry.join ? entry.join(entry.completion.promise, waitSignal) : entry.completion.promise,
-						waitSignal,
-					);
+					waiting = await waitForCompletion(entry.completion.promise, waitSignal);
 				} finally {
 					unsubTiming?.();
 					clearBudget();

@@ -440,14 +440,9 @@ export async function executionDomainCollector(binary: string) {
 				priority: (boost: boolean) => {
 					if (phase === "closed") return;
 					try {
-						const answer = request(PI_DOMAIN_PRIORITY, id, [boost ? 1n : 0n]);
-						if (answer.readUInt32LE(4) !== 2) return;
-						return {
-							usageUsec: answer.readBigUInt64LE(16),
-							pids: answer.readBigUInt64LE(24),
-						};
+						request(PI_DOMAIN_PRIORITY, id, [boost ? 1n : 0n]);
 					} catch {
-						return;
+						/* Best-effort domain priority hint. */
 					}
 				},
 				close: () => {

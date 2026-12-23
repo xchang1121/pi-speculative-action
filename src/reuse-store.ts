@@ -51,7 +51,6 @@ import {
 	settledFilesystemStat,
 	withFilesystemReadView,
 	type FilesystemObjectHandle,
-	type FilesystemObjectTransfer,
 } from "./filesystem-evidence.ts";
 import {
 	hasErrorCode,
@@ -389,14 +388,8 @@ export interface VerifiedArtifactClosure {
 }
 export type ArtifactTransfer = {
 	readonly reference: ArtifactReference;
-} & (
-	| {
-			readonly object: FilesystemObjectTransfer;
-	  }
-	| {
-			readonly bytes: Uint8Array;
-	  }
-);
+	readonly bytes: Uint8Array;
+};
 export type ArtifactSource = VerifiedArtifactClosure | readonly ArtifactTransfer[];
 type ResidentArtifactPool = ReturnType<typeof ArtifactReadView.residentPool>;
 type ArtifactReadOptions = Partial<ArtifactReadLimits> & { readonly resident?: ResidentArtifactPool };
@@ -495,16 +488,6 @@ export class ArtifactReadView implements VerifiedArtifactClosure {
 	}
 	[persistCaptured](reference: ArtifactReference): Buffer | undefined {
 		return !this.lifetime.sealed && this.has(reference) ? this.value(reference).image : undefined;
-	}
-	/** Only a buffered capture can lend its immutable images directly to another owner. */
-	retainCaptured(references: readonly ArtifactReference[], source: ArtifactReadView): void {
-		if (this.lifetime.sealed) throw new Error("artifact lease is closed");
-		for (const reference of references) {
-			if (this.has(reference)) continue;
-			const value = source.values.get(reference.digest);
-			if (source.lifetime.sealed || !value?.image || !source.has(reference) || !this.retainValue(value))
-				throw new Error("incomplete buffered artifact capture");
-		}
 	}
 	canReadDirectSync(reference: ArtifactReference): boolean {
 		if (this.lifetime.sealed) return false;
@@ -691,8 +674,6 @@ export class ArtifactReadView implements VerifiedArtifactClosure {
 				(supplied.reference.digest !== reference.digest || supplied.reference.size !== reference.size)
 			)
 				throw new Error("artifact transfer identity mismatch");
-			if (supplied && "object" in supplied)
-				throw new Error("descriptor transfers are unsupported; use CAS artifacts");
 			if (!supplied) {
 				const cached = await this.cas.borrowCached(reference, signal);
 				if (cached) {
@@ -1702,9 +1683,6 @@ export class ProvenanceCertificateStore {
 		if (!weakKeys.length) return false;
 		return this.available(index => weakKeys.some(k => index.keys.has(`${executablePath}\0${k}`)), signal);
 	}
-	hasCommandFast(commandKey: string, signal?: AbortSignal): boolean | undefined {
-		return this.available(index => index.commandsComplete ? index.commands.has(commandKey) : undefined, signal);
-	}
 	inspectAvailabilityFast(
 		executablePath: string,
 		getCommandKey: () => string | undefined,
@@ -1808,10 +1786,6 @@ export class ProvenanceCertificateStore {
 		if (signal?.aborted) return false;
 		const loaded = await this.publication.exit(() => this.loadSharedCertificateIndex(signal));
 		return loaded?.kind === "index" && this.peekCertificateIndexSync() !== undefined;
-	}
-	mayHaveCertificatesFast(executablePath?: string, signal?: AbortSignal): boolean | Promise<boolean> {
-		if (signal?.aborted) return false;
-		return this.hasExecutable(executablePath, signal) ?? this.mayHaveCertificates(executablePath, signal);
 	}
 	private hasExecutable(path?: string, signal?: AbortSignal) {
 		return this.available(index => path === undefined ? index.executables.size > 0 : index.executables.has(path), signal);
