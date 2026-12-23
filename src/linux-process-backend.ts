@@ -3804,7 +3804,9 @@ export class LinuxProcessReuseBackend {
 									fd: outputRoute![0] === event.fd ? 1 : 2,
 								})),
 							};
-						const observedProcessMs = Math.max(0, performance.now() - processStarted);
+						const observedProcessMs = !domain
+							? (session.task.lease.processDurationMs ?? Math.max(0, performance.now() - processStarted))
+							: Math.max(0, performance.now() - processStarted);
 						releaseRunning();
 						await yieldSeal();
 						try {
@@ -4413,6 +4415,47 @@ export class LinuxProcessReuseBackend {
 			? session.validationCache
 			: validationCache ?? fallbackWatch!.validationCache;
 		let proof = activeProof?.snapshot();
+		const privateUpperSnapshots = session
+			? new Map(
+					session.mounts.flatMap((layer) => {
+						if (layer.kind === "workspace") return [];
+						try {
+							const stat = statSync(layer.upperDir, { bigint: true });
+							const entries = new Set(readdirSync(layer.upperDir));
+							return [[layer, { stat, entries }] as const];
+						} catch {
+							return [];
+						}
+					}),
+				)
+			: undefined;
+		const privateUpperStable = () => {
+			if (!privateUpperSnapshots?.size) return true;
+			for (const [layer, before] of privateUpperSnapshots) {
+				try {
+					if (!sameFilesystemIdentity(before.stat, statSync(layer.upperDir, { bigint: true }))) return false;
+				} catch {
+					return false;
+				}
+			}
+			return true;
+		};
+		const isUnshadowedSessionHost = (logical: string): boolean => {
+			if (!session || !path.isAbsolute(logical)) return false;
+			const layer = resolveSessionMount(session.mounts, logical);
+			if (!layer || layer.kind === "workspace") {
+				const view = resolveWorkspaceMountView(session, logical);
+				return view.kind === "host" && view.path === path.resolve(logical);
+			}
+			const snap = privateUpperSnapshots?.get(layer);
+			if (!snap) return false;
+			const rel = relativeFilesystemPath(layer.mountPath, logical);
+			if (rel === undefined) return false;
+			if (!rel) return snap.entries.size === 0 && logical === path.resolve(logical);
+			const slashAt = rel.indexOf("/");
+			const first = slashAt >= 0 ? rel.slice(0, slashAt) : rel;
+			return !snap.entries.has(first) && logical === path.resolve(logical);
+		};
 		try {
 			// Borrow only the settled names actually read. Seal their backing objects with
 			// the same domain proof used at commit, starting before the first validation.
@@ -4436,11 +4479,13 @@ export class LinuxProcessReuseBackend {
 						validation: {
 							collectProofs: Boolean(proof),
 							maxFileBytes: computation && !session ? speculativeConfig().filesystem.maxLogicalBytes : undefined,
+							...(session ? { isDirectHostPath: isUnshadowedSessionHost } : {}),
 							...(!session && projection.sourceRoot === projection.workspaceRoot
 								? {}
 								: {
 										resolvePath: (logical: string, expected?: DynamicDependency) => {
 											if (!session) return projection.toPhysical(logical);
+											if (isUnshadowedSessionHost(logical)) return logical;
 											return versionedInput(session, logical, (physical, stat) => {
 												if (expected?.kind !== "file" || expected.aliases || expected.role !== "input" ||
 													expected.path !== logical || path.resolve(logical) !== logical) return;
@@ -4541,7 +4586,7 @@ export class LinuxProcessReuseBackend {
 			if (plan.kind === "miss") return;
 			const inputs = plan.certificate.dependencyCertificate.dependencies;
 			const used = privateInputs ? inputs.filter(dep => dep.kind === "file" && privateInputs!.has(dep.path)) : inputs;
-			if (!isStable() || (session && privateInputs && used.length &&
+			if (!isStable() || !privateUpperStable() || (session && privateInputs && used.length &&
 				await privateInterference(session, new Set(privateInputs.keys()), privateSince).catch(() => true))) {
 				await plan.artifacts.dispose();
 				return;
@@ -7054,14 +7099,59 @@ async function captureDependencies(
 	const inheritedWorkspaceDeps: DynamicDependency[] = [];
 	const inheritedIds = new Set<string>();
 	const toRebase = new Set<DynamicDependency>();
-	const unmodifiedSessionBaseline =
+	const canInheritWorkspace =
 		continuity.sessionSeal === true &&
 		session.sealing.executions === 1 &&
-		effects.effects.length === 0 &&
-		created.size === 0 &&
-		parentWrites.size === 0 &&
-		checkpointWritten.size === 0 &&
-		session.task.ownWriters.every((w) => !w.written?.length && !w.workspaceWrites?.length);
+		checkpointWritten.size === 0;
+	let touchedWorkspaceExact: Set<string> | undefined;
+	let touchedWorkspaceAncestors: Set<string> | undefined;
+	if (canInheritWorkspace) {
+		const exact = new Set<string>();
+		const ancestors = new Set<string>();
+		const markTouched = (logical: string) => {
+			if (!pathContains(session.sourceRoot, logical)) return;
+			exact.add(logical);
+			let cur = logical;
+			for (;;) {
+				if (ancestors.has(cur)) break;
+				ancestors.add(cur);
+				if (cur === session.sourceRoot) break;
+				const next = path.dirname(cur);
+				if (next === cur) break;
+				cur = next;
+			}
+		};
+		for (const target of changed) markTouched(target);
+		for (const target of changedParents) markTouched(target);
+		for (const target of created) markTouched(session.projection.toLogical(target));
+		for (const target of parentWrites) markTouched(session.projection.toLogical(target));
+		for (const writer of session.task.ownWriters) {
+			for (const name of writer.written ?? []) markTouched(path.resolve(session.sourceRoot, name));
+			for (const record of writer.workspaceWrites ?? []) {
+				for (const operand of record.operands) {
+					markTouched(path.resolve(session.sourceRoot, operand.path));
+					if (operand.resolvedPath) markTouched(path.resolve(session.sourceRoot, operand.resolvedPath));
+				}
+			}
+		}
+		if (exact.size) {
+			touchedWorkspaceExact = exact;
+			touchedWorkspaceAncestors = ancestors;
+		}
+	}
+	const isUntouchedWorkspacePath = (logical: string): boolean => {
+		if (!touchedWorkspaceExact) return true;
+		if (touchedWorkspaceAncestors!.has(logical)) return false;
+		let cur = path.dirname(logical);
+		while (cur !== logical && pathContains(session.sourceRoot, cur)) {
+			if (touchedWorkspaceExact.has(cur)) return false;
+			if (cur === session.sourceRoot) break;
+			const next = path.dirname(cur);
+			if (next === cur) break;
+			cur = next;
+		}
+		return true;
+	};
 	for (const dep of new Set(runs.flatMap((run) => run.dependencies))) {
 		if (
 			privateOverlaysEmpty &&
@@ -7075,10 +7165,12 @@ async function captureDependencies(
 			inheritedHostDeps.push(dep);
 			inheritedIds.add(dynamicDependencyIdentity(dep));
 		} else if (
-			unmodifiedSessionBaseline &&
+			canInheritWorkspace &&
 			dep.kind !== "free_port" &&
 			!external.before.has(dep.path) &&
 			pathContains(session.sourceRoot, dep.path) &&
+			isUntouchedWorkspacePath(dep.path) &&
+			!(dep.kind === "file" && dep.aliases?.some((alias) => !isUntouchedWorkspacePath(alias))) &&
 			!(dep.kind === "metadata" && (!dep.fields || dep.fields.includes("atimeNs")) && selfAccess(dep.path)) &&
 			!(dep.kind === "file" && dep.metadataDigest === undefined) &&
 			!(dep.kind === "directory" && dep.metadataDigest === undefined)

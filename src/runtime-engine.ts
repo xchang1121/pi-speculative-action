@@ -874,8 +874,9 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		detached: boolean,
 		capacity: AbortSignal,
 	): Promise<void> {
-		return withPromotablePriority(async (join) => {
+		return withPromotablePriority(async (join, setBoosted) => {
 			entry.join = join;
+			const stopBoost = entry.lease.onBoost(setBoosted);
 			const { call, key, route, id, controller } = entry;
 			const started = performance.now();
 			const inputs = this.borrow(entry);
@@ -962,6 +963,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 				if (branch && !candidateBranch(entry)) await this.lifetime.release(branch);
 				this.remove(entry);
 			} finally {
+				stopBoost();
 				this.finishRunning(entry);
 				entry.join = undefined;
 				entry.inputSource = undefined;

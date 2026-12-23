@@ -77,6 +77,8 @@ export interface ProvenanceValidationContext {
 	readonly baselineDigest?: (physicalPath: string, stat: BigIntStats, logicalPath: string) => Sha256Digest | undefined;
 	/** Record a verified SHA-256 content digest for an unmodified baseline file into its generation cache. */
 	readonly rememberBaselineDigest?: (physicalPath: string, stat: BigIntStats, digest: Sha256Digest) => void;
+	/** Return true when a logical path resolves directly to the unshadowed host filesystem with no sandbox projection. */
+	readonly isDirectHostPath?: (logicalPath: string) => boolean;
 	/** Taints whose semantics the consumer proves equivalent in its execution domain. */
 	readonly acceptedTaints?: readonly ProvenanceTaint[];
 	/** Optional eBPF-version-gated validation cache shared across lookups in one execution domain. */
@@ -552,23 +554,29 @@ async function validateDependenciesInView(
 		(scope.sharedCache.version === scope.cacheVersion &&
 			scope.sharedCache.observed === scope.observed &&
 			scope.sharedCache.syncStats === scope.syncStats);
+	const directHost = context.isDirectHostPath;
+	const isDirectHostTarget = (logicalPath: string, physicalPath: string) =>
+		!directHost || (directHost(logicalPath) && physicalPath === path.resolve(logicalPath));
 	const bundle = hostBundleOf(certificate);
 	const canUseBundleCache = Boolean(
 		bundle?.dependencies.length &&
 		scope?.sharedCache &&
 		sharedCacheConsistent() &&
-		!context.resolvePath &&
-		!context.projectMetadata &&
-		!context.liveSourceIdentity &&
-		typeof context.readView !== "function" &&
-		!Number.isFinite(maxBytes),
+		!Number.isFinite(maxBytes) &&
+		(directHost
+			? true
+			: !context.resolvePath &&
+				!context.projectMetadata &&
+				!context.liveSourceIdentity &&
+				typeof context.readView !== "function"),
 	);
+	const bundleAllDirectHost = () => !directHost || bundle!.dependencies.every((dep) => directHost(dep.path));
 	const syncStats = sharedCacheConsistent()
 		? (scope?.syncStats ?? new Map<string, CachedSyncStat | null>())
 		: new Map<string, CachedSyncStat | null>();
 	const validatedProofs = context.collectProofs ? new Map<string, ValidatedPathProof>() : undefined;
 	let proofConflictReason: string | undefined;
-	const needProof = Boolean(validatedProofs || scope?.sharedCache);
+	const needProofFor = (shareable: boolean) => Boolean(validatedProofs || (scope?.sharedCache && shareable));
 	const ancestorNodes =
 		sharedCacheConsistent() && scope?.sharedCache
 			? scope.sharedCache.ancestorCache
@@ -732,6 +740,7 @@ async function validateDependenciesInView(
 		proof?: ValidatedPathProof,
 	) => {
 		if (!scope || !sharedCacheConsistent()) return;
+		if (directHost && (!physicalPath || !isDirectHostTarget(expected.path, physicalPath))) return;
 		scope.observed.set(obsKey, { value, physicalPath, ...(proof ? { proof } : {}) });
 		const cache = scope.sharedCache;
 		if (!cache) return;
@@ -755,13 +764,14 @@ async function validateDependenciesInView(
 		physicalPath: string,
 		expected: DynamicDependency,
 		follow: boolean,
+		shareable: boolean,
 	) => {
 		const logicalPath = expected.path;
 		const atime = expected.kind === "metadata" && (!expected.fields || expected.fields.includes("atimeNs"));
 		const statKey = scope?.sharedCache
 			? `${follow ? 1 : 0}\0${atime ? 1 : 0}\0${physicalPath}`
 			: `${follow ? 1 : 0}\0${physicalPath}`;
-		const cached = syncStats.get(statKey);
+		const cached = shareable ? syncStats.get(statKey) : undefined;
 		if (cached !== undefined)
 			return cached
 				? { ok: true as const, stat: cached.stat, resolvedPath: cached.resolvedPath, proof: cached.proof }
@@ -775,8 +785,10 @@ async function validateDependenciesInView(
 			}
 			const observed = view.statWithPathSync(physicalPath, follow);
 			if (!observed) return undefined;
-			const proof = needProof ? buildObjectProof(physicalPath, observed.stat, follow, observed.resolvedPath) : undefined;
-			if (sharedCacheConsistent()) {
+			const proof = needProofFor(shareable)
+				? buildObjectProof(physicalPath, observed.stat, follow, observed.resolvedPath)
+				: undefined;
+			if (shareable && sharedCacheConsistent()) {
 				syncStats.set(statKey, {
 					stat: observed.stat,
 					...(observed.resolvedPath ? { resolvedPath: observed.resolvedPath } : {}),
@@ -789,7 +801,7 @@ async function validateDependenciesInView(
 		} catch (error) {
 			context.signal?.throwIfAborted();
 			if (missing(error)) {
-				if (sharedCacheConsistent()) {
+				if (shareable && sharedCacheConsistent()) {
 					syncStats.set(statKey, null);
 					scope?.sharedCache?.ephemeralStats.add(statKey);
 				}
@@ -817,8 +829,10 @@ async function validateDependenciesInView(
 		if (!view.isNativeFastStat && process.platform !== "linux") return undefined;
 		if (expected.kind === "absence" && expected.parentEntriesDigest !== undefined) return undefined;
 		if (expected.kind === "file" && expected.aliases) return undefined;
+		const shareable = isDirectHostTarget(expected.path, physicalPath);
+		const needProof = needProofFor(shareable);
 		const follow = expected.kind === "metadata" ? expected.followSymlinks : false;
-		const st = readStatSync(view, physicalPath, expected, follow);
+		const st = readStatSync(view, physicalPath, expected, follow, shareable);
 		if (!st) return undefined;
 		if (!st.ok) {
 			const proof =
@@ -922,7 +936,7 @@ async function validateDependenciesInView(
 	let bundleHit = false;
 	if (canUseBundleCache) {
 		const cachedBundle = scope!.sharedCache!.validatedBundles.get(bundle!.id);
-		if (cachedBundle) {
+		if (cachedBundle && bundleAllDirectHost()) {
 			bundleHit = true;
 			if (validatedProofs) {
 				for (const [targetPath, proof] of cachedBundle.proofs) recordValidatedProof(targetPath, proof);
@@ -940,6 +954,7 @@ async function validateDependenciesInView(
 		for (let i = 0; i < expectations.length; i++) {
 			if (checked![i]) continue;
 			const expected = expectations[i]!;
+			if (directHost && expected.kind !== "free_port" && !directHost(expected.path)) continue;
 			const entry = scope.observed.get(obsKeyAt(i));
 			if (!entry) continue;
 			const physicalPath = expected.kind === "free_port" ? expected.path : resolvePhysical(expected.path, expected);
@@ -997,6 +1012,8 @@ async function validateDependenciesInView(
 					else {
 						const view = readView(physicalPath);
 						const normalizedPhysical = path.resolve(physicalPath);
+						const shareable = expected.kind !== "free_port" && isDirectHostTarget(expected.path, physicalPath);
+						const needProof = needProofFor(shareable);
 						const onStat = needProof
 							? (target: string, stat: BigIntStats, follow = false, resolvedPath?: string) => {
 									const built = buildObjectProof(target, stat, follow, resolvedPath);
@@ -1100,7 +1117,7 @@ async function validateDependenciesInView(
 	if (!changed.length && proofConflictReason) {
 		return { status: "indeterminate", reason: proofConflictReason, ...metrics() };
 	}
-	if (!changed.length && canUseBundleCache && !bundleHit && sharedCacheConsistent()) {
+	if (!changed.length && canUseBundleCache && !bundleHit && sharedCacheConsistent() && bundleAllDirectHost()) {
 		const cache = scope!.sharedCache!;
 		const bundleProofs = new Map<string, ValidatedPathProof>();
 		const inodeSet = new Set<string>();
@@ -1830,6 +1847,9 @@ export class ProcessHandoffOwnership {
 	retainConsumer(options?: { readonly boosted?: boolean; readonly signal?: AbortSignal }): () => void {
 		return this.lease?.deref()?.retain(options) ?? (() => {});
 	}
+	onBoost(fn: (boosted: boolean) => void): () => void {
+		return this.lease?.deref()?.onBoost(fn) ?? (() => {});
+	}
 	/** A live owner may transfer this computation beyond its production turn; age grants no reuse authority. */
 	acceptsScope(
 		producer: ExecutionScope | undefined,
@@ -2238,6 +2258,18 @@ export class ProcessHandoffRegistry {
 					eligible.map(async (record) => {
 						const releaseEdge = waiterOwner ? this.trackWaitEdge(waiterOwner, record.ownership) : undefined;
 						const releaseConsumer = record.ownership.retainConsumer({ boosted: boostedWait, signal: stop });
+						let releaseBoost: (() => void) | undefined;
+						const syncBoost = (active: boolean) => {
+							if (active) {
+								if (!releaseBoost && !stop.aborted)
+									releaseBoost = record.ownership.retainConsumer({ boosted: true, signal: stop });
+							} else {
+								const release = releaseBoost;
+								releaseBoost = undefined;
+								release?.();
+							}
+						};
+						const stopBoost = !boostedWait && waiterOwner ? waiterOwner.onBoost(syncBoost) : undefined;
 						try {
 							const startedAt = performance.now();
 							const decline = () => {
@@ -2256,6 +2288,8 @@ export class ProcessHandoffRegistry {
 							});
 							wake(true);
 						} finally {
+							stopBoost?.();
+							syncBoost(false);
 							releaseConsumer();
 							releaseEdge?.();
 						}

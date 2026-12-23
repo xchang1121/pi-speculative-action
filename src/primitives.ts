@@ -820,18 +820,35 @@ export function runDetachedBackground<T>(fn: () => Promise<T>): Promise<T> {
 	return foregroundContext.run({ active: false }, fn);
 }
 
-/** Run a background task whose priority can be inherited when a foreground caller awaits it. */
+/** Run a background task whose priority can be inherited when a foreground caller awaits or boosts it. */
 export function withPromotablePriority<T>(
-	fn: (join: <U>(promise: Promise<U>, signal?: AbortSignal) => Promise<U>) => Promise<T>,
+	fn: (
+		join: <U>(promise: Promise<U>, signal?: AbortSignal) => Promise<U>,
+		setBoosted: (boosted: boolean) => void,
+	) => Promise<T>,
 ): Promise<T> {
 	const existing = foregroundContext.getStore();
-	if (existing?.active) return fn(awaitWithSignal);
+	if (existing?.active) return fn(awaitWithSignal, () => {});
 	const promoted: PromotedPriority = existing?.promoted ?? { count: 0, waiters: new Set() };
 	const join = <U>(promise: Promise<U>, signal?: AbortSignal): Promise<U> =>
 		promotePriority(promoted, () => awaitWithSignal(promise, signal));
+	let boostActive = false;
+	const setBoosted = (boosted: boolean) => {
+		if (boostActive === boosted) return;
+		boostActive = boosted;
+		if (boosted) {
+			if (++promoted.count === 1) {
+				for (const wake of [...promoted.waiters]) wake();
+				promoted.waiters.clear();
+			}
+		} else {
+			promoted.count = Math.max(0, promoted.count - 1);
+		}
+	};
+	const run = () => fn(join, setBoosted).finally(() => setBoosted(false));
 	return existing?.promoted === promoted
-		? fn(join)
-		: foregroundContext.run({ active: false, promoted }, () => fn(join));
+		? run()
+		: foregroundContext.run({ active: false, promoted }, run);
 }
 
 /** Create a shared background task that inherits foreground priority whenever a foreground caller joins it. */
