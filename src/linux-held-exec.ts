@@ -678,6 +678,28 @@ export function bindExecutionDomainProof(
 					observe(resolvedPath, strength, admitLeaf, targetLabel);
 					verifyExactChain(resolvedPath, resolvedChain, strength, failTarget, true);
 				};
+				const recordTrustedChain = (
+					chain: readonly CapturedBindingNode[],
+					leafPath: string,
+					strength: DependencyContinuityStrength,
+					admitLeaf: boolean,
+					targetLabel: string,
+					reqBlocks = false,
+					reqBlksize = false,
+				) => {
+					for (let i = 0; i < chain.length; i++) {
+						const node = chain[i]!;
+						mergeBinding(
+							node.dev,
+							node.ino,
+							i === 0 && strength !== "binding",
+							i === 0 && strength === "version",
+							i === 0 ? targetLabel : `${leafPath}[ancestor_of:${targetLabel}]`,
+							i === 0,
+						);
+					}
+					if (admitLeaf) admitObject(chain[0]!.dev, chain[0]!.ino, leafPath, reqBlocks, reqBlksize, chain[0]!);
+				};
 				const locks: Array<{ readonly path: string; readonly exclusive: boolean }> = [];
 				const freePorts: number[] = [];
 				const missingResolved = new Map<string, string>();
@@ -738,6 +760,21 @@ export function bindExecutionDomainProof(
 								if (absenceProof?.kind === "absence") {
 									const { firstMissing, existingPrefix: prefix } = absenceProof;
 									if (ephemeralAbsence) ephemeralCheckedNames.add(firstMissing);
+									const trustedAbsenceChain =
+										sealOptions?.trustCapturedChains === true &&
+										!ephemeralAbsence &&
+										admitLeaf &&
+										strength !== "binding" &&
+										!absenceProof.resolvedPath &&
+										absenceProof.chain.length > 0 &&
+										absenceProof.chain.every((node) => node.isSymlink === false);
+									if (trustedAbsenceChain) {
+										const prior = checkedPrefixes.get(prefix);
+										if (prior && prior.strength === strength && prior.admit === admitLeaf && prior.proof.chain === absenceProof.chain) continue;
+										checkedPrefixes.set(prefix, { proof: absenceProof, strength, admit: admitLeaf });
+										recordTrustedChain(absenceProof.chain, prefix, strength, true, `absence(${logical})->${prefix}`);
+										continue;
+									}
 									if (!checkedNames.has(firstMissing)) {
 										let absent = false;
 										try { absent = lstatSync(firstMissing, { throwIfNoEntry: false }) === undefined; }
@@ -845,21 +882,7 @@ export function bindExecutionDomainProof(
 									((!reqBlocks || objProof.chain[0]!.blocks !== undefined) &&
 										(!reqBlksize || objProof.chain[0]!.blksize !== undefined)));
 							if (trustedDirectChain) {
-								for (let i = 0; i < objProof.chain.length; i++) {
-									const node = objProof.chain[i]!;
-									mergeBinding(
-										node.dev,
-										node.ino,
-										i === 0 && strength !== "binding",
-										i === 0 && strength === "version",
-										i === 0 ? targetLabel : `${target}[ancestor_of:${targetLabel}]`,
-										i === 0,
-									);
-								}
-								if (admitLeaf) {
-									const leaf = objProof.chain[0]!;
-									admitObject(leaf.dev, leaf.ino, target, reqBlocks, reqBlksize, leaf);
-								}
+								recordTrustedChain(objProof.chain, target, strength, admitLeaf, targetLabel, reqBlocks, reqBlksize);
 								observedMasks.set(target, prevMask | obsMask);
 								continue;
 							}

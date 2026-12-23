@@ -526,18 +526,6 @@ export interface CandidateReservationLease {
 	release(): boolean;
 	adopt(): boolean;
 }
-/** Public type for consumers of the original execution contract. The cache owns live entries. */
-export interface CandidateExecution<Output> {
-	readonly controller: AbortController;
-	readonly completion: Promise<CandidateExecutionSettlement<Output>>;
-	readonly execution: CandidateExecutionState<Output>;
-	readonly reservation: CandidateReservation;
-	start(startedAt: number): boolean;
-	succeed(output: Output, toolExecution: TimelineInterval, executionMs: number): boolean;
-	fail(cause: ResolutionCause, executionMs: number): boolean;
-	cancel(cause: ResolutionCause, executionMs: number): boolean;
-	acquire(owner: string): CandidateReservationLease | undefined;
-}
 export type ActorStreamPreview = {
 	readonly type: "call";
 	readonly call: {

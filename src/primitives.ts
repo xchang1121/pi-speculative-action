@@ -844,27 +844,6 @@ export function createPromotableTask<T>(run: () => Promise<T>): PromotableTask<T
 	};
 }
 
-/** Create a detached background priority scope that can be promoted while a foreground consumer waits on it. */
-export function createPriorityPromotion() {
-	const promoted: PromotedPriority = { count: 0, waiters: new Set() };
-	let boosted = false;
-	return {
-		run: <T>(fn: () => Promise<T>): Promise<T> => foregroundContext.run({ active: false, promoted }, fn),
-		setBoosted(active: boolean) {
-			if (boosted === active) return;
-			boosted = active;
-			if (active) {
-				if (++promoted.count === 1) {
-					for (const wake of [...promoted.waiters]) wake();
-					promoted.waiters.clear();
-				}
-			} else {
-				promoted.count = Math.max(0, promoted.count - 1);
-			}
-		},
-	};
-}
-
 /** Cooperatively yield one event-loop turn when unpromoted background work overlaps foreground activity; never hard-blocks. */
 export function waitForForegroundDrain(signal?: AbortSignal): Promise<void> {
 	if (isForegroundPriority() || foregroundActive === 0) return Promise.resolve();

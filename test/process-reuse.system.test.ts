@@ -1268,8 +1268,8 @@ test.each(["history lookup", "execution admission"])("a peer arriving during %s 
 	const start = () => {
 		if (started) throw new Error("publication lost");
 		started = true;
-		const work = registry.begin({ commandKey, scope, identify: () => ({ key }) }, {
-			executablePath, ownership: owner, advance: () => registry.publish(key, work, PROCESS_CERTIFICATE),
+		const work = registry.begin({ key, scope }, {
+			executablePath, commandKey, ownership: owner, advance: () => registry.publish(key, work, PROCESS_CERTIFICATE),
 		});
 	};
 	const hit = await registry.acquire({
@@ -1359,6 +1359,85 @@ test("retireCommand wakes in-flight waiters and stops joining unstable commands 
 	expect(directD.joined).toBe(false);
 	expect(registry.complete(flakyKey, prodC.work)).toBe(true);
 	if (directD.kind === "work") expect(registry.complete(flakyKey, directD.work)).toBe(true);
+});
+
+test("handoff registry rejects same-owner self-joins and cross-owner wait-for cycles without deadlocking", async () => {
+	await using store = disposable(new ProvenanceCertificateStore(await directories.create()));
+	await using registry = disposable(new ProcessHandoffRegistry(store, 1024 * 1024));
+	const scope = { sessionID: "s-cycle", turnID: "t1" };
+	const keyA = sha256Digest("cycle-key-a");
+	const keyB = sha256Digest("cycle-key-b");
+	const cmdA = "/bin/tool\0cmdA";
+	const ownerA = new ProcessHandoffOwnership();
+	const ownerB = new ProcessHandoffOwnership();
+
+	// 1. Same-owner waiterOwnership (without producer) must skip its own in-flight handoff.
+	const runningA = registry.begin(
+		{ key: keyA, scope },
+		{ ownership: ownerA, executablePath: "/bin/tool", commandKey: cmdA },
+	);
+	const selfRead = await registry.acquire({
+		key: keyA,
+		commandKey: cmdA,
+		scope,
+		join: true,
+		waiterOwnership: ownerA,
+		lookup: async () => undefined,
+	});
+	expect(selfRead.kind).toBe("miss");
+	expect(selfRead.joined).toBe(false);
+	registry.withdraw(runningA);
+
+	// 2. Cross-owner cycle: A owns keyA, B owns keyB; A waits on keyB; B attempting keyA must break the cycle.
+	const workA = registry.begin({ key: keyA, scope }, { ownership: ownerA, executablePath: "/bin/tool", commandKey: cmdA });
+	const workB = registry.begin({ key: keyB, scope }, { ownership: ownerB, executablePath: "/bin/tool", commandKey: "/bin/tool\0cmdB" });
+	const aWaitingOnB = Promise.withResolvers<void>();
+	registry.observeRunning(keyB, workB, async () => {
+		aWaitingOnB.resolve();
+		return true;
+	});
+	const waitAbort = new AbortController();
+	const aAcquiresB = registry.acquire({
+		key: keyB,
+		scope,
+		signal: waitAbort.signal,
+		lookup: async () => undefined,
+		producer: { ownership: ownerA, executablePath: "/bin/tool", commandKey: "/bin/tool\0cmdB" },
+	});
+	await aWaitingOnB.promise;
+
+	// Owner B now requests keyA (owned by A, which is currently waiting on B): must immediately reserve/miss without deadlocking.
+	const bAcquiresA = await registry.acquire({
+		key: keyA,
+		scope,
+		lookup: async () => undefined,
+		producer: { ownership: ownerB, executablePath: "/bin/tool", commandKey: cmdA },
+	});
+	expect(bAcquiresA.kind).toBe("work");
+	expect(bAcquiresA.joined).toBe(false);
+	if (bAcquiresA.kind === "work") registry.withdraw(bAcquiresA.work);
+
+	// Once A stops waiting on B, wait edge is cleaned up and B can wait on A normally.
+	waitAbort.abort();
+	await aAcquiresB;
+	const bJoinedA = Promise.withResolvers<void>();
+	registry.observeRunning(keyA, workA, async () => {
+		bJoinedA.resolve();
+		return true;
+	});
+	const bRetry = registry.acquire({
+		key: keyA,
+		scope,
+		lookup: async () => undefined,
+		producer: { ownership: ownerB, executablePath: "/bin/tool", commandKey: cmdA },
+	});
+	await bJoinedA.promise;
+	registry.withdraw(workA);
+	const bResult = await bRetry;
+	expect(bResult.kind).toBe("work");
+	expect(bResult.joined).toBe(true);
+	if (bResult.kind === "work") registry.withdraw(bResult.work);
+	registry.withdraw(workB);
 });
 
 test.skipIf(process.platform !== "linux")(

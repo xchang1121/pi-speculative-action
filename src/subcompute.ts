@@ -189,10 +189,6 @@ export async function subcomputeEnvironment(): Promise<Readonly<Record<string, s
 	const service = endpoint.getStore();
 	return service ? service.environment() : {};
 }
-/** Own temporary controlled endpoints until a background execution has sealed its result. */
-export function withSubcomputeScope<T>(execute: () => Promise<T>): Promise<T> {
-	return endpoint.getStore()?.run(execute) ?? execute();
-}
 export async function controlledRuntimeEnvironment(
 	environment: Readonly<Record<string, string | undefined>>,
 	includeAdapters = true,
