@@ -180,7 +180,6 @@ import {
 	spawnControlled,
 } from "./process-startup.mjs";
 import type {
-	DependencyContinuityStrength,
 	DependencyRole,
 	DynamicDependency,
 	DynamicDependencyCertificate,
@@ -757,6 +756,13 @@ function processComputation(input: ProcessComputationInput, publication: AbortSi
 		onUnadoptable: input.onUnadoptable,
 		metrics: emptyWorldReuseMetrics() as MutableLinuxProcessReuseMetrics,
 		topLevelEvidence: undefined as DynamicDependencyCertificate | undefined,
+		sealedHostProof: undefined as
+			| {
+					readonly proof: ReturnType<typeof executionDomainProof>;
+					readonly validate: () => boolean;
+					readonly keys: ReadonlySet<string>;
+			  }
+			| undefined,
 		hostReads: undefined as Promise<FilesystemReadView> | undefined,
 		replayedCommands: new Set<string>(),
 		invalidateReplayedCommand: undefined as ((reason: string) => void) | undefined,
@@ -1100,6 +1106,7 @@ export class LinuxProcessReuseBackend {
 	private readonly replayedCommandConsumers = new Map<string, Set<ProcessComputation>>();
 	private readonly counters: MutableLinuxProcessReuseMetrics = emptyWorldReuseMetrics();
 	private readonly actorCounters: MutableLinuxProcessReuseMetrics = emptyWorldReuseMetrics();
+	private readonly rootWatchers = new Map<string, RootWatchState>();
 	private readonly replayWorkspace: WorkspaceSandboxService;
 	private disposal?: Promise<void>;
 	private producers = 0;
@@ -1188,6 +1195,31 @@ export class LinuxProcessReuseBackend {
 			return false;
 		}
 		return true;
+	}
+	private watchRoot(collector: ReadyBackend["collector"], sourceRoot: string): RootWatchState {
+		const root = path.resolve(sourceRoot);
+		const existing = this.rootWatchers.get(root);
+		if (existing && !existing.domain.closed && existing.proof.version() !== undefined) return existing;
+		if (existing) {
+			existing.domain.close();
+			this.rootWatchers.delete(root);
+		}
+		const domain = collector.open();
+		const watchReason = domain.watch([root]) ?? "";
+		const proof = bindExecutionDomainProof(domain, root, watchReason, { owned: false });
+		const state: RootWatchState = {
+			root,
+			domain,
+			proof,
+			validationCache: createSharedValidationCache(),
+			facts: createDomainFactBacking(root),
+		};
+		this.rootWatchers.set(root, state);
+		return state;
+	}
+	private closeRootWatchers(): void {
+		for (const state of this.rootWatchers.values()) state.domain.close();
+		this.rootWatchers.clear();
 	}
 	private scheduleDirtyFlush(immediate = false): void {
 		if (immediate) this.dirtyFlush?.release();
@@ -1676,9 +1708,10 @@ export class LinuxProcessReuseBackend {
 			const files = this.fileInputs(options.sourceRoot, publishSignal, nativeObs?.inputs);
 			lifetime.defer(() => Promise.resolve(files?.[Symbol.asyncDispose]()).catch(() => undefined));
 			// Watch from before execution; post-exit hashes alone cannot establish what the process read.
-			const proof = lifetime.adopt(executionDomainProof(ready.collector, options.sourceRoot), p => p.close());
+			const rootWatch = this.watchRoot(ready.collector, options.sourceRoot);
+			const proof = rootWatch.proof;
 			if (proof.reason) throw new Error(proof.reason);
-			const validationCache = createSharedValidationCache();
+			const validationCache = rootWatch.validationCache;
 			const recording = lifetime.adopt(ready.collector.open(), recorder => recorder.close());
 			const trace = lifetime.adopt(traceTail(executionRecords(recording.trace()), request.cwd), tail => Promise.resolve(tail[Symbol.asyncDispose]()).catch(() => undefined));
 			const command = recording.launch([invocation.shell, ...shellArguments(invocation, request.command)]);
@@ -1805,7 +1838,7 @@ export class LinuxProcessReuseBackend {
 			const sealCtx = {
 				trace, proof, since, sourceRoot: options.sourceRoot, files, publishSignal, actorScope, channel, replayed,
 				canAdopt, canPublishCompleted, platformFingerprint: prototype?.platformFingerprint,
-				children: closedChildren, root: rootInterval,
+				children: closedChildren, root: rootInterval, rootWatch,
 			};
 			if (rootInterval && !request.signal?.aborted && !this.disposal) {
 				if (top && output!.code !== null && !output!.signal) this.handoffs.delivered(top);
@@ -1841,6 +1874,7 @@ export class LinuxProcessReuseBackend {
 		readonly canAdopt: boolean;
 		readonly canPublishCompleted: boolean;
 		readonly platformFingerprint?: string;
+		readonly rootWatch: RootWatchState;
 		readonly children: readonly { readonly source: ObservedImage; readonly clock: HeldExecClock }[];
 		readonly root?: {
 			readonly shell: string;
@@ -1873,10 +1907,12 @@ export class LinuxProcessReuseBackend {
 					view.stat(target, false).then(() => false, (error) => missing(error)),
 			};
 			await yieldToForeground();
+			syncDomainFacts(ctx.rootWatch);
 			const hostFacts = new HostFactCache({
 				view, sourceRoot: ctx.sourceRoot,
 				deniedPaths: sensitivePaths(this.options.storeRoot, this.options.deniedPaths),
 				files: ctx.files, signal: ctx.publishSignal,
+				backing: ctx.rootWatch.facts,
 			});
 			const collectSafeReplayed = (
 				pids: Iterable<number>, selfPid: number | undefined,
@@ -1918,7 +1954,10 @@ export class LinuxProcessReuseBackend {
 				await yieldToForeground();
 				try {
 					const evidence = await captureDependencies(
-						{ kind: "native", hostFacts, proof: evidenceProof, ephemeralPaths: item.ephemeralPaths, signal: ctx.publishSignal },
+						{
+							kind: "native", hostFacts, proof: evidenceProof, ephemeralPaths: item.ephemeralPaths,
+							signal: ctx.publishSignal, validationCache: ctx.rootWatch.validationCache,
+						},
 						[item.observation],
 						item.replayed.map((child) => ({ complete: true, dependencies: child.dependencies, taints: child.taints })),
 					);
@@ -2187,12 +2226,30 @@ export class LinuxProcessReuseBackend {
 			const evidence = session.topLevelEvidence;
 			if (!evidence) return admissionFailure("indeterminate", "process_evidence_missing");
 			if (mountsChanged(session)) return admissionFailure("stale", "source_mount_policy_changed");
-			const proof = executionDomainProof(ready.collector, session.sourceRoot);
+			const sealedHost =
+				session.sealedHostProof && !session.sealedHostProof.proof.reason && session.sealedHostProof.validate()
+					? session.sealedHostProof
+					: undefined;
+			if (!sealedHost) session.sealedHostProof = undefined;
+			const targetCert: DynamicDependencyCertificate = sealedHost
+				? {
+						complete: evidence.complete,
+						dependencies: evidence.dependencies.filter(
+							(dep) => !sealedHost.keys.has(dynamicDependencyIdentity(dep)),
+						),
+						taints: evidence.taints,
+					}
+				: evidence;
+			const rootWatch = this.watchRoot(ready.collector, session.sourceRoot);
+			const proof = rootWatch.proof.snapshot();
 			try {
-				const result = await validateDynamicDependencyCertificate(evidence, {
+				const result = await validateDynamicDependencyCertificate(targetCert, {
 					acceptedTaints: acceptedReplayTaints(),
 					maxFileBytes: speculativeConfig().filesystem.maxLogicalBytes,
 					readView: await session.hostReads,
+					sharedCache: rootWatch.validationCache,
+					cacheVersion: () => rootWatch.proof.version(),
+					cacheChanges: (since, inputs) => rootWatch.proof.changes(since, inputs),
 					signal, failFast: true, collectProofs: true,
 				});
 				if (signal.aborted) return admissionFailure("indeterminate", "process_session_disposed");
@@ -2211,10 +2268,19 @@ export class LinuxProcessReuseBackend {
 					if (result.status === "indeterminate") reasons.unshift(result.reason);
 					return admissionFailure("indeterminate", "process_provenance_indeterminate", reasons.join(","), metrics);
 				}
-				const validate = proof.seal(evidence.dependencies, target => target, undefined, result.proofs, true, {
-					trustCapturedChains: true,
-				});
-				if (!validate()) return admissionFailure("stale", "process_inputs_changed_during_admission", proof.reason, metrics);
+				const residualValidate = targetCert.dependencies.length
+					? proof.seal(targetCert.dependencies, (target) => target, undefined, result.proofs, true, {
+							trustCapturedChains: true,
+						})
+					: () => !proof.reason;
+				const validate = sealedHost ? () => sealedHost.validate() && residualValidate() : residualValidate;
+				if (!validate())
+					return admissionFailure(
+						"stale",
+						"process_inputs_changed_during_admission",
+						sealedHost?.proof.reason || proof.reason,
+						metrics,
+					);
 				admission = { proof, validate };
 				return { status: "valid", metrics };
 			} catch (error) {
@@ -2241,6 +2307,7 @@ export class LinuxProcessReuseBackend {
 				this.untrackReplayedCommandConsumer(session);
 				session.invalidateReplayedCommand = undefined;
 				session.onUnadoptable = undefined;
+				session.sealedHostProof = undefined;
 				controller.abort();
 				withdraw();
 				try {
@@ -2458,8 +2525,9 @@ export class LinuxProcessReuseBackend {
 		await mkdir(upper, { recursive: true });
 		// Match host root's permission bits on the private upper staging root to avoid permission drift.
 		await chmod(upper, Number(hostRoot.mode & 0o7777n));
-		const domainWatchReason = domain.watch([privateRoot, tmpStage]) ?? "";
-		const hostProof = bindExecutionDomainProof(domain, sourceRoot, domainWatchReason, { owned: false });
+		domain.watch([privateRoot, tmpStage]);
+		const rootWatch = this.watchRoot(ready.collector, sourceRoot);
+		const hostProof = rootWatch.proof;
 		if (workspaceDomain) allocation.defer(input.workspace.structure.retain!(workspaceDomain));
 		const privateContentOptions = {
 			pool: input.workspace.contents,
@@ -2582,13 +2650,13 @@ export class LinuxProcessReuseBackend {
 			writers: workspaceWriterRecords(input.workspace),
 			writersByPid: new Map<number, SessionWriter[]>(),
 			fileEvidence: new WeakMap<object, SessionWriter>(),
+			rootWatch,
 			hostProof,
-			hostWalk: undefined as SessionHostWalkCache | undefined,
 			domain,
 			metadata,
 			mounts, privateWork, tmpStage,
 			workspaceDomain,
-			validationCache: createSharedValidationCache(),
+			validationCache: rootWatch.validationCache,
 			retainedChannels: new Set<NonNullable<ReturnType<typeof controlledSubcomputeChannel>>>(),
 			resources,
 			privateStructure,
@@ -2608,7 +2676,8 @@ export class LinuxProcessReuseBackend {
 				.finally(() => this.publications.drain())
 				.finally(() =>
 					Promise.all([this.replayWorkspace.dispose(), this.store.dispose(), handoffs]),
-				);
+				)
+				.finally(() => this.closeRootWatchers());
 		}));
 	}
 	private async resolveReady(): Promise<ReadyBackend> {
@@ -4115,6 +4184,7 @@ export class LinuxProcessReuseBackend {
 					taints: evidence.taints,
 				});
 				session.task.topLevelEvidence = dependencyCertificate;
+				session.task.sealedHostProof = dependencyCertificate.complete ? evidence.sealedHostProof : undefined;
 				if (pendingOutlet && session.sealing.executions === 1) {
 					const input = replayableInput(session.producer, pendingOutlet.prototype, dependencyCertificate,
 						pendingOutlet.observation, pendingOutlet.observedProcessMs, pendingOutlet.exit);
@@ -4203,11 +4273,18 @@ export class LinuxProcessReuseBackend {
 			(candidate.execution.authority === "actor" && stableEqual(session.deniedPaths, denied) &&
 				actorReplayProducer(candidate, denied));
 		await using privateReads = session ? FilesystemReadView.ambient() : undefined;
-		let proof = session
+		const fallbackWatch = !session
+			? this.watchRoot((await this.resolveReady()).collector, projection.sourceRoot)
+			: undefined;
+		const activeProof = session
 			? undefined
 			: parentProof && !parentProof.reason && parentProof.root === projection.sourceRoot
-				? parentProof.snapshot()
-				: executionDomainProof((await this.resolveReady()).collector, projection.sourceRoot);
+				? parentProof
+				: fallbackWatch!.proof;
+		const activeValidationCache = session
+			? session.validationCache
+			: validationCache ?? fallbackWatch!.validationCache;
+		let proof = activeProof?.snapshot();
 		try {
 			// Borrow only the settled names actually read. Seal their backing objects with
 			// the same domain proof used at commit, starting before the first validation.
@@ -4252,15 +4329,14 @@ export class LinuxProcessReuseBackend {
 							...(session
 								? {
 										sharedCache: session.validationCache,
-										cacheVersion: () => (session.domain.closed ? undefined : session.domain.version()),
-										cacheChanges: (since, inputs) =>
-											session.domain.closed ? undefined : session.domain.changes(since, inputs),
+										cacheVersion: () => session.hostProof.version(),
+										cacheChanges: (since, inputs) => session.hostProof.changes(since, inputs),
 									}
-								: validationCache && parentProof && !parentProof.reason
+								: activeValidationCache && activeProof && !activeProof.reason
 									? {
-											sharedCache: validationCache,
-											cacheVersion: () => parentProof.version(),
-											cacheChanges: (since, inputs) => parentProof.changes(since, inputs),
+											sharedCache: activeValidationCache,
+											cacheVersion: () => activeProof.version(),
+											cacheChanges: (since, inputs) => activeProof.changes(since, inputs),
 										}
 									: {}),
 							...(session
@@ -5140,16 +5216,13 @@ type DependencyCaptureEnv =
 			readonly proof: ReturnType<typeof executionDomainProof>;
 			readonly hostFacts: HostFactCache;
 			readonly ephemeralPaths?: ReadonlySet<string>;
+			readonly validationCache?: SharedValidationCache;
 			readonly signal?: AbortSignal;
 	  };
 type DirectBindingNode = ValidatedPathProof["chain"][number];
 const directStatNode = (info: BigIntStats): DirectBindingNode => ({
 	dev: info.dev, ino: info.ino, isSymlink: false, blocks: info.blocks, blksize: info.blksize,
 });
-type SessionHostWalkCache = Map<
-	string,
-	Promise<{ readonly value: DynamicDependency; readonly info: BigIntStats; readonly chain: readonly DirectBindingNode[]; readonly since: bigint } | undefined>
->;
 type HostEntryResult = Awaited<ReturnType<typeof captureFilesystemEntry>>;
 type QualifiedHostInput = { readonly entry: HostEntryResult; readonly chain: readonly DirectBindingNode[] };
 type ObservedHostPathRequest = { readonly physical: string; readonly role: DependencyRole; readonly listed: boolean; readonly absent: boolean; readonly safe: boolean; readonly ephemeral?: boolean };
@@ -5160,8 +5233,67 @@ const ignoreMissingOrDenied = (error: unknown) => {
 	if (code === "EACCES" || code === "EPERM") return "denied" as const;
 	throw error;
 };
-const sameBindingChain = (a: readonly DirectBindingNode[], b: readonly DirectBindingNode[]) =>
-	a.length === b.length && a.every((node, i) => node.dev === b[i]!.dev && node.ino === b[i]!.ino);
+interface DomainFactBacking {
+	readonly sourceRoot: string;
+	version: bigint | undefined;
+	readonly entries: Map<string, Promise<HostEntryResult>>;
+	readonly entryInodes: Map<string, { readonly dev: bigint; readonly ino: bigint; readonly isDir: boolean; readonly paths: Set<string> }>;
+	readonly chains: Map<string, Promise<QualifiedHostInput | undefined>>;
+	readonly fileFacts: Map<string, Promise<HostFileFact | undefined>>;
+	readonly dirFacts: Map<string, { readonly stat: BigIntStats; readonly dep: Extract<DynamicDependency, { kind: "directory" }> }>;
+}
+interface RootWatchState {
+	readonly root: string;
+	readonly domain: ReturnType<ReadyBackend["collector"]["open"]>;
+	readonly proof: ReturnType<typeof executionDomainProof>;
+	readonly validationCache: SharedValidationCache;
+	readonly facts: DomainFactBacking;
+}
+const createDomainFactBacking = (sourceRoot: string): DomainFactBacking => ({
+	sourceRoot, version: undefined, entries: new Map(), entryInodes: new Map(),
+	chains: new Map(), fileFacts: new Map(), dirFacts: new Map(),
+});
+function clearVolatileDomainFacts(facts: DomainFactBacking): void {
+	facts.entries.clear();
+	facts.entryInodes.clear();
+	facts.chains.clear();
+	facts.dirFacts.clear();
+}
+function syncDomainFacts(watch: RootWatchState): void {
+	const { facts, domain, proof } = watch;
+	const ver = domain.closed ? undefined : proof.version();
+	if (ver === undefined) {
+		clearVolatileDomainFacts(facts);
+		facts.version = undefined;
+		return;
+	}
+	if (facts.version === ver) return;
+	if (facts.version !== undefined && facts.entryInodes.size) {
+		const res = domain.changes(
+			facts.version,
+			[...facts.entryInodes.values()].map((v) => ({ dev: v.dev, ino: v.ino, contents: true, atime: true })),
+		);
+		if (!res) clearVolatileDomainFacts(facts);
+		else if (res.objects.size) {
+			let dirChanged = false;
+			for (const key of res.objects) {
+				const rec = facts.entryInodes.get(key);
+				if (!rec) continue;
+				if (rec.isDir) { dirChanged = true; break; }
+				for (const p of rec.paths) {
+					facts.entries.delete(p);
+					facts.chains.delete(`0\0${p}`);
+					facts.chains.delete(`1\0${p}`);
+					facts.dirFacts.delete(`0\0${p}`);
+					facts.dirFacts.delete(`1\0${p}`);
+				}
+				facts.entryInodes.delete(key);
+			}
+			if (dirChanged) clearVolatileDomainFacts(facts);
+		}
+	}
+	facts.version = ver;
+}
 const isQualifiedHostInputStat = (info: BigIntStats, selfUid: bigint) =>
 	(info.uid === 0n || info.uid === selfUid) &&
 	((info.mode & 18n) === 0n || (info.isDirectory() && (info.mode & 0o1000n) !== 0n)) &&
@@ -5200,33 +5332,94 @@ interface HostCaptureOptions {
 	readonly files?: ResourceObjectInputs;
 	readonly volatilePaths?: readonly string[];
 	readonly managedPaths?: readonly string[];
+	readonly backing?: DomainFactBacking;
 	readonly signal?: AbortSignal;
 }
-/** Interval-scoped read-only host fact cache: single-pass file reads, pathname probes, and chain memos. */
+/** eBPF-versioned host fact cache: single-pass file/dir reads, pathname probes, and chain memos. */
 class HostFactCache {
 	readonly options: HostCaptureOptions;
 	readonly selfUid = BigInt(process.getuid?.() ?? -1);
 	readonly capturedChains = new Map<string, ValidatedPathProof>();
 	readonly entry: (target: string) => Promise<HostEntryResult>;
 	readonly walkQualifiedChain: (target: string) => Promise<QualifiedHostInput | undefined>;
-	private readonly fileFacts = new Map<string, Promise<HostFileFact | undefined>>();
+	private readonly fileFacts: Map<string, Promise<HostFileFact | undefined>>;
+	private readonly dirFacts: Map<string, { readonly stat: BigIntStats; readonly dep: Extract<DynamicDependency, { kind: "directory" }> }>;
+	private readonly dirChains = new Map<string, readonly DirectBindingNode[]>();
+	private rootNode?: DirectBindingNode;
 	private readonly deferredWorkspaceInputs = new Map<string, BigIntStats>();
 	private readonly inputSlots = { bytes: 0, entries: 0 };
 
 	constructor(options: HostCaptureOptions) {
 		this.options = options;
-		const { view, volatilePaths = [], managedPaths = [] } = options;
-		this.entry = sharedWalk((target: string) => captureFilesystemEntry(target, undefined, view));
+		const { view, volatilePaths = [], managedPaths = [], backing } = options;
+		const canShare = (target: string) => Boolean(backing && backing.version !== undefined && !pathContains(backing.sourceRoot, target));
+		this.fileFacts = backing?.fileFacts ?? new Map();
+		this.dirFacts = backing?.dirFacts ?? new Map();
+		this.entry = sharedWalk((target: string) => {
+			if (canShare(target)) {
+				const cached = backing!.entries.get(target);
+				if (cached) return cached;
+				const pending = captureFilesystemEntry(target, undefined, view).then(
+					(result) => {
+						const key = fileObjectKey(result.info);
+						let rec = backing!.entryInodes.get(key);
+						if (!rec) {
+							rec = { dev: result.info.dev, ino: result.info.ino, isDir: result.info.isDirectory(), paths: new Set() };
+							backing!.entryInodes.set(key, rec);
+						}
+						rec.paths.add(target);
+						return result;
+					},
+					(error) => {
+						if (backing!.entries.get(target) === pending) backing!.entries.delete(target);
+						throw error;
+					},
+				);
+				backing!.entries.set(target, pending);
+				return pending;
+			}
+			return captureFilesystemEntry(target, undefined, view);
+		});
 		const walkChain = sharedWalk(
 			async ([target, ancestor]: readonly [string, boolean]): Promise<QualifiedHostInput | undefined> => {
 				if (isVolatileObservedPath(target, volatilePaths, managedPaths, ancestor)) return;
-				const captured = await this.entry(target).catch(ignoreMissingOrDenied);
-				if (!captured || captured === "denied" || captured.link !== undefined || !isQualifiedHostInputStat(captured.info, this.selfUid)) return;
-				const node = directStatNode(captured.info);
-				const parent = target === path.dirname(target) ? undefined : await walkChain([path.dirname(target), true]);
-				if (target !== path.dirname(target) && !parent) return;
-				const qualified: QualifiedHostInput = { entry: captured, chain: parent ? [node, ...parent.chain] : [node] };
-				this.capturedChains.set(path.resolve(target), { kind: "object", chain: qualified.chain });
+				const chainKey = `${ancestor ? 1 : 0}\0${target}`;
+				const shareable = canShare(target);
+				if (shareable) {
+					const cached = backing!.chains.get(chainKey);
+					if (cached) {
+						const qualified = await cached;
+						if (qualified) this.capturedChains.set(path.resolve(target), { kind: "object", chain: qualified.chain });
+						return qualified;
+					}
+				}
+				const compute = async (): Promise<QualifiedHostInput | undefined> => {
+					const captured = await this.entry(target).catch(ignoreMissingOrDenied);
+					if (!captured || captured === "denied" || captured.link !== undefined || !isQualifiedHostInputStat(captured.info, this.selfUid)) return;
+					const node = directStatNode(captured.info);
+					const parent = target === path.dirname(target) ? undefined : await walkChain([path.dirname(target), true]);
+					if (target !== path.dirname(target) && !parent) return;
+					const qualified: QualifiedHostInput = { entry: captured, chain: parent ? [node, ...parent.chain] : [node] };
+					return qualified;
+				};
+				const pending = compute();
+				if (shareable) {
+					backing!.chains.set(
+						chainKey,
+						pending.then(
+							(res) => {
+								if (!res && backing!.chains.get(chainKey) === pending) backing!.chains.delete(chainKey);
+								return res;
+							},
+							(err) => {
+								if (backing!.chains.get(chainKey) === pending) backing!.chains.delete(chainKey);
+								throw err;
+							},
+						),
+					);
+				}
+				const qualified = await pending;
+				if (qualified) this.capturedChains.set(path.resolve(target), { kind: "object", chain: qualified.chain });
 				return qualified;
 			},
 			([target, ancestor]) => `${ancestor ? 1 : 0}\0${target}`,
@@ -5234,8 +5427,78 @@ class HostFactCache {
 		this.walkQualifiedChain = (target: string) => walkChain([target, false]);
 	}
 
+	async initRootNode(): Promise<void> {
+		if (this.rootNode) return;
+		const rootEntry = await this.entry("/").catch(() => undefined);
+		if (rootEntry && rootEntry.link === undefined && rootEntry.info.isDirectory()) {
+			this.rootNode = directStatNode(rootEntry.info);
+			this.dirChains.set("/", [this.rootNode]);
+		}
+	}
+
+	private buildDirChain(dirPath: string, stack: readonly ObservedWalkFrame[]): readonly DirectBindingNode[] | undefined {
+		const cached = this.dirChains.get(dirPath);
+		if (cached || !this.rootNode) return cached;
+		let depth = 0;
+		for (let i = 0; i < dirPath.length; i++) if (dirPath.charCodeAt(i) === 47) depth++;
+		if (stack.length !== depth || stack.at(-1)?.path !== dirPath) return undefined;
+		const chain: DirectBindingNode[] = [];
+		for (let i = stack.length - 1; i >= 0; i--) {
+			const info = stack[i]!.kind === "directory" ? stack[i]!.info : undefined;
+			if (!info) return undefined;
+			chain.push(directStatNode(info));
+		}
+		chain.push(this.rootNode);
+		this.dirChains.set(dirPath, chain);
+		return chain;
+	}
+
+	recordDirectProof(walked: ObservedWalkResult, dep: DynamicDependency): void {
+		if (!this.rootNode || walked.hops !== 0 || walked.links.length !== 0 || walked.denied || walked.enotdir || walked.blocked || walked.leafSymlink) return;
+		const target = path.resolve(dep.path);
+		if (this.capturedChains.has(target) || !isNormalizedAbsolutePosix(target)) return;
+		if (dep.kind === "absence") {
+			if (!walked.leafMissing || !isNormalizedAbsolutePosix(walked.path)) return;
+			const existingPrefix = path.posix.dirname(walked.path);
+			const chain = this.buildDirChain(existingPrefix, walked.stack);
+			if (chain) this.capturedChains.set(target, { kind: "absence", firstMissing: walked.path, existingPrefix, chain });
+		} else if (dep.kind !== "symlink" && !walked.leafMissing && walked.leafInfo && walked.path === target) {
+			const chain = walked.leafInfo.isDirectory()
+				? this.buildDirChain(target, walked.stack)
+				: this.buildDirChain(path.posix.dirname(target), walked.stack);
+			if (chain)
+				this.capturedChains.set(target, {
+					kind: "object",
+					chain: walked.leafInfo.isDirectory() ? chain : [directStatNode(walked.leafInfo), ...chain],
+				});
+		}
+	}
+
 	async hostInput(target: string): Promise<HostEntryResult | undefined> {
 		return (await this.walkQualifiedChain(target))?.entry;
+	}
+
+	async captureDirectory(
+		target: string,
+		statInfo: BigIntStats,
+		listed: boolean,
+	): Promise<Extract<DynamicDependency, { kind: "directory" }> | undefined> {
+		const shareable = Boolean(this.options.backing && !pathContains(this.options.backing.sourceRoot, target));
+		const key = `${listed ? 1 : 0}\0${target}`;
+		if (shareable) {
+			const cached = this.dirFacts.get(key);
+			if (
+				cached &&
+				(listed
+					? sameFilesystemIdentity(statInfo, cached.stat)
+					: filesystemMetadataDigest(statInfo) === filesystemMetadataDigest(cached.stat))
+			)
+				return cached.dep;
+		}
+		const dep = await captureHostObjectDependency(target, target, "input", listed, statInfo, this.options.view);
+		if (dep?.kind !== "directory") return undefined;
+		if (shareable) this.dirFacts.set(key, { stat: statInfo, dep });
+		return dep;
 	}
 
 	async probeSegment(next: string): Promise<ObservedWalkProbe> {
@@ -5282,7 +5545,7 @@ class HostFactCache {
 				if (this.fileFacts.get(target) === next) this.fileFacts.delete(target);
 				throw error;
 			});
-			if (!prior) this.fileFacts.set(target, next);
+			this.fileFacts.set(target, next);
 			fact = await next;
 			if (fact && !sameFilesystemIdentity(statInfo, fact.stat)) return undefined;
 		}
@@ -5329,136 +5592,6 @@ class HostFactCache {
 				if (reservedEntry) this.inputSlots.entries--;
 			}
 		}, signal);
-	}
-}
-/** Cross-interval session host continuity lookup and adjudication, isolated from interval fact capture. */
-async function resolveSessionHostInputs(
-	hostFacts: HostFactCache,
-	remainingHostPaths: readonly ObservedHostPathRequest[],
-	options: {
-		readonly session: ActiveSession;
-		readonly objectCache: SessionHostWalkCache;
-		readonly privateBefore?: PrivateView;
-		readonly captureSince: bigint | undefined;
-		readonly allowLocalHostRecapture?: boolean;
-		readonly isPrivateShadowed: (target: string) => boolean;
-		readonly taints: Set<ProvenanceTaint>;
-		readonly add: (dependency: DynamicDependency | undefined, reason?: string) => void;
-		readonly addHost: (dependency: DynamicDependency | undefined, reason?: string) => void;
-	},
-): Promise<void> {
-	const { session, objectCache, privateBefore, captureSince, allowLocalHostRecapture, isPrivateShadowed, taints, add, addHost } = options;
-	const images = await privateInputImages(session, new Set(remainingHostPaths.map((item) => item.physical)), privateBefore);
-	const qualified = await mapFilesystem(remainingHostPaths, async (item) => {
-		try {
-			if (images.has(item.physical))
-				return { item, kind: "private" as const, value: images.get(item.physical)?.map((dep) => (dep.kind === "file" ? { ...dep, role: item.role } : dep)) };
-			if (item.absent || !item.safe) {
-				let dep = item.absent ? await captureHostObjectDependency(item.physical, slash(item.physical), item.role, item.listed, undefined, hostFacts.options.view) : undefined;
-				if (dep?.kind === "absence" && item.ephemeral && dep.parentEntriesDigest === undefined) {
-					dep = { ...dep, ephemeral: true };
-				}
-				return { item, kind: "direct" as const, value: dep && [dep] };
-			}
-			const current = await hostFacts.walkQualifiedChain(item.physical);
-			if (!current) return { item, kind: "direct" as const, value: undefined };
-			const leafStrength: DependencyContinuityStrength = !item.listed && current.entry.info.isDirectory() ? "binding" : "non_atime";
-			const cacheKey = `${item.role}\0${item.listed ? 1 : 0}\0${item.physical}`;
-			const cached = await objectCache.get(cacheKey);
-			if (cached) {
-				const chainMatch = sameBindingChain(cached.chain, current.chain);
-				const leafMatch = leafStrength === "binding"
-					? cached.info.isDirectory() && filesystemMetadataDigest(cached.info) === filesystemMetadataDigest(current.entry.info)
-					: sameFilesystemIdentity(cached.info, current.entry.info);
-				return { item, kind: "cached_candidate" as const, cacheKey, current, cached, leafStrength, chainMatch, leafMatch };
-			}
-			return { item, kind: "miss" as const, cacheKey, current };
-		} catch (error) {
-			return { item, kind: "error" as const, error };
-		}
-	});
-	const changedBySince = new Map<bigint, ReadonlySet<string> | "unavailable">();
-	const pendingChecks = new Map<bigint, Map<string, { readonly dev: bigint; readonly ino: bigint; contents: boolean; atime: boolean }>>();
-	const checkSinceOf = (cachedSince: bigint) =>
-		!allowLocalHostRecapture && captureSince !== undefined && captureSince <= cachedSince ? captureSince : cachedSince;
-	for (const entry of qualified) {
-		if (entry.kind !== "cached_candidate" || !entry.chainMatch || !entry.leafMatch) continue;
-		const sinceKey = checkSinceOf(entry.cached.since);
-		const bucket = pendingChecks.get(sinceKey) ?? pendingChecks.set(sinceKey, new Map()).get(sinceKey)!;
-		for (let i = 0; i < entry.cached.chain.length; i++) {
-			const node = entry.cached.chain[i]!;
-			const key = fileObjectKey(node);
-			bucket.set(key, { dev: node.dev, ino: node.ino, contents: bucket.get(key)?.contents || (i === 0 && entry.leafStrength !== "binding"), atime: false });
-		}
-	}
-	for (const [sinceKey, bucket] of pendingChecks) {
-		const res = session.domain.closed ? undefined : session.domain.changes(sinceKey, [...bucket.values()]);
-		changedBySince.set(sinceKey, res ? res.objects : "unavailable");
-	}
-	const captureHost = (item: Pick<ObservedHostPathRequest, "physical" | "role" | "listed">, info: BigIntStats | undefined) =>
-		info?.isFile()
-			? hostFacts.captureFile(slash(item.physical), info, item.role)
-			: captureHostObjectDependency(item.physical, slash(item.physical), item.role, item.listed, info, hostFacts.options.view);
-	const resolvedHost = await mapFilesystem(qualified, async (entry) => {
-		if (entry.kind === "error") return { physical: entry.item.physical, error: entry.error };
-		if (entry.kind === "private") return { physical: entry.item.physical, fromPrivate: true as const, value: entry.value };
-		if (entry.kind === "direct") return { physical: entry.item.physical, fromPrivate: false as const, value: entry.value };
-		if (entry.kind === "cached_candidate") {
-			const okMatch = entry.chainMatch && entry.leafMatch;
-			const check = okMatch ? changedBySince.get(checkSinceOf(entry.cached.since)) : "unavailable";
-			if (okMatch && check !== undefined && check !== "unavailable" && !entry.cached.chain.some((node) => check.has(fileObjectKey(node))))
-				return { physical: entry.item.physical, fromPrivate: false as const, value: [entry.cached.value] };
-			if (!allowLocalHostRecapture) {
-				const stage = !entry.chainMatch ? "chain_rebinding"
-					: !entry.leafMatch ? (entry.leafStrength === "binding" ? "dir_metadata_changed" : entry.item.listed ? "listed_dir_changed" : "file_identity_changed")
-					: check === undefined || check === "unavailable" ? "changes_unavailable" : "object_changed";
-				return { physical: entry.item.physical, discontinuity: `input_changed:host_cache:${stage}:${entry.item.physical}` };
-			}
-		}
-		try {
-			if (entry.kind === "miss" && captureSince !== undefined && !objectCache.has(entry.cacheKey)) {
-				const created = captureHost(entry.item, entry.current.entry.info).then((dep) =>
-					dep ? { value: dep, info: entry.current.entry.info, chain: entry.current.chain, since: captureSince } : undefined,
-				);
-				objectCache.set(entry.cacheKey, created);
-				const res = await created;
-				return { physical: entry.item.physical, fromPrivate: false as const, value: res && [res.value] };
-			}
-			const dep = await captureHost(entry.item, entry.current.entry.info);
-			return { physical: entry.item.physical, fromPrivate: false as const, value: dep && [dep] };
-		} catch (error) {
-			return { physical: entry.item.physical, error };
-		}
-	});
-	for (const captured of resolvedHost) {
-		if ("error" in captured) {
-			taints.add("trace_incomplete");
-			add(undefined, `capture:${captured.physical}:${errorMessage(captured.error)}`);
-		} else if ("discontinuity" in captured) {
-			taints.add("mutable_input");
-			add(undefined, `mutable:host_discontinuity:${captured.discontinuity}`);
-		} else if (captured.value) {
-			for (const dep of captured.value) (captured.fromPrivate ? add : addHost)(dep);
-		} else {
-			taints.add("mutable_input");
-			add(undefined, `mutable:${captured.fromPrivate || isPrivateShadowed(captured.physical) ? "private_preimage" : "external_input"}:${captured.physical}`);
-		}
-	}
-}
-async function backfillSessionHostChains(
-	capturedChains: Map<string, ValidatedPathProof>,
-	hostDeps: readonly DynamicDependency[],
-	objectCache: SessionHostWalkCache,
-	captureSince: bigint | undefined,
-): Promise<void> {
-	if (!objectCache.size || captureSince === undefined) return;
-	for (const dep of hostDeps) {
-		const resolved = path.resolve(dep.path);
-		if ((dep.kind !== "file" && dep.kind !== "directory") || capturedChains.has(resolved)) continue;
-		const key = dep.kind === "file" ? `${dep.role}\0${0}\0${dep.path}` : `input\0${dep.entriesDigest !== undefined ? 1 : 0}\0${dep.path}`;
-		const cached = await objectCache.get(key);
-		if (cached && captureSince <= cached.since && stableEqual(cached.value, dep))
-			capturedChains.set(resolved, { kind: "object", chain: cached.chain });
 	}
 }
 function createDependencyAccumulator(
@@ -5620,7 +5753,7 @@ async function captureNativeDependencies(
 	observations: readonly ExecutionObservation[],
 	runs: readonly DynamicDependencyCertificate[] = [],
 ) {
-	const { signal, hostFacts, ephemeralPaths, proof } = env;
+	const { signal, hostFacts, ephemeralPaths, proof, validationCache } = env;
 	const { view, deniedPaths } = hostFacts.options;
 	const settings = speculativeConfig().processReuse;
 	const { dependencies, taints, incompleteReasons, recordIncomplete, add } = createDependencyAccumulator(observations, runs);
@@ -5633,42 +5766,8 @@ async function captureNativeDependencies(
 		onMissingPath: (missingPath) => (containsAnyFilesystemPath(deniedPaths, missingPath) ? missingPath : undefined),
 		probeSegment: (next) => hostFacts.probeSegment(next),
 	});
-	const rootEntry = await hostFacts.entry("/").catch(() => undefined);
-	const rootNode = rootEntry && rootEntry.link === undefined && rootEntry.info.isDirectory() ? directStatNode(rootEntry.info) : undefined;
-	const capturedProofs = new Map<string, ValidatedPathProof>();
-	const dirChains = new Map<string, readonly DirectBindingNode[]>(rootNode ? [["/", [rootNode]]] : []);
-	const buildDirChain = (dirPath: string, stack: readonly ObservedWalkFrame[]) => {
-		const cached = dirChains.get(dirPath);
-		if (cached || !rootNode) return cached;
-		let depth = 0;
-		for (let i = 0; i < dirPath.length; i++) if (dirPath.charCodeAt(i) === 47) depth++;
-		if (stack.length !== depth || stack.at(-1)?.path !== dirPath) return undefined;
-		const chain: DirectBindingNode[] = [];
-		for (let i = stack.length - 1; i >= 0; i--) {
-			const info = stack[i]!.kind === "directory" ? stack[i]!.info : undefined;
-			if (!info) return undefined;
-			chain.push(directStatNode(info));
-		}
-		chain.push(rootNode);
-		dirChains.set(dirPath, chain);
-		return chain;
-	};
-	const recordDirectProof = (walked: ObservedWalkResult, dep: DynamicDependency) => {
-		if (!rootNode || walked.hops !== 0 || walked.links.length !== 0 || walked.denied || walked.enotdir || walked.blocked || walked.leafSymlink) return;
-		const target = path.resolve(dep.path);
-		if (capturedProofs.has(target) || !isNormalizedAbsolutePosix(target)) return;
-		if (dep.kind === "absence") {
-			if (!walked.leafMissing || !isNormalizedAbsolutePosix(walked.path)) return;
-			const existingPrefix = path.posix.dirname(walked.path);
-			const chain = buildDirChain(existingPrefix, walked.stack);
-			if (chain) capturedProofs.set(target, { kind: "absence", firstMissing: walked.path, existingPrefix, chain });
-		} else if (dep.kind !== "symlink" && !walked.leafMissing && walked.leafInfo && walked.path === target) {
-			const chain = walked.leafInfo.isDirectory()
-				? buildDirChain(target, walked.stack)
-				: buildDirChain(path.posix.dirname(target), walked.stack);
-			if (chain) capturedProofs.set(target, { kind: "object", chain: walked.leafInfo.isDirectory() ? chain : [directStatNode(walked.leafInfo), ...chain] });
-		}
-	};
+	await hostFacts.initRootNode();
+	const recordDirectProof = (walked: ObservedWalkResult, dep: DynamicDependency) => hostFacts.recordDirectProof(walked, dep);
 	await checkObservedMetadataChanges(observations, taints, recordIncomplete);
 	await runObservedPathWave<{ readonly dep: DynamicDependency; readonly clock?: true }, DynamicDependency>(
 		observations.flatMap((part) => part.paths),
@@ -5725,7 +5824,7 @@ async function captureNativeDependencies(
 				}
 				if (walked.leafSymlink) return { status: "leaf", value: walked.leafSymlink };
 				if (walked.leafInfo.isDirectory()) {
-					const dep = await captureHostObjectDependency(physical, physical, item.role, !!item.listed, walked.leafInfo, view, {});
+					const dep = await hostFacts.captureDirectory(physical, walked.leafInfo, !!item.listed);
 					if (dep) recordDirectProof(walked, dep);
 					return dep ? { status: "leaf", value: dep } : { status: "error", reason: `directory_unavailable:${physical}` };
 				}
@@ -5764,7 +5863,16 @@ async function captureNativeDependencies(
 		if (!incompleteReasons.size && extraDeps.size) {
 			const recheck = await validateDynamicDependencyCertificate(
 				{ complete: true, dependencies: [...extraDeps.values()], taints: [] },
-				{ signal, readView: view, failFast: true },
+				{
+					signal, readView: view, failFast: true,
+					...(validationCache && !proof.reason
+						? {
+								sharedCache: validationCache,
+								cacheVersion: () => proof.version(),
+								cacheChanges: (since, inputs) => proof.changes(since, inputs),
+							}
+						: {}),
+				},
 			);
 			if (recheck.status !== "valid") recordIncomplete("replayed_dependency_stale");
 		}
@@ -5772,7 +5880,7 @@ async function captureNativeDependencies(
 	const finalDependencies = Object.freeze([...dependencies.values()].flatMap((value) => value ?? []));
 	const complete = observations.every((p) => p.complete) && runs.every((r) => r.complete) && incompleteReasons.size === 0;
 	const validateProof = complete
-		? proof.seal(finalDependencies, (target) => target, ephemeralPaths, capturedProofs, false, { trustCapturedChains: true })
+		? proof.seal(finalDependencies, (target) => target, ephemeralPaths, hostFacts.capturedChains, false, { trustCapturedChains: true })
 		: undefined;
 	if (validateProof && !validateProof()) recordIncomplete("host_discontinuity");
 	const finalComplete = complete && incompleteReasons.size === 0;
@@ -5793,6 +5901,11 @@ async function captureDependencies(
 	readonly taints: readonly ProvenanceTaint[];
 	readonly incompleteReasons: string[];
 	readonly validateProof?: () => boolean;
+	readonly sealedHostProof?: {
+		readonly proof: ReturnType<typeof executionDomainProof>;
+		readonly validate: () => boolean;
+		readonly keys: ReadonlySet<string>;
+	};
 }> {
 	if (env.kind === "native") return captureNativeDependencies(env, observations, runs);
 	const { session, beforeView, effects, external, privateBefore, resolvedTargets, continuity } = env;
@@ -5803,9 +5916,12 @@ async function captureDependencies(
 	const volatilePaths = processReuseCfg.volatilePaths;
 	const managedPaths = sessionManagedPaths(session.mounts);
 	const hasContentAddressed = processReuseCfg.contentAddressedPaths.length > 0;
-	const objectCache: SessionHostWalkCache = (session.hostWalk ??= new Map());
 	const captureSince = continuity.hostSince;
-	const hostFacts = new HostFactCache({ view: hostReads, deniedPaths: session.deniedPaths, volatilePaths, managedPaths });
+	syncDomainFacts(session.rootWatch);
+	const hostFacts = new HostFactCache({
+		view: hostReads, deniedPaths: session.deniedPaths, volatilePaths, managedPaths,
+		backing: session.rootWatch.facts,
+	});
 	const hostEntry = hostFacts.entry;
 	const selfUid = hostFacts.selfUid;
 	const hostInput = (target: string, _ancestor?: boolean) => hostFacts.hostInput(target);
@@ -6461,12 +6577,45 @@ async function captureDependencies(
 			});
 		},
 	});
-	// Capture independent external inputs concurrently, preserving trace order.
-	await resolveSessionHostInputs(hostFacts, [...hostPaths.values()], {
-		session, objectCache, privateBefore, captureSince,
-		allowLocalHostRecapture: continuity.allowLocalHostRecapture,
-		isPrivateShadowed, taints, add, addHost,
+	// Capture independent external inputs concurrently via shared eBPF-versioned host facts.
+	const remainingHostPaths = [...hostPaths.values()];
+	const images = await privateInputImages(session, new Set(remainingHostPaths.map((item) => item.physical)), privateBefore);
+	const resolvedHost = await mapFilesystem(remainingHostPaths, async (item) => {
+		try {
+			if (images.has(item.physical))
+				return {
+					physical: item.physical, fromPrivate: true as const,
+					value: images.get(item.physical)?.map((dep) => (dep.kind === "file" ? { ...dep, role: item.role } : dep)),
+				};
+			if (item.absent || !item.safe) {
+				let dep = item.absent ? await captureHostObjectDependency(item.physical, slash(item.physical), item.role, item.listed, undefined, hostReads) : undefined;
+				if (dep?.kind === "absence" && item.ephemeral && dep.parentEntriesDigest === undefined) dep = { ...dep, ephemeral: true };
+				return { physical: item.physical, fromPrivate: false as const, value: dep && [dep] };
+			}
+			const qualified = await hostFacts.walkQualifiedChain(item.physical);
+			if (!qualified) return { physical: item.physical, fromPrivate: false as const, value: undefined };
+			const info = qualified.entry.info;
+			const dep = info.isFile()
+				? await hostFacts.captureFile(slash(item.physical), info, item.role)
+				: info.isDirectory()
+					? await hostFacts.captureDirectory(slash(item.physical), info, item.listed)
+					: await captureHostObjectDependency(item.physical, slash(item.physical), item.role, item.listed, info, hostReads);
+			return { physical: item.physical, fromPrivate: false as const, value: dep && [dep] };
+		} catch (error) {
+			return { physical: item.physical, error };
+		}
 	});
+	for (const captured of resolvedHost) {
+		if ("error" in captured) {
+			taints.add("trace_incomplete");
+			add(undefined, `capture:${captured.physical}:${errorMessage(captured.error)}`);
+		} else if (captured.value) {
+			for (const dep of captured.value) (captured.fromPrivate ? add : addHost)(dep);
+		} else {
+			taints.add("mutable_input");
+			add(undefined, `mutable:${captured.fromPrivate || isPrivateShadowed(captured.physical) ? "private_preimage" : "external_input"}:${captured.physical}`);
+		}
+	}
 	const effectDeps = await mapFilesystem(effects.effects, async (effect) => {
 		const physical = session.projection.toPhysical(effect.logicalPath);
 		if (!physical) return { logicalPath: effect.logicalPath, unmapped: true as const };
@@ -6539,13 +6688,24 @@ async function captureDependencies(
 	const hostDeps = [...hostBacked]
 		.map((id) => dependencies.get(id))
 		.filter((dep): dep is DynamicDependency => dep !== undefined);
+	let sealedHostProof:
+		| {
+				readonly proof: ReturnType<typeof executionDomainProof>;
+				readonly validate: () => boolean;
+				readonly keys: ReadonlySet<string>;
+		  }
+		| undefined;
 	if (hostDeps.length) {
-		if (!continuity.allowLocalHostRecapture) await backfillSessionHostChains(hostFacts.capturedChains, hostDeps, objectCache, captureSince);
 		const hostProofView = session.hostProof.at(captureSince);
-		if (!hostProofView.seal(hostDeps, (target) => target, undefined, hostFacts.capturedChains, false, { trustCapturedChains: true })()) {
+		const hostValidate = hostProofView.seal(hostDeps, (target) => target, undefined, hostFacts.capturedChains, false, {
+			trustCapturedChains: true,
+		});
+		if (!hostValidate()) {
 			taints.add("mutable_input");
 			add(undefined, `mutable:host_discontinuity:${hostProofView.reason || "observer_discontinuity"}`);
 			sourceComplete = false;
+		} else if (continuity.sessionSeal) {
+			sealedHostProof = { proof: hostProofView, validate: hostValidate, keys: hostBacked };
 		}
 	}
 	const finalDependencies = Object.freeze([...dependencies.values()].flatMap((value) => value ?? []));
@@ -6555,6 +6715,7 @@ async function captureDependencies(
 		dependencies: finalDependencies,
 		taints: Object.freeze([...taints]),
 		incompleteReasons: [...incompleteReasons],
+		...(sealedHostProof ? { sealedHostProof } : {}),
 	};
 }
 /** What the brokered run a traced launcher `pid` started wrote, with its own descendants; a run never answers for itself or its ancestors. */

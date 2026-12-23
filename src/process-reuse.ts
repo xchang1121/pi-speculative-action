@@ -483,6 +483,12 @@ export async function validateDynamicDependencyCertificate(
 	const acceptedTaints = new Set(context.acceptedTaints ?? []);
 	const blockingTaints = certificate.taints.filter((taint) => !acceptedTaints.has(taint));
 	if (blockingTaints.length) return indeterminate(`tainted:${blockingTaints.join(",")}`);
+	if (context.sharedCache) {
+		return withDependencyValidationScope(context, (check) => check(certificate, context)).catch((error) => {
+			context.signal?.throwIfAborted();
+			return indeterminate(`validation_error:filesystem_view:${errorMessage(error)}`);
+		});
+	}
 	const borrowed = typeof context.readView === "function" ? undefined : context.readView;
 	return withFilesystemReadView(
 		certificate.dependencies.length ? borrowed : FilesystemReadView.ambient(),

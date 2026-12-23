@@ -976,15 +976,17 @@ export function bindExecutionDomainProof(
 					reason = describeDiscontinuity(stage, changes?.objects);
 					return false;
 				};
+				let admitted = false;
 				return () => {
 					try {
 						if (!supported || domain.closed || !unchanged("seal_changes")) return false;
-						if (objects.size) {
+						if (objects.size && !admitted) {
 							if (!domain.admit([...objects.values()])) {
 								reason = domain.failure || "seal_admit:input_census_unstable_or_unsupported";
 								return false;
 							}
 							if (!unchanged("seal_post_admit")) return false;
+							admitted = true;
 						}
 						for (const missingName of ephemeralCheckedNames) {
 							let absent = false;
