@@ -1241,6 +1241,50 @@ export class ThinkfsStoreManager {
 		});
 	}
 
+	async diffBaselineGenerations(
+		previous: ThinkfsBaselineGeneration,
+		current: ThinkfsBaselineGeneration,
+		signal?: AbortSignal,
+	): Promise<readonly ThinkfsDiffChange[] | undefined> {
+		if (previous.storeRoot !== current.storeRoot || previous.sourceRoot !== current.sourceRoot) return undefined;
+		if (previous.branchId === current.branchId) return [];
+		let prevHandle: ThinkfsBaselineGeneration | undefined;
+		let currHandle: ThinkfsBaselineGeneration | undefined;
+		try {
+			prevHandle = previous.retain();
+			currHandle = current.retain();
+			const store = await this.getStore(current.sourceRoot, {});
+			const prevGen = store.generations.get(previous.branchId);
+			const currGen = store.generations.get(current.branchId);
+			if (!prevGen || !currGen || prevGen.destroying || currGen.destroying) return undefined;
+			const res = await execThinkfsJson<{
+				readonly comparisons?: ReadonlyArray<{
+					readonly changes?: ReadonlyArray<{ readonly kind?: string; readonly path?: { readonly utf8?: string } }>;
+				}>;
+			}>(
+				store.binary,
+				thinkfsStoreArgs(store, "diff", "--stat", `${previous.branchName}@0`, `${current.branchName}@0`),
+				"diff baseline",
+				undefined,
+				signal,
+			);
+			const changes = res.comparisons?.[0]?.changes;
+			if (!Array.isArray(changes)) return undefined;
+			const out: ThinkfsDiffChange[] = [];
+			for (const entry of changes) {
+				const utf8 = entry.path?.utf8;
+				if (!utf8 || !entry.kind) return undefined;
+				out.push({ kind: entry.kind, path: utf8 });
+			}
+			return out;
+		} catch {
+			return undefined;
+		} finally {
+			currHandle?.release();
+			prevHandle?.release();
+		}
+	}
+
 	async mountBranch(input: {
 		readonly sourceRoot: string;
 		readonly privateRoot: string;

@@ -123,6 +123,7 @@ import {
 	type ThinkfsBaselineGeneration,
 	type ThinkfsCapabilityOptions,
 	type ThinkfsDeltaTracker,
+	type ThinkfsDiffChange,
 	type ThinkfsJournalBaselineIndex,
 	type ThinkfsMount,
 } from "./thinkfs-fuse.ts";
@@ -1719,6 +1720,8 @@ interface ThinkfsBaselineProofCache {
 	readonly baselineSnapshot: WorkspaceStructureSnapshot;
 	readonly unlistedEntries: Map<string, Promise<WorkspaceStructureEntry | undefined>>;
 	readonly listedEntries: Map<string, Promise<WorkspaceStructureEntry | undefined>>;
+	readonly resolvedUnlisted: Map<string, WorkspaceStructureEntry | undefined>;
+	readonly resolvedListed: Map<string, WorkspaceStructureEntry | undefined>;
 	readonly fileDigests: Map<string, Promise<Sha256Digest | undefined>>;
 	readonly resolvedDigests: Map<string, Sha256Digest>;
 }
@@ -1732,9 +1735,86 @@ function createThinkfsBaselineProofCache(
 		baselineSnapshot,
 		unlistedEntries: new Map(),
 		listedEntries: new Map(),
+		resolvedUnlisted: new Map(),
+		resolvedListed: new Map(),
 		fileDigests: new Map(),
 		resolvedDigests: new Map(),
 	};
+}
+
+function inheritThinkfsBaselineProofCache(
+	original: ReadonlyMap<string, BigIntStats>,
+	baselineSnapshot: WorkspaceStructureSnapshot,
+	previous: ThinkfsBaselineProofCache,
+	diffChanges: readonly ThinkfsDiffChange[],
+): ThinkfsBaselineProofCache {
+	const next = createThinkfsBaselineProofCache(original, baselineSnapshot);
+	const changedExact = new Set<string>();
+	const changedAncestors = new Set<string>();
+	for (const change of diffChanges) {
+		const norm = normalizeFrozenBaselinePath(change.path);
+		changedExact.add(norm);
+		let cur = norm;
+		for (;;) {
+			if (changedAncestors.has(cur)) break;
+			changedAncestors.add(cur);
+			if (!cur) break;
+			const sep = cur.lastIndexOf("/");
+			cur = sep >= 0 ? cur.slice(0, sep) : "";
+		}
+	}
+	const isTouched = (norm: string): boolean => {
+		if (!changedExact.size) return false;
+		if (changedAncestors.has(norm)) return true;
+		let cur = norm;
+		while (cur) {
+			const sep = cur.lastIndexOf("/");
+			cur = sep >= 0 ? cur.slice(0, sep) : "";
+			if (changedExact.has(cur)) return true;
+		}
+		return false;
+	};
+	const hostUnchanged = (norm: string): boolean => {
+		const prevStat = previous.original.get(norm);
+		const nextStat = original.get(norm);
+		return Boolean(prevStat && nextStat && sameFilesystemIdentity(prevStat, nextStat));
+	};
+	for (const [norm, digest] of previous.resolvedDigests) {
+		if (isTouched(norm)) continue;
+		next.resolvedDigests.set(norm, digest);
+		next.fileDigests.set(norm, Promise.resolve(digest));
+	}
+	const entryInheritable = (norm: string, entry: WorkspaceStructureEntry | undefined, listed: boolean): boolean => {
+		if (isTouched(norm)) return false;
+		if (!entry) return !original.has(norm);
+		if (!hostUnchanged(norm)) return false;
+		if (entry.kind === "file" && entry.aliases?.length) {
+			for (const alias of entry.aliases) {
+				const relAlias = relativeFilesystemPath(previous.baselineSnapshot.root, alias);
+				if (relAlias === undefined) return false;
+				const normAlias = normalizeFrozenBaselinePath(relAlias);
+				if (isTouched(normAlias) || !hostUnchanged(normAlias)) return false;
+			}
+		}
+		if (listed && entry.kind === "directory") {
+			const prevSnap = previous.baselineSnapshot.entries.get(norm);
+			const nextSnap = baselineSnapshot.entries.get(norm);
+			if (prevSnap?.kind !== "directory" || nextSnap?.kind !== "directory" || prevSnap.entriesDigest !== nextSnap.entriesDigest)
+				return false;
+		}
+		return true;
+	};
+	for (const [norm, entry] of previous.resolvedUnlisted) {
+		if (!entryInheritable(norm, entry, false)) continue;
+		next.resolvedUnlisted.set(norm, entry);
+		next.unlistedEntries.set(norm, Promise.resolve(entry));
+	}
+	for (const [norm, entry] of previous.resolvedListed) {
+		if (!entryInheritable(norm, entry, true)) continue;
+		next.resolvedListed.set(norm, entry);
+		next.listedEntries.set(norm, Promise.resolve(entry));
+	}
+	return next;
 }
 
 const thinkfsSnapshotTouched = new WeakMap<
@@ -1892,10 +1972,17 @@ function proveThinkfsBaselineEntry(
 			}
 			return captureWorkspaceStructureEntry(captured);
 		});
-	})().catch((error) => {
-		if (map.get(norm) === pending) map.delete(norm);
-		throw error;
-	});
+	})().then(
+		(resolved) => {
+			if (listed) cache.resolvedListed.set(norm, resolved);
+			else cache.resolvedUnlisted.set(norm, resolved);
+			return resolved;
+		},
+		(error) => {
+			if (map.get(norm) === pending) map.delete(norm);
+			throw error;
+		},
+	);
 	map.set(norm, pending);
 	return pending;
 }
@@ -1962,6 +2049,7 @@ async function readThinkfsBaselineFile(
 				? contentDigest(state.content)
 				: undefined;
 		if (digest && !cache.fileDigests.has(norm)) {
+			cache.resolvedDigests.set(norm, digest);
 			cache.fileDigests.set(norm, Promise.resolve(digest));
 		}
 		const settled =
@@ -5156,6 +5244,27 @@ export class WorkspaceSandboxService {
 							return undefined;
 						}
 						original ??= LayeredMap.fork(new Map([...captured.entries].map(([name, item]) => [name, item.captured.info])));
+						let inheritedProofCache: ThinkfsBaselineProofCache | undefined;
+						if (
+							thinkfsGeneration &&
+							currentCached?.thinkfsGeneration &&
+							currentCached.thinkfsProofCache &&
+							(currentCached.thinkfsProofCache.resolvedDigests.size > 0 ||
+								currentCached.thinkfsProofCache.resolvedUnlisted.size > 0)
+						) {
+							const diff = await this.thinkfsManager.diffBaselineGenerations(
+								currentCached.thinkfsGeneration,
+								thinkfsGeneration,
+							);
+							if (diff && !intervalChanged() && this.sourceBaselines.get(watchKey) === currentCached) {
+								inheritedProofCache = inheritThinkfsBaselineProofCache(
+									original,
+									captured.snapshot,
+									currentCached.thinkfsProofCache,
+									diff,
+								);
+							}
+						}
 						liveOverlayCache ??= buildLiveOverlayCache(
 							original, false, driver === "thinkfs",
 							thinkfsGeneration?.isInitialStoreBaseline ? new Set() : "all",
@@ -5170,6 +5279,7 @@ export class WorkspaceSandboxService {
 							liveOverlayCache,
 							baselineCursor,
 							thinkfsGeneration,
+							...(inheritedProofCache ? { thinkfsProofCache: inheritedProofCache } : {}),
 							pools: [],
 							atimeShield: extendedShield,
 						});
@@ -6079,7 +6189,27 @@ export class WorkspaceSandboxService {
 				}
 				original ??= LayeredMap.fork(new Map([...captured.entries].map(([name, entry]) => [name, entry.captured.info])));
 				if (thinkfsGeneration && !thinkfsProofCache) {
-					thinkfsProofCache = createThinkfsBaselineProofCache(original, captured.snapshot);
+					if (
+						cachedBaseline?.thinkfsGeneration &&
+						cachedBaseline.thinkfsProofCache &&
+						(cachedBaseline.thinkfsProofCache.resolvedDigests.size > 0 ||
+							cachedBaseline.thinkfsProofCache.resolvedUnlisted.size > 0)
+					) {
+						const diff = await this.thinkfsManager.diffBaselineGenerations(
+							cachedBaseline.thinkfsGeneration,
+							thinkfsGeneration,
+							options.signal,
+						);
+						if (diff) {
+							thinkfsProofCache = inheritThinkfsBaselineProofCache(
+								original,
+								captured.snapshot,
+								cachedBaseline.thinkfsProofCache,
+								diff,
+							);
+						}
+					}
+					thinkfsProofCache ??= createThinkfsBaselineProofCache(original, captured.snapshot);
 				}
 				const currentShared = this.sourceBaselines.get(watchKey);
 				if (
