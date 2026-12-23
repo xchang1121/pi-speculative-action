@@ -184,6 +184,63 @@ export async function executionDomainCollector(binary: string) {
 			let phase: "open" | "watching" | "closed" = "open";
 			let descriptor: number | undefined;
 			let failure: string | undefined;
+			const admittedObjects = new Map<
+				string,
+				{ readonly dev: bigint; readonly ino: bigint; version: bigint; blocks?: bigint; blksize?: bigint }
+			>();
+			const queryVersion = () => {
+				if (phase !== "watching") return;
+				const answer = request(6, id);
+				const global = answer.readBigUInt64LE(24);
+				const domain = answer.readBigUInt64LE(32);
+				failure = global || domain
+					? `observer_history_incomplete:global=0x${global.toString(16)},domain=0x${domain.toString(16)}`
+					: undefined;
+				return failure ? undefined : answer.readBigUInt64LE(16);
+			};
+			const queryChanges = (
+				since: bigint,
+				inputs: readonly {
+					readonly dev: bigint;
+					readonly ino: bigint;
+					readonly contents?: boolean;
+					readonly atime?: boolean;
+				}[],
+			) => {
+				if (failure?.startsWith("seal_admit:")) failure = undefined;
+				if (phase !== "watching") return;
+				const objects = new Set<string>();
+				const unstable = new Set<string>();
+				let version: bigint | undefined;
+				try {
+					for (let start = 0; start < Math.max(1, inputs.length); start += changeBatch) {
+						const batch = inputs.slice(start, start + changeBatch);
+						const values: (number | bigint)[] = [since];
+						for (const input of batch)
+							values.push(
+								input.dev,
+								input.ino,
+								input.contents === false
+									? PI_CHANGE_QUERY_BINDING
+									: input.atime === false
+										? PI_CHANGE_QUERY_NON_ATIME | PI_CHANGE_QUERY_BINDING
+										: PI_CHANGE_QUERY_VERSION | PI_CHANGE_QUERY_BINDING,
+							);
+						const answer = request(7, id, values);
+						if (answer.readUInt32LE(4) !== values.length) return;
+						version ??= answer.readBigUInt64LE(16);
+						for (const [index, input] of batch.entries()) {
+							const flags = answer.readBigUInt64LE(40 + index * 24);
+							const key = `${input.dev}:${input.ino}`;
+							if (flags & 1n) objects.add(key);
+							if (flags & 2n) unstable.add(key);
+						}
+					}
+					return { version: version!, objects, unstable };
+				} catch {
+					return;
+				}
+			};
 			return {
 				get closed() {
 					return phase === "closed";
@@ -239,6 +296,7 @@ export async function executionDomainCollector(binary: string) {
 				],
 				watch: (roots: readonly string[]) => {
 					if (phase === "closed") return "execution record owner is closed";
+					admittedObjects.clear();
 					try {
 						request(5, id, Buffer.from(`${roots.join("\0")}\0`));
 						phase = "watching";
@@ -258,9 +316,46 @@ export async function executionDomainCollector(binary: string) {
 				) => {
 					if (failure?.startsWith("seal_admit:")) failure = undefined;
 					if (phase !== "watching") return false;
+					type AdmitItem = (typeof objects)[number];
+					const cached: Array<{ readonly key: string; readonly info: AdmitItem }> = [];
+					const fresh: AdmitItem[] = [];
+					let minVersion: bigint | undefined;
+					for (const info of objects) {
+						const key = `${info.dev}:${info.ino}`;
+						const rec = admittedObjects.get(key);
+						if (
+							rec &&
+							(info.blocks === undefined || rec.blocks === info.blocks) &&
+							(info.blksize === undefined || rec.blksize === info.blksize)
+						) {
+							cached.push({ key, info });
+							if (minVersion === undefined || rec.version < minVersion) minVersion = rec.version;
+						} else {
+							fresh.push(info);
+						}
+					}
+					if (cached.length) {
+						const checked = queryChanges(
+							minVersion!,
+							cached.map(({ info }) => ({ dev: info.dev, ino: info.ino, contents: true, atime: false })),
+						);
+						if (!checked) {
+							admittedObjects.clear();
+							for (const { info } of cached) fresh.push(info);
+						} else if (checked.objects.size || checked.unstable.size) {
+							for (const { key, info } of cached) {
+								if (checked.objects.has(key) || checked.unstable.has(key)) {
+									admittedObjects.delete(key);
+									fresh.push(info);
+								}
+							}
+						}
+					}
+					if (!fresh.length) return true;
+					const preVersion = queryVersion();
 					try {
-						for (let index = 0; index < objects.length; index += changeBatch) {
-							const batch = objects.slice(index, index + changeBatch);
+						for (let index = 0; index < fresh.length; index += changeBatch) {
+							const batch = fresh.slice(index, index + changeBatch);
 							const descriptors: number[] = [];
 							const values: (number | bigint)[] = [];
 							try {
@@ -288,64 +383,26 @@ export async function executionDomainCollector(binary: string) {
 								for (const descriptor of descriptors) closeSync(descriptor);
 							}
 						}
+						if (preVersion !== undefined) {
+							for (const info of fresh) {
+								const key = `${info.dev}:${info.ino}`;
+								const prev = admittedObjects.get(key);
+								admittedObjects.set(key, {
+									dev: info.dev,
+									ino: info.ino,
+									version: preVersion,
+									blocks: info.blocks ?? prev?.blocks,
+									blksize: info.blksize ?? prev?.blksize,
+								});
+							}
+						}
 						return true;
 					} catch {
 						return false;
 					}
 				},
-				version: () => {
-					if (phase !== "watching") return;
-					const answer = request(6, id);
-					const global = answer.readBigUInt64LE(24);
-					const domain = answer.readBigUInt64LE(32);
-					failure = global || domain
-						? `observer_history_incomplete:global=0x${global.toString(16)},domain=0x${domain.toString(16)}`
-						: undefined;
-					return failure ? undefined : answer.readBigUInt64LE(16);
-				},
-				changes: (
-					since: bigint,
-					inputs: readonly {
-						readonly dev: bigint;
-						readonly ino: bigint;
-						readonly contents?: boolean;
-						readonly atime?: boolean;
-					}[],
-				) => {
-					if (failure?.startsWith("seal_admit:")) failure = undefined;
-					if (phase !== "watching") return;
-					const objects = new Set<string>();
-					const unstable = new Set<string>();
-					let version: bigint | undefined;
-					try {
-						for (let start = 0; start < Math.max(1, inputs.length); start += changeBatch) {
-							const batch = inputs.slice(start, start + changeBatch);
-							const values: (number | bigint)[] = [since];
-							for (const input of batch)
-								values.push(
-									input.dev,
-									input.ino,
-									input.contents === false
-										? PI_CHANGE_QUERY_BINDING
-										: input.atime === false
-											? PI_CHANGE_QUERY_NON_ATIME | PI_CHANGE_QUERY_BINDING
-											: PI_CHANGE_QUERY_VERSION | PI_CHANGE_QUERY_BINDING,
-								);
-							const answer = request(7, id, values);
-							if (answer.readUInt32LE(4) !== values.length) return;
-							version ??= answer.readBigUInt64LE(16);
-							for (const [index, input] of batch.entries()) {
-								const flags = answer.readBigUInt64LE(40 + index * 24);
-								const key = `${input.dev}:${input.ino}`;
-								if (flags & 1n) objects.add(key);
-								if (flags & 2n) unstable.add(key);
-							}
-						}
-						return { version: version!, objects, unstable };
-					} catch {
-						return;
-					}
-				},
+				version: queryVersion,
+				changes: queryChanges,
 				dirChanges: (
 					since: bigint,
 					dir: { readonly dev: bigint; readonly ino: bigint },
@@ -396,6 +453,7 @@ export async function executionDomainCollector(binary: string) {
 				close: () => {
 					if (phase === "closed") return;
 					phase = "closed";
+					admittedObjects.clear();
 					try {
 						request(4, id);
 					} finally {
