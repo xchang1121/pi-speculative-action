@@ -20,6 +20,7 @@ import { isRecord } from "./primitives.ts";
 import type { ProcessExecutionBinding } from "./process-reuse.ts";
 import { spawnControlled } from "./process-startup.mjs";
 import { controlledRuntimeEnvironment } from "./subcompute.ts";
+import { LeaseScope } from "./runtime-lifecycle.ts";
 import type { WorkspaceCheckpoint, WorkspaceDirectoryReads, WorkspaceExecutionSnapshot, WorkspaceSandboxOptions } from "./workspace-sandbox.ts";
 import { UnprovenWorkspaceRead, WorkspaceSandboxService } from "./workspace-sandbox.ts";
 let cachedProcessHelpers: Promise<[any, any]> | undefined;
@@ -369,6 +370,9 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 					const sourceRoot = path.resolve(context.cwd);
 					const selected = qualifiedDrivers.get(sourceRoot) ?? await workspaceSandbox.qualify(workspaceOptions);
 					const parent = workspaceSandbox.checkpoint(context.parentCheckpoint, sourceRoot);
+					await using version = parent && new LeaseScope();
+					version?.defer(parent?.retain());
+					const inherited = parent && workspaceSandbox.inMemoryAncestorOverlay(parent);
 					const initialPrep =
 						!operation && selected.driver === "in_memory"
 							? initialProcessPreparation(sourceRoot, invocation, parent)
@@ -378,7 +382,7 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 					let lastObserved: WorkspaceDirectoryReads | undefined =
 						initialPrep.kind === "observed" ? initialPrep.directories : undefined;
 					let triedObservedOperation = false;
-					let materialize = !!parent;
+					let materialize = !!parent && !inherited;
 					const repeat = new Error("multiple process launches require a shared workspace");
 					const operationOutput = (exit: unknown): ToolSettlement => ({ result: { content: [], details: { exit } }, isError: false });
 					for (;;) {
@@ -417,7 +421,7 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 								let inputs: ReturnType<typeof backend.fileInputs>;
 								try {
 									if (!materialize) {
-										const ready = await backend.prepareProcess(input, request);
+										const ready = await backend.prepareProcess(input, request, inherited);
 										if (ready?.kind === "hit") {
 											admission = ready.admission;
 											outlet.resolve({ execute: async (current) => {

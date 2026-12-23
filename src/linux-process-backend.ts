@@ -57,6 +57,8 @@ import {
 	type FilesystemObservationEvidence,
 	type FilesystemObservationField,
 	fileIdentity,
+	fileObjectKey,
+	identifiesFileObject,
 	filesystemMetadataDigest,
 	mountTopologyChanged,
 	filesystemObservationDigest,
@@ -234,6 +236,7 @@ import {
 import type { TimelineDependency } from "./task-timing.ts";
 import { runDetachedPublication, TimelineInterval } from "./task-timing.ts";
 import type {
+	InMemoryFileOverlay,
 	SandboxWorkspaceChange,
 	SandboxWorkspaceContext,
 	WorkspaceObservedAccess,
@@ -809,6 +812,11 @@ function launchImages(executable: string, bootstrap: readonly string[], entered?
 		},
 	};
 }
+function effectNames(event: Extract<OrderedEffectEvent, { kind: "workspace" }>) {
+	const names = [event.path, ...(event.aliases ?? []), ...(event.afterAliases ?? [])];
+	if (event.object) names.push(event.object.path);
+	return names;
+}
 /** Bind the entire mutation, including aliases, to the consumer's owned mount before granting an effect. */
 function replayDestinations(
 	session: ActiveSession,
@@ -825,8 +833,7 @@ function replayDestinations(
 		if (event.kind !== "workspace") continue;
 		const layer = resolveSessionMount(mounts, event.path);
 		if (!layer) return;
-		const names = [event.path, ...(event.aliases ?? []), ...(event.afterAliases ?? [])];
-		if (event.object) names.push(event.object.path);
+		const names = effectNames(event);
 		if (names.some((name) => name === layer.mountPath || resolveSessionMount(mounts, name) !== layer)) return;
 		if (layer.kind === "workspace") continue;
 		let route = routes.get(layer);
@@ -862,6 +869,30 @@ type ReadyProcessPlan = Exclude<ProcessReusePlan, { kind: "miss" }> & {
 	readonly validate: () => boolean;
 	proof?: ReturnType<typeof executionDomainProof>;
 };
+/** The live proof covers every resolved input. Every effect name must also have a witnessed preimage. */
+async function independentOfEdits(plan: ReadyProcessPlan, edits: InMemoryFileOverlay, signal: AbortSignal) {
+	try {
+		const { prototype } = plan.certificate;
+		const program = await captureFileDigest(prototype.executablePath, Infinity, signal, false);
+		const objects = new Set<string>();
+		for (const [name, change] of edits) {
+			const stat = lstatSync(name, { bigint: true });
+			if (!stat.isFile() || stat.nlink !== 1n || realpathSync.native(name) !== name || !identifiesFileObject(change.beforeIdentity, stat)) return false;
+			objects.add(fileObjectKey(stat));
+		}
+		const overlaps = (node: Pick<BigIntStats, "dev" | "ino">) => objects.has(fileObjectKey(node));
+		if (overlaps(program.stat) || prototype.executableDigest !== `sha256:${program.hash}`) return false;
+		const proofs = plan.validation.proofs;
+		if (!proofs) return false;
+		for (const [name, proof] of proofs)
+			if (edits.has(name) || (proof.resolvedPath && edits.has(proof.resolvedPath)) ||
+				(proof.kind === "absence" && (edits.has(proof.existingPrefix) || edits.has(proof.firstMissing))) ||
+				proof.chain.some(overlaps) || proof.resolvedChain?.some(overlaps)) return false;
+		for (const effect of plan.certificate.result.journal)
+			if (effect.kind === "workspace" && effectNames(effect).some(target => !proofs.has(target))) return false;
+		return true;
+	} catch { signal.throwIfAborted(); return false; }
+}
 interface ProcessConsumer {
 	readonly projection: ExecutionPathProjection;
 	readonly scope?: ExecutionScope;
@@ -876,7 +907,7 @@ interface ProcessConsumer {
 		onRetryAfterDelivery?: () => void;
 		acquireExecution?: ExecutionResourceContext["acquireExecution"];
 	};
-	readonly producer?: Pick<ProcessHandoff, "ownership" | "advance">;
+	readonly producer?: Pick<ProcessHandoff, "ownership" | "advance"> & { readonly projectOutputs?: boolean };
 }
 interface ObservedImage {
 	readonly pid: number;
@@ -1699,7 +1730,7 @@ export class LinuxProcessReuseBackend {
 						if (this.unstableCommands.has(keys.commandKey)) return;
 						const acquired = await this.acquireProcess(keys, {
 							projection, scope: actorScope, signal: request.signal, delivery: "ready",
-							producer: prototype && actorScope && !publishSignal.aborted ? { ownership, advance } : undefined,
+							producer: prototype && actorScope && !publishSignal.aborted ? { ownership, advance, projectOutputs: false } : undefined,
 						});
 						if (acquired.kind === "work") {
 							top = acquired.work;
@@ -2154,8 +2185,8 @@ export class LinuxProcessReuseBackend {
 			? new ResourceObjectInputs(workspace, this.store, signal, lookup, limits.resourceCacheMaxEntries)
 			: undefined;
 	}
-	/** Resolve the actual outlet on the current version. A parent delta requires its own projected view. */
-	async prepareProcess(input: ProcessComputationInput, request?: ProcessExecutionRequest) {
+	/** A derived version may consume a proven live hit. It cannot wait for or reserve work on the live version. */
+	async prepareProcess(input: ProcessComputationInput, request?: ProcessExecutionRequest, inherited?: InMemoryFileOverlay) {
 		if (this.disposal) throw new Error("Linux process backend is disposed");
 		const signal = request?.signal && input.signal ? AbortSignal.any([request.signal, input.signal])
 			: request?.signal ?? input.signal ?? this.store.signal;
@@ -2181,7 +2212,8 @@ export class LinuxProcessReuseBackend {
 		const keys = processLookupKeys(prototype);
 		const reserved = await TimelineInterval.outside(() => this.acquireProcess(keys, {
 			projection, scope, signal, computation: session,
-			delivery: {
+			producer: inherited ? undefined : { ownership: session.ownership },
+			delivery: inherited ? "ready" : {
 				acquireExecution: input.acquireExecution, onRetryAfterDelivery: request && input.onRetryAfterDelivery,
 				boostedWait: () => session.domainBoosted || isForegroundPriority(),
 			},
@@ -2192,6 +2224,7 @@ export class LinuxProcessReuseBackend {
 		};
 		if (reserved.kind !== "hit") {
 			signal.throwIfAborted();
+			if (inherited) return;
 			throw new Error("process work reservation failed");
 		}
 		return TimelineInterval.outside(async () => {
@@ -2199,6 +2232,7 @@ export class LinuxProcessReuseBackend {
 			const admission = this.delivery(session, ready, undefined, plan);
 			let accepted = false;
 			try {
+				if (inherited?.size && !await independentOfEdits(plan, inherited, signal)) return;
 				this.trackReplayedCommandConsumer(keys.commandKey, session);
 				const replay = this.prepareReplay(plan, projection, { acquired: reserved });
 				let changes: SandboxWorkspaceChange[] = [];
@@ -3030,6 +3064,7 @@ export class LinuxProcessReuseBackend {
 					this.acquireProcess(keys, {
 						inputs: version,
 						projection: session.projection, scope: session.task.scope, session, signal,
+						producer: { ownership: session.task.ownership },
 						// A live stream depends on its own reader making progress. It can consume a proven result, never wait for a different stream.
 						delivery: liveInput(domain?.context) ? "ready" : {
 							onRetryAfterDelivery: outlet ? session.onRetryAfterDelivery : undefined,
@@ -3331,7 +3366,7 @@ export class LinuxProcessReuseBackend {
 							} catch (error) {
 								return missing(error) && !!(await original());
 							}
-							const stamp = `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+							const stamp = fileIdentity(stat);
 							if (stamps?.get(logical) === stamp) return;
 							const before = await original();
 							if (!before) return;
@@ -4340,14 +4375,11 @@ export class LinuxProcessReuseBackend {
 	}
 	private acquireProcess(keys: ReturnType<typeof processLookupKeys>, consumer: ProcessConsumer) {
 		const { weakKey: key, aliasKey, silentStderrKey, executablePath, commandKey } = keys;
-		const { scope, signal, session, delivery } = consumer;
-		const owner = consumer.computation ?? session?.task;
+		const { scope, signal, delivery } = consumer;
 		return this.handoffs.acquire({
 			key, aliasKey, silentStderrKey, commandKey, scope, signal, inputs: consumer.inputs,
 			...(delivery === "ready" ? { join: false } : { ...delivery, join: () => !this.unstableCommands.has(commandKey) }),
-			producer: consumer.producer
-				? { ...consumer.producer, executablePath, commandKey, projectOutputs: false }
-				: owner && { ownership: owner.ownership, executablePath, commandKey },
+			producer: consumer.producer && { ...consumer.producer, executablePath, commandKey },
 			lookup: (...entries) => this.plan(keys, consumer, ...entries),
 		});
 	}
@@ -5680,7 +5712,7 @@ async function resolveSessionHostInputs(
 		const bucket = pendingChecks.get(sinceKey) ?? pendingChecks.set(sinceKey, new Map()).get(sinceKey)!;
 		for (let i = 0; i < entry.cached.chain.length; i++) {
 			const node = entry.cached.chain[i]!;
-			const key = `${node.dev}:${node.ino}`;
+			const key = fileObjectKey(node);
 			bucket.set(key, { dev: node.dev, ino: node.ino, contents: bucket.get(key)?.contents || (i === 0 && entry.leafStrength !== "binding"), atime: false });
 		}
 	}
@@ -5699,7 +5731,7 @@ async function resolveSessionHostInputs(
 		if (entry.kind === "cached_candidate") {
 			const okMatch = entry.chainMatch && entry.leafMatch;
 			const check = okMatch ? changedBySince.get(checkSinceOf(entry.cached.since)) : "unavailable";
-			if (okMatch && check !== undefined && check !== "unavailable" && !entry.cached.chain.some((node) => check.has(`${node.dev}:${node.ino}`)))
+			if (okMatch && check !== undefined && check !== "unavailable" && !entry.cached.chain.some((node) => check.has(fileObjectKey(node))))
 				return { physical: entry.item.physical, fromPrivate: false as const, value: [entry.cached.value] };
 			if (!allowLocalHostRecapture) {
 				const stage = !entry.chainMatch ? "chain_rebinding"

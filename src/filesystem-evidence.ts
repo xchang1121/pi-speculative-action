@@ -1147,8 +1147,11 @@ function rememberDirectoryEntries(
 	if (directoryEntries.size > speculativeConfig().filesystem.maxDigestEntries)
 		directoryEntries.delete(directoryEntries.keys().next().value!);
 }
+export const fileObjectKey = ({ dev, ino }: Pick<BigIntStats, "dev" | "ino">) => `${dev}:${ino}`;
 export const fileIdentity = (stat: BigIntStats) =>
-	`${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+	`${fileObjectKey(stat)}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+export const identifiesFileObject = (version: string | undefined, stat: BigIntStats) =>
+	version?.startsWith(fileObjectKey(stat) + ":") === true;
 const filesystemTypes = new Map<bigint, bigint>();
 /** A settled directory listing standing for re-reading this directory, by its kernel identity. */
 export function cachedDirectoryNames(stat: BigIntStats, realPath: string): readonly string[] | undefined {

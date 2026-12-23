@@ -2656,7 +2656,8 @@ const POSIX_FILE_TYPE_MASK = 0o170000n;
 const POSIX_MODE_MASK = 0o7777n;
 const POSIX_PERMISSION_MASK = 0o777n;
 const NS_PER_SECOND = 1e9;
-type InMemoryFileOverlay = ReadonlyMap<string, { readonly content: ContentVersion; readonly mode: number }>;
+type InMemoryFile = { readonly content: ContentVersion; readonly mode: number; readonly beforeIdentity?: string };
+export type InMemoryFileOverlay = ReadonlyMap<string, InMemoryFile>;
 export interface WorkspaceCheckpoint {
 	readonly token: WorldCheckpoint;
 	readonly sourceRoot: string;
@@ -2669,6 +2670,12 @@ export interface WorkspaceCheckpoint {
 function pendingAncestor(node?: WorkspaceCheckpoint): WorkspaceCheckpoint | undefined {
 	while (node?.committed) node = node.parent;
 	return node;
+}
+function* pendingChanges(node?: WorkspaceCheckpoint) {
+	for (let current = pendingAncestor(node); current; current = pendingAncestor(current.parent)) yield* current.changes;
+}
+function localChange(root: string, change: SandboxWorkspaceChange) {
+	return change.authorizedMountRoot === undefined && relativeFilesystemPath(root, change.target) !== undefined;
 }
 // A version owns its direct content and one edge to its causal parent. This closure must not
 // hold the public token: external callers can keep it after disposing the result branch.
@@ -2926,16 +2933,7 @@ export class WorkspaceSandboxService {
 		)
 			return false;
 		// Uncommitted external or private-mount changes live in a sibling process private branch that another world cannot see.
-		for (let current = pendingAncestor(owned); current; current = pendingAncestor(current.parent)) {
-			if (
-				current.changes.some(
-					(change) =>
-						change.authorizedMountRoot !== undefined ||
-						relativeFilesystemPath(current!.sourceRoot, change.target) === undefined,
-				)
-			)
-				return false;
-		}
+		for (const change of pendingChanges(owned)) if (!localChange(owned.sourceRoot, change)) return false;
 		return true;
 	}
 	checkpoint(checkpoint: WorldCheckpoint | undefined, cwd: string): WorkspaceCheckpoint | undefined {
@@ -5282,28 +5280,17 @@ export class WorkspaceSandboxService {
 		}
 		return qualified;
 	}
-	private inMemoryAncestorOverlay(parent: WorkspaceCheckpoint): InMemoryFileOverlay | undefined {
-		const overlay = new Map<string, { readonly content: ContentVersion; readonly mode: number }>();
-		for (let ancestor = pendingAncestor(parent); ancestor; ancestor = pendingAncestor(ancestor.parent)) {
-			for (const change of ancestor.changes) {
-				if (change.validationOnly) continue;
-				// Only pure in-place regular-file content updates keep directory listings, symlinks, modes, and existence intact.
-				if (
-					!isSandboxFileChange(change) ||
-					change.operation !== "write_contents" ||
-					change.before === undefined ||
-					change.after === undefined ||
-					change.beforeMode === undefined ||
-					change.object !== undefined ||
-					change.aliases !== undefined ||
-					change.afterMode !== undefined ||
-					change.afterModified !== undefined
-				)
-					return undefined;
-				const key = filesystemPathKey(change.target);
-				if (overlay.has(key)) continue;
-				overlay.set(key, { content: change.after, mode: change.beforeMode });
-			}
+	inMemoryAncestorOverlay(parent: WorkspaceCheckpoint): InMemoryFileOverlay | undefined {
+		const overlay = new Map<string, InMemoryFile>();
+		for (const change of pendingChanges(parent)) {
+			if (change.validationOnly) continue;
+			// In-place regular file updates preserve the namespace and all parent directories.
+			if (!isSandboxFileChange(change) || !localChange(parent.sourceRoot, change) ||
+				change.operation !== "write_contents" || !change.before || !change.after || change.beforeMode === undefined ||
+				change.object || change.aliases || change.afterAliases || change.afterMode !== undefined || change.afterModified !== undefined)
+				return;
+			const key = filesystemPathKey(change.target);
+			if (!overlay.has(key)) overlay.set(key, { content: change.after, mode: change.beforeMode, beforeIdentity: change.beforeIdentity });
 		}
 		return overlay;
 	}
@@ -5633,12 +5620,7 @@ export class WorkspaceSandboxService {
 							}
 							return false;
 						}
-						for (
-							let parent = this.checkpoint(context.parentCheckpoint, sourceRoot);
-							parent;
-							parent = parent.parent
-						)
-							if (!parent.committed && parent.changes.some(overlaps)) return true;
+						for (const change of pendingChanges(this.checkpoint(context.parentCheckpoint, sourceRoot))) if (overlaps(change)) return true;
 						return false;
 					};
 					const transactionView = (
