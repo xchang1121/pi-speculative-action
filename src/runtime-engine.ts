@@ -1044,9 +1044,9 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 						});
 						continue;
 					}
-					// Take over exact workspace_mutation branches from registration, and exact root runtime branches once exited/settled.
+					// Take over exact workspace_mutation branches from registration, and exact root runtime branches once the OS process has started.
 					const exclusive = !entry.outcome && entry.route.reuse === "exclusive_branch";
-					const elapsed = entry.lease.processDurationMs;
+					const elapsed = entry.lease.liveProcessElapsedMs();
 					const joinable = !entry.forkRetirement && (effect === "workspace_mutation" || (!inherited && elapsed !== undefined));
 					if (
 						this.capacityWaiters.has(entry) ||
