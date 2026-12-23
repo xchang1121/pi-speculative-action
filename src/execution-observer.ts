@@ -145,6 +145,12 @@ export interface ExecutionObservation {
 	/** First syscall/path that introduced an `ipc` taint (diagnostic only). */
 	readonly ipcDetail?: string;
 }
+export interface SealedChildInterval {
+	readonly start: number;
+	readonly startOrder: number;
+	readonly pids: readonly number[];
+	readonly skipAll: boolean;
+}
 export interface ExecutionObservationOptions {
 	/** Authenticated host subcomputation channel; its input evidence is imported by the caller. */
 	readonly controlledSocket?: string;
@@ -167,8 +173,8 @@ export interface ExecutionObservationOptions {
 	readonly launchPath?: string;
 	/** Writes owned by a brokered launcher and its descendants: relative workspace names or absolute external paths. */
 	readonly brokeredWrites?: (pid: number) => readonly string[] | undefined;
-	/** These original records already belong to child evidence imported by the caller. */
-	readonly fileEvidence?: (record: object) => boolean;
+	/** Already-sealed descendant intervals whose read evidence (or entire subtree when effect/output-isolated) is imported directly. */
+	readonly sealedChildren?: ReadonlyMap<number, SealedChildInterval>;
 	/** The session's private branch, where a descriptor on a copy shows the copy: it stands for the host path it shadows. */
 	readonly privateUpper?: string;
 	/** Bounded prefix lookup for running work; its evidence is always incomplete. */
@@ -2082,19 +2088,37 @@ export async function selectExecutionSubtree(
 	snap: TraceTail,
 	root: { readonly pid: number; readonly start: number },
 	signal?: AbortSignal,
+	sealedChildren?: ReadonlyMap<number, SealedChildInterval>,
 ): Promise<ExecutionSubtreeSelection | undefined> {
 	const { byPid, replaced } = snap;
 	if (!byPid.has(root.pid)) return undefined;
 	const slice = createEventLoopSlice(signal);
 	const selected = new Map([[root.pid, root.start]]);
+	const skippedPids = new Set<number>();
 	const ordered: BinaryRecord[] = [];
 	const incompleteProcesses: string[] = [];
 	let unsafe = false;
 	for (const [pid, start] of selected) {
+		if (skippedPids.has(pid)) continue;
 		const lines = byPid.get(pid);
+		const sealed = sealedChildren?.get(pid);
+		const skipAt =
+			sealed?.skipAll && (pid !== root.pid ? sealed.start >= start : sealed.start > start)
+				? sealed.start
+				: -1;
 		let terminated = false;
 		if (lines) {
 			for (let i = start; i < lines.length; i++) {
+				if (i === skipAt) {
+					for (const descPid of sealed!.pids) {
+						if (descPid !== pid && !selected.has(descPid)) {
+							selected.set(descPid, 0);
+							skippedPids.add(descPid);
+						}
+					}
+					terminated = true;
+					break;
+				}
 				const yieldPromise = slice();
 				if (yieldPromise) await yieldPromise;
 				const record = lines[i]!;
@@ -2222,7 +2246,17 @@ export async function observeExecution(
 	const view =
 		preselected && preselected.root.pid === root.pid && preselected.root.start === root.start
 			? preselected
-			: (await selectExecutionSubtree(snap, root))!;
+			: (await selectExecutionSubtree(snap, root, undefined, options.sealedChildren))!;
+	let sealedReadOrder: Map<number, number> | undefined;
+	if (options.sealedChildren?.size) {
+		for (const [childPid, info] of options.sealedChildren) {
+			if (info.skipAll) continue;
+			sealedReadOrder ??= new Map();
+			const prev = sealedReadOrder.get(childPid);
+			if (prev === undefined || info.startOrder < prev) sealedReadOrder.set(childPid, info.startOrder);
+			for (const descPid of info.pids) if (descPid !== childPid) sealedReadOrder.set(descPid, 0);
+		}
+	}
 	const slice = createEventLoopSlice();
 	const { selected, ordered } = view;
 	const incomplete = new Set<string>(options.previewBytes === undefined ? [] : ["preview_only"]);
@@ -2913,7 +2947,8 @@ export async function observeExecution(
 			}
 			continue;
 		}
-		if (options.fileEvidence?.(record)) continue;
+		const sealedFrom = sealedReadOrder?.get(pid);
+		if (sealedFrom !== undefined && record.order >= sealedFrom) continue;
 		if (isStat(name) && ok) {
 			if (
 				record.nullDevice || (record.unnamed && record.stat) ||

@@ -160,6 +160,18 @@ export interface DynamicDependencyCertificate {
 	readonly dependencies: readonly DynamicDependency[];
 	readonly taints: readonly ProvenanceTaint[];
 }
+/** Content-addressed, canonical set of pure read-only dependencies shared across certificates. */
+export interface DependencyBundle {
+	readonly id: Sha256Digest;
+	readonly dependencies: readonly DynamicDependency[];
+	readonly json: string;
+	readonly identities: ReadonlySet<string>;
+}
+export function isBundleEligible(dependency: DynamicDependency): boolean {
+	return dependency.kind === "file"
+		? !dependency.aliases?.length
+		: dependency.kind === "directory" || dependency.kind === "symlink" || dependency.kind === "metadata";
+}
 /** Exact state on one side of a replayable workspace transition. */
 export type WorkspaceEffectState =
 	| {
@@ -334,12 +346,23 @@ export type ProcessCertificateInput = Pick<
 };
 export function normalizeDependencyCertificate(evidence: DynamicDependencyCertificate): DynamicDependencyCertificate {
 	if (normalizedDependencyCertificates.has(evidence)) return evidence;
+	const { list: dependencies, byIdentity } = normalizeDependenciesIndexed(evidence.dependencies);
 	const dependencyCertificate = deepFreeze({
 		complete: evidence.complete === true,
-		dependencies: normalizeDependencies(evidence.dependencies),
+		dependencies,
 		taints: [...new Set(evidence.taints)].sort(),
 	});
 	normalizedDependencyCertificates.add(dependencyCertificate);
+	const bundle = attachedHostBundles.get(evidence);
+	if (
+		bundle &&
+		bundle.dependencies.length <= dependencies.length &&
+		bundle.dependencies.every((dep) => {
+			const existing = byIdentity.get(dynamicDependencyIdentity(dep));
+			return existing === dep || (existing !== undefined && stableEqual(existing, dep));
+		})
+	)
+		attachedHostBundles.set(dependencyCertificate, bundle);
 	return dependencyCertificate;
 }
 export function sealProcessCertificate(input: ProcessCertificateInput): ProcessProvenanceCertificate {
@@ -439,11 +462,48 @@ export function certificateReplayable(
 // Only this module's owned, validated records may skip capture, never arbitrary frozen inputs.
 const normalizedCertificates = new WeakSet<object>();
 const normalizedDependencyCertificates = new WeakSet<DynamicDependencyCertificate>();
+const normalizedDeps = new WeakSet<DynamicDependency>();
+const attachedHostBundles = new WeakMap<DynamicDependencyCertificate, DependencyBundle>();
 const cachedDependenciesJson = new WeakMap<readonly DynamicDependency[], string>();
 const cachedCertificatesJson = new WeakMap<ProcessProvenanceCertificate, string>();
+const cachedCompactCertificatesJson = new WeakMap<
+	ProcessProvenanceCertificate,
+	{ readonly encoded: string; readonly bundle?: DependencyBundle }
+>();
+const internedBundles = new Map<Sha256Digest, WeakRef<DependencyBundle>>();
+const bundleCleanup = new FinalizationRegistry<Sha256Digest>((id) => {
+	const ref = internedBundles.get(id);
+	if (ref && !ref.deref()) internedBundles.delete(id);
+});
 const normalizedPrototypes = new WeakSet<ExecPrototype>();
 const normalizedProducers = new WeakSet<ProcessProducerProof>();
 const normalizedResults = new WeakSet<ProcessResultRecord>();
+export function internedDependencyBundle(id: Sha256Digest): DependencyBundle | undefined {
+	return internedBundles.get(id)?.deref();
+}
+export function createDependencyBundle(dependencies: readonly DynamicDependency[]): DependencyBundle | undefined {
+	if (!dependencies.length) return undefined;
+	const normalized = Object.freeze(normalizeDependencies(dependencies));
+	const json = serializedDependenciesJson(normalized);
+	const id = sha256Digest(json);
+	const existing = internedBundles.get(id)?.deref();
+	if (existing) return existing;
+	const identities = new Set(normalized.map(dynamicDependencyIdentity));
+	const bundle: DependencyBundle = Object.freeze({ id, dependencies: normalized, json, identities });
+	internedBundles.set(id, new WeakRef(bundle));
+	bundleCleanup.register(bundle, id);
+	return bundle;
+}
+export function attachHostBundle<T extends DynamicDependencyCertificate>(
+	certificate: T,
+	bundle: DependencyBundle | undefined,
+): T {
+	if (bundle?.dependencies.length) attachedHostBundles.set(certificate, bundle);
+	return certificate;
+}
+export function hostBundleOf(certificate: DynamicDependencyCertificate): DependencyBundle | undefined {
+	return attachedHostBundles.get(certificate);
+}
 function serializedDependenciesJson(dependencies: readonly DynamicDependency[]): string {
 	let json = cachedDependenciesJson.get(dependencies);
 	if (json === undefined) {
@@ -452,15 +512,39 @@ function serializedDependenciesJson(dependencies: readonly DynamicDependency[]):
 	}
 	return json;
 }
+function formatCertificateJson(certificate: ProcessProvenanceCertificate, dcJson: string): string {
+	const { createdAt, id, producer, prototype, result, strongKey, weakKey } = certificate;
+	return `{"createdAt":${stableStringify(createdAt)},"dependencyCertificate":${dcJson},"id":${JSON.stringify(id)},"producer":${stableStringify(producer)},"prototype":${stableStringify(prototype)},"result":${stableStringify(result)},"strongKey":${JSON.stringify(strongKey)},"weakKey":${JSON.stringify(weakKey)}}`;
+}
 export function serializedCertificateJson(certificate: ProcessProvenanceCertificate): string {
 	let json = cachedCertificatesJson.get(certificate);
 	if (json === undefined) {
-		const { createdAt, dependencyCertificate, id, producer, prototype, result, strongKey, weakKey } = certificate;
-		const dcJson = `{"complete":${dependencyCertificate.complete},"dependencies":${serializedDependenciesJson(dependencyCertificate.dependencies)},"taints":${JSON.stringify(dependencyCertificate.taints)}}`;
-		json = `{"createdAt":${stableStringify(createdAt)},"dependencyCertificate":${dcJson},"id":${JSON.stringify(id)},"producer":${stableStringify(producer)},"prototype":${stableStringify(prototype)},"result":${stableStringify(result)},"strongKey":${JSON.stringify(strongKey)},"weakKey":${JSON.stringify(weakKey)}}`;
+		const { complete, dependencies, taints } = certificate.dependencyCertificate;
+		json = formatCertificateJson(
+			certificate,
+			`{"complete":${complete},"dependencies":${serializedDependenciesJson(dependencies)},"taints":${JSON.stringify(taints)}}`,
+		);
 		cachedCertificatesJson.set(certificate, json);
 	}
 	return json;
+}
+export function serializedCompactCertificateJson(certificate: ProcessProvenanceCertificate): {
+	readonly encoded: string;
+	readonly bundle?: DependencyBundle;
+} {
+	const cached = cachedCompactCertificatesJson.get(certificate);
+	if (cached) return cached;
+	const bundle = attachedHostBundles.get(certificate.dependencyCertificate);
+	const compact = !bundle?.dependencies.length
+		? { encoded: serializedCertificateJson(certificate) }
+		: (() => {
+				const { complete, dependencies, taints } = certificate.dependencyCertificate;
+				const inline = dependencies.filter((dep) => !bundle.identities.has(dynamicDependencyIdentity(dep)));
+				const dcJson = `{"complete":${complete},"dependencies":${stableStringify(inline)},"hostBundle":${JSON.stringify(bundle.id)},"taints":${JSON.stringify(taints)}}`;
+				return { encoded: formatCertificateJson(certificate, dcJson), bundle };
+			})();
+	cachedCompactCertificatesJson.set(certificate, compact);
+	return compact;
 }
 export function isNormalizedCertificate(value: unknown): value is ProcessProvenanceCertificate {
 	return typeof value === "object" && value !== null && normalizedCertificates.has(value);
@@ -634,24 +718,37 @@ function normalizeProducerProof(proof: ProcessProducerProof): ProcessProducerPro
 function validProvider(value: unknown): value is string {
 	return typeof value === "string" && value.length > 0 && !value.includes("\0");
 }
-function normalizeDependencies(dependencies: readonly DynamicDependency[]): DynamicDependency[] {
+function normalizeDependenciesIndexed(dependencies: readonly DynamicDependency[]): {
+	readonly list: DynamicDependency[];
+	readonly byIdentity: Map<string, DynamicDependency>;
+} {
 	const seen = new Map<string, DynamicDependency>();
 	for (const source of dependencies) {
-		const dependency = { ...source };
-		if (dependency.kind === "directory" && Array.isArray(dependency.excludedEntries)) {
-			dependency.excludedEntries = Object.freeze([...new Set(dependency.excludedEntries)].sort());
+		let dependency: DynamicDependency;
+		if (normalizedDeps.has(source)) {
+			dependency = source;
+		} else {
+			const cloned = { ...source };
+			if (cloned.kind === "directory" && Array.isArray(cloned.excludedEntries)) {
+				cloned.excludedEntries = Object.freeze([...new Set(cloned.excludedEntries)].sort());
+			}
+			if (cloned.kind === "absence" && Array.isArray(cloned.parentExcludedEntries)) {
+				cloned.parentExcludedEntries = Object.freeze([...new Set(cloned.parentExcludedEntries)].sort());
+			}
+			validateDependency(cloned);
+			dependency = deepFreeze(cloned);
+			normalizedDeps.add(dependency);
 		}
-		if (dependency.kind === "absence" && Array.isArray(dependency.parentExcludedEntries)) {
-			dependency.parentExcludedEntries = Object.freeze([...new Set(dependency.parentExcludedEntries)].sort());
-		}
-		validateDependency(dependency);
 		const identity = dynamicDependencyIdentity(dependency);
 		const existing = seen.get(identity);
-		if (existing !== undefined && !stableEqual(existing, dependency))
+		if (existing !== undefined && existing !== dependency && !stableEqual(existing, dependency))
 			throw new Error(`conflicting dependency evidence for ${identity}`);
 		seen.set(identity, dependency);
 	}
-	return [...seen.keys()].sort().map((identity) => seen.get(identity)!);
+	return { list: [...seen.keys()].sort().map((identity) => seen.get(identity)!), byIdentity: seen };
+}
+function normalizeDependencies(dependencies: readonly DynamicDependency[]): DynamicDependency[] {
+	return normalizeDependenciesIndexed(dependencies).list;
 }
 export function dynamicDependencyIdentity(dependency: DynamicDependency): string {
 	return dependency.kind === "metadata"

@@ -180,6 +180,7 @@ import {
 	spawnControlled,
 } from "./process-startup.mjs";
 import type {
+	DependencyBundle,
 	DependencyRole,
 	DynamicDependency,
 	DynamicDependencyCertificate,
@@ -193,10 +194,14 @@ import type {
 	WorkspaceEffectState,
 } from "./provenance-certificate.ts";
 import {
+	attachHostBundle,
 	byteStreamPrototype,
 	certificateReplayable,
+	createDependencyBundle,
 	createExecPrototype,
 	dynamicDependencyIdentity,
+	hostBundleOf,
+	isBundleEligible,
 	processCommandKey,
 	processWeakKey,
 	normalizeDependencyCertificate,
@@ -212,6 +217,7 @@ import { cause, zeroValidationMetrics, type ResourceValidation } from "./settlem
 import type {
 	ExecutionObservation,
 	ExecutionSubtreeSelection,
+	SealedChildInterval,
 	TracedWrite,
 	TraceTail,
 	WorkspaceWriteRecord,
@@ -559,6 +565,58 @@ type WriterTraceState =
 	| { readonly kind: "traced"; readonly tail: TraceTail }
 	| { readonly kind: "settled"; readonly writes: readonly TracedWrite[]; readonly unsafe?: boolean };
 let sessionWriterSequence = 0;
+interface SealedChildSummary {
+	readonly start: number;
+	readonly startOrder: number;
+	readonly pids: readonly number[];
+	readonly effectFree: boolean;
+	readonly outputBytes: number;
+	readonly outputEndpoints: readonly string[];
+}
+function buildSealedChildren(
+	candidates: Iterable<{ readonly pid?: number; readonly sealed?: SealedChildSummary }>,
+	parentCaptureOutput: boolean,
+	parentOutputEndpoints?: readonly string[],
+): Map<number, SealedChildInterval> | undefined {
+	let map: Map<number, SealedChildInterval> | undefined;
+	for (const child of candidates) {
+		if (child.pid === undefined || !child.sealed) continue;
+		const s = child.sealed;
+		const overlapsOutput =
+			parentCaptureOutput &&
+			s.outputBytes > 0 &&
+			(!parentOutputEndpoints ||
+				s.outputEndpoints.some((ep) => ep !== "/dev/null" && parentOutputEndpoints.includes(ep)));
+		const skipAll = s.effectFree && !overlapsOutput;
+		const prev = map?.get(child.pid);
+		if (!prev || s.start < prev.start) {
+			(map ??= new Map()).set(child.pid, { start: s.start, startOrder: s.startOrder, pids: s.pids, skipAll });
+		}
+	}
+	return map;
+}
+function reuseOrCreateBundle(
+	eligible: readonly DynamicDependency[],
+	inherited: readonly DependencyBundle[],
+	depMap: ReadonlyMap<string, DynamicDependency | undefined>,
+): DependencyBundle | undefined {
+	if (!eligible.length) return undefined;
+	let best: DependencyBundle | undefined;
+	for (const candidate of inherited) {
+		if (candidate.dependencies.length * 2 <= eligible.length) continue;
+		if (best && candidate.dependencies.length <= best.dependencies.length) continue;
+		let same = true;
+		for (const dep of candidate.dependencies) {
+			const current = depMap.get(dynamicDependencyIdentity(dep));
+			if (current !== dep && (!current || !stableEqual(current, dep))) {
+				same = false;
+				break;
+			}
+		}
+		if (same) best = candidate;
+	}
+	return best ?? createDependencyBundle(eligible);
+}
 /** A brokered run writing into a session's workspace: its launcher's pid and, once known, what it and the runs brokered from its tree wrote. */
 interface SessionWriter {
 	readonly channel?: ReturnType<typeof controlledSubcomputeChannel>;
@@ -578,6 +636,7 @@ interface SessionWriter {
 	descendants?: readonly SessionWriter[];
 	observed?: ReadonlyMap<string, WorkspaceObservedAccess>;
 	evidence?: DynamicDependencyCertificate;
+	sealed?: SealedChildSummary;
 	observation?: ExecutionObservation;
 	ownershipReady?: Promise<void>;
 }
@@ -1937,6 +1996,8 @@ export class LinuxProcessReuseBackend {
 				computation: TimelineInterval; effects: IntervalEffectsProof; whole: boolean;
 				reservation?: ProcessReservation; ephemeralPaths?: ReadonlySet<string>;
 				replayed: readonly ReplayedActorChild[];
+				trustedRuns?: readonly DynamicDependencyCertificate[];
+				childMeta?: { readonly pid: number; readonly sealed: SealedChildSummary };
 			};
 			const sealClosed = async (item: Interval): Promise<ProcessPublication | undefined> => {
 				const tag = item.whole ? "command" : "child";
@@ -1957,12 +2018,17 @@ export class LinuxProcessReuseBackend {
 						{
 							kind: "native", hostFacts, proof: evidenceProof, ephemeralPaths: item.ephemeralPaths,
 							signal: ctx.publishSignal, validationCache: ctx.rootWatch.validationCache,
+							trustedRuns: item.trustedRuns,
 						},
 						[item.observation],
 						item.replayed.map((child) => ({ complete: true, dependencies: child.dependencies, taints: child.taints })),
 					);
+					const dependencyCertificate = attachHostBundle(
+						{ complete: evidence.complete, dependencies: evidence.dependencies, taints: evidence.taints },
+						evidence.hostBundle,
+					);
 					const input = replayableInput(
-						ACTOR_PRODUCER, item.prototype, evidence, item.observation,
+						ACTOR_PRODUCER, item.prototype, dependencyCertificate, item.observation,
 						item.computation.completedAt - item.computation.startedAt, item.exit,
 					);
 					if (!evidence.validateProof || !input) {
@@ -1984,6 +2050,7 @@ export class LinuxProcessReuseBackend {
 				}
 			};
 			const fallback: ExecutionObservation[] = [];
+			const sealedNativeChildren: Array<{ readonly pid: number; readonly sealed: SealedChildSummary; readonly evidence: DynamicDependencyCertificate }> = [];
 			try {
 				if (ctx.children.length && !ctx.publishSignal.aborted) {
 					const childIntervals = (
@@ -2020,10 +2087,29 @@ export class LinuxProcessReuseBackend {
 								}
 								const child = await source.resolve();
 								if (!child) return;
+								const startOrder = events[start]?.order;
+								const childMeta =
+									startOrder !== undefined && observed.observation.pids?.length
+										? {
+												pid: source.pid,
+												sealed: {
+													start, startOrder, pids: observed.observation.pids,
+													effectFree: Boolean(
+														!observed.ephemeralPaths?.size &&
+														!observed.observation.metadataChanges?.length &&
+														!observed.observation.streamMetadataObserved &&
+														!observed.observation.controlledSocketUsed &&
+														!observed.observation.outputStatusFlags,
+													),
+													outputBytes: (observed.observation.output ?? []).reduce((sum, part) => sum + part.data.length, 0),
+													outputEndpoints: endpoints,
+												},
+											}
+										: undefined;
 								return {
 									prototype: child, observation: observed.observation, exit: { kind: "code", code: terminal.result >> 8 },
 									computation: new TimelineInterval(clock.startedAt, clock.completedAt),
-									effects, whole: false, ephemeralPaths: observed.ephemeralPaths, replayed: safeReplayed,
+									effects, whole: false, ephemeralPaths: observed.ephemeralPaths, replayed: safeReplayed, childMeta,
 								};
 							} catch (error) {
 								this.setError(undefined, `actor_child:${errorMessage(error)}`);
@@ -2035,30 +2121,45 @@ export class LinuxProcessReuseBackend {
 						const entries = await mapFilesystem(childIntervals, sealClosed, ctx.publishSignal);
 						await yieldToForeground();
 						await this.publishIntervalCertificates(entries.filter((e) => e !== undefined));
-						for (let i = 0; i < childIntervals.length; i++)
-							if (!entries[i]) fallback.push(childIntervals[i]!.observation);
+						for (let i = 0; i < childIntervals.length; i++) {
+							const entry = entries[i];
+							if (!entry) fallback.push(childIntervals[i]!.observation);
+							else if (childIntervals[i]!.childMeta && entry.input.dependencyCertificate.complete) {
+								sealedNativeChildren.push({
+									...childIntervals[i]!.childMeta!,
+									evidence: entry.input.dependencyCertificate,
+								});
+							}
+						}
 					}
 				}
 				if (ctx.root && !ctx.publishSignal.aborted) {
 					const { root } = ctx;
+					const rootCaptureOutput = ctx.canAdopt && root.output.captureComplete !== false;
+					const rootSealedChildren = buildSealedChildren(sealedNativeChildren, rootCaptureOutput, root.outputEndpoints);
 					const wholeObserved = await observeExecutionInterval(
 						snapshotTrace,
 						{
 							image: root.shell, cwd: root.cwd, outputEndpoints: root.outputEndpoints,
-							captureOutput: ctx.canAdopt && root.output.captureComplete !== false,
+							captureOutput: rootCaptureOutput,
 							hostOutput: { output: root.output.output }, platformFingerprint, scheduling: root.scheduling,
 							controlledSocket: ctx.channel, signal: ctx.publishSignal,
 						},
-						observeEnv,
+						rootSealedChildren ? { ...observeEnv, observeOptions: { sealedChildren: rootSealedChildren } } : observeEnv,
 					);
 					const observation = wholeObserved.observation!;
+					const rootPidSet = new Set(observation.pids ?? []);
+					const matchedSealed = sealedNativeChildren.filter((child) => rootPidSet.has(child.pid));
+					const coveredPids = new Set<number>();
+					for (const child of matchedSealed) for (const p of child.sealed.pids) if (p !== child.pid) coveredPids.add(p);
+					const trustedRuns = matchedSealed.filter((child) => !coveredPids.has(child.pid)).map((child) => child.evidence);
 					const wholeReplayed = collectSafeReplayed(observation.pids ?? [], undefined, root.outputEndpoints, wholeObserved.ephemeralPaths);
 					let wholePublished = false;
 					if (ctx.canAdopt && ctx.canPublishCompleted && root.prototype && root.output.captureComplete !== false && wholeReplayed) {
 						const entry = await sealClosed({
 							prototype: root.prototype, observation, exit: exitOutcome(root.output), computation: root.computation,
 							reservation: root.reservation, effects: nativeIntervalEffects(observation, wholeObserved.unsealedWrites),
-							whole: true, ephemeralPaths: wholeObserved.ephemeralPaths, replayed: wholeReplayed,
+							whole: true, ephemeralPaths: wholeObserved.ephemeralPaths, replayed: wholeReplayed, trustedRuns,
 						});
 						if (entry) {
 							await yieldToForeground();
@@ -2649,7 +2750,6 @@ export class LinuxProcessReuseBackend {
 			// Concurrent writers retain their live trace or settled writes for ownership attribution.
 			writers: workspaceWriterRecords(input.workspace),
 			writersByPid: new Map<number, SessionWriter[]>(),
-			fileEvidence: new WeakMap<object, SessionWriter>(),
 			rootWatch,
 			hostProof,
 			domain,
@@ -3549,7 +3649,7 @@ export class LinuxProcessReuseBackend {
 						stage = "execution";
 						let outputEndpoints = domain?.context.outputEndpoints;
 						let completedObservation: ExecutionObservation | undefined;
-						const proofOwners = new Set<SessionWriter>();
+						let observedEphemeralPaths: ReadonlySet<string> | undefined;
 						const observe = () =>
 							completedObservation
 								? Promise.resolve(completedObservation)
@@ -3591,12 +3691,18 @@ export class LinuxProcessReuseBackend {
 											}
 											return true;
 										};
+										const captureOutput = Boolean(domain?.execution || outputEndpoints);
+										const sealedChildren = buildSealedChildren(
+											session.task.ownWriters.filter((candidate) => candidate !== writer && (!writer || candidate.order > writer.order)),
+											captureOutput,
+											outputEndpoints,
+										);
 										const res = await observeExecutionInterval(
 											exitTrace ?? (await tail.read()),
 											{
 												image, cwd: logicalCwd, execution: domain?.execution, outputEndpoints,
 												outputFlags: domain?.execution ? (request.outputFlags ?? ([0, 0] as const)) : undefined,
-												captureOutput: Boolean(domain?.execution || outputEndpoints),
+												captureOutput,
 												platformFingerprint: observedPrototype.platformFingerprint,
 												scheduling: domain?.context.scheduling ?? session.scheduling, signal: sealSignal,
 											},
@@ -3608,18 +3714,14 @@ export class LinuxProcessReuseBackend {
 													controlledSocket: channel?.socket, launchPath: domain ? undefined : launchPath,
 													brokeredWrites: (pid) => brokeredWrites(session, pid, writer),
 													privateUpper: upperRoot, dispatcherSocket: session.boundary.endpoint,
-													fileEvidence: (line) => {
-														const owner = session.fileEvidence.get(line);
-														if (!owner || owner === writer) return false;
-														proofOwners.add(owner);
-														return true;
-													},
+													...(sealedChildren ? { sealedChildren } : {}),
 													...(sessionExternalRoots(session) ? { externalRoots: sessionExternalRoots(session) } : {}),
 													hermeticNetwork: true,
 												},
 											},
 										);
 										if (res.subtree) observedSubtree = res.subtree;
+										observedEphemeralPaths = res.ephemeralPaths;
 										return res.observation!;
 									})();
 						const sealSignal = AbortSignal.any([session.sealSignal, work.signal]);
@@ -3820,7 +3922,7 @@ export class LinuxProcessReuseBackend {
 									? await channel.observe(structuralObservation)
 									: structuralObservation;
 							const ownTracedPids = new Set(own.pids ?? []);
-							const sources = evidenceSources([...descendants, ...proofOwners]).filter(
+							const sources = evidenceSources(descendants).filter(
 								(child) =>
 									child.evidence !== undefined ||
 									child.replayed ||
@@ -3931,11 +4033,14 @@ export class LinuxProcessReuseBackend {
 										this.setError(session.task, `evidence:${evidence.incompleteReasons.join(",")}`);
 									}
 									const taints = new Set<ProvenanceTaint>(evidence.taints);
-									dependencyCertificate = {
-										complete: evidence.complete,
-										dependencies: evidence.dependencies,
-										taints: [...taints],
-									};
+									dependencyCertificate = attachHostBundle(
+										{
+											complete: evidence.complete,
+											dependencies: evidence.dependencies,
+											taints: [...taints],
+										},
+										evidence.hostBundle,
+									);
 									const exit = exitOutcome(outcome!);
 									// A nested domain process's traced output omits stdout/stderr only when a replayed descendant wrote to its shared output endpoints.
 									const replayedDescendant = own.descendants?.some(
@@ -3964,8 +4069,26 @@ export class LinuxProcessReuseBackend {
 											own.observation = ownObservation;
 										else if (transferable) {
 											own.evidence = dependencyCertificate;
-											for (const line of observedSubtree?.ordered ?? [])
-												if (!session.fileEvidence.has(line)) session.fileEvidence.set(line, own);
+											const startOrder = observedSubtree?.snap.byPid.get(domain.pid)?.[domain.execution.start]?.order;
+											if (startOrder !== undefined && observation.pids?.length) {
+												own.sealed = {
+													start: domain.execution.start,
+													startOrder,
+													pids: observation.pids,
+													effectFree: Boolean(
+														!own.written?.length &&
+														!own.external?.length &&
+														!own.workspaceWrites?.length &&
+														!observation.metadataChanges?.length &&
+														!observedEphemeralPaths?.size &&
+														!observation.streamMetadataObserved &&
+														!observation.controlledSocketUsed &&
+														!observation.outputStatusFlags,
+													),
+													outputBytes: (outcome?.output ?? []).reduce((sum, part) => sum + part.data.length, 0),
+													outputEndpoints: domain.context.outputEndpoints,
+												};
+											}
 										}
 										if (taints.size) {
 											this.add(session.task, "tainted");
@@ -4178,11 +4301,16 @@ export class LinuxProcessReuseBackend {
 				if (!evidence.complete && session.task.incompleteReasons.size === 0 && firstSealIncomplete) {
 					forwardRootEvidenceReason(session, firstSealIncomplete);
 				}
-				const dependencyCertificate = normalizeDependencyCertificate({
-					complete: evidence.complete && session.task.incompleteReasons.size === 0,
-					dependencies: evidence.dependencies,
-					taints: evidence.taints,
-				});
+				const dependencyCertificate = normalizeDependencyCertificate(
+					attachHostBundle(
+						{
+							complete: evidence.complete && session.task.incompleteReasons.size === 0,
+							dependencies: evidence.dependencies,
+							taints: evidence.taints,
+						},
+						evidence.hostBundle,
+					),
+				);
 				session.task.topLevelEvidence = dependencyCertificate;
 				session.task.sealedHostProof = dependencyCertificate.complete ? evidence.sealedHostProof : undefined;
 				if (pendingOutlet && session.sealing.executions === 1) {
@@ -4308,23 +4436,27 @@ export class LinuxProcessReuseBackend {
 						validation: {
 							collectProofs: Boolean(proof),
 							maxFileBytes: computation && !session ? speculativeConfig().filesystem.maxLogicalBytes : undefined,
-							resolvePath: (logical, expected) => {
-								if (!session) return projection.toPhysical(logical);
-								return versionedInput(session, logical, (physical, stat) => {
-									if (expected?.kind !== "file" || expected.aliases || expected.role !== "input" ||
-										expected.path !== logical || path.resolve(logical) !== logical) return;
-									if (!session.task.ownWriters.some(w => w.owner === session.token && w.endedAt !== undefined && w.trace?.kind === "settled" &&
-										w.evidence?.complete && w.external?.includes(logical))) return;
-									if (!proof) {
-										privateSince = Date.now();
-										proof = session.hostProof.snapshot();
-									}
-									if (proof.reason || realpathSync.native(physical) !== physical ||
-										!sameFilesystemIdentity(stat, lstatSync(physical, { bigint: true }))) return;
-									(privateInputs ??= new Map()).set(logical, physical);
-									return physical;
-								});
-							},
+							...(!session && projection.sourceRoot === projection.workspaceRoot
+								? {}
+								: {
+										resolvePath: (logical: string, expected?: DynamicDependency) => {
+											if (!session) return projection.toPhysical(logical);
+											return versionedInput(session, logical, (physical, stat) => {
+												if (expected?.kind !== "file" || expected.aliases || expected.role !== "input" ||
+													expected.path !== logical || path.resolve(logical) !== logical) return;
+												if (!session.task.ownWriters.some(w => w.owner === session.token && w.endedAt !== undefined && w.trace?.kind === "settled" &&
+													w.evidence?.complete && w.external?.includes(logical))) return;
+												if (!proof) {
+													privateSince = Date.now();
+													proof = session.hostProof.snapshot();
+												}
+												if (proof.reason || realpathSync.native(physical) !== physical ||
+													!sameFilesystemIdentity(stat, lstatSync(physical, { bigint: true }))) return;
+												(privateInputs ??= new Map()).set(logical, physical);
+												return physical;
+											});
+										},
+									}),
 							acceptedTaints: acceptedReplayTaints(),
 							...(session
 								? {
@@ -5093,7 +5225,9 @@ async function observeExecutionInterval(
 	readonly ephemeralPaths?: Set<string>;
 	readonly unsealedWrites: boolean;
 }> {
-	const subtree = spec.execution ? await selectExecutionSubtree(snap, spec.execution, spec.signal) : undefined;
+	const subtree = spec.execution
+		? await selectExecutionSubtree(snap, spec.execution, spec.signal, env.observeOptions?.sealedChildren)
+		: undefined;
 	const closedSubtree = subtree && subtree.incompleteProcesses.length === 0 ? subtree : undefined;
 	const intervalWrites = closedSubtree ? closedSubtree.writes : snap.writes;
 	let ephemeralPaths: Set<string> | undefined;
@@ -5217,6 +5351,7 @@ type DependencyCaptureEnv =
 			readonly hostFacts: HostFactCache;
 			readonly ephemeralPaths?: ReadonlySet<string>;
 			readonly validationCache?: SharedValidationCache;
+			readonly trustedRuns?: readonly DynamicDependencyCertificate[];
 			readonly signal?: AbortSignal;
 	  };
 type DirectBindingNode = ValidatedPathProof["chain"][number];
@@ -5753,10 +5888,13 @@ async function captureNativeDependencies(
 	observations: readonly ExecutionObservation[],
 	runs: readonly DynamicDependencyCertificate[] = [],
 ) {
-	const { signal, hostFacts, ephemeralPaths, proof, validationCache } = env;
+	const { signal, hostFacts, ephemeralPaths, proof, validationCache, trustedRuns } = env;
 	const { view, deniedPaths } = hostFacts.options;
 	const settings = speculativeConfig().processReuse;
-	const { dependencies, taints, incompleteReasons, recordIncomplete, add } = createDependencyAccumulator(observations, runs);
+	const { dependencies, taints, incompleteReasons, recordIncomplete, add } = createDependencyAccumulator(
+		observations,
+		trustedRuns?.length ? [...runs, ...trustedRuns] : runs,
+	);
 	const walk = createObservedPathWalker({
 		memoizeNormalized: true,
 		shortCircuitMissing: true,
@@ -5852,13 +5990,25 @@ async function captureNativeDependencies(
 			else add({ kind: "lock", path: target, exclusive: lock.exclusive });
 		},
 	});
+	const inheritedBundles: DependencyBundle[] = [];
+	if (trustedRuns?.length) {
+		for (const run of trustedRuns) {
+			const bundle = hostBundleOf(run);
+			if (bundle) inheritedBundles.push(bundle);
+			for (const dep of run.dependencies) add(dep);
+		}
+	}
 	if (runs.length) {
 		const extraDeps = new Map<string, DynamicDependency>();
-		for (const run of runs) for (const dep of run.dependencies) {
-			const key = dynamicDependencyIdentity(dep);
-			add(dep);
-			const merged = dependencies.get(key);
-			if (merged) extraDeps.set(key, merged);
+		for (const run of runs) {
+			const bundle = hostBundleOf(run);
+			if (bundle) inheritedBundles.push(bundle);
+			for (const dep of run.dependencies) {
+				const key = dynamicDependencyIdentity(dep);
+				add(dep);
+				const merged = dependencies.get(key);
+				if (merged) extraDeps.set(key, merged);
+			}
 		}
 		if (!incompleteReasons.size && extraDeps.size) {
 			const recheck = await validateDynamicDependencyCertificate(
@@ -5878,16 +6028,24 @@ async function captureNativeDependencies(
 		}
 	}
 	const finalDependencies = Object.freeze([...dependencies.values()].flatMap((value) => value ?? []));
-	const complete = observations.every((p) => p.complete) && runs.every((r) => r.complete) && incompleteReasons.size === 0;
+	const complete =
+		observations.every((p) => p.complete) &&
+		runs.every((r) => r.complete) &&
+		(!trustedRuns || trustedRuns.every((r) => r.complete)) &&
+		incompleteReasons.size === 0;
 	const validateProof = complete
 		? proof.seal(finalDependencies, (target) => target, ephemeralPaths, hostFacts.capturedChains, false, { trustCapturedChains: true })
 		: undefined;
 	if (validateProof && !validateProof()) recordIncomplete("host_discontinuity");
 	const finalComplete = complete && incompleteReasons.size === 0;
+	const hostBundle = finalComplete
+		? reuseOrCreateBundle(finalDependencies.filter(isBundleEligible), inheritedBundles, dependencies)
+		: undefined;
 	return {
 		complete: finalComplete, sourceComplete: finalComplete, dependencies: finalDependencies,
 		taints: Object.freeze([...taints].sort()), incompleteReasons: [...incompleteReasons],
 		validateProof: finalComplete ? validateProof : undefined,
+		...(hostBundle ? { hostBundle } : {}),
 	};
 }
 async function captureDependencies(
@@ -5901,6 +6059,7 @@ async function captureDependencies(
 	readonly taints: readonly ProvenanceTaint[];
 	readonly incompleteReasons: string[];
 	readonly validateProof?: () => boolean;
+	readonly hostBundle?: DependencyBundle;
 	readonly sealedHostProof?: {
 		readonly proof: ReturnType<typeof executionDomainProof>;
 		readonly validate: () => boolean;
@@ -6632,15 +6791,37 @@ async function captureDependencies(
 		if (external.hostBefore.has(target)) addHost(dependency, `external_write:${target}`);
 		else add(dependency, `external_write:${target}`);
 	}
+	const privateOverlaysEmpty =
+		!privateBefore ||
+		(privateBefore.versions.entries.size <= 1 &&
+			[...privateBefore.overlayVersions.values()].every((v) => v.entries.size <= 1));
+	const inheritedBundles = runs.map(hostBundleOf).filter((b): b is DependencyBundle => Boolean(b));
+	const inheritedHostDeps: DynamicDependency[] = [];
+	const inheritedHostIds = new Set<string>();
+	const toRebase = new Set<DynamicDependency>();
+	for (const dep of new Set(runs.flatMap((run) => run.dependencies))) {
+		if (
+			privateOverlaysEmpty &&
+			dep.kind !== "free_port" &&
+			!external.before.has(dep.path) &&
+			!externalMutatedEntryDirs.has(dep.path) &&
+			!pathContains(session.sourceRoot, dep.path) &&
+			!pathContains(session.workspace.sandboxRoot, dep.path) &&
+			!(dep.kind === "metadata" && (!dep.fields || dep.fields.includes("atimeNs")) && selfAccess(dep.path))
+		) {
+			inheritedHostDeps.push(dep);
+			inheritedHostIds.add(dynamicDependencyIdentity(dep));
+		} else toRebase.add(dep);
+	}
 	const rebased = (
-		await mapFilesystem([...new Set(runs.flatMap((run) => run.dependencies))], atStart)
+		await mapFilesystem([...toRebase], atStart)
 	).flatMap((entry) => (entry.dep ? [entry as { readonly dep: DynamicDependency; readonly host: boolean }] : (add(undefined, "start_state_unavailable"), [])));
 	const rebasedIdentities = new Set(rebased.map((entry) => dynamicDependencyIdentity(entry.dep)));
 	const accepted = acceptedReplayTaints();
 	const acceptsClockAndConfinement =
 		accepted.includes("clock") && accepted.includes("confinement_observation");
 	for (const [identity, meta] of afterWriteMetadataTargets) {
-		if (dependencies.get(identity) || rebasedIdentities.has(identity)) continue;
+		if (dependencies.get(identity) || rebasedIdentities.has(identity) || inheritedHostIds.has(identity)) continue;
 		const target = meta.path;
 		const targetPhysical = session.projection.toPhysical(target);
 		const selfWritten = Boolean(targetPhysical && (created.has(targetPhysical) || parentWrites.has(targetPhysical)));
@@ -6680,6 +6861,7 @@ async function captureDependencies(
 	}
 	let sourceComplete = complete && incompleteReasons.size === 0;
 	complete &&= runs.every((run) => run.complete);
+	for (const dep of inheritedHostDeps) addHost(dep);
 	for (const entry of rebased) {
 		if (entry.host) addHost(entry.dep);
 		else add(entry.dep);
@@ -6709,12 +6891,17 @@ async function captureDependencies(
 		}
 	}
 	const finalDependencies = Object.freeze([...dependencies.values()].flatMap((value) => value ?? []));
+	const finalComplete = complete && incompleteReasons.size === 0;
+	const hostBundle = finalComplete
+		? reuseOrCreateBundle(finalDependencies.filter(isBundleEligible), inheritedBundles, dependencies)
+		: undefined;
 	return {
-		complete: complete && incompleteReasons.size === 0,
+		complete: finalComplete,
 		sourceComplete,
 		dependencies: finalDependencies,
 		taints: Object.freeze([...taints]),
 		incompleteReasons: [...incompleteReasons],
+		...(hostBundle ? { hostBundle } : {}),
 		...(sealedHostProof ? { sealedHostProof } : {}),
 	};
 }

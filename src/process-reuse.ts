@@ -46,6 +46,8 @@ import type {
 import {
 	certificateReplayable,
 	dependencyContinuityStrength,
+	dynamicDependencyIdentity,
+	hostBundleOf,
 	isNormalizedCertificate,
 	isNormalizedDependencyCertificate,
 	processStrongKey,
@@ -102,6 +104,10 @@ export interface CachedSyncStat {
 	readonly resolvedPath?: string;
 	readonly proof?: ValidatedPathProof;
 }
+export interface CachedValidatedBundle {
+	readonly proofs: ReadonlyMap<string, ValidatedPathProof>;
+	readonly inodeKeys: readonly string[];
+}
 export interface SharedValidationCache {
 	version?: bigint;
 	syncStats: Map<string, CachedSyncStat | null>;
@@ -110,6 +116,8 @@ export interface SharedValidationCache {
 	list?: ReturnType<typeof sharedWalk<Promise<Awaited<ReturnType<typeof captureFilesystemEntry>>>, string>>;
 	inodes: Map<string, { readonly dev: bigint; readonly ino: bigint; contents: boolean; atime: boolean }>;
 	depsByInode: Map<string, { readonly stats: Set<string>; readonly observed: Set<string> }>;
+	validatedBundles: Map<Sha256Digest, CachedValidatedBundle>;
+	bundlesByInode: Map<string, Set<Sha256Digest>>;
 	ephemeralStats: Set<string>;
 	ephemeralObserved: Set<string>;
 	ancestorCache: Map<string, { readonly dev: bigint; readonly ino: bigint; readonly isSymlink: boolean }>;
@@ -120,6 +128,8 @@ export function createSharedValidationCache(): SharedValidationCache {
 		observed: new Map(),
 		inodes: new Map(),
 		depsByInode: new Map(),
+		validatedBundles: new Map(),
+		bundlesByInode: new Map(),
 		ephemeralStats: new Set(),
 		ephemeralObserved: new Set(),
 		ancestorCache: new Map(),
@@ -133,6 +143,8 @@ function resetSharedValidationCache(cache: SharedValidationCache, version: bigin
 	cache.list = undefined;
 	cache.inodes.clear();
 	cache.depsByInode.clear();
+	cache.validatedBundles.clear();
+	cache.bundlesByInode.clear();
 	cache.ephemeralStats.clear();
 	cache.ephemeralObserved.clear();
 }
@@ -380,6 +392,18 @@ export async function withDependencyValidationScope<T>(
 										for (const obsKey of deps.observed) cache.observed.delete(obsKey);
 										cache.depsByInode.delete(inodeKey);
 									}
+									const affectedBundles = cache.bundlesByInode.get(inodeKey);
+									if (affectedBundles) {
+										for (const bundleId of affectedBundles) {
+											const removed = cache.validatedBundles.get(bundleId);
+											if (removed) {
+												cache.validatedBundles.delete(bundleId);
+												for (const other of removed.inodeKeys)
+													if (other !== inodeKey) cache.bundlesByInode.get(other)?.delete(bundleId);
+											}
+										}
+										cache.bundlesByInode.delete(inodeKey);
+									}
 									cache.inodes.delete(inodeKey);
 								}
 								cache.version = delta.version;
@@ -516,7 +540,8 @@ async function validateDependenciesInView(
 	const list = scope?.list ?? sharedWalk((target) => captureFilesystemEntry(target, "directory", readView(target)));
 	const checks = new Array<DynamicDependency | string | undefined>(expectations.length);
 	const checked = scope ? new Uint8Array(expectations.length) : undefined;
-	const obsKeys = scope ? expectations.map(dependencyObservationKey) : undefined;
+	const obsKeys = scope ? new Array<string | undefined>(expectations.length) : undefined;
+	const obsKeyAt = (i: number) => (obsKeys![i] ??= dependencyObservationKey(expectations[i]!));
 	const fallbackIndices: number[] = [];
 	const maxBytesLimit = context.maxFileBytes ?? Infinity;
 	const maxBytes = Number.isFinite(maxBytesLimit) ? Math.max(0, maxBytesLimit) : Infinity;
@@ -525,6 +550,17 @@ async function validateDependenciesInView(
 		(scope.sharedCache.version === scope.cacheVersion &&
 			scope.sharedCache.observed === scope.observed &&
 			scope.sharedCache.syncStats === scope.syncStats);
+	const bundle = hostBundleOf(certificate);
+	const canUseBundleCache = Boolean(
+		bundle?.dependencies.length &&
+		scope?.sharedCache &&
+		sharedCacheConsistent() &&
+		!context.resolvePath &&
+		!context.projectMetadata &&
+		!context.liveSourceIdentity &&
+		typeof context.readView !== "function" &&
+		!Number.isFinite(maxBytes),
+	);
 	const syncStats = sharedCacheConsistent()
 		? (scope?.syncStats ?? new Map<string, CachedSyncStat | null>())
 		: new Map<string, CachedSyncStat | null>();
@@ -882,10 +918,28 @@ async function validateDependenciesInView(
 		if (context.failFast && typeof value !== "string" && !matchesExpected(value, expected))
 			return staleResult(expected, value, stage);
 	};
+	let bundleHit = false;
+	if (canUseBundleCache) {
+		const cachedBundle = scope!.sharedCache!.validatedBundles.get(bundle!.id);
+		if (cachedBundle) {
+			bundleHit = true;
+			if (validatedProofs) {
+				for (const [targetPath, proof] of cachedBundle.proofs) recordValidatedProof(targetPath, proof);
+			}
+			for (let i = 0; i < expectations.length; i++) {
+				const expected = expectations[i]!;
+				if (bundle!.identities.has(dynamicDependencyIdentity(expected))) {
+					checked![i] = 1;
+					checks[i] = expected;
+				}
+			}
+		}
+	}
 	if (scope && sharedCacheConsistent() && scope.observed.size) {
 		for (let i = 0; i < expectations.length; i++) {
+			if (checked![i]) continue;
 			const expected = expectations[i]!;
-			const entry = scope.observed.get(obsKeys![i]!);
+			const entry = scope.observed.get(obsKeyAt(i));
 			if (!entry) continue;
 			const physicalPath = expected.kind === "free_port" ? expected.path : resolvePhysical(expected.path, expected);
 			if (!physicalPath) {
@@ -914,7 +968,7 @@ async function validateDependenciesInView(
 			fallbackIndices.push(i);
 			continue;
 		}
-		if (scope) recordObserved(obsKeys![i]!, expected, fast.value, fast.physicalPath, fast.proof);
+		if (scope) recordObserved(obsKeyAt(i), expected, fast.value, fast.physicalPath, fast.proof);
 		const stale = settleFast(i, expected, fast.value, "sync_fast");
 		if (stale) {
 			if (!scope) await borrowed?.verify();
@@ -1013,7 +1067,7 @@ async function validateDependenciesInView(
 							? undefined
 							: `validation_error:${expected.path}:${errorMessage(error)}`;
 				}
-				if (scope && !context.signal?.aborted) recordObserved(obsKeys![index]!, expected, result, physicalPath, capturedProof);
+				if (scope && !context.signal?.aborted) recordObserved(obsKeyAt(index), expected, result, physicalPath, capturedProof);
 				checks[index] = result;
 				if (context.failFast && typeof result !== "string" && !matchesExpected(result, expected)) {
 					fastStale ??= { expected, observed: result };
@@ -1043,6 +1097,53 @@ async function validateDependenciesInView(
 	if (!scope) await borrowed?.verify();
 	if (!changed.length && proofConflictReason) {
 		return { status: "indeterminate", reason: proofConflictReason, ...metrics() };
+	}
+	if (!changed.length && canUseBundleCache && !bundleHit && sharedCacheConsistent()) {
+		const cache = scope!.sharedCache!;
+		const bundleProofs = new Map<string, ValidatedPathProof>();
+		const inodeSet = new Set<string>();
+		let cacheable = true;
+		for (const dep of bundle!.dependencies) {
+			const obsKey = dependencyObservationKey(dep);
+			if (cache.ephemeralObserved.has(obsKey)) {
+				cacheable = false;
+				break;
+			}
+			const entry = scope!.observed.get(obsKey);
+			if (!entry?.physicalPath || entry.proof?.kind !== "object") {
+				cacheable = false;
+				break;
+			}
+			const norm = path.resolve(entry.physicalPath);
+			const merged = mergePathProof(bundleProofs.get(norm), entry.proof);
+			if (!merged) {
+				cacheable = false;
+				break;
+			}
+			bundleProofs.set(norm, merged);
+			for (const chain of [entry.proof.chain, entry.proof.resolvedChain]) {
+				if (!chain) continue;
+				for (const node of chain) {
+					const inodeKey = `${node.dev}:${node.ino}`;
+					if (!cache.inodes.has(inodeKey)) {
+						cacheable = false;
+						break;
+					}
+					inodeSet.add(inodeKey);
+				}
+				if (!cacheable) break;
+			}
+			if (!cacheable) break;
+		}
+		if (cacheable && inodeSet.size) {
+			const inodeKeys = [...inodeSet];
+			cache.validatedBundles.set(bundle!.id, { proofs: bundleProofs, inodeKeys });
+			for (const inodeKey of inodeKeys) {
+				let set = cache.bundlesByInode.get(inodeKey);
+				if (!set) cache.bundlesByInode.set(inodeKey, (set = new Set()));
+				set.add(bundle!.id);
+			}
+		}
 	}
 	return {
 		...(changed.length
