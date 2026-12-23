@@ -72,7 +72,7 @@ linux.each([
 	}, upper));
 	await using b = await openBench("pi-actor-trace-budget-", {
 		config: fault === "quota" ? { processReuse: { maxTraceRecords: 2 } } : {},
-	}, { enabled: false, prepareObservedOperations: false });
+	}, { enabled: false });
 	await b.fixture.write("input", "original");
 	await b.fixture.prepare();
 	await b.host.start();
@@ -93,7 +93,7 @@ linux("an incomplete private output tree cannot certify its child", async () => 
 			if (event.type === "candidate" && (event.state.status === "failed" || event.state.status === "succeeded"))
 				settled.resolve();
 		},
-	}, { prepareObservedOperations: false });
+	}, {});
 	const external = path.join(b.fixture.root, "external");
 	const capture = WorkspaceStructureCapture.prototype.captureVersions;
 	vi.spyOn(WorkspaceStructureCapture.prototype, "captureVersions").mockImplementation(async function (this: WorkspaceStructureCapture, ...args) {
@@ -127,7 +127,7 @@ linux("captured external input images do not trigger snapshot_limit when a specu
 			if (event.type === "candidate" && (event.state.status === "failed" || event.state.status === "succeeded"))
 				settled.resolve(event.state.status);
 		},
-	}, { prepareObservedOperations: false });
+	}, {});
 	const external = path.join(b.fixture.root, "external");
 	const [inputFile, outputFile] = [path.join(external, "config.txt"), path.join(external, "result.txt")];
 	await mkdir(external);
@@ -151,7 +151,7 @@ linux.for((["none", "provenance"] as const).flatMap((actorObservationMode) => ([
 	async ({ mode, actorObservationMode }) => {
 		await using b = await openBench("pi-stream-contract-", {
 			config: { processReuse: { actorObservationMode, environmentMode: "allowlist", environmentKeys: ["PATH", "HOME", "LANG", "PWD", "SHELL"], replayAcceptedTaints: [...BASE_TAINTS] } },
-		}, { prepareObservedOperations: false });
+		}, {});
 		await b.fixture.write("input.txt", "first\nsecond\n");
 		await b.fixture.compile("emit", {
 			code: `#include <fcntl.h>\n#include <unistd.h>\n#include <sys/stat.h>\n#include <string.h>\nint main(int c, char **v) {\n  if (c != 3) return 2;\n  struct stat s;\n  if (!strcmp(v[2], "metadata") && fstat(1, &s)) return 3;\n  if (!strcmp(v[2], "alias")) { int a = dup(1); if (a < 0 || fstat(a, &s)) return 4; close(a); }\n  int i = open(v[1], O_RDONLY); if (i < 0) return 5;\n  char b[256]; ssize_t n = read(i, b, sizeof(b)); close(i);\n  return (n < 0 || write(1, b, n) != n) ? 6 : 0;\n}`,
@@ -328,7 +328,7 @@ test.skipIf(process.platform !== "linux")("native Actor children feed later Bash
 		resolveInvocation: (_tool, input) => fixture.invocation(input as Record<string, unknown>),
 		config: { processReuse: { environmentMode: "allowlist", environmentKeys: ["PATH", "LANG", "HOME"],
 			replayAcceptedTaints: ["clock", "random", "pid_observation", "descriptor_observation"] } },
-	}, { enabled: false, prepareObservedOperations: false }));
+	}, { enabled: false }));
 	await fixture.write("source.txt", "one\n");
 	await fixture.read("source.txt");
 	await fixture.prepare();
@@ -351,7 +351,7 @@ test.skipIf(process.platform !== "linux")("native Actor children feed later Bash
 linux("uses the actual held process signal state for both publication and reuse", async () => {
 	await using b = await openBench("pi-held-context-", {
 		config: { processReuse: { replayAcceptedTaints: [...BASE_TAINTS] } },
-	}, { prepareObservedOperations: false });
+	}, {});
 	await b.fixture.compile("disposition", {
 		code: `#include <signal.h>
 #include <stdio.h>
@@ -379,7 +379,7 @@ linux("Actor provenance reuses execve chains, /dev/null redirects, subtrees, and
 		executionWorlds: [fixture.world],
 		resolveInvocation: (_t, input) => fixture.invocation(input as Record<string, unknown>),
 		config: { processReuse: { environmentMode: "allowlist", environmentKeys: ["PATH", "LANG", "HOME"], stableDevices: ["/dev/null", "/dev/tty", "/dev/zero", "/dev/full", external], replayAcceptedTaints: [...BASE_TAINTS] } },
-	}, { enabled: false, prepareObservedOperations: false }));
+	}, { enabled: false }));
 	await fixture.write("source.txt", "hello\n");
 	await fixture.write("check.sh", "cat source.txt | wc -c\n");
 	execFileSync("cc", ["-x", "c", "-", "-o", path.join(fixture.workspace, "emit")], { input: '#include <unistd.h>\nint main(void) { return write(1, "hello\\n", 6) != 6; }\n' });
@@ -549,7 +549,7 @@ linux.for([false, true])("public Actor persists and replays provenance (exact en
 				runtime: { resourceCacheMaxEntries: configField ? 8 : 0 },
 				subcomputation: { exposeToControlledProcesses },
 			},
-		}, { enabled: false, prepareObservedOperations: false, resourceCacheMaxEntries: configField ? 8 : 0 });
+		}, { enabled: false, resourceCacheMaxEntries: configField ? 8 : 0 });
 		return Object.assign(host, { backend });
 	};
 	let host = open();
@@ -619,7 +619,7 @@ linux.for([false, true])("public speculative execution survives memory eviction 
 	const world = createLinuxProcessExecutionWorld({ backend, coordinator, storeRoot, tools: ["bash"] });
 	const host = systemHost(cwd, [tool], {
 		config, executionWorlds: [world], resolveInvocation: (_tool, input) => invocation((input as { command: string }).command),
-	}, { resourceCacheMaxEntries: 1, prepareObservedOperations: false });
+	}, { resourceCacheMaxEntries: 1 });
 	try {
 		await host.start();
 		const command = exposeToControlledProcesses ? "./subcompute-process" : "cat input.txt";
@@ -685,7 +685,7 @@ linux("samples mutable self memory nodes, isolates concurrent child scheduling p
 linux("replays adjacent stdout writes with a one-event budget", async () => {
 	await using b = await openBench("pi-coalesce-events-", {
 		config: { processReuse: { maxOutputEvents: 1, replayAcceptedTaints: [...BASE_TAINTS] } },
-	}, { enabled: false, prepareObservedOperations: false });
+	}, { enabled: false });
 	await b.fixture.compile("emit-pair", { arguments: ["-static"], code: '#include <unistd.h>\nint main(void) { return write(1, "A", 1) != 1 || usleep(20000) || write(1, "B", 1) != 1; }' });
 	await b.fixture.read("emit-pair");
 	await b.fixture.prepare();
@@ -701,7 +701,7 @@ linux("replays adjacent stdout writes with a one-event budget", async () => {
 linux("replays output status flag changes onto the caller shared OFD across pipe tails", async () => {
 	await using b = await openBench("pi-output-flags-", {
 		config: { processReuse: { replayAcceptedTaints: [...BASE_TAINTS] } },
-	}, { enabled: false, prepareObservedOperations: false });
+	}, { enabled: false });
 	await b.fixture.compile("set-nb", {
 		arguments: ["-static"],
 		code: '#include <fcntl.h>\n#include <unistd.h>\nint main(void) { int f = fcntl(1, F_GETFL); if (f < 0 || fcntl(1, F_SETFL, f | O_NONBLOCK) < 0) return 1; return write(1, "line1\\nline2\\n", 12) != 12; }',
@@ -721,7 +721,7 @@ linux("replays output status flag changes onto the caller shared OFD across pipe
 linux("replays Actor subtrees whose only writes are exclusively created and removed ephemeral paths", async () => {
 	await using b = await openBench("pi-ephemeral-writes-", {
 		config: { processReuse: { replayAcceptedTaints: [...BASE_TAINTS] } },
-	}, { enabled: false, prepareObservedOperations: false });
+	}, { enabled: false });
 	await b.fixture.write("preexisting.tmp", "keep\n");
 	await b.fixture.prepare();
 	// Prime workspace directory atime before test so Python's initial os.listdir/stat does not trigger relatime drift.
@@ -755,7 +755,7 @@ linux("replays Actor subtrees whose only writes are exclusively created and remo
 linux("allows pidfd_send_signal and waitid(P_PIDFD) on traced child processes without ipc taint", async () => {
 	await using b = await openBench("pi-pidfd-", {
 		config: { processReuse: { replayAcceptedTaints: [...BASE_TAINTS] } },
-	}, { enabled: false, prepareObservedOperations: false });
+	}, { enabled: false });
 	await b.fixture.compile("pidfd-probe", {
 		arguments: ["-static"],
 		code: [

@@ -49,7 +49,7 @@ test.skipIf(process.platform !== "linux").each([
 	if (mode === "no-domain") vi.stubEnv("PI_SPEC_DOMAIN_SOCKET", undefined);
 	if (mode === "lost-domain") vi.stubEnv("PI_SPEC_DOMAIN_SOCKET", path.join(agentDir, "missing-collector"));
 	await writeFile(path.join(agentDir, "speculative-action.json"), JSON.stringify({
-		enabled: true, drafterEnabled: false, reuseEnabled: mode !== "disabled", prepareObservedOperations: true,
+		enabled: true, drafterEnabled: false, reuseEnabled: mode !== "disabled",
 		patternAware: { enabled: false },
 		config: { processReuse: { replayAcceptedTaints: ["clock", "random", "pid_observation", "descriptor_observation"] } },
 		executionRouting: { nativeFallback: mode !== "routing-off" }, predictionTimeoutMs: 30_000,
@@ -154,7 +154,7 @@ test.each(["off", "on"])("runs Pi session contracts through the default entry (%
 	const tools = ["read", "write", "edit", "format_rows", "late_rows"];
 	await writeFile(path.join(agentDir, "speculative-action.json"), JSON.stringify({
 		enabled, drafterEnabled: false, patternAware: { enabled: false },
-		prepareObservedOperations: false, maxConcurrentActions: 4, predictionTimeoutMs: 10000,
+		maxConcurrentActions: 4, predictionTimeoutMs: 10000,
 	}));
 	const actor = fauxProvider({ provider: "functional-actor", models: [{ id: "actor" }], tokensPerSecond: 4_000, tokenSize: { min: 1, max: 2 } });
 	actor.setResponses([

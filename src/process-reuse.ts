@@ -2,7 +2,7 @@ import { lstatSync, realpathSync, type BigIntStats } from "node:fs";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { speculativeConfig } from "./config-schema.ts";
-import type { ExecutionOperationAdoption, ExecutionScope } from "./execution-world.ts";
+import type { ComputationLease, ExecutionOperationAdoption, ExecutionScope } from "./execution-world.ts";
 import { EffectCommitFailure, effectCommitFailure, snapshotExecutionScope } from "./execution-world.ts";
 import type { CapturedBindingNode as ValidatedBindingNode, CapturedPathProof as ValidatedPathProof } from "./linux-held-exec.ts";
 import type { FilesystemObservationEvidence, FilesystemObservationField } from "./filesystem-evidence.ts";
@@ -1732,35 +1732,21 @@ export class ProcessHandoffOwnership {
 	private state: OwnershipState = { kind: "unclaimed" };
 	private readonly observer?: WeakRef<(adoption: ExecutionOperationAdoption) => void>;
 	private readonly scopeOwner?: WeakRef<(scope: ExecutionScope, salvage?: boolean) => boolean>;
-	private readonly consumerObserver?: WeakRef<(count: number, activeWaiters: number, boostedWaiters: number) => void>;
+	private readonly lease?: WeakRef<ComputationLease>;
 	private readonly consumer?: ExecutionScope;
-	private consumerCount = 0;
-	private activeWaiters = 0;
-	private boostedWaiters = 0;
 	constructor(
 		observer?: (adoption: ExecutionOperationAdoption) => void,
 		acceptScope?: (scope: ExecutionScope, salvage?: boolean) => boolean,
 		consumer?: ExecutionScope,
-		onConsumerRefs?: (count: number, activeWaiters: number, boostedWaiters: number) => void,
+		lease?: ComputationLease,
 	) {
 		this.consumer = snapshotExecutionScope(consumer);
 		if (observer) this.observer = new WeakRef(observer);
 		if (acceptScope) this.scopeOwner = new WeakRef(acceptScope);
-		if (onConsumerRefs) this.consumerObserver = new WeakRef(onConsumerRefs);
+		if (lease) this.lease = new WeakRef(lease);
 	}
-	retainConsumer(options?: { readonly activeWait?: boolean; readonly boosted?: boolean }): () => void {
-		const activeWait = options?.activeWait === true;
-		const boosted = activeWait && options?.boosted === true;
-		this.consumerCount++;
-		if (activeWait) this.activeWaiters++;
-		if (boosted) this.boostedWaiters++;
-		this.consumerObserver?.deref()?.(this.consumerCount, this.activeWaiters, this.boostedWaiters);
-		return releaseOnce(() => {
-			this.consumerCount = Math.max(0, this.consumerCount - 1);
-			if (activeWait) this.activeWaiters = Math.max(0, this.activeWaiters - 1);
-			if (boosted) this.boostedWaiters = Math.max(0, this.boostedWaiters - 1);
-			this.consumerObserver?.deref()?.(this.consumerCount, this.activeWaiters, this.boostedWaiters);
-		});
+	retainConsumer(options?: { readonly boosted?: boolean; readonly signal?: AbortSignal }): () => void {
+		return this.lease?.deref()?.retain(options) ?? (() => {});
 	}
 	/** A live owner may transfer this computation beyond its production turn; age grants no reuse authority. */
 	acceptsScope(
@@ -2202,7 +2188,7 @@ export class ProcessHandoffRegistry {
 				await Promise.allSettled(
 					eligible.map(async (record) => {
 						const releaseEdge = waiterOwner ? this.trackWaitEdge(waiterOwner, record.ownership) : undefined;
-						const releaseConsumer = record.ownership.retainConsumer({ activeWait: true, boosted: boostedWait });
+						const releaseConsumer = record.ownership.retainConsumer({ boosted: boostedWait, signal: stop });
 						try {
 							const running = record.state.status === "running";
 							const startedAt = performance.now();

@@ -133,7 +133,7 @@ async function verifyActorDenial(fault: ExecutionObservation, reason: string) {
 		executionWorlds: [fixture.world],
 		config: { processReuse: { replayAcceptedTaints: ["clock", "random", "pid_observation", "descriptor_observation"] } },
 		resolveInvocation: (_tool, input) => fixture.invocation(input as Record<string, unknown>),
-	}, { enabled: false, prepareObservedOperations: false }));
+	}, { enabled: false }));
 	const observe = observer.observeExecution;
 	const injected = vi.spyOn(observer, "observeExecution").mockImplementation(async (...args) => {
 		const native = await observe(...args);
@@ -1555,6 +1555,94 @@ test.skipIf(process.platform !== "linux")(
 			} finally {
 				await reopenedStore[Symbol.asyncDispose]();
 			}
+		});
+	},
+);
+
+test.skipIf(process.platform !== "linux")(
+	"execution domain isolates /dev/shm with MAP_SHARED futex proof, replays multiprocessing.Lock + SharedMemory, and preserves leftover /dev/shm writes",
+	async () => {
+		const fixture = await createLinuxProcessBenchmark("pi-shm-parity-", "overlayfs", {}, os.homedir());
+		const leftoverPath = `/dev/shm/pi-shm-leftover-${process.pid}-${Date.now()}`;
+		onTestFinished(async () => {
+			await rm(leftoverPath, { force: true }).catch(() => {});
+			await fixture.dispose();
+		});
+		const cfg = resolveSpeculativeConfig({
+			processReuse: {
+				replayAcceptedTaints: [
+					"clock",
+					"random",
+					"pid_observation",
+					"descriptor_observation",
+					"confinement_observation",
+				],
+			},
+		});
+		await withSpeculativeConfig(cfg, async () => {
+			const { executionFingerprint } = await fixture.prepare();
+			const runSpec = async (command: string, id: string) => {
+				const args = { command };
+				const action = PI_ACTION_SEMANTICS.buildKey("bash", args, fixture.workspace, "shm-parity", {
+					fingerprint: executionFingerprint,
+					context: fixture.invocation(args),
+				})!;
+				return fixture.world.speculation.execute({
+					cwd: fixture.workspace,
+					tool: fixture.tool,
+					toolName: "bash",
+					args,
+					action,
+					callID: id,
+					signal: new AbortController().signal,
+					executionScope: { sessionID: "shm-parity", turnID: id },
+				});
+			};
+			// 1. Ephemeral /dev/shm semaphore + SharedMemory must succeed in sandbox (exit 0, no futex taint) and replay on Actor.
+			const shmScript = [
+				"import multiprocessing as mp",
+				"from multiprocessing import shared_memory",
+				"lk = mp.Lock()",
+				"with lk:",
+				"    s = shared_memory.SharedMemory(create=True, size=64)",
+				"    s.buf[:6] = b\"shm-ok\"",
+				"    out = bytes(s.buf[:6]).decode()",
+				"    s.close()",
+				"    s.unlink()",
+				"print(out)",
+			].join("\n");
+			const shmCmd = `python3 -c '${shmScript}'`;
+			const b1 = await runSpec(shmCmd, "spec-shm-ephemeral");
+			try {
+				const v1 = await b1.validate!();
+				expect(v1.status, JSON.stringify(v1)).toBe("valid");
+				expect(b1.output ? textOutput(b1.output.result).trim() : "").toBe("shm-ok");
+			} finally {
+				await b1.dispose();
+			}
+			const wholeHitsBefore = fixture.backend.actorMetrics().wholeCommandHits;
+			const actorOut = await fixture.tool.execute("actor-shm-ephemeral", { command: shmCmd });
+			expect(textOutput(actorOut)).toContain("shm-ok");
+			expect(
+				fixture.backend.actorMetrics().wholeCommandHits,
+				JSON.stringify({ specReuse: b1.executionMetrics.reuse, actorMetrics: fixture.backend.actorMetrics() }),
+			).toBeGreaterThan(wholeHitsBefore);
+			expect(b1.executionMetrics.reuse?.wholeCommandPublished).toBeGreaterThanOrEqual(1);
+
+			// 2. Leftover /dev/shm write must stay isolated before adoption and commit cleanly on replay (never dropped).
+			const leftoverCmd = `python3 -c 'open(${JSON.stringify(leftoverPath)}, "w").write("leftover-shm")'`;
+			const b2 = await runSpec(`${leftoverCmd} && true`, "spec-shm-leftover");
+			try {
+				const v2 = await b2.validate!();
+				expect(v2.status, JSON.stringify(v2)).toBe("valid");
+			} finally {
+				await b2.dispose();
+			}
+			expect(existsSync(leftoverPath)).toBe(false);
+			const hitsBeforeLeftover = fixture.backend.actorMetrics().hits;
+			await fixture.tool.execute("actor-shm-leftover", { command: `${leftoverCmd} && echo done` });
+			expect(fixture.backend.actorMetrics().hits).toBeGreaterThan(hitsBeforeLeftover);
+			expect(await readFile(leftoverPath, "utf8")).toBe("leftover-shm");
 		});
 	},
 );

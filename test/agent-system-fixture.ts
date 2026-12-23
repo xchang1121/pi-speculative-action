@@ -54,7 +54,6 @@ export function systemHost(
 			maxConcurrentActions: 2,
 			predictionTimeoutMs: 10_000,
 			patternAware: { enabled: false },
-			prepareObservedOperations: false,
 			...settings,
 		}),
 		resolveInvocation: (tool, input) => resolvePiToolInvocation(tool, input, { cwd, environment: {} }),

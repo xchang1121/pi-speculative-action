@@ -13,7 +13,13 @@ import type {
 	WorldBranch,
 	WorldCompatibilityEvidence,
 } from "./execution-world.ts";
-import { effectCommitFailure, ExecutionRetired, isPoisonedEffectCommit, validateWorldBranch } from "./execution-world.ts";
+import {
+	ComputationLease,
+	effectCommitFailure,
+	ExecutionRetired,
+	isPoisonedEffectCommit,
+	validateWorldBranch,
+} from "./execution-world.ts";
 import { withRetainedFilesystemReadView } from "./filesystem-evidence.ts";
 import { withPriorityIO } from "./resource-version.ts";
 import type {
@@ -206,7 +212,7 @@ class CandidateStore<Output> {
 		if (this.cached.size <= limits.maxEntries && this.residentBytes <= limits.maxBytes) return;
 		for (const entry of [...this.cached]) {
 			if (this.cached.size <= limits.maxEntries && this.residentBytes <= limits.maxBytes) break;
-			if (!entry.pins && this.cached.has(entry)) evict(entry);
+			if (entry.lease.activeConsumers === 0 && this.cached.has(entry)) evict(entry);
 		}
 	}
 }
@@ -240,7 +246,6 @@ interface PendingResultView<Output> {
 type Outcome<Output> = CandidateExecutionSettlement<WorldBranch<Output>>;
 const rejectedOutput = new Error("output_rejected");
 const noCapacity = new Error("concurrency_limit");
-type WaitWatch = Parameters<NonNullable<ExecutionResourceContext["onActorWait"]>>[0];
 interface Entry<Output> {
 	readonly id: string;
 	readonly key?: ActionKey;
@@ -251,6 +256,7 @@ interface Entry<Output> {
 	route: SpeculativeExecutionRoute;
 	readonly controller: AbortController;
 	readonly completion: PromiseWithResolvers<Outcome<Output>>;
+	readonly lease: ComputationLease;
 	outcome?: Outcome<Output>;
 	retired?: "adopted" | "removed";
 	fulfilled?: boolean;
@@ -259,21 +265,11 @@ interface Entry<Output> {
 	parent?: Entry<Output>;
 	children?: Set<Entry<Output>>;
 	readonly handles: Set<Handle<Output>>;
-	pins: number;
-	externalRefs: number;
-	processStartedAt?: number;
-	processExitedAt?: number;
 	join?: <U>(promise: Promise<U>, signal?: AbortSignal) => Promise<U>;
-	actorWaitWatch?: WaitWatch;
-	waiters?: Set<(watch: WaitWatch) => void>;
 	disposed?: boolean;
 	inputSource?: object;
 	estimatedBytes: number;
 	resultViews?: Map<string, RetainedResultView<Output> | PendingResultView<Output>>;
-}
-function processDuration<Output>(entry: Entry<Output>) {
-	return entry.processExitedAt !== undefined && entry.processStartedAt !== undefined
-		? Math.max(0, entry.processExitedAt - entry.processStartedAt) : undefined;
 }
 function phase<Output>(entry: Entry<Output>) {
 	return entry.retired ?? (entry.outcome ? "settled" : "running");
@@ -472,7 +468,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		while (this.executing.size + (detached ? this.capacityWaiters.size : 0) >= this.capacityLimit()) {
 			if (changed?.aborted) return;
 			// A delivery can join during the provider's asynchronous lookup. It cannot wait for a slot.
-			if (capacity.aborted || entry.waiters?.size || !this.reclaimCapacity(detached)) throw noCapacity;
+			if (capacity.aborted || entry.lease.isBoosted || !this.reclaimCapacity(detached)) throw noCapacity;
 			const slot = Promise.withResolvers<void>();
 			this.capacityWaiters.set(entry, slot.resolve);
 			try {
@@ -503,7 +499,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 	private retireCheckpoint(entry: Entry<Output>) {
 		if (entry.forkRetirement === "retired") return;
 		const branch = candidateBranch(entry);
-		entry.forkRetirement = entry.pins || !branch ? "pending" : "retired";
+		entry.forkRetirement = entry.lease.activeConsumers > 0 || !branch ? "pending" : "retired";
 		if (entry.forkRetirement === "retired") branch?.retireCheckpoint?.();
 	}
 	private link(entry: Entry<Output>, parent?: Entry<Output>) {
@@ -554,18 +550,16 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		void this.disposeBranch(entry);
 	}
 	private hasActiveLeases(entry: Entry<Output>, consumersOnly = false) {
-		if (entry.pins || entry.externalRefs) return true;
+		if (entry.lease.activeConsumers > 0) return true;
 		if (entry.outcome?.status === "failed") return false;
 		for (const handle of entry.handles)
 			if (handle.parentUsers || (!consumersOnly && !handle.detached)) return true;
 		return false;
 	}
-	private unpin(entry: Entry<Output>, retire = false) {
-		if (--entry.pins === 0) {
-			if (entry.forkRetirement) this.retireCheckpoint(entry);
-			if (phase(entry) === "adopted") return this.disposeBranch(entry);
-		}
-		this.releaseUnreferenced(entry, retire);
+	private unpin(entry: Entry<Output>, release: () => void, retire = false) {
+		release();
+		if (entry.lease.activeConsumers === 0 && phase(entry) === "adopted") return this.disposeBranch(entry);
+		if (retire) this.releaseUnreferenced(entry, true);
 	}
 	private fulfilled(entry: Entry<Output>) {
 		if (entry.outcome?.status === "failed") this.pool.delete(entry);
@@ -587,7 +581,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		if (this.hasActiveLeases(entry, retire)) return;
 		if (this.running.has(entry)) {
 			// The cache owns a fill while its version is usable. Losing a proposal only removes its lease.
-			if (retire || ((entry.fulfilled || (entry.forkRetirement && !entry.outcome)) && entry.processExitedAt === undefined) || !this.limits().maxEntries)
+			if (retire || ((entry.fulfilled || (entry.forkRetirement && !entry.outcome)) && entry.lease.processExitedAt === undefined) || !this.limits().maxEntries)
 				entry.controller.abort(new ExecutionRetired());
 		} else if (candidateBranch(entry) && phase(entry) === "settled" && !this.isCacheRetained(entry))
 			this.remove(entry);
@@ -635,7 +629,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		this.setView(entry, key.key, { ...view, execution: view.execution, output, bytes });
 	}
 	private borrow(exclude?: Entry<Output>) {
-		const leases = new Set<Entry<Output>>();
+		const leases = new Map<Entry<Output>, () => void>();
 		const session = this;
 		let released = false;
 		return {
@@ -652,17 +646,14 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 						continue;
 					const source = candidateBranch(entry)?.inputSource ?? entry.inputSource;
 					if (!source) continue;
-					if (!leases.has(entry)) {
-						entry.pins++;
-						leases.add(entry);
-					}
+					if (!leases.has(entry)) leases.set(entry, entry.lease.retain());
 					yield source;
 				}
 				yield* session.captures;
 			},
 			release: () => {
 				released = true;
-				for (const entry of leases) session.unpin(entry);
+				for (const [entry, release] of leases) session.unpin(entry, release);
 				leases.clear();
 				this.trim();
 			},
@@ -672,7 +663,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 	private rebuild(entry: Entry<Output>, call: ExecutionCall, key: ActionKey) {
 		const scope = new SharedAbortScope();
 		const inputs = this.borrow(entry);
-		entry.pins++;
+		const releasePin = entry.lease.retain();
 		const task = createPromotableTask(() => reconstruct(candidateBranch(entry)!, {
 			action: key, args: call.input, callID: call.id ?? key.hash, signal: scope.signal, inputs: inputs.lookup,
 		}));
@@ -684,7 +675,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 				if (view.ok) this.releaseView(view.resource);
 			}).finally(() => {
 				inputs.release();
-				this.unpin(entry);
+				this.unpin(entry, releasePin);
 				this.trim();
 			}));
 		}, { once: true });
@@ -755,20 +746,29 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		route: SpeculativeExecutionRoute,
 		id = this.nextID(),
 	): Entry<Output> {
-		return {
+		const lease = new ComputationLease();
+		const entry: Entry<Output> = {
 			call,
 			id,
 			key,
 			route,
 			controller: new AbortController(),
 			completion: Promise.withResolvers<Outcome<Output>>(),
+			lease,
 			handles: new Set(),
-			pins: 0,
 			memberships: new Set(),
 			recency: 0,
-			externalRefs: 0,
 			estimatedBytes: 0,
 		};
+		lease.onIdle(() => {
+			if (entry.forkRetirement) this.retireCheckpoint(entry);
+			if (phase(entry) === "adopted") {
+				void this.disposeBranch(entry);
+				return;
+			}
+			this.releaseUnreferenced(entry);
+		});
+		return entry;
 	}
 	private retain(entry: Entry<Output>, branch: WorldBranch<Output>, execution: TimelineInterval) {
 		const limits = this.limits();
@@ -863,24 +863,23 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		}
 		if (abortAll) {
 			for (const entry of [...this.running]) {
-				if (protectedEntries?.has(entry) || entry.pins) continue;
+				if (protectedEntries?.has(entry) || entry.lease.activeConsumers > 0) continue;
 				entry.controller.abort();
 			}
 		}
 	}
-	private run(entry: Entry<Output>, parent: Entry<Output> | undefined, detached: boolean, capacity: AbortSignal): Promise<void> {
+	private run(
+		entry: Entry<Output>,
+		parent: { readonly entry: Entry<Output>; readonly release: () => void } | undefined,
+		detached: boolean,
+		capacity: AbortSignal,
+	): Promise<void> {
 		return withPromotablePriority(async (join) => {
 			entry.join = join;
 			const { call, key, route, id, controller } = entry;
 			const started = performance.now();
 			const inputs = this.borrow(entry);
 			let branch: WorldBranch<Output> | undefined;
-			let stopWatch: (() => void) | void;
-			const endObservation = () => {
-				entry.actorWaitWatch = undefined;
-				stopWatch?.();
-				stopWatch = undefined;
-			};
 			try {
 				const acquireExecution = (changed?: AbortSignal) => this.acquireExecution(entry, detached, capacity, changed);
 				if (!route.reserveOnMiss) await acquireExecution();
@@ -896,6 +895,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 							{
 								acquireExecution,
 								lifetimeSignal: this.controller.signal,
+								lease: entry.lease,
 								inputs: !parent ? inputs.lookup : undefined,
 								onInputSource: (source) => {
 									entry.inputSource = source;
@@ -909,7 +909,6 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 									if (!entry.fulfilled && outputs?.length) void Promise.allSettled(outputs).then(() => this.fulfilled(entry));
 									else entry.fulfilled = true;
 									if (entry.fulfilled || options?.transient) this.dropFromPool(entry);
-									endObservation();
 									settle(entry, {
 										status: "failed",
 										cause: Object.freeze(cause("freshness", "process_provenance_indeterminate", reason)),
@@ -919,31 +918,14 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 										this.rememberRejection(key.key, id, reason, outputs ? undefined : route.fingerprint);
 									this.releaseUnreferenced(entry);
 								},
-								onActorWait: (watch) => {
-									if (controller.signal.aborted || entry.outcome) return;
-									endObservation();
-									entry.actorWaitWatch = watch;
-									if (route.reuse === "exclusive_branch") stopWatch = watch(controller.signal);
-									for (const notify of entry.waiters ?? []) notify(watch);
-								},
 								onExternalReleased: (released) => {
 									void released.then(() => {
 										if (entry.controller.signal.aborted) this.finishRunning(entry);
 									});
 								},
 								onRetryAfterDelivery: parent ? undefined : () => this.fulfilled(entry),
-								onConsumerRefs: (count) => {
-									entry.externalRefs = count;
-									if (count === 0) this.releaseUnreferenced(entry);
-								},
-								onProcessTiming: (event, at) => {
-									if (event === "started") {
-										entry.processStartedAt = at;
-										entry.processExitedAt = undefined;
-									} else entry.processExitedAt = at;
-								},
 							},
-							parent && candidateBranch(parent),
+							parent && candidateBranch(parent.entry),
 						),
 					(b) => b.computationDependencies ?? [],
 					{ id, source: "speculation" },
@@ -981,13 +963,12 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 				this.remove(entry);
 			} finally {
 				this.finishRunning(entry);
-				endObservation();
 				entry.join = undefined;
 				entry.inputSource = undefined;
 				inputs.release();
 				// Admission transfers this specific version. Adoption may already have relinked entry.parent.
 				if (parent) {
-					await this.unpin(parent);
+					await this.unpin(parent.entry, parent.release);
 					this.trim();
 				}
 			}
@@ -1020,7 +1001,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			if (match.kind === "inputs" && effect !== undefined && effect !== "observation") continue;
 			const rebuild = missing && candidateBranch(entry)?.reconstructionScope === "current_action";
 			if (rebuild && (exhausted?.has(entry) || exhausted?.has(entry.route.fingerprint))) continue;
-			entry.pins++;
+			const releasePin = entry.lease.retain();
 			if (handle && match.kind === "exact") handle.entry = entry;
 			let claimed = false;
 			let releaseView: (() => void) | undefined;
@@ -1061,11 +1042,10 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 						});
 						continue;
 					}
-					// Share publication of a closed process interval. Never wait here for live external work.
+					// Take over exact workspace_mutation branches from registration, and exact root runtime branches once exited/settled.
 					const exclusive = !entry.outcome && entry.route.reuse === "exclusive_branch";
-					const elapsed = processDuration(entry);
-					const joinable = entry.processStartedAt === undefined ? effect === "workspace_mutation"
-						: !inherited && !entry.forkRetirement && elapsed !== undefined;
+					const elapsed = entry.lease.processDurationMs;
+					const joinable = !entry.forkRetirement && (effect === "workspace_mutation" || (!inherited && elapsed !== undefined));
 					if (
 						this.capacityWaiters.has(entry) ||
 						(exclusive && (match.kind !== "exact" || !joinable || timedOut(elapsed))) ||
@@ -1074,7 +1054,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 						skipped?.add(entry);
 						continue;
 					}
-					// Readers already hold a pin. Only a live-workspace commit needs an exclusive claim.
+					// Readers already hold a lease. Only a live-workspace commit needs an exclusive claim.
 					if (entry.route.reuse === "exclusive_branch") {
 						if (entry.committing) continue;
 						entry.committing = true;
@@ -1083,46 +1063,54 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 				}
 				const waitAbort = delivery && !entry.outcome ? new AbortController() : undefined;
 				const waitSignal = waitAbort ? AbortSignal.any([signal, waitAbort.signal]) : signal;
-				let waitStaleReason: string | undefined;
-				let stop: (() => void) | undefined;
-				const subscribe = (watch: WaitWatch) => {
-					if (waitSignal.aborted) return;
-					stop?.();
-					stop = watch(waitSignal, {
-						boost: true,
-						onWaitStale: (reason) => {
-							waitStaleReason ??= reason;
-							waitAbort?.abort();
-						},
-					}) ?? undefined;
+				let consumerTimedOut = false;
+				let budgetTimer: ReturnType<typeof setTimeout> | undefined;
+				const clearBudget = () => {
+					if (budgetTimer !== undefined) {
+						clearTimeout(budgetTimer);
+						budgetTimer = undefined;
+					}
+				};
+				const armBudget = (startedAt: number) => {
+					if (!waitAbort || ceiling === undefined || entry.lease.processExitedAt !== undefined) return;
+					clearBudget();
+					const remainingMs = ceiling - Math.max(0, performance.now() - startedAt);
+					if (remainingMs <= 0) {
+						consumerTimedOut = true;
+						waitAbort.abort();
+						return;
+					}
+					budgetTimer = setTimeout(() => {
+						budgetTimer = undefined;
+						if (entry.lease.processExitedAt !== undefined) return;
+						consumerTimedOut = true;
+						waitAbort.abort();
+					}, remainingMs);
+					budgetTimer.unref?.();
 				};
 				let waiting;
+				const unsubTiming =
+					waitAbort && ceiling !== undefined
+						? entry.lease.onProcessTiming((ev, at) => {
+								if (ev === "started") armBudget(at);
+								else clearBudget();
+							})
+						: undefined;
+				if (waitAbort && entry.lease.processStartedAt !== undefined) armBudget(entry.lease.processStartedAt);
+				const releaseWait = waitAbort ? entry.lease.retain({ boosted: true, signal: waitSignal }) : undefined;
 				try {
-					if (waitAbort) {
-						(entry.waiters ??= new Set()).add(subscribe);
-						if (entry.actorWaitWatch) subscribe(entry.actorWaitWatch);
-					}
 					waiting = await waitForCompletion(
 						entry.join ? entry.join(entry.completion.promise, waitSignal) : entry.completion.promise,
 						waitSignal,
 					);
 				} finally {
-					entry.waiters?.delete(subscribe);
-					stop?.();
+					unsubTiming?.();
+					clearBudget();
+					releaseWait?.();
 				}
-				if (waitAbort?.signal.aborted && !signal.aborted && waitStaleReason) {
+				if (consumerTimedOut && !signal.aborted) {
 					skipped?.add(entry);
-					this.hooks.rejection?.(call, {
-						candidateID: entry.id,
-						match,
-						cause: cause(
-							"freshness",
-							!waitStaleReason.startsWith("top_evidence:")
-								? "process_dependency_changed"
-								: "process_provenance_indeterminate",
-							waitStaleReason,
-						),
-					});
+					timedOut(ceiling);
 					continue;
 				}
 				if (waiting.status !== "completed" || waiting.value.status !== "succeeded" || signal.aborted) {
@@ -1143,7 +1131,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 				}
 				const execution = waiting.value;
 				if (inherited && execution.output.commitBase !== "live" && (entry.parent || entry.forkRetirement)) continue;
-				if (ceiling !== undefined && timedOut(processDuration(entry) ??
+				if (ceiling !== undefined && timedOut(entry.lease.processDurationMs ??
 					Math.max(execution.output.executionMetrics?.reuse?.wholeCommandReusedProcessMs ?? 0,
 						execution.toolExecution.completedAt - execution.toolExecution.startedAt))) continue;
 				const adoptMatched = async () => {
@@ -1221,7 +1209,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 				releaseView?.();
 				if (claimed) entry.committing = false;
 				if (handle?.entry === entry && !entry.handles.has(handle)) handle.entry = undefined;
-				this.unpin(entry, retire);
+				this.unpin(entry, releasePin, retire);
 				this.trim();
 			}
 		}
@@ -1269,12 +1257,12 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		const admission = options.admitSignal ? AbortSignal.any([signal, options.admitSignal]) : signal;
 		let admitted: (() => void) | undefined;
 		const capacity = new AbortController();
-		let pinned: Entry<Output> | undefined;
+		let pinned: { readonly entry: Entry<Output>; readonly release: () => void } | undefined;
 		const releasePinned = async () => {
 			if (!pinned) return;
 			const prior = pinned;
 			pinned = undefined;
-			await this.unpin(prior);
+			await this.unpin(prior.entry, prior.release);
 		};
 		handle.completion = this.lifetime.track(
 			(async (): Promise<RunCompletion<Output>> => {
@@ -1305,12 +1293,11 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 							}
 							base = base.parent;
 						}
-						if (pinned !== base) {
+						if (pinned?.entry !== base) {
 							await releasePinned();
 							if (base) {
 								if (!this.canFork(base)) continue;
-								pinned = base;
-								pinned.pins++;
+								pinned = { entry: base, release: base.lease.retain() };
 								this.pool.recordHit(base);
 							}
 						}
@@ -1497,8 +1484,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			const started = performance.now();
 			const pinned = backend && key ? this.pool.lookup(key, false)
 				.filter(({ entry, match }) => entry.route.backend === backend && match.kind === "exact")
-				.map(({ entry }) => entry) : [];
-			for (const entry of pinned) entry.pins++;
+				.map(({ entry }) => ({ entry, release: entry.lease.retain() })) : [];
 			const opened = key && this.pool.open(key.key);
 			let capture: AuthoritativeResultCapture<Output> | undefined;
 			let pending: Entry<Output> | undefined;
@@ -1543,7 +1529,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 						{ id, source: "actor_result" },
 					);
 					if (backend && call.id) {
-						const hit = await this.backendHit(backend, call.id, pinned, signal);
+						const hit = await this.backendHit(backend, call.id, pinned.map((p) => p.entry), signal);
 						if (hit) return { output, ...hit };
 					}
 					if (backend && effect !== "observation") this.adoptedHandles.clear();
@@ -1589,7 +1575,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					inputs.release();
 				}
 			} finally {
-				for (const entry of pinned) this.unpin(entry);
+				for (const item of pinned) this.unpin(item.entry, item.release);
 				if (pinned.length) this.trim();
 			}
 		}));

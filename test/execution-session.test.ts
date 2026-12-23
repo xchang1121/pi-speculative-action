@@ -845,33 +845,41 @@ test("exclusive_branch skips in-flight unbounded runs without aborting producers
 		fork: async (call, _key, _route, _runID, signal, resources) => {
 			const cmd = (call.input as { command?: string }).command;
 			if (call.tool === "write") {
-				resources.onActorWait?.((_waitSignal, options) => {
-					if (!options?.boost) return;
-					boostEvents.push("start:true");
-					return () => { boostEvents.push("stop"); };
+				const off = resources.lease?.onBoost((boosted) => {
+					boostEvents.push(boosted ? "start:true" : "stop");
 				});
-				await Promise.race([gates.write.wait(), aborted(signal, gates.write)]);
+				try {
+					await Promise.race([gates.write.wait(), aborted(signal, gates.write)]);
+				} finally {
+					off?.();
+				}
 			} else if (cmd === "running") {
-				resources.onActorWait?.((_waitSignal, options) => {
-					if (!options?.boost) return;
-					boostEvents.push("bash:start");
-					return () => { boostEvents.push("bash:stop"); };
+				const off = resources.lease?.onBoost((boosted) => {
+					boostEvents.push(boosted ? "bash:start" : "bash:stop");
 				});
-				await Promise.race([gates.running.wait(), aborted(signal, gates.running)]);
+				try {
+					await Promise.race([gates.running.wait(), aborted(signal, gates.running)]);
+				} finally {
+					off?.();
+				}
 			} else if (cmd === "settled_slow" || cmd === "publishing") {
 				const start = performance.now();
-				resources.onProcessTiming?.("started", start);
-				resources.onProcessTiming?.("exited", start + 2_500);
+				resources.lease?.markProcess("started", start);
+				resources.lease?.markProcess("exited", start + 2_500);
 				if (cmd === "publishing") {
-					resources.onActorWait?.((_, options) => { if (options?.boost) gates.sealing.release(); });
-					await gates.sealing.wait();
+					const off = resources.lease?.onBoost((boosted) => { if (boosted) gates.sealing.release(); });
+					try {
+						await gates.sealing.wait();
+					} finally {
+						off?.();
+					}
 				}
 			} else if (cmd === "bad") {
-				resources.onConsumerRefs?.(1);
+				const release = resources.lease?.retain() ?? (() => {});
 				runningBad.resolve({
 					signal,
 					invalidate: () => resources.onUnadoptable?.("mutable_host_input"),
-					release: () => resources.onConsumerRefs?.(0),
+					release,
 				});
 				await Promise.race([gates.unadopt.wait(), aborted(signal, gates.unadopt)]);
 			} else if (cmd === "transient_lock") {
@@ -893,7 +901,7 @@ test("exclusive_branch skips in-flight unbounded runs without aborting producers
 		rejection: (_call, r) => { rejections.push(r.cause.code); },
 	});
 	try {
-		// Unsettled unbounded exclusive_branch is not waited on by Actor, stays alive for peers/settlement, and is not destroyed.
+		// Live unbounded exclusive_branch is not waited on by Actor before process exit, stays alive for peers, and is not destroyed.
 		const runCall: ExecutionCall = { tool: "bash", input: { command: "running" } };
 		const h1 = session.speculate(runCall);
 		await gates.running.entered;
@@ -902,6 +910,7 @@ test("exclusive_branch skips in-flight unbounded runs without aborting producers
 		gates.running.release();
 		expect(await h1.completion).toMatchObject({ status: "completed", output: "spec" });
 		expect(await h1Peer.completion).toMatchObject({ status: "completed", output: "spec", served: true });
+		expect(boostEvents).toEqual([]);
 
 		// Settled exclusive_branch is adopted immediately from cache, while sealed timeout budget is still enforced.
 		const settledCall: ExecutionCall = { tool: "bash", input: { command: "settled" } };

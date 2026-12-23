@@ -40,7 +40,6 @@ async function chainWorld(files: readonly (readonly [string, string])[], loops: 
 			{
 				candidateLimit: 4,
 				maxConcurrentActions: 4,
-				prepareObservedOperations: true,
 				patternAware: { enabled: false },
 				selfSpeculation: { enabled: true, forkEnabled: true, forkActionEnabled: true, forkTransport: "sidecar" },
 			},

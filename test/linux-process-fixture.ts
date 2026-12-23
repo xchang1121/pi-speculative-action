@@ -35,7 +35,7 @@ import {
 } from "../src/pattern-aware.ts";
 import type { SpeculativeActionEvent } from "../src/settlement.ts";
 import { testModel } from "./model.ts";
-import type { ExecutionResourceContext, ExecutionScope, WorldCheckpoint } from "../src/execution-world.ts";
+import { ComputationLease, type ExecutionScope, type WorldCheckpoint } from "../src/execution-world.ts";
 import { resolveSpeculativeConfig, withSpeculativeConfig } from "../src/config-schema.ts";
 
 export const processFixtureConfig = resolveSpeculativeConfig({
@@ -344,7 +344,7 @@ export async function createLinuxProcessBenchmark(
 				options: {
 					readonly namespace?: string;
 					readonly executionScope?: ExecutionScope;
-					readonly onProcessTiming?: ExecutionResourceContext["onProcessTiming"];
+					readonly onProcessTiming?: (event: "started" | "exited", timestampMs: number) => void;
 					readonly signal?: AbortSignal;
 					readonly parentCheckpoint?: WorldCheckpoint;
 				} = {},
@@ -362,6 +362,8 @@ export async function createLinuxProcessBenchmark(
 					},
 				);
 				if (!action) throw new Error("Pi Bash action could not be keyed");
+				const lease = options.onProcessTiming ? new ComputationLease() : undefined;
+				if (lease && options.onProcessTiming) lease.onProcessTiming(options.onProcessTiming);
 				const branch = await world.speculation.execute({
 					cwd: workspace,
 					tool,
@@ -371,7 +373,7 @@ export async function createLinuxProcessBenchmark(
 					callID: `bench-${++calls}`,
 					signal: options.signal ?? new AbortController().signal,
 					parentCheckpoint: options.parentCheckpoint,
-					onProcessTiming: options.onProcessTiming,
+					lease,
 					executionScope: options.executionScope ?? {
 						sessionID: "benchmark",
 						turnID: "benchmark",

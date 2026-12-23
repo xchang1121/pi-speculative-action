@@ -85,7 +85,7 @@ processTest.for([false, true])("adopts compiled work once and rejects changed so
 	await f.tool.execute("oracle", { command });
 	const expected = await readFile(path.join(f.workspace, "unit.o"));
 	await f.prepare();
-	const h = patternProcessHost(f, "compile", { patternAware: { enabled: false }, prepareObservedOperations: false }, {});
+	const h = patternProcessHost(f, "compile", { patternAware: { enabled: false } }, {});
 	await using _host = onExit(() => h.host.dispose());
 	await h.start("actor");
 	const call = h.call("actor", command);

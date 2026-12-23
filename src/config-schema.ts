@@ -135,7 +135,6 @@ export const DEFAULT_SPECULATIVE_CONFIG = deepFreeze({
 		maxRequestBytes: 4 * 1024 * 1024,
 		maxCaptureBytes: 512 * 1024 * 1024,
 		maxCapturedOutputBytes: 128 * 1024 * 1024,
-		learnedLaunches: 64,
 		diagnosticReasons: 4,
 	},
 	filesystem: {
@@ -220,7 +219,6 @@ export const DEFAULT_SPECULATIVE_CONFIG = deepFreeze({
 		enabled: false,
 		reuseEnabled: true,
 		drafterEnabled: true,
-		prepareObservedOperations: false,
 		candidateLimit: 1,
 		maxConcurrentActions: 8,
 		completedProcesses: 64,

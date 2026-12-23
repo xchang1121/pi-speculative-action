@@ -101,7 +101,6 @@ const { values } = parseArgs({
 		"self-speculation-max-draft-tokens": { type: "string" },
 		"replay-accepted-taints": { type: "string" },
 		"sandbox-driver": { type: "string" },
-		"prepare-observed-operations": { type: "boolean", default: false },
 		"prepare-only": { type: "boolean", default: false },
 		"prepared-run": { type: "string" },
 		"keep-session": { type: "boolean", default: false },
@@ -145,7 +144,6 @@ const options = {
 	...(values["pattern-state"] ? { patternState: path.resolve(values["pattern-state"]) } : {}),
 	drafterEnabled: !(values["drafter-disabled"] ?? false),
 	speculationEnabled: !values["speculation-disabled"],
-	prepareObservedOperations: values["prepare-observed-operations"] ?? false,
 	patternAware: values["pattern-aware"] ?? false,
 	selfSpeculation: values["self-speculation"] ?? false,
 	selfSpeculationTransport:
@@ -269,7 +267,6 @@ async function runTask(task: PreparedTask, input: BenchmarkOptions, implementati
 			...Object.fromEntries(numericNames.map((name) => [name, input[name]])),
 			enabled: input.speculationEnabled,
 			drafterEnabled: input.drafterEnabled,
-			prepareObservedOperations: input.prepareObservedOperations,
 			predictionTimeoutMs: input.timeoutMs,
 			patternAware: { enabled: input.patternAware },
 			...(input.selfSpeculation

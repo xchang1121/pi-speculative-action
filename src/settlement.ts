@@ -180,13 +180,12 @@ export function zeroValidationMetrics(mode: ValidationMetrics["mode"] = "exact")
 }
 type TurnIdentity<SessionID> = Pick<TurnInput<SessionID>, "sessionID" | "turnID">;
 export interface SpeculativeActionSettings {
-	/** Enable speculative production, including call predictions and observed-operation preparation. */
+	/** Enable speculative production. */
 	readonly enabled: boolean;
 	/** Cache and adopt reusable work. Omitted defaults to true; observation and learning stay active. */
 	readonly reuseEnabled?: boolean;
 	/** Optional prediction scope; omitted means all registered tools. Never a reuse or permission boundary. */
 	readonly tools?: readonly string[];
-	readonly prepareObservedOperations?: boolean;
 	readonly drafterEnabled?: boolean;
 	readonly candidateLimit?: number;
 	readonly maxConcurrentActions?: number;

@@ -314,7 +314,6 @@ export function normalizeSpeculativeAgentSettings(input: SpeculativeAgentSetting
 		enabled: booleanOr(input.enabled, defaults.enabled),
 		reuseEnabled: booleanOr(input.reuseEnabled, defaults.reuseEnabled),
 		drafterEnabled: booleanOr(input.drafterEnabled, defaults.drafterEnabled),
-		prepareObservedOperations: booleanOr(input.prepareObservedOperations, defaults.prepareObservedOperations),
 		...(input.tools === undefined
 			? {}
 			: {
@@ -735,10 +734,9 @@ function assembleAgentExecutionHost(
 		readonly sequence: number;
 		readonly previews: Map<string | symbol, PreviewEntry>;
 		readonly launchedCallIDs: Set<string>;
-		readonly launchedActions: ActionKey[];
 		previewBatch?: AbortController;
 		readonly actualObservations: (readonly [string, string] | undefined)[];
-		finalizedOutputs?: readonly ActionKey[];
+		outputFinalized?: boolean;
 		lastActor?: AgentRuntimeEvents["actor_materialized"]["identity"];
 	};
 	const calls = new WeakMap<ExecutionCall, CallRecord>();
@@ -919,12 +917,11 @@ function assembleAgentExecutionHost(
 				native: async (call, action, signal, resources, dependencies) => {
 					const state = calls.get(call)!;
 					state.occurrence?.admit.abort();
-					const onLaunched = action && local ? () => {
-						if (signal.aborted) return;
+					if (action && local && !signal.aborted) {
 						if (state.occurrence?.runID) local.fulfill(state.occurrence.runID, action);
 						const horizon = turns.get(state.turnID)?.sequence ?? decision;
 						for (const p of predictions.values()) consume(p, action, call, horizon);
-					} : undefined;
+					}
 					const { tool, turnID, binding, executor } = state;
 					const scope = { sessionID, turnID, callID: call.id };
 					const operation: AgentToolOperation = {
@@ -956,7 +953,7 @@ function assembleAgentExecutionHost(
 										if (steps) observedSteps.push(...steps);
 									},
 									resources.inputs,
-									{ cwd: options.cwd, signal, reuseEnabled: currentSettings.reuseEnabled, acceptOperationScope, onLaunched },
+									{ cwd: options.cwd, signal, reuseEnabled: currentSettings.reuseEnabled, acceptOperationScope },
 								),
 							{
 								computationDependencies: () => observedSteps,
@@ -1150,10 +1147,12 @@ function assembleAgentExecutionHost(
 				const activeSignal = crossTurn
 					? windows.get(sequenceAtStart + horizon - 1)?.requests.signal ?? continuationSignal
 					: signal;
+				const finalizedRoot = () => !preview && Boolean(activeTurn?.outputFinalized) && horizon === 0 && !opts.after;
 				if (
 					closed ||
 					lifetime.aborted || activeSignal.aborted ||
 					opts.signal?.aborted ||
+					finalizedRoot() ||
 					(!preview && (!settings.enabled || (settings.tools && !settings.tools.includes(prediction.tool))))
 				)
 					return;
@@ -1163,14 +1162,7 @@ function assembleAgentExecutionHost(
 				if (args === undefined) return;
 				const binding = await resolveBinding(tool.name, args, data.schemaHashes[tool.name], tool);
 				const key = binding.action;
-				if (!key || closed || lifetime.aborted || activeSignal.aborted || opts.signal?.aborted) return;
-				const finalized = activeTurn.finalizedOutputs;
-				if (!preview && finalized && (prediction.horizon ?? 0) === 0 && !opts.after) {
-					const finalizedMatches = finalized.filter((action) => actionKeyMatch(key, action)).length;
-					if (finalizedMatches === 0) return;
-					const launchedMatches = activeTurn.launchedActions.filter((action) => actionKeyMatch(key, action)).length;
-					if (launchedMatches >= finalizedMatches) return;
-				}
+				if (!key || closed || lifetime.aborted || activeSignal.aborted || opts.signal?.aborted || finalizedRoot()) return;
 				const call: ExecutionCall = { tool: tool.name, input: asRecord(args) ?? {}, id: prediction.id };
 				calls.set(call, { tool, turnID, binding, prediction, rejections: [] });
 				const effect = actionSemantics.effect(key) ?? "unbounded";
@@ -1307,7 +1299,6 @@ function assembleAgentExecutionHost(
 			sequence: sequenceAtStart,
 			previews: new Map(),
 			launchedCallIDs: new Set(),
-			launchedActions: [],
 			actualObservations: [],
 		};
 		turns.set(turnID, activeTurn);
@@ -1456,8 +1447,7 @@ function assembleAgentExecutionHost(
 				const state: CallRecord = { binding, tool, turnID, tools: input.tools, executor, rejections: [], occurrence };
 				calls.set(call, state);
 				const action = binding.action;
-				if (action) {
-					activeTurn?.launchedActions.push(action);
+				if (action)
 					void subscriptions.publish("actor_materialized", {
 						sessionID,
 						turnID,
@@ -1466,7 +1456,6 @@ function assembleAgentExecutionHost(
 						tool: call.tool,
 						input: action.input,
 					});
-				}
 				const actorEffect = action && actionSemantics.effect(action);
 				const isUnboundedActor = !options.exclusiveExecutionWorlds && actorEffect === "unbounded";
 				let executed: Awaited<ReturnType<typeof session.execute>> | undefined;
@@ -1618,6 +1607,7 @@ function assembleAgentExecutionHost(
 			if (closed) return;
 			const activeTurn = turns.get(turnID);
 			if (!activeTurn) return;
+			activeTurn.outputFinalized = true;
 			const data = catalog(tools);
 			const finalizedActions: ActionKey[] = [];
 			for (const call of toolCalls) {
@@ -1630,7 +1620,6 @@ function assembleAgentExecutionHost(
 				);
 				if (binding?.action) finalizedActions.push(binding.action);
 			}
-			activeTurn.finalizedOutputs = finalizedActions;
 			const turnSeq = activeTurn.sequence;
 			closeContinuations(turnSeq);
 			for (const [id, p] of predictions) {

@@ -713,12 +713,109 @@ export interface ExecutionOperationAdoption {
 export class ExecutionRetired extends DOMException {
 	constructor() { super("Execution retired", "AbortError"); }
 }
+/** Shared computation lifecycle lease unifying upper cache consumers and lower execution resources. */
+export class ComputationLease {
+	private consumers = 0;
+	private boosted = 0;
+	private startedAt?: number;
+	private exitedAt?: number;
+	private readonly idleListeners = new Set<() => void>();
+	private readonly boostListeners = new Set<(boosted: boolean) => void>();
+	private readonly waitListeners = new Set<(signal: AbortSignal, boosted: boolean) => (() => void) | void>();
+	private readonly timingListeners = new Set<(event: "started" | "exited", at: number) => void>();
+	private readonly activeWaits = new Set<{
+		readonly signal: AbortSignal;
+		readonly boosted: boolean;
+		readonly stops: Map<object, () => void>;
+	}>();
+	get activeConsumers(): number { return this.consumers; }
+	get isBoosted(): boolean { return this.boosted > 0; }
+	get processStartedAt(): number | undefined { return this.startedAt; }
+	get processExitedAt(): number | undefined { return this.exitedAt; }
+	get processDurationMs(): number | undefined {
+		return this.startedAt !== undefined && this.exitedAt !== undefined
+			? Math.max(0, this.exitedAt - this.startedAt)
+			: undefined;
+	}
+	liveProcessElapsedMs(now = performance.now()): number | undefined {
+		return this.processDurationMs ?? (this.startedAt !== undefined ? Math.max(0, now - this.startedAt) : undefined);
+	}
+	retain(options?: { readonly boosted?: boolean; readonly signal?: AbortSignal }): () => void {
+		const boost = options?.boosted === true;
+		const signal = options?.signal;
+		const wasBoosted = this.boosted > 0;
+		this.consumers++;
+		if (boost) this.boosted++;
+		if (!wasBoosted && this.boosted > 0) for (const fn of [...this.boostListeners]) fn(true);
+		let waitEntry: { readonly signal: AbortSignal; readonly boosted: boolean; readonly stops: Map<object, () => void> } | undefined;
+		if (signal && !signal.aborted) {
+			waitEntry = { signal, boosted: boost, stops: new Map() };
+			this.activeWaits.add(waitEntry);
+			for (const fn of [...this.waitListeners]) {
+				const stop = fn(signal, boost);
+				if (stop) waitEntry.stops.set(fn, stop);
+			}
+		}
+		let released = false;
+		return () => {
+			if (released) return;
+			released = true;
+			if (waitEntry) {
+				this.activeWaits.delete(waitEntry);
+				for (const stop of waitEntry.stops.values()) stop();
+				waitEntry.stops.clear();
+			}
+			const prevBoosted = this.boosted > 0;
+			this.consumers = Math.max(0, this.consumers - 1);
+			if (boost) this.boosted = Math.max(0, this.boosted - 1);
+			if (prevBoosted && this.boosted === 0) for (const fn of [...this.boostListeners]) fn(false);
+			if (this.consumers === 0) for (const fn of [...this.idleListeners]) fn();
+		};
+	}
+	onIdle(fn: () => void): () => void {
+		this.idleListeners.add(fn);
+		return () => this.idleListeners.delete(fn);
+	}
+	onBoost(fn: (boosted: boolean) => void): () => void {
+		this.boostListeners.add(fn);
+		if (this.boosted > 0) fn(true);
+		return () => {
+			if (this.boostListeners.delete(fn) && this.boosted > 0) fn(false);
+		};
+	}
+	onWait(fn: (signal: AbortSignal, boosted: boolean) => (() => void) | void): () => void {
+		this.waitListeners.add(fn);
+		for (const wait of this.activeWaits) {
+			if (wait.signal.aborted) continue;
+			const stop = fn(wait.signal, wait.boosted);
+			if (stop) wait.stops.set(fn, stop);
+		}
+		return () => {
+			if (!this.waitListeners.delete(fn)) return;
+			for (const wait of this.activeWaits) {
+				const stop = wait.stops.get(fn);
+				if (stop) { wait.stops.delete(fn); stop(); }
+			}
+		};
+	}
+	markProcess(event: "started" | "exited", at = performance.now()): void {
+		if (event === "started") { this.startedAt = at; this.exitedAt = undefined; }
+		else this.exitedAt = at;
+		for (const fn of [...this.timingListeners]) fn(event, at);
+	}
+	onProcessTiming(fn: (event: "started" | "exited", at: number) => void): () => void {
+		this.timingListeners.add(fn);
+		return () => this.timingListeners.delete(fn);
+	}
+}
 /** Backend resources remain scoped and revocable; discovery alone grants no adoption authority. */
 export interface ExecutionResourceContext {
 	/** Reserve new execution only on a miss. A cache change interrupts the wait and requires a fresh lookup. */
 	readonly acquireExecution?: (changed?: AbortSignal) => Promise<void>;
 	/** The cache can close after it has retired this request and detached already-completed work. */
 	readonly lifetimeSignal?: AbortSignal;
+	/** Unified consumer, priority-boost, wait-probe, and OS-process timing lease owned by the cache entry. */
+	readonly lease?: ComputationLease;
 	readonly inputs?: (path?: string) => Iterable<object>;
 	readonly onInputSource?: (source: object) => void;
 	readonly onOperationAdopted?: (adoption: ExecutionOperationAdoption) => void;
@@ -729,21 +826,10 @@ export interface ExecutionResourceContext {
 		reason: string,
 		options?: { readonly pendingOutputs?: readonly Promise<void>[]; readonly transient?: boolean },
 	) => void;
-	/** Optional lifecycle hook: register a watcher activated while an Actor is waiting to adopt this run. */
-	readonly onActorWait?: (
-		watch: (
-			signal: AbortSignal,
-			options?: { readonly boost?: boolean; readonly onWaitStale?: (reason: string) => void },
-		) => (() => void) | void,
-	) => void;
 	/** Optional lifecycle hook: resolves once an aborted execution domain is confirmed empty of live processes. */
 	readonly onExternalReleased?: (released: Promise<void>) => void;
 	/** Another execution served this request. */
 	readonly onRetryAfterDelivery?: () => void;
-	/** Optional lifecycle hook: reports active external sub-computation consumer count on this branch. */
-	readonly onConsumerRefs?: (count: number) => void;
-	/** Optional lifecycle hook: reports actual OS process start and exit timestamps (excluding sealing). */
-	readonly onProcessTiming?: (event: "started" | "exited", timestampMs: number) => void;
 }
 /** Input-only owners omit output and can serve proven queries, never the source action's result or effects. */
 export type WorldOutput<Output> =
@@ -966,7 +1052,6 @@ interface ExecutionWorldLifecycle<Context, Output, ObservationContext> {
 			readonly scope: ExecutionScope;
 			readonly inputs?: ExecutionResourceContext["inputs"];
 			readonly acceptOperationScope?: ExecutionResourceContext["acceptOperationScope"];
-			readonly onLaunched?: () => void;
 			readonly cwd?: string;
 			readonly signal?: AbortSignal;
 			readonly enabled?: boolean;
@@ -1197,7 +1282,6 @@ export class ExecutionWorldRouter<Context, Output, ObservationContext = Context>
 			readonly cwd: string;
 			readonly signal?: AbortSignal;
 			readonly acceptOperationScope?: ExecutionResourceContext["acceptOperationScope"];
-			readonly onLaunched?: () => void;
 			readonly reuseEnabled?: boolean;
 		},
 	): Promise<Value> {

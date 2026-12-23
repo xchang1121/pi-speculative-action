@@ -291,7 +291,7 @@ struct {
 } stat_projections SEC(".maps");
 struct {
   __uint(type, BPF_MAP_TYPE_HASH);
-  __uint(max_entries, PI_DOMAIN_LIMIT * 8);
+  __uint(max_entries, PI_DOMAIN_LIMIT * 16);
   __uint(map_flags, BPF_F_NO_PREALLOC);
   __type(key, struct pi_dev_proj_key);
   __type(value, __u64);
@@ -2033,6 +2033,18 @@ SEC("fentry/security_file_ioctl_compat")
 int ioctl_compat(unsigned long long *args) {
   return ioctl_watch(args);
 }
+static __always_inline void record_shared_inode_if_owned(struct file *file) {
+  struct inode *inode = file ? BPF_CORE_READ(file, f_inode) : 0;
+  __u64 ptr = (__u64)inode;
+  __u64 *rec = ptr ? bpf_map_lookup_elem(&owned_inodes, &ptr) : 0;
+  if (!rec)
+    return;
+  __u64 map_owner = 0;
+  if (metadata_state(&map_owner) && *rec == map_owner)
+    record_domain_shared_inode(map_owner, ptr);
+  else
+    revoke_owned_inode(inode, 0);
+}
 SEC("fentry/security_mmap_file") int map_file(unsigned long long *args) {
   unsigned count = bpf_get_func_arg_cnt(args);
   __u64 protection = 0;
@@ -2044,20 +2056,20 @@ SEC("fentry/security_mmap_file") int map_file(unsigned long long *args) {
       __sync_fetch_and_or(&clock->lost, 256);
     return 0;
   }
-  if (flags & LINUX_MAP_SHARED) {
-    struct file *file = (void *)args[0];
-    struct inode *inode = file ? BPF_CORE_READ(file, f_inode) : 0;
-    __u64 ptr = (__u64)inode;
-    __u64 *rec = ptr ? bpf_map_lookup_elem(&owned_inodes, &ptr) : 0;
-    if (rec) {
-      __u64 map_owner = 0;
-      if (metadata_state(&map_owner) && *rec == map_owner)
-        record_domain_shared_inode(map_owner, ptr);
-      else
-        revoke_owned_inode(inode, 0);
-    }
-  }
+  if (flags & LINUX_MAP_SHARED)
+    record_shared_inode_if_owned((void *)args[0]);
   return (protection & LINUX_PROT_WRITE) && (flags & LINUX_MAP_SHARED) ? file_watch((void *)args[0], 4) : 0;
+}
+/* OverlayFS swaps vma->vm_file to the upper backing file inside backing_file_mmap
+ * without re-invoking security_mmap_file, so track backing inodes here for futex proof. */
+SEC("fentry/backing_file_mmap") int map_backing_file(unsigned long long *args) {
+  struct vm_area_struct *vma = (void *)args[1];
+  unsigned long vm_flags = vma ? BPF_CORE_READ(vma, vm_flags) : 0;
+  if (!(vm_flags & 8 /* VM_SHARED */))
+    return 0;
+  struct file *file = (void *)args[0];
+  record_shared_inode_if_owned(file);
+  return (vm_flags & 2 /* VM_WRITE */) ? file_watch(file, 4) : 0;
 }
 SEC("fentry/security_file_mprotect")
 int protect_file(unsigned long long *args) {
@@ -2443,6 +2455,7 @@ char LICENSE[] SEC("license") = "GPL";
 
 #else
 #include <bpf/bpf.h>
+#include <bpf/btf.h>
 #include <bpf/libbpf.h>
 #include <dirent.h>
 #include <errno.h>
@@ -2523,6 +2536,9 @@ char LICENSE[] SEC("license") = "GPL";
 #ifndef MOUNT_ATTR_NOATIME
 #define MOUNT_ATTR_NOATIME 0x00000010
 #endif
+#ifndef MOUNT_ATTR__ATIME
+#define MOUNT_ATTR__ATIME 0x00000070
+#endif
 #ifndef XFS_SUPER_MAGIC
 #define XFS_SUPER_MAGIC 0x58465342
 #endif
@@ -2545,6 +2561,7 @@ struct pi_mount_attr {
 #ifndef PI_DOMAIN_SERVER_BACKLOG
 #define PI_DOMAIN_SERVER_BACKLOG 128
 #endif
+#define PI_NS_MAX_OVERLAYS 8
 
 struct domain {
   uint64_t id;
@@ -2568,7 +2585,7 @@ struct domain {
   struct pi_dev_proj_key *dev_proj_keys;
   size_t dev_proj_count;
   size_t dev_proj_cap;
-  char ns_work_roots[4][PATH_MAX];
+  char ns_work_roots[PI_NS_MAX_OVERLAYS][PATH_MAX];
   unsigned ns_work_count;
   struct pi_domain_inode watched_roots[PI_DOMAIN_ROOTS];
   unsigned watched_root_count;
@@ -3196,7 +3213,7 @@ static void record_ns_work_root(struct domain *group, const char *work) {
   for (unsigned i = 0; i < group->ns_work_count; i++)
     if (!strcmp(group->ns_work_roots[i], work))
       return;
-  if (group->ns_work_count < 4)
+  if (group->ns_work_count < PI_NS_MAX_OVERLAYS)
     snprintf(group->ns_work_roots[group->ns_work_count++], PATH_MAX, "%s", work);
 }
 
@@ -3493,7 +3510,10 @@ static int open_tree_ro(const char *path) {
   int fd = (int)syscall(SYS_open_tree, AT_FDCWD, path, OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC);
   if (fd < 0)
     return -errno;
-  struct pi_mount_attr attr = {.attr_set = MOUNT_ATTR_RDONLY};
+  struct pi_mount_attr attr = {
+      .attr_set = MOUNT_ATTR_RDONLY | MOUNT_ATTR_NOATIME,
+      .attr_clr = MOUNT_ATTR__ATIME,
+  };
   if (syscall(SYS_mount_setattr, fd, "", AT_EMPTY_PATH, &attr, sizeof(attr)) < 0) {
     int err = errno ? errno : EINVAL;
     close(fd);
@@ -3523,8 +3543,8 @@ struct ns_overlay_spec {
 struct ns_helper_report {
   int err;
   unsigned ovl_count;
-  struct stat ovl_root[4];
-  uint64_t ovl_lower_dev[4];
+  struct stat ovl_root[PI_NS_MAX_OVERLAYS];
+  uint64_t ovl_lower_dev[PI_NS_MAX_OVERLAYS];
 };
 
 static int prepare_ns_overlay(struct domain *group, struct ns_overlay_spec *s,
@@ -3548,6 +3568,119 @@ static int prepare_ns_overlay(struct domain *group, struct ns_overlay_spec *s,
   }
   record_ns_work_root(group, s->work);
   return 0;
+}
+
+static int add_ns_overlay(struct domain *group, struct ns_overlay_spec *ovls, unsigned *ovl_count,
+                          const char *lower, const struct stat *lower_stat,
+                          const char *upper_base, const char *upper,
+                          const char *work_base, const char *work,
+                          uid_t uid, gid_t gid) {
+  if (*ovl_count >= PI_NS_MAX_OVERLAYS)
+    return ENOSPC;
+  int err = prepare_ns_overlay(group, &ovls[*ovl_count], lower, lower_stat,
+                               upper_base, upper, work_base, work, uid, gid);
+  if (err)
+    return err;
+  struct stat st_up;
+  if (!lstat(upper, &st_up) && (st_up.st_mode & 07777) != (lower_stat->st_mode & 07777))
+    (void)chmod(upper, lower_stat->st_mode & 07777);
+  (*ovl_count)++;
+  return 0;
+}
+
+static void decode_mountinfo_path(const char *src, size_t len, char *dst, size_t dst_size) {
+  size_t out = 0;
+  for (size_t i = 0; i < len && out + 1 < dst_size; i++) {
+    if (src[i] == '\\' && i + 3 < len &&
+        src[i + 1] >= '0' && src[i + 1] <= '7' &&
+        src[i + 2] >= '0' && src[i + 2] <= '7' &&
+        src[i + 3] >= '0' && src[i + 3] <= '7') {
+      dst[out++] = (char)(((src[i + 1] - '0') << 6) | ((src[i + 2] - '0') << 3) | (src[i + 3] - '0'));
+      i += 3;
+    } else {
+      dst[out++] = src[i];
+    }
+  }
+  dst[out] = '\0';
+}
+
+#define PI_NS_MAX_SUBMOUNTS 32
+
+static unsigned collect_overlaid_submounts(const struct ns_overlay_spec *ovls, unsigned ovl_count,
+                                           int git_ovl_idx, const char *shm_alias,
+                                           const char *source_root, const char *sandbox_root,
+                                           const char *private_upper, const char *private_work,
+                                           const char *tmp_stage,
+                                           char out_paths[PI_NS_MAX_SUBMOUNTS][PATH_MAX]) {
+  FILE *fp = fopen("/proc/self/mountinfo", "re");
+  if (!fp)
+    return 0;
+  unsigned count = 0;
+  char line[PATH_MAX * 2];
+  while (fgets(line, sizeof(line), fp) && count < PI_NS_MAX_SUBMOUNTS) {
+    const char *p = line;
+    int field = 0;
+    const char *mp_start = NULL;
+    size_t mp_len = 0;
+    while (*p && *p != '\n') {
+      const char *start = p;
+      while (*p && *p != ' ' && *p != '\n') p++;
+      if (field == 4) {
+        mp_start = start;
+        mp_len = (size_t)(p - start);
+        break;
+      }
+      field++;
+      if (*p == ' ') p++;
+    }
+    if (!mp_start || mp_len == 0)
+      continue;
+    char mp[PATH_MAX];
+    decode_mountinfo_path(mp_start, mp_len, mp, sizeof(mp));
+    if (mp[0] != '/' || strcmp(mp, "/") == 0)
+      continue;
+    int under_ovl = 0;
+    int equals_ovl = (shm_alias[0] && strcmp(mp, shm_alias) == 0);
+    for (unsigned i = 0; i < ovl_count; i++) {
+      if (strcmp(mp, ovls[i].lower) == 0)
+        equals_ovl = 1;
+      if ((int)i != git_ovl_idx && path_is_under(ovls[i].lower, mp) && strcmp(ovls[i].lower, mp) != 0)
+        under_ovl = 1;
+    }
+    if (!under_ovl || equals_ovl)
+      continue;
+    if (path_is_under(source_root, mp) || path_is_under(sandbox_root, mp) ||
+        path_is_under(mp, private_upper) || path_is_under(private_upper, mp) ||
+        path_is_under(mp, private_work) || path_is_under(private_work, mp) ||
+        path_is_under(mp, tmp_stage) || path_is_under(tmp_stage, mp))
+      continue;
+    int dup = 0;
+    for (unsigned i = 0; i < count; i++) {
+      if (strcmp(out_paths[i], mp) == 0) {
+        dup = 1;
+        break;
+      }
+    }
+    if (dup)
+      continue;
+    struct stat st_mp;
+    if (lstat(mp, &st_mp) != 0 || !S_ISDIR(st_mp.st_mode))
+      continue;
+    snprintf(out_paths[count++], PATH_MAX, "%s", mp);
+  }
+  fclose(fp);
+  /* Mount shallower submounts before nested ones. */
+  for (unsigned i = 0; i < count; i++) {
+    for (unsigned j = i + 1; j < count; j++) {
+      if (strlen(out_paths[j]) < strlen(out_paths[i])) {
+        char tmp[PATH_MAX];
+        memcpy(tmp, out_paths[i], PATH_MAX);
+        memcpy(out_paths[i], out_paths[j], PATH_MAX);
+        memcpy(out_paths[j], tmp, PATH_MAX);
+      }
+    }
+  }
+  return count;
 }
 
 static int handle_ns_setup(struct domain *group, struct pi_domain_packet *message,
@@ -3659,27 +3792,46 @@ static int handle_ns_setup(struct domain *group, struct pi_domain_packet *messag
     group->ns_metadata_loaded = 1;
   }
 
-  struct ns_overlay_spec ovls[4];
+  struct ns_overlay_spec ovls[PI_NS_MAX_OVERLAYS];
   unsigned ovl_count = 0;
   int git_ovl_idx = -1;
+  char shm_canon[PATH_MAX];
+  char shm_alias[PATH_MAX];
+  shm_canon[0] = '\0';
+  shm_alias[0] = '\0';
   char up_buf[PATH_MAX], wk_buf[PATH_MAX];
   struct stat st_ovl;
   if (!path_is_under("/tmp", tmp_stage) && !lstat("/tmp", &st_ovl) && S_ISDIR(st_ovl.st_mode)) {
     snprintf(up_buf, sizeof(up_buf), "%s/upper", tmp_stage);
     snprintf(wk_buf, sizeof(wk_buf), "%s/work", tmp_stage);
-    if ((err = prepare_ns_overlay(group, &ovls[ovl_count], "/tmp", &st_ovl, tmp_stage, up_buf,
-                                  tmp_stage, wk_buf, peer->uid, peer->gid)))
+    if ((err = add_ns_overlay(group, ovls, &ovl_count, "/tmp", &st_ovl, tmp_stage, up_buf,
+                              tmp_stage, wk_buf, peer->uid, peer->gid)))
       return err;
-    ovl_count++;
   }
   if (!path_is_under("/var/tmp", private_upper) && !path_is_under("/var/tmp", private_work) &&
       !lstat("/var/tmp", &st_ovl) && S_ISDIR(st_ovl.st_mode)) {
     snprintf(up_buf, sizeof(up_buf), "%s/var/tmp", private_upper);
     snprintf(wk_buf, sizeof(wk_buf), "%s/var_tmp", private_work);
-    if ((err = prepare_ns_overlay(group, &ovls[ovl_count], "/var/tmp", &st_ovl, private_upper,
-                                  up_buf, private_work, wk_buf, peer->uid, peer->gid)))
+    if ((err = add_ns_overlay(group, ovls, &ovl_count, "/var/tmp", &st_ovl, private_upper,
+                              up_buf, private_work, wk_buf, peer->uid, peer->gid)))
       return err;
-    ovl_count++;
+  }
+  if (realpath("/dev/shm", shm_canon) && !lstat(shm_canon, &st_ovl) && S_ISDIR(st_ovl.st_mode) &&
+      !path_is_under("/tmp", shm_canon) && !path_is_under("/var/tmp", shm_canon) &&
+      !path_is_under(shm_canon, private_work) && !path_is_under(private_work, shm_canon)) {
+    snprintf(up_buf, sizeof(up_buf), "%s/shm-upper", private_work);
+    snprintf(wk_buf, sizeof(wk_buf), "%s/shm-work", private_work);
+    if ((err = add_ns_overlay(group, ovls, &ovl_count, shm_canon, &st_ovl, private_work,
+                              up_buf, private_work, wk_buf, peer->uid, peer->gid)))
+      return err;
+    if (strcmp(shm_canon, "/run/shm") != 0) {
+      struct stat st_alias;
+      if (!lstat("/run/shm", &st_alias) && S_ISDIR(st_alias.st_mode) &&
+          st_alias.st_dev == st_ovl.st_dev && st_alias.st_ino == st_ovl.st_ino)
+        snprintf(shm_alias, sizeof(shm_alias), "%s", "/run/shm");
+    }
+  } else {
+    shm_canon[0] = '\0';
   }
   if (home_dir[0] == '/' && strcmp(home_dir, "/") != 0 &&
       !path_is_under("/tmp", home_dir) && !path_is_under("/var/tmp", home_dir) &&
@@ -3687,22 +3839,25 @@ static int handle_ns_setup(struct domain *group, struct pi_domain_packet *messag
       !validate_overlay_dir(home_dir, peer->uid, 1, &st_ovl)) {
     snprintf(up_buf, sizeof(up_buf), "%s%s", private_upper, home_dir);
     snprintf(wk_buf, sizeof(wk_buf), "%s/home", private_work);
-    if ((err = prepare_ns_overlay(group, &ovls[ovl_count], home_dir, &st_ovl, private_upper,
-                                  up_buf, private_work, wk_buf, peer->uid, peer->gid)))
+    if ((err = add_ns_overlay(group, ovls, &ovl_count, home_dir, &st_ovl, private_upper,
+                              up_buf, private_work, wk_buf, peer->uid, peer->gid)))
       return err;
-    ovl_count++;
   }
   if (git_dir[0]) {
     if (path_is_under(git_dir, private_work) || path_is_under(private_work, git_dir))
       return EINVAL;
     snprintf(up_buf, sizeof(up_buf), "%s/git-upper", private_work);
     snprintf(wk_buf, sizeof(wk_buf), "%s/git-work", private_work);
-    if ((err = prepare_ns_overlay(group, &ovls[ovl_count], git_dir, &st_git, private_work,
-                                  up_buf, private_work, wk_buf, peer->uid, peer->gid)))
-      return err;
     git_ovl_idx = (int)ovl_count;
-    ovl_count++;
+    if ((err = add_ns_overlay(group, ovls, &ovl_count, git_dir, &st_git, private_work,
+                              up_buf, private_work, wk_buf, peer->uid, peer->gid)))
+      return err;
   }
+
+  char submounts[PI_NS_MAX_SUBMOUNTS][PATH_MAX];
+  unsigned sub_count = collect_overlaid_submounts(
+      ovls, ovl_count, git_ovl_idx, shm_alias, source_root, sandbox_root,
+      private_upper, private_work, tmp_stage, submounts);
 
   int rpipe[2];
   if (pipe2(rpipe, O_CLOEXEC))
@@ -3717,13 +3872,23 @@ static int handle_ns_setup(struct domain *group, struct pi_domain_packet *messag
   if (helper == 0) {
     close(rpipe[0]);
     struct ns_helper_report rep = {.err = 0, .ovl_count = ovl_count};
-    int ovl_fds[4] = {-1, -1, -1, -1};
+    int ovl_fds[PI_NS_MAX_OVERLAYS];
+    for (unsigned i = 0; i < PI_NS_MAX_OVERLAYS; i++) ovl_fds[i] = -1;
+    int sub_fds[PI_NS_MAX_SUBMOUNTS];
+    for (unsigned i = 0; i < PI_NS_MAX_SUBMOUNTS; i++) sub_fds[i] = -1;
     int ws_fd = -1;
     int sock_fds[8];
     for (int i = 0; i < 8; i++) sock_fds[i] = -1;
     int deny_fds[64];
     for (int i = 0; i < 64; i++) deny_fds[i] = -1;
     int ufd = -1, mfd = -1;
+
+    /* Detach from the caller's mount namespace before mount_setattr on cloned trees
+     * so namespace_change/mount_watch hooks never invalidate concurrent host proofs. */
+    if (unshare(CLONE_NEWNS)) {
+      rep.err = errno;
+      goto child_out;
+    }
 
     for (unsigned i = 0; i < ovl_count; i++) {
       ovl_fds[i] = make_overlay_fd(ovls[i].lower, ovls[i].upper, ovls[i].work);
@@ -3737,6 +3902,13 @@ static int handle_ns_setup(struct domain *group, struct pi_domain_packet *messag
       }
       rep.ovl_lower_dev[i] = probe_overlay_lower_dev(
           ovl_fds[i], ovls[i].lower, ovls[i].lower_stat.st_dev, rep.ovl_root[i].st_dev);
+    }
+    for (unsigned i = 0; i < sub_count; i++) {
+      sub_fds[i] = open_tree_ro(submounts[i]);
+      if (sub_fds[i] < 0 && path_is_under(submounts[i], source_root)) {
+        rep.err = -sub_fds[i];
+        goto child_out;
+      }
     }
     ws_fd = (int)syscall(SYS_open_tree, AT_FDCWD, sandbox_root,
                          OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC | AT_RECURSIVE);
@@ -3783,6 +3955,21 @@ static int handle_ns_setup(struct domain *group, struct pi_domain_packet *messag
                   MOVE_MOUNT_F_EMPTY_PATH) < 0) {
         rep.err = errno;
         goto child_out;
+      }
+    }
+    if (shm_canon[0] && shm_alias[0] && mount(shm_canon, shm_alias, NULL, MS_BIND, NULL) < 0) {
+      rep.err = errno;
+      goto child_out;
+    }
+    for (unsigned i = 0; i < sub_count; i++) {
+      if (sub_fds[i] < 0)
+        continue;
+      if (syscall(SYS_move_mount, sub_fds[i], "", AT_FDCWD, submounts[i],
+                  MOVE_MOUNT_F_EMPTY_PATH) < 0) {
+        if (path_is_under(submounts[i], source_root)) {
+          rep.err = errno;
+          goto child_out;
+        }
       }
     }
     if (syscall(SYS_move_mount, ws_fd, "", AT_FDCWD, source_root,
@@ -4473,6 +4660,16 @@ int main(int argc, char **argv) {
   if (libbpf_get_error(object)) {
     object = NULL;
     goto done;
+  }
+  struct bpf_program *backing_mmap = bpf_object__find_program_by_name(object, "map_backing_file");
+  if (backing_mmap) {
+    struct btf *vmlinux = btf__load_vmlinux_btf();
+    int has_backing = vmlinux && !libbpf_get_error(vmlinux) &&
+                      btf__find_by_name_kind(vmlinux, "backing_file_mmap", BTF_KIND_FUNC) > 0;
+    if (vmlinux && !libbpf_get_error(vmlinux))
+      btf__free(vmlinux);
+    if (!has_backing)
+      bpf_program__set_autoload(backing_mmap, false);
   }
   if (bpf_object__load(object))
     goto done;
