@@ -18,6 +18,7 @@ export function callOccurrence(id: string) {
 }
 export interface GeneratedCall {
 	readonly key: ActionKey;
+	readonly parentRunID?: string;
 	readonly input?: Readonly<Record<string, unknown>>;
 	readonly occurrence?: ReturnType<typeof callOccurrence>;
 	readonly effect: ActionEffect;
@@ -49,10 +50,12 @@ export class ContinuationWindow {
 	readonly requests = new AbortController();
 	private readonly observations = new WeakMap<GeneratedCall, Promise<CompletedCall | undefined>>();
 	private actual?: string | null;
+	private readonly confirmed = Promise.withResolvers<void>();
 	private readonly leases = new Map<string, { key: string; validity: AbortController; refs: number }>();
 
 	confirm(actual?: string) {
 		this.actual = actual ?? null;
+		this.confirmed.resolve();
 		for (const lease of this.leases.values()) if (lease.key !== actual) lease.validity.abort();
 	}
 
@@ -87,8 +90,22 @@ export class ContinuationWindow {
 		if (!calls.every((call) => call !== undefined)) return;
 		const key = stableValueHash(calls.map((c) => [c.key.key, c.observation.key]));
 		if (this.actual !== undefined && this.actual !== key) return;
-		const writer = calls.findLast((c) => c.after);
-		const after = writer?.after ?? parent?.after;
+		// One checkpoint can represent a batch only if every pending write is in its ancestry.
+		const tail = calls.findLast(c => c.after)?.after;
+		if (tail && this.actual === undefined) {
+			let ancestor: string | undefined = tail;
+			for (let i = calls.length - 1; i >= 0; i--) {
+				const call = calls[i]!;
+				if (ancestor === call.run.runID) ancestor = call.parentRunID;
+				else if (call.effect !== "observation" && !call.effectFree) {
+					// A split batch has no complete checkpoint. Resolve against the observed live version.
+					await waitForCompletion(this.confirmed.promise, active);
+					if (active.aborted || this.actual !== key) return;
+					break;
+				}
+			}
+		}
+		const after = this.actual === key ? undefined : tail ?? parent?.after;
 		const id = parent || after ? stableValueHash([parent?.key, key, after]) : key;
 		const support = AbortSignal.any([signal, parent?.refuted, ...calls.map((c) => c.refuted)].filter((s) => s !== undefined));
 		if (support.aborted) return;
@@ -104,7 +121,7 @@ export class ContinuationWindow {
 		const window = this;
 		return {
 			key: id, calls, depth: (parent?.depth ?? 0) + 1, refuted,
-			get after() { return window.actual === key ? undefined : writer?.after ?? parent?.after; },
+			get after() { return window.actual === key ? undefined : tail ?? parent?.after; },
 			signal: AbortSignal.any([this.requests.signal, refuted]),
 		};
 	}

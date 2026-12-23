@@ -1280,7 +1280,7 @@ function assembleAgentExecutionHost(
 					});
 				}
 				return {
-					key,
+					key, parentRunID: after,
 					input: call.input,
 					occurrence: opts.occurrence,
 					run,
