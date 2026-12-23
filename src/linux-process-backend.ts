@@ -2419,7 +2419,7 @@ export class LinuxProcessReuseBackend {
 				withRetainedFilesystemReadView(async () => {
 					await session.lifecycle.drain();
 					try {
-						session.signal.throwIfAborted();
+						session.sealSignal.throwIfAborted();
 						const changes = await this.sealSessionEvidence(session);
 						const { operation } = session.sealing;
 						if (operation && !operation.producer && !session.preparedResults)
@@ -2499,7 +2499,7 @@ export class LinuxProcessReuseBackend {
 							session.task.metrics.requests,
 							{ prototype, preparation },
 						);
-						session.signal.throwIfAborted();
+						session.sealSignal.throwIfAborted();
 						if (result.kind === "executed") session.sealing.operation = invocation;
 						return {
 							output: result.output ?? [],
@@ -2515,7 +2515,7 @@ export class LinuxProcessReuseBackend {
 						if (!retiring) controller.abort(new Error("Linux process session closed"));
 						if (aborted) session.domain.kill();
 						try {
-							if (sealing || (!aborted && boundary)) await seal().catch(() => undefined);
+							if (sealing || (!aborted && boundary) || (retiring && session.sealing.pendingOutlet)) await seal().catch(() => undefined);
 							else {
 								await session.lifecycle.drain();
 								const tx = await session.sealing.transaction?.catch(() => undefined);
@@ -2656,7 +2656,7 @@ export class LinuxProcessReuseBackend {
 		const startExternalReleaseMonitor = () => {
 			if (externalReleaseStarted) return;
 			externalReleaseStarted = true;
-			// Retiring the entry stops its execution. Only cancellation revokes completed child intervals too.
+			// Retirement releases the execution slot. Completed intervals retain their proof until publication.
 			if (!(input.signal?.reason instanceof ExecutionRetired)) controller.abort(input.signal?.reason);
 			const poll = () => {
 				externalReleaseTimer = undefined;
@@ -3697,7 +3697,7 @@ export class LinuxProcessReuseBackend {
 										if (res.subtree) observedSubtree = res.subtree;
 										return res.observation!;
 									})();
-						const sealSignal = AbortSignal.any([domain ? session.sealSignal : session.signal, work.signal]);
+						const sealSignal = AbortSignal.any([session.sealSignal, work.signal]);
 						const yieldSeal = async () => {
 							sealSignal.throwIfAborted();
 							await waitForForegroundDrain(sealSignal);
@@ -3759,9 +3759,10 @@ export class LinuxProcessReuseBackend {
 								.finally(() => {
 									writer!.endedAt = Date.now();
 								});
-							session.signal.throwIfAborted();
-							sealSignal.throwIfAborted();
 						}
+						// A retired execution can finish a normal exit, never a termination caused by reclamation.
+						if (outcome.code === null) session.signal.throwIfAborted();
+						sealSignal.throwIfAborted();
 						if (!domain && outputEndpoints) {
 							completedObservation = verifyProcessOutput(await observe(), outcome.output, outcome.captureComplete !== false);
 							if (completedObservation.complete && completedObservation.output)
@@ -3947,11 +3948,10 @@ export class LinuxProcessReuseBackend {
 								if (
 									!outputOnlyIncomplete &&
 									!earlyBlockingTaints.length &&
-									session.sealing.executions === 1 &&
-									!session.signal.aborted
+									session.sealing.executions === 1
 								) {
 									if (channel && observation.controlledSocketUsed) await channel.validate();
-									if (session.sealing.executions === 1 && !session.signal.aborted) {
+									if (session.sealing.executions === 1 && !sealSignal.aborted) {
 										handoffOwned = false;
 										session.sealing.pendingOutlet = {
 											writer: own,
@@ -4026,8 +4026,7 @@ export class LinuxProcessReuseBackend {
 										replayableInput(session.nestedProducer, observedPrototype, dependencyCertificate, observation, observedProcessMs, exit);
 									const transferable = !!input;
 									const publishable = transferable && !replayedDescendant;
-									const ownsProof = () => !sealSignal.aborted && (!session.signal.aborted || publishable);
-									if (!ownsProof()) throw new Error("aborted");
+									sealSignal.throwIfAborted();
 									const account = (observedAt: number) => {
 										const computation = recordExecutionComputation(
 											session,
@@ -4036,7 +4035,6 @@ export class LinuxProcessReuseBackend {
 											observation.pids,
 											domain.pid, observedAt,
 										);
-										if (session.signal.aborted) return computation;
 										stage = "certificate";
 										// A child can read or race with an outer private file. Its enclosing command can still prove the combined
 										// transaction from its own prestate even when this child, considered alone, could not.
@@ -4081,7 +4079,7 @@ export class LinuxProcessReuseBackend {
 										await this.publishIntervalCertificates([{
 											input, whole: false, output: outcome.output, computation: account,
 											effects: { kind: "proven", workspace: effects, external },
-											task: session.task, signal: session.task.publication, validate: ownsProof,
+											task: session.task, signal: sealSignal,
 											controlledSocket: observation.controlledSocketUsed ? channel : undefined,
 											reservation: { weakKey, work, commandKey, onStage: (next) => { stage = next; } },
 										}]);
@@ -4090,7 +4088,7 @@ export class LinuxProcessReuseBackend {
 										if (channel && observation.controlledSocketUsed) await channel.validate();
 										this.handoffs.complete(weakKey, work);
 									}
-									if (!session.signal.aborted) {
+									if (!sealSignal.aborted) {
 										const { streams: _streams, imageSource: _imageSource, ...invocation } = request;
 										const route = work.computation && await this.restartRoute(domain.context, request, session.scheduling);
 										const binding = route &&
@@ -4153,7 +4151,7 @@ export class LinuxProcessReuseBackend {
 									writes: [{ at: writer.startedAt, opened: true }],
 								};
 								writer.trace =
-									session.signal.aborted || (outlet && work.signal.aborted)
+									(session.signal.aborted && outcome?.code == null) || session.sealSignal.aborted || (outlet && work.signal.aborted)
 										? fallback
 										: await activeTail.read().then(
 												(snapshot): WriterTraceState => ({
@@ -4225,7 +4223,7 @@ export class LinuxProcessReuseBackend {
 		const pendingOutlet = session.sealing.pendingOutlet;
 		session.sealing.pendingOutlet = undefined;
 		try {
-			await waitForForegroundDrain(session.signal);
+			await waitForForegroundDrain(session.sealSignal);
 			session.task.topLevelEvidence = {
 				complete: false,
 				dependencies: [],
@@ -4300,9 +4298,9 @@ export class LinuxProcessReuseBackend {
 					if (input) await this.publishIntervalCertificates([{
 						input, whole: !operation, output: pendingOutlet.output, computation: pendingOutlet.computation,
 						effects: { kind: "proven", workspace: effects, external },
-						task: session.task, signal: session.task.publication, reservation: pendingOutlet,
+						task: session.task, signal: session.sealSignal, reservation: pendingOutlet,
 					}]);
-					if (input && operation) {
+					if (input && operation && !session.sealSignal.aborted) {
 						session.preparedResults++;
 						pendingOutlet.writer.binding = this.handoffs.bind(pendingOutlet.weakKey, pendingOutlet.work, { ...operation, producer });
 					}

@@ -35,7 +35,7 @@ import {
 } from "../src/pattern-aware.ts";
 import type { SpeculativeActionEvent } from "../src/settlement.ts";
 import { testModel } from "./model.ts";
-import type { ExecutionScope, WorldCheckpoint } from "../src/execution-world.ts";
+import type { ExecutionResourceContext, ExecutionScope, WorldCheckpoint } from "../src/execution-world.ts";
 import { resolveSpeculativeConfig, withSpeculativeConfig } from "../src/config-schema.ts";
 
 export const processFixtureConfig = resolveSpeculativeConfig({
@@ -344,6 +344,7 @@ export async function createLinuxProcessBenchmark(
 				options: {
 					readonly namespace?: string;
 					readonly executionScope?: ExecutionScope;
+					readonly onProcessTiming?: ExecutionResourceContext["onProcessTiming"];
 					readonly signal?: AbortSignal;
 					readonly parentCheckpoint?: WorldCheckpoint;
 				} = {},
@@ -370,6 +371,7 @@ export async function createLinuxProcessBenchmark(
 					callID: `bench-${++calls}`,
 					signal: options.signal ?? new AbortController().signal,
 					parentCheckpoint: options.parentCheckpoint,
+					onProcessTiming: options.onProcessTiming,
 					executionScope: options.executionScope ?? {
 						sessionID: "benchmark",
 						turnID: "benchmark",

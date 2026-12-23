@@ -4,6 +4,7 @@ import path from "node:path";
 import { createWriteTool } from "@earendil-works/pi-coding-agent";
 import { expect, vi } from "vitest";
 import { PI_ACTION_SEMANTICS } from "../src/action-semantics.ts";
+import { ExecutionRetired } from "../src/execution-world.ts";
 import { speculativeConfig } from "../src/config-schema.ts";
 import { resolvePiToolInvocation } from "../src/pi-tool-invocation.ts";
 import { WorkspaceSandboxService } from "../src/workspace-sandbox.ts";
@@ -227,6 +228,26 @@ processTest.for(["failure", "timeout", "cancel"])("preserves default Bash failur
 	await h.finish();
 });
 
+processTest("retirement preserves completed intervals without committing their workspace effects", async ({ benchmark }) => {
+	const f = await benchmark("pi-seal-", "thinkfs", {}, os.homedir());
+	await f.write("seed", "input\n");
+	await f.commit("base");
+	await f.prepare();
+	for (const retired of [true, false]) {
+		const command = 'read value < seed; echo "' + String(retired) + ' $value"; echo "$value" > product';
+		const stop = new AbortController();
+		const hits = f.backend.metrics().wholeCommandHits;
+		await expect(f.fork(command, {
+			signal: stop.signal,
+			onProcessTiming: event => { if (event === "exited") stop.abort(retired ? new ExecutionRetired() : new Error("cancel")); },
+		})).rejects.toThrow();
+		await expect(lstat(path.join(f.workspace, "product"))).rejects.toMatchObject({ code: "ENOENT" });
+		const next = await f.fork(command);
+		await using _release = onExit(async () => { await next.dispose(); });
+		expect(textOutput(next.output.result)).toBe(String(retired) + " input\n");
+		expect(f.backend.metrics().wholeCommandHits, f.backend.metrics().lastError).toBe(hits + Number(retired));
+	}
+});
 processTest("nested process reuse observes writes and deletions in the parent mount", async ({ benchmark }) => {
 	const f = await benchmark("pi-mount-view-", "thinkfs", {}, os.homedir());
 	await f.write("seed", "seed");
