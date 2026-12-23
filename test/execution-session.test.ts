@@ -825,7 +825,7 @@ test("exclusive_branch skips in-flight unbounded runs without aborting producers
 		isolation: "runtime_sandbox",
 		reuse: "exclusive_branch",
 	};
-	const gates = { running: gated(), write: gated(), unadopt: gated(), transient: gated() };
+	const gates = { running: gated(), write: gated(), unadopt: gated(), transient: gated(), sealing: gated() };
 	const rejections: string[] = [];
 	const boostEvents: string[] = [];
 	let transientAttempts = 0;
@@ -858,10 +858,14 @@ test("exclusive_branch skips in-flight unbounded runs without aborting producers
 					return () => { boostEvents.push("bash:stop"); };
 				});
 				await Promise.race([gates.running.wait(), aborted(signal, gates.running)]);
-			} else if (cmd === "settled_slow") {
+			} else if (cmd === "settled_slow" || cmd === "publishing") {
 				const start = performance.now();
 				resources.onProcessTiming?.("started", start);
 				resources.onProcessTiming?.("exited", start + 2_500);
+				if (cmd === "publishing") {
+					resources.onActorWait?.((_, options) => { if (options?.boost) gates.sealing.release(); });
+					await gates.sealing.wait();
+				}
 			} else if (cmd === "bad") {
 				resources.onConsumerRefs?.(1);
 				runningBad.resolve({
@@ -912,6 +916,12 @@ test("exclusive_branch skips in-flight unbounded runs without aborting producers
 		});
 		expect(rejections).toContain("timeout_budget_exceeded");
 
+		const publishing = { tool: "bash", input: { command: "publishing" } };
+		const seal = session.speculate(publishing);
+		await gates.sealing.entered;
+		const limited = await session.execute({ tool: "bash", input: { command: "publishing", timeout: 1 } });
+		expect(limited.served).toBe(false);
+		expect(await session.execute(publishing)).toMatchObject({ served: true, producerRunID: seal.runID });
 		// In-process workspace_mutation exclusive_branch joins in-flight with priority boost and deduplicates peers.
 		const writeCall: ExecutionCall = { tool: "write", input: { path: "in-flight.txt", content: "hi" } };
 		const hw1 = session.speculate(writeCall);
@@ -947,6 +957,7 @@ test("exclusive_branch skips in-flight unbounded runs without aborting producers
 		expect(await hLock1.completion).toMatchObject({ status: "rejected", reason: "process_provenance_indeterminate" });
 		expect(await session.speculate(lockCall).completion).toMatchObject({ status: "completed", output: "spec" });
 	} finally {
+		gates.sealing.release();
 		gates.running.release();
 		gates.write.release();
 		gates.unadopt.release();

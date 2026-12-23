@@ -272,6 +272,10 @@ interface Entry<Output> {
 	estimatedBytes: number;
 	resultViews?: Map<string, RetainedResultView<Output> | PendingResultView<Output>>;
 }
+function processDuration<Output>(entry: Entry<Output>) {
+	return entry.processExitedAt !== undefined && entry.processStartedAt !== undefined
+		? Math.max(0, entry.processExitedAt - entry.processStartedAt) : undefined;
+}
 function phase<Output>(entry: Entry<Output>) {
 	return entry.retired ?? (entry.outcome ? "settled" : "running");
 }
@@ -938,8 +942,10 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 									if (count === 0) this.releaseUnreferenced(entry);
 								},
 								onProcessTiming: (event, at) => {
-									if (event === "started") entry.processStartedAt = at;
-									else entry.processExitedAt = at;
+									if (event === "started") {
+										entry.processStartedAt = at;
+										entry.processExitedAt = undefined;
+									} else entry.processExitedAt = at;
 								},
 							},
 							parent && candidateBranch(parent),
@@ -1041,6 +1047,11 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 						});
 					continue;
 				}
+				const timedOut = (elapsed: number | undefined) => {
+					if (ceiling === undefined || elapsed === undefined || elapsed < ceiling) return false;
+					this.hooks.rejection?.(call, { candidateID: entry.id, match, cause: cause("compatibility", "timeout_budget_exceeded") });
+					return true;
+				};
 				if (delivery) {
 					if (entry.route.reuse === "exclusive_branch" && entry.route.adoptable?.() === false) {
 						if (phase(entry) === "running") {
@@ -1055,11 +1066,14 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 						});
 						continue;
 					}
-					const runningExclusive =
-						!entry.outcome && entry.route.reuse === "exclusive_branch";
+					// Share publication of a closed process interval. Never wait here for live external work.
+					const exclusive = !entry.outcome && entry.route.reuse === "exclusive_branch";
+					const elapsed = processDuration(entry);
+					const joinable = entry.processStartedAt === undefined ? effect === "workspace_mutation"
+						: !inherited && !entry.forkRetirement && elapsed !== undefined;
 					if (
 						this.capacityWaiters.has(entry) ||
-						(runningExclusive && (effect !== "workspace_mutation" || match.kind !== "exact")) ||
+						(exclusive && (match.kind !== "exact" || !joinable || timedOut(elapsed))) ||
 						(!entry.outcome && entry.route.separateAuthoritative === true)
 					) {
 						skipped?.add(entry);
@@ -1134,21 +1148,9 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 				}
 				const execution = waiting.value;
 				if (inherited && execution.output.commitBase !== "live" && (entry.parent || entry.forkRetirement)) continue;
-				if (ceiling !== undefined) {
-					const elapsedMs =
-						entry.processExitedAt !== undefined && entry.processStartedAt !== undefined
-							? Math.max(0, entry.processExitedAt - entry.processStartedAt)
-							: Math.max(execution.output.executionMetrics?.reuse?.wholeCommandReusedProcessMs ?? 0,
-								execution.toolExecution.completedAt - execution.toolExecution.startedAt);
-					if (elapsedMs >= ceiling) {
-						this.hooks.rejection?.(call, {
-							candidateID: entry.id,
-							match,
-							cause: cause("compatibility", "timeout_budget_exceeded"),
-						});
-						continue;
-					}
-				}
+				if (ceiling !== undefined && timedOut(processDuration(entry) ??
+					Math.max(execution.output.executionMetrics?.reuse?.wholeCommandReusedProcessMs ?? 0,
+						execution.toolExecution.completedAt - execution.toolExecution.startedAt))) continue;
 				const adoptMatched = async () => {
 					const lease = await this.view(entry, call, key, match, signal,
 						includeInputs && entry.route.reuse === "shared_result");
