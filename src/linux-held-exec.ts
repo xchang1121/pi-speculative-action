@@ -1000,44 +1000,20 @@ export function bindExecutionDomainProof(
 						}
 						if (locks.length) {
 							const lines = readFileSync("/proc/locks", "utf8").split("\n");
-							const hex = (value: bigint) => value.toString(16).padStart(2, "0");
 							for (const lock of locks) {
 								const info = lstatSync(lock.path, { bigint: true });
 								if (!info.isFile()) {
 									reason = "lock_target_changed";
 									return false;
 								}
-								const { dev } = info;
-								const object = `${hex(((dev >> 8n) & 0xfffn) | ((dev >> 32n) & ~0xfffn))}:${hex((dev & 0xffn) | ((dev >> 12n) & ~0xffn))}:${info.ino}`;
-								const held = lines.some((line) => {
-									const [, access, locked] = /^\d+:\s+\w+\s+\w+\s+(READ|WRITE)\s+\S+\s+(\S+)\s/.exec(line) ?? [];
-									return locked === object && (lock.exclusive || access === "WRITE");
-								});
-								if (held) {
+								if (isFileLockHeldSync(info, lock.exclusive, lines)) {
 									reason = "lock_held";
 									return false;
 								}
 							}
 						}
 						if (freePorts.length) {
-							const occupied = new Set<number>();
-							for (const table of ["/proc/net/tcp", "/proc/net/tcp6", "/proc/net/udp", "/proc/net/udp6"]) {
-								let content = "";
-								try {
-									content = readFileSync(table, "utf8");
-								} catch {
-									continue;
-								}
-								const lines = content.split("\n");
-								for (let i = 1; i < lines.length; i++) {
-									const local = lines[i]!.trim().split(/\s+/)[1];
-									if (!local) continue;
-									const colon = local.lastIndexOf(":");
-									if (colon < 0) continue;
-									const port = Number.parseInt(local.slice(colon + 1), 16);
-									if (port > 0 && port <= 65535) occupied.add(port);
-								}
-							}
+							const occupied = readOccupiedHostPortsSync();
 							for (const port of freePorts) {
 								if (occupied.has(port)) {
 									reason = `port_occupied:${port}`;
@@ -1845,4 +1821,38 @@ export function writeProcessChannel(channel: NodeJS.WritableStream, data: Buffer
 	return new Promise((resolve, reject) =>
 		channel.write(data, (error) => (error ? reject(error) : resolve())),
 	);
+}
+export function isFileLockHeldSync(
+	info: BigIntStats,
+	exclusive: boolean,
+	lines = readFileSync("/proc/locks", "utf8").split("\n"),
+): boolean {
+	const { dev } = info;
+	const hex = (value: bigint) => value.toString(16).padStart(2, "0");
+	const object = `${hex(((dev >> 8n) & 0xfffn) | ((dev >> 32n) & ~0xfffn))}:${hex((dev & 0xffn) | ((dev >> 12n) & ~0xffn))}:${info.ino}`;
+	return lines.some((line) => {
+		const [, access, locked] = /^\d+:\s+\w+\s+\w+\s+(READ|WRITE)\s+\S+\s+(\S+)\s/.exec(line) ?? [];
+		return locked === object && (exclusive || access === "WRITE");
+	});
+}
+export function readOccupiedHostPortsSync(): ReadonlySet<number> {
+	const occupied = new Set<number>();
+	for (const table of ["/proc/net/tcp", "/proc/net/tcp6", "/proc/net/udp", "/proc/net/udp6"]) {
+		let content = "";
+		try {
+			content = readFileSync(table, "utf8");
+		} catch {
+			continue;
+		}
+		const lines = content.split("\n");
+		for (let i = 1; i < lines.length; i++) {
+			const local = lines[i]!.trim().split(/\s+/)[1];
+			if (!local) continue;
+			const colon = local.lastIndexOf(":");
+			if (colon < 0) continue;
+			const port = Number.parseInt(local.slice(colon + 1), 16);
+			if (port > 0 && port <= 65535) occupied.add(port);
+		}
+	}
+	return occupied;
 }

@@ -1094,7 +1094,7 @@ export class LinuxProcessReuseBackend {
 	private publicationDemand = new AbortController();
 	private flushDemands = 0;
 	private publicationController = new AbortController();
-	private pendingCertificates?: ReturnType<ProvenanceCertificateStore["certificateWriter"]>;
+	private dirtyFlush?: { readonly release: () => void };
 	private readonly observedExitByInput: BoundedRecencyMap<string, string>;
 	private readonly unstableCommands: BoundedRecencyMap<string, true>;
 	private readonly replayedCommandConsumers = new Map<string, Set<ProcessComputation>>();
@@ -1118,6 +1118,7 @@ export class LinuxProcessReuseBackend {
 			this.store,
 			Math.min(speculativeConfig().processReuse.maxCaptureBytes, this.store.limits.maxBytes),
 		);
+		this.handoffs.onDirtyPressure = () => this.scheduleDirtyFlush(true);
 		this.observedExitByInput = new BoundedRecencyMap(speculativeConfig().storage.maxCertificates);
 		this.unstableCommands = new BoundedRecencyMap(speculativeConfig().storage.maxCertificates);
 		this.configureHandoffs();
@@ -1129,7 +1130,7 @@ export class LinuxProcessReuseBackend {
 			maintain: async (operation) => {
 				this.handoffs.clearCompleted();
 				if (operation === "clear") {
-					this.pendingCertificates = undefined;
+					this.dirtyFlush = undefined;
 					this.publicationController.abort();
 					if (!this.disposal) this.publicationController = new AbortController();
 					this.observedExitByInput.clear();
@@ -1162,7 +1163,6 @@ export class LinuxProcessReuseBackend {
 		if (previous !== exitKey) {
 			this.unstableCommands.set(commandKey, true);
 			this.handoffs.retireCommand(commandKey);
-			this.store.discardQueued(commandKey);
 			const consumers = this.replayedCommandConsumers.get(commandKey);
 			if (consumers) {
 				this.replayedCommandConsumers.delete(commandKey);
@@ -1189,29 +1189,33 @@ export class LinuxProcessReuseBackend {
 		}
 		return true;
 	}
-	private historyWriter() {
+	private scheduleDirtyFlush(immediate = false): void {
+		if (immediate) this.dirtyFlush?.release();
+		if (this.dirtyFlush || this.disposal) return;
 		const signal = this.publicationController.signal;
-		const writer = this.store.certificateWriter(signal, (count, bytes) => this.handoffs.fits(count, bytes));
+		const ready = Promise.withResolvers<void>();
+		const pending = { release: ready.resolve };
+		this.dirtyFlush = pending;
+		if (immediate || this.flushDemands > 0) ready.resolve();
 		const flush = async () => {
 			try {
-				if (!this.flushDemands) await waitForCompletion(writer.ready, signal);
+				if (!this.flushDemands) await waitForCompletion(ready.promise, signal);
 				await waitForForegroundIdle(signal, this.publicationDemand.signal).catch(() => undefined);
-				if (this.pendingCertificates === writer) this.pendingCertificates = undefined;
-				const accepted = acceptedReplayTaints();
-				await writer.flush(
-					certificate => this.planner.publishCompleted(certificate, accepted),
-					key => !this.unstableCommands.has(key),
-					() => this.syncHeldExecFilter(),
+				if (this.dirtyFlush === pending) this.dirtyFlush = undefined;
+				const written = await this.handoffs.flushDirty(
+					(entries, flushSignal) => this.store.putBatch(entries, flushSignal),
+					(key) => !this.unstableCommands.has(key),
+					signal,
 				);
+				if (written > 0 && !signal.aborted) this.syncHeldExecFilter();
 			} finally {
-				await writer.dispose();
+				if (this.dirtyFlush === pending) this.dirtyFlush = undefined;
+				if (this.handoffs.hasDirty && !signal.aborted && !this.disposal) this.scheduleDirtyFlush();
 			}
 		};
-		// A producer's temporary capture would cause withPublication to skip its SQLite transaction.
-		void this.publications.serialize(() => this.store.artifacts.runWithCapture(undefined, () =>
-			runDetachedPublication(flush),
-		)).catch(error => this.setError(undefined, `history:${errorMessage(error)}`));
-		return writer;
+		void this.publications
+			.serialize(() => this.store.artifacts.runWithCapture(undefined, () => runDetachedPublication(flush)))
+			.catch((error) => this.setError(undefined, `history:${errorMessage(error)}`));
 	}
 	private trackReplayedCommandConsumer(commandKey: string, session: ProcessComputation): void {
 		if (this.unstableCommands.has(commandKey)) {
@@ -1396,7 +1400,7 @@ export class LinuxProcessReuseBackend {
 	async flushActorPublications(signal?: AbortSignal): Promise<void> {
 		this.flushDemands++;
 		this.publicationDemand.abort();
-		this.pendingCertificates?.release();
+		this.dirtyFlush?.release();
 		try {
 			await waitForCompletion(this.publications.drain(), signal);
 		} finally {
@@ -2028,7 +2032,7 @@ export class LinuxProcessReuseBackend {
 					if (!wholePublished) fallback.push(observation);
 				}
 			} finally {
-				this.pendingCertificates?.release();
+				this.dirtyFlush?.release();
 				if (ctx.files && !ctx.publishSignal.aborted) {
 					await yieldToForeground();
 					await hostFacts.persistWorkspaceInputs(fallback);
@@ -2307,7 +2311,7 @@ export class LinuxProcessReuseBackend {
 				session.probes.clear();
 				for (const writer of session.task.ownWriters) session.writers.delete(writer);
 				session.task.ownWriters.length = 0;
-				this.pendingCertificates?.release();
+				this.dirtyFlush?.release();
 				if (files && !this.disposal) return this.publishFileInputs(files, session, undefined, take);
 			};
 			const seal = () => sealing ??= this.withProducer(() =>
@@ -2597,7 +2601,7 @@ export class LinuxProcessReuseBackend {
 	dispose(): Promise<void> {
 		return (this.disposal ??= Promise.resolve().then(() => {
 			this.replayedCommandConsumers.clear();
-			this.pendingCertificates = undefined;
+			this.dirtyFlush = undefined;
 			this.publicationController.abort();
 			const handoffs = this.handoffs.dispose();
 			return this.resetNativeObservation()
@@ -4023,24 +4027,26 @@ export class LinuxProcessReuseBackend {
 				const exact = replay === prototype ? sealed.weakKey : processWeakKey(prototype);
 				if (!this.recordObservedStability(commandKey, prototype, exact, sealed)) return decline();
 				reservation?.onStage?.("handoff_registration");
+				const metric = whole ? "wholeCommandPublished" : "published";
+				const persist = speculativeConfig().processReuse.persistCompletedCertificates;
+				const hasScope = Boolean(reservation ? reservation.work.scope : entry.scope);
 				const admitted = await this.handoffs.admitCompleted({
 					key: reservation?.weakKey ?? exact,
 					handoff: reservation?.work,
 					executablePath: prototype.executablePath,
 					scope: entry.scope, signal,
 					input: sealed, sealed, computation, commandKey,
+					persist,
+					onPersisted: !hasScope
+						? this.add.bind(this, task && { metrics: task.metrics }, metric, 1, this.sharedMetrics(task))
+						: undefined,
 				});
 				if (signal.aborted) return;
 				if (this.unstableCommands.has(commandKey)) return this.handoffs.retireCommand(commandKey);
-				const metric = whole ? "wholeCommandPublished" : "published";
 				if (admitted) {
-					this.add(task, metric);
+					if (hasScope) this.add(task, metric);
 					published = true;
-				}
-				if (speculativeConfig().processReuse.persistCompletedCertificates) {
-					// Count a disk-only result on acknowledgement, without retaining the execution.
-					const confirm = admitted ? undefined : this.add.bind(this, task && { metrics: task.metrics }, metric, 1, this.sharedMetrics(task));
-					if ((this.pendingCertificates ??= this.historyWriter()).add(sealed, confirm)) published = true;
+					if (persist) this.scheduleDirtyFlush();
 				}
 				}, true, this.handoffs.residentArtifacts);
 		}

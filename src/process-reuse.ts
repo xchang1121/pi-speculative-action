@@ -1,10 +1,14 @@
 import { lstatSync, realpathSync, type BigIntStats } from "node:fs";
-import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { speculativeConfig } from "./config-schema.ts";
 import type { ComputationLease, ExecutionOperationAdoption, ExecutionScope } from "./execution-world.ts";
 import { EffectCommitFailure, effectCommitFailure, snapshotExecutionScope } from "./execution-world.ts";
-import type { CapturedBindingNode as ValidatedBindingNode, CapturedPathProof as ValidatedPathProof } from "./linux-held-exec.ts";
+import {
+	isFileLockHeldSync,
+	readOccupiedHostPortsSync,
+	type CapturedBindingNode as ValidatedBindingNode,
+	type CapturedPathProof as ValidatedPathProof,
+} from "./linux-held-exec.ts";
 import type { FilesystemObservationEvidence, FilesystemObservationField } from "./filesystem-evidence.ts";
 import {
 	cachedCapture,
@@ -303,7 +307,6 @@ function bindSharedCachePath(
 export type DynamicDependencyValidation = (
 	| {
 			readonly status: "valid";
-			readonly dependencies: readonly DynamicDependency[];
 			readonly proofs?: ReadonlyMap<string, ValidatedPathProof>;
 	  }
 	| {
@@ -315,8 +318,6 @@ export type DynamicDependencyValidation = (
 			readonly staleObserved?: DynamicDependency;
 			/** Validation proof stage that detected the mismatch. */
 			readonly staleStage?: "shared_cache" | "sync_fast" | "async_capture";
-			/** Current evidence, when the original observation shape could still be captured. */
-			readonly dependencies: readonly DynamicDependency[];
 	  }
 	| {
 			readonly status: "indeterminate";
@@ -501,12 +502,8 @@ async function validateDependenciesInView(
 	let bytesRead = 0;
 	const metrics = () => ({ filesRead, bytesRead });
 	const borrowed = typeof context.readView === "function" ? undefined : context.readView;
-	const current: DynamicDependency[] = [];
 	const changed: string[] = [];
-	// Independent observations: checked concurrently, settled in certificate order (the strong key hashes that order).
-	const expectations = isNormalizedDependencyCertificate(certificate)
-		? certificate.dependencies
-		: structuredClone(certificate.dependencies);
+	const expectations = certificate.dependencies;
 	// Names missing from one directory, or its own entries, share one listing of it within a validation.
 	const readView = (target: string) =>
 		(typeof context.readView === "function" ? context.readView(target) : borrowed) ?? source;
@@ -867,7 +864,6 @@ async function validateDependenciesInView(
 		staleDependency: expected,
 		...(observed ? { staleObserved: observed } : {}),
 		staleStage,
-		dependencies: Object.freeze([]),
 		...metrics(),
 	});
 	const settleFast = (
@@ -1033,7 +1029,6 @@ async function validateDependenciesInView(
 	for (const [index, observed] of checks.entries()) {
 		if (typeof observed === "string") return { status: "indeterminate", reason: observed, ...metrics() };
 		const expected = expectations[index]!;
-		if (observed) current.push(observed);
 		if (!matchesExpected(observed, expected)) {
 			firstStale ??= { expected, observed };
 			changed.push(expected.path);
@@ -1057,7 +1052,6 @@ async function validateDependenciesInView(
 						: {}),
 				}
 			: { status: "valid", ...(validatedProofs ? { proofs: validatedProofs } : {}) }),
-		dependencies: Object.freeze(current),
 		...metrics(),
 	};
 }
@@ -1135,31 +1129,10 @@ async function probeLock(
 ): Promise<DependencyOf<"lock"> | undefined> {
 	const info = await view.stat(physicalPath);
 	onStat?.(physicalPath, info, false);
-	const { dev } = info;
-	const hex = (value: bigint) => value.toString(16).padStart(2, "0");
-	const object = `${hex(((dev >> 8n) & 0xfffn) | ((dev >> 32n) & ~0xfffn))}:${hex((dev & 0xffn) | ((dev >> 12n) & ~0xffn))}:${info.ino}`;
-	const held = (await readFile("/proc/locks", "utf8")).split("\n").some((line) => {
-		const [, access, locked] = /^\d+:\s+\w+\s+\w+\s+(READ|WRITE)\s+\S+\s+(\S+)\s/.exec(line) ?? [];
-		return locked === object && (exclusive || access === "WRITE");
-	});
-	return info.isFile() && !held ? { kind: "lock", path: logicalPath, exclusive } : undefined;
+	return info.isFile() && !isFileLockHeldSync(info, exclusive) ? { kind: "lock", path: logicalPath, exclusive } : undefined;
 }
 async function readOccupiedHostPorts(): Promise<ReadonlySet<number>> {
-	const occupied = new Set<number>();
-	for (const table of ["/proc/net/tcp", "/proc/net/tcp6", "/proc/net/udp", "/proc/net/udp6"]) {
-		const content = await readFile(table, "utf8").catch(() => "");
-		const lines = content.split("\n");
-		for (let i = 1; i < lines.length; i++) {
-			const fields = lines[i]!.trim().split(/\s+/);
-			const local = fields[1];
-			if (!local) continue;
-			const colon = local.lastIndexOf(":");
-			if (colon < 0) continue;
-			const port = Number.parseInt(local.slice(colon + 1), 16);
-			if (port > 0 && port <= 65535) occupied.add(port);
-		}
-	}
-	return occupied;
+	return readOccupiedHostPortsSync();
 }
 async function probeFreePort(
 	logicalPath: string,
@@ -1484,6 +1457,35 @@ export class ProcessReusePlanner {
 		const changedDependencies = new Set<string>();
 		const indeterminateReasons = new Set<string>();
 		const borrowed = typeof request.validation?.readView === "function" ? undefined : request.validation?.readView;
+		const checkStaleWitness = async (
+			id: Sha256Digest,
+			acceptedTaints: readonly ProvenanceTaint[],
+			validate: (
+				evidence: DynamicDependencyCertificate,
+				options?: ProvenanceValidationContext,
+			) => Promise<DynamicDependencyValidation>,
+			taintsOverride?: readonly ProvenanceTaint[],
+		): Promise<boolean> => {
+			const entry = this.staleWitnesses.get(id);
+			if (!entry) return false;
+			const obs = await validate(
+				{ complete: true, dependencies: [entry.witness], taints: taintsOverride ?? entry.taints },
+				{ ...request.validation, collectProofs: false, acceptedTaints, signal, failFast: true },
+			);
+			metrics.filesRead += obs.filesRead;
+			metrics.bytesRead += obs.bytesRead;
+			if (obs.status === "stale") {
+				for (const changed of obs.changed) changedDependencies.add(changed);
+				reasons.add("dependency_changed");
+				return true;
+			}
+			this.staleWitnesses.delete(id);
+			return false;
+		};
+		const contractOk =
+			request.contract.orderedJournal &&
+			request.contract.transactionalEffects &&
+			request.contract.sink === "buffered";
 		const validateAndLoad = async (
 			certificate: ProcessProvenanceCertificate,
 			validate: (
@@ -1503,7 +1505,7 @@ export class ProcessReusePlanner {
 				reasons.add("certificate_tainted");
 				return;
 			}
-			if (!contractCompatible(request.contract, certificate)) {
+			if (!contractOk || certificate.result.replayProfile !== "buffered_noninteractive") {
 				reasons.add("observation_contract_incompatible");
 				return;
 			}
@@ -1519,28 +1521,16 @@ export class ProcessReusePlanner {
 				metrics.pathsetsValidated++;
 				observation = {
 					status: "valid",
-					dependencies: Object.freeze([]),
 					...(request.validation?.collectProofs ? { proofs: new Map<string, ValidatedPathProof>() } : {}),
 					filesRead: 0,
 					bytesRead: 0,
 				};
 			} else {
 				metrics.pathsetsValidated++;
-				const entry = this.staleWitnesses.get(certificate.id);
-				observation = entry
-					? await validate(
-							{ complete: true, dependencies: [entry.witness], taints: evidence.taints },
-							{ ...request.validation, collectProofs: false, acceptedTaints, signal, failFast: true },
-						)
-					: await validate(evidence, { ...request.validation, acceptedTaints, signal, failFast: true });
+				if (await checkStaleWitness(certificate.id, acceptedTaints, validate, evidence.taints)) return;
+				observation = await validate(evidence, { ...request.validation, acceptedTaints, signal, failFast: true });
 				metrics.filesRead += observation.filesRead;
 				metrics.bytesRead += observation.bytesRead;
-				if (entry && observation.status !== "stale") {
-					this.staleWitnesses.delete(certificate.id);
-					observation = await validate(evidence, { ...request.validation, acceptedTaints, signal, failFast: true });
-					metrics.filesRead += observation.filesRead;
-					metrics.bytesRead += observation.bytesRead;
-				}
 			}
 			if (observation.status === "indeterminate") {
 				reasons.add("validation_indeterminate");
@@ -1559,24 +1549,16 @@ export class ProcessReusePlanner {
 				reasons.add("dependency_changed");
 				return;
 			}
-			const strongKey =
-				isNormalizedCertificate(certificate) &&
-				isNormalizedDependencyCertificate(evidence) &&
-				weakKeySet.has(certificate.weakKey)
-					? certificate.strongKey
-					: processStrongKey(certificate.weakKey, {
-							complete: true,
-							dependencies: observation.dependencies,
-							taints: [],
-						});
-			if (certificate.strongKey !== strongKey) {
+			if (
+				!(isNormalizedCertificate(certificate) && isNormalizedDependencyCertificate(evidence)) &&
+				certificate.strongKey !== processStrongKey(certificate.weakKey, evidence)
+			) {
 				reasons.add("dependency_changed");
 				return;
 			}
 			const validation: ValidatedProcessInputs = {
 				status: "valid",
-				strongKey,
-				dependencies: observation.dependencies,
+				strongKey: certificate.strongKey,
 				...(observation.proofs ? { proofs: observation.proofs } : {}),
 				filesRead: observation.filesRead,
 				bytesRead: observation.bytesRead,
@@ -1633,24 +1615,11 @@ export class ProcessReusePlanner {
 				}
 				if (live.length && request.includeStore !== true) return undefined;
 				const skipStaleId = async (id: Sha256Digest): Promise<boolean> => {
-					const entry = this.staleWitnesses.get(id);
-					if (!entry) return false;
-					const obs = await validate(
-						{ complete: true, dependencies: [entry.witness], taints: entry.taints },
-						{ ...request.validation, collectProofs: false, acceptedTaints: storeAcceptedTaints, signal, failFast: true },
-					);
-					if (obs.status === "stale") {
-						metrics.candidateCertificates++;
-						metrics.eligibleCertificates++;
-						metrics.pathsetsValidated++;
-						metrics.filesRead += obs.filesRead;
-						metrics.bytesRead += obs.bytesRead;
-						for (const changed of obs.changed) changedDependencies.add(changed);
-						reasons.add("dependency_changed");
-						return true;
-					}
-					this.staleWitnesses.delete(id);
-					return false;
+					if (!(await checkStaleWitness(id, storeAcceptedTaints, validate))) return false;
+					metrics.candidateCertificates++;
+					metrics.eligibleCertificates++;
+					metrics.pathsetsValidated++;
+					return true;
 				};
 				for (const key of weakKeys) {
 					if (!(await store.hasWeakKey(key, request.executablePath, signal))) continue;
@@ -1706,17 +1675,6 @@ export class ProcessReusePlanner {
 	): Promise<boolean> {
 		return certificateReplayable(certificate, acceptedTaints) && this.store.put(certificate);
 	}
-}
-function contractCompatible(
-	contract: ReplayObservationContract,
-	certificate: ProcessProvenanceCertificate,
-): boolean {
-	return (
-		contract.orderedJournal &&
-		contract.transactionalEffects &&
-		contract.sink === "buffered" &&
-		certificate.result.replayProfile === "buffered_noninteractive"
-	);
 }
 type OwnershipState =
 	| { readonly kind: "unclaimed" }
@@ -1889,6 +1847,7 @@ export class ProcessHandoffRegistry {
 	private storedBytes = 0;
 	private completedCount = 0;
 	private readonly lifetime = new RuntimeLifecycleLane();
+	onDirtyPressure?: () => void;
 	constructor(store: ProvenanceCertificateStore, maxRetainedBytes: number) {
 		this.store = store;
 		this.maxCompleted = store.limits.maxCertificates;
@@ -2212,12 +2171,14 @@ export class ProcessHandoffRegistry {
 		readonly source?: ArtifactSource;
 		readonly signal?: AbortSignal;
 		readonly sealed?: ProcessProvenanceCertificate;
+		readonly persist?: boolean;
+		readonly onPersisted?: () => void;
 	}): Promise<boolean> {
-		const { key, handoff, input, computation, scope, source } = options;
+		const { key, handoff, input, computation, scope, source, persist } = options;
 		if (handoff) {
 			if (this.record(key, handoff)?.state.status !== "running")
 				throw new Error("process handoff is no longer running");
-		} else if (this.lifetime.sealed || options.signal?.aborted || !scope) return false;
+		} else if (this.lifetime.sealed || options.signal?.aborted || (!scope && !persist)) return false;
 		const signal = handoff && options.signal && options.signal !== handoff.signal
 			? AbortSignal.any([handoff.signal, options.signal])
 			: handoff?.signal ?? options.signal;
@@ -2233,18 +2194,24 @@ export class ProcessHandoffRegistry {
 				computation: input.result.computation ?? TimelineInterval.serialize(computation),
 			},
 		});
+		const maxAllowedBytes = persist ? Math.max(this.maxRetainedBytes, this.store.limits.maxBytes) : this.maxRetainedBytes;
 		const metadata = Buffer.byteLength(serializedCertificateJson(candidate));
-		if (metadata > this.maxRetainedBytes) return decline();
+		if (metadata > maxAllowedBytes) return decline();
 		const artifacts = await this.store.loadArtifacts(referencedArtifacts(candidate), signal, source, this.residentArtifacts);
 		if (!artifacts) return decline();
 		const bytes = metadata + artifacts.memoryBytes;
-		if (bytes > this.maxRetainedBytes || this.lifetime.sealed || signal?.aborted) {
+		if (bytes > maxAllowedBytes || this.lifetime.sealed || signal?.aborted) {
 			await artifacts.dispose();
 			return decline();
 		}
 		const record = handoff ?? this.begin(options, {
 			executablePath: options.executablePath, ownership: new ProcessHandoffOwnership(), commandKey: options.commandKey,
 		});
+		const entry = this.residents.get(record);
+		if (entry && persist) {
+			entry.dirty = true;
+			entry.onPersisted = options.onPersisted;
+		}
 		if (this.complete(key, record, {
 			artifacts,
 			bytes,
@@ -2265,7 +2232,7 @@ export class ProcessHandoffRegistry {
 	complete(key: Sha256Digest, handoff: ProcessHandoff, result?: HandoffResult): boolean {
 		const record = this.record(key, handoff);
 		if (!record || record.state.status !== "running") return false;
-		if (!record.scope || !result) {
+		if ((!record.scope && !record.dirty) || !result) {
 			this.remove(record);
 			if (result) void this.lifetime.release(result.artifacts);
 			return true;
@@ -2285,12 +2252,77 @@ export class ProcessHandoffRegistry {
 		this.trim();
 		return true;
 	}
+	get hasDirty(): boolean {
+		for (const record of this.residents.values()) if (record.dirty) return true;
+		return false;
+	}
+	/** Persist pinned dirty L1 entries in one store batch while keeping them live and readable. */
+	async flushDirty(
+		persist: (
+			entries: readonly {
+				readonly certificate: ProcessProvenanceCertificate;
+				readonly artifacts: VerifiedArtifactClosure;
+			}[],
+			signal?: AbortSignal,
+		) => Promise<readonly Sha256Digest[]>,
+		stable: (commandKey: string) => boolean,
+		signal?: AbortSignal,
+	): Promise<number> {
+		if (this.lifetime.sealed || signal?.aborted) return 0;
+		const batch: Array<{
+			readonly record: HandoffRecord;
+			readonly certificate: ProcessProvenanceCertificate;
+			readonly artifacts: VerifiedArtifactClosure;
+			readonly release: () => void;
+		}> = [];
+		for (const record of [...this.residents.values()]) {
+			if (!record.dirty || record.state.status !== "completed") continue;
+			if (record.commandKey && !stable(record.commandKey)) {
+				record.dirty = false;
+				record.onPersisted = undefined;
+				if (!record.borrowers) this.remove(record);
+				continue;
+			}
+			batch.push({
+				record,
+				certificate: record.state.result.candidate,
+				artifacts: record.state.result.artifacts,
+				release: this.claim(record),
+			});
+		}
+		if (!batch.length) return 0;
+		try {
+			const persisted = new Set(await persist(batch, signal));
+			for (const item of batch) {
+				if (!signal?.aborted || persisted.has(item.certificate.id)) item.record.dirty = false;
+				const confirm = item.record.onPersisted;
+				if (!item.record.dirty) item.record.onPersisted = undefined;
+				if (persisted.has(item.certificate.id) && (!item.record.commandKey || stable(item.record.commandKey)))
+					confirm?.();
+			}
+			return persisted.size;
+		} finally {
+			for (const item of batch) item.release();
+			for (const item of batch) {
+				if (!item.record.scope && !item.record.dirty && !item.record.borrowers && item.record.state.status === "completed")
+					this.remove(item.record);
+			}
+			this.trim();
+		}
+	}
 	clearCompleted(): void {
-		for (const record of this.residents.values()) if (record.state.status !== "running") this.remove(record);
+		for (const record of this.residents.values()) {
+			if (record.state.status === "running") continue;
+			record.dirty = false;
+			record.onPersisted = undefined;
+			this.remove(record);
+		}
 	}
 	retireCommand(commandKey: string): void {
 		for (const record of this.residents.values()) {
 			if (record.commandKey !== commandKey) continue;
+			record.dirty = false;
+			record.onPersisted = undefined;
 			if (record.state.status === "completed" && !record.borrowers) this.remove(record);
 			else this.wakeRecord(record);
 		}
@@ -2326,6 +2358,8 @@ export class ProcessHandoffRegistry {
 			controller,
 			signal: controller.signal as AbortSignal,
 			delivered: false,
+			dirty: false,
+			onPersisted: undefined as (() => void) | undefined,
 			borrowers: 0,
 			get advance(): ProcessHandoff["advance"] {
 				return record.state.status === "running" ? record.state.advance : undefined;
@@ -2427,10 +2461,17 @@ export class ProcessHandoffRegistry {
 		return entries <= this.maxCompleted && bytes <= this.maxRetainedBytes;
 	}
 	private trim(): void {
+		let dirtyPinned = false;
 		for (const record of this.residents.values()) {
-			if (this.fits(this.completedCount, this.retainedBytes) && this.storedBytes <= this.store.limits.maxBytes) break;
-			if (!record.borrowers && record.state.status !== "running") this.remove(record);
+			if (this.fits(this.completedCount, this.retainedBytes) && this.storedBytes <= this.store.limits.maxBytes) return;
+			if (record.state.status === "running" || record.borrowers) continue;
+			if (record.dirty) {
+				dirtyPinned = true;
+				continue;
+			}
+			this.remove(record);
 		}
+		if (dirtyPinned) this.onDirtyPressure?.();
 	}
 }
 export function sameScope(left: ExecutionScope | undefined, right: ExecutionScope | undefined): boolean {

@@ -890,13 +890,6 @@ class CertificateIndex {
 		return key === undefined || this.commands.has(key);
 	}
 }
-function certificateBatch(cas: ArtifactCAS, maxStoredBytes: number, signal: AbortSignal) {
-	return Object.assign(new CertificateIndex(), {
-		signal, allocated: 0,
-		entries: new Map<Sha256Digest, { commandKey: string; certificate: ProcessProvenanceCertificate; confirm?: () => void }>(),
-		artifacts: new ArtifactReadView(cas, { maxStoredBytes, maxOpenChunks: 0 }),
-	});
-}
 /** Certificate metadata and its indexes share one cross-process transaction; immutable payloads remain in the CAS. */
 export class ProvenanceCertificateStore {
 	readonly configuration = currentSpeculativeConfiguration();
@@ -908,7 +901,6 @@ export class ProvenanceCertificateStore {
 	private readonly reservedRoot: boolean;
 	private readonly lifecycle = new RuntimeLifecycleLane();
 	private readonly pendingInputPublications = new PendingTasks();
-	private readonly writing = new Set<ReturnType<typeof certificateBatch>>();
 	private readonly stopped = new AbortController();
 	private disposing?: Promise<void>;
 	private collection?: Promise<ProvenanceStoreGCResult>;
@@ -1027,74 +1019,29 @@ export class ProvenanceCertificateStore {
 			? this.lifecycle.track(Promise.resolve().then(execute))
 			: this.lifecycle.admit(execute);
 	}
-	/** One owner spans capture, lookup and commit. Only immutable images enter the queue. */
-	certificateWriter(signal: AbortSignal, fits: (count: number, bytes: number) => boolean) {
-		const ready = Promise.withResolvers<void>();
-		const open = () => certificateBatch(this.artifacts, this.limits.maxBytes, signal);
-		let tail = open(), bytes = 0, count = 0;
-		const queue = new Set([tail]);
-		const drop = (batch: typeof tail) => {
-			queue.delete(batch);
-			this.writing.delete(batch);
-			return batch.artifacts.dispose();
-		};
-		return {
-			ready: ready.promise,
-			release: ready.resolve,
-			add: (input: ProcessProvenanceCertificate, confirm?: () => void) => {
-				signal.throwIfAborted();
-				const certificate = parseProcessCertificate(input);
-				if (!certificate || tail.entries.has(certificate.id)) return;
-				const refs = referencedArtifacts(certificate);
-				const projected = () => refs.reduce((n, ref) => n + (tail.artifacts.has(ref) ? 0 : ref.size), tail.artifacts.bytes);
-				const { maxBytes, maxCertificates } = this.limits;
-				let size = projected();
-				if (tail.allocated && (tail.allocated >= maxCertificates || size > maxBytes || !fits(tail.allocated + 1, size))) {
-					bytes += tail.artifacts.bytes;
-					count += tail.allocated;
-					queue.add(tail = open());
-					size = projected();
+	/** Persist a batch of already-captured certificates inside one SQLite metadata transaction. */
+	async putBatch(
+		entries: readonly {
+			readonly certificate: ProcessProvenanceCertificate;
+			readonly artifacts?: VerifiedArtifactClosure;
+		}[],
+		signal?: AbortSignal,
+	): Promise<readonly Sha256Digest[]> {
+		if (!entries.length || signal?.aborted) return [];
+		const persisted: Sha256Digest[] = [];
+		await this.artifacts.runWithCapture(undefined, () =>
+			this.withPublication(async () => {
+				for (const { certificate, artifacts } of entries) {
+					if (signal?.aborted) break;
+					const view = artifacts instanceof ArtifactReadView ? artifacts : undefined;
+					const saved = await this.artifacts
+						.runWithCapture(view, () => this.put(certificate))
+						.catch(() => false);
+					if (saved) persisted.push(certificate.id);
 				}
-				if (size > maxBytes || !maxCertificates) return;
-				for (const batch of queue) {
-					if (batch === tail || (bytes + size <= maxBytes && count + tail.allocated < maxCertificates)) break;
-					bytes -= batch.artifacts.bytes;
-					count -= batch.allocated;
-					void drop(batch);
-					ready.resolve();
-				}
-				const { executablePath, argvDigest } = certificate.prototype;
-				const commandKey = processCommandKey(executablePath, argvDigest);
-				tail.artifacts.retainCaptured(refs, this.artifacts.currentCapture()!);
-				tail.allocated++;
-				tail.entries.set(certificate.id, { commandKey, certificate, confirm });
-				tail.add(executablePath, certificate.weakKey, commandKey);
-				this.writing.add(tail);
-				if (!fits(tail.allocated + 1, size)) ready.resolve();
-				return true;
-			},
-			flush: async (publish: (certificate: ProcessProvenanceCertificate) => Promise<boolean>, stable: (key: string) => boolean, changed: () => void) => {
-				for (const batch of queue) {
-					if (signal.aborted) return;
-					const { entries, artifacts } = batch;
-					if (entries.size) await this.withPublication(() => this.artifacts.runWithCapture(artifacts, async () => {
-						for (const [id, { certificate, commandKey }] of entries) {
-							if (signal.aborted) break;
-							if (!stable(commandKey) || !(await publish(certificate).catch(() => false))) entries.delete(id);
-						}
-					}));
-					if (!signal.aborted) for (const { commandKey, confirm } of entries.values())
-						if (stable(commandKey)) confirm?.();
-					await drop(batch);
-					if (!signal.aborted) changed();
-				}
-			},
-			dispose: () => Promise.all([...queue].map(drop)),
-		};
-	}
-	discardQueued(commandKey: string) {
-		for (const batch of this.writing) if (batch.commands.delete(commandKey))
-			for (const [id, entry] of batch.entries) if (entry.commandKey === commandKey) batch.entries.delete(id);
+			}),
+		);
+		return persisted;
 	}
 	loadArtifacts(
 		input: readonly ArtifactReference[] | ProcessProvenanceCertificate,
@@ -1102,22 +1049,9 @@ export class ProvenanceCertificateStore {
 		retained?: ArtifactSource,
 		resident?: ResidentArtifactPool,
 	): Promise<VerifiedArtifactClosure | undefined> {
-		return this.read(async signal => {
+		return this.read(async (signal) => {
 			const references = "weakKey" in input ? referencedArtifacts(input) : input;
-			const limits = { maxStoredBytes: this.limits.maxBytes, resident };
-			if (!retained && "weakKey" in input) for (const batch of this.writing) {
-				if (batch.signal.aborted || batch.entries.get(input.id)?.certificate !== input) continue;
-				// Acquire the immutable bytes before yielding. A concurrent commit may release its batch.
-				const view = new ArtifactReadView(this.artifacts, limits);
-				try {
-					view.retainCaptured(references, batch.artifacts);
-					return view;
-				} catch (error) {
-					await view.dispose();
-					throw error;
-				}
-			}
-			return this.artifacts.load(references, signal, retained, limits);
+			return this.artifacts.load(references, signal, retained, { maxStoredBytes: this.limits.maxBytes, resident });
 		}, signal);
 	}
 	/** A finite publication owns its payloads until sealing; other processes cannot collect between its writes. */
@@ -1577,23 +1511,6 @@ export class ProvenanceCertificateStore {
 		skipId?: (id: Sha256Digest) => boolean | Promise<boolean>,
 	): AsyncGenerator<ProcessProvenanceCertificate> {
 		const maxChunks = speculativeConfig().filesystem.maxManifestChunks;
-		if (this.writing.size) {
-			const considered = new Set(excludedCertificates);
-			for (const batch of [...this.writing].reverse()) {
-				if (!batch.keys.has(`${executablePath}\0${weakKey}`)) continue;
-				for (const [id, { certificate }] of [...batch.entries].reverse()) {
-					signal?.throwIfAborted();
-					this.signal.throwIfAborted();
-					if (certificate.weakKey !== weakKey || certificate.prototype.executablePath !== executablePath ||
-						considered.has(id) || certificateMaxManifestChunks(certificate) > maxChunks) continue;
-					if (skipId && await skipId(id)) continue;
-					if (batch.signal.aborted || !this.writing.has(batch) || !batch.entries.has(id)) continue;
-					considered.add(id);
-					yield certificate;
-				}
-			}
-			excludedCertificates = considered;
-		}
 		const idRows = await this.query(
 			"SELECT id FROM certificates WHERE weakKey = ? AND executable = ? ORDER BY createdAt DESC, id DESC",
 			[weakKey, executablePath],
@@ -1681,7 +1598,6 @@ export class ProvenanceCertificateStore {
 	}
 	private available(match: (index: CertificateIndex) => boolean | undefined, signal?: AbortSignal) {
 		if (signal?.aborted || this.lifecycle.sealed) return;
-		for (const batch of this.writing) if (!batch.signal.aborted && match(batch)) return true;
 		const index = this.peekCertificateIndexSync();
 		return index && match(index);
 	}
@@ -1775,28 +1691,19 @@ export class ProvenanceCertificateStore {
 			(index) => weakKeys.some((k) => index.keys.has(`${executablePath}\0${k}`)),
 		);
 	}
-	private includeWrites(executables: ReadonlySet<string>, commands?: ReadonlySet<string>) {
-		if (!this.writing.size) return { executables, commands };
-		const files = new Set(executables), names = commands && new Set(commands);
-		for (const batch of this.writing) if (!batch.signal.aborted) {
-			for (const e of batch.executables) files.add(e);
-			if (names) for (const c of batch.commands) names.add(c);
-		}
-		return { executables: files, commands: names };
-	}
 	private static readonly EMPTY_FILTER_SET: ReadonlySet<string> = Object.freeze(new Set<string>());
 	/** Synchronous fast filter snapshot when the read-only index matches the live database revision. */
 	knownFilterFast(signal?: AbortSignal): { readonly executables: ReadonlySet<string>; readonly commands?: ReadonlySet<string> } | undefined {
 		if (signal?.aborted || process.platform !== "linux" || this.publication.getStore()?.active || this.lifecycle.sealed)
 			return undefined;
 		const cached = this.peekCertificateIndexSync();
-		if (cached) return this.includeWrites(cached.executables, cached.commandsComplete ? cached.commands : undefined);
+		if (cached) return { executables: cached.executables, commands: cached.commandsComplete ? cached.commands : undefined };
 		if (!this.readonlyDb) {
 			try {
 				statSync(path.join(this.root, "metadata.sqlite"), { bigint: true });
 			} catch (error) {
 				if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-					return this.includeWrites(ProvenanceCertificateStore.EMPTY_FILTER_SET, ProvenanceCertificateStore.EMPTY_FILTER_SET);
+					return { executables: ProvenanceCertificateStore.EMPTY_FILTER_SET, commands: ProvenanceCertificateStore.EMPTY_FILTER_SET };
 				}
 			}
 		}
