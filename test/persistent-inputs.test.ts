@@ -24,12 +24,36 @@ import {
 import { ArtifactReadView, ProvenanceCertificateStore } from "../src/reuse-store.ts";
 import { captureFileDependency, ProcessReusePlanner } from "../src/process-reuse.ts";
 import { createExecPrototype, sealProcessCertificate } from "../src/provenance-certificate.ts";
-import { TimelineInterval } from "../src/task-timing.ts";
+import { runDetachedPublication, TaskTimeline, TimelineInterval } from "../src/task-timing.ts";
 import { createClosedSearchProfile } from "../src/pi-tool-invocation.ts";
 import { storeMetadata, storePeer } from "./process-fixture.ts";
 
 vi.mock("node:fs/promises", { spy: true });
 afterEach(() => vi.restoreAllMocks());
+test("detached publication cannot pause the producing tool or spend its inputs", async () => {
+	let time = 0;
+	vi.spyOn(performance, "now").mockImplementation(() => time);
+	const release = Promise.withResolvers<void>();
+	let queued: Promise<void> | undefined;
+	try {
+		const { computation } = await TimelineInterval.measure(async () => {
+			time = 1;
+			queued = runDetachedPublication(async () => {
+				TimelineInterval.use(new TimelineInterval(0, 1));
+				await TimelineInterval.outside(() => release.promise);
+			});
+			time = 2;
+			await TimelineInterval.outside(() => { time = 3; });
+			time = 4;
+		});
+		expect(new TaskTimeline(0).recordCall([{ computation }], 0, time)).toMatchObject({
+			toolComputeMs: 3, hiddenComputeMs: 0, adoptionWaitMs: 1, subcomputationHits: 0,
+		});
+	} finally {
+		release.resolve();
+		await queued;
+	}
+});
 const linux = test.skipIf(process.platform !== "linux" || !process.env.PI_SPEC_HELD_EXEC);
 const memoryBudget = 256 * 1024;
 const metadata = async (targets: readonly string[]) =>

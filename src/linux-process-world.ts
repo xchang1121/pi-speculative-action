@@ -210,7 +210,7 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 				effect: "unbounded" as const,
 				requirements: UNRESTRICTED_PROCESS_EFFECTS,
 			}),
-			outputs: applied ? binding.outputs : undefined,
+			get outputs() { return applied ? binding.outputs : undefined; },
 			executionMs: binding.executionMs,
 			retain: (scope: ExecutionScope) => ({ [Symbol.dispose]: backend.borrowBinding(binding, scope)![Symbol.dispose] }),
 			get available() { return backend.bindingAvailable(binding); },
@@ -291,6 +291,7 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 							learn, inputs, reuseEnabled, acceptOperationScope, onLaunched,
 						),
 			speculation: {
+				reserveOnMiss: true,
 				tools: options.completedOnly ? options.tools : undefined,
 				capabilities: UNRESTRICTED_PROCESS_EFFECTS.capabilities,
 				acceptsCheckpoint: (checkpoint, cwd) => workspaceSandbox.acceptsCheckpoint(checkpoint, cwd),
@@ -353,13 +354,8 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 					const status = await backend.check(false, cwd);
 					if (status.state !== "ready") throw new Error(status.detail);
 					backend.prewarm();
-					const selected = await qualify(cwd);
-					const prepared = await workspaceSandbox.prepare(cwd, {
-						...workspaceOptions,
-						driver: selected.driver,
-						signal,
-					});
-					qualifiedDrivers.set(path.resolve(cwd), prepared);
+					const selected = await workspaceSandbox.prepareRoute(cwd, { ...workspaceOptions, signal });
+					qualifiedDrivers.set(path.resolve(cwd), selected);
 				},
 				refresh: (cwd, writtenPaths) => {
 					if (writtenPaths?.length) workspaceSandbox.recordKnownWrites(cwd, writtenPaths);
@@ -371,7 +367,7 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 					const invocation = operation ?? processInvocation(context.action.executionContext);
 					if (!invocation) throw new Error("execution action has no process invocation");
 					const sourceRoot = path.resolve(context.cwd);
-					const selected = (operation && qualifiedDrivers.get(sourceRoot)) || (await qualify(sourceRoot));
+					const selected = qualifiedDrivers.get(sourceRoot) ?? await workspaceSandbox.qualify(workspaceOptions);
 					const parent = workspaceSandbox.checkpoint(context.parentCheckpoint, sourceRoot);
 					const initialPrep =
 						!operation && selected.driver === "in_memory"
@@ -436,6 +432,7 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 										}
 										prepared = ready;
 									}
+									if (!prepared) await context.acquireExecution?.();
 									inputs = backend.fileInputs(sourceRoot, context.signal, context.inputs);
 									const work = prepared;
 									return await workspaceSandbox.capture({

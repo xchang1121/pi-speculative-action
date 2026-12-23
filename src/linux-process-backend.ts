@@ -130,7 +130,6 @@ import {
 	slash,
 	speculativeTempDir,
 	isForegroundPriority,
-	runDetachedBackground,
 	stableEqual,
 	waitForForegroundDrain,
 	waitForForegroundIdle,
@@ -231,10 +230,9 @@ import {
 	UTSNAME_BYTES,
 	workspaceOperand,
 	workspaceWriteRecordKey,
-	writesWithin,
 } from "./execution-observer.ts";
 import type { TimelineDependency } from "./task-timing.ts";
-import { TimelineInterval } from "./task-timing.ts";
+import { runDetachedPublication, TimelineInterval } from "./task-timing.ts";
 import type {
 	SandboxWorkspaceChange,
 	SandboxWorkspaceContext,
@@ -514,7 +512,6 @@ interface SessionWriter {
 	trace?: WriterTraceState;
 	readonly pid?: number;
 	pids?: readonly number[];
-	closedPids?: readonly number[];
 	written?: readonly string[];
 	workspaceWrites?: readonly WorkspaceWriteRecord[];
 	external?: readonly string[];
@@ -874,7 +871,11 @@ interface ProcessConsumer {
 	readonly computation?: ProcessComputation;
 	readonly parentProof?: ReturnType<typeof executionDomainProof>;
 	readonly validationCache?: SharedValidationCache;
-	readonly delivery: "ready" | { boostedWait: () => boolean; onRetryAfterDelivery?: () => void };
+	readonly delivery: "ready" | {
+		boostedWait: () => boolean;
+		onRetryAfterDelivery?: () => void;
+		acquireExecution?: ExecutionResourceContext["acquireExecution"];
+	};
 	readonly producer?: Pick<ProcessHandoff, "ownership" | "advance">;
 }
 interface ObservedImage {
@@ -1195,7 +1196,7 @@ export class LinuxProcessReuseBackend {
 		};
 		// A producer's temporary capture would cause withPublication to skip its SQLite transaction.
 		void this.publications.serialize(() => this.store.artifacts.runWithCapture(undefined, () =>
-			runDetachedBackground(() => TimelineInterval.outside(flush)),
+			runDetachedPublication(flush),
 		)).catch(error => this.setError(undefined, `history:${errorMessage(error)}`));
 		return writer;
 	}
@@ -1424,18 +1425,20 @@ export class LinuxProcessReuseBackend {
 	}
 	bindingChange(binding: ProcessExecutionBinding, paths: readonly string[], applied?: ReadonlyMap<string, unknown>): "direct" | "disjoint" | "unknown" {
 		const invocation = this.handoffs.resolveBinding(binding, binding.scope);
-		const latest = this.handoffs.results(binding.key, binding.scope)[0];
-		if (!invocation || !latest?.dependencyCertificate.complete) return "unknown";
-		// Only a refresh supplies a delivery. Live invalidation still sees all paths.
+		const version = this.handoffs.bindingResult(binding, binding.scope);
+		if (!invocation || !version?.dependencyCertificate.complete) return "unknown";
+		// A parent can deliver a newer child interval without refreshing that child's subscription.
+		// A receipt identifies an applied effect, never the inputs of another version.
 		const delivered = new Set<string>();
-		if (applied?.size) for (const e of latest.result.journal) {
-			if (e.kind !== "workspace" || !stableEqual(applied.get(e.path), e)) continue;
-			delivered.add(e.path);
-			delivered.add(path.dirname(e.path));
-		}
+		if (applied?.size) for (const certificate of this.handoffs.results(binding.key, binding.scope))
+			for (const e of certificate.result.journal) {
+				if (e.kind !== "workspace" || !stableEqual(applied.get(e.path), e)) continue;
+				delivered.add(e.path);
+				delivered.add(path.dirname(e.path));
+			}
 		const changed = filesystemPathIndex(delivered.size ? paths.filter(p => !delivered.has(p)) : paths);
 		let overlap = changed.hasAncestorOrSelf(invocation.cwd) || changed.hasAncestorOrSelf(invocation.executable);
-		for (const dep of latest.dependencyCertificate.dependencies) {
+		for (const dep of version.dependencyCertificate.dependencies) {
 			if (dep.kind === "free_port") continue;
 			if (changed.hasExact(dep.path) || (dep.kind === "file" && dep.aliases?.some(changed.hasExact))) return "direct";
 			overlap ||= changed.hasAncestorOrSelf(dep.path) ||
@@ -1801,7 +1804,6 @@ export class LinuxProcessReuseBackend {
 				return withFilesystemReadView(undefined, async (view) => {
 					const stableDevices = speculativeConfig().processReuse.stableDevices;
 					const nativeObserveEnv = {
-						snapshot: snapshotTrace,
 						guardFilesystemSemanticsWithin: [options.sourceRoot],
 						hasEffectPreimage: false,
 						isEphemeralCandidate: (target: string) =>
@@ -1811,7 +1813,7 @@ export class LinuxProcessReuseBackend {
 					};
 					await yieldToForeground();
 					const wholeObservedPromise = output && observeExecutionInterval(
-						trace,
+						snapshotTrace,
 						{
 							image: invocation.shell, cwd: request.cwd, outputEndpoints,
 							captureOutput: canAdopt && output.captureComplete !== false,
@@ -1908,7 +1910,7 @@ export class LinuxProcessReuseBackend {
 										return;
 									const endpoints = source.image.context.outputEndpoints;
 									const observedInterval = await observeExecutionInterval(
-										trace,
+										snapshotTrace,
 										{
 											image: source.image.executable, cwd: source.image.cwd, execution: { pid: source.pid, start },
 											outputEndpoints: endpoints, outputFlags: source.image.outputFlags ?? [0, 0],
@@ -1996,7 +1998,7 @@ export class LinuxProcessReuseBackend {
 				recordedChildren.delete(source);
 				void sealing.serialize(async () => {
 					try {
-						const pending = await runDetachedBackground(() => withRetainedFilesystemReadView(() => seal([entry])));
+						const pending = await runDetachedPublication(() => withRetainedFilesystemReadView(() => seal([entry])));
 						if (pending) return void recordedChildren.set(source, pending);
 					} catch (error) {
 						this.setError(undefined, "actor_child:" + errorMessage(error));
@@ -2110,7 +2112,7 @@ export class LinuxProcessReuseBackend {
 				lifetime.defer(channel?.retain());
 				const publication = lifetime.move();
 				void this.publications.track(
-					runDetachedBackground(() => withRetainedFilesystemReadView(finishObservation))
+					runDetachedPublication(() => withRetainedFilesystemReadView(finishObservation))
 						.finally(() => publication.dispose())
 						.catch(error => this.setError(undefined, `actor_observation:${errorMessage(error)}`)),
 				);
@@ -2141,7 +2143,7 @@ export class LinuxProcessReuseBackend {
 		};
 		if (!owned) return publish();
 		const signal = this.publicationController.signal;
-		void this.publications.track(runDetachedBackground(() =>
+		void this.publications.track(runDetachedPublication(() =>
 			waitForForegroundIdle(signal, this.publicationDemand.signal)
 				.then(() => publish(signal))
 				.catch(() => undefined)
@@ -2181,7 +2183,10 @@ export class LinuxProcessReuseBackend {
 		const keys = processLookupKeys(prototype);
 		const reserved = await TimelineInterval.outside(() => this.acquireProcess(keys, {
 			projection, scope, signal, computation: session,
-			delivery: { onRetryAfterDelivery: request && input.onRetryAfterDelivery, boostedWait: () => session.domainBoosted || isForegroundPriority() },
+			delivery: {
+				acquireExecution: input.acquireExecution, onRetryAfterDelivery: request && input.onRetryAfterDelivery,
+				boostedWait: () => session.domainBoosted || isForegroundPriority(),
+			},
 		}));
 		if (reserved.kind === "work") return {
 			kind: "work" as const,
@@ -3285,6 +3290,7 @@ export class LinuxProcessReuseBackend {
 					let certificateID: Sha256Digest | undefined;
 					let unattributed: ExecutionObservation | undefined;
 					let writer: SessionWriter | undefined;
+					let exitTrace: TraceTail | undefined;
 					let observedSubtree: ExecutionSubtreeSelection | undefined;
 					let resolveOwnership: (() => void) | undefined;
 					const failureDetail = (error: unknown) =>
@@ -3655,7 +3661,7 @@ export class LinuxProcessReuseBackend {
 											return true;
 										};
 										const res = await observeExecutionInterval(
-											tail,
+											exitTrace ?? (await tail.read()),
 											{
 												image, cwd: logicalCwd, execution: domain?.execution, outputEndpoints,
 												outputFlags: domain?.execution ? (request.outputFlags ?? ([0, 0] as const)) : undefined,
@@ -3695,7 +3701,8 @@ export class LinuxProcessReuseBackend {
 							const clock = await domain.resume();
 							if (!clock) throw session.signal.reason ?? new Error("process_exit_unproven");
 							sealSignal.throwIfAborted();
-							const events = (await domain.rootTrace.read()).byPid.get(domain.pid);
+							exitTrace = await domain.rootTrace.read();
+							const events = exitTrace.byPid.get(domain.pid);
 							const status = events?.findLast((event) => event.name === "terminated")?.result;
 							if (status === undefined) throw new Error("process_exit_unproven");
 							writer.endedAt = Date.now();
@@ -3784,13 +3791,6 @@ export class LinuxProcessReuseBackend {
 								this.handoffs.complete(weakKey, work);
 							const own = writer!;
 							const named = workspaceOperand([session.workspace.sandboxRoot, session.sourceRoot]);
-							const closedWriterPids = (obs: ExecutionObservation) =>
-								obs.complete &&
-								!obs.taints.some((taint) =>
-									["network", "ipc", "unsupported_syscall"].includes(taint),
-								)
-									? obs.pids
-									: undefined;
 							const buildObservedMap = (observation: ExecutionObservation) => {
 								const observedMap = new Map<string, WorkspaceObservedAccess>();
 								for (const item of observation.paths) {
@@ -3827,7 +3827,14 @@ export class LinuxProcessReuseBackend {
 								return observedMap;
 							};
 							own.pids = observation.pids;
-							own.closedPids = closedWriterPids(observation);
+							if (observedSubtree && own.endedAt !== undefined && observation.complete &&
+								!observation.taints.some(t => t === "network" || t === "ipc" || t === "unsupported_syscall")) {
+								// Close only the opens witnessed in this execution interval, never an earlier image of the same PID.
+								for (const write of observedSubtree.writes) {
+									if (!write.opened || write.pid === undefined || write.at < own.startedAt - 1 || Math.max(write.at, write.endAt ?? write.at) > own.endedAt + 1) continue;
+									closedWrites.set(write, Math.min(own.endedAt, closedWrites.get(write) ?? Infinity));
+								}
+							}
 							// Direct PID-indexed lookup avoids scanning all historical writers on every leaf settlement.
 							const collectDescendants = () => {
 								const found: SessionWriter[] = [];
@@ -4032,15 +4039,8 @@ export class LinuxProcessReuseBackend {
 										else if (transferable) {
 											own.evidence = dependencyCertificate;
 											own.evidenceOrigins = evidence.dependencyOrigins;
-											if (observedSubtree) {
-												for (const line of observedSubtree.ordered)
-													if (!session.fileEvidence.has(line)) session.fileEvidence.set(line, own);
-											} else {
-												const journals = tail.byPid.values();
-												for (const lines of journals)
-													for (const line of lines)
-														if (!session.fileEvidence.has(line)) session.fileEvidence.set(line, own);
-											}
+											for (const line of observedSubtree?.ordered ?? [])
+												if (!session.fileEvidence.has(line)) session.fileEvidence.set(line, own);
 										}
 										if (taints.size) {
 											this.add(session.task, "tainted");
@@ -5279,7 +5279,7 @@ function createObservedPathWalker(options: {
 	return walk;
 }
 async function observeExecutionInterval(
-	tail: TraceTail,
+	snap: TraceTail,
 	spec: {
 		readonly image: string;
 		readonly cwd: string;
@@ -5294,7 +5294,6 @@ async function observeExecutionInterval(
 		readonly signal?: AbortSignal;
 	},
 	env: {
-		readonly snapshot?: TraceTail;
 		readonly guardFilesystemSemanticsWithin: readonly string[];
 		readonly hasEffectPreimage: boolean;
 		readonly isEphemeralCandidate: (raw: string) => boolean;
@@ -5309,8 +5308,6 @@ async function observeExecutionInterval(
 	readonly ephemeralPaths?: Set<string>;
 	readonly unsealedWrites: boolean;
 }> {
-	const snap = env.snapshot ?? (await tail.read());
-	const traceSource = env.snapshot ? { read: async () => snap } : tail;
 	const subtree = spec.execution ? await selectExecutionSubtree(snap, spec.execution, spec.signal) : undefined;
 	const closedSubtree = subtree && subtree.incompleteProcesses.length === 0 ? subtree : undefined;
 	const intervalWrites = closedSubtree ? closedSubtree.writes : snap.writes;
@@ -5337,7 +5334,7 @@ async function observeExecutionInterval(
 		}
 	}
 	const captureOutput = spec.captureOutput && (env.hasEffectPreimage || !unsealedWrites);
-	let obs = await observeExecution(traceSource, spec.image, spec.cwd, {
+	let obs = await observeExecution({ read: async () => snap }, spec.image, spec.cwd, {
 		...env.observeOptions,
 		platformFingerprint: spec.platformFingerprint,
 		scheduling: spec.scheduling,
@@ -6925,87 +6922,61 @@ type WorkspaceWriteInquiry = {
 	readonly owner?: string;
 	readonly processes?: ReadonlySet<number>;
 };
-function completedClosedPids(
+// Each trace event has one identity in the parent journal and all selected subtrees.
+const closedWrites = new WeakMap<TracedWrite, number>();
+async function foreignWrites(
 	writers: Iterable<SessionWriter>,
-	fromBound: number,
-): Map<string, SessionWriter[]> {
-	const completed = new Map<string, SessionWriter[]>();
-	for (const writer of writers)
-		if (writer.endedAt !== undefined && writer.endedAt < fromBound)
-			for (const pid of writer.closedPids ?? []) {
-				const key = `${writer.owner}:${pid}`;
-				const records = completed.get(key) ?? [];
-				records.push(writer);
-				completed.set(key, records);
-			}
-	return completed;
-}
-function isCompletedClosedWrite(
-	completed: ReadonlyMap<string, readonly SessionWriter[]>,
-	owner: string,
-	write: TracedWrite,
-): boolean {
-	if (write.pid === undefined) return false;
-	const records = completed.get(`${owner}:${write.pid}`);
-	if (!records) return false;
-	const writeEnd = Math.max(write.at, write.endAt ?? write.at);
-	return records.some((record) => write.at >= record.startedAt - 1 && writeEnd <= record.endedAt! + 1);
+	input: Omit<WorkspaceWriteInquiry, "resolveWorkspaceWrites">,
+	conflicts: (write: TracedWrite, paths: readonly string[]) => boolean,
+): Promise<boolean> {
+	// Epoch trace times and Date.now() share millisecond quantization.
+	const from = input.from - 1, until = input.until + 1;
+	for (const writer of writers) {
+		if (!writer.trace || writer.startedAt > until || input.exclude.includes(writer.id) || (writer.endedAt ?? Infinity) < from) continue;
+		const trace = await readWriterTrace(writer);
+		if ((writer.endedAt ?? Infinity) < from) continue;
+		if (trace.unsafe) return true;
+		for (const write of trace.writes) {
+			if (writer.owner === input.owner && input.processes?.has(write.pid!)) continue;
+			if (write.at > until) continue;
+			const end = write.opened ? closedWrites.get(write) ?? Infinity : Math.max(write.at, write.endAt ?? write.at);
+			if (end < from) continue;
+			if (!write.paths || conflicts(write, write.paths)) return true;
+		}
+	}
+	return false;
 }
 /** The workspace owner can inspect caller-owned native traces even while that caller is blocked. */
 export async function observeWorkspaceWrites(
 	workspace: SandboxWorkspaceContext,
 	input: WorkspaceWriteInquiry,
 ): Promise<boolean> {
-	const writers = workspaceWriterRecords(workspace);
-	// Both Date.now() and epoch+hrtime trace timestamps are floored to 1 ms quantization against wall time.
-	const fromBound = input.from - 1;
-	const untilBound = input.until + 1;
 	const operand = workspaceOperand([workspace.sandboxRoot, workspace.sourceRoot]);
 	const toWorkspaceRelative = (raw: string) => operand(raw.length > 1 && raw.endsWith("/") ? raw.slice(0, -1) : raw);
-	const completed = completedClosedPids(writers, fromBound);
 	const workspaceWrites: (WorkspaceWriteRecord & { readonly at: number })[] = [];
-	for (const other of writers) {
-		if (
-			!other.trace ||
-			input.exclude.includes(other.id) ||
-			other.startedAt > untilBound ||
-			(other.endedAt ?? Infinity) < fromBound
-		)
-			continue;
-		const { writes: tail, unsafe } = await readWriterTrace(other);
-		// Shared parent traces retain the child's original opens after its complete tree has exited.
-		if ((other.endedAt ?? Infinity) < fromBound) continue;
-		if (unsafe) return true;
-		for (const write of tail) {
-			if (other.owner === input.owner && input.processes?.has(write.pid!)) continue;
-			if (isCompletedClosedWrite(completed, other.owner, write)) continue;
-			const writeEnd = Math.max(write.at, write.endAt ?? write.at);
-			// Non-open write intervals [at, endAt] intersect [from, until]; open handles stay live past `at`.
-			if (!write.opened && writeEnd < fromBound) continue;
-			if (write.at > untilBound) continue;
-			if (!write.paths) return true;
-			const operands: { readonly path: string; readonly followFinal: boolean }[] = [];
-			let sawExternal = false;
-			for (let slot = 0; slot < write.paths.length; slot++) {
-				const rawTarget = write.paths[slot];
-				if (!rawTarget) continue;
-				const rawRel = toWorkspaceRelative(rawTarget);
-				if (rawRel === undefined) {
-					sawExternal = true;
-					continue;
-				}
-				operands.push({ path: rawRel, followFinal: write.followFinal?.[slot] ?? true });
+	const conflict = await foreignWrites(workspaceWriterRecords(workspace), input, (write, paths) => {
+		const operands: { readonly path: string; readonly followFinal: boolean }[] = [];
+		let sawExternal = false;
+		for (let slot = 0; slot < paths.length; slot++) {
+			const rawTarget = paths[slot];
+			if (!rawTarget) continue;
+			const rawRel = toWorkspaceRelative(rawTarget);
+			if (rawRel === undefined) {
+				sawExternal = true;
+				continue;
 			}
-			if (!operands.length) continue;
-			workspaceWrites.push({
-				at: write.at,
-				operands,
-				...(write.naming ? { naming: write.naming } : {}),
-				...(write.naming && sawExternal ? { externalPeer: true as const } : {}),
-			});
+			operands.push({ path: rawRel, followFinal: write.followFinal?.[slot] ?? true });
 		}
-	}
-	return input.resolveWorkspaceWrites(workspaceWrites);
+		if (!operands.length) return false;
+		workspaceWrites.push({
+			at: write.at,
+			operands,
+			...(write.naming ? { naming: write.naming } : {}),
+			...(write.naming && sawExternal ? { externalPeer: true as const } : {}),
+		});
+		return false;
+	});
+	return conflict || input.resolveWorkspaceWrites(workspaceWrites);
 }
 function writerOwnership(
 	session: ActiveSession,
@@ -7337,7 +7308,6 @@ async function privateCommits(
 			: { kind: "complete" as const };
 	return { changes, before, hostBefore, proof };
 }
-/** Reuse `writesWithin`'s open-handle and finite-interval semantics with exited-tree exclusion via `closedPids`. */
 async function privateInterference(
 	session: ActiveSession,
 	paths: ReadonlySet<string>,
@@ -7345,10 +7315,6 @@ async function privateInterference(
 	owned: readonly SessionWriter[] = [],
 ) {
 	const targets = new Set<string>();
-	// Both Date.now() and epoch+hrtime trace timestamps are floored to 1 ms quantization against wall time.
-	const fromBound = since - 1;
-	const untilBound = Date.now() + 1;
-	const processes = new Set(owned.flatMap((writer) => writer.pids ?? []));
 	for (const target of paths)
 		for (let name = target; ; name = path.dirname(name)) {
 			targets.add(name);
@@ -7358,27 +7324,10 @@ async function privateInterference(
 				targets.add(path.join(liveOverlay.overlay.upperDir, liveOverlay.relative));
 			if (name === "/") break;
 		}
-	const writers = session.task.ownWriters;
-	const completed = completedClosedPids(writers, fromBound);
-	for (const writer of writers)
-		if (writer.trace && !owned.includes(writer) && (writer.endedAt ?? Infinity) >= fromBound) {
-			const tail = await readWriterTrace(writer);
-			// Shared parent traces retain an exited child's opens after its complete tree has exited.
-			if ((writer.endedAt ?? Infinity) < fromBound) continue;
-			if (
-				tail.unsafe ||
-				writesWithin(
-					tail.writes.filter(
-						(write) => !processes.has(write.pid!) && !isCompletedClosedWrite(completed, writer.owner, write),
-					),
-					targets,
-					fromBound,
-					untilBound,
-				)
-			)
-				return true;
-		}
-	return false;
+	return foreignWrites(session.task.ownWriters, {
+		from: since, until: Date.now(), owner: session.token,
+		exclude: owned.map(w => w.id), processes: new Set(owned.flatMap(w => w.pids ?? [])),
+	}, (_, names) => names.some(name => targets.has(name)));
 }
 function speculativeProducerProof(ready: ReadyBackend, deniedPaths: readonly string[], policy = POLICY_ID) {
 	return Object.freeze({

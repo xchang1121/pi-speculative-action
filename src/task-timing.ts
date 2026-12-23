@@ -9,6 +9,7 @@ import type { WorldReuseMetrics } from "./execution-world.ts";
 import { emptyWorldReuseMetrics } from "./execution-world.ts";
 import {
 	dependencyOrder,
+	runDetachedBackground,
 	incrementCounts as increment,
 	nonNegativeFinite as metric,
 	isRecord as record,
@@ -188,6 +189,11 @@ const collecting = new AsyncLocalStorage<{
 	producer?: ComputationProducer;
 }>();
 const calculating = new AsyncLocalStorage<CalculationClock | undefined>();
+/** A queued publication inherits attribution, but cannot pause or spend its caller's execution. */
+export function runDetachedPublication<T>(publish: () => Promise<T>): Promise<T> {
+	const producer = collecting.getStore()?.producer;
+	return calculating.run(undefined, () => collecting.run({ producer }, () => runDetachedBackground(publish)));
+}
 const identityNamespace = randomUUID();
 let nextIdentity = 0;
 function computationCollection(producer = collecting.getStore()?.producer) {

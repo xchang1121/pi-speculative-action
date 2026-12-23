@@ -629,6 +629,8 @@ export interface SpeculativeExecutionRoute {
 	readonly scope: ExecutionWorldScope;
 	readonly backend: string;
 	readonly fingerprint: string;
+	/** This provider can resolve a cache hit without starting an execution. */
+	readonly reserveOnMiss?: true;
 	/** Backend-authenticated parent state this route can materialize; never a result-freshness proof. */
 	readonly acceptsCheckpoint?: (checkpoint: WorldCheckpoint) => boolean;
 	/** Live policy check for whether an exclusive branch on this route can be adopted by the Actor. */
@@ -740,6 +742,8 @@ export class ExecutionRetired extends DOMException {
 }
 /** Backend resources remain scoped and revocable; discovery alone grants no adoption authority. */
 export interface ExecutionResourceContext {
+	/** Reserve new execution only on a miss. A cache change interrupts the wait and requires a fresh lookup. */
+	readonly acquireExecution?: (changed?: AbortSignal) => Promise<void>;
 	/** The cache can close after it has retired this request and detached already-completed work. */
 	readonly lifetimeSignal?: AbortSignal;
 	readonly inputs?: (path?: string) => Iterable<object>;
@@ -949,7 +953,7 @@ export interface ExecutionWorldOperation {
 	readonly fingerprint?: (request: ExecutionWorldRequest) => string | Promise<string>;
 	/** Idempotent and concurrency-safe; reject while unavailable so resolution can try the next world. */
 	readonly prepare?: (input: ExecutionWorldPreparation) => Promise<void>;
-	/** Lightweight background refresh triggered after workspace writes or on subsequent turns. */
+	/** Lightweight background refresh triggered at turn startup and after workspace writes. */
 	readonly refresh?: (cwd: string, writtenPaths?: readonly string[]) => void;
 	/** Read-only health and diagnostics. It must not weaken or bypass route preparation. */
 	readonly diagnostics?: (
@@ -957,6 +961,8 @@ export interface ExecutionWorldOperation {
 	) => ExecutionWorldDiagnosticReport | Promise<ExecutionWorldDiagnosticReport>;
 }
 export interface ExecutionWorldSpeculation<Context, Output> extends ExecutionWorldOperation {
+	/** Call acquireExecution after lookup and before creating a workspace or launching any process. */
+	readonly reserveOnMiss?: true;
 	/** Let the authoritative call select and adopt its own speculation. */
 	readonly servesActor?: (tool: string, args: unknown) => boolean;
 	/** Check after the call returns, before waiting for a possibly lagging speculation stream. */
@@ -1306,6 +1312,7 @@ export class ExecutionWorldRouter<Context, Output, ObservationContext = Context>
 					.admit(async () => {
 						await qualifyExecutionWorld(world, "speculation", preparation);
 						await world.speculation!.prepare!(preparation);
+						world.speculation!.refresh?.(resolvedCwd);
 						this.observeRoute(world.id, "speculation", resolvedCwd, "ready", "Route prepared successfully");
 					})
 					.catch(() => {
@@ -1432,6 +1439,8 @@ export class ExecutionWorldRouter<Context, Output, ObservationContext = Context>
 					if (kind === "speculation" && world.speculation?.separateAuthoritative?.(request)) {
 						Object.defineProperty(route, "separateAuthoritative", { value: true });
 					}
+					if (kind === "speculation" && world.speculation?.reserveOnMiss)
+						Object.defineProperty(route, "reserveOnMiss", { value: true });
 					Object.freeze(route);
 					if (qualified !== undefined)
 						this.qualifications.set(route, {

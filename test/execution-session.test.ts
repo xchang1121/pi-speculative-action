@@ -72,9 +72,11 @@ test("joins independent handles at capacity, admits an Actor, and validates reta
 	const session = new LocalExecutionSession<string>({
 		settings: () => ({ enabled: true, maxConcurrentActions: 1, resourceCacheMaxEntries: 32 }),
 		key,
-		route: async () => shared,
+		route: async () => ({ ...shared, reserveOnMiss: true }),
 		authorize: async () => ({ ok: true }),
-		fork: async (call) => {
+		fork: async (call, _key, _route, _id, _signal, resources) => {
+			if (call.input.path === "0") return capture(call, "0");
+			await resources.acquireExecution!();
 			forks++;
 			await gate.wait();
 			return capture(call, await readDisk(call));
@@ -87,6 +89,8 @@ test("joins independent handles at capacity, admits an Actor, and validates reta
 	});
 	try {
 		const first = session.speculate(read("A")); const second = session.speculate(read("A")); await gate.entered;
+		// The only slot is in use. A cached result from the execution world remains available.
+		expect(await session.speculate(read("0")).completion).toMatchObject({ status: "completed", output: "0" });
 		expect(await session.speculate(read("B")).completion).toMatchObject({ status: "rejected", reason: "concurrency_limit" });
 		expect(await session.speculate(read("dependent"), { after: first.runID }).completion).toMatchObject({ status: "rejected", reason: "concurrency_limit" });
 		session.release(first.runID); session.release(first.runID);

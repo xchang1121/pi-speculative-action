@@ -240,6 +240,7 @@ interface PendingResultView<Output> {
 
 type Outcome<Output> = CandidateExecutionSettlement<WorldBranch<Output>>;
 const rejectedOutput = new Error("output_rejected");
+const noCapacity = new Error("concurrency_limit");
 type WaitWatch = Parameters<NonNullable<ExecutionResourceContext["onActorWait"]>>[0];
 interface Entry<Output> {
 	readonly id: string;
@@ -425,7 +426,8 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 	private readonly controller = new AbortController();
 	private readonly handles = new Map<string, Handle<Output>>();
 	private readonly captures = new Set<object>();
-	private readonly capacityWaiters = new Set<() => void>();
+	private readonly capacityWaiters = new Map<Entry<Output>, () => void>();
+	private readonly executing = new Set<Entry<Output>>();
 	private readonly running = new Set<Entry<Output>>();
 	private readonly adoptedHandles = new Set<string>();
 	private readonly unadoptableKeys = new Map<string, { readonly id: string; readonly reason: string; readonly deniedRoute?: string }>();
@@ -442,16 +444,17 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		};
 	}
 	private finishRunning(entry: Entry<Output>) {
-		if (this.running.delete(entry)) for (const wake of this.capacityWaiters) wake();
+		this.running.delete(entry);
+		if (this.executing.delete(entry)) for (const wake of this.capacityWaiters.values()) wake();
 	}
 	private capacityLimit() {
 		return this.hooks.settings().maxConcurrentActions ?? speculativeConfig().runtime.maxConcurrentActions;
 	}
 	private reclaimCapacity(detached?: boolean, abort = true) {
-		const need = this.running.size - this.capacityLimit() + this.capacityWaiters.size + 1;
+		const need = this.executing.size - this.capacityLimit() + this.capacityWaiters.size + 1;
 		if (need <= 0 || detached) return need <= 0;
 		const draining: Entry<Output>[] = [], rejected: Entry<Output>[] = [], idle: Entry<Output>[] = [];
-		for (const entry of this.running) {
+		for (const entry of this.executing) {
 			if (entry.controller.signal.aborted) draining.push(entry);
 			else if (!this.hasActiveLeases(entry)) (entry.outcome?.status === "failed" ? rejected : idle).push(entry);
 		}
@@ -459,6 +462,25 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		if (victims.length < need) return false;
 		if (abort) for (const victim of victims) victim.controller.abort(new ExecutionRetired());
 		return true;
+	}
+	private async acquireExecution(entry: Entry<Output>, detached: boolean, capacity: AbortSignal, changed?: AbortSignal) {
+		const { signal } = entry.controller;
+		signal.throwIfAborted();
+		if (this.executing.has(entry)) return;
+		while (this.executing.size + (detached ? this.capacityWaiters.size : 0) >= this.capacityLimit()) {
+			if (changed?.aborted) return;
+			// A delivery can join during the provider's asynchronous lookup. It cannot wait for a slot.
+			if (capacity.aborted || entry.waiters?.size || !this.reclaimCapacity(detached)) throw noCapacity;
+			const slot = Promise.withResolvers<void>();
+			this.capacityWaiters.set(entry, slot.resolve);
+			try {
+				await waitForCompletion(slot.promise, AbortSignal.any(changed ? [signal, capacity, changed] : [signal, capacity]));
+			} finally {
+				this.capacityWaiters.delete(entry);
+			}
+			signal.throwIfAborted();
+		}
+		if (!changed?.aborted) this.executing.add(entry);
 	}
 	private nextID() {
 		return "run-" + ++this.sequence;
@@ -844,7 +866,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			}
 		}
 	}
-	private run(entry: Entry<Output>, parent?: Entry<Output>): Promise<void> {
+	private run(entry: Entry<Output>, parent: Entry<Output> | undefined, detached: boolean, capacity: AbortSignal): Promise<void> {
 		return withPromotablePriority(async (join) => {
 			entry.join = join;
 			const { call, key, route, id, controller } = entry;
@@ -858,6 +880,8 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 				stopWatch = undefined;
 			};
 			try {
+				const acquireExecution = (changed?: AbortSignal) => this.acquireExecution(entry, detached, capacity, changed);
+				if (!route.reserveOnMiss) await acquireExecution();
 				this.hooks.event?.(call, id, route, "running", 0);
 				const evaluation = await TimelineInterval.measure(
 					() =>
@@ -868,6 +892,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 							id,
 							controller.signal,
 							{
+								acquireExecution,
 								lifetimeSignal: this.controller.signal,
 								inputs: !parent ? inputs.lookup : undefined,
 								onInputSource: (source) => {
@@ -933,13 +958,13 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 				this.finishRunning(entry);
 				const failure = entry.outcome?.status === "failed"
 					? entry.outcome.cause
-					: cause("execution", "candidate_failed", errorDetail(error));
+					: error === noCapacity ? cause("admission", noCapacity.message) : cause("execution", "candidate_failed", errorDetail(error));
 				settle(entry, {
 					status: "failed",
 					cause: Object.freeze(failure),
 					executionMs: finiteValue(performance.now() - started),
 				});
-				this.hooks.event?.(
+				if (error !== noCapacity || route.reserveOnMiss) this.hooks.event?.(
 					call,
 					id,
 					route,
@@ -1031,6 +1056,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					const runningExclusive =
 						!entry.outcome && entry.route.reuse === "exclusive_branch";
 					if (
+						this.capacityWaiters.has(entry) ||
 						(runningExclusive && (effect !== "workspace_mutation" || match.kind !== "exact")) ||
 						(!entry.outcome && entry.route.separateAuthoritative === true)
 					) {
@@ -1327,42 +1353,23 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 						const permission = await this.hooks.authorize(call, key, route, admission, false);
 						admission.throwIfAborted();
 						if (!permission.ok) return { status: "rejected", reason: permission.reason };
-						// Authorization and capacity waits can both expose a new producer, including a sealed one.
-						// Recheck the same cache before claiming a slot, with no await between lookup and insertion.
-						for (;;) {
-							if (base && !this.canFork(base)) continue prepare;
-							// A producer may have appeared during authorization or a capacity wait. Give it the
-							// same validation, timeout and lease handling as any other hit.
-							if (this.pool.lookup(key, false).some(({ entry: item }) =>
-								item.parent === base && !seen.has(item) &&
-								(item.outcome?.status === "succeeded" || item.route.fingerprint === route.fingerprint),
-							)) {
-								admitted?.();
-								admitted = undefined;
-								continue prepare;
-							}
-							if (this.running.size + (options.detached ? this.capacityWaiters.size : 0) < this.capacityLimit()) {
-								entry = this.makeEntry(call, key, route, id);
-								this.link(entry, base);
-								this.pool.insert(entry);
-								this.running.add(entry);
-								break;
-							}
-							if (capacity.signal.aborted || !this.reclaimCapacity(options.detached))
-								return { status: "rejected", reason: "concurrency_limit" };
-							const slot = Promise.withResolvers<void>();
-							this.capacityWaiters.add(slot.resolve);
-							try {
-								await waitForCompletion(slot.promise, AbortSignal.any([admission, capacity.signal]));
-							} finally {
-								this.capacityWaiters.delete(slot.resolve);
-							}
-							admission.throwIfAborted();
-							if (capacity.signal.aborted) return { status: "rejected", reason: "concurrency_limit" };
+						// Publish the reservation atomically. Cache readers never need an execution permit.
+						if (base && !this.canFork(base)) continue prepare;
+						if (this.pool.lookup(key, false).some(({ entry: item }) =>
+							item.parent === base && !seen.has(item) &&
+							(item.outcome?.status === "succeeded" || item.route.fingerprint === route.fingerprint),
+						)) {
+							admitted?.();
+							admitted = undefined;
+							continue prepare;
 						}
+						entry = this.makeEntry(call, key, route, id);
+						this.link(entry, base);
+						this.pool.insert(entry);
+						this.running.add(entry);
 						this.attach(handle, entry);
 						admitted?.();
-						this.lifetime.track(this.run(entry, pinned));
+						this.lifetime.track(this.run(entry, pinned, !!options.detached, capacity.signal));
 						pinned = undefined;
 						break;
 					}

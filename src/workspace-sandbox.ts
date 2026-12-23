@@ -5252,7 +5252,14 @@ export class WorkspaceSandboxService {
 		);
 		return true;
 	}
-	async prepare(
+	private bindLiveSource(watchKey: string, driver: "thinkfs" | "overlayfs", options: WorkspaceSandboxOptions) {
+		const { overlayfsBinary, fusermountBinary, thinkfsBinary, thinkfsStoreDir } = options;
+		const live = { driver, overlayfsBinary, fusermountBinary, thinkfsBinary, thinkfsStoreDir };
+		this.liveOverlayOptions.set(watchKey, live);
+		return live;
+	}
+	/** Route availability is independent of baseline materialization. */
+	async prepareRoute(
 		cwd: string,
 		options: PrepareSandboxWorkspaceOptions = {},
 	): Promise<QualifiedWorkspaceSandboxDriver> {
@@ -5262,19 +5269,18 @@ export class WorkspaceSandboxService {
 		const sourceRoot = path.resolve(cwd);
 		if (!(await lstat(sourceRoot)).isDirectory()) throw new Error("workspace root is not a directory");
 		options.signal?.throwIfAborted();
-		if ((qualified.driver === "overlayfs" || qualified.driver === "thinkfs") && options.liveLower) {
-			const watchKey = filesystemPathKey(sourceRoot);
-			this.liveOverlayOptions.set(watchKey, {
-				driver: qualified.driver,
-				overlayfsBinary: options.overlayfsBinary,
-				fusermountBinary: options.fusermountBinary,
-				thinkfsBinary: options.thinkfsBinary,
-				thinkfsStoreDir: options.thinkfsStoreDir,
-			});
-			await this.warmLiveOverlayBaseline(sourceRoot).join(options.signal);
-			this.warmBaselineMounts(sourceRoot, watchKey);
-		}
+		if ((qualified.driver === "overlayfs" || qualified.driver === "thinkfs") && options.liveLower)
+			this.bindLiveSource(filesystemPathKey(sourceRoot), qualified.driver, options);
 		return Object.freeze(qualified);
+	}
+	async prepare(cwd: string, options: PrepareSandboxWorkspaceOptions = {}): Promise<QualifiedWorkspaceSandboxDriver> {
+		const qualified = await this.prepareRoute(cwd, options);
+		if ((qualified.driver === "overlayfs" || qualified.driver === "thinkfs") && options.liveLower) {
+			const sourceRoot = path.resolve(cwd);
+			await this.warmLiveOverlayBaseline(sourceRoot).join(options.signal);
+			this.warmBaselineMounts(sourceRoot, filesystemPathKey(sourceRoot));
+		}
+		return qualified;
 	}
 	private inMemoryAncestorOverlay(parent: WorkspaceCheckpoint): InMemoryFileOverlay | undefined {
 		const overlay = new Map<string, { readonly content: ContentVersion; readonly mode: number }>();
@@ -5838,14 +5844,7 @@ export class WorkspaceSandboxService {
 			const sharedLive = !nextDirectories && reuseWatcher && live;
 			if (sharedLive) {
 				const liveDriver: "thinkfs" | "overlayfs" = driver === "thinkfs" ? "thinkfs" : "overlayfs";
-				const liveOpts: LiveOverlayMountOptions = {
-					driver: liveDriver,
-					overlayfsBinary: options.overlayfsBinary,
-					fusermountBinary: options.fusermountBinary,
-					thinkfsBinary: options.thinkfsBinary,
-					thinkfsStoreDir: options.thinkfsStoreDir,
-				};
-				this.liveOverlayOptions.set(watchKey, liveOpts);
+				const liveOpts = this.bindLiveSource(watchKey, liveDriver, options);
 				const candidateBaseline = await this.ensureLiveOverlayBaseline(
 					sourceRoot,
 					watchKey,

@@ -1887,6 +1887,10 @@ interface ProcessResident {
 	binding?: ProcessExecutionBinding;
 	work?: HandoffRecord;
 }
+function residentCertificate(resident?: ProcessResident) {
+	const state = resident?.work?.state;
+	return state?.status === "completed" ? state.result.candidate : undefined;
+}
 export type ProcessHandoffAcquisition<Plan> =
 	| {
 			readonly kind: "hit";
@@ -1941,6 +1945,8 @@ interface AcquireOptions<Plan> extends HandoffKeys {
 	readonly inputs?: ProcessInputView;
 	readonly excludeHandoff?: (handoff: ProcessHandoff) => boolean;
 	readonly onRetryAfterDelivery?: () => void;
+	/** A negative lookup may request capacity. Only a producer that owns execution may become joinable. */
+	readonly acquireExecution?: (changed: AbortSignal) => Promise<void>;
 	readonly producer?: ProcessProducer;
 }
 /** Owns completed process evidence and pending producers. */
@@ -2000,21 +2006,22 @@ export class ProcessHandoffRegistry<Invocation = never> {
 		if (this.lifetime.sealed || !Number.isFinite(executionMs) || executionMs < 0 || this.maxRetainedBytes <= 0) return;
 		const snapshot = immutableSnapshot(invocation);
 		if (!isImmutableSnapshot(snapshot)) return;
+		// A launched producer owns its version even when another version has identical arguments.
+		const launched = handoff && this.record(key, handoff);
+		if (launched?.state.status === "running" && !launched.binding && sameScope(launched.scope, scope) &&
+			launched.executablePath === executablePath)
+			return this.retainBinding(key, launched.resident, launched.scope!, snapshot, executionMs);
 		for (const previous of this.residents.values())
 			if (
 				previous.binding?.key === key &&
 				previous.binding.scope.sessionID === scope.sessionID &&
-				previous.work?.state.status !== "running" &&
+				!previous.work &&
 				previous.executablePath === executablePath &&
 				stableEqual(this.invocations.get(previous.binding)?.value, snapshot)
 			) {
 				this.invocations.get(previous.binding)!.executionMs = executionMs;
 				return previous.binding;
 			}
-		const launched = handoff && this.record(key, handoff);
-		if (launched?.state.status === "running" && !launched.binding && sameScope(launched.scope, scope) &&
-			launched.executablePath === executablePath)
-			return this.retainBinding(key, launched.resident, launched.scope!, snapshot, executionMs);
 		const owner = snapshotExecutionScope(scope);
 		return owner && this.retainBinding(key, { executablePath, borrowers: 0 }, owner, snapshot, executionMs);
 	}
@@ -2029,13 +2036,13 @@ export class ProcessHandoffRegistry<Invocation = never> {
 		const bytes = Buffer.byteLength(JSON.stringify(value));
 		if (bytes > this.maxRetainedBytes) return;
 		const owner = new WeakRef(this.invocations);
+		const version = (): ProcessProvenanceCertificate | undefined => residentCertificate(owner.deref()?.get(binding)?.resident);
+		const outputs = () => version()?.result.journal.filter(event => event.kind === "workspace");
 		const binding: ProcessExecutionBinding = Object.freeze({
 			key,
-			outputs: resident.work?.state.status === "completed" &&
-				resident.work.state.result.candidate.result.journal.some(event => event.kind === "workspace") ? () => {
-					const state = owner.deref()?.get(binding)?.resident.work?.state;
-					return state?.status === "completed" ? state.result.candidate.result.journal.filter(e => e.kind === "workspace") : undefined;
-				} : undefined,
+			get outputs() {
+				return version()?.result.journal.some(event => event.kind === "workspace") ? outputs : undefined;
+			},
 			scope,
 			get executionMs(): number {
 				return owner.deref()?.get(this)?.executionMs ?? 0;
@@ -2074,6 +2081,10 @@ export class ProcessHandoffRegistry<Invocation = never> {
 				record.binding?.scope.sessionID === scope.sessionID ? [record.binding] : [],
 			),
 		);
+	}
+	/** Refresh evidence belongs to the issued version, never a later occupant of the same key. */
+	bindingResult(binding: ProcessExecutionBinding, scope: ExecutionScope) {
+		return scope.sessionID === binding.scope.sessionID ? residentCertificate(this.invocations.get(binding)?.resident) : undefined;
 	}
 	/** Copying a digest/descriptor cannot mint a capability. Revocation affects subsequent admissions. */
 	resolveBinding(
@@ -2214,6 +2225,7 @@ export class ProcessHandoffRegistry<Invocation = never> {
 		let declined: Set<ProcessHandoff> | undefined;
 		let changed = new AbortController();
 		let historyChecked = false;
+		let acquireExecution = request.acquireExecution;
 		const wake = () => changed.abort();
 		const watchKeys = lookupKeys(request);
 		for (const watchKey of watchKeys) {
@@ -2328,6 +2340,12 @@ export class ProcessHandoffRegistry<Invocation = never> {
 					)) {
 						request.onRetryAfterDelivery();
 						request.signal?.throwIfAborted();
+					}
+					if (acquireExecution) {
+						await acquireExecution(stop);
+						if (!stop.aborted) acquireExecution = undefined;
+						// Even a new running peer (with no result yet) can have appeared while awaiting admission.
+						continue;
 					}
 					return {
 						kind: "work",
