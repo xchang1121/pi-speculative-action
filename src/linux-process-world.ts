@@ -1,14 +1,12 @@
 import { getShellConfig, type BashOperations } from "@earendil-works/pi-coding-agent";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { lstatSync } from "node:fs";
 import path from "node:path";
 import type { ActionKey } from "./action-semantics.ts";
 import type { SpeculativeAgentExecutionWorld } from "./agent-execution-world.ts";
 import { projectProcessEnvironment, speculativeConfig } from "./config-schema.ts";
-import type { ExecutionOperationBinding, ExecutionScope, ToolInvocation, ToolSettlement, WorldCheckpoint } from "./execution-world.ts";
+import type { ExecutionScope, ToolInvocation, ToolSettlement, WorldCheckpoint } from "./execution-world.ts";
 import {
 	currentExecutionScope,
-	isPoisonedEffectCommit,
 	registerExecutionWorld,
 	snapshotExecutionScope,
 	toolErrorSettlement,
@@ -17,12 +15,11 @@ import {
 import type { LinuxProcessBackendOptions, ProcessDelivery } from "./linux-process-backend.ts";
 import { LinuxProcessReuseBackend } from "./linux-process-backend.ts";
 import { isRecord } from "./primitives.ts";
-import type { ProcessExecutionBinding } from "./process-reuse.ts";
 import { spawnControlled } from "./process-startup.mjs";
 import { controlledRuntimeEnvironment } from "./subcompute.ts";
 import { LeaseScope } from "./runtime-lifecycle.ts";
-import type { WorkspaceCheckpoint, WorkspaceDirectoryReads, WorkspaceExecutionSnapshot, WorkspaceSandboxOptions } from "./workspace-sandbox.ts";
-import { UnprovenWorkspaceRead, WorkspaceSandboxService } from "./workspace-sandbox.ts";
+import type { WorkspaceExecutionSnapshot, WorkspaceSandboxOptions } from "./workspace-sandbox.ts";
+import { WorkspaceSandboxService } from "./workspace-sandbox.ts";
 let cachedProcessHelpers: Promise<[any, any]> | undefined;
 const loadProcessHelpers = () =>
 	(cachedProcessHelpers ??= Promise.all([
@@ -201,34 +198,6 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 		thinkfsStoreDir,
 		liveLower: true,
 	};
-	const operations = new WeakMap<ExecutionOperationBinding, { binding: ProcessExecutionBinding; permissionKey: string }>();
-	const describeOperation = (binding: ProcessExecutionBinding, permission: ActionKey, applied = true) => {
-		const descriptor = Object.freeze({
-			backend: "linux_process_reuse",
-			identity: binding.key,
-			permissionHash: permission.hash,
-			semantics: Object.freeze({
-				effect: "unbounded" as const,
-				requirements: UNRESTRICTED_PROCESS_EFFECTS,
-			}),
-			get outputs() { return applied ? binding.outputs : undefined; },
-			executionMs: binding.executionMs,
-			retain: (scope: ExecutionScope) => ({ [Symbol.dispose]: backend.borrowBinding(binding, scope)![Symbol.dispose] }),
-			get available() { return backend.bindingAvailable(binding); },
-			change: (paths: readonly string[], applied?: ReadonlyMap<string, unknown>) => backend.bindingChange(binding, paths, applied),
-		});
-		operations.set(descriptor, { binding, permissionKey: permission.key });
-		return descriptor;
-	};
-	const operationFor = (action: ActionKey) => {
-		const operation = (action.executionContext as ToolInvocation | undefined)?.operation;
-		if (!operation) return undefined;
-		const issued = operations.get(operation.binding);
-		const binding = issued?.binding;
-		if (!binding || !backend.bindingAvailable(binding) || operation.permission.key !== issued?.permissionKey)
-			throw new Error("internal process binding is unavailable");
-		return binding;
-	};
 	const qualifiedDrivers = new Map<string, Awaited<ReturnType<WorkspaceSandboxService["qualify"]>>>();
 	let backendChecked = false;
 	const qualify = async (sourceRoot: string) => {
@@ -241,7 +210,6 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 		sourceRoot: string, action: ActionKey, parentCheckpoint: WorldCheckpoint | undefined,
 		snapshot: WorkspaceExecutionSnapshot, session: ProcessDelivery, adoptable: boolean,
 	) => {
-		const operation = (action.executionContext as ToolInvocation | undefined)?.operation;
 		const valid = !session.unadoptable?.();
 		const branch = workspaceSandbox.branch(
 			{
@@ -249,7 +217,7 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 				validate: () => session.validate(),
 				verifyUnderLocks: session.verifyContinuity ? () => session.verifyContinuity!() : undefined,
 			},
-			operation ? { ...snapshot, publication: "inputs" } : adoptable && valid ? { ...snapshot, commitBase: "live" } : snapshot,
+			adoptable && valid ? { ...snapshot, commitBase: "live" } : snapshot,
 		);
 		const deliver = (commit: () => Promise<ToolSettlement>) => () => session.ownership.commit(commit);
 		const dispose = branch.dispose?.bind(branch);
@@ -257,10 +225,7 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 			effectFree: branch.effectFree === true && valid,
 			capturedBytes: branch.capturedBytes + (session.evidenceBytes?.() ?? 0),
 			computationDependencies: session.computationDependencies(),
-			operations: Object.freeze(options.completedOnly ? [] : session.executionBindings().map((binding) =>
-				describeOperation(binding, operation?.permission ?? action),
-			)),
-			commit: operation ? branch.commit : deliver(branch.commit.bind(branch)),
+			commit: deliver(branch.commit.bind(branch)),
 			...(branch.commitValidated ? { commitValidated: deliver(branch.commitValidated.bind(branch)) } : {}),
 			dispose: async () => {
 				try {
@@ -281,32 +246,28 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 			actorMetrics: () => backend.actorMetrics(),
 			observeOperations: options.completedOnly
 				? undefined
-				: ({ action, scope, learn, inputs, cwd, signal, enabled, reuseEnabled, acceptOperationScope, onLaunched }, execute, observe) =>
+				: ({ scope, inputs, cwd, signal, enabled, reuseEnabled, acceptOperationScope, onLaunched }, execute, observe) =>
 						backend.observeBindings(
 							scope,
 							() => (enabled && cwd ? backend.observeNative(cwd, scope, signal, execute) : execute()),
-							(bindings, computations, applied) => {
-								const described = action ? bindings.map((binding) => describeOperation(binding, action, applied.has(binding))) : [];
-								observe(described, computations);
-							},
-							learn, inputs, reuseEnabled, acceptOperationScope, onLaunched,
+							observe,
+							inputs, reuseEnabled, acceptOperationScope, onLaunched,
 						),
 			speculation: {
 				reserveOnMiss: true,
 				tools: options.completedOnly ? options.tools : undefined,
 				capabilities: UNRESTRICTED_PROCESS_EFFECTS.capabilities,
 				acceptsCheckpoint: (checkpoint, cwd) => workspaceSandbox.acceptsCheckpoint(checkpoint, cwd),
-				adoptable: (request) => Boolean(request.action && operationFor(request.action)) || backend.canAdoptProcess(),
+				adoptable: () => backend.canAdoptProcess(),
 				fingerprint: async (request) => {
 					backendChecked = true;
 					const { action } = request;
 					const tool = action?.tool ?? request.tool;
 					const invocation = action && processInvocation(action.executionContext);
-					const operation = action && operationFor(action);
-					const cwd = operation ? backend.bindingWorkspace(operation) : invocation?.cwd;
-					if (action && !operation && !invocation)
+					const cwd = invocation?.cwd;
+					if (action && !invocation)
 						throw new Error("execution action has no process invocation");
-					if (tool && !operation && !options.tools.includes(tool))
+					if (tool && !options.tools.includes(tool))
 						throw new Error("Complete host process outlet is not bound");
 					const [processFingerprint, workspaceFingerprint] = await Promise.all([
 						backend.fingerprint(),
@@ -363,9 +324,7 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 					else workspaceSandbox.prewarm(cwd);
 				},
 				execute: async (context) => {
-					using lease = backend.borrowBinding(operationFor(context.action), context.executionScope);
-					const operation = lease?.binding;
-					const invocation = operation ?? processInvocation(context.action.executionContext);
+					const invocation = processInvocation(context.action.executionContext);
 					if (!invocation) throw new Error("execution action has no process invocation");
 					const sourceRoot = path.resolve(context.cwd);
 					const selected = qualifiedDrivers.get(sourceRoot) ?? await workspaceSandbox.qualify(workspaceOptions);
@@ -373,21 +332,10 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 					await using version = parent && new LeaseScope();
 					version?.defer(parent?.retain());
 					const inherited = parent && workspaceSandbox.inMemoryAncestorOverlay(parent);
-					const initialPrep =
-						!operation && selected.driver === "in_memory"
-							? initialProcessPreparation(sourceRoot, invocation, parent)
-							: ({ kind: "full" } as const);
-					let preparation: { kind: "full" } | { kind: "observed"; directories: WorkspaceDirectoryReads } = initialPrep;
-					let triedOversizeObserved = false;
-					let lastObserved: WorkspaceDirectoryReads | undefined =
-						initialPrep.kind === "observed" ? initialPrep.directories : undefined;
-					let triedObservedOperation = false;
 					let materialize = !!parent && !inherited;
 					const repeat = new Error("multiple process launches require a shared workspace");
-					const operationOutput = (exit: unknown): ToolSettlement => ({ result: { content: [], details: { exit } }, isError: false });
 					for (;;) {
-						const directories = preparation.kind === "observed" ? preparation.directories : undefined;
-						const adoptable = Boolean(operation) || backend.canAdoptProcess();
+						const adoptable = backend.canAdoptProcess();
 						const onUnadoptable: typeof context.onUnadoptable = options.completedOnly
 							? (reason, state) => context.onUnadoptable?.(reason, { transient: state?.transient })
 							: context.onUnadoptable;
@@ -399,7 +347,7 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 								const outlet = Promise.withResolvers<ProcessExecutor>();
 								let launches = 0;
 								let exitCode: number | null | undefined;
-								const tool = operation ? undefined : (async (): Promise<ToolSettlement> => {
+								const tool = (async (): Promise<ToolSettlement> => {
 									try {
 										const result = await coordinator.runWith({
 											execute: async (request) => {
@@ -414,9 +362,9 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 										return { ...toolErrorSettlement(error), exitCode };
 									}
 								})();
-								const request = tool ? await Promise.race([first.promise, tool.then(() => {
+								const request = await Promise.race([first.promise, tool.then(() => {
 									throw new Error("process-backed tool bypassed the process execution outlet");
-								})]) : undefined;
+								})]);
 								let prepared: Extract<Awaited<ReturnType<typeof backend.prepareProcess>>, { kind: "work" }> | undefined;
 								let inputs: ReturnType<typeof backend.fileInputs>;
 								try {
@@ -429,7 +377,7 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 												for (const event of ready.output) current.onData(event.data);
 												return { exitCode: ready.exit.kind === "code" ? ready.exit.code : null };
 											} });
-											const output = tool ? await tool : operationOutput(ready.exit);
+											const output = await tool;
 											if (launches > 1) throw repeat;
 											context.signal.throwIfAborted();
 											return { output, changes: ready.changes, executionMetrics: { reuse: admission.metrics() } };
@@ -465,18 +413,16 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 											admission = session.delivery;
 											try {
 												outlet.resolve(session.executor);
-												const output = operation ? operationOutput((await session.executeBinding(operation)).exit) : await tool!;
+												const output = await tool;
 												return { output, changes: await session.seal() };
 											} finally {
 												await session.close();
 											}
 										},
-									}, parent, directories);
+									}, parent);
 								} catch (error) {
-									if (request) {
-										outlet.reject(error);
-										await tool?.catch(() => undefined);
-									}
+									outlet.reject(error);
+									await tool.catch(() => undefined);
 									throw error;
 								} finally {
 									prepared?.release();
@@ -489,51 +435,7 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 							context.signal.throwIfAborted();
 							materialize = true;
 							if (error === repeat) continue;
-							if (
-								preparation.kind === "full" &&
-								error instanceof Error &&
-								error.message.includes("workspace snapshot exceeds configured limits")
-							) {
-								if (lastObserved && !triedOversizeObserved) {
-									triedOversizeObserved = true;
-									preparation = { kind: "observed", directories: lastObserved };
-									lastObserved = undefined;
-									continue;
-								}
-								if (operation && selected.driver === "in_memory" && !triedObservedOperation) {
-									triedObservedOperation = true;
-									const opPrep = initialProcessPreparation(
-										sourceRoot,
-										invocation,
-										parent,
-										backend.bindingPreparationHints(operation)?.cwd,
-									);
-									if (opPrep.kind === "observed") {
-										preparation = opPrep;
-										continue;
-									}
-								}
-							}
-							if (
-								preparation.kind === "full" ||
-								isPoisonedEffectCommit(error) ||
-								!(error instanceof UnprovenWorkspaceRead) ||
-								error.plan.kind === "unrecoverable"
-							)
-								throw error;
-							if (error.plan.kind === "directories") {
-								const next = new Map(error.plan.directories);
-								const prev = preparation.kind === "observed" ? preparation.directories : undefined;
-								const expanded =
-									!prev ||
-									next.size > prev.size ||
-									[...next].some(([dir, depth]) => prev.get(dir) !== depth);
-								lastObserved = next;
-								preparation = expanded ? { kind: "observed", directories: next } : { kind: "full" };
-							} else {
-								lastObserved = undefined;
-								preparation = { kind: "full" };
-							}
+							throw error;
 						}
 					}
 				},
@@ -578,54 +480,4 @@ function processInvocation(value: unknown): ToolInvocation["process"] | undefine
 		return undefined;
 	}
 	return processValue;
-}
-/** Seed cwd ancestors and pure-file parent checkpoints for observed-directory in-memory mode. */
-function initialProcessPreparation(
-	sourceRoot: string,
-	invocation: NonNullable<ToolInvocation["process"]> | ProcessExecutionBinding,
-	parent?: WorkspaceCheckpoint,
-	cwdHint?: string,
-): { kind: "full" } | { kind: "observed"; directories: WorkspaceDirectoryReads } {
-	const directories = new Map<string, "entries" | "subtree" | "bounded">([["", "entries"]]);
-	const excludes = speculativeConfig().filesystem.excludes as readonly string[];
-	const isExcludedPath = (relative: string) => relative.split("/").some((segment) => excludes.includes(segment));
-	const seedAncestors = (relativeDir: string): boolean => {
-		for (let cur = relativeDir; cur && cur !== "." && !cur.startsWith("..") && !directories.has(cur); ) {
-			if (isExcludedPath(cur)) return false;
-			directories.set(cur, "entries");
-			const parentDir = path.posix.dirname(cur);
-			if (parentDir === cur) break;
-			cur = parentDir === "." ? "" : parentDir;
-		}
-		return true;
-	};
-	if (parent) {
-		for (let current: WorkspaceCheckpoint | undefined = parent; current; current = current.parent) {
-			for (const change of current.changes) {
-				if (
-					(change.kind === "directory" && !change.validationOnly) ||
-					change.kind === "symlink" ||
-					(change.kind !== "directory" && (change.aliases || change.object))
-				)
-					return { kind: "full" };
-				const rel = path.relative(sourceRoot, path.resolve(change.target)).split(path.sep).join("/");
-				if (rel.startsWith("..") || isExcludedPath(rel)) return { kind: "full" };
-				const dir = change.kind === "directory" ? rel : path.posix.dirname(rel);
-				if (dir && dir !== ".") {
-					try {
-						if (!lstatSync(path.join(sourceRoot, dir)).isDirectory()) return { kind: "full" };
-					} catch {
-						return { kind: "full" };
-					}
-					if (!seedAncestors(dir)) return { kind: "full" };
-				}
-			}
-		}
-	}
-	const invocationCwd = "command" in invocation ? invocation.cwd : cwdHint;
-	if (invocationCwd) {
-		const cwdRel = path.relative(sourceRoot, path.resolve(invocationCwd)).split(path.sep).join("/");
-		if (cwdRel && !cwdRel.startsWith("..")) seedAncestors(cwdRel);
-	}
-	return { kind: "observed", directories };
 }

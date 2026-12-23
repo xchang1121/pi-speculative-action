@@ -27,7 +27,7 @@ import {
 	projectProcessEnvironment,
 	speculativeConfig,
 } from "./config-schema.ts";
-import { controlledRuntimeEnvironment, controlledSubcomputeChannel, withSubcomputeScope } from "./subcompute.ts";
+import { controlledSubcomputeChannel } from "./subcompute.ts";
 import {
 	captureFileContent,
 	contentDigest,
@@ -152,12 +152,10 @@ import {
 	forkedProcessScheduling,
 	hasDistinctObservedStderr,
 	hasObservedOutputStreams,
-	routedProcessIdentity,
 	silentStderrContextKey,
 	validProcessContext,
 } from "./process-context.mjs";
 import type {
-	ProcessExecutionBinding,
 	ProcessHandoff,
 	ProcessWait,
 	ProcessReusePlan,
@@ -442,8 +440,6 @@ type MutableLinuxProcessReuseMetrics = {
 };
 export interface ProcessDelivery {
 	readonly computationDependencies: () => readonly TimelineDependency[];
-	/** Captured exec units in dispatcher arrival order, still speculative until the enclosing branch is adopted. */
-	readonly executionBindings: () => readonly ProcessExecutionBinding[];
 	readonly ownership: ProcessHandoffOwnership;
 	readonly metrics: () => LinuxProcessReuseMetrics;
 	/** True once the session already recorded an irrecoverable whole-branch provenance failure. */
@@ -459,11 +455,6 @@ export interface ProcessDelivery {
 }
 export interface LinuxProcessSession extends ProcessDelivery {
 	readonly executor: ProcessExecutor;
-	/** Execute one retained exec unit in this fresh sandbox; its output is not the enclosing tool's result. */
-	readonly executeBinding: (binding: ProcessExecutionBinding) => Promise<{
-		readonly output: readonly BufferedOutput[];
-		readonly exit: ExitOutcome;
-	}>;
 	/** Seal the session's owned workspace interval before validation. */
 	readonly seal: (changes?: readonly SandboxWorkspaceChange[]) => Promise<readonly SandboxWorkspaceChange[]>;
 	readonly close: () => Promise<void>;
@@ -479,20 +470,6 @@ interface ProcessArguments extends Omit<ProcessLaunchOptions, "outputRoute"> {
 	readonly imageSource?: string;
 	readonly streams?: true; // inherited pipes the launcher holds and settles
 }
-function boundEnvironment(environment: ProcessArguments["environment"]) {
-	const channel = controlledSubcomputeChannel(environment);
-	if (!channel) return { environment };
-	const { PI_SUBCOMPUTE_SOCKET: _socket, PI_SUBCOMPUTE_CONTEXT: _token, ...variables } = environment;
-	return { environment: variables, stepIdentity: channel.identity };
-}
-type BoundProcessInvocation = ProcessArguments & {
-	readonly outputRoute: ProcessLaunchOptions["outputRoute"];
-	readonly stepIdentity?: string;
-	readonly sourceRoot: string;
-	readonly executable: string;
-	readonly producer?: ProcessProducerProof;
-};
-export type NativeProcessInvocation = BoundProcessInvocation;
 interface DispatcherResponse {
 	readonly held?: HeldExecDecision;
 	readonly kind: "hit" | "executed" | "bypass";
@@ -525,7 +502,6 @@ interface SessionWriter {
 	evidenceOrigins?: ReadonlyMap<string, string>;
 	observation?: ExecutionObservation;
 	ownershipReady?: Promise<void>;
-	binding?: ProcessExecutionBinding;
 }
 function mergeObservedAccess(
 	target: Map<string, WorkspaceObservedAccess>,
@@ -673,7 +649,7 @@ interface PreparedProcess {
 interface ProcessComputationInput extends Omit<ExecutionResourceContext, "inputs" | "onInputSource"> {
 	readonly adoptable?: boolean;
 	readonly sourceRoot: string;
-	readonly invocation: ToolProcessInvocation | ProcessExecutionBinding;
+	readonly invocation: ToolProcessInvocation;
 	readonly scope?: ExecutionScope;
 	readonly signal?: AbortSignal;
 }
@@ -684,7 +660,7 @@ interface ProcessSessionInput extends ProcessComputationInput {
 	readonly onStaleMetadata?: (target: string) => void;
 }
 // The reservation belongs to a computation, even if it never needs a process tree.
-function processComputation(input: ProcessComputationInput, publication: AbortSignal, registry: ProcessHandoffRegistry<NativeProcessInvocation>) {
+function processComputation(input: ProcessComputationInput, publication: AbortSignal, registry: ProcessHandoffRegistry) {
 	const notify = input.onConsumerRefs;
 	const onConsumerRefsHandler = (count: number, _waiting: number, boosted: number) => {
 		const priority = boosted > 0;
@@ -706,7 +682,6 @@ function processComputation(input: ProcessComputationInput, publication: AbortSi
 		scope: snapshotExecutionScope(input.scope),
 		ownWriters: [] as SessionWriter[],
 		retire: (): Promise<void>[] => registry.withdrawOwner(session.ownership, "independent"),
-		executionBindings: [] as ProcessExecutionBinding[],
 		computations: [] as TimelineDependency[],
 		incompleteReasons: new Set<string>(),
 		onUnadoptable: input.onUnadoptable,
@@ -966,66 +941,15 @@ function processLookupKeys(prototype: ExecPrototype) {
 	const { executablePath, argvDigest } = prototype;
 	return { weakKey, aliasKey, silentStderrKey, weakKeys, executablePath, commandKey: processCommandKey(executablePath, argvDigest) };
 }
-interface BindingLaunch {
-	binding?: ProcessExecutionBinding;
-	readonly replay?: boolean;
-	readonly descendants?: readonly BindingLaunch[];
-}
-/** Resolve preparation once in launch order, after publication. Each child keeps its own certificate. */
-function bindingRoots(launches: readonly BindingLaunch[], limit = Infinity): readonly ProcessExecutionBinding[] {
-	const covered = new Set<BindingLaunch>(), roots = new Map<Sha256Digest, ProcessExecutionBinding>();
-	for (const launch of launches) {
-		if (!covered.has(launch)) {
-			if (!launch.binding?.available) continue;
-			// A wrapper whose only child supplied the committed version has no stronger rebuild evidence.
-			const children = launch.descendants;
-			if (children?.length === 1 && children[0]?.replay && children[0].binding?.outputs) continue;
-			if (roots.size >= limit) break;
-			roots.set(launch.binding.key, launch.binding);
-		}
-		for (const child of launch.descendants ?? []) covered.add(child);
-	}
-	return Object.freeze([...roots.values()]);
-}
-interface NativeLaunch extends BindingLaunch {
-	readonly order: number;
-	readonly birth?: string;
-	descendants?: NativeLaunch[];
-}
-/** Only links preparation intents. Never infer a computation identity or a proof from process ancestry. */
-function nativeLaunch(observation: NativeObservation, process: HeldExecProcess, order: number, replay = false) {
-	const { live, launches } = observation;
-	let pid = process.pid;
-	let task = !replay || live.size ? processStat(pid) : undefined;
-	const launch: NativeLaunch = { birth: task?.birth, replay, order };
-	launches.push(launch);
-	for (let depth = 0; live.size && task && depth < speculativeConfig().nativeBuild.domainParentDepth; depth++) {
-		const parent = live.get(pid);
-		if (parent?.birth && parent.birth === task.birth) {
-			(parent.descendants ??= []).push(launch);
-			break;
-		}
-		pid = task.parent;
-		if (!(pid > 1)) break;
-		task = processStat(pid);
-	}
-	if (!replay && launch.birth) live.set(process.pid, launch);
-	return launch;
-}
 interface NativeObservation extends Pick<ExecutionResourceContext, "inputs" | "acceptOperationScope"> {
 	readonly onLaunched?: () => void;
 	readonly scope?: ExecutionScope;
 	ordering: number;
 	closed: boolean;
-	readonly learn: boolean;
-	discovered: number;
 	readonly reuseEnabled: boolean;
-	readonly live: Map<number, NativeLaunch>;
-	readonly launches: NativeLaunch[];
 	readonly computations: TimelineDependency[];
 	readonly heldClock: ActorHeldClock;
 	readonly metrics: MutableLinuxProcessReuseMetrics;
-	syncIntercept?: () => void;
 	effects?: Pick<WorkspaceSandboxService, "commitDelta">;
 }
 const OUTPUT_CAPTURE_INCOMPLETE_REASONS: ReadonlySet<string> = new Set([
@@ -1047,16 +971,11 @@ export class LinuxProcessReuseBackend {
 	canAdoptProcess(): boolean {
 		return canReplayObservedProcess();
 	}
-	/** Keep actual completed launches and acknowledged adoptions in their enclosing native call's order. */
+	/** Observe acknowledged child adoptions and held-exec timings inside one native Actor call. */
 	async observeBindings<Value>(
 		scope: ExecutionScope,
 		execute: () => Promise<Value>,
-		observe: (
-			bindings: readonly ProcessExecutionBinding[],
-			computations: readonly TimelineDependency[],
-			applied: ReadonlySet<ProcessExecutionBinding>,
-		) => void,
-		learn = false,
+		observe: (computations: readonly TimelineDependency[]) => void,
 		inputs?: ExecutionResourceContext["inputs"],
 		reuseEnabled = true,
 		acceptOperationScope?: ExecutionResourceContext["acceptOperationScope"],
@@ -1066,14 +985,10 @@ export class LinuxProcessReuseBackend {
 			scope: snapshotExecutionScope(scope),
 			ordering: 0,
 			closed: false,
-			learn,
 			reuseEnabled,
-			discovered: 0,
-			live: new Map(),
 			inputs: reuseEnabled ? inputs : undefined,
 			acceptOperationScope,
 			onLaunched,
-			launches: [],
 			computations: [] as TimelineDependency[],
 			heldClock: new ActorHeldClock(),
 			metrics: emptyWorldReuseMetrics(),
@@ -1083,13 +998,9 @@ export class LinuxProcessReuseBackend {
 		} finally {
 			observation.closed = true;
 			try {
-				observe(
-					bindingRoots(observation.launches.sort((a, b) => a.order - b.order), this.store.limits.maxCertificates),
-					Object.freeze([...observation.computations, ...observation.heldClock.dependencies()]),
-					new Set(observation.launches.flatMap(l => l.replay && l.binding?.outputs ? [l.binding] : [])),
-				);
+				observe(Object.freeze([...observation.computations, ...observation.heldClock.dependencies()]));
 			} catch {
-				/* Learning cannot replace the native result or error. */
+				/* Observation accounting cannot replace the native result or error. */
 			}
 		}
 	}
@@ -1108,7 +1019,7 @@ export class LinuxProcessReuseBackend {
 	private heldExecBoundary?: LinuxHeldExecBoundary;
 	private interceptAllRefs = 0;
 	private nativeRetirement?: Promise<void>;
-	private readonly handoffs: ProcessHandoffRegistry<NativeProcessInvocation>;
+	private readonly handoffs: ProcessHandoffRegistry;
 	private readonly publications = new RuntimeLifecycleLane();
 	private publicationDemand = new AbortController();
 	private flushDemands = 0;
@@ -1422,65 +1333,6 @@ export class LinuxProcessReuseBackend {
 			if (--this.flushDemands === 0) this.publicationDemand = new AbortController();
 		}
 	}
-	borrowBinding(binding: ProcessExecutionBinding | undefined, scope?: ExecutionScope) {
-		return binding && this.handoffs.borrowBinding(binding, scope);
-	}
-	/** The issued operation owns its launch context independently of the enclosing tool's implementation. */
-	bindingAvailable(binding: ProcessExecutionBinding): boolean {
-		if (!binding.available) return false;
-		const invocation = this.handoffs.resolveBinding(binding, binding.scope);
-		if (!invocation) return false;
-		try {
-			return statSync(invocation.cwd).isDirectory();
-		} catch {
-			return false;
-		}
-	}
-	bindingWorkspace(binding: ProcessExecutionBinding): string {
-		return this.boundInvocation(binding, binding.scope).sourceRoot;
-	}
-	/** Path-seeding hints for partial workspace preparation of a remembered operation on oversized repos. */
-	bindingPreparationHints(binding: ProcessExecutionBinding): { readonly cwd: string; readonly args: readonly string[] } {
-		const invocation = this.boundInvocation(binding, binding.scope);
-		return { cwd: invocation.cwd, args: invocation.args };
-	}
-	private boundInvocation(
-		binding: ProcessExecutionBinding,
-		scope: ExecutionScope | undefined,
-	): BoundProcessInvocation {
-		const invocation = this.handoffs.resolveBinding(binding, scope);
-		if (!invocation) throw new Error("process execution binding is unavailable in this scope");
-		return invocation;
-	}
-	executionBindings(scope: ExecutionScope): readonly ProcessExecutionBinding[] {
-		return this.handoffs.bindings(scope);
-	}
-	bindingChange(binding: ProcessExecutionBinding, paths: readonly string[], applied?: ReadonlyMap<string, unknown>): "direct" | "disjoint" | "unknown" {
-		const invocation = this.handoffs.resolveBinding(binding, binding.scope);
-		const version = this.handoffs.bindingResult(binding, binding.scope);
-		if (!invocation || !version?.dependencyCertificate.complete) return "unknown";
-		// A parent can deliver a newer child interval without refreshing that child's subscription.
-		// A receipt identifies an applied effect, never the inputs of another version.
-		const delivered = new Set<string>();
-		if (applied?.size) for (const certificate of this.handoffs.results(binding.key, binding.scope))
-			for (const e of certificate.result.journal) {
-				if (e.kind !== "workspace" || !stableEqual(applied.get(e.path), e)) continue;
-				delivered.add(e.path);
-				delivered.add(path.dirname(e.path));
-			}
-		const changed = filesystemPathIndex(delivered.size ? paths.filter(p => !delivered.has(p)) : paths);
-		let overlap = changed.hasAncestorOrSelf(invocation.cwd) || changed.hasAncestorOrSelf(invocation.executable);
-		for (const dep of version.dependencyCertificate.dependencies) {
-			if (dep.kind === "free_port") continue;
-			if (changed.hasExact(dep.path) || (dep.kind === "file" && dep.aliases?.some(changed.hasExact))) return "direct";
-			overlap ||= changed.hasAncestorOrSelf(dep.path) ||
-				(dep.kind === "file" && !!dep.aliases?.some(changed.hasAncestorOrSelf)) ||
-				(dep.kind === "directory" && dep.entriesDigest !== undefined && changed.hasChildOrSelf(dep.path)) ||
-				(dep.kind === "absence" && dep.parentEntriesDigest !== undefined && changed.hasChildOrSelf(path.dirname(dep.path))) ||
-				((dep.kind === "metadata" || dep.kind === "absence") && changed.hasChildOrSelf(dep.path));
-		}
-		return overlap ? "unknown" : "disjoint";
-	}
 	/** Keep possible publication visible through preparation, execution, and final evidence capture. */
 	async withProducer<Value>(run: () => Promise<Value>): Promise<Value> {
 		this.producers++;
@@ -1566,7 +1418,7 @@ export class LinuxProcessReuseBackend {
 			sourceRoot,
 			scope: snapshotExecutionScope(scope),
 			signal,
-			descriptors: !!this.observations.getStore()?.learn || this.hasReusableWork,
+			descriptors: this.hasReusableWork,
 			probe: (process: HeldExecProcess) =>
 				this.decideHeldExec(process, process.scope, undefined, undefined, undefined, undefined, true),
 			decide: (process: HeldExecProcess) => this.decideHeldExec(process, process.scope),
@@ -1581,15 +1433,11 @@ export class LinuxProcessReuseBackend {
 	): Promise<Value> {
 		let boundary: LinuxHeldExecBoundary | undefined;
 		const owner = snapshotExecutionScope(scope);
-		const observation = this.observations.getStore();
 		try {
 			if (
 				!this.disposal &&
 				process.platform === "linux" &&
-				((observation?.learn && !observation.closed && sameScope(observation.scope, owner)) ||
-					this.hasReusableWork ||
-					(await this.store.mayHaveCertificates(undefined, signal)) ||
-					this.hasReusableWork)
+				(this.hasReusableWork || (await this.store.mayHaveCertificates(undefined, signal)) || this.hasReusableWork)
 			) {
 				const ready = await waitForCompletion(this.heldBoundary(), signal);
 				if (ready.status === "completed") boundary = ready.value;
@@ -1601,18 +1449,11 @@ export class LinuxProcessReuseBackend {
 		if (!boundary) return execute();
 		if (this.store.knownFilterFast(signal) === undefined)
 			await this.store.mayHaveCertificates(undefined, signal).catch(() => false);
-		return this.withDynamicInterceptAll(
-			boundary,
-			observation,
-			owner,
-			() => this.isLearningHeldExec(observation, owner),
-			() => boundary.observe({ ...options, useFilter: true }, execute),
-		);
+		this.syncHeldExecFilter(boundary);
+		return boundary.observe({ ...options, useFilter: true }, execute);
 	}
 	private async withDynamicInterceptAll<Value>(
 		boundary: LinuxHeldExecBoundary,
-		observation: NativeObservation | undefined,
-		scope: ExecutionScope | undefined,
 		needsAll: () => boolean,
 		run: (sync: () => void) => Promise<Value>,
 	): Promise<Value> {
@@ -1627,19 +1468,10 @@ export class LinuxProcessReuseBackend {
 				this.syncHeldExecFilter(boundary);
 			}
 		};
-		const attach = Boolean(observation && !observation.closed && sameScope(observation.scope, scope));
-		const prev = attach ? observation!.syncIntercept : undefined;
-		if (attach) {
-			observation!.syncIntercept = () => {
-				sync();
-				prev?.();
-			};
-		}
 		sync(true);
 		try {
 			return await run(() => sync());
 		} finally {
-			if (attach) observation!.syncIntercept = prev;
 			if (active) {
 				active = false;
 				this.interceptAllRefs--;
@@ -1779,7 +1611,6 @@ export class LinuxProcessReuseBackend {
 			request.signal?.throwIfAborted();
 			const ready = await this.resolveReady();
 			const channel = controlledSubcomputeChannel(request.environment);
-			const learning = Boolean(nativeObs?.learn);
 			const files = this.fileInputs(options.sourceRoot, publishSignal, nativeObs?.inputs);
 			lifetime.defer(() => Promise.resolve(files?.[Symbol.asyncDispose]()).catch(() => undefined));
 			// Watch from before execution; post-exit hashes alone cannot establish what the process read.
@@ -1812,7 +1643,6 @@ export class LinuxProcessReuseBackend {
 			top ??= prototype && register(prototype);
 			const mayIntercept =
 				canAdopt ||
-				learning ||
 				this.hasReusableWork ||
 				(await this.store.mayHaveCertificates(undefined, request.signal));
 			let ended = began;
@@ -2138,8 +1968,8 @@ export class LinuxProcessReuseBackend {
 					}
 				};
 				output = await this.withDynamicInterceptAll(
-					boundary, nativeObs, actorScope,
-					() => this.isLearningHeldExec(nativeObs, actorScope) || (Boolean(record) && recordings < maxRecordedChildren),
+					boundary,
+					() => Boolean(record) && recordings < maxRecordedChildren,
 					(sync) => {
 						syncLocalIntercept = sync;
 						return boundary.trace(
@@ -2227,17 +2057,9 @@ export class LinuxProcessReuseBackend {
 		const { invocation } = input;
 		const ready = await this.resolveReady();
 		const prototype = await TimelineInterval.outside(async () => {
-			if ("environment" in invocation) {
-				if (!request || !pathContains(sourceRoot, path.resolve(request.cwd))) throw new Error("process cwd is unmapped");
-				assertInvocationMatches(invocation, request);
-				return this.topLevelPrototype(invocation, request, projection);
-			}
-			const bound = this.boundInvocation(invocation, scope);
-			if (bound.sourceRoot !== sourceRoot ||
-				(bound.producer && !stableEqual(bound.producer,
-					speculativeProducerProof(ready, sensitivePaths(this.options.storeRoot, this.options.deniedPaths), LEAF_POLICY_ID))))
-				throw new Error("process execution binding is unavailable in this scope");
-			return withSubcomputeScope(async () => (await this.boundRequest(invocation, bound, projection, signal)).prototype);
+			if (!request || !pathContains(sourceRoot, path.resolve(request.cwd))) throw new Error("process cwd is unmapped");
+			assertInvocationMatches(invocation, request);
+			return this.topLevelPrototype(invocation, request, projection);
 		});
 		const keys = processLookupKeys(prototype);
 		const reserved = await TimelineInterval.outside(() => this.acquireProcess(keys, {
@@ -2384,7 +2206,6 @@ export class LinuxProcessReuseBackend {
 		return {
 			ownership: session.ownership,
 			computationDependencies: () => Object.freeze([...session.computations]),
-			executionBindings: () => Object.freeze([...session.executionBindings]),
 			unadoptable: () => session.incompleteReasons.size > 0,
 			evidenceBytes: () =>
 				(session.topLevelEvidence ? estimateStructuredBytes(session.topLevelEvidence) : 0) +
@@ -2464,7 +2285,6 @@ export class LinuxProcessReuseBackend {
 					});
 				session.inputs = undefined;
 				session.probes.clear();
-				session.task.executionBindings.push(...bindingRoots(session.task.ownWriters));
 				for (const writer of session.task.ownWriters) session.writers.delete(writer);
 				session.task.ownWriters.length = 0;
 				this.pendingCertificates?.release();
@@ -2475,13 +2295,7 @@ export class LinuxProcessReuseBackend {
 					await session.lifecycle.drain();
 					try {
 						session.sealSignal.throwIfAborted();
-						const changes = await this.sealSessionEvidence(session);
-						const { operation } = session.sealing;
-						if (operation && !operation.producer && !session.preparedResults)
-							throw new Error(
-								`bound process preparation produced no reusable result${session.task.metrics.lastError ? `: ${session.task.metrics.lastError}` : ""}`,
-							);
-						return changes;
+						return await this.sealSessionEvidence(session);
 					} finally {
 						await clearExecutionState();
 					}
@@ -2530,37 +2344,6 @@ export class LinuxProcessReuseBackend {
 							};
 						}),
 				},
-				executeBinding: (binding) =>
-					withSubcomputeScope(() => execute("operation", async () => {
-						const invocation = this.boundInvocation(binding, session.task.scope);
-						if (
-							invocation.sourceRoot !== session.sourceRoot ||
-							(invocation.producer && !stableEqual(session.nestedProducer, invocation.producer))
-						)
-							throw new Error("process execution binding is unavailable in this scope");
-						const {
-							output: { request, executable, prototype },
-							computation: preparation,
-						} = await TimelineInterval.outside(() =>
-							TimelineInterval.measure(() =>
-								this.boundRequest(binding, invocation, session.projection, session.signal),
-							),
-						);
-						this.add(session.task, "requests");
-						const result = await this.executeRequest(
-							session,
-							request,
-							executable,
-							session.task.metrics.requests,
-							{ prototype, preparation },
-						);
-						session.sealSignal.throwIfAborted();
-						if (result.kind === "executed") session.sealing.operation = invocation;
-						return {
-							output: result.output ?? [],
-							exit: result.exit!,
-						};
-					})),
 				seal: () => session.lifecycle.sealed ? Promise.reject(new Error("Linux process session is closed")) : seal(),
 				close: () =>
 					session.lifecycle.close(async () => {
@@ -2611,10 +2394,7 @@ export class LinuxProcessReuseBackend {
 			sourceRoot,
 			workspaceRoot: input.workspace.sandboxRoot,
 		});
-		const invocation = "environment" in input.invocation ? input.invocation : undefined;
-		const bound =
-			"environment" in input.invocation ? undefined : this.boundInvocation(input.invocation, input.scope);
-		if (bound && bound.sourceRoot !== sourceRoot) throw new Error("bound process workspace changed");
+		const invocation = input.invocation;
 		const token = randomBytes(32).toString("hex");
 		const scheduling = forkedProcessScheduling(await captureProcessScheduling(process.pid));
 		const processRoot = await mkdtemp(path.join(input.workspace.processRoot, "session-"));
@@ -2741,7 +2521,6 @@ export class LinuxProcessReuseBackend {
 			sealing: {
 				transaction: undefined as Promise<WorkspaceTransactionCapture> | undefined,
 				executions: 0,
-				operation: undefined as BoundProcessInvocation | undefined,
 				pendingOutlet: undefined as (ReservedProcess & { readonly computation: TimelineInterval; readonly writer: SessionWriter }) | undefined,
 				capture: undefined as Promise<WorkspaceTransactionDelta> | undefined,
 				privateSince: undefined as number | undefined,
@@ -2767,8 +2546,6 @@ export class LinuxProcessReuseBackend {
 			signal: input.signal ? AbortSignal.any([controller.signal, input.signal]) : controller.signal,
 			sealSignal: AbortSignal.any([controller.signal, computation.publication, ...(input.lifetimeSignal ? [input.lifetimeSignal] : [])]),
 			lifecycle: new RuntimeLifecycleLane(),
-			// Completed reusable children and retained live frontiers produced by this preparation.
-			preparedResults: 0,
 			// One physical session setup, shared by every result that depended on it.
 			preparation: undefined as TimelineDependency | undefined,
 			probes: new SessionProbes(),
@@ -3174,7 +2951,6 @@ export class LinuxProcessReuseBackend {
 				if (lookup.kind === "hit") {
 					const acquired = lookup;
 					const { plan } = acquired;
-					const binding = acquired.producer?.binding;
 					const response = await TimelineInterval.outside(async (): Promise<DispatcherResponse | undefined> => {
 						const { certificate } = plan;
 						const replay = this.prepareReplay(plan, session.projection, {
@@ -3259,8 +3035,6 @@ export class LinuxProcessReuseBackend {
 								});
 							this.recordHit(session.task, acquired, replay.observedMs, !!outlet);
 							recordProcessDependency(session.task, computation, domain?.pid);
-							if (!outlet && binding && this.handoffs.resolveBinding(binding, session.task.scope))
-								writer.binding = binding;
 						};
 						const mounted = certificate.result.journal.some((event) =>
 							event.kind === "workspace" && resolveSessionMount(session.mounts, event.path)?.kind !== "workspace");
@@ -4031,8 +3805,6 @@ export class LinuxProcessReuseBackend {
 								// Only the enclosing transaction can attest this interval. Its trace retains all reads and writes.
 								this.handoffs.withdraw(work);
 								own.observation = ownObservation;
-								if ([own, ...descendants].some((w) => w.written?.length || w.external?.length))
-									session.workspace.processCoverage?.observeWrite();
 								if (earlyBlockingTaints.length > 0) {
 									this.add(session.task, "tainted");
 									if (!session.task.metrics.lastError)
@@ -4147,23 +3919,6 @@ export class LinuxProcessReuseBackend {
 										account(performance.now());
 										if (channel && observation.controlledSocketUsed) await channel.validate();
 										this.handoffs.withdraw(work);
-									}
-									if (!sealSignal.aborted) {
-										const { streams: _streams, imageSource: _imageSource, ...invocation } = request;
-										const route = work.computation && await this.restartRoute(domain.context, request, session.scheduling);
-										const binding = route &&
-											this.handoffs.bind(weakKey, work, {
-												...invocation,
-												...boundEnvironment(invocation.environment),
-												cwd: logicalCwd,
-												executable: image,
-												sourceRoot: session.sourceRoot,
-												outputRoute: route,
-												producer: session.nestedProducer,
-											});
-										if (binding) own.binding = binding;
-										// A sealed frontier or input seed remains useful even when its result cannot enter history.
-										if (transferable) session.preparedResults++;
 									}
 								} finally {
 									delta.release?.();
@@ -4316,7 +4071,6 @@ export class LinuxProcessReuseBackend {
 						if (!session.gitDirectory || !pathContains(session.gitDirectory, target)) await session.inputs.remember(target, file);
 					}
 				}
-				if (committedChanges.length || external.changes.length) session.workspace.processCoverage?.observeWrite();
 				return [...committedChanges, ...external.changes];
 			}
 			try {
@@ -4334,11 +4088,7 @@ export class LinuxProcessReuseBackend {
 				}
 				const firstSealIncomplete = evidence.incompleteReasons[0];
 				if (!evidence.complete && session.task.incompleteReasons.size === 0 && firstSealIncomplete) {
-					forwardRootEvidenceReason(
-						session,
-						firstSealIncomplete,
-						Boolean(session.workspace.processCoverage?.plan()),
-					);
+					forwardRootEvidenceReason(session, firstSealIncomplete);
 				}
 				const dependencyCertificate = normalizeDependencyCertificate({
 					complete: evidence.complete && session.task.incompleteReasons.size === 0,
@@ -4348,21 +4098,15 @@ export class LinuxProcessReuseBackend {
 				session.task.topLevelEvidence = dependencyCertificate;
 				session.task.dependencyOrigins = evidence.dependencyOrigins;
 				if (pendingOutlet && session.sealing.executions === 1) {
-					const { operation } = session.sealing;
-					const producer = operation ? session.nestedProducer : session.producer;
-					const input = replayableInput(producer, pendingOutlet.prototype, dependencyCertificate,
+					const input = replayableInput(session.producer, pendingOutlet.prototype, dependencyCertificate,
 						pendingOutlet.observation, pendingOutlet.observedProcessMs, pendingOutlet.exit);
 					if (evidence.taints.length && !session.task.metrics.lastError)
 						this.setError(session.task, "tainted:" + evidence.taints.join(","));
 					if (input) await this.publishIntervalCertificates([{
-						input, whole: !operation, output: pendingOutlet.output, computation: pendingOutlet.computation,
+						input, whole: true, output: pendingOutlet.output, computation: pendingOutlet.computation,
 						effects: { kind: "proven", workspace: effects, external },
 						task: session.task, signal: session.sealSignal, reservation: pendingOutlet,
 					}]);
-					if (input && operation && !session.sealSignal.aborted) {
-						session.preparedResults++;
-						pendingOutlet.writer.binding = this.handoffs.bind(pendingOutlet.weakKey, pendingOutlet.work, { ...operation, producer });
-					}
 				}
 			} catch (error) {
 				markSessionUnadoptable(session.task, `top_seal:${errorMessage(error)}`);
@@ -4578,10 +4322,6 @@ export class LinuxProcessReuseBackend {
 			proof?.close();
 		}
 	}
-	private isLearningHeldExec(observation: ReturnType<LinuxProcessReuseBackend["observations"]["getStore"]>, scope?: ExecutionScope): boolean {
-		return !!observation?.learn && !observation.closed && sameScope(observation.scope, scope) &&
-			observation.discovered < speculativeConfig().processReuse.learnedLaunches;
-	}
 	private inspectHeldExecTarget(process: HeldExecProcess, reuseEnabled: boolean, awaitStore: false):
 		| { readonly kind: "bypass" }
 		| { readonly kind: "async" }
@@ -4694,14 +4434,13 @@ export class LinuxProcessReuseBackend {
 				? decision
 				: { ...decision, observeTiming: (timing) => { if (!observation.closed) observation.heldClock.record(timing); } };
 		};
-		const learning = this.isLearningHeldExec(observation, scope);
 		const order = observation ? ++observation.ordering : 0;
 		let settle: ((consumed: boolean) => void | Promise<void>) | undefined;
 		this.add(undefined, "requests");
 		try {
 			process.signal?.throwIfAborted();
 			const reuseEnabled = observation?.reuseEnabled !== false;
-			if (!learning && !record && !reuseEnabled) {
+			if (!record && !reuseEnabled) {
 				this.add(undefined, "misses");
 				return measured({ kind: "continue" });
 			}
@@ -4716,17 +4455,13 @@ export class LinuxProcessReuseBackend {
 			}
 			const { sourceRoot, cwd, argv: prefetchedArgv, installed, executable, projection, executablePath, available } = target;
 			let { installedStat } = target;
-			if (!learning && !available && !record) {
+			if (!available && !record) {
 				this.add(undefined, "misses");
 				return measured({ kind: "continue" });
 			}
 			const completionRecorder = record ?? passiveRecord;
 			const descriptorNames = checkReplayableDescriptors(process.pid);
 			installedStat ??= statSync(installed, { bigint: true });
-			if (learning && observation) {
-				observation.discovered++;
-				if (observation.discovered >= speculativeConfig().processReuse.learnedLaunches) observation.syncIntercept?.();
-			}
 			const prefetched = { cwd, argv: prefetchedArgv, statusText: process.statusText };
 			const snapshot =
 				inspectHeldExecProcessSync(process.pid, executable, true, descriptorNames, prefetched) ??
@@ -4738,17 +4473,6 @@ export class LinuxProcessReuseBackend {
 			}
 			const platformFingerprint = this.resolvedPlatformFingerprint ?? (await this.resolvePlatformFingerprint());
 			const stepContext = controlledSubcomputeChannel(snapshot.environment)?.identity ?? parentSteps;
-			const recordLearnedBinding = async (launch: NativeLaunch, prototype: ExecPrototype, durationMs: number, reservation?: ProcessReservation) => {
-				const route = await this.restartRoute(snapshot.context, snapshot);
-				if (observation!.closed || !route) return;
-				const weakKey = reservation?.weakKey ?? processWeakKey(prototype);
-				const { argv, context: _context, ...invocation } = snapshot;
-				launch.binding = this.handoffs.observe(weakKey, executablePath, scope!, {
-					...invocation, ...boundEnvironment(invocation.environment), argv0: argv[0]!, args: argv.slice(1),
-					cwd: projection.toLogical(snapshot.cwd), executable: executablePath, sourceRoot,
-					outputRoute: route,
-				}, durationMs, undefined, reservation?.work);
-			};
 			const cachedExe = installedStat.nlink ? cachedCapture(installedStat, executable) : undefined;
 			let identity: ExecPrototype | undefined;
 			const describe = (digest: Sha256Digest) =>
@@ -4777,16 +4501,10 @@ export class LinuxProcessReuseBackend {
 					pid: process.pid, image: snapshot, installed: installedStat, executablePath, current, resolve,
 					commandKey: processCommandKey(executablePath, identity?.argvDigest ?? snapshot.argv),
 				});
-				const launch = learning ? nativeLaunch(observation!, process, order) : undefined;
 				return measured({
 					kind: "continue",
-					observeCompletion: learning || completionRecorder ? async (durationMs, clock) => {
-						if (launch && observation!.live.get(process.pid) === launch) observation!.live.delete(process.pid);
+					observeCompletion: completionRecorder ? async (durationMs, clock) => {
 						if (durationMs === undefined || process.signal?.aborted) return void finish?.();
-						if (launch && !observation!.closed && snapshot.outputRoute) {
-							const built = await resolve();
-							if (built) return recordLearnedBinding(launch, built, durationMs, finish?.(clock, built));
-						}
 						finish?.(clock);
 					} : undefined,
 				});
@@ -4835,11 +4553,6 @@ export class LinuxProcessReuseBackend {
 				acquired,
 			});
 			const { output, computation } = replay;
-			// Resolve ancestry while the process is held. Only an acknowledgement can attach the binding.
-			const binding = acquired.producer?.binding;
-			const launch = binding && observation && !observation.closed && sameScope(observation.scope, scope) &&
-				observation.launches.length < this.store.limits.maxCertificates
-				? nativeLaunch(observation, process, order, true) : undefined;
 			const decision = measured({
 				kind: "replay",
 				exitCode: (replay.exit as { kind: "code"; code: number }).code,
@@ -4879,7 +4592,6 @@ export class LinuxProcessReuseBackend {
 					: {}),
 				adopted: () => {
 					if (observation && !observation.closed && sameScope(observation.scope, scope)) {
-						if (launch && binding && this.handoffs.resolveBinding(binding, scope)) launch.binding = binding;
 						// Native acknowledgement consumes borrowed inputs; lookup alone is validation.
 						observation.computations.push(computation);
 					}
@@ -4944,50 +4656,6 @@ export class LinuxProcessReuseBackend {
 		(session?.metrics ?? this.actorCounters).lastError = detail;
 		const observation = !session && this.observations.getStore();
 		if (observation && !observation.closed) observation.metrics.lastError = detail;
-	}
-	/** Only restarting a process requires reproducing the observed context. */
-	private async restartRoute(context: ProcessExecutionContext, launch: Partial<ProcessLaunchOptions>, scheduling = context.scheduling) {
-		const { outputRoute } = launch;
-		if (!outputRoute || liveInput(context) || context.descriptorTypes.includes("regular")) return;
-		const expected = (await this.ready)?.executionContext;
-		if (!expected || expected.umask !== context.umask) return;
-		return routedProcessIdentity(expected, { ...launch, outputRoute }, scheduling).key === context.key ? outputRoute : undefined;
-	}
-	private async boundRequest(
-		binding: ProcessExecutionBinding,
-		invocation: BoundProcessInvocation,
-		projection: ExecutionPathProjection,
-		signal: AbortSignal,
-	) {
-		const cwd = projection.toPhysical(invocation.cwd);
-		const executable = projection.toPhysical(invocation.executable);
-		if (!cwd || !executable) throw new Error("bound process paths are unmapped");
-		try {
-			if (!statSync(cwd).isDirectory()) throw new Error(`bound process cwd is not a directory: ${invocation.cwd}`);
-		} catch (error) {
-			if (error instanceof Error && error.message.startsWith("bound process cwd")) throw error;
-			throw new Error(`bound process cwd is unavailable: ${invocation.cwd}`);
-		}
-		const environment = invocation.stepIdentity
-			? { ...invocation.environment, ...await controlledRuntimeEnvironment(invocation.environment, false) }
-			: invocation.environment;
-		const request = { ...invocation, cwd, environment };
-		const identity = controlledSubcomputeChannel(environment)?.identity;
-		const [digest, ready, scheduling] = await Promise.all([
-			hashExecutableFile(executable),
-			this.resolveReady(),
-			captureProcessScheduling(process.pid).then(forkedProcessScheduling),
-		]);
-		const prototype = bufferedProcessPrototype(
-			{
-				...request, executable, argv: [request.argv0, ...request.args],
-				context: routedProcessIdentity(ready.executionContext, request, scheduling),
-			},
-			projection, digest, await this.resolvePlatformFingerprint(), identity,
-		);
-		if (processWeakKey(prototype) !== binding.key) throw new Error("bound process execution context changed");
-		signal.throwIfAborted();
-		return { request, executable, prototype };
 	}
 }
 function bufferedProcessPrototype(
@@ -5104,21 +4772,12 @@ function reusedComputation(
 		TimelineInterval.unknownReuse(`${certificate.id}:${certificate.createdAt}`);
 	return { computation, shared: acquired?.waiting, reused: true };
 }
-const COVERAGE_INCOMPLETE_REASONS = new Set([
-	"workspace_directory_not_materialized",
-	"partial_workspace_write",
-]);
 function forwardRootEvidenceReason(
 	session: ActiveSession,
 	reason: string,
-	retryableCoverage = false,
 ): void {
 	const transient = reason.startsWith("mutable:host_discontinuity:");
-	if (retryableCoverage && COVERAGE_INCOMPLETE_REASONS.has(reason)) {
-		session.task.incompleteReasons.add(`top_evidence:${reason}`);
-	} else {
-		markSessionUnadoptable(session.task, `top_evidence:${reason}@session_seal`, { transient });
-	}
+	markSessionUnadoptable(session.task, `top_evidence:${reason}@session_seal`, { transient });
 }
 function markSessionUnadoptable(
 	session: ProcessComputation,
@@ -6198,11 +5857,7 @@ async function captureDependencies(
 	const { dependencies, taints, incompleteReasons, recordIncomplete, add } = createDependencyAccumulator(
 		observations,
 		runs,
-		continuity.sessionSeal
-			? (reason) => {
-					if (!COVERAGE_INCOMPLETE_REASONS.has(reason)) forwardRootEvidenceReason(session, reason);
-				}
-			: undefined,
+		continuity.sessionSeal ? (reason) => forwardRootEvidenceReason(session, reason) : undefined,
 	);
 	const hostBacked = new Set<string>();
 	const dependencyOrigins = new Map<string, string>();
@@ -6213,25 +5868,6 @@ async function captureDependencies(
 		if (!prev) dependencyOrigins.set(id, origin);
 		else if (!prev.split("+").includes(origin)) dependencyOrigins.set(id, `${prev}+${origin}`);
 	};
-	const coverage = session.workspace.processCoverage;
-	const cover = (target: string, listed: boolean) => {
-		if (!coverage) return;
-		const logical = session.projection.toLogical(target);
-		if (session.gitDirectory && pathContains(session.gitDirectory, logical)) return;
-		const name = relativeFilesystemPath(session.sourceRoot, logical);
-		if (name !== undefined && !coverage.covers(name, listed)) recordIncomplete("workspace_directory_not_materialized");
-	};
-	if (coverage) {
-		for (const observation of observations) {
-			for (const input of observation.paths) cover(input.path, "listed" in input && !!input.listed);
-			for (const lock of observation.locks ?? []) cover(lock.path, false);
-			if (observation.written?.length) coverage.observeWrite();
-		}
-		for (const run of runs)
-			for (const input of run.dependencies) cover(input.path, input.kind === "directory" && !!input.entriesDigest);
-		if (effects.effects.length || external.changes.length) coverage.observeWrite();
-		if (coverage.plan()?.kind === "full") recordIncomplete("partial_workspace_write");
-	}
 	if (external.proof.kind === "incomplete") recordIncomplete(external.proof.reason);
 	let complete = observations.every((part) => part.complete);
 	if (!complete) taints.add("trace_incomplete");
@@ -6610,7 +6246,6 @@ async function captureDependencies(
 		},
 		probeSegment: async (rawNext, { ancestor, hasPending }) => {
 			let next = rawNext;
-			if (coverage) cover(next, false);
 			// The repository is the workspace's own, mounted read-only (also when reached through the overlay): the host walk captures it.
 			const repository = session.projection.isWorkspacePhysical(next) ? session.projection.toLogical(next) : next;
 			const mountView = pathContains(session.sourceRoot, repository) ? resolveWorkspaceMountView(session, repository) : undefined;
@@ -6710,7 +6345,6 @@ async function captureDependencies(
 				if (seenLookups.has(lookup)) continue;
 				seenLookups.add(lookup);
 				const lookupPath = toLogical(lookup);
-				if (coverage) cover(lookupPath, false);
 				pending.push({ path: lookupPath, role: "input" as const, followSymlinks: false as const });
 			}
 		}
@@ -6722,13 +6356,11 @@ async function captureDependencies(
 			if (!resolved) continue;
 			matchedRaw.add(key!);
 			const targetPath = toLogical(resolved.target);
-			if (coverage) cover(targetPath, item.role !== "metadata" && Boolean(item.listed));
 			pending.push({ ...item, path: targetPath, followSymlinks: false as const });
 		}
 		for (const [key, resolved] of resolvedTargets) {
 			if (matchedRaw.has(key)) continue;
 			const targetPath = toLogical(resolved.target);
-			if (coverage) cover(targetPath, false);
 			pending.push({ path: targetPath, role: "input" as const, followSymlinks: false as const });
 		}
 	}
@@ -6743,13 +6375,12 @@ async function captureDependencies(
 		includeStableDevices: (item) => item.role !== "metadata",
 		taints, recordIncomplete,
 		addDep: (dep, host) => (host ? addHost(dep) : add(dep)),
-		onWalked: coverage ? (item, walked) => cover(walked.path, "listed" in item && !!item.listed) : undefined,
 		walkItem: async (item) => {
 			const absent = item.role !== "metadata" && item.lookupFailure === "ENOENT";
 			const follow = item.role === "metadata" ? item.followSymlinks : item.followSymlinks !== false;
 			const parents = item.path.split("/").includes("..");
 			const walked: ObservedWalkResult | undefined =
-				item.role === "metadata" && !parents && !coverage
+				item.role === "metadata" && !parents
 					? { path: path.posix.normalize(item.path), links: [], stack: [], hops: 0, hostComplete: true }
 					: await walk([item.path, follow, absent]);
 			const normalized = !walked?.blocked && parents ? await walk([path.posix.normalize(item.path), follow]) : walked;
@@ -6923,14 +6554,6 @@ async function captureDependencies(
 			taints.add("mutable_input");
 			add(undefined, `mutable:host_discontinuity:${hostProofView.reason || "observer_discontinuity"}`);
 			sourceComplete = false;
-		}
-	}
-	if (continuity.sessionSeal) {
-		const retryableCoverage = Boolean(session.workspace.processCoverage?.plan());
-		for (const reason of COVERAGE_INCOMPLETE_REASONS) {
-			if (incompleteReasons.has(reason)) {
-				forwardRootEvidenceReason(session, reason, retryableCoverage);
-			}
 		}
 	}
 	const finalDependencies = Object.freeze([...dependencies.values()].flatMap((value) => value ?? []));

@@ -27,7 +27,6 @@ import type { DrafterPlanSnapshot, DrafterTaskBudget } from "./drafter-plan-sour
 import { createDrafterPlanSource } from "./drafter-plan-source.ts";
 import type {
 	ExecutionScope,
-	ExecutionOperationBinding,
 	ExecutionWorldDiagnosticSnapshot,
 	SpeculativeExecutionRoute,
 	ToolInvocation,
@@ -43,8 +42,8 @@ import {
 import type { PatternAwareSettings, PatternAwareStore } from "./pattern-aware.ts";
 import { createPatternPlanSource, patternAwareSettings } from "./pattern-aware.ts";
 import { piToolErrorSettlement } from "./pi-tool-invocation.ts";
-import { asRecord, immutableSnapshot, isImmutableSnapshot, speculativeTempDir, stableEqual, stableValueHash } from "./primitives.ts";
-import { type ResourceVersionToken, tryObserveResourceChanges } from "./resource-version.ts";
+import { asRecord, immutableSnapshot, isImmutableSnapshot, speculativeTempDir, stableValueHash } from "./primitives.ts";
+import { tryObserveResourceChanges } from "./resource-version.ts";
 import { ProvenanceCertificateStore } from "./reuse-store.ts";
 import type {
 	ActualToolCall,
@@ -543,7 +542,7 @@ function assembleAgentExecutionHost(
 		parentCheckpoint?: WorldCheckpoint,
 	) => {
 		const invocation = action?.executionContext as ToolInvocation | undefined;
-		if (invocation?.authoritativeOnly && !invocation.operation) return undefined;
+		if (invocation?.authoritativeOnly) return undefined;
 		const definition = actionSemantics.definition(action ?? tool);
 		return (
 			definition &&
@@ -552,7 +551,6 @@ function assembleAgentExecutionHost(
 					tool,
 					action,
 					parentCheckpoint,
-					backend: invocation?.operation?.binding.backend,
 					effect: definition.effect,
 					requirements: definition.requirements,
 				},
@@ -562,7 +560,7 @@ function assembleAgentExecutionHost(
 	};
 	const canAdoptSpeculation = (tool: string, action?: ActionKey) => {
 		const invocation = action?.executionContext as ToolInvocation | undefined;
-		if (invocation?.authoritativeOnly && !invocation.operation) return false;
+		if (invocation?.authoritativeOnly) return false;
 		const definition = actionSemantics.definition(action ?? tool);
 		return Boolean(
 			definition &&
@@ -570,7 +568,6 @@ function assembleAgentExecutionHost(
 					{
 						tool,
 						action,
-						backend: invocation?.operation?.binding.backend,
 						effect: definition.effect,
 						requirements: definition.requirements,
 					},
@@ -719,8 +716,6 @@ function assembleAgentExecutionHost(
 		occurrence?: ReturnType<typeof callOccurrence>;
 		nativeMutated?: boolean;
 		writtenPaths?: readonly string[];
-		delivered?: readonly ExecutionOperationBinding[];
-		nativeCursor?: ResourceVersionToken;
 	};
 	type PredictionState =
 		| { readonly kind: "running"; readonly settled: Promise<void> }
@@ -739,6 +734,8 @@ function assembleAgentExecutionHost(
 		readonly controller: AbortController;
 		readonly sequence: number;
 		readonly previews: Map<string | symbol, PreviewEntry>;
+		readonly launchedCallIDs: Set<string>;
+		readonly launchedActions: ActionKey[];
 		previewBatch?: AbortController;
 		readonly actualObservations: (readonly [string, string] | undefined)[];
 		finalizedOutputs?: readonly ActionKey[];
@@ -827,24 +824,6 @@ function assembleAgentExecutionHost(
 		drafterPlans.source,
 		...(options.actorForkPlanSource ? [options.actorForkPlanSource.source] : []),
 	];
-	// One refresh subscription per operation. Replace the entire (permission, capability)
-	// pair together. The index authorizes neither launch nor replay.
-	const operations = new Map<string, { key: ActionKey; binding: ExecutionOperationBinding; requested: boolean }>();
-	const recordOperations = (key: ActionKey | undefined, bindings: readonly ExecutionOperationBinding[] = [], consumed = false) => {
-		if (!key || closed || !currentSettings.prepareObservedOperations) return;
-		for (const binding of bindings) {
-			if (binding.permissionHash !== key.hash || binding.available === false || binding.fed) continue;
-			const id = JSON.stringify([binding.backend, binding.identity]);
-			const requested = consumed || operations.get(id)?.requested === true;
-			// A cached result alone owns no future execution. A delivery or independent
-			// output version can carry the operation forward across an input change.
-			if (!requested && !binding.outputs) continue;
-			operations.delete(id);
-			operations.set(id, { key, binding, requested });
-			if (operations.size > currentSettings.resourceCacheMaxEntries)
-				operations.delete(operations.keys().next().value!);
-		}
-	};
 	const isExcludedWorkspacePath = (target: string) => {
 		const excludes = speculativeConfig().filesystem.excludes;
 		return excludes.length > 0 && path.relative(options.cwd, target).split(path.sep).some((seg) => excludes.includes(seg));
@@ -869,15 +848,13 @@ function assembleAgentExecutionHost(
 				servedActor: (backend, id) => executionWorlds.find(world => world.id === backend)
 					?.speculation?.servedActor?.(id) === true,
 				adoptable: (call, key) => canAdoptSpeculation(call.tool, key),
-				prefill: (key) => (key.executionContext as ToolInvocation | undefined)?.operation?.binding,
 				key: async (call) => calls.get(call)?.binding.action,
 				route: async (_call, key, signal, parent) =>
 					resolveExecutionRoute(key.tool, signal, key, parent?.checkpoint),
 				authorize: async (call, key, route, signal, recheck) => {
-					const action = (key.executionContext as ToolInvocation | undefined)?.operation?.permission ?? key;
 					return checkPermission(
 						calls.get(call)?.tool,
-						{ toolName: call.tool, args: action.input, action, route, signal },
+						{ toolName: call.tool, args: key.input, action: key, route, signal },
 						recheck,
 					);
 				},
@@ -903,9 +880,7 @@ function assembleAgentExecutionHost(
 								parentCheckpoint: parent?.checkpoint,
 							},
 						);
-					const branch = await (service ? service.run(() => measured(call, runFork)) : runFork());
-					recordOperations((action.executionContext as ToolInvocation | undefined)?.operation?.permission ?? action, branch.operations);
-					return branch;
+					return await (service ? service.run(() => measured(call, runFork)) : runFork());
 				},
 				capture: async (call, action, signal) => {
 					const { tool, turnID, binding } = calls.get(call)!;
@@ -977,12 +952,9 @@ function assembleAgentExecutionHost(
 									action,
 									scope,
 									invoke,
-									(bindings, steps) => {
-										state.delivered = bindings;
-										recordOperations(action, bindings, true);
+									(steps) => {
 										if (steps) observedSteps.push(...steps);
 									},
-									currentSettings.prepareObservedOperations,
 									resources.inputs,
 									{ cwd: options.cwd, signal, reuseEnabled: currentSettings.reuseEnabled, acceptOperationScope, onLaunched },
 								),
@@ -1022,8 +994,7 @@ function assembleAgentExecutionHost(
 							const delta = cursor.manager.changesSince(cursor);
 							const mutated = delta.uncertain || delta.paths.some((p) => !isExcludedWorkspacePath(p));
 							if (state) state.nativeMutated = mutated;
-							if (state && !mutated && currentSettings.prepareObservedOperations && operations.size) state.nativeCursor = cursor;
-							else void Promise.resolve(cursor.release()).catch(() => {});
+							void Promise.resolve(cursor.release()).catch(() => {});
 							return {
 								mutated,
 								paths: delta.uncertain ? undefined : delta.paths,
@@ -1032,18 +1003,11 @@ function assembleAgentExecutionHost(
 						},
 					};
 				},
-				observed: async (call, key, branch) => {
-					if (branch?.operations) {
-						calls.get(call)!.delivered = branch.operations;
-						recordOperations(key, branch.operations, true);
-					}
-				},
 				rejection: (call, rejection) => calls.get(call)?.rejections.push(rejection),
 				event: (call, id, route, status, ms, branch, failure) => {
 					const state = calls.get(call)!;
 					const pred = state.prediction;
-					const operation = (state.binding.action?.executionContext as ToolInvocation | undefined)?.operation;
-					const source = operation ? "backend" : (pred?.source ?? "actor_result");
+					const source = pred?.source ?? "actor_result";
 					const descriptor: CandidateEventDescriptor = {
 						id,
 						route,
@@ -1051,10 +1015,8 @@ function assembleAgentExecutionHost(
 						depth: pred?.depth ?? 0,
 						source,
 						mode: pred?.mode,
-						...(operation ? { kind: "operation" as const } : {}),
-						origin: operation
-							? "backend"
-							: source === "actor_result"
+						origin:
+							source === "actor_result"
 								? "actor_result"
 								: source === "actor_preview"
 									? "actor_preview"
@@ -1203,14 +1165,12 @@ function assembleAgentExecutionHost(
 				const key = binding.action;
 				if (!key || closed || lifetime.aborted || activeSignal.aborted || opts.signal?.aborted) return;
 				const finalized = activeTurn.finalizedOutputs;
-				if (
-					!preview &&
-					finalized &&
-					(prediction.horizon ?? 0) === 0 &&
-					!opts.after &&
-					!finalized.some((action) => actionKeyMatch(key, action))
-				)
-					return;
+				if (!preview && finalized && (prediction.horizon ?? 0) === 0 && !opts.after) {
+					const finalizedMatches = finalized.filter((action) => actionKeyMatch(key, action)).length;
+					if (finalizedMatches === 0) return;
+					const launchedMatches = activeTurn.launchedActions.filter((action) => actionKeyMatch(key, action)).length;
+					if (launchedMatches >= finalizedMatches) return;
+				}
 				const call: ExecutionCall = { tool: tool.name, input: asRecord(args) ?? {}, id: prediction.id };
 				calls.set(call, { tool, turnID, binding, prediction, rejections: [] });
 				const effect = actionSemantics.effect(key) ?? "unbounded";
@@ -1346,6 +1306,8 @@ function assembleAgentExecutionHost(
 			controller,
 			sequence: sequenceAtStart,
 			previews: new Map(),
+			launchedCallIDs: new Set(),
+			launchedActions: [],
 			actualObservations: [],
 		};
 		turns.set(turnID, activeTurn);
@@ -1368,52 +1330,6 @@ function assembleAgentExecutionHost(
 				.track(executionGateway.prewarm(options.cwd, startInput.tools.map((tool) => tool.name)))
 				.catch(() => {});
 		}
-	};
-	const refreshOperations = (state: CallRecord, admitSignal: AbortSignal) => {
-		const { tools, turnID, writtenPaths } = state;
-		if (!local || !tools || !currentSettings.enabled || !currentSettings.prepareObservedOperations ||
-			currentSettings.reuseEnabled === false || closed || admitSignal.aborted) return;
-		const session = local;
-		// A commit may materialize only part of a different producer's output version.
-		const applied = new Map<string, unknown>();
-		for (const item of state.delivered ?? [])
-			for (const output of item.outputs?.() ?? []) applied.set(output.path, output);
-		void pending.track(Promise.allSettled(
-			[...operations].map(async ([id, item]) => {
-				const { key, binding, requested } = item;
-				if (binding.available === false || binding.fed) return operations.delete(id);
-				if (admitSignal.aborted) return;
-				const same = key.key === state.binding.action?.key;
-				if (same && (!applied.size || !binding.outputs)) return;
-				if (!requested && applied.size) {
-					const outputs = binding.outputs?.();
-					if (outputs?.length && outputs.every(e => stableEqual(e, applied.get(e.path)))) return operations.delete(id);
-				}
-				const tool = tools.find((t) => t.name === key.tool);
-				if (!tool || stableValueHash(tool.parameters ?? null) !== key.schemaHash) return;
-				const change = writtenPaths && binding.change?.(writtenPaths, applied);
-				if (change === "disjoint" || (change !== "direct" && (!requested || same))) return;
-				using _version = binding.retain?.({ sessionID, turnID });
-				const permission = (await resolveBinding(tool.name, key.input, key.schemaHash, tool)).action;
-				const definition = permission && actionSemantics.definition(permission);
-				if (!permission || permission.key !== key.key || permission.hash !== binding.permissionHash || !definition || closed || admitSignal.aborted || operations.get(id) !== item)
-					return;
-				const call: ExecutionCall = { tool: tool.name, input: key.input };
-				const epoch = definition.epoch + ":operation:" + binding.backend;
-				const op = buildActionKey({
-					...permission,
-					input: { operation: binding.identity },
-					semanticsEpoch: epoch,
-					semantics: { ...definition, resourceScope: undefined, ...binding.semantics, epoch },
-					executionContext: {
-						...(permission.executionContext as ToolInvocation),
-						operation: { binding, permission },
-					},
-				});
-				calls.set(call, { tool, turnID, binding: { action: op }, rejections: [] });
-				await measured(call, () => session.speculate(call, { detached: true, admitSignal })).completion;
-			}),
-		));
 	};
 	const finishTurn = async (turnID: string, terminal = false) => {
 		const activeTurn = turns.get(turnID);
@@ -1470,6 +1386,7 @@ function assembleAgentExecutionHost(
 		previewActorCall: async (input, signal) => {
 			const state = turns.get(input.turnID);
 			if (!state || currentSettings.reuseEnabled === false || signal?.aborted) return;
+			if (input.id !== undefined && state.launchedCallIDs.has(input.id)) return;
 			const id = input.id ?? Symbol();
 			const signature = input.id !== undefined ? stableValueHash([input.tool, input.args]) : undefined;
 			const prior = state.previews.get(id);
@@ -1515,6 +1432,7 @@ function assembleAgentExecutionHost(
 			const finish = timeline.startToolWait(issued);
 			const turnID = input.turnID ?? "";
 			const activeTurn = turns.get(turnID);
+			if (input.id !== undefined) activeTurn?.launchedCallIDs.add(input.id);
 			const occurrence = input.id === undefined ? undefined : activeTurn?.previews.get(input.id)?.occurrence;
 			try {
 				// The agent returns parallel calls in declaration order, regardless of completion order.
@@ -1538,7 +1456,8 @@ function assembleAgentExecutionHost(
 				const state: CallRecord = { binding, tool, turnID, tools: input.tools, executor, rejections: [], occurrence };
 				calls.set(call, state);
 				const action = binding.action;
-				if (action)
+				if (action) {
+					activeTurn?.launchedActions.push(action);
 					void subscriptions.publish("actor_materialized", {
 						sessionID,
 						turnID,
@@ -1547,6 +1466,7 @@ function assembleAgentExecutionHost(
 						tool: call.tool,
 						input: action.input,
 					});
+				}
 				const actorEffect = action && actionSemantics.effect(action);
 				const isUnboundedActor = !options.exclusiveExecutionWorlds && actorEffect === "unbounded";
 				let executed: Awaited<ReturnType<typeof session.execute>> | undefined;
@@ -1558,19 +1478,11 @@ function assembleAgentExecutionHost(
 						(executed?.served
 							? executed.effectFree !== true && isUnboundedActor
 							: (state.nativeMutated ?? isUnboundedActor));
-					const cursor = state.nativeCursor;
-					state.nativeCursor = undefined;
-					if (cursor || (!closed && (mutated || isUnboundedActor))) {
+					if (!closed && (mutated || isUnboundedActor)) {
 						const admitSignal = taskAdmission.signal;
 						setImmediate(() => {
-							// A short command may finish before its filesystem notifications are dispatched.
-							const late = cursor?.manager.changesSince(cursor);
-							if (cursor) void Promise.resolve(cursor.release()).catch(() => {});
 							if (closed || admitSignal.aborted) return;
 							void executionGateway.prewarm(options.cwd);
-							if (late?.paths.length && !late.uncertain) state.writtenPaths = late.paths;
-							if (mutated || late?.uncertain || late?.paths.some((p) => !isExcludedWorkspacePath(p)))
-								refreshOperations(state, admitSignal);
 						});
 					}
 				}

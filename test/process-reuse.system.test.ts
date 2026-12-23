@@ -1231,64 +1231,6 @@ test.skipIf(process.platform !== "linux")(
 	},
 );
 
-test("a learned operation keeps its own output version across another launch of the same key", async () => {
-	await using store = disposable(new ProvenanceCertificateStore(await directories.create()));
-	await using registry = disposable(new ProcessHandoffRegistry<string>(store, 1024 * 1024));
-	registry.configure(2);
-	const scope = { sessionID: "s", turnID: "t" };
-	const { weakKey: key, prototype: { executablePath }, result } = PROCESS_CERTIFICATE;
-	const launch = async (path: string) => {
-		const work = registry.begin({ key, scope }, { executablePath, ownership: new ProcessHandoffOwnership() });
-		const handle = registry.observe(key, executablePath, scope, "command", 0, undefined, work)!;
-		expect(handle.outputs).toBeUndefined();
-		const journal = [{ sequence: 0, kind: "workspace", path, before: { kind: "absent" },
-			after: { kind: "symlink", target: "a", targetDigest: sha256Digest("a") } }] as const;
-		expect(await registry.publish(key, work, { ...PROCESS_CERTIFICATE, result: { ...result, journal } })).toBe(true);
-		return handle;
-	};
-	const first = await launch("/workspace/first");
-	using lease = registry.borrowBinding(first, scope);
-	const next = await launch("/workspace/next");
-	expect(lease.binding.outputs?.()?.[0]?.path).toBe("/workspace/first");
-	expect(registry.bindingResult(first, scope)?.result.journal).toEqual(first.outputs?.());
-	expect(registry.bindingResult(next, scope)?.result.journal).toEqual(next.outputs?.());
-	expect(registry.bindingResult(next, { ...scope, sessionID: "other" })).toBeUndefined();
-	const read = next.outputs!;
-	registry.configure(1);
-	expect(read()).toBeUndefined();
-	expect(registry.bindingResult(next, scope)).toBeUndefined();
-	expect(lease.binding.available).toBe(true);
-});
-test("retention starts at completion and an admitted binding survives until release", async () => {
-	await using store = disposable(new ProvenanceCertificateStore(await directories.create()));
-	await using registry = disposable(new ProcessHandoffRegistry<string>(store, 1024 * 1024));
-	registry.configure(1);
-	const scope = { sessionID: "s", turnID: "t" };
-	const { weakKey: key, prototype: { executablePath } } = PROCESS_CERTIFICATE;
-	const root = registry.begin({ key, scope }, { executablePath, ownership: new ProcessHandoffOwnership() });
-	const observe = () => registry.observe(sha256Digest("other"), executablePath, scope, "other", 0);
-	const other = observe()!;
-	expect(registry.mayHaveAnyKey([other.key])).toBe(false);
-	expect(await registry.publish(key, root, PROCESS_CERTIFICATE)).toBe(true);
-	expect(other.available).toBe(false);
-	const binding = registry.bind(key, root, "root")!;
-	expect(() => registry.borrowBinding(binding, { ...scope, sessionID: "different" })).toThrow();
-	{
-		using active = registry.borrowBinding(binding, scope);
-		expect(observe()).toBeUndefined();
-		expect(registry.resolveBinding(active.binding, scope)).toBe("root");
-	}
-	expect(observe()?.available).toBe(true);
-	expect(binding.available).toBe(false);
-	const launch = registry.begin({ key, scope }, { executablePath, ownership: new ProcessHandoffOwnership() });
-	const learned = registry.observe(key, executablePath, scope, "learning", 4, undefined, launch)!;
-	using held = registry.borrowBinding(learned, scope);
-	registry.withdraw(launch);
-	expect(registry.hasResults).toBe(false);
-	expect(registry.mayHaveAnyKey([key])).toBe(false);
-	expect(registry.resolveBinding(held.binding, scope)).toBe("learning");
-	expect(observe()).toBeUndefined();
-});
 test("a consumer declining an incompatible input version can run without withdrawing the producer", async () => {
 	await using store = disposable(new ProvenanceCertificateStore(await directories.create()));
 	await using registry = disposable(new ProcessHandoffRegistry(store, store.limits.maxBytes));

@@ -451,8 +451,6 @@ export class ExecutionPathProjection {
 		return containsFilesystemPath(this.workspaceRoot, physicalPath);
 	}
 }
-type DirectoryDepth = "entries" | "subtree" | "bounded";
-export type WorkspaceDirectoryReads = ReadonlyMap<string, DirectoryDepth>;
 export interface WorkspaceSettledFileCache {
 	readonly pool: ContentChunkPool;
 	readonly maxFileBytes: number;
@@ -469,7 +467,6 @@ export interface WorkspaceStructureCaptureOptions {
 	readonly exclude?: readonly string[];
 	readonly observeStat?: (relative: string, stat: BigIntStats, unchanged?: boolean) => void | Promise<void>;
 	readonly visitEntry?: (relative: string, entry: FilesystemTypeEvidence) => boolean | Promise<boolean>;
-	readonly directories?: ReadonlyMap<string, DirectoryDepth>;
 	readonly view?: FilesystemReadView;
 	readonly signal?: AbortSignal;
 	readonly layered?: true;
@@ -730,17 +727,6 @@ export async function captureWorkspaceStructure(
 ): Promise<WorkspaceStructureSnapshot> {
 	return new WorkspaceStructureCapture(root, options).capture();
 }
-export type WorkspaceRetryPlan =
-	| { readonly kind: "unrecoverable" }
-	| { readonly kind: "full" }
-	| { readonly kind: "directories"; readonly directories: WorkspaceDirectoryReads };
-export class UnprovenWorkspaceRead extends Error {
-	readonly plan: WorkspaceRetryPlan;
-	constructor(message: string, plan: WorkspaceRetryPlan = { kind: "unrecoverable" }) {
-		super(message);
-		this.plan = plan;
-	}
-}
 
 class WorkspaceSizeLimit extends Error {
 	readonly paths: string[] = [];
@@ -867,7 +853,7 @@ export class WorkspaceStructureCapture {
 		}
 		return withFilesystemReadView(options.view, async (view) => {
 		const cached = this.content;
-		const tracked = version !== undefined && !options.directories ? new Map<string, { dev: bigint; ino: bigint }>() : undefined;
+		const tracked = version !== undefined ? new Map<string, { dev: bigint; ino: bigint }>() : undefined;
 		const recheck = new Map<string, { dev: bigint; ino: bigint; atime: false }>();
 		const capturedEntries = new Map<string, WorkspaceCapturedVersion>();
 		const admission: {
@@ -881,7 +867,7 @@ export class WorkspaceStructureCapture {
 		const required = options.content?.required && options.content;
 		let remainingBytes = required ? required.maxBytes : 0;
 		const seenFileInodes = required ? new Set<string>() : undefined;
-		const pending = [{ relative: "", replaced: false, subtree: false }];
+		const pending = [{ relative: "", replaced: false }];
 		let files = 0;
 		let complete = !this.versions || changes !== undefined;
 		const captureSlice = createEventLoopSlice(options.signal);
@@ -893,11 +879,10 @@ export class WorkspaceStructureCapture {
 			cursor += batch.length;
 			const captured = await mapFilesystem(
 				batch,
-				async ({ relative, replaced, subtree }) => {
+				async ({ relative, replaced }) => {
 					const itemPause = captureSlice();
 					if (itemPause) await itemPause;
 					options.signal?.throwIfAborted();
-					subtree ||= options.directories?.get(relative) === "subtree";
 					const prior = previous?.get(relative);
 					const priorKey = prior && `${prior.captured.info.dev}:${prior.captured.info.ino}`;
 					const unchanged = priorKey && !objects!.has(priorKey) && !unstable?.has(priorKey);
@@ -909,7 +894,7 @@ export class WorkspaceStructureCapture {
 						try {
 							captured = await captureFilesystemEntry(
 								path.join(absoluteRoot, relative),
-								!options.directories || subtree || options.directories.has(relative) ? "directory" : "identity",
+								"directory",
 								view,
 							);
 						} catch (error) {
@@ -934,10 +919,7 @@ export class WorkspaceStructureCapture {
 						previous ? !!reused : undefined,
 					);
 					const children = captured.entries ?? [];
-					const entry = reused ? prior.entry : captureWorkspaceStructureEntry(
-						options.directories && captured.info.isDirectory() && !captured.entries ? { ...captured, entries: [] } : captured,
-						[...excludes],
-					);
+					const entry = reused ? prior.entry : captureWorkspaceStructureEntry(captured, [...excludes]);
 					capturedEntries.set(relative, reused ? prior : { captured, entry });
 					const { dev, ino } = captured.info;
 					const key = `${dev}:${ino}`;
@@ -953,13 +935,13 @@ export class WorkspaceStructureCapture {
 							recheck.set(key, { dev, ino, atime: false });
 					}
 					const stableParent = priorKey === key && !unstable?.has(key) ? captured.info : undefined;
-					return { relative, entry, children, replaced: rebind, stableParent, subtree };
+					return { relative, entry, children, replaced: rebind, stableParent };
 				},
 				options.signal,
 			);
 			for (const item of captured) {
 				if (!item) continue;
-				const { relative, entry, children, replaced, subtree } = item;
+				const { relative, entry, children, replaced } = item;
 				if (required && entry.kind === "file") {
 					const uniqueInode = !entry.object || !seenFileInodes!.has(entry.object);
 					if (entry.object) seenFileInodes!.add(entry.object);
@@ -984,7 +966,7 @@ export class WorkspaceStructureCapture {
 					const name = path.join(relative, child.name);
 					const recheckName = replaced && (!item.stableParent ||
 						!sameDirectoryBinding(item.stableParent, child, previous?.get(name)?.captured.info));
-					pending.push({ relative: name, replaced: recheckName, subtree });
+					pending.push({ relative: name, replaced: recheckName });
 				}
 			}
 		}
@@ -995,7 +977,7 @@ export class WorkspaceStructureCapture {
 			: workspaceStructureSnapshot(absoluteRoot, entries, complete, internalLinks, options.allowExternalLinks);
 		let covers: WorkspaceCapturedVersions["covers"];
 		if (!admitted && structure.complete && version !== undefined && options.content && !required &&
-			!options.directories && !options.layered && tracked?.size === capturedEntries.size) {
+			!options.layered && tracked?.size === capturedEntries.size) {
 			// Only independently named regular files may be missing. A failed lookup, alias or
 			// unstable namespace still invalidates the entire boundary. Never retain a projection.
 			const census = this.versions;
@@ -1077,10 +1059,7 @@ export class WorkspaceStructureCapture {
 		if (options.content && !required) this.content = { files: content.files, version: admitted ? version : undefined };
 		if (tracked && snapshot.complete && version !== undefined)
 			this.retained = { version, ...content, entries: capturedEntries, objects: [...tracked.values()] };
-		const partial = options.directories && [...capturedEntries.values()].some(
-			({ captured }) => captured.info.isDirectory() && !captured.entries,
-		);
-		return { ...content, covers, snapshot: partial ? { ...snapshot, complete: false } : snapshot, entries: capturedEntries };
+		return { ...content, covers, snapshot, entries: capturedEntries };
 		});
 	}
 }
@@ -1670,12 +1649,6 @@ export interface SandboxWorkspaceContext {
 	readonly processRoot: string;
 	readonly baselineFrontier?: Pick<ReadonlyMap<string, unknown>, "size" | "has">;
 	readonly checkpointModified?: () => Iterable<string>;
-	/** A traced private read may discover a directory needed by a fresh isolated attempt. */
-	readonly processCoverage?: {
-		readonly covers: (relative: string, listed: boolean) => boolean;
-		readonly observeWrite: () => void;
-		readonly plan: () => Exclude<WorkspaceRetryPlan, { readonly kind: "unrecoverable" }> | undefined;
-	};
 	/** Native metadata for pinned snapshot objects; shared by every process in this private workspace. */
 	readonly metadataImage?: string;
 	/** Mount policy used to project source access times; adoption must revalidate it. */
@@ -4309,7 +4282,6 @@ export class WorkspaceSandboxService {
 	async capture(
 		options: Omit<SandboxWorkspaceBranchOptions, "action" | "parentCheckpoint">,
 		parent?: WorkspaceCheckpoint,
-		processDirectories?: WorkspaceDirectoryReads,
 	): Promise<WorkspaceExecutionSnapshot> {
 		this.assertOpen();
 		const sourceRoot = path.resolve(options.cwd);
@@ -4349,19 +4321,6 @@ export class WorkspaceSandboxService {
 										changes: await captureWorkspaceChanges(workspace, before!),
 									};
 						const changes = ownSandboxChanges(captured.changes);
-						if (workspace.processCoverage) {
-							if (changes.some((change) => !change.validationOnly)) workspace.processCoverage.observeWrite();
-							const plan = workspace.processCoverage.plan();
-							if (plan)
-								throw new UnprovenWorkspaceRead("workspace observation requires another private capture", plan);
-							if (!parent && options.adoptable !== false) {
-								const valid = await options.validate?.();
-								if (valid?.status !== "valid")
-									throw new UnprovenWorkspaceRead(
-										valid?.cause?.detail ?? valid?.cause?.code ?? "private execution is unproven",
-									);
-							}
-						}
 						return (capturedSnapshot = {
 							output: captured.output,
 							changes,
@@ -4374,7 +4333,6 @@ export class WorkspaceSandboxService {
 						: finalizeCapture();
 				},
 				parent,
-				processDirectories,
 			);
 		} catch (error) {
 			await capturedSnapshot?.dispose?.();
@@ -5755,21 +5713,18 @@ export class WorkspaceSandboxService {
 		options: WorkspaceSandboxOptions,
 		run: (workspace: WorkspaceObservation) => Promise<T>,
 		checkpoint?: WorkspaceCheckpoint,
-		processDirectories?: WorkspaceDirectoryReads,
 	): Promise<T> {
 		const sourceRoot = path.resolve(cwd);
 		options.signal?.throwIfAborted();
 		const configured = speculativeConfig().filesystem;
 		const prior = this.oversize;
-		const priorOversize = !processDirectories
-			? await this.checkOversize(
-					prior,
-					sourceRoot,
-					configured.maxTreeBytes,
-					configured.maxTreeEntries,
-					configured.excludes,
-				)
-			: undefined;
+		const priorOversize = await this.checkOversize(
+			prior,
+			sourceRoot,
+			configured.maxTreeBytes,
+			configured.maxTreeEntries,
+			configured.excludes,
+		);
 		if (priorOversize) throw priorOversize;
 		await using borrowed = checkpoint ? new LeaseScope() : undefined;
 		borrowed?.defer(checkpoint?.retain());
@@ -5813,7 +5768,6 @@ export class WorkspaceSandboxService {
 			}
 			const contents = await this.createContentPool();
 			leases.defer(contents?.retain());
-			const nextDirectories = processDirectories && new Map(processDirectories);
 			const live = (driver === "overlayfs" || driver === "thinkfs") && Boolean(options.liveLower);
 			const watchKey = filesystemPathKey(sourceRoot);
 			const excludesKey = configured.excludes.join("\0");
@@ -5828,7 +5782,7 @@ export class WorkspaceSandboxService {
 			let readyLive: Awaited<ReturnType<WorkspaceSandboxService["finalizeLiveOverlay"]>> | undefined;
 			leases.defer(() => thinkfsGeneration?.release());
 			leases.defer(() => (branchCursor ? Promise.resolve(branchCursor.release()).catch(() => {}) : undefined));
-			const sharedLive = !nextDirectories && reuseWatcher && live;
+			const sharedLive = reuseWatcher && live;
 			if (sharedLive) {
 				const liveDriver: "thinkfs" | "overlayfs" = driver === "thinkfs" ? "thinkfs" : "overlayfs";
 				const liveOpts = this.bindLiveSource(watchKey, liveDriver, options);
@@ -5934,7 +5888,7 @@ export class WorkspaceSandboxService {
 				}
 			} else {
 				const captureContent = !live && driver !== "thinkfs";
-				const cachedBaseline = !nextDirectories && reuseWatcher ? this.sourceBaselines.get(watchKey) : undefined;
+				const cachedBaseline = reuseWatcher ? this.sourceBaselines.get(watchKey) : undefined;
 				const isLiveOwned = () => {
 					if (this.liveOverlayOptions.has(watchKey) || this.baselineWarmups.has(watchKey)) return true;
 					const existing = this.sourceBaselines.get(watchKey);
@@ -5957,7 +5911,7 @@ export class WorkspaceSandboxService {
 					this.classifyWatchedBaselineDelta(sourceRoot, cachedBaseline, versions, configured.excludes) === "unchanged";
 				if (unchangedQuick) {
 					baselineScan = "unchanged";
-				} else if (reuseWatcher && !nextDirectories && captureContent && !isLiveOwned()) {
+				} else if (reuseWatcher && captureContent && !isLiveOwned()) {
 					const token = await versions.observeChanges().catch(() => undefined);
 					if (token?.watching) nextBaselineCursor = token;
 					else if (token) await Promise.resolve(token.release()).catch(() => {});
@@ -6039,11 +5993,10 @@ export class WorkspaceSandboxService {
 						leases.defer(() => sharedView?.close());
 					}
 					const capturedAtMs = Date.now();
-					const capture = () => new WorkspaceStructureCapture(sourceRoot, {
-						directories: nextDirectories,
+					captured = await new WorkspaceStructureCapture(sourceRoot, {
 						signal: options.signal,
 						view: sharedView,
-						failOnIncomplete: !nextDirectories,
+						failOnIncomplete: true,
 						allowExternalLinks: live,
 						...(captureContent
 							? {
@@ -6056,27 +6009,17 @@ export class WorkspaceSandboxService {
 									},
 								}
 							: {}),
-					}).captureVersions(undefined, options.inputs);
-					captured = await capture().catch((error: unknown) => {
+					}).captureVersions(undefined, options.inputs).catch((error: unknown) => {
 						options.signal?.throwIfAborted();
-						if (nextDirectories && (error instanceof WorkspaceSizeLimit || isMissing(error) ||
-							hasErrorCode(error, "EACCES") || hasErrorCode(error, "EPERM"))) {
-							// An enumerated subtree can exceed the private image budget. Its exact listings still fit independently.
-							const subtrees = [...nextDirectories].filter(([, depth]) => depth === "subtree");
-							if (subtrees.length) {
-								for (const [name] of subtrees) nextDirectories.set(name, "bounded");
-								return capture();
-							}
-						}
-						if (!nextDirectories && error instanceof WorkspaceSizeLimit && error.paths.length)
+						if (error instanceof WorkspaceSizeLimit && error.paths.length)
 							this.setOversize({ root: sourceRoot, witness: error });
 						throw error;
 					});
 					await sharedView?.verify();
 					options.signal?.throwIfAborted();
-					if (!nextDirectories && this.oversize === prior) this.setOversize(undefined);
-					if ((!nextDirectories && !captured.snapshot.complete) || (captureContent && [...captured.files.values()].some((file) => !file))) {
-						if (!nextDirectories && !captured.snapshot.complete && reuseWatcher && nextBaselineCursor?.watching && !this.lifetime.sealed) {
+					if (this.oversize === prior) this.setOversize(undefined);
+					if (!captured.snapshot.complete || (captureContent && [...captured.files.values()].some((file) => !file))) {
+						if (!captured.snapshot.complete && reuseWatcher && nextBaselineCursor?.watching && !this.lifetime.sealed) {
 							this.setOversize({
 								root: sourceRoot,
 								entryLimit: {
@@ -6109,7 +6052,6 @@ export class WorkspaceSandboxService {
 					(!currentShared || currentShared === cachedBaseline) &&
 					baselinePools &&
 					baselineCapturedAtMs !== undefined &&
-					!nextDirectories &&
 					reuseWatcher &&
 					captured.snapshot.complete &&
 					!this.lifetime.sealed
@@ -6154,7 +6096,7 @@ export class WorkspaceSandboxService {
 				metadata = readyLive.metadata;
 				initialStructure = readyLive.initialStructure;
 				clock = readyLive.clock;
-				if (!nextDirectories && reuseWatcher && activeBaseline)
+				if (reuseWatcher && activeBaseline)
 					setImmediate(() => this.warmBaselineMounts(sourceRoot, watchKey));
 			} else {
 				const root = leases.adopt(await mkdtemp(path.join(speculativeTempDir(), "pi-workspace-")), (dir) =>
@@ -6279,41 +6221,9 @@ export class WorkspaceSandboxService {
 			const workspace = leases.adopt(createWorkspaceObservation(data, sourceChanges, boundary, contents, options.inputs), (obs) =>
 				obs.transactions.dispose(),
 			);
-			let state: { kind: "covered" | "directories" | "full" } = { kind: "covered" };
-			const covers = (relative: string, listed: boolean) => {
-				// Only complete directory listings can establish a child name or its absence.
-				const parents = workspaceAncestors(listed ? relative : path.dirname(relative)).reverse();
-				const first = parents.findIndex((name) => {
-					const directory = captured.entries.get(name)?.captured;
-					return directory?.info.isDirectory() && !directory.entries;
-				});
-				if (first < 0) return true;
-				for (const name of parents.slice(first)) {
-					if (nextDirectories!.size >= configured.maxTreeEntries) { state = { kind: "full" }; break; }
-					if (!nextDirectories!.has(name)) nextDirectories!.set(name, "entries");
-				}
-				if (listed && state.kind !== "full" && !parents.some((name) => nextDirectories!.get(name) === "bounded"))
-					nextDirectories!.set(parents[first]!, "subtree");
-				if (state.kind === "covered") state = { kind: "directories" };
-				return false;
-			};
-			const processCoverage = nextDirectories && !captured.snapshot.complete ? {
-				covers,
-				observeWrite: () => {
-					if (options.adoptable !== false) state = { kind: "full" };
-				},
-				plan: () => {
-					if (state.kind === "covered") return undefined;
-					const changed = [...nextDirectories].some(([name, depth]) => processDirectories!.get(name) !== depth);
-					return state.kind === "full" || !changed
-						? ({ kind: "full" } as const)
-						: ({ kind: "directories", directories: new Map(nextDirectories) } as const);
-				},
-			} : undefined;
 			return await run({
 				...workspace,
 				...(activeBaseline ? { baselineId: activeBaseline.id } : {}),
-				processCoverage,
 			});
 		} finally {
 			await dispose();

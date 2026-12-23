@@ -10,7 +10,7 @@ import { expect, test } from "vitest";
 import { resolveSpeculativeConfig } from "../src/config-schema.ts";
 import { createActorForkPlanSource } from "../src/self-speculation.ts";
 import { toolSpeedup } from "../src/task-timing.ts";
-import { createLinuxProcessBenchmark, holdOwnedProcessPublication, patternProcessHost, textOutput } from "./linux-process-fixture.ts";
+import { createLinuxProcessBenchmark, patternProcessHost, textOutput } from "./linux-process-fixture.ts";
 
 type Scenario = { readonly first: string; readonly next: string; readonly actual?: string; readonly think?: number; readonly detour?: string; readonly during?: string; readonly reuse: boolean };
 const SCENARIOS: Record<string, Scenario> = {
@@ -149,43 +149,6 @@ test.skipIf(process.platform !== "linux")("reuse chain", { timeout: 3_600_000 },
 		else expect([measured.hits, measured.hiddenMs], name).toEqual([0, 0]);
 	}
 	console.log(rows.join("\n"));
-});
-
-test.skipIf(process.platform !== "linux").for([
-	"build", "build_changed_after_preparation", "current_workspace", "changed_after_preparation",
-	"after_horizon", "changed_after_horizon", "bash_mutation", "bash_changed_after_preparation",
-] as const)("prepares learned work after an Actor edit (%s)", { timeout: 120_000 }, async (mode) => {
-	const [horizon, stale, bashMutation, build] = [mode.endsWith("horizon"), mode.includes("changed_"), mode.startsWith("bash_"), mode.startsWith("build")];
-	const worker = `./slow a.txt${horizon ? " identity" : ""}`;
-	const { fixture, workspace, host, step, events } = await chainWorld([["a.txt", "alpha\n"], ["Makefile", "all:\n\t@./slow a.txt\n"]], "600000000");
-	let publication: Awaited<ReturnType<typeof holdOwnedProcessPublication>> | undefined;
-	await using _cleanup = onExit(async () => { await publication?.close(); await host.dispose(); await fixture.dispose(); });
-	const command = build ? "make -s all" : `${worker} | tail -1${horizon ? `; ${worker} | tail -2` : ""}`;
-	await step("build", build ? "make -s" : `cat > a.txt <<'EOF'\nalpha\nEOF\n${worker} | tail -2`, 0);
-	if (bashMutation) {
-		await step("unchanged", "printf unchanged", 0);
-		expect(events.some((event) => event.type === "candidate" && event.candidate.kind === "operation")).toBe(false);
-	}
-	if (horizon) publication = await holdOwnedProcessPublication(fixture);
-	await step("edit", bashMutation ? "printf 'alpha\\nbeta\\n' > a.txt" : { path: "a.txt", content: "alpha\nbeta\n" }, 0);
-	if (publication) {
-		await step("detour", "printf detour", () => publication!.ready());
-		const operation = events.filter((e) => e.type === "candidate").find((e) => e.candidate.kind === "operation")!.candidate.id;
-		const states = () => events.filter((e) => e.type === "candidate").filter((e) => e.candidate.id === operation).map((e) => e.state.status);
-		expect(states(), JSON.stringify(events.filter((e) => e.type === "candidate"))).toEqual(["running"]);
-		await publication.close();
-		publication = undefined;
-		await expect.poll(states, { timeout: 15_000 }).toEqual(["running", "succeeded"]);
-	}
-	const measured = await step(
-		"check", command,
-		bashMutation
-			? () => expect.poll(() => events.some((e) => e.type === "candidate" && e.candidate.kind === "operation" && e.state.status === "succeeded"), { timeout: 15_000 }).toBe(true)
-			: horizon ? 0 : 3000,
-		stale ? "printf 'newest\\n' > a.txt" : undefined,
-	);
-	expect([measured.text.trim(), measured.hits, measured.hiddenMs > 0], JSON.stringify({ events: events.filter((e) => e.type === "candidate"), metrics: fixture.backend.metrics() }))
-		.toEqual([execSync(command, { cwd: workspace, encoding: "utf8" }).trim(), stale ? 0 : horizon ? 2 : 1, !stale]);
 });
 
 test.skipIf(process.platform !== "linux")("aborting a confined speculative process kills detached/new-pgid descendants without hanging pipes", { timeout: 30_000 }, async () => {

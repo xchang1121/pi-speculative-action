@@ -287,7 +287,6 @@ function sealEffectTransaction<Output>(
 		...(branch.inputsOnly
 			? { inputsOnly: true as const }
 			: { output: shared ? cloneSharedData(branch.output) : branch.output }),
-		operations: branch.operations && Object.freeze([...branch.operations]),
 		computationDependencies:
 			branch.computationDependencies && Object.freeze([...branch.computationDependencies]),
 		validate: validateAndCommit ?? branch.validate?.bind(branch),
@@ -543,11 +542,6 @@ export interface ToolInvocation {
 	/** The enclosing host callback may run only for an actual call; independently proven child operations remain eligible. */
 	readonly authoritativeOnly?: true;
 	readonly observation?: ToolObservationContract;
-	/** Internal execution uses the current enclosing action for permission and an opaque backend binding. */
-	readonly operation?: {
-		readonly binding: ExecutionOperationBinding;
-		readonly permission: ActionKey;
-	};
 	/** Explicit common Actor/speculation profile; never inferred from the tool's name. */
 	readonly semantics?: ActionSemanticsDefinition;
 	/** Input-invariant executor identity used by K(a); the exact invocation remains in `process`. */
@@ -703,27 +697,6 @@ export interface WorldCheckpoint {
 	readonly lineage: string;
 	readonly depth: number;
 }
-/** Opaque backend-issued capability for an internal unit; the enclosing action still owns permission. */
-export interface ExecutionOperationBinding {
-	readonly backend: string;
-	readonly identity: string;
-	/** The internal unit's effects; its enclosing tool still supplies the permission check. */
-	readonly semantics: Pick<ActionSemanticsDefinition, "effect" | "requirements" | "resourceScope">;
-	/** Live preparation hint only; true never replaces backend permission or dependency checks. */
-	readonly available?: boolean;
-	/** Keep the selected version alive while the consumer resolves and runs its request. */
-	readonly retain?: (scope: ExecutionScope) => Disposable;
-	/** This output carries an independent filesystem version, even before delivery. */
-	readonly outputs?: () => readonly { readonly path: string }[] | undefined;
-	/** Latest observed execution duration (ms) for prioritizing expensive operations during preparation. */
-	readonly executionMs?: number;
-	/** Retrieval hint only. The issuing backend must check the current enclosing action's complete K(a). */
-	readonly permissionHash: string;
-	/** An input may overlap a known mutation. Does not validate results. */
-	readonly change?: (paths: readonly string[], applied?: ReadonlyMap<string, unknown>) => "direct" | "disjoint" | "unknown";
-	/** It reads what another process writes while it runs: alone, it runs only up to that input. */
-	readonly fed?: true;
-}
 /** Delivered only after the authoritative OS boundary confirms the internal result was consumed. */
 export interface ExecutionOperationAdoption {
 	readonly scope: ExecutionScope;
@@ -790,8 +763,6 @@ export type WorldBranch<Output> = WorldOutput<Output> & {
 	readonly backend: string;
 	/** Proven zero workspace and external mutations when settled; allows dependent continuations to unwind to its parent. */
 	readonly effectFree?: boolean;
-	/** Observed internal work. Only successful Actor adoption makes these authoritative learning inputs. */
-	readonly operations?: readonly ExecutionOperationBinding[];
 	readonly computationDependencies?: readonly TimelineDependency[];
 	readonly checkpoint?: WorldCheckpoint;
 	/** Revoke new forks from this checkpoint. Existing descendants and live delivery keep their own leases. */
@@ -993,7 +964,6 @@ interface ExecutionWorldLifecycle<Context, Output, ObservationContext> {
 		request: {
 			readonly action: ActionKey | undefined;
 			readonly scope: ExecutionScope;
-			readonly learn?: boolean;
 			readonly inputs?: ExecutionResourceContext["inputs"];
 			readonly acceptOperationScope?: ExecutionResourceContext["acceptOperationScope"];
 			readonly onLaunched?: () => void;
@@ -1003,10 +973,7 @@ interface ExecutionWorldLifecycle<Context, Output, ObservationContext> {
 			readonly reuseEnabled?: boolean;
 		},
 		execute: () => Promise<Value>,
-		observe: (
-			bindings: readonly ExecutionOperationBinding[],
-			computations?: readonly TimelineDependency[],
-		) => void,
+		observe: (computations?: readonly TimelineDependency[]) => void,
 	) => Promise<Value>;
 	/** Release turn-owned preparation; independently retained branches keep their own leases. */
 	readonly finishTurn?: (turnID: string) => Promise<void>;
@@ -1224,11 +1191,7 @@ export class ExecutionWorldRouter<Context, Output, ObservationContext = Context>
 		action: ActionKey | undefined,
 		scope: ExecutionScope,
 		execute: () => Promise<Value>,
-		observe: (
-			bindings: readonly ExecutionOperationBinding[],
-			computations?: readonly TimelineDependency[],
-		) => void,
-		learn = false,
+		observe: (computations?: readonly TimelineDependency[]) => void,
 		inputs?: (path?: string) => Iterable<object>,
 		context?: {
 			readonly cwd: string;
@@ -1251,7 +1214,7 @@ export class ExecutionWorldRouter<Context, Output, ObservationContext = Context>
 					return next();
 				}
 				return world.observeOperations!(
-					{ action, scope, learn, inputs, enabled: true, ...context },
+					{ action, scope, inputs, enabled: true, ...context },
 					next,
 					observe,
 				);

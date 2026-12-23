@@ -8,7 +8,6 @@ import {
 } from "./action-semantics.ts";
 import { speculativeConfig } from "./config-schema.ts";
 import type {
-	ExecutionOperationBinding,
 	ExecutionResourceContext,
 	SpeculativeExecutionRoute,
 	WorldBranch,
@@ -351,8 +350,6 @@ export interface LocalExecutionHooks<Output> {
 	effect?(key: ActionKey): ActionEffect | undefined;
 	adoptable?(call: ExecutionCall, key: ActionKey): boolean;
 	cacheable?(call: ExecutionCall, key: ActionKey): boolean;
-	/** A prefill owns a reservation for this version. Only its backend retains the result. */
-	prefill?(key: ActionKey): ExecutionOperationBinding | undefined;
 	key(call: ExecutionCall, actor: boolean): Promise<ActionKey | undefined>;
 	route(
 		call: ExecutionCall,
@@ -790,7 +787,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		if (
 			limits.maxEntries <= 0 ||
 			bytes > limits.maxBytes ||
-			(entry.key && (this.hooks.prefill?.(entry.key) || this.hooks.cacheable?.(entry.call, entry.key) === false)) ||
+			(entry.key && this.hooks.cacheable?.(entry.call, entry.key) === false) ||
 			(entry.route.reuse === "exclusive_branch" && entry.route.adoptable?.() === false) ||
 			(entry.forkRetirement && branch.commitBase !== "live")
 		) {
@@ -853,9 +850,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			// Keep the previous version's leases without merging its failed receipt into the next version.
 			for (const entry of this.running) {
 				if (entry.parent || protectedEntries?.has(entry) || !entry.key) continue;
-				const superseded = paths.length && this.hooks.prefill?.(entry.key)?.change?.(paths) === "direct";
-				if (entry.outcome?.status === "failed" || superseded) this.pool.delete(entry);
-				if (superseded) this.fulfilled(entry);
+				if (entry.outcome?.status === "failed") this.pool.delete(entry);
 			}
 			if (paths.length) {
 				this.hooks.writes?.(paths, options.call);

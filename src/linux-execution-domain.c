@@ -3457,10 +3457,16 @@ static int make_overlay_fd(const char *lower, const char *upper, const char *wor
 
 static uint64_t probe_overlay_lower_dev(int ovl_fd, const char *lower, dev_t lower_dev,
                                         dev_t root_dev) {
-  DIR *dir = opendir(lower);
-  if (!dir)
+  int lfd = open(lower, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOATIME);
+  if (lfd < 0 && errno == EPERM)
+    lfd = open(lower, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (lfd < 0)
     return 0;
-  int lfd = dirfd(dir);
+  DIR *dir = fdopendir(lfd);
+  if (!dir) {
+    close(lfd);
+    return 0;
+  }
   uint64_t found = 0;
   struct dirent *ent;
   while ((ent = readdir(dir)) != NULL) {

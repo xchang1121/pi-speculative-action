@@ -1364,3 +1364,39 @@ expect(await session.speculate({ tool: "bash", input: { command: "empty" } }).co
 		await s2.close();
 	}
 });
+
+test("blocks late previews for already-launched callIDs and late exact proposals after finalized calls launch", async () => {
+	const cwd = await directories.create();
+	await writeFile(path.join(cwd, "a.txt"), "hello\n");
+	const reader = createReadTool(cwd);
+	const fork = createActorForkPlanSource();
+	const host = systemHost(
+		cwd,
+		[reader],
+		{
+			actorForkPlanSource: fork,
+		},
+		{
+			enabled: true,
+			selfSpeculation: { enabled: true, forkEnabled: true, forkActionEnabled: true, forkTransport: "sidecar" },
+		},
+	);
+	try {
+		fork.startTurn("t1");
+		await host.start("t1");
+		// Execute call-1 first, then deliver a late preview for the same callID: must not launch a zombie run.
+		await host.execute("read", { path: "a.txt" }, undefined, "call-1");
+		const beforeLatePreview = host.events.filter((e) => e.type === "candidate").length;
+		expect(await host.preview("read", { path: "a.txt" }, undefined, "call-1")).toBeUndefined();
+		expect(host.events.filter((e) => e.type === "candidate").length).toBe(beforeLatePreview);
+
+		// Reconcile finalized outputs containing a single call for a.txt (which already launched above);
+		// a late exact-matching self-speculation proposal for a.txt must not spawn a duplicate run.
+		await host.host.reconcileActorOutput?.("t1", [{ tool: "read", args: { path: "a.txt" } }], [reader]);
+		fork.publish("t1", [{ id: "late", calls: [{ id: "late-1", index: 0, tool: "read", input: { path: "a.txt" } }] }]);
+		await new Promise((resolve) => setTimeout(resolve, 40));
+		expect(host.events.filter((e) => e.type === "candidate").length).toBe(beforeLatePreview);
+	} finally {
+		await host.dispose();
+	}
+});
