@@ -73,8 +73,10 @@ export interface ProvenanceValidationContext {
 	readonly projectMetadata?: (physicalPath: string, stat: BigIntStats) => FilesystemObservationEvidence;
 	/** Map an unmodified live-overlay stat back to its host lower-inode stat for logical identity/alias projection. */
 	readonly liveSourceIdentity?: (physicalPath: string, stat: BigIntStats) => BigIntStats | undefined;
-	/** Whether liveSourceIdentity also shares live host file bytes (true on OverlayFS; false on frozen ThinkFS branches). */
-	readonly borrowHostDigest?: boolean;
+	/** Return a proven SHA-256 content digest for an unmodified baseline file (symmetric across ThinkFS and OverlayFS). */
+	readonly baselineDigest?: (physicalPath: string, stat: BigIntStats, logicalPath: string) => Sha256Digest | undefined;
+	/** Record a verified SHA-256 content digest for an unmodified baseline file into its generation cache. */
+	readonly rememberBaselineDigest?: (physicalPath: string, stat: BigIntStats, digest: Sha256Digest) => void;
 	/** Taints whose semantics the consumer proves equivalent in its execution domain. */
 	readonly acceptedTaints?: readonly ProvenanceTaint[];
 	/** Optional eBPF-version-gated validation cache shared across lookups in one execution domain. */
@@ -856,12 +858,11 @@ async function validateDependenciesInView(
 		if (expected.kind === "file") {
 			if (!st.stat.isFile() || Number(st.stat.size) > maxBytes) return undefined;
 			const sourceIdentity = context.liveSourceIdentity?.(physicalPath, st.stat);
-			const cached =
-				cachedCapture(st.stat, physicalPath) ??
-				(context.borrowHostDigest !== false && sourceIdentity && Number(sourceIdentity.size) === Number(st.stat.size)
-					? cachedCapture(sourceIdentity, expected.path)
-					: undefined);
-			if (!cached) return undefined;
+			const cached = cachedCapture(st.stat, physicalPath);
+			const contentDigest = cached
+				? (`sha256:${cached.hash}` as Sha256Digest)
+				: context.baselineDigest?.(physicalPath, st.stat, expected.path);
+			if (!contentDigest) return undefined;
 			const proof = withSyncProof(false);
 			const identityStat = sourceIdentity ?? st.stat;
 			return {
@@ -871,7 +872,7 @@ async function validateDependenciesInView(
 					kind: "file",
 					path: expected.path,
 					role: expected.role,
-					contentDigest: `sha256:${cached.hash}`,
+					contentDigest,
 					...(expected.metadataDigest !== undefined ? { metadataDigest: filesystemMetadataDigest(identityStat) } : {}),
 				},
 			};
@@ -1016,7 +1017,8 @@ async function validateDependenciesInView(
 									aliases: expected.aliases,
 									resolvePath: context.resolvePath,
 									liveSourceIdentity: context.liveSourceIdentity,
-									borrowHostDigest: context.borrowHostDigest,
+									baselineDigest: context.baselineDigest,
+									rememberBaselineDigest: context.rememberBaselineDigest,
 									signal: context.signal,
 									view,
 									onStat,
@@ -1294,7 +1296,8 @@ export async function captureFileDependency(
 		readonly signal?: AbortSignal;
 		readonly resolvePath?: ProvenanceValidationContext["resolvePath"];
 		readonly liveSourceIdentity?: ProvenanceValidationContext["liveSourceIdentity"];
-		readonly borrowHostDigest?: boolean;
+		readonly baselineDigest?: ProvenanceValidationContext["baselineDigest"];
+		readonly rememberBaselineDigest?: ProvenanceValidationContext["rememberBaselineDigest"];
 		readonly view?: FilesystemReadView;
 		readonly knownStat?: BigIntStats;
 		readonly onStat?: (physicalPath: string, stat: BigIntStats, follow?: boolean, resolvedPath?: string) => void;
@@ -1308,18 +1311,34 @@ export async function captureFileDependency(
 		const limit = options.maxFileBytes ?? Infinity;
 		const maxBytes = Number.isFinite(limit) ? Math.max(0, limit) : Infinity;
 		const stat = options.knownStat ?? (await view.stat(physicalPath, false));
-		const sourceIdentity = options.liveSourceIdentity?.(physicalPath, stat);
-		const content = await captureFileDigest(
-			physicalPath,
-			maxBytes,
-			options.signal,
-			true,
-			view,
-			stat,
-			options.borrowHostDigest !== false && sourceIdentity ? { stat: sourceIdentity, path: logicalPath } : undefined,
-		);
-		options.onStat?.(physicalPath, content.stat, false);
-		const identityStat = options.liveSourceIdentity?.(physicalPath, content.stat) ?? content.stat;
+		const borrowedDigest =
+			stat.isFile() && Number(stat.size) <= maxBytes
+				? options.baselineDigest?.(physicalPath, stat, logicalPath)
+				: undefined;
+		let contentStat: BigIntStats;
+		let contentDigest: Sha256Digest;
+		let bytesRead = 0;
+		let filesRead = 0;
+		if (borrowedDigest) {
+			contentStat = stat;
+			contentDigest = borrowedDigest;
+		} else {
+			const content = await captureFileDigest(
+				physicalPath,
+				maxBytes,
+				options.signal,
+				true,
+				view,
+				stat,
+			);
+			contentStat = content.stat;
+			contentDigest = `sha256:${content.hash}`;
+			bytesRead = content.shared ? 0 : content.bytesRead;
+			filesRead = content.shared ? 0 : 1;
+			options.rememberBaselineDigest?.(physicalPath, contentStat, contentDigest);
+		}
+		options.onStat?.(physicalPath, contentStat, false);
+		const identityStat = options.liveSourceIdentity?.(physicalPath, contentStat) ?? contentStat;
 		let aliases = options.aliases;
 		if (aliases) {
 			const states = await mapFilesystem(
@@ -1344,12 +1363,12 @@ export async function captureFileDependency(
 				kind: "file",
 				path: logicalPath,
 				role,
-				contentDigest: `sha256:${content.hash}`,
+				contentDigest,
 				...(options.includeMetadata ? { metadataDigest: filesystemMetadataDigest(identityStat) } : {}),
 				...(aliases ? { aliases } : {}),
 			},
-			bytesRead: content.shared ? 0 : content.bytesRead,
-			filesRead: content.shared ? 0 : 1,
+			bytesRead,
+			filesRead,
 		};
 	});
 }

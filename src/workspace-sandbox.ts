@@ -1656,6 +1656,10 @@ export interface SandboxWorkspaceContext {
 	readonly projectMetadata?: (stat: FilesystemObservationEvidence, physicalPath?: string) => FilesystemObservationEvidence;
 	/** Map an unmodified live-overlay regular-file stat back to its host lower-inode stat. */
 	readonly liveSourceIdentity?: (stat: BigIntStats) => BigIntStats | undefined;
+	/** Return a proven SHA-256 content digest for an unmodified baseline file (symmetric across ThinkFS and OverlayFS). */
+	readonly baselineDigest?: (physicalPath: string, stat: BigIntStats, logicalPath: string) => Sha256Digest | undefined;
+	/** Record a verified SHA-256 content digest for an unmodified baseline file into its generation cache. */
+	readonly rememberBaselineDigest?: (physicalPath: string, stat: BigIntStats, digest: Sha256Digest) => void;
 	/** True when this workspace reads an immutable frozen baseline (ThinkFS) rather than live host lower files. */
 	readonly hasFrozenBaseline?: boolean;
 	/** Host baseline stats captured when mounting a live lower view, keyed by normalized relative path. */
@@ -1716,6 +1720,7 @@ interface ThinkfsBaselineProofCache {
 	readonly unlistedEntries: Map<string, Promise<WorkspaceStructureEntry | undefined>>;
 	readonly listedEntries: Map<string, Promise<WorkspaceStructureEntry | undefined>>;
 	readonly fileDigests: Map<string, Promise<Sha256Digest | undefined>>;
+	readonly resolvedDigests: Map<string, Sha256Digest>;
 }
 
 function createThinkfsBaselineProofCache(
@@ -1728,6 +1733,7 @@ function createThinkfsBaselineProofCache(
 		unlistedEntries: new Map(),
 		listedEntries: new Map(),
 		fileDigests: new Map(),
+		resolvedDigests: new Map(),
 	};
 }
 
@@ -1900,6 +1906,8 @@ function proveThinkfsBaselineDigest(
 	resource: string,
 ): Promise<Sha256Digest | undefined> {
 	const norm = normalizeFrozenBaselinePath(resource);
+	const resolved = cache.resolvedDigests.get(norm);
+	if (resolved !== undefined) return Promise.resolve(resolved);
 	const existing = cache.fileDigests.get(norm);
 	if (existing) return existing;
 	const pending = (async (): Promise<Sha256Digest | undefined> => {
@@ -1915,7 +1923,9 @@ function proveThinkfsBaselineDigest(
 			if (captured.stat.dev !== frozen.dev) {
 				throw new Error(`ThinkFS frozen baseline mount mismatch: ${resource}`);
 			}
-			return `sha256:${captured.hash}` as Sha256Digest;
+			const digest = `sha256:${captured.hash}` as Sha256Digest;
+			cache.resolvedDigests.set(norm, digest);
+			return digest;
 		});
 	})().catch((error) => {
 		if (cache.fileDigests.get(norm) === pending) cache.fileDigests.delete(norm);
@@ -2145,6 +2155,43 @@ function createWorkspaceObservation(
 		const physical = overlayPhysicalStats(hostStat, hostStat.isFile() ? 1n : hostStat.nlink, true);
 		return [{ ...physical, dev: overlayDevId! } as BigIntStats, hostStat, 0];
 	};
+	const liveSourceIdentity = data.liveLower
+		? (stat: BigIntStats): BigIntStats | undefined => {
+				if (!stat.isFile()) return undefined;
+				const row = workspaceMapping(data, stat);
+				if (!row) return undefined;
+				const [physical, source] = row;
+				return stat.size === physical.size &&
+					stat.mtimeNs === physical.mtimeNs &&
+					stat.ctimeNs === physical.ctimeNs &&
+					source.isFile()
+					? source
+					: undefined;
+			}
+		: undefined;
+	const baselineDigest: SandboxWorkspaceContext["baselineDigest"] =
+		data.thinkfsBaseline && liveSourceIdentity
+			? (physicalPath, stat) => {
+					const rel = relativeFilesystemPath(data.sandboxRoot, physicalPath);
+					if (rel === undefined || data.baselineFrontier.has(rel) || !liveSourceIdentity(stat)) return undefined;
+					return data.thinkfsBaseline!.cache.resolvedDigests.get(normalizeFrozenBaselinePath(rel));
+				}
+			: liveSourceIdentity
+				? (_physicalPath, stat, logicalPath) => {
+						const source = liveSourceIdentity(stat);
+						if (!source || Number(source.size) !== Number(stat.size)) return undefined;
+						const cached = cachedCapture(source, logicalPath);
+						return cached ? (`sha256:${cached.hash}` as Sha256Digest) : undefined;
+					}
+				: undefined;
+	const rememberBaselineDigest: SandboxWorkspaceContext["rememberBaselineDigest"] =
+		data.thinkfsBaseline && liveSourceIdentity
+			? (physicalPath, stat, digest) => {
+					const rel = relativeFilesystemPath(data.sandboxRoot, physicalPath);
+					if (rel === undefined || data.baselineFrontier.has(rel) || !liveSourceIdentity(stat)) return;
+					data.thinkfsBaseline!.cache.resolvedDigests.set(normalizeFrozenBaselinePath(rel), digest);
+				}
+			: undefined;
 	workspace = {
 		...data,
 		contents,
@@ -2175,20 +2222,9 @@ function createWorkspaceObservation(
 		projectMetadata: (stat, physicalPath) => projectedMetadata(
 			data, stat, workspaceMapping(data, stat) ?? resolveExcludedRow(stat, physicalPath),
 		),
-		liveSourceIdentity: data.liveLower
-			? (stat: BigIntStats): BigIntStats | undefined => {
-					if (!stat.isFile()) return undefined;
-					const row = workspaceMapping(data, stat);
-					if (!row) return undefined;
-					const [physical, source] = row;
-					return stat.size === physical.size &&
-						stat.mtimeNs === physical.mtimeNs &&
-						stat.ctimeNs === physical.ctimeNs &&
-						source.isFile()
-						? source
-						: undefined;
-				}
-			: undefined,
+		liveSourceIdentity,
+		baselineDigest,
+		rememberBaselineDigest,
 		hasFrozenBaseline: Boolean(data.thinkfsBaseline),
 		captureChanges: (frontier: readonly string[]) => collectSandboxChanges(workspace, frontier),
 		readBase: async (

@@ -4489,7 +4489,22 @@ export class LinuxProcessReuseBackend {
 														projection.isWorkspacePhysical(physical)
 															? session.workspace.liveSourceIdentity!(stat)
 															: undefined,
-													borrowHostDigest: !session.workspace.hasFrozenBaseline,
+												}
+											: {}),
+										...(session.workspace.baselineDigest
+											? {
+													baselineDigest: (physical: string, stat: BigIntStats, logical: string) =>
+														projection.isWorkspacePhysical(physical)
+															? session.workspace.baselineDigest!(physical, stat, logical)
+															: undefined,
+												}
+											: {}),
+										...(session.workspace.rememberBaselineDigest
+											? {
+													rememberBaselineDigest: (physical: string, stat: BigIntStats, digest: Sha256Digest) => {
+														if (projection.isWorkspacePhysical(physical))
+															session.workspace.rememberBaselineDigest!(physical, stat, digest);
+													},
 												}
 											: {}),
 									}
@@ -5360,7 +5375,7 @@ const directStatNode = (info: BigIntStats): DirectBindingNode => ({
 });
 type HostEntryResult = Awaited<ReturnType<typeof captureFilesystemEntry>>;
 type QualifiedHostInput = { readonly entry: HostEntryResult; readonly chain: readonly DirectBindingNode[] };
-type ObservedHostPathRequest = { readonly physical: string; readonly role: DependencyRole; readonly listed: boolean; readonly absent: boolean; readonly safe: boolean; readonly ephemeral?: boolean };
+type ObservedHostPathRequest = { readonly physical: string; readonly role: DependencyRole; readonly listed: boolean; readonly absent: boolean; readonly safe: boolean; readonly ephemeral?: boolean; readonly walked?: ObservedWalkResult };
 type ObservedPathItem = ExecutionObservation["paths"][number];
 const ignoreMissingOrDenied = (error: unknown) => {
 	if (missing(error)) return undefined;
@@ -5371,9 +5386,12 @@ const ignoreMissingOrDenied = (error: unknown) => {
 interface DomainFactBacking {
 	readonly sourceRoot: string;
 	version: bigint | undefined;
+	generation: number;
 	readonly entries: Map<string, Promise<HostEntryResult>>;
+	readonly absentPaths: Set<string>;
 	readonly entryInodes: Map<string, { readonly dev: bigint; readonly ino: bigint; readonly isDir: boolean; readonly paths: Set<string> }>;
 	readonly chains: Map<string, Promise<QualifiedHostInput | undefined>>;
+	readonly capturedChains: Map<string, ValidatedPathProof>;
 	readonly fileFacts: Map<string, Promise<HostFileFact | undefined>>;
 	readonly dirFacts: Map<string, { readonly stat: BigIntStats; readonly dep: Extract<DynamicDependency, { kind: "directory" }> }>;
 }
@@ -5385,13 +5403,16 @@ interface RootWatchState {
 	readonly facts: DomainFactBacking;
 }
 const createDomainFactBacking = (sourceRoot: string): DomainFactBacking => ({
-	sourceRoot, version: undefined, entries: new Map(), entryInodes: new Map(),
-	chains: new Map(), fileFacts: new Map(), dirFacts: new Map(),
+	sourceRoot, version: undefined, generation: 0, entries: new Map(), absentPaths: new Set(), entryInodes: new Map(),
+	chains: new Map(), capturedChains: new Map(), fileFacts: new Map(), dirFacts: new Map(),
 });
 function clearVolatileDomainFacts(facts: DomainFactBacking): void {
+	facts.generation++;
 	facts.entries.clear();
+	facts.absentPaths.clear();
 	facts.entryInodes.clear();
 	facts.chains.clear();
+	facts.capturedChains.clear();
 	facts.dirFacts.clear();
 }
 function syncDomainFacts(watch: RootWatchState): void {
@@ -5410,21 +5431,48 @@ function syncDomainFacts(watch: RootWatchState): void {
 		);
 		if (!res) clearVolatileDomainFacts(facts);
 		else if (res.objects.size) {
-			let dirChanged = false;
+			let rootChanged = false;
+			const changedDirs: string[] = [];
 			for (const key of res.objects) {
 				const rec = facts.entryInodes.get(key);
 				if (!rec) continue;
-				if (rec.isDir) { dirChanged = true; break; }
+				if (rec.isDir) {
+					for (const dir of rec.paths) {
+						if (dir === "/") { rootChanged = true; break; }
+						changedDirs.push(dir);
+					}
+					if (rootChanged) break;
+				}
 				for (const p of rec.paths) {
 					facts.entries.delete(p);
 					facts.chains.delete(`0\0${p}`);
 					facts.chains.delete(`1\0${p}`);
+					facts.capturedChains.delete(p);
 					facts.dirFacts.delete(`0\0${p}`);
 					facts.dirFacts.delete(`1\0${p}`);
 				}
 				facts.entryInodes.delete(key);
 			}
-			if (dirChanged) clearVolatileDomainFacts(facts);
+			if (rootChanged) clearVolatileDomainFacts(facts);
+			else if (changedDirs.length) {
+				facts.generation++;
+				const dirSet = new Set(changedDirs);
+				const prefixes = [...dirSet].map((dir) => `${dir}/`);
+				const underChangedDir = (p: string): boolean => {
+					if (dirSet.has(p)) return true;
+					for (let i = 0; i < prefixes.length; i++) if (p.startsWith(prefixes[i]!)) return true;
+					return false;
+				};
+				for (const p of facts.entries.keys()) if (underChangedDir(p)) facts.entries.delete(p);
+				for (const p of facts.absentPaths) if (underChangedDir(p)) facts.absentPaths.delete(p);
+				for (const key of facts.chains.keys()) if (underChangedDir(key.slice(2))) facts.chains.delete(key);
+				for (const p of facts.capturedChains.keys()) if (underChangedDir(p)) facts.capturedChains.delete(p);
+				for (const key of facts.dirFacts.keys()) if (underChangedDir(key.slice(2))) facts.dirFacts.delete(key);
+				for (const [inodeKey, rec] of facts.entryInodes) {
+					for (const p of rec.paths) if (underChangedDir(p)) rec.paths.delete(p);
+					if (!rec.paths.size) facts.entryInodes.delete(inodeKey);
+				}
+			}
 		}
 	}
 	facts.version = ver;
@@ -5477,6 +5525,8 @@ class HostFactCache {
 	readonly capturedChains = new Map<string, ValidatedPathProof>();
 	readonly entry: (target: string) => Promise<HostEntryResult>;
 	readonly walkQualifiedChain: (target: string) => Promise<QualifiedHostInput | undefined>;
+	private readonly backingGeneration: number | undefined;
+	private readonly canShare: (target: string) => boolean;
 	private readonly fileFacts: Map<string, Promise<HostFileFact | undefined>>;
 	private readonly dirFacts: Map<string, { readonly stat: BigIntStats; readonly dep: Extract<DynamicDependency, { kind: "directory" }> }>;
 	private readonly dirChains = new Map<string, readonly DirectBindingNode[]>();
@@ -5487,7 +5537,11 @@ class HostFactCache {
 	constructor(options: HostCaptureOptions) {
 		this.options = options;
 		const { view, volatilePaths = [], managedPaths = [], backing } = options;
-		const canShare = (target: string) => Boolean(backing && backing.version !== undefined && !pathContains(backing.sourceRoot, target));
+		const gen = backing?.generation;
+		this.backingGeneration = gen;
+		const canShare = (target: string) =>
+			Boolean(backing && backing.version !== undefined && backing.generation === gen && !pathContains(backing.sourceRoot, target));
+		this.canShare = canShare;
 		this.fileFacts = backing?.fileFacts ?? new Map();
 		this.dirFacts = backing?.dirFacts ?? new Map();
 		this.entry = sharedWalk((target: string) => {
@@ -5496,13 +5550,15 @@ class HostFactCache {
 				if (cached) return cached;
 				const pending = captureFilesystemEntry(target, undefined, view).then(
 					(result) => {
-						const key = fileObjectKey(result.info);
-						let rec = backing!.entryInodes.get(key);
-						if (!rec) {
-							rec = { dev: result.info.dev, ino: result.info.ino, isDir: result.info.isDirectory(), paths: new Set() };
-							backing!.entryInodes.set(key, rec);
+						if (backing!.generation === gen) {
+							const key = fileObjectKey(result.info);
+							let rec = backing!.entryInodes.get(key);
+							if (!rec) {
+								rec = { dev: result.info.dev, ino: result.info.ino, isDir: result.info.isDirectory(), paths: new Set() };
+								backing!.entryInodes.set(key, rec);
+							}
+							rec.paths.add(target);
 						}
-						rec.paths.add(target);
 						return result;
 					},
 					(error) => {
@@ -5524,16 +5580,17 @@ class HostFactCache {
 					const cached = backing!.chains.get(chainKey);
 					if (cached) {
 						const qualified = await cached;
-						if (qualified) this.capturedChains.set(path.resolve(target), { kind: "object", chain: qualified.chain });
+						if (qualified) this.recordCapturedChain(path.resolve(target), { kind: "object", chain: qualified.chain });
 						return qualified;
 					}
 				}
 				const compute = async (): Promise<QualifiedHostInput | undefined> => {
+					// Resolve ancestors first so this.entry(target) only caches paths with symlink-free prefixes.
+					const parent = target === path.dirname(target) ? undefined : await walkChain([path.dirname(target), true]);
+					if (target !== path.dirname(target) && !parent) return;
 					const captured = await this.entry(target).catch(ignoreMissingOrDenied);
 					if (!captured || captured === "denied" || captured.link !== undefined || !isQualifiedHostInputStat(captured.info, this.selfUid)) return;
 					const node = directStatNode(captured.info);
-					const parent = target === path.dirname(target) ? undefined : await walkChain([path.dirname(target), true]);
-					if (target !== path.dirname(target) && !parent) return;
 					const qualified: QualifiedHostInput = { entry: captured, chain: parent ? [node, ...parent.chain] : [node] };
 					return qualified;
 				};
@@ -5543,7 +5600,7 @@ class HostFactCache {
 						chainKey,
 						pending.then(
 							(res) => {
-								if (!res && backing!.chains.get(chainKey) === pending) backing!.chains.delete(chainKey);
+								if ((!res || backing!.generation !== gen) && backing!.chains.get(chainKey) === pending) backing!.chains.delete(chainKey);
 								return res;
 							},
 							(err) => {
@@ -5554,12 +5611,38 @@ class HostFactCache {
 					);
 				}
 				const qualified = await pending;
-				if (qualified) this.capturedChains.set(path.resolve(target), { kind: "object", chain: qualified.chain });
+				if (qualified) this.recordCapturedChain(path.resolve(target), { kind: "object", chain: qualified.chain });
 				return qualified;
 			},
 			([target, ancestor]) => `${ancestor ? 1 : 0}\0${target}`,
 		);
 		this.walkQualifiedChain = (target: string) => walkChain([target, false]);
+	}
+
+	private recordCapturedChain(target: string, proof: ValidatedPathProof): void {
+		this.capturedChains.set(target, proof);
+		if (this.canShare(target)) this.options.backing!.capturedChains.set(target, proof);
+	}
+
+	get capturedProofs(): Pick<ReadonlyMap<string, ValidatedPathProof>, "get" | "size"> {
+		const backing = this.options.backing;
+		if (
+			!backing ||
+			backing.version === undefined ||
+			backing.generation !== this.backingGeneration ||
+			!backing.capturedChains.size
+		)
+			return this.capturedChains;
+		const local = this.capturedChains;
+		const shared = backing.capturedChains;
+		return {
+			get size() {
+				return local.size + shared.size;
+			},
+			get(key: string) {
+				return local.get(key) ?? shared.get(key);
+			},
+		};
 	}
 
 	async initRootNode(): Promise<void> {
@@ -5593,16 +5676,27 @@ class HostFactCache {
 		const target = path.resolve(dep.path);
 		if (this.capturedChains.has(target) || !isNormalizedAbsolutePosix(target)) return;
 		if (dep.kind === "absence") {
-			if (!walked.leafMissing || !isNormalizedAbsolutePosix(walked.path)) return;
-			const existingPrefix = path.posix.dirname(walked.path);
-			const chain = this.buildDirChain(existingPrefix, walked.stack);
-			if (chain) this.capturedChains.set(target, { kind: "absence", firstMissing: walked.path, existingPrefix, chain });
+			let firstMissing: string | undefined;
+			let dirStack = walked.stack;
+			if (walked.leafMissing && isNormalizedAbsolutePosix(walked.path)) {
+				firstMissing = walked.path;
+			} else {
+				const idx = walked.stack.findIndex((frame) => frame.kind === "missing");
+				if (idx >= 0 && isNormalizedAbsolutePosix(walked.stack[idx]!.path)) {
+					firstMissing = walked.stack[idx]!.path;
+					dirStack = walked.stack.slice(0, idx);
+				}
+			}
+			if (!firstMissing) return;
+			const existingPrefix = path.posix.dirname(firstMissing);
+			const chain = this.buildDirChain(existingPrefix, dirStack);
+			if (chain) this.recordCapturedChain(target, { kind: "absence", firstMissing, existingPrefix, chain });
 		} else if (dep.kind !== "symlink" && !walked.leafMissing && walked.leafInfo && walked.path === target) {
 			const chain = walked.leafInfo.isDirectory()
 				? this.buildDirChain(target, walked.stack)
 				: this.buildDirChain(path.posix.dirname(target), walked.stack);
 			if (chain)
-				this.capturedChains.set(target, {
+				this.recordCapturedChain(target, {
 					kind: "object",
 					chain: walked.leafInfo.isDirectory() ? chain : [directStatNode(walked.leafInfo), ...chain],
 				});
@@ -5636,13 +5730,28 @@ class HostFactCache {
 		return dep;
 	}
 
+	isAbsent(target: string): boolean {
+		return this.canShare(target) && this.options.backing!.absentPaths.has(target);
+	}
+
+	recordAbsent(target: string): void {
+		if (!this.canShare(target) || !isNormalizedAbsolutePosix(target)) return;
+		const backing = this.options.backing!;
+		const parent = path.posix.dirname(target);
+		if (backing.entries.has(parent) || backing.absentPaths.has(parent)) backing.absentPaths.add(target);
+	}
+
 	async probeSegment(next: string): Promise<ObservedWalkProbe> {
 		if (containsAnyFilesystemPath(this.options.deniedPaths, next)) return { kind: "denied", target: next };
+		if (this.isAbsent(next)) return { kind: "missing", path: next, repository: next };
 		let captured: HostEntryResult;
 		try {
 			captured = await this.entry(next);
 		} catch (error) {
-			if (hasErrorCode(error, "ENOENT")) return { kind: "missing", path: next, repository: next };
+			if (hasErrorCode(error, "ENOENT")) {
+				this.recordAbsent(next);
+				return { kind: "missing", path: next, repository: next };
+			}
 			if (hasErrorCode(error, "ENOTDIR")) return { kind: "enotdir" };
 			throw error;
 		}
@@ -6034,7 +6143,7 @@ async function captureNativeDependencies(
 		(!trustedRuns || trustedRuns.every((r) => r.complete)) &&
 		incompleteReasons.size === 0;
 	const validateProof = complete
-		? proof.seal(finalDependencies, (target) => target, ephemeralPaths, hostFacts.capturedChains, false, { trustCapturedChains: true })
+		? proof.seal(finalDependencies, (target) => target, ephemeralPaths, hostFacts.capturedProofs, false, { trustCapturedChains: true })
 		: undefined;
 	if (validateProof && !validateProof()) recordIncomplete("host_discontinuity");
 	const finalComplete = complete && incompleteReasons.size === 0;
@@ -6081,6 +6190,7 @@ async function captureDependencies(
 		view: hostReads, deniedPaths: session.deniedPaths, volatilePaths, managedPaths,
 		backing: session.rootWatch.facts,
 	});
+	await hostFacts.initRootNode();
 	const hostEntry = hostFacts.entry;
 	const selfUid = hostFacts.selfUid;
 	const hostInput = (target: string, _ancestor?: boolean) => hostFacts.hostInput(target);
@@ -6492,7 +6602,25 @@ async function captureDependencies(
 				host: false,
 			};
 		},
-		JSON.stringify,
+		(dep) => {
+			const id = dynamicDependencyIdentity(dep);
+			switch (dep.kind) {
+				case "file":
+					return `${id}\0${dep.contentDigest}\0${dep.metadataDigest ?? ""}\0${dep.aliases?.join("\x01") ?? ""}`;
+				case "directory":
+					return `${id}\0${dep.metadataDigest ?? ""}\0${dep.entriesDigest ?? ""}\0${dep.excludedEntries?.join("\x01") ?? ""}`;
+				case "absence":
+					return `${id}\0${dep.parentEntriesDigest ?? ""}\0${dep.ephemeral ? 1 : 0}`;
+				case "symlink":
+					return `${id}\0${dep.target}`;
+				case "metadata":
+					return `${id}\0${dep.digest}`;
+				case "lock":
+					return `${id}\0${dep.exclusive ? 1 : 0}`;
+				case "free_port":
+					return id;
+			}
+		},
 	);
 	// Kernel pathname walk over the baseline: links are recorded and expanded in place and `..` leaves the directory
 	// actually reached, verifying that the sandbox resolved the exact same object.
@@ -6528,7 +6656,17 @@ async function captureDependencies(
 			if (mountView?.kind === "opaque") return { kind: "opaque" };
 			if (mountView?.kind === "host" || mountView?.kind === "excluded_absent") next = repository;
 			const physical = mountView?.kind === "workspace" ? mountView.path : undefined;
-			const captured = !physical && !isVolatileObservedPath(next, volatilePaths, managedPaths, ancestor || hasPending) ? await hostEntry(next).catch(ignoreMissingOrDenied) : undefined;
+			const captured = !physical && !isVolatileObservedPath(next, volatilePaths, managedPaths, ancestor || hasPending)
+				? hostFacts.isAbsent(next)
+					? undefined
+					: await hostEntry(next).catch((error) => {
+							if (hasErrorCode(error, "ENOENT")) {
+								hostFacts.recordAbsent(next);
+								return undefined;
+							}
+							return ignoreMissingOrDenied(error);
+						})
+				: undefined;
 			if (captured === "denied") return { kind: "opaque" };
 			const entry = physical
 				? await beforeView.entry(relativeFilesystemPath(beforeView.root, physical)!, { listed: false })
@@ -6733,6 +6871,7 @@ async function captureDependencies(
 					physical === item.path &&
 					ephemeralAbsences.has(physical) &&
 					previous?.ephemeral !== false,
+				walked: previous?.walked ?? walked,
 			});
 		},
 	});
@@ -6747,8 +6886,26 @@ async function captureDependencies(
 					value: images.get(item.physical)?.map((dep) => (dep.kind === "file" ? { ...dep, role: item.role } : dep)),
 				};
 			if (item.absent || !item.safe) {
-				let dep = item.absent ? await captureHostObjectDependency(item.physical, slash(item.physical), item.role, item.listed, undefined, hostReads) : undefined;
-				if (dep?.kind === "absence" && item.ephemeral && dep.parentEntriesDigest === undefined) dep = { ...dep, ephemeral: true };
+				let dep: DynamicDependency | undefined;
+				if (
+					item.absent &&
+					!item.listed &&
+					item.safe &&
+					item.walked &&
+					!item.walked.blocked &&
+					!item.walked.enotdir &&
+					!item.walked.denied &&
+					!item.walked.leafInfo &&
+					(item.walked.leafMissing || item.walked.stack.some((frame) => frame.kind === "missing"))
+				) {
+					dep = { kind: "absence", path: slash(item.physical), ...(item.ephemeral ? { ephemeral: true } : {}) };
+				} else if (item.absent) {
+					dep = await captureHostObjectDependency(item.physical, slash(item.physical), item.role, item.listed, undefined, hostReads);
+				}
+				if (dep?.kind === "absence") {
+					if (item.ephemeral && dep.parentEntriesDigest === undefined) dep = { ...dep, ephemeral: true };
+					if (item.walked) hostFacts.recordDirectProof(item.walked, dep);
+				}
 				return { physical: item.physical, fromPrivate: false as const, value: dep && [dep] };
 			}
 			const qualified = await hostFacts.walkQualifiedChain(item.physical);
@@ -6797,8 +6954,17 @@ async function captureDependencies(
 			[...privateBefore.overlayVersions.values()].every((v) => v.entries.size <= 1));
 	const inheritedBundles = runs.map(hostBundleOf).filter((b): b is DependencyBundle => Boolean(b));
 	const inheritedHostDeps: DynamicDependency[] = [];
-	const inheritedHostIds = new Set<string>();
+	const inheritedWorkspaceDeps: DynamicDependency[] = [];
+	const inheritedIds = new Set<string>();
 	const toRebase = new Set<DynamicDependency>();
+	const unmodifiedSessionBaseline =
+		continuity.sessionSeal === true &&
+		session.sealing.executions === 1 &&
+		effects.effects.length === 0 &&
+		created.size === 0 &&
+		parentWrites.size === 0 &&
+		checkpointWritten.size === 0 &&
+		session.task.ownWriters.every((w) => !w.written?.length && !w.workspaceWrites?.length);
 	for (const dep of new Set(runs.flatMap((run) => run.dependencies))) {
 		if (
 			privateOverlaysEmpty &&
@@ -6810,7 +6976,22 @@ async function captureDependencies(
 			!(dep.kind === "metadata" && (!dep.fields || dep.fields.includes("atimeNs")) && selfAccess(dep.path))
 		) {
 			inheritedHostDeps.push(dep);
-			inheritedHostIds.add(dynamicDependencyIdentity(dep));
+			inheritedIds.add(dynamicDependencyIdentity(dep));
+		} else if (
+			unmodifiedSessionBaseline &&
+			dep.kind !== "free_port" &&
+			!external.before.has(dep.path) &&
+			pathContains(session.sourceRoot, dep.path) &&
+			!(dep.kind === "metadata" && (!dep.fields || dep.fields.includes("atimeNs")) && selfAccess(dep.path)) &&
+			!(dep.kind === "file" && dep.metadataDigest === undefined) &&
+			!(dep.kind === "directory" && dep.metadataDigest === undefined)
+		) {
+			const physical = session.projection.toPhysical(dep.path);
+			const rel = physical && relativeFilesystemPath(beforeView.root, physical);
+			if (physical && rel !== undefined && !hasExcludedSegment(rel, session.workspace.observationExcludes)) {
+				inheritedWorkspaceDeps.push(dep);
+				inheritedIds.add(dynamicDependencyIdentity(dep));
+			} else toRebase.add(dep);
 		} else toRebase.add(dep);
 	}
 	const rebased = (
@@ -6821,7 +7002,7 @@ async function captureDependencies(
 	const acceptsClockAndConfinement =
 		accepted.includes("clock") && accepted.includes("confinement_observation");
 	for (const [identity, meta] of afterWriteMetadataTargets) {
-		if (dependencies.get(identity) || rebasedIdentities.has(identity) || inheritedHostIds.has(identity)) continue;
+		if (dependencies.get(identity) || rebasedIdentities.has(identity) || inheritedIds.has(identity)) continue;
 		const target = meta.path;
 		const targetPhysical = session.projection.toPhysical(target);
 		const selfWritten = Boolean(targetPhysical && (created.has(targetPhysical) || parentWrites.has(targetPhysical)));
@@ -6862,6 +7043,7 @@ async function captureDependencies(
 	let sourceComplete = complete && incompleteReasons.size === 0;
 	complete &&= runs.every((run) => run.complete);
 	for (const dep of inheritedHostDeps) addHost(dep);
+	for (const dep of inheritedWorkspaceDeps) add(dep);
 	for (const entry of rebased) {
 		if (entry.host) addHost(entry.dep);
 		else add(entry.dep);
@@ -6879,7 +7061,7 @@ async function captureDependencies(
 		| undefined;
 	if (hostDeps.length) {
 		const hostProofView = session.hostProof.at(captureSince);
-		const hostValidate = hostProofView.seal(hostDeps, (target) => target, undefined, hostFacts.capturedChains, false, {
+		const hostValidate = hostProofView.seal(hostDeps, (target) => target, undefined, hostFacts.capturedProofs, false, {
 			trustCapturedChains: true,
 		});
 		if (!hostValidate()) {

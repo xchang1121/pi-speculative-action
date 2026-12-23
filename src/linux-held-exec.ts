@@ -469,7 +469,7 @@ export function bindExecutionDomainProof(
 				dependencies: readonly DynamicDependency[],
 				resolve: (target: string) => string | undefined,
 				ephemeralAbsences?: ReadonlySet<string>,
-				capturedProofs?: ReadonlyMap<string, CapturedPathProof>,
+				capturedProofs?: Pick<ReadonlyMap<string, CapturedPathProof>, "get" | "size">,
 				requireAllCapturedProofs = false,
 				sealOptions?: { readonly trustCapturedChains?: boolean },
 			): () => boolean {
