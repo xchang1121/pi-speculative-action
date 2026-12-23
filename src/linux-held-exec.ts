@@ -682,6 +682,7 @@ export function bindExecutionDomainProof(
 				const freePorts: number[] = [];
 				const missingResolved = new Map<string, string>();
 				const checkedNames = new Set<string>();
+				const ephemeralCheckedNames = new Set<string>();
 				const checkedPrefixes = new Map<string, { proof: CapturedPathProof; strength: DependencyContinuityStrength; admit: boolean }>();
 				const observedMasks = new Map<string, number>();
 				try {
@@ -729,13 +730,14 @@ export function bindExecutionDomainProof(
 								continue;
 							}
 							target = path.resolve(target);
-							const ephemeralAbsence = input.kind === "absence" && Boolean(ephemeralAbsences?.has(logical));
+							const ephemeralAbsence = input.kind === "absence" && Boolean(input.ephemeral || ephemeralAbsences?.has(logical));
 							const strength = dependencyContinuityStrength(input, ephemeralAbsence);
 							const admitLeaf = !ephemeralAbsence;
 							if (input.kind === "absence") {
 								const absenceProof = capturedProofs?.get(target);
 								if (absenceProof?.kind === "absence") {
 									const { firstMissing, existingPrefix: prefix } = absenceProof;
+									if (ephemeralAbsence) ephemeralCheckedNames.add(firstMissing);
 									if (!checkedNames.has(firstMissing)) {
 										let absent = false;
 										try { absent = lstatSync(firstMissing, { throwIfNoEntry: false }) === undefined; }
@@ -774,6 +776,7 @@ export function bindExecutionDomainProof(
 									supported = false;
 									continue;
 								}
+								let firstMissing = target;
 								target = path.dirname(target);
 								const walkedMissing: string[] = [];
 								for (;;) {
@@ -793,11 +796,15 @@ export function bindExecutionDomainProof(
 											target === path.dirname(target)
 										)
 											throw error;
-										if (code === "ENOENT") walkedMissing.push(target);
+										if (code === "ENOENT") {
+											walkedMissing.push(target);
+											firstMissing = target;
+										}
 										target = path.dirname(target);
 									}
 								}
 								for (const missingDir of walkedMissing) missingResolved.set(missingDir, target);
+								if (ephemeralAbsence) ephemeralCheckedNames.add(firstMissing);
 							}
 							const objProof = capturedProofs?.get(target);
 							if (requireAllCapturedProofs && objProof?.kind !== "object") {
@@ -955,6 +962,18 @@ export function bindExecutionDomainProof(
 								return false;
 							}
 							if (!unchanged("seal_post_admit")) return false;
+						}
+						for (const missingName of ephemeralCheckedNames) {
+							let absent = false;
+							try {
+								absent = lstatSync(missingName, { throwIfNoEntry: false }) === undefined;
+							} catch {
+								/* Only ENOENT proves absence. */
+							}
+							if (!absent) {
+								reason = `input_changed:seal_chain:absence_present:${missingName}`;
+								return false;
+							}
 						}
 						if (locks.length) {
 							const lines = readFileSync("/proc/locks", "utf8").split("\n");

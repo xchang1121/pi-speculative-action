@@ -15,7 +15,7 @@ import {
 import * as observer from "../src/execution-observer.ts";
 import os from "node:os";
 import { PI_ACTION_SEMANTICS } from "../src/action-semantics.ts";
-import { loadOutputEvents, sensitivePaths } from "../src/linux-process-effects.ts";
+import { loadOutputEvents, mergeDynamicDependency, sensitivePaths } from "../src/linux-process-effects.ts";
 import { systemHost } from "./agent-system-fixture.ts";
 import { createLinuxProcessBenchmark, textOutput } from "./linux-process-fixture.ts";
 import { executionRecords, observeExecution, selectExecutionSubtree, watchExecutionInputs, traceTail, writesWithin, type ExecutionObservation } from "../src/execution-observer.ts";
@@ -550,6 +550,38 @@ test("findEphemeralSubtreeWrites accepts intra-subtree regular-file renames and 
 	escape.finish(escape.begin(263, 0x1021, [-100, 0, 0x200], ["/tmp/go-build-3"]), 0);
 	escape.exit();
 	expect(await observer.findEphemeralSubtreeWrites(await escape.tail.read(), [])).toBeUndefined();
+});
+
+test("findEphemeralSubtreeWrites accepts POSIX link/unlink and unlinked-fd ftruncate on exclusively created files, and merges ephemeral absence conservatively", async () => {
+	// glibc sem_open / Python multiprocessing pattern: O_CREAT|O_EXCL -> link(src, dst) -> unlink(src) -> unlink(dst)
+	// plus O_CREAT|O_EXCL -> unlink -> ftruncate(fd) on the unlinked inode.
+	const sem = executionTrace();
+	sem.image("/tools/python");
+	sem.finish(sem.begin(257, 0x1021, [-100, 0, 0o302], ["/dev/shm/sem.tmp"]), 3, 101, 91, 0x8000);
+	sem.finish(sem.begin(86, 0x211, [], ["/dev/shm/sem.tmp", "/dev/shm/sem.dst"]), 0);
+	sem.finish(sem.begin(263, 0x1021, [-100, 0, 0], ["/dev/shm/sem.tmp"]), 0);
+	sem.finish(sem.begin(263, 0x1021, [-100, 0, 0], ["/dev/shm/sem.dst"]), 0);
+	sem.finish(sem.begin(257, 0x1021, [-100, 0, 0o302], ["/dev/shm/pym-1"]), 4, 101, 92, 0x8000);
+	sem.finish(sem.begin(263, 0x1021, [-100, 0, 0], ["/dev/shm/pym-1"]), 0);
+	sem.finish(sem.begin(77, 0x1001, [4, 4096], [], 92), 0, 101, 92, 0x8000);
+	sem.exit();
+	expect(await observer.findEphemeralSubtreeWrites(await sem.tail.read(), [])).toEqual(
+		new Set(["/dev/shm/sem.tmp", "/dev/shm/sem.dst", "/dev/shm/pym-1"]),
+	);
+
+	// Linking a pre-existing (uncreated) source must still be rejected.
+	const badLink = executionTrace();
+	badLink.image("/tools/python");
+	badLink.finish(badLink.begin(86, 0x211, [], ["/dev/shm/preexisting", "/dev/shm/dst"]), 0);
+	badLink.finish(badLink.begin(263, 0x1021, [-100, 0, 0], ["/dev/shm/dst"]), 0);
+	badLink.exit();
+	expect(await observer.findEphemeralSubtreeWrites(await badLink.tail.read(), [])).toBeUndefined();
+
+	const eph = { kind: "absence" as const, path: "/tmp/x", ephemeral: true as const };
+	const nonEph = { kind: "absence" as const, path: "/tmp/x" };
+	expect(mergeDynamicDependency(eph, eph)).toEqual(eph);
+	expect(mergeDynamicDependency(eph, nonEph)).toEqual(nonEph);
+	expect(mergeDynamicDependency(nonEph, eph)).toEqual(nonEph);
 });
 
 test("uses the kernel order and returned length for writes through output aliases", async () => {
@@ -1407,14 +1439,13 @@ test.skipIf(process.platform !== "linux")(
 			const internal = fixture.backend as unknown as {
 				recordObservedStability: (
 					commandKey: string,
+					prototype: (typeof PROCESS_CERTIFICATE)["prototype"],
+					weakKey: string,
 					cert: typeof PROCESS_CERTIFICATE & { weakKey: string; id: string },
 				) => boolean;
 				plan: (
-					weakKeys: readonly string[],
-					executablePath: string,
-					projection: { toPhysical: (p: string) => string; sourceRoot: string },
-					accept: () => boolean,
-					options: { commandKey: string; includeStore: boolean },
+					keys: { weakKeys: readonly string[]; executablePath: string; commandKey: string },
+					consumer: { projection: { toPhysical: (p: string) => string; sourceRoot: string } },
 				) => Promise<
 					| {
 							certificate: typeof PROCESS_CERTIFICATE & { weakKey: string; id: string };
@@ -1426,12 +1457,14 @@ test.skipIf(process.platform !== "linux")(
 			};
 			const recorded: Array<{
 				commandKey: string;
+				prototype: (typeof PROCESS_CERTIFICATE)["prototype"];
+				weakKey: string;
 				cert: typeof PROCESS_CERTIFICATE & { weakKey: string; id: string };
 			}> = [];
 			const origRecord = internal.recordObservedStability.bind(internal);
-			const spy = vi.spyOn(internal, "recordObservedStability").mockImplementation((commandKey, cert) => {
-				recorded.push({ commandKey, cert });
-				return origRecord(commandKey, cert);
+			const spy = vi.spyOn(internal, "recordObservedStability").mockImplementation((commandKey, prototype, weakKey, cert) => {
+				recorded.push({ commandKey, prototype, weakKey, cert });
+				return origRecord(commandKey, prototype, weakKey, cert);
 			});
 			// Prime both commands into L1 and L2 via real actor execution.
 			await fixture.tool.execute("actor-stable-1", stableArgs);
@@ -1457,11 +1490,8 @@ test.skipIf(process.platform !== "linux")(
 			await fixture.tool.execute("actor-flaky-2", flakyArgs);
 			expect(fixture.backend.actorMetrics().wholeCommandHits).toBe(beforeFlakyHits + 1);
 			const prePlan = await internal.plan(
-				[flakyCert.weakKey],
-				flakyCert.prototype.executablePath,
-				{ toPhysical: (p: string) => p, sourceRoot: fixture.workspace },
-				() => true,
-				{ commandKey: flakyCmdKey, includeStore: true },
+				{ weakKeys: [flakyCert.weakKey], executablePath: flakyCert.prototype.executablePath, commandKey: flakyCmdKey },
+				{ projection: { toPhysical: (p: string) => p, sourceRoot: fixture.workspace } },
 			);
 			expect(prePlan).toBeDefined();
 			expect(prePlan!.validate()).toBe(true);
@@ -1471,7 +1501,7 @@ test.skipIf(process.platform !== "linux")(
 					...flakyCert,
 					result: { ...flakyCert.result, exit: { kind: "code" as const, code: 1 } },
 				};
-				expect(internal.recordObservedStability(flakyCmdKey, conflicting)).toBe(false);
+				expect(internal.recordObservedStability(flakyCmdKey, flakyEntry!.prototype, flakyEntry!.weakKey, conflicting)).toBe(false);
 				// Already-planned replay must now fail final validate().
 				expect(prePlan!.validate()).toBe(false);
 			} finally {
@@ -1479,11 +1509,8 @@ test.skipIf(process.platform !== "linux")(
 			}
 			// Subsequent plan() and top-level completedReplayExecutor must NOT reuse the old L1/L2 certificate.
 			const postPlan = await internal.plan(
-				[flakyCert.weakKey],
-				flakyCert.prototype.executablePath,
-				{ toPhysical: (p: string) => p, sourceRoot: fixture.workspace },
-				() => true,
-				{ commandKey: flakyCmdKey, includeStore: true },
+				{ weakKeys: [flakyCert.weakKey], executablePath: flakyCert.prototype.executablePath, commandKey: flakyCmdKey },
+				{ projection: { toPhysical: (p: string) => p, sourceRoot: fixture.workspace } },
 			);
 			expect(postPlan).toBeUndefined();
 			const hitsAfterConflict = fixture.backend.actorMetrics().wholeCommandHits;

@@ -129,6 +129,8 @@ export interface ExecutionObservation {
 	readonly observedResolved?: ReadonlyMap<string, ObservedResolution>;
 	/** Paths outside the workspace it wrote, which a private branch took. */
 	readonly external?: readonly string[];
+	/** Top-level paths proven exclusively created and removed by this execution with no prior observation. */
+	readonly ephemeralAbsences?: readonly string[];
 	/** Parent directories outside the workspace mutated by creating/removing/renaming children in the sandbox. */
 	readonly externalWrittenParents?: readonly string[];
 	/** Locks it took without waiting, or found free: each holds while no one else holds one. */
@@ -1389,6 +1391,7 @@ function stepEphemeralState(
 	record: BinaryRecord,
 	completed?: Set<string>,
 	trackedPaths?: ReadonlySet<string>,
+	createdObjects?: Set<string>,
 ): boolean {
 	if (!record.paths?.length) return true;
 	const ok = record.result !== undefined && record.result >= 0;
@@ -1411,6 +1414,27 @@ function stepEphemeralState(
 		states.set(dst, "file");
 		return true;
 	}
+	if (EPHEMERAL_LINK_CALLS.has(name)) {
+		if (trackedPaths && !record.paths.some((p) => trackedPaths.has(p))) return true;
+		if (!ok || (name === "linkat" && (args[4] ?? 0n) !== 0n) || record.paths.length !== 2) return false;
+		const [src, dst] = record.paths as [string, string];
+		if (
+			(trackedPaths && (!trackedPaths.has(src) || !trackedPaths.has(dst))) ||
+			states.get(src) !== "file" ||
+			(states.get(dst) ?? "absent") !== "absent"
+		)
+			return false;
+		states.set(dst, "file");
+		return true;
+	}
+	const fdAnchor = TWO_FD_COPY_CALLS.has(name) ? record.anchors[1] : record.anchors[0];
+	const fdAnchorKey = objectKey(fdAnchor);
+	const isFdOnlyOnCreated =
+		!isOpen(name) &&
+		!isExec(name) &&
+		!record.operands.some(Boolean) &&
+		fdAnchorKey !== undefined &&
+		Boolean(createdObjects?.has(fdAnchorKey));
 	for (const target of record.paths) {
 		if (trackedPaths && !trackedPaths.has(target)) continue;
 		if (EPHEMERAL_ESCAPE_CALLS.has(name)) return false;
@@ -1432,8 +1456,12 @@ function stepEphemeralState(
 		const isDirRemove =
 			name === "rmdir" || (name === "unlinkat" && (Number(args[2] ?? 0n) & LINUX_AT_REMOVEDIR) !== 0);
 		if (state === "absent") {
-			if (isExclFileCreate) states.set(target, "file");
-			else if (isDirCreate) states.set(target, "dir");
+			if (isExclFileCreate) {
+				states.set(target, "file");
+				const createdKey = objectKey(record.file);
+				if (createdKey) createdObjects?.add(createdKey);
+			} else if (isDirCreate) states.set(target, "dir");
+			else if (isFdOnlyOnCreated) continue;
 			else return false;
 		} else if (state === "file") {
 			if (isFileRemove) {
@@ -1526,6 +1554,7 @@ export function traceTail(
 	let blockingIncompleteDetail: string | undefined;
 	const lockConflicts = new Map<string, LiveLockConflict>();
 	const liveEphemeralStates = new Map<string, "absent" | "file" | "dir">();
+	const liveEphemeralObjects = new Set<string>();
 	const netlinkSockets = new Set<string>();
 	const liveHermetic = options.hermeticNetwork ? new HermeticNetworkTracker() : undefined;
 	const livePrivateChannels = new Set<string>();
@@ -1672,7 +1701,7 @@ export function traceTail(
 			writesFile(record) &&
 			(record.paths?.length || !endpoint(TWO_FD_COPY_CALLS.has(record.name) ? record.anchors[1] : record.anchors[0]))
 		) {
-			const ephemeralOk = !record.broker && stepEphemeralState(liveEphemeralStates, record);
+			const ephemeralOk = !record.broker && stepEphemeralState(liveEphemeralStates, record, undefined, undefined, liveEphemeralObjects);
 			const writePaths = record.paths?.length ? record.paths : undefined;
 			const followFlags = writePaths?.map((_, slot) => operandFollowsFinal(record, slot));
 			const naming = namingKind(record.name);
@@ -2016,9 +2045,10 @@ const LINUX_P_PID = 1n;
 const LINUX_P_PIDFD = 3n;
 const LINUX_CLONE_PIDFD = 0x1000n;
 const EPHEMERAL_ESCAPE_CALLS = new Set([
-	"link", "linkat", "symlink", "symlinkat", "mknod", "mknodat", "mount", "umount2", "move_mount",
+	"symlink", "symlinkat", "mknod", "mknodat", "mount", "umount2", "move_mount",
 ]);
 const EPHEMERAL_RENAME_CALLS = new Set(["rename", "renameat", "renameat2"]);
+const EPHEMERAL_LINK_CALLS = new Set(["link", "linkat"]);
 function isIgnoredDeviceTarget(target: string, stableDevices: readonly string[]): boolean {
 	return stableDevices.includes(target) || /^\/(?:dev\/fd|proc\/(?:self|thread-self|\d+)\/fd)\/\d+$/.test(target);
 }
@@ -2137,6 +2167,7 @@ export async function findEphemeralSubtreeWrites(
 	if (!writtenPaths.size) return writtenPaths;
 	const states = new Map<string, "absent" | "file" | "dir">();
 	const completed = new Set<string>();
+	const createdObjects = new Set<string>();
 	// A subtree owns all observations of a temporary name iff its count matches the full trace.
 	const localUses = execution ? new Map<string, number>() : undefined;
 	for (const record of ordered) {
@@ -2150,7 +2181,7 @@ export async function findEphemeralSubtreeWrites(
 			continue;
 		}
 		if (!record.paths?.length) continue;
-		if (!stepEphemeralState(states, record, completed, writtenPaths)) return undefined;
+		if (!stepEphemeralState(states, record, completed, writtenPaths, createdObjects)) return undefined;
 	}
 	for (const target of writtenPaths) {
 		if (states.get(target) !== "absent" || !completed.has(target)) return undefined;
@@ -3004,11 +3035,13 @@ export async function observeExecution(
 			if (path.posix.isAbsolute(item)) external.add(item);
 			else written.add(item);
 		}
+	const ephemeralAbsences: string[] = [];
 	if (ephemeral?.size) {
 		for (const target of ephemeral) {
 			if (!ephemeral.has(path.posix.dirname(target))) {
 				recordObservedFollow(target, false, {});
 				add(target, "input", "ENOENT");
+				ephemeralAbsences.push(target);
 			}
 		}
 	}
@@ -3070,6 +3103,7 @@ export async function observeExecution(
 		...(observedAt.size ? { observedAt } : {}),
 		...(observedResolved.size ? { observedResolved } : {}),
 		external: [...external].sort(),
+		...(ephemeralAbsences.length ? { ephemeralAbsences: ephemeralAbsences.sort() } : {}),
 		...(() => {
 			const parents = [...writtenParents].filter((dir) => dir.startsWith("/") && relative(dir) === undefined).sort();
 			return parents.length ? { externalWrittenParents: parents } : {};

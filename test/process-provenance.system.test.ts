@@ -590,6 +590,7 @@ linux.for([false, true])("public Actor persists and replays provenance (exact en
 				const expected = field === "debug" ? "first" : "second";
 				expect(await run("A")).toBe(expected + "\nA");
 				expect(await run("B")).toBe(expected + "\nB");
+				await host.backend.flushActorPublications();
 				if (index === 1) expect(host.backend.actorMetrics().wholeCommandHits).toBeGreaterThan(0);
 				if (field === "release") expect(host.backend.actorMetrics().wholeCommandHits).toBe(0);
 			}

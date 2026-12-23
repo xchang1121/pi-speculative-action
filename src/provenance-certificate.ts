@@ -124,6 +124,8 @@ export type DynamicDependency =
 			/** Optional parent enumeration observed at lookup time. */
 			readonly parentEntriesDigest?: Sha256Digest;
 			readonly parentExcludedEntries?: readonly string[];
+			/** True only when proven exclusively created and removed by this run with no prior observation. */
+			readonly ephemeral?: true;
 	  }
 	| {
 			readonly kind: "symlink";
@@ -149,7 +151,7 @@ export function dependencyContinuityStrength(
 	if (dependency.kind === "metadata")
 		return !dependency.fields || dependency.fields.includes("atimeNs") ? "version" : "non_atime";
 	if (dependency.kind === "directory" && dependency.entriesDigest === undefined) return "binding";
-	if (dependency.kind === "absence" && ephemeralAbsence) return "binding";
+	if (dependency.kind === "absence" && (ephemeralAbsence || dependency.ephemeral === true)) return "binding";
 	return "non_atime";
 }
 export type ProvenanceTaint = (typeof import("./config-schema.ts").PROVENANCE_TAINTS)[number];
@@ -724,7 +726,8 @@ function validDependencyFields(dependency: DynamicDependency): boolean {
 		case "absence":
 			return (
 				optionalDigest(dependency.parentEntriesDigest) &&
-				validExcludedEntries(dependency.parentExcludedEntries)
+				validExcludedEntries(dependency.parentExcludedEntries) &&
+				(dependency.ephemeral === undefined || dependency.ephemeral === true)
 			);
 		case "lock":
 			return typeof dependency.exclusive === "boolean";

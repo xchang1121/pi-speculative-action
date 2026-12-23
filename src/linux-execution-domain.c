@@ -2520,6 +2520,9 @@ char LICENSE[] SEC("license") = "GPL";
 #ifndef MOUNT_ATTR_RDONLY
 #define MOUNT_ATTR_RDONLY 0x00000001
 #endif
+#ifndef MOUNT_ATTR_NOATIME
+#define MOUNT_ATTR_NOATIME 0x00000010
+#endif
 #ifndef XFS_SUPER_MAGIC
 #define XFS_SUPER_MAGIC 0x58465342
 #endif
@@ -3446,10 +3449,38 @@ static int make_overlay_fd(const char *lower, const char *upper, const char *wor
     close(sfd);
     return -err;
   }
-  int mfd = (int)syscall(SYS_fsmount, sfd, FSMOUNT_CLOEXEC, 0);
+  int mfd = (int)syscall(SYS_fsmount, sfd, FSMOUNT_CLOEXEC, MOUNT_ATTR_NOATIME);
   err = mfd < 0 ? (errno ? errno : EINVAL) : 0;
   close(sfd);
   return mfd < 0 ? -err : mfd;
+}
+
+static uint64_t probe_overlay_lower_dev(int ovl_fd, const char *lower, dev_t lower_dev,
+                                        dev_t root_dev) {
+  DIR *dir = opendir(lower);
+  if (!dir)
+    return 0;
+  int lfd = dirfd(dir);
+  uint64_t found = 0;
+  struct dirent *ent;
+  while ((ent = readdir(dir)) != NULL) {
+    if (ent->d_name[0] == '.' &&
+        (ent->d_name[1] == '\0' || (ent->d_name[1] == '.' && ent->d_name[2] == '\0')))
+      continue;
+    struct stat lst;
+    if (fstatat(lfd, ent->d_name, &lst, AT_SYMLINK_NOFOLLOW) != 0)
+      continue;
+    if (lst.st_dev != lower_dev || S_ISDIR(lst.st_mode))
+      continue;
+    struct stat ost;
+    if (fstatat(ovl_fd, ent->d_name, &ost, AT_SYMLINK_NOFOLLOW) == 0) {
+      if (ost.st_dev != root_dev)
+        found = (uint64_t)ost.st_dev;
+      break;
+    }
+  }
+  closedir(dir);
+  return found;
 }
 
 static int open_tree_ro(const char *path) {
@@ -3487,6 +3518,7 @@ struct ns_helper_report {
   int err;
   unsigned ovl_count;
   struct stat ovl_root[4];
+  uint64_t ovl_lower_dev[4];
 };
 
 static int prepare_ns_overlay(struct domain *group, struct ns_overlay_spec *s,
@@ -3697,6 +3729,8 @@ static int handle_ns_setup(struct domain *group, struct pi_domain_packet *messag
         rep.err = errno;
         goto child_out;
       }
+      rep.ovl_lower_dev[i] = probe_overlay_lower_dev(
+          ovl_fds[i], ovls[i].lower, ovls[i].lower_stat.st_dev, rep.ovl_root[i].st_dev);
     }
     ws_fd = (int)syscall(SYS_open_tree, AT_FDCWD, sandbox_root,
                          OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC | AT_RECURSIVE);
@@ -3844,6 +3878,10 @@ static int handle_ns_setup(struct domain *group, struct pi_domain_packet *messag
 
   for (unsigned i = 0; i < rep.ovl_count && i < ovl_count; i++) {
     if ((err = domain_add_dev_proj(group, (uint64_t)rep.ovl_root[i].st_dev,
+                                   (uint64_t)ovls[i].lower_stat.st_dev)))
+      return err;
+    if (rep.ovl_lower_dev[i] && rep.ovl_lower_dev[i] != (uint64_t)rep.ovl_root[i].st_dev &&
+        (err = domain_add_dev_proj(group, rep.ovl_lower_dev[i],
                                    (uint64_t)ovls[i].lower_stat.st_dev)))
       return err;
     struct pi_stat_proj_key okey = {

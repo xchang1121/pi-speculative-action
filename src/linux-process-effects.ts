@@ -254,10 +254,23 @@ export function mergeDynamicDependency(
 		stableEqual({ ...existing, role: incoming.role }, incoming)
 	)
 		return existing.role !== "executable" && incoming.role === "executable" ? incoming : existing;
+	if (existing.kind === "absence" && incoming.kind === "absence") {
+		const { ephemeral: existingEphemeral, ...existingRest } = existing;
+		const { ephemeral: incomingEphemeral, ...incomingRest } = incoming;
+		if (
+			Object.entries(incomingRest).every(
+				([key, value]) => !(key in existingRest) || stableEqual(Reflect.get(existingRest, key), value),
+			)
+		) {
+			const merged = { ...existingRest, ...incomingRest } as Extract<DynamicDependency, { kind: "absence" }>;
+			return existingEphemeral && incomingEphemeral ? { ...merged, ephemeral: true } : merged;
+		}
+		return "conflict";
+	}
 	// A listing adds evidence to reaching the same directory; neither observation may replace conflicting evidence.
 	if (
 		existing.kind === incoming.kind &&
-		(incoming.kind === "directory" || incoming.kind === "absence") &&
+		incoming.kind === "directory" &&
 		Object.entries(incoming).every(
 			([key, value]) => !(key in existing) || stableEqual(Reflect.get(existing, key), value),
 		)
