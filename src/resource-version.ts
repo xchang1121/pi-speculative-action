@@ -4366,6 +4366,7 @@ async function fingerprintDependencies(
 								digest: false,
 								view: filesystem,
 								onChunk,
+								recordTiming,
 							}),
 						),
 					));
@@ -4391,6 +4392,7 @@ async function fingerprintDependencies(
 									realPath: realTarget,
 									retainObject: retain && view!.canRetainObject,
 									view: filesystem,
+									recordTiming,
 								}),
 							).then((fresh) => {
 								groupComputation(fresh.computation);
@@ -4480,6 +4482,7 @@ async function fingerprintDependencies(
 			view: filesystem,
 			stat: info,
 			io: fingerprintIO,
+			recordTiming,
 			visit: async (entries) => {
 				const selected =
 					excludes.size && (scope === "tree_content" || scope === "tree_entries")

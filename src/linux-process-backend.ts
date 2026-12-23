@@ -579,7 +579,6 @@ interface SessionWriter {
 	descendants?: readonly SessionWriter[];
 	observed?: ReadonlyMap<string, WorkspaceObservedAccess>;
 	evidence?: DynamicDependencyCertificate;
-	evidenceOrigins?: ReadonlyMap<string, string>;
 	observation?: ExecutionObservation;
 	ownershipReady?: Promise<void>;
 }
@@ -758,7 +757,6 @@ function processComputation(input: ProcessComputationInput, publication: AbortSi
 		onUnadoptable: input.onUnadoptable,
 		metrics: emptyWorldReuseMetrics() as MutableLinuxProcessReuseMetrics,
 		topLevelEvidence: undefined as DynamicDependencyCertificate | undefined,
-		dependencyOrigins: undefined as ReadonlyMap<string, string> | undefined,
 		hostReads: undefined as Promise<FilesystemReadView> | undefined,
 		replayedCommands: new Set<string>(),
 		invalidateReplayedCommand: undefined as ((reason: string) => void) | undefined,
@@ -1149,9 +1147,9 @@ export class LinuxProcessReuseBackend {
 	}
 	private recordObservedStability(commandKey: string, prototype: ExecPrototype, weakKey: Sha256Digest, certificate: ProcessProvenanceCertificate): boolean {
 		if (this.unstableCommands.has(commandKey)) return false;
-		const stabilityKey = sha256Digest(
-			`${weakKey}\0${digestObject(certificate.dependencyCertificate)}`,
-		);
+		const stabilityKey = weakKey === certificate.weakKey
+			? certificate.strongKey
+			: sha256Digest(`${weakKey}\0${certificate.strongKey}`);
 		const exitKey =
 			certificate.result.exit.kind === "code"
 				? `code:${certificate.result.exit.code}`
@@ -2199,7 +2197,7 @@ export class LinuxProcessReuseBackend {
 					const { staleDependency: dep, staleObserved, staleStage, changed } = result;
 					if (dep?.kind === "metadata") onStaleMetadata?.(dep.path);
 					const detail = dep ? [
-						describeStaleDependency(dep, staleObserved, staleStage, session.dependencyOrigins?.get(dynamicDependencyIdentity(dep))),
+						describeStaleDependency(dep, staleObserved, staleStage),
 						...changed.filter(p => p !== dep.path),
 					] : changed;
 					return admissionFailure("stale", "process_dependency_changed", detail.filter(Boolean).join(","), metrics);
@@ -2231,8 +2229,7 @@ export class LinuxProcessReuseBackend {
 			computationDependencies: () => Object.freeze([...session.computations]),
 			unadoptable: () => session.incompleteReasons.size > 0,
 			evidenceBytes: () =>
-				(session.topLevelEvidence ? estimateStructuredBytes(session.topLevelEvidence) : 0) +
-				(session.dependencyOrigins?.size ? estimateStructuredBytes(session.dependencyOrigins) : 0),
+				session.topLevelEvidence ? estimateStructuredBytes(session.topLevelEvidence) : 0,
 			metrics: () => Object.freeze({ ...session.metrics }),
 			validate,
 			verifyContinuity,
@@ -2864,10 +2861,7 @@ export class LinuxProcessReuseBackend {
 	): Promise<DispatcherResponse> {
 		const domain = "domain" in options ? options.domain : undefined;
 		const outlet = "outlet" in options ? options.outlet : undefined;
-		return measureProcess(
-			session,
-			async () => {
-				const { outputRoute } = request;
+		const { outputRoute } = request;
 				const channel = controlledSubcomputeChannel(request.environment) ?? domain?.channel;
 				if (channel && !session.retainedChannels.has(channel)) {
 					session.retainedChannels.add(channel);
@@ -3133,7 +3127,6 @@ export class LinuxProcessReuseBackend {
 				this.add(session.task, outlet ? "wholeCommandMisses" : "misses");
 				try {
 					TimelineInterval.group(preparation, session);
-					recordProcessDependency(session.task, ownedDependency(preparation), domain?.pid);
 					const work = acquired.work;
 					if (!domain) launchArgv ??= await prepareLaunch();
 					started ??= performance.now();
@@ -3539,7 +3532,7 @@ export class LinuxProcessReuseBackend {
 												hasEffectPreimage: true,
 												isEphemeralCandidate, ephemeralFilter: isEphemeralCandidate, checkEphemeralAbsent,
 												observeOptions: {
-													controlledSocket: channel?.socket, launchPath,
+													controlledSocket: channel?.socket, launchPath: domain ? undefined : launchPath,
 													brokeredWrites: (pid) => brokeredWrites(session, pid, writer),
 													privateUpper: upperRoot, dispatcherSocket: session.boundary.endpoint,
 													fileEvidence: (line) => {
@@ -3855,7 +3848,7 @@ export class LinuxProcessReuseBackend {
 									const evidence = await captureDependencies(
 										{
 											kind: "sandbox", session, beforeView: before, effects: effects, external, privateBefore,
-											resolvedTargets: delta.resolvedTargets, childOrigins: collectWriterDependencyOrigins(sources),
+											resolvedTargets: delta.resolvedTargets,
 											continuity: { hostSince: runHostSince, allowLocalHostRecapture: true },
 										},
 										observed,
@@ -3898,7 +3891,6 @@ export class LinuxProcessReuseBackend {
 											own.observation = ownObservation;
 										else if (transferable) {
 											own.evidence = dependencyCertificate;
-											own.evidenceOrigins = evidence.dependencyOrigins;
 											for (const line of observedSubtree?.ordered ?? [])
 												if (!session.fileEvidence.has(line)) session.fileEvidence.set(line, own);
 										}
@@ -4006,9 +3998,6 @@ export class LinuxProcessReuseBackend {
 				} finally {
 					if (session.sealing.pendingOutlet?.work !== acquired.work) this.handoffs.withdraw(acquired.work);
 				}
-			},
-			domain?.pid,
-		);
 	}
 	private async publishIntervalCertificates(entries: readonly ProcessPublication[]) {
 		let published = false;
@@ -4101,7 +4090,7 @@ export class LinuxProcessReuseBackend {
 				const evidence = await captureDependencies(
 					{
 						kind: "sandbox", session, beforeView: capture.before, effects, external,
-						resolvedTargets: capture.resolvedTargets, childOrigins: collectWriterDependencyOrigins(writers),
+						resolvedTargets: capture.resolvedTargets,
 						continuity: { hostSince: session.sealing.hostSince, allowLocalHostRecapture: false, sessionSeal: true },
 					},
 					observations,
@@ -4120,7 +4109,6 @@ export class LinuxProcessReuseBackend {
 					taints: evidence.taints,
 				});
 				session.task.topLevelEvidence = dependencyCertificate;
-				session.task.dependencyOrigins = evidence.dependencyOrigins;
 				if (pendingOutlet && session.sealing.executions === 1) {
 					const input = replayableInput(session.producer, pendingOutlet.prototype, dependencyCertificate,
 						pendingOutlet.observation, pendingOutlet.observedProcessMs, pendingOutlet.exit);
@@ -4835,22 +4823,6 @@ class SessionProbes {
 		}
 	}
 }
-function collectWriterDependencyOrigins(writers: readonly SessionWriter[]): Map<string, string> | undefined {
-	let merged: Map<string, string> | undefined;
-	const put = (id: string, tag: string) => {
-		merged ??= new Map<string, string>();
-		const prev = merged.get(id);
-		if (!prev) merged.set(id, tag);
-		else if (!prev.split("+").includes(tag)) merged.set(id, `${prev}+${tag}`);
-	};
-	for (const writer of writers) {
-		if (!writer.evidence || !writer.evidenceOrigins?.size) continue;
-		for (const [id, base] of writer.evidenceOrigins) {
-			put(id, base.startsWith("child:") ? base : `child:${base}`);
-		}
-	}
-	return merged;
-}
 type WalkLink = { readonly dep: DynamicDependency; readonly host: boolean };
 interface ObservedWalkFrame {
 	readonly kind: "directory" | "missing";
@@ -5151,7 +5123,6 @@ type DependencyCaptureEnv =
 			readonly external: Awaited<ReturnType<typeof privateCommits>>;
 			readonly privateBefore?: PrivateView;
 			readonly resolvedTargets?: ReadonlyMap<string, WorkspaceResolvedTarget>;
-			readonly childOrigins?: ReadonlyMap<string, string>;
 			readonly continuity: {
 				readonly hostSince: bigint | undefined;
 				readonly allowLocalHostRecapture?: boolean;
@@ -5815,11 +5786,10 @@ async function captureDependencies(
 	readonly dependencies: readonly DynamicDependency[];
 	readonly taints: readonly ProvenanceTaint[];
 	readonly incompleteReasons: string[];
-	readonly dependencyOrigins?: ReadonlyMap<string, string>;
 	readonly validateProof?: () => boolean;
 }> {
 	if (env.kind === "native") return captureNativeDependencies(env, observations, runs);
-	const { session, beforeView, effects, external, privateBefore, resolvedTargets, childOrigins, continuity } = env;
+	const { session, beforeView, effects, external, privateBefore, resolvedTargets, continuity } = env;
 	if (!effects.complete) throw new Error(`workspace effects are incomplete: ${effects.reason}`);
 	await using privateReads = FilesystemReadView.ambient();
 	const hostReads = await (session.task.hostReads ??= FilesystemReadView.open());
@@ -5904,14 +5874,6 @@ async function captureDependencies(
 		continuity.sessionSeal ? (reason) => forwardRootEvidenceReason(session, reason) : undefined,
 	);
 	const hostBacked = new Set<string>();
-	const dependencyOrigins = new Map<string, string>();
-	const noteOrigin = (dependency: DynamicDependency | undefined, origin: string) => {
-		if (!dependency) return;
-		const id = dynamicDependencyIdentity(dependency);
-		const prev = dependencyOrigins.get(id);
-		if (!prev) dependencyOrigins.set(id, origin);
-		else if (!prev.split("+").includes(origin)) dependencyOrigins.set(id, `${prev}+${origin}`);
-	};
 	if (external.proof.kind === "incomplete") recordIncomplete(external.proof.reason);
 	let complete = observations.every((part) => part.complete);
 	if (!complete) taints.add("trace_incomplete");
@@ -5988,9 +5950,7 @@ async function captureDependencies(
 		const nonAtimeFields = fields.filter((field) => field !== "atimeNs");
 		const stripWith = (digest: Sha256Digest) => {
 			taints.add("clock");
-			const stripped = { ...dep, fields: nonAtimeFields, digest };
-			noteOrigin(stripped, "relatime_stripped");
-			return stripped;
+			return { ...dep, fields: nonAtimeFields, digest };
 		};
 		if (observedRelatimeArmed && observedNonAtimeDigest) return stripWith(observedNonAtimeDigest);
 		return baseline && matchesRelatimeDelta(baseline, dep, nonAtimeFields, observedAtimeNs, observedNonAtimeDigest, sampleOrder)
@@ -6065,12 +6025,10 @@ async function captureDependencies(
 			const hostDir = await hostInput(meta.path, true);
 			if (!hostDir?.info.isDirectory() || !settledFilesystemStat(hostDir.info, since, meta.path))
 				return undefined;
-			const rebound = await stripExternalAtime({
+			return await stripExternalAtime({
 				...meta,
 				digest: filesystemObservationDigest(hostDir.info, meta.fields),
 			});
-			noteOrigin(rebound, "private_parent_rebind");
-			return rebound;
 		}
 		const physical = session.projection.toPhysical(meta.path);
 		const relative = physical && relativeFilesystemPath(beforeView.root, physical);
@@ -6079,7 +6037,7 @@ async function captureDependencies(
 		if (!entry) return workspaceDependency(physical, meta.path, "input", false);
 		if (entry.kind === "directory" && entry.observed) {
 			const projected = session.workspace.projectMetadata?.(entry.observed) ?? entry.observed;
-			const rebound = stripWorkspaceAtime(
+			return stripWorkspaceAtime(
 				{
 					...meta,
 					digest: filesystemObservationDigest(projected, meta.fields),
@@ -6087,13 +6045,11 @@ async function captureDependencies(
 				entry,
 				relative,
 			);
-			noteOrigin(rebound, "workspace_parent_rebind");
-			return rebound;
 		}
 		if (entry.kind === "file") {
 			const live = workspaceMetadataBaseline(entry, relative);
 			if (live) {
-				const rebound = stripWorkspaceAtime(
+				return stripWorkspaceAtime(
 					{
 						...meta,
 						digest: filesystemObservationDigest(live, meta.fields),
@@ -6101,8 +6057,6 @@ async function captureDependencies(
 					entry,
 					relative,
 				);
-				noteOrigin(rebound, "workspace_parent_rebind");
-				return rebound;
 			}
 		}
 		return undefined;
@@ -6123,7 +6077,6 @@ async function captureDependencies(
 				// A retained output's identity must still agree with the object the Actor will see,
 				// unless replay accepts both clock and confinement_observation taints (matching parent afterWrite).
 				if (dependency.kind !== "metadata" || (await vanishedPrivateObject(dependency.path))) {
-					noteOrigin(initial, "private_before_rebind");
 					return { dep: initial, host };
 				}
 				const accepted = acceptedReplayTaints();
@@ -6134,7 +6087,6 @@ async function captureDependencies(
 				) {
 					taints.add("clock");
 					taints.add("confinement_observation");
-					noteOrigin(initial, "private_before_rebind");
 					return { dep: initial, host };
 				}
 			}
@@ -6173,7 +6125,6 @@ async function captureDependencies(
 						!fields.includes("atimeNs") ||
 						!selfAccess(dependency.path)
 					) {
-						noteOrigin(dependency, !fields.includes("atimeNs") ? "observer_non_atime" : "traced");
 						return { dep: dependency, host: false };
 					}
 				}
@@ -6187,15 +6138,16 @@ async function captureDependencies(
 				entry?.kind === "directory" &&
 				entry.observed
 			) {
-				const rebound = {
-					...dependency,
-					digest: filesystemObservationDigest(
-						session.workspace.projectMetadata?.(entry.observed) ?? entry.observed,
-						dependency.fields,
-					),
+				return {
+					dep: {
+						...dependency,
+						digest: filesystemObservationDigest(
+							session.workspace.projectMetadata?.(entry.observed) ?? entry.observed,
+							dependency.fields,
+						),
+					},
+					host: false,
 				};
-				noteOrigin(rebound, "workspace_parent_rebind");
-				return { dep: rebound, host: false };
 			}
 			switch (dependency.kind) {
 				case "metadata":
@@ -6526,15 +6478,7 @@ async function captureDependencies(
 		else add(dependency, `external_write:${target}`);
 	}
 	const rebased = (
-		await mapFilesystem(
-			[...new Set(runs.flatMap((run) => run.dependencies))],
-			async (dep) => {
-				const inherited = childOrigins?.get(dynamicDependencyIdentity(dep));
-				const result = await atStart(dep);
-				if (result.dep) noteOrigin(result.dep, inherited ? `replayed:${inherited}` : "replayed");
-				return result;
-			},
-		)
+		await mapFilesystem([...new Set(runs.flatMap((run) => run.dependencies))], atStart)
 	).flatMap((entry) => (entry.dep ? [entry as { readonly dep: DynamicDependency; readonly host: boolean }] : (add(undefined, "start_state_unavailable"), [])));
 	const rebasedIdentities = new Set(rebased.map((entry) => dynamicDependencyIdentity(entry.dep)));
 	const accepted = acceptedReplayTaints();
@@ -6605,7 +6549,6 @@ async function captureDependencies(
 		dependencies: finalDependencies,
 		taints: Object.freeze([...taints]),
 		incompleteReasons: [...incompleteReasons],
-		dependencyOrigins: dependencyOrigins.size ? dependencyOrigins : undefined,
 	};
 }
 /** What the brokered run a traced launcher `pid` started wrote, with its own descendants; a run never answers for itself or its ancestors. */
@@ -6790,6 +6733,7 @@ function recordExecutionComputation(
 		...(preparation ? [ownedDependency(preparation)] : []),
 		...(session.preparation ? [session.preparation] : []),
 		...session.task.computations.filter((input) => {
+			if (!input.reused && input.owned) return false;
 			const inputPid = processDependencyPIDs.get(input);
 			return inputPid !== undefined && pids?.includes(inputPid);
 		}),

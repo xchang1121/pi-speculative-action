@@ -1443,6 +1443,7 @@ export async function captureStableFile(
 		readonly verifyPath?: boolean;
 		readonly view?: FilesystemReadView;
 		readonly onChunk?: (bytes: Buffer) => Promise<void>;
+		readonly recordTiming?: boolean;
 	},
 	signal?: AbortSignal,
 ): Promise<StableFilesystemCapture> {
@@ -1506,13 +1507,14 @@ export async function captureStableFile(
 					if (beforePath !== afterPath || !sameFilesystemIdentity(after, pathStat))
 						throw new FilesystemCaptureChangedError("file_changed_during_capture");
 				}
+				const syncComputation = new TimelineInterval(syncStartedAt, syncEndedAt);
 				const result = {
 					hash: hashHex,
 					bytesRead,
 					stat: after,
 					...(retainContent ? { content: payload } : {}),
 					realPath: beforePath,
-					computation: TimelineInterval.own(new TimelineInterval(syncStartedAt, syncEndedAt)),
+					computation: observed?.recordTiming ? TimelineInterval.own(syncComputation) : syncComputation,
 				};
 				if (observed?.digest !== false) rememberCapture(result, takenAtMs);
 				if (observed?.retainObject && retainContent && binding) {
@@ -1579,13 +1581,14 @@ export async function captureStableFile(
 					throw new FilesystemCaptureChangedError("file_changed_during_capture");
 			}
 		}
+		const readComputation = new TimelineInterval(readStartedAt, readEndedAt);
 		const result = {
 			hash: hashHex,
 			bytesRead,
 			stat: after,
 			...(content ? { content } : {}),
 			realPath: beforePath,
-			computation: TimelineInterval.own(new TimelineInterval(readStartedAt, readEndedAt)),
+			computation: observed?.recordTiming ? TimelineInterval.own(readComputation) : readComputation,
 		};
 		if (hash) rememberCapture(result, takenAtMs);
 		if (observed?.retainObject && retainContent && binding) {
@@ -1612,6 +1615,7 @@ export async function captureFilesystemDirectory<Value = undefined>(
 		readonly view?: FilesystemReadView;
 		readonly stat?: BigIntStats;
 		readonly io?: <Result>(read: () => Promise<Result>) => Promise<Result>;
+		readonly recordTiming?: boolean;
 		readonly visit?: (
 			entries: readonly (FilesystemTypeEvidence & {
 				readonly name: string;
@@ -1626,22 +1630,24 @@ export async function captureFilesystemDirectory<Value = undefined>(
 		if (!options.visit) {
 			const cached = cachedDirectoryEntries(before, target);
 			if (cached) {
-				const now = performance.now();
+				const now = options.recordTiming ? performance.now() : 0;
 				return {
 					info: before,
 					entries: cached,
-					computation: TimelineInterval.own(new TimelineInterval(now, now)),
+					computation: options.recordTiming ? TimelineInterval.own(new TimelineInterval(now, now)) : new TimelineInterval(0, 0),
 					value: undefined as Value,
 				};
 			}
 		}
 		const takenAtMs = Date.now();
 		const { entries, computation } = await io(async () => {
-			const startedAt = performance.now();
+			const startedAt = options.recordTiming ? performance.now() : 0;
 			const listed = await readFilesystemDirectory(target, view);
 			return {
 				entries: listed,
-				computation: TimelineInterval.own(new TimelineInterval(startedAt, performance.now())),
+				computation: options.recordTiming
+					? TimelineInterval.own(new TimelineInterval(startedAt, performance.now()))
+					: new TimelineInterval(0, 0),
 			};
 		});
 		const identity = (
@@ -1679,7 +1685,7 @@ export async function captureFilesystemEntry(
 	target: string,
 	read?: "directory" | "identity",
 	view?: FilesystemReadView,
-	recordTiming = true,
+	recordTiming = false,
 ): Promise<{
 	info: BigIntStats;
 	link: string | undefined;
@@ -1692,7 +1698,7 @@ export async function captureFilesystemEntry(
 	const syncStat = view.statWithPathSync(target);
 	const { stat: before, resolvedPath } = syncStat ?? (await view.statWithPath(target));
 	if (read === "directory" && before.isDirectory()) {
-		const { info, entries, computation } = await captureFilesystemDirectory(target, { view, stat: before });
+		const { info, entries, computation } = await captureFilesystemDirectory(target, { view, stat: before, recordTiming });
 		return { info, entries, link: undefined, resolvedPath, computation };
 	}
 	const link = before.isSymbolicLink() ? await view.readlink(target) : undefined;

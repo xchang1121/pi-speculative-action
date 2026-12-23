@@ -317,56 +317,6 @@ export function processCommandKey(executablePath: string, argvOrDigest: readonly
 	const digest = typeof argvOrDigest === "string" ? argvOrDigest : sha256Digest(stableStringify(argvOrDigest));
 	return `${executablePath}\0${digest}`;
 }
-export function dependencyPathsetKey(certificate: DynamicDependencyCertificate): Sha256Digest {
-	if (normalizedDependencyCertificates.has(certificate)) {
-		const cached = cachedPathsetKeys.get(certificate);
-		if (cached) return cached;
-	}
-	const dependencies = normalizedDependencyCertificates.has(certificate)
-		? certificate.dependencies
-		: normalizeDependencies(certificate.dependencies);
-	const key = digestObject(
-		dependencies.map((dependency) => {
-			const identity = { kind: dependency.kind, path: dependency.path };
-			switch (dependency.kind) {
-				case "file":
-					return {
-						...identity,
-						role: dependency.role,
-						metadata: dependency.metadataDigest !== undefined,
-						...(dependency.aliases ? { aliases: dependency.aliases } : {}),
-					};
-				case "directory":
-					return {
-						...identity,
-						metadata: dependency.metadataDigest !== undefined,
-						excludedEntries: dependency.excludedEntries ?? [],
-						...(dependency.entriesDigest === undefined ? { listed: false } : {}),
-					};
-				case "absence":
-					return {
-						...identity,
-						captureParent: dependency.parentEntriesDigest !== undefined,
-						parentExcludedEntries: dependency.parentExcludedEntries ?? [],
-					};
-				case "symlink":
-					return identity;
-				case "lock":
-					return { ...identity, exclusive: dependency.exclusive };
-				case "free_port":
-					return { ...identity, port: dependency.port };
-				case "metadata":
-					return {
-						...identity,
-						followSymlinks: dependency.followSymlinks,
-						...(dependency.fields ? { fields: dependency.fields } : {}),
-					};
-			}
-		}),
-	);
-	if (normalizedDependencyCertificates.has(certificate)) cachedPathsetKeys.set(certificate, key);
-	return key;
-}
 export function processStrongKey(
 	weakKey: Sha256Digest,
 	certificate: DynamicDependencyCertificate,
@@ -489,8 +439,8 @@ export function certificateReplayable(
 // Only this module's owned, validated records may skip capture, never arbitrary frozen inputs.
 const normalizedCertificates = new WeakSet<object>();
 const normalizedDependencyCertificates = new WeakSet<DynamicDependencyCertificate>();
-const cachedPathsetKeys = new WeakMap<DynamicDependencyCertificate, Sha256Digest>();
 const cachedDependenciesJson = new WeakMap<readonly DynamicDependency[], string>();
+const cachedCertificatesJson = new WeakMap<ProcessProvenanceCertificate, string>();
 const normalizedPrototypes = new WeakSet<ExecPrototype>();
 const normalizedProducers = new WeakSet<ProcessProducerProof>();
 const normalizedResults = new WeakSet<ProcessResultRecord>();
@@ -499,6 +449,16 @@ function serializedDependenciesJson(dependencies: readonly DynamicDependency[]):
 	if (json === undefined) {
 		json = stableStringify(dependencies);
 		cachedDependenciesJson.set(dependencies, json);
+	}
+	return json;
+}
+export function serializedCertificateJson(certificate: ProcessProvenanceCertificate): string {
+	let json = cachedCertificatesJson.get(certificate);
+	if (json === undefined) {
+		const { createdAt, dependencyCertificate, id, producer, prototype, result, strongKey, weakKey } = certificate;
+		const dcJson = `{"complete":${dependencyCertificate.complete},"dependencies":${serializedDependenciesJson(dependencyCertificate.dependencies)},"taints":${JSON.stringify(dependencyCertificate.taints)}}`;
+		json = `{"createdAt":${stableStringify(createdAt)},"dependencyCertificate":${dcJson},"id":${JSON.stringify(id)},"producer":${stableStringify(producer)},"prototype":${stableStringify(prototype)},"result":${stableStringify(result)},"strongKey":${JSON.stringify(strongKey)},"weakKey":${JSON.stringify(weakKey)}}`;
+		cachedCertificatesJson.set(certificate, json);
 	}
 	return json;
 }

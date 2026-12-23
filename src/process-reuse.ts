@@ -47,6 +47,7 @@ import {
 	processStrongKey,
 	referencedArtifacts,
 	sealProcessCertificate,
+	serializedCertificateJson,
 } from "./provenance-certificate.ts";
 import type { ArtifactSource, VerifiedArtifactClosure } from "./reuse-store.ts";
 import { ArtifactReadView, ProvenanceCertificateStore } from "./reuse-store.ts";
@@ -1064,7 +1065,6 @@ export function describeStaleDependency(
 	expected: DynamicDependency,
 	observed?: DynamicDependency,
 	stage?: string,
-	origin?: string,
 ): string {
 	let mode: string;
 	let fields = "";
@@ -1121,7 +1121,7 @@ export function describeStaleDependency(
 			mode = `port:${expected.port}`;
 			break;
 	}
-	return `${expected.path} [kind=${expected.kind} mode=${mode}${fields}${origin ? ` origin=${origin}` : ""}${stage ? ` stage=${stage}` : ""} mismatch=${mismatch}]`;
+	return `${expected.path} [kind=${expected.kind} mode=${mode}${fields}${stage ? ` stage=${stage}` : ""} mismatch=${mismatch}]`;
 }
 /** A lock still holds as a dependency while no one holds one it would conflict with: /proc/locks lists every flock, record and
  * open-file lock by device and inode. A missing file is gone, not made. */
@@ -1720,12 +1720,10 @@ function contractCompatible(
 }
 type OwnershipState =
 	| { readonly kind: "unclaimed" }
-	| { readonly kind: "children"; count: number; consumed: boolean }
 	| {
 			readonly kind: "whole";
 			readonly apply: WeakRef<() => Promise<unknown>>;
 			readonly result: Promise<unknown>;
-			pending: boolean;
 	  };
 /** One-shot children and their enclosing branch share adoption authority. */
 export class ProcessHandoffOwnership {
@@ -1767,51 +1765,21 @@ export class ProcessHandoffOwnership {
 	get wholeClaimed(): boolean {
 		return this.state.kind === "whole";
 	}
-	get pendingWhole(): Promise<unknown> | undefined {
-		return this.state.kind === "whole" && this.state.pending ? this.state.result : undefined;
-	}
-	claimChild(): ((consumed: boolean) => void) | undefined {
-		if (this.state.kind === "whole") return;
-		const active =
-			this.state.kind === "children"
-				? this.state
-				: (this.state = { kind: "children", count: 0, consumed: false });
-		active.count++;
-		const releaseConsumer = this.retainConsumer();
-		return releaseOnce((consumed: boolean) => {
-			active.count--;
-			if (consumed) active.consumed = true;
-			else if (active.count === 0 && !active.consumed && this.state === active)
-				this.state = { kind: "unclaimed" };
-			releaseConsumer();
-		});
-	}
 	async commit<T>(apply: () => Promise<T>): Promise<T> {
 		const previous = this.state;
 		if (previous.kind === "whole" && previous.apply.deref() === apply)
 			return previous.result as Promise<T>;
 		if (previous.kind !== "unclaimed")
-			throw effectCommitFailure(
-				new Error(
-					previous.kind === "children" && previous.consumed
-						? "process execution was partially consumed"
-						: "process execution was already claimed",
-				),
-				"recoverable",
-			);
+			throw effectCommitFailure(new Error("process execution was already claimed"), "recoverable");
 		const state: Extract<OwnershipState, { kind: "whole" }> = {
 			kind: "whole",
 			apply: new WeakRef(apply),
-			pending: true,
 			result: Promise.resolve()
 				.then(apply)
 				.catch((error) => {
 					if (error instanceof EffectCommitFailure && error.disposition === "recoverable" && this.state === state)
 						this.state = { kind: "unclaimed" };
 					throw error;
-				})
-				.finally(() => {
-					state.pending = false;
 				}),
 		};
 		this.state = state;
@@ -1842,8 +1810,6 @@ export interface ProcessHandoff {
 type HandoffResult = {
 	readonly artifacts: VerifiedArtifactClosure;
 	readonly candidate: ProcessProvenanceCertificate;
-	readonly byteStreamCandidate?: ProcessProvenanceCertificate;
-	readonly silentStderrCandidate?: ProcessProvenanceCertificate;
 	readonly complete: boolean;
 	readonly executionMs: number;
 	readonly bytes: number;
@@ -1935,10 +1901,8 @@ export class ProcessHandoffRegistry {
 	}
 	private projection(record: HandoffRecord, key: Sha256Digest, alias?: Sha256Digest, silent?: Sha256Digest) {
 		if (record.state.status !== "completed") return;
-		const { candidate, byteStreamCandidate, silentStderrCandidate } = record.state.result;
+		const { candidate } = record.state.result;
 		if (record.key === key || candidate.weakKey === alias || candidate.weakKey === silent) return candidate;
-		if (alias && byteStreamCandidate?.weakKey === alias) return byteStreamCandidate;
-		if (silentStderrCandidate?.weakKey === silent) return silentStderrCandidate;
 	}
 	/** Conservative availability hint; scope, ownership and evidence still decide acquisition. */
 	get hasResults(): boolean {
@@ -2162,7 +2126,7 @@ export class ProcessHandoffRegistry {
 							if (waiterOwner && (record.ownership === waiterOwner || this.reachesOwner(record.ownership, waiterOwner)))
 								return false;
 							if (!record.ownership.acceptsScope(record.scope, scope, true)) return false;
-							return record.state.status === "running" || (!producer && Boolean(record.ownership.pendingWhole));
+							return record.state.status === "running";
 						});
 				if (!eligible.length) {
 					if (!producer) break;
@@ -2190,21 +2154,15 @@ export class ProcessHandoffRegistry {
 						const releaseEdge = waiterOwner ? this.trackWaitEdge(waiterOwner, record.ownership) : undefined;
 						const releaseConsumer = record.ownership.retainConsumer({ boosted: boostedWait, signal: stop });
 						try {
-							const running = record.state.status === "running";
 							const startedAt = performance.now();
 							const decline = () => {
 								if (stop.aborted) return;
 								(declined ??= new Set()).add(record);
 								wake();
 							};
-							const ready = running
-								? (record.advance?.({ inputs: request.inputs, signal: stop, decline }) ?? Promise.resolve(true)).then(
-										(advanced) => advanced && record.completion.then(() => true),
-									)
-								: (record.ownership.pendingWhole?.then(
-										() => true,
-										() => true,
-									) ?? new Promise<never>(() => {}));
+							const ready = (record.advance?.({ inputs: request.inputs, signal: stop, decline }) ?? Promise.resolve(true)).then(
+								(advanced) => advanced && record.completion.then(() => true),
+							);
 							const advanced = await waitForCompletion(ready, stop);
 							if (advanced.status === "completed" && !advanced.value) return decline();
 							waits.push({
@@ -2240,31 +2198,6 @@ export class ProcessHandoffRegistry {
 			this.trim();
 		});
 	}
-	/** Register the producer's retained versions; extending their lifetime into history is an explicit store operation. */
-	async publish(
-		key: Sha256Digest,
-		handoff: ProcessHandoff,
-		input: ProcessCertificateInput,
-		computation?: TimelineInterval,
-		source?: ArtifactSource,
-		signal = handoff.signal,
-		sealed?: ProcessProvenanceCertificate,
-		byteStreamCandidate?: ProcessProvenanceCertificate,
-		silentStderrCandidate?: ProcessProvenanceCertificate,
-	): Promise<boolean> {
-		return this.admitCompleted({
-			key,
-			handoff,
-			executablePath: input.prototype.executablePath,
-			input,
-			computation: computation ?? new TimelineInterval(handoff.startedAt, performance.now()),
-			source,
-			signal,
-			sealed,
-			byteStreamCandidate,
-			silentStderrCandidate,
-		});
-	}
 	/** Complete a reservation or retain an independently proven result under its actual scope. */
 	async admitCompleted(options: {
 		readonly key: Sha256Digest;
@@ -2279,8 +2212,6 @@ export class ProcessHandoffRegistry {
 		readonly source?: ArtifactSource;
 		readonly signal?: AbortSignal;
 		readonly sealed?: ProcessProvenanceCertificate;
-		readonly byteStreamCandidate?: ProcessProvenanceCertificate;
-		readonly silentStderrCandidate?: ProcessProvenanceCertificate;
 	}): Promise<boolean> {
 		const { key, handoff, input, computation, scope, source } = options;
 		if (handoff) {
@@ -2302,7 +2233,7 @@ export class ProcessHandoffRegistry {
 				computation: input.result.computation ?? TimelineInterval.serialize(computation),
 			},
 		});
-		const metadata = Buffer.byteLength(JSON.stringify(candidate));
+		const metadata = Buffer.byteLength(serializedCertificateJson(candidate));
 		if (metadata > this.maxRetainedBytes) return decline();
 		const artifacts = await this.store.loadArtifacts(referencedArtifacts(candidate), signal, source, this.residentArtifacts);
 		if (!artifacts) return decline();
@@ -2319,8 +2250,6 @@ export class ProcessHandoffRegistry {
 			bytes,
 			computation,
 			candidate,
-			byteStreamCandidate: options.byteStreamCandidate,
-			silentStderrCandidate: options.silentStderrCandidate,
 			complete: candidate.dependencyCertificate.complete,
 			executionMs: candidate.result.observedProcessMs ?? 0,
 		})) return true;
@@ -2346,8 +2275,7 @@ export class ProcessHandoffRegistry {
 		// Replace provisional output aliases with the keys justified by the sealed result.
 		this.index(record, {
 			key,
-			aliasKey: result.byteStreamCandidate?.weakKey ?? result.candidate.weakKey,
-			silentStderrKey: result.silentStderrCandidate?.weakKey,
+			aliasKey: result.candidate.weakKey,
 		});
 		// A long producer first becomes evictable at completion, not when it was reserved.
 		this.touch(record);
@@ -2512,12 +2440,12 @@ export function sameScope(left: ExecutionScope | undefined, right: ExecutionScop
 export {
 	certificateReplayable,
 	createExecPrototype,
-	dependencyPathsetKey,
 	parseProcessCertificate,
 	processStrongKey,
 	processWeakKey,
 	referencedArtifacts,
 	sealProcessCertificate,
+	serializedCertificateJson,
 	type ArtifactReference,
 	type DependencyRole,
 	type DynamicDependency,

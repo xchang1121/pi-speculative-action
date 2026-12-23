@@ -36,6 +36,7 @@ import {
 	type ProcessResultRecord,
 } from "../src/process-reuse.ts";
 import { forkedProcessScheduling } from "../src/process-context.mjs";
+import { TimelineInterval } from "../src/task-timing.ts";
 import { PROCESS_CERTIFICATE } from "./process-fixture.ts";
 
 const directories = temporaryDirectories("pi-reuse-system-");
@@ -668,7 +669,15 @@ async function publishOutput(
 		producer: { executablePath: certificate.prototype.executablePath, ownership: new ProcessHandoffOwnership() },
 	});
 	if (work.kind !== "work") throw new Error("expected a new producer");
-	expect(await registry.publish(key, work.work, certificate)).toBe(true);
+	expect(
+		await registry.admitCompleted({
+			key,
+			handoff: work.work,
+			executablePath: certificate.prototype.executablePath,
+			input: certificate,
+			computation: new TimelineInterval(work.work.startedAt, performance.now()),
+		}),
+	).toBe(true);
 	const planner = new ProcessReusePlanner({ store });
 	return async (onValidate?: () => Promise<void>) => {
 		const hit = await registry.acquire({
@@ -741,19 +750,13 @@ test("overlapping process results share bytes while keeping independent claims",
 	expect(b.output.toString()).toBe(text);
 	b.settle?.(true);
 });
-test("shared child claims hold a replayed whole output until exactly one sink commit succeeds", async () => {
+test("whole process ownership keeps sink commit exclusive and recovers on recoverable failure", async () => {
 	await using store = disposable(new ProvenanceCertificateStore(await directories.create()));
 	await using registry = disposable(new ProcessHandoffRegistry(store, 1024 * 1024));
 	const sink = path.join(await directories.create(), "stdout");
 	await writeFile(sink, "");
 	const consume = await publishOutput(store, registry, "42");
 	const { owner, output, settle } = await consume();
-	const first = owner.claimChild()!;
-	const second = owner.claimChild()!;
-	first(false);
-	first(true);
-	await expect(owner.commit(async () => 0)).rejects.toThrow("already claimed");
-	second(false);
 	await expect(
 		owner.commit(async () => {
 			throw effectCommitFailure(new Error("stale"), "recoverable");
@@ -767,19 +770,12 @@ test("shared child claims hold a replayed whole output until exactly one sink co
 		return Number(output.toString());
 	};
 	const runs = [owner.commit(apply), owner.commit(apply)];
-	expect(owner.claimChild()).toBeUndefined();
-	expect(owner.pendingWhole).toBeDefined();
+	await expect(owner.commit(async () => 0)).rejects.toThrow("already claimed");
 	result.resolve();
 	expect(await Promise.all(runs)).toEqual([42, 42]);
 	expect(await readFile(sink, "utf8")).toBe("42");
-	expect(owner.pendingWhole).toBeUndefined();
 	expect(owner.wholeClaimed).toBe(true);
 	settle?.(true);
-	const partial = await (await publishOutput(store, registry, "partial"))();
-	partial.owner.claimChild()!(true);
-	await expect(partial.owner.commit(apply)).rejects.toThrow("partially consumed");
-	expect(await readFile(sink, "utf8")).toBe("42");
-	partial.settle?.(false);
 });
 
 test("a consumer with the inherited scheduling context finds its producer's persisted stdout", async () => {
@@ -1249,7 +1245,15 @@ test("a consumer declining an incompatible input version can run without withdra
 	if (fresh.kind !== "work") throw new Error("incompatible wait prevented independent production");
 	expect(fresh.work).not.toBe(source);
 	registry.withdraw(fresh.work);
-	expect(await registry.publish(key, source, PROCESS_CERTIFICATE)).toBe(true);
+	expect(
+		await registry.admitCompleted({
+			key,
+			handoff: source,
+			executablePath: PROCESS_CERTIFICATE.prototype.executablePath,
+			input: PROCESS_CERTIFICATE,
+			computation: new TimelineInterval(source.startedAt, performance.now()),
+		}),
+	).toBe(true);
 	const compatible = await registry.acquire({
 		key, scope, lookup: async candidates => candidates?.length ? { certificate: candidates[0]! } : undefined,
 	});
@@ -1269,7 +1273,15 @@ test.each(["history lookup", "execution admission"])("a peer arriving during %s 
 		if (started) throw new Error("publication lost");
 		started = true;
 		const work = registry.begin({ key, scope }, {
-			executablePath, commandKey, ownership: owner, advance: () => registry.publish(key, work, PROCESS_CERTIFICATE),
+			executablePath, commandKey, ownership: owner,
+			advance: () =>
+				registry.admitCompleted({
+					key,
+					handoff: work,
+					executablePath,
+					input: PROCESS_CERTIFICATE,
+					computation: new TimelineInterval(work.startedAt, performance.now()),
+				}),
 		});
 	};
 	const hit = await registry.acquire({

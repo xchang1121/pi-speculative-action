@@ -71,6 +71,7 @@ import {
 	parseProcessCertificate,
 	processCommandKey,
 	referencedArtifacts,
+	serializedCertificateJson,
 	type ProcessProvenanceCertificate,
 	type ProvenanceTaint,
 } from "./provenance-certificate.ts";
@@ -1152,25 +1153,27 @@ export class ProvenanceCertificateStore {
 		if (!owned) throw new Error("invalid process provenance certificate");
 		let encodedBytes = 0;
 		const inserted = await this.publishRoot(`certificate:${owned.id}`, referencedArtifacts(owned), (database) => {
-			const stored = decodeCertificate(
-				database.prepare("SELECT value FROM certificates WHERE id = ?").get(owned.id)?.value,
-			);
-			const valid = stored?.id === owned.id;
-			if (!valid) {
-				encodedBytes = writeCertificate(database, owned);
+			const written = writeCertificate(database, owned);
+			if (written.inserted) {
+				encodedBytes = written.bytes;
 				this.publication.getStore()?.certificateAdditions.push({
 					executable: owned.prototype.executablePath,
 					weakKey: owned.weakKey,
 					commandKey: processCommandKey(owned.prototype.executablePath, owned.prototype.argvDigest),
 				});
 			}
-			return !valid;
+			return written.inserted;
 		});
 		if (encodedBytes > 0) this.cacheDecodedCertificate(owned, encodedBytes);
 		return inserted;
 	}
-	get(id: Sha256Digest, signal?: AbortSignal): Promise<ProcessProvenanceCertificate | undefined> {
-		return this.record("certificates", id, decodeCertificate, signal);
+	async get(id: Sha256Digest, signal?: AbortSignal): Promise<ProcessProvenanceCertificate | undefined> {
+		const cached = this.decodedCertificatesById.get(id);
+		if (cached)
+			return cached.maxManifestChunks <= speculativeConfig().filesystem.maxManifestChunks ? cached.cert : undefined;
+		const decoded = await this.record("certificates", id, decodeCertificate, signal);
+		if (decoded) this.cacheDecodedCertificate(decoded, serializedCertificateJson(decoded).length);
+		return decoded;
 	}
 	/** Revoke persisted certificates matching an executable and weak-key set (including projections) via the candidates index. */
 	async deleteByWeakKeys(executablePath: string, weakKeys: readonly Sha256Digest[]): Promise<number> {
@@ -1956,7 +1959,7 @@ export class ProvenanceCertificateStore {
 				this.lastPreparedCatalogs.clear();
 				this.certIndex = undefined;
 				this.decodedCertificatesById.clear();
-				clearDecodedCertificateCache();
+				decodedInputVersionCache.clear();
 				return {
 					removedCertificates: before.roots.filter((record) => record.kind !== "input").length,
 					removedInputVersions: before.roots.filter((record) => record.kind === "input").length,
@@ -2462,18 +2465,23 @@ async function filesUnder(root: string): Promise<readonly string[]> {
 function changeRevision(database: DatabaseSync, key = ""): number {
 	return Number(database.prepare("SELECT revision FROM changes WHERE path = ?").get(key)?.revision ?? 0);
 }
-function writeCertificate(database: DatabaseSync, certificate: ProcessProvenanceCertificate): number {
-	const encoded = stableStringify(certificate);
-	database
-		.prepare("INSERT OR REPLACE INTO certificates VALUES (?, ?, ?, ?, ?)")
-		.run(
-			certificate.id,
-			encoded,
-			certificate.weakKey,
-			certificate.prototype.executablePath,
-			certificate.createdAt,
-		);
-	return encoded.length;
+function writeCertificate(
+	database: DatabaseSync,
+	certificate: ProcessProvenanceCertificate,
+): { readonly inserted: boolean; readonly bytes: number } {
+	const encoded = serializedCertificateJson(certificate);
+	const changes = Number(
+		database
+			.prepare("INSERT OR IGNORE INTO certificates VALUES (?, ?, ?, ?, ?)")
+			.run(
+				certificate.id,
+				encoded,
+				certificate.weakKey,
+				certificate.prototype.executablePath,
+				certificate.createdAt,
+			).changes,
+	);
+	return { inserted: changes > 0, bytes: encoded.length };
 }
 /** Native transactions recover on process exit. Busy acquisition yields; filesystem work stays asynchronous. */
 async function sqliteReady<T>(run: () => T, signal: AbortSignal): Promise<T> {
@@ -2690,18 +2698,10 @@ class LruByteCache<V> {
 const CERTIFICATE_VALUE_FETCH_BATCH_SIZE = 8;
 const DECODED_CERTIFICATE_CACHE_MAX_ENTRIES = 128;
 const DECODED_CERTIFICATE_CACHE_MAX_BYTES = 8 * 1024 * 1024;
-const decodedCertificateCache = new LruByteCache<{
-	readonly cert: ProcessProvenanceCertificate;
-	readonly maxManifestChunks: number;
-}>(DECODED_CERTIFICATE_CACHE_MAX_ENTRIES, DECODED_CERTIFICATE_CACHE_MAX_BYTES);
 const decodedInputVersionCache = new LruByteCache<{
 	readonly record: StoredInputVersion;
 	readonly byteLength: number;
 }>(256, 8 * 1024 * 1024);
-function clearDecodedCertificateCache(): void {
-	decodedCertificateCache.clear();
-	decodedInputVersionCache.clear();
-}
 function certificateMaxManifestChunks(cert: ProcessProvenanceCertificate): number {
 	let max = 0;
 	for (const event of cert.result.journal) {
@@ -2715,18 +2715,11 @@ function certificateMaxManifestChunks(cert: ProcessProvenanceCertificate): numbe
 }
 function decodeCertificate(value: unknown): ProcessProvenanceCertificate | undefined {
 	if (typeof value !== "string") return undefined;
-	const cached = decodedCertificateCache.get(value);
-	if (cached)
-		return cached.maxManifestChunks <= speculativeConfig().filesystem.maxManifestChunks ? cached.cert : undefined;
 	try {
 		const parsed = parseProcessCertificate(JSON.parse(value));
-		if (parsed)
-			decodedCertificateCache.set(
-				value,
-				{ cert: parsed, maxManifestChunks: certificateMaxManifestChunks(parsed) },
-				value.length,
-			);
-		return parsed;
+		return parsed && certificateMaxManifestChunks(parsed) <= speculativeConfig().filesystem.maxManifestChunks
+			? parsed
+			: undefined;
 	} catch {
 		return undefined;
 	}
