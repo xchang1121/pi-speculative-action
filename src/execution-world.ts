@@ -63,19 +63,6 @@ export function effectCapabilitiesCover(provided: EffectCapabilities, required: 
 export function normalizeEffectRequirements(requirements: EffectRequirements): EffectRequirements {
 	return effectRequirements(...requirements.capabilities);
 }
-export type EffectTransactionState =
-	| "begun"
-	| "executing"
-	| "sealing"
-	| "sealed"
-	| "validating"
-	| "validated"
-	| "committing"
-	| "committed"
-	| "aborting"
-	| "aborted"
-	| "poisoned"
-	| "failed";
 export type EffectCommitDisposition = "recoverable" | "poisoned";
 /** A commit failure whose disposition decides whether authoritative execution may still begin. */
 export class EffectCommitFailure extends Error {
@@ -124,147 +111,13 @@ export class EffectCommit<Output> {
 			}));
 	}
 }
-export interface EffectTransactionDescriptor {
-	readonly tool: string;
-	readonly callID?: string;
-	readonly route: SpeculativeExecutionRoute;
-}
-/** Mutable only to the coordinator that issued it; callers receive a read-only lifecycle view. */
-export interface EffectTransactionAttempt {
-	readonly id: string;
-	readonly descriptor: EffectTransactionDescriptor;
-	readonly state: EffectTransactionState;
-}
-/** WorldBranch with mandatory validation and one abort lifecycle owned by the gateway. */
-export type EffectTransaction<Output> = WorldBranch<Output> & {
-	readonly transactionID: string;
-	/** The sole public lifecycle for validation, adoption, and disposal. */
-	readonly state: EffectTransactionState;
-	readonly latestValidation?: ResourceValidation;
-	readonly validate: () => Promise<ResourceValidation>;
-	readonly abort: () => Promise<void>;
-};
-interface MutableEffectTransactionAttempt extends Omit<EffectTransactionAttempt, "state"> {
-	stateValue: EffectTransactionState;
-}
-/** Coordinates begin → execute/seal → validate → commit/abort for every execution backend. */
-export class EffectTransactionCoordinator<Output> {
-	private readonly attempts = new WeakMap<EffectTransactionAttempt, MutableEffectTransactionAttempt>();
-	private sequence = 0;
-	begin(descriptor: EffectTransactionDescriptor): EffectTransactionAttempt {
-		const owned: MutableEffectTransactionAttempt = {
-			id: `tx_${++this.sequence}`,
-			descriptor: immutableSnapshot(descriptor),
-			stateValue: "begun",
-		};
-		const attempt = Object.freeze({
-			id: owned.id,
-			descriptor: owned.descriptor,
-			get state() {
-				return owned.stateValue;
-			},
-		});
-		this.attempts.set(attempt, owned);
-		return attempt;
-	}
-	async execute(
-		attempt: EffectTransactionAttempt,
-		executor: () => Promise<WorldBranch<Output>>,
-	): Promise<EffectTransaction<Output>> {
-		const owned = this.owned(attempt);
-		this.transition(owned, "begun", "executing");
-		try {
-			const branch = await executor();
-			this.transition(owned, "executing", "sealing");
-			return await this.seal(owned, branch);
-		} catch (error) {
-			owned.stateValue = "failed";
-			throw error;
-		}
-	}
-	/** Wrap a pre-execution authoritative capture in the same transaction lifecycle. */
-	capture(
-		attempt: EffectTransactionAttempt,
-		capture: WorldResultCapture<Output>,
-	): WorldResultCapture<Output> {
-		const owned = this.owned(attempt);
-		const inputsOnly = capture.inputsOnly;
-		return Object.freeze({
-			...(inputsOnly ? { inputsOnly } : {}),
-			get inputSource() {
-				return owned.stateValue === "begun" ? capture.inputSource : undefined;
-			},
-			seal: async (output?: Output) => {
-				this.transition(owned, "begun", "sealing");
-				try {
-					if (!inputsOnly && !capture.inputSource && output === undefined)
-						throw new Error("authoritative_result_missing");
-					const branch = await capture.seal(output);
-					if ((inputsOnly || output === undefined) && !branch.inputsOnly) {
-						await branch.dispose();
-						throw new Error("input_only_capture_required");
-					}
-					const transaction = await this.seal(owned, branch);
-					if (output !== undefined && !branch.inputsOnly && owned.descriptor.route.reuse === "exclusive_branch") {
-						// The authoritative executor applied these effects before sealing its receipt.
-						this.transition(owned, "sealed", "committed");
-					}
-					return transaction;
-				} catch (error) {
-					owned.stateValue = "failed";
-					await capture.dispose();
-					throw error;
-				}
-			},
-			dispose: async () => {
-				if (owned.stateValue !== "begun") return;
-				owned.stateValue = "aborting";
-				try {
-					await capture.dispose();
-				} finally {
-					owned.stateValue = "aborted";
-				}
-			},
-		});
-	}
-	private async seal(
-		attempt: MutableEffectTransactionAttempt,
-		branch: WorldBranch<Output>,
-	): Promise<EffectTransaction<Output>> {
-		try {
-			const transaction = sealEffectTransaction(attempt, branch);
-			this.transition(attempt, "sealing", "sealed");
-			return transaction;
-		} catch (error) {
-			try {
-				await branch.dispose();
-			} catch {
-				/* Preserve the sealing failure. */
-			}
-			throw error;
-		}
-	}
-	private owned(attempt: EffectTransactionAttempt): MutableEffectTransactionAttempt {
-		const mutable = this.attempts.get(attempt);
-		if (!mutable) throw new Error("effect transaction belongs to another coordinator");
-		return mutable;
-	}
-	private transition(
-		attempt: MutableEffectTransactionAttempt,
-		expected: EffectTransactionState,
-		next: EffectTransactionState,
-	): void {
-		if (attempt.stateValue !== expected)
-			throw new Error(`effect transaction ${attempt.id} is ${attempt.stateValue}, expected ${expected}`);
-		attempt.stateValue = next;
-	}
-}
-function sealEffectTransaction<Output>(
-	attempt: MutableEffectTransactionAttempt,
+function sealWorldBranch<Output>(
 	branch: WorldBranch<Output>,
-): EffectTransaction<Output> {
+	route: SpeculativeExecutionRoute,
+	preCommitted = false,
+): WorldBranch<Output> {
 	if (branch.inputsOnly && "output" in branch) throw new Error("input_only_output_retained");
-	const shared = attempt.descriptor.route.reuse === "shared_result";
+	const shared = route.reuse === "shared_result";
 	const retainedBytes = Object.getOwnPropertyDescriptor(branch, "capturedBytes")?.get?.bind(branch);
 	const validateAndCommit = shared ? branch.validateAndCommit?.bind(branch) : undefined;
 	const sealed: WorldBranch<Output> = Object.freeze({
@@ -301,47 +154,30 @@ function sealEffectTransaction<Output>(
 	});
 	let validation: ResourceValidation | undefined;
 	let validationPromise: Promise<ResourceValidation> | undefined;
+	let committed = preCommitted;
+	let poisoned = false;
 	const commit = new EffectCommit<Output>();
 	let inputTransfer: ReturnType<NonNullable<WorldBranch<Output>["takeCommittedInputs"]>> | undefined;
 	const lifecycle = new RuntimeLifecycleLane();
 	const queryResources = new Set<() => Promise<void>>();
-	const abort = (): Promise<void> => {
-		if (!lifecycle.sealed && !["committed", "poisoned"].includes(attempt.stateValue) && !commit.result)
-			attempt.stateValue = "aborting";
-		return lifecycle.dispose(async () => {
-			try {
-				await Promise.allSettled([...queryResources].map((dispose) => dispose()));
-				await sealed.dispose();
-			} finally {
-				if (!["committed", "poisoned"].includes(attempt.stateValue)) attempt.stateValue = "aborted";
-			}
+	const dispose = (): Promise<void> =>
+		lifecycle.dispose(async () => {
+			await Promise.allSettled([...queryResources].map((release) => release()));
+			await sealed.dispose();
 		});
-	};
 	const validate = async (queryProof?: WorldBranch<Output>["validate"]): Promise<ResourceValidation> => {
 		// A reserved commit owns its proof window; a later validation must not reset that state.
-		if (!lifecycle.sealed && commit.result && attempt.stateValue !== "committed")
-			await Promise.allSettled([commit.result]);
-		if (lifecycle.sealed || ["aborted", "aborting", "poisoned", "failed"].includes(attempt.stateValue)) {
+		if (!lifecycle.sealed && commit.result && !committed) await Promise.allSettled([commit.result]);
+		if (lifecycle.sealed || poisoned) {
 			return {
 				status: "indeterminate",
 				cause: cause("freshness", "transaction_unavailable"),
 				metrics: zeroValidationMetrics(),
 			};
 		}
-		// Each request owns a fresh proof after its predecessors, never their earlier observation.
 		const pending = lifecycle.serialize(async () => {
-			if (!queryProof && ["sealed", "validated"].includes(attempt.stateValue))
-				attempt.stateValue = "validating";
-			const result = await validateWorldBranch(
-				queryProof ? { validate: queryProof } : sealed,
-				attempt.descriptor.route.reuse,
-			);
-			// A query borrows the same lifetime and validation lane, but cannot authorize the source output.
-			if (!queryProof) {
-				validation = result;
-				if (attempt.stateValue === "validating")
-					attempt.stateValue = result.status === "valid" ? "validated" : "sealed";
-			}
+			const result = await validateWorldBranch(queryProof ? { validate: queryProof } : sealed, route.reuse);
+			if (!queryProof) validation = result;
 			return result;
 		});
 		validationPromise = pending;
@@ -352,21 +188,14 @@ function sealEffectTransaction<Output>(
 		}
 	};
 	const { commitValidated: _commitValidated, ...publicSealed } = sealed;
-	const transaction: EffectTransaction<Output> = {
+	const guarded: WorldBranch<Output> = {
 		...publicSealed,
-		transactionID: attempt.id,
-		get state() {
-			return attempt.stateValue;
-		},
-		get latestValidation() {
-			return validation;
-		},
 		get capturedBytes() {
 			return retainedBytes ? retainedBytes() : sealed.capturedBytes;
 		},
 		takeCommittedInputs: sealed.takeCommittedInputs
 			? async (maxBytes) => {
-					if (lifecycle.sealed || attempt.stateValue !== "committed" || inputTransfer) return undefined;
+					if (lifecycle.sealed || !committed || inputTransfer) return undefined;
 					return (inputTransfer = lifecycle.track(
 						Promise.resolve()
 							.then(() => sealed.takeCommittedInputs!(maxBytes))
@@ -381,82 +210,73 @@ function sealEffectTransaction<Output>(
 		reconstruct:
 			shared && sealed.reconstruct
 				? async (request) => {
-						// Borrowing sealed inputs grants no commit authority; freshness is checked after evaluation.
-						if (
-							lifecycle.sealed ||
-							!["sealed", "validating", "validated", "committed"].includes(attempt.stateValue)
-						)
-							return undefined;
-						const task = Promise.resolve()
-							.then(() => sealed.reconstruct!(request))
-							.then(async (result) => {
-								if (!result) return undefined;
-								// An atomic validation/commit callback retains its complete proof and effect ownership.
-								const proof = !validateAndCommit && result.validate?.bind(result);
-								const release = result.dispose?.bind(result);
-								let released: Promise<void> | undefined;
-								const dispose = () =>
-									(released ??= Promise.resolve()
-										.then(release)
-										.finally(() => queryResources.delete(dispose)));
-								if (release) queryResources.add(dispose);
-								try {
-									return Object.freeze({
-										output: cloneSharedData(result.output),
-										capturedBytes: result.capturedBytes,
-										requiresQueryValidation: result.requiresQueryValidation,
-										compatibility: proof ? immutableSnapshot(result.compatibility) : undefined,
-										...(proof
-											? {
-													validate: () =>
-														validate(() =>
-															released
-																? Promise.resolve({
-																		status: "indeterminate",
-																		cause: cause("freshness", "query_disposed"),
-																		metrics: zeroValidationMetrics(),
-																	})
-																: proof(),
-														),
-												}
-											: {}),
-										...(release ? { dispose } : {}),
-									});
-								} catch (error) {
-									await dispose().catch(() => {});
-									throw error;
-								}
-							});
-						return lifecycle.track(task);
+						if (lifecycle.sealed || poisoned) return undefined;
+						return lifecycle.track(
+							Promise.resolve()
+								.then(() => sealed.reconstruct!(request))
+								.then(async (result) => {
+									if (!result) return undefined;
+									const proof = !validateAndCommit && result.validate?.bind(result);
+									const release = result.dispose?.bind(result);
+									let released: Promise<void> | undefined;
+									const releaseQuery = () =>
+										(released ??= Promise.resolve()
+											.then(release)
+											.finally(() => queryResources.delete(releaseQuery)));
+									if (release) queryResources.add(releaseQuery);
+									try {
+										return Object.freeze({
+											output: cloneSharedData(result.output),
+											capturedBytes: result.capturedBytes,
+											requiresQueryValidation: result.requiresQueryValidation,
+											compatibility: proof ? immutableSnapshot(result.compatibility) : undefined,
+											...(proof
+												? {
+														validate: () =>
+															validate(() =>
+																released
+																	? Promise.resolve({
+																			status: "indeterminate",
+																			cause: cause("freshness", "query_disposed"),
+																			metrics: zeroValidationMetrics(),
+																		})
+																	: proof(),
+															),
+													}
+												: {}),
+											...(release ? { dispose: releaseQuery } : {}),
+										});
+									} catch (error) {
+										await releaseQuery().catch(() => {});
+										throw error;
+									}
+								}),
+						);
 					}
 				: undefined,
 		validate: () => validate(),
 		commit: async () => {
 			if (sealed.inputsOnly) throw effectCommitFailure(new Error("input_only_branch"), "recoverable");
-			// An admitted effect keeps its original settlement, including during/after retirement.
 			if (commit.result) return shared ? cloneSharedData(await commit.result) : commit.result;
-			if (attempt.stateValue === "committed") return sealed.output;
+			if (committed) return sealed.output;
 			if (lifecycle.sealed)
 				throw effectCommitFailure(new Error("effect transaction resources are retired"), "recoverable");
-			if (!validationPromise && validation?.status !== "valid") {
-				throw new Error(`effect transaction ${attempt.id} requires successful validation before commit`);
-			}
-			// Reserve the entire validation → commit operation before yielding, not just its effect.
+			if (!validationPromise && validation?.status !== "valid")
+				throw new Error("world branch requires successful validation before commit");
 			const pending = lifecycle.track(
 				commit.run(async () => {
 					try {
 						await validationPromise;
-						if (validation?.status !== "valid" || attempt.stateValue !== "validated") {
+						if (validation?.status !== "valid" || poisoned) {
 							throw effectCommitFailure(
-								new Error(`effect transaction ${attempt.id} cannot commit from ${attempt.stateValue}`),
+								new Error("world branch validation is no longer valid"),
 								"recoverable",
 								undefined,
 								validation?.status !== "valid" ? validation?.cause : undefined,
 							);
 						}
-						attempt.stateValue = "committing";
 						const output = await (sealed.commitValidated ?? sealed.commit)();
-						attempt.stateValue = "committed";
+						committed = true;
 						return shared ? sealed.output : output;
 					} catch (error) {
 						const failure = effectCommitFailure(
@@ -464,7 +284,7 @@ function sealEffectTransaction<Output>(
 							"poisoned",
 							"effect commit failed without proof that its side effects were restored",
 						);
-						attempt.stateValue = failure.disposition === "poisoned" ? "poisoned" : "sealed";
+						if (failure.disposition === "poisoned") poisoned = true;
 						validation = undefined;
 						throw failure;
 					}
@@ -472,14 +292,61 @@ function sealEffectTransaction<Output>(
 			);
 			return shared ? cloneSharedData(await pending) : pending;
 		},
-		abort,
-		dispose: abort,
+		dispose,
 	};
 	if (!sealed.inputsOnly)
-		Object.defineProperty(transaction, "output", {
+		Object.defineProperty(guarded, "output", {
 			get: () => (shared ? cloneSharedData(sealed.output) : sealed.output),
 		});
-	return Object.freeze(transaction);
+	return Object.freeze(guarded);
+}
+function wrapAuthoritativeCapture<Output>(
+	capture: WorldResultCapture<Output>,
+	route: SpeculativeExecutionRoute,
+): WorldResultCapture<Output> {
+	let open = true;
+	const { inputsOnly } = capture;
+	return Object.freeze({
+		...(inputsOnly ? { inputsOnly } : {}),
+		get inputSource() {
+			return open ? capture.inputSource : undefined;
+		},
+		seal: async (output?: Output) => {
+			if (!open) throw new Error("authoritative capture already closed");
+			open = false;
+			try {
+				if (!inputsOnly && !capture.inputSource && output === undefined)
+					throw new Error("authoritative_result_missing");
+				const branch = await capture.seal(output);
+				if ((inputsOnly || output === undefined) && !branch.inputsOnly) {
+					await branch.dispose();
+					throw new Error("input_only_capture_required");
+				}
+				try {
+					return sealWorldBranch(
+						branch,
+						route,
+						output !== undefined && !branch.inputsOnly && route.reuse === "exclusive_branch",
+					);
+				} catch (error) {
+					try {
+						await branch.dispose();
+					} catch {
+						/* Preserve the sealing failure. */
+					}
+					throw error;
+				}
+			} catch (error) {
+				await capture.dispose();
+				throw error;
+			}
+		},
+		dispose: async () => {
+			if (!open) return;
+			open = false;
+			await capture.dispose();
+		},
+	});
 }
 /** Tool outcome shared by speculative runs and the Actor. */
 export interface ToolSettlement<TDetails = unknown> {
@@ -1613,7 +1480,6 @@ export class ToolExecutionGateway<Context, Output, ObservationContext = Context>
 	Output,
 	ObservationContext
 > {
-	private readonly transactions = new EffectTransactionCoordinator<Output>();
 	override async captureAuthoritativeResult(
 		request: ExecutionWorldRequest & {
 			readonly callID?: string;
@@ -1626,14 +1492,7 @@ export class ToolExecutionGateway<Context, Output, ObservationContext = Context>
 			captured &&
 			Object.freeze({
 				...captured,
-				capture: this.transactions.capture(
-					this.transactions.begin({
-						tool: request.action?.tool ?? request.tool ?? "",
-						callID: request.callID,
-						route: captured.route,
-					}),
-					captured.capture,
-				),
+				capture: wrapAuthoritativeCapture(captured.capture, captured.route),
 			})
 		);
 	}
@@ -1699,16 +1558,20 @@ export class ToolExecutionGateway<Context, Output, ObservationContext = Context>
 		operation: ToolOperation,
 		route: SpeculativeExecutionRoute,
 		context: Context,
-	): Promise<EffectTransaction<Output>> {
-		const attempt = this.transactions.begin({
-			tool: operation.tool,
-			callID: operation.callID,
-			route,
-		});
+	): Promise<WorldBranch<Output>> {
 		return this.lifecycle.track(
-			this.transactions.execute(attempt, () =>
-				withExecutionScope(operation.scope, () => this.fork(route, context)),
-			),
+			withExecutionScope(operation.scope, () => this.fork(route, context)).then(async (branch) => {
+				try {
+					return sealWorldBranch(branch, route);
+				} catch (error) {
+					try {
+						await branch.dispose();
+					} catch {
+						/* Preserve the sealing failure. */
+					}
+					throw error;
+				}
+			}),
 		);
 	}
 }
