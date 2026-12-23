@@ -1876,7 +1876,7 @@ type HandoffResult = {
 	readonly computation: TimelineInterval;
 };
 type HandoffState =
-	| { readonly status: "running"; advance?: ProcessHandoff["advance"] }
+	| { readonly status: "running"; interval?: "enclosing" | "independent"; advance?: ProcessHandoff["advance"] }
 	| { readonly status: "completed"; readonly result: HandoffResult }
 	| { readonly status: "closed" };
 type HandoffRecord = ReturnType<ProcessHandoffRegistry["reserve"]>;
@@ -1952,6 +1952,7 @@ interface AcquireOptions<Plan> extends HandoffKeys {
 /** Owns completed process evidence and pending producers. */
 export class ProcessHandoffRegistry<Invocation = never> {
 	private readonly residents = new Map<ProcessHandoff | ProcessResident, ProcessResident>();
+	private readonly active = new WeakMap<ProcessHandoffOwnership, Set<HandoffRecord>>();
 	private readonly byKey = new Map<Sha256Digest, Set<HandoffRecord>>();
 	private readonly waiters = new Map<Sha256Digest, Set<() => void>>();
 	private readonly byCommand = new Map<string, Set<(scope?: ExecutionScope) => void>>();
@@ -2146,11 +2147,19 @@ export class ProcessHandoffRegistry<Invocation = never> {
 		if (record.key && record.commandKey)
 			return { weakKey: record.key, aliasKey: record.aliasKey, commandKey: record.commandKey, work };
 	}
-	withdraw(work: ProcessHandoff) {
-		const record = this.residents.get(work)?.work;
-		if (record?.state.status !== "running") return;
-		if (record.key) this.complete(record.key, work);
-		else this.remove(record.resident);
+	withdraw(work?: ProcessHandoff): undefined {
+		const record = work && this.residents.get(work)?.work;
+		if (record?.state.status === "running") this.remove(record.resident, !this.lifetime.sealed);
+	}
+	/** A lost receipt can leave independently started intervals. Never include the root in its own drain. */
+	withdrawOwner(owner: ProcessHandoffOwnership, retain?: "independent") {
+		const outputs: Promise<void>[] = [];
+		for (const work of this.active.get(owner) ?? []) {
+			if (work.state.status !== "running") continue;
+			if (!retain || work.state.interval === "enclosing") this.withdraw(work);
+			else if (work.state.interval === "independent") outputs.push(work.completion);
+		}
+		return outputs;
 	}
 	/** Pre-launch only. A newer, compatible producer may have appeared while this request prepared its execution. */
 	yieldToSuccessor(work: ProcessHandoff): boolean {
@@ -2187,12 +2196,14 @@ export class ProcessHandoffRegistry<Invocation = never> {
 		key: Sha256Digest | undefined,
 		handoff: ProcessHandoff,
 		invoke: NonNullable<ProcessHandoff["advance"]>,
+		interval?: Extract<HandoffState, { status: "running" }>["interval"],
 	): () => void {
 		const record = this.residents.get(handoff)?.work;
 		const state = record?.state;
 		if (!record || record.key !== key || state?.status !== "running") return () => {};
 		const owned = (wait?: ProcessWait) =>
 			record.state === state && state.advance === owned ? invoke(wait) : Promise.resolve(false);
+		state.interval = interval;
 		state.advance = owned;
 		this.wakeRecord(record);
 		return () => {
@@ -2562,6 +2573,8 @@ export class ProcessHandoffRegistry<Invocation = never> {
 		const { promise: completion, resolve: settle } = Promise.withResolvers<void>();
 		const controller: AbortController = new AbortController();
 		const resident: ProcessResident = { borrowers: 0, executablePath: producer.executablePath };
+		const active = this.active.get(producer.ownership) ?? new Set<HandoffRecord>();
+		this.active.set(producer.ownership, active);
 		const record = {
 			key: undefined as Sha256Digest | undefined,
 			aliasKey: undefined as Sha256Digest | undefined,
@@ -2572,7 +2585,7 @@ export class ProcessHandoffRegistry<Invocation = never> {
 			commandKey: "identify" in request ? request.commandKey : producer.commandKey,
 			scope: snapshotExecutionScope(request.scope),
 			ownership: producer.ownership,
-			settle,
+			settle: () => { active.delete(record); settle(); },
 			startedAt: performance.now(),
 			state: { status: "running" } as HandoffState,
 			controller,
@@ -2587,6 +2600,7 @@ export class ProcessHandoffRegistry<Invocation = never> {
 				return record.state.status === "completed" ? record.state.result.computation : undefined;
 			},
 		};
+		active.add(record);
 		resident.work = record;
 		this.residents.set(record, resident);
 		if ("identify" in request) {

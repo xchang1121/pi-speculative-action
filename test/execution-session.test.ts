@@ -1059,6 +1059,8 @@ test("hard concurrency limits apply equally without source preemption and adopte
 });
 test("effect-free exclusive branches unwind dependent continuations to root while mutating branches preserve parent isolation", async () => {
 	const started = gated();
+	const output = Promise.withResolvers<void>();
+	let retiring: AbortSignal | undefined;
 	let childForks = 0;
 	let nativeCalls = 0;
 	const session = new LocalExecutionSession<string>({
@@ -1067,7 +1069,13 @@ test("effect-free exclusive branches unwind dependent continuations to root whil
 		key: async (c) => PI_ACTION_SEMANTICS.buildKey(c.tool, c.input, process.cwd(), "memory", { fingerprint: exclusive.fingerprint }),
 		route: async () => exclusive,
 		authorize: async () => ({ ok: true }),
-		fork: async (c, _k, _r, id, _sig, _resources, parent) => {
+		fork: async (c, _k, _r, id, signal, resources, parent) => {
+			if (c.input.command === "partial") {
+				retiring = signal;
+				resources.onUnadoptable?.("lost_root", { pendingOutputs: [output.promise] });
+				await aborted(signal, output);
+				signal.throwIfAborted();
+			}
 			if (c.input.command === "successor") await started.wait();
 			if (c.input.command === "child") childForks++;
 			const effectFree = c.input.command !== "mutate";
@@ -1095,6 +1103,13 @@ test("effect-free exclusive branches unwind dependent continuations to root whil
 		// A mutating exclusive branch stays isolated; its child cannot be adopted out of order without adopting the parent.
 		const mut = session.speculate({ tool: "bash", input: { command: "mutate" } });
 		expect(await mut.completion).toMatchObject({ status: "completed", effectFree: false });
+		// A child producer may seal its own output even when the enclosing fork cannot be delivered.
+		const partial = session.speculate({ tool: "bash", input: { command: "partial" } }, { after: mut.runID });
+		expect(await partial.completion).toMatchObject({ status: "rejected", reason: "process_provenance_indeterminate" });
+		expect(retiring?.aborted).toBe(false);
+		output.resolve();
+		await session.flush();
+		expect(retiring?.aborted).toBe(true);
 		const underMut = session.speculate({ tool: "bash", input: { command: "after-mut" } }, { after: mut.runID });
 		expect(await underMut.completion).toMatchObject({ status: "completed", output: "after-mut" });
 		expect(await session.execute({ tool: "bash", input: { command: "after-mut" } })).toMatchObject({ served: false, output: "native:after-mut" });

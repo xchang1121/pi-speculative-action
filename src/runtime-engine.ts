@@ -567,7 +567,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 	}
 	private fulfilled(entry: Entry<Output>) {
 		if (entry.outcome?.status === "failed") this.pool.delete(entry);
-		if (entry.parent || !this.running.has(entry)) return;
+		if (!this.running.has(entry)) return;
 		entry.fulfilled = true;
 		this.releaseUnreferenced(entry);
 	}
@@ -584,7 +584,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		if (this.hasActiveLeases(entry, retire)) return;
 		if (this.running.has(entry)) {
 			// The cache owns a fill while its version is usable. Losing a proposal only removes its lease.
-			if (retire || ((entry.fulfilled || entry.forkRetirement) && entry.processExitedAt === undefined) || !this.limits().maxEntries)
+			if (retire || ((entry.fulfilled || (entry.forkRetirement && !entry.outcome)) && entry.processExitedAt === undefined) || !this.limits().maxEntries)
 				entry.controller.abort(new ExecutionRetired());
 		} else if (candidateBranch(entry) && phase(entry) === "settled" && !this.isCacheRetained(entry))
 			this.remove(entry);
@@ -903,8 +903,8 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 									if (controller.signal.aborted) return;
 									if (entry.outcome?.status === "succeeded") return this.evictFromPool(entry);
 									if (entry.outcome) return;
-									// Only productions registered at the loss of the root receipt can extend its lifetime.
-									const outputs = entry.parent ? undefined : options?.pendingOutputs;
+									// Only producers already registered when this version fails can finish their outputs.
+									const outputs = options?.pendingOutputs;
 									if (!entry.fulfilled && outputs?.length) void Promise.allSettled(outputs).then(() => this.fulfilled(entry));
 									else entry.fulfilled = true;
 									if (entry.fulfilled || options?.transient) this.dropFromPool(entry);
@@ -1465,7 +1465,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			const delivered = () => {
 				// Demand is tied to producers seen by this lookup, never a later occupant of the same key.
 				if (key && !signal.aborted) for (const entry of skipped)
-					if (entry.key?.key === key.key) this.fulfilled(entry);
+					if (!entry.parent && entry.key?.key === key.key) this.fulfilled(entry);
 			};
 			while (!backend && key && this.limits().maxEntries) {
 				signal.throwIfAborted();

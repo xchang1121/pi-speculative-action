@@ -521,7 +521,6 @@ interface SessionWriter {
 	evidenceOrigins?: ReadonlyMap<string, string>;
 	observation?: ExecutionObservation;
 	ownershipReady?: Promise<void>;
-	production?: Promise<void>;
 	binding?: ProcessExecutionBinding;
 }
 function mergeObservedAccess(
@@ -681,7 +680,7 @@ interface ProcessSessionInput extends ProcessComputationInput {
 	readonly onStaleMetadata?: (target: string) => void;
 }
 // The reservation belongs to a computation, even if it never needs a process tree.
-function processComputation(input: ProcessComputationInput, publication: AbortSignal) {
+function processComputation(input: ProcessComputationInput, publication: AbortSignal, registry: ProcessHandoffRegistry<NativeProcessInvocation>) {
 	const notify = input.onConsumerRefs;
 	const onConsumerRefsHandler = (count: number, _waiting: number, boosted: number) => {
 		const priority = boosted > 0;
@@ -702,6 +701,7 @@ function processComputation(input: ProcessComputationInput, publication: AbortSi
 		adoptable: input.adoptable !== false,
 		scope: snapshotExecutionScope(input.scope),
 		ownWriters: [] as SessionWriter[],
+		retire: (): Promise<void>[] => registry.withdrawOwner(session.ownership, "independent"),
 		executionBindings: [] as ProcessExecutionBinding[],
 		computations: [] as TimelineDependency[],
 		incompleteReasons: new Set<string>(),
@@ -1681,15 +1681,10 @@ export class LinuxProcessReuseBackend {
 				: canAdopt ? await prepare() : undefined;
 			const prototype = canAdopt ? identity?.prototype : undefined;
 			const scheduling = canAdopt ? identity?.scheduling : undefined;
-			const pending = new Set<ProcessHandoff>();
-			const withdraw = (work?: ProcessHandoff) => {
-				if (work && pending.delete(work)) this.handoffs.withdraw(work);
-				return undefined;
-			};
-			const release = () => { for (const work of pending) withdraw(work); };
+			const ownership = new ProcessHandoffOwnership(undefined, nativeObs?.acceptOperationScope);
+			const release = () => { this.handoffs.withdrawOwner(ownership); };
 			lifetime.defer(release);
 			const pubGate = new AbortController();
-			const ownership = new ProcessHandoffOwnership(undefined, nativeObs?.acceptOperationScope);
 			const advance = async () => {
 				// Delivery demand can arrive while the completed trace is queued for publication.
 				pubGate.abort();
@@ -1708,7 +1703,6 @@ export class LinuxProcessReuseBackend {
 						});
 						if (acquired.kind === "work") {
 							top = acquired.work;
-							pending.add(top);
 							return;
 						}
 						if (acquired.kind !== "hit") return;
@@ -1772,12 +1766,10 @@ export class LinuxProcessReuseBackend {
 					const { weakKey: key, aliasKey, silentStderrKey } = processLookupKeys(current);
 					return { key, aliasKey, silentStderrKey };
 				};
-				const work = this.handoffs.begin(
+				return this.handoffs.begin(
 					"current" in image ? { commandKey, scope: actorScope, identify } : { key: processWeakKey(image), scope: actorScope },
 					{ executablePath: image.executablePath, ownership, commandKey, advance: notify },
 				);
-				pending.add(work);
-				return work;
 			};
 			top ??= prototype && register(prototype);
 			const mayIntercept =
@@ -1789,7 +1781,7 @@ export class LinuxProcessReuseBackend {
 			const maxRecordedChildren = speculativeConfig().processReuse.learnedLaunches;
 			let recordings = 0;
 			type Child = { source: ObservedImage; clock: HeldExecClock; work?: ProcessHandoff };
-			const recordedChildren = new BoundedRecencyMap<ObservedImage, Child>(maxRecordedChildren, entry => withdraw(entry.work));
+			const recordedChildren = new BoundedRecencyMap<ObservedImage, Child>(maxRecordedChildren, entry => this.handoffs.withdraw(entry.work));
 			const sealing = new RuntimeLifecycleLane();
 			lifetime.defer(() => sealing.dispose());
 			const since = proof.version();
@@ -1851,7 +1843,7 @@ export class LinuxProcessReuseBackend {
 						const { work, observation, effects, whole } = item;
 						const fail = (reason: string) => {
 							this.setError(undefined, `actor_${whole ? "command" : "child"}_unpublished:${reason}`, "tainted");
-							withdraw(work);
+							this.handoffs.withdraw(work);
 							return false;
 						};
 						if (effects.kind === "unproven") return fail([...observation.incompleteReasons, effects.reason].join(","));
@@ -1865,10 +1857,10 @@ export class LinuxProcessReuseBackend {
 					const prepare = async <T>(work: ProcessHandoff | undefined, tag: string, produce: () => Promise<T | undefined>) => {
 						await yieldToForeground();
 						try {
-							return (await produce()) ?? withdraw(work);
+							return (await produce()) ?? this.handoffs.withdraw(work);
 						} catch (error) {
 							this.setError(undefined, `actor_${tag}:${errorMessage(error)}`);
-							return withdraw(work);
+							return this.handoffs.withdraw(work);
 						}
 					};
 					const sealNative = async ({
@@ -1961,7 +1953,7 @@ export class LinuxProcessReuseBackend {
 								work: top, effects, whole: true, ephemeralPaths: wholeObserved.ephemeralPaths, replayed: wholeReplayed,
 							});
 						} else {
-							withdraw(top);
+							this.handoffs.withdraw(top);
 						}
 					}
 					const eligible = intervals.filter(admissible);
@@ -2008,7 +2000,7 @@ export class LinuxProcessReuseBackend {
 					} catch (error) {
 						this.setError(undefined, "actor_child:" + errorMessage(error));
 					} finally {
-						for (const child of ready) if (!recordedChildren.has(child.source)) withdraw(child.work);
+						for (const child of ready) if (!recordedChildren.has(child.source)) this.handoffs.withdraw(child.work);
 					}
 				}));
 			});
@@ -2046,7 +2038,7 @@ export class LinuxProcessReuseBackend {
 						return advance();
 					});
 					return (clock, learned) => {
-						if (!clock || replayed.has(pid)) return withdraw(work);
+						if (!clock || replayed.has(pid)) return this.handoffs.withdraw(work);
 						const entry = { source: child, clock, work };
 						if (requested) deliver(child, entry);
 						else recordedChildren.set(child, entry);
@@ -2168,7 +2160,7 @@ export class LinuxProcessReuseBackend {
 		const signal = request?.signal && input.signal ? AbortSignal.any([request.signal, input.signal])
 			: request?.signal ?? input.signal ?? this.store.signal;
 		signal.throwIfAborted();
-		const session = processComputation(input, this.publicationController.signal);
+		const session = processComputation(input, this.publicationController.signal, this.handoffs);
 		const { sourceRoot, scope } = session;
 		const projection = new ExecutionPathProjection({ sourceRoot, workspaceRoot: sourceRoot });
 		const { invocation } = input;
@@ -2393,9 +2385,8 @@ export class LinuxProcessReuseBackend {
 			};
 			const creation = new TimelineInterval(readyAt, performance.now());
 			const releasePendingOutlet = () => {
-				const pending = session.sealing.pendingOutlet;
+				this.handoffs.withdraw(session.sealing.pendingOutlet?.work);
 				session.sealing.pendingOutlet = undefined;
-				if (pending) this.handoffs.complete(pending.weakKey, pending.work);
 			};
 			const clearExecutionState = () => {
 				// Only evidence and the read view transfer to delivery.
@@ -2545,7 +2536,7 @@ export class LinuxProcessReuseBackend {
 		);
 		const readyAt = performance.now();
 		input.signal?.throwIfAborted();
-		const computation = prepared?.computation ?? processComputation(input, this.publicationController.signal);
+		const computation = prepared?.computation ?? processComputation(input, this.publicationController.signal, this.handoffs);
 		const { sourceRoot, sourceMounts } = computation;
 		if (
 			input.workspace.metadataMounts !== undefined &&
@@ -3274,7 +3265,6 @@ export class LinuxProcessReuseBackend {
 				const acquired = lookup;
 				if (acquired.kind !== "work") throw new Error("process work reservation failed");
 				this.add(session.task, outlet ? "wholeCommandMisses" : "misses");
-				let handoffOwned = true;
 				try {
 					TimelineInterval.group(preparation, session);
 					recordProcessDependency(session.task, ownedDependency(preparation), domain?.pid);
@@ -3579,7 +3569,7 @@ export class LinuxProcessReuseBackend {
 							if (!hit || stopped()) return false;
 							probeStopped = true;
 							if (!domain || outlet) markSessionUnadoptable(session.task, hit.reason, { transient: hit.transient });
-							this.handoffs.complete(weakKey, work);
+							this.handoffs.withdraw(work);
 							if (!domain && hit.reason.startsWith("trace:")) session.controller.abort();
 							return true;
 						};
@@ -3598,7 +3588,7 @@ export class LinuxProcessReuseBackend {
 							if (await probe()) return false;
 							if (!wait.signal.aborted && !stopped()) session.probes.watch(tail, probe);
 							return true;
-						});
+						}, domain ? "independent" : "enclosing");
 						if (!domain) session.onActorWait?.((signal) => {
 							if (!stopped() && !signal.aborted) session.probes.watch(tail, probe);
 						});
@@ -3617,7 +3607,6 @@ export class LinuxProcessReuseBackend {
 							order: ++sessionWriterSequence,
 							startedAt: Date.now(),
 							ownershipReady: ownershipSettled.promise,
-							production: domain ? work.completion : undefined,
 							...(domain ? { pid: domain.pid } : { trace: { kind: "traced", tail } }),
 						};
 						registerSessionWriter(session, writer);
@@ -3795,7 +3784,7 @@ export class LinuxProcessReuseBackend {
 								}
 								: observation;
 							if (structuralObservation.taints.some((taint) => !accepted.includes(taint)))
-								this.handoffs.complete(weakKey, work);
+								this.handoffs.withdraw(work);
 							const own = writer!;
 							const named = workspaceOperand([session.workspace.sandboxRoot, session.sourceRoot]);
 							const buildObservedMap = (observation: ExecutionObservation) => {
@@ -3952,7 +3941,6 @@ export class LinuxProcessReuseBackend {
 								) {
 									if (channel && observation.controlledSocketUsed) await channel.validate();
 									if (session.sealing.executions === 1 && !sealSignal.aborted) {
-										handoffOwned = false;
 										session.sealing.pendingOutlet = {
 											writer: own,
 											weakKey,
@@ -3969,7 +3957,7 @@ export class LinuxProcessReuseBackend {
 								}
 							} else if (earlyBlockingTaints.length || excludedWorkspaceWrite) {
 								// Only the enclosing transaction can attest this interval. Its trace retains all reads and writes.
-								this.handoffs.complete(weakKey, work);
+								this.handoffs.withdraw(work);
 								own.observation = ownObservation;
 								if ([own, ...descendants].some((w) => w.written?.length || w.external?.length))
 									session.workspace.processCoverage?.observeWrite();
@@ -4086,7 +4074,7 @@ export class LinuxProcessReuseBackend {
 									} else {
 										account(performance.now());
 										if (channel && observation.controlledSocketUsed) await channel.validate();
-										this.handoffs.complete(weakKey, work);
+										this.handoffs.withdraw(work);
 									}
 									if (!sealSignal.aborted) {
 										const { streams: _streams, imageSource: _imageSource, ...invocation } = request;
@@ -4131,7 +4119,6 @@ export class LinuxProcessReuseBackend {
 						this.setError(session.task, failureDetail(error), "bypasses");
 						return { kind: "bypass" };
 					} finally {
-						if (writer) writer.production = undefined;
 						resolveOwnership?.();
 						releaseRunning?.();
 						await activeProbe;
@@ -4166,7 +4153,7 @@ export class LinuxProcessReuseBackend {
 						}
 					}
 				} finally {
-					if (handoffOwned) this.handoffs.complete(weakKey, acquired.work);
+					if (session.sealing.pendingOutlet?.work !== acquired.work) this.handoffs.withdraw(acquired.work);
 				}
 			},
 			domain?.pid,
@@ -4176,7 +4163,7 @@ export class LinuxProcessReuseBackend {
 		let published = false;
 		for (const entry of entries) {
 			const { reservation, signal, input, task, whole } = entry;
-			const decline = () => { if (reservation) this.handoffs.complete(reservation.weakKey, reservation.work); };
+			const decline = () => this.handoffs.withdraw(reservation?.work);
 			if (signal.aborted) {
 				decline();
 				continue;
@@ -4310,7 +4297,7 @@ export class LinuxProcessReuseBackend {
 			}
 			return [...committedChanges, ...external.changes];
 		} finally {
-			if (pendingOutlet) this.handoffs.complete(pendingOutlet.weakKey, pendingOutlet.work);
+			this.handoffs.withdraw(pendingOutlet?.work);
 		}
 	}
 	private prepareReplay(
@@ -5066,10 +5053,8 @@ function markSessionUnadoptable(
 ): void {
 	session.incompleteReasons.add(reason);
 	if (session.adoptable) {
-		session.onUnadoptable?.(reason, {
-			get pendingOutputs() { return session.ownWriters.flatMap((writer) => writer.production ?? []); },
-			...(options?.transient ? { transient: true } : {}),
-		});
+		const pendingOutputs = session.retire();
+		session.onUnadoptable?.(reason, { pendingOutputs, ...options });
 	}
 }
 type LiveProbe = (snap?: TraceTail) => Promise<boolean>;
