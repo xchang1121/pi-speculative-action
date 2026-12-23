@@ -415,6 +415,9 @@ test("after reads private writes; only a proved Actor adoption exposes their eff
 	const inputs = resourceWorld();
 	const target = path.join(cwd, "A");
 	await writeFile(target, "before");
+	const delivery = gated();
+	const independent = { tool: "write", input: { path: "B", content: "changed" } };
+	await writeFile(path.join(cwd, "B"), "original");
 	const released: string[] = [];
 	const parents: (string | undefined)[] = [];
 	const write = { tool: "write", input: { path: "A", content: "after" } };
@@ -426,7 +429,11 @@ test("after reads private writes; only a proved Actor adoption exposes their eff
 		route: async (call, _key, _signal, parent) => call.tool === "write" || parent
 			? { ...exclusive, backend: branches.id, acceptsCheckpoint: (checkpoint) => branches.speculation.acceptsCheckpoint!(checkpoint, cwd) }
 			: { ...shared, backend: inputs.id },
-		authorize: async () => ({ ok: true }),
+		effect: key => PI_ACTION_SEMANTICS.effect(key),
+		authorize: async (call, _key, _route, _signal, recheck) => {
+			if (recheck && call === independent) delivery.release();
+			return { ok: true };
+		},
 		fork: async (call, action, route, runID, signal, resources, parent) => {
 			parents.push(parent?.checkpoint?.id);
 			const world = route.backend === branches.id ? branches : inputs;
@@ -434,6 +441,7 @@ test("after reads private writes; only a proved Actor adoption exposes their eff
 				...resources, action, cwd, callID: runID, signal, parentCheckpoint: parent?.checkpoint,
 				tool: call.tool === "read" ? readTool : writeTool, toolName: call.tool, args: call.input,
 			});
+			if (call === independent) await delivery.wait();
 			return { ...branch, dispose: async () => { released.push(runID); await branch.dispose(); } };
 		},
 		capture: async () => undefined,
@@ -479,6 +487,19 @@ test("after reads private writes; only a proved Actor adoption exposes their eff
 		session.release(afterE2.runID);
 		expect(await session.execute(read("A"))).toMatchObject({ served: true, output: content("v3") });
 		expect(await readFile(target, "utf8")).toBe("v3");
+		// An exact child with its own live base is deliverable even if its parent is still pending.
+		const pendingParent = session.speculate({ tool: "write", input: { path: "A", content: "pending" } });
+		const other = session.speculate(independent, { after: pendingParent.runID });
+		try {
+			await delivery.entered;
+			expect(await session.execute(independent)).toMatchObject({ served: true, producerRunID: other.runID });
+			expect(await readFile(path.join(cwd, "B"), "utf8")).toBe("changed");
+			expect(await readFile(target, "utf8")).toBe("v3");
+		} finally {
+			delivery.release();
+			session.release(other.runID);
+			session.release(pendingParent.runID);
+		}
 		await link(target, path.join(cwd, "A-alias"));
 		const linked = session.speculate({ tool: "write", input: { path: "A", content: "v4" } });
 		expect(await linked.completion).toMatchObject({ status: "completed" });

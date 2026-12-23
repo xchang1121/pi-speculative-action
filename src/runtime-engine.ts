@@ -1010,11 +1010,9 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			if (skipped?.has(entry) || (delivery && candidateBranch(entry)?.servedTo)) continue;
 			if (entry.outcome?.status === "failed") continue;
 			if (phase(entry) === "adopted" && entry.route.reuse === "exclusive_branch") continue;
-			if (entry.parent !== parent) {
-				// A fork inherits the full checkpoint. Only direct delivery can consume a separately proven delta.
-				if (!delivery || parent || match.kind !== "exact" || entry.route.reuse !== "exclusive_branch" ||
-					candidateBranch(entry)?.commitBase !== "live") continue;
-			}
+			// Forking consumes the full checkpoint. A direct exact delivery needs only its own proved delta.
+			const inherited = entry.parent !== parent;
+			if (inherited && (!delivery || parent || match.kind !== "exact" || entry.route.reuse !== "exclusive_branch")) continue;
 			if (parent && match.kind === "inputs") continue;
 			if (match.kind === "inputs" && effect !== undefined && effect !== "observation") continue;
 			const rebuild = missing && candidateBranch(entry)?.reconstructionScope === "current_action";
@@ -1133,6 +1131,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					continue;
 				}
 				const execution = waiting.value;
+				if (inherited && execution.output.commitBase !== "live" && (entry.parent || entry.forkRetirement)) continue;
 				if (ceiling !== undefined) {
 					const elapsedMs =
 						entry.processExitedAt !== undefined && entry.processStartedAt !== undefined
