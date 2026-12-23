@@ -939,21 +939,12 @@ function assembleAgentExecutionHost(
 				},
 				native: async (call, action, signal, resources, dependencies) => {
 					const state = calls.get(call)!;
-					// Once delivery falls through to execution it owns this occurrence. Already admitted work is unaffected.
-					const { occurrence } = state;
-					occurrence?.admit.abort();
-					const horizon = turns.get(state.turnID)?.sequence ?? decision;
+					state.occurrence?.admit.abort();
 					const onLaunched = action && local ? () => {
 						if (signal.aborted) return;
-						if (occurrence?.runID) {
-							local.fulfill(occurrence.runID, action);
-							occurrence.runID = undefined;
-						}
-						// A root whose last predicted use is starting has spent its demand. Keep the receipt for attribution.
-						for (const [id, p] of predictions) {
-							if (p.delivery || p.after || p.lastDecision > horizon || p.key.key !== action.key || p.state.kind !== "running") continue;
-							if (local.fulfill(id, action)) p.delivery = call;
-						}
+						if (state.occurrence?.runID) local.fulfill(state.occurrence.runID, action);
+						const horizon = turns.get(state.turnID)?.sequence ?? decision;
+						for (const p of predictions.values()) consume(p, action, call, horizon);
 					} : undefined;
 					const { tool, turnID, binding, executor } = state;
 					const scope = { sessionID, turnID, callID: call.id };
@@ -1132,6 +1123,11 @@ function assembleAgentExecutionHost(
 			try { await session.release(id); } catch (error) { releaseFailure ??= error; }
 		})());
 	};
+	// A physical launch or a cache delivery can spend the last demand. Keep the receipt for attribution.
+	const consume = (p: NonNullable<ReturnType<typeof predictions.get>>, action: ActionKey, call: ExecutionCall, horizon: number) => {
+		if (!p.delivery && !p.after && p.lastDecision <= horizon && p.state.kind === "running" && p.key.key === action.key &&
+			local?.fulfill(p.identity.id, action)) p.delivery = call;
+	};
 	const settlePrediction = (
 		id: string,
 		p: NonNullable<ReturnType<typeof predictions.get>>,
@@ -1142,7 +1138,7 @@ function assembleAgentExecutionHost(
 		predictions.delete(id);
 		const ownerTurn = retiringTurn ?? turns.get(p.turnID)?.turn;
 		if (!ownerTurn || ownerTurn.signal.aborted || (settlement.observation === "observed" &&
-			settlement.match.matched && settlement.match.relation.kind === "exact" && !p.after && p.lastDecision <= decision))
+			settlement.match.matched && settlement.match.relation.kind === "exact" && !p.after && p.lastDecision <= (settlement.actorAction.decisionSequence ?? decision)))
 			withdraw(id);
 		else if (p.lastDecision > p.startDecision)
 			ownerTurn.signal.addEventListener("abort", () => withdraw(id), { once: true });
@@ -1550,7 +1546,7 @@ function assembleAgentExecutionHost(
 				const identity = {
 					id: input.id ?? "actor-" + (sequence + 1),
 					sequence: ++sequence,
-					decisionSequence: decision,
+					decisionSequence: activeTurn?.sequence ?? decision,
 					turnID,
 				};
 				const call: ExecutionCall = { tool: input.tool, input: asRecord(args) ?? {}, id: identity.id };
@@ -1600,8 +1596,8 @@ function assembleAgentExecutionHost(
 					}
 				}
 				const result = executed!;
-				if (!result.served && occurrence?.runID && occurrence.admit.signal.aborted && action && !signal?.aborted)
-					local?.fulfill(occurrence.runID, action);
+				occurrence?.admit.abort();
+				if (occurrence?.runID && action && !signal?.aborted) local?.fulfill(occurrence.runID, action);
 				const durationMs = result.toolExecution.completedAt - result.toolExecution.startedAt;
 				const roots = [{ computation: result.toolExecution, reused: result.reusedInterval ?? result.served }];
 				const computation = timeline.recordCall(roots, issued, performance.now());
@@ -1614,18 +1610,11 @@ function assembleAgentExecutionHost(
 					kind: result.reuseKind ?? "exact",
 					distance: result.reuseKind === "inputs" ? 1 : 0,
 				} as const;
-				if (result.served)
-					await Promise.all(
-						[...predictions.values()].map((p) =>
-							p.state.kind === "running"
-								? Promise.race([p.state.settled, Promise.resolve().then(() => undefined)])
-								: undefined,
-						),
-					);
 				for (const [id, p] of predictions) {
 					if (p.delivery && p.delivery !== call) continue;
 					const relation = action && actionKeyMatch(p.key, action);
 					if (relation) matched.push(p.identity);
+					if (relation && !signal?.aborted) consume(p, action, call, identity.decisionSequence);
 					const credit = () => {
 						const producer = p.state.kind === "completed" ? p.state.producerRunID : id;
 						const served = (result.served && (producer === result.producerRunID ||
@@ -1651,7 +1640,7 @@ function assembleAgentExecutionHost(
 					};
 					if (
 						result.served && result.producerRunID && relation &&
-						!p.after && p.state.kind === "running" && id !== result.producerRunID
+						!p.delivery && !p.after && p.state.kind === "running" && id !== result.producerRunID
 					) {
 						// Reserve this observation while the equivalent root handle confirms its physical producer.
 						predictions.delete(id);
@@ -1662,7 +1651,7 @@ function assembleAgentExecutionHost(
 					activeTurn.lastActor = identity;
 					const observation = canonicalToolObservation(result.output, action);
 					activeTurn.actualObservations[ordinal] = [action?.key ?? call.tool, observation.key];
-					if (action && occurrence?.admit.signal.aborted) {
+					if (action && occurrence) {
 						const { result: { content }, isError } = result.output;
 						occurrence.observed.resolve({ key: action.key, observation, output: { result: { content, details: undefined }, isError } });
 					}

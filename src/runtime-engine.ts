@@ -415,6 +415,7 @@ interface Handle<Output> {
 	released: boolean;
 	detached?: boolean;
 	settled?: boolean;
+	requestKey?: string;
 	entry?: Entry<Output>;
 	completion: Promise<RunCompletion<Output>>;
 	detach?: () => void;
@@ -571,13 +572,14 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		entry.fulfilled = true;
 		this.releaseUnreferenced(entry);
 	}
-	/** A subscription owns its choice from the first lookup pin through publication. */
+	/** A root owns admission before lookup, then a lease on the selected version. */
 	fulfill(id: string, key: ActionKey) {
 		const handle = this.handles.get(id);
 		const entry = handle?.entry;
-		if (!entry || handle.released || entry.parent || entry.key?.key !== key.key) return false;
+		if (!handle || handle.released || entry?.outcome || entry?.parent ||
+			(entry ? entry.key?.key : handle.requestKey) !== key.key) return false;
 		this.release(id);
-		this.fulfilled(entry);
+		if (entry) this.fulfilled(entry);
 		return true;
 	}
 	private releaseUnreferenced(entry: Entry<Output>, retire = false) {
@@ -1284,6 +1286,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					const key = await this.hooks.key(call, false);
 					admission.throwIfAborted();
 					if (!key) return { status: "rejected", reason: "action_not_keyable" };
+					if (!parent) handle.requestKey = key.key;
 					let base: Entry<Output> | undefined;
 					if (parent) {
 						if (!parent.settled && !this.reclaimCapacity(options.detached, false))

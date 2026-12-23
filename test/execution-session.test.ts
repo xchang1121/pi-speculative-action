@@ -554,11 +554,12 @@ test("after reads private writes; only a proved Actor adoption exposes their eff
 });
 
 test("releasing caller handles withdraws caller wait without aborting independent in-flight cache fills", async () => {
-	const gates = { old: gated(), shared: gated(), fresh: gated() };
+	const gates = { old: gated(), shared: gated(), fresh: gated(), opening: gated() };
+	const keyFor = (command: string) => PI_ACTION_SEMANTICS.buildKey("bash", { command }, process.cwd(), "m", { fingerprint: exclusive.fingerprint })!;
 	const session = new LocalExecutionSession<string>({
 		settings: () => ({ maxConcurrentActions: 4, resourceCacheMaxEntries: 16, resourceCacheMaxBytes: 1 << 20 }),
-		key: async (c) => PI_ACTION_SEMANTICS.buildKey(c.tool, c.input, process.cwd(), "m", { fingerprint: exclusive.fingerprint }),
-		route: async () => exclusive,
+		key: async (c) => keyFor(String(c.input.command)),
+		route: async (call) => call.input.command === "opening" ? gates.opening.wait().then(() => exclusive) : exclusive,
 		authorize: async () => ({ ok: true }),
 		capture: async () => undefined,
 		native: async (c) => String(c.input.command),
@@ -578,7 +579,13 @@ test("releasing caller handles withdraws caller wait without aborting independen
 		const waiting = session.speculate({ tool: "bash", input: { command: "shared" } });
 		await new Promise((resolve) => setImmediate(resolve));
 		session.release(rOld.runID);
-		const key = PI_ACTION_SEMANTICS.buildKey("bash", { command: "shared" }, process.cwd(), "m", { fingerprint: exclusive.fingerprint })!;
+		const key = keyFor("shared");
+		const opening = session.speculate({ tool: "bash", input: { command: "opening" } });
+		await gates.opening.entered;
+		expect(session.fulfill(opening.runID, key)).toBe(false);
+		expect(session.fulfill(opening.runID, keyFor("opening"))).toBe(true);
+		gates.opening.release();
+		expect(await opening.completion).toMatchObject({ status: "cancelled" });
 		expect(session.fulfill(rFresh.runID, key)).toBe(false);
 		expect(session.fulfill(waiting.runID, key)).toBe(true);
 		expect(session.fulfill(rShared.runID, key)).toBe(true);
@@ -586,10 +593,9 @@ test("releasing caller handles withdraws caller wait without aborting independen
 		expect(await waiting.completion).toMatchObject({ status: "cancelled" });
 		expect(await rOld.completion).toMatchObject({ status: "cancelled" });
 		expect(await rShared.completion).toMatchObject({ status: "cancelled" });
-		gates.old.release();
-		gates.shared.release();
-		gates.fresh.release();
+		for (const gate of Object.values(gates)) gate.release();
 		expect(await rCoOwner.completion).toMatchObject({ status: "completed", output: "shared" });
+		expect(session.fulfill(rCoOwner.runID, key)).toBe(false);
 		expect(await rFresh.completion).toMatchObject({ status: "completed", output: "fresh" });
 		await session.flush();
 		expect(await session.execute({ tool: "bash", input: { command: "old" } })).toMatchObject({ served: true, output: "old" });
