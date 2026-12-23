@@ -694,6 +694,20 @@ export class ArtifactReadView implements VerifiedArtifactClosure {
 			let snapshot: FileHandle | undefined;
 			const maxCacheBytes = Math.min(Math.floor(this.limits.maxStoredBytes / 2), this.limits.maxReadBytes);
 			const maxCacheDescriptors = Math.floor(this.limits.maxOpenChunks / 2);
+			const commitAndRemember = (
+				value: { readonly object?: FilesystemObjectLease; readonly image?: Buffer; readonly inMemory?: true },
+				stat: BigIntStats | undefined,
+				takenAtMs: number,
+				pathOnDisk: string | undefined,
+			) => {
+				const committed = this.commitValue(reference, value);
+				if (committed) {
+					handle = undefined;
+					if (stat && pathOnDisk)
+						this.cas.rememberCached(committed, stat, takenAtMs, pathOnDisk, maxCacheBytes, maxCacheDescriptors);
+				}
+				return true;
+			};
 			try {
 				if (process.platform === "linux" && !supplied && pin && reference.size <= artifactBlockBytes()) {
 					const artifactPath = this.cas.artifactPath(reference.digest);
@@ -712,22 +726,18 @@ export class ArtifactReadView implements VerifiedArtifactClosure {
 					const sealed = await createSealedArtifactImage(fast.bytes);
 					handle = sealed.handle;
 					signal?.throwIfAborted();
-					const object = new FilesystemObjectLease(handle, sealed.stat, true);
-					const committed = this.commitValue(reference, { object, inMemory: true });
-					if (committed) {
-						handle = undefined;
-						if (fast.stat)
-							this.cas.rememberCached(committed, fast.stat, takenAtMs, artifactPath, maxCacheBytes, maxCacheDescriptors);
-					}
-					return true;
+					return commitAndRemember(
+						{ object: new FilesystemObjectLease(handle, sealed.stat, true), inMemory: true },
+						fast.stat, takenAtMs, artifactPath,
+					);
 				}
 				const artifactPath = !supplied ? this.cas.artifactPath(reference.digest) : undefined;
 				const takenAtMs = Date.now();
 				let diskStat: BigIntStats | undefined;
 				let image =
-					supplied && "bytes" in supplied
+					supplied
 						? Buffer.from(supplied.bytes)
-						: !supplied && !pin
+						: !pin
 							? await withFilesystemReadView(undefined, async (view) => {
 									diskStat = await view.stat(artifactPath!, true).catch(() => undefined);
 									return readOptional(artifactPath!, reference.size, signal);
@@ -779,13 +789,10 @@ export class ArtifactReadView implements VerifiedArtifactClosure {
 				const handleStat = handle && (await handle.stat({ bigint: true }));
 				signal?.throwIfAborted();
 				const object = handle && new FilesystemObjectLease(handle, handleStat!, true);
-				const committed = this.commitValue(reference, { object, image, ...(inMemory ? { inMemory: true } : {}) });
-				if (committed) {
-					handle = undefined;
-					if (!supplied && diskStat && artifactPath)
-						this.cas.rememberCached(committed, diskStat, takenAtMs, artifactPath, maxCacheBytes, maxCacheDescriptors);
-				}
-				return true;
+				return commitAndRemember(
+					{ object, image, ...(inMemory ? { inMemory: true } : {}) },
+					!supplied ? diskStat : undefined, takenAtMs, artifactPath,
+				);
 			} finally {
 				if (pin) this.pendingDescriptors--;
 				try {
@@ -1105,15 +1112,33 @@ export class ProvenanceCertificateStore {
 		if (cached)
 			return cached.maxManifestChunks <= speculativeConfig().filesystem.maxManifestChunks ? cached.cert : undefined;
 		digestHex(id);
-		const value = (await this.query("SELECT value FROM certificates WHERE id = ?", [id], signal))[0]?.value;
-		if (value === undefined) return undefined;
-		const raw = parseJsonSafe(value);
-		const bundleId = extractRawBundleId(raw);
-		const bundles = bundleId ? await this.loadDependencyBundles([bundleId], signal) : EMPTY_BUNDLE_MAP;
-		const decoded = this.decodeParsedCertificate(raw, bundles);
-		if (decoded?.cert.id !== id) throw new Error(`record integrity check failed for ${id}`);
-		this.cacheDecodedCertificate(decoded.cert, typeof value === "string" ? value.length : serializedCertificateJson(decoded.cert).length);
-		return decoded.cert;
+		const rows = await this.query("SELECT id, value FROM certificates WHERE id = ?", [id], signal);
+		if (!rows.length) return undefined;
+		const hydrated = (await this.hydrateCertificateRows(rows, signal)).get(id);
+		if (!hydrated) throw new Error(`record integrity check failed for ${id}`);
+		this.cacheDecodedCertificate(hydrated.cert, hydrated.bytes);
+		return hydrated.cert;
+	}
+	private async hydrateCertificateRows(
+		rows: readonly Record<string, SQLOutputValue>[],
+		signal?: AbortSignal,
+	): Promise<Map<Sha256Digest, { readonly cert: ProcessProvenanceCertificate; readonly bytes: number }>> {
+		const out = new Map<Sha256Digest, { readonly cert: ProcessProvenanceCertificate; readonly bytes: number }>();
+		const parsedRows: Array<{ readonly id: Sha256Digest; readonly raw: unknown; readonly bytes: number }> = [];
+		const bundleIds: Sha256Digest[] = [];
+		for (const row of rows) {
+			if (typeof row.id !== "string" || typeof row.value !== "string") continue;
+			const raw = parseJsonSafe(row.value);
+			const bundleId = extractRawBundleId(raw);
+			if (bundleId) bundleIds.push(bundleId);
+			parsedRows.push({ id: row.id as Sha256Digest, raw, bytes: row.value.length });
+		}
+		const bundles = bundleIds.length ? await this.loadDependencyBundles(bundleIds, signal) : EMPTY_BUNDLE_MAP;
+		for (const { id, raw, bytes } of parsedRows) {
+			const decoded = this.decodeParsedCertificate(raw, bundles);
+			if (decoded?.cert.id === id) out.set(id, { cert: decoded.cert, bytes });
+		}
+		return out;
 	}
 	private async queryValuesByIds(
 		table: "certificates" | "dependency_sets",
@@ -1601,27 +1626,8 @@ export class ProvenanceCertificateStore {
 			[weakKey, executablePath],
 			signal,
 		);
-		const loadValueBatch = async (
-			ids: readonly Sha256Digest[],
-		): Promise<Map<Sha256Digest, { readonly cert: ProcessProvenanceCertificate; readonly bytes: number }>> => {
-			const out = new Map<Sha256Digest, { readonly cert: ProcessProvenanceCertificate; readonly bytes: number }>();
-			const rows = await this.queryValuesByIds("certificates", ids, signal);
-			const parsedRows: Array<{ readonly id: Sha256Digest; readonly raw: unknown; readonly bytes: number }> = [];
-			const bundleIds: Sha256Digest[] = [];
-			for (const row of rows) {
-				if (typeof row.id !== "string" || typeof row.value !== "string") continue;
-				const raw = parseJsonSafe(row.value);
-				const bundleId = extractRawBundleId(raw);
-				if (bundleId) bundleIds.push(bundleId);
-				parsedRows.push({ id: row.id as Sha256Digest, raw, bytes: row.value.length });
-			}
-			const bundles = bundleIds.length ? await this.loadDependencyBundles(bundleIds, signal) : EMPTY_BUNDLE_MAP;
-			for (const { id, raw, bytes } of parsedRows) {
-				const decoded = this.decodeParsedCertificate(raw, bundles);
-				if (decoded?.cert.id === id) out.set(id, { cert: decoded.cert, bytes });
-			}
-			return out;
-		};
+		const loadValueBatch = async (ids: readonly Sha256Digest[]) =>
+			this.hydrateCertificateRows(await this.queryValuesByIds("certificates", ids, signal), signal);
 		for (let idx = 0; idx < idRows.length; ) {
 			signal?.throwIfAborted();
 			this.signal.throwIfAborted();
@@ -2601,18 +2607,19 @@ async function publishImmutable(
 		`.${path.basename(target)}.${process.pid}.${randomUUID()}.tmp`,
 	);
 	ensureImmutableDir(dir, reservedRoot);
-	if (process.platform === "linux" && bytes.byteLength <= artifactBlockBytes()) {
-		const openTemp = () => openSync(temporary, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o666);
-		let fd: number;
+	const retryDir = <T>(openTemp: () => T): T => {
 		try {
-			fd = openTemp();
+			return openTemp();
 		} catch (error) {
 			if (!missing(error)) throw error;
 			ensuredImmutableDirs.delete(cacheKey);
 			ensureImmutableDir(dir, reservedRoot);
-			fd = openTemp();
+			return openTemp();
 		}
-		let renamed = false;
+	};
+	let renamed = false;
+	if (process.platform === "linux" && bytes.byteLength <= artifactBlockBytes()) {
+		const fd = retryDir(() => openSync(temporary, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o666));
 		try {
 			try {
 				for (let offset = 0; offset < bytes.byteLength; ) {
@@ -2627,13 +2634,7 @@ async function publishImmutable(
 			renamed = true;
 			return true;
 		} finally {
-			if (!renamed) {
-				try {
-					unlinkSync(temporary);
-				} catch (error) {
-					if (!missing(error)) throw error;
-				}
-			}
+			if (!renamed) try { unlinkSync(temporary); } catch (error) { if (!missing(error)) throw error; }
 		}
 	}
 	// Exclusive creation grants cleanup ownership; an existing temporary belongs to another publisher.
@@ -2646,13 +2647,8 @@ async function publishImmutable(
 		ensureImmutableDir(dir, reservedRoot);
 		file = await open(temporary, "wx");
 	}
-	let renamed = false;
 	try {
-		try {
-			await writeFile(file, bytes);
-		} finally {
-			await file.close();
-		}
+		try { await writeFile(file, bytes); } finally { await file.close(); }
 		await rename(temporary, target);
 		renamed = true;
 		return true;
