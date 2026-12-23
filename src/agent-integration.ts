@@ -12,7 +12,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import { rm } from "node:fs/promises";
 import path from "node:path";
-import type { ActionEffect, ActionKey, ActionSemanticsRegistry } from "./action-semantics.ts";
+import type { ActionKey, ActionSemanticsRegistry } from "./action-semantics.ts";
 import { actionKeyMatch, buildActionKey, PI_ACTION_SEMANTICS } from "./action-semantics.ts";
 import type { AgentExecutionWorld, SpeculativeToolExecutionContext } from "./agent-execution-world.ts";
 import { createResourceSnapshotExecutionWorld } from "./agent-execution-world.ts";
@@ -507,6 +507,10 @@ function assembleAgentExecutionHost(
 ): SpeculativeActionHost {
 	const acceptOperationScope = (scope: ExecutionScope) => scope.sessionID === sessionID;
 	const actionSemantics = options.actionSemantics ?? PI_ACTION_SEMANTICS;
+	const mayWrite = (tool: string) => {
+		const effect = actionSemantics.effect(tool);
+		return effect === undefined || effect === "workspace_mutation";
+	};
 	let inputMaxBytes = speculativeConfig().runtime.resourceCacheMaxBytes;
 	const executionWorlds = options.executionSession ? [] : [...new Set(options.executionWorlds ?? [])];
 	if (
@@ -1210,7 +1214,7 @@ function assembleAgentExecutionHost(
 				const call: ExecutionCall = { tool: tool.name, input: asRecord(args) ?? {}, id: prediction.id };
 				calls.set(call, { tool, turnID, binding, prediction, rejections: [] });
 				const effect = actionSemantics.effect(key) ?? "unbounded";
-				const after = effect !== "observation" ? (opts.previousWrite ?? opts.after) : opts.after;
+				const { after } = opts;
 				const runSignal = combineSignals(crossTurn ? lifetime : signal, opts.signal);
 				const occurrence = after ? undefined : opts.occurrence;
 				const run = measured(call, () => session.speculate(call, { after, signal: runSignal, admitSignal: occurrence?.admit.signal }));
@@ -1285,47 +1289,22 @@ function assembleAgentExecutionHost(
 				};
 			},
 			branch(opts = {}) {
-				const writeMode = opts.writeMode ?? "non_observation";
-				const chainReads = opts.chainReads ?? false;
-				const matchesWrite = (effect: ActionEffect) =>
-					writeMode === "mutation" ? effect === "workspace_mutation" : effect !== "observation";
-				const create = (
-					initialWrite: Promise<string | undefined>,
-					branchSignal?: AbortSignal,
-				): ProposalBranch => {
-					let writeGate = initialWrite;
-					return {
-						signal: branchSignal,
-						fork(forkOpts = {}) {
-							return create(writeGate, combineSignals(branchSignal, forkOpts.signal));
-						},
-						issue(prediction, callOpts = {}) {
-							const defEffect = actionSemantics.definition(prediction.tool)?.effect;
-							const mightWrite = defEffect === undefined || matchesWrite(defEffect);
-							const priorWrite = writeGate;
-							const nextWrite = mightWrite ? Promise.withResolvers<string | undefined>() : undefined;
-							if (nextWrite) writeGate = nextWrite.promise;
-							return (async () => {
-								let prevWrite: string | undefined;
-								let issued: GeneratedCall | undefined;
-								try {
-									prevWrite = mightWrite || chainReads ? await priorWrite : undefined;
-									const after = chainReads ? (prevWrite ?? opts.after) : opts.after;
-									const sig = combineSignals(branchSignal, callOpts.signal);
-									if (sig?.aborted) return undefined;
-									return (issued = await turn.issue(prediction, {
-										occurrence: callOpts.occurrence,
-										after,
-										previousWrite: prevWrite,
-										signal: sig,
-									}));
-								} finally {
-									nextWrite?.resolve(issued && matchesWrite(issued.effect) ? issued.run.runID : prevWrite);
-								}
-							})();
-						},
-					};
-				};
+				// Only a declared mutation advances the predicted workspace. Forks keep the prefix they received.
+				const create = (version: Promise<string | undefined>, signal?: AbortSignal): ProposalBranch => ({
+					signal,
+					fork: (own) => create(version, combineSignals(signal, own?.signal)),
+					issue(prediction, own) {
+						const prior = version;
+						const request = prior.then((after) => turn.issue(prediction, {
+							occurrence: own?.occurrence, signal: combineSignals(signal, own?.signal), after: after ?? opts.after,
+						}));
+						if (mayWrite(prediction.tool)) version = request.then(
+							(call) => call?.effect === "workspace_mutation" ? call.run.runID : prior,
+							() => prior,
+						);
+						return request;
+					},
+				});
 				return create(Promise.resolve(undefined), opts.signal);
 			},
 			batch(source, members, options = {}) {
@@ -1494,8 +1473,7 @@ function assembleAgentExecutionHost(
 			const signature = input.id !== undefined ? stableValueHash([input.tool, input.args]) : undefined;
 			const prior = state.previews.get(id);
 			if (prior && !prior.signal.aborted && prior.input === signature) return (await prior.issued)?.run;
-			const effect = actionSemantics.definition(input.tool)?.effect;
-			const writes = effect === undefined || effect === "workspace_mutation";
+			const writes = mayWrite(input.tool);
 			// Call order fixes each predecessor. Only a write changes the version its successors see.
 			let predecessor: ProposalBranch | undefined;
 			let replacing = false;
@@ -1509,7 +1487,7 @@ function assembleAgentExecutionHost(
 			const own = combineSignals(controller.signal, signal);
 			const branch = predecessor
 				? predecessor.fork({ signal: own })
-				: state.turn.branch({ chainReads: true, writeMode: "mutation", signal: own });
+				: state.turn.branch({ signal: own });
 			const occurrence = input.id === undefined ? undefined : callOccurrence(input.id);
 			const issued = branch.issue({
 				source: "actor_preview",

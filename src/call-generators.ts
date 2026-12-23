@@ -164,12 +164,10 @@ export interface GeneratorTurn extends RuntimeTurnContext<AgentStartInput, Agent
 	readonly continuationSignal?: AbortSignal;
 	issue(
 		prediction: Prediction,
-		options?: IssueOptions & { after?: string; previousWrite?: string },
+		options?: IssueOptions & { after?: string },
 	): Promise<GeneratedCall | undefined>;
 	branch(options?: {
 		readonly after?: string;
-		readonly chainReads?: boolean;
-		readonly writeMode?: "non_observation" | "mutation";
 		readonly signal?: AbortSignal;
 	}): ProposalBranch;
 	batch(source: string, calls: readonly BatchMember[], options?: BatchOptions): void;

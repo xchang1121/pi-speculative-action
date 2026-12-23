@@ -135,7 +135,7 @@ export class ActorForkPlanSource {
 						if (batch.probeAttempt !== undefined && attempt < latestAttempt) continue;
 						const scope = scopeFor(attempt);
 						const branchName = batch.branch ?? "primary";
-						const stream = () => proposalStream(turn.branch({ chainReads: true, signal: scope.signal }), issueCall);
+						const stream = () => proposalStream(turn.branch({ signal: scope.signal }), issueCall);
 						let state = scope.streams.get(branchName);
 						if (batch.streaming) {
 							if (!state) {
