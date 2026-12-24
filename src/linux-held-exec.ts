@@ -38,12 +38,15 @@ const PI_CHANGE_QUERY_ENTRY = 8n;
 const FNV1A64_MASK = 0xffffffffffffffffn;
 const FNV1A64_OFFSET = 0xcbf29ce484222325n;
 const FNV1A64_PRIME = 0x100000001b3n;
+function fnv1a64(bytes: Uint8Array): bigint {
+	let hash = FNV1A64_OFFSET;
+	for (let i = 0; i < bytes.length; i++) hash = ((hash ^ BigInt(bytes[i]!)) * FNV1A64_PRIME) & FNV1A64_MASK;
+	return hash;
+}
 export function entryNameHash64(name: string): bigint | undefined {
 	const bytes = Buffer.from(name, "utf8");
 	if (!bytes.length || bytes.length > 255) return undefined;
-	let hash = FNV1A64_OFFSET;
-	for (let i = 0; i < bytes.length; i++) hash = ((hash ^ BigInt(bytes[i]!)) * FNV1A64_PRIME) & FNV1A64_MASK;
-	return hash & ~0xfn;
+	return fnv1a64(bytes) & ~0xfn;
 }
 export interface DomainChangeQuery {
 	readonly dev: bigint;
@@ -1283,18 +1286,8 @@ interface WireRequest {
 }
 const HELD_FILTER_BYTES = 65536;
 const HELD_FILTER_HEADER = 24;
-const FNV1A_64_OFFSET = 0xcbf29ce484222325n;
-const FNV1A_64_PRIME = 0x100000001b3n;
-const U64_MASK = 0xffffffffffffffffn;
 const SHA256_PREFIX = "sha256:";
 
-function fnv1a64(bytes: Uint8Array): bigint {
-	let hash = FNV1A_64_OFFSET;
-	for (let i = 0; i < bytes.length; i++) {
-		hash = ((hash ^ BigInt(bytes[i]!)) * FNV1A_64_PRIME) & U64_MASK;
-	}
-	return hash;
-}
 function commandKeyTag(commandKey: string): bigint | undefined {
 	const sep = commandKey.indexOf("\0");
 	if (sep <= 0) return undefined;
@@ -1303,7 +1296,7 @@ function commandKeyTag(commandKey: string): bigint | undefined {
 	const prefixHex = digest.slice(SHA256_PREFIX.length, SHA256_PREFIX.length + 16);
 	if (!/^[0-9a-f]{16}$/i.test(prefixHex)) return undefined;
 	const exe = commandKey.slice(0, sep);
-	return (fnv1a64(Buffer.from(exe, "utf8")) ^ BigInt(`0x${prefixHex}`)) & U64_MASK;
+	return (fnv1a64(Buffer.from(exe, "utf8")) ^ BigInt(`0x${prefixHex}`)) & FNV1A64_MASK;
 }
 
 /** A two-phase held-exec transport: arm the exit stub before committing reusable effects. */
@@ -1820,15 +1813,8 @@ function finishInspectHeldExec(
 	const root = `/proc/${pid}`;
 	const cwd = prefetched?.cwd ?? readlinkSync(`${root}/cwd`);
 	const argv = prefetched?.argv ? [...prefetched.argv] : decodeNullFields(readFileSync(`${root}/cmdline`));
-	const environmentBytes = readFileSync(`${root}/environ`);
 	if (!argv.length) throw new Error("held process argv is empty");
-	const environment: Record<string, string> = Object.create(null);
-	for (const entry of decodeNullFields(environmentBytes)) {
-		const separator = entry.indexOf("=");
-		if (separator < 1 || Object.hasOwn(environment, entry.slice(0, separator)))
-			throw new Error("held process environment is not canonical");
-		environment[entry.slice(0, separator)] = entry.slice(separator + 1);
-	}
+	const environment = parseCanonicalEnvironment(readFileSync(`${root}/environ`));
 	let invokedPath: string | undefined;
 	const auxiliary = readFileSync(`${root}/auxv`);
 	const memFd = openSync(`${root}/mem`, constants.O_RDONLY);
@@ -1896,11 +1882,21 @@ export function readHeldExecArgv(pid: number): string[] | undefined {
 		return undefined;
 	}
 }
-function decodeNullFields(bytes: Buffer): string[] {
+export function decodeNullFields(bytes: Buffer): string[] {
 	if (!isUtf8(bytes)) throw new Error("held process metadata is not valid UTF-8");
 	const fields = bytes.toString("utf8").split("\0");
 	if (fields.at(-1) === "") fields.pop();
 	return fields;
+}
+export function parseCanonicalEnvironment(bytes: Buffer): Record<string, string> {
+	const environment: Record<string, string> = Object.create(null);
+	for (const entry of decodeNullFields(bytes)) {
+		const separator = entry.indexOf("=");
+		if (separator < 1 || Object.hasOwn(environment, entry.slice(0, separator)))
+			throw new Error("held process environment is not canonical");
+		environment[entry.slice(0, separator)] = entry.slice(separator + 1);
+	}
+	return environment;
 }
 function parseRequest(line: string): WireRequest | undefined {
 	try {

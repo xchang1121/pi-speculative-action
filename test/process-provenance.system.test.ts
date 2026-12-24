@@ -859,3 +859,37 @@ linux("directory-entry absence continuity ignores sibling churn and rejects targ
 		await rm(root, { recursive: true, force: true });
 	}
 });
+
+linux("harvests exited Actor children on demand before parent exit with exact kernel-to-proc context parity", { timeout: 60000 }, async () => {
+	await using b = await openBench("pi-actor-demand-harvest-", {
+		config: { processReuse: { replayAcceptedTaints: [...BASE_TAINTS] } },
+	}, {});
+	await b.fixture.write("source.txt", "live-one\n");
+	await b.fixture.read("source.txt");
+	await b.fixture.prepare();
+	await b.host.start();
+	let settled = false;
+	const first = b.run("trap '' USR1; cat source.txt 2>/dev/null; sleep 1.0; printf done").finally(() => {
+		settled = true;
+	});
+	try {
+		await new Promise((r) => setTimeout(r, 250));
+		expect(settled).toBe(false);
+		expect(b.fixture.backend.actorMetrics().published).toBe(0);
+		await b.host.preview("bash", { command: "trap '' USR1; cat source.txt 2>/dev/null; printf preview" });
+		await b.host.ready();
+		expect(settled).toBe(false);
+		expect(b.fixture.backend.actorMetrics().published, b.fixture.backend.actorMetrics().lastError).toBeGreaterThan(0);
+		expect(b.fixture.backend.metrics().hits, b.fixture.backend.metrics().lastError).toBeGreaterThan(0);
+		expect(await first).toBe("live-one\ndone");
+	} finally {
+		await first.catch(() => undefined);
+	}
+	const afterFirst = b.fixture.backend.actorMetrics();
+	expect(await b.run("trap '' USR1; cat source.txt 2>/dev/null; printf same")).toBe("live-one\nsame");
+	expect(b.fixture.backend.actorMetrics().hits).toBeGreaterThan(afterFirst.hits);
+	const afterSame = b.fixture.backend.actorMetrics();
+	// Different signal disposition (no USR1 ignore) must not match the kernel-captured SigIgn key.
+	expect(await b.run("cat source.txt 2>/dev/null; printf diff")).toBe("live-one\ndiff");
+	expect(b.fixture.backend.actorMetrics().hits).toBe(afterSame.hits);
+});

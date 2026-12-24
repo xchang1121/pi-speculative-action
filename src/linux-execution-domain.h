@@ -71,8 +71,7 @@ enum pi_domain_operation {
   PI_DOMAIN_OVERLAY_UMOUNT,
   PI_DOMAIN_PRIORITY,
   PI_DOMAIN_NS_SETUP,
-  PI_DOMAIN_DIR_CHANGES,
-  PI_DOMAIN_NOTIFY
+  PI_DOMAIN_NOTIFY = 20
 };
 struct pi_dev_proj_key {
   unsigned long long owner;
@@ -146,22 +145,6 @@ struct pi_object_version {
   unsigned long long filesystem;
   unsigned long long non_atime_version;
 };
-#ifndef PI_DOMAIN_DIR_CHANGE_LOG
-#define PI_DOMAIN_DIR_CHANGE_LOG 64
-#endif
-struct pi_watched_dir_entry {
-  unsigned long long device;
-  unsigned long long inode;
-  unsigned long long version;
-};
-struct pi_watched_dir {
-  unsigned long long version;
-  unsigned long long overflow_version;
-  unsigned long long head;
-  unsigned long long active;
-  unsigned long long uncertain;
-  struct pi_watched_dir_entry log[PI_DOMAIN_DIR_CHANGE_LOG];
-};
 struct pi_version_clock {
   unsigned long long version;
   unsigned long long lost;
@@ -198,7 +181,7 @@ struct pi_domain_state {
 enum pi_execution_kind {
   PI_FORK = 13, PI_EXEC, PI_EXIT, PI_CALL, PI_PATH, PI_PATH2,
   PI_RETURN = 20, PI_OUTPUT, PI_UNIX_ADDRESS, PI_OPEN_FILE, PI_FD_USE, PI_EXEC_PROJECTION,
-  PI_UNSUPPORTED_SYSCALL, PI_UNSUPPORTED_USE
+  PI_UNSUPPORTED_SYSCALL, PI_UNSUPPORTED_USE, PI_EXEC_CONTEXT, PI_EXEC_VEC
 };
 struct pi_event_file {
   unsigned long long inode;
@@ -207,6 +190,32 @@ struct pi_event_file {
   unsigned short reserved;
   unsigned int flags;
   unsigned int padding;
+};
+#define PI_EXEC_MAX_GROUPS 128U
+#define PI_EXEC_CPUMASK_BYTES 128U
+#define PI_EXEC_NODEMASK_BYTES 64U
+#define PI_EXEC_MAX_VEC_BYTES (256U * 1024U)
+struct pi_exec_context {
+  unsigned long long exec_version;
+  struct pi_event_file fds[3];
+  struct pi_event_file cwd;
+  unsigned long long sig_blk;
+  unsigned long long sig_ign;
+  unsigned long long rlim[32];
+  unsigned int flags;
+  unsigned int umask;
+  unsigned int uid, euid, gid, egid;
+  unsigned int policy, priority;
+  int nice;
+  unsigned int ngroups;
+  unsigned int cpumask_len;
+  unsigned int nodemask_len;
+  unsigned int arg_len;
+  unsigned int env_len;
+  char comm[16];
+  unsigned char cpumask[PI_EXEC_CPUMASK_BYTES];
+  unsigned char nodemask[PI_EXEC_NODEMASK_BYTES];
+  unsigned int groups[PI_EXEC_MAX_GROUPS];
 };
 struct pi_domain_event {
   unsigned long long owner;
