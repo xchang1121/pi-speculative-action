@@ -1330,6 +1330,10 @@ export interface ExecutionSubtreeSelection {
 	readonly writes: readonly TracedWrite[];
 	readonly unsafe: boolean;
 }
+export interface LiveStatObservation extends StatObservation {
+	readonly target: string;
+	readonly follow: boolean;
+}
 export interface TraceTail extends AsyncDisposable {
 	readonly version: number;
 	readonly writes: readonly TracedWrite[];
@@ -1340,6 +1344,8 @@ export interface TraceTail extends AsyncDisposable {
 	readonly blockingIncompleteDetail?: string;
 	readonly lockConflicts?: ReadonlyMap<string, LiveLockConflict>;
 	readonly metadataChangedPaths?: ReadonlySet<string>;
+	readonly liveStats?: ReadonlyMap<string, LiveStatObservation>;
+	readonly selfRelatimeKeys?: ReadonlySet<string>;
 	readonly readPaths?: ReadonlySet<string>;
 	readonly listedPaths?: ReadonlySet<string>;
 	readonly writtenPaths?: ReadonlySet<string>;
@@ -1655,7 +1661,7 @@ export function traceTail(
 	const copiedUpDirs = new Set<string>();
 	const readPaths = new Set<string>();
 	const listedPaths = new Set<string>();
-	const liveStats = new Map<string, StatObservation>();
+	const liveStats = new Map<string, LiveStatObservation>();
 	const liveStatsByPath = new Map<string, Set<string>>();
 	const selfRelatimeKeys = new Set<string>();
 	const metadataChangedPaths = new Set<string>();
@@ -1929,7 +1935,7 @@ export function traceTail(
 					} else if (prev !== undefined && prev.digest !== record.stat.digest && !selfRelatimeKeys.has(statKey)) {
 						metadataChangedPaths.add(target);
 					}
-					liveStats.set(statKey, record.stat);
+					liveStats.set(statKey, { ...record.stat, target, follow });
 					if (!selfRelatimeKeys.has(statKey)) {
 						let keys = liveStatsByPath.get(target);
 						if (!keys) liveStatsByPath.set(target, (keys = new Set()));
@@ -2002,6 +2008,8 @@ export function traceTail(
 		},
 		lockConflicts,
 		metadataChangedPaths,
+		liveStats,
+		selfRelatimeKeys,
 		readPaths,
 		listedPaths,
 		writtenPaths,
