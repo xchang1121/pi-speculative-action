@@ -122,6 +122,7 @@ import {
 	digestObject,
 	errorMessage,
 	hasErrorCode,
+	hasForegroundActivity,
 	isMissing as missing,
 	isNormalizedAbsolutePosix,
 	containsFilesystemPath as pathContains,
@@ -134,6 +135,7 @@ import {
 	waitForForegroundDrain,
 	waitForForegroundIdle,
 	withForegroundPriority,
+	withPromotablePriority,
 } from "./primitives.ts";
 import type {
 	ProcessExecutionContext,
@@ -1746,7 +1748,8 @@ export class LinuxProcessReuseBackend {
 			const prototype = canAdopt ? identity?.prototype : undefined;
 			const scheduling = canAdopt ? identity?.scheduling : undefined;
 			const lease = nativeObs?.lease ?? new ComputationLease();
-			if (!nativeObs?.lease) lifetime.defer(lease.retain({ boosted: true, signal: request.signal }));
+			const releaseOwnLease = !nativeObs?.lease ? lease.retain({ boosted: true, signal: request.signal }) : undefined;
+			if (releaseOwnLease) lifetime.defer(releaseOwnLease);
 			const release = () => this.handoffs.withdrawOwner(lease);
 			lifetime.defer(release);
 			let top: ProcessHandoff | undefined;
@@ -1873,6 +1876,7 @@ export class LinuxProcessReuseBackend {
 				readonly lease: ComputationLease;
 				readonly reservation?: ProcessReservation;
 				readonly releaseRunningLease: () => void;
+				readonly demandWaiters: Set<() => void>;
 				demanded?: boolean;
 			};
 			type ExitedActorChild = {
@@ -1885,6 +1889,62 @@ export class LinuxProcessReuseBackend {
 			const exitedChildren: ExitedActorChild[] = [];
 			const childClosures: Promise<void>[] = [];
 			let commandExited = false;
+			const finishDemandListeners = new Set<() => void>();
+			const wakeFinish = () => {
+				for (const fn of [...finishDemandListeners]) fn();
+			};
+			const markChildDemanded = (child: ActorChildRecord) => {
+				child.demanded = true;
+				for (const fn of [...child.demandWaiters]) fn();
+				if (commandExited) wakeFinish();
+			};
+			const hasChildDemand = (child: ActorChildRecord, includeRoot = false): boolean =>
+				Boolean(child.demanded) || child.lease.isBoosted || child.lease.activeConsumers > 0 || (includeRoot && lease.isBoosted);
+			const hasFinishDemand = (): boolean =>
+				lease.isBoosted ||
+				activeChildren.some((c) => hasChildDemand(c)) ||
+				exitedChildren.some((e) => !e.sealing && hasChildDemand(e.child));
+			const waitUntilIdleOr = async (
+				ready: () => boolean,
+				subscribe: (wake: () => void) => readonly (() => void)[],
+			): Promise<void> => {
+				if (ready()) return;
+				const demand = new AbortController();
+				const wake = () => { if (!demand.signal.aborted) demand.abort(); };
+				const stops = subscribe(wake);
+				try {
+					if (ready()) return;
+					await waitForForegroundIdle(publishSignal, AbortSignal.any([this.publicationDemand.signal, demand.signal]));
+				} finally {
+					for (const stop of stops) stop();
+				}
+			};
+			const waitChildDemand = (child: ActorChildRecord, includeRoot: boolean) =>
+				waitUntilIdleOr(
+					() => hasChildDemand(child, includeRoot),
+					(wake) => {
+						child.demandWaiters.add(wake);
+						return [
+							() => child.demandWaiters.delete(wake),
+							child.lease.onBoost((b) => { if (b) wake(); }),
+							...(includeRoot ? [lease.onBoost((b) => { if (b) wake(); })] : []),
+						];
+					},
+				);
+			const waitFinishDemand = (rootOnly = false) =>
+				waitUntilIdleOr(
+					() => (rootOnly ? lease.isBoosted : hasFinishDemand()),
+					(wake) => {
+						const stops: Array<() => void> = [lease.onBoost((b) => { if (b) wake(); })];
+						if (!rootOnly) {
+							finishDemandListeners.add(wake);
+							stops.push(() => finishDemandListeners.delete(wake));
+							for (const child of activeChildren) stops.push(child.lease.onBoost((b) => { if (b) wake(); }));
+							for (const entry of exitedChildren) if (!entry.sealing) stops.push(entry.child.lease.onBoost((b) => { if (b) wake(); }));
+						}
+						return stops;
+					},
+				);
 			const sealedNativeChildren: Array<{ readonly pid: number; readonly sealed: SealedChildSummary; readonly evidence: DynamicDependencyCertificate }> = [];
 			const fallbackObservations: ExecutionObservation[] = [];
 			let coldInspected = 0;
@@ -1966,17 +2026,19 @@ export class LinuxProcessReuseBackend {
 				child: ActorChildRecord,
 				snap: TraceTail,
 				platformFingerprint: string,
-				shared?: { readonly view: FilesystemReadView; readonly hostFacts: HostFactCache },
-			): Promise<void> => {
+				shared?: {
+					readonly view: FilesystemReadView;
+					readonly hostFacts: HostFactCache;
+					readonly yieldTurn?: () => Promise<void>;
+				},
+			): Promise<void> => withPromotablePriority(async (setBoosted) => {
 				let published = false;
-				const childDemand = new AbortController();
-				const stopDemand = child.lease.onBoost((boosted) => {
-					if (boosted) childDemand.abort();
-				});
-				const yieldChild = () =>
-					child.lease.isBoosted || child.lease.activeConsumers > 0
-						? Promise.resolve()
-						: waitForForegroundIdle(publishSignal, AbortSignal.any([this.publicationDemand.signal, childDemand.signal]));
+				const includeRoot = Boolean(shared);
+				const syncBoost = () => setBoosted(child.lease.isBoosted || (includeRoot && lease.isBoosted));
+				const stopChildBoost = child.lease.onBoost(() => syncBoost());
+				const stopRootBoost = includeRoot ? lease.onBoost(() => syncBoost()) : undefined;
+				syncBoost();
+				const yieldChild = shared?.yieldTurn ?? (() => waitChildDemand(child, includeRoot));
 				try {
 					await yieldChild();
 					if (publishSignal.aborted || replayed.has(child.source.pid)) return;
@@ -2058,10 +2120,11 @@ export class LinuxProcessReuseBackend {
 				} catch (error) {
 					this.setError(undefined, `actor_child:${errorMessage(error)}`);
 				} finally {
-					stopDemand();
+					stopChildBoost();
+					stopRootBoost?.();
 					if (!published) this.handoffs.withdraw(child.reservation?.work);
 				}
-			};
+			});
 			const resolvedPlatform = () => prototype?.platformFingerprint ?? this.resolvePlatformFingerprint();
 			const sealExitedChild = (entry: ExitedActorChild): Promise<void> => {
 				if (!entry.sealing) {
@@ -2097,10 +2160,11 @@ export class LinuxProcessReuseBackend {
 					if (child.reservation && (terminal.result & 127) === 0 && !replayed.has(child.source.pid)) {
 						this.handoffs.delivered(child.reservation.work);
 						this.handoffs.observeRunning(child.reservation.weakKey, child.reservation.work, () => {
-							void sealExitedChild(entry);
+							markChildDemanded(child);
+							if (!commandExited) void sealExitedChild(entry);
 							return Promise.resolve(true);
 						});
-						if (child.demanded || child.lease.activeConsumers > 0 || child.lease.isBoosted) void sealExitedChild(entry);
+						if (hasChildDemand(child)) void sealExitedChild(entry);
 					} else {
 						this.handoffs.withdraw(child.reservation?.work);
 					}
@@ -2162,10 +2226,11 @@ export class LinuxProcessReuseBackend {
 						lease: childLease,
 						reservation,
 						releaseRunningLease: childLease.retain({ signal: publishSignal }),
+						demandWaiters: new Set(),
 					};
 					if (reservation) {
 						this.handoffs.observeRunning(reservation.weakKey, reservation.work, () => {
-							recordEntry.demanded = true;
+							markChildDemanded(recordEntry);
 							if (!commandExited && !publishSignal.aborted) childExitDriver.trigger();
 							return Promise.resolve(true);
 						});
@@ -2230,6 +2295,7 @@ export class LinuxProcessReuseBackend {
 				output = await LinuxHeldExecBoundary.command(() => spawn(false));
 			}
 			ended = performance.now();
+			releaseOwnLease?.();
 			const rootInterval = output
 				? {
 						shell: invocation.shell,
@@ -2246,8 +2312,8 @@ export class LinuxProcessReuseBackend {
 				commandExited = true;
 				stopActorChildNotify();
 				childExitDriver.clear();
-				const yieldIdle = () => waitForForegroundIdle(publishSignal, this.publicationDemand.signal);
-				await yieldIdle();
+				for (const child of activeChildren) child.releaseRunningLease();
+				await waitFinishDemand();
 				if (publishSignal.aborted || (!activeChildren.length && !exitedChildren.length && !childClosures.length && !canAdopt && !files)) {
 					this.handoffs.withdraw(rootInterval?.reservation?.work);
 					for (const child of activeChildren.splice(0)) {
@@ -2261,7 +2327,7 @@ export class LinuxProcessReuseBackend {
 				const platformFingerprint = await resolvedPlatform();
 				const snapshotTrace = await trace.read();
 				await withFilesystemReadView(undefined, async (view) => {
-					await yieldIdle();
+					await waitFinishDemand();
 					syncDomainFacts(rootWatch);
 					const hostFacts = new HostFactCache({
 						view, sourceRoot: options.sourceRoot, deniedPaths, files, signal: publishSignal, backing: rootWatch.facts,
@@ -2280,63 +2346,125 @@ export class LinuxProcessReuseBackend {
 							pendingBatch.push({ child, snap: snapshotTrace, platform: platformFingerprint });
 						}
 						if (pendingBatch.length && !publishSignal.aborted) {
-							await mapFilesystem(
-								pendingBatch,
-								(item) => {
+							const concurrency = Math.max(1, speculativeConfig().filesystem.concurrency);
+							let runningSlots = 0;
+							const slotWaiters: Array<() => void> = [];
+							const acquireSlot = async (priority: boolean) => {
+								while (runningSlots >= concurrency) {
+									publishSignal.throwIfAborted();
+									await new Promise<void>((resolve, reject) => {
+										const onAbort = () => {
+											const idx = slotWaiters.indexOf(wake);
+											if (idx >= 0) slotWaiters.splice(idx, 1);
+											reject(publishSignal.reason);
+										};
+										const wake = () => {
+											publishSignal.removeEventListener("abort", onAbort);
+											resolve();
+										};
+										if (priority) slotWaiters.unshift(wake);
+										else slotWaiters.push(wake);
+										publishSignal.addEventListener("abort", onAbort, { once: true });
+									});
+								}
+								publishSignal.throwIfAborted();
+								runningSlots++;
+							};
+							const releaseSlot = () => {
+								runningSlots--;
+								slotWaiters.shift()?.();
+							};
+							await Promise.all(
+								pendingBatch.map((item) => {
 									if (item.entry?.sealing) return item.entry.sealing;
-									const p = closeActorChild(item.child, item.snap, item.platform, { view, hostFacts });
-									if (item.entry) item.entry.sealing = p;
-									return p;
-								},
-								publishSignal,
+									let holdsSlot = false;
+									const enterSlot = async () => {
+										if (holdsSlot) return;
+										await acquireSlot(hasChildDemand(item.child, true));
+										holdsSlot = true;
+									};
+									const leaveSlot = () => {
+										if (!holdsSlot) return;
+										holdsSlot = false;
+										releaseSlot();
+									};
+									const yieldSlot = async () => {
+										if (hasChildDemand(item.child, true) || !hasForegroundActivity()) return;
+										leaveSlot();
+										await waitChildDemand(item.child, true);
+										await enterSlot();
+									};
+									const run = (async () => {
+										let entered = false;
+										try {
+											await waitChildDemand(item.child, true);
+											await enterSlot();
+											entered = true;
+											await closeActorChild(item.child, item.snap, item.platform, { view, hostFacts, yieldTurn: yieldSlot });
+										} finally {
+											leaveSlot();
+											if (!entered) this.handoffs.withdraw(item.child.reservation?.work);
+										}
+									})();
+									if (item.entry) item.entry.sealing = run;
+									return run;
+								}),
 							);
 						}
 						if (childClosures.length) await Promise.allSettled(childClosures);
 						if (rootInterval && !publishSignal.aborted) {
-							const rootCaptureOutput = canAdopt && rootInterval.output.captureComplete !== false;
-							const rootSealedChildren = buildSealedChildren(sealedNativeChildren, rootCaptureOutput, rootInterval.outputEndpoints);
-							const wholeObserved = await observeExecutionInterval(
-								snapshotTrace,
-								{
-									image: rootInterval.shell, cwd: rootInterval.cwd, outputEndpoints: rootInterval.outputEndpoints,
-									captureOutput: rootCaptureOutput,
-									hostOutput: { output: rootInterval.output.output }, platformFingerprint, scheduling: rootInterval.scheduling,
-									controlledSocket: channel, signal: publishSignal,
-								},
-								rootSealedChildren ? { ...makeObserveEnv(view), observeOptions: { sealedChildren: rootSealedChildren } } : makeObserveEnv(view),
-							);
-							const observation = wholeObserved.observation!;
-							const rootPidSet = new Set(observation.pids ?? []);
-							const matchedSealed = sealedNativeChildren.filter((child) => rootPidSet.has(child.pid));
-							const coveredPids = new Set<number>();
-							for (const child of matchedSealed) for (const p of child.sealed.pids) if (p !== child.pid) coveredPids.add(p);
-							const trustedRuns = matchedSealed.filter((child) => !coveredPids.has(child.pid)).map((child) => child.evidence);
-							const wholeReplayed = collectSafeReplayed(observation.pids ?? [], undefined, rootInterval.outputEndpoints, wholeObserved.ephemeralPaths);
-							let wholePublished = false;
-							if (canAdopt && canPublishCompleted && rootInterval.prototype && rootInterval.output.captureComplete !== false && wholeReplayed) {
-								const entry = await sealNativeInterval({
-									hostFacts, since: rootSince, prototype: rootInterval.prototype, observation,
-									exit: exitOutcome(rootInterval.output), computation: rootInterval.computation,
-									reservation: rootInterval.reservation, effects: nativeIntervalEffects(observation, wholeObserved.unsealedWrites),
-									whole: true, intervalLease: lease, ephemeralPaths: wholeObserved.ephemeralPaths,
-									replayed: wholeReplayed, trustedRuns, yieldTurn: yieldIdle,
-								});
-								if (entry) {
-									await yieldIdle();
-									await this.publishIntervalCertificates([entry]);
-									wholePublished = true;
+							await withPromotablePriority(async (setBoosted) => {
+								const stopRootBoost = lease.onBoost(setBoosted);
+								const yieldRoot = () => waitFinishDemand(true);
+								try {
+									const rootCaptureOutput = canAdopt && rootInterval.output.captureComplete !== false;
+									const rootSealedChildren = buildSealedChildren(sealedNativeChildren, rootCaptureOutput, rootInterval.outputEndpoints);
+									const wholeObserved = await observeExecutionInterval(
+										snapshotTrace,
+										{
+											image: rootInterval.shell, cwd: rootInterval.cwd, outputEndpoints: rootInterval.outputEndpoints,
+											captureOutput: rootCaptureOutput,
+											hostOutput: { output: rootInterval.output.output }, platformFingerprint, scheduling: rootInterval.scheduling,
+											controlledSocket: channel, signal: publishSignal,
+										},
+										rootSealedChildren ? { ...makeObserveEnv(view), observeOptions: { sealedChildren: rootSealedChildren } } : makeObserveEnv(view),
+									);
+									const observation = wholeObserved.observation!;
+									const rootPidSet = new Set(observation.pids ?? []);
+									const matchedSealed = sealedNativeChildren.filter((child) => rootPidSet.has(child.pid));
+									const coveredPids = new Set<number>();
+									for (const child of matchedSealed) for (const p of child.sealed.pids) if (p !== child.pid) coveredPids.add(p);
+									const trustedRuns = matchedSealed.filter((child) => !coveredPids.has(child.pid)).map((child) => child.evidence);
+									const wholeReplayed = collectSafeReplayed(observation.pids ?? [], undefined, rootInterval.outputEndpoints, wholeObserved.ephemeralPaths);
+									let wholePublished = false;
+									if (canAdopt && canPublishCompleted && rootInterval.prototype && rootInterval.output.captureComplete !== false && wholeReplayed) {
+										const entry = await sealNativeInterval({
+											hostFacts, since: rootSince, prototype: rootInterval.prototype, observation,
+											exit: exitOutcome(rootInterval.output), computation: rootInterval.computation,
+											reservation: rootInterval.reservation, effects: nativeIntervalEffects(observation, wholeObserved.unsealedWrites),
+											whole: true, intervalLease: lease, ephemeralPaths: wholeObserved.ephemeralPaths,
+											replayed: wholeReplayed, trustedRuns, yieldTurn: yieldRoot,
+										});
+										if (entry) {
+											await yieldRoot();
+											await this.publishIntervalCertificates([entry]);
+											wholePublished = true;
+										}
+									} else {
+										this.handoffs.withdraw(rootInterval.reservation?.work);
+									}
+									if (!wholePublished) fallbackObservations.push(observation);
+								} finally {
+									stopRootBoost();
 								}
-							} else {
-								this.handoffs.withdraw(rootInterval.reservation?.work);
-							}
-							if (!wholePublished) fallbackObservations.push(observation);
+							});
 						}
 					} finally {
 						this.dirtyFlush?.release();
 						if (files && !publishSignal.aborted) {
-							await yieldIdle();
+							await waitForForegroundIdle(publishSignal, this.publicationDemand.signal);
 							await hostFacts.persistWorkspaceInputs(fallbackObservations);
-							await yieldIdle();
+							await waitForForegroundIdle(publishSignal, this.publicationDemand.signal);
 							await this.publishFileInputs(files, undefined, view);
 						}
 					}

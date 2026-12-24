@@ -23,6 +23,7 @@ import * as processContext from "../src/process-context.mjs";
 
 afterEach(() => vi.restoreAllMocks());
 import { resolveSpeculativeConfig, withSpeculativeConfig } from "../src/index.ts";
+import { withForegroundPriority } from "../src/primitives.ts";
 import { LinuxProcessReuseBackend } from "../src/linux-process-backend.ts";
 import { createLinuxProcessExecutionWorld } from "../src/linux-process-world.ts";
 import { resolvePiToolInvocation } from "../src/pi-tool-invocation.ts";
@@ -370,6 +371,31 @@ linux("exited Actor children seal on demand only when a peer demands them before
 	expect(actorFinished).toBe(false);
 	expect(await actorDone).toBe("demand\nEND");
 	expect(b.fixture.backend.metrics().hits, b.fixture.backend.metrics().lastError).toBeGreaterThan(0);
+});
+
+linux("post-exit Actor finish wakes on foreground-demanded child beyond filesystem concurrency without deadlock", { timeout: 30000 }, async () => {
+	await using b = await openBench("pi-actor-finish-deadlock-", {
+		config: { processReuse: { environmentMode: "allowlist", environmentKeys: ["PATH", "LANG", "HOME"], replayAcceptedTaints: [...BASE_TAINTS] } },
+	}, {});
+	for (let i = 0; i < 15; i++) await b.fixture.write(`f${i}.txt`, `file-${i}\n`);
+	await b.fixture.read("f14.txt");
+	await b.fixture.prepare();
+	await b.host.start();
+	// Keep foreground active after Actor #1 exits so finishActorCommand parks in waitForForegroundIdle.
+	await withForegroundPriority(async () => {
+		const out = await b.run("for i in $(seq 0 14); do cat \"f$i.txt\"; done");
+		expect(out).toContain("file-14\n");
+		await new Promise((resolve) => setTimeout(resolve, 60));
+		expect(b.fixture.backend.actorMetrics().published).toBe(0);
+		// Preview joins Actor #1's 15th child (`cat f14.txt`, past concurrency=12) while foreground stays active;
+		// without priority-inversion wake + non-starving batch slots, preview deadlocks waiting for finishActorCommand.
+		await b.host.preview("bash", { command: "cat f14.txt && printf SECOND" });
+		await b.host.ready();
+		expect(b.fixture.backend.actorMetrics().published, b.fixture.backend.actorMetrics().lastError).toBeGreaterThan(0);
+		expect(b.fixture.backend.metrics().hits, b.fixture.backend.metrics().lastError).toBeGreaterThan(0);
+		expect(await b.run("cat f14.txt && printf SECOND")).toBe("file-14\nSECOND");
+		expect(b.host.actors.at(-1)?.settlement.provider).toMatchObject({ kind: "actor", origin: "preview" });
+	});
 });
 
 linux("uses the actual held process signal state for both publication and reuse", async () => {
