@@ -77,156 +77,6 @@ export function checkReplayableDescriptors(pid, inheritedDescriptors = fs.readdi
 	}
 	return Object.assign([...inheritedDescriptors], { _checked: checked });
 }
-/** @param {import("node:fs").BigIntStats} metadata @returns {RawStat} */
-function rawStatFields(metadata) {
-	return /** @type {RawStat} */ (
-		Object.fromEntries(
-			["dev", "ino", "mode", "uid", "gid", "rdev"].map((name) => [
-				name,
-				String(metadata[/** @type {keyof typeof metadata} */ (name)]),
-			]),
-		)
-	);
-}
-/**
- * Shared context builder guaranteeing bit-for-bit identical `JSON.stringify(semantic)` key order
- * across `/proc/<pid>` inspection and kernel `PI_EXEC_CONTEXT` decoding.
- * @param {{
- *   rlimits: string[][],
- *   credentials: { uid: number, euid: number, gid: number, egid: number, groups: number[] },
- *   systemMetadata: RawStat,
- *   signals: { blocked: string, ignored: string },
- *   scheduling: ProcessSchedulingContext,
- *   descriptors: { fd: number, type: DescriptorType, flags: number, alias: string | number, endpoint?: string }[],
- *   umask: number,
- *   outputEndpoints: readonly [string, string],
- * }} raw
- * @returns {ProcessExecutionContext}
- */
-function buildProcessContextFromRaw(raw) {
-	const semantic = {
-		executionDomain: "ptrace",
-		rlimits: raw.rlimits,
-		credentials: raw.credentials,
-		systemMetadata: raw.systemMetadata,
-		signals: raw.signals,
-		scheduling: raw.scheduling,
-		descriptors: raw.descriptors,
-	};
-	return {
-		...contextKeys(semantic),
-		scheduling: raw.scheduling,
-		umask: raw.umask,
-		outputEndpoints: raw.outputEndpoints,
-	};
-}
-const RLIM_NAMES = [
-	"Max cpu time", "Max file size", "Max data size", "Max stack size",
-	"Max core file size", "Max resident set", "Max processes", "Max open files",
-	"Max locked memory", "Max address space", "Max file locks", "Max pending signals",
-	"Max msgqueue size", "Max nice priority", "Max realtime priority", "Max realtime timeout",
-];
-const RLIM_INF = 0xffffffffffffffffn;
-/** @param {string} sysfsPath @returns {number | undefined} */
-function readPossibleBitLimit(sysfsPath) {
-	try {
-		const text = fs.readFileSync(sysfsPath, "utf8").trim();
-		if (!text) return undefined;
-		const last = text.split(",").at(-1)?.split("-").at(-1);
-		const maxId = last !== undefined ? Number(last) : NaN;
-		return Number.isSafeInteger(maxId) && maxId >= 0 ? maxId + 1 : undefined;
-	} catch {
-		return undefined;
-	}
-}
-/** @type {{ readonly cpus?: number, readonly nodes?: number } | undefined} */
-let cachedBitLimits;
-function kernelMaskBitLimits() {
-	return (cachedBitLimits ??= {
-		cpus: readPossibleBitLimit("/sys/devices/system/cpu/possible"),
-		nodes: readPossibleBitLimit("/sys/devices/system/node/possible"),
-	});
-}
-/** @param {number} sdev @returns {bigint} */
-function unpackKernelDevice(sdev) {
-	const maj = BigInt(sdev >>> 20);
-	const min = BigInt(sdev & 0xfffff);
-	return ((maj & 0xfffn) << 8n) | (min & 0xffn) | ((min & ~0xffn) << 12n) | ((maj & ~0xfffn) << 32n);
-}
-/**
- * Build an exact `ProcessExecutionContext` from kernel `PI_EXEC_CONTEXT` data without stopping the child.
- * @param {{
- *   fds: readonly (readonly [bigint, number, number, number] | undefined)[],
- *   flags: number, umask: number, uid: number, euid: number, gid: number, egid: number,
- *   groups: readonly number[], sigBlk: bigint, sigIgn: bigint, rlim: readonly bigint[],
- *   policy: number, priority: number, nice: number, cpumask: Buffer, nodemask: Buffer,
- * }} raw
- * @param {import("node:fs").BigIntStats} devNullStat
- * @param {import("node:fs").BigIntStats} [shellStat]
- * @returns {ProcessExecutionContext | undefined}
- */
-export function buildKernelExecContext(raw, devNullStat, shellStat = fs.statSync("/bin/sh", { bigint: true })) {
-	if ((raw.policy & ~0x40000000) === 6 || raw.rlim.length !== 32) return undefined;
-	/** @type {[string, string]} */
-	const outputEndpoints = ["", ""];
-	const descriptors = [];
-	for (const fd of [0, 1, 2]) {
-		const info = raw.fds[fd];
-		if (!info) {
-			if (fd !== 0) return undefined;
-			descriptors.push({ fd: 0, type: /** @type {DescriptorType} */ ("closed"), flags: 0, alias: "closed:0" });
-			continue;
-		}
-		const [ino, sdev, mode, fflags] = info;
-		const dev = unpackKernelDevice(sdev);
-		const type = descriptorTypes.get(BigInt(mode & 0o170000)) ?? "other";
-		const parsedFlags = (fflags >>> 0) & ~0o2000000;
-		let endpoint;
-		if (type === "pipe") endpoint = `pipe:[${ino}]`;
-		else if (type === "socket") endpoint = `socket:[${ino}]`;
-		else if (type === "device" && (raw.flags & (1 << fd)) !== 0 && dev === devNullStat.dev && ino === devNullStat.ino)
-			endpoint = "/dev/null";
-		else return undefined;
-		if (fd) outputEndpoints[fd - 1] = endpoint;
-		descriptors.push({
-			fd,
-			type,
-			flags: parsedFlags,
-			alias: type === "device" ? "/dev/null" : `${dev}:${ino}`,
-			...(type === "device" ? { endpoint } : {}),
-		});
-	}
-	const rlimits = RLIM_NAMES.map((name, i) => {
-		const soft = raw.rlim[i * 2] === RLIM_INF ? "unlimited" : String(raw.rlim[i * 2]);
-		const hard = raw.rlim[i * 2 + 1] === RLIM_INF ? "unlimited" : String(raw.rlim[i * 2 + 1]);
-		if (i === 4) return [name, soft];
-		return soft.length >= 20 ? [name, `${soft} ${hard}`] : [name, soft, hard];
-	});
-	const groups = [...raw.groups];
-	if (!groups.includes(raw.egid)) groups.push(raw.egid);
-	groups.sort((a, b) => a - b);
-	const limits = kernelMaskBitLimits();
-	const scheduling = {
-		policy: raw.policy,
-		priority: raw.priority,
-		nice: raw.nice,
-		cpus: formatCpuList(raw.cpumask, limits.cpus),
-		memoryNodes: raw.nodemask.length ? formatCpuList(raw.nodemask, limits.nodes) : "0",
-	};
-	return buildProcessContextFromRaw({
-		rlimits,
-		credentials: { uid: raw.uid, euid: raw.euid, gid: raw.gid, egid: raw.egid, groups },
-		systemMetadata: rawStatFields(shellStat),
-		signals: {
-			blocked: raw.sigBlk.toString(16).padStart(16, "0"),
-			ignored: raw.sigIgn.toString(16).padStart(16, "0"),
-		},
-		scheduling,
-		descriptors,
-		umask: raw.umask,
-		outputEndpoints,
-	});
-}
 /**
  * Synchronous implementation of {@link captureProcessContext} once native scheduling probing is initialized.
  * @param {number} pid
@@ -278,6 +128,16 @@ export function captureProcessContextSync(
 			...(type === "device" ? { endpoint } : {}),
 		};
 	});
+	/** @param {import("node:fs").BigIntStats} metadata @returns {RawStat} */
+	const fields = (metadata) =>
+		/** @type {RawStat} */ (
+			Object.fromEntries(
+				["dev", "ino", "mode", "uid", "gid", "rdev"].map((name) => [
+					name,
+					String(metadata[/** @type {keyof typeof metadata} */ (name)]),
+				]),
+			)
+		);
 	const status = statusText ?? fs.readFileSync(`${root}/status`, "utf8");
 	const limits = fs.readFileSync(`${root}/limits`, "utf8");
 	const shell = fs.statSync("/bin/sh", { bigint: true });
@@ -288,7 +148,8 @@ export function captureProcessContextSync(
 	if (!groups.includes(gid[1])) groups.push(gid[1]);
 	groups.sort((left, right) => left - right);
 	const scheduling = resolveProcessScheduling(pid, status, native, () => fs.readFileSync(`${root}/stat`, "utf8"));
-	return buildProcessContextFromRaw({
+	const semantic = {
+		executionDomain: "ptrace",
 		// Core's hard cap is confinement; observing it is guarded by the trace.
 		rlimits: limits
 			.trim()
@@ -307,13 +168,17 @@ export function captureProcessContextSync(
 			egid: gid[1],
 			groups,
 		},
-		systemMetadata: rawStatFields(shell),
+		systemMetadata: fields(shell),
 		signals: { blocked: statusField(status, "SigBlk"), ignored: statusField(status, "SigIgn") },
 		scheduling,
 		descriptors,
+	};
+	return {
+		...contextKeys(semantic),
+		scheduling,
 		umask: Number.parseInt(statusField(status, "Umask"), 8),
 		outputEndpoints,
-	});
+	};
 }
 /**
  * Read the kernel context while the Actor image is stopped or its dispatcher waits for the owner.
@@ -396,17 +261,15 @@ function probeNativeScheduling(native, targetPid) {
 	};
 }
 /**
- * Format an active CPU or NUMA mask into canonical list notation matching procfs `*_allowed_list`.
+ * Format an active CPU affinity mask into canonical list notation matching procfs Cpus_allowed_list.
  * @param {Buffer} mask
- * @param {number} [maxBits]
  * @returns {string}
  */
-function formatCpuList(mask, maxBits) {
+function formatCpuList(mask) {
 	/** @type {string[]} */
 	const ranges = [];
 	let rangeStart = -1;
-	const rawBits = mask.length * 8;
-	const totalBits = maxBits !== undefined ? Math.min(rawBits, maxBits) : rawBits;
+	const totalBits = mask.length * 8;
 	for (let bit = 0; bit <= totalBits; bit++) {
 		const set = bit < totalBits && (mask[bit >> 3] & (1 << (bit & 7))) !== 0;
 		if (set && rangeStart < 0) rangeStart = bit;

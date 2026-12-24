@@ -327,33 +327,6 @@ function endpoint(file?: FileIdentity) {
 	if (type === 0x1000 || type === 0xc000)
 		return (type === 0x1000 ? "pipe" : "socket") + ":[" + file!.inode + "]";
 }
-export interface KernelExecContext {
-	readonly execVersion: bigint;
-	readonly fds: readonly (readonly [bigint, number, number, number] | undefined)[];
-	readonly cwd?: FileIdentity;
-	readonly sigBlk: bigint;
-	readonly sigIgn: bigint;
-	readonly rlim: readonly bigint[];
-	readonly flags: number;
-	readonly umask: number;
-	readonly uid: number;
-	readonly euid: number;
-	readonly gid: number;
-	readonly egid: number;
-	readonly policy: number;
-	readonly priority: number;
-	readonly nice: number;
-	readonly groups: readonly number[];
-	readonly cpumask: Buffer;
-	readonly nodemask: Buffer;
-	readonly comm: string;
-	readonly argLen: number;
-	readonly envLen: number;
-	readonly chunks: Buffer[];
-	receivedBytes: number;
-	complete: boolean;
-	failed: boolean;
-}
 type BinaryRecord = {
 	pid: number;
 	at: number;
@@ -379,9 +352,6 @@ type BinaryRecord = {
 	sharedFS?: boolean;
 	previous?: number;
 	image?: string;
-	invokedPath?: string;
-	execCwd?: string;
-	execContext?: KernelExecContext;
 	socket?: string;
 	addressFamily?: number;
 	socketPort?: number;
@@ -626,8 +596,6 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 	const unsupportedCalls = new Map<bigint, { name?: string }>();
 	const calls = new Map<bigint, BinaryRecord>();
 	const retired = new Map<bigint, BinaryRecord>();
-	const execById = new Map<bigint, BinaryRecord>();
-	const lastExecIdByPid = new Map<number, bigint>();
 	const lastDedupIdByPid = new Map<number, bigint>();
 	const dedupRetiredById = new Map<bigint, BinaryRecord>();
 	const deferred = new Set<BinaryRecord>();
@@ -827,13 +795,6 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 		if (!id || !task || owner !== domain) throw new Error("invalid execution record envelope");
 		const body = frame.subarray(48, 48 + size);
 		const pid = Number(task & 0xffffffffn);
-		if (kind !== 28 && kind !== 29) {
-			const prevExec = lastExecIdByPid.get(pid);
-			if (prevExec !== undefined) {
-				execById.delete(prevExec);
-				lastExecIdByPid.delete(pid);
-			}
-		}
 		if (kind === 26 || kind === 27) {
 			if (error || size !== (kind === 26 ? 8 : 0)) throw new Error("invalid unsupported syscall record");
 			let call = unsupportedCalls.get(id);
@@ -854,92 +815,6 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 			invalidateQueries(record);
 			return;
 		}
-		if (kind === 28 || kind === 29) {
-			const target = execById.get(id);
-			if (!target) return;
-			if (kind === 28) {
-				if (error || size < 640) {
-					execById.delete(id);
-					return;
-				}
-				const ngroups = body.readUInt32LE(412);
-				const cpumaskLen = body.readUInt32LE(416);
-				const nodemaskLen = body.readUInt32LE(420);
-				const argLen = body.readUInt32LE(424);
-				const envLen = body.readUInt32LE(428);
-				if (ngroups > 128 || cpumaskLen > 128 || nodemaskLen > 64 || size !== 640 + ngroups * 4) {
-					execById.delete(id);
-					return;
-				}
-				const commRaw = body.subarray(432, 448);
-				const commEnd = commRaw.indexOf(0);
-				const comm = tryPathname(commEnd >= 0 ? commRaw.subarray(0, commEnd) : commRaw);
-				if (comm === undefined) {
-					execById.delete(id);
-					return;
-				}
-				const readFd = (off: number): readonly [bigint, number, number, number] | undefined => {
-					const mode = body.readUInt16LE(off + 12);
-					return mode ? [body.readBigUInt64LE(off), body.readUInt32LE(off + 8), mode, body.readUInt32LE(off + 16)] : undefined;
-				};
-				const rlim: bigint[] = [];
-				for (let i = 0; i < 32; i++) rlim.push(body.readBigUInt64LE(120 + i * 8));
-				const groups: number[] = [];
-				for (let i = 0; i < ngroups; i++) groups.push(body.readUInt32LE(640 + i * 4));
-				const ctx: KernelExecContext = {
-					execVersion: body.readBigUInt64LE(0),
-					fds: [readFd(8), readFd(32), readFd(56)],
-					cwd: identity(body, 80),
-					sigBlk: body.readBigUInt64LE(104),
-					sigIgn: body.readBigUInt64LE(112),
-					rlim,
-					flags: body.readUInt32LE(376),
-					umask: body.readUInt32LE(380),
-					uid: body.readUInt32LE(384),
-					euid: body.readUInt32LE(388),
-					gid: body.readUInt32LE(392),
-					egid: body.readUInt32LE(396),
-					policy: body.readUInt32LE(400),
-					priority: body.readUInt32LE(404),
-					nice: body.readInt32LE(408),
-					groups,
-					cpumask: Buffer.from(body.subarray(448, 448 + cpumaskLen)),
-					nodemask: Buffer.from(body.subarray(576, 576 + nodemaskLen)),
-					comm,
-					argLen,
-					envLen,
-					chunks: [],
-					receivedBytes: 0,
-					complete: argLen + envLen === 0,
-					failed: false,
-				};
-				target.execContext = ctx;
-				if (ctx.complete) execById.delete(id);
-				return;
-			}
-			const ctx = target.execContext;
-			if (!ctx || ctx.failed) {
-				execById.delete(id);
-				return;
-			}
-			if (error || !size) {
-				ctx.failed = true;
-				ctx.chunks.length = 0;
-				execById.delete(id);
-				return;
-			}
-			ctx.chunks.push(Buffer.from(body));
-			ctx.receivedBytes += size;
-			if (ctx.receivedBytes >= ctx.argLen + ctx.envLen) {
-				if (ctx.receivedBytes === ctx.argLen + ctx.envLen) ctx.complete = true;
-				else {
-					ctx.failed = true;
-					ctx.chunks.length = 0;
-				}
-				execById.delete(id);
-			}
-			return;
-		}
 		if (kind === 13 || kind === 14 || kind === 15 || kind === 12) {
 			if (error) throw new Error("unreadable execution lifecycle record");
 			if (kind === 13 && size === 16) {
@@ -958,18 +833,13 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 				clearPidQueries(event.previous);
 				const imagePath = tryPathname(body.subarray(32));
 				if (imagePath === undefined) event.incomplete = "non_utf8_pathname:image";
-				else {
-					event.invokedPath = imagePath;
-					event.image = physicalName(imagePath, privateUpper);
-				}
+				else event.image = physicalName(imagePath, privateUpper);
 				event.beforeExec = executing.get(event.previous);
 				if (event.beforeExec) {
 					event.beforeExec.exec = true;
 					event.incomplete = event.beforeExec.incomplete;
 				}
 				executing.delete(event.previous);
-				execById.set(id, event);
-				lastExecIdByPid.set(pid, id);
 			} else if (kind === 15 && size === 4) {
 				clearPidQueries(pid);
 				append(pid, stamp, "terminated", processReuse).result = body.readInt32LE();
@@ -1350,7 +1220,7 @@ function nativeStatObservation(bytes: Buffer, extended: boolean): StatObservatio
 function linuxDevice(major: bigint, minor: bigint): bigint {
 	return ((major & 0xfffn) << 8n) | (minor & 0xffn) | ((minor & ~0xffn) << 12n) | ((major & ~0xfffn) << 32n);
 }
-export function sameKernelFile(file: FileIdentity, stat: Pick<BigIntStats, "dev" | "ino">) {
+function sameKernelFile(file: FileIdentity, stat: Pick<BigIntStats, "dev" | "ino">) {
 	return file.inode === stat.ino && linuxDevice(BigInt(file.device >>> 20), BigInt(file.device & 0xfffff)) === stat.dev;
 }
 function kernelObjectId(file?: FileIdentity): string | undefined {
@@ -1359,38 +1229,15 @@ function kernelObjectId(file?: FileIdentity): string | undefined {
 	if (kind !== 0x8000 && kind !== 0x4000) return undefined;
 	return `${linuxDevice(BigInt(file.device >>> 20), BigInt(file.device & 0xfffff))}:${file.inode}`;
 }
-/** True once the exec interval and every forked descendant recorded after `start` have terminated. */
-export function isExecutionSubtreeTerminated(snap: TraceTail, pid: number, start: number): boolean {
-	const rootEvents = snap.byPid.get(pid);
-	if (!rootEvents || rootEvents.at(-1)?.name !== "terminated") return false;
-	const seen = new Set<number>([pid]);
-	const queue: Array<[number, number]> = [[pid, start]];
-	while (queue.length) {
-		const [cur, from] = queue.pop()!;
-		const list = snap.byPid.get(cur);
-		if (!list || list.at(-1)?.name !== "terminated") return false;
-		for (let i = from; i < list.length; i++) {
-			const child = list[i]!.child;
-			if (child !== undefined && !seen.has(child)) {
-				seen.add(child);
-				queue.push([child, 0]);
-			}
-		}
+/** Match the kernel's installed image to the file stat taken while this exec was stopped. */
+export function installedImageStart(events: readonly BinaryRecord[], image: { dev: bigint; ino: bigint }): number {
+	let start = -1;
+	for (const [index, { name, file }] of events.entries()) {
+		if (name !== "image" || !file || !sameKernelFile(file, image)) continue;
+		if (start >= 0) return -1;
+		start = index;
 	}
-	return true;
-}
-/** Resolve canonical executable path from exec's own kernel `PI_OPEN_FILE` (`bpf_d_path`) records. */
-export function resolvedExecImagePath(record: BinaryRecord): string | undefined {
-	if (!record.file) return undefined;
-	const key = objectKey(record.file);
-	if (!key) return undefined;
-	const resolved = record.beforeExec?.resolved;
-	if (!resolved?.length) return undefined;
-	for (let i = resolved.length - 1; i >= 0; i--) {
-		const item = resolved[i]!;
-		if (item.path && objectKey(item.file) === key) return filePath(item.path);
-	}
-	return undefined;
+	return start;
 }
 export interface LiveLockConflict {
 	readonly path: string;
@@ -1447,7 +1294,6 @@ export interface TraceTail extends AsyncDisposable {
 	/** Occurrences of each resolved operand in exactly this tail, including failed calls and broker records. */
 	readonly pathUses: ReadonlyMap<string, number>;
 	readonly byPid: ReadonlyMap<number, readonly BinaryRecord[]>;
-	readonly images: readonly { readonly pid: number; readonly start: number; readonly record: BinaryRecord }[];
 	readonly parents: ReadonlyMap<number, number>;
 	readonly replaced: ReadonlySet<number>;
 	read(): Promise<TraceTail>;
@@ -1735,7 +1581,6 @@ export function traceTail(
 	const semanticRoots = (options.guardFilesystemSemanticsWithin ?? []).map((name) => path.posix.resolve(name));
 	const ownedPids = new Set<number>();
 	const files = new Map<number, BinaryRecord[]>();
-	const images: { readonly pid: number; readonly start: number; readonly record: BinaryRecord }[] = [];
 	const pathUses = new Map<string, number>();
 	const parents = new Map<number, number>();
 	const replaced = new Set<number>();
@@ -1849,14 +1694,7 @@ export function traceTail(
 	}
 	function consume(record: BinaryRecord) {
 		let current = cwds.get(record.pid);
-		if (record.name === "image") {
-			const inherited = current ?? (record.previous !== undefined ? cwds.get(record.previous) : undefined);
-			current = { value: inherited?.value ?? cwd };
-			cwds.set(record.pid, current);
-			record.execCwd = current.value;
-		} else if (!current) {
-			cwds.set(record.pid, (current = { value: cwd }));
-		}
+		if (!current) cwds.set(record.pid, (current = { value: cwd }));
 		if (record.addressFamily === 1 && record.socket && !record.socket.startsWith("/")) {
 			const resolvedSock = lookupPath(record.socket, current.value);
 			if (resolvedSock) record.socket = resolvedSock;
@@ -2087,8 +1925,6 @@ export function traceTail(
 				if (record.child) members.add(record.child);
 			}
 			appendGrouped(files, record.pid, record);
-			if (record.name === "image")
-				images.push({ pid: record.pid, start: files.get(record.pid)!.length - 1, record });
 			if (record.child) parents.set(record.child, record.pid);
 			if (record.name === "image" && record.previous && record.previous !== record.pid)
 				replaced.add(record.previous);
@@ -2135,7 +1971,7 @@ export function traceTail(
 		get unsafe() {
 			return unsafe || [...pending].some(isUnsafePendingRecord);
 		},
-		byPid: files, images, parents, replaced, pathUses,
+		byPid: files, parents, replaced, pathUses,
 		read() {
 			if (!reading) {
 				const current = advance().finally(() => {

@@ -83,16 +83,11 @@ struct inode {
   unsigned int i_flags;
   unsigned long i_ino;
   struct super_block *i_sb;
-  unsigned int i_rdev;
   struct atomic_t i_writecount;
   struct atomic_t i_dio_count;
   struct address_space *i_mapping;
   struct rw_semaphore i_rwsem;
   struct atomic64_t i_sequence;
-} __attribute__((preserve_access_index));
-struct hlist_bl_node {
-  void *next;
-  void *pprev;
 } __attribute__((preserve_access_index));
 struct qstr {
   union {
@@ -105,7 +100,6 @@ struct qstr {
   const unsigned char *name;
 } __attribute__((preserve_access_index));
 struct dentry {
-  struct hlist_bl_node d_hash;
   struct dentry *d_parent;
   struct qstr d_name;
   struct inode *d_inode;
@@ -168,52 +162,11 @@ struct pid {
   unsigned int level;
   struct upid numbers[1];
 } __attribute__((preserve_access_index));
-struct fs_struct {
-  int umask;
-  struct path root;
-  struct path pwd;
-} __attribute__((preserve_access_index));
-struct mm_struct {
-  unsigned long arg_start;
-  unsigned long arg_end;
-  unsigned long env_start;
-  unsigned long env_end;
-} __attribute__((preserve_access_index));
-struct pi_kuid_t { unsigned int val; } __attribute__((preserve_access_index));
-typedef struct { unsigned long long val; } pi_kernel_cap_t;
-struct group_info {
-  int ngroups;
-  struct pi_kuid_t gid[1];
-} __attribute__((preserve_access_index));
-struct cred {
-  struct pi_kuid_t uid, gid, suid, sgid, euid, egid, fsuid, fsgid;
-  pi_kernel_cap_t cap_inheritable, cap_permitted, cap_effective, cap_ambient;
-  struct group_info *group_info;
-} __attribute__((preserve_access_index));
-struct pi_sigset_t { unsigned long sig[1]; } __attribute__((preserve_access_index));
-struct sigaction { void *sa_handler; } __attribute__((preserve_access_index));
-struct k_sigaction { struct sigaction sa; } __attribute__((preserve_access_index));
-struct sighand_struct { struct k_sigaction action[64]; } __attribute__((preserve_access_index));
-struct pi_rlimit { unsigned long rlim_cur, rlim_max; } __attribute__((preserve_access_index));
-struct signal_struct { struct pi_rlimit rlim[16]; } __attribute__((preserve_access_index));
-struct pi_cpumask { unsigned long bits[16]; } __attribute__((preserve_access_index));
-struct pi_nodemask { unsigned long bits[8]; } __attribute__((preserve_access_index));
+struct fs_struct;
 struct task_struct {
   struct pid *thread_pid;
   struct files_struct *files;
   struct fs_struct *fs;
-  struct mm_struct *mm;
-  const struct cred *cred;
-  struct signal_struct *signal;
-  struct sighand_struct *sighand;
-  struct pi_sigset_t blocked;
-  int static_prio;
-  unsigned int policy;
-  unsigned int rt_priority;
-  unsigned int sched_reset_on_fork : 1;
-  struct pi_cpumask cpus_mask;
-  const void *cpus_ptr;
-  struct pi_nodemask mems_allowed;
   int tgid;
   int exit_code;
   unsigned long long self_exec_id;
@@ -1700,236 +1653,6 @@ int execution_fork(struct bpf_raw_tracepoint_args *context) {
 }
 
 static void completed(int asynchronous, long result);
-static struct pi_version_clock *version_clock(void);
-struct sig_ign_ctx {
-  const char *base;
-  __u64 stride;
-  __u64 handler_off;
-  __u64 mask;
-};
-static long scan_sig_ign(unsigned long i, struct sig_ign_ctx *ctx) {
-  if (i >= 64)
-    return 1;
-  void *handler = 0;
-  bpf_probe_read_kernel(&handler, sizeof(handler), ctx->base + i * ctx->stride + ctx->handler_off);
-  if (handler == (void *)1UL)
-    ctx->mask |= (1ULL << i);
-  return 0;
-}
-struct exec_vec_copy {
-  __u64 owner, id;
-  unsigned long addr, left;
-  struct pi_domain_state *state;
-  int err;
-};
-static long exec_vec_chunk(__u32 iteration, void *context) {
-  (void)iteration;
-  struct exec_vec_copy *c = context;
-  if (!c->left || c->err)
-    return 1;
-  struct pi_domain_event *ev = metadata_begin(c->owner, c->id, PI_EXEC_VEC, c->state);
-  if (!ev) {
-    c->err = -12;
-    return 1;
-  }
-  unsigned n = c->left > PI_DOMAIN_EVENT_BYTES ? PI_DOMAIN_EVENT_BYTES : (unsigned)c->left;
-  if (bpf_probe_read_user(ev->bytes, n, (const void *)c->addr)) {
-    ev->error = -14;
-    c->err = -14;
-    metadata_emit(ev, c->state);
-    return 1;
-  }
-  ev->size = n;
-  metadata_emit(ev, c->state);
-  c->addr += n;
-  c->left -= n;
-  return c->left ? 0 : 1;
-}
-static __noinline int is_dev_null_file(struct file *f, struct inode *ino, struct task_struct *task) {
-  if (!f || !ino || BPF_CORE_READ(ino, i_rdev) != ((1U << 20) | 3U))
-    return 0;
-  struct dentry *d = BPF_CORE_READ(f, f_path.dentry);
-  struct vfsmount *vfsmnt = BPF_CORE_READ(f, f_path.mnt);
-  if (!d || !vfsmnt)
-    return 0;
-  struct mount *mnt = (void *)vfsmnt - bpf_core_field_offset(struct mount, mnt);
-  if (d == BPF_CORE_READ(vfsmnt, mnt_root)) {
-    struct mount *pm = BPF_CORE_READ(mnt, mnt_parent);
-    if (!pm || pm == mnt)
-      return 0;
-    d = BPF_CORE_READ(mnt, mnt_mountpoint);
-    mnt = pm;
-    vfsmnt = (void *)mnt + bpf_core_field_offset(struct mount, mnt);
-    if (!d)
-      return 0;
-  }
-  if (!BPF_CORE_READ(d, d_hash.pprev) || BPF_CORE_READ(d, d_name.len) != 4)
-    return 0;
-  char name[4] = {};
-  if (bpf_probe_read_kernel(name, 4, BPF_CORE_READ(d, d_name.name)) ||
-      name[0] != 'n' || name[1] != 'u' || name[2] != 'l' || name[3] != 'l')
-    return 0;
-  struct dentry *p = BPF_CORE_READ(d, d_parent);
-  if (!p)
-    return 0;
-  if (p == BPF_CORE_READ(vfsmnt, mnt_root)) {
-    struct mount *pm = BPF_CORE_READ(mnt, mnt_parent);
-    if (!pm || pm == mnt)
-      return 0;
-    p = BPF_CORE_READ(mnt, mnt_mountpoint);
-    mnt = pm;
-    vfsmnt = (void *)mnt + bpf_core_field_offset(struct mount, mnt);
-    if (!p)
-      return 0;
-  }
-  if (!BPF_CORE_READ(p, d_hash.pprev) || BPF_CORE_READ(p, d_name.len) != 3)
-    return 0;
-  char pname[3] = {};
-  if (bpf_probe_read_kernel(pname, 3, BPF_CORE_READ(p, d_name.name)) ||
-      pname[0] != 'd' || pname[1] != 'e' || pname[2] != 'v')
-    return 0;
-  struct dentry *root = BPF_CORE_READ(p, d_parent);
-  struct dentry *task_root = BPF_CORE_READ(task, fs, root.dentry);
-  struct vfsmount *task_mnt = BPF_CORE_READ(task, fs, root.mnt);
-  return root && root == task_root && vfsmnt == task_mnt;
-}
-static __noinline void emit_exec_identity(__u64 owner, __u64 exec_id, struct pi_domain_state *state,
-                                          struct task_struct *task) {
-  struct file *f0 = task_fd(0), *f1 = task_fd(1), *f2 = task_fd(2);
-  if (!f1 || !f2)
-    return;
-  struct pi_event_file ef0 = event_file(f0), ef1 = event_file(f1), ef2 = event_file(f2);
-  unsigned flags = 0;
-  struct file *fds[3] = {f0, f1, f2};
-  struct pi_event_file efs[3] = {ef0, ef1, ef2};
-  for (int i = 0; i < 3; i++) {
-    if (!fds[i])
-      continue;
-    unsigned m = efs[i].mode & 0170000;
-    if (m == 0010000 || m == 0140000)
-      continue;
-    if (m == 0020000 && is_dev_null_file(fds[i], BPF_CORE_READ(fds[i], f_inode), task)) {
-      flags |= (1U << i);
-      continue;
-    }
-    return;
-  }
-  const struct cred *cred = BPF_CORE_READ(task, cred);
-  if (!cred)
-    return;
-  unsigned uid = BPF_CORE_READ(cred, uid.val), gid = BPF_CORE_READ(cred, gid.val);
-  if (uid != BPF_CORE_READ(cred, euid.val) || uid != BPF_CORE_READ(cred, suid.val) ||
-      uid != BPF_CORE_READ(cred, fsuid.val) || gid != BPF_CORE_READ(cred, egid.val) ||
-      gid != BPF_CORE_READ(cred, sgid.val) || gid != BPF_CORE_READ(cred, fsgid.val))
-    return;
-  __u64 c0 = 0, c1 = 0, c2 = 0, c3 = 0;
-  const char *cb = (const char *)cred;
-  bpf_probe_read_kernel(&c0, 8, cb + bpf_core_field_offset(struct cred, cap_inheritable));
-  bpf_probe_read_kernel(&c1, 8, cb + bpf_core_field_offset(struct cred, cap_permitted));
-  bpf_probe_read_kernel(&c2, 8, cb + bpf_core_field_offset(struct cred, cap_effective));
-  bpf_probe_read_kernel(&c3, 8, cb + bpf_core_field_offset(struct cred, cap_ambient));
-  if (c0 | c1 | c2 | c3)
-    return;
-  struct group_info *gi = BPF_CORE_READ(cred, group_info);
-  int ng = gi ? BPF_CORE_READ(gi, ngroups) : 0;
-  if (ng < 0 || ng > (int)PI_EXEC_MAX_GROUPS)
-    return;
-  struct mm_struct *mm = BPF_CORE_READ(task, mm);
-  unsigned long arg_s = BPF_CORE_READ(mm, arg_start), arg_e = BPF_CORE_READ(mm, arg_end);
-  unsigned long env_s = BPF_CORE_READ(mm, env_start), env_e = BPF_CORE_READ(mm, env_end);
-  if (arg_e <= arg_s || env_e < env_s)
-    return;
-  unsigned long arg_len = arg_e - arg_s, env_len = env_e - env_s;
-  if (arg_len > PI_EXEC_MAX_VEC_BYTES || env_len > PI_EXEC_MAX_VEC_BYTES ||
-      arg_len + env_len > PI_EXEC_MAX_VEC_BYTES)
-    return;
-  struct pi_version_clock *clk = version_clock();
-  __u64 exec_ver = (!clk || clk->lost || state->uncertain) ? 0 : clk->version;
-  if (!exec_ver)
-    return;
-  struct sighand_struct *sighand = BPF_CORE_READ(task, sighand);
-  struct sig_ign_ctx sctx = {
-    .base = (const char *)sighand + bpf_core_field_offset(struct sighand_struct, action),
-    .stride = bpf_core_type_size(struct k_sigaction),
-    .handler_off = bpf_core_field_offset(struct k_sigaction, sa) +
-                   bpf_core_field_offset(struct sigaction, sa_handler),
-    .mask = 0,
-  };
-  if (sighand)
-    bpf_loop(64, scan_sig_ign, &sctx, 0);
-  struct signal_struct *sig = BPF_CORE_READ(task, signal);
-  if (!sig)
-    return;
-  struct pi_domain_event *ev = metadata_begin(owner, exec_id, PI_EXEC_CONTEXT, state);
-  if (!ev)
-    return;
-  struct pi_exec_context *ctx = (struct pi_exec_context *)ev->bytes;
-  ctx->exec_version = exec_ver;
-  ctx->fds[0] = ef0;
-  ctx->fds[1] = ef1;
-  ctx->fds[2] = ef2;
-  ctx->cwd = event_inode(BPF_CORE_READ(task, fs, pwd.dentry, d_inode));
-  ctx->sig_blk = BPF_CORE_READ(task, blocked.sig[0]);
-  ctx->sig_ign = sctx.mask;
-  if (bpf_probe_read_kernel(ctx->rlim, sizeof(ctx->rlim),
-                            (const char *)sig + bpf_core_field_offset(struct signal_struct, rlim)))
-    return;
-  ctx->flags = flags;
-  ctx->umask = BPF_CORE_READ(task, fs, umask) & 0777U;
-  ctx->uid = uid;
-  ctx->euid = uid;
-  ctx->gid = gid;
-  ctx->egid = gid;
-  ctx->policy = BPF_CORE_READ(task, policy) |
-                (BPF_CORE_READ_BITFIELD_PROBED(task, sched_reset_on_fork) ? 0x40000000U : 0U);
-  ctx->priority = BPF_CORE_READ(task, rt_priority);
-  ctx->nice = BPF_CORE_READ(task, static_prio) - 120;
-  ctx->ngroups = (unsigned)ng;
-  ctx->cpumask_len = 0;
-  ctx->nodemask_len = 0;
-  ctx->arg_len = (unsigned)arg_len;
-  ctx->env_len = (unsigned)env_len;
-  __builtin_memset(ctx->comm, 0, sizeof(ctx->comm));
-  bpf_get_current_comm(ctx->comm, sizeof(ctx->comm));
-  unsigned clen = bpf_core_field_size(task->cpus_mask);
-  if (clen > PI_EXEC_CPUMASK_BYTES)
-    clen = PI_EXEC_CPUMASK_BYTES;
-  const void *cptr = BPF_CORE_READ(task, cpus_ptr);
-  if (cptr && clen) {
-    ctx->cpumask_len = clen;
-    bpf_probe_read_kernel(ctx->cpumask, clen, cptr);
-  }
-  if (bpf_core_field_exists(task->mems_allowed)) {
-    unsigned nlen = bpf_core_field_size(task->mems_allowed);
-    if (nlen > PI_EXEC_NODEMASK_BYTES)
-      nlen = PI_EXEC_NODEMASK_BYTES;
-    if (nlen) {
-      ctx->nodemask_len = nlen;
-      bpf_probe_read_kernel(ctx->nodemask, nlen,
-                            (const char *)task + bpf_core_field_offset(struct task_struct, mems_allowed));
-    }
-  }
-  __u64 gbytes = ((__u64)(unsigned)ng & 0xffULL) * sizeof(__u32);
-  if (gbytes > sizeof(ctx->groups))
-    return;
-  if (gbytes > 0 && gi)
-    bpf_probe_read_kernel(ctx->groups, (__u32)gbytes,
-                          (const char *)gi + bpf_core_field_offset(struct group_info, gid));
-  ev->size = (unsigned)__builtin_offsetof(struct pi_exec_context, groups) + (unsigned)gbytes;
-  metadata_emit(ev, state);
-  struct exec_vec_copy copy = {owner, exec_id, arg_s, arg_len, state, 0};
-  if (env_s == arg_e) {
-    copy.left = arg_len + env_len;
-    bpf_loop(PI_EXEC_MAX_VEC_BYTES / PI_DOMAIN_EVENT_BYTES + 2, exec_vec_chunk, &copy, 0);
-  } else {
-    bpf_loop(PI_EXEC_MAX_VEC_BYTES / PI_DOMAIN_EVENT_BYTES + 2, exec_vec_chunk, &copy, 0);
-    if (!copy.err && env_len) {
-      copy.addr = env_s;
-      copy.left = env_len;
-      bpf_loop(PI_EXEC_MAX_VEC_BYTES / PI_DOMAIN_EVENT_BYTES + 2, exec_vec_chunk, &copy, 0);
-    }
-  }
-}
 SEC("raw_tp/sched_process_exec")
 int metadata_exec(struct bpf_raw_tracepoint_args *context) {
   /* Exec image loading (and its touch_atime) finishes before PTRACE_EVENT_EXEC stops the task.
@@ -1951,9 +1674,7 @@ int metadata_exec(struct bpf_raw_tracepoint_args *context) {
   if (context->args[1] != pid && !prior_tid)
     __sync_fetch_and_or(&state->metadata_lost, 1);
   bpf_map_delete_elem(&exec_tids, &task_key);
-  __u64 exec_id = next_file();
-  int emit_ok = 0;
-  struct pi_domain_event *event = metadata_begin(owner, exec_id, PI_EXEC, state);
+  struct pi_domain_event *event = metadata_begin(owner, next_file(), PI_EXEC, state);
   if (event) {
     struct { struct pi_event_file file; __u32 previous, broker; } head = {
       .file = event_file(BPF_CORE_READ(image, file)), .previous = previous, .broker = 0,
@@ -1963,14 +1684,10 @@ int metadata_exec(struct bpf_raw_tracepoint_args *context) {
                                        sizeof(event->bytes) - sizeof(head), BPF_CORE_READ(image, filename));
     if (n <= 0 || n >= (long)(sizeof(event->bytes) - sizeof(head)))
       event->error = -36;
-    else {
+    else
       event->size = sizeof(head) + n;
-      emit_ok = 1;
-    }
     metadata_emit(event, state);
   }
-  if (emit_ok && state->recording == 2)
-    emit_exec_identity(owner, exec_id, state, task);
   /* de_thread transfers the leader's TID to this task. Its old key never gets
    * a sys_exit; the successful image installation closes that call instead. */
   if (previous != current_tid) {
@@ -2220,7 +1937,6 @@ static int path_watch(struct path *path) {
 }
 
 static void completed(int asynchronous, long result);
-static struct pi_version_clock *version_clock(void);
 static int asynchronous_context(unsigned active) {
   __u64 task = bpf_get_current_pid_tgid();
   struct pending_write *pending =
@@ -3248,7 +2964,7 @@ static int metadata_open(struct domain *group, int speculative, struct pi_domain
   group->observing = !speculative;
   if (group->observing)
     (void)apply_domain_weight(group->path, 0);
-  state->recording = speculative ? 1 : 2;
+  state->recording = 1;
   if (bpf_map_update_elem(domain_map, &group->id, state, BPF_EXIST))
     error = errno;
 done:
