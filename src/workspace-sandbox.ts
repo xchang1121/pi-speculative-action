@@ -2867,13 +2867,16 @@ export class WorkspaceSandboxService {
 		const sourceRoot = path.resolve(cwd);
 		const watchKey = filesystemPathKey(sourceRoot);
 		const cached = this.sourceBaselines.get(watchKey);
-		if (!cached && !this.liveOverlayOptions.has(watchKey) && !this.baselineWarmups.has(watchKey)) return;
+		const watcher = this.watchers.get(watchKey);
+		if (!watcher && !cached && !this.liveOverlayOptions.has(watchKey) && !this.baselineWarmups.has(watchKey)) return;
 		const excludes = speculativeConfig().filesystem.excludes;
 		let recorded = false;
 		for (const target of paths) {
 			const resolved = path.resolve(sourceRoot, target);
 			const rel = relativeFilesystemPath(sourceRoot, resolved);
-			if (rel === undefined || (rel && rel.split(path.sep).some((seg) => excludes.includes(seg)))) continue;
+			if (rel === undefined) continue;
+			watcher?.recordWrite(resolved);
+			if (rel && rel.split(path.sep).some((seg) => excludes.includes(seg))) continue;
 			cached?.pendingWrites.add(resolved);
 			recorded = true;
 		}

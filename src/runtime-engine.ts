@@ -262,6 +262,7 @@ interface Entry<Output> {
 	readonly lease: ComputationLease;
 	outcome?: Outcome<Output>;
 	retired?: "adopted" | "removed";
+	transientFailure?: boolean;
 	fulfilled?: boolean;
 	forkRetirement?: "pending" | "retired";
 	committing?: boolean;
@@ -283,6 +284,7 @@ function candidateBranch<Output>(entry: Entry<Output>) {
 function settle<Output>(entry: Entry<Output>, outcome: Outcome<Output>) {
 	if (entry.outcome) return;
 	entry.outcome = Object.freeze(outcome);
+	if (outcome.status === "failed") entry.lease.retire();
 	entry.completion.resolve(entry.outcome);
 }
 function compatible(evidence: WorldCompatibilityEvidence, key: ActionKey) {
@@ -461,7 +463,10 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			else if (!this.hasActiveLeases(entry)) (entry.outcome?.status === "failed" ? rejected : idle).push(entry);
 		}
 		const victims = [...draining, ...rejected, ...idle].slice(0, need);
-		if (victims.length < need) return false;
+		if (victims.length < need) {
+			if (abort) for (const victim of rejected) victim.controller.abort(new ExecutionRetired());
+			return false;
+		}
 		if (abort) for (const victim of victims) victim.controller.abort(new ExecutionRetired());
 		return true;
 	}
@@ -554,7 +559,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		void this.disposeBranch(entry);
 	}
 	private hasActiveLeases(entry: Entry<Output>, consumersOnly = false) {
-		if (entry.lease.activeConsumers > 0) return true;
+		if (entry.lease.hasLiveConsumers()) return true;
 		if (entry.outcome?.status === "failed") return false;
 		for (const handle of entry.handles)
 			if (handle.parentUsers || (!consumersOnly && !handle.detached)) return true;
@@ -586,7 +591,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			// The cache owns a fill while its version is usable. Losing a proposal only removes its lease.
 			if (retire || ((entry.fulfilled || (entry.forkRetirement && !entry.outcome)) && entry.lease.processExitedAt === undefined) || !this.limits().maxEntries)
 				entry.controller.abort(new ExecutionRetired());
-		} else if (candidateBranch(entry) && phase(entry) === "settled" && !this.isCacheRetained(entry))
+		} else if (candidateBranch(entry) && phase(entry) === "settled" && !this.isCacheRetained(entry) && entry.lease.activeConsumers === 0)
 			this.remove(entry);
 	}
 	private evictFromPool(entry: Entry<Output>) {
@@ -762,11 +767,14 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			recency: 0,
 			estimatedBytes: 0,
 		};
+		entry.controller.signal.addEventListener("abort", () => entry.lease.retire(), { once: true });
 		lease.onIdle(() => {
-			if (entry.forkRetirement) this.retireCheckpoint(entry);
-			if (phase(entry) === "adopted") {
-				void this.disposeBranch(entry);
-				return;
+			if (entry.lease.activeConsumers === 0) {
+				if (entry.forkRetirement) this.retireCheckpoint(entry);
+				if (phase(entry) === "adopted") {
+					void this.disposeBranch(entry);
+					return;
+				}
 			}
 			this.releaseUnreferenced(entry);
 		});
@@ -860,7 +868,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		}
 		if (abortAll) {
 			for (const entry of [...this.running]) {
-				if (protectedEntries?.has(entry) || entry.lease.activeConsumers > 0) continue;
+				if (protectedEntries?.has(entry) || entry.lease.hasLiveConsumers()) continue;
 				entry.controller.abort();
 			}
 		}
@@ -902,10 +910,11 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 									if (entry.outcome?.status === "succeeded") return this.evictFromPool(entry);
 									if (entry.outcome) return;
 									// Only producers already registered when this version fails can finish their outputs.
-									const outputs = options?.pendingOutputs;
+									const outputs = options?.transient ? undefined : options?.pendingOutputs;
 									if (!entry.fulfilled && outputs?.length) void Promise.allSettled(outputs).then(() => this.fulfilled(entry));
 									else entry.fulfilled = true;
 									if (entry.fulfilled || options?.transient) this.dropFromPool(entry);
+									if (options?.transient) entry.transientFailure = true;
 									settle(entry, {
 										status: "failed",
 										cause: Object.freeze(cause("freshness", "process_provenance_indeterminate", reason)),
@@ -939,6 +948,8 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 				this.hooks.event?.(call, id, route, "succeeded", performance.now() - started, branch);
 			} catch (error) {
 				this.finishRunning(entry);
+				if (!entry.outcome && (error instanceof ExecutionRetired || controller.signal.reason instanceof ExecutionRetired))
+					entry.transientFailure = true;
 				const failure = entry.outcome?.status === "failed"
 					? entry.outcome.cause
 					: error === noCapacity ? cause("admission", noCapacity.message) : cause("execution", "candidate_failed", errorDetail(error));
@@ -1313,7 +1324,8 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 								(item) =>
 									item.parent === base &&
 									item.key?.key === key.key &&
-									item.outcome?.status === "failed",
+									item.outcome?.status === "failed" &&
+									!item.transientFailure,
 							);
 							if (failedExact?.outcome?.status === "failed")
 								return { status: "rejected", reason: failedExact.outcome.cause.code };
