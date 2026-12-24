@@ -1824,6 +1824,8 @@ export class LinuxProcessReuseBackend {
 				this.hasReusableWork ||
 				(await this.store.mayHaveCertificates(undefined, request.signal));
 			let ended = began;
+			const maxRecordedChildren = speculativeConfig().runtime.completedProcesses;
+			let recordings = 0;
 			const since = proof.version();
 			const closedChildren: { readonly source: ObservedImage; readonly clock: HeldExecClock }[] = [];
 			const spawn = (held: boolean) => {
@@ -1850,25 +1852,51 @@ export class LinuxProcessReuseBackend {
 						if (clock && !replayed.has(pid)) closedChildren.push({ source: child, clock });
 					};
 				} : undefined;
+				let interceptAllActive = false;
+				const syncLocalIntercept = (force = false) => {
+					const need = Boolean(record) && recordings < maxRecordedChildren;
+					if (need !== interceptAllActive) {
+						interceptAllActive = need;
+						this.interceptAllRefs += need ? 1 : -1;
+						this.syncHeldExecFilter(boundary);
+					} else if (force) {
+						this.syncHeldExecFilter(boundary);
+					}
+				};
 				const runHeldDecision = async (held: HeldExecProcess, preBarrier: boolean): Promise<HeldExecDecision> => {
 					if (root.skip(held.pid)) return { kind: "continue" };
 					let replayedInfo: ReplayedActorChild | undefined;
-					const decision = await this.decideHeldExec(
-						held, held.scope, record, channel?.identity, info => { replayedInfo = info; },
-						preBarrier, proof, validationCache, lease,
-					);
-					if (decision.kind === "continue") return decision;
-					return {
-						...decision,
-						adopted: () => {
-							const out = decision.adopted?.();
-							if (replayedInfo) replayed.set(held.pid, replayedInfo);
-							return out;
-						},
-					};
+					const activeRecord = recordings < maxRecordedChildren ? record : undefined;
+					if (activeRecord) {
+						recordings++;
+						syncLocalIntercept();
+					}
+					let continued = false;
+					try {
+						const decision = await this.decideHeldExec(
+							held, held.scope, activeRecord, channel?.identity, info => { replayedInfo = info; },
+							preBarrier, proof, validationCache, lease,
+						);
+						if (decision.kind === "continue") {
+							continued = true;
+							return decision;
+						}
+						return {
+							...decision,
+							adopted: () => {
+								const out = decision.adopted?.();
+								if (replayedInfo) replayed.set(held.pid, replayedInfo);
+								return out;
+							},
+						};
+					} finally {
+						if (activeRecord && !continued) {
+							recordings--;
+							syncLocalIntercept();
+						}
+					}
 				};
-				if (record) this.interceptAllRefs++;
-				this.syncHeldExecFilter(boundary);
+				syncLocalIntercept(true);
 				try {
 					output = await boundary.trace(
 						{
@@ -1881,7 +1909,8 @@ export class LinuxProcessReuseBackend {
 						() => spawn(true),
 					);
 				} finally {
-					if (record) {
+					if (interceptAllActive) {
+						interceptAllActive = false;
 						this.interceptAllRefs--;
 						this.syncHeldExecFilter(boundary);
 					}
@@ -5392,8 +5421,11 @@ function syncDomainFacts(watch: RootWatchState): void {
 				const changedIndex = filesystemPathIndex(changedDirs);
 				const underChangedDir = (p: string) => changedIndex.hasAncestorOrSelf(p);
 				for (const p of facts.entries.keys()) if (underChangedDir(p)) deleteDomainFactPath(facts, p);
+				for (const p of facts.resolvedEntries.keys()) if (underChangedDir(p)) facts.resolvedEntries.delete(p);
 				for (const p of facts.absentPaths) if (underChangedDir(p)) facts.absentPaths.delete(p);
 				for (const key of facts.chains.keys()) if (underChangedDir(key.slice(2))) deleteDomainFactPath(facts, key.slice(2));
+				for (const key of facts.resolvedChains.keys()) if (underChangedDir(key.slice(2))) facts.resolvedChains.delete(key);
+				for (const p of facts.capturedChains.keys()) if (underChangedDir(p)) facts.capturedChains.delete(p);
 				for (const key of facts.dirFacts.keys()) if (underChangedDir(key.slice(2))) facts.dirFacts.delete(key);
 				for (const [inodeKey, rec] of facts.entryInodes) {
 					for (const p of rec.paths) if (underChangedDir(p)) rec.paths.delete(p);
