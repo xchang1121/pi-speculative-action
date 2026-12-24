@@ -1845,9 +1845,10 @@ export class LinuxProcessReuseBackend {
 				const root = launchImages(invocation.shell, [ready.dispatcher, command[0]!]);
 				const isPublishableOutputEndpoints = (endpoints: readonly string[]): boolean =>
 					endpoints.every((name) => name === "/dev/null" || /^(socket|pipe):\[\d+\]$/.test(name));
+				let inspectedChildren = 0;
 				let interceptAllActive = false;
 				const syncLocalIntercept = (force = false) => {
-					const need = canAdopt && recordedChildren.length < maxRecordedChildren;
+					const need = canAdopt && inspectedChildren < maxRecordedChildren;
 					if (need !== interceptAllActive) {
 						interceptAllActive = need;
 						this.interceptAllRefs += need ? 1 : -1;
@@ -1862,25 +1863,39 @@ export class LinuxProcessReuseBackend {
 						(pid === root.pid && image.executable === root.executable) || replayed.has(pid) ||
 						!isPublishableOutputEndpoints(image.context.outputEndpoints)) return;
 					recordedChildren.push({ source: child, startedAt: performance.now() });
-					syncLocalIntercept();
 				} : undefined;
 				const runHeldDecision = async (held: HeldExecProcess, preBarrier: boolean): Promise<HeldExecDecision> => {
 					if (root.skip(held.pid)) return { kind: "continue" };
 					let replayedInfo: ReplayedActorChild | undefined;
-					const activeRecord = recordedChildren.length < maxRecordedChildren ? record : undefined;
-					const decision = await this.decideHeldExec(
-						held, held.scope, activeRecord, channel?.identity, info => { replayedInfo = info; },
-						preBarrier, proof, validationCache, lease,
-					);
-					if (decision.kind === "continue") return decision;
-					return {
-						...decision,
-						adopted: () => {
-							const out = decision.adopted?.();
-							if (replayedInfo) replayed.set(held.pid, replayedInfo);
-							return out;
-						},
-					};
+					const activeRecord = inspectedChildren < maxRecordedChildren ? record : undefined;
+					if (activeRecord) {
+						inspectedChildren++;
+						syncLocalIntercept();
+					}
+					let continued = false;
+					try {
+						const decision = await this.decideHeldExec(
+							held, held.scope, activeRecord, channel?.identity, info => { replayedInfo = info; },
+							preBarrier, proof, validationCache, lease,
+						);
+						if (decision.kind === "continue") {
+							continued = true;
+							return decision;
+						}
+						return {
+							...decision,
+							adopted: () => {
+								const out = decision.adopted?.();
+								if (replayedInfo) replayed.set(held.pid, replayedInfo);
+								return out;
+							},
+						};
+					} finally {
+						if (activeRecord && !continued) {
+							inspectedChildren--;
+							syncLocalIntercept();
+						}
+					}
 				};
 				syncLocalIntercept(true);
 				try {
