@@ -3621,7 +3621,12 @@ export class LinuxProcessReuseBackend {
 								}
 								for (const changed of sameTail ? newlyChangedFiles : changedWorkspaceFiles) {
 									const phys = session.projection.toPhysical(changed);
-									if (!snap.readPaths?.has(changed) && (!phys || !snap.readPaths?.has(phys))) continue;
+									const observed = Boolean(
+										snap.readPaths?.has(changed) ||
+										snap.liveStatsByPath?.has(changed) ||
+										(phys && (snap.readPaths?.has(phys) || snap.liveStatsByPath?.has(phys))),
+									);
+									if (!observed) continue;
 									if (await compare(changed, session.sourceRoot, checkedHostFileStamps).catch(() => true)) {
 										this.setError(undefined, `actor_running_input_changed:${changed}`);
 										return { reason: `input_changed:${changed}`, transient: true };

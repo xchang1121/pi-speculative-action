@@ -1345,6 +1345,7 @@ export interface TraceTail extends AsyncDisposable {
 	readonly blockingIncompleteDetail?: string;
 	readonly lockConflicts?: ReadonlyMap<string, LiveLockConflict>;
 	readonly liveStats?: ReadonlyMap<string, LiveStatObservation>;
+	readonly liveStatsByPath?: ReadonlyMap<string, ReadonlySet<string>>;
 	readonly selfRelatimeKeys?: ReadonlySet<string>;
 	readonly readPaths?: ReadonlySet<string>;
 	readonly listedPaths?: ReadonlySet<string>;
@@ -2026,6 +2027,7 @@ export function traceTail(
 		},
 		lockConflicts,
 		liveStats,
+		liveStatsByPath,
 		selfRelatimeKeys,
 		readPaths,
 		listedPaths,
