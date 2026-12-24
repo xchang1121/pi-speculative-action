@@ -3449,8 +3449,7 @@ export class LinuxProcessReuseBackend {
 								}
 								const info = boundary.classify(obs.target);
 								if (
-									info.kind === "workspace" ||
-									info.kind === "process_root" ||
+									info.kind !== "external" ||
 									classifyObservedSpecialPath(info.target) ||
 									boundary.isPrivateShadowedHostTarget(info.target)
 								) {
