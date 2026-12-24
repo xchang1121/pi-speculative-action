@@ -3,7 +3,31 @@
 
 /* The collector owns observations; the application receives only read views. */
 /* Capacity definitions are supplied by config-schema.ts through the setup
- * compiler arguments. */
+ * compiler arguments. Fixed kernel/ABI invariants stay pinned here. */
+#ifndef PI_DOMAIN_RING_WAKEUP_BATCH
+#define PI_DOMAIN_RING_WAKEUP_BATCH 256
+#endif
+#ifndef PI_DOMAIN_SERVER_MS
+#define PI_DOMAIN_SERVER_MS 1000
+#endif
+#ifndef PI_DOMAIN_RETIRE_POLL_US
+#define PI_DOMAIN_RETIRE_POLL_US 1000
+#endif
+#ifndef PI_DOMAIN_PARENT_DEPTH
+#define PI_DOMAIN_PARENT_DEPTH 256
+#endif
+#ifndef PI_DOMAIN_UPDATE_ATTEMPTS
+#define PI_DOMAIN_UPDATE_ATTEMPTS 32
+#endif
+#ifndef PI_DOMAIN_PENDING_OBJECTS
+#define PI_DOMAIN_PENDING_OBJECTS 16
+#endif
+#ifndef PI_DOMAIN_DRAIN_ATTEMPTS
+#define PI_DOMAIN_DRAIN_ATTEMPTS 8
+#endif
+#ifndef PI_DOMAIN_LINKS
+#define PI_DOMAIN_LINKS 64
+#endif
 enum pi_domain_operation {
   PI_DOMAIN_HELLO,
   PI_DOMAIN_OPEN,
@@ -82,7 +106,8 @@ struct pi_domain_record {
 #define PI_CHANGE_QUERY_VERSION 1ULL
 #define PI_CHANGE_QUERY_BINDING 2ULL
 #define PI_CHANGE_QUERY_NON_ATIME 4ULL
-#define PI_CHANGE_QUERY_MASK (PI_CHANGE_QUERY_VERSION | PI_CHANGE_QUERY_BINDING | PI_CHANGE_QUERY_NON_ATIME)
+#define PI_CHANGE_QUERY_ENTRY 8ULL
+#define PI_CHANGE_QUERY_MASK (PI_CHANGE_QUERY_VERSION | PI_CHANGE_QUERY_BINDING | PI_CHANGE_QUERY_NON_ATIME | PI_CHANGE_QUERY_ENTRY)
 struct pi_object_version {
   unsigned long long version;
   unsigned long long active;

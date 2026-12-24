@@ -10,7 +10,14 @@ struct unknown_key { unsigned long long owner, number, tid, started, image; };
 /* A collision can invalidate another observation. It must never erase a write
  * or share the namespace-wide mount clock with ordinary inode traffic. */
 #define MOUNT_BUCKETS 256
-static inline unsigned version_bucket(struct pi_domain_record key, unsigned long long memfd_device) {
+static inline __attribute__((always_inline)) unsigned version_bucket(struct pi_domain_record key, unsigned long long memfd_device) {
+  if ((key.type & 0xfULL) == 4ULL) {
+    unsigned long long eh =
+        key.first * 0x9e3779b97f4a7c15ULL ^ key.second * 0xbf58476d1ce4e5b9ULL ^ (key.type & ~0xfULL);
+    eh = (eh ^ (eh >> 30)) * 0x94d049bb133111ebULL;
+    eh ^= eh >> 31;
+    return 2 * PI_DOMAIN_RECORDS + 2 * MOUNT_BUCKETS + (unsigned)(eh % PI_DOMAIN_RECORDS);
+  }
   unsigned long long h = key.first * 0x9e3779b97f4a7c15ULL + key.second + (key.type >> 32);
   h = (h ^ (h >> 30)) * 0xbf58476d1ce4e5b9ULL;
   h ^= h >> 32;
@@ -73,6 +80,7 @@ struct address_space {
 } __attribute__((preserve_access_index));
 struct inode {
   unsigned short i_mode;
+  unsigned int i_flags;
   unsigned long i_ino;
   struct super_block *i_sb;
   struct atomic_t i_writecount;
@@ -81,8 +89,19 @@ struct inode {
   struct rw_semaphore i_rwsem;
   struct atomic64_t i_sequence;
 } __attribute__((preserve_access_index));
+struct qstr {
+  union {
+    struct {
+      unsigned int hash;
+      unsigned int len;
+    };
+    unsigned long long hash_len;
+  };
+  const unsigned char *name;
+} __attribute__((preserve_access_index));
 struct dentry {
   struct dentry *d_parent;
+  struct qstr d_name;
   struct inode *d_inode;
 } __attribute__((preserve_access_index));
 struct path {
@@ -177,6 +196,9 @@ struct {
 #define PI_WATCH_UNKNOWN_IOCTL 2U
 #define PI_WATCH_ATIME_ONLY 128U
 #define LINUX_S_ATIME 1U
+#define LINUX_S_ENCRYPTED (1U << 14)
+#define LINUX_S_CASEFOLD (1U << 15)
+#define PI_ENTRY_NAME_MAX 255U
 #define PI_DOMAIN_PENDING_DIRS 2U
 struct pending_write {
   struct pi_domain_record objects[PI_DOMAIN_PENDING_OBJECTS];
@@ -202,6 +224,12 @@ struct {
   __type(value, struct pending_write);
 } writing SEC(".maps");
 struct {
+  __uint(type, BPF_MAP_TYPE_ARRAY);
+  __uint(max_entries, 1);
+  __type(key, __u32);
+  __type(value, struct pending_write);
+} empty_pending SEC(".maps");
+struct {
   __uint(type, BPF_MAP_TYPE_HASH);
   __uint(map_flags, BPF_F_NO_PREALLOC);
   __uint(max_entries, PI_DOMAIN_VERSION_RECORDS);
@@ -217,10 +245,23 @@ struct {
 } mount_versions SEC(".maps");
 struct {
   __uint(type, BPF_MAP_TYPE_ARRAY);
-  __uint(max_entries, 2 * PI_DOMAIN_RECORDS + 2 * MOUNT_BUCKETS);
+  __uint(max_entries, 3 * PI_DOMAIN_RECORDS + 2 * MOUNT_BUCKETS);
   __type(key, __u32);
   __type(value, struct pi_object_version);
 } overflow_versions SEC(".maps");
+struct {
+  __uint(type, BPF_MAP_TYPE_HASH);
+  __uint(map_flags, BPF_F_NO_PREALLOC);
+  __uint(max_entries, PI_DOMAIN_VERSION_RECORDS);
+  __type(key, struct pi_domain_record);
+  __type(value, struct pi_object_version);
+} entry_versions SEC(".maps");
+struct {
+  __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+  __uint(max_entries, 1);
+  __type(key, __u32);
+  __type(value, unsigned char[256]);
+} entry_name_scratch SEC(".maps");
 struct {
   __uint(type, BPF_MAP_TYPE_ARRAY);
   __uint(max_entries, 1);
@@ -1740,10 +1781,12 @@ static void advance(__u64 *value, __u64 next, struct pi_version_clock *clock) {
   __sync_fetch_and_or(&clock->lost, 2);
 }
 static struct pending_write *pending_write(__u64 task) {
-  struct pending_write empty = {};
   struct pending_write *pending = bpf_map_lookup_elem(&writing, &task);
   if (!pending) {
-    bpf_map_update_elem(&writing, &task, &empty, BPF_NOEXIST);
+    __u32 zero = 0;
+    struct pending_write *empty = bpf_map_lookup_elem(&empty_pending, &zero);
+    if (empty)
+      bpf_map_update_elem(&writing, &task, empty, BPF_NOEXIST);
     pending = bpf_map_lookup_elem(&writing, &task);
   }
   if (!pending) {
@@ -1756,13 +1799,21 @@ static struct pending_write *pending_write(__u64 task) {
 
 static __always_inline struct pi_object_version *stored_version(struct pi_domain_record key) {
   if (key.type == 1) return bpf_map_lookup_elem(&versions, &key);
+  if ((key.type & 0xfULL) == 4ULL) return bpf_map_lookup_elem(&entry_versions, &key);
   if (key.type) return bpf_map_lookup_elem(&mount_versions, &key);
   __u32 bucket = key.first;
   return bpf_map_lookup_elem(&overflow_versions, &bucket);
 }
 static __always_inline struct pi_object_version *write_version(struct pi_domain_record *key, __u64 memfd_device) {
   struct pi_object_version empty = {};
-  if (key->type != 1) {
+  if ((key->type & 0xfULL) == 4ULL) {
+    struct pi_object_version *object = bpf_map_lookup_elem(&entry_versions, key);
+    if (!object) {
+      bpf_map_update_elem(&entry_versions, key, &empty, BPF_NOEXIST);
+      object = bpf_map_lookup_elem(&entry_versions, key);
+    }
+    if (object) return object;
+  } else if (key->type != 1) {
     struct pi_object_version *object = bpf_map_lookup_elem(&mount_versions, key);
     if (!object) {
       bpf_map_update_elem(&mount_versions, key, &empty, BPF_NOEXIST);
@@ -2095,9 +2146,45 @@ int access_time(unsigned long long *args) {
   unsigned mode = (flags & ~LINUX_S_ATIME) == 0 ? PI_WATCH_ATIME_ONLY : 0;
   return inode_watch((void *)args[0], mode);
 }
+struct entry_hash_ctx {
+  const unsigned char *buf;
+  __u64 hash;
+};
+static long hash_entry_byte(unsigned long index, struct entry_hash_ctx *ctx) {
+  if (index >= 256)
+    return 1;
+  ctx->hash = (ctx->hash ^ ctx->buf[index]) * 0x100000001b3ULL;
+  return 0;
+}
+static __noinline void entry_watch(struct inode *dir, struct dentry *dentry) {
+  if (!dir || !dentry)
+    return;
+  unsigned int iflags = BPF_CORE_READ(dir, i_flags);
+  if (iflags & (LINUX_S_CASEFOLD | LINUX_S_ENCRYPTED)) {
+    inode_watch(dir, 8);
+    return;
+  }
+  __u32 len = BPF_CORE_READ(dentry, d_name.len);
+  const unsigned char *name = BPF_CORE_READ(dentry, d_name.name);
+  __u32 zero = 0;
+  unsigned char *buf = bpf_map_lookup_elem(&entry_name_scratch, &zero);
+  if (!name || !buf || !len || len > PI_ENTRY_NAME_MAX ||
+      bpf_probe_read_kernel(buf, len & 0xffU, name)) {
+    inode_watch(dir, 8);
+    return;
+  }
+  struct entry_hash_ctx hctx = {buf, 0xcbf29ce484222325ULL};
+  bpf_loop(len, hash_entry_byte, &hctx, 0);
+  struct pi_domain_record key = {(hctx.hash & ~0xfULL) | 4ULL, BPF_CORE_READ(dir, i_sb, s_dev),
+                                 BPF_CORE_READ(dir, i_ino)};
+  changed(key, 0, 0);
+}
 SEC("kprobe") int entries_watch(struct pt_regs *args) {
-  path_watch((void *)BPF_CORE_READ(args, di));
-  return watch((void *)BPF_CORE_READ(args, si), 8);
+  struct path *dir = (void *)BPF_CORE_READ(args, di);
+  struct dentry *dentry = (void *)BPF_CORE_READ(args, si);
+  path_watch(dir);
+  entry_watch(dir ? BPF_CORE_READ(dir, dentry, d_inode) : 0, dentry);
+  return watch(dentry, 8);
 }
 static __always_inline struct pi_domain_event *begin_target_event(struct pi_domain_state **out_state,
                                                                  int filter) {
@@ -2169,14 +2256,23 @@ SEC("fexit/filename_lookup") int lookup_target(unsigned long long *args) {
 }
 /* Imported names may predate observation and already have a mapped writer. */
 SEC("fentry/security_path_rename") int path_rename(unsigned long long *args) {
-  path_watch((void *)args[0]);
-  watch((void *)args[1], 32 | 8);
-  path_watch((void *)args[2]);
-  return watch((void *)args[3], 8);
+  struct path *old_dir = (void *)args[0];
+  struct dentry *old_dentry = (void *)args[1];
+  struct path *new_dir = (void *)args[2];
+  struct dentry *new_dentry = (void *)args[3];
+  path_watch(old_dir);
+  entry_watch(old_dir ? BPF_CORE_READ(old_dir, dentry, d_inode) : 0, old_dentry);
+  watch(old_dentry, 32 | 8);
+  path_watch(new_dir);
+  entry_watch(new_dir ? BPF_CORE_READ(new_dir, dentry, d_inode) : 0, new_dentry);
+  return watch(new_dentry, 8);
 }
 SEC("fentry/security_path_link") int path_link(unsigned long long *args) {
+  struct path *new_dir = (void *)args[1];
+  struct dentry *new_dentry = (void *)args[2];
   watch((void *)args[0], 32);
-  return path_watch((void *)args[1]);
+  entry_watch(new_dir ? BPF_CORE_READ(new_dir, dentry, d_inode) : 0, new_dentry);
+  return path_watch(new_dir);
 }
 SEC("kprobe") int inodes_watch(struct pt_regs *args) {
   struct dentry *dentry = (void *)BPF_CORE_READ(args, si);
@@ -2185,18 +2281,30 @@ SEC("kprobe") int inodes_watch(struct pt_regs *args) {
 }
 /* Kernel OverlayFS mutates upperdir via vfs_* without invoking security_path_* on upperdir. */
 SEC("kprobe") int inode_entries_watch(struct pt_regs *args) {
-  inode_watch((void *)BPF_CORE_READ(args, di), 0);
-  return watch((void *)BPF_CORE_READ(args, si), 8);
+  struct inode *dir = (void *)BPF_CORE_READ(args, di);
+  struct dentry *dentry = (void *)BPF_CORE_READ(args, si);
+  inode_watch(dir, 0);
+  entry_watch(dir, dentry);
+  return watch(dentry, 8);
 }
 SEC("fentry/security_inode_rename") int inode_rename(unsigned long long *args) {
-  inode_watch((void *)args[0], 0);
-  watch((void *)args[1], 32 | 8);
-  inode_watch((void *)args[2], 0);
-  return watch((void *)args[3], 8);
+  struct inode *old_dir = (void *)args[0];
+  struct dentry *old_dentry = (void *)args[1];
+  struct inode *new_dir = (void *)args[2];
+  struct dentry *new_dentry = (void *)args[3];
+  inode_watch(old_dir, 0);
+  entry_watch(old_dir, old_dentry);
+  watch(old_dentry, 32 | 8);
+  inode_watch(new_dir, 0);
+  entry_watch(new_dir, new_dentry);
+  return watch(new_dentry, 8);
 }
 SEC("fentry/security_inode_link") int inode_link(unsigned long long *args) {
+  struct inode *dir = (void *)args[1];
+  struct dentry *new_dentry = (void *)args[2];
   watch((void *)args[0], 32);
-  return inode_watch((void *)args[1], 0);
+  entry_watch(dir, new_dentry);
+  return inode_watch(dir, 0);
 }
 SEC("fentry/file_modified") int modified_file(unsigned long long *args) {
   return file_watch((void *)args[0], 0);
@@ -2644,12 +2752,19 @@ static int membership_map = -1;
 static int version_map = -1;
 static int mount_version_map = -1;
 static int overflow_map = -1;
+static int entry_version_map = -1;
 static uint64_t memfd_device;
 static int read_version(struct pi_domain_record key, struct pi_object_version *object) {
   unsigned bucket = version_bucket(key, memfd_device);
   struct pi_object_version spill;
-  int table = key.type == 1 ? version_map : mount_version_map;
+  int table = key.type == 1
+                  ? version_map
+                  : ((key.type & 0xfULL) == 4ULL ? entry_version_map : mount_version_map);
   *object = (struct pi_object_version){};
+  if (table < 0) {
+    errno = EINVAL;
+    return -1;
+  }
   if (bpf_map_lookup_elem(table, &key, object) && errno != ENOENT) return -1;
   if (bpf_map_lookup_elem(overflow_map, &bucket, &spill)) return -1;
   if (spill.version > object->version) object->version = spill.version;
@@ -4502,12 +4617,23 @@ static int respond(struct pi_domain_packet *message, const struct ucred *peer, p
      */
     for (unsigned index = 1; index < message->count; index += 3) {
       dev_t device = message->values[index];
+      uint64_t ino = message->values[index + 1];
       uint64_t flags = message->values[index + 2];
-      if (!flags || (flags & ~PI_CHANGE_QUERY_MASK) || !message->values[index + 1])
+      uint64_t mode = flags & PI_CHANGE_QUERY_MASK;
+      if (!mode || !ino || (mode != PI_CHANGE_QUERY_ENTRY && (flags & ~PI_CHANGE_QUERY_MASK)))
         return EINVAL;
       message->values[index + 2] = 0;
-      struct pi_domain_record key = {1, ((uint64_t)major(device) << 20) | minor(device),
-                                     message->values[index + 1]};
+      uint64_t kdev = ((uint64_t)major(device) << 20) | minor(device);
+      if (mode == PI_CHANGE_QUERY_ENTRY) {
+        struct pi_domain_record key = {(flags & ~0xfULL) | 4ULL, kdev, ino};
+        struct pi_object_version object = {0};
+        if (read_version(key, &object))
+          return errno;
+        if (object.version > since || object.active || (object.uncertain & ~(4U | 16U | 32U)))
+          message->values[index + 2] = 1 | (object.active || object.uncertain ? 2 : 0);
+        continue;
+      }
+      struct pi_domain_record key = {1, kdev, ino};
       for (unsigned mount = 0; mount < 2; mount++) {
         struct pi_object_version object = {0};
         if (mount)
@@ -4678,6 +4804,7 @@ int main(int argc, char **argv) {
   version_map = bpf_object__find_map_fd_by_name(object, "versions");
   mount_version_map = bpf_object__find_map_fd_by_name(object, "mount_versions");
   overflow_map = bpf_object__find_map_fd_by_name(object, "overflow_versions");
+  entry_version_map = bpf_object__find_map_fd_by_name(object, "entry_versions");
   clock_map = bpf_object__find_map_fd_by_name(object, "clock");
   /* Anonymous CAS images can outnumber all named inputs in one search. Identify
    * their superblock once and track their writes in a disjoint bounded history. */

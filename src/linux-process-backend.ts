@@ -3419,82 +3419,214 @@ export class LinuxProcessReuseBackend {
 						let lastHostChangeEpoch = -1;
 						let lastTailVersion = -1;
 						let lastHostCheckTailVersion = -1;
-						let lastLiveStatsTailVersion = -1;
-						let lastHostProofVersion = session.hostProof.version();
+						let lastHostProofVersion = runHostSince;
 						let checkedWriteIndex = 0;
 						const checkedReads = new Set<string>();
 						const checkedListings = new Set<string>();
 						const checkedMetadata = new Set<string>();
-						const checkedLiveStats = new Map<string, Sha256Digest>();
 						const checkedHostFileStamps = new Map<string, string>();
 						const changedWorkspaceFiles = new Set<string>();
-						const checkExternalLiveStats = async (
+						const seenExternalReads = new Set<string>();
+						const seenExternalMissing = new Set<string>();
+						const seenExternalStats = new Map<string, Sha256Digest>();
+						const hostQueries = new Map<
+							string,
+							{
+								readonly query: { dev: bigint; ino: bigint; contents?: boolean; atime?: boolean; entryName?: string };
+								kind: "read" | "absence" | "stat";
+								target: string;
+								statKeys?: Set<string>;
+							}
+						>();
+						let hostQueriesDirty = false;
+						const isTrackableExternal = (rawPath: string, snap: TraceTail): string | undefined => {
+							if (snap.writtenPaths?.has(rawPath)) return undefined;
+							const info = boundary.classify(rawPath);
+							if (
+								info.kind !== "external" ||
+								snap.writtenPaths?.has(info.target) ||
+								classifyObservedSpecialPath(info.target) ||
+								boundary.isPrivateShadowedHostTarget(info.target)
+							)
+								return undefined;
+							return info.target;
+						};
+						const trackHostQuery = (
+							key: string,
+							query: { dev: bigint; ino: bigint; contents?: boolean; atime?: boolean; entryName?: string },
+							kind: "read" | "absence" | "stat",
+							target: string,
+							statKey?: string,
+						) => {
+							const existing = hostQueries.get(key);
+							if (!existing) {
+								hostQueries.set(key, {
+									query,
+									kind,
+									target,
+									...(statKey ? { statKeys: new Set([statKey]) } : {}),
+								});
+								hostQueriesDirty = true;
+								return;
+							}
+							if (query.contents && existing.query.contents === false) {
+								existing.query.contents = true;
+								hostQueriesDirty = true;
+							}
+							if (query.atime && !existing.query.atime) {
+								existing.query.atime = true;
+								hostQueriesDirty = true;
+							}
+							if (kind === "read") existing.kind = "read";
+							if (statKey) {
+								existing.statKeys ??= new Set();
+								existing.statKeys.add(statKey);
+							}
+						};
+						const checkHostContinuity = async (
 							snap: TraceTail,
 						): Promise<LiveAdoptabilityResult | undefined> => {
-							if (!snap.liveStats?.size || (!waiting?.size && !session.task.lease.isBoosted)) return undefined;
-							const hostVersion = session.hostProof.version();
-							if (hostVersion !== lastHostProofVersion) {
-								lastHostProofVersion = hostVersion;
-								checkedLiveStats.clear();
-							} else if (snap.version === lastLiveStatsTailVersion && checkedLiveStats.size >= snap.liveStats.size) {
-								return undefined;
+							if (runHostSince === undefined || (!waiting?.size && !session.task.lease.isBoosted)) return undefined;
+							for (const source of [snap.readPaths, snap.listedPaths]) {
+								if (!source) continue;
+								for (const rawPath of source) {
+									if (seenExternalReads.has(rawPath)) continue;
+									seenExternalReads.add(rawPath);
+									const target = isTrackableExternal(rawPath, snap);
+									if (!target) continue;
+									try {
+										const info = statSync(target, { bigint: true });
+										trackHostQuery(
+											`${info.dev}:${info.ino}`,
+											{ dev: info.dev, ino: info.ino, contents: true, atime: false },
+											"read",
+											target,
+										);
+									} catch {
+										/* Missing or unreadable external path is verified at seal time. */
+									}
+								}
 							}
-							lastLiveStatsTailVersion = snap.version;
+							if (snap.missingPaths) {
+								for (const rawPath of snap.missingPaths) {
+									if (seenExternalMissing.has(rawPath)) continue;
+									seenExternalMissing.add(rawPath);
+									const target = isTrackableExternal(rawPath, snap);
+									if (!target) continue;
+									let firstMissing = target;
+									let dir = path.dirname(target);
+									for (;;) {
+										try {
+											const dirStat = lstatSync(dir, { bigint: true });
+											if (dirStat.isDirectory()) {
+												const entryName = path.basename(firstMissing);
+												trackHostQuery(
+													`${dirStat.dev}:${dirStat.ino}`,
+													{ dev: dirStat.dev, ino: dirStat.ino, contents: false },
+													"absence",
+													dir,
+												);
+												if (entryName)
+													trackHostQuery(
+														`${dirStat.dev}:${dirStat.ino}:${entryName}`,
+														{ dev: dirStat.dev, ino: dirStat.ino, entryName },
+														"absence",
+														firstMissing,
+													);
+											}
+											break;
+										} catch (error) {
+											if (!missing(error) || dir === path.dirname(dir)) break;
+											firstMissing = dir;
+											dir = path.dirname(dir);
+										}
+									}
+								}
+							}
+							if (snap.liveStats) {
+								for (const [statKey, obs] of snap.liveStats) {
+									if (seenExternalStats.get(statKey) === obs.digest) continue;
+									seenExternalStats.set(statKey, obs.digest);
+									if (snap.selfRelatimeKeys?.has(statKey)) continue;
+									const target = isTrackableExternal(obs.target, snap);
+									if (!target) continue;
+									try {
+										const info = obs.follow ? statSync(target, { bigint: true }) : lstatSync(target, { bigint: true });
+										const fields = obs.fields ?? FILESYSTEM_OBSERVATION_FIELDS;
+										trackHostQuery(
+											`${info.dev}:${info.ino}`,
+											{ dev: info.dev, ino: info.ino, contents: true, atime: fields.includes("atimeNs") },
+											"stat",
+											target,
+											statKey,
+										);
+									} catch {
+										/* Missing external stat target is verified at seal time. */
+									}
+								}
+							}
+							const hostVersion = session.hostProof.version();
+							if (hostVersion === undefined)
+								return { reason: session.hostProof.reason || "observer_discontinuity", transient: true };
+							if (!hostQueries.size || (!hostQueriesDirty && hostVersion === lastHostProofVersion))
+								return undefined;
+							lastHostProofVersion = hostVersion;
+							hostQueriesDirty = false;
+							const checked = session.hostProof.changes(
+								runHostSince,
+								[...hostQueries.values()].map((item) => item.query),
+							);
+							if (!checked)
+								return { reason: session.hostProof.reason || "observer_discontinuity", transient: true };
+							if (!checked.objects.size) return undefined;
 							let freshSnap: TraceTail | undefined;
-							for (const [statKey, obs] of snap.liveStats) {
-								if (checkedLiveStats.get(statKey) === obs.digest) continue;
-								if (snap.writtenPaths?.has(obs.target) || snap.selfRelatimeKeys?.has(statKey)) {
-									checkedLiveStats.set(statKey, obs.digest);
-									continue;
-								}
-								const info = boundary.classify(obs.target);
+							for (const changedKey of checked.objects) {
+								const tracked = hostQueries.get(changedKey);
+								if (!tracked) continue;
+								if (snap.writtenPaths?.has(tracked.target)) continue;
 								if (
-									info.kind !== "external" ||
-									classifyObservedSpecialPath(info.target) ||
-									boundary.isPrivateShadowedHostTarget(info.target)
+									tracked.kind === "absence" ||
+									(tracked.kind === "read" &&
+										(!tracked.query.atime ||
+											!session.hostProof.isPureAtimeChange(tracked.query.dev, tracked.query.ino, runHostSince)))
 								) {
-									checkedLiveStats.set(statKey, obs.digest);
-									continue;
+									const label = tracked.kind === "absence" ? `absence:${tracked.target}` : tracked.target;
+									this.setError(undefined, `actor_running_input_changed:${label}`);
+									return { reason: `input_changed:${label}`, transient: true };
 								}
-								let hostStat: BigIntStats;
-								try {
-									hostStat = obs.follow
-										? statSync(info.target, { bigint: true })
-										: lstatSync(info.target, { bigint: true });
-								} catch {
-									continue;
-								}
-								const fields = obs.fields ?? FILESYSTEM_OBSERVATION_FIELDS;
-								if (filesystemObservationDigest(hostStat, fields) === obs.digest) {
-									checkedLiveStats.set(statKey, obs.digest);
-									continue;
-								}
-								const atimeOnly =
-									fields.includes("atimeNs") &&
-									obs.nonAtimeDigest !== undefined &&
-									obs.atimeNs !== undefined &&
-									hostStat.atimeNs > obs.atimeNs &&
-									filesystemObservationDigest(
-										hostStat,
-										fields.filter((field) => field !== "atimeNs"),
-									) === obs.nonAtimeDigest;
-								if (atimeOnly) {
-									const selfTouched = (view: TraceTail) =>
-										Boolean(view.readPaths?.has(obs.target) || view.listedPaths?.has(obs.target));
-									if (selfTouched(snap)) {
-										checkedLiveStats.set(statKey, obs.digest);
+								for (const statKey of tracked.statKeys ?? []) {
+									const obs = snap.liveStats?.get(statKey);
+									if (!obs || snap.writtenPaths?.has(obs.target) || snap.selfRelatimeKeys?.has(statKey)) continue;
+									let hostStat: BigIntStats;
+									try {
+										hostStat = obs.follow
+											? statSync(tracked.target, { bigint: true })
+											: lstatSync(tracked.target, { bigint: true });
+									} catch {
 										continue;
 									}
-									// Drain pending open/getdents records once so self-triggered relatime is never misclassified.
-									freshSnap ??= await tail.read().catch(() => snap);
-									if (stopped()) return undefined;
-									if (freshSnap.writtenPaths?.has(obs.target) || selfTouched(freshSnap)) {
-										checkedLiveStats.set(statKey, obs.digest);
-										continue;
+									const fields = obs.fields ?? FILESYSTEM_OBSERVATION_FIELDS;
+									if (filesystemObservationDigest(hostStat, fields) === obs.digest) continue;
+									const atimeOnly =
+										fields.includes("atimeNs") &&
+										obs.nonAtimeDigest !== undefined &&
+										obs.atimeNs !== undefined &&
+										hostStat.atimeNs > obs.atimeNs &&
+										filesystemObservationDigest(
+											hostStat,
+											fields.filter((field) => field !== "atimeNs"),
+										) === obs.nonAtimeDigest;
+									if (atimeOnly) {
+										const selfTouched = (view: TraceTail) =>
+											Boolean(view.readPaths?.has(obs.target) || view.listedPaths?.has(obs.target));
+										if (selfTouched(snap)) continue;
+										freshSnap ??= await tail.read().catch(() => snap);
+										if (stopped()) return undefined;
+										if (freshSnap.writtenPaths?.has(obs.target) || selfTouched(freshSnap)) continue;
 									}
+									this.setError(undefined, `actor_running_input_changed:metadata:${tracked.target}`);
+									return { reason: `input_changed:metadata:${tracked.target}`, transient: true };
 								}
-								this.setError(undefined, `actor_running_input_changed:metadata:${info.target}`);
-								return { reason: `input_changed:metadata:${info.target}`, transient: true };
 							}
 							return undefined;
 						};
@@ -3525,7 +3657,7 @@ export class LinuxProcessReuseBackend {
 									}
 								}
 							}
-							return checkExternalLiveStats(snap);
+							return checkHostContinuity(snap);
 						};
 						return async (snap: TraceTail): Promise<LiveAdoptabilityResult | undefined> => {
 							if (snap.version !== lastTailVersion) {

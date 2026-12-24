@@ -1348,6 +1348,7 @@ export interface TraceTail extends AsyncDisposable {
 	readonly selfRelatimeKeys?: ReadonlySet<string>;
 	readonly readPaths?: ReadonlySet<string>;
 	readonly listedPaths?: ReadonlySet<string>;
+	readonly missingPaths?: ReadonlySet<string>;
 	readonly writtenPaths?: ReadonlySet<string>;
 	/** Occurrences of each resolved operand in exactly this tail, including failed calls and broker records. */
 	readonly pathUses: ReadonlyMap<string, number>;
@@ -1661,6 +1662,7 @@ export function traceTail(
 	const copiedUpDirs = new Set<string>();
 	const readPaths = new Set<string>();
 	const listedPaths = new Set<string>();
+	const missingPaths = new Set<string>();
 	const liveStats = new Map<string, LiveStatObservation>();
 	const liveStatsByPath = new Map<string, Set<string>>();
 	const selfRelatimeKeys = new Set<string>();
@@ -1826,6 +1828,8 @@ export function traceTail(
 				readPaths.delete(dir);
 				listedPaths.delete(target);
 				listedPaths.delete(dir);
+				missingPaths.delete(target);
+				missingPaths.delete(dir);
 				metadataChangedPaths.delete(target);
 				metadataChangedPaths.delete(dir);
 				clearPathStats(target);
@@ -1849,6 +1853,22 @@ export function traceTail(
 				if (writtenPaths.has(target)) continue;
 				if (isListing) listedPaths.add(target);
 				else readPaths.add(target);
+			}
+		} else if (
+			record.result === -2 &&
+			targetStarted &&
+			!record.broker &&
+			(isOpen(record.name) ||
+				isExec(record.name) ||
+				isStat(record.name) ||
+				record.name === "access" ||
+				record.name === "faccessat" ||
+				record.name === "faccessat2" ||
+				record.name === "readlink" ||
+				record.name === "readlinkat")
+		) {
+			for (const target of record.paths ?? []) {
+				if (!writtenPaths.has(target)) missingPaths.add(target);
 			}
 		}
 		if (record.unsupported || record.incomplete || (ok && (fileIoctl(record) || unsafeCalls.has(record.name)))) {
@@ -2012,6 +2032,7 @@ export function traceTail(
 		selfRelatimeKeys,
 		readPaths,
 		listedPaths,
+		missingPaths,
 		writtenPaths,
 		get unsafe() {
 			return unsafe || [...pending].some(isUnsafePendingRecord);
@@ -2050,6 +2071,7 @@ export function traceTail(
 			liveStats.clear();
 			liveStatsByPath.clear();
 			selfRelatimeKeys.clear();
+			missingPaths.clear();
 		},
 	};
 	return tail;

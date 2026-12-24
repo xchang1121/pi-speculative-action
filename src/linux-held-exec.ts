@@ -34,6 +34,24 @@ import { immutableSnapshot, isSafeCount, sha256Digest } from "./primitives.ts";
 const PI_CHANGE_QUERY_VERSION = 1;
 const PI_CHANGE_QUERY_BINDING = 2;
 const PI_CHANGE_QUERY_NON_ATIME = 4;
+const PI_CHANGE_QUERY_ENTRY = 8n;
+const FNV1A64_MASK = 0xffffffffffffffffn;
+const FNV1A64_OFFSET = 0xcbf29ce484222325n;
+const FNV1A64_PRIME = 0x100000001b3n;
+export function entryNameHash64(name: string): bigint | undefined {
+	const bytes = Buffer.from(name, "utf8");
+	if (!bytes.length || bytes.length > 255) return undefined;
+	let hash = FNV1A64_OFFSET;
+	for (let i = 0; i < bytes.length; i++) hash = ((hash ^ BigInt(bytes[i]!)) * FNV1A64_PRIME) & FNV1A64_MASK;
+	return hash & ~0xfn;
+}
+export interface DomainChangeQuery {
+	readonly dev: bigint;
+	readonly ino: bigint;
+	readonly contents?: boolean;
+	readonly atime?: boolean;
+	readonly entryName?: string;
+}
 import {
 	captureProcessContext,
 	captureProcessContextSync,
@@ -192,15 +210,7 @@ export async function executionDomainCollector(binary: string) {
 					: undefined;
 				return failure ? undefined : answer.readBigUInt64LE(16);
 			};
-			const queryChanges = (
-				since: bigint,
-				inputs: readonly {
-					readonly dev: bigint;
-					readonly ino: bigint;
-					readonly contents?: boolean;
-					readonly atime?: boolean;
-				}[],
-			) => {
+			const queryChanges = (since: bigint, inputs: readonly DomainChangeQuery[]) => {
 				if (failure?.startsWith("seal_admit:")) failure = undefined;
 				if (phase !== "watching") return;
 				const objects = new Set<string>();
@@ -210,7 +220,16 @@ export async function executionDomainCollector(binary: string) {
 					for (let start = 0; start < Math.max(1, inputs.length); start += changeBatch) {
 						const batch = inputs.slice(start, start + changeBatch);
 						const values: (number | bigint)[] = [since];
-						for (const input of batch)
+						for (const input of batch) {
+							if (input.entryName !== undefined) {
+								const hash = entryNameHash64(input.entryName);
+								values.push(
+									input.dev,
+									input.ino,
+									hash !== undefined ? hash | PI_CHANGE_QUERY_ENTRY : PI_CHANGE_QUERY_NON_ATIME | PI_CHANGE_QUERY_BINDING,
+								);
+								continue;
+							}
 							values.push(
 								input.dev,
 								input.ino,
@@ -220,12 +239,16 @@ export async function executionDomainCollector(binary: string) {
 										? PI_CHANGE_QUERY_NON_ATIME | PI_CHANGE_QUERY_BINDING
 										: PI_CHANGE_QUERY_VERSION | PI_CHANGE_QUERY_BINDING,
 							);
+						}
 						const answer = request(7, id, values);
 						if (answer.readUInt32LE(4) !== values.length) return;
 						version ??= answer.readBigUInt64LE(16);
 						for (const [index, input] of batch.entries()) {
 							const flags = answer.readBigUInt64LE(40 + index * 24);
-							const key = `${input.dev}:${input.ino}`;
+							const key =
+								input.entryName !== undefined
+									? `${input.dev}:${input.ino}:${input.entryName}`
+									: `${input.dev}:${input.ino}`;
 							if (flags & 1n) objects.add(key);
 							if (flags & 2n) unstable.add(key);
 						}
@@ -498,10 +521,7 @@ export function bindExecutionDomainProof(
 			version() {
 				return domain.closed ? undefined : domain.version();
 			},
-			changes(
-				since: bigint,
-				inputs: readonly { readonly dev: bigint; readonly ino: bigint; readonly contents?: boolean; readonly atime?: boolean }[],
-			) {
+			changes(since: bigint, inputs: readonly DomainChangeQuery[]) {
 				return domain.closed ? undefined : domain.changes(since, inputs);
 			},
 			isPureAtimeChange(dev: bigint, ino: bigint, sinceOverride = since): boolean {
@@ -546,16 +566,23 @@ export function bindExecutionDomainProof(
 						atime: boolean;
 					}
 				>();
+				const entryBindings = new Map<string, { dev: bigint; ino: bigint; entryName: string }>();
 				const lookedUp = new Map<
 					string,
 					{
 						dev: bigint;
 						ino: bigint;
 						isSymlink: boolean;
+						isDirectory: boolean;
 						hasSymlink: boolean;
 					}
 				>();
 				const bindingLabels = new Map<string, string>();
+				const mergeEntryBinding = (dev: bigint, ino: bigint, entryName: string, label: string) => {
+					const key = `${dev}:${ino}:${entryName}`;
+					if (!entryBindings.has(key)) entryBindings.set(key, { dev, ino, entryName });
+					if (!bindingLabels.has(key)) bindingLabels.set(key, label);
+				};
 				let supported = since !== undefined;
 				const fail = (message: string): false => {
 					if (supported) reason = message;
@@ -635,7 +662,7 @@ export function bindExecutionDomainProof(
 					label = target,
 				): boolean => {
 					let first = true;
-					const visited: Array<{ path: string; dev: bigint; ino: bigint; isSymlink: boolean }> = [];
+					const visited: Array<{ path: string; dev: bigint; ino: bigint; isSymlink: boolean; isDirectory: boolean }> = [];
 					let ancestorHasSymlink = false;
 					const recordTarget = (dev: bigint, ino: bigint) => {
 						mergeBinding(
@@ -658,7 +685,13 @@ export function bindExecutionDomainProof(
 						try {
 							const info = lstatSync(target, { bigint: true });
 							recordTarget(info.dev, info.ino);
-							visited.push({ path: target, dev: info.dev, ino: info.ino, isSymlink: info.isSymbolicLink() });
+							visited.push({
+								path: target,
+								dev: info.dev,
+								ino: info.ino,
+								isSymlink: info.isSymbolicLink(),
+								isDirectory: info.isDirectory(),
+							});
 						} catch (error) {
 							if (!["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
 							ancestorHasSymlink = true;
@@ -672,7 +705,13 @@ export function bindExecutionDomainProof(
 					for (let index = visited.length - 1; index >= 0; index--) {
 						const item = visited[index]!;
 						hasSymlink = hasSymlink || item.isSymlink;
-						lookedUp.set(item.path, { dev: item.dev, ino: item.ino, isSymlink: item.isSymlink, hasSymlink });
+						lookedUp.set(item.path, {
+							dev: item.dev,
+							ino: item.ino,
+							isSymlink: item.isSymlink,
+							isDirectory: item.isDirectory,
+							hasSymlink,
+						});
 					}
 					return hasSymlink;
 				};
@@ -823,13 +862,6 @@ export function bindExecutionDomainProof(
 								if (absenceProof?.kind === "absence") {
 									const { firstMissing, existingPrefix: prefix } = absenceProof;
 									if (ephemeralAbsence) ephemeralCheckedNames.add(firstMissing);
-									if (!ephemeralAbsence && admitLeaf && strength !== "binding" && canTrustDirectChain(absenceProof)) {
-										const prior = checkedPrefixes.get(prefix);
-										if (prior && prior.strength === strength && prior.admit === admitLeaf && prior.proof.chain === absenceProof.chain) continue;
-										checkedPrefixes.set(prefix, { proof: absenceProof, strength, admit: admitLeaf });
-										recordTrustedChain(absenceProof.chain, prefix, strength, true, `absence(${logical})->${prefix}`);
-										continue;
-									}
 									if (!checkedNames.has(firstMissing)) {
 										if (!isMissingNow(firstMissing)) {
 											fail(`input_changed:seal_chain:absence_present:${firstMissing}`);
@@ -837,14 +869,31 @@ export function bindExecutionDomainProof(
 										}
 										checkedNames.add(firstMissing);
 									}
+									const entryName = path.dirname(firstMissing) === prefix ? path.basename(firstMissing) : undefined;
+									const dirNode = absenceProof.resolvedChain?.length ? absenceProof.resolvedChain[0] : absenceProof.chain[0];
+									const useEntryProof =
+										!ephemeralAbsence &&
+										admitLeaf &&
+										strength !== "binding" &&
+										Boolean(entryName && dirNode && entryNameHash64(entryName) !== undefined);
+									const prefixStrength: DependencyContinuityStrength = useEntryProof ? "binding" : strength;
+									if (useEntryProof)
+										mergeEntryBinding(dirNode!.dev, dirNode!.ino, entryName!, `absence(${logical})->${firstMissing}`);
+									if (!ephemeralAbsence && admitLeaf && strength !== "binding" && canTrustDirectChain(absenceProof)) {
+										const prior = checkedPrefixes.get(prefix);
+										if (prior && prior.strength === prefixStrength && prior.admit === admitLeaf && prior.proof.chain === absenceProof.chain) continue;
+										checkedPrefixes.set(prefix, { proof: absenceProof, strength: prefixStrength, admit: admitLeaf });
+										recordTrustedChain(absenceProof.chain, prefix, prefixStrength, true, `absence(${logical})->${prefix}`);
+										continue;
+									}
 									const prior = checkedPrefixes.get(prefix);
-									if (prior && prior.strength === strength && prior.admit === admitLeaf &&
+									if (prior && prior.strength === prefixStrength && prior.admit === admitLeaf &&
 										prior.proof.chain === absenceProof.chain && prior.proof.resolvedPath === absenceProof.resolvedPath &&
 										prior.proof.resolvedChain === absenceProof.resolvedChain && prior.proof.resolvedMode === absenceProof.resolvedMode) continue;
-									checkedPrefixes.set(prefix, { proof: absenceProof, strength, admit: admitLeaf });
+									checkedPrefixes.set(prefix, { proof: absenceProof, strength: prefixStrength, admit: admitLeaf });
 									const targetLabel = `absence(${logical})->${prefix}`;
-									observe(prefix, strength, admitLeaf, targetLabel);
-									verifyCapturedProof(prefix, absenceProof, strength, admitLeaf, targetLabel, target);
+									observe(prefix, prefixStrength, admitLeaf, targetLabel);
+									verifyCapturedProof(prefix, absenceProof, prefixStrength, admitLeaf, targetLabel, target);
 									continue;
 								}
 								if (requireAllCapturedProofs) {
@@ -880,6 +929,25 @@ export function bindExecutionDomainProof(
 								}
 								for (const missingDir of walkedMissing) missingResolved.set(missingDir, target);
 								if (ephemeralAbsence) ephemeralCheckedNames.add(firstMissing);
+								if (!ephemeralAbsence && admitLeaf && strength !== "binding" && path.dirname(firstMissing) === target) {
+									const entryName = path.basename(firstMissing);
+									if (entryNameHash64(entryName) !== undefined) {
+										if (!checkedNames.has(firstMissing)) {
+											if (!isMissingNow(firstMissing)) {
+												fail(`input_changed:seal_chain:absence_present:${firstMissing}`);
+												continue;
+											}
+											checkedNames.add(firstMissing);
+										}
+										const targetLabel = `absence(${logical})->${target}`;
+										const mayHaveSymlink = observe(target, "binding", true, targetLabel);
+										const dirInfo = lookedUp.get(target);
+										if (dirInfo && !mayHaveSymlink && dirInfo.isDirectory) {
+											mergeEntryBinding(dirInfo.dev, dirInfo.ino, entryName, `absence(${logical})->${firstMissing}`);
+											continue;
+										}
+									}
+								}
 							}
 							const objProof = capturedProofs?.get(target);
 							if (requireAllCapturedProofs && objProof?.kind !== "object") {
@@ -970,7 +1038,7 @@ export function bindExecutionDomainProof(
 					reason = `input_lookup:${(error as Error).message}`;
 					supported = false;
 				}
-				const inputs = [...bindings.values()];
+				const inputs: DomainChangeQuery[] = [...bindings.values(), ...entryBindings.values()];
 				const describeDiscontinuity = (stage: "seal_changes" | "seal_post_admit", changed?: ReadonlySet<string>): string => {
 					if (!changed || changed.size === 0) return domain.failure || "observer_discontinuity";
 					const firstKey = changed.values().next().value!;
