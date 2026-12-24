@@ -1088,7 +1088,7 @@ interface ObservedImage {
 	readonly executablePath: string;
 	readonly resolve: () => Promise<ExecPrototype | undefined>;
 }
-type ActorImageRecorder = (image: ObservedImage) => ((clock?: HeldExecClock) => void) | undefined;
+type ActorImageRecorder = (image: ObservedImage) => void;
 interface ObservedProcessResult {
 	readonly prototype: ExecPrototype;
 	readonly observation: ExecutionObservation;
@@ -1119,6 +1119,7 @@ interface ProcessPublication {
 	readonly validate?: () => boolean;
 	readonly reservation?: ProcessReservation;
 	readonly task?: ProcessComputation;
+	readonly lease?: ComputationLease;
 	readonly scope?: ExecutionScope;
 	readonly signal: AbortSignal;
 }
@@ -1825,9 +1826,9 @@ export class LinuxProcessReuseBackend {
 				(await this.store.mayHaveCertificates(undefined, request.signal));
 			let ended = began;
 			const maxRecordedChildren = speculativeConfig().runtime.completedProcesses;
-			let recordings = 0;
+			const monoToPerf = performance.now() - Number(process.hrtime.bigint()) / 1e6;
 			const since = proof.version();
-			const closedChildren: { readonly source: ObservedImage; readonly clock: HeldExecClock }[] = [];
+			const recordedChildren: { readonly source: ObservedImage; readonly startedAt: number }[] = [];
 			const spawn = (held: boolean) => {
 				started = true;
 				return runSpawn([ready.dispatcher, "--output-channel=3", ...command], {
@@ -1844,17 +1845,9 @@ export class LinuxProcessReuseBackend {
 				const root = launchImages(invocation.shell, [ready.dispatcher, command[0]!]);
 				const isPublishableOutputEndpoints = (endpoints: readonly string[]): boolean =>
 					endpoints.every((name) => name === "/dev/null" || /^(socket|pipe):\[\d+\]$/.test(name));
-				const record: ActorImageRecorder | undefined = canAdopt ? (child) => {
-					const { pid, image } = child;
-					if ((pid === root.pid && image.executable === root.executable) || replayed.has(pid) ||
-						!isPublishableOutputEndpoints(image.context.outputEndpoints)) return;
-					return (clock) => {
-						if (clock && !replayed.has(pid)) closedChildren.push({ source: child, clock });
-					};
-				} : undefined;
 				let interceptAllActive = false;
 				const syncLocalIntercept = (force = false) => {
-					const need = Boolean(record) && recordings < maxRecordedChildren;
+					const need = canAdopt && recordedChildren.length < maxRecordedChildren;
 					if (need !== interceptAllActive) {
 						interceptAllActive = need;
 						this.interceptAllRefs += need ? 1 : -1;
@@ -1863,38 +1856,31 @@ export class LinuxProcessReuseBackend {
 						this.syncHeldExecFilter(boundary);
 					}
 				};
+				const record: ActorImageRecorder | undefined = canAdopt ? (child) => {
+					const { pid, image } = child;
+					if (recordedChildren.length >= maxRecordedChildren ||
+						(pid === root.pid && image.executable === root.executable) || replayed.has(pid) ||
+						!isPublishableOutputEndpoints(image.context.outputEndpoints)) return;
+					recordedChildren.push({ source: child, startedAt: performance.now() });
+					syncLocalIntercept();
+				} : undefined;
 				const runHeldDecision = async (held: HeldExecProcess, preBarrier: boolean): Promise<HeldExecDecision> => {
 					if (root.skip(held.pid)) return { kind: "continue" };
 					let replayedInfo: ReplayedActorChild | undefined;
-					const activeRecord = recordings < maxRecordedChildren ? record : undefined;
-					if (activeRecord) {
-						recordings++;
-						syncLocalIntercept();
-					}
-					let continued = false;
-					try {
-						const decision = await this.decideHeldExec(
-							held, held.scope, activeRecord, channel?.identity, info => { replayedInfo = info; },
-							preBarrier, proof, validationCache, lease,
-						);
-						if (decision.kind === "continue") {
-							continued = true;
-							return decision;
-						}
-						return {
-							...decision,
-							adopted: () => {
-								const out = decision.adopted?.();
-								if (replayedInfo) replayed.set(held.pid, replayedInfo);
-								return out;
-							},
-						};
-					} finally {
-						if (activeRecord && !continued) {
-							recordings--;
-							syncLocalIntercept();
-						}
-					}
+					const activeRecord = recordedChildren.length < maxRecordedChildren ? record : undefined;
+					const decision = await this.decideHeldExec(
+						held, held.scope, activeRecord, channel?.identity, info => { replayedInfo = info; },
+						preBarrier, proof, validationCache, lease,
+					);
+					if (decision.kind === "continue") return decision;
+					return {
+						...decision,
+						adopted: () => {
+							const out = decision.adopted?.();
+							if (replayedInfo) replayed.set(held.pid, replayedInfo);
+							return out;
+						},
+					};
 				};
 				syncLocalIntercept(true);
 				try {
@@ -1932,9 +1918,9 @@ export class LinuxProcessReuseBackend {
 					}
 				: undefined;
 			const sealCtx = {
-				trace, proof, since, sourceRoot: options.sourceRoot, files, publishSignal, actorScope, channel, replayed,
+				trace, proof, since, monoToPerf, lease, sourceRoot: options.sourceRoot, files, publishSignal, actorScope, channel, replayed,
 				canAdopt, canPublishCompleted, platformFingerprint: prototype?.platformFingerprint,
-				children: closedChildren, root: rootInterval, rootWatch,
+				children: recordedChildren, root: rootInterval, rootWatch,
 			};
 			if (rootInterval && !request.signal?.aborted && !this.disposal) {
 				if (top && output!.code !== null && !output!.signal) this.handoffs.delivered(top);
@@ -1961,6 +1947,8 @@ export class LinuxProcessReuseBackend {
 		readonly trace: TraceTail;
 		readonly proof: ReturnType<typeof executionDomainProof>;
 		readonly since: bigint | undefined;
+		readonly monoToPerf: number;
+		readonly lease: ComputationLease;
 		readonly sourceRoot: string;
 		readonly files: ResourceObjectInputs | undefined;
 		readonly publishSignal: AbortSignal;
@@ -1971,7 +1959,7 @@ export class LinuxProcessReuseBackend {
 		readonly canPublishCompleted: boolean;
 		readonly platformFingerprint?: string;
 		readonly rootWatch: RootWatchState;
-		readonly children: readonly { readonly source: ObservedImage; readonly clock: HeldExecClock }[];
+		readonly children: readonly { readonly source: ObservedImage; readonly startedAt: number }[];
 		readonly root?: {
 			readonly shell: string;
 			readonly cwd: string;
@@ -2073,7 +2061,7 @@ export class LinuxProcessReuseBackend {
 					}
 					return {
 						input, whole: item.whole, effects: item.effects, output: item.observation.output ?? [],
-						computation: item.computation, signal: ctx.publishSignal, scope: ctx.actorScope,
+						computation: item.computation, signal: ctx.publishSignal, scope: ctx.actorScope, lease: ctx.lease,
 						reservation: item.reservation, validate: evidence.validateProof,
 						controlledSocket: item.observation.controlledSocketUsed ? ctx.channel : undefined,
 					};
@@ -2088,7 +2076,7 @@ export class LinuxProcessReuseBackend {
 			try {
 				if (ctx.children.length && !ctx.publishSignal.aborted) {
 					const childIntervals = (
-						await mapFilesystem(ctx.children, async ({ source, clock }): Promise<Interval | undefined> => {
+						await mapFilesystem(ctx.children, async ({ source, startedAt }): Promise<Interval | undefined> => {
 							await yieldToForeground();
 							try {
 								if (ctx.publishSignal.aborted || ctx.replayed.has(source.pid)) return;
@@ -2125,9 +2113,10 @@ export class LinuxProcessReuseBackend {
 									start, events[start]?.order, observed.observation, observed.observation.output, endpoints, observed.ephemeralPaths,
 								);
 								const childMeta = sealed ? { pid: source.pid, sealed } : undefined;
+								const completedAt = Math.max(startedAt, terminal.start + ctx.monoToPerf);
 								return {
 									prototype: child, observation: observed.observation, exit: { kind: "code", code: terminal.result >> 8 },
-									computation: new TimelineInterval(clock.startedAt, clock.completedAt),
+									computation: new TimelineInterval(startedAt, completedAt),
 									effects, whole: false, ephemeralPaths: observed.ephemeralPaths, replayed: safeReplayed, childMeta,
 								};
 							} catch (error) {
@@ -4233,6 +4222,7 @@ export class LinuxProcessReuseBackend {
 					key: reservation?.weakKey ?? exact,
 					handoff: reservation?.work,
 					executablePath: prototype.executablePath,
+					lease: entry.lease ?? task?.lease,
 					scope: entry.scope, signal,
 					input: sealed, sealed, computation, commandKey,
 					persist,
@@ -4747,13 +4737,8 @@ export class LinuxProcessReuseBackend {
 				};
 				let verified: ReturnType<typeof resolveImage> | undefined;
 				const resolve = () => verified ??= resolveImage();
-				const finish = record?.({ pid: process.pid, image: snapshot, installed: installedStat, executablePath, resolve });
-				return measured({
-					kind: "continue",
-					observeCompletion: finish ? (durationMs, clock) => {
-						if (durationMs !== undefined && !process.signal?.aborted) finish(clock);
-					} : undefined,
-				});
+				record?.({ pid: process.pid, image: snapshot, installed: installedStat, executablePath, resolve });
+				return measured({ kind: "continue" });
 			};
 			if (!available) {
 				this.add(undefined, "misses");

@@ -2239,6 +2239,7 @@ export class ProcessHandoffRegistry {
 		readonly key: Sha256Digest;
 		readonly handoff?: ProcessHandoff;
 		readonly executablePath: string;
+		readonly lease?: ComputationLease;
 		readonly scope?: ExecutionScope;
 		readonly input: ProcessCertificateInput;
 		readonly computation: TimelineInterval;
@@ -2289,7 +2290,7 @@ export class ProcessHandoffRegistry {
 			return decline();
 		}
 		const record = handoff ?? this.begin(options, {
-			executablePath: options.executablePath, lease: new ComputationLease(), commandKey: options.commandKey,
+			executablePath: options.executablePath, lease: options.lease ?? new ComputationLease(), commandKey: options.commandKey,
 		});
 		const entry = this.residents.get(record);
 		if (entry && persist) {
