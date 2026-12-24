@@ -9,6 +9,7 @@ import {
 import { speculativeConfig } from "./config-schema.ts";
 import type {
 	ExecutionResourceContext,
+	ExecutionScope,
 	SpeculativeExecutionRoute,
 	WorldBranch,
 	WorldCompatibilityEvidence,
@@ -346,6 +347,7 @@ export interface LocalExecutionHooks<Output> {
 	effect?(key: ActionKey): ActionEffect | undefined;
 	adoptable?(call: ExecutionCall, key: ActionKey): boolean;
 	cacheable?(call: ExecutionCall, key: ActionKey): boolean;
+	acceptOperationScope?(scope: ExecutionScope, salvage?: boolean): boolean;
 	key(call: ExecutionCall, actor: boolean): Promise<ActionKey | undefined>;
 	route(
 		call: ExecutionCall,
@@ -417,13 +419,19 @@ interface Handle<Output> {
 	completion: Promise<RunCompletion<Output>>;
 	detach?: () => void;
 }
+const ACTOR_LIVE_ROUTE: SpeculativeExecutionRoute = Object.freeze({
+	isolation: "runtime_sandbox",
+	reuse: "exclusive_branch",
+	scope: "runtime",
+	backend: "actor_live",
+	fingerprint: "actor_live",
+});
 /** Transparent computation cache serving authoritative and speculative callers with unified lifecycle ownership. */
 export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 	private readonly pool = new CandidateStore<Output>();
 	private readonly lifetime = new RuntimeLifecycleLane();
 	private readonly controller = new AbortController();
 	private readonly handles = new Map<string, Handle<Output>>();
-	private readonly captures = new Set<object>();
 	private readonly capacityWaiters = new Map<Entry<Output>, () => void>();
 	private readonly executing = new Set<Entry<Output>>();
 	private readonly running = new Set<Entry<Output>>();
@@ -639,7 +647,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					if (
 						entry === exclude ||
 						entry.parent ||
-						entry.route.reuse !== "shared_result" ||
+						(entry.route.reuse !== "shared_result" && !entry.inputSource) ||
 						entry.outcome?.status === "failed" ||
 						entry.controller.signal.aborted
 					)
@@ -649,7 +657,6 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					if (!leases.has(entry)) leases.set(entry, entry.lease.retain());
 					yield source;
 				}
-				yield* session.captures;
 			},
 			release: () => {
 				released = true;
@@ -746,7 +753,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		route: SpeculativeExecutionRoute,
 		id = this.nextID(),
 	): Entry<Output> {
-		const lease = new ComputationLease();
+		const lease = new ComputationLease(this.hooks.acceptOperationScope);
 		const entry: Entry<Output> = {
 			call,
 			id,
@@ -1483,7 +1490,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 				.map(({ entry }) => ({ entry, release: entry.lease.retain() })) : [];
 			const opened = key && this.pool.open(key.key);
 			let capture: AuthoritativeResultCapture<Output> | undefined;
-			let pending: Entry<Output> | undefined;
+			let actorEntry: Entry<Output> | undefined;
 			try {
 				try {
 					if (!backend && this.limits().maxEntries) {
@@ -1494,15 +1501,18 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 							capture = candidate;
 						}
 					}
-					if (key && capture && !capture.inputsOnly && capture.route.reuse === "shared_result") {
-						pending = this.makeEntry(call, key, capture.route, id);
-						this.pool.insert(pending);
+					actorEntry = this.makeEntry(call, key, capture?.route ?? ACTOR_LIVE_ROUTE, id);
+					if (key && capture && !capture.inputsOnly && capture.route.reuse === "shared_result")
+						this.pool.insert(actorEntry);
+					if (capture?.inputSource) {
+						actorEntry.inputSource = capture.inputSource;
+						this.running.add(actorEntry);
 					}
 				} finally {
 					opened?.();
 				}
-				const inputs = this.borrow();
-				if (capture?.inputSource) this.captures.add(capture.inputSource);
+				const releaseActorLease = actorEntry.lease.retain({ boosted: true, signal });
+				const inputs = this.borrow(actorEntry);
 				const dependencies: TimelineDependency[] = [];
 				const nativeObserved = !backend ? this.hooks.observeNativeWorkspace?.(call, key) : undefined;
 				let finalizedInvalidation = false;
@@ -1520,7 +1530,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 				};
 				try {
 					const { output, computation } = await TimelineInterval.measure(
-						() => withForegroundPriority(() => this.hooks.native(call, key, signal, { inputs: inputs.lookup }, dependencies)),
+						() => withForegroundPriority(() => this.hooks.native(call, key, signal, { inputs: inputs.lookup, lease: actorEntry!.lease }, dependencies)),
 						() => [...dependencies, ...(capture?.computationDependencies ?? [])],
 						{ id, source: "actor_result" },
 					);
@@ -1538,7 +1548,9 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					) {
 						try {
 							const branch = await capture.seal(this.hooks.reject?.(output) ? undefined : output);
-							const entry = pending ?? this.makeEntry(call, key, capture.route, id);
+							const entry = actorEntry!;
+							this.running.delete(entry);
+							entry.inputSource = undefined;
 							if (entry.route.reuse === "exclusive_branch") {
 								// The native call has already applied these effects.
 								try {
@@ -1548,8 +1560,8 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 								}
 							} else {
 								this.retain(entry, branch, computation);
+								actorEntry = undefined;
 							}
-							pending = undefined;
 						} catch {
 							/* Optional capture cannot change the authoritative result. */
 						}
@@ -1558,15 +1570,17 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					return { output, served: false, toolExecution: computation, producerRunID: id };
 				} finally {
 					finalizeNativeInvalidation(false);
-					if (pending) {
-						settle(pending, {
+					releaseActorLease();
+					if (actorEntry) {
+						this.running.delete(actorEntry);
+						actorEntry.inputSource = undefined;
+						settle(actorEntry, {
 							status: "failed",
 							cause: cause("execution", "actor_result_unavailable"),
 							executionMs: finiteValue(performance.now() - started),
 						});
-						this.remove(pending);
+						this.remove(actorEntry);
 					}
-					if (capture?.inputSource) this.captures.delete(capture.inputSource);
 					await this.lifetime.release(capture);
 					inputs.release();
 				}

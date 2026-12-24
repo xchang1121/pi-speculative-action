@@ -219,7 +219,7 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 			},
 			adoptable && valid ? { ...snapshot, commitBase: "live" } : snapshot,
 		);
-		const deliver = (commit: () => Promise<ToolSettlement>) => () => session.ownership.commit(commit);
+		const deliver = (commit: () => Promise<ToolSettlement>) => () => session.lease.claimCommit(commit);
 		const dispose = branch.dispose?.bind(branch);
 		return Object.assign(branch, {
 			effectFree: branch.effectFree === true && valid,
@@ -246,12 +246,12 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 			actorMetrics: () => backend.actorMetrics(),
 			observeOperations: options.completedOnly
 				? undefined
-				: ({ scope, inputs, cwd, signal, enabled, reuseEnabled, acceptOperationScope }, execute, observe) =>
+				: ({ scope, inputs, cwd, signal, enabled, reuseEnabled, lease }, execute, observe) =>
 						backend.observeBindings(
 							scope,
 							() => (enabled && cwd ? backend.observeNative(cwd, scope, signal, execute) : execute()),
 							observe,
-							inputs, reuseEnabled, acceptOperationScope,
+							inputs, reuseEnabled, lease,
 						),
 			speculation: {
 				reserveOnMiss: true,

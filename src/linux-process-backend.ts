@@ -118,7 +118,6 @@ import {
 	BoundedRecencyMap,
 	containsAnyFilesystemPath,
 	createEventLoopSlice,
-	estimateStructuredBytes,
 	filesystemPathIndex,
 	ignoreMissing,
 	digestObject,
@@ -166,7 +165,6 @@ import {
 	captureMetadataDependency,
 	createSharedValidationCache,
 	describeStaleDependency,
-	ProcessHandoffOwnership,
 	ProcessHandoffRegistry,
 	ProcessReusePlanner,
 	sameScope,
@@ -531,7 +529,7 @@ type MutableLinuxProcessReuseMetrics = {
 };
 export interface ProcessDelivery {
 	readonly computationDependencies: () => readonly TimelineDependency[];
-	readonly ownership: ProcessHandoffOwnership;
+	readonly lease: ComputationLease;
 	readonly metrics: () => LinuxProcessReuseMetrics;
 	/** True once the session already recorded an irrecoverable whole-branch provenance failure. */
 	readonly unadoptable?: () => boolean;
@@ -862,12 +860,11 @@ function processComputation(input: ProcessComputationInput, publication: AbortSi
 		sourceMounts: readFileSync("/proc/self/mountinfo", "utf8"),
 		publication,
 		lease,
-		ownership: new ProcessHandoffOwnership(input.acceptOperationScope, lease),
 		release: undefined as (() => Promise<void>) | undefined,
 		adoptable: input.adoptable !== false,
 		scope: snapshotExecutionScope(input.scope),
 		ownWriters: [] as SessionWriter[],
-		retire: (): Promise<void>[] => registry.withdrawOwner(session.ownership, "independent"),
+		retire: (): Promise<void>[] => registry.withdrawOwner(lease, "independent"),
 		computations: [] as TimelineDependency[],
 		incompleteReasons: new Set<string>(),
 		onUnadoptable: input.onUnadoptable,
@@ -1080,8 +1077,8 @@ interface ProcessConsumer {
 		onRetryAfterDelivery?: () => void;
 		acquireExecution?: ExecutionResourceContext["acquireExecution"];
 	};
-	readonly producer?: Pick<ProcessHandoff, "ownership" | "advance"> & { readonly projectOutputs?: boolean };
-	readonly waiterOwnership?: ProcessHandoffOwnership;
+	readonly producer?: Pick<ProcessHandoff, "lease" | "advance"> & { readonly projectOutputs?: boolean };
+	readonly waiterLease?: ComputationLease;
 }
 interface ObservedImage {
 	readonly pid: number;
@@ -1137,7 +1134,7 @@ function processLookupKeys(prototype: ExecPrototype) {
 	const { executablePath, argvDigest } = prototype;
 	return { weakKey, aliasKey, silentStderrKey, weakKeys, executablePath, commandKey: processCommandKey(executablePath, argvDigest) };
 }
-interface NativeObservation extends Pick<ExecutionResourceContext, "inputs" | "acceptOperationScope"> {
+interface NativeObservation extends Pick<ExecutionResourceContext, "inputs" | "lease"> {
 	readonly scope?: ExecutionScope;
 	closed: boolean;
 	readonly reuseEnabled: boolean;
@@ -1172,14 +1169,14 @@ export class LinuxProcessReuseBackend {
 		observe: (computations: readonly TimelineDependency[]) => void,
 		inputs?: ExecutionResourceContext["inputs"],
 		reuseEnabled = true,
-		acceptOperationScope?: ExecutionResourceContext["acceptOperationScope"],
+		lease?: ComputationLease,
 	): Promise<Value> {
 		const observation: NativeObservation = {
 			scope: snapshotExecutionScope(scope),
 			closed: false,
 			reuseEnabled,
 			inputs: reuseEnabled ? inputs : undefined,
-			acceptOperationScope,
+			lease,
 			computations: [] as TimelineDependency[],
 			heldClock: new ActorHeldClock(),
 			metrics: emptyWorldReuseMetrics(),
@@ -1763,10 +1760,9 @@ export class LinuxProcessReuseBackend {
 				: canAdopt ? await prepare() : undefined;
 			const prototype = canAdopt ? identity?.prototype : undefined;
 			const scheduling = canAdopt ? identity?.scheduling : undefined;
-			const actorLease = new ComputationLease();
-			lifetime.defer(actorLease.retain({ boosted: true, signal: request.signal }));
-			const ownership = new ProcessHandoffOwnership(nativeObs?.acceptOperationScope, actorLease);
-			const release = () => this.handoffs.withdrawOwner(ownership);
+			const lease = nativeObs?.lease ?? new ComputationLease();
+			if (!nativeObs?.lease) lifetime.defer(lease.retain({ boosted: true, signal: request.signal }));
+			const release = () => this.handoffs.withdrawOwner(lease);
 			lifetime.defer(release);
 			let top: ProcessHandoff | undefined;
 			if (identity) {
@@ -1777,7 +1773,7 @@ export class LinuxProcessReuseBackend {
 						if (this.unstableCommands.has(keys.commandKey)) return;
 						const acquired = await this.acquireProcess(keys, {
 							projection, scope: actorScope, signal: request.signal, delivery: "ready",
-							producer: prototype && actorScope && !publishSignal.aborted ? { ownership, projectOutputs: false } : undefined,
+							producer: prototype && actorScope && !publishSignal.aborted ? { lease, projectOutputs: false } : undefined,
 						});
 						if (acquired.kind === "work") {
 							top = acquired.work;
@@ -1795,9 +1791,9 @@ export class LinuxProcessReuseBackend {
 							hasWorkspaceEffects &&
 							acquired.producer &&
 							plan.certificate.producer.execution.authority === "speculative" &&
-							!acquired.producer.ownership.wholeClaimed
+							!acquired.producer.lease.wholeClaimed
 						) {
-							await acquired.producer.ownership.commit(() => replay.commitEffects());
+							await acquired.producer.lease.claimCommit(() => replay.commitEffects());
 						} else {
 							await replay.commitEffects();
 						}
@@ -1838,7 +1834,7 @@ export class LinuxProcessReuseBackend {
 				if (!this.unstableCommands.has(commandKey))
 					top = this.handoffs.begin(
 						{ key: processWeakKey(prototype), scope: actorScope },
-						{ executablePath: prototype.executablePath, ownership, commandKey },
+						{ executablePath: prototype.executablePath, lease, commandKey },
 					);
 			}
 			const topReservation: ProcessReservation | undefined =
@@ -1895,7 +1891,7 @@ export class LinuxProcessReuseBackend {
 					try {
 						const decision = await this.decideHeldExec(
 							held, held.scope, activeRecord, channel?.identity, info => { replayedInfo = info; },
-							preBarrier, proof, validationCache, ownership,
+							preBarrier, proof, validationCache, lease,
 						);
 						if (decision.kind === "continue") {
 							continued = true;
@@ -2266,7 +2262,7 @@ export class LinuxProcessReuseBackend {
 		const keys = processLookupKeys(prototype);
 		const reserved = await TimelineInterval.outside(() => this.acquireProcess(keys, {
 			projection, scope, signal, computation: session,
-			producer: inherited ? undefined : { ownership: session.ownership },
+			producer: inherited ? undefined : { lease: session.lease },
 			delivery: inherited ? "ready" : {
 				acquireExecution: input.acquireExecution, onRetryAfterDelivery: request && input.onRetryAfterDelivery,
 			},
@@ -2432,11 +2428,13 @@ export class LinuxProcessReuseBackend {
 				validating = undefined;
 			}));
 		return {
-			ownership: session.ownership,
+			lease: session.lease,
 			computationDependencies: () => Object.freeze([...session.computations]),
 			unadoptable: () => session.incompleteReasons.size > 0,
 			evidenceBytes: () =>
-				session.topLevelEvidence ? estimateStructuredBytes(session.topLevelEvidence) : 0,
+				session.topLevelEvidence?.tree
+					? collectEvidenceNodes(session.topLevelEvidence.tree).reduce((sum, node) => sum + node.ownBytes, 0)
+					: 0,
 			metrics: () => Object.freeze({ ...session.metrics }),
 			validate,
 			verifyContinuity,
@@ -3098,7 +3096,7 @@ export class LinuxProcessReuseBackend {
 					this.acquireProcess(keys, {
 						inputs: version,
 						projection: session.projection, scope: session.task.scope, session, signal,
-						producer: { ownership: session.task.ownership },
+						producer: { lease: session.task.lease },
 						// A live stream depends on its own reader making progress. It can consume a proven result, never wait for a different stream.
 						delivery: liveInput(domain?.context) ? "ready" : {
 							onRetryAfterDelivery: outlet ? session.onRetryAfterDelivery : undefined,
@@ -3329,7 +3327,7 @@ export class LinuxProcessReuseBackend {
 					if (response) return response;
 					signal.throwIfAborted();
 					const work = this.handoffs.begin({ ...keys, key: weakKey, scope: session.task.scope }, {
-						ownership: session.task.ownership, executablePath: keys.executablePath, commandKey,
+						lease: session.task.lease, executablePath: keys.executablePath, commandKey,
 					});
 					lookup = { kind: "work", work, joined: lookup.joined };
 				}
@@ -4330,7 +4328,7 @@ export class LinuxProcessReuseBackend {
 		const { scope, signal, delivery } = consumer;
 		return this.handoffs.acquire({
 			key, aliasKey, silentStderrKey, commandKey, scope, signal, inputs: consumer.inputs,
-			waiterOwnership: consumer.waiterOwnership,
+			waiterLease: consumer.waiterLease,
 			...(delivery === "ready"
 				? { join: false }
 				: { ...delivery, join: () => !this.unstableCommands.has(commandKey) }),
@@ -4630,7 +4628,7 @@ export class LinuxProcessReuseBackend {
 		preBarrier = false,
 		parentProof?: ReturnType<typeof executionDomainProof>,
 		validationCache?: SharedValidationCache,
-		waiterOwnership?: ProcessHandoffOwnership,
+		waiterLease?: ComputationLease,
 	): Promise<HeldExecDecision> {
 		return withForegroundPriority(async () => {
 		const observation = this.observations.getStore();
@@ -4748,7 +4746,7 @@ export class LinuxProcessReuseBackend {
 				return continued();
 			}
 			const result = await this.acquireProcess(keys, {
-				projection, scope, signal: process.signal, parentProof, validationCache, waiterOwnership, delivery: "ready",
+				projection, scope, signal: process.signal, parentProof, validationCache, waiterLease, delivery: "ready",
 			});
 			const acquired = result.kind === "hit" ? result : undefined;
 			settle = acquired?.settle;

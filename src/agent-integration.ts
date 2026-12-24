@@ -846,6 +846,7 @@ function assembleAgentExecutionHost(
 				servedActor: (backend, id) => executionWorlds.find(world => world.id === backend)
 					?.speculation?.servedActor?.(id) === true,
 				adoptable: (call, key) => canAdoptSpeculation(call.tool, key),
+				acceptOperationScope,
 				key: async (call) => calls.get(call)?.binding.action,
 				route: async (_call, key, signal, parent) =>
 					resolveExecutionRoute(key.tool, signal, key, parent?.checkpoint),
@@ -874,7 +875,6 @@ function assembleAgentExecutionHost(
 								callID,
 								signal,
 								executionScope: scope,
-								acceptOperationScope,
 								parentCheckpoint: parent?.checkpoint,
 							},
 						);
@@ -953,7 +953,7 @@ function assembleAgentExecutionHost(
 										if (steps) observedSteps.push(...steps);
 									},
 									resources.inputs,
-									{ cwd: options.cwd, signal, reuseEnabled: currentSettings.reuseEnabled, acceptOperationScope },
+									{ cwd: options.cwd, signal, reuseEnabled: currentSettings.reuseEnabled, lease: resources.lease },
 								),
 							{
 								computationDependencies: () => observedSteps,

@@ -21,7 +21,7 @@ import { createLinuxProcessBenchmark, textOutput } from "./linux-process-fixture
 import { executionRecords, observeExecution, selectExecutionSubtree, watchExecutionInputs, traceTail, writesWithin, type ExecutionObservation } from "../src/execution-observer.ts";
 import { disposable, gated } from "./async.ts";
 import { temporaryDirectories } from "./filesystem.ts";
-import { effectCommitFailure } from "../src/execution-world.ts";
+import { ComputationLease, effectCommitFailure } from "../src/execution-world.ts";
 import {
 	collectEvidenceNodes,
 	createEvidenceTree,
@@ -29,7 +29,6 @@ import {
 	type DynamicDependency,
 } from "../src/provenance-certificate.ts";
 import {
-	ProcessHandoffOwnership,
 	ProcessHandoffRegistry,
 	ProcessReusePlanner,
 	createSharedValidationCache,
@@ -673,7 +672,7 @@ async function publishOutput(
 	const key = certificate.weakKey;
 	const work = await registry.acquire({
 		key, scope, lookup: async () => undefined,
-		producer: { executablePath: certificate.prototype.executablePath, ownership: new ProcessHandoffOwnership() },
+		producer: { executablePath: certificate.prototype.executablePath, lease: new ComputationLease() },
 	});
 	if (work.kind !== "work") throw new Error("expected a new producer");
 	expect(
@@ -703,7 +702,7 @@ async function publishOutput(
 		if (hit.kind !== "hit" || !hit.producer) throw new Error("expected a validated live handoff");
 		const event = hit.plan.certificate.result.journal[0];
 		if (event?.kind !== "output") throw new Error("expected a buffered output");
-		return { owner: hit.producer.ownership, output: hit.plan.artifacts.read(event.data), settle: hit.settle };
+		return { owner: hit.producer.lease, output: hit.plan.artifacts.read(event.data), settle: hit.settle };
 	};
 }
 
@@ -794,7 +793,7 @@ test("whole process ownership keeps sink commit exclusive and recovers on recove
 	const consume = await publishOutput(store, registry, "42");
 	const { owner, output, settle } = await consume();
 	await expect(
-		owner.commit(async () => {
+		owner.claimCommit(async () => {
 			throw effectCommitFailure(new Error("stale"), "recoverable");
 		}),
 	).rejects.toThrow();
@@ -805,8 +804,8 @@ test("whole process ownership keeps sink commit exclusive and recovers on recove
 		await appendFile(sink, output);
 		return Number(output.toString());
 	};
-	const runs = [owner.commit(apply), owner.commit(apply)];
-	await expect(owner.commit(async () => 0)).rejects.toThrow("already claimed");
+	const runs = [owner.claimCommit(apply), owner.claimCommit(apply)];
+	await expect(owner.claimCommit(async () => 0)).rejects.toThrow("already claimed");
 	result.resolve();
 	expect(await Promise.all(runs)).toEqual([42, 42]);
 	expect(await readFile(sink, "utf8")).toBe("42");
@@ -1268,7 +1267,7 @@ test("a consumer declining an incompatible input version can run without withdra
 	await using registry = disposable(new ProcessHandoffRegistry(store, store.limits.maxBytes));
 	const { weakKey: key, prototype: { executablePath } } = PROCESS_CERTIFICATE;
 	const scope = { sessionID: "same", turnID: "turn" };
-	const producer = () => ({ executablePath, ownership: new ProcessHandoffOwnership() });
+	const producer = () => ({ executablePath, lease: new ComputationLease() });
 	const source = registry.begin({ key, scope }, producer());
 	const decision = Promise.withResolvers<() => void>();
 	registry.observeRunning(key, source, async wait => {
@@ -1303,13 +1302,13 @@ test.each(["history lookup", "execution admission"])("a peer arriving during %s 
 	const { weakKey: key, prototype: { executablePath } } = PROCESS_CERTIFICATE;
 	const scope = { sessionID: "same", turnID: "turn" };
 	const commandKey = "pending";
-	const owner = new ProcessHandoffOwnership();
+	const owner = new ComputationLease();
 	let started = false;
 	const start = () => {
 		if (started) throw new Error("publication lost");
 		started = true;
 		const work = registry.begin({ key, scope }, {
-			executablePath, commandKey, ownership: owner,
+			executablePath, commandKey, lease: owner,
 			advance: () =>
 				registry.admitCompleted({
 					key,
@@ -1321,7 +1320,7 @@ test.each(["history lookup", "execution admission"])("a peer arriving during %s 
 		});
 	};
 	const hit = await registry.acquire({
-		key, scope, producer: { executablePath, commandKey, ownership: new ProcessHandoffOwnership() },
+		key, scope, producer: { executablePath, commandKey, lease: new ComputationLease() },
 		lookup: async (live) => {
 			if (live?.length) return { certificate: live[0]! };
 			if (stage === "history lookup") start();
@@ -1333,7 +1332,7 @@ test.each(["history lookup", "execution admission"])("a peer arriving during %s 
 	});
 	if (hit.kind !== "hit") throw new Error("duplicate execution");
 	expect(hit.joined).toBe(true);
-	expect(hit.producer?.ownership).toBe(owner);
+	expect(hit.producer?.lease).toBe(owner);
 	hit.settle?.(true);
 });
 
@@ -1365,7 +1364,7 @@ test("retireCommand wakes in-flight waiters and stops joining unstable commands 
 	).toBe(true);
 	const request = () => ({
 		key: flakyKey, scope, lookup: async () => undefined,
-		producer: { ownership: new ProcessHandoffOwnership(), executablePath: "/bin/tool", commandKey: flakyCmd },
+		producer: { lease: new ComputationLease(), executablePath: "/bin/tool", commandKey: flakyCmd },
 	});
 	for (const delivered of [false, true]) {
 		const producer = await registry.acquire(request());
@@ -1416,20 +1415,20 @@ test("handoff registry rejects same-owner self-joins and cross-owner wait-for cy
 	const keyA = sha256Digest("cycle-key-a");
 	const keyB = sha256Digest("cycle-key-b");
 	const cmdA = "/bin/tool\0cmdA";
-	const ownerA = new ProcessHandoffOwnership();
-	const ownerB = new ProcessHandoffOwnership();
+	const ownerA = new ComputationLease();
+	const ownerB = new ComputationLease();
 
-	// 1. Same-owner waiterOwnership (without producer) must skip its own in-flight handoff.
+	// 1. Same-owner waiterLease (without producer) must skip its own in-flight handoff.
 	const runningA = registry.begin(
 		{ key: keyA, scope },
-		{ ownership: ownerA, executablePath: "/bin/tool", commandKey: cmdA },
+		{ lease: ownerA, executablePath: "/bin/tool", commandKey: cmdA },
 	);
 	const selfRead = await registry.acquire({
 		key: keyA,
 		commandKey: cmdA,
 		scope,
 		join: true,
-		waiterOwnership: ownerA,
+		waiterLease: ownerA,
 		lookup: async () => undefined,
 	});
 	expect(selfRead.kind).toBe("miss");
@@ -1437,8 +1436,8 @@ test("handoff registry rejects same-owner self-joins and cross-owner wait-for cy
 	registry.withdraw(runningA);
 
 	// 2. Cross-owner cycle: A owns keyA, B owns keyB; A waits on keyB; B attempting keyA must break the cycle.
-	const workA = registry.begin({ key: keyA, scope }, { ownership: ownerA, executablePath: "/bin/tool", commandKey: cmdA });
-	const workB = registry.begin({ key: keyB, scope }, { ownership: ownerB, executablePath: "/bin/tool", commandKey: "/bin/tool\0cmdB" });
+	const workA = registry.begin({ key: keyA, scope }, { lease: ownerA, executablePath: "/bin/tool", commandKey: cmdA });
+	const workB = registry.begin({ key: keyB, scope }, { lease: ownerB, executablePath: "/bin/tool", commandKey: "/bin/tool\0cmdB" });
 	const aWaitingOnB = Promise.withResolvers<void>();
 	registry.observeRunning(keyB, workB, async () => {
 		aWaitingOnB.resolve();
@@ -1450,7 +1449,7 @@ test("handoff registry rejects same-owner self-joins and cross-owner wait-for cy
 		scope,
 		signal: waitAbort.signal,
 		lookup: async () => undefined,
-		producer: { ownership: ownerA, executablePath: "/bin/tool", commandKey: "/bin/tool\0cmdB" },
+		producer: { lease: ownerA, executablePath: "/bin/tool", commandKey: "/bin/tool\0cmdB" },
 	});
 	await aWaitingOnB.promise;
 
@@ -1459,7 +1458,7 @@ test("handoff registry rejects same-owner self-joins and cross-owner wait-for cy
 		key: keyA,
 		scope,
 		lookup: async () => undefined,
-		producer: { ownership: ownerB, executablePath: "/bin/tool", commandKey: cmdA },
+		producer: { lease: ownerB, executablePath: "/bin/tool", commandKey: cmdA },
 	});
 	expect(bAcquiresA.kind).toBe("work");
 	expect(bAcquiresA.joined).toBe(false);
@@ -1477,7 +1476,7 @@ test("handoff registry rejects same-owner self-joins and cross-owner wait-for cy
 		key: keyA,
 		scope,
 		lookup: async () => undefined,
-		producer: { ownership: ownerB, executablePath: "/bin/tool", commandKey: cmdA },
+		producer: { lease: ownerB, executablePath: "/bin/tool", commandKey: cmdA },
 	});
 	await bJoinedA.promise;
 	registry.withdraw(workA);

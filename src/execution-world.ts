@@ -568,12 +568,18 @@ export interface WorldCheckpoint {
 export class ExecutionRetired extends DOMException {
 	constructor() { super("Execution retired", "AbortError"); }
 }
-/** Shared computation lifecycle lease unifying upper cache consumers and lower execution resources. */
+/** Shared computation lifecycle lease unifying upper cache consumers, wait-cycle graph, scope transfer, commit claim, and lower execution resources. */
 export class ComputationLease {
 	private consumers = 0;
 	private boosted = 0;
 	private startedAt?: number;
 	private exitedAt?: number;
+	private readonly scopeOwner?: WeakRef<(scope: ExecutionScope, salvage?: boolean) => boolean>;
+	private commitState?: {
+		readonly apply: WeakRef<() => Promise<unknown>>;
+		readonly result: Promise<unknown>;
+	};
+	private readonly waitingOn = new Map<ComputationLease, number>();
 	private readonly idleListeners = new Set<() => void>();
 	private readonly boostListeners = new Set<(boosted: boolean) => void>();
 	private readonly waitListeners = new Set<(signal: AbortSignal, boosted: boolean) => (() => void) | void>();
@@ -583,8 +589,12 @@ export class ComputationLease {
 		readonly boosted: boolean;
 		readonly stops: Map<object, () => void>;
 	}>();
+	constructor(acceptScope?: (scope: ExecutionScope, salvage?: boolean) => boolean) {
+		if (acceptScope) this.scopeOwner = new WeakRef(acceptScope);
+	}
 	get activeConsumers(): number { return this.consumers; }
 	get isBoosted(): boolean { return this.boosted > 0; }
+	get wholeClaimed(): boolean { return this.commitState !== undefined; }
 	get processStartedAt(): number | undefined { return this.startedAt; }
 	get processExitedAt(): number | undefined { return this.exitedAt; }
 	get processDurationMs(): number | undefined {
@@ -594,6 +604,76 @@ export class ComputationLease {
 	}
 	liveProcessElapsedMs(now = performance.now()): number | undefined {
 		return this.processDurationMs ?? (this.startedAt !== undefined ? Math.max(0, now - this.startedAt) : undefined);
+	}
+	/** A live owner may transfer this computation beyond its production turn; age grants no reuse authority. */
+	acceptsScope(producer: ExecutionScope | undefined, consumer: ExecutionScope | undefined, salvage = false): boolean {
+		if (!producer || !consumer || producer.sessionID !== consumer.sessionID) return false;
+		return this.scopeOwner
+			? this.scopeOwner.deref()?.(consumer, salvage) === true
+			: producer.turnID === consumer.turnID;
+	}
+	/** Single-owner commit claim shared between a branch and its direct process handoff. */
+	async claimCommit<T>(apply: () => Promise<T>): Promise<T> {
+		const previous = this.commitState;
+		if (previous) {
+			if (previous.apply.deref() === apply) return previous.result as Promise<T>;
+			throw effectCommitFailure(new Error("process execution was already claimed"), "recoverable");
+		}
+		const state = {
+			apply: new WeakRef(apply),
+			result: Promise.resolve()
+				.then(apply)
+				.catch((error) => {
+					if (error instanceof EffectCommitFailure && error.disposition === "recoverable" && this.commitState === state)
+						this.commitState = undefined;
+					throw error;
+				}),
+		};
+		this.commitState = state;
+		return state.result as Promise<T>;
+	}
+	reaches(target: ComputationLease): boolean {
+		if (this === target) return true;
+		if (!this.waitingOn.size) return false;
+		const visited = new Set<ComputationLease>([this]);
+		const queue = [...this.waitingOn.keys()];
+		for (let i = 0; i < queue.length; i++) {
+			const cur = queue[i]!;
+			if (cur === target) return true;
+			if (visited.has(cur)) continue;
+			visited.add(cur);
+			for (const peer of cur.waitingOn.keys()) if (!visited.has(peer)) queue.push(peer);
+		}
+		return false;
+	}
+	/** Wait on a target lease with cycle-graph tracking and transitive priority boost propagation. */
+	waitOn(target: ComputationLease, options?: { readonly boosted?: boolean; readonly signal?: AbortSignal }): () => void {
+		this.waitingOn.set(target, (this.waitingOn.get(target) ?? 0) + 1);
+		const signal = options?.signal;
+		const baseBoost = options?.boosted === true;
+		const releaseBase = target.retain({ boosted: baseBoost, signal });
+		let releaseBoost: (() => void) | undefined;
+		const syncBoost = (active: boolean) => {
+			if (active) {
+				if (!releaseBoost && !signal?.aborted) releaseBoost = target.retain({ boosted: true, signal });
+			} else {
+				const release = releaseBoost;
+				releaseBoost = undefined;
+				release?.();
+			}
+		};
+		const stopBoost = !baseBoost ? this.onBoost(syncBoost) : undefined;
+		let released = false;
+		return () => {
+			if (released) return;
+			released = true;
+			stopBoost?.();
+			syncBoost(false);
+			releaseBase();
+			const count = (this.waitingOn.get(target) ?? 1) - 1;
+			if (count > 0) this.waitingOn.set(target, count);
+			else this.waitingOn.delete(target);
+		};
 	}
 	retain(options?: { readonly boosted?: boolean; readonly signal?: AbortSignal }): () => void {
 		const boost = options?.boosted === true;
@@ -673,7 +753,6 @@ export interface ExecutionResourceContext {
 	readonly lease?: ComputationLease;
 	readonly inputs?: (path?: string) => Iterable<object>;
 	readonly onInputSource?: (source: object) => void;
-	readonly acceptOperationScope?: (scope: ExecutionScope, salvage?: boolean) => boolean;
 	/** A failed root receipt. Backends with independent publications report the current set,
 	 * including an empty set. Only a root-only route can reject the entire computation. */
 	readonly onUnadoptable?: (
@@ -905,7 +984,7 @@ interface ExecutionWorldLifecycle<Context, Output, ObservationContext> {
 			readonly action: ActionKey | undefined;
 			readonly scope: ExecutionScope;
 			readonly inputs?: ExecutionResourceContext["inputs"];
-			readonly acceptOperationScope?: ExecutionResourceContext["acceptOperationScope"];
+			readonly lease?: ComputationLease;
 			readonly cwd?: string;
 			readonly signal?: AbortSignal;
 			readonly enabled?: boolean;
@@ -1135,7 +1214,7 @@ export class ExecutionWorldRouter<Context, Output, ObservationContext = Context>
 		context?: {
 			readonly cwd: string;
 			readonly signal?: AbortSignal;
-			readonly acceptOperationScope?: ExecutionResourceContext["acceptOperationScope"];
+			readonly lease?: ComputationLease;
 			readonly reuseEnabled?: boolean;
 		},
 	): Promise<Value> {
