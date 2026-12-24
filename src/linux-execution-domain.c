@@ -1832,6 +1832,46 @@ static __always_inline struct pi_object_version *write_version(struct pi_domain_
   *key = (struct pi_domain_record){0, bucket, 1};
   return bpf_map_lookup_elem(&overflow_versions, &bucket);
 }
+struct retain_ctx {
+  struct pending_write *pending;
+  struct pi_domain_record key;
+  struct pi_object_version *object;
+  struct pi_version_clock *clock;
+  unsigned binding;
+  unsigned atime_only;
+  unsigned retained;
+};
+static long retain_object_slot(unsigned long index, struct retain_ctx *ctx) {
+  if (index >= PI_DOMAIN_PENDING_OBJECTS)
+    return 1;
+  struct pending_write *pending = ctx->pending;
+  if (pending->objects[index].type == ctx->key.type &&
+      pending->objects[index].first == ctx->key.first &&
+      pending->objects[index].second == ctx->key.second) {
+    if (!pending->asynchronous) pending->slot_flags[index] &= ~PI_SLOT_ASYNC_ONLY;
+    if (!ctx->atime_only) pending->slot_flags[index] &= ~PI_SLOT_ATIME_ONLY;
+    if (ctx->binding && !(pending->slot_flags[index] & PI_SLOT_BINDING)) {
+      pending->slot_flags[index] |= PI_SLOT_BINDING;
+      __sync_fetch_and_add(&ctx->object->binding_active, 1);
+    }
+    ctx->retained = 1;
+    return 1;
+  }
+  if (!pending->objects[index].second) {
+    pending->objects[index] = ctx->key;
+    pending->slot_flags[index] =
+      (pending->asynchronous ? PI_SLOT_ASYNC_ONLY : 0) |
+      (ctx->atime_only ? PI_SLOT_ATIME_ONLY : 0) |
+      (ctx->binding ? PI_SLOT_BINDING : 0);
+    __sync_fetch_and_add(&ctx->object->active, 1);
+    __sync_fetch_and_add(&ctx->clock->active, 1);
+    if (ctx->binding)
+      __sync_fetch_and_add(&ctx->object->binding_active, 1);
+    ctx->retained = 1;
+    return 1;
+  }
+  return 0;
+}
 static __always_inline int changed(struct pi_domain_record key, unsigned uncertain,
                                    unsigned long filesystem) {
   if (!key.second) return 0;
@@ -1866,34 +1906,9 @@ static __always_inline int changed(struct pi_domain_record key, unsigned uncerta
     uncertain |= 16;
   if (uncertain && !__sync_fetch_and_or(&object->uncertain, uncertain))
     __sync_fetch_and_add(&clock->uncertain, 1);
-  unsigned retained = 0;
-  for (unsigned index = 0; index < PI_DOMAIN_PENDING_OBJECTS; index++) {
-    if (pending->objects[index].type == key.type && pending->objects[index].first == key.first &&
-        pending->objects[index].second == key.second) {
-      if (!pending->asynchronous) pending->slot_flags[index] &= ~PI_SLOT_ASYNC_ONLY;
-      if (!atime_only) pending->slot_flags[index] &= ~PI_SLOT_ATIME_ONLY;
-      if (binding && !(pending->slot_flags[index] & PI_SLOT_BINDING)) {
-        pending->slot_flags[index] |= PI_SLOT_BINDING;
-        __sync_fetch_and_add(&object->binding_active, 1);
-      }
-      retained = 1;
-      break;
-    }
-    if (!pending->objects[index].second) {
-      pending->objects[index] = key;
-      pending->slot_flags[index] =
-        (pending->asynchronous ? PI_SLOT_ASYNC_ONLY : 0) |
-        (atime_only ? PI_SLOT_ATIME_ONLY : 0) |
-        (binding ? PI_SLOT_BINDING : 0);
-      __sync_fetch_and_add(&object->active, 1);
-      __sync_fetch_and_add(&clock->active, 1);
-      if (binding)
-        __sync_fetch_and_add(&object->binding_active, 1);
-      retained = 1;
-      break;
-    }
-  }
-  if (!retained) {
+  struct retain_ctx rctx = {pending, key, object, clock, binding, atime_only, 0};
+  bpf_loop(PI_DOMAIN_PENDING_OBJECTS, retain_object_slot, &rctx, 0);
+  if (!rctx.retained) {
     __sync_fetch_and_or(&clock->lost, 16);
     return 0;
   }
