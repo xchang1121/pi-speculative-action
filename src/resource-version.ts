@@ -66,8 +66,10 @@ import {
 	relativeFilesystemPath,
 	resourceBudgetError,
 	digestObject,
+	runDetachedBackground,
 	type Sha256Digest,
 	releaseOnce,
+	waitForForegroundIdle,
 } from "./primitives.ts";
 import { ensureNativeFilesystem, nativeFilesystem } from "./process-startup.mjs";
 import type { ProvenanceCertificateStore, StoredInputVersion } from "./reuse-store.ts";
@@ -2052,6 +2054,30 @@ export class ResourceReadView {
 	covers(target: string, scope: ResourceDependency["scope"]): boolean {
 		return this.retained && this.sealed && resourceCovers(this.resolveEntry(target, followsResource(scope)).entry, scope);
 	}
+	/** Read-only publication scope check used to avoid blocking unrelated cold lookups on background persistence. */
+	mayPublishPath(target: string, contentOnly: boolean): boolean {
+		const exact = this.entries.get(target);
+		if (exact) return !contentOnly || (exact.type === "file" && exact.content !== undefined);
+		if (contentOnly) return false;
+		for (let current = path.dirname(target); ; ) {
+			if (this.entries.get(current)?.type === "alias") return true;
+			const parent = path.dirname(current);
+			if (parent === current) return false;
+			current = parent;
+		}
+	}
+	preparedKeyDigests(): ReadonlySet<string> | undefined {
+		if (!this.prepared) return undefined;
+		let keys: Set<string> | undefined;
+		for (const [binding, values] of this.prepared.bindings) {
+			if (typeof binding !== "string") continue;
+			for (const [key, item] of values) {
+				if (item.phase === "retained" && item.data && item.destination === this)
+					(keys ??= new Set()).add(`${binding}\0${digestObject(key)}`);
+			}
+		}
+		return keys;
+	}
 	private resolveEntry(
 		target: string,
 		follow: boolean,
@@ -2631,6 +2657,7 @@ export class ResourceVersionManager {
 	async persist(
 		token: ResourceVersionToken,
 		inputs: readonly ResourceVersionToken[] = [],
+		demand?: AbortSignal,
 	): Promise<Sha256Digest> {
 		if (
 			!this.open ||
@@ -2676,6 +2703,7 @@ export class ResourceVersionManager {
 				for (const preparation of preparations) references.set(preparation.value.digest, preparation.value);
 				token.view!.assertComplete(true);
 				if (!this.open || !observations.length) throw new Error("persistent input owner changed");
+				if (demand) await waitForForegroundIdle(undefined, demand);
 				return (await this.persistentInputs!.store.putInputVersion(payload, [...references.values()])).id;
 			} finally {
 				proof.clear();
@@ -3396,32 +3424,40 @@ export class ResourceInputSession {
 		const manager = this.root(root);
 		const store = this.configuration.store;
 		let catalog: Promise<T> | undefined;
-		return () => {
-			if (!catalog) {
-				const limit = Math.min(store.limits.maxCertificates, speculativeConfig().filesystem.maxHistoryEntries);
-				const pending = manager
-					.assertPersistentStore()
-					.then(() => load(manager, limit))
-					.catch((error) => {
-						if (catalog === pending) catalog = undefined;
-						throw error;
-					});
-				catalog = pending;
-			}
-			return catalog;
+		return {
+			get: () => {
+				if (!catalog) {
+					const limit = Math.min(store.limits.maxCertificates, speculativeConfig().filesystem.maxHistoryEntries);
+					const pending = manager
+						.assertPersistentStore()
+						.then(() => load(manager, limit))
+						.catch((error) => {
+							if (catalog === pending) catalog = undefined;
+							throw error;
+						});
+					catalog = pending;
+				}
+				return catalog;
+			},
+			reset: () => {
+				catalog = undefined;
+			},
 		};
 	}
 	private targetRecords(root: string, signal: AbortSignal, maxCached = Infinity) {
 		const manager = this.root(root);
 		const store = this.configuration.store;
-		const catalog = this.lazyCatalog(root, (owner, limit) => store.inputPathIndex(owner.root, limit, signal));
+		const catalog = this.lazyCatalog(root, (owner, limit) => store.inputPathIndex(owner.root, limit, signal, false));
 		const records = new Map<Sha256Digest, Promise<StoredInputVersion | undefined>>();
 		return {
 			manager,
 			loadRecord: (id: Sha256Digest) =>
 				sharePromise(records, id, () => store.getInputVersion(id, signal), maxCached),
-			candidates: async (target: string, contentOnly = false) =>
-				(await catalog())(filesystemPathKey(path.resolve(manager.root, target)), contentOnly),
+			candidates: async (target: string, contentOnly = false) => {
+				const resolved = filesystemPathKey(path.resolve(manager.root, target));
+				if (await store.drainPendingInputsForPath?.(manager.root, resolved, contentOnly, signal)) catalog.reset();
+				return (await catalog.get())(resolved, contentOnly);
+			},
 		};
 	}
 	/** A native reader verifies its own live file digest. It only needs that file's immutable blocks and receipt. */
@@ -3449,7 +3485,7 @@ export class ResourceInputSession {
 	reader(root: string, signal: AbortSignal, retain = (token: ResourceVersionToken) => { this.lifecycle.own({ dispose: token.release }); }) {
 		const { manager, candidates, loadRecord } = this.targetRecords(root, signal);
 		const store = this.configuration.store;
-		const prepared = this.lazyCatalog(root, (owner, limit) => store.preparedInputIndex(owner.root, limit, signal));
+		const prepared = this.lazyCatalog(root, (owner, limit) => store.preparedInputIndex(owner.root, limit, signal, false));
 		const restored = new Map<string, Promise<ResourceVersionToken | undefined>>();
 		const session = this;
 		const restoreLeased = async (
@@ -3482,7 +3518,9 @@ export class ResourceInputSession {
 			if (preparation && !session.persistence.inputs && typeof store.preparedInputIndex === "function") {
 				if (!preparation.binding) return;
 				const prepKey = digestObject(preparation.key);
-				for (const id of (await prepared())(preparation.binding, prepKey)) {
+				if (await store.drainPendingInputsForPreparation?.(manager.root, preparation.binding, prepKey, signal))
+					prepared.reset();
+				for (const id of (await prepared.get())(preparation.binding, prepKey)) {
 					signal.throwIfAborted();
 					store.signal.throwIfAborted();
 					const record = await loadRecord(id);
@@ -3565,9 +3603,11 @@ export class ResourceInputSession {
 					unpins.push(input.view.pinForPublish());
 				}
 			}
-			const task = (async () => {
+			const demand = new AbortController();
+			const task = runDetachedBackground(async () => {
 				try {
-					await token.manager.persist(tokenSnap, inputSnaps);
+					await waitForForegroundIdle(undefined, demand.signal);
+					await token.manager.persist(tokenSnap, inputSnaps, demand.signal);
 				} catch {
 					/* Best-effort background persistence; hot in-memory pool already retains verified inputs. */
 				} finally {
@@ -3577,8 +3617,16 @@ export class ResourceInputSession {
 						Promise.resolve(releaseManager!()),
 					]);
 				}
-			})();
-			this.configuration.store.trackInputPublication(task);
+			});
+			this.configuration.store.trackInputPublication(task, {
+				root: token.root,
+				preparedKeys: token.view!.preparedKeyDigests(),
+				coversPath: (target, contentOnly) => {
+					for (const view of pinnedViews) if (view.mayPublishPath(target, contentOnly)) return true;
+					return false;
+				},
+				promote: () => demand.abort(),
+			});
 		} catch {
 			void Promise.allSettled([
 				...unpins.map((fn) => Promise.resolve(fn())),

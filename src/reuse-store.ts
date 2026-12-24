@@ -80,7 +80,14 @@ import {
 	type ProcessProvenanceCertificate,
 	type ProvenanceTaint,
 } from "./provenance-certificate.ts";
-import { PendingTasks, RuntimeLifecycleLane, waitForCompletion } from "./runtime-lifecycle.ts";
+import { RuntimeLifecycleLane, waitForCompletion } from "./runtime-lifecycle.ts";
+/** Scope metadata allowing targeted discovery queries to await only overlapping background input writes. */
+export interface InputPublicationScope {
+	readonly root: string;
+	readonly preparedKeys?: ReadonlySet<string>;
+	readonly coversPath?: (target: string, contentOnly: boolean) => boolean;
+	readonly promote?: () => void;
+}
 /** maxCertificates is the shared metadata-record limit, including persistent input versions. */
 export interface ProvenanceStoreLimits {
 	readonly maxCertificates: number;
@@ -895,7 +902,10 @@ export class ProvenanceCertificateStore {
 	private readonly acceptedTaints?: readonly ProvenanceTaint[];
 	private readonly reservedRoot: boolean;
 	private readonly lifecycle = new RuntimeLifecycleLane();
-	private readonly pendingInputPublications = new PendingTasks();
+	private readonly pendingInputPublications = new Set<{
+		task: Promise<unknown>;
+		readonly scope?: InputPublicationScope;
+	}>();
 	private readonly stopped = new AbortController();
 	private disposing?: Promise<void>;
 	private collection?: Promise<ProvenanceStoreGCResult>;
@@ -1000,8 +1010,58 @@ export class ProvenanceCertificateStore {
 	get signal(): AbortSignal {
 		return this.stopped.signal;
 	}
-	trackInputPublication(task: Promise<unknown>): void {
-		this.pendingInputPublications.track(task);
+	trackInputPublication(task: Promise<unknown>, scope?: InputPublicationScope): void {
+		const entry: { task: Promise<unknown>; readonly scope?: InputPublicationScope } = { task, scope };
+		entry.task = task.finally(() => {
+			this.pendingInputPublications.delete(entry);
+		});
+		this.pendingInputPublications.add(entry);
+		void entry.task.catch(() => {});
+	}
+	private async drainInputPublications(
+		predicate?: (scope: InputPublicationScope | undefined) => boolean,
+		signal?: AbortSignal,
+	): Promise<boolean> {
+		let drained = false;
+		for (;;) {
+			signal?.throwIfAborted();
+			const matching = predicate
+				? [...this.pendingInputPublications].filter((entry) => predicate(entry.scope))
+				: [...this.pendingInputPublications];
+			if (!matching.length) return drained;
+			drained = true;
+			for (const entry of matching) entry.scope?.promote?.();
+			const settled = Promise.allSettled(matching.map((entry) => entry.task));
+			if (signal) {
+				await waitForCompletion(settled, signal);
+				signal.throwIfAborted();
+			} else {
+				await settled;
+			}
+		}
+	}
+	drainPendingInputsForPreparation(
+		root: string,
+		binding: string,
+		prepKey: string,
+		signal?: AbortSignal,
+	): Promise<boolean> {
+		const composite = `${binding}\0${prepKey}`;
+		return this.drainInputPublications(
+			(scope) => !scope || (scope.root === root && scope.preparedKeys?.has(composite) === true),
+			signal,
+		);
+	}
+	drainPendingInputsForPath(
+		root: string,
+		target: string,
+		contentOnly: boolean,
+		signal?: AbortSignal,
+	): Promise<boolean> {
+		return this.drainInputPublications(
+			(scope) => !scope || (scope.root === root && (!scope.coversPath || scope.coversPath(target, contentOnly))),
+			signal,
+		);
 	}
 	/** Own the complete read, including input proofs and their handle cleanup. */
 	read<T>(operation: (signal: AbortSignal) => Promise<T>, signal?: AbortSignal): Promise<T> {
@@ -1293,7 +1353,9 @@ export class ProvenanceCertificateStore {
 		});
 	}
 	async getInputVersion(id: Sha256Digest, signal?: AbortSignal): Promise<StoredInputVersion | undefined> {
-		await this.pendingInputPublications.drain();
+		const existing = await this.record("input_versions", id, decodeInputVersion, signal);
+		if (existing || !this.pendingInputPublications.size) return existing;
+		await this.drainInputPublications(undefined, signal);
 		return this.record("input_versions", id, decodeInputVersion, signal);
 	}
 	async findPreparedInputCandidates(query: {
@@ -1302,7 +1364,7 @@ export class ProvenanceCertificateStore {
 		prepKey: string;
 		limit?: number;
 	}, signal?: AbortSignal): Promise<readonly StoredInputVersion[]> {
-		await this.pendingInputPublications.drain();
+		await this.drainPendingInputsForPreparation(query.root, query.binding, query.prepKey, signal);
 		const limit = query.limit ?? this.configuration.current.filesystem.maxHistoryEntries;
 		if (!isSafeCount(limit, 1, this.configuration.current.filesystem.maxHistoryEntries))
 			throw new Error("invalid input discovery limit");
@@ -1316,8 +1378,12 @@ export class ProvenanceCertificateStore {
 		return candidates;
 	}
 	/** One revision-keyed index supplies preparation candidate hints for a whole resource query. */
-	async preparedInputIndex(root: string, limit: number, signal: AbortSignal) {
-		await this.pendingInputPublications.drain();
+	async preparedInputIndex(root: string, limit: number, signal: AbortSignal, drain = true) {
+		if (drain)
+			await this.drainInputPublications(
+				(scope) => !scope || (scope.root === root && Boolean(scope.preparedKeys?.size)),
+				signal,
+			);
 		if (!isSafeCount(limit, 1, this.configuration.current.filesystem.maxHistoryEntries))
 			throw new Error("invalid input discovery limit");
 		const revisionRows = await this.query("SELECT revision FROM changes WHERE path = ''", [], signal);
@@ -1372,7 +1438,7 @@ export class ProvenanceCertificateStore {
 	}
 	/** Finite discovery hints, newest publication first; every row still needs current input and CAS validation. */
 	async *candidatesInputVersions(root: string, limit: number, signal?: AbortSignal): AsyncGenerator<StoredInputVersion> {
-		await this.pendingInputPublications.drain();
+		await this.drainInputPublications((scope) => !scope || scope.root === root, signal);
 		if (!isSafeCount(limit, 1, this.configuration.current.filesystem.maxHistoryEntries))
 			throw new Error("invalid input discovery limit");
 		yield* this.records(
@@ -1505,8 +1571,8 @@ export class ProvenanceCertificateStore {
 		return all;
 	}
 	/** One read snapshot supplies path hints for a whole resource query, filtering by path before capping at limit. */
-	async inputPathIndex(root: string, limit: number, signal: AbortSignal) {
-		await this.pendingInputPublications.drain();
+	async inputPathIndex(root: string, limit: number, signal: AbortSignal, drain = true) {
+		if (drain) await this.drainInputPublications((scope) => !scope || scope.root === root, signal);
 		if (!isSafeCount(limit, 1, this.configuration.current.filesystem.maxHistoryEntries))
 			throw new Error("invalid input discovery limit");
 		const idPageSize = Math.max(1, Math.min(512, Math.floor(this.maxReadBytes / 160)));
@@ -1849,7 +1915,7 @@ export class ProvenanceCertificateStore {
 	}
 	/** Physical snapshots include uncommitted crash debris; a metadata revision cannot cache them. */
 	async stats(_refresh = false): Promise<ProvenanceStoreStats> {
-		await this.pendingInputPublications.drain();
+		await this.drainInputPublications();
 		const limits = this.limits;
 		const inventory = await this.inventory();
 		const referenced = new Set(
@@ -1871,7 +1937,7 @@ export class ProvenanceCertificateStore {
 		return (this.collection ??= this.publication.exit(() =>
 			this.lifecycle
 				.admit(async () => {
-					await this.pendingInputPublications.drain();
+					await this.drainInputPublications();
 					const revision = Number(
 						(await this.query("SELECT revision FROM changes WHERE path = ''", []))[0]?.revision ?? 0,
 					);
@@ -1886,13 +1952,13 @@ export class ProvenanceCertificateStore {
 	async drain(): Promise<void> {
 		clearTimeout(this.maintenance);
 		this.maintenance = undefined;
-		await this.pendingInputPublications.drain();
+		await this.drainInputPublications();
 		await this.lifecycle.drain();
 		if (this.lifecycle.sealed) return this.dispose();
 		await this.lifecycle.serialize(() => this.closeDatabase());
 	}
 	dispose(): Promise<void> {
-		return (this.disposing ??= this.pendingInputPublications.drain().then(() => {
+		return (this.disposing ??= this.drainInputPublications().then(() => {
 			this.stopped.abort(new Error("provenance store is closed"));
 			clearTimeout(this.maintenance);
 			this.maintenance = undefined;
@@ -1928,7 +1994,7 @@ export class ProvenanceCertificateStore {
 		});
 	}
 	async clear(): Promise<ProvenanceStoreGCResult> {
-		await this.pendingInputPublications.drain();
+		await this.drainInputPublications();
 		return this.exclusive(
 			async (database) => {
 				const before = await this.inventory(database);
