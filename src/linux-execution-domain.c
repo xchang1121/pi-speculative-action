@@ -2996,34 +2996,6 @@ static int write_value(const char *directory, const char *name, const char *valu
   return error;
 }
 
-static int read_cgroup_stats(const char *directory, unsigned long long *usage_usec, unsigned long long *pids_current) {
-  char path[PATH_MAX];
-  char line[256];
-  if (snprintf(path, sizeof(path), "%s/cpu.stat", directory) >= (int)sizeof(path))
-    return -1;
-  FILE *cpu_file = fopen(path, "re");
-  if (!cpu_file)
-    return -1;
-  int found_usage = 0;
-  while (fgets(line, sizeof(line), cpu_file)) {
-    if (sscanf(line, "usage_usec %llu", usage_usec) == 1) {
-      found_usage = 1;
-      break;
-    }
-  }
-  fclose(cpu_file);
-  if (!found_usage)
-    return -1;
-  if (snprintf(path, sizeof(path), "%s/pids.current", directory) >= (int)sizeof(path))
-    return -1;
-  FILE *pids_file = fopen(path, "re");
-  if (!pids_file)
-    return -1;
-  int found_pids = fscanf(pids_file, "%llu", pids_current) == 1;
-  fclose(pids_file);
-  return found_pids ? 0 : -1;
-}
-
 static int apply_domain_weight(const char *directory, int low_priority) {
   int weight_err = 0;
   if (cpu_control_enabled) {
@@ -4606,15 +4578,7 @@ static int respond(struct pi_domain_packet *message, const struct ucred *peer, p
       if (error && error != ENOENT)
         return error;
     }
-    unsigned long long usage_usec = 0;
-    unsigned long long pids_current = 0;
-    if (!read_cgroup_stats(group->path, &usage_usec, &pids_current)) {
-      message->values[0] = usage_usec;
-      message->values[1] = pids_current;
-      message->count = 2;
-    } else {
-      message->count = 0;
-    }
+    message->count = 0;
     return 0;
   }
   struct pi_domain_state state;

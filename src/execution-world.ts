@@ -1107,9 +1107,38 @@ type ExecutionWorldAdmission<Context, Output, ObservationContext> = (
 	world: ExecutionWorld<Context, Output, ObservationContext>,
 	operation: ExecutionWorldEntry,
 ) => string | undefined;
-/** The only authority allowed to resolve, prepare, fork, and dispose speculative tool execution. */
-export class ExecutionWorldRouter<Context, Output, ObservationContext = Context> {
-	protected readonly lifecycle: RuntimeLifecycleLane;
+const REUSED_FAILURE = Symbol("reused tool failure");
+/**
+ * Source-neutral description of one concrete tool operation.
+ *
+ * Tool adapters resolve schema and host details before entering this boundary. Isolation,
+ * validation, reuse, and authoritative execution therefore do not depend on Bash syntax or on
+ * Pi's built-in tool names.
+ */
+export type AuthoritativeToolExecutor<Output> = (operation: ToolOperation) => Promise<Output>;
+type AuthoritativeExecutionOutcome<Output> =
+	| { readonly status: "succeeded"; readonly output: Output }
+	| { readonly status: "failed"; readonly error: unknown };
+export type AuthoritativeExecutionSettlement<Output> = AuthoritativeExecutionOutcome<Output> & {
+	readonly durationMs: number;
+	readonly toolExecution: TimelineInterval;
+};
+export interface AuthoritativeExecutionHooks<Output> {
+	readonly computationDependencies?: () => readonly TimelineDependency[];
+	/** Optional reuse provider. A poisoned commit propagates; non-commit provider failures fall through. */
+	readonly reuse?: () => Promise<Output | undefined>;
+	/** Best-effort authoritative observation. Failure never replaces the Actor result or error. */
+	readonly settled?: (settlement: AuthoritativeExecutionSettlement<Output>) => void | Promise<void>;
+}
+/**
+ * The sole lifecycle boundary for authoritative and speculative tool execution.
+ *
+ * Authoritative calls own optional reuse, Actor fallback, timing, and observation around the
+ * supplied executor. Speculative calls fork an execution world. Keeping both paths here creates
+ * one structural seam for effect transactions, provenance certificates, and persistent reuse.
+ */
+export class ToolExecutionGateway<Context, Output, ObservationContext = Context> {
+	private readonly lifecycle: RuntimeLifecycleLane;
 	private readonly speculationEnabled: (backend: string) => boolean;
 	private readonly admission?: ExecutionWorldAdmission<Context, Output, ObservationContext>;
 	private readonly worldsByID = new Map<string, ExecutionWorld<Context, Output, ObservationContext>>();
@@ -1241,7 +1270,7 @@ export class ExecutionWorldRouter<Context, Output, ObservationContext = Context>
 	}
 	/** Select a capture-capable world and snapshot its baseline before host execution. */
 	async captureAuthoritativeResult(
-		request: ExecutionWorldRequest,
+		request: ExecutionWorldRequest & { readonly callID?: string },
 		preparation: ExecutionWorldPreparation,
 		context: ObservationContext,
 	): Promise<CapturedExecutionWorldResult<Output> | undefined> {
@@ -1258,9 +1287,12 @@ export class ExecutionWorldRouter<Context, Output, ObservationContext = Context>
 					await capture.dispose();
 					throw new Error("input_only_capture_required");
 				}
+				const finalRoute = capture.inputsOnly
+					? Object.freeze({ ...route, reuse: "shared_result" as const })
+					: route;
 				return Object.freeze({
-					route: capture.inputsOnly ? Object.freeze({ ...route, reuse: "shared_result" as const }) : route,
-					capture,
+					route: finalRoute,
+					capture: wrapAuthoritativeCapture(capture, finalRoute),
 					computationDependencies,
 				});
 			}),
@@ -1496,72 +1528,6 @@ export class ExecutionWorldRouter<Context, Output, ObservationContext = Context>
 	): void {
 		this.routeObservations.set(`${id}:${kind}`, { state, cwd, detail });
 	}
-}
-function supportsTool(
-	operation: {
-		readonly tools?: readonly string[];
-	},
-	tool: string | undefined,
-): boolean {
-	return tool === undefined || operation.tools === undefined || operation.tools.includes(tool);
-}
-const REUSED_FAILURE = Symbol("reused tool failure");
-/**
- * Source-neutral description of one concrete tool operation.
- *
- * Tool adapters resolve schema and host details before entering this boundary. Isolation,
- * validation, reuse, and authoritative execution therefore do not depend on Bash syntax or on
- * Pi's built-in tool names.
- */
-export type AuthoritativeToolExecutor<Output> = (operation: ToolOperation) => Promise<Output>;
-type AuthoritativeExecutionOutcome<Output> =
-	| {
-			readonly status: "succeeded";
-			readonly output: Output;
-	  }
-	| {
-			readonly status: "failed";
-			readonly error: unknown;
-	  };
-export type AuthoritativeExecutionSettlement<Output> = AuthoritativeExecutionOutcome<Output> & {
-	readonly durationMs: number;
-	readonly toolExecution: TimelineInterval;
-};
-export interface AuthoritativeExecutionHooks<Output> {
-	readonly computationDependencies?: () => readonly TimelineDependency[];
-	/** Optional reuse provider. A poisoned commit propagates; non-commit provider failures fall through. */
-	readonly reuse?: () => Promise<Output | undefined>;
-	/** Best-effort authoritative observation. Failure never replaces the Actor result or error. */
-	readonly settled?: (settlement: AuthoritativeExecutionSettlement<Output>) => void | Promise<void>;
-}
-/**
- * The sole lifecycle boundary for authoritative and speculative tool execution.
- *
- * Authoritative calls own optional reuse, Actor fallback, timing, and observation around the
- * supplied executor. Speculative calls fork an execution world. Keeping both paths here creates
- * one structural seam for effect transactions, provenance certificates, and persistent reuse.
- */
-export class ToolExecutionGateway<Context, Output, ObservationContext = Context> extends ExecutionWorldRouter<
-	Context,
-	Output,
-	ObservationContext
-> {
-	override async captureAuthoritativeResult(
-		request: ExecutionWorldRequest & {
-			readonly callID?: string;
-		},
-		preparation: ExecutionWorldPreparation,
-		context: ObservationContext,
-	): Promise<CapturedExecutionWorldResult<Output> | undefined> {
-		const captured = await super.captureAuthoritativeResult(request, preparation, context);
-		return (
-			captured &&
-			Object.freeze({
-				...captured,
-				capture: wrapAuthoritativeCapture(captured.capture, captured.route),
-			})
-		);
-	}
 	/** Reuse supplied an adopted failure: the Actor receives the error its native run throws, not a native rerun. */
 	static reusedFailure(message: string): Error {
 		return Object.assign(new Error(message), { [REUSED_FAILURE]: true });
@@ -1640,4 +1606,10 @@ export class ToolExecutionGateway<Context, Output, ObservationContext = Context>
 			}),
 		);
 	}
+}
+function supportsTool(
+	operation: { readonly tools?: readonly string[] },
+	tool: string | undefined,
+): boolean {
+	return tool === undefined || operation.tools === undefined || operation.tools.includes(tool);
 }

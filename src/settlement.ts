@@ -508,9 +508,6 @@ export type CandidateExecutionState<Output> =
 	| { readonly status: "running"; readonly startedAt: number }
 	| { readonly status: "succeeded"; readonly output: Output; readonly toolExecution: TimelineInterval; readonly executionMs: number }
 	| { readonly status: "failed" | "cancelled"; readonly cause: ResolutionCause; readonly executionMs: number };
-export type CandidateReservation =
-	| { readonly kind: "shared"; readonly owners: readonly string[] }
-	| { readonly kind: "exclusive"; readonly status: "available" | "reserved" | "consumed"; readonly turnID?: string };
 export type CandidateExecutionSettlement<Output> = Extract<
 	CandidateExecutionState<Output>,
 	{ readonly status: "succeeded" | "failed" | "cancelled" }

@@ -180,8 +180,8 @@ struct pi_domain_state {
  * metadata/input ABI; kinds 13+ are eBPF execution-observer records using the same header. */
 enum pi_execution_kind {
   PI_FORK = 13, PI_EXEC, PI_EXIT, PI_CALL, PI_PATH, PI_PATH2,
-  PI_RETURN = 20, PI_OUTPUT, PI_UNIX_ADDRESS, PI_OPEN_FILE, PI_FD_USE, PI_EXEC_PROJECTION,
-  PI_UNSUPPORTED_SYSCALL, PI_UNSUPPORTED_USE, PI_EXEC_CONTEXT, PI_EXEC_VEC
+  PI_RETURN = 20, PI_OUTPUT, PI_UNIX_ADDRESS, PI_OPEN_FILE, PI_FD_USE,
+  PI_UNSUPPORTED_SYSCALL = 26, PI_UNSUPPORTED_USE, PI_EXEC_CONTEXT, PI_EXEC_VEC
 };
 struct pi_event_file {
   unsigned long long inode;

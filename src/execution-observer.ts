@@ -299,7 +299,7 @@ function objectKey(file?: FileIdentity) {
 class FileBindings extends Map<string, string | FileIdentity | undefined> {
 	private readonly directories = new Set<string>();
 	readonly created = new Set<string>();
-	observe(record: BinaryRecord, confirmed: boolean, resolve?: (key: string) => string | undefined) {
+	observe(record: BinaryRecord, resolve?: (key: string) => string | undefined) {
 		const { name, args, paths, file, unnamed } = record;
 		if (name === "mkdir" || name === "mkdirat") {
 			for (const target of paths ?? []) this.directories.add(target);
@@ -310,7 +310,7 @@ class FileBindings extends Map<string, string | FileIdentity | undefined> {
 			const target = paths?.[0];
 			this.set(key, unnamed ?? resolve?.(key) ?? target);
 			if (unnamed) this.created.delete(key);
-			if (!confirmed || !target || unnamed) return;
+			if (!target || unnamed) return;
 			const flags = openFlagsOf(record);
 			if ((flags & LINUX_O_CREAT_EXCL) === LINUX_O_CREAT_EXCL ||
 				((name === "creat" || (flags & LINUX_O_CREAT) !== 0) && this.directories.has(path.posix.dirname(target))))
@@ -378,7 +378,6 @@ type BinaryRecord = {
 	sharedFiles?: boolean;
 	sharedFS?: boolean;
 	previous?: number;
-	broker?: boolean;
 	image?: string;
 	invokedPath?: string;
 	execCwd?: string;
@@ -397,10 +396,7 @@ type BinaryRecord = {
 	pathErrors?: number;
 	incomplete?: string;
 	pending?: boolean;
-	notified?: boolean;
-	response?: { readonly valid: boolean; readonly expected?: number };
 	returned?: boolean;
-	virtual?: string;
 	descriptorPath?: string;
 	unsupported?: { name?: string };
 	utsFingerprint?: Sha256Digest;
@@ -699,13 +695,7 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 		record: BinaryRecord,
 		processReuse: ReturnType<typeof speculativeConfig>["processReuse"],
 	) => {
-		if (!record.returned || (record.notified && !record.response)) return;
-		if (
-			record.response &&
-			(!record.response.valid ||
-				(record.response.expected !== undefined && record.result !== record.response.expected))
-		)
-			record.incomplete ??= "native_metadata_response_changed";
+		if (!record.returned) return;
 		record.pending = false;
 		calls.delete(id);
 		invalidateQueries(record);
@@ -717,8 +707,6 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 		const canDedup =
 			!record.incomplete &&
 			!record.unsupported &&
-			!record.virtual &&
-			!record.notified &&
 			!record.nullDevice &&
 			(record.pathErrors ?? 0) === 0 &&
 			(isStatCall
@@ -846,8 +834,6 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 				lastExecIdByPid.delete(pid);
 			}
 		}
-		if (kind === 10 || kind === 11 || kind === 138 || kind === 139)
-			throw new Error(`unsupported legacy native input frame ${kind}`);
 		if (kind === 26 || kind === 27) {
 			if (error || size !== (kind === 26 ? 8 : 0)) throw new Error("invalid unsupported syscall record");
 			let call = unsupportedCalls.get(id);
@@ -970,7 +956,6 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 				event.previous = body.readUInt32LE(24);
 				clearPidQueries(pid);
 				clearPidQueries(event.previous);
-				event.broker = Boolean(body.readUInt32LE(28));
 				const imagePath = tryPathname(body.subarray(32));
 				if (imagePath === undefined) event.incomplete = "non_utf8_pathname:image";
 				else {
@@ -983,10 +968,8 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 					event.incomplete = event.beforeExec.incomplete;
 				}
 				executing.delete(event.previous);
-				if (!event.broker) {
-					execById.set(id, event);
-					lastExecIdByPid.set(pid, id);
-				}
+				execById.set(id, event);
+				lastExecIdByPid.set(pid, id);
 			} else if (kind === 15 && size === 4) {
 				clearPidQueries(pid);
 				append(pid, stamp, "terminated", processReuse).result = body.readInt32LE();
@@ -1096,55 +1079,10 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 				}
 			}
 		} else if (kind === 21) (record.output ??= []).push(Buffer.from(body));
-		else if (kind === 25 && !size && isExec(record.name))
-			record.incomplete = "exec_projection_unproven";
-		else if (
-			kind === 0 &&
-			size === 80 &&
-			body.readUInt32LE(8) === record.pid &&
-			syscallNames[body.readUInt32LE(16)] === record.name
-		) {
-			if (!record.notified) record.notified = true;
-		} else if (kind === 1 || kind === 7) {
+		else if (kind === 7) {
 			const decoded = tryPathname(body);
 			if (decoded === undefined) record.incomplete ??= "non_utf8_pathname:" + record.name;
-			else {
-				const value = physicalName(decoded, privateUpper);
-				if (kind === 1) record.virtual = value;
-				else record.descriptorPath = value;
-			}
-		} else if (kind === 4 && size === 24) {
-			if (!record.response) {
-				const flags = body.readUInt32LE(20);
-				const responseError = body.readInt32LE(16);
-				record.response =
-					flags > 1 || responseError > 0
-						? { valid: false }
-						: flags & 1
-							? { valid: true }
-							: { valid: true, expected: responseError || Number(body.readBigInt64LE(8)) };
-				record.endAt = Math.max(record.endAt ?? record.at, epoch + stamp);
-				if (active) complete(id, record, processReuse);
-				else if (
-					!record.response.valid ||
-					(record.response.expected !== undefined && record.result !== record.response.expected)
-				) {
-					record.incomplete ??= "native_metadata_response_changed";
-				}
-			}
-		} else if (kind === 5) {
-			const restartErrno =
-				record.returned &&
-				(record.result === -512 || record.result === -513 || record.result === -514 || record.result === -516);
-			if (!restartErrno) record.incomplete ??= "native_metadata_rejected";
-			record.response ??= { valid: false };
-			record.pending = false;
-			record.endAt = Math.max(record.endAt ?? record.at, epoch + stamp);
-			if (active) {
-				const target = deferred.delete(record) ? materialize(record, processReuse) : record;
-				if (target !== record) calls.set(id, target);
-				if (target.returned) complete(id, target, processReuse);
-			}
+			else record.descriptorPath = physicalName(decoded, privateUpper);
 		} else if (kind === 9) {
 			if (!record.returned && !record.exec && !record.incomplete)
 				record.incomplete = "interrupted_execution_call:" + record.name;
@@ -1752,7 +1690,7 @@ export function watchExecutionInputs(root: { pid: number; start: number }, accep
 	const consume = (record: BinaryRecord) => {
 		if (record.child && !positions.has(record.child)) positions.set(record.child, 0);
 		if (record.paths === undefined || record.pending) pending.add(record);
-		else if (!record.broker) {
+		else {
 			if (record.blockingTaint && !accepted.includes(record.blockingTaint[0]))
 				blockingReason ??= `taint:${record.blockingTaint[1]}`;
 			if (record.result !== undefined && record.result >= 0 && record.paths?.length &&
@@ -1866,8 +1804,6 @@ export function traceTail(
 					),
 				),
 			];
-		if (record.virtual && !(record.layout & 0xf00))
-			return filePath(record.virtual) ? [lookupPath(record.virtual)!] : [];
 		const found: string[] = [];
 		for (let slot = 0; slot < 2; slot++) {
 			const name = record.operands[slot];
@@ -1948,7 +1884,7 @@ export function traceTail(
 			} else {
 				unsafe = true;
 				record.unsafeRecord = true;
-				if (targetStarted && !record.broker) {
+				if (targetStarted) {
 					blockingTaints.add("trace_incomplete");
 					blockingIncompleteDetail ??= `chdir_unproven:${record.name}`;
 					record.blockingTaint ??= ["trace_incomplete", `trace_incomplete:probe:chdir_unproven:${record.name}`];
@@ -1957,17 +1893,17 @@ export function traceTail(
 		}
 		if (ok) {
 			// O_EXCL prevents linking this file. Its directory remains a lookup input.
-			if (isOpen(record.name) && temporaryFile(record.file) && !record.broker && !record.pathErrors &&
+			if (isOpen(record.name) && temporaryFile(record.file) && !record.pathErrors &&
 				record.paths?.length === 1 && (openFlagsOf(record) & LINUX_O_EXCLUSIVE_TMPFILE) === LINUX_O_EXCLUSIVE_TMPFILE)
 				record.unnamed = record.file;
-			names.observe(record, !record.broker, resolvedCanonicalPath);
+			names.observe(record, resolvedCanonicalPath);
 		}
 		if (
 			ok &&
 			writesFile(record) &&
 			(record.paths?.length || !endpoint(TWO_FD_COPY_CALLS.has(record.name) ? record.anchors[1] : record.anchors[0]))
 		) {
-			const ephemeralOk = !record.broker && stepEphemeralState(liveEphemeralStates, record, undefined, undefined, liveEphemeralObjects);
+			const ephemeralOk = stepEphemeralState(liveEphemeralStates, record, undefined, undefined, liveEphemeralObjects);
 			const writePaths = record.paths?.length ? record.paths : undefined;
 			const followFlags = writePaths?.map((_, slot) => operandFollowsFinal(record, slot));
 			const naming = namingKind(record.name);
@@ -1980,7 +1916,7 @@ export function traceTail(
 				...(naming ? { naming } : {}),
 				...(writePaths ? { paths: writePaths } : {}),
 				...(followFlags?.some((follow) => !follow) ? { followFinal: followFlags } : {}),
-				...(!record.broker && writePaths && !ephemeralOk ? { irrevocable: true as const } : {}),
+				...(writePaths && !ephemeralOk ? { irrevocable: true as const } : {}),
 			};
 			record.tracedWrite = tracedWrite;
 			writes.push(tracedWrite);
@@ -2006,7 +1942,6 @@ export function traceTail(
 		} else if (
 			ok &&
 			targetStarted &&
-			!record.broker &&
 			(isOpen(record.name) || isExec(record.name) || record.name === "getdents" || record.name === "getdents64")
 		) {
 			const isListing = record.name === "getdents" || record.name === "getdents64";
@@ -2018,7 +1953,6 @@ export function traceTail(
 		} else if (
 			record.result === -2 &&
 			targetStarted &&
-			!record.broker &&
 			(isOpen(record.name) ||
 				isExec(record.name) ||
 				isStat(record.name) ||
@@ -2036,8 +1970,8 @@ export function traceTail(
 			unsafe = true;
 			record.unsafeRecord = true;
 		}
-		if (record.name === "image" && !record.broker) targetStarted = true;
-		if (targetStarted && !record.broker && !(record.result !== undefined && [-512, -513, -514, -516].includes(record.result))) {
+		if (record.name === "image") targetStarted = true;
+		if (targetStarted && !(record.result !== undefined && [-512, -513, -514, -516].includes(record.result))) {
 			if (record.incomplete) {
 				blockingTaints.add("trace_incomplete");
 				blockingIncompleteDetail ??= record.incomplete;
@@ -2145,7 +2079,6 @@ export function traceTail(
 			if (options.launchPath) {
 				if (
 					!members.size &&
-					!record.broker &&
 					record.name === "image" &&
 					(record.image === options.launchPath || record.beforeExec?.operands.includes(options.launchPath))
 				)
@@ -2154,7 +2087,7 @@ export function traceTail(
 				if (record.child) members.add(record.child);
 			}
 			appendGrouped(files, record.pid, record);
-			if (record.name === "image" && !record.broker)
+			if (record.name === "image")
 				images.push({ pid: record.pid, start: files.get(record.pid)!.length - 1, record });
 			if (record.child) parents.set(record.child, record.pid);
 			if (record.name === "image" && record.previous && record.previous !== record.pid)
@@ -2318,10 +2251,7 @@ function resolveExecutionRoot(
 	const candidates: { pid: number; start: number; depth: number }[] = [];
 	for (const [pid, lines] of byPid) {
 		const start = lines.findIndex(
-			(record) =>
-				record.name === "image" &&
-				!record.broker &&
-				(record.paths?.includes(target) || record.image === target),
+			(record) => record.name === "image" && (record.paths?.includes(target) || record.image === target),
 		);
 		if (start < 0) continue;
 		let parent = pid;
@@ -2418,7 +2348,7 @@ export async function findEphemeralSubtreeWrites(
 			for (const record of lines) {
 				const yieldPromise = slice();
 				if (yieldPromise) await yieldPromise;
-				if (!record.broker) mutableOrdered.push(record);
+				mutableOrdered.push(record);
 			}
 		}
 		if (mutableOrdered.length > 1) mutableOrdered.sort((a, b) => a.order - b.order);
@@ -2428,7 +2358,6 @@ export async function findEphemeralSubtreeWrites(
 	for (const record of ordered) {
 		const yieldPromise = slice();
 		if (yieldPromise) await yieldPromise;
-		if (record.broker) continue;
 		const ok = record.result !== undefined && record.result >= 0;
 		if (!ok || !writesFile(record)) continue;
 		if (!record.paths?.length) {
@@ -2451,7 +2380,6 @@ export async function findEphemeralSubtreeWrites(
 		if (yieldPromise) await yieldPromise;
 		if (localUses) for (const name of record.paths ?? [])
 			if (writtenPaths.has(name)) localUses.set(name, (localUses.get(name) ?? 0) + 1);
-		if (record.broker) continue;
 		if (record.incomplete || record.unsupported || record.pending) {
 			if (!record.paths?.length || record.paths.some((p) => writtenPaths.has(p))) return undefined;
 			continue;
@@ -2763,7 +2691,7 @@ export async function observeExecution(
 			Boolean(record.descriptorPath) &&
 			Boolean(record.anchors[0]) &&
 			record.resolved.length === 0;
-		if (record.pathErrors && !emptyPathStat && (!record.virtual || record.layout & 0xf00))
+		if (record.pathErrors && !emptyPathStat)
 			incomplete.add("unreadable_path:" + name);
 		if (record.incomplete || (record.pending && !record.exec)) {
 			incomplete.add(record.incomplete ?? "unfinished:" + name);
@@ -2922,7 +2850,7 @@ export async function observeExecution(
 			(isStat(name) || streamMetaCalls.has(name) || socketQuery || result === -11)
 		)
 			streamMetadataObserved = true;
-		if (ok) opened.observe(record, true);
+		if (ok) opened.observe(record);
 		if (ok && isOpen(name) && !record.unnamed) for (const entry of paths ?? []) recordOpened(entry);
 		if (isExec(name) && ok) for (const target of paths ?? []) recordOpened(target);
 		if ((name === "pipe" || name === "pipe2" || name === "socketpair") && ok)

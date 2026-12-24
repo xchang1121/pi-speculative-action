@@ -1308,10 +1308,17 @@ export class ProvenanceCertificateStore {
 		});
 	}
 	async getInputVersion(id: Sha256Digest, signal?: AbortSignal): Promise<StoredInputVersion | undefined> {
-		const existing = await this.record("input_versions", id, decodeInputVersion, signal);
+		digestHex(id);
+		const load = async () => {
+			const value = (await this.query("SELECT value FROM input_versions WHERE id = ?", [id], signal))[0]?.value;
+			const record = decodeInputVersion(value);
+			if (value !== undefined && record?.id !== id) throw new Error(`record integrity check failed for ${id}`);
+			return record;
+		};
+		const existing = await load();
 		if (existing || !this.pendingInputPublications.size) return existing;
 		await this.drainInputPublications(undefined, signal);
-		return this.record("input_versions", id, decodeInputVersion, signal);
+		return load();
 	}
 	async findPreparedInputCandidates(query: {
 		root: string;
@@ -1782,6 +1789,19 @@ export class ProvenanceCertificateStore {
 		}
 		return stmt;
 	}
+	private ensureReadonlySchemaSync(
+		handle: NonNullable<ProvenanceCertificateStore["readonlyDb"]>,
+		allowRefresh: boolean,
+	): boolean {
+		const sv = Number(
+			(this.prepareReadonly(handle, "PRAGMA schema_version").get() as { schema_version?: number | bigint } | undefined)
+				?.schema_version ?? -1,
+		);
+		if (handle.schemaVersion === sv) return true;
+		if (!allowRefresh || !hasMetadataSchema(handle.db)) return false;
+		handle.schemaVersion = sv;
+		return true;
+	}
 	private peekCertificateIndexSync() {
 		if (process.platform !== "linux" || this.publication.getStore()?.active || this.lifecycle.sealed || !this.readonlyDb || !this.certIndex)
 			return undefined;
@@ -1790,8 +1810,7 @@ export class ProvenanceCertificateStore {
 			const handle = this.readonlyDb;
 			if (handle.dev !== present.dev || handle.ino !== present.ino || this.certIndex.dev !== handle.dev || this.certIndex.ino !== handle.ino)
 				return undefined;
-			const sv = Number((this.prepareReadonly(handle, "PRAGMA schema_version").get() as { schema_version?: number | bigint } | undefined)?.schema_version ?? -1);
-			if (handle.schemaVersion !== sv) return undefined;
+			if (!this.ensureReadonlySchemaSync(handle, false)) return undefined;
 			const rev = Number((this.prepareReadonly(handle, "SELECT revision FROM changes WHERE path = ''").get() as { revision?: number | bigint } | undefined)?.revision ?? 0);
 			return this.certIndex.revision === rev ? this.certIndex : undefined;
 		} catch {
@@ -2174,24 +2193,6 @@ export class ProvenanceCertificateStore {
 			[key, ...extraTouched, ...references.map((reference) => this.objectKey(this.artifacts.artifactPath(reference.digest)))],
 		);
 	}
-	private async record<
-		T extends {
-			readonly id: Sha256Digest;
-		},
-	>(
-		table: "certificates" | "input_versions",
-		id: Sha256Digest,
-		decode: (value: unknown) => T | undefined,
-		signal?: AbortSignal,
-	): Promise<T | undefined> {
-		digestHex(id);
-		const value = (
-			await this.query(`SELECT value FROM ${table} WHERE id = ?`, [id], signal)
-		)[0]?.value;
-		const record = decode(value);
-		if (value !== undefined && record?.id !== id) throw new Error(`record integrity check failed for ${id}`);
-		return record;
-	}
 	/** One read snapshot supplies each finite candidate set; exact dependency validation still grants adoption. */
 	private async *records<
 		T extends {
@@ -2267,12 +2268,9 @@ export class ProvenanceCertificateStore {
 		signal: AbortSignal,
 	) {
 		const { handle, prepareCached } = opened;
-		const sv = Number((prepareCached("PRAGMA schema_version").get() as { schema_version?: number | bigint } | undefined)?.schema_version ?? -1);
-		if (handle.schemaVersion !== sv) {
-			if (!hasMetadataSchema(handle.db)) return undefined;
-			handle.schemaVersion = sv;
-			this.certIndex = undefined;
-		}
+		const prevSchema = handle.schemaVersion;
+		if (!this.ensureReadonlySchemaSync(handle, true)) return undefined;
+		if (handle.schemaVersion !== prevSchema) this.certIndex = undefined;
 		const readRev = () => Number((prepareCached("SELECT revision FROM changes WHERE path = ''").get() as { revision?: number | bigint } | undefined)?.revision ?? 0);
 		if (this.certIndex?.dev === handle.dev && this.certIndex.ino === handle.ino && this.certIndex.revision === readRev())
 			return this.certIndex;
@@ -2302,14 +2300,7 @@ export class ProvenanceCertificateStore {
 		const database = handle.db;
 		database.exec("BEGIN");
 		try {
-			const schemaVersion = Number(
-				(prepareCached("PRAGMA schema_version").get() as { schema_version?: number | bigint } | undefined)
-					?.schema_version ?? -1,
-			);
-			if (handle.schemaVersion !== schemaVersion) {
-				if (!hasMetadataSchema(database)) return;
-				handle.schemaVersion = schemaVersion;
-			}
+			if (!this.ensureReadonlySchemaSync(handle, true)) return;
 			const rows: Record<string, SQLOutputValue>[] = [];
 			let bytes = 0;
 			const maxReadBytes = this.maxReadBytes;

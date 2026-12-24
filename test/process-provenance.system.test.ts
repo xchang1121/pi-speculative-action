@@ -788,7 +788,7 @@ linux("allows pidfd_send_signal and waitid(P_PIDFD) on traced child processes wi
 	expect(b.fixture.backend.actorMetrics().wholeCommandHits).toBe(first.wholeCommandHits + 1);
 });
 
-test("executionRecords retires calls safely across out-of-order rejection, exit, and return frames", () => {
+test("executionRecords retires calls safely across out-of-order interrupt and return frames", () => {
 	const makeHeader = (id: bigint, kind: number, size: number, error = 0, pid = 42) => {
 		const buf = Buffer.alloc(48 + size);
 		buf.writeBigUInt64LE(1n, 0);
@@ -811,18 +811,13 @@ test("executionRecords retires calls safely across out-of-order rejection, exit,
 		return f;
 	};
 	const chunks: Buffer[] = [
-		// Case 1: kind 5 (rejected) arrives before kind 20 (PI_RETURN)
-		call(1n, 262 /* newfstatat */),
-		makeHeader(1n, 5, 0),
-		ret(1n, -2n),
-		// Case 2: kind 9 (interrupted) arrives before kind 4 (broker response) and kind 20
+		// kind 9 (interrupted) arrives before kind 20 (PI_RETURN)
 		call(2n, 257 /* openat */),
 		makeHeader(2n, 9, 0),
-		makeHeader(2n, 4, 24),
+		ret(2n, -2n),
 	];
 	const reader = observer.executionRecords(() => chunks.splice(0));
 	expect(() => reader.read()).not.toThrow();
-	expect(reader.journal.some((r) => r.incomplete === "native_metadata_rejected")).toBe(true);
 	expect(reader.journal.some((r) => r.incomplete === "interrupted_execution_call:openat")).toBe(true);
 });
 
