@@ -572,7 +572,8 @@ static void metadata_emit(struct pi_domain_event *event, struct pi_domain_state 
   if (event->error)
     event->size = 0;
   __u64 sequence = state->metadata_records;
-  long flags = (sequence & (PI_DOMAIN_RING_WAKEUP_BATCH - 1)) == (PI_DOMAIN_RING_WAKEUP_BATCH - 1)
+  long flags = event->kind == PI_EXIT ||
+               (sequence & (PI_DOMAIN_RING_WAKEUP_BATCH - 1)) == (PI_DOMAIN_RING_WAKEUP_BATCH - 1)
                    ? BPF_RB_FORCE_WAKEUP
                    : BPF_RB_NO_WAKEUP;
   if (event->size > sizeof(event->bytes) ||
@@ -2896,7 +2897,7 @@ static int metadata_record(void *context, void *data, size_t bytes) {
     }
     group->event_bytes += length;
     group->event_count++;
-    if (!group->observing || event->kind == PI_EXIT || event->kind == PI_EXEC)
+    if (!group->observing || event->kind == PI_EXIT)
       domain_notify(group, 1);
     return 0;
   }

@@ -346,6 +346,11 @@ test.skipIf(process.platform !== "linux")("native Actor children feed later Bash
 	await fixture.write("source.txt", "two\n");
 	expect(await run("cat source.txt; printf C")).toBe("two\nC");
 	expect(fixture.backend.actorMetrics().hits).toBe(second.hits);
+	// An exited Actor child seals and publishes online before the outer command finishes so a later child in the same command reuses it.
+	await fixture.write("source.txt", "three\n");
+	const beforeInline = fixture.backend.actorMetrics();
+	expect(await run("cat source.txt && sleep 0.3 && cat source.txt")).toBe("three\nthree\n");
+	expect(fixture.backend.actorMetrics().hits, JSON.stringify(fixture.backend.actorMetrics())).toBeGreaterThan(beforeInline.hits);
 });
 
 linux("uses the actual held process signal state for both publication and reuse", async () => {

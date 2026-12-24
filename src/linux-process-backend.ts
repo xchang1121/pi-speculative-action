@@ -126,6 +126,7 @@ import {
 	isNormalizedAbsolutePosix,
 	containsFilesystemPath as pathContains,
 	relativeFilesystemPath,
+	runDetachedBackground,
 	sha256Digest,
 	slash,
 	speculativeTempDir,
@@ -1957,17 +1958,13 @@ export class LinuxProcessReuseBackend {
 				child: ActorChildRecord,
 				snap: TraceTail,
 				platformFingerprint: string,
-				shared?: { readonly view: FilesystemReadView; readonly hostFacts: HostFactCache },
+				shared: { readonly view: FilesystemReadView; readonly hostFacts: HostFactCache },
 			): Promise<void> => {
 				let published = false;
-				const childDemand = new AbortController();
-				const stopDemand = child.lease.onBoost((boosted) => {
-					if (boosted) childDemand.abort();
-				});
 				const yieldChild = () =>
-					child.lease.isBoosted || child.lease.activeConsumers > 0
+					child.lease.isBoosted || child.lease.activeConsumers > 0 || this.publicationDemand.signal.aborted
 						? Promise.resolve()
-						: waitForForegroundIdle(publishSignal, AbortSignal.any([this.publicationDemand.signal, childDemand.signal]));
+						: waitForForegroundDrain(publishSignal);
 				try {
 					await yieldChild();
 					if (publishSignal.aborted || replayed.has(child.source.pid)) return;
@@ -1978,87 +1975,74 @@ export class LinuxProcessReuseBackend {
 					if (!events || exitResult === undefined) return;
 					const start = installedImageStart(events, source.installed);
 					if (start < 0 || (exitResult & 127) !== 0 || events.slice(0, start).some((e) => e.name === "terminated")) return;
-					const runWithView = async (view: FilesystemReadView, hostFacts: HostFactCache) => {
-						const endpoints = source.image.context.outputEndpoints;
-						const observed = await observeExecutionInterval(
-							snap,
-							{
-								image: source.image.executable, cwd: source.image.cwd, execution: { pid: source.pid, start },
-								outputEndpoints: endpoints, outputFlags: source.image.outputFlags ?? [0, 0],
-								captureOutput: true, platformFingerprint, scheduling: source.image.context.scheduling,
-								controlledSocket: channel, signal: publishSignal,
-							},
-							{ ...makeObserveEnv(view), requireEphemeralWrites: true },
+					const { view, hostFacts } = shared;
+					const endpoints = source.image.context.outputEndpoints;
+					const observed = await observeExecutionInterval(
+						snap,
+						{
+							image: source.image.executable, cwd: source.image.cwd, execution: { pid: source.pid, start },
+							outputEndpoints: endpoints, outputFlags: source.image.outputFlags ?? [0, 0],
+							captureOutput: true, platformFingerprint, scheduling: source.image.context.scheduling,
+							controlledSocket: channel, signal: publishSignal,
+						},
+						{ ...makeObserveEnv(view), requireEphemeralWrites: true },
+					);
+					if (observed.unsealedWrites || !observed.observation) {
+						if (canPublishCompleted) this.setError(undefined, "actor_child_unpublished:unsealed_writes", "tainted");
+						return;
+					}
+					const safeReplayed = collectSafeReplayed(observed.observation.pids ?? [], source.pid, endpoints, observed.ephemeralPaths);
+					if (!safeReplayed || !canPublishCompleted) {
+						fallbackObservations.push(observed.observation);
+						return;
+					}
+					const effects = nativeIntervalEffects(observed.observation, false);
+					if (effects.kind === "unproven") {
+						this.setError(undefined, `actor_child_unpublished:${effects.reason}`, "tainted");
+						fallbackObservations.push(observed.observation);
+						return;
+					}
+					const childPrototype = source.prototype ?? (await source.resolve());
+					if (!childPrototype) {
+						fallbackObservations.push(observed.observation);
+						return;
+					}
+					const completedAt = Math.max(startedAt, terminal!.start + monoToPerf);
+					const entry = await sealNativeInterval({
+						hostFacts, since: child.since, prototype: childPrototype, observation: observed.observation,
+						exit: { kind: "code", code: exitResult >> 8 },
+						computation: new TimelineInterval(startedAt, completedAt),
+						effects, whole: false, intervalLease: child.lease, reservation: child.reservation,
+						ephemeralPaths: observed.ephemeralPaths, replayed: safeReplayed, yieldTurn: yieldChild,
+					});
+					if (!entry) {
+						fallbackObservations.push(observed.observation);
+						return;
+					}
+					await yieldChild();
+					await this.publishIntervalCertificates([entry]);
+					published = true;
+					if (entry.input.dependencyCertificate.complete) {
+						const sealed = buildSealedChildSummary(
+							start, events[start]?.order, observed.observation, observed.observation.output, endpoints, observed.ephemeralPaths,
 						);
-						if (observed.unsealedWrites || !observed.observation) {
-							if (canPublishCompleted) this.setError(undefined, "actor_child_unpublished:unsealed_writes", "tainted");
-							return;
-						}
-						const safeReplayed = collectSafeReplayed(observed.observation.pids ?? [], source.pid, endpoints, observed.ephemeralPaths);
-						if (!safeReplayed || !canPublishCompleted) {
-							fallbackObservations.push(observed.observation);
-							return;
-						}
-						const effects = nativeIntervalEffects(observed.observation, false);
-						if (effects.kind === "unproven") {
-							this.setError(undefined, `actor_child_unpublished:${effects.reason}`, "tainted");
-							fallbackObservations.push(observed.observation);
-							return;
-						}
-						const childPrototype = source.prototype ?? (await source.resolve());
-						if (!childPrototype) {
-							fallbackObservations.push(observed.observation);
-							return;
-						}
-						const completedAt = Math.max(startedAt, terminal!.start + monoToPerf);
-						const entry = await sealNativeInterval({
-							hostFacts, since: child.since, prototype: childPrototype, observation: observed.observation,
-							exit: { kind: "code", code: exitResult >> 8 },
-							computation: new TimelineInterval(startedAt, completedAt),
-							effects, whole: false, intervalLease: child.lease, reservation: child.reservation,
-							ephemeralPaths: observed.ephemeralPaths, replayed: safeReplayed, yieldTurn: yieldChild,
-						});
-						if (!entry) {
-							fallbackObservations.push(observed.observation);
-							return;
-						}
-						await yieldChild();
-						await this.publishIntervalCertificates([entry]);
-						published = true;
-						if (entry.input.dependencyCertificate.complete) {
-							const sealed = buildSealedChildSummary(
-								start, events[start]?.order, observed.observation, observed.observation.output, endpoints, observed.ephemeralPaths,
-							);
-							if (sealed)
-								sealedNativeChildren.push({ pid: source.pid, sealed, evidence: entry.input.dependencyCertificate });
-						}
-					};
-					if (shared) {
-						await runWithView(shared.view, shared.hostFacts);
-					} else {
-						await withRetainedFilesystemReadView(() =>
-							withFilesystemReadView(undefined, async (view) => {
-								syncDomainFacts(rootWatch);
-								const hostFacts = new HostFactCache({
-									view, sourceRoot: options.sourceRoot, deniedPaths, files, signal: publishSignal, backing: rootWatch.facts,
-								});
-								await runWithView(view, hostFacts);
-							}),
-						);
+						if (sealed)
+							sealedNativeChildren.push({ pid: source.pid, sealed, evidence: entry.input.dependencyCertificate });
 					}
 				} catch (error) {
 					this.setError(undefined, `actor_child:${errorMessage(error)}`);
 				} finally {
-					stopDemand();
 					if (!published) this.handoffs.withdraw(child.reservation?.work);
 				}
 			};
 			const resolvedPlatform = () => prototype?.platformFingerprint ?? this.resolvePlatformFingerprint();
+			let traceNotified = false;
 			const childExitDriver = createEventDriver(async () => {
 				if (commandExited || !activeChildren.length || publishSignal.aborted) return;
 				const snap = await trace.read().catch(() => undefined);
 				if (!snap || commandExited || publishSignal.aborted) return;
 				const readyPlatform = await resolvedPlatform();
+				const exited: ActorChildRecord[] = [];
 				for (let i = activeChildren.length - 1; i >= 0; i--) {
 					const child = activeChildren[i]!;
 					const terminal = snap.byPid.get(child.source.pid)?.at(-1);
@@ -2067,11 +2051,36 @@ export class LinuxProcessReuseBackend {
 					child.releaseRunningLease();
 					if (child.reservation && (terminal.result & 127) === 0 && !replayed.has(child.source.pid))
 						this.handoffs.delivered(child.reservation.work);
-					childClosures.push(closeActorChild(child, snap, readyPlatform));
+					exited.push(child);
 				}
+				if (!exited.length) return;
+				childClosures.push(
+					runDetachedBackground(() =>
+						runDetachedPublication(async () => {
+							try {
+								await withRetainedFilesystemReadView(() =>
+									withFilesystemReadView(undefined, async (view) => {
+										syncDomainFacts(rootWatch);
+										const hostFacts = new HostFactCache({
+											view, sourceRoot: options.sourceRoot, deniedPaths, files, signal: publishSignal, backing: rootWatch.facts,
+										});
+										await mapFilesystem(exited, (child) => closeActorChild(child, snap, readyPlatform, { view, hostFacts }), publishSignal);
+									}),
+								);
+							} catch {
+								/* Aborted or disposed during detached child sealing; reservation withdrawn below. */
+							} finally {
+								if (publishSignal.aborted)
+									for (const child of exited) this.handoffs.withdraw(child.reservation?.work);
+							}
+						}),
+					),
+				);
 			});
 			const stopActorChildNotify = recording.onTrace(() => {
-				if (!commandExited && activeChildren.length && !publishSignal.aborted) childExitDriver.trigger();
+				if (commandExited || publishSignal.aborted) return;
+				if (activeChildren.length) childExitDriver.trigger();
+				else traceNotified = true;
 			});
 			lifetime.defer(() => {
 				stopActorChildNotify();
@@ -2099,10 +2108,13 @@ export class LinuxProcessReuseBackend {
 				const record: ActorImageRecorder | undefined = canAdopt ? (child) => {
 					const { pid, image } = child;
 					if (
+						coldInspected >= coldInspectBudget ||
 						(pid === root.pid && image.executable === root.executable) || replayed.has(pid) ||
 						!isPublishableOutputEndpoints(image.context.outputEndpoints)
 					)
 						return;
+					coldInspected++;
+					syncLocalIntercept();
 					const childLease = new ComputationLease();
 					let reservation: ProcessReservation | undefined;
 					if (child.prototype && actorScope && !publishSignal.aborted) {
@@ -2124,39 +2136,27 @@ export class LinuxProcessReuseBackend {
 						reservation,
 						releaseRunningLease: childLease.retain({ signal: publishSignal }),
 					});
+					if (traceNotified) {
+						traceNotified = false;
+						childExitDriver.trigger();
+					}
 				} : undefined;
 				const runHeldDecision = async (held: HeldExecProcess, preBarrier: boolean): Promise<HeldExecDecision> => {
 					if (root.skip(held.pid)) return { kind: "continue" };
 					let replayedInfo: ReplayedActorChild | undefined;
-					const activeRecord = coldInspected < coldInspectBudget ? record : undefined;
-					if (activeRecord) {
-						coldInspected++;
-						syncLocalIntercept();
-					}
-					let continued = false;
-					try {
-						const decision = await this.decideHeldExec(
-							held, held.scope, activeRecord, channel?.identity, info => { replayedInfo = info; },
-							preBarrier, proof, validationCache, lease,
-						);
-						if (decision.kind === "continue") {
-							continued = true;
-							return decision;
-						}
-						return {
-							...decision,
-							adopted: () => {
-								const out = decision.adopted?.();
-								if (replayedInfo) replayed.set(held.pid, replayedInfo);
-								return out;
-							},
-						};
-					} finally {
-						if (activeRecord && !continued) {
-							coldInspected--;
-							syncLocalIntercept();
-						}
-					}
+					const decision = await this.decideHeldExec(
+						held, held.scope, coldInspected < coldInspectBudget ? record : undefined, channel?.identity,
+						info => { replayedInfo = info; }, preBarrier, proof, validationCache, lease,
+					);
+					if (decision.kind === "continue") return decision;
+					return {
+						...decision,
+						adopted: () => {
+							const out = decision.adopted?.();
+							if (replayedInfo) replayed.set(held.pid, replayedInfo);
+							return out;
+						},
+					};
 				};
 				syncLocalIntercept(true);
 				try {
