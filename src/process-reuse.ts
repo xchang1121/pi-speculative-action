@@ -1912,7 +1912,6 @@ interface AcquireOptions<Plan> extends HandoffKeys {
 	readonly signal?: AbortSignal;
 	readonly lookup: ProcessHandoffLookup<Plan>;
 	readonly join?: boolean | (() => boolean);
-	readonly runningInterval?: "independent";
 	readonly inputs?: ProcessInputView;
 	readonly waiterLease?: ComputationLease;
 	readonly excludeHandoff?: (handoff: ProcessHandoff) => boolean;
@@ -1956,17 +1955,13 @@ export class ProcessHandoffRegistry {
 	get hasResults(): boolean {
 		return this.residents.size > 0;
 	}
-	/** Exact executable and command sets holding completed or live independent in-memory entries. */
-	activeFilter(): { readonly executables: ReadonlySet<string>; readonly commands?: ReadonlySet<string> } {
+	/** Exact executable and command sets currently holding completed in-memory entries. */
+	completedFilter(): { readonly executables: ReadonlySet<string>; readonly commands?: ReadonlySet<string> } {
 		const executables = new Set<string>();
 		const commands = new Set<string>();
 		let commandsComplete = true;
 		for (const record of this.residents.values()) {
-			const joinableRunning =
-				record.state.status === "running" &&
-				record.state.interval === "independent" &&
-				record.state.advance !== undefined;
-			if (record.state.status !== "completed" && !joinableRunning) continue;
+			if (record.state.status !== "completed") continue;
 			executables.add(record.executablePath);
 			if (commandsComplete) {
 				if (record.commandKey) commands.add(record.commandKey);
@@ -2178,11 +2173,7 @@ export class ProcessHandoffRegistry {
 							if (waiterLease && (record.lease === waiterLease || record.lease.reaches(waiterLease)))
 								return false;
 							if (!record.lease.acceptsScope(record.scope, scope, true)) return false;
-							return (
-								record.state.status === "running" &&
-								(!request.runningInterval ||
-									(record.state.interval === request.runningInterval && record.state.advance !== undefined))
-							);
+							return record.state.status === "running";
 						});
 				if (!eligible.length) {
 					if (!producer) break;

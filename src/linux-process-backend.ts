@@ -1077,7 +1077,6 @@ interface ProcessConsumer {
 	readonly delivery: "ready" | {
 		onRetryAfterDelivery?: () => void;
 		acquireExecution?: ExecutionResourceContext["acquireExecution"];
-		runningInterval?: "independent";
 	};
 	readonly producer?: Pick<ProcessHandoff, "lease" | "advance"> & { readonly projectOutputs?: boolean };
 	readonly waiterLease?: ComputationLease;
@@ -1497,7 +1496,7 @@ export class LinuxProcessReuseBackend {
 			boundary.updateFilter(true);
 			return;
 		}
-		const handoffFilter = this.handoffs.activeFilter();
+		const handoffFilter = this.handoffs.completedFilter();
 		const commands =
 			storeFilter.commands && handoffFilter.commands
 				? [...storeFilter.commands, ...handoffFilter.commands].filter((cmd) => !this.unstableCommands.has(cmd))
@@ -1851,16 +1850,12 @@ export class LinuxProcessReuseBackend {
 						if (clock && !replayed.has(pid)) closedChildren.push({ source: child, clock });
 					};
 				} : undefined;
-				const actorInputs: ProcessWait["inputs"] = {
-					root: options.sourceRoot,
-					modified: (target) => Boolean(trace.writtenPaths?.has(target)),
-				};
 				const runHeldDecision = async (held: HeldExecProcess, preBarrier: boolean): Promise<HeldExecDecision> => {
 					if (root.skip(held.pid)) return { kind: "continue" };
 					let replayedInfo: ReplayedActorChild | undefined;
 					const decision = await this.decideHeldExec(
 						held, held.scope, record, channel?.identity, info => { replayedInfo = info; },
-						preBarrier, proof, validationCache, lease, actorInputs,
+						preBarrier, proof, validationCache, lease,
 					);
 					if (decision.kind === "continue") return decision;
 					return {
@@ -3380,30 +3375,12 @@ export class LinuxProcessReuseBackend {
 									const { blockingReason, observed } = observeInputs(snap);
 									if (blockingReason) return { reason: blockingReason };
 									if (!waiting) return;
-									let hostChanges: ReturnType<NonNullable<typeof session.workspace.sourceChanges>> | undefined;
-									let hostChangedSet: Set<string> | undefined;
-									let hostChangesLoaded = false;
 									for (const [wait, cursor] of waiting) {
 										if (!wait.inputs) continue;
-										const liveHostWaiter = wait.inputs.root === session.sourceRoot;
-										if (liveHostWaiter && !hostChangesLoaded) {
-											hostChangesLoaded = true;
-											hostChanges = session.workspace.sourceChanges?.({ includeExcluded: true });
-											if (hostChanges && !hostChanges.uncertain && hostChanges.paths.length)
-												hostChangedSet = new Set(hostChanges.paths);
-										}
-										if (liveHostWaiter && hostChanges?.uncertain) {
-											wait.decline();
-											continue;
-										}
-										const startAt = liveHostWaiter && hostChangedSet?.size ? 0 : cursor;
-										for (let i = startAt; i < observed.length; i++) {
+										for (let i = cursor; i < observed.length; i++) {
 											if (wait.signal.aborted || stopped()) break;
 											const target = session.projection.toLogical(observed[i]!);
-											const changed =
-												(i >= cursor && (version.modified(target) || wait.inputs.modified(target))) ||
-												Boolean(liveHostWaiter && hostChangedSet?.has(target));
-											if (!changed) continue;
+											if (!version.modified(target) && !wait.inputs.modified(target)) continue;
 											if (await compare(target, wait.inputs.root).catch(() => false)) {
 												wait.decline();
 												break;
@@ -3614,7 +3591,6 @@ export class LinuxProcessReuseBackend {
 							if (!wait.signal.aborted && !stopped()) session.probes.watch(tail, probe);
 							return true;
 						}, domain ? "independent" : "enclosing");
-						if (domain && this.heldExecBoundary) this.syncHeldExecFilter();
 						let releaseWaitProbe: (() => void) | undefined;
 						if (!domain) {
 							session.probes.watch(tail, probe);
@@ -3986,7 +3962,6 @@ export class LinuxProcessReuseBackend {
 									const evidence = await captureDependencies(
 										{
 											kind: "sandbox", session, beforeView: before, effects: effects, external, privateBefore,
-											ownedWriters: [own, ...descendants],
 											resolvedTargets: delta.resolvedTargets,
 											continuity: { hostSince: runHostSince },
 										},
@@ -4229,7 +4204,6 @@ export class LinuxProcessReuseBackend {
 				const evidence = await captureDependencies(
 					{
 						kind: "sandbox", session, beforeView: capture.before, effects, external,
-						ownedWriters: session.task.ownWriters,
 						resolvedTargets: capture.resolvedTargets,
 						continuity: { hostSince: session.sealing.hostSince, sessionSeal: true },
 					},
@@ -4522,11 +4496,8 @@ export class LinuxProcessReuseBackend {
 			const used: Iterable<DynamicDependency> = privateInputs
 				? [...iterateEvidenceLeaves(evidenceTree)].filter((dep) => dep.kind === "file" && privateInputs!.has(dep.path))
 				: iterateEvidenceLeaves(evidenceTree);
-			const privateHit =
-				session && privateInputs && (used as DynamicDependency[]).length
-					? await privateInterference(session, new Set(privateInputs.keys()), privateSince).catch(() => "all" as const)
-					: undefined;
-			if (!isStable() || !privateUpperStable() || privateHit === "all" || Boolean(privateHit?.size)) {
+			if (!isStable() || !privateUpperStable() || (session && privateInputs && (used as DynamicDependency[]).length &&
+				await privateInterference(session, new Set(privateInputs.keys()), privateSince).catch(() => true))) {
 				await plan.artifacts.dispose();
 				return;
 			}
@@ -4591,10 +4562,10 @@ export class LinuxProcessReuseBackend {
 			return Boolean(commandKey && this.unstableCommands.has(commandKey));
 		};
 		const handoffAvailable = (): boolean => {
-			if (!this.handoffs.mayHaveExecutable(executablePath, false)) return false;
+			if (!this.handoffs.mayHaveExecutable(executablePath, true)) return false;
 			const commandKey = getCommandKey();
 			if (commandKey && this.unstableCommands.has(commandKey)) return false;
-			return commandKey === undefined || this.handoffs.mayHaveCommand(commandKey, executablePath, false);
+			return commandKey === undefined || this.handoffs.mayHaveCommand(commandKey, executablePath, true);
 		};
 		if (!reuseEnabled) return done(resolved(false));
 		if (handoffAvailable()) return done(resolved(true));
@@ -4615,7 +4586,6 @@ export class LinuxProcessReuseBackend {
 		parentProof?: ReturnType<typeof executionDomainProof>,
 		validationCache?: SharedValidationCache,
 		waiterLease?: ComputationLease,
-		actorInputs?: ProcessWait["inputs"],
 	): Promise<HeldExecDecision> {
 		return withForegroundPriority(async () => {
 		const observation = this.observations.getStore();
@@ -4725,17 +4695,15 @@ export class LinuxProcessReuseBackend {
 			const { weakKeys, commandKey } = keys;
 			if (
 				this.unstableCommands.has(commandKey) ||
-				(!this.handoffs.mayHaveAnyKey(weakKeys, false) &&
-					!this.handoffs.mayHaveCommand(commandKey, prototype.executablePath, false) &&
+				(!this.handoffs.mayHaveAnyKey(weakKeys, true) &&
+					!this.handoffs.mayHaveCommand(commandKey, prototype.executablePath, true) &&
 					this.store.hasAnyWeakKeyFast(weakKeys, prototype.executablePath, process.signal) === false)
 			) {
 				this.add(undefined, "misses");
 				return continued();
 			}
 			const result = await this.acquireProcess(keys, {
-				projection, scope, signal: process.signal, parentProof, validationCache, waiterLease,
-				inputs: actorInputs,
-				delivery: liveInput(snapshot.context) ? "ready" : { runningInterval: "independent" },
+				projection, scope, signal: process.signal, parentProof, validationCache, waiterLease, delivery: "ready",
 			});
 			const acquired = result.kind === "hit" ? result : undefined;
 			settle = acquired?.settle;
@@ -5330,7 +5298,6 @@ type DependencyCaptureEnv =
 			readonly effects: WorkspaceTransactionDiff;
 			readonly external: Awaited<ReturnType<typeof privateCommits>>;
 			readonly privateBefore?: PrivateView;
-			readonly ownedWriters?: readonly SessionWriter[];
 			readonly resolvedTargets?: ReadonlyMap<string, WorkspaceResolvedTarget>;
 			readonly continuity: {
 				readonly hostSince: bigint | undefined;
@@ -6295,7 +6262,7 @@ async function captureDependencies(
 	};
 }> {
 	if (env.kind === "native") return captureNativeDependencies(env, observations, runs);
-	const { session, beforeView, effects, external, privateBefore, ownedWriters, resolvedTargets, continuity } = env;
+	const { session, beforeView, effects, external, privateBefore, resolvedTargets, continuity } = env;
 	if (!effects.complete) throw new Error(`workspace effects are incomplete: ${effects.reason}`);
 	await using privateReads = FilesystemReadView.ambient();
 	const hostReads = await (session.task.hostReads ??= FilesystemReadView.open());
@@ -6974,13 +6941,7 @@ async function captureDependencies(
 	});
 	// Capture independent external inputs concurrently via shared eBPF-versioned host facts.
 	const remainingHostPaths = [...hostPaths.values()];
-	const neededPrivatePaths = new Set<string>();
-	const presentHostPaths = new Set<string>();
-	for (const item of remainingHostPaths) {
-		neededPrivatePaths.add(item.physical);
-		if (!item.absent) presentHostPaths.add(item.physical);
-	}
-	const images = await privateInputImages(session, neededPrivatePaths, privateBefore, ownedWriters, presentHostPaths);
+	const images = await privateInputImages(session, new Set(remainingHostPaths.map((item) => item.physical)), privateBefore);
 	const asyncHostPaths: ObservedHostPathRequest[] = [];
 	for (const item of remainingHostPaths) {
 		if (images.has(item.physical)) {
@@ -7576,13 +7537,11 @@ function privateRegularFileDependency(source: ReturnType<typeof privateSource>, 
 			}
 		: undefined;
 }
-/** Retained private-overlay preimages prove earlier writes, with traced interference excluded per path. */
+/** Retained private-overlay preimages prove earlier writes, with traced interference excluded. */
 async function privateInputImages(
 	session: ActiveSession,
 	needed: ReadonlySet<string>,
 	before?: PrivateView,
-	owned: readonly SessionWriter[] = [],
-	presentNeeded?: ReadonlySet<string>,
 ) {
 	const predecessors = new Set<string>();
 	const images = new Map<string, DynamicDependency[] | undefined>();
@@ -7592,7 +7551,7 @@ async function privateInputImages(
 		if (yieldPromise) await yieldPromise;
 		const source = privateSource(before, target);
 		let present = Boolean(source.entry?.captured.info.isFile());
-		if (!present && (!presentNeeded || presentNeeded.has(target))) {
+		if (!present) {
 			try {
 				present = lstatSync(privateBackingPath(session, target)).isFile();
 			} catch (error) {
@@ -7605,22 +7564,10 @@ async function privateInputImages(
 			images.set(target, dep ? [dep] : undefined);
 		}
 	}
-	if (predecessors.size) {
-		const interfered = await privateInterference(session, predecessors, before!.startedAt, owned);
-		if (interfered === "all" || interfered.size) {
-			for (const [target, dependencies] of images) {
-				if (
-					dependencies?.some(
-						(dependency) =>
-							dependency.kind === "file" &&
-							predecessors.has(dependency.path) &&
-							(interfered === "all" || interfered.has(dependency.path)),
-					)
-				)
-					images.set(target, undefined);
-			}
-		}
-	}
+	if (predecessors.size && (await privateInterference(session, predecessors, before!.startedAt)))
+		for (const [target, dependencies] of images)
+			if (dependencies?.some((dependency) => dependency.kind === "file" && predecessors.has(dependency.path)))
+				images.set(target, undefined);
 	return images;
 }
 /** Rebase every owned writer, including children retained as certificates, onto this run's private or host prestate. */
@@ -7784,14 +7731,12 @@ async function privateCommits(
 		}),
 	);
 
-	if (prestate && before.size) {
-		const interfered = await privateInterference(session, new Set(before.keys()), prestate.startedAt, owned);
-		if (interfered === "all") {
-			for (const target of before.keys()) before.set(target, undefined);
-		} else if (interfered.size) {
-			for (const target of interfered) if (before.has(target)) before.set(target, undefined);
-		}
-	}
+	if (
+		prestate &&
+		before.size &&
+		(await privateInterference(session, new Set(before.keys()), prestate.startedAt, owned))
+	)
+		for (const target of before.keys()) before.set(target, undefined);
 	const unproven = [...before].find(([, dependency]) => !dependency);
 	const proof = !diff.complete
 		? { kind: "incomplete" as const, reason: `external_effects:${diff.reason ?? "incomplete"}` }
@@ -7805,41 +7750,21 @@ async function privateInterference(
 	paths: ReadonlySet<string>,
 	since: number,
 	owned: readonly SessionWriter[] = [],
-): Promise<Set<string> | "all"> {
-	const watched = new Map<string, Set<string>>();
-	const watch = (key: string, target: string) => {
-		let set = watched.get(key);
-		if (!set) watched.set(key, (set = new Set()));
-		set.add(target);
-	};
-	for (const target of paths) {
+) {
+	const targets = new Set<string>();
+	for (const target of paths)
 		for (let name = target; ; name = path.dirname(name)) {
-			watch(name, target);
-			watch(path.join(session.privateUpper, name), target);
+			targets.add(name);
+			targets.add(path.join(session.privateUpper, name));
 			const liveOverlay = resolvePrivateOverlay(session.mounts, name);
-			if (liveOverlay) watch(path.join(liveOverlay.overlay.upperDir, liveOverlay.relative), target);
+			if (liveOverlay)
+				targets.add(path.join(liveOverlay.overlay.upperDir, liveOverlay.relative));
 			if (name === "/") break;
 		}
-	}
-	const interfered = new Set<string>();
-	const unsafe = await foreignWrites(
-		session.task.ownWriters,
-		{
-			from: since,
-			until: Date.now(),
-			owner: session.token,
-			exclude: owned.map((w) => w.id),
-			processes: new Set(owned.flatMap((w) => w.pids ?? [])),
-		},
-		(_, names) => {
-			for (const name of names) {
-				const hits = watched.get(name);
-				if (hits) for (const target of hits) interfered.add(target);
-			}
-			return false;
-		},
-	);
-	return unsafe ? "all" : interfered;
+	return foreignWrites(session.task.ownWriters, {
+		from: since, until: Date.now(), owner: session.token,
+		exclude: owned.map(w => w.id), processes: new Set(owned.flatMap(w => w.pids ?? [])),
+	}, (_, names) => names.some(name => targets.has(name)));
 }
 function speculativeProducerProof(ready: ReadyBackend, deniedPaths: readonly string[], policy = POLICY_ID) {
 	return Object.freeze({
