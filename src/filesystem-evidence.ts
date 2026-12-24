@@ -658,15 +658,7 @@ export class FilesystemReadView {
 				fd = openSync(target, constants.O_RDONLY | constants.O_DIRECTORY);
 			}
 			try {
-				const entries: DirectoryTypeEntry[] = [];
-				for (;;) {
-					const count = nativeFilesystem!(fd, nativeIoBuffer);
-					if (!Number.isInteger(count) || count > nativeIoBuffer.length) throw new Error("invalid_directory_read");
-					if (count < 0) throw filesystemReadError("directory read failed", count);
-					if (!count) break;
-					entries.push(...directoryImage(nativeIoBuffer.subarray(0, count), undefined, false));
-				}
-				return entries;
+				return drainGetdents(fd, nativeFilesystem!);
 			} finally {
 				closeSync(fd);
 			}
@@ -697,7 +689,7 @@ export class FilesystemReadView {
 				return directoryImage(nativeIoBuffer.subarray(start, start + used), undefined, false);
 			}
 		}
-		const entries: DirectoryTypeEntry[] = [];
+		let entries: DirectoryTypeEntry[] = [];
 		const openDetachedDir = (observe: (fd: number) => number) => {
 			try {
 				return this.open(target, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOATIME, observe);
@@ -707,13 +699,7 @@ export class FilesystemReadView {
 			}
 		};
 		openDetachedDir((fd) => {
-			for (;;) {
-				const count = this.reader!(fd, nativeIoBuffer);
-				if (!Number.isInteger(count) || count > nativeIoBuffer.length) throw new Error("invalid_directory_read");
-				if (count < 0) throw filesystemReadError("directory read failed", count);
-				if (!count) break;
-				entries.push(...directoryImage(nativeIoBuffer.subarray(0, count), undefined, false));
-			}
+			entries = drainGetdents(fd, this.reader!);
 			return 0;
 		});
 		return entries;
@@ -735,6 +721,17 @@ export class FilesystemReadView {
 	[Symbol.asyncDispose](): Promise<void> {
 		return this.close();
 	}
+}
+function drainGetdents(fd: number, read: (fd: number, buf: Buffer) => number): DirectoryTypeEntry[] {
+	const entries: DirectoryTypeEntry[] = [];
+	for (;;) {
+		const count = read(fd, nativeIoBuffer);
+		if (!Number.isInteger(count) || count > nativeIoBuffer.length) throw new Error("invalid_directory_read");
+		if (count < 0) throw filesystemReadError("directory read failed", count);
+		if (!count) break;
+		entries.push(...directoryImage(nativeIoBuffer.subarray(0, count), undefined, false));
+	}
+	return entries;
 }
 function mountPointFromLine(line: string): string {
 	return decodeMountInfoPath(line.split(" ")[4] ?? "");
@@ -1423,6 +1420,50 @@ export async function captureStableFile(
 	const takenAtMs = Date.now();
 	const verifyPath = observed?.verifyPath !== false;
 	const syncMaxBytes = BigInt(speculativeConfig().filesystem.chunkBytes);
+	const prepareCapture = async (before: BigIntStats, binding: FilesystemObjectHandle | undefined) => {
+		if (observed?.stat && !sameFilesystemIdentity(observed.stat, before))
+			throw new FilesystemCaptureChangedError("file_changed_during_capture");
+		if (Number.isFinite(maxBytes) && before.size > BigInt(Math.floor(maxBytes)))
+			throw new Error(`file_too_large:${before.size}`);
+		return verifyPath
+			? (observed?.realPath ?? (binding ? pinnedCanonicalPathLinux(binding.fd) : undefined) ?? (await view.realpath(target)))
+			: target;
+	};
+	const finalizeCapture = async (
+		before: BigIntStats,
+		after: BigIntStats,
+		bytesRead: number,
+		beforePath: string,
+		hashHex: string,
+		startedAt: number,
+		endedAt: number,
+		content: Buffer | undefined,
+		syncChunk?: Buffer,
+	): Promise<StableFilesystemCapture> => {
+		signal?.throwIfAborted();
+		if (bytesRead !== Number(before.size) || !sameFilesystemIdentity(before, after))
+			throw new FilesystemCaptureChangedError("file_changed_during_capture");
+		if (syncChunk && observed?.onChunk && bytesRead > 0) await observed.onChunk(syncChunk);
+		if (verifyPath) {
+			const { stat: pathStat, resolvedPath } = view.isNativeFastStat
+				? await view.statWithPath(target, false)
+				: (verifyPinnedPathLinux(target) ?? { stat: await view.stat(target), resolvedPath: undefined });
+			const afterPath = resolvedPath ?? (await view.realpath(target));
+			if (beforePath !== afterPath || !sameFilesystemIdentity(after, pathStat))
+				throw new FilesystemCaptureChangedError("file_changed_during_capture");
+		}
+		const computation = new TimelineInterval(startedAt, endedAt);
+		const result = {
+			hash: hashHex,
+			bytesRead,
+			stat: after,
+			...(content ? { content } : {}),
+			realPath: beforePath,
+			computation: observed?.recordTiming ? TimelineInterval.own(computation) : computation,
+		};
+		if (observed?.digest !== false) rememberCapture(result, takenAtMs);
+		return result;
+	};
 	if (
 		view.isNativeFastStat &&
 		process.platform === "linux" &&
@@ -1435,13 +1476,7 @@ export async function captureStableFile(
 			const before = fstatSync(binding.fd, { bigint: true });
 			if (!before.isFile()) throw new Error("not_regular_file");
 			if (before.size <= syncMaxBytes) {
-				if (observed?.stat && !sameFilesystemIdentity(observed.stat, before))
-					throw new FilesystemCaptureChangedError("file_changed_during_capture");
-				const beforePath = verifyPath
-			? (observed?.realPath ?? (binding ? pinnedCanonicalPathLinux(binding.fd) : undefined) ?? (await view.realpath(target)))
-			: target;
-				if (Number.isFinite(maxBytes) && before.size > BigInt(Math.floor(maxBytes)))
-					throw new Error(`file_too_large:${before.size}`);
+				const beforePath = await prepareCapture(before, binding);
 				const expectedSize = Number(before.size);
 				const flags =
 					constants.O_RDONLY |
@@ -1464,30 +1499,12 @@ export async function captureStableFile(
 				const after = fstatSync(dataFd, { bigint: true });
 				closeSync(dataFd);
 				dataFd = undefined;
-				signal?.throwIfAborted();
-				if (bytesRead !== expectedSize || !sameFilesystemIdentity(before, after))
-					throw new FilesystemCaptureChangedError("file_changed_during_capture");
 				const payload = buf.subarray(0, bytesRead);
 				const hashHex = observed?.digest !== false ? createHash("sha256").update(payload).digest("hex") : "";
-				const syncEndedAt = performance.now();
-				if (observed?.onChunk && bytesRead > 0) await observed.onChunk(payload);
-				if (verifyPath) {
-					const { stat: pathStat, resolvedPath } = await view.statWithPath(target, false);
-					const afterPath = resolvedPath ?? (await view.realpath(target));
-					if (beforePath !== afterPath || !sameFilesystemIdentity(after, pathStat))
-						throw new FilesystemCaptureChangedError("file_changed_during_capture");
-				}
-				const syncComputation = new TimelineInterval(syncStartedAt, syncEndedAt);
-				const result = {
-					hash: hashHex,
-					bytesRead,
-					stat: after,
-					...(retainContent ? { content: payload } : {}),
-					realPath: beforePath,
-					computation: observed?.recordTiming ? TimelineInterval.own(syncComputation) : syncComputation,
-				};
-				if (observed?.digest !== false) rememberCapture(result, takenAtMs);
-				return result;
+				return await finalizeCapture(
+					before, after, bytesRead, beforePath, hashHex, syncStartedAt, performance.now(),
+					retainContent ? payload : undefined, payload,
+				);
 			}
 		} catch (error) {
 			signal?.throwIfAborted();
@@ -1499,13 +1516,7 @@ export async function captureStableFile(
 	}
 	let { handle, binding, stat: before } = await openFilesystemFile(target, verifyPath, view);
 	try {
-		if (observed?.stat && !sameFilesystemIdentity(observed.stat, before))
-			throw new FilesystemCaptureChangedError("file_changed_during_capture");
-		const beforePath = verifyPath
-			? (observed?.realPath ?? (binding ? pinnedCanonicalPathLinux(binding.fd) : undefined) ?? (await view.realpath(target)))
-			: target;
-		if (Number.isFinite(maxBytes) && before.size > BigInt(Math.floor(maxBytes)))
-			throw new Error(`file_too_large:${before.size}`);
+		const beforePath = await prepareCapture(before, binding);
 		// Another pending read may precede a same-tick rewrite; read under this identity.
 		const hash = observed?.digest !== false ? createHash("sha256") : undefined;
 		const content = retainContent ? Buffer.allocUnsafe(Number(before.size)) : undefined;
@@ -1529,34 +1540,7 @@ export async function captureStableFile(
 		const hashHex = hash?.digest("hex") ?? "";
 		const readEndedAt = performance.now();
 		const after = await handle.stat({ bigint: true });
-		signal?.throwIfAborted();
-		if (bytesRead !== Number(before.size) || !sameFilesystemIdentity(before, after))
-			throw new FilesystemCaptureChangedError("file_changed_during_capture");
-		if (verifyPath) {
-			if (view.isNativeFastStat) {
-				const { stat: pathStat, resolvedPath } = await view.statWithPath(target, false);
-				const afterPath = resolvedPath ?? (await view.realpath(target));
-				if (beforePath !== afterPath || !sameFilesystemIdentity(after, pathStat))
-					throw new FilesystemCaptureChangedError("file_changed_during_capture");
-			} else {
-				const pinned = verifyPinnedPathLinux(target);
-				const afterPath = pinned?.resolvedPath ?? (await view.realpath(target));
-				const pathStat = pinned?.stat ?? (await view.stat(target));
-				if (beforePath !== afterPath || !sameFilesystemIdentity(after, pathStat))
-					throw new FilesystemCaptureChangedError("file_changed_during_capture");
-			}
-		}
-		const readComputation = new TimelineInterval(readStartedAt, readEndedAt);
-		const result = {
-			hash: hashHex,
-			bytesRead,
-			stat: after,
-			...(content ? { content } : {}),
-			realPath: beforePath,
-			computation: observed?.recordTiming ? TimelineInterval.own(readComputation) : readComputation,
-		};
-		if (hash) rememberCapture(result, takenAtMs);
-		return result;
+		return await finalizeCapture(before, after, bytesRead, beforePath, hashHex, readStartedAt, readEndedAt, content);
 	} catch (error) {
 		signal?.throwIfAborted();
 		throw error;

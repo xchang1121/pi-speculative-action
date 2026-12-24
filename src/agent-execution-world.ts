@@ -170,37 +170,35 @@ export function createResourceSnapshotExecutionWorld(
 				const execute = invocation?.filesystem;
 				if (!execute || context.parentCheckpoint)
 					throw new Error("Resource execution context is not supported");
-				const session = persistence && new ResourceInputSession(persistence, operations.maxBytes());
-				try {
-					const evaluate = () =>
+				const query = await runSessionResourceQuery(
+					persistence,
+					operations.maxBytes(),
+					(session) =>
 						evaluateResourceQuery(
-							undefined,
-							context,
-							invocation?.filesystemRoot ?? context.cwd,
-							(view) => execute(view, context),
-							actionSemantics,
-							operations.maxBytes(),
-							true,
-							undefined,
-							undefined,
-							session,
-						);
-					const query = await (session ? session.run(evaluate) : evaluate());
-					if (!query) throw new Error("resource_snapshot_budget_exceeded");
-					return resourceSnapshotBranch(
-						{ output: query.output },
-						query.versions,
-						context.action,
-						actionSemantics,
-						query.inputSource,
-						persistence,
-					);
-				} finally {
-					await session?.dispose();
-				}
+							undefined, context, invocation?.filesystemRoot ?? context.cwd,
+							(view) => execute(view, context), actionSemantics, operations.maxBytes(),
+							true, undefined, undefined, session,
+						),
+				);
+				if (!query) throw new Error("resource_snapshot_budget_exceeded");
+				return resourceSnapshotBranch(
+					{ output: query.output }, query.versions, context.action, actionSemantics, query.inputSource, persistence,
+				);
 			},
 		},
 	};
+}
+async function runSessionResourceQuery<Output>(
+	persistence: ResourceInputPersistence | undefined,
+	maxBytes: number,
+	run: (session: ResourceInputSession | undefined) => Promise<Output>,
+): Promise<Output> {
+	const session = persistence && maxBytes > 0 ? new ResourceInputSession(persistence, maxBytes) : undefined;
+	try {
+		return await (session ? session.run(() => run(session)) : run(undefined));
+	} finally {
+		await session?.dispose();
+	}
 }
 function readonlyResourceInvocation(
 	action: ActionKey,
@@ -371,19 +369,18 @@ export class ResourceObjectInputs {
 			const groups: (typeof entries)[] = [];
 			const step = Math.max(1, Math.ceil(entries.length / maxPartitions));
 			for (let index = 0; index < entries.length; index += step) groups.push(entries.slice(index, index + step));
+			const splitCapture = async (group: typeof entries) => {
+				if (group.length <= 1) return [];
+				const middle = Math.ceil(group.length / 2);
+				return [...(await captureGroup(group.slice(0, middle))), ...(await captureGroup(group.slice(middle)))];
+			};
 			const captureGroup = async (
 				group: typeof entries,
 			): Promise<{ readonly token: ResourceVersionToken; readonly group: typeof entries }[]> => {
 				if (!group.length) return [];
 				try {
 					const token = owned.adopt(
-						await this.session.capture(
-							undefined,
-							this.root,
-							PI_ACTION_SEMANTICS,
-							this.session.maxBytes,
-							new Map(group),
-						),
+						await this.session.capture(undefined, this.root, PI_ACTION_SEMANTICS, this.session.maxBytes, new Map(group)),
 						(item) => item.release(),
 					);
 					token.view?.seal();
@@ -391,32 +388,15 @@ export class ResourceObjectInputs {
 				} catch {
 					signal.throwIfAborted();
 				}
-				if (group.length === 1) return [];
-				const middle = Math.ceil(group.length / 2);
-				return [
-					...(await captureGroup(group.slice(0, middle))),
-					...(await captureGroup(group.slice(middle))),
-				];
+				return splitCapture(group);
 			};
 			const validated = (await mapFilesystem(groups, captureGroup, signal)).flat();
 			if (!validated.length) return 0;
-			const publishItem = async ({
-				token,
-				group,
-			}: {
-				readonly token: ResourceVersionToken;
-				readonly group: typeof entries;
-			}): Promise<number> => {
+			const publishItem = async ({ token, group }: (typeof validated)[number]): Promise<number> => {
 				if (await this.session.publish(token, signal, [], true)) return group.length;
 				signal.throwIfAborted();
-				if (group.length <= 1) return 0;
-				const middle = Math.ceil(group.length / 2);
-				const split = [
-					...(await captureGroup(group.slice(0, middle))),
-					...(await captureGroup(group.slice(middle))),
-				];
 				let count = 0;
-				for (const sub of split) count += await publishItem(sub);
+				for (const sub of await splitCapture(group)) count += await publishItem(sub);
 				return count;
 			};
 			return await this.session.configuration.store.withPublication(async () => {
@@ -874,40 +854,21 @@ export function resourceSnapshotBranch<Outcome extends WorldOutput<ToolSettlemen
 						)
 							return undefined;
 						const maxBytes = Math.max(0, version.view!.remainingBytes - inputBytes(versions.slice(1)));
-						const session =
-							persistence && maxBytes > 0 ? new ResourceInputSession(persistence, maxBytes) : undefined;
-						try {
-							const evaluate = () =>
-								evaluateResourceQuery(
-									versions,
-									request,
-									root,
-									(view) => execute(view, request),
-									semantics,
-									maxBytes,
-									false,
-									undefined,
-									undefined,
-									session,
-								);
-							const query = await (session ? session.run(evaluate) : evaluate());
-							return (
-								query &&
-								Object.assign(
-									resourceSnapshotBranch(
-										{ output: query.output },
-										query.versions,
-										request.action,
-										semantics,
-										query.inputSource,
-										persistence,
-									),
-									{ requiresQueryValidation: true as const },
-								)
-							);
-						} finally {
-							await session?.dispose();
-						}
+						const query = await runSessionResourceQuery(persistence, maxBytes, (session) =>
+							evaluateResourceQuery(
+								versions, request, root, (view) => execute(view, request), semantics,
+								maxBytes, false, undefined, undefined, session,
+							),
+						);
+						return (
+							query &&
+							Object.assign(
+								resourceSnapshotBranch(
+									{ output: query.output }, query.versions, request.action, semantics, query.inputSource, persistence,
+								),
+								{ requiresQueryValidation: true as const },
+							)
+						);
 					},
 				}
 			: {}),

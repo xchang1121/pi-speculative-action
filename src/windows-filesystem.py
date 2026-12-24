@@ -141,8 +141,6 @@ try:
                     checked(close_handle(handle))
                     del handles[argument]
                 value = None
-            elif operation == "count":
-                value = len(handles)
             else:
                 raise ValueError("unknown lease operation")
             response = {"value": value}

@@ -4432,6 +4432,35 @@ export class WorkspaceSandboxService {
 		}
 		return baseline.atimeShield.join(signal);
 	}
+	private async adoptBranchMount(
+		leases: LeaseScope,
+		driver: "thinkfs" | "overlayfs",
+		sourceRoot: string,
+		privateRoot: string,
+		lowerRoot: string,
+		preserveHardlinks: boolean,
+		options: WorkspaceSandboxOptions,
+		baselineGeneration?: ThinkfsBaselineGeneration,
+		extraLowerDirs?: readonly string[],
+		signal?: AbortSignal,
+	): Promise<MountedLiveOverlay> {
+		signal?.throwIfAborted();
+		if (driver === "thinkfs") {
+			return leases.adopt(
+				await this.thinkfsManager.mountBranch({
+					sourceRoot, privateRoot, needsInit: false, baselineGeneration, options, signal,
+				}),
+				(mount) => { this.stagingTasks.track(mount.close()); },
+			);
+		}
+		return leases.adopt(
+			await mountLinuxOverlayfs({
+				lowerRoot, extraLowerDirs, privateRoot, preserveHardlinks, options,
+				capabilityRegistry: this.overlayfsCapabilities,
+			}),
+			(mount) => mount.close(),
+		);
+	}
 	private async mountLiveOverlayBase(
 		sourceRoot: string,
 		input: {
@@ -4452,19 +4481,9 @@ export class WorkspaceSandboxService {
 		let overlay: MountedLiveOverlay;
 		let atimeShield: LiveOverlayAtimeShield | undefined;
 		if (driver === "thinkfs") {
-			signal?.throwIfAborted();
-			overlay = leases.adopt(
-				await this.thinkfsManager.mountBranch({
-					sourceRoot,
-					privateRoot: root,
-					needsInit: false,
-					baselineGeneration: input.thinkfsGeneration ?? input.baseline?.thinkfsGeneration,
-					options: overlayOpts,
-					signal,
-				}),
-				(mount) => {
-					this.stagingTasks.track(mount.close());
-				},
+			overlay = await this.adoptBranchMount(
+				leases, "thinkfs", sourceRoot, root, sourceRoot, false, overlayOpts,
+				input.thinkfsGeneration ?? input.baseline?.thinkfsGeneration, undefined, signal,
 			);
 		} else {
 			const overlayCapability = await this.overlayfsCapabilities.capability(overlayOpts);
@@ -4495,17 +4514,9 @@ export class WorkspaceSandboxService {
 					atimeShield = built;
 				}
 			}
-			signal?.throwIfAborted();
-			overlay = leases.adopt(
-				await mountLinuxOverlayfs({
-					lowerRoot: sourceRoot,
-					extraLowerDirs: atimeShield ? atimeShield.roots : undefined,
-					privateRoot: root,
-					preserveHardlinks: preservesHardlinks,
-					options: overlayOpts,
-					capabilityRegistry: this.overlayfsCapabilities,
-				}),
-				(mount) => mount.close(),
+			overlay = await this.adoptBranchMount(
+				leases, "overlayfs", sourceRoot, root, sourceRoot, preservesHardlinks, overlayOpts,
+				undefined, atimeShield ? atimeShield.roots : undefined, signal,
 			);
 		}
 		const pins: Awaited<ReturnType<typeof pinFilesystemObject>>[] = [];
@@ -6128,30 +6139,10 @@ export class WorkspaceSandboxService {
 				options.signal?.throwIfAborted();
 				sandboxRoot = lowerRoot;
 				overlay =
-					driver === "thinkfs"
-						? leases.adopt(
-								await this.thinkfsManager.mountBranch({
-									sourceRoot,
-									privateRoot: root,
-									needsInit: false,
-									baselineGeneration: thinkfsGeneration,
-									options,
-									signal: options.signal,
-								}),
-								(mount) => {
-									this.stagingTasks.track(mount.close());
-								},
-							)
-						: driver === "overlayfs"
-						? leases.adopt(
-								await mountLinuxOverlayfs({
-									lowerRoot: live ? sourceRoot : lowerRoot,
-									privateRoot: root,
-									preserveHardlinks,
-									options,
-									capabilityRegistry: this.overlayfsCapabilities,
-								}),
-								(mount) => mount.close(),
+					driver === "thinkfs" || driver === "overlayfs"
+						? await this.adoptBranchMount(
+								leases, driver, sourceRoot, root, live ? sourceRoot : lowerRoot,
+								preserveHardlinks, options, thinkfsGeneration, undefined, options.signal,
 							)
 						: undefined;
 				if (overlay) sandboxRoot = overlay.root;

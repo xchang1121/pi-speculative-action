@@ -38,6 +38,13 @@ import {
 	type ArtifactReference,
 } from "./content-chunks.ts";
 const artifactBlockBytes = () => speculativeConfig().filesystem.chunkBytes;
+function readExactSync(fd: number, target: Buffer, length: number, position: number): void {
+	for (let count = 0; count < length; ) {
+		const n = readSync(fd, target, count, length - count, position + count);
+		if (!n) throw new Error("artifact truncated");
+		count += n;
+	}
+}
 import {
 	createSealedArtifactImage,
 	FilesystemObjectLease,
@@ -507,12 +514,7 @@ export class ArtifactReadView implements VerifiedArtifactClosure {
 			return scratch.subarray(0, reference.size);
 		}
 		if (scratch && entry.inMemory && entry.object && scratch.length >= reference.size) {
-			const fd = entry.object.handle.fd;
-			for (let count = 0; count < reference.size; ) {
-				const n = readSync(fd, scratch, count, reference.size - count, count);
-				if (!n) throw new Error("artifact truncated");
-				count += n;
-			}
+			readExactSync(entry.object.handle.fd, scratch, reference.size, 0);
 			return scratch.subarray(0, reference.size);
 		}
 		return undefined;
@@ -653,13 +655,8 @@ export class ArtifactReadView implements VerifiedArtifactClosure {
 					if (this.retainValue(value)) return true;
 					const bytes = Buffer.allocUnsafe(reference.size);
 					await value.object!.borrow(async (handle) => {
-						if (value.inMemory) {
-							for (let count = 0; count < bytes.length; ) {
-								const n = readSync(handle.fd, bytes, count, bytes.length - count, count);
-								if (!n) throw new Error("artifact truncated");
-								count += n;
-							}
-						} else await readArtifactRange(handle, bytes, 0, signal);
+						if (value.inMemory) readExactSync(handle.fd, bytes, bytes.length, 0);
+						else await readArtifactRange(handle, bytes, 0, signal);
 					});
 					signal?.throwIfAborted();
 					this.commitValue(reference, { image: bytes });
@@ -787,12 +784,7 @@ export class ArtifactReadView implements VerifiedArtifactClosure {
 		const value = this.value(reference);
 		const result = this.range(reference, 0, reference.size);
 		if (value.image) value.image.copy(result);
-		else
-			for (let count = 0; count < result.length;) {
-				const read = readSync(value.object!.handle.fd, result, count, result.length - count, count);
-				if (!read) throw new Error("artifact truncated");
-				count += read;
-			}
+		else readExactSync(value.object!.handle.fd, result, result.length, 0);
 		return result;
 	}
 	readRange(reference: ArtifactReference, offset: number, length: number): Promise<Buffer> {
@@ -800,12 +792,7 @@ export class ArtifactReadView implements VerifiedArtifactClosure {
 			const value = this.value(reference);
 			const result = this.range(reference, offset, length);
 			if (value.image) value.image.copy(result, 0, offset, offset + length);
-			else if (value.inMemory)
-				for (let count = 0; count < length;) {
-					const n = readSync(value.object!.handle.fd, result, count, length - count, offset + count);
-					if (!n) throw new Error("artifact truncated");
-					count += n;
-				}
+			else if (value.inMemory) readExactSync(value.object!.handle.fd, result, length, offset);
 			else await readArtifactRange(value.object!.handle, result, offset);
 			return result;
 		});
@@ -1753,34 +1740,28 @@ export class ProvenanceCertificateStore {
 		getCommandKey: () => string | undefined,
 		signal?: AbortSignal,
 	): Promise<boolean | undefined> {
-		if (signal?.aborted) return undefined;
 		const fast = this.inspectAvailabilityFast(executablePath, getCommandKey, signal);
 		if (fast !== undefined) return fast;
-		try {
-			const pub = this.publication.getStore();
-			if (pub?.active) {
-				if (!pub.database.prepare("SELECT 1 FROM certificates WHERE executable = ? LIMIT 1").all(executablePath).length)
-					return false;
+		return this.queryCertificateIndex<boolean | undefined>(
+			signal,
+			undefined,
+			(db) => {
+				if (!db.prepare("SELECT 1 FROM certificates WHERE executable = ? LIMIT 1").all(executablePath).length) return false;
 				const commandKey = getCommandKey();
 				if (commandKey === undefined) return true;
-				const rows = pub.database
+				return db
 					.prepare("SELECT json_extract(value, '$.prototype.argvDigest') AS argvDigest FROM certificates WHERE executable = ?")
-					.all(executablePath);
-				return rows.some(
-					(r) =>
-						typeof r.argvDigest !== "string" ||
-						!isSha256Digest(r.argvDigest) ||
-						processCommandKey(executablePath, r.argvDigest) === commandKey,
-				);
-			}
-			const loaded = await this.loadSharedCertificateIndex(signal);
-			if (!loaded) return undefined;
-			if (loaded.kind === "empty") return false;
-			return loaded.index.matches(executablePath, getCommandKey);
-		} catch (error) {
-			if (hasErrorCode(error, "ERR_PROVENANCE_SCHEMA")) throw error;
-			return undefined;
-		}
+					.all(executablePath)
+					.some(
+						(r) =>
+							typeof r.argvDigest !== "string" ||
+							!isSha256Digest(r.argvDigest) ||
+							processCommandKey(executablePath, r.argvDigest) === commandKey,
+					);
+			},
+			(index) => index.matches(executablePath, getCommandKey),
+			false,
+		);
 	}
 	private async loadSharedCertificateIndex(signal?: AbortSignal) {
 		if (signal?.aborted) return undefined;
@@ -1793,27 +1774,15 @@ export class ProvenanceCertificateStore {
 				if (this.certIndexLoading === task) this.certIndexLoading = undefined;
 			}));
 		if (!signal) return task;
-		return new Promise<Awaited<typeof task>>((resolve, reject) => {
-			if (signal.aborted) return resolve(undefined);
-			const onAbort = () => resolve(undefined);
-			signal.addEventListener("abort", onAbort, { once: true });
-			void task.then(
-				(value) => {
-					signal.removeEventListener("abort", onAbort);
-					resolve(value);
-				},
-				(error) => {
-					signal.removeEventListener("abort", onAbort);
-					reject(error);
-				},
-			);
-		});
+		const settled = await waitForCompletion(task, signal);
+		return settled.status === "completed" ? settled.value : undefined;
 	}
 	hasAnyWeakKey(weakKeys: readonly Sha256Digest[], executablePath: string, signal?: AbortSignal): Promise<boolean> {
 		const fast = this.hasAnyWeakKeyFast(weakKeys, executablePath, signal);
 		if (fast !== undefined) return Promise.resolve(fast);
 		return this.queryCertificateIndex(
 			signal,
+			false,
 			(db) => {
 				const stmt = db.prepare("SELECT 1 FROM certificates WHERE weakKey = ? AND executable = ? LIMIT 1");
 				return weakKeys.some((k) => stmt.all(k, executablePath).length > 0);
@@ -1854,25 +1823,30 @@ export class ProvenanceCertificateStore {
 		if (cached !== undefined) return Promise.resolve(cached);
 		return this.queryCertificateIndex(
 			signal,
+			false,
 			(db) => Boolean((executablePath === undefined
 				? db.prepare("SELECT 1 FROM certificates LIMIT 1").all()
 				: db.prepare("SELECT 1 FROM certificates WHERE executable = ? LIMIT 1").all(executablePath)).length),
 			(index) => (executablePath === undefined ? index.executables.size > 0 : index.executables.has(executablePath)),
 		);
 	}
-	private async queryCertificateIndex(
+	private async queryCertificateIndex<T>(
 		signal: AbortSignal | undefined,
-		fromPub: (db: DatabaseSync) => boolean,
-		fromIndex: (index: NonNullable<ProvenanceCertificateStore["certIndex"]>) => boolean,
-	): Promise<boolean> {
+		fallback: T,
+		fromPub: (db: DatabaseSync) => T,
+		fromIndex: (index: NonNullable<ProvenanceCertificateStore["certIndex"]>) => T,
+		whenEmpty: T = fallback,
+	): Promise<T> {
+		if (signal?.aborted) return fallback;
 		try {
 			const pub = this.publication.getStore();
 			if (pub?.active) return fromPub(pub.database);
-			const index = await this.read((s) => this.certificateIndex(s), signal);
-			return Boolean(index && fromIndex(index));
+			const loaded = await this.loadSharedCertificateIndex(signal);
+			if (!loaded) return fallback;
+			return loaded.kind === "empty" ? whenEmpty : fromIndex(loaded.index);
 		} catch (error) {
 			if (hasErrorCode(error, "ERR_PROVENANCE_SCHEMA")) throw error;
-			return false;
+			return fallback;
 		}
 	}
 	private prepareReadonly(handle: NonNullable<ProvenanceCertificateStore["readonlyDb"]>, query: string) {
@@ -2364,10 +2338,6 @@ export class ProvenanceCertificateStore {
 		if (!opened) return { kind: "empty" as const };
 		const index = await this.certificateIndexFromOpened(opened, signal);
 		return index ? { kind: "index" as const, index } : undefined;
-	}
-	private async certificateIndex(signal: AbortSignal) {
-		const opened = await this.openReadonly(signal);
-		return opened ? this.certificateIndexFromOpened(opened, signal) : undefined;
 	}
 	private async certificateIndexFromOpened(
 		opened: NonNullable<Awaited<ReturnType<ProvenanceCertificateStore["openReadonly"]>>>,

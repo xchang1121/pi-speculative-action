@@ -77,9 +77,6 @@ class ObjectConnection {
 	get accepting(): boolean {
 		return this.phase === "starting" || this.phase === "ready";
 	}
-	get pid(): number | undefined {
-		return this.child.pid;
-	}
 	get startupFailed(): boolean {
 		return this.phase === "startup_failed";
 	}
@@ -263,19 +260,6 @@ const provider = {
 		const lease = owned(value);
 		collected.unregister(value);
 		await release(lease);
-	},
-	async liveCount(): Promise<number> {
-		const counts = await Promise.all(
-			[...connections].map(async (connection) => {
-				if (connection.accepting) return (await connection.request("count")) as number;
-				await connection.finished;
-				return 0;
-			}),
-		);
-		return counts.reduce((sum, value) => sum + value, 0);
-	},
-	processIDs(): number[] {
-		return [...connections].flatMap((connection) => connection.pid ?? []);
 	},
 };
 

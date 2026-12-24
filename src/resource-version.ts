@@ -3679,9 +3679,31 @@ async function fingerprintDependencies(
 		if (batchGroup && computation) TimelineInterval.group(computation, batchGroup);
 		return computation;
 	};
-	const metaIO = filesystem.isNativeFastStat
-		? <Value>(task: () => Promise<Value>) => task()
-		: fingerprintIO;
+	const metaIO = metaIOFor(filesystem);
+	const buildMetaResult = (
+		target: string,
+		scope: ResourceDependency["scope"],
+		info: BigIntStats,
+		resolvedPath: string,
+		identity: string,
+		dependency: string,
+		computation: TimelineInterval | undefined,
+	) => {
+		const size = scope === "stat" || scope === "entry" ? Number(info.size) : undefined;
+		view?.capture(target, {
+			type: info.isDirectory() ? "directory" : info.isFile() ? "file" : "special",
+			realPath: resolvedPath,
+			dependency,
+			computation,
+			metadata: { dependency, computation, size },
+		});
+		return {
+			value: { type: specialFileType(info), mode: Number(info.mode), resolved: identity, size },
+			stamp: needStamp ? digest([statStamp(info), identity]) : "",
+			bytesRead: 0,
+			filesRead: 0,
+		};
+	};
 	const capture = (target: string) => {
 		const key = filesystemPathKey(target);
 		const previous = entries.get(key);
@@ -3745,23 +3767,24 @@ async function fingerprintDependencies(
 			if (info.isSymbolicLink() || resolvedPath === undefined) return undefined;
 			assertInside(realRoot, resolvedPath);
 			const identity = filesystemPathKey(resolvedPath);
-			let value: unknown;
-			let stamp: string;
+			const memoizeSettled = (
+				memoKey: string,
+				payload: string | readonly string[],
+				build: () => { readonly value: unknown; readonly stamp: string },
+			) => {
+				const hit = settledFingerprints.get(memoKey);
+				if (hit && hit.keyPath === keyPath && hit.resolved === identity && hit.payload === payload)
+					return { ...dependency, fingerprint: hit.fingerprint, stamp: needStamp ? hit.stamp : "", bytesRead: 0, filesRead: 0 };
+				const built = build();
+				const fingerprint = digest({ path: keyPath, scope, value: built.value });
+				rememberSettledFingerprint(memoKey, { keyPath, resolved: identity, payload, fingerprint, stamp: built.stamp });
+				return { ...dependency, fingerprint, stamp: needStamp ? built.stamp : "", bytesRead: 0, filesRead: 0 };
+			};
 			if (metaScope || ((scope === "entries" || scope === "names") && !info.isDirectory())) {
-				const size = scope === "stat" || scope === "entry" ? Number(info.size) : undefined;
-				if (view) {
-					const key = dependencyKey(dependency);
-					view.capture(dependency.path, {
-						type: info.isDirectory() ? "directory" : info.isFile() ? "file" : "special",
-						realPath: resolvedPath,
-						dependency: key,
-						computation,
-						metadata: { dependency: key, computation, size },
-					});
-				}
-				value = { type: specialFileType(info), mode: Number(info.mode), resolved: identity, size };
-				stamp = needStamp ? digest([statStamp(info), identity]) : "";
-			} else if (scope === "content" && info.isFile()) {
+				const meta = buildMetaResult(dependency.path, scope, info, resolvedPath, identity, dependencyKey(dependency), computation);
+				return { ...dependency, fingerprint: digest({ path: keyPath, scope, value: meta.value }), stamp: meta.stamp, bytesRead: 0, filesRead: 0 };
+			}
+			if (scope === "content" && info.isFile()) {
 				const cached = cachedCapture(info, resolvedPath);
 				if (!cached) return undefined;
 				assertInside(realRoot, cached.realPath);
@@ -3773,16 +3796,9 @@ async function fingerprintDependencies(
 						version: { hash: cached.hash, size: cached.bytesRead },
 					});
 				}
-				const memoKey = `c\0${statStamp(info)}`;
-				const hit = settledFingerprints.get(memoKey);
-				if (hit && hit.keyPath === keyPath && hit.resolved === identity && hit.payload === cached.hash) {
-					return { ...dependency, fingerprint: hit.fingerprint, stamp: needStamp ? hit.stamp : "", bytesRead: 0, filesRead: 0 };
-				}
-				const built = fingerprintFile(cached, true);
-				const fingerprint = digest({ path: keyPath, scope, value: built.value });
-				rememberSettledFingerprint(memoKey, { keyPath, resolved: identity, payload: cached.hash, fingerprint, stamp: built.stamp });
-				return { ...dependency, fingerprint, stamp: needStamp ? built.stamp : "", bytesRead: 0, filesRead: 0 };
-			} else if (scope === "names" && info.isDirectory()) {
+				return memoizeSettled(`c\0${statStamp(info)}`, cached.hash, () => fingerprintFile(cached, true));
+			}
+			if (scope === "names" && info.isDirectory()) {
 				const cached = cachedDirectoryNames(info, resolvedPath);
 				if (!cached) return undefined;
 				if (view?.verifyingInputs) {
@@ -3793,25 +3809,9 @@ async function fingerprintDependencies(
 						entries: cached,
 					});
 				}
-				const memoKey = `n\0${statStamp(info)}`;
-				const hit = settledFingerprints.get(memoKey);
-				if (hit && hit.keyPath === keyPath && hit.resolved === identity && hit.payload === cached) {
-					return { ...dependency, fingerprint: hit.fingerprint, stamp: needStamp ? hit.stamp : "", bytesRead: 0, filesRead: 0 };
-				}
-				const built = fingerprintDirectory(info, resolvedPath, cached, [], true);
-				const fingerprint = digest({ path: keyPath, scope, value: built.value });
-				rememberSettledFingerprint(memoKey, { keyPath, resolved: identity, payload: cached, fingerprint, stamp: built.stamp });
-				return { ...dependency, fingerprint, stamp: needStamp ? built.stamp : "", bytesRead: 0, filesRead: 0 };
-			} else {
-				return undefined;
+				return memoizeSettled(`n\0${statStamp(info)}`, cached, () => fingerprintDirectory(info, resolvedPath, cached, [], true));
 			}
-			return {
-				...dependency,
-				fingerprint: digest({ path: keyPath, scope, value }),
-				stamp,
-				bytesRead: 0,
-				filesRead: 0,
-			};
+			return undefined;
 		};
 		for (let i = 0; i < dependencies.length; i++) {
 			const fast = trySync(dependencies[i]!);
@@ -4002,24 +4002,8 @@ async function fingerprintDependencies(
 					? info
 					: await metaIO(() => filesystem!.stat(target));
 			if (!sameFilesystemIdentity(info, after)) throw new Error(`resource_file_changed:${target}`);
-			const size = ["stat", "entry"].includes(scope) ? Number(after.size) : undefined;
 			const computation = supplied && "computation" in supplied ? supplied.computation : captured.computation;
-			retainEntry({
-				type: after.isDirectory() ? "directory" : after.isFile() ? "file" : "special",
-				computation,
-				metadata: { dependency, computation, size },
-			});
-			return {
-				value: {
-					type: specialFileType(after),
-					mode: Number(after.mode),
-					resolved: identity,
-					size,
-				},
-				stamp: needStamp ? digest([statStamp(after), identity]) : "",
-				bytesRead: 0,
-				filesRead: 0,
-			};
+			return buildMetaResult(target, scope, after, realTarget, identity, dependency, computation);
 		}
 		if (info.isFile()) {
 			if (validationCachedFile) {
@@ -4220,6 +4204,9 @@ function specialFileType(value: FilesystemTypeEvidence) {
 	const kind = filesystemEntryType(value);
 	return kind === "char" ? "character_device" : kind === "block" ? "block_device" : kind;
 }
+function metaIOFor(filesystem: FilesystemReadView) {
+	return filesystem.isNativeFastStat ? <Value>(task: () => Promise<Value>) => task() : fingerprintIO;
+}
 function missingResourceResolver(realRoot: string, filesystem: FilesystemReadView, needStamp = true) {
 	// Negative queries commonly share ancestors. Deduplicate within this single proof batch;
 	// settled observations are never cached for another query or Actor validation.
@@ -4227,9 +4214,7 @@ function missingResourceResolver(realRoot: string, filesystem: FilesystemReadVie
 		readonly realPath: string;
 		readonly fingerprint: string;
 	};
-	const metaIO = filesystem.isNativeFastStat
-		? <Value>(task: () => Promise<Value>) => task()
-		: fingerprintIO;
+	const metaIO = metaIOFor(filesystem);
 	const pending = new Map<string, Promise<Resolution>>();
 	const resolve = (target: string): Promise<Resolution> => {
 		const current = filesystemPathKey(target);

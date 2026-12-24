@@ -139,16 +139,8 @@ export class ActorForkPlanSource {
 				for (const queued of pending.queuedBatches.splice(0)) issueBatches(queued.batches, queued.additive);
 				if (pending.phase !== "settled" && !signal.aborted) {
 					pending.onBatches = issueBatches;
-					await new Promise<void>(resolve => {
-						const aborted = () => {
-							pending.controller.abort();
-							resolve();
-						};
-						signal.addEventListener("abort", aborted, { once: true });
-						void pending.settled.then(() => {
-							signal.removeEventListener("abort", aborted);
-							resolve();
-						});
+					await raceAbortSignal(pending.settled, signal, () => {
+						pending.controller.abort();
 					});
 					if (pending.onBatches === issueBatches) pending.onBatches = undefined;
 				}
@@ -284,18 +276,21 @@ export class ActorForkPlanSource {
 	waitForBatches(turnID: string, signal: AbortSignal): Promise<readonly ActorForkActionBatch[]> {
 		const pending = this.pending.get(turnID);
 		if (!pending || signal.aborted) return Promise.resolve([]);
-		return new Promise((resolve) => {
-			const aborted = () => {
-				pending.controller.abort();
-				resolve([]);
-			};
-			signal.addEventListener("abort", aborted, { once: true });
-			void pending.promise.then((batches) => {
-				signal.removeEventListener("abort", aborted);
-				resolve(batches);
-			});
+		return raceAbortSignal(pending.promise, signal, () => {
+			pending.controller.abort();
+			return [];
 		});
 	}
+}
+function raceAbortSignal<T>(promise: Promise<T>, signal: AbortSignal, onAbort: () => T): Promise<T> {
+	return new Promise<T>((resolve) => {
+		const aborted = () => resolve(onAbort());
+		signal.addEventListener("abort", aborted, { once: true });
+		void promise.then((value) => {
+			signal.removeEventListener("abort", aborted);
+			resolve(value);
+		});
+	});
 }
 export function createActorForkPlanSource(): ActorForkPlanSource {
 	return new ActorForkPlanSource();
@@ -598,6 +593,50 @@ export class SelfSpeculationCoordinator {
 		const snapshot = this.actorForkPlanSource.observeActorDelta(state.turnID, event);
 		if (snapshot) this.scheduleActorProbe(state, snapshot);
 	}
+	private createStreamCallHandler(state: TurnState, isCurrent: () => boolean, fixedAttempt?: number) {
+		return (call: ActorForkActionCall, attempt?: number, branch?: string, position?: number) => {
+			if (this.active !== state || !isCurrent() || !state.settings.forkActionEnabled) return;
+			const probeAttempt = fixedAttempt ?? attempt;
+			this.actorForkPlanSource.emit(state.turnID, [
+				{
+					id: sidecarActionBatchID(stableStringify([call])),
+					...(probeAttempt !== undefined ? { probeAttempt } : {}),
+					...(branch ? { branch } : {}),
+					...(position !== undefined ? { position } : {}),
+					streaming: true,
+					calls: [call],
+				},
+			]);
+		};
+	}
+	private postFork(
+		state: TurnState,
+		context: Record<string, unknown>,
+		snapshot: Record<string, unknown>,
+		options: Record<string, unknown>,
+		signal: AbortSignal | undefined,
+		suppressError?: (error: unknown) => boolean,
+		onStreamCall?: (call: ActorForkActionCall, attempt?: number, branch?: string, position?: number) => void,
+		onAttemptReceipt?: AttemptReceipt,
+		streamingTurnBound?: boolean,
+	) {
+		return this.post(
+			state.settings.forkPath,
+			{
+				request_id: state.requestID,
+				model: modelPayload(state.model),
+				context,
+				snapshot,
+				options: { ...forkPayload(state.settings), ...options },
+			},
+			state.settings,
+			signal,
+			suppressError,
+			onStreamCall,
+			onAttemptReceipt,
+			streamingTurnBound,
+		);
+	}
 	private startContinuousProbe(state: TurnState): boolean {
 		if (this.active !== state || state.forkTask || state.continuousFork || !state.requestID) return false;
 		const settings = state.settings;
@@ -611,19 +650,7 @@ export class SelfSpeculationCoordinator {
 		state.continuousFork = true;
 		this.counters.forkRequests++;
 		let currentTask: Promise<void> | undefined;
-		const onStreamCall = (call: ActorForkActionCall, attempt?: number, branch?: string, position?: number) => {
-			if (this.active !== state || state.forkTask !== currentTask || !settings.forkActionEnabled) return;
-			this.actorForkPlanSource.emit(state.turnID, [
-				{
-					id: sidecarActionBatchID(stableStringify([call])),
-					...(attempt !== undefined ? { probeAttempt: attempt } : {}),
-					...(branch ? { branch } : {}),
-					...(position !== undefined ? { position } : {}),
-					streaming: true,
-					calls: [call],
-				},
-			]);
-		};
+		const onStreamCall = this.createStreamCallHandler(state, () => state.forkTask === currentTask);
 		const onAttemptReceipt: AttemptReceipt = (receipt, attempt, additive, branches) => {
 			if (this.active !== state || state.forkTask !== currentTask) return;
 			if (!additive && attempt > 1) {
@@ -635,26 +662,10 @@ export class SelfSpeculationCoordinator {
 			if (settings.forkActionEnabled && batches.length) this.actorForkPlanSource.emit(state.turnID, batches, { additive });
 			this.reconcileForkMatches(state);
 		};
-		const task = this.post(
-			settings.forkPath,
-			{
-				request_id: state.requestID,
-				model: modelPayload(state.model),
-				context: {},
-				snapshot: { attempt: 1 },
-				options: {
-					...forkPayload(settings),
-					stream: true,
-					continuous: true,
-					prewarm_wait_ms: settings.timeoutMs,
-				},
-			},
-			settings,
-			signal,
-			undefined,
-			onStreamCall,
-			onAttemptReceipt,
-			true,
+		const task = this.postFork(
+			state, {}, { attempt: 1 },
+			{ stream: true, continuous: true, prewarm_wait_ms: settings.timeoutMs },
+			signal, undefined, onStreamCall, onAttemptReceipt, true,
 		)
 			.then(() => {
 				if (this.active !== state || state.forkTask !== task) return;
@@ -668,9 +679,7 @@ export class SelfSpeculationCoordinator {
 			.finally(() => {
 				if (state.forkTask === task) state.forkTask = undefined;
 			});
-		currentTask = task;
-		state.forkTask = task;
-		this.background.track(task);
+		this.background.track((currentTask = state.forkTask = task));
 		return true;
 	}
 	/** Pi ends an Actor message with message_end, never a done update: a text-only answer leaves nothing to fork. */
@@ -707,45 +716,21 @@ export class SelfSpeculationCoordinator {
 		const streamFork = served?.forkStream === true && settings.forkActionEnabled;
 		let currentTask: Promise<void> | undefined;
 		const onStreamCall = streamFork
-			? (call: ActorForkActionCall, _attempt?: number, branch?: string, position?: number) => {
-					if (this.active !== state || state.forkTask !== currentTask || !settings.forkActionEnabled) return;
-					this.actorForkPlanSource.emit(state.turnID, [
-						{
-							id: sidecarActionBatchID(stableStringify([call])),
-							probeAttempt: probe.attempt,
-							...(branch ? { branch } : {}),
-							...(position !== undefined ? { position } : {}),
-							streaming: true,
-							calls: [call],
-						},
-					]);
-				}
+			? this.createStreamCallHandler(state, () => state.forkTask === currentTask, probe.attempt)
 			: undefined;
+		const probeSnapshot = {
+			attempt: probe.attempt,
+			generated_text: probe.generatedText,
+			content: probe.content,
+			reasoning: probe.reasoning,
+			chunk_count: probe.outputChunks,
+			output_chunk_count: probe.outputChunks,
+		};
 		const sendFork = (ctx: Record<string, unknown>, prewarmWait: boolean) =>
-			this.post(
-				settings.forkPath,
-				{
-					request_id: state.requestID,
-					model: modelPayload(state.model),
-					context: ctx,
-					snapshot: {
-						attempt: probe.attempt,
-						generated_text: probe.generatedText,
-						content: probe.content,
-						reasoning: probe.reasoning,
-						chunk_count: probe.outputChunks,
-						output_chunk_count: probe.outputChunks,
-					},
-					options: {
-						...forkPayload(settings),
-						...(streamFork ? { stream: true } : {}),
-						...(prewarmWait ? { prewarm_wait_ms: settings.timeoutMs } : {}),
-					},
-				},
-				settings,
-				signal,
-				prewarmWait ? isPrewarmMiss : undefined,
-				onStreamCall,
+			this.postFork(
+				state, ctx, probeSnapshot,
+				{ ...(streamFork ? { stream: true } : {}), ...(prewarmWait ? { prewarm_wait_ms: settings.timeoutMs } : {}) },
+				signal, prewarmWait ? isPrewarmMiss : undefined, onStreamCall,
 			);
 		const prewarmFirst = reusePrewarmed && !state.forkContextCached;
 		const task = sendFork(reuseCachedContext ? {} : fullContext(), prewarmFirst)
@@ -797,9 +782,7 @@ export class SelfSpeculationCoordinator {
 					this.scheduleActorProbe(state);
 				}
 			});
-		currentTask = task;
-		state.forkTask = task;
-		this.background.track(task);
+		this.background.track((currentTask = state.forkTask = task));
 	}
 	/** Observe the authoritative Actor action regardless of fork completion order. */
 	observeActorAction(action: ActionKey): void {
