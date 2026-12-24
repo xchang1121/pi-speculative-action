@@ -346,6 +346,8 @@ export type WorkspaceTransactionDelta =
 export interface WorkspaceTransactionCapture {
 	/** Borrow a bounded copy of an active interval's original regular-file bytes. */
 	readonly readBefore?: (relativePath: string, maxBytes: number) => Promise<Uint8Array | undefined>;
+	/** Inspect an active interval's pre-image entry or content digest without copying large file bodies. */
+	readonly before?: Pick<WorkspaceVersionView, "entry" | "digest">;
 	/** An overlapped interval is attributed only by its writer's own account; without one it fails closed. */
 	readonly finish: (
 		ownership?: () => Promise<WorkspaceTransactionOwnership | undefined>,
@@ -8828,6 +8830,20 @@ async function createWorkspaceTransactionDriver(
 					if (content && content.byteLength > maxBytes) throw new Error("workspace transaction input exceeds capture limit");
 					return content && readContent(content, 0, content.byteLength);
 				}),
+			before: capture.beforeView
+				? {
+						entry: (resource, options) =>
+							serializeExclusive(() => {
+								if (!active.has(capture)) throw new Error("workspace transaction input is unavailable");
+								return inputEntry(resource, options);
+							}),
+						digest: (resource) =>
+							serializeExclusive(() => {
+								if (!active.has(capture)) throw new Error("workspace transaction input is unavailable");
+								return inputDigest(resource);
+							}),
+					}
+				: undefined,
 			finish: (ownership, finishSignal) => finish(capture, ownership, finishSignal),
 			abort: (coverage) => abort(capture, coverage),
 		};

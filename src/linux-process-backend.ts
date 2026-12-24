@@ -2348,7 +2348,7 @@ export class LinuxProcessReuseBackend {
 		});
 		const keys = processLookupKeys(prototype);
 		const reserved = await TimelineInterval.outside(() => this.acquireProcess(keys, {
-			projection, scope, signal, computation: session,
+			projection, scope, signal, computation: session, waiterLease: session.lease,
 			producer: inherited ? undefined : { lease: session.lease },
 			delivery: inherited ? "ready" : {
 				acquireExecution: input.acquireExecution, onRetryAfterDelivery: request && input.onRetryAfterDelivery,
@@ -3170,6 +3170,7 @@ export class LinuxProcessReuseBackend {
 					this.acquireProcess(keys, {
 						inputs: version,
 						projection: session.projection, scope: session.task.scope, session, signal,
+						waiterLease: session.task.lease,
 						producer: { lease: session.task.lease },
 						// A live stream depends on its own reader making progress. It can consume a proven result, never wait for a different stream.
 						delivery: liveInput(domain?.context) ? "ready" : {
@@ -3456,27 +3457,42 @@ export class LinuxProcessReuseBackend {
 						// A conflict ends only this wait. A matching preimage never authorizes replay.
 						const compare = async (logical: string, root: string, stamps?: Map<string, string>) => {
 							const relative = relativeFilesystemPath(session.sourceRoot, logical);
-							if (!transaction.readBefore || !relative || hasExcludedSegment(relative, speculativeConfig().filesystem.excludes) ||
+							if (!transaction.before || !relative || hasExcludedSegment(relative, speculativeConfig().filesystem.excludes) ||
 								containsAnyFilesystemPath(session.deniedPaths, logical)) return;
+							const rel = slash(relative);
 							const target = path.join(root, relative);
-							const maxBytes = speculativeConfig().processReuse.maxRequestBytes;
-							const original = () => transaction.readBefore!(slash(relative), maxBytes).catch(() => undefined);
 							let stat: BigIntStats;
 							try {
 								stat = lstatSync(target, { bigint: true });
 							} catch (error) {
-								return missing(error) && !!(await original());
+								if (!missing(error)) return;
+								return (await transaction.before.entry(rel).catch(() => undefined)) !== undefined;
 							}
 							const stamp = fileIdentity(stat);
 							if (stamps?.get(logical) === stamp) return;
-							const before = await original();
-							if (!before) return;
-							await assertNoSymlinkPath(root, target);
-							const current = await captureStableFile(target, maxBytes);
-							this.add(undefined, "validationFilesRead", current.shared ? 0 : 1);
-							this.add(undefined, "validationBytesRead", current.shared ? 0 : current.bytesRead);
-							if (sha256Digest(before) !== `sha256:${current.hash}`) return true;
-							stamps?.set(logical, stamp);
+							const beforeEntry = await transaction.before.entry(rel).catch(() => undefined);
+							if (stat.isFile()) {
+								if (!beforeEntry || beforeEntry.kind !== "file" || beforeEntry.size !== Number(stat.size)) return true;
+								const beforeDigest = await transaction.before.digest(rel).catch(() => undefined);
+								if (!beforeDigest) return true;
+								await assertNoSymlinkPath(root, target);
+								const current = await captureStableFile(target, speculativeConfig().processReuse.maxCaptureBytes);
+								this.add(undefined, "validationFilesRead", current.shared ? 0 : 1);
+								this.add(undefined, "validationBytesRead", current.shared ? 0 : current.bytesRead);
+								if (beforeDigest !== `sha256:${current.hash}`) return true;
+								stamps?.set(logical, stamp);
+								return false;
+							}
+							if (stat.isSymbolicLink()) {
+								if (!beforeEntry || beforeEntry.kind !== "symlink" || readlinkSync(target) !== beforeEntry.target) return true;
+								stamps?.set(logical, stamp);
+								return false;
+							}
+							if (stat.isDirectory()) {
+								if (!beforeEntry || beforeEntry.kind !== "directory") return true;
+								stamps?.set(logical, stamp);
+								return false;
+							}
 						};
 						const boundary = createSessionPathBoundary(session);
 						const inspect = domain && version
@@ -3491,7 +3507,7 @@ export class LinuxProcessReuseBackend {
 											if (wait.signal.aborted || stopped()) break;
 											const target = session.projection.toLogical(observed[i]!);
 											if (!version.modified(target) && !wait.inputs.modified(target)) continue;
-											if (await compare(target, wait.inputs.root).catch(() => false)) {
+											if (await compare(target, wait.inputs.root).catch(() => true)) {
 												wait.decline();
 												break;
 											}
@@ -3884,7 +3900,7 @@ export class LinuxProcessReuseBackend {
 						const sealSignal = AbortSignal.any([session.sealSignal, work.signal]);
 						const yieldSeal = async () => {
 							sealSignal.throwIfAborted();
-							await waitForForegroundDrain(sealSignal);
+							if (!session.task.lease.isBoosted) await waitForForegroundDrain(sealSignal);
 							sealSignal.throwIfAborted();
 						};
 						if (domain) {
@@ -4376,7 +4392,7 @@ export class LinuxProcessReuseBackend {
 		const pendingOutlet = session.sealing.pendingOutlet;
 		session.sealing.pendingOutlet = undefined;
 		try {
-			await waitForForegroundDrain(session.sealSignal);
+			if (!session.task.lease.isBoosted) await waitForForegroundDrain(session.sealSignal);
 			session.task.topLevelEvidence = {
 				complete: false,
 				taints: ["trace_incomplete"],
@@ -6643,7 +6659,12 @@ async function captureDependencies(
 		observedRelatimeArmed?: boolean,
 	) => {
 		if (!selfAccess(dep.path) || !(dep.fields ?? FILESYSTEM_OBSERVATION_FIELDS).includes("atimeNs")) return dep;
-		const baseline = observedRelatimeArmed && observedNonAtimeDigest ? undefined : (await hostInput(dep.path))?.info;
+		const baseline =
+			observedRelatimeArmed && observedNonAtimeDigest
+				? undefined
+				: dep.followSymlinks
+					? await hostReads.stat(dep.path, true).catch(() => undefined)
+					: (await hostInput(dep.path))?.info;
 		const stripped = stripRelatimeWithBaseline(dep, baseline, "post", observedAtimeNs, observedNonAtimeDigest, observedRelatimeArmed);
 		if (stripped !== dep || !baseline || captureSince === undefined) return stripped;
 		const kernelStripped = stripKernelRelatime(dep, dep, baseline, session.hostProof, captureSince, observedNonAtimeDigest);
