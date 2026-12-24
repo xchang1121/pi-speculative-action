@@ -4417,7 +4417,8 @@ static int respond(struct pi_domain_packet *message, const struct ucred *peer, p
           int efd = open(events_path, O_RDONLY | O_CLOEXEC);
           if (efd >= 0) {
             char scratch[128];
-            (void)read(efd, scratch, sizeof(scratch));
+            ssize_t ignored = read(efd, scratch, sizeof(scratch));
+            (void)ignored;
             if (!read_cgroup_populated(group->path, &populated) && populated == 0)
               close(efd);
             else
@@ -4997,7 +4998,8 @@ int main(int argc, char **argv) {
           continue;
         int efd = g->kill_events_fd - 1;
         char scratch[128];
-        (void)pread(efd, scratch, sizeof(scratch), 0);
+        ssize_t ignored = pread(efd, scratch, sizeof(scratch), 0);
+        (void)ignored;
         unsigned long long populated = 1;
         if (!read_cgroup_populated(g->path, &populated) && populated == 0) {
           close(efd);
