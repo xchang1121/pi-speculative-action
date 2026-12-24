@@ -39,6 +39,8 @@ import type {
 	DependencyRole,
 	DynamicDependency,
 	DynamicDependencyCertificate,
+	DynamicDependencyCertificateInput,
+	EvidenceNode,
 	ProcessCertificateInput,
 	ProcessProducerProof,
 	ProcessProvenanceCertificate,
@@ -46,17 +48,16 @@ import type {
 } from "./provenance-certificate.ts";
 import {
 	certificateReplayable,
-	collectDependencyBundleNodes,
+	collectEvidenceNodes,
 	dependencyContinuityStrength,
-	dynamicDependencyIdentity,
-	hostBundleOf,
+	EvidenceFlags,
 	isNormalizedCertificate,
 	isNormalizedDependencyCertificate,
+	normalizeDependencyCertificate,
 	processStrongKey,
 	referencedArtifacts,
 	sealProcessCertificate,
-	serializedCompactCertificateJson,
-	type DependencyBundle,
+	serializedCertificateJson,
 } from "./provenance-certificate.ts";
 import type { ArtifactSource, VerifiedArtifactClosure } from "./reuse-store.ts";
 import { ArtifactReadView, ProvenanceCertificateStore } from "./reuse-store.ts";
@@ -124,9 +125,9 @@ export interface SharedValidationCache {
 	list?: ReturnType<typeof sharedWalk<Promise<Awaited<ReturnType<typeof captureFilesystemEntry>>>, string>>;
 	inodes: Map<string, { readonly dev: bigint; readonly ino: bigint; contents: boolean; atime: boolean }>;
 	depsByInode: Map<string, { readonly stats: Set<string>; readonly observed: Set<string> }>;
-	validatedBundles: Map<Sha256Digest, CachedValidatedBundle>;
-	bundlesByInode: Map<string, Set<Sha256Digest>>;
-	parentBundlesByChild: Map<Sha256Digest, Set<Sha256Digest>>;
+	validatedNodes: Map<Sha256Digest, CachedValidatedBundle>;
+	nodesByInode: Map<string, Set<Sha256Digest>>;
+	parentNodesByChild: Map<Sha256Digest, Set<Sha256Digest>>;
 	ephemeralStats: Set<string>;
 	ephemeralObserved: Set<string>;
 	ancestorCache: Map<string, { readonly dev: bigint; readonly ino: bigint; readonly isSymlink: boolean }>;
@@ -137,9 +138,9 @@ export function createSharedValidationCache(): SharedValidationCache {
 		observed: new Map(),
 		inodes: new Map(),
 		depsByInode: new Map(),
-		validatedBundles: new Map(),
-		bundlesByInode: new Map(),
-		parentBundlesByChild: new Map(),
+		validatedNodes: new Map(),
+		nodesByInode: new Map(),
+		parentNodesByChild: new Map(),
 		ephemeralStats: new Set(),
 		ephemeralObserved: new Set(),
 		ancestorCache: new Map(),
@@ -153,9 +154,9 @@ function resetSharedValidationCache(cache: SharedValidationCache, version: bigin
 	cache.list = undefined;
 	cache.inodes.clear();
 	cache.depsByInode.clear();
-	cache.validatedBundles.clear();
-	cache.bundlesByInode.clear();
-	cache.parentBundlesByChild.clear();
+	cache.validatedNodes.clear();
+	cache.nodesByInode.clear();
+	cache.parentNodesByChild.clear();
 	cache.ephemeralStats.clear();
 	cache.ephemeralObserved.clear();
 }
@@ -403,28 +404,28 @@ export async function withDependencyValidationScope<T>(
 										for (const obsKey of deps.observed) cache.observed.delete(obsKey);
 										cache.depsByInode.delete(inodeKey);
 									}
-									const affectedBundles = cache.bundlesByInode.get(inodeKey);
-									if (affectedBundles) {
-										const queue = [...affectedBundles];
-										cache.bundlesByInode.delete(inodeKey);
+									const affectedNodes = cache.nodesByInode.get(inodeKey);
+									if (affectedNodes) {
+										const queue = [...affectedNodes];
+										cache.nodesByInode.delete(inodeKey);
 										for (let qi = 0; qi < queue.length; qi++) {
-											const bundleId = queue[qi]!;
-											const removed = cache.validatedBundles.get(bundleId);
+											const nodeId = queue[qi]!;
+											const removed = cache.validatedNodes.get(nodeId);
 											if (!removed) continue;
-											cache.validatedBundles.delete(bundleId);
+											cache.validatedNodes.delete(nodeId);
 											for (const other of removed.inodeKeys)
-												if (other !== inodeKey) cache.bundlesByInode.get(other)?.delete(bundleId);
+												if (other !== inodeKey) cache.nodesByInode.get(other)?.delete(nodeId);
 											for (const childId of removed.children) {
-												const parents = cache.parentBundlesByChild.get(childId);
+												const parents = cache.parentNodesByChild.get(childId);
 												if (parents) {
-													parents.delete(bundleId);
-													if (!parents.size) cache.parentBundlesByChild.delete(childId);
+													parents.delete(nodeId);
+													if (!parents.size) cache.parentNodesByChild.delete(childId);
 												}
 											}
-											const parents = cache.parentBundlesByChild.get(bundleId);
+											const parents = cache.parentNodesByChild.get(nodeId);
 											if (parents) {
 												for (const parentId of parents) queue.push(parentId);
-												cache.parentBundlesByChild.delete(bundleId);
+												cache.parentNodesByChild.delete(nodeId);
 											}
 										}
 									}
@@ -459,7 +460,8 @@ export async function withDependencyValidationScope<T>(
 				sharedCache,
 				cacheVersion,
 			};
-			const result = await run((certificate, options) => {
+			const result = await run((rawCertificate, options) => {
+				const certificate = normalizeDependencyCertificate(rawCertificate);
 				const merged: ProvenanceValidationContext = { ...context, ...options };
 				if (!certificate.complete)
 					return Promise.resolve({ status: "indeterminate", reason: "trace_incomplete", filesRead: 0, bytesRead: 0 });
@@ -517,10 +519,11 @@ function dependencyObservationKey(expected: DynamicDependency): string {
 }
 /** Validate reusable dynamic evidence without requiring a persisted process result. */
 export async function validateDynamicDependencyCertificate(
-	certificate: DynamicDependencyCertificate,
+	rawCertificate: DynamicDependencyCertificateInput,
 	context: ProvenanceValidationContext = {},
 ): Promise<DynamicDependencyValidation> {
 	context.signal?.throwIfAborted();
+	const certificate = normalizeDependencyCertificate(rawCertificate);
 	const indeterminate = (reason: string): DynamicDependencyValidation => ({
 		status: "indeterminate",
 		reason,
@@ -539,7 +542,7 @@ export async function validateDynamicDependencyCertificate(
 	}
 	const borrowed = typeof context.readView === "function" ? undefined : context.readView;
 	return withFilesystemReadView(
-		certificate.dependencies.length ? borrowed : FilesystemReadView.ambient(),
+		certificate.tree ? borrowed : FilesystemReadView.ambient(),
 		(source) => validateDependenciesInView(certificate, context, source),
 	).catch((error) => {
 		context.signal?.throwIfAborted();
@@ -555,18 +558,21 @@ async function validateDependenciesInView(
 	let filesRead = 0;
 	let bytesRead = 0;
 	const metrics = () => ({ filesRead, bytesRead });
+	const root = certificate.tree;
+	if (!root) {
+		return {
+			status: "valid",
+			...(context.collectProofs ? { proofs: new Map<string, ValidatedPathProof>() } : {}),
+			...metrics(),
+		};
+	}
 	const borrowed = typeof context.readView === "function" ? undefined : context.readView;
 	const changed: string[] = [];
-	const expectations = certificate.dependencies;
 	// Names missing from one directory, or its own entries, share one listing of it within a validation.
 	const readView = (target: string) =>
 		(typeof context.readView === "function" ? context.readView(target) : borrowed) ?? source;
 	const list = scope?.list ?? sharedWalk((target) => captureFilesystemEntry(target, "directory", readView(target)));
-	const checks = new Array<DynamicDependency | string | undefined>(expectations.length);
-	const checked = scope ? new Uint8Array(expectations.length) : undefined;
-	const obsKeys = scope ? new Array<string | undefined>(expectations.length) : undefined;
-	const obsKeyAt = (i: number) => (obsKeys![i] ??= dependencyObservationKey(expectations[i]!));
-	const fallbackIndices: number[] = [];
+	const pendingAsync: DynamicDependency[] = [];
 	const maxBytesLimit = context.maxFileBytes ?? Infinity;
 	const maxBytes = Number.isFinite(maxBytesLimit) ? Math.max(0, maxBytesLimit) : Infinity;
 	const sharedCacheConsistent = () =>
@@ -577,9 +583,7 @@ async function validateDependenciesInView(
 	const directHost = context.isDirectHostPath;
 	const isDirectHostTarget = (logicalPath: string, physicalPath: string) =>
 		!directHost || (directHost(logicalPath) && physicalPath === path.resolve(logicalPath));
-	const bundle = hostBundleOf(certificate);
-	const canUseBundleCache = Boolean(
-		bundle?.size &&
+	const canUseNodeCache = Boolean(
 		scope?.sharedCache &&
 		sharedCacheConsistent() &&
 		!Number.isFinite(maxBytes) &&
@@ -591,13 +595,11 @@ async function validateDependenciesInView(
 				typeof context.readView !== "function"),
 	);
 	const nodeDirectHostMemo = new Map<Sha256Digest, boolean>();
-	const nodeAllDirectHost = (node: DependencyBundle): boolean => {
+	const nodeAllDirectHost = (node: EvidenceNode): boolean => {
 		if (!directHost) return true;
 		const cached = nodeDirectHostMemo.get(node.id);
 		if (cached !== undefined) return cached;
-		const ok =
-			node.ownDependencies.every((dep) => directHost(dep.path)) &&
-			node.children.every((child) => nodeAllDirectHost(child));
+		const ok = node.own.every((dep) => directHost(dep.path)) && node.children.every((child) => nodeAllDirectHost(child));
 		nodeDirectHostMemo.set(node.id, ok);
 		return ok;
 	};
@@ -920,99 +922,102 @@ async function validateDependenciesInView(
 		staleStage,
 		...metrics(),
 	});
-	const settleFast = (
-		index: number,
-		expected: DynamicDependency,
-		value: DynamicDependency | string | undefined,
-		stage: "shared_cache" | "sync_fast",
-	): DynamicDependencyValidation | undefined => {
-		checks[index] = value;
-		if (context.failFast && typeof value !== "string" && !matchesExpected(value, expected))
-			return staleResult(expected, value, stage);
-	};
-	if (canUseBundleCache) {
-		const cache = scope!.sharedCache!;
-		const hitIdentities = new Set<string>();
-		const recordSubtreeHit = (node: DependencyBundle) => {
-			if (validatedProofs) {
-				const entry = cache.validatedBundles.get(node.id);
-				if (entry) for (const [targetPath, proof] of entry.ownProofs) recordValidatedProof(targetPath, proof);
-			}
-			for (const id of node.ownIdentities) hitIdentities.add(id);
-			for (const child of node.children) recordSubtreeHit(child);
-		};
-		const visitHit = (node: DependencyBundle) => {
-			if (cache.validatedBundles.has(node.id) && nodeAllDirectHost(node)) {
-				recordSubtreeHit(node);
-				return;
-			}
-			for (const child of node.children) visitHit(child);
-		};
-		visitHit(bundle!);
-		if (hitIdentities.size) {
-			for (let i = 0; i < expectations.length; i++) {
-				const expected = expectations[i]!;
-				if (hitIdentities.has(dynamicDependencyIdentity(expected))) {
-					checked![i] = 1;
-					checks[i] = expected;
-				}
-			}
-		}
-	}
-	if (scope && sharedCacheConsistent() && scope.observed.size) {
-		for (let i = 0; i < expectations.length; i++) {
-			if (checked![i]) continue;
-			const expected = expectations[i]!;
-			if (directHost && expected.kind !== "free_port" && !directHost(expected.path)) continue;
-			const entry = scope.observed.get(obsKeyAt(i));
-			if (!entry) continue;
-			const physicalPath = expected.kind === "free_port" ? expected.path : resolvePhysical(expected.path, expected);
-			if (!physicalPath) {
-				checks[i] = `path_unmapped:${expected.path}`;
-				checked![i] = 1;
-				continue;
-			}
-			if (entry.physicalPath !== physicalPath) continue;
-			if (expected.kind === "file" && expected.aliases?.some((alias) => !resolvePhysical(alias))) continue;
-			if (validatedProofs && expected.kind !== "free_port") {
-				const wantKind = expected.kind === "absence" ? "absence" : "object";
-				if (!entry.proof || entry.proof.kind !== wantKind || (expected.kind === "file" && Boolean(expected.aliases?.length)))
-					continue;
-				recordValidatedProof(physicalPath, entry.proof);
-			}
-			checked![i] = 1;
-			const stale = settleFast(i, expected, entry.value, "shared_cache");
-			if (stale) return stale;
-		}
-	}
-	for (let i = 0; i < expectations.length; i++) {
-		if (checked?.[i]) continue;
-		const expected = expectations[i]!;
-		const fast = trySyncExpected(expected);
-		if (!fast) {
-			fallbackIndices.push(i);
-			continue;
-		}
-		if (scope) recordObserved(obsKeyAt(i), expected, fast.value, fast.physicalPath, fast.proof);
-		const stale = settleFast(i, expected, fast.value, "sync_fast");
-		if (stale) {
-			if (!scope) await borrowed?.verify();
-			return stale;
-		}
-	}
-	let fastStale:
+	let indeterminateReason: string | undefined;
+	let earlyStale: DynamicDependencyValidation | undefined;
+	let firstStale:
 		| {
 				readonly expected: DynamicDependency;
 				readonly observed?: DynamicDependency;
 		  }
 		| undefined;
+	const recordLeafOutcome = (
+		expected: DynamicDependency,
+		observed: DynamicDependency | string | undefined,
+		stage: "shared_cache" | "sync_fast" | "async_capture",
+	): boolean => {
+		if (typeof observed === "string") {
+			indeterminateReason ??= observed;
+			return true;
+		}
+		if (!matchesExpected(observed, expected)) {
+			if (context.failFast) {
+				earlyStale ??= staleResult(expected, observed, stage);
+				return true;
+			}
+			firstStale ??= { expected, observed };
+			changed.push(expected.path);
+		}
+		return false;
+	};
+	const collectCachedProofs = (node: EvidenceNode) => {
+		const cache = scope!.sharedCache!;
+		const entry = cache.validatedNodes.get(node.id);
+		if (entry) for (const [targetPath, proof] of entry.ownProofs) recordValidatedProof(targetPath, proof);
+		for (const child of node.children) collectCachedProofs(child);
+	};
+	const checkObserved = Boolean(scope && sharedCacheConsistent() && scope.observed.size);
+	const trySharedObserved = (expected: DynamicDependency): { readonly hit: true; readonly value: DynamicDependency | string | undefined } | undefined => {
+		if (!checkObserved) return undefined;
+		if (directHost && expected.kind !== "free_port" && !directHost(expected.path)) return undefined;
+		const entry = scope!.observed.get(dependencyObservationKey(expected));
+		if (!entry) return undefined;
+		const physicalPath = expected.kind === "free_port" ? expected.path : resolvePhysical(expected.path, expected);
+		if (!physicalPath) return { hit: true, value: `path_unmapped:${expected.path}` };
+		if (entry.physicalPath !== physicalPath) return undefined;
+		if (expected.kind === "file" && expected.aliases?.some((alias) => !resolvePhysical(alias))) return undefined;
+		if (validatedProofs && expected.kind !== "free_port") {
+			const wantKind = expected.kind === "absence" ? "absence" : "object";
+			if (!entry.proof || entry.proof.kind !== wantKind || (expected.kind === "file" && Boolean(expected.aliases?.length)))
+				return undefined;
+			recordValidatedProof(physicalPath, entry.proof);
+		}
+		return { hit: true, value: entry.value };
+	};
+	const walkTreeSync = (node: EvidenceNode): void => {
+		if (earlyStale || indeterminateReason) return;
+		if (
+			canUseNodeCache &&
+			(node.flags & EvidenceFlags.EPOCH_CACHEABLE) !== 0 &&
+			scope!.sharedCache!.validatedNodes.has(node.id) &&
+			nodeAllDirectHost(node)
+		) {
+			if (validatedProofs) collectCachedProofs(node);
+			return;
+		}
+		for (const expected of node.own) {
+			const obsHit = trySharedObserved(expected);
+			if (obsHit) {
+				if (recordLeafOutcome(expected, obsHit.value, "shared_cache")) return;
+				continue;
+			}
+			const fast = trySyncExpected(expected);
+			if (fast) {
+				if (scope) recordObserved(dependencyObservationKey(expected), expected, fast.value, fast.physicalPath, fast.proof);
+				if (recordLeafOutcome(expected, fast.value, "sync_fast")) return;
+				continue;
+			}
+			pendingAsync.push(expected);
+		}
+		for (const child of node.children) {
+			walkTreeSync(child);
+			if (earlyStale || indeterminateReason) return;
+		}
+	};
+	walkTreeSync(root);
+	if (earlyStale) {
+		if (!scope) await borrowed?.verify();
+		return earlyStale;
+	}
+	if (indeterminateReason) {
+		if (!scope) await borrowed?.verify();
+		return { status: "indeterminate", reason: indeterminateReason, ...metrics() };
+	}
 	let occupiedPorts: Promise<ReadonlySet<number>> | undefined;
-	if (fallbackIndices.length) {
+	if (pendingAsync.length) {
 		await mapFilesystem(
-			fallbackIndices,
-			async (index): Promise<void> => {
-				if (fastStale !== undefined) return;
-				const expected = expectations[index]!;
+			pendingAsync,
+			async (expected): Promise<void> => {
+				if (earlyStale || indeterminateReason) return;
 				let result: DynamicDependency | string | undefined;
 				let capturedProof: ValidatedPathProof | undefined;
 				const physicalPath = expected.kind === "free_port" ? expected.path : resolvePhysical(expected.path, expected);
@@ -1095,49 +1100,40 @@ async function validateDependenciesInView(
 							? undefined
 							: `validation_error:${expected.path}:${errorMessage(error)}`;
 				}
-				if (scope && !context.signal?.aborted) recordObserved(obsKeyAt(index), expected, result, physicalPath, capturedProof);
-				checks[index] = result;
-				if (context.failFast && typeof result !== "string" && !matchesExpected(result, expected)) {
-					fastStale ??= { expected, observed: result };
-				}
+				if (scope && !context.signal?.aborted) recordObserved(dependencyObservationKey(expected), expected, result, physicalPath, capturedProof);
+				recordLeafOutcome(expected, result, "async_capture");
 			},
 			context.signal,
 		);
 	}
-	if (fastStale !== undefined) {
+	if (earlyStale) {
 		if (!scope) await borrowed?.verify();
-		return staleResult(fastStale.expected, fastStale.observed, "async_capture");
+		return earlyStale;
 	}
-	let firstStale:
-		| {
-				readonly expected: DynamicDependency;
-				readonly observed?: DynamicDependency;
-		  }
-		| undefined;
-	for (const [index, observed] of checks.entries()) {
-		if (typeof observed === "string") return { status: "indeterminate", reason: observed, ...metrics() };
-		const expected = expectations[index]!;
-		if (!matchesExpected(observed, expected)) {
-			firstStale ??= { expected, observed };
-			changed.push(expected.path);
-		}
+	if (indeterminateReason) {
+		if (!scope) await borrowed?.verify();
+		return { status: "indeterminate", reason: indeterminateReason, ...metrics() };
 	}
 	if (!scope) await borrowed?.verify();
 	if (!changed.length && proofConflictReason) {
 		return { status: "indeterminate", reason: proofConflictReason, ...metrics() };
 	}
-	if (!changed.length && canUseBundleCache && sharedCacheConsistent()) {
+	if (!changed.length && canUseNodeCache && sharedCacheConsistent()) {
 		const cache = scope!.sharedCache!;
-		const populateNode = (node: DependencyBundle): boolean => {
-			if (cache.validatedBundles.has(node.id)) return true;
+		const populateNode = (node: EvidenceNode): boolean => {
+			if ((node.flags & EvidenceFlags.EPOCH_CACHEABLE) === 0) {
+				for (const child of node.children) populateNode(child);
+				return false;
+			}
+			if (cache.validatedNodes.has(node.id)) return true;
 			let childrenOk = true;
 			for (const child of node.children) {
 				if (!populateNode(child)) childrenOk = false;
 			}
-			if (!childrenOk || (directHost && !node.ownDependencies.every((dep) => directHost(dep.path)))) return false;
+			if (!childrenOk || (directHost && !node.own.every((dep) => directHost(dep.path)))) return false;
 			const ownProofs = new Map<string, ValidatedPathProof>();
 			const inodeSet = new Set<string>();
-			for (const dep of node.ownDependencies) {
+			for (const dep of node.own) {
 				const obsKey = dependencyObservationKey(dep);
 				if (cache.ephemeralObserved.has(obsKey)) return false;
 				const entry = scope!.observed.get(obsKey);
@@ -1158,20 +1154,20 @@ async function validateDependenciesInView(
 			if (!inodeSet.size && !node.children.length) return false;
 			const inodeKeys = [...inodeSet];
 			const childIds = node.children.map((child) => child.id);
-			cache.validatedBundles.set(node.id, { ownProofs, inodeKeys, children: childIds });
+			cache.validatedNodes.set(node.id, { ownProofs, inodeKeys, children: childIds });
 			for (const inodeKey of inodeKeys) {
-				let set = cache.bundlesByInode.get(inodeKey);
-				if (!set) cache.bundlesByInode.set(inodeKey, (set = new Set()));
+				let set = cache.nodesByInode.get(inodeKey);
+				if (!set) cache.nodesByInode.set(inodeKey, (set = new Set()));
 				set.add(node.id);
 			}
 			for (const childId of childIds) {
-				let parents = cache.parentBundlesByChild.get(childId);
-				if (!parents) cache.parentBundlesByChild.set(childId, (parents = new Set()));
+				let parents = cache.parentNodesByChild.get(childId);
+				if (!parents) cache.parentNodesByChild.set(childId, (parents = new Set()));
 				parents.add(node.id);
 			}
 			return true;
 		};
-		populateNode(bundle!);
+		populateNode(root);
 	}
 	return {
 		...(changed.length
@@ -1624,7 +1620,7 @@ export class ProcessReusePlanner {
 			id: Sha256Digest,
 			acceptedTaints: readonly ProvenanceTaint[],
 			validate: (
-				evidence: DynamicDependencyCertificate,
+				evidence: DynamicDependencyCertificateInput,
 				options?: ProvenanceValidationContext,
 			) => Promise<DynamicDependencyValidation>,
 			taintsOverride?: readonly ProvenanceTaint[],
@@ -1680,7 +1676,7 @@ export class ProcessReusePlanner {
 				return;
 			}
 			let observation: DynamicDependencyValidation;
-			if (!evidence.dependencies.length) {
+			if (!evidence.tree) {
 				metrics.pathsetsValidated++;
 				observation = {
 					status: "valid",
@@ -1772,7 +1768,7 @@ export class ProcessReusePlanner {
 					checkedIds.add(cert.id);
 					const plan = await validateAndLoad(cert, validate, true);
 					if (plan) {
-						if (!cert.dependencyCertificate.dependencies.length) await borrowed?.verify();
+						if (!cert.dependencyCertificate.tree) await borrowed?.verify();
 						return plan;
 					}
 				}
@@ -1796,7 +1792,7 @@ export class ProcessReusePlanner {
 						checkedIds.add(cert.id);
 						const plan = await validateAndLoad(cert, validate, false);
 						if (plan) {
-							if (!cert.dependencyCertificate.dependencies.length) await borrowed?.verify();
+							if (!cert.dependencyCertificate.tree) await borrowed?.verify();
 							return plan;
 						}
 					}
@@ -1991,7 +1987,7 @@ export class ProcessHandoffRegistry {
 	private readonly byKey = new Map<Sha256Digest, Set<HandoffRecord>>();
 	private readonly waiters = new Map<Sha256Digest, Set<(invalidateHistory?: boolean) => void>>();
 	private readonly waitingOn = new Map<ProcessHandoffOwnership, Map<ProcessHandoffOwnership, number>>();
-	private readonly retainedBundleNodes = new Map<Sha256Digest, { readonly bytes: number; refs: number }>();
+	private readonly retainedEvidenceNodes = new Map<Sha256Digest, { readonly bytes: number; refs: number }>();
 	private readonly store: ProvenanceCertificateStore;
 	private maxCompleted: number;
 	private maxRetainedBytes: number;
@@ -2362,11 +2358,11 @@ export class ProcessHandoffRegistry {
 			},
 		});
 		const maxAllowedBytes = persist ? Math.max(this.maxRetainedBytes, this.store.limits.maxBytes) : this.maxRetainedBytes;
-		const { encoded, bundle } = serializedCompactCertificateJson(candidate);
-		const compactBytes = Buffer.byteLength(encoded);
-		const addedNodeBytes = bundle
-			? collectDependencyBundleNodes(bundle).reduce(
-					(total, node) => total + (this.retainedBundleNodes.has(node.id) ? 0 : node.ownBytes),
+		const compactBytes = Buffer.byteLength(serializedCertificateJson(candidate));
+		const tree = candidate.dependencyCertificate.tree;
+		const addedNodeBytes = tree
+			? collectEvidenceNodes(tree).reduce(
+					(total, node) => total + (this.retainedEvidenceNodes.has(node.id) ? 0 : node.ownBytes),
 					0,
 				)
 			: 0;
@@ -2612,19 +2608,19 @@ export class ProcessHandoffRegistry {
 	private account(result: HandoffResult, change: 1 | -1) {
 		const shared = this.residentArtifacts.shared(result.artifacts, change);
 		let nodeDelta = 0;
-		const bundle = hostBundleOf(result.candidate.dependencyCertificate);
-		if (bundle) {
-			for (const node of collectDependencyBundleNodes(bundle)) {
-				const existing = this.retainedBundleNodes.get(node.id);
+		const tree = result.candidate.dependencyCertificate.tree;
+		if (tree) {
+			for (const node of collectEvidenceNodes(tree)) {
+				const existing = this.retainedEvidenceNodes.get(node.id);
 				if (change === 1) {
 					if (existing) existing.refs++;
 					else {
-						this.retainedBundleNodes.set(node.id, { bytes: node.ownBytes, refs: 1 });
+						this.retainedEvidenceNodes.set(node.id, { bytes: node.ownBytes, refs: 1 });
 						nodeDelta += node.ownBytes;
 					}
 				} else if (existing) {
 					if (--existing.refs <= 0) {
-						this.retainedBundleNodes.delete(node.id);
+						this.retainedEvidenceNodes.delete(node.id);
 						nodeDelta -= existing.bytes;
 					}
 				}
@@ -2669,6 +2665,7 @@ export function sameScope(left: ExecutionScope | undefined, right: ExecutionScop
 /** Provenance, planning, and content-addressed storage without any Pi host dependency. */
 export {
 	certificateReplayable,
+	createEvidenceTree,
 	createExecPrototype,
 	parseProcessCertificate,
 	processStrongKey,
@@ -2680,6 +2677,7 @@ export {
 	type DependencyRole,
 	type DynamicDependency,
 	type DynamicDependencyCertificate,
+	type EvidenceNode,
 	type ExecPrototype,
 	type ExitOutcome,
 	type InheritedFileDescriptor,

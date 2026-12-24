@@ -23,10 +23,9 @@ import { disposable, gated } from "./async.ts";
 import { temporaryDirectories } from "./filesystem.ts";
 import { effectCommitFailure } from "../src/execution-world.ts";
 import {
-	attachHostBundle,
-	collectDependencyBundleNodes,
-	createDependencyBundle,
-	hostBundleOf,
+	collectEvidenceNodes,
+	createEvidenceTree,
+	mergeEvidenceTrees,
 	type DynamicDependency,
 } from "../src/provenance-certificate.ts";
 import {
@@ -1823,31 +1822,35 @@ test("EvidenceTree shares sibling subtrees across single-file diffs, persists co
 	await writeFile(changedFile, "A-0-updated");
 	const updatedDep = (await captureFileDependency(changedFile, changedFile)).dependency;
 	const depsB = depsA.map((dep) => (dep.kind === "file" && dep.path === changedFile ? updatedDep : dep));
-	const tree1 = createDependencyBundle(depsA)!;
-	const tree2 = createDependencyBundle(depsB)!;
+	const tree1 = createEvidenceTree(depsA)!;
+	const tree2 = createEvidenceTree(depsB)!;
 	expect(tree1.id).not.toBe(tree2.id);
-	const nodes1 = new Map(collectDependencyBundleNodes(tree1).map((n) => [n.id, n]));
-	const nodes2 = new Map(collectDependencyBundleNodes(tree2).map((n) => [n.id, n]));
+	const nodes1 = new Map(collectEvidenceNodes(tree1).map((n) => [n.id, n]));
+	const nodes2 = new Map(collectEvidenceNodes(tree2).map((n) => [n.id, n]));
 	const sharedIds = [...nodes1.keys()].filter((id) => nodes2.has(id));
 	expect(sharedIds.length).toBeGreaterThan(0);
+	// Compositional merge of tree1 + tree2's pkgB subtree must preserve canonical tree1.id.
+	const pkgBNodeId = sharedIds.find((id) => nodes2.get(id)!.own.some((d) => d.path.startsWith(dirB)));
+	expect(pkgBNodeId).toBeDefined();
+	expect(mergeEvidenceTrees(tree1, nodes2.get(pkgBNodeId!))).toBe(tree1);
 
-	// Persist both certificates and confirm cold hydration restores exact bundles and shares SQLite rows.
+	// Persist both certificates and confirm cold hydration restores exact EvidenceTree without flat re-expansion.
 	await using store = disposable(new ProvenanceCertificateStore(storeDir));
 	const cert1 = sealProcessCertificate({
 		...PROCESS_CERTIFICATE,
 		prototype: { ...PROCESS_CERTIFICATE.prototype, argvDigest: digestObject(["tree-test", "1"]) },
-		dependencyCertificate: attachHostBundle({ complete: true, dependencies: depsA, taints: [] }, tree1),
+		dependencyCertificate: { complete: true, tree: tree1, taints: [] },
 	});
 	const cert2 = sealProcessCertificate({
 		...PROCESS_CERTIFICATE,
 		prototype: { ...PROCESS_CERTIFICATE.prototype, argvDigest: digestObject(["tree-test", "2"]) },
-		dependencyCertificate: attachHostBundle({ complete: true, dependencies: depsB, taints: [] }, tree2),
+		dependencyCertificate: { complete: true, tree: tree2, taints: [] },
 	});
 	await store.put(cert1);
 	await store.put(cert2);
 	const hydrated: string[] = [];
 	for await (const c of store.candidatesByWeakKey(cert2.weakKey, cert2.prototype.executablePath)) {
-		hydrated.push(hostBundleOf(c.dependencyCertificate)?.id ?? "");
+		hydrated.push(c.dependencyCertificate.tree?.id ?? "");
 	}
 	expect(hydrated).toContain(tree2.id);
 
@@ -1878,10 +1881,8 @@ test("EvidenceTree shares sibling subtrees across single-file diffs, persists co
 			sharedCache: cache, cacheVersion: () => ver, cacheChanges: () => ({ version: ver, objects: new Set() }),
 		});
 		expect(vOk.status).toBe("valid");
-		expect(cache.validatedBundles.has(tree2.id)).toBe(true);
-		const pkgBNodeId = sharedIds.find((id) => nodes2.get(id)!.dependencies.some((d) => d.path.startsWith(dirB)));
-		expect(pkgBNodeId).toBeDefined();
-		expect(cache.validatedBundles.has(pkgBNodeId!)).toBe(true);
+		expect(cache.validatedNodes.has(tree2.id)).toBe(true);
+		expect(cache.validatedNodes.has(pkgBNodeId!)).toBe(true);
 	} finally {
 		await registry.dispose();
 	}

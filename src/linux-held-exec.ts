@@ -520,7 +520,7 @@ export function bindExecutionDomainProof(
 				return bind(customSince, initReason, false);
 			},
 			seal(
-				dependencies: readonly DynamicDependency[],
+				dependencies: Iterable<DynamicDependency>,
 				resolve: (target: string) => string | undefined,
 				ephemeralAbsences?: ReadonlySet<string>,
 				capturedProofs?: Pick<ReadonlyMap<string, CapturedPathProof>, "get" | "size">,

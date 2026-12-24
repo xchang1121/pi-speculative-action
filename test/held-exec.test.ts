@@ -7,7 +7,7 @@ import { executionDomainCollector, executionDomainProof, LinuxHeldExecBoundary, 
 import { isPoisonedEffectCommit } from "../src/execution-world.ts";
 import { nativeProcessLibrary, spawnControlled } from "../src/process-startup.mjs";
 import { sha256Digest } from "../src/primitives.ts";
-import { createSharedValidationCache, withDependencyValidationScope } from "../src/process-reuse.ts";
+import { createEvidenceTree, createSharedValidationCache, withDependencyValidationScope } from "../src/process-reuse.ts";
 import { WorkspaceStructureCapture } from "../src/workspace-sandbox.ts";
 
 const linux = test.skipIf(process.platform !== "linux");
@@ -121,7 +121,7 @@ linux("rebinds missing names when only their unregistered ancestors change", asy
 		const snapshot = proof.snapshot();
 		const result = await withDependencyValidationScope({
 			sharedCache, cacheVersion: () => proof.version(), cacheChanges: (v, inputs) => proof.changes(v, inputs),
-		}, validate => validate({ complete: true, taints: [], dependencies: [file, absent] }, { collectProofs: true }));
+		}, validate => validate({ complete: true, taints: [], tree: createEvidenceTree([file, absent]) }, { collectProofs: true }));
 		expect(result.status === "valid" && snapshot.seal([absent], p => p, undefined, result.proofs, true)()).toBe(true);
 	};
 	try {

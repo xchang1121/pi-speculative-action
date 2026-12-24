@@ -155,28 +155,47 @@ export function dependencyContinuityStrength(
 	return "non_atime";
 }
 export type ProvenanceTaint = (typeof import("./config-schema.ts").PROVENANCE_TAINTS)[number];
+export const EvidenceFlags = Object.freeze({
+	NONE: 0,
+	/** Every leaf in this subtree is a path-bound object dependency without aliases (eligible for epoch subtree caching). */
+	EPOCH_CACHEABLE: 1 << 0,
+	HAS_ATIME_META: 1 << 1,
+	HAS_EPHEMERAL_ABS: 1 << 2,
+	HAS_ALIASES: 1 << 3,
+	HAS_FREE_PORT: 1 << 4,
+	HAS_UNSETTLED_META: 1 << 5,
+});
+/** Canonical content-addressed, path-compressed directory radix Merkle node of dependencies. */
+export interface EvidenceNode {
+	readonly id: Sha256Digest;
+	/** Canonical POSIX directory path without leading slash ("" for "/" and free_port). */
+	readonly dir: string;
+	/** Normalized dependencies directly inside `dir`, sorted by dynamicDependencyIdentity. */
+	readonly own: readonly DynamicDependency[];
+	/** Direct child subtrees sorted by first path segment after `dir` (pairwise disjoint strict descendants). */
+	readonly children: readonly EvidenceNode[];
+	/** Compact canonical JSON representation of this single node (excluding children bodies). */
+	readonly json: string;
+	/** UTF-8 byte length of `json` (own node storage only, for DAG-deduplicated accounting). */
+	readonly ownBytes: number;
+	/** Total leaf dependency count in this subtree. */
+	readonly size: number;
+	/** Bitwise EvidenceFlags (EPOCH_CACHEABLE is AND across leaves/children; HAS_* are OR). */
+	readonly flags: number;
+}
 export interface DynamicDependencyCertificate {
 	readonly complete: boolean;
-	readonly dependencies: readonly DynamicDependency[];
+	readonly tree?: EvidenceNode;
 	readonly taints: readonly ProvenanceTaint[];
 }
-/** Content-addressed, path-compressed Merkle node of pure read-only dependencies shared across certificates. */
-export interface DependencyBundle {
-	readonly id: Sha256Digest;
-	readonly ownDependencies: readonly DynamicDependency[];
-	readonly children: readonly DependencyBundle[];
-	readonly json: string;
-	readonly ownBytes: number;
-	readonly size: number;
-	readonly ownIdentities: ReadonlySet<string>;
-	readonly identities: ReadonlySet<string>;
-	readonly dependencies: readonly DynamicDependency[];
-}
-export function isBundleEligible(dependency: DynamicDependency): boolean {
-	return dependency.kind === "file"
-		? !dependency.aliases?.length
-		: dependency.kind === "directory" || dependency.kind === "symlink" || dependency.kind === "metadata";
-}
+export type DynamicDependencyCertificateInput =
+	| DynamicDependencyCertificate
+	| {
+			readonly complete: boolean;
+			readonly dependencies: readonly DynamicDependency[];
+			readonly tree?: EvidenceNode;
+			readonly taints: readonly ProvenanceTaint[];
+	  };
 /** Exact state on one side of a replayable workspace transition. */
 export type WorkspaceEffectState =
 	| {
@@ -336,40 +355,34 @@ export function processCommandKey(executablePath: string, argvOrDigest: readonly
 }
 export function processStrongKey(
 	weakKey: Sha256Digest,
-	certificate: DynamicDependencyCertificate,
+	certificate: DynamicDependencyCertificateInput,
 ): Sha256Digest {
+	const tree = normalizeDependencyCertificate(certificate).tree;
 	return digestObject({
+		tree: tree?.id ?? null,
 		weakKey,
-		dependencies: normalizeDependencies(certificate.dependencies),
 	});
 }
 export type ProcessCertificateInput = Pick<
 	ProcessProvenanceCertificate,
-	"prototype" | "producer" | "dependencyCertificate" | "result"
+	"prototype" | "producer" | "result"
 > & {
+	readonly dependencyCertificate: DynamicDependencyCertificateInput;
 	readonly createdAt?: number;
 };
-export function normalizeDependencyCertificate(evidence: DynamicDependencyCertificate): DynamicDependencyCertificate {
-	if (normalizedDependencyCertificates.has(evidence)) return evidence;
-	const { list: dependencies, byIdentity } = normalizeDependenciesIndexed(evidence.dependencies);
-	const dependencyCertificate = deepFreeze({
+export function normalizeDependencyCertificate(evidence: DynamicDependencyCertificateInput): DynamicDependencyCertificate {
+	if (normalizedDependencyCertificates.has(evidence as DynamicDependencyCertificate))
+		return evidence as DynamicDependencyCertificate;
+	let tree = evidence.tree;
+	if (!tree && "dependencies" in evidence && evidence.dependencies.length) {
+		tree = createEvidenceTree(evidence.dependencies);
+	}
+	const dependencyCertificate: DynamicDependencyCertificate = Object.freeze({
 		complete: evidence.complete === true,
-		dependencies,
-		taints: [...new Set(evidence.taints)].sort(),
+		...(tree ? { tree } : {}),
+		taints: Object.freeze([...new Set(evidence.taints)].sort()),
 	});
 	normalizedDependencyCertificates.add(dependencyCertificate);
-	const bundle = attachedHostBundles.get(evidence);
-	if (
-		bundle &&
-		bundle.size <= dependencies.length &&
-		collectDependencyBundleNodes(bundle).every((node) =>
-			node.ownDependencies.every((dep) => {
-				const existing = byIdentity.get(dynamicDependencyIdentity(dep));
-				return existing === dep || (existing !== undefined && stableEqual(existing, dep));
-			}),
-		)
-	)
-		attachedHostBundles.set(dependencyCertificate, bundle);
 	return dependencyCertificate;
 }
 export function sealProcessCertificate(input: ProcessCertificateInput): ProcessProvenanceCertificate {
@@ -382,9 +395,7 @@ export function sealProcessCertificate(input: ProcessCertificateInput): ProcessP
 	normalizedResults.add(result);
 	// These records are already captured and validated; public key functions still normalize raw callers.
 	const weakKey = digestObject({ prototype });
-	const strongKey = sha256Digest(
-		`{"dependencies":${serializedDependenciesJson(dependencyCertificate.dependencies)},"weakKey":${JSON.stringify(weakKey)}}`,
-	);
+	const strongKey = digestObject({ tree: dependencyCertificate.tree?.id ?? null, weakKey });
 	const createdAt = finiteTimestamp(input.createdAt ?? Date.now());
 	const body = {
 		weakKey,
@@ -395,7 +406,7 @@ export function sealProcessCertificate(input: ProcessCertificateInput): ProcessP
 		result,
 		createdAt,
 	};
-	const sealed = deepFreeze({ ...body, id: certificateContentKey(body) });
+	const sealed = Object.freeze({ ...body, id: certificateContentKey(body) });
 	normalizedCertificates.add(sealed);
 	return sealed;
 }
@@ -412,7 +423,7 @@ export function parseProcessCertificate(value: unknown): ProcessProvenanceCertif
 	)
 		return undefined;
 	try {
-		const sealed = sealProcessCertificate(candidate as ProcessProvenanceCertificate);
+		const sealed = sealProcessCertificate(candidate as ProcessCertificateInput);
 		if (
 			sealed.id !== candidate.id ||
 			sealed.weakKey !== candidate.weakKey ||
@@ -424,13 +435,15 @@ export function parseProcessCertificate(value: unknown): ProcessProvenanceCertif
 		return undefined;
 	}
 }
+function formatDependencyCertificateHeader(dc: DynamicDependencyCertificate): string {
+	return `{"complete":${dc.complete},"taints":${JSON.stringify(dc.taints)},"tree":${dc.tree ? JSON.stringify(dc.tree.id) : "null"}}`;
+}
 function certificateContentKey(certificate: Omit<ProcessProvenanceCertificate, "id">): Sha256Digest {
 	const { createdAt: _createdAt, dependencyCertificate, producer, prototype, result, strongKey, weakKey } = certificate;
 	// Observational timing must not split otherwise identical reusable results.
 	const { observedProcessMs: _observedProcessMs, computation: _computation, ...semanticResult } = result;
-	const dcJson = `{"complete":${dependencyCertificate.complete},"dependencies":${serializedDependenciesJson(dependencyCertificate.dependencies)},"taints":${JSON.stringify(dependencyCertificate.taints)}}`;
 	return sha256Digest(
-		`{"dependencyCertificate":${dcJson},"producer":${stableStringify(producer)},"prototype":${stableStringify(prototype)},"result":${stableStringify(semanticResult)},"strongKey":${JSON.stringify(strongKey)},"weakKey":${JSON.stringify(weakKey)}}`,
+		`{"dependencyCertificate":${formatDependencyCertificateHeader(dependencyCertificate)},"producer":${stableStringify(producer)},"prototype":${stableStringify(prototype)},"result":${stableStringify(semanticResult)},"strongKey":${JSON.stringify(strongKey)},"weakKey":${JSON.stringify(weakKey)}}`,
 	);
 }
 export function referencedArtifacts(
@@ -470,30 +483,85 @@ export function certificateReplayable(
 const normalizedCertificates = new WeakSet<object>();
 const normalizedDependencyCertificates = new WeakSet<DynamicDependencyCertificate>();
 const normalizedDeps = new WeakSet<DynamicDependency>();
-const attachedHostBundles = new WeakMap<DynamicDependencyCertificate, DependencyBundle>();
-const cachedDependenciesJson = new WeakMap<readonly DynamicDependency[], string>();
-const cachedCertificatesJson = new WeakMap<ProcessProvenanceCertificate, string>();
-const cachedCompactCertificatesJson = new WeakMap<
-	ProcessProvenanceCertificate,
-	{ readonly encoded: string; readonly bundle?: DependencyBundle }
->();
-const internedBundles = new Map<Sha256Digest, WeakRef<DependencyBundle>>();
-const bundleCleanup = new FinalizationRegistry<Sha256Digest>((id) => {
-	const ref = internedBundles.get(id);
-	if (ref && !ref.deref()) internedBundles.delete(id);
+const internedEvidenceNodes = new Map<Sha256Digest, WeakRef<EvidenceNode>>();
+const evidenceNodeCleanup = new FinalizationRegistry<Sha256Digest>((id) => {
+	const ref = internedEvidenceNodes.get(id);
+	if (ref && !ref.deref()) internedEvidenceNodes.delete(id);
 });
 const normalizedPrototypes = new WeakSet<ExecPrototype>();
 const normalizedProducers = new WeakSet<ProcessProducerProof>();
 const normalizedResults = new WeakSet<ProcessResultRecord>();
-export function internedDependencyBundle(id: Sha256Digest): DependencyBundle | undefined {
-	return internedBundles.get(id)?.deref();
+const EMPTY_DEPS: readonly DynamicDependency[] = Object.freeze([]);
+const EMPTY_CHILDREN: readonly EvidenceNode[] = Object.freeze([]);
+export function pathToTreeDir(logicalPath: string): string {
+	let end = logicalPath.length;
+	while (end > 1 && logicalPath.charCodeAt(end - 1) === 47) end--;
+	const start = logicalPath.charCodeAt(0) === 47 ? 1 : 0;
+	return start >= end ? "" : logicalPath.slice(start, end);
 }
-export function collectDependencyBundleNodes(root: DependencyBundle | undefined): readonly DependencyBundle[] {
+export function dependencyDir(dependency: DynamicDependency): string {
+	if (dependency.kind === "free_port") return "";
+	const raw = dependency.path;
+	const slashIdx = raw.lastIndexOf("/");
+	if (slashIdx <= 0) return "";
+	return raw.charCodeAt(0) === 47 ? raw.slice(1, slashIdx) : raw.slice(0, slashIdx);
+}
+export function dirContains(parentDir: string, childDir: string): boolean {
+	if (!parentDir) return true;
+	return childDir === parentDir || (childDir.length > parentDir.length && childDir.startsWith(parentDir) && childDir.charCodeAt(parentDir.length) === 47);
+}
+export function dirOverlaps(left: string, right: string): boolean {
+	return dirContains(left, right) || dirContains(right, left);
+}
+function isStrictDescendantDir(anc: string, desc: string): boolean {
+	return !anc ? desc.length > 0 : desc.length > anc.length && desc.startsWith(anc) && desc.charCodeAt(anc.length) === 47;
+}
+function firstSegmentAfter(anc: string, desc: string): string {
+	const start = anc.length === 0 ? 0 : anc.length + 1;
+	const slashIdx = desc.indexOf("/", start);
+	return slashIdx < 0 ? desc.slice(start) : desc.slice(start, slashIdx);
+}
+function commonDirPrefix(left: string, right: string): string {
+	if (!left || !right) return "";
+	const minLen = Math.min(left.length, right.length);
+	let lastBoundary = 0;
+	for (let i = 0; i < minLen; i++) {
+		const c = left.charCodeAt(i);
+		if (c !== right.charCodeAt(i)) return lastBoundary > 0 ? left.slice(0, lastBoundary) : "";
+		if (c === 47) lastBoundary = i;
+	}
+	if (left.length === right.length) return left;
+	const longer = left.length > right.length ? left : right;
+	return longer.charCodeAt(minLen) === 47 ? left.slice(0, minLen) : lastBoundary > 0 ? left.slice(0, lastBoundary) : "";
+}
+function leafFlags(dep: DynamicDependency): number {
+	switch (dep.kind) {
+		case "file":
+			return (dep.aliases?.length ? EvidenceFlags.HAS_ALIASES : EvidenceFlags.EPOCH_CACHEABLE) |
+				(dep.metadataDigest === undefined ? EvidenceFlags.HAS_UNSETTLED_META : 0);
+		case "directory":
+			return EvidenceFlags.EPOCH_CACHEABLE | (dep.metadataDigest === undefined ? EvidenceFlags.HAS_UNSETTLED_META : 0);
+		case "symlink":
+			return EvidenceFlags.EPOCH_CACHEABLE;
+		case "metadata":
+			return EvidenceFlags.EPOCH_CACHEABLE | (!dep.fields || dep.fields.includes("atimeNs") ? EvidenceFlags.HAS_ATIME_META : 0);
+		case "absence":
+			return dep.ephemeral === true ? EvidenceFlags.HAS_EPHEMERAL_ABS : EvidenceFlags.NONE;
+		case "free_port":
+			return EvidenceFlags.HAS_FREE_PORT;
+		case "lock":
+			return EvidenceFlags.NONE;
+	}
+}
+export function internedEvidenceNode(id: Sha256Digest): EvidenceNode | undefined {
+	return internedEvidenceNodes.get(id)?.deref();
+}
+export function collectEvidenceNodes(root: EvidenceNode | undefined): readonly EvidenceNode[] {
 	if (!root) return [];
 	if (!root.children.length) return [root];
 	const visited = new Set<Sha256Digest>();
-	const ordered: DependencyBundle[] = [];
-	const visit = (node: DependencyBundle) => {
+	const ordered: EvidenceNode[] = [];
+	const visit = (node: EvidenceNode) => {
 		if (visited.has(node.id)) return;
 		visited.add(node.id);
 		for (const child of node.children) visit(child);
@@ -502,154 +570,307 @@ export function collectDependencyBundleNodes(root: DependencyBundle | undefined)
 	visit(root);
 	return ordered;
 }
-export function createDependencyTreeNode(
+export function* iterateEvidenceLeaves(root: EvidenceNode | undefined): IterableIterator<DynamicDependency> {
+	if (!root) return;
+	for (const dep of root.own) yield dep;
+	for (const child of root.children) yield* iterateEvidenceLeaves(child);
+}
+export function anyEvidenceLeaf(
+	root: EvidenceNode | undefined,
+	predicate: (dep: DynamicDependency) => boolean,
+	prune?: (node: EvidenceNode) => boolean,
+): boolean {
+	if (!root || prune?.(root)) return false;
+	for (const dep of root.own) if (predicate(dep)) return true;
+	for (const child of root.children) if (anyEvidenceLeaf(child, predicate, prune)) return true;
+	return false;
+}
+export function evidenceTreeHasLeaf(
+	root: EvidenceNode | undefined,
+	dep: DynamicDependency,
+	identity = dynamicDependencyIdentity(dep),
+): boolean {
+	if (!root) return false;
+	const targetDir = dependencyDir(dep);
+	let cursor: EvidenceNode | undefined = root;
+	while (cursor) {
+		if (cursor.dir === targetDir) {
+			return cursor.own.some((item) => dynamicDependencyIdentity(item) === identity && (item === dep || stableEqual(item, dep)));
+		}
+		if (!isStrictDescendantDir(cursor.dir, targetDir)) return false;
+		const seg = firstSegmentAfter(cursor.dir, targetDir);
+		cursor = cursor.children.find((child) => firstSegmentAfter(cursor!.dir, child.dir) === seg);
+	}
+	return false;
+}
+export function evidenceTreeHasIdentity(root: EvidenceNode | undefined, targetPath: string, identity: string): boolean {
+	if (!root) return false;
+	const slashIdx = targetPath.lastIndexOf("/");
+	const targetDir = slashIdx <= 0 ? "" : targetPath.charCodeAt(0) === 47 ? targetPath.slice(1, slashIdx) : targetPath.slice(0, slashIdx);
+	let cursor: EvidenceNode | undefined = root;
+	while (cursor) {
+		if (cursor.dir === targetDir) return cursor.own.some((item) => dynamicDependencyIdentity(item) === identity);
+		if (!isStrictDescendantDir(cursor.dir, targetDir)) return false;
+		const seg = firstSegmentAfter(cursor.dir, targetDir);
+		cursor = cursor.children.find((child) => firstSegmentAfter(cursor!.dir, child.dir) === seg);
+	}
+	return false;
+}
+function canonicalizeSingleDependency(source: DynamicDependency): DynamicDependency {
+	if (normalizedDeps.has(source)) return source;
+	const cloned = { ...source };
+	if (cloned.kind === "directory" && Array.isArray(cloned.excludedEntries)) {
+		cloned.excludedEntries = Object.freeze([...new Set(cloned.excludedEntries)].sort());
+	}
+	if (cloned.kind === "absence" && Array.isArray(cloned.parentExcludedEntries)) {
+		cloned.parentExcludedEntries = Object.freeze([...new Set(cloned.parentExcludedEntries)].sort());
+	}
+	validateDependency(cloned);
+	const frozen = deepFreeze(cloned);
+	normalizedDeps.add(frozen);
+	return frozen;
+}
+export function createEvidenceNode(
+	dir: string,
 	ownDependencies: readonly DynamicDependency[],
-	children: readonly DependencyBundle[] = [],
-): DependencyBundle | undefined {
-	const own = ownDependencies.length ? Object.freeze(normalizeDependencies(ownDependencies)) : EMPTY_DEPS;
-	const uniqueChildren = new Map<Sha256Digest, DependencyBundle>();
-	for (const child of children) if (child.size > 0 && !uniqueChildren.has(child.id)) uniqueChildren.set(child.id, child);
-	const sortedChildren = uniqueChildren.size
-		? Object.freeze([...uniqueChildren.values()].sort((a, b) => a.id.localeCompare(b.id)))
-		: EMPTY_BUNDLE_CHILDREN;
+	children: readonly EvidenceNode[] = EMPTY_CHILDREN,
+	alreadyCanonical = false,
+): EvidenceNode | undefined {
+	let own: readonly DynamicDependency[];
+	if (!ownDependencies.length) own = EMPTY_DEPS;
+	else if (alreadyCanonical) own = ownDependencies;
+	else {
+		const seen = new Map<string, DynamicDependency>();
+		for (const raw of ownDependencies) {
+			const dep = canonicalizeSingleDependency(raw);
+			if (dependencyDir(dep) !== dir) throw new Error(`evidence node directory mismatch: ${dep.path}`);
+			const identity = dynamicDependencyIdentity(dep);
+			const existing = seen.get(identity);
+			if (existing !== undefined && existing !== dep && !stableEqual(existing, dep))
+				throw new Error(`conflicting dependency evidence for ${identity}`);
+			seen.set(identity, dep);
+		}
+		own = Object.freeze([...seen.keys()].sort().map((id) => seen.get(id)!));
+	}
+	let sortedChildren: readonly EvidenceNode[];
+	if (!children.length) sortedChildren = EMPTY_CHILDREN;
+	else if (alreadyCanonical) sortedChildren = children;
+	else {
+		const bySeg = new Map<string, EvidenceNode>();
+		for (const child of children) {
+			if (!child.size) continue;
+			if (!isStrictDescendantDir(dir, child.dir)) throw new Error(`invalid evidence child ${child.dir} under ${dir}`);
+			const seg = firstSegmentAfter(dir, child.dir);
+			if (bySeg.has(seg)) throw new Error(`duplicate evidence child segment ${seg} under ${dir}`);
+			bySeg.set(seg, child);
+		}
+		sortedChildren = bySeg.size
+			? Object.freeze([...bySeg.keys()].sort().map((seg) => bySeg.get(seg)!))
+			: EMPTY_CHILDREN;
+	}
 	if (!own.length && !sortedChildren.length) return undefined;
 	if (!own.length && sortedChildren.length === 1) return sortedChildren[0]!;
 	const json = !sortedChildren.length
-		? serializedDependenciesJson(own)
-		: `{"c":${JSON.stringify(sortedChildren.map((child) => child.id))},"d":${serializedDependenciesJson(own)}}`;
+		? `{"d":${stableStringify(own)},"p":${JSON.stringify(dir)}}`
+		: `{"c":${JSON.stringify(sortedChildren.map((child) => child.id))},"d":${stableStringify(own)},"p":${JSON.stringify(dir)}}`;
 	const id = sha256Digest(json);
-	const existing = internedBundles.get(id)?.deref();
+	const existing = internedEvidenceNodes.get(id)?.deref();
 	if (existing) return existing;
-	const ownBytes = Buffer.byteLength(json);
-	const size = own.length + sortedChildren.reduce((total, child) => total + child.size, 0);
-	const ownIdentities = new Set(own.map(dynamicDependencyIdentity));
-	let allDependencies: readonly DynamicDependency[] | undefined = !sortedChildren.length ? own : undefined;
-	let allIdentities: ReadonlySet<string> | undefined = !sortedChildren.length ? ownIdentities : undefined;
-	const bundle: DependencyBundle = Object.freeze({
+	let cacheable = true;
+	let orFlags = 0;
+	for (const dep of own) {
+		const f = leafFlags(dep);
+		if ((f & EvidenceFlags.EPOCH_CACHEABLE) === 0) cacheable = false;
+		orFlags |= f & ~EvidenceFlags.EPOCH_CACHEABLE;
+	}
+	let size = own.length;
+	for (const child of sortedChildren) {
+		if ((child.flags & EvidenceFlags.EPOCH_CACHEABLE) === 0) cacheable = false;
+		orFlags |= child.flags & ~EvidenceFlags.EPOCH_CACHEABLE;
+		size += child.size;
+	}
+	const node: EvidenceNode = Object.freeze({
 		id,
-		ownDependencies: own,
+		dir,
+		own,
 		children: sortedChildren,
 		json,
-		ownBytes,
+		ownBytes: Buffer.byteLength(json),
 		size,
-		ownIdentities,
-		get dependencies(): readonly DynamicDependency[] {
-			if (!allDependencies) {
-				const flat: DynamicDependency[] = [];
-				for (const node of collectDependencyBundleNodes(bundle)) {
-					for (const dep of node.ownDependencies) flat.push(dep);
-				}
-				allDependencies = Object.freeze(flat);
-			}
-			return allDependencies;
-		},
-		get identities(): ReadonlySet<string> {
-			if (!allIdentities) {
-				const set = new Set<string>();
-				for (const node of collectDependencyBundleNodes(bundle)) {
-					for (const key of node.ownIdentities) set.add(key);
-				}
-				allIdentities = set;
-			}
-			return allIdentities;
-		},
+		flags: orFlags | (cacheable ? EvidenceFlags.EPOCH_CACHEABLE : 0),
 	});
-	internedBundles.set(id, new WeakRef(bundle));
-	bundleCleanup.register(bundle, id);
-	return bundle;
+	internedEvidenceNodes.set(id, new WeakRef(node));
+	evidenceNodeCleanup.register(node, id);
+	return node;
 }
-const EMPTY_DEPS: readonly DynamicDependency[] = Object.freeze([]);
-const EMPTY_BUNDLE_CHILDREN: readonly DependencyBundle[] = Object.freeze([]);
-interface DependencyTrieNode {
-	readonly own: DynamicDependency[];
-	readonly children: Map<string, DependencyTrieNode>;
-}
-export function createDependencyBundle(dependencies: readonly DynamicDependency[]): DependencyBundle | undefined {
+export function createEvidenceTree(dependencies: readonly DynamicDependency[]): EvidenceNode | undefined {
 	if (!dependencies.length) return undefined;
-	const root: DependencyTrieNode = { own: [], children: new Map() };
+	interface TrieBucket {
+		readonly dir: string;
+		readonly own: DynamicDependency[];
+		readonly children: Map<string, TrieBucket>;
+	}
+	const root: TrieBucket = { dir: "", own: [], children: new Map() };
 	for (const dep of dependencies) {
-		const rawPath = "path" in dep ? dep.path : "";
-		const slashIdx = rawPath.lastIndexOf("/");
-		const dir = slashIdx > 0 ? rawPath.slice(0, slashIdx) : "";
+		const canonical = canonicalizeSingleDependency(dep);
+		const dir = dependencyDir(canonical);
 		let cursor = root;
 		if (dir) {
-			let start = dir.charCodeAt(0) === 47 ? 1 : 0;
+			let start = 0;
+			let acc = "";
 			while (start < dir.length) {
 				const nextSlash = dir.indexOf("/", start);
 				const end = nextSlash < 0 ? dir.length : nextSlash;
-				if (end > start) {
-					const seg = dir.slice(start, end);
-					let child = cursor.children.get(seg);
-					if (!child) cursor.children.set(seg, (child = { own: [], children: new Map() }));
-					cursor = child;
-				}
+				const seg = dir.slice(start, end);
+				acc = acc ? `${acc}/${seg}` : seg;
+				let child = cursor.children.get(seg);
+				if (!child) cursor.children.set(seg, (child = { dir: acc, own: [], children: new Map() }));
+				cursor = child;
 				start = end + 1;
 			}
 		}
-		cursor.own.push(dep);
+		cursor.own.push(canonical);
 	}
-	const build = (node: DependencyTrieNode): DependencyBundle | undefined => {
-		const childBundles: DependencyBundle[] = [];
-		for (const child of node.children.values()) {
-			const built = build(child);
-			if (built) childBundles.push(built);
+	const build = (bucket: TrieBucket): EvidenceNode | undefined => {
+		const builtChildren: EvidenceNode[] = [];
+		for (const seg of [...bucket.children.keys()].sort()) {
+			const built = build(bucket.children.get(seg)!);
+			if (built) builtChildren.push(built);
 		}
-		return createDependencyTreeNode(node.own, childBundles);
+		if (!bucket.own.length && builtChildren.length === 1) return builtChildren[0]!;
+		return createEvidenceNode(bucket.dir, bucket.own, builtChildren);
 	};
 	return build(root);
 }
-export function attachHostBundle<T extends DynamicDependencyCertificate>(
-	certificate: T,
-	bundle: DependencyBundle | undefined,
-): T {
-	if (bundle?.size) attachedHostBundles.set(certificate, bundle);
-	return certificate;
-}
-export function hostBundleOf(certificate: DynamicDependencyCertificate): DependencyBundle | undefined {
-	return attachedHostBundles.get(certificate);
-}
-function serializedDependenciesJson(dependencies: readonly DynamicDependency[]): string {
-	let json = cachedDependenciesJson.get(dependencies);
-	if (json === undefined) {
-		json = stableStringify(dependencies);
-		cachedDependenciesJson.set(dependencies, json);
+export function mergeEvidenceTrees(
+	a: EvidenceNode | undefined,
+	b: EvidenceNode | undefined,
+	mergeLeaf?: (prev: DynamicDependency, next: DynamicDependency) => DynamicDependency | "conflict",
+): EvidenceNode | undefined | "conflict" {
+	if (!a) return b;
+	if (!b) return a;
+	if (a.id === b.id) return a;
+	const mergeOwn = (left: readonly DynamicDependency[], right: readonly DynamicDependency[]): readonly DynamicDependency[] | "conflict" => {
+		if (!left.length) return right;
+		if (!right.length) return left;
+		const out: DynamicDependency[] = [];
+		let i = 0;
+		let j = 0;
+		while (i < left.length && j < right.length) {
+			const dl = left[i]!;
+			const dr = right[j]!;
+			const kl = dynamicDependencyIdentity(dl);
+			const kr = dynamicDependencyIdentity(dr);
+			if (kl < kr) { out.push(dl); i++; }
+			else if (kr < kl) { out.push(dr); j++; }
+			else {
+				if (dl === dr || stableEqual(dl, dr)) out.push(dl);
+				else {
+					if (!mergeLeaf) return "conflict";
+					const merged = mergeLeaf(dl, dr);
+					if (merged === "conflict") return "conflict";
+					out.push(canonicalizeSingleDependency(merged));
+				}
+				i++; j++;
+			}
+		}
+		while (i < left.length) out.push(left[i++]!);
+		while (j < right.length) out.push(right[j++]!);
+		return Object.freeze(out);
+	};
+	const insertDescendant = (parent: EvidenceNode, desc: EvidenceNode, descIsRight: boolean): EvidenceNode | "conflict" => {
+		const seg = firstSegmentAfter(parent.dir, desc.dir);
+		const nextChildren: EvidenceNode[] = [];
+		let inserted = false;
+		let changed = false;
+		for (const child of parent.children) {
+			const cseg = firstSegmentAfter(parent.dir, child.dir);
+			if (!inserted && seg < cseg) {
+				nextChildren.push(desc);
+				inserted = true;
+				changed = true;
+			}
+			if (cseg === seg) {
+				const merged = descIsRight ? mergeEvidenceTrees(child, desc, mergeLeaf) : mergeEvidenceTrees(desc, child, mergeLeaf);
+				if (merged === "conflict") return "conflict";
+				if (merged && merged !== child) changed = true;
+				if (merged) nextChildren.push(merged);
+				inserted = true;
+			} else {
+				nextChildren.push(child);
+			}
+		}
+		if (!inserted) {
+			nextChildren.push(desc);
+			changed = true;
+		}
+		return changed ? createEvidenceNode(parent.dir, parent.own, Object.freeze(nextChildren), true)! : parent;
+	};
+	if (a.dir === b.dir) {
+		const own = mergeOwn(a.own, b.own);
+		if (own === "conflict") return "conflict";
+		const children: EvidenceNode[] = [];
+		let i = 0;
+		let j = 0;
+		while (i < a.children.length && j < b.children.length) {
+			const ca = a.children[i]!;
+			const cb = b.children[j]!;
+			const sa = firstSegmentAfter(a.dir, ca.dir);
+			const sb = firstSegmentAfter(b.dir, cb.dir);
+			if (sa < sb) { children.push(ca); i++; }
+			else if (sb < sa) { children.push(cb); j++; }
+			else {
+				const merged = mergeEvidenceTrees(ca, cb, mergeLeaf);
+				if (merged === "conflict") return "conflict";
+				if (merged) children.push(merged);
+				i++; j++;
+			}
+		}
+		while (i < a.children.length) children.push(a.children[i++]!);
+		while (j < b.children.length) children.push(b.children[j++]!);
+		return createEvidenceNode(a.dir, own, Object.freeze(children), true);
 	}
-	return json;
+	if (isStrictDescendantDir(a.dir, b.dir)) return insertDescendant(a, b, true);
+	if (isStrictDescendantDir(b.dir, a.dir)) return insertDescendant(b, a, false);
+	const common = commonDirPrefix(a.dir, b.dir);
+	const ordered = firstSegmentAfter(common, a.dir) < firstSegmentAfter(common, b.dir) ? [a, b] : [b, a];
+	return createEvidenceNode(common, EMPTY_DEPS, Object.freeze(ordered), true);
 }
-function formatCertificateJson(certificate: ProcessProvenanceCertificate, dcJson: string): string {
-	const { createdAt, id, producer, prototype, result, strongKey, weakKey } = certificate;
-	return `{"createdAt":${stableStringify(createdAt)},"dependencyCertificate":${dcJson},"id":${JSON.stringify(id)},"producer":${stableStringify(producer)},"prototype":${stableStringify(prototype)},"result":${stableStringify(result)},"strongKey":${JSON.stringify(strongKey)},"weakKey":${JSON.stringify(weakKey)}}`;
+export function filterEvidenceTree(
+	root: EvidenceNode | undefined,
+	options: {
+		readonly skipSubtree?: (node: EvidenceNode) => "keep" | "drop" | undefined;
+		readonly mapLeaf?: (dep: DynamicDependency) => DynamicDependency | undefined;
+	},
+): EvidenceNode | undefined {
+	if (!root) return undefined;
+	const action = options.skipSubtree?.(root);
+	if (action === "keep") return root;
+	if (action === "drop") return undefined;
+	let ownChanged = false;
+	let nextOwn: readonly DynamicDependency[] = root.own;
+	if (options.mapLeaf && root.own.length) {
+		const kept: DynamicDependency[] = [];
+		for (const dep of root.own) {
+			const mapped = options.mapLeaf(dep);
+			if (mapped !== dep) ownChanged = true;
+			if (mapped) kept.push(canonicalizeSingleDependency(mapped));
+		}
+		if (ownChanged) nextOwn = Object.freeze(kept);
+	}
+	let childrenChanged = false;
+	const nextChildren: EvidenceNode[] = [];
+	for (const child of root.children) {
+		const filtered = filterEvidenceTree(child, options);
+		if (filtered !== child) childrenChanged = true;
+		if (filtered) nextChildren.push(filtered);
+	}
+	if (!ownChanged && !childrenChanged) return root;
+	return createEvidenceNode(root.dir, nextOwn, Object.freeze(nextChildren), true);
 }
 export function serializedCertificateJson(certificate: ProcessProvenanceCertificate): string {
-	let json = cachedCertificatesJson.get(certificate);
-	if (json === undefined) {
-		const { complete, dependencies, taints } = certificate.dependencyCertificate;
-		json = formatCertificateJson(
-			certificate,
-			`{"complete":${complete},"dependencies":${serializedDependenciesJson(dependencies)},"taints":${JSON.stringify(taints)}}`,
-		);
-		cachedCertificatesJson.set(certificate, json);
-	}
-	return json;
-}
-export function serializedCompactCertificateJson(certificate: ProcessProvenanceCertificate): {
-	readonly encoded: string;
-	readonly bundle?: DependencyBundle;
-} {
-	const cached = cachedCompactCertificatesJson.get(certificate);
-	if (cached) return cached;
-	const bundle = attachedHostBundles.get(certificate.dependencyCertificate);
-	const compact = !bundle?.size
-		? { encoded: serializedCertificateJson(certificate) }
-		: (() => {
-				const { complete, dependencies, taints } = certificate.dependencyCertificate;
-				const covered = bundle.identities;
-				const inline = dependencies.filter((dep) => !covered.has(dynamicDependencyIdentity(dep)));
-				const dcJson = `{"complete":${complete},"dependencies":${stableStringify(inline)},"hostBundle":${JSON.stringify(bundle.id)},"taints":${JSON.stringify(taints)}}`;
-				return { encoded: formatCertificateJson(certificate, dcJson), bundle };
-			})();
-	cachedCompactCertificatesJson.set(certificate, compact);
-	return compact;
+	const { createdAt, dependencyCertificate, id, producer, prototype, result, strongKey, weakKey } = certificate;
+	return `{"createdAt":${stableStringify(createdAt)},"dependencyCertificate":${formatDependencyCertificateHeader(dependencyCertificate)},"id":${JSON.stringify(id)},"producer":${stableStringify(producer)},"prototype":${stableStringify(prototype)},"result":${stableStringify(result)},"strongKey":${JSON.stringify(strongKey)},"weakKey":${JSON.stringify(weakKey)}}`;
 }
 export function isNormalizedCertificate(value: unknown): value is ProcessProvenanceCertificate {
 	return typeof value === "object" && value !== null && normalizedCertificates.has(value);
@@ -822,38 +1043,6 @@ function normalizeProducerProof(proof: ProcessProducerProof): ProcessProducerPro
 }
 function validProvider(value: unknown): value is string {
 	return typeof value === "string" && value.length > 0 && !value.includes("\0");
-}
-function normalizeDependenciesIndexed(dependencies: readonly DynamicDependency[]): {
-	readonly list: DynamicDependency[];
-	readonly byIdentity: Map<string, DynamicDependency>;
-} {
-	const seen = new Map<string, DynamicDependency>();
-	for (const source of dependencies) {
-		let dependency: DynamicDependency;
-		if (normalizedDeps.has(source)) {
-			dependency = source;
-		} else {
-			const cloned = { ...source };
-			if (cloned.kind === "directory" && Array.isArray(cloned.excludedEntries)) {
-				cloned.excludedEntries = Object.freeze([...new Set(cloned.excludedEntries)].sort());
-			}
-			if (cloned.kind === "absence" && Array.isArray(cloned.parentExcludedEntries)) {
-				cloned.parentExcludedEntries = Object.freeze([...new Set(cloned.parentExcludedEntries)].sort());
-			}
-			validateDependency(cloned);
-			dependency = deepFreeze(cloned);
-			normalizedDeps.add(dependency);
-		}
-		const identity = dynamicDependencyIdentity(dependency);
-		const existing = seen.get(identity);
-		if (existing !== undefined && existing !== dependency && !stableEqual(existing, dependency))
-			throw new Error(`conflicting dependency evidence for ${identity}`);
-		seen.set(identity, dependency);
-	}
-	return { list: [...seen.keys()].sort().map((identity) => seen.get(identity)!), byIdentity: seen };
-}
-function normalizeDependencies(dependencies: readonly DynamicDependency[]): DynamicDependency[] {
-	return normalizeDependenciesIndexed(dependencies).list;
 }
 export function dynamicDependencyIdentity(dependency: DynamicDependency): string {
 	return dependency.kind === "metadata"

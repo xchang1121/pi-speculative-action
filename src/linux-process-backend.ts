@@ -179,10 +179,10 @@ import {
 	spawnControlled,
 } from "./process-startup.mjs";
 import type {
-	DependencyBundle,
 	DependencyRole,
 	DynamicDependency,
 	DynamicDependencyCertificate,
+	EvidenceNode,
 	ExecPrototype,
 	ExitOutcome,
 	OrderedEffectEvent,
@@ -193,16 +193,24 @@ import type {
 	WorkspaceEffectState,
 } from "./provenance-certificate.ts";
 import {
-	attachHostBundle,
+	anyEvidenceLeaf,
 	byteStreamPrototype,
 	certificateReplayable,
-	createDependencyBundle,
+	collectEvidenceNodes,
+	createEvidenceTree,
 	createExecPrototype,
+	dirContains,
+	dirOverlaps,
 	dynamicDependencyIdentity,
-	isBundleEligible,
+	EvidenceFlags,
+	evidenceTreeHasIdentity,
+	evidenceTreeHasLeaf,
+	filterEvidenceTree,
+	iterateEvidenceLeaves,
+	mergeEvidenceTrees,
+	pathToTreeDir,
 	processCommandKey,
 	processWeakKey,
-	normalizeDependencyCertificate,
 	sealProcessCertificate,
 	silentStderrPrototype,
 } from "./provenance-certificate.ts";
@@ -869,7 +877,8 @@ function processComputation(input: ProcessComputationInput, publication: AbortSi
 			| {
 					readonly proof: ReturnType<typeof executionDomainProof>;
 					readonly validate: () => boolean;
-					readonly keys: ReadonlySet<string>;
+					readonly tree: EvidenceNode;
+					readonly nodeIds: ReadonlySet<Sha256Digest>;
 			  }
 			| undefined,
 		hostReads: undefined as Promise<FilesystemReadView> | undefined,
@@ -881,7 +890,7 @@ function processComputation(input: ProcessComputationInput, publication: AbortSi
 type ProcessComputation = ReturnType<typeof processComputation>;
 function mountsChanged(session: ProcessComputation) {
 	const paths: string[] = [];
-	for (const dep of session.topLevelEvidence?.dependencies ?? []) {
+	for (const dep of iterateEvidenceLeaves(session.topLevelEvidence?.tree)) {
 		if (!("path" in dep)) continue;
 		paths.push(dep.path);
 		if (dep.kind === "file") for (const alias of dep.aliases ?? []) paths.push(alias);
@@ -1146,7 +1155,7 @@ const OUTPUT_CAPTURE_INCOMPLETE_REASONS: ReadonlySet<string> = new Set([
 interface ReplayedActorChild {
 	readonly outputEndpoints: readonly [string, string];
 	readonly hasWorkspaceEffects: boolean;
-	readonly dependencies: readonly DynamicDependency[];
+	readonly tree?: EvidenceNode;
 	readonly taints: readonly ProvenanceTaint[];
 }
 /** Linux-only process substrate. Unavailable dependencies remove the route instead of weakening it. */
@@ -2030,7 +2039,7 @@ export class LinuxProcessReuseBackend {
 					if (
 						pid === selfPid || info.hasWorkspaceEffects ||
 						(parentEndpoints && info.outputEndpoints.some((ep) => ep !== "/dev/null" && parentEndpoints.includes(ep))) ||
-						(ephemeralPaths?.size && info.dependencies.some((dep) => ephemeralPaths.has(dep.path)))
+						(ephemeralPaths?.size && anyEvidenceLeaf(info.tree, (dep) => ephemeralPaths.has(dep.path)))
 					)
 						return undefined;
 					items.push(info);
@@ -2067,7 +2076,7 @@ export class LinuxProcessReuseBackend {
 							trustedRuns: item.trustedRuns,
 						},
 						[item.observation],
-						item.replayed.map((child) => ({ complete: true, dependencies: child.dependencies, taints: child.taints })),
+						item.replayed.map((child) => ({ complete: true, ...(child.tree ? { tree: child.tree } : {}), taints: child.taints })),
 					);
 					const dependencyCertificate = buildCapturedDependencyCertificate(evidence);
 					const input = replayableInput(
@@ -2359,14 +2368,14 @@ export class LinuxProcessReuseBackend {
 					? session.sealedHostProof
 					: undefined;
 			if (!sealedHost) session.sealedHostProof = undefined;
+			const targetTree = sealedHost
+				? filterEvidenceTree(evidence.tree, {
+						skipSubtree: (node) => (sealedHost.nodeIds.has(node.id) ? "drop" : undefined),
+						mapLeaf: (dep) => (evidenceTreeHasLeaf(sealedHost.tree, dep) ? undefined : dep),
+					})
+				: evidence.tree;
 			const targetCert: DynamicDependencyCertificate = sealedHost
-				? {
-						complete: evidence.complete,
-						dependencies: evidence.dependencies.filter(
-							(dep) => !sealedHost.keys.has(dynamicDependencyIdentity(dep)),
-						),
-						taints: evidence.taints,
-					}
+				? { complete: evidence.complete, ...(targetTree ? { tree: targetTree } : {}), taints: evidence.taints }
 				: evidence;
 			const rootWatch = this.watchRoot(ready.collector, session.sourceRoot);
 			const proof = rootWatch.proof.snapshot();
@@ -2396,8 +2405,8 @@ export class LinuxProcessReuseBackend {
 					if (result.status === "indeterminate") reasons.unshift(result.reason);
 					return admissionFailure("indeterminate", "process_provenance_indeterminate", reasons.join(","), metrics);
 				}
-				const residualValidate = targetCert.dependencies.length
-					? proof.seal(targetCert.dependencies, (target) => target, undefined, result.proofs, true, {
+				const residualValidate = targetCert.tree
+					? proof.seal(iterateEvidenceLeaves(targetCert.tree), (target) => target, undefined, result.proofs, true, {
 							trustCapturedChains: true,
 						})
 					: () => !proof.reason;
@@ -3224,24 +3233,30 @@ export class LinuxProcessReuseBackend {
 									const endedAt = Date.now();
 									writer.endedAt = endedAt;
 									writer.trace = { kind: "settled", writes: writes.map((write) => ({ ...write, endAt: endedAt })) };
-									if (writer.evidence) {
+									if (writer.evidence?.tree) {
 										const replayedObserved = new Map<string, WorkspaceObservedAccess>();
-										for (const dependency of writer.evidence.dependencies) {
-											if (!("path" in dependency) || !pathContains(session.sourceRoot, dependency.path)) continue;
-											const rel = slash(path.relative(session.sourceRoot, dependency.path));
-											const noFollow =
-												dependency.kind === "symlink" ||
-												(dependency.kind === "metadata" && !dependency.followSymlinks);
-											const isDir =
-												(dependency.kind === "directory" && dependency.entriesDigest !== undefined) ||
-												dependency.kind === "metadata";
-											mergeObservedAccess(replayedObserved, rel, {
-												...(noFollow
-													? { noFollowAt: endedAt, noFollowResolution: { unresolved: true } }
-													: { followAt: endedAt, followResolution: { unresolved: true } }),
-												...(isDir ? (noFollow ? { dirNoFollowAt: endedAt } : { dirFollowAt: endedAt }) : {}),
-											});
-										}
+										const sourceRootDir = pathToTreeDir(session.sourceRoot);
+										const visitWs = (node: EvidenceNode) => {
+											if (!dirOverlaps(node.dir, sourceRootDir)) return;
+											for (const dependency of node.own) {
+												if (!("path" in dependency) || !pathContains(session.sourceRoot, dependency.path)) continue;
+												const rel = slash(path.relative(session.sourceRoot, dependency.path));
+												const noFollow =
+													dependency.kind === "symlink" ||
+													(dependency.kind === "metadata" && !dependency.followSymlinks);
+												const isDir =
+													(dependency.kind === "directory" && dependency.entriesDigest !== undefined) ||
+													dependency.kind === "metadata";
+												mergeObservedAccess(replayedObserved, rel, {
+													...(noFollow
+														? { noFollowAt: endedAt, noFollowResolution: { unresolved: true } }
+														: { followAt: endedAt, followResolution: { unresolved: true } }),
+													...(isDir ? (noFollow ? { dirNoFollowAt: endedAt } : { dirFollowAt: endedAt }) : {}),
+												});
+											}
+											for (const child of node.children) visitWs(child);
+										};
+										visitWs(writer.evidence.tree);
 										writer.observed = replayedObserved;
 									}
 								});
@@ -4198,7 +4213,6 @@ export class LinuxProcessReuseBackend {
 			await waitForForegroundDrain(session.sealSignal);
 			session.task.topLevelEvidence = {
 				complete: false,
-				dependencies: [],
 				taints: ["trace_incomplete"],
 			};
 			const external = await privateCommits(session, session.sealing.privateSince ?? 0, session.task.ownWriters);
@@ -4248,8 +4262,9 @@ export class LinuxProcessReuseBackend {
 				if (!evidence.complete && session.task.incompleteReasons.size === 0 && firstSealIncomplete) {
 					forwardRootEvidenceReason(session, firstSealIncomplete);
 				}
-				const dependencyCertificate = normalizeDependencyCertificate(
-					buildCapturedDependencyCertificate(evidence, evidence.complete && session.task.incompleteReasons.size === 0),
+				const dependencyCertificate = buildCapturedDependencyCertificate(
+					evidence,
+					evidence.complete && session.task.incompleteReasons.size === 0,
 				);
 				session.task.topLevelEvidence = dependencyCertificate;
 				session.task.sealedHostProof = dependencyCertificate.complete ? evidence.sealedHostProof : undefined;
@@ -4522,9 +4537,11 @@ export class LinuxProcessReuseBackend {
 				else this.setError(undefined, `actor_${detail}`);
 			}
 			if (plan.kind === "miss") return;
-			const inputs = plan.certificate.dependencyCertificate.dependencies;
-			const used = privateInputs ? inputs.filter(dep => dep.kind === "file" && privateInputs!.has(dep.path)) : inputs;
-			if (!isStable() || !privateUpperStable() || (session && privateInputs && used.length &&
+			const evidenceTree = plan.certificate.dependencyCertificate.tree;
+			const used: Iterable<DynamicDependency> = privateInputs
+				? [...iterateEvidenceLeaves(evidenceTree)].filter((dep) => dep.kind === "file" && privateInputs!.has(dep.path))
+				: iterateEvidenceLeaves(evidenceTree);
+			if (!isStable() || !privateUpperStable() || (session && privateInputs && (used as DynamicDependency[]).length &&
 				await privateInterference(session, new Set(privateInputs.keys()), privateSince).catch(() => true))) {
 				await plan.artifacts.dispose();
 				return;
@@ -4791,7 +4808,7 @@ export class LinuxProcessReuseBackend {
 					onReplay?.({
 						outputEndpoints: snapshot.context.outputEndpoints,
 						hasWorkspaceEffects: plan.certificate.result.journal.some((item) => item.kind === "workspace"),
-						dependencies: plan.certificate.dependencyCertificate.dependencies,
+						tree: plan.certificate.dependencyCertificate.tree,
 						taints: plan.certificate.dependencyCertificate.taints,
 					});
 				},
@@ -6080,13 +6097,13 @@ async function walkObservedLocks(
 	}
 }
 function buildCapturedDependencyCertificate(
-	evidence: Pick<Awaited<ReturnType<typeof captureDependencies>>, "complete" | "dependencies" | "taints" | "hostBundle">,
+	evidence: Pick<Awaited<ReturnType<typeof captureDependencies>>, "complete" | "tree" | "taints">,
 	complete = evidence.complete,
 ): DynamicDependencyCertificate {
-	return attachHostBundle({ complete, dependencies: evidence.dependencies, taints: evidence.taints }, evidence.hostBundle);
+	return Object.freeze({ complete, ...(evidence.tree ? { tree: evidence.tree } : {}), taints: evidence.taints });
 }
 function finalizeCapturedDependencies(
-	dependencies: ReadonlyMap<string, DynamicDependency | undefined>,
+	tree: EvidenceNode | undefined,
 	taints: ReadonlySet<ProvenanceTaint>,
 	incompleteReasons: ReadonlySet<string>,
 	complete: boolean,
@@ -6094,18 +6111,20 @@ function finalizeCapturedDependencies(
 	extra?: {
 		readonly sortTaints?: boolean;
 		readonly validateProof?: () => boolean;
-		readonly sealedHostProof?: { readonly proof: ReturnType<typeof executionDomainProof>; readonly validate: () => boolean; readonly keys: ReadonlySet<string> };
+		readonly sealedHostProof?: {
+			readonly proof: ReturnType<typeof executionDomainProof>;
+			readonly validate: () => boolean;
+			readonly tree: EvidenceNode;
+			readonly nodeIds: ReadonlySet<Sha256Digest>;
+		};
 	},
 ) {
-	const finalDependencies = Object.freeze([...dependencies.values()].flatMap((value) => value ?? []));
 	const finalComplete = complete && incompleteReasons.size === 0;
-	const hostBundle = finalComplete ? createDependencyBundle(finalDependencies.filter(isBundleEligible)) : undefined;
 	const taintList = extra?.sortTaints ? [...taints].sort() : [...taints];
 	return {
-		complete: finalComplete, sourceComplete, dependencies: finalDependencies,
+		complete: finalComplete, sourceComplete, ...(tree ? { tree } : {}),
 		taints: Object.freeze(taintList), incompleteReasons: [...incompleteReasons],
 		...(finalComplete && extra?.validateProof ? { validateProof: extra.validateProof } : {}),
-		...(hostBundle ? { hostBundle } : {}),
 		...(extra?.sealedHostProof ? { sealedHostProof: extra.sealedHostProof } : {}),
 	};
 }
@@ -6221,24 +6240,28 @@ async function captureNativeDependencies(
 			else add({ kind: "lock", path: target, exclusive: lock.exclusive });
 		},
 	});
+	let mergedTree = createEvidenceTree([...dependencies.values()].flatMap((value) => value ?? []));
+	const foldTree = (incoming: EvidenceNode | undefined) => {
+		if (!incoming) return;
+		const next = mergeEvidenceTrees(mergedTree, incoming, mergeDynamicDependency);
+		if (next === "conflict") recordIncomplete("dependency_changed_during_execution:tree");
+		else mergedTree = next;
+	};
 	if (trustedRuns?.length) {
-		for (const run of trustedRuns) {
-			for (const dep of run.dependencies) add(dep);
-		}
+		for (const run of trustedRuns) foldTree(run.tree);
 	}
 	if (runs.length) {
-		const extraDeps = new Map<string, DynamicDependency>();
+		let extraTree: EvidenceNode | undefined;
 		for (const run of runs) {
-			for (const dep of run.dependencies) {
-				const key = dynamicDependencyIdentity(dep);
-				add(dep);
-				const merged = dependencies.get(key);
-				if (merged) extraDeps.set(key, merged);
-			}
+			if (!run.tree) continue;
+			foldTree(run.tree);
+			const nextExtra = mergeEvidenceTrees(extraTree, run.tree, mergeDynamicDependency);
+			if (nextExtra === "conflict") recordIncomplete("dependency_changed_during_execution:replayed_tree");
+			else extraTree = nextExtra;
 		}
-		if (!incompleteReasons.size && extraDeps.size) {
+		if (!incompleteReasons.size && extraTree) {
 			const recheck = await validateDynamicDependencyCertificate(
-				{ complete: true, dependencies: [...extraDeps.values()], taints: [] },
+				{ complete: true, tree: extraTree, taints: [] },
 				{
 					signal, readView: view, failFast: true,
 					...(validationCache && !proof.reason
@@ -6258,13 +6281,12 @@ async function captureNativeDependencies(
 		runs.every((r) => r.complete) &&
 		(!trustedRuns || trustedRuns.every((r) => r.complete)) &&
 		incompleteReasons.size === 0;
-	const sealedDependencies = [...dependencies.values()].flatMap((value) => value ?? []);
 	const validateProof = complete
-		? proof.seal(sealedDependencies, (target) => target, ephemeralPaths, hostFacts.capturedProofs, false, { trustCapturedChains: true })
+		? proof.seal(iterateEvidenceLeaves(mergedTree), (target) => target, ephemeralPaths, hostFacts.capturedProofs, false, { trustCapturedChains: true })
 		: undefined;
 	if (validateProof && !validateProof()) recordIncomplete("host_discontinuity");
 	const finalComplete = complete && incompleteReasons.size === 0;
-	return finalizeCapturedDependencies(dependencies, taints, incompleteReasons, complete, finalComplete, { sortTaints: true, validateProof });
+	return finalizeCapturedDependencies(mergedTree, taints, incompleteReasons, complete, finalComplete, { sortTaints: true, validateProof });
 }
 async function captureDependencies(
 	env: DependencyCaptureEnv,
@@ -6273,15 +6295,15 @@ async function captureDependencies(
 ): Promise<{
 	readonly complete: boolean;
 	readonly sourceComplete: boolean;
-	readonly dependencies: readonly DynamicDependency[];
+	readonly tree?: EvidenceNode;
 	readonly taints: readonly ProvenanceTaint[];
 	readonly incompleteReasons: string[];
 	readonly validateProof?: () => boolean;
-	readonly hostBundle?: DependencyBundle;
 	readonly sealedHostProof?: {
 		readonly proof: ReturnType<typeof executionDomainProof>;
 		readonly validate: () => boolean;
-		readonly keys: ReadonlySet<string>;
+		readonly tree: EvidenceNode;
+		readonly nodeIds: ReadonlySet<Sha256Digest>;
 	};
 }> {
 	if (env.kind === "native") return captureNativeDependencies(env, observations, runs);
@@ -7057,10 +7079,6 @@ async function captureDependencies(
 		!privateBefore ||
 		(privateBefore.versions.entries.size <= 1 &&
 			[...privateBefore.overlayVersions.values()].every((v) => v.entries.size <= 1));
-	const inheritedHostDeps: DynamicDependency[] = [];
-	const inheritedWorkspaceDeps: DynamicDependency[] = [];
-	const inheritedIds = new Set<string>();
-	const toRebase = new Set<DynamicDependency>();
 	const canInheritWorkspace =
 		continuity.sessionSeal === true &&
 		session.sealing.executions === 1 &&
@@ -7114,43 +7132,141 @@ async function captureDependencies(
 		}
 		return true;
 	};
-	for (const dep of new Set(runs.flatMap((run) => run.dependencies))) {
-		if (
-			privateOverlaysEmpty &&
-			dep.kind !== "free_port" &&
-			!external.before.has(dep.path) &&
-			!externalMutatedEntryDirs.has(dep.path) &&
-			!pathContains(session.sourceRoot, dep.path) &&
-			!pathContains(session.workspace.sandboxRoot, dep.path) &&
-			!(dep.kind === "metadata" && (!dep.fields || dep.fields.includes("atimeNs")) && selfAccess(dep.path))
-		) {
-			inheritedHostDeps.push(dep);
-			inheritedIds.add(dynamicDependencyIdentity(dep));
-		} else if (
-			canInheritWorkspace &&
-			dep.kind !== "free_port" &&
-			!external.before.has(dep.path) &&
-			pathContains(session.sourceRoot, dep.path) &&
-			isUntouchedWorkspacePath(dep.path) &&
-			!(dep.kind === "file" && dep.aliases?.some((alias) => !isUntouchedWorkspacePath(alias))) &&
-			!(dep.kind === "metadata" && (!dep.fields || dep.fields.includes("atimeNs")) && selfAccess(dep.path)) &&
-			!(dep.kind === "file" && dep.metadataDigest === undefined) &&
-			!(dep.kind === "directory" && dep.metadataDigest === undefined)
-		) {
-			const physical = session.projection.toPhysical(dep.path);
-			const rel = physical && relativeFilesystemPath(beforeView.root, physical);
-			if (physical && rel !== undefined && !hasExcludedSegment(rel, session.workspace.observationExcludes)) {
-				inheritedWorkspaceDeps.push(dep);
-				inheritedIds.add(dynamicDependencyIdentity(dep));
-			} else toRebase.add(dep);
-		} else toRebase.add(dep);
+	const sourceRootDir = pathToTreeDir(session.sourceRoot);
+	const sandboxRootDir = pathToTreeDir(session.workspace.sandboxRoot);
+	const externalBlockedDirs = new Set<string>();
+	for (const p of external.before.keys()) {
+		externalBlockedDirs.add(pathToTreeDir(p));
+		externalBlockedDirs.add(pathToTreeDir(path.dirname(p)));
+	}
+	for (const p of externalMutatedEntryDirs) {
+		externalBlockedDirs.add(pathToTreeDir(p));
+		externalBlockedDirs.add(pathToTreeDir(path.dirname(p)));
+	}
+	const dirHitsExternal = (dir: string): boolean => {
+		for (const blocked of externalBlockedDirs) if (dirOverlaps(dir, blocked)) return true;
+		return false;
+	};
+	const touchedDirs = new Set<string>();
+	if (touchedWorkspaceExact) {
+		for (const p of touchedWorkspaceExact) touchedDirs.add(pathToTreeDir(p));
+	}
+	const dirHitsTouchedWorkspace = (dir: string): boolean => {
+		if (!touchedWorkspaceExact) return false;
+		for (const td of touchedDirs) if (dirOverlaps(dir, td)) return true;
+		return false;
+	};
+	const excludedSegments = session.workspace.observationExcludes;
+	const dirHasExcluded = (dir: string): boolean => {
+		if (!excludedSegments.length || !dirContains(sourceRootDir, dir)) return false;
+		const rel = dir.length === sourceRootDir.length ? "" : dir.slice(sourceRootDir.length + 1);
+		return Boolean(rel && hasExcludedSegment(rel, excludedSegments));
+	};
+	const toRebase = new Set<DynamicDependency>();
+	let inheritedHostTree: EvidenceNode | undefined;
+	let inheritedWorkspaceTree: EvidenceNode | undefined;
+	const mergeInto = (
+		current: EvidenceNode | undefined,
+		incoming: EvidenceNode | undefined,
+		reason: string,
+	): EvidenceNode | undefined => {
+		if (!incoming) return current;
+		const next = mergeEvidenceTrees(current, incoming, mergeDynamicDependency);
+		if (next === "conflict") {
+			recordIncomplete(reason);
+			return current;
+		}
+		return next;
+	};
+	const canKeepWholeHostSubtree = (node: EvidenceNode): boolean =>
+		privateOverlaysEmpty &&
+		(node.flags & (EvidenceFlags.HAS_FREE_PORT | EvidenceFlags.HAS_ATIME_META)) === 0 &&
+		!dirOverlaps(node.dir, sourceRootDir) &&
+		!dirOverlaps(node.dir, sandboxRootDir) &&
+		!dirHitsExternal(node.dir);
+	const canKeepWholeWorkspaceSubtree = (node: EvidenceNode): boolean =>
+		canInheritWorkspace &&
+		(node.flags & (EvidenceFlags.HAS_FREE_PORT | EvidenceFlags.HAS_ATIME_META | EvidenceFlags.HAS_ALIASES | EvidenceFlags.HAS_UNSETTLED_META)) === 0 &&
+		dirContains(sourceRootDir, node.dir) &&
+		!dirHitsExternal(node.dir) &&
+		!dirHitsTouchedWorkspace(node.dir) &&
+		!dirHasExcluded(node.dir);
+	const seenChildTrees = new Set<Sha256Digest>();
+	for (const run of runs) {
+		const root = run.tree;
+		if (!root || seenChildTrees.has(root.id)) continue;
+		seenChildTrees.add(root.id);
+		const hostPart = filterEvidenceTree(root, {
+			skipSubtree: (node) => {
+				if (canKeepWholeHostSubtree(node)) return "keep";
+				if (!privateOverlaysEmpty || dirContains(sourceRootDir, node.dir) || dirContains(sandboxRootDir, node.dir)) return "drop";
+				return undefined;
+			},
+			mapLeaf: (dep) => {
+				if (
+					privateOverlaysEmpty &&
+					dep.kind !== "free_port" &&
+					!external.before.has(dep.path) &&
+					!externalMutatedEntryDirs.has(dep.path) &&
+					!pathContains(session.sourceRoot, dep.path) &&
+					!pathContains(session.workspace.sandboxRoot, dep.path) &&
+					!(dep.kind === "metadata" && (!dep.fields || dep.fields.includes("atimeNs")) && selfAccess(dep.path))
+				)
+					return dep;
+				return undefined;
+			},
+		});
+		inheritedHostTree = mergeInto(inheritedHostTree, hostPart, "dependency_changed_during_execution:inherited_host");
+		const wsPart = canInheritWorkspace
+			? filterEvidenceTree(root, {
+					skipSubtree: (node) => {
+						if (canKeepWholeWorkspaceSubtree(node)) return "keep";
+						if (!dirOverlaps(node.dir, sourceRootDir)) return "drop";
+						return undefined;
+					},
+					mapLeaf: (dep) => {
+						if (
+							dep.kind !== "free_port" &&
+							!external.before.has(dep.path) &&
+							pathContains(session.sourceRoot, dep.path) &&
+							isUntouchedWorkspacePath(dep.path) &&
+							!(dep.kind === "file" && dep.aliases?.some((alias) => !isUntouchedWorkspacePath(alias))) &&
+							!(dep.kind === "metadata" && (!dep.fields || dep.fields.includes("atimeNs")) && selfAccess(dep.path)) &&
+							!(dep.kind === "file" && dep.metadataDigest === undefined) &&
+							!(dep.kind === "directory" && dep.metadataDigest === undefined)
+						) {
+							const physical = session.projection.toPhysical(dep.path);
+							const rel = physical && relativeFilesystemPath(beforeView.root, physical);
+							if (physical && rel !== undefined && !hasExcludedSegment(rel, excludedSegments)) return dep;
+						}
+						return undefined;
+					},
+				})
+			: undefined;
+		inheritedWorkspaceTree = mergeInto(inheritedWorkspaceTree, wsPart, "dependency_changed_during_execution:inherited_ws");
+		// Collect only leaves not covered by whole-subtree host or workspace inheritance for rebasing.
+		const collectRebase = (node: EvidenceNode): void => {
+			if (canKeepWholeHostSubtree(node) || canKeepWholeWorkspaceSubtree(node)) return;
+			for (const dep of node.own) {
+				if (evidenceTreeHasLeaf(hostPart, dep) || evidenceTreeHasLeaf(wsPart, dep)) continue;
+				toRebase.add(dep);
+			}
+			for (const child of node.children) collectRebase(child);
+		};
+		collectRebase(root);
 	}
 	const rebased = (
 		await mapFilesystem([...toRebase], atStart)
 	).flatMap((entry) => (entry.dep ? [entry as { readonly dep: DynamicDependency; readonly host: boolean }] : (add(undefined, "start_state_unavailable"), [])));
 	const rebasedIdentities = new Set(rebased.map((entry) => dynamicDependencyIdentity(entry.dep)));
 	for (const [identity, meta] of afterWriteMetadataTargets) {
-		if (dependencies.get(identity) || rebasedIdentities.has(identity) || inheritedIds.has(identity)) continue;
+		if (
+			dependencies.get(identity) ||
+			rebasedIdentities.has(identity) ||
+			evidenceTreeHasIdentity(inheritedHostTree, meta.path, identity) ||
+			evidenceTreeHasIdentity(inheritedWorkspaceTree, meta.path, identity)
+		)
+			continue;
 		const target = meta.path;
 		const targetPhysical = session.projection.toPhysical(target);
 		const selfWritten = Boolean(targetPhysical && (created.has(targetPhysical) || parentWrites.has(targetPhysical)));
@@ -7190,26 +7306,33 @@ async function captureDependencies(
 	}
 	let sourceComplete = complete && incompleteReasons.size === 0;
 	complete &&= runs.every((run) => run.complete);
-	for (const dep of inheritedHostDeps) addHost(dep);
-	for (const dep of inheritedWorkspaceDeps) add(dep);
 	for (const entry of rebased) {
 		if (entry.host) addHost(entry.dep);
 		else add(entry.dep);
 	}
 	await hostReads.verify();
-	const hostDeps = [...hostBacked]
-		.map((id) => dependencies.get(id))
-		.filter((dep): dep is DynamicDependency => dep !== undefined);
+	const localAllDeps: DynamicDependency[] = [];
+	const localHostDeps: DynamicDependency[] = [];
+	for (const [id, dep] of dependencies) {
+		if (!dep) continue;
+		localAllDeps.push(dep);
+		if (hostBacked.has(id)) localHostDeps.push(dep);
+	}
+	let finalTree = createEvidenceTree(localAllDeps);
+	finalTree = mergeInto(finalTree, inheritedHostTree, "dependency_changed_during_execution:host");
+	finalTree = mergeInto(finalTree, inheritedWorkspaceTree, "dependency_changed_during_execution:workspace");
+	const sealedHostTree = mergeInto(createEvidenceTree(localHostDeps), inheritedHostTree, "dependency_changed_during_execution:host_proof");
 	let sealedHostProof:
 		| {
 				readonly proof: ReturnType<typeof executionDomainProof>;
 				readonly validate: () => boolean;
-				readonly keys: ReadonlySet<string>;
+				readonly tree: EvidenceNode;
+				readonly nodeIds: ReadonlySet<Sha256Digest>;
 		  }
 		| undefined;
-	if (hostDeps.length) {
+	if (sealedHostTree) {
 		const hostProofView = session.hostProof.at(captureSince);
-		const hostValidate = hostProofView.seal(hostDeps, (target) => target, undefined, hostFacts.capturedProofs, false, {
+		const hostValidate = hostProofView.seal(iterateEvidenceLeaves(sealedHostTree), (target) => target, undefined, hostFacts.capturedProofs, false, {
 			trustCapturedChains: true,
 		});
 		if (!hostValidate()) {
@@ -7217,10 +7340,15 @@ async function captureDependencies(
 			add(undefined, `mutable:host_discontinuity:${hostProofView.reason || "observer_discontinuity"}`);
 			sourceComplete = false;
 		} else if (continuity.sessionSeal) {
-			sealedHostProof = { proof: hostProofView, validate: hostValidate, keys: hostBacked };
+			sealedHostProof = {
+				proof: hostProofView,
+				validate: hostValidate,
+				tree: sealedHostTree,
+				nodeIds: new Set(collectEvidenceNodes(sealedHostTree).map((node) => node.id)),
+			};
 		}
 	}
-	return finalizeCapturedDependencies(dependencies, taints, incompleteReasons, complete, sourceComplete, { sealedHostProof });
+	return finalizeCapturedDependencies(finalTree, taints, incompleteReasons, complete, sourceComplete, { sealedHostProof });
 }
 /** What the brokered run a traced launcher `pid` started wrote, with its own descendants; a run never answers for itself or its ancestors. */
 function brokeredWrites(session: ActiveSession, pid: number, self?: SessionWriter) {
