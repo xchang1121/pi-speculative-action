@@ -118,6 +118,7 @@ import {
 import type { LinuxOverlayfsMount, LinuxOverlayfsOptions } from "./linux-overlayfs.ts";
 import { LinuxOverlayfsCapabilityRegistry, mountLinuxOverlayfs } from "./linux-overlayfs.ts";
 import {
+	isTransientThinkfsCaptureError,
 	ThinkfsCapabilityRegistry,
 	ThinkfsStoreManager,
 	type ThinkfsBaselineGeneration,
@@ -155,6 +156,7 @@ import {
 	slash,
 	speculativeTempDir,
 	waitForForegroundDrain,
+	waitForForegroundIdle,
 	withoutForegroundPriority,
 } from "./primitives.ts";
 import { nativeFilesystem } from "./process-startup.mjs";
@@ -2813,6 +2815,7 @@ export class WorkspaceSandboxService {
 	private nextBaselineId = 0;
 	private knownWriteSeq = 0;
 	private readonly baselineWarmups = new Map<string, PromotableTask<SourceBaselineEntry | undefined>>();
+	private readonly disposing = new AbortController();
 	private readonly stagingTasks = new PendingTasks();
 	private readonly liveOverlayOptions = new Map<string, LiveOverlayMountOptions>();
 	private baseline?: {
@@ -2993,6 +2996,7 @@ export class WorkspaceSandboxService {
 		return output;
 	}
 	dispose(): Promise<void> {
+		this.disposing.abort();
 		return this.lifetime.dispose(async () => {
 			this.liveOverlayOptions.clear();
 			const sourceBaselines = [...this.sourceBaselines.values()];
@@ -5126,7 +5130,7 @@ export class WorkspaceSandboxService {
 			(async (): Promise<SourceBaselineEntry | undefined> => {
 				const maxAttempts = Math.max(1, configured.stabilityAttempts);
 				for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-					if (this.lifetime.sealed) return undefined;
+					if (this.lifetime.sealed || this.disposing.signal.aborted) return undefined;
 					if (
 						await this.checkOversize(
 							this.oversize,
@@ -5163,10 +5167,23 @@ export class WorkspaceSandboxService {
 						}
 						// Sync ThinkFS before closing the host delta so relatime updates and concurrent writes are covered.
 						if (driver === "thinkfs") {
-							thinkfsGeneration = await this.thinkfsManager.syncBaseline(sourceRoot, overlayOpts);
+							try {
+								thinkfsGeneration = await this.thinkfsManager.syncBaseline(sourceRoot, overlayOpts, this.disposing.signal);
+							} catch (error) {
+								if (this.disposing.signal.aborted) return undefined;
+								if (!isTransientThinkfsCaptureError(error)) throw error;
+								if (attempt < maxAttempts) {
+									await waitForForegroundIdle(this.disposing.signal).catch(() => {});
+									continue;
+								}
+								throw error;
+							}
 						}
 						if (intervalChanged()) {
-							if (attempt < maxAttempts) continue;
+							if (attempt < maxAttempts) {
+								await waitForForegroundIdle(this.disposing.signal).catch(() => {});
+								continue;
+							}
 							return undefined;
 						}
 						let scan: SourceBaselineScan = "full";
@@ -5179,7 +5196,10 @@ export class WorkspaceSandboxService {
 								(await scanSourceBaselineChanges(sourceRoot, currentCached.captured, currentCached.capturedAtMs));
 							if (scan === "unchanged" && canReuseDriver) {
 								if (intervalChanged() || this.sourceBaselines.get(watchKey) !== currentCached) {
-									if (attempt < maxAttempts) continue;
+									if (attempt < maxAttempts) {
+										await waitForForegroundIdle(this.disposing.signal).catch(() => {});
+										continue;
+									}
 									return undefined;
 								}
 								// Full re-verify closed cleanly with a watching cursor: restore incremental watchability on this generation.
@@ -5265,7 +5285,10 @@ export class WorkspaceSandboxService {
 						}
 						// Verify ownership and closed interval after the final await before committing this generation.
 						if (intervalChanged() || this.sourceBaselines.get(watchKey) !== currentCached) {
-							if (attempt < maxAttempts) continue;
+							if (attempt < maxAttempts) {
+								await waitForForegroundIdle(this.disposing.signal).catch(() => {});
+								continue;
+							}
 							return undefined;
 						}
 						original ??= this.originalStatsMap(captured);
@@ -5322,7 +5345,11 @@ export class WorkspaceSandboxService {
 			signal?.throwIfAborted();
 			const existing = this.baselineWarmups.get(watchKey);
 			if (existing) {
-				await existing.join(signal).catch(() => undefined);
+				try {
+					await existing.join(signal);
+				} catch (error) {
+					if (signal?.aborted || isTransientThinkfsCaptureError(error)) throw error;
+				}
 				signal?.throwIfAborted();
 				continue;
 			}
@@ -6026,20 +6053,16 @@ export class WorkspaceSandboxService {
 						thinkfsGeneration = await this.thinkfsManager.syncBaseline(sourceRoot, options, options.signal);
 						options.signal?.throwIfAborted();
 					}
-					captured = await new WorkspaceStructureCapture(sourceRoot, {
-						signal: options.signal,
-						failOnIncomplete: true,
-						allowExternalLinks: true,
-					}).captureVersions(undefined, options.inputs).catch((error: unknown) => {
-						options.signal?.throwIfAborted();
-						if (error instanceof WorkspaceSizeLimit && error.paths.length)
-							this.setOversize({ root: sourceRoot, witness: error });
-						throw error;
-					});
+					captured = await this.captureFullBaseline(
+						sourceRoot,
+						{ signal: options.signal, failOnIncomplete: true, allowExternalLinks: true },
+						options.inputs,
+						options.signal,
+					);
 					options.signal?.throwIfAborted();
 					if (this.oversize === prior) this.setOversize(undefined);
 					if (!captured.snapshot.complete) throw new Error("workspace snapshot exceeds configured limits");
-					original = LayeredMap.fork(new Map([...captured.entries].map(([name, entry]) => [name, entry.captured.info])));
+					original = this.originalStatsMap(captured);
 					if (thinkfsGeneration) thinkfsProofCache = createThinkfsBaselineProofCache(original, captured.snapshot);
 				}
 			} else {

@@ -120,12 +120,30 @@ function thinkfsStoreArgs(store: Pick<ManagedThinkfsStore, "storeRoot" | "source
 	return ["--store", store.storeRoot, "-C", store.sourceRoot, "--runtime", "auto", "--json", ...rest];
 }
 
+function parseThinkfsErrorKind(raw: string | undefined): string | undefined {
+	if (!raw) return undefined;
+	const trimmed = raw.trim();
+	if (!trimmed.startsWith("{")) return undefined;
+	try {
+		const parsed = JSON.parse(trimmed) as ThinkfsJsonOutcome<unknown>;
+		return typeof parsed?.error?.kind === "string" ? parsed.error.kind : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+export function isTransientThinkfsCaptureError(error: unknown): boolean {
+	const kind = (error as { readonly thinkfsErrorKind?: unknown } | null)?.thinkfsErrorKind;
+	return kind === "SourceChanged" || kind === "NotFound";
+}
+
 function parseThinkfsJson<T = Record<string, unknown>>(raw: string, action: string): T {
 	const trimmed = raw.trim();
 	const parsed = JSON.parse(trimmed) as ThinkfsJsonOutcome<T>;
 	if (!parsed || parsed.ok !== true || !parsed.result) {
 		const msg = parsed?.error?.message || trimmed || "unknown ThinkFS error";
-		throw new Error(`thinkfs ${action} failed: ${msg}`);
+		const kind = typeof parsed?.error?.kind === "string" ? parsed.error.kind : undefined;
+		throw Object.assign(new Error(`thinkfs ${action} failed: ${msg}`), kind ? { thinkfsErrorKind: kind } : {});
 	}
 	return parsed.result;
 }
@@ -148,7 +166,11 @@ async function execThinkfsText(
 		if (signal?.aborted) throw error;
 		const execError = error as NodeJS.ErrnoException & { stderr?: string; stdout?: string };
 		const detail = execError.stderr?.trim() || execError.stdout?.trim() || errorMessage(error);
-		throw new Error(`${binary} failed: ${detail}`, { cause: error });
+		const kind = parseThinkfsErrorKind(execError.stderr) ?? parseThinkfsErrorKind(execError.stdout);
+		throw Object.assign(
+			new Error(`${binary} failed: ${detail}`, { cause: error }),
+			kind ? { thinkfsErrorKind: kind } : {},
+		);
 	}
 }
 
