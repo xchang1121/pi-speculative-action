@@ -160,12 +160,17 @@ export interface DynamicDependencyCertificate {
 	readonly dependencies: readonly DynamicDependency[];
 	readonly taints: readonly ProvenanceTaint[];
 }
-/** Content-addressed, canonical set of pure read-only dependencies shared across certificates. */
+/** Content-addressed, path-compressed Merkle node of pure read-only dependencies shared across certificates. */
 export interface DependencyBundle {
 	readonly id: Sha256Digest;
-	readonly dependencies: readonly DynamicDependency[];
+	readonly ownDependencies: readonly DynamicDependency[];
+	readonly children: readonly DependencyBundle[];
 	readonly json: string;
+	readonly ownBytes: number;
+	readonly size: number;
+	readonly ownIdentities: ReadonlySet<string>;
 	readonly identities: ReadonlySet<string>;
+	readonly dependencies: readonly DynamicDependency[];
 }
 export function isBundleEligible(dependency: DynamicDependency): boolean {
 	return dependency.kind === "file"
@@ -356,11 +361,13 @@ export function normalizeDependencyCertificate(evidence: DynamicDependencyCertif
 	const bundle = attachedHostBundles.get(evidence);
 	if (
 		bundle &&
-		bundle.dependencies.length <= dependencies.length &&
-		bundle.dependencies.every((dep) => {
-			const existing = byIdentity.get(dynamicDependencyIdentity(dep));
-			return existing === dep || (existing !== undefined && stableEqual(existing, dep));
-		})
+		bundle.size <= dependencies.length &&
+		collectDependencyBundleNodes(bundle).every((node) =>
+			node.ownDependencies.every((dep) => {
+				const existing = byIdentity.get(dynamicDependencyIdentity(dep));
+				return existing === dep || (existing !== undefined && stableEqual(existing, dep));
+			}),
+		)
 	)
 		attachedHostBundles.set(dependencyCertificate, bundle);
 	return dependencyCertificate;
@@ -481,24 +488,121 @@ const normalizedResults = new WeakSet<ProcessResultRecord>();
 export function internedDependencyBundle(id: Sha256Digest): DependencyBundle | undefined {
 	return internedBundles.get(id)?.deref();
 }
-export function createDependencyBundle(dependencies: readonly DynamicDependency[]): DependencyBundle | undefined {
-	if (!dependencies.length) return undefined;
-	const normalized = Object.freeze(normalizeDependencies(dependencies));
-	const json = serializedDependenciesJson(normalized);
+export function collectDependencyBundleNodes(root: DependencyBundle | undefined): readonly DependencyBundle[] {
+	if (!root) return [];
+	if (!root.children.length) return [root];
+	const visited = new Set<Sha256Digest>();
+	const ordered: DependencyBundle[] = [];
+	const visit = (node: DependencyBundle) => {
+		if (visited.has(node.id)) return;
+		visited.add(node.id);
+		for (const child of node.children) visit(child);
+		ordered.push(node);
+	};
+	visit(root);
+	return ordered;
+}
+export function createDependencyTreeNode(
+	ownDependencies: readonly DynamicDependency[],
+	children: readonly DependencyBundle[] = [],
+): DependencyBundle | undefined {
+	const own = ownDependencies.length ? Object.freeze(normalizeDependencies(ownDependencies)) : EMPTY_DEPS;
+	const uniqueChildren = new Map<Sha256Digest, DependencyBundle>();
+	for (const child of children) if (child.size > 0 && !uniqueChildren.has(child.id)) uniqueChildren.set(child.id, child);
+	const sortedChildren = uniqueChildren.size
+		? Object.freeze([...uniqueChildren.values()].sort((a, b) => a.id.localeCompare(b.id)))
+		: EMPTY_BUNDLE_CHILDREN;
+	if (!own.length && !sortedChildren.length) return undefined;
+	if (!own.length && sortedChildren.length === 1) return sortedChildren[0]!;
+	const json = !sortedChildren.length
+		? serializedDependenciesJson(own)
+		: `{"c":${JSON.stringify(sortedChildren.map((child) => child.id))},"d":${serializedDependenciesJson(own)}}`;
 	const id = sha256Digest(json);
 	const existing = internedBundles.get(id)?.deref();
 	if (existing) return existing;
-	const identities = new Set(normalized.map(dynamicDependencyIdentity));
-	const bundle: DependencyBundle = Object.freeze({ id, dependencies: normalized, json, identities });
+	const ownBytes = Buffer.byteLength(json);
+	const size = own.length + sortedChildren.reduce((total, child) => total + child.size, 0);
+	const ownIdentities = new Set(own.map(dynamicDependencyIdentity));
+	let allDependencies: readonly DynamicDependency[] | undefined = !sortedChildren.length ? own : undefined;
+	let allIdentities: ReadonlySet<string> | undefined = !sortedChildren.length ? ownIdentities : undefined;
+	const bundle: DependencyBundle = Object.freeze({
+		id,
+		ownDependencies: own,
+		children: sortedChildren,
+		json,
+		ownBytes,
+		size,
+		ownIdentities,
+		get dependencies(): readonly DynamicDependency[] {
+			if (!allDependencies) {
+				const flat: DynamicDependency[] = [];
+				for (const node of collectDependencyBundleNodes(bundle)) {
+					for (const dep of node.ownDependencies) flat.push(dep);
+				}
+				allDependencies = Object.freeze(flat);
+			}
+			return allDependencies;
+		},
+		get identities(): ReadonlySet<string> {
+			if (!allIdentities) {
+				const set = new Set<string>();
+				for (const node of collectDependencyBundleNodes(bundle)) {
+					for (const key of node.ownIdentities) set.add(key);
+				}
+				allIdentities = set;
+			}
+			return allIdentities;
+		},
+	});
 	internedBundles.set(id, new WeakRef(bundle));
 	bundleCleanup.register(bundle, id);
 	return bundle;
+}
+const EMPTY_DEPS: readonly DynamicDependency[] = Object.freeze([]);
+const EMPTY_BUNDLE_CHILDREN: readonly DependencyBundle[] = Object.freeze([]);
+interface DependencyTrieNode {
+	readonly own: DynamicDependency[];
+	readonly children: Map<string, DependencyTrieNode>;
+}
+export function createDependencyBundle(dependencies: readonly DynamicDependency[]): DependencyBundle | undefined {
+	if (!dependencies.length) return undefined;
+	const root: DependencyTrieNode = { own: [], children: new Map() };
+	for (const dep of dependencies) {
+		const rawPath = "path" in dep ? dep.path : "";
+		const slashIdx = rawPath.lastIndexOf("/");
+		const dir = slashIdx > 0 ? rawPath.slice(0, slashIdx) : "";
+		let cursor = root;
+		if (dir) {
+			let start = dir.charCodeAt(0) === 47 ? 1 : 0;
+			while (start < dir.length) {
+				const nextSlash = dir.indexOf("/", start);
+				const end = nextSlash < 0 ? dir.length : nextSlash;
+				if (end > start) {
+					const seg = dir.slice(start, end);
+					let child = cursor.children.get(seg);
+					if (!child) cursor.children.set(seg, (child = { own: [], children: new Map() }));
+					cursor = child;
+				}
+				start = end + 1;
+			}
+		}
+		cursor.own.push(dep);
+	}
+	const build = (node: DependencyTrieNode): DependencyBundle | undefined => {
+		const childBundles: DependencyBundle[] = [];
+		for (const child of node.children.values()) {
+			const built = build(child);
+			if (built) childBundles.push(built);
+		}
+		return createDependencyTreeNode(node.own, childBundles);
+	};
+	return build(root);
 }
 export function attachHostBundle<T extends DynamicDependencyCertificate>(
 	certificate: T,
 	bundle: DependencyBundle | undefined,
 ): T {
-	if (bundle?.dependencies.length) attachedHostBundles.set(certificate, bundle);
+	if (bundle?.size) attachedHostBundles.set(certificate, bundle);
 	return certificate;
 }
 export function hostBundleOf(certificate: DynamicDependencyCertificate): DependencyBundle | undefined {
@@ -535,11 +639,12 @@ export function serializedCompactCertificateJson(certificate: ProcessProvenanceC
 	const cached = cachedCompactCertificatesJson.get(certificate);
 	if (cached) return cached;
 	const bundle = attachedHostBundles.get(certificate.dependencyCertificate);
-	const compact = !bundle?.dependencies.length
+	const compact = !bundle?.size
 		? { encoded: serializedCertificateJson(certificate) }
 		: (() => {
 				const { complete, dependencies, taints } = certificate.dependencyCertificate;
-				const inline = dependencies.filter((dep) => !bundle.identities.has(dynamicDependencyIdentity(dep)));
+				const covered = bundle.identities;
+				const inline = dependencies.filter((dep) => !covered.has(dynamicDependencyIdentity(dep)));
 				const dcJson = `{"complete":${complete},"dependencies":${stableStringify(inline)},"hostBundle":${JSON.stringify(bundle.id)},"taints":${JSON.stringify(taints)}}`;
 				return { encoded: formatCertificateJson(certificate, dcJson), bundle };
 			})();

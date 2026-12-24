@@ -199,7 +199,6 @@ import {
 	createDependencyBundle,
 	createExecPrototype,
 	dynamicDependencyIdentity,
-	hostBundleOf,
 	isBundleEligible,
 	processCommandKey,
 	processWeakKey,
@@ -593,28 +592,6 @@ function buildSealedChildren(
 		}
 	}
 	return map;
-}
-function reuseOrCreateBundle(
-	eligible: readonly DynamicDependency[],
-	inherited: readonly DependencyBundle[],
-	depMap: ReadonlyMap<string, DynamicDependency | undefined>,
-): DependencyBundle | undefined {
-	if (!eligible.length) return undefined;
-	let best: DependencyBundle | undefined;
-	for (const candidate of inherited) {
-		if (candidate.dependencies.length * 2 <= eligible.length) continue;
-		if (best && candidate.dependencies.length <= best.dependencies.length) continue;
-		let same = true;
-		for (const dep of candidate.dependencies) {
-			const current = depMap.get(dynamicDependencyIdentity(dep));
-			if (current !== dep && (!current || !stableEqual(current, dep))) {
-				same = false;
-				break;
-			}
-		}
-		if (same) best = candidate;
-	}
-	return best ?? createDependencyBundle(eligible);
 }
 /** A brokered run writing into a session's workspace: its launcher's pid and, once known, what it and the runs brokered from its tree wrote. */
 interface SessionWriter {
@@ -1718,7 +1695,9 @@ export class LinuxProcessReuseBackend {
 				: canAdopt ? await prepare() : undefined;
 			const prototype = canAdopt ? identity?.prototype : undefined;
 			const scheduling = canAdopt ? identity?.scheduling : undefined;
-			const ownership = new ProcessHandoffOwnership(nativeObs?.acceptOperationScope);
+			const actorLease = new ComputationLease();
+			lifetime.defer(actorLease.retain({ boosted: true, signal: request.signal }));
+			const ownership = new ProcessHandoffOwnership(nativeObs?.acceptOperationScope, actorLease);
 			const release = () => this.handoffs.withdrawOwner(ownership);
 			lifetime.defer(release);
 			let top: ProcessHandoff | undefined;
@@ -6122,7 +6101,6 @@ function finalizeCapturedDependencies(
 	dependencies: ReadonlyMap<string, DynamicDependency | undefined>,
 	taints: ReadonlySet<ProvenanceTaint>,
 	incompleteReasons: ReadonlySet<string>,
-	inheritedBundles: readonly DependencyBundle[],
 	complete: boolean,
 	sourceComplete: boolean,
 	extra?: {
@@ -6133,7 +6111,7 @@ function finalizeCapturedDependencies(
 ) {
 	const finalDependencies = Object.freeze([...dependencies.values()].flatMap((value) => value ?? []));
 	const finalComplete = complete && incompleteReasons.size === 0;
-	const hostBundle = finalComplete ? reuseOrCreateBundle(finalDependencies.filter(isBundleEligible), inheritedBundles, dependencies) : undefined;
+	const hostBundle = finalComplete ? createDependencyBundle(finalDependencies.filter(isBundleEligible)) : undefined;
 	const taintList = extra?.sortTaints ? [...taints].sort() : [...taints];
 	return {
 		complete: finalComplete, sourceComplete, dependencies: finalDependencies,
@@ -6255,19 +6233,14 @@ async function captureNativeDependencies(
 			else add({ kind: "lock", path: target, exclusive: lock.exclusive });
 		},
 	});
-	const inheritedBundles: DependencyBundle[] = [];
 	if (trustedRuns?.length) {
 		for (const run of trustedRuns) {
-			const bundle = hostBundleOf(run);
-			if (bundle) inheritedBundles.push(bundle);
 			for (const dep of run.dependencies) add(dep);
 		}
 	}
 	if (runs.length) {
 		const extraDeps = new Map<string, DynamicDependency>();
 		for (const run of runs) {
-			const bundle = hostBundleOf(run);
-			if (bundle) inheritedBundles.push(bundle);
 			for (const dep of run.dependencies) {
 				const key = dynamicDependencyIdentity(dep);
 				add(dep);
@@ -6303,7 +6276,7 @@ async function captureNativeDependencies(
 		: undefined;
 	if (validateProof && !validateProof()) recordIncomplete("host_discontinuity");
 	const finalComplete = complete && incompleteReasons.size === 0;
-	return finalizeCapturedDependencies(dependencies, taints, incompleteReasons, inheritedBundles, complete, finalComplete, { sortTaints: true, validateProof });
+	return finalizeCapturedDependencies(dependencies, taints, incompleteReasons, complete, finalComplete, { sortTaints: true, validateProof });
 }
 async function captureDependencies(
 	env: DependencyCaptureEnv,
@@ -7096,7 +7069,6 @@ async function captureDependencies(
 		!privateBefore ||
 		(privateBefore.versions.entries.size <= 1 &&
 			[...privateBefore.overlayVersions.values()].every((v) => v.entries.size <= 1));
-	const inheritedBundles = runs.map(hostBundleOf).filter((b): b is DependencyBundle => Boolean(b));
 	const inheritedHostDeps: DynamicDependency[] = [];
 	const inheritedWorkspaceDeps: DynamicDependency[] = [];
 	const inheritedIds = new Set<string>();
@@ -7260,7 +7232,7 @@ async function captureDependencies(
 			sealedHostProof = { proof: hostProofView, validate: hostValidate, keys: hostBacked };
 		}
 	}
-	return finalizeCapturedDependencies(dependencies, taints, incompleteReasons, inheritedBundles, complete, sourceComplete, { sealedHostProof });
+	return finalizeCapturedDependencies(dependencies, taints, incompleteReasons, complete, sourceComplete, { sealedHostProof });
 }
 /** What the brokered run a traced launcher `pid` started wrote, with its own descendants; a run never answers for itself or its ancestors. */
 function brokeredWrites(session: ActiveSession, pid: number, self?: SessionWriter) {

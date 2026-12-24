@@ -46,6 +46,7 @@ import type {
 } from "./provenance-certificate.ts";
 import {
 	certificateReplayable,
+	collectDependencyBundleNodes,
 	dependencyContinuityStrength,
 	dynamicDependencyIdentity,
 	hostBundleOf,
@@ -54,7 +55,8 @@ import {
 	processStrongKey,
 	referencedArtifacts,
 	sealProcessCertificate,
-	serializedCertificateJson,
+	serializedCompactCertificateJson,
+	type DependencyBundle,
 } from "./provenance-certificate.ts";
 import type { ArtifactSource, VerifiedArtifactClosure } from "./reuse-store.ts";
 import { ArtifactReadView, ProvenanceCertificateStore } from "./reuse-store.ts";
@@ -110,8 +112,9 @@ export interface CachedSyncStat {
 	readonly proof?: ValidatedPathProof;
 }
 export interface CachedValidatedBundle {
-	readonly proofs: ReadonlyMap<string, ValidatedPathProof>;
+	readonly ownProofs: ReadonlyMap<string, ValidatedPathProof>;
 	readonly inodeKeys: readonly string[];
+	readonly children: readonly Sha256Digest[];
 }
 export interface SharedValidationCache {
 	version?: bigint;
@@ -123,6 +126,7 @@ export interface SharedValidationCache {
 	depsByInode: Map<string, { readonly stats: Set<string>; readonly observed: Set<string> }>;
 	validatedBundles: Map<Sha256Digest, CachedValidatedBundle>;
 	bundlesByInode: Map<string, Set<Sha256Digest>>;
+	parentBundlesByChild: Map<Sha256Digest, Set<Sha256Digest>>;
 	ephemeralStats: Set<string>;
 	ephemeralObserved: Set<string>;
 	ancestorCache: Map<string, { readonly dev: bigint; readonly ino: bigint; readonly isSymlink: boolean }>;
@@ -135,6 +139,7 @@ export function createSharedValidationCache(): SharedValidationCache {
 		depsByInode: new Map(),
 		validatedBundles: new Map(),
 		bundlesByInode: new Map(),
+		parentBundlesByChild: new Map(),
 		ephemeralStats: new Set(),
 		ephemeralObserved: new Set(),
 		ancestorCache: new Map(),
@@ -150,6 +155,7 @@ function resetSharedValidationCache(cache: SharedValidationCache, version: bigin
 	cache.depsByInode.clear();
 	cache.validatedBundles.clear();
 	cache.bundlesByInode.clear();
+	cache.parentBundlesByChild.clear();
 	cache.ephemeralStats.clear();
 	cache.ephemeralObserved.clear();
 }
@@ -399,15 +405,28 @@ export async function withDependencyValidationScope<T>(
 									}
 									const affectedBundles = cache.bundlesByInode.get(inodeKey);
 									if (affectedBundles) {
-										for (const bundleId of affectedBundles) {
+										const queue = [...affectedBundles];
+										cache.bundlesByInode.delete(inodeKey);
+										for (let qi = 0; qi < queue.length; qi++) {
+											const bundleId = queue[qi]!;
 											const removed = cache.validatedBundles.get(bundleId);
-											if (removed) {
-												cache.validatedBundles.delete(bundleId);
-												for (const other of removed.inodeKeys)
-													if (other !== inodeKey) cache.bundlesByInode.get(other)?.delete(bundleId);
+											if (!removed) continue;
+											cache.validatedBundles.delete(bundleId);
+											for (const other of removed.inodeKeys)
+												if (other !== inodeKey) cache.bundlesByInode.get(other)?.delete(bundleId);
+											for (const childId of removed.children) {
+												const parents = cache.parentBundlesByChild.get(childId);
+												if (parents) {
+													parents.delete(bundleId);
+													if (!parents.size) cache.parentBundlesByChild.delete(childId);
+												}
+											}
+											const parents = cache.parentBundlesByChild.get(bundleId);
+											if (parents) {
+												for (const parentId of parents) queue.push(parentId);
+												cache.parentBundlesByChild.delete(bundleId);
 											}
 										}
-										cache.bundlesByInode.delete(inodeKey);
 									}
 									cache.inodes.delete(inodeKey);
 								}
@@ -560,7 +579,7 @@ async function validateDependenciesInView(
 		!directHost || (directHost(logicalPath) && physicalPath === path.resolve(logicalPath));
 	const bundle = hostBundleOf(certificate);
 	const canUseBundleCache = Boolean(
-		bundle?.dependencies.length &&
+		bundle?.size &&
 		scope?.sharedCache &&
 		sharedCacheConsistent() &&
 		!Number.isFinite(maxBytes) &&
@@ -571,7 +590,17 @@ async function validateDependenciesInView(
 				!context.liveSourceIdentity &&
 				typeof context.readView !== "function"),
 	);
-	const bundleAllDirectHost = () => !directHost || bundle!.dependencies.every((dep) => directHost(dep.path));
+	const nodeDirectHostMemo = new Map<Sha256Digest, boolean>();
+	const nodeAllDirectHost = (node: DependencyBundle): boolean => {
+		if (!directHost) return true;
+		const cached = nodeDirectHostMemo.get(node.id);
+		if (cached !== undefined) return cached;
+		const ok =
+			node.ownDependencies.every((dep) => directHost(dep.path)) &&
+			node.children.every((child) => nodeAllDirectHost(child));
+		nodeDirectHostMemo.set(node.id, ok);
+		return ok;
+	};
 	const syncStats = sharedCacheConsistent()
 		? (scope?.syncStats ?? new Map<string, CachedSyncStat | null>())
 		: new Map<string, CachedSyncStat | null>();
@@ -934,17 +963,29 @@ async function validateDependenciesInView(
 		if (context.failFast && typeof value !== "string" && !matchesExpected(value, expected))
 			return staleResult(expected, value, stage);
 	};
-	let bundleHit = false;
 	if (canUseBundleCache) {
-		const cachedBundle = scope!.sharedCache!.validatedBundles.get(bundle!.id);
-		if (cachedBundle && bundleAllDirectHost()) {
-			bundleHit = true;
+		const cache = scope!.sharedCache!;
+		const hitIdentities = new Set<string>();
+		const recordSubtreeHit = (node: DependencyBundle) => {
 			if (validatedProofs) {
-				for (const [targetPath, proof] of cachedBundle.proofs) recordValidatedProof(targetPath, proof);
+				const entry = cache.validatedBundles.get(node.id);
+				if (entry) for (const [targetPath, proof] of entry.ownProofs) recordValidatedProof(targetPath, proof);
 			}
+			for (const id of node.ownIdentities) hitIdentities.add(id);
+			for (const child of node.children) recordSubtreeHit(child);
+		};
+		const visitHit = (node: DependencyBundle) => {
+			if (cache.validatedBundles.has(node.id) && nodeAllDirectHost(node)) {
+				recordSubtreeHit(node);
+				return;
+			}
+			for (const child of node.children) visitHit(child);
+		};
+		visitHit(bundle!);
+		if (hitIdentities.size) {
 			for (let i = 0; i < expectations.length; i++) {
 				const expected = expectations[i]!;
-				if (bundle!.identities.has(dynamicDependencyIdentity(expected))) {
+				if (hitIdentities.has(dynamicDependencyIdentity(expected))) {
 					checked![i] = 1;
 					checks[i] = expected;
 				}
@@ -1118,52 +1159,52 @@ async function validateDependenciesInView(
 	if (!changed.length && proofConflictReason) {
 		return { status: "indeterminate", reason: proofConflictReason, ...metrics() };
 	}
-	if (!changed.length && canUseBundleCache && !bundleHit && sharedCacheConsistent() && bundleAllDirectHost()) {
+	if (!changed.length && canUseBundleCache && sharedCacheConsistent()) {
 		const cache = scope!.sharedCache!;
-		const bundleProofs = new Map<string, ValidatedPathProof>();
-		const inodeSet = new Set<string>();
-		let cacheable = true;
-		for (const dep of bundle!.dependencies) {
-			const obsKey = dependencyObservationKey(dep);
-			if (cache.ephemeralObserved.has(obsKey)) {
-				cacheable = false;
-				break;
+		const populateNode = (node: DependencyBundle): boolean => {
+			if (cache.validatedBundles.has(node.id)) return true;
+			let childrenOk = true;
+			for (const child of node.children) {
+				if (!populateNode(child)) childrenOk = false;
 			}
-			const entry = scope!.observed.get(obsKey);
-			if (!entry?.physicalPath || entry.proof?.kind !== "object") {
-				cacheable = false;
-				break;
-			}
-			const norm = path.resolve(entry.physicalPath);
-			const merged = mergePathProof(bundleProofs.get(norm), entry.proof);
-			if (!merged) {
-				cacheable = false;
-				break;
-			}
-			bundleProofs.set(norm, merged);
-			for (const chain of [entry.proof.chain, entry.proof.resolvedChain]) {
-				if (!chain) continue;
-				for (const node of chain) {
-					const inodeKey = `${node.dev}:${node.ino}`;
-					if (!cache.inodes.has(inodeKey)) {
-						cacheable = false;
-						break;
+			if (!childrenOk || (directHost && !node.ownDependencies.every((dep) => directHost(dep.path)))) return false;
+			const ownProofs = new Map<string, ValidatedPathProof>();
+			const inodeSet = new Set<string>();
+			for (const dep of node.ownDependencies) {
+				const obsKey = dependencyObservationKey(dep);
+				if (cache.ephemeralObserved.has(obsKey)) return false;
+				const entry = scope!.observed.get(obsKey);
+				if (!entry?.physicalPath || entry.proof?.kind !== "object") return false;
+				const norm = path.resolve(entry.physicalPath);
+				const merged = mergePathProof(ownProofs.get(norm), entry.proof);
+				if (!merged) return false;
+				ownProofs.set(norm, merged);
+				for (const chain of [entry.proof.chain, entry.proof.resolvedChain]) {
+					if (!chain) continue;
+					for (const bindNode of chain) {
+						const inodeKey = `${bindNode.dev}:${bindNode.ino}`;
+						if (!cache.inodes.has(inodeKey)) return false;
+						inodeSet.add(inodeKey);
 					}
-					inodeSet.add(inodeKey);
 				}
-				if (!cacheable) break;
 			}
-			if (!cacheable) break;
-		}
-		if (cacheable && inodeSet.size) {
+			if (!inodeSet.size && !node.children.length) return false;
 			const inodeKeys = [...inodeSet];
-			cache.validatedBundles.set(bundle!.id, { proofs: bundleProofs, inodeKeys });
+			const childIds = node.children.map((child) => child.id);
+			cache.validatedBundles.set(node.id, { ownProofs, inodeKeys, children: childIds });
 			for (const inodeKey of inodeKeys) {
 				let set = cache.bundlesByInode.get(inodeKey);
 				if (!set) cache.bundlesByInode.set(inodeKey, (set = new Set()));
-				set.add(bundle!.id);
+				set.add(node.id);
 			}
-		}
+			for (const childId of childIds) {
+				let parents = cache.parentBundlesByChild.get(childId);
+				if (!parents) cache.parentBundlesByChild.set(childId, (parents = new Set()));
+				parents.add(node.id);
+			}
+			return true;
+		};
+		populateNode(bundle!);
 	}
 	return {
 		...(changed.length
@@ -1972,6 +2013,7 @@ export class ProcessHandoffRegistry {
 	private readonly byKey = new Map<Sha256Digest, Set<HandoffRecord>>();
 	private readonly waiters = new Map<Sha256Digest, Set<(invalidateHistory?: boolean) => void>>();
 	private readonly waitingOn = new Map<ProcessHandoffOwnership, Map<ProcessHandoffOwnership, number>>();
+	private readonly retainedBundleNodes = new Map<Sha256Digest, { readonly bytes: number; refs: number }>();
 	private readonly store: ProvenanceCertificateStore;
 	private maxCompleted: number;
 	private maxRetainedBytes: number;
@@ -2342,12 +2384,19 @@ export class ProcessHandoffRegistry {
 			},
 		});
 		const maxAllowedBytes = persist ? Math.max(this.maxRetainedBytes, this.store.limits.maxBytes) : this.maxRetainedBytes;
-		const metadata = Buffer.byteLength(serializedCertificateJson(candidate));
-		if (metadata > maxAllowedBytes) return decline();
+		const { encoded, bundle } = serializedCompactCertificateJson(candidate);
+		const compactBytes = Buffer.byteLength(encoded);
+		const addedNodeBytes = bundle
+			? collectDependencyBundleNodes(bundle).reduce(
+					(total, node) => total + (this.retainedBundleNodes.has(node.id) ? 0 : node.ownBytes),
+					0,
+				)
+			: 0;
+		if (compactBytes + addedNodeBytes > maxAllowedBytes) return decline();
 		const artifacts = await this.store.loadArtifacts(referencedArtifacts(candidate), signal, source, this.residentArtifacts);
 		if (!artifacts) return decline();
-		const bytes = metadata + artifacts.memoryBytes;
-		if (bytes > maxAllowedBytes || this.lifetime.sealed || signal?.aborted) {
+		const bytes = compactBytes + artifacts.memoryBytes;
+		if (bytes + addedNodeBytes > maxAllowedBytes || this.lifetime.sealed || signal?.aborted) {
 			await artifacts.dispose();
 			return decline();
 		}
@@ -2584,7 +2633,26 @@ export class ProcessHandoffRegistry {
 	}
 	private account(result: HandoffResult, change: 1 | -1) {
 		const shared = this.residentArtifacts.shared(result.artifacts, change);
-		this.retainedBytes += change * (result.bytes - shared.memory);
+		let nodeDelta = 0;
+		const bundle = hostBundleOf(result.candidate.dependencyCertificate);
+		if (bundle) {
+			for (const node of collectDependencyBundleNodes(bundle)) {
+				const existing = this.retainedBundleNodes.get(node.id);
+				if (change === 1) {
+					if (existing) existing.refs++;
+					else {
+						this.retainedBundleNodes.set(node.id, { bytes: node.ownBytes, refs: 1 });
+						nodeDelta += node.ownBytes;
+					}
+				} else if (existing) {
+					if (--existing.refs <= 0) {
+						this.retainedBundleNodes.delete(node.id);
+						nodeDelta -= existing.bytes;
+					}
+				}
+			}
+		}
+		this.retainedBytes += change * (result.bytes - shared.memory) + nodeDelta;
 		this.storedBytes += change * (result.artifacts.bytes - shared.storage);
 	}
 	private remove(record: HandoffRecord): void {

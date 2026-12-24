@@ -1072,7 +1072,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					}
 				};
 				const armBudget = (startedAt: number) => {
-					if (!waitAbort || ceiling === undefined || entry.lease.processExitedAt !== undefined) return;
+					if (!waitAbort || ceiling === undefined) return;
 					clearBudget();
 					const remainingMs = ceiling - Math.max(0, performance.now() - startedAt);
 					if (remainingMs <= 0) {
@@ -1082,7 +1082,6 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					}
 					budgetTimer = setTimeout(() => {
 						budgetTimer = undefined;
-						if (entry.lease.processExitedAt !== undefined) return;
 						consumerTimedOut = true;
 						waitAbort.abort();
 					}, remainingMs);
@@ -1093,7 +1092,6 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					waitAbort && ceiling !== undefined
 						? entry.lease.onProcessTiming((ev, at) => {
 								if (ev === "started") armBudget(at);
-								else clearBudget();
 							})
 						: undefined;
 				if (waitAbort && entry.lease.processStartedAt !== undefined) armBudget(entry.lease.processStartedAt);

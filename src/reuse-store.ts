@@ -68,7 +68,8 @@ import {
 import {
 	attachHostBundle,
 	certificateReplayable,
-	createDependencyBundle,
+	collectDependencyBundleNodes,
+	createDependencyTreeNode,
 	internedDependencyBundle,
 	parseProcessCertificate,
 	processCommandKey,
@@ -927,9 +928,10 @@ export class ProvenanceCertificateStore {
 		readonly maxManifestChunks: number;
 	}>(DECODED_CERTIFICATE_CACHE_MAX_ENTRIES, DECODED_CERTIFICATE_CACHE_MAX_BYTES);
 	private readonly decodedBundlesById = new LruByteCache<DependencyBundle>(
-		DECODED_CERTIFICATE_CACHE_MAX_ENTRIES,
+		8192,
 		DECODED_CERTIFICATE_CACHE_MAX_BYTES * 2,
 	);
+	private readonly persistedBundleIds = new Set<Sha256Digest>();
 	private certIndexLoading?: Promise<
 		| { readonly kind: "empty" }
 		| { readonly kind: "index"; readonly index: NonNullable<ProvenanceCertificateStore["certIndex"]> }
@@ -1145,12 +1147,16 @@ export class ProvenanceCertificateStore {
 		const owned = parseProcessCertificate(certificate);
 		if (!owned) throw new Error("invalid process provenance certificate");
 		const { encoded, bundle } = serializedCompactCertificateJson(owned);
+		const nodes = bundle ? collectDependencyBundleNodes(bundle) : [];
+		const newNodes = nodes.filter((node) => !this.persistedBundleIds.has(node.id));
 		const inserted = await this.publishRoot(
 			`certificate:${owned.id}`,
 			referencedArtifacts(owned),
 			(database) => {
-				if (bundle)
-					this.statement(database, "INSERT OR IGNORE INTO dependency_sets VALUES (?, ?)").run(bundle.id, bundle.json);
+				if (newNodes.length) {
+					const insertNode = this.statement(database, "INSERT OR IGNORE INTO dependency_sets VALUES (?, ?)");
+					for (const node of newNodes) insertNode.run(node.id, node.json);
+				}
 				const written = writeCertificate(database, owned, encoded);
 				if (written.inserted) {
 					this.publication.getStore()?.certificateAdditions.push({
@@ -1161,9 +1167,12 @@ export class ProvenanceCertificateStore {
 				}
 				return written.inserted;
 			},
-			bundle ? [`dependency_set:${bundle.id}`] : [],
+			bundle ? ["dependency_sets"] : [],
 		);
-		if (bundle) this.decodedBundlesById.set(bundle.id, bundle, bundle.json.length);
+		for (const node of newNodes) {
+			this.persistedBundleIds.add(node.id);
+			this.decodedBundlesById.set(node.id, node, node.ownBytes);
+		}
 		if (inserted) this.cacheDecodedCertificate(owned, encoded.length);
 		return inserted;
 	}
@@ -1206,6 +1215,13 @@ export class ProvenanceCertificateStore {
 		signal?: AbortSignal,
 	): Promise<Record<string, SQLOutputValue>[]> {
 		if (!ids.length) return [];
+		if (ids.length > 500) {
+			const results: Record<string, SQLOutputValue>[] = [];
+			for (let i = 0; i < ids.length; i += 500) {
+				results.push(...(await this.queryValuesByIds(table, ids.slice(i, i + 500), signal)));
+			}
+			return results;
+		}
 		try {
 			return await this.query(
 				`SELECT id, value FROM ${table} WHERE id IN (${ids.map(() => "?").join(", ")})`,
@@ -1228,21 +1244,57 @@ export class ProvenanceCertificateStore {
 		signal?: AbortSignal,
 	): Promise<Map<Sha256Digest, DependencyBundle>> {
 		const out = new Map<Sha256Digest, DependencyBundle>();
-		const missingIds: Sha256Digest[] = [];
-		for (const id of new Set(ids)) {
+		const rawRows = new Map<Sha256Digest, ParsedRawBundleRow>();
+		const seen = new Set<Sha256Digest>();
+		let wave: Sha256Digest[] = [];
+		const enqueue = (id: Sha256Digest) => {
+			if (seen.has(id)) return;
+			seen.add(id);
 			const cached = this.decodedBundlesById.get(id) ?? internedDependencyBundle(id);
 			if (cached) out.set(id, cached);
-			else missingIds.push(id);
-		}
-		if (!missingIds.length) return out;
-		for (const row of await this.queryValuesByIds("dependency_sets", missingIds, signal)) {
-			if (typeof row.id !== "string" || !isSha256Digest(row.id) || typeof row.value !== "string") continue;
-			const bundle = parseDependencyBundleRow(row.id, row.value);
-			if (bundle) {
-				this.decodedBundlesById.set(bundle.id, bundle, row.value.length);
-				out.set(bundle.id, bundle);
+			else wave.push(id);
+		};
+		for (const id of ids) enqueue(id);
+		while (wave.length) {
+			const batch = wave;
+			wave = [];
+			for (const row of await this.queryValuesByIds("dependency_sets", batch, signal)) {
+				if (typeof row.id !== "string" || !isSha256Digest(row.id) || typeof row.value !== "string") continue;
+				const parsed = parseRawBundleRow(row.id, row.value);
+				if (!parsed) continue;
+				rawRows.set(row.id, parsed);
+				for (const childId of parsed.childIds) enqueue(childId);
 			}
 		}
+		const resolveNode = (id: Sha256Digest, visiting: Set<Sha256Digest>): DependencyBundle | undefined => {
+			const existing = out.get(id);
+			if (existing) return existing;
+			if (visiting.has(id)) return undefined;
+			const raw = rawRows.get(id);
+			if (!raw) return undefined;
+			visiting.add(id);
+			const children: DependencyBundle[] = [];
+			for (const childId of raw.childIds) {
+				const child = resolveNode(childId, visiting);
+				if (!child) return undefined;
+				children.push(child);
+			}
+			visiting.delete(id);
+			try {
+				const bundle = createDependencyTreeNode(raw.ownDeps, children);
+				if (bundle?.id === id) {
+					this.decodedBundlesById.set(bundle.id, bundle, bundle.ownBytes);
+					this.persistedBundleIds.add(bundle.id);
+					out.set(bundle.id, bundle);
+					return bundle;
+				}
+			} catch {
+				return undefined;
+			}
+			return undefined;
+		};
+		const visiting = new Set<Sha256Digest>();
+		for (const id of rawRows.keys()) resolveNode(id, visiting);
 		return out;
 	}
 	private decodeParsedCertificate(
@@ -1976,6 +2028,7 @@ export class ProvenanceCertificateStore {
 		this.certIndex = undefined;
 		this.decodedCertificatesById.clear();
 		this.decodedBundlesById.clear();
+		this.persistedBundleIds.clear();
 		this.control?.close();
 		this.control = undefined;
 	}
@@ -2008,6 +2061,7 @@ export class ProvenanceCertificateStore {
 				this.certIndex = undefined;
 				this.decodedCertificatesById.clear();
 				this.decodedBundlesById.clear();
+		this.persistedBundleIds.clear();
 				decodedInputVersionCache.clear();
 				return {
 					removedCertificates: before.roots.filter((record) => record.kind !== "input").length,
@@ -2038,11 +2092,29 @@ export class ProvenanceCertificateStore {
 					: undefined,
 			);
 			if (references.some((reference) => !reference)) continue;
-			const bundleFile = record.bundleKey ? inventory.bundles.get(record.bundleKey) : undefined;
-			if (record.bundleKey && !bundleFile) continue;
+			const bundleClosure: StoredFile[] = [];
+			if (record.bundleKey) {
+				const visitedKeys = new Set<string>();
+				const stack = [record.bundleKey];
+				let complete = true;
+				while (stack.length) {
+					const key = stack.pop()!;
+					if (visitedKeys.has(key)) continue;
+					visitedKeys.add(key);
+					const file = inventory.bundles.get(key);
+					if (!file) {
+						complete = false;
+						break;
+					}
+					bundleClosure.push(file);
+					const childKeys = inventory.bundleChildren.get(key);
+					if (childKeys) for (const childKey of childKeys) stack.push(childKey);
+				}
+				if (!complete) continue;
+			}
 			const addedBytes =
 				record.bytes +
-				(bundleFile && !retained.has(bundleFile.key) ? bundleFile.bytes : 0) +
+				bundleClosure.reduce((total, file) => total + (retained.has(file.key) ? 0 : file.bytes), 0) +
 				references.reduce(
 					(total, reference) => total + (retained.has(reference!.key) ? 0 : reference!.bytes),
 					0,
@@ -2055,12 +2127,17 @@ export class ProvenanceCertificateStore {
 			retainedBytes += addedBytes;
 			retainedCertificates++;
 			retained.add(record.key);
-			if (bundleFile) retained.add(bundleFile.key);
+			for (const file of bundleClosure) retained.add(file.key);
 			for (const reference of references) retained.add(reference!.key);
 		}
-		// Each certificate (including its index) or payload is one transaction. Publishers can run between objects.
+		// Each certificate (including its index) or payload is one transaction; orphan dependency nodes delete in one batch.
+		const orphanBundleRecords: StoredFile[] = [];
 		for (const record of inventory.objects)
-			if (!retained.has(record.key))
+			if (!retained.has(record.key)) {
+				if (record.key.startsWith("dependency_set:")) {
+					orphanBundleRecords.push(record);
+					continue;
+				}
 				await this.exclusive(async (database) => {
 					if ([".clear", record.key].some((key) => changeRevision(database, key) > revision)) return;
 					if (record.path) {
@@ -2087,14 +2164,28 @@ export class ProvenanceCertificateStore {
 							}
 						}
 						result.removedBytes += removed ? record.bytes : 0;
-					} else if (record.key.startsWith("dependency_set:")) {
-						const bundleId = record.key.slice("dependency_set:".length) as Sha256Digest;
-						const removed = Number(database.prepare("DELETE FROM dependency_sets WHERE id = ?").run(bundleId).changes);
-						if (removed > 0) this.decodedBundlesById.delete(bundleId);
-						result.removedBytes += removed ? record.bytes : 0;
 					}
 					database.prepare("DELETE FROM changes WHERE path = ?").run(record.key);
 				});
+			}
+		if (orphanBundleRecords.length) {
+			await this.exclusive(async (database) => {
+				if ([".clear", "dependency_sets"].some((key) => changeRevision(database, key) > revision)) return;
+				const delSet = database.prepare("DELETE FROM dependency_sets WHERE id = ?");
+				const delChange = database.prepare("DELETE FROM changes WHERE path = ?");
+				for (const record of orphanBundleRecords) {
+					if (changeRevision(database, record.key) > revision) continue;
+					const bundleId = record.key.slice("dependency_set:".length) as Sha256Digest;
+					const removed = Number(delSet.run(bundleId).changes);
+					if (removed > 0) {
+						this.decodedBundlesById.delete(bundleId);
+						this.persistedBundleIds.delete(bundleId);
+						result.removedBytes += record.bytes;
+					}
+					delChange.run(record.key);
+				}
+			});
+		}
 		await mapFilesystem(inventory.retiredRoots, (root) => rm(root, { recursive: true, force: true }));
 		return result;
 	}
@@ -2102,16 +2193,49 @@ export class ProvenanceCertificateStore {
 		const read = (sql: string) =>
 			control ? Promise.resolve(control.prepare(sql).all()) : this.query(sql, []);
 		const bundles = new Map<string, StoredFile>();
-		const decodedBundles = new Map<Sha256Digest, DependencyBundle>();
+		const bundleChildren = new Map<string, readonly string[]>();
+		const rawBundleRows = new Map<Sha256Digest, ParsedRawBundleRow>();
 		for (const { id, value } of await read("SELECT id, value FROM dependency_sets")) {
 			if (typeof id !== "string" || typeof value !== "string") continue;
 			const key = `dependency_set:${id}`;
 			bundles.set(key, { key, bytes: Buffer.byteLength(value), modifiedAt: 0 });
 			if (isSha256Digest(id)) {
-				const parsed = parseDependencyBundleRow(id, value);
-				if (parsed) decodedBundles.set(id, parsed);
+				const parsed = parseRawBundleRow(id, value);
+				if (parsed) {
+					rawBundleRows.set(id, parsed);
+					if (parsed.childIds.length)
+						bundleChildren.set(key, parsed.childIds.map((childId) => `dependency_set:${childId}`));
+				}
 			}
 		}
+		const decodedBundles = new Map<Sha256Digest, DependencyBundle>();
+		const buildInvBundle = (id: Sha256Digest, visiting: Set<Sha256Digest>): DependencyBundle | undefined => {
+			const existing = decodedBundles.get(id);
+			if (existing) return existing;
+			if (visiting.has(id)) return undefined;
+			const raw = rawBundleRows.get(id);
+			if (!raw) return undefined;
+			visiting.add(id);
+			const children: DependencyBundle[] = [];
+			for (const childId of raw.childIds) {
+				const child = buildInvBundle(childId, visiting);
+				if (!child) return undefined;
+				children.push(child);
+			}
+			visiting.delete(id);
+			try {
+				const built = createDependencyTreeNode(raw.ownDeps, children);
+				if (built?.id === id) {
+					decodedBundles.set(id, built);
+					return built;
+				}
+			} catch {
+				return undefined;
+			}
+			return undefined;
+		};
+		const invVisiting = new Set<Sha256Digest>();
+		for (const id of rawBundleRows.keys()) buildInvBundle(id, invVisiting);
 		const records: StoredRoot[] = (
 			await read(
 				"SELECT 'certificate' AS kind, id, value FROM certificates UNION ALL SELECT 'input', id, value FROM input_versions",
@@ -2141,7 +2265,7 @@ export class ProvenanceCertificateStore {
 				...(decodedCert?.bundleId ? { bundleKey: `dependency_set:${decodedCert.bundleId}` } : {}),
 			};
 		});
-		const keys = await read("SELECT path FROM changes WHERE path NOT IN ('', '.clear')");
+		const keys = await read("SELECT path FROM changes WHERE path NOT IN ('', '.clear', 'dependency_sets')");
 		const roots = await this.payloadRoots();
 		const paths = (await mapFilesystem(roots, filesUnder)).flat();
 		const artifacts = new Map<Sha256Digest, StoredFile>();
@@ -2170,7 +2294,7 @@ export class ProvenanceCertificateStore {
 		const present = new Set(objects.map((record) => record.key));
 		for (const { path: key } of keys)
 			if (typeof key === "string" && !present.has(key)) objects.push({ key, bytes: 0, modifiedAt: 0 });
-		return { roots: records, artifacts, bundles, objects, retiredRoots: roots.slice(1) };
+		return { roots: records, artifacts, bundles, bundleChildren, objects, retiredRoots: roots.slice(1) };
 	}
 	private async payloadRoots(): Promise<readonly string[]> {
 		return [
@@ -2524,6 +2648,7 @@ interface StoreInventory {
 	readonly roots: readonly StoredRoot[];
 	readonly artifacts: ReadonlyMap<Sha256Digest, StoredFile>;
 	readonly bundles: ReadonlyMap<string, StoredFile>;
+	readonly bundleChildren: ReadonlyMap<string, readonly string[]>;
 	readonly objects: readonly StoredFile[];
 	readonly retiredRoots: readonly string[];
 }
@@ -2791,16 +2916,25 @@ function extractRawBundleId(raw: unknown): Sha256Digest | undefined {
 	const id = (raw as { dependencyCertificate?: { hostBundle?: unknown } } | null)?.dependencyCertificate?.hostBundle;
 	return typeof id === "string" && isSha256Digest(id) ? id : undefined;
 }
-function parseDependencyBundleRow(id: Sha256Digest, value: string): DependencyBundle | undefined {
+interface ParsedRawBundleRow {
+	readonly ownDeps: readonly DynamicDependency[];
+	readonly childIds: readonly Sha256Digest[];
+}
+function parseRawBundleRow(id: Sha256Digest, value: string): ParsedRawBundleRow | undefined {
 	if (sha256Digest(value) !== id) return undefined;
 	const raw = parseJsonSafe(value);
-	if (!Array.isArray(raw)) return undefined;
-	try {
-		const bundle = createDependencyBundle(raw as DynamicDependency[]);
-		return bundle?.id === id ? bundle : undefined;
-	} catch {
-		return undefined;
+	if (Array.isArray(raw)) return { ownDeps: raw as DynamicDependency[], childIds: [] };
+	if (raw && typeof raw === "object") {
+		const node = raw as { c?: unknown; d?: unknown };
+		if (!Array.isArray(node.c) || !Array.isArray(node.d)) return undefined;
+		const childIds: Sha256Digest[] = [];
+		for (const cid of node.c) {
+			if (typeof cid !== "string" || !isSha256Digest(cid)) return undefined;
+			childIds.push(cid);
+		}
+		return { ownDeps: node.d as DynamicDependency[], childIds };
 	}
+	return undefined;
 }
 function decodeInputVersion(value: unknown, writtenID?: Sha256Digest): StoredInputVersion | undefined {
 	if (typeof value !== "string") return undefined;
