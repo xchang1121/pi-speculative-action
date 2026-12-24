@@ -3332,6 +3332,7 @@ export class LinuxProcessReuseBackend {
 								launchPath,
 								guardFilesystemSemanticsWithin: [session.workspace.sandboxRoot, session.sourceRoot],
 								hermeticNetwork: true,
+								overlayAncestors: true,
 							});
 						let probeStopped = false;
 						let waiting: Map<ProcessWait, number> | undefined;
@@ -3523,7 +3524,8 @@ export class LinuxProcessReuseBackend {
 										classifyObservedSpecialPath(target) ||
 										pathContains(session.sourceRoot, target) ||
 										pathContains(session.workspace.sandboxRoot, target) ||
-										pathContains(session.processRoot, target)
+										pathContains(session.processRoot, target) ||
+										isPrivateShadowedHostTarget(target)
 									)
 										continue;
 									try {
@@ -5300,6 +5302,7 @@ async function checkObservedMetadataChanges(
 	options?: {
 		readonly projection?: ExecutionPathProjection;
 		readonly allowRelatimeTarget?: (resolvedTarget: string) => Promise<boolean>;
+		readonly allowCopiedUpTarget?: (resolvedTarget: string) => boolean;
 		readonly allowVanishedTarget?: (target: string) => Promise<boolean>;
 	},
 ): Promise<(target: string) => boolean> {
@@ -5334,6 +5337,13 @@ async function checkObservedMetadataChanges(
 			(selfAccess(target) || selfAccess(resolvedTarget) || Boolean(await options?.allowRelatimeTarget?.(resolvedTarget)))
 		) {
 			taints.add("clock");
+			allowed.add(target);
+			allowed.add(resolvedTarget);
+			continue;
+		}
+		if (options?.allowCopiedUpTarget?.(resolvedTarget)) {
+			taints.add("clock");
+			taints.add("confinement_observation");
 			allowed.add(target);
 			allowed.add(resolvedTarget);
 			continue;
@@ -6458,10 +6468,34 @@ async function captureDependencies(
 		external.before.get(target)?.kind === "absence" &&
 		!retainedExternal.has(target) &&
 		(await privateObjectUnmoved(target));
+	const externalParentWrites = new Set(observations.flatMap((part) => part.externalWrittenParents ?? []));
+	const externalMutatedEntryDirs = new Set<string>();
+	const addExternalMutatedAncestors = (target: string) => {
+		const mount = resolveSessionMount(session.mounts, target);
+		const stopRoot = mount?.kind === "private" ? mount.mountPath : "/";
+		for (let dir = path.dirname(target); dir && dir !== "/"; dir = path.dirname(dir)) {
+			if (isWorkspaceMountPath(session.mounts, dir)) break;
+			if (externalMutatedEntryDirs.has(dir)) break;
+			externalMutatedEntryDirs.add(dir);
+			if (dir === stopRoot) break;
+		}
+	};
+	for (const [target, dep] of external.before) {
+		if (dep) addExternalMutatedAncestors(target);
+	}
+	for (const change of external.changes) {
+		if (!change.before || !change.after) addExternalMutatedAncestors(change.target);
+	}
+	const accepted = acceptedReplayTaints();
+	const acceptsClockAndConfinement = accepted.includes("clock") && accepted.includes("confinement_observation");
 	const selfAccess = await checkObservedMetadataChanges(observations, taints, recordIncomplete, {
 		projection: session.projection,
 		allowRelatimeTarget: async (resolvedTarget) =>
 			!pathContains(session.sourceRoot, resolvedTarget) && (await hostInput(resolvedTarget)) !== undefined,
+		allowCopiedUpTarget: (resolvedTarget) =>
+			acceptsClockAndConfinement &&
+			externalMutatedEntryDirs.has(resolvedTarget) &&
+			!isWorkspaceMountPath(session.mounts, resolvedTarget),
 		allowVanishedTarget: vanishedPrivateObject,
 	});
 	const stripRelatimeWithBaseline = (
@@ -6507,14 +6541,6 @@ async function captureDependencies(
 		observedNonAtimeDigest?: Sha256Digest,
 		observedRelatimeArmed?: boolean,
 	) => stripRelatimeWithBaseline(dep, workspaceMetadataBaseline(entry, relative), "pre", observedAtimeNs, observedNonAtimeDigest, observedRelatimeArmed);
-	const externalParentWrites = new Set(observations.flatMap((part) => part.externalWrittenParents ?? []));
-	const externalMutatedEntryDirs = new Set<string>();
-	for (const [target, dep] of external.before) {
-		if (dep?.kind === "absence") externalMutatedEntryDirs.add(path.dirname(target));
-	}
-	for (const change of external.changes) {
-		if (!change.before || !change.after) externalMutatedEntryDirs.add(path.dirname(change.target));
-	}
 	const bindParentMetadataPrestate = async (
 		meta: Extract<DynamicDependency, { kind: "metadata" }>,
 		externalParentWritten: boolean,
@@ -6591,8 +6617,6 @@ async function captureDependencies(
 		const source = privateSource(privateBefore, target);
 		return !!source.entry || privateDeleted(source);
 	};
-	const accepted = acceptedReplayTaints();
-	const acceptsClockAndConfinement = accepted.includes("clock") && accepted.includes("confinement_observation");
 	const atStart = sharedWalk(
 		async (
 			dependency: DynamicDependency,
@@ -6615,7 +6639,6 @@ async function captureDependencies(
 			}
 			if (
 				dependency.kind === "metadata" &&
-				externalParentWrites.has(dependency.path) &&
 				externalMutatedEntryDirs.has(dependency.path) &&
 				!isWorkspaceMountPath(session.mounts, dependency.path)
 			) {
@@ -7173,7 +7196,7 @@ async function captureDependencies(
 		const selfWritten = Boolean(targetPhysical && (created.has(targetPhysical) || parentWrites.has(targetPhysical)));
 		const externalParentWritten = Boolean(
 			!isWorkspaceMountPath(session.mounts, target) &&
-				externalParentWrites.has(target),
+				(externalParentWrites.has(target) || externalMutatedEntryDirs.has(target)),
 		);
 		if (
 			acceptsClockAndConfinement &&

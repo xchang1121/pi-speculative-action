@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import { appendFile, mkdir, readFile, rm, symlink, unlink, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, readFile, rm, symlink, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { afterEach, expect, onTestFinished, test, vi } from "vitest";
 import { resolveSpeculativeConfig, withSpeculativeConfig } from "../src/config-schema.ts";
@@ -1684,6 +1684,112 @@ test.skipIf(process.platform !== "linux")(
 			await fixture.tool.execute("actor-shm-leftover", { command: `${leftoverCmd} && echo done` });
 			expect(fixture.backend.actorMetrics().hits).toBeGreaterThan(hitsBeforeLeftover);
 			expect(await readFile(leftoverPath, "utf8")).toBe("leftover-shm");
+		});
+	},
+);
+
+test.skipIf(process.platform !== "linux")(
+	"overlayfs ancestor copy-up and ENOENT create-path parent absence validate soundly and reject host interference",
+	async () => {
+		const fixture = await createLinuxProcessBenchmark("pi-ovl-enoent-", "overlayfs", {}, os.homedir());
+		const extRoot = await mkdtemp(path.join(os.homedir(), ".pi-ovl-ancestor-test-"));
+		const subDir = path.join(extRoot, "sub");
+		await mkdir(subDir, { recursive: true });
+		// Settle host directory timestamps before session start.
+		await new Promise((r) => setTimeout(r, 30));
+		onTestFinished(async () => {
+			await rm(extRoot, { recursive: true, force: true }).catch(() => {});
+			await fixture.dispose();
+		});
+		const cfg = resolveSpeculativeConfig({
+			processReuse: {
+				replayAcceptedTaints: [
+					"clock",
+					"random",
+					"pid_observation",
+					"descriptor_observation",
+					"confinement_observation",
+				],
+			},
+		});
+		await withSpeculativeConfig(cfg, async () => {
+			const { executionFingerprint } = await fixture.prepare();
+			const runSpec = async (command: string, id: string) => {
+				const args = { command };
+				const action = PI_ACTION_SEMANTICS.buildKey("bash", args, fixture.workspace, "ovl-enoent", {
+					fingerprint: executionFingerprint,
+					context: fixture.invocation(args),
+				})!;
+				return fixture.world.speculation.execute({
+					cwd: fixture.workspace,
+					tool: fixture.tool,
+					toolName: "bash",
+					args,
+					action,
+					callID: id,
+					signal: new AbortController().signal,
+					executionScope: { sessionID: "ovl-enoent", turnID: id },
+				});
+			};
+
+			// 1. Deep write copies up extRoot on OverlayFS; stat(extRoot) before and after must validate cleanly,
+			//    and mutating extRoot on the host must invalidate adoption.
+			const deepScript = [
+				"import os",
+				`root = ${JSON.stringify(extRoot)}`,
+				`leaf = ${JSON.stringify(path.join(subDir, "item.txt"))}`,
+				"s1 = os.stat(root)",
+				'open(leaf, "w").write("deep-ok")',
+				"s2 = os.stat(root)",
+				'print("deep", s1.st_mode == s2.st_mode)',
+			].join("\n");
+			const deepCmd = `python3 -c '${deepScript}'`;
+			const b1 = await runSpec(deepCmd, "spec-ovl-ancestor");
+			try {
+				const v1 = await b1.validate!();
+				expect(v1.status, JSON.stringify(v1)).toBe("valid");
+				expect(b1.output ? textOutput(b1.output.result).trim() : "").toBe("deep True");
+				// Mutate extRoot directly on host: validation must now reject!
+				await writeFile(path.join(extRoot, "host-interference"), "x");
+				const v1After = await b1.validate!();
+				expect(v1After.status).not.toBe("valid");
+			} finally {
+				await b1.dispose();
+			}
+
+			// 2. Optimistic O_CREAT|O_EXCL in a missing parent directory fails with ENOENT, then mkdir + create succeeds.
+			//    Must validate while missingDir is absent on host, and reject if missingDir is created on host.
+			const missingDir = path.join(extRoot, "newbucket");
+			const createScript = [
+				"import errno, os",
+				`d = ${JSON.stringify(missingDir)}`,
+				'p1 = os.path.join(d, "tmp_obj_first")',
+				"try:",
+				"    fd = os.open(p1, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)",
+				"    os.close(fd)",
+				'    print("created-directly")',
+				"except OSError as e:",
+				"    assert e.errno == errno.ENOENT",
+				"    os.mkdir(d)",
+				'    p2 = os.path.join(d, "final_obj")',
+				"    fd = os.open(p2, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)",
+				'    os.write(fd, b"obj-ok")',
+				"    os.close(fd)",
+				'    print("created-after-mkdir")',
+			].join("\n");
+			const createCmd = `python3 -c '${createScript}'`;
+			const b2 = await runSpec(createCmd, "spec-enoent-create");
+			try {
+				const v2 = await b2.validate!();
+				expect(v2.status, JSON.stringify(v2)).toBe("valid");
+				expect(b2.output ? textOutput(b2.output.result).trim() : "").toBe("created-after-mkdir");
+				// If the missing parent directory appears on host before replay, validation MUST reject (soundness!).
+				await mkdir(missingDir, { recursive: true });
+				const v2After = await b2.validate!();
+				expect(v2After.status).not.toBe("valid");
+			} finally {
+				await b2.dispose();
+			}
 		});
 	},
 );

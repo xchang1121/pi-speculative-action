@@ -1338,6 +1338,17 @@ function operandFollowsFinal(record: BinaryRecord, slot = 0): boolean {
 	}
 	return true;
 }
+function isCreatePathCall(record: BinaryRecord) {
+	if (isOpen(record.name)) return record.name === "creat" || (openFlagsOf(record) & LINUX_O_CREAT) !== 0;
+	return (
+		record.name === "mkdir" ||
+		record.name === "mkdirat" ||
+		record.name === "mknod" ||
+		record.name === "mknodat" ||
+		record.name === "symlink" ||
+		record.name === "symlinkat"
+	);
+}
 function writesFile(record: BinaryRecord) {
 	if (record.unnamed) return false;
 	if (record.name === "descriptor_write") return (record.anchors[0]?.mode ?? 0) >> 12 === 8;
@@ -1540,6 +1551,7 @@ export function traceTail(
 		launchPath?: string;
 		guardFilesystemSemanticsWithin?: readonly string[];
 		hermeticNetwork?: boolean;
+		overlayAncestors?: boolean;
 	} = {},
 ): TraceTail {
 	const native = source;
@@ -1565,6 +1577,7 @@ export function traceTail(
 	const liveHermetic = options.hermeticNetwork ? new HermeticNetworkTracker() : undefined;
 	const livePrivateChannels = new Set<string>();
 	const writtenPaths = new Set<string>();
+	const copiedUpDirs = new Set<string>();
 	const readPaths = new Set<string>();
 	const listedPaths = new Set<string>();
 	const liveStats = new Map<string, StatObservation>();
@@ -1736,6 +1749,13 @@ export function traceTail(
 				metadataChangedPaths.delete(dir);
 				clearPathStats(target);
 				clearPathStats(dir);
+				if (options.overlayAncestors) {
+					for (let anc = path.posix.dirname(dir); anc && anc !== "/" && !copiedUpDirs.has(anc); anc = path.posix.dirname(anc)) {
+						copiedUpDirs.add(anc);
+						metadataChangedPaths.delete(anc);
+						clearPathStats(anc);
+					}
+				}
 			}
 		} else if (
 			ok &&
@@ -1859,7 +1879,7 @@ export function traceTail(
 			}
 			if (ok && isStat(record.name) && record.stat && record.paths?.length === 1) {
 				const target = record.paths[0]!;
-				if (!writtenPaths.has(target)) {
+				if (!writtenPaths.has(target) && !copiedUpDirs.has(target)) {
 					const follow = operandFollowsFinal(record, 0);
 					const statKey = `${target}\0${follow ? "1" : "0"}\0${record.stat.fields?.join(",") ?? ""}`;
 					const prev = liveStats.get(statKey);
@@ -2416,11 +2436,18 @@ export async function observeExecution(
 		if (existing) existing.listed = true;
 	};
 	const writtenParents = new Set<string>();
+	const copiedUpAncestors = new Set<string>();
 	const markParent = (name: string) => {
 		const dir = path.posix.dirname(name);
 		writtenParents.add(dir);
 		const localDir = relative(dir);
 		if (localDir !== undefined) writtenParents.add(localDir);
+		else if (options.privateUpper) {
+			for (let anc = path.posix.dirname(dir); anc && anc !== "/" && !copiedUpAncestors.has(anc); anc = path.posix.dirname(anc)) {
+				if (relative(anc) !== undefined) break;
+				copiedUpAncestors.add(anc);
+			}
+		}
 	};
 	const recordWorkspaceWrite = (
 		operands: readonly WorkspaceWriteOperand[],
@@ -2973,9 +3000,16 @@ export async function observeExecution(
 					external.has(path) ||
 					(relPath !== undefined && written.has(relPath)) ||
 					writtenParents.has(path) ||
-					(relPath !== undefined && writtenParents.has(relPath));
+					(relPath !== undefined && writtenParents.has(relPath)) ||
+					copiedUpAncestors.has(path);
 				const before = metadata.get(key);
-				if (afterWrite && before) continue;
+				if (afterWrite && before) {
+					if (copiedUpAncestors.has(path) && before.digest !== record.stat.digest) {
+						taints.add("clock");
+						taints.add("confinement_observation");
+					}
+					continue;
+				}
 				const alreadyNonAtime =
 					before !== undefined &&
 					before.nonAtimeDigest !== undefined &&
@@ -3027,13 +3061,31 @@ export async function observeExecution(
 			continue;
 		}
 		if (record.operands.length && !paths) incomplete.add("unresolved_pathname:" + name + ":" + pid);
+		const createPath = writesFile(record) && isCreatePathCall(record);
 		const failure =
 			result === -20
 				? "ENOTDIR"
-				: paths?.length === 1 && !writesFile(record) && result === -2
+				: paths?.length === 1 && result === -2 && !createPath
 					? "ENOENT"
 					: undefined;
 		if (name === "fcntl" || name === "flock" || name === "fsync" || name === "fdatasync" || name === "statfs" || name === "fstatfs") continue;
+		if (
+			result === -2 &&
+			paths?.length === 1 &&
+			createPath &&
+			paths[0]!.startsWith("/") &&
+			paths[0]! !== "/" &&
+			!paths[0]!.endsWith("/") &&
+			!paths[0]!.endsWith("/..")
+		) {
+			// A create-if-absent syscall failing with ENOENT proves the parent directory is absent.
+			const parent = path.posix.dirname(paths[0]!);
+			if (!ephemeral?.has(parent)) {
+				recordObservedFollow(parent, false, {}, true);
+				add(parent, "input", "ENOENT", true);
+			}
+			continue;
+		}
 		for (let slot = 0; slot < (paths?.length ?? 0); slot++) {
 			const file = paths![slot]!;
 			if (ephemeral?.has(file)) continue;
@@ -3086,6 +3138,14 @@ export async function observeExecution(
 		changed.delete(path.posix.dirname(name));
 	};
 	if (changed.size) for (const name of external) clearChanged(name);
+	if (changed.size && copiedUpAncestors.size) {
+		for (const anc of copiedUpAncestors) {
+			if (changed.delete(anc)) {
+				taints.add("clock");
+				taints.add("confinement_observation");
+			}
+		}
+	}
 	if (changed.size && ephemeral) for (const name of ephemeral) clearChanged(name);
 	for (const name of written) {
 		if (!changed.size) break;
@@ -3140,7 +3200,9 @@ export async function observeExecution(
 		external: [...external].sort(),
 		...(ephemeralAbsences.length ? { ephemeralAbsences: ephemeralAbsences.sort() } : {}),
 		...(() => {
-			const parents = [...writtenParents].filter((dir) => dir.startsWith("/") && relative(dir) === undefined).sort();
+			const parents = [...new Set([...writtenParents, ...copiedUpAncestors])]
+				.filter((dir) => dir.startsWith("/") && relative(dir) === undefined)
+				.sort();
 			return parents.length ? { externalWrittenParents: parents } : {};
 		})(),
 		locks: [...locks].map(([path, exclusive]) => ({ path, exclusive })),
