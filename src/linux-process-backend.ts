@@ -2069,10 +2069,7 @@ export class LinuxProcessReuseBackend {
 						[item.observation],
 						item.replayed.map((child) => ({ complete: true, dependencies: child.dependencies, taints: child.taints })),
 					);
-					const dependencyCertificate = attachHostBundle(
-						{ complete: evidence.complete, dependencies: evidence.dependencies, taints: evidence.taints },
-						evidence.hostBundle,
-					);
+					const dependencyCertificate = buildCapturedDependencyCertificate(evidence);
 					const input = replayableInput(
 						ACTOR_PRODUCER, item.prototype, dependencyCertificate, item.observation,
 						item.computation.completedAt - item.computation.startedAt, item.exit,
@@ -4005,14 +4002,7 @@ export class LinuxProcessReuseBackend {
 										this.setError(session.task, `evidence:${evidence.incompleteReasons.join(",")}`);
 									}
 									const taints = new Set<ProvenanceTaint>(evidence.taints);
-									dependencyCertificate = attachHostBundle(
-										{
-											complete: evidence.complete,
-											dependencies: evidence.dependencies,
-											taints: [...taints],
-										},
-										evidence.hostBundle,
-									);
+									dependencyCertificate = buildCapturedDependencyCertificate(evidence);
 									const exit = exitOutcome(outcome!);
 									// A nested domain process's traced output omits stdout/stderr only when a replayed descendant wrote to its shared output endpoints.
 									const replayedDescendant = own.descendants?.some(
@@ -4259,14 +4249,7 @@ export class LinuxProcessReuseBackend {
 					forwardRootEvidenceReason(session, firstSealIncomplete);
 				}
 				const dependencyCertificate = normalizeDependencyCertificate(
-					attachHostBundle(
-						{
-							complete: evidence.complete && session.task.incompleteReasons.size === 0,
-							dependencies: evidence.dependencies,
-							taints: evidence.taints,
-						},
-						evidence.hostBundle,
-					),
+					buildCapturedDependencyCertificate(evidence, evidence.complete && session.task.incompleteReasons.size === 0),
 				);
 				session.task.topLevelEvidence = dependencyCertificate;
 				session.task.sealedHostProof = dependencyCertificate.complete ? evidence.sealedHostProof : undefined;
@@ -5666,6 +5649,17 @@ class HostFactCache {
 		return this.options.backing!.resolvedChains.get(`${ancestor ? 1 : 0}\0${target}`);
 	}
 
+	private cachedDirFact(
+		logical: string,
+		info: BigIntStats,
+		listed: boolean,
+	): Extract<DynamicDependency, { kind: "directory" }> | undefined {
+		const cached = this.dirFacts.get(`${listed ? 1 : 0}\0${logical}`);
+		return cached && (listed ? sameFilesystemIdentity(info, cached.stat) : filesystemMetadataDigest(info) === filesystemMetadataDigest(cached.stat))
+			? cached.dep
+			: undefined;
+	}
+
 	resolvedLeafSync(
 		logical: string, info: BigIntStats, role: DependencyRole, listed: boolean, maxFileBytes?: number,
 	): Extract<DynamicDependency, { kind: "file" | "directory" }> | undefined {
@@ -5678,12 +5672,7 @@ class HostFactCache {
 				? { kind: "file", path: logical, role, contentDigest: fact.contentDigest, metadataDigest: fact.metadataDigest }
 				: undefined;
 		}
-		if (info.isDirectory() && this.canShare(logical)) {
-			const cached = this.dirFacts.get(`${listed ? 1 : 0}\0${logical}`);
-			if (cached && (listed ? sameFilesystemIdentity(info, cached.stat) : filesystemMetadataDigest(info) === filesystemMetadataDigest(cached.stat)))
-				return cached.dep;
-		}
-		return undefined;
+		return info.isDirectory() && this.canShare(logical) ? this.cachedDirFact(logical, info, listed) : undefined;
 	}
 
 	captureLeaf(
@@ -5791,20 +5780,13 @@ class HostFactCache {
 		listed: boolean,
 	): Promise<Extract<DynamicDependency, { kind: "directory" }> | undefined> {
 		const shareable = Boolean(this.options.backing && !pathContains(this.options.backing.sourceRoot, target));
-		const key = `${listed ? 1 : 0}\0${target}`;
 		if (shareable) {
-			const cached = this.dirFacts.get(key);
-			if (
-				cached &&
-				(listed
-					? sameFilesystemIdentity(statInfo, cached.stat)
-					: filesystemMetadataDigest(statInfo) === filesystemMetadataDigest(cached.stat))
-			)
-				return cached.dep;
+			const cached = this.cachedDirFact(target, statInfo, listed);
+			if (cached) return cached;
 		}
 		const dep = await captureHostObjectDependency(target, target, "input", listed, statInfo, this.options.view);
 		if (dep?.kind !== "directory") return undefined;
-		if (shareable) this.dirFacts.set(key, { stat: statInfo, dep });
+		if (shareable) this.dirFacts.set(`${listed ? 1 : 0}\0${target}`, { stat: statInfo, dep });
 		return dep;
 	}
 
@@ -6096,6 +6078,12 @@ async function walkObservedLocks(
 		if (containsAnyFilesystemPath(options.deniedPaths, walked.path)) { options.onDenied(walked.path); continue; }
 		await options.onTarget(walked, lock);
 	}
+}
+function buildCapturedDependencyCertificate(
+	evidence: Pick<Awaited<ReturnType<typeof captureDependencies>>, "complete" | "dependencies" | "taints" | "hostBundle">,
+	complete = evidence.complete,
+): DynamicDependencyCertificate {
+	return attachHostBundle({ complete, dependencies: evidence.dependencies, taints: evidence.taints }, evidence.hostBundle);
 }
 function finalizeCapturedDependencies(
 	dependencies: ReadonlyMap<string, DynamicDependency | undefined>,

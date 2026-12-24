@@ -9,7 +9,7 @@ import {
 	type CapturedBindingNode as ValidatedBindingNode,
 	type CapturedPathProof as ValidatedPathProof,
 } from "./linux-held-exec.ts";
-import type { FilesystemObservationEvidence, FilesystemObservationField } from "./filesystem-evidence.ts";
+import type { FilesystemObservationEvidence, FilesystemObservationField, FilesystemTypeEvidence } from "./filesystem-evidence.ts";
 import {
 	cachedCapture,
 	cachedDirectoryEntries,
@@ -628,6 +628,33 @@ async function validateDependenciesInView(
 		const parentChain = resolveAncestorChain(parent, ancestorNodes, statBindingNode);
 		return parentChain ? [leafNode, ...parentChain] : undefined;
 	};
+	const attachCanonicalObjectProof = (
+		normalized: string,
+		chain: readonly ValidatedBindingNode[],
+		leafNode: ValidatedBindingNode,
+		resolvedMode: "follow" | "parent",
+		resolvedPath: string | undefined,
+		hasSymlink: boolean,
+	): ValidatedPathProof | undefined => {
+		let resolvedNorm = resolvedPath ? path.resolve(resolvedPath) : undefined;
+		if (!resolvedNorm && hasSymlink) {
+			try {
+				resolvedNorm = path.resolve(
+					resolvedMode === "parent"
+						? path.join(realpathSync.native(path.dirname(normalized)), path.basename(normalized))
+						: realpathSync.native(normalized),
+				);
+			} catch {
+				return undefined;
+			}
+		}
+		if (resolvedNorm && resolvedNorm !== normalized) {
+			const resolvedChain = resolveParentChain(resolvedNorm, leafNode);
+			if (!resolvedChain) return undefined;
+			return { kind: "object", chain, resolvedPath: resolvedNorm, resolvedChain, resolvedMode };
+		}
+		return { kind: "object", chain: resolvedMode === "follow" ? [leafNode, ...chain.slice(1)] : chain };
+	};
 	const buildObjectProof = (
 		targetPath: string,
 		leafStat: BigIntStats,
@@ -648,50 +675,16 @@ async function validateDependenciesInView(
 			}
 			const chain = resolveParentChain(normalized, leafNode);
 			if (!chain) return undefined;
-			const resolvedMode: "follow" | "parent" = leafNode.isSymlink ? "parent" : "follow";
-			let resolvedNorm = resolvedPath ? path.resolve(resolvedPath) : undefined;
-			if (!resolvedNorm && chain.slice(1).some((node) => node.isSymlink)) {
-				try {
-					resolvedNorm = path.resolve(
-						resolvedMode === "parent"
-							? path.join(realpathSync.native(path.dirname(normalized)), path.basename(normalized))
-							: realpathSync.native(normalized),
-					);
-				} catch {
-					return undefined;
-				}
-			}
-			if (resolvedNorm && resolvedNorm !== normalized) {
-				const resolvedChain = resolveParentChain(resolvedNorm, leafNode);
-				if (!resolvedChain) return undefined;
-				return { kind: "object", chain, resolvedPath: resolvedNorm, resolvedChain, resolvedMode };
-			}
-			return { kind: "object", chain };
+			return attachCanonicalObjectProof(normalized, chain, leafNode, leafNode.isSymlink ? "parent" : "follow", resolvedPath, chain.slice(1).some((n) => n.isSymlink));
 		}
-		// For followSymlinks, bind the lookup pathname's lstat chain AND the followed target's exact stat.
 		// When resolvedPath === normalized, the lookup path is canonical and non-symlink, avoiding an extra leaf lstat.
-		let resolvedNorm = resolvedPath ? path.resolve(resolvedPath) : undefined;
-		if (resolvedNorm === normalized) {
+		if (resolvedPath && path.resolve(resolvedPath) === normalized) {
 			const chain = resolveParentChain(normalized, leafNode);
 			return chain ? { kind: "object", chain } : undefined;
 		}
 		const lookupChain = resolveAncestorChain(normalized, ancestorNodes, statBindingNode);
-		if (!lookupChain || !lookupChain.length) return undefined;
-		const hasSymlink = lookupChain.some((node) => node.isSymlink);
-		if (!resolvedNorm && hasSymlink) {
-			try {
-				resolvedNorm = path.resolve(realpathSync.native(normalized));
-			} catch {
-				return undefined;
-			}
-		}
-		if (resolvedNorm && resolvedNorm !== normalized) {
-			const resolvedChain = resolveParentChain(resolvedNorm, leafNode);
-			if (!resolvedChain) return undefined;
-			return { kind: "object", chain: lookupChain, resolvedPath: resolvedNorm, resolvedChain, resolvedMode: "follow" };
-		}
-		// No symlink along lookup: preserve the exact validated stat on the leaf rather than a separate lstat.
-		return { kind: "object", chain: [leafNode, ...lookupChain.slice(1)] };
+		if (!lookupChain?.length) return undefined;
+		return attachCanonicalObjectProof(normalized, lookupChain, leafNode, "follow", resolvedPath, lookupChain.some((n) => n.isSymlink));
 	};
 	// A missing name and its ancestors are facts of this one validation view only.
 	type Absence = Extract<ValidatedPathProof, { kind: "absence" }>;
@@ -886,17 +879,7 @@ async function validateDependenciesInView(
 		if (expected.kind === "metadata") {
 			const proof = withSyncProof(follow);
 			const projected = context.projectMetadata ? context.projectMetadata(physicalPath, st.stat) : st.stat;
-			return {
-				physicalPath,
-				proof,
-				value: {
-					kind: "metadata",
-					path: expected.path,
-					followSymlinks: expected.followSymlinks,
-					digest: filesystemObservationDigest(projected, expected.fields),
-					...(expected.fields ? { fields: expected.fields } : {}),
-				},
-			};
+			return { physicalPath, proof, value: buildMetadataDependency(expected.path, expected.followSymlinks, projected, expected.fields) };
 		}
 		if (expected.kind === "absence") return { physicalPath, value: undefined };
 		if (expected.kind === "file") {
@@ -908,17 +891,10 @@ async function validateDependenciesInView(
 				: context.baselineDigest?.(physicalPath, st.stat, expected.path);
 			if (!contentDigest) return undefined;
 			const proof = withSyncProof(false);
-			const identityStat = sourceIdentity ?? st.stat;
 			return {
 				physicalPath,
 				proof,
-				value: {
-					kind: "file",
-					path: expected.path,
-					role: expected.role,
-					contentDigest,
-					...(expected.metadataDigest !== undefined ? { metadataDigest: filesystemMetadataDigest(identityStat) } : {}),
-				},
+				value: buildFileDependency(expected.path, expected.role, contentDigest, sourceIdentity ?? st.stat, expected.metadataDigest !== undefined),
 			};
 		}
 		if (!st.stat.isDirectory()) return undefined;
@@ -926,19 +902,10 @@ async function validateDependenciesInView(
 		const entries = listed ? cachedDirectoryEntries(st.stat, physicalPath) : undefined;
 		if (listed && !entries) return undefined;
 		const proof = withSyncProof(false);
-		const excluded = expected.excludedEntries?.length ? new Set(expected.excludedEntries) : undefined;
 		return {
 			physicalPath,
 			proof,
-			value: {
-				kind: "directory",
-				path: expected.path,
-				...(listed
-					? { entriesDigest: directoryEntriesDigest(excluded ? entries!.filter((e) => !excluded.has(e.name)) : entries!) }
-					: {}),
-				...(expected.metadataDigest !== undefined || !listed ? { metadataDigest: filesystemMetadataDigest(st.stat) } : {}),
-				...(listed && excluded ? { excludedEntries: Object.freeze([...excluded].sort()) } : {}),
-			},
+			value: buildDirectoryDependency(expected.path, st.stat, entries, expected.metadataDigest !== undefined, expected.excludedEntries),
 		};
 	};
 	const staleResult = (
@@ -1310,6 +1277,53 @@ async function probeFreePort(
 	const occupied = await loadOccupied();
 	return occupied.has(port) ? undefined : { kind: "free_port", path: logicalPath, port };
 }
+function buildMetadataDependency(
+	logicalPath: string,
+	followSymlinks: boolean,
+	projected: FilesystemObservationEvidence,
+	fields?: readonly FilesystemObservationField[],
+): DependencyOf<"metadata"> {
+	return {
+		kind: "metadata",
+		path: logicalPath,
+		followSymlinks,
+		digest: filesystemObservationDigest(projected, fields),
+		...(fields ? { fields } : {}),
+	};
+}
+function buildFileDependency(
+	logicalPath: string,
+	role: DependencyRole,
+	contentDigest: Sha256Digest,
+	identityStat: BigIntStats,
+	includeMetadata: boolean,
+	aliases?: readonly string[],
+): DependencyOf<"file"> {
+	return {
+		kind: "file",
+		path: logicalPath,
+		role,
+		contentDigest,
+		...(includeMetadata ? { metadataDigest: filesystemMetadataDigest(identityStat) } : {}),
+		...(aliases ? { aliases } : {}),
+	};
+}
+function buildDirectoryDependency(
+	logicalPath: string,
+	stat: BigIntStats,
+	entries: readonly (FilesystemTypeEvidence & { readonly name: string })[] | undefined,
+	includeMetadata: boolean,
+	excludedEntries?: readonly string[],
+): DependencyOf<"directory"> {
+	const excluded = excludedEntries?.length ? new Set(excludedEntries) : undefined;
+	return {
+		kind: "directory",
+		path: logicalPath,
+		...(entries ? { entriesDigest: directoryEntriesDigest(excluded ? entries.filter((e) => !excluded.has(e.name)) : entries) } : {}),
+		...(includeMetadata || !entries ? { metadataDigest: filesystemMetadataDigest(stat) } : {}),
+		...(entries && excluded ? { excludedEntries: Object.freeze([...excluded].sort()) } : {}),
+	};
+}
 export async function captureMetadataDependency(
 	physicalPath: string,
 	logicalPath: string,
@@ -1320,28 +1334,14 @@ export async function captureMetadataDependency(
 	projectMetadata?: (physicalPath: string, stat: BigIntStats) => FilesystemObservationEvidence,
 	onStat?: (physicalPath: string, stat: BigIntStats, follow?: boolean, resolvedPath?: string) => void,
 ): Promise<DependencyOf<"metadata">> {
-	if (knownStat) {
-		onStat?.(physicalPath, knownStat, followSymlinks);
-		const projected = projectMetadata ? projectMetadata(physicalPath, knownStat) : knownStat;
-		return {
-			kind: "metadata",
-			path: logicalPath,
-			followSymlinks,
-			digest: filesystemObservationDigest(projected, fields),
-			...(fields ? { fields } : {}),
-		};
-	}
-	return withFilesystemReadView(view, async (view) => {
-		const { stat: observed, resolvedPath } = await view.statWithPath(physicalPath, followSymlinks);
-		onStat?.(physicalPath, observed, followSymlinks, resolvedPath);
-		const projected = projectMetadata ? projectMetadata(physicalPath, observed) : observed;
-		return {
-			kind: "metadata",
-			path: logicalPath,
-			followSymlinks,
-			digest: filesystemObservationDigest(projected, fields),
-			...(fields ? { fields } : {}),
-		};
+	const finish = (stat: BigIntStats, resolvedPath?: string) => {
+		onStat?.(physicalPath, stat, followSymlinks, resolvedPath);
+		return buildMetadataDependency(logicalPath, followSymlinks, projectMetadata ? projectMetadata(physicalPath, stat) : stat, fields);
+	};
+	if (knownStat) return finish(knownStat);
+	return withFilesystemReadView(view, async (v) => {
+		const { stat, resolvedPath } = await v.statWithPath(physicalPath, followSymlinks);
+		return finish(stat, resolvedPath);
 	});
 }
 export async function captureFileDependency(
@@ -1418,14 +1418,7 @@ export async function captureFileDependency(
 				aliases = undefined; // Changed topology: a plain file entry.
 		}
 		return {
-			dependency: {
-				kind: "file",
-				path: logicalPath,
-				role,
-				contentDigest,
-				...(options.includeMetadata ? { metadataDigest: filesystemMetadataDigest(identityStat) } : {}),
-				...(aliases ? { aliases } : {}),
-			},
+			dependency: buildFileDependency(logicalPath, role, contentDigest, identityStat, Boolean(options.includeMetadata), aliases),
 			bytesRead,
 			filesRead,
 		};
@@ -1445,11 +1438,7 @@ export async function captureDirectoryDependency(
 	if (!listed && knownStat) {
 		if (!knownStat.isDirectory()) throw new Error("not_directory");
 		onStat?.(physicalPath, knownStat, false);
-		return {
-			kind: "directory",
-			path: logicalPath,
-			metadataDigest: filesystemMetadataDigest(knownStat),
-		};
+		return buildDirectoryDependency(logicalPath, knownStat, undefined, true);
 	}
 	return withFilesystemReadView(view, async (view) => {
 		const { info, entries } = await (listed && list
@@ -1457,18 +1446,7 @@ export async function captureDirectoryDependency(
 			: captureFilesystemEntry(physicalPath, listed ? "directory" : undefined, view));
 		if (!info.isDirectory() || (listed && !entries)) throw new Error("not_directory");
 		onStat?.(physicalPath, info, false);
-		const excluded = new Set(excludedEntries);
-		return {
-			kind: "directory",
-			path: logicalPath,
-			...(listed
-				? {
-						entriesDigest: directoryEntriesDigest(entries!.filter((entry) => !excluded.has(entry.name))),
-					}
-				: {}),
-			...(includeMetadata || !listed ? { metadataDigest: filesystemMetadataDigest(info) } : {}),
-			...(listed && excluded.size ? { excludedEntries: Object.freeze([...excluded].sort()) } : {}),
-		};
+		return buildDirectoryDependency(logicalPath, info, listed ? entries : undefined, includeMetadata, excludedEntries);
 	});
 }
 export async function captureAbsenceDependency(

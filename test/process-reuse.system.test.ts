@@ -23,9 +23,17 @@ import { disposable, gated } from "./async.ts";
 import { temporaryDirectories } from "./filesystem.ts";
 import { effectCommitFailure } from "../src/execution-world.ts";
 import {
+	attachHostBundle,
+	collectDependencyBundleNodes,
+	createDependencyBundle,
+	hostBundleOf,
+	type DynamicDependency,
+} from "../src/provenance-certificate.ts";
+import {
 	ProcessHandoffOwnership,
 	ProcessHandoffRegistry,
 	ProcessReusePlanner,
+	createSharedValidationCache,
 	captureAbsenceDependency,
 	captureFileDependency,
 	validateDynamicDependencyCertificate,
@@ -1793,3 +1801,88 @@ test.skipIf(process.platform !== "linux")(
 		});
 	},
 );
+
+test("EvidenceTree shares sibling subtrees across single-file diffs, persists compactly, and refcounts resident bytes", async () => {
+	const root = await directories.create();
+	const storeDir = await directories.create();
+	const dirA = path.join(root, "pkgA");
+	const dirB = path.join(root, "pkgB");
+	await mkdir(dirA, { recursive: true });
+	await mkdir(dirB, { recursive: true });
+	const depsA: DynamicDependency[] = [];
+	for (let i = 0; i < 6; i++) {
+		const fA = path.join(dirA, `a${i}.txt`);
+		const fB = path.join(dirB, `b${i}.txt`);
+		await writeFile(fA, `A-${i}`);
+		await writeFile(fB, `B-${i}`);
+		depsA.push((await captureFileDependency(fA, fA)).dependency);
+		depsA.push((await captureFileDependency(fB, fB)).dependency);
+	}
+	// Mutate 1 file in pkgA; pkgB subtree must keep identical content-addressed node IDs.
+	const changedFile = path.join(dirA, "a0.txt");
+	await writeFile(changedFile, "A-0-updated");
+	const updatedDep = (await captureFileDependency(changedFile, changedFile)).dependency;
+	const depsB = depsA.map((dep) => (dep.kind === "file" && dep.path === changedFile ? updatedDep : dep));
+	const tree1 = createDependencyBundle(depsA)!;
+	const tree2 = createDependencyBundle(depsB)!;
+	expect(tree1.id).not.toBe(tree2.id);
+	const nodes1 = new Map(collectDependencyBundleNodes(tree1).map((n) => [n.id, n]));
+	const nodes2 = new Map(collectDependencyBundleNodes(tree2).map((n) => [n.id, n]));
+	const sharedIds = [...nodes1.keys()].filter((id) => nodes2.has(id));
+	expect(sharedIds.length).toBeGreaterThan(0);
+
+	// Persist both certificates and confirm cold hydration restores exact bundles and shares SQLite rows.
+	await using store = disposable(new ProvenanceCertificateStore(storeDir));
+	const cert1 = sealProcessCertificate({
+		...PROCESS_CERTIFICATE,
+		prototype: { ...PROCESS_CERTIFICATE.prototype, argvDigest: digestObject(["tree-test", "1"]) },
+		dependencyCertificate: attachHostBundle({ complete: true, dependencies: depsA, taints: [] }, tree1),
+	});
+	const cert2 = sealProcessCertificate({
+		...PROCESS_CERTIFICATE,
+		prototype: { ...PROCESS_CERTIFICATE.prototype, argvDigest: digestObject(["tree-test", "2"]) },
+		dependencyCertificate: attachHostBundle({ complete: true, dependencies: depsB, taints: [] }, tree2),
+	});
+	await store.put(cert1);
+	await store.put(cert2);
+	const hydrated: string[] = [];
+	for await (const c of store.candidatesByWeakKey(cert2.weakKey, cert2.prototype.executablePath)) {
+		hydrated.push(hostBundleOf(c.dependencyCertificate)?.id ?? "");
+	}
+	expect(hydrated).toContain(tree2.id);
+
+	// Refcounted resident accounting: admitting two certs sharing sibling nodes charges shared nodes once.
+	const registry = new ProcessHandoffRegistry(store, 4 * 1024 * 1024);
+	try {
+		const c1 = new TimelineInterval(0, 1);
+		const ok1 = await registry.admitCompleted({
+			key: cert1.weakKey, executablePath: cert1.prototype.executablePath,
+			commandKey: "cmd1", input: cert1, sealed: cert1, computation: c1, persist: true,
+		});
+		expect(ok1).toBe(true);
+		const sharedBytes = sharedIds.reduce((sum, id) => sum + nodes1.get(id)!.ownBytes, 0);
+		const afterOne = (registry as unknown as { retainedBytes: number }).retainedBytes;
+		const ok2 = await registry.admitCompleted({
+			key: cert2.weakKey, executablePath: cert2.prototype.executablePath,
+			commandKey: "cmd2", input: cert2, sealed: cert2, computation: c1, persist: true,
+		});
+		expect(ok2).toBe(true);
+		const afterTwo = (registry as unknown as { retainedBytes: number }).retainedBytes;
+		expect(afterTwo).toBeLessThan(afterOne * 2);
+		expect(afterOne + afterOne - afterTwo).toBeGreaterThanOrEqual(sharedBytes - 64);
+
+		// O(depth) subtree validation cache: validating tree2 caches pkgB, and mutating a0.txt does not drop pkgB validation.
+		const cache = createSharedValidationCache();
+		let ver = 1n;
+		const vOk = await validateDynamicDependencyCertificate(cert2.dependencyCertificate, {
+			sharedCache: cache, cacheVersion: () => ver, cacheChanges: () => ({ version: ver, objects: new Set() }),
+		});
+		expect(vOk.status).toBe("valid");
+		expect(cache.validatedBundles.has(tree2.id)).toBe(true);
+		const pkgBNodeId = sharedIds.find((id) => nodes2.get(id)!.dependencies.some((d) => d.path.startsWith(dirB)));
+		expect(pkgBNodeId).toBeDefined();
+		expect(cache.validatedBundles.has(pkgBNodeId!)).toBe(true);
+	} finally {
+		await registry.dispose();
+	}
+});

@@ -177,8 +177,6 @@ export interface ExecutionObservationOptions {
 	readonly sealedChildren?: ReadonlyMap<number, SealedChildInterval>;
 	/** The session's private branch, where a descriptor on a copy shows the copy: it stands for the host path it shadows. */
 	readonly privateUpper?: string;
-	/** Bounded prefix lookup for running work; its evidence is always incomplete. */
-	readonly previewBytes?: number;
 	/**
 	 * Workspace roots whose driver-specific unsupported errors must invalidate adoption. This keeps
 	 * a COW substrate from changing a command result when the Actor filesystem supports the syscall.
@@ -1117,6 +1115,54 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 }
 
 const STATX_BASIC_STATS_MASK = 0x7ff;
+function classifyAdvisoryLock(record: BinaryRecord, allowBlockingFcntl: boolean): { readonly query: boolean } | undefined {
+	const cmd = Number(record.args[1] ?? 0n);
+	const fcntlLock = record.name === "fcntl" && (allowBlockingFcntl ? [5, 6, 7, 36, 37, 38] : [5, 6, 36, 37]).includes(cmd);
+	if (!fcntlLock && record.name !== "flock") return undefined;
+	const query = fcntlLock && (cmd === 5 || cmd === 36);
+	const release = record.name === "flock" ? !!(cmd & 8) : !query && record.lock === 2;
+	if (release || !(record.name === "flock" ? (cmd & 4) !== 0 : cmd !== 7 && cmd !== 38)) return undefined;
+	return { query };
+}
+function isNetlinkOrHermeticCall(
+	record: BinaryRecord,
+	channel: string | undefined,
+	netlinkSockets: ReadonlySet<string>,
+	hermetic: HermeticNetworkTracker | undefined,
+	privateChannels: Set<string>,
+): boolean {
+	if (
+		Boolean(channel && netlinkSockets.has(channel)) ||
+		((record.name === "bind" || record.name === "connect" || record.name === "sendto" || record.name === "sendmsg") &&
+			record.addressFamily === 16)
+	)
+		return true;
+	return Boolean(
+		hermetic &&
+			(record.name === "bind" || record.name === "listen" || record.name === "accept" || record.name === "accept4" || record.name === "connect") &&
+			hermetic.classify(record, privateChannels) === "hermetic",
+	);
+}
+async function isVerifiedDiscardDevice(
+	sink: BinaryRecord["file"],
+	target: string | undefined,
+	sinks: Map<string, BigIntStats | undefined>,
+): Promise<boolean> {
+	if (!sink || (sink.mode & 0xf000) !== 0x2000) return false;
+	const stable = speculativeConfig().processReuse.stableDevices;
+	const checkOne = async (devPath: string, minor: bigint) => {
+		if (!stable.includes(devPath)) return false;
+		if (!sinks.has(devPath)) sinks.set(devPath, await lstat(devPath, { bigint: true }).catch(() => undefined));
+		const st = sinks.get(devPath);
+		return Boolean(st?.isCharacterDevice() && st.rdev === linuxDevice(1n, minor) && sameKernelFile(sink, st));
+	};
+	if (target !== undefined) {
+		const minor = discardDevices.get(target);
+		return minor !== undefined && checkOne(target, minor);
+	}
+	for (const [devPath, minor] of discardDevices) if (await checkOne(devPath, minor)) return true;
+	return false;
+}
 const STATX_KNOWN_STATS_MASK = 0x3ffff;
 const STATX_FIELD_MASKS: Partial<Record<FilesystemObservationField, number>> = {
 	mode: 3,
@@ -1808,40 +1854,26 @@ export function traceTail(
 				blockingIpcDetail ??= record.name;
 				record.blockingTaint ??= ["ipc", `ipc:${record.name}`];
 			}
-			const liveLockArg = Number(record.args[1] ?? 0n);
-			const liveFcntlLock = record.name === "fcntl" && [5, 6, 36, 37].includes(liveLockArg);
-			if (liveFcntlLock || record.name === "flock") {
-				const liveQuery = liveFcntlLock && (liveLockArg === 5 || liveLockArg === 36);
-				const liveRelease = record.name === "flock" ? !!(liveLockArg & 8) : !liveQuery && record.lock === 2;
-				if (
-					!liveRelease &&
-					((record.name === "flock" && (liveLockArg & 4)) || liveFcntlLock) &&
-					(!ok || (liveQuery && record.lock !== 2))
-				) {
-					const lockTarget = record.paths?.[0];
-					const lockFile = record.anchors[0];
-					const intraTreeOwned = Boolean(
-						(lockTarget && liveEphemeralStates.get(lockTarget) === "file") ||
-							(lockFile && names.created.has(objectKey(lockFile) ?? "")),
-					);
-					const res = record.result ?? 0;
-					if (!intraTreeOwned || (!liveQuery && res !== -11 && res !== -13) || (liveQuery && !ok)) {
-						if (!lockTarget || (!liveQuery && res !== -11 && res !== -13) || (liveQuery && !ok)) {
-							blockingTaints.add("ipc");
-							blockingIpcDetail ??= `${record.name}:${res}:${lockTarget ?? "unknown"}`;
-							record.blockingTaint ??= ["ipc", `ipc:${record.name}:${res}:${lockTarget ?? "unknown"}`];
-						} else {
-							if (!lockConflicts.has(lockTarget)) {
-								lockConflicts.set(lockTarget, {
-									path: lockTarget,
-									syscall: record.name,
-									result: res,
-									order: record.order,
-									at: record.at,
-								});
-							}
-							record.blockingTaint ??= ["ipc", `ipc:${record.name}:${res}:${lockTarget}`];
+			const lockAttempt = classifyAdvisoryLock(record, false);
+			if (lockAttempt && (!ok || (lockAttempt.query && record.lock !== 2))) {
+				const lockTarget = record.paths?.[0];
+				const lockFile = record.anchors[0];
+				const intraTreeOwned = Boolean(
+					(lockTarget && liveEphemeralStates.get(lockTarget) === "file") ||
+						(lockFile && names.created.has(objectKey(lockFile) ?? "")),
+				);
+				const res = record.result ?? 0;
+				const nonConflictError = (!lockAttempt.query && res !== -11 && res !== -13) || (lockAttempt.query && !ok);
+				if (!intraTreeOwned || nonConflictError) {
+					if (!lockTarget || nonConflictError) {
+						blockingTaints.add("ipc");
+						blockingIpcDetail ??= `${record.name}:${res}:${lockTarget ?? "unknown"}`;
+						record.blockingTaint ??= ["ipc", `ipc:${record.name}:${res}:${lockTarget ?? "unknown"}`];
+					} else {
+						if (!lockConflicts.has(lockTarget)) {
+							lockConflicts.set(lockTarget, { path: lockTarget, syscall: record.name, result: res, order: record.order, at: record.at });
 						}
+						record.blockingTaint ??= ["ipc", `ipc:${record.name}:${res}:${lockTarget}`];
 					}
 				}
 			}
@@ -1850,29 +1882,11 @@ export function traceTail(
 				if (ep) netlinkSockets.add(ep);
 			}
 			const liveChannel = endpoint(record.anchors[0]);
-			const liveNetlink =
-				record.addressFamily === 16 || Boolean(liveChannel && netlinkSockets.has(liveChannel));
-			const liveHermeticCall =
-				liveHermetic &&
-				(record.name === "bind" ||
-					record.name === "listen" ||
-					record.name === "accept" ||
-					record.name === "accept4" ||
-					record.name === "connect")
-					? liveHermetic.classify(record, livePrivateChannels) === "hermetic"
-					: false;
 			if (
-				!liveNetlink &&
-				!liveHermeticCall &&
-				(((record.name === "connect" ||
-					record.name === "bind" ||
-					record.name === "sendto" ||
-					record.name === "sendmsg") &&
-					record.addressFamily !== undefined &&
-					record.addressFamily !== 1) ||
-					record.name === "listen" ||
-					record.name === "accept" ||
-					record.name === "accept4")
+				!isNetlinkOrHermeticCall(record, liveChannel, netlinkSockets, liveHermetic, livePrivateChannels) &&
+				(((record.name === "connect" || record.name === "bind" || record.name === "sendto" || record.name === "sendmsg") &&
+					record.addressFamily !== undefined && record.addressFamily !== 1) ||
+					record.name === "listen" || record.name === "accept" || record.name === "accept4")
 			) {
 				blockingTaints.add("network");
 				record.blockingTaint ??= ["network", "network"];
@@ -2279,7 +2293,7 @@ export async function observeExecution(
 	}
 	const slice = createEventLoopSlice();
 	const { selected, ordered } = view;
-	const incomplete = new Set<string>(options.previewBytes === undefined ? [] : ["preview_only"]);
+	const incomplete = new Set<string>();
 	for (const reason of view.incompleteProcesses) incomplete.add(reason);
 	const taints = new Set<ProvenanceTaint>(["clock", "random"]);
 	const diagnostics = new Set<string>();
@@ -2590,20 +2604,7 @@ export async function observeExecution(
 						taints.add("untracked_fd");
 						incomplete.add("unresolved_fd_write");
 					} else {
-						const minor = discardDevices.get(dstPath);
-						let isDiscard = false;
-						if (
-							dst &&
-							(dst.mode & 0xf000) === 0x2000 &&
-							minor !== undefined &&
-							speculativeConfig().processReuse.stableDevices.includes(dstPath)
-						) {
-							if (!sinks.has(dstPath)) sinks.set(dstPath, await lstat(dstPath, { bigint: true }).catch(() => undefined));
-							const stat = sinks.get(dstPath);
-							isDiscard = Boolean(
-								stat?.isCharacterDevice() && stat.rdev === linuxDevice(1n, minor) && sameKernelFile(dst, stat),
-							);
-						}
+						const isDiscard = await isVerifiedDiscardDevice(dst, dstPath, sinks);
 						if (!isDiscard) {
 							const targetObject = kernelObjectId(dst);
 							const op = mutation(dstPath, true, targetObject ? { targetObject } : undefined);
@@ -2640,13 +2641,7 @@ export async function observeExecution(
 			for (let slot = 0; slot < (paths?.length ?? 0); slot++) {
 				const target = paths![slot]!;
 				const sink = isOpen(name) ? record.file : ["descriptor_write", "write", "writev"].includes(name) ? file : undefined;
-				const minor = discardDevices.get(target);
-				if (sink && (sink.mode & 0xf000) === 0x2000 && minor !== undefined &&
-					speculativeConfig().processReuse.stableDevices.includes(target)) {
-					if (!sinks.has(target)) sinks.set(target, await lstat(target, { bigint: true }).catch(() => undefined));
-					const stat = sinks.get(target);
-					if (stat?.isCharacterDevice() && stat.rdev === linuxDevice(1n, minor) && sameKernelFile(sink, stat)) continue;
-				}
+				if (await isVerifiedDiscardDevice(sink, target, sinks)) continue;
 				// Reopening /dev/fd/N or /proc/*/fd/N writes to the referenced kernel object (e.g. a jobserver pipe), not a host path.
 				if (sink && /^\/(?:dev\/fd|proc\/(?:self|thread-self|\d+)\/fd)\/\d+$/.test(target)) {
 					const kind = sink.mode & 0xf000;
@@ -2658,19 +2653,7 @@ export async function observeExecution(
 						}
 						continue;
 					}
-					if (kind === 0x2000) {
-						let matchedDiscard = false;
-						for (const [devPath, devMinor] of discardDevices) {
-							if (!speculativeConfig().processReuse.stableDevices.includes(devPath)) continue;
-							if (!sinks.has(devPath)) sinks.set(devPath, await lstat(devPath, { bigint: true }).catch(() => undefined));
-							const stat = sinks.get(devPath);
-							if (stat?.isCharacterDevice() && stat.rdev === linuxDevice(1n, devMinor) && sameKernelFile(sink, stat)) {
-								matchedDiscard = true;
-								break;
-							}
-						}
-						if (matchedDiscard) continue;
-					}
+					if (await isVerifiedDiscardDevice(sink, undefined, sinks)) continue;
 				}
 				const followFinal = operandFollowsFinal(record, slot);
 				const resolution = followFinal && !naming ? recordResolution(record, slot) : undefined;
@@ -2752,22 +2735,13 @@ export async function observeExecution(
 			const isOptionProbe =
 				(name === "setsockopt" || name === "getsockopt") && Boolean(channel && unconnectedSockets.has(channel));
 			if (!isOptionProbe && channel) unconnectedSockets.delete(channel);
-			const isNetlink =
-				Boolean(channel && netlinkSockets.has(channel)) ||
-				((name === "bind" || name === "connect" || name === "sendto" || name === "sendmsg") &&
-					record.addressFamily === 16);
-			const isHermeticLoopback =
-				hermeticNet &&
-				(name === "bind" || name === "listen" || name === "accept" || name === "accept4" || name === "connect")
-					? hermeticNet.classify(record, privateChannels) === "hermetic"
-					: false;
 			if (name === "bind" && record.addressFamily === 1 && record.socket?.startsWith("/") && (result === -2 || result === -20)) {
 				recordObservedFollow(record.socket, false, {});
 				add(record.socket, "input", result === -2 ? "ENOENT" : "ENOTDIR");
 			}
 			if (isOptionProbe) {
 				/* Probing/configuring an unconnected socket descriptor performs no network communication. */
-			} else if (isNetlink || isHermeticLoopback) {
+			} else if (isNetlinkOrHermeticCall(record, channel, netlinkSockets, hermeticNet, privateChannels)) {
 				taints.add("confinement_observation");
 			} else if (
 				!(name === "socketpair" && args[0] === 1n) &&
@@ -2922,24 +2896,21 @@ export async function observeExecution(
 		}
 		const cmd = Number(args[1] ?? 0n);
 		const lockCommand = name === "fcntl" && [5, 6, 7, 36, 37, 38].includes(cmd);
-		if (lockCommand || name === "flock") {
-			const query = lockCommand && (cmd === 5 || cmd === 36);
-			const release = name === "flock" ? !!(cmd & 8) : !query && record.lock === 2;
-			if (!release && ((name === "flock" && cmd & 4) || (lockCommand && cmd !== 7 && cmd !== 38))) {
-				const target = paths?.[0];
-				const intraTreeOwned = Boolean(
-					(target && ephemeral?.has(target)) ||
-						(file && opened.created.has(objectKey(file) ?? "")),
-				);
-				if (ok && target && (!query || record.lock === 2)) {
-					if (!ephemeral?.has(target))
-						locks.set(target, !!locks.get(target) || (name === "flock" ? !!(cmd & 2) : record.lock !== 0));
-				} else if (!intraTreeOwned || (!query && result !== -11 && result !== -13) || (query && !ok)) {
-					if (target && (result === -11 || result === -13 || (query && ok))) ipcFromLock = true;
-					else ipcFromOther = true;
-					ipcDetail ??= `${name}:${result ?? 0}:${target ?? "unknown"}`;
-					taints.add("ipc");
-				}
+		const lockAttempt = classifyAdvisoryLock(record, true);
+		if (lockAttempt) {
+			const target = paths?.[0];
+			const intraTreeOwned = Boolean(
+				(target && ephemeral?.has(target)) ||
+					(file && opened.created.has(objectKey(file) ?? "")),
+			);
+			if (ok && target && (!lockAttempt.query || record.lock === 2)) {
+				if (!ephemeral?.has(target))
+					locks.set(target, !!locks.get(target) || (name === "flock" ? !!(cmd & 2) : record.lock !== 0));
+			} else if (!intraTreeOwned || (!lockAttempt.query && result !== -11 && result !== -13) || (lockAttempt.query && !ok)) {
+				if (target && (result === -11 || result === -13 || (lockAttempt.query && ok))) ipcFromLock = true;
+				else ipcFromOther = true;
+				ipcDetail ??= `${name}:${result ?? 0}:${target ?? "unknown"}`;
+				taints.add("ipc");
 			}
 		}
 		if (destination >= 0 && channel && ok && name === "ioctl" && cmd === 0x5421)
