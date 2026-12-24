@@ -1,7 +1,9 @@
 import { appendFileSync, createReadStream } from "node:fs";
 import { resolve } from "node:path";
-import { isNonNegativeFinite } from "../src/primitives.ts";
 import type { SpeculativeActionEvent } from "../src/settlement.ts";
+
+const isNonNegativeFinite = (value: unknown): value is number =>
+	typeof value === "number" && Number.isFinite(value) && value >= 0;
 
 type Event = SpeculativeActionEvent<string>;
 type Entry =
