@@ -1333,6 +1333,7 @@ export interface ExecutionSubtreeSelection {
 export interface LiveStatObservation extends StatObservation {
 	readonly target: string;
 	readonly follow: boolean;
+	readonly mutated?: true;
 }
 export interface TraceTail extends AsyncDisposable {
 	readonly version: number;
@@ -1343,7 +1344,6 @@ export interface TraceTail extends AsyncDisposable {
 	readonly blockingIpcDetail?: string;
 	readonly blockingIncompleteDetail?: string;
 	readonly lockConflicts?: ReadonlyMap<string, LiveLockConflict>;
-	readonly metadataChangedPaths?: ReadonlySet<string>;
 	readonly liveStats?: ReadonlyMap<string, LiveStatObservation>;
 	readonly selfRelatimeKeys?: ReadonlySet<string>;
 	readonly readPaths?: ReadonlySet<string>;
@@ -1666,7 +1666,6 @@ export function traceTail(
 	const liveStats = new Map<string, LiveStatObservation>();
 	const liveStatsByPath = new Map<string, Set<string>>();
 	const selfRelatimeKeys = new Set<string>();
-	const metadataChangedPaths = new Set<string>();
 	const clearPathStats = (target: string) => {
 		const keys = liveStatsByPath.get(target);
 		if (!keys) return;
@@ -1830,14 +1829,11 @@ export function traceTail(
 				listedPaths.delete(dir);
 				missingPaths.delete(target);
 				missingPaths.delete(dir);
-				metadataChangedPaths.delete(target);
-				metadataChangedPaths.delete(dir);
 				clearPathStats(target);
 				clearPathStats(dir);
 				if (options.overlayAncestors) {
 					for (let anc = path.posix.dirname(dir); anc && anc !== "/" && !copiedUpDirs.has(anc); anc = path.posix.dirname(anc)) {
 						copiedUpDirs.add(anc);
-						metadataChangedPaths.delete(anc);
 						clearPathStats(anc);
 					}
 				}
@@ -1952,10 +1948,12 @@ export function traceTail(
 						isSelfRelatimeAdvance(prev, record.stat, readPaths.has(target) || listedPaths.has(target));
 					if (selfRelatime) {
 						selfRelatimeKeys.add(statKey);
+						liveStats.set(statKey, { ...record.stat, target, follow });
 					} else if (prev !== undefined && prev.digest !== record.stat.digest && !selfRelatimeKeys.has(statKey)) {
-						metadataChangedPaths.add(target);
+						liveStats.set(statKey, { ...prev, mutated: true });
+					} else if (!prev?.mutated) {
+						liveStats.set(statKey, { ...record.stat, target, follow });
 					}
-					liveStats.set(statKey, { ...record.stat, target, follow });
 					if (!selfRelatimeKeys.has(statKey)) {
 						let keys = liveStatsByPath.get(target);
 						if (!keys) liveStatsByPath.set(target, (keys = new Set()));
@@ -2027,7 +2025,6 @@ export function traceTail(
 			return blockingIncompleteDetail;
 		},
 		lockConflicts,
-		metadataChangedPaths,
 		liveStats,
 		selfRelatimeKeys,
 		readPaths,

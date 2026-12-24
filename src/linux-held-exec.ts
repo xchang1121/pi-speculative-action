@@ -715,17 +715,17 @@ export function bindExecutionDomainProof(
 					}
 					return hasSymlink;
 				};
+				const resolveEndpointPath = (lookupTarget: string, parentOnly: boolean) =>
+					path.resolve(
+						parentOnly
+							? path.join(realpathSync.native(path.dirname(lookupTarget)), path.basename(lookupTarget))
+							: realpathSync.native(lookupTarget),
+					);
 				const verifyExactChain = (
 					checkRoot: string,
 					expected: readonly CapturedBindingNode[],
-					strength: DependencyContinuityStrength,
 					failTarget: string,
-					isLeaf = true,
 				): boolean => {
-					for (let i = 0; i < expected.length; i++) {
-						const node = expected[i]!;
-						mergeBinding(node.dev, node.ino, isLeaf && i === 0 && strength !== "binding", isLeaf && i === 0 && strength === "version");
-					}
 					let checkPath = checkRoot;
 					let idx = 0;
 					for (;;) {
@@ -746,34 +746,6 @@ export function bindExecutionDomainProof(
 					}
 					return idx === expected.length || fail(`input_changed:seal_chain:${failTarget}`);
 				};
-				const verifyResolvedEndpoint = (
-					lookupTarget: string,
-					resolvedPath: string,
-					resolvedChain: readonly CapturedBindingNode[],
-					strength: DependencyContinuityStrength,
-					admitLeaf: boolean,
-					targetLabel: string,
-					failTarget: string,
-					resolvedMode: "follow" | "parent" = "follow",
-				): void => {
-					let currentResolved: string;
-					try {
-						currentResolved = path.resolve(
-							resolvedMode === "parent"
-								? path.join(realpathSync.native(path.dirname(lookupTarget)), path.basename(lookupTarget))
-								: realpathSync.native(lookupTarget),
-						);
-					} catch {
-						fail(`input_changed:seal_chain:${failTarget}`);
-						return;
-					}
-					if (currentResolved !== resolvedPath) {
-						fail(`input_changed:seal_chain:${failTarget}`);
-						return;
-					}
-					observe(resolvedPath, strength, admitLeaf, targetLabel);
-					verifyExactChain(resolvedPath, resolvedChain, strength, failTarget, true);
-				};
 				const verifyCapturedProof = (
 					checkPath: string,
 					proof: CapturedPathProof,
@@ -782,18 +754,21 @@ export function bindExecutionDomainProof(
 					targetLabel: string,
 					failTarget: string,
 				) => {
-					verifyExactChain(checkPath, proof.chain, strength, failTarget, true);
+					verifyExactChain(checkPath, proof.chain, failTarget);
 					if (proof.resolvedPath && proof.resolvedChain) {
-						verifyResolvedEndpoint(
-							checkPath,
-							proof.resolvedPath,
-							proof.resolvedChain,
-							strength,
-							admitLeaf,
-							targetLabel,
-							failTarget,
-							proof.resolvedMode,
-						);
+						let currentResolved: string;
+						try {
+							currentResolved = resolveEndpointPath(checkPath, proof.resolvedMode === "parent");
+						} catch {
+							fail(`input_changed:seal_chain:${failTarget}`);
+							return;
+						}
+						if (currentResolved !== proof.resolvedPath) {
+							fail(`input_changed:seal_chain:${failTarget}`);
+							return;
+						}
+						observe(proof.resolvedPath, strength, admitLeaf, targetLabel);
+						verifyExactChain(proof.resolvedPath, proof.resolvedChain, failTarget);
 					}
 				};
 				const recordTrustedChain = (
@@ -825,6 +800,13 @@ export function bindExecutionDomainProof(
 				const ephemeralCheckedNames = new Set<string>();
 				const checkedPrefixes = new Map<string, { proof: CapturedPathProof; strength: DependencyContinuityStrength; admit: boolean }>();
 				const observedMasks = new Map<string, number>();
+				const ensureMissingChecked = (firstMissing: string, ephemeral: boolean): boolean => {
+					if (ephemeral) ephemeralCheckedNames.add(firstMissing);
+					if (checkedNames.has(firstMissing)) return true;
+					if (!isMissingNow(firstMissing)) return fail(`input_changed:seal_chain:absence_present:${firstMissing}`);
+					checkedNames.add(firstMissing);
+					return true;
+				};
 				try {
 					for (const input of dependencies) {
 						if (input.kind === "free_port") {
@@ -861,39 +843,28 @@ export function bindExecutionDomainProof(
 								const absenceProof = capturedProofs?.get(target);
 								if (absenceProof?.kind === "absence") {
 									const { firstMissing, existingPrefix: prefix } = absenceProof;
-									if (ephemeralAbsence) ephemeralCheckedNames.add(firstMissing);
-									if (!checkedNames.has(firstMissing)) {
-										if (!isMissingNow(firstMissing)) {
-											fail(`input_changed:seal_chain:absence_present:${firstMissing}`);
-											continue;
-										}
-										checkedNames.add(firstMissing);
-									}
+									if (!ensureMissingChecked(firstMissing, ephemeralAbsence)) continue;
 									const entryName = path.dirname(firstMissing) === prefix ? path.basename(firstMissing) : undefined;
 									const dirNode = absenceProof.resolvedChain?.length ? absenceProof.resolvedChain[0] : absenceProof.chain[0];
 									const useEntryProof =
-										!ephemeralAbsence &&
 										admitLeaf &&
 										strength !== "binding" &&
 										Boolean(entryName && dirNode && entryNameHash64(entryName) !== undefined);
 									const prefixStrength: DependencyContinuityStrength = useEntryProof ? "binding" : strength;
 									if (useEntryProof)
 										mergeEntryBinding(dirNode!.dev, dirNode!.ino, entryName!, `absence(${logical})->${firstMissing}`);
-									if (!ephemeralAbsence && admitLeaf && strength !== "binding" && canTrustDirectChain(absenceProof)) {
-										const prior = checkedPrefixes.get(prefix);
-										if (prior && prior.strength === prefixStrength && prior.admit === admitLeaf && prior.proof.chain === absenceProof.chain) continue;
-										checkedPrefixes.set(prefix, { proof: absenceProof, strength: prefixStrength, admit: admitLeaf });
-										recordTrustedChain(absenceProof.chain, prefix, prefixStrength, true, `absence(${logical})->${prefix}`);
-										continue;
-									}
 									const prior = checkedPrefixes.get(prefix);
 									if (prior && prior.strength === prefixStrength && prior.admit === admitLeaf &&
 										prior.proof.chain === absenceProof.chain && prior.proof.resolvedPath === absenceProof.resolvedPath &&
 										prior.proof.resolvedChain === absenceProof.resolvedChain && prior.proof.resolvedMode === absenceProof.resolvedMode) continue;
 									checkedPrefixes.set(prefix, { proof: absenceProof, strength: prefixStrength, admit: admitLeaf });
 									const targetLabel = `absence(${logical})->${prefix}`;
-									observe(prefix, prefixStrength, admitLeaf, targetLabel);
-									verifyCapturedProof(prefix, absenceProof, prefixStrength, admitLeaf, targetLabel, target);
+									if (admitLeaf && strength !== "binding" && canTrustDirectChain(absenceProof)) {
+										recordTrustedChain(absenceProof.chain, prefix, prefixStrength, true, targetLabel);
+									} else {
+										observe(prefix, prefixStrength, admitLeaf, targetLabel);
+										verifyCapturedProof(prefix, absenceProof, prefixStrength, admitLeaf, targetLabel, target);
+									}
 									continue;
 								}
 								if (requireAllCapturedProofs) {
@@ -929,16 +900,10 @@ export function bindExecutionDomainProof(
 								}
 								for (const missingDir of walkedMissing) missingResolved.set(missingDir, target);
 								if (ephemeralAbsence) ephemeralCheckedNames.add(firstMissing);
-								if (!ephemeralAbsence && admitLeaf && strength !== "binding" && path.dirname(firstMissing) === target) {
+								if (admitLeaf && strength !== "binding" && path.dirname(firstMissing) === target) {
 									const entryName = path.basename(firstMissing);
 									if (entryNameHash64(entryName) !== undefined) {
-										if (!checkedNames.has(firstMissing)) {
-											if (!isMissingNow(firstMissing)) {
-												fail(`input_changed:seal_chain:absence_present:${firstMissing}`);
-												continue;
-											}
-											checkedNames.add(firstMissing);
-										}
+										if (!ensureMissingChecked(firstMissing, false)) continue;
 										const targetLabel = `absence(${logical})->${target}`;
 										const mayHaveSymlink = observe(target, "binding", true, targetLabel);
 										const dirInfo = lookedUp.get(target);
@@ -989,14 +954,7 @@ export function bindExecutionDomainProof(
 								continue;
 							}
 							const mayHaveSymlink = observe(target, strength, admitLeaf, targetLabel);
-							const needsResolve =
-								(noFollowLeaf ? Boolean(lookedUp.get(path.dirname(target))?.hasSymlink) : mayHaveSymlink) ||
-								/(?:^|\/)\.\.?(?:\/|$)/.test(target) ||
-								target.includes("//");
-							const resolveCurrent = () =>
-								noFollowLeaf
-									? path.resolve(path.join(realpathSync.native(path.dirname(target)), path.basename(target)))
-									: realpathSync.native(target);
+							const needsResolve = noFollowLeaf ? Boolean(lookedUp.get(path.dirname(target))?.hasSymlink) : mayHaveSymlink;
 							let symlinkResolved = true;
 							const hasObjProof = objProof?.kind === "object";
 							if (hasObjProof) {
@@ -1012,18 +970,18 @@ export function bindExecutionDomainProof(
 								const parentPath = path.dirname(target);
 								const parentProof = capturedProofs.get(parentPath);
 								if (parentProof?.kind === "object")
-									verifyExactChain(parentPath, parentProof.chain, "binding", target, false);
+									verifyExactChain(parentPath, parentProof.chain, target);
 							}
 							// Preserve symlink lookup ancestors as well as the resolved object's ancestors.
 							if (needsResolve && !(hasObjProof && objProof.resolvedPath && objProof.resolvedChain)) {
 								try {
-									const resolved = resolveCurrent();
+									const resolved = resolveEndpointPath(target, noFollowLeaf);
 									if (resolved !== target) {
 										observe(resolved, strength, admitLeaf, targetLabel);
 										if (!hasObjProof) {
-											const resolvedProof = capturedProofs?.get(path.resolve(resolved));
+											const resolvedProof = capturedProofs?.get(resolved);
 											if (resolvedProof?.kind === "object")
-												verifyExactChain(path.resolve(resolved), resolvedProof.chain, strength, target, true);
+												verifyExactChain(resolved, resolvedProof.chain, target);
 										}
 									}
 								} catch (error) {
