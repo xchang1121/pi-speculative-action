@@ -126,6 +126,7 @@ import {
 	isNormalizedAbsolutePosix,
 	containsFilesystemPath as pathContains,
 	relativeFilesystemPath,
+	runDetachedBackground,
 	sha256Digest,
 	slash,
 	speculativeTempDir,
@@ -1872,8 +1873,16 @@ export class LinuxProcessReuseBackend {
 				readonly lease: ComputationLease;
 				readonly reservation?: ProcessReservation;
 				readonly releaseRunningLease: () => void;
+				demanded?: boolean;
+			};
+			type ExitedActorChild = {
+				readonly child: ActorChildRecord;
+				readonly snap: TraceTail;
+				readonly platformFingerprint: string;
+				sealing?: Promise<void>;
 			};
 			const activeChildren: ActorChildRecord[] = [];
+			const exitedChildren: ExitedActorChild[] = [];
 			const childClosures: Promise<void>[] = [];
 			let commandExited = false;
 			const sealedNativeChildren: Array<{ readonly pid: number; readonly sealed: SealedChildSummary; readonly evidence: DynamicDependencyCertificate }> = [];
@@ -2054,8 +2063,26 @@ export class LinuxProcessReuseBackend {
 				}
 			};
 			const resolvedPlatform = () => prototype?.platformFingerprint ?? this.resolvePlatformFingerprint();
+			const sealExitedChild = (entry: ExitedActorChild): Promise<void> => {
+				if (!entry.sealing) {
+					const task = runDetachedBackground(() =>
+						runDetachedPublication(async () => {
+							try {
+								await closeActorChild(entry.child, entry.snap, entry.platformFingerprint);
+							} catch {
+								/* Aborted or disposed during on-demand child sealing; reservation withdrawn below. */
+							} finally {
+								if (publishSignal.aborted) this.handoffs.withdraw(entry.child.reservation?.work);
+							}
+						}),
+					);
+					entry.sealing = task;
+					childClosures.push(task);
+				}
+				return entry.sealing;
+			};
 			const childExitDriver = createEventDriver(async () => {
-				if (commandExited || !activeChildren.length || publishSignal.aborted) return;
+				if (commandExited || publishSignal.aborted || !activeChildren.some((child) => child.demanded)) return;
 				const snap = await trace.read().catch(() => undefined);
 				if (!snap || commandExited || publishSignal.aborted) return;
 				const readyPlatform = await resolvedPlatform();
@@ -2065,13 +2092,23 @@ export class LinuxProcessReuseBackend {
 					if (terminal?.name !== "terminated" || terminal.result === undefined) continue;
 					activeChildren.splice(i, 1);
 					child.releaseRunningLease();
-					if (child.reservation && (terminal.result & 127) === 0 && !replayed.has(child.source.pid))
+					const entry: ExitedActorChild = { child, snap, platformFingerprint: readyPlatform };
+					exitedChildren.push(entry);
+					if (child.reservation && (terminal.result & 127) === 0 && !replayed.has(child.source.pid)) {
 						this.handoffs.delivered(child.reservation.work);
-					childClosures.push(closeActorChild(child, snap, readyPlatform));
+						this.handoffs.observeRunning(child.reservation.weakKey, child.reservation.work, () => {
+							void sealExitedChild(entry);
+							return Promise.resolve(true);
+						});
+						if (child.demanded || child.lease.activeConsumers > 0 || child.lease.isBoosted) void sealExitedChild(entry);
+					} else {
+						this.handoffs.withdraw(child.reservation?.work);
+					}
 				}
 			});
 			const stopActorChildNotify = recording.onTrace(() => {
-				if (!commandExited && activeChildren.length && !publishSignal.aborted) childExitDriver.trigger();
+				if (!commandExited && !publishSignal.aborted && activeChildren.some((child) => child.demanded))
+					childExitDriver.trigger();
 			});
 			lifetime.defer(() => {
 				stopActorChildNotify();
@@ -2080,6 +2117,8 @@ export class LinuxProcessReuseBackend {
 					child.releaseRunningLease();
 					this.handoffs.withdraw(child.reservation?.work);
 				}
+				for (const entry of exitedChildren.splice(0))
+					if (!entry.sealing) this.handoffs.withdraw(entry.child.reservation?.work);
 			});
 			const spawn = (held: boolean) => {
 				started = true;
@@ -2116,14 +2155,22 @@ export class LinuxProcessReuseBackend {
 							if (work) reservation = { weakKey, commandKey, work };
 						}
 					}
-					activeChildren.push({
+					const recordEntry: ActorChildRecord = {
 						source: child,
 						startedAt: performance.now(),
 						since: proof.version(),
 						lease: childLease,
 						reservation,
 						releaseRunningLease: childLease.retain({ signal: publishSignal }),
-					});
+					};
+					if (reservation) {
+						this.handoffs.observeRunning(reservation.weakKey, reservation.work, () => {
+							recordEntry.demanded = true;
+							if (!commandExited && !publishSignal.aborted) childExitDriver.trigger();
+							return Promise.resolve(true);
+						});
+					}
+					activeChildren.push(recordEntry);
 				} : undefined;
 				const runHeldDecision = async (held: HeldExecProcess, preBarrier: boolean): Promise<HeldExecDecision> => {
 					if (root.skip(held.pid)) return { kind: "continue" };
@@ -2201,12 +2248,14 @@ export class LinuxProcessReuseBackend {
 				childExitDriver.clear();
 				const yieldIdle = () => waitForForegroundIdle(publishSignal, this.publicationDemand.signal);
 				await yieldIdle();
-				if (publishSignal.aborted || (!activeChildren.length && !childClosures.length && !canAdopt && !files)) {
+				if (publishSignal.aborted || (!activeChildren.length && !exitedChildren.length && !childClosures.length && !canAdopt && !files)) {
 					this.handoffs.withdraw(rootInterval?.reservation?.work);
 					for (const child of activeChildren.splice(0)) {
 						child.releaseRunningLease();
 						this.handoffs.withdraw(child.reservation?.work);
 					}
+					for (const entry of exitedChildren.splice(0))
+						if (!entry.sealing) this.handoffs.withdraw(entry.child.reservation?.work);
 					return;
 				}
 				const platformFingerprint = await resolvedPlatform();
@@ -2218,17 +2267,27 @@ export class LinuxProcessReuseBackend {
 						view, sourceRoot: options.sourceRoot, deniedPaths, files, signal: publishSignal, backing: rootWatch.facts,
 					});
 					try {
-						const remaining = activeChildren.splice(0);
-						for (const child of remaining) {
+						const pendingBatch: Array<{ readonly child: ActorChildRecord; readonly snap: TraceTail; readonly platform: string; readonly entry?: ExitedActorChild }> = [];
+						for (const entry of exitedChildren.splice(0)) {
+							if (entry.sealing) continue;
+							pendingBatch.push({ child: entry.child, snap: entry.snap, platform: entry.platformFingerprint, entry });
+						}
+						for (const child of activeChildren.splice(0)) {
 							child.releaseRunningLease();
 							const terminal = snapshotTrace.byPid.get(child.source.pid)?.at(-1);
 							if (child.reservation && terminal?.name === "terminated" && terminal.result !== undefined && (terminal.result & 127) === 0 && !replayed.has(child.source.pid))
 								this.handoffs.delivered(child.reservation.work);
+							pendingBatch.push({ child, snap: snapshotTrace, platform: platformFingerprint });
 						}
-						if (remaining.length && !publishSignal.aborted) {
+						if (pendingBatch.length && !publishSignal.aborted) {
 							await mapFilesystem(
-								remaining,
-								(child) => closeActorChild(child, snapshotTrace, platformFingerprint, { view, hostFacts }),
+								pendingBatch,
+								(item) => {
+									if (item.entry?.sealing) return item.entry.sealing;
+									const p = closeActorChild(item.child, item.snap, item.platform, { view, hostFacts });
+									if (item.entry) item.entry.sealing = p;
+									return p;
+								},
 								publishSignal,
 							);
 						}
@@ -7745,7 +7804,7 @@ async function privateCommits(
 			changes: [] as SandboxWorkspaceChange[],
 			before: new Map<string, DynamicDependency | undefined>(),
 			hostBefore: new Set<string>(),
-			proof: { kind: "incomplete" as const, reason: "external_effects:incomplete" },
+			proof: { kind: "incomplete" as const, reason: "external_effects:snapshot_limit" },
 		};
 	}
 	const { snapshot } = after.versions;

@@ -348,6 +348,30 @@ test.skipIf(process.platform !== "linux")("native Actor children feed later Bash
 	expect(fixture.backend.actorMetrics().hits).toBe(second.hits);
 });
 
+linux("exited Actor children seal on demand only when a peer demands them before the outer command finishes", { timeout: 60000 }, async () => {
+	await using b = await openBench("pi-actor-demand-", {
+		config: { processReuse: { environmentMode: "allowlist", environmentKeys: ["PATH", "LANG", "HOME"], replayAcceptedTaints: [...BASE_TAINTS] } },
+	}, {});
+	await b.fixture.write("source.txt", "demand\n");
+	await b.fixture.read("source.txt");
+	await b.fixture.prepare();
+	await b.host.start();
+	let actorFinished = false;
+	const actorDone = b.run("cat source.txt && sleep 1.2 && printf END").finally(() => { actorFinished = true; });
+	await new Promise((resolve) => setTimeout(resolve, 250));
+	// Undemanded Actor children must not seal eagerly during foreground execution.
+	expect(b.fixture.backend.actorMetrics().published).toBe(0);
+	// A concurrent speculative peer demanding the same child triggers on-demand sealing before the outer Actor command exits.
+	await b.host.preview("bash", { command: "cat source.txt; printf SPEC" });
+	const deadline = Date.now() + 5000;
+	while (Date.now() < deadline && b.fixture.backend.actorMetrics().published === 0)
+		await new Promise((resolve) => setTimeout(resolve, 25));
+	expect(b.fixture.backend.actorMetrics().published, b.fixture.backend.actorMetrics().lastError).toBeGreaterThan(0);
+	expect(actorFinished).toBe(false);
+	expect(await actorDone).toBe("demand\nEND");
+	expect(b.fixture.backend.metrics().hits, b.fixture.backend.metrics().lastError).toBeGreaterThan(0);
+});
+
 linux("uses the actual held process signal state for both publication and reuse", async () => {
 	await using b = await openBench("pi-held-context-", {
 		config: { processReuse: { replayAcceptedTaints: [...BASE_TAINTS] } },
