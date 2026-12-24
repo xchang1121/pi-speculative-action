@@ -25,12 +25,13 @@ import path from "node:path";
 import { getSystemErrorName } from "node:util";
 import { nativeBuildDefinitions, speculativeConfig } from "./config-schema.ts";
 import {
+	EffectCommitFailure,
 	effectCommitFailure,
 	isPoisonedEffectCommit,
 	snapshotExecutionScope,
 	type ExecutionScope,
 } from "./execution-world.ts";
-import { immutableSnapshot, isSafeCount, sha256Digest } from "./primitives.ts";
+import { errorMessage, immutableSnapshot, isSafeCount, sha256Digest } from "./primitives.ts";
 const PI_CHANGE_QUERY_VERSION = 1;
 const PI_CHANGE_QUERY_BINDING = 2;
 const PI_CHANGE_QUERY_NON_ATIME = 4;
@@ -1663,17 +1664,31 @@ export class LinuxHeldExecBoundary {
 			if (!(await decision.validate())) return void socket.end("C\n");
 			active.signal.throwIfAborted();
 			// This grant owns the observed snapshot. Later source changes cannot alter the staged bytes.
-			// From this point a lost ACK may mean the peer has already armed its exit stub.
-			prepared = true;
+			// Commit effects before arming the tracee's exit stub ("G") so a proven-recoverable pre-write
+			// conflict (e.g. concurrent sibling mutation) cleanly falls back to native execution ("C").
 			if (decision.commit) {
+				try {
+					await decision.commit();
+				} catch (error) {
+					if (error instanceof EffectCommitFailure && error.disposition === "recoverable") throw error;
+					prepared = true;
+					// Effects may have mutated the workspace: arm the tracee's exit(125) stub before "F" so it never runs natively.
+					try {
+						await writeProcessChannel(socket, Buffer.from("G\n"));
+						await readLine(socket);
+					} catch {
+						/* Connection loss still leaves active.failure poisoned below. */
+					}
+					throw error;
+				}
+				prepared = true;
+				committedAt = performance.now();
 				await writeProcessChannel(socket, Buffer.from("G\n"));
 				if ((await readLine(socket)) !== "A") throw new Error("held-exec adoption was not acknowledged");
-				active.signal.throwIfAborted();
-				await decision.commit();
-				committedAt = performance.now();
 				await writeProcessChannel(socket, Buffer.from("R\n"));
 				if ((await readLine(socket)) !== "D") throw new Error("held-exec adoption completion is unknown");
 			} else {
+				prepared = true;
 				await writeProcessChannel(socket, Buffer.from("X\n"));
 				if ((await readLine(socket)) !== "D") throw new Error("held-exec adoption completion is unknown");
 				committedAt = performance.now();
@@ -1692,7 +1707,7 @@ export class LinuxHeldExecBoundary {
 			if (active && (prepared || isPoisonedEffectCommit(error))) {
 				// The logical call, not just the held child, owns an irreversible handoff.
 				active.failure ??= effectCommitFailure(
-					new Error("held-exec handoff failed", { cause: error }),
+					new Error(`held-exec handoff failed: ${errorMessage(error)}`, { cause: error }),
 					"poisoned",
 				);
 			}

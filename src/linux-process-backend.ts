@@ -676,6 +676,19 @@ function registerSessionWriter(session: ActiveSession, writer: SessionWriter): v
 		list.push(writer);
 	}
 }
+function unregisterSessionWriter(session: ActiveSession, writer: SessionWriter): void {
+	session.writers.delete(writer);
+	const ownIdx = session.task.ownWriters.lastIndexOf(writer);
+	if (ownIdx >= 0) session.task.ownWriters.splice(ownIdx, 1);
+	if (writer.pid !== undefined) {
+		const list = session.writersByPid.get(writer.pid);
+		if (list) {
+			const idx = list.lastIndexOf(writer);
+			if (idx >= 0) list.splice(idx, 1);
+			if (!list.length) session.writersByPid.delete(writer.pid);
+		}
+	}
+}
 function resolveGitExternalRoot(sourceRoot: string): string | undefined {
 	const candidate = path.join(sourceRoot, ".git");
 	try {
@@ -3478,7 +3491,6 @@ export class LinuxProcessReuseBackend {
 								evidence: certificate.dependencyCertificate,
 								external, written, workspaceWrites, trace: { kind: "settled", writes },
 							};
-							this.trackReplayedCommandConsumer(commandKey, session.task);
 							registerSessionWriter(session, writer);
 							await replay
 								.commitEffects(destinations)
@@ -3486,9 +3498,9 @@ export class LinuxProcessReuseBackend {
 									() => acquired.settle?.(true),
 									(error) => {
 										writer.evidence = undefined;
-										acquired.settle?.(
-											!(error instanceof EffectCommitFailure && error.disposition === "recoverable"),
-										);
+										const recoverable = error instanceof EffectCommitFailure && error.disposition === "recoverable";
+										if (recoverable) unregisterSessionWriter(session, writer);
+										acquired.settle?.(!recoverable);
 										throw error;
 									},
 								)
@@ -3521,6 +3533,7 @@ export class LinuxProcessReuseBackend {
 									}
 									ownershipSettled.resolve();
 								});
+							this.trackReplayedCommandConsumer(commandKey, session.task);
 							this.recordHit(session.task, acquired, replay.observedMs, !!outlet);
 							recordProcessDependency(session.task, computation, domain?.pid);
 						};
