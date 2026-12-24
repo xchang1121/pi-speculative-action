@@ -1279,10 +1279,7 @@ export interface TraceTail extends AsyncDisposable {
 	readonly version: number;
 	readonly writes: readonly TracedWrite[];
 	readonly unsafe: boolean;
-	readonly blockingTaints?: ReadonlySet<ProvenanceTaint>;
-	readonly blockingUnsupportedSyscall?: string;
-	readonly blockingIpcDetail?: string;
-	readonly blockingIncompleteDetail?: string;
+	readonly blockingTaints?: ReadonlyMap<ProvenanceTaint, string>;
 	readonly lockConflicts?: ReadonlyMap<string, LiveLockConflict>;
 	readonly liveStats?: ReadonlyMap<string, LiveStatObservation>;
 	readonly liveStatsByPath?: ReadonlyMap<string, ReadonlySet<string>>;
@@ -1589,10 +1586,11 @@ export function traceTail(
 	const names = new FileBindings();
 	const members = new Set<number>();
 	const pending = new Set<BinaryRecord>();
-	const blockingTaints = new Set<ProvenanceTaint>();
-	let blockingUnsupportedSyscall: string | undefined;
-	let blockingIpcDetail: string | undefined;
-	let blockingIncompleteDetail: string | undefined;
+	const blockingTaints = new Map<ProvenanceTaint, string>();
+	const addBlockingTaint = (record: BinaryRecord, taint: ProvenanceTaint, detail: string, onTail = true) => {
+		if (onTail && !blockingTaints.has(taint)) blockingTaints.set(taint, detail);
+		record.blockingTaint ??= [taint, detail];
+	};
 	const lockConflicts = new Map<string, LiveLockConflict>();
 	const liveEphemeralStates = new Map<string, "absent" | "file" | "dir">();
 	const liveEphemeralObjects = new Set<string>();
@@ -1722,11 +1720,8 @@ export function traceTail(
 			} else {
 				unsafe = true;
 				record.unsafeRecord = true;
-				if (targetStarted) {
-					blockingTaints.add("trace_incomplete");
-					blockingIncompleteDetail ??= `chdir_unproven:${record.name}`;
-					record.blockingTaint ??= ["trace_incomplete", `trace_incomplete:probe:chdir_unproven:${record.name}`];
-				}
+				if (targetStarted)
+					addBlockingTaint(record, "trace_incomplete", `trace_incomplete:probe:chdir_unproven:${record.name}`);
 			}
 		}
 		if (ok) {
@@ -1810,11 +1805,7 @@ export function traceTail(
 		}
 		if (record.name === "image") targetStarted = true;
 		if (targetStarted && !(record.result !== undefined && [-512, -513, -514, -516].includes(record.result))) {
-			if (record.incomplete) {
-				blockingTaints.add("trace_incomplete");
-				blockingIncompleteDetail ??= record.incomplete;
-				record.blockingTaint ??= ["trace_incomplete", `trace_incomplete:probe:${record.incomplete}`];
-			}
+			if (record.incomplete) addBlockingTaint(record, "trace_incomplete", `trace_incomplete:probe:${record.incomplete}`);
 			const unsupportedTrigger =
 				record.unsupported
 					? (record.unsupported.name ?? "unsupported")
@@ -1831,16 +1822,9 @@ export function traceTail(
 										)
 									? `fs_semantics:${record.name}:${record.result}`
 									: undefined;
-			if (unsupportedTrigger) {
-				blockingTaints.add("unsupported_syscall");
-				blockingUnsupportedSyscall ??= unsupportedTrigger;
-				record.blockingTaint ??= ["unsupported_syscall", `unsupported_syscall:${unsupportedTrigger}`];
-			}
-			if (ipcCalls.has(record.name)) {
-				blockingTaints.add("ipc");
-				blockingIpcDetail ??= record.name;
-				record.blockingTaint ??= ["ipc", `ipc:${record.name}`];
-			}
+			if (unsupportedTrigger)
+				addBlockingTaint(record, "unsupported_syscall", `unsupported_syscall:${unsupportedTrigger}`);
+			if (ipcCalls.has(record.name)) addBlockingTaint(record, "ipc", `ipc:${record.name}`);
 			const lockFailure = evaluateAdvisoryLockFailure(
 				record,
 				ok,
@@ -1849,15 +1833,12 @@ export function traceTail(
 				names.created,
 			);
 			if (lockFailure) {
-				if (lockFailure.kind === "fatal") {
-					blockingTaints.add("ipc");
-					blockingIpcDetail ??= lockFailure.detail;
-				} else if (!lockConflicts.has(lockFailure.target)) {
+				if (lockFailure.kind === "conflict" && !lockConflicts.has(lockFailure.target)) {
 					lockConflicts.set(lockFailure.target, {
 						path: lockFailure.target, syscall: record.name, result: lockFailure.result, order: record.order, at: record.at,
 					});
 				}
-				record.blockingTaint ??= ["ipc", `ipc:${lockFailure.detail}`];
+				addBlockingTaint(record, "ipc", `ipc:${lockFailure.detail}`, lockFailure.kind === "fatal");
 			}
 			if (ok && record.name === "socket" && record.args[0] === 16n) {
 				const ep = endpoint(record.file);
@@ -1870,8 +1851,7 @@ export function traceTail(
 					record.addressFamily !== undefined && record.addressFamily !== 1) ||
 					record.name === "listen" || record.name === "accept" || record.name === "accept4")
 			) {
-				blockingTaints.add("network");
-				record.blockingTaint ??= ["network", "network"];
+				addBlockingTaint(record, "network", "network");
 			}
 			if (ok && isStat(record.name) && record.stat && record.paths?.length === 1) {
 				const target = record.paths[0]!;
@@ -1951,15 +1931,6 @@ export function traceTail(
 		},
 		writes,
 		blockingTaints,
-		get blockingUnsupportedSyscall() {
-			return blockingUnsupportedSyscall;
-		},
-		get blockingIpcDetail() {
-			return blockingIpcDetail;
-		},
-		get blockingIncompleteDetail() {
-			return blockingIncompleteDetail;
-		},
 		lockConflicts,
 		liveStats,
 		liveStatsByPath,

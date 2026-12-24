@@ -1080,15 +1080,53 @@ struct filename {
   const char *name;
   const char *uptr;
 } __attribute__((preserve_access_index));
-SEC("fentry/putname")
-int execution_filename(unsigned long long *context) {
+static __always_inline struct metadata_call *active_metadata_call(
+    __u64 *out_owner, struct pi_domain_state **out_state, int check_task, int exec_fallback) {
   __u64 owner = 0;
   struct pi_domain_state *state = metadata_state(&owner);
   if (!state)
     return 0;
   __u32 pid = (__u32)metadata_task(state);
   struct metadata_call *call = bpf_map_lookup_elem(&metadata_calls, &pid);
-  if (!call || call->owner != owner || call->task != (__u64)bpf_get_current_task_btf())
+  if (!call && exec_fallback) {
+    __u64 task_key = (__u64)bpf_get_current_task_btf();
+    __u32 *prior = bpf_map_lookup_elem(&exec_tids, &task_key);
+    if (prior)
+      call = bpf_map_lookup_elem(&metadata_calls, prior);
+  }
+  if (!call || call->owner != owner ||
+      (check_task && call->task != (__u64)bpf_get_current_task_btf()))
+    return 0;
+  *out_owner = owner;
+  *out_state = state;
+  return call;
+}
+static __always_inline void finish_d_path_event(struct pi_domain_event *event,
+                                                struct pi_domain_state *state,
+                                                struct path *path, unsigned head_size) {
+  long n = bpf_d_path(path, (char *)event->bytes + head_size, sizeof(event->bytes) - head_size);
+  if (n < 0)
+    event->error = n;
+  else
+    event->size = head_size + n;
+  metadata_emit(event, state);
+}
+static __always_inline void close_abandoned_call(__u64 owner, __u32 key, __u64 expected_task,
+                                                 struct pi_domain_state *state) {
+  struct metadata_call *call = bpf_map_lookup_elem(&metadata_calls, &key);
+  if (call && call->owner == owner && (!expected_task || call->task == expected_task)) {
+    struct pi_domain_event *event = metadata_begin(owner, call->id, 9, state);
+    if (event)
+      metadata_emit(event, state);
+    bpf_map_delete_elem(&metadata_calls, &key);
+  }
+}
+SEC("fentry/putname")
+int execution_filename(unsigned long long *context) {
+  __u64 owner = 0;
+  struct pi_domain_state *state = 0;
+  struct metadata_call *call = active_metadata_call(&owner, &state, 1, 0);
+  if (!call)
     return 0;
   struct filename *file = (void *)context[0];
   unsigned long user = (unsigned long)BPF_CORE_READ(file, uptr);
@@ -1333,13 +1371,9 @@ static int metadata_enter(struct pt_regs *registers, unsigned secure) {
 /* Classify the address the kernel accepted, after copying it from the caller. */
 static __always_inline int emit_socket_address(unsigned long long *context, unsigned long expected_nr) {
   __u64 owner = 0;
-  struct pi_domain_state *state = metadata_state(&owner);
-  if (!state)
-    return 0;
-  __u32 pid = (__u32)metadata_task(state);
-  struct metadata_call *call = bpf_map_lookup_elem(&metadata_calls, &pid);
-  if (!call || call->owner != owner || call->number != expected_nr ||
-      call->task != (__u64)bpf_get_current_task_btf())
+  struct pi_domain_state *state = 0;
+  struct metadata_call *call = active_metadata_call(&owner, &state, 1, 0);
+  if (!call || call->number != expected_nr)
     return 0;
   struct pi_domain_event *event = metadata_begin(owner, call->id, PI_UNIX_ADDRESS, state);
   if (event) {
@@ -1559,22 +1593,13 @@ int metadata_return(struct bpf_raw_tracepoint_args *context) {
 SEC("fentry/security_inode_getattr")
 int metadata_descriptor(unsigned long long *context) {
   __u64 owner = 0;
-  struct pi_domain_state *state = metadata_state(&owner);
-  if (!state)
-    return 0;
-  __u32 pid = (__u32)metadata_task(state);
-  struct metadata_call *call = bpf_map_lookup_elem(&metadata_calls, &pid);
-  if (!call || call->owner != owner || !metadata_number(call->number))
+  struct pi_domain_state *state = 0;
+  struct metadata_call *call = active_metadata_call(&owner, &state, 0, 0);
+  if (!call || !metadata_number(call->number))
     return 0;
   struct pi_domain_event *event = metadata_begin(owner, call->id, 7, state);
-  if (!event)
-    return 0;
-  long length = bpf_d_path((struct path *)context[0], (char *)event->bytes, sizeof(event->bytes));
-  if (length < 0)
-    event->error = length;
-  else
-    event->size = length;
-  metadata_emit(event, state);
+  if (event)
+    finish_d_path_event(event, state, (struct path *)context[0], 0);
   return 0;
 }
 SEC("fentry/security_file_open")
@@ -1588,29 +1613,15 @@ int execution_open(unsigned long long *context) {
     revoke_owned_inode(inode, open_owner);
   }
   __u64 owner = 0;
-  struct pi_domain_state *state = metadata_state(&owner);
-  if (!state)
-    return 0;
-  __u32 pid = (__u32)metadata_task(state);
-  struct metadata_call *call = bpf_map_lookup_elem(&metadata_calls, &pid);
-  if (!call) {
-    __u64 task_key = (__u64)bpf_get_current_task_btf();
-    __u32 *prior = bpf_map_lookup_elem(&exec_tids, &task_key);
-    if (prior)
-      call = bpf_map_lookup_elem(&metadata_calls, prior);
-  }
-  if (!call || call->owner != owner)
+  struct pi_domain_state *state = 0;
+  struct metadata_call *call = active_metadata_call(&owner, &state, 0, 1);
+  if (!call)
     return 0;
   struct pi_domain_event *event = metadata_begin(owner, call->id, PI_OPEN_FILE, state);
   if (event) {
     struct pi_event_file head = event_file(file);
     __builtin_memcpy(event->bytes, &head, sizeof(head));
-    long n = bpf_d_path(&file->f_path, (char *)event->bytes + sizeof(head), sizeof(event->bytes) - sizeof(head));
-    if (n < 0)
-      event->error = n;
-    else
-      event->size = sizeof(head) + n;
-    metadata_emit(event, state);
+    finish_d_path_event(event, state, &file->f_path, sizeof(head));
   }
   return 0;
 }
@@ -1690,15 +1701,8 @@ int metadata_exec(struct bpf_raw_tracepoint_args *context) {
   }
   /* de_thread transfers the leader's TID to this task. Its old key never gets
    * a sys_exit; the successful image installation closes that call instead. */
-  if (previous != current_tid) {
-    struct metadata_call *call = bpf_map_lookup_elem(&metadata_calls, &previous);
-    if (call && call->owner == owner && call->task == task_key) {
-      struct pi_domain_event *end = metadata_begin(owner, call->id, 9, state);
-      if (end)
-        metadata_emit(end, state);
-      bpf_map_delete_elem(&metadata_calls, &previous);
-    }
-  }
+  if (previous != current_tid)
+    close_abandoned_call(owner, previous, task_key, state);
   return 0;
 }
 SEC("raw_tp/sched_process_exit") int metadata_exit(void *context) {
@@ -1717,14 +1721,7 @@ SEC("raw_tp/sched_process_exit") int metadata_exit(void *context) {
       exit->size = sizeof(code);
       metadata_emit(exit, state);
     }
-    __u32 pid = (__u32)metadata_task(state);
-    struct metadata_call *call = bpf_map_lookup_elem(&metadata_calls, &pid);
-    if (call && call->owner == owner) {
-      struct pi_domain_event *event = metadata_begin(owner, call->id, 9, state);
-      if (event)
-        metadata_emit(event, state);
-      bpf_map_delete_elem(&metadata_calls, &pid);
-    }
+    close_abandoned_call(owner, (__u32)metadata_task(state), 0, state);
   }
   return 0;
 }
@@ -1799,30 +1796,26 @@ static __always_inline struct pi_object_version *stored_version(struct pi_domain
   __u32 bucket = key.first;
   return bpf_map_lookup_elem(&overflow_versions, &bucket);
 }
-static __always_inline struct pi_object_version *write_version(struct pi_domain_record *key, __u64 memfd_device) {
-  struct pi_object_version empty = {};
-  if ((key->type & 0xfULL) == 4ULL) {
-    struct pi_object_version *object = bpf_map_lookup_elem(&entry_versions, key);
-    if (!object) {
-      bpf_map_update_elem(&entry_versions, key, &empty, BPF_NOEXIST);
-      object = bpf_map_lookup_elem(&entry_versions, key);
-    }
-    if (object) return object;
-  } else if (key->type != 1) {
-    struct pi_object_version *object = bpf_map_lookup_elem(&mount_versions, key);
-    if (!object) {
-      bpf_map_update_elem(&mount_versions, key, &empty, BPF_NOEXIST);
-      object = bpf_map_lookup_elem(&mount_versions, key);
-    }
-    if (object) return object;
-  } else if (key->first != memfd_device) {
-    struct pi_object_version *object = bpf_map_lookup_elem(&versions, key);
-    if (!object) {
-      bpf_map_update_elem(&versions, key, &empty, BPF_NOEXIST);
-      object = bpf_map_lookup_elem(&versions, key);
-    }
-    if (object) return object;
+static __always_inline struct pi_object_version *lookup_or_init_version(
+    void *map, struct pi_domain_record *key) {
+  struct pi_object_version *object = bpf_map_lookup_elem(map, key);
+  if (!object) {
+    struct pi_object_version empty = {};
+    bpf_map_update_elem(map, key, &empty, BPF_NOEXIST);
+    object = bpf_map_lookup_elem(map, key);
   }
+  return object;
+}
+static __always_inline struct pi_object_version *write_version(struct pi_domain_record *key, __u64 memfd_device) {
+  struct pi_object_version *object = 0;
+  if ((key->type & 0xfULL) == 4ULL)
+    object = lookup_or_init_version(&entry_versions, key);
+  else if (key->type != 1)
+    object = lookup_or_init_version(&mount_versions, key);
+  else if (key->first != memfd_device)
+    object = lookup_or_init_version(&versions, key);
+  if (object)
+    return object;
   __u32 bucket = version_bucket(*key, memfd_device);
   *key = (struct pi_domain_record){0, bucket, 1};
   return bpf_map_lookup_elem(&overflow_versions, &bucket);
@@ -2118,23 +2111,34 @@ static __noinline void entry_watch(struct inode *dir, struct dentry *dentry) {
                                  BPF_CORE_READ(dir, i_ino)};
   changed(key, 0, 0);
 }
+static __always_inline int watch_dir_entry(struct inode *dir, struct dentry *dentry,
+                                           unsigned dentry_uncertain) {
+  inode_watch(dir, 0);
+  entry_watch(dir, dentry);
+  return watch(dentry, dentry_uncertain);
+}
+static __always_inline int watch_rename_pair(struct inode *old_dir, struct dentry *old_dentry,
+                                             struct inode *new_dir, struct dentry *new_dentry) {
+  watch_dir_entry(old_dir, old_dentry, 32 | 8);
+  return watch_dir_entry(new_dir, new_dentry, 8);
+}
+static __always_inline int watch_link_pair(struct dentry *old_dentry, struct inode *new_dir,
+                                           struct dentry *new_dentry) {
+  watch(old_dentry, 32);
+  entry_watch(new_dir, new_dentry);
+  return inode_watch(new_dir, 0);
+}
 SEC("kprobe") int entries_watch(struct pt_regs *args) {
   struct path *dir = (void *)BPF_CORE_READ(args, di);
-  struct dentry *dentry = (void *)BPF_CORE_READ(args, si);
-  path_watch(dir);
-  entry_watch(dir ? BPF_CORE_READ(dir, dentry, d_inode) : 0, dentry);
-  return watch(dentry, 8);
+  return watch_dir_entry(dir ? BPF_CORE_READ(dir, dentry, d_inode) : 0,
+                         (void *)BPF_CORE_READ(args, si), 8);
 }
 static __always_inline struct pi_domain_event *begin_target_event(struct pi_domain_state **out_state,
                                                                  int filter) {
   __u64 owner = 0;
-  struct pi_domain_state *state = metadata_state(&owner);
-  if (!state)
-    return 0;
-  __u32 pid = (__u32)metadata_task(state);
-  struct metadata_call *call = bpf_map_lookup_elem(&metadata_calls, &pid);
-  if (!call || call->owner != owner || call->task != (__u64)bpf_get_current_task_btf() ||
-      call->resolved)
+  struct pi_domain_state *state = 0;
+  struct metadata_call *call = active_metadata_call(&owner, &state, 1, 0);
+  if (!call || call->resolved)
     return 0;
   if (filter == 1 && (call->number == __NR_open || call->number == __NR_openat ||
                       call->number == __NR_openat2 || call->number == __NR_creat))
@@ -2163,12 +2167,11 @@ static __always_inline void emit_target_path(struct path *path) {
     return;
   struct pi_event_file head = event_inode(BPF_CORE_READ(path, dentry, d_inode));
   __builtin_memcpy(event->bytes, &head, sizeof(head));
-  long n = bpf_d_path(path, (char *)event->bytes + sizeof(head), sizeof(event->bytes) - sizeof(head));
-  if (n < 0)
-    event->error = n;
-  else
-    event->size = sizeof(head) + n;
-  metadata_emit(event, state);
+  finish_d_path_event(event, state, path, sizeof(head));
+}
+static __always_inline int watch_attr_dentry(struct dentry *dentry) {
+  emit_target_inode(BPF_CORE_READ(dentry, d_inode), 1);
+  return watch(dentry, 8);
 }
 SEC("fentry/security_path_truncate")
 int path_truncate(unsigned long long *args) {
@@ -2176,14 +2179,10 @@ int path_truncate(unsigned long long *args) {
   return path_watch((void *)args[0]);
 }
 SEC("fentry/security_path_chmod") int path_chmod(unsigned long long *args) {
-  struct dentry *dentry = BPF_CORE_READ((struct path *)args[0], dentry);
-  emit_target_inode(BPF_CORE_READ(dentry, d_inode), 1);
-  return watch(dentry, 8);
+  return watch_attr_dentry(BPF_CORE_READ((struct path *)args[0], dentry));
 }
 SEC("fentry/security_path_chown") int path_chown(unsigned long long *args) {
-  struct dentry *dentry = BPF_CORE_READ((struct path *)args[0], dentry);
-  emit_target_inode(BPF_CORE_READ(dentry, d_inode), 1);
-  return watch(dentry, 8);
+  return watch_attr_dentry(BPF_CORE_READ((struct path *)args[0], dentry));
 }
 SEC("fexit/filename_lookup") int lookup_target(unsigned long long *args) {
   __u64 result = 0;
@@ -2195,55 +2194,27 @@ SEC("fexit/filename_lookup") int lookup_target(unsigned long long *args) {
 }
 /* Imported names may predate observation and already have a mapped writer. */
 SEC("fentry/security_path_rename") int path_rename(unsigned long long *args) {
-  struct path *old_dir = (void *)args[0];
-  struct dentry *old_dentry = (void *)args[1];
-  struct path *new_dir = (void *)args[2];
-  struct dentry *new_dentry = (void *)args[3];
-  path_watch(old_dir);
-  entry_watch(old_dir ? BPF_CORE_READ(old_dir, dentry, d_inode) : 0, old_dentry);
-  watch(old_dentry, 32 | 8);
-  path_watch(new_dir);
-  entry_watch(new_dir ? BPF_CORE_READ(new_dir, dentry, d_inode) : 0, new_dentry);
-  return watch(new_dentry, 8);
+  struct path *old_dir = (void *)args[0], *new_dir = (void *)args[2];
+  return watch_rename_pair(old_dir ? BPF_CORE_READ(old_dir, dentry, d_inode) : 0, (void *)args[1],
+                           new_dir ? BPF_CORE_READ(new_dir, dentry, d_inode) : 0, (void *)args[3]);
 }
 SEC("fentry/security_path_link") int path_link(unsigned long long *args) {
   struct path *new_dir = (void *)args[1];
-  struct dentry *new_dentry = (void *)args[2];
-  watch((void *)args[0], 32);
-  entry_watch(new_dir ? BPF_CORE_READ(new_dir, dentry, d_inode) : 0, new_dentry);
-  return path_watch(new_dir);
+  return watch_link_pair((void *)args[0], new_dir ? BPF_CORE_READ(new_dir, dentry, d_inode) : 0,
+                         (void *)args[2]);
 }
 SEC("kprobe") int inodes_watch(struct pt_regs *args) {
-  struct dentry *dentry = (void *)BPF_CORE_READ(args, si);
-  emit_target_inode(BPF_CORE_READ(dentry, d_inode), 1);
-  return watch(dentry, 8);
+  return watch_attr_dentry((void *)BPF_CORE_READ(args, si));
 }
 /* Kernel OverlayFS mutates upperdir via vfs_* without invoking security_path_* on upperdir. */
 SEC("kprobe") int inode_entries_watch(struct pt_regs *args) {
-  struct inode *dir = (void *)BPF_CORE_READ(args, di);
-  struct dentry *dentry = (void *)BPF_CORE_READ(args, si);
-  inode_watch(dir, 0);
-  entry_watch(dir, dentry);
-  return watch(dentry, 8);
+  return watch_dir_entry((void *)BPF_CORE_READ(args, di), (void *)BPF_CORE_READ(args, si), 8);
 }
 SEC("fentry/security_inode_rename") int inode_rename(unsigned long long *args) {
-  struct inode *old_dir = (void *)args[0];
-  struct dentry *old_dentry = (void *)args[1];
-  struct inode *new_dir = (void *)args[2];
-  struct dentry *new_dentry = (void *)args[3];
-  inode_watch(old_dir, 0);
-  entry_watch(old_dir, old_dentry);
-  watch(old_dentry, 32 | 8);
-  inode_watch(new_dir, 0);
-  entry_watch(new_dir, new_dentry);
-  return watch(new_dentry, 8);
+  return watch_rename_pair((void *)args[0], (void *)args[1], (void *)args[2], (void *)args[3]);
 }
 SEC("fentry/security_inode_link") int inode_link(unsigned long long *args) {
-  struct inode *dir = (void *)args[1];
-  struct dentry *new_dentry = (void *)args[2];
-  watch((void *)args[0], 32);
-  entry_watch(dir, new_dentry);
-  return inode_watch(dir, 0);
+  return watch_link_pair((void *)args[0], (void *)args[1], (void *)args[2]);
 }
 SEC("fentry/file_modified") int modified_file(unsigned long long *args) {
   return file_watch((void *)args[0], 0);
@@ -2695,21 +2666,25 @@ static int read_cgroup_populated(const char *directory, unsigned long long *popu
   return found ? 0 : -1;
 }
 
+static int write_exact_file(const char *path, const char *text) {
+  int fd = open(path, O_WRONLY | O_CLOEXEC);
+  if (fd < 0)
+    return errno;
+  size_t len = strlen(text);
+  ssize_t n;
+  do {
+    n = write(fd, text, len);
+  } while (n < 0 && errno == EINTR);
+  int err = (n == (ssize_t)len) ? 0 : (errno ? errno : EIO);
+  close(fd);
+  return err;
+}
+
 static int write_value(const char *directory, const char *name, const char *value) {
   char path[PATH_MAX];
   if (snprintf(path, sizeof(path), "%s/%s", directory, name) >= (int)sizeof(path))
     return EINVAL;
-  int file = open(path, O_WRONLY | O_CLOEXEC);
-  if (file < 0)
-    return errno;
-  ssize_t length = (ssize_t)strlen(value);
-  ssize_t written;
-  do {
-    written = write(file, value, (size_t)length);
-  } while (written < 0 && errno == EINTR);
-  int error = written == length ? 0 : errno ? errno : EIO;
-  close(file);
-  return error;
+  return write_exact_file(path, value);
 }
 
 static int apply_domain_weight(const char *directory, int low_priority) {
@@ -2796,7 +2771,7 @@ static int remove_group(const char *path, const char *destination) {
   }
 }
 
-static void clear_dir_tree(int dirfd, int depth);
+static void clear_owned_workdir(const char *path, int check_uid, uid_t owner_uid);
 
 static int retire(struct domain *group, struct ring_buffer *events) {
   if (!group->id)
@@ -2839,13 +2814,7 @@ static int retire(struct domain *group, struct ring_buffer *events) {
     free(group->dev_proj_keys);
   }
   for (unsigned i = 0; i < group->ns_work_count; i++) {
-    int workfd = open(group->ns_work_roots[i], O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-    if (workfd >= 0) {
-      struct stat st;
-      if (!fstat(workfd, &st) && S_ISDIR(st.st_mode) && st.st_uid == group->ns_owner_uid)
-        clear_dir_tree(workfd, 0);
-      close(workfd);
-    }
+    clear_owned_workdir(group->ns_work_roots[i], 1, group->ns_owner_uid);
     if (events)
       (void)ring_buffer__consume(events);
   }
@@ -3103,6 +3072,16 @@ static void clear_dir_tree(int dirfd, int depth) {
   closedir(dir);
 }
 
+static void clear_owned_workdir(const char *path, int check_uid, uid_t owner_uid) {
+  int workfd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (workfd < 0)
+    return;
+  struct stat st;
+  if (!check_uid || (!fstat(workfd, &st) && S_ISDIR(st.st_mode) && st.st_uid == owner_uid))
+    clear_dir_tree(workfd, 0);
+  close(workfd);
+}
+
 static int retire_overlay(struct overlay_mount *slot, uid_t owner_uid) {
   if (!slot->id)
     return 0;
@@ -3115,13 +3094,7 @@ static int retire_overlay(struct overlay_mount *slot, uid_t owner_uid) {
       umount_err = errno;
     }
   }
-  int workfd = open(slot->work, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-  if (workfd >= 0) {
-    struct stat st;
-    if (!fstat(workfd, &st) && S_ISDIR(st.st_mode) && st.st_uid == owner_uid)
-      clear_dir_tree(workfd, 0);
-    close(workfd);
-  }
+  clear_owned_workdir(slot->work, 1, owner_uid);
   memset(slot, 0, sizeof(*slot));
   return umount_err;
 }
@@ -3131,20 +3104,6 @@ static int path_is_under(const char *root, const char *path) {
   if (!len || strncmp(path, root, len) != 0)
     return 0;
   return path[len] == '\0' || path[len] == '/';
-}
-
-static int write_exact_file(const char *path, const char *text) {
-  int fd = open(path, O_WRONLY | O_CLOEXEC);
-  if (fd < 0)
-    return errno;
-  size_t len = strlen(text);
-  ssize_t n;
-  do {
-    n = write(fd, text, len);
-  } while (n < 0 && errno == EINTR);
-  int err = (n == (ssize_t)len) ? 0 : (errno ? errno : EIO);
-  close(fd);
-  return err;
 }
 
 static int mkdir_p_under(const char *base, const char *target, uid_t uid, gid_t gid) {
@@ -3533,11 +3492,7 @@ static int prepare_ns_overlay(struct domain *group, struct ns_overlay_spec *s,
     err = mkdir_p_under(work_base, s->work, uid, gid);
   if (err)
     return err;
-  int wfd = open(s->work, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-  if (wfd >= 0) {
-    clear_dir_tree(wfd, 0);
-    close(wfd);
-  }
+  clear_owned_workdir(s->work, 0, 0);
   record_ns_work_root(group, s->work);
   return 0;
 }

@@ -3728,71 +3728,35 @@ export class WorkspaceSandboxService {
 								syncBarriers.clear();
 							}
 						}
-						let asyncStage: typeof toStage;
 						const mtimePending: [string, bigint | string | undefined][] = [];
-						if (process.platform === "linux" && syncBarriers.size > 0) {
-							asyncStage = [];
-							const fsCfg = speculativeConfig().filesystem;
-							const stageScratch = Buffer.allocUnsafe(Math.max(1, fsCfg.chunkBytes));
-							const stageSlice = createEventLoopSlice();
-							for (const item of toStage) {
-								const yieldStage = stageSlice();
-								if (yieldStage) {
-									await yieldStage;
-									assertRootBindings();
-								}
-								const { change, stagingDir, stageMode } = item;
-								if (canWriteContentDirectSync(change.after!, stageScratch.length)) {
-									hadStaged = true;
-									const temporary = path.join(stagingDir, `${SANDBOX_STAGING_FILE_PREFIX}${randomUUID()}.tmp`);
-									const resolvedRoot = path.resolve(change.root);
-									const mtimeApplied = writeExclusiveDirectSync(
-										temporary,
-										stageMode,
-										change.after!,
-										stageScratch,
-										{
-											onCreated: (bound) => staging.register(change.root, temporary, bound, change),
-											chmod: true,
-											syncBarriers,
-											modified: change.afterModified,
-											rootBinding: useRootPublish ? rootBindings.get(resolvedRoot) : undefined,
-											root: resolvedRoot,
-											checkRootBroken,
-										},
-									);
-									if (!mtimeApplied && change.afterModified !== undefined) {
-										mtimePending.push([temporary, change.afterModified]);
-									}
-									continue;
-								}
-								asyncStage.push(item);
-							}
-						} else {
-							asyncStage = toStage;
-						}
-						if (asyncStage.length) {
-							hadStaged = true;
-							await mapFilesystem(asyncStage, async ({ change, stagingDir, stageMode }) => {
+						await writeExclusiveFilesBatch(
+							toStage,
+							process.platform === "linux" && syncBarriers.size > 0,
+							(item) => item.change.after!,
+							({ change, stagingDir, stageMode }, scratch) => {
+								hadStaged = true;
+								const temporary = path.join(stagingDir, `${SANDBOX_STAGING_FILE_PREFIX}${randomUUID()}.tmp`);
+								const resolvedRoot = path.resolve(change.root);
+								const mtimeApplied = writeExclusiveDirectSync(temporary, stageMode, change.after!, scratch, {
+									onCreated: (bound) => staging.register(change.root, temporary, bound, change),
+									chmod: true, syncBarriers, modified: change.afterModified,
+									rootBinding: useRootPublish ? rootBindings.get(resolvedRoot) : undefined, root: resolvedRoot, checkRootBroken,
+								});
+								if (!mtimeApplied && change.afterModified !== undefined) mtimePending.push([temporary, change.afterModified]);
+							},
+							async ({ change, stagingDir, stageMode }) => {
+								hadStaged = true;
 								const resolvedRoot = path.resolve(change.root);
 								const { target: temporary, mtimeApplied } = await stageAtomicWrite(
-									change.after!,
-									stageMode,
-									stagingDir,
-									syncBarriers,
+									change.after!, stageMode, stagingDir, syncBarriers,
 									(createdPath, bound) => staging.register(change.root, createdPath, bound, change),
-									{
-										modified: change.afterModified,
-										rootBinding: useRootPublish ? rootBindings.get(resolvedRoot) : undefined,
-										root: resolvedRoot,
-										checkRootBroken,
-									},
+									{ modified: change.afterModified, rootBinding: useRootPublish ? rootBindings.get(resolvedRoot) : undefined, root: resolvedRoot, checkRootBroken },
 								);
-								if (!mtimeApplied && change.afterModified !== undefined) {
-									mtimePending.push([temporary, change.afterModified]);
-								}
-							});
-						}
+								if (!mtimeApplied && change.afterModified !== undefined) mtimePending.push([temporary, change.afterModified]);
+							},
+							undefined,
+							assertRootBindings,
+						);
 						assertRootBindings();
 						if (mtimePending.length) await restoreModifiedTimes(mtimePending);
 						if (syncBarriers.size > 0) {
@@ -5100,9 +5064,7 @@ export class WorkspaceSandboxService {
 						}
 						let scan: SourceBaselineScan = "full";
 						if (canReuseHost && currentCached) {
-							scan =
-								this.classifyWatchedBaselineDelta(sourceRoot, currentCached, versions, configured.excludes) ??
-								(await scanSourceBaselineChanges(sourceRoot, currentCached.captured, currentCached.capturedAtMs));
+							scan = await this.scanReusableBaseline(sourceRoot, currentCached, versions, configured.excludes);
 							if (scan === "unchanged" && canReuseDriver) {
 								if (intervalChanged() || this.sourceBaselines.get(watchKey) !== currentCached) {
 									if (await retry()) continue;
@@ -5151,10 +5113,8 @@ export class WorkspaceSandboxService {
 							captured = await this.captureFullBaseline(sourceRoot, { failOnIncomplete: true, allowExternalLinks: true });
 						}
 						if (!captured.snapshot.complete || this.lifetime.sealed) {
-							if (!captured.snapshot.complete && !this.lifetime.sealed && versions && baselineCursor?.watching) {
-								this.setOversize({ root: sourceRoot, entryLimit: { versions, cursor: baselineCursor, maxTreeEntries: configured.maxTreeEntries, excludesKey } });
+							if (this.recordOversizeBaseline(sourceRoot, versions, baselineCursor, configured.maxTreeEntries, excludesKey, !captured.snapshot.complete))
 								baselineCursor = undefined;
-							}
 							return undefined;
 						}
 						// Verify ownership and closed interval after the final await before committing this generation.
@@ -5204,6 +5164,14 @@ export class WorkspaceSandboxService {
 		);
 		this.baselineWarmups.set(watchKey, task);
 		return task;
+	}
+	private scanReusableBaseline(sourceRoot: string, cached: SourceBaselineEntry, versions: ResourceVersionManager, excludes: readonly string[], signal?: AbortSignal): Promise<SourceBaselineScan> | SourceBaselineScan {
+		return this.classifyWatchedBaselineDelta(sourceRoot, cached, versions, excludes) ?? scanSourceBaselineChanges(sourceRoot, cached.captured, cached.capturedAtMs, signal);
+	}
+	private recordOversizeBaseline(sourceRoot: string, versions: ResourceVersionManager | undefined, cursor: ResourceVersionToken | undefined, maxTreeEntries: number, excludesKey: string, incomplete: boolean): boolean {
+		if (!incomplete || this.lifetime.sealed || !versions || !cursor?.watching) return false;
+		this.setOversize({ root: sourceRoot, entryLimit: { versions, cursor, maxTreeEntries, excludesKey } });
+		return true;
 	}
 	private async ensureLiveOverlayBaseline(
 		sourceRoot: string,
@@ -5956,11 +5924,8 @@ export class WorkspaceSandboxService {
 						options.signal?.throwIfAborted();
 					}
 				}
-				if (baselineUsable && !unchangedQuick) {
-					baselineScan =
-						this.classifyWatchedBaselineDelta(sourceRoot, cachedBaseline, versions, configured.excludes) ??
-						(await scanSourceBaselineChanges(sourceRoot, cachedBaseline.captured, cachedBaseline.capturedAtMs, options.signal));
-				}
+				if (baselineUsable && !unchangedQuick)
+					baselineScan = await this.scanReusableBaseline(sourceRoot, cachedBaseline, versions, configured.excludes, options.signal);
 				const ensureContentCaptureDeps = async () => {
 					const settledBaseline = captureContent ? await this.retainSettledBaseline(configured.maxTreeBytes) : undefined;
 					leases.defer(settledBaseline?.release);
@@ -6012,10 +5977,8 @@ export class WorkspaceSandboxService {
 					options.signal?.throwIfAborted();
 					if (this.oversize === prior) this.setOversize(undefined);
 					if (!captured.snapshot.complete || (captureContent && [...captured.files.values()].some((file) => !file))) {
-						if (!captured.snapshot.complete && reuseWatcher && nextBaselineCursor?.watching && !this.lifetime.sealed) {
-							this.setOversize({ root: sourceRoot, entryLimit: { versions, cursor: nextBaselineCursor, maxTreeEntries: configured.maxTreeEntries, excludesKey } });
+						if (this.recordOversizeBaseline(sourceRoot, reuseWatcher ? versions : undefined, nextBaselineCursor, configured.maxTreeEntries, excludesKey, !captured.snapshot.complete))
 							nextBaselineCursor = undefined;
-						}
 						throw new Error("workspace snapshot exceeds configured limits");
 					}
 					baselineCapturedAtMs = capturedAtMs;
@@ -10916,6 +10879,39 @@ function writeBufferAllSync(fd: number, data: Uint8Array, length = data.length):
 		written += count;
 	}
 }
+function needsIndividualFsync(fd: number, syncBarriers?: ReadonlyMap<bigint, number>): boolean {
+	const mntId = syncBarriers?.size ? fdMountId(fd) : undefined;
+	return mntId === undefined || !syncBarriers?.has(mntId);
+}
+function requireStagingSplit(root: string, target: string) {
+	const split = resolveRelativePublishPath(root, target);
+	if (!split) throw new Error(`sandbox commit path escapes workspace: ${target}`);
+	return split;
+}
+async function writeExclusiveFilesBatch<Item>(
+	items: readonly Item[],
+	enableSync: boolean,
+	contentOf: (item: Item) => ContentVersion,
+	onSync: (item: Item, scratch: Buffer) => void,
+	onAsync: (item: Item) => Promise<void>,
+	signal?: AbortSignal,
+	afterYield?: () => void,
+): Promise<void> {
+	let asyncItems: readonly Item[] = items;
+	if (enableSync) {
+		const deferred: Item[] = [];
+		const scratch = Buffer.allocUnsafe(Math.max(1, speculativeConfig().filesystem.chunkBytes));
+		const slice = createEventLoopSlice(signal);
+		for (const item of items) {
+			const yieldPromise = slice();
+			if (yieldPromise) { await yieldPromise; afterYield?.(); }
+			if (canWriteContentDirectSync(contentOf(item), scratch.length)) onSync(item, scratch);
+			else deferred.push(item);
+		}
+		asyncItems = deferred;
+	}
+	if (asyncItems.length) await mapFilesystem(asyncItems, onAsync, signal);
+}
 function writeExclusiveDirectSync(
 	target: string,
 	mode: number | undefined,
@@ -10934,30 +10930,18 @@ function writeExclusiveDirectSync(
 	const writeToFd = (fd: number, bound: boolean): boolean => {
 		options?.onCreated?.(bound);
 		if (content.byteLength > 0) {
-			if (content instanceof Uint8Array) {
-				writeBufferAllSync(fd, content);
-			} else {
-				content.pool.writeDirectSync(content.manifest, (chunk) => writeBufferAllSync(fd, chunk), scratch);
-			}
+			if (content instanceof Uint8Array) writeBufferAllSync(fd, content);
+			else content.pool.writeDirectSync(content.manifest, (chunk) => writeBufferAllSync(fd, chunk), scratch);
 		}
 		if (options?.chmod && mode !== undefined) fchmodSync(fd, mode);
 		const mtimeApplied = nativeSetFdModifiedTime(fd, options?.modified, target);
-		if (options?.syncBarriers) {
-			const mntId = options.syncBarriers.size > 0 ? fdMountId(fd) : undefined;
-			if (mntId === undefined || !options.syncBarriers.has(mntId)) fsyncSync(fd);
-		}
+		if (options?.syncBarriers && needsIndividualFsync(fd, options.syncBarriers)) fsyncSync(fd);
 		return mtimeApplied;
 	};
 	if (options?.rootBinding && options.root) {
-		const split = resolveRelativePublishPath(options.root, target);
-		if (!split) throw new Error(`sandbox commit path escapes workspace: ${target}`);
+		const split = requireStagingSplit(options.root, target);
 		return nativeWithStagingFdAtRoot(
-			options.rootBinding.fd,
-			mode ?? 0o600,
-			split.parent,
-			split.base,
-			target,
-			(fd) => writeToFd(fd, true),
+			options.rootBinding.fd, mode ?? 0o600, split.parent, split.base, target, (fd) => writeToFd(fd, true),
 		);
 	}
 	if (options?.checkRootBroken?.())
@@ -10971,9 +10955,7 @@ function writeExclusiveDirectSync(
 		return mtimeApplied;
 	} catch (error) {
 		if (!closed) {
-			try {
-				closeSync(fd);
-			} catch {}
+			try { closeSync(fd); } catch {}
 		}
 		throw error;
 	}
@@ -10996,14 +10978,9 @@ async function stageAtomicWrite(
 	let handle: FileHandle | undefined;
 	try {
 		if (options?.rootBinding && options.root && process.platform === "linux") {
-			const split = resolveRelativePublishPath(options.root, temporary);
-			if (!split) throw new Error(`sandbox commit path escapes workspace: ${temporary}`);
+			const split = requireStagingSplit(options.root, temporary);
 			const adopted = nativeWithStagingFdAtRoot(
-				options.rootBinding.fd,
-				0o600,
-				split.parent,
-				split.base,
-				temporary,
+				options.rootBinding.fd, 0o600, split.parent, split.base, temporary,
 				(fd) => {
 					onCreated(temporary, true);
 					return adoptFilesystemDescriptor(fd, fsConstants.O_WRONLY);
@@ -11023,8 +11000,7 @@ async function stageAtomicWrite(
 		await writeContent(handle, content);
 		if (fileMode !== undefined) await handle.chmod(fileMode);
 		const mtimeApplied = nativeSetFdModifiedTime(handle.fd, options?.modified, temporary);
-		const mntId = syncBarriers?.size ? fdMountId(handle.fd) : undefined;
-		if (mntId === undefined || !syncBarriers?.has(mntId)) await handle.sync();
+		if (needsIndividualFsync(handle.fd, syncBarriers)) await handle.sync();
 		const closing = handle;
 		handle = undefined;
 		await closing.close();
@@ -11275,35 +11251,18 @@ async function materializeWorkspaceTree(
 		}
 	}
 	signal?.throwIfAborted();
-	const asyncPrimaryFiles: typeof primaryFiles = [];
-	if (process.platform === "linux") {
-		const fsCfg = speculativeConfig().filesystem;
-		const matScratch = Buffer.allocUnsafe(Math.max(1, fsCfg.chunkBytes));
-		const fileSlice = createEventLoopSlice(signal);
-		for (const item of primaryFiles) {
-			const yieldPromise = fileSlice();
-			if (yieldPromise) await yieldPromise;
-			const { target, mode, content } = item;
-			if (canWriteContentDirectSync(content, matScratch.length)) {
-				writeExclusiveDirectSync(target, mode, content, matScratch);
-				continue;
-			}
-			asyncPrimaryFiles.push(item);
-		}
-	} else {
-		asyncPrimaryFiles.push(...primaryFiles);
-	}
-	if (asyncPrimaryFiles.length) {
-		await mapFilesystem(
-			asyncPrimaryFiles,
-			async ({ target, mode, content }) => {
-				signal?.throwIfAborted();
-				await using handle = await open(target, "wx", mode);
-				await writeContent(handle, content);
-			},
-			signal,
-		);
-	}
+	await writeExclusiveFilesBatch(
+		primaryFiles,
+		process.platform === "linux",
+		(item) => item.content,
+		({ target, mode, content }, scratch) => writeExclusiveDirectSync(target, mode, content, scratch),
+		async ({ target, mode, content }) => {
+			signal?.throwIfAborted();
+			await using handle = await open(target, "wx", mode);
+			await writeContent(handle, content);
+		},
+		signal,
+	);
 	signal?.throwIfAborted();
 	await mapFilesystem(linkedFiles, ({ source, target }) => link(source, target), signal);
 	signal?.throwIfAborted();

@@ -3655,19 +3655,8 @@ export class LinuxProcessReuseBackend {
 							if (snap.version !== lastTailVersion) {
 								lastTailVersion = snap.version;
 								const accepted = acceptedReplayTaints();
-								const blocking = [...(snap.blockingTaints ?? [])].filter((t) => !accepted.includes(t));
-								if (blocking.length) {
-									const detail = blocking.map((t) =>
-										t === "unsupported_syscall" && snap.blockingUnsupportedSyscall
-											? `${t}:${snap.blockingUnsupportedSyscall}`
-											: t === "ipc" && snap.blockingIpcDetail
-												? `${t}:${snap.blockingIpcDetail}`
-												: t === "trace_incomplete" && snap.blockingIncompleteDetail
-													? `${t}:probe:${snap.blockingIncompleteDetail}`
-													: t,
-									);
-									return { reason: `taint:${detail.join(",")}` };
-								}
+								const blocking = [...(snap.blockingTaints ?? [])].filter(([t]) => !accepted.includes(t));
+								if (blocking.length) return { reason: `taint:${blocking.map(([, detail]) => detail).join(",")}` };
 								if (snap.lockConflicts?.size && !accepted.includes("ipc")) {
 									const first = snap.lockConflicts.values().next().value!;
 									return {

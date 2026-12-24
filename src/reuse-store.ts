@@ -594,19 +594,30 @@ export class ArtifactReadView implements VerifiedArtifactClosure {
 		return committed;
 	}
 	private async sealToImage(
-		bytes: Buffer,
+		source: Buffer | { readonly handle: FilesystemObjectHandle; readonly size: number; readonly digest: Sha256Digest },
 		signal?: AbortSignal,
-	): Promise<{ handle: FilesystemObjectHandle; stat: Awaited<ReturnType<FilesystemObjectHandle["stat"]>> }> {
+	): Promise<{ handle: FilesystemObjectHandle; stat: BigIntStats }> {
 		const blockBytes = artifactBlockBytes();
-		if (bytes.length <= blockBytes) return createSealedArtifactImage(bytes);
+		if (Buffer.isBuffer(source) && source.length <= blockBytes) return createSealedArtifactImage(source);
 		const snapshot = await openArtifactImage();
 		try {
-			for (let offset = 0; offset < bytes.length; ) {
+			const size = Buffer.isBuffer(source) ? source.length : source.size;
+			const hash = Buffer.isBuffer(source) ? undefined : createHash("sha256");
+			for (let offset = 0; offset < size; ) {
 				signal?.throwIfAborted();
-				const slice = bytes.subarray(offset, offset + blockBytes);
-				await snapshot.writeFile(slice);
-				offset += slice.length;
+				let block: Buffer;
+				if (Buffer.isBuffer(source)) {
+					block = source.subarray(offset, offset + blockBytes);
+				} else {
+					block = Buffer.allocUnsafe(Math.min(blockBytes, size - offset));
+					await readArtifactRange(source.handle, block, offset, signal);
+					hash!.update(block);
+				}
+				await snapshot.writeFile(block);
+				offset += block.length;
 			}
+			if (hash && `sha256:${hash.digest("hex")}` !== (source as { readonly digest: Sha256Digest }).digest)
+				throw new Error(`artifact integrity check failed for ${(source as { readonly digest: Sha256Digest }).digest}`);
 			if (!sealArtifactImage(snapshot.fd, true)) throw new Error("artifact image sealing failed");
 			return { handle: snapshot, stat: await snapshot.stat({ bigint: true }) };
 		} catch (error) {
@@ -685,7 +696,6 @@ export class ArtifactReadView implements VerifiedArtifactClosure {
 			const pin = this.canPinDescriptor();
 			if (pin) this.pendingDescriptors++;
 			let handle: FilesystemObjectHandle | undefined;
-			let snapshot: FileHandle | undefined;
 			const maxCacheBytes = Math.min(Math.floor(this.limits.maxStoredBytes / 2), this.limits.maxReadBytes);
 			const maxCacheDescriptors = Math.floor(this.limits.maxOpenChunks / 2);
 			const commitAndRemember = (
@@ -742,23 +752,10 @@ export class ArtifactReadView implements VerifiedArtifactClosure {
 						throw new Error(`artifact integrity check failed for ${reference.digest}`);
 					image = undefined;
 				} else {
-					snapshot = await openArtifactImage();
-					const hash = createHash("sha256");
-					const blockBytes = artifactBlockBytes();
-					for (let offset = 0; offset < reference.size; ) {
-						signal?.throwIfAborted();
-						const block = Buffer.allocUnsafe(Math.min(blockBytes, reference.size - offset));
-						await readArtifactRange(handle!, block, offset, signal);
-						hash.update(block);
-						await snapshot.writeFile(block);
-						offset += block.length;
-					}
-					if (`sha256:${hash.digest("hex")}` !== reference.digest)
-						throw new Error(`artifact integrity check failed for ${reference.digest}`);
-					if (!sealArtifactImage(snapshot.fd, true)) throw new Error("artifact image sealing failed");
+					const sealed = await this.sealToImage({ handle: handle!, size: reference.size, digest: reference.digest }, signal);
 					await handle?.close();
-					handle = snapshot;
-					snapshot = undefined;
+					handle = sealed.handle;
+					sealedStat = sealed.stat;
 					inMemory = true;
 				}
 				const handleStat = sealedStat ?? (handle && (await handle.stat({ bigint: true })));
@@ -770,11 +767,7 @@ export class ArtifactReadView implements VerifiedArtifactClosure {
 				);
 			} finally {
 				if (pin) this.pendingDescriptors--;
-				try {
-					await snapshot?.close();
-				} finally {
-					await handle?.close();
-				}
+				await handle?.close().catch(() => {});
 			}
 		});
 	}
