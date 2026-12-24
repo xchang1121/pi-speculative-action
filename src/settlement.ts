@@ -515,16 +515,6 @@ export type CandidateExecutionSettlement<Output> = Extract<
 	CandidateExecutionState<Output>,
 	{ readonly status: "succeeded" | "failed" | "cancelled" }
 >;
-type CandidateReservationLeaseState = "active" | "released" | "consumed";
-/** One acquired reservation. Every exit can safely call `release`; adoption makes it a no-op. */
-export interface CandidateReservationLease {
-	readonly owner: string;
-	readonly kind: CandidateReservation["kind"];
-	readonly state: CandidateReservationLeaseState;
-	readonly active: boolean;
-	release(): boolean;
-	adopt(): boolean;
-}
 export type ActorStreamPreview = {
 	readonly type: "call";
 	readonly call: {

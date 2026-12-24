@@ -67,9 +67,6 @@ export class ContentChunkPool {
 			return Promise.resolve();
 		};
 	}
-	lend() {
-		return this.artifacts.lend();
-	}
 	async capture<
 		T extends {
 			readonly bytesRead: number;
@@ -160,15 +157,6 @@ export class ContentChunkPool {
 			),
 		);
 	}
-	readDirect(manifest: ChunkedContentManifest): Buffer | undefined;
-	readDirect(manifest: ChunkedContentManifest, scratch: Buffer): Uint8Array | undefined;
-	readDirect(manifest: ChunkedContentManifest, scratch?: Buffer): Uint8Array | undefined {
-		if (this.lifetime.sealed || manifest.chunks.length !== 1) return undefined;
-		const chunk = manifest.chunks[0];
-		if (!chunk) return undefined;
-		const direct = scratch ? this.artifacts.readDirect(chunk, scratch) : this.artifacts.readDirect(chunk);
-		return direct && direct.length === manifest.size ? direct : undefined;
-	}
 	canWriteDirectSync(manifest: ChunkedContentManifest, scratchBytes: number): boolean {
 		if (this.lifetime.sealed) return false;
 		const blockBytes = contentBlockBytes(manifest);
@@ -251,9 +239,6 @@ export class ChunkedContent {
 		let bytes = 160;
 		for (const ref of this.manifest.chunks) bytes += ref ? 112 : 4;
 		return bytes;
-	}
-	read(maxBytes?: number): Promise<Buffer> {
-		return this.pool.read(this.manifest, maxBytes);
 	}
 	readRange(offset: number, length: number): Promise<Buffer> {
 		return this.pool.read(this.manifest, length, offset);

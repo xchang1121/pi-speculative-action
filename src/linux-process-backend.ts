@@ -3995,7 +3995,7 @@ export class LinuxProcessReuseBackend {
 										{
 											kind: "sandbox", session, beforeView: before, effects: effects, external, privateBefore,
 											resolvedTargets: delta.resolvedTargets,
-											continuity: { hostSince: runHostSince, allowLocalHostRecapture: true },
+											continuity: { hostSince: runHostSince },
 										},
 										observed,
 										sources.flatMap((child) => child.evidence ?? []),
@@ -4245,7 +4245,7 @@ export class LinuxProcessReuseBackend {
 					{
 						kind: "sandbox", session, beforeView: capture.before, effects, external,
 						resolvedTargets: capture.resolvedTargets,
-						continuity: { hostSince: session.sealing.hostSince, allowLocalHostRecapture: false, sessionSeal: true },
+						continuity: { hostSince: session.sealing.hostSince, sessionSeal: true },
 					},
 					observations,
 					writers.flatMap((writer) => writer.evidence ?? []),
@@ -5345,7 +5345,6 @@ type DependencyCaptureEnv =
 			readonly resolvedTargets?: ReadonlyMap<string, WorkspaceResolvedTarget>;
 			readonly continuity: {
 				readonly hostSince: bigint | undefined;
-				readonly allowLocalHostRecapture?: boolean;
 				readonly sessionSeal?: boolean;
 			};
 	  }

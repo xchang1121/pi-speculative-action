@@ -476,8 +476,6 @@ export interface WorkspaceStructureCaptureOptions {
 	readonly failOnIncomplete?: boolean;
 	/** Live overlays preserve host nlink on untouched external hardlinks; mutations still fail `unproven_aliases`. */
 	readonly allowExternalLinks?: boolean;
-	/** Proven internal hard-link counts per `dev:ino` object held by the sandbox substrate outside `root`. */
-	readonly internalLinks?: () => Promise<ReadonlyMap<string, number>> | ReadonlyMap<string, number>;
 	readonly content?: {
 		readonly pool?: ContentChunkPool;
 		readonly settledCache?: WorkspaceSettledFileCache;
@@ -974,10 +972,9 @@ export class WorkspaceStructureCapture {
 			}
 		}
 		const admitted = this.versions?.admit?.(admission) !== false;
-		const internalLinks = !options.layered && options.internalLinks ? await options.internalLinks() : undefined;
 		const structure = options.layered
 			? { root: absoluteRoot, entries, complete }
-			: workspaceStructureSnapshot(absoluteRoot, entries, complete, internalLinks, options.allowExternalLinks);
+			: workspaceStructureSnapshot(absoluteRoot, entries, complete, options.allowExternalLinks);
 		let covers: WorkspaceCapturedVersions["covers"];
 		if (!admitted && structure.complete && version !== undefined && options.content && !required &&
 			!options.layered && tracked?.size === capturedEntries.size) {
@@ -1071,7 +1068,6 @@ export function workspaceStructureSnapshot(
 	root: string,
 	entries: ReadonlyMap<string, WorkspaceStructureEntry>,
 	complete: boolean,
-	internalLinks?: ReadonlyMap<string, number>,
 	allowExternalLinks = false,
 	onUpdated?: (name: string) => void,
 ): WorkspaceStructureSnapshot {
@@ -1083,38 +1079,33 @@ export function workspaceStructureSnapshot(
 		if (group) group.push([name, entry]);
 		else objects.set(entry.object, [[name, entry]]);
 	}
-	for (const [object, group] of objects) {
+	for (const [, group] of objects) {
 		// A FUSE overlay reports each name's own link count: one below the names found sharing its object is stale, not a hidden name.
 		let links = 0;
 		for (const [, entry] of group) if (entry.links > links) links = entry.links;
-		const internal = internalLinks?.get(object) ?? 0;
-		const effectiveLinks = links - internal;
-		if (effectiveLinks < 1) {
+		if (links < 1) {
 			complete = false;
 			continue;
 		}
-		if (effectiveLinks < 2 && internal === 0) continue;
-		const closedAliases = effectiveLinks === group.length;
-		if (!closedAliases && (!allowExternalLinks || effectiveLinks < group.length)) complete = false;
+		if (links < 2) continue;
+		const closedAliases = links === group.length;
+		if (!closedAliases && (!allowExternalLinks || links < group.length)) complete = false;
 		const aliases =
-			effectiveLinks > 1 && closedAliases
+			closedAliases
 				? Object.freeze(group.map(([name]) => path.join(root, name)).sort())
 				: undefined;
 		for (const [name, entry] of group) {
-			const nextLinks = internal > 0 ? effectiveLinks : entry.links;
 			const nextAliases = aliases ?? entry.aliases;
 			if (
-				nextLinks === entry.links &&
-				(nextAliases === entry.aliases ||
-					(nextAliases !== undefined &&
-						entry.aliases !== undefined &&
-						nextAliases.length === entry.aliases.length &&
-						nextAliases.every((alias, idx) => alias === entry.aliases![idx])))
+				nextAliases === entry.aliases ||
+				(nextAliases !== undefined &&
+					entry.aliases !== undefined &&
+					nextAliases.length === entry.aliases.length &&
+					nextAliases.every((alias, idx) => alias === entry.aliases![idx]))
 			)
 				continue;
 			(mutableEntries ??= LayeredMap.fork(entries)).set(name, {
 				...entry,
-				...(internal > 0 ? { links: effectiveLinks } : {}),
 				...(aliases ? { aliases } : {}),
 			});
 			onUpdated?.(name);
@@ -5741,7 +5732,7 @@ export class WorkspaceSandboxService {
 					}),
 				prepare: async (binding, key, build, consume, hint, signal = context.signal) => {
 					const written = (logical: string, scope: string) => {
-						if (scope === "binding" || scope === "resolution") return false;
+						if (scope === "resolution") return false;
 						const target = path.resolve(sourceRoot, logical);
 						const key = filesystemPathKey(target);
 						const known = changes.get(key);
@@ -8606,7 +8597,7 @@ async function refreshSourceBaseline(
 	}
 	await view.verify();
 	const snapshot = needAliasResolve
-		? workspaceStructureSnapshot(sourceRoot, structureEntries, true, undefined, !captureContent)
+		? workspaceStructureSnapshot(sourceRoot, structureEntries, true, !captureContent)
 		: Object.freeze({ root: sourceRoot, entries: structureEntries, complete: true });
 	return snapshot.complete
 		? {
@@ -9956,7 +9947,7 @@ async function createWorkspaceTransactionDriver(
 		}
 		const compacted = entries.compact();
 		const nextAfter = aliasesTouched
-			? workspaceStructureSnapshot(after.root, compacted, after.complete, undefined, Boolean(workspace.liveLower), (name) => {
+			? workspaceStructureSnapshot(after.root, compacted, after.complete, Boolean(workspace.liveLower), (name) => {
 					if (name) projectedChanges.add(name);
 				})
 			: Object.freeze({ root: after.root, entries: compacted, complete: after.complete });
@@ -10159,7 +10150,7 @@ function createProjectedStructureBase(
 					: entry,
 			);
 		}
-		const snap = workspaceStructureSnapshot(sandboxRoot, projected, baseline.complete, undefined, allowExternalLinks);
+		const snap = workspaceStructureSnapshot(sandboxRoot, projected, baseline.complete, allowExternalLinks);
 		return (projectedBase = { entries: snap.entries, complete: snap.complete });
 	};
 	return { baselineSameDevice, getProjectedBase };
@@ -10266,7 +10257,7 @@ function finalizeStructureSnapshot(
 	const compacted = entries.compact();
 	const complete = baseComplete && compacted.size - 1 <= speculativeConfig().filesystem.maxTreeEntries;
 	return aliasesAffected
-		? workspaceStructureSnapshot(sandboxRoot, compacted, complete, undefined, allowExternalLinks)
+		? workspaceStructureSnapshot(sandboxRoot, compacted, complete, allowExternalLinks)
 		: Object.freeze({ root: sandboxRoot, entries: compacted, complete });
 }
 function createOverlayStructureCapture(

@@ -1036,8 +1036,6 @@ export type StableFilesystemCapture = {
 	readonly entries?: readonly string[];
 	/** Content bytes came from another capture's retained buffer; bytesRead still describes logical size. */
 	readonly shared?: true;
-	/** Optional real open file description, owned by the input version rather than its pathname. */
-	readonly object?: CapturedFilesystemObject;
 };
 /** Kernel-object ownership is independent of content and observation proofs. Loans only cross this process's thread boundary. */
 export class FilesystemObjectLease {
@@ -1055,23 +1053,6 @@ export class FilesystemObjectLease {
 	}
 	dispose(): Promise<void> {
 		return this.lifetime.dispose(() => this.handle.close());
-	}
-}
-/** A source observation owns a kernel-object lease; the observation alone never grants borrowing authority. */
-export class CapturedFilesystemObject {
-	private readonly object: FilesystemObjectLease;
-	private readonly capture: StableFilesystemCapture;
-	constructor(handle: FilesystemObjectHandle, capture: StableFilesystemCapture) {
-		this.object = new FilesystemObjectLease(handle, capture.stat);
-		this.capture = capture;
-	}
-	borrow<T>(
-		consume: (capture: StableFilesystemCapture, handle: FilesystemObjectHandle) => Promise<T>,
-	): Promise<T> {
-		return this.object.borrow((handle) => consume(this.capture, handle));
-	}
-	dispose(): Promise<void> {
-		return this.object.dispose();
 	}
 }
 export function sameFilesystemIdentity(left: FilesystemIdentity, right: FilesystemIdentity): boolean {
@@ -1213,10 +1194,7 @@ function timestampsSettled(stat: BigIntStats, takenAtMs: number, filesystemType?
 	return Number.isFinite(takenAtMs) &&
 		(BigInt(Math.floor(takenAtMs)) - BigInt(override ?? settings.timestampQuietMs)) * 1_000_000n >= latest;
 }
-export function settledIdentity(stat: BigIntStats, takenAtMs: number, filesystemType?: bigint): string | undefined {
-	return stat.isFile() && timestampsSettled(stat, takenAtMs, filesystemType) ? fileIdentity(stat) : undefined;
-}
-/** `takenAtMs`: when the read began. An identity string stands for bytes already hashed (see `settledIdentity`). */
+/** `takenAtMs`: when the read began. An identity string stands for bytes already hashed once timestamps have settled. */
 export function rememberCapture(
 	capture:
 		| StableFilesystemCapture
@@ -1431,7 +1409,6 @@ export async function captureStableFile(
 	maxBytes = Number.POSITIVE_INFINITY,
 	retainContent = false,
 	observed?: Partial<Pick<StableFilesystemCapture, "stat" | "realPath">> & {
-		readonly retainObject?: boolean;
 		readonly digest?: false;
 		readonly verifyPath?: boolean;
 		readonly view?: FilesystemReadView;
@@ -1510,11 +1487,6 @@ export async function captureStableFile(
 					computation: observed?.recordTiming ? TimelineInterval.own(syncComputation) : syncComputation,
 				};
 				if (observed?.digest !== false) rememberCapture(result, takenAtMs);
-				if (observed?.retainObject && retainContent && binding) {
-					const object = new CapturedFilesystemObject(binding, result);
-					binding = undefined;
-					return { ...result, object };
-				}
 				return result;
 			}
 		} catch (error) {
@@ -1584,11 +1556,6 @@ export async function captureStableFile(
 			computation: observed?.recordTiming ? TimelineInterval.own(readComputation) : readComputation,
 		};
 		if (hash) rememberCapture(result, takenAtMs);
-		if (observed?.retainObject && retainContent && binding) {
-			const object = new CapturedFilesystemObject(binding, result);
-			binding = undefined;
-			return { ...result, object };
-		}
 		return result;
 	} catch (error) {
 		signal?.throwIfAborted();

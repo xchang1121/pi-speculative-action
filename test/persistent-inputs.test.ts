@@ -693,11 +693,11 @@ linux("recovers actual input bytes, names, aliases and current proofs in a cold 
 		const manager = new ResourceVersionManager(root, { watch: false, persistentInputs: { store } });
 		const token = await manager.restore(await store.getInputVersion(id), 262144);
 		if (!token) throw new Error('cold input restore missed');
-		try { console.log(JSON.stringify({ value: (await token.view.readFile(root + '/alias')).toString(), names: await token.view.readdir(root), expired: (await manager.validate(token)).expired, window: (await manager.seal(token)).expired, watching: token.watching })); }
+		try { console.log(JSON.stringify({ value: (await token.view.readFile(root + '/alias')).toString(), names: await token.view.readdir(root), expired: (await manager.validate(token)).expired, watching: token.watching })); }
 		finally { await token.release(); manager.close(); await store.dispose(); }
 	`;
 	const { stdout } = await promisify(execFile)(process.execPath, ["--import", "tsx", "--input-type=module", "-e", source, "input-version-worker", f.root, f.cache, id]);
-	expect(JSON.parse(stdout)).toEqual({ value: "immutable input\n", names: ["alias", "input"], expired: false, window: true, watching: false });
+	expect(JSON.parse(stdout)).toEqual({ value: "immutable input\n", names: ["alias", "input"], expired: false, watching: false });
 	expect(await metadata([f.root, file, alias])).toEqual(before);
 });
 

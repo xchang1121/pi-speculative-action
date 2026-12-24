@@ -173,7 +173,7 @@ export function controlledSubcomputeChannel(
 			const paths: ObservedProcessPath[] = [];
 			for (const proof of scope.proofs)
 				for (const input of proof.observations.values()) {
-					if (input.scope === "binding" || input.scope === "resolution") continue;
+					if (input.scope === "resolution") continue;
 					paths.push({
 						path: path.resolve(proof.root, input.path),
 						role: "input",

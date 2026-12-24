@@ -42,7 +42,6 @@ import {
 	captureFilesystemEntry,
 	captureStableFile,
 	filesystemEntryType,
-	type FilesystemObjectHandle,
 	type FilesystemReadView,
 	type FilesystemTypeEvidence,
 	mapFilesystem,
@@ -192,7 +191,7 @@ export async function computeStepInView<Value>(
 export type ResourceDependency = {
 	readonly path: string;
 	readonly scope:
-		ResourceDependencyScope | "stat" | "type" | "entry" | "exists" | "names" | "binding" | "resolution";
+		ResourceDependencyScope | "stat" | "type" | "entry" | "exists" | "names" | "resolution";
 };
 export type ResourceObservation = ResourceDependency & {
 	readonly fingerprint: string;
@@ -333,26 +332,12 @@ class ResourceObservations extends Map<string, ResourceObservation> {
 		super.clear();
 	}
 }
-/** A captured tree entry as Git stages it: a regular file's object id, or a symbolic link's target. */
-export type TreeObject =
-	| {
-			readonly mode: number;
-			readonly blob: string;
-			readonly link?: never;
-	  }
-	| {
-			readonly mode: number;
-			readonly link: string;
-			readonly blob?: never;
-	  };
 export type ResourceVersionToken = {
 	readonly root: string;
 	readonly physicalRoot: string;
-	readonly treeObjects?: ReadonlyMap<string, TreeObject>;
 	readonly observations: ReadonlyMap<string, ResourceObservation>;
 	readonly epoch: number;
 	readonly watching: boolean;
-	readonly preciseContent: ReadonlyArray<string>;
 	readonly manager: ResourceVersionManager;
 	/** Best-effort retained inputs; absence never weakens the token's exact freshness evidence. */
 	readonly view?: ResourceReadView;
@@ -385,8 +370,6 @@ type CapturedResource = (
 ) & {
 	readonly realPath?: string;
 	readonly dependency?: string;
-	readonly object?: StableFilesystemCapture["object"] | null;
-	readonly objectBytes?: number;
 	readonly computation?: TimelineInterval;
 	readonly metadata?: {
 		readonly dependency?: string;
@@ -404,7 +387,7 @@ type ResourceInputSource = {
 };
 type PersistentResourceEntry = readonly [
 	string,
-	Omit<CapturedResource, "computation" | "object" | "objectBytes" | "metadata" | "content"> & {
+	Omit<CapturedResource, "computation" | "metadata" | "content"> & {
 		readonly content?: ChunkedContentManifest;
 		readonly computation?: SerializedTimelineComputation;
 		readonly metadata?: {
@@ -761,7 +744,6 @@ type ResourceViewOptions = Partial<
 		readonly prepared: ResourceReadView["prepared"];
 		readonly boundary: ResourceReadView["boundary"];
 		readonly load: ResourceReadView["load"];
-		readonly observeObject: ResourceReadView["observeObject"];
 		readonly memory: ResourceInputMemory;
 		readonly evaluation: ResourceEvaluationContext;
 	}
@@ -793,7 +775,6 @@ export class ResourceReadView {
 		this.memory?.change(bytes - this.allocatedBytes);
 		this.allocatedBytes = bytes;
 	}
-	private objectCount = 0;
 	private inputEpoch = 0;
 	private mode: ResourceViewMode;
 	private get sealed() {
@@ -816,7 +797,6 @@ export class ResourceReadView {
 	};
 	private readonly maxBytes: number;
 	private readonly load?: (dependencies: ReadonlyArray<ResourceDependency>) => Promise<void>;
-	private readonly observeObject?: (target: string, capture: StableFilesystemCapture) => void;
 	readonly contents?: ContentChunkPool;
 	private readonly contentOwners = new Set<ContentChunkPool>();
 	readonly verifyingInputs: boolean;
@@ -830,7 +810,6 @@ export class ResourceReadView {
 		this.memory = options.memory;
 		this.load = options.load;
 		this.boundary = options.boundary;
-		this.observeObject = options.observeObject;
 		this.contents = options.contents;
 		this.verifyingInputs = options.verifyingInputs ?? false;
 		this.evaluation = options.evaluation;
@@ -871,13 +850,6 @@ export class ResourceReadView {
 			if (entry.type === "file" && entry.content !== undefined) return true;
 		}
 		return false;
-	}
-	get canRetainObject(): boolean {
-		return (
-			!this.verifyingInputs &&
-			process.platform === "linux" &&
-			this.objectCount < speculativeConfig().filesystem.maxPinnedObjects
-		);
 	}
 	get retained(): boolean {
 		return this.failure === undefined && this.owner?.retained !== false;
@@ -954,8 +926,6 @@ export class ResourceReadView {
 				dependencies.has(entry.dependency) ||
 				(entry.metadata?.dependency && dependencies.has(entry.metadata.dependency))
 			) {
-				this.releaseObject(entry);
-				if (entry.object !== undefined) this.objectCount--;
 				const dependency = entry.metadata?.dependency;
 				if (dependency && !dependencies.has(dependency) && entry.type !== "alias") {
 					const bytes =
@@ -999,29 +969,12 @@ export class ResourceReadView {
 		if (!isSafeCount(bytes)) throw new Error("resource_snapshot_budget_invalid");
 		if (bytes > this.remainingBytes) {
 			this.failure = resourceBudgetError("resource_snapshot_budget_exceeded", true);
-			for (const entry of this.entries.values()) this.releaseObject(entry);
 			this.entries.clear();
-			this.objectCount = 0;
 			if (this.load) throw this.failure;
 			return false;
 		}
 		this.capturedBytes += bytes;
 		return true;
-	}
-	captureObject(target: string, input: StableFilesystemCapture, dependency?: string): void {
-		this.capture(target, {
-			...(input.entries
-				? {
-						type: "directory",
-						entries: input.entries,
-						objectBytes: input.bytesRead,
-					}
-				: { type: "file", content: input.content }),
-			object: input.object,
-			computation: input.computation,
-			realPath: input.realPath,
-			dependency,
-		});
 	}
 	capture(target: string, entry: CapturedResource, reservedBytes = 0): void {
 		const key = filesystemPathKey(target);
@@ -1044,17 +997,15 @@ export class ResourceReadView {
 					previous.version !== undefined ||
 					resourceSize(entry) === undefined)) ||
 			(entry.type === "directory" && previous?.type === "directory" && entry.entries === undefined);
-		let retained = redundant && !sameMetadata ? previous! : { ...(redundant ? previous! : entry), metadata };
+		const retained = redundant && !sameMetadata ? previous! : { ...(redundant ? previous! : entry), metadata };
 
-		const objectBytes = retained.object === undefined ? 0 : (retained.objectBytes ?? 0);
 		let bytes =
 			96 +
 			Buffer.byteLength(key) +
 			retained.type.length +
 			(retained.realPath ? Buffer.byteLength(retained.realPath) : 0) +
 			(retained.dependency ? Buffer.byteLength(retained.dependency) : 0) +
-			(retained.metadata?.dependency ? Buffer.byteLength(retained.metadata.dependency) : 0) +
-			objectBytes;
+			(retained.metadata?.dependency ? Buffer.byteLength(retained.metadata.dependency) : 0);
 		if (retained.type === "file") {
 			bytes += contentMemory(retained.content) + (retained.version ? 160 : 0);
 		} else if (retained.type === "directory" && retained.entries) {
@@ -1067,32 +1018,11 @@ export class ResourceReadView {
 				(retained.link ? Buffer.byteLength(retained.link) : 0);
 		}
 
-		if (
-			retained.object !== undefined &&
-			(bytes - (previous?.bytes ?? 0) - reservedBytes > this.remainingBytes ||
-				this.objectCount - Number(previous?.object !== undefined) >=
-					speculativeConfig().filesystem.maxPinnedObjects)
-		) {
-			this.releaseObject(retained);
-			retained = { ...retained, object: undefined, objectBytes: undefined };
-			bytes -= objectBytes;
-		}
 		const additional = bytes - (previous?.bytes ?? 0) - reservedBytes;
-		try {
-			if (!this.reserve(Math.max(0, additional))) {
-				this.releaseObject(entry);
-				return;
-			}
-		} catch (error) {
-			this.releaseObject(entry);
-			throw error;
-		}
+		if (!this.reserve(Math.max(0, additional))) return;
 		this.capturedBytes += Math.min(0, additional);
-		if (previous?.object && retained.object !== previous.object) this.releaseObject(previous);
-		this.objectCount += Number(retained.object !== undefined) - Number(previous?.object !== undefined);
 		if (retained.type === "file" && retained.content instanceof ChunkedContent)
 			this.retainContentPool(retained.content.pool);
-		if (retained.object) this.preparations().lifetime.own(retained.object);
 		this.entries.set(key, { ...retained, bytes });
 	}
 	// Windows F_OK observes the final reparse point, including a dangling junction.
@@ -1144,59 +1074,6 @@ export class ResourceReadView {
 			...(evaluation?.collectProofs?.values() ?? []),
 		];
 		if ((await validateResourceVersion(proofs, true)).expired) throw new Error("subcompute_inputs_changed");
-	}
-	/** A process borrows the same captured kernel object without inheriting the tool's OFD offset. */
-	async borrowObject<T>(
-		target: string,
-		consume: (capture: StableFilesystemCapture, handle: FilesystemObjectHandle) => Promise<T>,
-	): Promise<T | undefined> {
-		this.assertComplete();
-		return collectResourceComputation(
-			async () => {
-				const entry = this.sealed
-					? await this.get(target, this.resolveEntry(target, true).entry?.type === "directory" ? "names" : "content")
-					: this.entries.get(filesystemPathKey(target));
-				const result = await entry?.object?.borrow(consume);
-				if (result !== undefined) TimelineInterval.use(entry?.computation);
-				return result;
-			},
-			(result) => result !== undefined,
-		);
-	}
-	/** Fill a pre-budgeted pin slot only with independently read, byte-identical input.
-	 * Supplied write/edit bytes alone never create kernel-object evidence. */
-	retainObject(target: string, capture: StableFilesystemCapture): boolean {
-		if (!this.retained || this.owner || !capture.object || !capture.content) return false;
-		if (!this.sealed && this.observeObject) {
-			try {
-				this.observeObject(target, capture);
-			} catch {
-				return false;
-			}
-			const entry = this.entries.get(filesystemPathKey(target));
-			return entry?.object === capture.object;
-		}
-		const key = filesystemPathKey(target);
-		const entry = this.entries.get(key);
-		if (
-			entry?.object !== null ||
-			(entry.type === "file"
-				? !capture.stat.isFile() || !Buffer.isBuffer(entry.content) || !entry.content.equals(capture.content)
-				: entry.type !== "directory" ||
-					!capture.stat.isDirectory() ||
-					capture.bytesRead > (entry.objectBytes ?? 0) ||
-					!entry.entries ||
-					!capture.entries ||
-					!sameValues(entry.entries, capture.entries))
-		)
-			return false;
-		this.entries.set(key, {
-			...entry,
-			...(entry.type === "file" ? { content: capture.content } : { entries: capture.entries }),
-			object: this.preparations().lifetime.own(capture.object),
-			computation: capture.computation,
-		});
-		return true;
 	}
 	access = async (target: string): Promise<void> => {
 		await this.readFile(target, 0);
@@ -1598,17 +1475,12 @@ export class ResourceReadView {
 									? resourceMetadata(entry, entry.metadata.dependency)
 									: undefined;
 						if (!selected) continue;
-						const {
-							object: _object,
-							objectBytes: _objectBytes,
-							...data
-						} = selected;
 						const metaDep =
 							selected.metadata?.dependency && observations.has(selected.metadata.dependency)
 								? selected.metadata.dependency
 								: undefined;
 						aggregate.capture(target, {
-							...data,
+							...selected,
 							computation: selected.type === "file" && selected.content ? selected.computation : undefined,
 							metadata:
 								selected.metadata && (metaDep !== undefined || selected.metadata.size !== undefined)
@@ -1821,7 +1693,6 @@ export class ResourceReadView {
 		this.failure = DISPOSED_SNAPSHOT;
 		this.contentOwners.clear();
 		this.entries.clear();
-		this.objectCount = 0;
 		if (this.pending) this.preparations().lifetime.track(this.pending);
 		if (this.prepared)
 			return this.prepared.lifetime.dispose(() => {
@@ -1834,9 +1705,6 @@ export class ResourceReadView {
 		if (this.contentOwners.has(pool)) return;
 		this.contentOwners.add(pool);
 		this.preparations().lifetime.own({ dispose: pool.retain() });
-	}
-	private releaseObject(entry: CapturedResource): void {
-		if (entry.object) void this.preparations().lifetime.release(entry.object);
 	}
 	private preparations() {
 		return (this.prepared ??= {
@@ -2517,16 +2385,6 @@ async function acquireSharedRootWatcher(root: string, subscriber: SharedWatcherS
 export class ResourceVersionManager {
 	private epoch = 0;
 	private readonly events: ResourceEvent[] = [];
-	private readonly changeListeners = new Set<
-		(event: { readonly path: string; readonly type: ResourceEvent["type"] }) => void
-	>();
-	private readonly preciseWatches = new Map<
-		string,
-		{
-			readonly watcher: FSWatcher;
-			references: number;
-		}
-	>();
 	private references = 0;
 	private retired = false;
 	private watcher?: ResourceWatcher;
@@ -2624,7 +2482,6 @@ export class ResourceVersionManager {
 			observations,
 			epoch: this.epoch,
 			watching: true,
-			preciseContent: Object.freeze([]),
 			manager: this,
 			release,
 		};
@@ -2642,7 +2499,6 @@ export class ResourceVersionManager {
 			observations,
 			epoch: token.epoch,
 			watching: true,
-			preciseContent: Object.freeze([]),
 			manager: this,
 			release,
 		};
@@ -2675,12 +2531,11 @@ export class ResourceVersionManager {
 				for (const source of sources) {
 					if (source.root !== token.root || source.physicalRoot !== token.physicalRoot)
 						throw new Error("persistent input closure root changed");
-					for (const [key, observation] of source.observations)
-						if (observation.scope !== "binding") {
-							if (proof.has(key) && proof.get(key)!.fingerprint !== observation.fingerprint)
-								throw new Error("persistent input closure conflict");
-							proof.set(key, observation);
-						}
+					for (const [key, observation] of source.observations) {
+						if (proof.has(key) && proof.get(key)!.fingerprint !== observation.fingerprint)
+							throw new Error("persistent input closure conflict");
+						proof.set(key, observation);
+					}
 				}
 				const observations = [...proof.values()];
 				const { entries, preparations } = await token.view!.persistentSnapshot(
@@ -2801,7 +2656,6 @@ export class ResourceVersionManager {
 					observations,
 					epoch: this.epoch,
 					watching: false,
-					preciseContent: Object.freeze([]),
 					manager: this,
 					view,
 					inputView: new WeakRef(view),
@@ -2810,7 +2664,7 @@ export class ResourceVersionManager {
 				// Verify final live state after CAS/preparation materialization in one pass (including concurrent overwrites).
 				const proof = selected ? undefined : new ResourceReadView(retainBytes, { verifyingInputs: true });
 				try {
-					if ((await this.inspect(token, false, proof, !!selected)).expired) {
+					if ((await this.inspect(token, proof, !!selected)).expired) {
 						await release();
 						return;
 					}
@@ -2936,7 +2790,6 @@ export class ResourceVersionManager {
 			observations,
 			view,
 			watching: false,
-			preciseContent: Object.freeze([]),
 			release: releaseOnce(() => this.releaseCapture(observations, view)),
 		};
 	}
@@ -2949,11 +2802,10 @@ export class ResourceVersionManager {
 		if (this.snapshotExcludes.size && retainBytes !== undefined)
 			throw new Error("resource_filtered_snapshot_not_readable");
 		const observations = new ResourceObservations(this.persistentInputs?.memory);
-		let precise: Awaited<ReturnType<ResourceVersionManager["acquirePreciseWatches"]>> | undefined;
 		this.references++;
 		let view: ResourceReadView | undefined;
 		const observing = dependencies !== undefined && !providedInputs;
-		const release = releaseOnce(() => this.releaseCapture(observations, view, precise));
+		const release = releaseOnce(() => this.releaseCapture(observations, view));
 		try {
 			await ensureNativeFilesystem();
 			if (retainBytes !== undefined) await this.assertPersistentStore();
@@ -2981,13 +2833,11 @@ export class ResourceVersionManager {
 					).values(),
 				].filter((dependency) => !observations.has(dependencyKey(dependency)));
 				if (!normalized.length) return;
-				if (observing && this.status === "watching") precise = await this.acquirePreciseWatches(normalized);
 				for (const observation of await fingerprintDependencies(
 					normalized,
 					physicalRoot,
 					this.snapshotExcludes,
 					view,
-					observing && !this.snapshotExcludes.size ? { root: this.root, observations } : undefined,
 					providedInputs,
 					this.persistentInputs?.inputs,
 				))
@@ -3001,35 +2851,6 @@ export class ResourceVersionManager {
 					: new ResourceReadView(retainBytes, {
 							load: dependencies ? undefined : capture,
 							boundary: { root: this.root, physicalRoot, dependency: boundaryKey },
-							observeObject: dependencies
-								? undefined
-								: (target, content) => {
-										if (
-											!containsFilesystemPath(this.root, target) ||
-											!containsFilesystemPath(physicalRoot, target) ||
-											filesystemPathKey(target) !== filesystemPathKey(content.realPath) ||
-											!(content.stat.isDirectory() ? content.entries : content.stat.isFile())
-										)
-											return;
-										const dependency = {
-											path: target,
-											scope: content.entries ? ("names" as const) : ("content" as const),
-										};
-										const key = dependencyKey(dependency);
-										view!.captureObject(target, content, key);
-										const { value, stamp } = content.entries
-											? fingerprintDirectory(content.stat, content.realPath, content.entries)
-											: fingerprintFile(content);
-										observations.set(key, {
-											...dependency,
-											stamp,
-											fingerprint: digest({
-												path: filesystemPathKey(target),
-												scope: dependency.scope,
-												value,
-											}),
-										});
-									},
 							contents:
 								retainBytes !== undefined && this.persistentInputs
 									? (this.persistentInputs.contents ??
@@ -3063,7 +2884,6 @@ export class ResourceVersionManager {
 				observations,
 				epoch: this.epoch,
 				watching: Boolean(observing && this.status === "watching"),
-				preciseContent: Object.freeze(precise?.paths ?? []),
 				manager: this,
 				...(retained ? { view: retained, inputView: new WeakRef(retained) } : {}),
 				release,
@@ -3076,14 +2896,10 @@ export class ResourceVersionManager {
 	private releaseCapture(
 		observations: Map<string, ResourceObservation>,
 		view?: ResourceReadView,
-		precise?: {
-			release: () => void;
-		},
 	) {
 		const finish = () => {
 			observations.clear();
-			precise?.release();
-			if (--this.references === 0 && !this.preciseWatches.size) {
+			if (--this.references === 0) {
 				if (this.retired) this.close();
 				this.onIdle?.();
 			}
@@ -3097,47 +2913,29 @@ export class ResourceVersionManager {
 		checkStamps = false,
 		filesystem?: FilesystemReadView,
 	): Promise<ResourceVersionValidation> {
-		return priorityIO.run(true, () => this.inspect(token, false, undefined, checkStamps, filesystem));
-	}
-	async seal(token: ResourceVersionToken): Promise<ResourceVersionValidation> {
-		return this.inspect(token, true);
+		return priorityIO.run(true, () => this.inspect(token, undefined, checkStamps, filesystem));
 	}
 	private async inspect(
 		token: ResourceVersionToken,
-		sealing: boolean,
 		restoredInputs?: ResourceReadView,
-		checkStamps = sealing,
+		checkStamps = false,
 		filesystem?: FilesystemReadView,
 	): Promise<ResourceVersionValidation> {
 		if (!this.open || token.manager !== this || token.root !== this.root)
 			return validation("resource_version_owner_changed");
 		try {
-			if (sealing) token.view?.seal();
-			else token.view?.assertComplete(true);
-			if (sealing && this.snapshotExcludes.size) throw new Error("resource_filtered_snapshot_not_observable");
-			// Host windows need eager binding evidence; Windows can restore a junction without changing its stamps.
-			if (
-				sealing &&
-				(process.platform === "win32" || !token.observations.has(`binding:${filesystemPathKey(this.root)}`))
-			)
-				throw new Error("resource_path_binding_window_unprovable");
+			token.view?.assertComplete(true);
 			if (!token.observations.size) throw new Error("resource_dependencies_unproven");
-			// Watcher delivery fences host execution windows; future adoption uses the exact fingerprints below.
-			if (sealing) await watcherTurn();
-			const watcherFailure = this.invalidation(token, sealing);
-			if (watcherFailure) return validation(watcherFailure, "watcher");
 			const current = await fingerprintDependencies(
-				[...token.observations.values()].filter((entry) => sealing || entry.scope !== "binding"),
+				[...token.observations.values()],
 				token.physicalRoot,
 				this.snapshotExcludes,
 				restoredInputs,
-				undefined, undefined, this.persistentInputs?.inputs,
+				undefined,
+				this.persistentInputs?.inputs,
 				filesystem,
-				sealing || checkStamps,
+				checkStamps,
 			);
-			if (sealing) await watcherTurn();
-			const lateFailure = this.invalidation(token, sealing);
-			if (lateFailure) return validation(lateFailure, "watcher");
 			const changed = current
 				.filter((entry) => {
 					const captured = token.observations.get(dependencyKey(entry));
@@ -3151,30 +2949,13 @@ export class ResourceVersionManager {
 				!current.length ||
 				changed.length > 0 ||
 				(!!restoredInputs && !token.view!.sameInputs(restoredInputs));
-			const reason = sealing ? "resource_observation_window_changed" : "resource_fingerprint_changed";
 			return {
-				...validation(expired ? reason : undefined, "exact", current),
-				...(!sealing && changed.length ? { changed } : {}),
+				...validation(expired ? "resource_fingerprint_changed" : undefined, "exact", current),
+				...(changed.length ? { changed } : {}),
 			};
 		} catch {
-			const reason = sealing ? "resource_observation_window_unprovable" : "resource_validation_failed";
-			return validation(reason);
+			return validation("resource_validation_failed");
 		}
-	}
-	private invalidation(token: ResourceVersionToken, sealing: boolean): string | undefined {
-		if (!this.open || token.manager !== this || token.root !== this.root)
-			return "resource_version_owner_changed";
-		if (!sealing || !token.watching) return undefined; // Future reuse compares semantics; events only disprove a host execution window.
-		if (this.status !== "watching" || this.changesSince(token).uncertain)
-			return "resource_observation_window_unprovable";
-		const recent = this.events.filter((event) => event.epoch > token.epoch);
-		if (!recent.length) return undefined;
-		const precise = new Set(token.preciseContent.map(filesystemPathKey));
-		for (const dependency of token.observations.values()) {
-			if (recent.some((event) => affects(dependency, event, precise)))
-				return "resource_observation_window_changed";
-		}
-		return undefined;
 	}
 	changesSince(
 		token: ResourceVersionToken,
@@ -3204,27 +2985,17 @@ export class ResourceVersionManager {
 			epoch: this.epoch,
 		};
 	}
-	onChange(listener: (event: { readonly path: string; readonly type: ResourceEvent["type"] }) => void): () => void {
-		if (!this.open) return () => {};
-		this.changeListeners.add(listener);
-		return () => {
-			this.changeListeners.delete(listener);
-		};
-	}
 	/** Detach from further reuse and close once all in-flight captures release. */
 	retire() {
 		this.retired = true;
 		unregisterWatchingManager(this);
-		if (this.references === 0 && !this.preciseWatches.size) this.close();
+		if (this.references === 0) this.close();
 	}
 	close() {
 		this.status = "closed";
 		unregisterWatchingManager(this);
-		this.changeListeners.clear();
 		this.watcher?.close();
 		this.watcher = undefined;
-		for (const precise of this.preciseWatches.values()) precise.watcher.close();
-		this.preciseWatches.clear();
 		this.events.length = 0;
 	}
 	private changed(changedPath: string, type: ResourceEvent["type"]) {
@@ -3236,74 +3007,9 @@ export class ResourceVersionManager {
 			this.watcher = undefined;
 		}
 		const absolute = path.resolve(changedPath);
-		const event = { epoch: ++this.epoch, path: absolute, type };
-		this.events.push(event);
+		this.events.push({ epoch: ++this.epoch, path: absolute, type });
 		if (this.events.length > speculativeConfig().filesystem.maxHistoryEntries)
 			this.events.splice(0, this.events.length - speculativeConfig().filesystem.maxHistoryEntries);
-		if (
-			this.changeListeners.size &&
-			(type === "unknown" ||
-				!relativeFilesystemPath(this.root, absolute)
-					?.split(/[\\/]/u)
-					.some((segment) => this.snapshotExcludes.has(segment)))
-		) {
-			for (const listener of [...this.changeListeners]) listener(event);
-		}
-	}
-	private async acquirePreciseWatches(dependencies: ReadonlyArray<ResourceDependency>) {
-		return withFilesystemReadView(
-			undefined,
-			async (filesystem) => {
-				const paths: string[] = [];
-				for (const target of new Set(
-					dependencies
-						.filter((dependency) => dependency.scope === "content")
-						.map((dependency) => dependency.path),
-				)) {
-					const key = filesystemPathKey(target);
-					const existing = this.preciseWatches.get(key);
-					if (existing) {
-						existing.references++;
-						paths.push(target);
-						continue;
-					}
-					try {
-						let descriptor: number | undefined;
-						let watcher: FSWatcher;
-						try {
-							if (nativeFilesystem) descriptor = filesystem.open(target, 0x200000);
-							watcher = watch(descriptor === undefined ? target : `/proc/self/fd/${descriptor}`, (event) =>
-								this.changed(target, event),
-							);
-						} finally {
-							if (descriptor !== undefined) closeSync(descriptor);
-						}
-						watcher.on("error", () => {
-							this.changed(target, "unknown");
-						});
-						this.preciseWatches.set(key, { watcher, references: 1 });
-						paths.push(target);
-					} catch {
-						// A missing file is covered conservatively by its nearest root-watcher event.
-					}
-				}
-				return {
-					paths,
-					release: releaseOnce(() => {
-						for (const target of paths) {
-							const key = filesystemPathKey(target);
-							const current = this.preciseWatches.get(key);
-							if (!current) continue;
-							current.references--;
-							if (current.references > 0) continue;
-							current.watcher.close();
-							this.preciseWatches.delete(key);
-						}
-					}),
-				};
-			},
-			async (result) => result.release(),
-		);
 	}
 }
 const managers = new Map<string, ResourceVersionManager>();
@@ -3698,10 +3404,6 @@ export async function captureResourceVersion(
 		throw new Error("resource_dependencies_unproven");
 	return resourceManager(root, persistence).capture(dependencies, retainBytes, providedInputs);
 }
-/** Shared notification cursor for preparation only; it cannot validate or seal an action's inputs. */
-export function observeResourceChanges(root: string): Promise<ResourceVersionToken> {
-	return resourceManager(root).observeChanges();
-}
 export function tryObserveResourceChanges(root: string): ResourceVersionToken | undefined {
 	const normalized = path.resolve(root);
 	const direct = managers.get(normalized)?.tryObserveChanges();
@@ -3805,8 +3507,7 @@ export function resourceInputIndex(tokens: readonly ResourceVersionToken[]) {
 		const dependencies = new Set<string>();
 		changed.visitOverlaps(names, (name, covered) => {
 			for (const [key, { scope }] of byPath.get(name) ?? []) {
-				const hit = scope === "binding" ? changed.hasExact(name)
-					: scope === "entries" || scope === "names" ? changed.hasDirectChildOrSelf(name)
+				const hit = scope === "entries" || scope === "names" ? changed.hasDirectChildOrSelf(name)
 					: scope === "tree_entries" || scope === "tree_content" ? changed.hasChildOrSelf(name)
 					: covered;
 				if (hit) dependencies.add(key);
@@ -3874,33 +3575,12 @@ export function isResourceVersionToken(value: unknown): value is ResourceVersion
 		typeof token.epoch === "number" &&
 		typeof token.watching === "boolean" &&
 		token.observations instanceof Map &&
-		Array.isArray(token.preciseContent) &&
 		typeof token.release === "function" &&
 		token.manager instanceof ResourceVersionManager
 	);
 }
 export const dependencyKey = (dependency: ResourceDependency) =>
 	`${dependency.scope}:${filesystemPathKey(dependency.path)}`;
-function affects(dependency: ResourceDependency, event: ResourceEvent, preciseContent: ReadonlySet<string>) {
-	if (dependency.scope === "binding")
-		return event.type === "rename" && filesystemPathKey(dependency.path) === filesystemPathKey(event.path);
-	if (event.type === "unknown") return true;
-	const dependencyPath = filesystemPathKey(dependency.path);
-	const changed = filesystemPathKey(event.path);
-	if (["content", "stat", "type", "entry", "exists"].includes(dependency.scope)) {
-		if (dependencyPath === changed) return true;
-		// Some recursive watchers report only the containing directory for a file write.
-		return !preciseContent.has(dependencyPath) && containsFilesystemPath(changed, dependencyPath);
-	}
-	if (!containsFilesystemPath(dependencyPath, changed)) return false;
-	if (dependency.scope === "entries" || dependency.scope === "names") {
-		return (
-			event.type !== "change" &&
-			(dependencyPath === changed || dependencyPath === filesystemPathKey(path.dirname(event.path)))
-		);
-	}
-	return true;
-}
 type FingerprintResult = {
 	readonly value: unknown;
 	readonly stamp: string;
@@ -3944,15 +3624,6 @@ function fingerprintDirectory(
 		stamp: needStamp ? digest([statStamp(stat), children.map(({ name, stamp }) => [name, stamp])]) : "",
 	};
 }
-/** A sealed names view reserves its first verified kernel image, just as write/edit reserve file pins. */
-function directoryObjectSlot(names: readonly string[], view?: ResourceReadView) {
-	return view?.canRetainObject
-		? {
-				object: null,
-				objectBytes: names.reduce((sum, name) => sum + Math.ceil((20 + Buffer.byteLength(name)) / 8) * 8, 48),
-			}
-		: {};
-}
 type SettledFingerprintMemo = {
 	readonly keyPath: string;
 	readonly resolved: string;
@@ -3971,10 +3642,6 @@ async function fingerprintDependencies(
 	realRoot: string,
 	excludes: ReadonlySet<string>,
 	view?: ResourceReadView,
-	bindings?: {
-		readonly root: string;
-		readonly observations: Map<string, ResourceObservation>;
-	},
 	providedInputs?: ReadonlyMap<string, ResourceInput>,
 	inputs?: ResourceInputPersistence["inputs"],
 	filesystem?: FilesystemReadView,
@@ -3987,7 +3654,7 @@ async function fingerprintDependencies(
 > {
 	if (!filesystem)
 		return withFilesystemReadView(undefined, (active) =>
-			fingerprintDependencies(dependencies, realRoot, excludes, view, bindings, providedInputs, inputs, active, needStamp),
+			fingerprintDependencies(dependencies, realRoot, excludes, view, providedInputs, inputs, active, needStamp),
 		);
 	const files = new Map<string, Promise<FingerprintResult>>();
 	const nearestExisting = missingResourceResolver(realRoot, filesystem, needStamp);
@@ -4001,15 +3668,6 @@ async function fingerprintDependencies(
 			}
 		>
 	>();
-	const recordBinding = (target: string, captured: { info: BigIntStats; link?: string }) => {
-		if (!bindings || (!captured.info.isDirectory() && captured.link === undefined)) return;
-		const dependency = { path: target, scope: "binding" as const };
-		bindings.observations.set(dependencyKey(dependency), {
-			...dependency,
-			fingerprint: "binding",
-			stamp: digest([statStamp(captured.info), captured.link]),
-		});
-	};
 	const entries = new Map<string, ReturnType<typeof captureFilesystemEntry>>();
 	const recordTiming = Boolean(view);
 	const batchGroup = view ? {} : undefined;
@@ -4027,15 +3685,13 @@ async function fingerprintDependencies(
 		const pending = metaIO(() => captureFilesystemEntry(target, undefined, filesystem, recordTiming))
 			.then((entry) => {
 				groupComputation(entry.computation);
-				recordBinding(target, entry);
 				return entry;
 			});
 		// Deduplicate multiple scopes on the same path within this single proof batch; never cached across validations.
 		entries.set(key, pending);
 		return pending;
 	};
-	if (bindings) await capture(bindings.root);
-	if (!providedInputs && !bindings && filesystem.isNativeFastStat) {
+	if (!providedInputs && filesystem.isNativeFastStat) {
 		const syncEntries = new Map<
 			string,
 			{ readonly info: BigIntStats; readonly resolvedPath?: string; readonly computation?: TimelineInterval }
@@ -4046,7 +3702,7 @@ async function fingerprintDependencies(
 		const fallbackIndices: number[] = [];
 		const trySync = (dependency: ResourceDependency) => {
 			const scope = dependency.scope;
-			if (scope === "binding" || scope === "tree_content" || scope === "tree_entries") return undefined;
+			if (scope === "tree_content" || scope === "tree_entries") return undefined;
 			const keyPath = filesystemPathKey(dependency.path);
 			if (scope === "resolution") {
 				try {
@@ -4168,7 +3824,6 @@ async function fingerprintDependencies(
 	}
 	return mapFilesystem(dependencies, evaluateDependency);
 	async function evaluateDependency(dependency: ResourceDependency) {
-		if (dependency.scope === "binding") return fingerprintBinding(dependency, filesystem!);
 		const key = dependencyKey(dependency);
 		if (dependency.scope === "tree_content" || dependency.scope === "tree_entries")
 			aliases.set(key, new Map());
@@ -4217,14 +3872,6 @@ async function fingerprintDependencies(
 		const startedAt = performance.now();
 		let captured: Awaited<ReturnType<typeof captureFilesystemEntry>>;
 		try {
-			if (bindings)
-				for await (const entry of walkFilesystemPath(target, {
-					capture,
-					followFinal: followsResource(scope),
-					view: filesystem,
-				})) {
-					if (entry.info && !entry.info.isDirectory() && entry.link === undefined && !entry.terminal) break;
-				}
 			captured = await capture(target);
 		} catch (error) {
 			if (!missingResource(error)) throw error;
@@ -4438,7 +4085,6 @@ async function fingerprintDependencies(
 								captureStableFile(target, retain ? Number(info.size) : undefined, retain, {
 									stat: info,
 									realPath: realTarget,
-									retainObject: retain && view!.canRetainObject,
 									view: filesystem,
 									recordTiming,
 								}),
@@ -4453,9 +4099,6 @@ async function fingerprintDependencies(
 						content: view?.verifyingInputs ? undefined : streamed ? streamed.content : (bytes ?? content.content),
 						computation: content.computation,
 						version: view?.verifyingInputs ? { hash: content.hash, size: content.bytesRead } : undefined,
-						object:
-							content.object ??
-							(bytes instanceof Buffer && retain && view!.canRetainObject ? null : undefined),
 						realPath: content.realPath,
 					},
 					retain ? reserved : 0,
@@ -4481,7 +4124,6 @@ async function fingerprintDependencies(
 			for (const [relative, { captured }] of tree.entries) {
 				const current = path.join(target, relative);
 				entries.set(filesystemPathKey(current), Promise.resolve(captured));
-				recordBinding(current, captured);
 			}
 			const children = await mapFilesystem([...tree.entries.keys()].sort(), async (relative) => ({
 				name: relative,
@@ -4517,7 +4159,6 @@ async function fingerprintDependencies(
 				entries: supplied.names,
 				computation: supplied.computation,
 				metadata: { dependency, computation: supplied.computation },
-				...directoryObjectSlot(supplied.names, view),
 			});
 			return {
 				...fingerprintDirectory(info, realTarget, supplied.names, [], needStamp),
@@ -4563,7 +4204,6 @@ async function fingerprintDependencies(
 			type: "directory",
 			entries: names,
 			computation: groupComputation(directory.computation),
-			...directoryObjectSlot(names, view),
 		});
 		return {
 			...fingerprintDirectory(directory.info, realTarget, names, children, needStamp),
@@ -4571,25 +4211,6 @@ async function fingerprintDependencies(
 			filesRead: children.reduce((total, child) => total + child.filesRead, 0),
 		};
 	}
-}
-async function fingerprintBinding(dependency: ResourceDependency, filesystem: FilesystemReadView) {
-	let stamp: string;
-	try {
-		const { info, link } = await fingerprintIO(() =>
-			captureFilesystemEntry(dependency.path, "identity", filesystem),
-		);
-		stamp = digest([statStamp(info), link]);
-	} catch (error) {
-		if (!missingResource(error)) throw error;
-		stamp = errorCode(error);
-	}
-	return {
-		...dependency,
-		fingerprint: "binding",
-		stamp,
-		bytesRead: 0,
-		filesRead: 0,
-	};
 }
 function specialFileType(value: FilesystemTypeEvidence) {
 	const kind = filesystemEntryType(value);
@@ -4676,9 +4297,6 @@ function validation(
 		bytesRead: observed.reduce((total, entry) => total + entry.bytesRead, 0),
 		filesRead: observed.reduce((total, entry) => total + entry.filesRead, 0),
 	};
-}
-function sameValues<Value>(left: ReadonlyArray<Value>, right: ReadonlyArray<Value>) {
-	return left.length === right.length && left.every((value, index) => value === right[index]);
 }
 function errorCode(error: unknown) {
 	return error && typeof error === "object" && "code" in error ? String(error.code) : "unknown";

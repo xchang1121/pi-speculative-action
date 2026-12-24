@@ -83,11 +83,6 @@ export class ActionSemanticsRegistry {
 		if (typeof action !== "string" && action.semantics) return action.semantics;
 		return this.definitionsByTool.get(typeof action === "string" ? action : action.tool);
 	}
-	toolNames(effect?: ActionEffect): readonly string[] {
-		return [...this.definitionsByTool.values()]
-			.filter((definition) => effect === undefined || definition.effect === effect)
-			.map((definition) => definition.tool);
-	}
 	effect(action: string | ActionKey): ActionEffect | undefined {
 		return this.definition(action)?.effect;
 	}

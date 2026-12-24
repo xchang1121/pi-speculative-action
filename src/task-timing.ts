@@ -264,12 +264,6 @@ export class TimelineInterval {
 			? interval
 			: new TimelineInterval(startedAt, completedAt, [], undefined, null);
 	}
-	static get producer(): ComputationProducer | undefined {
-		return collecting.getStore()?.producer;
-	}
-	static producerID(owner: object, key: string): string {
-		return `${computationIdentity(owner)}:${key}`;
-	}
 	/** Successful consumption identifies physical producers before or after their enclosing tools finish. */
 	static reusedProducers(roots: readonly TimelineDependency[]): ReadonlySet<string> {
 		return new Set(
@@ -284,30 +278,6 @@ export class TimelineInterval {
 		try {
 			return collection.complete(await collecting.run(collection.scope, execute));
 		} finally {
-			collection.close();
-		}
-	}
-	/** Synchronous language operations use the same producer graph and active calculation clock. */
-	static measureSync<T>(execute: () => T) {
-		const collection = computationCollection();
-		const startedAt = performance.now();
-		const clock = new CalculationClock(startedAt, calculating.getStore());
-		try {
-			const evaluation = collection.complete(
-				calculating.run(clock, () => collecting.run(collection.scope, execute)),
-			);
-			return {
-				...evaluation,
-				computation: new TimelineInterval(
-					startedAt,
-					clock.finish(),
-					evaluation.dependencies,
-					clock.spans,
-					collection.scope.producer,
-				),
-			};
-		} finally {
-			clock.finish();
 			collection.close();
 		}
 	}
@@ -403,15 +373,6 @@ export class TimelineInterval {
 				current.resume();
 		}
 	}
-	static outsideSync<T>(execute: () => T): T {
-		const clock = calculating.getStore();
-		for (let current = clock; current; current = current.parent) current.pause();
-		try {
-			return calculating.run(undefined, execute);
-		} finally {
-			for (let current = clock; current; current = current.parent) current.resume();
-		}
-	}
 	/** Freeze the active calculation up to an observed native execution boundary. */
 	static current(
 		startedAt: number,
@@ -425,22 +386,6 @@ export class TimelineInterval {
 			calculating.getStore()?.read(startedAt, completedAt),
 		);
 	}
-	/** Diagnostic provenance belongs to the physical producer; later consumers cannot replace it. */
-	static producedBy(computation: TimelineInterval, producer: ComputationProducer): void {
-		const pending = [{ computation, producer }];
-		while (pending.length) {
-			const { computation: current, producer } = pending.pop()!;
-			const state = evidence(current);
-			if (state.producer) continue;
-			state.producer = computationProducer(current) ?? Object.freeze({ ...producer });
-			for (const input of state.inputs ?? [])
-				if (input.owned)
-					pending.push({
-						computation: input.computation,
-						producer: state.producer,
-					});
-		}
-	}
 	/** A production can establish parallelism before its enclosing interval exists. */
 	static group(computation: TimelineInterval, owner: object): void {
 		const groups = new Set(evidence(computation).groups);
@@ -452,14 +397,6 @@ export class TimelineInterval {
 		const computation = TimelineInterval.retained(id, 0);
 		evidence(computation).incomplete = true;
 		return computation;
-	}
-	/** A shared overlap needs only its time range, not another copy of its dependency graph. */
-	static span(computation: TimelineInterval) {
-		return {
-			startedAt: computation.startedAt,
-			completedAt: computation.completedAt,
-			timeOrigin: computationTimeOrigin(computation),
-		};
 	}
 	/** Fast serialized-size upper bound without allocating intermediate node graphs. */
 	static estimateBytes(computation: TimelineInterval): number {

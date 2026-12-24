@@ -357,74 +357,6 @@ export function processLaunchOptions(context) {
 		)[1],
 	};
 }
-/** The launch's identity after restoring its streams and stack limit. @param {ProcessExecutionContext} context @param {ProcessLaunchOptions} launch @param {ProcessSchedulingContext} [scheduling] */
-export function routedProcessIdentity(
-	context,
-	{ outputRoute: route, closeStdin, outputPipes, outputFlags, stackLimit },
-	scheduling,
-) {
-	const semantic = JSON.parse(context.key);
-	if (
-		!semantic.credentials ||
-		!semantic.signals ||
-		![semantic.signals.blocked, semantic.signals.ignored].every(
-			(value) => typeof value === "string" && /^[0-9a-f]+$/i.test(value),
-		) ||
-		!Array.isArray(semantic.descriptors) ||
-		semantic.descriptors.length !== 3
-	)
-		throw new Error("invalid probed execution context");
-	// Aliases number identities by first use; as in capture, every unproven null device shares one.
-	const descriptors = [0, ...route].map((outlet, fd) => {
-		const descriptor =
-			!fd && closeStdin
-				? { fd, type: "closed", flags: 0, alias: 0 }
-				: fd && !outlet
-					? {
-							fd,
-							type: "device",
-							flags: discardFlags(),
-							alias: 0,
-							endpoint: "/dev/null",
-						}
-					: semantic.descriptors[outlet];
-		const entry = {
-			...descriptor,
-			fd,
-			alias:
-				descriptor.type === "device" && descriptor.endpoint === "/dev/null"
-					? "/dev/null"
-					: fd
-						? `outlet:${outlet}`
-						: 0,
-		};
-		if (fd && outputPipes?.[fd - 1]) Object.assign(entry, { type: "pipe", flags: 1 });
-		if (fd && outputFlags)
-			entry.flags = (entry.flags & ~OUTPUT_STATUS_FLAGS) | (outputFlags[fd - 1] & OUTPUT_STATUS_FLAGS);
-		return entry;
-	});
-	// libuv resets the signal mask and dispositions for every spawned target.
-	const signals = {
-		blocked: semantic.signals.blocked.replace(/[0-9a-f]/gi, "0"),
-		ignored: semantic.signals.ignored.replace(/[0-9a-f]/gi, "0"),
-	};
-	if (stackLimit !== undefined)
-		semantic.rlimits.find(
-			/** @param {string[]} limit */ /** @param {string[]} limit */ (limit) => limit[0] === "Max stack size",
-		)[1] = stackLimit;
-	const effectiveScheduling = scheduling ?? semantic.scheduling;
-	return {
-		...contextKeys({
-			...semantic,
-			executionDomain: "ptrace",
-			signals,
-			scheduling: effectiveScheduling,
-			descriptors,
-		}),
-		scheduling: effectiveScheduling,
-		umask: context.umask,
-	};
-}
 /** @param {unknown} value @returns {value is ProcessExecutionContext} */
 export function validProcessContext(value) {
 	if (!value || typeof value !== "object" || Array.isArray(value)) return false;
@@ -452,23 +384,6 @@ export function validProcessContext(value) {
 					(types[index + 1] === "device" && endpoint === "/dev/null")),
 		)
 	);
-}
-/** @type {number | undefined} */
-let nullOutputFlags;
-/** Status flags of a write-only /dev/null, as `2>/dev/null` and the dispatcher's discard route open it. */
-function discardFlags() {
-	if (nullOutputFlags === undefined) {
-		const fd = fs.openSync("/dev/null", "w");
-		let flags;
-		try {
-			flags = /^flags:\s*([0-7]+)/m.exec(fs.readFileSync(`/proc/self/fdinfo/${fd}`, "utf8"))?.[1];
-		} finally {
-			fs.closeSync(fd);
-		}
-		if (!flags) throw new Error("null device flags unavailable");
-		nullOutputFlags = Number.parseInt(flags, 8) & ~0o2000000;
-	}
-	return nullOutputFlags;
 }
 /** @param {{ credentials: Record<string, unknown>, descriptors: readonly { type: DescriptorType, alias: unknown }[], [key: string]: unknown }} semantic */
 function contextKeys(semantic) {

@@ -278,15 +278,6 @@ export class ArtifactCAS {
 			await readOptional(this.artifactPath(reference.digest), reference.size, signal),
 		);
 	}
-	/** Availability hint only; publication and adoption verify content. */
-	async has(reference: ArtifactReference): Promise<boolean> {
-		const info = await withFilesystemReadView(undefined, (view) =>
-			view.stat(this.artifactPath(reference.digest), true).catch((error): undefined => {
-				if (!missing(error)) throw error;
-			}),
-		);
-		return info?.isFile() === true && info.size === BigInt(reference.size);
-	}
 	/** Load and integrity-check a complete effect closure before any replay side effect begins. */
 	async load(
 		references: readonly ArtifactReference[],
@@ -1175,18 +1166,6 @@ export class ProvenanceCertificateStore {
 		}
 		if (inserted) this.cacheDecodedCertificate(owned, encoded.length);
 		return inserted;
-	}
-	async get(id: Sha256Digest, signal?: AbortSignal): Promise<ProcessProvenanceCertificate | undefined> {
-		const cached = this.decodedCertificatesById.get(id);
-		if (cached)
-			return cached.maxManifestChunks <= speculativeConfig().filesystem.maxManifestChunks ? cached.cert : undefined;
-		digestHex(id);
-		const rows = await this.query("SELECT id, value FROM certificates WHERE id = ?", [id], signal);
-		if (!rows.length) return undefined;
-		const hydrated = (await this.hydrateCertificateRows(rows, signal)).get(id);
-		if (!hydrated) throw new Error(`record integrity check failed for ${id}`);
-		this.cacheDecodedCertificate(hydrated.cert, hydrated.bytes);
-		return hydrated.cert;
 	}
 	private async hydrateCertificateRows(
 		rows: readonly Record<string, SQLOutputValue>[],

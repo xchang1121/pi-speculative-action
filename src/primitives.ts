@@ -447,14 +447,6 @@ export class BoundedRecencyMap<Key, Value> extends Map<Key, Value> {
 		super.set(key, value as Value);
 		return value;
 	}
-	/** Cache factory results, including undefined; factory errors propagate. */
-	getOrCreate(key: Key, create: () => Value): Value {
-		const cached = this.get(key);
-		if (cached !== undefined || this.has(key)) return cached as Value;
-		const value = create();
-		this.set(key, value);
-		return value;
-	}
 	set(key: Key, value: Value): this {
 		super.delete(key);
 		super.set(key, value);
