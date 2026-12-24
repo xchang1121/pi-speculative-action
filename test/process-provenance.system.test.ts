@@ -878,3 +878,36 @@ linux("directory-entry absence continuity ignores sibling churn and rejects targ
 		await rm(root, { recursive: true, force: true });
 	}
 });
+
+linux("strips kernel-proven pure relatime advance on external symlinks at session seal", { timeout: 60000 }, async () => {
+	const settled = Promise.withResolvers<void>();
+	await using b = await openBench("pi-symlink-relatime-", {
+		config: { processReuse: { environmentMode: "allowlist", environmentKeys: ["PATH", "LANG", "HOME"], replayAcceptedTaints: [...BASE_TAINTS, "confinement_observation"] } },
+		onEvent(event) {
+			if (event.type === "candidate" && event.state.status !== "running") settled.resolve();
+		},
+	}, {});
+	const extDir = await mkdtemp(path.join(os.homedir(), ".pi-ext-symlink-"));
+	try {
+		const target = path.join(extDir, "real-file");
+		const link = path.join(extDir, "link-file");
+		await writeFile(target, "hello-relatime\n");
+		await symlink("real-file", link);
+		// Set atime > mtime (so relatimeArmed is false) but > 24h in the past (so Linux relatime advances atime on traversal).
+		const mtime = new Date(Date.now() - 48 * 3600 * 1000);
+		const atime = new Date(Date.now() - 36 * 3600 * 1000);
+		await lutimes(target, atime, mtime);
+		await lutimes(link, atime, mtime);
+		await b.fixture.prepare();
+		await b.host.start();
+		const command = `stat -c %F '${link}' && cat '${link}'`;
+		await b.host.preview("bash", { command });
+		await settled.promise;
+		const finished = b.host.events.find((ev) => ev.type === "candidate" && ev.state.status !== "running");
+		expect(finished && finished.type === "candidate" ? finished.state.status : undefined, JSON.stringify(finished)).toBe("succeeded");
+		expect(await b.run(command)).toContain("hello-relatime");
+		expect(b.host.actors.at(-1)?.settlement.provider).toMatchObject({ kind: "actor", origin: "preview" });
+	} finally {
+		await rm(extDir, { recursive: true, force: true });
+	}
+});

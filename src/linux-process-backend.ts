@@ -3650,6 +3650,7 @@ export class LinuxProcessReuseBackend {
 											fields.filter((field) => field !== "atimeNs"),
 										) === obs.nonAtimeDigest;
 									if (atimeOnly) {
+										if (session.hostProof.isPureAtimeChange(tracked.dev, tracked.ino, runHostSince)) continue;
 										const selfTouched = (view: LiveProbeView) =>
 											Boolean(view.readPaths?.has(obs.target) || view.listedPaths?.has(obs.target));
 										if (selfTouched(snap)) continue;
@@ -5678,6 +5679,7 @@ function stripRelatimeMetadata(
 		readonly observedNonAtimeDigest?: Sha256Digest;
 		readonly observedRelatimeArmed?: boolean;
 		readonly kernelBaseline?: BigIntStats;
+		readonly trustedIntervalSample?: boolean;
 		readonly hostProof?: Pick<ReturnType<typeof executionDomainProof>, "isPureAtimeChange">;
 		readonly since?: bigint;
 	},
@@ -5685,7 +5687,7 @@ function stripRelatimeMetadata(
 	const fields = observed.fields ?? FILESYSTEM_OBSERVATION_FIELDS;
 	if (!fields.includes("atimeNs")) return undefined;
 	const nonAtime = fields.filter((field) => field !== "atimeNs");
-	const { baseline, sampleOrder, observedAtimeNs, observedNonAtimeDigest, observedRelatimeArmed, kernelBaseline, hostProof, since } = options;
+	const { baseline, sampleOrder, observedAtimeNs, observedNonAtimeDigest, observedRelatimeArmed, kernelBaseline, trustedIntervalSample, hostProof, since } = options;
 	if (options.allowObserved !== false) {
 		if (observedRelatimeArmed && observedNonAtimeDigest) return { ...dep, fields: nonAtime, digest: observedNonAtimeDigest };
 		if (baseline) {
@@ -5706,6 +5708,7 @@ function stripRelatimeMetadata(
 	if (!kernelBaseline || !hostProof) return undefined;
 	const nonAtimeDigest = filesystemObservationDigest(kernelBaseline, nonAtime);
 	const kernelMatches =
+		trustedIntervalSample ||
 		filesystemObservationDigest(kernelBaseline, fields) === observed.digest ||
 		(observedNonAtimeDigest !== undefined && nonAtimeDigest === observedNonAtimeDigest);
 	return kernelMatches && hostProof.isPureAtimeChange(kernelBaseline.dev, kernelBaseline.ino, since)
@@ -6317,7 +6320,7 @@ async function captureNativeDependencies(
 	runs: readonly DynamicDependencyCertificate[] = [],
 ) {
 	const { signal, hostFacts, ephemeralPaths, proof, validationCache, trustedRuns } = env;
-	const { view, deniedPaths } = hostFacts.options;
+	const { view, deniedPaths, sourceRoot } = hostFacts.options;
 	const settings = speculativeConfig().processReuse;
 	const { dependencies, taints, incompleteReasons, recordIncomplete, add } = createDependencyAccumulator(
 		observations,
@@ -6369,7 +6372,7 @@ async function captureNativeDependencies(
 					allowObserved: !exact && item.nonAtimeDigest !== undefined,
 					observedAtimeNs: item.atimeNs,
 					observedNonAtimeDigest: item.nonAtimeDigest,
-					kernelBaseline: selfAccess(metaPath) ? walked.leafInfo : undefined,
+					kernelBaseline: selfAccess(metaPath) || (sourceRoot !== undefined && !pathContains(sourceRoot, metaPath)) ? walked.leafInfo : undefined,
 					hostProof: proof,
 				});
 				if (!exact && !stripped) return { status: "error", reason: `metadata_changed:${item.path}` };
@@ -6664,24 +6667,30 @@ async function captureDependencies(
 		observedAtimeNs?: bigint,
 		observedNonAtimeDigest?: Sha256Digest,
 		observedRelatimeArmed?: boolean,
+		trustedIntervalSample?: boolean,
 	) => {
-		if (!selfAccess(dep.path) || !(dep.fields ?? FILESYSTEM_OBSERVATION_FIELDS).includes("atimeNs")) return dep;
+		if (!(dep.fields ?? FILESYSTEM_OBSERVATION_FIELDS).includes("atimeNs")) return dep;
+		const self = selfAccess(dep.path);
+		if (!self && captureSince === undefined) return dep;
 		const baseline =
-			observedRelatimeArmed && observedNonAtimeDigest
+			self && observedRelatimeArmed && observedNonAtimeDigest
 				? undefined
-				: dep.followSymlinks
-					? await hostReads.stat(dep.path, true).catch(() => undefined)
-					: (await hostInput(dep.path))?.info;
-		return applyRelatimeStrip(dep, {
+				: await hostReads.stat(dep.path, dep.followSymlinks).catch(() => undefined);
+		const stripped = stripRelatimeMetadata(dep, dep, {
 			baseline,
 			sampleOrder: "post",
+			allowObserved: self,
 			observedAtimeNs,
 			observedNonAtimeDigest,
 			observedRelatimeArmed,
 			kernelBaseline: captureSince !== undefined ? baseline : undefined,
+			trustedIntervalSample,
 			hostProof: session.hostProof,
 			since: captureSince,
 		});
+		if (!stripped) return dep;
+		taints.add("clock");
+		return stripped;
 	};
 	const stripWorkspaceAtime = (
 		dep: Extract<DynamicDependency, { kind: "metadata" }>,
@@ -7093,12 +7102,14 @@ async function captureDependencies(
 			const dependency = { ...metadata, kind: role, path: session.projection.isWorkspacePhysical(physical) ? session.projection.toLogical(physical) : slash(physical) };
 			const started = await atStart(dependency);
 			let input = started.dep;
-			if (input?.kind === "metadata" && input.digest === dependency.digest && atimeNs !== undefined && nonAtimeDigest !== undefined && selfAccess(input.path)) {
+			if (input?.kind === "metadata" && input.digest === dependency.digest && atimeNs !== undefined && nonAtimeDigest !== undefined) {
 				const depPhysical = session.projection.toPhysical(input.path);
 				const rel = depPhysical && relativeFilesystemPath(beforeView.root, depPhysical);
 				if (depPhysical && rel !== undefined && !hasExcludedSegment(rel, session.workspace.observationExcludes)) {
-					const relEntry = relatimeArmed ? undefined : await beforeView.entry(rel, { listed: false });
-					input = stripWorkspaceAtime(input, relEntry, rel, atimeNs, nonAtimeDigest, relatimeArmed);
+					if (selfAccess(input.path)) {
+						const relEntry = relatimeArmed ? undefined : await beforeView.entry(rel, { listed: false });
+						input = stripWorkspaceAtime(input, relEntry, rel, atimeNs, nonAtimeDigest, relatimeArmed);
+					}
 				} else {
 					input = await stripExternalAtime(input, atimeNs, nonAtimeDigest, relatimeArmed);
 				}
@@ -7309,8 +7320,10 @@ async function captureDependencies(
 		!dirHasExcluded(node.dir);
 	const hasSelfAtime = (dep: DynamicDependency) =>
 		dep.kind === "metadata" && (!dep.fields || dep.fields.includes("atimeNs")) && selfAccess(dep.path);
+	const hasHostAtime = (dep: DynamicDependency) =>
+		dep.kind === "metadata" && (!dep.fields || dep.fields.includes("atimeNs")) && (captureSince !== undefined || selfAccess(dep.path));
 	const isHostLeaf = (dep: DynamicDependency) =>
-		privateOverlaysEmpty && dep.kind !== "free_port" && !hasSelfAtime(dep) &&
+		privateOverlaysEmpty && dep.kind !== "free_port" && !hasHostAtime(dep) &&
 		!external.before.has(dep.path) && !externalMutatedEntryDirs.has(dep.path) &&
 		!pathContains(session.sourceRoot, dep.path) && !pathContains(session.workspace.sandboxRoot, dep.path);
 	const isWsLeaf = (dep: DynamicDependency) => {
@@ -7353,7 +7366,14 @@ async function captureDependencies(
 		inheritedWorkspaceTree = mergeInto(inheritedWorkspaceTree, ws, "dependency_changed_during_execution:inherited_ws");
 	}
 	const rebased = (
-		await mapFilesystem([...toRebase], atStart)
+		await mapFilesystem([...toRebase], async (dep) => {
+			const entry = await atStart(dep);
+			if (entry.host && entry.dep?.kind === "metadata") {
+				const stripped = await stripExternalAtime(entry.dep, undefined, undefined, undefined, true);
+				if (stripped !== entry.dep) return { ...entry, dep: stripped };
+			}
+			return entry;
+		})
 	).flatMap((entry) => (entry.dep ? [entry as { readonly dep: DynamicDependency; readonly host: boolean }] : (add(undefined, "start_state_unavailable"), [])));
 	const rebasedIdentities = new Set(rebased.map((entry) => dynamicDependencyIdentity(entry.dep)));
 	for (const [identity, meta] of afterWriteMetadataTargets) {
