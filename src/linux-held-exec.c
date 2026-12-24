@@ -9,6 +9,15 @@
 #ifndef PI_SPEC_AUTHORITY_ONLY
 #define PI_SPEC_AUTHORITY_ONLY 0
 #endif
+#ifndef PI_HELD_BRIDGE_BYTES
+#define PI_HELD_BRIDGE_BYTES (1024 * 1024)
+#endif
+#ifndef PI_HELD_LINE_BYTES
+#define PI_HELD_LINE_BYTES 32768
+#endif
+#ifndef PI_HELD_POLL_MS
+#define PI_HELD_POLL_MS 5000
+#endif
 #include <ctype.h>
 #include <endian.h>
 #include <errno.h>

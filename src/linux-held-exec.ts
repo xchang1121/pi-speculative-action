@@ -77,6 +77,7 @@ export { resolveLinuxExecHelper } from "./process-startup.mjs";
 const PI_DOMAIN_OVERLAY_MOUNT = 15;
 const PI_DOMAIN_OVERLAY_UMOUNT = 16;
 const PI_DOMAIN_PRIORITY = 17;
+const PI_DOMAIN_NOTIFY = 20;
 export interface KernelOverlayControl {
 	mount(lowerRoot: string, upperRoot: string, workRoot: string, mergedRoot: string): bigint;
 	umount(id: bigint): void;
@@ -195,7 +196,29 @@ export async function executionDomainCollector(binary: string) {
 			const id = request(1).readBigUInt64LE(8);
 			let phase: "open" | "watching" | "closed" = "open";
 			let descriptor: number | undefined;
+			let notifySocket: net.Socket | undefined;
+			const traceListeners = new Set<() => void>();
+			const populatedZeroListeners = new Set<() => void>();
+			let populatedZeroFired = false;
 			let failure: string | undefined;
+			const firePopZero = () => {
+				if (populatedZeroFired) return;
+				populatedZeroFired = true;
+				for (const fn of [...populatedZeroListeners]) fn();
+				populatedZeroListeners.clear();
+			};
+			const ensureNotify = () => {
+				if (notifySocket || phase === "closed") return;
+				const sock = new net.Socket({ fd: Number(request(PI_DOMAIN_NOTIFY, id).readBigUInt64LE(16)), readable: true, writable: false });
+				sock.unref();
+				sock.on("data", (chunk: Buffer) => {
+					if (chunk.includes(1)) for (const fn of [...traceListeners]) fn();
+					if (chunk.includes(2)) firePopZero();
+				});
+				sock.on("close", firePopZero);
+				sock.on("error", () => {});
+				notifySocket = sock;
+			};
 			const admittedObjects = new Map<
 				string,
 				{ readonly dev: bigint; readonly ino: bigint; version: bigint; blocks?: bigint; blksize?: bigint }
@@ -462,10 +485,35 @@ export async function executionDomainCollector(binary: string) {
 						/* Best-effort domain priority hint. */
 					}
 				},
+				onTrace: (listener: () => void): (() => void) => {
+					if (phase === "closed") return () => {};
+					ensureNotify();
+					traceListeners.add(listener);
+					return () => {
+						traceListeners.delete(listener);
+					};
+				},
+				onPopulatedZero: (listener: () => void): (() => void) => {
+					if (populatedZeroFired || phase === "closed") {
+						listener();
+						return () => {};
+					}
+					ensureNotify();
+					populatedZeroListeners.add(listener);
+					return () => {
+						populatedZeroListeners.delete(listener);
+					};
+				},
 				close: () => {
 					if (phase === "closed") return;
 					phase = "closed";
 					admittedObjects.clear();
+					traceListeners.clear();
+					populatedZeroListeners.clear();
+					if (notifySocket) {
+						notifySocket.destroy();
+						notifySocket = undefined;
+					}
 					try {
 						request(4, id);
 					} finally {
@@ -510,6 +558,51 @@ export function bindExecutionDomainProof(
 	} = {},
 ) {
 	const namespace = options.namespace ?? statSync("/proc/self/ns/mnt", { bigint: true });
+	const mergeBindingInto = (
+		bindings: Map<string, { dev: bigint; ino: bigint; contents: boolean; atime: boolean }>,
+		bindingLabels: Map<string, string>,
+		dev: bigint, ino: bigint, leafContents: boolean, leafAtime: boolean, label?: string, isLeaf = false,
+	): boolean => {
+		const key = `${dev}:${ino}`, prev = bindings.get(key);
+		const nextContents = Boolean(prev?.contents || leafContents), nextAtime = Boolean(prev?.atime || leafAtime);
+		const changed = !prev || prev.contents !== nextContents || prev.atime !== nextAtime;
+		if (changed) bindings.set(key, { dev, ino, contents: nextContents, atime: nextAtime });
+		if (label !== undefined && (isLeaf ? (!bindingLabels.has(key) || (leafAtime && !prev?.atime) || (leafContents && !nextAtime)) : !bindingLabels.has(key)))
+			bindingLabels.set(key, label);
+		return changed;
+	};
+	const mergeEntryBindingInto = (
+		entryBindings: Map<string, { dev: bigint; ino: bigint; entryName: string }>,
+		bindingLabels: Map<string, string>,
+		dev: bigint, ino: bigint, entryName: string, label: string,
+	): boolean => {
+		const key = `${dev}:${ino}:${entryName}`;
+		const added = !entryBindings.has(key);
+		if (added) entryBindings.set(key, { dev, ino, entryName });
+		if (!bindingLabels.has(key)) bindingLabels.set(key, label);
+		return added;
+	};
+	const resolveMissingPrefix = (
+		target: string,
+		lookedUp: ReadonlyMap<string, unknown>,
+		missingResolved: Map<string, string>,
+	): { existingPrefix: string; firstMissing: string } => {
+		let firstMissing = target, dir = path.dirname(target);
+		const walkedMissing: string[] = [];
+		for (;;) {
+			if (lookedUp.has(dir)) break;
+			const cached = missingResolved.get(dir);
+			if (cached !== undefined) { dir = cached; break; }
+			try { lstatSync(dir); break; } catch (error) {
+				const code = (error as NodeJS.ErrnoException).code ?? "";
+				if (!["ENOENT", "ENOTDIR"].includes(code) || dir === path.dirname(dir)) throw error;
+				if (code === "ENOENT") { walkedMissing.push(dir); firstMissing = dir; }
+				dir = path.dirname(dir);
+			}
+		}
+		for (const missingDir of walkedMissing) missingResolved.set(missingDir, dir);
+		return { existingPrefix: dir, firstMissing };
+	};
 	const bind = (since: bigint | undefined, initialReason: string, owned: boolean) => {
 		let reason = initialReason;
 		if (since === undefined) reason ||= domain.failure || "observer_unavailable";
@@ -538,6 +631,61 @@ export function bindExecutionDomainProof(
 			at(customSince: bigint | undefined) {
 				if (domain.closed) return bind(undefined, "execution record owner is closed", false);
 				return bind(customSince, initReason, false);
+			},
+			createTracker(trackSince: bigint | undefined = since) {
+				const bindings = new Map<string, { dev: bigint; ino: bigint; contents: boolean; atime: boolean }>();
+				const entryBindings = new Map<string, { dev: bigint; ino: bigint; entryName: string }>();
+				const bindingLabels = new Map<string, string>();
+				const missingResolved = new Map<string, string>();
+				const lookedUp = new Map<string, true>();
+				const tracked = new Map<string, { kind: "read" | "absence" | "stat"; target: string; readonly dev: bigint; readonly ino: bigint; atime: boolean; statKeys?: Set<string> }>();
+				let dirty = false, lastVersion = trackSince;
+				const record = (key: string, kind: "read" | "absence" | "stat", target: string, dev: bigint, ino: bigint, atime: boolean, statKey?: string) => {
+					const prev = tracked.get(key);
+					if (!prev) tracked.set(key, { kind, target, dev, ino, atime, ...(statKey ? { statKeys: new Set([statKey]) } : {}) });
+					else {
+						if (atime) prev.atime = true;
+						if (kind === "read") prev.kind = "read";
+						if (statKey) (prev.statKeys ??= new Set()).add(statKey);
+					}
+				};
+				const trackObject = (kind: "read" | "stat", target: string, follow: boolean, atime: boolean, statKey?: string) => {
+					try {
+						const st = follow ? statSync(target, { bigint: true }) : lstatSync(target, { bigint: true });
+						if (mergeBindingInto(bindings, bindingLabels, st.dev, st.ino, true, atime, target, true)) dirty = true;
+						record(`${st.dev}:${st.ino}`, kind, target, st.dev, st.ino, atime, statKey);
+					} catch { /* Verified at seal time. */ }
+				};
+				return {
+					trackRead: (target: string) => trackObject("read", target, true, false),
+					trackStat: (target: string, follow: boolean, atime: boolean, statKey: string) => trackObject("stat", target, follow, atime, statKey),
+					trackAbsence(target: string): void {
+						try {
+							const { existingPrefix, firstMissing } = resolveMissingPrefix(target, lookedUp, missingResolved);
+							const dirStat = lstatSync(existingPrefix, { bigint: true });
+							lookedUp.set(existingPrefix, true);
+							if (!dirStat.isDirectory()) return;
+							if (mergeBindingInto(bindings, bindingLabels, dirStat.dev, dirStat.ino, false, false, existingPrefix)) dirty = true;
+							record(`${dirStat.dev}:${dirStat.ino}`, "absence", existingPrefix, dirStat.dev, dirStat.ino, false);
+							const entryName = path.dirname(firstMissing) === existingPrefix ? path.basename(firstMissing) : "";
+							if (entryName && entryNameHash64(entryName) !== undefined) {
+								if (mergeEntryBindingInto(entryBindings, bindingLabels, dirStat.dev, dirStat.ino, entryName, firstMissing)) dirty = true;
+								record(`${dirStat.dev}:${dirStat.ino}:${entryName}`, "absence", firstMissing, dirStat.dev, dirStat.ino, false);
+							}
+						} catch { /* Verified at seal time. */ }
+					},
+					checkChanges() {
+						const hostVersion = !domain.closed && trackSince !== undefined ? domain.version() : undefined;
+						if (hostVersion === undefined) return { kind: "discontinuity" as const, reason: domain.failure || "observer_discontinuity" };
+						if ((!bindings.size && !entryBindings.size) || (!dirty && hostVersion === lastVersion)) return { kind: "clean" as const };
+						lastVersion = hostVersion;
+						dirty = false;
+						const checked = domain.changes(trackSince!, [...bindings.values(), ...entryBindings.values()]);
+						return checked
+							? { kind: "changed" as const, objects: checked.objects, tracked }
+							: { kind: "discontinuity" as const, reason: domain.failure || "observer_discontinuity" };
+					},
+				};
 			},
 			seal(
 				dependencies: Iterable<DynamicDependency>,
@@ -579,9 +727,7 @@ export function bindExecutionDomainProof(
 				>();
 				const bindingLabels = new Map<string, string>();
 				const mergeEntryBinding = (dev: bigint, ino: bigint, entryName: string, label: string) => {
-					const key = `${dev}:${ino}:${entryName}`;
-					if (!entryBindings.has(key)) entryBindings.set(key, { dev, ino, entryName });
-					if (!bindingLabels.has(key)) bindingLabels.set(key, label);
+					mergeEntryBindingInto(entryBindings, bindingLabels, dev, ino, entryName, label);
 				};
 				let supported = since !== undefined;
 				const fail = (message: string): false => {
@@ -609,22 +755,7 @@ export function bindExecutionDomainProof(
 					label?: string,
 					isLeaf = false,
 				) => {
-					const key = `${dev}:${ino}`;
-					const prev = bindings.get(key);
-					const nextAtime = Boolean(prev?.atime || leafAtime);
-					bindings.set(key, {
-						dev,
-						ino,
-						contents: Boolean(prev?.contents || leafContents),
-						atime: nextAtime,
-					});
-					if (label === undefined) return;
-					if (isLeaf) {
-						if (!bindingLabels.has(key) || (leafAtime && !prev?.atime) || (leafContents && !nextAtime))
-							bindingLabels.set(key, label);
-					} else if (!bindingLabels.has(key)) {
-						bindingLabels.set(key, label);
-					}
+					mergeBindingInto(bindings, bindingLabels, dev, ino, leafContents, leafAtime, label, isLeaf);
 				};
 				const admitObject = (
 					dev: bigint,
@@ -871,34 +1002,9 @@ export function bindExecutionDomainProof(
 									fail(`missing_validation_proof:${target}`);
 									continue;
 								}
-								let firstMissing = target;
-								target = path.dirname(target);
-								const walkedMissing: string[] = [];
-								for (;;) {
-									if (lookedUp.has(target)) break;
-									const cachedExisting = missingResolved.get(target);
-									if (cachedExisting !== undefined) {
-										target = cachedExisting;
-										break;
-									}
-									try {
-										lstatSync(target);
-										break;
-									} catch (error) {
-										const code = (error as NodeJS.ErrnoException).code ?? "";
-										if (
-											!["ENOENT", "ENOTDIR"].includes(code) ||
-											target === path.dirname(target)
-										)
-											throw error;
-										if (code === "ENOENT") {
-											walkedMissing.push(target);
-											firstMissing = target;
-										}
-										target = path.dirname(target);
-									}
-								}
-								for (const missingDir of walkedMissing) missingResolved.set(missingDir, target);
+								const resolvedMissing = resolveMissingPrefix(target, lookedUp, missingResolved);
+								const firstMissing = resolvedMissing.firstMissing;
+								target = resolvedMissing.existingPrefix;
 								if (ephemeralAbsence) ephemeralCheckedNames.add(firstMissing);
 								if (admitLeaf && strength !== "binding" && path.dirname(firstMissing) === target) {
 									const entryName = path.basename(firstMissing);

@@ -181,3 +181,34 @@ test("attributes a Drafter hit across a timeout change to the actual serving pre
 	expect(f.actors[0]?.settlement.matchedPredictions).toHaveLength(1);
 	expect(backend.ran).toEqual([]);
 });
+
+test("retains exact-match attribution when a Drafter prediction fails before Actor finishes", async () => {
+	const cwd = await directories.create(), backend = servingBackend(cwd), failGate = deferred();
+	const failingWorld = registerExecutionWorld({
+		id: "failing-spec", scope: "runtime", isolation: "runtime_sandbox",
+		speculation: {
+			capabilities: "all",
+			execute: async () => {
+				await failGate.promise;
+				throw new Error("speculative failure");
+			},
+		},
+	}, { operations: ["speculation"], verify: async () => ({ externalEffects: "excluded", fingerprint: "failing-spec" }) });
+	await using f = systemHost(cwd, [backend.bash], {
+		exclusiveExecutionWorlds: true, executionWorlds: [failingWorld],
+		resolveInvocation: async () => ({ executor: "failing-spec", identity: { cwd } }),
+		complete: async () => toolUse("bash", { command: "echo hi" }),
+	}, { drafterEnabled: true, drafterMaxDepth: 0 });
+	await f.start();
+	await expect.poll(() => f.events.some((e) => e.type === "candidate" && e.state.status === "running")).toBe(true);
+	failGate.resolve();
+	await expect.poll(() => f.events.some((e) => e.type === "candidate" && e.state.status === "failed")).toBe(true);
+	await f.execute("bash", { command: "echo hi" });
+	expect(f.actors[0]?.settlement.matchedPredictions).toHaveLength(1);
+	const settled = f.events.filter((e) => e.type === "prediction" && e.settlement.prediction.source === "drafter");
+	expect(settled).toHaveLength(1);
+	expect(settled[0]?.type === "prediction" && settled[0].settlement).toMatchObject({
+		observation: "observed",
+		match: { matched: true, relation: { kind: "exact" }, adoption: { status: "rejected" } },
+	});
+});

@@ -2,8 +2,35 @@
 #define PI_EXECUTION_DOMAIN_H
 
 /* The collector owns observations; the application receives only read views. */
-/* Capacity definitions are supplied by config-schema.ts through the setup
- * compiler arguments. Fixed kernel/ABI invariants stay pinned here. */
+/* Capacity definitions shared with TypeScript are supplied through compiler
+ * arguments; fixed kernel/ABI invariants stay pinned here. */
+#ifndef PI_DOMAIN_LIMIT
+#define PI_DOMAIN_LIMIT 256
+#endif
+#ifndef PI_DOMAIN_RECORDS
+#define PI_DOMAIN_RECORDS 65536
+#endif
+#ifndef PI_DOMAIN_INFLIGHT_RECORDS
+#define PI_DOMAIN_INFLIGHT_RECORDS 8192
+#endif
+#ifndef PI_DOMAIN_VERSION_RECORDS
+#define PI_DOMAIN_VERSION_RECORDS 524288
+#endif
+#ifndef PI_DOMAIN_RING_BYTES
+#define PI_DOMAIN_RING_BYTES (64 * 1024 * 1024)
+#endif
+#ifndef PI_DOMAIN_EXCHANGE_MS
+#define PI_DOMAIN_EXCHANGE_MS 2000
+#endif
+#ifndef PI_DOMAIN_POLL_MS
+#define PI_DOMAIN_POLL_MS 100
+#endif
+#ifndef PI_DOMAIN_NORMAL_WEIGHT
+#define PI_DOMAIN_NORMAL_WEIGHT 100
+#endif
+#ifndef PI_DOMAIN_SPECULATION_WEIGHT
+#define PI_DOMAIN_SPECULATION_WEIGHT 1
+#endif
 #ifndef PI_DOMAIN_RING_WAKEUP_BATCH
 #define PI_DOMAIN_RING_WAKEUP_BATCH 256
 #endif
@@ -44,7 +71,8 @@ enum pi_domain_operation {
   PI_DOMAIN_OVERLAY_UMOUNT,
   PI_DOMAIN_PRIORITY,
   PI_DOMAIN_NS_SETUP,
-  PI_DOMAIN_DIR_CHANGES
+  PI_DOMAIN_DIR_CHANGES,
+  PI_DOMAIN_NOTIFY
 };
 struct pi_dev_proj_key {
   unsigned long long owner;
@@ -300,7 +328,7 @@ static inline int pi_domain_exchange_fd(int channel, struct pi_domain_packet *pa
     error = packet->domain && packet->domain < 4096 ? (int)packet->domain : EPROTO;
   else if (packet->operation != operation)
     error = EPROTO;
-  else if (operation == PI_DOMAIN_TRACE) {
+  else if (operation == PI_DOMAIN_TRACE || operation == PI_DOMAIN_NOTIFY) {
     if (descriptor < 0 || packet->count != 1)
       error = EPROTO;
     else

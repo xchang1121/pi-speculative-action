@@ -13,29 +13,10 @@ export const DEFAULT_SPECULATIVE_CONFIG = deepFreeze({
 	},
 	nativeBuild: {
 		domainValues: 4096,
-		domainLimit: 256,
-		domainRecords: 65536,
-		domainInflightRecords: 8192,
-		domainVersionRecords: 524288,
 		domainRoots: 4,
 		domainAncestors: 64,
 		domainEventBytes: 4096,
-		domainInputBytes: 2 * 1024 * 1024,
-		domainInputFrames: 256,
 		domainTraceBytes: 1024 * 1024 * 1024,
-		domainRingBytes: 64 * 1024 * 1024,
-		domainExchangeMs: 2000,
-		domainPollMs: 100,
-		domainNormalWeight: 100,
-		domainSpeculationWeight: 1,
-		heldStringBytes: 8192,
-		heldBridgeBytes: 1024 * 1024,
-		heldAuxiliaryBytes: 4096,
-		heldRouteFields: 32,
-		heldVectorEntries: 1048576,
-		heldLineBytes: 32768,
-		heldPollMs: 5000,
-		heldReadBytes: 65536,
 	},
 	selfSpeculation: {
 		enabled: false,
@@ -82,7 +63,6 @@ export const DEFAULT_SPECULATIVE_CONFIG = deepFreeze({
 		startupTimeoutMs: 10000,
 		terminateGraceMs: 1000,
 		hostOutputBytes: 16 * 1024 * 1024,
-		tracePreviewBytes: 1024 * 1024,
 		diagnosticCharacters: 4096,
 		interpreterImages: 16,
 		interpreterProgramHeaders: 64,
@@ -123,6 +103,7 @@ export const DEFAULT_SPECULATIVE_CONFIG = deepFreeze({
 		isolatedEnvironment: {} as Record<string, string>,
 		replayAcceptedTaints: [] as ProvenanceTaint[],
 		maxProcesses: 4096,
+		maxActorColdInspections: 64,
 		maxRequestBytes: 4 * 1024 * 1024,
 		maxCaptureBytes: 512 * 1024 * 1024,
 		maxCapturedOutputBytes: 128 * 1024 * 1024,
@@ -167,7 +148,6 @@ export const DEFAULT_SPECULATIVE_CONFIG = deepFreeze({
 		thinkfsIdleTtlMs: 300000,
 		thinkfsMaxHotBranches: 64,
 		thinkfsMaxFuseMounts: 64,
-		maxPinnedObjects: 64,
 		maxHistoryEntries: 4096,
 		maxTreeEntries: 500000,
 		maxTreeBytes: 2 * 1024 * 1024 * 1024,
@@ -329,8 +309,6 @@ export function resolveSpeculativeConfig(input?: SpeculativeConfigInput): Specul
 	const { filesystem, nativeBuild } = config;
 	if (nativeBuild.domainValues < 8 || nativeBuild.domainValues * 8 + 16 > 2147483647)
 		fail("nativeBuild.domainValues");
-	if (nativeBuild.domainRingBytes < 4096 || Math.log2(nativeBuild.domainRingBytes) % 1)
-		fail("nativeBuild.domainRingBytes");
 	if (filesystem.chunkBytes < 4 || filesystem.chunkBytes > filesystem.maxReadBytes)
 		fail("filesystem.chunkBytes");
 	resolvedConfigs.add(config);

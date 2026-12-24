@@ -3,7 +3,7 @@ import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import { once } from "node:events";
 import { json } from "node:stream/consumers";
-import { lutimes, mkdir, mkdtemp, open, readFile, readdir, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { lutimes, mkdir, mkdtemp, open, readFile, readdir, realpath, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -12,7 +12,7 @@ import { settledFilesystemStat } from "../src/filesystem-evidence.ts";
 import { WorkspaceStructureCapture } from "../src/workspace-sandbox.ts";
 import { readContent } from "../src/content-chunks.ts";
 import { fileURLToPath } from "node:url";
-import { executionDomainCollector, resolveLinuxExecHelper } from "../src/linux-held-exec.ts";
+import { executionDomainCollector, executionDomainProof, resolveLinuxExecHelper } from "../src/linux-held-exec.ts";
 import * as observer from "../src/execution-observer.ts";
 import { executionRecords, observeExecution, traceTail } from "../src/execution-observer.ts";
 import { createReadTool } from "@earendil-works/pi-coding-agent";
@@ -824,4 +824,38 @@ test("executionRecords retires calls safely across out-of-order rejection, exit,
 	expect(() => reader.read()).not.toThrow();
 	expect(reader.journal.some((r) => r.incomplete === "native_metadata_rejected")).toBe(true);
 	expect(reader.journal.some((r) => r.incomplete === "interrupted_execution_call:openat")).toBe(true);
+});
+
+linux("directory-entry absence continuity ignores sibling churn and rejects target create/unlink or rename", async () => {
+	const root = await mkdtemp(path.join(os.tmpdir(), "pi-entry-absence-"));
+	const dir = path.join(root, "ext");
+	await mkdir(dir, { recursive: true });
+	const target = path.join(dir, "missing.conf");
+	const sibling = path.join(dir, "sibling.tmp");
+	const other = path.join(dir, "other.tmp");
+	const helper = await resolveLinuxExecHelper();
+	const collector = await executionDomainCollector(helper);
+	const proof = executionDomainProof(collector, root);
+	try {
+		const verifySibling = proof.seal([{ kind: "absence", path: target }], (p: string) => p);
+		await writeFile(sibling, "x");
+		await rm(sibling);
+		expect(verifySibling()).toBe(true);
+
+		const proof2 = proof.snapshot();
+		const verifyTarget = proof2.seal([{ kind: "absence", path: target }], (p: string) => p);
+		await writeFile(target, "created");
+		await rm(target);
+		expect(verifyTarget()).toBe(false);
+
+		const proof3 = proof.snapshot();
+		const verifyRename = proof3.seal([{ kind: "absence", path: target }], (p: string) => p);
+		await writeFile(other, "src");
+		await rename(other, target);
+		await rm(target);
+		expect(verifyRename()).toBe(false);
+	} finally {
+		proof.close();
+		await rm(root, { recursive: true, force: true });
+	}
 });

@@ -420,13 +420,6 @@ interface Handle<Output> {
 	completion: Promise<RunCompletion<Output>>;
 	detach?: () => void;
 }
-const ACTOR_LIVE_ROUTE: SpeculativeExecutionRoute = Object.freeze({
-	isolation: "runtime_sandbox",
-	reuse: "exclusive_branch",
-	scope: "runtime",
-	backend: "actor_live",
-	fingerprint: "actor_live",
-});
 /** Transparent computation cache serving authoritative and speculative callers with unified lifecycle ownership. */
 export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 	private readonly pool = new CandidateStore<Output>();
@@ -1199,7 +1192,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 				return {
 					output,
 					served: true,
-					reuseKind: view.execution ? ("inputs" as const) : match.kind,
+					reuseKind: match.kind === "exact" ? ("exact" as const) : view.execution ? ("inputs" as const) : match.kind,
 					producerRunID: entry.id,
 					toolExecution: view.execution ?? execution.toolExecution,
 					reusedInterval: !view.execution || !!view.reused,
@@ -1258,11 +1251,11 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		let admitted: (() => void) | undefined;
 		const capacity = new AbortController();
 		let pinned: { readonly entry: Entry<Output>; readonly release: () => void } | undefined;
-		const releasePinned = async () => {
+		const releasePinned = () => {
 			if (!pinned) return;
 			const prior = pinned;
 			pinned = undefined;
-			await this.unpin(prior.entry, prior.release);
+			this.unpin(prior.entry, prior.release);
 		};
 		handle.completion = this.lifetime.track(
 			(async (): Promise<RunCompletion<Output>> => {
@@ -1294,7 +1287,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 							base = base.parent;
 						}
 						if (pinned?.entry !== base) {
-							await releasePinned();
+							releasePinned();
 							if (base) {
 								if (!this.canFork(base)) continue;
 								pinned = { entry: base, release: base.lease.retain() };
@@ -1384,7 +1377,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 						: { status: "rejected", reason: errorDetail(error) };
 				} finally {
 					admitted?.();
-					await releasePinned();
+					releasePinned();
 					handle.settled = true;
 					if (!handle.entry || handle.released || handle.detached) this.release(id);
 					if (parent && --parent.parentUsers === 0 && parent.released) this.release(parent.id);
@@ -1498,17 +1491,20 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 							capture = candidate;
 						}
 					}
-					actorEntry = this.makeEntry(call, key, capture?.route ?? ACTOR_LIVE_ROUTE, id);
-					if (key && capture && !capture.inputsOnly && capture.route.reuse === "shared_result")
-						this.pool.insert(actorEntry);
-					if (capture?.inputSource) {
-						actorEntry.inputSource = capture.inputSource;
-						this.running.add(actorEntry);
+					if (capture) {
+						actorEntry = this.makeEntry(call, key, capture.route, id);
+						if (key && !capture.inputsOnly && capture.route.reuse === "shared_result")
+							this.pool.insert(actorEntry);
+						if (capture.inputSource) {
+							actorEntry.inputSource = capture.inputSource;
+							this.running.add(actorEntry);
+						}
 					}
 				} finally {
 					opened?.();
 				}
-				const releaseActorLease = actorEntry.lease.retain({ boosted: true, signal });
+				const actorLease = actorEntry?.lease ?? new ComputationLease(this.hooks.acceptOperationScope);
+				const releaseActorLease = actorLease.retain({ boosted: true, signal });
 				const inputs = this.borrow(actorEntry);
 				const dependencies: TimelineDependency[] = [];
 				const nativeObserved = !backend ? this.hooks.observeNativeWorkspace?.(call, key) : undefined;
@@ -1527,7 +1523,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 				};
 				try {
 					const { output, computation } = await TimelineInterval.measure(
-						() => withForegroundPriority(() => this.hooks.native(call, key, signal, { inputs: inputs.lookup, lease: actorEntry!.lease }, dependencies)),
+						() => withForegroundPriority(() => this.hooks.native(call, key, signal, { inputs: inputs.lookup, lease: actorLease }, dependencies)),
 						() => [...dependencies, ...(capture?.computationDependencies ?? [])],
 						{ id, source: "actor_result" },
 					);
@@ -1564,7 +1560,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 						}
 					}
 					if (key) await this.hooks.observed?.(call, key).catch(() => {});
-					return { output, served: false, toolExecution: computation, producerRunID: id };
+					return { output, served: false, toolExecution: computation };
 				} finally {
 					finalizeNativeInvalidation(false);
 					releaseActorLease();
@@ -1629,7 +1625,6 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		for (const entry of this.running) entry.controller.abort();
 		return this.lifetime.close(async () => {
 			await this.lifetime.drain();
-			for (const handle of [...this.handles.values()]) if (handle.entry) this.remove(handle.entry);
 			for (const entry of [...this.pool.cached]) this.remove(entry);
 			this.handles.clear();
 		});

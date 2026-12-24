@@ -320,8 +320,12 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 					qualifiedDrivers.set(path.resolve(cwd), selected);
 				},
 				refresh: (cwd, writtenPaths) => {
-					if (writtenPaths?.length) workspaceSandbox.recordKnownWrites(cwd, writtenPaths);
-					else workspaceSandbox.prewarm(cwd);
+					if (writtenPaths?.length) {
+						workspaceSandbox.recordKnownWrites(cwd, writtenPaths);
+						backend.notifyWorkspaceWrites(cwd);
+					} else {
+						workspaceSandbox.prewarm(cwd);
+					}
 				},
 				execute: async (context) => {
 					const invocation = processInvocation(context.action.executionContext);

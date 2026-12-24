@@ -2679,6 +2679,10 @@ struct domain {
   int observing;
   int killed;
   int trace;
+  /* Stored as fd + 1 so zero-initialization keeps them cleanly closed. */
+  int notify_tx;
+  int notify_armed;
+  int kill_events_fd;
   unsigned char *events;
   uint64_t event_bytes;
   uint64_t event_read;
@@ -2791,12 +2795,6 @@ static int io_control_enabled;
 static int pids_control_enabled;
 #define PI_STR_INNER(x) #x
 #define PI_STR(x) PI_STR_INNER(x)
-#ifndef PI_DOMAIN_NORMAL_WEIGHT
-#define PI_DOMAIN_NORMAL_WEIGHT 100
-#endif
-#ifndef PI_DOMAIN_SPECULATION_WEIGHT
-#define PI_DOMAIN_SPECULATION_WEIGHT 1
-#endif
 static const char PI_DOMAIN_NORMAL_CPU_WEIGHT[] = PI_STR(PI_DOMAIN_NORMAL_WEIGHT);
 static const char PI_DOMAIN_SPECULATION_CPU_WEIGHT[] = PI_STR(PI_DOMAIN_SPECULATION_WEIGHT);
 static const char PI_DOMAIN_NORMAL_IO_WEIGHT[] = "default " PI_STR(PI_DOMAIN_NORMAL_WEIGHT);
@@ -3038,12 +3036,32 @@ static int retire(struct domain *group, struct ring_buffer *events) {
       }
     }
   }
+  if (group->kill_events_fd)
+    close(group->kill_events_fd - 1);
+  if (group->notify_tx)
+    close(group->notify_tx - 1);
   if (group->events)
     munmap(group->events, PI_DOMAIN_TRACE_BYTES);
   if (group->trace >= 0)
     close(group->trace);
   memset(group, 0, sizeof(*group));
   return 0;
+}
+
+static void domain_notify(struct domain *group, unsigned char signal) {
+  if (!group->notify_tx)
+    return;
+  if (signal == 1) {
+    if (group->notify_armed)
+      return;
+    group->notify_armed = 1;
+  }
+  ssize_t rc = send(group->notify_tx - 1, &signal, 1, MSG_DONTWAIT | MSG_NOSIGNAL);
+  if (rc < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+    close(group->notify_tx - 1);
+    group->notify_tx = 0;
+    group->notify_armed = 0;
+  }
 }
 
 static int metadata_record(void *context, void *data, size_t bytes) {
@@ -3060,6 +3078,7 @@ static int metadata_record(void *context, void *data, size_t bytes) {
     if (!group->events || used > PI_DOMAIN_TRACE_BYTES || length > PI_DOMAIN_TRACE_BYTES - used) {
       group->event_lost = 1;
       group->event_count++;
+      domain_notify(group, 1);
       return 0;
     }
     size_t pos = (size_t)(group->event_bytes % PI_DOMAIN_TRACE_BYTES);
@@ -3072,6 +3091,8 @@ static int metadata_record(void *context, void *data, size_t bytes) {
     }
     group->event_bytes += length;
     group->event_count++;
+    if (!group->observing || event->kind == PI_EXIT || event->kind == PI_EXEC)
+      domain_notify(group, 1);
     return 0;
   }
   return 0;
@@ -4389,9 +4410,42 @@ static int respond(struct pi_domain_packet *message, const struct ucred *peer, p
     }
     unsigned long long populated = 1;
     if (!read_cgroup_populated(group->path, &populated)) {
+      if (populated != 0 && !group->kill_events_fd) {
+        char events_path[PATH_MAX];
+        if (snprintf(events_path, sizeof(events_path), "%s/cgroup.events", group->path) <
+            (int)sizeof(events_path)) {
+          int efd = open(events_path, O_RDONLY | O_CLOEXEC);
+          if (efd >= 0) {
+            char scratch[128];
+            (void)read(efd, scratch, sizeof(scratch));
+            if (!read_cgroup_populated(group->path, &populated) && populated == 0)
+              close(efd);
+            else
+              group->kill_events_fd = efd + 1;
+          }
+        }
+      }
       message->values[0] = populated;
       message->count = 1;
     }
+    return 0;
+  }
+  if (message->operation == PI_DOMAIN_NOTIFY) {
+    if (message->count)
+      return EINVAL;
+    if (group->notify_tx) {
+      close(group->notify_tx - 1);
+      group->notify_tx = 0;
+      group->notify_armed = 0;
+    }
+    int pair[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, pair))
+      return errno;
+    group->notify_tx = pair[0] + 1;
+    group->notify_armed = 0;
+    *descriptor = pair[1];
+    message->count = 1;
+    message->values[0] = 0;
     return 0;
   }
   if (message->operation == PI_DOMAIN_PRIORITY) {
@@ -4464,6 +4518,7 @@ static int respond(struct pi_domain_packet *message, const struct ucred *peer, p
     }
     if (group->event_count < state.metadata_records)
       return EAGAIN;
+    group->notify_armed = 0;
     message->count = 4;
     message->values[0] = group->event_bytes;
     message->values[1] = state.metadata_records;
@@ -4916,13 +4971,43 @@ int main(int argc, char **argv) {
     }
     if (completed < 0 && errno != EINTR)
       break;
-    struct pollfd ready[2] = {{.fd = server, .events = POLLIN},
-                              {.fd = ring_buffer__epoll_fd(events), .events = POLLIN}};
-    int ready_count = poll(ready, 2, PI_DOMAIN_POLL_MS);
+    struct pollfd ready[2 + PI_DOMAIN_LIMIT];
+    unsigned kill_group_idx[PI_DOMAIN_LIMIT];
+    nfds_t nfds = 2;
+    ready[0] = (struct pollfd){.fd = server, .events = POLLIN};
+    ready[1] = (struct pollfd){.fd = ring_buffer__epoll_fd(events), .events = POLLIN};
+    for (unsigned i = 0; i < PI_DOMAIN_LIMIT; i++) {
+      if (groups[i].id && groups[i].kill_events_fd) {
+        kill_group_idx[nfds - 2] = i;
+        ready[nfds++] = (struct pollfd){.fd = groups[i].kill_events_fd - 1, .events = POLLPRI | POLLERR};
+      }
+    }
+    int ready_count = poll(ready, nfds, PI_DOMAIN_POLL_MS);
     if (ready_count < 0) {
       if (errno == EINTR)
         continue;
       break;
+    }
+    if (ready_count > 0) {
+      for (nfds_t k = 2; k < nfds; k++) {
+        if (!(ready[k].revents & (POLLPRI | POLLERR | POLLHUP)))
+          continue;
+        struct domain *g = &groups[kill_group_idx[k - 2]];
+        if (!g->id || !g->kill_events_fd)
+          continue;
+        int efd = g->kill_events_fd - 1;
+        char scratch[128];
+        (void)pread(efd, scratch, sizeof(scratch), 0);
+        unsigned long long populated = 1;
+        if (!read_cgroup_populated(g->path, &populated) && populated == 0) {
+          close(efd);
+          g->kill_events_fd = 0;
+          domain_notify(g, 2);
+        } else if (ready[k].revents & POLLHUP) {
+          close(efd);
+          g->kill_events_fd = 0;
+        }
+      }
     }
     if (ring_buffer__consume(events) < 0)
       break;
@@ -4967,6 +5052,8 @@ int main(int argc, char **argv) {
       memcpy(CMSG_DATA(header), &descriptor, sizeof(descriptor));
     }
     (void)pi_domain_message(connection, &response, 0);
+    if (!error && descriptor >= 0 && message.operation == PI_DOMAIN_NOTIFY)
+      close(descriptor);
     close(connection);
   }
 done:

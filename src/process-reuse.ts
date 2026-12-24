@@ -1010,7 +1010,7 @@ async function validateDependenciesInView(
 	walkTreeSync(root);
 	const syncEarly = await finishEarly();
 	if (syncEarly) return syncEarly;
-	let occupiedPorts: Promise<ReadonlySet<number>> | undefined;
+	let occupiedPorts: ReadonlySet<number> | undefined;
 	if (pendingAsync.length) {
 		await mapFilesystem(
 			pendingAsync,
@@ -1086,7 +1086,9 @@ async function validateDependenciesInView(
 								result = await probeLock(physicalPath, expected.path, expected.exclusive, view, onStat);
 								break;
 							case "free_port":
-								result = await probeFreePort(expected.path, expected.port, () => (occupiedPorts ??= readOccupiedHostPorts()));
+								result = (occupiedPorts ??= readOccupiedHostPortsSync()).has(expected.port)
+									? undefined
+									: { kind: "free_port", path: expected.path, port: expected.port };
 								break;
 						}
 					}
@@ -1253,17 +1255,6 @@ async function probeLock(
 	const info = await view.stat(physicalPath);
 	onStat?.(physicalPath, info, false);
 	return info.isFile() && !isFileLockHeldSync(info, exclusive) ? { kind: "lock", path: logicalPath, exclusive } : undefined;
-}
-async function readOccupiedHostPorts(): Promise<ReadonlySet<number>> {
-	return readOccupiedHostPortsSync();
-}
-async function probeFreePort(
-	logicalPath: string,
-	port: number,
-	loadOccupied: () => Promise<ReadonlySet<number>>,
-): Promise<DependencyOf<"free_port"> | undefined> {
-	const occupied = await loadOccupied();
-	return occupied.has(port) ? undefined : { kind: "free_port", path: logicalPath, port };
 }
 function buildMetadataDependency(
 	logicalPath: string,
@@ -1903,7 +1894,6 @@ interface AcquireOptions<Plan> extends HandoffKeys {
 	readonly join?: boolean | (() => boolean);
 	readonly inputs?: ProcessInputView;
 	readonly waiterLease?: ComputationLease;
-	readonly excludeHandoff?: (handoff: ProcessHandoff) => boolean;
 	readonly onRetryAfterDelivery?: () => void;
 	/** A negative lookup may request capacity. Only a producer that owns execution may become joinable. */
 	readonly acquireExecution?: (changed: AbortSignal) => Promise<void>;
@@ -1985,8 +1975,8 @@ export class ProcessHandoffRegistry {
 		const outputs: Promise<void>[] = [];
 		for (const work of this.active.get(owner) ?? []) {
 			if (work.state.status !== "running") continue;
-			if (!retain || work.state.interval === "enclosing") this.withdraw(work);
-			else if (work.state.interval === "independent") outputs.push(work.completion);
+			if (retain === "independent" && work.state.interval === "independent") outputs.push(work.completion);
+			else this.withdraw(work);
 		}
 		return outputs;
 	}
@@ -2076,11 +2066,10 @@ export class ProcessHandoffRegistry {
 				}
 				const stop = request.signal ? AbortSignal.any([changed.signal, request.signal]) : changed.signal;
 				const joinMode = !historyChecked ? false : typeof request.join === "function" ? request.join() : (request.join ?? true);
-				const rawRecords =
+				const records =
 					watchKeys.length === 1
 						? this.candidates(request.key)
 						: [...new Set(watchKeys.flatMap((k) => this.candidates(k)))];
-				const records = rawRecords.filter((record) => !request.excludeHandoff?.(record));
 				await using attempt = new LeaseScope();
 				const priorExcluded = new Set(consideredIds);
 				const liveBatch: ProcessProvenanceCertificate[] = [];
@@ -2528,13 +2517,15 @@ export class ProcessHandoffRegistry {
 		for (const key of record.keys) this.unindexKey(key, record);
 		this.wakeRecord(record);
 	}
-	fits(entries: number, bytes: number) {
-		return entries <= this.maxCompleted && bytes <= this.maxRetainedBytes;
-	}
 	private trim(): void {
 		let dirtyPinned = false;
 		for (const record of this.residents.values()) {
-			if (this.fits(this.completedCount, this.retainedBytes) && this.storedBytes <= this.store.limits.maxBytes) return;
+			if (
+				this.completedCount <= this.maxCompleted &&
+				this.retainedBytes <= this.maxRetainedBytes &&
+				this.storedBytes <= this.store.limits.maxBytes
+			)
+				return;
 			if (record.state.status === "running" || record.borrowers) continue;
 			if (record.dirty) {
 				dirtyPinned = true;

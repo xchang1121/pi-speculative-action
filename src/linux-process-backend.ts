@@ -1086,6 +1086,7 @@ interface ObservedImage {
 	readonly image: Awaited<ReturnType<typeof inspectHeldExecProcess>>;
 	readonly installed: { dev: bigint; ino: bigint };
 	readonly executablePath: string;
+	readonly prototype?: ExecPrototype;
 	readonly resolve: () => Promise<ExecPrototype | undefined>;
 }
 type ActorImageRecorder = (image: ObservedImage) => void;
@@ -1221,6 +1222,7 @@ export class LinuxProcessReuseBackend {
 	private readonly counters: MutableLinuxProcessReuseMetrics = emptyWorldReuseMetrics();
 	private readonly actorCounters: MutableLinuxProcessReuseMetrics = emptyWorldReuseMetrics();
 	private readonly rootWatchers = new Map<string, RootWatchState>();
+	private readonly activeSessionProbes = new Set<{ readonly root: string; readonly probes: SessionProbes }>();
 	private readonly replayWorkspace: WorkspaceSandboxService;
 	private disposal?: Promise<void>;
 	private producers = 0;
@@ -1266,6 +1268,12 @@ export class LinuxProcessReuseBackend {
 				};
 			},
 		});
+	}
+	notifyWorkspaceWrites(sourceRoot: string): void {
+		const root = path.resolve(sourceRoot);
+		for (const active of this.activeSessionProbes) {
+			if (active.root === root) active.probes.trigger();
+		}
 	}
 	private recordObservedStability(commandKey: string, prototype: ExecPrototype, weakKey: Sha256Digest, certificate: ProcessProvenanceCertificate): boolean {
 		if (this.unstableCommands.has(commandKey)) return false;
@@ -1825,7 +1833,7 @@ export class LinuxProcessReuseBackend {
 				this.hasReusableWork ||
 				(await this.store.mayHaveCertificates(undefined, request.signal));
 			let ended = began;
-			const coldInspectBudget = 64;
+			const coldInspectBudget = speculativeConfig().processReuse.maxActorColdInspections;
 			const monoToPerf = performance.now() - Number(process.hrtime.bigint()) / 1e6;
 			const rootSince = proof.version();
 			const stableDevices = speculativeConfig().processReuse.stableDevices;
@@ -1861,8 +1869,12 @@ export class LinuxProcessReuseBackend {
 				readonly startedAt: number;
 				readonly since: bigint | undefined;
 				readonly lease: ComputationLease;
+				readonly reservation?: ProcessReservation;
+				readonly releaseRunningLease: () => void;
 			};
-			const recordedChildren: ActorChildRecord[] = [];
+			const activeChildren: ActorChildRecord[] = [];
+			const childClosures: Promise<void>[] = [];
+			let commandExited = false;
 			const sealedNativeChildren: Array<{ readonly pid: number; readonly sealed: SealedChildSummary; readonly evidence: DynamicDependencyCertificate }> = [];
 			const fallbackObservations: ExecutionObservation[] = [];
 			let coldInspected = 0;
@@ -1943,77 +1955,131 @@ export class LinuxProcessReuseBackend {
 			const closeActorChild = async (
 				child: ActorChildRecord,
 				snap: TraceTail,
-				view: FilesystemReadView,
-				hostFacts: HostFactCache,
 				platformFingerprint: string,
-				yieldIdle: () => Promise<void>,
+				shared?: { readonly view: FilesystemReadView; readonly hostFacts: HostFactCache },
 			): Promise<void> => {
-				await yieldIdle();
-				if (publishSignal.aborted || replayed.has(child.source.pid)) return;
-				const { source, startedAt } = child;
-				const events = snap.byPid.get(source.pid);
-				const terminal = events?.at(-1);
-				const exitResult = terminal?.name === "terminated" ? terminal.result : undefined;
-				if (!events || exitResult === undefined) return;
-				const start = installedImageStart(events, source.installed);
-				if (start < 0 || (exitResult & 127) !== 0 || events.slice(0, start).some((e) => e.name === "terminated")) return;
+				let published = false;
+				const childDemand = new AbortController();
+				const stopDemand = child.lease.onBoost((boosted) => {
+					if (boosted) childDemand.abort();
+				});
+				const yieldChild = () =>
+					child.lease.isBoosted || child.lease.activeConsumers > 0
+						? Promise.resolve()
+						: waitForForegroundIdle(publishSignal, AbortSignal.any([this.publicationDemand.signal, childDemand.signal]));
 				try {
-					const endpoints = source.image.context.outputEndpoints;
-					const observed = await observeExecutionInterval(
-						snap,
-						{
-							image: source.image.executable, cwd: source.image.cwd, execution: { pid: source.pid, start },
-							outputEndpoints: endpoints, outputFlags: source.image.outputFlags ?? [0, 0],
-							captureOutput: true, platformFingerprint, scheduling: source.image.context.scheduling,
-							controlledSocket: channel, signal: publishSignal,
-						},
-						{ ...makeObserveEnv(view), requireEphemeralWrites: true },
-					);
-					if (observed.unsealedWrites || !observed.observation) {
-						if (canPublishCompleted) this.setError(undefined, "actor_child_unpublished:unsealed_writes", "tainted");
-						return;
-					}
-					const safeReplayed = collectSafeReplayed(observed.observation.pids ?? [], source.pid, endpoints, observed.ephemeralPaths);
-					if (!safeReplayed || !canPublishCompleted) {
-						fallbackObservations.push(observed.observation);
-						return;
-					}
-					const effects = nativeIntervalEffects(observed.observation, false);
-					if (effects.kind === "unproven") {
-						this.setError(undefined, `actor_child_unpublished:${effects.reason}`, "tainted");
-						fallbackObservations.push(observed.observation);
-						return;
-					}
-					const childPrototype = await source.resolve();
-					if (!childPrototype) {
-						fallbackObservations.push(observed.observation);
-						return;
-					}
-					const completedAt = Math.max(startedAt, terminal!.start + monoToPerf);
-					const entry = await sealNativeInterval({
-						hostFacts, since: child.since, prototype: childPrototype, observation: observed.observation,
-						exit: { kind: "code", code: exitResult >> 8 },
-						computation: new TimelineInterval(startedAt, completedAt),
-						effects, whole: false, intervalLease: child.lease,
-						ephemeralPaths: observed.ephemeralPaths, replayed: safeReplayed, yieldTurn: yieldIdle,
-					});
-					if (!entry) {
-						fallbackObservations.push(observed.observation);
-						return;
-					}
-					await yieldIdle();
-					await this.publishIntervalCertificates([entry]);
-					if (entry.input.dependencyCertificate.complete) {
-						const sealed = buildSealedChildSummary(
-							start, events[start]?.order, observed.observation, observed.observation.output, endpoints, observed.ephemeralPaths,
+					await yieldChild();
+					if (publishSignal.aborted || replayed.has(child.source.pid)) return;
+					const { source, startedAt } = child;
+					const events = snap.byPid.get(source.pid);
+					const terminal = events?.at(-1);
+					const exitResult = terminal?.name === "terminated" ? terminal.result : undefined;
+					if (!events || exitResult === undefined) return;
+					const start = installedImageStart(events, source.installed);
+					if (start < 0 || (exitResult & 127) !== 0 || events.slice(0, start).some((e) => e.name === "terminated")) return;
+					const runWithView = async (view: FilesystemReadView, hostFacts: HostFactCache) => {
+						const endpoints = source.image.context.outputEndpoints;
+						const observed = await observeExecutionInterval(
+							snap,
+							{
+								image: source.image.executable, cwd: source.image.cwd, execution: { pid: source.pid, start },
+								outputEndpoints: endpoints, outputFlags: source.image.outputFlags ?? [0, 0],
+								captureOutput: true, platformFingerprint, scheduling: source.image.context.scheduling,
+								controlledSocket: channel, signal: publishSignal,
+							},
+							{ ...makeObserveEnv(view), requireEphemeralWrites: true },
 						);
-						if (sealed)
-							sealedNativeChildren.push({ pid: source.pid, sealed, evidence: entry.input.dependencyCertificate });
+						if (observed.unsealedWrites || !observed.observation) {
+							if (canPublishCompleted) this.setError(undefined, "actor_child_unpublished:unsealed_writes", "tainted");
+							return;
+						}
+						const safeReplayed = collectSafeReplayed(observed.observation.pids ?? [], source.pid, endpoints, observed.ephemeralPaths);
+						if (!safeReplayed || !canPublishCompleted) {
+							fallbackObservations.push(observed.observation);
+							return;
+						}
+						const effects = nativeIntervalEffects(observed.observation, false);
+						if (effects.kind === "unproven") {
+							this.setError(undefined, `actor_child_unpublished:${effects.reason}`, "tainted");
+							fallbackObservations.push(observed.observation);
+							return;
+						}
+						const childPrototype = source.prototype ?? (await source.resolve());
+						if (!childPrototype) {
+							fallbackObservations.push(observed.observation);
+							return;
+						}
+						const completedAt = Math.max(startedAt, terminal!.start + monoToPerf);
+						const entry = await sealNativeInterval({
+							hostFacts, since: child.since, prototype: childPrototype, observation: observed.observation,
+							exit: { kind: "code", code: exitResult >> 8 },
+							computation: new TimelineInterval(startedAt, completedAt),
+							effects, whole: false, intervalLease: child.lease, reservation: child.reservation,
+							ephemeralPaths: observed.ephemeralPaths, replayed: safeReplayed, yieldTurn: yieldChild,
+						});
+						if (!entry) {
+							fallbackObservations.push(observed.observation);
+							return;
+						}
+						await yieldChild();
+						await this.publishIntervalCertificates([entry]);
+						published = true;
+						if (entry.input.dependencyCertificate.complete) {
+							const sealed = buildSealedChildSummary(
+								start, events[start]?.order, observed.observation, observed.observation.output, endpoints, observed.ephemeralPaths,
+							);
+							if (sealed)
+								sealedNativeChildren.push({ pid: source.pid, sealed, evidence: entry.input.dependencyCertificate });
+						}
+					};
+					if (shared) {
+						await runWithView(shared.view, shared.hostFacts);
+					} else {
+						await withRetainedFilesystemReadView(() =>
+							withFilesystemReadView(undefined, async (view) => {
+								syncDomainFacts(rootWatch);
+								const hostFacts = new HostFactCache({
+									view, sourceRoot: options.sourceRoot, deniedPaths, files, signal: publishSignal, backing: rootWatch.facts,
+								});
+								await runWithView(view, hostFacts);
+							}),
+						);
 					}
 				} catch (error) {
 					this.setError(undefined, `actor_child:${errorMessage(error)}`);
+				} finally {
+					stopDemand();
+					if (!published) this.handoffs.withdraw(child.reservation?.work);
 				}
 			};
+			const resolvedPlatform = () => prototype?.platformFingerprint ?? this.resolvePlatformFingerprint();
+			const childExitDriver = createEventDriver(async () => {
+				if (commandExited || !activeChildren.length || publishSignal.aborted) return;
+				const snap = await trace.read().catch(() => undefined);
+				if (!snap || commandExited || publishSignal.aborted) return;
+				const readyPlatform = await resolvedPlatform();
+				for (let i = activeChildren.length - 1; i >= 0; i--) {
+					const child = activeChildren[i]!;
+					const terminal = snap.byPid.get(child.source.pid)?.at(-1);
+					if (terminal?.name !== "terminated" || terminal.result === undefined) continue;
+					activeChildren.splice(i, 1);
+					child.releaseRunningLease();
+					if (child.reservation && (terminal.result & 127) === 0 && !replayed.has(child.source.pid))
+						this.handoffs.delivered(child.reservation.work);
+					childClosures.push(closeActorChild(child, snap, readyPlatform));
+				}
+			});
+			const stopActorChildNotify = recording.onTrace(() => {
+				if (!commandExited && activeChildren.length && !publishSignal.aborted) childExitDriver.trigger();
+			});
+			lifetime.defer(() => {
+				stopActorChildNotify();
+				childExitDriver.clear();
+				for (const child of activeChildren.splice(0)) {
+					child.releaseRunningLease();
+					this.handoffs.withdraw(child.reservation?.work);
+				}
+			});
 			const spawn = (held: boolean) => {
 				started = true;
 				return runSpawn([ready.dispatcher, "--output-channel=3", ...command], {
@@ -2034,16 +2100,30 @@ export class LinuxProcessReuseBackend {
 				const record: ActorImageRecorder | undefined = canAdopt ? (child) => {
 					const { pid, image } = child;
 					if (
-						recordedChildren.length >= coldInspectBudget ||
 						(pid === root.pid && image.executable === root.executable) || replayed.has(pid) ||
 						!isPublishableOutputEndpoints(image.context.outputEndpoints)
 					)
 						return;
-					recordedChildren.push({
+					const childLease = new ComputationLease();
+					let reservation: ProcessReservation | undefined;
+					if (child.prototype && actorScope && !publishSignal.aborted) {
+						const weakKey = processWeakKey(child.prototype);
+						const commandKey = processCommandKey(child.prototype.executablePath, child.prototype.argvDigest);
+						if (!this.unstableCommands.has(commandKey)) {
+							const work = this.handoffs.begin(
+								{ key: weakKey, scope: actorScope },
+								{ executablePath: child.executablePath, lease: childLease, commandKey },
+							);
+							if (work) reservation = { weakKey, commandKey, work };
+						}
+					}
+					activeChildren.push({
 						source: child,
 						startedAt: performance.now(),
 						since: proof.version(),
-						lease: new ComputationLease(),
+						lease: childLease,
+						reservation,
+						releaseRunningLease: childLease.retain({ signal: publishSignal }),
 					});
 				} : undefined;
 				const runHeldDecision = async (held: HeldExecProcess, preBarrier: boolean): Promise<HeldExecDecision> => {
@@ -2115,13 +2195,20 @@ export class LinuxProcessReuseBackend {
 					}
 				: undefined;
 			const finishActorCommand = async () => {
+				commandExited = true;
+				stopActorChildNotify();
+				childExitDriver.clear();
 				const yieldIdle = () => waitForForegroundIdle(publishSignal, this.publicationDemand.signal);
 				await yieldIdle();
-				if (publishSignal.aborted || (!recordedChildren.length && !canAdopt && !files)) {
+				if (publishSignal.aborted || (!activeChildren.length && !childClosures.length && !canAdopt && !files)) {
 					this.handoffs.withdraw(rootInterval?.reservation?.work);
+					for (const child of activeChildren.splice(0)) {
+						child.releaseRunningLease();
+						this.handoffs.withdraw(child.reservation?.work);
+					}
 					return;
 				}
-				const platformFingerprint = prototype?.platformFingerprint ?? (await this.resolvePlatformFingerprint());
+				const platformFingerprint = await resolvedPlatform();
 				const snapshotTrace = await trace.read();
 				await withFilesystemReadView(undefined, async (view) => {
 					await yieldIdle();
@@ -2130,13 +2217,21 @@ export class LinuxProcessReuseBackend {
 						view, sourceRoot: options.sourceRoot, deniedPaths, files, signal: publishSignal, backing: rootWatch.facts,
 					});
 					try {
-						if (recordedChildren.length && !publishSignal.aborted) {
+						const remaining = activeChildren.splice(0);
+						for (const child of remaining) {
+							child.releaseRunningLease();
+							const terminal = snapshotTrace.byPid.get(child.source.pid)?.at(-1);
+							if (child.reservation && terminal?.name === "terminated" && terminal.result !== undefined && (terminal.result & 127) === 0 && !replayed.has(child.source.pid))
+								this.handoffs.delivered(child.reservation.work);
+						}
+						if (remaining.length && !publishSignal.aborted) {
 							await mapFilesystem(
-								recordedChildren,
-								(child) => closeActorChild(child, snapshotTrace, view, hostFacts, platformFingerprint, yieldIdle),
+								remaining,
+								(child) => closeActorChild(child, snapshotTrace, platformFingerprint, { view, hostFacts }),
 								publishSignal,
 							);
 						}
+						if (childClosures.length) await Promise.allSettled(childClosures);
 						if (rootInterval && !publishSignal.aborted) {
 							const rootCaptureOutput = canAdopt && rootInterval.output.captureComplete !== false;
 							const rootSealedChildren = buildSealedChildren(sealedNativeChildren, rootCaptureOutput, rootInterval.outputEndpoints);
@@ -2699,32 +2794,16 @@ export class LinuxProcessReuseBackend {
 			resolveExternalReleased = resolve;
 		});
 		let externalReleaseStarted = false;
-		let externalReleaseTimer: ReturnType<typeof setTimeout> | undefined;
-		const stopExternalReleaseTimer = () => {
-			if (externalReleaseTimer !== undefined) {
-				clearTimeout(externalReleaseTimer);
-				externalReleaseTimer = undefined;
-			}
-		};
 		const startExternalReleaseMonitor = () => {
 			if (externalReleaseStarted) return;
 			externalReleaseStarted = true;
 			// Retirement releases the execution slot. Completed intervals retain their proof until publication.
 			if (!(input.signal?.reason instanceof ExecutionRetired)) controller.abort(input.signal?.reason);
-			const poll = () => {
-				externalReleaseTimer = undefined;
-				const killed = domain.kill();
-				if (!killed.ok) return; // Fail closed: release resolves in close() finally.
-				if (killed.populated === 0) {
-					resolveExternalReleased();
-					return;
-				}
-				externalReleaseTimer = setTimeout(poll, speculativeConfig().filesystem.overlayPollMs);
-				externalReleaseTimer.unref?.();
-			};
-			poll();
+			domain.onPopulatedZero(resolveExternalReleased);
+			const killed = domain.kill();
+			if (!killed.ok) return; // Fail closed: release resolves in close() finally.
+			if (killed.populated === 0) resolveExternalReleased();
 		};
-		allocation.defer(stopExternalReleaseTimer);
 		if (input.signal) {
 			if (input.signal.aborted) startExternalReleaseMonitor();
 			else {
@@ -2735,6 +2814,11 @@ export class LinuxProcessReuseBackend {
 		allocation.defer(computation.lease.onBoost((priority) => {
 			if (!domain.closed) domain.priority?.(priority);
 		}));
+		const probes = new SessionProbes();
+		allocation.defer(domain.onTrace(() => probes.trigger()));
+		const probeEntry = { root: sourceRoot, probes };
+		this.activeSessionProbes.add(probeEntry);
+		allocation.defer(() => this.activeSessionProbes.delete(probeEntry));
 		committed = true;
 		const resources = allocation.move();
 		const session = {
@@ -2766,7 +2850,7 @@ export class LinuxProcessReuseBackend {
 			lifecycle: new RuntimeLifecycleLane(),
 			// One physical session setup, shared by every result that depended on it.
 			preparation: undefined as TimelineDependency | undefined,
-			probes: new SessionProbes(),
+			probes,
 			resolveExternalReleased,
 			// Concurrent writers retain their live trace or settled writes for ownership attribution.
 			writers: workspaceWriterRecords(input.workspace),
@@ -3419,7 +3503,6 @@ export class LinuxProcessReuseBackend {
 						let lastHostChangeEpoch = -1;
 						let lastTailVersion = -1;
 						let lastHostCheckTailVersion = -1;
-						let lastHostProofVersion = runHostSince;
 						let checkedWriteIndex = 0;
 						const seenReadTargets = new Set<string>();
 						const seenListedTargets = new Set<string>();
@@ -3428,16 +3511,7 @@ export class LinuxProcessReuseBackend {
 						const changedWorkspaceFiles = new Set<string>();
 						const seenExternalMissing = new Set<string>();
 						const seenExternalStats = new Map<string, Sha256Digest>();
-						const hostQueries = new Map<
-							string,
-							{
-								readonly query: { dev: bigint; ino: bigint; contents?: boolean; atime?: boolean; entryName?: string };
-								kind: "read" | "absence" | "stat";
-								target: string;
-								statKeys?: Set<string>;
-							}
-						>();
-						let hostQueriesDirty = false;
+						const hostTracker = runHostSince !== undefined ? session.hostProof.createTracker(runHostSince) : undefined;
 						const isTrackableExternal = (rawPath: string, snap: TraceTail): string | undefined => {
 							if (snap.writtenPaths?.has(rawPath)) return undefined;
 							const info = boundary.classify(rawPath);
@@ -3450,76 +3524,16 @@ export class LinuxProcessReuseBackend {
 								return undefined;
 							return info.target;
 						};
-						const trackHostQuery = (
-							key: string,
-							query: { dev: bigint; ino: bigint; contents?: boolean; atime?: boolean; entryName?: string },
-							kind: "read" | "absence" | "stat",
-							target: string,
-							statKey?: string,
-						) => {
-							const existing = hostQueries.get(key);
-							if (!existing) {
-								hostQueries.set(key, {
-									query,
-									kind,
-									target,
-									...(statKey ? { statKeys: new Set([statKey]) } : {}),
-								});
-								hostQueriesDirty = true;
-								return;
-							}
-							if (query.contents && existing.query.contents === false) {
-								existing.query.contents = true;
-								hostQueriesDirty = true;
-							}
-							if (query.atime && !existing.query.atime) {
-								existing.query.atime = true;
-								hostQueriesDirty = true;
-							}
-							if (kind === "read") existing.kind = "read";
-							if (statKey) {
-								existing.statKeys ??= new Set();
-								existing.statKeys.add(statKey);
-							}
-						};
 						const checkHostContinuity = async (
 							snap: TraceTail,
 						): Promise<LiveAdoptabilityResult | undefined> => {
-							if (runHostSince === undefined || (!waiting?.size && !session.task.lease.isBoosted)) return undefined;
+							if (!hostTracker || (!waiting?.size && !session.task.lease.isBoosted)) return undefined;
 							if (snap.missingPaths) {
 								for (const rawPath of snap.missingPaths) {
 									if (seenExternalMissing.has(rawPath)) continue;
 									seenExternalMissing.add(rawPath);
 									const target = isTrackableExternal(rawPath, snap);
-									if (!target) continue;
-									let firstMissing = target;
-									let dir = path.dirname(target);
-									for (;;) {
-										try {
-											const dirStat = lstatSync(dir, { bigint: true });
-											if (dirStat.isDirectory()) {
-												const entryName = path.basename(firstMissing);
-												trackHostQuery(
-													`${dirStat.dev}:${dirStat.ino}`,
-													{ dev: dirStat.dev, ino: dirStat.ino, contents: false },
-													"absence",
-													dir,
-												);
-												if (entryName)
-													trackHostQuery(
-														`${dirStat.dev}:${dirStat.ino}:${entryName}`,
-														{ dev: dirStat.dev, ino: dirStat.ino, entryName },
-														"absence",
-														firstMissing,
-													);
-											}
-											break;
-										} catch (error) {
-											if (!missing(error) || dir === path.dirname(dir)) break;
-											firstMissing = dir;
-											dir = path.dirname(dir);
-										}
-									}
+									if (target) hostTracker.trackAbsence(target);
 								}
 							}
 							if (snap.liveStats) {
@@ -3529,45 +3543,23 @@ export class LinuxProcessReuseBackend {
 									if (snap.selfRelatimeKeys?.has(statKey)) continue;
 									const target = isTrackableExternal(obs.target, snap);
 									if (!target) continue;
-									try {
-										const info = obs.follow ? statSync(target, { bigint: true }) : lstatSync(target, { bigint: true });
-										const fields = obs.fields ?? FILESYSTEM_OBSERVATION_FIELDS;
-										trackHostQuery(
-											`${info.dev}:${info.ino}`,
-											{ dev: info.dev, ino: info.ino, contents: true, atime: fields.includes("atimeNs") },
-											"stat",
-											target,
-											statKey,
-										);
-									} catch {
-										/* Missing external stat target is verified at seal time. */
-									}
+									const fields = obs.fields ?? FILESYSTEM_OBSERVATION_FIELDS;
+									hostTracker.trackStat(target, obs.follow, fields.includes("atimeNs"), statKey);
 								}
 							}
-							const hostVersion = session.hostProof.version();
-							if (hostVersion === undefined)
-								return { reason: session.hostProof.reason || "observer_discontinuity", transient: true };
-							if (!hostQueries.size || (!hostQueriesDirty && hostVersion === lastHostProofVersion))
-								return undefined;
-							lastHostProofVersion = hostVersion;
-							hostQueriesDirty = false;
-							const checked = session.hostProof.changes(
-								runHostSince,
-								[...hostQueries.values()].map((item) => item.query),
-							);
-							if (!checked)
-								return { reason: session.hostProof.reason || "observer_discontinuity", transient: true };
-							if (!checked.objects.size) return undefined;
+							const check = hostTracker.checkChanges();
+							if (check.kind === "discontinuity") return { reason: check.reason, transient: true };
+							if (check.kind === "clean" || !check.objects.size) return undefined;
 							let freshSnap: TraceTail | undefined;
-							for (const changedKey of checked.objects) {
-								const tracked = hostQueries.get(changedKey);
+							for (const changedKey of check.objects) {
+								const tracked = check.tracked.get(changedKey);
 								if (!tracked) continue;
 								if (snap.writtenPaths?.has(tracked.target)) continue;
 								if (
 									tracked.kind === "absence" ||
 									(tracked.kind === "read" &&
-										(!tracked.query.atime ||
-											!session.hostProof.isPureAtimeChange(tracked.query.dev, tracked.query.ino, runHostSince)))
+										(!tracked.atime ||
+											!session.hostProof.isPureAtimeChange(tracked.dev, tracked.ino, runHostSince)))
 								) {
 									const label = tracked.kind === "absence" ? `absence:${tracked.target}` : tracked.target;
 									this.setError(undefined, `actor_running_input_changed:${label}`);
@@ -3761,19 +3753,8 @@ export class LinuxProcessReuseBackend {
 											}
 											continue;
 										}
-										if (info.kind === "external" && !classifyObservedSpecialPath(info.target)) {
-											try {
-												const st = statSync(info.target, { bigint: true });
-												trackHostQuery(
-													`${st.dev}:${st.ino}`,
-													{ dev: st.dev, ino: st.ino, contents: true, atime: false },
-													"read",
-													info.target,
-												);
-											} catch {
-												/* Missing or unreadable external path is verified at seal time. */
-											}
-										}
+										if (hostTracker && info.kind === "external" && !classifyObservedSpecialPath(info.target))
+											hostTracker.trackRead(info.target);
 									}
 									return undefined;
 								};
@@ -4882,7 +4863,8 @@ export class LinuxProcessReuseBackend {
 				};
 				let verified: ReturnType<typeof resolveImage> | undefined;
 				const resolve = () => verified ??= resolveImage();
-				record?.({ pid: process.pid, image: snapshot, installed: installedStat, executablePath, resolve });
+				const readyPrototype = identity ?? (cachedExe ? describe(`sha256:${cachedExe.hash}`) : undefined);
+				record?.({ pid: process.pid, image: snapshot, installed: installedStat, executablePath, ...(readyPrototype ? { prototype: readyPrototype } : {}), resolve });
 				return measured({ kind: "continue" });
 			};
 			if (!available) {
@@ -5159,45 +5141,49 @@ function markSessionUnadoptable(
 }
 type LiveProbe = (snap?: TraceTail) => Promise<boolean>;
 
-// The running interval owns its subscription. Each distinct trace is read once per tick.
+function createEventDriver(run: () => Promise<void>) {
+	let scheduled: ReturnType<typeof setImmediate> | undefined;
+	let active = false, pending = false;
+	const trigger = () => {
+		if (active) { pending = true; return; }
+		if (scheduled) return;
+		scheduled = setImmediate(() => {
+			scheduled = undefined;
+			active = true;
+			pending = false;
+			void run().finally(() => {
+				active = false;
+				if (pending) { pending = false; trigger(); }
+			});
+		});
+		scheduled.unref?.();
+	};
+	const clear = () => {
+		pending = false;
+		if (scheduled) { clearImmediate(scheduled); scheduled = undefined; }
+	};
+	return { trigger, clear };
+}
+
+// The running interval owns its subscription. Probes advance only on kernel trace, write, or waiter events.
 class SessionProbes {
 	private readonly probes = new Map<LiveProbe, TraceTail>();
-	private timer?: ReturnType<typeof setInterval>;
-	private checking = false;
-
+	private readonly driver = createEventDriver(async () => {
+		if (!this.probes.size) return;
+		const reads = new Map<TraceTail, TraceTail | undefined>();
+		for (const [probe, tail] of [...this.probes]) {
+			if (!this.probes.has(probe)) continue;
+			if (!reads.has(tail)) reads.set(tail, await tail.read().catch(() => undefined));
+			if (this.probes.has(probe) && await probe(reads.get(tail))) this.remove(probe);
+		}
+	});
 	watch(tail: TraceTail, probe: LiveProbe): void {
 		this.probes.set(probe, tail);
-		if (!this.timer) {
-			this.timer = setInterval(() => void this.tick(), speculativeConfig().nativeBuild.domainPollMs);
-			this.timer.unref();
-			void this.tick();
-		}
+		this.driver.trigger();
 	}
-
-	remove(probe: LiveProbe): void {
-		if (this.probes.delete(probe) && !this.probes.size) this.clear();
-	}
-
-	clear(): void {
-		this.probes.clear();
-		clearInterval(this.timer);
-		this.timer = undefined;
-	}
-
-	private async tick(): Promise<void> {
-		if (this.checking) return;
-		this.checking = true;
-		try {
-			const reads = new Map<TraceTail, TraceTail | undefined>();
-			for (const [probe, tail] of [...this.probes]) {
-				if (!this.probes.has(probe)) continue;
-				if (!reads.has(tail)) reads.set(tail, await tail.read().catch(() => undefined));
-				if (this.probes.has(probe) && await probe(reads.get(tail))) this.remove(probe);
-			}
-		} finally {
-			this.checking = false;
-		}
-	}
+	trigger(): void { if (this.probes.size) this.driver.trigger(); }
+	remove(probe: LiveProbe): void { if (this.probes.delete(probe) && !this.probes.size) this.clear(); }
+	clear(): void { this.probes.clear(); this.driver.clear(); }
 }
 type WalkLink = { readonly dep: DynamicDependency; readonly host: boolean };
 interface ObservedWalkFrame {

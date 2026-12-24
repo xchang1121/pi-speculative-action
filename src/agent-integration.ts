@@ -719,7 +719,7 @@ function assembleAgentExecutionHost(
 	type PredictionState =
 		| { readonly kind: "running"; readonly settled: Promise<void> }
 		| { readonly kind: "completed"; readonly producerRunID: string }
-		| { readonly kind: "terminated" };
+		| { readonly kind: "terminated"; readonly reason?: string };
 	type PreviewEntry = {
 		readonly input?: string;
 		readonly controller: AbortController;
@@ -1196,8 +1196,8 @@ function assembleAgentExecutionHost(
 								if (completion.status === "completed")
 									p.state = { kind: "completed", producerRunID: completion.producerRunID ?? run.runID };
 								else {
-									p.state = { kind: "terminated" };
-									if (predictions.has(run.runID) && !p.delivery)
+									p.state = { kind: "terminated", reason: completion.reason };
+									if (predictions.has(run.runID) && !p.delivery && !turns.has(p.turnID))
 										settlePrediction(
 											run.runID,
 											p,
@@ -1341,11 +1341,17 @@ function assembleAgentExecutionHost(
 									actorAction: actor,
 									match: { matched: false },
 								}
-							: {
-									prediction: p.identity,
-									observation: "unobserved",
-									cause: cause("control", "turn_finished"),
-								},
+							: p.state.kind === "terminated" && p.state.reason
+								? {
+										prediction: p.identity,
+										observation: "unobserved",
+										cause: cause("admission", p.state.reason),
+									}
+								: {
+										prediction: p.identity,
+										observation: "unobserved",
+										cause: cause("control", "turn_finished"),
+									},
 						false,
 						turn,
 					);
@@ -1494,6 +1500,10 @@ function assembleAgentExecutionHost(
 					if (p.delivery && p.delivery !== call) continue;
 					const relation = action && actionKeyMatch(p.key, action);
 					if (relation) matched.push(p.identity);
+					const deferCredit = Boolean(
+						result.served && result.producerRunID && relation &&
+						!p.delivery && !p.after && p.state.kind === "running" && id !== result.producerRunID,
+					);
 					if (relation && !signal?.aborted) consume(p, action, call, identity.decisionSequence);
 					const credit = () => {
 						const producer = p.state.kind === "completed" ? p.state.producerRunID : id;
@@ -1508,20 +1518,22 @@ function assembleAgentExecutionHost(
 										matched: true,
 										relation,
 										adoption: served
-											? { status: "adopted", candidateID: result.producerRunID ?? id }
+											? { status: "adopted", candidateID: (result.served ? result.producerRunID : undefined) ?? producer }
 											: {
 													status: "rejected",
-													cause: state.rejections[0]?.cause ?? cause("matching", "actor_fallback"),
+													cause:
+														state.rejections.find((r) => r.candidateID === id)?.cause ??
+														state.rejections[0]?.cause ??
+														(p.state.kind === "terminated" && p.state.reason
+															? cause("execution", p.state.reason)
+															: cause("matching", "actor_fallback")),
 												},
 									},
 								}
 							: { ...fact, match: { matched: false } };
 						settlePrediction(id, p, settlement, served);
 					};
-					if (
-						result.served && result.producerRunID && relation &&
-						!p.delivery && !p.after && p.state.kind === "running" && id !== result.producerRunID
-					) {
+					if (deferCredit && p.state.kind === "running") {
 						// Reserve this observation while the equivalent root handle confirms its physical producer.
 						predictions.delete(id);
 						void pending.track(p.state.settled.then(credit));
