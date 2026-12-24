@@ -566,7 +566,6 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 	}
 	private unpin(entry: Entry<Output>, release: () => void, retire = false) {
 		release();
-		if (entry.lease.activeConsumers === 0 && phase(entry) === "adopted") return this.disposeBranch(entry);
 		if (retire) this.releaseUnreferenced(entry, true);
 	}
 	private fulfilled(entry: Entry<Output>) {

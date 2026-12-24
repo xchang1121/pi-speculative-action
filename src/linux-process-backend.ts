@@ -195,6 +195,7 @@ import {
 	byteStreamPrototype,
 	certificateReplayable,
 	collectEvidenceNodes,
+	createEvidenceNode,
 	createEvidenceTree,
 	createExecPrototype,
 	dirContains,
@@ -1667,33 +1668,6 @@ export class LinuxProcessReuseBackend {
 		this.syncHeldExecFilter(boundary);
 		return boundary.observe({ ...options, useFilter: true }, execute);
 	}
-	private async withDynamicInterceptAll<Value>(
-		boundary: LinuxHeldExecBoundary,
-		needsAll: () => boolean,
-		run: (sync: () => void) => Promise<Value>,
-	): Promise<Value> {
-		let active = false;
-		const sync = (forceSync = false) => {
-			const need = needsAll();
-			if (need !== active) {
-				active = need;
-				this.interceptAllRefs += need ? 1 : -1;
-				this.syncHeldExecFilter(boundary);
-			} else if (forceSync) {
-				this.syncHeldExecFilter(boundary);
-			}
-		};
-		sync(true);
-		try {
-			return await run(() => sync());
-		} finally {
-			if (active) {
-				active = false;
-				this.interceptAllRefs--;
-				this.syncHeldExecFilter(boundary);
-			}
-		}
-	}
 	resetNativeObservation(): Promise<void> {
 		if (this.nativeRetirement) return this.nativeRetirement;
 		const heldExec = this.heldExec;
@@ -1850,8 +1824,6 @@ export class LinuxProcessReuseBackend {
 				this.hasReusableWork ||
 				(await this.store.mayHaveCertificates(undefined, request.signal));
 			let ended = began;
-			const maxRecordedChildren = speculativeConfig().runtime.completedProcesses;
-			let recordings = 0;
 			const since = proof.version();
 			const closedChildren: { readonly source: ObservedImage; readonly clock: HeldExecClock }[] = [];
 			const spawn = (held: boolean) => {
@@ -1878,57 +1850,42 @@ export class LinuxProcessReuseBackend {
 						if (clock && !replayed.has(pid)) closedChildren.push({ source: child, clock });
 					};
 				} : undefined;
-				let syncLocalIntercept = () => {};
 				const runHeldDecision = async (held: HeldExecProcess, preBarrier: boolean): Promise<HeldExecDecision> => {
 					if (root.skip(held.pid)) return { kind: "continue" };
 					let replayedInfo: ReplayedActorChild | undefined;
-					const activeRecord = recordings < maxRecordedChildren ? record : undefined;
-					if (activeRecord) {
-						recordings++;
-						syncLocalIntercept();
-					}
-					let continued = false;
-					try {
-						const decision = await this.decideHeldExec(
-							held, held.scope, activeRecord, channel?.identity, info => { replayedInfo = info; },
-							preBarrier, proof, validationCache, lease,
-						);
-						if (decision.kind === "continue") {
-							continued = true;
-							return decision;
-						}
-						return {
-							...decision,
-							adopted: () => {
-								const out = decision.adopted?.();
-								if (replayedInfo) replayed.set(held.pid, replayedInfo);
-								return out;
-							},
-						};
-					} finally {
-						if (activeRecord && !continued) {
-							recordings--;
-							syncLocalIntercept();
-						}
-					}
+					const decision = await this.decideHeldExec(
+						held, held.scope, record, channel?.identity, info => { replayedInfo = info; },
+						preBarrier, proof, validationCache, lease,
+					);
+					if (decision.kind === "continue") return decision;
+					return {
+						...decision,
+						adopted: () => {
+							const out = decision.adopted?.();
+							if (replayedInfo) replayed.set(held.pid, replayedInfo);
+							return out;
+						},
+					};
 				};
-				output = await this.withDynamicInterceptAll(
-					boundary,
-					() => Boolean(record) && recordings < maxRecordedChildren,
-					(sync) => {
-						syncLocalIntercept = sync;
-						return boundary.trace(
-							{
-								...native,
-								descriptors: true,
-								useFilter: true,
-								probe: (held) => runHeldDecision(held, true),
-								decide: (held) => runHeldDecision(held, false),
-							},
-							() => spawn(true),
-						);
-					},
-				);
+				if (record) this.interceptAllRefs++;
+				this.syncHeldExecFilter(boundary);
+				try {
+					output = await boundary.trace(
+						{
+							...native,
+							descriptors: true,
+							useFilter: true,
+							probe: (held) => runHeldDecision(held, true),
+							decide: (held) => runHeldDecision(held, false),
+						},
+						() => spawn(true),
+					);
+				} finally {
+					if (record) {
+						this.interceptAllRefs--;
+						this.syncHeldExecFilter(boundary);
+					}
+				}
 			} else {
 				output = await LinuxHeldExecBoundary.command(() => spawn(false));
 			}
@@ -7189,69 +7146,64 @@ async function captureDependencies(
 		!dirHitsExternal(node.dir) &&
 		!dirHitsTouchedWorkspace(node.dir) &&
 		!dirHasExcluded(node.dir);
+	const partitionNode = (node: EvidenceNode): { readonly host?: EvidenceNode; readonly ws?: EvidenceNode } => {
+		if (canKeepWholeHostSubtree(node)) return { host: node };
+		if (canKeepWholeWorkspaceSubtree(node)) return { ws: node };
+		const hostOwn: DynamicDependency[] = [];
+		const wsOwn: DynamicDependency[] = [];
+		for (const dep of node.own) {
+			const hasSelfAtime = dep.kind === "metadata" && (!dep.fields || dep.fields.includes("atimeNs")) && selfAccess(dep.path);
+			if (
+				privateOverlaysEmpty && dep.kind !== "free_port" && !hasSelfAtime &&
+				!external.before.has(dep.path) && !externalMutatedEntryDirs.has(dep.path) &&
+				!pathContains(session.sourceRoot, dep.path) && !pathContains(session.workspace.sandboxRoot, dep.path)
+			) {
+				hostOwn.push(dep);
+			} else if (
+				canInheritWorkspace && dep.kind !== "free_port" && !hasSelfAtime &&
+				!external.before.has(dep.path) && pathContains(session.sourceRoot, dep.path) &&
+				isUntouchedWorkspacePath(dep.path) &&
+				!(dep.kind === "file" && dep.aliases?.some((alias) => !isUntouchedWorkspacePath(alias))) &&
+				!(dep.kind === "file" && dep.metadataDigest === undefined) &&
+				!(dep.kind === "directory" && dep.metadataDigest === undefined)
+			) {
+				const physical = session.projection.toPhysical(dep.path);
+				const rel = physical && relativeFilesystemPath(beforeView.root, physical);
+				if (physical && rel !== undefined && !hasExcludedSegment(rel, excludedSegments)) wsOwn.push(dep);
+				else toRebase.add(dep);
+			} else {
+				toRebase.add(dep);
+			}
+		}
+		const hostChildren: EvidenceNode[] = [];
+		const wsChildren: EvidenceNode[] = [];
+		for (const child of node.children) {
+			const part = partitionNode(child);
+			if (part.host) hostChildren.push(part.host);
+			if (part.ws) wsChildren.push(part.ws);
+		}
+		const host =
+			hostOwn.length === node.own.length && hostChildren.length === node.children.length && hostChildren.every((c, i) => c === node.children[i])
+				? node
+				: hostOwn.length || hostChildren.length
+					? createEvidenceNode(node.dir, Object.freeze(hostOwn), Object.freeze(hostChildren), true)
+					: undefined;
+		const ws =
+			wsOwn.length === node.own.length && wsChildren.length === node.children.length && wsChildren.every((c, i) => c === node.children[i])
+				? node
+				: wsOwn.length || wsChildren.length
+					? createEvidenceNode(node.dir, Object.freeze(wsOwn), Object.freeze(wsChildren), true)
+					: undefined;
+		return { host, ws };
+	};
 	const seenChildTrees = new Set<Sha256Digest>();
 	for (const run of runs) {
 		const root = run.tree;
 		if (!root || seenChildTrees.has(root.id)) continue;
 		seenChildTrees.add(root.id);
-		const hostPart = filterEvidenceTree(root, {
-			skipSubtree: (node) => {
-				if (canKeepWholeHostSubtree(node)) return "keep";
-				if (!privateOverlaysEmpty || dirContains(sourceRootDir, node.dir) || dirContains(sandboxRootDir, node.dir)) return "drop";
-				return undefined;
-			},
-			mapLeaf: (dep) => {
-				if (
-					privateOverlaysEmpty &&
-					dep.kind !== "free_port" &&
-					!external.before.has(dep.path) &&
-					!externalMutatedEntryDirs.has(dep.path) &&
-					!pathContains(session.sourceRoot, dep.path) &&
-					!pathContains(session.workspace.sandboxRoot, dep.path) &&
-					!(dep.kind === "metadata" && (!dep.fields || dep.fields.includes("atimeNs")) && selfAccess(dep.path))
-				)
-					return dep;
-				return undefined;
-			},
-		});
-		inheritedHostTree = mergeInto(inheritedHostTree, hostPart, "dependency_changed_during_execution:inherited_host");
-		const wsPart = canInheritWorkspace
-			? filterEvidenceTree(root, {
-					skipSubtree: (node) => {
-						if (canKeepWholeWorkspaceSubtree(node)) return "keep";
-						if (!dirOverlaps(node.dir, sourceRootDir)) return "drop";
-						return undefined;
-					},
-					mapLeaf: (dep) => {
-						if (
-							dep.kind !== "free_port" &&
-							!external.before.has(dep.path) &&
-							pathContains(session.sourceRoot, dep.path) &&
-							isUntouchedWorkspacePath(dep.path) &&
-							!(dep.kind === "file" && dep.aliases?.some((alias) => !isUntouchedWorkspacePath(alias))) &&
-							!(dep.kind === "metadata" && (!dep.fields || dep.fields.includes("atimeNs")) && selfAccess(dep.path)) &&
-							!(dep.kind === "file" && dep.metadataDigest === undefined) &&
-							!(dep.kind === "directory" && dep.metadataDigest === undefined)
-						) {
-							const physical = session.projection.toPhysical(dep.path);
-							const rel = physical && relativeFilesystemPath(beforeView.root, physical);
-							if (physical && rel !== undefined && !hasExcludedSegment(rel, excludedSegments)) return dep;
-						}
-						return undefined;
-					},
-				})
-			: undefined;
-		inheritedWorkspaceTree = mergeInto(inheritedWorkspaceTree, wsPart, "dependency_changed_during_execution:inherited_ws");
-		// Collect only leaves not covered by whole-subtree host or workspace inheritance for rebasing.
-		const collectRebase = (node: EvidenceNode): void => {
-			if (canKeepWholeHostSubtree(node) || canKeepWholeWorkspaceSubtree(node)) return;
-			for (const dep of node.own) {
-				if (evidenceTreeHasLeaf(hostPart, dep) || evidenceTreeHasLeaf(wsPart, dep)) continue;
-				toRebase.add(dep);
-			}
-			for (const child of node.children) collectRebase(child);
-		};
-		collectRebase(root);
+		const { host, ws } = partitionNode(root);
+		inheritedHostTree = mergeInto(inheritedHostTree, host, "dependency_changed_during_execution:inherited_host");
+		inheritedWorkspaceTree = mergeInto(inheritedWorkspaceTree, ws, "dependency_changed_during_execution:inherited_ws");
 	}
 	const rebased = (
 		await mapFilesystem([...toRebase], atStart)

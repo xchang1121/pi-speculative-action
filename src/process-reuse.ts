@@ -112,7 +112,7 @@ export interface CachedSyncStat {
 	readonly resolvedPath?: string;
 	readonly proof?: ValidatedPathProof;
 }
-export interface CachedValidatedBundle {
+export interface CachedValidatedNode {
 	readonly ownProofs: ReadonlyMap<string, ValidatedPathProof>;
 	readonly inodeKeys: readonly string[];
 	readonly children: readonly Sha256Digest[];
@@ -125,7 +125,7 @@ export interface SharedValidationCache {
 	list?: ReturnType<typeof sharedWalk<Promise<Awaited<ReturnType<typeof captureFilesystemEntry>>>, string>>;
 	inodes: Map<string, { readonly dev: bigint; readonly ino: bigint; contents: boolean; atime: boolean }>;
 	depsByInode: Map<string, { readonly stats: Set<string>; readonly observed: Set<string> }>;
-	validatedNodes: Map<Sha256Digest, CachedValidatedBundle>;
+	validatedNodes: Map<Sha256Digest, CachedValidatedNode>;
 	nodesByInode: Map<string, Set<Sha256Digest>>;
 	parentNodesByChild: Map<Sha256Digest, Set<Sha256Digest>>;
 	ephemeralStats: Set<string>;
