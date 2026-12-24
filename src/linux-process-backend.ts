@@ -741,6 +741,65 @@ function resolveWorkspaceMountView(
 		? { kind: "excluded_absent", hostPrefix }
 		: { kind: "opaque" };
 }
+const isProcessFdPath = (target: string) => /^\/(?:dev\/fd|proc\/(?:self|thread-self|\d+)\/fd)\/\d+$/.test(target);
+function createSessionPathBoundary(session: ActiveSession) {
+	const fsExcludes = speculativeConfig().filesystem.excludes;
+	const sourcePrefix = session.sourceRoot === "/" ? "/" : `${session.sourceRoot}/`;
+	const sandboxPrefix = session.workspace.sandboxRoot === "/" ? "/" : `${session.workspace.sandboxRoot}/`;
+	const classify = (rawPath: string) => {
+		const target = path.posix.resolve(rawPath);
+		if (resolveSessionMount(session.mounts, target)?.kind === "private")
+			return { kind: "private" as const, target };
+		const relative =
+			relativeUnderNormalizedRoot(session.workspace.sandboxRoot, sandboxPrefix, rawPath) ??
+			relativeUnderNormalizedRoot(session.sourceRoot, sourcePrefix, rawPath);
+		if (relative !== undefined)
+			return {
+				kind: "workspace" as const,
+				target,
+				excluded: hasExcludedSegment(relative, fsExcludes),
+				hostPath: path.posix.join(session.sourceRoot, relative),
+			};
+		return { kind: pathContains(session.processRoot, target) ? ("process_root" as const) : ("external" as const), target };
+	};
+	const isPrivateShadowedHostTarget = (target: string): boolean => {
+		try {
+			lstatSync(privateBackingPath(session, target), { bigint: true });
+			return true;
+		} catch (error) {
+			return !missing(error);
+		}
+	};
+	const isEphemeralCandidate = (rawPath: string): boolean => {
+		const info = classify(rawPath);
+		return info.kind === "workspace" ? info.excluded : true;
+	};
+	const checkEphemeralAbsent = (target: string): boolean => {
+		const checkPaths = [target];
+		const liveOverlay = resolvePrivateOverlay(session.mounts, target);
+		if (liveOverlay) checkPaths.push(path.join(liveOverlay.overlay.upperDir, liveOverlay.relative));
+		if (!liveOverlay && pathContains(session.workspace.sandboxRoot, target)) {
+			checkPaths.push(session.projection.toLogical(target));
+		} else if (!liveOverlay && pathContains(session.sourceRoot, target)) {
+			const physical = session.projection.toPhysical(target);
+			if (physical) checkPaths.push(physical);
+		} else {
+			const relFromRoot = target.replace(/^\/+/, "");
+			if (relFromRoot) checkPaths.push(path.join(session.privateUpper, relFromRoot));
+		}
+		for (const checkPath of checkPaths) {
+			try {
+				const st = lstatSync(checkPath, { bigint: true });
+				if (st.isCharacterDevice() && st.rdev === 0n) continue;
+				return false;
+			} catch (error) {
+				if (!missing(error)) return false;
+			}
+		}
+		return true;
+	};
+	return { classify, isPrivateShadowedHostTarget, isEphemeralCandidate, checkEphemeralAbsent };
+}
 function relativeUnderNormalizedRoot(root: string, prefix: string, rawPath: string): string | undefined {
 	if (rawPath === root) return "";
 	if (
@@ -1948,7 +2007,7 @@ export class LinuxProcessReuseBackend {
 				guardFilesystemSemanticsWithin: [ctx.sourceRoot],
 				hasEffectPreimage: false,
 				isEphemeralCandidate: (target: string) =>
-					!stableDevices.includes(target) && !/^\/(?:dev\/fd|proc\/(?:self|thread-self|\d+)\/fd)\/\d+$/.test(target),
+					!stableDevices.includes(target) && !isProcessFdPath(target),
 				checkEphemeralAbsent: async (target: string) =>
 					view.stat(target, false).then(() => false, (error) => missing(error)),
 			};
@@ -3342,6 +3401,7 @@ export class LinuxProcessReuseBackend {
 							if (sha256Digest(before) !== `sha256:${current.hash}`) return true;
 							stamps?.set(logical, stamp);
 						};
+						const boundary = createSessionPathBoundary(session);
 						const inspect = domain && version
 							? async (snap: TraceTail) => {
 									observeInputs ??= watchExecutionInputs(domain.execution, acceptedReplayTaints());
@@ -3372,24 +3432,6 @@ export class LinuxProcessReuseBackend {
 						const checkedMetadata = new Set<string>();
 						const checkedHostFileStamps = new Map<string, string>();
 						const changedWorkspaceFiles = new Set<string>();
-						const isExcludedExternalInput = (
-							target: string,
-							processCfg: ReturnType<typeof speculativeConfig>["processReuse"],
-						) =>
-							pathContains(session.sourceRoot, target) ||
-							pathContains(session.workspace.sandboxRoot, target) ||
-							pathContains(session.processRoot, target) ||
-							containsAnyFilesystemPath(processCfg.contentAddressedPaths, target) ||
-							Boolean(classifyObservedSpecialPath(target, processCfg, true)) ||
-							processCfg.stableDevices.includes(target);
-						const isPrivateShadowedHostTarget = (target: string): boolean => {
-							try {
-								lstatSync(privateBackingPath(session, target), { bigint: true });
-								return true;
-							} catch (error) {
-								return !missing(error);
-							}
-						};
 						const checkHostInputStale = async (
 							snap: TraceTail,
 						): Promise<LiveAdoptabilityResult | undefined> => {
@@ -3445,51 +3487,38 @@ export class LinuxProcessReuseBackend {
 								const processCfg = speculativeConfig().processReuse;
 								const stableDevices = processCfg.stableDevices;
 								const since = session.sealing.privateSince ?? 0;
-								const fsExcludes = speculativeConfig().filesystem.excludes;
-								const sourcePrefix = session.sourceRoot === "/" ? "/" : `${session.sourceRoot}/`;
-								const sandboxPrefix =
-									session.workspace.sandboxRoot === "/" ? "/" : `${session.workspace.sandboxRoot}/`;
 								while (checkedWriteIndex < snap.writes.length) {
 									const write = snap.writes[checkedWriteIndex++]!;
 									// Broker open confirmations and pipe/socket endpoints reconcile at seal time in observeExecution.
 									if (!write.paths?.length) continue;
 									for (const rawTarget of write.paths) {
-										const resolvedRaw = path.posix.resolve(rawTarget);
-										const isPrivateOverlayTarget = resolveSessionMount(session.mounts, resolvedRaw)?.kind === "private";
-										const relExcluded = isPrivateOverlayTarget
-											? undefined
-											: (relativeUnderNormalizedRoot(session.workspace.sandboxRoot, sandboxPrefix, rawTarget) ??
-												relativeUnderNormalizedRoot(session.sourceRoot, sourcePrefix, rawTarget));
-										if (relExcluded !== undefined) {
-											if (hasExcludedSegment(relExcluded, fsExcludes)) {
-												const hostExcluded = path.posix.join(session.sourceRoot, relExcluded);
-												if (write.irrevocable)
-													return { reason: `top_evidence:mutable:excluded_write:probe:${hostExcluded}` };
-												try {
-													lstatSync(hostExcluded, { bigint: true });
-													return { reason: `top_evidence:mutable:excluded_write:probe:${hostExcluded}` };
-												} catch (error) {
-													if (!missing(error))
-														return { reason: `top_evidence:mutable:excluded_write:probe:${hostExcluded}` };
-													continue;
-												}
+										const info = boundary.classify(rawTarget);
+										if (info.kind === "workspace") {
+											if (!info.excluded) continue;
+											if (write.irrevocable)
+												return { reason: `top_evidence:mutable:excluded_write:probe:${info.hostPath}` };
+											try {
+												lstatSync(info.hostPath, { bigint: true });
+												return { reason: `top_evidence:mutable:excluded_write:probe:${info.hostPath}` };
+											} catch (error) {
+												if (!missing(error))
+													return { reason: `top_evidence:mutable:excluded_write:probe:${info.hostPath}` };
+												continue;
 											}
-											continue;
 										}
-										const target = resolvedRaw;
 										if (
-											stableDevices.includes(target) ||
-											/^\/(?:dev\/fd|proc\/(?:self|thread-self|\d+)\/fd)\/\d+$/.test(target) ||
-											pathContains(session.processRoot, target)
+											info.kind === "process_root" ||
+											stableDevices.includes(info.target) ||
+											isProcessFdPath(info.target)
 										)
 											continue;
 										try {
-											const hostStat = lstatSync(target, { bigint: true });
+											const hostStat = lstatSync(info.target, { bigint: true });
 											if (
 												(!hostStat.isDirectory() && since > 0 && Number(hostStat.ctimeMs) > since) ||
 												(!hostStat.isFile() && !hostStat.isDirectory())
 											)
-												return { reason: `external_write:${target}` };
+												return { reason: `external_write:${info.target}` };
 										} catch {
 											/* Missing or unreadable external path is verified at seal time. */
 										}
@@ -3498,55 +3527,62 @@ export class LinuxProcessReuseBackend {
 								for (const rawChanged of snap.metadataChangedPaths ?? []) {
 									if (checkedMetadata.has(rawChanged)) continue;
 									checkedMetadata.add(rawChanged);
-									const target = path.posix.resolve(rawChanged);
+									const info = boundary.classify(rawChanged);
 									if (
-										classifyObservedSpecialPath(target) ||
-										pathContains(session.sourceRoot, target) ||
-										pathContains(session.workspace.sandboxRoot, target) ||
-										pathContains(session.processRoot, target) ||
-										isPrivateShadowedHostTarget(target)
+										info.kind === "workspace" ||
+										info.kind === "process_root" ||
+										classifyObservedSpecialPath(info.target) ||
+										boundary.isPrivateShadowedHostTarget(info.target)
 									)
 										continue;
 									try {
-										lstatSync(target, { bigint: true });
-										return { reason: `metadata_changed:${target}` };
+										lstatSync(info.target, { bigint: true });
+										return { reason: `metadata_changed:${info.target}` };
 									} catch {
 										/* Vanished private object or unreadable path is verified at seal time. */
 									}
 								}
 								if (processCfg.volatilePaths.length) {
 									const managedPaths = sessionManagedPaths(session.mounts);
-									const checkVolatile = (rawPath: string, listed: boolean): string | undefined => {
-										if (rawPath.split("/").includes("..")) return undefined;
-										const target = path.posix.resolve(rawPath);
-										if (
-											!isVolatileObservedPath(target, processCfg.volatilePaths, managedPaths) ||
-											snap.writtenPaths?.has(target) ||
-											isExcludedExternalInput(target, processCfg) ||
-											isPrivateShadowedHostTarget(target)
-										)
-											return undefined;
-										try {
-											const hostStat = lstatSync(target, { bigint: true });
-											if (!hostStat.isSymbolicLink() && (hostStat.isFile() || (listed && hostStat.isDirectory())))
-												return `top_evidence:mutable:volatile:probe:${target}`;
-										} catch {
-											/* Absent or private volatile path is verified at seal time. */
+									const scanVolatile = (
+										paths: Iterable<string> | undefined,
+										checked: Set<string>,
+										alwaysListed: boolean,
+									): string | undefined => {
+										if (!paths) return undefined;
+										for (const rawPath of paths) {
+											if (checked.has(rawPath)) continue;
+											checked.add(rawPath);
+											if (rawPath.split("/").includes("..")) continue;
+											const info = boundary.classify(rawPath);
+											if (
+												info.kind === "workspace" ||
+												info.kind === "process_root" ||
+												!isVolatileObservedPath(info.target, processCfg.volatilePaths, managedPaths) ||
+												snap.writtenPaths?.has(info.target) ||
+												containsAnyFilesystemPath(processCfg.contentAddressedPaths, info.target) ||
+												Boolean(classifyObservedSpecialPath(info.target, processCfg, true)) ||
+												stableDevices.includes(info.target) ||
+												boundary.isPrivateShadowedHostTarget(info.target)
+											)
+												continue;
+											try {
+												const hostStat = lstatSync(info.target, { bigint: true });
+												if (
+													!hostStat.isSymbolicLink() &&
+													(hostStat.isFile() || ((alwaysListed || Boolean(snap.listedPaths?.has(rawPath))) && hostStat.isDirectory()))
+												)
+													return `top_evidence:mutable:volatile:probe:${info.target}`;
+											} catch {
+												/* Absent or private volatile path is verified at seal time. */
+											}
 										}
 										return undefined;
 									};
-									for (const rawRead of snap.readPaths ?? []) {
-										if (checkedReads.has(rawRead)) continue;
-										checkedReads.add(rawRead);
-										const reason = checkVolatile(rawRead, Boolean(snap.listedPaths?.has(rawRead)));
-										if (reason) return { reason };
-									}
-									for (const rawListed of snap.listedPaths ?? []) {
-										if (checkedListings.has(rawListed)) continue;
-										checkedListings.add(rawListed);
-										const reason = checkVolatile(rawListed, true);
-										if (reason) return { reason };
-									}
+									const volatileReason =
+										scanVolatile(snap.readPaths, checkedReads, false) ??
+										scanVolatile(snap.listedPaths, checkedListings, true);
+									if (volatileReason) return { reason: volatileReason };
 								}
 								}
 							return outlet ? checkHostInputStale(snap) : undefined;
@@ -3623,43 +3659,6 @@ export class LinuxProcessReuseBackend {
 							completedObservation
 								? Promise.resolve(completedObservation)
 								: (async () => {
-										const fsExcludes = speculativeConfig().filesystem.excludes;
-										const sourcePrefix = session.sourceRoot === "/" ? "/" : `${session.sourceRoot}/`;
-										const sandboxPrefix = session.workspace.sandboxRoot === "/" ? "/" : `${session.workspace.sandboxRoot}/`;
-										const upperRoot = session.privateUpper;
-										const isEphemeralCandidate = (raw: string): boolean => {
-											const relSandbox = relativeUnderNormalizedRoot(session.workspace.sandboxRoot, sandboxPrefix, raw);
-											if (relSandbox !== undefined) return hasExcludedSegment(relSandbox, fsExcludes);
-											const relSource = relativeUnderNormalizedRoot(session.sourceRoot, sourcePrefix, raw);
-											if (relSource !== undefined) return hasExcludedSegment(relSource, fsExcludes);
-											return true;
-										};
-										const checkEphemeralAbsent = (target: string): boolean => {
-											const checkPaths: string[] = [target];
-											const liveOverlay = resolvePrivateOverlay(session.mounts, target);
-											if (liveOverlay) {
-												const relFromRoot = target.replace(/^\/+/, "");
-												if (relFromRoot) checkPaths.push(path.join(upperRoot, relFromRoot));
-												checkPaths.push(path.join(liveOverlay.overlay.upperDir, liveOverlay.relative));
-											} else if (pathContains(session.workspace.sandboxRoot, target)) {
-												checkPaths.push(path.join(session.sourceRoot, path.posix.relative(session.workspace.sandboxRoot, target)));
-											} else if (pathContains(session.sourceRoot, target)) {
-												checkPaths.push(path.join(session.workspace.sandboxRoot, path.posix.relative(session.sourceRoot, target)));
-											} else {
-												const relFromRoot = target.replace(/^\/+/, "");
-												if (relFromRoot) checkPaths.push(path.join(upperRoot, relFromRoot));
-											}
-											for (const checkPath of checkPaths) {
-												try {
-													const st = lstatSync(checkPath, { bigint: true });
-													if (st.isCharacterDevice() && st.rdev === 0n) continue;
-													return false;
-												} catch (error) {
-													if (!missing(error)) return false;
-												}
-											}
-											return true;
-										};
 										const captureOutput = Boolean(domain?.execution || outputEndpoints);
 										const sealedChildren = buildSealedChildren(
 											session.task.ownWriters.filter((candidate) => candidate !== writer && (!writer || candidate.order > writer.order)),
@@ -3678,11 +3677,13 @@ export class LinuxProcessReuseBackend {
 											{
 												guardFilesystemSemanticsWithin: [session.workspace.sandboxRoot, session.sourceRoot],
 												hasEffectPreimage: true,
-												isEphemeralCandidate, ephemeralFilter: isEphemeralCandidate, checkEphemeralAbsent,
+												isEphemeralCandidate: boundary.isEphemeralCandidate,
+												ephemeralFilter: boundary.isEphemeralCandidate,
+												checkEphemeralAbsent: boundary.checkEphemeralAbsent,
 												observeOptions: {
 													controlledSocket: channel?.socket, launchPath: domain ? undefined : launchPath,
 													brokeredWrites: (pid) => brokeredWrites(session, pid, writer),
-													privateUpper: upperRoot, dispatcherSocket: session.boundary.endpoint,
+													privateUpper: session.privateUpper, dispatcherSocket: session.boundary.endpoint,
 													...(sealedChildren ? { sealedChildren } : {}),
 													...(sessionExternalRoots(session) ? { externalRoots: sessionExternalRoots(session) } : {}),
 													hermeticNetwork: true,

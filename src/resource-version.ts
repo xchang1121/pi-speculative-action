@@ -2680,6 +2680,31 @@ export class ResourceVersionManager {
 			}
 		}, signal);
 	}
+	/** Best-effort cold restore that releases partial leases on non-fatal corruption/stale errors. */
+	async tryRestore(
+		record: StoredInputVersion,
+		retainBytes: number,
+		signal?: AbortSignal,
+		preparation?: PreparationLookup,
+		target?: string | readonly string[],
+		skipPreparations = false,
+	): Promise<ResourceVersionToken | undefined> {
+		const store = this.persistentInputs?.store;
+		let token: ResourceVersionToken | undefined;
+		try {
+			token = await this.restore(record, retainBytes, signal, preparation, target, skipPreparations);
+			signal?.throwIfAborted();
+			store?.signal.throwIfAborted();
+			if (!this.open) throw new Error("persistent input owner changed");
+			return token;
+		} catch (error) {
+			await token?.release();
+			signal?.throwIfAborted();
+			store?.signal.throwIfAborted();
+			if (!this.open) throw error;
+			return undefined;
+		}
+	}
 	/** Discover current input closures by workspace or exact preparation. The caller owns every yielded token. */
 	async *recover(
 		retainBytes: number | (() => number),
@@ -2736,19 +2761,7 @@ export class ResourceVersionManager {
 				!verified.payload.preparations.some((item) => !item.resource || containsFilesystemPath(item.resource, target))
 			)
 				continue;
-			let token: ResourceVersionToken | undefined;
-			try {
-				token = await this.restore(record, budget(), signal, preparation);
-				signal?.throwIfAborted();
-				store.signal.throwIfAborted();
-				if (!this.open) throw new Error("persistent input owner changed");
-			} catch (error) {
-				await token?.release();
-				signal?.throwIfAborted();
-				store.signal.throwIfAborted();
-				if (!this.open) throw error;
-				continue; // An unavailable cache record cannot hide another independently valid input closure.
-			}
+			const token = await this.tryRestore(record, budget(), signal, preparation);
 			if (token) yield Object.freeze({ id: record.id, token });
 		}
 	}
@@ -3200,18 +3213,9 @@ export class ResourceInputSession {
 			target?: string | readonly string[],
 			skipPreparations = false,
 		) => {
-			let token: ResourceVersionToken | undefined;
-			try {
-				token = await manager.restore(record, session.remainingBytes, signal, preparation, target, skipPreparations);
-				signal.throwIfAborted();
-				store.signal.throwIfAborted();
-				if (token) retain(token);
-				return token;
-			} catch {
-				await token?.release();
-				signal.throwIfAborted();
-				store.signal.throwIfAborted();
-			}
+			const token = await manager.tryRestore(record, session.remainingBytes, signal, preparation, target, skipPreparations);
+			if (token) retain(token);
+			return token;
 		};
 		const readTargets = batchResourceReads(async (record: StoredInputVersion, names: readonly string[]) => {
 			const verified = parseVerifiedPersistentRecord(record, manager.root);

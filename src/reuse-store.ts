@@ -3,7 +3,6 @@ import { createHash, randomUUID } from "node:crypto";
 import {
 	closeSync,
 	constants,
-	fstatSync,
 	mkdirSync,
 	openSync,
 	readSync,
@@ -708,41 +707,20 @@ export class ArtifactReadView implements VerifiedArtifactClosure {
 				return true;
 			};
 			try {
-				if (process.platform === "linux" && !supplied && pin && reference.size <= artifactBlockBytes()) {
-					const artifactPath = this.cas.artifactPath(reference.digest);
-					const takenAtMs = Date.now();
-					const fast = await withFilesystemReadView(undefined, async (view) => {
-						const info = await view.stat(artifactPath, true).catch(() => undefined);
-						const bytes = await readOptionalFast(artifactPath, reference.size, view);
-						return bytes ? { bytes, stat: info } : undefined;
-					});
-					signal?.throwIfAborted();
-					if (!fast) return false;
-					if (fast.bytes.length !== reference.size)
-						throw new Error("artifact integrity check failed: length");
-					if (sha256Digest(fast.bytes) !== reference.digest)
-						throw new Error(`artifact integrity check failed for ${reference.digest}`);
-					const sealed = await createSealedArtifactImage(fast.bytes);
-					handle = sealed.handle;
-					signal?.throwIfAborted();
-					return commitAndRemember(
-						{ object: new FilesystemObjectLease(handle, sealed.stat, true), inMemory: true },
-						fast.stat, takenAtMs, artifactPath,
-					);
-				}
 				const artifactPath = !supplied ? this.cas.artifactPath(reference.digest) : undefined;
 				const takenAtMs = Date.now();
 				let diskStat: BigIntStats | undefined;
+				const readSmall = !pin || (process.platform === "linux" && reference.size <= artifactBlockBytes());
 				let image =
 					supplied
 						? Buffer.from(supplied.bytes)
-						: !pin
+						: readSmall
 							? await withFilesystemReadView(undefined, async (view) => {
 									diskStat = await view.stat(artifactPath!, true).catch(() => undefined);
-									return readOptional(artifactPath!, reference.size, signal);
+									return readOptional(artifactPath!, reference.size, signal, view);
 								})
 							: undefined;
-				if (!image && pin) handle = await openArtifactFile(artifactPath!);
+				if (!image && pin && !readSmall) handle = await openArtifactFile(artifactPath!);
 				if (!image && !handle) return false;
 				const fileStat = handle && (await handle.stat({ bigint: true }));
 				if (fileStat) diskStat = fileStat;
@@ -752,6 +730,7 @@ export class ArtifactReadView implements VerifiedArtifactClosure {
 				)
 					throw new Error("artifact integrity check failed: length");
 				let inMemory = false;
+				let sealedStat: BigIntStats | undefined;
 				if (image && !pin) {
 					if ((await sha256DigestAsync(image)) !== reference.digest)
 						throw new Error(`artifact integrity check failed for ${reference.digest}`);
@@ -761,6 +740,7 @@ export class ArtifactReadView implements VerifiedArtifactClosure {
 						this.sealToImage(image, signal),
 					]);
 					handle = sealed.handle;
+					sealedStat = sealed.stat;
 					inMemory = true;
 					if (digest !== reference.digest)
 						throw new Error(`artifact integrity check failed for ${reference.digest}`);
@@ -785,7 +765,7 @@ export class ArtifactReadView implements VerifiedArtifactClosure {
 					snapshot = undefined;
 					inMemory = true;
 				}
-				const handleStat = handle && (await handle.stat({ bigint: true }));
+				const handleStat = sealedStat ?? (handle && (await handle.stat({ bigint: true })));
 				signal?.throwIfAborted();
 				const object = handle && new FilesystemObjectLease(handle, handleStat!, true);
 				return commitAndRemember(
@@ -1245,35 +1225,10 @@ export class ProvenanceCertificateStore {
 				for (const childId of parsed.childIds) enqueue(childId);
 			}
 		}
-		const resolveNode = (id: Sha256Digest, visiting: Set<Sha256Digest>): DependencyBundle | undefined => {
-			const existing = out.get(id);
-			if (existing) return existing;
-			if (visiting.has(id)) return undefined;
-			const raw = rawRows.get(id);
-			if (!raw) return undefined;
-			visiting.add(id);
-			const children: DependencyBundle[] = [];
-			for (const childId of raw.childIds) {
-				const child = resolveNode(childId, visiting);
-				if (!child) return undefined;
-				children.push(child);
-			}
-			visiting.delete(id);
-			try {
-				const bundle = createDependencyTreeNode(raw.ownDeps, children);
-				if (bundle?.id === id) {
-					this.decodedBundlesById.set(bundle.id, bundle, bundle.ownBytes);
-					this.persistedBundleIds.add(bundle.id);
-					out.set(bundle.id, bundle);
-					return bundle;
-				}
-			} catch {
-				return undefined;
-			}
-			return undefined;
-		};
-		const visiting = new Set<Sha256Digest>();
-		for (const id of rawRows.keys()) resolveNode(id, visiting);
+		hydrateRawDependencyBundles(rawRows, out, (bundle) => {
+			this.decodedBundlesById.set(bundle.id, bundle, bundle.ownBytes);
+			this.persistedBundleIds.add(bundle.id);
+		});
 		return out;
 	}
 	private decodeParsedCertificate(
@@ -2188,33 +2143,7 @@ export class ProvenanceCertificateStore {
 			}
 		}
 		const decodedBundles = new Map<Sha256Digest, DependencyBundle>();
-		const buildInvBundle = (id: Sha256Digest, visiting: Set<Sha256Digest>): DependencyBundle | undefined => {
-			const existing = decodedBundles.get(id);
-			if (existing) return existing;
-			if (visiting.has(id)) return undefined;
-			const raw = rawBundleRows.get(id);
-			if (!raw) return undefined;
-			visiting.add(id);
-			const children: DependencyBundle[] = [];
-			for (const childId of raw.childIds) {
-				const child = buildInvBundle(childId, visiting);
-				if (!child) return undefined;
-				children.push(child);
-			}
-			visiting.delete(id);
-			try {
-				const built = createDependencyTreeNode(raw.ownDeps, children);
-				if (built?.id === id) {
-					decodedBundles.set(id, built);
-					return built;
-				}
-			} catch {
-				return undefined;
-			}
-			return undefined;
-		};
-		const invVisiting = new Set<Sha256Digest>();
-		for (const id of rawBundleRows.keys()) buildInvBundle(id, invVisiting);
+		hydrateRawDependencyBundles(rawBundleRows, decodedBundles);
 		const records: StoredRoot[] = (
 			await read(
 				"SELECT 'certificate' AS kind, id, value FROM certificates UNION ALL SELECT 'input', id, value FROM input_versions",
@@ -2707,52 +2636,6 @@ function ensureImmutableDir(directory: string, reservedRoot?: string): void {
 	if (ensuredImmutableDirs.size >= 1024) ensuredImmutableDirs.clear();
 	ensuredImmutableDirs.add(cacheKey);
 }
-async function readOptionalFast(
-	target: string,
-	size: number,
-	readView?: FilesystemReadView,
-): Promise<Buffer | undefined> {
-	if (process.platform === "linux" && readView?.isNativeFastStat && size <= artifactBlockBytes()) {
-		let info: ReturnType<typeof fstatSync>;
-		try {
-			info = await readView.stat(target, true);
-		} catch (error) {
-			if (missing(error)) return undefined;
-			return readOptional(target, size, undefined, readView);
-		}
-		if (!info.isFile()) return readOptional(target, size, undefined, readView);
-		if (info.size !== BigInt(size)) return undefined;
-		let binding: FilesystemObjectHandle | undefined;
-		let dataFd: number | undefined;
-		try {
-			binding = await readView.pin(target, true);
-			const before = fstatSync(binding.fd, { bigint: true });
-			if (!before.isFile()) return readOptional(target, size, undefined, readView);
-			if (before.size !== BigInt(size)) return undefined;
-			const flags =
-				constants.O_RDONLY |
-				(constants.O_NONBLOCK ?? 0) |
-				(before.uid === BigInt(process.getuid!()) ? constants.O_NOATIME : 0);
-			dataFd = openSync(`/proc/self/fd/${binding.fd}`, flags);
-			if (!sameFilesystemIdentity(before, fstatSync(dataFd, { bigint: true }))) return undefined;
-			const buf = Buffer.allocUnsafe(size + 1);
-			let offset = 0;
-			while (offset < buf.length) {
-				const n = readSync(dataFd, buf, offset, buf.length - offset, offset);
-				if (!n) break;
-				offset += n;
-			}
-			return offset === buf.length ? buf : buf.subarray(0, offset);
-		} catch (error) {
-			if (missing(error)) return undefined;
-			return readOptional(target, size, undefined, readView);
-		} finally {
-			if (dataFd !== undefined) closeSync(dataFd);
-			await binding?.close();
-		}
-	}
-	return readOptional(target, size, undefined, readView);
-}
 /** Preserve verified objects; a new complete publication atomically replaces a corrupt copy. */
 async function publishImmutable(
 	target: string,
@@ -2760,7 +2643,7 @@ async function publishImmutable(
 	reservedRoot?: string,
 	readView?: FilesystemReadView,
 ): Promise<boolean> {
-	if ((await readOptionalFast(target, bytes.byteLength, readView))?.equals(bytes)) {
+	if ((await readOptional(target, bytes.byteLength, undefined, readView))?.equals(bytes)) {
 		const now = new Date(); // Referencing the same object restarts its orphan grace.
 		try {
 			if (process.platform === "linux") utimesSync(target, now, now);
@@ -2914,6 +2797,43 @@ function parseRawBundleRow(id: Sha256Digest, value: string): ParsedRawBundleRow 
 		return { ownDeps: node.d as DynamicDependency[], childIds };
 	}
 	return undefined;
+}
+function hydrateRawDependencyBundles(
+	rawRows: ReadonlyMap<Sha256Digest, ParsedRawBundleRow>,
+	out: Map<Sha256Digest, DependencyBundle>,
+	onDecoded?: (bundle: DependencyBundle) => void,
+): void {
+	const visiting = new Set<Sha256Digest>();
+	const resolve = (id: Sha256Digest): DependencyBundle | undefined => {
+		const existing = out.get(id);
+		if (existing) return existing;
+		if (visiting.has(id)) return undefined;
+		const raw = rawRows.get(id);
+		if (!raw) return undefined;
+		visiting.add(id);
+		const children: DependencyBundle[] = [];
+		for (const childId of raw.childIds) {
+			const child = resolve(childId);
+			if (!child) {
+				visiting.delete(id);
+				return undefined;
+			}
+			children.push(child);
+		}
+		visiting.delete(id);
+		try {
+			const bundle = createDependencyTreeNode(raw.ownDeps, children);
+			if (bundle?.id === id) {
+				out.set(id, bundle);
+				onDecoded?.(bundle);
+				return bundle;
+			}
+		} catch {
+			return undefined;
+		}
+		return undefined;
+	};
+	for (const id of rawRows.keys()) resolve(id);
 }
 function decodeInputVersion(value: unknown, writtenID?: Sha256Digest): StoredInputVersion | undefined {
 	if (typeof value !== "string") return undefined;
