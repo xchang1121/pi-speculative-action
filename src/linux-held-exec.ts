@@ -504,6 +504,13 @@ export function bindExecutionDomainProof(
 			) {
 				return domain.closed ? undefined : domain.changes(since, inputs);
 			},
+			isPureAtimeChange(dev: bigint, ino: bigint, sinceOverride = since): boolean {
+				if (domain.closed || sinceOverride === undefined) return false;
+				const withAtime = domain.changes(sinceOverride, [{ dev, ino, contents: true, atime: true }]);
+				if (!withAtime || (!withAtime.objects.size && !withAtime.unstable.size)) return false;
+				const withoutAtime = domain.changes(sinceOverride, [{ dev, ino, contents: true, atime: false }]);
+				return Boolean(withoutAtime && !withoutAtime.objects.size && !withoutAtime.unstable.size);
+			},
 			snapshot() {
 				if (domain.closed) return bind(undefined, "execution record owner is closed", false);
 				return bind(domain.version(), initReason, false);

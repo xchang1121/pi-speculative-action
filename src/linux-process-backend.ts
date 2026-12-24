@@ -5527,6 +5527,24 @@ function stripObservedRelatime(
 		return { ...dep, fields: nonAtime, digest: filesystemObservationDigest(baseline, nonAtime) };
 	return undefined;
 }
+/** Strips atimeNs only when kernel eBPF strictly proves pure S_ATIME (touch_atime) with unchanged non-atime state. */
+function stripKernelRelatime(
+	dep: Extract<DynamicDependency, { kind: "metadata" }>,
+	observed: Pick<Extract<DynamicDependency, { kind: "metadata" }>, "fields" | "digest">,
+	baseline: BigIntStats | undefined,
+	hostProof: Pick<ReturnType<typeof executionDomainProof>, "isPureAtimeChange"> | undefined,
+	since: bigint | undefined,
+	observedNonAtimeDigest?: Sha256Digest,
+): Extract<DynamicDependency, { kind: "metadata" }> | undefined {
+	const fields = observed.fields ?? FILESYSTEM_OBSERVATION_FIELDS;
+	if (!baseline || !hostProof || !fields.includes("atimeNs")) return undefined;
+	const nonAtime = fields.filter((field) => field !== "atimeNs");
+	const matches =
+		filesystemObservationDigest(baseline, fields) === observed.digest ||
+		(observedNonAtimeDigest !== undefined && filesystemObservationDigest(baseline, nonAtime) === observedNonAtimeDigest);
+	if (!matches || !hostProof.isPureAtimeChange(baseline.dev, baseline.ino, since)) return undefined;
+	return { ...dep, fields: nonAtime, digest: filesystemObservationDigest(baseline, nonAtime) };
+}
 const isUnresolvedProcessPath = (observedPath: string) =>
 	/^\/proc\/(?:self|thread-self|\d+)\/(?:task\/\d+\/)?(?:cwd|root|fd|map_files)\//.test(observedPath) ||
 	/^\/dev\/fd\/\d+\//.test(observedPath);
@@ -6138,7 +6156,7 @@ async function captureNativeDependencies(
 	});
 	await hostFacts.initRootNode();
 	const recordDirectProof = (walked: ObservedWalkResult, dep: DynamicDependency) => hostFacts.recordDirectProof(walked, dep);
-	await checkObservedMetadataChanges(observations, taints, recordIncomplete);
+	const selfAccess = await checkObservedMetadataChanges(observations, taints, recordIncomplete);
 	await runObservedPathWave<{ readonly dep: DynamicDependency; readonly clock?: true }, DynamicDependency>(
 		observations.flatMap((part) => part.paths),
 		{
@@ -6167,12 +6185,18 @@ async function captureNativeDependencies(
 				const metaPath = (item.path.length > 1 && item.path.endsWith("/")) || item.path.split("/").includes("..") ? physical : item.path;
 				const dep = await captureMetadataDependency(metaPath, metaPath, item.followSymlinks, item.fields, view, walked.leafInfo);
 				if (dep.digest === item.digest) {
-					recordDirectProof(walked, dep);
-					return { status: "metadata", value: { dep } };
+					const kernelStripped = selfAccess(metaPath)
+						? stripKernelRelatime(dep, item, walked.leafInfo, proof, undefined, item.nonAtimeDigest)
+						: undefined;
+					const selected = kernelStripped ?? dep;
+					recordDirectProof(walked, selected);
+					return { status: "metadata", value: kernelStripped ? { dep: selected, clock: true } : { dep: selected } };
 				}
-				const stripped = item.nonAtimeDigest !== undefined
-					? stripObservedRelatime(dep, item, walked.leafInfo, "post", item.atimeNs, item.nonAtimeDigest)
-					: undefined;
+				const stripped =
+					(item.nonAtimeDigest !== undefined
+						? stripObservedRelatime(dep, item, walked.leafInfo, "post", item.atimeNs, item.nonAtimeDigest)
+						: undefined) ??
+					(selfAccess(metaPath) ? stripKernelRelatime(dep, item, walked.leafInfo, proof, undefined, item.nonAtimeDigest) : undefined);
 				if (stripped) {
 					recordDirectProof(walked, stripped);
 					return { status: "metadata", value: { dep: stripped, clock: true } };
@@ -6468,7 +6492,12 @@ async function captureDependencies(
 	) => {
 		if (!selfAccess(dep.path) || !(dep.fields ?? FILESYSTEM_OBSERVATION_FIELDS).includes("atimeNs")) return dep;
 		const baseline = observedRelatimeArmed && observedNonAtimeDigest ? undefined : (await hostInput(dep.path))?.info;
-		return stripRelatimeWithBaseline(dep, baseline, "post", observedAtimeNs, observedNonAtimeDigest, observedRelatimeArmed);
+		const stripped = stripRelatimeWithBaseline(dep, baseline, "post", observedAtimeNs, observedNonAtimeDigest, observedRelatimeArmed);
+		if (stripped !== dep || !baseline || captureSince === undefined) return stripped;
+		const kernelStripped = stripKernelRelatime(dep, dep, baseline, session.hostProof, captureSince, observedNonAtimeDigest);
+		if (!kernelStripped) return dep;
+		taints.add("clock");
+		return kernelStripped;
 	};
 	const stripWorkspaceAtime = (
 		dep: Extract<DynamicDependency, { kind: "metadata" }>,
