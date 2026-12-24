@@ -36,7 +36,6 @@ import {
 	rmdir,
 	symlink,
 	unlink,
-	utimes,
 	writeFile,
 } from "node:fs/promises";
 import path from "node:path";
@@ -186,8 +185,6 @@ export type WorkspaceTreeEntry = WorkspaceEntryChange &
 	(
 		| {
 				readonly kind: "file";
-				/** Owned byte source when an immutable lower entry is carried into a layered view. */
-				readonly contentPath?: string;
 				/** Kernel prestate observed from an immutable frozen baseline view. */
 				readonly observed?: FilesystemObservationEvidence;
 				readonly digest: Sha256Digest;
@@ -326,7 +323,6 @@ export interface WorkspaceVersionView {
 	readonly digest: (relative: string) => Promise<Sha256Digest | undefined>;
 	/** Materialized before-images only. Never read a file to recover inputs for a rejected interval. */
 	readonly materialized?: (relative: string) => FileContentVersion | undefined;
-	readonly version: (relative: string) => Promise<ContentVersion | undefined>;
 }
 export type WorkspaceTransactionDelta =
 	| {
@@ -1113,52 +1109,63 @@ export function workspaceStructureSnapshot(
 	}
 	return Object.freeze({ root, entries: mutableEntries ? mutableEntries.compact() : entries, complete });
 }
+function observedStatFields(stat: BigIntStats): FilesystemObservationEvidence {
+	return Object.fromEntries(FILESYSTEM_OBSERVATION_FIELDS.map((field) => [field, stat[field]])) as FilesystemObservationEvidence;
+}
+function buildDirectoryStructureEntry(
+	stat: BigIntStats,
+	entriesDigest: Sha256Digest,
+): Extract<WorkspaceStructureEntry, { readonly kind: "directory" }> {
+	return {
+		kind: "directory",
+		observed: observedStatFields(stat),
+		entriesDigest,
+		metadataDigest: filesystemMetadataDigest(stat),
+		changeDigest: statChangeDigest(stat),
+		changeTimeMs: statMilliseconds(stat, "ctime"),
+		mode: Number(stat.mode & 511n),
+		uid: Number(stat.uid),
+		gid: Number(stat.gid),
+	};
+}
+function buildFileStructureEntry(stat: BigIntStats): Extract<WorkspaceStructureEntry, { readonly kind: "file" }> {
+	return {
+		kind: "file",
+		metadataDigest: filesystemMetadataDigest(stat),
+		changeDigest: statChangeDigest(stat),
+		changeTimeMs: statMilliseconds(stat, "ctime"),
+		mode: process.platform === "win32" ? 0 : Number(stat.mode & 511n),
+		size: Number(stat.size),
+		links: Number(stat.nlink),
+		object: `${stat.dev}:${stat.ino}`,
+		modified: String(stat.mtimeNs),
+		ownership: `${stat.uid}:${stat.gid}:${stat.mode & 3584n}`,
+	};
+}
 export function captureWorkspaceStructureEntry(
 	{ info: stat, link: linkTarget, entries: children }: Awaited<ReturnType<typeof captureFilesystemEntry>>,
 	excludeEntries: readonly string[] = [],
 ): WorkspaceStructureEntry {
-	const change = {
-		changeDigest: statChangeDigest(stat),
-		changeTimeMs: statMilliseconds(stat, "ctime"),
-	};
 	if (stat.isSymbolicLink()) {
 		return {
 			kind: "symlink",
 			target: linkTarget!,
 			targetDigest: sha256Digest(linkTarget!),
-			...change,
+			changeDigest: statChangeDigest(stat),
+			changeTimeMs: statMilliseconds(stat, "ctime"),
 		};
 	}
 	if (stat.isDirectory()) {
 		const excluded = new Set(excludeEntries);
-		const entries = children!.filter((entry) => !excluded.has(entry.name));
-		return {
-			kind: "directory",
-			observed: Object.fromEntries(
-				FILESYSTEM_OBSERVATION_FIELDS.map((field) => [field, stat[field]]),
-			) as FilesystemObservationEvidence,
-			entriesDigest: directoryEntriesDigest(entries),
-			metadataDigest: filesystemMetadataDigest(stat),
-			...change,
-			mode: Number(stat.mode & 511n),
-			uid: Number(stat.uid),
-			gid: Number(stat.gid),
-		};
+		return buildDirectoryStructureEntry(stat, directoryEntriesDigest(children!.filter((entry) => !excluded.has(entry.name))));
 	}
-	if (stat.isFile()) {
-		return {
-			kind: "file",
-			metadataDigest: filesystemMetadataDigest(stat),
-			...change,
-			mode: process.platform === "win32" ? 0 : Number(stat.mode & 511n),
-			size: Number(stat.size),
-			links: Number(stat.nlink),
-			object: `${stat.dev}:${stat.ino}`,
-			modified: String(stat.mtimeNs),
-			ownership: `${stat.uid}:${stat.gid}:${stat.mode & 3584n}`,
-		};
-	}
-	return { kind: "unsupported", type: filesystemEntryType(stat), ...change };
+	if (stat.isFile()) return buildFileStructureEntry(stat);
+	return {
+		kind: "unsupported",
+		type: filesystemEntryType(stat),
+		changeDigest: statChangeDigest(stat),
+		changeTimeMs: statMilliseconds(stat, "ctime"),
+	};
 }
 /** Validated transaction changes, ordered for replay without copying or hashing their bytes. */
 interface WorkspaceTransactionEffect {
@@ -1887,26 +1894,11 @@ function proveThinkfsBaselineEntry(
 				const excludes = norm ? [] : speculativeConfig().filesystem.excludes;
 				return listed
 					? captureWorkspaceStructureEntry(captured, excludes)
-					: {
-							kind: "directory",
-							observed: Object.fromEntries(
-								FILESYSTEM_OBSERVATION_FIELDS.map((field) => [field, stat[field]]),
-							) as FilesystemObservationEvidence,
-							entriesDigest: "" as Sha256Digest,
-							metadataDigest: filesystemMetadataDigest(stat),
-							changeDigest: statChangeDigest(stat),
-							changeTimeMs: statMilliseconds(stat, "ctime"),
-							mode: Number(stat.mode & 511n),
-							uid: Number(stat.uid),
-							gid: Number(stat.gid),
-						};
+					: buildDirectoryStructureEntry(stat, "" as Sha256Digest);
 			}
 			if (stat.isFile()) {
-				const base = captureWorkspaceStructureEntry(captured) as Extract<WorkspaceStructureEntry, { kind: "file" }>;
-				const observed = Object.fromEntries(
-					FILESYSTEM_OBSERVATION_FIELDS.map((field) => [field, stat[field]]),
-				) as FilesystemObservationEvidence;
-				let entry: Extract<WorkspaceStructureEntry, { kind: "file" }> = { ...base, observed };
+				const base = buildFileStructureEntry(stat);
+				let entry: Extract<WorkspaceStructureEntry, { kind: "file" }> = { ...base, observed: observedStatFields(stat) };
 				const hostStat = cache.original.get(norm);
 				const synth = cache.baselineSnapshot.entries.get(norm);
 				if (
@@ -3453,12 +3445,6 @@ export class WorkspaceSandboxService {
 					try {
 						// Bind each mutated root once under commit locks before observing any baseline preimage.
 						if (useRootPublish) {
-							if (changes.some((change) => !change.validationOnly) && !supportsNativeRootPublish()) {
-								throw effectCommitFailure(
-									new Error("native root-bound commit protocol unavailable; rebuild the Linux backend"),
-									"recoverable",
-								);
-							}
 							for (const change of changes) {
 								if (change.validationOnly) continue;
 								const resolvedRoot = path.resolve(change.root);
@@ -3738,14 +3724,10 @@ export class WorkspaceSandboxService {
 									seenDirs.add(stagingDir);
 									const bfd = openSync(stagingDir, fsConstants.O_RDONLY | fsConstants.O_DIRECTORY);
 									let kept = false;
-									let unsupportedAbi = false;
 									try {
 										nativeBarrierRequest.writeInt32LE(bfd, 0);
 										nativeBarrierRequest.writeUInt32LE(0, 4);
-										const qualified = nativeFilesystem(-20, nativeBarrierRequest);
-										if (qualified === undefined) {
-											unsupportedAbi = true;
-										} else if (qualified === 1) {
+										if (nativeFilesystem(-20, nativeBarrierRequest) === 1) {
 											const mntId = nativeBarrierRequest.readBigUInt64LE(8);
 											if (!syncBarriers.has(mntId)) {
 												syncBarriers.set(mntId, bfd);
@@ -3755,7 +3737,6 @@ export class WorkspaceSandboxService {
 									} finally {
 										if (!kept) closeSync(bfd);
 									}
-									if (unsupportedAbi) break;
 								}
 							} catch {
 								for (const bfd of syncBarriers.values()) {
@@ -3855,34 +3836,14 @@ export class WorkspaceSandboxService {
 								if (reference.before) nativeStarted = true;
 								const resolvedRoot = path.resolve(change.root);
 								const binding = useRootPublish ? rootBindings.get(resolvedRoot) : undefined;
-								const relSrc = binding ? relativeFilesystemPath(resolvedRoot, source) : undefined;
-								const relDst = binding ? relativeFilesystemPath(resolvedRoot, temporary) : undefined;
-								const dstSplit = relDst ? splitRelativePublishPath(relDst) : undefined;
-								const normSrc = relSrc ? path.posix.normalize(slash(relSrc)) : undefined;
+								const dstSplit = binding ? resolveRelativePublishPath(resolvedRoot, temporary) : undefined;
+								const normSrc = binding ? normalizeRelativePublishPath(resolvedRoot, source) : undefined;
 								let linkedAtRoot = false;
-								if (
-									binding &&
-									dstSplit &&
-									normSrc &&
-									!normSrc.startsWith("/") &&
-									!normSrc.split("/").includes("..")
-								) {
+								if (binding && dstSplit && normSrc) {
 									const res = nativePublishAtRoot(binding.fd, 6, 0, dstSplit.parent, dstSplit.base, normSrc);
-									if (!res) {
-										throw new Error(`sandbox staging link unavailable: ${temporary}`);
-									}
-									if (res.rc === 0) {
-										linkedAtRoot = true;
-									} else {
-										const code = getSystemErrorName(res.rc);
-										if (code === "ELOOP") {
-											throw new Error(`sandbox path contains symlink: ${slash(relDst!)}`);
-										}
-										if (code === "EXDEV") {
-											throw new Error(`sandbox commit path escapes workspace: ${relDst!}`);
-										}
-										throw Object.assign(new Error(`sandbox staging link failed: ${temporary}: ${code}`), { code });
-									}
+									if (!res) throw new Error(`sandbox staging link unavailable: ${temporary}`);
+									if (res.rc === 0) linkedAtRoot = true;
+									else throwRootBoundErrno(res.rc, dstSplit.relative, temporary, "sandbox staging link failed");
 								}
 								if (!linkedAtRoot) {
 									assertRootBindings();
@@ -3931,20 +3892,11 @@ export class WorkspaceSandboxService {
 							if (!split) return "fallback";
 							let payloadSrc = src;
 							if (op === 0 || op === 1) {
-								const relSrc = relativeFilesystemPath(resolvedRoot, src);
-								if (!relSrc) return "fallback";
-								const normSrc = path.posix.normalize(slash(relSrc));
-								if (!normSrc || normSrc.startsWith("/") || normSrc.split("/").includes("..")) return "fallback";
+								const normSrc = normalizeRelativePublishPath(resolvedRoot, src);
+								if (!normSrc) return "fallback";
 								payloadSrc = normSrc;
 							}
-							const res = nativePublishAtRoot(binding.fd, op, mode, split.parent, split.base, payloadSrc);
-							if (!res) {
-								if (!hasTransactionSideEffects()) {
-									useRootPublish = false;
-									return "fallback";
-								}
-								throw new Error(`sandbox commit target unavailable: ${change.target}`);
-							}
+							const res = nativePublishAtRoot(binding.fd, op, mode, split.parent, split.base, payloadSrc)!;
 							if (res.rc === 0) return "done";
 							const code = getSystemErrorName(res.rc);
 							if (op === 2 && res.created) {
@@ -3954,27 +3906,16 @@ export class WorkspaceSandboxService {
 									{ code },
 								);
 							}
-							if (code === "ENOENT" && !res.parentResolved) {
+							if ((code === "ENOENT" && !res.parentResolved) || (op === 0 && code === "EINVAL")) {
 								assertRootBindings();
 								return "fallback";
 							}
-							if (op === 0 && code === "EINVAL") {
-								assertRootBindings();
-								return "fallback";
-							}
-							if ((code === "ENOSYS" || code === "EBADF") && !hasTransactionSideEffects()) {
+							if (code === "EBADF" && !hasTransactionSideEffects()) {
 								assertRootBindings();
 								useRootPublish = false;
 								return "fallback";
 							}
-							if (code === "ELOOP")
-								throw new Error(`sandbox path contains symlink: ${slash(change.resource)}`);
-							if (code === "EXDEV")
-								throw new Error(`sandbox commit path escapes workspace: ${change.resource}`);
-							throw Object.assign(
-								new Error(`sandbox commit target failed: ${change.target}: ${code}`),
-								{ code },
-							);
+							throwRootBoundErrno(res.rc, change.resource, change.target, "sandbox commit target failed");
 						};
 						const applySlice = createEventLoopSlice();
 						for (const change of orderWorkspaceChanges(
@@ -5145,6 +5086,11 @@ export class WorkspaceSandboxService {
 						const delta = versions.changesSince(baselineCursor);
 						return delta.uncertain || delta.paths.length > 0;
 					};
+					const retry = async () => {
+						if (attempt >= maxAttempts) return false;
+						await waitForForegroundIdle(this.disposing.signal).catch(() => {});
+						return true;
+					};
 					try {
 						if (!versions) return undefined;
 						const token = await versions.observeChanges().catch(() => undefined);
@@ -5163,34 +5109,22 @@ export class WorkspaceSandboxService {
 							} catch (error) {
 								if (this.disposing.signal.aborted) return undefined;
 								if (!isTransientThinkfsCaptureError(error)) throw error;
-								if (attempt < maxAttempts) {
-									await waitForForegroundIdle(this.disposing.signal).catch(() => {});
-									continue;
-								}
+								if (await retry()) continue;
 								throw error;
 							}
 						}
 						if (intervalChanged()) {
-							if (attempt < maxAttempts) {
-								await waitForForegroundIdle(this.disposing.signal).catch(() => {});
-								continue;
-							}
+							if (await retry()) continue;
 							return undefined;
 						}
 						let scan: SourceBaselineScan = "full";
 						if (canReuseHost && currentCached) {
-							const settledScan = versions
-								? this.classifyWatchedBaselineDelta(sourceRoot, currentCached, versions, configured.excludes)
-								: undefined;
 							scan =
-								settledScan ??
+								this.classifyWatchedBaselineDelta(sourceRoot, currentCached, versions, configured.excludes) ??
 								(await scanSourceBaselineChanges(sourceRoot, currentCached.captured, currentCached.capturedAtMs));
 							if (scan === "unchanged" && canReuseDriver) {
 								if (intervalChanged() || this.sourceBaselines.get(watchKey) !== currentCached) {
-									if (attempt < maxAttempts) {
-										await waitForForegroundIdle(this.disposing.signal).catch(() => {});
-										continue;
-									}
+									if (await retry()) continue;
 									return undefined;
 								}
 								// Full re-verify closed cleanly with a watching cursor: restore incremental watchability on this generation.
@@ -5210,55 +5144,26 @@ export class WorkspaceSandboxService {
 						let capturedAtMs = Date.now();
 						if (canReuseHost && currentCached && typeof scan === "object") {
 							const refreshed = await withFilesystemReadView(undefined, (view) =>
-								refreshSourceBaseline(
-									sourceRoot,
-									currentCached.captured,
-									scan,
-									configured.excludes,
-									configured.maxTreeEntries,
-									configured.maxTreeBytes,
-									view,
-									undefined,
-									undefined,
-									undefined,
-									undefined,
-									false,
-								),
+								refreshSourceBaseline(sourceRoot, currentCached.captured, scan, configured.excludes, configured.maxTreeEntries, configured.maxTreeBytes, view, undefined, undefined, undefined, undefined, false),
 							).catch(() => undefined);
 							if (refreshed) {
 								captured = refreshed.captured;
 								capturedAtMs = refreshed.capturedAtMs;
-								const patched = patchLiveOverlayCache(
-									currentCached.original,
-									currentCached.liveOverlayCache,
-									refreshed.captured,
-									refreshed.changed,
-									refreshed.removed,
-								);
+								const patched = patchLiveOverlayCache(currentCached.original, currentCached.liveOverlayCache, refreshed.captured, refreshed.changed, refreshed.removed);
 								original = patched.original;
 								liveOverlayCache = patched.cache;
 								if (currentCached.resolvedAtimeShield) {
 									const drained = this.invalidateMount(currentCached);
 									if (refreshed.removed.size) await withoutForegroundPriority(() => waitForCompletion(drained));
-									extendedShield = await extendSharedAtimeShield(
-										sourceRoot,
-										currentCached.resolvedAtimeShield,
-										refreshed.captured,
-										patched.original,
-										refreshed.changed,
-										refreshed.removed,
-										undefined,
-										this.atimeShieldPool,
-									).catch(() => undefined);
+									extendedShield = await extendSharedAtimeShield(sourceRoot, currentCached.resolvedAtimeShield, refreshed.captured, patched.original, refreshed.changed, refreshed.removed, undefined, this.atimeShieldPool).catch(() => undefined);
 								}
 							}
 						} else if (canReuseHost && currentCached && scan === "unchanged") {
 							captured = currentCached.captured;
 							capturedAtMs = currentCached.capturedAtMs;
 							original = currentCached.original;
-							if (Boolean(currentCached.liveOverlayCache?.thinkfsPhysical) === (driver === "thinkfs")) {
+							if (Boolean(currentCached.liveOverlayCache?.thinkfsPhysical) === (driver === "thinkfs"))
 								liveOverlayCache = currentCached.liveOverlayCache;
-							}
 						}
 						if (!captured) {
 							capturedAtMs = Date.now();
@@ -5266,20 +5171,14 @@ export class WorkspaceSandboxService {
 						}
 						if (!captured.snapshot.complete || this.lifetime.sealed) {
 							if (!captured.snapshot.complete && !this.lifetime.sealed && versions && baselineCursor?.watching) {
-								this.setOversize({
-									root: sourceRoot,
-									entryLimit: { versions, cursor: baselineCursor, maxTreeEntries: configured.maxTreeEntries, excludesKey },
-								});
+								this.setOversize({ root: sourceRoot, entryLimit: { versions, cursor: baselineCursor, maxTreeEntries: configured.maxTreeEntries, excludesKey } });
 								baselineCursor = undefined;
 							}
 							return undefined;
 						}
 						// Verify ownership and closed interval after the final await before committing this generation.
 						if (intervalChanged() || this.sourceBaselines.get(watchKey) !== currentCached) {
-							if (attempt < maxAttempts) {
-								await waitForForegroundIdle(this.disposing.signal).catch(() => {});
-								continue;
-							}
+							if (await retry()) continue;
 							return undefined;
 						}
 						original ??= this.originalStatsMap(captured);
@@ -6090,54 +5989,34 @@ export class WorkspaceSandboxService {
 					}
 				}
 				if (baselineUsable && !unchangedQuick) {
-					const settledScan = this.classifyWatchedBaselineDelta(sourceRoot, cachedBaseline, versions, configured.excludes);
 					baselineScan =
-						settledScan ??
+						this.classifyWatchedBaselineDelta(sourceRoot, cachedBaseline, versions, configured.excludes) ??
 						(await scanSourceBaselineChanges(sourceRoot, cachedBaseline.captured, cachedBaseline.capturedAtMs, options.signal));
 				}
+				const ensureContentCaptureDeps = async () => {
+					const settledBaseline = captureContent ? await this.retainSettledBaseline(configured.maxTreeBytes) : undefined;
+					leases.defer(settledBaseline?.release);
+					if (!sharedView && captureContent) {
+						sharedView = await openFilesystemReadView();
+						leases.defer(() => sharedView?.close());
+					}
+					return settledBaseline;
+				};
 				if (baselineUsable && baselineScan === "unchanged") {
 					for (const pool of cachedBaseline.pools) leases.defer(pool.retain());
 					captured = cachedBaseline.captured;
 					original = cachedBaseline.original;
 					activeBaseline = cachedBaseline;
-				} else if (
-					baselineUsable &&
-					typeof baselineScan === "object" &&
-					cachedBaseline.pools.length < SANDBOX_MAX_CHAIN_DEPTH
-				) {
-					const settledBaseline = captureContent ? await this.retainSettledBaseline(configured.maxTreeBytes) : undefined;
-					leases.defer(settledBaseline?.release);
-					if (captureContent) {
-						sharedView = await openFilesystemReadView();
-						leases.defer(() => sharedView?.close());
-					}
+				} else if (baselineUsable && typeof baselineScan === "object" && cachedBaseline.pools.length < SANDBOX_MAX_CHAIN_DEPTH) {
+					const settledBaseline = await ensureContentCaptureDeps();
 					const refreshed = await withFilesystemReadView(sharedView, (view) =>
-						refreshSourceBaseline(
-							sourceRoot,
-							cachedBaseline.captured,
-							baselineScan,
-							configured.excludes,
-							configured.maxTreeEntries,
-							configured.maxTreeBytes,
-							view,
-							captureContent ? contents : undefined,
-							settledBaseline?.cache,
-							options.inputs,
-							options.signal,
-							captureContent,
-						),
+						refreshSourceBaseline(sourceRoot, cachedBaseline.captured, baselineScan, configured.excludes, configured.maxTreeEntries, configured.maxTreeBytes, view, captureContent ? contents : undefined, settledBaseline?.cache, options.inputs, options.signal, captureContent),
 					).catch(() => undefined);
 					options.signal?.throwIfAborted();
 					if (refreshed) {
 						captured = refreshed.captured;
 						baselineCapturedAtMs = refreshed.capturedAtMs;
-						original = patchLiveOverlayCache(
-							cachedBaseline.original,
-							undefined,
-							refreshed.captured,
-							refreshed.changed,
-							refreshed.removed,
-						).original;
+						original = patchLiveOverlayCache(cachedBaseline.original, undefined, refreshed.captured, refreshed.changed, refreshed.removed).original;
 						const retainedSet = new Set<ContentChunkPool>(cachedBaseline.pools);
 						if (refreshed.usedContents && contents && !contents.closed) retainedSet.add(contents);
 						if (settledBaseline && !settledBaseline.cache.pool.closed) retainedSet.add(settledBaseline.cache.pool);
@@ -6150,31 +6029,13 @@ export class WorkspaceSandboxService {
 						this.sourceBaselines.delete(watchKey);
 						void cachedBaseline.release().catch(() => {});
 					}
-					const settledBaseline = captureContent ? await this.retainSettledBaseline(configured.maxTreeBytes) : undefined;
-					leases.defer(settledBaseline?.release);
-					if (!sharedView && captureContent) {
-						sharedView = await openFilesystemReadView();
-						leases.defer(() => sharedView?.close());
-					}
+					const settledBaseline = await ensureContentCaptureDeps();
 					const capturedAtMs = Date.now();
 					captured = await this.captureFullBaseline(
 						sourceRoot,
 						{
-							signal: options.signal,
-							view: sharedView,
-							failOnIncomplete: true,
-							allowExternalLinks: live,
-							...(captureContent
-								? {
-										content: {
-											pool: contents,
-											settledCache: settledBaseline?.cache,
-											maxBytes: configured.maxTreeBytes,
-											maxFileBytes: configured.maxTreeBytes,
-											required: true,
-										},
-									}
-								: {}),
+							signal: options.signal, view: sharedView, failOnIncomplete: true, allowExternalLinks: live,
+							...(captureContent ? { content: { pool: contents, settledCache: settledBaseline?.cache, maxBytes: configured.maxTreeBytes, maxFileBytes: configured.maxTreeBytes, required: true } } : {}),
 						},
 						options.inputs,
 						options.signal,
@@ -6184,15 +6045,7 @@ export class WorkspaceSandboxService {
 					if (this.oversize === prior) this.setOversize(undefined);
 					if (!captured.snapshot.complete || (captureContent && [...captured.files.values()].some((file) => !file))) {
 						if (!captured.snapshot.complete && reuseWatcher && nextBaselineCursor?.watching && !this.lifetime.sealed) {
-							this.setOversize({
-								root: sourceRoot,
-								entryLimit: {
-									versions,
-									cursor: nextBaselineCursor,
-									maxTreeEntries: configured.maxTreeEntries,
-									excludesKey,
-								},
-							});
+							this.setOversize({ root: sourceRoot, entryLimit: { versions, cursor: nextBaselineCursor, maxTreeEntries: configured.maxTreeEntries, excludesKey } });
 							nextBaselineCursor = undefined;
 						}
 						throw new Error("workspace snapshot exceeds configured limits");
@@ -6556,30 +6409,6 @@ export function sandboxWorkspaceChanges(
 	});
 }
 const LINKED_INPUT = new Error("linked workspace input");
-/** The structure snapshot owns file names, empty directories and object metadata.
- * Pin every translated object until disposal: unlink/recreate must never reuse a saved inode mapping. */
-async function captureSnapshotMetadata(sourceRoot: string, copiedRoot = sourceRoot) {
-	return withFilesystemReadView(undefined, async (view) => {
-		const original = new Map<string, BigIntStats>();
-		if (
-			!(
-				await captureWorkspaceStructure(copiedRoot, {
-					maxFiles: speculativeConfig().filesystem.maxTreeEntries,
-					exclude: speculativeConfig().filesystem.excludes,
-					view,
-					observeStat: async (resource, stat) => {
-						original.set(
-							resource,
-							copiedRoot === sourceRoot ? stat : await view.stat(path.join(sourceRoot, resource)),
-						);
-					},
-				})
-			).complete
-		)
-			throw new Error("snapshot metadata namespace is incomplete");
-		return original;
-	});
-}
 const METADATA_BINARY_MAGIC = Buffer.from([0x50, 0x49, 0x4d, 0x44, 0x01, 0x00, 0x00, 0x00]);
 const METADATA_BINARY_HEADER_BYTES = 32;
 const METADATA_BINARY_STAT_BYTES = 144;
@@ -6636,6 +6465,32 @@ function writeBufferSyncFull(fd: number, buf: Buffer, length: number): void {
 	while (written < length) {
 		written += writeSync(fd, buf, written, length - written);
 	}
+}
+function writeMetadataRow(buf: Buffer, offset: number, physical: BigIntStats, source: BigIntStats, policy: number): void {
+	writeMetadataStat(buf, offset, physical);
+	writeMetadataStat(buf, offset + METADATA_BINARY_STAT_BYTES, source);
+	buf[offset + METADATA_BINARY_ROW_BYTES - 1] = policy;
+}
+function writeAtomicBinarySync(tempPath: string, targetPath: string, chunks: readonly (readonly [Buffer, number])[]): void {
+	let fd = -1;
+	try {
+		fd = openSync(tempPath, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL, 0o600);
+		for (const [buf, len] of chunks) if (len > 0) writeBufferSyncFull(fd, buf, len);
+		closeSync(fd);
+		fd = -1;
+		renameSync(tempPath, targetPath);
+	} catch (error) {
+		if (fd >= 0) {
+			try { closeSync(fd); } catch {}
+			try { unlinkSync(tempPath); } catch {}
+		}
+		throw error;
+	}
+}
+function pushMetadataOffset(map: Map<bigint, number[]>, ino: bigint, offset: number): void {
+	let list = map.get(ino);
+	if (!list) map.set(ino, (list = []));
+	list.push(offset);
 }
 
 function buildShieldedEntry(
@@ -7315,6 +7170,19 @@ function liveOverlayMetaTemplate(
 		changeTimeMs: statMilliseconds(source, "ctime"),
 	};
 }
+function insertLiveOverlayCacheRow(
+	modes: { set(key: string, value: number): unknown },
+	rowsByIno: { has(key: bigint): boolean; set(key: bigint, value: LiveOverlayMetaTemplate): unknown },
+	resource: string,
+	source: BigIntStats,
+	preservesHardlinks: boolean,
+	thinkfsPhysical: boolean,
+	skipExistingIno: boolean,
+): void {
+	modes.set(slash(resource), process.platform === "win32" ? 0 : Number(source.mode & POSIX_PERMISSION_MASK));
+	if (resource === "" || (skipExistingIno && rowsByIno.has(source.ino))) return;
+	rowsByIno.set(source.ino, liveOverlayMetaTemplate(source, preservesHardlinks || !source.isFile() ? source.nlink : 1n, thinkfsPhysical));
+}
 function buildLiveOverlayCache(
 	original: ReadonlyMap<string, BigIntStats>,
 	preservesHardlinks = false,
@@ -7324,15 +7192,10 @@ function buildLiveOverlayCache(
 	const modes = new Map<string, number>();
 	const rowsByIno = new Map<bigint, LiveOverlayMetaTemplate>();
 	for (const [resource, source] of original) {
-		modes.set(slash(resource), process.platform === "win32" ? 0 : Number(source.mode & POSIX_PERMISSION_MASK));
 		if (thinkfsPhysical && paths !== "all" && !preservesHardlinks && !source.isDirectory() && source.nlink > 1n)
 			paths.add(resource);
-		if (resource === "" || rowsByIno.has(source.ino)) continue;
 		// Live fuse-overlayfs omits preserve_hardlinks (nlink = 1); kernel overlayfs preserves real source.nlink.
-		rowsByIno.set(
-			source.ino,
-			liveOverlayMetaTemplate(source, preservesHardlinks || !source.isFile() ? source.nlink : 1n, thinkfsPhysical),
-		);
+		insertLiveOverlayCacheRow(modes, rowsByIno, resource, source, preservesHardlinks, thinkfsPhysical, true);
 	}
 	return {
 		modes: LayeredMap.fork(modes),
@@ -7392,17 +7255,8 @@ function patchLiveOverlayCache(
 	}
 	for (const rel of changed) {
 		const source = captured.entries.get(rel)?.captured.info;
-		if (!source) {
-			modes.delete(slash(rel));
-			continue;
-		}
-		modes.set(slash(rel), process.platform === "win32" ? 0 : Number(source.mode & POSIX_PERMISSION_MASK));
-		if (rel !== "") {
-			rowsByIno.set(
-				source.ino,
-				liveOverlayMetaTemplate(source, preservesHardlinks || !source.isFile() ? source.nlink : 1n, thinkfsPhysical),
-			);
-		}
+		if (!source) modes.delete(slash(rel));
+		else insertLiveOverlayCacheRow(modes, rowsByIno, rel, source, preservesHardlinks, thinkfsPhysical, false);
 	}
 	return {
 		original,
@@ -7748,27 +7602,6 @@ async function preserveLiveOverlayMetadata(
 	let branchLocalInos: Set<bigint> | undefined;
 	let rowOffsetsByIno: ReadonlyMap<bigint, readonly number[]> = new Map();
 	const extraOffsetsByIno = new Map<bigint, number[]>();
-	const writeMetadataRow = (buf: Buffer, offset: number, physical: BigIntStats, source: BigIntStats, policy: number) => {
-		writeMetadataStat(buf, offset, physical);
-		writeMetadataStat(buf, offset + METADATA_BINARY_STAT_BYTES, source);
-		buf[offset + METADATA_BINARY_ROW_BYTES - 1] = policy;
-	};
-	const writeAtomicBinarySync = (tempPath: string, targetPath: string, chunks: readonly (readonly [Buffer, number])[]) => {
-		let fd = -1;
-		try {
-			fd = openSync(tempPath, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL, 0o600);
-			for (const [buf, len] of chunks) if (len > 0) writeBufferSyncFull(fd, buf, len);
-			closeSync(fd);
-			fd = -1;
-			renameSync(tempPath, targetPath);
-		} catch (error) {
-			if (fd >= 0) {
-				try { closeSync(fd); } catch {}
-				try { unlinkSync(tempPath); } catch {}
-			}
-			throw error;
-		}
-	};
 	const writeShieldOrBaseRow = (
 			buf: Buffer,
 			offset: number,
@@ -7849,54 +7682,61 @@ async function preserveLiveOverlayMetadata(
 			]);
 			appendRow(staticTrailer.parentPhysical, staticTrailer.parentSource, staticTrailer.parentPolicy);
 		};
+		const makeRowAppender = (buf: Buffer | undefined, startOffset: number, fileBaseOffset: number, offsets: Map<bigint, number[]>) => {
+			let offset = startOffset;
+			let count = 0;
+			const append = (physical: BigIntStats, source: BigIntStats, policy: number, sourceIno?: bigint) => {
+				if (!buf) return;
+				writeMetadataRow(buf, offset, physical, source, policy);
+				if (sourceIno !== undefined) pushMetadataOffset(offsets, sourceIno, fileBaseOffset + offset + METADATA_BINARY_STAT_BYTES);
+				offset += METADATA_BINARY_ROW_BYTES;
+				count++;
+			};
+			return { append, getOffset: () => offset, getCount: () => count, addStep: (step: { offset: number; count: number }) => { offset = step.offset; count += step.count; } };
+		};
+		const serializeBaseRows = async (
+			rows: Iterable<LiveOverlayMetaTemplate>,
+			buf: Buffer | undefined,
+			startOffset: number,
+			fileBaseOffset: number,
+			offsets: Map<bigint, number[]>,
+			rootIno?: bigint,
+			onPreseeded?: (row: LiveOverlayMetaTemplate, preseeded: BigIntStats) => void,
+		) => {
+			const appender = makeRowAppender(buf, startOffset, fileBaseOffset, offsets);
+			const slice = createEventLoopSlice(signal);
+			for (const row of rows) {
+				const yieldPromise = slice();
+				if (yieldPromise) await yieldPromise;
+				if (replaced.has(row.ino)) continue;
+				const preseeded = onPreseeded ? preseededBySourceIno?.get(row.ino) : undefined;
+				if (preseeded) { onPreseeded!(row, preseeded); continue; }
+				if (buf) {
+					appender.addStep(writeShieldOrBaseRow(
+						buf, appender.getOffset(), fileBaseOffset, row,
+						synthesizedShield?.bySourceIno.get(row.ino),
+						rootIno, (ino, off) => pushMetadataOffset(offsets, ino, off),
+					));
+				}
+			}
+			return appender;
+		};
 		if (canUseSharedBody && image && tempImage && trailerStatic) {
 			let body = cache.metaBody?.shield === synthesizedShield ? cache.metaBody : undefined;
 			if (!body) {
 				const buildRows = LayeredMap.fork(cache.rowsByIno);
 				const startVersion = cache.atimeVersion;
-				const maxBodyRows = buildRows.size + (synthesizedShield ? synthesizedShield.bySourceIno.size : 0);
-				const bodyBuf = Buffer.allocUnsafe(maxBodyRows * METADATA_BINARY_ROW_BYTES);
+				const bodyBuf = Buffer.allocUnsafe((buildRows.size + (synthesizedShield ? synthesizedShield.bySourceIno.size : 0)) * METADATA_BINARY_ROW_BYTES);
 				const bodyOffsets = new Map<bigint, number[]>();
-				const recordBodyOffset = (ino: bigint, sourceFileOffset: number) => {
-					let offsets = bodyOffsets.get(ino);
-					if (!offsets) bodyOffsets.set(ino, (offsets = []));
-					offsets.push(sourceFileOffset);
-				};
-				let bodyOffset = 0;
-				let bodyCount = 0;
-				const metaSlice = createEventLoopSlice(signal);
-				for (const row of buildRows.values()) {
-					const yieldPromise = metaSlice();
-					if (yieldPromise) await yieldPromise;
-					if (replaced.has(row.ino)) continue;
-					const step = writeShieldOrBaseRow(
-						bodyBuf, bodyOffset, METADATA_BINARY_HEADER_BYTES, row,
-						synthesizedShield?.bySourceIno.get(row.ino), undefined, recordBodyOffset,
-					);
-					bodyOffset = step.offset;
-					bodyCount += step.count;
-				}
+				const built = await serializeBaseRows(buildRows.values(), bodyBuf, 0, METADATA_BINARY_HEADER_BYTES, bodyOffsets);
 				if (cache.atimeVersion !== startVersion) {
-					const changed = LayeredMap.diffKeys(buildRows, cache.rowsByIno);
-					if (changed) {
-						for (const ino of changed) {
-							const cur = cache.rowsByIno.get(ino);
-							const offsets = cur && bodyOffsets.get(ino);
-							if (offsets) {
-								for (const fileOffset of offsets) {
-									writeMetadataStat(bodyBuf, fileOffset - METADATA_BINARY_HEADER_BYTES, cur.source);
-								}
-							}
-						}
+					for (const ino of LayeredMap.diffKeys(buildRows, cache.rowsByIno) ?? []) {
+						const cur = cache.rowsByIno.get(ino);
+						for (const fileOffset of (cur && bodyOffsets.get(ino)) || [])
+							writeMetadataStat(bodyBuf, fileOffset - METADATA_BINARY_HEADER_BYTES, cur!.source);
 					}
 				}
-				body = cache.metaBody = {
-					shield: synthesizedShield,
-					buf: bodyBuf,
-					length: bodyOffset,
-					count: bodyCount,
-					rowOffsetsByIno: bodyOffsets,
-				};
+				body = cache.metaBody = { shield: synthesizedShield, buf: bodyBuf, length: built.getOffset(), count: built.getCount(), rowOffsetsByIno: bodyOffsets };
 			}
 			// Snapshot branchRows and commit body + trailer synchronously so TS lookupMapping matches image bytes.
 			branchRows = LayeredMap.fork(cache.rowsByIno);
@@ -7904,90 +7744,48 @@ async function preserveLiveOverlayMetadata(
 			syncedVersion = cache.atimeVersion;
 			rowOffsetsByIno = body.rowOffsetsByIno;
 			const headerBuf = Buffer.allocUnsafe(METADATA_BINARY_HEADER_BYTES);
-			const trailerBaseOffset = METADATA_BINARY_HEADER_BYTES + body.length;
 			const trailerBuf = Buffer.allocUnsafe((3 + (extraPhysicalRows?.size ?? 0)) * METADATA_BINARY_ROW_BYTES);
-			let trailerOffset = 0;
-			let trailerCount = 0;
-			const appendTrailer = (physical: BigIntStats, source: BigIntStats, policy: number, sourceIno?: bigint) => {
-				writeMetadataRow(trailerBuf, trailerOffset, physical, source, policy);
-				if (sourceIno !== undefined) {
-					let list = extraOffsetsByIno.get(sourceIno);
-					if (!list) extraOffsetsByIno.set(sourceIno, (list = []));
-					list.push(trailerBaseOffset + trailerOffset + METADATA_BINARY_STAT_BYTES);
-				}
-				trailerOffset += METADATA_BINARY_ROW_BYTES;
-				trailerCount++;
-			};
-			appendTrailer(effectiveOverlayRootStat, rootSource, dirAtimePolicy);
-			appendTrailerRowsSync(appendTrailer, branchRows, trailerStatic);
-			writeMetadataBinaryHeader(headerBuf, body.count + trailerCount, fileAtimePolicy, dirAtimePolicy, overlayDev, overlayBlksize);
-			writeAtomicBinarySync(tempImage, image, [[headerBuf, METADATA_BINARY_HEADER_BYTES], [body.buf, body.length], [trailerBuf, trailerOffset]]);
+			const trailer = makeRowAppender(trailerBuf, 0, METADATA_BINARY_HEADER_BYTES + body.length, extraOffsetsByIno);
+			trailer.append(effectiveOverlayRootStat, rootSource, dirAtimePolicy);
+			appendTrailerRowsSync(trailer.append, branchRows, trailerStatic);
+			writeMetadataBinaryHeader(headerBuf, body.count + trailer.getCount(), fileAtimePolicy, dirAtimePolicy, overlayDev, overlayBlksize);
+			writeAtomicBinarySync(tempImage, image, [[headerBuf, METADATA_BINARY_HEADER_BYTES], [body.buf, body.length], [trailerBuf, trailer.getOffset()]]);
 		} else {
 			branchRows = LayeredMap.fork(cache.rowsByIno);
 			baseRowsSnapshot = LayeredMap.fork(cache.rowsByIno);
 			syncedVersion = cache.atimeVersion;
-			if (liveSourcesByIno?.size) {
-				for (const [ino, stat] of liveSourcesByIno) {
-					const existing = branchRows.get(ino);
-					if (existing && !isRowSourceCurrent(existing.source, stat)) {
-						branchRows.set(ino, withLiveOverlayRowSource(existing, stat));
-						(branchLocalInos ??= new Set()).add(ino);
-					}
+			for (const [ino, stat] of liveSourcesByIno ?? []) {
+				const existing = branchRows.get(ino);
+				if (existing && !isRowSourceCurrent(existing.source, stat)) {
+					branchRows.set(ino, withLiveOverlayRowSource(existing, stat));
+					(branchLocalInos ??= new Set()).add(ino);
 				}
 			}
 			const maxRows = 3 + (extraPhysicalRows?.size ?? 0) + branchRows.size + (synthesizedShield ? synthesizedShield.bySourceIno.size : 0);
 			const metaBuf = image ? Buffer.allocUnsafe(METADATA_BINARY_HEADER_BYTES + maxRows * METADATA_BINARY_ROW_BYTES) : undefined;
-			let metaOffset = METADATA_BINARY_HEADER_BYTES;
-			let metaCount = 0;
 			const localOffsets = new Map<bigint, number[]>();
 			rowOffsetsByIno = localOffsets;
-			const recordSourceStatOffset = (ino: bigint, sourceStatOffset: number) => {
-				let offsets = localOffsets.get(ino);
-				if (!offsets) localOffsets.set(ino, (offsets = []));
-				offsets.push(sourceStatOffset);
-			};
-			const appendExplicitRow = (physical: BigIntStats, source: BigIntStats, policy: number, sourceIno?: bigint) => {
-				if (!metaBuf) return;
-				writeMetadataRow(metaBuf, metaOffset, physical, source, policy);
-				if (sourceIno !== undefined) recordSourceStatOffset(sourceIno, metaOffset + METADATA_BINARY_STAT_BYTES);
-				metaOffset += METADATA_BINARY_ROW_BYTES;
-				metaCount++;
-			};
-			if (native) appendExplicitRow(effectiveOverlayRootStat, rootSource, dirAtimePolicy);
-			const metaSlice = createEventLoopSlice(signal);
-			for (const row of branchRows.values()) {
-				const yieldPromise = metaSlice();
-				if (yieldPromise) await yieldPromise;
-				if (replaced.has(row.ino)) continue;
-				const preseeded = preseededBySourceIno?.get(row.ino);
-				if (preseeded) {
+			const startOffset = METADATA_BINARY_HEADER_BYTES + (native && metaBuf ? METADATA_BINARY_ROW_BYTES : 0);
+			if (native && metaBuf) writeMetadataRow(metaBuf, METADATA_BINARY_HEADER_BYTES, effectiveOverlayRootStat, rootSource, dirAtimePolicy);
+			const extraPreseeded: Array<readonly [BigIntStats, BigIntStats, number, bigint]> = [];
+			const built = await serializeBaseRows(
+				branchRows.values(), metaBuf, startOffset, 0, localOffsets, overlayRootStat.ino,
+				(row, preseeded) => {
 					const physKey = `${preseeded.dev}:${preseeded.ino}`;
-					if (physKey === rootPhysKey) {
-						markUnpatchable(row.ino);
-						continue;
-					}
+					if (physKey === rootPhysKey) return markUnpatchable(row.ino);
 					if (native) {
 						const policy = row.isDir ? dirAtimePolicy : fileAtimePolicy;
 						extraMappings.set(physKey, [preseeded, row.source, policy]);
 						recordExtraKey(row.ino, physKey);
-						appendExplicitRow(preseeded, row.source, policy, row.ino);
+						extraPreseeded.push([preseeded, row.source, policy, row.ino]);
 					}
-					continue;
-				}
-				if (metaBuf) {
-					const step = writeShieldOrBaseRow(
-						metaBuf, metaOffset, 0, row,
-						synthesizedShield?.bySourceIno.get(row.ino),
-						overlayRootStat.ino, recordSourceStatOffset,
-					);
-					metaOffset = step.offset;
-					metaCount += step.count;
-				}
-			}
+				},
+			);
+			for (const [preseeded, source, policy, ino] of extraPreseeded) built.append(preseeded, source, policy, ino);
 			if (image && tempImage && metaBuf && trailerStatic) {
-				appendTrailerRowsSync(appendExplicitRow, branchRows, trailerStatic);
-				writeMetadataBinaryHeader(metaBuf, metaCount, fileAtimePolicy, dirAtimePolicy, overlayDev, overlayBlksize);
-				writeAtomicBinarySync(tempImage, image, [[metaBuf, metaOffset]]);
+				appendTrailerRowsSync(built.append, branchRows, trailerStatic);
+				writeMetadataBinaryHeader(metaBuf, built.getCount() + (native ? 1 : 0), fileAtimePolicy, dirAtimePolicy, overlayDev, overlayBlksize);
+				writeAtomicBinarySync(tempImage, image, [[metaBuf, built.getOffset()]]);
 			}
 		}
 	const lookupMapping = (stat: FilesystemObservationEvidence): [BigIntStats, BigIntStats, number] | undefined => {
@@ -8222,7 +8020,7 @@ async function preserveSnapshotMetadata(
 	sandboxRoot: string,
 	processRoot: string,
 	native: boolean,
-	captured?: ReadonlyMap<string, BigIntStats>,
+	original: ReadonlyMap<string, BigIntStats>,
 	pin?: (target: string) => Promise<BigIntStats>,
 	mergedRoot?: string,
 	signal?: AbortSignal,
@@ -8230,72 +8028,56 @@ async function preserveSnapshotMetadata(
 	directoriesPreCreated = false,
 ) {
 	signal?.throwIfAborted();
-	const original = captured ?? (await captureSnapshotMetadata(sourceRoot));
 	const names = [...original.keys()].sort((a, b) => a.length - b.length);
 	const mounts = native ? readFileSync("/proc/self/mountinfo", "utf8") : undefined;
 	const atimePolicy = parseMountAtimePolicy(mounts);
-	// Check each parent before populating its children: a stale checkout may contain a symlink in its place.
 	const resourceDepth = (resource: string) => (resource ? slash(resource).split("/").length : 0);
-	const directoryLevels = new Map<number, string[]>();
-	for (const resource of names)
-		if (original.get(resource)!.isDirectory()) {
-			const depth = resourceDepth(resource);
-			const group = directoryLevels.get(depth);
-			if (group) group.push(resource);
-			else directoryLevels.set(depth, [resource]);
-		}
-	const linuxSync = process.platform === "linux";
+	const linux = process.platform === "linux";
 	const lstatIfPresentSync = (target: string): BigIntStats | undefined => {
 		try { return lstatSync(target, { bigint: true }); } catch (error) { if (isMissing(error)) return undefined; throw error; }
 	};
-	const runItems = async <T>(items: readonly T[], syncFn: (item: T) => void, asyncFn: (item: T) => Promise<void>) => {
-		if (!linuxSync) return mapFilesystem(items, asyncFn, signal);
+	const runSliced = async <T>(items: readonly T[], fn: (item: T) => void) => {
 		const slice = createEventLoopSlice(signal);
 		for (const item of items) {
 			const yieldPromise = slice();
 			if (yieldPromise) await yieldPromise;
-			syncFn(item);
+			fn(item);
 		}
 	};
-	if (!(linuxSync && directoriesPreCreated)) {
+	if (!(linux && directoriesPreCreated)) {
+		// Check each parent before populating its children: a stale checkout may contain a symlink in its place.
+		const directoryLevels = new Map<number, string[]>();
+		for (const resource of names)
+			if (original.get(resource)!.isDirectory()) {
+				const depth = resourceDepth(resource);
+				const group = directoryLevels.get(depth);
+				if (group) group.push(resource);
+				else directoryLevels.set(depth, [resource]);
+			}
 		for (const [, level] of [...directoryLevels].sort(([a], [b]) => a - b)) {
 			signal?.throwIfAborted();
-			await runItems(
-				level,
-				(r) => {
-					const t = path.join(sandboxRoot, r), c = lstatIfPresentSync(t);
-					if (!c) mkdirSync(t); else if (!c.isDirectory()) throw new Error(`snapshot directory type changed: ${r}`);
-				},
-				async (r) => {
-					const t = path.join(sandboxRoot, r), c = await lstat(t).catch((e) => (isMissing(e) ? undefined : Promise.reject(e)));
-					if (!c) await mkdir(t); else if (!c.isDirectory()) throw new Error(`snapshot directory type changed: ${r}`);
-				},
-			);
+			await runSliced(level, (r) => {
+				const t = path.join(sandboxRoot, r), c = lstatIfPresentSync(t);
+				if (!c) mkdirSync(t);
+				else if (!c.isDirectory()) throw new Error(`snapshot directory type changed: ${r}`);
+			});
 		}
 	}
 	signal?.throwIfAborted();
 	const translated: [string, BigIntStats][] = [];
 	const seenObjects = new Map<string, BigIntStats>();
 	const reversed = [...names].reverse();
-	const currentStats: (BigIntStats | undefined)[] = linuxSync
-		? new Array(reversed.length)
-		: await mapFilesystem(reversed, (r) => lstat(path.join(sandboxRoot, r), { bigint: true }).catch((e) => (isMissing(e) ? undefined : Promise.reject(e))), signal);
-	if (linuxSync) {
-		const statSlice = createEventLoopSlice(signal);
-		for (let i = 0; i < reversed.length; i++) {
-			const yieldPromise = statSlice();
-			if (yieldPromise) await yieldPromise;
-			currentStats[i] = lstatIfPresentSync(path.join(sandboxRoot, reversed[i]!));
-		}
-	}
+	const currentStats: (BigIntStats | undefined)[] = new Array(reversed.length);
+	await runSliced(reversed.map((r, i) => [r, i] as const), ([r, i]) => {
+		currentStats[i] = lstatIfPresentSync(path.join(sandboxRoot, r));
+	});
 	const nonDirectories: [string, BigIntStats, BigIntStats][] = [];
 	const directoryModes = new Map<number, [string, BigIntStats, BigIntStats][]>();
 	for (const [index, resource] of reversed.entries()) {
 		const current = currentStats[index];
 		if (!current) continue; // A warmup can predate this name; exact input validation still decides adoption.
 		const objKey = `${current.dev}:${current.ino}`;
-		const existingSource = seenObjects.get(objKey);
-		if (existingSource) continue;
+		if (seenObjects.has(objKey)) continue;
 		const source = original.get(resource)!;
 		if ((source.mode & POSIX_FILE_TYPE_MASK) !== (current.mode & POSIX_FILE_TYPE_MASK)) throw new Error(`snapshot object type changed: ${resource}`);
 		if (source.uid !== current.uid || source.gid !== current.gid) throw new Error(`snapshot object ownership differs: ${resource}`);
@@ -8310,46 +8092,43 @@ async function preserveSnapshotMetadata(
 		} else nonDirectories.push([target, source, current]);
 	}
 	const dirtyTimes: [string, bigint][] = [];
-	const needsMode = (s: BigIntStats, c: BigIntStats) => !s.isSymbolicLink() && (c.mode & POSIX_MODE_MASK) !== (s.mode & POSIX_MODE_MASK);
-	const needsTimes = (s: BigIntStats, c: BigIntStats) => c.atimeNs !== s.atimeNs || c.mtimeNs !== s.mtimeNs;
-	const applyMetaSync = ([t, s, c]: [string, BigIntStats, BigIntStats]) => {
-		if (needsMode(s, c)) chmodSync(t, Number(s.mode & POSIX_MODE_MASK));
-		if (needsTimes(s, c)) {
-			(s.isSymbolicLink() ? lutimesSync : utimesSync)(t, Number(s.atimeNs) / NS_PER_SECOND, Number(s.mtimeNs) / NS_PER_SECOND);
-			dirtyTimes.push([t, s.mtimeNs]);
+	const applyMeta = ([t, s, c]: [string, BigIntStats, BigIntStats]) => {
+		if (!s.isSymbolicLink() && (c.mode & POSIX_MODE_MASK) !== (s.mode & POSIX_MODE_MASK))
+			chmodSync(t, Number(s.mode & POSIX_MODE_MASK));
+		if (c.atimeNs !== s.atimeNs || c.mtimeNs !== s.mtimeNs) {
+			if (linux || !s.isSymbolicLink()) {
+				(s.isSymbolicLink() ? lutimesSync : utimesSync)(t, Number(s.atimeNs) / NS_PER_SECOND, Number(s.mtimeNs) / NS_PER_SECOND);
+				dirtyTimes.push([t, s.mtimeNs]);
+			}
 		}
 	};
-	const applyMetaAsync = async ([t, s, c]: [string, BigIntStats, BigIntStats]) => {
-		if (needsMode(s, c)) await chmod(t, Number(s.mode & POSIX_MODE_MASK));
-		if (needsTimes(s, c)) {
-			if (!s.isSymbolicLink()) await utimes(t, Number(s.atimeNs) / NS_PER_SECOND, Number(s.mtimeNs) / NS_PER_SECOND);
-			dirtyTimes.push([t, s.mtimeNs]);
-		}
-	};
-	await runItems(nonDirectories, applyMetaSync, applyMetaAsync);
+	await runSliced(nonDirectories, applyMeta);
 	// Set parent modes last so a read-only directory cannot prevent its own snapshot from being populated.
 	for (const [, level] of [...directoryModes].sort(([a], [b]) => b - a)) {
 		signal?.throwIfAborted();
-		await runItems(level, applyMetaSync, applyMetaAsync);
+		await runSliced(level, applyMeta);
 	}
 	signal?.throwIfAborted();
 	if (dirtyTimes.length) await restoreModifiedTimes(dirtyTimes);
 	signal?.throwIfAborted();
-	let rows: [BigIntStats, BigIntStats, number][];
+	const rows: [BigIntStats, BigIntStats, number][] = [];
 	let pinnedByResource: Map<string, BigIntStats> | undefined;
-	if (linuxSync && pinSync && !mergedRoot) {
-		rows = [];
+	if (linux && pinSync) {
 		const pinnedByPhysicalObj = new Map<string, BigIntStats>();
-		const pinSlice = createEventLoopSlice(signal);
-		for (const [target, source] of translated) {
-			const yieldPromise = pinSlice();
-			if (yieldPromise) await yieldPromise;
-			if (!native && !source.isFile()) continue;
+		await runSliced(translated, ([target, source]) => {
+			if (!native && !source.isFile()) return;
 			const physical = pinSync(target);
 			pinnedByPhysicalObj.set(`${physical.dev}:${physical.ino}`, physical);
-			if (native) rows.push([physical, source, atimePolicy(path.join(sourceRoot, path.relative(sandboxRoot, target)), source.isDirectory())]);
-		}
-		if (native) {
+			if (!native) return;
+			const relative = path.relative(sandboxRoot, target);
+			const policy = atimePolicy(path.join(sourceRoot, relative), source.isDirectory());
+			rows.push([physical, source, policy]);
+			if (mergedRoot) {
+				const merged = pinSync(path.join(mergedRoot, relative));
+				if (merged.dev !== physical.dev || merged.ino !== physical.ino) rows.push([merged, source, policy]);
+			}
+		});
+		if (native && !mergedRoot) {
 			pinnedByResource = new Map<string, BigIntStats>();
 			for (let i = 0; i < reversed.length; i++) {
 				const current = currentStats[i];
@@ -8358,22 +8137,21 @@ async function preserveSnapshotMetadata(
 			}
 		}
 	} else {
-		rows = (await mapFilesystem(
+		await mapFilesystem(
 			translated.filter(([, source]) => native || Boolean(pin && source.isFile())),
-			async ([target, source]): Promise<[BigIntStats, BigIntStats, number][]> => {
+			async ([target, source]) => {
 				const physical = await pin!(target);
-				if (!native) return [];
+				if (!native) return;
 				const relative = path.relative(sandboxRoot, target);
 				const policy = atimePolicy(path.join(sourceRoot, relative), source.isDirectory());
-				const entries: [BigIntStats, BigIntStats, number][] = [[physical, source, policy]];
+				rows.push([physical, source, policy]);
 				if (mergedRoot) {
 					const merged = await pin!(path.join(mergedRoot, relative));
-					if (merged.dev !== physical.dev || merged.ino !== physical.ino) entries.push([merged, source, policy]);
+					if (merged.dev !== physical.dev || merged.ino !== physical.ino) rows.push([merged, source, policy]);
 				}
-				return entries;
 			},
 			signal,
-		)).flat();
+		);
 	}
 	const image = native ? path.join(processRoot, "metadata.json") : undefined;
 	if (image) {
@@ -8386,9 +8164,7 @@ async function preserveSnapshotMetadata(
 		writeMetadataBinaryHeader(buf, rows.length, 0, 0, 0n, 0n);
 		let off = METADATA_BINARY_HEADER_BYTES;
 		for (const [physical, source, policy] of rows) {
-			writeMetadataStat(buf, off, physical);
-			writeMetadataStat(buf, off + METADATA_BINARY_STAT_BYTES, source);
-			buf[off + METADATA_BINARY_ROW_BYTES - 1] = policy;
+			writeMetadataRow(buf, off, physical, source, policy);
 			off += METADATA_BINARY_ROW_BYTES;
 		}
 		await writeFile(image, buf, { flag: "wx", mode: 0o600 });
@@ -8619,39 +8395,15 @@ function synthesizeInitialSandboxStructure(
 	for (const [relative, baseEntry] of baseline.entries) {
 		const stat = pinnedStats.get(relative);
 		if (!stat) return undefined;
-		const change = {
-			changeDigest: statChangeDigest(stat),
-			changeTimeMs: statMilliseconds(stat, "ctime"),
-		};
 		if (baseEntry.kind === "symlink") {
 			if (!stat.isSymbolicLink()) return undefined;
-			entries.set(relative, { ...baseEntry, ...change });
+			entries.set(relative, { ...baseEntry, changeDigest: statChangeDigest(stat), changeTimeMs: statMilliseconds(stat, "ctime") });
 		} else if (baseEntry.kind === "directory") {
 			if (!stat.isDirectory()) return undefined;
-			entries.set(relative, {
-				...baseEntry,
-				observed: Object.fromEntries(
-					FILESYSTEM_OBSERVATION_FIELDS.map((field) => [field, stat[field]]),
-				) as FilesystemObservationEvidence,
-				metadataDigest: filesystemMetadataDigest(stat),
-				...change,
-				mode: Number(stat.mode & 511n),
-				uid: Number(stat.uid),
-				gid: Number(stat.gid),
-			});
+			entries.set(relative, { ...baseEntry, ...buildDirectoryStructureEntry(stat, baseEntry.entriesDigest) });
 		} else if (baseEntry.kind === "file") {
 			if (!stat.isFile()) return undefined;
-			entries.set(relative, {
-				kind: "file",
-				metadataDigest: filesystemMetadataDigest(stat),
-				...change,
-				mode: process.platform === "win32" ? 0 : Number(stat.mode & 511n),
-				size: Number(stat.size),
-				links: Number(stat.nlink),
-				object: `${stat.dev}:${stat.ino}`,
-				modified: String(stat.mtimeNs),
-				ownership: `${stat.uid}:${stat.gid}:${stat.mode & 3584n}`,
-			});
+			entries.set(relative, buildFileStructureEntry(stat));
 		} else {
 			return undefined;
 		}
@@ -8812,6 +8564,25 @@ async function createWorkspaceTransactionDriver(
 		trimDigestOnly();
 		return { file, bytes };
 	};
+	const runFencedPending = <K extends "pendingRead" | "pendingDigest">(
+		key: string,
+		fenced: boolean,
+		field: K,
+		run: () => NonNullable<ObjectVersionRecord[K]>,
+	): NonNullable<ObjectVersionRecord[K]> => {
+		if (!fenced) return run();
+		const rec = ensureRecord(key);
+		if (!rec[field]) {
+			const pending = run().finally(() => {
+				if (rec[field] === pending) {
+					rec[field] = undefined;
+					pruneRecord(key, rec);
+				}
+			}) as NonNullable<ObjectVersionRecord[K]>;
+			rec[field] = pending;
+		}
+		return rec[field]!;
+	};
 	const captureVerifiedFile = (
 		resource: string,
 		entry: Extract<WorkspaceStructureEntry, { kind: "file" }>,
@@ -8821,7 +8592,7 @@ async function createWorkspaceTransactionDriver(
 		const cached = getVersion(key);
 		if (cached) return Promise.resolve({ file: cached.file, cached });
 		const target = path.resolve(sandboxRoot, resource);
-		const readOnce = () => {
+		return runFencedPending(key, fenced, "pendingRead", () => {
 			const takenAtMs = Date.now();
 			return captureFileContent(
 				target,
@@ -8836,19 +8607,7 @@ async function createWorkspaceTransactionDriver(
 				const stored = cacheable ? (putVersion(key, captured) ?? { file: captured, bytes: contentMemory(captured.content) }) : undefined;
 				return { file: captured, cached: stored };
 			});
-		};
-		if (!fenced) return readOnce();
-		const rec = ensureRecord(key);
-		if (!rec.pendingRead) {
-			const pending = readOnce().finally(() => {
-				if (rec.pendingRead === pending) {
-					rec.pendingRead = undefined;
-					pruneRecord(key, rec);
-				}
-			});
-			rec.pendingRead = pending;
-		}
-		return rec.pendingRead;
+		});
 	};
 	const captureDeferredDigest = async (
 		resource: string,
@@ -8871,7 +8630,7 @@ async function createWorkspaceTransactionDriver(
 				return digestOf(readResult.file.content);
 			}
 		}
-		const hashOnce = async (): Promise<Sha256Digest | undefined> => {
+		return runFencedPending(key, fenced, "pendingDigest", async () => {
 			const target = path.resolve(sandboxRoot, resource);
 			const maxBytes = Math.min(entry.size, workspace.contents?.limits.maxLogicalBytes ?? speculativeConfig().filesystem.maxTreeBytes);
 			const takenAtMs = Date.now();
@@ -8885,19 +8644,7 @@ async function createWorkspaceTransactionDriver(
 				if (isMissing(error) || error instanceof FilesystemCaptureChangedError) return undefined;
 				throw error;
 			}
-		};
-		if (!fenced) return hashOnce();
-		const rec = ensureRecord(key);
-		if (!rec.pendingDigest) {
-			const pending = hashOnce().finally(() => {
-				if (rec.pendingDigest === pending) {
-					rec.pendingDigest = undefined;
-					pruneRecord(key, rec);
-				}
-			});
-			rec.pendingDigest = pending;
-		}
-		return rec.pendingDigest;
+		});
 	};
 	// Discard the entire unaccepted snapshot if a name disappears or an observed object changes during capture.
 	const captureStructure = async (attempt = 1): Promise<WorkspaceStructureSnapshot> => {
@@ -9062,14 +8809,6 @@ async function createWorkspaceTransactionDriver(
 			if (capture.racing.includes(resource)) throw new Error("workspace transaction input is unavailable");
 			return { kind: "deferred" as const, entry };
 		};
-		const input = async (resource: string, maxBytes = Infinity) => {
-			assertAvailable();
-			if (isUntouchedThinkfsBaseline(capture.before, resource)) return (await workspace.readBase(resource, maxBytes))?.content;
-			const ref = resolveTransactionFile(resource);
-			if (!ref) return undefined;
-			if (ref.entry.size > maxBytes) throw new Error("workspace transaction input exceeds capture limit");
-			return (await readVersion(capture.versions!, resource, false, capture.retainedVersions, capture.fenced))?.content;
-		};
 		const inputEntry = async (resource: string, options?: { readonly listed?: boolean }): Promise<WorkspaceStructureEntry | undefined> => {
 			assertAvailable();
 			if (isUntouchedThinkfsBaseline(capture.before, resource)) {
@@ -9112,14 +8851,24 @@ async function createWorkspaceTransactionDriver(
 				const file = workspace.baseline.files.get(relative);
 				if (file && !workspace.baselineFrontier.has(relative) && resolveTransactionFile(relative)?.kind === "baseline") return file;
 			} : undefined;
-			capture.beforeView = { root: capture.before.root, entry: inputEntry, digest: inputDigest, version: input, materialized };
+			capture.beforeView = { root: capture.before.root, entry: inputEntry, digest: inputDigest, materialized };
 		}
 		const handle: WorkspaceTransactionCapture = {
 			readBefore: (resource, maxBytes) =>
 				serializeExclusive(async () => {
 					if (!active.has(capture)) throw new Error("workspace transaction input is unavailable");
 					if (!isSafeCount(maxBytes)) throw new Error("workspace transaction input budget is invalid");
-					const content = await input(resource, maxBytes);
+					assertAvailable();
+					let content: ContentVersion | undefined;
+					if (isUntouchedThinkfsBaseline(capture.before, resource)) {
+						content = (await workspace.readBase(resource, maxBytes))?.content;
+					} else {
+						const ref = resolveTransactionFile(resource);
+						if (ref) {
+							if (ref.entry.size > maxBytes) throw new Error("workspace transaction input exceeds capture limit");
+							content = (await readVersion(capture.versions!, resource, false, capture.retainedVersions, capture.fenced))?.content;
+						}
+					}
 					if (content && content.byteLength > maxBytes) throw new Error("workspace transaction input exceeds capture limit");
 					return content && readContent(content, 0, content.byteLength);
 				}),
@@ -9412,6 +9161,27 @@ async function createWorkspaceTransactionDriver(
 		): boolean =>
 			walk.traversed.some((comp) => changedSymlinks.has(comp) || state.symlinkMutated.has(comp)) ||
 			(state.dirRenamed.size > 0 && walk.traversedNonFinal.some((comp) => state.dirRenamed.has(comp)));
+		const walkBothEndpoints = (
+			raw: string,
+			followFinal: boolean,
+			state?: Exclude<IntervalNamingState, { readonly unprovable: true }>,
+		) => {
+			const wBefore = walkEndpoint(before, raw, followFinal);
+			const wAfter = walkEndpoint(after, raw, followFinal);
+			const hit = state
+				? hitsNamingState(wBefore, state) || hitsNamingState(wAfter, state)
+				: wBefore.traversed.some((comp) => changedSymlinks.has(comp)) ||
+					wAfter.traversed.some((comp) => changedSymlinks.has(comp));
+			const resolved =
+				wBefore.resolved !== undefined && wAfter.resolved !== undefined && wBefore.resolved !== wAfter.resolved
+					? [wBefore.resolved, wAfter.resolved]
+					: wBefore.resolved !== undefined
+						? [wBefore.resolved]
+						: wAfter.resolved !== undefined
+							? [wAfter.resolved]
+							: [];
+			return { wBefore, wAfter, unprovable: wBefore.unprovable || wAfter.unprovable || hit, resolved };
+		};
 		const collectIntervalNamingMutations = (
 			writes: readonly WorkspaceWriteRecord[],
 			ownWritesForForeignDirCheck?: readonly WorkspaceWriteRecord[],
@@ -9432,21 +9202,10 @@ async function createWorkspaceTransactionDriver(
 				if (!write.naming) continue;
 				const resolvedSlots: string[][] = [];
 				for (const op of write.operands) {
-					const wBefore = walkEndpoint(before, op.path, op.followFinal);
-					const wAfter = walkEndpoint(after, op.path, op.followFinal);
-					if (
-						wBefore.unprovable ||
-						wAfter.unprovable ||
-						wBefore.traversed.some((comp) => changedSymlinks.has(comp)) ||
-						wAfter.traversed.some((comp) => changedSymlinks.has(comp))
-					)
-						return { unprovable: true };
-					namingWalks.push(wBefore, wAfter);
-					const slotNames: string[] = [];
-					if (wBefore.resolved !== undefined) slotNames.push(wBefore.resolved);
-					if (wAfter.resolved !== undefined && wAfter.resolved !== wBefore.resolved)
-						slotNames.push(wAfter.resolved);
-					resolvedSlots.push(slotNames);
+					const walked = walkBothEndpoints(op.path, op.followFinal);
+					if (walked.unprovable) return { unprovable: true };
+					namingWalks.push(walked.wBefore, walked.wAfter);
+					resolvedSlots.push(walked.resolved);
 				}
 				if (write.naming === "symlink") {
 					for (const names of resolvedSlots) for (const name of names) symlinkMutated.add(name);
@@ -9535,19 +9294,12 @@ async function createWorkspaceTransactionDriver(
 		for (const write of owned.writes) {
 			if (!write.unlinked && write.naming !== "rename") continue;
 			for (const op of write.operands) {
-				const wB = walkEndpoint(before, op.path, op.followFinal);
-				const wA = walkEndpoint(after, op.path, op.followFinal);
-				if (
-					wB.unprovable ||
-					wA.unprovable ||
-					hitsNamingState(wB, ownNamingState) ||
-					hitsNamingState(wA, ownNamingState)
-				) {
+				const walked = walkBothEndpoints(op.path, op.followFinal, ownNamingState);
+				if (walked.unprovable) {
 					unlinkComplete = false;
 					break;
 				}
-				if (wB.resolved !== undefined) unlinkedPaths.add(wB.resolved);
-				if (wA.resolved !== undefined) unlinkedPaths.add(wA.resolved);
+				for (const name of walked.resolved) unlinkedPaths.add(name);
 			}
 			if (!unlinkComplete) break;
 		}
@@ -9600,16 +9352,8 @@ async function createWorkspaceTransactionDriver(
 					(before.entries.get(target)?.kind === "symlink" || after.entries.get(target)?.kind === "symlink"))
 			)
 				return undefined;
-			const wTB = walkEndpoint(before, target, false);
-			const wTA = walkEndpoint(after, target, false);
-			if (
-				wTB.unprovable ||
-				wTA.unprovable ||
-				wTB.resolved !== target ||
-				wTA.resolved !== target ||
-				hitsNamingState(wTB, state) ||
-				hitsNamingState(wTA, state)
-			)
+			const targetWalk = walkBothEndpoints(target, false, state);
+			if (targetWalk.unprovable || targetWalk.wBefore.resolved !== target || targetWalk.wAfter.resolved !== target)
 				return undefined;
 			if (resolution.path !== undefined && resolution.path !== target) return undefined;
 			if (resolution.object !== undefined) {
@@ -9639,16 +9383,8 @@ async function createWorkspaceTransactionDriver(
 			let inputsSafe = true;
 			if (ownNamingState.symlinkMutated.size > 0 || ownNamingState.dirRenamed.size > 0 || changedSymlinks.size > 0) {
 				const verifyObserved = (raw: string, followFinal: boolean, resolution: ObservedResolution | undefined) => {
-					const wBefore = walkEndpoint(before, raw, followFinal);
-					const wAfter = walkEndpoint(after, raw, followFinal);
-					if (
-						!wBefore.unprovable &&
-						!wAfter.unprovable &&
-						!hitsNamingState(wBefore, ownNamingState) &&
-						!hitsNamingState(wAfter, ownNamingState)
-					)
-						return true;
-					return Boolean(proveMutatedPath(raw, followFinal, resolution, ownNamingState, wAfter));
+					const walked = walkBothEndpoints(raw, followFinal, ownNamingState);
+					return !walked.unprovable || Boolean(proveMutatedPath(raw, followFinal, resolution, ownNamingState, walked.wAfter));
 				};
 				for (const [raw, access] of owned.observed) {
 					if (
@@ -9676,14 +9412,8 @@ async function createWorkspaceTransactionDriver(
 			for (const write of owned.writes) {
 				for (const op of write.operands) {
 					const { path: raw, followFinal } = op;
-					const wBefore = walkEndpoint(before, raw, followFinal);
-					const wAfter = walkEndpoint(after, raw, followFinal);
-					if (
-						wBefore.unprovable ||
-						wAfter.unprovable ||
-						hitsNamingState(wBefore, ownNamingState) ||
-						hitsNamingState(wAfter, ownNamingState)
-					) {
+					const walked = walkBothEndpoints(raw, followFinal, ownNamingState);
+					if (walked.unprovable) {
 						const proven = !write.naming
 							? proveMutatedPath(
 									raw,
@@ -9693,20 +9423,17 @@ async function createWorkspaceTransactionDriver(
 										...(op.targetObject !== undefined ? { object: op.targetObject } : {}),
 									},
 									ownNamingState,
-									wAfter,
+									walked.wAfter,
 								)
 							: undefined;
 						if (!proven) return incomplete(`overlapping_workspace_write:naming:${raw}`);
 						canonicalWritten.add(proven.target);
 						for (const anc of workspaceAncestors(proven.target)) ownWriteTraversed.add(anc);
-						for (const comp of wBefore.traversed) ownWriteTraversed.add(comp);
-						for (const comp of wAfter.traversed) ownWriteTraversed.add(comp);
-						continue;
+					} else {
+						for (const name of walked.resolved) canonicalWritten.add(name);
 					}
-					if (wBefore.resolved !== undefined) canonicalWritten.add(wBefore.resolved);
-					if (wAfter.resolved !== undefined) canonicalWritten.add(wAfter.resolved);
-					for (const comp of wBefore.traversed) ownWriteTraversed.add(comp);
-					for (const comp of wAfter.traversed) ownWriteTraversed.add(comp);
+					for (const comp of walked.wBefore.traversed) ownWriteTraversed.add(comp);
+					for (const comp of walked.wAfter.traversed) ownWriteTraversed.add(comp);
 				}
 			}
 		}
@@ -9884,24 +9611,9 @@ async function createWorkspaceTransactionDriver(
 				if (combinedNamingState.unprovable) return true;
 				for (const write of foreignWrites) {
 					for (const op of write.operands) {
-						const wBefore = walkEndpoint(before, op.path, op.followFinal);
-						const wAfter = walkEndpoint(after, op.path, op.followFinal);
-						if (
-							wBefore.unprovable ||
-							wAfter.unprovable ||
-							hitsNamingState(wBefore, combinedNamingState) ||
-							hitsNamingState(wAfter, combinedNamingState)
-						)
-							return true;
-						const resolvedTargets =
-							wBefore.resolved !== undefined && wAfter.resolved !== undefined && wBefore.resolved !== wAfter.resolved
-								? [wBefore.resolved, wAfter.resolved]
-								: wBefore.resolved !== undefined
-									? [wBefore.resolved]
-									: wAfter.resolved !== undefined
-										? [wAfter.resolved]
-										: [];
-						for (const rel of resolvedTargets) {
+						const walked = walkBothEndpoints(op.path, op.followFinal, combinedNamingState);
+						if (walked.unprovable) return true;
+						for (const rel of walked.resolved) {
 							const pathDeadline = pathDeadlines.get(rel);
 							if (pathDeadline !== undefined && write.at <= pathDeadline + 1) return true;
 							if (directoryDeadlines.size && rel !== "") {
@@ -10171,12 +9883,7 @@ async function refreshTouchedSiblingAliases(
 	}
 	if (siblingAliases.length === 0) return;
 	await mapFilesystem(siblingAliases, async (resource) => {
-		const captured = await captureFilesystemEntry(path.join(sandboxRoot, resource), "directory").catch((error) => {
-			if (!isMissing(error)) throw error;
-		});
-		const entry = captured
-			? captureWorkspaceStructureEntry(captured, resource ? [] : speculativeConfig().filesystem.excludes)
-			: undefined;
+		const { entry } = await captureSandboxResource(sandboxRoot, resource);
 		onTouched?.(resource);
 		if (entry) entries.set(resource, entry);
 		else entries.delete(resource);
@@ -10899,13 +10606,8 @@ async function removeAtBoundRoot(
 		);
 		if (res && res.rc === 0) return "removed";
 		if (res) {
-			const code = getSystemErrorName(res.rc);
-			if (code === "ENOENT" && options.allowMissing && !options.checkRootBroken()) return "missing";
-			if (code === "ELOOP")
-				throw new Error(`sandbox path contains symlink: ${slash(entry.relative)}`);
-			if (code === "EXDEV")
-				throw new Error(`sandbox commit path escapes workspace: ${entry.relative}`);
-			throw Object.assign(new Error(`${options.label}: ${entry.target}: ${code}`), { code });
+			if (getSystemErrorName(res.rc) === "ENOENT" && options.allowMissing && !options.checkRootBroken()) return "missing";
+			throwRootBoundErrno(res.rc, entry.relative, entry.target, options.label);
 		}
 	}
 	if (options.checkRootBroken())
@@ -11111,39 +10813,25 @@ function nativeSetFdModifiedTime(
 	nativeFdTimeRequest.writeBigInt64LE(parsed.nsec, 16);
 	const rc = nativeFilesystem(-24, nativeFdTimeRequest);
 	if (rc === 0) return true;
-	if (rc === undefined) return false;
-	if (rc < 0) {
-		const code = getSystemErrorName(rc);
-		if (code === "ENOSYS" || code === "EBADF") return false;
-	}
+	if (rc !== undefined && rc < 0 && getSystemErrorName(rc) === "EBADF") return false;
 	throw new Error(`could not restore modification time: ${target}`);
 }
-let nativeRootPublishSupportedCache: boolean | undefined;
-function supportsNativeRootPublish(): boolean {
-	if (nativeRootPublishSupportedCache !== undefined) return nativeRootPublishSupportedCache;
-	if (process.platform !== "linux" || !nativeFilesystem) return (nativeRootPublishSupportedCache = false);
-	const probePublish = Buffer.alloc(29);
-	probePublish.writeInt32LE(-1, 0);
-	probePublish.writeUInt32LE(2, 4);
-	probePublish.writeUInt32LE(0o700, 8);
-	probePublish.writeUInt32LE(0, 12);
-	probePublish.writeUInt32LE(1, 16);
-	probePublish.writeUInt32LE(0, 20);
-	probePublish[25] = 0x61; // "a\0"
-	const probeStaging = Buffer.alloc(20);
-	probeStaging.writeInt32LE(-1, 0);
-	probeStaging.writeUInt32LE(0o600, 4);
-	probeStaging.writeUInt32LE(1, 8);
-	probeStaging.writeUInt32LE(1, 12);
-	probeStaging[16] = 0x61;
-	probeStaging[18] = 0x62;
-	const probeFutimens = Buffer.alloc(24);
-	probeFutimens.writeInt32LE(-1, 0);
-	return (nativeRootPublishSupportedCache =
-		nativeFilesystem(-22, probePublish) === -9 &&
-		probePublish.readUInt32LE(0) === 0 &&
-		nativeFilesystem(-23, probeStaging, () => 1) === -9 &&
-		nativeFilesystem(-24, probeFutimens) === -9);
+function throwRootBoundErrno(rc: number, relPath: string, target: string, label: string): never {
+	const code = getSystemErrorName(rc);
+	if (code === "ELOOP") throw new Error(`sandbox path contains symlink: ${slash(relPath)}`);
+	if (code === "EXDEV") throw new Error(`sandbox commit path escapes workspace: ${relPath}`);
+	throw Object.assign(new Error(`${label}: ${target}: ${code}`), { code });
+}
+function normalizeRelativePublishPath(root: string, target: string): string | undefined {
+	const rel = relativeFilesystemPath(root, target);
+	if (!rel) return undefined;
+	const norm = path.posix.normalize(slash(rel));
+	return !norm || norm.startsWith("/") || norm.split("/").includes("..") ? undefined : norm;
+}
+function resolveRelativePublishPath(root: string, target: string): { readonly relative: string; readonly parent: string; readonly base: string } | undefined {
+	const rel = relativeFilesystemPath(root, target);
+	const split = rel ? splitRelativePublishPath(rel) : undefined;
+	return split ? { relative: rel!, ...split } : undefined;
 }
 function nativeWithStagingFdAtRoot<T>(
 	rootFd: number,
@@ -11184,12 +10872,8 @@ function nativeWithStagingFdAtRoot<T>(
 			typeof rc === "number" && rc < 0 ? { code: detail } : undefined,
 		);
 	}
-	if (rc !== undefined && rc < 0) {
-		const code = getSystemErrorName(rc);
-		if (code === "ELOOP") throw new Error(`sandbox path contains symlink: ${target}`);
-		if (code === "EXDEV") throw new Error(`sandbox commit path escapes workspace: ${target}`);
-		throw Object.assign(new Error(`sandbox staging open failed: ${target}: ${code}`), { code });
-	}
+	if (rc !== undefined && rc < 0)
+		throwRootBoundErrno(rc, target, target, "sandbox staging open failed");
 	throw new Error(`sandbox staging open failed: ${target}`);
 }
 export function fdMountId(fd: number): bigint | undefined {
@@ -11317,8 +11001,7 @@ function writeExclusiveDirectSync(
 		return mtimeApplied;
 	};
 	if (options?.rootBinding && options.root) {
-		const rel = relativeFilesystemPath(options.root, target);
-		const split = rel ? splitRelativePublishPath(rel) : undefined;
+		const split = resolveRelativePublishPath(options.root, target);
 		if (!split) throw new Error(`sandbox commit path escapes workspace: ${target}`);
 		return nativeWithStagingFdAtRoot(
 			options.rootBinding.fd,
@@ -11365,8 +11048,7 @@ async function stageAtomicWrite(
 	let handle: FileHandle | undefined;
 	try {
 		if (options?.rootBinding && options.root && process.platform === "linux") {
-			const rel = relativeFilesystemPath(options.root, temporary);
-			const split = rel ? splitRelativePublishPath(rel) : undefined;
+			const split = resolveRelativePublishPath(options.root, temporary);
 			if (!split) throw new Error(`sandbox commit path escapes workspace: ${temporary}`);
 			const adopted = nativeWithStagingFdAtRoot(
 				options.rootBinding.fd,
