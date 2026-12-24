@@ -1124,6 +1124,35 @@ function classifyAdvisoryLock(record: BinaryRecord, allowBlockingFcntl: boolean)
 	if (release || !(record.name === "flock" ? (cmd & 4) !== 0 : cmd !== 7 && cmd !== 38)) return undefined;
 	return { query };
 }
+function isOverlaySemanticFailure(
+	record: BinaryRecord,
+	enabled: boolean,
+	matchesRoot: (target: string) => boolean,
+): boolean {
+	return (
+		enabled &&
+		OVERLAY_SEMANTIC_ERRNOS.includes(record.result ?? 0) &&
+		Boolean(record.paths?.some(matchesRoot))
+	);
+}
+function evaluateAdvisoryLockFailure(
+	record: BinaryRecord,
+	ok: boolean,
+	allowBlockingFcntl: boolean,
+	isEphemeral: (target: string) => boolean,
+	createdObjects: ReadonlySet<string>,
+): { readonly kind: "conflict"; readonly target: string; readonly result: number; readonly detail: string } | { readonly kind: "fatal"; readonly detail: string } | undefined {
+	const lockAttempt = classifyAdvisoryLock(record, allowBlockingFcntl);
+	if (!lockAttempt || (ok && (!lockAttempt.query || record.lock === 2))) return undefined;
+	const target = record.paths?.[0];
+	const file = record.anchors[0];
+	const intraTreeOwned = Boolean((target && isEphemeral(target)) || (file && createdObjects.has(objectKey(file) ?? "")));
+	const res = record.result ?? 0;
+	const nonConflict = (!lockAttempt.query && res !== -11 && res !== -13) || (lockAttempt.query && !ok);
+	if (intraTreeOwned && !nonConflict) return undefined;
+	const detail = `${record.name}:${res}:${target ?? "unknown"}`;
+	return target && !nonConflict ? { kind: "conflict", target, result: res, detail } : { kind: "fatal", detail };
+}
 function isNetlinkOrHermeticCall(
 	record: BinaryRecord,
 	channel: string | undefined,
@@ -1838,10 +1867,9 @@ export function traceTail(
 							? `ioctl:${record.args[1] ?? 0n}`
 							: ok && unsafeCalls.has(record.name) && !METADATA_MUTATORS.has(record.name)
 								? record.name
-								: semanticRoots.length > 0 &&
-										!TWO_FD_COPY_CALLS.has(record.name) &&
-										OVERLAY_SEMANTIC_ERRNOS.includes(record.result ?? 0) &&
-										Boolean(record.paths?.some((p) => semanticRoots.some((r) => containsLogicalPath(r, p))))
+								: isOverlaySemanticFailure(record, semanticRoots.length > 0 && !TWO_FD_COPY_CALLS.has(record.name), (p) =>
+											semanticRoots.some((r) => containsLogicalPath(r, p)),
+										)
 									? `fs_semantics:${record.name}:${record.result}`
 									: undefined;
 			if (unsupportedTrigger) {
@@ -1854,28 +1882,23 @@ export function traceTail(
 				blockingIpcDetail ??= record.name;
 				record.blockingTaint ??= ["ipc", `ipc:${record.name}`];
 			}
-			const lockAttempt = classifyAdvisoryLock(record, false);
-			if (lockAttempt && (!ok || (lockAttempt.query && record.lock !== 2))) {
-				const lockTarget = record.paths?.[0];
-				const lockFile = record.anchors[0];
-				const intraTreeOwned = Boolean(
-					(lockTarget && liveEphemeralStates.get(lockTarget) === "file") ||
-						(lockFile && names.created.has(objectKey(lockFile) ?? "")),
-				);
-				const res = record.result ?? 0;
-				const nonConflictError = (!lockAttempt.query && res !== -11 && res !== -13) || (lockAttempt.query && !ok);
-				if (!intraTreeOwned || nonConflictError) {
-					if (!lockTarget || nonConflictError) {
-						blockingTaints.add("ipc");
-						blockingIpcDetail ??= `${record.name}:${res}:${lockTarget ?? "unknown"}`;
-						record.blockingTaint ??= ["ipc", `ipc:${record.name}:${res}:${lockTarget ?? "unknown"}`];
-					} else {
-						if (!lockConflicts.has(lockTarget)) {
-							lockConflicts.set(lockTarget, { path: lockTarget, syscall: record.name, result: res, order: record.order, at: record.at });
-						}
-						record.blockingTaint ??= ["ipc", `ipc:${record.name}:${res}:${lockTarget}`];
-					}
+			const lockFailure = evaluateAdvisoryLockFailure(
+				record,
+				ok,
+				false,
+				(target) => liveEphemeralStates.get(target) === "file",
+				names.created,
+			);
+			if (lockFailure) {
+				if (lockFailure.kind === "fatal") {
+					blockingTaints.add("ipc");
+					blockingIpcDetail ??= lockFailure.detail;
+				} else if (!lockConflicts.has(lockFailure.target)) {
+					lockConflicts.set(lockFailure.target, {
+						path: lockFailure.target, syscall: record.name, result: lockFailure.result, order: record.order, at: record.at,
+					});
 				}
+				record.blockingTaint ??= ["ipc", `ipc:${lockFailure.detail}`];
 			}
 			if (ok && record.name === "socket" && record.args[0] === 16n) {
 				const ep = endpoint(record.file);
@@ -2867,11 +2890,7 @@ export async function observeExecution(
 			fileIoctl(record)
 		)
 			unsupported(name);
-		if (
-			roots.length &&
-			OVERLAY_SEMANTIC_ERRNOS.includes(result ?? 0) &&
-			paths?.some((x) => relative(x) !== undefined)
-		) {
+		if (isOverlaySemanticFailure(record, roots.length > 0, (x) => relative(x) !== undefined)) {
 			unsupported(name);
 			incomplete.add("filesystem_semantics:" + name + ":" + pid);
 		}
@@ -2899,18 +2918,17 @@ export async function observeExecution(
 		const lockAttempt = classifyAdvisoryLock(record, true);
 		if (lockAttempt) {
 			const target = paths?.[0];
-			const intraTreeOwned = Boolean(
-				(target && ephemeral?.has(target)) ||
-					(file && opened.created.has(objectKey(file) ?? "")),
-			);
 			if (ok && target && (!lockAttempt.query || record.lock === 2)) {
 				if (!ephemeral?.has(target))
 					locks.set(target, !!locks.get(target) || (name === "flock" ? !!(cmd & 2) : record.lock !== 0));
-			} else if (!intraTreeOwned || (!lockAttempt.query && result !== -11 && result !== -13) || (lockAttempt.query && !ok)) {
-				if (target && (result === -11 || result === -13 || (lockAttempt.query && ok))) ipcFromLock = true;
-				else ipcFromOther = true;
-				ipcDetail ??= `${name}:${result ?? 0}:${target ?? "unknown"}`;
-				taints.add("ipc");
+			} else {
+				const lockFailure = evaluateAdvisoryLockFailure(record, ok, true, (p) => Boolean(ephemeral?.has(p)), opened.created);
+				if (lockFailure) {
+					if (lockFailure.kind === "conflict") ipcFromLock = true;
+					else ipcFromOther = true;
+					ipcDetail ??= lockFailure.detail;
+					taints.add("ipc");
+				}
 			}
 		}
 		if (destination >= 0 && channel && ok && name === "ioctl" && cmd === 0x5421)

@@ -585,36 +585,29 @@ export function anyEvidenceLeaf(
 	for (const child of root.children) if (anyEvidenceLeaf(child, predicate, prune)) return true;
 	return false;
 }
+function findEvidenceNodeAtDir(root: EvidenceNode | undefined, targetDir: string): EvidenceNode | undefined {
+	let cursor = root;
+	while (cursor) {
+		if (cursor.dir === targetDir) return cursor;
+		if (!isStrictDescendantDir(cursor.dir, targetDir)) return undefined;
+		const seg = firstSegmentAfter(cursor.dir, targetDir);
+		cursor = cursor.children.find((child) => firstSegmentAfter(cursor!.dir, child.dir) === seg);
+	}
+	return undefined;
+}
 export function evidenceTreeHasLeaf(
 	root: EvidenceNode | undefined,
 	dep: DynamicDependency,
 	identity = dynamicDependencyIdentity(dep),
 ): boolean {
-	if (!root) return false;
-	const targetDir = dependencyDir(dep);
-	let cursor: EvidenceNode | undefined = root;
-	while (cursor) {
-		if (cursor.dir === targetDir) {
-			return cursor.own.some((item) => dynamicDependencyIdentity(item) === identity && (item === dep || stableEqual(item, dep)));
-		}
-		if (!isStrictDescendantDir(cursor.dir, targetDir)) return false;
-		const seg = firstSegmentAfter(cursor.dir, targetDir);
-		cursor = cursor.children.find((child) => firstSegmentAfter(cursor!.dir, child.dir) === seg);
-	}
-	return false;
+	const node = findEvidenceNodeAtDir(root, dependencyDir(dep));
+	return Boolean(node?.own.some((item) => dynamicDependencyIdentity(item) === identity && (item === dep || stableEqual(item, dep))));
 }
 export function evidenceTreeHasIdentity(root: EvidenceNode | undefined, targetPath: string, identity: string): boolean {
-	if (!root) return false;
 	const slashIdx = targetPath.lastIndexOf("/");
 	const targetDir = slashIdx <= 0 ? "" : targetPath.charCodeAt(0) === 47 ? targetPath.slice(1, slashIdx) : targetPath.slice(0, slashIdx);
-	let cursor: EvidenceNode | undefined = root;
-	while (cursor) {
-		if (cursor.dir === targetDir) return cursor.own.some((item) => dynamicDependencyIdentity(item) === identity);
-		if (!isStrictDescendantDir(cursor.dir, targetDir)) return false;
-		const seg = firstSegmentAfter(cursor.dir, targetDir);
-		cursor = cursor.children.find((child) => firstSegmentAfter(cursor!.dir, child.dir) === seg);
-	}
-	return false;
+	const node = findEvidenceNodeAtDir(root, targetDir);
+	return Boolean(node?.own.some((item) => dynamicDependencyIdentity(item) === identity));
 }
 function canonicalizeSingleDependency(source: DynamicDependency): DynamicDependency {
 	if (normalizedDeps.has(source)) return source;
@@ -750,28 +743,24 @@ export function mergeEvidenceTrees(
 	if (!a) return b;
 	if (!b) return a;
 	if (a.id === b.id) return a;
-	const mergeOwn = (left: readonly DynamicDependency[], right: readonly DynamicDependency[]): readonly DynamicDependency[] | "conflict" => {
+	const mergeSorted = <T>(
+		left: readonly T[],
+		right: readonly T[],
+		keyOf: (item: T) => string,
+		onSame: (a: T, b: T) => T | undefined | "conflict",
+	): readonly T[] | "conflict" => {
 		if (!left.length) return right;
 		if (!right.length) return left;
-		const out: DynamicDependency[] = [];
-		let i = 0;
-		let j = 0;
+		const out: T[] = [];
+		let i = 0, j = 0;
 		while (i < left.length && j < right.length) {
-			const dl = left[i]!;
-			const dr = right[j]!;
-			const kl = dynamicDependencyIdentity(dl);
-			const kr = dynamicDependencyIdentity(dr);
-			if (kl < kr) { out.push(dl); i++; }
-			else if (kr < kl) { out.push(dr); j++; }
+			const kl = keyOf(left[i]!), kr = keyOf(right[j]!);
+			if (kl < kr) out.push(left[i++]!);
+			else if (kr < kl) out.push(right[j++]!);
 			else {
-				if (dl === dr || stableEqual(dl, dr)) out.push(dl);
-				else {
-					if (!mergeLeaf) return "conflict";
-					const merged = mergeLeaf(dl, dr);
-					if (merged === "conflict") return "conflict";
-					out.push(canonicalizeSingleDependency(merged));
-				}
-				i++; j++;
+				const merged = onSame(left[i++]!, right[j++]!);
+				if (merged === "conflict") return "conflict";
+				if (merged !== undefined) out.push(merged);
 			}
 		}
 		while (i < left.length) out.push(left[i++]!);
@@ -781,54 +770,34 @@ export function mergeEvidenceTrees(
 	const insertDescendant = (parent: EvidenceNode, desc: EvidenceNode, descIsRight: boolean): EvidenceNode | "conflict" => {
 		const seg = firstSegmentAfter(parent.dir, desc.dir);
 		const nextChildren: EvidenceNode[] = [];
-		let inserted = false;
-		let changed = false;
+		let inserted = false, changed = false;
 		for (const child of parent.children) {
 			const cseg = firstSegmentAfter(parent.dir, child.dir);
-			if (!inserted && seg < cseg) {
-				nextChildren.push(desc);
-				inserted = true;
-				changed = true;
-			}
+			if (!inserted && seg < cseg) { nextChildren.push(desc); inserted = true; changed = true; }
 			if (cseg === seg) {
 				const merged = descIsRight ? mergeEvidenceTrees(child, desc, mergeLeaf) : mergeEvidenceTrees(desc, child, mergeLeaf);
 				if (merged === "conflict") return "conflict";
 				if (merged && merged !== child) changed = true;
 				if (merged) nextChildren.push(merged);
 				inserted = true;
-			} else {
-				nextChildren.push(child);
-			}
+			} else nextChildren.push(child);
 		}
-		if (!inserted) {
-			nextChildren.push(desc);
-			changed = true;
-		}
+		if (!inserted) { nextChildren.push(desc); changed = true; }
 		return changed ? createEvidenceNode(parent.dir, parent.own, Object.freeze(nextChildren), true)! : parent;
 	};
 	if (a.dir === b.dir) {
-		const own = mergeOwn(a.own, b.own);
+		const own = mergeSorted(a.own, b.own, dynamicDependencyIdentity, (dl, dr) => {
+			if (dl === dr || stableEqual(dl, dr)) return dl;
+			if (!mergeLeaf) return "conflict";
+			const merged = mergeLeaf(dl, dr);
+			return merged === "conflict" ? "conflict" : canonicalizeSingleDependency(merged);
+		});
 		if (own === "conflict") return "conflict";
-		const children: EvidenceNode[] = [];
-		let i = 0;
-		let j = 0;
-		while (i < a.children.length && j < b.children.length) {
-			const ca = a.children[i]!;
-			const cb = b.children[j]!;
-			const sa = firstSegmentAfter(a.dir, ca.dir);
-			const sb = firstSegmentAfter(b.dir, cb.dir);
-			if (sa < sb) { children.push(ca); i++; }
-			else if (sb < sa) { children.push(cb); j++; }
-			else {
-				const merged = mergeEvidenceTrees(ca, cb, mergeLeaf);
-				if (merged === "conflict") return "conflict";
-				if (merged) children.push(merged);
-				i++; j++;
-			}
-		}
-		while (i < a.children.length) children.push(a.children[i++]!);
-		while (j < b.children.length) children.push(b.children[j++]!);
-		return createEvidenceNode(a.dir, own, Object.freeze(children), true);
+		const children = mergeSorted(a.children, b.children, (c) => firstSegmentAfter(a.dir, c.dir), (ca, cb) =>
+			mergeEvidenceTrees(ca, cb, mergeLeaf),
+		);
+		if (children === "conflict") return "conflict";
+		return createEvidenceNode(a.dir, own, children, true);
 	}
 	if (isStrictDescendantDir(a.dir, b.dir)) return insertDescendant(a, b, true);
 	if (isStrictDescendantDir(b.dir, a.dir)) return insertDescendant(b, a, false);
@@ -961,16 +930,17 @@ function normalizePrototype(input: ExecPrototype): ExecPrototype {
 	) {
 		throw new Error("process stdin identity is invalid");
 	}
-	if (input.byteStreamContextDigest !== undefined && !isSha256Digest(input.byteStreamContextDigest))
-		throw new Error("invalid stream context");
-	if (input.silentStderrContextDigest !== undefined && !isSha256Digest(input.silentStderrContextDigest))
-		throw new Error("invalid silent-stderr context");
-	if (input.distinctObservedStderr !== undefined && input.distinctObservedStderr !== true)
-		throw new Error("invalid distinct stderr flag");
-	if (input.observedOutputStreams !== undefined && input.observedOutputStreams !== true)
-		throw new Error("invalid observed output streams flag");
-	if (input.silentStderr !== undefined && input.silentStderr !== true)
-		throw new Error("invalid silent-stderr flag");
+	for (const [val, label] of [
+		[input.byteStreamContextDigest, "stream context"],
+		[input.silentStderrContextDigest, "silent-stderr context"],
+	] as const)
+		if (val !== undefined && !isSha256Digest(val)) throw new Error(`invalid ${label}`);
+	for (const [val, label] of [
+		[input.distinctObservedStderr, "distinct stderr flag"],
+		[input.observedOutputStreams, "observed output streams flag"],
+		[input.silentStderr, "silent-stderr flag"],
+	] as const)
+		if (val !== undefined && val !== true) throw new Error(`invalid ${label}`);
 	if (input.streamMetadataObserved !== undefined && typeof input.streamMetadataObserved !== "boolean")
 		throw new Error("invalid stream observation");
 	if (

@@ -2337,9 +2337,7 @@ export class LinuxProcessReuseBackend {
 					acceptedTaints: acceptedReplayTaints(),
 					maxFileBytes: speculativeConfig().filesystem.maxLogicalBytes,
 					readView: await session.hostReads,
-					sharedCache: rootWatch.validationCache,
-					cacheVersion: () => rootWatch.proof.version(),
-					cacheChanges: (since, inputs) => rootWatch.proof.changes(since, inputs),
+					...sharedCacheValidation(rootWatch.validationCache, rootWatch.proof),
 					signal, failFast: true, collectProofs: true,
 				});
 				if (signal.aborted) return admissionFailure("indeterminate", "process_session_disposed");
@@ -3202,12 +3200,7 @@ export class LinuxProcessReuseBackend {
 												const isDir =
 													(dependency.kind === "directory" && dependency.entriesDigest !== undefined) ||
 													dependency.kind === "metadata";
-												mergeObservedAccess(replayedObserved, rel, {
-													...(noFollow
-														? { noFollowAt: endedAt, noFollowResolution: { unresolved: true } }
-														: { followAt: endedAt, followResolution: { unresolved: true } }),
-													...(isDir ? (noFollow ? { dirNoFollowAt: endedAt } : { dirFollowAt: endedAt }) : {}),
-												});
+												recordWorkspaceAccess(replayedObserved, rel, !noFollow, isDir, endedAt);
 											}
 											for (const child of node.children) visitWs(child);
 										};
@@ -3787,15 +3780,8 @@ export class LinuxProcessReuseBackend {
 													field === "blocks",
 											));
 									const isDir = isListed || entrySensitiveDirMeta;
-									const resolution = observation.observedResolved?.get(`${follow ? 1 : 0}\0${name}`) ?? {
-										unresolved: true as const,
-									};
-									mergeObservedAccess(observedMap, name, {
-										...(follow
-											? { followAt: at, followResolution: resolution }
-											: { noFollowAt: at, noFollowResolution: resolution }),
-										...(isDir ? (isListed || follow ? { dirFollowAt: at } : { dirNoFollowAt: at }) : {}),
-									});
+									const resolution = observation.observedResolved?.get(`${follow ? 1 : 0}\0${name}`);
+									recordWorkspaceAccess(observedMap, name, follow, isDir, at, resolution, isListed || follow);
 								}
 								return observedMap;
 							};
@@ -4412,17 +4398,9 @@ export class LinuxProcessReuseBackend {
 									}),
 							acceptedTaints: acceptedReplayTaints(),
 							...(session
-								? {
-										sharedCache: session.validationCache,
-										cacheVersion: () => session.hostProof.version(),
-										cacheChanges: (since, inputs) => session.hostProof.changes(since, inputs),
-									}
+								? sharedCacheValidation(session.validationCache, session.hostProof)
 								: activeValidationCache && activeProof && !activeProof.reason
-									? {
-											sharedCache: activeValidationCache,
-											cacheVersion: () => activeProof.version(),
-											cacheChanges: (since, inputs) => activeProof.changes(since, inputs),
-										}
+									? sharedCacheValidation(activeValidationCache, activeProof)
 									: {}),
 							...(session
 								? {
@@ -5366,6 +5344,17 @@ function clearVolatileDomainFacts(facts: DomainFactBacking): void {
 	facts.capturedChains.clear();
 	facts.dirFacts.clear();
 }
+function deleteDomainFactPath(facts: DomainFactBacking, p: string): void {
+	facts.entries.delete(p);
+	facts.resolvedEntries.delete(p);
+	facts.chains.delete(`0\0${p}`);
+	facts.chains.delete(`1\0${p}`);
+	facts.resolvedChains.delete(`0\0${p}`);
+	facts.resolvedChains.delete(`1\0${p}`);
+	facts.capturedChains.delete(p);
+	facts.dirFacts.delete(`0\0${p}`);
+	facts.dirFacts.delete(`1\0${p}`);
+}
 function syncDomainFacts(watch: RootWatchState): void {
 	const { facts, domain, proof } = watch;
 	const ver = domain.closed ? undefined : proof.version();
@@ -5394,35 +5383,17 @@ function syncDomainFacts(watch: RootWatchState): void {
 					}
 					if (rootChanged) break;
 				}
-				for (const p of rec.paths) {
-					facts.entries.delete(p);
-					facts.resolvedEntries.delete(p);
-					facts.chains.delete(`0\0${p}`);
-					facts.chains.delete(`1\0${p}`);
-					facts.resolvedChains.delete(`0\0${p}`);
-					facts.resolvedChains.delete(`1\0${p}`);
-					facts.capturedChains.delete(p);
-					facts.dirFacts.delete(`0\0${p}`);
-					facts.dirFacts.delete(`1\0${p}`);
-				}
+				for (const p of rec.paths) deleteDomainFactPath(facts, p);
 				facts.entryInodes.delete(key);
 			}
 			if (rootChanged) clearVolatileDomainFacts(facts);
 			else if (changedDirs.length) {
 				facts.generation++;
-				const dirSet = new Set(changedDirs);
-				const prefixes = [...dirSet].map((dir) => `${dir}/`);
-				const underChangedDir = (p: string): boolean => {
-					if (dirSet.has(p)) return true;
-					for (let i = 0; i < prefixes.length; i++) if (p.startsWith(prefixes[i]!)) return true;
-					return false;
-				};
-				for (const p of facts.entries.keys()) if (underChangedDir(p)) facts.entries.delete(p);
-				for (const p of facts.resolvedEntries.keys()) if (underChangedDir(p)) facts.resolvedEntries.delete(p);
+				const changedIndex = filesystemPathIndex(changedDirs);
+				const underChangedDir = (p: string) => changedIndex.hasAncestorOrSelf(p);
+				for (const p of facts.entries.keys()) if (underChangedDir(p)) deleteDomainFactPath(facts, p);
 				for (const p of facts.absentPaths) if (underChangedDir(p)) facts.absentPaths.delete(p);
-				for (const key of facts.chains.keys()) if (underChangedDir(key.slice(2))) facts.chains.delete(key);
-				for (const key of facts.resolvedChains.keys()) if (underChangedDir(key.slice(2))) facts.resolvedChains.delete(key);
-				for (const p of facts.capturedChains.keys()) if (underChangedDir(p)) facts.capturedChains.delete(p);
+				for (const key of facts.chains.keys()) if (underChangedDir(key.slice(2))) deleteDomainFactPath(facts, key.slice(2));
 				for (const key of facts.dirFacts.keys()) if (underChangedDir(key.slice(2))) facts.dirFacts.delete(key);
 				for (const [inodeKey, rec] of facts.entryInodes) {
 					for (const p of rec.paths) if (underChangedDir(p)) rec.paths.delete(p);
@@ -6033,21 +6004,25 @@ async function walkObservedLocks(
 		readonly walk: (input: readonly [string, boolean, boolean?, boolean?]) => Promise<ObservedWalkResult | undefined>;
 		readonly deniedPaths: readonly string[];
 		readonly signal?: AbortSignal;
+		readonly taints: Set<ProvenanceTaint>;
+		readonly recordIncomplete: (reason: string) => void;
 		readonly onLink: (link: WalkLink) => void;
-		readonly onDenied: (target: string) => void;
-		readonly onWalkFailed: (lockPath: string) => void;
 		readonly onTarget: (walked: ObservedWalkResult, lock: NonNullable<ExecutionObservation["locks"]>[number]) => Promise<void>;
 	},
 ): Promise<void> {
+	const onDenied = (target: string) => {
+		options.taints.add("escaped_sandbox");
+		options.recordIncomplete(`denied:${target}`);
+	};
 	for (const lock of observations.flatMap((part) => part.locks ?? [])) {
 		options.signal?.throwIfAborted();
 		const target = path.resolve(lock.path);
-		if (containsAnyFilesystemPath(options.deniedPaths, target)) { options.onDenied(target); continue; }
+		if (containsAnyFilesystemPath(options.deniedPaths, target)) { onDenied(target); continue; }
 		const walked = await options.walk([lock.path, true, false]);
-		if (!walked || walked.blocked || walked.enotdir) { options.onWalkFailed(lock.path); continue; }
-		if (walked.denied) { options.onDenied(walked.denied); continue; }
+		if (!walked || walked.blocked || walked.enotdir) { options.recordIncomplete(`pathname_walk:${lock.path}`); continue; }
+		if (walked.denied) { onDenied(walked.denied); continue; }
 		for (const link of walked.links) options.onLink(link);
-		if (containsAnyFilesystemPath(options.deniedPaths, walked.path)) { options.onDenied(walked.path); continue; }
+		if (containsAnyFilesystemPath(options.deniedPaths, walked.path)) { onDenied(walked.path); continue; }
 		await options.onTarget(walked, lock);
 	}
 }
@@ -6185,10 +6160,8 @@ async function captureNativeDependencies(
 		},
 	);
 	await walkObservedLocks(observations, {
-		walk, deniedPaths, signal,
+		walk, deniedPaths, signal, taints, recordIncomplete,
 		onLink: (link) => add(link.dep),
-		onDenied: (target) => { taints.add("escaped_sandbox"); recordIncomplete(`denied:${target}`); },
-		onWalkFailed: (lockPath) => recordIncomplete(`pathname_walk:${lockPath}`),
 		onTarget: async (walked, lock) => {
 			const target = walked.path || path.resolve(lock.path);
 			if (walked.leafMissing || !walked.leafInfo?.isFile()) recordIncomplete(`lock_target_changed:${target}`);
@@ -6196,36 +6169,22 @@ async function captureNativeDependencies(
 		},
 	});
 	let mergedTree = createEvidenceTree([...dependencies.values()].flatMap((value) => value ?? []));
-	const foldTree = (incoming: EvidenceNode | undefined) => {
-		if (!incoming) return;
-		const next = mergeEvidenceTrees(mergedTree, incoming, mergeDynamicDependency);
-		if (next === "conflict") recordIncomplete("dependency_changed_during_execution:tree");
-		else mergedTree = next;
-	};
 	if (trustedRuns?.length) {
-		for (const run of trustedRuns) foldTree(run.tree);
+		for (const run of trustedRuns) mergedTree = mergeEvidenceInto(mergedTree, run.tree, "dependency_changed_during_execution:tree", recordIncomplete);
 	}
 	if (runs.length) {
 		let extraTree: EvidenceNode | undefined;
 		for (const run of runs) {
 			if (!run.tree) continue;
-			foldTree(run.tree);
-			const nextExtra = mergeEvidenceTrees(extraTree, run.tree, mergeDynamicDependency);
-			if (nextExtra === "conflict") recordIncomplete("dependency_changed_during_execution:replayed_tree");
-			else extraTree = nextExtra;
+			mergedTree = mergeEvidenceInto(mergedTree, run.tree, "dependency_changed_during_execution:tree", recordIncomplete);
+			extraTree = mergeEvidenceInto(extraTree, run.tree, "dependency_changed_during_execution:replayed_tree", recordIncomplete);
 		}
 		if (!incompleteReasons.size && extraTree) {
 			const recheck = await validateDynamicDependencyCertificate(
 				{ complete: true, tree: extraTree, taints: [] },
 				{
 					signal, readView: view, failFast: true,
-					...(validationCache && !proof.reason
-						? {
-								sharedCache: validationCache,
-								cacheVersion: () => proof.version(),
-								cacheChanges: (since, inputs) => proof.changes(since, inputs),
-							}
-						: {}),
+					...(validationCache && !proof.reason ? sharedCacheValidation(validationCache, proof) : {}),
 				},
 			);
 			if (recheck.status !== "valid") recordIncomplete("replayed_dependency_stale");
@@ -6762,13 +6721,8 @@ async function captureDependencies(
 	const own = new Set(external.before.keys());
 	// A lock on a file it made itself no one else could have held; resolve through the same mount view as all other inputs.
 	await walkObservedLocks(observations, {
-		walk, deniedPaths: session.deniedPaths,
+		walk, deniedPaths: session.deniedPaths, taints, recordIncomplete,
 		onLink: (link) => (link.host ? addHost(link.dep) : add(link.dep)),
-		onDenied: (target) => {
-			taints.add("escaped_sandbox");
-			recordIncomplete(`denied:${target}`);
-		},
-		onWalkFailed: (lockPath) => add(undefined, `pathname_walk:${lockPath}`),
 		onTarget: async (walked, lock) => {
 			const repository = session.projection.isWorkspacePhysical(walked.path)
 				? session.projection.toLogical(walked.path)
@@ -7038,23 +6992,11 @@ async function captureDependencies(
 		continuity.sessionSeal === true &&
 		session.sealing.executions === 1 &&
 		checkpointWritten.size === 0;
-	let touchedWorkspaceExact: Set<string> | undefined;
-	let touchedWorkspaceAncestors: Set<string> | undefined;
+	let touchedWorkspaceIndex: FilesystemPathIndex | undefined;
 	if (canInheritWorkspace) {
-		const exact = new Set<string>();
-		const ancestors = new Set<string>();
+		const touched: string[] = [];
 		const markTouched = (logical: string) => {
-			if (!pathContains(session.sourceRoot, logical)) return;
-			exact.add(logical);
-			let cur = logical;
-			for (;;) {
-				if (ancestors.has(cur)) break;
-				ancestors.add(cur);
-				if (cur === session.sourceRoot) break;
-				const next = path.dirname(cur);
-				if (next === cur) break;
-				cur = next;
-			}
+			if (pathContains(session.sourceRoot, logical)) touched.push(logical);
 		};
 		for (const target of changed) markTouched(target);
 		for (const target of changedParents) markTouched(target);
@@ -7069,48 +7011,18 @@ async function captureDependencies(
 				}
 			}
 		}
-		if (exact.size) {
-			touchedWorkspaceExact = exact;
-			touchedWorkspaceAncestors = ancestors;
-		}
+		if (touched.length) touchedWorkspaceIndex = filesystemPathIndex(touched);
 	}
-	const isUntouchedWorkspacePath = (logical: string): boolean => {
-		if (!touchedWorkspaceExact) return true;
-		if (touchedWorkspaceAncestors!.has(logical)) return false;
-		let cur = path.dirname(logical);
-		while (cur !== logical && pathContains(session.sourceRoot, cur)) {
-			if (touchedWorkspaceExact.has(cur)) return false;
-			if (cur === session.sourceRoot) break;
-			const next = path.dirname(cur);
-			if (next === cur) break;
-			cur = next;
-		}
-		return true;
-	};
+	const isUntouchedWorkspacePath = (logical: string): boolean => !touchedWorkspaceIndex?.overlaps(logical);
 	const sourceRootDir = pathToTreeDir(session.sourceRoot);
 	const sandboxRootDir = pathToTreeDir(session.workspace.sandboxRoot);
-	const externalBlockedDirs = new Set<string>();
-	for (const p of external.before.keys()) {
-		externalBlockedDirs.add(pathToTreeDir(p));
-		externalBlockedDirs.add(pathToTreeDir(path.dirname(p)));
-	}
-	for (const p of externalMutatedEntryDirs) {
-		externalBlockedDirs.add(pathToTreeDir(p));
-		externalBlockedDirs.add(pathToTreeDir(path.dirname(p)));
-	}
-	const dirHitsExternal = (dir: string): boolean => {
-		for (const blocked of externalBlockedDirs) if (dirOverlaps(dir, blocked)) return true;
-		return false;
-	};
-	const touchedDirs = new Set<string>();
-	if (touchedWorkspaceExact) {
-		for (const p of touchedWorkspaceExact) touchedDirs.add(pathToTreeDir(p));
-	}
-	const dirHitsTouchedWorkspace = (dir: string): boolean => {
-		if (!touchedWorkspaceExact) return false;
-		for (const td of touchedDirs) if (dirOverlaps(dir, td)) return true;
-		return false;
-	};
+	const externalBlockedPaths: string[] = [];
+	for (const p of external.before.keys()) externalBlockedPaths.push(p, path.dirname(p));
+	for (const p of externalMutatedEntryDirs) externalBlockedPaths.push(p, path.dirname(p));
+	const externalBlockedIndex = externalBlockedPaths.length ? filesystemPathIndex(externalBlockedPaths) : undefined;
+	const dirToLogical = (dir: string) => (dir ? `/${dir}` : "/");
+	const dirHitsExternal = (dir: string): boolean => Boolean(externalBlockedIndex?.overlaps(dirToLogical(dir)));
+	const dirHitsTouchedWorkspace = (dir: string): boolean => Boolean(touchedWorkspaceIndex?.overlaps(dirToLogical(dir)));
 	const excludedSegments = session.workspace.observationExcludes;
 	const dirHasExcluded = (dir: string): boolean => {
 		if (!excludedSegments.length || !dirContains(sourceRootDir, dir)) return false;
@@ -7120,19 +7032,8 @@ async function captureDependencies(
 	const toRebase = new Set<DynamicDependency>();
 	let inheritedHostTree: EvidenceNode | undefined;
 	let inheritedWorkspaceTree: EvidenceNode | undefined;
-	const mergeInto = (
-		current: EvidenceNode | undefined,
-		incoming: EvidenceNode | undefined,
-		reason: string,
-	): EvidenceNode | undefined => {
-		if (!incoming) return current;
-		const next = mergeEvidenceTrees(current, incoming, mergeDynamicDependency);
-		if (next === "conflict") {
-			recordIncomplete(reason);
-			return current;
-		}
-		return next;
-	};
+	const mergeInto = (current: EvidenceNode | undefined, incoming: EvidenceNode | undefined, reason: string) =>
+		mergeEvidenceInto(current, incoming, reason, recordIncomplete);
 	const canKeepWholeHostSubtree = (node: EvidenceNode): boolean =>
 		privateOverlaysEmpty &&
 		(node.flags & (EvidenceFlags.HAS_FREE_PORT | EvidenceFlags.HAS_ATIME_META)) === 0 &&
@@ -7299,6 +7200,44 @@ async function captureDependencies(
 		}
 	}
 	return finalizeCapturedDependencies(finalTree, taints, incompleteReasons, complete, sourceComplete, { sealedHostProof });
+}
+function sharedCacheValidation(
+	sharedCache: SharedValidationCache,
+	proof: ReturnType<typeof executionDomainProof>,
+) {
+	return {
+		sharedCache,
+		cacheVersion: () => proof.version(),
+		cacheChanges: (since: bigint, inputs: Parameters<typeof proof.changes>[1]) => proof.changes(since, inputs),
+	};
+}
+function mergeEvidenceInto(
+	current: EvidenceNode | undefined,
+	incoming: EvidenceNode | undefined,
+	reason: string,
+	recordIncomplete: (reason: string) => void,
+): EvidenceNode | undefined {
+	if (!incoming) return current;
+	const next = mergeEvidenceTrees(current, incoming, mergeDynamicDependency);
+	if (next === "conflict") {
+		recordIncomplete(reason);
+		return current;
+	}
+	return next;
+}
+function recordWorkspaceAccess(
+	map: Map<string, WorkspaceObservedAccess>,
+	rel: string,
+	follow: boolean,
+	isDir: boolean,
+	at: number,
+	resolution: WorkspaceObservedAccess["followResolution"] = { unresolved: true },
+	dirFollow = follow,
+): void {
+	mergeObservedAccess(map, rel, {
+		...(follow ? { followAt: at, followResolution: resolution } : { noFollowAt: at, noFollowResolution: resolution }),
+		...(isDir ? (dirFollow ? { dirFollowAt: at } : { dirNoFollowAt: at }) : {}),
+	});
 }
 /** What the brokered run a traced launcher `pid` started wrote, with its own descendants; a run never answers for itself or its ancestors. */
 function brokeredWrites(session: ActiveSession, pid: number, self?: SessionWriter) {

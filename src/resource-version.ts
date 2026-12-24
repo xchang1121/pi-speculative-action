@@ -2746,13 +2746,8 @@ export class ResourceVersionManager {
 			signal?.throwIfAborted();
 			store.signal.throwIfAborted();
 			if (!this.open) throw new Error("persistent input owner changed");
-			let verified: Extract<ParsedVerifiedRecord, { readonly invalid?: undefined }>;
-			try {
-				verified = parseVerifiedPersistentRecord(record, this.root);
-			} catch {
-				continue;
-			}
-			if (preparation && !verified.preparationsByKey.has(`${preparation.binding}\0${preparation.key}`)) continue;
+			const verified = parseVerifiedIfPrepared(record, this.root, preparation);
+			if (!verified) continue;
 			if (
 				!preparation &&
 				target !== undefined &&
@@ -2765,7 +2760,7 @@ export class ResourceVersionManager {
 			if (token) yield Object.freeze({ id: record.id, token });
 		}
 	}
-	/** Resolve existing ancestors before creating the cache: persistent capture must not write into its source. */
+		/** Resolve existing ancestors before creating the cache: persistent capture must not write into its source. */
 	async assertPersistentStore(): Promise<void> {
 		if (!this.persistentInputs || this.persistentInputs.internalCache) return;
 		await withFilesystemReadView(undefined, async (filesystem) => {
@@ -3235,12 +3230,7 @@ export class ResourceInputSession {
 					store.signal.throwIfAborted();
 					const record = await loadRecord(id);
 					if (!record) continue;
-					try {
-						if (!parseVerifiedPersistentRecord(record, manager.root).preparationsByKey.has(`${preparation.binding}\0${preparation.key}`))
-							continue;
-					} catch {
-						continue;
-					}
+					if (!parseVerifiedIfPrepared(record, manager.root, preparation)) continue;
 					const token = await restoreLeased(record, preparation);
 					if (token) yield token;
 				}
@@ -4286,6 +4276,19 @@ function validation(
 		bytesRead: observed.reduce((total, entry) => total + entry.bytesRead, 0),
 		filesRead: observed.reduce((total, entry) => total + entry.filesRead, 0),
 	};
+}
+function parseVerifiedIfPrepared(
+	record: StoredInputVersion,
+	root: string,
+	preparation?: PreparationLookup,
+): Extract<ParsedVerifiedRecord, { readonly invalid?: undefined }> | undefined {
+	try {
+		const verified = parseVerifiedPersistentRecord(record, root);
+		if (preparation && !verified.preparationsByKey.has(`${preparation.binding}\0${preparation.key}`)) return undefined;
+		return verified;
+	} catch {
+		return undefined;
+	}
 }
 function errorCode(error: unknown) {
 	return error && typeof error === "object" && "code" in error ? String(error.code) : "unknown";

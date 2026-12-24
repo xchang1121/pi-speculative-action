@@ -16,7 +16,7 @@ import {
 } from "./filesystem-evidence.ts";
 import {
 	ignoreMissing,
-	BoundedRecencyMap,
+	CapabilityMemoizer,
 	errorMessage,
 	execHostText,
 	isForegroundPriority,
@@ -74,43 +74,31 @@ type ResolvedOverlayfs = Omit<
 > & {
 	readonly kernelControl?: KernelOverlayControl;
 };
-interface LinuxOverlayfsCapabilityCacheEntry {
-	readonly pending: Promise<LinuxOverlayfsCapability>;
-	expiresAt?: number;
-}
 /** Lifecycle-owned, bounded capability memoization with fail-closed driver quarantine. */
 export class LinuxOverlayfsCapabilityRegistry {
-	private readonly requests = new BoundedRecencyMap<string, LinuxOverlayfsCapabilityCacheEntry>(
-		speculativeConfig().filesystem.overlayRequests,
-	);
-	private readonly resolved = new BoundedRecencyMap<string, LinuxOverlayfsCapabilityCacheEntry>(
-		speculativeConfig().filesystem.overlayRequests,
-	);
-	private readonly degraded = new Map<string, string>();
-	private disabled?: string | Error;
-	private get disabledDetail(): string | undefined {
-		if (this.disabled instanceof Error) throw this.disabled;
-		return this.disabled;
-	}
+	private readonly state = new CapabilityMemoizer<LinuxOverlayfsCapability>({
+		disposedMessage: "Linux OverlayFS capability registry is disposed",
+		degradedPrefix: "fuse-overlayfs driver disabled",
+		limitMessage: (count) => `fuse-overlayfs registry disabled after ${count} driver degradations`,
+	});
+	private readonly requests = this.state.createCache();
+	private readonly resolved = this.state.createCache();
 	async capability(options: LinuxOverlayfsOptions = {}): Promise<LinuxOverlayfsCapability> {
 		const useKernel =
 			process.platform === "linux" &&
 			!options.overlayfsBinary &&
 			!options.fusermountBinary &&
 			Boolean(process.env.PI_SPEC_DOMAIN_SOCKET);
-		const capability = await this.memoized(
+		const capability = await this.state.memoized(
 			this.requests,
 			`${useKernel ? "kernel" : "fuse"}\0${options.overlayfsBinary ?? "auto"}\0${options.fusermountBinary ?? "auto"}`,
 			async () => {
 				if (process.platform !== "linux")
-					return {
-						available: false,
-						detail: "Linux host required for OverlayFS",
-					};
+					return { available: false, detail: "Linux host required for OverlayFS" };
 				if (useKernel) {
 					const kernel = await resolveKernelOverlayfs();
 					if (kernel) {
-						const probed = await this.memoized(this.resolved, availableCapabilityKey(kernel), () =>
+						const probed = await this.state.memoized(this.resolved, availableCapabilityKey(kernel), () =>
 							probeLinuxOverlayfs(kernel),
 						);
 						if (probed.available) return probed;
@@ -122,70 +110,21 @@ export class LinuxOverlayfsCapabilityRegistry {
 				} catch (error) {
 					return { available: false, detail: errorMessage(error) };
 				}
-				return this.memoized(this.resolved, availableCapabilityKey(resolved), () =>
+				return this.state.memoized(this.resolved, availableCapabilityKey(resolved), () =>
 					probeLinuxOverlayfs(resolved),
 				);
 			},
 		);
-		const detail =
-			this.disabledDetail ??
-			(capability.available ? this.degraded.get(availableCapabilityKey(capability)) : undefined);
-		return detail ? { available: false, detail } : capability;
+		return this.state.applyQuarantine(capability, capability.available ? availableCapabilityKey(capability) : undefined);
 	}
 	markDegraded(
-		capability: Extract<
-			LinuxOverlayfsCapability,
-			{
-				readonly available: true;
-			}
-		>,
+		capability: Extract<LinuxOverlayfsCapability, { readonly available: true }>,
 		detail: string,
 	): void {
-		if (this.disabled) return;
-		const key = availableCapabilityKey(capability);
-		const disabled = `fuse-overlayfs driver disabled: ${detail}`;
-		const limit = speculativeConfig().filesystem.overlayRequests;
-		if (!this.degraded.has(key) && this.degraded.size >= limit) {
-			this.disable(`fuse-overlayfs registry disabled after ${limit + 1} driver degradations`);
-			return;
-		}
-		this.degraded.set(key, disabled);
+		this.state.markDegraded(availableCapabilityKey(capability), detail);
 	}
 	dispose(): void {
-		if (!(this.disabled instanceof Error))
-			this.disable(new Error("Linux OverlayFS capability registry is disposed"));
-	}
-	private disable(reason: string | Error): void {
-		this.disabled = reason;
-		this.requests.clear();
-		this.resolved.clear();
-		this.degraded.clear();
-	}
-	private memoized(
-		cache: BoundedRecencyMap<string, LinuxOverlayfsCapabilityCacheEntry>,
-		key: string,
-		load: () => Promise<LinuxOverlayfsCapability>,
-	): Promise<LinuxOverlayfsCapability> {
-		const disabled = this.disabledDetail;
-		if (disabled) return Promise.resolve({ available: false, detail: disabled });
-		const now = Date.now();
-		const cached = cache.get(key);
-		if (cached && (cached.expiresAt === undefined || cached.expiresAt > now)) return cached.pending;
-		if (cached) cache.delete(key);
-		const entry: LinuxOverlayfsCapabilityCacheEntry = {
-			pending: Promise.resolve().then(load),
-		};
-		cache.set(key, entry);
-		void entry.pending.then(
-			(capability) => {
-				if (!capability.available)
-					entry.expiresAt = Date.now() + speculativeConfig().filesystem.overlayNegativeMs;
-			},
-			() => {
-				entry.expiresAt = Date.now() + speculativeConfig().filesystem.overlayNegativeMs;
-			},
-		);
-		return entry.pending;
+		this.state.dispose();
 	}
 }
 /** Mount a private copy-on-write view in the caller's mount namespace. */

@@ -6,7 +6,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { speculativeConfig } from "./config-schema.ts";
 import { hashExecutableFile, invalidateSharedFilesystemReadView, mountState } from "./filesystem-evidence.ts";
-import { BoundedRecencyMap, errorMessage, execHostFile, execHostText, resolveHostExecutable, speculativeTempDir } from "./primitives.ts";
+import { CapabilityMemoizer, errorMessage, execHostFile, execHostText, resolveHostExecutable, speculativeTempDir } from "./primitives.ts";
 import { LeaseScope, RuntimeLifecycleLane } from "./runtime-lifecycle.ts";
 
 const THINKFS_EPOCH = "thinkfs-fuse-identity-blocks-v1";
@@ -103,11 +103,6 @@ export interface ThinkfsBaselineGeneration {
 	readonly retain: () => ThinkfsBaselineGeneration;
 	/** Release one lease (idempotent). Once unreferenced, `branchName` is unmounted and removed. */
 	readonly release: () => void;
-}
-
-interface ThinkfsCacheEntry {
-	readonly pending: Promise<ThinkfsCapability>;
-	expiresAt?: number;
 }
 
 interface ThinkfsJsonOutcome<T = Record<string, unknown>> {
@@ -790,65 +785,29 @@ function createThinkfsBranchDeltaTracker(input: {
 
 /** Bounded ThinkFS FUSE + fs-verity capability registry with automatic quarantine on failure. */
 export class ThinkfsCapabilityRegistry {
-	private readonly cache = new BoundedRecencyMap<string, ThinkfsCacheEntry>(speculativeConfig().filesystem.overlayRequests);
-	private readonly degraded = new Map<string, string>();
-	private disabled?: string | Error;
-
-	private get disabledDetail(): string | undefined {
-		if (this.disabled instanceof Error) throw this.disabled;
-		return this.disabled;
-	}
+	private readonly state = new CapabilityMemoizer<ThinkfsCapability>({
+		disposedMessage: "ThinkFS capability registry is disposed",
+		degradedPrefix: "thinkfs driver disabled",
+		limitMessage: (count) => `thinkfs driver disabled after ${count} degradations`,
+	});
+	private readonly cache = this.state.createCache();
 
 	async capability(options: ThinkfsCapabilityOptions = {}): Promise<ThinkfsCapability> {
 		const configuredBinary = options.thinkfsBinary || speculativeConfig().filesystem.thinkfsBinary || process.env.PI_SPEC_THINKFS;
 		const configuredStore = options.thinkfsStoreDir || speculativeConfig().filesystem.thinkfsStoreDir || process.env.PI_SPEC_THINKFS_STORE_DIR;
 		const key = `${configuredBinary ?? "auto"}\0${configuredStore ?? "auto"}\0${options.fusermountBinary ?? "auto"}`;
-		const disabled = this.disabledDetail;
-		if (disabled) return { available: false, detail: disabled };
-
-		const now = Date.now();
-		const existing = this.cache.get(key);
-		let pending: Promise<ThinkfsCapability>;
-		if (existing && (existing.expiresAt === undefined || existing.expiresAt > now)) {
-			pending = existing.pending;
-		} else {
-			if (existing) this.cache.delete(key);
-			const entry: ThinkfsCacheEntry = {
-				pending: Promise.resolve().then(() => this.probe(options, configuredBinary, configuredStore)),
-			};
-			this.cache.set(key, entry);
-			void entry.pending.then(
-				(cap) => {
-					if (!cap.available) entry.expiresAt = Date.now() + speculativeConfig().filesystem.overlayNegativeMs;
-				},
-				() => {
-					entry.expiresAt = Date.now() + speculativeConfig().filesystem.overlayNegativeMs;
-				},
-			);
-			pending = entry.pending;
-		}
-
-		const cap = await pending;
-		const quarantined = cap.available ? this.degraded.get(cap.fingerprint) : undefined;
-		return quarantined ? { available: false, detail: quarantined } : cap;
+		const cap = await this.state.memoized(this.cache, key, () =>
+			this.probe(options, configuredBinary, configuredStore),
+		);
+		return this.state.applyQuarantine(cap, cap.available ? cap.fingerprint : undefined);
 	}
 
 	markDegraded(fingerprint: string, detail: string): void {
-		if (this.disabled) return;
-		const limit = speculativeConfig().filesystem.overlayRequests;
-		if (!this.degraded.has(fingerprint) && this.degraded.size >= limit) {
-			this.disabled = `thinkfs driver disabled after ${limit + 1} degradations`;
-			return;
-		}
-		this.degraded.set(fingerprint, `thinkfs driver disabled: ${detail}`);
+		this.state.markDegraded(fingerprint, detail);
 	}
 
 	dispose(): void {
-		if (!(this.disabled instanceof Error)) {
-			this.disabled = new Error("ThinkFS capability registry is disposed");
-		}
-		this.cache.clear();
-		this.degraded.clear();
+		this.state.dispose();
 	}
 
 	private async probe(

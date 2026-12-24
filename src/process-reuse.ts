@@ -26,6 +26,7 @@ import {
 } from "./filesystem-evidence.ts";
 import type { Sha256Digest } from "./primitives.ts";
 import {
+	BoundedRecencyMap,
 	errorMessage,
 	isForegroundPriority,
 	releaseOnce,
@@ -49,6 +50,7 @@ import type {
 import {
 	certificateReplayable,
 	collectEvidenceNodes,
+	createEvidenceTree,
 	dependencyContinuityStrength,
 	EvidenceFlags,
 	isNormalizedCertificate,
@@ -257,6 +259,15 @@ function mergePathProof(
 		? existing
 		: { ...existing, chain, resolvedChain };
 }
+function resolveCanonicalTargetPath(targetPath: string, follow: boolean): string | undefined {
+	try {
+		return path.resolve(
+			follow ? realpathSync.native(targetPath) : path.join(realpathSync.native(path.dirname(targetPath)), path.basename(targetPath)),
+		);
+	} catch {
+		return undefined;
+	}
+}
 function bindSharedCachePath(
 	cache: SharedValidationCache,
 	physicalPath: string,
@@ -303,17 +314,12 @@ function bindSharedCachePath(
 		const needsResolved =
 			ancestorSymlink || (follow && leafSymlink) || targetPath.includes("/.") || targetPath.includes("//");
 		if (needsResolved) {
-			try {
-				const resolved = follow
-					? realpathSync.native(targetPath)
-					: path.join(realpathSync.native(path.dirname(targetPath)), path.basename(targetPath));
-				if (resolved !== targetPath) {
-					const resolvedChain = resolveAncestorChain(resolved, cache.ancestorCache, lstatBindingNode);
-					if (!resolvedChain || !resolvedChain.length) return false;
-					recordChain(resolvedChain, leafContents, leafAtime);
-				}
-			} catch {
-				return false;
+			const resolved = resolveCanonicalTargetPath(targetPath, follow);
+			if (!resolved) return false;
+			if (resolved !== targetPath) {
+				const resolvedChain = resolveAncestorChain(resolved, cache.ancestorCache, lstatBindingNode);
+				if (!resolvedChain || !resolvedChain.length) return false;
+				recordChain(resolvedChain, leafContents, leafAtime);
 			}
 		}
 		return true;
@@ -640,15 +646,8 @@ async function validateDependenciesInView(
 	): ValidatedPathProof | undefined => {
 		let resolvedNorm = resolvedPath ? path.resolve(resolvedPath) : undefined;
 		if (!resolvedNorm && hasSymlink) {
-			try {
-				resolvedNorm = path.resolve(
-					resolvedMode === "parent"
-						? path.join(realpathSync.native(path.dirname(normalized)), path.basename(normalized))
-						: realpathSync.native(normalized),
-				);
-			} catch {
-				return undefined;
-			}
+			resolvedNorm = resolveCanonicalTargetPath(normalized, resolvedMode !== "parent");
+			if (!resolvedNorm) return undefined;
 		}
 		if (resolvedNorm && resolvedNorm !== normalized) {
 			const resolvedChain = resolveParentChain(resolvedNorm, leafNode);
@@ -1003,15 +1002,14 @@ async function validateDependenciesInView(
 			if (earlyStale || indeterminateReason) return;
 		}
 	};
+	const finishEarly = async (): Promise<DynamicDependencyValidation | undefined> => {
+		if (!earlyStale && !indeterminateReason) return undefined;
+		if (!scope) await borrowed?.verify();
+		return earlyStale ?? { status: "indeterminate", reason: indeterminateReason!, ...metrics() };
+	};
 	walkTreeSync(root);
-	if (earlyStale) {
-		if (!scope) await borrowed?.verify();
-		return earlyStale;
-	}
-	if (indeterminateReason) {
-		if (!scope) await borrowed?.verify();
-		return { status: "indeterminate", reason: indeterminateReason, ...metrics() };
-	}
+	const syncEarly = await finishEarly();
+	if (syncEarly) return syncEarly;
 	let occupiedPorts: Promise<ReadonlySet<number>> | undefined;
 	if (pendingAsync.length) {
 		await mapFilesystem(
@@ -1106,14 +1104,8 @@ async function validateDependenciesInView(
 			context.signal,
 		);
 	}
-	if (earlyStale) {
-		if (!scope) await borrowed?.verify();
-		return earlyStale;
-	}
-	if (indeterminateReason) {
-		if (!scope) await borrowed?.verify();
-		return { status: "indeterminate", reason: indeterminateReason, ...metrics() };
-	}
+	const asyncEarly = await finishEarly();
+	if (asyncEarly) return asyncEarly;
 	if (!scope) await borrowed?.verify();
 	if (!changed.length && proofConflictReason) {
 		return { status: "indeterminate", reason: proofConflictReason, ...metrics() };
@@ -1572,13 +1564,11 @@ export type ProcessReusePlan =
 /** BuildXL-style weak pathset lookup followed by eager current-world strong validation. */
 export class ProcessReusePlanner {
 	private readonly store: ProvenanceCertificateStore;
-	/** Watched failing dependency per certificate: checked first for O(1) stale rejection before decode. */
-	private readonly staleWitnesses = new Map<
-		Sha256Digest,
-		{ readonly witness: DynamicDependency; readonly taints: readonly ProvenanceTaint[] }
-	>();
+	/** Watched failing dependency per certificate: pre-normalized single-leaf tree for O(1) stale rejection before decode. */
+	private readonly staleWitnesses: BoundedRecencyMap<Sha256Digest, DynamicDependencyCertificate>;
 	constructor(options: { readonly store: ProvenanceCertificateStore }) {
 		this.store = options.store;
+		this.staleWitnesses = new BoundedRecencyMap(() => this.store.limits.maxCertificates);
 	}
 	plan(request: ProcessReuseRequest): Promise<ProcessReusePlan> {
 		return this.store.read((signal) => this.lookup(request, signal), request.signal);
@@ -1620,17 +1610,15 @@ export class ProcessReusePlanner {
 			id: Sha256Digest,
 			acceptedTaints: readonly ProvenanceTaint[],
 			validate: (
-				evidence: DynamicDependencyCertificateInput,
+				evidence: DynamicDependencyCertificate,
 				options?: ProvenanceValidationContext,
 			) => Promise<DynamicDependencyValidation>,
 			taintsOverride?: readonly ProvenanceTaint[],
 		): Promise<boolean> => {
 			const entry = this.staleWitnesses.get(id);
 			if (!entry) return false;
-			const obs = await validate(
-				{ complete: true, dependencies: [entry.witness], taints: taintsOverride ?? entry.taints },
-				{ ...request.validation, collectProofs: false, acceptedTaints, signal, failFast: true },
-			);
+			const cert = taintsOverride && taintsOverride !== entry.taints ? { ...entry, taints: taintsOverride } : entry;
+			const obs = await validate(cert, { ...request.validation, collectProofs: false, acceptedTaints, signal, failFast: true });
 			metrics.filesRead += obs.filesRead;
 			metrics.bytesRead += obs.bytesRead;
 			if (obs.status === "stale") {
@@ -1699,10 +1687,11 @@ export class ProcessReusePlanner {
 			if (observation.status === "stale") {
 				const failed = observation.staleDependency;
 				if (failed) {
-					this.staleWitnesses.delete(certificate.id);
-					this.staleWitnesses.set(certificate.id, { witness: failed, taints: evidence.taints });
-					while (this.staleWitnesses.size > this.store.limits.maxCertificates)
-						this.staleWitnesses.delete(this.staleWitnesses.keys().next().value!);
+					this.staleWitnesses.set(certificate.id, {
+						complete: true,
+						tree: createEvidenceTree([failed]),
+						taints: evidence.taints,
+					});
 				}
 				for (const changed of observation.changed) changedDependencies.add(changed);
 				reasons.add("dependency_changed");
@@ -1781,7 +1770,7 @@ export class ProcessReusePlanner {
 					return true;
 				};
 				for (const key of weakKeys) {
-					if (!(await store.hasWeakKey(key, request.executablePath, signal))) continue;
+					if (!(await store.hasAnyWeakKey([key], request.executablePath, signal))) continue;
 					for await (const cert of store.candidatesByWeakKey(
 						key,
 						request.executablePath,

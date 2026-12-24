@@ -31,6 +31,7 @@ import type {
 	SpeculativeRun,
 } from "./execution-session.ts";
 import {
+	BoundedRecencyMap,
 	cloneSharedData,
 	createPromotableTask,
 	type PromotableTask,
@@ -436,7 +437,9 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 	private readonly executing = new Set<Entry<Output>>();
 	private readonly running = new Set<Entry<Output>>();
 	private readonly adoptedHandles = new Set<string>();
-	private readonly unadoptableKeys = new Map<string, { readonly id: string; readonly reason: string; readonly deniedRoute?: string }>();
+	private readonly unadoptableKeys = new BoundedRecencyMap<string, { readonly id: string; readonly reason: string; readonly deniedRoute?: string }>(
+		() => this.limits().maxEntries,
+	);
 	private sequence = 0;
 	private readonly hooks: LocalExecutionHooks<Output>;
 	constructor(hooks: LocalExecutionHooks<Output>) {
@@ -824,12 +827,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		this.retain(owner, inputs, timing);
 	}
 	private rememberRejection(key: string, id: string, reason: string, deniedRoute?: string) {
-		const max = this.limits().maxEntries;
-		if (!max) return;
-		const entries = this.unadoptableKeys;
-		entries.delete(key);
-		entries.set(key, { id, reason, deniedRoute });
-		while (entries.size > max) entries.delete(entries.keys().next().value!);
+		if (this.limits().maxEntries > 0) this.unadoptableKeys.set(key, { id, reason, deniedRoute });
 	}
 	invalidateWorkspace(
 		options: {

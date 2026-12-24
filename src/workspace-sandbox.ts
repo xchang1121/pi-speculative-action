@@ -4519,18 +4519,7 @@ export class WorkspaceSandboxService {
 				undefined, atimeShield ? atimeShield.roots : undefined, signal,
 			);
 		}
-		const pins: Awaited<ReturnType<typeof pinFilesystemObject>>[] = [];
-		leases.defer(() => settleFilesystem(pins, (handle) => handle.close()));
-		const pinObject = async (target: string) => {
-			const handle = await pinFilesystemObject(target);
-			pins.push(handle);
-			return handle.stat;
-		};
-		const pinObjectSync = (target: string) => {
-			const handle = pinFilesystemObjectSync(target);
-			pins.push(handle);
-			return handle.stat;
-		};
+		const { pinObject, pinObjectSync } = createObjectPinScope(leases);
 		const overlayRootStat = await lstat(overlay.root, { bigint: true });
 		if (
 			!(await canSynthesizeLiveOverlay(
@@ -5817,20 +5806,7 @@ export class WorkspaceSandboxService {
 		for (let node = checkpoint; node; node = node.committed ? pendingAncestor(node.parent) : node.parent)
 			lineage.push(node);
 		const leases = new LeaseScope();
-		const pins: Awaited<ReturnType<typeof pinFilesystemObject>>[] = [];
-		const pinObject = async (target: string) => {
-			const handle = await pinFilesystemObject(target);
-			pins.push(handle);
-			return handle.stat;
-		};
-		const pinObjectSync =
-			process.platform === "linux"
-				? (target: string) => {
-						const handle = pinFilesystemObjectSync(target);
-						pins.push(handle);
-						return handle.stat;
-					}
-				: undefined;
+		const { pinObject, pinObjectSync } = createObjectPinScope(leases);
 		const dispose = () =>
 			leases.dispose().catch((error) => {
 				throw effectCommitFailure(error, "poisoned");
@@ -6146,7 +6122,6 @@ export class WorkspaceSandboxService {
 							)
 						: undefined;
 				if (overlay) sandboxRoot = overlay.root;
-				leases.defer(() => settleFilesystem(pins, (handle) => handle.close()));
 				overlayRootStat = live ? await lstat(sandboxRoot, { bigint: true }) : undefined;
 				const thinkfsFallback = overlay?.driver === "thinkfs";
 				metadata = await preserveSnapshotMetadata(
@@ -8127,27 +8102,17 @@ async function preserveSnapshotMetadata(
 				if (physical) pinnedByResource.set(reversed[i]!, physical);
 			}
 		}
-	} else {
+	} else if (pin) {
 		await mapFilesystem(
-			translated.filter(([, source]) => native || Boolean(pin && source.isFile())),
-			async ([target, source]) => {
-				const physical = await pin!(target);
-				if (!native) return;
-				const relative = path.relative(sandboxRoot, target);
-				const policy = atimePolicy(path.join(sourceRoot, relative), source.isDirectory());
-				rows.push([physical, source, policy]);
-				if (mergedRoot) {
-					const merged = await pin!(path.join(mergedRoot, relative));
-					if (merged.dev !== physical.dev || merged.ino !== physical.ino) rows.push([merged, source, policy]);
-				}
-			},
+			translated.filter(([, source]) => source.isFile()),
+			async ([target]) => { await pin(target); },
 			signal,
 		);
 	}
 	const image = native ? path.join(processRoot, "metadata.json") : undefined;
 	if (image) {
 		rows.push([
-			pinSync ? pinSync(path.dirname(sandboxRoot)) : await pin!(path.dirname(sandboxRoot)),
+			pinSync!(path.dirname(sandboxRoot)),
 			await withFilesystemReadView(undefined, (view) => view.stat(path.dirname(sourceRoot))),
 			atimePolicy(path.dirname(sourceRoot), true),
 		]);
@@ -9957,6 +9922,25 @@ function finalizeStructureSnapshot(
 	return aliasesAffected
 		? workspaceStructureSnapshot(sandboxRoot, compacted, complete, allowExternalLinks)
 		: Object.freeze({ root: sandboxRoot, entries: compacted, complete });
+}
+function createObjectPinScope(leases: LeaseScope) {
+	const pins: Awaited<ReturnType<typeof pinFilesystemObject>>[] = [];
+	leases.defer(() => settleFilesystem(pins, (handle) => handle.close()));
+	return {
+		pinObject: async (target: string) => {
+			const handle = await pinFilesystemObject(target);
+			pins.push(handle);
+			return handle.stat;
+		},
+		pinObjectSync:
+			process.platform === "linux"
+				? (target: string) => {
+						const handle = pinFilesystemObjectSync(target);
+						pins.push(handle);
+						return handle.stat;
+					}
+				: undefined,
+	};
 }
 function createOverlayStructureCapture(
 	sandboxRoot: string,

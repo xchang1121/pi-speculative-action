@@ -430,11 +430,11 @@ export class LayeredMap<Key, Value> implements ReadonlyMap<Key, Value> {
 
 /** Fixed-entry LRU map used for derived state that is always safe to recompute. */
 export class BoundedRecencyMap<Key, Value> extends Map<Key, Value> {
-	private readonly capacity: number;
+	private readonly capacity: number | (() => number);
 	private readonly evicted?: (value: Value) => void;
-	constructor(capacity: number, evicted?: (value: Value) => void) {
+	constructor(capacity: number | (() => number), evicted?: (value: Value) => void) {
 		super();
-		this.capacity = Math.max(1, Math.floor(capacity));
+		this.capacity = capacity;
 		this.evicted = evicted;
 	}
 	get(key: Key): Value | undefined {
@@ -447,12 +447,90 @@ export class BoundedRecencyMap<Key, Value> extends Map<Key, Value> {
 	set(key: Key, value: Value): this {
 		super.delete(key);
 		super.set(key, value);
-		if (!(this.size <= this.capacity)) {
+		const limit = Math.max(1, Math.floor(typeof this.capacity === "function" ? this.capacity() : this.capacity));
+		while (this.size > limit) {
 			const [oldest, removed] = this.entries().next().value!;
 			super.delete(oldest);
 			this.evicted?.(removed);
 		}
 		return this;
+	}
+}
+interface CapabilityCacheEntry<Cap> {
+	readonly pending: Promise<Cap>;
+	expiresAt?: number;
+}
+/** Shared negative-TTL memoization and quarantine state for filesystem capability registries. */
+export class CapabilityMemoizer<Cap extends { readonly available: boolean; readonly detail: string }> {
+	private readonly degraded = new Map<string, string>();
+	private readonly caches: BoundedRecencyMap<string, CapabilityCacheEntry<Cap>>[] = [];
+	private disabled?: string | Error;
+	private readonly disposedMessage: string;
+	private readonly degradedPrefix: string;
+	private readonly limitMessage: (count: number) => string;
+	constructor(options: {
+		readonly disposedMessage: string;
+		readonly degradedPrefix: string;
+		readonly limitMessage: (count: number) => string;
+	}) {
+		this.disposedMessage = options.disposedMessage;
+		this.degradedPrefix = options.degradedPrefix;
+		this.limitMessage = options.limitMessage;
+	}
+	createCache(): BoundedRecencyMap<string, CapabilityCacheEntry<Cap>> {
+		const cache = new BoundedRecencyMap<string, CapabilityCacheEntry<Cap>>(
+			() => speculativeConfig().filesystem.overlayRequests,
+		);
+		this.caches.push(cache);
+		return cache;
+	}
+	get disabledDetail(): string | undefined {
+		if (this.disabled instanceof Error) throw this.disabled;
+		return this.disabled;
+	}
+	memoized(
+		cache: BoundedRecencyMap<string, CapabilityCacheEntry<Cap>>,
+		key: string,
+		load: () => Promise<Cap>,
+	): Promise<Cap> {
+		const disabled = this.disabledDetail;
+		if (disabled) return Promise.resolve({ available: false, detail: disabled } as Cap);
+		const now = Date.now();
+		const cached = cache.get(key);
+		if (cached && (cached.expiresAt === undefined || cached.expiresAt > now)) return cached.pending;
+		if (cached) cache.delete(key);
+		const entry: CapabilityCacheEntry<Cap> = { pending: Promise.resolve().then(load) };
+		cache.set(key, entry);
+		void entry.pending.then(
+			(cap) => {
+				if (!cap.available) entry.expiresAt = Date.now() + speculativeConfig().filesystem.overlayNegativeMs;
+			},
+			() => {
+				entry.expiresAt = Date.now() + speculativeConfig().filesystem.overlayNegativeMs;
+			},
+		);
+		return entry.pending;
+	}
+	applyQuarantine(capability: Cap, key?: string): Cap {
+		const detail = this.disabledDetail ?? (capability.available && key ? this.degraded.get(key) : undefined);
+		return detail ? ({ available: false, detail } as Cap) : capability;
+	}
+	markDegraded(key: string, detail: string): void {
+		if (this.disabled) return;
+		const limit = speculativeConfig().filesystem.overlayRequests;
+		if (!this.degraded.has(key) && this.degraded.size >= limit) {
+			this.disable(this.limitMessage(limit + 1));
+			return;
+		}
+		this.degraded.set(key, `${this.degradedPrefix}: ${detail}`);
+	}
+	dispose(): void {
+		if (!(this.disabled instanceof Error)) this.disable(new Error(this.disposedMessage));
+	}
+	private disable(reason: string | Error): void {
+		this.disabled = reason;
+		for (const cache of this.caches) cache.clear();
+		this.degraded.clear();
 	}
 }
 /** A field-addressable object; this is not a proof of plain or immutable data. */

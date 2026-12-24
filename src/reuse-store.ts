@@ -59,6 +59,7 @@ import {
 	type FilesystemObjectHandle,
 } from "./filesystem-evidence.ts";
 import {
+	BoundedRecencyMap,
 	hasErrorCode,
 	ignoreMissing,
 	digestObject,
@@ -897,11 +898,11 @@ export class ProvenanceCertificateStore {
 		readonly statements: Map<string, ReturnType<DatabaseSync["prepare"]>>;
 		schemaVersion?: number;
 	};
-	private readonly inputEntrySummaries = new Map<
+	private readonly inputEntrySummaries = new BoundedRecencyMap<
 		Sha256Digest,
 		readonly (readonly [name: string, kind: string, hasContent: boolean])[]
-	>();
-	private readonly lastInputCatalogs = new Map<
+	>(() => Math.max(this.configuration.current.filesystem.maxHistoryEntries * 4, 64));
+	private readonly lastInputCatalogs = new BoundedRecencyMap<
 		string,
 		{
 			readonly idsKey: string;
@@ -909,14 +910,14 @@ export class ProvenanceCertificateStore {
 			readonly paths: ReadonlyMap<string, readonly number[]>;
 			readonly contentPaths: ReadonlyMap<string, readonly number[]>;
 		}
-	>();
-	private readonly lastPreparedCatalogs = new Map<
+	>(32);
+	private readonly lastPreparedCatalogs = new BoundedRecencyMap<
 		string,
 		{
 			revision: number;
 			readonly byKey: Map<string, Sha256Digest[]>;
 		}
-	>();
+	>(32);
 	private certIndex?: CertificateIndex & { readonly dev: bigint; readonly ino: bigint; revision: number };
 	constructor(root: string, options: ProvenanceStoreOptions = {}) {
 		this.options = options;
@@ -1376,13 +1377,7 @@ export class ProvenanceCertificateStore {
 				if (page.length < pageSize) break;
 			}
 			catalog = { revision, byKey };
-			this.lastPreparedCatalogs.delete(root);
 			this.lastPreparedCatalogs.set(root, catalog);
-			while (this.lastPreparedCatalogs.size > 32) {
-				const oldest = this.lastPreparedCatalogs.keys().next().value;
-				if (!oldest) break;
-				this.lastPreparedCatalogs.delete(oldest);
-			}
 		}
 		const { byKey } = catalog;
 		return (binding: string, prepKey: string): readonly Sha256Digest[] => {
@@ -1406,14 +1401,7 @@ export class ProvenanceCertificateStore {
 		id: Sha256Digest,
 		summary: readonly (readonly [string, string, boolean])[],
 	): readonly (readonly [string, string, boolean])[] {
-		this.inputEntrySummaries.delete(id);
 		this.inputEntrySummaries.set(id, summary);
-		const maxCached = Math.max(this.configuration.current.filesystem.maxHistoryEntries * 4, 64);
-		while (this.inputEntrySummaries.size > maxCached) {
-			const oldest = this.inputEntrySummaries.keys().next().value;
-			if (!oldest) break;
-			this.inputEntrySummaries.delete(oldest);
-		}
 		return summary;
 	}
 	private rememberInputEntrySummary(
@@ -1585,13 +1573,7 @@ export class ProvenanceCertificateStore {
 				}
 			}
 			catalog = { idsKey, ids, paths, contentPaths };
-			this.lastInputCatalogs.delete(root);
 			this.lastInputCatalogs.set(root, catalog);
-			while (this.lastInputCatalogs.size > 32) {
-				const oldest = this.lastInputCatalogs.keys().next().value;
-				if (!oldest) break;
-				this.lastInputCatalogs.delete(oldest);
-			}
 		}
 		const { ids: catalogIds, paths, contentPaths } = catalog;
 		return (target: string, contentOnly = false) => {
@@ -1673,9 +1655,6 @@ export class ProvenanceCertificateStore {
 		const index = this.peekCertificateIndexSync();
 		return index && match(index);
 	}
-	hasWeakKey(weakKey: Sha256Digest, executablePath: string, signal?: AbortSignal): Promise<boolean> {
-		return this.hasAnyWeakKey([weakKey], executablePath, signal);
-	}
 	hasAnyWeakKeyFast(weakKeys: readonly Sha256Digest[], executablePath: string, signal?: AbortSignal): boolean | undefined {
 		if (!weakKeys.length) return false;
 		return this.available(index => weakKeys.some(k => index.keys.has(`${executablePath}\0${k}`)), signal);
@@ -1687,13 +1666,11 @@ export class ProvenanceCertificateStore {
 	): boolean | undefined {
 		return this.available(index => index.matches(executablePath, getCommandKey), signal);
 	}
-	async inspectAvailability(
+	inspectAvailability(
 		executablePath: string,
 		getCommandKey: () => string | undefined,
 		signal?: AbortSignal,
 	): Promise<boolean | undefined> {
-		const fast = this.inspectAvailabilityFast(executablePath, getCommandKey, signal);
-		if (fast !== undefined) return fast;
 		return this.queryCertificateIndex<boolean | undefined>(
 			signal,
 			undefined,
@@ -1730,8 +1707,7 @@ export class ProvenanceCertificateStore {
 		return settled.status === "completed" ? settled.value : undefined;
 	}
 	hasAnyWeakKey(weakKeys: readonly Sha256Digest[], executablePath: string, signal?: AbortSignal): Promise<boolean> {
-		const fast = this.hasAnyWeakKeyFast(weakKeys, executablePath, signal);
-		if (fast !== undefined) return Promise.resolve(fast);
+		if (!weakKeys.length) return Promise.resolve(false);
 		return this.queryCertificateIndex(
 			signal,
 			false,
@@ -1766,13 +1742,8 @@ export class ProvenanceCertificateStore {
 		const loaded = await this.publication.exit(() => this.loadSharedCertificateIndex(signal));
 		return loaded?.kind === "index" && this.peekCertificateIndexSync() !== undefined;
 	}
-	private hasExecutable(path?: string, signal?: AbortSignal) {
-		return this.available(index => path === undefined ? index.executables.size > 0 : index.executables.has(path), signal);
-	}
 	/** An unavailable optional cache is a miss; live handoffs have their own availability check. */
 	mayHaveCertificates(executablePath?: string, signal?: AbortSignal): Promise<boolean> {
-		const cached = this.hasExecutable(executablePath, signal);
-		if (cached !== undefined) return Promise.resolve(cached);
 		return this.queryCertificateIndex(
 			signal,
 			false,
@@ -1782,13 +1753,15 @@ export class ProvenanceCertificateStore {
 			(index) => (executablePath === undefined ? index.executables.size > 0 : index.executables.has(executablePath)),
 		);
 	}
-	private async queryCertificateIndex<T>(
+	private async queryCertificateIndex<T extends boolean | undefined>(
 		signal: AbortSignal | undefined,
 		fallback: T,
 		fromPub: (db: DatabaseSync) => T,
-		fromIndex: (index: NonNullable<ProvenanceCertificateStore["certIndex"]>) => T,
+		fromIndex: (index: CertificateIndex) => T,
 		whenEmpty: T = fallback,
 	): Promise<T> {
+		const fast = this.available(fromIndex, signal);
+		if (fast !== undefined) return fast as T;
 		if (signal?.aborted) return fallback;
 		try {
 			const pub = this.publication.getStore();
@@ -2580,20 +2553,21 @@ async function publishImmutable(
 		`.${path.basename(target)}.${process.pid}.${randomUUID()}.tmp`,
 	);
 	ensureImmutableDir(dir, reservedRoot);
-	const retryDir = <T>(openTemp: () => T): T => {
+	const retryDir = async <T>(openTemp: () => T | Promise<T>): Promise<T> => {
 		try {
-			return openTemp();
+			return await openTemp();
 		} catch (error) {
 			if (!missing(error)) throw error;
 			ensuredImmutableDirs.delete(cacheKey);
 			ensureImmutableDir(dir, reservedRoot);
-			return openTemp();
+			return await openTemp();
 		}
 	};
+	const syncSmall = process.platform === "linux" && bytes.byteLength <= artifactBlockBytes();
 	let renamed = false;
-	if (process.platform === "linux" && bytes.byteLength <= artifactBlockBytes()) {
-		const fd = retryDir(() => openSync(temporary, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o666));
-		try {
+	try {
+		if (syncSmall) {
+			const fd = await retryDir(() => openSync(temporary, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o666));
 			try {
 				for (let offset = 0; offset < bytes.byteLength; ) {
 					const written = writeSync(fd, bytes, offset, bytes.byteLength - offset);
@@ -2604,29 +2578,19 @@ async function publishImmutable(
 				closeSync(fd);
 			}
 			renameSync(temporary, target);
-			renamed = true;
-			return true;
-		} finally {
-			if (!renamed) try { unlinkSync(temporary); } catch (error) { if (!missing(error)) throw error; }
+		} else {
+			// Exclusive creation grants cleanup ownership; an existing temporary belongs to another publisher.
+			const file = await retryDir(() => open(temporary, "wx"));
+			try { await writeFile(file, bytes); } finally { await file.close(); }
+			await rename(temporary, target);
 		}
-	}
-	// Exclusive creation grants cleanup ownership; an existing temporary belongs to another publisher.
-	let file: FileHandle;
-	try {
-		file = await open(temporary, "wx");
-	} catch (error) {
-		if (!missing(error)) throw error;
-		ensuredImmutableDirs.delete(cacheKey);
-		ensureImmutableDir(dir, reservedRoot);
-		file = await open(temporary, "wx");
-	}
-	try {
-		try { await writeFile(file, bytes); } finally { await file.close(); }
-		await rename(temporary, target);
 		renamed = true;
 		return true;
 	} finally {
-		if (!renamed) await rm(temporary, { force: true });
+		if (!renamed) {
+			if (syncSmall) try { unlinkSync(temporary); } catch (error) { if (!missing(error)) throw error; }
+			else await rm(temporary, { force: true });
+		}
 	}
 }
 class LruByteCache<V> {
