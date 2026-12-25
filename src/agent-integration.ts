@@ -897,8 +897,7 @@ function assembleAgentExecutionHost(
 					state.occurrence?.admit.abort();
 					if (action && local && !signal.aborted) {
 						if (state.occurrence?.runID) local.fulfill(state.occurrence.runID, action);
-						const horizon = turns.get(state.turnID)?.sequence ?? decision;
-						for (const p of predictions.values()) consume(p, action, call, horizon);
+						for (const p of predictions.values()) consume(p, action, call);
 					}
 					const { tool, turnID, binding, executor } = state;
 					const scope = { sessionID, turnID, callID: call.id };
@@ -1063,8 +1062,8 @@ function assembleAgentExecutionHost(
 		})());
 	};
 	// A physical launch or a cache delivery can spend the last demand. Keep the receipt for attribution.
-	const consume = (p: NonNullable<ReturnType<typeof predictions.get>>, action: ActionKey, call: ExecutionCall, horizon: number) => {
-		if (!p.delivery && !p.after && p.lastDecision <= horizon && p.state.kind === "running" && p.key.key === action.key &&
+	const consume = (p: NonNullable<ReturnType<typeof predictions.get>>, action: ActionKey, call: ExecutionCall) => {
+		if (!p.delivery && p.state.kind === "running" && p.key.key === action.key &&
 			local?.fulfill(p.identity.id, action)) p.delivery = call;
 	};
 	const settlePrediction = (
@@ -1453,7 +1452,7 @@ function assembleAgentExecutionHost(
 					if (p.delivery && p.delivery !== call) continue;
 					const relation = action && actionKeyMatch(p.key, action);
 					if (relation) matched.push(p.identity);
-					if (relation && !signal?.aborted) consume(p, action, call, identity.decisionSequence);
+					if (relation && !signal?.aborted) consume(p, action, call);
 					const producer = p.state.kind === "completed" ? p.state.producerRunID : id;
 					const served =
 						(result.served &&

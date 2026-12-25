@@ -1810,6 +1810,7 @@ interface ProcessProducer {
 	readonly executablePath: string;
 	readonly commandKey?: string;
 	readonly projectOutputs?: boolean;
+	readonly isolatedVersion?: boolean;
 	readonly advance?: ProcessHandoff["advance"];
 }
 interface AcquireOptions<Plan> extends HandoffKeys {
@@ -1912,7 +1913,7 @@ export class ProcessHandoffRegistry {
 		let newer = false;
 		for (const other of this.byKey.get(record.key) ?? []) {
 			if (other === record) newer = true;
-			else if (newer && other.key === record.key && other.lease !== record.lease &&
+			else if (newer && other.key === record.key && !other.isolatedVersion && other.lease !== record.lease &&
 				other.lease.acceptsScope(other.scope, record.scope, true)) {
 				this.withdraw(record);
 				return true;
@@ -2068,7 +2069,7 @@ export class ProcessHandoffRegistry {
 				const eligible = !joinMode
 					? []
 					: records.filter((record) => {
-							if (declined?.has(record)) return false;
+							if (declined?.has(record) || record.isolatedVersion) return false;
 							if (waiterLease && (record.lease === waiterLease || record.lease.reaches(waiterLease)))
 								return false;
 							if (!record.lease.acceptsScope(record.scope, scope, true)) return false;
@@ -2338,6 +2339,7 @@ export class ProcessHandoffRegistry {
 			completion,
 			executablePath: producer.executablePath,
 			commandKey: producer.commandKey,
+			isolatedVersion: Boolean(producer.isolatedVersion),
 			scope: snapshotExecutionScope(request.scope),
 			lease: producer.lease,
 			settle: () => { active.delete(record); settle(); },
