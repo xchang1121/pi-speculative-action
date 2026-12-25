@@ -3412,7 +3412,7 @@ export class LinuxProcessReuseBackend {
 						const stopped = () => probeStopped || session.signal.aborted || work.signal.aborted;
 						let observeInputs: ReturnType<typeof watchExecutionInputs> | undefined;
 						// A conflict ends only this wait. A matching preimage never authorizes replay.
-						const compare = async (logical: string, root: string, stamps?: Map<string, string>) => {
+						const compare = async (logical: string, root: string, stamps?: Map<string, string>, existenceOnly = false) => {
 							const relative = relativeFilesystemPath(session.sourceRoot, logical);
 							if (!transaction.before || !relative || hasExcludedSegment(relative, speculativeConfig().filesystem.excludes) ||
 								containsAnyFilesystemPath(session.deniedPaths, logical)) return;
@@ -3426,23 +3426,26 @@ export class LinuxProcessReuseBackend {
 								return (await transaction.before.entry(rel).catch(() => undefined)) !== undefined;
 							}
 							const stamp = fileIdentity(stat);
-							if (stamps?.get(logical) === stamp) return;
+							if (!existenceOnly && stamps?.get(logical) === stamp) return;
 							const beforeEntry = await transaction.before.entry(rel).catch(() => undefined);
 							if (stat.isFile()) {
-								if (!beforeEntry || beforeEntry.kind !== "file" || beforeEntry.size !== Number(stat.size)) return true;
-								const beforeDigest = await transaction.before.digest(rel).catch(() => undefined);
-								if (!beforeDigest) return true;
-								await assertNoSymlinkPath(root, target);
-								const current = await captureStableFile(target, speculativeConfig().processReuse.maxCaptureBytes);
-								this.add(undefined, "validationFilesRead", current.shared ? 0 : 1);
-								this.add(undefined, "validationBytesRead", current.shared ? 0 : current.bytesRead);
-								if (beforeDigest !== `sha256:${current.hash}`) return true;
+								if (!beforeEntry || beforeEntry.kind !== "file") return true;
+								if (!existenceOnly) {
+									if (beforeEntry.size !== Number(stat.size)) return true;
+									const beforeDigest = await transaction.before.digest(rel).catch(() => undefined);
+									if (!beforeDigest) return true;
+									await assertNoSymlinkPath(root, target);
+									const current = await captureStableFile(target, speculativeConfig().processReuse.maxCaptureBytes);
+									this.add(undefined, "validationFilesRead", current.shared ? 0 : 1);
+									this.add(undefined, "validationBytesRead", current.shared ? 0 : current.bytesRead);
+									if (beforeDigest !== `sha256:${current.hash}`) return true;
+								}
 							} else if (stat.isSymbolicLink()) {
-								if (!beforeEntry || beforeEntry.kind !== "symlink" || readlinkSync(target) !== beforeEntry.target) return true;
+								if (!beforeEntry || beforeEntry.kind !== "symlink" || (!existenceOnly && readlinkSync(target) !== beforeEntry.target)) return true;
 							} else if (stat.isDirectory()) {
 								if (!beforeEntry || beforeEntry.kind !== "directory") return true;
 							} else return;
-							stamps?.set(logical, stamp);
+							if (!existenceOnly) stamps?.set(logical, stamp);
 							return false;
 						};
 						const boundary = createSessionPathBoundary(session);
@@ -3568,11 +3571,13 @@ export class LinuxProcessReuseBackend {
 									newlyChangedFiles.push(changed);
 								}
 								const observedIn = (p: string) =>
-									Boolean(snap.readPaths?.has(p) || snap.missingPaths?.has(p) || snap.liveStatsByPath?.has(p));
+									Boolean(snap.readPaths?.has(p) || snap.missingPaths?.has(p) || snap.liveStatsByPath?.has(p) || snap.writtenPaths?.has(p));
+								const listedIn = (p: string) => Boolean(snap.listedPaths?.has(path.posix.dirname(p)));
 								for (const changed of sameTail ? newlyChangedFiles : changedWorkspaceFiles) {
 									const phys = session.projection.toPhysical(changed);
-									if (!observedIn(changed) && !(phys && observedIn(phys))) continue;
-									if (await compare(changed, session.sourceRoot, checkedHostFileStamps).catch(() => true)) {
+									const direct = observedIn(changed) || Boolean(phys && observedIn(phys));
+									if (!direct && !listedIn(changed) && !(phys && listedIn(phys))) continue;
+									if (await compare(changed, session.sourceRoot, checkedHostFileStamps, !direct).catch(() => true)) {
 										this.setError(undefined, `actor_running_input_changed:${changed}`);
 										return { reason: `input_changed:${changed}`, transient: true };
 									}
@@ -4454,7 +4459,7 @@ export class LinuxProcessReuseBackend {
 			waiterLease: consumer.waiterLease,
 			...(delivery === "ready"
 				? { join: false }
-				: { ...delivery, join: () => !this.unstableCommands.has(commandKey) }),
+				: { ...delivery, join: () => !this.unstableCommands.has(commandKey) && !consumer.waiterLease?.isBoosted }),
 			producer: consumer.producer && { ...consumer.producer, executablePath, commandKey },
 			lookup: (...entries) => this.plan(keys, consumer, ...entries),
 		});

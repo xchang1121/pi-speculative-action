@@ -1974,8 +1974,13 @@ export class ProcessHandoffRegistry {
 		};
 		const watchKeys = lookupKeys(request);
 		for (const watchKey of watchKeys) addSetMap(this.waiters, watchKey, wake);
+		const waiterLease = request.waiterLease ?? producer?.lease;
+		const stopBoost = typeof request.join === "function"
+			? waiterLease?.onBoost((boosted) => {
+					if (boosted && !(request.join as () => boolean)()) wake(false);
+				})
+			: undefined;
 		try {
-			const waiterLease = request.waiterLease ?? producer?.lease;
 			while (!this.lifetime.sealed && !request.signal?.aborted) {
 				// One subscription spans the lookup; a change invalidates only this pass's negative evidence.
 				if (changed.signal.aborted) {
@@ -2127,6 +2132,7 @@ export class ProcessHandoffRegistry {
 			}
 			return { kind: "miss", joined: waits.length > 0 };
 		} finally {
+			stopBoost?.();
 			for (const watchKey of watchKeys) deleteSetMap(this.waiters, watchKey, wake);
 			changed.abort();
 		}

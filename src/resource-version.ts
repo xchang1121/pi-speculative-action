@@ -2420,6 +2420,7 @@ export class ResourceVersionManager {
 	private epoch = 0;
 	private readonly events: ResourceEvent[] = [];
 	private readonly changeListeners = new Set<(changedPath: string, type: ResourceEvent["type"]) => void>();
+	private notifying = false;
 	private references = 0;
 	private retired = false;
 	private watcher?: ResourceWatcher;
@@ -3061,7 +3062,14 @@ export class ResourceVersionManager {
 		this.events.push({ epoch: ++this.epoch, path: absolute, type });
 		if (this.events.length > speculativeConfig().filesystem.maxHistoryEntries)
 			this.events.splice(0, this.events.length - speculativeConfig().filesystem.maxHistoryEntries);
-		for (const listener of [...this.changeListeners]) listener(absolute, type);
+		if (!this.notifying && this.changeListeners.size) {
+			this.notifying = true;
+			try {
+				for (const listener of [...this.changeListeners]) listener(absolute, type);
+			} finally {
+				this.notifying = false;
+			}
+		}
 	}
 }
 const managers = new Map<string, ResourceVersionManager>();

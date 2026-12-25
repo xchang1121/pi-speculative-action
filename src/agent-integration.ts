@@ -963,13 +963,11 @@ function assembleAgentExecutionHost(
 							},
 						};
 					}
-					const stop = onMutated
-						? cursor.manager.onChange((changedPath, type) => {
-								if (type !== "unknown" && isExcludedWorkspacePath(changedPath)) return;
-								stop!();
-								onMutated();
-							})
-						: undefined;
+					const stop = cursor.manager.onChange((changedPath, type) => {
+						if (type !== "unknown" && isExcludedWorkspacePath(changedPath)) return;
+						if (type !== "unknown") executionGateway.notifyWrites(options.cwd, [changedPath]);
+						onMutated?.();
+					});
 					return {
 						finish: () => {
 							stop?.();
