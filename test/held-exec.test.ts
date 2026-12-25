@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { expect, test } from "vitest";
 import { executionDomainCollector, executionDomainProof, LinuxHeldExecBoundary, resolveLinuxExecHelper } from "../src/linux-held-exec.ts";
-import { isPoisonedEffectCommit } from "../src/execution-world.ts";
+import { effectCommitFailure, isPoisonedEffectCommit } from "../src/execution-world.ts";
 import { nativeProcessLibrary, spawnControlled } from "../src/process-startup.mjs";
 import { sha256Digest } from "../src/primitives.ts";
 import { createEvidenceTree, createSharedValidationCache, withDependencyValidationScope } from "../src/process-reuse.ts";
@@ -56,6 +56,42 @@ linux.each(["replay", "cancel", "extra-fd"])("settles the staged native handoff 
 		if (cancel) expect(output).not.toContain("cached");
 		else { expect(output).toBe("cached"); expect(failure).toBeUndefined(); }
 		expect(isPoisonedEffectCommit(failure)).toBe(false);
+	} finally {
+		await boundary.close();
+		await rm(root, { recursive: true, force: true });
+	}
+});
+
+linux.each(["recoverable", "poisoned"] as const)("handles %s commit failure in staged held-exec handoff", { timeout: 30_000 }, async (disposition) => {
+	const root = await mkdtemp(path.join(os.homedir(), `pi-staged-${disposition}-`));
+	const settlements: boolean[] = [];
+	let output = "", failure: unknown;
+	const boundary = await LinuxHeldExecBoundary.open({
+		storeRoot: root, binary: process.env.PI_SPEC_HELD_EXEC, observerBinary: process.env.PI_SPEC_HELD_EXEC_OBSERVER,
+	});
+	try {
+		await boundary.observe({
+			sourceRoot: root,
+			decide: async () => ({
+				kind: "replay", exitCode: 0, output: [{ fd: 1, data: Buffer.from("cached") }],
+				validate: () => true,
+				commit: async () => { throw effectCommitFailure(new Error(`simulated ${disposition}`), disposition); },
+				settle: (consumed) => { settlements.push(consumed); },
+			}),
+		}, () => new Promise<void>((resolve, reject) => {
+			const child = spawnControlled("/bin/printf", ["native"], { cwd: root, stdio: ["ignore", "pipe", "pipe"] });
+			child.stdout!.on("data", (bytes) => { output += bytes; });
+			child.once("error", reject);
+			child.once("close", () => resolve());
+		})).catch((error) => { failure = error; });
+		expect(settlements).toEqual([disposition === "poisoned"]);
+		if (disposition === "recoverable") {
+			expect(failure).toBeUndefined();
+			expect(output).toBe("native");
+		} else {
+			expect(isPoisonedEffectCommit(failure)).toBe(true);
+			expect(output).toBe("");
+		}
 	} finally {
 		await boundary.close();
 		await rm(root, { recursive: true, force: true });
