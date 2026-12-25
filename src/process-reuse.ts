@@ -1813,6 +1813,8 @@ interface ProcessInputView {
 	readonly root: string;
 	readonly baseline?: object;
 	readonly modified: (target: string) => boolean;
+	readonly baselineDigest?: (physical: string, stat: BigIntStats, logical: string) => Sha256Digest | undefined;
+	readonly rememberBaselineDigest?: (physical: string, stat: BigIntStats, digest: Sha256Digest) => void;
 }
 export interface ProcessWait {
 	readonly inputs?: ProcessInputView;

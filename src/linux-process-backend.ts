@@ -913,10 +913,12 @@ function mountsChanged(session: ProcessComputation) {
 type ActiveSession = Awaited<ReturnType<LinuxProcessReuseBackend["allocateSession"]>>["session"];
 /** Preimages and final effects use the same mount-relative versions, even after process exit. */
 function processInputView(session: ActiveSession, trace: TraceTail) {
-	const { sourceRoot, baselineFrontier, baselineVersion } = session.workspace;
+	const { sourceRoot, baselineFrontier, baselineVersion, baselineDigest, rememberBaselineDigest } = session.workspace;
 	return {
 		root: session.projection.workspaceRoot,
 		baseline: baselineVersion,
+		...(baselineDigest ? { baselineDigest } : {}),
+		...(rememberBaselineDigest ? { rememberBaselineDigest } : {}),
 		modified: (path: string) => {
 			if (trace.writtenPaths?.has(path)) return true;
 			if (!baselineFrontier?.size) return false;
@@ -3471,11 +3473,16 @@ export class LinuxProcessReuseBackend {
 								overlayAncestors: true,
 							});
 						let probeStopped = false;
-						let waiting: Map<ProcessWait, number> | undefined;
+						let waiting: Map<ProcessWait, { cursor: number; readonly stamps: Map<string, string> }> | undefined;
 						const stopped = () => probeStopped || session.signal.aborted || work.signal.aborted;
 						let observeInputs: ReturnType<typeof watchExecutionInputs> | undefined;
 						// A conflict ends only this wait. A matching preimage never authorizes replay.
-						const compare = async (logical: string, root: string, stamps?: Map<string, string>) => {
+						const compare = async (
+							logical: string,
+							root: string,
+							stamps?: Map<string, string>,
+							inputs?: ProcessWait["inputs"],
+						) => {
 							const relative = relativeFilesystemPath(session.sourceRoot, logical);
 							if (!transaction.before || !relative || hasExcludedSegment(relative, speculativeConfig().filesystem.excludes) ||
 								containsAnyFilesystemPath(session.deniedPaths, logical)) return;
@@ -3496,10 +3503,18 @@ export class LinuxProcessReuseBackend {
 								const beforeDigest = await transaction.before.digest(rel).catch(() => undefined);
 								if (!beforeDigest) return true;
 								await assertNoSymlinkPath(root, target);
+								const cached = inputs?.baselineDigest?.(target, stat, logical);
+								if (cached) {
+									if (beforeDigest !== cached) return true;
+									stamps?.set(logical, stamp);
+									return false;
+								}
 								const current = await captureStableFile(target, speculativeConfig().processReuse.maxCaptureBytes);
 								this.add(undefined, "validationFilesRead", current.shared ? 0 : 1);
 								this.add(undefined, "validationBytesRead", current.shared ? 0 : current.bytesRead);
-								if (beforeDigest !== `sha256:${current.hash}`) return true;
+								const currentDigest = `sha256:${current.hash}` as const;
+								inputs?.rememberBaselineDigest?.(target, current.stat, currentDigest);
+								if (beforeDigest !== currentDigest) return true;
 								stamps?.set(logical, stamp);
 								return false;
 							}
@@ -3779,19 +3794,19 @@ export class LinuxProcessReuseBackend {
 								if (volatileReason) return { reason: volatileReason };
 							}
 							if (watched && version && waiting?.size) {
-								for (const [wait, cursor] of waiting) {
+								for (const [wait, state] of waiting) {
 									if (!wait.inputs) continue;
 									const sameBaseline = version.baseline !== undefined && version.baseline === wait.inputs.baseline;
-									for (let i = cursor; i < watched.observed.length; i++) {
+									for (let i = state.cursor; i < watched.observed.length; i++) {
 										if (wait.signal.aborted || stopped()) break;
 										const target = session.projection.toLogical(watched.observed[i]!);
 										if (sameBaseline && !version.modified(target) && !wait.inputs.modified(target)) continue;
-										if (await compare(target, wait.inputs.root).catch(() => true)) {
+										if (await compare(target, wait.inputs.root, state.stamps, wait.inputs).catch(() => true)) {
 											wait.decline();
 											break;
 										}
 									}
-									if (!wait.signal.aborted) waiting.set(wait, watched.observed.length);
+									if (!wait.signal.aborted) state.cursor = watched.observed.length;
 								}
 							}
 							return outlet ? checkHostInputStale(snap) : checkHostContinuity(snap);
@@ -3824,7 +3839,7 @@ export class LinuxProcessReuseBackend {
 						const releaseAdvance = this.handoffs.observeRunning(weakKey, work, async (wait) => {
 							if (!wait || wait.signal.aborted) return false;
 							const observers = waiting ??= new Map();
-							observers.set(wait, 0);
+							observers.set(wait, { cursor: 0, stamps: new Map() });
 							wait.signal.addEventListener("abort", () => {
 								observers.delete(wait);
 								if (domain && !observers.size) session.probes.remove(probe);

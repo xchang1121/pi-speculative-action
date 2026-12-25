@@ -6,7 +6,6 @@ import {
 	constants as fsConstants,
 	fchmodSync,
 	fstatSync,
-	fsyncSync,
 	futimesSync,
 	lstatSync,
 	lutimesSync,
@@ -3335,7 +3334,6 @@ export class WorkspaceSandboxService {
 							new Error(`inputs changed while acquiring commit locks: ${continuityFailure}`),
 							"recoverable",
 						);
-					const syncBarriers = new Map<bigint, number>();
 					const rootBindings = new Map<string, CommitRootBinding>();
 					const descriptors = new Map<SandboxFileChange, FileHandle>();
 					const baselines = new Map<
@@ -3702,42 +3700,10 @@ export class WorkspaceSandboxService {
 								toStage.push({ change, stagingDir, stageMode });
 							}
 						}
-						// Qualify batch syncfs by verified mount identity and open per-mount errseq_t cursors before any staged write begins.
-						if (toStage.length > 1 && process.platform === "linux" && nativeFilesystem) {
-							const seenDirs = new Set<string>();
-							try {
-								for (const { stagingDir } of toStage) {
-									if (seenDirs.has(stagingDir)) continue;
-									seenDirs.add(stagingDir);
-									const bfd = openSync(stagingDir, fsConstants.O_RDONLY | fsConstants.O_DIRECTORY);
-									let kept = false;
-									try {
-										nativeBarrierRequest.writeInt32LE(bfd, 0);
-										nativeBarrierRequest.writeUInt32LE(0, 4);
-										if (nativeFilesystem(-20, nativeBarrierRequest) === 1) {
-											const mntId = nativeBarrierRequest.readBigUInt64LE(8);
-											if (!syncBarriers.has(mntId)) {
-												syncBarriers.set(mntId, bfd);
-												kept = true;
-											}
-										}
-									} finally {
-										if (!kept) closeSync(bfd);
-									}
-								}
-							} catch {
-								for (const bfd of syncBarriers.values()) {
-									try {
-										closeSync(bfd);
-									} catch {}
-								}
-								syncBarriers.clear();
-							}
-						}
 						const mtimePending: [string, bigint | string | undefined][] = [];
 						await writeExclusiveFilesBatch(
 							toStage,
-							process.platform === "linux" && syncBarriers.size > 0,
+							process.platform === "linux",
 							(item) => item.change.after!,
 							({ change, stagingDir, stageMode }, scratch) => {
 								hadStaged = true;
@@ -3745,7 +3711,7 @@ export class WorkspaceSandboxService {
 								const resolvedRoot = path.resolve(change.root);
 								const mtimeApplied = writeExclusiveDirectSync(temporary, stageMode, change.after!, scratch, {
 									onCreated: (bound) => staging.register(change.root, temporary, bound, change),
-									chmod: true, syncBarriers, modified: change.afterModified,
+									chmod: true, modified: change.afterModified,
 									rootBinding: useRootPublish ? rootBindings.get(resolvedRoot) : undefined, root: resolvedRoot, checkRootBroken,
 								});
 								if (!mtimeApplied && change.afterModified !== undefined) mtimePending.push([temporary, change.afterModified]);
@@ -3754,7 +3720,7 @@ export class WorkspaceSandboxService {
 								hadStaged = true;
 								const resolvedRoot = path.resolve(change.root);
 								const { target: temporary, mtimeApplied } = await stageAtomicWrite(
-									change.after!, stageMode, stagingDir, syncBarriers,
+									change.after!, stageMode, stagingDir,
 									(createdPath, bound) => staging.register(change.root, createdPath, bound, change),
 									{ modified: change.afterModified, rootBinding: useRootPublish ? rootBindings.get(resolvedRoot) : undefined, root: resolvedRoot, checkRootBroken },
 								);
@@ -3765,14 +3731,6 @@ export class WorkspaceSandboxService {
 						);
 						assertRootBindings();
 						if (mtimePending.length) await restoreModifiedTimes(mtimePending);
-						if (syncBarriers.size > 0) {
-							for (const barrierFd of syncBarriers.values()) {
-								nativeBarrierRequest.writeInt32LE(barrierFd, 0);
-								nativeBarrierRequest.writeUInt32LE(1, 4);
-								const rc = nativeFilesystem!(-20, nativeBarrierRequest);
-								if (rc !== 0) throw new Error(`sandbox commit durability barrier failed (${String(rc)})`);
-							}
-						}
 						// Pin every source name before any destination is removed or replaced; cycles use the same transaction.
 						for (const [index, change] of changes.entries())
 							if (isSandboxFileChange(change) && change.object) {
@@ -4159,12 +4117,6 @@ export class WorkspaceSandboxService {
 							}
 						}
 					} finally {
-						for (const barrierFd of syncBarriers.values()) {
-							try {
-								closeSync(barrierFd);
-							} catch {}
-						}
-						syncBarriers.clear();
 						const closed = await Promise.allSettled(
 							[...descriptors.values()].map((descriptor) => descriptor.close()),
 						);
@@ -10637,7 +10589,6 @@ async function restoreChanges(
 					file.content,
 					file.mode,
 					change.root,
-					undefined,
 					(createdPath, bound) => {
 						rollbackStaged = rootGuard?.staging.register(change.root, createdPath, bound);
 					},
@@ -10885,10 +10836,6 @@ function writeBufferAllSync(fd: number, data: Uint8Array, length = data.length):
 		written += count;
 	}
 }
-function needsIndividualFsync(fd: number, syncBarriers?: ReadonlyMap<bigint, number>): boolean {
-	const mntId = syncBarriers?.size ? fdMountId(fd) : undefined;
-	return mntId === undefined || !syncBarriers?.has(mntId);
-}
 function requireStagingSplit(root: string, target: string) {
 	const split = resolveRelativePublishPath(root, target);
 	if (!split) throw new Error(`sandbox commit path escapes workspace: ${target}`);
@@ -10926,7 +10873,6 @@ function writeExclusiveDirectSync(
 	options?: {
 		readonly onCreated?: (bound: boolean) => void;
 		readonly chmod?: boolean;
-		readonly syncBarriers?: ReadonlyMap<bigint, number>;
 		readonly modified?: bigint | string;
 		readonly rootBinding?: CommitRootBinding;
 		readonly root?: string;
@@ -10940,9 +10886,7 @@ function writeExclusiveDirectSync(
 			else content.pool.writeDirectSync(content.manifest, (chunk) => writeBufferAllSync(fd, chunk), scratch);
 		}
 		if (options?.chmod && mode !== undefined) fchmodSync(fd, mode);
-		const mtimeApplied = nativeSetFdModifiedTime(fd, options?.modified, target);
-		if (options?.syncBarriers && needsIndividualFsync(fd, options.syncBarriers)) fsyncSync(fd);
-		return mtimeApplied;
+		return nativeSetFdModifiedTime(fd, options?.modified, target);
 	};
 	if (options?.rootBinding && options.root) {
 		const split = requireStagingSplit(options.root, target);
@@ -10970,7 +10914,6 @@ async function stageAtomicWrite(
 	content: ContentVersion,
 	mode: number | undefined,
 	stagingDirectory: string,
-	syncBarriers: ReadonlyMap<bigint, number> | undefined,
 	onCreated: (temporary: string, bound: boolean) => void,
 	options?: {
 		readonly modified?: bigint | string;
@@ -11006,7 +10949,6 @@ async function stageAtomicWrite(
 		await writeContent(handle, content);
 		if (fileMode !== undefined) await handle.chmod(fileMode);
 		const mtimeApplied = nativeSetFdModifiedTime(handle.fd, options?.modified, temporary);
-		if (needsIndividualFsync(handle.fd, syncBarriers)) await handle.sync();
 		const closing = handle;
 		handle = undefined;
 		await closing.close();
