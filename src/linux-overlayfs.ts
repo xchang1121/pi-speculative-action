@@ -346,6 +346,7 @@ async function startLinuxOverlayfs(
 		const close = (): Promise<void> =>
 			(closing ??= Promise.resolve().then(() => {
 				try {
+					invalidateSharedFilesystemReadView();
 					control.umount(mountId);
 					invalidateSharedFilesystemReadView();
 				} catch (error) {
@@ -421,6 +422,7 @@ async function startLinuxOverlayfs(
 			};
 			try {
 				if (!isForegroundPriority()) await waitForForegroundDrain();
+				invalidateSharedFilesystemReadView();
 				const normal = await unmount("normal unmount failed and required process termination", true);
 				if (normal) {
 					// After fusermount unmounts, signal foreground fuse-overlayfs so clone_fd threads wake from fuse_dev_do_read immediately.

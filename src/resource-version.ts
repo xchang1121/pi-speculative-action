@@ -762,6 +762,7 @@ export class ResourceReadView {
 			readonly bytes: number;
 		}
 	>;
+	private byDependency?: Map<string, Set<string>>;
 	private readonly owner?: ResourceReadView;
 	private failure?: Error;
 	private allocatedBytes = 0;
@@ -913,6 +914,32 @@ export class ResourceReadView {
 		retained?.seal();
 		return retained;
 	}
+	hasResource(target: string): boolean {
+		if (this.entries.has(target)) return true;
+		for (const entries of this.prepared?.bindings.values() ?? [])
+			for (const cached of entries.values())
+				if (cached.phase === "retained" && cached.resource === target) return true;
+		return false;
+	}
+	private indexEntryDeps(target: string, entry: CapturedResource): void {
+		if (!this.byDependency) return;
+		const deps = entry.dependency || entry.metadata?.dependency
+			? [entry.dependency, entry.metadata?.dependency]
+			: [""];
+		for (const dep of deps) {
+			if (dep === undefined) continue;
+			let targets = this.byDependency.get(dep);
+			if (!targets) this.byDependency.set(dep, (targets = new Set()));
+			targets.add(target);
+		}
+	}
+	private ensureDepIndex(): Map<string, Set<string>> {
+		if (!this.byDependency) {
+			this.byDependency = new Map();
+			for (const [target, entry] of this.entries) this.indexEntryDeps(target, entry);
+		}
+		return this.byDependency;
+	}
 	/** Revoke data only; old outputs keep their immutable observations for exact validation. */
 	invalidate(dependencies: ReadonlySet<string>): readonly string[] {
 		const removed: string[] = [];
@@ -920,31 +947,35 @@ export class ResourceReadView {
 		const preparedNames = new Set<string>();
 		this.inputEpoch++;
 		if (this.boundary?.dependency && dependencies.has(this.boundary.dependency)) this.boundary = undefined;
-		for (const [target, entry] of this.entries)
-			if (
-				!entry.dependency ||
-				dependencies.has(entry.dependency) ||
-				(entry.metadata?.dependency && dependencies.has(entry.metadata.dependency))
-			) {
-				const dependency = entry.metadata?.dependency;
-				if (dependency && !dependencies.has(dependency) && entry.type !== "alias") {
-					const bytes =
-						Buffer.byteLength(target) +
-						Buffer.byteLength(entry.realPath ?? "") +
-						Buffer.byteLength(dependency) * 2 +
-						64 +
-						(entry.metadata?.computation ? 32 : 0);
-					this.entries.set(target, {
-						...resourceMetadata(entry, dependency),
-						bytes,
-					});
-					this.capturedBytes -= entry.bytes - bytes;
-				} else {
-					this.entries.delete(target);
-					this.capturedBytes -= entry.bytes;
-					removed.push(target);
-				}
+		const candidates = new Set<string>();
+		const depIndex = this.ensureDepIndex();
+		for (const dep of ["", ...dependencies]) {
+			const targets = depIndex.get(dep);
+			if (targets) {
+				for (const target of targets) candidates.add(target);
+				depIndex.delete(dep);
 			}
+		}
+		for (const target of candidates) {
+			const entry = this.entries.get(target);
+			if (!entry) continue;
+			const dependency = entry.metadata?.dependency;
+			if (dependency && !dependencies.has(dependency) && entry.type !== "alias") {
+				const bytes =
+					Buffer.byteLength(target) +
+					Buffer.byteLength(entry.realPath ?? "") +
+					Buffer.byteLength(dependency) * 2 +
+					64 +
+					(entry.metadata?.computation ? 32 : 0);
+				const updated = { ...resourceMetadata(entry, dependency), bytes };
+				this.entries.set(target, updated);
+				this.capturedBytes -= entry.bytes - bytes;
+			} else {
+				this.entries.delete(target);
+				this.capturedBytes -= entry.bytes;
+				removed.push(target);
+			}
+		}
 		for (const entries of this.prepared?.bindings.values() ?? [])
 			for (const [key, cached] of entries) {
 				if (
@@ -970,6 +1001,7 @@ export class ResourceReadView {
 		if (bytes > this.remainingBytes) {
 			this.failure = resourceBudgetError("resource_snapshot_budget_exceeded", true);
 			this.entries.clear();
+			this.byDependency?.clear();
 			if (this.load) throw this.failure;
 			return false;
 		}
@@ -1023,7 +1055,9 @@ export class ResourceReadView {
 		this.capturedBytes += Math.min(0, additional);
 		if (retained.type === "file" && retained.content instanceof ChunkedContent)
 			this.retainContentPool(retained.content.pool);
-		this.entries.set(key, { ...retained, bytes });
+		const stored = { ...retained, bytes };
+		this.entries.set(key, stored);
+		this.indexEntryDeps(key, stored);
 	}
 	// Windows F_OK observes the final reparse point, including a dangling junction.
 	exists = async (target: string): Promise<boolean> =>
@@ -3513,8 +3547,8 @@ export function resourceInputIndex(tokens: readonly ResourceVersionToken[]) {
 		if (!dependencies.size) return [];
 		const removed = new Set(tokens.flatMap((token) => token.view?.invalidate(dependencies) ?? []));
 		if (removed.size)
-			for (const { view } of tokens)
-				for (const input of view?.resources ?? []) removed.delete(input.path);
+			for (const target of [...removed])
+				if (tokens.some(({ view }) => view?.hasResource(target))) removed.delete(target);
 		return [...removed];
 	};
 	// Keys and observations are retained by the token. Charge only the pair slots and directory index.

@@ -837,6 +837,46 @@ export function filterEvidenceTree(
 	if (!ownChanged && !childrenChanged) return root;
 	return createEvidenceNode(root.dir, nextOwn, Object.freeze(nextChildren), true);
 }
+/** Single-pass partition of an evidence tree into two disjoint trees (e.g. host vs workspace), emitting unplaced leaves via `onRest`. */
+export function partitionEvidenceTree(
+	root: EvidenceNode | undefined,
+	options: {
+		readonly classifySubtree: (node: EvidenceNode) => "left" | "right" | undefined;
+		readonly classifyLeaf: (dep: DynamicDependency) => "left" | "right" | "rest";
+		readonly onRest: (dep: DynamicDependency) => void;
+	},
+): { readonly left?: EvidenceNode; readonly right?: EvidenceNode } {
+	if (!root) return {};
+	const whole = options.classifySubtree(root);
+	if (whole === "left") return { left: root };
+	if (whole === "right") return { right: root };
+	const leftOwn: DynamicDependency[] = [];
+	const rightOwn: DynamicDependency[] = [];
+	for (const dep of root.own) {
+		const side = options.classifyLeaf(dep);
+		if (side === "left") leftOwn.push(dep);
+		else if (side === "right") rightOwn.push(dep);
+		else options.onRest(dep);
+	}
+	const leftChildren: EvidenceNode[] = [];
+	const rightChildren: EvidenceNode[] = [];
+	for (const child of root.children) {
+		const part = partitionEvidenceTree(child, options);
+		if (part.left) leftChildren.push(part.left);
+		if (part.right) rightChildren.push(part.right);
+	}
+	const left = leftOwn.length || leftChildren.length
+		? (leftOwn.length === root.own.length && leftChildren.length === root.children.length && leftChildren.every((c, i) => c === root.children[i])
+			? root
+			: createEvidenceNode(root.dir, Object.freeze(leftOwn), Object.freeze(leftChildren), true))
+		: undefined;
+	const right = rightOwn.length || rightChildren.length
+		? (rightOwn.length === root.own.length && rightChildren.length === root.children.length && rightChildren.every((c, i) => c === root.children[i])
+			? root
+			: createEvidenceNode(root.dir, Object.freeze(rightOwn), Object.freeze(rightChildren), true))
+		: undefined;
+	return { left, right };
+}
 export function serializedCertificateJson(certificate: ProcessProvenanceCertificate): string {
 	const { createdAt, dependencyCertificate, id, producer, prototype, result, strongKey, weakKey } = certificate;
 	return `{"createdAt":${stableStringify(createdAt)},"dependencyCertificate":${formatDependencyCertificateHeader(dependencyCertificate)},"id":${JSON.stringify(id)},"producer":${stableStringify(producer)},"prototype":${stableStringify(prototype)},"result":${stableStringify(result)},"strongKey":${JSON.stringify(strongKey)},"weakKey":${JSON.stringify(weakKey)}}`;

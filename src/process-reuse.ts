@@ -1080,9 +1080,13 @@ async function validateDependenciesInView(
 									recordValidatedProof(physicalPath, capturedProof);
 								}
 								break;
-							case "symlink":
-								result = await captureSymlinkDependency(physicalPath, expected.path, view, onStat);
+							case "symlink": {
+								const { info, link: target } = await captureFilesystemEntry(physicalPath, undefined, view);
+								if (target === undefined) throw new Error("not_symlink");
+								onStat?.(physicalPath, info, false);
+								result = { kind: "symlink", path: expected.path, target, targetDigest: sha256Digest(target) };
 								break;
+							}
 							case "metadata":
 								result = await captureMetadataDependency(
 									physicalPath, expected.path, expected.followSymlinks,
@@ -1463,24 +1467,6 @@ export async function captureAbsenceDependency(
 		};
 	});
 }
-export async function captureSymlinkDependency(
-	physicalPath: string,
-	logicalPath: string,
-	view?: FilesystemReadView,
-	onStat?: (physicalPath: string, stat: BigIntStats, follow?: boolean, resolvedPath?: string) => void,
-): Promise<DependencyOf<"symlink">> {
-	return withFilesystemReadView(view, async (view) => {
-		const { info, link: target } = await captureFilesystemEntry(physicalPath, undefined, view);
-		if (target === undefined) throw new Error("not_symlink");
-		onStat?.(physicalPath, info, false);
-		return {
-			kind: "symlink",
-			path: logicalPath,
-			target,
-			targetDigest: sha256Digest(target),
-		};
-	});
-}
 export interface ReplayObservationContract {
 	readonly sink: "buffered" | "pipe" | "tty" | "interactive";
 	readonly orderedJournal: boolean;
@@ -1812,6 +1798,7 @@ export class ProcessReusePlanner {
 interface ProcessInputView {
 	readonly root: string;
 	readonly baseline?: object;
+	readonly liveOriginal?: ReadonlyMap<string, BigIntStats>;
 	readonly modified: (target: string) => boolean;
 }
 export interface ProcessWait {

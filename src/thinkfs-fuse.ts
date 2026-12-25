@@ -999,9 +999,12 @@ export class ThinkfsStoreManager {
 		}
 	}
 	private async removeBranch(store: ManagedThinkfsStore, name: string, treeRoot?: string): Promise<void> {
+		// Release any idle detached mount tree fd before removing/unmounting the branch.
+		if (treeRoot) invalidateSharedFilesystemReadView();
 		// Removing a sandbox directly avoids persisting its dirty head into later generations.
 		await execThinkfsText(store.binary, thinkfsStoreArgs(store, "branch", "rm", name)).catch(() => {});
 		if (!treeRoot) return;
+		invalidateSharedFilesystemReadView();
 		await unmountThinkfsPath(treeRoot, store.fusermountBinary).catch(() => {});
 		if (!(await waitForThinkfsMount(treeRoot, false, speculativeConfig().filesystem.overlayReadyMs)))
 			throw new Error(`ThinkFS mount remained active at ${treeRoot}`);

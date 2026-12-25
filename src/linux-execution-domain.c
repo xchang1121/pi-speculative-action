@@ -1,6 +1,14 @@
 #define _GNU_SOURCE
 #include "linux-execution-domain.h"
 
+#ifndef PI_DOMAIN_CHANGE_LOG
+#define PI_DOMAIN_CHANGE_LOG 32768
+#endif
+#define PI_DOMAIN_DELTA 21U
+struct pi_change_log_entry {
+  unsigned long long seq_start, type, first, second, seq_end;
+};
+
 #define PI_ENTRY_OPERATIONS(X) X(mkdir) X(mknod) X(rmdir) X(unlink) X(symlink)
 #define PI_INODE_ENTRY_OPERATIONS(X) X(create) X(mkdir) X(mknod) X(symlink) X(unlink) X(rmdir)
 #define PI_INODE_OPERATIONS(X) X(setattr) X(setxattr) X(removexattr) X(set_acl) X(remove_acl)
@@ -257,6 +265,13 @@ struct {
   __type(key, __u32);
   __type(value, struct pi_version_clock);
 } clock SEC(".maps");
+struct {
+  __uint(type, BPF_MAP_TYPE_ARRAY);
+  __uint(map_flags, BPF_F_MMAPABLE);
+  __uint(max_entries, PI_DOMAIN_CHANGE_LOG);
+  __type(key, __u32);
+  __type(value, struct pi_change_log_entry);
+} change_log SEC(".maps");
 
 struct {
   __uint(type, BPF_MAP_TYPE_ARRAY);
@@ -1808,6 +1823,16 @@ static struct pi_version_clock *version_clock(void) {
   __u32 zero = 0;
   return bpf_map_lookup_elem(&clock, &zero);
 }
+static __always_inline void log_version_change(__u64 version, struct pi_domain_record key) {
+  __u32 idx = (__u32)(version & (PI_DOMAIN_CHANGE_LOG - 1));
+  struct pi_change_log_entry *slot = bpf_map_lookup_elem(&change_log, &idx);
+  if (!slot) return;
+  __sync_lock_test_and_set(&slot->seq_start, version);
+  slot->type = key.type;
+  slot->first = key.first;
+  slot->second = key.second;
+  __sync_lock_test_and_set(&slot->seq_end, version);
+}
 static void advance(__u64 *value, __u64 next, struct pi_version_clock *clock) {
   __u64 previous = *value;
   for (unsigned attempt = 0; attempt < PI_DOMAIN_UPDATE_ATTEMPTS; attempt++) {
@@ -1956,6 +1981,7 @@ static __always_inline int changed(struct pi_domain_record key, unsigned uncerta
     advance(&object->non_atime_version, next, clock);
   if (binding)
     advance(&object->binding, next, clock);
+  log_version_change(next, key);
   return 0;
 }
 
@@ -2389,7 +2415,8 @@ int namespace_change(struct bpf_raw_tracepoint_args *context) {
   pending->mount_key = key;
   __sync_fetch_and_add(&object->active, 1);
   __sync_fetch_and_add(&clock->active, 1);
-  __sync_fetch_and_add(&clock->version, 1);
+  __u64 next = __sync_fetch_and_add(&clock->version, 1) + 1;
+  log_version_change(next, key);
   return 0;
 }
 SEC("fexit/user_path_at") int resolved_mount_path(unsigned long long *args) {
@@ -2414,7 +2441,8 @@ static long complete_object_slot(unsigned long index, struct complete_ctx *ctx) 
   struct pending_write *pending = ctx->pending;
   if (!pending->objects[index].second)
     return 0;
-  struct pi_object_version *object = stored_version(pending->objects[index]);
+  struct pi_domain_record completed_key = pending->objects[index];
+  struct pi_object_version *object = stored_version(completed_key);
   if (object) {
     if (ctx->asynchronous && !(pending->slot_flags[index] & PI_SLOT_ASYNC_ONLY)) {
       ctx->remaining++;
@@ -2428,6 +2456,7 @@ static long complete_object_slot(unsigned long index, struct complete_ctx *ctx) 
       advance(&object->binding, next, ctx->clock);
       __sync_fetch_and_sub(&object->binding_active, 1);
     }
+    log_version_change(next, completed_key);
     __sync_fetch_and_sub(&object->active, 1);
     __sync_fetch_and_sub(&ctx->clock->active, 1);
     pending->objects[index] = (struct pi_domain_record){};
@@ -2450,6 +2479,7 @@ static void completed(int asynchronous, long result) {
           advance(&object->version, next, clock);
           advance(&object->non_atime_version, next, clock);
         }
+        log_version_change(next, pending->mount_key);
         __sync_fetch_and_sub(&object->active, 1);
         __sync_fetch_and_sub(&clock->active, 1);
       } else
@@ -2666,6 +2696,9 @@ static int read_version(struct pi_domain_record key, struct pi_object_version *o
   return 0;
 }
 static int clock_map = -1;
+static int change_log_map = -1;
+static const struct pi_change_log_entry *change_log_view = NULL;
+static size_t change_log_bytes = 0;
 static int metadata_call_map = -1;
 static int stat_projection_map = -1;
 static int dev_projection_map = -1;
@@ -4465,7 +4498,8 @@ static int respond(struct pi_domain_packet *message, const struct ucred *peer, p
     message->count = 0;
     return 0;
   }
-  if (message->operation == PI_DOMAIN_VERSION || message->operation == PI_DOMAIN_CHANGES) {
+  if (message->operation == PI_DOMAIN_VERSION || message->operation == PI_DOMAIN_CHANGES ||
+      message->operation == PI_DOMAIN_DELTA) {
     for (unsigned index = 0; index < state.ancestor_count; index++) {
       struct pi_domain_inode ancestor = state.ancestors[index];
       struct pi_object_version observed;
@@ -4515,24 +4549,30 @@ static int respond(struct pi_domain_packet *message, const struct ucred *peer, p
         continue;
       }
       struct pi_domain_record key = {1, kdev, ino};
+      unsigned obj_changed = 0, obj_non_atime = 0, obj_unstable = 0;
       for (unsigned mount = 0; mount < 2; mount++) {
         struct pi_object_version object = {0};
         if (mount)
           key.type = (state.mount_namespace << 32) | 3;
         if (read_version(key, &object))
           return errno;
-        if (((flags & PI_CHANGE_QUERY_VERSION) &&
-             (object.version > since || object.active || (object.uncertain & ~(4U | 16U | 32U)))) ||
-            ((flags & PI_CHANGE_QUERY_NON_ATIME) &&
-             (object.non_atime_version > since || object.active || (object.uncertain & ~(4U | 16U | 32U)))) ||
-            ((flags & PI_CHANGE_QUERY_BINDING) &&
-             (object.binding > since || object.binding_active || (object.uncertain & ~(4U | 16U | 32U)))))
-          message->values[index + 2] |=
-              1 | ((((flags & (PI_CHANGE_QUERY_VERSION | PI_CHANGE_QUERY_NON_ATIME)) && object.active) ||
-                    object.binding_active || object.uncertain || object.binding > since)
-                       ? 2
-                       : 0);
+        unsigned bad_uncertain = (object.uncertain & ~(4U | 16U | 32U)) != 0;
+        if (((flags & PI_CHANGE_QUERY_VERSION) && (object.version > since || object.active || bad_uncertain)) ||
+            ((flags & PI_CHANGE_QUERY_NON_ATIME) && (object.non_atime_version > since || object.active || bad_uncertain)) ||
+            ((flags & PI_CHANGE_QUERY_BINDING) && (object.binding > since || object.binding_active || bad_uncertain))) {
+          obj_changed = 1;
+          if ((((flags & (PI_CHANGE_QUERY_VERSION | PI_CHANGE_QUERY_NON_ATIME)) && object.active) ||
+               object.binding_active || object.uncertain || object.binding > since))
+            obj_unstable = 1;
+        }
+        if (object.non_atime_version > since || object.binding > since ||
+            object.active || object.binding_active || bad_uncertain)
+          obj_non_atime = 1;
       }
+      if (obj_changed)
+        message->values[index + 2] =
+            1ULL | (obj_unstable ? 2ULL : 0ULL) |
+            (((flags & PI_CHANGE_QUERY_VERSION) && !obj_non_atime) ? 4ULL : 0ULL);
     }
     struct pi_domain_record key = {2, 0, state.mount_namespace};
     struct pi_object_version mount = {0};
@@ -4546,6 +4586,81 @@ static int respond(struct pi_domain_packet *message, const struct ucred *peer, p
     if (clock.lost || state.uncertain)
       return EAGAIN;
     message->values[0] = version;
+    return 0;
+  }
+  if (message->operation == PI_DOMAIN_DELTA) {
+    if (!state.root_count || message->count != 1)
+      return EINVAL;
+    if (state.uncertain || clock.lost)
+      return EAGAIN;
+    if (!change_log_view)
+      return ERANGE;
+    uint64_t since = message->values[0], end_version = clock.version;
+    if (end_version < since || end_version - since > PI_DOMAIN_CHANGE_LOG - 64)
+      return ERANGE;
+    enum { PI_DELTA_HASH_SIZE = 2048 };
+    unsigned max_unique = (PI_DOMAIN_VALUES - 2) / 2;
+    if (max_unique > PI_DELTA_HASH_SIZE / 2) max_unique = PI_DELTA_HASH_SIZE / 2;
+    unsigned short seen[PI_DELTA_HASH_SIZE] = {0};
+    unsigned unique = 0;
+    int memfd_changed = 0;
+    for (uint64_t v = since + 1; v <= end_version; v++) {
+      const struct pi_change_log_entry *slot = &change_log_view[v & (PI_DOMAIN_CHANGE_LOG - 1)];
+      uint64_t s_end = __atomic_load_n(&slot->seq_end, __ATOMIC_ACQUIRE);
+      for (unsigned spin = 0; s_end < v && spin < 256; spin++) {
+#if defined(__x86_64__) || defined(__i386__)
+        __builtin_ia32_pause();
+#endif
+        s_end = __atomic_load_n(&slot->seq_end, __ATOMIC_ACQUIRE);
+      }
+      if (s_end != v) return ERANGE;
+      uint64_t type = __atomic_load_n(&slot->type, __ATOMIC_RELAXED);
+      uint64_t first = __atomic_load_n(&slot->first, __ATOMIC_RELAXED);
+      uint64_t second = __atomic_load_n(&slot->second, __ATOMIC_RELAXED);
+      __atomic_thread_fence(__ATOMIC_ACQUIRE);
+      if (__atomic_load_n(&slot->seq_start, __ATOMIC_RELAXED) != v) return ERANGE;
+      if (type == 0) {
+        if (first >= PI_DOMAIN_RECORDS && first < 2 * PI_DOMAIN_RECORDS) { memfd_changed = 1; continue; }
+        return ERANGE;
+      }
+      if (type == 2ULL) {
+        if (second != state.mount_namespace) continue;
+        return EAGAIN;
+      }
+      if ((type & 0xfULL) == 3ULL) {
+        if ((type >> 32) != state.mount_namespace) continue;
+      } else if (type != 1ULL && (type & 0xfULL) != 4ULL) {
+        return ERANGE;
+      }
+      uint64_t udev = (uint64_t)makedev((unsigned)(first >> 20), (unsigned)(first & 0xfffffU));
+      uint64_t h = (udev * 0x9e3779b97f4a7c15ULL) ^ (second * 0xbf58476d1ce4e5b9ULL);
+      unsigned idx = (unsigned)((h ^ (h >> 32)) & (PI_DELTA_HASH_SIZE - 1));
+      int found = 0;
+      while (seen[idx]) {
+        unsigned e = (unsigned)seen[idx] - 1;
+        if (message->values[2 + e * 2] == udev && message->values[2 + e * 2 + 1] == second) { found = 1; break; }
+        idx = (idx + 1) & (PI_DELTA_HASH_SIZE - 1);
+      }
+      if (!found) {
+        if (unique >= max_unique) return ERANGE;
+        message->values[2 + unique * 2] = udev;
+        message->values[2 + unique * 2 + 1] = second;
+        seen[idx] = (unsigned short)(unique + 1);
+        unique++;
+      }
+    }
+    struct pi_domain_record mkey = {2, 0, state.mount_namespace};
+    struct pi_object_version mount = {0};
+    if (read_version(mkey, &mount)) return errno;
+    if (mount.version > since || mount.active || mount.uncertain) return EAGAIN;
+    if (bpf_map_lookup_elem(clock_map, &zero, &clock) || bpf_map_lookup_elem(domain_map, &group->id, &state))
+      return errno;
+    if (clock.lost || state.uncertain) return EAGAIN;
+    uint64_t memfd_udev = memfd_changed ? (uint64_t)makedev((unsigned)(memfd_device >> 20), (unsigned)(memfd_device & 0xfffffU)) : 0;
+    if (memfd_changed && !memfd_udev) return ERANGE;
+    message->values[0] = end_version;
+    message->values[1] = memfd_udev;
+    message->count = 2 + unique * 2;
     return 0;
   }
   return EINVAL;
@@ -4622,6 +4737,15 @@ int main(int argc, char **argv) {
   overflow_map = bpf_object__find_map_fd_by_name(object, "overflow_versions");
   entry_version_map = bpf_object__find_map_fd_by_name(object, "entry_versions");
   clock_map = bpf_object__find_map_fd_by_name(object, "clock");
+  change_log_map = bpf_object__find_map_fd_by_name(object, "change_log");
+  if (change_log_map >= 0) {
+    size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    size_t raw = (size_t)PI_DOMAIN_CHANGE_LOG * sizeof(struct pi_change_log_entry);
+    change_log_bytes = page ? ((raw + page - 1) / page) * page : raw;
+    void *mapped = mmap(NULL, change_log_bytes, PROT_READ, MAP_SHARED, change_log_map, 0);
+    if (mapped != MAP_FAILED) change_log_view = (const struct pi_change_log_entry *)mapped;
+    else change_log_bytes = 0;
+  }
   /* Anonymous CAS images can outnumber all named inputs in one search. Identify
    * their superblock once and track their writes in a disjoint bounded history. */
   int probe = memfd_create("pi-domain-device", MFD_CLOEXEC);
@@ -4848,6 +4972,11 @@ done:
   while (link_count)
     bpf_link__destroy(links[--link_count]);
   ring_buffer__free(events);
+  if (change_log_view && change_log_bytes) {
+    munmap((void *)change_log_view, change_log_bytes);
+    change_log_view = NULL;
+    change_log_bytes = 0;
+  }
   bpf_object__close(object);
   if (application < 0 && !stopped) {
     fprintf(stderr, "pi-speculative-domain: execution domain unavailable (exit=%d), running without PI_SPEC_DOMAIN_SOCKET\n", result);

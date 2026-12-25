@@ -34,7 +34,6 @@ import {
 	sameFilesystemIdentity,
 	settledFilesystemStat,
 	withFilesystemReadView,
-	withRetainedFilesystemReadView,
 } from "./filesystem-evidence.ts";
 import { containsFilesystemPath, estimateStructuredBytes, relativeFilesystemPath, resourceBudgetError } from "./primitives.ts";
 import {
@@ -438,10 +437,9 @@ export async function evaluateResourceQuery<Output>(
 	const inputSource = publish && Object.freeze({});
 	const discardSealed = () => TimelineInterval.outside(() => sealedLeases.dispose());
 	try {
-		const result = await withRetainedFilesystemReadView(() =>
-			withFilesystemReadView(
-				undefined,
-				async (fsView) => {
+		const result = await withFilesystemReadView(
+			undefined,
+			async (fsView) => {
 				const queryLeases = new LeaseScope();
 				const ownedLeases = new LeaseScope();
 				const recover = session?.reader(root, signal, (token) => {
@@ -742,7 +740,7 @@ export async function evaluateResourceQuery<Output>(
 				}
 			},
 			discardSealed,
-		));
+		);
 		if (result && (!transfer || !result.versions.length || transfer(result.versions))) {
 			sealedLeases.move();
 		}
@@ -762,15 +760,13 @@ export async function createCommittedResourceInputs(
 		readonly inputsOnly: true;
 	}
 > {
-	return withRetainedFilesystemReadView(async () => {
-		const version = await captureResourceVersion(undefined, root, PI_ACTION_SEMANTICS, maxBytes, inputs);
-		try {
-			return resourceSnapshotBranch({ inputsOnly: true }, [version], action, PI_ACTION_SEMANTICS);
-		} catch (error) {
-			await version.release();
-			throw error;
-		}
-	});
+	const version = await captureResourceVersion(undefined, root, PI_ACTION_SEMANTICS, maxBytes, inputs);
+	try {
+		return resourceSnapshotBranch({ inputsOnly: true }, [version], action, PI_ACTION_SEMANTICS);
+	} catch (error) {
+		await version.release();
+		throw error;
+	}
 }
 export function resourceSnapshotBranch<Outcome extends WorldOutput<ToolSettlement>>(
 	outcome: Outcome,

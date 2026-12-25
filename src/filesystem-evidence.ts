@@ -1,4 +1,3 @@
-import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
 import {
 	closeSync,
@@ -461,6 +460,9 @@ export class FilesystemReadView {
 		if (this.descriptor === "closed") throw new Error("read-only filesystem view is closed");
 		return new FilesystemReadView(this.descriptor, this.mounts, this.reader, true);
 	}
+	get mountInfo(): string {
+		return this.mounts;
+	}
 	private get ambient(): boolean {
 		if (this.descriptor === "closed") throw new Error("read-only filesystem view is closed");
 		return this.descriptor === "ambient";
@@ -714,10 +716,13 @@ export class FilesystemReadView {
 		if (mountTopologyChanged(this.mounts, current, targets ?? this.observed, targets !== undefined))
 			throw new Error("filesystem mount topology changed during capture");
 	}
-	async close(): Promise<void> {
+	closeNow(): void {
 		const descriptor = this.descriptor;
 		this.descriptor = "closed";
 		if (!this.borrowed && typeof descriptor === "number") closeSync(descriptor);
+	}
+	async close(): Promise<void> {
+		this.closeNow();
 	}
 	[Symbol.asyncDispose](): Promise<void> {
 		return this.close();
@@ -873,80 +878,69 @@ function filesystemReadError(message: string, error: number): NodeJS.ErrnoExcept
 	return Object.assign(new Error(`${message}: ${code}`), { code });
 }
 export const openFilesystemReadView = () => FilesystemReadView.open();
-let sharedReadView:
-	| {
-			view: Promise<FilesystemReadView>;
-			references: number;
-	  }
-	| undefined;
-/** Force subsequent shared captures to clone a fresh detached mount tree after local mount/unmount transitions. */
+interface SharedReadViewEntry {
+	view: Promise<FilesystemReadView>;
+	resolved?: FilesystemReadView;
+	references: number;
+	retired?: boolean;
+}
+let sharedReadView: SharedReadViewEntry | undefined;
+let sharedReadViewExitHook = false;
+function closeSharedReadView(entry: SharedReadViewEntry): void {
+	if (entry.resolved) entry.resolved.closeNow();
+	else void entry.view.then((view) => view.closeNow(), () => {});
+}
+/** Release any cached detached mount tree synchronously when idle, or on last borrower exit. */
 export function invalidateSharedFilesystemReadView(): void {
+	const current = sharedReadView;
+	if (!current) return;
 	sharedReadView = undefined;
+	current.retired = true;
+	if (current.references === 0) closeSharedReadView(current);
 }
-const scopedReadView = new AsyncLocalStorage<{
-	held?: typeof sharedReadView;
-	closed?: boolean;
-}>();
-/** Keep one detached mount tree warm across sequential captures inside one execution scope; each capture still verifies mount topology. */
-export async function withRetainedFilesystemReadView<T>(work: () => Promise<T>): Promise<T> {
-	const existing = scopedReadView.getStore();
-	if (existing && !existing.closed) return work();
-	const holder: { held?: typeof sharedReadView; closed?: boolean } = {};
-	try {
-		return await scopedReadView.run(holder, work);
-	} finally {
-		holder.closed = true;
-		const held = holder.held;
-		if (held) {
-			holder.held = undefined;
-			if (!--held.references) {
-				if (sharedReadView === held) sharedReadView = undefined;
-				await held.view.then(
-					(view) => view.close(),
-					() => {},
-				);
-			}
-		}
-	}
-}
-/** Overlapping captures share a mount tree, each retaining its own reads and topology verification. */
+/** Sequential and overlapping captures share one detached mount tree until mount topology changes. */
 export async function withFilesystemReadView<T>(
 	view: FilesystemReadView | undefined,
 	capture: (view: FilesystemReadView) => Promise<T>,
 	discard?: (result: T) => Promise<unknown>,
 ): Promise<T> {
 	if (view) return capture(view);
-	const shared = (sharedReadView ??= {
-		view: openFilesystemReadView(),
-		references: 0,
-	});
+	if (sharedReadView?.resolved) {
+		const mounts = sharedReadView.resolved.mountInfo;
+		if (mounts && readFileSync("/proc/self/mountinfo", "utf8") !== mounts) invalidateSharedFilesystemReadView();
+	}
+	if (!sharedReadViewExitHook) {
+		sharedReadViewExitHook = true;
+		process.once("beforeExit", invalidateSharedFilesystemReadView);
+	}
+	const shared = (sharedReadView ??= (() => {
+		const entry: SharedReadViewEntry = {
+			view: openFilesystemReadView().then(
+				(opened) => {
+					entry.resolved = opened;
+					if (entry.retired && entry.references === 0) opened.closeNow();
+					return opened;
+				},
+				(error) => {
+					if (sharedReadView === entry) sharedReadView = undefined;
+					entry.retired = true;
+					throw error;
+				},
+			),
+			references: 0,
+		};
+		return entry;
+	})());
 	shared.references++;
 	try {
 		const owned = await shared.view;
-		const scope = scopedReadView.getStore();
-		if (scope && !scope.closed && sharedReadView === shared && scope.held !== shared) {
-			const previous = scope.held;
-			shared.references++;
-			scope.held = shared;
-			if (previous && !--previous.references) {
-				if (sharedReadView === previous) sharedReadView = undefined;
-				await previous.view.then(
-					(view) => view.close(),
-					() => {},
-				);
-			}
-		}
 		const callerView = owned.forkScope();
 		const result = await capture(callerView);
 		try {
 			await callerView.verify();
 			return result;
 		} catch (error) {
-			const activeScope = scopedReadView.getStore();
-			if (activeScope?.held === shared) {
-				activeScope.held = undefined;
-				shared.references--;
-			}
+			if (sharedReadView === shared) invalidateSharedFilesystemReadView();
 			try {
 				await discard?.(result);
 			} finally {
@@ -954,13 +948,7 @@ export async function withFilesystemReadView<T>(
 			}
 		}
 	} finally {
-		if (!--shared.references) {
-			if (sharedReadView === shared) sharedReadView = undefined;
-			await shared.view.then(
-				(view) => view.close(),
-				() => {},
-			);
-		}
+		if (!--shared.references && (shared.retired || sharedReadView !== shared)) closeSharedReadView(shared);
 	}
 }
 /** Bound independent filesystem work and drain every admitted operation before propagating failure. */

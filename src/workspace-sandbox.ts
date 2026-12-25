@@ -111,7 +111,6 @@ import {
 	settleFilesystem,
 	sharedWalk,
 	withFilesystemReadView,
-	withRetainedFilesystemReadView,
 } from "./filesystem-evidence.ts";
 import type { LinuxOverlayfsMount, LinuxOverlayfsOptions } from "./linux-overlayfs.ts";
 import { LinuxOverlayfsCapabilityRegistry, mountLinuxOverlayfs } from "./linux-overlayfs.ts";
@@ -4255,39 +4254,31 @@ export class WorkspaceSandboxService {
 				options,
 				async (workspace) => {
 					options.signal?.throwIfAborted();
-					const capturePre = () => captureSandboxStructure(workspace, true, options.signal);
 					const before = options.tracksChanges
 						? undefined
 						: parent
-							? resolvedDriver.driver === "in_memory"
-								? await withRetainedFilesystemReadView(capturePre)
-								: await capturePre()
+							? await captureSandboxStructure(workspace, true, options.signal)
 							: workspace.initialStructure;
 					options.signal?.throwIfAborted();
 					const result = await options.execute(workspace);
 					options.signal?.throwIfAborted();
-					const finalizeCapture = async () => {
-						if (options.tracksChanges && !("output" in result)) {
-							throw new Error("self-tracked workspace execution omitted captured changes");
-						}
-						const captured =
-							"output" in result
-								? result
-								: {
-										output: result,
-										changes: await captureWorkspaceChanges(workspace, before!),
-									};
-						const changes = ownSandboxChanges(captured.changes);
-						return (capturedSnapshot = {
-							output: captured.output,
-							changes,
-							executionMetrics: { ...options.executionMetrics?.() },
-							dispose: retainPools(changeVersions.get(changes)!.pools),
-						});
-					};
-					return resolvedDriver.driver === "in_memory"
-						? withRetainedFilesystemReadView(finalizeCapture)
-						: finalizeCapture();
+					if (options.tracksChanges && !("output" in result)) {
+						throw new Error("self-tracked workspace execution omitted captured changes");
+					}
+					const captured =
+						"output" in result
+							? result
+							: {
+									output: result,
+									changes: await captureWorkspaceChanges(workspace, before!),
+								};
+					const changes = ownSandboxChanges(captured.changes);
+					return (capturedSnapshot = {
+						output: captured.output,
+						changes,
+						executionMetrics: { ...options.executionMetrics?.() },
+						dispose: retainPools(changeVersions.get(changes)!.pools),
+					});
 				},
 				parent,
 			);

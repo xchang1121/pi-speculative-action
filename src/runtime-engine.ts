@@ -21,7 +21,6 @@ import {
 	isPoisonedEffectCommit,
 	validateWorldBranch,
 } from "./execution-world.ts";
-import { withRetainedFilesystemReadView } from "./filesystem-evidence.ts";
 import { withPriorityIO } from "./resource-version.ts";
 import type {
 	ExecutionCall,
@@ -1192,7 +1191,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					}
 					return { output, view };
 				};
-				const adopted = delivery ? await withRetainedFilesystemReadView(adoptMatched) : await adoptMatched();
+				const adopted = await adoptMatched();
 				if (!adopted) continue;
 				const { output, view } = adopted;
 				if (delivery && !view.validate) await this.hooks.observed?.(call, key, execution.output).catch(() => {});

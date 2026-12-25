@@ -82,6 +82,7 @@ const PI_DOMAIN_OVERLAY_MOUNT = 15;
 const PI_DOMAIN_OVERLAY_UMOUNT = 16;
 const PI_DOMAIN_PRIORITY = 17;
 const PI_DOMAIN_NOTIFY = 20;
+const PI_DOMAIN_DELTA = 21;
 export interface KernelOverlayControl {
 	mount(lowerRoot: string, upperRoot: string, workRoot: string, mergedRoot: string): bigint;
 	umount(id: bigint): void;
@@ -227,6 +228,10 @@ export async function executionDomainCollector(binary: string) {
 				string,
 				{ readonly dev: bigint; readonly ino: bigint; version: bigint; blocks?: bigint; blksize?: bigint }
 			>();
+			let cleanAt: bigint | undefined;
+			const verifiedClean = new Map<string, number>();
+			const verifiedDevs = new Set<bigint>();
+			const resetVerifiedClean = () => { cleanAt = undefined; verifiedClean.clear(); verifiedDevs.clear(); };
 			const queryVersion = () => {
 				if (phase !== "watching") return;
 				const answer = request(6, id);
@@ -242,6 +247,7 @@ export async function executionDomainCollector(binary: string) {
 				if (phase !== "watching") return;
 				const objects = new Set<string>();
 				const unstable = new Set<string>();
+				const pureAtime = new Set<string>();
 				let version: bigint | undefined;
 				try {
 					for (let start = 0; start < Math.max(1, inputs.length); start += changeBatch) {
@@ -278,12 +284,79 @@ export async function executionDomainCollector(binary: string) {
 									: `${input.dev}:${input.ino}`;
 							if (flags & 1n) objects.add(key);
 							if (flags & 2n) unstable.add(key);
+							if (flags & 4n) pureAtime.add(key);
 						}
 					}
-					return { version: version!, objects, unstable };
+					return { version: version!, objects, unstable, pureAtime };
 				} catch {
 					return;
 				}
+			};
+			const queryDelta = (since: bigint) => {
+				if (failure?.startsWith("seal_admit:")) failure = undefined;
+				if (phase !== "watching") return;
+				try {
+					const answer = request(PI_DOMAIN_DELTA, id, [since]);
+					const count = answer.readUInt32LE(4);
+					if (count < 2 || (count - 2) % 2 !== 0) return;
+					const version = answer.readBigUInt64LE(16);
+					const memfdDev = answer.readBigUInt64LE(24) || undefined;
+					const objects = new Map<string, readonly [bigint, bigint]>();
+					for (let index = 2; index < count; index += 2) {
+						const dev = answer.readBigUInt64LE(16 + index * 8);
+						const ino = answer.readBigUInt64LE(16 + (index + 1) * 8);
+						objects.set(`${dev}:${ino}`, [dev, ino]);
+					}
+					return { version, objects, memfdDev };
+				} catch {
+					return;
+				}
+			};
+			const recordClean = (inputs: readonly DomainChangeQuery[], checked: NonNullable<ReturnType<typeof queryChanges>>) => {
+				if (cleanAt === undefined) cleanAt = checked.version;
+				if (checked.version < cleanAt) return;
+				for (const input of inputs) {
+					if (input.entryName !== undefined) continue;
+					const key = `${input.dev}:${input.ino}`;
+					if (checked.objects.has(key) || checked.unstable.has(key)) verifiedClean.delete(key);
+					else {
+						verifiedClean.set(key, (verifiedClean.get(key) ?? 0) | (input.contents === false ? 1 : 3));
+						verifiedDevs.add(input.dev);
+					}
+				}
+			};
+			const queryUnchanged = (since: bigint, inputs: readonly DomainChangeQuery[]) => {
+				const delta = queryDelta(since);
+				if (!delta || (delta.memfdDev && inputs.some((input) => input.dev === delta.memfdDev))) {
+					const full = queryChanges(since, inputs);
+					if (full) {
+						if (cleanAt !== undefined && cleanAt < full.version) {
+							const step = queryDelta(cleanAt);
+							if (!step || (step.memfdDev && verifiedDevs.has(step.memfdDev))) resetVerifiedClean();
+							else { for (const key of step.objects.keys()) verifiedClean.delete(key); cleanAt = step.version; }
+						}
+						recordClean(inputs, full);
+					}
+					return full;
+				}
+				if (cleanAt === undefined) cleanAt = delta.version;
+				else if (cleanAt < delta.version) {
+					const step = queryDelta(cleanAt);
+					if (!step || (step.memfdDev && verifiedDevs.has(step.memfdDev))) resetVerifiedClean();
+					else { for (const key of step.objects.keys()) verifiedClean.delete(key); cleanAt = step.version; }
+				}
+				const suspect: DomainChangeQuery[] = [];
+				for (const input of inputs) {
+					if (input.entryName !== undefined) { suspect.push(input); continue; }
+					const key = `${input.dev}:${input.ino}`;
+					const need = input.contents === false ? 1 : 2;
+					if (delta.objects.has(key) || ((verifiedClean.get(key) ?? 0) & need) !== need) suspect.push(input);
+				}
+				if (!suspect.length)
+					return { version: delta.version, objects: new Set<string>(), unstable: new Set<string>(), pureAtime: new Set<string>() };
+				const checked = queryChanges(since, suspect);
+				if (checked) recordClean(suspect, checked);
+				return checked;
 			};
 			return {
 				get closed() {
@@ -341,6 +414,7 @@ export async function executionDomainCollector(binary: string) {
 				watch: (roots: readonly string[]) => {
 					if (phase === "closed") return "execution record owner is closed";
 					admittedObjects.clear();
+					resetVerifiedClean();
 					try {
 						request(5, id, Buffer.from(`${roots.join("\0")}\0`));
 						phase = "watching";
@@ -379,18 +453,21 @@ export async function executionDomainCollector(binary: string) {
 						}
 					}
 					if (cached.length) {
-						const checked = queryChanges(
+						const checked = queryUnchanged(
 							minVersion!,
 							cached.map(({ info }) => ({ dev: info.dev, ino: info.ino, contents: true, atime: false })),
 						);
 						if (!checked) {
 							admittedObjects.clear();
 							for (const { info } of cached) fresh.push(info);
-						} else if (checked.objects.size || checked.unstable.size) {
+						} else {
 							for (const { key, info } of cached) {
 								if (checked.objects.has(key) || checked.unstable.has(key)) {
 									admittedObjects.delete(key);
 									fresh.push(info);
+								} else {
+									const rec = admittedObjects.get(key);
+									if (rec && rec.version < checked.version) rec.version = checked.version;
 								}
 							}
 						}
@@ -446,7 +523,8 @@ export async function executionDomainCollector(binary: string) {
 					}
 				},
 				version: queryVersion,
-				changes: queryChanges,
+				changes: queryUnchanged,
+				delta: queryDelta,
 				kill: (): { readonly ok: boolean; readonly populated?: number } => {
 					if (phase === "closed") return { ok: true, populated: 0 };
 					try {
@@ -491,6 +569,7 @@ export async function executionDomainCollector(binary: string) {
 					if (phase === "closed") return;
 					phase = "closed";
 					admittedObjects.clear();
+					resetVerifiedClean();
 					traceListeners.clear();
 					populatedZeroListeners.clear();
 					if (notifySocket) {
@@ -619,12 +698,66 @@ export function bindExecutionDomainProof(
 			changes(since: bigint, inputs: readonly DomainChangeQuery[]) {
 				return domain.closed ? undefined : domain.changes(since, inputs);
 			},
-			isPureAtimeChange(dev: bigint, ino: bigint, sinceOverride = since): boolean {
-				if (domain.closed || sinceOverride === undefined) return false;
-				const withAtime = domain.changes(sinceOverride, [{ dev, ino, contents: true, atime: true }]);
-				if (!withAtime || (!withAtime.objects.size && !withAtime.unstable.size)) return false;
-				const withoutAtime = domain.changes(sinceOverride, [{ dev, ino, contents: true, atime: false }]);
-				return Boolean(withoutAtime && !withoutAtime.objects.size && !withoutAtime.unstable.size);
+			pureAtime(sinceOverride = since) {
+				const empty = { empty: true, needsPrefetch: false, has: (_dev: bigint, _ino: bigint) => false, prefetch: (_items: Iterable<{ readonly dev: bigint; readonly ino: bigint }>) => {} };
+				if (domain.closed || sinceOverride === undefined) return empty;
+				const delta = domain.delta(sinceOverride);
+				if (delta) {
+					const set = delta.objects.size
+						? domain.changes(sinceOverride, [...delta.objects.values()].map(([dev, ino]) => ({ dev, ino, contents: true, atime: true })))?.pureAtime
+						: new Set<string>();
+					if (!set) return empty;
+					if (!set.size && !delta.memfdDev) return empty;
+					const memfdCache = delta.memfdDev ? new Map<string, boolean>() : undefined;
+					return {
+						empty: !set.size,
+						needsPrefetch: false,
+						prefetch: () => {},
+						has: (dev: bigint, ino: bigint) => {
+							const key = `${dev}:${ino}`;
+							if (delta.memfdDev && dev === delta.memfdDev) {
+								let hit = memfdCache!.get(key);
+								if (hit === undefined) {
+									hit = Boolean(domain.changes(sinceOverride, [{ dev, ino, contents: true, atime: true }])?.pureAtime.has(key));
+									memfdCache!.set(key, hit);
+								}
+								return hit;
+							}
+							return set.has(key);
+						},
+					};
+				}
+				if (!domain.changes(sinceOverride, [])) return empty;
+				const memo = new Map<string, boolean>();
+				const prefetch = (items: Iterable<{ readonly dev: bigint; readonly ino: bigint }>) => {
+					const batch: DomainChangeQuery[] = [];
+					const keys: string[] = [];
+					const seen = new Set<string>();
+					for (const { dev, ino } of items) {
+						const key = `${dev}:${ino}`;
+						if (memo.has(key) || seen.has(key)) continue;
+						seen.add(key);
+						keys.push(key);
+						batch.push({ dev, ino, contents: true, atime: true });
+					}
+					if (!batch.length) return;
+					const checked = domain.changes(sinceOverride, batch);
+					for (const key of keys) memo.set(key, Boolean(checked?.pureAtime.has(key)));
+				};
+				return {
+					empty: false,
+					needsPrefetch: true,
+					prefetch,
+					has: (dev: bigint, ino: bigint) => {
+						const key = `${dev}:${ino}`;
+						let hit = memo.get(key);
+						if (hit === undefined) {
+							hit = Boolean(domain.changes(sinceOverride, [{ dev, ino, contents: true, atime: true }])?.pureAtime.has(key));
+							memo.set(key, hit);
+						}
+						return hit;
+					},
+				};
 			},
 			snapshot() {
 				if (domain.closed) return bind(undefined, "execution record owner is closed", false);
@@ -682,7 +815,7 @@ export function bindExecutionDomainProof(
 						dirty = false;
 						const checked = domain.changes(trackSince!, bindingSet.queries());
 						return checked
-							? { kind: "changed" as const, objects: checked.objects, tracked }
+							? { kind: "changed" as const, objects: checked.objects, pureAtime: checked.pureAtime, tracked }
 							: { kind: "discontinuity" as const, reason: domain.failure || "observer_discontinuity" };
 					},
 				};
