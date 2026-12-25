@@ -242,13 +242,16 @@ export async function executionDomainCollector(binary: string) {
 					: undefined;
 				return failure ? undefined : answer.readBigUInt64LE(16);
 			};
+			const objectQueryMask = (input: DomainChangeQuery) =>
+				input.contents === false
+					? PI_CHANGE_QUERY_BINDING
+					: (input.atime === false ? PI_CHANGE_QUERY_NON_ATIME : PI_CHANGE_QUERY_VERSION) | PI_CHANGE_QUERY_BINDING;
+			const cleanBit = (input: DomainChangeQuery, record: boolean) =>
+				input.contents === false ? 1 : input.atime === false ? (record ? 3 : 2) : record ? 7 : 4;
 			const queryChanges = (since: bigint, inputs: readonly DomainChangeQuery[]) => {
 				if (failure?.startsWith("seal_admit:")) failure = undefined;
 				if (phase !== "watching") return;
-				const objects = new Set<string>();
-				const unstable = new Set<string>();
-				const pureAtime = new Set<string>();
-				const bindingChanged = new Set<string>();
+				const objects = new Set<string>(), unstable = new Set<string>(), pureAtime = new Set<string>(), bindingChanged = new Set<string>();
 				let version: bigint | undefined;
 				try {
 					for (let start = 0; start < Math.max(1, inputs.length); start += changeBatch) {
@@ -257,32 +260,17 @@ export async function executionDomainCollector(binary: string) {
 						for (const input of batch) {
 							if (input.entryName !== undefined) {
 								const hash = entryNameHash64(input.entryName);
-								values.push(
-									input.dev,
-									input.ino,
-									hash !== undefined ? hash | PI_CHANGE_QUERY_ENTRY : PI_CHANGE_QUERY_NON_ATIME | PI_CHANGE_QUERY_BINDING,
-								);
-								continue;
+								values.push(input.dev, input.ino, hash !== undefined ? hash | PI_CHANGE_QUERY_ENTRY : PI_CHANGE_QUERY_NON_ATIME | PI_CHANGE_QUERY_BINDING);
+							} else {
+								values.push(input.dev, input.ino, objectQueryMask(input));
 							}
-							values.push(
-								input.dev,
-								input.ino,
-								input.contents === false
-									? PI_CHANGE_QUERY_BINDING
-									: input.atime === false
-										? PI_CHANGE_QUERY_NON_ATIME | PI_CHANGE_QUERY_BINDING
-										: PI_CHANGE_QUERY_VERSION | PI_CHANGE_QUERY_BINDING,
-							);
 						}
 						const answer = request(7, id, values);
 						if (answer.readUInt32LE(4) !== values.length) return;
 						version ??= answer.readBigUInt64LE(16);
 						for (const [index, input] of batch.entries()) {
 							const flags = answer.readBigUInt64LE(40 + index * 24);
-							const key =
-								input.entryName !== undefined
-									? `${input.dev}:${input.ino}:${input.entryName}`
-									: `${input.dev}:${input.ino}`;
+							const key = input.entryName !== undefined ? `${input.dev}:${input.ino}:${input.entryName}` : `${input.dev}:${input.ino}`;
 							if (flags & 1n) objects.add(key);
 							if (flags & 2n) unstable.add(key);
 							if (flags & 4n) pureAtime.add(key);
@@ -322,7 +310,7 @@ export async function executionDomainCollector(binary: string) {
 					const key = `${input.dev}:${input.ino}`;
 					if (checked.objects.has(key) || checked.unstable.has(key)) verifiedClean.delete(key);
 					else {
-						verifiedClean.set(key, (verifiedClean.get(key) ?? 0) | (input.contents === false ? 1 : input.atime === false ? 3 : 7));
+						verifiedClean.set(key, (verifiedClean.get(key) ?? 0) | cleanBit(input, true));
 						verifiedDevs.add(input.dev);
 					}
 				}
@@ -345,8 +333,7 @@ export async function executionDomainCollector(binary: string) {
 				const suspect: DomainChangeQuery[] = [];
 				for (const input of inputs) {
 					if (input.entryName !== undefined) { suspect.push(input); continue; }
-					const key = `${input.dev}:${input.ino}`;
-					const need = input.contents === false ? 1 : input.atime === false ? 2 : 4;
+					const key = `${input.dev}:${input.ino}`, need = cleanBit(input, false);
 					if (delta.objects.has(key) || ((verifiedClean.get(key) ?? 0) & need) !== need) suspect.push(input);
 				}
 				if (!suspect.length)
@@ -960,21 +947,16 @@ export function bindExecutionDomainProof(
 					failTarget: string,
 				) => {
 					verifyExactChain(checkPath, proof.chain, failTarget);
-					if (proof.resolvedPath && proof.resolvedChain) {
-						let currentResolved: string;
-						try {
-							currentResolved = resolveEndpointPath(checkPath, proof.resolvedMode === "parent");
-						} catch {
-							fail(`input_changed:seal_chain:${failTarget}`);
-							return;
-						}
-						if (currentResolved !== proof.resolvedPath) {
-							fail(`input_changed:seal_chain:${failTarget}`);
-							return;
-						}
-						observe(proof.resolvedPath, strength, admitLeaf, targetLabel);
-						verifyExactChain(proof.resolvedPath, proof.resolvedChain, failTarget);
+					if (!proof.resolvedPath || !proof.resolvedChain) return;
+					let currentResolved: string;
+					try {
+						currentResolved = resolveEndpointPath(checkPath, proof.resolvedMode === "parent");
+					} catch {
+						return void fail(`input_changed:seal_chain:${failTarget}`);
 					}
+					if (currentResolved !== proof.resolvedPath) return void fail(`input_changed:seal_chain:${failTarget}`);
+					observe(proof.resolvedPath, strength, admitLeaf, targetLabel);
+					verifyExactChain(proof.resolvedPath, proof.resolvedChain, failTarget);
 				};
 				const recordTrustedChain = (
 					chain: readonly CapturedBindingNode[],
@@ -1678,40 +1660,33 @@ export class LinuxHeldExecBoundary {
 			};
 			barrierUsed = request.probe ? "none" : active.barrier;
 			let deferredBarrier = false;
-			if (request.probe) {
-				const fast = await active.probe?.(heldProcess);
-				active.signal.throwIfAborted();
-				if (fast && fast.kind === "continue") {
-					decision = fast;
-					completedAt = performance.now();
-					outcome = "continued";
-					if (!fast.observeCompletion) return void socket.end("C\n");
-					native = await observeCompletion(socket, fast.observeCompletion);
-					if (native) completedAt = native.startedAt;
-					return;
-				}
-				if (fast?.kind === "replay") {
-					decision = fast;
-					deferredBarrier = true;
-				} else {
-					await writeProcessChannel(socket, Buffer.from("B\n"));
-					if ((await readLine(socket)) !== "R") return void socket.end();
-					barrierUsed = active.barrier;
+					if (request.probe) {
+						const fast = await active.probe?.(heldProcess);
+						active.signal.throwIfAborted();
+						if (fast?.kind === "continue") {
+							decision = fast;
+						} else if (fast?.kind === "replay") {
+							decision = fast;
+							deferredBarrier = true;
+						} else {
+							await writeProcessChannel(socket, Buffer.from("B\n"));
+							if ((await readLine(socket)) !== "R") return void socket.end();
+							barrierUsed = active.barrier;
+							active.signal.throwIfAborted();
+							decision = await active.decide(heldProcess);
+						}
+					} else {
+						decision = await active.decide(heldProcess);
+					}
 					active.signal.throwIfAborted();
-					decision = await active.decide(heldProcess);
-				}
-			} else {
-				decision = await active.decide(heldProcess);
-			}
-			active.signal.throwIfAborted();
-			if (decision.kind === "continue") {
-				completedAt = performance.now();
-				outcome = "continued";
-				if (!decision.observeCompletion) return void socket.end("C\n");
-				native = await observeCompletion(socket, decision.observeCompletion);
-				if (native) completedAt = native.startedAt;
-				return;
-			}
+					if (decision.kind === "continue") {
+						completedAt = performance.now();
+						outcome = "continued";
+						if (!decision.observeCompletion) return void socket.end("C\n");
+						native = await observeCompletion(socket, decision.observeCompletion);
+						if (native) completedAt = native.startedAt;
+						return;
+					}
 			const code = decision.exitCode;
 			const flags = decision.outputStatusFlags;
 			const total = decision.output.reduce((sum, event) => sum + event.data.length, 0);
@@ -1749,6 +1724,10 @@ export class LinuxHeldExecBoundary {
 			// This grant owns the observed snapshot. Later source changes cannot alter the staged bytes.
 			// Commit effects before arming the tracee's exit stub ("G") so a proven-recoverable pre-write
 			// conflict (e.g. concurrent sibling mutation) cleanly falls back to native execution ("C").
+			const expectAck = async (cmd: string, expected: string, message: string) => {
+				await writeProcessChannel(socket, Buffer.from(cmd));
+				if ((await readLine(socket)) !== expected) throw new Error(message);
+			};
 			if (decision.commit) {
 				try {
 					await decision.commit();
@@ -1756,24 +1735,16 @@ export class LinuxHeldExecBoundary {
 					if (error instanceof EffectCommitFailure && error.disposition === "recoverable") throw error;
 					prepared = true;
 					// Effects may have mutated the workspace: arm the tracee's exit(125) stub before "F" so it never runs natively.
-					try {
-						await writeProcessChannel(socket, Buffer.from("G\n"));
-						await readLine(socket);
-					} catch {
-						/* Connection loss still leaves active.failure poisoned below. */
-					}
+					try { await writeProcessChannel(socket, Buffer.from("G\n")); await readLine(socket); } catch {}
 					throw error;
 				}
 				prepared = true;
 				committedAt = performance.now();
-				await writeProcessChannel(socket, Buffer.from("G\n"));
-				if ((await readLine(socket)) !== "A") throw new Error("held-exec adoption was not acknowledged");
-				await writeProcessChannel(socket, Buffer.from("R\n"));
-				if ((await readLine(socket)) !== "D") throw new Error("held-exec adoption completion is unknown");
+				await expectAck("G\n", "A", "held-exec adoption was not acknowledged");
+				await expectAck("R\n", "D", "held-exec adoption completion is unknown");
 			} else {
 				prepared = true;
-				await writeProcessChannel(socket, Buffer.from("X\n"));
-				if ((await readLine(socket)) !== "D") throw new Error("held-exec adoption completion is unknown");
+				await expectAck("X\n", "D", "held-exec adoption completion is unknown");
 				committedAt = performance.now();
 			}
 			completedAt = performance.now();

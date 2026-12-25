@@ -1035,6 +1035,8 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			let succeeded = false;
 			let releaseView: (() => void) | undefined;
 			let retire = false;
+			const reject = (rejectionCause: ResolutionCause) =>
+				this.hooks.rejection?.(call, { candidateID: entry.id, match, cause: rejectionCause });
 			try {
 				const authorization = await this.hooks.authorize(call, key, entry.route, signal, true);
 				if (
@@ -1044,17 +1046,12 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					phase(entry) === "removed" ||
 					(phase(entry) === "adopted" && entry.route.reuse === "exclusive_branch")
 				) {
-					if (!authorization.ok)
-						this.hooks.rejection?.(call, {
-							candidateID: entry.id,
-							match,
-							cause: cause("authorization", authorization.reason),
-						});
+					if (!authorization.ok) reject(cause("authorization", authorization.reason));
 					continue;
 				}
 				const timedOut = (elapsed: number | undefined) => {
 					if (ceiling === undefined || elapsed === undefined || elapsed < ceiling) return false;
-					this.hooks.rejection?.(call, { candidateID: entry.id, match, cause: cause("compatibility", "timeout_budget_exceeded") });
+					reject(cause("compatibility", "timeout_budget_exceeded"));
 					return true;
 				};
 				if (delivery) {
@@ -1064,11 +1061,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 							retire = true;
 						} else if (phase(entry) === "settled") this.evictFromPool(entry);
 						skipped?.add(entry);
-						this.hooks.rejection?.(call, {
-							candidateID: entry.id,
-							match,
-							cause: cause("freshness", "process_taints_unaccepted"),
-						});
+						reject(cause("freshness", "process_taints_unaccepted"));
 						continue;
 					}
 					// Take over exact workspace_mutation branches from registration, and exact root runtime branches once the OS process has started.
@@ -1089,16 +1082,14 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 											: undefined
 								: undefined;
 					if (skipCause || (exclusive && (match.kind !== "exact" || timedOut(elapsed)))) {
-						if (skipCause && match.kind === "exact")
-							this.hooks.rejection?.(call, { candidateID: entry.id, match, cause: skipCause });
+						if (skipCause && match.kind === "exact") reject(skipCause);
 						skipped?.add(entry);
 						continue;
 					}
 					// Readers already hold a lease. Only a live-workspace commit needs an exclusive claim.
 					if (entry.route.reuse === "exclusive_branch") {
 						if (entry.committing || entry.lease.wholeClaimed) {
-							if (match.kind === "exact")
-								this.hooks.rejection?.(call, { candidateID: entry.id, match, cause: cause("admission", "ownership_claimed") });
+							if (match.kind === "exact") reject(cause("admission", "ownership_claimed"));
 							continue;
 						}
 						entry.committing = true;
@@ -1109,34 +1100,19 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 				const waitSignal = waitAbort ? AbortSignal.any([signal, waitAbort.signal]) : signal;
 				let consumerTimedOut = false;
 				let budgetTimer: ReturnType<typeof setTimeout> | undefined;
-				const clearBudget = () => {
-					if (budgetTimer !== undefined) {
-						clearTimeout(budgetTimer);
-						budgetTimer = undefined;
-					}
-				};
+				const clearBudget = () => { if (budgetTimer !== undefined) { clearTimeout(budgetTimer); budgetTimer = undefined; } };
 				const armBudget = (startedAt: number) => {
 					if (!waitAbort || ceiling === undefined) return;
 					clearBudget();
+					const expire = () => { budgetTimer = undefined; consumerTimedOut = true; waitAbort.abort(); };
 					const remainingMs = ceiling - Math.max(0, performance.now() - startedAt);
-					if (remainingMs <= 0) {
-						consumerTimedOut = true;
-						waitAbort.abort();
-						return;
-					}
-					budgetTimer = setTimeout(() => {
-						budgetTimer = undefined;
-						consumerTimedOut = true;
-						waitAbort.abort();
-					}, remainingMs);
-					budgetTimer.unref?.();
+					if (remainingMs <= 0) return expire();
+					(budgetTimer = setTimeout(expire, remainingMs)).unref?.();
 				};
 				let waiting;
 				const unsubTiming =
 					waitAbort && ceiling !== undefined
-						? entry.lease.onProcessTiming((ev, at) => {
-								if (ev === "started") armBudget(at);
-							})
+						? entry.lease.onProcessTiming((ev, at) => { if (ev === "started") armBudget(at); })
 						: undefined;
 				if (waitAbort && entry.lease.processStartedAt !== undefined) armBudget(entry.lease.processStartedAt);
 				const boostWait = Boolean(waitAbort) || (!entry.outcome && isForegroundPriority());
@@ -1156,18 +1132,8 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 				}
 				if (waiting.status !== "completed" || waiting.value.status !== "succeeded" || signal.aborted) {
 					skipped?.add(entry);
-					if (
-						!signal.aborted &&
-						waiting.status === "completed" &&
-						waiting.value.status !== "succeeded" &&
-						(delivery || match.kind === "exact")
-					) {
-						this.hooks.rejection?.(call, {
-							candidateID: entry.id,
-							match,
-							cause: waiting.value.cause,
-						});
-					}
+					if (!signal.aborted && waiting.status === "completed" && waiting.value.status !== "succeeded" && (delivery || match.kind === "exact"))
+						reject(waiting.value.cause);
 					continue;
 				}
 				const execution = waiting.value;
@@ -1185,8 +1151,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 							if (entry.parent) skipped?.add(entry);
 							else this.evictFromPool(entry);
 						}
-						if (delivery || match.kind === "exact")
-							this.hooks.rejection?.(call, { candidateID: entry.id, match, cause: lease.cause });
+						if (delivery || match.kind === "exact") reject(lease.cause);
 						return undefined;
 					}
 					const { view } = lease;
@@ -1204,11 +1169,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 								else this.evictFromPool(entry);
 							}
 							if (isPoisonedEffectCommit(failure)) throw error;
-							this.hooks.rejection?.(call, {
-								candidateID: entry.id,
-								match,
-								cause: failure.resolutionCause ?? cause("commit", "effect_commit_failed", failure.message),
-							});
+							reject(failure.resolutionCause ?? cause("commit", "effect_commit_failed", failure.message));
 							return undefined;
 						}
 					}
@@ -1664,21 +1625,17 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		this.releaseUnreferenced(entry);
 	}
 	snapshot(): SpeculativeCacheSnapshot {
-		const entries = [...this.pool.cached];
-		const exclusive = entries.filter((entry) => entry.route.reuse === "exclusive_branch");
+		let branchEntries = 0, branchBytes = 0, resultBytes = 0;
+		for (const entry of this.pool.cached) {
+			if (entry.route.reuse === "exclusive_branch") { branchEntries++; branchBytes += entry.estimatedBytes; }
+			else if (entry.route.reuse === "shared_result") resultBytes += entry.estimatedBytes;
+		}
+		const cacheEntries = this.pool.cached.size;
+		const resultEntries = cacheEntries - branchEntries;
 		return {
-			cacheCapacity: this.limits().maxEntries,
-			cacheByteCapacity: this.limits().maxBytes,
-			cacheEntries: entries.length,
-			inFlightJobs: this.running.size,
-			resultEntries: entries.length - exclusive.length,
-			resultBytes: entries
-				.filter((entry) => entry.route.reuse === "shared_result")
-				.reduce((sum, entry) => sum + entry.estimatedBytes, 0),
-			branchEntries: exclusive.length,
-			branchBytes: exclusive.reduce((sum, entry) => sum + entry.estimatedBytes, 0),
-			exclusiveCandidates: exclusive.length,
-			sharedCandidates: entries.length - exclusive.length,
+			cacheCapacity: this.limits().maxEntries, cacheByteCapacity: this.limits().maxBytes,
+			cacheEntries, inFlightJobs: this.running.size, resultEntries, resultBytes,
+			branchEntries, branchBytes, exclusiveCandidates: branchEntries, sharedCandidates: resultEntries,
 		};
 	}
 	async flush() {

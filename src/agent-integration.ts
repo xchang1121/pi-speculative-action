@@ -534,45 +534,24 @@ function assembleAgentExecutionHost(
 		undefined,
 		admission,
 	);
-	const resolveExecutionRoute = (
-		tool: string,
-		signal?: AbortSignal,
-		action?: ActionKey,
-		parentCheckpoint?: WorldCheckpoint,
-	) => {
+	const buildSpeculationRequest = (tool: string, action?: ActionKey, parentCheckpoint?: WorldCheckpoint) => {
 		const invocation = action?.executionContext as ToolInvocation | undefined;
 		if (invocation?.authoritativeOnly) return undefined;
 		const definition = actionSemantics.definition(action ?? tool);
-		return (
-			definition &&
-			executionGateway.resolve(
-				{
-					tool,
-					action,
-					parentCheckpoint,
-					effect: definition.effect,
-					requirements: definition.requirements,
-				},
-				{ cwd: options.cwd, signal },
-			)
-		);
+		return definition && {
+			tool, action,
+			...(parentCheckpoint ? { parentCheckpoint } : {}),
+			effect: definition.effect,
+			requirements: definition.requirements,
+		};
+	};
+	const resolveExecutionRoute = (tool: string, signal?: AbortSignal, action?: ActionKey, parentCheckpoint?: WorldCheckpoint) => {
+		const req = buildSpeculationRequest(tool, action, parentCheckpoint);
+		return req && executionGateway.resolve(req, { cwd: options.cwd, signal });
 	};
 	const canAdoptSpeculation = (tool: string, action?: ActionKey) => {
-		const invocation = action?.executionContext as ToolInvocation | undefined;
-		if (invocation?.authoritativeOnly) return false;
-		const definition = actionSemantics.definition(action ?? tool);
-		return Boolean(
-			definition &&
-				executionGateway.canAdoptSpeculation(
-					{
-						tool,
-						action,
-						effect: definition.effect,
-						requirements: definition.requirements,
-					},
-					options.cwd,
-				),
-		);
+		const req = buildSpeculationRequest(tool, action);
+		return Boolean(req && executionGateway.canAdoptSpeculation(req, options.cwd));
 	};
 	const resolveSettings = async (): Promise<SpeculativeActionSettings> => {
 		const {
@@ -1302,6 +1281,18 @@ function assembleAgentExecutionHost(
 				.catch(() => {});
 		}
 	};
+	const unobservedSettlement = (
+		p: NonNullable<ReturnType<typeof predictions.get>>,
+		fallbackCode: "turn_finished" | "session_closed",
+	): PredictionSettlement => ({
+		prediction: p.identity,
+		observation: "unobserved",
+		cause: p.refuted.signal.aborted
+			? cause("matching", "prediction_refuted")
+			: p.state.kind === "terminated" && p.state.reason
+				? cause("admission", p.state.reason)
+				: cause("control", fallbackCode),
+	});
 	const finishTurn = async (turnID: string, terminal = false) => {
 		const activeTurn = turns.get(turnID);
 		if (activeTurn) {
@@ -1314,29 +1305,8 @@ function assembleAgentExecutionHost(
 						id,
 						p,
 						actor
-							? {
-									prediction: p.identity,
-									observation: "observed",
-									actorAction: actor,
-									match: { matched: false },
-								}
-							: p.refuted.signal.aborted
-								? {
-										prediction: p.identity,
-										observation: "unobserved",
-										cause: cause("matching", "prediction_refuted"),
-									}
-								: p.state.kind === "terminated" && p.state.reason
-									? {
-											prediction: p.identity,
-											observation: "unobserved",
-											cause: cause("admission", p.state.reason),
-										}
-									: {
-											prediction: p.identity,
-											observation: "unobserved",
-											cause: cause("control", "turn_finished"),
-										},
+							? { prediction: p.identity, observation: "observed", actorAction: actor, match: { matched: false } }
+							: unobservedSettlement(p, "turn_finished"),
 						false,
 					);
 				}
@@ -1630,22 +1600,7 @@ function assembleAgentExecutionHost(
 			try {
 				closeContinuations();
 				for (const id of [...turns.keys()]) await finishTurn(id);
-				for (const [id, p] of predictions) {
-					settlePrediction(
-						id,
-						p,
-						{
-							prediction: p.identity,
-							observation: "unobserved",
-							cause: p.refuted.signal.aborted
-								? cause("matching", "prediction_refuted")
-								: p.state.kind === "terminated" && p.state.reason
-									? cause("admission", p.state.reason)
-									: cause("control", "session_closed"),
-						},
-						false,
-					);
-				}
+				for (const [id, p] of predictions) settlePrediction(id, p, unobservedSettlement(p, "session_closed"), false);
 				let closeFailure: unknown;
 				try {
 					await session.close();

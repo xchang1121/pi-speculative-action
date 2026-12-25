@@ -133,6 +133,17 @@ export interface SharedValidationCache {
 	ephemeralKeys: Set<string>;
 	ancestorCache: Map<string, { readonly dev: bigint; readonly ino: bigint; readonly isSymlink: boolean }>;
 }
+function addSetMap<K, V>(map: Map<K, Set<V>>, key: K, value: V): void {
+	let set = map.get(key);
+	if (!set) map.set(key, (set = new Set()));
+	set.add(value);
+}
+function deleteSetMap<K, V>(map: Map<K, Set<V>>, key: K, value: V): void {
+	const set = map.get(key);
+	if (!set) return;
+	set.delete(value);
+	if (!set.size) map.delete(key);
+}
 function evictSharedKey(cache: SharedValidationCache, key: string): void {
 	if (key.charCodeAt(1) === 0) cache.syncStats.delete(key);
 	else cache.observed.delete(key);
@@ -296,9 +307,7 @@ function bindSharedCachePath(
 		} else {
 			cache.inodes.set(key, { dev, ino, contents, atime });
 		}
-		let deps = cache.depsByInode.get(key);
-		if (!deps) cache.depsByInode.set(key, (deps = new Set()));
-		deps.add(entryKey);
+		addSetMap(cache.depsByInode, key, entryKey);
 	};
 	const recordChain = (chain: readonly ValidatedBindingNode[], trackLeafContents: boolean, trackLeafAtime: boolean) => {
 		for (let i = 0; i < chain.length; i++) {
@@ -416,13 +425,7 @@ export async function withDependencyValidationScope<T>(
 											cache.validatedNodes.delete(nodeId);
 											for (const other of removed.inodeKeys)
 												if (other !== inodeKey) cache.nodesByInode.get(other)?.delete(nodeId);
-											for (const childId of removed.children) {
-												const parents = cache.parentNodesByChild.get(childId);
-												if (parents) {
-													parents.delete(nodeId);
-													if (!parents.size) cache.parentNodesByChild.delete(childId);
-												}
-											}
+											for (const childId of removed.children) deleteSetMap(cache.parentNodesByChild, childId, nodeId);
 											const parents = cache.parentNodesByChild.get(nodeId);
 											if (parents) {
 												for (const parentId of parents) queue.push(parentId);
@@ -1154,16 +1157,8 @@ async function validateDependenciesInView(
 			const inodeKeys = [...inodeSet];
 			const childIds = node.children.map((child) => child.id);
 			cache.validatedNodes.set(node.id, { ownProofs, inodeKeys, children: childIds });
-			for (const inodeKey of inodeKeys) {
-				let set = cache.nodesByInode.get(inodeKey);
-				if (!set) cache.nodesByInode.set(inodeKey, (set = new Set()));
-				set.add(node.id);
-			}
-			for (const childId of childIds) {
-				let parents = cache.parentNodesByChild.get(childId);
-				if (!parents) cache.parentNodesByChild.set(childId, (parents = new Set()));
-				parents.add(node.id);
-			}
+			for (const inodeKey of inodeKeys) addSetMap(cache.nodesByInode, inodeKey, node.id);
+			for (const childId of childIds) addSetMap(cache.parentNodesByChild, childId, node.id);
 			return true;
 		};
 		populateNode(root);
@@ -1977,11 +1972,7 @@ export class ProcessHandoffRegistry {
 			changed.abort();
 		};
 		const watchKeys = lookupKeys(request);
-		for (const watchKey of watchKeys) {
-			const waiters = this.waiters.get(watchKey) ?? new Set<(invalidateHistory?: boolean) => void>();
-			waiters.add(wake);
-			this.waiters.set(watchKey, waiters);
-		}
+		for (const watchKey of watchKeys) addSetMap(this.waiters, watchKey, wake);
 		try {
 			const waiterLease = request.waiterLease ?? producer?.lease;
 			while (!this.lifetime.sealed && !request.signal?.aborted) {
@@ -2135,11 +2126,7 @@ export class ProcessHandoffRegistry {
 			}
 			return { kind: "miss", joined: waits.length > 0 };
 		} finally {
-			for (const watchKey of watchKeys) {
-				const waiters = this.waiters.get(watchKey);
-				waiters?.delete(wake);
-				if (waiters && !waiters.size) this.waiters.delete(watchKey);
-			}
+			for (const watchKey of watchKeys) deleteSetMap(this.waiters, watchKey, wake);
 			changed.abort();
 		}
 	}
@@ -2379,21 +2366,10 @@ export class ProcessHandoffRegistry {
 		record.key = keys.key;
 		record.keys = lookupKeys(keys);
 		for (const key of previous) if (!record.keys.includes(key)) {
-			this.unindexKey(key, record);
+			deleteSetMap(this.byKey, key, record);
 			this.wake(key);
 		}
-		for (const key of record.keys) this.indexKey(key, record);
-	}
-	private indexKey(key: Sha256Digest, record: HandoffRecord): void {
-		let set = this.byKey.get(key);
-		if (!set) this.byKey.set(key, (set = new Set()));
-		set.add(record);
-	}
-	private unindexKey(key: Sha256Digest, record: HandoffRecord): void {
-		const set = this.byKey.get(key);
-		if (!set) return;
-		set.delete(record);
-		if (!set.size) this.byKey.delete(key);
+		for (const key of record.keys) addSetMap(this.byKey, key, record);
 	}
 	private record(key: Sha256Digest, handoff: ProcessHandoff): HandoffRecord | undefined {
 		const record = this.residents.get(handoff);
@@ -2444,7 +2420,7 @@ export class ProcessHandoffRegistry {
 			this.account(state.result, -1);
 			void this.lifetime.release(state.result.artifacts);
 		}
-		for (const key of record.keys) this.unindexKey(key, record);
+		for (const key of record.keys) deleteSetMap(this.byKey, key, record);
 		this.wakeRecord(record);
 	}
 	private trim(): void {
