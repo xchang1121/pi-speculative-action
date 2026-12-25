@@ -1896,9 +1896,7 @@ export class LinuxProcessReuseBackend {
 					interceptAllActive = need;
 					this.interceptAllRefs += need ? 1 : -1;
 					this.syncHeldExecFilter(activeBoundary);
-				} else if (force) {
-					this.syncHeldExecFilter(activeBoundary);
-				}
+				} else if (force) this.syncHeldExecFilter(activeBoundary);
 			};
 			const yieldIdle = (target?: ComputationLease) => {
 				if (target && (target.isBoosted || target.activeConsumers > 0)) return Promise.resolve();
@@ -2165,16 +2163,7 @@ export class LinuxProcessReuseBackend {
 			}
 			ended = performance.now();
 			const rootInterval = output
-				? {
-						shell: invocation.shell,
-						cwd: request.cwd,
-						output,
-						outputEndpoints,
-						prototype,
-						scheduling,
-						computation: new TimelineInterval(began, ended),
-						reservation: topReservation,
-					}
+				? { shell: invocation.shell, cwd: request.cwd, output, outputEndpoints, prototype, scheduling, computation: new TimelineInterval(began, ended), reservation: topReservation }
 				: undefined;
 			const finishActorCommand = async () => {
 				commandExited = true;

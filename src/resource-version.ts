@@ -2419,6 +2419,7 @@ async function acquireSharedRootWatcher(root: string, subscriber: SharedWatcherS
 export class ResourceVersionManager {
 	private epoch = 0;
 	private readonly events: ResourceEvent[] = [];
+	private readonly changeListeners = new Set<(changedPath: string, type: ResourceEvent["type"]) => void>();
 	private references = 0;
 	private retired = false;
 	private watcher?: ResourceWatcher;
@@ -3035,10 +3036,15 @@ export class ResourceVersionManager {
 	}
 	close() {
 		this.status = "closed";
+		this.changeListeners.clear();
 		unregisterWatchingManager(this);
 		this.watcher?.close();
 		this.watcher = undefined;
 		this.events.length = 0;
+	}
+	onChange(listener: (changedPath: string, type: ResourceEvent["type"]) => void): () => void {
+		this.changeListeners.add(listener);
+		return () => this.changeListeners.delete(listener);
 	}
 	recordWrite(changedPath: string): void {
 		if (this.status === "watching") this.changed(changedPath, "change");
@@ -3055,6 +3061,7 @@ export class ResourceVersionManager {
 		this.events.push({ epoch: ++this.epoch, path: absolute, type });
 		if (this.events.length > speculativeConfig().filesystem.maxHistoryEntries)
 			this.events.splice(0, this.events.length - speculativeConfig().filesystem.maxHistoryEntries);
+		for (const listener of [...this.changeListeners]) listener(absolute, type);
 	}
 }
 const managers = new Map<string, ResourceVersionManager>();

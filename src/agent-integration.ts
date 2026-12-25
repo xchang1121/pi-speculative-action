@@ -951,7 +951,7 @@ function assembleAgentExecutionHost(
 					service?.invalidate(paths);
 					executionGateway.notifyWrites(options.cwd, paths);
 				},
-				observeNativeWorkspace: (call, key) => {
+				observeNativeWorkspace: (call, key, onMutated) => {
 					if (options.exclusiveExecutionWorlds || !key || actionSemantics.effect(key) !== "unbounded") return undefined;
 					const cursor = tryObserveResourceChanges(options.cwd);
 					const state = calls.get(call);
@@ -963,8 +963,16 @@ function assembleAgentExecutionHost(
 							},
 						};
 					}
+					const stop = onMutated
+						? cursor.manager.onChange((changedPath, type) => {
+								if (type !== "unknown" && isExcludedWorkspacePath(changedPath)) return;
+								stop!();
+								onMutated();
+							})
+						: undefined;
 					return {
 						finish: () => {
+							stop?.();
 							const delta = cursor.manager.changesSince(cursor);
 							const mutated = delta.uncertain || delta.paths.some((p) => !isExcludedWorkspacePath(p));
 							if (state) state.nativeMutated = mutated;

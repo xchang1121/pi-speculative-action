@@ -1474,3 +1474,72 @@ test("speculate retries cleanly on a new workspace generation after joining a dy
 		await session.close();
 	}
 });
+
+test("foreground native mutation reclaims unreferenced live and failed pendingOutputs branches while preserving active and exited entries", async () => {
+	const route: SpeculativeExecutionRoute = {
+		...exclusive,
+		fingerprint: "sandbox",
+	};
+	const gates = { idle: gated(), failed: gated(), active: gated(), sealing: gated(), native: gated() };
+	const signals: Record<string, AbortSignal> = {};
+	const pendingOut = gated();
+	let triggerMutated: (() => void) | undefined;
+	const session = new LocalExecutionSession<string>({
+		settings: () => ({ maxConcurrentActions: 8, resourceCacheMaxEntries: 16, resourceCacheMaxBytes: 4096 }),
+		key: async (call) => PI_ACTION_SEMANTICS.buildKey(call.tool, call.input, process.cwd(), undefined, { fingerprint: "sandbox" }),
+		effect: (key) => PI_ACTION_SEMANTICS.effect(key),
+		route: async () => route,
+		authorize: async () => ({ ok: true }),
+		capture: async () => undefined,
+		observeNativeWorkspace: (_call, _key, onMutated) => {
+			triggerMutated = onMutated;
+			return { finish: () => ({ mutated: false }) };
+		},
+		native: async (call) => {
+			if (call.input.command === "mutating") await gates.native.wait();
+			return `native:${String(call.input.command)}`;
+		},
+		fork: async (call, _key, _route, _runID, signal, resources) => {
+			const cmd = String(call.input.command) as "idle" | "failed" | "active" | "sealing";
+			signals[cmd] = signal;
+			if (cmd === "sealing") {
+				resources.lease?.markProcess("started", 0);
+				resources.lease?.markProcess("exited", 10);
+			}
+			if (cmd === "failed") resources.onUnadoptable?.("external_write:cache", { pendingOutputs: [pendingOut.wait()] });
+			await Promise.race([gates[cmd].wait(), aborted(signal, gates[cmd])]);
+			signal.throwIfAborted();
+			return capturedText(cmd, async () => cmd);
+		},
+	});
+	try {
+		const hIdle = session.speculate({ tool: "bash", input: { command: "idle" } });
+		const hFailed = session.speculate({ tool: "bash", input: { command: "failed" } });
+		const hActive = session.speculate({ tool: "bash", input: { command: "active" } });
+		const hSealing = session.speculate({ tool: "bash", input: { command: "sealing" } });
+		await Promise.all([gates.idle.entered, gates.failed.entered, gates.active.entered, gates.sealing.entered]);
+		session.release(hIdle.runID);
+		session.release(hSealing.runID);
+		expect(await hFailed.completion).toMatchObject({ status: "rejected", reason: "process_provenance_indeterminate" });
+		// Effect-free native detour leaves all unreferenced branches intact.
+		expect(await session.execute({ tool: "bash", input: { command: "readonly" } })).toMatchObject({ served: false });
+		expect([signals.idle!.aborted, signals.failed!.aborted, signals.active!.aborted, signals.sealing!.aborted]).toEqual([false, false, false, false]);
+		// Foreground native mutation reclaims unreferenced live and failed pendingOutputs branches below capacity.
+		const mutating = session.execute({ tool: "bash", input: { command: "mutating" } });
+		await gates.native.entered;
+		triggerMutated!();
+		expect(signals.idle!.aborted).toBe(true);
+		expect(signals.failed!.aborted).toBe(true);
+		expect(signals.active!.aborted).toBe(false);
+		expect(signals.sealing!.aborted).toBe(false);
+		gates.native.release();
+		expect(await mutating).toMatchObject({ served: false, output: "native:mutating" });
+		gates.active.release();
+		gates.sealing.release();
+		expect(await hActive.completion).toMatchObject({ status: "completed", output: "active" });
+	} finally {
+		pendingOut.release();
+		for (const gate of Object.values(gates)) gate.release();
+		await session.close();
+	}
+});
