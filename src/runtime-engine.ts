@@ -263,7 +263,7 @@ interface Entry<Output> {
 	readonly workspaceGeneration: number;
 	transientFailure?: boolean;
 	retired?: "adopted" | "removed";
-	fulfilled?: boolean;
+	pendingOutputs?: boolean;
 	forkRetirement?: "pending" | "retired";
 	committing?: boolean;
 	parent?: Entry<Output>;
@@ -486,6 +486,21 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		}
 		if (!changed?.aborted) this.executing.add(entry);
 	}
+	private reclaimIdleExclusive(active?: Entry<Output>) {
+		for (const other of [...this.executing]) {
+			if (
+				other === active ||
+				other.controller.signal.aborted ||
+				other.outcome ||
+				other.route.reuse !== "exclusive_branch" ||
+				other.pendingOutputs ||
+				other.lease.processExitedAt !== undefined ||
+				this.hasActiveLeases(other)
+			)
+				continue;
+			this.evictFromPool(other);
+		}
+	}
 	private nextID() {
 		return "run-" + ++this.sequence;
 	}
@@ -496,8 +511,10 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		this.pool.charge(entry, -entry.estimatedBytes);
 		return this.lifetime.release(candidateBranch(entry));
 	}
-	private isCacheRetained(entry: Entry<Output>) {
-		return this.pool.cached.has(entry) && (!entry.parent || this.pool.cached.has(entry.parent));
+	private isCacheRetained(entry: Entry<Output>): boolean {
+		if (!this.limits().maxEntries || !entry.memberships.size) return false;
+		if (entry.parent && !this.isCacheRetained(entry.parent)) return false;
+		return this.running.has(entry) ? !entry.outcome : this.pool.cached.has(entry);
 	}
 	private canFork(entry: Entry<Output>) {
 		return phase(entry) === "settled" && !entry.forkRetirement;
@@ -520,15 +537,17 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		const queue = [...(entry.children ?? [])];
 		for (const child of queue) {
 			this.retireCheckpoint(child);
-			if (this.running.has(child)) this.releaseUnreferenced(child);
 			const branch = candidateBranch(child);
-			if (branch && branch.commitBase !== "live") {
+			if (!branch) {
+				this.pool.delete(child);
+				if (this.running.has(child)) this.releaseUnreferenced(child);
+			} else if (branch.commitBase !== "live") {
 				this.link(child, undefined);
 				if (this.pool.cached.has(child)) {
 					this.evictFromPool(child);
 					continue;
 				}
-			} else if (branch && child.parent === entry) this.link(child, undefined);
+			} else if (child.parent === entry) this.link(child, undefined);
 			queue.push(...(child.children ?? []));
 		}
 	}
@@ -566,10 +585,8 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		release();
 		if (retire) this.releaseUnreferenced(entry, true);
 	}
-	private fulfilled(entry: Entry<Output>) {
-		if (entry.outcome?.status === "failed") this.pool.delete(entry);
-		if (!this.running.has(entry)) return;
-		entry.fulfilled = true;
+	private retireIdle(entry: Entry<Output>) {
+		if (entry.outcome?.status === "failed" || !this.hasActiveLeases(entry)) this.dropFromPool(entry);
 		this.releaseUnreferenced(entry);
 	}
 	/** A root owns admission before lookup, then a lease on the selected version. */
@@ -579,16 +596,22 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		if (!handle || handle.released || entry?.outcome || entry?.parent ||
 			(entry ? entry.key?.key : handle.requestKey) !== key.key) return false;
 		this.release(id);
-		if (entry) this.fulfilled(entry);
 		return true;
 	}
 	private releaseUnreferenced(entry: Entry<Output>, retire = false) {
 		if (this.hasActiveLeases(entry, retire)) return;
+		const retained = this.isCacheRetained(entry);
+		if (!retained && !entry.pendingOutputs && entry.memberships.size) this.dropFromPool(entry);
 		if (this.running.has(entry)) {
-			// The cache owns a fill while its version is usable. Losing a proposal only removes its lease.
-			if (retire || ((entry.fulfilled || (entry.forkRetirement && !entry.outcome)) && entry.lease.processExitedAt === undefined) || !this.limits().maxEntries)
+			if (retire || (!retained && !entry.pendingOutputs && entry.lease.processExitedAt === undefined))
 				entry.controller.abort(new ExecutionRetired());
-		} else if (candidateBranch(entry) && phase(entry) === "settled" && !this.isCacheRetained(entry))
+			else if (this.executing.has(entry) && entry.route.reuse === "exclusive_branch") {
+				const boosted = [...this.executing].find(
+					(e) => e !== entry && !e.controller.signal.aborted && e.route.reuse === "exclusive_branch" && e.lease.isBoosted,
+				);
+				if (boosted) this.reclaimIdleExclusive(boosted);
+			}
+		} else if (candidateBranch(entry) && phase(entry) === "settled" && !retained)
 			this.remove(entry);
 	}
 	private evictFromPool(entry: Entry<Output>) {
@@ -848,11 +871,6 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 							key.resourceRoot || path.isAbsolute(value) ? [path.resolve(key.resourceRoot ?? "", value)] : [],
 						)
 					: []);
-			// Keep the previous version's leases without merging its failed receipt into the next version.
-			for (const entry of this.running) {
-				if (entry.parent || protectedEntries?.has(entry) || !entry.key) continue;
-				if (entry.outcome?.status === "failed") this.pool.delete(entry);
-			}
 			if (paths.length) {
 				this.hooks.writes?.(paths, options.call);
 				for (const entry of [...this.pool.cached]) {
@@ -907,11 +925,17 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 									if (entry.outcome) return;
 									// Only producers already registered when this version fails can finish their outputs.
 									const outputs = options?.pendingOutputs;
-									if (!entry.fulfilled && outputs?.length) void Promise.allSettled(outputs).then(() => this.fulfilled(entry));
-									else entry.fulfilled = true;
 									const staleGeneration = entry.workspaceGeneration !== this.workspaceGeneration;
 									if (options?.transient) entry.transientFailure = true;
-									if (entry.fulfilled || options?.transient || staleGeneration) this.dropFromPool(entry);
+									if (outputs?.length && !options?.transient && !staleGeneration) {
+										entry.pendingOutputs = true;
+										void Promise.allSettled(outputs).then(() => {
+											entry.pendingOutputs = false;
+											this.retireIdle(entry);
+										});
+									} else {
+										this.dropFromPool(entry);
+									}
 									settle(entry, {
 										status: "failed",
 										cause: Object.freeze(cause("freshness", "process_provenance_indeterminate", reason)),
@@ -926,7 +950,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 										if (entry.controller.signal.aborted) this.finishRunning(entry);
 									});
 								},
-								onRetryAfterDelivery: parent ? undefined : () => this.fulfilled(entry),
+								onRetryAfterDelivery: parent ? undefined : () => this.retireIdle(entry),
 							},
 							parent && candidateBranch(parent.entry),
 						),
@@ -1117,6 +1141,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 				if (waitAbort && entry.lease.processStartedAt !== undefined) armBudget(entry.lease.processStartedAt);
 				const boostWait = Boolean(waitAbort) || (!entry.outcome && isForegroundPriority());
 				const releaseWait = boostWait ? entry.lease.retain({ boosted: true, signal: waitSignal }) : undefined;
+				if (boostWait && entry.route.reuse === "exclusive_branch") this.reclaimIdleExclusive(entry);
 				try {
 					waiting = await waitForCompletion(entry.completion.promise, waitSignal);
 				} finally {
@@ -1482,7 +1507,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			const delivered = () => {
 				// Demand is tied to producers seen by this lookup, never a later occupant of the same key.
 				if (key && !signal.aborted) for (const entry of skipped)
-					if (!entry.parent && entry.key?.key === key.key) this.fulfilled(entry);
+					if (!entry.parent && entry.key?.key === key.key) this.retireIdle(entry);
 			};
 			while (!backend && key && this.limits().maxEntries) {
 				signal.throwIfAborted();
@@ -1551,7 +1576,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					finalizedInvalidation = true;
 					const summary = nativeObserved?.finish();
 					const mutated = effect === "workspace_mutation" || Boolean(summary?.mutated || summary?.uncertain);
-					if (completed ? Boolean(key || mutated || summary?.paths?.length) : mutated) {
+					if (completed ? (summary ? mutated : Boolean(key || options.writtenPaths?.()?.length)) : mutated) {
 						this.invalidateWorkspace({
 							call, key,
 							writtenPaths: summary ? (!summary.uncertain ? summary.paths : undefined) : options.writtenPaths?.(),
@@ -1559,6 +1584,10 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					}
 				};
 				try {
+					if (this.executing.size >= this.capacityLimit()) {
+						this.reclaimIdleExclusive();
+						this.reclaimCapacity(false, true);
+					}
 					const { output, computation } = await TimelineInterval.measure(
 						() => withForegroundPriority(() => this.hooks.native(call, key, signal, { inputs: inputs.lookup, lease: actorLease }, dependencies)),
 						() => [...dependencies, ...(capture?.computationDependencies ?? [])],
@@ -1620,7 +1649,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			}
 		}));
 	}
-	/** Withdraw caller interest; unadmitted requests cancel, while running root fills remain managed by the cache. */
+	/** Withdraw caller interest without deciding the underlying computation's cache lifetime. */
 	release(id: string): void {
 		const handle = this.handles.get(id);
 		if (!handle) return;

@@ -1910,7 +1910,11 @@ static long retain_object_slot(unsigned long index, struct retain_ctx *ctx) {
       pending->objects[index].first == ctx->key.first &&
       pending->objects[index].second == ctx->key.second) {
     if (!pending->asynchronous) pending->slot_flags[index] &= ~PI_SLOT_ASYNC_ONLY;
-    if (!ctx->atime_only) pending->slot_flags[index] &= ~PI_SLOT_ATIME_ONLY;
+    if (!ctx->atime_only && (pending->slot_flags[index] & PI_SLOT_ATIME_ONLY)) {
+      pending->slot_flags[index] &= ~PI_SLOT_ATIME_ONLY;
+      __sync_fetch_and_add(&ctx->object->active, 1ULL);
+      __sync_fetch_and_sub(&ctx->object->active, 1ULL << 32);
+    }
     if (ctx->binding && !(pending->slot_flags[index] & PI_SLOT_BINDING)) {
       pending->slot_flags[index] |= PI_SLOT_BINDING;
       __sync_fetch_and_add(&ctx->object->binding_active, 1);
@@ -1924,7 +1928,7 @@ static long retain_object_slot(unsigned long index, struct retain_ctx *ctx) {
       (pending->asynchronous ? PI_SLOT_ASYNC_ONLY : 0) |
       (ctx->atime_only ? PI_SLOT_ATIME_ONLY : 0) |
       (ctx->binding ? PI_SLOT_BINDING : 0);
-    __sync_fetch_and_add(&ctx->object->active, 1);
+    __sync_fetch_and_add(&ctx->object->active, ctx->atime_only ? (1ULL << 32) : 1ULL);
     __sync_fetch_and_add(&ctx->clock->active, 1);
     if (ctx->binding)
       __sync_fetch_and_add(&ctx->object->binding_active, 1);
@@ -2457,7 +2461,7 @@ static long complete_object_slot(unsigned long index, struct complete_ctx *ctx) 
       __sync_fetch_and_sub(&object->binding_active, 1);
     }
     log_version_change(next, completed_key);
-    __sync_fetch_and_sub(&object->active, 1);
+    __sync_fetch_and_sub(&object->active, (pending->slot_flags[index] & PI_SLOT_ATIME_ONLY) ? (1ULL << 32) : 1ULL);
     __sync_fetch_and_sub(&ctx->clock->active, 1);
     pending->objects[index] = (struct pi_domain_record){};
     pending->slot_flags[index] = 0;
@@ -4549,7 +4553,7 @@ static int respond(struct pi_domain_packet *message, const struct ucred *peer, p
         continue;
       }
       struct pi_domain_record key = {1, kdev, ino};
-      unsigned obj_changed = 0, obj_non_atime = 0, obj_unstable = 0;
+      unsigned obj_changed = 0, obj_non_atime = 0, obj_unstable = 0, obj_binding = 0;
       for (unsigned mount = 0; mount < 2; mount++) {
         struct pi_object_version object = {0};
         if (mount)
@@ -4557,22 +4561,27 @@ static int respond(struct pi_domain_packet *message, const struct ucred *peer, p
         if (read_version(key, &object))
           return errno;
         unsigned bad_uncertain = (object.uncertain & ~(4U | 16U | 32U)) != 0;
+        unsigned non_atime_active = (object.active & 0xffffffffULL) != 0;
+        if (object.binding > since || object.binding_active || bad_uncertain)
+          obj_binding = 1;
         if (((flags & PI_CHANGE_QUERY_VERSION) && (object.version > since || object.active || bad_uncertain)) ||
-            ((flags & PI_CHANGE_QUERY_NON_ATIME) && (object.non_atime_version > since || object.active || bad_uncertain)) ||
+            ((flags & PI_CHANGE_QUERY_NON_ATIME) && (object.non_atime_version > since || non_atime_active || bad_uncertain)) ||
             ((flags & PI_CHANGE_QUERY_BINDING) && (object.binding > since || object.binding_active || bad_uncertain))) {
           obj_changed = 1;
-          if ((((flags & (PI_CHANGE_QUERY_VERSION | PI_CHANGE_QUERY_NON_ATIME)) && object.active) ||
+          if ((((flags & PI_CHANGE_QUERY_VERSION) && object.active) ||
+               ((flags & PI_CHANGE_QUERY_NON_ATIME) && non_atime_active) ||
                object.binding_active || object.uncertain || object.binding > since))
             obj_unstable = 1;
         }
         if (object.non_atime_version > since || object.binding > since ||
-            object.active || object.binding_active || bad_uncertain)
+            non_atime_active || object.binding_active || bad_uncertain)
           obj_non_atime = 1;
       }
       if (obj_changed)
         message->values[index + 2] =
             1ULL | (obj_unstable ? 2ULL : 0ULL) |
-            (((flags & PI_CHANGE_QUERY_VERSION) && !obj_non_atime) ? 4ULL : 0ULL);
+            (((flags & PI_CHANGE_QUERY_VERSION) && !obj_non_atime) ? 4ULL : 0ULL) |
+            (obj_binding ? 8ULL : 0ULL);
     }
     struct pi_domain_record key = {2, 0, state.mount_namespace};
     struct pi_object_version mount = {0};

@@ -3535,23 +3535,24 @@ export class LinuxProcessReuseBackend {
 							for (const changedKey of check.objects) {
 								const tracked = check.tracked.get(changedKey);
 								if (!tracked) continue;
-								if (snap.writtenPaths?.has(tracked.target)) continue;
-								if (
-									tracked.kind === "absence" ||
-									(tracked.kind === "read" && (!tracked.atime || !check.pureAtime.has(changedKey)))
-								) {
-									const label = tracked.kind === "absence" ? `absence:${tracked.target}` : tracked.target;
+								const rejectInput = (label: string): LiveAdoptabilityResult => {
 									this.setError(errorTarget, `actor_running_input_changed:${label}`);
 									return { reason: `input_changed:${label}`, transient: true };
-								}
+								};
+								if (tracked.entryTarget && !snap.writtenPaths?.has(tracked.entryTarget))
+									return rejectInput(`absence:${tracked.entryTarget}`);
+								if (tracked.bindingTarget && check.bindingChanged.has(changedKey) && !snap.writtenPaths?.has(tracked.bindingTarget))
+									return rejectInput(`absence:${tracked.bindingTarget}`);
+								if (tracked.readTarget && !check.pureAtime.has(changedKey) && !snap.writtenPaths?.has(tracked.readTarget))
+									return rejectInput(tracked.readTarget);
 								for (const statKey of tracked.statKeys ?? []) {
 									const obs = snap.liveStats?.get(statKey);
 									if (!obs || snap.writtenPaths?.has(obs.target) || snap.selfRelatimeKeys?.has(statKey)) continue;
 									let hostStat: BigIntStats;
 									try {
 										hostStat = obs.follow
-											? statSync(tracked.target, { bigint: true })
-											: lstatSync(tracked.target, { bigint: true });
+											? statSync(obs.target, { bigint: true })
+											: lstatSync(obs.target, { bigint: true });
 									} catch {
 										continue;
 									}
@@ -3575,8 +3576,7 @@ export class LinuxProcessReuseBackend {
 										if (stopped()) return undefined;
 										if (freshSnap.writtenPaths?.has(obs.target) || selfTouched(freshSnap)) continue;
 									}
-									this.setError(errorTarget, `actor_running_input_changed:metadata:${tracked.target}`);
-									return { reason: `input_changed:metadata:${tracked.target}`, transient: true };
+									return rejectInput(`metadata:${obs.target}`);
 								}
 							}
 							return undefined;
@@ -3603,8 +3603,9 @@ export class LinuxProcessReuseBackend {
 									const phys = session.projection.toPhysical(changed);
 									const observed = Boolean(
 										snap.readPaths?.has(changed) ||
+										snap.missingPaths?.has(changed) ||
 										snap.liveStatsByPath?.has(changed) ||
-										(phys && (snap.readPaths?.has(phys) || snap.liveStatsByPath?.has(phys))),
+										(phys && (snap.readPaths?.has(phys) || snap.missingPaths?.has(phys) || snap.liveStatsByPath?.has(phys))),
 									);
 									if (!observed) continue;
 									if (await compare(changed, session.sourceRoot, checkedHostFileStamps).catch(() => true)) {

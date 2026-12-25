@@ -248,6 +248,7 @@ export async function executionDomainCollector(binary: string) {
 				const objects = new Set<string>();
 				const unstable = new Set<string>();
 				const pureAtime = new Set<string>();
+				const bindingChanged = new Set<string>();
 				let version: bigint | undefined;
 				try {
 					for (let start = 0; start < Math.max(1, inputs.length); start += changeBatch) {
@@ -285,9 +286,10 @@ export async function executionDomainCollector(binary: string) {
 							if (flags & 1n) objects.add(key);
 							if (flags & 2n) unstable.add(key);
 							if (flags & 4n) pureAtime.add(key);
+							if (flags & 8n) bindingChanged.add(key);
 						}
 					}
-					return { version: version!, objects, unstable, pureAtime };
+					return { version: version!, objects, unstable, pureAtime, bindingChanged };
 				} catch {
 					return;
 				}
@@ -320,7 +322,7 @@ export async function executionDomainCollector(binary: string) {
 					const key = `${input.dev}:${input.ino}`;
 					if (checked.objects.has(key) || checked.unstable.has(key)) verifiedClean.delete(key);
 					else {
-						verifiedClean.set(key, (verifiedClean.get(key) ?? 0) | (input.contents === false ? 1 : 3));
+						verifiedClean.set(key, (verifiedClean.get(key) ?? 0) | (input.contents === false ? 1 : input.atime === false ? 3 : 7));
 						verifiedDevs.add(input.dev);
 					}
 				}
@@ -344,11 +346,11 @@ export async function executionDomainCollector(binary: string) {
 				for (const input of inputs) {
 					if (input.entryName !== undefined) { suspect.push(input); continue; }
 					const key = `${input.dev}:${input.ino}`;
-					const need = input.contents === false ? 1 : 2;
+					const need = input.contents === false ? 1 : input.atime === false ? 2 : 4;
 					if (delta.objects.has(key) || ((verifiedClean.get(key) ?? 0) & need) !== need) suspect.push(input);
 				}
 				if (!suspect.length)
-					return { version: delta.version, objects: new Set<string>(), unstable: new Set<string>(), pureAtime: new Set<string>() };
+					return { version: delta.version, objects: new Set<string>(), unstable: new Set<string>(), pureAtime: new Set<string>(), bindingChanged: new Set<string>() };
 				const checked = queryChanges(since, suspect);
 				if (checked) recordClean(suspect, checked);
 				return checked;
@@ -750,22 +752,20 @@ export function bindExecutionDomainProof(
 				const bindingSet = createBindingSet();
 				const missingResolved = new Map<string, string>();
 				const lookedUp = new Map<string, true>();
-				const tracked = new Map<string, { kind: "read" | "absence" | "stat"; target: string; readonly dev: bigint; readonly ino: bigint; atime: boolean; statKeys?: Set<string> }>();
+				const tracked = new Map<string, { bindingTarget?: string; entryTarget?: string; readTarget?: string; statKeys?: Set<string> }>();
 				let dirty = false, lastVersion = trackSince;
-				const record = (key: string, kind: "read" | "absence" | "stat", target: string, dev: bigint, ino: bigint, atime: boolean, statKey?: string) => {
-					const prev = tracked.get(key);
-					if (!prev) tracked.set(key, { kind, target, dev, ino, atime, ...(statKey ? { statKeys: new Set([statKey]) } : {}) });
-					else {
-						if (atime) prev.atime = true;
-						if (kind === "read") prev.kind = "read";
-						if (statKey) (prev.statKeys ??= new Set()).add(statKey);
-					}
+				const slotFor = (key: string) => {
+					let entry = tracked.get(key);
+					if (!entry) tracked.set(key, (entry = {}));
+					return entry;
 				};
 				const trackObject = (kind: "read" | "stat", target: string, follow: boolean, atime: boolean, statKey?: string) => {
 					try {
 						const st = follow ? statSync(target, { bigint: true }) : lstatSync(target, { bigint: true });
 						if (bindingSet.addObject(st.dev, st.ino, true, atime, target, true)) dirty = true;
-						record(`${st.dev}:${st.ino}`, kind, target, st.dev, st.ino, atime, statKey);
+						const slot = slotFor(`${st.dev}:${st.ino}`);
+						if (kind === "read") slot.readTarget ??= target;
+						if (statKey) (slot.statKeys ??= new Set()).add(statKey);
 					} catch { /* Verified at seal time. */ }
 				};
 				return {
@@ -777,12 +777,16 @@ export function bindExecutionDomainProof(
 							const dirStat = lstatSync(existingPrefix, { bigint: true });
 							lookedUp.set(existingPrefix, true);
 							if (!dirStat.isDirectory()) return;
-							if (bindingSet.addObject(dirStat.dev, dirStat.ino, false, false, existingPrefix)) dirty = true;
-							record(`${dirStat.dev}:${dirStat.ino}`, "absence", existingPrefix, dirStat.dev, dirStat.ino, false);
+							const dirKey = `${dirStat.dev}:${dirStat.ino}`;
 							const entryName = directMissingEntryName(existingPrefix, firstMissing);
 							if (entryName) {
+								if (bindingSet.addObject(dirStat.dev, dirStat.ino, false, false, existingPrefix)) dirty = true;
+								slotFor(dirKey).bindingTarget ??= existingPrefix;
 								if (bindingSet.addEntry(dirStat.dev, dirStat.ino, entryName, firstMissing)) dirty = true;
-								record(`${dirStat.dev}:${dirStat.ino}:${entryName}`, "absence", firstMissing, dirStat.dev, dirStat.ino, false);
+								slotFor(`${dirKey}:${entryName}`).entryTarget ??= firstMissing;
+							} else {
+								if (bindingSet.addObject(dirStat.dev, dirStat.ino, true, false, existingPrefix)) dirty = true;
+								slotFor(dirKey).readTarget ??= existingPrefix;
 							}
 						} catch { /* Verified at seal time. */ }
 					},
@@ -794,7 +798,7 @@ export function bindExecutionDomainProof(
 						dirty = false;
 						const checked = domain.changes(trackSince!, bindingSet.queries());
 						return checked
-							? { kind: "changed" as const, objects: checked.objects, pureAtime: checked.pureAtime, tracked }
+							? { kind: "changed" as const, objects: checked.objects, pureAtime: checked.pureAtime, bindingChanged: checked.bindingChanged, tracked }
 							: { kind: "discontinuity" as const, reason: domain.failure || "observer_discontinuity" };
 					},
 				};

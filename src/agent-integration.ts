@@ -1093,16 +1093,11 @@ function assembleAgentExecutionHost(
 		p: NonNullable<ReturnType<typeof predictions.get>>,
 		settlement: PredictionSettlement,
 		served: boolean,
-		retiringTurn?: GeneratorTurn,
 	) => {
 		predictions.delete(id);
-		const ownerTurn = retiringTurn ?? turns.get(p.turnID)?.turn;
-		if (!ownerTurn || ownerTurn.signal.aborted || (settlement.observation === "observed" &&
-			settlement.match.matched && settlement.match.relation.kind === "exact" && !p.after && p.lastDecision <= (settlement.actorAction.decisionSequence ?? decision)))
-			withdraw(id);
-		else if (p.lastDecision > p.startDecision)
-			ownerTurn.signal.addEventListener("abort", () => withdraw(id), { once: true });
-		if (predictionLearning(settlement, served).matched === false) p.refuted.abort();
+		const refuted = predictionLearning(settlement, served).matched === false;
+		if (refuted) p.refuted.abort();
+		withdraw(id);
 		const info = { sessionID, turnID: p.turnID, tool: p.prediction.tool, action: p.key, settlement, served };
 		void subscriptions.publish("prediction_settled", info);
 		void subscriptions.publish("prediction_feedback", {
@@ -1189,24 +1184,9 @@ function assembleAgentExecutionHost(
 						state: { kind: "running" },
 					};
 					void pending.track(run.completion.then((completion) => {
-						if (completion.status === "completed")
-							p.state = { kind: "completed", producerRunID: completion.producerRunID ?? run.runID };
-						else {
-							p.state = { kind: "terminated", reason: completion.reason };
-							if (predictions.has(run.runID) && !p.delivery && !turns.has(p.turnID))
-								settlePrediction(
-									run.runID,
-									p,
-									{
-										prediction: identity,
-										observation: "unobserved",
-										cause: p.refuted.signal.aborted
-											? cause("matching", "prediction_refuted")
-											: cause("admission", completion.reason),
-									},
-									false,
-								);
-						}
+						p.state = completion.status === "completed"
+							? { kind: "completed", producerRunID: completion.producerRunID ?? run.runID }
+							: { kind: "terminated", reason: completion.reason };
 					}));
 					predictions.set(run.runID, p);
 					prediction.onIssued?.();
@@ -1326,7 +1306,6 @@ function assembleAgentExecutionHost(
 		const activeTurn = turns.get(turnID);
 		if (activeTurn) {
 			const { turn, sequence: seq } = activeTurn;
-			activeTurn.controller.abort();
 			turns.delete(turnID);
 			const actor = activeTurn.lastActor;
 			for (const [id, p] of predictions)
@@ -1359,9 +1338,9 @@ function assembleAgentExecutionHost(
 											cause: cause("control", "turn_finished"),
 										},
 						false,
-						turn,
 					);
 				}
+			activeTurn.controller.abort();
 			const actual = activeTurn.actualObservations;
 			windows.get(seq)?.confirm(!terminal && actual.length && actual.every(Boolean) ? stableValueHash(actual) : undefined);
 			closeContinuations(terminal ? undefined : seq);
@@ -1639,7 +1618,7 @@ function assembleAgentExecutionHost(
 					!finalizedActions.some((target) => actionKeyMatch(p.key, target))
 				) {
 					p.refuted.abort();
-					if (p.state.kind === "running") withdraw(id);
+					withdraw(id);
 				}
 			}
 		},
@@ -1651,6 +1630,22 @@ function assembleAgentExecutionHost(
 			try {
 				closeContinuations();
 				for (const id of [...turns.keys()]) await finishTurn(id);
+				for (const [id, p] of predictions) {
+					settlePrediction(
+						id,
+						p,
+						{
+							prediction: p.identity,
+							observation: "unobserved",
+							cause: p.refuted.signal.aborted
+								? cause("matching", "prediction_refuted")
+								: p.state.kind === "terminated" && p.state.reason
+									? cause("admission", p.state.reason)
+									: cause("control", "session_closed"),
+						},
+						false,
+					);
+				}
 				let closeFailure: unknown;
 				try {
 					await session.close();
