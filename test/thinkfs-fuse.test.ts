@@ -50,7 +50,6 @@ describe("ThinkFS FUSE + identity-blocks fallback driver", () => {
 		const mounted = await manager.mountBranch({
 			sourceRoot,
 			privateRoot,
-			needsInit: true,
 		});
 		await using _mount = onExit(async () => mounted.close());
 
@@ -174,9 +173,9 @@ describe("ThinkFS FUSE + identity-blocks fallback driver", () => {
 		await using _g2 = onExit(async () => gen2.release());
 
 		// Mounting from gen1 still forks gen1@0 cleanly without clobbering gen2.
-		const m1 = await manager.mountBranch({ sourceRoot, privateRoot: p1, needsInit: false, baselineGeneration: gen1 });
+		const m1 = await manager.mountBranch({ sourceRoot, privateRoot: p1, baselineGeneration: gen1 });
 		await using _m1 = onExit(() => m1.close());
-		const m2 = await manager.mountBranch({ sourceRoot, privateRoot: p2, needsInit: false, baselineGeneration: gen2 });
+		const m2 = await manager.mountBranch({ sourceRoot, privateRoot: p2, baselineGeneration: gen2 });
 		await using _m2 = onExit(() => m2.close());
 
 		expect(await readText(m1.root, "dir/x.txt")).toBe("AAAA");

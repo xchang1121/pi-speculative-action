@@ -140,7 +140,6 @@ export function captureProcessContextSync(
 		);
 	const status = statusText ?? fs.readFileSync(`${root}/status`, "utf8");
 	const limits = fs.readFileSync(`${root}/limits`, "utf8");
-	const processStat = fs.readFileSync(`${root}/stat`, "utf8");
 	const shell = fs.statSync("/bin/sh", { bigint: true });
 	const uid = numbers(statusField(status, "Uid"));
 	const gid = numbers(statusField(status, "Gid"));
@@ -148,7 +147,7 @@ export function captureProcessContextSync(
 	if (uid.length !== 4 || gid.length !== 4) throw new Error("held process credentials are incomplete");
 	if (!groups.includes(gid[1])) groups.push(gid[1]);
 	groups.sort((left, right) => left - right);
-	const scheduling = parseProcessScheduling(pid, status, processStat, native);
+	const scheduling = resolveProcessScheduling(pid, status, native, () => fs.readFileSync(`${root}/stat`, "utf8"));
 	const semantic = {
 		executionDomain: "ptrace",
 		// Core's hard cap is confinement; observing it is guarded by the trace.
@@ -198,38 +197,39 @@ export async function captureProcessContext(pid, inheritedDescriptors, requireRe
 /**
  * @param {number} pid
  * @param {string} status
- * @param {string} processStat
  * @param {typeof nativeFilesystem} native
+ * @param {() => string} readStatFallback
  * @returns {ProcessSchedulingContext}
  */
-function parseProcessScheduling(pid, status, processStat, native) {
-	const statFields = processStat.slice(processStat.lastIndexOf(") ") + 2).trim().split(/\s+/);
-	const nice = Number(statFields[16]);
-	const statPriority = Number(statFields[37]);
-	const statPolicy = Number(statFields[38]);
-	if (
-		!Number.isSafeInteger(nice) ||
-		!Number.isSafeInteger(statPriority) ||
-		statPriority < 0 ||
-		!Number.isSafeInteger(statPolicy) ||
-		statPolicy < 0
-	) {
-		throw new Error("held process scheduling metadata is invalid");
-	}
-	let policy = statPolicy;
-	let priority = statPriority;
-	let probed = false;
+function resolveProcessScheduling(pid, status, native, readStatFallback) {
 	if (native) {
 		try {
-			const sample = probeNativeScheduling(native, pid);
+			const sample = probeNativeScheduling(native, pid === process.pid ? 0 : pid);
 			if (sample) {
-				policy = sample.policy;
-				priority = sample.priority;
-				probed = true;
+				if ((sample.policy & ~0x40000000) === 6)
+					throw new Error("held process has unmodeled deadline scheduler");
+				return {
+					...sample,
+					memoryNodes: /^Mems_allowed_list:\s*(.*)$/m.exec(status)?.[1]?.trim() ?? "",
+				};
 			}
-		} catch {
-			// Fall back to procfs scheduling fields when the native helper lacks the probe.
+		} catch (error) {
+			if (error instanceof Error && error.message.includes("deadline scheduler")) throw error;
 		}
+	}
+	const processStat = readStatFallback();
+	const statFields = processStat.slice(processStat.lastIndexOf(") ") + 2).trim().split(/\s+/);
+	const nice = Number(statFields[16]);
+	const priority = Number(statFields[37]);
+	const policy = Number(statFields[38]);
+	if (
+		!Number.isSafeInteger(nice) ||
+		!Number.isSafeInteger(priority) ||
+		priority < 0 ||
+		!Number.isSafeInteger(policy) ||
+		policy < 0
+	) {
+		throw new Error("held process scheduling metadata is invalid");
 	}
 	if ((policy & ~0x40000000) === 6) {
 		throw new Error("held process has unmodeled deadline scheduler");
@@ -240,7 +240,7 @@ function parseProcessScheduling(pid, status, processStat, native) {
 		nice,
 		cpus: statusField(status, "Cpus_allowed_list"),
 		memoryNodes: statusField(status, "Mems_allowed_list"),
-		...(probed ? {} : { resetOnFork: /** @type {const} */ ("unprobed") }),
+		resetOnFork: /** @type {const} */ ("unprobed"),
 	};
 }
 const schedProbeBuffer = Buffer.alloc(2064);
@@ -280,42 +280,15 @@ function formatCpuList(mask) {
 	}
 	return ranges.join(",");
 }
-/** @param {string} status */
-function extractMemoryNodes(status) {
-	return /^Mems_allowed_list:\s*(.*)$/m.exec(status)?.[1]?.trim() ?? "";
-}
 /**
  * @param {number} pid
  * @returns {Promise<ProcessSchedulingContext>}
  */
 export async function captureProcessScheduling(pid) {
 	const native = nativeFilesystem ?? (await ensureNativeFilesystem().catch(() => undefined));
-	if (native) {
-		try {
-			const sample = probeNativeScheduling(native, pid === process.pid ? 0 : pid);
-			if (sample) {
-				if ((sample.policy & ~0x40000000) === 6) {
-					throw new Error("held process has unmodeled deadline scheduler");
-				}
-				const status =
-					pid === process.pid
-						? fs.readFileSync("/proc/self/status", "utf8")
-						: await readFile(`/proc/${pid}/status`, "utf8");
-				return {
-					...sample,
-					memoryNodes: extractMemoryNodes(status),
-				};
-			}
-		} catch (error) {
-			if (error instanceof Error && error.message.includes("deadline scheduler")) throw error;
-		}
-	}
-	const root = `/proc/${pid}`;
-	const [status, processStat] = await Promise.all([
-		readFile(`${root}/status`, "utf8"),
-		readFile(`${root}/stat`, "utf8"),
-	]);
-	return parseProcessScheduling(pid, status, processStat, native);
+	const root = pid === process.pid ? "/proc/self" : `/proc/${pid}`;
+	const status = pid === process.pid ? fs.readFileSync("/proc/self/status", "utf8") : await readFile(`${root}/status`, "utf8");
+	return resolveProcessScheduling(pid, status, native, () => fs.readFileSync(`${root}/stat`, "utf8"));
 }
 /**
  * @template {{ readonly policy: number, readonly priority: number, readonly nice?: number }} T

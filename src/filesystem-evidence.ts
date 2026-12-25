@@ -316,12 +316,16 @@ export async function openAnonymousFilesystemFile(root: string): Promise<FileHan
 		(handle) => handle.close(),
 	);
 }
-/** Kernel-sealed content versions are independent of both mutable names and their producers. */
-export async function openArtifactImage(): Promise<FileHandle> {
-	const reader = await ensureNativeFilesystem();
+async function openRawArtifactImageFd(): Promise<number> {
+	const reader = nativeFilesystem ?? (await ensureNativeFilesystem());
 	const fd = reader!(-13, Buffer.alloc(0), (native) => adoptFilesystemDescriptor(native, constants.O_RDWR));
 	if (!Number.isInteger(fd) || fd < 0)
 		throw new Error("immutable artifact images unavailable; rebuild the Linux backend");
+	return fd;
+}
+/** Kernel-sealed content versions are independent of both mutable names and their producers. */
+export async function openArtifactImage(): Promise<FileHandle> {
+	const fd = await openRawArtifactImageFd();
 	try {
 		return await fs.open(`/proc/self/fd/${fd}`, "r+");
 	} finally {
@@ -339,10 +343,7 @@ export async function createSealedArtifactImage(bytes: Buffer): Promise<{
 	readonly handle: FilesystemObjectHandle;
 	readonly stat: BigIntStats;
 }> {
-	const reader = nativeFilesystem ?? (await ensureNativeFilesystem());
-	const fd = reader!(-13, Buffer.alloc(0), (native) => adoptFilesystemDescriptor(native, constants.O_RDWR));
-	if (!Number.isInteger(fd) || fd < 0)
-		throw new Error("immutable artifact images unavailable; rebuild the Linux backend");
+	const fd = await openRawArtifactImageFd();
 	try {
 		for (let offset = 0; offset < bytes.length;) {
 			const written = writeSync(fd, bytes, offset, bytes.length - offset);

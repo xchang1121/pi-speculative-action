@@ -299,7 +299,7 @@ function objectKey(file?: FileIdentity) {
 class FileBindings extends Map<string, string | FileIdentity | undefined> {
 	private readonly directories = new Set<string>();
 	readonly created = new Set<string>();
-	observe(record: BinaryRecord, confirmed: boolean, resolve?: (key: string) => string | undefined) {
+	observe(record: BinaryRecord, resolve?: (key: string) => string | undefined) {
 		const { name, args, paths, file, unnamed } = record;
 		if (name === "mkdir" || name === "mkdirat") {
 			for (const target of paths ?? []) this.directories.add(target);
@@ -310,7 +310,7 @@ class FileBindings extends Map<string, string | FileIdentity | undefined> {
 			const target = paths?.[0];
 			this.set(key, unnamed ?? resolve?.(key) ?? target);
 			if (unnamed) this.created.delete(key);
-			if (!confirmed || !target || unnamed) return;
+			if (!target || unnamed) return;
 			const flags = openFlagsOf(record);
 			if ((flags & LINUX_O_CREAT_EXCL) === LINUX_O_CREAT_EXCL ||
 				((name === "creat" || (flags & LINUX_O_CREAT) !== 0) && this.directories.has(path.posix.dirname(target))))
@@ -351,7 +351,6 @@ type BinaryRecord = {
 	sharedFiles?: boolean;
 	sharedFS?: boolean;
 	previous?: number;
-	broker?: boolean;
 	image?: string;
 	socket?: string;
 	addressFamily?: number;
@@ -367,10 +366,7 @@ type BinaryRecord = {
 	pathErrors?: number;
 	incomplete?: string;
 	pending?: boolean;
-	notified?: boolean;
-	response?: { readonly valid: boolean; readonly expected?: number };
 	returned?: boolean;
-	virtual?: string;
 	descriptorPath?: string;
 	unsupported?: { name?: string };
 	utsFingerprint?: Sha256Digest;
@@ -381,6 +377,7 @@ type BinaryRecord = {
 	tracedWrite?: TracedWrite;
 	unsafeRecord?: true;
 	blockingTaint?: readonly [ProvenanceTaint, string];
+	lockConflict?: LiveLockConflict;
 };
 type StatObservation = {
 	readonly digest: Sha256Digest;
@@ -667,13 +664,7 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 		record: BinaryRecord,
 		processReuse: ReturnType<typeof speculativeConfig>["processReuse"],
 	) => {
-		if (!record.returned || (record.notified && !record.response)) return;
-		if (
-			record.response &&
-			(!record.response.valid ||
-				(record.response.expected !== undefined && record.result !== record.response.expected))
-		)
-			record.incomplete ??= "native_metadata_response_changed";
+		if (!record.returned) return;
 		record.pending = false;
 		calls.delete(id);
 		invalidateQueries(record);
@@ -685,8 +676,6 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 		const canDedup =
 			!record.incomplete &&
 			!record.unsupported &&
-			!record.virtual &&
-			!record.notified &&
 			!record.nullDevice &&
 			(record.pathErrors ?? 0) === 0 &&
 			(isStatCall
@@ -807,8 +796,6 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 		if (!id || !task || owner !== domain) throw new Error("invalid execution record envelope");
 		const body = frame.subarray(48, 48 + size);
 		const pid = Number(task & 0xffffffffn);
-		if (kind === 10 || kind === 11 || kind === 138 || kind === 139)
-			throw new Error(`unsupported legacy native input frame ${kind}`);
 		if (kind === 26 || kind === 27) {
 			if (error || size !== (kind === 26 ? 8 : 0)) throw new Error("invalid unsupported syscall record");
 			let call = unsupportedCalls.get(id);
@@ -845,7 +832,6 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 				event.previous = body.readUInt32LE(24);
 				clearPidQueries(pid);
 				clearPidQueries(event.previous);
-				event.broker = Boolean(body.readUInt32LE(28));
 				const imagePath = tryPathname(body.subarray(32));
 				if (imagePath === undefined) event.incomplete = "non_utf8_pathname:image";
 				else event.image = physicalName(imagePath, privateUpper);
@@ -964,55 +950,10 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 				}
 			}
 		} else if (kind === 21) (record.output ??= []).push(Buffer.from(body));
-		else if (kind === 25 && !size && isExec(record.name))
-			record.incomplete = "exec_projection_unproven";
-		else if (
-			kind === 0 &&
-			size === 80 &&
-			body.readUInt32LE(8) === record.pid &&
-			syscallNames[body.readUInt32LE(16)] === record.name
-		) {
-			if (!record.notified) record.notified = true;
-		} else if (kind === 1 || kind === 7) {
+		else if (kind === 7) {
 			const decoded = tryPathname(body);
 			if (decoded === undefined) record.incomplete ??= "non_utf8_pathname:" + record.name;
-			else {
-				const value = physicalName(decoded, privateUpper);
-				if (kind === 1) record.virtual = value;
-				else record.descriptorPath = value;
-			}
-		} else if (kind === 4 && size === 24) {
-			if (!record.response) {
-				const flags = body.readUInt32LE(20);
-				const responseError = body.readInt32LE(16);
-				record.response =
-					flags > 1 || responseError > 0
-						? { valid: false }
-						: flags & 1
-							? { valid: true }
-							: { valid: true, expected: responseError || Number(body.readBigInt64LE(8)) };
-				record.endAt = Math.max(record.endAt ?? record.at, epoch + stamp);
-				if (active) complete(id, record, processReuse);
-				else if (
-					!record.response.valid ||
-					(record.response.expected !== undefined && record.result !== record.response.expected)
-				) {
-					record.incomplete ??= "native_metadata_response_changed";
-				}
-			}
-		} else if (kind === 5) {
-			const restartErrno =
-				record.returned &&
-				(record.result === -512 || record.result === -513 || record.result === -514 || record.result === -516);
-			if (!restartErrno) record.incomplete ??= "native_metadata_rejected";
-			record.response ??= { valid: false };
-			record.pending = false;
-			record.endAt = Math.max(record.endAt ?? record.at, epoch + stamp);
-			if (active) {
-				const target = deferred.delete(record) ? materialize(record, processReuse) : record;
-				if (target !== record) calls.set(id, target);
-				if (target.returned) complete(id, target, processReuse);
-			}
+			else record.descriptorPath = physicalName(decoded, privateUpper);
 		} else if (kind === 9) {
 			if (!record.returned && !record.exec && !record.incomplete)
 				record.incomplete = "interrupted_execution_call:" + record.name;
@@ -1292,8 +1233,8 @@ function kernelObjectId(file?: FileIdentity): string | undefined {
 /** Match the kernel's installed image to the file stat taken while this exec was stopped. */
 export function installedImageStart(events: readonly BinaryRecord[], image: { dev: bigint; ino: bigint }): number {
 	let start = -1;
-	for (const [index, { name, broker, file }] of events.entries()) {
-		if (name !== "image" || broker || !file || !sameKernelFile(file, image)) continue;
+	for (const [index, { name, file }] of events.entries()) {
+		if (name !== "image" || !file || !sameKernelFile(file, image)) continue;
 		if (start >= 0) return -1;
 		start = index;
 	}
@@ -1335,14 +1276,10 @@ export interface LiveStatObservation extends StatObservation {
 	readonly follow: boolean;
 	readonly mutated?: true;
 }
-export interface TraceTail extends AsyncDisposable {
+export interface LiveProbeView {
 	readonly version: number;
 	readonly writes: readonly TracedWrite[];
-	readonly unsafe: boolean;
-	readonly blockingTaints?: ReadonlySet<ProvenanceTaint>;
-	readonly blockingUnsupportedSyscall?: string;
-	readonly blockingIpcDetail?: string;
-	readonly blockingIncompleteDetail?: string;
+	readonly blockingTaints?: ReadonlyMap<ProvenanceTaint, string>;
 	readonly lockConflicts?: ReadonlyMap<string, LiveLockConflict>;
 	readonly liveStats?: ReadonlyMap<string, LiveStatObservation>;
 	readonly liveStatsByPath?: ReadonlyMap<string, ReadonlySet<string>>;
@@ -1351,6 +1288,9 @@ export interface TraceTail extends AsyncDisposable {
 	readonly listedPaths?: ReadonlySet<string>;
 	readonly missingPaths?: ReadonlySet<string>;
 	readonly writtenPaths?: ReadonlySet<string>;
+}
+export interface TraceTail extends AsyncDisposable, LiveProbeView {
+	readonly unsafe: boolean;
 	/** Occurrences of each resolved operand in exactly this tail, including failed calls and broker records. */
 	readonly pathUses: ReadonlyMap<string, number>;
 	readonly byPid: ReadonlyMap<number, readonly BinaryRecord[]>;
@@ -1585,45 +1525,233 @@ function stepEphemeralState(
 function isUnsafePendingRecord(record: BinaryRecord): boolean {
 	return writesFile(record) || unsafeCalls.has(record.name) || record.name === "ioctl";
 }
-/** Follow completed reads in one running interval. Unfinished records keep their own place until resolved. */
-export function watchExecutionInputs(root: { pid: number; start: number }, accepted: readonly ProvenanceTaint[]) {
-	const positions = new Map([[root.pid, root.start]]);
-	const pending = new Set<BinaryRecord>();
+function createLiveProbeState(overlayAncestors = false) {
+	const writes: TracedWrite[] = [];
+	const blockingTaints = new Map<ProvenanceTaint, string>();
+	const lockConflicts = new Map<string, LiveLockConflict>();
+	const ephemeralStates = new Map<string, "absent" | "file" | "dir">();
+	const ephemeralObjects = new Set<string>();
+	const writtenPaths = new Set<string>();
+	const copiedUpDirs = new Set<string>();
 	const readPaths = new Set<string>();
-	const observed: string[] = [];
-	let version: number | undefined;
-	let blockingReason: string | undefined;
-	const consume = (record: BinaryRecord) => {
-		if (record.child && !positions.has(record.child)) positions.set(record.child, 0);
-		if (record.paths === undefined || record.pending) pending.add(record);
-		else if (!record.broker) {
-			if (record.blockingTaint && !accepted.includes(record.blockingTaint[0]))
-				blockingReason ??= `taint:${record.blockingTaint[1]}`;
-			if (record.result !== undefined && record.result >= 0 && record.paths?.length &&
-				(isOpen(record.name) || isExec(record.name) || isStat(record.name) ||
-					record.name === "getdents" || record.name === "getdents64"))
-				for (const target of record.paths) if (!readPaths.has(target)) {
-					readPaths.add(target);
-					observed.push(target);
+	const listedPaths = new Set<string>();
+	const missingPaths = new Set<string>();
+	const liveStats = new Map<string, LiveStatObservation>();
+	const liveStatsByPath = new Map<string, Set<string>>();
+	const selfRelatimeKeys = new Set<string>();
+	const clearPathStats = (target: string) => {
+		const keys = liveStatsByPath.get(target);
+		if (!keys) return;
+		for (const key of keys) {
+			liveStats.delete(key);
+			selfRelatimeKeys.delete(key);
+		}
+		liveStatsByPath.delete(target);
+	};
+	const stepWriteOrAccess = (record: BinaryRecord, targetStarted: boolean): TracedWrite | undefined => {
+		const ok = record.result !== undefined && record.result >= 0;
+		if (
+			ok &&
+			writesFile(record) &&
+			(record.paths?.length || !endpoint(TWO_FD_COPY_CALLS.has(record.name) ? record.anchors[1] : record.anchors[0]))
+		) {
+			const ephemeralOk = stepEphemeralState(ephemeralStates, record, undefined, undefined, ephemeralObjects);
+			const writePaths = record.paths?.length ? record.paths : undefined;
+			const followFlags = writePaths?.map((_, slot) => operandFollowsFinal(record, slot));
+			const naming = namingKind(record.name);
+			const tracedWrite: TracedWrite = {
+				at: record.at,
+				endAt: Math.max(record.at, record.endAt ?? record.at),
+				pid: record.pid,
+				opened: isOpen(record.name) || record.name === "mmap",
+				...(record.name === "mmap" ? { mapped: true as const } : {}),
+				...(naming ? { naming } : {}),
+				...(writePaths ? { paths: writePaths } : {}),
+				...(followFlags?.some((follow) => !follow) ? { followFinal: followFlags } : {}),
+				...(writePaths && !ephemeralOk ? { irrevocable: true as const } : {}),
+			};
+			writes.push(tracedWrite);
+			for (const target of record.paths ?? []) {
+				const dir = path.posix.dirname(target);
+				writtenPaths.add(target);
+				writtenPaths.add(dir);
+				readPaths.delete(target);
+				readPaths.delete(dir);
+				listedPaths.delete(target);
+				listedPaths.delete(dir);
+				missingPaths.delete(target);
+				missingPaths.delete(dir);
+				clearPathStats(target);
+				clearPathStats(dir);
+				if (overlayAncestors) {
+					for (let anc = path.posix.dirname(dir); anc && anc !== "/" && !copiedUpDirs.has(anc); anc = path.posix.dirname(anc)) {
+						copiedUpDirs.add(anc);
+						clearPathStats(anc);
+					}
 				}
+			}
+			return tracedWrite;
+		}
+		if (
+			ok &&
+			targetStarted &&
+			(isOpen(record.name) || isExec(record.name) || record.name === "getdents" || record.name === "getdents64")
+		) {
+			const isListing = record.name === "getdents" || record.name === "getdents64";
+			for (const target of record.paths ?? []) {
+				if (writtenPaths.has(target)) continue;
+				if (isListing) listedPaths.add(target);
+				else readPaths.add(target);
+			}
+		} else if (
+			record.result === -2 &&
+			targetStarted &&
+			(isOpen(record.name) ||
+				isExec(record.name) ||
+				isStat(record.name) ||
+				record.name === "access" ||
+				record.name === "faccessat" ||
+				record.name === "faccessat2" ||
+				record.name === "readlink" ||
+				record.name === "readlinkat")
+		) {
+			for (const target of record.paths ?? []) {
+				if (!writtenPaths.has(target)) missingPaths.add(target);
+			}
+		}
+		return undefined;
+	};
+	const stepStat = (record: BinaryRecord) => {
+		const ok = record.result !== undefined && record.result >= 0;
+		if (!ok || !isStat(record.name) || !record.stat || record.paths?.length !== 1) return;
+		const target = record.paths[0]!;
+		if (writtenPaths.has(target) || copiedUpDirs.has(target)) return;
+		const follow = operandFollowsFinal(record, 0);
+		const statKey = `${target}\0${follow ? "1" : "0"}\0${record.stat.fields?.join(",") ?? ""}`;
+		const prev = liveStats.get(statKey);
+		const selfRelatime =
+			prev !== undefined &&
+			prev.digest !== record.stat.digest &&
+			isSelfRelatimeAdvance(prev, record.stat, readPaths.has(target) || listedPaths.has(target));
+		if (selfRelatime) {
+			selfRelatimeKeys.add(statKey);
+			liveStats.set(statKey, { ...record.stat, target, follow });
+		} else if (prev !== undefined && prev.digest !== record.stat.digest && !selfRelatimeKeys.has(statKey)) {
+			liveStats.set(statKey, { ...prev, mutated: true });
+		} else if (!prev?.mutated) {
+			liveStats.set(statKey, { ...record.stat, target, follow });
+		}
+		if (!selfRelatimeKeys.has(statKey)) {
+			let keys = liveStatsByPath.get(target);
+			if (!keys) liveStatsByPath.set(target, (keys = new Set()));
+			keys.add(statKey);
 		}
 	};
+	return {
+		writes, blockingTaints, lockConflicts, ephemeralStates, writtenPaths, readPaths, listedPaths, missingPaths,
+		liveStats, liveStatsByPath, selfRelatimeKeys, stepWriteOrAccess, stepStat,
+		clear() {
+			liveStats.clear();
+			liveStatsByPath.clear();
+			selfRelatimeKeys.clear();
+			missingPaths.clear();
+		},
+	};
+}
+/** Follow completed live probe facts in one running execution subtree. Unfinished records keep their place until resolved. */
+export function watchExecutionInputs(
+	root: { pid: number; start: number },
+	accepted: readonly ProvenanceTaint[] = [],
+	overlayAncestors = true,
+) {
+	const live = createLiveProbeState(overlayAncestors);
+	const positions = new Map([[root.pid, root.start]]);
+	const pending = new Set<BinaryRecord>();
+	const observedSet = new Set<string>();
+	const observed: string[] = [];
+	let sourceVersion: number | undefined;
+	let version = 0;
+	let blockingReason: string | undefined;
+	const ready: BinaryRecord[] = [];
+	const collect = (record: BinaryRecord) => {
+		if (record.child && !positions.has(record.child)) positions.set(record.child, 0);
+		if (record.paths === undefined || record.pending) pending.add(record);
+		else ready.push(record);
+	};
+	const apply = (record: BinaryRecord) => {
+		live.stepWriteOrAccess(record, true);
+		if (!(record.result !== undefined && [-512, -513, -514, -516].includes(record.result))) live.stepStat(record);
+		if (record.blockingTaint) {
+			const [taint, detail] = record.blockingTaint;
+			if (!live.blockingTaints.has(taint)) live.blockingTaints.set(taint, detail);
+			if (!accepted.includes(taint)) blockingReason ??= `taint:${detail}`;
+		}
+		if (record.lockConflict) {
+			if (!live.lockConflicts.has(record.lockConflict.path)) live.lockConflicts.set(record.lockConflict.path, record.lockConflict);
+			if (!accepted.includes("ipc"))
+				blockingReason ??= `taint:ipc:${record.lockConflict.syscall}:${record.lockConflict.result}:${record.lockConflict.path}`;
+		}
+		if (
+			record.result !== undefined &&
+			(record.result >= 0 || record.result === -2) &&
+			record.paths?.length &&
+			(isOpen(record.name) ||
+				isExec(record.name) ||
+				isStat(record.name) ||
+				record.name === "access" ||
+				record.name === "faccessat" ||
+				record.name === "faccessat2" ||
+				record.name === "readlink" ||
+				record.name === "readlinkat" ||
+				record.name === "getdents" ||
+				record.name === "getdents64")
+		) {
+			for (const target of record.paths) {
+				if (!observedSet.has(target)) {
+					observedSet.add(target);
+					observed.push(target);
+				}
+			}
+		}
+	};
+	const view: LiveProbeView & { readonly observed: readonly string[]; readonly blockingReason: string | undefined } = {
+		get version() { return version; },
+		writes: live.writes,
+		blockingTaints: live.blockingTaints,
+		lockConflicts: live.lockConflicts,
+		liveStats: live.liveStats,
+		liveStatsByPath: live.liveStatsByPath,
+		selfRelatimeKeys: live.selfRelatimeKeys,
+		readPaths: live.readPaths,
+		listedPaths: live.listedPaths,
+		missingPaths: live.missingPaths,
+		writtenPaths: live.writtenPaths,
+		observed,
+		get blockingReason() { return blockingReason; },
+	};
 	return (snap: TraceTail) => {
-		if (snap.version !== version) {
-			version = snap.version;
+		if (snap.version !== sourceVersion) {
+			sourceVersion = snap.version;
+			ready.length = 0;
 			for (const record of pending) {
 				if (record.pending || record.paths === undefined) continue;
 				pending.delete(record);
-				consume(record);
+				if (record.child && !positions.has(record.child)) positions.set(record.child, 0);
+				ready.push(record);
 			}
 			for (const [pid, start] of positions) {
 				const lines = snap.byPid.get(pid);
 				if (!lines || start >= lines.length) continue;
-				for (let i = start; i < lines.length; i++) consume(lines[i]!);
+				for (let i = start; i < lines.length; i++) collect(lines[i]!);
 				positions.set(pid, lines.length);
 			}
+			if (ready.length) {
+				ready.sort((a, b) => a.order - b.order);
+				for (const record of ready) apply(record);
+				version++;
+			}
 		}
-		return { readPaths, observed, blockingReason };
+		return view;
 	};
 }
 export function traceTail(
@@ -1644,38 +1772,19 @@ export function traceTail(
 	const pathUses = new Map<string, number>();
 	const parents = new Map<number, number>();
 	const replaced = new Set<number>();
-	const writes: TracedWrite[] = [];
+	const live = createLiveProbeState(options.overlayAncestors);
 	const cwds = new Map<number, { value: string }>();
 	const names = new FileBindings();
 	const members = new Set<number>();
 	const pending = new Set<BinaryRecord>();
-	const blockingTaints = new Set<ProvenanceTaint>();
-	let blockingUnsupportedSyscall: string | undefined;
-	let blockingIpcDetail: string | undefined;
-	let blockingIncompleteDetail: string | undefined;
-	const lockConflicts = new Map<string, LiveLockConflict>();
-	const liveEphemeralStates = new Map<string, "absent" | "file" | "dir">();
-	const liveEphemeralObjects = new Set<string>();
+	const addBlockingTaint = (record: BinaryRecord, taint: ProvenanceTaint, detail: string, onTail = true) => {
+		if (!onTail) return;
+		if (!live.blockingTaints.has(taint)) live.blockingTaints.set(taint, detail);
+		record.blockingTaint ??= [taint, detail];
+	};
 	const netlinkSockets = new Set<string>();
 	const liveHermetic = options.hermeticNetwork ? new HermeticNetworkTracker() : undefined;
 	const livePrivateChannels = new Set<string>();
-	const writtenPaths = new Set<string>();
-	const copiedUpDirs = new Set<string>();
-	const readPaths = new Set<string>();
-	const listedPaths = new Set<string>();
-	const missingPaths = new Set<string>();
-	const liveStats = new Map<string, LiveStatObservation>();
-	const liveStatsByPath = new Map<string, Set<string>>();
-	const selfRelatimeKeys = new Set<string>();
-	const clearPathStats = (target: string) => {
-		const keys = liveStatsByPath.get(target);
-		if (!keys) return;
-		for (const key of keys) {
-			liveStats.delete(key);
-			selfRelatimeKeys.delete(key);
-		}
-		liveStatsByPath.delete(target);
-	};
 	let targetStarted = Boolean(options.launchPath);
 	let offset = 0;
 	let version = 0;
@@ -1709,8 +1818,6 @@ export function traceTail(
 					),
 				),
 			];
-		if (record.virtual && !(record.layout & 0xf00))
-			return filePath(record.virtual) ? [lookupPath(record.virtual)!] : [];
 		const found: string[] = [];
 		for (let slot = 0; slot < 2; slot++) {
 			const name = record.operands[slot];
@@ -1784,101 +1891,26 @@ export function traceTail(
 			} else {
 				unsafe = true;
 				record.unsafeRecord = true;
-				if (targetStarted && !record.broker) {
-					blockingTaints.add("trace_incomplete");
-					blockingIncompleteDetail ??= `chdir_unproven:${record.name}`;
-					record.blockingTaint ??= ["trace_incomplete", `trace_incomplete:probe:chdir_unproven:${record.name}`];
-				}
+				if (targetStarted)
+					addBlockingTaint(record, "trace_incomplete", `trace_incomplete:probe:chdir_unproven:${record.name}`);
 			}
 		}
 		if (ok) {
 			// O_EXCL prevents linking this file. Its directory remains a lookup input.
-			if (isOpen(record.name) && temporaryFile(record.file) && !record.broker && !record.pathErrors &&
+			if (isOpen(record.name) && temporaryFile(record.file) && !record.pathErrors &&
 				record.paths?.length === 1 && (openFlagsOf(record) & LINUX_O_EXCLUSIVE_TMPFILE) === LINUX_O_EXCLUSIVE_TMPFILE)
 				record.unnamed = record.file;
-			names.observe(record, !record.broker, resolvedCanonicalPath);
+			names.observe(record, resolvedCanonicalPath);
 		}
-		if (
-			ok &&
-			writesFile(record) &&
-			(record.paths?.length || !endpoint(TWO_FD_COPY_CALLS.has(record.name) ? record.anchors[1] : record.anchors[0]))
-		) {
-			const ephemeralOk = !record.broker && stepEphemeralState(liveEphemeralStates, record, undefined, undefined, liveEphemeralObjects);
-			const writePaths = record.paths?.length ? record.paths : undefined;
-			const followFlags = writePaths?.map((_, slot) => operandFollowsFinal(record, slot));
-			const naming = namingKind(record.name);
-			const tracedWrite: TracedWrite = {
-				at: record.at,
-				endAt: Math.max(record.at, record.endAt ?? record.at),
-				pid: record.pid,
-				opened: isOpen(record.name) || record.name === "mmap",
-				...(record.name === "mmap" ? { mapped: true as const } : {}),
-				...(naming ? { naming } : {}),
-				...(writePaths ? { paths: writePaths } : {}),
-				...(followFlags?.some((follow) => !follow) ? { followFinal: followFlags } : {}),
-				...(!record.broker && writePaths && !ephemeralOk ? { irrevocable: true as const } : {}),
-			};
-			record.tracedWrite = tracedWrite;
-			writes.push(tracedWrite);
-			for (const target of record.paths ?? []) {
-				const dir = path.posix.dirname(target);
-				writtenPaths.add(target);
-				writtenPaths.add(dir);
-				readPaths.delete(target);
-				readPaths.delete(dir);
-				listedPaths.delete(target);
-				listedPaths.delete(dir);
-				missingPaths.delete(target);
-				missingPaths.delete(dir);
-				clearPathStats(target);
-				clearPathStats(dir);
-				if (options.overlayAncestors) {
-					for (let anc = path.posix.dirname(dir); anc && anc !== "/" && !copiedUpDirs.has(anc); anc = path.posix.dirname(anc)) {
-						copiedUpDirs.add(anc);
-						clearPathStats(anc);
-					}
-				}
-			}
-		} else if (
-			ok &&
-			targetStarted &&
-			!record.broker &&
-			(isOpen(record.name) || isExec(record.name) || record.name === "getdents" || record.name === "getdents64")
-		) {
-			const isListing = record.name === "getdents" || record.name === "getdents64";
-			for (const target of record.paths ?? []) {
-				if (writtenPaths.has(target)) continue;
-				if (isListing) listedPaths.add(target);
-				else readPaths.add(target);
-			}
-		} else if (
-			record.result === -2 &&
-			targetStarted &&
-			!record.broker &&
-			(isOpen(record.name) ||
-				isExec(record.name) ||
-				isStat(record.name) ||
-				record.name === "access" ||
-				record.name === "faccessat" ||
-				record.name === "faccessat2" ||
-				record.name === "readlink" ||
-				record.name === "readlinkat")
-		) {
-			for (const target of record.paths ?? []) {
-				if (!writtenPaths.has(target)) missingPaths.add(target);
-			}
-		}
+		const tracedWrite = live.stepWriteOrAccess(record, targetStarted);
+		if (tracedWrite) record.tracedWrite = tracedWrite;
 		if (record.unsupported || record.incomplete || (ok && (fileIoctl(record) || unsafeCalls.has(record.name)))) {
 			unsafe = true;
 			record.unsafeRecord = true;
 		}
-		if (record.name === "image" && !record.broker) targetStarted = true;
-		if (targetStarted && !record.broker && !(record.result !== undefined && [-512, -513, -514, -516].includes(record.result))) {
-			if (record.incomplete) {
-				blockingTaints.add("trace_incomplete");
-				blockingIncompleteDetail ??= record.incomplete;
-				record.blockingTaint ??= ["trace_incomplete", `trace_incomplete:probe:${record.incomplete}`];
-			}
+		if (record.name === "image") targetStarted = true;
+		if (targetStarted && !(record.result !== undefined && [-512, -513, -514, -516].includes(record.result))) {
+			if (record.incomplete) addBlockingTaint(record, "trace_incomplete", `trace_incomplete:probe:${record.incomplete}`);
 			const unsupportedTrigger =
 				record.unsupported
 					? (record.unsupported.name ?? "unsupported")
@@ -1895,33 +1927,25 @@ export function traceTail(
 										)
 									? `fs_semantics:${record.name}:${record.result}`
 									: undefined;
-			if (unsupportedTrigger) {
-				blockingTaints.add("unsupported_syscall");
-				blockingUnsupportedSyscall ??= unsupportedTrigger;
-				record.blockingTaint ??= ["unsupported_syscall", `unsupported_syscall:${unsupportedTrigger}`];
-			}
-			if (ipcCalls.has(record.name)) {
-				blockingTaints.add("ipc");
-				blockingIpcDetail ??= record.name;
-				record.blockingTaint ??= ["ipc", `ipc:${record.name}`];
-			}
+			if (unsupportedTrigger)
+				addBlockingTaint(record, "unsupported_syscall", `unsupported_syscall:${unsupportedTrigger}`);
+			if (ipcCalls.has(record.name)) addBlockingTaint(record, "ipc", `ipc:${record.name}`);
 			const lockFailure = evaluateAdvisoryLockFailure(
 				record,
 				ok,
 				false,
-				(target) => liveEphemeralStates.get(target) === "file",
+				(target) => live.ephemeralStates.get(target) === "file",
 				names.created,
 			);
 			if (lockFailure) {
-				if (lockFailure.kind === "fatal") {
-					blockingTaints.add("ipc");
-					blockingIpcDetail ??= lockFailure.detail;
-				} else if (!lockConflicts.has(lockFailure.target)) {
-					lockConflicts.set(lockFailure.target, {
+				if (lockFailure.kind === "conflict") {
+					const conflict: LiveLockConflict = {
 						path: lockFailure.target, syscall: record.name, result: lockFailure.result, order: record.order, at: record.at,
-					});
+					};
+					record.lockConflict = conflict;
+					if (!live.lockConflicts.has(lockFailure.target)) live.lockConflicts.set(lockFailure.target, conflict);
 				}
-				record.blockingTaint ??= ["ipc", `ipc:${lockFailure.detail}`];
+				addBlockingTaint(record, "ipc", `ipc:${lockFailure.detail}`, lockFailure.kind === "fatal");
 			}
 			if (ok && record.name === "socket" && record.args[0] === 16n) {
 				const ep = endpoint(record.file);
@@ -1934,34 +1958,9 @@ export function traceTail(
 					record.addressFamily !== undefined && record.addressFamily !== 1) ||
 					record.name === "listen" || record.name === "accept" || record.name === "accept4")
 			) {
-				blockingTaints.add("network");
-				record.blockingTaint ??= ["network", "network"];
+				addBlockingTaint(record, "network", "network");
 			}
-			if (ok && isStat(record.name) && record.stat && record.paths?.length === 1) {
-				const target = record.paths[0]!;
-				if (!writtenPaths.has(target) && !copiedUpDirs.has(target)) {
-					const follow = operandFollowsFinal(record, 0);
-					const statKey = `${target}\0${follow ? "1" : "0"}\0${record.stat.fields?.join(",") ?? ""}`;
-					const prev = liveStats.get(statKey);
-					const selfRelatime =
-						prev !== undefined &&
-						prev.digest !== record.stat.digest &&
-						isSelfRelatimeAdvance(prev, record.stat, readPaths.has(target) || listedPaths.has(target));
-					if (selfRelatime) {
-						selfRelatimeKeys.add(statKey);
-						liveStats.set(statKey, { ...record.stat, target, follow });
-					} else if (prev !== undefined && prev.digest !== record.stat.digest && !selfRelatimeKeys.has(statKey)) {
-						liveStats.set(statKey, { ...prev, mutated: true });
-					} else if (!prev?.mutated) {
-						liveStats.set(statKey, { ...record.stat, target, follow });
-					}
-					if (!selfRelatimeKeys.has(statKey)) {
-						let keys = liveStatsByPath.get(target);
-						if (!keys) liveStatsByPath.set(target, (keys = new Set()));
-						keys.add(statKey);
-					}
-				}
-			}
+			live.stepStat(record);
 		}
 	}
 	async function advance() {
@@ -1981,7 +1980,6 @@ export function traceTail(
 			if (options.launchPath) {
 				if (
 					!members.size &&
-					!record.broker &&
 					record.name === "image" &&
 					(record.image === options.launchPath || record.beforeExec?.operands.includes(options.launchPath))
 				)
@@ -2014,25 +2012,16 @@ export function traceTail(
 		get version() {
 			return version;
 		},
-		writes,
-		blockingTaints,
-		get blockingUnsupportedSyscall() {
-			return blockingUnsupportedSyscall;
-		},
-		get blockingIpcDetail() {
-			return blockingIpcDetail;
-		},
-		get blockingIncompleteDetail() {
-			return blockingIncompleteDetail;
-		},
-		lockConflicts,
-		liveStats,
-		liveStatsByPath,
-		selfRelatimeKeys,
-		readPaths,
-		listedPaths,
-		missingPaths,
-		writtenPaths,
+		writes: live.writes,
+		blockingTaints: live.blockingTaints,
+		lockConflicts: live.lockConflicts,
+		liveStats: live.liveStats,
+		liveStatsByPath: live.liveStatsByPath,
+		selfRelatimeKeys: live.selfRelatimeKeys,
+		readPaths: live.readPaths,
+		listedPaths: live.listedPaths,
+		missingPaths: live.missingPaths,
+		writtenPaths: live.writtenPaths,
 		get unsafe() {
 			return unsafe || [...pending].some(isUnsafePendingRecord);
 		},
@@ -2067,10 +2056,7 @@ export function traceTail(
 			names.clear();
 			members.clear();
 			pending.clear();
-			liveStats.clear();
-			liveStatsByPath.clear();
-			selfRelatimeKeys.clear();
-			missingPaths.clear();
+			live.clear();
 		},
 	};
 	return tail;
@@ -2152,10 +2138,7 @@ function resolveExecutionRoot(
 	const candidates: { pid: number; start: number; depth: number }[] = [];
 	for (const [pid, lines] of byPid) {
 		const start = lines.findIndex(
-			(record) =>
-				record.name === "image" &&
-				!record.broker &&
-				(record.paths?.includes(target) || record.image === target),
+			(record) => record.name === "image" && (record.paths?.includes(target) || record.image === target),
 		);
 		if (start < 0) continue;
 		let parent = pid;
@@ -2252,7 +2235,7 @@ export async function findEphemeralSubtreeWrites(
 			for (const record of lines) {
 				const yieldPromise = slice();
 				if (yieldPromise) await yieldPromise;
-				if (!record.broker) mutableOrdered.push(record);
+				mutableOrdered.push(record);
 			}
 		}
 		if (mutableOrdered.length > 1) mutableOrdered.sort((a, b) => a.order - b.order);
@@ -2262,7 +2245,6 @@ export async function findEphemeralSubtreeWrites(
 	for (const record of ordered) {
 		const yieldPromise = slice();
 		if (yieldPromise) await yieldPromise;
-		if (record.broker) continue;
 		const ok = record.result !== undefined && record.result >= 0;
 		if (!ok || !writesFile(record)) continue;
 		if (!record.paths?.length) {
@@ -2285,7 +2267,6 @@ export async function findEphemeralSubtreeWrites(
 		if (yieldPromise) await yieldPromise;
 		if (localUses) for (const name of record.paths ?? [])
 			if (writtenPaths.has(name)) localUses.set(name, (localUses.get(name) ?? 0) + 1);
-		if (record.broker) continue;
 		if (record.incomplete || record.unsupported || record.pending) {
 			if (!record.paths?.length || record.paths.some((p) => writtenPaths.has(p))) return undefined;
 			continue;
@@ -2597,7 +2578,7 @@ export async function observeExecution(
 			Boolean(record.descriptorPath) &&
 			Boolean(record.anchors[0]) &&
 			record.resolved.length === 0;
-		if (record.pathErrors && !emptyPathStat && (!record.virtual || record.layout & 0xf00))
+		if (record.pathErrors && !emptyPathStat)
 			incomplete.add("unreadable_path:" + name);
 		if (record.incomplete || (record.pending && !record.exec)) {
 			incomplete.add(record.incomplete ?? "unfinished:" + name);
@@ -2756,7 +2737,7 @@ export async function observeExecution(
 			(isStat(name) || streamMetaCalls.has(name) || socketQuery || result === -11)
 		)
 			streamMetadataObserved = true;
-		if (ok) opened.observe(record, true);
+		if (ok) opened.observe(record);
 		if (ok && isOpen(name) && !record.unnamed) for (const entry of paths ?? []) recordOpened(entry);
 		if (isExec(name) && ok) for (const target of paths ?? []) recordOpened(target);
 		if ((name === "pipe" || name === "pipe2" || name === "socketpair") && ok)

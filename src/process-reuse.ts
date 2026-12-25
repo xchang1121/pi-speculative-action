@@ -126,13 +126,16 @@ export interface SharedValidationCache {
 	listSource?: FilesystemReadView;
 	list?: ReturnType<typeof sharedWalk<Promise<Awaited<ReturnType<typeof captureFilesystemEntry>>>, string>>;
 	inodes: Map<string, { readonly dev: bigint; readonly ino: bigint; contents: boolean; atime: boolean }>;
-	depsByInode: Map<string, { readonly stats: Set<string>; readonly observed: Set<string> }>;
+	depsByInode: Map<string, Set<string>>;
 	validatedNodes: Map<Sha256Digest, CachedValidatedNode>;
 	nodesByInode: Map<string, Set<Sha256Digest>>;
 	parentNodesByChild: Map<Sha256Digest, Set<Sha256Digest>>;
-	ephemeralStats: Set<string>;
-	ephemeralObserved: Set<string>;
+	ephemeralKeys: Set<string>;
 	ancestorCache: Map<string, { readonly dev: bigint; readonly ino: bigint; readonly isSymlink: boolean }>;
+}
+function evictSharedKey(cache: SharedValidationCache, key: string): void {
+	if (key.charCodeAt(1) === 0) cache.syncStats.delete(key);
+	else cache.observed.delete(key);
 }
 export function createSharedValidationCache(): SharedValidationCache {
 	return {
@@ -143,8 +146,7 @@ export function createSharedValidationCache(): SharedValidationCache {
 		validatedNodes: new Map(),
 		nodesByInode: new Map(),
 		parentNodesByChild: new Map(),
-		ephemeralStats: new Set(),
-		ephemeralObserved: new Set(),
+		ephemeralKeys: new Set(),
 		ancestorCache: new Map(),
 	};
 }
@@ -159,8 +161,7 @@ function resetSharedValidationCache(cache: SharedValidationCache, version: bigin
 	cache.validatedNodes.clear();
 	cache.nodesByInode.clear();
 	cache.parentNodesByChild.clear();
-	cache.ephemeralStats.clear();
-	cache.ephemeralObserved.clear();
+	cache.ephemeralKeys.clear();
 }
 function resolveAncestorChain(
 	startPath: string,
@@ -274,15 +275,13 @@ function bindSharedCachePath(
 	logicalPath: string,
 	follow: boolean,
 	strength: DependencyContinuityStrength,
-	kind: "stat" | "observed",
 	entryKey: string,
 	proof?: ValidatedPathProof,
 ): boolean {
 	const leafContents = strength !== "binding";
 	const leafAtime = strength === "version";
 	const markEphemeral = () => {
-		if (kind === "stat") cache.ephemeralStats.add(entryKey);
-		else cache.ephemeralObserved.add(entryKey);
+		cache.ephemeralKeys.add(entryKey);
 		return false;
 	};
 	const recordInode = (dev: bigint, ino: bigint, contents: boolean, atime: boolean) => {
@@ -295,9 +294,8 @@ function bindSharedCachePath(
 			cache.inodes.set(key, { dev, ino, contents, atime });
 		}
 		let deps = cache.depsByInode.get(key);
-		if (!deps) cache.depsByInode.set(key, (deps = { stats: new Set(), observed: new Set() }));
-		if (kind === "stat") deps.stats.add(entryKey);
-		else deps.observed.add(entryKey);
+		if (!deps) cache.depsByInode.set(key, (deps = new Set()));
+		deps.add(entryKey);
 	};
 	const recordChain = (chain: readonly ValidatedBindingNode[], trackLeafContents: boolean, trackLeafAtime: boolean) => {
 		for (let i = 0; i < chain.length; i++) {
@@ -394,10 +392,8 @@ export async function withDependencyValidationScope<T>(
 							if (!delta) {
 								resetSharedValidationCache(cache, currentVersion);
 							} else {
-								for (const key of cache.ephemeralStats) cache.syncStats.delete(key);
-								for (const key of cache.ephemeralObserved) cache.observed.delete(key);
-								cache.ephemeralStats.clear();
-								cache.ephemeralObserved.clear();
+								for (const key of cache.ephemeralKeys) evictSharedKey(cache, key);
+								cache.ephemeralKeys.clear();
 								cache.listSource = undefined;
 								cache.list = undefined;
 								const dirty = delta.unstable?.size
@@ -406,8 +402,7 @@ export async function withDependencyValidationScope<T>(
 								for (const inodeKey of dirty) {
 									const deps = cache.depsByInode.get(inodeKey);
 									if (deps) {
-										for (const statKey of deps.stats) cache.syncStats.delete(statKey);
-										for (const obsKey of deps.observed) cache.observed.delete(obsKey);
+										for (const key of deps) evictSharedKey(cache, key);
 										cache.depsByInode.delete(inodeKey);
 									}
 									const affectedNodes = cache.nodesByInode.get(inodeKey);
@@ -467,15 +462,9 @@ export async function withDependencyValidationScope<T>(
 				cacheVersion,
 			};
 			const result = await run((rawCertificate, options) => {
-				const certificate = normalizeDependencyCertificate(rawCertificate);
 				const merged: ProvenanceValidationContext = { ...context, ...options };
-				if (!certificate.complete)
-					return Promise.resolve({ status: "indeterminate", reason: "trace_incomplete", filesRead: 0, bytesRead: 0 });
-				const accepted = new Set(merged.acceptedTaints ?? []);
-				const blocking = certificate.taints.filter((taint) => !accepted.has(taint));
-				if (blocking.length)
-					return Promise.resolve({ status: "indeterminate", reason: `tainted:${blocking.join(",")}`, filesRead: 0, bytesRead: 0 });
-				return validateDependenciesInView(certificate, merged, source, scope);
+				const checked = checkCertificateEligibility(rawCertificate, merged.acceptedTaints);
+				return "status" in checked ? Promise.resolve(checked) : validateDependenciesInView(checked, merged, source, scope);
 			});
 			await borrowed?.verify();
 			return result;
@@ -523,37 +512,37 @@ function dependencyObservationKey(expected: DynamicDependency): string {
 			return `free_port\0${expected.port}`;
 	}
 }
+function checkCertificateEligibility(
+	rawCertificate: DynamicDependencyCertificateInput,
+	acceptedTaints?: readonly ProvenanceTaint[],
+): DynamicDependencyCertificate | DynamicDependencyValidation {
+	const certificate = normalizeDependencyCertificate(rawCertificate);
+	if (!certificate.complete) return { status: "indeterminate", reason: "trace_incomplete", filesRead: 0, bytesRead: 0 };
+	const accepted = new Set(acceptedTaints ?? []);
+	const blocking = certificate.taints.filter((taint) => !accepted.has(taint));
+	return blocking.length
+		? { status: "indeterminate", reason: `tainted:${blocking.join(",")}`, filesRead: 0, bytesRead: 0 }
+		: certificate;
+}
 /** Validate reusable dynamic evidence without requiring a persisted process result. */
 export async function validateDynamicDependencyCertificate(
 	rawCertificate: DynamicDependencyCertificateInput,
 	context: ProvenanceValidationContext = {},
 ): Promise<DynamicDependencyValidation> {
 	context.signal?.throwIfAborted();
-	const certificate = normalizeDependencyCertificate(rawCertificate);
-	const indeterminate = (reason: string): DynamicDependencyValidation => ({
-		status: "indeterminate",
-		reason,
-		filesRead: 0,
-		bytesRead: 0,
-	});
-	if (!certificate.complete) return indeterminate("trace_incomplete");
-	const acceptedTaints = new Set(context.acceptedTaints ?? []);
-	const blockingTaints = certificate.taints.filter((taint) => !acceptedTaints.has(taint));
-	if (blockingTaints.length) return indeterminate(`tainted:${blockingTaints.join(",")}`);
-	if (context.sharedCache) {
-		return withDependencyValidationScope(context, (check) => check(certificate, context)).catch((error) => {
-			context.signal?.throwIfAborted();
-			return indeterminate(`validation_error:filesystem_view:${errorMessage(error)}`);
-		});
-	}
+	const checked = checkCertificateEligibility(rawCertificate, context.acceptedTaints);
+	if ("status" in checked) return checked;
+	const onError = (error: unknown): DynamicDependencyValidation => {
+		context.signal?.throwIfAborted();
+		return { status: "indeterminate", reason: `validation_error:filesystem_view:${errorMessage(error)}`, filesRead: 0, bytesRead: 0 };
+	};
+	if (context.sharedCache)
+		return withDependencyValidationScope(context, (check) => check(checked, context)).catch(onError);
 	const borrowed = typeof context.readView === "function" ? undefined : context.readView;
 	return withFilesystemReadView(
-		certificate.tree ? borrowed : FilesystemReadView.ambient(),
-		(source) => validateDependenciesInView(certificate, context, source),
-	).catch((error) => {
-		context.signal?.throwIfAborted();
-		return indeterminate(`validation_error:filesystem_view:${errorMessage(error)}`);
-	});
+		checked.tree ? borrowed : FilesystemReadView.ambient(),
+		(source) => validateDependenciesInView(checked, context, source),
+	).catch(onError);
 }
 async function validateDependenciesInView(
 	certificate: DynamicDependencyCertificate,
@@ -777,11 +766,11 @@ async function validateDependenciesInView(
 			expected.kind === "free_port" ||
 			(expected.kind === "file" && Boolean(expected.aliases?.length))
 		) {
-			cache.ephemeralObserved.add(obsKey);
+			cache.ephemeralKeys.add(obsKey);
 			return;
 		}
 		const follow = expected.kind === "metadata" ? expected.followSymlinks : false;
-		bindSharedCachePath(cache, physicalPath, expected.path, follow, dependencyContinuityStrength(expected), "observed", obsKey, proof);
+		bindSharedCachePath(cache, physicalPath, expected.path, follow, dependencyContinuityStrength(expected), obsKey, proof);
 	};
 	const readStatSync = (
 		view: FilesystemReadView,
@@ -819,7 +808,7 @@ async function validateDependenciesInView(
 					...(proof ? { proof } : {}),
 				});
 				if (scope?.sharedCache)
-					bindSharedCachePath(scope.sharedCache, physicalPath, logicalPath, follow, atime ? "version" : "non_atime", "stat", statKey, proof);
+					bindSharedCachePath(scope.sharedCache, physicalPath, logicalPath, follow, atime ? "version" : "non_atime", statKey, proof);
 			}
 			return { ok: true as const, stat: observed.stat, resolvedPath: observed.resolvedPath, proof };
 		} catch (error) {
@@ -827,7 +816,7 @@ async function validateDependenciesInView(
 			if (missing(error)) {
 				if (shareable && sharedCacheConsistent()) {
 					syncStats.set(statKey, null);
-					scope?.sharedCache?.ephemeralStats.add(statKey);
+					scope?.sharedCache?.ephemeralKeys.add(statKey);
 				}
 				return { ok: false as const, value: undefined };
 			}
@@ -837,6 +826,7 @@ async function validateDependenciesInView(
 			};
 		}
 	};
+	let occupiedPorts: ReadonlySet<number> | undefined;
 	const trySyncExpected = (
 		expected: DynamicDependency,
 	):
@@ -846,7 +836,15 @@ async function validateDependenciesInView(
 				readonly proof?: ValidatedPathProof;
 		  }
 		| undefined => {
-		if (expected.kind === "symlink" || expected.kind === "lock" || expected.kind === "free_port") return undefined;
+		if (expected.kind === "free_port") {
+			return {
+				physicalPath: expected.path,
+				value: (occupiedPorts ??= readOccupiedHostPortsSync()).has(expected.port)
+					? undefined
+					: { kind: "free_port", path: expected.path, port: expected.port },
+			};
+		}
+		if (expected.kind === "symlink") return undefined;
 		const physicalPath = resolvePhysical(expected.path, expected);
 		if (!physicalPath) return { value: `path_unmapped:${expected.path}` };
 		const view = readView(physicalPath);
@@ -877,6 +875,16 @@ async function validateDependenciesInView(
 			recordValidatedProof(physicalPath, proof);
 			return proof;
 		};
+		if (expected.kind === "lock") {
+			const proof = withSyncProof(false);
+			return {
+				physicalPath,
+				proof,
+				value: st.stat.isFile() && !isFileLockHeldSync(st.stat, expected.exclusive)
+					? { kind: "lock", path: expected.path, exclusive: expected.exclusive }
+					: undefined,
+			};
+		}
 		if (expected.kind === "metadata") {
 			const proof = withSyncProof(follow);
 			const projected = context.projectMetadata ? context.projectMetadata(physicalPath, st.stat) : st.stat;
@@ -1010,7 +1018,6 @@ async function validateDependenciesInView(
 	walkTreeSync(root);
 	const syncEarly = await finishEarly();
 	if (syncEarly) return syncEarly;
-	let occupiedPorts: ReadonlySet<number> | undefined;
 	if (pendingAsync.length) {
 		await mapFilesystem(
 			pendingAsync,
@@ -1018,13 +1025,13 @@ async function validateDependenciesInView(
 				if (earlyStale || indeterminateReason) return;
 				let result: DynamicDependency | string | undefined;
 				let capturedProof: ValidatedPathProof | undefined;
-				const physicalPath = expected.kind === "free_port" ? expected.path : resolvePhysical(expected.path, expected);
+				const physicalPath = resolvePhysical(expected.path, expected);
 				try {
 					if (!physicalPath) result = `path_unmapped:${expected.path}`;
 					else {
 						const view = readView(physicalPath);
 						const normalizedPhysical = path.resolve(physicalPath);
-						const shareable = expected.kind !== "free_port" && isDirectHostTarget(expected.path, physicalPath);
+						const shareable = isDirectHostTarget(expected.path, physicalPath);
 						const needProof = needProofFor(shareable);
 						const onStat = needProof
 							? (target: string, stat: BigIntStats, follow = false, resolvedPath?: string) => {
@@ -1082,14 +1089,14 @@ async function validateDependenciesInView(
 									expected.fields, view, undefined, context.projectMetadata, onStat,
 								);
 								break;
-							case "lock":
-								result = await probeLock(physicalPath, expected.path, expected.exclusive, view, onStat);
+							case "lock": {
+								const info = await view.stat(physicalPath);
+								onStat?.(physicalPath, info, false);
+								result = info.isFile() && !isFileLockHeldSync(info, expected.exclusive)
+									? { kind: "lock", path: expected.path, exclusive: expected.exclusive }
+									: undefined;
 								break;
-							case "free_port":
-								result = (occupiedPorts ??= readOccupiedHostPortsSync()).has(expected.port)
-									? undefined
-									: { kind: "free_port", path: expected.path, port: expected.port };
-								break;
+							}
 						}
 					}
 				} catch (error) {
@@ -1129,7 +1136,7 @@ async function validateDependenciesInView(
 			const inodeSet = new Set<string>();
 			for (const dep of node.own) {
 				const obsKey = dependencyObservationKey(dep);
-				if (cache.ephemeralObserved.has(obsKey)) return false;
+				if (cache.ephemeralKeys.has(obsKey)) return false;
 				const entry = scope!.observed.get(obsKey);
 				if (!entry?.physicalPath || entry.proof?.kind !== "object") return false;
 				const norm = path.resolve(entry.physicalPath);
@@ -1242,20 +1249,7 @@ export function describeStaleDependency(
 	}
 	return `${expected.path} [kind=${expected.kind} mode=${mode}${fields}${stage ? ` stage=${stage}` : ""} mismatch=${mismatch}]`;
 }
-/** A lock still holds as a dependency while no one holds one it would conflict with: /proc/locks lists every flock, record and
- * open-file lock by device and inode. A missing file is gone, not made. */
 type DependencyOf<Kind extends DynamicDependency["kind"]> = Extract<DynamicDependency, { kind: Kind }>;
-async function probeLock(
-	physicalPath: string,
-	logicalPath: string,
-	exclusive: boolean,
-	view: FilesystemReadView,
-	onStat?: (physicalPath: string, stat: BigIntStats, follow?: boolean, resolvedPath?: string) => void,
-): Promise<DependencyOf<"lock"> | undefined> {
-	const info = await view.stat(physicalPath);
-	onStat?.(physicalPath, info, false);
-	return info.isFile() && !isFileLockHeldSync(info, exclusive) ? { kind: "lock", path: logicalPath, exclusive } : undefined;
-}
 function buildMetadataDependency(
 	logicalPath: string,
 	followSymlinks: boolean,
@@ -1817,6 +1811,7 @@ export class ProcessReusePlanner {
 }
 interface ProcessInputView {
 	readonly root: string;
+	readonly baseline?: object;
 	readonly modified: (target: string) => boolean;
 }
 export interface ProcessWait {

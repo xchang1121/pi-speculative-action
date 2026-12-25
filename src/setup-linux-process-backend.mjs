@@ -249,17 +249,6 @@ async function executable(candidates) {
 	}
 	throw new Error(`Executable not found: ${candidates.join(" or ")}`);
 }
-async function missingExecutables(candidates) {
-	const results = await Promise.all(
-		candidates.map((candidate) =>
-			executable([candidate]).then(
-				() => undefined,
-				() => candidate,
-			),
-		),
-	);
-	return results.filter(Boolean);
-}
 async function optional(label, operation) {
 	try {
 		await operation();

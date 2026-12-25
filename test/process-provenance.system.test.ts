@@ -788,7 +788,7 @@ linux("allows pidfd_send_signal and waitid(P_PIDFD) on traced child processes wi
 	expect(b.fixture.backend.actorMetrics().wholeCommandHits).toBe(first.wholeCommandHits + 1);
 });
 
-test("executionRecords retires calls safely across out-of-order rejection, exit, and return frames", () => {
+test("executionRecords retires calls safely across out-of-order interrupt and return frames", () => {
 	const makeHeader = (id: bigint, kind: number, size: number, error = 0, pid = 42) => {
 		const buf = Buffer.alloc(48 + size);
 		buf.writeBigUInt64LE(1n, 0);
@@ -811,18 +811,13 @@ test("executionRecords retires calls safely across out-of-order rejection, exit,
 		return f;
 	};
 	const chunks: Buffer[] = [
-		// Case 1: kind 5 (rejected) arrives before kind 20 (PI_RETURN)
-		call(1n, 262 /* newfstatat */),
-		makeHeader(1n, 5, 0),
-		ret(1n, -2n),
-		// Case 2: kind 9 (interrupted) arrives before kind 4 (broker response) and kind 20
+		// kind 9 (interrupted) arrives before kind 20 (PI_RETURN)
 		call(2n, 257 /* openat */),
 		makeHeader(2n, 9, 0),
-		makeHeader(2n, 4, 24),
+		ret(2n, -2n),
 	];
 	const reader = observer.executionRecords(() => chunks.splice(0));
 	expect(() => reader.read()).not.toThrow();
-	expect(reader.journal.some((r) => r.incomplete === "native_metadata_rejected")).toBe(true);
 	expect(reader.journal.some((r) => r.incomplete === "interrupted_execution_call:openat")).toBe(true);
 });
 
@@ -858,4 +853,70 @@ linux("directory-entry absence continuity ignores sibling churn and rejects targ
 		proof.close();
 		await rm(root, { recursive: true, force: true });
 	}
+});
+
+linux("strips kernel-proven pure relatime advance on external symlinks at session seal", { timeout: 60000 }, async () => {
+	const settled = Promise.withResolvers<void>();
+	await using b = await openBench("pi-symlink-relatime-", {
+		config: { processReuse: { environmentMode: "allowlist", environmentKeys: ["PATH", "LANG", "HOME"], replayAcceptedTaints: [...BASE_TAINTS, "confinement_observation"] } },
+		onEvent(event) {
+			if (event.type === "candidate" && event.state.status !== "running") settled.resolve();
+		},
+	}, {});
+	const extDir = await mkdtemp(path.join(os.homedir(), ".pi-ext-symlink-"));
+	try {
+		const target = path.join(extDir, "real-file");
+		const link = path.join(extDir, "link-file");
+		await writeFile(target, "hello-relatime\n");
+		await symlink("real-file", link);
+		const mtime = new Date(Date.now() - 48 * 3600 * 1000);
+		const atime = new Date(Date.now() - 36 * 3600 * 1000);
+		await lutimes(target, atime, mtime);
+		await lutimes(link, atime, mtime);
+		await b.fixture.prepare();
+		await b.host.start();
+		const command = `stat -c %F '${link}' && cat '${link}'`;
+		await b.host.preview("bash", { command });
+		await settled.promise;
+		const finished = b.host.events.find((ev) => ev.type === "candidate" && ev.state.status !== "running");
+		expect(finished && finished.type === "candidate" ? finished.state.status : undefined, JSON.stringify(finished)).toBe("succeeded");
+		expect(await b.run(command)).toContain("hello-relatime");
+		expect(b.host.actors.at(-1)?.settlement.provider).toMatchObject({ kind: "actor", origin: "preview" });
+	} finally {
+		await rm(extDir, { recursive: true, force: true });
+	}
+});
+
+linux("allows .. ascent through a self-created non-symlink workspace dir while failing closed on created symlinks", async () => {
+	let settled = Promise.withResolvers<void>();
+	await using b = await openBench("pi-ascend-created-dir-", {
+		config: { processReuse: { environmentMode: "allowlist", environmentKeys: ["PATH", "LANG", "HOME"], replayAcceptedTaints: [...BASE_TAINTS, "confinement_observation"] } },
+		onEvent(event) {
+			if (event.type === "candidate" && event.state.status !== "running") settled.resolve();
+		},
+	}, {});
+	await mkdir(path.join(b.fixture.workspace, "src"), { recursive: true });
+	await mkdir(path.join(b.fixture.workspace, "deep", "sub"), { recursive: true });
+	await writeFile(path.join(b.fixture.workspace, "src", "input.txt"), "payload-ok\n");
+	await writeFile(path.join(b.fixture.workspace, "deep", "secret.txt"), "deep-secret\n");
+	await b.fixture.prepare();
+	await b.host.start();
+	const goodCmd = `node -e 'const fs=require("fs");fs.mkdirSync("ylwrap_tmp");process.stdout.write(fs.readFileSync("ylwrap_tmp/../src/input.txt","utf8"));fs.rmdirSync("ylwrap_tmp")'`;
+	await b.host.preview("bash", { command: goodCmd });
+	await settled.promise;
+	const goodDone = b.host.events.find((ev) => ev.type === "candidate" && ev.state.status !== "running");
+	expect(goodDone && goodDone.type === "candidate" ? goodDone.state.status : undefined, JSON.stringify(goodDone)).toBe("succeeded");
+	expect(await b.run(goodCmd)).toContain("payload-ok");
+	expect(b.host.actors.at(-1)?.settlement.provider).toMatchObject({ kind: "actor", origin: "preview" });
+	await b.host.finish();
+
+	// Negative soundness check: ascending .. through a newly created symlink in the same process MUST fail closed.
+	settled = Promise.withResolvers<void>();
+	await b.host.start();
+	const badCmd = `node -e 'const fs=require("fs");fs.symlinkSync("deep/sub","link_tmp");process.stdout.write(fs.readFileSync("link_tmp/../secret.txt","utf8"));fs.unlinkSync("link_tmp")'`;
+	await b.host.preview("bash", { command: badCmd });
+	await settled.promise;
+	const badEvents = b.host.events.filter((ev) => ev.type === "candidate" && ev.state.status !== "running");
+	const badDone = badEvents.at(-1);
+	expect(badDone && badDone.type === "candidate" ? badDone.state.status : undefined, JSON.stringify(badDone)).toBe("failed");
 });
