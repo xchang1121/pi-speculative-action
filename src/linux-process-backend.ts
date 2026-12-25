@@ -913,9 +913,10 @@ function mountsChanged(session: ProcessComputation) {
 type ActiveSession = Awaited<ReturnType<LinuxProcessReuseBackend["allocateSession"]>>["session"];
 /** Preimages and final effects use the same mount-relative versions, even after process exit. */
 function processInputView(session: ActiveSession, trace: TraceTail) {
-	const { sourceRoot, baselineFrontier } = session.workspace;
+	const { sourceRoot, baselineFrontier, baselineVersion } = session.workspace;
 	return {
 		root: session.projection.workspaceRoot,
+		baseline: baselineVersion,
 		modified: (path: string) => {
 			if (trace.writtenPaths?.has(path)) return true;
 			if (!baselineFrontier?.size) return false;
@@ -3780,10 +3781,11 @@ export class LinuxProcessReuseBackend {
 							if (watched && version && waiting?.size) {
 								for (const [wait, cursor] of waiting) {
 									if (!wait.inputs) continue;
+									const sameBaseline = version.baseline !== undefined && version.baseline === wait.inputs.baseline;
 									for (let i = cursor; i < watched.observed.length; i++) {
 										if (wait.signal.aborted || stopped()) break;
 										const target = session.projection.toLogical(watched.observed[i]!);
-										if (!version.modified(target) && !wait.inputs.modified(target)) continue;
+										if (sameBaseline && !version.modified(target) && !wait.inputs.modified(target)) continue;
 										if (await compare(target, wait.inputs.root).catch(() => true)) {
 											wait.decline();
 											break;

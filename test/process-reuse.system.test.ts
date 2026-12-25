@@ -211,8 +211,11 @@ test("follows pending reads across image boundaries without folding in other int
 	// Subtree writes appear in the child's live probe without folding in sibling PID writes.
 	finish(begin(257, 0x1021, [-100, 0, 0o102], ["/cache/child.out"], 0, 101), 6, 101);
 	finish(begin(257, 0x1021, [-100, 0, 0o102], ["/cache/sibling.out"], 0, 102), 7, 102);
+	// ENOENT lookups also enter observed so cross-baseline handoff waits detect absent-vs-present conflicts immediately.
+	finish(begin(257, 0x1021, [-100, 0, 0], ["missing.mk"], 0, 101), -2, 101);
 	const after = poll(await tail.read());
 	expect(after.readPaths).toEqual(new Set(["/work/first", "/work/late"]));
+	expect(after.observed).toContain("/work/missing.mk");
 	expect(after.writes.flatMap((w) => w.paths ?? [])).toEqual(["/cache/child.out"]);
 	expect(after.writtenPaths?.has("/cache/sibling.out")).toBe(false);
 });

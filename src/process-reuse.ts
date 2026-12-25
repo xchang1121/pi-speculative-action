@@ -1811,6 +1811,7 @@ export class ProcessReusePlanner {
 }
 interface ProcessInputView {
 	readonly root: string;
+	readonly baseline?: object;
 	readonly modified: (target: string) => boolean;
 }
 export interface ProcessWait {

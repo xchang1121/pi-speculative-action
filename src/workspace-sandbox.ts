@@ -1639,6 +1639,8 @@ export interface SandboxWorkspaceContext {
 	readonly sandboxRoot: string;
 	readonly processRoot: string;
 	readonly baselineFrontier?: Pick<ReadonlyMap<string, unknown>, "size" | "has">;
+	/** Shared identity token for the workspace baseline generation (symmetric across ThinkFS and OverlayFS). */
+	readonly baselineVersion?: object;
 	readonly checkpointModified?: () => Iterable<string>;
 	/** Native metadata for pinned snapshot objects; shared by every process in this private workspace. */
 	readonly metadataImage?: string;
@@ -2245,6 +2247,7 @@ function createWorkspaceObservation(
 		...data,
 		contents,
 		structure,
+		baselineVersion: data.thinkfsBaseline?.generation ?? data.liveOriginal ?? data.overlay?.baseline ?? data.baseline,
 		checkpointModified: () => data.baselineFrontier.keys(),
 		transactions: {
 			begin: async (options) => {

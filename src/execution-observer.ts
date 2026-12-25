@@ -1693,9 +1693,18 @@ export function watchExecutionInputs(
 		}
 		if (
 			record.result !== undefined &&
-			record.result >= 0 &&
+			(record.result >= 0 || record.result === -2) &&
 			record.paths?.length &&
-			(isOpen(record.name) || isExec(record.name) || isStat(record.name) || record.name === "getdents" || record.name === "getdents64")
+			(isOpen(record.name) ||
+				isExec(record.name) ||
+				isStat(record.name) ||
+				record.name === "access" ||
+				record.name === "faccessat" ||
+				record.name === "faccessat2" ||
+				record.name === "readlink" ||
+				record.name === "readlinkat" ||
+				record.name === "getdents" ||
+				record.name === "getdents64")
 		) {
 			for (const target of record.paths) {
 				if (!observedSet.has(target)) {
