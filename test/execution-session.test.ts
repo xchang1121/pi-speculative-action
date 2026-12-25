@@ -1409,3 +1409,68 @@ test("blocks late previews for already-launched callIDs and late exact proposals
 		await host.dispose();
 	}
 });
+
+test("speculate retries cleanly on a new workspace generation after joining a dying prior-generation producer", async () => {
+	const route: SpeculativeExecutionRoute = {
+		backend: "linux_process_reuse",
+		fingerprint: "sandbox",
+		scope: "runtime",
+		isolation: "runtime_sandbox",
+		reuse: "exclusive_branch",
+	};
+	const firstGate = gated();
+	const secondGate = gated();
+	let forks = 0;
+	let failFirst: ((transient: boolean) => void) | undefined;
+	const session = new LocalExecutionSession<string>({
+		settings: () => ({ maxConcurrentActions: 4, resourceCacheMaxEntries: 16, resourceCacheMaxBytes: 4096 }),
+		key: async (call) => PI_ACTION_SEMANTICS.buildKey(call.tool, call.input, process.cwd(), undefined, { fingerprint: "sandbox" }),
+		effect: (key) => PI_ACTION_SEMANTICS.effect(key),
+		route: async () => route,
+		authorize: async () => ({ ok: true }),
+		capture: async () => undefined,
+		native: async () => "native",
+		fork: async (_call, _key, _route, _runID, signal, resources) => {
+			const attempt = ++forks;
+			if (attempt === 1) {
+				failFirst = (transient) => resources.onUnadoptable?.("input_changed:src/a.rs", { transient });
+				await Promise.race([firstGate.wait(), aborted(signal, firstGate)]);
+			} else {
+				await Promise.race([secondGate.wait(), aborted(signal, secondGate)]);
+			}
+			signal.throwIfAborted();
+			return {
+				...capturedText(`spec:${attempt}`, async () => `spec:${attempt}`),
+				backend: route.backend,
+				compatibility: { status: "compatible", backend: route.backend, executionFingerprint: route.fingerprint },
+				resources: [],
+				commit: async () => `spec:${attempt}`,
+				dispose: async () => {},
+			};
+		},
+	});
+	try {
+		const cmd: ExecutionCall = { tool: "bash", input: { command: "cargo build -p ruff_linter" } };
+		const oldRun = session.speculate(cmd);
+		await firstGate.entered;
+		// Workspace changes to a new generation while the old-generation producer is still running.
+		session.invalidateWorkspace({ writtenPaths: [path.join(process.cwd(), "src/a.rs")] });
+		const next1 = session.speculate(cmd);
+		const next2 = session.speculate(cmd);
+		// Let both new-generation peers join the dying old-generation producer before it fails.
+		await new Promise((resolve) => setTimeout(resolve, 20));
+		failFirst!(false);
+		firstGate.release();
+		expect(await oldRun.completion).toMatchObject({ status: "rejected", reason: "process_provenance_indeterminate" });
+		await secondGate.entered;
+		secondGate.release();
+		const [r1, r2] = await Promise.all([next1.completion, next2.completion]);
+		expect(r1).toMatchObject({ status: "completed", output: "spec:2" });
+		expect(r2).toMatchObject({ status: "completed", output: "spec:2" });
+		expect(forks).toBe(2);
+	} finally {
+		firstGate.release();
+		secondGate.release();
+		await session.close();
+	}
+});

@@ -3006,6 +3006,9 @@ export class ResourceVersionManager {
 		this.watcher = undefined;
 		this.events.length = 0;
 	}
+	recordWrite(changedPath: string): void {
+		if (this.status === "watching") this.changed(changedPath, "change");
+	}
 	private changed(changedPath: string, type: ResourceEvent["type"]) {
 		if (!this.open) return;
 		if (type === "unknown") {
