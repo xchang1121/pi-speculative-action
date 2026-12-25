@@ -25,13 +25,12 @@ import path from "node:path";
 import { getSystemErrorName } from "node:util";
 import { nativeBuildDefinitions, speculativeConfig } from "./config-schema.ts";
 import {
-	EffectCommitFailure,
 	effectCommitFailure,
 	isPoisonedEffectCommit,
 	snapshotExecutionScope,
 	type ExecutionScope,
 } from "./execution-world.ts";
-import { errorMessage, immutableSnapshot, isSafeCount, sha256Digest } from "./primitives.ts";
+import { immutableSnapshot, isSafeCount, sha256Digest } from "./primitives.ts";
 const PI_CHANGE_QUERY_VERSION = 1;
 const PI_CHANGE_QUERY_BINDING = 2;
 const PI_CHANGE_QUERY_NON_ATIME = 4;
@@ -39,15 +38,12 @@ const PI_CHANGE_QUERY_ENTRY = 8n;
 const FNV1A64_MASK = 0xffffffffffffffffn;
 const FNV1A64_OFFSET = 0xcbf29ce484222325n;
 const FNV1A64_PRIME = 0x100000001b3n;
-function fnv1a64(bytes: Uint8Array): bigint {
-	let hash = FNV1A64_OFFSET;
-	for (let i = 0; i < bytes.length; i++) hash = ((hash ^ BigInt(bytes[i]!)) * FNV1A64_PRIME) & FNV1A64_MASK;
-	return hash;
-}
 export function entryNameHash64(name: string): bigint | undefined {
 	const bytes = Buffer.from(name, "utf8");
 	if (!bytes.length || bytes.length > 255) return undefined;
-	return fnv1a64(bytes) & ~0xfn;
+	let hash = FNV1A64_OFFSET;
+	for (let i = 0; i < bytes.length; i++) hash = ((hash ^ BigInt(bytes[i]!)) * FNV1A64_PRIME) & FNV1A64_MASK;
+	return hash & ~0xfn;
 }
 export interface DomainChangeQuery {
 	readonly dev: bigint;
@@ -447,6 +443,27 @@ export async function executionDomainCollector(binary: string) {
 				},
 				version: queryVersion,
 				changes: queryChanges,
+				dirChanges: (
+					since: bigint,
+					dir: { readonly dev: bigint; readonly ino: bigint },
+				): { readonly version: bigint; readonly objects: ReadonlySet<string> } | undefined => {
+					if (phase !== "watching") return;
+					try {
+						const answer = request(19, id, [since, dir.dev, dir.ino]);
+						const count = answer.readUInt32LE(4);
+						if (count < 1 || (count - 1) % 2 !== 0) return;
+						const version = answer.readBigUInt64LE(16);
+						const objects = new Set<string>();
+						for (let index = 1; index < count; index += 2) {
+							const dev = answer.readBigUInt64LE(16 + index * 8);
+							const ino = answer.readBigUInt64LE(16 + (index + 1) * 8);
+							objects.add(`${dev}:${ino}`);
+						}
+						return { version, objects };
+					} catch {
+						return;
+					}
+				},
 				kill: (): { readonly ok: boolean; readonly populated?: number } => {
 					if (phase === "closed") return { ok: true, populated: 0 };
 					try {
@@ -541,48 +558,29 @@ export function bindExecutionDomainProof(
 	} = {},
 ) {
 	const namespace = options.namespace ?? statSync("/proc/self/ns/mnt", { bigint: true });
-	const createBindingSet = () => {
-		const bindings = new Map<string, { dev: bigint; ino: bigint; contents: boolean; atime: boolean }>();
-		const entryBindings = new Map<string, { dev: bigint; ino: bigint; entryName: string }>();
-		const labels = new Map<string, string>();
-		const addObject = (
-			dev: bigint, ino: bigint, leafContents: boolean, leafAtime: boolean, label?: string, isLeaf = false,
-		): boolean => {
-			const key = `${dev}:${ino}`, prev = bindings.get(key);
-			const nextContents = Boolean(prev?.contents || leafContents), nextAtime = Boolean(prev?.atime || leafAtime);
-			const changed = !prev || prev.contents !== nextContents || prev.atime !== nextAtime;
-			if (changed) bindings.set(key, { dev, ino, contents: nextContents, atime: nextAtime });
-			if (label !== undefined && (isLeaf ? (!labels.has(key) || (leafAtime && !prev?.atime) || (leafContents && !nextAtime)) : !labels.has(key)))
-				labels.set(key, label);
-			return changed;
-		};
-		const addEntry = (dev: bigint, ino: bigint, entryName: string, label: string): boolean => {
-			const key = `${dev}:${ino}:${entryName}`;
-			const added = !entryBindings.has(key);
-			if (added) entryBindings.set(key, { dev, ino, entryName });
-			if (!labels.has(key)) labels.set(key, label);
-			return added;
-		};
-		const addChainNode = (
-			dev: bigint, ino: bigint, isLeaf: boolean, strength: DependencyContinuityStrength, leafLabel: string, ancestorPath: string,
-		) =>
-			addObject(
-				dev, ino, isLeaf && strength !== "binding", isLeaf && strength === "version",
-				isLeaf ? leafLabel : `${ancestorPath}[ancestor_of:${leafLabel}]`, isLeaf,
-			);
-		return {
-			labels,
-			addObject,
-			addEntry,
-			addChainNode,
-			hasAny: () => bindings.size > 0 || entryBindings.size > 0,
-			queries: (): DomainChangeQuery[] => [...bindings.values(), ...entryBindings.values()],
-		};
+	const mergeBindingInto = (
+		bindings: Map<string, { dev: bigint; ino: bigint; contents: boolean; atime: boolean }>,
+		bindingLabels: Map<string, string>,
+		dev: bigint, ino: bigint, leafContents: boolean, leafAtime: boolean, label?: string, isLeaf = false,
+	): boolean => {
+		const key = `${dev}:${ino}`, prev = bindings.get(key);
+		const nextContents = Boolean(prev?.contents || leafContents), nextAtime = Boolean(prev?.atime || leafAtime);
+		const changed = !prev || prev.contents !== nextContents || prev.atime !== nextAtime;
+		if (changed) bindings.set(key, { dev, ino, contents: nextContents, atime: nextAtime });
+		if (label !== undefined && (isLeaf ? (!bindingLabels.has(key) || (leafAtime && !prev?.atime) || (leafContents && !nextAtime)) : !bindingLabels.has(key)))
+			bindingLabels.set(key, label);
+		return changed;
 	};
-	const directMissingEntryName = (existingPrefix: string, firstMissing: string): string | undefined => {
-		if (path.dirname(firstMissing) !== existingPrefix) return undefined;
-		const entryName = path.basename(firstMissing);
-		return entryName && entryNameHash64(entryName) !== undefined ? entryName : undefined;
+	const mergeEntryBindingInto = (
+		entryBindings: Map<string, { dev: bigint; ino: bigint; entryName: string }>,
+		bindingLabels: Map<string, string>,
+		dev: bigint, ino: bigint, entryName: string, label: string,
+	): boolean => {
+		const key = `${dev}:${ino}:${entryName}`;
+		const added = !entryBindings.has(key);
+		if (added) entryBindings.set(key, { dev, ino, entryName });
+		if (!bindingLabels.has(key)) bindingLabels.set(key, label);
+		return added;
 	};
 	const resolveMissingPrefix = (
 		target: string,
@@ -635,7 +633,9 @@ export function bindExecutionDomainProof(
 				return bind(customSince, initReason, false);
 			},
 			createTracker(trackSince: bigint | undefined = since) {
-				const bindingSet = createBindingSet();
+				const bindings = new Map<string, { dev: bigint; ino: bigint; contents: boolean; atime: boolean }>();
+				const entryBindings = new Map<string, { dev: bigint; ino: bigint; entryName: string }>();
+				const bindingLabels = new Map<string, string>();
 				const missingResolved = new Map<string, string>();
 				const lookedUp = new Map<string, true>();
 				const tracked = new Map<string, { kind: "read" | "absence" | "stat"; target: string; readonly dev: bigint; readonly ino: bigint; atime: boolean; statKeys?: Set<string> }>();
@@ -652,7 +652,7 @@ export function bindExecutionDomainProof(
 				const trackObject = (kind: "read" | "stat", target: string, follow: boolean, atime: boolean, statKey?: string) => {
 					try {
 						const st = follow ? statSync(target, { bigint: true }) : lstatSync(target, { bigint: true });
-						if (bindingSet.addObject(st.dev, st.ino, true, atime, target, true)) dirty = true;
+						if (mergeBindingInto(bindings, bindingLabels, st.dev, st.ino, true, atime, target, true)) dirty = true;
 						record(`${st.dev}:${st.ino}`, kind, target, st.dev, st.ino, atime, statKey);
 					} catch { /* Verified at seal time. */ }
 				};
@@ -665,11 +665,11 @@ export function bindExecutionDomainProof(
 							const dirStat = lstatSync(existingPrefix, { bigint: true });
 							lookedUp.set(existingPrefix, true);
 							if (!dirStat.isDirectory()) return;
-							if (bindingSet.addObject(dirStat.dev, dirStat.ino, false, false, existingPrefix)) dirty = true;
+							if (mergeBindingInto(bindings, bindingLabels, dirStat.dev, dirStat.ino, false, false, existingPrefix)) dirty = true;
 							record(`${dirStat.dev}:${dirStat.ino}`, "absence", existingPrefix, dirStat.dev, dirStat.ino, false);
-							const entryName = directMissingEntryName(existingPrefix, firstMissing);
-							if (entryName) {
-								if (bindingSet.addEntry(dirStat.dev, dirStat.ino, entryName, firstMissing)) dirty = true;
+							const entryName = path.dirname(firstMissing) === existingPrefix ? path.basename(firstMissing) : "";
+							if (entryName && entryNameHash64(entryName) !== undefined) {
+								if (mergeEntryBindingInto(entryBindings, bindingLabels, dirStat.dev, dirStat.ino, entryName, firstMissing)) dirty = true;
 								record(`${dirStat.dev}:${dirStat.ino}:${entryName}`, "absence", firstMissing, dirStat.dev, dirStat.ino, false);
 							}
 						} catch { /* Verified at seal time. */ }
@@ -677,10 +677,10 @@ export function bindExecutionDomainProof(
 					checkChanges() {
 						const hostVersion = !domain.closed && trackSince !== undefined ? domain.version() : undefined;
 						if (hostVersion === undefined) return { kind: "discontinuity" as const, reason: domain.failure || "observer_discontinuity" };
-						if (!bindingSet.hasAny() || (!dirty && hostVersion === lastVersion)) return { kind: "clean" as const };
+						if ((!bindings.size && !entryBindings.size) || (!dirty && hostVersion === lastVersion)) return { kind: "clean" as const };
 						lastVersion = hostVersion;
 						dirty = false;
-						const checked = domain.changes(trackSince!, bindingSet.queries());
+						const checked = domain.changes(trackSince!, [...bindings.values(), ...entryBindings.values()]);
 						return checked
 							? { kind: "changed" as const, objects: checked.objects, tracked }
 							: { kind: "discontinuity" as const, reason: domain.failure || "observer_discontinuity" };
@@ -697,13 +697,38 @@ export function bindExecutionDomainProof(
 			): () => boolean {
 				const objects = new Map<
 					string,
-					{ dev: bigint; ino: bigint; path: string; blocks?: bigint; blksize?: bigint }
+					{
+						dev: bigint;
+						ino: bigint;
+						path: string;
+						blocks?: bigint;
+						blksize?: bigint;
+					}
 				>();
-				const bindingSet = createBindingSet();
+				const bindings = new Map<
+					string,
+					{
+						dev: bigint;
+						ino: bigint;
+						contents: boolean;
+						atime: boolean;
+					}
+				>();
+				const entryBindings = new Map<string, { dev: bigint; ino: bigint; entryName: string }>();
 				const lookedUp = new Map<
 					string,
-					{ dev: bigint; ino: bigint; isSymlink: boolean; isDirectory: boolean; hasSymlink: boolean }
+					{
+						dev: bigint;
+						ino: bigint;
+						isSymlink: boolean;
+						isDirectory: boolean;
+						hasSymlink: boolean;
+					}
 				>();
+				const bindingLabels = new Map<string, string>();
+				const mergeEntryBinding = (dev: bigint, ino: bigint, entryName: string, label: string) => {
+					mergeEntryBindingInto(entryBindings, bindingLabels, dev, ino, entryName, label);
+				};
 				let supported = since !== undefined;
 				const fail = (message: string): false => {
 					if (supported) reason = message;
@@ -722,6 +747,16 @@ export function bindExecutionDomainProof(
 					!proof.resolvedPath &&
 					proof.chain.length > 0 &&
 					proof.chain.every((node) => node.isSymlink === false);
+				const mergeBinding = (
+					dev: bigint,
+					ino: bigint,
+					leafContents: boolean,
+					leafAtime: boolean,
+					label?: string,
+					isLeaf = false,
+				) => {
+					mergeBindingInto(bindings, bindingLabels, dev, ino, leafContents, leafAtime, label, isLeaf);
+				};
 				const admitObject = (
 					dev: bigint,
 					ino: bigint,
@@ -761,7 +796,14 @@ export function bindExecutionDomainProof(
 					const visited: Array<{ path: string; dev: bigint; ino: bigint; isSymlink: boolean; isDirectory: boolean }> = [];
 					let ancestorHasSymlink = false;
 					const recordTarget = (dev: bigint, ino: bigint) => {
-						bindingSet.addChainNode(dev, ino, first, strength, label, target);
+						mergeBinding(
+							dev,
+							ino,
+							first && strength !== "binding",
+							first && strength === "version",
+							first ? label : `${target}[ancestor_of:${label}]`,
+							first,
+						);
 						if (first && admitLeaf) admitObject(dev, ino, target);
 					};
 					for (;;) {
@@ -871,7 +913,14 @@ export function bindExecutionDomainProof(
 				) => {
 					for (let i = 0; i < chain.length; i++) {
 						const node = chain[i]!;
-						bindingSet.addChainNode(node.dev, node.ino, i === 0, strength, targetLabel, leafPath);
+						mergeBinding(
+							node.dev,
+							node.ino,
+							i === 0 && strength !== "binding",
+							i === 0 && strength === "version",
+							i === 0 ? targetLabel : `${leafPath}[ancestor_of:${targetLabel}]`,
+							i === 0,
+						);
 					}
 					if (admitLeaf) admitObject(chain[0]!.dev, chain[0]!.ino, leafPath, reqBlocks, reqBlksize, chain[0]!);
 				};
@@ -926,12 +975,15 @@ export function bindExecutionDomainProof(
 								if (absenceProof?.kind === "absence") {
 									const { firstMissing, existingPrefix: prefix } = absenceProof;
 									if (!ensureMissingChecked(firstMissing, ephemeralAbsence)) continue;
-									const entryName = directMissingEntryName(prefix, firstMissing);
+									const entryName = path.dirname(firstMissing) === prefix ? path.basename(firstMissing) : undefined;
 									const dirNode = absenceProof.resolvedChain?.length ? absenceProof.resolvedChain[0] : absenceProof.chain[0];
-									const useEntryProof = admitLeaf && strength !== "binding" && Boolean(entryName && dirNode);
+									const useEntryProof =
+										admitLeaf &&
+										strength !== "binding" &&
+										Boolean(entryName && dirNode && entryNameHash64(entryName) !== undefined);
 									const prefixStrength: DependencyContinuityStrength = useEntryProof ? "binding" : strength;
 									if (useEntryProof)
-										bindingSet.addEntry(dirNode!.dev, dirNode!.ino, entryName!, `absence(${logical})->${firstMissing}`);
+										mergeEntryBinding(dirNode!.dev, dirNode!.ino, entryName!, `absence(${logical})->${firstMissing}`);
 									const prior = checkedPrefixes.get(prefix);
 									if (prior && prior.strength === prefixStrength && prior.admit === admitLeaf &&
 										prior.proof.chain === absenceProof.chain && prior.proof.resolvedPath === absenceProof.resolvedPath &&
@@ -950,17 +1002,21 @@ export function bindExecutionDomainProof(
 									fail(`missing_validation_proof:${target}`);
 									continue;
 								}
-								const { firstMissing, existingPrefix } = resolveMissingPrefix(target, lookedUp, missingResolved);
-								target = existingPrefix;
+								const resolvedMissing = resolveMissingPrefix(target, lookedUp, missingResolved);
+								const firstMissing = resolvedMissing.firstMissing;
+								target = resolvedMissing.existingPrefix;
 								if (ephemeralAbsence) ephemeralCheckedNames.add(firstMissing);
-								const entryName = admitLeaf && strength !== "binding" ? directMissingEntryName(target, firstMissing) : undefined;
-								if (entryName) {
-									if (!ensureMissingChecked(firstMissing, false)) continue;
-									const mayHaveSymlink = observe(target, "binding", true, `absence(${logical})->${target}`);
-									const dirInfo = lookedUp.get(target);
-									if (dirInfo && !mayHaveSymlink && dirInfo.isDirectory) {
-										bindingSet.addEntry(dirInfo.dev, dirInfo.ino, entryName, `absence(${logical})->${firstMissing}`);
-										continue;
+								if (admitLeaf && strength !== "binding" && path.dirname(firstMissing) === target) {
+									const entryName = path.basename(firstMissing);
+									if (entryNameHash64(entryName) !== undefined) {
+										if (!ensureMissingChecked(firstMissing, false)) continue;
+										const targetLabel = `absence(${logical})->${target}`;
+										const mayHaveSymlink = observe(target, "binding", true, targetLabel);
+										const dirInfo = lookedUp.get(target);
+										if (dirInfo && !mayHaveSymlink && dirInfo.isDirectory) {
+											mergeEntryBinding(dirInfo.dev, dirInfo.ino, entryName, `absence(${logical})->${firstMissing}`);
+											continue;
+										}
 									}
 								}
 							}
@@ -1046,11 +1102,11 @@ export function bindExecutionDomainProof(
 					reason = `input_lookup:${(error as Error).message}`;
 					supported = false;
 				}
-				const inputs = bindingSet.queries();
+				const inputs: DomainChangeQuery[] = [...bindings.values(), ...entryBindings.values()];
 				const describeDiscontinuity = (stage: "seal_changes" | "seal_post_admit", changed?: ReadonlySet<string>): string => {
 					if (!changed || changed.size === 0) return domain.failure || "observer_discontinuity";
 					const firstKey = changed.values().next().value!;
-					const targetLabel = bindingSet.labels.get(firstKey) ?? objects.get(firstKey)?.path ?? firstKey;
+					const targetLabel = bindingLabels.get(firstKey) ?? objects.get(firstKey)?.path ?? firstKey;
 					return `input_changed:${stage}:${targetLabel}`;
 				};
 				const unchanged = (stage: "seal_changes" | "seal_post_admit") => {
@@ -1227,8 +1283,18 @@ interface WireRequest {
 }
 const HELD_FILTER_BYTES = 65536;
 const HELD_FILTER_HEADER = 24;
+const FNV1A_64_OFFSET = 0xcbf29ce484222325n;
+const FNV1A_64_PRIME = 0x100000001b3n;
+const U64_MASK = 0xffffffffffffffffn;
 const SHA256_PREFIX = "sha256:";
 
+function fnv1a64(bytes: Uint8Array): bigint {
+	let hash = FNV1A_64_OFFSET;
+	for (let i = 0; i < bytes.length; i++) {
+		hash = ((hash ^ BigInt(bytes[i]!)) * FNV1A_64_PRIME) & U64_MASK;
+	}
+	return hash;
+}
 function commandKeyTag(commandKey: string): bigint | undefined {
 	const sep = commandKey.indexOf("\0");
 	if (sep <= 0) return undefined;
@@ -1237,7 +1303,7 @@ function commandKeyTag(commandKey: string): bigint | undefined {
 	const prefixHex = digest.slice(SHA256_PREFIX.length, SHA256_PREFIX.length + 16);
 	if (!/^[0-9a-f]{16}$/i.test(prefixHex)) return undefined;
 	const exe = commandKey.slice(0, sep);
-	return (fnv1a64(Buffer.from(exe, "utf8")) ^ BigInt(`0x${prefixHex}`)) & FNV1A64_MASK;
+	return (fnv1a64(Buffer.from(exe, "utf8")) ^ BigInt(`0x${prefixHex}`)) & U64_MASK;
 }
 
 /** A two-phase held-exec transport: arm the exit stub before committing reusable effects. */
@@ -1664,31 +1730,17 @@ export class LinuxHeldExecBoundary {
 			if (!(await decision.validate())) return void socket.end("C\n");
 			active.signal.throwIfAborted();
 			// This grant owns the observed snapshot. Later source changes cannot alter the staged bytes.
-			// Commit effects before arming the tracee's exit stub ("G") so a proven-recoverable pre-write
-			// conflict (e.g. concurrent sibling mutation) cleanly falls back to native execution ("C").
+			// From this point a lost ACK may mean the peer has already armed its exit stub.
+			prepared = true;
 			if (decision.commit) {
-				try {
-					await decision.commit();
-				} catch (error) {
-					if (error instanceof EffectCommitFailure && error.disposition === "recoverable") throw error;
-					prepared = true;
-					// Effects may have mutated the workspace: arm the tracee's exit(125) stub before "F" so it never runs natively.
-					try {
-						await writeProcessChannel(socket, Buffer.from("G\n"));
-						await readLine(socket);
-					} catch {
-						/* Connection loss still leaves active.failure poisoned below. */
-					}
-					throw error;
-				}
-				prepared = true;
-				committedAt = performance.now();
 				await writeProcessChannel(socket, Buffer.from("G\n"));
 				if ((await readLine(socket)) !== "A") throw new Error("held-exec adoption was not acknowledged");
+				active.signal.throwIfAborted();
+				await decision.commit();
+				committedAt = performance.now();
 				await writeProcessChannel(socket, Buffer.from("R\n"));
 				if ((await readLine(socket)) !== "D") throw new Error("held-exec adoption completion is unknown");
 			} else {
-				prepared = true;
 				await writeProcessChannel(socket, Buffer.from("X\n"));
 				if ((await readLine(socket)) !== "D") throw new Error("held-exec adoption completion is unknown");
 				committedAt = performance.now();
@@ -1707,7 +1759,7 @@ export class LinuxHeldExecBoundary {
 			if (active && (prepared || isPoisonedEffectCommit(error))) {
 				// The logical call, not just the held child, owns an irreversible handoff.
 				active.failure ??= effectCommitFailure(
-					new Error(`held-exec handoff failed: ${errorMessage(error)}`, { cause: error }),
+					new Error("held-exec handoff failed", { cause: error }),
 					"poisoned",
 				);
 			}
@@ -1768,8 +1820,15 @@ function finishInspectHeldExec(
 	const root = `/proc/${pid}`;
 	const cwd = prefetched?.cwd ?? readlinkSync(`${root}/cwd`);
 	const argv = prefetched?.argv ? [...prefetched.argv] : decodeNullFields(readFileSync(`${root}/cmdline`));
+	const environmentBytes = readFileSync(`${root}/environ`);
 	if (!argv.length) throw new Error("held process argv is empty");
-	const environment = parseCanonicalEnvironment(readFileSync(`${root}/environ`));
+	const environment: Record<string, string> = Object.create(null);
+	for (const entry of decodeNullFields(environmentBytes)) {
+		const separator = entry.indexOf("=");
+		if (separator < 1 || Object.hasOwn(environment, entry.slice(0, separator)))
+			throw new Error("held process environment is not canonical");
+		environment[entry.slice(0, separator)] = entry.slice(separator + 1);
+	}
 	let invokedPath: string | undefined;
 	const auxiliary = readFileSync(`${root}/auxv`);
 	const memFd = openSync(`${root}/mem`, constants.O_RDONLY);
@@ -1837,21 +1896,11 @@ export function readHeldExecArgv(pid: number): string[] | undefined {
 		return undefined;
 	}
 }
-export function decodeNullFields(bytes: Buffer): string[] {
+function decodeNullFields(bytes: Buffer): string[] {
 	if (!isUtf8(bytes)) throw new Error("held process metadata is not valid UTF-8");
 	const fields = bytes.toString("utf8").split("\0");
 	if (fields.at(-1) === "") fields.pop();
 	return fields;
-}
-export function parseCanonicalEnvironment(bytes: Buffer): Record<string, string> {
-	const environment: Record<string, string> = Object.create(null);
-	for (const entry of decodeNullFields(bytes)) {
-		const separator = entry.indexOf("=");
-		if (separator < 1 || Object.hasOwn(environment, entry.slice(0, separator)))
-			throw new Error("held process environment is not canonical");
-		environment[entry.slice(0, separator)] = entry.slice(separator + 1);
-	}
-	return environment;
 }
 function parseRequest(line: string): WireRequest | undefined {
 	try {

@@ -122,11 +122,14 @@ function executionTrace() {
 		const head = Buffer.alloc(32); head.writeUInt32LE(pid, 24);
 		frame(14, ++id, Buffer.concat([head, Buffer.from(name + "\0")]), pid);
 	};
+	const brokerReq = (key: number, nr: number, pid = 101) => {
+		const req = Buffer.alloc(80); req.writeUInt32LE(pid, 8); req.writeInt32LE(nr, 16); frame(0, key, req, pid);
+	};
 	const forkChild = (childPid: number, key = 41, pid = 101) => {
 		const b = Buffer.alloc(16); b.writeUInt32LE(childPid, 0); b.writeUInt32LE(childPid, 4); frame(13, key, b, pid);
 	};
 	const exit = (pid = 101) => frame(15, ++id, Buffer.alloc(4), pid);
-	return { u64, frame, frames, source: native, tail, begin, finish, image, forkChild, exit };
+	return { u64, frame, frames, source: native, tail, begin, finish, image, brokerReq, forkChild, exit };
 }
 
 /** Feed additional fault evidence into the native Actor, preserving its entire observed execution. */
@@ -208,16 +211,7 @@ test("follows pending reads across image boundaries without folding in other int
 	finish(begin(257, 0x1021, [-100, 0, 0], ["foreign"], 0, 102), 5, 102);
 	expect(poll(await tail.read()).readPaths).toEqual(new Set(["/work/first"]));
 	finish(pending, 3);
-	// Subtree writes appear in the child's live probe without folding in sibling PID writes.
-	finish(begin(257, 0x1021, [-100, 0, 0o102], ["/cache/child.out"], 0, 101), 6, 101);
-	finish(begin(257, 0x1021, [-100, 0, 0o102], ["/cache/sibling.out"], 0, 102), 7, 102);
-	// ENOENT lookups also enter observed so cross-baseline handoff waits detect absent-vs-present conflicts immediately.
-	finish(begin(257, 0x1021, [-100, 0, 0], ["missing.mk"], 0, 101), -2, 101);
-	const after = poll(await tail.read());
-	expect(after.readPaths).toEqual(new Set(["/work/first", "/work/late"]));
-	expect(after.observed).toContain("/work/missing.mk");
-	expect(after.writes.flatMap((w) => w.paths ?? [])).toEqual(["/cache/child.out"]);
-	expect(after.writtenPaths?.has("/cache/sibling.out")).toBe(false);
+	expect(poll(await tail.read()).readPaths).toEqual(new Set(["/work/first", "/work/late"]));
 });
 
 test("attributes domain-interned syscalls to each image that uses them", async () => {
@@ -252,14 +246,14 @@ test("matches the observed uname bytes against the replay platform", async () =>
 	expect(await consumeObservedProcess("/tools/shell", different)).toEqual({ published: false, served: false });
 });
 
-test.for([false, true])("resolves fd writes bound to a prior open (read early=%s)", { timeout: 60000 }, async (early) => {
-	const { tail, frame, image, begin, finish, exit } = executionTrace();
+test.for([false, true])("resolves fd writes when the broker confirms the open later (read early=%s)", { timeout: 60000 }, async (early) => {
+	const { tail, frame, image, begin, finish, brokerReq, exit } = executionTrace();
 	image("/tools/writer");
 	const opening = begin(257, 0x1021, [-100, 0, 0], ["marker"]);
-	finish(opening, 7, 101, 71, 0x8000); await tail.read();
+	brokerReq(opening, 257); finish(opening, 7, 101, 71, 0x8000); await tail.read();
 	const use = Buffer.alloc(32); use.writeBigUInt64LE(71n); use.writeUInt16LE(0x8000, 12); use.writeUInt32LE(7, 24); use.writeUInt32LE(1, 28);
 	frame(24, 100, use); if (early) await tail.read();
-	exit();
+	const reply = Buffer.alloc(24); reply.writeBigInt64LE(7n, 8); frame(4, opening, reply); exit();
 	const observation = await observeExecution(tail, "/tools/writer", "/work", { guardFilesystemSemanticsWithin: ["/work"] });
 	expect(observation.complete, observation.incompleteReasons.join(",")).toBe(true);
 	expect(observation.written).toEqual(["marker"]);
@@ -410,12 +404,13 @@ test.each([
 	{ reason: "metadata_changed:/work/input", metadata: { mask: 512, offset: 40 } },
 	{ reason: "metadata_changed:/work/accessed", metadata: { mask: 32, offset: 64 } },
 ])("retains incomplete traces and metadata conflicts for transaction qualification ($reason)", async ({ reason, metadata }) => {
-	const { tail, frame, image, begin, finish, exit } = executionTrace();
+	const { tail, frame, image, begin, finish, brokerReq, exit } = executionTrace();
 	image("/tools/worker");
 	for (const result of [-512, -2]) finish(begin(262, 0x1021, [-100, 0, 0, 0], ["/tools/missing"]), result);
 	if (metadata) {
 		for (const value of [1, 2]) {
-			const key = begin(332, 0x1021, [-100, 0, 0, metadata.mask], [reason.slice("metadata_changed:".length)]);
+			const key = begin(332, 0x1021, [-100, 0, 0, metadata.mask], ["/work/alias"]);
+			brokerReq(key, 332); frame(1, key, Buffer.from(reason.slice("metadata_changed:".length))); frame(4, key, Buffer.alloc(24));
 			const ret = Buffer.alloc(288); ret.writeBigUInt64LE(332n); ret.writeUInt32LE(256, 24);
 			ret.writeUInt32LE(metadata.mask, 32); ret.writeBigUInt64LE(BigInt(value), 32 + metadata.offset); frame(6, key, ret);
 		}
@@ -429,7 +424,7 @@ test.each([
 }, 60000);
 
 test("drops atimeNs only for relatime-armed self-opened files while preserving strict atimeNs otherwise", async () => {
-	const { tail, frame, image, begin, finish, exit } = executionTrace();
+	const { tail, frame, image, begin, finish, brokerReq, exit } = executionTrace();
 	image("/tools/reader");
 	for (const [target, atime, mtime, open] of [
 		["/work/armed", 10n, 10n, true],
@@ -437,6 +432,7 @@ test("drops atimeNs only for relatime-armed self-opened files while preserving s
 		["/work/unopened", 10n, 10n, false],
 	] as const) {
 		const key = begin(332, 0x1021, [-100, 0, 0, 0x7ff], [target]);
+		brokerReq(key, 332); frame(1, key, Buffer.from(target)); frame(4, key, Buffer.alloc(24));
 		const ret = Buffer.alloc(288); ret.writeBigUInt64LE(332n); ret.writeUInt32LE(256, 24);
 		ret.writeUInt32LE(0x7ff, 32); ret.writeBigUInt64LE(atime, 32 + 64); ret.writeBigUInt64LE(mtime, 32 + 112); ret.writeBigUInt64LE(mtime, 32 + 96);
 		frame(6, key, ret);

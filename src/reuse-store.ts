@@ -594,30 +594,19 @@ export class ArtifactReadView implements VerifiedArtifactClosure {
 		return committed;
 	}
 	private async sealToImage(
-		source: Buffer | { readonly handle: FilesystemObjectHandle; readonly size: number; readonly digest: Sha256Digest },
+		bytes: Buffer,
 		signal?: AbortSignal,
-	): Promise<{ handle: FilesystemObjectHandle; stat: BigIntStats }> {
+	): Promise<{ handle: FilesystemObjectHandle; stat: Awaited<ReturnType<FilesystemObjectHandle["stat"]>> }> {
 		const blockBytes = artifactBlockBytes();
-		if (Buffer.isBuffer(source) && source.length <= blockBytes) return createSealedArtifactImage(source);
+		if (bytes.length <= blockBytes) return createSealedArtifactImage(bytes);
 		const snapshot = await openArtifactImage();
 		try {
-			const size = Buffer.isBuffer(source) ? source.length : source.size;
-			const hash = Buffer.isBuffer(source) ? undefined : createHash("sha256");
-			for (let offset = 0; offset < size; ) {
+			for (let offset = 0; offset < bytes.length; ) {
 				signal?.throwIfAborted();
-				let block: Buffer;
-				if (Buffer.isBuffer(source)) {
-					block = source.subarray(offset, offset + blockBytes);
-				} else {
-					block = Buffer.allocUnsafe(Math.min(blockBytes, size - offset));
-					await readArtifactRange(source.handle, block, offset, signal);
-					hash!.update(block);
-				}
-				await snapshot.writeFile(block);
-				offset += block.length;
+				const slice = bytes.subarray(offset, offset + blockBytes);
+				await snapshot.writeFile(slice);
+				offset += slice.length;
 			}
-			if (hash && `sha256:${hash.digest("hex")}` !== (source as { readonly digest: Sha256Digest }).digest)
-				throw new Error(`artifact integrity check failed for ${(source as { readonly digest: Sha256Digest }).digest}`);
 			if (!sealArtifactImage(snapshot.fd, true)) throw new Error("artifact image sealing failed");
 			return { handle: snapshot, stat: await snapshot.stat({ bigint: true }) };
 		} catch (error) {
@@ -696,6 +685,7 @@ export class ArtifactReadView implements VerifiedArtifactClosure {
 			const pin = this.canPinDescriptor();
 			if (pin) this.pendingDescriptors++;
 			let handle: FilesystemObjectHandle | undefined;
+			let snapshot: FileHandle | undefined;
 			const maxCacheBytes = Math.min(Math.floor(this.limits.maxStoredBytes / 2), this.limits.maxReadBytes);
 			const maxCacheDescriptors = Math.floor(this.limits.maxOpenChunks / 2);
 			const commitAndRemember = (
@@ -752,10 +742,23 @@ export class ArtifactReadView implements VerifiedArtifactClosure {
 						throw new Error(`artifact integrity check failed for ${reference.digest}`);
 					image = undefined;
 				} else {
-					const sealed = await this.sealToImage({ handle: handle!, size: reference.size, digest: reference.digest }, signal);
+					snapshot = await openArtifactImage();
+					const hash = createHash("sha256");
+					const blockBytes = artifactBlockBytes();
+					for (let offset = 0; offset < reference.size; ) {
+						signal?.throwIfAborted();
+						const block = Buffer.allocUnsafe(Math.min(blockBytes, reference.size - offset));
+						await readArtifactRange(handle!, block, offset, signal);
+						hash.update(block);
+						await snapshot.writeFile(block);
+						offset += block.length;
+					}
+					if (`sha256:${hash.digest("hex")}` !== reference.digest)
+						throw new Error(`artifact integrity check failed for ${reference.digest}`);
+					if (!sealArtifactImage(snapshot.fd, true)) throw new Error("artifact image sealing failed");
 					await handle?.close();
-					handle = sealed.handle;
-					sealedStat = sealed.stat;
+					handle = snapshot;
+					snapshot = undefined;
 					inMemory = true;
 				}
 				const handleStat = sealedStat ?? (handle && (await handle.stat({ bigint: true })));
@@ -767,7 +770,11 @@ export class ArtifactReadView implements VerifiedArtifactClosure {
 				);
 			} finally {
 				if (pin) this.pendingDescriptors--;
-				await handle?.close().catch(() => {});
+				try {
+					await snapshot?.close();
+				} finally {
+					await handle?.close();
+				}
 			}
 		});
 	}
@@ -1301,17 +1308,10 @@ export class ProvenanceCertificateStore {
 		});
 	}
 	async getInputVersion(id: Sha256Digest, signal?: AbortSignal): Promise<StoredInputVersion | undefined> {
-		digestHex(id);
-		const load = async () => {
-			const value = (await this.query("SELECT value FROM input_versions WHERE id = ?", [id], signal))[0]?.value;
-			const record = decodeInputVersion(value);
-			if (value !== undefined && record?.id !== id) throw new Error(`record integrity check failed for ${id}`);
-			return record;
-		};
-		const existing = await load();
+		const existing = await this.record("input_versions", id, decodeInputVersion, signal);
 		if (existing || !this.pendingInputPublications.size) return existing;
 		await this.drainInputPublications(undefined, signal);
-		return load();
+		return this.record("input_versions", id, decodeInputVersion, signal);
 	}
 	async findPreparedInputCandidates(query: {
 		root: string;
@@ -1782,19 +1782,6 @@ export class ProvenanceCertificateStore {
 		}
 		return stmt;
 	}
-	private ensureReadonlySchemaSync(
-		handle: NonNullable<ProvenanceCertificateStore["readonlyDb"]>,
-		allowRefresh: boolean,
-	): boolean {
-		const sv = Number(
-			(this.prepareReadonly(handle, "PRAGMA schema_version").get() as { schema_version?: number | bigint } | undefined)
-				?.schema_version ?? -1,
-		);
-		if (handle.schemaVersion === sv) return true;
-		if (!allowRefresh || !hasMetadataSchema(handle.db)) return false;
-		handle.schemaVersion = sv;
-		return true;
-	}
 	private peekCertificateIndexSync() {
 		if (process.platform !== "linux" || this.publication.getStore()?.active || this.lifecycle.sealed || !this.readonlyDb || !this.certIndex)
 			return undefined;
@@ -1803,7 +1790,8 @@ export class ProvenanceCertificateStore {
 			const handle = this.readonlyDb;
 			if (handle.dev !== present.dev || handle.ino !== present.ino || this.certIndex.dev !== handle.dev || this.certIndex.ino !== handle.ino)
 				return undefined;
-			if (!this.ensureReadonlySchemaSync(handle, false)) return undefined;
+			const sv = Number((this.prepareReadonly(handle, "PRAGMA schema_version").get() as { schema_version?: number | bigint } | undefined)?.schema_version ?? -1);
+			if (handle.schemaVersion !== sv) return undefined;
 			const rev = Number((this.prepareReadonly(handle, "SELECT revision FROM changes WHERE path = ''").get() as { revision?: number | bigint } | undefined)?.revision ?? 0);
 			return this.certIndex.revision === rev ? this.certIndex : undefined;
 		} catch {
@@ -2186,6 +2174,24 @@ export class ProvenanceCertificateStore {
 			[key, ...extraTouched, ...references.map((reference) => this.objectKey(this.artifacts.artifactPath(reference.digest)))],
 		);
 	}
+	private async record<
+		T extends {
+			readonly id: Sha256Digest;
+		},
+	>(
+		table: "certificates" | "input_versions",
+		id: Sha256Digest,
+		decode: (value: unknown) => T | undefined,
+		signal?: AbortSignal,
+	): Promise<T | undefined> {
+		digestHex(id);
+		const value = (
+			await this.query(`SELECT value FROM ${table} WHERE id = ?`, [id], signal)
+		)[0]?.value;
+		const record = decode(value);
+		if (value !== undefined && record?.id !== id) throw new Error(`record integrity check failed for ${id}`);
+		return record;
+	}
 	/** One read snapshot supplies each finite candidate set; exact dependency validation still grants adoption. */
 	private async *records<
 		T extends {
@@ -2261,9 +2267,12 @@ export class ProvenanceCertificateStore {
 		signal: AbortSignal,
 	) {
 		const { handle, prepareCached } = opened;
-		const prevSchema = handle.schemaVersion;
-		if (!this.ensureReadonlySchemaSync(handle, true)) return undefined;
-		if (handle.schemaVersion !== prevSchema) this.certIndex = undefined;
+		const sv = Number((prepareCached("PRAGMA schema_version").get() as { schema_version?: number | bigint } | undefined)?.schema_version ?? -1);
+		if (handle.schemaVersion !== sv) {
+			if (!hasMetadataSchema(handle.db)) return undefined;
+			handle.schemaVersion = sv;
+			this.certIndex = undefined;
+		}
 		const readRev = () => Number((prepareCached("SELECT revision FROM changes WHERE path = ''").get() as { revision?: number | bigint } | undefined)?.revision ?? 0);
 		if (this.certIndex?.dev === handle.dev && this.certIndex.ino === handle.ino && this.certIndex.revision === readRev())
 			return this.certIndex;
@@ -2293,7 +2302,14 @@ export class ProvenanceCertificateStore {
 		const database = handle.db;
 		database.exec("BEGIN");
 		try {
-			if (!this.ensureReadonlySchemaSync(handle, true)) return;
+			const schemaVersion = Number(
+				(prepareCached("PRAGMA schema_version").get() as { schema_version?: number | bigint } | undefined)
+					?.schema_version ?? -1,
+			);
+			if (handle.schemaVersion !== schemaVersion) {
+				if (!hasMetadataSchema(database)) return;
+				handle.schemaVersion = schemaVersion;
+			}
 			const rows: Record<string, SQLOutputValue>[] = [];
 			let bytes = 0;
 			const maxReadBytes = this.maxReadBytes;

@@ -261,8 +261,6 @@ interface Entry<Output> {
 	readonly completion: PromiseWithResolvers<Outcome<Output>>;
 	readonly lease: ComputationLease;
 	outcome?: Outcome<Output>;
-	readonly workspaceGeneration: number;
-	transientFailure?: boolean;
 	retired?: "adopted" | "removed";
 	fulfilled?: boolean;
 	forkRetirement?: "pending" | "retired";
@@ -436,7 +434,6 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		() => this.limits().maxEntries,
 	);
 	private sequence = 0;
-	private workspaceGeneration = 0;
 	private readonly hooks: LocalExecutionHooks<Output>;
 	constructor(hooks: LocalExecutionHooks<Output>) {
 		this.hooks = hooks;
@@ -759,7 +756,6 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			route,
 			controller: new AbortController(),
 			completion: Promise.withResolvers<Outcome<Output>>(),
-			workspaceGeneration: this.workspaceGeneration,
 			lease,
 			handles: new Set(),
 			memberships: new Set(),
@@ -840,7 +836,6 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		if (key && ((this.hooks.effect?.(key) ?? key.semantics?.effect) === "observation" || branch?.effectFree)) return;
 		this.unadoptableKeys.clear();
 		if (key || writtenPaths?.length || abortAll) {
-			this.workspaceGeneration++;
 			this.adoptedHandles.clear();
 			const paths =
 				writtenPaths ??
@@ -910,15 +905,13 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 									const outputs = options?.pendingOutputs;
 									if (!entry.fulfilled && outputs?.length) void Promise.allSettled(outputs).then(() => this.fulfilled(entry));
 									else entry.fulfilled = true;
-									const staleGeneration = entry.workspaceGeneration !== this.workspaceGeneration;
-									if (options?.transient) entry.transientFailure = true;
-									if (entry.fulfilled || options?.transient || staleGeneration) this.dropFromPool(entry);
+									if (entry.fulfilled || options?.transient) this.dropFromPool(entry);
 									settle(entry, {
 										status: "failed",
 										cause: Object.freeze(cause("freshness", "process_provenance_indeterminate", reason)),
 										executionMs: finiteValue(performance.now() - started),
 									});
-									if (!options?.transient && !staleGeneration && !entry.parent && key && route.reuse === "exclusive_branch")
+									if (!options?.transient && !entry.parent && key && route.reuse === "exclusive_branch")
 										this.rememberRejection(key.key, id, reason, outputs ? undefined : route.fingerprint);
 									this.releaseUnreferenced(entry);
 								},
@@ -1320,14 +1313,10 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 								(item) =>
 									item.parent === base &&
 									item.key?.key === key.key &&
-									item.outcome?.status === "failed" &&
-									item.workspaceGeneration === this.workspaceGeneration &&
-									!item.transientFailure &&
-									!item.controller.signal.aborted,
+									item.outcome?.status === "failed",
 							);
 							if (failedExact?.outcome?.status === "failed")
 								return { status: "rejected", reason: failedExact.outcome.cause.code };
-							if (!base && this.pool.pending(key.key).length) continue prepare;
 						}
 						admission.throwIfAborted();
 						if (!base)

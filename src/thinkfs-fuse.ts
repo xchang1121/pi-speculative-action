@@ -49,6 +49,10 @@ export interface ThinkfsObjectVersions {
 		since: bigint,
 		objects: readonly { readonly dev: bigint; readonly ino: bigint; readonly atime?: boolean }[],
 	): { readonly version: bigint; readonly objects: ReadonlySet<string>; readonly unstable: ReadonlySet<string> } | undefined;
+	dirChanges?(
+		since: bigint,
+		dir: { readonly dev: bigint; readonly ino: bigint },
+	): { readonly version: bigint; readonly objects: ReadonlySet<string> } | undefined;
 }
 
 export type ThinkfsBranchDelta =
@@ -322,6 +326,7 @@ function createThinkfsBranchDeltaTracker(input: {
 	const inoToPaths = new Map<number, Set<string>>();
 	const knownDirs = new Set<number>();
 	const materialized = new Map<number, TrackedDataInode>();
+	const backingKeyToIno = new Map<string, number>();
 	const pendingUnstable = new Set<number>();
 
 	const clearIncremental = () => {
@@ -333,6 +338,7 @@ function createThinkfsBranchDeltaTracker(input: {
 		inoToPaths.clear();
 		knownDirs.clear();
 		materialized.clear();
+		backingKeyToIno.clear();
 		pendingUnstable.clear();
 	};
 
@@ -410,21 +416,28 @@ function createThinkfsBranchDeltaTracker(input: {
 			if (!hostInodes) return fallbackToCli("permanent");
 
 			let snapVersion: bigint | undefined;
+			let dirChangedObjects: ReadonlySet<string> | undefined;
 			let kernelChangedObjects: ReadonlySet<string> | undefined;
 			let kernelUnstableObjects: ReadonlySet<string> | undefined;
 			if (versions) {
 				if (initialized && lastVersion !== undefined && dataDirObj) {
-					const query: { readonly dev: bigint; readonly ino: bigint; readonly atime: boolean }[] = [
-						{ dev: dataDirObj.dev, ino: dataDirObj.ino, atime: false },
-					];
-					for (const item of materialized.values()) query.push({ dev: item.dev, ino: item.ino, atime: false });
-					const res = versions.changes(lastVersion, query);
-					if (res && res.unstable !== undefined) {
-						snapVersion = res.version;
-						kernelChangedObjects = res.objects;
-						kernelUnstableObjects = res.unstable;
+					const dirRes = versions.dirChanges?.(lastVersion, dataDirObj);
+					if (dirRes) {
+						snapVersion = dirRes.version;
+						dirChangedObjects = dirRes.objects;
 					} else {
-						snapVersion = versions.version();
+						const query: { readonly dev: bigint; readonly ino: bigint; readonly atime: boolean }[] = [
+							{ dev: dataDirObj.dev, ino: dataDirObj.ino, atime: false },
+						];
+						for (const item of materialized.values()) query.push({ dev: item.dev, ino: item.ino, atime: false });
+						const res = versions.changes(lastVersion, query);
+						if (res && res.unstable !== undefined) {
+							snapVersion = res.version;
+							kernelChangedObjects = res.objects;
+							kernelUnstableObjects = res.unstable;
+						} else {
+							snapVersion = versions.version();
+						}
 					}
 				} else {
 					snapVersion = versions.version();
@@ -442,16 +455,15 @@ function createThinkfsBranchDeltaTracker(input: {
 			if (!Number.isSafeInteger(jSize) || jSize < 0) return fallbackToCli("permanent");
 			if (initialized && (jStat.ino !== journalIno || jSize < journalOffset)) return fallbackToCli("permanent");
 
-			// True O(1) unchanged path: verified non-atime object query proves zero mutations in shared/data,
-			// no previously unstable objects remain, and shared/journal has not grown.
+			// True O(1) unchanged path: kernel dir-change log (or verified non-atime object query) proves
+			// zero mutations in shared/data, no previously unstable objects remain, and shared/journal has not grown.
 			if (
 				hasCommitted &&
 				initialized &&
 				pendingUnstable.size === 0 &&
 				jSize === journalOffset &&
-				kernelChangedObjects &&
-				kernelChangedObjects.size === 0 &&
-				kernelUnstableObjects!.size === 0
+				((dirChangedObjects && dirChangedObjects.size === 0) ||
+					(kernelChangedObjects && kernelChangedObjects.size === 0 && kernelUnstableObjects!.size === 0))
 			) {
 				const nextVersion = snapVersion;
 				return {
@@ -613,6 +625,7 @@ function createThinkfsBranchDeltaTracker(input: {
 			}
 
 			let backingError = false;
+			const stagedKeyToIno = new Map<string, number>();
 			if (newlyTouchedInos.size > 0) {
 				await Promise.all(
 					[...newlyTouchedInos].map(async (tfsIno) => {
@@ -629,6 +642,7 @@ function createThinkfsBranchDeltaTracker(input: {
 								stamp: thinkfsDataFileStamp(st),
 							};
 							stagedMat.set(tfsIno, tracked);
+							stagedKeyToIno.set(`${st.dev}:${st.ino}`, tfsIno);
 						} catch (error) {
 							if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") backingError = true;
 						}
@@ -640,7 +654,15 @@ function createThinkfsBranchDeltaTracker(input: {
 			const checkBackingSet = new Set<number>(pendingUnstable);
 			const nextPendingUnstable = new Set<number>();
 			let didFullBackingScan = false;
-			if (kernelChangedObjects) {
+			if (dirChangedObjects) {
+				const dataDirKey = `${dStat.dev}:${dStat.ino}`;
+				for (const key of dirChangedObjects) {
+					if (key === dataDirKey || stagedKeyToIno.has(key)) continue;
+					const tfsIno = backingKeyToIno.get(key);
+					if (tfsIno === undefined) return fallbackToCli("reset");
+					checkBackingSet.add(tfsIno);
+				}
+			} else if (kernelChangedObjects) {
 				for (const [tfsIno, item] of materialized) {
 					const key = `${item.dev}:${item.ino}`;
 					const unstable = kernelUnstableObjects!.has(key);
@@ -683,26 +705,32 @@ function createThinkfsBranchDeltaTracker(input: {
 			if (backingError) return fallbackToCli();
 
 			// Recoverable cursor policy:
-			// 1. Clean zero-unstable changes -> advance cursor to snapVersion & clear pendingUnstable.
-			// 2. Transient unstable objects -> verify quiescence across [snapVersion, now] or retain last proven cursor.
-			// 3. Full backing scan or initial build -> verify zero writes across [snapVersion, now] before advancing.
+			// 1. Clean dirChanges or zero-unstable changes -> advance cursor to snapVersion & clear pendingUnstable.
+			// 2. Transient unstable objects -> retain last proven cursor & track pendingUnstable so next quiet poll recovers O(1).
+			// 3. Full backing scan or initial build -> verify zero writes across the scan via dirChanges(snapVersion) before advancing.
 			let nextLastVersion: bigint | undefined;
-			const verifyQuiescent = (inos: Iterable<number>): bigint | undefined => {
-				if (!versions || snapVersion === undefined) return undefined;
-				const query: { readonly dev: bigint; readonly ino: bigint; readonly atime: boolean }[] = [
-					{ dev: nextDataDirObj.dev, ino: nextDataDirObj.ino, atime: false },
-				];
-				for (const tfsIno of inos) {
-					const item = getMat(tfsIno);
-					if (item) query.push({ dev: item.dev, ino: item.ino, atime: false });
-				}
-				const verified = versions.changes(snapVersion, query);
-				return verified && verified.objects.size === 0 && verified.unstable.size === 0 ? verified.version : undefined;
-			};
-			if (kernelChangedObjects !== undefined && kernelUnstableObjects!.size === 0) {
+			if (dirChangedObjects !== undefined || (kernelChangedObjects !== undefined && kernelUnstableObjects!.size === 0)) {
 				nextLastVersion = snapVersion;
 			} else if (kernelChangedObjects !== undefined && kernelUnstableObjects!.size > 0) {
-				const recovered = verifyQuiescent(nextPendingUnstable);
+				// Distinguish history-gap unstable objects (e.g. binding > old cursor after ring overflow) from active in-flight writes:
+				// if a fresh [snapVersion, now] check proves both dataDir and the staged unstable backing objects are quiescent, advance.
+				let recovered: bigint | undefined;
+				if (versions && snapVersion !== undefined) {
+					const verifiedDir = versions.dirChanges?.(snapVersion, nextDataDirObj);
+					if (verifiedDir && verifiedDir.objects.size === 0) {
+						const unstableQuery: { readonly dev: bigint; readonly ino: bigint; readonly atime: boolean }[] = [
+							{ dev: nextDataDirObj.dev, ino: nextDataDirObj.ino, atime: false },
+						];
+						for (const tfsIno of nextPendingUnstable) {
+							const item = getMat(tfsIno);
+							if (item) unstableQuery.push({ dev: item.dev, ino: item.ino, atime: false });
+						}
+						const verifiedObjs = versions.changes(snapVersion, unstableQuery);
+						if (verifiedObjs && verifiedObjs.objects.size === 0 && verifiedObjs.unstable.size === 0) {
+							recovered = verifiedDir.version < verifiedObjs.version ? verifiedDir.version : verifiedObjs.version;
+						}
+					}
+				}
 				if (recovered !== undefined) {
 					nextLastVersion = recovered;
 					nextPendingUnstable.clear();
@@ -710,10 +738,9 @@ function createThinkfsBranchDeltaTracker(input: {
 					nextLastVersion = lastVersion;
 				}
 			} else if (versions && snapVersion !== undefined && (!initialized || didFullBackingScan)) {
-				const allInos = new Set<number>([...materialized.keys(), ...stagedMat.keys()]);
-				const recovered = verifyQuiescent(allInos);
-				if (recovered !== undefined) {
-					nextLastVersion = recovered;
+				const verified = versions.dirChanges?.(snapVersion, nextDataDirObj);
+				if (verified && verified.objects.size === 0) {
+					nextLastVersion = verified.version;
 					nextPendingUnstable.clear();
 				} else if (!initialized) {
 					nextLastVersion = snapVersion;
@@ -723,8 +750,14 @@ function createThinkfsBranchDeltaTracker(input: {
 				for (const [ino, paths] of stagedPaths) inoToPaths.set(ino, paths);
 				for (const ino of stagedDirs) knownDirs.add(ino);
 				for (const [ino, item] of stagedMat) {
-					if (item) materialized.set(ino, item);
-					else materialized.delete(ino);
+					const prev = materialized.get(ino);
+					if (prev) backingKeyToIno.delete(`${prev.dev}:${prev.ino}`);
+					if (item) {
+						materialized.set(ino, item);
+						backingKeyToIno.set(`${item.dev}:${item.ino}`, ino);
+					} else {
+						materialized.delete(ino);
+					}
 				}
 				pendingUnstable.clear();
 				for (const ino of nextPendingUnstable) {
@@ -1236,6 +1269,7 @@ export class ThinkfsStoreManager {
 	async mountBranch(input: {
 		readonly sourceRoot: string;
 		readonly privateRoot: string;
+		readonly needsInit: boolean;
 		readonly baselineGeneration?: ThinkfsBaselineGeneration;
 		readonly options?: ThinkfsCapabilityOptions;
 		readonly signal?: AbortSignal;
