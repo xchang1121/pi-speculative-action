@@ -1900,6 +1900,13 @@ export class LinuxProcessReuseBackend {
 					this.syncHeldExecFilter(activeBoundary);
 				}
 			};
+			const yieldIdle = (target?: ComputationLease) => {
+				if (target && (target.isBoosted || target.activeConsumers > 0)) return Promise.resolve();
+				if (!target) return waitForForegroundIdle(publishSignal, this.publicationDemand.signal);
+				const demand = new AbortController();
+				const stop = target.onBoost((boosted) => { if (boosted) demand.abort(); });
+				return waitForForegroundIdle(publishSignal, AbortSignal.any([this.publicationDemand.signal, demand.signal])).finally(stop);
+			};
 			const sealNativeInterval = async (spec: {
 				readonly hostFacts: HostFactCache;
 				readonly since: bigint | undefined;
@@ -1914,7 +1921,6 @@ export class LinuxProcessReuseBackend {
 				readonly ephemeralPaths?: ReadonlySet<string>;
 				readonly replayed: readonly ReplayedActorChild[];
 				readonly trustedRuns?: readonly DynamicDependencyCertificate[];
-				readonly yieldTurn: () => Promise<void>;
 			}): Promise<ProcessPublication | undefined> => {
 				const tag = spec.whole ? "command" : "child";
 				const fail = (reason: string) => {
@@ -1928,7 +1934,7 @@ export class LinuxProcessReuseBackend {
 					return fail([...spec.observation.incompleteReasons, ...blockingTaints].join(","));
 				if (spec.observation.paths.length > speculativeConfig().processReuse.maxObservedInputs)
 					return fail("observed_inputs_limit");
-				await spec.yieldTurn();
+				await yieldIdle(spec.whole ? undefined : spec.intervalLease);
 				try {
 					const evidence = await captureDependencies(
 						{
@@ -1984,14 +1990,8 @@ export class LinuxProcessReuseBackend {
 				shared?: { readonly view: FilesystemReadView; readonly hostFacts: HostFactCache },
 			): Promise<void> => {
 				let published = false;
-				const childDemand = new AbortController();
-				const stopDemand = child.lease.onBoost((boosted) => { if (boosted) childDemand.abort(); });
-				const yieldChild = () =>
-					child.lease.isBoosted || child.lease.activeConsumers > 0
-						? Promise.resolve()
-						: waitForForegroundIdle(publishSignal, AbortSignal.any([this.publicationDemand.signal, childDemand.signal]));
 				try {
-					await yieldChild();
+					await yieldIdle(child.lease);
 					if (publishSignal.aborted || replayed.has(child.source.pid)) return;
 					const { source, startedAt } = child;
 					const events = snap.byPid.get(source.pid);
@@ -2028,10 +2028,9 @@ export class LinuxProcessReuseBackend {
 							exit: { kind: "code", code: exitResult >> 8 },
 							computation: new TimelineInterval(startedAt, Math.max(startedAt, events.at(-1)!.start + monoToPerf)),
 							effects, whole: false, intervalLease: child.lease, reservation: child.reservation,
-							ephemeralPaths: observed.ephemeralPaths, replayed: safeReplayed, yieldTurn: yieldChild,
+							ephemeralPaths: observed.ephemeralPaths, replayed: safeReplayed,
 						});
 						if (!entry) { fallbackObservations.push(observed.observation); return; }
-						await yieldChild();
 						await this.publishIntervalCertificates([entry]);
 						published = true;
 						if (entry.input.dependencyCertificate.complete) {
@@ -2046,7 +2045,6 @@ export class LinuxProcessReuseBackend {
 				} catch (error) {
 					this.setError(undefined, `actor_child:${errorMessage(error)}`);
 				} finally {
-					stopDemand();
 					if (!published) this.handoffs.withdraw(child.reservation?.work);
 				}
 			};
@@ -2101,7 +2099,7 @@ export class LinuxProcessReuseBackend {
 						!isPublishableOutputEndpoints(image.context.outputEndpoints)
 					)
 						return;
-					const childLease = new ComputationLease();
+					const childLease = lease.derive();
 					const reservation = child.prototype ? this.reserveHandoff(child.prototype, actorScope, childLease, publishSignal) : undefined;
 					activeChildren.push({
 						source: child, startedAt: performance.now(), since: proof.version(),
@@ -2182,7 +2180,6 @@ export class LinuxProcessReuseBackend {
 				commandExited = true;
 				stopActorChildNotify();
 				childExitDriver.clear();
-				const yieldIdle = () => waitForForegroundIdle(publishSignal, this.publicationDemand.signal);
 				await yieldIdle();
 				if (publishSignal.aborted || (!activeChildren.length && !childClosures.length && !canAdopt && !files)) {
 					this.handoffs.withdraw(rootInterval?.reservation?.work);
@@ -2192,7 +2189,6 @@ export class LinuxProcessReuseBackend {
 				const platformFingerprint = await resolvedPlatform();
 				const snapshotTrace = await trace.read();
 				await withNativeFacts(async (view, hostFacts) => {
-					await yieldIdle();
 					try {
 						const remaining = activeChildren.splice(0);
 						for (const child of remaining) retireChild(child, cleanExitResult(snapshotTrace.byPid.get(child.source.pid)));
@@ -2231,10 +2227,9 @@ export class LinuxProcessReuseBackend {
 									exit: exitOutcome(rootInterval.output), computation: rootInterval.computation,
 									reservation: rootInterval.reservation, effects: nativeIntervalEffects(observation, wholeObserved.unsealedWrites),
 									whole: true, intervalLease: lease, ephemeralPaths: wholeObserved.ephemeralPaths,
-									replayed: wholeReplayed, trustedRuns, yieldTurn: yieldIdle,
+									replayed: wholeReplayed, trustedRuns,
 								});
 								if (entry) {
-									await yieldIdle();
 									await this.publishIntervalCertificates([entry]);
 									wholePublished = true;
 								}

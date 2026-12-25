@@ -592,6 +592,9 @@ export class ComputationLease {
 	constructor(acceptScope?: (scope: ExecutionScope, salvage?: boolean) => boolean) {
 		if (acceptScope) this.scopeOwner = new WeakRef(acceptScope);
 	}
+	derive(): ComputationLease {
+		return new ComputationLease(this.scopeOwner?.deref());
+	}
 	get activeConsumers(): number { return this.consumers; }
 	get isBoosted(): boolean { return this.boosted > 0; }
 	get wholeClaimed(): boolean { return this.commitState !== undefined; }

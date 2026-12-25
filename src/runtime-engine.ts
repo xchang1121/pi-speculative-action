@@ -829,7 +829,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		committed: boolean,
 	) {
 		const limits = this.limits();
-		if (!limits.maxEntries || !limits.maxBytes || entry.parent) return;
+		if (!limits.maxEntries || !limits.maxBytes) return;
 		const inputs = await (
 			committed ? branch.takeCommittedInputs?.(limits.maxBytes) : branch.takeReadInputs?.(limits.maxBytes)
 		)?.catch(() => undefined);
