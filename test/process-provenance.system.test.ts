@@ -920,3 +920,57 @@ linux("allows .. ascent through a self-created non-symlink workspace dir while f
 	const badDone = badEvents.at(-1);
 	expect(badDone && badDone.type === "candidate" ? badDone.state.status : undefined, JSON.stringify(badDone)).toBe("failed");
 });
+
+linux("keeps raw statx truth on concurrent fork COW -EFAULT without unreadable_execution_record", async () => {
+	const dir = await mkdtemp(path.join(os.tmpdir(), "pi-statx-cow-"));
+	const src = path.join(dir, "repro.c");
+	const bin = path.join(dir, "repro");
+	try {
+		await writeFile(src, [
+			"#define _GNU_SOURCE",
+			"#include <fcntl.h>",
+			"#include <pthread.h>",
+			"#include <string.h>",
+			"#include <sys/stat.h>",
+			"#include <sys/syscall.h>",
+			"#include <sys/wait.h>",
+			"#include <unistd.h>",
+			"static volatile int stop = 0; static const char *target = 0;",
+			"static void *forker(void *a){(void)a;for(int i=0;i<250&&!stop;i++){pid_t p=fork();if(p==0)_exit(0);if(p>0)waitpid(p,0,0);}stop=1;return 0;}",
+			"static void *statter(void *a){(void)a;struct statx sx;while(!stop)syscall(SYS_statx,AT_FDCWD,target,0,STATX_BASIC_STATS,&sx);return 0;}",
+			"int main(int c,char **v){target=v[1];if(c>2&&!strcmp(v[2],\"--self\")){int fd=open(target,O_CREAT|O_WRONLY|O_TRUNC,0644);if(fd>=0){if(write(fd,\"x\",1)<0){}close(fd);}}",
+			"pthread_t f,s[4];for(int i=0;i<4;i++)pthread_create(&s[i],0,statter,0);pthread_create(&f,0,forker,0);pthread_join(f,0);for(int i=0;i<4;i++)pthread_join(s[i],0);return 0;}",
+		].join("\n"));
+		try { execFileSync("gcc", ["-O2", "-pthread", src, "-o", bin], { stdio: "ignore" }); } catch { return; }
+		let settled = Promise.withResolvers<void>();
+		await using b = await openBench("pi-statx-cow-ws-", {
+			config: { processReuse: { environmentMode: "allowlist", environmentKeys: ["PATH", "LANG", "HOME"], replayAcceptedTaints: [...BASE_TAINTS, "confinement_observation"] } },
+			onEvent(event) {
+				if (event.type === "candidate" && event.state.status !== "running") settled.resolve();
+			},
+		}, {});
+		await writeFile(path.join(b.fixture.workspace, "probe.txt"), "hello\n");
+		await b.fixture.prepare();
+		await b.host.start();
+		const selfCmd = `'${bin}' self_new.txt --self`;
+		await b.host.preview("bash", { command: selfCmd });
+		await settled.promise;
+		const selfDone = b.host.events.filter((ev) => ev.type === "candidate" && ev.state.status !== "running").at(-1);
+		expect(selfDone && selfDone.type === "candidate" ? selfDone.state.status : undefined, JSON.stringify(selfDone)).toBe("succeeded");
+		await b.run(selfCmd);
+		expect(b.host.actors.at(-1)?.settlement.provider).toMatchObject({ kind: "actor", origin: "preview" });
+		await b.host.finish();
+
+		// Pre-existing workspace file must never emit unreadable_execution_record; if physical metadata leaked, seal must fail closed.
+		settled = Promise.withResolvers<void>();
+		await b.host.start();
+		const preCmd = `'${bin}' probe.txt`;
+		await b.host.preview("bash", { command: preCmd });
+		await settled.promise;
+		const preDone = b.host.events.filter((ev) => ev.type === "candidate" && ev.state.status !== "running").at(-1);
+		expect(JSON.stringify(preDone)).not.toContain("unreadable_execution_record");
+		await b.run(preCmd);
+	} finally {
+		await rm(dir, { recursive: true, force: true });
+	}
+}, 60000);

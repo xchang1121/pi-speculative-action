@@ -326,6 +326,12 @@ struct {
   __type(key, struct pi_dev_proj_key);
   __type(value, __u64);
 } dev_projections SEC(".maps");
+struct {
+  __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+  __uint(max_entries, 1);
+  __type(key, __u32);
+  __type(value, unsigned char[144]);
+} stat_proj_scratch SEC(".maps");
 
 struct pi_linux_stat {
   __u64 st_dev;
@@ -449,15 +455,48 @@ static __always_inline int apply_stat_projection(__u64 owner, struct pi_stat_fie
   __u64 *host_dev = bpf_map_lookup_elem(&dev_projections, &dkey);
   if (host_dev && *host_dev != f->dev) {
     f->dev = *host_dev;
-    return 1;
+    return 2;
+  }
+  return 0;
+}
+static __always_inline long commit_stat_projection(void *user_addr, unsigned char *raw,
+                                                   unsigned char *proj, unsigned offset,
+                                                   unsigned len) {
+  unsigned long addr = (unsigned long)user_addr + offset;
+  if ((addr & 4095UL) + len > 4096UL) {
+    unsigned char tail = raw[offset + len - 1];
+    if (bpf_probe_write_user((void *)(addr + len - 1), &tail, 1) == -EFAULT)
+      return 0;
+  }
+  long err = bpf_probe_write_user((void *)addr, proj + offset, len);
+  if (!err) {
+    __builtin_memcpy(raw + offset, proj + offset, len);
+    return 0;
+  }
+  if (err != -EFAULT)
+    return err;
+  /* A concurrent fork() can flip the stack page COW read-only; verify zero user bytes changed before keeping raw. */
+  if (bpf_probe_read_user(proj + offset, len, (void *)addr))
+    return err;
+  for (unsigned i = 0; i < len; i += 8) {
+    __u64 a, b;
+    __builtin_memcpy(&a, raw + offset + i, 8);
+    __builtin_memcpy(&b, proj + offset + i, 8);
+    if (a != b)
+      return err;
   }
   return 0;
 }
 static __always_inline long project_stat_result(__u64 owner, unsigned long number,
                                                 unsigned char *bytes, void *user_addr) {
+  __u32 zero = 0;
+  unsigned char *proj = bpf_map_lookup_elem(&stat_proj_scratch, &zero);
+  if (!proj)
+    return -ENOMEM;
   struct pi_stat_fields f = {};
   if (number == __NR_statx) {
-    struct pi_linux_statx *sx = (struct pi_linux_statx *)bytes;
+    __builtin_memcpy(proj, bytes, sizeof(struct pi_linux_statx));
+    struct pi_linux_statx *sx = (struct pi_linux_statx *)proj;
     f.dev = pi_pack_dev(sx->stx_dev_major, sx->stx_dev_minor);
     f.ino = sx->stx_ino;
     f.nlink = sx->stx_nlink;
@@ -474,10 +513,14 @@ static __always_inline long project_stat_result(__u64 owner, unsigned long numbe
     f.mtime_nsec = sx->stx_mtime.tv_nsec;
     f.ctime_sec = sx->stx_ctime.tv_sec;
     f.ctime_nsec = sx->stx_ctime.tv_nsec;
-    if (!apply_stat_projection(owner, &f))
+    int kind = apply_stat_projection(owner, &f);
+    if (!kind)
       return 0;
     sx->stx_dev_major = pi_dev_major(f.dev);
     sx->stx_dev_minor = pi_dev_minor(f.dev);
+    if (kind == 2)
+      return commit_stat_projection(user_addr, bytes, proj,
+                                    __builtin_offsetof(struct pi_linux_statx, stx_dev_major), 8);
     sx->stx_ino = f.ino;
     sx->stx_nlink = (__u32)f.nlink;
     sx->stx_mode = (__u16)f.mode;
@@ -494,9 +537,10 @@ static __always_inline long project_stat_result(__u64 owner, unsigned long numbe
     sx->stx_mtime.tv_nsec = f.mtime_nsec;
     sx->stx_ctime.tv_sec = f.ctime_sec;
     sx->stx_ctime.tv_nsec = f.ctime_nsec;
-    return bpf_probe_write_user(user_addr, bytes, sizeof(*sx));
+    return commit_stat_projection(user_addr, bytes, proj, 0, sizeof(*sx));
   }
-  struct pi_linux_stat *s = (struct pi_linux_stat *)bytes;
+  __builtin_memcpy(proj, bytes, sizeof(struct pi_linux_stat));
+  struct pi_linux_stat *s = (struct pi_linux_stat *)proj;
   f.dev = s->st_dev;
   f.ino = s->st_ino;
   f.nlink = s->st_nlink;
@@ -513,9 +557,13 @@ static __always_inline long project_stat_result(__u64 owner, unsigned long numbe
   f.mtime_nsec = (__u32)s->st_mtime_nsec;
   f.ctime_sec = s->st_ctime_sec;
   f.ctime_nsec = (__u32)s->st_ctime_nsec;
-  if (!apply_stat_projection(owner, &f))
+  int kind = apply_stat_projection(owner, &f);
+  if (!kind)
     return 0;
   s->st_dev = f.dev;
+  if (kind == 2)
+    return commit_stat_projection(user_addr, bytes, proj,
+                                  __builtin_offsetof(struct pi_linux_stat, st_dev), 8);
   s->st_ino = f.ino;
   s->st_nlink = f.nlink;
   s->st_mode = f.mode;
@@ -531,7 +579,7 @@ static __always_inline long project_stat_result(__u64 owner, unsigned long numbe
   s->st_mtime_nsec = (__s64)f.mtime_nsec;
   s->st_ctime_sec = f.ctime_sec;
   s->st_ctime_nsec = (__s64)f.ctime_nsec;
-  return bpf_probe_write_user(user_addr, bytes, sizeof(*s));
+  return commit_stat_projection(user_addr, bytes, proj, 0, sizeof(*s));
 }
 struct linux_binprm {
   const char *filename;
