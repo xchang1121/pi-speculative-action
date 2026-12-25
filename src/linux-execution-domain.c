@@ -572,8 +572,7 @@ static void metadata_emit(struct pi_domain_event *event, struct pi_domain_state 
   if (event->error)
     event->size = 0;
   __u64 sequence = state->metadata_records;
-  long flags = (state->recording > 1 && event->kind == PI_EXIT) ||
-               (sequence & (PI_DOMAIN_RING_WAKEUP_BATCH - 1)) == (PI_DOMAIN_RING_WAKEUP_BATCH - 1)
+  long flags = (sequence & (PI_DOMAIN_RING_WAKEUP_BATCH - 1)) == (PI_DOMAIN_RING_WAKEUP_BATCH - 1)
                    ? BPF_RB_FORCE_WAKEUP
                    : BPF_RB_NO_WAKEUP;
   if (event->size > sizeof(event->bytes) ||
@@ -2897,7 +2896,7 @@ static int metadata_record(void *context, void *data, size_t bytes) {
     }
     group->event_bytes += length;
     group->event_count++;
-    if (!group->observing || event->kind == PI_EXIT)
+    if (!group->observing || event->kind == PI_EXIT || event->kind == PI_EXEC)
       domain_notify(group, 1);
     return 0;
   }
@@ -2934,7 +2933,7 @@ static int metadata_open(struct domain *group, int speculative, struct pi_domain
   group->observing = !speculative;
   if (group->observing)
     (void)apply_domain_weight(group->path, 0);
-  state->recording = group->observing ? 2 : 1;
+  state->recording = 1;
   if (bpf_map_update_elem(domain_map, &group->id, state, BPF_EXIST))
     error = errno;
 done:

@@ -208,13 +208,7 @@ test("follows pending reads across image boundaries without folding in other int
 	finish(begin(257, 0x1021, [-100, 0, 0], ["foreign"], 0, 102), 5, 102);
 	expect(poll(await tail.read()).readPaths).toEqual(new Set(["/work/first"]));
 	finish(pending, 3);
-	// Subtree writes appear in the child's live probe without folding in sibling PID writes.
-	finish(begin(257, 0x1021, [-100, 0, 0o102], ["/cache/child.out"], 0, 101), 6, 101);
-	finish(begin(257, 0x1021, [-100, 0, 0o102], ["/cache/sibling.out"], 0, 102), 7, 102);
-	const after = poll(await tail.read());
-	expect(after.readPaths).toEqual(new Set(["/work/first", "/work/late"]));
-	expect(after.writes.flatMap((w) => w.paths ?? [])).toEqual(["/cache/child.out"]);
-	expect(after.writtenPaths?.has("/cache/sibling.out")).toBe(false);
+	expect(poll(await tail.read()).readPaths).toEqual(new Set(["/work/first", "/work/late"]));
 });
 
 test("attributes domain-interned syscalls to each image that uses them", async () => {

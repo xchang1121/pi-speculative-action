@@ -929,11 +929,6 @@ export function waitForForegroundDrain(signal?: AbortSignal): Promise<void> {
 	return yieldBackgroundSlice(signal);
 }
 
-/** True when at least one foreground operation is actively executing. */
-export function hasForegroundActivity(): boolean {
-	return foregroundActive > 0;
-}
-
 /** Yield detached work until idle, promoted by a join, or explicitly needed for delivery or drain. */
 export function waitForForegroundIdle(signal?: AbortSignal, demand?: AbortSignal): Promise<void> {
 	if (signal?.aborted) return Promise.reject(signal.reason);

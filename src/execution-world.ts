@@ -571,9 +571,7 @@ export class ExecutionRetired extends DOMException {
 /** Shared computation lifecycle lease unifying upper cache consumers, wait-cycle graph, scope transfer, commit claim, and lower execution resources. */
 export class ComputationLease {
 	private consumers = 0;
-	private waitConsumers = 0;
 	private boosted = 0;
-	private retired = false;
 	private startedAt?: number;
 	private exitedAt?: number;
 	private readonly scopeOwner?: WeakRef<(scope: ExecutionScope, salvage?: boolean) => boolean>;
@@ -582,7 +580,6 @@ export class ComputationLease {
 		readonly result: Promise<unknown>;
 	};
 	private readonly waitingOn = new Map<ComputationLease, number>();
-	private readonly waitedBy = new Map<ComputationLease, number>();
 	private readonly idleListeners = new Set<() => void>();
 	private readonly boostListeners = new Set<(boosted: boolean) => void>();
 	private readonly waitListeners = new Set<(signal: AbortSignal, boosted: boolean) => (() => void) | void>();
@@ -649,56 +646,20 @@ export class ComputationLease {
 		}
 		return false;
 	}
-	hasLiveConsumers(): boolean {
-		if (this.consumers - this.waitConsumers > 0) return true;
-		if (!this.waitedBy.size) return false;
-		const visited = new Set<ComputationLease>([this]);
-		const queue = [...this.waitedBy.keys()];
-		for (let i = 0; i < queue.length; i++) {
-			const cur = queue[i]!;
-			if (visited.has(cur)) continue;
-			visited.add(cur);
-			if (!cur.retired || cur.consumers - cur.waitConsumers > 0) return true;
-			for (const peer of cur.waitedBy.keys()) if (!visited.has(peer)) queue.push(peer);
-		}
-		return false;
-	}
-	retire(): void {
-		if (this.retired) return;
-		this.retired = true;
-		if (!this.waitingOn.size) return;
-		const visited = new Set<ComputationLease>([this]);
-		const queue = [...this.waitingOn.keys()];
-		for (let i = 0; i < queue.length; i++) {
-			const cur = queue[i]!;
-			if (visited.has(cur)) continue;
-			visited.add(cur);
-			if (!cur.hasLiveConsumers()) for (const fn of [...cur.idleListeners]) fn();
-			for (const peer of cur.waitingOn.keys()) if (!visited.has(peer)) queue.push(peer);
-		}
-	}
 	/** Wait on a target lease with cycle-graph tracking and transitive priority boost propagation. */
 	waitOn(target: ComputationLease, options?: { readonly boosted?: boolean; readonly signal?: AbortSignal }): () => void {
 		this.waitingOn.set(target, (this.waitingOn.get(target) ?? 0) + 1);
-		target.waitedBy.set(this, (target.waitedBy.get(this) ?? 0) + 1);
 		const signal = options?.signal;
 		const baseBoost = options?.boosted === true;
-		target.waitConsumers++;
 		const releaseBase = target.retain({ boosted: baseBoost, signal });
 		let releaseBoost: (() => void) | undefined;
 		const syncBoost = (active: boolean) => {
 			if (active) {
-				if (!releaseBoost && !signal?.aborted) {
-					target.waitConsumers++;
-					releaseBoost = target.retain({ boosted: true, signal });
-				}
+				if (!releaseBoost && !signal?.aborted) releaseBoost = target.retain({ boosted: true, signal });
 			} else {
 				const release = releaseBoost;
 				releaseBoost = undefined;
-				if (release) {
-					target.waitConsumers = Math.max(0, target.waitConsumers - 1);
-					release();
-				}
+				release?.();
 			}
 		};
 		const stopBoost = !baseBoost ? this.onBoost(syncBoost) : undefined;
@@ -708,14 +669,10 @@ export class ComputationLease {
 			released = true;
 			stopBoost?.();
 			syncBoost(false);
+			releaseBase();
 			const count = (this.waitingOn.get(target) ?? 1) - 1;
 			if (count > 0) this.waitingOn.set(target, count);
 			else this.waitingOn.delete(target);
-			const backCount = (target.waitedBy.get(this) ?? 1) - 1;
-			if (backCount > 0) target.waitedBy.set(this, backCount);
-			else target.waitedBy.delete(this);
-			target.waitConsumers = Math.max(0, target.waitConsumers - 1);
-			releaseBase();
 		};
 	}
 	retain(options?: { readonly boosted?: boolean; readonly signal?: AbortSignal }): () => void {
@@ -747,7 +704,7 @@ export class ComputationLease {
 			this.consumers = Math.max(0, this.consumers - 1);
 			if (boost) this.boosted = Math.max(0, this.boosted - 1);
 			if (prevBoosted && this.boosted === 0) for (const fn of [...this.boostListeners]) fn(false);
-			if (this.consumers === 0 || !this.hasLiveConsumers()) for (const fn of [...this.idleListeners]) fn();
+			if (this.consumers === 0) for (const fn of [...this.idleListeners]) fn();
 		};
 	}
 	onIdle(fn: () => void): () => void {

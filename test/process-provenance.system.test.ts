@@ -23,7 +23,6 @@ import * as processContext from "../src/process-context.mjs";
 
 afterEach(() => vi.restoreAllMocks());
 import { resolveSpeculativeConfig, withSpeculativeConfig } from "../src/index.ts";
-import { withForegroundPriority } from "../src/primitives.ts";
 import { LinuxProcessReuseBackend } from "../src/linux-process-backend.ts";
 import { createLinuxProcessExecutionWorld } from "../src/linux-process-world.ts";
 import { resolvePiToolInvocation } from "../src/pi-tool-invocation.ts";
@@ -347,55 +346,6 @@ test.skipIf(process.platform !== "linux")("native Actor children feed later Bash
 	await fixture.write("source.txt", "two\n");
 	expect(await run("cat source.txt; printf C")).toBe("two\nC");
 	expect(fixture.backend.actorMetrics().hits).toBe(second.hits);
-});
-
-linux("exited Actor children seal on demand only when a peer demands them before the outer command finishes", { timeout: 60000 }, async () => {
-	await using b = await openBench("pi-actor-demand-", {
-		config: { processReuse: { environmentMode: "allowlist", environmentKeys: ["PATH", "LANG", "HOME"], replayAcceptedTaints: [...BASE_TAINTS] } },
-	}, {});
-	await b.fixture.write("source.txt", "demand\n");
-	await b.fixture.read("source.txt");
-	await b.fixture.prepare();
-	await b.host.start();
-	let actorFinished = false;
-	const actorDone = b.run("cat source.txt && sleep 1.2 && printf END").finally(() => { actorFinished = true; });
-	await new Promise((resolve) => setTimeout(resolve, 250));
-	// Undemanded Actor children must not seal eagerly during foreground execution.
-	expect(b.fixture.backend.actorMetrics().published).toBe(0);
-	// A concurrent speculative peer demanding the same child triggers on-demand sealing before the outer Actor command exits.
-	await b.host.preview("bash", { command: "cat source.txt; printf SPEC" });
-	const deadline = Date.now() + 5000;
-	while (Date.now() < deadline && b.fixture.backend.actorMetrics().published === 0)
-		await new Promise((resolve) => setTimeout(resolve, 25));
-	expect(b.fixture.backend.actorMetrics().published, b.fixture.backend.actorMetrics().lastError).toBeGreaterThan(0);
-	expect(actorFinished).toBe(false);
-	expect(await actorDone).toBe("demand\nEND");
-	expect(b.fixture.backend.metrics().hits, b.fixture.backend.metrics().lastError).toBeGreaterThan(0);
-});
-
-linux("post-exit Actor finish wakes on foreground-demanded child beyond filesystem concurrency without deadlock", { timeout: 30000 }, async () => {
-	await using b = await openBench("pi-actor-finish-deadlock-", {
-		config: { processReuse: { environmentMode: "allowlist", environmentKeys: ["PATH", "LANG", "HOME"], replayAcceptedTaints: [...BASE_TAINTS] } },
-	}, {});
-	for (let i = 0; i < 15; i++) await b.fixture.write(`f${i}.txt`, `file-${i}\n`);
-	await b.fixture.read("f14.txt");
-	await b.fixture.prepare();
-	await b.host.start();
-	// Keep foreground active after Actor #1 exits so finishActorCommand parks in waitForForegroundIdle.
-	await withForegroundPriority(async () => {
-		const out = await b.run("for i in $(seq 0 14); do cat \"f$i.txt\"; done");
-		expect(out).toContain("file-14\n");
-		await new Promise((resolve) => setTimeout(resolve, 60));
-		expect(b.fixture.backend.actorMetrics().published).toBe(0);
-		// Preview joins Actor #1's 15th child (`cat f14.txt`, past concurrency=12) while foreground stays active;
-		// without priority-inversion wake + non-starving batch slots, preview deadlocks waiting for finishActorCommand.
-		await b.host.preview("bash", { command: "cat f14.txt && printf SECOND" });
-		await b.host.ready();
-		expect(b.fixture.backend.actorMetrics().published, b.fixture.backend.actorMetrics().lastError).toBeGreaterThan(0);
-		expect(b.fixture.backend.metrics().hits, b.fixture.backend.metrics().lastError).toBeGreaterThan(0);
-		expect(await b.run("cat f14.txt && printf SECOND")).toBe("file-14\nSECOND");
-		expect(b.host.actors.at(-1)?.settlement.provider).toMatchObject({ kind: "actor", origin: "preview" });
-	});
 });
 
 linux("uses the actual held process signal state for both publication and reuse", async () => {
@@ -902,38 +852,5 @@ linux("directory-entry absence continuity ignores sibling churn and rejects targ
 	} finally {
 		proof.close();
 		await rm(root, { recursive: true, force: true });
-	}
-});
-
-linux("strips kernel-proven pure relatime advance on external symlinks at session seal", { timeout: 60000 }, async () => {
-	const settled = Promise.withResolvers<void>();
-	await using b = await openBench("pi-symlink-relatime-", {
-		config: { processReuse: { environmentMode: "allowlist", environmentKeys: ["PATH", "LANG", "HOME"], replayAcceptedTaints: [...BASE_TAINTS, "confinement_observation"] } },
-		onEvent(event) {
-			if (event.type === "candidate" && event.state.status !== "running") settled.resolve();
-		},
-	}, {});
-	const extDir = await mkdtemp(path.join(os.homedir(), ".pi-ext-symlink-"));
-	try {
-		const target = path.join(extDir, "real-file");
-		const link = path.join(extDir, "link-file");
-		await writeFile(target, "hello-relatime\n");
-		await symlink("real-file", link);
-		// Set atime > mtime (so relatimeArmed is false) but > 24h in the past (so Linux relatime advances atime on traversal).
-		const mtime = new Date(Date.now() - 48 * 3600 * 1000);
-		const atime = new Date(Date.now() - 36 * 3600 * 1000);
-		await lutimes(target, atime, mtime);
-		await lutimes(link, atime, mtime);
-		await b.fixture.prepare();
-		await b.host.start();
-		const command = `stat -c %F '${link}' && cat '${link}'`;
-		await b.host.preview("bash", { command });
-		await settled.promise;
-		const finished = b.host.events.find((ev) => ev.type === "candidate" && ev.state.status !== "running");
-		expect(finished && finished.type === "candidate" ? finished.state.status : undefined, JSON.stringify(finished)).toBe("succeeded");
-		expect(await b.run(command)).toContain("hello-relatime");
-		expect(b.host.actors.at(-1)?.settlement.provider).toMatchObject({ kind: "actor", origin: "preview" });
-	} finally {
-		await rm(extDir, { recursive: true, force: true });
 	}
 });

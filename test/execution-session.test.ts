@@ -8,7 +8,7 @@ import { createEditTool, createReadTool, createWriteTool } from "@earendil-works
 import { PI_ACTION_SEMANTICS } from "../src/action-semantics.ts";
 import { LocalExecutionSession } from "../src/runtime-engine.ts";
 import type { ExecutionCall } from "../src/execution-session.ts";
-import { ComputationLease, registerExecutionWorld, ToolExecutionGateway, WORKSPACE_PATH_MUTATION_EFFECTS } from "../src/execution-world.ts";
+import { registerExecutionWorld, ToolExecutionGateway, WORKSPACE_PATH_MUTATION_EFFECTS } from "../src/execution-world.ts";
 import { RuntimeLifecycleLane } from "../src/runtime-lifecycle.ts";
 import type { SpeculativeExecutionRoute, WorldBranch, ToolInvocation, ToolSettlement } from "../src/execution-world.ts";
 import { createActorForkPlanSource } from "../src/self-speculation.ts";
@@ -1407,59 +1407,5 @@ test("blocks late previews for already-launched callIDs and late exact proposals
 		expect(host.events.filter((e) => e.type === "candidate").length).toBe(beforeLatePreview);
 	} finally {
 		await host.dispose();
-	}
-});
-
-test("retired failed waiter chains release live-consumer pins and transient unadoptable branches reclaim promptly", async () => {
-	const target = new ComputationLease();
-	const failedWaiter = new ComputationLease();
-	const liveWaiter = new ComputationLease();
-	let idleCount = 0;
-	target.onIdle(() => { idleCount++; });
-	const stopFailed = failedWaiter.waitOn(target);
-	const stopLive = liveWaiter.waitOn(target);
-	expect(target.hasLiveConsumers()).toBe(true);
-	failedWaiter.retire();
-	expect(target.hasLiveConsumers()).toBe(true);
-	expect(idleCount).toBe(0);
-	stopLive();
-	expect(target.hasLiveConsumers()).toBe(false);
-	expect(idleCount).toBeGreaterThan(0);
-	stopFailed();
-
-	const dir = await directories.create();
-	const transientGate = gated();
-	const pendingChild = Promise.withResolvers<void>();
-	let transientAborted = false;
-	let staleRuns = 0;
-	const session = new LocalExecutionSession<string>({
-		settings: () => ({ maxConcurrentActions: 1, resourceCacheMaxEntries: 16, resourceCacheMaxBytes: 1 << 20 }),
-		key: async (c) => PI_ACTION_SEMANTICS.buildKey(c.tool, c.input, dir, "memory", { fingerprint: exclusive.fingerprint }),
-		route: async () => exclusive, authorize: async () => ({ ok: true }), capture: async () => undefined, native: async (c) => String(c.input.command),
-		fork: async (c, _k, _r, _id, sig, res) => {
-			if (c.input.command === "stale" && ++staleRuns === 1) {
-				sig.addEventListener("abort", () => { transientAborted = true; }, { once: true });
-				await transientGate.wait();
-				res.onUnadoptable?.("input_changed:file.rs", { transient: true, pendingOutputs: [pendingChild.promise] });
-				await aborted(sig, transientGate).catch(() => {});
-				sig.throwIfAborted();
-			}
-			return capturedText(String(c.input.command), async () => String(c.input.command));
-		},
-	});
-	try {
-		const run = session.speculate({ tool: "bash", input: { command: "stale" } });
-		await transientGate.entered;
-		// A second caller joining the pre-edit run must retry fresh after a transient invalidation, not die as rejected.
-		const postEdit = session.speculate({ tool: "bash", input: { command: "stale" } });
-		transientGate.release();
-		expect(await run.completion).toMatchObject({ status: "rejected", reason: "process_provenance_indeterminate" });
-		expect(transientAborted).toBe(true);
-		expect(await postEdit.completion).toMatchObject({ status: "completed", output: "stale" });
-		expect(staleRuns).toBe(2);
-	} finally {
-		pendingChild.resolve();
-		transientGate.release();
-		await session.close();
 	}
 });
