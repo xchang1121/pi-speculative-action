@@ -52,7 +52,6 @@ import type {
 	CandidateRejection,
 	PredictionIdentity,
 	PredictionSettlement,
-	SpeculativeCacheSnapshot,
 	RuntimeEventMap,
 	SpeculativeActionEvent,
 	SpeculativeActionSettings,
@@ -72,7 +71,7 @@ import type { ToolOperation } from "./settlement.ts";
 import { speculativeToolInvocation, speculativeToolPatternIdentity } from "./speculative-tool.ts";
 import { SubcomputeService, type TrustedSubcomputeStep } from "./subcompute.ts";
 import { PythonImportStep } from "./python-compilation.ts";
-import { TaskTimeline, TimelineInterval, type SubcomputeCounts } from "./task-timing.ts";
+import { emptySpeculativeTraceSummary, TaskTimeline, TimelineInterval, type SubcomputeCounts } from "./task-timing.ts";
 export interface DraftOptionsContext {
 	readonly actorModel: Model<Api>;
 	readonly draftModel: Model<Api>;
@@ -685,7 +684,6 @@ function assembleAgentExecutionHost(
 		binding: Binding;
 		tool?: AgentTool;
 		turnID: string;
-		tools?: readonly AgentTool[];
 		executor?: Parameters<SpeculativeActionHost["execute"]>[2];
 		prediction?: Prediction;
 		error?: { value: unknown };
@@ -693,7 +691,6 @@ function assembleAgentExecutionHost(
 		steps?: Map<string, SubcomputeCounts>;
 		occurrence?: ReturnType<typeof callOccurrence>;
 		nativeMutated?: boolean;
-		writtenPaths?: readonly string[];
 	};
 	type PredictionState =
 		| { readonly kind: "running" }
@@ -743,25 +740,13 @@ function assembleAgentExecutionHost(
 			identity: PredictionIdentity;
 			key: ActionKey;
 			turnID: string;
-			startDecision: number;
 			delivery?: ExecutionCall;
 			lastDecision: number;
-			after?: string;
 			refuted: AbortController;
 			state: PredictionState;
 		}
 	>();
-	const emptyCache = (): SpeculativeCacheSnapshot => ({
-		cacheCapacity: currentSettings.resourceCacheMaxEntries,
-		cacheEntries: 0,
-		inFlightJobs: 0,
-		resultEntries: 0,
-		resultBytes: 0,
-		branchEntries: 0,
-		branchBytes: 0,
-		exclusiveCandidates: 0,
-		sharedCandidates: 0,
-	});
+	const emptyCache = () => emptySpeculativeTraceSummary({ cacheCapacity: currentSettings.resourceCacheMaxEntries }).cache;
 	type Envelope = "sessionID" | "turnID" | "timestamp" | "cache";
 	type Payload =
 		SpeculativeActionEvent<string> extends infer E ? (E extends {} ? Omit<E, Envelope> : never) : never;
@@ -946,12 +931,11 @@ function assembleAgentExecutionHost(
 					}
 				},
 				reject: (output) => output.isError && output.exitCode === undefined,
-				writes: (paths, call) => {
-					if (call) calls.get(call)!.writtenPaths = paths;
+				writes: (paths) => {
 					service?.invalidate(paths);
 					executionGateway.notifyWrites(options.cwd, paths);
 				},
-				observeNativeWorkspace: (call, key, onMutated) => {
+				observeNativeWorkspace: (call, key) => {
 					if (options.exclusiveExecutionWorlds || !key || actionSemantics.effect(key) !== "unbounded") return undefined;
 					const cursor = tryObserveResourceChanges(options.cwd);
 					const state = calls.get(call);
@@ -966,7 +950,6 @@ function assembleAgentExecutionHost(
 					const stop = cursor.manager.onChange((changedPath, type) => {
 						if (type !== "unknown" && isExcludedWorkspacePath(changedPath)) return;
 						if (type !== "unknown") executionGateway.notifyWrites(options.cwd, [changedPath]);
-						onMutated?.();
 					});
 					return {
 						finish: () => {
@@ -1024,15 +1007,6 @@ function assembleAgentExecutionHost(
 									? { status, executionMs: ms }
 									: { status, cause: failure ?? cause("execution", status), executionMs: ms },
 					}, status !== "running" && source !== "actor_result" ? state.steps : undefined);
-					if (status !== "running")
-						void subscriptions.publish("execution_settled", {
-							sessionID,
-							turnID: state.turnID,
-							candidate: descriptor,
-							reuseFeedback: pred?.feedback,
-							status,
-							executionMs: ms,
-						});
 				},
 			});
 	const session = options.executionSession ?? local!;
@@ -1082,14 +1056,6 @@ function assembleAgentExecutionHost(
 		const refuted = predictionLearning(settlement, served).matched === false;
 		if (refuted) p.refuted.abort();
 		withdraw(id);
-		const info = { sessionID, turnID: p.turnID, tool: p.prediction.tool, action: p.key, settlement, served };
-		void subscriptions.publish("prediction_settled", info);
-		void subscriptions.publish("prediction_feedback", {
-			actionID: p.prediction.id,
-			feedback: p.prediction.feedback,
-			settlement,
-			served,
-		});
 		event(p.turnID, {
 			type: "prediction",
 			settlement,
@@ -1161,9 +1127,7 @@ function assembleAgentExecutionHost(
 						prediction,
 						key,
 						turnID,
-						after,
 						refuted,
-						startDecision: sequenceAtStart,
 						lastDecision: sequenceAtStart + (prediction.latestHorizon ?? prediction.horizon ?? 0),
 						state: { kind: "running" },
 					};
@@ -1173,13 +1137,6 @@ function assembleAgentExecutionHost(
 							: { kind: "terminated", reason: completion.reason };
 					}));
 					predictions.set(run.runID, p);
-					prediction.onIssued?.();
-					void subscriptions.publish("prediction_admitted", {
-						feedback: prediction.feedback,
-						actionID: prediction.id,
-						source: prediction.source,
-						issued: true,
-					});
 					void subscriptions.publish("candidate_materialized", {
 						sessionID,
 						turnID,
@@ -1252,7 +1209,6 @@ function assembleAgentExecutionHost(
 						const request = { ...record, ...(tokens !== undefined && { draftTokens: tokens }) };
 						tokenTotal += tokens ?? 0;
 						event(turnID, { type: "source_request", request, totalDraftTokens: tokenTotal });
-						return subscriptions.publish("source_request", { sessionID, turnID, request });
 					}),
 				);
 			},
@@ -1410,7 +1366,7 @@ function assembleAgentExecutionHost(
 					tool && stableValueHash(tool.parameters ?? null),
 					tool,
 				);
-				const state: CallRecord = { binding, tool, turnID, tools: input.tools, executor, rejections: [], occurrence };
+				const state: CallRecord = { binding, tool, turnID, executor, rejections: [], occurrence };
 				calls.set(call, state);
 				const action = binding.action;
 				if (action)
@@ -1443,7 +1399,8 @@ function assembleAgentExecutionHost(
 				}
 				const result = executed!;
 				occurrence?.admit.abort();
-				if (occurrence?.runID && action && !signal?.aborted) local?.fulfill(occurrence.runID, action);
+				if (occurrence?.runID && action && !signal?.aborted && !local?.fulfill(occurrence.runID, action))
+					local?.release(occurrence.runID);
 				const durationMs = result.toolExecution.completedAt - result.toolExecution.startedAt;
 				const roots = [{ computation: result.toolExecution, reused: result.reusedInterval ?? result.served }];
 				const computation = timeline.recordCall(roots, issued, performance.now());
@@ -1558,7 +1515,7 @@ function assembleAgentExecutionHost(
 					});
 				if (state.error) throw state.error.value;
 				if (result.output.isError)
-					throw ToolExecutionGateway.reusedFailure(
+					throw new Error(
 						result.output.result.content.flatMap((i) => (i.type === "text" ? [i.text] : [])).join("\n"),
 					);
 				return result.output.result;

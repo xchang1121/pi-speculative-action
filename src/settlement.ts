@@ -41,14 +41,7 @@ export interface ValidationMetrics {
 }
 export type ResourceValidation = { readonly metrics: ValidationMetrics } & (
 	| { readonly status: "valid" }
-	| ({ readonly cause: ResolutionCause & { readonly stage: "freshness" } } & (
-		| {
-			readonly status: "stale";
-			/** Changed inputs were revoked while independent computations survived; one observation rebuild may help. */
-			readonly reconstruct?: true;
-		}
-		| { readonly status: "indeterminate" }
-	))
+	| { readonly status: "stale" | "indeterminate"; readonly cause: ResolutionCause & { readonly stage: "freshness" } }
 );
 export interface PredictionIdentity {
 	readonly id: string;
@@ -241,13 +234,6 @@ export interface ActorActionFeedback<SessionID> extends TurnIdentity<SessionID> 
 	readonly candidate?: CandidateEventDescriptor;
 	readonly computation?: ToolComputationTiming;
 }
-/** Policy-facing prediction outcome with the tool context omitted from generic settlement identity. */
-export interface PredictionFeedback<SessionID> extends TurnIdentity<SessionID> {
-	readonly tool: string;
-	readonly action?: ActionKey;
-	readonly settlement: PredictionSettlement;
-	readonly served?: boolean;
-}
 export interface TurnInput<SessionID> {
 	readonly sessionID: SessionID;
 	readonly turnID: string;
@@ -288,30 +274,6 @@ export interface RuntimeEventMap<SessionID, Output, StartInput, ConsumeInput, St
 	readonly actor_materialized: MaterializedActorAction<SessionID>;
 	readonly actor_settled: ActorActionFeedback<SessionID>;
 	readonly actor_observed: ActorObservation<SessionID, Output, StartInput, ConsumeInput, StateData>;
-	readonly prediction_admitted: {
-		readonly feedback?: unknown;
-		readonly actionID: string;
-		readonly source: string;
-		readonly issued: boolean;
-	};
-	readonly prediction_settled: PredictionFeedback<SessionID>;
-	/** Delivered after claimed work is consumed or released, independently of source enablement. */
-	readonly prediction_feedback: {
-		readonly feedback?: unknown;
-		readonly actionID: string;
-		readonly settlement: PredictionSettlement;
-		readonly served: boolean;
-	};
-	/** Once per physical execution; shared predictions do not incur another production cost. */
-	readonly execution_settled: TurnIdentity<SessionID> & {
-		readonly candidate: CandidateEventDescriptor;
-		readonly reuseFeedback: unknown;
-		readonly status: "succeeded" | "failed" | "cancelled";
-		readonly executionMs: number;
-	};
-	readonly source_request: TurnIdentity<SessionID> & {
-		readonly request: SettledSourceRequest;
-	};
 }
 export interface ActualToolCall {
 	readonly id?: string;
@@ -354,7 +316,7 @@ export type CandidateExecutionProjection =
 			readonly executionMs: number;
 	  }
 	| Extract<
-			CandidateExecutionState<never>,
+			CandidateExecutionSettlement<never>,
 			{
 				readonly status: "failed" | "cancelled";
 			}
@@ -491,27 +453,17 @@ export class RuntimeSubscriptions<Events> {
 			this.listeners.delete(owned);
 		};
 	}
-	async publish<Type extends keyof Events>(
-		type: Type,
-		event: Events[Type],
-		own: (event: Events[Type]) => Events[Type] = (event) => event,
-	): Promise<void> {
+	async publish<Type extends keyof Events>(type: Type, event: Events[Type]): Promise<void> {
 		await Promise.allSettled(
 			[...this.listeners].map(async (handlers) => {
-				if (this.listeners.has(handlers)) await handlers[type]?.(own(event));
+				if (this.listeners.has(handlers)) await handlers[type]?.(event);
 			}),
 		);
 	}
 }
-export type CandidateExecutionState<Output> =
-	| { readonly status: "created" }
-	| { readonly status: "running"; readonly startedAt: number }
+export type CandidateExecutionSettlement<Output> =
 	| { readonly status: "succeeded"; readonly output: Output; readonly toolExecution: TimelineInterval; readonly executionMs: number }
 	| { readonly status: "failed" | "cancelled"; readonly cause: ResolutionCause; readonly executionMs: number };
-export type CandidateExecutionSettlement<Output> = Extract<
-	CandidateExecutionState<Output>,
-	{ readonly status: "succeeded" | "failed" | "cancelled" }
->;
 export type ActorStreamPreview = {
 	readonly type: "call";
 	readonly call: {

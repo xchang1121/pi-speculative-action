@@ -842,9 +842,9 @@ function promotePriority<T>(promoted: PromotedPriority, run: () => Promise<T>): 
 	});
 }
 
-/** Run `fn` with a lexical foreground-priority handle so callers can bracket short prepare/commit phases without self-blocking. */
-export async function withForegroundScope<T>(fn: (setForeground: (active: boolean) => void) => Promise<T>): Promise<T> {
-	if (foregroundContext.getStore()?.active) return fn(() => {});
+/** Prioritize foreground Actor validation/commit over background speculative slicing loops. */
+export async function withForegroundPriority<T>(fn: () => Promise<T>): Promise<T> {
+	if (foregroundContext.getStore()?.active) return fn();
 	const setForeground = (active: boolean) => {
 		if (token.active === active) return;
 		token.active = active;
@@ -855,19 +855,12 @@ export async function withForegroundScope<T>(fn: (setForeground: (active: boolea
 		}
 	};
 	const token: ForegroundStore = { active: false, setActive: setForeground };
+	setForeground(true);
 	try {
-		return await foregroundContext.run(token, () => fn(setForeground));
+		return await foregroundContext.run(token, fn);
 	} finally {
 		setForeground(false);
 	}
-}
-
-/** Prioritize foreground Actor validation/commit over background speculative slicing loops. */
-export function withForegroundPriority<T>(fn: () => Promise<T>): Promise<T> {
-	return withForegroundScope((setForeground) => {
-		setForeground(true);
-		return fn();
-	});
 }
 
 /** Temporarily release foreground priority while awaiting background cleanup drain so it cannot self-deadlock. */

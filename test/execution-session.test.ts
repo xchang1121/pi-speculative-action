@@ -825,7 +825,7 @@ test("exclusive_branch skips in-flight unbounded runs without aborting producers
 		isolation: "runtime_sandbox",
 		reuse: "exclusive_branch",
 	};
-	const gates = { running: gated(), write: gated(), unadopt: gated(), transient: gated(), sealing: gated() };
+	const gates = { running: gated(), live: gated(), write: gated(), unadopt: gated(), transient: gated(), sealing: gated() };
 	const rejections: string[] = [];
 	const boostEvents: string[] = [];
 	let transientAttempts = 0;
@@ -854,11 +854,14 @@ test("exclusive_branch skips in-flight unbounded runs without aborting producers
 					off?.();
 				}
 			} else if (cmd === "running") {
+				await Promise.race([gates.running.wait(), aborted(signal, gates.running)]);
+			} else if (cmd === "started_live") {
+				resources.lease?.markProcess("started", performance.now());
 				const off = resources.lease?.onBoost((boosted) => {
 					boostEvents.push(boosted ? "bash:start" : "bash:stop");
 				});
 				try {
-					await Promise.race([gates.running.wait(), aborted(signal, gates.running)]);
+					await Promise.race([gates.live.wait(), aborted(signal, gates.live)]);
 				} finally {
 					off?.();
 				}
@@ -901,16 +904,27 @@ test("exclusive_branch skips in-flight unbounded runs without aborting producers
 		rejection: (_call, r) => { rejections.push(r.cause.code); },
 	});
 	try {
-		// Live unbounded exclusive_branch is not waited on by Actor before process exit, stays alive for peers, and is not destroyed.
+		// Unstarted root exclusive_branch transfers launch ownership to Actor on the same entry; peers & continuations follow.
 		const runCall: ExecutionCall = { tool: "bash", input: { command: "running" } };
 		const h1 = session.speculate(runCall);
 		await gates.running.entered;
 		const h1Peer = session.speculate(runCall);
-		expect(await session.execute(runCall)).toMatchObject({ output: "native:bash:running", served: false });
-		gates.running.release();
-		expect(await h1.completion).toMatchObject({ status: "completed", output: "spec" });
-		expect(await h1Peer.completion).toMatchObject({ status: "completed", output: "spec", served: true });
+		const afterTaken = session.speculate({ tool: "bash", input: { command: "settled" } }, { after: h1.runID });
+		expect(await session.execute(runCall)).toMatchObject({ output: "native:bash:running", served: true, reuseKind: "exact", producerRunID: h1.runID });
+		expect(await h1.completion).toMatchObject({ status: "completed", output: "native:bash:running", producerRunID: h1.runID });
+		expect(await h1Peer.completion).toMatchObject({ status: "completed", output: "native:bash:running", served: true, producerRunID: h1.runID });
+		expect(await afterTaken.completion).toMatchObject({ status: "completed", output: "spec" });
 		expect(boostEvents).toEqual([]);
+
+		// Already-launched root exclusive_branch retains speculative ownership and joins with foreground priority boost.
+		const startedCall: ExecutionCall = { tool: "bash", input: { command: "started_live" } };
+		const hLive = session.speculate(startedCall);
+		await gates.live.entered;
+		setTimeout(() => gates.live.release(), 25);
+		expect(await session.execute(startedCall)).toMatchObject({ output: "spec", served: true, producerRunID: hLive.runID });
+		expect(await hLive.completion).toMatchObject({ status: "completed", output: "spec" });
+		expect(boostEvents).toEqual(["bash:start", "bash:stop"]);
+		boostEvents.length = 0;
 
 		// Settled exclusive_branch is adopted immediately from cache, while sealed timeout budget is still enforced.
 		const settledCall: ExecutionCall = { tool: "bash", input: { command: "settled" } };
@@ -968,6 +982,7 @@ test("exclusive_branch skips in-flight unbounded runs without aborting producers
 	} finally {
 		gates.sealing.release();
 		gates.running.release();
+		gates.live.release();
 		gates.write.release();
 		gates.unadopt.release();
 		gates.transient.release();

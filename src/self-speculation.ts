@@ -46,7 +46,6 @@ export interface ActorProbeSnapshot extends Readonly<
 }
 const BATCH_ID_HASH_LENGTH = 32;
 interface PendingFork {
-	readonly reuseFeedback?: unknown;
 	readonly promise: Promise<readonly ActorForkActionBatch[]>;
 	readonly resolve: (batches: readonly ActorForkActionBatch[]) => void;
 	readonly settled: Promise<void>;
@@ -78,7 +77,6 @@ export class ActorForkPlanSource {
 			const turnID = turn.startInput.turnID;
 			const pending = this.pending.get(turnID);
 			if (!pending) return;
-			const feedback = pending.reuseFeedback;
 			await turn.request("self-speculation","proposal",turn.signal, async signal => {
 				let latestAttempt = -1;
 				const pendingIssues: Promise<unknown>[] = [];
@@ -88,7 +86,7 @@ export class ActorForkPlanSource {
 					attempt: number; issued: ForkStreamBranch["issued"]; controller: AbortController;
 				}>();
 				const proposal = (batch: ActorForkActionBatch, call: ActorForkActionCall): Prediction => ({
-					...call, source: "self-speculation", group: "self-speculation:" + turnID + ":" + batch.id, feedback,
+					...call, source: "self-speculation", group: "self-speculation:" + turnID + ":" + batch.id,
 				});
 				const issueBatches = (batches: readonly ActorForkActionBatch[], additive: boolean) => {
 					const previous = latestAttempt;
@@ -148,12 +146,11 @@ export class ActorForkPlanSource {
 			});
 		},
 	};
-	startTurn(turnID: string, reuseFeedback?: unknown): void {
+	startTurn(turnID: string): void {
 		this.closeTurn(turnID);
 		const { promise, resolve } = Promise.withResolvers<readonly ActorForkActionBatch[]>();
 		const { promise: settled, resolve: resolveSettled } = Promise.withResolvers<void>();
 		this.pending.set(turnID, {
-			reuseFeedback,
 			promise,
 			resolve,
 			settled,

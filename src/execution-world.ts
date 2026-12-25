@@ -119,7 +119,6 @@ function sealWorldBranch<Output>(
 	if (branch.inputsOnly && "output" in branch) throw new Error("input_only_output_retained");
 	const shared = route.reuse === "shared_result";
 	const retainedBytes = Object.getOwnPropertyDescriptor(branch, "capturedBytes")?.get?.bind(branch);
-	const validateAndCommit = shared ? branch.validateAndCommit?.bind(branch) : undefined;
 	const sealed: WorldBranch<Output> = Object.freeze({
 		...immutableSnapshot({
 			backend: branch.backend,
@@ -128,8 +127,7 @@ function sealWorldBranch<Output>(
 			resources: branch.resources,
 			inputResources: shared ? branch.inputResources : undefined,
 			capturedBytes: branch.capturedBytes,
-			reconstructionScope:
-				shared && branch.reconstruct && !validateAndCommit ? branch.reconstructionScope : undefined,
+			reconstructionScope: shared && branch.reconstruct ? branch.reconstructionScope : undefined,
 			executionMetrics: branch.executionMetrics,
 			compatibility: branch.compatibility,
 		}),
@@ -142,7 +140,7 @@ function sealWorldBranch<Output>(
 			: { output: shared ? cloneSharedData(branch.output) : branch.output }),
 		computationDependencies:
 			branch.computationDependencies && Object.freeze([...branch.computationDependencies]),
-		validate: validateAndCommit ?? branch.validate?.bind(branch),
+		validate: branch.validate?.bind(branch),
 		reconstruct: branch.reconstruct?.bind(branch),
 		commit: branch.commit.bind(branch),
 		commitValidated: branch.commitValidated?.bind(branch),
@@ -216,7 +214,7 @@ function sealWorldBranch<Output>(
 								.then(() => sealed.reconstruct!(request))
 								.then(async (result) => {
 									if (!result) return undefined;
-									const proof = !validateAndCommit && result.validate?.bind(result);
+									const proof = result.validate?.bind(result);
 									const release = result.dispose?.bind(result);
 									let released: Promise<void> | undefined;
 									const releaseQuery = () =>
@@ -574,6 +572,8 @@ export class ComputationLease {
 	private boosted = 0;
 	private startedAt?: number;
 	private exitedAt?: number;
+	private launch?: "speculative" | "authoritative";
+	private speculativeLaunch?: AbortController;
 	private readonly scopeOwner?: WeakRef<(scope: ExecutionScope, salvage?: boolean) => boolean>;
 	private commitState?: {
 		readonly apply: WeakRef<() => Promise<unknown>>;
@@ -600,6 +600,17 @@ export class ComputationLease {
 	get wholeClaimed(): boolean { return this.commitState !== undefined; }
 	get processStartedAt(): number | undefined { return this.startedAt; }
 	get processExitedAt(): number | undefined { return this.exitedAt; }
+	get launchOwner(): "speculative" | "authoritative" | undefined { return this.launch; }
+	get speculativeSignal(): AbortSignal {
+		return (this.speculativeLaunch ??= new AbortController()).signal;
+	}
+	/** Atomically claim physical launch ownership; returns true iff this caller owns launch. */
+	claimLaunch(owner: "speculative" | "authoritative"): boolean {
+		if (this.launch) return this.launch === owner;
+		this.launch = owner;
+		if (owner === "authoritative") (this.speculativeLaunch ??= new AbortController()).abort(new ExecutionRetired());
+		return true;
+	}
 	get processDurationMs(): number | undefined {
 		return this.startedAt !== undefined && this.exitedAt !== undefined
 			? Math.max(0, this.exitedAt - this.startedAt)
@@ -737,8 +748,11 @@ export class ComputationLease {
 		};
 	}
 	markProcess(event: "started" | "exited", at = performance.now()): void {
-		if (event === "started") { this.startedAt = at; this.exitedAt = undefined; }
-		else this.exitedAt = at;
+		if (event === "started") {
+			if (!this.claimLaunch("speculative")) throw this.speculativeSignal.reason;
+			this.startedAt = at;
+			this.exitedAt = undefined;
+		} else this.exitedAt = at;
 		for (const fn of [...this.timingListeners]) fn(event, at);
 	}
 	onProcessTiming(fn: (event: "started" | "exited", at: number) => void): () => void {
@@ -823,9 +837,6 @@ export type WorldBranch<Output> = WorldOutput<Output> & {
 	readonly compatibility: WorldCompatibilityEvidence;
 	/** Required for shared results; exclusive branches may instead prove conflicts atomically at commit. */
 	readonly validate?: () => Promise<ResourceValidation>;
-	/** Shared observations only: prove freshness and complete the effect-free backend commit together.
-	 * Every call must validate afresh; the coordinator still owns Actor adoption and may call commit again. */
-	readonly validateAndCommit?: () => Promise<ResourceValidation>;
 	/** Re-evaluate sealed inputs; an optional query proof excludes inputs that evaluation never used. */
 	readonly reconstruct?: (request: {
 		readonly action: ActionKey;
@@ -1110,28 +1121,11 @@ type ExecutionWorldAdmission<Context, Output, ObservationContext> = (
 	world: ExecutionWorld<Context, Output, ObservationContext>,
 	operation: ExecutionWorldEntry,
 ) => string | undefined;
-const REUSED_FAILURE = Symbol("reused tool failure");
-/**
- * Source-neutral description of one concrete tool operation.
- *
- * Tool adapters resolve schema and host details before entering this boundary. Isolation,
- * validation, reuse, and authoritative execution therefore do not depend on Bash syntax or on
- * Pi's built-in tool names.
- */
 export type AuthoritativeToolExecutor<Output> = (operation: ToolOperation) => Promise<Output>;
-type AuthoritativeExecutionOutcome<Output> =
-	| { readonly status: "succeeded"; readonly output: Output }
-	| { readonly status: "failed"; readonly error: unknown };
-export type AuthoritativeExecutionSettlement<Output> = AuthoritativeExecutionOutcome<Output> & {
-	readonly durationMs: number;
-	readonly toolExecution: TimelineInterval;
-};
-export interface AuthoritativeExecutionHooks<Output> {
+export interface AuthoritativeExecutionHooks {
 	readonly computationDependencies?: () => readonly TimelineDependency[];
-	/** Optional reuse provider. A poisoned commit propagates; non-commit provider failures fall through. */
-	readonly reuse?: () => Promise<Output | undefined>;
 	/** Best-effort authoritative observation. Failure never replaces the Actor result or error. */
-	readonly settled?: (settlement: AuthoritativeExecutionSettlement<Output>) => void | Promise<void>;
+	readonly settled?: (settlement: { readonly toolExecution: TimelineInterval }) => void | Promise<void>;
 }
 /**
  * The sole lifecycle boundary for authoritative and speculative tool execution.
@@ -1419,7 +1413,6 @@ export class ToolExecutionGateway<Context, Output, ObservationContext = Context>
 					const fingerprint = qualified === undefined ? identity : JSON.stringify([qualified, identity]);
 					await operation.prepare?.(preparation);
 					this.observeRoute(world.id, kind, preparation.cwd, "ready", "Route prepared successfully");
-					const cwd = preparation.cwd;
 					const route: SpeculativeExecutionRoute = {
 						isolation: world.isolation,
 						reuse:
@@ -1431,31 +1424,20 @@ export class ToolExecutionGateway<Context, Output, ObservationContext = Context>
 						fingerprint,
 					};
 					// Capability stays out of transaction snapshots, diagnostic serialization and copied routes.
-					if (acceptsCheckpoint) {
-						const owner = new WeakRef(acceptsCheckpoint);
-						const lifetime = new WeakRef(this.lifecycle);
-						Object.defineProperty(route, "acceptsCheckpoint", {
-							value: (checkpoint: WorldCheckpoint) =>
-								lifetime.deref()?.sealed === false && owner.deref()?.(checkpoint, cwd) === true,
-						});
-					}
+					const defineHidden = (key: string, value: unknown) => {
+						if (value) Object.defineProperty(route, key, { value });
+					};
 					const adoptable = kind === "speculation" && world.speculation?.adoptable;
 					if (adoptable) {
 						const owner = new WeakRef(adoptable);
 						const lifetime = new WeakRef(this.lifecycle);
-						const boundRequest = {
-							...request,
-							requirements: normalizeEffectRequirements(request.requirements),
-						};
-						Object.defineProperty(route, "adoptable", {
-							value: () => lifetime.deref()?.sealed === false && owner.deref()?.(boundRequest) !== false,
-						});
+						const boundRequest = { ...request, requirements: normalizeEffectRequirements(request.requirements) };
+						defineHidden("adoptable", () => lifetime.deref()?.sealed === false && owner.deref()?.(boundRequest) !== false);
 					}
-					if (kind === "speculation" && world.speculation?.separateAuthoritative?.(request)) {
-						Object.defineProperty(route, "separateAuthoritative", { value: true });
+					if (kind === "speculation") {
+						defineHidden("separateAuthoritative", world.speculation?.separateAuthoritative?.(request) ? true : undefined);
+						defineHidden("reserveOnMiss", world.speculation?.reserveOnMiss ? true : undefined);
 					}
-					if (kind === "speculation" && world.speculation?.reserveOnMiss)
-						Object.defineProperty(route, "reserveOnMiss", { value: true });
 					Object.freeze(route);
 					if (qualified !== undefined)
 						this.qualifications.set(route, {
@@ -1531,61 +1513,30 @@ export class ToolExecutionGateway<Context, Output, ObservationContext = Context>
 	): void {
 		this.routeObservations.set(`${id}:${kind}`, { state, cwd, detail });
 	}
-	/** Reuse supplied an adopted failure: the Actor receives the error its native run throws, not a native rerun. */
-	static reusedFailure(message: string): Error {
-		return Object.assign(new Error(message), { [REUSED_FAILURE]: true });
-	}
 	async executeAuthoritative<AuthoritativeOutput>(
 		operation: ToolOperation,
 		executor: AuthoritativeToolExecutor<AuthoritativeOutput>,
-		hooks: AuthoritativeExecutionHooks<AuthoritativeOutput> = {},
+		hooks: AuthoritativeExecutionHooks = {},
 	): Promise<AuthoritativeOutput> {
 		return withExecutionScope("scope" in operation ? operation.scope : currentExecutionScope(), () =>
 			this.lifecycle.admit(async () => {
-				if (hooks.reuse) {
-					try {
-						const reused = await hooks.reuse();
-						if (reused !== undefined) return reused;
-					} catch (error) {
-						if (
-							isPoisonedEffectCommit(error) ||
-							(
-								error as
-									| {
-											[REUSED_FAILURE]?: true;
-									  }
-									| undefined
-							)?.[REUSED_FAILURE]
-						)
-							throw error;
-						// Reuse is optional; the supplied Actor executor remains authoritative.
-					}
-				}
 				const { output: outcome, computation: toolExecution } = await TimelineInterval.measure(
-					async (): Promise<AuthoritativeExecutionOutcome<AuthoritativeOutput>> => {
+					async () => {
 						try {
-							return {
-								status: "succeeded",
-								output: await executor(operation),
-							};
+							return { ok: true as const, output: await executor(operation) };
 						} catch (error) {
-							return { status: "failed", error };
+							return { ok: false as const, error };
 						}
 					},
 					() => hooks.computationDependencies?.() ?? [],
 				);
-				const settlement = Object.freeze({
-					...outcome,
-					toolExecution,
-					durationMs: toolExecution.completedAt - toolExecution.startedAt,
-				});
 				try {
-					await hooks.settled?.(settlement);
+					await hooks.settled?.({ toolExecution });
 				} catch {
 					/* Observation cannot replace the original Actor settlement. */
 				}
-				if (settlement.status === "failed") throw settlement.error;
-				return settlement.output;
+				if (!outcome.ok) throw outcome.error;
+				return outcome.output;
 			}),
 		);
 	}

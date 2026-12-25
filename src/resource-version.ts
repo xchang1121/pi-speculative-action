@@ -2420,7 +2420,7 @@ export class ResourceVersionManager {
 	private epoch = 0;
 	private readonly events: ResourceEvent[] = [];
 	private readonly changeListeners = new Set<(changedPath: string, type: ResourceEvent["type"]) => void>();
-	private notifying = false;
+	private notifyingPath?: string;
 	private references = 0;
 	private retired = false;
 	private watcher?: ResourceWatcher;
@@ -3048,7 +3048,8 @@ export class ResourceVersionManager {
 		return () => this.changeListeners.delete(listener);
 	}
 	recordWrite(changedPath: string): void {
-		if (this.status === "watching") this.changed(changedPath, "change");
+		if (this.status === "watching" && this.notifyingPath !== path.resolve(changedPath))
+			this.changed(changedPath, "change");
 	}
 	private changed(changedPath: string, type: ResourceEvent["type"]) {
 		if (!this.open) return;
@@ -3062,12 +3063,13 @@ export class ResourceVersionManager {
 		this.events.push({ epoch: ++this.epoch, path: absolute, type });
 		if (this.events.length > speculativeConfig().filesystem.maxHistoryEntries)
 			this.events.splice(0, this.events.length - speculativeConfig().filesystem.maxHistoryEntries);
-		if (!this.notifying && this.changeListeners.size) {
-			this.notifying = true;
+		if (this.notifyingPath !== absolute && this.changeListeners.size) {
+			const prev = this.notifyingPath;
+			this.notifyingPath = absolute;
 			try {
 				for (const listener of [...this.changeListeners]) listener(absolute, type);
 			} finally {
-				this.notifying = false;
+				this.notifyingPath = prev;
 			}
 		}
 	}

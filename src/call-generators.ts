@@ -136,8 +136,6 @@ export interface Prediction
 	readonly id: string;
 	readonly latestHorizon?: number;
 	readonly mode?: string;
-	readonly feedback?: unknown;
-	onIssued?(): void;
 }
 interface IssueOptions {
 	readonly signal?: AbortSignal;

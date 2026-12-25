@@ -1100,7 +1100,6 @@ interface ObservedImage {
 	readonly pid: number;
 	readonly image: Awaited<ReturnType<typeof inspectHeldExecProcess>>;
 	readonly installed: { dev: bigint; ino: bigint };
-	readonly executablePath: string;
 	readonly prototype?: ExecPrototype;
 	readonly resolve: () => Promise<ExecPrototype | undefined>;
 }
@@ -1112,7 +1111,6 @@ interface ObservedProcessResult {
 	readonly observedProcessMs: number;
 }
 interface ProcessReservation {
-	readonly aliasKey?: Sha256Digest;
 	readonly weakKey: Sha256Digest;
 	readonly work: ProcessHandoff;
 	readonly commandKey: string;
@@ -1158,8 +1156,6 @@ interface NativeObservation extends Pick<ExecutionResourceContext, "inputs" | "l
 	readonly reuseEnabled: boolean;
 	readonly computations: TimelineDependency[];
 	readonly heldClock: ActorHeldClock;
-	readonly metrics: MutableLinuxProcessReuseMetrics;
-	effects?: Pick<WorkspaceSandboxService, "commitDelta">;
 }
 const OUTPUT_CAPTURE_INCOMPLETE_REASONS: ReadonlySet<string> = new Set([
 	"output_bytes_unproven",
@@ -1177,6 +1173,13 @@ interface ReplayedActorChild {
 export class LinuxProcessReuseBackend {
 	readonly configuration = currentSpeculativeConfiguration();
 	private readonly observations = new AsyncLocalStorage<NativeObservation>();
+	private readonly preparedByLease = new WeakMap<ComputationLease, {
+		readonly sourceRoot: string; readonly command: string; readonly cwd: string;
+		readonly shell: string; readonly timeout: number | undefined; readonly channel: string | undefined;
+		readonly prototype: ExecPrototype;
+		readonly scheduling: Awaited<ReturnType<LinuxProcessReuseBackend["topLevelPrototype"]>>["scheduling"];
+		readonly preparation: TimelineInterval;
+	}>();
 	canAdoptProcess(): boolean {
 		return canReplayObservedProcess();
 	}
@@ -1197,7 +1200,6 @@ export class LinuxProcessReuseBackend {
 			lease,
 			computations: [] as TimelineDependency[],
 			heldClock: new ActorHeldClock(),
-			metrics: emptyWorldReuseMetrics(),
 		};
 		try {
 			return await this.observations.run(observation, execute);
@@ -1756,11 +1758,20 @@ export class LinuxProcessReuseBackend {
 			assertInvocationMatches(invocation, request);
 			const sourceRoot = path.resolve(options.sourceRoot);
 			const projection = new ExecutionPathProjection({ sourceRoot, workspaceRoot: sourceRoot });
-			const cached = await TimelineInterval.outside(async () => this.handoffs.mayHaveExecutable(invocation.shell, true) ||
+			const channel = controlledSubcomputeChannel(request.environment);
+			const stashedLease = nativeObs?.lease;
+			const stashed = stashedLease ? this.preparedByLease.get(stashedLease) : undefined;
+			if (stashed && stashedLease) this.preparedByLease.delete(stashedLease);
+			const reusedPrep = stashed && stashed.sourceRoot === sourceRoot && stashed.command === request.command &&
+				stashed.cwd === path.resolve(request.cwd) && stashed.shell === invocation.shell &&
+				stashed.timeout === request.timeout && stashed.channel === channel?.identity ? stashed : undefined;
+			const cached = !reusedPrep && await TimelineInterval.outside(async () => this.handoffs.mayHaveExecutable(invocation.shell, true) ||
 				this.store.mayHaveCertificates(invocation.shell, request.signal));
 			const prepare = () => this.topLevelPrototype(invocation, request, projection);
 			// Only an existing lookup owns preparation time. The native cold path keeps its original clock.
-			const identity = cached ? (await TimelineInterval.outside(() => TimelineInterval.collect(prepare))).output
+			const identity = reusedPrep
+				? { prototype: reusedPrep.prototype, scheduling: reusedPrep.scheduling }
+				: cached ? (await TimelineInterval.outside(() => TimelineInterval.collect(prepare))).output
 				: canAdopt ? await prepare() : undefined;
 			const prototype = canAdopt ? identity?.prototype : undefined;
 			const scheduling = canAdopt ? identity?.scheduling : undefined;
@@ -1816,9 +1827,9 @@ export class LinuxProcessReuseBackend {
 				if (result) return result;
 			}
 			if (!observe) return;
+			if (reusedPrep && canAdopt) TimelineInterval.use(reusedPrep.preparation);
 			request.signal?.throwIfAborted();
 			const ready = await this.resolveReady();
-			const channel = controlledSubcomputeChannel(request.environment);
 			const files = this.fileInputs(options.sourceRoot, publishSignal, nativeObs?.inputs);
 			lifetime.defer(() => Promise.resolve(files?.[Symbol.asyncDispose]()).catch(() => undefined));
 			// Watch from before execution; post-exit hashes alone cannot establish what the process read.
@@ -2029,7 +2040,7 @@ export class LinuxProcessReuseBackend {
 							ephemeralPaths: observed.ephemeralPaths, replayed: safeReplayed,
 						});
 						if (!entry) { fallbackObservations.push(observed.observation); return; }
-						await this.publishIntervalCertificates([entry]);
+						await this.publishIntervalCertificate(entry);
 						published = true;
 						if (entry.input.dependencyCertificate.complete) {
 							const sealed = buildSealedChildSummary(
@@ -2219,7 +2230,7 @@ export class LinuxProcessReuseBackend {
 									replayed: wholeReplayed, trustedRuns,
 								});
 								if (entry) {
-									await this.publishIntervalCertificates([entry]);
+									await this.publishIntervalCertificate(entry);
 									wholePublished = true;
 								}
 							} else {
@@ -2312,11 +2323,19 @@ export class LinuxProcessReuseBackend {
 				acquireExecution: input.acquireExecution, onRetryAfterDelivery: request && input.onRetryAfterDelivery,
 			},
 		}));
-		if (reserved.kind === "work") return {
-			kind: "work" as const,
-			computation: session, request: request!, prototype, scheduling, preparation,
-			reservation: { ...reserved, key: keys.weakKey }, release: () => this.handoffs.withdraw(reserved.work),
-		};
+		if (reserved.kind === "work") {
+			this.preparedByLease.set(session.lease, {
+				sourceRoot, command: request!.command, cwd: path.resolve(request!.cwd),
+				shell: invocation.shell, timeout: request!.timeout,
+				channel: controlledSubcomputeChannel(request!.environment)?.identity,
+				prototype, scheduling, preparation,
+			});
+			return {
+				kind: "work" as const,
+				computation: session, request: request!, prototype, scheduling, preparation,
+				reservation: { ...reserved, key: keys.weakKey }, release: () => this.handoffs.withdraw(reserved.work),
+			};
+		}
 		if (reserved.kind !== "hit") {
 			signal.throwIfAborted();
 			if (inherited) return;
@@ -3883,8 +3902,10 @@ export class LinuxProcessReuseBackend {
 										descriptors: false,
 										decide: (held) => this.dispatchHeld(session, writer!, held, root, outputEndpoints),
 									},
-									() =>
-										runSpawn(launchArgv!, {
+									() => {
+										if (!domain && !session.task.lease.claimLaunch("speculative"))
+											throw session.task.lease.speculativeSignal.reason;
+										return runSpawn(launchArgv!, {
 											held: true,
 											outputPipes: request.outputPipes,
 											onSpawn: (child) => { root.pid = rootPid = child.pid; },
@@ -3903,7 +3924,8 @@ export class LinuxProcessReuseBackend {
 											...(outlet && session.invocation?.commandTransport === "stdin"
 												? { stdin: Buffer.from(outlet.command, "utf8") }
 												: {}),
-										}),
+										});
+									},
 								)
 								.finally(() => {
 									writer!.endedAt = Date.now();
@@ -4206,13 +4228,13 @@ export class LinuxProcessReuseBackend {
 										};
 										if (publishable) {
 											stage = "artifacts";
-											await this.publishIntervalCertificates([{
+											await this.publishIntervalCertificate({
 												input, whole: false, output: outcome!.output, computation: account,
 												effects: { kind: "proven", workspace: effects, external },
 												task: session.task, signal: sealSignal,
 												controlledSocket: observation.controlledSocketUsed ? channel : undefined,
 												reservation: { weakKey, work, commandKey, onStage: (next) => { stage = next; } },
-											}]);
+											});
 										} else {
 											account(performance.now());
 											if (channel && observation.controlledSocketUsed) await channel.validate();
@@ -4282,54 +4304,47 @@ export class LinuxProcessReuseBackend {
 					if (session.sealing.pendingOutlet?.work !== acquired.work) this.handoffs.withdraw(acquired.work);
 				}
 	}
-	private async publishIntervalCertificates(entries: readonly ProcessPublication[]) {
+	private async publishIntervalCertificate(entry: ProcessPublication) {
+		const { reservation, signal, input, task, whole } = entry;
+		const decline = () => this.handoffs.withdraw(reservation?.work);
+		if (signal.aborted) return decline();
 		let published = false;
-		for (const entry of entries) {
-			const { reservation, signal, input, task, whole } = entry;
-			const decline = () => this.handoffs.withdraw(reservation?.work);
-			if (signal.aborted) {
-				decline();
-				continue;
+		// Capture exactly one interval at a time. A large sibling cannot exhaust a shared capture.
+		await this.store.withPublication(async () => {
+			const journal = await this.processJournal(entry.effects, entry.output);
+			const observedAt = performance.now();
+			if (entry.controlledSocket) await entry.controlledSocket.validate();
+			if (signal.aborted || (entry.validate && !entry.validate())) return decline();
+			const computation = typeof entry.computation === "function" ? entry.computation(observedAt) : entry.computation;
+			const { prototype } = input;
+			const commandKey = reservation?.commandKey ?? processCommandKey(prototype.executablePath, prototype.argvDigest);
+			const result = { ...input.result, journal, computation: TimelineInterval.serialize(computation) };
+			const replay = task || !whole ? this.replayPrototype(prototype, result) : prototype;
+			const sealed = sealProcessCertificate({ ...input, prototype: replay, result });
+			const exact = replay === prototype ? sealed.weakKey : processWeakKey(prototype);
+			if (!this.recordObservedStability(commandKey, prototype, exact, sealed)) return decline();
+			reservation?.onStage?.("handoff_registration");
+			const metric = whole ? "wholeCommandPublished" : "published";
+			const persist = speculativeConfig().processReuse.persistCompletedCertificates;
+			const hasScope = Boolean(reservation ? reservation.work.scope : entry.scope);
+			const admitted = await this.handoffs.admitCompleted({
+				key: reservation?.weakKey ?? exact,
+				handoff: reservation?.work,
+				executablePath: prototype.executablePath,
+				lease: entry.lease ?? task?.lease,
+				scope: entry.scope, signal,
+				input: sealed, sealed, computation, commandKey,
+				persist,
+				onPersisted: !hasScope ? () => this.add(task, metric) : undefined,
+			});
+			if (signal.aborted) return;
+			if (this.unstableCommands.has(commandKey)) return this.handoffs.retireCommand(commandKey);
+			if (admitted) {
+				if (hasScope) this.add(task, metric);
+				published = true;
+				if (persist) this.scheduleDirtyFlush();
 			}
-			// Capture exactly one interval at a time. A large sibling cannot exhaust a shared capture.
-			await this.store.withPublication(async () => {
-				const journal = await this.processJournal(entry.effects, entry.output);
-				const observedAt = performance.now();
-				if (entry.controlledSocket) await entry.controlledSocket.validate();
-				if (signal.aborted || (entry.validate && !entry.validate())) return decline();
-				const computation = typeof entry.computation === "function" ? entry.computation(observedAt) : entry.computation;
-				const { prototype } = input;
-				const commandKey = reservation?.commandKey ?? processCommandKey(prototype.executablePath, prototype.argvDigest);
-				const result = { ...input.result, journal, computation: TimelineInterval.serialize(computation) };
-				const replay = task || !whole ? this.replayPrototype(prototype, result) : prototype;
-				const sealed = sealProcessCertificate({ ...input, prototype: replay, result });
-				const exact = replay === prototype ? sealed.weakKey : processWeakKey(prototype);
-				if (!this.recordObservedStability(commandKey, prototype, exact, sealed)) return decline();
-				reservation?.onStage?.("handoff_registration");
-				const metric = whole ? "wholeCommandPublished" : "published";
-				const persist = speculativeConfig().processReuse.persistCompletedCertificates;
-				const hasScope = Boolean(reservation ? reservation.work.scope : entry.scope);
-				const admitted = await this.handoffs.admitCompleted({
-					key: reservation?.weakKey ?? exact,
-					handoff: reservation?.work,
-					executablePath: prototype.executablePath,
-					lease: entry.lease ?? task?.lease,
-					scope: entry.scope, signal,
-					input: sealed, sealed, computation, commandKey,
-					persist,
-					onPersisted: !hasScope
-						? this.add.bind(this, task && { metrics: task.metrics }, metric, 1, this.sharedMetrics(task))
-						: undefined,
-				});
-				if (signal.aborted) return;
-				if (this.unstableCommands.has(commandKey)) return this.handoffs.retireCommand(commandKey);
-				if (admitted) {
-					if (hasScope) this.add(task, metric);
-					published = true;
-					if (persist) this.scheduleDirtyFlush();
-				}
-				}, true, this.handoffs.residentArtifacts);
-		}
+		}, true, this.handoffs.residentArtifacts);
 		if (published) this.syncHeldExecFilter();
 	}
 	private async sealSessionEvidence(session: ActiveSession): Promise<SandboxWorkspaceChange[]> {
@@ -4399,11 +4414,11 @@ export class LinuxProcessReuseBackend {
 						pendingOutlet.observation, pendingOutlet.observedProcessMs, pendingOutlet.exit);
 					if (evidence.taints.length && !session.task.metrics.lastError)
 						this.setError(session.task, "tainted:" + evidence.taints.join(","));
-					if (input) await this.publishIntervalCertificates([{
+					if (input) await this.publishIntervalCertificate({
 						input, whole: true, output: pendingOutlet.output, computation: pendingOutlet.computation,
 						effects: { kind: "proven", workspace: effects, external },
 						task: session.task, signal: session.sealSignal, reservation: pendingOutlet,
-					}]);
+					});
 				}
 			} catch (error) {
 				markSessionUnadoptable(session.task, `top_seal:${errorMessage(error)}`);
@@ -4740,7 +4755,7 @@ export class LinuxProcessReuseBackend {
 				this.setError(undefined, "actor_bypass:cwd_outside_workspace", "bypasses");
 				return measured({ kind: "continue" });
 			}
-			const { sourceRoot, cwd, installed, executable, projection, executablePath } = target;
+			const { sourceRoot, cwd, installed, executable, projection } = target;
 			let { installedStat } = target;
 			const available = typeof target.available === "boolean" ? target.available : await target.available;
 			if (!available && !record) {
@@ -4782,7 +4797,7 @@ export class LinuxProcessReuseBackend {
 				let verified: ReturnType<typeof resolveImage> | undefined;
 				const resolve = () => verified ??= resolveImage();
 				const readyPrototype = identity ?? (cachedExe ? describe(`sha256:${cachedExe.hash}`) : undefined);
-				record?.({ pid: process.pid, image: snapshot, installed: installedStat, executablePath, ...(readyPrototype ? { prototype: readyPrototype } : {}), resolve });
+				record?.({ pid: process.pid, image: snapshot, installed: installedStat, ...(readyPrototype ? { prototype: readyPrototype } : {}), resolve });
 				return measured({ kind: "continue" });
 			};
 			if (!available) {
@@ -4824,10 +4839,7 @@ export class LinuxProcessReuseBackend {
 				this.add(undefined, "misses");
 				return continued();
 			}
-			const replay = this.prepareReplay(plan, projection, {
-				workspace: observation?.effects ?? this.replayWorkspace,
-				acquired,
-			});
+			const replay = this.prepareReplay(plan, projection, { workspace: this.replayWorkspace, acquired });
 			const { output, computation } = replay;
 			const decision = measured({
 				kind: "replay",
@@ -4890,14 +4902,9 @@ export class LinuxProcessReuseBackend {
 		}
 		});
 	}
-	private sharedMetrics(session?: Pick<ProcessComputation, "metrics">) {
-		if (session) return this.counters;
-		const observation = this.observations.getStore();
-		return observation && !observation.closed ? observation.metrics : null;
-	}
-	private add(session: Pick<ProcessComputation, "metrics"> | undefined, metric: CountedReuseMetric, value = 1, shared = this.sharedMetrics(session)): void {
+	private add(session: Pick<ProcessComputation, "metrics"> | undefined, metric: CountedReuseMetric, value = 1): void {
 		(session?.metrics ?? this.actorCounters)[metric] += value;
-		if (shared) shared[metric] += value;
+		if (session) this.counters[metric] += value;
 	}
 	private recordHit(
 		session: ProcessComputation | undefined,
@@ -4921,8 +4928,6 @@ export class LinuxProcessReuseBackend {
 		detail = detail.length > limit ? `${detail.slice(0, Math.max(0, limit - 1))}…` : detail;
 		this.counters.lastError = detail;
 		(session?.metrics ?? this.actorCounters).lastError = detail;
-		const observation = !session && this.observations.getStore();
-		if (observation && !observation.closed) observation.metrics.lastError = detail;
 	}
 }
 function bufferedProcessPrototype(

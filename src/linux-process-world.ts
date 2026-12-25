@@ -375,6 +375,8 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 									if (!materialize) {
 										const ready = await backend.prepareProcess(input, request, inherited);
 										if (ready?.kind === "hit") {
+											if (context.lease && !context.lease.claimLaunch("speculative"))
+												throw context.lease.speculativeSignal.reason;
 											admission = ready.admission;
 											outlet.resolve({ execute: async (current) => {
 												if (current !== request || launches !== 1) throw repeat;
