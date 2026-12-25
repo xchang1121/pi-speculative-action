@@ -6897,6 +6897,31 @@ async function captureDependencies(
 			}
 		},
 	);
+	const ephemeralAbsences = new Set(observations.flatMap((part) => part.ephemeralAbsences ?? []));
+	let hasParentNamingWrite = false;
+	const namedWorkspacePaths = new Set<string>();
+	const collectNaming = (writes: readonly WorkspaceWriteRecord[] | undefined) => {
+		for (const op of writes ?? []) {
+			if (!op.naming) continue;
+			for (const operand of op.operands) {
+				if (operand.path.split("/").includes("..")) hasParentNamingWrite = true;
+				else namedWorkspacePaths.add(slash(path.posix.normalize(operand.path)));
+			}
+		}
+	};
+	for (const part of observations) collectNaming(part.workspaceWrites);
+	for (const writer of session.task.ownWriters) collectNaming(writer.workspaceWrites);
+	for (const effect of effects.effects) {
+		if (effect.change.kind === "symlink") namedWorkspacePaths.add(slash(effect.relativePath));
+	}
+	const isProvenNonSymlinkWorkspaceDir = (popped: ObservedWalkFrame): boolean => {
+		if (!complete || !popped.physical || hasParentNamingWrite) return false;
+		const rel = relativeFilesystemPath(beforeView.root, popped.physical);
+		if (!rel) return false;
+		const normRel = slash(rel);
+		for (let cur = normRel; cur && cur !== "."; cur = path.posix.dirname(cur)) if (namedWorkspacePaths.has(cur)) return false;
+		return created.has(popped.physical) || ephemeralAbsences.has(popped.physical) || ephemeralAbsences.has(popped.repository);
+	};
 	// Kernel pathname walk over the baseline: links are recorded and expanded in place and `..` leaves the directory
 	// actually reached, verifying that the sandbox resolved the exact same object.
 	const walk = createObservedPathWalker({
@@ -6910,7 +6935,8 @@ async function captureDependencies(
 			return dep?.kind === "directory" ? { dep, host: !popped.physical } : undefined;
 		},
 		onAscendMissing: async (popped, absent) => {
-			if (!absent) return undefined;
+			const selfCreatedDir = isProvenNonSymlinkWorkspaceDir(popped);
+			if (!absent && !selfCreatedDir) return undefined;
 			const dep = popped.physical
 				? await workspaceDependency(popped.physical, popped.repository, "input", false, true)
 				: await captureDirectoryDependency(popped.path, popped.path, false, [], false, undefined, hostReads).catch(
@@ -6919,7 +6945,10 @@ async function captureDependencies(
 								? captureAbsenceDependency(privateBackingPath(session, popped.path), popped.path, false, [], undefined, privateReads)
 								: undefined,
 					);
-			if (dep?.kind !== "directory" && (dep?.kind !== "absence" || created.has(popped.physical ?? popped.path) || own.has(popped.path)))
+			if (
+				dep?.kind !== "directory" &&
+				(dep?.kind !== "absence" || (!selfCreatedDir && (created.has(popped.physical ?? popped.path) || own.has(popped.path))))
+			)
 				return undefined;
 			return { dep, host: !popped.physical };
 		},
@@ -7021,7 +7050,6 @@ async function captureDependencies(
 			pending.push({ path: targetPath, role: "input" as const, followSymlinks: false as const });
 		}
 	}
-	const ephemeralAbsences = new Set(observations.flatMap((part) => part.ephemeralAbsences ?? []));
 	const hostPaths = new Map<string, ObservedHostPathRequest>();
 	const afterWriteMetadataTargets = new Map<string, Extract<DynamicDependency, { kind: "metadata" }>>();
 	type SandboxMetaOutcome = { readonly dependency: Extract<DynamicDependency, { kind: "metadata" }>; readonly input: DynamicDependency | undefined; readonly inputHost: boolean; readonly afterWrite?: boolean };

@@ -886,3 +886,37 @@ linux("strips kernel-proven pure relatime advance on external symlinks at sessio
 		await rm(extDir, { recursive: true, force: true });
 	}
 });
+
+linux("allows .. ascent through a self-created non-symlink workspace dir while failing closed on created symlinks", async () => {
+	let settled = Promise.withResolvers<void>();
+	await using b = await openBench("pi-ascend-created-dir-", {
+		config: { processReuse: { environmentMode: "allowlist", environmentKeys: ["PATH", "LANG", "HOME"], replayAcceptedTaints: [...BASE_TAINTS, "confinement_observation"] } },
+		onEvent(event) {
+			if (event.type === "candidate" && event.state.status !== "running") settled.resolve();
+		},
+	}, {});
+	await mkdir(path.join(b.fixture.workspace, "src"), { recursive: true });
+	await mkdir(path.join(b.fixture.workspace, "deep", "sub"), { recursive: true });
+	await writeFile(path.join(b.fixture.workspace, "src", "input.txt"), "payload-ok\n");
+	await writeFile(path.join(b.fixture.workspace, "deep", "secret.txt"), "deep-secret\n");
+	await b.fixture.prepare();
+	await b.host.start();
+	const goodCmd = `node -e 'const fs=require("fs");fs.mkdirSync("ylwrap_tmp");process.stdout.write(fs.readFileSync("ylwrap_tmp/../src/input.txt","utf8"));fs.rmdirSync("ylwrap_tmp")'`;
+	await b.host.preview("bash", { command: goodCmd });
+	await settled.promise;
+	const goodDone = b.host.events.find((ev) => ev.type === "candidate" && ev.state.status !== "running");
+	expect(goodDone && goodDone.type === "candidate" ? goodDone.state.status : undefined, JSON.stringify(goodDone)).toBe("succeeded");
+	expect(await b.run(goodCmd)).toContain("payload-ok");
+	expect(b.host.actors.at(-1)?.settlement.provider).toMatchObject({ kind: "actor", origin: "preview" });
+	await b.host.finish();
+
+	// Negative soundness check: ascending .. through a newly created symlink in the same process MUST fail closed.
+	settled = Promise.withResolvers<void>();
+	await b.host.start();
+	const badCmd = `node -e 'const fs=require("fs");fs.symlinkSync("deep/sub","link_tmp");process.stdout.write(fs.readFileSync("link_tmp/../secret.txt","utf8"));fs.unlinkSync("link_tmp")'`;
+	await b.host.preview("bash", { command: badCmd });
+	await settled.promise;
+	const badEvents = b.host.events.filter((ev) => ev.type === "candidate" && ev.state.status !== "running");
+	const badDone = badEvents.at(-1);
+	expect(badDone && badDone.type === "candidate" ? badDone.state.status : undefined, JSON.stringify(badDone)).toBe("failed");
+});
