@@ -160,7 +160,6 @@ import type {
 import {
 	captureAbsenceDependency,
 	captureDirectoryDependency,
-	captureMetadataDependency,
 	createSharedValidationCache,
 	describeStaleDependency,
 	ProcessHandoffRegistry,
@@ -201,7 +200,6 @@ import {
 	EvidenceFlags,
 	evidenceTreeHasIdentity,
 	evidenceTreeHasLeaf,
-	filterEvidenceTree,
 	iterateEvidenceLeaves,
 	mergeEvidenceTrees,
 	partitionEvidenceTree,
@@ -1727,6 +1725,22 @@ export class LinuxProcessReuseBackend {
 			},
 		});
 	}
+	private reserveHandoff(
+		prototype: ExecPrototype,
+		scope: ExecutionScope | undefined,
+		lease: ComputationLease,
+		signal?: AbortSignal,
+	): ProcessReservation | undefined {
+		if (!scope || signal?.aborted) return undefined;
+		const commandKey = processCommandKey(prototype.executablePath, prototype.argvDigest);
+		if (this.unstableCommands.has(commandKey)) return undefined;
+		const weakKey = processWeakKey(prototype);
+		return {
+			weakKey,
+			commandKey,
+			work: this.handoffs.begin({ key: weakKey, scope }, { executablePath: prototype.executablePath, lease, commandKey }),
+		};
+	}
 	private async captureActorExecution(request: ProcessExecutionRequest, options: CompletedProcessReplayOptions) {
 		const nativeObs = this.observations.getStore();
 		const actorScope = nativeObs?.scope ?? request.scope;
@@ -1825,14 +1839,6 @@ export class LinuxProcessReuseBackend {
 			let outputEndpoints: readonly [string, string] | undefined;
 			const replayed = new Map<number, ReplayedActorChild>();
 			const canPublishCompleted = Boolean(actorScope) || speculativeConfig().processReuse.persistCompletedCertificates;
-			if (!top && prototype && actorScope && !publishSignal.aborted && !request.signal?.aborted) {
-				const commandKey = processCommandKey(prototype.executablePath, prototype.argvDigest);
-				if (!this.unstableCommands.has(commandKey))
-					top = this.handoffs.begin(
-						{ key: processWeakKey(prototype), scope: actorScope },
-						{ executablePath: prototype.executablePath, lease, commandKey },
-					);
-			}
 			const topReservation: ProcessReservation | undefined =
 				top && prototype
 					? {
@@ -1840,7 +1846,10 @@ export class LinuxProcessReuseBackend {
 							commandKey: processCommandKey(prototype.executablePath, prototype.argvDigest),
 							work: top,
 						}
-					: undefined;
+					: prototype && !request.signal?.aborted
+						? this.reserveHandoff(prototype, actorScope, lease, publishSignal)
+						: undefined;
+			top ??= topReservation?.work;
 			const mayIntercept =
 				canAdopt ||
 				this.hasReusableWork ||
@@ -1965,6 +1974,22 @@ export class LinuxProcessReuseBackend {
 					return undefined;
 				}
 			};
+			const withNativeFacts = <T>(run: (view: FilesystemReadView, hostFacts: HostFactCache) => Promise<T>) =>
+				withFilesystemReadView(undefined, async (view) => {
+					syncDomainFacts(rootWatch);
+					return run(view, new HostFactCache({
+						view, sourceRoot: options.sourceRoot, deniedPaths, files, signal: publishSignal, backing: rootWatch.facts,
+					}));
+				});
+			const cleanExitResult = (events: ReturnType<TraceTail["byPid"]["get"]>): number | undefined => {
+				const terminal = events?.at(-1);
+				return terminal?.name === "terminated" && terminal.result !== undefined ? terminal.result : undefined;
+			};
+			const retireChild = (child: ActorChildRecord, exitResult: number | undefined) => {
+				child.releaseRunningLease();
+				if (child.reservation && exitResult !== undefined && (exitResult & 127) === 0 && !replayed.has(child.source.pid))
+					this.handoffs.delivered(child.reservation.work);
+			};
 			const closeActorChild = async (
 				child: ActorChildRecord,
 				snap: TraceTail,
@@ -1973,9 +1998,7 @@ export class LinuxProcessReuseBackend {
 			): Promise<void> => {
 				let published = false;
 				const childDemand = new AbortController();
-				const stopDemand = child.lease.onBoost((boosted) => {
-					if (boosted) childDemand.abort();
-				});
+				const stopDemand = child.lease.onBoost((boosted) => { if (boosted) childDemand.abort(); });
 				const yieldChild = () =>
 					child.lease.isBoosted || child.lease.activeConsumers > 0
 						? Promise.resolve()
@@ -1985,8 +2008,7 @@ export class LinuxProcessReuseBackend {
 					if (publishSignal.aborted || replayed.has(child.source.pid)) return;
 					const { source, startedAt } = child;
 					const events = snap.byPid.get(source.pid);
-					const terminal = events?.at(-1);
-					const exitResult = terminal?.name === "terminated" ? terminal.result : undefined;
+					const exitResult = cleanExitResult(events);
 					if (!events || exitResult === undefined) return;
 					const start = installedImageStart(events, source.installed);
 					if (start < 0 || (exitResult & 127) !== 0 || events.slice(0, start).some((e) => e.name === "terminated")) return;
@@ -2007,33 +2029,21 @@ export class LinuxProcessReuseBackend {
 							return;
 						}
 						const safeReplayed = collectSafeReplayed(observed.observation.pids ?? [], source.pid, endpoints, observed.ephemeralPaths);
-						if (!safeReplayed || !canPublishCompleted) {
+						const effects = safeReplayed && canPublishCompleted ? nativeIntervalEffects(observed.observation, false) : undefined;
+						if (effects?.kind === "unproven") this.setError(undefined, `actor_child_unpublished:${effects.reason}`, "tainted");
+						const childPrototype = effects?.kind === "empty" ? (source.prototype ?? (await source.resolve())) : undefined;
+						if (!safeReplayed || !childPrototype || effects?.kind !== "empty") {
 							fallbackObservations.push(observed.observation);
 							return;
 						}
-						const effects = nativeIntervalEffects(observed.observation, false);
-						if (effects.kind === "unproven") {
-							this.setError(undefined, `actor_child_unpublished:${effects.reason}`, "tainted");
-							fallbackObservations.push(observed.observation);
-							return;
-						}
-						const childPrototype = source.prototype ?? (await source.resolve());
-						if (!childPrototype) {
-							fallbackObservations.push(observed.observation);
-							return;
-						}
-						const completedAt = Math.max(startedAt, terminal!.start + monoToPerf);
 						const entry = await sealNativeInterval({
 							hostFacts, since: child.since, prototype: childPrototype, observation: observed.observation,
 							exit: { kind: "code", code: exitResult >> 8 },
-							computation: new TimelineInterval(startedAt, completedAt),
+							computation: new TimelineInterval(startedAt, Math.max(startedAt, events.at(-1)!.start + monoToPerf)),
 							effects, whole: false, intervalLease: child.lease, reservation: child.reservation,
 							ephemeralPaths: observed.ephemeralPaths, replayed: safeReplayed, yieldTurn: yieldChild,
 						});
-						if (!entry) {
-							fallbackObservations.push(observed.observation);
-							return;
-						}
+						if (!entry) { fallbackObservations.push(observed.observation); return; }
 						await yieldChild();
 						await this.publishIntervalCertificates([entry]);
 						published = true;
@@ -2041,21 +2051,11 @@ export class LinuxProcessReuseBackend {
 							const sealed = buildSealedChildSummary(
 								start, events[start]?.order, observed.observation, observed.observation.output, endpoints, observed.ephemeralPaths,
 							);
-							if (sealed)
-								sealedNativeChildren.push({ pid: source.pid, sealed, evidence: entry.input.dependencyCertificate });
+							if (sealed) sealedNativeChildren.push({ pid: source.pid, sealed, evidence: entry.input.dependencyCertificate });
 						}
 					};
-					if (shared) {
-						await runWithView(shared.view, shared.hostFacts);
-					} else {
-						await withFilesystemReadView(undefined, async (view) => {
-							syncDomainFacts(rootWatch);
-							const hostFacts = new HostFactCache({
-								view, sourceRoot: options.sourceRoot, deniedPaths, files, signal: publishSignal, backing: rootWatch.facts,
-							});
-							await runWithView(view, hostFacts);
-						});
-					}
+					if (shared) await runWithView(shared.view, shared.hostFacts);
+					else await withNativeFacts(runWithView);
 				} catch (error) {
 					this.setError(undefined, `actor_child:${errorMessage(error)}`);
 				} finally {
@@ -2071,12 +2071,10 @@ export class LinuxProcessReuseBackend {
 				const readyPlatform = await resolvedPlatform();
 				for (let i = activeChildren.length - 1; i >= 0; i--) {
 					const child = activeChildren[i]!;
-					const terminal = snap.byPid.get(child.source.pid)?.at(-1);
-					if (terminal?.name !== "terminated" || terminal.result === undefined) continue;
+					const exitResult = cleanExitResult(snap.byPid.get(child.source.pid));
+					if (exitResult === undefined) continue;
 					activeChildren.splice(i, 1);
-					child.releaseRunningLease();
-					if (child.reservation && (terminal.result & 127) === 0 && !replayed.has(child.source.pid))
-						this.handoffs.delivered(child.reservation.work);
+					retireChild(child, exitResult);
 					childClosures.push(closeActorChild(child, snap, readyPlatform));
 				}
 			});
@@ -2114,25 +2112,10 @@ export class LinuxProcessReuseBackend {
 					)
 						return;
 					const childLease = new ComputationLease();
-					let reservation: ProcessReservation | undefined;
-					if (child.prototype && actorScope && !publishSignal.aborted) {
-						const weakKey = processWeakKey(child.prototype);
-						const commandKey = processCommandKey(child.prototype.executablePath, child.prototype.argvDigest);
-						if (!this.unstableCommands.has(commandKey)) {
-							const work = this.handoffs.begin(
-								{ key: weakKey, scope: actorScope },
-								{ executablePath: child.executablePath, lease: childLease, commandKey },
-							);
-							if (work) reservation = { weakKey, commandKey, work };
-						}
-					}
+					const reservation = child.prototype ? this.reserveHandoff(child.prototype, actorScope, childLease, publishSignal) : undefined;
 					activeChildren.push({
-						source: child,
-						startedAt: performance.now(),
-						since: proof.version(),
-						lease: childLease,
-						reservation,
-						releaseRunningLease: childLease.retain({ signal: publishSignal }),
+						source: child, startedAt: performance.now(), since: proof.version(),
+						lease: childLease, reservation, releaseRunningLease: childLease.retain({ signal: publishSignal }),
 					});
 				} : undefined;
 				const runHeldDecision = async (held: HeldExecProcess, preBarrier: boolean): Promise<HeldExecDecision> => {
@@ -2221,20 +2204,11 @@ export class LinuxProcessReuseBackend {
 				}
 				const platformFingerprint = await resolvedPlatform();
 				const snapshotTrace = await trace.read();
-				await withFilesystemReadView(undefined, async (view) => {
+				await withNativeFacts(async (view, hostFacts) => {
 					await yieldIdle();
-					syncDomainFacts(rootWatch);
-					const hostFacts = new HostFactCache({
-						view, sourceRoot: options.sourceRoot, deniedPaths, files, signal: publishSignal, backing: rootWatch.facts,
-					});
 					try {
 						const remaining = activeChildren.splice(0);
-						for (const child of remaining) {
-							child.releaseRunningLease();
-							const terminal = snapshotTrace.byPid.get(child.source.pid)?.at(-1);
-							if (child.reservation && terminal?.name === "terminated" && terminal.result !== undefined && (terminal.result & 127) === 0 && !replayed.has(child.source.pid))
-								this.handoffs.delivered(child.reservation.work);
-						}
+						for (const child of remaining) retireChild(child, cleanExitResult(snapshotTrace.byPid.get(child.source.pid)));
 						if (remaining.length && !publishSignal.aborted) {
 							await mapFilesystem(
 								remaining,
@@ -2463,10 +2437,10 @@ export class LinuxProcessReuseBackend {
 					: undefined;
 			if (!sealedHost) session.sealedHostProof = undefined;
 			const targetTree = sealedHost
-				? filterEvidenceTree(evidence.tree, {
-						skipSubtree: (node) => (sealedHost.nodeIds.has(node.id) ? "drop" : undefined),
-						mapLeaf: (dep) => (evidenceTreeHasLeaf(sealedHost.tree, dep) ? undefined : dep),
-					})
+				? partitionEvidenceTree(evidence.tree, {
+						classifySubtree: (node) => (sealedHost.nodeIds.has(node.id) ? "drop" : undefined),
+						classifyLeaf: (dep) => (evidenceTreeHasLeaf(sealedHost.tree, dep) ? "rest" : "left"),
+					}).left
 				: evidence.tree;
 			const targetCert: DynamicDependencyCertificate = sealedHost
 				? { complete: evidence.complete, ...(targetTree ? { tree: targetTree } : {}), taints: evidence.taints }
@@ -4209,7 +4183,7 @@ export class LinuxProcessReuseBackend {
 											{
 												kind: "sandbox", session, beforeView: before, effects: effects, external, privateBefore,
 												resolvedTargets: delta.resolvedTargets,
-												continuity: { hostSince: runHostSince },
+												continuity: { hostSince: runHostSince, privateUntil: own.endedAt },
 											},
 											observed,
 											sources.flatMap((child) => child.evidence ?? []),
@@ -5517,6 +5491,7 @@ type DependencyCaptureEnv =
 			readonly resolvedTargets?: ReadonlyMap<string, WorkspaceResolvedTarget>;
 			readonly continuity: {
 				readonly hostSince: bigint | undefined;
+				readonly privateUntil?: number;
 				readonly sessionSeal?: boolean;
 			};
 	  }
@@ -6114,16 +6089,15 @@ function createDependencyAccumulator(
 		add({ kind: "free_port", path: `/proc/net/port/${port}`, port });
 	return { dependencies, taints, incompleteReasons, recordIncomplete, add };
 }
-type ObservedWaveOutcome<M, L> =
+type ObservedWaveOutcome =
 	| { readonly status: "walk_failed"; readonly reason?: string }
 	| { readonly status: "denied"; readonly target: string }
 	| { readonly status: "content_addressed"; readonly dep: DynamicDependency; readonly host: boolean }
 	| { readonly status: "skip" }
 	| { readonly status: "special"; readonly taint: ProvenanceTaint | "ignored" }
-	| { readonly status: "metadata"; readonly value: M }
-	| { readonly status: "leaf"; readonly value: L; readonly executable?: string }
+	| { readonly status: "apply"; readonly run: () => void; readonly executable?: string }
 	| { readonly status: "error"; readonly reason: string };
-async function runObservedPathWave<M, L>(
+async function runObservedPathWave(
 	initial: readonly ObservedPathItem[],
 	options: {
 		readonly signal?: AbortSignal;
@@ -6133,17 +6107,13 @@ async function runObservedPathWave<M, L>(
 		readonly taints: Set<ProvenanceTaint>;
 		readonly recordIncomplete: (reason: string) => void;
 		readonly addDep: (dep: DynamicDependency, host: boolean) => void;
-		readonly precheck?: (item: ObservedPathItem) => Extract<ObservedWaveOutcome<M, L>, { status: "denied" | "special" }> | undefined;
+		readonly precheck?: (item: ObservedPathItem) => Extract<ObservedWaveOutcome, { status: "denied" | "special" }> | undefined;
 		readonly walkItem: (item: ObservedPathItem) => Promise<{ readonly walked?: ObservedWalkResult; readonly failedReason?: string }>;
 		readonly resolveTarget: (item: ObservedPathItem, walked: ObservedWalkResult) => {
 			readonly observedPath: string; readonly physical: string; readonly isWorkspace: boolean; readonly caRole?: ObservedPathItem["role"];
 		};
 		readonly shouldSkip?: (item: ObservedPathItem, physical: string, walked: ObservedWalkResult) => boolean;
-		readonly captureMetadata: (item: Extract<ObservedPathItem, { role: "metadata" }>, walked: ObservedWalkResult, physical: string) => Promise<ObservedWaveOutcome<M, L>>;
-		readonly captureLeaf: (item: Exclude<ObservedPathItem, { role: "metadata" }>, walked: ObservedWalkResult, physical: string, isWorkspace: boolean) => Promise<ObservedWaveOutcome<M, L>>;
-		readonly onWalked?: (item: ObservedPathItem, walked: ObservedWalkResult) => void;
-		readonly applyMetadata: (value: M) => void;
-		readonly applyLeaf: (item: Exclude<ObservedPathItem, { role: "metadata" }>, walked: ObservedWalkResult, value: L) => void;
+		readonly capture: (item: ObservedPathItem, walked: ObservedWalkResult, physical: string, isWorkspace: boolean) => Promise<ObservedWaveOutcome>;
 	},
 ): Promise<void> {
 	const settings = speculativeConfig().processReuse;
@@ -6154,17 +6124,14 @@ async function runObservedPathWave<M, L>(
 		const wave: ObservedPathItem[] = [];
 		for (const item of pending.splice(0, pending.length)) {
 			options.signal?.throwIfAborted();
-			if (isUnresolvedProcessPath(item.path)) {
-				options.recordIncomplete(`unresolved_process_path:${item.path}`);
-				continue;
-			}
+			if (isUnresolvedProcessPath(item.path)) { options.recordIncomplete(`unresolved_process_path:${item.path}`); continue; }
 			const key = observedPathDedupKey(item);
 			if (seenInputs.has(key)) continue;
 			seenInputs.add(key);
 			wave.push(item);
 		}
 		if (!wave.length) continue;
-		const resolved = await mapFilesystem(wave, async (item): Promise<{ item: ObservedPathItem; walked?: ObservedWalkResult; outcome: ObservedWaveOutcome<M, L> }> => {
+		const resolved = await mapFilesystem(wave, async (item): Promise<{ item: ObservedPathItem; walked?: ObservedWalkResult; outcome: ObservedWaveOutcome }> => {
 			options.signal?.throwIfAborted();
 			const pre = options.precheck?.(item);
 			if (pre) return { item, outcome: pre };
@@ -6181,36 +6148,17 @@ async function runObservedPathWave<M, L>(
 			if (options.shouldSkip?.(item, physical, walked)) return { item, walked, outcome: { status: "skip" } };
 			const special = classifyObservedSpecialPath(observedPath, settings, options.includeStableDevices(item));
 			if (special) return { item, walked, outcome: { status: "special", taint: special } };
-			const outcome = item.role === "metadata"
-				? await options.captureMetadata(item, walked, physical)
-				: await options.captureLeaf(item, walked, physical, isWorkspace);
-			return { item, walked, outcome };
+			return { item, walked, outcome: await options.capture(item, walked, physical, isWorkspace) };
 		}, options.signal);
 		const executables: string[] = [];
 		for (const { item, walked, outcome } of resolved) {
-			if (outcome.status === "walk_failed") {
-				options.recordIncomplete(outcome.reason ?? `pathname_walk:${item.path}`);
-				continue;
-			}
-			if (walked && !walked.denied) {
-				options.onWalked?.(item, walked);
-				for (const link of walked.links) options.addDep(link.dep, link.host);
-			}
-			if (outcome.status === "denied") {
-				options.taints.add("escaped_sandbox");
-				options.recordIncomplete(`denied:${outcome.target}`);
-			} else if (outcome.status === "error") {
-				options.recordIncomplete(outcome.reason);
-			} else if (outcome.status === "content_addressed") {
-				options.addDep(outcome.dep, outcome.host);
-			} else if (outcome.status === "special") {
-				if (outcome.taint !== "ignored") options.taints.add(outcome.taint);
-			} else if (outcome.status === "metadata") {
-				options.applyMetadata(outcome.value);
-			} else if (outcome.status === "leaf") {
-				options.applyLeaf(item as Exclude<ObservedPathItem, { role: "metadata" }>, walked!, outcome.value);
-				if (outcome.executable) executables.push(outcome.executable);
-			}
+			if (outcome.status === "walk_failed") { options.recordIncomplete(outcome.reason ?? `pathname_walk:${item.path}`); continue; }
+			if (walked && !walked.denied) for (const link of walked.links) options.addDep(link.dep, link.host);
+			if (outcome.status === "denied") { options.taints.add("escaped_sandbox"); options.recordIncomplete(`denied:${outcome.target}`); }
+			else if (outcome.status === "error") options.recordIncomplete(outcome.reason);
+			else if (outcome.status === "content_addressed") options.addDep(outcome.dep, outcome.host);
+			else if (outcome.status === "special") { if (outcome.taint !== "ignored") options.taints.add(outcome.taint); }
+			else if (outcome.status === "apply") { outcome.run(); if (outcome.executable) executables.push(outcome.executable); }
 		}
 		const newExecutables = executables.filter((p) => seenImages.size < settings.interpreterImages && !seenImages.has(p) && Boolean(seenImages.add(p)));
 		if (newExecutables.length) {
@@ -6305,7 +6253,7 @@ async function captureNativeDependencies(
 	const selfAccess = await checkObservedMetadataChanges(observations, taints, recordIncomplete);
 	let nativePureAtime: ReturnType<typeof proof.pureAtime> | undefined;
 	const getNativePureAtime = () => (nativePureAtime ??= proof.pureAtime());
-	await runObservedPathWave<{ readonly dep: DynamicDependency; readonly clock?: true }, DynamicDependency>(
+	await runObservedPathWave(
 		observations.flatMap((part) => part.paths),
 		{
 			signal, deniedPaths, contentAddressedView: view, includeStableDevices: () => true,
@@ -6328,54 +6276,51 @@ async function captureNativeDependencies(
 				const resolved = walked.path || path.resolve(item.path);
 				return { observedPath: resolved, physical: resolved, isWorkspace: false, caRole: walked.blocked ? "input" : item.role };
 			},
-			captureMetadata: async (item, walked, physical) => {
-				if (walked.leafMissing || !walked.leafInfo) return { status: "error", reason: `metadata_changed:${item.path}` };
-				const metaPath = (item.path.length > 1 && item.path.endsWith("/")) || item.path.split("/").includes("..") ? physical : item.path;
-				const dep = await captureMetadataDependency(metaPath, metaPath, item.followSymlinks, item.fields, view, walked.leafInfo);
-				const exact = dep.digest === item.digest;
-				const stripped = stripRelatimeMetadata(dep, item, {
-					baseline: walked.leafInfo,
-					sampleOrder: "post",
-					allowObserved: !exact && item.nonAtimeDigest !== undefined,
-					observedAtimeNs: item.atimeNs,
-					observedNonAtimeDigest: item.nonAtimeDigest,
-					kernelBaseline: selfAccess(metaPath) || (sourceRoot !== undefined && !pathContains(sourceRoot, metaPath)) ? walked.leafInfo : undefined,
-					isPureAtime: (dev, ino) => getNativePureAtime().has(dev, ino),
-				});
-				if (!exact && !stripped) return { status: "error", reason: `metadata_changed:${item.path}` };
-				const selected = stripped ?? dep;
-				recordDirectProof(walked, selected);
-				return { status: "metadata", value: stripped ? { dep: selected, clock: true } : { dep: selected } };
-			},
-			captureLeaf: async (item, walked, physical) => {
+			capture: async (item, walked, physical) => {
+				if (item.role === "metadata") {
+					if (walked.leafMissing || !walked.leafInfo) return { status: "error", reason: `metadata_changed:${item.path}` };
+					const metaPath = (item.path.length > 1 && item.path.endsWith("/")) || item.path.split("/").includes("..") ? physical : item.path;
+					const dep: Extract<DynamicDependency, { kind: "metadata" }> = {
+						kind: "metadata", path: metaPath, followSymlinks: item.followSymlinks,
+						digest: filesystemObservationDigest(walked.leafInfo, item.fields),
+						...(item.fields ? { fields: item.fields } : {}),
+					};
+					const exact = dep.digest === item.digest;
+					const stripped = stripRelatimeMetadata(dep, item, {
+						baseline: walked.leafInfo, sampleOrder: "post", allowObserved: !exact && item.nonAtimeDigest !== undefined,
+						observedAtimeNs: item.atimeNs, observedNonAtimeDigest: item.nonAtimeDigest,
+						kernelBaseline: selfAccess(metaPath) || (sourceRoot !== undefined && !pathContains(sourceRoot, metaPath)) ? walked.leafInfo : undefined,
+						isPureAtime: (dev, ino) => getNativePureAtime().has(dev, ino),
+					});
+					if (!exact && !stripped) return { status: "error", reason: `metadata_changed:${item.path}` };
+					const selected = stripped ?? dep;
+					recordDirectProof(walked, selected);
+					return { status: "apply", run: () => { if (stripped) taints.add("clock"); add(selected); } };
+				}
 				if (walked.blocked) {
 					if (!walked.leafInfo?.isFile()) return { status: "error", reason: `special_input:${physical}` };
 					const dep = hostFacts.resolvedLeafSync(physical, walked.leafInfo, "input", false, settings.maxCaptureBytes)
 						?? await hostFacts.captureFile(physical, walked.leafInfo, "input", { maxFileBytes: settings.maxCaptureBytes });
-					return dep ? { status: "leaf", value: dep } : { status: "error", reason: `file_changed:${physical}` };
+					return dep ? { status: "apply", run: () => add(dep) } : { status: "error", reason: `file_changed:${physical}` };
 				}
 				if (walked.leafMissing || !walked.leafInfo) {
 					const missingTarget = walked.missingPath ?? item.path;
-					const isEphemeral = Boolean(ephemeralPaths?.has(missingTarget) && missingTarget === item.path);
-					const dep: DynamicDependency = { kind: "absence", path: missingTarget, ...(isEphemeral ? { ephemeral: true as const } : {}) };
+					const dep: DynamicDependency = {
+						kind: "absence", path: missingTarget,
+						...(ephemeralPaths?.has(missingTarget) && missingTarget === item.path ? { ephemeral: true as const } : {}),
+					};
 					recordDirectProof(walked, dep);
-					return { status: "leaf", value: dep };
+					return { status: "apply", run: () => add(dep) };
 				}
-				if (walked.leafSymlink) return { status: "leaf", value: walked.leafSymlink };
+				if (walked.leafSymlink) return { status: "apply", run: () => add(walked.leafSymlink!) };
 				const info = walked.leafInfo;
-				if (info.isDirectory() || info.isFile()) {
-					const dep = hostFacts.resolvedLeafSync(physical, info, item.role, !!item.listed, settings.maxCaptureBytes)
-						?? await hostFacts.captureLeaf(physical, info, item.role, !!item.listed, { maxFileBytes: settings.maxCaptureBytes });
-					if (dep) {
-						recordDirectProof(walked, dep);
-						return { status: "leaf", value: dep, executable: info.isFile() && item.role === "executable" ? physical : undefined };
-					}
-					return { status: "error", reason: `${info.isDirectory() ? "directory_unavailable" : "file_changed"}:${physical}` };
-				}
-				return { status: "error", reason: `special_input:${item.path}` };
+				if (!info.isDirectory() && !info.isFile()) return { status: "error", reason: `special_input:${item.path}` };
+				const dep = hostFacts.resolvedLeafSync(physical, info, item.role, !!item.listed, settings.maxCaptureBytes)
+					?? await hostFacts.captureLeaf(physical, info, item.role, !!item.listed, { maxFileBytes: settings.maxCaptureBytes });
+				if (!dep) return { status: "error", reason: `${info.isDirectory() ? "directory_unavailable" : "file_changed"}:${physical}` };
+				recordDirectProof(walked, dep);
+				return { status: "apply", run: () => add(dep), executable: info.isFile() && item.role === "executable" ? physical : undefined };
 			},
-			applyMetadata: ({ dep, clock }) => { if (clock) taints.add("clock"); add(dep); },
-			applyLeaf: (_, __, dep) => add(dep),
 		},
 	);
 	await walkObservedLocks(observations, {
@@ -7088,9 +7033,7 @@ async function captureDependencies(
 	}
 	const hostPaths = new Map<string, ObservedHostPathRequest>();
 	const afterWriteMetadataTargets = new Map<string, Extract<DynamicDependency, { kind: "metadata" }>>();
-	type SandboxMetaOutcome = { readonly dependency: Extract<DynamicDependency, { kind: "metadata" }>; readonly input: DynamicDependency | undefined; readonly inputHost: boolean; readonly afterWrite?: boolean };
-	type SandboxLeafOutcome = { readonly isWorkspace: true; readonly wsDep: DynamicDependency | undefined } | { readonly isWorkspace: false; readonly physical: string };
-	await runObservedPathWave<SandboxMetaOutcome, SandboxLeafOutcome>(pending, {
+	await runObservedPathWave(pending, {
 		deniedPaths: session.deniedPaths,
 		contentAddressedView: hasContentAddressed ? hostReads : undefined,
 		includeStableDevices: (item) => item.role !== "metadata",
@@ -7117,76 +7060,68 @@ async function captureDependencies(
 			return { observedPath, physical, isWorkspace: session.projection.isWorkspacePhysical(physical) };
 		},
 		shouldSkip: (item, physical) => own.has(physical) && item.role !== "metadata",
-		captureMetadata: async (item, _, physical) => {
-			const { role, path: _path, afterWrite, atimeNs, nonAtimeDigest, relatimeArmed, ...metadata } = item;
-			const dependency = { ...metadata, kind: role, path: session.projection.isWorkspacePhysical(physical) ? session.projection.toLogical(physical) : slash(physical) };
-			const started = await atStart(dependency);
-			let input = started.dep;
-			if (input?.kind === "metadata" && input.digest === dependency.digest) {
-				const depPhysical = session.projection.toPhysical(input.path);
-				const rel = depPhysical && relativeFilesystemPath(beforeView.root, depPhysical);
-				if (depPhysical && rel !== undefined && !hasExcludedSegment(rel, session.workspace.observationExcludes)) {
-					if (atimeNs !== undefined && nonAtimeDigest !== undefined && selfAccess(input.path)) {
-						const relEntry = relatimeArmed ? undefined : await beforeView.entry(rel, { listed: false });
-						input = stripWorkspaceAtime(input, relEntry, rel, atimeNs, nonAtimeDigest, relatimeArmed);
+		capture: async (item, walked, physical, isWorkspace) => {
+			if (item.role === "metadata") {
+				const { role, path: _path, afterWrite, atimeNs, nonAtimeDigest, relatimeArmed, ...metadata } = item;
+				const dependency = { ...metadata, kind: role, path: session.projection.isWorkspacePhysical(physical) ? session.projection.toLogical(physical) : slash(physical) };
+				const started = await atStart(dependency);
+				let input = started.dep;
+				if (input?.kind === "metadata" && input.digest === dependency.digest) {
+					const depPhysical = session.projection.toPhysical(input.path);
+					const rel = depPhysical && relativeFilesystemPath(beforeView.root, depPhysical);
+					if (depPhysical && rel !== undefined && !hasExcludedSegment(rel, session.workspace.observationExcludes)) {
+						if (atimeNs !== undefined && nonAtimeDigest !== undefined && selfAccess(input.path)) {
+							const relEntry = relatimeArmed ? undefined : await beforeView.entry(rel, { listed: false });
+							input = stripWorkspaceAtime(input, relEntry, rel, atimeNs, nonAtimeDigest, relatimeArmed);
+						}
+					} else {
+						input = await stripExternalAtime(input, atimeNs, nonAtimeDigest, relatimeArmed);
 					}
-				} else {
-					input = await stripExternalAtime(input, atimeNs, nonAtimeDigest, relatimeArmed);
 				}
+				return {
+					status: "apply",
+					run: () => {
+						const identity = dynamicDependencyIdentity(dependency);
+						if (afterWrite && input?.kind === "metadata") {
+							if (!dependencies.has(identity)) { dependencies.set(identity, undefined); afterWriteMetadataTargets.set(identity, dependency); }
+						} else (started.host ? addHost : add)(input);
+					},
+				};
 			}
-			return { status: "metadata", value: { dependency, input, inputHost: started.host, afterWrite } };
-		},
-		captureLeaf: async (item, walked, physical, isWorkspace) => {
 			const executable = item.role === "executable" && !walked.blocked ? physical : undefined;
 			if (isWorkspace) {
 				const wsDep = await workspaceDependency(physical, session.projection.toLogical(physical), item.role, !!item.listed, item.lookupFailure === "ENOENT");
-				return { status: "leaf", value: { isWorkspace: true, wsDep }, executable };
+				return { status: "apply", executable, run: () => add(wsDep) };
 			}
-			return { status: "leaf", value: { isWorkspace: false, physical }, executable };
-		},
-		applyMetadata: ({ dependency, input, inputHost, afterWrite }) => {
-			const identity = dynamicDependencyIdentity(dependency);
-			if (afterWrite && input?.kind === "metadata") {
-				if (!dependencies.has(identity)) {
-					dependencies.set(identity, undefined);
-					afterWriteMetadataTargets.set(identity, dependency);
-				}
-			} else (inputHost ? addHost : add)(input);
-		},
-		applyLeaf: (item, walked, value) => {
-			if (value.isWorkspace) return add(value.wsDep);
-			const { physical } = value;
-			if (walked.leafSymlink) {
-				if (walked.hostComplete) (walked.leafSymlinkHost ? addHost : add)(walked.leafSymlink);
-				else add(undefined, `mutable:link:${physical}`);
-				return;
-			}
-			const listed = !!item.listed;
-			if (!listed && isVolatileObservedPath(physical, volatilePaths, managedPaths)) {
-				let isHostRegularFile = false;
-				try { isHostRegularFile = lstatSync(physical, { bigint: true }).isFile(); } catch { isHostRegularFile = false; }
-				if (!isHostRegularFile) return;
-			}
-			const key = `${item.role}\0${physical}`;
-			const previous = hostPaths.get(key);
-			hostPaths.set(key, {
-				physical, role: item.role,
-				listed: listed || !!previous?.listed,
-				absent: item.lookupFailure === "ENOENT" && previous?.absent !== false,
-				safe: previous?.safe !== false && walked.hostComplete,
-				ephemeral:
-					!listed &&
-					item.lookupFailure === "ENOENT" &&
-					physical === item.path &&
-					ephemeralAbsences.has(physical) &&
-					previous?.ephemeral !== false,
-				walked: previous?.walked ?? walked,
-			});
+			return {
+				status: "apply",
+				executable,
+				run: () => {
+					if (walked.leafSymlink) {
+						if (walked.hostComplete) (walked.leafSymlinkHost ? addHost : add)(walked.leafSymlink);
+						else add(undefined, `mutable:link:${physical}`);
+						return;
+					}
+					const listed = !!item.listed;
+					if (!listed && isVolatileObservedPath(physical, volatilePaths, managedPaths)) {
+						try { if (!lstatSync(physical, { bigint: true }).isFile()) return; } catch { return; }
+					}
+					const key = `${item.role}\0${physical}`;
+					const previous = hostPaths.get(key);
+					hostPaths.set(key, {
+						physical, role: item.role, listed: listed || !!previous?.listed,
+						absent: item.lookupFailure === "ENOENT" && previous?.absent !== false,
+						safe: previous?.safe !== false && walked.hostComplete,
+						ephemeral: !listed && item.lookupFailure === "ENOENT" && physical === item.path && ephemeralAbsences.has(physical) && previous?.ephemeral !== false,
+						walked: previous?.walked ?? walked,
+					});
+				},
+			};
 		},
 	});
 	// Capture independent external inputs concurrently via shared eBPF-versioned host facts.
 	const remainingHostPaths = [...hostPaths.values()];
-	const images = await privateInputImages(session, new Set(remainingHostPaths.map((item) => item.physical)), privateBefore);
+	const images = await privateInputImages(session, new Set(remainingHostPaths.map((item) => item.physical)), privateBefore, continuity.privateUntil);
 	const asyncHostPaths: ObservedHostPathRequest[] = [];
 	for (const item of remainingHostPaths) {
 		if (images.has(item.physical)) {
@@ -7788,8 +7723,10 @@ async function privateInputImages(
 	session: ActiveSession,
 	needed: ReadonlySet<string>,
 	before?: PrivateView,
+	until?: number,
 ) {
 	const predecessors = new Set<string>();
+	const newlyPresent = new Set<string>();
 	const images = new Map<string, DynamicDependency[] | undefined>();
 	const slice = createEventLoopSlice();
 	for (const target of needed) {
@@ -7799,7 +7736,13 @@ async function privateInputImages(
 		let present = Boolean(source.entry?.captured.info.isFile());
 		if (!present) {
 			try {
-				present = lstatSync(privateBackingPath(session, target)).isFile();
+				if (lstatSync(privateBackingPath(session, target)).isFile()) {
+					if (before && source.covered && !source.entry && !privateDeleted(source) && until !== undefined) {
+						newlyPresent.add(target);
+					} else {
+						present = true;
+					}
+				}
 			} catch (error) {
 				if (!missing(error)) throw error;
 			}
@@ -7809,6 +7752,9 @@ async function privateInputImages(
 			if (dep) predecessors.add(dep.path);
 			images.set(target, dep ? [dep] : undefined);
 		}
+	}
+	if (newlyPresent.size && (await privateInterference(session, newlyPresent, before!.startedAt, [], until!))) {
+		for (const target of newlyPresent) images.set(target, undefined);
 	}
 	if (predecessors.size && (await privateInterference(session, predecessors, before!.startedAt)))
 		for (const [target, dependencies] of images)
@@ -8048,6 +7994,7 @@ async function privateInterference(
 	paths: ReadonlySet<string>,
 	since: number,
 	owned: readonly SessionWriter[] = [],
+	until = Date.now(),
 ) {
 	const targets = new Set<string>();
 	for (const target of paths)
@@ -8060,7 +8007,7 @@ async function privateInterference(
 			if (name === "/") break;
 		}
 	return foreignWrites(session.task.ownWriters, {
-		from: since, until: Date.now(), owner: session.token,
+		from: since, until, owner: session.token,
 		exclude: owned.map(w => w.id), processes: new Set(owned.flatMap(w => w.pids ?? [])),
 	}, (_, names) => names.some(name => targets.has(name)));
 }

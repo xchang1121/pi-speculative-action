@@ -325,26 +325,21 @@ export async function executionDomainCollector(binary: string) {
 					}
 				}
 			};
+			const advanceClean = (targetVersion: bigint) => {
+				if (cleanAt === undefined) { cleanAt = targetVersion; return; }
+				if (cleanAt >= targetVersion) return;
+				const step = queryDelta(cleanAt);
+				if (!step || (step.memfdDev && verifiedDevs.has(step.memfdDev))) resetVerifiedClean();
+				else { for (const key of step.objects.keys()) verifiedClean.delete(key); cleanAt = step.version; }
+			};
 			const queryUnchanged = (since: bigint, inputs: readonly DomainChangeQuery[]) => {
 				const delta = queryDelta(since);
 				if (!delta || (delta.memfdDev && inputs.some((input) => input.dev === delta.memfdDev))) {
 					const full = queryChanges(since, inputs);
-					if (full) {
-						if (cleanAt !== undefined && cleanAt < full.version) {
-							const step = queryDelta(cleanAt);
-							if (!step || (step.memfdDev && verifiedDevs.has(step.memfdDev))) resetVerifiedClean();
-							else { for (const key of step.objects.keys()) verifiedClean.delete(key); cleanAt = step.version; }
-						}
-						recordClean(inputs, full);
-					}
+					if (full) { advanceClean(full.version); recordClean(inputs, full); }
 					return full;
 				}
-				if (cleanAt === undefined) cleanAt = delta.version;
-				else if (cleanAt < delta.version) {
-					const step = queryDelta(cleanAt);
-					if (!step || (step.memfdDev && verifiedDevs.has(step.memfdDev))) resetVerifiedClean();
-					else { for (const key of step.objects.keys()) verifiedClean.delete(key); cleanAt = step.version; }
-				}
+				advanceClean(delta.version);
 				const suspect: DomainChangeQuery[] = [];
 				for (const input of inputs) {
 					if (input.entryName !== undefined) { suspect.push(input); continue; }
@@ -699,63 +694,47 @@ export function bindExecutionDomainProof(
 				return domain.closed ? undefined : domain.changes(since, inputs);
 			},
 			pureAtime(sinceOverride = since) {
-				const empty = { empty: true, needsPrefetch: false, has: (_dev: bigint, _ino: bigint) => false, prefetch: (_items: Iterable<{ readonly dev: bigint; readonly ino: bigint }>) => {} };
+				const noop = (_items: Iterable<{ readonly dev: bigint; readonly ino: bigint }>) => {};
+				const empty = { empty: true, needsPrefetch: false, has: (_dev: bigint, _ino: bigint) => false, prefetch: noop };
 				if (domain.closed || sinceOverride === undefined) return empty;
+				const memo = new Map<string, boolean>();
+				const queryOne = (dev: bigint, ino: bigint) => {
+					const key = `${dev}:${ino}`;
+					let hit = memo.get(key);
+					if (hit === undefined) {
+						hit = Boolean(domain.changes(sinceOverride, [{ dev, ino, contents: true, atime: true }])?.pureAtime.has(key));
+						memo.set(key, hit);
+					}
+					return hit;
+				};
 				const delta = domain.delta(sinceOverride);
 				if (delta) {
 					const set = delta.objects.size
 						? domain.changes(sinceOverride, [...delta.objects.values()].map(([dev, ino]) => ({ dev, ino, contents: true, atime: true })))?.pureAtime
 						: new Set<string>();
-					if (!set) return empty;
-					if (!set.size && !delta.memfdDev) return empty;
-					const memfdCache = delta.memfdDev ? new Map<string, boolean>() : undefined;
+					if (!set || (!set.size && !delta.memfdDev)) return empty;
 					return {
-						empty: !set.size,
-						needsPrefetch: false,
-						prefetch: () => {},
-						has: (dev: bigint, ino: bigint) => {
-							const key = `${dev}:${ino}`;
-							if (delta.memfdDev && dev === delta.memfdDev) {
-								let hit = memfdCache!.get(key);
-								if (hit === undefined) {
-									hit = Boolean(domain.changes(sinceOverride, [{ dev, ino, contents: true, atime: true }])?.pureAtime.has(key));
-									memfdCache!.set(key, hit);
-								}
-								return hit;
-							}
-							return set.has(key);
-						},
+						empty: !set.size, needsPrefetch: false, prefetch: noop,
+						has: (dev: bigint, ino: bigint) => (delta.memfdDev && dev === delta.memfdDev ? queryOne(dev, ino) : set.has(`${dev}:${ino}`)),
 					};
 				}
 				if (!domain.changes(sinceOverride, [])) return empty;
-				const memo = new Map<string, boolean>();
-				const prefetch = (items: Iterable<{ readonly dev: bigint; readonly ino: bigint }>) => {
-					const batch: DomainChangeQuery[] = [];
-					const keys: string[] = [];
-					const seen = new Set<string>();
-					for (const { dev, ino } of items) {
-						const key = `${dev}:${ino}`;
-						if (memo.has(key) || seen.has(key)) continue;
-						seen.add(key);
-						keys.push(key);
-						batch.push({ dev, ino, contents: true, atime: true });
-					}
-					if (!batch.length) return;
-					const checked = domain.changes(sinceOverride, batch);
-					for (const key of keys) memo.set(key, Boolean(checked?.pureAtime.has(key)));
-				};
 				return {
-					empty: false,
-					needsPrefetch: true,
-					prefetch,
-					has: (dev: bigint, ino: bigint) => {
-						const key = `${dev}:${ino}`;
-						let hit = memo.get(key);
-						if (hit === undefined) {
-							hit = Boolean(domain.changes(sinceOverride, [{ dev, ino, contents: true, atime: true }])?.pureAtime.has(key));
-							memo.set(key, hit);
+					empty: false, needsPrefetch: true, has: queryOne,
+					prefetch: (items: Iterable<{ readonly dev: bigint; readonly ino: bigint }>) => {
+						const batch: DomainChangeQuery[] = [];
+						const keys: string[] = [];
+						const seen = new Set<string>();
+						for (const { dev, ino } of items) {
+							const key = `${dev}:${ino}`;
+							if (memo.has(key) || seen.has(key)) continue;
+							seen.add(key);
+							keys.push(key);
+							batch.push({ dev, ino, contents: true, atime: true });
 						}
-						return hit;
+						if (!batch.length) return;
+						const checked = domain.changes(sinceOverride, batch);
+						for (const key of keys) memo.set(key, Boolean(checked?.pureAtime.has(key)));
 					},
 				};
 			},
@@ -1030,11 +1009,7 @@ export function bindExecutionDomainProof(
 						}
 						if (input.kind === "lock") {
 							const target = resolve(input.path);
-							if (!target) {
-								reason = "unmapped_path";
-								supported = false;
-								continue;
-							}
+							if (!target) { fail("unmapped_path"); continue; }
 							const normTarget = path.resolve(target);
 							observe(normTarget, "non_atime", true);
 							const lockProof = capturedProofs?.get(normTarget);
@@ -1045,11 +1020,7 @@ export function bindExecutionDomainProof(
 						}
 						for (const logical of [input.path, ...(input.kind === "file" ? (input.aliases ?? []) : [])]) {
 							let target = resolve(logical);
-							if (!target) {
-								reason = "unmapped_path";
-								supported = false;
-								continue;
-							}
+							if (!target) { fail("unmapped_path"); continue; }
 							target = path.resolve(target);
 							const ephemeralAbsence = input.kind === "absence" && Boolean(input.ephemeral || ephemeralAbsences?.has(logical));
 							const strength = dependencyContinuityStrength(input, ephemeralAbsence);
@@ -1180,67 +1151,42 @@ export function bindExecutionDomainProof(
 					supported = false;
 				}
 				const inputs = bindingSet.queries();
-				const describeDiscontinuity = (stage: "seal_changes" | "seal_post_admit", changed?: ReadonlySet<string>): string => {
-					if (!changed || changed.size === 0) return domain.failure || "observer_discontinuity";
-					const firstKey = changed.values().next().value!;
-					const targetLabel = bindingSet.labels.get(firstKey) ?? objects.get(firstKey)?.path ?? firstKey;
-					return `input_changed:${stage}:${targetLabel}`;
-				};
 				const unchanged = (stage: "seal_changes" | "seal_post_admit") => {
 					const changes = domain.changes(since!, inputs);
 					if (changes && !changes.objects.size) return true;
-					reason = describeDiscontinuity(stage, changes?.objects);
+					const firstKey = changes?.objects.values().next().value;
+					reason = firstKey
+						? `input_changed:${stage}:${bindingSet.labels.get(firstKey) ?? objects.get(firstKey)?.path ?? firstKey}`
+						: (domain.failure || "observer_discontinuity");
 					return false;
 				};
+				const failLive = (message: string): false => { reason = message; return false; };
 				let admitted = false;
 				return () => {
 					try {
 						if (!supported || domain.closed || !unchanged("seal_changes")) return false;
 						if (objects.size && !admitted) {
-							if (!domain.admit([...objects.values()])) {
-								reason = domain.failure || "seal_admit:input_census_unstable_or_unsupported";
-								return false;
-							}
+							if (!domain.admit([...objects.values()])) return failLive(domain.failure || "seal_admit:input_census_unstable_or_unsupported");
 							if (!unchanged("seal_post_admit")) return false;
 							admitted = true;
 						}
-						for (const missingName of ephemeralCheckedNames) {
-							if (!isMissingNow(missingName)) {
-								reason = `input_changed:seal_chain:absence_present:${missingName}`;
-								return false;
-							}
-						}
+						for (const missingName of ephemeralCheckedNames)
+							if (!isMissingNow(missingName)) return failLive(`input_changed:seal_chain:absence_present:${missingName}`);
 						if (locks.length) {
 							const lines = readFileSync("/proc/locks", "utf8").split("\n");
 							for (const lock of locks) {
 								const info = lstatSync(lock.path, { bigint: true });
-								if (!info.isFile()) {
-									reason = "lock_target_changed";
-									return false;
-								}
-								if (isFileLockHeldSync(info, lock.exclusive, lines)) {
-									reason = "lock_held";
-									return false;
-								}
+								if (!info.isFile()) return failLive("lock_target_changed");
+								if (isFileLockHeldSync(info, lock.exclusive, lines)) return failLive("lock_held");
 							}
 						}
 						if (freePorts.length) {
 							const occupied = readOccupiedHostPortsSync();
-							for (const port of freePorts) {
-								if (occupied.has(port)) {
-									reason = `port_occupied:${port}`;
-									return false;
-								}
-							}
+							for (const port of freePorts) if (occupied.has(port)) return failLive(`port_occupied:${port}`);
 						}
-						if (statSync("/proc/self/ns/mnt", { bigint: true }).ino !== namespace.ino) {
-							reason = "mount_namespace_changed";
-							return false;
-						}
-						return true;
+						return statSync("/proc/self/ns/mnt", { bigint: true }).ino === namespace.ino || failLive("mount_namespace_changed");
 					} catch (error) {
-						reason = `observer_error:${(error as Error).message}`;
-						return false;
+						return failLive(`observer_error:${(error as Error).message}`);
 					}
 				};
 			},

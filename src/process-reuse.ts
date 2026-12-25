@@ -188,9 +188,12 @@ function resolveAncestorChain(
 	for (const item of visited) cache.set(item.path, item.node);
 	return nodes;
 }
-function lstatBindingNode(targetPath: string): { readonly dev: bigint; readonly ino: bigint; readonly isSymlink: boolean } | undefined {
+function statBindingNode(
+	targetPath: string,
+	view?: FilesystemReadView,
+): { readonly dev: bigint; readonly ino: bigint; readonly isSymlink: boolean } | undefined {
 	try {
-		const info = lstatSync(targetPath, { bigint: true });
+		const info = view?.statWithPathSync(targetPath, false)?.stat ?? lstatSync(targetPath, { bigint: true });
 		return { dev: info.dev, ino: info.ino, isSymlink: info.isSymbolicLink() };
 	} catch {
 		return undefined;
@@ -304,22 +307,19 @@ function bindSharedCachePath(
 		}
 	};
 	const bindOne = (targetPath: string): boolean => {
-		const chain = resolveAncestorChain(targetPath, cache.ancestorCache, lstatBindingNode);
-		if (!chain || !chain.length) return false;
+		const chain = resolveAncestorChain(targetPath, cache.ancestorCache, statBindingNode);
+		if (!chain?.length) return false;
 		recordChain(chain, leafContents, leafAtime);
-		const leafSymlink = Boolean(chain[0]!.isSymlink);
-		const ancestorSymlink = chain.slice(1).some((node) => node.isSymlink);
 		const needsResolved =
-			ancestorSymlink || (follow && leafSymlink) || targetPath.includes("/.") || targetPath.includes("//");
-		if (needsResolved) {
-			const resolved = resolveCanonicalTargetPath(targetPath, follow);
-			if (!resolved) return false;
-			if (resolved !== targetPath) {
-				const resolvedChain = resolveAncestorChain(resolved, cache.ancestorCache, lstatBindingNode);
-				if (!resolvedChain || !resolvedChain.length) return false;
-				recordChain(resolvedChain, leafContents, leafAtime);
-			}
-		}
+			chain.slice(1).some((n) => n.isSymlink) || (follow && Boolean(chain[0]!.isSymlink)) ||
+			targetPath.includes("/.") || targetPath.includes("//");
+		if (!needsResolved) return true;
+		const resolved = resolveCanonicalTargetPath(targetPath, follow);
+		if (!resolved) return false;
+		if (resolved === targetPath) return true;
+		const resolvedChain = resolveAncestorChain(resolved, cache.ancestorCache, statBindingNode);
+		if (!resolvedChain?.length) return false;
+		recordChain(resolvedChain, leafContents, leafAtime);
 		return true;
 	};
 	if (proof?.kind === "object") {
@@ -608,21 +608,11 @@ async function validateDependenciesInView(
 		sharedCacheConsistent() && scope?.sharedCache
 			? scope.sharedCache.ancestorCache
 			: new Map<string, { readonly dev: bigint; readonly ino: bigint; readonly isSymlink: boolean }>();
-	const statBindingNode = (
-		targetPath: string,
-	): { readonly dev: bigint; readonly ino: bigint; readonly isSymlink: boolean } | undefined => {
-		try {
-			const view = readView(targetPath);
-			const st = view.statWithPathSync(targetPath, false)?.stat ?? lstatSync(targetPath, { bigint: true });
-			return { dev: st.dev, ino: st.ino, isSymlink: st.isSymbolicLink() };
-		} catch {
-			return undefined;
-		}
-	};
+	const readBindingNode = (targetPath: string) => statBindingNode(targetPath, readView(targetPath));
 	const resolveParentChain = (leafPath: string, leafNode: ValidatedBindingNode): readonly ValidatedBindingNode[] | undefined => {
 		const parent = path.dirname(leafPath);
 		if (parent === leafPath) return [leafNode];
-		const parentChain = resolveAncestorChain(parent, ancestorNodes, statBindingNode);
+		const parentChain = resolveAncestorChain(parent, ancestorNodes, readBindingNode);
 		return parentChain ? [leafNode, ...parentChain] : undefined;
 	};
 	const attachCanonicalObjectProof = (
@@ -672,7 +662,7 @@ async function validateDependenciesInView(
 			const chain = resolveParentChain(normalized, leafNode);
 			return chain ? { kind: "object", chain } : undefined;
 		}
-		const lookupChain = resolveAncestorChain(normalized, ancestorNodes, statBindingNode);
+		const lookupChain = resolveAncestorChain(normalized, ancestorNodes, readBindingNode);
 		if (!lookupChain?.length) return undefined;
 		return attachCanonicalObjectProof(normalized, lookupChain, leafNode, "follow", resolvedPath, lookupChain.some((n) => n.isSymlink));
 	};
@@ -703,7 +693,7 @@ async function validateDependenciesInView(
 						try { resolved = path.resolve(realpathSync.native(cur)); }
 						catch { return undefined; }
 					}
-					const resolvedChain = resolved !== cur ? resolveAncestorChain(resolved, ancestorNodes, statBindingNode) : undefined;
+					const resolvedChain = resolved !== cur ? resolveAncestorChain(resolved, ancestorNodes, readBindingNode) : undefined;
 					if (resolved !== cur && !resolvedChain) return undefined;
 					const proof: Absence = {
 						kind: "absence", existingPrefix: cur, firstMissing, chain,
@@ -1087,12 +1077,16 @@ async function validateDependenciesInView(
 								result = { kind: "symlink", path: expected.path, target, targetDigest: sha256Digest(target) };
 								break;
 							}
-							case "metadata":
-								result = await captureMetadataDependency(
-									physicalPath, expected.path, expected.followSymlinks,
-									expected.fields, view, undefined, context.projectMetadata, onStat,
+							case "metadata": {
+								const { stat, resolvedPath } = await view.statWithPath(physicalPath, expected.followSymlinks);
+								onStat?.(physicalPath, stat, expected.followSymlinks, resolvedPath);
+								result = buildMetadataDependency(
+									expected.path, expected.followSymlinks,
+									context.projectMetadata ? context.projectMetadata(physicalPath, stat) : stat,
+									expected.fields,
 								);
 								break;
+							}
 							case "lock": {
 								const info = await view.stat(physicalPath);
 								onStat?.(physicalPath, info, false);
@@ -1191,26 +1185,13 @@ async function validateDependenciesInView(
 		...metrics(),
 	};
 }
-export function describeStaleDependency(
-	expected: DynamicDependency,
-	observed?: DynamicDependency,
-	stage?: string,
-): string {
-	let mode: string;
-	let fields = "";
-	let mismatch = "mismatch";
+export function describeStaleDependency(expected: DynamicDependency, observed?: DynamicDependency, stage?: string): string {
+	let mode: string, fields = "", mismatch = "mismatch";
+	const kindDiff = observed && observed.kind !== expected.kind ? `kind:${observed.kind}` : undefined;
 	switch (expected.kind) {
 		case "directory":
 			mode = expected.entriesDigest !== undefined ? "listing" : "lookup";
-			if (observed)
-				mismatch =
-					observed.kind !== "directory"
-						? `kind:${observed.kind}`
-						: expected.entriesDigest !== observed.entriesDigest
-							? "entries"
-							: expected.metadataDigest !== observed.metadataDigest
-								? "metadata"
-								: "mismatch";
+			if (observed) mismatch = kindDiff ?? (expected.entriesDigest !== (observed as DependencyOf<"directory">).entriesDigest ? "entries" : expected.metadataDigest !== (observed as DependencyOf<"directory">).metadataDigest ? "metadata" : "mismatch");
 			break;
 		case "absence":
 			mode = expected.parentEntriesDigest !== undefined ? "parent_listing" : "lookup";
@@ -1218,31 +1199,18 @@ export function describeStaleDependency(
 			break;
 		case "metadata": {
 			mode = expected.followSymlinks ? "stat" : "lstat";
-			const label = !expected.fields
-				? "all"
-				: expected.fields.length === FILESYSTEM_NON_ATIME_OBSERVATION_FIELDS.length &&
-					  !expected.fields.includes("atimeNs")
-					? "non_atime"
-					: expected.fields.join("+");
+			const label = !expected.fields ? "all" : expected.fields.length === FILESYSTEM_NON_ATIME_OBSERVATION_FIELDS.length && !expected.fields.includes("atimeNs") ? "non_atime" : expected.fields.join("+");
 			fields = ` fields=${label}`;
-			if (observed) mismatch = observed.kind !== "metadata" ? `kind:${observed.kind}` : "digest";
+			if (observed) mismatch = kindDiff ?? "digest";
 			break;
 		}
 		case "file":
 			mode = expected.role;
-			if (observed)
-				mismatch =
-					observed.kind !== "file"
-						? `kind:${observed.kind}`
-						: expected.contentDigest !== observed.contentDigest
-							? "content"
-							: expected.metadataDigest !== observed.metadataDigest
-								? "metadata"
-								: "aliases";
+			if (observed) mismatch = kindDiff ?? (expected.contentDigest !== (observed as DependencyOf<"file">).contentDigest ? "content" : expected.metadataDigest !== (observed as DependencyOf<"file">).metadataDigest ? "metadata" : "aliases");
 			break;
 		case "symlink":
 			mode = "symlink";
-			if (observed) mismatch = observed.kind !== "symlink" ? `kind:${observed.kind}` : "target";
+			if (observed) mismatch = kindDiff ?? "target";
 			break;
 		case "lock":
 			mode = expected.exclusive ? "exclusive" : "shared";
@@ -1300,26 +1268,6 @@ function buildDirectoryDependency(
 		...(includeMetadata || !entries ? { metadataDigest: filesystemMetadataDigest(stat) } : {}),
 		...(entries && excluded ? { excludedEntries: Object.freeze([...excluded].sort()) } : {}),
 	};
-}
-export async function captureMetadataDependency(
-	physicalPath: string,
-	logicalPath: string,
-	followSymlinks: boolean,
-	fields?: readonly FilesystemObservationField[],
-	view?: FilesystemReadView,
-	knownStat?: BigIntStats,
-	projectMetadata?: (physicalPath: string, stat: BigIntStats) => FilesystemObservationEvidence,
-	onStat?: (physicalPath: string, stat: BigIntStats, follow?: boolean, resolvedPath?: string) => void,
-): Promise<DependencyOf<"metadata">> {
-	const finish = (stat: BigIntStats, resolvedPath?: string) => {
-		onStat?.(physicalPath, stat, followSymlinks, resolvedPath);
-		return buildMetadataDependency(logicalPath, followSymlinks, projectMetadata ? projectMetadata(physicalPath, stat) : stat, fields);
-	};
-	if (knownStat) return finish(knownStat);
-	return withFilesystemReadView(view, async (v) => {
-		const { stat, resolvedPath } = await v.statWithPath(physicalPath, followSymlinks);
-		return finish(stat, resolvedPath);
-	});
 }
 export async function captureFileDependency(
 	physicalPath: string,
