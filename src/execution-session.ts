@@ -14,6 +14,8 @@ export interface ExecuteResult<Output> {
 	readonly producerRunID?: string;
 	/** Additional submissions credited when the backend merged equivalent executions. */
 	readonly servedRunIDs?: readonly string[];
+	/** Live handles attached to the adopted computation at delivery time. */
+	readonly adoptedHandleIDs?: ReadonlySet<string>;
 	readonly toolExecution: TimelineInterval;
 	/** A newly reconstructed view can itself contain reused steps. */
 	readonly reusedInterval?: boolean;

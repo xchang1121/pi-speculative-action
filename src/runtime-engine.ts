@@ -1005,8 +1005,10 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			const rebuild = missing && candidateBranch(entry)?.reconstructionScope === "current_action";
 			if (rebuild && (exhausted?.has(entry) || exhausted?.has(entry.route.fingerprint))) continue;
 			const releasePin = entry.lease.retain();
-			if (handle && match.kind === "exact") handle.entry = entry;
+			const attached = Boolean(handle && match.kind === "exact" && !entry.handles.has(handle));
+			if (attached) this.attach(handle!, entry);
 			let claimed = false;
+			let succeeded = false;
 			let releaseView: (() => void) | undefined;
 			let retire = false;
 			try {
@@ -1049,17 +1051,32 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					const exclusive = !entry.outcome && entry.route.reuse === "exclusive_branch";
 					const elapsed = entry.lease.liveProcessElapsedMs();
 					const joinable = !entry.forkRetirement && (effect === "workspace_mutation" || (!inherited && elapsed !== undefined));
-					if (
-						this.capacityWaiters.has(entry) ||
-						(exclusive && (match.kind !== "exact" || !joinable || timedOut(elapsed))) ||
-						(!entry.outcome && entry.route.separateAuthoritative === true)
-					) {
+					const skipCause = this.capacityWaiters.has(entry)
+						? cause("admission", "concurrency_limit")
+						: !entry.outcome && entry.route.separateAuthoritative === true
+							? cause("admission", "separate_authoritative")
+							: exclusive
+								? match.kind !== "exact"
+									? undefined
+									: entry.forkRetirement
+										? cause("freshness", "version_superseded")
+										: !joinable
+											? cause(inherited ? "freshness" : "admission", inherited ? "parent_uncommitted" : "execution_not_started")
+											: undefined
+								: undefined;
+					if (skipCause || (exclusive && (match.kind !== "exact" || timedOut(elapsed)))) {
+						if (skipCause && match.kind === "exact")
+							this.hooks.rejection?.(call, { candidateID: entry.id, match, cause: skipCause });
 						skipped?.add(entry);
 						continue;
 					}
 					// Readers already hold a lease. Only a live-workspace commit needs an exclusive claim.
 					if (entry.route.reuse === "exclusive_branch") {
-						if (entry.committing) continue;
+						if (entry.committing || entry.lease.wholeClaimed) {
+							if (match.kind === "exact")
+								this.hooks.rejection?.(call, { candidateID: entry.id, match, cause: cause("admission", "ownership_claimed") });
+							continue;
+						}
 						entry.committing = true;
 						claimed = true;
 					}
@@ -1194,12 +1211,17 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 				const adopted = await adoptMatched();
 				if (!adopted) continue;
 				const { output, view } = adopted;
+				succeeded = true;
+				const adoptedHandleIDs = delivery
+					? new Set([entry.id, ...Array.from(entry.handles, (h) => h.id)])
+					: undefined;
 				if (delivery && !view.validate) await this.hooks.observed?.(call, key, execution.output).catch(() => {});
 				return {
 					output,
 					served: true,
 					reuseKind: match.kind === "exact" ? ("exact" as const) : view.execution ? ("inputs" as const) : match.kind,
 					producerRunID: entry.id,
+					...(adoptedHandleIDs ? { adoptedHandleIDs } : {}),
 					toolExecution: view.execution ?? execution.toolExecution,
 					reusedInterval: !view.execution || !!view.reused,
 					effectFree: entry.route.reuse === "shared_result" || execution.output.effectFree === true,
@@ -1207,7 +1229,10 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			} finally {
 				releaseView?.();
 				if (claimed) entry.committing = false;
-				if (handle?.entry === entry && !entry.handles.has(handle)) handle.entry = undefined;
+				if (attached && !succeeded) {
+					entry.handles.delete(handle!);
+					if (handle!.entry === entry) handle!.entry = undefined;
+				}
 				this.unpin(entry, releasePin, retire);
 				this.trim();
 			}
@@ -1415,7 +1440,9 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 				}
 				return {
 					served: true, reuseKind: "exact" as const, producerRunID: matches[0].id,
-					servedRunIDs: matches.map(entry => entry.id), toolExecution: first.toolExecution,
+					servedRunIDs: matches.map(entry => entry.id),
+					adoptedHandleIDs: new Set(matches.flatMap((entry) => [entry.id, ...Array.from(entry.handles, (h) => h.id)])),
+					toolExecution: first.toolExecution,
 				};
 			}
 			const running = entries.filter(entry => !entry.outcome);

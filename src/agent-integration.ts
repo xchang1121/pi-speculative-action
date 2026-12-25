@@ -717,7 +717,7 @@ function assembleAgentExecutionHost(
 		writtenPaths?: readonly string[];
 	};
 	type PredictionState =
-		| { readonly kind: "running"; readonly settled: Promise<void> }
+		| { readonly kind: "running" }
 		| { readonly kind: "completed"; readonly producerRunID: string }
 		| { readonly kind: "terminated"; readonly reason?: string };
 	type PreviewEntry = {
@@ -769,7 +769,6 @@ function assembleAgentExecutionHost(
 			lastDecision: number;
 			after?: string;
 			refuted: AbortController;
-			descriptor?: CandidateEventDescriptor;
 			state: PredictionState;
 		}
 	>();
@@ -1025,8 +1024,6 @@ function assembleAgentExecutionHost(
 					};
 					owners.delete(id);
 					owners.set(id, descriptor);
-					const activePrediction = predictions.get(id);
-					if (activePrediction) activePrediction.descriptor = descriptor;
 					if (
 						owners.size >
 						currentSettings.resourceCacheMaxEntries + (currentSettings.maxConcurrentActions ?? 1)
@@ -1189,25 +1186,28 @@ function assembleAgentExecutionHost(
 						refuted,
 						startDecision: sequenceAtStart,
 						lastDecision: sequenceAtStart + (prediction.latestHorizon ?? prediction.horizon ?? 0),
-						descriptor: owners.get(run.runID),
-						state: {
-							kind: "running",
-							settled: pending.track(run.completion.then((completion) => {
-								if (completion.status === "completed")
-									p.state = { kind: "completed", producerRunID: completion.producerRunID ?? run.runID };
-								else {
-									p.state = { kind: "terminated", reason: completion.reason };
-									if (predictions.has(run.runID) && !p.delivery && !turns.has(p.turnID))
-										settlePrediction(
-											run.runID,
-											p,
-											{ prediction: identity, observation: "unobserved", cause: cause("admission", completion.reason) },
-											false,
-										);
-								}
-							})),
-						},
+						state: { kind: "running" },
 					};
+					void pending.track(run.completion.then((completion) => {
+						if (completion.status === "completed")
+							p.state = { kind: "completed", producerRunID: completion.producerRunID ?? run.runID };
+						else {
+							p.state = { kind: "terminated", reason: completion.reason };
+							if (predictions.has(run.runID) && !p.delivery && !turns.has(p.turnID))
+								settlePrediction(
+									run.runID,
+									p,
+									{
+										prediction: identity,
+										observation: "unobserved",
+										cause: p.refuted.signal.aborted
+											? cause("matching", "prediction_refuted")
+											: cause("admission", completion.reason),
+									},
+									false,
+								);
+						}
+					}));
 					predictions.set(run.runID, p);
 					prediction.onIssued?.();
 					void subscriptions.publish("prediction_admitted", {
@@ -1341,17 +1341,23 @@ function assembleAgentExecutionHost(
 									actorAction: actor,
 									match: { matched: false },
 								}
-							: p.state.kind === "terminated" && p.state.reason
+							: p.refuted.signal.aborted
 								? {
 										prediction: p.identity,
 										observation: "unobserved",
-										cause: cause("admission", p.state.reason),
+										cause: cause("matching", "prediction_refuted"),
 									}
-								: {
-										prediction: p.identity,
-										observation: "unobserved",
-										cause: cause("control", "turn_finished"),
-									},
+								: p.state.kind === "terminated" && p.state.reason
+									? {
+											prediction: p.identity,
+											observation: "unobserved",
+											cause: cause("admission", p.state.reason),
+										}
+									: {
+											prediction: p.identity,
+											observation: "unobserved",
+											cause: cause("control", "turn_finished"),
+										},
 						false,
 						turn,
 					);
@@ -1487,9 +1493,7 @@ function assembleAgentExecutionHost(
 				const durationMs = result.toolExecution.completedAt - result.toolExecution.startedAt;
 				const roots = [{ computation: result.toolExecution, reused: result.reusedInterval ?? result.served }];
 				const computation = timeline.recordCall(roots, issued, performance.now());
-				const candidate = result.producerRunID
-					? (owners.get(result.producerRunID) ?? predictions.get(result.producerRunID)?.descriptor)
-					: undefined;
+				const candidate = result.producerRunID ? owners.get(result.producerRunID) : undefined;
 				const adopted = TimelineInterval.reusedProducers(roots);
 				const matched: PredictionIdentity[] = [];
 				const match = {
@@ -1500,44 +1504,39 @@ function assembleAgentExecutionHost(
 					if (p.delivery && p.delivery !== call) continue;
 					const relation = action && actionKeyMatch(p.key, action);
 					if (relation) matched.push(p.identity);
-					const deferCredit = Boolean(
-						result.served && result.producerRunID && relation &&
-						!p.delivery && !p.after && p.state.kind === "running" && id !== result.producerRunID,
-					);
 					if (relation && !signal?.aborted) consume(p, action, call, identity.decisionSequence);
-					const credit = () => {
-						const producer = p.state.kind === "completed" ? p.state.producerRunID : id;
-						const served = (result.served && (producer === result.producerRunID ||
-							result.servedRunIDs?.includes(producer) === true)) || adopted.has(producer);
-						if (!relation && !served) return;
-						const fact = { prediction: p.identity, observation: "observed" as const, actorAction: identity };
-						const settlement: PredictionSettlement = relation
-							? {
-									...fact,
-									match: {
-										matched: true,
-										relation,
-										adoption: served
-											? { status: "adopted", candidateID: (result.served ? result.producerRunID : undefined) ?? producer }
-											: {
-													status: "rejected",
-													cause:
-														state.rejections.find((r) => r.candidateID === id)?.cause ??
-														state.rejections[0]?.cause ??
-														(p.state.kind === "terminated" && p.state.reason
-															? cause("execution", p.state.reason)
-															: cause("matching", "actor_fallback")),
-												},
-									},
-								}
-							: { ...fact, match: { matched: false } };
-						settlePrediction(id, p, settlement, served);
-					};
-					if (deferCredit && p.state.kind === "running") {
-						// Reserve this observation while the equivalent root handle confirms its physical producer.
-						predictions.delete(id);
-						void pending.track(p.state.settled.then(credit));
-					} else credit();
+					const producer = p.state.kind === "completed" ? p.state.producerRunID : id;
+					const served =
+						(result.served &&
+							(result.adoptedHandleIDs?.has(id) ||
+								producer === result.producerRunID ||
+								result.servedRunIDs?.includes(producer) === true)) ||
+						adopted.has(producer);
+					if (!relation && !served) continue;
+					const fact = { prediction: p.identity, observation: "observed" as const, actorAction: identity };
+					const settlement: PredictionSettlement = relation
+						? {
+								...fact,
+								match: {
+									matched: true,
+									relation,
+									adoption: served
+										? { status: "adopted", candidateID: (result.served ? result.producerRunID : undefined) ?? producer }
+										: {
+												status: "rejected",
+												cause:
+													state.rejections.find((r) => r.candidateID === id || r.candidateID === producer)?.cause ??
+													state.rejections[0]?.cause ??
+													(p.state.kind === "terminated" && p.state.reason
+														? p.delivery === call && p.state.reason === "released"
+															? cause("admission", "not_admitted")
+															: cause("execution", p.state.reason)
+														: cause("matching", "actor_fallback")),
+											},
+								},
+							}
+						: { ...fact, match: { matched: false } };
+					settlePrediction(id, p, settlement, served);
 				}
 				if (activeTurn && ordinal !== undefined) {
 					activeTurn.lastActor = identity;
