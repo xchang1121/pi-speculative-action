@@ -1088,6 +1088,7 @@ napi_value napi_register_module_v1(napi_env env, napi_value exports) {
 enum {
   TRACER_CMD_RELEASE_BARRIER = 256,
   TRACER_CMD_ACQUIRE_BARRIER = 257,
+  TRACER_CMD_CHECK_ISOLATED = 258,
   TRACER_CMD_SIGNAL_BASE = 512,
   TRACER_CMD_ARM_AND_RELEASE_BASE = 768,
 };
@@ -1415,12 +1416,16 @@ static int open_tracee_output(struct decision_job *job, unsigned fd) {
 
 /* Only the tracer thread may mutate a held image. Each job owns its reply
  * channel. */
-static int request_tracer(struct decision_job *job, unsigned code) {
-  char reply;
+static int request_tracer_reply(struct decision_job *job, unsigned code, char *reply) {
   return transfer(job->channel[1], &code, sizeof(code), 1) < 0 ||
-                 transfer(job->channel[1], &reply, 1, 0) < 0 || reply != 'Y'
+                 transfer(job->channel[1], reply, 1, 0) < 0
              ? -1
              : 0;
+}
+
+static int request_tracer(struct decision_job *job, unsigned code) {
+  char reply;
+  return request_tracer_reply(job, code, &reply) < 0 || reply != 'Y' ? -1 : 0;
 }
 
 /* A nonnegative return keeps the connection until the continued tracee exits.
@@ -1445,13 +1450,16 @@ static int cwd_within_root(pid_t pid, const char *root) {
          (cwd[root_len] == '\0' || cwd[root_len] == '/');
 }
 
-static int has_shared_files_sibling(struct traced_process *processes, struct traced_process *self) {
+static int has_shared_context_sibling(struct traced_process *processes, struct traced_process *self) {
 #ifdef SYS_kcmp
   for (struct traced_process *other = processes; other; other = other->next) {
-    if (other == self || other->historical || other->vforking || other->pid == self->pid)
+    if (other == self || other->historical || other->pid == self->pid)
       continue;
-    long same = syscall(SYS_kcmp, self->pid, other->pid, KCMP_FILES, 0, 0);
-    if (same == 0 || (same < 0 && errno != ESRCH))
+    long same_files = syscall(SYS_kcmp, self->pid, other->pid, KCMP_FILES, 0, 0);
+    if (same_files == 0 || (same_files < 0 && errno != ESRCH))
+      return 1;
+    long same_fs = syscall(SYS_kcmp, self->pid, other->pid, KCMP_FS, 0, 0);
+    if (same_fs == 0 || (same_fs < 0 && errno != ESRCH))
       return 1;
   }
   return 0;
@@ -1460,6 +1468,17 @@ static int has_shared_files_sibling(struct traced_process *processes, struct tra
   (void)self;
   return 1;
 #endif
+}
+
+static int has_regular_stdio(pid_t pid) {
+  char path[64];
+  struct stat st;
+  for (int fd = 1; fd <= 2; fd++) {
+    snprintf(path, sizeof(path), "/proc/%ld/fd/%d", (long)pid, fd);
+    if (stat(path, &st) < 0 || S_ISREG(st.st_mode))
+      return 1;
+  }
+  return 0;
 }
 
 static int actor_decision(struct decision_job *job) {
@@ -1494,8 +1513,11 @@ static int actor_decision(struct decision_job *job) {
   if (!strcmp(line, "O"))
     return connection;
   int deferred_barrier = 0;
+  int isolated = 0;
   if (job->probe) {
-    if (!strncmp(line, "Q ", 2)) {
+    if (!strncmp(line, "U ", 2)) {
+      deferred_barrier = 2;
+    } else if (!strncmp(line, "Q ", 2)) {
       deferred_barrier = 1;
     } else {
       if (strcmp(line, "B"))
@@ -1554,11 +1576,27 @@ static int actor_decision(struct decision_job *job) {
   }
   if (received != total)
     goto decline;
+  if (deferred_barrier == 2 && job->has_output_flags)
+    deferred_barrier = 1;
   if (deferred_barrier) {
-    if (request_tracer(job, TRACER_CMD_ACQUIRE_BARRIER) < 0)
-      goto decline;
-    if (scan_descriptors(job->pid, 1) != 0)
-      goto decline;
+    if (deferred_barrier == 2) {
+      char reply = 0;
+      if (request_tracer_reply(job, TRACER_CMD_CHECK_ISOLATED, &reply) < 0)
+        goto decline;
+      if (reply == 'I') {
+        isolated = 1;
+      } else if (reply == 'Y') {
+        if (scan_descriptors(job->pid, 1) != 0)
+          goto decline;
+      } else {
+        goto decline;
+      }
+    } else {
+      if (request_tracer(job, TRACER_CMD_ACQUIRE_BARRIER) < 0)
+        goto decline;
+      if (scan_descriptors(job->pid, 1) != 0)
+        goto decline;
+    }
   }
   if (job->has_output_flags) {
     /* Status-flag replay must mutate the tracee's shared OFDs via pidfd_getfd; decline otherwise. */
@@ -1580,7 +1618,8 @@ static int actor_decision(struct decision_job *job) {
         goto decline;
     }
   }
-  if (transfer(connection, "S\n", 2, 1) < 0 || read_line(connection, line, sizeof(line)) < 0)
+  if (transfer(connection, isolated ? "I\n" : "S\n", 2, 1) < 0 ||
+      read_line(connection, line, sizeof(line)) < 0)
     return -1;
   if (!strcmp(line, "X")) {
     if (!job->count && !job->has_output_flags) {
@@ -1685,7 +1724,8 @@ static int start_decision(struct traced_process *process, const char *socket_pat
 }
 
 /* A reply either advances staging, completes observation, or poisons execution. */
-static int advance_decision(struct traced_process *item, int descriptors, pid_t *barrier) {
+static int advance_decision(struct traced_process *processes, struct traced_process *item,
+                            int descriptors, pid_t *barrier) {
   struct decision_job *job = item->job;
   unsigned code;
   ssize_t received = recv(job->channel[0], &code, sizeof(code), MSG_DONTWAIT);
@@ -1698,6 +1738,19 @@ static int advance_decision(struct traced_process *item, int descriptors, pid_t 
         return 0;
       }
       reply = 'N';
+    } else if (code == TRACER_CMD_CHECK_ISOLATED) {
+      if (descriptors && !item->historical) {
+        if (!*barrier && !has_shared_context_sibling(processes, item) &&
+            !has_regular_stdio(item->pid)) {
+          reply = 'I';
+        } else {
+          item->pending = 1;
+          item->awaiting_barrier = 1;
+          return 0;
+        }
+      } else {
+        reply = 'N';
+      }
     } else if (code == TRACER_CMD_RELEASE_BARRIER && descriptors && item->armed) {
       item->pending = 0;
       item->awaiting_barrier = 0;
@@ -2167,7 +2220,7 @@ static int trace(const char *socket_path, const char *token, const char *executi
       struct decision_job *job = item->job;
       if (!job)
         continue;
-      int result = advance_decision(item, descriptors, &barrier);
+      int result = advance_decision(processes, item, descriptors, &barrier);
       if (result < 0)
         goto fatal;
       if (result > 0) {
@@ -2406,7 +2459,7 @@ static int trace(const char *socket_path, const char *token, const char *executi
             break;
           if ((source_root && !cwd_within_root(pid, source_root)) || scan_descriptors(pid, 1) != 0)
             break;
-          if (descriptors && has_shared_files_sibling(processes, item)) {
+          if (descriptors && has_shared_context_sibling(processes, item)) {
             item->pending = 1;
             break;
           }
