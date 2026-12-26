@@ -1753,7 +1753,7 @@ export class LinuxHeldExecBoundary {
 						flags.some((v) => !isSafeCount(v, 0, OUTPUT_STATUS_FLAG_MASK) || (v & ~OUTPUT_STATUS_FLAG_MASK) !== 0)))
 			)
 				return void socket.end("C\n");
-			const header = deferredBarrier ? "Q" : "P";
+			const header = deferredBarrier ? (!decision.commit && !flags ? "U" : "Q") : "P";
 			const chunks: Buffer[] = [
 				Buffer.from(
 					flags
@@ -1766,11 +1766,12 @@ export class LinuxHeldExecBoundary {
 			}
 			await writeProcessChannel(socket, chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks));
 			const acknowledgement = await readLine(socket);
-			if (deferredBarrier) barrierUsed = active.barrier;
+			const isolated = deferredBarrier && header === "U" && acknowledgement === "I";
+			if (deferredBarrier && !isolated) barrierUsed = active.barrier;
 			if (acknowledgement === "N" || (deferredBarrier && acknowledgement === undefined)) return void socket.end();
-			if (acknowledgement !== "S") throw new Error("held-exec staging was not acknowledged");
+			if (!isolated && acknowledgement !== "S") throw new Error("held-exec staging was not acknowledged");
 			active.signal.throwIfAborted();
-			if (deferredBarrier && decision.verifyAfterBarrier && !(await decision.verifyAfterBarrier()))
+			if (deferredBarrier && !isolated && decision.verifyAfterBarrier && !(await decision.verifyAfterBarrier()))
 				return void socket.end("C\n");
 			if (!(await decision.validate())) return void socket.end("C\n");
 			active.signal.throwIfAborted();

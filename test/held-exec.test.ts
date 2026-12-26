@@ -145,6 +145,47 @@ linux("probes non-matching execs without descriptor barrier and acquires barrier
 	}
 });
 
+linux("skips descriptor barrier for isolated effect-free probe hits while keeping barrier for effectful hits", { timeout: 30_000 }, async () => {
+	const root = await mkdtemp(path.join(os.homedir(), "pi-held-isolated-"));
+	const boundary = await LinuxHeldExecBoundary.open({
+		storeRoot: root, binary: process.env.PI_SPEC_HELD_EXEC, observerBinary: process.env.PI_SPEC_HELD_EXEC_OBSERVER,
+	});
+	const barriers: string[] = [];
+	const verified: boolean[] = [];
+	try {
+		for (const effectful of [false, true]) {
+			let output = "";
+			let didVerify = false;
+			await boundary.observe({
+				sourceRoot: root,
+				descriptors: true,
+				probe: async () => ({
+					kind: "replay",
+					exitCode: 0,
+					output: [{ fd: 1, data: Buffer.from(effectful ? "effectful" : "isolated") }],
+					verifyAfterBarrier: () => { didVerify = true; return true; },
+					validate: () => true,
+					...(effectful ? { commit: async () => {} } : {}),
+					observeTiming: (timing) => { barriers.push(timing.barrier); },
+				}),
+				decide: async () => ({ kind: "continue" }),
+			}, () => new Promise<void>((resolve, reject) => {
+				const child = spawnControlled("/bin/printf", ["native"], { cwd: root, stdio: ["ignore", "pipe", "pipe"] });
+				child.stdout!.on("data", (bytes) => { output += bytes; });
+				child.once("error", reject);
+				child.once("close", () => resolve());
+			}));
+			expect(output).toBe(effectful ? "effectful" : "isolated");
+			verified.push(didVerify);
+		}
+		expect(barriers).toEqual(["none", "descriptors"]);
+		expect(verified).toEqual([false, true]);
+	} finally {
+		await boundary.close();
+		await rm(root, { recursive: true, force: true });
+	}
+});
+
 linux("rebinds missing names when only their unregistered ancestors change", async () => {
 	const root = await mkdtemp(path.join(os.homedir(), "pi-rebind-")), parent = path.join(root, "parent");
 	const binary = await resolveLinuxExecHelper(process.env.PI_SPEC_HELD_EXEC);
