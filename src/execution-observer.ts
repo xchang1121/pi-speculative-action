@@ -1603,18 +1603,7 @@ function createLiveProbeState(overlayAncestors = false) {
 				if (isListing) listedPaths.add(target);
 				else readPaths.add(target);
 			}
-		} else if (
-			record.result === -2 &&
-			targetStarted &&
-			(isOpen(record.name) ||
-				isExec(record.name) ||
-				isStat(record.name) ||
-				record.name === "access" ||
-				record.name === "faccessat" ||
-				record.name === "faccessat2" ||
-				record.name === "readlink" ||
-				record.name === "readlinkat")
-		) {
+		} else if (record.result === -2 && targetStarted && isLookupSyscall(record.name)) {
 			for (const target of record.paths ?? []) {
 				if (!writtenPaths.has(target)) missingPaths.add(target);
 			}
@@ -1647,9 +1636,12 @@ function createLiveProbeState(overlayAncestors = false) {
 			keys.add(statKey);
 		}
 	};
+	const view = {
+		writes, blockingTaints, lockConflicts, liveStats, liveStatsByPath, selfRelatimeKeys,
+		readPaths, listedPaths, missingPaths, writtenPaths,
+	};
 	return {
-		writes, blockingTaints, lockConflicts, ephemeralStates, writtenPaths, readPaths, listedPaths, missingPaths,
-		liveStats, liveStatsByPath, selfRelatimeKeys, stepWriteOrAccess, stepStat,
+		...view, view, ephemeralStates, stepWriteOrAccess, stepStat,
 		clear() {
 			liveStats.clear();
 			liveStatsByPath.clear();
@@ -1658,6 +1650,9 @@ function createLiveProbeState(overlayAncestors = false) {
 		},
 	};
 }
+const isLookupSyscall = (name: string) =>
+	isOpen(name) || isExec(name) || isStat(name) ||
+	name === "access" || name === "faccessat" || name === "faccessat2" || name === "readlink" || name === "readlinkat";
 /** Follow completed live probe facts in one running execution subtree. Unfinished records keep their place until resolved. */
 export function watchExecutionInputs(
 	root: { pid: number; start: number },
@@ -1695,16 +1690,7 @@ export function watchExecutionInputs(
 			record.result !== undefined &&
 			(record.result >= 0 || record.result === -2) &&
 			record.paths?.length &&
-			(isOpen(record.name) ||
-				isExec(record.name) ||
-				isStat(record.name) ||
-				record.name === "access" ||
-				record.name === "faccessat" ||
-				record.name === "faccessat2" ||
-				record.name === "readlink" ||
-				record.name === "readlinkat" ||
-				record.name === "getdents" ||
-				record.name === "getdents64")
+			(isLookupSyscall(record.name) || record.name === "getdents" || record.name === "getdents64")
 		) {
 			for (const target of record.paths) {
 				if (!observedSet.has(target)) {
@@ -1715,17 +1701,8 @@ export function watchExecutionInputs(
 		}
 	};
 	const view: LiveProbeView & { readonly observed: readonly string[]; readonly blockingReason: string | undefined } = {
+		...live.view,
 		get version() { return version; },
-		writes: live.writes,
-		blockingTaints: live.blockingTaints,
-		lockConflicts: live.lockConflicts,
-		liveStats: live.liveStats,
-		liveStatsByPath: live.liveStatsByPath,
-		selfRelatimeKeys: live.selfRelatimeKeys,
-		readPaths: live.readPaths,
-		listedPaths: live.listedPaths,
-		missingPaths: live.missingPaths,
-		writtenPaths: live.writtenPaths,
 		observed,
 		get blockingReason() { return blockingReason; },
 	};
@@ -2009,22 +1986,9 @@ export function traceTail(
 		return tail;
 	}
 	const tail: TraceTail = {
-		get version() {
-			return version;
-		},
-		writes: live.writes,
-		blockingTaints: live.blockingTaints,
-		lockConflicts: live.lockConflicts,
-		liveStats: live.liveStats,
-		liveStatsByPath: live.liveStatsByPath,
-		selfRelatimeKeys: live.selfRelatimeKeys,
-		readPaths: live.readPaths,
-		listedPaths: live.listedPaths,
-		missingPaths: live.missingPaths,
-		writtenPaths: live.writtenPaths,
-		get unsafe() {
-			return unsafe || [...pending].some(isUnsafePendingRecord);
-		},
+		...live.view,
+		get version() { return version; },
+		get unsafe() { return unsafe || [...pending].some(isUnsafePendingRecord); },
 		byPid: files, parents, replaced, pathUses,
 		read() {
 			if (!reading) {

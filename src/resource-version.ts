@@ -2506,38 +2506,23 @@ export class ResourceVersionManager {
 	observeChanges(): Promise<ResourceVersionToken> {
 		return this.captureToken([]);
 	}
-	/** Non-blocking notification cursor when the watcher is already active and settled. */
-	tryObserveChanges(): ResourceVersionToken | undefined {
-		if (this.status !== "watching" || this.watcher?.busy?.()) return undefined;
+	private createWatchingCursor(epoch: number): ResourceVersionToken {
 		const observations = new ResourceObservations(this.persistentInputs?.memory);
 		this.references++;
-		const release = releaseOnce(() => this.releaseCapture(observations));
 		return {
-			root: this.root,
-			physicalRoot: this.root,
-			observations,
-			epoch: this.epoch,
-			watching: true,
-			manager: this,
-			release,
+			root: this.root, physicalRoot: this.root, observations, epoch, watching: true, manager: this,
+			release: releaseOnce(() => this.releaseCapture(observations)),
 		};
+	}
+	/** Non-blocking notification cursor when the watcher is already active and settled. */
+	tryObserveChanges(): ResourceVersionToken | undefined {
+		return this.status === "watching" && !this.watcher?.busy?.() ? this.createWatchingCursor(this.epoch) : undefined;
 	}
 	/** Clone an active watching notification cursor at its exact epoch so another lease covers the same interval. */
 	cloneObservationCursor(token: ResourceVersionToken): ResourceVersionToken | undefined {
-		if (token.manager !== this || token.root !== this.root || !token.watching || this.status !== "watching")
-			return undefined;
-		const observations = new ResourceObservations(this.persistentInputs?.memory);
-		this.references++;
-		const release = releaseOnce(() => this.releaseCapture(observations));
-		return {
-			root: this.root,
-			physicalRoot: this.root,
-			observations,
-			epoch: token.epoch,
-			watching: true,
-			manager: this,
-			release,
-		};
+		return token.manager === this && token.root === this.root && token.watching && this.status === "watching"
+			? this.createWatchingCursor(token.epoch)
+			: undefined;
 	}
 	/** Keep discovery alive between independently rejected or released input records. */
 	acquire(): () => void | Promise<void> {
