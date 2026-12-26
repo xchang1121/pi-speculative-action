@@ -1721,8 +1721,29 @@ export class ProvenanceCertificateStore {
 	private static readonly EMPTY_FILTER_SET: ReadonlySet<string> = Object.freeze(new Set<string>());
 	/** Synchronous fast filter snapshot when the read-only index matches the live database revision. */
 	knownFilterFast(signal?: AbortSignal): { readonly executables: ReadonlySet<string>; readonly commands?: ReadonlySet<string> } | undefined {
-		if (signal?.aborted || process.platform !== "linux" || this.publication.getStore()?.active || this.lifecycle.sealed)
+		if (signal?.aborted || process.platform !== "linux" || this.lifecycle.sealed)
 			return undefined;
+		const pub = this.publication.getStore();
+		if (pub?.active) {
+			if (pub.certificateDeleted || pub.touched.has(".clear")) return undefined;
+			const cached = this.publication.exit(() => this.peekCertificateIndexSync());
+			if (!cached) {
+				if (this.readonlyDb) return undefined;
+				try {
+					statSync(path.join(this.root, "metadata.sqlite"), { bigint: true });
+					return undefined;
+				} catch (error) {
+					if ((error as NodeJS.ErrnoException).code !== "ENOENT") return undefined;
+				}
+			}
+			const executables = new Set<string>(cached?.executables);
+			const commands = cached && !cached.commandsComplete ? undefined : new Set<string>(cached?.commands);
+			for (const item of pub.certificateAdditions) {
+				executables.add(item.executable);
+				if (commands && item.commandKey) commands.add(item.commandKey);
+			}
+			return { executables, ...(commands ? { commands } : {}) };
+		}
 		const cached = this.peekCertificateIndexSync();
 		if (cached) return { executables: cached.executables, commands: cached.commandsComplete ? cached.commands : undefined };
 		if (!this.readonlyDb) {
@@ -2367,6 +2388,22 @@ export class ProvenanceCertificateStore {
 					for (const { executable, weakKey, commandKey } of publication.certificateAdditions)
 						this.certIndex.add(executable, weakKey, commandKey);
 					this.certIndex.revision = version;
+				} else if (
+					!this.certIndex &&
+					prevVersion === 0 &&
+					!publication.touched.has(".clear") &&
+					!publication.certificateDeleted &&
+					process.platform === "linux"
+				) {
+					try {
+						const present = statSync(path.join(this.root, "metadata.sqlite"), { bigint: true });
+						const index = new CertificateIndex();
+						for (const { executable, weakKey, commandKey } of publication.certificateAdditions)
+							index.add(executable, weakKey, commandKey);
+						this.certIndex = Object.assign(index, { dev: present.dev, ino: present.ino, revision: version });
+					} catch {
+						/* Next read loads the shared index from disk. */
+					}
 				}
 				if (!publication.touched.has(".clear") && this.lastPreparedCatalogs.size) {
 					const deletedInput = [...publication.touched].some((key) => key.startsWith("input:")) && !publication.preparedUpdates.length;
