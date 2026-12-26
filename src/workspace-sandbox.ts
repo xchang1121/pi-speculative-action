@@ -1676,8 +1676,6 @@ export interface SandboxWorkspaceContext {
 	readonly structure: WorkspaceStructureDriver;
 	/** Content-addressed mutation intervals, independent of any process or tool implementation. */
 	readonly transactions: WorkspaceTransactionDriver;
-	/** Capture named object/namespace transitions omitted by a content-only change index. */
-	readonly captureChanges?: (frontier: readonly string[]) => Promise<readonly SandboxFileChange[]>;
 	/** Monotonic source-baseline generation ID used to scope metadata projection refreshes to the same generation. */
 	readonly baselineId?: number;
 	/** Source notifications since this fork's baseline; lookup hints, never freshness authority. */
@@ -1691,6 +1689,7 @@ export interface SandboxWorkspaceObservation {
 	readonly processRoot: string;
 	readonly baseline: WorkspaceContentSnapshot;
 	readonly baselineFrontier: Map<string, RegularFileState | undefined>;
+	readonly checkpointPaths?: Set<string>;
 	readonly sourceDevice: bigint;
 	readonly initialStructure: WorkspaceStructureSnapshot;
 	readonly liveLower?: boolean;
@@ -2261,7 +2260,7 @@ function createWorkspaceObservation(
 		contents,
 		structure,
 		baselineVersion: data.thinkfsBaseline?.generation ?? data.liveOriginal ?? data.overlay?.baseline ?? data.baseline,
-		checkpointModified: () => data.baselineFrontier.keys(),
+		checkpointModified: () => data.checkpointPaths ?? data.baselineFrontier.keys(),
 		transactions: {
 			begin: async () => {
 				if (!disposal) {
@@ -2291,7 +2290,6 @@ function createWorkspaceObservation(
 		baselineDigest,
 		rememberBaselineDigest,
 		hasFrozenBaseline: Boolean(data.thinkfsBaseline),
-		captureChanges: (frontier: readonly string[]) => collectSandboxChanges(workspace, frontier),
 		readBase: async (
 			resource: string,
 			maxBytes = contents?.limits.maxLogicalBytes ?? speculativeConfig().filesystem.maxTreeBytes,
@@ -6037,6 +6035,7 @@ export class WorkspaceSandboxService {
 				processRoot,
 				baseline: captured,
 				baselineFrontier: new Map(),
+				checkpointPaths: new Set(),
 				metadata,
 				initialStructure,
 				liveLower: !!live,
@@ -6158,6 +6157,7 @@ export class WorkspaceSandboxService {
 				identities.clear();
 				await this.applyChanges({ changes, pools: ancestor.pools }, { privateView: view, writtenIdentities: identities });
 			}
+			for (const change of effects) workspace.checkpointPaths?.add(path.normalize(change.resource));
 			await mapFilesystem(effects.filter(isSandboxFileChange), async (change) => {
 				const normalized = path.normalize(change.resource);
 				if (change.after === undefined) {
@@ -8582,6 +8582,7 @@ async function createWorkspaceTransactionDriver(
 		pinAfterVersions: boolean,
 		releaseOnClose: boolean,
 		signal?: AbortSignal,
+		readOnly?: { readonly fromAt: number; readonly minDeadline: number },
 	): Promise<WorkspaceTransactionDelta> {
 		const { after, capturedAt } = settled;
 		const { paths, directories: changedDirs, symlinks: changedSymlinks, changed: structureChanges } =
@@ -8912,7 +8913,13 @@ async function createWorkspaceTransactionDriver(
 			return proven;
 		};
 		// Zero foreign writers proves output ownership; inputs traversing mutated symlinks require both intermediate & endpoint proof.
-		if (
+		if (readOnly) {
+			if (
+				owned.observed.size === 0 ||
+				(cp.fenced && owned.hasForeignWriters && !owned.hasForeignWriters(readOnly.fromAt, Math.max(owned.endedAt, readOnly.minDeadline)))
+			)
+				return completeDelta([], before, []);
+		} else if (
 			cp.fenced &&
 			settled.fenced &&
 			cp.racing.length === 0 &&
@@ -9028,9 +9035,10 @@ async function createWorkspaceTransactionDriver(
 			const foreignFiles = new Set([...racing, ...paths.filter((resource) => !ownFileNames.has(resource))]);
 			const foreignSymlinks = new Set<string>();
 			for (const sym of changedSymlinks) if (!mine(sym)) foreignSymlinks.add(sym);
-			if (!cp.fenced || foreignFiles.size > 0 || foreignSymlinks.size > 0 || changedDirs.size > 0) {
+			if (readOnly || !cp.fenced || foreignFiles.size > 0 || foreignSymlinks.size > 0 || changedDirs.size > 0) {
 				const observedMap = new Map<string, number>();
 				const observedDirMap = new Map<string, number>();
+				const minDeadline = readOnly ? readOnly.minDeadline : -Infinity;
 				const recordObservedWalk = (
 					raw: string,
 					followFinal: boolean,
@@ -9038,8 +9046,11 @@ async function createWorkspaceTransactionDriver(
 					pathAt?: number,
 					dirAt?: number,
 				): boolean => {
+					const effPathAt = pathAt !== undefined ? Math.max(pathAt, minDeadline) : undefined;
+					const effDirAt = dirAt !== undefined ? Math.max(dirAt, minDeadline) : undefined;
 					const walked = walkEndpoint(before, raw, followFinal);
 					if (walked.unprovable || hitsNamingState(walked, ownNamingState)) {
+						if (readOnly) return false;
 						const wAfter = walkEndpoint(after, raw, followFinal);
 						const proven = proveMutatedPath(
 							raw,
@@ -9050,17 +9061,17 @@ async function createWorkspaceTransactionDriver(
 						);
 						if (!proven) return false;
 						for (const visited of [...walked.visited, ...wAfter.visited, ...workspaceAncestors(proven.target)]) {
-							if (pathAt !== undefined) recordDeadline(observedMap, visited, pathAt);
-							if (dirAt !== undefined) recordDeadline(observedMap, visited, dirAt);
+							if (effPathAt !== undefined) recordDeadline(observedMap, visited, effPathAt);
+							if (effDirAt !== undefined) recordDeadline(observedMap, visited, effDirAt);
 						}
-						if (dirAt !== undefined) recordDeadline(observedDirMap, proven.target, dirAt);
+						if (effDirAt !== undefined) recordDeadline(observedDirMap, proven.target, effDirAt);
 						return true;
 					}
-					if (pathAt !== undefined)
-						for (const visited of walked.visited) recordDeadline(observedMap, visited, pathAt);
-					if (dirAt !== undefined) {
-						for (const visited of walked.visited) recordDeadline(observedMap, visited, dirAt);
-						if (walked.resolved !== undefined) recordDeadline(observedDirMap, walked.resolved, dirAt);
+					if (effPathAt !== undefined)
+						for (const visited of walked.visited) recordDeadline(observedMap, visited, effPathAt);
+					if (effDirAt !== undefined) {
+						for (const visited of walked.visited) recordDeadline(observedMap, visited, effDirAt);
+						if (walked.resolved !== undefined) recordDeadline(observedDirMap, walked.resolved, effDirAt);
 					}
 					return true;
 				};
@@ -9090,7 +9101,7 @@ async function createWorkspaceTransactionDriver(
 					checkedInputs = true;
 				}
 				for (const [obs, obsAt] of observedMap) {
-					if (!cp.fenced) {
+					if (readOnly || !cp.fenced) {
 						if (!expandTargetWithAliases(obs, obsAt, pathDeadlines, bothSnapshots))
 							return incomplete(`overlapping_workspace_input:${obs}`);
 						checkedInputs = true;
@@ -9112,8 +9123,9 @@ async function createWorkspaceTransactionDriver(
 					}
 				}
 				for (const [dir, dirAt] of observedDirMap) {
-					if (!cp.fenced || changedDirs.has(dir)) {
+					if (readOnly || !cp.fenced || changedDirs.has(dir)) {
 						if (
+							!readOnly &&
 							!cp.fenced &&
 							before.entries.get(dir)?.kind !== "directory" &&
 							after.entries.get(dir)?.kind !== "directory"
@@ -9135,17 +9147,21 @@ async function createWorkspaceTransactionDriver(
 			for (const dir of ownDirs) recordDeadline(directoryDeadlines, dir, capturedAt);
 		}
 		if (pathDeadlines.size > 0 || directoryDeadlines.size > 0) {
+			let maxDeadline = -Infinity;
+			for (const d of pathDeadlines.values()) if (d > maxDeadline) maxDeadline = d;
+			for (const d of directoryDeadlines.values()) if (d > maxDeadline) maxDeadline = d;
 			const resolveWorkspaceWrites = (
 				foreignWrites: readonly (WorkspaceWriteRecord & { readonly at: number })[],
 			): boolean => {
-				if (!foreignWrites.length) return false;
+				const activeForeign = foreignWrites.filter((write) => write.at <= maxDeadline + 1);
+				if (!activeForeign.length) return false;
 				const combinedNamingState =
-					foreignWrites.some((write) => write.naming !== undefined) ||
+					activeForeign.some((write) => write.naming !== undefined) ||
 					owned.writes.some((write) => write.naming === "rename")
-						? collectIntervalNamingMutations([...owned.writes, ...foreignWrites], owned.writes)
+						? collectIntervalNamingMutations([...owned.writes, ...activeForeign], owned.writes)
 						: ownNamingState;
 				if (combinedNamingState.unprovable) return true;
-				for (const write of foreignWrites) {
+				for (const write of activeForeign) {
 					for (const op of write.operands) {
 						const walked = walkBothEndpoints(op.path, op.followFinal, combinedNamingState);
 						if (walked.unprovable) return true;
@@ -9163,7 +9179,7 @@ async function createWorkspaceTransactionDriver(
 			};
 			if (
 				await owned.interfered({
-					from: cp.startedAt,
+					from: readOnly ? readOnly.fromAt : cp.startedAt,
 					pathDeadlines,
 					directoryDeadlines,
 					resolveWorkspaceWrites,
@@ -9334,106 +9350,38 @@ async function createWorkspaceTransactionDriver(
 		if (!owned) return { complete: false, reason: "overlapping_workspace_transaction", before: cp.beforeView };
 		// Read-only child intervals prove inputs directly from the shared ledger checkpoint with zero workspace scans.
 		if (owned.writes.length === 0) {
-			const tryReadOnly = async (candidate: LedgerEpoch, fromAt: number, minDeadline = -Infinity): Promise<boolean> => {
-				if (owned.observed.size === 0) return true;
-				if (candidate.fenced && owned.hasForeignWriters && !owned.hasForeignWriters(fromAt, Math.max(owned.endedAt, minDeadline)))
-					return true;
-				const before = candidate.snapshot;
-				const pathDeadlines = new Map<string, number>();
-				const directoryDeadlines = new Map<string, number>();
-				for (const [raw, access] of owned.observed) {
-					const recordWalk = (followFinal: boolean, pathAt?: number, dirAt?: number): boolean => {
-						const walked = walkEndpoint(before, raw, followFinal);
-						if (walked.unprovable) return false;
-						const effPathAt = pathAt !== undefined ? Math.max(pathAt, minDeadline) : undefined;
-						const effDirAt = dirAt !== undefined ? Math.max(dirAt, minDeadline) : undefined;
-						if (effPathAt !== undefined) {
-							for (const visited of walked.visited)
-								if (!expandTargetWithAliases(visited, effPathAt, pathDeadlines, [before])) return false;
-						}
-						if (effDirAt !== undefined) {
-							for (const visited of walked.visited)
-								if (!expandTargetWithAliases(visited, effDirAt, pathDeadlines, [before])) return false;
-							if (walked.resolved !== undefined) {
-								if (!expandTargetWithAliases(walked.resolved, effDirAt, pathDeadlines, [before])) return false;
-								recordDeadline(directoryDeadlines, walked.resolved, effDirAt);
-							}
-						}
-						return true;
-					};
-					if ((access.followAt !== undefined || access.dirFollowAt !== undefined) &&
-						!recordWalk(true, access.followAt, access.dirFollowAt)) return false;
-					if ((access.noFollowAt !== undefined || access.dirNoFollowAt !== undefined) &&
-						!recordWalk(false, access.noFollowAt, access.dirNoFollowAt)) return false;
-				}
-				if (!pathDeadlines.size && !directoryDeadlines.size) return true;
-				let maxDeadline = -Infinity;
-				for (const d of pathDeadlines.values()) if (d > maxDeadline) maxDeadline = d;
-				for (const d of directoryDeadlines.values()) if (d > maxDeadline) maxDeadline = d;
-				const interfered = await owned.interfered({
-					from: fromAt,
-					pathDeadlines,
-					directoryDeadlines,
-					resolveWorkspaceWrites: (foreignWrites) => {
-						if (!foreignWrites.length) return false;
-						const namingPrefixes = new Set<string>();
-						for (const write of foreignWrites) {
-							if (!write.naming || write.at > maxDeadline + 1) continue;
-							if (write.externalPeer) return true;
-							for (const op of write.operands) {
-								const walked = walkEndpoint(before, op.path, op.followFinal);
-								if (walked.unprovable || walked.resolved === undefined) return true;
-								const rel = walked.resolved;
-								if (write.naming === "symlink" || write.naming === "rename") {
-									namingPrefixes.add(rel);
-									const prefix = rel ? `${rel}/` : "";
-									for (const [k, d] of pathDeadlines) {
-										if (write.at <= d + 1 && (!prefix || k === rel || k.startsWith(prefix))) return true;
-									}
-									for (const [k, d] of directoryDeadlines) {
-										if (write.at <= d + 1 && (!prefix || k === rel || k.startsWith(prefix))) return true;
-									}
-								} else if (pathDeadlines.has(rel)) {
-									return true;
-								}
-							}
-						}
-						for (const write of foreignWrites) {
-							if (write.at > maxDeadline + 1) continue;
-							for (const op of write.operands) {
-								const walked = walkEndpoint(before, op.path, op.followFinal);
-								if (walked.unprovable || walked.resolved === undefined) return true;
-								if (namingPrefixes.size > 0 && walked.traversed.some((c) => namingPrefixes.has(c))) return true;
-								const rel = walked.resolved;
-								const pd = pathDeadlines.get(rel);
-								if (pd !== undefined && write.at <= pd + 1) return true;
-								if (directoryDeadlines.size && rel !== "") {
-									const dd = directoryDeadlines.get(parentRel(rel));
-									if (dd !== undefined && write.at <= dd + 1) return true;
-								}
-							}
-						}
-						return false;
-					},
-				});
-				return !interfered;
+			const emptyTransitions: SettledAfter["transitions"] = {
+				paths: [],
+				directories: new Set<string>(),
+				symlinks: new Set<string>(),
+				changed: [],
 			};
-			const ok = (candidate: LedgerEpoch) =>
-				detachChildDelta(candidate, candidate.snapshot, owned, {
-					complete: true,
-					before: candidate.beforeView,
-					effects: diffWorkspaceStructures(candidate.snapshot, candidate.snapshot, [], projection, []),
-				}, signal);
-			if (await tryReadOnly(cp, cp.startedAt)) return ok(cp);
+			const tryEpoch = (candidate: LedgerEpoch, fromAt: number, minDeadline = -Infinity) =>
+				attributeInterval(
+					capture,
+					candidate,
+					{
+						after: candidate.snapshot,
+						versions: candidate.versions,
+						fenced: candidate.fenced,
+						finishStartedAt: candidate.finishStartedAt,
+						capturedAt: candidate.capturedAt,
+						transitions: emptyTransitions,
+					},
+					false,
+					owned,
+					false,
+					false,
+					signal,
+					{ fromAt, minDeadline },
+				);
+			const fromCp = await tryEpoch(cp, cp.startedAt);
+			if (fromCp.complete) return detachChildDelta(cp, cp.snapshot, owned, fromCp, signal);
 			const latest = capture.latest;
-			if (
-				latest &&
-				latest !== cp &&
-				latest.fenced &&
-				owned.startedAt !== undefined &&
-				(await tryReadOnly(latest, Math.min(owned.startedAt, latest.startedAt), latest.startedAt))
-			)
-				return ok(latest);
+			if (latest && latest !== cp && latest.fenced && owned.startedAt !== undefined) {
+				const fromLatest = await tryEpoch(latest, Math.min(owned.startedAt, latest.startedAt), latest.startedAt);
+				if (fromLatest.complete) return detachChildDelta(latest, latest.snapshot, owned, fromLatest, signal);
+			}
 			return { complete: false, reason: "overlapping_workspace_input", before: cp.beforeView };
 		}
 		// Writing child: coalesce concurrent exits onto one shared incremental ledger advance, then detach owned pre-images.
@@ -9814,6 +9762,117 @@ function createObjectPinScope(leases: LeaseScope) {
 				: undefined,
 	};
 }
+/** Shared incremental structure merge-projection for ThinkFS (primary) and OverlayFS (symmetric fallback). */
+function projectIncrementalOverlayStructure(
+	sandboxRoot: string,
+	{ baseline, device, preserveHardlinks }: { readonly baseline: WorkspaceStructureSnapshot; readonly device: string; readonly preserveHardlinks: boolean },
+	allowExternalLinks: boolean,
+	pollDelta: (ctx: ReturnType<typeof createProjectedStructureBase>) => Promise<
+		| { readonly kind: "reuse"; readonly snapshot: WorkspaceStructureSnapshot }
+		| {
+				readonly kind: "project";
+				readonly base: ReturnType<ReturnType<typeof createProjectedStructureBase>["getProjectedBase"]>;
+				readonly startEntries: ReadonlyMap<string, WorkspaceStructureEntry>;
+				readonly startListings: ReadonlyMap<string, ReadonlySet<string>>;
+				readonly refresh: ReadonlySet<string>;
+				readonly reuseEntry?: (resource: string) => { readonly entry: WorkspaceStructureEntry | undefined; readonly listing: ReadonlySet<string> | undefined } | undefined;
+				readonly fullPrune: boolean;
+				readonly priorListings?: ReadonlyMap<string, ReadonlySet<string>>;
+				readonly hasDeletionsHint: boolean;
+				readonly onComplete: (result: {
+					readonly snapshot: WorkspaceStructureSnapshot;
+					readonly listings: ReadonlyMap<string, ReadonlySet<string>>;
+					readonly hasDeletions: boolean;
+					readonly newlyTouched: ReadonlySet<string>;
+				}) => void;
+		  }
+	>,
+) {
+	const projected = createProjectedStructureBase(sandboxRoot, baseline, device, allowExternalLinks);
+	return async (): Promise<WorkspaceStructureSnapshot> => {
+		const polled = await pollDelta(projected);
+		if (polled.kind === "reuse") return polled.snapshot;
+		const { base, startEntries, startListings, refresh, reuseEntry, fullPrune, priorListings, hasDeletionsHint, onComplete } = polled;
+		const entries = LayeredMap.fork(startEntries);
+		const listings = LayeredMap.fork(startListings);
+		const aliases = createAliasImpactTracker();
+		const removedDirs = new Set<string>();
+		const newlyTouched = new Set<string>();
+		let anyDirDeleted = false;
+		await mapFilesystem([...refresh], async (resource) => {
+			newlyTouched.add(resource);
+			const prior = entries.get(resource);
+			const prevListing = (priorListings ?? listings).get(resource);
+			const reused = reuseEntry?.(resource);
+			let entry: WorkspaceStructureEntry | undefined;
+			let curListing: ReadonlySet<string> | undefined;
+			if (reused) {
+				entry = reused.entry;
+				curListing = reused.listing;
+				if (curListing) listings.set(resource, curListing);
+				else listings.delete(resource);
+			} else {
+				const captured = await captureSandboxResource(sandboxRoot, resource);
+				entry = captured.entry;
+				if (entry?.kind === "directory") {
+					curListing = new Set(captured.captured?.entries?.map((child) => child.name));
+					listings.set(resource, curListing);
+				} else {
+					listings.delete(resource);
+				}
+			}
+			if (!entry) {
+				anyDirDeleted = true;
+				if (prior?.kind === "directory") removedDirs.add(resource);
+			} else if (prior?.kind === "directory" && entry.kind !== "directory") {
+				anyDirDeleted = true;
+				removedDirs.add(resource);
+			} else if (prior?.kind === "directory" && entry.kind === "directory" && prior.entriesDigest !== entry.entriesDigest) {
+				if (prevListing && curListing) {
+					for (const prevName of prevListing) {
+						if (!curListing.has(prevName)) {
+							anyDirDeleted = true;
+							if (!fullPrune) {
+								const childPath = resource ? path.join(resource, prevName) : prevName;
+								assertLowerHardlinkPreserved(preserveHardlinks, childPath, baseline.entries.get(childPath));
+								newlyTouched.add(childPath);
+								const childEntry = entries.get(childPath);
+								if (childEntry?.kind === "directory") removedDirs.add(childPath);
+								else if (childEntry) {
+									aliases.record(childEntry);
+									entries.delete(childPath);
+									listings.delete(childPath);
+								}
+							}
+						}
+					}
+				} else if (fullPrune || hasDeletionsHint) {
+					anyDirDeleted = true;
+					removedDirs.add(resource);
+				}
+			}
+			aliases.record(prior);
+			aliases.record(entry);
+			if (entry) entries.set(resource, entry);
+			else entries.delete(resource);
+		});
+		let hasDeletions = false;
+		if (fullPrune ? (anyDirDeleted || hasDeletionsHint) : removedDirs.size > 0) {
+			hasDeletions = pruneMissingDirectoryEntries(
+				entries, listings, baseline, preserveHardlinks, aliases.record,
+				fullPrune ? undefined : [...removedDirs].map((dir) => (dir ? `${dir}${path.sep}` : "")),
+				(name) => {
+					newlyTouched.add(name);
+					listings.delete(name);
+				},
+			);
+		}
+		await refreshTouchedSiblingAliases(sandboxRoot, entries, refresh, aliases.touchedObjects, (name) => newlyTouched.add(name));
+		const snapshot = finalizeStructureSnapshot(sandboxRoot, entries, base.complete, aliases.affected, allowExternalLinks);
+		onComplete({ snapshot, listings: listings.compact(), hasDeletions, newlyTouched });
+		return snapshot;
+	};
+}
 function createOverlayStructureCapture(
 	sandboxRoot: string,
 	{ baseline, device, upperRoot, preserveHardlinks = true }: NonNullable<SandboxWorkspaceObservation["overlay"]>,
@@ -9833,58 +9892,34 @@ function createOverlayStructureCapture(
 		},
 		versions,
 	);
-	let previous:
-		| {
-				readonly upper: WorkspaceStructureSnapshot;
-				readonly merged: WorkspaceStructureSnapshot;
-				readonly listings: ReadonlyMap<string, ReadonlySet<string>>;
-				readonly hasDeletions: boolean;
-		  }
-		| undefined;
-	const { baselineSameDevice, getProjectedBase } = createProjectedStructureBase(
-		sandboxRoot,
-		baseline,
-		device,
-		allowExternalLinks,
-	);
-	const sameObserved = (
-		left: FilesystemObservationEvidence | undefined,
-		right: FilesystemObservationEvidence | undefined,
-	) =>
-		left === right ||
-		(left !== undefined &&
-			right !== undefined &&
-			FILESYSTEM_OBSERVATION_FIELDS.every((field) => left[field] === right[field]));
-	return async (): Promise<WorkspaceStructureSnapshot> => {
+	let previous: {
+		readonly upper: WorkspaceStructureSnapshot;
+		readonly merged: WorkspaceStructureSnapshot;
+		readonly listings: ReadonlyMap<string, ReadonlySet<string>>;
+		readonly hasDeletions: boolean;
+	} | undefined;
+	const sameObserved = (a: FilesystemObservationEvidence | undefined, b: FilesystemObservationEvidence | undefined) =>
+		a === b || (a !== undefined && b !== undefined && FILESYSTEM_OBSERVATION_FIELDS.every((f) => a[f] === b[f]));
+	return projectIncrementalOverlayStructure(sandboxRoot, { baseline, device, preserveHardlinks }, allowExternalLinks, async ({ baselineSameDevice, getProjectedBase }) => {
 		const retained = previous;
 		const upper = await capture.capture();
-		if (retained?.upper === upper) return retained.merged;
+		if (retained?.upper === upper) return { kind: "reuse", snapshot: retained.merged };
 		if (!upper.complete) throw new Error("OverlayFS structure frontier is incomplete");
 		if (baselineSameDevice && upper.entries.size === 1 && upper.entries.has("")) {
 			const { captured, entry: rootEntry } = await captureSandboxResource(sandboxRoot, "");
 			const baseRoot = baseline.entries.get("");
 			if (
-				rootEntry &&
-				baseRoot &&
-				sameStructureEntry(rootEntry, baseRoot, "change") &&
-				sameStructureEntry(rootEntry, baseRoot, "semantic") &&
-				sameObserved(
-					rootEntry.kind === "directory" ? rootEntry.observed : undefined,
-					baseRoot.kind === "directory" ? baseRoot.observed : undefined,
-				)
+				rootEntry && baseRoot &&
+				sameStructureEntry(rootEntry, baseRoot, "change") && sameStructureEntry(rootEntry, baseRoot, "semantic") &&
+				sameObserved(rootEntry.kind === "directory" ? rootEntry.observed : undefined, baseRoot.kind === "directory" ? baseRoot.observed : undefined)
 			) {
-				const listings = new Map<string, ReadonlySet<string>>([
-					["", new Set(captured?.entries?.map((child) => child.name))],
-				]);
-				previous = { upper, merged: baseline, listings, hasDeletions: false };
-				return baseline;
+				previous = { upper, merged: baseline, listings: new Map([["", new Set(captured?.entries?.map((c) => c.name))]]), hasDeletions: false };
+				return { kind: "reuse", snapshot: baseline };
 			}
 		}
 		const base = getProjectedBase();
-		const entries = LayeredMap.fork(base.entries);
 		const refresh = new Set<string>();
 		const dirty = new Set<string>();
-		const listings = new Map<string, ReadonlySet<string>>();
 		for (const [resource, entry] of upper.entries) {
 			assertLowerHardlinkPreserved(preserveHardlinks, resource, baseline.entries.get(resource));
 			for (const name of workspaceAncestors(resource)) {
@@ -9892,49 +9927,21 @@ function createOverlayStructureCapture(
 				if (retained?.upper.entries.get(resource) !== entry) dirty.add(name);
 			}
 		}
-		let dirListingsChanged = Boolean(retained?.hasDeletions);
-		const aliases = createAliasImpactTracker();
-		await mapFilesystem([...refresh], async (resource) => {
-			const prior = entries.get(resource);
-			let entry: WorkspaceStructureEntry | undefined;
-			let curListing: ReadonlySet<string> | undefined;
-			if (retained && !dirty.has(resource)) {
-				entry = retained.merged.entries.get(resource);
-				curListing = retained.listings.get(resource);
-				if (curListing) listings.set(resource, curListing);
-			} else {
-				const captured = await captureSandboxResource(sandboxRoot, resource);
-				entry = captured.entry;
-				curListing = new Set(captured.captured?.entries?.map((child) => child.name));
-				listings.set(resource, curListing);
-			}
-			aliases.record(prior);
-			aliases.record(entry);
-			if (
-				!dirListingsChanged &&
-				(!entry ||
-					(prior?.kind === "directory" &&
-						(entry.kind !== "directory" ||
-							(prior.entriesDigest !== entry.entriesDigest &&
-								(() => {
-									const prevListing = retained?.listings.get(resource);
-									if (!prevListing || !curListing) return true;
-									for (const prevName of prevListing) if (!curListing.has(prevName)) return true;
-									return false;
-								})()))))
-			)
-				dirListingsChanged = true;
-			if (entry) entries.set(resource, entry);
-			else entries.delete(resource);
-		});
-		const hasDeletions = dirListingsChanged
-			? pruneMissingDirectoryEntries(entries, listings, baseline, preserveHardlinks, aliases.record)
-			: false;
-		await refreshTouchedSiblingAliases(sandboxRoot, entries, refresh, aliases.touchedObjects);
-		const merged = finalizeStructureSnapshot(sandboxRoot, entries, base.complete, aliases.affected, allowExternalLinks);
-		previous = { upper, merged, listings, hasDeletions };
-		return merged;
-	};
+		return {
+			kind: "project",
+			base,
+			startEntries: base.entries,
+			startListings: new Map(),
+			refresh,
+			reuseEntry: retained ? (resource) => (!dirty.has(resource) ? { entry: retained.merged.entries.get(resource), listing: retained.listings.get(resource) } : undefined) : undefined,
+			fullPrune: true,
+			priorListings: retained?.listings,
+			hasDeletionsHint: Boolean(retained?.hasDeletions),
+			onComplete: ({ snapshot, listings, hasDeletions }) => {
+				previous = { upper, merged: snapshot, listings, hasDeletions };
+			},
+		};
+	});
 }
 /** Capture only incremental ThinkFS-journaled changes on a mounted FUSE worktree without rescanning unmodified directories. */
 function createThinkfsStructureCapture(
@@ -9945,119 +9952,54 @@ function createThinkfsStructureCapture(
 	getBaselineIndex?: () => ThinkfsJournalBaselineIndex | undefined,
 	allowExternalLinks = false,
 ) {
-	const { baselineSameDevice, getProjectedBase } = createProjectedStructureBase(
-		sandboxRoot,
-		baseline,
-		device,
-		allowExternalLinks,
-	);
 	const tracker = createDeltaTracker();
 	let epoch = 0;
 	const firstTouchedEpoch = new Map<string, number>();
-	let previous:
-		| {
-				readonly snapshot: WorkspaceStructureSnapshot;
-				readonly listings: ReadonlyMap<string, ReadonlySet<string>>;
-		  }
-		| undefined;
-	return async (): Promise<WorkspaceStructureSnapshot> => {
+	let previous: { readonly snapshot: WorkspaceStructureSnapshot; readonly listings: ReadonlyMap<string, ReadonlySet<string>> } | undefined;
+	return projectIncrementalOverlayStructure(sandboxRoot, { baseline, device, preserveHardlinks }, allowExternalLinks, async ({ baselineSameDevice, getProjectedBase }) => {
 		const batch = await tracker.poll(getBaselineIndex?.(), versions);
 		const { delta } = batch;
 		if (delta.kind === "unchanged") {
 			if (!previous) throw new Error("unchanged ThinkFS batch without a committed snapshot");
 			batch.commit();
-			return previous.snapshot;
+			return { kind: "reuse", snapshot: previous.snapshot };
 		}
 		const base = getProjectedBase();
 		const isFull = delta.kind === "full";
-		const rawPaths = isFull ? delta.changes.map((item) => item.path) : delta.paths;
-		const filteredPaths = rawPaths.filter((item) => !item || !isSnapshotExcluded(slash(item)));
+		const filteredPaths = (isFull ? delta.changes.map((item) => item.path) : delta.paths).filter((item) => !item || !isSnapshotExcluded(slash(item)));
 		if (!isFull && filteredPaths.length === 0 && !delta.hasDeletions && previous) {
 			batch.commit();
-			return previous.snapshot;
+			return { kind: "reuse", snapshot: previous.snapshot };
 		}
 		if (isFull && filteredPaths.length === 0) {
-			const snapshot = baselineSameDevice
-				? baseline
-				: Object.freeze({ root: sandboxRoot, entries: base.entries, complete: base.complete });
+			const snapshot = baselineSameDevice ? baseline : Object.freeze({ root: sandboxRoot, entries: base.entries, complete: base.complete });
 			previous = { snapshot, listings: new Map() };
 			batch.commit();
-			return snapshot;
+			return { kind: "reuse", snapshot };
 		}
-		const entries = LayeredMap.fork(!isFull && previous ? previous.snapshot.entries : base.entries);
-		const listings = LayeredMap.fork(!isFull && previous ? previous.listings : new Map<string, ReadonlySet<string>>());
 		const refresh = new Set<string>();
-		const aliases = createAliasImpactTracker();
-		const removedDirs = new Set<string>();
-		const newlyTouched = new Set<string>();
-		// The poll is provisional. Only a complete projection advances the cursor and its parent snapshot.
 		for (const item of filteredPaths) {
 			const rel = item ? path.normalize(item) : "";
 			assertLowerHardlinkPreserved(preserveHardlinks, rel, baseline.entries.get(rel));
 			for (const name of workspaceAncestors(rel)) refresh.add(name);
 		}
-		await mapFilesystem([...refresh], async (resource) => {
-			newlyTouched.add(resource);
-			const prior = entries.get(resource);
-			const prevListing = listings.get(resource);
-			const { captured, entry } = await captureSandboxResource(sandboxRoot, resource);
-			if (entry?.kind === "directory") {
-				const curListing = new Set(captured?.entries?.map((child) => child.name));
-				listings.set(resource, curListing);
-				if (!isFull && prior?.kind === "directory" && prior.entriesDigest !== entry.entriesDigest) {
-					if (prevListing) {
-						for (const prevName of prevListing) {
-							if (!curListing.has(prevName)) {
-								const childPath = resource ? path.join(resource, prevName) : prevName;
-								assertLowerHardlinkPreserved(preserveHardlinks, childPath, baseline.entries.get(childPath));
-								newlyTouched.add(childPath);
-								const childEntry = entries.get(childPath);
-								if (childEntry?.kind === "directory") removedDirs.add(childPath);
-								else if (childEntry) {
-									aliases.record(childEntry);
-									entries.delete(childPath);
-									listings.delete(childPath);
-								}
-							}
-						}
-					} else if (delta.hasDeletions) {
-						removedDirs.add(resource);
-					}
-				}
-			} else {
-				listings.delete(resource);
-				if (prior?.kind === "directory") removedDirs.add(resource);
-			}
-			aliases.record(prior);
-			aliases.record(entry);
-			if (entry) entries.set(resource, entry);
-			else entries.delete(resource);
-		});
-		if (isFull || removedDirs.size > 0) {
-			pruneMissingDirectoryEntries(
-				entries,
-				listings,
-				baseline,
-				preserveHardlinks,
-				aliases.record,
-				isFull ? undefined : [...removedDirs].map((dir) => (dir ? `${dir}${path.sep}` : "")),
-				(name) => {
-					newlyTouched.add(name);
-					listings.delete(name);
-				},
-			);
-		}
-		await refreshTouchedSiblingAliases(sandboxRoot, entries, refresh, aliases.touchedObjects, (name) => newlyTouched.add(name));
-		const snapshot = finalizeStructureSnapshot(sandboxRoot, entries, base.complete, aliases.affected, allowExternalLinks);
-		const nextEpoch = ++epoch;
-		for (const name of newlyTouched) {
-			if (!firstTouchedEpoch.has(name)) firstTouchedEpoch.set(name, nextEpoch);
-		}
-		thinkfsSnapshotTouched.set(snapshot.entries, { firstTouchedEpoch, epoch: nextEpoch });
-		previous = { snapshot, listings: listings.compact() };
-		batch.commit();
-		return snapshot;
-	};
+		return {
+			kind: "project",
+			base,
+			startEntries: !isFull && previous ? previous.snapshot.entries : base.entries,
+			startListings: !isFull && previous ? previous.listings : new Map(),
+			refresh,
+			fullPrune: isFull,
+			hasDeletionsHint: isFull || Boolean(!isFull && delta.hasDeletions),
+			onComplete: ({ snapshot, listings, newlyTouched }) => {
+				const nextEpoch = ++epoch;
+				for (const name of newlyTouched) if (!firstTouchedEpoch.has(name)) firstTouchedEpoch.set(name, nextEpoch);
+				thinkfsSnapshotTouched.set(snapshot.entries, { firstTouchedEpoch, epoch: nextEpoch });
+				previous = { snapshot, listings };
+				batch.commit();
+			},
+		};
+	});
 }
 async function assertCommitTarget(
 	change: SandboxWorkspaceChange,

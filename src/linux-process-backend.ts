@@ -73,6 +73,8 @@ import {
 	sharedWalk,
 } from "./filesystem-evidence.ts";
 import type {
+	CapturedBindingNode,
+	CapturedPathProof,
 	HeldExecClock,
 	HeldExecDecision,
 	HeldExecProcess,
@@ -889,19 +891,24 @@ function processComputation(input: ProcessComputationInput, publication: AbortSi
 		onUnadoptable: input.onUnadoptable,
 		metrics: emptyWorldReuseMetrics() as MutableLinuxProcessReuseMetrics,
 		topLevelEvidence: undefined as DynamicDependencyCertificate | undefined,
-		sealedHostProof: undefined as
-			| {
-					readonly proof: ReturnType<typeof executionDomainProof>;
-					readonly validate: () => boolean;
-					readonly tree: EvidenceNode;
-					readonly nodeIds: ReadonlySet<Sha256Digest>;
-			  }
-			| undefined,
+		sealedProof: undefined as SealedSessionProof | undefined,
 		replayedCommands: new Set<string>(),
 		invalidateReplayedCommand: undefined as ((reason: string) => void) | undefined,
 	};
 	return session;
 }
+interface SealedProofSegment {
+	readonly proof: ReturnType<typeof executionDomainProof>;
+	readonly validate: () => boolean;
+	readonly tree: EvidenceNode;
+	readonly nodeIds: ReadonlySet<Sha256Digest>;
+}
+type SealedSessionProof = readonly SealedProofSegment[];
+const makeSealedSegment = (
+	proof: ReturnType<typeof executionDomainProof>,
+	validate: () => boolean,
+	tree: EvidenceNode,
+): SealedProofSegment => ({ proof, validate, tree, nodeIds: new Set(collectEvidenceNodes(tree).map((node) => node.id)) });
 type ProcessComputation = ReturnType<typeof processComputation>;
 function mountsChanged(session: ProcessComputation) {
 	const paths: string[] = [];
@@ -2672,18 +2679,15 @@ export class LinuxProcessReuseBackend {
 			const evidence = session.topLevelEvidence;
 			if (!evidence) return admissionFailure("indeterminate", "process_evidence_missing");
 			if (mountsChanged(session)) return admissionFailure("stale", "source_mount_policy_changed");
-			const sealedHost =
-				session.sealedHostProof && !session.sealedHostProof.proof.reason && session.sealedHostProof.validate()
-					? session.sealedHostProof
-					: undefined;
-			if (!sealedHost) session.sealedHostProof = undefined;
-			const targetTree = sealedHost
+			const activeSealed = (session.sealedProof ?? []).filter((seg) => !seg.proof.reason && seg.validate());
+			session.sealedProof = activeSealed.length ? activeSealed : undefined;
+			const targetTree = activeSealed.length
 				? partitionEvidenceTree(evidence.tree, {
-						classifySubtree: (node) => (sealedHost.nodeIds.has(node.id) ? "drop" : undefined),
-						classifyLeaf: (dep) => (evidenceTreeHasLeaf(sealedHost.tree, dep) ? "rest" : "left"),
+						classifySubtree: (node) => (activeSealed.some((seg) => seg.nodeIds.has(node.id)) ? "drop" : undefined),
+						classifyLeaf: (dep) => (activeSealed.some((seg) => evidenceTreeHasLeaf(seg.tree, dep)) ? "rest" : "left"),
 					}).left
 				: evidence.tree;
-			const targetCert: DynamicDependencyCertificate = sealedHost
+			const targetCert: DynamicDependencyCertificate = activeSealed.length
 				? { complete: evidence.complete, ...(targetTree ? { tree: targetTree } : {}), taints: evidence.taints }
 				: evidence;
 			const rootWatch = this.watchRoot(ready.collector, session.sourceRoot);
@@ -2716,12 +2720,14 @@ export class LinuxProcessReuseBackend {
 							trustCapturedChains: true,
 						})
 					: () => !proof.reason;
-				const validate = sealedHost ? () => sealedHost.validate() && residualValidate() : residualValidate;
+				const validate = activeSealed.length
+					? () => activeSealed.every((seg) => seg.validate()) && residualValidate()
+					: residualValidate;
 				if (!validate())
 					return admissionFailure(
 						"stale",
 						"process_inputs_changed_during_admission",
-						sealedHost?.proof.reason || proof.reason,
+						activeSealed.find((seg) => seg.proof.reason)?.proof.reason || proof.reason,
 						metrics,
 					);
 				admission = { proof, validate };
@@ -2752,7 +2758,7 @@ export class LinuxProcessReuseBackend {
 				this.untrackReplayedCommandConsumer(session);
 				session.invalidateReplayedCommand = undefined;
 				session.onUnadoptable = undefined;
-				session.sealedHostProof = undefined;
+				session.sealedProof = undefined;
 				controller.abort();
 				withdraw();
 				try {
@@ -4840,7 +4846,7 @@ export class LinuxProcessReuseBackend {
 					evidence, evidence.complete && session.task.incompleteReasons.size === 0,
 				);
 				session.task.topLevelEvidence = dependencyCertificate;
-				session.task.sealedHostProof = dependencyCertificate.complete ? evidence.sealedHostProof : undefined;
+				session.task.sealedProof = dependencyCertificate.complete ? evidence.sealedProof : undefined;
 				if (pendingOutlet && session.sealing.executions === 1) {
 					const input = replayableInput(session.producer, pendingOutlet.prototype, dependencyCertificate,
 						pendingOutlet.observation, pendingOutlet.observedProcessMs, pendingOutlet.exit);
@@ -6559,12 +6565,7 @@ function finalizeCapturedDependencies(
 	extra?: {
 		readonly sortTaints?: boolean;
 		readonly validateProof?: () => boolean;
-		readonly sealedHostProof?: {
-			readonly proof: ReturnType<typeof executionDomainProof>;
-			readonly validate: () => boolean;
-			readonly tree: EvidenceNode;
-			readonly nodeIds: ReadonlySet<Sha256Digest>;
-		};
+		readonly sealedProof?: SealedSessionProof;
 	},
 ) {
 	const finalComplete = complete && incompleteReasons.size === 0;
@@ -6573,7 +6574,7 @@ function finalizeCapturedDependencies(
 		complete: finalComplete, sourceComplete, ...(tree ? { tree } : {}),
 		taints: Object.freeze(taintList), incompleteReasons: [...incompleteReasons],
 		...(finalComplete && extra?.validateProof ? { validateProof: extra.validateProof } : {}),
-		...(extra?.sealedHostProof ? { sealedHostProof: extra.sealedHostProof } : {}),
+		...(extra?.sealedProof ? { sealedProof: extra.sealedProof } : {}),
 	};
 }
 async function captureNativeDependencies(
@@ -6726,12 +6727,7 @@ async function captureDependencies(
 	readonly taints: readonly ProvenanceTaint[];
 	readonly incompleteReasons: string[];
 	readonly validateProof?: () => boolean;
-	readonly sealedHostProof?: {
-		readonly proof: ReturnType<typeof executionDomainProof>;
-		readonly validate: () => boolean;
-		readonly tree: EvidenceNode;
-		readonly nodeIds: ReadonlySet<Sha256Digest>;
-	};
+	readonly sealedProof?: SealedSessionProof;
 }> {
 	if (env.kind === "native") return captureNativeDependencies(env, observations, runs);
 	const { session, beforeView, effects, external, privateExit, resolvedTargets, continuity } = env;
@@ -7630,23 +7626,18 @@ async function captureDependencies(
 	}
 	const localAllDeps: DynamicDependency[] = [];
 	const localHostDeps: DynamicDependency[] = [];
+	const localWorkspaceDeps: DynamicDependency[] = [];
 	for (const [id, dep] of dependencies) {
 		if (!dep) continue;
 		localAllDeps.push(dep);
 		if (hostBacked.has(id)) localHostDeps.push(dep);
+		else localWorkspaceDeps.push(dep);
 	}
 	let finalTree = createEvidenceTree(localAllDeps);
 	finalTree = mergeInto(finalTree, inheritedHostTree, "dependency_changed_during_execution:host");
 	finalTree = mergeInto(finalTree, inheritedWorkspaceTree, "dependency_changed_during_execution:workspace");
 	const sealedHostTree = mergeInto(createEvidenceTree(localHostDeps), inheritedHostTree, "dependency_changed_during_execution:host_proof");
-	let sealedHostProof:
-		| {
-				readonly proof: ReturnType<typeof executionDomainProof>;
-				readonly validate: () => boolean;
-				readonly tree: EvidenceNode;
-				readonly nodeIds: ReadonlySet<Sha256Digest>;
-		  }
-		| undefined;
+	const sealedSegments: SealedProofSegment[] = [];
 	if (sealedHostTree) {
 		const hostProofView = session.hostProof.at(captureSince);
 		const hostValidate = hostProofView.seal(iterateEvidenceLeaves(sealedHostTree), (target) => target, undefined, hostFacts.capturedProofs, false, {
@@ -7657,16 +7648,195 @@ async function captureDependencies(
 			add(undefined, `mutable:host_discontinuity:${hostProofView.reason || "observer_discontinuity"}`);
 			sourceComplete = false;
 		} else if (continuity.sessionSeal) {
-			sealedHostProof = {
-				proof: hostProofView,
-				validate: hostValidate,
-				tree: sealedHostTree,
-				nodeIds: new Set(collectEvidenceNodes(sealedHostTree).map((node) => node.id)),
-			};
+			sealedSegments.push(makeSealedSegment(hostProofView, hostValidate, sealedHostTree));
 		}
 	}
-	return finalizeCapturedDependencies(finalTree, taints, incompleteReasons, complete, sourceComplete, { sealedHostProof });
+	const liveOriginal = session.workspace.liveOriginal;
+	if (
+		continuity.sessionSeal === true &&
+		session.sealing.executions === 1 &&
+		sourceComplete &&
+		liveOriginal &&
+		(localWorkspaceDeps.length > 0 || inheritedWorkspaceTree)
+	) {
+		const sourceRootChain = buildDirectAncestorChain(session.sourceRoot, liveOriginal.get(""));
+		if (sourceRootChain) {
+			const checkpointAncestors = new Set<string>();
+			for (const cpPath of checkpointWritten) {
+				for (let cur = path.resolve(cpPath); pathContains(session.sourceRoot, cur); ) {
+					checkpointAncestors.add(cur);
+					if (cur === session.sourceRoot) break;
+					const parent = path.dirname(cur);
+					if (parent === cur) break;
+					cur = parent;
+				}
+			}
+			const hasCheckpointAncestor = (absPath: string): boolean => {
+				if (!checkpointWritten.size) return false;
+				for (let cur = absPath; pathContains(session.sourceRoot, cur); ) {
+					if (checkpointWritten.has(cur)) return true;
+					if (cur === session.sourceRoot) break;
+					const parent = path.dirname(cur);
+					if (parent === cur) break;
+					cur = parent;
+				}
+				return false;
+			};
+			const liveStats = new Map<string, BigIntStats | null>();
+			const readLiveStat = (rel: string, absPath: string): BigIntStats | undefined => {
+				if (liveStats.has(rel)) return liveStats.get(rel) ?? undefined;
+				let st: BigIntStats | null = null;
+				try {
+					st = lstatSync(absPath, { bigint: true });
+				} catch {
+					st = null;
+				}
+				liveStats.set(rel, st);
+				return st ?? undefined;
+			};
+			const dirChains = new Map<string, readonly CapturedBindingNode[] | null>([["", sourceRootChain]]);
+			const getDirChain = (rel: string): readonly CapturedBindingNode[] | undefined => {
+				if (dirChains.has(rel)) return dirChains.get(rel) ?? undefined;
+				const st = liveOriginal.get(rel);
+				const absPath = path.resolve(session.sourceRoot, rel);
+				const live = st ? readLiveStat(rel, absPath) : undefined;
+				if (
+					!st || !live || live.isSymbolicLink() || !live.isDirectory() ||
+					live.dev !== st.dev || live.ino !== st.ino || live.mode !== st.mode || live.uid !== st.uid || live.gid !== st.gid
+				) {
+					dirChains.set(rel, null);
+					return undefined;
+				}
+				const parentRel = path.dirname(rel);
+				const parentChain = getDirChain(parentRel === "." ? "" : parentRel);
+				const chain = parentChain ? [directStatNode(live), ...parentChain] : null;
+				dirChains.set(rel, chain);
+				return chain ?? undefined;
+			};
+			const workspaceProofs = new Map<string, CapturedPathProof>();
+			const sealWorkspaceDep = (dep: DynamicDependency): boolean => {
+				if (dep.kind === "free_port" || dep.kind === "lock" || dep.kind === "symlink") return false;
+				if (!pathContains(session.sourceRoot, dep.path)) return false;
+				const rel = relativeFilesystemPath(session.sourceRoot, dep.path);
+				if (rel === undefined || (rel && hasExcludedSegment(rel, excludedSegments))) return false;
+				const normPath = path.resolve(dep.path);
+				if (hasCheckpointAncestor(normPath)) return false;
+				if (dep.kind === "absence") {
+					if (dep.parentEntriesDigest !== undefined || liveOriginal.has(rel)) return false;
+					let existingRel = "";
+					let firstMissingRel = "";
+					for (const part of rel.split(path.sep)) {
+						const nextRel = existingRel ? path.join(existingRel, part) : part;
+						if (!liveOriginal.has(nextRel)) {
+							firstMissingRel = nextRel;
+							break;
+						}
+						existingRel = nextRel;
+					}
+					if (!firstMissingRel || hasExcludedSegment(firstMissingRel, excludedSegments)) return false;
+					const existingPrefix = existingRel ? path.resolve(session.sourceRoot, existingRel) : session.sourceRoot;
+					const firstMissing = path.resolve(session.sourceRoot, firstMissingRel);
+					if (checkpointAncestors.has(existingPrefix) || checkpointWritten.has(firstMissing)) return false;
+					const chain = getDirChain(existingRel);
+					if (!chain) return false;
+					workspaceProofs.set(normPath, { kind: "absence", existingPrefix, firstMissing, chain });
+					return true;
+				}
+				const st = liveOriginal.get(rel);
+				const live = st ? readLiveStat(rel, normPath) : undefined;
+				if (!st || !live || live.isSymbolicLink()) return false;
+				if (dep.kind === "file") {
+					if (
+						!live.isFile() || live.nlink !== 1n || (dep.aliases && dep.aliases.length > 1) ||
+						!sameFilesystemIdentity(st, live) ||
+						(dep.metadataDigest !== undefined && filesystemMetadataDigest(live) !== dep.metadataDigest)
+					)
+						return false;
+				} else if (dep.kind === "directory") {
+					if (
+						!live.isDirectory() ||
+						(dep.entriesDigest !== undefined
+							? checkpointAncestors.has(normPath) || !sameFilesystemIdentity(st, live)
+							: live.dev !== st.dev || live.ino !== st.ino) ||
+						(dep.metadataDigest !== undefined && filesystemMetadataDigest(live) !== dep.metadataDigest)
+					)
+						return false;
+				} else {
+					if (
+						live.dev !== st.dev || live.ino !== st.ino || (live.isFile() && live.nlink !== 1n) ||
+						filesystemObservationDigest(live, dep.fields) !== dep.digest
+					)
+						return false;
+				}
+				let chain: readonly CapturedBindingNode[] | undefined;
+				if (!rel) chain = sourceRootChain;
+				else if (live.isDirectory()) chain = getDirChain(rel);
+				else {
+					const parentRel = path.dirname(rel);
+					const parentChain = getDirChain(parentRel === "." ? "" : parentRel);
+					if (parentChain) chain = [directStatNode(live), ...parentChain];
+				}
+				if (!chain) return false;
+				workspaceProofs.set(normPath, { kind: "object", chain });
+				return true;
+			};
+			const sealableLocalWs = localWorkspaceDeps.filter(sealWorkspaceDep);
+			const sealedInheritedWs = inheritedWorkspaceTree
+				? partitionEvidenceTree(inheritedWorkspaceTree, {
+						classifySubtree: () => undefined,
+						classifyLeaf: (dep) => (sealWorkspaceDep(dep) ? "left" : "rest"),
+					}).left
+				: undefined;
+			let wsConflict = false;
+			const sealedWorkspaceTree = mergeEvidenceInto(
+				createEvidenceTree(sealableLocalWs),
+				sealedInheritedWs,
+				"dependency_changed_during_execution:ws_proof",
+				() => { wsConflict = true; },
+			);
+			if (sealedWorkspaceTree && !wsConflict) {
+				const wsProofView = session.hostProof.at(captureSince);
+				const wsValidate = wsProofView.seal(
+					iterateEvidenceLeaves(sealedWorkspaceTree),
+					(target) => target,
+					undefined,
+					workspaceProofs,
+					true,
+					{ trustCapturedChains: true },
+				);
+				if (wsValidate()) sealedSegments.push(makeSealedSegment(wsProofView, wsValidate, sealedWorkspaceTree));
+			}
+		}
+	}
+	const sealedProof: SealedSessionProof | undefined = sealedSegments.length ? sealedSegments : undefined;
+	return finalizeCapturedDependencies(finalTree, taints, incompleteReasons, complete, sourceComplete, { sealedProof });
 	});
+}
+function buildDirectAncestorChain(
+	target: string,
+	expectedLeafStat?: BigIntStats,
+): readonly CapturedBindingNode[] | undefined {
+	const chain: CapturedBindingNode[] = [];
+	let cur = path.resolve(target);
+	for (;;) {
+		let st: BigIntStats;
+		try {
+			st = lstatSync(cur, { bigint: true });
+		} catch {
+			return undefined;
+		}
+		if (st.isSymbolicLink()) return undefined;
+		if (
+			chain.length === 0 &&
+			expectedLeafStat &&
+			(st.dev !== expectedLeafStat.dev || st.ino !== expectedLeafStat.ino || st.mode !== expectedLeafStat.mode || st.uid !== expectedLeafStat.uid || st.gid !== expectedLeafStat.gid)
+		)
+			return undefined;
+		chain.push(directStatNode(st));
+		const parent = path.dirname(cur);
+		if (parent === cur) return chain;
+		cur = parent;
+	}
 }
 function sharedCacheValidation(
 	sharedCache: SharedValidationCache,
