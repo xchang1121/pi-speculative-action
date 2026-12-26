@@ -336,22 +336,35 @@ export type WorkspaceTransactionDelta =
 			readonly reason: string;
 			readonly before?: WorkspaceVersionView;
 	  };
+/** Lightweight borrowed handle to an active session transaction checkpoint (O(1), zero workspace scan). */
+export interface WorkspaceTransactionCheckpoint {
+	readonly startedAt: number;
+	readonly before: Pick<WorkspaceVersionView, "entry" | "digest">;
+}
 /**
- * One mutation interval in a workspace. A driver may reject attribution when another interval
- * overlaps, but it must never alter or re-execute the operation itself.
+ * One session-scoped mutation transaction in a workspace. Child intervals borrow checkpoints
+ * and extract independent sub-deltas without opening nested transactions.
  */
 export interface WorkspaceTransactionCapture {
-	/** Borrow a bounded copy of an active interval's original regular-file bytes. */
+	/** Borrow a bounded copy of the session transaction's original regular-file bytes. */
 	readonly readBefore?: (relativePath: string, maxBytes: number) => Promise<Uint8Array | undefined>;
-	/** Inspect an active interval's pre-image entry or content digest without copying large file bodies. */
+	/** Inspect the session transaction's pre-image entry or content digest without copying large file bodies. */
 	readonly before?: Pick<WorkspaceVersionView, "entry" | "digest">;
-	/** An overlapped interval is attributed only by its writer's own account; without one it fails closed. */
+	/** Borrow the current immutable workspace checkpoint without scanning the workspace. */
+	readonly checkpoint?: () => WorkspaceTransactionCheckpoint | undefined;
+	/** Extract one child interval's effects and pre-image view from the shared session transaction. */
+	readonly extractInterval?: (
+		checkpoint: WorkspaceTransactionCheckpoint,
+		ownership: () => Promise<WorkspaceTransactionOwnership | undefined>,
+		signal?: AbortSignal,
+	) => Promise<WorkspaceTransactionDelta>;
+	/** Settle the enclosing session transaction once at session seal. */
 	readonly finish: (
 		ownership?: () => Promise<WorkspaceTransactionOwnership | undefined>,
 		signal?: AbortSignal,
 	) => Promise<WorkspaceTransactionDelta>;
-	/** True means no mutation began. Otherwise only a live enclosing capture can carry the child’s trace. */
-	readonly abort: (coverage?: true | WorkspaceTransactionCapture) => Promise<void>;
+	/** Discard an unsettled session transaction and release its retained pre-images. */
+	readonly abort: () => Promise<void>;
 }
 /** Per-path observation deadlines (wall-clock ms) across final-symlink follow and directory-entry sensitivity modes. */
 export interface WorkspaceObservedAccess {
@@ -380,6 +393,8 @@ export interface WorkspaceTransactionOwnership {
 	readonly writes: readonly WorkspaceWriteRecord[];
 	/** Raw workspace-relative paths observed during the interval, mapped to observation deadlines by access mode. */
 	readonly observed: ReadonlyMap<string, WorkspaceObservedAccess>;
+	/** Wall-clock milliseconds when the earliest process in this interval started. */
+	readonly startedAt?: number;
 	/** Wall-clock milliseconds by which all its processes had exited. */
 	readonly endedAt: number;
 	/** Whether another writer could have touched any checked path (or direct child of a checked directory) in `[from, deadline]`. */
@@ -389,7 +404,7 @@ export interface WorkspaceTransactionOwnership {
 }
 /** Generic mutation journal installed by the concrete workspace implementation. */
 export interface WorkspaceTransactionDriver {
-	readonly begin: (options?: { readonly enclosing?: boolean; readonly owner?: string }) => Promise<WorkspaceTransactionCapture>;
+	readonly begin: () => Promise<WorkspaceTransactionCapture>;
 	/** Release driver-owned journal handles before the enclosing workspace is removed. */
 	readonly dispose: () => Promise<void>;
 }
@@ -2247,10 +2262,10 @@ function createWorkspaceObservation(
 		baselineVersion: data.thinkfsBaseline?.generation ?? data.liveOriginal ?? data.overlay?.baseline ?? data.baseline,
 		checkpointModified: () => data.baselineFrontier.keys(),
 		transactions: {
-			begin: async (options) => {
+			begin: async () => {
 				if (!disposal) {
 					const driver = await (transactionDriver ??= createWorkspaceTransactionDriver(workspace, initialBoundary));
-					if (!disposal) return driver.begin(options);
+					if (!disposal) return driver.begin();
 				}
 				await disposal;
 				throw new Error("workspace transaction driver is disposed");
@@ -7938,34 +7953,33 @@ async function createWorkspaceTransactionDriver(
 	workspace: ReturnType<typeof createWorkspaceObservation>,
 	initialBoundary: number,
 ): Promise<WorkspaceTransactionDriver> {
-	// Each interval borrows the domain's original versions. Its writer later attributes overlapping changes.
+	// One session transaction owns the workspace's pre-images and version checkpoints; child intervals extract on demand.
 	type VerifiedFileCapture = Awaited<ReturnType<typeof captureFileContent>>;
 	type VerifiedVersionEntry = { readonly file: VerifiedFileCapture; readonly bytes: number };
 	type BoundaryResult = { readonly versions: WorkspaceContentSnapshot; readonly racing: readonly string[]; readonly startedAt: number; readonly fenced: boolean };
-	type SettledFinish =
-		| { readonly reason: string }
-		| {
-				readonly reason?: undefined;
-				readonly after: WorkspaceStructureSnapshot;
-				readonly versions: WorkspaceContentSnapshot;
-				readonly fenced: boolean;
-				readonly finishStartedAt: number;
-				readonly capturedAt: number;
-				readonly transitions: StructureTransitions;
-		  };
-	interface Capture {
-		handle?: WorkspaceTransactionCapture;
+	type SettledAfter = {
+		readonly after: WorkspaceStructureSnapshot;
+		readonly versions: WorkspaceContentSnapshot;
+		readonly fenced: boolean;
+		readonly finishStartedAt: number;
+		readonly capturedAt: number;
+		readonly transitions: StructureTransitions;
+	};
+	interface SessionCheckpoint {
+		readonly snapshot: WorkspaceStructureSnapshot;
+		readonly versions: WorkspaceContentSnapshot;
+		readonly beforeView: WorkspaceVersionView;
+		readonly handle: WorkspaceTransactionCheckpoint;
+		readonly racing: readonly string[];
+		readonly startedAt: number;
+		readonly fenced: boolean;
+	}
+	interface SessionCapture {
+		settled: boolean;
+		aborted: boolean;
 		boundaryFailure?: string;
-		status: "exclusive" | "overlapping" | "contaminated";
-		readonly enclosing: boolean;
-		readonly owner?: string;
-		foreignOverlap: boolean;
-		before?: WorkspaceStructureSnapshot;
-		beforeView?: WorkspaceVersionView;
-		versions?: WorkspaceContentSnapshot;
-		racing: readonly string[];
-		startedAt: number;
-		fenced: boolean;
+		initial?: SessionCheckpoint;
+		latest?: SessionCheckpoint;
 		readonly retainedVersions: Map<string, VerifiedVersionEntry>;
 	}
 	const { sandboxRoot } = workspace;
@@ -8216,7 +8230,8 @@ async function createWorkspaceTransactionDriver(
 		unresolvedCount: 0,
 		capturedBytes: initialBaselineBytes,
 	};
-	const active = new Set<Capture>();
+	let activeCapture: SessionCapture | undefined;
+	const checkpoints = new WeakMap<WorkspaceTransactionCheckpoint, SessionCheckpoint>();
 	const lock = new RuntimeLifecycleLane();
 	let initialFailure = versions.snapshot.complete ? undefined : "workspace_structure_limit";
 	let clock: Awaited<ReturnType<typeof openWorkspaceChangeClock>> | undefined;
@@ -8313,29 +8328,68 @@ async function createWorkspaceTransactionDriver(
 	let fencedMode: "none" | "lazy" | "eager" = initialFenced ? "eager" : "none";
 	let disposed = false;
 	const overlayDev = workspace.overlay ? BigInt(workspace.overlay.device) : undefined;
-	const createCaptureHandle = (capture: Capture, start: BoundaryResult | undefined, beginAt: number): WorkspaceTransactionCapture => {
-		capture.before = start && { ...start.versions.snapshot };
-		capture.versions = start?.versions;
-		capture.racing = start?.racing ?? [];
-		capture.startedAt = start?.startedAt ?? beginAt;
-		capture.fenced = start?.fenced ?? false;
+	const trimRoot = (root: string) => (root.length > 1 && root.endsWith("/") ? root.slice(0, -1) : root);
+	const sandboxNorm = trimRoot(slash(workspace.sandboxRoot));
+	const sourceNorm = trimRoot(slash(workspace.sourceRoot));
+	const maxSymlinkDepth = speculativeConfig().filesystem.maxSymlinkDepth;
+	const walkEndpoint = (snapshot: WorkspaceStructureSnapshot, raw: string, followFinal: boolean) =>
+		walkWorkspaceSnapshotPath(snapshot, raw, followFinal, sandboxNorm, sourceNorm, maxSymlinkDepth);
+	const recordDeadline = (map: Map<string, number>, key: string, deadline: number) => {
+		const prev = map.get(key);
+		if (prev === undefined || deadline > prev) map.set(key, deadline);
+	};
+	const parentRel = (rel: string) => {
+		const slashIdx = rel.lastIndexOf("/");
+		return slashIdx < 0 ? "" : rel.slice(0, slashIdx);
+	};
+	const expandTargetWithAliases = (
+		resource: string,
+		deadline: number,
+		targetDeadlines: Map<string, number>,
+		snapshots: readonly WorkspaceStructureSnapshot[],
+	): boolean => {
+		const addAncestors = (name: string) => {
+			for (const ancestor of workspaceAncestors(name)) recordDeadline(targetDeadlines, ancestor, deadline);
+		};
+		addAncestors(resource);
+		for (const snapshot of snapshots) {
+			const entry = snapshot.entries.get(resource);
+			if (entry?.kind === "file" && entry.links > 1) {
+				if (!entry.aliases?.length) return false;
+				for (const alias of entry.aliases) {
+					const rel = relativeFilesystemPath(snapshot.root, alias);
+					if (rel === undefined) return false;
+					addAncestors(slash(rel));
+				}
+			}
+		}
+		return true;
+	};
+	const buildCheckpoint = (capture: SessionCapture, start: BoundaryResult): SessionCheckpoint => {
+		const snapshot: WorkspaceStructureSnapshot = { ...start.versions.snapshot };
+		const cpVersions = start.versions;
+		const { racing, startedAt, fenced } = start;
 		const assertAvailable = () => {
-			if (capture.status === "contaminated" || !capture.before || !capture.versions)
+			if (disposed || capture.aborted)
+				throw new Error("workspace transaction input is unavailable");
+		};
+		const assertActive = () => {
+			if (disposed || activeCapture !== capture || capture.settled)
 				throw new Error("workspace transaction input is unavailable");
 		};
 		const resolveTransactionFile = (resource: string) => {
 			assertAvailable();
-			const entry = capture.before!.entries.get(resource);
+			const entry = snapshot.entries.get(resource);
 			if (entry?.kind !== "file") return undefined;
-			if (!capture.versions!.files.has(resource)) return { kind: "baseline" as const, entry };
-			const file = capture.versions!.files.get(resource);
+			if (!cpVersions.files.has(resource)) return { kind: "baseline" as const, entry };
+			const file = cpVersions.files.get(resource);
 			if (file) return { kind: "captured" as const, entry, file };
-			if (capture.racing.includes(resource)) throw new Error("workspace transaction input is unavailable");
+			if (racing.includes(resource)) throw new Error("workspace transaction input is unavailable");
 			return { kind: "deferred" as const, entry };
 		};
 		const inputEntry = async (resource: string, options?: { readonly listed?: boolean }): Promise<WorkspaceStructureEntry | undefined> => {
 			assertAvailable();
-			if (isUntouchedThinkfsBaseline(capture.before, resource)) {
+			if (isUntouchedThinkfsBaseline(snapshot, resource)) {
 				const proven = await proveThinkfsBaselineEntry(
 					workspace.thinkfsBaseline!.generation,
 					workspace.thinkfsBaseline!.cache,
@@ -8346,18 +8400,18 @@ async function createWorkspaceTransactionDriver(
 					? { ...proven, observed: { ...proven.observed, dev: overlayDev } }
 					: proven;
 			}
-			return capture.before!.entries.get(resource);
+			return snapshot.entries.get(resource);
 		};
 		const inputDigest = async (resource: string): Promise<Sha256Digest | undefined> => {
 			assertAvailable();
-			if (isUntouchedThinkfsBaseline(capture.before, resource)) {
+			if (isUntouchedThinkfsBaseline(snapshot, resource)) {
 				return proveThinkfsBaselineDigest(workspace.thinkfsBaseline!.generation, workspace.thinkfsBaseline!.cache, resource);
 			}
 			const ref = resolveTransactionFile(resource);
 			if (!ref) return undefined;
 			const { entry } = ref;
 			if (ref.kind === "captured" && ref.file.content.byteLength === entry.size) return digestOf(ref.file.content);
-			if (ref.kind === "deferred") return captureDeferredDigest(resource, entry, capture.fenced, capture.retainedVersions);
+			if (ref.kind === "deferred") return captureDeferredDigest(resource, entry, fenced, capture.retainedVersions);
 			const cachedVersion = getVersion(entry.changeDigest, capture.retainedVersions);
 			if (cachedVersion && cachedVersion.file.content.byteLength === entry.size) return digestOf(cachedVersion.file.content);
 			const cachedDigest = getDigest(entry.changeDigest);
@@ -8367,204 +8421,96 @@ async function createWorkspaceTransactionDriver(
 				const cached = cachedCapture(expected, path.join(workspace.sourceRoot, resource));
 				if (cached) return `sha256:${cached.hash}`;
 			}
-			const content = (await readVersion(capture.versions!, resource, false, capture.retainedVersions, capture.fenced))?.content;
+			const content = (await readVersion(cpVersions, resource, false, capture.retainedVersions, fenced))?.content;
 			return content && content.byteLength === entry.size ? digestOf(content) : undefined;
 		};
-		if (capture.before) {
-			const materialized = workspace.baseline.files.size ? (relative: string) => {
-				const file = workspace.baseline.files.get(relative);
-				if (file && !workspace.baselineFrontier.has(relative) && resolveTransactionFile(relative)?.kind === "baseline") return file;
-			} : undefined;
-			capture.beforeView = { root: capture.before.root, entry: inputEntry, digest: inputDigest, materialized };
-		}
-		const handle: WorkspaceTransactionCapture = {
-			readBefore: (resource, maxBytes) =>
-				serializeExclusive(async () => {
-					if (!active.has(capture)) throw new Error("workspace transaction input is unavailable");
-					if (!isSafeCount(maxBytes)) throw new Error("workspace transaction input budget is invalid");
-					assertAvailable();
-					let content: ContentVersion | undefined;
-					if (isUntouchedThinkfsBaseline(capture.before, resource)) {
-						content = (await workspace.readBase(resource, maxBytes))?.content;
-					} else {
-						const ref = resolveTransactionFile(resource);
-						if (ref) {
-							if (ref.entry.size > maxBytes) throw new Error("workspace transaction input exceeds capture limit");
-							content = (await readVersion(capture.versions!, resource, false, capture.retainedVersions, capture.fenced))?.content;
-						}
-					}
-					if (content && content.byteLength > maxBytes) throw new Error("workspace transaction input exceeds capture limit");
-					return content && readContent(content, 0, content.byteLength);
-				}),
-			before: capture.beforeView
-				? {
-						entry: (resource, options) =>
-							serializeExclusive(() => {
-								if (!active.has(capture)) throw new Error("workspace transaction input is unavailable");
-								return inputEntry(resource, options);
-							}),
-						digest: (resource) =>
-							serializeExclusive(() => {
-								if (!active.has(capture)) throw new Error("workspace transaction input is unavailable");
-								return inputDigest(resource);
-							}),
-					}
-				: undefined,
-			finish: (ownership, finishSignal) => finish(capture, ownership, finishSignal),
-			abort: (coverage) => abort(capture, coverage),
+		const materialized = workspace.baseline.files.size ? (relative: string) => {
+			const file = workspace.baseline.files.get(relative);
+			if (file && !workspace.baselineFrontier.has(relative) && resolveTransactionFile(relative)?.kind === "baseline") return file;
+		} : undefined;
+		const beforeView: WorkspaceVersionView = { root: snapshot.root, entry: inputEntry, digest: inputDigest, materialized };
+		const handle: WorkspaceTransactionCheckpoint = {
+			startedAt,
+			before: {
+				entry: (resource, options) => lock.serialize(() => { assertActive(); return inputEntry(resource, options); }),
+				digest: (resource) => lock.serialize(() => { assertActive(); return inputDigest(resource); }),
+			},
 		};
-		if (capture.enclosing) capture.handle = handle;
-		return handle;
+		const cp: SessionCheckpoint = { snapshot, versions: cpVersions, beforeView, handle, racing, startedAt, fenced };
+		checkpoints.set(handle, cp);
+		return cp;
 	};
-	const admitBeginIntoActive = (enclosing: boolean, owner: string | undefined): Capture => {
-		const overlapped = active.size > 0;
-		let foreignOverlap = owner === undefined;
-		// Nested transactions inside an enclosing session still overlap each other,
-		// but never degrade or contaminate the session-enclosing capture that owns the whole sandbox.
-		for (const other of active) {
-			if (other.status === "exclusive" && (enclosing || !other.enclosing)) other.status = "overlapping";
-			if (owner === undefined || other.owner !== owner) {
-				other.foreignOverlap = true;
-				foreignOverlap = true;
-			}
-		}
-		const capture: Capture = {
-			status: overlapped ? "overlapping" : "exclusive",
-			enclosing,
-			owner,
-			foreignOverlap,
-			racing: [],
-			startedAt: 0,
-			fenced: false,
-			retainedVersions: new Map(),
-		};
-		active.add(capture);
-		return capture;
-	};
-	type WaveItem =
-		| { readonly kind: "begin"; readonly enclosing: boolean; readonly owner?: string; readonly resolve: (v: WorkspaceTransactionCapture) => void; readonly reject: (e: unknown) => void }
-		| { readonly kind: "finish"; readonly capture: Capture; readonly hasOwnership: boolean; readonly resolve: (v: SettledFinish) => void };
-	let pendingWave: WaveItem[] | undefined;
-	const runWave = async (wave: WaveItem[]): Promise<void> => {
-		// Seal synchronously upon entering `lock` so later arrivals cannot borrow this wave's snapshot.
-		if (pendingWave === wave) pendingWave = undefined;
-		const group: { item: WaveItem; capture: Capture }[] = [];
-		const flushPending = async (overlapped = true, eager = false) => {
-			if (!group.length) return;
-			const finishStartedAt = Date.now();
-			let boundary: BoundaryResult | undefined;
-			let failure: string | undefined;
-			try {
-				boundary = await captureBefore(overlapped, eager);
-			} catch (error) {
-				failure = errorMessage(error);
-			}
-			const capturedAt = Date.now();
-			for (const { item, capture } of group) {
-				if (item.kind === "begin") {
-					if (!boundary) capture.boundaryFailure = `workspace_transaction_sync:${failure}`;
-					item.resolve(createCaptureHandle(capture, boundary, finishStartedAt));
-				} else if (!boundary) {
-					item.resolve({ reason: `workspace_transaction_capture:${failure}` });
-				} else {
-					try {
-						const { versions, fenced } = boundary;
-						const after = versions.snapshot;
-						item.resolve({
-							after, versions, fenced, finishStartedAt, capturedAt,
-							transitions: collectStructureTransitions(capture.before!, after),
-						});
-					} catch (error) {
-						item.resolve({ reason: `workspace_transaction_capture:${errorMessage(error)}` });
-					}
-				}
-			}
-			group.length = 0;
-		};
-		for (const item of wave) {
-			if (item.kind === "begin") {
-				if (disposed) {
-					await flushPending();
-					item.reject(new Error("workspace transaction driver is disposed"));
-					continue;
-				}
-				const overlapped = active.size > 0;
-				const shareable = !item.enclosing && overlapped && !initialFailure;
-				if (!shareable) await flushPending();
-				const capture = admitBeginIntoActive(item.enclosing, item.owner);
-				if (initialFailure) item.resolve(createCaptureHandle(capture, undefined, Date.now()));
-				else {
-					group.push({ item, capture });
-					if (!shareable) await flushPending(overlapped, !overlapped);
-				}
-				continue;
-			}
-			const { capture } = item;
-			if (!active.has(capture)) {
-				item.resolve({ reason: "transaction_already_settled" });
-				continue;
-			}
-			const shareable = !capture.enclosing && item.hasOwnership && capture.status === "overlapping" && capture.before !== undefined;
-			if (!shareable) await flushPending();
-			active.delete(capture);
-			if (capture.enclosing && active.size > 0 && capture.status === "exclusive") capture.status = "overlapping";
-			if (capture.status === "contaminated" || (capture.status === "overlapping" && !item.hasOwnership)) {
-				item.resolve({ reason: "overlapping_workspace_transaction" });
-			} else if (!capture.before) {
-				item.resolve({ reason: capture.boundaryFailure ?? initialFailure ?? "workspace_transaction_unavailable" });
+	const begin = (): Promise<WorkspaceTransactionCapture> =>
+		lock.serialize(async () => {
+			if (disposed) throw new Error("workspace transaction driver is disposed");
+			if (activeCapture && !activeCapture.settled)
+				throw new Error("workspace session transaction is already active");
+			const capture: SessionCapture = { settled: false, aborted: false, retainedVersions: new Map() };
+			activeCapture = capture;
+			if (initialFailure) {
+				capture.boundaryFailure = initialFailure;
 			} else {
-				group.push({ item, capture });
-				if (!shareable) await flushPending(capture.status === "overlapping");
+				try {
+					const start = await captureBefore(false, true);
+					capture.initial = capture.latest = buildCheckpoint(capture, start);
+				} catch (error) {
+					capture.boundaryFailure = `workspace_transaction_sync:${errorMessage(error)}`;
+				}
 			}
-		}
-		await flushPending();
-	};
-	const enqueueWave = (item: WaveItem): void => {
-		if (pendingWave) {
-			pendingWave.push(item);
-			return;
-		}
-		const wave: WaveItem[] = [item];
-		pendingWave = wave;
-		void lock.serialize(() => runWave(wave));
-	};
-	const serializeExclusive = <T>(operation: () => T | Promise<T>): Promise<T> => {
-		pendingWave = undefined;
-		return lock.serialize(operation);
-	};
-	const begin = (options?: { readonly enclosing?: boolean; readonly owner?: string }): Promise<WorkspaceTransactionCapture> =>
-		new Promise<WorkspaceTransactionCapture>((resolve, reject) => {
-			enqueueWave({ kind: "begin", enclosing: options?.enclosing === true, owner: options?.owner, resolve, reject });
+			const initial = capture.initial;
+			return {
+				readBefore: (resource, maxBytes) =>
+					lock.serialize(async () => {
+						if (disposed || activeCapture !== capture || capture.settled || !capture.initial)
+							throw new Error("workspace transaction input is unavailable");
+						if (!isSafeCount(maxBytes)) throw new Error("workspace transaction input budget is invalid");
+						const cp = capture.initial;
+						let content: ContentVersion | undefined;
+						if (isUntouchedThinkfsBaseline(cp.snapshot, resource)) {
+							content = (await workspace.readBase(resource, maxBytes))?.content;
+						} else {
+							const entry = cp.snapshot.entries.get(resource);
+							if (entry?.kind === "file") {
+								if (entry.size > maxBytes) throw new Error("workspace transaction input exceeds capture limit");
+								content = (await readVersion(cp.versions, resource, false, capture.retainedVersions, cp.fenced))?.content;
+							}
+						}
+						if (content && content.byteLength > maxBytes) throw new Error("workspace transaction input exceeds capture limit");
+						return content && readContent(content, 0, content.byteLength);
+					}),
+				before: initial?.handle.before,
+				checkpoint: () => (activeCapture === capture && !capture.settled ? capture.latest?.handle : undefined),
+				extractInterval: (checkpointHandle, ownership, signal) =>
+					extractInterval(capture, checkpointHandle, ownership, signal),
+				finish: (ownership, finishSignal) => finish(capture, ownership, finishSignal),
+				abort: () => abort(capture),
+			};
 		});
 	/**
-	 * Attribute an overlapped interval by its writer's trace: its changes are the paths it wrote, other changes are foreign and
-	 * must not reach what it observed, and nothing may touch its own paths after it ended or while it ran.
+	 * Attribute an interval `[cp, settled]` by its writer's trace: its changes are the paths it wrote, other changes are foreign
+	 * and must not reach what it observed, and nothing may touch its own paths after it ended or while it ran.
 	 */
-	async function finish(
-		capture: Capture,
-		ownership?: () => Promise<WorkspaceTransactionOwnership | undefined>,
+	async function attributeInterval(
+		capture: SessionCapture,
+		cp: SessionCheckpoint,
+		settled: SettledAfter,
+		exclusive: boolean,
+		owned: WorkspaceTransactionOwnership | undefined,
+		pinAfterVersions: boolean,
+		releaseOnClose: boolean,
 		signal?: AbortSignal,
 	): Promise<WorkspaceTransactionDelta> {
-		const settled = await new Promise<SettledFinish>((resolve) => {
-			enqueueWave({ kind: "finish", capture, hasOwnership: Boolean(ownership), resolve });
-		});
-		if (settled.reason !== undefined)
-			return {
-				complete: false,
-				reason: settled.reason,
-				...(capture.beforeView ? { before: capture.beforeView } : {}),
-			};
 		const { after, capturedAt } = settled;
 		const { paths, directories: changedDirs, symlinks: changedSymlinks, changed: structureChanges } =
 			settled.transitions;
-		const before = capture.before!;
-		const beforeView = capture.beforeView!;
+		const before = cp.snapshot;
+		const beforeView = cp.beforeView;
 		const incomplete = (reason: string): WorkspaceTransactionDelta => ({
 			complete: false,
 			reason,
 			before: beforeView,
 		});
-		const racing = new Set(capture.racing);
+		const racing = new Set(cp.racing);
 		const captureRegularDeltas = async (
 			filePaths: readonly string[],
 		): Promise<readonly WorkspaceRegularDelta[] | string> => {
@@ -8592,16 +8538,22 @@ async function createWorkspaceTransactionDriver(
 						signal?.throwIfAborted();
 						const beforeEntry = before.entries.get(relativePath);
 						if (
-							capture.versions!.files.has(relativePath) &&
-							!capture.versions!.files.get(relativePath) &&
+							cp.versions.files.has(relativePath) &&
+							!cp.versions.files.get(relativePath) &&
 							beforeEntry?.kind === "file" &&
 							(racing.has(relativePath) || !getVersion(beforeEntry.changeDigest, capture.retainedVersions))
 						)
 							return (firstFailure = `overlapping_workspace_before:${relativePath}`);
-						const previous = await readVersion(capture.versions!, relativePath, false, capture.retainedVersions, capture.fenced);
+						const previous = await readVersion(cp.versions, relativePath, false, capture.retainedVersions, cp.fenced);
 						signal?.throwIfAborted();
 						const entry = after.entries.get(relativePath);
-						const current = await readVersion(settled.versions, relativePath, true, undefined, settled.fenced);
+						const current = await readVersion(
+							settled.versions,
+							relativePath,
+							true,
+							pinAfterVersions ? capture.retainedVersions : undefined,
+							settled.fenced,
+						);
 						beforeBytes += contentMemory(previous?.content);
 						afterBytes += contentMemory(current?.content);
 						if (Math.max(beforeBytes, afterBytes) > maxTreeBytes)
@@ -8641,7 +8593,7 @@ async function createWorkspaceTransactionDriver(
 			before: beforeView,
 			effects: diffWorkspaceStructures(before, resultAfter, changes, projection, changesList),
 			...resolvedTargetField(),
-			release: () => capture.retainedVersions.clear(),
+			...(releaseOnClose ? { release: () => capture.retainedVersions.clear() } : {}),
 		});
 		// An exclusive (or proven zero-foreign-writer) interval owns the full `after` snapshot directly.
 		const finishExclusive = async (): Promise<WorkspaceTransactionDelta> => {
@@ -8650,41 +8602,9 @@ async function createWorkspaceTransactionDriver(
 			const captured = await captureRegularDeltas(paths);
 			return typeof captured === "string" ? incomplete(captured) : completeDelta(captured, after, structureChanges);
 		};
-		if (capture.status === "exclusive") return finishExclusive();
-		const owned = await ownership!().catch(() => undefined);
+		if (exclusive) return finishExclusive();
 		if (!owned) return incomplete("overlapping_workspace_transaction");
-		const trimRoot = (root: string) => (root.length > 1 && root.endsWith("/") ? root.slice(0, -1) : root);
-		const sandboxNorm = trimRoot(slash(workspace.sandboxRoot));
-		const sourceNorm = trimRoot(slash(workspace.sourceRoot));
-		const maxSymlinkDepth = speculativeConfig().filesystem.maxSymlinkDepth;
-		const walkEndpoint = (snapshot: WorkspaceStructureSnapshot, raw: string, followFinal: boolean) =>
-			walkWorkspaceSnapshotPath(snapshot, raw, followFinal, sandboxNorm, sourceNorm, maxSymlinkDepth);
-		const recordDeadline = (map: Map<string, number>, key: string, deadline: number) => {
-			const prev = map.get(key);
-			if (prev === undefined || deadline > prev) map.set(key, deadline);
-		};
-		const expandTargetWithAliases = (
-			resource: string,
-			deadline: number,
-			targetDeadlines: Map<string, number>,
-		): boolean => {
-			const addAncestors = (name: string) => {
-				for (const ancestor of workspaceAncestors(name)) recordDeadline(targetDeadlines, ancestor, deadline);
-			};
-			addAncestors(resource);
-			for (const snapshot of [before, after]) {
-				const entry = snapshot.entries.get(resource);
-				if (entry?.kind === "file" && entry.links > 1) {
-					if (!entry.aliases?.length) return false;
-					for (const alias of entry.aliases) {
-						const rel = relativeFilesystemPath(snapshot.root, alias);
-						if (rel === undefined) return false;
-						addAncestors(slash(rel));
-					}
-				}
-			}
-			return true;
-		};
+		const bothSnapshots = [before, after] as const;
 		type IntervalNamingState =
 			| { readonly unprovable: true }
 			| {
@@ -8910,13 +8830,12 @@ async function createWorkspaceTransactionDriver(
 		};
 		// Zero foreign writers proves output ownership; inputs traversing mutated symlinks require both intermediate & endpoint proof.
 		if (
-			!capture.foreignOverlap &&
-			capture.fenced &&
+			cp.fenced &&
 			settled.fenced &&
-			capture.racing.length === 0 &&
+			cp.racing.length === 0 &&
 			owned.endedAt < settled.finishStartedAt &&
 			owned.hasForeignWriters &&
-			!owned.hasForeignWriters(capture.startedAt, capturedAt)
+			!owned.hasForeignWriters(cp.startedAt, capturedAt)
 		) {
 			let inputsSafe = true;
 			if (ownNamingState.symlinkMutated.size > 0 || ownNamingState.dirRenamed.size > 0 || changedSymlinks.size > 0) {
@@ -9026,7 +8945,7 @@ async function createWorkspaceTransactionDriver(
 			const foreignFiles = new Set([...racing, ...paths.filter((resource) => !ownFileNames.has(resource))]);
 			const foreignSymlinks = new Set<string>();
 			for (const sym of changedSymlinks) if (!mine(sym)) foreignSymlinks.add(sym);
-			if (!capture.fenced || foreignFiles.size > 0 || foreignSymlinks.size > 0 || changedDirs.size > 0) {
+			if (!cp.fenced || foreignFiles.size > 0 || foreignSymlinks.size > 0 || changedDirs.size > 0) {
 				const observedMap = new Map<string, number>();
 				const observedDirMap = new Map<string, number>();
 				const recordObservedWalk = (
@@ -9083,13 +9002,13 @@ async function createWorkspaceTransactionDriver(
 				for (const foreign of new Set([...foreignFiles, ...foreignSymlinks])) {
 					const obsAt = seen(foreign);
 					if (obsAt <= -Infinity) continue;
-					if (racing.has(foreign) || !expandTargetWithAliases(foreign, obsAt, pathDeadlines))
+					if (racing.has(foreign) || !expandTargetWithAliases(foreign, obsAt, pathDeadlines, bothSnapshots))
 						return incomplete(`overlapping_workspace_input:${foreign}`);
 					checkedInputs = true;
 				}
 				for (const [obs, obsAt] of observedMap) {
-					if (!capture.fenced) {
-						if (!expandTargetWithAliases(obs, obsAt, pathDeadlines))
+					if (!cp.fenced) {
+						if (!expandTargetWithAliases(obs, obsAt, pathDeadlines, bothSnapshots))
 							return incomplete(`overlapping_workspace_input:${obs}`);
 						checkedInputs = true;
 						continue;
@@ -9098,26 +9017,26 @@ async function createWorkspaceTransactionDriver(
 					for (const anc of ancestors) {
 						if (racing.has(anc)) return incomplete(`overlapping_workspace_input:${anc}`);
 						if (foreignSymlinks.has(anc)) {
-							if (!expandTargetWithAliases(anc, obsAt, pathDeadlines))
+							if (!expandTargetWithAliases(anc, obsAt, pathDeadlines, bothSnapshots))
 								return incomplete(`overlapping_workspace_input:${anc}`);
 							checkedInputs = true;
 						}
 					}
 					if (!mine(obs) && ancestors.slice(1).some((anc) => changedDirs.has(anc))) {
-						if (!expandTargetWithAliases(obs, obsAt, pathDeadlines))
+						if (!expandTargetWithAliases(obs, obsAt, pathDeadlines, bothSnapshots))
 							return incomplete(`overlapping_workspace_input:${obs}`);
 						checkedInputs = true;
 					}
 				}
 				for (const [dir, dirAt] of observedDirMap) {
-					if (!capture.fenced || changedDirs.has(dir)) {
+					if (!cp.fenced || changedDirs.has(dir)) {
 						if (
-							!capture.fenced &&
+							!cp.fenced &&
 							before.entries.get(dir)?.kind !== "directory" &&
 							after.entries.get(dir)?.kind !== "directory"
 						)
 							continue;
-						if (!expandTargetWithAliases(dir, dirAt, pathDeadlines))
+						if (!expandTargetWithAliases(dir, dirAt, pathDeadlines, bothSnapshots))
 							return incomplete(`overlapping_workspace_input:${dir}`);
 						recordDeadline(directoryDeadlines, dir, dirAt);
 						checkedInputs = true;
@@ -9127,16 +9046,12 @@ async function createWorkspaceTransactionDriver(
 		}
 		if (hasOwnedWrites) {
 			for (const target of new Set([...canonicalWritten, ...projectedNames, ...ownWriteTraversed])) {
-				if (!expandTargetWithAliases(target, capturedAt, pathDeadlines))
+				if (!expandTargetWithAliases(target, capturedAt, pathDeadlines, bothSnapshots))
 					return incomplete(`overlapping_workspace_write:alias:${target}`);
 			}
 			for (const dir of ownDirs) recordDeadline(directoryDeadlines, dir, capturedAt);
 		}
 		if (pathDeadlines.size > 0 || directoryDeadlines.size > 0) {
-			const parentRel = (rel: string) => {
-				const slashIdx = rel.lastIndexOf("/");
-				return slashIdx < 0 ? "" : rel.slice(0, slashIdx);
-			};
 			const resolveWorkspaceWrites = (
 				foreignWrites: readonly (WorkspaceWriteRecord & { readonly at: number })[],
 			): boolean => {
@@ -9165,7 +9080,7 @@ async function createWorkspaceTransactionDriver(
 			};
 			if (
 				await owned.interfered({
-					from: capture.startedAt,
+					from: cp.startedAt,
 					pathDeadlines,
 					directoryDeadlines,
 					resolveWorkspaceWrites,
@@ -9202,6 +9117,184 @@ async function createWorkspaceTransactionDriver(
 				})
 			: Object.freeze({ root: after.root, entries: compacted, complete: after.complete });
 		return completeDelta(captured, nextAfter, [...projectedChanges]);
+	}
+	async function extractInterval(
+		capture: SessionCapture,
+		checkpointHandle: WorkspaceTransactionCheckpoint,
+		ownership: () => Promise<WorkspaceTransactionOwnership | undefined>,
+		signal?: AbortSignal,
+	): Promise<WorkspaceTransactionDelta> {
+		const cp = checkpoints.get(checkpointHandle);
+		if (disposed || activeCapture !== capture || capture.settled || !cp)
+			return { complete: false, reason: capture.boundaryFailure ?? initialFailure ?? "workspace_transaction_unavailable" };
+		const owned = await ownership().catch(() => undefined);
+		if (!owned) return { complete: false, reason: "overlapping_workspace_transaction", before: cp.beforeView };
+		// Read-only child intervals prove inputs directly from the shared session checkpoint with zero workspace scans.
+		if (owned.writes.length === 0) {
+			const tryReadOnly = async (candidate: SessionCheckpoint, fromAt: number, minDeadline = -Infinity): Promise<boolean> => {
+				if (owned.observed.size === 0) return true;
+				if (candidate.fenced && owned.hasForeignWriters && !owned.hasForeignWriters(fromAt, Math.max(owned.endedAt, minDeadline)))
+					return true;
+				const before = candidate.snapshot;
+				const pathDeadlines = new Map<string, number>();
+				const directoryDeadlines = new Map<string, number>();
+				for (const [raw, access] of owned.observed) {
+					const recordWalk = (followFinal: boolean, pathAt?: number, dirAt?: number): boolean => {
+						const walked = walkEndpoint(before, raw, followFinal);
+						if (walked.unprovable) return false;
+						const effPathAt = pathAt !== undefined ? Math.max(pathAt, minDeadline) : undefined;
+						const effDirAt = dirAt !== undefined ? Math.max(dirAt, minDeadline) : undefined;
+						if (effPathAt !== undefined) {
+							for (const visited of walked.visited)
+								if (!expandTargetWithAliases(visited, effPathAt, pathDeadlines, [before])) return false;
+						}
+						if (effDirAt !== undefined) {
+							for (const visited of walked.visited)
+								if (!expandTargetWithAliases(visited, effDirAt, pathDeadlines, [before])) return false;
+							if (walked.resolved !== undefined) {
+								if (!expandTargetWithAliases(walked.resolved, effDirAt, pathDeadlines, [before])) return false;
+								recordDeadline(directoryDeadlines, walked.resolved, effDirAt);
+							}
+						}
+						return true;
+					};
+					if ((access.followAt !== undefined || access.dirFollowAt !== undefined) &&
+						!recordWalk(true, access.followAt, access.dirFollowAt)) return false;
+					if ((access.noFollowAt !== undefined || access.dirNoFollowAt !== undefined) &&
+						!recordWalk(false, access.noFollowAt, access.dirNoFollowAt)) return false;
+				}
+				if (!pathDeadlines.size && !directoryDeadlines.size) return true;
+				let maxDeadline = -Infinity;
+				for (const d of pathDeadlines.values()) if (d > maxDeadline) maxDeadline = d;
+				for (const d of directoryDeadlines.values()) if (d > maxDeadline) maxDeadline = d;
+				const interfered = await owned.interfered({
+					from: fromAt,
+					pathDeadlines,
+					directoryDeadlines,
+					resolveWorkspaceWrites: (foreignWrites) => {
+						if (!foreignWrites.length) return false;
+						const namingPrefixes = new Set<string>();
+						for (const write of foreignWrites) {
+							if (!write.naming || write.at > maxDeadline + 1) continue;
+							if (write.externalPeer) return true;
+							for (const op of write.operands) {
+								const walked = walkEndpoint(before, op.path, op.followFinal);
+								if (walked.unprovable || walked.resolved === undefined) return true;
+								const rel = walked.resolved;
+								if (write.naming === "symlink" || write.naming === "rename") {
+									namingPrefixes.add(rel);
+									const prefix = rel ? `${rel}/` : "";
+									for (const [k, d] of pathDeadlines) {
+										if (write.at <= d + 1 && (!prefix || k === rel || k.startsWith(prefix))) return true;
+									}
+									for (const [k, d] of directoryDeadlines) {
+										if (write.at <= d + 1 && (!prefix || k === rel || k.startsWith(prefix))) return true;
+									}
+								} else if (pathDeadlines.has(rel)) {
+									return true;
+								}
+							}
+						}
+						for (const write of foreignWrites) {
+							if (write.at > maxDeadline + 1) continue;
+							for (const op of write.operands) {
+								const walked = walkEndpoint(before, op.path, op.followFinal);
+								if (walked.unprovable || walked.resolved === undefined) return true;
+								if (namingPrefixes.size > 0 && walked.traversed.some((c) => namingPrefixes.has(c))) return true;
+								const rel = walked.resolved;
+								const pd = pathDeadlines.get(rel);
+								if (pd !== undefined && write.at <= pd + 1) return true;
+								if (directoryDeadlines.size && rel !== "") {
+									const dd = directoryDeadlines.get(parentRel(rel));
+									if (dd !== undefined && write.at <= dd + 1) return true;
+								}
+							}
+						}
+						return false;
+					},
+				});
+				return !interfered;
+			};
+			const ok = (candidate: SessionCheckpoint): WorkspaceTransactionDelta => ({
+				complete: true,
+				before: candidate.beforeView,
+				effects: diffWorkspaceStructures(candidate.snapshot, candidate.snapshot, [], projection, []),
+			});
+			if (await tryReadOnly(cp, cp.startedAt)) return ok(cp);
+			const latest = capture.latest;
+			if (
+				latest &&
+				latest !== cp &&
+				latest.fenced &&
+				owned.startedAt !== undefined &&
+				(await tryReadOnly(latest, Math.min(owned.startedAt, latest.startedAt), latest.startedAt))
+			)
+				return ok(latest);
+			return { complete: false, reason: "overlapping_workspace_input", before: cp.beforeView };
+		}
+		// Writing child: take one shared checkpoint at exit, attribute own deltas, and advance the session checkpoint if fenced.
+		const settled = await lock.serialize(async (): Promise<SettledAfter | { readonly reason: string }> => {
+			if (disposed || activeCapture !== capture || capture.settled) return { reason: "transaction_already_settled" };
+			const finishStartedAt = Date.now();
+			try {
+				const boundary = await captureBefore(true, false);
+				const capturedAt = Date.now();
+				const after = boundary.versions.snapshot;
+				return {
+					after, versions: boundary.versions, fenced: boundary.fenced, finishStartedAt, capturedAt,
+					transitions: collectStructureTransitions(cp.snapshot, after),
+				};
+			} catch (error) {
+				return { reason: `workspace_transaction_capture:${errorMessage(error)}` };
+			}
+		});
+		if ("reason" in settled) return { complete: false, reason: settled.reason, before: cp.beforeView };
+		const delta = await attributeInterval(capture, cp, settled, false, owned, true, false, signal);
+		if (delta.complete && settled.fenced && !disposed && activeCapture === capture && !capture.settled) {
+			capture.latest = buildCheckpoint(capture, {
+				versions: settled.versions,
+				racing: [],
+				startedAt: settled.capturedAt,
+				fenced: true,
+			});
+		}
+		return delta;
+	}
+	async function finish(
+		capture: SessionCapture,
+		ownership?: () => Promise<WorkspaceTransactionOwnership | undefined>,
+		signal?: AbortSignal,
+	): Promise<WorkspaceTransactionDelta> {
+		const settled = await lock.serialize(async (): Promise<SettledAfter | { readonly reason: string }> => {
+			if (disposed || activeCapture !== capture || capture.settled) return { reason: "transaction_already_settled" };
+			capture.settled = true;
+			activeCapture = undefined;
+			if (!capture.initial) return { reason: capture.boundaryFailure ?? initialFailure ?? "workspace_transaction_unavailable" };
+			const finishStartedAt = Date.now();
+			try {
+				const boundary = await captureBefore(false, false);
+				const capturedAt = Date.now();
+				const after = boundary.versions.snapshot;
+				return {
+					after, versions: boundary.versions, fenced: boundary.fenced, finishStartedAt, capturedAt,
+					transitions: collectStructureTransitions(capture.initial.snapshot, after),
+				};
+			} catch (error) {
+				return { reason: `workspace_transaction_capture:${errorMessage(error)}` };
+			}
+		});
+		if ("reason" in settled) {
+			capture.retainedVersions.clear();
+			return {
+				complete: false,
+				reason: settled.reason,
+				...(capture.initial ? { before: capture.initial.beforeView } : {}),
+			};
+		}
+		const cp = capture.initial!;
+		const exclusive = !ownership || !((await ownership().catch(() => undefined))?.hasForeignWriters?.(cp.startedAt, settled.capturedAt) ?? true);
+		const owned = exclusive ? undefined : await ownership?.().catch(() => undefined);
+		return attributeInterval(capture, cp, settled, exclusive, owned, false, true, signal);
 	}
 	async function captureBefore(overlapped = false, eager = !overlapped): Promise<BoundaryResult> {
 		const settleOverlapped = async (
@@ -9252,25 +9345,22 @@ async function createWorkspaceTransactionDriver(
 			return await settleOverlapped(current, await captureStructure(), fallbackAt);
 		}
 	}
-	const abort = (capture: Capture, coverage: Parameters<WorkspaceTransactionCapture["abort"]>[0]): Promise<void> =>
-		serializeExclusive(async () => {
+	const abort = (capture: SessionCapture): Promise<void> =>
+		lock.serialize(async () => {
 			capture.retainedVersions.clear();
-			if (!active.delete(capture) || coverage === true) return;
-			const covered = !capture.enclosing && coverage && capture.owner !== undefined &&
-				[...active].some((other) => other.handle === coverage && other.owner === capture.owner && other.status !== "contaminated");
-			for (const other of active) {
-				if (!capture.enclosing && (other.enclosing || (covered && other.owner === capture.owner))) continue;
-				other.status = "contaminated";
-			}
+			if (activeCapture === capture) activeCapture = undefined;
+			capture.aborted = true;
+			capture.settled = true;
 		});
 	const dispose = (): Promise<void> =>
-		serializeExclusive(async () => {
+		lock.serialize(async () => {
 			disposed = true;
-			for (const capture of active) {
-				capture.status = "contaminated";
-				capture.retainedVersions.clear();
+			if (activeCapture) {
+				activeCapture.aborted = true;
+				activeCapture.settled = true;
+				activeCapture.retainedVersions.clear();
+				activeCapture = undefined;
 			}
-			active.clear();
 			records.clear();
 			contentLru.clear();
 			digestLru.clear();

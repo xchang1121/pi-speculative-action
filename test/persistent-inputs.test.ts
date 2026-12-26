@@ -280,7 +280,7 @@ test("a private workspace materializes distinct blocks beyond its open descripto
 			await writeFile(path.join(workspace.sandboxRoot, "7"), "private");
 			expect(Buffer.from((await tx.readBefore!("7", 1024))!).toString()).toBe("7");
 		} finally {
-			await tx.abort(true);
+			await tx.abort();
 		}
 	});
 });
@@ -896,7 +896,7 @@ linux("sourceBaselines incrementally refreshes edited, added, deleted, and hardl
 					}
 					return out;
 				} finally {
-					await tx.abort(true);
+					await tx.abort();
 				}
 			});
 		expect(await readTree()).toEqual({ "keep.txt": "stay", "sub/edit.txt": "v1", "sub/gone.txt": "drop", "sub/added.txt": undefined, "sub/alias.txt": undefined });
