@@ -4815,7 +4815,6 @@ export class LinuxProcessReuseBackend {
 	private async sealSessionEvidence(session: ActiveSession): Promise<SandboxWorkspaceChange[]> {
 		const pendingOutlet = session.sealing.pendingOutlet;
 		session.sealing.pendingOutlet = undefined;
-		let pendingOutletHandedOff = false;
 		try {
 			await this.yieldPublication(session.task.lease, session.sealSignal);
 			session.task.topLevelEvidence = {
@@ -4880,49 +4879,18 @@ export class LinuxProcessReuseBackend {
 						pendingOutlet.observation, pendingOutlet.observedProcessMs, pendingOutlet.exit);
 					if (evidence.taints.length && !session.task.metrics.lastError)
 						this.setError(session.task, "tainted:" + evidence.taints.join(","));
-					if (input) {
-						// Detach whole-command CAS journal publication from delivery commit critical path.
-						this.handoffs.delivered(pendingOutlet.work);
-						const releasePool = session.workspace.contents?.retain();
-						const pubSignal = AbortSignal.any([this.store.signal, this.publicationController.signal, pendingOutlet.work.signal]);
-						const waitDemand = new AbortController();
-						let armed = false;
-						const stopWait = session.task.lease.onWait((_, boosted) => {
-							if (armed && boosted) waitDemand.abort();
-						});
-						armed = true;
-						pendingOutletHandedOff = true;
-						this.activeIntervalPublications++;
-						void this.publications.track(
-							runDetachedPublication(async () => {
-								let published = false;
-								try {
-									await waitForForegroundIdle(pubSignal, AbortSignal.any([this.publicationDemand.signal, waitDemand.signal]));
-									if (pubSignal.aborted) return;
-									published = await this.publishIntervalCertificate({
-										input, whole: true, output: pendingOutlet.output, computation: pendingOutlet.computation,
-										effects: { kind: "proven", workspace: effects, external },
-										task: session.task, signal: pubSignal, reservation: pendingOutlet,
-									});
-								} catch (error) {
-									if (!pubSignal.aborted) this.setError(session.task, `outlet_publish:${errorMessage(error)}`);
-								} finally {
-									stopWait();
-									if (!published) this.handoffs.withdraw(pendingOutlet.work);
-									await releasePool?.();
-									if (--this.activeIntervalPublications === 0 && this.dirtyFlushPending)
-										this.scheduleDirtyFlush(true);
-								}
-							}),
-						);
-					}
+					if (input) await this.publishIntervalCertificate({
+						input, whole: true, output: pendingOutlet.output, computation: pendingOutlet.computation,
+						effects: { kind: "proven", workspace: effects, external },
+						task: session.task, signal: session.sealSignal, reservation: pendingOutlet,
+					});
 				}
 			} catch (error) {
 				markSessionUnadoptable(session.task, `top_seal:${errorMessage(error)}`);
 			}
 			return [...committedChanges, ...external.changes];
 		} finally {
-			if (!pendingOutletHandedOff) this.handoffs.withdraw(pendingOutlet?.work);
+			this.handoffs.withdraw(pendingOutlet?.work);
 		}
 	}
 	private prepareReplay(

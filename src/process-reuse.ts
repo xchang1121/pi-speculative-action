@@ -1900,7 +1900,7 @@ export class ProcessHandoffRegistry {
 	withdrawOwner(owner: ComputationLease, retain?: "independent") {
 		const outputs: Promise<void>[] = [];
 		for (const work of this.active.get(owner) ?? []) {
-			if (work.state.status !== "running" || work.delivered) continue;
+			if (work.state.status !== "running") continue;
 			if (retain === "independent" && work.state.interval === "independent") outputs.push(work.completion);
 			else this.withdraw(work);
 		}
