@@ -570,6 +570,9 @@ export class ExecutionRetired extends DOMException {
 export class ComputationLease {
 	private consumers = 0;
 	private boosted = 0;
+	private owner?: ComputationLease;
+	private releaseOwner?: () => void;
+	private ownerBoosted = false;
 	private startedAt?: number;
 	private exitedAt?: number;
 	private launch?: "speculative" | "authoritative";
@@ -592,8 +595,34 @@ export class ComputationLease {
 	constructor(acceptScope?: (scope: ExecutionScope, salvage?: boolean) => boolean) {
 		if (acceptScope) this.scopeOwner = new WeakRef(acceptScope);
 	}
-	derive(): ComputationLease {
-		return new ComputationLease(this.scopeOwner?.deref());
+	derive(options?: { readonly attachOwner?: boolean }): ComputationLease {
+		const child = new ComputationLease(this.scopeOwner?.deref());
+		if (options?.attachOwner) child.owner = this;
+		return child;
+	}
+	detachOwner(): void {
+		this.owner = undefined;
+		this.ownerBoosted = false;
+		const release = this.releaseOwner;
+		this.releaseOwner = undefined;
+		release?.();
+	}
+	private syncOwner(): void {
+		if (!this.owner) return;
+		if (this.consumers === 0) {
+			this.ownerBoosted = false;
+			const release = this.releaseOwner;
+			this.releaseOwner = undefined;
+			release?.();
+			return;
+		}
+		const boost = this.boosted > 0;
+		if (!this.releaseOwner || this.ownerBoosted !== boost) {
+			const prev = this.releaseOwner;
+			this.ownerBoosted = boost;
+			this.releaseOwner = this.owner.retain({ boosted: boost });
+			prev?.();
+		}
 	}
 	get activeConsumers(): number { return this.consumers; }
 	get isBoosted(): boolean { return this.boosted > 0; }
@@ -648,15 +677,17 @@ export class ComputationLease {
 	}
 	reaches(target: ComputationLease): boolean {
 		if (this === target) return true;
-		if (!this.waitingOn.size) return false;
+		if (!this.waitingOn.size && !this.owner) return false;
 		const visited = new Set<ComputationLease>([this]);
 		const queue = [...this.waitingOn.keys()];
+		if (this.owner) queue.push(this.owner);
 		for (let i = 0; i < queue.length; i++) {
 			const cur = queue[i]!;
 			if (cur === target) return true;
 			if (visited.has(cur)) continue;
 			visited.add(cur);
 			for (const peer of cur.waitingOn.keys()) if (!visited.has(peer)) queue.push(peer);
+			if (cur.owner && !visited.has(cur.owner)) queue.push(cur.owner);
 		}
 		return false;
 	}
@@ -695,6 +726,7 @@ export class ComputationLease {
 		const wasBoosted = this.boosted > 0;
 		this.consumers++;
 		if (boost) this.boosted++;
+		this.syncOwner();
 		if (!wasBoosted && this.boosted > 0) for (const fn of [...this.boostListeners]) fn(true);
 		let waitEntry: { readonly signal: AbortSignal; readonly boosted: boolean; readonly stops: Map<object, () => void> } | undefined;
 		if (signal && !signal.aborted) {
@@ -717,6 +749,7 @@ export class ComputationLease {
 			const prevBoosted = this.boosted > 0;
 			this.consumers = Math.max(0, this.consumers - 1);
 			if (boost) this.boosted = Math.max(0, this.boosted - 1);
+			this.syncOwner();
 			if (prevBoosted && this.boosted === 0) for (const fn of [...this.boostListeners]) fn(false);
 			if (this.consumers === 0) for (const fn of [...this.idleListeners]) fn();
 		};
