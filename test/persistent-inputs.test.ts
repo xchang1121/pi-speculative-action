@@ -7,13 +7,13 @@ import { link, mkdir, mkdtemp, open, lstat, rm, symlink, utimes, writeFile } fro
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import type { ArtifactReference } from "../src/content-chunks.ts";
-import { digestObject, filesystemPathKey, type Sha256Digest } from "../src/primitives.ts";
+import type { ArtifactReference, ContentChunkPool } from "../src/content-chunks.ts";
+import { digestObject, filesystemPathKey, sha256Digest, type Sha256Digest } from "../src/primitives.ts";
 import { captureFileContent, CONTENT_CHUNK_BYTES, readContent } from "../src/content-chunks.ts";
 import { evaluateResourceQuery, ResourceObjectInputs } from "../src/agent-execution-world.ts";
 import { PI_ACTION_SEMANTICS } from "../src/action-semantics.ts";
 import { SpeculativeConfiguration } from "../src/config-schema.ts";
-import { WorkspaceSandboxService, WorkspaceStructureCapture } from "../src/workspace-sandbox.ts";
+import { WorkspaceSandboxService, WorkspaceStructureCapture, type WorkspaceTransactionDriver } from "../src/workspace-sandbox.ts";
 import { FILESYSTEM_METADATA_FIELDS } from "../src/filesystem-evidence.ts";
 import {
 	ResourceInputSession,
@@ -1001,4 +1001,63 @@ test("captured grep prefilter skips disk writes for non-matching files while pre
 		manager.close();
 		await profile.dispose();
 	}
+});
+
+linux("detached child workspace delta survives parent transaction abort and sandbox disposal while coalescing concurrent exits", async () => {
+	await using f = disposable(await fixture());
+	await writeFile(path.join(f.root, "alpha.txt"), "alpha-v0\n");
+	await writeFile(path.join(f.root, "beta.txt"), "beta-v0\n");
+	await writeFile(path.join(f.root, "gamma.txt"), "gamma-v0\n");
+	await using sandbox = disposable(new WorkspaceSandboxService(f.store));
+	type Delta = Awaited<ReturnType<NonNullable<Awaited<ReturnType<WorkspaceTransactionDriver["begin"]>>["extractInterval"]>>>;
+	let detachedA: Delta | undefined;
+	let detachedB: Delta | undefined;
+	let detachedC: Delta | undefined;
+	let contentsPool: ContentChunkPool | undefined;
+	try {
+		await sandbox.withWorkspace(f.root, async (ws) => {
+			contentsPool = ws.contents;
+			const tx = await ws.transactions.begin();
+			const ownership = (target: string, read: string, startedAt: number, endedAt: number) => async () => ({
+				writes: [{ at: endedAt, operands: [{ path: target, followFinal: true }] }],
+				observed: new Map([[read, { followAt: endedAt }]]),
+				startedAt,
+				endedAt,
+				interfered: () => Promise.resolve(false),
+			});
+			const t0 = Date.now();
+			const cpA = tx.checkpoint!()!;
+			await writeFile(path.join(ws.sandboxRoot, "alpha.txt"), "alpha-v1\n");
+			const t1 = Date.now();
+			detachedA = await tx.extractInterval!(cpA, ownership("alpha.txt", "beta.txt", t0, t1));
+			// Ledger advances on A's fenced settlement; B and C share the advanced checkpoint and coalesce on concurrent exit.
+			const cpBC = tx.checkpoint!()!;
+			await writeFile(path.join(ws.sandboxRoot, "beta.txt"), "beta-v1\n");
+			await writeFile(path.join(ws.sandboxRoot, "gamma.txt"), "gamma-v1\n");
+			const t2 = Date.now();
+			[detachedB, detachedC] = await Promise.all([
+				tx.extractInterval!(cpBC, ownership("beta.txt", "alpha.txt", t1, t2)),
+				tx.extractInterval!(cpBC, ownership("gamma.txt", "alpha.txt", t1, t2)),
+			]);
+			await tx.abort();
+		});
+		expect(detachedA?.complete).toBe(true);
+		expect(detachedB?.complete).toBe(true);
+		expect(detachedC?.complete).toBe(true);
+		if (detachedA?.complete && detachedB?.complete && detachedC?.complete) {
+			expect(await detachedA.before.digest("alpha.txt")).toBe(sha256Digest(Buffer.from("alpha-v0\n")));
+			expect(await detachedB.before.digest("alpha.txt")).toBe(sha256Digest(Buffer.from("alpha-v1\n")));
+			expect(await detachedB.before.digest("beta.txt")).toBe(sha256Digest(Buffer.from("beta-v0\n")));
+			expect(await detachedC.before.digest("alpha.txt")).toBe(sha256Digest(Buffer.from("alpha-v1\n")));
+			expect(await detachedC.before.digest("gamma.txt")).toBe(sha256Digest(Buffer.from("gamma-v0\n")));
+			expect((await detachedA.before.entry("alpha.txt"))?.kind).toBe("file");
+			expect((await detachedB.before.entry("beta.txt"))?.kind).toBe("file");
+		}
+	} finally {
+		if (detachedA?.complete) await detachedA.release?.();
+		if (detachedB?.complete) await detachedB.release?.();
+		if (detachedC?.complete) await detachedC.release?.();
+	}
+	await sandbox.dispose();
+	if (contentsPool) expect(contentsPool.openChunks).toBe(0);
 });

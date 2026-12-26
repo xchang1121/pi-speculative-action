@@ -1052,6 +1052,32 @@ function hasPrivateInterferenceInSnapshot(
 	const live = resolvePrivateOverlay(session.mounts, target);
 	return Boolean(live && writes.hasAncestorOrSelf(path.join(live.overlay.upperDir, live.relative)));
 }
+function collectNamingWrites(
+	writes: readonly WorkspaceWriteRecord[] | undefined,
+	namedWorkspacePaths: Set<string>,
+): boolean {
+	let hasParent = false;
+	for (const op of writes ?? []) {
+		if (!op.naming) continue;
+		for (const operand of op.operands) {
+			if (operand.path.split("/").includes("..")) hasParent = true;
+			else namedWorkspacePaths.add(slash(path.posix.normalize(operand.path)));
+		}
+	}
+	return hasParent;
+}
+async function collectMovedPrivatePaths(writers: readonly SessionWriter[]): Promise<FilesystemPathIndex | undefined> {
+	const traces = await Promise.all(writers.filter((w) => w.trace).map(readWriterTrace));
+	const moved = new Set<string>();
+	for (const trace of traces) {
+		if (trace.unsafe) return undefined;
+		for (const write of trace.writes) {
+			if (!write.paths) return undefined;
+			if (write.paths.length > 1) for (const name of write.paths) moved.add(name);
+		}
+	}
+	return filesystemPathIndex([...moved]);
+}
 async function snapshotPrivateExit(
 	session: ActiveSession,
 	observations: readonly ExecutionObservation[],
@@ -1080,13 +1106,7 @@ async function snapshotPrivateExit(
 	let hasParentNamingWrite = false;
 	const namedWorkspacePaths = new Set<string>();
 	for (const writer of session.task.ownWriters) {
-		for (const op of writer.workspaceWrites ?? []) {
-			if (!op.naming) continue;
-			for (const operand of op.operands) {
-				if (operand.path.split("/").includes("..")) hasParentNamingWrite = true;
-				else namedWorkspacePaths.add(slash(path.posix.normalize(operand.path)));
-			}
-		}
+		if (collectNamingWrites(writer.workspaceWrites, namedWorkspacePaths)) hasParentNamingWrite = true;
 	}
 	const ownedSet = new Set(interval.owned);
 	let privateComplete = true;
@@ -1137,21 +1157,10 @@ async function snapshotPrivateExit(
 		);
 		foreignPrivateWrites = unsafe ? "unsafe" : collected.size ? filesystemPathIndex([...collected]) : undefined;
 	}
-	let movedPrivatePaths: FilesystemPathIndex | null | undefined;
-	if ([...external.before.values()].some((dep) => dep?.kind === "absence")) {
-		const traces = await Promise.all(session.task.ownWriters.filter((w) => w.trace).map(readWriterTrace));
-		const moved = new Set<string>();
-		let safe = true;
-		for (const trace of traces) {
-			if (trace.unsafe) { safe = false; break; }
-			for (const write of trace.writes) {
-				if (!write.paths) { safe = false; break; }
-				if (write.paths.length > 1) for (const name of write.paths) moved.add(name);
-			}
-			if (!safe) break;
-		}
-		movedPrivatePaths = safe ? filesystemPathIndex([...moved]) : null;
-	}
+	const movedPrivatePaths: FilesystemPathIndex | null | undefined =
+		[...external.before.values()].some((dep) => dep?.kind === "absence")
+			? ((await collectMovedPrivatePaths(session.task.ownWriters)) ?? null)
+			: undefined;
 	return {
 		excludedAbsentInSandbox, checkpointModified, hasParentNamingWrite, namedWorkspacePaths,
 		privateComplete, privateShadowedPaths, movedPrivatePaths, allUppersEmpty,
@@ -1186,31 +1195,6 @@ async function capturePrivateState(session: ActiveSession, targets?: ReadonlySet
 		...Array.from(layers, async (layer) => [layer, await captureFor(layer.structure)] as const),
 	] as const);
 	return { startedAt, mounts, versions, overlayVersions: new Map(entries) };
-}
-function isPrivateBackingShadowed(session: ActiveSession, target: string, checkDirContent: boolean): boolean {
-	const live = resolvePrivateOverlay(session.mounts, target);
-	const upperRoot = live ? live.overlay.upperDir : session.privateUpper;
-	const relative = live ? live.relative : target.replace(/^\/+/, "");
-	if (!relative) {
-		if (!checkDirContent) return false;
-		try {
-			return readdirSync(upperRoot).length > 0;
-		} catch {
-			return true;
-		}
-	}
-	for (let key = relative; key && key !== "."; key = path.dirname(key)) {
-		try {
-			const full = path.join(upperRoot, key);
-			const st = lstatSync(full, { bigint: true });
-			if (st.isCharacterDevice() && st.rdev === 0n) return true;
-			if (!st.isDirectory()) return true;
-			if (key === relative && checkDirContent && readdirSync(full).length > 0) return true;
-		} catch (error) {
-			if (!missing(error)) return true;
-		}
-	}
-	return false;
 }
 const isOverlayWhiteout = (entry: { readonly captured: { readonly info: BigIntStats } } | undefined) =>
 	Boolean(entry?.captured.info.isCharacterDevice() && entry.captured.info.rdev === 0n);
@@ -1364,7 +1348,8 @@ interface ObservedImage {
 	readonly prototype?: ExecPrototype;
 	readonly resolve: () => Promise<ExecPrototype | undefined>;
 }
-type ActorImageRecorder = (image: ObservedImage) => void;
+type ObserveCompletion = Extract<HeldExecDecision, { kind: "continue" }>["observeCompletion"];
+type ActorImageRecorder = (image: ObservedImage) => ObserveCompletion;
 interface ObservedProcessResult {
 	readonly prototype: ExecPrototype;
 	readonly observation: ExecutionObservation;
@@ -2105,7 +2090,49 @@ export class LinuxProcessReuseBackend {
 			request.signal?.throwIfAborted();
 			const ready = await this.resolveReady();
 			const files = this.fileInputs(options.sourceRoot, publishSignal, nativeObs?.inputs);
-			lifetime.defer(() => Promise.resolve(files?.[Symbol.asyncDispose]()).catch(() => undefined));
+			let filesRefs = files ? 1 : 0;
+			let filesDisposed = false;
+			let parentFilesReleased = false;
+			const retainFiles = (): (() => void) => {
+				if (!files || filesDisposed) return () => {};
+				filesRefs++;
+				let released = false;
+				return () => {
+					if (released) return;
+					released = true;
+					if (--filesRefs > 0 || filesDisposed) return;
+					filesDisposed = true;
+					void this.publications.track(
+						runDetachedPublication(async () => {
+							try {
+								if (!publishSignal.aborted) {
+									await this.yieldPublication(undefined, publishSignal);
+									await this.publishFileInputs(files);
+								}
+							} catch {
+								/* Best-effort background input publication. */
+							} finally {
+								await Promise.resolve(files[Symbol.asyncDispose]()).catch(() => undefined);
+							}
+						}),
+					);
+				};
+			};
+			const releaseParentFilesOnce = async (view?: FilesystemReadView) => {
+				if (parentFilesReleased) return;
+				parentFilesReleased = true;
+				if (!files || filesDisposed || --filesRefs > 0) return;
+				filesDisposed = true;
+				try {
+					if (!publishSignal.aborted && view) {
+						await this.yieldPublication(undefined, publishSignal);
+						await this.publishFileInputs(files, undefined, view);
+					}
+				} finally {
+					await Promise.resolve(files[Symbol.asyncDispose]()).catch(() => undefined);
+				}
+			};
+			lifetime.defer(() => releaseParentFilesOnce());
 			// Watch from before execution; post-exit hashes alone cannot establish what the process read.
 			const rootWatch = this.watchRoot(ready.collector, options.sourceRoot);
 			const proof = rootWatch.proof;
@@ -2158,19 +2185,9 @@ export class LinuxProcessReuseBackend {
 				}
 				return items;
 			};
-			type ActorChildRecord = {
-				readonly source: ObservedImage;
-				readonly startedAt: number;
-				readonly since: bigint | undefined;
-				readonly lease: ComputationLease;
-				readonly reservation?: ProcessReservation;
-				readonly releaseRunningLease: () => void;
-			};
-			const activeChildren: ActorChildRecord[] = [];
-			const childClosures: Promise<void>[] = [];
-			let commandExited = false;
 			const sealedNativeChildren: Array<{ readonly pid: number; readonly sealed: SealedChildSummary; readonly evidence: DynamicDependencyCertificate }> = [];
 			const fallbackObservations: ExecutionObservation[] = [];
+			const childStage2: Promise<void>[] = [];
 			let coldInspected = 0;
 			let interceptAllActive = false;
 			let activeBoundary: LinuxHeldExecBoundary | undefined;
@@ -2183,73 +2200,6 @@ export class LinuxProcessReuseBackend {
 					this.syncHeldExecFilter(activeBoundary);
 				} else if (force) this.syncHeldExecFilter(activeBoundary);
 			};
-			const yieldIdle = (target?: ComputationLease) => {
-				if (target && (target.isBoosted || target.activeConsumers > 0)) return Promise.resolve();
-				if (!target) return waitForForegroundIdle(publishSignal, this.publicationDemand.signal);
-				const demand = new AbortController();
-				const stop = target.onBoost((boosted) => { if (boosted) demand.abort(); });
-				return waitForForegroundIdle(publishSignal, AbortSignal.any([this.publicationDemand.signal, demand.signal])).finally(stop);
-			};
-			const sealNativeInterval = async (spec: {
-				readonly hostFacts: HostFactCache;
-				readonly since: bigint | undefined;
-				readonly prototype: ExecPrototype;
-				readonly observation: ExecutionObservation;
-				readonly exit: ExitOutcome;
-				readonly computation: TimelineInterval;
-				readonly effects: IntervalEffectsProof;
-				readonly whole: boolean;
-				readonly intervalLease: ComputationLease;
-				readonly reservation?: ProcessReservation;
-				readonly ephemeralPaths?: ReadonlySet<string>;
-				readonly replayed: readonly ReplayedActorChild[];
-				readonly trustedRuns?: readonly DynamicDependencyCertificate[];
-			}): Promise<ProcessPublication | undefined> => {
-				const tag = spec.whole ? "command" : "child";
-				const fail = (reason: string) => {
-					this.setError(undefined, `actor_${tag}_unpublished:${reason}`, "tainted");
-					this.handoffs.withdraw(spec.reservation?.work);
-					return undefined;
-				};
-				if (spec.effects.kind === "unproven") return fail([...spec.observation.incompleteReasons, spec.effects.reason].join(","));
-				const blockingTaints = spec.observation.taints.filter((t) => !acceptedReplayTaints().includes(t));
-				if (!spec.observation.complete || spec.observation.incompleteReasons.length || blockingTaints.length)
-					return fail([...spec.observation.incompleteReasons, ...blockingTaints].join(","));
-				if (spec.observation.paths.length > speculativeConfig().processReuse.maxObservedInputs)
-					return fail("observed_inputs_limit");
-				await yieldIdle(spec.whole ? undefined : spec.intervalLease);
-				try {
-					const evidence = await captureDependencies(
-						{
-							kind: "native", hostFacts: spec.hostFacts, proof: proof.at(spec.since), ephemeralPaths: spec.ephemeralPaths,
-							signal: publishSignal, validationCache: rootWatch.validationCache, trustedRuns: spec.trustedRuns,
-						},
-						[spec.observation],
-						spec.replayed.map((child) => ({ complete: true, ...(child.tree ? { tree: child.tree } : {}), taints: child.taints })),
-					);
-					const dependencyCertificate = buildCapturedDependencyCertificate(evidence);
-					const input = replayableInput(
-						ACTOR_PRODUCER, spec.prototype, dependencyCertificate, spec.observation,
-						spec.computation.completedAt - spec.computation.startedAt, spec.exit,
-					);
-					if (!evidence.validateProof || !input) {
-						const late = [...evidence.taints.filter((t) => !acceptedReplayTaints().includes(t)), ...evidence.incompleteReasons];
-						if (late.length) this.setError(undefined, `actor_${tag}_unpublished:${late.join(",")}`, "tainted");
-						this.handoffs.withdraw(spec.reservation?.work);
-						return undefined;
-					}
-					return {
-						input, whole: spec.whole, effects: spec.effects, output: spec.observation.output ?? [],
-						computation: spec.computation, signal: publishSignal, scope: actorScope, lease: spec.intervalLease,
-						reservation: spec.reservation, validate: evidence.validateProof,
-						controlledSocket: spec.observation.controlledSocketUsed ? channel : undefined,
-					};
-				} catch (error) {
-					this.setError(undefined, `actor_${tag}:${errorMessage(error)}`);
-					this.handoffs.withdraw(spec.reservation?.work);
-					return undefined;
-				}
-			};
 			const withNativeFacts = <T>(run: (view: FilesystemReadView, hostFacts: HostFactCache) => Promise<T>) =>
 				withFilesystemReadView(undefined, async (view) => {
 					syncDomainFacts(rootWatch);
@@ -2261,105 +2211,7 @@ export class LinuxProcessReuseBackend {
 				const terminal = events?.at(-1);
 				return terminal?.name === "terminated" && terminal.result !== undefined ? terminal.result : undefined;
 			};
-			const retireChild = (child: ActorChildRecord, exitResult: number | undefined) => {
-				child.releaseRunningLease();
-				if (child.reservation && exitResult !== undefined && (exitResult & 127) === 0 && !replayed.has(child.source.pid))
-					this.handoffs.delivered(child.reservation.work);
-			};
-			const closeActorChild = async (
-				child: ActorChildRecord,
-				snap: TraceTail,
-				platformFingerprint: string,
-				shared?: { readonly view: FilesystemReadView; readonly hostFacts: HostFactCache },
-			): Promise<void> => {
-				let published = false;
-				try {
-					await yieldIdle(child.lease);
-					if (publishSignal.aborted || replayed.has(child.source.pid)) return;
-					const { source, startedAt } = child;
-					const events = snap.byPid.get(source.pid);
-					const exitResult = cleanExitResult(events);
-					if (!events || exitResult === undefined) return;
-					const start = installedImageStart(events, source.installed);
-					if (start < 0 || (exitResult & 127) !== 0 || events.slice(0, start).some((e) => e.name === "terminated")) return;
-					const runWithView = async (view: FilesystemReadView, hostFacts: HostFactCache) => {
-						const endpoints = source.image.context.outputEndpoints;
-						const observed = await observeExecutionInterval(
-							snap,
-							{
-								image: source.image.executable, cwd: source.image.cwd, execution: { pid: source.pid, start },
-								outputEndpoints: endpoints, outputFlags: source.image.outputFlags ?? [0, 0],
-								captureOutput: true, platformFingerprint, scheduling: source.image.context.scheduling,
-								controlledSocket: channel, signal: publishSignal,
-							},
-							{ ...makeObserveEnv(view), requireEphemeralWrites: true },
-						);
-						if (observed.unsealedWrites || !observed.observation) {
-							if (canPublishCompleted) this.setError(undefined, "actor_child_unpublished:unsealed_writes", "tainted");
-							return;
-						}
-						const safeReplayed = collectSafeReplayed(observed.observation.pids ?? [], source.pid, endpoints, observed.ephemeralPaths);
-						const effects = safeReplayed && canPublishCompleted ? nativeIntervalEffects(observed.observation, false) : undefined;
-						if (effects?.kind === "unproven") this.setError(undefined, `actor_child_unpublished:${effects.reason}`, "tainted");
-						const childPrototype = effects?.kind === "empty" ? (source.prototype ?? (await source.resolve())) : undefined;
-						if (!safeReplayed || !childPrototype || effects?.kind !== "empty") {
-							fallbackObservations.push(observed.observation);
-							return;
-						}
-						const entry = await sealNativeInterval({
-							hostFacts, since: child.since, prototype: childPrototype, observation: observed.observation,
-							exit: { kind: "code", code: exitResult >> 8 },
-							computation: new TimelineInterval(startedAt, Math.max(startedAt, events.at(-1)!.start + monoToPerf)),
-							effects, whole: false, intervalLease: child.lease, reservation: child.reservation,
-							ephemeralPaths: observed.ephemeralPaths, replayed: safeReplayed,
-						});
-						if (!entry) { fallbackObservations.push(observed.observation); return; }
-						await this.publishIntervalCertificate(entry);
-						published = true;
-						if (entry.input.dependencyCertificate.complete) {
-							const sealed = buildSealedChildSummary(
-								start, events[start]?.order, observed.observation, observed.observation.output, endpoints, observed.ephemeralPaths,
-							);
-							if (sealed) sealedNativeChildren.push({ pid: source.pid, sealed, evidence: entry.input.dependencyCertificate });
-						}
-					};
-					if (shared) await runWithView(shared.view, shared.hostFacts);
-					else await withNativeFacts(runWithView);
-				} catch (error) {
-					this.setError(undefined, `actor_child:${errorMessage(error)}`);
-				} finally {
-					if (!published) this.handoffs.withdraw(child.reservation?.work);
-				}
-			};
 			const resolvedPlatform = () => prototype?.platformFingerprint ?? this.resolvePlatformFingerprint();
-			const childExitDriver = createEventDriver(async () => {
-				if (commandExited || !activeChildren.length || publishSignal.aborted) return;
-				const snap = await trace.read().catch(() => undefined);
-				if (!snap || commandExited || publishSignal.aborted) return;
-				const readyPlatform = await resolvedPlatform();
-				for (let i = activeChildren.length - 1; i >= 0; i--) {
-					const child = activeChildren[i]!;
-					const exitResult = cleanExitResult(snap.byPid.get(child.source.pid));
-					if (exitResult === undefined) continue;
-					activeChildren.splice(i, 1);
-					retireChild(child, exitResult);
-					childClosures.push(closeActorChild(child, snap, readyPlatform));
-				}
-			});
-			const stopActorChildNotify = recording.onTrace(() => {
-				if (!commandExited && activeChildren.length && !publishSignal.aborted) childExitDriver.trigger();
-			});
-			const clearActiveChildren = () => {
-				for (const child of activeChildren.splice(0)) {
-					child.releaseRunningLease();
-					this.handoffs.withdraw(child.reservation?.work);
-				}
-			};
-			lifetime.defer(() => {
-				stopActorChildNotify();
-				childExitDriver.clear();
-				clearActiveChildren();
-			});
 			const spawn = (held: boolean) => {
 				started = true;
 				return runSpawn([ready.dispatcher, "--output-channel=3", ...command], {
@@ -2381,13 +2233,123 @@ export class LinuxProcessReuseBackend {
 						(pid === root.pid && image.executable === root.executable) || replayed.has(pid) ||
 						!isPublishableOutputEndpoints(image.context.outputEndpoints)
 					)
-						return;
-					const childLease = lease.derive();
-					const reservation = child.prototype ? this.reserveHandoff(child.prototype, actorScope, childLease, publishSignal) : undefined;
-					activeChildren.push({
-						source: child, startedAt: performance.now(), since: proof.version(),
-						lease: childLease, reservation, releaseRunningLease: childLease.retain({ signal: publishSignal }),
-					});
+						return undefined;
+					const childLease = lease.derive({ attachOwner: true });
+					const since = proof.version();
+					const startedAt = performance.now();
+					const reservation = child.prototype
+						? this.reserveHandoff(child.prototype, actorScope, childLease, publishSignal)
+						: undefined;
+					return async (_durationMs, clock) => {
+						childLease.detachOwner();
+						if (!clock || publishSignal.aborted || replayed.has(pid)) {
+							this.handoffs.withdraw(reservation?.work);
+							return;
+						}
+						let handedOff = false;
+						try {
+							const snap = await trace.read();
+							const events = snap.byPid.get(pid);
+							const exitResult = cleanExitResult(events);
+							if (!events || exitResult === undefined) return;
+							const start = installedImageStart(events, child.installed);
+							if (start < 0 || (exitResult & 127) !== 0 || events.slice(0, start).some((e) => e.name === "terminated"))
+								return;
+							const endpoints = image.context.outputEndpoints;
+							const platformFingerprint = await resolvedPlatform();
+							const observed = await withFilesystemReadView(undefined, (view) =>
+								observeExecutionInterval(
+									snap,
+									{
+										image: image.executable, cwd: image.cwd, execution: { pid, start },
+										outputEndpoints: endpoints, outputFlags: image.outputFlags ?? [0, 0],
+										captureOutput: true, platformFingerprint, scheduling: image.context.scheduling,
+										controlledSocket: channel, signal: publishSignal,
+									},
+									{ ...makeObserveEnv(view), requireEphemeralWrites: true },
+								),
+							);
+							if (observed.unsealedWrites || !observed.observation) {
+								if (canPublishCompleted) this.setError(undefined, "actor_child_unpublished:unsealed_writes", "tainted");
+								return;
+							}
+							const safeReplayed = collectSafeReplayed(observed.observation.pids ?? [], pid, endpoints, observed.ephemeralPaths);
+							const effects = safeReplayed && canPublishCompleted ? nativeIntervalEffects(observed.observation, false) : undefined;
+							if (effects?.kind === "unproven") this.setError(undefined, `actor_child_unpublished:${effects.reason}`, "tainted");
+							if (!safeReplayed || effects?.kind !== "empty") {
+								fallbackObservations.push(observed.observation);
+								return;
+							}
+							if (reservation) this.handoffs.delivered(reservation.work);
+							const releaseFilesRef = retainFiles();
+							const releaseChannelRef = observed.observation.controlledSocketUsed ? channel?.retain() : undefined;
+							const startOrder = events[start]?.order;
+							const childObservation = observed.observation;
+							const childEphemeral = observed.ephemeralPaths;
+							const childComputation = new TimelineInterval(
+								startedAt,
+								Math.max(startedAt, events.at(-1)!.start + monoToPerf),
+							);
+							const childSignal = reservation
+								? AbortSignal.any([publishSignal, reservation.work.signal])
+								: publishSignal;
+							handedOff = true;
+							childStage2.push(
+								this.publications.track(
+									runDetachedPublication(() =>
+										this.sealDetachedInterval({
+											tag: "child",
+											runWithEnv: (run) =>
+												withNativeFacts((_view, hostFacts) =>
+													run({
+														kind: "native",
+														hostFacts,
+														proof: proof.at(since),
+														ephemeralPaths: childEphemeral,
+														signal: childSignal,
+														validationCache: rootWatch.validationCache,
+													}),
+												),
+											observations: [childObservation],
+											runs: safeReplayed.map((c) => ({ complete: true, ...(c.tree ? { tree: c.tree } : {}), taints: c.taints })),
+											producer: ACTOR_PRODUCER,
+											prototype: child.prototype ?? (() => child.resolve()),
+											observation: childObservation,
+											observedProcessMs: childComputation.completedAt - childComputation.startedAt,
+											computation: childComputation,
+											exit: { kind: "code", code: exitResult >> 8 },
+											output: childObservation.output ?? [],
+											effects,
+											whole: false,
+											lease: childLease,
+											reservation,
+											scope: actorScope,
+											signal: childSignal,
+											controlledSocket: childObservation.controlledSocketUsed ? channel : undefined,
+											requireValidateProof: true,
+											onEvidenceSealed: (depCert, _evidence, transferable) => {
+												if (transferable && depCert.complete) {
+													const sealed = buildSealedChildSummary(
+														start, startOrder, childObservation, childObservation.output, endpoints, childEphemeral,
+													);
+													if (sealed) sealedNativeChildren.push({ pid, sealed, evidence: depCert });
+												}
+											},
+											onUnpublished: (obs) => fallbackObservations.push(obs),
+											releaseResources: () => {
+												releaseFilesRef();
+												releaseChannelRef?.();
+											},
+										}),
+									),
+								),
+							);
+						} catch (error) {
+							this.setError(undefined, `actor_child:${errorMessage(error)}`);
+						} finally {
+							if (!handedOff) this.handoffs.withdraw(reservation?.work);
+						}
+					};
 				} : undefined;
 				const runHeldDecision = async (held: HeldExecProcess, preBarrier: boolean): Promise<HeldExecDecision> => {
 					if (root.skip(held.pid)) return { kind: "continue" };
@@ -2451,29 +2413,16 @@ export class LinuxProcessReuseBackend {
 				? { shell: invocation.shell, cwd: request.cwd, output, outputEndpoints, prototype, scheduling, computation: new TimelineInterval(began, ended), reservation: topReservation }
 				: undefined;
 			const finishActorCommand = async () => {
-				commandExited = true;
-				stopActorChildNotify();
-				childExitDriver.clear();
-				await yieldIdle();
-				if (publishSignal.aborted || (!activeChildren.length && !childClosures.length && !canAdopt && !files)) {
+				await this.yieldPublication(undefined, publishSignal);
+				if (publishSignal.aborted || (!canAdopt && !files)) {
 					this.handoffs.withdraw(rootInterval?.reservation?.work);
-					clearActiveChildren();
 					return;
 				}
+				if (childStage2.length) await Promise.allSettled(childStage2);
 				const platformFingerprint = await resolvedPlatform();
 				const snapshotTrace = await trace.read();
 				await withNativeFacts(async (view, hostFacts) => {
 					try {
-						const remaining = activeChildren.splice(0);
-						for (const child of remaining) retireChild(child, cleanExitResult(snapshotTrace.byPid.get(child.source.pid)));
-						if (remaining.length && !publishSignal.aborted) {
-							await mapFilesystem(
-								remaining,
-								(child) => closeActorChild(child, snapshotTrace, platformFingerprint, { view, hostFacts }),
-								publishSignal,
-							);
-						}
-						if (childClosures.length) await Promise.allSettled(childClosures);
 						if (rootInterval && !publishSignal.aborted) {
 							const rootCaptureOutput = canAdopt && rootInterval.output.captureComplete !== false;
 							const rootSealedChildren = buildSealedChildren(sealedNativeChildren, rootCaptureOutput, rootInterval.outputEndpoints);
@@ -2494,31 +2443,44 @@ export class LinuxProcessReuseBackend {
 							for (const child of matchedSealed) for (const p of child.sealed.pids) if (p !== child.pid) coveredPids.add(p);
 							const trustedRuns = matchedSealed.filter((child) => !coveredPids.has(child.pid)).map((child) => child.evidence);
 							const wholeReplayed = collectSafeReplayed(observation.pids ?? [], undefined, rootInterval.outputEndpoints, wholeObserved.ephemeralPaths);
-							let wholePublished = false;
 							if (canAdopt && canPublishCompleted && rootInterval.prototype && rootInterval.output.captureComplete !== false && wholeReplayed) {
-								const entry = await sealNativeInterval({
-									hostFacts, since: rootSince, prototype: rootInterval.prototype, observation,
-									exit: exitOutcome(rootInterval.output), computation: rootInterval.computation,
-									reservation: rootInterval.reservation, effects: nativeIntervalEffects(observation, wholeObserved.unsealedWrites),
-									whole: true, intervalLease: lease, ephemeralPaths: wholeObserved.ephemeralPaths,
-									replayed: wholeReplayed, trustedRuns,
+								await this.sealDetachedInterval({
+									tag: "command",
+									env: {
+										kind: "native", hostFacts, proof: proof.at(rootSince),
+										ephemeralPaths: wholeObserved.ephemeralPaths, signal: publishSignal,
+										validationCache: rootWatch.validationCache, trustedRuns,
+									},
+									observations: [observation],
+									runs: wholeReplayed.map((child) => ({ complete: true, ...(child.tree ? { tree: child.tree } : {}), taints: child.taints })),
+									producer: ACTOR_PRODUCER,
+									prototype: rootInterval.prototype,
+									observation,
+									observedProcessMs: rootInterval.computation.completedAt - rootInterval.computation.startedAt,
+									computation: rootInterval.computation,
+									exit: exitOutcome(rootInterval.output),
+									output: observation.output ?? [],
+									effects: nativeIntervalEffects(observation, wholeObserved.unsealedWrites),
+									whole: true,
+									lease,
+									reservation: rootInterval.reservation,
+									scope: actorScope,
+									signal: publishSignal,
+									controlledSocket: observation.controlledSocketUsed ? channel : undefined,
+									requireValidateProof: true,
+									onUnpublished: (obs) => fallbackObservations.push(obs),
 								});
-								if (entry) {
-									await this.publishIntervalCertificate(entry);
-									wholePublished = true;
-								}
 							} else {
 								this.handoffs.withdraw(rootInterval.reservation?.work);
+								fallbackObservations.push(observation);
 							}
-							if (!wholePublished) fallbackObservations.push(observation);
 						}
 					} finally {
-						if (files && !publishSignal.aborted) {
-							await yieldIdle();
+						if (files && !publishSignal.aborted && fallbackObservations.length) {
+							await this.yieldPublication(undefined, publishSignal);
 							await hostFacts.persistWorkspaceInputs(fallbackObservations);
-							await yieldIdle();
-							await this.publishFileInputs(files, undefined, view);
 						}
+						await releaseParentFilesOnce(view);
 					}
 				});
 			};
@@ -2532,7 +2494,7 @@ export class LinuxProcessReuseBackend {
 						.catch((error) => this.setError(undefined, `actor_observation:${errorMessage(error)}`)),
 				);
 			} else {
-				await finishActorCommand();
+				this.handoffs.withdraw(rootInterval?.reservation?.work);
 			}
 		} catch (error) {
 			this.setError(undefined, `actor_observation:${errorMessage(error)}`);
@@ -4520,7 +4482,6 @@ export class LinuxProcessReuseBackend {
 														beforeView: before,
 														effects,
 														external,
-														privateInterval,
 														privateExit,
 														resolvedTargets: delta.resolvedTargets,
 														continuity: { hostSince: runHostSince, privateUntil: own.endedAt },
@@ -4563,8 +4524,8 @@ export class LinuxProcessReuseBackend {
 															);
 														}
 													},
-													releaseResources: () => {
-														delta.release?.();
+													releaseResources: async () => {
+														await delta.release?.();
 														releaseChannel?.();
 													},
 												}),
@@ -4635,7 +4596,7 @@ export class LinuxProcessReuseBackend {
 	/** Unified Stage-2 detached interval sealing and publication shared by Actor and speculative intervals. */
 	private async sealDetachedInterval(spec: {
 		readonly tag: "command" | "child";
-		readonly env: DependencyCaptureEnv | (() => Promise<DependencyCaptureEnv>);
+		readonly env?: DependencyCaptureEnv | (() => Promise<DependencyCaptureEnv>);
 		readonly runWithEnv?: <T>(run: (env: DependencyCaptureEnv) => Promise<T>) => Promise<T>;
 		readonly observations: readonly ExecutionObservation[];
 		readonly runs: readonly DynamicDependencyCertificate[];
@@ -4663,7 +4624,7 @@ export class LinuxProcessReuseBackend {
 			transferable: boolean,
 		) => void;
 		readonly onUnpublished?: (observation: ExecutionObservation) => void;
-		readonly releaseResources?: () => void;
+		readonly releaseResources?: () => void | Promise<void>;
 	}): Promise<void> {
 		this.activeIntervalPublications++;
 		let published = false;
@@ -4725,7 +4686,7 @@ export class LinuxProcessReuseBackend {
 					}
 				};
 				if (publishable) {
-					await this.publishIntervalCertificate({
+					published = await this.publishIntervalCertificate({
 						input: input!,
 						whole: spec.whole,
 						effects: provenEffects,
@@ -4744,7 +4705,7 @@ export class LinuxProcessReuseBackend {
 						controlledSocket: spec.controlledSocket,
 						reservation: spec.reservation,
 					});
-					published = true;
+					if (!published) spec.onUnpublished?.(spec.observation);
 				} else {
 					if (typeof spec.computation === "function") spec.computation(performance.now());
 					spec.onEvidenceSealed?.(depCert, evidence, transferable);
@@ -4754,7 +4715,7 @@ export class LinuxProcessReuseBackend {
 				}
 			};
 			if (spec.runWithEnv) await spec.runWithEnv(executeSeal);
-			else await executeSeal(typeof spec.env === "function" ? await spec.env() : spec.env);
+			else await executeSeal(typeof spec.env === "function" ? await spec.env() : spec.env!);
 		} catch (error) {
 			if (!spec.signal.aborted) {
 				this.setError(spec.task, `${spec.task ? "detached_child" : `actor_${spec.tag}`}:${errorMessage(error)}`);
@@ -4763,7 +4724,7 @@ export class LinuxProcessReuseBackend {
 		} finally {
 			if (!published) this.handoffs.withdraw(spec.reservation?.work);
 			try {
-				spec.releaseResources?.();
+				await spec.releaseResources?.();
 			} finally {
 				if (--this.activeIntervalPublications === 0 && this.dirtyFlushPending)
 					this.scheduleDirtyFlush(true);
@@ -4773,7 +4734,10 @@ export class LinuxProcessReuseBackend {
 	private async publishIntervalCertificate(entry: ProcessPublication) {
 		const { reservation, signal, input, task, whole } = entry;
 		const decline = () => this.handoffs.withdraw(reservation?.work);
-		if (signal.aborted) return decline();
+		if (signal.aborted) {
+			decline();
+			return false;
+		}
 		let published = false;
 		// Capture exactly one interval at a time. A large sibling cannot exhaust a shared capture.
 		await this.store.withPublication(async () => {
@@ -4812,6 +4776,7 @@ export class LinuxProcessReuseBackend {
 			}
 		}, true, this.handoffs.residentArtifacts);
 		if (published) this.syncHeldExecFilter();
+		return published;
 	}
 	private async sealSessionEvidence(session: ActiveSession): Promise<SandboxWorkspaceChange[]> {
 		const pendingOutlet = session.sealing.pendingOutlet;
@@ -5255,7 +5220,7 @@ export class LinuxProcessReuseBackend {
 					const after = await stat(executable, { bigint: true }).catch(() => undefined);
 					if (!after || !sameFilesystemIdentity(installedStat, after)) return;
 					const { output } = await TimelineInterval.collect(() =>
-						captureFileDigest(executable, Infinity, process.signal, false, undefined, after));
+						captureFileDigest(executable, Infinity, this.publicationController.signal, false, undefined, after));
 					const digest = `sha256:${output.hash}` as const;
 					if (!sameFilesystemIdentity(installedStat, output.stat)) return;
 					return describe(digest);
@@ -5263,8 +5228,8 @@ export class LinuxProcessReuseBackend {
 				let verified: ReturnType<typeof resolveImage> | undefined;
 				const resolve = () => verified ??= resolveImage();
 				const readyPrototype = identity ?? (cachedExe ? describe(`sha256:${cachedExe.hash}`) : undefined);
-				record?.({ pid: process.pid, image: snapshot, installed: installedStat, ...(readyPrototype ? { prototype: readyPrototype } : {}), resolve });
-				return measured({ kind: "continue" });
+				const observeCompletion = record?.({ pid: process.pid, image: snapshot, installed: installedStat, ...(readyPrototype ? { prototype: readyPrototype } : {}), resolve });
+				return measured({ kind: "continue", ...(observeCompletion ? { observeCompletion } : {}) });
 			};
 			if (!available) {
 				this.add(undefined, "misses");
@@ -5879,7 +5844,6 @@ type DependencyCaptureEnv =
 			readonly beforeView: WorkspaceVersionView;
 			readonly effects: WorkspaceTransactionDiff;
 			readonly external: Awaited<ReturnType<typeof privateCommits>>;
-			readonly privateInterval?: PrivateInterval;
 			readonly privateExit?: PrivateExitSnapshot;
 			readonly resolvedTargets?: ReadonlyMap<string, WorkspaceResolvedTarget>;
 			readonly continuity: {
@@ -6756,7 +6720,7 @@ async function captureDependencies(
 	};
 }> {
 	if (env.kind === "native") return captureNativeDependencies(env, observations, runs);
-	const { session, beforeView, effects, external, privateInterval, privateExit, resolvedTargets, continuity } = env;
+	const { session, beforeView, effects, external, privateExit, resolvedTargets, continuity } = env;
 	if (!effects.complete) throw new Error(`workspace effects are incomplete: ${effects.reason}`);
 	return withFilesystemReadView(undefined, async (hostReads) => {
 	await using privateReads = FilesystemReadView.ambient();
@@ -6873,25 +6837,7 @@ async function captureDependencies(
 		// Unrelated multi-path writes do not extend the lifetime of this private object.
 		const index = privateExit && privateExit.movedPrivatePaths !== undefined
 			? (privateExit.movedPrivatePaths ?? undefined)
-			: await (privateMovedPaths ??= Promise.all(
-			session.task.ownWriters
-				.filter((writer) => writer.trace)
-				.map(readWriterTrace),
-		).then(
-			(traces) => {
-				const moved = new Set<string>();
-				for (const trace of traces) {
-					if (trace.unsafe) return undefined;
-					for (const write of trace.writes) {
-						if (!write.paths) return undefined;
-						if (write.paths.length > 1) {
-							for (const name of write.paths) moved.add(name);
-						}
-					}
-				}
-				return filesystemPathIndex([...moved]);
-			},
-		));
+			: await (privateMovedPaths ??= collectMovedPrivatePaths(session.task.ownWriters));
 		return (
 			index !== undefined &&
 			!index.hasAncestorOrSelf(target) &&
@@ -7039,19 +6985,6 @@ async function captureDependencies(
 				if (isPrivateShadowedInSnapshot(session, privateExit, meta.path, true)) return "private_preimage";
 				if (isPrivateMountRoot && privateExit.changedMountRoots.has(mount.mountPath)) return "private_preimage";
 				if (hasPrivateInterferenceInSnapshot(session, privateExit, meta.path)) return "private_preimage";
-			} else if (privateInterval) {
-				if (isPrivateBackingShadowed(session, meta.path, true)) return "private_preimage";
-				if (isPrivateMountRoot) {
-					try {
-						const curUpper = lstatSync(mount.upperDir, { bigint: true });
-						if (!mount.initialUpperStat || !sameDirRootMetadata(curUpper, mount.initialUpperStat))
-							return "private_preimage";
-					} catch {
-						return "private_preimage";
-					}
-				}
-				if (await privateInterference(session, new Set([meta.path]), since, privateInterval.owned, privateInterval.until))
-					return "private_preimage";
 			}
 			const hostDir = await hostInput(meta.path);
 			if (!hostDir?.info.isDirectory() || !settledFilesystemStat(hostDir.info, since, meta.path))
@@ -7074,10 +7007,7 @@ async function captureDependencies(
 			: undefined;
 	};
 	const markClockConfinement = () => { taints.add("clock"); taints.add("confinement_observation"); };
-	const isPrivateShadowed = (target: string) =>
-		privateExit
-			? isPrivateShadowedInSnapshot(session, privateExit, target, true)
-			: Boolean(privateInterval) && isPrivateBackingShadowed(session, target, true);
+	const isPrivateShadowed = (target: string) => Boolean(privateExit && isPrivateShadowedInSnapshot(session, privateExit, target, true));
 	const atStart = sharedWalk(
 		async (
 			dependency: DynamicDependency,
@@ -7230,21 +7160,16 @@ async function captureDependencies(
 	const ephemeralAbsences = new Set(observations.flatMap((part) => part.ephemeralAbsences ?? []));
 	let hasParentNamingWrite = false;
 	const namedWorkspacePaths = new Set<string>();
-	const collectNaming = (writes: readonly WorkspaceWriteRecord[] | undefined) => {
-		for (const op of writes ?? []) {
-			if (!op.naming) continue;
-			for (const operand of op.operands) {
-				if (operand.path.split("/").includes("..")) hasParentNamingWrite = true;
-				else namedWorkspacePaths.add(slash(path.posix.normalize(operand.path)));
-			}
-		}
-	};
-	for (const part of observations) collectNaming(part.workspaceWrites);
+	for (const part of observations) {
+		if (collectNamingWrites(part.workspaceWrites, namedWorkspacePaths)) hasParentNamingWrite = true;
+	}
 	if (privateExit) {
 		if (privateExit.hasParentNamingWrite) hasParentNamingWrite = true;
 		for (const p of privateExit.namedWorkspacePaths) namedWorkspacePaths.add(p);
 	} else {
-		for (const writer of session.task.ownWriters) collectNaming(writer.workspaceWrites);
+		for (const writer of session.task.ownWriters) {
+			if (collectNamingWrites(writer.workspaceWrites, namedWorkspacePaths)) hasParentNamingWrite = true;
+		}
 	}
 	for (const effect of effects.effects) {
 		if (effect.change.kind === "symlink") namedWorkspacePaths.add(slash(effect.relativePath));
@@ -7503,7 +7428,7 @@ async function captureDependencies(
 				}
 				return map;
 			})()
-		: await privateInputImages(session, new Set(remainingHostPaths.map((item) => item.physical)), privateInterval, listedHostPaths);
+		: await privateInputImages(session, new Set(remainingHostPaths.map((item) => item.physical)));
 	const asyncHostPaths: ObservedHostPathRequest[] = [];
 	for (const item of remainingHostPaths) {
 		if (images.has(item.physical)) { asyncHostPaths.push(item); continue; }
@@ -7574,23 +7499,8 @@ async function captureDependencies(
 		if (external.hostBefore.has(target)) addHost(dependency, `external_write:${target}`);
 		else add(dependency, `external_write:${target}`);
 	}
-	let privateComplete = !privateInterval;
-	const privateShadowedPaths: string[] = [];
-	if (privateExit) {
-		privateComplete = privateExit.privateComplete;
-		privateShadowedPaths.push(...privateExit.privateShadowedPaths);
-	} else if (privateInterval) {
-		const ownedSet = new Set(privateInterval.owned);
-		privateComplete = true;
-		for (const writer of session.task.ownWriters) {
-			if (ownedSet.has(writer)) continue;
-			if (writer.endedAt === undefined || !writer.external) {
-				privateComplete = false;
-				break;
-			}
-			for (const ext of writer.external) privateShadowedPaths.push(path.posix.resolve(ext));
-		}
-	}
+	const privateComplete = privateExit ? privateExit.privateComplete : true;
+	const privateShadowedPaths = privateExit ? privateExit.privateShadowedPaths : [];
 	const privateShadowedIndex = privateShadowedPaths.length ? filesystemPathIndex(privateShadowedPaths) : undefined;
 	const dirToLogical = (dir: string) => (dir ? `/${dir}` : "/");
 	const dirHitsPrivate = (dir: string): boolean => {
@@ -8088,47 +7998,18 @@ const privateBackingPath = (session: ActiveSession, target: string) => {
 	const live = resolvePrivateOverlay(session.mounts, target);
 	return live ? path.join(live.overlay.upperDir, live.relative) : path.join(session.privateUpper, target);
 };
-/** Verify which observed host paths were shadowed or raced in private overlays during the interval. */
-async function privateInputImages(
-	session: ActiveSession,
-	needed: ReadonlySet<string>,
-	interval?: PrivateInterval,
-	listedTargets?: ReadonlySet<string>,
-) {
+/** Verify which observed host paths are shadowed by a regular file in the session's private overlay. */
+async function privateInputImages(session: ActiveSession, needed: ReadonlySet<string>) {
 	const images = new Map<string, DynamicDependency[] | undefined>();
 	if (!needed.size) return images;
 	const slice = createEventLoopSlice();
-	if (!interval) {
-		for (const target of needed) {
-			const yieldPromise = slice();
-			if (yieldPromise) await yieldPromise;
-			try {
-				if (lstatSync(privateBackingPath(session, target)).isFile()) images.set(target, undefined);
-			} catch (error) {
-				if (!missing(error)) throw error;
-			}
-		}
-		return images;
-	}
-	const shadowed = new Set<string>();
-	const unshadowed = new Set<string>();
 	for (const target of needed) {
 		const yieldPromise = slice();
 		if (yieldPromise) await yieldPromise;
-		if (isPrivateBackingShadowed(session, target, listedTargets?.has(target) ?? false)) shadowed.add(target);
-		else unshadowed.add(target);
-	}
-	const since = session.sealing.privateSince ?? 0;
-	if (shadowed.size && (await privateInterference(session, shadowed, since, interval.owned, interval.until))) {
-		for (const target of shadowed) images.set(target, undefined);
-	}
-	if (unshadowed.size) {
-		const ownedSet = new Set(interval.owned);
-		const hasForeignExternal = session.task.ownWriters.some(
-			(w) => !ownedSet.has(w) && (w.endedAt === undefined || Boolean(w.external?.length)),
-		);
-		if (hasForeignExternal && (await privateInterference(session, unshadowed, since, interval.owned, interval.until))) {
-			for (const target of unshadowed) images.set(target, undefined);
+		try {
+			if (lstatSync(privateBackingPath(session, target)).isFile()) images.set(target, undefined);
+		} catch (error) {
+			if (!missing(error)) throw error;
 		}
 	}
 	return images;

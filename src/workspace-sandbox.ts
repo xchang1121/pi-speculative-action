@@ -329,7 +329,7 @@ export type WorkspaceTransactionDelta =
 			/** Raw workspace-relative paths resolved through single-assignment created symlinks, with intermediate baseline symlinks. */
 			readonly resolvedTargets?: ReadonlyMap<string, WorkspaceResolvedTarget>;
 			/** Release retained immutable pre-image references once sealing/dependency capture completes. */
-			readonly release?: () => void;
+			readonly release?: () => void | Promise<void>;
 	  }
 	| {
 			readonly complete: false;
@@ -9275,13 +9275,15 @@ async function createWorkspaceTransactionDriver(
 			thinkfsLease,
 		);
 		const prevRelease = delta.release;
-		const release = releaseOnce(() => {
-			released = true;
-			releasePinSet(childPins);
-			thinkfsLease?.release();
-			void poolLease?.();
-			prevRelease?.();
-		});
+		let releasePromise: Promise<void> | undefined;
+		const release = () =>
+			(releasePromise ??= Promise.resolve().then(async () => {
+				released = true;
+				releasePinSet(childPins);
+				thinkfsLease?.release();
+				await poolLease?.();
+				await prevRelease?.();
+			}));
 		return { ...delta, before: detachedBefore, release };
 	}
 	/** Single-flight coalesced ledger advance: concurrent child exits share one incremental advance whose finishStartedAt strictly postdates their exit. */

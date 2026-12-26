@@ -1890,3 +1890,123 @@ test("EvidenceTree shares sibling subtrees across single-file diffs, persists co
 		await registry.dispose();
 	}
 });
+
+test.skipIf(process.platform !== "linux")(
+	"completed speculative child survives parent retirement and sandbox disposal to hit Actor",
+	async () => {
+		const fixture = await createLinuxProcessBenchmark("pi-detach-spec-", "overlayfs", {}, os.homedir());
+		onTestFinished(async () => fixture.dispose());
+		await writeFile(path.join(fixture.workspace, "input.txt"), "detached-spec-input\n");
+		const cfg = resolveSpeculativeConfig({
+			processReuse: {
+				replayAcceptedTaints: [
+					"clock",
+					"random",
+					"pid_observation",
+					"descriptor_observation",
+					"confinement_observation",
+				],
+			},
+		});
+		await withSpeculativeConfig(cfg, async () => {
+			const { executionFingerprint } = await fixture.prepare();
+			const runSpec = (command: string, id: string, signal: AbortSignal) => {
+				const args = { command };
+				const action = PI_ACTION_SEMANTICS.buildKey("bash", args, fixture.workspace, "detach-spec", {
+					fingerprint: executionFingerprint,
+					context: fixture.invocation(args),
+				})!;
+				return fixture.world.speculation.execute({
+					cwd: fixture.workspace,
+					tool: fixture.tool,
+					toolName: "bash",
+					args,
+					action,
+					callID: id,
+					signal,
+					executionScope: { sessionID: "detach-spec", turnID: id },
+				});
+			};
+			// 1. Child publishes independently while parent shell is still sleeping, then parent aborts and disposes.
+			const childCmd1 = `python3 -c 'import pathlib; print("SPEC1:" + pathlib.Path("input.txt").read_text().strip())'`;
+			const c1 = new AbortController();
+			const pubBefore = fixture.backend.metrics().published;
+			const specRun1 = runSpec(`${childCmd1} && sleep 30`, "spec-retire-mid", c1.signal);
+			const deadline = Date.now() + 10_000;
+			while (fixture.backend.metrics().published <= pubBefore && Date.now() < deadline) {
+				await new Promise((r) => setTimeout(r, 25));
+			}
+			expect(fixture.backend.metrics().published).toBeGreaterThan(pubBefore);
+			c1.abort(new Error("parent_retired_mid_command"));
+			const settled1 = await specRun1.catch((err) => err);
+			if (settled1 && typeof settled1 === "object" && "dispose" in settled1 && typeof settled1.dispose === "function") {
+				await settled1.dispose();
+			}
+			await fixture.backend.flushActorPublications();
+			const hitsBefore1 = fixture.backend.actorMetrics().hits;
+			const actorOut1 = await fixture.tool.execute("actor-after-retire", { command: `${childCmd1} && echo ok` });
+			expect(textOutput(actorOut1)).toContain("SPEC1:detached-spec-input");
+			expect(fixture.backend.actorMetrics().hits).toBeGreaterThan(hitsBefore1);
+
+			// 2. Parent crashes immediately after child exits and disposes sandbox; detached Stage 2 still publishes.
+			const childCmd2 = `python3 -c 'import pathlib; print("SPEC2:" + pathlib.Path("input.txt").read_text().strip().upper())'`;
+			const b2 = await runSpec(`${childCmd2} && kill -9 $$`, "spec-crash-after-child", new AbortController().signal).catch(() => undefined);
+			if (b2) await b2.dispose();
+			await fixture.backend.flushActorPublications();
+			const hitsBefore2 = fixture.backend.actorMetrics().hits;
+			const actorOut2 = await fixture.tool.execute("actor-after-crash", { command: `${childCmd2} && echo ok` });
+			expect(textOutput(actorOut2)).toContain("SPEC2:DETACHED-SPEC-INPUT");
+			expect(fixture.backend.actorMetrics().hits).toBeGreaterThan(hitsBefore2);
+		});
+	},
+);
+
+test.skipIf(process.platform !== "linux")(
+	"Actor mid-command abort preserves already-exited child and background daemon does not block return",
+	async () => {
+		const fixture = await createLinuxProcessBenchmark("pi-detach-actor-", "overlayfs", {}, os.homedir());
+		onTestFinished(async () => fixture.dispose());
+		await writeFile(path.join(fixture.workspace, "data.txt"), "detached-actor-input\n");
+		const readyMarker = path.join(fixture.root, "actor-child-done");
+		const cfg = resolveSpeculativeConfig({
+			processReuse: {
+				replayAcceptedTaints: [
+					"clock",
+					"random",
+					"pid_observation",
+					"descriptor_observation",
+					"confinement_observation",
+				],
+			},
+		});
+		await withSpeculativeConfig(cfg, async () => {
+			await fixture.prepare();
+			const childCmd = `python3 -c 'import pathlib; print("ACTOR:" + pathlib.Path("data.txt").read_text().strip())'`;
+			const controller = new AbortController();
+			const first = fixture.tool.execute(
+				"actor-abort-mid",
+				{ command: `${childCmd} && touch ${JSON.stringify(readyMarker)} && sleep 30` },
+				controller.signal,
+			);
+			const deadline = Date.now() + 10_000;
+			while (!existsSync(readyMarker) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 25));
+			expect(existsSync(readyMarker)).toBe(true);
+			controller.abort(new Error("actor_aborted_mid_command"));
+			await first.catch(() => undefined);
+			await fixture.backend.flushActorPublications();
+			const hitsBefore = fixture.backend.actorMetrics().hits;
+			const second = await fixture.tool.execute("actor-reuse-after-abort", { command: `${childCmd} && echo ok` });
+			expect(textOutput(second)).toContain("ACTOR:detached-actor-input");
+			expect(fixture.backend.actorMetrics().hits).toBeGreaterThan(hitsBefore);
+
+			// Background daemon must receive C\n on shell exit and never block Actor command return.
+			const started = performance.now();
+			const bgOut = await fixture.tool.execute("actor-bg-daemon", {
+				command: `nohup sleep 3 </dev/null >/dev/null 2>&1 & echo BG_DONE`,
+			});
+			const elapsedMs = performance.now() - started;
+			expect(textOutput(bgOut)).toContain("BG_DONE");
+			expect(elapsedMs).toBeLessThan(2000);
+		});
+	},
+);
