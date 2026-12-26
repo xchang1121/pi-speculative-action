@@ -31,7 +31,6 @@ import {
 import { ensureNativeFilesystem, nativeFilesystem } from "./process-startup.mjs";
 import { RuntimeLifecycleLane } from "./runtime-lifecycle.ts";
 import { TimelineInterval } from "./task-timing.ts";
-import { windowsFilesystem } from "./windows-filesystem.ts";
 /** An unaccepted observation crossed an object version and may be captured again as a whole. */
 export class FilesystemCaptureChangedError extends Error {}
 export interface FilesystemTypeEvidence extends Readonly<
@@ -409,22 +408,6 @@ export async function pinFilesystemObject(target: string): Promise<{
 	close(): Promise<void>;
 }> {
 	target = path.resolve(target);
-	if (process.platform === "win32") {
-		if (!/^[a-z]:[\\/]/i.test(target)) throw new Error("object leases require a local drive path");
-		const provider = windowsFilesystem();
-		const lease = await provider.pin(path.toNamespacedPath(target));
-		try {
-			const stat = await fs.lstat(target, { bigint: true });
-			const identity = await provider.identity(lease);
-			const inode = (BigInt(identity.readUInt32LE(4)) << 32n) | BigInt(identity.readUInt32LE(8));
-			if (stat.dev !== BigInt(identity.readUInt32LE(0)) || stat.ino !== inode || stat.isSymbolicLink())
-				throw new Error("filesystem_object_binding_changed");
-			return { stat, close: async () => provider.close(lease) };
-		} catch (error) {
-			await provider.close(lease);
-			throw error;
-		}
-	}
 	if (process.platform === "linux") return pinFilesystemObjectSync(target);
 	const handle = await fs.open(target, constants.O_RDONLY);
 	try {

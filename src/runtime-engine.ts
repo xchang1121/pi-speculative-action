@@ -482,7 +482,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		return false;
 	}
 	private hasForegroundSandbox(exclude?: Entry<Output>) {
-		for (const entry of this.executing)
+		for (const entry of this.running)
 			if (entry !== exclude && !entry.controller.signal.aborted && entry.route.reuse === "exclusive_branch" && entry.lease.isBoosted) return true;
 		return false;
 	}
@@ -510,9 +510,11 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			for (const victim of candidates.slice(0, count))
 				if (!victim.controller.signal.aborted) this.reconcile(victim, { drop: "always", retire: true });
 			if (options.foreground) {
-				for (const entry of [...this.running])
-					if (entry.pendingOutputs && !entry.controller.signal.aborted && !this.hasActiveLeases(entry))
+				for (const entry of [...this.running]) {
+					if (entry === activeSandbox || entry.controller.signal.aborted || this.hasActiveLeases(entry)) continue;
+					if (entry.pendingOutputs || (activeSandbox && entry.route.reuse === "exclusive_branch" && entry.lease.processExitedAt === undefined))
 						this.reconcile(entry, { drop: "always", retire: true });
+				}
 			}
 		}
 		return true;
@@ -536,6 +538,10 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			signal.throwIfAborted();
 		}
 		if (!changed?.aborted && !entry.lease.speculativeSignal.aborted && entry.lease.processExitedAt === undefined) {
+			if (!entry.lease.isBoosted && entry.route.reuse === "exclusive_branch" && !this.hasActiveLeases(entry) && this.hasForegroundSandbox(entry)) {
+				this.reconcile(entry, { drop: "always", retire: true });
+				signal.throwIfAborted();
+			}
 			this.executing.add(entry);
 			if (entry.lease.isBoosted) this.reclaim({ foreground: entry, extra: 0 });
 		}
@@ -643,7 +649,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		const shieldOutputs = entry.pendingOutputs && !this.hasForegroundDemand();
 		if (!retained && !shieldOutputs && entry.memberships.size) this.dropFromPool(entry);
 		if (this.running.has(entry)) {
-			const sandboxContended = this.executing.has(entry) && entry.route.reuse === "exclusive_branch" && this.hasForegroundSandbox(entry);
+			const sandboxContended = entry.lease.processExitedAt === undefined && entry.route.reuse === "exclusive_branch" && this.hasForegroundSandbox(entry);
 			if (sandboxContended) this.dropFromPool(entry);
 			if (options.retire || sandboxContended || (!retained && !shieldOutputs && (entry.lease.processExitedAt === undefined || !entry.outcome)))
 				entry.controller.abort(new ExecutionRetired());

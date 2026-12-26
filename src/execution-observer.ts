@@ -2219,7 +2219,7 @@ export async function findEphemeralSubtreeWrites(
 ): Promise<Set<string> | undefined> {
 	const { byPid } = snap;
 	const slice = createEventLoopSlice(signal);
-	let ordered: readonly BinaryRecord[];
+	let ordered: readonly BinaryRecord[] | undefined;
 	if (execution) {
 		const view =
 			preselected?.snap === snap &&
@@ -2229,49 +2229,75 @@ export async function findEphemeralSubtreeWrites(
 				: await selectExecutionSubtree(snap, execution, signal);
 		if (!view) return undefined;
 		ordered = view.ordered;
-	} else {
-		const mutableOrdered: BinaryRecord[] = [];
-		for (const lines of byPid.values()) {
-			for (const record of lines) {
-				const yieldPromise = slice();
-				if (yieldPromise) await yieldPromise;
-				mutableOrdered.push(record);
-			}
-		}
-		if (mutableOrdered.length > 1) mutableOrdered.sort((a, b) => a.order - b.order);
-		ordered = mutableOrdered;
 	}
 	const writtenPaths = new Set<string>();
-	for (const record of ordered) {
-		const yieldPromise = slice();
-		if (yieldPromise) await yieldPromise;
+	const recordWrite = (record: BinaryRecord): boolean => {
 		const ok = record.result !== undefined && record.result >= 0;
-		if (!ok || !writesFile(record)) continue;
-		if (!record.paths?.length) {
-			if (!endpoint(record.anchors[0])) return undefined;
-			continue;
-		}
+		if (!ok || !writesFile(record)) return true;
+		if (!record.paths?.length) return Boolean(endpoint(record.anchors[0]));
 		for (const target of record.paths) {
 			if (!isIgnoredDeviceTarget(target, stableDevices) && (!pathFilter || pathFilter(target)))
 				writtenPaths.add(target);
 		}
+		return true;
+	};
+	if (ordered) {
+		for (const record of ordered) {
+			const yieldPromise = slice();
+			if (yieldPromise) await yieldPromise;
+			if (!recordWrite(record)) return undefined;
+		}
+	} else {
+		for (const lines of byPid.values()) {
+			for (const record of lines) {
+				const yieldPromise = slice();
+				if (yieldPromise) await yieldPromise;
+				if (!recordWrite(record)) return undefined;
+			}
+		}
 	}
 	if (!writtenPaths.size) return writtenPaths;
+	let relevant: readonly BinaryRecord[];
+	if (ordered) {
+		relevant = ordered;
+	} else {
+		const matched: BinaryRecord[] = [];
+		for (const lines of byPid.values()) {
+			for (const record of lines) {
+				const yieldPromise = slice();
+				if (yieldPromise) await yieldPromise;
+				if (!record.paths?.length) {
+					if (record.incomplete || record.unsupported || record.pending) return undefined;
+					continue;
+				}
+				if (record.paths.some((p) => writtenPaths.has(p))) matched.push(record);
+			}
+		}
+		if (matched.length > 1) matched.sort((a, b) => a.order - b.order);
+		relevant = matched;
+	}
 	const states = new Map<string, "absent" | "file" | "dir">();
 	const completed = new Set<string>();
 	const createdObjects = new Set<string>();
 	// A subtree owns all observations of a temporary name iff its count matches the full trace.
 	const localUses = execution ? new Map<string, number>() : undefined;
-	for (const record of ordered) {
+	for (const record of relevant) {
 		const yieldPromise = slice();
 		if (yieldPromise) await yieldPromise;
-		if (localUses) for (const name of record.paths ?? [])
-			if (writtenPaths.has(name)) localUses.set(name, (localUses.get(name) ?? 0) + 1);
+		let touches = false;
+		if (record.paths?.length) {
+			for (const name of record.paths) {
+				if (writtenPaths.has(name)) {
+					touches = true;
+					if (localUses) localUses.set(name, (localUses.get(name) ?? 0) + 1);
+				}
+			}
+		}
 		if (record.incomplete || record.unsupported || record.pending) {
-			if (!record.paths?.length || record.paths.some((p) => writtenPaths.has(p))) return undefined;
+			if (!record.paths?.length || touches) return undefined;
 			continue;
 		}
-		if (!record.paths?.length) continue;
+		if (!touches) continue;
 		if (!stepEphemeralState(states, record, completed, writtenPaths, createdObjects)) return undefined;
 	}
 	for (const target of writtenPaths) {
@@ -2340,7 +2366,11 @@ export async function observeExecution(
 	const roots = (options.guardFilesystemSemanticsWithin ?? []).map((name) => path.posix.resolve(name));
 	const operand = workspaceOperand(roots);
 	const externalRoots = (options.externalRoots ?? []).map((name) => path.posix.resolve(name));
-	const inExternalRoot = (name: string) => externalRoots.some((rootPath) => containsLogicalPath(rootPath, name));
+	const externalOperand = workspaceOperand(externalRoots);
+	const inExternalRoot = (name: string) =>
+		externalRoots.length > 0 &&
+		(externalOperand(name) !== undefined ||
+			(!isNormalizedAbsolutePosix(name) && externalRoots.some((rootPath) => containsLogicalPath(rootPath, name))));
 	const relative = (name: string) => {
 		if (inExternalRoot(name)) return undefined;
 		const matchedRoot = roots.find((rootPath) => containsLogicalPath(rootPath, name));
@@ -2351,11 +2381,15 @@ export async function observeExecution(
 		}
 		return path.posix.relative(matchedRoot, name);
 	};
+	const rawRelativeCache = new Map<string, string | undefined>();
 	const rawRelative = (name: string): string | undefined => {
+		if (rawRelativeCache.has(name)) return rawRelativeCache.get(name);
+		let res: string | undefined;
 		const raw = operand(name);
-		if (raw !== undefined) return inExternalRoot(name) ? undefined : raw;
-		if (isNormalizedAbsolutePosix(name)) return undefined;
-		return relative(name);
+		if (raw !== undefined) res = inExternalRoot(name) ? undefined : raw;
+		else if (!isNormalizedAbsolutePosix(name)) res = relative(name);
+		rawRelativeCache.set(name, res);
+		return res;
 	};
 	const written = new Set<string>();
 	const workspaceWrites = new Map<string, WorkspaceWriteRecord>();

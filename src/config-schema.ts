@@ -110,12 +110,6 @@ export const DEFAULT_SPECULATIVE_CONFIG = deepFreeze({
 		diagnosticReasons: 4,
 	},
 	filesystem: {
-		windowsObjectLeaseCommand: ["python"],
-		objectLeaseTimeoutMs: 10000,
-		objectLeaseStartupTimeoutMs: 1000,
-		objectLeaseIdleMs: 30000,
-		objectLeaseRetryMs: 30000,
-		maxWindowsLeaseRequests: 64,
 		timestampRestoreBatch: 1024,
 		utilityOutputBytes: 4 * 1024 * 1024,
 		timestampQuietByFilesystem: {
@@ -231,9 +225,6 @@ const positiveFields = new Set([
 	"filesystem.directoryReadBytes",
 	"filesystem.chunkBytes",
 	"filesystem.stabilityAttempts",
-	"filesystem.objectLeaseTimeoutMs",
-	"filesystem.objectLeaseStartupTimeoutMs",
-	"filesystem.maxWindowsLeaseRequests",
 	"filesystem.thinkfsIdleTtlMs",
 	"filesystem.thinkfsMaxHotBranches",
 	"filesystem.thinkfsMaxFuseMounts",
@@ -270,8 +261,6 @@ export function resolveSpeculativeConfig(input?: SpeculativeConfigInput): Specul
 			)
 				return fail(field);
 			if (field === "processReuse.environmentKeys" && !value.every(envKey)) return fail(field);
-			if (field === "filesystem.windowsObjectLeaseCommand" && (!value.length || !value.every(Boolean)))
-				return fail(field);
 			return Object.freeze([...value]);
 		} else if (isRecord(expected)) {
 			if (!isRecord(value)) return fail(field);

@@ -204,7 +204,7 @@ export function createSpeculativeActionExtension(
 							)
 							.map((part) => ({ tool: part.name, args: part.arguments }))
 					: [];
-				controller?.finishActorOutput(toolCalls);
+				return controller?.finishActorOutput(toolCalls);
 			}
 		});
 		pi.on("turn_end", () => controller?.finishTurn(false));
@@ -788,7 +788,7 @@ async function installController(
 			const turnID = currentTurnID;
 			const reconcile = host.reconcileActorOutput;
 			if (turnID && toolCalls !== undefined && reconcile)
-				void recoverSpeculation(() => reconcile(turnID, toolCalls, turnTools));
+				return recoverSpeculation(() => reconcile(turnID, toolCalls, turnTools)).then(() => undefined);
 		},
 		finishTurn: async (terminal = false) => {
 			releaseActorDispatched();

@@ -192,6 +192,7 @@ export class ActorForkPlanSource {
 		const pending = this.pending.get(turnID);
 		if (!pending || pending.phase === "settled") return;
 		pending.stopped = true;
+		pending.probeController?.abort();
 		if (pending.phase !== "probing") this.publish(turnID, []);
 	}
 	beginContinuousProbe(turnID: string): AbortSignal | undefined {
