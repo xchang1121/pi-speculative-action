@@ -9,7 +9,6 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { ResourceInputSession } from "../src/resource-version.ts";
 import { settledFilesystemStat } from "../src/filesystem-evidence.ts";
-import { WorkspaceStructureCapture } from "../src/workspace-sandbox.ts";
 import { readContent } from "../src/content-chunks.ts";
 import { fileURLToPath } from "node:url";
 import { executionDomainCollector, executionDomainProof, resolveLinuxExecHelper } from "../src/linux-held-exec.ts";
@@ -89,22 +88,20 @@ linux.each([
 linux("an incomplete private output tree cannot certify its child", async () => {
 	const settled = Promise.withResolvers<void>();
 	await using b = await openBench("pi-private-quota-", {
+		config: { processReuse: { privateTreeBytes: 4 } },
 		onEvent(event) {
 			if (event.type === "candidate" && (event.state.status === "failed" || event.state.status === "succeeded"))
 				settled.resolve();
 		},
 	}, {});
 	const external = path.join(b.fixture.root, "external");
-	const capture = WorkspaceStructureCapture.prototype.captureVersions;
-	vi.spyOn(WorkspaceStructureCapture.prototype, "captureVersions").mockImplementation(async function (this: WorkspaceStructureCapture, ...args) {
-		const result = await capture.apply(this, args);
-		return result.snapshot.root.endsWith("/private/writes/upper") ? { ...result, snapshot: { ...result.snapshot, complete: false } } : result;
-	});
 	await mkdir(external);
-	await b.fixture.compile("create-dir", { code: "#include <sys/stat.h>\nint main(int n, char **v) { return n != 2 || mkdir(v[1], 0700); }" });
+	await b.fixture.compile("write-ext", {
+		code: "#include <fcntl.h>\n#include <unistd.h>\nint main(int n, char **v) { int fd = n == 2 ? open(v[1], O_CREAT | O_WRONLY | O_TRUNC, 0600) : -1; if (fd < 0) return 1; ssize_t w = write(fd, \"0123456789\", 10); close(fd); return w != 10; }",
+	});
 	await b.fixture.prepare();
 	await b.host.start();
-	const command = `./create-dir '${external}/done'; :`;
+	const command = `./write-ext '${external}/done'; :`;
 	await b.host.preview("bash", { command });
 	await settled.promise;
 	expect(b.host.events).toContainEqual(expect.objectContaining({
