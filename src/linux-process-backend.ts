@@ -212,7 +212,7 @@ import {
 import type { ProvenanceStoreOptions, VerifiedArtifactClosure } from "./reuse-store.ts";
 import { ProvenanceCertificateStore } from "./reuse-store.ts";
 import { withPriorityIO } from "./resource-version.ts";
-import { LeaseScope, PendingTasks, RuntimeLifecycleLane, waitForCompletion } from "./runtime-lifecycle.ts";
+import { LeaseScope, RuntimeLifecycleLane, waitForCompletion } from "./runtime-lifecycle.ts";
 import { ContentChunkPool } from "./content-chunks.ts";
 import { cause, zeroValidationMetrics, type ResourceValidation } from "./settlement.ts";
 import type {
@@ -266,6 +266,7 @@ import {
 	sandboxWorkspaceChanges,
 	snapshotDependency,
 	WorkspaceSandboxService,
+	WorkspaceStructureCapture,
 } from "./workspace-sandbox.ts";
 
 export { imageInterpreter };
@@ -417,6 +418,7 @@ interface LivePrivateOverlay {
 	readonly kind: "private";
 	readonly mountPath: string;
 	readonly upperDir: string;
+	readonly structure: WorkspaceStructureCapture;
 	readonly aliases?: readonly string[];
 	initialUpperStat?: BigIntStats;
 }
@@ -516,7 +518,7 @@ export interface LinuxProcessBackendStatus {
 	readonly fingerprint?: string;
 	readonly heldExecBinary?: string;
 }
-type LinuxProcessReuseMetrics = WorldReuseMetrics;
+export type LinuxProcessReuseMetrics = WorldReuseMetrics;
 type CountedReuseMetric = Exclude<keyof WorldReuseMetrics, "lastError">;
 type MutableLinuxProcessReuseMetrics = {
 	-readonly [Key in CountedReuseMetric]: number;
@@ -970,6 +972,25 @@ function processInputView(session: ActiveSession, trace: TraceTail) {
 		},
 	};
 }
+type PrivateLayerCapture = Awaited<ReturnType<WorkspaceStructureCapture["captureVersions"]>>;
+function emptyPrivateLayer(upperDir: string, info: BigIntStats, complete: boolean): PrivateLayerCapture {
+	const captured = { info, link: undefined, entries: [], computation: new TimelineInterval(0, 0) };
+	const entry = captureWorkspaceStructureEntry(captured, []);
+	const snapshot = workspaceStructureSnapshot(upperDir, new Map([["", entry]]), complete, false);
+	return {
+		snapshot,
+		entries: new Map([["", { captured, entry }]]),
+		files: new Map(),
+		capturedBytes: 0,
+		...(complete ? {} : { covers: () => false }),
+	};
+}
+interface PrivateView {
+	readonly startedAt: number;
+	readonly mounts: readonly SessionMountLayer[];
+	readonly versions: PrivateLayerCapture | undefined;
+	readonly overlayVersions: ReadonlyMap<LivePrivateOverlay, PrivateLayerCapture | undefined>;
+}
 /** Session-level private overlay interval reference: replaces per-child directory-walk pre-snapshots. */
 interface PrivateInterval {
 	readonly startedAt: number;
@@ -1073,59 +1094,12 @@ function hasPrivateInterferenceInSnapshot(session: Pick<ActiveSession, "mounts" 
 	const writes = snap.foreignPrivateWrites;
 	return Boolean(writes && (writes === "unsafe" || hasPrivateTargetOverlap(session, writes, target)));
 }
-// Each trace event has one identity in the parent journal and all selected subtrees.
-const closedWrites = new WeakMap<TracedWrite, number>();
-const cachedNonWorkspaceWrites = new WeakMap<readonly TracedWrite[], { len: number; readonly items: TracedWrite[] }>();
-async function visitForeignWrites(
-	writers: Iterable<SessionWriter>,
-	input: {
-		readonly exclude: readonly string[];
-		readonly from: number;
-		readonly until: number;
-		readonly owner?: string;
-		readonly processes?: ReadonlySet<number>;
-	},
-	selectWrites: (writes: readonly TracedWrite[]) => readonly TracedWrite[],
-	onWrite: (write: TracedWrite, paths: readonly string[]) => boolean,
-): Promise<boolean> {
-	// Epoch trace times and Date.now() share millisecond quantization.
-	const from = input.from - 1, until = input.until + 1;
-	for (const writer of writers) {
-		if (!writer.trace || writer.startedAt > until || input.exclude.includes(writer.id) || (writer.endedAt ?? Infinity) < from) continue;
-		const trace = await readWriterTrace(writer);
-		if ((writer.endedAt ?? Infinity) < from) continue;
-		if (trace.unsafe) return true;
-		for (const write of selectWrites(trace.writes)) {
-			if (writer.owner === input.owner && input.processes?.has(write.pid!)) continue;
-			if (write.at > until) continue;
-			const end = write.opened ? closedWrites.get(write) ?? Infinity : Math.max(write.at, write.endAt ?? write.at);
-			if (end < from) continue;
-			if (!write.paths || onWrite(write, write.paths)) return true;
-		}
-	}
-	return false;
-}
 async function collectForeignPrivateWrites(session: ActiveSession, since: number, until: number, owned: readonly SessionWriter[]) {
 	const collected = new Set<string>();
-	const unsafe = await visitForeignWrites(
+	const unsafe = await foreignWrites(
 		session.task.ownWriters,
-		{ exclude: owned.map((w) => w.id), from: since, until, owner: session.token, processes: new Set(owned.flatMap((w) => w.pids ?? [])) },
-		(writes) => {
-			let entry = cachedNonWorkspaceWrites.get(writes);
-			if (!entry) cachedNonWorkspaceWrites.set(writes, (entry = { len: 0, items: [] }));
-			for (let i = entry.len; i < writes.length; i++) {
-				const w = writes[i]!;
-				if (!w.paths || w.paths.some((name) => !isWorkspaceMountPath(session.mounts, session.projection.toLogical(name))))
-					entry.items.push(w);
-			}
-			entry.len = writes.length;
-			return entry.items;
-		},
-		(_write, paths) => {
-			for (const name of paths)
-				if (!isWorkspaceMountPath(session.mounts, session.projection.toLogical(name))) collected.add(name);
-			return false;
-		},
+		{ from: since, until, owner: session.token, exclude: owned.map((w) => w.id), processes: new Set(owned.flatMap((w) => w.pids ?? [])) },
+		(_, names) => { for (const name of names) collected.add(name); return false; },
 	);
 	return unsafe ? ("unsafe" as const) : collected.size ? filesystemPathIndex([...collected]) : undefined;
 }
@@ -1229,6 +1203,55 @@ async function snapshotPrivateExit(
 		...(allUppersEmpty ? {} : { upperTrees }), changedMountRoots, hasForeignExternal, foreignPrivateWrites,
 	};
 }
+async function capturePrivateState(session: ActiveSession, targets?: ReadonlySet<string>): Promise<PrivateView> {
+	const { mounts, privateStructure, privateUpper } = session;
+	const startedAt = Date.now();
+	const layers = new Set<LivePrivateOverlay>();
+	let needsRootPrivate = !targets;
+	if (targets) {
+		for (const target of targets) {
+			const live = resolvePrivateOverlay(mounts, target);
+			if (live) layers.add(live.overlay);
+			else needsRootPrivate = true;
+		}
+	} else {
+		for (const layer of mounts) if (layer.kind === "private") layers.add(layer);
+	}
+	const captures = new Map<WorkspaceStructureCapture, Promise<PrivateLayerCapture>>();
+	const captureFor = (structure: WorkspaceStructureCapture) => {
+		let pending = captures.get(structure);
+		if (!pending) captures.set(structure, (pending = structure.captureVersions()));
+		return pending;
+	};
+	const rootCapture = needsRootPrivate
+		? captureFor(privateStructure)
+		: Promise.resolve(emptyPrivateLayer(privateUpper, lstatSync(privateUpper, { bigint: true }), false));
+	const [versions, ...entries] = await Promise.all([
+		rootCapture,
+		...Array.from(layers, async (layer) => [layer, await captureFor(layer.structure)] as const),
+	] as const);
+	return { startedAt, mounts, versions, overlayVersions: new Map(entries) };
+}
+const isOverlayWhiteout = (entry: { readonly captured: { readonly info: BigIntStats } } | undefined) =>
+	Boolean(entry && isWhiteoutStat(entry.captured.info));
+const privateSource = (before: PrivateView | undefined, target: string) => {
+	const live = resolvePrivateOverlay(before?.mounts, target);
+	const captured = live ? before!.overlayVersions.get(live.overlay) : before?.versions;
+	const relative = live?.relative ?? target.slice(1);
+	const unmaterialized = Boolean(before) && captured === undefined;
+	const covered = captured?.snapshot.complete || captured?.covers?.(relative);
+	const raw = captured?.entries.get(relative);
+	const entry = isOverlayWhiteout(raw) ? undefined : raw;
+	const file = covered && entry?.captured.info.isFile() ? captured?.files.get(relative) : undefined;
+	return { captured, relative, unmaterialized, covered, entry, file };
+};
+const privateDeleted = ({ captured, relative }: ReturnType<typeof privateSource>) => {
+	for (let key = relative; key && key !== "."; key = path.dirname(key)) {
+		const entry = captured?.entries.get(key);
+		if (entry) return isOverlayWhiteout(entry);
+	}
+	return false;
+};
 interface SpawnOutcome {
 	readonly code: number | null;
 	readonly signal: NodeJS.Signals | null;
@@ -1312,7 +1335,7 @@ function snapshotPrivateRoots(mounts: readonly SessionMountLayer[]) {
 }
 type ReadyProcessPlan = Exclude<ProcessReusePlan, { kind: "miss" }> & {
 	readonly validate: () => boolean;
-	proof?: Pick<ReturnType<typeof executionDomainProof>, "reason" | "close">;
+	proof?: ReturnType<typeof executionDomainProof>;
 };
 /** The live proof covers every resolved input. Every effect name must also have a witnessed preimage. */
 async function independentOfEdits(plan: ReadyProcessPlan, edits: InMemoryFileOverlay, signal: AbortSignal) {
@@ -1537,7 +1560,6 @@ export class LinuxProcessReuseBackend {
 					if (!this.disposal) this.publicationController = new AbortController();
 					this.observedExitByInput.clear();
 					this.unstableCommands.clear();
-					for (const state of this.rootWatchers.values()) state.certificateProofs.clear();
 				}
 				const result = await (operation === "gc" ? this.store.gc() : this.publications.serialize(() => this.store.clear()));
 				this.syncHeldExecFilter();
@@ -1615,7 +1637,6 @@ export class LinuxProcessReuseBackend {
 			proof,
 			validationCache: createSharedValidationCache(),
 			facts: createDomainFactBacking(root),
-			certificateProofs: new BoundedRecencyMap(this.store.limits.maxCertificates),
 		};
 		this.rootWatchers.set(root, state);
 		return state;
@@ -2758,12 +2779,11 @@ export class LinuxProcessReuseBackend {
 			): Promise<Value> => {
 				if (session.lifecycle.sealed || sealing)
 					return Promise.reject(new Error("process session execution boundary is already consumed"));
-				const priorExecutions = session.sealing.executions++;
+				session.sealing.executions++;
 				releasePendingOutlet();
 				return session.lifecycle.admit(() =>
 					measureProcess(session, async () => {
 						session.signal?.throwIfAborted();
-						if (priorExecutions > 0) await session.childStage1.drain();
 						if (!session.preparation) {
 							TimelineInterval.group(creation, session);
 							session.preparation = { computation: creation, shared: [creation] };
@@ -2940,9 +2960,26 @@ export class LinuxProcessReuseBackend {
 		await mkdir(upper, { recursive: true });
 		// Match host root's permission bits on the private upper staging root to avoid permission drift.
 		await chmod(upper, Number(hostRoot.mode & 0o7777n));
+		domain.watch([privateRoot, tmpStage]);
 		const rootWatch = this.watchRoot(ready.collector, sourceRoot);
 		const hostProof = rootWatch.proof;
 		if (workspaceDomain) allocation.defer(input.workspace.structure.retain!(workspaceDomain));
+		const privateContentOptions = {
+			pool: input.workspace.contents,
+			...(input.workspace.contents ? { memory: true as const } : {}),
+			maxFileBytes: input.workspace.contents
+				? Math.min(
+						speculativeConfig().processReuse.maxCaptureBytes,
+						input.workspace.contents.limits.maxLogicalBytes,
+					)
+				: speculativeConfig().processReuse.privateFileBytes,
+			maxBytes: speculativeConfig().processReuse.privateTreeBytes,
+		};
+		const captureLayer = (root: string) => allocation.adopt(
+			new WorkspaceStructureCapture(root, { exclude: [], content: privateContentOptions }, domain),
+			item => item.clear(),
+		);
+		const privateStructure = captureLayer(upper);
 		const mounts: SessionMountLayer[] = [{ kind: "workspace", mountPath: sourceRoot }];
 		const stagePrivateOverlay = async (
 			mountPaths: readonly string[],
@@ -2953,9 +2990,10 @@ export class LinuxProcessReuseBackend {
 			await mkdir(upperDir, { recursive: true });
 			if (mode !== undefined) await chmod(upperDir, mode);
 			const initialUpperStat = await lstat(upperDir, { bigint: true }).catch(() => undefined);
+			const structure = captureLayer(upperDir);
 			for (const mountPath of mountPaths) {
 				mounts.push({
-					kind: "private", mountPath, upperDir, initialUpperStat,
+					kind: "private", mountPath, upperDir, structure, initialUpperStat,
 					...(aliases?.length ? { aliases } : {}),
 				});
 			}
@@ -3029,7 +3067,6 @@ export class LinuxProcessReuseBackend {
 			sealSignal: AbortSignal.any([controller.signal, computation.publication, ...(input.lifetimeSignal ? [input.lifetimeSignal] : [])]),
 			detachedSealSignal: input.lifetimeSignal ? AbortSignal.any([computation.publication, input.lifetimeSignal]) : computation.publication,
 			lifecycle: new RuntimeLifecycleLane(),
-			childStage1: new PendingTasks(),
 			// One physical session setup, shared by every result that depended on it.
 			preparation: undefined as TimelineDependency | undefined,
 			probes,
@@ -3046,6 +3083,7 @@ export class LinuxProcessReuseBackend {
 			validationCache: rootWatch.validationCache,
 			retainedChannels: new Set<NonNullable<ReturnType<typeof controlledSubcomputeChannel>>>(),
 			resources,
+			privateStructure,
 			privateUpper: upper,
 		};
 		session.signal.addEventListener("abort", () => session.probes.clear(), { once: true });
@@ -3304,14 +3342,14 @@ export class LinuxProcessReuseBackend {
 				settleStage1();
 			});
 			session.lifecycle.track(stage1.promise);
-			session.childStage1.track(stage1.promise);
 			return await Promise.race([
 				running.then((result) => result.held ?? native),
 				resumed.promise.then(
 					(): HeldExecDecision => ({
 						kind: "continue",
-						observeCompletion: (_, clock) => {
+						observeCompletion: async (_, clock) => {
 							exited.resolve(clock);
+							await stage1.promise;
 						},
 					}),
 				),
@@ -4093,7 +4131,6 @@ export class LinuxProcessReuseBackend {
 						const sealSignal = domain
 							? AbortSignal.any([this.store.signal, this.publicationController.signal, work.signal])
 							: AbortSignal.any([session.sealSignal, work.signal]);
-						let terminatedPerfEnd: number | undefined;
 						if (domain) {
 							const clock = await domain.resume();
 							domain.lease.detachOwner();
@@ -4101,12 +4138,9 @@ export class LinuxProcessReuseBackend {
 							sealSignal.throwIfAborted();
 							exitTrace = await domain.rootTrace.read();
 							const events = exitTrace.byPid.get(domain.pid);
-							const terminated = events?.findLast((event) => event.name === "terminated");
-							const status = terminated?.result;
+							const status = events?.findLast((event) => event.name === "terminated")?.result;
 							if (status === undefined) throw new Error("process_exit_unproven");
-							const monoToPerf = performance.now() - Number(process.hrtime.bigint()) / 1e6;
-							writer.endedAt = Math.max(writer.startedAt, Math.min(Date.now(), Math.ceil(terminated!.at) + 1));
-							terminatedPerfEnd = Math.max(processStarted, Math.min(performance.now(), terminated!.start + monoToPerf));
+							writer.endedAt = Date.now();
 							const sig = status & 127;
 							outcome = {
 								code: sig ? null : status >> 8,
@@ -4190,7 +4224,7 @@ export class LinuxProcessReuseBackend {
 									fd: outputRoute![0] === event.fd ? 1 : 2,
 								})),
 							};
-						const processEnded = terminatedPerfEnd ?? performance.now();
+						const processEnded = performance.now();
 						const observedProcessMs = !domain
 							? (session.task.lease.processDurationMs ?? Math.max(0, processEnded - processStarted))
 							: Math.max(0, processEnded - processStarted);
@@ -4278,8 +4312,6 @@ export class LinuxProcessReuseBackend {
 							own.workspaceWrites = observation.workspaceWrites ?? [];
 							own.observed = buildObservedMap(observation);
 							own.external = observation.external ?? [];
-							if (structuralObservation.complete && !structuralObservation.incompleteReasons.length)
-								own.observation = structuralObservation;
 							ownershipSettled.resolve();
 							let excludedWorkspaceWrite: string | undefined;
 							const fsExcludes = speculativeConfig().filesystem.excludes;
@@ -4362,7 +4394,7 @@ export class LinuxProcessReuseBackend {
 										};
 									}
 								}
-							} else if (earlyBlockingTaints.length || excludedWorkspaceWrite || outcome!.code === null) {
+							} else if (earlyBlockingTaints.length || excludedWorkspaceWrite) {
 								// Only the enclosing transaction can attest this interval. Its trace retains all reads and writes.
 								this.handoffs.withdraw(work);
 								own.observation = ownObservation;
@@ -4899,11 +4931,8 @@ export class LinuxProcessReuseBackend {
 			(candidate.execution.authority === "actor" && stableEqual(session.deniedPaths, denied) &&
 				actorReplayProducer(candidate, denied));
 		await using privateReads = session ? FilesystemReadView.ambient() : undefined;
-		const existingWatch = !session ? this.rootWatchers.get(path.resolve(projection.sourceRoot)) : undefined;
 		const fallbackWatch = !session
-			? parentProof && existingWatch && existingWatch.proof === parentProof && !existingWatch.domain.closed
-				? existingWatch
-				: this.watchRoot((await this.resolveReady()).collector, projection.sourceRoot)
+			? this.watchRoot((await this.resolveReady()).collector, projection.sourceRoot)
 			: undefined;
 		const activeProof = session
 			? undefined
@@ -4913,12 +4942,7 @@ export class LinuxProcessReuseBackend {
 		const activeValidationCache = session
 			? session.validationCache
 			: validationCache ?? fallbackWatch!.validationCache;
-		const canUseRootProofCache = !session && projection.sourceRoot === projection.workspaceRoot && activeProof === fallbackWatch?.proof;
-		const rootProofWatch = canUseRootProofCache ? fallbackWatch : undefined;
-		const maxFileBytes = computation && !session ? speculativeConfig().filesystem.maxLogicalBytes : undefined;
-		const requiredMaxFileBytes = maxFileBytes ?? Infinity;
-		let proof: ReturnType<typeof executionDomainProof> | undefined;
-		let matchedCachedProof: CachedCertificateProof | undefined;
+		let proof = activeProof?.snapshot();
 		const privateUpperSnapshots = session
 			? new Map(
 					session.mounts.flatMap((layer) => {
@@ -4975,34 +4999,14 @@ export class LinuxProcessReuseBackend {
 						acceptProducer,
 						excludedCertificates,
 						signal,
-						...(rootProofWatch
-							? {
-									tryFastValidate: (certificate: ProcessProvenanceCertificate) => {
-										const entry = rootProofWatch.certificateProofs.get(certificate.id);
-										if (!entry || entry.invalidated || entry.validatedMaxFileBytes > requiredMaxFileBytes) return undefined;
-										if (entry.validateProof()) {
-											matchedCachedProof = entry;
-											return { proofs: entry.proofs };
-										}
-										entry.invalidated = true;
-										if (rootProofWatch.certificateProofs.get(entry.certificateId) === entry)
-											rootProofWatch.certificateProofs.delete(entry.certificateId);
-										return undefined;
-									},
-								}
-							: {}),
-						onBeforeValidate: () => {
-							matchedCachedProof = undefined;
-							if (!proof && activeProof) proof = activeProof.snapshot();
-						},
 						contract: {
 							sink: "buffered",
 							orderedJournal: true,
 							transactionalEffects: true,
 						},
 						validation: {
-							collectProofs: Boolean(activeProof),
-							maxFileBytes,
+							collectProofs: Boolean(proof),
+							maxFileBytes: computation && !session ? speculativeConfig().filesystem.maxLogicalBytes : undefined,
 							...(session ? { isDirectHostPath: isUnshadowedSessionHost } : {}),
 							...(!session && projection.sourceRoot === projection.workspaceRoot
 								? {}
@@ -5039,6 +5043,7 @@ export class LinuxProcessReuseBackend {
 									...(ws.projectMetadata && { projectMetadata: (p: string, s: BigIntStats) => (isWs(p) ? ws.projectMetadata!(s, p) : s) }),
 									...(ws.liveSourceIdentity && { liveSourceIdentity: (p: string, s: BigIntStats) => (isWs(p) ? ws.liveSourceIdentity!(s) : undefined) }),
 									...(ws.baselineDigest && { baselineDigest: (p: string, s: BigIntStats, l: string) => (isWs(p) ? ws.baselineDigest!(p, s, l) : undefined) }),
+									...(ws.rememberBaselineDigest && { rememberBaselineDigest: (p: string, s: BigIntStats, d: Sha256Digest) => { if (isWs(p)) ws.rememberBaselineDigest!(p, s, d); } }),
 								};
 							})() : {}),
 						},
@@ -5068,23 +5073,6 @@ export class LinuxProcessReuseBackend {
 				await plan.artifacts.dispose();
 				return;
 			}
-			const wrapCachedValidate = (watch: RootWatchState, entry: CachedCertificateProof) => () => {
-				if (!isStable() || entry.invalidated) return false;
-				if (entry.validateProof()) return true;
-				entry.invalidated = true;
-				if (watch.certificateProofs.get(entry.certificateId) === entry)
-					watch.certificateProofs.delete(entry.certificateId);
-				return false;
-			};
-			if (matchedCachedProof && matchedCachedProof.certificateId === plan.certificate.id && rootProofWatch) {
-				const cached = matchedCachedProof;
-				return {
-					...plan,
-					validate: wrapCachedValidate(rootProofWatch, cached),
-					proof: { get reason() { return cached.getReason(); }, close() {} },
-				};
-			}
-			if (!proof && activeProof) proof = activeProof.snapshot();
 			const validateProof =
 				proof?.seal(
 					used,
@@ -5094,21 +5082,6 @@ export class LinuxProcessReuseBackend {
 					!session,
 					!session ? { trustCapturedChains: true } : undefined,
 				) ?? (() => true);
-			if (rootProofWatch && !privateInputs && evidenceTree && proof && !proof.reason) {
-				const sealedProof = proof;
-				const entry: CachedCertificateProof = {
-					certificateId: plan.certificate.id,
-					validatedMaxFileBytes: requiredMaxFileBytes,
-					proofs: plan.validation.proofs,
-					validateProof,
-					getReason: () => sealedProof.reason,
-					invalidated: false,
-				};
-				rootProofWatch.certificateProofs.set(entry.certificateId, entry);
-				const result = { ...plan, validate: wrapCachedValidate(rootProofWatch, entry), proof: sealedProof };
-				proof = undefined;
-				return result;
-			}
 			const validate = () => isStable() && validateProof();
 			const result = { ...plan, validate, proof };
 			proof = undefined;
@@ -5914,21 +5887,12 @@ interface DomainFactBacking {
 	readonly fileFacts: Map<string, Promise<HostFileFact | undefined>>;
 	readonly resolvedFileFacts: Map<string, HostFileFact>;
 }
-interface CachedCertificateProof {
-	readonly certificateId: Sha256Digest;
-	readonly validatedMaxFileBytes: number;
-	readonly proofs?: ReadonlyMap<string, ValidatedPathProof>;
-	readonly validateProof: () => boolean;
-	readonly getReason: () => string;
-	invalidated: boolean;
-}
 interface RootWatchState {
 	readonly root: string;
 	readonly domain: ReturnType<ReadyBackend["collector"]["open"]>;
 	readonly proof: ReturnType<typeof executionDomainProof>;
 	readonly validationCache: SharedValidationCache;
 	readonly facts: DomainFactBacking;
-	readonly certificateProofs: BoundedRecencyMap<Sha256Digest, CachedCertificateProof>;
 }
 const createDomainFactBacking = (sourceRoot: string): DomainFactBacking => ({
 	sourceRoot, version: undefined, generation: 0,
@@ -6854,7 +6818,6 @@ async function captureDependencies(
 	};
 	const vanishedPrivateObject = (target: string) =>
 		external.before.get(target)?.kind === "absence" && !retainedExternal.has(target) && privateObjectUnmoved(target);
-	const ephemeralAbsences = new Set(observations.flatMap((part) => part.ephemeralAbsences ?? []));
 	const externalParentWrites = new Set(observations.flatMap((part) => part.externalWrittenParents ?? []));
 	const externalMutatedEntryDirs = new Set<string>();
 	const addExternalMutatedAncestors = (target: string) => {
@@ -6873,11 +6836,6 @@ async function captureDependencies(
 	for (const change of external.changes) {
 		if (!change.before || !change.after) addExternalMutatedAncestors(change.target);
 	}
-	for (const target of ephemeralAbsences) addExternalMutatedAncestors(target);
-	for (const dir of externalParentWrites) {
-		if (!isWorkspaceMountPath(session.mounts, dir)) externalMutatedEntryDirs.add(dir);
-		addExternalMutatedAncestors(dir);
-	}
 	const accepted = acceptedReplayTaints();
 	const acceptsClockAndConfinement = accepted.includes("clock") && accepted.includes("confinement_observation");
 	const selfAccess = await checkObservedMetadataChanges(observations, taints, recordIncomplete, {
@@ -6893,7 +6851,9 @@ async function captureDependencies(
 	const workspaceMetadataBaseline = (entry: WorkspaceStructureEntry | undefined, relative: string) =>
 		entry && "observed" in entry && entry.observed
 			? (session.workspace.projectMetadata?.(entry.observed) ?? entry.observed)
-			: session.workspace.liveOriginal?.get(relative);
+			: session.workspace.hasFrozenBaseline
+				? undefined
+				: session.workspace.liveOriginal?.get(relative);
 	const applyRelatimeStrip = (
 		dep: Extract<DynamicDependency, { kind: "metadata" }>,
 		opts: Parameters<typeof stripRelatimeMetadata>[2],
@@ -7168,6 +7128,7 @@ async function captureDependencies(
 			}
 		},
 	);
+	const ephemeralAbsences = new Set(observations.flatMap((part) => part.ephemeralAbsences ?? []));
 	let hasParentNamingWrite = privateExit.hasParentNamingWrite;
 	const namedWorkspacePaths = new Set<string>(privateExit.namedWorkspacePaths);
 	for (const part of observations) {
@@ -7670,13 +7631,8 @@ async function captureDependencies(
 		liveOriginal &&
 		(localWorkspaceDeps.length > 0 || inheritedWorkspaceTree)
 	) {
-		const sourceRootChain = buildDirectAncestorChain(
-			session.sourceRoot,
-			liveOriginal.get(""),
-			hostFacts.resolvedChainSync(path.dirname(session.sourceRoot))?.chain,
-		);
+		const sourceRootChain = buildDirectAncestorChain(session.sourceRoot, liveOriginal.get(""));
 		if (sourceRootChain) {
-			const checkpointIndex = checkpointWritten.size ? filesystemPathIndex([...checkpointWritten]) : undefined;
 			const checkpointAncestors = new Set<string>();
 			for (const cpPath of checkpointWritten) {
 				for (let cur = path.resolve(cpPath); pathContains(session.sourceRoot, cur); ) {
@@ -7687,6 +7643,17 @@ async function captureDependencies(
 					cur = parent;
 				}
 			}
+			const hasCheckpointAncestor = (absPath: string): boolean => {
+				if (!checkpointWritten.size) return false;
+				for (let cur = absPath; pathContains(session.sourceRoot, cur); ) {
+					if (checkpointWritten.has(cur)) return true;
+					if (cur === session.sourceRoot) break;
+					const parent = path.dirname(cur);
+					if (parent === cur) break;
+					cur = parent;
+				}
+				return false;
+			};
 			const liveStats = new Map<string, BigIntStats | null>();
 			const readLiveStat = (rel: string, absPath: string): BigIntStats | undefined => {
 				if (liveStats.has(rel)) return liveStats.get(rel) ?? undefined;
@@ -7725,7 +7692,7 @@ async function captureDependencies(
 				const rel = relativeFilesystemPath(session.sourceRoot, dep.path);
 				if (rel === undefined || (rel && hasExcludedSegment(rel, excludedSegments))) return false;
 				const normPath = path.resolve(dep.path);
-				if (checkpointIndex?.hasAncestorOrSelf(normPath)) return false;
+				if (hasCheckpointAncestor(normPath)) return false;
 				if (dep.kind === "absence") {
 					if (dep.parentEntriesDigest !== undefined || liveOriginal.has(rel)) return false;
 					let existingRel = "";
@@ -7820,7 +7787,6 @@ async function captureDependencies(
 function buildDirectAncestorChain(
 	target: string,
 	expectedLeafStat?: BigIntStats,
-	cachedParentChain?: readonly CapturedBindingNode[],
 ): readonly CapturedBindingNode[] | undefined {
 	const chain: CapturedBindingNode[] = [];
 	let cur = path.resolve(target);
@@ -7841,7 +7807,6 @@ function buildDirectAncestorChain(
 		chain.push(directStatNode(st));
 		const parent = path.dirname(cur);
 		if (parent === cur) return chain;
-		if (chain.length === 1 && cachedParentChain) return [...chain, ...cachedParentChain];
 		cur = parent;
 	}
 }
@@ -7886,7 +7851,7 @@ function recordWorkspaceAccess(
 /** What the brokered run a traced launcher `pid` started wrote, with its own descendants; a run never answers for itself or its ancestors. */
 function brokeredWrites(session: ActiveSession, pid: number, self?: SessionWriter) {
 	const writers = (session.writersByPid.get(pid) ?? []).filter(
-		(writer) => writer !== self && (!self || writer.order > self.order) && Boolean(writer.replayed || writer.channel || writer.sealed),
+		(writer) => writer !== self && (!self || writer.order > self.order),
 	);
 	return writers.length && writers.every((writer) => writer.written)
 		? [
@@ -7927,6 +7892,72 @@ function workspaceWriterRecords(workspace: SandboxWorkspaceContext) {
 	const writers = workspaceWriters.get(workspace.transactions) ?? new Set<SessionWriter>();
 	workspaceWriters.set(workspace.transactions, writers);
 	return writers;
+}
+type WorkspaceWriteInquiry = {
+	readonly exclude: readonly string[];
+	readonly from: number;
+	readonly until: number;
+	readonly resolveWorkspaceWrites: (
+		writes: readonly (WorkspaceWriteRecord & { readonly at: number })[],
+	) => boolean;
+	readonly owner?: string;
+	readonly processes?: ReadonlySet<number>;
+};
+// Each trace event has one identity in the parent journal and all selected subtrees.
+const closedWrites = new WeakMap<TracedWrite, number>();
+async function foreignWrites(
+	writers: Iterable<SessionWriter>,
+	input: Omit<WorkspaceWriteInquiry, "resolveWorkspaceWrites">,
+	conflicts: (write: TracedWrite, paths: readonly string[]) => boolean,
+): Promise<boolean> {
+	// Epoch trace times and Date.now() share millisecond quantization.
+	const from = input.from - 1, until = input.until + 1;
+	for (const writer of writers) {
+		if (!writer.trace || writer.startedAt > until || input.exclude.includes(writer.id) || (writer.endedAt ?? Infinity) < from) continue;
+		const trace = await readWriterTrace(writer);
+		if ((writer.endedAt ?? Infinity) < from) continue;
+		if (trace.unsafe) return true;
+		for (const write of trace.writes) {
+			if (writer.owner === input.owner && input.processes?.has(write.pid!)) continue;
+			if (write.at > until) continue;
+			const end = write.opened ? closedWrites.get(write) ?? Infinity : Math.max(write.at, write.endAt ?? write.at);
+			if (end < from) continue;
+			if (!write.paths || conflicts(write, write.paths)) return true;
+		}
+	}
+	return false;
+}
+/** The workspace owner can inspect caller-owned native traces even while that caller is blocked. */
+export async function observeWorkspaceWrites(
+	workspace: SandboxWorkspaceContext,
+	input: WorkspaceWriteInquiry,
+): Promise<boolean> {
+	const operand = workspaceOperand([workspace.sandboxRoot, workspace.sourceRoot]);
+	const toWorkspaceRelative = (raw: string) => operand(raw.length > 1 && raw.endsWith("/") ? raw.slice(0, -1) : raw);
+	const workspaceWrites: (WorkspaceWriteRecord & { readonly at: number })[] = [];
+	const conflict = await foreignWrites(workspaceWriterRecords(workspace), input, (write, paths) => {
+		const operands: { readonly path: string; readonly followFinal: boolean }[] = [];
+		let sawExternal = false;
+		for (let slot = 0; slot < paths.length; slot++) {
+			const rawTarget = paths[slot];
+			if (!rawTarget) continue;
+			const rawRel = toWorkspaceRelative(rawTarget);
+			if (rawRel === undefined) {
+				sawExternal = true;
+				continue;
+			}
+			operands.push({ path: rawRel, followFinal: write.followFinal?.[slot] ?? true });
+		}
+		if (!operands.length) return false;
+		workspaceWrites.push({
+			at: write.at,
+			operands,
+			...(write.naming ? { naming: write.naming } : {}),
+			...(write.naming && sawExternal ? { externalPeer: true as const } : {}),
+		});
+		return false;
+	});
+	return conflict || input.resolveWorkspaceWrites(workspaceWrites);
 }
 function writerOwnership(
 	session: ActiveSession,
@@ -7977,49 +8008,24 @@ function writerOwnership(
 			}
 			return false;
 		},
-		interfered: async (check) => {
+		interfered: (check) => {
+			const pathDeadlines = check.pathDeadlines ?? new Map<string, number>();
+			const directoryDeadlines = check.directoryDeadlines;
 			let until = -Infinity;
-			for (const deadline of check.pathDeadlines?.values() ?? []) if (deadline > until) until = deadline;
-			for (const deadline of check.directoryDeadlines?.values() ?? []) if (deadline > until) until = deadline;
-			if (until === -Infinity) return false;
-			if (!check.resolveWorkspaceWrites) return true;
-			const operand = workspaceOperand([session.workspace.sandboxRoot, session.workspace.sourceRoot]);
-			const workspaceWrites: (WorkspaceWriteRecord & { readonly at: number })[] = [];
-			const conflict = await visitForeignWrites(
-				workspaceWriterRecords(session.workspace),
-				{
-					exclude: writerIds,
-					owner: session.token,
-					processes: new Set(writers.flatMap((writer) => writer.pids ?? [])),
-					from: Math.min(startedAt, check.from),
-					until,
-				},
-				(list) => list,
-				(write, paths) => {
-					const operands: { readonly path: string; readonly followFinal: boolean }[] = [];
-					let sawExternal = false;
-					for (let slot = 0; slot < paths.length; slot++) {
-						const rawTarget = paths[slot];
-						if (!rawTarget) continue;
-						const rawRel = operand(rawTarget.length > 1 && rawTarget.endsWith("/") ? rawTarget.slice(0, -1) : rawTarget);
-						if (rawRel === undefined) {
-							sawExternal = true;
-							continue;
-						}
-						operands.push({ path: rawRel, followFinal: write.followFinal?.[slot] ?? true });
-					}
-					if (operands.length) {
-						workspaceWrites.push({
-							at: write.at,
-							operands,
-							...(write.naming ? { naming: write.naming } : {}),
-							...(write.naming && sawExternal ? { externalPeer: true as const } : {}),
-						});
-					}
-					return false;
-				},
-			);
-			return conflict || check.resolveWorkspaceWrites(workspaceWrites);
+			for (const deadline of pathDeadlines.values()) if (deadline > until) until = deadline;
+			if (directoryDeadlines) {
+				for (const deadline of directoryDeadlines.values()) if (deadline > until) until = deadline;
+			}
+			if (until === -Infinity) return Promise.resolve(false);
+			if (!check.resolveWorkspaceWrites) return Promise.resolve(true);
+			return observeWorkspaceWrites(session.workspace, {
+				exclude: writerIds,
+				owner: session.token,
+				processes: new Set(writers.flatMap((writer) => writer.pids ?? [])),
+				from: Math.min(startedAt, check.from),
+				until,
+				resolveWorkspaceWrites: check.resolveWorkspaceWrites,
+			});
 		},
 	};
 }
@@ -8086,82 +8092,45 @@ async function privateCommits(
 	interval?: PrivateInterval,
 	signal?: AbortSignal,
 ) {
-	const { filesystem, processReuse } = speculativeConfig();
-	const stableDevices = processReuse.stableDevices;
-	const subsumed = (w: SessionWriter) =>
-		!w.replayed && w.pid !== undefined &&
-		owned.some((a) => a !== w && a.external !== undefined && a.order < w.order && a.pids?.includes(w.pid!) && (!w.channel || w.channel === a.channel));
+	const stableDevices = speculativeConfig().processReuse.stableDevices;
 	const targets = new Set(
-		owned.filter((w) => !subsumed(w)).flatMap((w) => w.external ?? [])
-			.map((name) => path.posix.resolve(name)).filter((target) => !stableDevices.includes(target)),
+		owned
+			.flatMap((writer) => writer.external ?? [])
+			.map((name) => path.posix.resolve(name))
+			.filter((target) => !stableDevices.includes(target)),
 	);
 	const before = new Map<string, DynamicDependency | undefined>();
 	const hostBefore = new Set<string>();
 	const emptyResult = (proof: { readonly kind: "complete" } | { readonly kind: "incomplete"; readonly reason: string }) =>
 		({ changes: [] as SandboxWorkspaceChange[], before, hostBefore, proof });
 	if (!targets.size) return emptyResult({ kind: "complete" });
-	if (targets.size > filesystem.maxTreeEntries)
-		return emptyResult({ kind: "incomplete", reason: "external_effects:snapshot_limit" });
 	if (interval && (await privateInterference(session, targets, session.sealing.privateSince ?? 0, owned))) {
 		return emptyResult({ kind: "incomplete", reason: `external_write:${targets.values().next().value}` });
 	}
-	const maxPrivateFileBytes = session.workspace.contents
-		? Math.min(processReuse.maxCaptureBytes, session.workspace.contents.limits.maxLogicalBytes)
-		: processReuse.privateFileBytes;
-	let capturedBytes = 0;
-	let overBudget = false;
-	const rootCaptured = await captureFilesystemEntry(session.privateUpper, "directory").catch(ignoreMissing);
-	// Project only owned names directly from their private backing paths without scanning unrelated sibling files.
+	const after = await capturePrivateState(session, targets);
+	// Only the writer's names participate. A missing alias makes this projected snapshot incomplete.
+	const layers = [after.versions!, ...new Set(after.overlayVersions.values())].filter(
+		(v): v is PrivateLayerCapture => v !== undefined,
+	);
+	const { filesystem, processReuse } = speculativeConfig();
+	const complete = layers.every((v) => v.snapshot.complete || v.covers) &&
+		layers.reduce((n, v) => n + v.entries.size - 1, 0) <= filesystem.maxTreeEntries &&
+		layers.reduce((n, v) => n + (v.capturedBytes ?? 0), 0) <= processReuse.privateTreeBytes;
+	if (!complete) return emptyResult({ kind: "incomplete", reason: "external_effects:snapshot_limit" });
+	const { snapshot } = after.versions!;
+	// Project only owned names. The original private layers remain authoritative through disposal.
 	const entries = new Map<string, WorkspaceStructureEntry>();
-	if (rootCaptured) entries.set("", captureWorkspaceStructureEntry(rootCaptured));
+	const root = snapshot.entries.get("");
+	if (root) entries.set("", root);
 	const afterEntries = new Map(entries);
 	const deltas: WorkspaceRegularDelta[] = [];
 	const inspected = await mapFilesystem(
 		[...targets],
 		async (target) => {
-			if (overBudget) return { kind: "limit" as const, target };
-			const loc = privateLayerLocation(session, target);
-			let own: { readonly captured: Awaited<ReturnType<typeof captureFilesystemEntry>>; readonly entry: WorkspaceStructureEntry } | undefined;
-			let afterFile: Awaited<ReturnType<typeof captureFileContent>> | undefined;
-			let targetDeleted = false;
-			let walkStatus: "ok" | "missing" | "failed" = "ok";
-			const segments = loc.relative ? loc.relative.split("/").filter(Boolean) : [];
-			let cursor = loc.upperDir;
-			for (let i = 0; i < segments.length - 1; i++) {
-				cursor = path.join(cursor, segments[i]!);
-				try {
-					const st = await lstat(cursor, { bigint: true });
-					if (isWhiteoutStat(st)) { targetDeleted = true; break; }
-					if (!st.isDirectory()) { walkStatus = "failed"; break; }
-				} catch (error) {
-					walkStatus = missing(error) || hasErrorCode(error, "ENOTDIR") ? "missing" : "failed";
-					break;
-				}
-			}
-			if (!targetDeleted && walkStatus === "ok") {
-				try {
-					const leafPath = segments.length ? loc.backingPath : loc.upperDir;
-					const captured = await captureFilesystemEntry(leafPath, "directory");
-					if (isWhiteoutStat(captured.info)) targetDeleted = true;
-					else {
-						own = { captured, entry: captureWorkspaceStructureEntry(captured) };
-						if (captured.info.isFile()) {
-							const size = Number(captured.info.size);
-							if (size > maxPrivateFileBytes || capturedBytes + size > processReuse.privateTreeBytes) overBudget = true;
-							else {
-								afterFile = await captureFileContent(
-									leafPath, maxPrivateFileBytes, session.workspace.contents, { stat: captured.info, verifyPath: false }, signal,
-								);
-								if ((capturedBytes += afterFile.bytesRead) > processReuse.privateTreeBytes) overBudget = true;
-							}
-						}
-					}
-				} catch (error) {
-					if (!missing(error) && !hasErrorCode(error, "ENOTDIR")) walkStatus = "failed";
-				}
-			}
-			if (overBudget) return { kind: "limit" as const, target };
-			if (walkStatus === "failed") return { kind: "unproven" as const, target };
+			const next = privateSource(after, target);
+			if (!next.covered) return { kind: "unproven" as const, target };
+			const { entry: own, file: afterFile } = next;
+			const targetDeleted = !own && privateDeleted(next);
 			const initial = await captureFilesystemEntry(target, "directory").catch(ignoreMissing);
 			if (
 				own?.entry.kind === "directory" &&
@@ -8183,8 +8152,6 @@ async function privateCommits(
 		},
 		signal,
 	);
-	if (overBudget || inspected.some((item) => item.kind === "limit"))
-		return emptyResult({ kind: "incomplete", reason: "external_effects:snapshot_limit" });
 	const readyItems: Extract<(typeof inspected)[number], { kind: "ready" }>[] = [];
 	let earlyUnproven: string | undefined;
 	for (const item of inspected) {
@@ -8252,8 +8219,8 @@ async function privateCommits(
 			});
 	}
 	const diff = diffWorkspaceStructures(
-		workspaceStructureSnapshot("/", entries, true),
-		workspaceStructureSnapshot("/", afterEntries, true),
+		workspaceStructureSnapshot("/", entries, complete),
+		workspaceStructureSnapshot("/", afterEntries, complete),
 		deltas,
 		new ExecutionPathProjection({ sourceRoot: "/", workspaceRoot: "/" }),
 	);

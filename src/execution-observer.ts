@@ -3116,7 +3116,6 @@ export async function observeExecution(
 	}
 	for (const pid of selected.keys())
 		for (const item of options.brokeredWrites?.(pid) ?? []) {
-			if (ephemeral?.has(item)) continue;
 			if (path.posix.isAbsolute(item)) external.add(item);
 			else written.add(item);
 		}

@@ -81,6 +81,8 @@ export interface ProvenanceValidationContext {
 	readonly liveSourceIdentity?: (physicalPath: string, stat: BigIntStats) => BigIntStats | undefined;
 	/** Return a proven SHA-256 content digest for an unmodified baseline file (symmetric across ThinkFS and OverlayFS). */
 	readonly baselineDigest?: (physicalPath: string, stat: BigIntStats, logicalPath: string) => Sha256Digest | undefined;
+	/** Record a verified SHA-256 content digest for an unmodified baseline file into its generation cache. */
+	readonly rememberBaselineDigest?: (physicalPath: string, stat: BigIntStats, digest: Sha256Digest) => void;
 	/** Return true when a logical path resolves directly to the unshadowed host filesystem with no sandbox projection. */
 	readonly isDirectHostPath?: (logicalPath: string) => boolean;
 	/** Taints whose semantics the consumer proves equivalent in its execution domain. */
@@ -382,94 +384,90 @@ export async function withDependencyValidationScope<T>(
 		async (source) => {
 			const readView = (target: string) =>
 				(typeof context.readView === "function" ? context.readView(target) : borrowed) ?? source;
-			let scope: DependencyValidationScope | undefined;
-			const ensureScope = (): DependencyValidationScope => {
-				if (scope) return scope;
-				let syncStats: Map<string, CachedSyncStat | null> | undefined;
-				let observed: Map<string, CachedObservedDependency> | undefined;
-				let list: DependencyValidationScope["list"] | undefined;
-				let sharedCache: SharedValidationCache | undefined;
-				let cacheVersion: bigint | undefined;
-				if (context.sharedCache && context.cacheVersion) {
-					const currentVersion = context.cacheVersion();
-					if (currentVersion !== undefined) {
-						const cache = context.sharedCache;
-						if (cache.version !== currentVersion) {
-							// A lookup can visit ancestors before it registers any inode. They belong to this epoch.
-							cache.ancestorCache = new Map();
-							if (cache.version !== undefined && context.cacheChanges && cache.inodes.size > 0) {
-								const delta = context.cacheChanges(cache.version, [...cache.inodes.values()]);
-								if (!delta) {
-									resetSharedValidationCache(cache, currentVersion);
-								} else {
-									for (const key of cache.ephemeralKeys) evictSharedKey(cache, key);
-									cache.ephemeralKeys.clear();
-									cache.listSource = undefined;
-									cache.list = undefined;
-									const dirty = delta.unstable?.size
-										? new Set([...delta.objects, ...delta.unstable])
-										: delta.objects;
-									for (const inodeKey of dirty) {
-										const deps = cache.depsByInode.get(inodeKey);
-										if (deps) {
-											for (const key of deps) evictSharedKey(cache, key);
-											cache.depsByInode.delete(inodeKey);
-										}
-										const affectedNodes = cache.nodesByInode.get(inodeKey);
-										if (affectedNodes) {
-											const queue = [...affectedNodes];
-											cache.nodesByInode.delete(inodeKey);
-											for (let qi = 0; qi < queue.length; qi++) {
-												const nodeId = queue[qi]!;
-												const removed = cache.validatedNodes.get(nodeId);
-												if (!removed) continue;
-												cache.validatedNodes.delete(nodeId);
-												for (const other of removed.inodeKeys)
-													if (other !== inodeKey) cache.nodesByInode.get(other)?.delete(nodeId);
-												for (const childId of removed.children) deleteSetMap(cache.parentNodesByChild, childId, nodeId);
-												const parents = cache.parentNodesByChild.get(nodeId);
-												if (parents) {
-													for (const parentId of parents) queue.push(parentId);
-													cache.parentNodesByChild.delete(nodeId);
-												}
+			let syncStats: Map<string, CachedSyncStat | null> | undefined;
+			let observed: Map<string, CachedObservedDependency> | undefined;
+			let list: DependencyValidationScope["list"] | undefined;
+			let sharedCache: SharedValidationCache | undefined;
+			let cacheVersion: bigint | undefined;
+			if (context.sharedCache && context.cacheVersion) {
+				const currentVersion = context.cacheVersion();
+				if (currentVersion !== undefined) {
+					const cache = context.sharedCache;
+					if (cache.version !== currentVersion) {
+						// A lookup can visit ancestors before it registers any inode. They belong to this epoch.
+						cache.ancestorCache = new Map();
+						if (cache.version !== undefined && context.cacheChanges && cache.inodes.size > 0) {
+							const delta = context.cacheChanges(cache.version, [...cache.inodes.values()]);
+							if (!delta) {
+								resetSharedValidationCache(cache, currentVersion);
+							} else {
+								for (const key of cache.ephemeralKeys) evictSharedKey(cache, key);
+								cache.ephemeralKeys.clear();
+								cache.listSource = undefined;
+								cache.list = undefined;
+								const dirty = delta.unstable?.size
+									? new Set([...delta.objects, ...delta.unstable])
+									: delta.objects;
+								for (const inodeKey of dirty) {
+									const deps = cache.depsByInode.get(inodeKey);
+									if (deps) {
+										for (const key of deps) evictSharedKey(cache, key);
+										cache.depsByInode.delete(inodeKey);
+									}
+									const affectedNodes = cache.nodesByInode.get(inodeKey);
+									if (affectedNodes) {
+										const queue = [...affectedNodes];
+										cache.nodesByInode.delete(inodeKey);
+										for (let qi = 0; qi < queue.length; qi++) {
+											const nodeId = queue[qi]!;
+											const removed = cache.validatedNodes.get(nodeId);
+											if (!removed) continue;
+											cache.validatedNodes.delete(nodeId);
+											for (const other of removed.inodeKeys)
+												if (other !== inodeKey) cache.nodesByInode.get(other)?.delete(nodeId);
+											for (const childId of removed.children) deleteSetMap(cache.parentNodesByChild, childId, nodeId);
+											const parents = cache.parentNodesByChild.get(nodeId);
+											if (parents) {
+												for (const parentId of parents) queue.push(parentId);
+												cache.parentNodesByChild.delete(nodeId);
 											}
 										}
-										cache.inodes.delete(inodeKey);
 									}
-									cache.version = delta.version;
+									cache.inodes.delete(inodeKey);
 								}
-							} else {
-								resetSharedValidationCache(cache, currentVersion);
+								cache.version = delta.version;
 							}
+						} else {
+							resetSharedValidationCache(cache, currentVersion);
 						}
-						sharedCache = cache;
-						cacheVersion = cache.version;
-						syncStats = cache.syncStats;
-						observed = cache.observed;
-						if (typeof context.readView !== "function") {
-							if (cache.listSource === source && cache.list) {
-								list = cache.list;
-							} else {
-								list = sharedWalk((target) => captureFilesystemEntry(target, "directory", readView(target)));
-								cache.listSource = source;
-								cache.list = list;
-							}
+					}
+					sharedCache = cache;
+					cacheVersion = cache.version;
+					syncStats = cache.syncStats;
+					observed = cache.observed;
+					if (typeof context.readView !== "function") {
+						if (cache.listSource === source && cache.list) {
+							list = cache.list;
+						} else {
+							list = sharedWalk((target) => captureFilesystemEntry(target, "directory", readView(target)));
+							cache.listSource = source;
+							cache.list = list;
 						}
 					}
 				}
-				return (scope = {
-					source,
-					syncStats: syncStats ?? new Map(),
-					list: list ?? sharedWalk((target) => captureFilesystemEntry(target, "directory", readView(target))),
-					observed: observed ?? new Map(),
-					sharedCache,
-					cacheVersion,
-				});
+			}
+			const scope: DependencyValidationScope = {
+				source,
+				syncStats: syncStats ?? new Map(),
+				list: list ?? sharedWalk((target) => captureFilesystemEntry(target, "directory", readView(target))),
+				observed: observed ?? new Map(),
+				sharedCache,
+				cacheVersion,
 			};
 			const result = await run((rawCertificate, options) => {
 				const merged: ProvenanceValidationContext = { ...context, ...options };
 				const checked = checkCertificateEligibility(rawCertificate, merged.acceptedTaints);
-				return "status" in checked ? Promise.resolve(checked) : validateDependenciesInView(checked, merged, source, ensureScope());
+				return "status" in checked ? Promise.resolve(checked) : validateDependenciesInView(checked, merged, source, scope);
 			});
 			await borrowed?.verify();
 			return result;
@@ -1049,6 +1047,7 @@ async function validateDependenciesInView(
 									resolvePath: context.resolvePath,
 									liveSourceIdentity: context.liveSourceIdentity,
 									baselineDigest: context.baselineDigest,
+									rememberBaselineDigest: context.rememberBaselineDigest,
 									signal: context.signal,
 									view,
 									onStat,
@@ -1277,6 +1276,7 @@ export async function captureFileDependency(
 		readonly resolvePath?: ProvenanceValidationContext["resolvePath"];
 		readonly liveSourceIdentity?: ProvenanceValidationContext["liveSourceIdentity"];
 		readonly baselineDigest?: ProvenanceValidationContext["baselineDigest"];
+		readonly rememberBaselineDigest?: ProvenanceValidationContext["rememberBaselineDigest"];
 		readonly view?: FilesystemReadView;
 		readonly knownStat?: BigIntStats;
 		readonly onStat?: (physicalPath: string, stat: BigIntStats, follow?: boolean, resolvedPath?: string) => void;
@@ -1314,6 +1314,7 @@ export async function captureFileDependency(
 			contentDigest = `sha256:${content.hash}`;
 			bytesRead = content.shared ? 0 : content.bytesRead;
 			filesRead = content.shared ? 0 : 1;
+			options.rememberBaselineDigest?.(physicalPath, contentStat, contentDigest);
 		}
 		options.onStat?.(physicalPath, contentStat, false);
 		const identityStat = options.liveSourceIdentity?.(physicalPath, contentStat) ?? contentStat;
@@ -1434,12 +1435,6 @@ export interface ProcessReuseRequest {
 		readonly acceptedTaints: readonly ProvenanceTaint[];
 		readonly artifacts?: ReadonlyMap<Sha256Digest, VerifiedArtifactClosure>;
 	};
-	/** Optional versioned proof-cache fast validator; returning undefined falls through to full validation. */
-	readonly tryFastValidate?: (
-		certificate: ProcessProvenanceCertificate,
-	) => { readonly proofs?: ReadonlyMap<string, ValidatedPathProof> } | undefined;
-	/** Invoked immediately before full dependency validation starts reading the current filesystem. */
-	readonly onBeforeValidate?: () => void;
 	/** When true, fall through to L2 store inside the same validation scope after live candidates miss. */
 	readonly includeStore?: boolean;
 }
@@ -1552,12 +1547,70 @@ export class ProcessReusePlanner {
 			request.contract.orderedJournal &&
 			request.contract.transactionalEffects &&
 			request.contract.sink === "buffered";
-		const finishValidCandidate = async (
+		const validateAndLoad = async (
 			certificate: ProcessProvenanceCertificate,
-			observation: Extract<DynamicDependencyValidation, { readonly status: "valid" }>,
+			validate: (
+				evidence: DynamicDependencyCertificate,
+				options?: ProvenanceValidationContext,
+			) => Promise<DynamicDependencyValidation>,
 			fromLive: boolean,
 		): Promise<CompletedProcessPlan | undefined> => {
+			signal.throwIfAborted();
+			const acceptedTaints = fromLive ? liveAcceptedTaints : storeAcceptedTaints;
+			metrics.candidateCertificates++;
+			if (request.acceptProducer && !request.acceptProducer(certificate.producer)) {
+				reasons.add("producer_guarantee_incompatible");
+				return;
+			}
+			if (!certificateReplayable(certificate, acceptedTaints)) {
+				reasons.add("certificate_tainted");
+				return;
+			}
+			if (!contractOk || certificate.result.replayProfile !== "buffered_noninteractive") {
+				reasons.add("observation_contract_incompatible");
+				return;
+			}
+			metrics.eligibleCertificates++;
 			const evidence = certificate.dependencyCertificate;
+			if (!evidence.complete) {
+				reasons.add("validation_indeterminate");
+				indeterminateReasons.add("trace_incomplete");
+				return;
+			}
+			let observation: DynamicDependencyValidation;
+			if (!evidence.tree) {
+				metrics.pathsetsValidated++;
+				observation = {
+					status: "valid",
+					...(request.validation?.collectProofs ? { proofs: new Map<string, ValidatedPathProof>() } : {}),
+					filesRead: 0,
+					bytesRead: 0,
+				};
+			} else {
+				metrics.pathsetsValidated++;
+				if (await checkStaleWitness(certificate.id, acceptedTaints, validate, evidence.taints)) return;
+				observation = await validate(evidence, { ...request.validation, acceptedTaints, signal, failFast: true });
+				metrics.filesRead += observation.filesRead;
+				metrics.bytesRead += observation.bytesRead;
+			}
+			if (observation.status === "indeterminate") {
+				reasons.add("validation_indeterminate");
+				indeterminateReasons.add(observation.reason);
+				return;
+			}
+			if (observation.status === "stale") {
+				const failed = observation.staleDependency;
+				if (failed) {
+					this.staleWitnesses.set(certificate.id, {
+						complete: true,
+						tree: createEvidenceTree([failed]),
+						taints: evidence.taints,
+					});
+				}
+				for (const changed of observation.changed) changedDependencies.add(changed);
+				reasons.add("dependency_changed");
+				return;
+			}
 			if (
 				!(isNormalizedCertificate(certificate) && isNormalizedDependencyCertificate(evidence)) &&
 				certificate.strongKey !== processStrongKey(certificate.weakKey, evidence)
@@ -1603,121 +1656,6 @@ export class ProcessReusePlanner {
 				lookup: lookup(),
 			};
 		};
-		const failedFastLiveIds = new Set<Sha256Digest>();
-		const missedFastIds = new Set<Sha256Digest>();
-		if (request.tryFastValidate && live.length) {
-			let preSkipped = 0;
-			for (const cert of live) {
-				if (request.excludedCertificates?.has(cert.id)) continue;
-				signal.throwIfAborted();
-				const evidence = cert.dependencyCertificate;
-				if (!evidence.tree || !evidence.complete) break;
-				if (
-					(request.acceptProducer && !request.acceptProducer(cert.producer)) ||
-					!certificateReplayable(cert, liveAcceptedTaints) ||
-					!contractOk ||
-					cert.result.replayProfile !== "buffered_noninteractive"
-				) {
-					preSkipped++;
-					continue;
-				}
-				const fast = request.tryFastValidate(cert);
-				if (!fast) {
-					missedFastIds.add(cert.id);
-					break;
-				}
-				metrics.candidateCertificates += preSkipped + 1;
-				metrics.eligibleCertificates++;
-				metrics.pathsetsValidated++;
-				this.staleWitnesses.delete(cert.id);
-				const plan = await finishValidCandidate(
-					cert,
-					{ status: "valid", ...(fast.proofs ? { proofs: fast.proofs } : {}), filesRead: 0, bytesRead: 0 },
-					true,
-				);
-				if (plan) return plan;
-				failedFastLiveIds.add(cert.id);
-				break;
-			}
-		}
-		const validateAndLoad = async (
-			certificate: ProcessProvenanceCertificate,
-			validate: (
-				evidence: DynamicDependencyCertificate,
-				options?: ProvenanceValidationContext,
-			) => Promise<DynamicDependencyValidation>,
-			fromLive: boolean,
-		): Promise<CompletedProcessPlan | undefined> => {
-			signal.throwIfAborted();
-			const acceptedTaints = fromLive ? liveAcceptedTaints : storeAcceptedTaints;
-			metrics.candidateCertificates++;
-			if (request.acceptProducer && !request.acceptProducer(certificate.producer)) {
-				reasons.add("producer_guarantee_incompatible");
-				return;
-			}
-			if (!certificateReplayable(certificate, acceptedTaints)) {
-				reasons.add("certificate_tainted");
-				return;
-			}
-			if (!contractOk || certificate.result.replayProfile !== "buffered_noninteractive") {
-				reasons.add("observation_contract_incompatible");
-				return;
-			}
-			metrics.eligibleCertificates++;
-			const evidence = certificate.dependencyCertificate;
-			if (!evidence.complete) {
-				reasons.add("validation_indeterminate");
-				indeterminateReasons.add("trace_incomplete");
-				return;
-			}
-			let observation: DynamicDependencyValidation;
-			if (!evidence.tree) {
-				metrics.pathsetsValidated++;
-				observation = {
-					status: "valid",
-					...(request.validation?.collectProofs ? { proofs: new Map<string, ValidatedPathProof>() } : {}),
-					filesRead: 0,
-					bytesRead: 0,
-				};
-			} else {
-				metrics.pathsetsValidated++;
-				const fast = missedFastIds.has(certificate.id) ? undefined : request.tryFastValidate?.(certificate);
-				if (fast) {
-					this.staleWitnesses.delete(certificate.id);
-					observation = {
-						status: "valid",
-						...(fast.proofs ? { proofs: fast.proofs } : {}),
-						filesRead: 0,
-						bytesRead: 0,
-					};
-				} else {
-					if (await checkStaleWitness(certificate.id, acceptedTaints, validate, evidence.taints)) return;
-					request.onBeforeValidate?.();
-					observation = await validate(evidence, { ...request.validation, acceptedTaints, signal, failFast: true });
-					metrics.filesRead += observation.filesRead;
-					metrics.bytesRead += observation.bytesRead;
-				}
-			}
-			if (observation.status === "indeterminate") {
-				reasons.add("validation_indeterminate");
-				indeterminateReasons.add(observation.reason);
-				return;
-			}
-			if (observation.status === "stale") {
-				const failed = observation.staleDependency;
-				if (failed) {
-					this.staleWitnesses.set(certificate.id, {
-						complete: true,
-						tree: createEvidenceTree([failed]),
-						taints: evidence.taints,
-					});
-				}
-				for (const changed of observation.changed) changedDependencies.add(changed);
-				reasons.add("dependency_changed");
-				return;
-			}
-			return finishValidCandidate(certificate, observation, fromLive);
-		};
 		const matched = await withDependencyValidationScope(
 			{
 				readView: request.validation?.readView,
@@ -1727,7 +1665,7 @@ export class ProcessReusePlanner {
 				cacheChanges: request.validation?.cacheChanges,
 			},
 			async (validate): Promise<CompletedProcessPlan | undefined> => {
-				const checkedIds = new Set<Sha256Digest>([...(request.excludedCertificates ?? []), ...failedFastLiveIds]);
+				const checkedIds = new Set<Sha256Digest>(request.excludedCertificates);
 				for (const cert of live) {
 					if (checkedIds.has(cert.id)) continue;
 					checkedIds.add(cert.id);
