@@ -1088,7 +1088,6 @@ napi_value napi_register_module_v1(napi_env env, napi_value exports) {
 enum {
   TRACER_CMD_RELEASE_BARRIER = 256,
   TRACER_CMD_ACQUIRE_BARRIER = 257,
-  TRACER_CMD_CHECK_ISOLATED = 258,
   TRACER_CMD_SIGNAL_BASE = 512,
   TRACER_CMD_ARM_AND_RELEASE_BASE = 768,
 };
@@ -1416,16 +1415,12 @@ static int open_tracee_output(struct decision_job *job, unsigned fd) {
 
 /* Only the tracer thread may mutate a held image. Each job owns its reply
  * channel. */
-static int request_tracer_reply(struct decision_job *job, unsigned code, char *reply) {
-  return transfer(job->channel[1], &code, sizeof(code), 1) < 0 ||
-                 transfer(job->channel[1], reply, 1, 0) < 0
-             ? -1
-             : 0;
-}
-
 static int request_tracer(struct decision_job *job, unsigned code) {
   char reply;
-  return request_tracer_reply(job, code, &reply) < 0 || reply != 'Y' ? -1 : 0;
+  return transfer(job->channel[1], &code, sizeof(code), 1) < 0 ||
+                 transfer(job->channel[1], &reply, 1, 0) < 0 || reply != 'Y'
+             ? -1
+             : 0;
 }
 
 /* A nonnegative return keeps the connection until the continued tracee exits.
@@ -1497,8 +1492,8 @@ static int actor_decision(struct decision_job *job) {
   int length =
       job->probe
           ? snprintf(line, sizeof(line),
-                     "{\"token\":\"%s\",\"execution\":\"%s\",\"pid\":%ld,\"tracer\":%ld,\"probe\":1}\n",
-                     job->token, job->execution_id, (long)job->pid, (long)getpid())
+                     "{\"token\":\"%s\",\"execution\":\"%s\",\"pid\":%ld,\"tracer\":%ld,\"probe\":%d}\n",
+                     job->token, job->execution_id, (long)job->pid, (long)getpid(), job->probe)
           : snprintf(line, sizeof(line),
                      "{\"token\":\"%s\",\"execution\":\"%s\",\"pid\":%ld,\"tracer\":%ld}\n",
                      job->token, job->execution_id, (long)job->pid, (long)getpid());
@@ -1515,8 +1510,8 @@ static int actor_decision(struct decision_job *job) {
   int deferred_barrier = 0;
   int isolated = 0;
   if (job->probe) {
-    if (!strncmp(line, "U ", 2)) {
-      deferred_barrier = 2;
+    if (job->probe == 2 && !strncmp(line, "Z ", 2)) {
+      isolated = 1;
     } else if (!strncmp(line, "Q ", 2)) {
       deferred_barrier = 1;
     } else {
@@ -1542,7 +1537,7 @@ static int actor_decision(struct decision_job *job) {
   size_t total;
   unsigned flags1 = 0, flags2 = 0;
   int consumed = 0;
-  if (!deferred_barrier && strncmp(line, "P ", 2))
+  if (!deferred_barrier && !isolated && strncmp(line, "P ", 2))
     goto decline;
   if (sscanf(line + 2, "%u %u %zu %u %u%n", &code, &job->count, &total, &flags1, &flags2, &consumed) == 5 &&
       line[2 + consumed] == '\0') {
@@ -1576,27 +1571,11 @@ static int actor_decision(struct decision_job *job) {
   }
   if (received != total)
     goto decline;
-  if (deferred_barrier == 2 && job->has_output_flags)
-    deferred_barrier = 1;
+  if (isolated && job->has_output_flags)
+    goto decline;
   if (deferred_barrier) {
-    if (deferred_barrier == 2) {
-      char reply = 0;
-      if (request_tracer_reply(job, TRACER_CMD_CHECK_ISOLATED, &reply) < 0)
-        goto decline;
-      if (reply == 'I') {
-        isolated = 1;
-      } else if (reply == 'Y') {
-        if (scan_descriptors(job->pid, 1) != 0)
-          goto decline;
-      } else {
-        goto decline;
-      }
-    } else {
-      if (request_tracer(job, TRACER_CMD_ACQUIRE_BARRIER) < 0)
-        goto decline;
-      if (scan_descriptors(job->pid, 1) != 0)
-        goto decline;
-    }
+    if (request_tracer(job, TRACER_CMD_ACQUIRE_BARRIER) < 0 || scan_descriptors(job->pid, 1) != 0)
+      goto decline;
   }
   if (job->has_output_flags) {
     /* Status-flag replay must mutate the tracee's shared OFDs via pidfd_getfd; decline otherwise. */
@@ -1618,11 +1597,8 @@ static int actor_decision(struct decision_job *job) {
         goto decline;
     }
   }
-  if (transfer(connection, isolated ? "I\n" : "S\n", 2, 1) < 0 ||
-      read_line(connection, line, sizeof(line)) < 0)
-    return -1;
-  if (!strcmp(line, "X")) {
-    if (!job->count && !job->has_output_flags) {
+  if (isolated) {
+    if (!job->count) {
       if (request_tracer(job, TRACER_CMD_ARM_AND_RELEASE_BASE + code) < 0 ||
           transfer(connection, "D\n", 2, 1) < 0)
         return -2;
@@ -1630,16 +1606,29 @@ static int actor_decision(struct decision_job *job) {
     }
     if (request_tracer(job, TRACER_CMD_ARM_AND_RELEASE_BASE + 125u) < 0)
       return -2;
-  } else if (!strcmp(line, "G")) {
-    if (request_tracer(job, 125) < 0)
-      return -2;
-    if (transfer(connection, "A\n", 2, 1) < 0 || read_line(connection, line, sizeof(line)) < 0 ||
-        strcmp(line, "R"))
-      return -2;
-    if (job->release_barrier && request_tracer(job, TRACER_CMD_RELEASE_BARRIER) < 0)
-      return -2;
   } else {
-    return -1;
+    if (transfer(connection, "S\n", 2, 1) < 0 || read_line(connection, line, sizeof(line)) < 0)
+      return -1;
+    if (!strcmp(line, "X")) {
+      if (!job->count && !job->has_output_flags) {
+        if (request_tracer(job, TRACER_CMD_ARM_AND_RELEASE_BASE + code) < 0 ||
+            transfer(connection, "D\n", 2, 1) < 0)
+          return -2;
+        return -1;
+      }
+      if (request_tracer(job, TRACER_CMD_ARM_AND_RELEASE_BASE + 125u) < 0)
+        return -2;
+    } else if (!strcmp(line, "G")) {
+      if (request_tracer(job, 125) < 0)
+        return -2;
+      if (transfer(connection, "A\n", 2, 1) < 0 || read_line(connection, line, sizeof(line)) < 0 ||
+          strcmp(line, "R"))
+        return -2;
+      if (job->release_barrier && request_tracer(job, TRACER_CMD_RELEASE_BARRIER) < 0)
+        return -2;
+    } else {
+      return -1;
+    }
   }
   for (unsigned index = 0; index < job->count; index++) {
     struct output_event *event = &job->events[index];
@@ -1724,8 +1713,7 @@ static int start_decision(struct traced_process *process, const char *socket_pat
 }
 
 /* A reply either advances staging, completes observation, or poisons execution. */
-static int advance_decision(struct traced_process *processes, struct traced_process *item,
-                            int descriptors, pid_t *barrier) {
+static int advance_decision(struct traced_process *item, int descriptors, pid_t *barrier) {
   struct decision_job *job = item->job;
   unsigned code;
   ssize_t received = recv(job->channel[0], &code, sizeof(code), MSG_DONTWAIT);
@@ -1738,19 +1726,6 @@ static int advance_decision(struct traced_process *processes, struct traced_proc
         return 0;
       }
       reply = 'N';
-    } else if (code == TRACER_CMD_CHECK_ISOLATED) {
-      if (descriptors && !item->historical) {
-        if (!*barrier && !has_shared_context_sibling(processes, item) &&
-            !has_regular_stdio(item->pid)) {
-          reply = 'I';
-        } else {
-          item->pending = 1;
-          item->awaiting_barrier = 1;
-          return 0;
-        }
-      } else {
-        reply = 'N';
-      }
     } else if (code == TRACER_CMD_RELEASE_BARRIER && descriptors && item->armed) {
       item->pending = 0;
       item->awaiting_barrier = 0;
@@ -2220,7 +2195,7 @@ static int trace(const char *socket_path, const char *token, const char *executi
       struct decision_job *job = item->job;
       if (!job)
         continue;
-      int result = advance_decision(processes, item, descriptors, &barrier);
+      int result = advance_decision(item, descriptors, &barrier);
       if (result < 0)
         goto fatal;
       if (result > 0) {
@@ -2463,7 +2438,8 @@ static int trace(const char *socket_path, const char *token, const char *executi
             item->pending = 1;
             break;
           }
-          if (start_decision(item, socket_path, token, execution_id, 0, descriptors) == 0)
+          int probe_mode = descriptors ? (!barrier && !has_regular_stdio(pid) ? 2 : 1) : 0;
+          if (start_decision(item, socket_path, token, execution_id, 0, probe_mode) == 0)
             goto held;
           break;
         }
