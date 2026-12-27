@@ -87,9 +87,9 @@ export class ContentChunkPool {
 				this.lifetime.admit(async () => {
 					const { capture, manifest } = await captureContentBlocks(
 						read,
-						async (bytes, precomputedDigest) => {
+						async (bytes) => {
 							const reference = {
-								digest: precomputedDigest ?? (await sha256DigestAsync(bytes)),
+								digest: await sha256DigestAsync(bytes),
 								size: bytes.length,
 							};
 							await this.artifacts.addOwned(reference, bytes, readSignal);
@@ -389,66 +389,46 @@ async function captureContentBlocks<
 	},
 >(
 	read: (sink: (chunk: Buffer) => Promise<void>) => Promise<T>,
-	put: (bytes: Buffer, precomputedDigest?: Sha256Digest) => Promise<ArtifactReference>,
+	put: (bytes: Buffer) => Promise<ArtifactReference>,
 	maxBytes: number,
 	signal?: AbortSignal,
 ) {
 	const chunks: (ArtifactReference | null)[] = [];
 	const chunkBytes = speculativeConfig().filesystem.chunkBytes;
-	let buffer: Buffer | undefined;
-	let pendingSingle: Buffer | undefined;
+	let block: Buffer | undefined;
 	let fullDigest: ReturnType<typeof createHash> | undefined;
-	let offset = 0;
-	let size = 0;
-	const flushView = async (view: Buffer, final: boolean, owned = false) => {
-		const isSingleNonZero = final && chunks.length === 0;
-		const allZero = isAllZeroBytes(view);
-		if (!isSingleNonZero || allZero) {
-			fullDigest ??= createHash("sha256");
-			fullDigest.update(view);
-		}
-		if (allZero) {
-			chunks.push(null);
-		} else {
-			const copy = owned ? view : Buffer.from(view);
-			const chunkDigest = await sha256DigestAsync(copy);
-			chunks.push(await put(copy, chunkDigest));
-		}
-		offset = 0;
+	let used = 0, size = 0;
+	const flush = async (final: boolean) => {
+		// Transfer full owned blocks directly. Trim unused capacity on a short final block.
+		const bytes = block!.length === used ? block! : Buffer.from(block!.subarray(0, used));
+		const zero = isAllZeroBytes(bytes);
+		if (!final || chunks.length || zero) (fullDigest ??= createHash("sha256")).update(bytes);
+		chunks.push(zero ? null : await put(bytes));
+		block = undefined;
+		used = 0;
 	};
 	const capture = await read(async (chunk) => {
 		signal?.throwIfAborted();
 		if (size + chunk.length > maxBytes) throw new Error("content logical budget exceeded");
-		size += chunk.length;
-		if (!chunk.length) return;
-		if (!buffer && !pendingSingle && offset === 0 && chunk.length < chunkBytes) {
-			// Copy exact chunk bytes immediately so callers that reuse read buffers cannot mutate it.
-			pendingSingle = Buffer.from(chunk);
-			offset = chunk.length;
-			return;
-		}
-		if (!buffer) {
-			buffer = Buffer.allocUnsafe(Math.min(chunkBytes, Math.max(0, maxBytes)));
-			if (pendingSingle) {
-				pendingSingle.copy(buffer, 0, 0, pendingSingle.length);
-				pendingSingle = undefined;
-			}
-		}
 		for (let cursor = 0; cursor < chunk.length;) {
-			const count = Math.min(chunk.length - cursor, buffer.length - offset);
-			chunk.copy(buffer, offset, cursor, cursor + count);
+			if (used === chunkBytes) await flush(false);
+			const count = Math.min(chunk.length - cursor, chunkBytes - used);
+			// The caller can reuse its read buffer as soon as this sink returns.
+			if (!block) block = Buffer.from(chunk.subarray(cursor, cursor + count));
+			else {
+				if (used + count > block.length) {
+					const grown = Buffer.allocUnsafe(Math.min(chunkBytes, maxBytes - size + used));
+					block.copy(grown, 0, 0, used);
+					block = grown;
+				}
+				chunk.copy(block, used, cursor, cursor + count);
+			}
+			used += count;
+			size += count;
 			cursor += count;
-			offset += count;
-			if (offset === chunkBytes) await flushView(buffer.subarray(0, offset), false);
 		}
 	});
-	if (pendingSingle) {
-		const single = pendingSingle;
-		pendingSingle = undefined;
-		await flushView(single, true, true);
-	} else if (offset && buffer) {
-		await flushView(buffer.subarray(0, offset), true);
-	}
+	if (block) await flush(true);
 	signal?.throwIfAborted();
 	if (size !== capture.bytesRead) throw new Error("content capture size mismatch");
 	const hash = fullDigest

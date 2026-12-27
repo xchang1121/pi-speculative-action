@@ -1262,6 +1262,24 @@ test.skipIf(process.platform !== "linux")(
 				await rm(hostNoise, { force: true }).catch(() => undefined);
 				await rm(tmpTarget, { force: true }).catch(() => undefined);
 			}
+
+			// 5. Unified workspace continuity proof validates untouched workspace reads with zero re-reads and catches instant mutations.
+			const b5 = await runSpec("cat a.cc", "spec-ws-sealed-valid");
+			try {
+				const v5 = await b5.validate!();
+				expect(v5.status, JSON.stringify(v5)).toBe("valid");
+				expect(v5.metrics.filesRead).toBe(0);
+			} finally {
+				await b5.dispose();
+			}
+			const b6 = await runSpec("cat a.cc", "spec-ws-sealed-stale");
+			try {
+				await writeFile(path.join(fixture.workspace, "a.cc"), "int foo(int x){ return x * 4; }\n");
+				const v6 = await b6.validate!();
+				expect(v6.status, JSON.stringify(v6)).toBe("stale");
+			} finally {
+				await b6.dispose();
+			}
 		});
 	},
 );

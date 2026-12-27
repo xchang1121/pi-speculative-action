@@ -81,8 +81,6 @@ export interface ProvenanceValidationContext {
 	readonly liveSourceIdentity?: (physicalPath: string, stat: BigIntStats) => BigIntStats | undefined;
 	/** Return a proven SHA-256 content digest for an unmodified baseline file (symmetric across ThinkFS and OverlayFS). */
 	readonly baselineDigest?: (physicalPath: string, stat: BigIntStats, logicalPath: string) => Sha256Digest | undefined;
-	/** Record a verified SHA-256 content digest for an unmodified baseline file into its generation cache. */
-	readonly rememberBaselineDigest?: (physicalPath: string, stat: BigIntStats, digest: Sha256Digest) => void;
 	/** Return true when a logical path resolves directly to the unshadowed host filesystem with no sandbox projection. */
 	readonly isDirectHostPath?: (logicalPath: string) => boolean;
 	/** Taints whose semantics the consumer proves equivalent in its execution domain. */
@@ -364,8 +362,13 @@ export type DynamicDependencyValidation = (
 	readonly filesRead: number;
 	readonly bytesRead: number;
 };
+interface InputContinuity {
+	readonly remaining: DynamicDependencyCertificate;
+	readonly validate: () => boolean;
+}
 type ValidatedProcessInputs = Extract<DynamicDependencyValidation, { status: "valid" }> & {
 	readonly strongKey: Sha256Digest;
+	readonly continuity?: InputContinuity;
 };
 /** One lookup, one projection: share per-dependency observations across candidate certificates, never across lookups. */
 export async function withDependencyValidationScope<T>(
@@ -1047,7 +1050,6 @@ async function validateDependenciesInView(
 									resolvePath: context.resolvePath,
 									liveSourceIdentity: context.liveSourceIdentity,
 									baselineDigest: context.baselineDigest,
-									rememberBaselineDigest: context.rememberBaselineDigest,
 									signal: context.signal,
 									view,
 									onStat,
@@ -1276,7 +1278,6 @@ export async function captureFileDependency(
 		readonly resolvePath?: ProvenanceValidationContext["resolvePath"];
 		readonly liveSourceIdentity?: ProvenanceValidationContext["liveSourceIdentity"];
 		readonly baselineDigest?: ProvenanceValidationContext["baselineDigest"];
-		readonly rememberBaselineDigest?: ProvenanceValidationContext["rememberBaselineDigest"];
 		readonly view?: FilesystemReadView;
 		readonly knownStat?: BigIntStats;
 		readonly onStat?: (physicalPath: string, stat: BigIntStats, follow?: boolean, resolvedPath?: string) => void;
@@ -1314,7 +1315,6 @@ export async function captureFileDependency(
 			contentDigest = `sha256:${content.hash}`;
 			bytesRead = content.shared ? 0 : content.bytesRead;
 			filesRead = content.shared ? 0 : 1;
-			options.rememberBaselineDigest?.(physicalPath, contentStat, contentDigest);
 		}
 		options.onStat?.(physicalPath, contentStat, false);
 		const identityStat = options.liveSourceIdentity?.(physicalPath, contentStat) ?? contentStat;
@@ -1432,6 +1432,7 @@ export interface ProcessReuseRequest {
 	/** Sealed handoff candidates; accepting tainted inputs requires a same-scope transfer. */
 	readonly live?: {
 		readonly certificate: ProcessProvenanceCertificate | readonly ProcessProvenanceCertificate[];
+		readonly borrow?: (certificate: ProcessProvenanceCertificate) => InputContinuity | undefined;
 		readonly acceptedTaints: readonly ProvenanceTaint[];
 		readonly artifacts?: ReadonlyMap<Sha256Digest, VerifiedArtifactClosure>;
 	};
@@ -1577,6 +1578,8 @@ export class ProcessReusePlanner {
 				indeterminateReasons.add("trace_incomplete");
 				return;
 			}
+			const continuity = fromLive && evidence.tree ? request.live?.borrow?.(certificate) : undefined;
+			const pending = continuity?.remaining ?? evidence;
 			let observation: DynamicDependencyValidation;
 			if (!evidence.tree) {
 				metrics.pathsetsValidated++;
@@ -1589,7 +1592,7 @@ export class ProcessReusePlanner {
 			} else {
 				metrics.pathsetsValidated++;
 				if (await checkStaleWitness(certificate.id, acceptedTaints, validate, evidence.taints)) return;
-				observation = await validate(evidence, { ...request.validation, acceptedTaints, signal, failFast: true });
+				observation = await validate(pending, { ...request.validation, acceptedTaints, signal, failFast: true });
 				metrics.filesRead += observation.filesRead;
 				metrics.bytesRead += observation.bytesRead;
 			}
@@ -1621,6 +1624,7 @@ export class ProcessReusePlanner {
 			const validation: ValidatedProcessInputs = {
 				status: "valid",
 				strongKey: certificate.strongKey,
+				...(continuity ? { continuity } : {}),
 				...(observation.proofs ? { proofs: observation.proofs } : {}),
 				filesRead: observation.filesRead,
 				bytesRead: observation.bytesRead,

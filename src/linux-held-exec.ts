@@ -344,7 +344,11 @@ export async function executionDomainCollector(binary: string) {
 				if (!suspect.length)
 					return { version: delta.version, objects: new Set<string>(), unstable: new Set<string>(), pureAtime: new Set<string>(), bindingChanged: new Set<string>() };
 				const checked = queryChanges(since, suspect);
-				if (checked) recordClean(suspect, checked);
+				if (checked) {
+					recordClean(suspect, checked);
+					// Objects omitted from the precise query are covered only through the delta.
+					checked.version = delta.version;
+				}
 				return checked;
 			};
 			return {
@@ -374,15 +378,18 @@ export async function executionDomainCollector(binary: string) {
 							length - offset > capacities.domainTraceBytes
 						)
 							throw new Error(`execution records are incomplete (lost=0x${lost.toString(16)},bytes=${length})`);
-						while (offset < length) {
-							const ringPos = offset % capacities.domainTraceBytes;
-							const chunk = Math.min(length - offset, capacities.domainTraceBytes - ringPos, 64 * 1024);
-							const bytes = Buffer.allocUnsafe(chunk);
-							if (readSync(descriptor, bytes, 0, bytes.length, ringPos) !== bytes.length)
+						if (offset === length) return;
+						// One fence owns a contiguous input view, including across a ring wrap.
+						const bytes = Buffer.allocUnsafe(length - offset);
+						for (let pos = 0; pos < bytes.length;) {
+							const ringPos = (offset + pos) % capacities.domainTraceBytes;
+							const chunk = Math.min(bytes.length - pos, capacities.domainTraceBytes - ringPos);
+							if (readSync(descriptor, bytes, pos, chunk, ringPos) !== chunk)
 								throw new Error("execution records changed while reading");
-							offset += bytes.length;
-							yield bytes;
+							pos += chunk;
 						}
+						offset = length;
+						yield bytes;
 					};
 				},
 				launch: (command: readonly [string, ...string[]]): readonly [string, ...string[]] => [
@@ -610,7 +617,7 @@ export function bindExecutionDomainProof(
 	} = {},
 ) {
 	const namespace = options.namespace ?? statSync("/proc/self/ns/mnt", { bigint: true });
-	const createBindingSet = () => {
+	const createBindingSet = (invalidate?: (key: string, query: DomainChangeQuery) => void) => {
 		const bindings = new Map<string, { dev: bigint; ino: bigint; contents: boolean; atime: boolean }>();
 		const entryBindings = new Map<string, { dev: bigint; ino: bigint; entryName: string }>();
 		const labels = new Map<string, string>();
@@ -620,7 +627,11 @@ export function bindExecutionDomainProof(
 			const key = `${dev}:${ino}`, prev = bindings.get(key);
 			const nextContents = Boolean(prev?.contents || leafContents), nextAtime = Boolean(prev?.atime || leafAtime);
 			const changed = !prev || prev.contents !== nextContents || prev.atime !== nextAtime;
-			if (changed) bindings.set(key, { dev, ino, contents: nextContents, atime: nextAtime });
+			if (changed) {
+				const query = { dev, ino, contents: nextContents, atime: nextAtime };
+				bindings.set(key, query);
+				invalidate?.(key, query);
+			}
 			if (label !== undefined && (isLeaf ? (!labels.has(key) || (leafAtime && !prev?.atime) || (leafContents && !nextAtime)) : !labels.has(key)))
 				labels.set(key, label);
 			return changed;
@@ -628,7 +639,11 @@ export function bindExecutionDomainProof(
 		const addEntry = (dev: bigint, ino: bigint, entryName: string, label: string): boolean => {
 			const key = `${dev}:${ino}:${entryName}`;
 			const added = !entryBindings.has(key);
-			if (added) entryBindings.set(key, { dev, ino, entryName });
+			if (added) {
+				const query = { dev, ino, entryName };
+				entryBindings.set(key, query);
+				invalidate?.(key, query);
+			}
 			if (!labels.has(key)) labels.set(key, label);
 			return added;
 		};
@@ -644,7 +659,7 @@ export function bindExecutionDomainProof(
 			addObject,
 			addEntry,
 			addChainNode,
-			hasAny: () => bindings.size > 0 || entryBindings.size > 0,
+			query: (key: string) => bindings.get(key) ?? entryBindings.get(key),
 			queries: (): DomainChangeQuery[] => [...bindings.values(), ...entryBindings.values()],
 		};
 	};
@@ -742,20 +757,27 @@ export function bindExecutionDomainProof(
 				return bind(customSince, initReason, false);
 			},
 			createTracker(trackSince: bigint | undefined = since) {
-				const bindingSet = createBindingSet();
 				const missingResolved = new Map<string, string>();
 				const lookedUp = new Map<string, true>();
-				const tracked = new Map<string, { bindingTarget?: string; entryTarget?: string; readTarget?: string; statKeys?: Set<string> }>();
-				let dirty = false, lastVersion = trackSince;
+				const tracked = new Map<string, { names?: Set<string>; bindingTarget?: string; entryTarget?: string; readTarget?: string; statKeys?: Set<string> }>();
+				const dirty = new Set<string>();
+				const devices = new Set<bigint>();
+				let through: bigint | undefined;
 				const slotFor = (key: string) => {
 					let entry = tracked.get(key);
 					if (!entry) tracked.set(key, (entry = {}));
 					return entry;
 				};
+				const bindingSet = createBindingSet((key, query) => {
+					dirty.add(key);
+					devices.add(query.dev);
+					if (query.entryName !== undefined)
+						(slotFor(`${query.dev}:${query.ino}`).names ??= new Set()).add(key);
+				});
 				const trackObject = (kind: "read" | "stat", target: string, follow: boolean, atime: boolean, statKey?: string) => {
 					try {
 						const st = follow ? statSync(target, { bigint: true }) : lstatSync(target, { bigint: true });
-						if (bindingSet.addObject(st.dev, st.ino, true, atime, target, true)) dirty = true;
+						bindingSet.addObject(st.dev, st.ino, true, atime, target, true);
 						const slot = slotFor(`${st.dev}:${st.ino}`);
 						if (kind === "read") slot.readTarget ??= target;
 						if (statKey) (slot.statKeys ??= new Set()).add(statKey);
@@ -773,23 +795,43 @@ export function bindExecutionDomainProof(
 							const dirKey = `${dirStat.dev}:${dirStat.ino}`;
 							const entryName = directMissingEntryName(existingPrefix, firstMissing);
 							if (entryName) {
-								if (bindingSet.addObject(dirStat.dev, dirStat.ino, false, false, existingPrefix)) dirty = true;
+								bindingSet.addObject(dirStat.dev, dirStat.ino, false, false, existingPrefix);
 								slotFor(dirKey).bindingTarget ??= existingPrefix;
-								if (bindingSet.addEntry(dirStat.dev, dirStat.ino, entryName, firstMissing)) dirty = true;
+								bindingSet.addEntry(dirStat.dev, dirStat.ino, entryName, firstMissing);
 								slotFor(`${dirKey}:${entryName}`).entryTarget ??= firstMissing;
 							} else {
-								if (bindingSet.addObject(dirStat.dev, dirStat.ino, true, false, existingPrefix)) dirty = true;
+								bindingSet.addObject(dirStat.dev, dirStat.ino, true, false, existingPrefix);
 								slotFor(dirKey).readTarget ??= existingPrefix;
 							}
 						} catch { /* Verified at seal time. */ }
 					},
 					checkChanges() {
-						const hostVersion = !domain.closed && trackSince !== undefined ? domain.version() : undefined;
+						const active = !domain.closed && trackSince !== undefined;
+						// DELTA checks the same continuity flags as VERSION and includes its own fence.
+						const delta = active && through !== undefined ? domain.delta(through) : undefined;
+						const hostVersion = delta?.version ?? (active ? domain.version() : undefined);
 						if (hostVersion === undefined) return { kind: "discontinuity" as const, reason: domain.failure || "observer_discontinuity" };
-						if (!bindingSet.hasAny() || (!dirty && hostVersion === lastVersion)) return { kind: "clean" as const };
-						lastVersion = hostVersion;
-						dirty = false;
-						const checked = domain.changes(trackSince!, bindingSet.queries());
+						const full = !delta || (delta.memfdDev !== undefined && devices.has(delta.memfdDev));
+						if (!full) {
+							for (const key of delta.objects.keys()) {
+								if (bindingSet.query(key)) dirty.add(key);
+								for (const name of tracked.get(key)?.names ?? []) dirty.add(name);
+							}
+							if (!dirty.size) {
+								through = hostVersion;
+								return { kind: "clean" as const };
+							}
+						}
+						const queries = full ? bindingSet.queries() : Array.from(dirty, (key) => bindingSet.query(key)!);
+						const checked = domain.changes(trackSince!, queries);
+						if (checked) {
+							// A batch may validate the last object after another object changed.
+							// Only the version observed before the batch covers every binding.
+							through = hostVersion;
+							dirty.clear();
+							for (const key of checked.objects) dirty.add(key);
+							for (const key of checked.unstable) dirty.add(key);
+						}
 						return checked
 							? { kind: "changed" as const, objects: checked.objects, pureAtime: checked.pureAtime, bindingChanged: checked.bindingChanged, tracked }
 							: { kind: "discontinuity" as const, reason: domain.failure || "observer_discontinuity" };
@@ -1943,8 +1985,6 @@ export async function inspectHeldExecProcess(
 	descriptorNames?: readonly string[],
 	prefetched?: { readonly cwd?: string; readonly argv?: readonly string[]; readonly statusText?: string },
 ) {
-	const sync = inspectHeldExecProcessSync(pid, executable, requireReplayable, descriptorNames, prefetched);
-	if (sync) return sync;
 	const descriptors = descriptorNames ?? readdirSync(`/proc/${pid}/fd`);
 	const context = await captureProcessContext(pid, descriptors, requireReplayable && !descriptorNames, prefetched?.statusText);
 	return finishInspectHeldExec(pid, executable, context, prefetched);

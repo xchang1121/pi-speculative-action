@@ -533,24 +533,9 @@ function appendGrouped<K, V>(map: Map<K, V[]>, key: K, value: V) {
 	if (values) values.push(value);
 	else map.set(key, [value]);
 }
-/** One kernel fence ends on a record boundary. Individual file reads can split either header or body. */
-function* executionFrames(chunks: Iterable<Buffer>, maxBody: number) {
-	let carry: Buffer | undefined;
-	for (const chunk of chunks) {
-		const bytes: Buffer = carry ? Buffer.concat([carry, chunk]) : chunk;
-		let start = 0;
-		while (bytes.length - start >= 48) {
-			const size = bytes.readUInt32LE(start + 40);
-			if (size > maxBody) throw new Error("invalid execution record envelope");
-			const end = start + Math.ceil((48 + size) / 8) * 8;
-			if (end > bytes.length) break;
-			yield bytes.subarray(start, end);
-			start = end;
-		}
-		carry = start === bytes.length ? undefined : Buffer.from(bytes.subarray(start));
-	}
-	if (carry) throw new Error("truncated execution record");
-}
+// The kernel envelope contains five u64 fields followed by size and error.
+const FRAME_HEADER_BYTES = 48;
+const FRAME_ALIGNMENT = BigUint64Array.BYTES_PER_ELEMENT;
 const EMPTY_ARGS: readonly bigint[] = Object.freeze([]);
 const EMPTY_ANCHORS: readonly (FileIdentity | undefined)[] = Object.freeze([]);
 const EMPTY_OPERANDS = Object.freeze([]) as unknown as (string | undefined)[];
@@ -632,23 +617,12 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 	let failure: Error | undefined;
 	let domain: bigint | undefined;
 	let activeRead: Promise<void> | undefined;
-	const pendingBatches: Buffer[][] = [];
-	let pendingFrames: Generator<Buffer> | undefined;
+	const fences: { bytes: Buffer; view: DataView; offset: number }[] = [];
 	const enqueueBatch = () => {
 		const chunks = [...read()];
-		if (chunks.length) pendingBatches.push(chunks);
-	};
-	const nextPendingFrame = (maxBody: number): Buffer | undefined => {
-		for (;;) {
-			if (pendingFrames) {
-				const step = pendingFrames.next();
-				if (!step.done) return step.value;
-				pendingFrames = undefined;
-			}
-			const batch = pendingBatches.shift();
-			if (!batch) return undefined;
-			pendingFrames = executionFrames(batch, maxBody);
-		}
+		if (!chunks.length) return;
+		const bytes = chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks);
+		if (bytes.length) fences.push({ bytes, view: new DataView(bytes.buffer, bytes.byteOffset, bytes.length), offset: 0 });
 	};
 	const materialize = (
 		record: BinaryRecord,
@@ -738,8 +712,7 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 		seenLinksByPid.clear();
 		seenMissingLinksByPid.clear();
 		executing.clear();
-		pendingBatches.length = 0;
-		pendingFrames = undefined;
+		fences.length = 0;
 	};
 	const fail = (error: unknown): never => {
 		reset();
@@ -782,19 +755,18 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 		return record;
 	};
 	const processFrame = (
-		frame: Buffer,
+		view: DataView, start: number, body: Buffer,
 		processReuse: ReturnType<typeof speculativeConfig>["processReuse"],
 	) => {
-		const owner = frame.readBigUInt64LE(0);
-		const task = frame.readBigUInt64LE(8);
-		const stamp = Number(frame.readBigUInt64LE(16)) / 1e6;
-		const id = frame.readBigUInt64LE(24);
-		const kind = Number(frame.readBigUInt64LE(32));
-		const size = frame.readUInt32LE(40);
-		const error = frame.readInt32LE(44);
+		const owner = view.getBigUint64(start, true);
+		const task = view.getBigUint64(start + 8, true);
+		const stamp = Number(view.getBigUint64(start + 16, true)) / 1e6;
+		const id = view.getBigUint64(start + 24, true);
+		const kind = Number(view.getBigUint64(start + 32, true));
+		const size = body.length;
+		const error = view.getInt32(start + 44, true);
 		domain ??= owner;
 		if (!id || !task || owner !== domain) throw new Error("invalid execution record envelope");
-		const body = frame.subarray(48, 48 + size);
 		const pid = Number(task & 0xffffffffn);
 		if (kind === 26 || kind === 27) {
 			if (error || size !== (kind === 26 ? 8 : 0)) throw new Error("invalid unsupported syscall record");
@@ -1010,15 +982,30 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 			}
 		} else throw new Error("unexpected execution frame " + kind);
 	};
+	// Sync and yielding consumers drain the same fence in wire order. A partial
+	// final record cannot borrow bytes from a later observation.
+	const advanceFrame = ({ nativeBuild, processReuse }: ReturnType<typeof speculativeConfig>) => {
+		const fence = fences[0];
+		if (!fence) return false;
+		const { bytes, view, offset } = fence;
+		const start = offset + FRAME_HEADER_BYTES;
+		if (start > bytes.length) throw new Error("truncated execution record");
+		const size = view.getUint32(offset + 40, true);
+		if (size > nativeBuild.domainEventBytes) throw new Error("invalid execution record envelope");
+		fence.offset = start + Math.ceil(size / FRAME_ALIGNMENT) * FRAME_ALIGNMENT;
+		if (fence.offset > bytes.length) throw new Error("truncated execution record");
+		if (fence.offset === bytes.length) fences.shift();
+		processFrame(view, offset, bytes.subarray(start, start + size), processReuse);
+		return true;
+	};
 	const api = {
 		journal,
 		read() {
 			if (failure) throw failure;
 			try {
-				const { nativeBuild, processReuse } = speculativeConfig();
+				const config = speculativeConfig();
 				enqueueBatch();
-				for (let frame = nextPendingFrame(nativeBuild.domainEventBytes); frame; frame = nextPendingFrame(nativeBuild.domainEventBytes))
-					processFrame(frame, processReuse);
+				while (advanceFrame(config)) { /* drain the fence */ }
 			} catch (error) {
 				fail(error);
 			}
@@ -1028,13 +1015,12 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 			if (failure) throw failure;
 			const run = (async () => {
 				try {
-					const { nativeBuild, processReuse } = speculativeConfig();
+					const config = speculativeConfig();
 					enqueueBatch();
 					const slice = createEventLoopSlice();
-					for (let frame = nextPendingFrame(nativeBuild.domainEventBytes); frame; frame = nextPendingFrame(nativeBuild.domainEventBytes)) {
+					while (advanceFrame(config)) {
 						const yieldPromise = slice();
 						if (yieldPromise) await yieldPromise;
-						processFrame(frame, processReuse);
 					}
 				} catch (error) {
 					fail(error);
@@ -1603,18 +1589,7 @@ function createLiveProbeState(overlayAncestors = false) {
 				if (isListing) listedPaths.add(target);
 				else readPaths.add(target);
 			}
-		} else if (
-			record.result === -2 &&
-			targetStarted &&
-			(isOpen(record.name) ||
-				isExec(record.name) ||
-				isStat(record.name) ||
-				record.name === "access" ||
-				record.name === "faccessat" ||
-				record.name === "faccessat2" ||
-				record.name === "readlink" ||
-				record.name === "readlinkat")
-		) {
+		} else if (record.result === -2 && targetStarted && isLookupSyscall(record.name)) {
 			for (const target of record.paths ?? []) {
 				if (!writtenPaths.has(target)) missingPaths.add(target);
 			}
@@ -1647,9 +1622,12 @@ function createLiveProbeState(overlayAncestors = false) {
 			keys.add(statKey);
 		}
 	};
+	const view = {
+		writes, blockingTaints, lockConflicts, liveStats, liveStatsByPath, selfRelatimeKeys,
+		readPaths, listedPaths, missingPaths, writtenPaths,
+	};
 	return {
-		writes, blockingTaints, lockConflicts, ephemeralStates, writtenPaths, readPaths, listedPaths, missingPaths,
-		liveStats, liveStatsByPath, selfRelatimeKeys, stepWriteOrAccess, stepStat,
+		...view, view, ephemeralStates, stepWriteOrAccess, stepStat,
 		clear() {
 			liveStats.clear();
 			liveStatsByPath.clear();
@@ -1658,6 +1636,9 @@ function createLiveProbeState(overlayAncestors = false) {
 		},
 	};
 }
+const isLookupSyscall = (name: string) =>
+	isOpen(name) || isExec(name) || isStat(name) ||
+	name === "access" || name === "faccessat" || name === "faccessat2" || name === "readlink" || name === "readlinkat";
 /** Follow completed live probe facts in one running execution subtree. Unfinished records keep their place until resolved. */
 export function watchExecutionInputs(
 	root: { pid: number; start: number },
@@ -1695,16 +1676,7 @@ export function watchExecutionInputs(
 			record.result !== undefined &&
 			(record.result >= 0 || record.result === -2) &&
 			record.paths?.length &&
-			(isOpen(record.name) ||
-				isExec(record.name) ||
-				isStat(record.name) ||
-				record.name === "access" ||
-				record.name === "faccessat" ||
-				record.name === "faccessat2" ||
-				record.name === "readlink" ||
-				record.name === "readlinkat" ||
-				record.name === "getdents" ||
-				record.name === "getdents64")
+			(isLookupSyscall(record.name) || record.name === "getdents" || record.name === "getdents64")
 		) {
 			for (const target of record.paths) {
 				if (!observedSet.has(target)) {
@@ -1715,17 +1687,8 @@ export function watchExecutionInputs(
 		}
 	};
 	const view: LiveProbeView & { readonly observed: readonly string[]; readonly blockingReason: string | undefined } = {
+		...live.view,
 		get version() { return version; },
-		writes: live.writes,
-		blockingTaints: live.blockingTaints,
-		lockConflicts: live.lockConflicts,
-		liveStats: live.liveStats,
-		liveStatsByPath: live.liveStatsByPath,
-		selfRelatimeKeys: live.selfRelatimeKeys,
-		readPaths: live.readPaths,
-		listedPaths: live.listedPaths,
-		missingPaths: live.missingPaths,
-		writtenPaths: live.writtenPaths,
 		observed,
 		get blockingReason() { return blockingReason; },
 	};
@@ -2009,22 +1972,9 @@ export function traceTail(
 		return tail;
 	}
 	const tail: TraceTail = {
-		get version() {
-			return version;
-		},
-		writes: live.writes,
-		blockingTaints: live.blockingTaints,
-		lockConflicts: live.lockConflicts,
-		liveStats: live.liveStats,
-		liveStatsByPath: live.liveStatsByPath,
-		selfRelatimeKeys: live.selfRelatimeKeys,
-		readPaths: live.readPaths,
-		listedPaths: live.listedPaths,
-		missingPaths: live.missingPaths,
-		writtenPaths: live.writtenPaths,
-		get unsafe() {
-			return unsafe || [...pending].some(isUnsafePendingRecord);
-		},
+		...live.view,
+		get version() { return version; },
+		get unsafe() { return unsafe || [...pending].some(isUnsafePendingRecord); },
 		byPid: files, parents, replaced, pathUses,
 		read() {
 			if (!reading) {
@@ -3152,6 +3102,7 @@ export async function observeExecution(
 	}
 	for (const pid of selected.keys())
 		for (const item of options.brokeredWrites?.(pid) ?? []) {
+			if (ephemeral?.has(item)) continue;
 			if (path.posix.isAbsolute(item)) external.add(item);
 			else written.add(item);
 		}

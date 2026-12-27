@@ -1048,10 +1048,14 @@ linux("detached child workspace delta survives parent transaction abort and sand
 			expect(await detachedA.before.digest("alpha.txt")).toBe(sha256Digest(Buffer.from("alpha-v0\n")));
 			expect(await detachedB.before.digest("alpha.txt")).toBe(sha256Digest(Buffer.from("alpha-v1\n")));
 			expect(await detachedB.before.digest("beta.txt")).toBe(sha256Digest(Buffer.from("beta-v0\n")));
-			expect(await detachedC.before.digest("alpha.txt")).toBe(sha256Digest(Buffer.from("alpha-v1\n")));
-			expect(await detachedC.before.digest("gamma.txt")).toBe(sha256Digest(Buffer.from("gamma-v0\n")));
+			// The second observer owns its own reference after the first observer and the writer retire.
 			expect((await detachedA.before.entry("alpha.txt"))?.kind).toBe("file");
 			expect((await detachedB.before.entry("beta.txt"))?.kind).toBe("file");
+			await detachedA.release?.();
+			await detachedB.release?.();
+			await expect(detachedB.before.digest("alpha.txt")).rejects.toThrow("unavailable");
+			expect(await detachedC.before.digest("alpha.txt")).toBe(sha256Digest(Buffer.from("alpha-v1\n")));
+			expect(await detachedC.before.digest("gamma.txt")).toBe(sha256Digest(Buffer.from("gamma-v0\n")));
 		}
 	} finally {
 		if (detachedA?.complete) await detachedA.release?.();
