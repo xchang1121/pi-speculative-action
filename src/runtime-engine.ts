@@ -476,26 +476,23 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 	private capacityLimit() {
 		return this.hooks.settings().maxConcurrentActions ?? speculativeConfig().runtime.maxConcurrentActions;
 	}
-	private hasForegroundDemand() {
-		if (this.foregroundExecuting > 0) return true;
-		for (const entry of this.running) if (!entry.controller.signal.aborted && entry.lease.isBoosted) return true;
-		return false;
-	}
-	private hasForegroundSandbox(exclude?: Entry<Output>) {
-		for (const entry of this.running)
-			if (entry !== exclude && !entry.controller.signal.aborted && entry.route.reuse === "exclusive_branch" && entry.lease.isBoosted) return true;
+	private hasForegroundDemand(scope: "delivery" | "launch" = "delivery") {
+		if (scope === "delivery" && this.foregroundExecuting > 0) return true;
+		for (const { controller, lease, route } of this.running) {
+			if (controller.signal.aborted || !lease.isBoosted) continue;
+			// Delivery alone holds no process. A launch claim stays with the entry across takeover.
+			if (scope === "delivery" || (route.reuse === "exclusive_branch" && lease.launchOwner !== undefined && lease.processExitedAt === undefined)) return true;
+		}
 		return false;
 	}
 	/** Unified reclamation driven by execution capacity deficit and foreground sandbox contention. */
-	private reclaim(options: { readonly detached?: boolean; readonly abort?: boolean; readonly foreground?: boolean | Entry<Output>; readonly extra?: number } = {}) {
+	private reclaim(options: { readonly detached?: boolean; readonly abort?: boolean; readonly foreground?: boolean; readonly extra?: number } = {}) {
 		const need = this.executing.size + this.foregroundExecuting - this.capacityLimit() + this.capacityWaiters.size + (options.extra ?? 1);
 		if (need <= 0 && !options.foreground) return true;
 		if (need > 0 && options.detached) return false;
-		const activeSandbox = typeof options.foreground === "object" && options.foreground.route.reuse === "exclusive_branch"
-			? options.foreground : undefined;
+		const activeSandbox = options.foreground && this.hasForegroundDemand("launch");
 		const draining: Entry<Output>[] = [], rejected: Entry<Output>[] = [], contending: Entry<Output>[] = [], idle: Entry<Output>[] = [];
 		for (const entry of this.executing) {
-			if (entry === activeSandbox) continue;
 			if (entry.controller.signal.aborted) draining.push(entry);
 			else if (!this.hasActiveLeases(entry)) {
 				if (entry.outcome?.status === "failed") rejected.push(entry);
@@ -511,7 +508,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 				if (!victim.controller.signal.aborted) this.reconcile(victim, { drop: "always", retire: true });
 			if (options.foreground) {
 				for (const entry of [...this.running]) {
-					if (entry === activeSandbox || entry.controller.signal.aborted || this.hasActiveLeases(entry)) continue;
+					if (entry.controller.signal.aborted || this.hasActiveLeases(entry)) continue;
 					if (entry.pendingOutputs || (activeSandbox && entry.route.reuse === "exclusive_branch" && entry.lease.processExitedAt === undefined))
 						this.reconcile(entry, { drop: "always", retire: true });
 				}
@@ -538,12 +535,12 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			signal.throwIfAborted();
 		}
 		if (!changed?.aborted && !entry.lease.speculativeSignal.aborted && entry.lease.processExitedAt === undefined) {
-			if (!entry.lease.isBoosted && entry.route.reuse === "exclusive_branch" && !this.hasActiveLeases(entry) && this.hasForegroundSandbox(entry)) {
+			if (!entry.lease.isBoosted && entry.route.reuse === "exclusive_branch" && !this.hasActiveLeases(entry) && this.hasForegroundDemand("launch")) {
 				this.reconcile(entry, { drop: "always", retire: true });
 				signal.throwIfAborted();
 			}
 			this.executing.add(entry);
-			if (entry.lease.isBoosted) this.reclaim({ foreground: entry, extra: 0 });
+			if (entry.lease.isBoosted) this.reclaim({ foreground: true, extra: 0 });
 		}
 	}
 	private nextID() {
@@ -649,7 +646,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		const shieldOutputs = entry.pendingOutputs && !this.hasForegroundDemand();
 		if (!retained && !shieldOutputs && entry.memberships.size) this.dropFromPool(entry);
 		if (this.running.has(entry)) {
-			const sandboxContended = entry.lease.processExitedAt === undefined && entry.route.reuse === "exclusive_branch" && this.hasForegroundSandbox(entry);
+			const sandboxContended = entry.lease.processExitedAt === undefined && entry.route.reuse === "exclusive_branch" && this.hasForegroundDemand("launch");
 			if (sandboxContended) this.dropFromPool(entry);
 			if (options.retire || sandboxContended || (!retained && !shieldOutputs && (entry.lease.processExitedAt === undefined || !entry.outcome)))
 				entry.controller.abort(new ExecutionRetired());
@@ -816,7 +813,10 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			if (phase(entry) === "adopted") { void this.disposeBranch(entry); return; }
 			this.reconcile(entry);
 		});
-		lease.onProcessTiming((ev) => { if (ev === "exited") this.releaseExecution(entry); });
+		lease.onProcessTiming((ev) => {
+			if (ev === "exited") this.releaseExecution(entry);
+			else if (lease.isBoosted) this.reclaim({ foreground: true, extra: 0 });
+		});
 		return entry;
 	}
 	private retain(entry: Entry<Output>, branch: WorldBranch<Output>, execution: TimelineInterval) {
@@ -1162,7 +1162,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 				if (waitAbort && entry.lease.processStartedAt !== undefined) armBudget(entry.lease.processStartedAt);
 				const boostWait = Boolean(waitAbort) || (!entry.outcome && isForegroundPriority());
 				const releaseWait = boostWait ? entry.lease.retain({ boosted: true, signal: waitSignal }) : undefined;
-				if (boostWait) this.reclaim({ foreground: entry, extra: 0 });
+				if (boostWait) this.reclaim({ foreground: true, extra: 0 });
 				try {
 					waiting = await waitForCompletion(entry.completion.promise, waitSignal);
 				} finally {

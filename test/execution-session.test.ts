@@ -1495,7 +1495,7 @@ test("exited sealing frees execution slots while foreground handles failed work 
 		...exclusive,
 		fingerprint: "sandbox",
 	};
-	const gates = { idle1: gated(), idle2: gated(), failed: gated(), active: gated(), sealing: gated(), native: gated() };
+	const gates = { idle1: gated(), idle2: gated(), failed: gated(), active: gated(), sealing: gated(), native: gated(), mutation: gated(), prelaunch: gated(), spare: gated() };
 	const signals: Record<string, AbortSignal> = {};
 	const pendingOut = gated();
 	const session = new LocalExecutionSession<string>({
@@ -1510,7 +1510,8 @@ test("exited sealing frees execution slots while foreground handles failed work 
 			return `native:${String(call.input.command)}`;
 		},
 		fork: async (call, _key, _route, _runID, signal, resources) => {
-			const cmd = String(call.input.command) as "idle1" | "idle2" | "failed" | "active" | "sealing";
+			const cmd = (call.tool === "write" ? "mutation" : call.input.command) as keyof typeof gates;
+			if (cmd === "mutation") resources.lease?.onBoost((boosted) => { if (boosted) gates.mutation.release(); });
 			signals[cmd] = signal;
 			if (cmd === "sealing" || cmd === "active") {
 				resources.lease?.markProcess("started", 0);
@@ -1544,6 +1545,12 @@ test("exited sealing frees execution slots while foreground handles failed work 
 		expect(signals.sealing!.aborted).toBe(false);
 		gates.native.release();
 		expect(await under).toMatchObject({ served: false, output: "native:fg-under" });
+		// A delivery that owns no process does not displace an unrelated producer.
+		const write = { tool: "write", input: { path: "delta.txt", content: "1" } };
+		const mutation = session.speculate(write);
+		await gates.mutation.entered;
+		expect(await session.execute(write)).toMatchObject({ served: true, producerRunID: mutation.runID });
+		expect(signals.idle1!.aborted).toBe(false);
 		// At capacity (3 live + 1 fg = 4 > 3): foreground evicts exact 1-slot deficit (idle1), never batch-kills idle2, active, or sealing.
 		const hIdle2 = session.speculate({ tool: "bash", input: { command: "idle2" } });
 		const hActive = session.speculate({ tool: "bash", input: { command: "active" } });
@@ -1562,6 +1569,16 @@ test("exited sealing frees execution slots while foreground handles failed work 
 		gates.active.release();
 		expect(await adoptedActive).toMatchObject({ served: true, output: "active" });
 		expect(await hActive.completion).toMatchObject({ status: "completed", output: "active" });
+		// Taking over an unstarted launch reclaims the same contention as a launched producer.
+		const call = { tool: "bash", input: { command: "prelaunch" } };
+		const takeover = session.speculate(call);
+		const spare = session.speculate({ tool: "bash", input: { command: "spare" } });
+		await Promise.all([gates.prelaunch.entered, gates.spare.entered]);
+		session.release(spare.runID);
+		expect(signals.spare!.aborted).toBe(false);
+		expect(await session.execute(call)).toMatchObject({ served: true, producerRunID: takeover.runID, output: "native:prelaunch" });
+		expect(signals.spare!.aborted).toBe(true);
+		expect(signals.sealing!.aborted).toBe(false);
 		// Released sealing entry still completes into cache via independent cache reference and serves Actor.
 		gates.sealing.release();
 		await session.flush();
