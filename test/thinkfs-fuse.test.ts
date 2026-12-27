@@ -1,5 +1,11 @@
 import { execHostText, sha256Digest } from "../src/primitives.ts";
-import { ThinkfsCapabilityRegistry, ThinkfsStoreManager } from "../src/thinkfs-fuse.ts";
+import {
+	createThinkfsBranchDeltaTracker,
+	ThinkfsCapabilityRegistry,
+	ThinkfsStoreManager,
+	type ThinkfsJournalBaselineIndex,
+	type ThinkfsObjectVersions,
+} from "../src/thinkfs-fuse.ts";
 import {
 	directoryEntriesDigest,
 	WorkspaceSandboxService,
@@ -236,5 +242,139 @@ describe("ThinkFS FUSE + identity-blocks fallback driver", () => {
 			},
 		});
 		await snap.dispose?.();
+	});
+
+	it("preserves full version coverage across newly materialized and subset-verified backing inodes", async () => {
+		const root = await mkdtemp(path.join(os.tmpdir(), "pi-thinkfs-tracker-"));
+		const dataDir = path.join(root, "data");
+		const journalPath = path.join(root, "journal");
+		await mkdir(dataDir);
+		await using _rm = onExit(async () => rm(root, { recursive: true, force: true }));
+
+		const encodeRecord = (rec: object): Buffer => {
+			const payload = Buffer.from(JSON.stringify(rec), "utf8");
+			const frame = Buffer.alloc(4 + payload.length + 32);
+			frame.writeUInt32LE(payload.length, 0);
+			payload.copy(frame, 4);
+			return frame;
+		};
+		const header = Buffer.from("thinkfs-shared-4\nmeta\nheader\n", "ascii");
+		await writeFile(journalPath, header);
+
+		// Base inodes: 1 -> a.txt (hostIno=101), 2 -> b.txt (hostIno=102)
+		const hostInodes = new BigUint64Array([101n, 102n]);
+		const baselineIndex: ThinkfsJournalBaselineIndex = {
+			byHostIno: new Map([
+				[101n, { paths: ["a.txt"], isDir: false }],
+				[102n, { paths: ["b.txt"], isDir: false }],
+			]),
+		};
+
+		const tracker = createThinkfsBranchDeltaTracker({
+			journalPath,
+			dataDir,
+			loadHostInodes: async () => hostInodes,
+			cliDiff: async () => {
+				throw new Error("unexpected cli fallback");
+			},
+		});
+
+		const calls: Array<{ readonly since: bigint; readonly count: number }> = [];
+		let currentVersion = 1n;
+		let nextChanges: (
+			since: bigint,
+			objects: readonly { readonly dev: bigint; readonly ino: bigint }[],
+		) => { readonly version: bigint; readonly objects: ReadonlySet<string>; readonly unstable: ReadonlySet<string> } = (
+			_since,
+		) => ({ version: currentVersion, objects: new Set(), unstable: new Set() });
+
+		const versions: ThinkfsObjectVersions = {
+			version: () => currentVersion,
+			changes: (since, objects) => {
+				calls.push({ since, count: objects.length });
+				return nextChanges(since, objects);
+			},
+		};
+
+		// Initial poll with materialized inode 1 (a.txt) establishes lastVersion = 1n.
+		await writeFile(path.join(dataDir, "i-1"), "v1");
+		await writeFile(journalPath, Buffer.concat([header, encodeRecord({ materialized: 1 })]));
+		const p1 = await tracker.poll(baselineIndex, versions);
+		expect(p1.delta).toEqual({ kind: "delta", paths: ["a.txt"], hasDeletions: false });
+		p1.commit();
+
+		// Poll 2: journal materializes inode 2 (b.txt). First changes(1n) returns snapVersion = 10n (clean);
+		// subset verifyQuiescent(10n, [dataDir, i-2]) returns recovered = 15n (quiet on i-2, NOT checking i-1!).
+		// Tracker MUST advance lastVersion only to snapVersion (10n), NEVER to recovered (15n).
+		await writeFile(path.join(dataDir, "i-2"), "b1");
+		await writeFile(journalPath, Buffer.concat([header, encodeRecord({ materialized: 1 }), encodeRecord({ materialized: 2 })]));
+		calls.length = 0;
+		nextChanges = (since) =>
+			since === 1n
+				? { version: 10n, objects: new Set(), unstable: new Set() }
+				: { version: 15n, objects: new Set(), unstable: new Set() };
+		const p2 = await tracker.poll(baselineIndex, versions);
+		expect(p2.delta).toEqual({ kind: "delta", paths: ["b.txt"], hasDeletions: false });
+		p2.commit();
+		expect(calls.map((c) => c.since)).toEqual([1n, 10n]);
+
+		// Poll 3: a write to i-1 occurred at version 12n (between snapVersion=10n and recovered=15n).
+		// Because lastVersion stayed at 10n, poll 3 queries since=10n and catches the change to a.txt!
+		await writeFile(path.join(dataDir, "i-1"), "v2-longer");
+		const st1 = await lstat(path.join(dataDir, "i-1"), { bigint: true });
+		calls.length = 0;
+		nextChanges = (since) => {
+			const changed = since < 12n ? new Set([`${st1.dev}:${st1.ino}`]) : new Set<string>();
+			return { version: 20n, objects: changed, unstable: new Set() };
+		};
+		const p3 = await tracker.poll(baselineIndex, versions);
+		expect(calls[0]?.since).toBe(10n);
+		expect(p3.delta).toEqual({ kind: "delta", paths: ["a.txt"], hasDeletions: false });
+		p3.commit();
+
+		// Poll 4: newly materialized inode 3 (c.txt) is unstable during verifyQuiescent -> must retain lastVersion=20n
+		// and force unconditional re-stat on poll 5 even if kernel reports empty changes for i-3.
+		const hostInodes3 = new BigUint64Array([101n, 102n, 103n]);
+		const baselineIndex3: ThinkfsJournalBaselineIndex = {
+			byHostIno: new Map([
+				[101n, { paths: ["a.txt"], isDir: false }],
+				[102n, { paths: ["b.txt"], isDir: false }],
+				[103n, { paths: ["c.txt"], isDir: false }],
+			]),
+		};
+		const tracker2 = createThinkfsBranchDeltaTracker({
+			journalPath,
+			dataDir,
+			loadHostInodes: async () => hostInodes3,
+			cliDiff: async () => {
+				throw new Error("unexpected cli fallback");
+			},
+		});
+		currentVersion = 1n;
+		nextChanges = () => ({ version: 1n, objects: new Set(), unstable: new Set() });
+		(await tracker2.poll(baselineIndex3, versions)).commit();
+
+		await writeFile(path.join(dataDir, "i-3"), "c1");
+		const st3 = await lstat(path.join(dataDir, "i-3"), { bigint: true });
+		await writeFile(
+			journalPath,
+			Buffer.concat([header, encodeRecord({ materialized: 1 }), encodeRecord({ materialized: 2 }), encodeRecord({ materialized: 3 })]),
+		);
+		calls.length = 0;
+		nextChanges = (since) =>
+			since === 1n
+				? { version: 30n, objects: new Set(), unstable: new Set() }
+				: { version: 31n, objects: new Set(), unstable: new Set([`${st3.dev}:${st3.ino}`]) };
+		const p4 = await tracker2.poll(baselineIndex3, versions);
+		expect(p4.delta).toEqual({ kind: "delta", paths: ["c.txt"], hasDeletions: false });
+		p4.commit();
+
+		await writeFile(path.join(dataDir, "i-3"), "c2-mutated");
+		calls.length = 0;
+		nextChanges = () => ({ version: 35n, objects: new Set(), unstable: new Set() });
+		const p5 = await tracker2.poll(baselineIndex3, versions);
+		expect(calls[0]?.since).toBe(1n);
+		expect(p5.delta).toEqual({ kind: "delta", paths: ["c.txt"], hasDeletions: false });
+		p5.commit();
 	});
 });

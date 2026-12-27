@@ -1294,7 +1294,7 @@ interface WireRequest {
 	readonly execution: string;
 	readonly pid: number;
 	readonly tracer: number;
-	readonly probe?: 1;
+	readonly probe?: 1 | 2;
 }
 const HELD_FILTER_BYTES = 65536;
 const HELD_FILTER_HEADER = 24;
@@ -1753,7 +1753,12 @@ export class LinuxHeldExecBoundary {
 						flags.some((v) => !isSafeCount(v, 0, OUTPUT_STATUS_FLAG_MASK) || (v & ~OUTPUT_STATUS_FLAG_MASK) !== 0)))
 			)
 				return void socket.end("C\n");
-			const header = deferredBarrier ? "Q" : "P";
+			const isolated = deferredBarrier && request.probe === 2 && !decision.commit && !flags;
+			if (isolated) {
+				if (!(await decision.validate())) return void socket.end("C\n");
+				active.signal.throwIfAborted();
+			}
+			const header = isolated ? "Z" : deferredBarrier ? "Q" : "P";
 			const chunks: Buffer[] = [
 				Buffer.from(
 					flags
@@ -1765,40 +1770,48 @@ export class LinuxHeldExecBoundary {
 				chunks.push(Buffer.from(`O ${event.fd} ${event.data.length}\n`), event.data);
 			}
 			await writeProcessChannel(socket, chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks));
-			const acknowledgement = await readLine(socket);
-			if (deferredBarrier) barrierUsed = active.barrier;
-			if (acknowledgement === "N" || (deferredBarrier && acknowledgement === undefined)) return void socket.end();
-			if (acknowledgement !== "S") throw new Error("held-exec staging was not acknowledged");
-			active.signal.throwIfAborted();
-			if (deferredBarrier && decision.verifyAfterBarrier && !(await decision.verifyAfterBarrier()))
-				return void socket.end("C\n");
-			if (!(await decision.validate())) return void socket.end("C\n");
-			active.signal.throwIfAborted();
-			// This grant owns the observed snapshot. Later source changes cannot alter the staged bytes.
-			// Commit effects before arming the tracee's exit stub ("G") so a proven-recoverable pre-write
-			// conflict (e.g. concurrent sibling mutation) cleanly falls back to native execution ("C").
-			const expectAck = async (cmd: string, expected: string, message: string) => {
-				await writeProcessChannel(socket, Buffer.from(cmd));
-				if ((await readLine(socket)) !== expected) throw new Error(message);
-			};
-			if (decision.commit) {
-				try {
-					await decision.commit();
-				} catch (error) {
-					if (error instanceof EffectCommitFailure && error.disposition === "recoverable") throw error;
-					prepared = true;
-					// Effects may have mutated the workspace: arm the tracee's exit(125) stub before "F" so it never runs natively.
-					try { await writeProcessChannel(socket, Buffer.from("G\n")); await readLine(socket); } catch {}
-					throw error;
-				}
+			if (isolated) {
+				const done = await readLine(socket);
+				if (done === "N") return void socket.end();
 				prepared = true;
+				if (done !== "D") throw new Error("held-exec adoption completion is unknown");
 				committedAt = performance.now();
-				await expectAck("G\n", "A", "held-exec adoption was not acknowledged");
-				await expectAck("R\n", "D", "held-exec adoption completion is unknown");
 			} else {
-				prepared = true;
-				await expectAck("X\n", "D", "held-exec adoption completion is unknown");
-				committedAt = performance.now();
+				const acknowledgement = await readLine(socket);
+				if (deferredBarrier) barrierUsed = active.barrier;
+				if (acknowledgement === "N" || (deferredBarrier && acknowledgement === undefined)) return void socket.end();
+				if (acknowledgement !== "S") throw new Error("held-exec staging was not acknowledged");
+				active.signal.throwIfAborted();
+				if (deferredBarrier && decision.verifyAfterBarrier && !(await decision.verifyAfterBarrier()))
+					return void socket.end("C\n");
+				if (!(await decision.validate())) return void socket.end("C\n");
+				active.signal.throwIfAborted();
+				// This grant owns the observed snapshot. Later source changes cannot alter the staged bytes.
+				// Commit effects before arming the tracee's exit stub ("G") so a proven-recoverable pre-write
+				// conflict (e.g. concurrent sibling mutation) cleanly falls back to native execution ("C").
+				const expectAck = async (cmd: string, expected: string, message: string) => {
+					await writeProcessChannel(socket, Buffer.from(cmd));
+					if ((await readLine(socket)) !== expected) throw new Error(message);
+				};
+				if (decision.commit) {
+					try {
+						await decision.commit();
+					} catch (error) {
+						if (error instanceof EffectCommitFailure && error.disposition === "recoverable") throw error;
+						prepared = true;
+						// Effects may have mutated the workspace: arm the tracee's exit(125) stub before "F" so it never runs natively.
+						try { await writeProcessChannel(socket, Buffer.from("G\n")); await readLine(socket); } catch {}
+						throw error;
+					}
+					prepared = true;
+					committedAt = performance.now();
+					await expectAck("G\n", "A", "held-exec adoption was not acknowledged");
+					await expectAck("R\n", "D", "held-exec adoption completion is unknown");
+				} else {
+					prepared = true;
+					await expectAck("X\n", "D", "held-exec adoption completion is unknown");
+					committedAt = performance.now();
+				}
 			}
 			completedAt = performance.now();
 			outcome = "adopted";
@@ -1968,7 +1981,7 @@ function parseRequest(line: string): WireRequest | undefined {
 			/^[0-9a-f]{48}$/.test(value.execution ?? "") &&
 			isSafeCount(value.pid, 1) &&
 			isSafeCount(value.tracer, 1) &&
-			(keys === 4 || (keys === 5 && value.probe === 1))
+			(keys === 4 || (keys === 5 && (value.probe === 1 || value.probe === 2)))
 			? immutableSnapshot(value as WireRequest)
 			: undefined;
 	} catch {
