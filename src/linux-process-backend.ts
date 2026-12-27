@@ -4954,7 +4954,6 @@ export class LinuxProcessReuseBackend {
 									...(ws.projectMetadata && { projectMetadata: (p: string, s: BigIntStats) => (isWs(p) ? ws.projectMetadata!(s, p) : s) }),
 									...(ws.liveSourceIdentity && { liveSourceIdentity: (p: string, s: BigIntStats) => (isWs(p) ? ws.liveSourceIdentity!(s) : undefined) }),
 									...(ws.baselineDigest && { baselineDigest: (p: string, s: BigIntStats, l: string) => (isWs(p) ? ws.baselineDigest!(p, s, l) : undefined) }),
-									...(ws.rememberBaselineDigest && { rememberBaselineDigest: (p: string, s: BigIntStats, d: Sha256Digest) => { if (isWs(p)) ws.rememberBaselineDigest!(p, s, d); } }),
 								};
 							})() : {}),
 						},
@@ -6768,9 +6767,7 @@ async function captureDependencies(
 	const workspaceMetadataBaseline = (entry: WorkspaceStructureEntry | undefined, relative: string) =>
 		entry && "observed" in entry && entry.observed
 			? (session.workspace.projectMetadata?.(entry.observed) ?? entry.observed)
-			: session.workspace.hasFrozenBaseline
-				? undefined
-				: session.workspace.liveOriginal?.get(relative);
+			: session.workspace.liveOriginal?.get(relative);
 	const applyRelatimeStrip = (
 		dep: Extract<DynamicDependency, { kind: "metadata" }>,
 		opts: Parameters<typeof stripRelatimeMetadata>[2],
