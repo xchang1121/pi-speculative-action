@@ -212,7 +212,7 @@ import {
 import type { ProvenanceStoreOptions, VerifiedArtifactClosure } from "./reuse-store.ts";
 import { ProvenanceCertificateStore } from "./reuse-store.ts";
 import { withPriorityIO } from "./resource-version.ts";
-import { LeaseScope, RuntimeLifecycleLane, waitForCompletion } from "./runtime-lifecycle.ts";
+import { LeaseScope, PendingTasks, RuntimeLifecycleLane, waitForCompletion } from "./runtime-lifecycle.ts";
 import { ContentChunkPool } from "./content-chunks.ts";
 import { cause, zeroValidationMetrics, type ResourceValidation } from "./settlement.ts";
 import type {
@@ -1073,14 +1073,36 @@ function hasPrivateInterferenceInSnapshot(session: Pick<ActiveSession, "mounts" 
 	const writes = snap.foreignPrivateWrites;
 	return Boolean(writes && (writes === "unsafe" || hasPrivateTargetOverlap(session, writes, target)));
 }
+const cachedNonWorkspaceWrites = new WeakMap<readonly TracedWrite[], { len: number; readonly items: TracedWrite[] }>();
 async function collectForeignPrivateWrites(session: ActiveSession, since: number, until: number, owned: readonly SessionWriter[]) {
 	const collected = new Set<string>();
-	const unsafe = await foreignWrites(
-		session.task.ownWriters,
-		{ from: since, until, owner: session.token, exclude: owned.map((w) => w.id), processes: new Set(owned.flatMap((w) => w.pids ?? [])) },
-		(_, names) => { for (const name of names) collected.add(name); return false; },
-	);
-	return unsafe ? ("unsafe" as const) : collected.size ? filesystemPathIndex([...collected]) : undefined;
+	const exclude = owned.map((w) => w.id);
+	const processes = new Set(owned.flatMap((w) => w.pids ?? []));
+	const from = since - 1, boundUntil = until + 1;
+	for (const writer of session.task.ownWriters) {
+		if (!writer.trace || writer.startedAt > boundUntil || exclude.includes(writer.id) || (writer.endedAt ?? Infinity) < from) continue;
+		const trace = await readWriterTrace(writer);
+		if ((writer.endedAt ?? Infinity) < from) continue;
+		if (trace.unsafe) return "unsafe" as const;
+		let entry = cachedNonWorkspaceWrites.get(trace.writes);
+		if (!entry) cachedNonWorkspaceWrites.set(trace.writes, (entry = { len: 0, items: [] }));
+		for (let i = entry.len; i < trace.writes.length; i++) {
+			const w = trace.writes[i]!;
+			if (!w.paths || w.paths.some((name) => !isWorkspaceMountPath(session.mounts, session.projection.toLogical(name))))
+				entry.items.push(w);
+		}
+		entry.len = trace.writes.length;
+		for (const write of entry.items) {
+			if (writer.owner === session.token && processes.has(write.pid!)) continue;
+			if (write.at > boundUntil) continue;
+			const end = write.opened ? closedWrites.get(write) ?? Infinity : Math.max(write.at, write.endAt ?? write.at);
+			if (end < from) continue;
+			if (!write.paths) return "unsafe" as const;
+			for (const name of write.paths)
+				if (!isWorkspaceMountPath(session.mounts, session.projection.toLogical(name))) collected.add(name);
+		}
+	}
+	return collected.size ? filesystemPathIndex([...collected]) : undefined;
 }
 function collectNamingWrites(
 	writes: readonly WorkspaceWriteRecord[] | undefined,
@@ -2709,11 +2731,12 @@ export class LinuxProcessReuseBackend {
 			): Promise<Value> => {
 				if (session.lifecycle.sealed || sealing)
 					return Promise.reject(new Error("process session execution boundary is already consumed"));
-				session.sealing.executions++;
+				const priorExecutions = session.sealing.executions++;
 				releasePendingOutlet();
 				return session.lifecycle.admit(() =>
 					measureProcess(session, async () => {
 						session.signal?.throwIfAborted();
+						if (priorExecutions > 0) await session.childStage1.drain();
 						if (!session.preparation) {
 							TimelineInterval.group(creation, session);
 							session.preparation = { computation: creation, shared: [creation] };
@@ -2979,6 +3002,7 @@ export class LinuxProcessReuseBackend {
 			sealSignal: AbortSignal.any([controller.signal, computation.publication, ...(input.lifetimeSignal ? [input.lifetimeSignal] : [])]),
 			detachedSealSignal: input.lifetimeSignal ? AbortSignal.any([computation.publication, input.lifetimeSignal]) : computation.publication,
 			lifecycle: new RuntimeLifecycleLane(),
+			childStage1: new PendingTasks(),
 			// One physical session setup, shared by every result that depended on it.
 			preparation: undefined as TimelineDependency | undefined,
 			probes,
@@ -3253,14 +3277,14 @@ export class LinuxProcessReuseBackend {
 				settleStage1();
 			});
 			session.lifecycle.track(stage1.promise);
+			session.childStage1.track(stage1.promise);
 			return await Promise.race([
 				running.then((result) => result.held ?? native),
 				resumed.promise.then(
 					(): HeldExecDecision => ({
 						kind: "continue",
-						observeCompletion: async (_, clock) => {
+						observeCompletion: (_, clock) => {
 							exited.resolve(clock);
-							await stage1.promise;
 						},
 					}),
 				),
@@ -4042,6 +4066,7 @@ export class LinuxProcessReuseBackend {
 						const sealSignal = domain
 							? AbortSignal.any([this.store.signal, this.publicationController.signal, work.signal])
 							: AbortSignal.any([session.sealSignal, work.signal]);
+						let terminatedPerfEnd: number | undefined;
 						if (domain) {
 							const clock = await domain.resume();
 							domain.lease.detachOwner();
@@ -4049,9 +4074,12 @@ export class LinuxProcessReuseBackend {
 							sealSignal.throwIfAborted();
 							exitTrace = await domain.rootTrace.read();
 							const events = exitTrace.byPid.get(domain.pid);
-							const status = events?.findLast((event) => event.name === "terminated")?.result;
+							const terminated = events?.findLast((event) => event.name === "terminated");
+							const status = terminated?.result;
 							if (status === undefined) throw new Error("process_exit_unproven");
-							writer.endedAt = Date.now();
+							const monoToPerf = performance.now() - Number(process.hrtime.bigint()) / 1e6;
+							writer.endedAt = Math.max(writer.startedAt, Math.min(Date.now(), Math.ceil(terminated!.at) + 1));
+							terminatedPerfEnd = Math.max(processStarted, Math.min(performance.now(), terminated!.start + monoToPerf));
 							const sig = status & 127;
 							outcome = {
 								code: sig ? null : status >> 8,
@@ -4135,7 +4163,7 @@ export class LinuxProcessReuseBackend {
 									fd: outputRoute![0] === event.fd ? 1 : 2,
 								})),
 							};
-						const processEnded = performance.now();
+						const processEnded = terminatedPerfEnd ?? performance.now();
 						const observedProcessMs = !domain
 							? (session.task.lease.processDurationMs ?? Math.max(0, processEnded - processStarted))
 							: Math.max(0, processEnded - processStarted);
@@ -4223,6 +4251,8 @@ export class LinuxProcessReuseBackend {
 							own.workspaceWrites = observation.workspaceWrites ?? [];
 							own.observed = buildObservedMap(observation);
 							own.external = observation.external ?? [];
+							if (structuralObservation.complete && !structuralObservation.incompleteReasons.length)
+								own.observation = structuralObservation;
 							ownershipSettled.resolve();
 							let excludedWorkspaceWrite: string | undefined;
 							const fsExcludes = speculativeConfig().filesystem.excludes;
@@ -4305,7 +4335,7 @@ export class LinuxProcessReuseBackend {
 										};
 									}
 								}
-							} else if (earlyBlockingTaints.length || excludedWorkspaceWrite) {
+							} else if (earlyBlockingTaints.length || excludedWorkspaceWrite || outcome!.code === null) {
 								// Only the enclosing transaction can attest this interval. Its trace retains all reads and writes.
 								this.handoffs.withdraw(work);
 								own.observation = ownObservation;
