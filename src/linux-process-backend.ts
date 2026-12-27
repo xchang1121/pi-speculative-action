@@ -1312,7 +1312,7 @@ function snapshotPrivateRoots(mounts: readonly SessionMountLayer[]) {
 }
 type ReadyProcessPlan = Exclude<ProcessReusePlan, { kind: "miss" }> & {
 	readonly validate: () => boolean;
-	proof?: ReturnType<typeof executionDomainProof>;
+	proof?: Pick<ReturnType<typeof executionDomainProof>, "reason" | "close">;
 };
 /** The live proof covers every resolved input. Every effect name must also have a witnessed preimage. */
 async function independentOfEdits(plan: ReadyProcessPlan, edits: InMemoryFileOverlay, signal: AbortSignal) {
@@ -1537,6 +1537,7 @@ export class LinuxProcessReuseBackend {
 					if (!this.disposal) this.publicationController = new AbortController();
 					this.observedExitByInput.clear();
 					this.unstableCommands.clear();
+					for (const state of this.rootWatchers.values()) state.certificateProofs.clear();
 				}
 				const result = await (operation === "gc" ? this.store.gc() : this.publications.serialize(() => this.store.clear()));
 				this.syncHeldExecFilter();
@@ -1614,6 +1615,7 @@ export class LinuxProcessReuseBackend {
 			proof,
 			validationCache: createSharedValidationCache(),
 			facts: createDomainFactBacking(root),
+			certificateProofs: new BoundedRecencyMap(this.store.limits.maxCertificates),
 		};
 		this.rootWatchers.set(root, state);
 		return state;
@@ -4897,8 +4899,11 @@ export class LinuxProcessReuseBackend {
 			(candidate.execution.authority === "actor" && stableEqual(session.deniedPaths, denied) &&
 				actorReplayProducer(candidate, denied));
 		await using privateReads = session ? FilesystemReadView.ambient() : undefined;
+		const existingWatch = !session ? this.rootWatchers.get(path.resolve(projection.sourceRoot)) : undefined;
 		const fallbackWatch = !session
-			? this.watchRoot((await this.resolveReady()).collector, projection.sourceRoot)
+			? parentProof && existingWatch && existingWatch.proof === parentProof && !existingWatch.domain.closed
+				? existingWatch
+				: this.watchRoot((await this.resolveReady()).collector, projection.sourceRoot)
 			: undefined;
 		const activeProof = session
 			? undefined
@@ -4908,7 +4913,12 @@ export class LinuxProcessReuseBackend {
 		const activeValidationCache = session
 			? session.validationCache
 			: validationCache ?? fallbackWatch!.validationCache;
-		let proof = activeProof?.snapshot();
+		const canUseRootProofCache = !session && projection.sourceRoot === projection.workspaceRoot && activeProof === fallbackWatch?.proof;
+		const rootProofWatch = canUseRootProofCache ? fallbackWatch : undefined;
+		const maxFileBytes = computation && !session ? speculativeConfig().filesystem.maxLogicalBytes : undefined;
+		const requiredMaxFileBytes = maxFileBytes ?? Infinity;
+		let proof: ReturnType<typeof executionDomainProof> | undefined;
+		let matchedCachedProof: CachedCertificateProof | undefined;
 		const privateUpperSnapshots = session
 			? new Map(
 					session.mounts.flatMap((layer) => {
@@ -4965,14 +4975,34 @@ export class LinuxProcessReuseBackend {
 						acceptProducer,
 						excludedCertificates,
 						signal,
+						...(rootProofWatch
+							? {
+									tryFastValidate: (certificate: ProcessProvenanceCertificate) => {
+										const entry = rootProofWatch.certificateProofs.get(certificate.id);
+										if (!entry || entry.invalidated || entry.validatedMaxFileBytes > requiredMaxFileBytes) return undefined;
+										if (entry.validateProof()) {
+											matchedCachedProof = entry;
+											return { proofs: entry.proofs };
+										}
+										entry.invalidated = true;
+										if (rootProofWatch.certificateProofs.get(entry.certificateId) === entry)
+											rootProofWatch.certificateProofs.delete(entry.certificateId);
+										return undefined;
+									},
+								}
+							: {}),
+						onBeforeValidate: () => {
+							matchedCachedProof = undefined;
+							if (!proof && activeProof) proof = activeProof.snapshot();
+						},
 						contract: {
 							sink: "buffered",
 							orderedJournal: true,
 							transactionalEffects: true,
 						},
 						validation: {
-							collectProofs: Boolean(proof),
-							maxFileBytes: computation && !session ? speculativeConfig().filesystem.maxLogicalBytes : undefined,
+							collectProofs: Boolean(activeProof),
+							maxFileBytes,
 							...(session ? { isDirectHostPath: isUnshadowedSessionHost } : {}),
 							...(!session && projection.sourceRoot === projection.workspaceRoot
 								? {}
@@ -5038,6 +5068,23 @@ export class LinuxProcessReuseBackend {
 				await plan.artifacts.dispose();
 				return;
 			}
+			const wrapCachedValidate = (watch: RootWatchState, entry: CachedCertificateProof) => () => {
+				if (!isStable() || entry.invalidated) return false;
+				if (entry.validateProof()) return true;
+				entry.invalidated = true;
+				if (watch.certificateProofs.get(entry.certificateId) === entry)
+					watch.certificateProofs.delete(entry.certificateId);
+				return false;
+			};
+			if (matchedCachedProof && matchedCachedProof.certificateId === plan.certificate.id && rootProofWatch) {
+				const cached = matchedCachedProof;
+				return {
+					...plan,
+					validate: wrapCachedValidate(rootProofWatch, cached),
+					proof: { get reason() { return cached.getReason(); }, close() {} },
+				};
+			}
+			if (!proof && activeProof) proof = activeProof.snapshot();
 			const validateProof =
 				proof?.seal(
 					used,
@@ -5047,6 +5094,21 @@ export class LinuxProcessReuseBackend {
 					!session,
 					!session ? { trustCapturedChains: true } : undefined,
 				) ?? (() => true);
+			if (rootProofWatch && !privateInputs && evidenceTree && proof && !proof.reason) {
+				const sealedProof = proof;
+				const entry: CachedCertificateProof = {
+					certificateId: plan.certificate.id,
+					validatedMaxFileBytes: requiredMaxFileBytes,
+					proofs: plan.validation.proofs,
+					validateProof,
+					getReason: () => sealedProof.reason,
+					invalidated: false,
+				};
+				rootProofWatch.certificateProofs.set(entry.certificateId, entry);
+				const result = { ...plan, validate: wrapCachedValidate(rootProofWatch, entry), proof: sealedProof };
+				proof = undefined;
+				return result;
+			}
 			const validate = () => isStable() && validateProof();
 			const result = { ...plan, validate, proof };
 			proof = undefined;
@@ -5852,12 +5914,21 @@ interface DomainFactBacking {
 	readonly fileFacts: Map<string, Promise<HostFileFact | undefined>>;
 	readonly resolvedFileFacts: Map<string, HostFileFact>;
 }
+interface CachedCertificateProof {
+	readonly certificateId: Sha256Digest;
+	readonly validatedMaxFileBytes: number;
+	readonly proofs?: ReadonlyMap<string, ValidatedPathProof>;
+	readonly validateProof: () => boolean;
+	readonly getReason: () => string;
+	invalidated: boolean;
+}
 interface RootWatchState {
 	readonly root: string;
 	readonly domain: ReturnType<ReadyBackend["collector"]["open"]>;
 	readonly proof: ReturnType<typeof executionDomainProof>;
 	readonly validationCache: SharedValidationCache;
 	readonly facts: DomainFactBacking;
+	readonly certificateProofs: BoundedRecencyMap<Sha256Digest, CachedCertificateProof>;
 }
 const createDomainFactBacking = (sourceRoot: string): DomainFactBacking => ({
 	sourceRoot, version: undefined, generation: 0,
@@ -6783,6 +6854,7 @@ async function captureDependencies(
 	};
 	const vanishedPrivateObject = (target: string) =>
 		external.before.get(target)?.kind === "absence" && !retainedExternal.has(target) && privateObjectUnmoved(target);
+	const ephemeralAbsences = new Set(observations.flatMap((part) => part.ephemeralAbsences ?? []));
 	const externalParentWrites = new Set(observations.flatMap((part) => part.externalWrittenParents ?? []));
 	const externalMutatedEntryDirs = new Set<string>();
 	const addExternalMutatedAncestors = (target: string) => {
@@ -6800,6 +6872,11 @@ async function captureDependencies(
 	}
 	for (const change of external.changes) {
 		if (!change.before || !change.after) addExternalMutatedAncestors(change.target);
+	}
+	for (const target of ephemeralAbsences) addExternalMutatedAncestors(target);
+	for (const dir of externalParentWrites) {
+		if (!isWorkspaceMountPath(session.mounts, dir)) externalMutatedEntryDirs.add(dir);
+		addExternalMutatedAncestors(dir);
 	}
 	const accepted = acceptedReplayTaints();
 	const acceptsClockAndConfinement = accepted.includes("clock") && accepted.includes("confinement_observation");
@@ -7091,7 +7168,6 @@ async function captureDependencies(
 			}
 		},
 	);
-	const ephemeralAbsences = new Set(observations.flatMap((part) => part.ephemeralAbsences ?? []));
 	let hasParentNamingWrite = privateExit.hasParentNamingWrite;
 	const namedWorkspacePaths = new Set<string>(privateExit.namedWorkspacePaths);
 	for (const part of observations) {

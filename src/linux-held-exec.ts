@@ -230,8 +230,14 @@ export async function executionDomainCollector(binary: string) {
 			>();
 			let cleanAt: bigint | undefined;
 			const verifiedClean = new Map<string, number>();
+			const verifiedEntries = new Map<string, Set<string>>();
 			const verifiedDevs = new Set<bigint>();
-			const resetVerifiedClean = () => { cleanAt = undefined; verifiedClean.clear(); verifiedDevs.clear(); };
+			const resetVerifiedClean = () => {
+				cleanAt = undefined;
+				verifiedClean.clear();
+				verifiedEntries.clear();
+				verifiedDevs.clear();
+			};
 			const queryVersion = () => {
 				if (phase !== "watching") return;
 				const answer = request(6, id);
@@ -311,8 +317,19 @@ export async function executionDomainCollector(binary: string) {
 				if (cleanAt === undefined) cleanAt = checked.version;
 				if (checked.version < cleanAt) return;
 				for (const input of inputs) {
-					if (input.entryName !== undefined) continue;
 					const key = `${input.dev}:${input.ino}`;
+					if (input.entryName !== undefined) {
+						const entryKey = `${key}:${input.entryName}`;
+						if (checked.objects.has(entryKey) || checked.unstable.has(entryKey)) {
+							verifiedEntries.get(key)?.delete(input.entryName);
+						} else {
+							let names = verifiedEntries.get(key);
+							if (!names) verifiedEntries.set(key, (names = new Set()));
+							names.add(input.entryName);
+							verifiedDevs.add(input.dev);
+						}
+						continue;
+					}
 					if (checked.objects.has(key) || checked.unstable.has(key)) verifiedClean.delete(key);
 					else {
 						verifiedClean.set(key, (verifiedClean.get(key) ?? 0) | cleanBit(input, true));
@@ -320,12 +337,22 @@ export async function executionDomainCollector(binary: string) {
 					}
 				}
 			};
-			const advanceClean = (targetVersion: bigint) => {
+			const advanceClean = (
+				targetVersion: bigint,
+				knownSince?: bigint,
+				knownDelta?: ReturnType<typeof queryDelta>,
+			) => {
 				if (cleanAt === undefined) { cleanAt = targetVersion; return; }
 				if (cleanAt >= targetVersion) return;
-				const step = queryDelta(cleanAt);
+				const step = knownSince === cleanAt && knownDelta ? knownDelta : queryDelta(cleanAt);
 				if (!step || (step.memfdDev && verifiedDevs.has(step.memfdDev))) resetVerifiedClean();
-				else { for (const key of step.objects.keys()) verifiedClean.delete(key); cleanAt = step.version; }
+				else {
+					for (const key of step.objects.keys()) {
+						verifiedClean.delete(key);
+						verifiedEntries.delete(key);
+					}
+					cleanAt = step.version;
+				}
 			};
 			const queryUnchanged = (since: bigint, inputs: readonly DomainChangeQuery[]) => {
 				const delta = queryDelta(since);
@@ -334,11 +361,15 @@ export async function executionDomainCollector(binary: string) {
 					if (full) { advanceClean(full.version); recordClean(inputs, full); }
 					return full;
 				}
-				advanceClean(delta.version);
+				advanceClean(delta.version, since, delta);
 				const suspect: DomainChangeQuery[] = [];
 				for (const input of inputs) {
-					if (input.entryName !== undefined) { suspect.push(input); continue; }
-					const key = `${input.dev}:${input.ino}`, need = cleanBit(input, false);
+					const key = `${input.dev}:${input.ino}`;
+					if (input.entryName !== undefined) {
+						if (delta.objects.has(key) || !verifiedEntries.get(key)?.has(input.entryName)) suspect.push(input);
+						continue;
+					}
+					const need = cleanBit(input, false);
 					if (delta.objects.has(key) || ((verifiedClean.get(key) ?? 0) & need) !== need) suspect.push(input);
 				}
 				if (!suspect.length)
@@ -421,7 +452,8 @@ export async function executionDomainCollector(binary: string) {
 						readonly blocks?: bigint;
 						readonly blksize?: bigint;
 					}[],
-				) => {
+					onFresh?: () => void,
+				): boolean => {
 					if (failure?.startsWith("seal_admit:")) failure = undefined;
 					if (phase !== "watching") return false;
 					type AdmitItem = (typeof objects)[number];
@@ -507,6 +539,7 @@ export async function executionDomainCollector(binary: string) {
 								});
 							}
 						}
+						onFresh?.();
 						return true;
 					} catch {
 						return false;
@@ -1143,9 +1176,10 @@ export function bindExecutionDomainProof(
 					supported = false;
 				}
 				const inputs = bindingSet.queries();
-				const unchanged = (stage: "seal_changes" | "seal_post_admit") => {
-					const changes = domain.changes(since!, inputs);
-					if (changes && !changes.objects.size) return true;
+				let verifiedSince = since;
+				const unchanged = (stage: "seal_changes" | "seal_post_admit"): bigint | null | false => {
+					const changes = domain.changes(verifiedSince!, inputs);
+					if (changes && !changes.objects.size) return changes.unstable.size ? null : changes.version;
 					const firstKey = changes?.objects.values().next().value;
 					reason = firstKey
 						? `input_changed:${stage}:${bindingSet.labels.get(firstKey) ?? objects.get(firstKey)?.path ?? firstKey}`
@@ -1153,13 +1187,25 @@ export function bindExecutionDomainProof(
 					return false;
 				};
 				const failLive = (message: string): false => { reason = message; return false; };
-				let admitted = false;
+				let admitted = objects.size === 0;
 				return () => {
 					try {
-						if (!supported || domain.closed || !unchanged("seal_changes")) return false;
-						if (objects.size && !admitted) {
-							if (!domain.admit([...objects.values()])) return failLive(domain.failure || "seal_admit:input_census_unstable_or_unsupported");
-							if (!unchanged("seal_post_admit")) return false;
+						if (!supported || domain.closed) return false;
+						const checked = unchanged("seal_changes");
+						if (checked === false) return false;
+						if (admitted) {
+							if (checked !== null) verifiedSince = checked;
+						} else {
+							let freshAdmitted = false;
+							if (!domain.admit([...objects.values()], () => { freshAdmitted = true; }))
+								return failLive(domain.failure || "seal_admit:input_census_unstable_or_unsupported");
+							if (freshAdmitted) {
+								const post = unchanged("seal_post_admit");
+								if (post === false) return false;
+								if (post !== null) verifiedSince = post;
+							} else if (checked !== null) {
+								verifiedSince = checked;
+							}
 							admitted = true;
 						}
 						for (const missingName of ephemeralCheckedNames)
