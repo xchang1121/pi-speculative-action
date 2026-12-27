@@ -1495,7 +1495,8 @@ test("exited sealing frees execution slots while foreground handles failed work 
 		...exclusive,
 		fingerprint: "sandbox",
 	};
-	const gates = { idle1: gated(), idle2: gated(), failed: gated(), active: gated(), sealing: gated(), native: gated(), mutation: gated(), prelaunch: gated(), spare: gated() };
+	const gates = { idle1: gated(), idle2: gated(), failed: gated(), active: gated(), sealing: gated(), native: gated(), mutation: gated(), prelaunch: gated(), spare: gated(),
+		drain: gated(), delivery: gated(), left: gated(), right: gated() };
 	const signals: Record<string, AbortSignal> = {};
 	const pendingOut = gated();
 	const session = new LocalExecutionSession<string>({
@@ -1506,6 +1507,7 @@ test("exited sealing frees execution slots while foreground handles failed work 
 		authorize: async () => ({ ok: true }),
 		capture: async () => undefined,
 		native: async (call) => {
+			if (call.input.command === "prelaunch") await gates.delivery.wait();
 			if (call.input.command === "fg-over" || call.input.command === "fg-under") await gates.native.wait();
 			return `native:${String(call.input.command)}`;
 		},
@@ -1519,6 +1521,7 @@ test("exited sealing frees execution slots while foreground handles failed work 
 			}
 			if (cmd === "failed") resources.onUnadoptable?.("external_write:cache", { pendingOutputs: [pendingOut.wait()] });
 			await Promise.race([gates[cmd].wait(), aborted(signal, gates[cmd])]);
+			if (cmd === "prelaunch") await gates.drain.wait();
 			signal.throwIfAborted();
 			return {
 				...capturedText(cmd, async () => cmd),
@@ -1576,7 +1579,21 @@ test("exited sealing frees execution slots while foreground handles failed work 
 		await Promise.all([gates.prelaunch.entered, gates.spare.entered]);
 		session.release(spare.runID);
 		expect(signals.spare!.aborted).toBe(false);
-		expect(await session.execute(call)).toMatchObject({ served: true, producerRunID: takeover.runID, output: "native:prelaunch" });
+		const delivery = session.execute(call);
+		await Promise.all([gates.delivery.entered, gates.drain.entered]);
+		// One transferred launch and two live producers fit, even while the old preparation drains.
+		const left = session.speculate({ tool: "bash", input: { command: "left" } });
+		await gates.left.entered;
+		const right = session.speculate({ tool: "bash", input: { command: "right" } });
+		expect(await Promise.race([gates.right.entered.then(() => "admitted"), right.completion])).toBe("admitted");
+		gates.drain.release();
+		expect(await session.speculate({ tool: "bash", input: { command: "extra" } }, { detached: true }).completion)
+			.toMatchObject({ status: "rejected", reason: "concurrency_limit" });
+		gates.delivery.release();
+		expect(await delivery).toMatchObject({ served: true, producerRunID: takeover.runID, output: "native:prelaunch" });
+		gates.left.release();
+		gates.right.release();
+		await Promise.all([left.completion, right.completion]);
 		expect(signals.spare!.aborted).toBe(true);
 		expect(signals.sealing!.aborted).toBe(false);
 		// Released sealing entry still completes into cache via independent cache reference and serves Actor.

@@ -429,9 +429,9 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 	private readonly controller = new AbortController();
 	private readonly handles = new Map<string, Handle<Output>>();
 	private readonly capacityWaiters = new Map<Entry<Output>, () => void>();
-	private readonly executing = new Set<Entry<Output>>();
+	// A takeover transfers the existing slot. Draining the old producer cannot release the new owner.
+	private readonly executing = new Map<ComputationLease, Entry<Output> | "delivery">();
 	private readonly running = new Set<Entry<Output>>();
-	private foregroundExecuting = 0;
 	private readonly adoptedHandles = new Set<string>();
 	private readonly unadoptableKeys = new BoundedRecencyMap<string, { readonly id: string; readonly reason: string; readonly deniedRoute?: string }>(
 		() => this.limits().maxEntries,
@@ -449,13 +449,15 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			maxBytes: settings.resourceCacheMaxBytes ?? speculativeConfig().runtime.resourceCacheMaxBytes,
 		};
 	}
-	private releaseExecution(entry: Entry<Output>) {
-		if (this.executing.delete(entry)) for (const wake of this.capacityWaiters.values()) wake();
+	private releaseExecution(lease: ComputationLease, owner: Entry<Output> | "delivery") {
+		if (this.executing.get(lease) !== owner) return;
+		this.executing.delete(lease);
+		for (const wake of this.capacityWaiters.values()) wake();
 	}
 	private finishRunning(entry: Entry<Output>) {
 		this.running.delete(entry);
 		entry.inputSource = undefined;
-		this.releaseExecution(entry);
+		this.releaseExecution(entry.lease, entry);
 	}
 	private adoptedHandleIDs(...entries: readonly Entry<Output>[]) {
 		return new Set(entries.flatMap((entry) => [entry.id, ...Array.from(entry.handles, (h) => h.id)]));
@@ -477,7 +479,9 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		return this.hooks.settings().maxConcurrentActions ?? speculativeConfig().runtime.maxConcurrentActions;
 	}
 	private hasForegroundDemand(scope: "delivery" | "launch" = "delivery") {
-		if (scope === "delivery" && this.foregroundExecuting > 0) return true;
+		if (scope === "delivery") {
+			for (const owner of this.executing.values()) if (owner === "delivery") return true;
+		}
 		for (const { controller, lease, route } of this.running) {
 			if (controller.signal.aborted || !lease.isBoosted) continue;
 			// Delivery alone holds no process. A launch claim stays with the entry across takeover.
@@ -487,12 +491,13 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 	}
 	/** Unified reclamation driven by execution capacity deficit and foreground sandbox contention. */
 	private reclaim(options: { readonly detached?: boolean; readonly abort?: boolean; readonly foreground?: boolean; readonly extra?: number } = {}) {
-		const need = this.executing.size + this.foregroundExecuting - this.capacityLimit() + this.capacityWaiters.size + (options.extra ?? 1);
+		const need = this.executing.size - this.capacityLimit() + this.capacityWaiters.size + (options.extra ?? 1);
 		if (need <= 0 && !options.foreground) return true;
 		if (need > 0 && options.detached) return false;
 		const activeSandbox = options.foreground && this.hasForegroundDemand("launch");
 		const draining: Entry<Output>[] = [], rejected: Entry<Output>[] = [], contending: Entry<Output>[] = [], idle: Entry<Output>[] = [];
-		for (const entry of this.executing) {
+		for (const entry of this.executing.values()) {
+			if (entry === "delivery") continue;
 			if (entry.controller.signal.aborted) draining.push(entry);
 			else if (!this.hasActiveLeases(entry)) {
 				if (entry.outcome?.status === "failed") rejected.push(entry);
@@ -519,8 +524,8 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 	private async acquireExecution(entry: Entry<Output>, detached: boolean, capacity: AbortSignal, changed?: AbortSignal) {
 		const { signal } = entry.controller;
 		signal.throwIfAborted();
-		if (this.executing.has(entry) || entry.lease.processExitedAt !== undefined) return;
-		while (!entry.lease.isBoosted && this.executing.size + this.foregroundExecuting + (detached ? this.capacityWaiters.size : 0) >= this.capacityLimit()) {
+		if (this.executing.has(entry.lease) || entry.lease.processExitedAt !== undefined) return;
+		while (!entry.lease.isBoosted && this.executing.size + (detached ? this.capacityWaiters.size : 0) >= this.capacityLimit()) {
 			if (changed?.aborted) return;
 			if (capacity.aborted || !this.reclaim({ detached })) throw noCapacity;
 			const slot = Promise.withResolvers<void>();
@@ -539,7 +544,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 				this.reconcile(entry, { drop: "always", retire: true });
 				signal.throwIfAborted();
 			}
-			this.executing.add(entry);
+			this.executing.set(entry.lease, entry);
 			if (entry.lease.isBoosted) this.reclaim({ foreground: true, extra: 0 });
 		}
 	}
@@ -814,7 +819,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 			this.reconcile(entry);
 		});
 		lease.onProcessTiming((ev) => {
-			if (ev === "exited") this.releaseExecution(entry);
+			if (ev === "exited") this.releaseExecution(entry.lease, entry);
 			else if (lease.isBoosted) this.reclaim({ foreground: true, extra: 0 });
 		});
 		return entry;
@@ -1004,20 +1009,15 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 				this.retain(entry, branch, evaluation.computation);
 				this.hooks.event?.(call, id, route, "succeeded", performance.now() - started, branch);
 			} catch (error) {
-				if (entry.lease.launchOwner === "authoritative") {
-					this.releaseExecution(entry);
-					if (branch && !candidateBranch(entry)) await this.lifetime.release(branch);
-					return;
-				}
+				if (branch && !candidateBranch(entry)) await this.lifetime.release(branch);
+				if (entry.lease.launchOwner === "authoritative") return;
 				const failure = entry.outcome?.status === "failed"
 					? entry.outcome.cause
 					: error === noCapacity ? cause("admission", noCapacity.message) : cause("execution", "candidate_failed", errorDetail(error));
-				if (branch && !candidateBranch(entry)) await this.lifetime.release(branch);
 				this.failEntry(entry, started, failure, error !== noCapacity || Boolean(route.reserveOnMiss));
 			} finally {
 				stopBoost();
 				if (entry.lease.launchOwner !== "authoritative") this.finishRunning(entry);
-				else this.releaseExecution(entry);
 				inputs.release();
 				// Admission transfers this specific version. Adoption may already have relinked entry.parent.
 				if (parent) {
@@ -1589,7 +1589,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 						});
 					}
 				};
-				this.foregroundExecuting++;
+				this.executing.set(actorLease, "delivery");
 				try {
 					this.reclaim({ foreground: true, extra: 0 });
 					const { output, computation } = await TimelineInterval.measure(
@@ -1649,8 +1649,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					}
 					return { output, served: false, toolExecution: computation };
 				} finally {
-					this.foregroundExecuting--;
-					for (const wake of this.capacityWaiters.values()) wake();
+					this.releaseExecution(actorLease, "delivery");
 					finalizeNativeInvalidation(false);
 					releaseActorLease?.();
 					if (actorEntry) this.failEntry(actorEntry, started, cause("execution", "actor_result_unavailable"), false);
