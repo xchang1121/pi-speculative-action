@@ -942,25 +942,7 @@ const makeSealedSegment = (
 	tree: EvidenceNode,
 ): SealedProofSegment => ({ proof, validate, tree, nodeIds: new Set(collectEvidenceNodes(tree).map((node) => node.id)) });
 type ProcessComputation = ReturnType<typeof processComputation>;
-/** A receipt covers identical leaves, never a command name or a parent relationship. */
-function borrowContinuity(session: ProcessComputation, evidence: DynamicDependencyCertificate) {
-	const segments = session.sealedProof?.filter((seg) => !seg.proof.reason && seg.validate());
-	if (!segments?.length) return;
-	const tree = partitionEvidenceTree(evidence.tree, {
-		classifySubtree: (node) => (segments.some((seg) => seg.nodeIds.has(node.id)) ? "drop" : undefined),
-		classifyLeaf: (dep) => (segments.some((seg) => evidenceTreeHasLeaf(seg.tree, dep)) ? "rest" : "left"),
-	}).left;
-	if (tree === evidence.tree) return;
-	const remaining = { complete: evidence.complete, ...(tree ? { tree } : {}), taints: evidence.taints };
-	return {
-		remaining,
-		validate: () => segments.every((seg) => !seg.proof.reason && seg.validate()),
-		reason: () => segments.find((seg) => seg.proof.reason)?.proof.reason,
-	};
-}
 function mountsChanged(session: ProcessComputation) {
-	const currentMounts = readFileSync("/proc/self/mountinfo", "utf8");
-	if (currentMounts === session.sourceMounts) return false;
 	const paths: string[] = [];
 	for (const dep of iterateEvidenceLeaves(session.topLevelEvidence?.tree)) {
 		if (!("path" in dep)) continue;
@@ -968,6 +950,7 @@ function mountsChanged(session: ProcessComputation) {
 		if (dep.kind === "file") for (const alias of dep.aliases ?? []) paths.push(alias);
 		if (dep.kind === "symlink") paths.push(path.resolve(path.dirname(dep.path), dep.target));
 	}
+	const currentMounts = readFileSync("/proc/self/mountinfo", "utf8");
 	return mountTopologyChanged(session.sourceMounts, currentMounts, [session.sourceRoot], true) ||
 		mountTopologyChanged(session.sourceMounts, currentMounts, paths);
 }
@@ -1458,8 +1441,6 @@ export class LinuxProcessReuseBackend {
 	private interceptAllRefs = 0;
 	private nativeRetirement?: Promise<void>;
 	private readonly handoffs: ProcessHandoffRegistry;
-	// Sharing proof work must not retain the producer, its workspace, or a retired certificate.
-	private readonly proofOwners = new WeakMap<ProcessProvenanceCertificate, WeakRef<ProcessComputation>>();
 	private readonly publications = new RuntimeLifecycleLane();
 	private publicationDemand = new AbortController();
 	private flushDemands = 0;
@@ -2624,8 +2605,17 @@ export class LinuxProcessReuseBackend {
 			const evidence = session.topLevelEvidence;
 			if (!evidence) return admissionFailure("indeterminate", "process_evidence_missing");
 			if (mountsChanged(session)) return admissionFailure("stale", "source_mount_policy_changed");
-			const borrowed = borrowContinuity(session, evidence);
-			const targetCert = borrowed?.remaining ?? evidence;
+			const activeSealed = (session.sealedProof ?? []).filter((seg) => !seg.proof.reason && seg.validate());
+			session.sealedProof = activeSealed.length ? activeSealed : undefined;
+			const targetTree = activeSealed.length
+				? partitionEvidenceTree(evidence.tree, {
+						classifySubtree: (node) => (activeSealed.some((seg) => seg.nodeIds.has(node.id)) ? "drop" : undefined),
+						classifyLeaf: (dep) => (activeSealed.some((seg) => evidenceTreeHasLeaf(seg.tree, dep)) ? "rest" : "left"),
+					}).left
+				: evidence.tree;
+			const targetCert: DynamicDependencyCertificate = activeSealed.length
+				? { complete: evidence.complete, ...(targetTree ? { tree: targetTree } : {}), taints: evidence.taints }
+				: evidence;
 			const rootWatch = this.watchRoot(ready.collector, session.sourceRoot);
 			const proof = rootWatch.proof.snapshot();
 			try {
@@ -2656,12 +2646,14 @@ export class LinuxProcessReuseBackend {
 							trustCapturedChains: true,
 						})
 					: () => !proof.reason;
-				const validate = borrowed ? () => borrowed.validate() && residualValidate() : residualValidate;
+				const validate = activeSealed.length
+					? () => activeSealed.every((seg) => seg.validate()) && residualValidate()
+					: residualValidate;
 				if (!validate())
 					return admissionFailure(
 						"stale",
 						"process_inputs_changed_during_admission",
-						borrowed?.reason() || proof.reason,
+						activeSealed.find((seg) => seg.proof.reason)?.proof.reason || proof.reason,
 						metrics,
 					);
 				admission = { proof, validate };
@@ -4672,7 +4664,6 @@ export class LinuxProcessReuseBackend {
 			const metric = whole ? "wholeCommandPublished" : "published";
 			const persist = speculativeConfig().processReuse.persistCompletedCertificates;
 			const hasScope = Boolean(reservation ? reservation.work.scope : entry.scope);
-			if (task) this.proofOwners.set(sealed, new WeakRef(task));
 			const admitted = await this.handoffs.admitCompleted({
 				key: reservation?.weakKey ?? exact,
 				handoff: reservation?.work,
@@ -4909,13 +4900,6 @@ export class LinuxProcessReuseBackend {
 			let privateInputs: Map<string, string> | undefined;
 			let privateSince = 0;
 			// Proof reads belong to the caller's excluded lookup interval, even when file capture emits owned receipts.
-			const maxFileBytes = computation && !session ? speculativeConfig().filesystem.maxLogicalBytes : undefined;
-			const borrow = (candidate: ProcessProvenanceCertificate) => {
-				if (session || maxFileBytes !== undefined || projection.sourceRoot !== projection.workspaceRoot || !proof || proof.reason) return;
-				const source = this.proofOwners.get(candidate)?.deref();
-				if (!source?.sealedProof || source.sourceRoot !== projection.sourceRoot || mountsChanged(source)) return;
-				return borrowContinuity(source, candidate.dependencyCertificate);
-			};
 			const plan = (
 				await TimelineInterval.collect(() =>
 					this.planner.plan({
@@ -4932,7 +4916,7 @@ export class LinuxProcessReuseBackend {
 						},
 						validation: {
 							collectProofs: Boolean(proof),
-							maxFileBytes,
+							maxFileBytes: computation && !session ? speculativeConfig().filesystem.maxLogicalBytes : undefined,
 							...(session ? { isDirectHostPath: isUnshadowedSessionHost } : {}),
 							...(!session && projection.sourceRoot === projection.workspaceRoot
 								? {}
@@ -4972,7 +4956,7 @@ export class LinuxProcessReuseBackend {
 								};
 							})() : {}),
 						},
-						...(live ? { live: { certificate: live, artifacts, borrow, acceptedTaints: acceptedReplayTaints() } } : {}),
+						...(live ? { live: { certificate: live, artifacts, acceptedTaints: acceptedReplayTaints() } } : {}),
 						...(includeStore !== undefined ? { includeStore } : {}),
 					}),
 				)
@@ -4989,8 +4973,7 @@ export class LinuxProcessReuseBackend {
 				else this.setError(undefined, `actor_${detail}`);
 			}
 			if (plan.kind === "miss") return;
-			const { continuity } = plan.validation;
-			const evidenceTree = (continuity?.remaining ?? plan.certificate.dependencyCertificate).tree;
+			const evidenceTree = plan.certificate.dependencyCertificate.tree;
 			const used: Iterable<DynamicDependency> = privateInputs
 				? [...iterateEvidenceLeaves(evidenceTree)].filter((dep) => dep.kind === "file" && privateInputs!.has(dep.path))
 				: iterateEvidenceLeaves(evidenceTree);
@@ -5008,7 +4991,7 @@ export class LinuxProcessReuseBackend {
 					!session,
 					!session ? { trustCapturedChains: true } : undefined,
 				) ?? (() => true);
-			const validate = () => isStable() && (!continuity || continuity.validate()) && validateProof();
+			const validate = () => isStable() && validateProof();
 			const result = { ...plan, validate, proof };
 			proof = undefined;
 			return result;

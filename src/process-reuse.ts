@@ -362,13 +362,8 @@ export type DynamicDependencyValidation = (
 	readonly filesRead: number;
 	readonly bytesRead: number;
 };
-interface InputContinuity {
-	readonly remaining: DynamicDependencyCertificate;
-	readonly validate: () => boolean;
-}
 type ValidatedProcessInputs = Extract<DynamicDependencyValidation, { status: "valid" }> & {
 	readonly strongKey: Sha256Digest;
-	readonly continuity?: InputContinuity;
 };
 /** One lookup, one projection: share per-dependency observations across candidate certificates, never across lookups. */
 export async function withDependencyValidationScope<T>(
@@ -1432,7 +1427,6 @@ export interface ProcessReuseRequest {
 	/** Sealed handoff candidates; accepting tainted inputs requires a same-scope transfer. */
 	readonly live?: {
 		readonly certificate: ProcessProvenanceCertificate | readonly ProcessProvenanceCertificate[];
-		readonly borrow?: (certificate: ProcessProvenanceCertificate) => InputContinuity | undefined;
 		readonly acceptedTaints: readonly ProvenanceTaint[];
 		readonly artifacts?: ReadonlyMap<Sha256Digest, VerifiedArtifactClosure>;
 	};
@@ -1578,8 +1572,6 @@ export class ProcessReusePlanner {
 				indeterminateReasons.add("trace_incomplete");
 				return;
 			}
-			const continuity = fromLive && evidence.tree ? request.live?.borrow?.(certificate) : undefined;
-			const pending = continuity?.remaining ?? evidence;
 			let observation: DynamicDependencyValidation;
 			if (!evidence.tree) {
 				metrics.pathsetsValidated++;
@@ -1592,7 +1584,7 @@ export class ProcessReusePlanner {
 			} else {
 				metrics.pathsetsValidated++;
 				if (await checkStaleWitness(certificate.id, acceptedTaints, validate, evidence.taints)) return;
-				observation = await validate(pending, { ...request.validation, acceptedTaints, signal, failFast: true });
+				observation = await validate(evidence, { ...request.validation, acceptedTaints, signal, failFast: true });
 				metrics.filesRead += observation.filesRead;
 				metrics.bytesRead += observation.bytesRead;
 			}
@@ -1624,7 +1616,6 @@ export class ProcessReusePlanner {
 			const validation: ValidatedProcessInputs = {
 				status: "valid",
 				strongKey: certificate.strongKey,
-				...(continuity ? { continuity } : {}),
 				...(observation.proofs ? { proofs: observation.proofs } : {}),
 				filesRead: observation.filesRead,
 				bytesRead: observation.bytesRead,
