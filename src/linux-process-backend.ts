@@ -516,7 +516,7 @@ export interface LinuxProcessBackendStatus {
 	readonly fingerprint?: string;
 	readonly heldExecBinary?: string;
 }
-export type LinuxProcessReuseMetrics = WorldReuseMetrics;
+type LinuxProcessReuseMetrics = WorldReuseMetrics;
 type CountedReuseMetric = Exclude<keyof WorldReuseMetrics, "lastError">;
 type MutableLinuxProcessReuseMetrics = {
 	-readonly [Key in CountedReuseMetric]: number;
@@ -7547,8 +7547,13 @@ async function captureDependencies(
 		liveOriginal &&
 		(localWorkspaceDeps.length > 0 || inheritedWorkspaceTree)
 	) {
-		const sourceRootChain = buildDirectAncestorChain(session.sourceRoot, liveOriginal.get(""));
+		const sourceRootChain = buildDirectAncestorChain(
+			session.sourceRoot,
+			liveOriginal.get(""),
+			hostFacts.resolvedChainSync(path.dirname(session.sourceRoot))?.chain,
+		);
 		if (sourceRootChain) {
+			const checkpointIndex = checkpointWritten.size ? filesystemPathIndex([...checkpointWritten]) : undefined;
 			const checkpointAncestors = new Set<string>();
 			for (const cpPath of checkpointWritten) {
 				for (let cur = path.resolve(cpPath); pathContains(session.sourceRoot, cur); ) {
@@ -7559,17 +7564,6 @@ async function captureDependencies(
 					cur = parent;
 				}
 			}
-			const hasCheckpointAncestor = (absPath: string): boolean => {
-				if (!checkpointWritten.size) return false;
-				for (let cur = absPath; pathContains(session.sourceRoot, cur); ) {
-					if (checkpointWritten.has(cur)) return true;
-					if (cur === session.sourceRoot) break;
-					const parent = path.dirname(cur);
-					if (parent === cur) break;
-					cur = parent;
-				}
-				return false;
-			};
 			const liveStats = new Map<string, BigIntStats | null>();
 			const readLiveStat = (rel: string, absPath: string): BigIntStats | undefined => {
 				if (liveStats.has(rel)) return liveStats.get(rel) ?? undefined;
@@ -7608,7 +7602,7 @@ async function captureDependencies(
 				const rel = relativeFilesystemPath(session.sourceRoot, dep.path);
 				if (rel === undefined || (rel && hasExcludedSegment(rel, excludedSegments))) return false;
 				const normPath = path.resolve(dep.path);
-				if (hasCheckpointAncestor(normPath)) return false;
+				if (checkpointIndex?.hasAncestorOrSelf(normPath)) return false;
 				if (dep.kind === "absence") {
 					if (dep.parentEntriesDigest !== undefined || liveOriginal.has(rel)) return false;
 					let existingRel = "";
@@ -7703,6 +7697,7 @@ async function captureDependencies(
 function buildDirectAncestorChain(
 	target: string,
 	expectedLeafStat?: BigIntStats,
+	cachedParentChain?: readonly CapturedBindingNode[],
 ): readonly CapturedBindingNode[] | undefined {
 	const chain: CapturedBindingNode[] = [];
 	let cur = path.resolve(target);
@@ -7723,6 +7718,7 @@ function buildDirectAncestorChain(
 		chain.push(directStatNode(st));
 		const parent = path.dirname(cur);
 		if (parent === cur) return chain;
+		if (chain.length === 1 && cachedParentChain) return [...chain, ...cachedParentChain];
 		cur = parent;
 	}
 }
@@ -7809,21 +7805,17 @@ function workspaceWriterRecords(workspace: SandboxWorkspaceContext) {
 	workspaceWriters.set(workspace.transactions, writers);
 	return writers;
 }
-type WorkspaceWriteInquiry = {
-	readonly exclude: readonly string[];
-	readonly from: number;
-	readonly until: number;
-	readonly resolveWorkspaceWrites: (
-		writes: readonly (WorkspaceWriteRecord & { readonly at: number })[],
-	) => boolean;
-	readonly owner?: string;
-	readonly processes?: ReadonlySet<number>;
-};
 // Each trace event has one identity in the parent journal and all selected subtrees.
 const closedWrites = new WeakMap<TracedWrite, number>();
 async function foreignWrites(
 	writers: Iterable<SessionWriter>,
-	input: Omit<WorkspaceWriteInquiry, "resolveWorkspaceWrites">,
+	input: {
+		readonly exclude: readonly string[];
+		readonly from: number;
+		readonly until: number;
+		readonly owner?: string;
+		readonly processes?: ReadonlySet<number>;
+	},
 	conflicts: (write: TracedWrite, paths: readonly string[]) => boolean,
 ): Promise<boolean> {
 	// Epoch trace times and Date.now() share millisecond quantization.
@@ -7842,38 +7834,6 @@ async function foreignWrites(
 		}
 	}
 	return false;
-}
-/** The workspace owner can inspect caller-owned native traces even while that caller is blocked. */
-export async function observeWorkspaceWrites(
-	workspace: SandboxWorkspaceContext,
-	input: WorkspaceWriteInquiry,
-): Promise<boolean> {
-	const operand = workspaceOperand([workspace.sandboxRoot, workspace.sourceRoot]);
-	const toWorkspaceRelative = (raw: string) => operand(raw.length > 1 && raw.endsWith("/") ? raw.slice(0, -1) : raw);
-	const workspaceWrites: (WorkspaceWriteRecord & { readonly at: number })[] = [];
-	const conflict = await foreignWrites(workspaceWriterRecords(workspace), input, (write, paths) => {
-		const operands: { readonly path: string; readonly followFinal: boolean }[] = [];
-		let sawExternal = false;
-		for (let slot = 0; slot < paths.length; slot++) {
-			const rawTarget = paths[slot];
-			if (!rawTarget) continue;
-			const rawRel = toWorkspaceRelative(rawTarget);
-			if (rawRel === undefined) {
-				sawExternal = true;
-				continue;
-			}
-			operands.push({ path: rawRel, followFinal: write.followFinal?.[slot] ?? true });
-		}
-		if (!operands.length) return false;
-		workspaceWrites.push({
-			at: write.at,
-			operands,
-			...(write.naming ? { naming: write.naming } : {}),
-			...(write.naming && sawExternal ? { externalPeer: true as const } : {}),
-		});
-		return false;
-	});
-	return conflict || input.resolveWorkspaceWrites(workspaceWrites);
 }
 function writerOwnership(
 	session: ActiveSession,
@@ -7924,24 +7884,48 @@ function writerOwnership(
 			}
 			return false;
 		},
-		interfered: (check) => {
-			const pathDeadlines = check.pathDeadlines ?? new Map<string, number>();
-			const directoryDeadlines = check.directoryDeadlines;
+		interfered: async (check) => {
 			let until = -Infinity;
-			for (const deadline of pathDeadlines.values()) if (deadline > until) until = deadline;
-			if (directoryDeadlines) {
-				for (const deadline of directoryDeadlines.values()) if (deadline > until) until = deadline;
-			}
-			if (until === -Infinity) return Promise.resolve(false);
-			if (!check.resolveWorkspaceWrites) return Promise.resolve(true);
-			return observeWorkspaceWrites(session.workspace, {
-				exclude: writerIds,
-				owner: session.token,
-				processes: new Set(writers.flatMap((writer) => writer.pids ?? [])),
-				from: Math.min(startedAt, check.from),
-				until,
-				resolveWorkspaceWrites: check.resolveWorkspaceWrites,
-			});
+			for (const deadline of check.pathDeadlines?.values() ?? []) if (deadline > until) until = deadline;
+			for (const deadline of check.directoryDeadlines?.values() ?? []) if (deadline > until) until = deadline;
+			if (until === -Infinity) return false;
+			if (!check.resolveWorkspaceWrites) return true;
+			const operand = workspaceOperand([session.workspace.sandboxRoot, session.workspace.sourceRoot]);
+			const workspaceWrites: (WorkspaceWriteRecord & { readonly at: number })[] = [];
+			const conflict = await foreignWrites(
+				workspaceWriterRecords(session.workspace),
+				{
+					exclude: writerIds,
+					owner: session.token,
+					processes: new Set(writers.flatMap((writer) => writer.pids ?? [])),
+					from: Math.min(startedAt, check.from),
+					until,
+				},
+				(write, paths) => {
+					const operands: { readonly path: string; readonly followFinal: boolean }[] = [];
+					let sawExternal = false;
+					for (let slot = 0; slot < paths.length; slot++) {
+						const rawTarget = paths[slot];
+						if (!rawTarget) continue;
+						const rawRel = operand(rawTarget.length > 1 && rawTarget.endsWith("/") ? rawTarget.slice(0, -1) : rawTarget);
+						if (rawRel === undefined) {
+							sawExternal = true;
+							continue;
+						}
+						operands.push({ path: rawRel, followFinal: write.followFinal?.[slot] ?? true });
+					}
+					if (operands.length) {
+						workspaceWrites.push({
+							at: write.at,
+							operands,
+							...(write.naming ? { naming: write.naming } : {}),
+							...(write.naming && sawExternal ? { externalPeer: true as const } : {}),
+						});
+					}
+					return false;
+				},
+			);
+			return conflict || check.resolveWorkspaceWrites(workspaceWrites);
 		},
 	};
 }

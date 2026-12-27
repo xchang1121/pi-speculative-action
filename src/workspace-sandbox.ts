@@ -808,19 +808,19 @@ export class WorkspaceStructureCapture {
 		this.content = undefined;
 	}
 	async capture(
-		observeStat?: WorkspaceStructureCaptureOptions["observeStat"],
+		_observeStat?: WorkspaceStructureCaptureOptions["observeStat"],
 	): Promise<WorkspaceStructureSnapshot> {
-		return (await this.captureVersions(observeStat)).snapshot;
+		return (await this.captureVersions()).snapshot;
 	}
 	/** Each boundary borrows the original entries and content versions; a later capture replaces only changed entries. */
 	captureVersions(
-		observeStat?: WorkspaceStructureCaptureOptions["observeStat"],
+		_observeStat?: WorkspaceStructureCaptureOptions["observeStat"],
 		inputs?: ResourceObjectInputs,
 	): Promise<WorkspaceCapturedVersions> {
 		// Share only requests admitted before the first observation, never an in-progress scan.
-		if (observeStat || inputs || this.options.observeStat || this.options.visitEntry) {
+		if (inputs || this.options.observeStat || this.options.visitEntry) {
 			this.pendingCapture = undefined;
-			return this.captureLane.serialize(() => this.captureVersionsSerialized(observeStat, inputs));
+			return this.captureLane.serialize(() => this.captureVersionsSerialized(inputs));
 		}
 		if (this.pendingCapture) return this.pendingCapture;
 		const pending = this.captureLane.serialize(() => {
@@ -831,7 +831,6 @@ export class WorkspaceStructureCapture {
 		return pending;
 	}
 	private async captureVersionsSerialized(
-		observeStat?: WorkspaceStructureCaptureOptions["observeStat"],
 		inputs?: ResourceObjectInputs,
 	): Promise<WorkspaceCapturedVersions> {
 		const options = this.options;
@@ -845,10 +844,6 @@ export class WorkspaceStructureCapture {
 		const previous = changes ? retained?.entries : undefined;
 		if (retained && objects && !objects.size && !unstable?.size) {
 			this.retained = { ...retained, version: changes!.version };
-			if (observeStat)
-				await mapFilesystem([...retained.entries], async ([relative, { captured }]) =>
-					observeStat(relative, captured.info, true),
-				);
 			return retained;
 		}
 		return withFilesystemReadView(options.view, async (view) => {
@@ -913,7 +908,7 @@ export class WorkspaceStructureCapture {
 						});
 					if (!relative && !captured.info.isDirectory())
 						throw Object.assign(new Error("workspace root is not a directory"), { code: "ENOTDIR" });
-					await (observeStat ?? (!reused ? options.observeStat : undefined))?.(
+					await (!reused ? options.observeStat : undefined)?.(
 						relative,
 						captured.info,
 						previous ? !!reused : undefined,
