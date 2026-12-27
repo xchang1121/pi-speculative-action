@@ -4042,6 +4042,7 @@ export class LinuxProcessReuseBackend {
 						const sealSignal = domain
 							? AbortSignal.any([this.store.signal, this.publicationController.signal, work.signal])
 							: AbortSignal.any([session.sealSignal, work.signal]);
+						let terminatedPerfEnd: number | undefined;
 						if (domain) {
 							const clock = await domain.resume();
 							domain.lease.detachOwner();
@@ -4049,9 +4050,12 @@ export class LinuxProcessReuseBackend {
 							sealSignal.throwIfAborted();
 							exitTrace = await domain.rootTrace.read();
 							const events = exitTrace.byPid.get(domain.pid);
-							const status = events?.findLast((event) => event.name === "terminated")?.result;
+							const terminated = events?.findLast((event) => event.name === "terminated");
+							const status = terminated?.result;
 							if (status === undefined) throw new Error("process_exit_unproven");
-							writer.endedAt = Date.now();
+							const monoToPerf = performance.now() - Number(process.hrtime.bigint()) / 1e6;
+							writer.endedAt = Math.max(writer.startedAt, Math.min(Date.now(), Math.ceil(terminated!.at) + 1));
+							terminatedPerfEnd = Math.max(processStarted, Math.min(performance.now(), terminated!.start + monoToPerf));
 							const sig = status & 127;
 							outcome = {
 								code: sig ? null : status >> 8,
@@ -4135,7 +4139,7 @@ export class LinuxProcessReuseBackend {
 									fd: outputRoute![0] === event.fd ? 1 : 2,
 								})),
 							};
-						const processEnded = performance.now();
+						const processEnded = terminatedPerfEnd ?? performance.now();
 						const observedProcessMs = !domain
 							? (session.task.lease.processDurationMs ?? Math.max(0, processEnded - processStarted))
 							: Math.max(0, processEnded - processStarted);
