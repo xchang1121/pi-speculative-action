@@ -81,8 +81,6 @@ export interface ProvenanceValidationContext {
 	readonly liveSourceIdentity?: (physicalPath: string, stat: BigIntStats) => BigIntStats | undefined;
 	/** Return a proven SHA-256 content digest for an unmodified baseline file (symmetric across ThinkFS and OverlayFS). */
 	readonly baselineDigest?: (physicalPath: string, stat: BigIntStats, logicalPath: string) => Sha256Digest | undefined;
-	/** Record a verified SHA-256 content digest for an unmodified baseline file into its generation cache. */
-	readonly rememberBaselineDigest?: (physicalPath: string, stat: BigIntStats, digest: Sha256Digest) => void;
 	/** Return true when a logical path resolves directly to the unshadowed host filesystem with no sandbox projection. */
 	readonly isDirectHostPath?: (logicalPath: string) => boolean;
 	/** Taints whose semantics the consumer proves equivalent in its execution domain. */
@@ -1047,7 +1045,6 @@ async function validateDependenciesInView(
 									resolvePath: context.resolvePath,
 									liveSourceIdentity: context.liveSourceIdentity,
 									baselineDigest: context.baselineDigest,
-									rememberBaselineDigest: context.rememberBaselineDigest,
 									signal: context.signal,
 									view,
 									onStat,
@@ -1276,7 +1273,6 @@ export async function captureFileDependency(
 		readonly resolvePath?: ProvenanceValidationContext["resolvePath"];
 		readonly liveSourceIdentity?: ProvenanceValidationContext["liveSourceIdentity"];
 		readonly baselineDigest?: ProvenanceValidationContext["baselineDigest"];
-		readonly rememberBaselineDigest?: ProvenanceValidationContext["rememberBaselineDigest"];
 		readonly view?: FilesystemReadView;
 		readonly knownStat?: BigIntStats;
 		readonly onStat?: (physicalPath: string, stat: BigIntStats, follow?: boolean, resolvedPath?: string) => void;
@@ -1314,7 +1310,6 @@ export async function captureFileDependency(
 			contentDigest = `sha256:${content.hash}`;
 			bytesRead = content.shared ? 0 : content.bytesRead;
 			filesRead = content.shared ? 0 : 1;
-			options.rememberBaselineDigest?.(physicalPath, contentStat, contentDigest);
 		}
 		options.onStat?.(physicalPath, contentStat, false);
 		const identityStat = options.liveSourceIdentity?.(physicalPath, contentStat) ?? contentStat;

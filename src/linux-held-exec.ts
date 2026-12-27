@@ -1943,8 +1943,6 @@ export async function inspectHeldExecProcess(
 	descriptorNames?: readonly string[],
 	prefetched?: { readonly cwd?: string; readonly argv?: readonly string[]; readonly statusText?: string },
 ) {
-	const sync = inspectHeldExecProcessSync(pid, executable, requireReplayable, descriptorNames, prefetched);
-	if (sync) return sync;
 	const descriptors = descriptorNames ?? readdirSync(`/proc/${pid}/fd`);
 	const context = await captureProcessContext(pid, descriptors, requireReplayable && !descriptorNames, prefetched?.statusText);
 	return finishInspectHeldExec(pid, executable, context, prefetched);

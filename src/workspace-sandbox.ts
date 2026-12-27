@@ -121,7 +121,6 @@ import {
 	type ThinkfsBaselineGeneration,
 	type ThinkfsCapabilityOptions,
 	type ThinkfsDeltaTracker,
-	type ThinkfsDiffChange,
 	type ThinkfsJournalBaselineIndex,
 	type ThinkfsMount,
 } from "./thinkfs-fuse.ts";
@@ -808,19 +807,19 @@ export class WorkspaceStructureCapture {
 		this.content = undefined;
 	}
 	async capture(
-		observeStat?: WorkspaceStructureCaptureOptions["observeStat"],
+		_observeStat?: WorkspaceStructureCaptureOptions["observeStat"],
 	): Promise<WorkspaceStructureSnapshot> {
-		return (await this.captureVersions(observeStat)).snapshot;
+		return (await this.captureVersions()).snapshot;
 	}
 	/** Each boundary borrows the original entries and content versions; a later capture replaces only changed entries. */
 	captureVersions(
-		observeStat?: WorkspaceStructureCaptureOptions["observeStat"],
+		_observeStat?: WorkspaceStructureCaptureOptions["observeStat"],
 		inputs?: ResourceObjectInputs,
 	): Promise<WorkspaceCapturedVersions> {
 		// Share only requests admitted before the first observation, never an in-progress scan.
-		if (observeStat || inputs || this.options.observeStat || this.options.visitEntry) {
+		if (inputs || this.options.observeStat || this.options.visitEntry) {
 			this.pendingCapture = undefined;
-			return this.captureLane.serialize(() => this.captureVersionsSerialized(observeStat, inputs));
+			return this.captureLane.serialize(() => this.captureVersionsSerialized(inputs));
 		}
 		if (this.pendingCapture) return this.pendingCapture;
 		const pending = this.captureLane.serialize(() => {
@@ -831,7 +830,6 @@ export class WorkspaceStructureCapture {
 		return pending;
 	}
 	private async captureVersionsSerialized(
-		observeStat?: WorkspaceStructureCaptureOptions["observeStat"],
 		inputs?: ResourceObjectInputs,
 	): Promise<WorkspaceCapturedVersions> {
 		const options = this.options;
@@ -845,10 +843,6 @@ export class WorkspaceStructureCapture {
 		const previous = changes ? retained?.entries : undefined;
 		if (retained && objects && !objects.size && !unstable?.size) {
 			this.retained = { ...retained, version: changes!.version };
-			if (observeStat)
-				await mapFilesystem([...retained.entries], async ([relative, { captured }]) =>
-					observeStat(relative, captured.info, true),
-				);
 			return retained;
 		}
 		return withFilesystemReadView(options.view, async (view) => {
@@ -913,7 +907,7 @@ export class WorkspaceStructureCapture {
 						});
 					if (!relative && !captured.info.isDirectory())
 						throw Object.assign(new Error("workspace root is not a directory"), { code: "ENOTDIR" });
-					await (observeStat ?? (!reused ? options.observeStat : undefined))?.(
+					await (!reused ? options.observeStat : undefined)?.(
 						relative,
 						captured.info,
 						previous ? !!reused : undefined,
@@ -1664,10 +1658,6 @@ export interface SandboxWorkspaceContext {
 	readonly liveSourceIdentity?: (stat: BigIntStats) => BigIntStats | undefined;
 	/** Return a proven SHA-256 content digest for an unmodified baseline file (symmetric across ThinkFS and OverlayFS). */
 	readonly baselineDigest?: (physicalPath: string, stat: BigIntStats, logicalPath: string) => Sha256Digest | undefined;
-	/** Record a verified SHA-256 content digest for an unmodified baseline file into its generation cache. */
-	readonly rememberBaselineDigest?: (physicalPath: string, stat: BigIntStats, digest: Sha256Digest) => void;
-	/** True when this workspace reads an immutable frozen baseline (ThinkFS) rather than live host lower files. */
-	readonly hasFrozenBaseline?: boolean;
 	/** Host baseline stats captured when mounting a live lower view, keyed by normalized relative path. */
 	readonly liveOriginal?: ReadonlyMap<string, BigIntStats>;
 	/** Root entry names owned by the isolation substrate and invisible to effect observation. */
@@ -1694,10 +1684,7 @@ export interface SandboxWorkspaceObservation {
 	readonly initialStructure: WorkspaceStructureSnapshot;
 	readonly liveLower?: boolean;
 	readonly liveOriginal?: ReadonlyMap<string, BigIntStats>;
-	readonly thinkfsBaseline?: {
-		readonly generation: ThinkfsBaselineGeneration;
-		readonly cache: ThinkfsBaselineProofCache;
-	};
+	readonly thinkfsGeneration?: ThinkfsBaselineGeneration;
 	readonly metadata?: Awaited<ReturnType<typeof preserveSnapshotMetadata>> | Awaited<ReturnType<typeof preserveLiveOverlayMetadata>>;
 	readonly overlay?: {
 		readonly upperRoot: string;
@@ -1713,135 +1700,12 @@ export interface SandboxWorkspaceObservation {
 	};
 }
 type WorkspaceObservation = SandboxWorkspaceContext & SandboxWorkspaceObservation & {
-	readonly readBase: (resource: string, maxBytes?: number) => Promise<RegularFileState | undefined>;
+	readonly readBase: (
+		resource: string,
+		maxBytes?: number,
+		thinkfsGen?: ThinkfsBaselineGeneration,
+	) => Promise<RegularFileState | undefined>;
 };
-
-interface ThinkfsBaselineProofCache {
-	readonly original: ReadonlyMap<string, BigIntStats>;
-	readonly baselineSnapshot: WorkspaceStructureSnapshot;
-	readonly unlistedEntries: Map<string, Promise<WorkspaceStructureEntry | undefined>>;
-	readonly listedEntries: Map<string, Promise<WorkspaceStructureEntry | undefined>>;
-	readonly resolvedUnlisted: Map<string, WorkspaceStructureEntry | undefined>;
-	readonly resolvedListed: Map<string, WorkspaceStructureEntry | undefined>;
-	readonly fileDigests: Map<string, Promise<Sha256Digest | undefined>>;
-	readonly resolvedDigests: Map<string, Sha256Digest>;
-}
-
-function createThinkfsBaselineProofCache(
-	original: ReadonlyMap<string, BigIntStats>,
-	baselineSnapshot: WorkspaceStructureSnapshot,
-): ThinkfsBaselineProofCache {
-	return {
-		original,
-		baselineSnapshot,
-		unlistedEntries: new Map(),
-		listedEntries: new Map(),
-		resolvedUnlisted: new Map(),
-		resolvedListed: new Map(),
-		fileDigests: new Map(),
-		resolvedDigests: new Map(),
-	};
-}
-
-function inheritThinkfsBaselineProofCache(
-	original: ReadonlyMap<string, BigIntStats>,
-	baselineSnapshot: WorkspaceStructureSnapshot,
-	previous: ThinkfsBaselineProofCache,
-	diffChanges: readonly ThinkfsDiffChange[],
-): ThinkfsBaselineProofCache {
-	const next = createThinkfsBaselineProofCache(original, baselineSnapshot);
-	const changedExact = new Set<string>();
-	const changedAncestors = new Set<string>();
-	for (const change of diffChanges) {
-		const norm = normalizeFrozenBaselinePath(change.path);
-		changedExact.add(norm);
-		let cur = norm;
-		for (;;) {
-			if (changedAncestors.has(cur)) break;
-			changedAncestors.add(cur);
-			if (!cur) break;
-			const sep = cur.lastIndexOf("/");
-			cur = sep >= 0 ? cur.slice(0, sep) : "";
-		}
-	}
-	const isTouched = (norm: string): boolean => {
-		if (!changedExact.size) return false;
-		if (changedAncestors.has(norm)) return true;
-		let cur = norm;
-		while (cur) {
-			const sep = cur.lastIndexOf("/");
-			cur = sep >= 0 ? cur.slice(0, sep) : "";
-			if (changedExact.has(cur)) return true;
-		}
-		return false;
-	};
-	const hostUnchanged = (norm: string): boolean => {
-		const prevStat = previous.original.get(norm);
-		const nextStat = original.get(norm);
-		return Boolean(prevStat && nextStat && sameFilesystemIdentity(prevStat, nextStat));
-	};
-	for (const [norm, digest] of previous.resolvedDigests) {
-		if (isTouched(norm)) continue;
-		next.resolvedDigests.set(norm, digest);
-		next.fileDigests.set(norm, Promise.resolve(digest));
-	}
-	const entryInheritable = (norm: string, entry: WorkspaceStructureEntry | undefined, listed: boolean): boolean => {
-		if (isTouched(norm)) return false;
-		if (!entry) return !original.has(norm);
-		if (!hostUnchanged(norm)) return false;
-		if (entry.kind === "file" && entry.aliases?.length) {
-			for (const alias of entry.aliases) {
-				const relAlias = relativeFilesystemPath(previous.baselineSnapshot.root, alias);
-				if (relAlias === undefined) return false;
-				const normAlias = normalizeFrozenBaselinePath(relAlias);
-				if (isTouched(normAlias) || !hostUnchanged(normAlias)) return false;
-			}
-		}
-		if (listed && entry.kind === "directory") {
-			const prevSnap = previous.baselineSnapshot.entries.get(norm);
-			const nextSnap = baselineSnapshot.entries.get(norm);
-			if (prevSnap?.kind !== "directory" || nextSnap?.kind !== "directory" || prevSnap.entriesDigest !== nextSnap.entriesDigest)
-				return false;
-		}
-		return true;
-	};
-	for (const [norm, entry] of previous.resolvedUnlisted) {
-		if (!entryInheritable(norm, entry, false)) continue;
-		next.resolvedUnlisted.set(norm, entry);
-		next.unlistedEntries.set(norm, Promise.resolve(entry));
-	}
-	for (const [norm, entry] of previous.resolvedListed) {
-		if (!entryInheritable(norm, entry, true)) continue;
-		next.resolvedListed.set(norm, entry);
-		next.listedEntries.set(norm, Promise.resolve(entry));
-	}
-	return next;
-}
-
-const thinkfsSnapshotTouched = new WeakMap<
-	ReadonlyMap<string, WorkspaceStructureEntry>,
-	{ readonly firstTouchedEpoch: ReadonlyMap<string, number>; readonly epoch: number }
->();
-
-function isThinkfsSnapshotTouched(snapshot: WorkspaceStructureSnapshot, resource: string): boolean {
-	const state = thinkfsSnapshotTouched.get(snapshot.entries);
-	if (!state) return false;
-	const touchedAt = state.firstTouchedEpoch.get(resource);
-	return touchedAt !== undefined && touchedAt <= state.epoch;
-}
-
-function sameNonInodeFileMetadata(left: BigIntStats, right: BigIntStats): boolean {
-	return (
-		left.isFile() &&
-		right.isFile() &&
-		left.mode === right.mode &&
-		left.uid === right.uid &&
-		left.gid === right.gid &&
-		left.size === right.size &&
-		left.mtimeNs === right.mtimeNs &&
-		left.ctimeNs === right.ctimeNs
-	);
-}
 
 function normalizeFrozenBaselinePath(resource: string): string {
 	const normalized = resource ? slash(resource) : "";
@@ -1851,200 +1715,41 @@ function normalizeFrozenBaselinePath(resource: string): string {
 	return normalized === "." ? "" : normalized;
 }
 
-function proveThinkfsBaselineEntry(
-	generation: ThinkfsBaselineGeneration,
-	cache: ThinkfsBaselineProofCache,
+function assertNoSnapshotSymlinkAncestor(
+	snapshot: WorkspaceStructureSnapshot,
+	norm: string,
 	resource: string,
-	listed: boolean,
-): Promise<WorkspaceStructureEntry | undefined> {
-	const norm = normalizeFrozenBaselinePath(resource);
-	const existing = listed
-		? cache.listedEntries.get(norm)
-		: (cache.listedEntries.get(norm) ?? cache.unlistedEntries.get(norm));
-	if (existing) return existing;
-	const map = listed ? cache.listedEntries : cache.unlistedEntries;
-	const pending = (async (): Promise<WorkspaceStructureEntry | undefined> => {
-		if (listed) {
-			const priorUnlisted = cache.unlistedEntries.get(norm);
-			if (priorUnlisted) {
-				const resolved = await priorUnlisted;
-				if (!resolved || resolved.kind !== "directory") return resolved;
-			}
+): void {
+	let idx = norm.indexOf("/");
+	while (idx >= 0) {
+		const ancestor = norm.slice(0, idx);
+		const key = path.sep === "/" ? ancestor : ancestor.replaceAll("/", path.sep);
+		if (snapshot.entries.get(key)?.kind === "symlink") {
+			throw new Error(`workspace baseline path traverses symlink: ${resource}`);
 		}
-		if (norm) {
-			const sep = norm.lastIndexOf("/");
-			const parent = sep >= 0 ? norm.slice(0, sep) : "";
-			const parentEntry = await proveThinkfsBaselineEntry(generation, cache, parent, false);
-			if (!parentEntry) return undefined;
-			if (parentEntry.kind === "symlink") {
-				throw new Error(`workspace baseline path traverses symlink: ${resource}`);
-			}
-			if (parentEntry.kind !== "directory") return undefined;
-		}
-		return generation.withFrozenRoot(async (frozen) => {
-			const target = norm ? path.join(frozen.root, norm) : frozen.root;
-			let captured: Awaited<ReturnType<typeof captureFilesystemEntry>>;
-			try {
-				captured = await captureFilesystemEntry(target, listed ? "directory" : undefined);
-			} catch (error) {
-				if (isMissing(error) || hasErrorCode(error, "ENOTDIR")) return undefined;
-				throw error;
-			}
-			if (captured.info.dev !== frozen.dev) {
-				throw new Error(`ThinkFS frozen baseline mount mismatch: ${resource}`);
-			}
-			const stat = captured.info;
-			if (stat.isDirectory()) {
-				const excludes = norm ? [] : speculativeConfig().filesystem.excludes;
-				return listed
-					? captureWorkspaceStructureEntry(captured, excludes)
-					: buildDirectoryStructureEntry(stat, "" as Sha256Digest);
-			}
-			if (stat.isFile()) {
-				const base = buildFileStructureEntry(stat);
-				let entry: Extract<WorkspaceStructureEntry, { kind: "file" }> = { ...base, observed: observedStatFields(stat) };
-				const hostStat = cache.original.get(norm);
-				const synth = cache.baselineSnapshot.entries.get(norm);
-				if (
-					stat.nlink === 1n &&
-					hostStat &&
-					hostStat.nlink > 1n &&
-					stat.ino !== hostStat.ino &&
-					sameNonInodeFileMetadata(stat, hostStat) &&
-					synth?.kind === "file" &&
-					synth.links === Number(hostStat.nlink) &&
-					synth.aliases?.length === synth.links
-				) {
-					let allSiblingsMatch = true;
-					for (const alias of synth.aliases) {
-						const relAlias = relativeFilesystemPath(cache.baselineSnapshot.root, alias);
-						if (!relAlias) {
-							allSiblingsMatch = false;
-							break;
-						}
-						const normAlias = normalizeFrozenBaselinePath(relAlias);
-						const aliasSep = normAlias.lastIndexOf("/");
-						const aliasParent = aliasSep >= 0 ? normAlias.slice(0, aliasSep) : "";
-						const aliasParentEntry = await proveThinkfsBaselineEntry(generation, cache, aliasParent, false);
-						if (aliasParentEntry?.kind !== "directory") {
-							allSiblingsMatch = false;
-							break;
-						}
-						try {
-							const sib = lstatSync(path.join(frozen.root, normAlias), { bigint: true });
-							if (sib.dev !== frozen.dev) {
-								throw new Error(`ThinkFS frozen baseline mount mismatch: ${relAlias}`);
-							}
-							if (!sameNonInodeFileMetadata(sib, hostStat)) {
-								allSiblingsMatch = false;
-								break;
-							}
-						} catch (error) {
-							if (!isMissing(error) && !hasErrorCode(error, "ENOTDIR")) throw error;
-							allSiblingsMatch = false;
-							break;
-						}
-					}
-					if (allSiblingsMatch) {
-						entry = {
-							...entry,
-							links: synth.links,
-							aliases: synth.aliases,
-							metadataDigest: synth.metadataDigest,
-						};
-					}
-				}
-				return entry;
-			}
-			return captureWorkspaceStructureEntry(captured);
-		});
-	})().then(
-		(resolved) => {
-			if (listed) cache.resolvedListed.set(norm, resolved);
-			else cache.resolvedUnlisted.set(norm, resolved);
-			return resolved;
-		},
-		(error) => {
-			if (map.get(norm) === pending) map.delete(norm);
-			throw error;
-		},
-	);
-	map.set(norm, pending);
-	return pending;
+		idx = norm.indexOf("/", idx + 1);
+	}
 }
 
-function proveThinkfsBaselineDigest(
+async function readThinkfsFrozenFile(
 	generation: ThinkfsBaselineGeneration,
-	cache: ThinkfsBaselineProofCache,
-	resource: string,
-): Promise<Sha256Digest | undefined> {
-	const norm = normalizeFrozenBaselinePath(resource);
-	const resolved = cache.resolvedDigests.get(norm);
-	if (resolved !== undefined) return Promise.resolve(resolved);
-	const existing = cache.fileDigests.get(norm);
-	if (existing) return existing;
-	const pending = (async (): Promise<Sha256Digest | undefined> => {
-		const entry = await proveThinkfsBaselineEntry(generation, cache, norm, false);
-		if (!entry || entry.kind !== "file") return undefined;
-		return generation.withFrozenRoot(async (frozen) => {
-			const captured = await captureFileDigest(
-				path.join(frozen.root, norm),
-				speculativeConfig().filesystem.maxTreeBytes,
-				undefined,
-				true,
-			);
-			if (captured.stat.dev !== frozen.dev) {
-				throw new Error(`ThinkFS frozen baseline mount mismatch: ${resource}`);
-			}
-			const digest = `sha256:${captured.hash}` as Sha256Digest;
-			cache.resolvedDigests.set(norm, digest);
-			return digest;
-		});
-	})().catch((error) => {
-		if (cache.fileDigests.get(norm) === pending) cache.fileDigests.delete(norm);
-		throw error;
-	});
-	cache.fileDigests.set(norm, pending);
-	return pending;
-}
-
-async function readThinkfsBaselineFile(
-	generation: ThinkfsBaselineGeneration,
-	cache: ThinkfsBaselineProofCache,
+	snapshot: WorkspaceStructureSnapshot,
 	resource: string,
 	maxBytes: number,
 	contents?: ContentChunkPool,
 ): Promise<RegularFileState | undefined> {
 	const norm = normalizeFrozenBaselinePath(resource);
-	const entry = await proveThinkfsBaselineEntry(generation, cache, norm, false);
-	if (!entry || entry.kind !== "file") return undefined;
+	assertNoSnapshotSymlinkAncestor(snapshot, norm, resource);
+	const key = path.sep === "/" ? norm : norm.replaceAll("/", path.sep);
+	const entry = snapshot.entries.get(key);
+	if (entry?.kind !== "file") return undefined;
 	if (entry.size > maxBytes) throw new Error("workspace input exceeds capture limit");
 	return generation.withFrozenRoot(async (frozen) => {
 		const state = await readRegularState(path.join(frozen.root, norm), maxBytes, undefined, contents);
 		if (state && state.identity?.dev !== frozen.dev) {
 			throw new Error(`ThinkFS frozen baseline mount mismatch: ${resource}`);
 		}
-		// Only authorize a host beforeIdentity when that exact host inode already has a settled digest matching these bytes.
-		const hostStat = cache.original.get(norm);
-		const cachedHost =
-			state?.content && hostStat
-				? cachedCapture(hostStat, path.join(generation.sourceRoot, norm))
-				: undefined;
-		const digest =
-			state?.content && (!cache.fileDigests.has(norm) || cachedHost)
-				? contentDigest(state.content)
-				: undefined;
-		if (digest && !cache.fileDigests.has(norm)) {
-			cache.resolvedDigests.set(norm, digest);
-			cache.fileDigests.set(norm, Promise.resolve(digest));
-		}
-		const settled =
-			cachedHost &&
-			cachedHost.bytesRead === state!.content.byteLength &&
-			`sha256:${cachedHost.hash}` === digest
-				? fileIdentity(hostStat!)
-				: undefined;
-		return state && settled ? { ...state, settled } : state;
+		return state;
 	});
 }
 function workspaceMapping(data: SandboxWorkspaceObservation, stat: FilesystemObservationEvidence) {
@@ -2101,16 +1806,11 @@ function createWorkspaceObservation(
 	inputs?: ResourceObjectInputs,
 ): WorkspaceObservation {
 	let workspace!: WorkspaceObservation;
-	const readBase = async (resource: string, maxBytes: number) => {
-		if (data.thinkfsBaseline) {
-			return readThinkfsBaselineFile(
-				data.thinkfsBaseline.generation,
-				data.thinkfsBaseline.cache,
-				resource,
-				maxBytes,
-				contents,
-			);
-		}
+	const readBase = async (
+		resource: string,
+		maxBytes: number,
+		thinkfsGen: ThinkfsBaselineGeneration | undefined = data.thinkfsGeneration,
+	) => {
 		const file = data.baseline.files.get(resource);
 		if (file) {
 			if (file.content.byteLength > maxBytes) throw new Error("workspace input exceeds capture limit");
@@ -2120,26 +1820,35 @@ function createWorkspaceObservation(
 				identity: file.stat,
 			};
 		}
-		if (!data.liveLower || !data.liveOriginal) return undefined;
-		const expected = data.liveOriginal.get(resource);
-		if (!expected || !expected.isFile()) return undefined;
-		if (expected.size > BigInt(maxBytes)) throw new Error("workspace input exceeds capture limit");
-		const hostPath = path.join(data.sourceRoot, resource);
-		const takenAtMs = Date.now();
-		const state = await readRegularState(hostPath, maxBytes, undefined, contents);
-		if (
-			!state?.identity ||
-			state.identity.dev !== expected.dev ||
-			state.identity.ino !== expected.ino ||
-			state.identity.size !== expected.size ||
-			state.identity.mtimeNs !== expected.mtimeNs ||
-			state.identity.ctimeNs !== expected.ctimeNs
-		)
-			throw new Error("workspace baseline changed during execution");
-		const settled = settledFilesystemStat(state.identity, takenAtMs, hostPath)
-			? fileIdentity(state.identity)
-			: undefined;
-		return settled ? { ...state, settled } : state;
+		const expected = data.liveLower ? data.liveOriginal?.get(resource) : undefined;
+		if (expected) {
+			if (!expected.isFile()) return undefined;
+			if (expected.size > BigInt(maxBytes)) throw new Error("workspace input exceeds capture limit");
+			const hostPath = path.join(data.sourceRoot, resource);
+			const takenAtMs = Date.now();
+			const state = await readRegularState(hostPath, maxBytes, undefined, contents).catch((error) => {
+				if (thinkfsGen) return undefined;
+				throw error;
+			});
+			if (
+				state?.identity &&
+				state.identity.dev === expected.dev &&
+				state.identity.ino === expected.ino &&
+				state.identity.size === expected.size &&
+				state.identity.mtimeNs === expected.mtimeNs &&
+				state.identity.ctimeNs === expected.ctimeNs
+			) {
+				const settled = settledFilesystemStat(state.identity, takenAtMs, hostPath)
+					? fileIdentity(state.identity)
+					: undefined;
+				return settled ? { ...state, settled } : state;
+			}
+			if (!thinkfsGen) throw new Error("workspace baseline changed during execution");
+		}
+		if (thinkfsGen) {
+			return readThinkfsFrozenFile(thinkfsGen, data.initialStructure, resource, maxBytes, contents);
+		}
+		return undefined;
 	};
 	const versions =
 		contents && sharedWalk((resource: string) => readBase(resource, contents.limits.maxLogicalBytes));
@@ -2233,33 +1942,19 @@ function createWorkspaceObservation(
 			}
 		: undefined;
 	const baselineDigest: SandboxWorkspaceContext["baselineDigest"] =
-		data.thinkfsBaseline && liveSourceIdentity
-			? (physicalPath, stat) => {
-					const rel = relativeFilesystemPath(data.sandboxRoot, physicalPath);
-					if (rel === undefined || data.baselineFrontier.has(rel) || !liveSourceIdentity(stat)) return undefined;
-					return data.thinkfsBaseline!.cache.resolvedDigests.get(normalizeFrozenBaselinePath(rel));
-				}
-			: liveSourceIdentity
-				? (_physicalPath, stat, logicalPath) => {
-						const source = liveSourceIdentity(stat);
-						if (!source || Number(source.size) !== Number(stat.size)) return undefined;
-						const cached = cachedCapture(source, logicalPath);
-						return cached ? (`sha256:${cached.hash}` as Sha256Digest) : undefined;
-					}
-				: undefined;
-	const rememberBaselineDigest: SandboxWorkspaceContext["rememberBaselineDigest"] =
-		data.thinkfsBaseline && liveSourceIdentity
-			? (physicalPath, stat, digest) => {
-					const rel = relativeFilesystemPath(data.sandboxRoot, physicalPath);
-					if (rel === undefined || data.baselineFrontier.has(rel) || !liveSourceIdentity(stat)) return;
-					data.thinkfsBaseline!.cache.resolvedDigests.set(normalizeFrozenBaselinePath(rel), digest);
+		liveSourceIdentity && (!data.thinkfsGeneration || data.liveOriginal)
+			? (_physicalPath, stat, logicalPath) => {
+					const source = liveSourceIdentity(stat);
+					if (!source || Number(source.size) !== Number(stat.size)) return undefined;
+					const cached = cachedCapture(source, logicalPath);
+					return cached ? (`sha256:${cached.hash}` as Sha256Digest) : undefined;
 				}
 			: undefined;
 	workspace = {
 		...data,
 		contents,
 		structure,
-		baselineVersion: data.thinkfsBaseline?.generation ?? data.liveOriginal ?? data.overlay?.baseline ?? data.baseline,
+		baselineVersion: data.thinkfsGeneration ?? data.liveOriginal ?? data.overlay?.baseline ?? data.baseline,
 		checkpointModified: () => data.checkpointPaths ?? data.baselineFrontier.keys(),
 		transactions: {
 			begin: async () => {
@@ -2288,13 +1983,16 @@ function createWorkspaceObservation(
 		),
 		liveSourceIdentity,
 		baselineDigest,
-		rememberBaselineDigest,
-		hasFrozenBaseline: Boolean(data.thinkfsBaseline),
 		readBase: async (
 			resource: string,
 			maxBytes = contents?.limits.maxLogicalBytes ?? speculativeConfig().filesystem.maxTreeBytes,
+			thinkfsGen?: ThinkfsBaselineGeneration,
 		) => {
-			const state = await (versions ? versions(resource) : readBase(resource, maxBytes));
+			const state = await (
+				versions && (!thinkfsGen || thinkfsGen === data.thinkfsGeneration)
+					? versions(resource)
+					: readBase(resource, maxBytes, thinkfsGen)
+			);
 			if (state && state.content.byteLength > maxBytes)
 				throw new Error("workspace input exceeds capture limit");
 			if (state && inputs && !isSnapshotExcluded(slash(resource))) {
@@ -2693,7 +2391,6 @@ interface SourceBaselineEntry {
 	baselineCursor?: ResourceVersionToken;
 	readonly pendingWrites: Set<string>;
 	readonly thinkfsGeneration?: ThinkfsBaselineGeneration;
-	readonly thinkfsProofCache?: ThinkfsBaselineProofCache;
 	stagedMount?: BaselineMountTask;
 	readonly pools: readonly ContentChunkPool[];
 	readonly release: () => Promise<void>;
@@ -4771,7 +4468,6 @@ export class WorkspaceSandboxService {
 			readonly liveOverlayCache?: LiveOverlayBaselineCache;
 			readonly baselineCursor?: ResourceVersionToken;
 			readonly thinkfsGeneration?: ThinkfsBaselineGeneration;
-			readonly thinkfsProofCache?: ThinkfsBaselineProofCache;
 			readonly pools: readonly ContentChunkPool[];
 		},
 	): SourceBaselineEntry | undefined {
@@ -4783,15 +4479,10 @@ export class WorkspaceSandboxService {
 		const releases = entry.pools.map((pool) => pool.retain());
 		const priorCached = this.sourceBaselines.get(watchKey);
 		if (priorCached) void priorCached.release().catch(() => {});
-		const { thinkfsProofCache: explicitProofCache, ...rest } = entry;
-		const thinkfsProofCache =
-			explicitProofCache ??
-			(entry.thinkfsGeneration ? createThinkfsBaselineProofCache(entry.original, entry.captured.snapshot) : undefined);
 		const stored: SourceBaselineEntry = {
 			id: ++this.nextBaselineId,
-			...rest,
+			...entry,
 			pendingWrites: new Set(),
-			...(thinkfsProofCache ? { thinkfsProofCache } : {}),
 			release: async () => {
 				await this.invalidateMount(stored);
 				entry.thinkfsGeneration?.release();
@@ -4874,7 +4565,7 @@ export class WorkspaceSandboxService {
 		return Boolean(
 			cached &&
 				(!requireContent || cached.hasContent) &&
-				(driver !== "thinkfs" || (cached.thinkfsGeneration && cached.thinkfsProofCache)) &&
+				(driver !== "thinkfs" || cached.thinkfsGeneration) &&
 				cached.maxTreeBytes === maxTreeBytes &&
 				cached.excludesKey === excludesKey &&
 				cached.pools.every((pool) => !pool.closed),
@@ -4896,24 +4587,6 @@ export class WorkspaceSandboxService {
 			throw error;
 		});
 	}
-	private async resolveThinkfsProofCache(
-		prev: SourceBaselineEntry | undefined,
-		generation: ThinkfsBaselineGeneration,
-		original: ReadonlyMap<string, BigIntStats>,
-		snapshot: WorkspaceStructureSnapshot,
-		signal?: AbortSignal,
-		stillValid?: () => boolean,
-	): Promise<ThinkfsBaselineProofCache | undefined> {
-		if (
-			!prev?.thinkfsGeneration ||
-			!prev.thinkfsProofCache ||
-			(!prev.thinkfsProofCache.resolvedDigests.size && !prev.thinkfsProofCache.resolvedUnlisted.size)
-		)
-			return undefined;
-		const diff = await this.thinkfsManager.diffBaselineGenerations(prev.thinkfsGeneration, generation, signal);
-		if (!diff || (stillValid && !stillValid())) return undefined;
-		return inheritThinkfsBaselineProofCache(original, snapshot, prev.thinkfsProofCache, diff);
-	}
 	private async acquireSourceBaseline(opts: {
 		sourceRoot: string; watchKey: string; driver: WorkspaceSandboxDriver;
 		overlayOpts: Pick<WorkspaceSandboxOptions, "overlayfsBinary" | "fusermountBinary" | "thinkfsBinary" | "thinkfsStoreDir">;
@@ -4931,7 +4604,7 @@ export class WorkspaceSandboxService {
 		} = opts;
 		const isLive = publishMode === "live", refreshSignal = isLive ? undefined : signal, startWriteSeq = this.knownWriteSeq;
 		let baselineCursor: ResourceVersionToken | undefined;
-		let thinkfsGeneration: ThinkfsBaselineGeneration | undefined, thinkfsProofCache: ThinkfsBaselineProofCache | undefined;
+		let thinkfsGeneration: ThinkfsBaselineGeneration | undefined;
 		const intervalChanged = (): boolean => {
 			if (!isLive) return false;
 			if (this.knownWriteSeq !== startWriteSeq) return true;
@@ -4960,7 +4633,6 @@ export class WorkspaceSandboxService {
 			if (driver === "thinkfs") {
 				if (unchangedQuick && cached) {
 					thinkfsGeneration = cached.thinkfsGeneration!.retain();
-					thinkfsProofCache = cached.thinkfsProofCache!;
 				} else {
 					thinkfsGeneration = await this.thinkfsManager.syncBaseline(sourceRoot, overlayOpts, signal);
 					signal?.throwIfAborted();
@@ -5040,13 +4712,6 @@ export class WorkspaceSandboxService {
 			}
 			if (isLive && (intervalChanged() || this.sourceBaselines.get(watchKey) !== cached)) return { kind: "retry" as const };
 			original ??= this.originalStatsMap(captured);
-			if (thinkfsGeneration && !thinkfsProofCache) {
-				const inherited = await this.resolveThinkfsProofCache(
-					cached, thinkfsGeneration, original, captured.snapshot, refreshSignal,
-					isLive ? () => !intervalChanged() && this.sourceBaselines.get(watchKey) === cached : undefined,
-				);
-				thinkfsProofCache = inherited ?? (isLive ? undefined : createThinkfsBaselineProofCache(original, captured.snapshot));
-			}
 			const canStoreContent =
 				publishMode === "content" && canPublishContent?.() && versions && baselinePools &&
 				(!this.sourceBaselines.get(watchKey) || this.sourceBaselines.get(watchKey) === cached) &&
@@ -5057,14 +4722,14 @@ export class WorkspaceSandboxService {
 				activeBaseline = this.storeSourceBaseline(watchKey, {
 					capturedAtMs, maxTreeBytes: configured.maxTreeBytes, excludesKey, hasContent: !isLive,
 					captured, original, baselineCursor, pools: isLive ? [] : baselinePools!,
-					...(isLive ? { liveOverlayCache, thinkfsGeneration, ...(thinkfsProofCache ? { thinkfsProofCache } : {}) } : {}),
+					...(isLive ? { liveOverlayCache, thinkfsGeneration } : {}),
 				});
 				baselineCursor = undefined;
 				if (isLive) thinkfsGeneration = undefined;
 			}
 			const ownedGen = thinkfsGeneration;
 			thinkfsGeneration = undefined;
-			return { kind: "ok" as const, captured, original, thinkfsGeneration: ownedGen, thinkfsProofCache, activeBaseline };
+			return { kind: "ok" as const, captured, original, thinkfsGeneration: ownedGen, activeBaseline };
 		} finally {
 			thinkfsGeneration?.release();
 			if (baselineCursor) await Promise.resolve(baselineCursor.release()).catch(() => {});
@@ -5092,7 +4757,7 @@ export class WorkspaceSandboxService {
 						return undefined;
 					const currentCached = this.sourceBaselines.get(watchKey);
 					const canReuseHost = this.matchesSourceBaseline(currentCached, configured.maxTreeBytes, excludesKey, "overlayfs");
-					const canReuseDriver = canReuseHost && (driver !== "thinkfs" || Boolean(currentCached!.thinkfsGeneration && currentCached!.thinkfsProofCache));
+					const canReuseDriver = canReuseHost && (driver !== "thinkfs" || Boolean(currentCached!.thinkfsGeneration));
 					const retry = async () => attempt < maxAttempts && (await waitForForegroundIdle(this.disposing.signal).catch(() => {}), true);
 					try {
 						const res = await this.acquireSourceBaseline({
@@ -5735,7 +5400,6 @@ export class WorkspaceSandboxService {
 			let original: ReadonlyMap<string, BigIntStats> | undefined;
 			let sharedView: FilesystemReadView | undefined;
 			let thinkfsGeneration: ThinkfsBaselineGeneration | undefined;
-			let thinkfsProofCache: ThinkfsBaselineProofCache | undefined;
 			let activeBaseline: SourceBaselineEntry | undefined;
 			let branchCursor: ResourceVersionToken | undefined;
 			let readyLive: Awaited<ReturnType<WorkspaceSandboxService["finalizeLiveOverlay"]>> | undefined;
@@ -5810,7 +5474,6 @@ export class WorkspaceSandboxService {
 							captured = candidateBaseline.captured;
 							original = candidateBaseline.original;
 							thinkfsGeneration = gen;
-							thinkfsProofCache = candidateBaseline.thinkfsProofCache;
 							branchCursor = clonedCursor;
 							break;
 						}
@@ -5834,7 +5497,6 @@ export class WorkspaceSandboxService {
 					captured = res.captured;
 					original = res.original;
 					thinkfsGeneration = res.thinkfsGeneration;
-					thinkfsProofCache = res.thinkfsProofCache;
 				}
 			} else {
 				const captureContent = !live && driver !== "thinkfs";
@@ -5865,7 +5527,6 @@ export class WorkspaceSandboxService {
 				captured = res.captured;
 				original = res.original;
 				thinkfsGeneration = res.thinkfsGeneration;
-				thinkfsProofCache = res.thinkfsProofCache;
 				activeBaseline = res.activeBaseline;
 				if (activeBaseline?.baselineCursor) {
 					branchCursor = versions.cloneObservationCursor(activeBaseline.baselineCursor);
@@ -5962,10 +5623,8 @@ export class WorkspaceSandboxService {
 				metadata,
 				initialStructure,
 				liveLower: !!live,
-				...(live ? { liveOriginal: original } : {}),
-				...(overlay?.driver === "thinkfs" && thinkfsGeneration && thinkfsProofCache
-					? { thinkfsBaseline: { generation: thinkfsGeneration, cache: thinkfsProofCache } }
-					: {}),
+				...(live && (!thinkfsGeneration || activeBaseline) ? { liveOriginal: original } : {}),
+				...(overlay?.driver === "thinkfs" && thinkfsGeneration ? { thinkfsGeneration } : {}),
 				...(overlay
 					? {
 							overlay: {
@@ -8229,28 +7888,20 @@ async function createWorkspaceTransactionDriver(
 		);
 		return readFiles;
 	};
-	const isUntouchedThinkfsBaseline = (snapshot: WorkspaceStructureSnapshot | undefined, resource: string): boolean =>
-		Boolean(
-			workspace.thinkfsBaseline &&
-				snapshot &&
-				!workspace.baselineFrontier.has(resource) &&
-				!isThinkfsSnapshotTouched(snapshot, resource),
-		);
 	const readVersion = async (
 		original: WorkspaceContentSnapshot,
 		resource: string,
 		current = false,
 		pinIn?: Set<string>,
 		fenced = false,
+		thinkfsGen?: ThinkfsBaselineGeneration,
 	): Promise<RegularFileState | undefined> => {
-		if (!current && !original.files.has(resource) && isUntouchedThinkfsBaseline(original.snapshot, resource))
-			return workspace.readBase(resource);
 		const entry = original.snapshot.entries.get(resource);
 		if (entry?.kind !== "file") return;
 		if (!original.files.has(resource))
 			return workspace.baselineFrontier.has(resource)
 				? workspace.baselineFrontier.get(resource)
-				: workspace.readBase(resource);
+				: workspace.readBase(resource, undefined, thinkfsGen);
 		const file = original.files.get(resource);
 		const toState = (captured: FileContentVersion): RegularFileState => ({
 			content: captured.content,
@@ -8291,7 +7942,6 @@ async function createWorkspaceTransactionDriver(
 	const initialFenced = versions.snapshot.complete && !!clock && clock.identity.ctimeMs > initialBoundary;
 	let fencedMode: "none" | "lazy" | "eager" = initialFenced ? "eager" : "none";
 	let disposed = false;
-	const overlayDev = workspace.overlay ? BigInt(workspace.overlay.device) : undefined;
 	const trimRoot = (root: string) => (root.length > 1 && root.endsWith("/") ? root.slice(0, -1) : root);
 	const sandboxNorm = trimRoot(slash(workspace.sandboxRoot));
 	const sourceNorm = trimRoot(slash(workspace.sourceRoot));
@@ -8348,31 +7998,24 @@ async function createWorkspaceTransactionDriver(
 			if (racing.includes(resource)) throw new Error("workspace transaction input is unavailable");
 			return { kind: "deferred" as const, entry };
 		};
-		const inputEntry = async (resource: string, options?: { readonly listed?: boolean }): Promise<WorkspaceStructureEntry | undefined> => {
+		const inputEntry = async (resource: string): Promise<WorkspaceStructureEntry | undefined> => {
 			assertAvailable();
-			if (isUntouchedThinkfsBaseline(snapshot, resource)) {
-				const proven = await proveThinkfsBaselineEntry(
-					detachedThinkfs ?? workspace.thinkfsBaseline!.generation,
-					workspace.thinkfsBaseline!.cache,
-					resource,
-					Boolean(options?.listed),
-				);
-				return proven && overlayDev !== undefined && "observed" in proven && proven.observed
-					? { ...proven, observed: { ...proven.observed, dev: overlayDev } }
-					: proven;
+			if (workspace.thinkfsGeneration) {
+				const norm = normalizeFrozenBaselinePath(resource);
+				assertNoSnapshotSymlinkAncestor(snapshot, norm, resource);
+				return snapshot.entries.get(path.sep === "/" ? norm : norm.replaceAll("/", path.sep));
 			}
 			return snapshot.entries.get(resource);
 		};
 		const inputDigest = async (resource: string): Promise<Sha256Digest | undefined> => {
 			assertAvailable();
-			if (isUntouchedThinkfsBaseline(snapshot, resource)) {
-				return proveThinkfsBaselineDigest(
-					detachedThinkfs ?? workspace.thinkfsBaseline!.generation,
-					workspace.thinkfsBaseline!.cache,
-					resource,
-				);
+			let key = resource;
+			if (workspace.thinkfsGeneration) {
+				const norm = normalizeFrozenBaselinePath(resource);
+				assertNoSnapshotSymlinkAncestor(snapshot, norm, resource);
+				key = path.sep === "/" ? norm : norm.replaceAll("/", path.sep);
 			}
-			const ref = resolveTransactionFile(resource);
+			const ref = resolveTransactionFile(key);
 			if (!ref) return undefined;
 			const { entry } = ref;
 			if (ref.kind === "captured" && ref.file.content.byteLength === entry.size) return digestOf(ref.file.content);
@@ -8382,14 +8025,17 @@ async function createWorkspaceTransactionDriver(
 			if (cachedDigest) return cachedDigest;
 			if (ref.kind === "deferred") {
 				if (disposed) return undefined;
-				return captureDeferredDigest(resource, entry, fenced, pinIn);
+				return captureDeferredDigest(key, entry, fenced, pinIn);
 			}
-			const expected = workspace.liveLower && !workspace.baselineFrontier.has(resource) ? workspace.liveOriginal?.get(resource) : undefined;
+			const expected = workspace.liveLower && !workspace.baselineFrontier.has(key) ? workspace.liveOriginal?.get(key) : undefined;
 			if (expected?.isFile() && Number(expected.size) === entry.size) {
-				const cached = cachedCapture(expected, path.join(workspace.sourceRoot, resource));
+				const hostPath = path.join(workspace.sourceRoot, key);
+				const cached = cachedCapture(expected, hostPath);
 				if (cached) return `sha256:${cached.hash}`;
+				const captured = await captureFileDigest(hostPath, speculativeConfig().filesystem.maxTreeBytes, undefined, true).catch(() => undefined);
+				if (captured && sameFilesystemIdentity(captured.stat, expected)) return `sha256:${captured.hash}`;
 			}
-			const content = (await readVersion(cpVersions, resource, false, pinIn, fenced))?.content;
+			const content = (await readVersion(cpVersions, key, false, pinIn, fenced, detachedThinkfs))?.content;
 			return content && content.byteLength === entry.size ? digestOf(content) : undefined;
 		};
 		const materialized = workspace.baseline.files.size ? (relative: string) => {
@@ -8459,15 +8105,17 @@ async function createWorkspaceTransactionDriver(
 							throw new Error("workspace transaction input is unavailable");
 						if (!isSafeCount(maxBytes)) throw new Error("workspace transaction input budget is invalid");
 						const cp = capture.initial;
+						let key = resource;
+						if (workspace.thinkfsGeneration) {
+							const norm = normalizeFrozenBaselinePath(resource);
+							assertNoSnapshotSymlinkAncestor(cp.snapshot, norm, resource);
+							key = path.sep === "/" ? norm : norm.replaceAll("/", path.sep);
+						}
 						let content: ContentVersion | undefined;
-						if (isUntouchedThinkfsBaseline(cp.snapshot, resource)) {
-							content = (await workspace.readBase(resource, maxBytes))?.content;
-						} else {
-							const entry = cp.snapshot.entries.get(resource);
-							if (entry?.kind === "file") {
-								if (entry.size > maxBytes) throw new Error("workspace transaction input exceeds capture limit");
-								content = (await readVersion(cp.versions, resource, false, capture.sessionPins, cp.fenced))?.content;
-							}
+						const entry = cp.snapshot.entries.get(key);
+						if (entry?.kind === "file") {
+							if (entry.size > maxBytes) throw new Error("workspace transaction input exceeds capture limit");
+							content = (await readVersion(cp.versions, key, false, capture.sessionPins, cp.fenced))?.content;
 						}
 						if (content && content.byteLength > maxBytes) throw new Error("workspace transaction input exceeds capture limit");
 						return content && readContent(content, 0, content.byteLength);
@@ -9143,7 +8791,7 @@ async function createWorkspaceTransactionDriver(
 			if (seen.has(rel)) return;
 			seen.add(rel);
 			const entry = cp.snapshot.entries.get(rel);
-			if (entry?.kind !== "file" || isUntouchedThinkfsBaseline(cp.snapshot, rel)) return;
+			if (entry?.kind !== "file") return;
 			if (!cp.versions.files.has(rel) || cp.versions.files.get(rel)) return;
 			if (cp.racing.includes(rel)) return;
 			const existing = records.get(entry.changeDigest);
@@ -9187,7 +8835,7 @@ async function createWorkspaceTransactionDriver(
 				signal,
 			);
 		}
-		const thinkfsLease = workspace.thinkfsBaseline?.generation.retain();
+		const thinkfsLease = workspace.thinkfsGeneration?.retain();
 		const poolLease = workspace.contents?.retain();
 		let released = false;
 		const detachedBefore = createVersionView(
@@ -9559,7 +9207,6 @@ async function refreshTouchedSiblingAliases(
 	entries: LayeredMap<string, WorkspaceStructureEntry>,
 	refresh: ReadonlySet<string>,
 	touchedObjects: ReadonlySet<string>,
-	onTouched?: (resource: string) => void,
 ): Promise<void> {
 	if (touchedObjects.size === 0) return;
 	// POSIX link()/unlink() updates st_nlink/st_ctime on all hardlink aliases sharing dev:ino even when diff only names one path.
@@ -9571,7 +9218,6 @@ async function refreshTouchedSiblingAliases(
 	if (siblingAliases.length === 0) return;
 	await mapFilesystem(siblingAliases, async (resource) => {
 		const { entry } = await captureSandboxResource(sandboxRoot, resource);
-		onTouched?.(resource);
 		if (entry) entries.set(resource, entry);
 		else entries.delete(resource);
 	});
@@ -9694,7 +9340,6 @@ function projectIncrementalOverlayStructure(
 					readonly snapshot: WorkspaceStructureSnapshot;
 					readonly listings: ReadonlyMap<string, ReadonlySet<string>>;
 					readonly hasDeletions: boolean;
-					readonly newlyTouched: ReadonlySet<string>;
 				}) => void;
 		  }
 	>,
@@ -9708,10 +9353,8 @@ function projectIncrementalOverlayStructure(
 		const listings = LayeredMap.fork(startListings);
 		const aliases = createAliasImpactTracker();
 		const removedDirs = new Set<string>();
-		const newlyTouched = new Set<string>();
 		let anyDirDeleted = false;
 		await mapFilesystem([...refresh], async (resource) => {
-			newlyTouched.add(resource);
 			const prior = entries.get(resource);
 			const prevListing = (priorListings ?? listings).get(resource);
 			const reused = reuseEntry?.(resource);
@@ -9746,7 +9389,6 @@ function projectIncrementalOverlayStructure(
 							if (!fullPrune) {
 								const childPath = resource ? path.join(resource, prevName) : prevName;
 								assertLowerHardlinkPreserved(preserveHardlinks, childPath, baseline.entries.get(childPath));
-								newlyTouched.add(childPath);
 								const childEntry = entries.get(childPath);
 								if (childEntry?.kind === "directory") removedDirs.add(childPath);
 								else if (childEntry) {
@@ -9773,14 +9415,13 @@ function projectIncrementalOverlayStructure(
 				entries, listings, baseline, preserveHardlinks, aliases.record,
 				fullPrune ? undefined : [...removedDirs].map((dir) => (dir ? `${dir}${path.sep}` : "")),
 				(name) => {
-					newlyTouched.add(name);
 					listings.delete(name);
 				},
 			);
 		}
-		await refreshTouchedSiblingAliases(sandboxRoot, entries, refresh, aliases.touchedObjects, (name) => newlyTouched.add(name));
+		await refreshTouchedSiblingAliases(sandboxRoot, entries, refresh, aliases.touchedObjects);
 		const snapshot = finalizeStructureSnapshot(sandboxRoot, entries, base.complete, aliases.affected, allowExternalLinks);
-		onComplete({ snapshot, listings: listings.compact(), hasDeletions, newlyTouched });
+		onComplete({ snapshot, listings: listings.compact(), hasDeletions });
 		return snapshot;
 	};
 }
@@ -9864,8 +9505,6 @@ function createThinkfsStructureCapture(
 	allowExternalLinks = false,
 ) {
 	const tracker = createDeltaTracker();
-	let epoch = 0;
-	const firstTouchedEpoch = new Map<string, number>();
 	let previous: { readonly snapshot: WorkspaceStructureSnapshot; readonly listings: ReadonlyMap<string, ReadonlySet<string>> } | undefined;
 	return projectIncrementalOverlayStructure(sandboxRoot, { baseline, device, preserveHardlinks }, allowExternalLinks, async ({ baselineSameDevice, getProjectedBase }) => {
 		const batch = await tracker.poll(getBaselineIndex?.(), versions);
@@ -9902,10 +9541,7 @@ function createThinkfsStructureCapture(
 			refresh,
 			fullPrune: isFull,
 			hasDeletionsHint: isFull || Boolean(!isFull && delta.hasDeletions),
-			onComplete: ({ snapshot, listings, newlyTouched }) => {
-				const nextEpoch = ++epoch;
-				for (const name of newlyTouched) if (!firstTouchedEpoch.has(name)) firstTouchedEpoch.set(name, nextEpoch);
-				thinkfsSnapshotTouched.set(snapshot.entries, { firstTouchedEpoch, epoch: nextEpoch });
+			onComplete: ({ snapshot, listings }) => {
 				previous = { snapshot, listings };
 				batch.commit();
 			},
