@@ -613,6 +613,7 @@ function createThinkfsBranchDeltaTracker(input: {
 			}
 
 			let backingError = false;
+			const newlyMaterialized = new Set<number>();
 			if (newlyTouchedInos.size > 0) {
 				await Promise.all(
 					[...newlyTouchedInos].map(async (tfsIno) => {
@@ -629,6 +630,7 @@ function createThinkfsBranchDeltaTracker(input: {
 								stamp: thinkfsDataFileStamp(st),
 							};
 							stagedMat.set(tfsIno, tracked);
+							newlyMaterialized.add(tfsIno);
 						} catch (error) {
 							if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") backingError = true;
 						}
@@ -699,9 +701,10 @@ function createThinkfsBranchDeltaTracker(input: {
 				const verified = versions.changes(snapVersion, query);
 				return verified && verified.objects.size === 0 && verified.unstable.size === 0 ? verified.version : undefined;
 			};
-			if (kernelChangedObjects !== undefined && kernelUnstableObjects!.size === 0) {
+			if (kernelChangedObjects !== undefined && kernelUnstableObjects!.size === 0 && newlyMaterialized.size === 0) {
 				nextLastVersion = snapVersion;
-			} else if (kernelChangedObjects !== undefined && kernelUnstableObjects!.size > 0) {
+			} else if (kernelChangedObjects !== undefined && (kernelUnstableObjects!.size > 0 || newlyMaterialized.size > 0)) {
+				for (const tfsIno of newlyMaterialized) nextPendingUnstable.add(tfsIno);
 				const recovered = verifyQuiescent(nextPendingUnstable);
 				if (recovered !== undefined) {
 					nextLastVersion = recovered;
@@ -715,8 +718,9 @@ function createThinkfsBranchDeltaTracker(input: {
 				if (recovered !== undefined) {
 					nextLastVersion = recovered;
 					nextPendingUnstable.clear();
-				} else if (!initialized) {
-					nextLastVersion = snapVersion;
+				} else {
+					for (const tfsIno of allInos) nextPendingUnstable.add(tfsIno);
+					if (!initialized) nextLastVersion = snapVersion;
 				}
 			}
 			const commit = () => {
