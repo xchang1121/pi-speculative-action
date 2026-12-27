@@ -304,7 +304,7 @@ function thinkfsDataFileStamp(st: BigIntStats): string {
  * byte offset and checking materialized `shared/data/i-<ino>` backing files via kernel eBPF VFS
  * versions (covering both changed and unstable objects) or targeted `lstat` fallback.
  */
-export function createThinkfsBranchDeltaTracker(input: {
+function createThinkfsBranchDeltaTracker(input: {
 	readonly journalPath: string;
 	readonly dataDir: string;
 	readonly loadHostInodes: () => Promise<BigUint64Array | undefined>;
@@ -613,7 +613,6 @@ export function createThinkfsBranchDeltaTracker(input: {
 			}
 
 			let backingError = false;
-			const newlyMaterialized = new Set<number>();
 			if (newlyTouchedInos.size > 0) {
 				await Promise.all(
 					[...newlyTouchedInos].map(async (tfsIno) => {
@@ -630,7 +629,6 @@ export function createThinkfsBranchDeltaTracker(input: {
 								stamp: thinkfsDataFileStamp(st),
 							};
 							stagedMat.set(tfsIno, tracked);
-							newlyMaterialized.add(tfsIno);
 						} catch (error) {
 							if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") backingError = true;
 						}
@@ -685,13 +683,9 @@ export function createThinkfsBranchDeltaTracker(input: {
 			if (backingError) return fallbackToCli();
 
 			// Recoverable cursor policy:
-			// 1. Clean zero-unstable, zero-newly-materialized changes -> advance cursor to snapVersion.
-			// 2. Unstable or newly materialized objects -> verify quiescence across [snapVersion, now] on the
-			//    unverified subset. Because other materialized inodes were only checked up to snapVersion,
-			//    a quiet subset advances at most to snapVersion (never `recovered`); otherwise retain
-			//    lastVersion and keep newly materialized inodes pending so the next poll re-stats them.
-			// 3. Full backing scan or initial build -> verify zero writes on all tracked inodes across
-			//    [snapVersion, now] before advancing to recovered.
+			// 1. Clean zero-unstable changes -> advance cursor to snapVersion & clear pendingUnstable.
+			// 2. Transient unstable objects -> verify quiescence across [snapVersion, now] or retain last proven cursor.
+			// 3. Full backing scan or initial build -> verify zero writes across [snapVersion, now] before advancing.
 			let nextLastVersion: bigint | undefined;
 			const verifyQuiescent = (inos: Iterable<number>): bigint | undefined => {
 				if (!versions || snapVersion === undefined) return undefined;
@@ -705,18 +699,15 @@ export function createThinkfsBranchDeltaTracker(input: {
 				const verified = versions.changes(snapVersion, query);
 				return verified && verified.objects.size === 0 && verified.unstable.size === 0 ? verified.version : undefined;
 			};
-			if (kernelChangedObjects !== undefined) {
-				if (kernelUnstableObjects!.size === 0 && newlyMaterialized.size === 0) {
-					nextLastVersion = snapVersion;
+			if (kernelChangedObjects !== undefined && kernelUnstableObjects!.size === 0) {
+				nextLastVersion = snapVersion;
+			} else if (kernelChangedObjects !== undefined && kernelUnstableObjects!.size > 0) {
+				const recovered = verifyQuiescent(nextPendingUnstable);
+				if (recovered !== undefined) {
+					nextLastVersion = recovered;
+					nextPendingUnstable.clear();
 				} else {
-					const unverified = new Set<number>([...nextPendingUnstable, ...newlyMaterialized]);
-					if (verifyQuiescent(unverified) !== undefined) {
-						nextLastVersion = snapVersion;
-						nextPendingUnstable.clear();
-					} else {
-						for (const tfsIno of newlyMaterialized) nextPendingUnstable.add(tfsIno);
-						nextLastVersion = lastVersion;
-					}
+					nextLastVersion = lastVersion;
 				}
 			} else if (versions && snapVersion !== undefined && (!initialized || didFullBackingScan)) {
 				const allInos = new Set<number>([...materialized.keys(), ...stagedMat.keys()]);
@@ -724,6 +715,8 @@ export function createThinkfsBranchDeltaTracker(input: {
 				if (recovered !== undefined) {
 					nextLastVersion = recovered;
 					nextPendingUnstable.clear();
+				} else if (!initialized) {
+					nextLastVersion = snapVersion;
 				}
 			}
 			const commit = () => {
@@ -1047,12 +1040,6 @@ export class ThinkfsStoreManager {
 	private maybeDestroyGeneration(store: ManagedThinkfsStore, gen: ManagedThinkfsGeneration): void {
 		if (gen.refs > 0 || gen.activeReaders > 0 || gen.destroying) return;
 		gen.destroying = true;
-		if (gen.pinnedRootFd !== undefined) {
-			try {
-				closeSync(gen.pinnedRootFd);
-			} catch {}
-			gen.pinnedRootFd = undefined;
-		}
 		store.generations.delete(gen.branchId);
 		void gen.close().catch(() => {});
 	}
@@ -1141,6 +1128,12 @@ export class ThinkfsStoreManager {
 			return await op({ root: gen.treeRoot, dev: gen.frozenDev, fd: gen.pinnedRootFd });
 		} finally {
 			gen.activeReaders = Math.max(0, gen.activeReaders - 1);
+			if (gen.activeReaders === 0 && gen.pinnedRootFd !== undefined) {
+				try {
+					closeSync(gen.pinnedRootFd);
+				} catch {}
+				gen.pinnedRootFd = undefined;
+			}
 			this.maybeDestroyGeneration(store, gen);
 		}
 	}
@@ -1197,6 +1190,50 @@ export class ThinkfsStoreManager {
 			store.generations.set(gen.branchId, gen);
 			return this.createGenerationHandle(store, gen);
 		});
+	}
+
+	async diffBaselineGenerations(
+		previous: ThinkfsBaselineGeneration,
+		current: ThinkfsBaselineGeneration,
+		signal?: AbortSignal,
+	): Promise<readonly ThinkfsDiffChange[] | undefined> {
+		if (previous.storeRoot !== current.storeRoot || previous.sourceRoot !== current.sourceRoot) return undefined;
+		if (previous.branchId === current.branchId) return [];
+		let prevHandle: ThinkfsBaselineGeneration | undefined;
+		let currHandle: ThinkfsBaselineGeneration | undefined;
+		try {
+			prevHandle = previous.retain();
+			currHandle = current.retain();
+			const store = await this.getStore(current.sourceRoot, {});
+			const prevGen = store.generations.get(previous.branchId);
+			const currGen = store.generations.get(current.branchId);
+			if (!prevGen || !currGen || prevGen.destroying || currGen.destroying) return undefined;
+			const res = await execThinkfsJson<{
+				readonly comparisons?: ReadonlyArray<{
+					readonly changes?: ReadonlyArray<{ readonly kind?: string; readonly path?: { readonly utf8?: string } }>;
+				}>;
+			}>(
+				store.binary,
+				thinkfsStoreArgs(store, "diff", "--stat", `${previous.branchName}@0`, `${current.branchName}@0`),
+				"diff baseline",
+				undefined,
+				signal,
+			);
+			const changes = res.comparisons?.[0]?.changes;
+			if (!Array.isArray(changes)) return undefined;
+			const out: ThinkfsDiffChange[] = [];
+			for (const entry of changes) {
+				const utf8 = entry.path?.utf8;
+				if (!utf8 || !entry.kind) return undefined;
+				out.push({ kind: entry.kind, path: utf8 });
+			}
+			return out;
+		} catch {
+			return undefined;
+		} finally {
+			currHandle?.release();
+			prevHandle?.release();
+		}
 	}
 
 	async mountBranch(input: {
@@ -1282,14 +1319,6 @@ export class ThinkfsStoreManager {
 				const store = await storePromise.catch(() => undefined);
 				if (!store) return;
 				await store.lifetime.dispose();
-				for (const gen of store.generations.values()) {
-					if (gen.pinnedRootFd !== undefined) {
-						try {
-							closeSync(gen.pinnedRootFd);
-						} catch {}
-						gen.pinnedRootFd = undefined;
-					}
-				}
 				store.generations.clear();
 				await execThinkfsText(store.binary, [
 					"--store",
