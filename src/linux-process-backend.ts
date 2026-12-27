@@ -266,7 +266,6 @@ import {
 	sandboxWorkspaceChanges,
 	snapshotDependency,
 	WorkspaceSandboxService,
-	WorkspaceStructureCapture,
 } from "./workspace-sandbox.ts";
 
 export { imageInterpreter };
@@ -418,7 +417,6 @@ interface LivePrivateOverlay {
 	readonly kind: "private";
 	readonly mountPath: string;
 	readonly upperDir: string;
-	readonly structure: WorkspaceStructureCapture;
 	readonly aliases?: readonly string[];
 	initialUpperStat?: BigIntStats;
 }
@@ -972,25 +970,6 @@ function processInputView(session: ActiveSession, trace: TraceTail) {
 		},
 	};
 }
-type PrivateLayerCapture = Awaited<ReturnType<WorkspaceStructureCapture["captureVersions"]>>;
-function emptyPrivateLayer(upperDir: string, info: BigIntStats, complete: boolean): PrivateLayerCapture {
-	const captured = { info, link: undefined, entries: [], computation: new TimelineInterval(0, 0) };
-	const entry = captureWorkspaceStructureEntry(captured, []);
-	const snapshot = workspaceStructureSnapshot(upperDir, new Map([["", entry]]), complete, false);
-	return {
-		snapshot,
-		entries: new Map([["", { captured, entry }]]),
-		files: new Map(),
-		capturedBytes: 0,
-		...(complete ? {} : { covers: () => false }),
-	};
-}
-interface PrivateView {
-	readonly startedAt: number;
-	readonly mounts: readonly SessionMountLayer[];
-	readonly versions: PrivateLayerCapture | undefined;
-	readonly overlayVersions: ReadonlyMap<LivePrivateOverlay, PrivateLayerCapture | undefined>;
-}
 /** Session-level private overlay interval reference: replaces per-child directory-walk pre-snapshots. */
 interface PrivateInterval {
 	readonly startedAt: number;
@@ -1203,55 +1182,6 @@ async function snapshotPrivateExit(
 		...(allUppersEmpty ? {} : { upperTrees }), changedMountRoots, hasForeignExternal, foreignPrivateWrites,
 	};
 }
-async function capturePrivateState(session: ActiveSession, targets?: ReadonlySet<string>): Promise<PrivateView> {
-	const { mounts, privateStructure, privateUpper } = session;
-	const startedAt = Date.now();
-	const layers = new Set<LivePrivateOverlay>();
-	let needsRootPrivate = !targets;
-	if (targets) {
-		for (const target of targets) {
-			const live = resolvePrivateOverlay(mounts, target);
-			if (live) layers.add(live.overlay);
-			else needsRootPrivate = true;
-		}
-	} else {
-		for (const layer of mounts) if (layer.kind === "private") layers.add(layer);
-	}
-	const captures = new Map<WorkspaceStructureCapture, Promise<PrivateLayerCapture>>();
-	const captureFor = (structure: WorkspaceStructureCapture) => {
-		let pending = captures.get(structure);
-		if (!pending) captures.set(structure, (pending = structure.captureVersions()));
-		return pending;
-	};
-	const rootCapture = needsRootPrivate
-		? captureFor(privateStructure)
-		: Promise.resolve(emptyPrivateLayer(privateUpper, lstatSync(privateUpper, { bigint: true }), false));
-	const [versions, ...entries] = await Promise.all([
-		rootCapture,
-		...Array.from(layers, async (layer) => [layer, await captureFor(layer.structure)] as const),
-	] as const);
-	return { startedAt, mounts, versions, overlayVersions: new Map(entries) };
-}
-const isOverlayWhiteout = (entry: { readonly captured: { readonly info: BigIntStats } } | undefined) =>
-	Boolean(entry && isWhiteoutStat(entry.captured.info));
-const privateSource = (before: PrivateView | undefined, target: string) => {
-	const live = resolvePrivateOverlay(before?.mounts, target);
-	const captured = live ? before!.overlayVersions.get(live.overlay) : before?.versions;
-	const relative = live?.relative ?? target.slice(1);
-	const unmaterialized = Boolean(before) && captured === undefined;
-	const covered = captured?.snapshot.complete || captured?.covers?.(relative);
-	const raw = captured?.entries.get(relative);
-	const entry = isOverlayWhiteout(raw) ? undefined : raw;
-	const file = covered && entry?.captured.info.isFile() ? captured?.files.get(relative) : undefined;
-	return { captured, relative, unmaterialized, covered, entry, file };
-};
-const privateDeleted = ({ captured, relative }: ReturnType<typeof privateSource>) => {
-	for (let key = relative; key && key !== "."; key = path.dirname(key)) {
-		const entry = captured?.entries.get(key);
-		if (entry) return isOverlayWhiteout(entry);
-	}
-	return false;
-};
 interface SpawnOutcome {
 	readonly code: number | null;
 	readonly signal: NodeJS.Signals | null;
@@ -2960,26 +2890,9 @@ export class LinuxProcessReuseBackend {
 		await mkdir(upper, { recursive: true });
 		// Match host root's permission bits on the private upper staging root to avoid permission drift.
 		await chmod(upper, Number(hostRoot.mode & 0o7777n));
-		domain.watch([privateRoot, tmpStage]);
 		const rootWatch = this.watchRoot(ready.collector, sourceRoot);
 		const hostProof = rootWatch.proof;
 		if (workspaceDomain) allocation.defer(input.workspace.structure.retain!(workspaceDomain));
-		const privateContentOptions = {
-			pool: input.workspace.contents,
-			...(input.workspace.contents ? { memory: true as const } : {}),
-			maxFileBytes: input.workspace.contents
-				? Math.min(
-						speculativeConfig().processReuse.maxCaptureBytes,
-						input.workspace.contents.limits.maxLogicalBytes,
-					)
-				: speculativeConfig().processReuse.privateFileBytes,
-			maxBytes: speculativeConfig().processReuse.privateTreeBytes,
-		};
-		const captureLayer = (root: string) => allocation.adopt(
-			new WorkspaceStructureCapture(root, { exclude: [], content: privateContentOptions }, domain),
-			item => item.clear(),
-		);
-		const privateStructure = captureLayer(upper);
 		const mounts: SessionMountLayer[] = [{ kind: "workspace", mountPath: sourceRoot }];
 		const stagePrivateOverlay = async (
 			mountPaths: readonly string[],
@@ -2990,10 +2903,9 @@ export class LinuxProcessReuseBackend {
 			await mkdir(upperDir, { recursive: true });
 			if (mode !== undefined) await chmod(upperDir, mode);
 			const initialUpperStat = await lstat(upperDir, { bigint: true }).catch(() => undefined);
-			const structure = captureLayer(upperDir);
 			for (const mountPath of mountPaths) {
 				mounts.push({
-					kind: "private", mountPath, upperDir, structure, initialUpperStat,
+					kind: "private", mountPath, upperDir, initialUpperStat,
 					...(aliases?.length ? { aliases } : {}),
 				});
 			}
@@ -3083,7 +2995,6 @@ export class LinuxProcessReuseBackend {
 			validationCache: rootWatch.validationCache,
 			retainedChannels: new Set<NonNullable<ReturnType<typeof controlledSubcomputeChannel>>>(),
 			resources,
-			privateStructure,
 			privateUpper: upper,
 		};
 		session.signal.addEventListener("abort", () => session.probes.clear(), { once: true });
@@ -6818,6 +6729,7 @@ async function captureDependencies(
 	};
 	const vanishedPrivateObject = (target: string) =>
 		external.before.get(target)?.kind === "absence" && !retainedExternal.has(target) && privateObjectUnmoved(target);
+	const ephemeralAbsences = new Set(observations.flatMap((part) => part.ephemeralAbsences ?? []));
 	const externalParentWrites = new Set(observations.flatMap((part) => part.externalWrittenParents ?? []));
 	const externalMutatedEntryDirs = new Set<string>();
 	const addExternalMutatedAncestors = (target: string) => {
@@ -6835,6 +6747,11 @@ async function captureDependencies(
 	}
 	for (const change of external.changes) {
 		if (!change.before || !change.after) addExternalMutatedAncestors(change.target);
+	}
+	for (const target of ephemeralAbsences) addExternalMutatedAncestors(target);
+	for (const dir of externalParentWrites) {
+		if (!isWorkspaceMountPath(session.mounts, dir)) externalMutatedEntryDirs.add(dir);
+		addExternalMutatedAncestors(dir);
 	}
 	const accepted = acceptedReplayTaints();
 	const acceptsClockAndConfinement = accepted.includes("clock") && accepted.includes("confinement_observation");
@@ -7128,7 +7045,6 @@ async function captureDependencies(
 			}
 		},
 	);
-	const ephemeralAbsences = new Set(observations.flatMap((part) => part.ephemeralAbsences ?? []));
 	let hasParentNamingWrite = privateExit.hasParentNamingWrite;
 	const namedWorkspacePaths = new Set<string>(privateExit.namedWorkspacePaths);
 	for (const part of observations) {
@@ -7851,7 +7767,7 @@ function recordWorkspaceAccess(
 /** What the brokered run a traced launcher `pid` started wrote, with its own descendants; a run never answers for itself or its ancestors. */
 function brokeredWrites(session: ActiveSession, pid: number, self?: SessionWriter) {
 	const writers = (session.writersByPid.get(pid) ?? []).filter(
-		(writer) => writer !== self && (!self || writer.order > self.order),
+		(writer) => writer !== self && (!self || writer.order > self.order) && Boolean(writer.replayed || writer.channel || writer.sealed),
 	);
 	return writers.length && writers.every((writer) => writer.written)
 		? [
@@ -8092,45 +8008,82 @@ async function privateCommits(
 	interval?: PrivateInterval,
 	signal?: AbortSignal,
 ) {
-	const stableDevices = speculativeConfig().processReuse.stableDevices;
+	const { filesystem, processReuse } = speculativeConfig();
+	const stableDevices = processReuse.stableDevices;
+	const subsumed = (w: SessionWriter) =>
+		!w.replayed && w.pid !== undefined &&
+		owned.some((a) => a !== w && a.external !== undefined && a.order < w.order && a.pids?.includes(w.pid!) && (!w.channel || w.channel === a.channel));
 	const targets = new Set(
-		owned
-			.flatMap((writer) => writer.external ?? [])
-			.map((name) => path.posix.resolve(name))
-			.filter((target) => !stableDevices.includes(target)),
+		owned.filter((w) => !subsumed(w)).flatMap((w) => w.external ?? [])
+			.map((name) => path.posix.resolve(name)).filter((target) => !stableDevices.includes(target)),
 	);
 	const before = new Map<string, DynamicDependency | undefined>();
 	const hostBefore = new Set<string>();
 	const emptyResult = (proof: { readonly kind: "complete" } | { readonly kind: "incomplete"; readonly reason: string }) =>
 		({ changes: [] as SandboxWorkspaceChange[], before, hostBefore, proof });
 	if (!targets.size) return emptyResult({ kind: "complete" });
+	if (targets.size > filesystem.maxTreeEntries)
+		return emptyResult({ kind: "incomplete", reason: "external_effects:snapshot_limit" });
 	if (interval && (await privateInterference(session, targets, session.sealing.privateSince ?? 0, owned))) {
 		return emptyResult({ kind: "incomplete", reason: `external_write:${targets.values().next().value}` });
 	}
-	const after = await capturePrivateState(session, targets);
-	// Only the writer's names participate. A missing alias makes this projected snapshot incomplete.
-	const layers = [after.versions!, ...new Set(after.overlayVersions.values())].filter(
-		(v): v is PrivateLayerCapture => v !== undefined,
-	);
-	const { filesystem, processReuse } = speculativeConfig();
-	const complete = layers.every((v) => v.snapshot.complete || v.covers) &&
-		layers.reduce((n, v) => n + v.entries.size - 1, 0) <= filesystem.maxTreeEntries &&
-		layers.reduce((n, v) => n + (v.capturedBytes ?? 0), 0) <= processReuse.privateTreeBytes;
-	if (!complete) return emptyResult({ kind: "incomplete", reason: "external_effects:snapshot_limit" });
-	const { snapshot } = after.versions!;
-	// Project only owned names. The original private layers remain authoritative through disposal.
+	const maxPrivateFileBytes = session.workspace.contents
+		? Math.min(processReuse.maxCaptureBytes, session.workspace.contents.limits.maxLogicalBytes)
+		: processReuse.privateFileBytes;
+	let capturedBytes = 0;
+	let overBudget = false;
+	const rootCaptured = await captureFilesystemEntry(session.privateUpper, "directory").catch(ignoreMissing);
+	// Project only owned names directly from their private backing paths without scanning unrelated sibling files.
 	const entries = new Map<string, WorkspaceStructureEntry>();
-	const root = snapshot.entries.get("");
-	if (root) entries.set("", root);
+	if (rootCaptured) entries.set("", captureWorkspaceStructureEntry(rootCaptured));
 	const afterEntries = new Map(entries);
 	const deltas: WorkspaceRegularDelta[] = [];
 	const inspected = await mapFilesystem(
 		[...targets],
 		async (target) => {
-			const next = privateSource(after, target);
-			if (!next.covered) return { kind: "unproven" as const, target };
-			const { entry: own, file: afterFile } = next;
-			const targetDeleted = !own && privateDeleted(next);
+			if (overBudget) return { kind: "limit" as const, target };
+			const loc = privateLayerLocation(session, target);
+			let own: { readonly captured: Awaited<ReturnType<typeof captureFilesystemEntry>>; readonly entry: WorkspaceStructureEntry } | undefined;
+			let afterFile: Awaited<ReturnType<typeof captureFileContent>> | undefined;
+			let targetDeleted = false;
+			let walkStatus: "ok" | "missing" | "failed" = "ok";
+			const segments = loc.relative ? loc.relative.split("/").filter(Boolean) : [];
+			let cursor = loc.upperDir;
+			for (let i = 0; i < segments.length - 1; i++) {
+				cursor = path.join(cursor, segments[i]!);
+				try {
+					const st = await lstat(cursor, { bigint: true });
+					if (isWhiteoutStat(st)) { targetDeleted = true; break; }
+					if (!st.isDirectory()) { walkStatus = "failed"; break; }
+				} catch (error) {
+					walkStatus = missing(error) || hasErrorCode(error, "ENOTDIR") ? "missing" : "failed";
+					break;
+				}
+			}
+			if (!targetDeleted && walkStatus === "ok") {
+				try {
+					const leafPath = segments.length ? loc.backingPath : loc.upperDir;
+					const captured = await captureFilesystemEntry(leafPath, "directory");
+					if (isWhiteoutStat(captured.info)) targetDeleted = true;
+					else {
+						own = { captured, entry: captureWorkspaceStructureEntry(captured) };
+						if (captured.info.isFile()) {
+							const size = Number(captured.info.size);
+							if (size > maxPrivateFileBytes || capturedBytes + size > processReuse.privateTreeBytes) overBudget = true;
+							else {
+								afterFile = await captureFileContent(
+									leafPath, maxPrivateFileBytes, session.workspace.contents, { stat: captured.info, verifyPath: false }, signal,
+								);
+								if ((capturedBytes += afterFile.bytesRead) > processReuse.privateTreeBytes) overBudget = true;
+							}
+						}
+					}
+				} catch (error) {
+					if (!missing(error) && !hasErrorCode(error, "ENOTDIR")) walkStatus = "failed";
+				}
+			}
+			if (overBudget) return { kind: "limit" as const, target };
+			if (walkStatus === "failed") return { kind: "unproven" as const, target };
 			const initial = await captureFilesystemEntry(target, "directory").catch(ignoreMissing);
 			if (
 				own?.entry.kind === "directory" &&
@@ -8152,6 +8105,8 @@ async function privateCommits(
 		},
 		signal,
 	);
+	if (overBudget || inspected.some((item) => item.kind === "limit"))
+		return emptyResult({ kind: "incomplete", reason: "external_effects:snapshot_limit" });
 	const readyItems: Extract<(typeof inspected)[number], { kind: "ready" }>[] = [];
 	let earlyUnproven: string | undefined;
 	for (const item of inspected) {
@@ -8219,8 +8174,8 @@ async function privateCommits(
 			});
 	}
 	const diff = diffWorkspaceStructures(
-		workspaceStructureSnapshot("/", entries, complete),
-		workspaceStructureSnapshot("/", afterEntries, complete),
+		workspaceStructureSnapshot("/", entries, true),
+		workspaceStructureSnapshot("/", afterEntries, true),
 		deltas,
 		new ExecutionPathProjection({ sourceRoot: "/", workspaceRoot: "/" }),
 	);

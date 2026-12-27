@@ -8268,7 +8268,14 @@ async function createWorkspaceTransactionDriver(
 			}
 			if (current) return undefined;
 		} catch (error) {
-			if (current && isMissing(error)) return undefined;
+			if (
+				current &&
+				(isMissing(error) ||
+					hasErrorCode(error, "ENOTDIR") ||
+					hasErrorCode(error, "EISDIR") ||
+					errorMessage(error).includes("not a regular file"))
+			)
+				return undefined;
 			if (!isMissing(error) && !(error instanceof FilesystemCaptureChangedError)) throw error;
 		}
 		if (current) return undefined;
