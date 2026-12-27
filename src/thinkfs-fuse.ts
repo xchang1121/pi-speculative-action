@@ -304,7 +304,7 @@ function thinkfsDataFileStamp(st: BigIntStats): string {
  * byte offset and checking materialized `shared/data/i-<ino>` backing files via kernel eBPF VFS
  * versions (covering both changed and unstable objects) or targeted `lstat` fallback.
  */
-function createThinkfsBranchDeltaTracker(input: {
+export function createThinkfsBranchDeltaTracker(input: {
 	readonly journalPath: string;
 	readonly dataDir: string;
 	readonly loadHostInodes: () => Promise<BigUint64Array | undefined>;
@@ -613,6 +613,7 @@ function createThinkfsBranchDeltaTracker(input: {
 			}
 
 			let backingError = false;
+			const newlyMaterialized = new Set<number>();
 			if (newlyTouchedInos.size > 0) {
 				await Promise.all(
 					[...newlyTouchedInos].map(async (tfsIno) => {
@@ -629,6 +630,7 @@ function createThinkfsBranchDeltaTracker(input: {
 								stamp: thinkfsDataFileStamp(st),
 							};
 							stagedMat.set(tfsIno, tracked);
+							newlyMaterialized.add(tfsIno);
 						} catch (error) {
 							if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") backingError = true;
 						}
@@ -683,9 +685,13 @@ function createThinkfsBranchDeltaTracker(input: {
 			if (backingError) return fallbackToCli();
 
 			// Recoverable cursor policy:
-			// 1. Clean zero-unstable changes -> advance cursor to snapVersion & clear pendingUnstable.
-			// 2. Transient unstable objects -> verify quiescence across [snapVersion, now] or retain last proven cursor.
-			// 3. Full backing scan or initial build -> verify zero writes across [snapVersion, now] before advancing.
+			// 1. Clean zero-unstable, zero-newly-materialized changes -> advance cursor to snapVersion.
+			// 2. Unstable or newly materialized objects -> verify quiescence across [snapVersion, now] on the
+			//    unverified subset. Because other materialized inodes were only checked up to snapVersion,
+			//    a quiet subset advances at most to snapVersion (never `recovered`); otherwise retain
+			//    lastVersion and keep newly materialized inodes pending so the next poll re-stats them.
+			// 3. Full backing scan or initial build -> verify zero writes on all tracked inodes across
+			//    [snapVersion, now] before advancing to recovered.
 			let nextLastVersion: bigint | undefined;
 			const verifyQuiescent = (inos: Iterable<number>): bigint | undefined => {
 				if (!versions || snapVersion === undefined) return undefined;
@@ -699,15 +705,18 @@ function createThinkfsBranchDeltaTracker(input: {
 				const verified = versions.changes(snapVersion, query);
 				return verified && verified.objects.size === 0 && verified.unstable.size === 0 ? verified.version : undefined;
 			};
-			if (kernelChangedObjects !== undefined && kernelUnstableObjects!.size === 0) {
-				nextLastVersion = snapVersion;
-			} else if (kernelChangedObjects !== undefined && kernelUnstableObjects!.size > 0) {
-				const recovered = verifyQuiescent(nextPendingUnstable);
-				if (recovered !== undefined) {
-					nextLastVersion = recovered;
-					nextPendingUnstable.clear();
+			if (kernelChangedObjects !== undefined) {
+				if (kernelUnstableObjects!.size === 0 && newlyMaterialized.size === 0) {
+					nextLastVersion = snapVersion;
 				} else {
-					nextLastVersion = lastVersion;
+					const unverified = new Set<number>([...nextPendingUnstable, ...newlyMaterialized]);
+					if (verifyQuiescent(unverified) !== undefined) {
+						nextLastVersion = snapVersion;
+						nextPendingUnstable.clear();
+					} else {
+						for (const tfsIno of newlyMaterialized) nextPendingUnstable.add(tfsIno);
+						nextLastVersion = lastVersion;
+					}
 				}
 			} else if (versions && snapVersion !== undefined && (!initialized || didFullBackingScan)) {
 				const allInos = new Set<number>([...materialized.keys(), ...stagedMat.keys()]);
@@ -715,8 +724,6 @@ function createThinkfsBranchDeltaTracker(input: {
 				if (recovered !== undefined) {
 					nextLastVersion = recovered;
 					nextPendingUnstable.clear();
-				} else if (!initialized) {
-					nextLastVersion = snapVersion;
 				}
 			}
 			const commit = () => {
