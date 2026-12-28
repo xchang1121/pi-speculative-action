@@ -1712,28 +1712,17 @@ type WorkspaceObservation = SandboxWorkspaceContext & SandboxWorkspaceObservatio
 	) => Promise<RegularFileState | undefined>;
 };
 
-function normalizeFrozenBaselinePath(resource: string): string {
-	const normalized = resource ? slash(resource) : "";
-	if (normalized.startsWith("/") || normalized.split("/").includes("..")) {
+/** All input readers address the same snapshot. Resolve symlinks only through the evidence walker. */
+function workspaceInputKey(snapshot: WorkspaceStructureSnapshot, resource: string): string {
+	const normalized = slash(resource);
+	if (path.isAbsolute(resource) || normalized.split("/").includes(".."))
 		throw new Error(`workspace baseline path escapes frozen root: ${resource}`);
-	}
-	return normalized === "." ? "" : normalized;
-}
-
-function assertNoSnapshotSymlinkAncestor(
-	snapshot: WorkspaceStructureSnapshot,
-	norm: string,
-	resource: string,
-): void {
-	let idx = norm.indexOf("/");
-	while (idx >= 0) {
-		const ancestor = norm.slice(0, idx);
-		const key = path.sep === "/" ? ancestor : ancestor.replaceAll("/", path.sep);
-		if (snapshot.entries.get(key)?.kind === "symlink") {
+	const key = normalized === "." ? "" : path.sep === "/" ? normalized : normalized.replaceAll("/", path.sep);
+	for (let i = key.indexOf(path.sep); i >= 0; i = key.indexOf(path.sep, i + 1)) {
+		if (snapshot.entries.get(key.slice(0, i))?.kind === "symlink")
 			throw new Error(`workspace baseline path traverses symlink: ${resource}`);
-		}
-		idx = norm.indexOf("/", idx + 1);
 	}
+	return key;
 }
 
 async function readThinkfsFrozenFile(
@@ -1743,14 +1732,12 @@ async function readThinkfsFrozenFile(
 	maxBytes: number,
 	contents?: ContentChunkPool,
 ): Promise<RegularFileState | undefined> {
-	const norm = normalizeFrozenBaselinePath(resource);
-	assertNoSnapshotSymlinkAncestor(snapshot, norm, resource);
-	const key = path.sep === "/" ? norm : norm.replaceAll("/", path.sep);
+	const key = workspaceInputKey(snapshot, resource);
 	const entry = snapshot.entries.get(key);
 	if (entry?.kind !== "file") return undefined;
 	if (entry.size > maxBytes) throw new Error("workspace input exceeds capture limit");
 	return generation.withFrozenRoot(async (frozen) => {
-		const state = await readRegularState(path.join(frozen.root, norm), maxBytes, undefined, contents);
+		const state = await readRegularState(path.join(frozen.root, key), maxBytes, undefined, contents);
 		if (state && state.identity?.dev !== frozen.dev) {
 			throw new Error(`ThinkFS frozen baseline mount mismatch: ${resource}`);
 		}
@@ -7950,21 +7937,10 @@ async function createWorkspaceTransactionDriver(
 		};
 		const inputEntry = async (resource: string): Promise<WorkspaceStructureEntry | undefined> => {
 			pinIn.assertAvailable();
-			if (workspace.thinkfsGeneration) {
-				const norm = normalizeFrozenBaselinePath(resource);
-				assertNoSnapshotSymlinkAncestor(snapshot, norm, resource);
-				return snapshot.entries.get(path.sep === "/" ? norm : norm.replaceAll("/", path.sep));
-			}
-			return snapshot.entries.get(resource);
+			return snapshot.entries.get(workspaceInputKey(snapshot, resource));
 		};
 		const inputDigest = async (resource: string): Promise<Sha256Digest | undefined> => {
-			pinIn.assertAvailable();
-			let key = resource;
-			if (workspace.thinkfsGeneration) {
-				const norm = normalizeFrozenBaselinePath(resource);
-				assertNoSnapshotSymlinkAncestor(snapshot, norm, resource);
-				key = path.sep === "/" ? norm : norm.replaceAll("/", path.sep);
-			}
+			const key = workspaceInputKey(snapshot, resource);
 			const ref = resolveTransactionFile(key);
 			if (!ref) return undefined;
 			const { entry } = ref;
@@ -7984,7 +7960,8 @@ async function createWorkspaceTransactionDriver(
 			const content = (await readVersion(cpVersions, key, false, pinIn, fenced, detachedThinkfs))?.content;
 			return content && content.byteLength === entry.size ? digestOf(content) : undefined;
 		};
-		const materialized = workspace.baseline.files.size ? (relative: string) => {
+		const materialized = workspace.baseline.files.size ? (resource: string) => {
+			const relative = workspaceInputKey(snapshot, resource);
 			const file = workspace.baseline.files.get(relative);
 			if (file && !workspace.baselineFrontier.has(relative) && resolveTransactionFile(relative)?.kind === "baseline") return file;
 		} : undefined;
@@ -8048,12 +8025,7 @@ async function createWorkspaceTransactionDriver(
 							throw new Error("workspace transaction input is unavailable");
 						if (!isSafeCount(maxBytes)) throw new Error("workspace transaction input budget is invalid");
 						const cp = capture.initial;
-						let key = resource;
-						if (workspace.thinkfsGeneration) {
-							const norm = normalizeFrozenBaselinePath(resource);
-							assertNoSnapshotSymlinkAncestor(cp.snapshot, norm, resource);
-							key = path.sep === "/" ? norm : norm.replaceAll("/", path.sep);
-						}
+						const key = workspaceInputKey(cp.snapshot, resource);
 						let content: ContentVersion | undefined;
 						const entry = cp.snapshot.entries.get(key);
 						if (entry?.kind === "file") {

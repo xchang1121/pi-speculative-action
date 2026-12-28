@@ -1010,6 +1010,8 @@ linux("retired workspace intervals cannot revive released pins or reclaim anothe
 	await sandbox.withWorkspace(f.root, async (ws) => {
 		const closing = await ws.transactions.begin();
 		const old = closing.checkpoint!()!;
+		await expect(old.before.digest("../input")).rejects.toThrow("escapes");
+		await expect(closing.readBefore!("../input", 16)).rejects.toThrow("escapes");
 		const interrupted = await closing.finish(async () => {
 			await closing.abort();
 			return { observed: new Map(), writes: [], endedAt: Date.now(), hasForeignWriters: () => false, interfered: async () => false };
