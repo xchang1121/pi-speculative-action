@@ -130,6 +130,7 @@ import {
 	stableEqual,
 	waitForForegroundIdle,
 	withForegroundPriority,
+	withPromotablePriority,
 } from "./primitives.ts";
 import type {
 	ProcessExecutionContext,
@@ -1311,7 +1312,7 @@ interface ProcessConsumer {
 	readonly inputs?: ProcessWait["inputs"];
 	readonly computation?: ProcessComputation;
 	readonly watch?: RootWatchState;
-	readonly delivery: "ready" | {
+	readonly delivery: "ready" | "delivered" | {
 		onRetryAfterDelivery?: () => void;
 		acquireExecution?: ExecutionResourceContext["acquireExecution"];
 	};
@@ -1594,14 +1595,29 @@ export class LinuxProcessReuseBackend {
 		for (const state of this.rootWatchers.values()) state.domain.close();
 		this.rootWatchers.clear();
 	}
+	private markDelivered(work: ProcessHandoff): void {
+		this.handoffs.delivered(work);
+		this.syncHeldExecFilter();
+	}
+	private runPromotablePublication<T>(lease: ComputationLease | undefined, run: () => Promise<T>): Promise<T> {
+		if (!lease) return runDetachedPublication(run);
+		return runDetachedPublication(() =>
+			withPromotablePriority((setBoosted) => {
+				const stop = lease.onBoost(setBoosted);
+				return run().finally(stop);
+			}),
+		);
+	}
 	private yieldPublication(lease: ComputationLease | undefined, signal: AbortSignal): Promise<void> {
 		if (signal.aborted) return Promise.reject(signal.reason);
 		if ((lease && (lease.isBoosted || lease.activeConsumers > 0)) || this.publicationDemand.signal.aborted)
 			return Promise.resolve();
 		if (!lease) return waitForForegroundIdle(signal, this.publicationDemand.signal);
 		const demand = new AbortController();
-		const stop = lease.onBoost((boosted) => { if (boosted) demand.abort(); });
-		return waitForForegroundIdle(signal, AbortSignal.any([this.publicationDemand.signal, demand.signal])).finally(stop);
+		const stopBoost = lease.onBoost((boosted) => { if (boosted) demand.abort(); });
+		const stopWait = lease.onWait(() => { demand.abort(); });
+		return waitForForegroundIdle(signal, AbortSignal.any([this.publicationDemand.signal, demand.signal]))
+			.finally(() => { stopBoost(); stopWait(); });
 	}
 	private scheduleDirtyFlush(immediate = false): void {
 		if (this.disposal || this.publicationController.signal.aborted) return;
@@ -1977,6 +1993,7 @@ export class LinuxProcessReuseBackend {
 		let output: SpawnOutcome | undefined;
 		let started = false;
 		let committed = false;
+		let releaseSelfLease: (() => void) | undefined;
 		try {
 			request.signal?.throwIfAborted();
 			const invocation = options.invocation(request);
@@ -2002,7 +2019,7 @@ export class LinuxProcessReuseBackend {
 			const prototype = canAdopt ? identity?.prototype : undefined;
 			const scheduling = canAdopt ? identity?.scheduling : undefined;
 			const lease = nativeObs?.lease ?? new ComputationLease();
-			if (!nativeObs?.lease) lifetime.defer(lease.retain({ boosted: true, signal: request.signal }));
+			if (!nativeObs?.lease) releaseSelfLease = lease.retain({ boosted: true, signal: request.signal });
 			const release = () => this.handoffs.withdrawOwner(lease);
 			lifetime.defer(release);
 			let top: ProcessHandoff | undefined;
@@ -2013,7 +2030,7 @@ export class LinuxProcessReuseBackend {
 					try {
 						if (this.unstableCommands.has(keys.commandKey)) return;
 						const acquired = await this.acquireProcess(keys, {
-							projection, scope: actorScope, signal: request.signal, delivery: "ready",
+							projection, scope: actorScope, signal: request.signal, waiterLease: lease, delivery: "delivered",
 							producer: prototype && actorScope && !publishSignal.aborted ? { lease, projectOutputs: false } : undefined,
 						});
 						if (acquired.kind === "work") {
@@ -2202,7 +2219,6 @@ export class LinuxProcessReuseBackend {
 							this.handoffs.withdraw(reservation?.work);
 							return;
 						}
-						if (reservation) this.handoffs.delivered(reservation.work);
 						const releaseTraceRef = retainTrace();
 						const releaseFilesRef = retainFiles();
 						const releaseChannelRef = channel?.retain();
@@ -2211,7 +2227,7 @@ export class LinuxProcessReuseBackend {
 							: publishSignal;
 						childStage2.push(
 							this.publications.track(
-								runDetachedPublication(async () => {
+								this.runPromotablePublication(childLease, async () => {
 									let handedOff = false;
 									try {
 										await this.yieldPublication(childLease, childSignal);
@@ -2256,6 +2272,7 @@ export class LinuxProcessReuseBackend {
 											startedAt,
 											Math.max(startedAt, events.at(-1)!.start + monoToPerf),
 										);
+										if (reservation) this.markDelivered(reservation.work);
 										handedOff = true;
 										await this.sealDetachedInterval({
 											tag: "child",
@@ -2287,6 +2304,7 @@ export class LinuxProcessReuseBackend {
 											signal: childSignal,
 											controlledSocket: childObservation.controlledSocketUsed ? channel : undefined,
 											requireValidateProof: true,
+											skipYield: true,
 											onEvidenceSealed: (depCert, _evidence, transferable) => {
 												if (transferable && depCert.complete) {
 													const sealed = buildSealedChildSummary(
@@ -2372,7 +2390,7 @@ export class LinuxProcessReuseBackend {
 				? { shell: invocation.shell, cwd: request.cwd, output, outputEndpoints, prototype, scheduling, computation: new TimelineInterval(began, ended), reservation: topReservation }
 				: undefined;
 			const finishActorCommand = async () => {
-				await this.yieldPublication(undefined, publishSignal);
+				await this.yieldPublication(lease, publishSignal);
 				if (publishSignal.aborted || (!canAdopt && !files)) {
 					this.handoffs.withdraw(rootInterval?.reservation?.work);
 					return;
@@ -2404,6 +2422,9 @@ export class LinuxProcessReuseBackend {
 							const trustedRuns = matchedSealed.filter((child) => !coveredPids.has(child.pid)).map((child) => child.evidence);
 							const wholeReplayed = collectSafeReplayed(observation.pids ?? [], undefined, rootInterval.outputEndpoints, wholeObserved.ephemeralPaths);
 							if (canAdopt && canPublishCompleted && rootInterval.prototype && rootInterval.output.captureComplete !== false && wholeReplayed) {
+								const rootEffects = nativeIntervalEffects(observation, wholeObserved.unsealedWrites);
+								if (rootInterval.reservation && rootEffects.kind !== "unproven" && rootInterval.output.code !== null && !rootInterval.output.signal)
+									this.markDelivered(rootInterval.reservation.work);
 								await this.sealDetachedInterval({
 									tag: "command",
 									env: {
@@ -2420,7 +2441,7 @@ export class LinuxProcessReuseBackend {
 									computation: rootInterval.computation,
 									exit: exitOutcome(rootInterval.output),
 									output: observation.output ?? [],
-									effects: nativeIntervalEffects(observation, wholeObserved.unsealedWrites),
+									effects: rootEffects,
 									whole: true,
 									lease,
 									reservation: rootInterval.reservation,
@@ -2428,6 +2449,7 @@ export class LinuxProcessReuseBackend {
 									signal: publishSignal,
 									controlledSocket: observation.controlledSocketUsed ? channel : undefined,
 									requireValidateProof: true,
+									skipYield: true,
 									onUnpublished: (obs) => fallbackObservations.push(obs),
 								});
 							} else {
@@ -2444,12 +2466,12 @@ export class LinuxProcessReuseBackend {
 					}
 				});
 			};
+			releaseSelfLease?.();
 			if (rootInterval && !request.signal?.aborted && !this.disposal) {
-				if (top && output!.code !== null && !output!.signal) this.handoffs.delivered(top);
 				lifetime.defer(channel?.retain());
 				const publication = lifetime.move();
 				void this.publications.track(
-					runDetachedPublication(finishActorCommand)
+					this.runPromotablePublication(lease, finishActorCommand)
 						.finally(() => publication.dispose())
 						.catch((error) => this.setError(undefined, `actor_observation:${errorMessage(error)}`)),
 				);
@@ -2460,6 +2482,7 @@ export class LinuxProcessReuseBackend {
 			this.setError(undefined, `actor_observation:${errorMessage(error)}`);
 			if (committed || isPoisonedEffectCommit(error) || (started && !output)) throw error;
 		} finally {
+			releaseSelfLease?.();
 			if (!committed) this.add(undefined, "wholeCommandMisses");
 		}
 		return output ? { exitCode: output.code } : undefined;
@@ -4073,7 +4096,6 @@ export class LinuxProcessReuseBackend {
 									: null,
 								output: [],
 							};
-							if (outcome.code !== null && !outcome.signal) this.handoffs.delivered(work);
 						} else {
 							const ready = await this.resolveReady();
 							const root = launchImages(launchPath, [ready.dispatcher], () => snapshotPrivateRoots(session.mounts));
@@ -4372,10 +4394,11 @@ export class LinuxProcessReuseBackend {
 										const reservation: ProcessReservation = { weakKey, work, commandKey };
 										const childComputation = recordExecutionComputation(session, executionStart, preparation, observation.pids, domain.pid, processEnded);
 										// Stage 2: detached sealing & publication, independent of parent session survival or priority.
+										if (outcome!.code !== null && !outcome!.signal) this.markDelivered(work);
 										detachedToPublication = true;
 										stage2Scheduled = true;
 										void this.publications.track(
-											runDetachedPublication(() =>
+											this.runPromotablePublication(domain.lease, () =>
 												this.sealDetachedInterval({
 													tag: "child",
 													env: {
@@ -4531,6 +4554,7 @@ export class LinuxProcessReuseBackend {
 		readonly controlledSocket?: ReturnType<typeof controlledSubcomputeChannel>;
 		readonly replayedDescendant?: boolean;
 		readonly requireValidateProof?: boolean;
+		readonly skipYield?: boolean;
 		readonly computation: TimelineInterval;
 		readonly onEvidenceSealed?: (
 			certificate: DynamicDependencyCertificate,
@@ -4556,7 +4580,7 @@ export class LinuxProcessReuseBackend {
 				return fail([...spec.observation.incompleteReasons, ...blockingTaints].join(","));
 			if (!spec.task && spec.observation.paths.length > speculativeConfig().processReuse.maxObservedInputs)
 				return fail("observed_inputs_limit");
-			await this.yieldPublication(spec.whole ? undefined : spec.lease, spec.signal);
+			if (!spec.skipYield) await this.yieldPublication(spec.whole ? undefined : spec.lease, spec.signal);
 			if (spec.signal.aborted) return false;
 			const resolvedPrototype = typeof spec.prototype === "function" ? await spec.prototype() : spec.prototype;
 			if (!resolvedPrototype || spec.signal.aborted) {
@@ -4748,7 +4772,7 @@ export class LinuxProcessReuseBackend {
 						const publishSignal = AbortSignal.any([session.detachedSealSignal, pendingOutlet.work.signal]);
 						const poolLease = session.workspace.contents?.retain();
 						const channelLeases = usedChannels.map((channel) => channel.retain());
-						this.handoffs.delivered(pendingOutlet.work);
+						this.markDelivered(pendingOutlet.work);
 						detachedRoot = true;
 						void this.publications.track(runDetachedPublication(() =>
 							this.runTrackedIntervalPublication(async () => {
@@ -4832,7 +4856,9 @@ export class LinuxProcessReuseBackend {
 			waiterLease: consumer.waiterLease,
 			...(delivery === "ready"
 				? { join: false }
-				: { ...delivery, join: () => !this.unstableCommands.has(commandKey) && !consumer.waiterLease?.isBoosted }),
+				: delivery === "delivered"
+					? { join: () => (this.unstableCommands.has(commandKey) ? false : "delivered") }
+					: { ...delivery, join: () => !this.unstableCommands.has(commandKey) && !consumer.waiterLease?.isBoosted }),
 			producer: consumer.producer && { ...consumer.producer, executablePath, commandKey },
 			lookup: (...entries) => this.plan(keys, consumer, ...entries),
 		});
@@ -5178,7 +5204,7 @@ export class LinuxProcessReuseBackend {
 				return continued();
 			}
 			const result = await this.acquireProcess(keys, {
-				projection, scope, signal: process.signal, watch, waiterLease, delivery: "ready",
+				projection, scope, signal: process.signal, watch, waiterLease, delivery: "delivered",
 			});
 			const acquired = result.kind === "hit" ? result : undefined;
 			settle = acquired?.settle;

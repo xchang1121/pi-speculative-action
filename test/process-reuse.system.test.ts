@@ -2047,3 +2047,56 @@ test.skipIf(process.platform !== "linux")(
 		});
 	},
 );
+
+test("delivered handoffs are visible cross-turn, joinable on boost, and ignored while still running", async () => {
+	await using store = disposable(new ProvenanceCertificateStore(await directories.create()));
+	await using registry = disposable(new ProcessHandoffRegistry(store, 1024 * 1024));
+	const turn1 = { sessionID: "s-deliv", turnID: "t1" };
+	const turn2 = { sessionID: "s-deliv", turnID: "t2" };
+	const key = sha256Digest("delivered-cross-turn-key");
+	const cmdKey = "/bin/tool\0delivered";
+	const cert = sealProcessCertificate({ ...PROCESS_CERTIFICATE });
+	const producerLease = new ComputationLease();
+	let producerBoosted = false;
+	const stopBoostTrack = producerLease.onBoost((b) => { if (b) producerBoosted = true; });
+	const work = registry.begin(
+		{ key, scope: turn1 },
+		{ executablePath: "/bin/tool", commandKey: cmdKey, lease: producerLease },
+	);
+	expect(registry.mayHaveExecutable("/bin/tool", true)).toBe(false);
+	expect(registry.mayHaveAnyKey([key], true)).toBe(false);
+	expect(registry.mayHaveCommand(cmdKey, "/bin/tool", true)).toBe(false);
+	const skipped = await registry.acquire({
+		key, scope: turn2, join: "delivered", lookup: async () => undefined,
+	});
+	expect(skipped.kind).toBe("miss");
+	expect(skipped.joined).toBe(false);
+
+	registry.delivered(work);
+	expect(registry.mayHaveExecutable("/bin/tool", true)).toBe(true);
+	expect(registry.mayHaveAnyKey([key], true)).toBe(true);
+	expect(registry.mayHaveCommand(cmdKey, "/bin/tool", true)).toBe(true);
+	expect(registry.completedFilter().executables.has("/bin/tool")).toBe(true);
+
+	const consumerLease = new ComputationLease();
+	const releaseBoost = consumerLease.retain({ boosted: true });
+	const crossTurnWaiter = registry.acquire({
+		key, scope: turn2, waiterLease: consumerLease, join: "delivered",
+		lookup: async (live) => live?.length
+			? { certificate: live[0]!, source: "live" as const }
+			: undefined,
+	});
+	await new Promise((r) => setImmediate(r));
+	expect(producerBoosted).toBe(true);
+	expect(await registry.admitCompleted({
+		key, handoff: work, executablePath: "/bin/tool", commandKey: cmdKey,
+		lease: producerLease, scope: turn1, input: cert, sealed: cert,
+		computation: new TimelineInterval(0, 50),
+	})).toBe(true);
+	const hit = await crossTurnWaiter;
+	expect(hit.kind).toBe("hit");
+	expect(hit.joined).toBe(true);
+	if (hit.kind === "hit") hit.settle?.(true);
+	releaseBoost();
+	stopBoostTrack();
+});

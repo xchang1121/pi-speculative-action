@@ -1827,11 +1827,12 @@ interface ProcessProducer {
 	readonly isolatedVersion?: boolean;
 	readonly advance?: ProcessHandoff["advance"];
 }
+type HandoffJoinMode = boolean | "delivered";
 interface AcquireOptions<Plan> extends HandoffKeys {
 	readonly commandKey?: string;
 	readonly signal?: AbortSignal;
 	readonly lookup: ProcessHandoffLookup<Plan>;
-	readonly join?: boolean | (() => boolean);
+	readonly join?: HandoffJoinMode | (() => HandoffJoinMode);
 	readonly inputs?: ProcessInputView;
 	readonly waiterLease?: ComputationLease;
 	readonly onRetryAfterDelivery?: () => void;
@@ -1897,12 +1898,12 @@ export class ProcessHandoffRegistry {
 	mayHaveAnyKey(keys: readonly Sha256Digest[], completedOnly = false): boolean {
 		for (const key of keys)
 			for (const record of this.byKey.get(key) ?? [])
-				if (!completedOnly || record.state.status === "completed") return true;
+				if (!completedOnly || record.state.status === "completed" || record.delivered) return true;
 		return false;
 	}
 	mayHaveCommand(commandKey: string | undefined, executablePath: string, completedOnly = false): boolean {
 		for (const record of this.byExecutable.get(executablePath) ?? []) {
-			if (completedOnly && record.state.status !== "completed") continue;
+			if (completedOnly && record.state.status !== "completed" && !record.delivered) continue;
 			if (commandKey === undefined || !record.commandKey || record.commandKey === commandKey) return true;
 		}
 		return false;
@@ -1992,7 +1993,7 @@ export class ProcessHandoffRegistry {
 		const waiterLease = request.waiterLease ?? producer?.lease;
 		const stopBoost = typeof request.join === "function"
 			? waiterLease?.onBoost((boosted) => {
-					if (boosted && !(request.join as () => boolean)()) wake(false);
+					if (boosted && !(request.join as () => HandoffJoinMode)()) wake(false);
 				})
 			: undefined;
 		try {
@@ -2089,11 +2090,13 @@ export class ProcessHandoffRegistry {
 				const eligible = !joinMode
 					? []
 					: records.filter((record) => {
+							if (record.state.status !== "running") return false;
 							if (declined?.has(record) || record.isolatedVersion) return false;
 							if (waiterLease && (record.lease === waiterLease || record.lease.reaches(waiterLease)))
 								return false;
-							if (!record.lease.acceptsScope(record.scope, scope, true)) return false;
-							return record.state.status === "running";
+							if (joinMode === "delivered") return record.delivered;
+							if (record.delivered) return true;
+							return record.lease.acceptsScope(record.scope, scope, true);
 						});
 				if (!eligible.length) {
 					if (!producer) break;
@@ -2238,7 +2241,9 @@ export class ProcessHandoffRegistry {
 	/** Delivery closes a demand, never grants replay authority. */
 	delivered(handoff: ProcessHandoff): void {
 		const record = this.residents.get(handoff);
-		if (record) record.delivered = true;
+		if (!record || record.delivered) return;
+		record.delivered = true;
+		this.wakeRecord(record, false);
 	}
 	complete(key: Sha256Digest, handoff: ProcessHandoff, result?: HandoffResult): boolean {
 		const record = this.record(key, handoff);

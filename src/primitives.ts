@@ -776,8 +776,9 @@ function scheduleBackgroundSliceDrain(): void {
 	backgroundSliceScheduled = true;
 	setImmediate(() => {
 		backgroundSliceScheduled = false;
+		const deadline = foregroundActive === 0 ? performance.now() + EVENT_LOOP_SLICE_MS : 0;
 		while (backgroundSliceQueue.length) {
-			if (backgroundSliceQueue.shift()!()) break;
+			if (backgroundSliceQueue.shift()!() && performance.now() >= deadline) break;
 		}
 		if (backgroundSliceQueue.length) scheduleBackgroundSliceDrain();
 	});
