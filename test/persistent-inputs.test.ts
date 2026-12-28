@@ -1003,6 +1003,29 @@ test("captured grep prefilter skips disk writes for non-matching files while pre
 	}
 });
 
+linux("retired workspace intervals cannot revive released pins or reclaim another result", async () => {
+	await using f = disposable(await fixture());
+	await writeFile(path.join(f.root, "input"), "before");
+	await using sandbox = disposable(new WorkspaceSandboxService(f.store));
+	await sandbox.withWorkspace(f.root, async (ws) => {
+		const closing = await ws.transactions.begin();
+		const old = closing.checkpoint!()!;
+		const interrupted = await closing.finish(async () => {
+			await closing.abort();
+			return { observed: new Map(), writes: [], endedAt: Date.now(), hasForeignWriters: () => false, interfered: async () => false };
+		});
+		expect(interrupted.complete).toBe(false);
+		const next = await ws.transactions.begin();
+		expect(await next.extractInterval!(old, async () => undefined)).toMatchObject({ complete: false, reason: "workspace_transaction_unavailable" });
+		const delta = await next.finish();
+		if (!delta.complete) throw new Error(delta.reason);
+		expect((await next.finish()).complete).toBe(false);
+		expect(await delta.before.digest("input")).toBe(sha256Digest("before"));
+		await delta.release?.();
+		await expect(delta.before.digest("input")).rejects.toThrow("unavailable");
+	});
+});
+
 linux("detached child workspace delta survives parent transaction abort and sandbox disposal while coalescing concurrent exits", async () => {
 	await using f = disposable(await fixture());
 	await writeFile(path.join(f.root, "alpha.txt"), "alpha-v0\n");
