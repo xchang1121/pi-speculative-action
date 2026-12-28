@@ -3,6 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import {
 	closeSync,
 	constants,
+	fstatSync,
 	mkdirSync,
 	openSync,
 	readSync,
@@ -43,6 +44,48 @@ function readExactSync(fd: number, target: Buffer, length: number, position: num
 		const n = readSync(fd, target, count, length - count, position + count);
 		if (!n) throw new Error("artifact truncated");
 		count += n;
+	}
+}
+function readSmallArtifactSync(
+	target: string,
+	expectedSize: number,
+): { readonly bytes: Buffer; readonly stat: BigIntStats } | undefined {
+	let fd: number;
+	const baseFlags = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
+	try {
+		fd = openSync(target, baseFlags | constants.O_NOATIME);
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		if (code === "EPERM") {
+			try {
+				fd = openSync(target, baseFlags);
+			} catch (retryError) {
+				if (missing(retryError) || (retryError as NodeJS.ErrnoException).code === "ENOTDIR") return undefined;
+				throw retryError;
+			}
+		} else if (missing(error) || code === "ENOTDIR") {
+			return undefined;
+		} else {
+			throw error;
+		}
+	}
+	try {
+		const before = fstatSync(fd, { bigint: true });
+		if (!before.isFile() || before.size !== BigInt(expectedSize))
+			throw new Error("artifact integrity check failed: length");
+		const buf = Buffer.allocUnsafe(expectedSize + 1);
+		let offset = 0;
+		while (offset < buf.length) {
+			const n = readSync(fd, buf, offset, buf.length - offset, offset);
+			if (!n) break;
+			offset += n;
+		}
+		if (offset !== expectedSize) throw new Error("artifact integrity check failed: length");
+		if (!sameFilesystemIdentity(before, fstatSync(fd, { bigint: true })))
+			throw new Error("artifact integrity check failed: changed");
+		return { bytes: buf.subarray(0, expectedSize), stat: before };
+	} finally {
+		closeSync(fd);
 	}
 }
 import {
@@ -278,6 +321,14 @@ export class ArtifactCAS {
 	}
 	async get(reference: ArtifactReference, signal?: AbortSignal): Promise<Buffer | undefined> {
 		validateArtifact(reference);
+		signal?.throwIfAborted();
+		if (process.platform === "linux" && reference.size <= artifactBlockBytes()) {
+			const loaded = readSmallArtifactSync(this.artifactPath(reference.digest), reference.size);
+			if (!loaded) return undefined;
+			if (sha256Digest(loaded.bytes) !== reference.digest)
+				throw new Error(`artifact integrity check failed for ${reference.digest}`);
+			return loaded.bytes;
+		}
 		return verifyArtifact(
 			reference,
 			await readOptional(this.artifactPath(reference.digest), reference.size, signal),
@@ -316,9 +367,12 @@ export class ArtifactCAS {
 			void this.evictVerified(reference.digest)?.catch(() => {});
 			return undefined;
 		}
-		const current = await withFilesystemReadView(undefined, (view) =>
-			view.stat(hit.realPath, true).catch(() => undefined),
-		);
+		const current =
+			process.platform === "linux"
+				? statSync(hit.realPath, { bigint: true, throwIfNoEntry: false })
+				: await withFilesystemReadView(undefined, (view) =>
+						view.stat(hit.realPath, true).catch(() => undefined),
+					);
 		signal?.throwIfAborted();
 		if (this.verifiedCache.get(reference.digest) !== hit) return undefined;
 		if (
@@ -395,7 +449,7 @@ export type ArtifactTransfer = {
 	readonly bytes: Uint8Array;
 };
 export type ArtifactSource = VerifiedArtifactClosure | readonly ArtifactTransfer[];
-type ResidentArtifactPool = ReturnType<typeof ArtifactReadView.residentPool>;
+export type ResidentArtifactPool = ReturnType<typeof ArtifactReadView.residentPool>;
 type ArtifactReadOptions = Partial<ArtifactReadLimits> & { readonly resident?: ResidentArtifactPool };
 interface ArtifactReadLimits {
 	readonly maxReadBytes: number;
@@ -717,15 +771,20 @@ export class ArtifactReadView implements VerifiedArtifactClosure {
 				const artifactPath = !supplied ? this.cas.artifactPath(reference.digest) : undefined;
 				const takenAtMs = Date.now();
 				let diskStat: BigIntStats | undefined;
-				let image =
-					supplied
-						? Buffer.from(supplied.bytes)
-						: readSmall
-							? await withFilesystemReadView(undefined, async (view) => {
-									diskStat = await view.stat(artifactPath!, true).catch(() => undefined);
-									return readOptional(artifactPath!, reference.size, signal, view);
-								})
-							: undefined;
+				let image: Buffer | undefined;
+				if (supplied) {
+					image = Buffer.from(supplied.bytes);
+				} else if (readSmall && process.platform === "linux") {
+					const loaded = readSmallArtifactSync(artifactPath!, reference.size);
+					if (!loaded) return false;
+					diskStat = loaded.stat;
+					image = loaded.bytes;
+				} else if (readSmall) {
+					image = await withFilesystemReadView(undefined, async (view) => {
+						diskStat = await view.stat(artifactPath!, true).catch(() => undefined);
+						return readOptional(artifactPath!, reference.size, signal, view);
+					});
+				}
 				if (!image && pin && !readSmall) handle = await openArtifactFile(artifactPath!);
 				if (!image && !handle) return false;
 				const fileStat = handle && (await handle.stat({ bigint: true }));
@@ -738,7 +797,9 @@ export class ArtifactReadView implements VerifiedArtifactClosure {
 				let inMemory = false;
 				let sealedStat: BigIntStats | undefined;
 				if (image) {
-					if ((await sha256DigestAsync(image)) !== reference.digest)
+					const actualDigest =
+						process.platform === "linux" && readSmall ? sha256Digest(image) : await sha256DigestAsync(image);
+					if (actualDigest !== reference.digest)
 						throw new Error(`artifact integrity check failed for ${reference.digest}`);
 				} else {
 					const sealed = await this.sealToImage({ handle: handle!, size: reference.size, digest: reference.digest }, signal);

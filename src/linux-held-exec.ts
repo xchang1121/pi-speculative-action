@@ -70,7 +70,6 @@ export interface CompiledSealPlan {
 }
 import {
 	captureProcessContextSync,
-	processLaunchOptions,
 	type ProcessExecutionContext,
 	type ProcessLaunchOptions,
 } from "./process-context.mjs";
@@ -1304,7 +1303,10 @@ export interface HeldExecSnapshot extends Partial<ProcessLaunchOptions> {
 	readonly argv: readonly string[];
 	readonly cwd: string;
 	readonly environment: Readonly<Record<string, string>>;
-	readonly context: Pick<ProcessExecutionContext, "key" | "umask" | "descriptorTypes">;
+	readonly context: Pick<
+		ProcessExecutionContext,
+		"key" | "umask" | "descriptorTypes" | "byteStreamKey" | "silentStderrKey" | "distinctStderr" | "observedOutputs"
+	>;
 }
 export interface HeldExecClock {
 	readonly startedAt: number;
@@ -1433,13 +1435,14 @@ export class LinuxHeldExecBoundary {
 	updateFilter(interceptAll: boolean, executables?: Iterable<string>, commands?: Iterable<string>): void {
 		const fd = this.filterFd;
 		if (fd === undefined) return;
-		let effectiveAll = interceptAll;
+		// 0 = skip non-matching; 1 = cold-record non-matching (known table complete); 2 = intercept all (table unavailable/overflow).
+		let mode = executables === undefined ? 2 : interceptAll ? 1 : 0;
 		let count = 0;
 		let usedBytes = 0;
 		let commandsComplete = 0;
 		let cmdCount = 0;
 		let payloadEnd = HELD_FILTER_HEADER;
-		if (!effectiveAll && executables) {
+		if (executables !== undefined) {
 			const seen = new Set<string>();
 			let offset = HELD_FILTER_HEADER;
 			for (const exe of executables) {
@@ -1447,7 +1450,7 @@ export class LinuxHeldExecBoundary {
 				seen.add(exe);
 				const len = Buffer.byteLength(exe);
 				if (offset + len + 1 > HELD_FILTER_BYTES) {
-					effectiveAll = true;
+					mode = 2;
 					count = 0;
 					usedBytes = 0;
 					break;
@@ -1457,7 +1460,7 @@ export class LinuxHeldExecBoundary {
 				offset += len + 1;
 				count++;
 			}
-			if (!effectiveAll) {
+			if (mode !== 2) {
 				usedBytes = offset - HELD_FILTER_HEADER;
 				payloadEnd = offset;
 				if (commands !== undefined) {
@@ -1488,7 +1491,7 @@ export class LinuxHeldExecBoundary {
 		const odd = (this.filterSeq + 1) >>> 0;
 		this.filterBuf.writeUInt32LE(odd, 0);
 		writeSync(fd, this.filterBuf, 0, 4, 0);
-		this.filterBuf.writeUInt32LE(effectiveAll ? 1 : 0, 4);
+		this.filterBuf.writeUInt32LE(mode, 4);
 		this.filterBuf.writeUInt32LE(count, 8);
 		this.filterBuf.writeUInt32LE(usedBytes, 12);
 		this.filterBuf.writeUInt32LE(commandsComplete, 16);
@@ -1955,7 +1958,7 @@ function finishInspectHeldExec(
 	if (!invokedPath) throw new Error("held process invocation name is unavailable");
 	return {
 		executable,
-		...processLaunchOptions(context),
+		...context.launch,
 		argv,
 		cwd,
 		environment,

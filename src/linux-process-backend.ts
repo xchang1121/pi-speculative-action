@@ -137,14 +137,10 @@ import type {
 	ProcessSchedulingContext,
 } from "./process-context.mjs";
 import {
-	byteStreamContextKey,
 	captureProcessContextSync,
 	captureProcessScheduling,
 	checkReplayableDescriptors,
 	forkedProcessScheduling,
-	hasDistinctObservedStderr,
-	hasObservedOutputStreams,
-	silentStderrContextKey,
 	validProcessContext,
 } from "./process-context.mjs";
 import type {
@@ -1488,11 +1484,14 @@ export class LinuxProcessReuseBackend {
 		configureNativeFilesystem(this.options.heldExecBinary);
 		this.store = new ProvenanceCertificateStore(options.storeRoot, options.store);
 		this.replayWorkspace = new WorkspaceSandboxService(this.store);
-		this.planner = new ProcessReusePlanner({ store: this.store });
 		this.handoffs = new ProcessHandoffRegistry(
 			this.store,
 			Math.min(speculativeConfig().processReuse.maxCaptureBytes, this.store.limits.maxBytes),
 		);
+		this.planner = new ProcessReusePlanner({
+			store: this.store,
+			residentArtifacts: this.handoffs.residentArtifacts,
+		});
 		this.handoffs.onDirtyPressure = () => this.scheduleDirtyFlush(true);
 		this.observedExitByInput = new BoundedRecencyMap(speculativeConfig().storage.maxCertificates);
 		this.unstableCommands = new BoundedRecencyMap(speculativeConfig().storage.maxCertificates);
@@ -1739,8 +1738,7 @@ export class LinuxProcessReuseBackend {
 				});
 			this.refreshingFilter = refresh;
 		}
-		const interceptAll = this.interceptAllRefs > 0 || storeFilter === undefined;
-		if (interceptAll) {
+		if (storeFilter === undefined) {
 			boundary.updateFilter(true);
 			return;
 		}
@@ -1750,7 +1748,7 @@ export class LinuxProcessReuseBackend {
 				? [...storeFilter.commands, ...handoffFilter.commands].filter((cmd) => !this.unstableCommands.has(cmd))
 				: undefined;
 		boundary.updateFilter(
-			false,
+			this.interceptAllRefs > 0,
 			[...storeFilter.executables, ...handoffFilter.executables],
 			commands,
 		);
@@ -2327,7 +2325,7 @@ export class LinuxProcessReuseBackend {
 							preBarrier, rootWatch, lease,
 						);
 						if (decision.kind === "continue") {
-							continued = true;
+							continued = Boolean(decision.observeCompletion);
 							return decision;
 						}
 						return {
@@ -5289,10 +5287,7 @@ function bufferedProcessPrototype(
 ) {
 	const { context } = snapshot;
 	const contextDigest = (key: string) => stepIdentity ? digestObject([key, stepIdentity]) : sha256Digest(key);
-	const streamKey = byteStreamContextKey(context);
-	const silentStderrKey = silentStderrContextKey(context);
-	const distinctStderr = hasDistinctObservedStderr(context);
-	const observedOutputs = hasObservedOutputStreams(context);
+	const { byteStreamKey: streamKey, silentStderrKey, distinctStderr, observedOutputs } = context;
 	return createExecPrototype({
 		executablePath: projection.toLogical(snapshot.executable),
 		invocation: snapshot.invocation,

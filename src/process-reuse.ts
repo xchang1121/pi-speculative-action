@@ -62,7 +62,7 @@ import {
 	sealProcessCertificate,
 	serializedCertificateJson,
 } from "./provenance-certificate.ts";
-import type { ArtifactSource, VerifiedArtifactClosure } from "./reuse-store.ts";
+import type { ArtifactSource, ResidentArtifactPool, VerifiedArtifactClosure } from "./reuse-store.ts";
 import { ArtifactReadView, ProvenanceCertificateStore } from "./reuse-store.ts";
 import { LeaseScope, RuntimeLifecycleLane, waitForCompletion } from "./runtime-lifecycle.ts";
 import { TimelineInterval } from "./task-timing.ts";
@@ -1536,10 +1536,12 @@ export type ProcessReusePlan =
 /** BuildXL-style weak pathset lookup followed by eager current-world strong validation. */
 export class ProcessReusePlanner {
 	private readonly store: ProvenanceCertificateStore;
+	private readonly residentArtifacts?: ResidentArtifactPool;
 	/** Watched failing dependency per certificate: pre-normalized single-leaf tree for O(1) stale rejection before decode. */
 	private readonly staleWitnesses: BoundedRecencyMap<Sha256Digest, DynamicDependencyCertificate>;
-	constructor(options: { readonly store: ProvenanceCertificateStore }) {
+	constructor(options: { readonly store: ProvenanceCertificateStore; readonly residentArtifacts?: ResidentArtifactPool }) {
 		this.store = options.store;
+		this.residentArtifacts = options.residentArtifacts;
 		this.staleWitnesses = new BoundedRecencyMap(() => this.store.limits.maxCertificates);
 	}
 	plan(request: ProcessReuseRequest): Promise<ProcessReusePlan> {
@@ -1655,7 +1657,12 @@ export class ProcessReusePlanner {
 			};
 			let artifacts: VerifiedArtifactClosure | undefined;
 			try {
-				artifacts = await this.store.loadArtifacts(certificate, signal, fromLive ? request.live?.artifacts?.get(certificate.id) : undefined);
+				artifacts = await this.store.loadArtifacts(
+					certificate,
+					signal,
+					fromLive ? request.live?.artifacts?.get(certificate.id) : undefined,
+					this.residentArtifacts,
+				);
 			} catch { return miss("artifact_unreadable"); }
 			if (signal.aborted) { await artifacts?.dispose(); signal.throwIfAborted(); }
 			if (!artifacts) return miss("artifact_missing");
@@ -1874,7 +1881,7 @@ export class ProcessHandoffRegistry {
 		const commands = new Set<string>();
 		let commandsComplete = true;
 		for (const record of this.residents.values()) {
-			if (record.state.status !== "completed") continue;
+			if (record.state.status !== "completed" && !record.delivered) continue;
 			executables.add(record.executablePath);
 			if (commandsComplete) {
 				if (record.commandKey) commands.add(record.commandKey);

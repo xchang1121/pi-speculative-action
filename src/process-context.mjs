@@ -35,6 +35,9 @@ const descriptorTypes = new Map([
  * }} ProcessSchedulingContext */
 /** @typedef {{
  * readonly key: string, readonly umask: number,
+ * readonly byteStreamKey?: string, readonly silentStderrKey?: string,
+ * readonly distinctStderr: boolean, readonly observedOutputs: boolean,
+ * readonly launch: ProcessLaunchOptions,
  * readonly scheduling: ProcessSchedulingContext,
  * readonly descriptorTypes: readonly [DescriptorType, DescriptorType, DescriptorType],
  * readonly outputEndpoints: readonly [string, string]
@@ -174,7 +177,7 @@ export function captureProcessContextSync(
 		descriptors,
 	};
 	return {
-		...contextKeys(semantic),
+		...contextKeys(semantic, outputEndpoints),
 		scheduling,
 		umask: Number.parseInt(statusField(status, "Umask"), 8),
 		outputEndpoints,
@@ -294,28 +297,7 @@ export function forkedProcessScheduling(scheduling) {
 }
 /** Status flags a launcher sets again on a target's routed outputs (its parent's own, like make's O_APPEND); the rest pin the stream. */
 const OUTPUT_STATUS_FLAGS = 0o2000 | 0o4000;
-/** @param {ProcessExecutionContext} context @returns {ProcessLaunchOptions} */
-export function processLaunchOptions(context) {
-	const semantic = JSON.parse(context.key);
-	const [, output, error] = semantic.descriptors;
-	const flags = /** @type {[number, number]} */ ([
-		output.flags & OUTPUT_STATUS_FLAGS,
-		error.flags & OUTPUT_STATUS_FLAGS,
-	]);
-	const pipes = /** @type {[boolean, boolean]} */ (
-		context.outputEndpoints.map((endpoint) => /^pipe:\[\d+\]$/.test(endpoint))
-	);
-	const [stdout, stderr] = context.outputEndpoints;
-	return {
-		outputRoute: [stdout === "/dev/null" ? 0 : 1, stderr === "/dev/null" ? 0 : stderr === stdout ? 1 : 2],
-		closeStdin: context.descriptorTypes[0] === "closed",
-		...(pipes.some(Boolean) ? { outputPipes: pipes } : {}),
-		...(flags.some(Boolean) ? { outputFlags: flags } : {}),
-		stackLimit: semantic.rlimits.find(
-			/** @param {string[]} limit */ /** @param {string[]} limit */ (limit) => limit[0] === "Max stack size",
-		)[1],
-	};
-}
+const SIGPIPE_BIT = 1n << 12n;
 /** @param {unknown} value @returns {value is ProcessExecutionContext} */
 export function validProcessContext(value) {
 	if (!value || typeof value !== "object" || Array.isArray(value)) return false;
@@ -344,19 +326,77 @@ export function validProcessContext(value) {
 		)
 	);
 }
-/** @param {{ credentials: Record<string, unknown>, descriptors: readonly { type: DescriptorType, alias: unknown }[], [key: string]: unknown }} semantic */
-function contextKeys(semantic) {
+/**
+ * @param {{
+ *   rlimits: readonly (readonly string[])[],
+ *   credentials: Record<string, unknown>,
+ *   signals: { readonly blocked: string, readonly ignored: string },
+ *   descriptors: { fd: number, type: string, flags: number, alias: unknown, endpoint?: string }[],
+ *   [key: string]: unknown
+ * }} semantic
+ * @param {readonly [string, string]} outputEndpoints
+ */
+function contextKeys(semantic, outputEndpoints) {
 	const aliases = new Map();
 	for (const descriptor of semantic.descriptors) {
 		if (!aliases.has(descriptor.alias)) aliases.set(descriptor.alias, aliases.size);
 		descriptor.alias = aliases.get(descriptor.alias);
 	}
-	return {
-		key: JSON.stringify(semantic),
-		descriptorTypes: /** @type {[DescriptorType, DescriptorType, DescriptorType]} */ (
-			semantic.descriptors.map(({ type }) => type)
-		),
+	const key = JSON.stringify(semantic);
+	const descriptorTypes = /** @type {[DescriptorType, DescriptorType, DescriptorType]} */ (
+		semantic.descriptors.map(({ type }) => type)
+	);
+	const [, stdout, stderr] = semantic.descriptors;
+	const [stdoutEp, stderrEp] = outputEndpoints;
+	const flags = /** @type {[number, number]} */ ([
+		stdout.flags & OUTPUT_STATUS_FLAGS,
+		stderr.flags & OUTPUT_STATUS_FLAGS,
+	]);
+	const pipes = /** @type {[boolean, boolean]} */ (
+		outputEndpoints.map((endpoint) => /^pipe:\[\d+\]$/.test(endpoint))
+	);
+	const stackRow = semantic.rlimits.find((limit) => limit[0] === "Max stack size");
+	/** @type {ProcessLaunchOptions} */
+	const launch = {
+		outputRoute: [stdoutEp === "/dev/null" ? 0 : 1, stderrEp === "/dev/null" ? 0 : stderrEp === stdoutEp ? 1 : 2],
+		closeStdin: descriptorTypes[0] === "closed",
+		...(pipes.some(Boolean) ? { outputPipes: pipes } : {}),
+		...(flags.some(Boolean) ? { outputFlags: flags } : {}),
+		stackLimit: stackRow?.[1],
 	};
+	const isStream = (/** @type {string} */ type) => type === "pipe" || type === "socket" || type === "regular";
+	const distinctStderr = Boolean(stdout && stderr && isStream(stderr.type) && stderr.alias !== stdout.alias);
+	const observedOutputs = Boolean(stdout && stderr && isStream(stdout.type) && isStream(stderr.type));
+	/** @type {string | undefined} */
+	let byteStreamKey;
+	/** @type {string | undefined} */
+	let silentStderrKey;
+	if (!((BigInt("0x" + semantic.signals.blocked) | BigInt("0x" + semantic.signals.ignored)) & SIGPIPE_BIT)) {
+		let valid = true;
+		const normalized = semantic.descriptors.map((descriptor) => {
+			if (descriptor.fd !== 1 && descriptor.fd !== 2) return descriptor;
+			if (descriptor.type === "device" && descriptor.endpoint === "/dev/null") return descriptor;
+			if (!isStream(descriptor.type) || (descriptor.type === "regular" && (descriptor.flags & 3) === 0)) {
+				valid = false;
+				return descriptor;
+			}
+			const copy = { ...descriptor, type: "byte-stream", flags: descriptor.flags & ~(3 | 0x8000 | 0o4000) };
+			delete copy.endpoint;
+			return copy;
+		});
+		if (valid) {
+			semantic.descriptors = normalized;
+			byteStreamKey = JSON.stringify(semantic);
+			const bsStderr = normalized[2];
+			if (bsStderr && (bsStderr.type === "byte-stream" || (bsStderr.type === "device" && bsStderr.endpoint === "/dev/null"))) {
+				const silent = { ...bsStderr, type: "silent-stderr", flags: 0, alias: "silent-stderr" };
+				delete silent.endpoint;
+				normalized[2] = silent;
+				silentStderrKey = JSON.stringify(semantic);
+			}
+		}
+	}
+	return { key, descriptorTypes, launch, distinctStderr, observedOutputs, byteStreamKey, silentStderrKey };
 }
 /** @param {string} value */
 function numbers(value) {
@@ -364,57 +404,4 @@ function numbers(value) {
 	if (result.some((item) => !Number.isSafeInteger(item) || item < 0))
 		throw new Error("invalid held process status numbers");
 	return result;
-}
-/** @param {Pick<ProcessExecutionContext, "key">} context */
-export function byteStreamContextKey(context) {
-	const semantic = JSON.parse(context.key);
-	const sigpipe = 1n << 12n;
-	if ((BigInt("0x" + semantic.signals.blocked) | BigInt("0x" + semantic.signals.ignored)) & sigpipe) return;
-	for (const descriptor of semantic.descriptors)
-		if (descriptor.fd === 1 || descriptor.fd === 2) {
-			if (descriptor.type === "device" && descriptor.endpoint === "/dev/null") continue;
-			if (!["pipe", "socket", "regular"].includes(descriptor.type)) return;
-			if (descriptor.type === "regular" && (descriptor.flags & 3) === 0) return;
-			descriptor.type = "byte-stream";
-			descriptor.flags &= ~(3 | 0x8000 | 0o4000);
-			delete descriptor.endpoint;
-		}
-	return JSON.stringify(semantic);
-}
-/**
- * Byte-stream context with fd 2 normalized away; valid only for producers with a distinct observed stderr stream
- * that emitted zero bytes on fd 2 and never inspected stream metadata.
- * @param {Pick<ProcessExecutionContext, "key">} context
- */
-export function silentStderrContextKey(context) {
-	const key = byteStreamContextKey(context);
-	if (!key) return;
-	const semantic = JSON.parse(key);
-	const stderr = semantic.descriptors.find(/** @param {{ fd: number }} d */ (d) => d.fd === 2);
-	if (!stderr) return;
-	if (stderr.type !== "byte-stream" && !(stderr.type === "device" && stderr.endpoint === "/dev/null")) return;
-	stderr.type = "silent-stderr";
-	stderr.flags = 0;
-	stderr.alias = "silent-stderr";
-	delete stderr.endpoint;
-	return JSON.stringify(semantic);
-}
-/** True only when fd 2 is a distinct observed pipe/socket (neither /dev/null nor aliased to fd 1). @param {Pick<ProcessExecutionContext, "key">} context */
-export function hasDistinctObservedStderr(context) {
-	const semantic = JSON.parse(context.key);
-	const stdout = semantic.descriptors.find(/** @param {{ fd: number }} d */ (d) => d.fd === 1);
-	const stderr = semantic.descriptors.find(/** @param {{ fd: number }} d */ (d) => d.fd === 2);
-	return Boolean(stdout && stderr && ["pipe", "socket", "regular"].includes(stderr.type) && stderr.alias !== stdout.alias);
-}
-/** True when both fd 1 and fd 2 are observed pipes/sockets/files (neither /dev/null), so zero output events prove zero writes to both streams. @param {Pick<ProcessExecutionContext, "key">} context */
-export function hasObservedOutputStreams(context) {
-	const semantic = JSON.parse(context.key);
-	const stdout = semantic.descriptors.find(/** @param {{ fd: number }} d */ (d) => d.fd === 1);
-	const stderr = semantic.descriptors.find(/** @param {{ fd: number }} d */ (d) => d.fd === 2);
-	return Boolean(
-		stdout &&
-			stderr &&
-			["pipe", "socket", "regular"].includes(stdout.type) &&
-			["pipe", "socket", "regular"].includes(stderr.type),
-	);
 }

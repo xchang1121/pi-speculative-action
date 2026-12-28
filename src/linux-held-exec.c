@@ -63,7 +63,7 @@
 extern char **environ;
 #endif
 
-static const long options = PTRACE_O_TRACEFORK | PTRACE_O_TRACEVFORK | PTRACE_O_TRACEEXIT |
+static const long options = PTRACE_O_TRACEFORK | PTRACE_O_TRACEVFORK |
                             PTRACE_O_TRACECLONE | PTRACE_O_TRACEEXEC;
 
 /* Weak Node-API imports let the standalone helper and filesystem addon share this source. */
@@ -1173,8 +1173,10 @@ static FILE *process_file(pid_t pid, const char *name) {
   return fopen(path, "re");
 }
 
-/* Check /proc/<pid>/fd; when check_stdio is set, also mirror checkReplayableDescriptors() before taking the global barrier. */
-static int scan_descriptors(pid_t pid, int check_stdio) {
+/* Check /proc/<pid>/fd; when check_stdio is set, also mirror checkReplayableDescriptors() and detect regular stdio. */
+static int scan_descriptors(pid_t pid, int check_stdio, int *regular_stdio) {
+  if (regular_stdio)
+    *regular_stdio = 0;
   char path[64];
   snprintf(path, sizeof(path), "/proc/%ld/fd", (long)pid);
   DIR *directory = opendir(path);
@@ -1235,7 +1237,12 @@ static int scan_descriptors(pid_t pid, int check_stdio) {
         return 1;
       continue;
     }
-    if (kind == S_IFIFO || kind == S_IFSOCK || kind == S_IFREG)
+    if (kind == S_IFREG) {
+      if (regular_stdio)
+        *regular_stdio = 1;
+      continue;
+    }
+    if (kind == S_IFIFO || kind == S_IFSOCK)
       continue;
     if (kind == S_IFCHR) {
       char target[32];
@@ -1265,43 +1272,75 @@ struct process_credentials {
   unsigned long long shared_pending;
 };
 
-static int process_credentials(pid_t pid, struct process_credentials *value) {
-  char line[256];
-  FILE *input = process_file(pid, "status");
-  if (!input)
-    return -1;
-  unsigned fields = 0;
-  while (fgets(line, sizeof(line), input)) {
-    if (sscanf(line, "PPid: %u", &value->parent) == 1)
-      fields |= 1;
-    if (sscanf(line, "Uid: %u %u %u %u", value->uid, value->uid + 1, value->uid + 2,
-               value->uid + 3) == 4)
-      fields |= 2;
-    if (sscanf(line, "Gid: %u %u %u %u", value->gid, value->gid + 1, value->gid + 2,
-               value->gid + 3) == 4)
-      fields |= 4;
-    if (sscanf(line, "CapPrm: %llx", &value->permitted) == 1)
-      fields |= 8;
-    if (sscanf(line, "CapEff: %llx", &value->effective) == 1)
-      fields |= 16;
-    if (sscanf(line, "CapInh: %llx", &value->inheritable) == 1)
-      fields |= 32;
-    if (sscanf(line, "CapAmb: %llx", &value->ambient) == 1)
-      fields |= 64;
-    if (sscanf(line, "NoNewPrivs: %u", &value->no_new_privileges) == 1)
-      fields |= 128;
-    if (sscanf(line, "Threads: %u", &value->threads) == 1)
-      fields |= 256;
-    if (sscanf(line, "Seccomp: %u", &value->seccomp) == 1)
-      fields |= 512;
-    if (sscanf(line, "SigPnd: %llx", &value->pending) == 1)
-      fields |= 1024;
-    if (sscanf(line, "ShdPnd: %llx", &value->shared_pending) == 1)
-      fields |= 2048;
+static int parse_u32_field(const char *p, unsigned *out) {
+  while (*p == ' ' || *p == '\t') p++;
+  if (*p < '0' || *p > '9') return 0;
+  unsigned long v = 0;
+  while (*p >= '0' && *p <= '9') { v = v * 10ul + (unsigned long)(*p++ - '0'); }
+  *out = (unsigned)v;
+  return 1;
+}
+
+static int parse_u32_quad(const char *p, unsigned out[4]) {
+  for (unsigned i = 0; i < 4; i++) {
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p < '0' || *p > '9') return 0;
+    unsigned long v = 0;
+    while (*p >= '0' && *p <= '9') { v = v * 10ul + (unsigned long)(*p++ - '0'); }
+    out[i] = (unsigned)v;
   }
-  int valid = fields == 4095 && !ferror(input);
-  fclose(input);
-  return valid ? 0 : -1;
+  return 1;
+}
+
+static int parse_hex64_field(const char *p, unsigned long long *out) {
+  while (*p == ' ' || *p == '\t') p++;
+  char *end = NULL;
+  unsigned long long v = strtoull(p, &end, 16);
+  if (end == p) return 0;
+  *out = v;
+  return 1;
+}
+
+static int process_credentials(pid_t pid, struct process_credentials *value) {
+  char path[64];
+  snprintf(path, sizeof(path), "/proc/%d/status", pid);
+  int fd = open(path, O_RDONLY | O_CLOEXEC);
+  if (fd < 0)
+    return -1;
+  char buf[4096];
+  size_t len = 0;
+  for (;;) {
+    ssize_t n = read(fd, buf + len, sizeof(buf) - 1 - len);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      close(fd);
+      return -1;
+    }
+    if (n == 0) break;
+    len += (size_t)n;
+    if (len >= sizeof(buf) - 1) break;
+  }
+  close(fd);
+  buf[len] = '\0';
+  unsigned fields = 0;
+  for (const char *line = buf; *line; ) {
+    const char *nl = strchr(line, '\n');
+    size_t llen = nl ? (size_t)(nl - line) : strlen(line);
+    if (llen > 5 && !memcmp(line, "PPid:", 5)) fields |= parse_u32_field(line + 5, &value->parent) ? 1u : 0u;
+    else if (llen > 4 && !memcmp(line, "Uid:", 4)) fields |= parse_u32_quad(line + 4, value->uid) ? 2u : 0u;
+    else if (llen > 4 && !memcmp(line, "Gid:", 4)) fields |= parse_u32_quad(line + 4, value->gid) ? 4u : 0u;
+    else if (llen > 7 && !memcmp(line, "CapPrm:", 7)) fields |= parse_hex64_field(line + 7, &value->permitted) ? 8u : 0u;
+    else if (llen > 7 && !memcmp(line, "CapEff:", 7)) fields |= parse_hex64_field(line + 7, &value->effective) ? 16u : 0u;
+    else if (llen > 7 && !memcmp(line, "CapInh:", 7)) fields |= parse_hex64_field(line + 7, &value->inheritable) ? 32u : 0u;
+    else if (llen > 7 && !memcmp(line, "CapAmb:", 7)) fields |= parse_hex64_field(line + 7, &value->ambient) ? 64u : 0u;
+    else if (llen > 11 && !memcmp(line, "NoNewPrivs:", 11)) fields |= parse_u32_field(line + 11, &value->no_new_privileges) ? 128u : 0u;
+    else if (llen > 8 && !memcmp(line, "Threads:", 8)) fields |= parse_u32_field(line + 8, &value->threads) ? 256u : 0u;
+    else if (llen > 8 && !memcmp(line, "Seccomp:", 8)) fields |= parse_u32_field(line + 8, &value->seccomp) ? 512u : 0u;
+    else if (llen > 7 && !memcmp(line, "SigPnd:", 7)) fields |= parse_hex64_field(line + 7, &value->pending) ? 1024u : 0u;
+    else if (llen > 7 && !memcmp(line, "ShdPnd:", 7)) fields |= parse_hex64_field(line + 7, &value->shared_pending) ? 2048u : 0u;
+    line = nl ? nl + 1 : line + llen;
+  }
+  return fields == 4095u ? 0 : -1;
 }
 
 static int duplicate_tracee_fd(struct decision_job *job, unsigned fd) {
@@ -1337,7 +1376,7 @@ static int has_unmodeled_descriptors(void) {
     if (fcntl(fd, F_GETFD) < 0)
       return errno == EBADF ? 1 : -1;
   }
-  return scan_descriptors(getpid(), 0);
+  return scan_descriptors(getpid(), 0, NULL);
 }
 
 static int reset_signals(void) {
@@ -1447,19 +1486,8 @@ static int has_shared_context_sibling(struct traced_process *processes, struct t
 #endif
 }
 
-static int has_regular_stdio(pid_t pid) {
-  char path[64];
-  struct stat st;
-  for (int fd = 1; fd <= 2; fd++) {
-    snprintf(path, sizeof(path), "/proc/%ld/fd/%d", (long)pid, fd);
-    if (stat(path, &st) < 0 || S_ISREG(st.st_mode))
-      return 1;
-  }
-  return 0;
-}
-
 static int actor_decision(struct decision_job *job) {
-  if (!job->probe && scan_descriptors(job->pid, 1) != 0)
+  if (!job->probe && scan_descriptors(job->pid, 1, NULL) != 0)
     return -1;
   int connection = job->connection = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
   if (connection < 0)
@@ -1501,7 +1529,7 @@ static int actor_decision(struct decision_job *job) {
         return -1;
       if (request_tracer(job, TRACER_CMD_ACQUIRE_BARRIER) < 0)
         return -1;
-      if (scan_descriptors(job->pid, 1) != 0) {
+      if (scan_descriptors(job->pid, 1, NULL) != 0) {
         (void)transfer(connection, "N\n", 2, 1);
         return -1;
       }
@@ -1556,7 +1584,7 @@ static int actor_decision(struct decision_job *job) {
   if (isolated && job->has_output_flags)
     goto decline;
   if (deferred_barrier) {
-    if (request_tracer(job, TRACER_CMD_ACQUIRE_BARRIER) < 0 || scan_descriptors(job->pid, 1) != 0)
+    if (request_tracer(job, TRACER_CMD_ACQUIRE_BARRIER) < 0 || scan_descriptors(job->pid, 1, NULL) != 0)
       goto decline;
   }
   if (job->has_output_flags) {
@@ -2055,52 +2083,54 @@ static const struct held_filter *open_held_filter(const char *path) {
   return mapped == MAP_FAILED ? NULL : (const struct held_filter *)mapped;
 }
 
-static int filter_allows_skip(const struct held_filter *filter, pid_t pid) {
+/* Classify exec against shared-memory filter: 1 = known hit candidate (or unknown table), 0 = cold-only, -1 = skip. */
+static int filter_classify(const struct held_filter *filter, pid_t pid) {
   static uint8_t local[PI_HELD_FILTER_BYTES - PI_HELD_FILTER_HEADER];
   if (!filter)
-    return 0;
+    return 1;
   uint32_t seq1 = __atomic_load_n(&filter->seq, __ATOMIC_ACQUIRE);
   if ((seq1 & 1u) != 0)
-    return 0;
-  if (__atomic_load_n(&filter->intercept_all, __ATOMIC_RELAXED) != 0)
-    return 0;
+    return 1;
+  uint32_t mode = __atomic_load_n(&filter->intercept_all, __ATOMIC_RELAXED);
+  if (mode >= 2u)
+    return 1;
   uint32_t count = __atomic_load_n(&filter->count, __ATOMIC_RELAXED);
   uint32_t used = __atomic_load_n(&filter->used_bytes, __ATOMIC_RELAXED);
   uint32_t cmds_complete = __atomic_load_n(&filter->commands_complete, __ATOMIC_RELAXED);
   uint32_t cmd_count = __atomic_load_n(&filter->cmd_count, __ATOMIC_RELAXED);
   if (used > sizeof(filter->data))
-    return 0;
+    return 1;
   if (count == 0) {
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
-    return __atomic_load_n(&filter->seq, __ATOMIC_RELAXED) == seq1;
+    return __atomic_load_n(&filter->seq, __ATOMIC_RELAXED) == seq1 ? (mode == 0u ? -1 : 0) : 1;
   }
   size_t tags_off = ((size_t)used + 7u) & ~(size_t)7u;
   size_t copy_len = used;
   if (cmds_complete) {
     if ((size_t)cmd_count > (sizeof(filter->data) - tags_off) / sizeof(uint64_t))
-      return 0;
+      return 1;
     copy_len = tags_off + (size_t)cmd_count * sizeof(uint64_t);
   }
   memcpy(local, filter->data, copy_len);
   __atomic_thread_fence(__ATOMIC_ACQUIRE);
   if (__atomic_load_n(&filter->seq, __ATOMIC_RELAXED) != seq1)
-    return 0;
+    return 1;
   char proc_exe[64];
   char exe_buf[PATH_MAX];
   snprintf(proc_exe, sizeof(proc_exe), "/proc/%ld/exe", (long)pid);
   ssize_t n = readlink(proc_exe, exe_buf, sizeof(exe_buf) - 1);
   if (n <= 0 || (size_t)n >= sizeof(exe_buf) - 1)
-    return 0;
+    return 1;
   exe_buf[n] = '\0';
   if (n >= 10 && !strcmp(exe_buf + n - 10, " (deleted)"))
-    return 0;
+    return 1;
   size_t pos = 0;
   uint32_t seen = 0;
   int exe_found = 0;
   while (pos < used && seen < count) {
     size_t len = strnlen((const char *)local + pos, used - pos);
     if (pos + len >= used)
-      return 0;
+      return 1;
     if (len == (size_t)n && memcmp(local + pos, exe_buf, len) == 0) {
       exe_found = 1;
       break;
@@ -2109,27 +2139,27 @@ static int filter_allows_skip(const struct held_filter *filter, pid_t pid) {
     seen++;
   }
   if (!exe_found)
-    return seen == count;
+    return seen == count ? (mode == 0u ? -1 : 0) : 1;
   if (!cmds_complete)
-    return 0;
-  if (cmd_count == 0)
     return 1;
+  if (cmd_count == 0)
+    return mode == 0u ? -1 : 0;
   uint64_t tag = 0;
   if (!compute_cmdline_tag(pid, exe_buf, (size_t)n, &tag))
-    return 0;
+    return 1;
   const uint64_t *tags = (const uint64_t *)(local + tags_off);
   size_t lo = 0, hi = cmd_count;
   while (lo < hi) {
     size_t mid = lo + ((hi - lo) >> 1);
     uint64_t cur = tags[mid];
     if (cur == tag)
-      return 0;
+      return 1;
     if (cur < tag)
       lo = mid + 1;
     else
       hi = mid;
   }
-  return 1;
+  return mode == 0u ? -1 : 0;
 }
 
 static int trace(const char *socket_path, const char *token, const char *execution_id, int skip,
@@ -2271,15 +2301,21 @@ static int trace(const char *socket_path, const char *token, const char *executi
           break;
       }
     }
+    for (;;) {
     pid_t pid = waitpid(-1, &status, __WALL | WNOHANG | __WNOTHREAD);
     if (pid < 0) {
       if (errno == EINTR)
         continue;
       if (errno == ECHILD)
-        break;
+        goto done_trace;
       goto fatal;
     }
     if (pid == 0) {
+      if (descriptors && phase == OBSERVING && !barrier) {
+        for (struct traced_process *item = processes; item; item = item->next)
+          if (!item->historical && item->stop != TRACE_RUNNING && !item->job && !item->awaiting_parent)
+            goto outer_loop;
+      }
       size_t count = 2;
       for (struct traced_process *item = processes; item; item = item->next)
         if (item->job)
@@ -2299,17 +2335,23 @@ static int trace(const char *socket_path, const char *token, const char *executi
           polling[count++] = (struct pollfd){.fd = item->job->channel[0], .events = POLLIN};
       if (poll(polling, count, -1) < 0 && errno != EINTR)
         goto fatal;
-      continue;
+      break;
     }
     if (WIFEXITED(status) || WIFSIGNALED(status)) {
-      if (pid == barrier)
+      int was_barrier = (pid == barrier);
+      if (was_barrier)
         barrier = 0;
       if (pid == root)
         root_status = status;
-      for (struct traced_process *item = processes; item; item = item->next)
+      for (struct traced_process *item = processes; item; item = item->next) {
+        if (item->vforking == pid)
+          item->vforking = 0;
         if (item->pid == pid && item->armed)
           goto fatal;
+      }
       release_process(&processes, pid, 1);
+      if (pid == root || barrier || was_barrier)
+        break;
       continue;
     }
     if (!WIFSTOPPED(status))
@@ -2340,23 +2382,15 @@ static int trace(const char *socket_path, const char *token, const char *executi
       close(3);
       admitted = 1;
     }
-    if (event == PTRACE_EVENT_EXEC && !process_owned(pid, &credentials))
-      phase = DRAINING;
     /* libuv's fork still contains the host's CLOEXEC pins. Start ancestry at
      * the actual launch, where only descriptors inherited by the program
      * remain. */
     int target_exec = event == PTRACE_EVENT_EXEC && (launched || !skip_root);
-    if (event == PTRACE_EVENT_EXEC)
+    if (event == PTRACE_EVENT_EXEC) {
       launched = 1;
-    if (event == PTRACE_EVENT_EXEC || event == PTRACE_EVENT_EXIT)
       for (struct traced_process *item = processes; item; item = item->next)
         if (item->vforking == pid)
           item->vforking = 0;
-    if (event == PTRACE_EVENT_EXIT) {
-      if (ptrace(PTRACE_CONT, pid, 0, 0) < 0 && errno != ESRCH)
-        goto fatal;
-      current->stop = TRACE_RUNNING;
-      continue;
     }
     if (event == PTRACE_EVENT_FORK || event == PTRACE_EVENT_VFORK || event == PTRACE_EVENT_CLONE) {
       if (!launched && descriptors)
@@ -2374,11 +2408,18 @@ static int trace(const char *socket_path, const char *token, const char *executi
       if (event == PTRACE_EVENT_VFORK)
         current->vforking = (pid_t)child;
       known->awaiting_parent = 0;
+      if (known->stop != TRACE_RUNNING && phase == OBSERVING && !barrier && !known->pending && !known->job) {
+        if (ptrace(known->stop == TRACE_GROUP_STOP ? PTRACE_LISTEN : PTRACE_CONT, known->pid, 0, known->delivered) < 0 &&
+            errno != ESRCH)
+          goto fatal;
+        known->stop = TRACE_RUNNING;
+        known->delivered = 0;
+      }
     }
     if (phase != DRAINING && event == PTRACE_EVENT_STOP && delivered != SIGTRAP) {
-      if (descriptors) {
+      if (descriptors && (barrier || current->awaiting_parent || current->pending || current->job || phase != OBSERVING)) {
         current->stop = TRACE_GROUP_STOP;
-        continue;
+        break;
       }
       if (ptrace(PTRACE_LISTEN, pid, 0, 0) < 0 && errno != ESRCH)
         goto fatal;
@@ -2396,8 +2437,13 @@ static int trace(const char *socket_path, const char *token, const char *executi
       }
     }
     if (target_exec) {
-      if (phase != DRAINING && skip && replace_with_exit(pid, skip_code) < 0)
-        goto fatal;
+      if (phase != DRAINING && skip) {
+        if (!process_owned(pid, &credentials)) {
+          phase = DRAINING;
+        } else if (replace_with_exit(pid, skip_code) < 0) {
+          goto fatal;
+        }
+      }
       if (socket_path && phase == OBSERVING) {
         for (struct traced_process *item = processes; item; item = item->next) {
           if (item->pid != pid)
@@ -2412,15 +2458,24 @@ static int trace(const char *socket_path, const char *token, const char *executi
             item = processes;
             item->stop = TRACE_STOPPED;
           }
-          if (filter_allows_skip(filter, pid))
+          int cls = filter_classify(filter, pid);
+          if (cls < 0)
             break;
-          if ((source_root && !cwd_within_root(pid, source_root)) || scan_descriptors(pid, 1) != 0)
+          if (!process_owned(pid, &credentials)) {
+            phase = DRAINING;
+            break;
+          }
+          int regular_stdio = 0;
+          if ((source_root && !cwd_within_root(pid, source_root)) ||
+              scan_descriptors(pid, 1, &regular_stdio) != 0)
+            break;
+          if (cls == 0 && regular_stdio)
             break;
           if (descriptors && has_shared_context_sibling(processes, item)) {
             item->pending = 1;
             break;
           }
-          int probe_mode = descriptors ? (!barrier && !has_regular_stdio(pid) ? 2 : 1) : 0;
+          int probe_mode = descriptors ? (!barrier && !regular_stdio ? 2 : 1) : 0;
           if (start_decision(item, socket_path, token, execution_id, 0, probe_mode) == 0)
             goto held;
           break;
@@ -2429,15 +2484,21 @@ static int trace(const char *socket_path, const char *token, const char *executi
     }
     if (event != 0)
       delivered = 0;
-    if (descriptors || phase == DRAINING) {
+    if (phase != OBSERVING || (descriptors && (barrier || current->awaiting_parent || current->pending || current->job))) {
       current->delivered = delivered;
-      continue;
+      break;
     }
     if (ptrace(PTRACE_CONT, pid, 0, delivered) < 0 && errno != ESRCH)
       goto fatal;
     current->stop = TRACE_RUNNING;
-  held:;
+    current->delivered = 0;
+    continue;
+  held:
+    break;
+    }
+  outer_loop:;
   }
+done_trace:
   while (processes)
     release_process(&processes, processes->pid, 0);
   free(polling);
