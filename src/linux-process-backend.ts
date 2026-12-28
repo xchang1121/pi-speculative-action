@@ -940,17 +940,18 @@ const makeSealedSegment = (
 	tree: EvidenceNode,
 ): SealedProofSegment => ({ proof, validate, tree, nodeIds: new Set(collectEvidenceNodes(tree).map((node) => node.id)) });
 type ProcessComputation = ReturnType<typeof processComputation>;
-function mountsChanged(session: ProcessComputation) {
-	const paths: string[] = [];
-	for (const dep of iterateEvidenceLeaves(session.topLevelEvidence?.tree)) {
+function* mountDependencies(evidence: ProcessComputation["topLevelEvidence"]) {
+	for (const dep of iterateEvidenceLeaves(evidence?.tree)) {
 		if (!("path" in dep)) continue;
-		paths.push(dep.path);
-		if (dep.kind === "file") for (const alias of dep.aliases ?? []) paths.push(alias);
-		if (dep.kind === "symlink") paths.push(path.resolve(path.dirname(dep.path), dep.target));
+		yield dep.path;
+		if (dep.kind === "file" && dep.aliases) yield* dep.aliases;
+		if (dep.kind === "symlink") yield path.resolve(path.dirname(dep.path), dep.target);
 	}
+}
+function mountsChanged(session: ProcessComputation) {
 	const currentMounts = readFileSync("/proc/self/mountinfo", "utf8");
 	return mountTopologyChanged(session.sourceMounts, currentMounts, [session.sourceRoot], true) ||
-		mountTopologyChanged(session.sourceMounts, currentMounts, paths);
+		mountTopologyChanged(session.sourceMounts, currentMounts, mountDependencies(session.topLevelEvidence));
 }
 type ActiveSession = Awaited<ReturnType<LinuxProcessReuseBackend["allocateSession"]>>["session"];
 /** Preimages and final effects use the same mount-relative versions, even after process exit. */
@@ -2573,10 +2574,12 @@ export class LinuxProcessReuseBackend {
 			admission?.proof.close();
 			admission = undefined;
 		};
+		const continuityReason = (proof: ReturnType<typeof executionDomainProof>) =>
+			session.sealedProof?.find((seg) => seg.proof.reason)?.proof.reason || proof.reason;
 		const verifyContinuity = () => {
 			if (!admission) return signal.aborted ? "admission_disposed" : "admission_unverified";
 			if (session.incompleteReasons.size) return `incomplete:${[...session.incompleteReasons].join(",")}`;
-			if (!admission.validate()) return admission.proof.reason || "continuity_lost";
+			if (!admission.validate()) return continuityReason(admission.proof) || "continuity_lost";
 		};
 		session.invalidateReplayedCommand = (reason: string) => {
 			markSessionUnadoptable(session, reason, { transient: true });
@@ -2655,7 +2658,7 @@ export class LinuxProcessReuseBackend {
 					return admissionFailure(
 						"stale",
 						"process_inputs_changed_during_admission",
-						activeSealed.find((seg) => seg.proof.reason)?.proof.reason || proof.reason,
+						continuityReason(proof),
 						metrics,
 					);
 				admission = { proof, validate };
@@ -3560,7 +3563,6 @@ export class LinuxProcessReuseBackend {
 					let activeProbe: Promise<boolean> | undefined;
 					let stage = "capture";
 					let dependencyCertificate: DynamicDependencyCertificate | undefined;
-					let unattributed: ExecutionObservation | undefined;
 					let writer: SessionWriter | undefined;
 					let exitTrace: TraceTail | undefined;
 					let observedSubtree: ExecutionSubtreeSelection | undefined;
@@ -4239,7 +4241,9 @@ export class LinuxProcessReuseBackend {
 										markSessionUnadoptable(session.task, `nested_trace:${reason}`);
 								}
 							}
+							// Keep the complete trace, including failures, until a proven child receipt replaces it.
 							const ownObservation = structuralObservation;
+							own.observation = ownObservation;
 							const ownTracedPids = new Set(own.pids ?? []);
 							const sources = evidenceSources(descendants).filter(
 								(child) =>
@@ -4261,7 +4265,6 @@ export class LinuxProcessReuseBackend {
 								),
 							];
 							if (!domain) {
-								own.observation = ownObservation;
 								if (earlyBlockingTaints.length > 0) {
 									const transientLockOnly = this.isTransientIpcOnly(observed);
 									const tagOrigin = (part: ExecutionObservation | undefined, value: string | undefined) =>
@@ -4303,7 +4306,6 @@ export class LinuxProcessReuseBackend {
 							} else if (earlyBlockingTaints.length || excludedWorkspaceWrite) {
 								// Only the enclosing transaction can attest this interval. Its trace retains all reads and writes.
 								this.handoffs.withdraw(work);
-								own.observation = ownObservation;
 								if (earlyBlockingTaints.length > 0) {
 									this.add(session.task, "tainted");
 									if (!session.task.metrics.lastError)
@@ -4311,10 +4313,6 @@ export class LinuxProcessReuseBackend {
 								}
 							} else {
 								// Stage 1: immediately transfer provable workspace, private-overlay, and channel ownership on exit.
-								if (ownObservation.complete && !ownObservation.incompleteReasons.length) {
-									unattributed = ownObservation;
-									own.observation = ownObservation;
-								}
 								stage = "transaction_capture";
 								const ownedWriters = [own, ...descendants];
 								const ownedWriterSet = new Set(ownedWriters);
@@ -4352,7 +4350,6 @@ export class LinuxProcessReuseBackend {
 									if (external.proof.kind === "incomplete") {
 										this.handoffs.withdraw(work);
 										recordExecutionComputation(session, executionStart, preparation, observation.pids, domain.pid, processEnded);
-										if (ownObservation.complete) own.observation = ownObservation;
 										if (channel && observation.controlledSocketUsed) await channel.validate();
 										this.add(session.task, "tainted");
 										this.setError(session.task, `tainted:mutable_input; dependency:${external.proof.reason}`);
@@ -4410,9 +4407,7 @@ export class LinuxProcessReuseBackend {
 													replayedDescendant,
 													computation: childComputation,
 													onEvidenceSealed: (depCert, evidence, transferable) => {
-														if (!evidence.sourceComplete && ownObservation.complete) {
-															own.observation = ownObservation;
-														} else if (transferable) {
+														if (transferable && evidence.sourceComplete) {
 															// Write evidence and sealed summary atomically in the same synchronous turn.
 															own.evidence = depCert;
 															own.observation = undefined;
@@ -4444,10 +4439,9 @@ export class LinuxProcessReuseBackend {
 							const detail = failureDetail(error);
 							if (!outlet || !session.task.incompleteReasons.size)
 								this.setError(session.task, `post_execution_capture:${detail}`);
-							// Its command captures the effects whole: what it observed joins the command's evidence, measured from the command's start.
-							if (unattributed?.complete && !unattributed.incompleteReasons.length)
-								writer!.observation = unattributed;
-							else markSessionUnadoptable(session.task, `nested_capture:${detail}`);
+							// Only an intact child trace can fall back to the enclosing transaction.
+							if (!domain || !writer?.observation?.complete || writer.observation.incompleteReasons.length)
+								markSessionUnadoptable(session.task, `nested_capture:${detail}`);
 						}
 						const exit = exitOutcome(outcome);
 						return {
