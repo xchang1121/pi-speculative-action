@@ -1019,12 +1019,20 @@ linux("retired workspace intervals cannot revive released pins or reclaim anothe
 		expect(interrupted.complete).toBe(false);
 		const next = await ws.transactions.begin();
 		expect(await next.extractInterval!(old, async () => undefined)).toMatchObject({ complete: false, reason: "workspace_transaction_unavailable" });
-		const delta = await next.finish();
+		const delta = await next.finish(undefined, undefined, { quiescent: true, terminal: true });
 		if (!delta.complete) throw new Error(delta.reason);
 		expect((await next.finish()).complete).toBe(false);
 		expect(await delta.before.digest("input")).toBe(sha256Digest("before"));
 		await delta.release?.();
 		await expect(delta.before.digest("input")).rejects.toThrow("unavailable");
+		// Concurrent driver disposal mid-extractInterval fails closed instead of throwing.
+		const late = await ws.transactions.begin();
+		const lateCp = late.checkpoint!()!;
+		const disposedExtract = await late.extractInterval!(lateCp, async () => {
+			await ws.transactions.dispose();
+			return { observed: new Map(), writes: [], endedAt: Date.now(), hasForeignWriters: () => false, interfered: async () => false };
+		});
+		expect(disposedExtract.complete).toBe(false);
 	});
 });
 

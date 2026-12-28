@@ -148,6 +148,7 @@ import {
 	isSafeCount,
 	relativeFilesystemPath,
 	releaseOnce,
+	runDetachedBackground,
 	sha256Digest,
 	slash,
 	speculativeTempDir,
@@ -362,6 +363,7 @@ export interface WorkspaceTransactionCapture {
 	readonly finish: (
 		ownership?: () => Promise<WorkspaceTransactionOwnership | undefined>,
 		signal?: AbortSignal,
+		options?: { readonly quiescent?: boolean; readonly terminal?: boolean },
 	) => Promise<WorkspaceTransactionDelta>;
 	/** Discard an unsettled session transaction and release its retained pre-images. */
 	readonly abort: () => Promise<void>;
@@ -4017,8 +4019,22 @@ export class WorkspaceSandboxService {
 			throw error;
 		}
 	}
+	private async adoptPrivateRoot(leases: LeaseScope) {
+		let overlay: MountedLiveOverlay | undefined;
+		const root = leases.adopt(await mkdtemp(path.join(speculativeTempDir(), "pi-workspace-")), (dir) => {
+			const active = overlay;
+			overlay = undefined;
+			this.stagingTasks.track(
+				runDetachedBackground(async () => {
+					await active?.close().catch(() => {});
+					await removeOwnedTree(dir).catch(() => {});
+				}),
+			);
+		});
+		return { root, attach: (mount: MountedLiveOverlay) => (overlay = mount) };
+	}
 	private async adoptBranchMount(
-		leases: LeaseScope,
+		attach: (mount: MountedLiveOverlay) => MountedLiveOverlay,
 		driver: "thinkfs" | "overlayfs",
 		sourceRoot: string,
 		privateRoot: string,
@@ -4030,21 +4046,16 @@ export class WorkspaceSandboxService {
 		signal?: AbortSignal,
 	): Promise<MountedLiveOverlay> {
 		signal?.throwIfAborted();
-		if (driver === "thinkfs") {
-			return leases.adopt(
-				await this.thinkfsManager.mountBranch({
-					sourceRoot, privateRoot, baselineGeneration, options, signal,
-				}),
-				(mount) => { this.stagingTasks.track(mount.close()); },
-			);
-		}
-		return leases.adopt(
-			await mountLinuxOverlayfs({
-				lowerRoot, extraLowerDirs, privateRoot, preserveHardlinks, options,
-				capabilityRegistry: this.overlayfsCapabilities,
-			}),
-			(mount) => mount.close(),
-		);
+		const mount =
+			driver === "thinkfs"
+				? await this.thinkfsManager.mountBranch({
+						sourceRoot, privateRoot, baselineGeneration, options, signal,
+					})
+				: await mountLinuxOverlayfs({
+						lowerRoot, extraLowerDirs, privateRoot, preserveHardlinks, options,
+						capabilityRegistry: this.overlayfsCapabilities,
+					});
+		return attach(mount);
 	}
 	private async mountLiveOverlayBase(
 		sourceRoot: string,
@@ -4060,14 +4071,14 @@ export class WorkspaceSandboxService {
 		signal?: AbortSignal,
 	) {
 		const driver = overlayOpts.driver ?? "overlayfs";
-		const root = leases.adopt(await mkdtemp(path.join(speculativeTempDir(), "pi-workspace-")), (dir) => removeOwnedTree(dir));
+		const { root, attach } = await this.adoptPrivateRoot(leases);
 		const processRoot = path.join(root, "process");
 		await mkdir(processRoot);
 		let overlay: MountedLiveOverlay;
 		let atimeShield: LiveOverlayAtimeShield | undefined;
 		if (driver === "thinkfs") {
 			overlay = await this.adoptBranchMount(
-				leases, "thinkfs", sourceRoot, root, sourceRoot, false, overlayOpts,
+				attach, "thinkfs", sourceRoot, root, sourceRoot, false, overlayOpts,
 				input.thinkfsGeneration ?? input.baseline?.thinkfsGeneration, undefined, signal,
 			);
 		} else {
@@ -4085,7 +4096,7 @@ export class WorkspaceSandboxService {
 				);
 			}
 			overlay = await this.adoptBranchMount(
-				leases, "overlayfs", sourceRoot, root, sourceRoot, preservesHardlinks, overlayOpts,
+				attach, "overlayfs", sourceRoot, root, sourceRoot, preservesHardlinks, overlayOpts,
 				undefined, atimeShield ? atimeShield.roots : undefined, signal,
 			);
 		}
@@ -5539,9 +5550,7 @@ export class WorkspaceSandboxService {
 				if (reuseWatcher && activeBaseline)
 					setImmediate(() => this.warmBaselineMounts(sourceRoot, watchKey));
 			} else {
-				const root = leases.adopt(await mkdtemp(path.join(speculativeTempDir(), "pi-workspace-")), (dir) =>
-					removeOwnedTree(dir),
-				);
+				const { root, attach } = await this.adoptPrivateRoot(leases);
 				processRoot = path.join(root, "process");
 				const lowerRoot = path.join(root, "tree");
 				await mkdir(processRoot);
@@ -5551,7 +5560,7 @@ export class WorkspaceSandboxService {
 				overlay =
 					driver === "thinkfs" || driver === "overlayfs"
 						? await this.adoptBranchMount(
-								leases, driver, sourceRoot, root, live ? sourceRoot : lowerRoot,
+								attach, driver, sourceRoot, root, live ? sourceRoot : lowerRoot,
 								preserveHardlinks, options, thinkfsGeneration, undefined, options.signal,
 							)
 						: undefined;
@@ -8039,7 +8048,7 @@ async function createWorkspaceTransactionDriver(
 				checkpoint: () => (activeCapture === capture ? capture.latest?.handle : undefined),
 				extractInterval: (checkpointHandle, ownership, signal, hasActiveWriters) =>
 					extractInterval(capture, checkpointHandle, ownership, signal, hasActiveWriters),
-				finish: (ownership, finishSignal) => finish(capture, ownership, finishSignal),
+				finish: (ownership, finishSignal, options) => finish(capture, ownership, finishSignal, options),
 				abort: () => abort(capture),
 			};
 		});
@@ -8697,6 +8706,7 @@ async function createWorkspaceTransactionDriver(
 		delta: Extract<WorkspaceTransactionDelta, { readonly complete: true }>,
 		signal?: AbortSignal,
 	): Promise<WorkspaceTransactionDelta> {
+		if (disposed) return { complete: false, reason: "workspace_transaction_unavailable" };
 		await using retained = new LeaseScope();
 		const thinkfsLease = workspace.thinkfsGeneration?.retain();
 		if (thinkfsLease) retained.defer(() => thinkfsLease.release());
@@ -8730,18 +8740,20 @@ async function createWorkspaceTransactionDriver(
 			const afterEntry = afterSnapshot.entries.get(effect.relativePath);
 			if (afterEntry?.kind === "file" && records.has(afterEntry.changeDigest)) childPins.pin(afterEntry.changeDigest);
 		}
-		for (const [raw, access] of owned.observed) {
-			const recordWalk = (followFinal: boolean) => {
-				const walked = walkEndpoint(cp.snapshot, raw, followFinal);
-				if (walked.resolved !== undefined) collectFile(walked.resolved);
-			};
-			if (access.followAt !== undefined || access.dirFollowAt !== undefined) recordWalk(true);
-			if (access.noFollowAt !== undefined || access.dirNoFollowAt !== undefined) recordWalk(false);
-		}
-		if (delta.resolvedTargets) {
-			for (const resolved of delta.resolvedTargets.values()) {
-				collectFile(resolved.target);
-				for (const lookup of resolved.baselineLookups) collectFile(lookup);
+		if (cp.versions.unresolvedCount) {
+			for (const [raw, access] of owned.observed) {
+				const recordWalk = (followFinal: boolean) => {
+					const walked = walkEndpoint(cp.snapshot, raw, followFinal);
+					if (walked.resolved !== undefined) collectFile(walked.resolved);
+				};
+				if (access.followAt !== undefined || access.dirFollowAt !== undefined) recordWalk(true);
+				if (access.noFollowAt !== undefined || access.dirNoFollowAt !== undefined) recordWalk(false);
+			}
+			if (delta.resolvedTargets) {
+				for (const resolved of delta.resolvedTargets.values()) {
+					collectFile(resolved.target);
+					for (const lookup of resolved.baselineLookups) collectFile(lookup);
+				}
 			}
 		}
 		if (toResolve.length) {
@@ -8858,13 +8870,14 @@ async function createWorkspaceTransactionDriver(
 		capture: SessionCapture,
 		ownership?: () => Promise<WorkspaceTransactionOwnership | undefined>,
 		signal?: AbortSignal,
+		options?: { readonly quiescent?: boolean; readonly terminal?: boolean },
 	): Promise<WorkspaceTransactionDelta> {
 		const settled = await lock.serialize(async (): Promise<SettledAfter | { readonly reason: string } | undefined> => {
 			if (activeCapture !== capture) return;
 			activeCapture = undefined;
 			if (!capture.initial) return { reason: capture.boundaryFailure ?? initialFailure ?? "workspace_transaction_unavailable" };
 			try {
-				const boundary = await sampleBoundary(false, false);
+				const boundary = await sampleBoundary(false, false, options?.quiescent, options?.terminal);
 				const after = boundary.versions.snapshot;
 				return {
 					after, versions: boundary.versions, fenced: boundary.fenced,
@@ -8891,7 +8904,7 @@ async function createWorkspaceTransactionDriver(
 			if (!transferred) capture.pins.release();
 		}
 	}
-	async function sampleBoundary(overlapped = false, eager = !overlapped, quiescent = false) {
+	async function sampleBoundary(overlapped = false, eager = !overlapped, quiescent = false, terminal = false) {
 		const finishStartedAt = Date.now();
 		const settleOverlapped = async (
 			earlier: WorkspaceStructureSnapshot,
@@ -8908,6 +8921,14 @@ async function createWorkspaceTransactionDriver(
 			for (let attempt = 0; attempt < speculativeConfig().filesystem.stabilityAttempts; attempt++) {
 				const currentAt = Date.now();
 				const current = await captureStructure();
+				if (quiescent && terminal) {
+					if (!sameWorkspaceChangeSnapshot(current, versions.snapshot)) {
+						collectStructureTransitions(versions.snapshot, current);
+						fencedMode = "none";
+						await retain(current, false);
+					}
+					return { versions, racing: [], startedAt: currentAt, finishStartedAt, capturedAt: Date.now(), fenced: fencedMode !== "none" };
+				}
 				const fencedSatisfied = eager ? fencedMode === "eager" : fencedMode !== "none";
 				if (fencedSatisfied && sameWorkspaceChangeSnapshot(current, versions.snapshot))
 					return { versions, racing: [], startedAt: currentAt, finishStartedAt, capturedAt: Date.now(), fenced: true };

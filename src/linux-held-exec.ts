@@ -1325,7 +1325,7 @@ export interface HeldObservation {
 	readonly decide: (process: HeldExecProcess) => Promise<HeldExecDecision>;
 	readonly descriptors?: boolean;
 	readonly skipRoot?: boolean;
-	readonly useFilter?: boolean | "speculative";
+	readonly useFilter?: boolean;
 }
 export interface HeldExecAttachment {
 	readonly pid?: number;
@@ -1369,13 +1369,7 @@ export class LinuxHeldExecBoundary {
 	private readonly filterPath: string;
 	private filterFd?: number;
 	private filterSeq = 0;
-	private filterPayloadEnd = HELD_FILTER_HEADER;
 	private readonly filterBuf = Buffer.alloc(HELD_FILTER_BYTES);
-	private readonly specFilterPath: string;
-	private specFilterFd?: number;
-	private specFilterSeq = 0;
-	private specFilterFiltered = false;
-	private readonly specHeaderBuf = Buffer.alloc(HELD_FILTER_HEADER);
 	get endpoint() {
 		return this.socketPath;
 	}
@@ -1387,8 +1381,6 @@ export class LinuxHeldExecBoundary {
 		this.observerBinary = native.observer;
 		this.socketPath = socketPath;
 		this.filterPath = `${socketPath}.filter`;
-		this.specFilterPath = `${socketPath}.spec-filter`;
-		this.specHeaderBuf.writeUInt32LE(1, 4);
 		this.server = net.createServer({ allowHalfOpen: true }, (socket) => {
 			this.sockets.add(socket);
 			socket.on("error", () => socket.destroy());
@@ -1463,29 +1455,8 @@ export class LinuxHeldExecBoundary {
 		writeSync(fd, this.filterBuf, 4, payloadEnd - 4, 4);
 		const even = (odd + 1) >>> 0;
 		this.filterSeq = even;
-		this.filterPayloadEnd = payloadEnd;
 		this.filterBuf.writeUInt32LE(even, 0);
 		writeSync(fd, this.filterBuf, 0, 4, 0);
-		if (this.specFilterFiltered) this.writeSpecFilter();
-	}
-	private writeSpecFilter(): void {
-		const fd = this.specFilterFd;
-		if (fd === undefined) return;
-		const odd = (this.specFilterSeq + 1) >>> 0;
-		this.specHeaderBuf.writeUInt32LE(odd, 0);
-		writeSync(fd, this.specHeaderBuf, 0, 4, 0);
-		if (this.specFilterFiltered) writeSync(fd, this.filterBuf, 4, this.filterPayloadEnd - 4, 4);
-		else writeSync(fd, this.specHeaderBuf, 4, HELD_FILTER_HEADER - 4, 4);
-		const even = (odd + 1) >>> 0;
-		this.specFilterSeq = even;
-		this.specHeaderBuf.writeUInt32LE(even, 0);
-		writeSync(fd, this.specHeaderBuf, 0, 4, 0);
-	}
-	/** Live-switch speculative observers between full child capture and kernel-side cache filtering. */
-	setSpeculativeFilter(filtered: boolean): void {
-		if (this.specFilterFiltered === filtered) return;
-		this.specFilterFiltered = filtered;
-		this.writeSpecFilter();
 	}
 	static async open(options: LinuxHeldExecOptions): Promise<LinuxHeldExecBoundary> {
 		if (process.platform !== "linux" || process.arch !== "x64") throw new Error("x86-64 Linux required");
@@ -1530,15 +1501,7 @@ export class LinuxHeldExecBoundary {
 			);
 			ftruncateSync(filterFd, HELD_FILTER_BYTES);
 			boundary.filterFd = filterFd;
-			const specFilterFd = openSync(
-				boundary.specFilterPath,
-				constants.O_CREAT | constants.O_RDWR | constants.O_TRUNC | constants.O_NOFOLLOW,
-				0o600,
-			);
-			ftruncateSync(specFilterFd, HELD_FILTER_BYTES);
-			boundary.specFilterFd = specFilterFd;
 			boundary.updateFilter(true);
-			boundary.writeSpecFilter();
 			options.signal?.throwIfAborted();
 			return boundary;
 		} catch (error) {
@@ -1639,11 +1602,9 @@ export class LinuxHeldExecBoundary {
 					...(options.descriptors ? { PI_SPEC_HELD_EXEC_DESCRIPTORS: "1" } : {}),
 					...(options.skipRoot ? { PI_SPEC_HELD_EXEC_ROOT: "skip" } : {}),
 					...(canonicalSourceRoot ? { PI_SPEC_HELD_EXEC_SOURCE_ROOT: canonicalSourceRoot } : {}),
-					...(options.useFilter === "speculative" && this.specFilterFd !== undefined
-						? { PI_SPEC_HELD_EXEC_FILTER: this.specFilterPath }
-						: options.useFilter === true && this.filterFd !== undefined
-							? { PI_SPEC_HELD_EXEC_FILTER: this.filterPath }
-							: {}),
+					...(options.useFilter === true && this.filterFd !== undefined
+						? { PI_SPEC_HELD_EXEC_FILTER: this.filterPath }
+						: {}),
 				},
 			}),
 		);
@@ -1713,13 +1674,7 @@ export class LinuxHeldExecBoundary {
 				this.filterFd = undefined;
 				try { closeSync(fd); } catch {}
 			}
-			if (this.specFilterFd !== undefined) {
-				const fd = this.specFilterFd;
-				this.specFilterFd = undefined;
-				try { closeSync(fd); } catch {}
-			}
 			await rm(this.filterPath, { force: true }).catch(() => undefined);
-			await rm(this.specFilterPath, { force: true }).catch(() => undefined);
 			await rm(this.socketPath, { force: true }).catch(() => undefined);
 		}));
 	}

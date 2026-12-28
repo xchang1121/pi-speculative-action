@@ -42,6 +42,8 @@ import {
 	isForegroundPriority,
 	nonNegativeFinite as finiteValue,
 	positiveCount,
+	runDetachedBackground,
+	waitForForegroundDrain,
 	withForegroundPriority,
 	withPromotablePriority,
 } from "./primitives.ts";
@@ -996,13 +998,30 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 				branch = evaluation.output;
 				forkSignal.throwIfAborted();
 				const rejected = branch.inputsOnly || entry.outcome || (!branch.servedTo && this.hooks.reject?.(branch.output));
-				if (rejected || route.reuse === "exclusive_branch")
+				const deferBoostedInputs = !rejected && route.reuse === "exclusive_branch" && entry.lease.isBoosted;
+				if (!deferBoostedInputs && (rejected || route.reuse === "exclusive_branch"))
 					await this.keepInputs(entry, branch, evaluation.computation, false);
 				forkSignal.throwIfAborted();
 				if (rejected || entry.outcome) throw rejectedOutput;
 				this.finishRunning(entry);
 				this.retain(entry, branch, evaluation.computation);
 				this.hooks.event?.(call, id, route, "succeeded", performance.now() - started, branch);
+				if (deferBoostedInputs) {
+					const settledBranch = branch;
+					void this.lifetime.track(
+						runDetachedBackground(async () => {
+							await waitForForegroundDrain();
+							if (entry.disposed || entry.committing || phase(entry) !== "settled" || candidateBranch(entry) !== settledBranch) return;
+							const releasePin = entry.lease.retain();
+							try {
+								await this.keepInputs(entry, settledBranch, evaluation.computation, false);
+							} finally {
+								this.unpin(entry, releasePin);
+								this.trim();
+							}
+						}),
+					);
+				}
 			} catch (error) {
 				if (branch && !candidateBranch(entry)) await this.lifetime.release(branch);
 				if (entry.lease.launchOwner === "authoritative") return;

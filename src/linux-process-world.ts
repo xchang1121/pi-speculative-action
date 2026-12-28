@@ -221,7 +221,12 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 		);
 		const deliver = (commit: () => Promise<ToolSettlement>) => () => session.lease.claimCommit(commit);
 		const dispose = branch.dispose?.bind(branch);
+		const executionMetrics = {
+			...branch.executionMetrics,
+			get reuse() { return session.metrics(); },
+		};
 		return Object.assign(branch, {
+			executionMetrics,
 			effectFree: branch.effectFree === true && valid,
 			capturedBytes: branch.capturedBytes + (session.evidenceBytes?.() ?? 0),
 			computationDependencies: session.computationDependencies(),

@@ -25,6 +25,8 @@ import { resolveSpeculativeConfig, withSpeculativeConfig } from "../src/index.ts
 import { LinuxProcessReuseBackend } from "../src/linux-process-backend.ts";
 import { createLinuxProcessExecutionWorld } from "../src/linux-process-world.ts";
 import { resolvePiToolInvocation } from "../src/pi-tool-invocation.ts";
+import { SubcomputeService } from "../src/subcompute.ts";
+import { WorkspaceSandboxService } from "../src/workspace-sandbox.ts";
 import { systemHost } from "./agent-system-fixture.ts";
 import { bindBashFixture, createLinuxProcessBenchmark, textOutput } from "./linux-process-fixture.ts";
 
@@ -639,6 +641,55 @@ linux.for([false, true])("public speculative execution survives memory eviction 
 		expect(backend.actorMetrics().wholeCommandHits, backend.actorMetrics().lastError).toBe(before + 1);
 		expect(host.actors.at(-1)?.computation?.reusedComputeMs).toBeGreaterThan(0);
 	} finally { await host.dispose(); await rm(root, { recursive: true, force: true }); }
+});
+
+linux("session seal revalidates subcompute channels and blocks unproven root publication", { timeout: 60000 }, async () => {
+	const root = await mkdtemp(path.join(os.homedir(), "pi-subcompute-seal-"));
+	const [cwd, storeRoot] = [path.join(root, "workspace"), path.join(root, "cache")];
+	await mkdir(cwd);
+	await writeFile(path.join(cwd, "input.txt"), "before\n");
+	execFileSync("cc", [fileURLToPath(new URL("./subcompute-process.c", import.meta.url)), "-o", path.join(cwd, "subcompute-process")]);
+	const config = resolveSpeculativeConfig({
+		storage: { root: storeRoot },
+		subcomputation: { exposeToControlledProcesses: true },
+		processReuse: { replayAcceptedTaints: [...BASE_TAINTS] },
+	});
+	const backend = withSpeculativeConfig(config, () => new LinuxProcessReuseBackend({ storeRoot }));
+	const sandbox = withSpeculativeConfig(config, () => new WorkspaceSandboxService(backend.store));
+	const subcompute = withSpeculativeConfig(config, () => new SubcomputeService(cwd, backend.store, () => 4 * 1024 * 1024));
+	try {
+		const baseEnv = { PATH: "/usr/bin:/bin", HOME: os.homedir(), LANG: "C", PWD: cwd };
+		const subEnv = await withSpeculativeConfig(config, () => subcompute.controlledEnvironment(baseEnv));
+		const environment = { ...baseEnv, ...subEnv };
+		const command = "./subcompute-process";
+		const invocation = resolvePiToolInvocation("bash", { command }, { cwd, environment, shellPath: "/bin/bash" })!.process!;
+		await withSpeculativeConfig(config, () =>
+			sandbox.withWorkspace(cwd, async (workspace) => {
+				const session = await backend.open({ sourceRoot: cwd, workspace, adoptable: true, invocation });
+				try {
+					const out: Buffer[] = [];
+					const res = await session.executor.execute({
+						command, cwd, environment,
+						onData: (chunk) => out.push(Buffer.from(chunk)),
+					});
+					expect(res.exitCode).toBe(0);
+					expect(Buffer.concat(out).toString()).toBe("before\n");
+					// Revoke the subcompute scope after child exit but before session seal.
+					await subcompute.dispose();
+					await session.seal();
+					expect(session.delivery.unadoptable?.()).toBe(true);
+					expect(session.delivery.metrics().wholeCommandPublished).toBe(0);
+				} finally {
+					await session.close();
+				}
+			}),
+		);
+	} finally {
+		await subcompute.dispose();
+		await backend.dispose();
+		await sandbox.dispose();
+		await rm(root, { recursive: true, force: true });
+	}
 });
 
 linux("samples mutable self memory nodes, isolates concurrent child scheduling probes, and matches kernel SCHED_BATCH reset-on-fork inheritance", async () => {
