@@ -1298,8 +1298,7 @@ interface ProcessConsumer {
 	readonly session?: ActiveSession;
 	readonly inputs?: ProcessWait["inputs"];
 	readonly computation?: ProcessComputation;
-	readonly parentProof?: ReturnType<typeof executionDomainProof>;
-	readonly validationCache?: SharedValidationCache;
+	readonly watch?: RootWatchState;
 	readonly delivery: "ready" | {
 		onRetryAfterDelivery?: () => void;
 		acquireExecution?: ExecutionResourceContext["acquireExecution"];
@@ -2064,7 +2063,6 @@ export class LinuxProcessReuseBackend {
 			const rootWatch = this.watchRoot(ready.collector, options.sourceRoot);
 			const proof = rootWatch.proof;
 			if (proof.reason) throw new Error(proof.reason);
-			const validationCache = rootWatch.validationCache;
 			const recording = ready.collector.open();
 			let trace: ReturnType<typeof traceTail>;
 			try {
@@ -2305,7 +2303,7 @@ export class LinuxProcessReuseBackend {
 					try {
 						const decision = await this.decideHeldExec(
 							held, held.scope, activeRecord, channel?.identity, info => { replayedInfo = info; },
-							preBarrier, proof, validationCache, lease,
+							preBarrier, rootWatch, lease,
 						);
 						if (decision.kind === "continue") {
 							continued = true;
@@ -2617,12 +2615,12 @@ export class LinuxProcessReuseBackend {
 				? { complete: evidence.complete, ...(targetTree ? { tree: targetTree } : {}), taints: evidence.taints }
 				: evidence;
 			const rootWatch = this.watchRoot(ready.collector, session.sourceRoot);
-			const proof = rootWatch.proof.snapshot();
+			const { proof, validation } = rootValidation(rootWatch);
 			try {
 				const result = await validateDynamicDependencyCertificate(targetCert, {
 					acceptedTaints: acceptedReplayTaints(),
 					maxFileBytes: speculativeConfig().filesystem.maxLogicalBytes,
-					...sharedCacheValidation(rootWatch.validationCache, rootWatch.proof),
+					...validation,
 					signal, failFast: true, collectProofs: true,
 				});
 				if (signal.aborted) return admissionFailure("indeterminate", "process_session_disposed");
@@ -2720,7 +2718,7 @@ export class LinuxProcessReuseBackend {
 							session.task.computations.push({ ...session.preparation, owned: true });
 						}
 						session.sealing.privateSince ??= Date.now();
-						session.sealing.hostSince ??= session.hostProof.version();
+						session.sealing.hostSince ??= session.rootWatch.proof.version();
 						await (session.sealing.transaction ??= session.workspace.transactions.begin());
 						return operation();
 					}),
@@ -2891,7 +2889,6 @@ export class LinuxProcessReuseBackend {
 		// Match host root's permission bits on the private upper staging root to avoid permission drift.
 		await chmod(upper, Number(hostRoot.mode & 0o7777n));
 		const rootWatch = this.watchRoot(ready.collector, sourceRoot);
-		const hostProof = rootWatch.proof;
 		if (workspaceDomain) allocation.defer(input.workspace.structure.retain!(workspaceDomain));
 		const mounts: SessionMountLayer[] = [{ kind: "workspace", mountPath: sourceRoot }];
 		const stagePrivateOverlay = async (
@@ -2987,12 +2984,10 @@ export class LinuxProcessReuseBackend {
 			writers: workspaceWriterRecords(input.workspace),
 			writersByPid: new Map<number, SessionWriter[]>(),
 			rootWatch,
-			hostProof,
 			domain,
 			metadata,
 			mounts, privateWork, tmpStage,
 			workspaceDomain,
-			validationCache: rootWatch.validationCache,
 			retainedChannels: new Set<NonNullable<ReturnType<typeof controlledSubcomputeChannel>>>(),
 			resources,
 			privateUpper: upper,
@@ -3589,7 +3584,7 @@ export class LinuxProcessReuseBackend {
 							taints: dependencyCertificate?.taints,
 						})}`;
 					try {
-						const runHostSince = domain ? session.hostProof.version() : session.sealing.hostSince;
+						const runHostSince = domain ? session.rootWatch.proof.version() : session.sealing.hostSince;
 						let rootPid: number | undefined;
 						const tail =
 							domain?.rootTrace ??
@@ -3655,7 +3650,7 @@ export class LinuxProcessReuseBackend {
 						const changedWorkspaceFiles = new Set<string>();
 						const seenExternalMissing = new Set<string>();
 						const seenExternalStats = new Map<string, Sha256Digest>();
-						const hostTracker = runHostSince !== undefined ? session.hostProof.createTracker(runHostSince) : undefined;
+						const hostTracker = runHostSince !== undefined ? session.rootWatch.proof.createTracker(runHostSince) : undefined;
 						const isTrackableExternal = (rawPath: string, snap: LiveProbeView): string | undefined => {
 							if (snap.writtenPaths?.has(rawPath)) return undefined;
 							const info = boundary.classify(rawPath);
@@ -4830,7 +4825,7 @@ export class LinuxProcessReuseBackend {
 	}
 	private async plan(
 		{ weakKeys, executablePath, commandKey }: ReturnType<typeof processLookupKeys>,
-		{ projection, session, computation = session?.task, signal, parentProof, validationCache }: ProcessConsumer,
+		{ projection, session, computation = session?.task, signal, watch }: ProcessConsumer,
 		live?: readonly ProcessProvenanceCertificate[],
 		excludedCertificates?: ReadonlySet<Sha256Digest>,
 		artifacts?: ReadonlyMap<Sha256Digest, VerifiedArtifactClosure>,
@@ -4846,13 +4841,11 @@ export class LinuxProcessReuseBackend {
 			(candidate.execution.authority === "actor" && stableEqual(session.deniedPaths, denied) &&
 				actorReplayProducer(candidate, denied));
 		await using privateReads = session ? FilesystemReadView.ambient() : undefined;
-		const parent = parentProof && !parentProof.reason && parentProof.root === projection.sourceRoot ? parentProof : undefined;
-		const fallback = !session && (!parent || !validationCache)
-			? this.watchRoot((await this.resolveReady()).collector, projection.sourceRoot)
-			: undefined;
-		const activeProof = session ? undefined : parent ?? fallback!.proof;
-		const activeValidationCache = session?.validationCache ?? validationCache ?? fallback?.validationCache;
-		let proof = activeProof?.snapshot();
+		const host = session ? undefined : rootValidation(
+			watch && !watch.proof.reason && watch.root === projection.sourceRoot
+				? watch : this.watchRoot((await this.resolveReady()).collector, projection.sourceRoot),
+		);
+		let proof = host?.proof;
 		const privateUpperSnapshots = session
 			? new Map(
 					session.mounts.flatMap((layer) => {
@@ -4931,7 +4924,7 @@ export class LinuxProcessReuseBackend {
 													w.evidence?.complete && w.external?.includes(logical))) return;
 												if (!proof) {
 													privateSince = Date.now();
-													proof = session.hostProof.snapshot();
+													proof = session.rootWatch.proof.snapshot();
 												}
 												if (proof.reason || realpathSync.native(physical) !== physical ||
 													!sameFilesystemIdentity(stat, lstatSync(physical, { bigint: true }))) return;
@@ -4941,11 +4934,7 @@ export class LinuxProcessReuseBackend {
 										},
 									}),
 							acceptedTaints: acceptedReplayTaints(),
-							...(session
-								? sharedCacheValidation(session.validationCache, session.hostProof)
-								: activeValidationCache && activeProof && !activeProof.reason
-									? sharedCacheValidation(activeValidationCache, activeProof)
-									: {}),
+							...(session ? sharedCacheValidation(session.rootWatch.validationCache, session.rootWatch.proof) : host?.validation),
 							...(session ? (() => {
 								const ws = session.workspace, isWs = (p: string) => projection.isWorkspacePhysical(p);
 								return {
@@ -5050,8 +5039,7 @@ export class LinuxProcessReuseBackend {
 		parentSteps?: string,
 		onReplay?: (info: ReplayedActorChild) => void,
 		preBarrier = false,
-		parentProof?: ReturnType<typeof executionDomainProof>,
-		validationCache?: SharedValidationCache,
+		watch?: RootWatchState,
 		waiterLease?: ComputationLease,
 	): Promise<HeldExecDecision> {
 		return withForegroundPriority(async () => {
@@ -5163,7 +5151,7 @@ export class LinuxProcessReuseBackend {
 				return continued();
 			}
 			const result = await this.acquireProcess(keys, {
-				projection, scope, signal: process.signal, parentProof, validationCache, waiterLease, delivery: "ready",
+				projection, scope, signal: process.signal, watch, waiterLease, delivery: "ready",
 			});
 			const acquired = result.kind === "hit" ? result : undefined;
 			settle = acquired?.settle;
@@ -6776,8 +6764,8 @@ async function captureDependencies(
 		taints.add("clock");
 		return stripped;
 	};
-	let cachedPureAtime: ReturnType<typeof session.hostProof.pureAtime> | undefined;
-	const getPureAtime = () => (cachedPureAtime ??= session.hostProof.pureAtime(captureSince));
+	let cachedPureAtime: ReturnType<typeof session.rootWatch.proof.pureAtime> | undefined;
+	const getPureAtime = () => (cachedPureAtime ??= session.rootWatch.proof.pureAtime(captureSince));
 	const prefetchPureAtime = async (targets: Iterable<{ readonly path: string; readonly follow: boolean }>) => {
 		if (captureSince === undefined) return;
 		const pure = getPureAtime();
@@ -7523,7 +7511,7 @@ async function captureDependencies(
 	const sealedHostTree = mergeInto(createEvidenceTree(localHostDeps), inheritedHostTree, "dependency_changed_during_execution:host_proof");
 	const sealedSegments: SealedProofSegment[] = [];
 	if (sealedHostTree) {
-		const hostProofView = session.hostProof.at(captureSince);
+		const hostProofView = session.rootWatch.proof.at(captureSince);
 		const hostValidate = hostProofView.seal(iterateEvidenceLeaves(sealedHostTree), (target) => target, undefined, hostFacts.capturedProofs, false, {
 			trustCapturedChains: true,
 		});
@@ -7673,7 +7661,7 @@ async function captureDependencies(
 				() => { wsConflict = true; },
 			);
 			if (sealedWorkspaceTree && !wsConflict) {
-				const wsProofView = session.hostProof.at(captureSince);
+				const wsProofView = session.rootWatch.proof.at(captureSince);
 				const wsValidate = wsProofView.seal(
 					iterateEvidenceLeaves(sealedWorkspaceTree),
 					(target) => target,
@@ -7718,13 +7706,19 @@ function buildDirectAncestorChain(
 		cur = parent;
 	}
 }
+/** Bind the lookup and its continuity proof to one version of the same watch. */
+function rootValidation(watch: RootWatchState) {
+	const since = watch.proof.version();
+	const proof = watch.proof.at(since);
+	return { proof, validation: proof.reason ? {} : sharedCacheValidation(watch.validationCache, proof, () => since) };
+}
 function sharedCacheValidation(
 	sharedCache: SharedValidationCache,
 	proof: ReturnType<typeof executionDomainProof>,
+	cacheVersion = () => proof.version(),
 ) {
 	return {
-		sharedCache,
-		cacheVersion: () => proof.version(),
+		sharedCache, cacheVersion,
 		cacheChanges: (since: bigint, inputs: Parameters<typeof proof.changes>[1]) => proof.changes(since, inputs),
 	};
 }
