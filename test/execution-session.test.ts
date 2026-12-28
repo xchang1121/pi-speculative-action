@@ -1499,8 +1499,9 @@ test("exited sealing frees execution slots while foreground handles failed work 
 		drain: gated(), delivery: gated(), left: gated(), right: gated() };
 	const signals: Record<string, AbortSignal> = {};
 	const pendingOut = gated();
+	let maxConcurrentActions = 3;
 	const session = new LocalExecutionSession<string>({
-		settings: () => ({ maxConcurrentActions: 3, resourceCacheMaxEntries: 16, resourceCacheMaxBytes: 4096 }),
+		settings: () => ({ maxConcurrentActions, resourceCacheMaxEntries: 16, resourceCacheMaxBytes: 4096 }),
 		key: async (call) => PI_ACTION_SEMANTICS.buildKey(call.tool, call.input, process.cwd(), undefined, { fingerprint: "sandbox" }),
 		effect: (key) => PI_ACTION_SEMANTICS.effect(key),
 		route: async () => route,
@@ -1591,6 +1592,13 @@ test("exited sealing frees execution slots while foreground handles failed work 
 			.toMatchObject({ status: "rejected", reason: "concurrency_limit" });
 		gates.delivery.release();
 		expect(await delivery).toMatchObject({ served: true, producerRunID: takeover.runID, output: "native:prelaunch" });
+		// A two-slot shortfall with only one unclaimed slot still retires that one producer.
+		session.release(left.runID);
+		expect(signals.left!.aborted).toBe(false);
+		maxConcurrentActions = 1;
+		await session.execute({ tool: "bash", input: { command: "fg-partial" } });
+		expect(signals.left!.aborted).toBe(true);
+		expect(signals.right!.aborted).toBe(false);
 		gates.left.release();
 		gates.right.release();
 		await Promise.all([left.completion, right.completion]);
