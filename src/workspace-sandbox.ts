@@ -1640,6 +1640,11 @@ export interface WorkspaceSandboxOptions extends LinuxOverlayfsOptions, ThinkfsC
 	/** Optional cancellation signal propagated through snapshot capture, materialization, and metadata setup. */
 	readonly signal?: AbortSignal;
 }
+/** Names describe the frozen tree even when a host timestamp cannot stand for its bytes. */
+export interface WorkspaceHostBaseline {
+	readonly stats: ReadonlyMap<string, BigIntStats>;
+	readonly settled: (stat: BigIntStats) => boolean;
+}
 export interface SandboxWorkspaceContext {
 	readonly contents?: ContentChunkPool;
 	readonly sourceRoot: string;
@@ -1659,7 +1664,7 @@ export interface SandboxWorkspaceContext {
 	/** Return a proven SHA-256 content digest for an unmodified baseline file (symmetric across ThinkFS and OverlayFS). */
 	readonly baselineDigest?: (physicalPath: string, stat: BigIntStats, logicalPath: string) => Sha256Digest | undefined;
 	/** Host baseline stats captured when mounting a live lower view, keyed by normalized relative path. */
-	readonly liveOriginal?: ReadonlyMap<string, BigIntStats>;
+	readonly hostBaseline?: WorkspaceHostBaseline;
 	/** Root entry names owned by the isolation substrate and invisible to effect observation. */
 	readonly observationExcludes: readonly string[];
 	/** Driver-native content-free structure view shared by outer and nested process observers. */
@@ -1683,7 +1688,7 @@ export interface SandboxWorkspaceObservation {
 	readonly sourceDevice: bigint;
 	readonly initialStructure: WorkspaceStructureSnapshot;
 	readonly liveLower?: boolean;
-	readonly liveOriginal?: ReadonlyMap<string, BigIntStats>;
+	readonly hostBaseline?: WorkspaceHostBaseline;
 	readonly thinkfsGeneration?: ThinkfsBaselineGeneration;
 	readonly metadata?: Awaited<ReturnType<typeof preserveSnapshotMetadata>> | Awaited<ReturnType<typeof preserveLiveOverlayMetadata>>;
 	readonly overlay?: {
@@ -1806,6 +1811,7 @@ function createWorkspaceObservation(
 	inputs?: ResourceObjectInputs,
 ): WorkspaceObservation {
 	let workspace!: WorkspaceObservation;
+	const { hostBaseline } = data;
 	const readBase = async (
 		resource: string,
 		maxBytes: number,
@@ -1820,8 +1826,8 @@ function createWorkspaceObservation(
 				identity: file.stat,
 			};
 		}
-		const expected = data.liveLower ? data.liveOriginal?.get(resource) : undefined;
-		if (expected) {
+		const expected = hostBaseline?.stats.get(resource);
+		if (expected && hostBaseline?.settled(expected)) {
 			if (!expected.isFile()) return undefined;
 			if (expected.size > BigInt(maxBytes)) throw new Error("workspace input exceeds capture limit");
 			const hostPath = path.join(data.sourceRoot, resource);
@@ -1830,14 +1836,7 @@ function createWorkspaceObservation(
 				if (thinkfsGen) return undefined;
 				throw error;
 			});
-			if (
-				state?.identity &&
-				state.identity.dev === expected.dev &&
-				state.identity.ino === expected.ino &&
-				state.identity.size === expected.size &&
-				state.identity.mtimeNs === expected.mtimeNs &&
-				state.identity.ctimeNs === expected.ctimeNs
-			) {
+			if (state?.identity && sameFilesystemIdentity(state.identity, expected)) {
 				const settled = settledFilesystemStat(state.identity, takenAtMs, hostPath)
 					? fileIdentity(state.identity)
 					: undefined;
@@ -1869,12 +1868,12 @@ function createWorkspaceObservation(
 			const getBaselineIndex = (): ThinkfsJournalBaselineIndex | undefined => {
 				if (baselineIndexCache !== undefined) return baselineIndexCache ?? undefined;
 				baselineIndexCache = null;
-				const { liveOriginal, metadata } = data;
+				const { metadata } = data;
 				const pins = metadata?.pinnedByResource;
 				const binding = metadata && "journalBinding" in metadata ? metadata.journalBinding : undefined;
-				if (!liveOriginal || (!pins && !binding)) return undefined;
+				if (!hostBaseline || (!pins && !binding)) return undefined;
 				const byHostIno = new Map<bigint, { paths: string[]; isDir: boolean; sourceIno: bigint }>();
-				for (const [rel, st] of liveOriginal) {
+				for (const [rel, st] of hostBaseline.stats) {
 					const ino = pins
 						? pins.get(rel)?.ino
 						: rel ? binding?.rows.get(rel)?.physical.ino ?? st.ino : binding?.rootIno;
@@ -1927,7 +1926,7 @@ function createWorkspaceObservation(
 		const physical = overlayPhysicalStats(hostStat, hostStat.isFile() ? 1n : hostStat.nlink, true);
 		return [{ ...physical, dev: overlayDevId! } as BigIntStats, hostStat, 0];
 	};
-	const liveSourceIdentity = data.liveLower
+	const liveSourceIdentity = hostBaseline
 		? (stat: BigIntStats): BigIntStats | undefined => {
 				if (!stat.isFile()) return undefined;
 				const row = workspaceMapping(data, stat);
@@ -1936,16 +1935,16 @@ function createWorkspaceObservation(
 				return stat.size === physical.size &&
 					stat.mtimeNs === physical.mtimeNs &&
 					stat.ctimeNs === physical.ctimeNs &&
-					source.isFile()
+					source.isFile() && hostBaseline.settled(source)
 					? source
 					: undefined;
 			}
 		: undefined;
 	const baselineDigest: SandboxWorkspaceContext["baselineDigest"] =
-		liveSourceIdentity && (!data.thinkfsGeneration || data.liveOriginal)
+		liveSourceIdentity
 			? (_physicalPath, stat, logicalPath) => {
 					const source = liveSourceIdentity(stat);
-					if (!source || Number(source.size) !== Number(stat.size)) return undefined;
+					if (!source || source.size !== stat.size) return undefined;
 					const cached = cachedCapture(source, logicalPath);
 					return cached ? (`sha256:${cached.hash}` as Sha256Digest) : undefined;
 				}
@@ -1954,7 +1953,7 @@ function createWorkspaceObservation(
 		...data,
 		contents,
 		structure,
-		baselineVersion: data.thinkfsGeneration ?? data.liveOriginal ?? data.overlay?.baseline ?? data.baseline,
+		baselineVersion: data.thinkfsGeneration ?? hostBaseline?.stats ?? data.overlay?.baseline ?? data.baseline,
 		checkpointModified: () => data.checkpointPaths ?? data.baselineFrontier.keys(),
 		transactions: {
 			begin: async () => {
@@ -5612,6 +5611,8 @@ export class WorkspaceSandboxService {
 				}
 			}
 			const sourceChanges: WorkspaceObservation["sourceChanges"] = (opts) => versions.changesSince(branchCursor ?? cursor, opts);
+			const sourceDevice = original.get("")!.dev;
+			const frozenAtMs = thinkfsGeneration?.capturedAtMs;
 			const data: SandboxWorkspaceObservation = {
 				sandboxRoot, clock,
 				id: randomUUID(),
@@ -5623,7 +5624,11 @@ export class WorkspaceSandboxService {
 				metadata,
 				initialStructure,
 				liveLower: !!live,
-				...(live && (!thinkfsGeneration || activeBaseline) ? { liveOriginal: original } : {}),
+				hostBaseline: live && (!thinkfsGeneration || activeBaseline) ? {
+					stats: original,
+					settled: (stat) => frozenAtMs === undefined ||
+						(stat.dev === sourceDevice && settledFilesystemStat(stat, frozenAtMs, sourceRoot)),
+				} : undefined,
 				...(overlay?.driver === "thinkfs" && thinkfsGeneration ? { thinkfsGeneration } : {}),
 				...(overlay
 					? {
@@ -5639,7 +5644,7 @@ export class WorkspaceSandboxService {
 							},
 						}
 					: {}),
-				sourceDevice: original.get("")!.dev,
+				sourceDevice,
 			};
 			// Keep the workspace private until the initial tree and all materialized inputs share a proven boundary.
 			const initial = readyLive?.boundary ?? structureBoundary(initialStructure);
@@ -7956,12 +7961,13 @@ async function createWorkspaceTransactionDriver(
 			if (ref.kind === "deferred") return captureDeferredDigest(key, entry, fenced, pinIn);
 			const cached = cachedVersionDigest(entry, pinIn);
 			if (cached) return cached;
-			const expected = workspace.liveLower && !workspace.baselineFrontier.has(key) ? workspace.liveOriginal?.get(key) : undefined;
-			if (expected?.isFile() && Number(expected.size) === entry.size) {
+			const expected = !workspace.baselineFrontier.has(key) ? workspace.hostBaseline?.stats.get(key) : undefined;
+			if (expected?.isFile() && Number(expected.size) === entry.size && workspace.hostBaseline?.settled(expected)) {
 				const hostPath = path.join(workspace.sourceRoot, key);
 				const cached = cachedCapture(expected, hostPath);
 				if (cached) return `sha256:${cached.hash}`;
 				const captured = await captureFileDigest(hostPath, speculativeConfig().filesystem.maxTreeBytes, undefined, true).catch(() => undefined);
+				assertAvailable();
 				if (captured && sameFilesystemIdentity(captured.stat, expected)) return `sha256:${captured.hash}`;
 			}
 			const content = (await readVersion(cpVersions, key, false, pinIn, fenced, detachedThinkfs))?.content;

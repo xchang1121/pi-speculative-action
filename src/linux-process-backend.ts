@@ -955,11 +955,11 @@ function mountsChanged(session: ProcessComputation) {
 type ActiveSession = Awaited<ReturnType<LinuxProcessReuseBackend["allocateSession"]>>["session"];
 /** Preimages and final effects use the same mount-relative versions, even after process exit. */
 function processInputView(session: ActiveSession, trace: TraceTail) {
-	const { sourceRoot, baselineFrontier, baselineVersion, liveOriginal } = session.workspace;
+	const { sourceRoot, baselineFrontier, baselineVersion, hostBaseline } = session.workspace;
 	return {
 		root: session.projection.workspaceRoot,
 		baseline: baselineVersion,
-		liveOriginal,
+		hostBaseline,
 		modified: (path: string) => {
 			if (trace.writtenPaths?.has(path)) return true;
 			if (!baselineFrontier?.size) return false;
@@ -3894,13 +3894,16 @@ export class LinuxProcessReuseBackend {
 									const sameUnmodified = (logical: string) => {
 										if (version.modified(logical) || wait.inputs!.modified(logical)) return false;
 										if (sameBaseline) return true;
-										if (!version.liveOriginal || !wait.inputs!.liveOriginal) return false;
+										const left = version.hostBaseline, right = wait.inputs!.hostBaseline;
+										if (!left || !right) return false;
 										const rel = relativeFilesystemPath(session.sourceRoot, logical);
 										if (rel === undefined) return false;
 										const key = slash(rel);
-										const a = version.liveOriginal.get(key);
-										const b = wait.inputs!.liveOriginal.get(key);
-										return (!a && !b) || Boolean(a && b && (sameFilesystemIdentity(a, b) || (a.isDirectory() && b.isDirectory())));
+										const a = left.stats.get(key);
+										const b = right.stats.get(key);
+										if (!a || !b) return a === b;
+										return (a.isDirectory() && b.isDirectory()) ||
+											(sameFilesystemIdentity(a, b) && left.settled(a) && right.settled(b));
 									};
 									for (let i = cursor; i < watched.observed.length; i++) {
 										if (wait.signal.aborted || stopped()) break;
@@ -6744,7 +6747,7 @@ async function captureDependencies(
 	const workspaceMetadataBaseline = (entry: WorkspaceStructureEntry | undefined, relative: string) =>
 		entry && "observed" in entry && entry.observed
 			? (session.workspace.projectMetadata?.(entry.observed) ?? entry.observed)
-			: session.workspace.liveOriginal?.get(relative);
+			: session.workspace.hostBaseline?.stats.get(relative);
 	const applyRelatimeStrip = (
 		dep: Extract<DynamicDependency, { kind: "metadata" }>,
 		opts: Parameters<typeof stripRelatimeMetadata>[2],
@@ -7513,14 +7516,15 @@ async function captureDependencies(
 			sealedSegments.push(makeSealedSegment(hostProofView, hostValidate, sealedHostTree));
 		}
 	}
-	const liveOriginal = session.workspace.liveOriginal;
+	const { hostBaseline } = session.workspace;
 	if (
 		continuity.sessionSeal === true &&
 		session.sealing.executions === 1 &&
 		sourceComplete &&
-		liveOriginal &&
+		hostBaseline &&
 		(localWorkspaceDeps.length > 0 || inheritedWorkspaceTree)
 	) {
+		const liveOriginal = hostBaseline.stats;
 		const sourceRootChain = buildDirectAncestorChain(
 			session.sourceRoot,
 			liveOriginal.get(""),
@@ -7604,7 +7608,7 @@ async function captureDependencies(
 				if (dep.kind === "file") {
 					if (
 						!live.isFile() || live.nlink !== 1n || (dep.aliases && dep.aliases.length > 1) ||
-						!sameFilesystemIdentity(st, live) ||
+						!sameFilesystemIdentity(st, live) || !hostBaseline.settled(st) ||
 						(dep.metadataDigest !== undefined && filesystemMetadataDigest(live) !== dep.metadataDigest)
 					)
 						return false;
@@ -7612,7 +7616,7 @@ async function captureDependencies(
 					if (
 						!live.isDirectory() ||
 						(dep.entriesDigest !== undefined
-							? checkpointAncestors.has(normPath) || !sameFilesystemIdentity(st, live)
+							? checkpointAncestors.has(normPath) || !sameFilesystemIdentity(st, live) || !hostBaseline.settled(st)
 							: live.dev !== st.dev || live.ino !== st.ino) ||
 						(dep.metadataDigest !== undefined && filesystemMetadataDigest(live) !== dep.metadataDigest)
 					)

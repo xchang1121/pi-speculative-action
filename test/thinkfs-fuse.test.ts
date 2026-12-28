@@ -1,3 +1,5 @@
+import { SpeculativeConfiguration } from "../src/config-schema.ts";
+import { cachedCapture, fileIdentity, rememberCapture } from "../src/filesystem-evidence.ts";
 import { execHostText, sha256Digest } from "../src/primitives.ts";
 import {
 	createThinkfsBranchDeltaTracker,
@@ -110,6 +112,38 @@ describe("ThinkFS FUSE + identity-blocks fallback driver", () => {
 			},
 		});
 		expect(snap.changes.some((c) => c.resource === "extra.txt")).toBe(true);
+		await snap.dispose?.();
+	});
+
+	it("ignores a later host digest with a stamp that was unsettled at the ThinkFS freeze", async ({ skip }) => {
+		const sandbox = new WorkspaceSandboxService();
+		await using _cleanup = onExit(() => sandbox.dispose());
+		if ((await sandbox.qualify({ driver: "thinkfs" })).driver !== "thinkfs") return skip("ThinkFS unavailable");
+		const repo = await mkdtemp(path.join(os.tmpdir(), "pi-thinkfs-stamp-"));
+		await using _rm = onExit(() => rm(repo, { recursive: true, force: true }));
+		const target = path.join(repo, "input");
+		await writeFile(target, "before");
+		const config = new SpeculativeConfiguration({ filesystem: { timestampQuietMs: 60_000, timestampQuietByFilesystem: {} } });
+		await sandbox.prepare(repo, { driver: "thinkfs", liveLower: true });
+		const snap = await sandbox.capture({
+			cwd: repo, driver: "thinkfs", liveLower: true,
+			execute: async (ws) => {
+				const stat = ws.hostBaseline!.stats.get("input")!;
+				const identity = fileIdentity(stat);
+				// Model two same-stamp writes without relying on the host clock tick.
+				const hash = sha256Digest("second").slice("sha256:".length);
+				rememberCapture({ identity, hash }, Number.MAX_SAFE_INTEGER);
+				await using _restore = onExit(async () => rememberCapture({ identity, hash: sha256Digest("before").slice("sha256:".length) }, 0));
+				const tx = await ws.transactions.begin();
+				await using _abort = onExit(() => tx.abort());
+				await config.run(async () => {
+					expect(cachedCapture(stat, target)?.hash).toBe(hash);
+					expect(ws.hostBaseline!.settled(stat)).toBe(false);
+					expect(await tx.before!.digest("input")).toBe(sha256Digest("before"));
+				});
+				return { result: { content: [], details: {} }, isError: false };
+			},
+		});
 		await snap.dispose?.();
 	});
 

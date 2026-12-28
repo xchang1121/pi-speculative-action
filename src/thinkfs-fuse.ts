@@ -93,6 +93,7 @@ export interface ThinkfsBaselineGeneration {
 	readonly branchId: string;
 	/** True only for the first baseline generation ever created in this fresh ThinkFS store. */
 	readonly isInitialStoreBaseline: boolean;
+	readonly capturedAtMs: number;
 	/** Borrow a pinned, verified FUSE mount handle for `branchName@0` across the duration of `op`. */
 	readonly withFrozenRoot: <T>(op: (frozen: ThinkfsFrozenRoot) => Promise<T>, signal?: AbortSignal) => Promise<T>;
 	/** Acquire an independent refcount lease keeping `branchName` alive until released. */
@@ -850,6 +851,7 @@ interface ManagedThinkfsBranch {
 
 interface ManagedThinkfsGeneration extends ManagedThinkfsBranch {
 	readonly isInitialStoreBaseline: boolean;
+	readonly capturedAtMs: number;
 	refs: number;
 	activeReaders: number;
 	destroying: boolean;
@@ -1153,6 +1155,7 @@ export class ThinkfsStoreManager {
 			branchName: gen.branchName,
 			branchId: gen.branchId,
 			isInitialStoreBaseline: gen.isInitialStoreBaseline,
+			capturedAtMs: gen.capturedAtMs,
 			withFrozenRoot: <T>(op: (frozen: ThinkfsFrozenRoot) => Promise<T>, signal?: AbortSignal) => {
 				if (released || gen.destroying || store.lifetime.sealed)
 					return Promise.reject(new Error(`ThinkFS baseline generation is released: ${gen.branchName}`));
@@ -1184,11 +1187,14 @@ export class ThinkfsStoreManager {
 		options: ThinkfsCapabilityOptions = {},
 		signal?: AbortSignal,
 	): Promise<ThinkfsBaselineGeneration> {
+		// A later host scan or lease must never advance the frozen version's time boundary.
+		const capturedAtMs = Date.now();
 		const store = await this.getStore(sourceRoot, options);
 		return store.lifetime.serialize(async () => {
 			const branch = await this.createFuseBranchLocked(store, "base", signal);
 			const gen: ManagedThinkfsGeneration = {
 				...branch,
+				capturedAtMs,
 				isInitialStoreBaseline: store.branchSequence === 1,
 				refs: 1,
 				activeReaders: 0,

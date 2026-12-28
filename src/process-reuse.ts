@@ -65,7 +65,7 @@ import type { ArtifactSource, VerifiedArtifactClosure } from "./reuse-store.ts";
 import { ArtifactReadView, ProvenanceCertificateStore } from "./reuse-store.ts";
 import { LeaseScope, RuntimeLifecycleLane, waitForCompletion } from "./runtime-lifecycle.ts";
 import { TimelineInterval } from "./task-timing.ts";
-import { directoryEntriesDigest } from "./workspace-sandbox.ts";
+import { directoryEntriesDigest, type WorkspaceHostBaseline } from "./workspace-sandbox.ts";
 export interface ProvenanceValidationContext {
 	readonly signal?: AbortSignal;
 	/** Map a stable logical path from the certificate into the current physical execution world. */
@@ -1736,7 +1736,7 @@ export class ProcessReusePlanner {
 interface ProcessInputView {
 	readonly root: string;
 	readonly baseline?: object;
-	readonly liveOriginal?: ReadonlyMap<string, BigIntStats>;
+	readonly hostBaseline?: WorkspaceHostBaseline;
 	readonly modified: (target: string) => boolean;
 }
 export interface ProcessWait {
