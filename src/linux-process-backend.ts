@@ -10,9 +10,7 @@ import {
 	lstat,
 	mkdir,
 	mkdtemp,
-	open,
 	readdir,
-	readlink,
 	rm,
 	stat,
 	writeFile,
@@ -1348,6 +1346,12 @@ interface ProcessPublication {
 	readonly lease?: ComputationLease;
 	readonly scope?: ExecutionScope;
 	readonly signal: AbortSignal;
+}
+/** A literal " (deleted)" in the installed name is valid while the image still has links. */
+function installedImage(name: string, source: string) {
+	const deletedSuffix = " (deleted)";
+	const installedStat = name.endsWith(deletedSuffix) ? statSync(source, { bigint: true }) : undefined;
+	return { executable: installedStat?.nlink === 0n ? name.slice(0, -deletedSuffix.length) : name, installedStat };
 }
 /** The live registry and history must query the same projections, including after a wake. */
 function processLookupKeys(prototype: ExecPrototype) {
@@ -3158,45 +3162,34 @@ export class LinuxProcessReuseBackend {
 		const native = { kind: "continue" } as const;
 		if (owner.trace?.kind !== "traced" || session.lifecycle.sealed) return native;
 		const source = owner.trace.tail;
+		const installed = `/proc/${held.pid}/exe`;
 		let target: string;
-		let logicalCwd: string;
 		try {
-			target = await readlink(`/proc/${held.pid}/exe`);
+			target = readlinkSync(installed);
 		} catch {
 			return native;
 		}
 		if (root.skip(held.pid, target)) return native;
+		// Capture the stopped image in one turn. Keep its descriptor pinned through the decision.
+		let logicalCwd: string, image: number;
 		try {
-			logicalCwd = await readlink(`/proc/${held.pid}/cwd`);
+			logicalCwd = readlinkSync(`/proc/${held.pid}/cwd`);
+			if (!target.startsWith("/") || !logicalCwd.startsWith("/")) return native;
+			image = openSync(installed, "r");
 		} catch {
 			return native;
 		}
-		if (!target.startsWith("/") || !logicalCwd.startsWith("/")) return native;
-		let image;
 		try {
-			image = await open(`/proc/${held.pid}/exe`, "r");
-		} catch {
-			return native;
-		}
-		try {
-			const imageSource = `/proc/${process.pid}/fd/${image.fd}`;
-			const executable = session.projection.toPhysical(
-				(await image.stat()).nlink ? target : target.replace(/ \(deleted\)$/, ""),
-			);
+			const imageSource = `/proc/${process.pid}/fd/${image}`;
+			const executable = session.projection.toPhysical(installedImage(target, imageSource).executable);
 			const cwd = session.projection.toPhysical(logicalCwd);
 			if (!executable || !cwd) return native;
-			// Transient newly compiled binaries or private overlay cwds run natively inside the mount namespace.
-			const [exeExists, cwdExists] = await Promise.all([
-				lstat(executable).then(
-					() => true,
-					() => false,
-				),
-				lstat(cwd).then(
-					(info) => info.isDirectory(),
-					() => false,
-				),
-			]);
-			if (!exeExists || !cwdExists) return native;
+			try {
+				lstatSync(executable);
+				if (!lstatSync(cwd).isDirectory()) return native;
+			} catch {
+				return native;
+			}
 			const probe = session.task.lease.isBoosted
 				? this.probeHeldExecAvailability(held.pid, session.projection.toLogical(executable), false, true, held.signal)
 				: undefined;
@@ -3261,7 +3254,7 @@ export class LinuxProcessReuseBackend {
 				),
 			]);
 		} finally {
-			await image.close();
+			closeSync(image);
 		}
 	}
 	private async executeRequest(
@@ -5021,10 +5014,7 @@ export class LinuxProcessReuseBackend {
 		const cwd = readlinkSync(`/proc/${process.pid}/cwd`);
 		if (!pathContains(sourceRoot, cwd)) return { kind: "bypass" as const };
 		const installed = `/proc/${process.pid}/exe`, name = readlinkSync(installed);
-		let installedStat: BigIntStats | undefined;
-		const executable = name.endsWith(" (deleted)")
-			? ((installedStat = statSync(installed, { bigint: true })).nlink ? name : name.slice(0, -10))
-			: name;
+		const { executable, installedStat } = installedImage(name, installed);
 		const projection = new ExecutionPathProjection({ sourceRoot, workspaceRoot: sourceRoot });
 		const executablePath = projection.toLogical(executable);
 		const probe = reuseEnabled
