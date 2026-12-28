@@ -229,7 +229,7 @@ export async function executionDomainCollector(binary: string) {
 				{ readonly dev: bigint; readonly ino: bigint; version: bigint; blocks?: bigint; blksize?: bigint }
 			>();
 			let cleanAt: bigint | undefined;
-			const verifiedClean = new Map<string, number>();
+			const verifiedClean = new Map<string, { mask: number; names?: Set<string> }>();
 			const verifiedDevs = new Set<bigint>();
 			const resetVerifiedClean = () => { cleanAt = undefined; verifiedClean.clear(); verifiedDevs.clear(); };
 			const queryVersion = () => {
@@ -311,13 +311,17 @@ export async function executionDomainCollector(binary: string) {
 				if (cleanAt === undefined) cleanAt = checked.version;
 				if (checked.version < cleanAt) return;
 				for (const input of inputs) {
-					if (input.entryName !== undefined) continue;
 					const key = `${input.dev}:${input.ino}`;
-					if (checked.objects.has(key) || checked.unstable.has(key)) verifiedClean.delete(key);
-					else {
-						verifiedClean.set(key, (verifiedClean.get(key) ?? 0) | cleanBit(input, true));
-						verifiedDevs.add(input.dev);
+					const target = input.entryName === undefined ? key : `${key}:${input.entryName}`;
+					if (checked.objects.has(target) || checked.unstable.has(target)) {
+						verifiedClean.delete(key);
+						continue;
 					}
+					let row = verifiedClean.get(key);
+					if (!row) verifiedClean.set(key, (row = { mask: 0 }));
+					if (input.entryName === undefined) row.mask |= cleanBit(input, true);
+					else (row.names ??= new Set()).add(input.entryName);
+					verifiedDevs.add(input.dev);
 				}
 			};
 			const advanceClean = (targetVersion: bigint) => {
@@ -337,9 +341,11 @@ export async function executionDomainCollector(binary: string) {
 				advanceClean(delta.version);
 				const suspect: DomainChangeQuery[] = [];
 				for (const input of inputs) {
-					if (input.entryName !== undefined) { suspect.push(input); continue; }
-					const key = `${input.dev}:${input.ino}`, need = cleanBit(input, false);
-					if (delta.objects.has(key) || ((verifiedClean.get(key) ?? 0) & need) !== need) suspect.push(input);
+					const key = `${input.dev}:${input.ino}`, row = verifiedClean.get(key);
+					// Entry events invalidate the entire parent; coverage belongs only to the queried name.
+					if (!row || delta.objects.has(key) || (input.entryName !== undefined
+						? !row.names?.has(input.entryName)
+						: !(row.mask & cleanBit(input, false)))) suspect.push(input);
 				}
 				if (!suspect.length)
 					return { version: delta.version, objects: new Set<string>(), unstable: new Set<string>(), pureAtime: new Set<string>(), bindingChanged: new Set<string>() };
@@ -627,11 +633,9 @@ export function bindExecutionDomainProof(
 			const key = `${dev}:${ino}`, prev = bindings.get(key);
 			const nextContents = Boolean(prev?.contents || leafContents), nextAtime = Boolean(prev?.atime || leafAtime);
 			const changed = !prev || prev.contents !== nextContents || prev.atime !== nextAtime;
-			if (changed) {
-				const query = { dev, ino, contents: nextContents, atime: nextAtime };
-				bindings.set(key, query);
-				invalidate?.(key, query);
-			}
+			if (changed) bindings.set(key, { dev, ino, contents: nextContents, atime: nextAtime });
+			// A new observer of an existing binding still needs its full history.
+			invalidate?.(key, bindings.get(key)!);
 			if (label !== undefined && (isLeaf ? (!labels.has(key) || (leafAtime && !prev?.atime) || (leafContents && !nextAtime)) : !labels.has(key)))
 				labels.set(key, label);
 			return changed;
@@ -639,11 +643,8 @@ export function bindExecutionDomainProof(
 		const addEntry = (dev: bigint, ino: bigint, entryName: string, label: string): boolean => {
 			const key = `${dev}:${ino}:${entryName}`;
 			const added = !entryBindings.has(key);
-			if (added) {
-				const query = { dev, ino, entryName };
-				entryBindings.set(key, query);
-				invalidate?.(key, query);
-			}
+			if (added) entryBindings.set(key, { dev, ino, entryName });
+			invalidate?.(key, entryBindings.get(key)!);
 			if (!labels.has(key)) labels.set(key, label);
 			return added;
 		};
@@ -829,7 +830,7 @@ export function bindExecutionDomainProof(
 							// Only the version observed before the batch covers every binding.
 							through = hostVersion;
 							dirty.clear();
-							for (const key of checked.objects) dirty.add(key);
+							// Stable changes are delivered once. Active writers must be polled until they settle.
 							for (const key of checked.unstable) dirty.add(key);
 						}
 						return checked

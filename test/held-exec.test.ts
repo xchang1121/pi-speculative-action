@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { chmod, link, mkdir, mkdtemp, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, link, mkdir, mkdtemp, readFile, rename, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { expect, test } from "vitest";
@@ -186,6 +186,40 @@ linux("skips descriptor barrier for isolated effect-free probe hits while keepin
 	}
 });
 
+linux("reports a settled change once and rechecks later observers from the original boundary", async () => {
+	const root = await mkdtemp(path.join(os.homedir(), "pi-track-")), target = path.join(root, "input");
+	const binary = await resolveLinuxExecHelper(process.env.PI_SPEC_HELD_EXEC);
+	nativeProcessLibrary(binary);
+	const proof = executionDomainProof(await executionDomainCollector(binary), root);
+	try {
+		await writeFile(target, "old");
+		await utimes(target, 0, 0);
+		const before = await stat(target, { bigint: true });
+		const key = `${before.dev}:${before.ino}`;
+		const since = proof.version()!;
+		const tracker = proof.createTracker(since);
+		tracker.trackStat(target, true, true, "first");
+		tracker.checkChanges();
+		await readFile(target);
+		const accessed = tracker.checkChanges();
+		if ((await stat(target, { bigint: true })).atimeNs !== before.atimeNs) {
+			expect(accessed.kind === "changed" && accessed.pureAtime.has(key)).toBe(true);
+			expect(tracker.checkChanges().kind).toBe("clean");
+			tracker.trackStat(target, true, true, "second");
+			const repeated = tracker.checkChanges();
+			expect(repeated.kind === "changed" && repeated.pureAtime.has(key)).toBe(true);
+		}
+		await writeFile(target, "new");
+		const changed = tracker.checkChanges();
+		expect(changed.kind === "changed" && changed.objects.has(key)).toBe(true);
+		const current = proof.changes(since, [{ dev: before.dev, ino: before.ino, contents: true, atime: true }])!;
+		expect(tracker.checkChanges().kind).toBe(current.unstable.has(key) ? "changed" : "clean");
+	} finally {
+		proof.close();
+		await rm(root, { recursive: true, force: true });
+	}
+});
+
 linux("rebinds missing names when only their unregistered ancestors change", async () => {
 	const root = await mkdtemp(path.join(os.homedir(), "pi-rebind-")), parent = path.join(root, "parent");
 	const binary = await resolveLinuxExecHelper(process.env.PI_SPEC_HELD_EXEC);
@@ -205,6 +239,14 @@ linux("rebinds missing names when only their unregistered ancestors change", asy
 		await writeFile(file.path, "known");
 		await mkdir(path.join(parent, "dir"), { recursive: true });
 		await check();
+		const missing = path.dirname(absent.path);
+		const negative = proof.snapshot().seal([absent], p => p);
+		expect(negative()).toBe(true);
+		await writeFile(path.join(parent, "dir", "sibling"), "unrelated");
+		expect(negative()).toBe(true);
+		await mkdir(missing);
+		await rm(missing, { recursive: true });
+		expect(negative()).toBe(false);
 		await rename(parent, parent + "-old");
 		await mkdir(path.join(parent, "dir"), { recursive: true });
 		await check();
