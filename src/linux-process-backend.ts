@@ -84,7 +84,6 @@ import {
 	executionDomainCollector,
 	executionDomainProof,
 	inheritedTracer,
-	inspectHeldExecProcess,
 	inspectHeldExecProcessSync,
 	LinuxHeldExecBoundary,
 	readHeldExecArgv,
@@ -139,7 +138,6 @@ import type {
 } from "./process-context.mjs";
 import {
 	byteStreamContextKey,
-	captureProcessContext,
 	captureProcessContextSync,
 	captureProcessScheduling,
 	checkReplayableDescriptors,
@@ -1326,7 +1324,7 @@ interface ProcessConsumer {
 }
 interface ObservedImage {
 	readonly pid: number;
-	readonly image: Awaited<ReturnType<typeof inspectHeldExecProcess>>;
+	readonly image: ReturnType<typeof inspectHeldExecProcessSync>;
 	readonly installed: { dev: bigint; ino: bigint };
 	readonly prototype?: ExecPrototype;
 	readonly resolve: () => Promise<ExecPrototype | undefined>;
@@ -2176,6 +2174,7 @@ export class LinuxProcessReuseBackend {
 				return runSpawn([ready.dispatcher, "--output-channel=3", ...command], {
 					...request, held, streamBeyondCaptureLimit: true,
 					onOutputEndpoints: (endpoints) => { outputEndpoints = endpoints; },
+					onProcessTiming: (event, at) => lease.markProcess(event, at, "authoritative"),
 					...(invocation.commandTransport === "stdin" ? { stdin: Buffer.from(request.command) } : {}),
 				});
 			};
@@ -3087,7 +3086,7 @@ export class LinuxProcessReuseBackend {
 						if (bytes.length > 4) throw new Error("invalid context probe pid");
 						if (bytes.length < 4) continue;
 						const pid = bytes.readInt32LE();
-						executionContext = await captureProcessContext(
+						executionContext = captureProcessContextSync(
 							pid,
 							(await readdir(`/proc/${pid}/fd`)).filter((name) => /^[012]$/.test(name)),
 						);
@@ -3217,9 +3216,7 @@ export class LinuxProcessReuseBackend {
 				: undefined;
 			if (probe?.available === false) return native;
 			const prefetched = { cwd: logicalCwd, argv: probe?.getArgv(), statusText: held.statusText };
-			const snapshot =
-				inspectHeldExecProcessSync(held.pid, executable, false, undefined, prefetched) ??
-				(await inspectHeldExecProcess(held.pid, executable, false, undefined, prefetched));
+			const snapshot = inspectHeldExecProcessSync(held.pid, executable, false, undefined, prefetched);
 			const { context, argv, ...request } = snapshot;
 			const args = argv.slice(1);
 			this.add(session.task, "requests");
@@ -4796,29 +4793,37 @@ export class LinuxProcessReuseBackend {
 		} = {},
 	) {
 		const { artifacts, certificate, validate } = plan;
-		const actorGitRoot = options.externalRoots ? undefined : resolveGitExternalRoot(projection.sourceRoot);
-		const externalRoots = options.externalRoots ?? (actorGitRoot ? [actorGitRoot] : undefined);
+		const hasEffects = certificate.result.journal.some((event) => event.kind !== "output");
+		let resolvedExternalRoots = options.externalRoots;
+		const getExternalRoots = () => {
+			if (resolvedExternalRoots !== undefined) return resolvedExternalRoots;
+			const actorGitRoot = resolveGitExternalRoot(projection.sourceRoot);
+			return (resolvedExternalRoots = actorGitRoot ? [actorGitRoot] : []);
+		};
 		return {
 			validate,
 			exit: certificate.result.exit,
 			outputStatusFlags: certificate.result.outputStatusFlags,
 			observedMs: certificate.result.observedProcessMs ?? 0,
 			output: loadOutputEvents(artifacts, certificate.result.journal),
-			hasEffects: certificate.result.journal.some((event) => event.kind !== "output"),
+			hasEffects,
 			computation: reusedComputation(certificate, options.acquired),
-			commitEffects: (destinations?: ReadonlyMap<string, ExecutionPathProjection>) =>
-				replayFilesystemEffects(
+			commitEffects: (destinations?: ReadonlyMap<string, ExecutionPathProjection>) => {
+				const roots = getExternalRoots();
+				return replayFilesystemEffects(
 					options.workspace ?? this.replayWorkspace,
 					this.store,
 					artifacts,
 					certificate.result.journal,
 					projection,
 					{
-						externalRoots, destinations,
+						externalRoots: roots.length ? roots : undefined,
+						destinations,
 						verifyUnderLocks: () => (validate() ? undefined : "replay_inputs_changed"),
 					},
-				),
-		changes: (contents: ContentChunkPool) => replayChanges(contents, artifacts, certificate.result.journal, projection, externalRoots ?? []),
+				);
+			},
+			changes: (contents: ContentChunkPool) => replayChanges(contents, artifacts, certificate.result.journal, projection, getExternalRoots()),
 		};
 	}
 	private acquireProcess(keys: ReturnType<typeof processLookupKeys>, consumer: ProcessConsumer) {
@@ -4851,11 +4856,13 @@ export class LinuxProcessReuseBackend {
 			stableEqual(session.producer, candidate) || stableEqual(session.nestedProducer, candidate) ||
 			(candidate.execution.authority === "actor" && stableEqual(session.deniedPaths, denied) &&
 				actorReplayProducer(candidate, denied));
+		const activeWatch = session
+			? session.rootWatch
+			: watch && !watch.proof.reason && watch.root === projection.sourceRoot
+				? watch
+				: this.watchRoot((await this.resolveReady()).collector, projection.sourceRoot);
 		await using privateReads = session ? FilesystemReadView.ambient() : undefined;
-		const host = session ? undefined : rootValidation(
-			watch && !watch.proof.reason && watch.root === projection.sourceRoot
-				? watch : this.watchRoot((await this.resolveReady()).collector, projection.sourceRoot),
-		);
+		const host = session ? undefined : rootValidation(activeWatch);
 		let proof = host?.proof;
 		const privateUpperSnapshots = session
 			? new Map(
@@ -4903,6 +4910,7 @@ export class LinuxProcessReuseBackend {
 			// the same domain proof used at commit, starting before the first validation.
 			let privateInputs: Map<string, string> | undefined;
 			let privateSince = 0;
+			const directHostPlan = !session && projection.sourceRoot === projection.workspaceRoot;
 			// Proof reads belong to the caller's excluded lookup interval, even when file capture emits owned receipts.
 			const plan = (
 				await TimelineInterval.collect(() =>
@@ -4919,7 +4927,7 @@ export class LinuxProcessReuseBackend {
 							transactionalEffects: true,
 						},
 						validation: {
-							collectProofs: Boolean(proof),
+							collectProofs: directHostPlan && proof ? "compiled" : Boolean(proof),
 							maxFileBytes: computation && !session ? speculativeConfig().filesystem.maxLogicalBytes : undefined,
 							...(session ? { isDirectHostPath: isUnshadowedSessionHost } : {}),
 							...(!session && projection.sourceRoot === projection.workspaceRoot
@@ -4983,14 +4991,29 @@ export class LinuxProcessReuseBackend {
 				return;
 			}
 			const validateProof =
-				proof?.seal(
-					used,
-					(target) => session ? privateInputs?.get(target) : projection.toPhysical(target),
-					undefined,
-					plan.validation.proofs,
-					!session,
-					!session ? { trustCapturedChains: true } : undefined,
-				) ?? (() => true);
+				directHostPlan && !privateInputs && proof && plan.validation.compiledSeal
+					? proof.sealCompiled(plan.validation.compiledSeal)
+					: (proof?.seal(
+							used,
+							(target) => session ? privateInputs?.get(target) : projection.toPhysical(target),
+							undefined,
+							plan.validation.proofs,
+							!session,
+							!session
+								? {
+										trustCapturedChains: true,
+										...(directHostPlan && !privateInputs && evidenceTree && (evidenceTree.flags & EvidenceFlags.EPOCH_CACHEABLE) !== 0
+											? {
+													onCompiled: (compiled) => {
+														const node = plan.validation.validatedNode;
+														if (node && activeWatch.validationCache.validatedNodes.get(evidenceTree.id) === node)
+															node.compiledSeal = compiled;
+													},
+												}
+											: {}),
+									}
+								: undefined,
+						) ?? (() => true));
 			const validate = () => isStable() && validateProof();
 			const result = { ...plan, validate, proof };
 			proof = undefined;
@@ -5094,9 +5117,7 @@ export class LinuxProcessReuseBackend {
 			const descriptorNames = checkReplayableDescriptors(process.pid);
 			installedStat ??= statSync(installed, { bigint: true });
 			const prefetched = { cwd, argv: target.getArgv(), statusText: process.statusText };
-			const snapshot =
-				inspectHeldExecProcessSync(process.pid, executable, true, descriptorNames, prefetched) ??
-				(await inspectHeldExecProcess(process.pid, executable, true, descriptorNames, prefetched));
+			const snapshot = inspectHeldExecProcessSync(process.pid, executable, true, descriptorNames, prefetched);
 			if (!validProcessContext(snapshot.context)) throw new Error("held process descriptors are not replayable");
 			if (!pathContains(sourceRoot, snapshot.cwd)) {
 				this.setError(undefined, "actor_bypass:cwd_outside_workspace", "bypasses");
@@ -5775,15 +5796,17 @@ const ignoreMissingOrDenied = (error: unknown) => {
 type CachedDirFact = { readonly stat: BigIntStats; readonly dep: Extract<DynamicDependency, { kind: "directory" }> };
 interface DomainPathFacts {
 	entry?: Promise<HostEntryResult>;
+	entryVersion?: bigint;
 	resolvedEntry?: HostEntryResult;
 	absent?: boolean;
 	chain?: Promise<QualifiedHostInput | undefined>;
+	chainVersion?: bigint;
 	resolvedChain?: QualifiedHostInput;
 	capturedChain?: ValidatedPathProof;
 	dirFact?: CachedDirFact;
 	listedDirFact?: CachedDirFact;
 }
-interface DomainFactBacking {
+export interface DomainFactBacking {
 	readonly sourceRoot: string;
 	version: bigint | undefined;
 	generation: number;
@@ -5799,7 +5822,7 @@ interface RootWatchState {
 	readonly validationCache: SharedValidationCache;
 	readonly facts: DomainFactBacking;
 }
-const createDomainFactBacking = (sourceRoot: string): DomainFactBacking => ({
+export const createDomainFactBacking = (sourceRoot: string): DomainFactBacking => ({
 	sourceRoot, version: undefined, generation: 0,
 	paths: new Map(), entryInodes: new Map(),
 	fileFacts: new Map(), resolvedFileFacts: new Map(),
@@ -5829,10 +5852,11 @@ function syncDomainFacts(watch: RootWatchState): void {
 			[...facts.entryInodes.values()].map((v) => ({ dev: v.dev, ino: v.ino, contents: true, atime: true })),
 		);
 		if (!res) clearVolatileDomainFacts(facts);
-		else if (res.objects.size) {
+		else if (res.objects.size || res.unstable.size) {
+			const dirty = res.unstable.size ? new Set([...res.objects, ...res.unstable]) : res.objects;
 			let rootChanged = false;
 			const changedDirs: string[] = [];
-			for (const key of res.objects) {
+			for (const key of dirty) {
 				const rec = facts.entryInodes.get(key);
 				if (!rec) continue;
 				if (rec.isDir) {
@@ -5928,13 +5952,14 @@ interface HostCaptureOptions {
 	readonly signal?: AbortSignal;
 }
 /** eBPF-versioned host fact cache: single-pass file/dir reads, pathname probes, and chain memos. */
-class HostFactCache {
+export class HostFactCache {
 	readonly options: HostCaptureOptions;
 	readonly selfUid = BigInt(process.getuid?.() ?? -1);
 	readonly capturedChains = new Map<string, ValidatedPathProof>();
 	readonly entry: (target: string) => Promise<HostEntryResult>;
 	readonly walkQualifiedChain: (target: string) => Promise<QualifiedHostInput | undefined>;
 	private readonly backingGeneration: number | undefined;
+	private readonly backingVersion: bigint | undefined;
 	private readonly canShare: (target: string) => boolean;
 	private readonly fileFacts: Map<string, Promise<HostFileFact | undefined>>;
 	private readonly resolvedFileFacts: Map<string, HostFileFact>;
@@ -5947,7 +5972,9 @@ class HostFactCache {
 		this.options = options;
 		const { view, volatilePaths = [], managedPaths = [], backing } = options;
 		const gen = backing?.generation;
+		const ver = backing?.version;
 		this.backingGeneration = gen;
+		this.backingVersion = ver;
 		const canShare = (target: string) =>
 			Boolean(backing && backing.version !== undefined && backing.generation === gen && !pathContains(backing.sourceRoot, target));
 		this.canShare = canShare;
@@ -5955,29 +5982,27 @@ class HostFactCache {
 		this.resolvedFileFacts = backing?.resolvedFileFacts ?? new Map();
 		this.entry = sharedWalk((target: string) => {
 			if (canShare(target)) {
-				const cached = backing!.paths.get(target)?.entry;
-				if (cached) return cached;
+				const existing = backing!.paths.get(target);
+				if (existing?.resolvedEntry) return Promise.resolve(existing.resolvedEntry);
+				if (existing?.entry && existing.entryVersion === ver) return existing.entry;
+				const slot = this.canWriteShared(target) ? (existing ?? ensureDomainPathFacts(backing!, target)) : undefined;
 				const pending = captureFilesystemEntry(target, undefined, view).then(
 					(result) => {
-						if (backing!.generation === gen) {
-							ensureDomainPathFacts(backing!, target).resolvedEntry = result;
+						if (slot && this.canWriteShared(target, slot) && slot.entry === pending) {
+							slot.resolvedEntry = result;
 							const key = fileObjectKey(result.info);
 							let rec = backing!.entryInodes.get(key);
-							if (!rec) {
-								rec = { dev: result.info.dev, ino: result.info.ino, isDir: result.info.isDirectory(), paths: new Set() };
-								backing!.entryInodes.set(key, rec);
-							}
+							if (!rec) backing!.entryInodes.set(key, (rec = { dev: result.info.dev, ino: result.info.ino, isDir: result.info.isDirectory(), paths: new Set() }));
 							rec.paths.add(target);
 						}
 						return result;
 					},
 					(error) => {
-						const slot = backing!.paths.get(target);
-						if (slot?.entry === pending) slot.entry = undefined;
+						if (slot && backing!.paths.get(target) === slot && slot.entry === pending) { slot.entry = undefined; slot.entryVersion = undefined; }
 						throw error;
 					},
 				);
-				ensureDomainPathFacts(backing!, target).entry = pending;
+				if (slot) { slot.entry = pending; slot.entryVersion = ver; }
 				return pending;
 			}
 			return captureFilesystemEntry(target, undefined, view);
@@ -5986,13 +6011,19 @@ class HostFactCache {
 			async ([target, ancestor]: readonly [string, boolean]): Promise<QualifiedHostInput | undefined> => {
 				if (isVolatileObservedPath(target, volatilePaths, managedPaths, ancestor)) return;
 				const shareable = canShare(target);
+				let slot: DomainPathFacts | undefined;
 				if (shareable) {
-					const cached = backing!.paths.get(target)?.chain;
-					if (cached) {
-						const qualified = await cached;
+					const existing = backing!.paths.get(target);
+					if (existing?.resolvedChain) {
+						this.recordCapturedChain(path.resolve(target), { kind: "object", chain: existing.resolvedChain.chain });
+						return existing.resolvedChain;
+					}
+					if (existing?.chain && existing.chainVersion === ver) {
+						const qualified = await existing.chain;
 						if (qualified) this.recordCapturedChain(path.resolve(target), { kind: "object", chain: qualified.chain });
 						return qualified;
 					}
+					slot = this.canWriteShared(target) ? (existing ?? ensureDomainPathFacts(backing!, target)) : undefined;
 				}
 				const compute = async (): Promise<QualifiedHostInput | undefined> => {
 					// Resolve ancestors first so this.entry(target) only caches paths with symlink-free prefixes.
@@ -6001,28 +6032,29 @@ class HostFactCache {
 					const captured = await this.entry(target).catch(ignoreMissingOrDenied);
 					if (!captured || captured === "denied" || captured.link !== undefined || !isQualifiedHostInputStat(captured.info, this.selfUid)) return;
 					const node = directStatNode(captured.info);
-					const qualified: QualifiedHostInput = { entry: captured, chain: parent ? [node, ...parent.chain] : [node] };
-					return qualified;
+					return { entry: captured, chain: parent ? [node, ...parent.chain] : [node] };
 				};
 				const pending = compute();
-				if (shareable) {
+				if (slot) {
+					const targetSlot = slot;
+					const clearPending = () => {
+						if (backing!.paths.get(target) === targetSlot && targetSlot.chain === wrapped) {
+							targetSlot.chain = undefined;
+							targetSlot.chainVersion = undefined;
+						}
+					};
 					const wrapped = pending.then(
 						(res) => {
-							const slot = backing!.paths.get(target);
-							if (!res || backing!.generation !== gen) {
-								if (slot?.chain === wrapped) slot.chain = undefined;
-							} else {
-								ensureDomainPathFacts(backing!, target).resolvedChain = res;
-							}
+							if (res && this.canWriteShared(target, targetSlot) && targetSlot.chain === wrapped) {
+								targetSlot.resolvedChain = res;
+								targetSlot.capturedChain = { kind: "object", chain: res.chain };
+							} else clearPending();
 							return res;
 						},
-						(err) => {
-							const slot = backing!.paths.get(target);
-							if (slot?.chain === wrapped) slot.chain = undefined;
-							throw err;
-						},
+						(err) => { clearPending(); throw err; },
 					);
-					ensureDomainPathFacts(backing!, target).chain = wrapped;
+					targetSlot.chain = wrapped;
+					targetSlot.chainVersion = ver;
 				}
 				const qualified = await pending;
 				if (qualified) this.recordCapturedChain(path.resolve(target), { kind: "object", chain: qualified.chain });
@@ -6031,6 +6063,23 @@ class HostFactCache {
 			([target, ancestor]) => `${ancestor ? 1 : 0}\0${target}`,
 		);
 		this.walkQualifiedChain = (target: string) => walkChain([target, false]);
+	}
+
+	private canWriteShared(target: string, slot?: DomainPathFacts): boolean {
+		const backing = this.options.backing;
+		return Boolean(
+			backing &&
+			backing.version !== undefined &&
+			backing.version === this.backingVersion &&
+			backing.generation === this.backingGeneration &&
+			!pathContains(backing.sourceRoot, target) &&
+			(!slot || backing.paths.get(target) === slot),
+		);
+	}
+	private writeShared(target: string, write: (slot: DomainPathFacts) => void, slot?: DomainPathFacts): boolean {
+		if (!this.canWriteShared(target, slot)) return false;
+		write(slot ?? ensureDomainPathFacts(this.options.backing!, target));
+		return true;
 	}
 
 	private sharedSlot(target: string): DomainPathFacts | undefined {
@@ -6072,7 +6121,7 @@ class HostFactCache {
 
 	private recordCapturedChain(target: string, proof: ValidatedPathProof): void {
 		this.capturedChains.set(target, proof);
-		if (this.canShare(target)) ensureDomainPathFacts(this.options.backing!, target).capturedChain = proof;
+		this.writeShared(target, (slot) => { slot.capturedChain = proof; });
 	}
 
 	get capturedProofs(): Pick<ReadonlyMap<string, ValidatedPathProof>, "get" | "size"> {
@@ -6156,20 +6205,18 @@ class HostFactCache {
 
 	async hostInput(target: string): Promise<HostEntryResult | undefined> { return (await this.walkQualifiedChain(target))?.entry; }
 	async captureDirectory(target: string, statInfo: BigIntStats, listed: boolean): Promise<Extract<DynamicDependency, { kind: "directory" }> | undefined> {
-		const backing = this.options.backing;
-		const shareable = Boolean(backing && !pathContains(backing.sourceRoot, target));
-		const cached = shareable ? this.cachedDirFact(target, statInfo, listed) : undefined;
+		const cached = this.canShare(target) ? this.cachedDirFact(target, statInfo, listed) : undefined;
 		if (cached) return cached;
 		const dep = await captureHostObjectDependency(target, target, "input", listed, statInfo, this.options.view);
 		if (dep?.kind !== "directory") return undefined;
-		if (shareable) ensureDomainPathFacts(backing!, target)[listed ? "listedDirFact" : "dirFact"] = { stat: statInfo, dep };
+		this.writeShared(target, (slot) => { slot[listed ? "listedDirFact" : "dirFact"] = { stat: statInfo, dep }; });
 		return dep;
 	}
 	isAbsent(target: string): boolean { return Boolean(this.sharedSlot(target)?.absent); }
 	recordAbsent(target: string): void {
-		if (!this.canShare(target) || !isNormalizedAbsolutePosix(target)) return;
+		if (!isNormalizedAbsolutePosix(target) || !this.canWriteShared(target)) return;
 		const parent = this.options.backing!.paths.get(path.posix.dirname(target));
-		if (parent?.entry || parent?.absent) ensureDomainPathFacts(this.options.backing!, target).absent = true;
+		if (parent?.resolvedEntry || parent?.absent) this.writeShared(target, (slot) => { slot.absent = true; });
 	}
 
 	probeSegment(

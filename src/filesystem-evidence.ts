@@ -23,6 +23,8 @@ import { speculativeConfig } from "./config-schema.ts";
 import {
 	containsFilesystemPath,
 	createEventLoopSlice,
+	errorMessage,
+	execHostText,
 	isNormalizedAbsolutePosix,
 	sha256Digest,
 	slash,
@@ -162,51 +164,21 @@ class NativeBigIntStats implements BigIntStats {
 		this.ctimeNs = composeUnixTimestampNs(secI64[2]!, nsecU32[2]!);
 		this.birthtimeNs = composeUnixTimestampNs(secI64[3]!, nsecU32[3]!);
 	}
-	get atimeMs(): bigint {
-		return nsToMs(this.atimeNs);
-	}
-	get mtimeMs(): bigint {
-		return nsToMs(this.mtimeNs);
-	}
-	get ctimeMs(): bigint {
-		return nsToMs(this.ctimeNs);
-	}
-	get birthtimeMs(): bigint {
-		return nsToMs(this.birthtimeNs);
-	}
-	get atime(): Date {
-		return nsToDate(this.atimeNs);
-	}
-	get mtime(): Date {
-		return nsToDate(this.mtimeNs);
-	}
-	get ctime(): Date {
-		return nsToDate(this.ctimeNs);
-	}
-	get birthtime(): Date {
-		return nsToDate(this.birthtimeNs);
-	}
-	isFile(): boolean {
-		return (this.mode & 0o170000n) === 0o100000n;
-	}
-	isDirectory(): boolean {
-		return (this.mode & 0o170000n) === 0o040000n;
-	}
-	isSymbolicLink(): boolean {
-		return (this.mode & 0o170000n) === 0o120000n;
-	}
-	isBlockDevice(): boolean {
-		return (this.mode & 0o170000n) === 0o060000n;
-	}
-	isCharacterDevice(): boolean {
-		return (this.mode & 0o170000n) === 0o020000n;
-	}
-	isFIFO(): boolean {
-		return (this.mode & 0o170000n) === 0o010000n;
-	}
-	isSocket(): boolean {
-		return (this.mode & 0o170000n) === 0o140000n;
-	}
+	get atimeMs(): bigint { return nsToMs(this.atimeNs); }
+	get mtimeMs(): bigint { return nsToMs(this.mtimeNs); }
+	get ctimeMs(): bigint { return nsToMs(this.ctimeNs); }
+	get birthtimeMs(): bigint { return nsToMs(this.birthtimeNs); }
+	get atime(): Date { return nsToDate(this.atimeNs); }
+	get mtime(): Date { return nsToDate(this.mtimeNs); }
+	get ctime(): Date { return nsToDate(this.ctimeNs); }
+	get birthtime(): Date { return nsToDate(this.birthtimeNs); }
+	isFile(): boolean { return (this.mode & 0o170000n) === 0o100000n; }
+	isDirectory(): boolean { return (this.mode & 0o170000n) === 0o040000n; }
+	isSymbolicLink(): boolean { return (this.mode & 0o170000n) === 0o120000n; }
+	isBlockDevice(): boolean { return (this.mode & 0o170000n) === 0o060000n; }
+	isCharacterDevice(): boolean { return (this.mode & 0o170000n) === 0o020000n; }
+	isFIFO(): boolean { return (this.mode & 0o170000n) === 0o010000n; }
+	isSocket(): boolean { return (this.mode & 0o170000n) === 0o140000n; }
 }
 const NATIVE_PATH_OFFSET = 128;
 const NATIVE_IO_BYTES = 65536;
@@ -424,7 +396,7 @@ export async function pinFilesystemObject(target: string): Promise<{
 export class FilesystemReadView {
 	private descriptor: number | "ambient" | "closed";
 	private readonly mounts: string;
-	private readonly observed = new Set<string>(["/"]);
+	private readonly observed = new Set<string>();
 	private readonly reader: typeof nativeFilesystem;
 	private readonly borrowed: boolean;
 	private constructor(
@@ -466,7 +438,7 @@ export class FilesystemReadView {
 		if (descriptor < 0) throw filesystemReadError("read-only filesystem view unavailable", descriptor);
 		const view = new FilesystemReadView(descriptor, mounts, reader);
 		try {
-			await view.verify();
+			await view.verify(["/"], false);
 			return view;
 		} catch (error) {
 			await view.close();
@@ -691,12 +663,12 @@ export class FilesystemReadView {
 		return entries;
 	}
 	/** Observe lookup ancestors by default; explicit roots also include mounts below them. */
-	async verify(targets?: Iterable<string>): Promise<void> {
-		if (this.ambient) return;
+	async verify(targets?: Iterable<string>, includeDescendants = targets !== undefined): Promise<void> {
+		if (this.ambient || (!targets && !this.observed.size)) return;
 		// /proc/self/mountinfo is a small kernel procfs pseudo-file (~3KB in RAM); reading synchronously
 		// avoids saturating libuv's 4-thread pool under high concurrent verification load.
 		const current = readFileSync("/proc/self/mountinfo", "utf8");
-		if (mountTopologyChanged(this.mounts, current, targets ?? this.observed, targets !== undefined))
+		if (mountTopologyChanged(this.mounts, current, targets ?? this.observed, includeDescendants))
 			throw new Error("filesystem mount topology changed during capture");
 	}
 	closeNow(): void {
@@ -755,7 +727,33 @@ export function mountState(...types: string[]) {
 			await new Promise<void>((resolve) => setTimeout(resolve, speculativeConfig().filesystem.overlayPollMs));
 		}
 	};
-	return { mounted, wait };
+	const unmount = async (root: string, fusermountBinary: string, retryBusy = true): Promise<void> => {
+		const deadline = retryBusy ? performance.now() + speculativeConfig().filesystem.overlayExitMs : 0;
+		let delay = speculativeConfig().filesystem.overlayPollMs;
+		const maxBuffer = speculativeConfig().filesystem.utilityOutputBytes;
+		for (;;) {
+			if (!(await mounted(root))) return;
+			try {
+				await execHostText(fusermountBinary, ["-u", root], { maxBuffer });
+				return;
+			} catch (error) {
+				const busy = /device or resource busy|ebusy/i.test(errorMessage(error));
+				if (retryBusy && busy && performance.now() < deadline) {
+					await new Promise<void>((resolve) => setTimeout(resolve, Math.min(delay, deadline - performance.now())));
+					delay *= 2;
+					continue;
+				}
+				if (retryBusy && busy) {
+					try {
+						await execHostText(fusermountBinary, ["-uz", root], { maxBuffer });
+						return;
+					} catch { /* Fall through to rethrow the original EBUSY error. */ }
+				}
+				throw error;
+			}
+		}
+	};
+	return { mounted, wait, unmount };
 }
 function fastMountContains(parent: string, target: string, posix: boolean): boolean {
 	if (!posix) return containsFilesystemPath(parent, target);

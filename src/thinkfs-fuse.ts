@@ -6,7 +6,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { speculativeConfig } from "./config-schema.ts";
 import { hashExecutableFile, invalidateSharedFilesystemReadView, mountState } from "./filesystem-evidence.ts";
-import { CapabilityMemoizer, errorMessage, execHostFile, execHostText, resolveHostExecutable, speculativeTempDir } from "./primitives.ts";
+import { CapabilityMemoizer, errorMessage, execHostFile, resolveHostExecutable, speculativeTempDir } from "./primitives.ts";
 import { LeaseScope, RuntimeLifecycleLane } from "./runtime-lifecycle.ts";
 
 const THINKFS_EPOCH = "thinkfs-fuse-identity-blocks-v1";
@@ -177,40 +177,7 @@ async function execThinkfsJson<T = Record<string, unknown>>(
 	return parseThinkfsJson<T>(stdout, action);
 }
 
-const { mounted: mountedAsThinkfs, wait: waitForThinkfsMount } = mountState("fuse.thinkfs");
-
-async function unmountThinkfsPath(mountRoot: string, fusermountBinary: string): Promise<void> {
-	const deadline = performance.now() + speculativeConfig().filesystem.overlayExitMs;
-	let delay = speculativeConfig().filesystem.overlayPollMs;
-	for (;;) {
-		if (!(await mountedAsThinkfs(mountRoot))) return;
-		try {
-			await execHostText(fusermountBinary, ["-u", mountRoot], {
-				maxBuffer: speculativeConfig().filesystem.utilityOutputBytes,
-			});
-			return;
-		} catch (error) {
-			const busy = /device or resource busy|ebusy/i.test(errorMessage(error));
-			if (busy && performance.now() < deadline) {
-				const remaining = deadline - performance.now();
-				await new Promise<void>((resolve) => setTimeout(resolve, Math.min(delay, remaining)));
-				delay *= 2;
-				continue;
-			}
-			if (busy) {
-				try {
-					await execHostText(fusermountBinary, ["-uz", mountRoot], {
-						maxBuffer: speculativeConfig().filesystem.utilityOutputBytes,
-					});
-					return;
-				} catch {
-					/* Fall through to rethrow original error if lazy unmount fails too. */
-				}
-			}
-			throw error;
-		}
-	}
-}
+const { mounted: mountedAsThinkfs, wait: waitForThinkfsMount, unmount: unmountThinkfsPath } = mountState("fuse.thinkfs");
 
 async function resolveThinkfsStoreCandidates(explicitDir?: string): Promise<string[]> {
 	const configured = explicitDir || speculativeConfig().filesystem.thinkfsStoreDir || process.env.PI_SPEC_THINKFS_STORE_DIR;

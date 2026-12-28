@@ -593,6 +593,12 @@ export async function captureWorkspaceContent(
 		readonly prevBytes: number;
 		readonly prevWasUnresolved: boolean;
 	}[] = [];
+	const clearUnresolved = (relative: string, prevBytes: number, prevWasUnresolved: boolean, checkRequired = false) => {
+		if (checkRequired && options.required) throw new Error("workspace transaction after-state exceeds capture limit");
+		capturedBytes -= prevBytes;
+		reservedBytes -= prevBytes;
+		setFile(relative, undefined, prevWasUnresolved);
+	};
 	for (const relative of touched) {
 		options.signal?.throwIfAborted();
 		const prevEntry = incremental ? previous.snapshot.entries.get(relative) : undefined;
@@ -631,10 +637,7 @@ export async function captureWorkspaceContent(
 		) {
 			const nextBytes = options.memory ? contentMemory(prior.content) : entry.size;
 			if (capturedBytes - prevBytes + nextBytes > options.maxBytes) {
-				if (options.required) throw new Error("workspace transaction after-state exceeds capture limit");
-				capturedBytes -= prevBytes;
-				reservedBytes -= prevBytes;
-				setFile(relative, undefined, prevWasUnresolved);
+				clearUnresolved(relative, prevBytes, prevWasUnresolved, true);
 				continue;
 			}
 			capturedBytes += nextBytes - prevBytes;
@@ -642,20 +645,12 @@ export async function captureWorkspaceContent(
 			setFile(relative, prior, prevWasUnresolved);
 			continue;
 		}
-		if (lazy) {
-			capturedBytes -= prevBytes;
-			reservedBytes -= prevBytes;
-			setFile(relative, undefined, prevWasUnresolved);
-			continue;
-		}
+		if (lazy) { clearUnresolved(relative, prevBytes, prevWasUnresolved); continue; }
 		if (
 			entry.size > (options.maxFileBytes ?? Infinity) ||
 			(!options.memory && reservedBytes - prevBytes + entry.size > options.maxBytes)
 		) {
-			if (options.required) throw new Error("workspace transaction after-state exceeds capture limit");
-			capturedBytes -= prevBytes;
-			reservedBytes -= prevBytes;
-			setFile(relative, undefined, prevWasUnresolved);
+			clearUnresolved(relative, prevBytes, prevWasUnresolved, true);
 			continue;
 		}
 		if (!options.memory) reservedBytes += entry.size - prevBytes;
@@ -704,7 +699,7 @@ export interface FilesystemVersionSource {
 			readonly ino: bigint;
 			readonly path: string;
 		}[],
-	) => boolean;
+	) => boolean | "cached" | "admitted";
 	readonly version: () => bigint | undefined;
 	readonly changes: (
 		since: bigint,
@@ -3119,70 +3114,40 @@ export class WorkspaceSandboxService {
 					try {
 						// Bind each mutated root once under commit locks before observing any baseline preimage.
 						if (useRootPublish) {
+							const failRootBind = (resolvedRoot: string, cause?: unknown, rfd?: number): never => {
+								if (rfd !== undefined) try { closeSync(rfd); } catch {}
+								rootBindingBroken = true;
+								throw effectCommitFailure(
+									new Error(`sandbox commit root binding changed: ${resolvedRoot}`, cause ? { cause } : undefined),
+									"recoverable",
+								);
+							};
 							for (const change of changes) {
 								if (change.validationOnly) continue;
 								const resolvedRoot = path.resolve(change.root);
 								if (rootBindings.has(resolvedRoot)) continue;
 								let viewStat: BigIntStats;
-								try {
-									viewStat = await view.stat(resolvedRoot);
-								} catch {
-									useRootPublish = false;
-									break;
-								}
-								if (!viewStat.isDirectory()) {
-									useRootPublish = false;
-									break;
-								}
+								try { viewStat = await view.stat(resolvedRoot); } catch { useRootPublish = false; break; }
+								if (!viewStat.isDirectory()) { useRootPublish = false; break; }
 								let rfd: number;
 								try {
 									rfd = openSync(resolvedRoot, 0x200000 | fsConstants.O_DIRECTORY | fsConstants.O_NOFOLLOW);
 								} catch (openError) {
-									if (
-										hasErrorCode(openError, "EINVAL") ||
-										hasErrorCode(openError, "ENOSYS") ||
-										hasErrorCode(openError, "EOPNOTSUPP")
-									) {
+									if (hasErrorCode(openError, "EINVAL") || hasErrorCode(openError, "ENOSYS") || hasErrorCode(openError, "EOPNOTSUPP")) {
 										useRootPublish = false;
 										break;
 									}
-									rootBindingBroken = true;
-									throw effectCommitFailure(
-										new Error(`sandbox commit root binding changed: ${resolvedRoot}`, { cause: openError }),
-										"recoverable",
-									);
+									failRootBind(resolvedRoot, openError);
 								}
 								let liveStat: BigIntStats;
-								try {
-									liveStat = fstatSync(rfd, { bigint: true });
-								} catch (statError) {
-									try {
-										closeSync(rfd);
-									} catch {}
-									rootBindingBroken = true;
-									throw effectCommitFailure(
-										new Error(`sandbox commit root binding changed: ${resolvedRoot}`, { cause: statError }),
-										"recoverable",
-									);
-								}
-								if (!liveStat.isDirectory() || liveStat.dev !== viewStat.dev || liveStat.ino !== viewStat.ino) {
-									try {
-										closeSync(rfd);
-									} catch {}
-									rootBindingBroken = true;
-									throw effectCommitFailure(
-										new Error(`sandbox commit root binding changed: ${resolvedRoot}`),
-										"recoverable",
-									);
-								}
-								rootBindings.set(resolvedRoot, { fd: rfd, dev: liveStat.dev, ino: liveStat.ino });
+								try { liveStat = fstatSync(rfd!, { bigint: true }); }
+								catch (statError) { failRootBind(resolvedRoot, statError, rfd!); }
+								if (!liveStat!.isDirectory() || liveStat!.dev !== viewStat.dev || liveStat!.ino !== viewStat.ino)
+									failRootBind(resolvedRoot, undefined, rfd!);
+								rootBindings.set(resolvedRoot, { fd: rfd!, dev: liveStat!.dev, ino: liveStat!.ino });
 							}
 							if (!useRootPublish) {
-								for (const { fd } of rootBindings.values()) {
-									try {
-										closeSync(fd);
-									} catch {}
-								}
+								for (const { fd } of rootBindings.values()) safeCloseFd(fd);
 								rootBindings.clear();
 							}
 						}
@@ -3413,9 +3378,7 @@ export class WorkspaceSandboxService {
 									}
 								}
 							} catch {
-								for (const bfd of syncBarriers.values()) {
-									try { closeSync(bfd); } catch {}
-								}
+								for (const bfd of syncBarriers.values()) safeCloseFd(bfd);
 								syncBarriers.clear();
 							}
 						}
@@ -3568,42 +3531,23 @@ export class WorkspaceSandboxService {
 								assertRootBindings();
 							}
 							if (useRootPublish) {
-								const entry: BoundRelativeEntry = {
-									root: path.resolve(change.root),
-									relative: change.resource,
-									target: change.target,
-								};
+								const entry: BoundRelativeEntry = { root: path.resolve(change.root), relative: change.resource, target: change.target };
+								const removeBound = (isDir: boolean, requireRegular: boolean, allowMissing: boolean, fallbackRemove: () => Promise<void>, label: string) =>
+									removeAtBoundRoot(rootBindings, entry, { isDir, requireRegular, allowMissing, checkRootBroken, fallbackRemove, label });
 								if (change.kind === "directory") {
 									if (!change.after) {
-										await removeAtBoundRoot(rootBindings, entry, {
-											isDir: true,
-											requireRegular: false,
-											allowMissing: false,
-											checkRootBroken,
-											fallbackRemove: () => rmdir(change.target),
-											label: "sandbox commit rmdir failed",
-										});
+										await removeBound(true, false, false, () => rmdir(change.target), "sandbox commit rmdir failed");
 										applied.push(change);
 										continue;
 									}
-									if (!change.before) {
-										const mode = change.operation === "mkdir" ? 0o777 : (change.after.mode & 0o777) | 0x10000;
-										if (tryRootPublish(change, 2, mode, "") === "done") {
-											applied.push(change);
-											continue;
-										}
+									if (!change.before && tryRootPublish(change, 2, change.operation === "mkdir" ? 0o777 : (change.after.mode & 0o777) | 0x10000, "") === "done") {
+										applied.push(change);
+										continue;
 									}
 								} else if (change.kind === "symlink") {
 									if (!change.after) {
-										const removed = await removeAtBoundRoot(rootBindings, entry, {
-											isDir: false,
-											requireRegular: false,
-											allowMissing: true,
-											checkRootBroken,
-											fallbackRemove: () => unlink(change.target),
-											label: "sandbox commit symlink unlink failed",
-										});
-										if (removed === "removed" && change.before !== undefined) applied.push(change);
+										if ((await removeBound(false, false, true, () => unlink(change.target), "sandbox commit symlink unlink failed")) === "removed" && change.before !== undefined)
+											applied.push(change);
 										continue;
 									}
 									if (!change.before && tryRootPublish(change, 3, 0, change.after.target) === "done") {
@@ -3614,21 +3558,13 @@ export class WorkspaceSandboxService {
 									if (change.object && !staging.has(change)) continue;
 									const stagedEntry = staging.get(change);
 									if (stagedEntry) {
-										const op: 0 | 1 = change.before === undefined ? 0 : 1;
-										if (tryRootPublish(change, op, 0, stagedEntry.target) === "done") {
+										if (tryRootPublish(change, change.before === undefined ? 0 : 1, 0, stagedEntry.target) === "done") {
 											staging.markPublished(stagedEntry, change);
 											applied.push(change);
 											continue;
 										}
 									} else {
-										await removeAtBoundRoot(rootBindings, entry, {
-											isDir: false,
-											requireRegular: true,
-											allowMissing: true,
-											checkRootBroken,
-											fallbackRemove: () => rm(change.target, { force: true }),
-											label: "sandbox commit file delete failed",
-										});
+										await removeBound(false, true, true, () => rm(change.target, { force: true }), "sandbox commit file delete failed");
 										if (change.before !== undefined) applied.push(change);
 										continue;
 									}
@@ -3657,53 +3593,38 @@ export class WorkspaceSandboxService {
 								}
 							};
 							if (change.kind === "directory") {
-								if (!change.after) {
-									await rmdir(change.target);
-									applied.push(change);
-								} else if (!change.before) {
+								if (!change.after) { await rmdir(change.target); applied.push(change); }
+								else if (!change.before) {
 									await ensureParents();
 									const mode = change.operation === "mkdir" ? undefined : change.after.mode;
 									await mkdir(change.target, { mode });
 									applied.push(change);
 									if (mode !== undefined && process.platform !== "win32") await chmod(change.target, mode);
 								} else if (process.platform !== "win32" && change.before.mode !== change.after.mode) {
-									await chmod(change.target, change.after.mode);
-									applied.push(change);
+									await chmod(change.target, change.after.mode); applied.push(change);
 								}
 								continue;
 							}
 							if (change.kind === "symlink") {
 								if (!change.after) {
-									try {
-										await unlink(change.target);
-										if (change.before !== undefined) applied.push(change);
-									} catch (error) {
-										if (!isMissing(error)) throw error;
-									}
+									try { await unlink(change.target); if (change.before !== undefined) applied.push(change); }
+									catch (error) { if (!isMissing(error)) throw error; }
 								} else {
 									await ensureParents();
-									if (!change.before) {
-										await symlink(change.after.target, change.target);
-									} else {
-										await replaceSymlink(change.after.target, change.target);
-									}
+									await (change.before ? replaceSymlink(change.after.target, change.target) : symlink(change.after.target, change.target));
 									applied.push(change);
 								}
 								continue;
 							}
 							if (change.object && !staging.has(change)) continue;
 							if (change.operation && !change.object) {
-								// Native writes are authoritative from their first file effect; created parents still roll back.
 								await ensureParents();
 								let descriptor = descriptors.get(change);
-								if (descriptor) {
-									applied.push(change);
-								} else {
-									// Exclusive creation already gives an empty file; only existing files need truncation.
+								if (!descriptor) {
 									descriptor = await open(change.target, "wx", 0o666);
 									descriptors.set(change, descriptor);
-									applied.push(change);
 								}
+								applied.push(change);
 								await writeContent(descriptor, change.after!, change.before);
 								if (writtenIdentities) writtenDescriptors.push([change, descriptor]);
 								continue;
@@ -3713,28 +3634,19 @@ export class WorkspaceSandboxService {
 								const temporary = stagedEntry.target;
 								await ensureParents();
 								if (change.before === undefined) {
-									await publishNewFile(temporary, change.target, () => {
-										applied.push(change);
-									});
-									staging.markPublished(stagedEntry, change);
+									await publishNewFile(temporary, change.target, () => { applied.push(change); });
 								} else {
 									try {
 										await replaceFile(temporary, change.target);
 									} catch (error) {
-										if (
-											process.platform !== "win32" ||
-											!(change.object || change.aliases) ||
-											!hasErrorCode(error, "EPERM")
-										)
-											throw error;
-										// NTFS can deny replacement of an open name while allowing its unlink. Retained handles stay on the old object.
+										if (process.platform !== "win32" || !(change.object || change.aliases) || !hasErrorCode(error, "EPERM")) throw error;
 										nativeStarted = true;
 										await unlink(change.target);
 										await replaceFile(temporary, change.target);
 									}
-									staging.markPublished(stagedEntry, change);
 									applied.push(change);
 								}
+								staging.markPublished(stagedEntry, change);
 							} else {
 								await rm(change.target, { force: true });
 								if (change.before !== undefined) applied.push(change);
@@ -5790,36 +5702,24 @@ async function captureWorkspaceChanges(
 		throw new Error("workspace changed while capturing effects");
 	return sandboxWorkspaceChanges(workspace.sourceRoot, effects);
 }
+export function projectDirectoryState({ entriesDigest, mode, uid, gid }: SandboxDirectoryState) {
+	return { entriesDigest, mode, uid, gid };
+}
+export function projectSymlinkState({ target, targetDigest }: SandboxSymlinkState) {
+	return { target, targetDigest };
+}
 /** Both raw operations and native traces commit the same proven object transitions. */
 export function sandboxWorkspaceChanges(
 	root: string,
 	effects: WorkspaceTransactionDiff,
 ): SandboxWorkspaceChange[] {
 	if (!effects.complete) throw new Error(`workspace effects are incomplete: ${effects.reason ?? "unknown"}`);
-	const directory = ({ entriesDigest, mode, uid, gid }: SandboxDirectoryState) => ({
-		entriesDigest,
-		mode,
-		uid,
-		gid,
-	});
 	return effects.effects.map(({ logicalPath: target, relativePath, change }): SandboxWorkspaceChange => {
 		const address = { root, target, resource: slash(relativePath) };
-		if (change.kind === "directory") {
-			return {
-				kind: "directory",
-				...address,
-				before: change.before && directory(change.before),
-				after: change.after && directory(change.after),
-			};
-		}
-		if (change.kind === "symlink") {
-			return {
-				kind: "symlink",
-				...address,
-				...(change.before ? { before: { target: change.before.target, targetDigest: change.before.targetDigest } } : {}),
-				...(change.after ? { after: { target: change.after.target, targetDigest: change.after.targetDigest } } : {}),
-			};
-		}
+		if (change.kind === "directory")
+			return { kind: "directory", ...address, before: change.before && projectDirectoryState(change.before), after: change.after && projectDirectoryState(change.after) };
+		if (change.kind === "symlink")
+			return { kind: "symlink", ...address, ...(change.before ? { before: projectSymlinkState(change.before) } : {}), ...(change.after ? { after: projectSymlinkState(change.after) } : {}) };
 		return { ...change, ...address };
 	});
 }
@@ -6360,12 +6260,10 @@ function patchLiveOverlayCache(
 	for (const rel of removed) original.delete(rel);
 	for (const rel of changed) {
 		const entry = captured.entries.get(rel);
-		if (entry) original.set(rel, entry.captured.info);
-		else original.delete(rel);
+		if (entry) original.set(rel, entry.captured.info); else original.delete(rel);
 	}
 	if (!priorCache) return { original };
-	const preservesHardlinks = Boolean(priorCache.preservesHardlinks);
-	const thinkfsPhysical = Boolean(priorCache.thinkfsPhysical);
+	const preservesHardlinks = Boolean(priorCache.preservesHardlinks), thinkfsPhysical = Boolean(priorCache.thinkfsPhysical);
 	const inherited = priorCache.bindings?.rows?.keys() ?? priorCache.bindings?.paths;
 	let paths: "all" | Set<string> = "all";
 	if (inherited && inherited !== "all") {
@@ -6373,19 +6271,14 @@ function patchLiveOverlayCache(
 		for (const rel of inherited) if (original.has(rel)) paths.add(rel);
 		for (const rel of changed) if (original.has(rel)) paths.add(rel);
 	}
-	for (const rel of removed) {
+	const isHardlinked = (st: BigIntStats | undefined) => Boolean(st && !st.isDirectory() && st.nlink > 1n);
+	for (const rel of [...removed, ...changed]) {
 		const prev = rel ? priorOriginal.get(rel) : undefined;
-		if (prev && !prev.isDirectory() && prev.nlink > 1n)
+		const next = rel && !removed.has(rel) ? captured.entries.get(rel)?.captured.info : undefined;
+		if (isHardlinked(prev) || isHardlinked(next))
 			return { original, cache: buildLiveOverlayCache(original, preservesHardlinks, thinkfsPhysical, paths) };
 	}
-	for (const rel of changed) {
-		const prev = rel ? priorOriginal.get(rel) : undefined;
-		const next = rel ? captured.entries.get(rel)?.captured.info : undefined;
-		if ((prev && !prev.isDirectory() && prev.nlink > 1n) || (next && !next.isDirectory() && next.nlink > 1n))
-			return { original, cache: buildLiveOverlayCache(original, preservesHardlinks, thinkfsPhysical, paths) };
-	}
-	const modes = LayeredMap.fork(priorCache.modes);
-	const rowsByIno = LayeredMap.fork(priorCache.rowsByIno);
+	const modes = LayeredMap.fork(priorCache.modes), rowsByIno = LayeredMap.fork(priorCache.rowsByIno);
 	for (const rel of removed) {
 		modes.delete(slash(rel));
 		const prev = rel ? priorOriginal.get(rel) : undefined;
@@ -6395,21 +6288,14 @@ function patchLiveOverlayCache(
 		const prev = rel ? priorOriginal.get(rel) : undefined;
 		const next = captured.entries.get(rel)?.captured.info;
 		if (prev && (!next || prev.ino !== next.ino)) rowsByIno.delete(prev.ino);
-	}
-	for (const rel of changed) {
-		const source = captured.entries.get(rel)?.captured.info;
-		if (!source) modes.delete(slash(rel));
-		else insertLiveOverlayCacheRow(modes, rowsByIno, rel, source, preservesHardlinks, thinkfsPhysical, false);
+		if (!next) modes.delete(slash(rel));
+		else insertLiveOverlayCacheRow(modes, rowsByIno, rel, next, preservesHardlinks, thinkfsPhysical, false);
 	}
 	return {
 		original,
 		cache: {
-			modes: modes.compact(),
-			rowsByIno: LayeredMap.fork(rowsByIno.compact()),
-			preservesHardlinks,
-			thinkfsPhysical,
-			bindings: thinkfsPhysical ? { paths } : undefined,
-			atimeVersion: 0,
+			modes: modes.compact(), rowsByIno: LayeredMap.fork(rowsByIno.compact()),
+			preservesHardlinks, thinkfsPhysical, bindings: thinkfsPhysical ? { paths } : undefined, atimeVersion: 0,
 		},
 	};
 }
@@ -6476,7 +6362,9 @@ async function collectPreseededOverlayStats(
 	const hasShield = Boolean(shield && shield.entries.size > 0);
 	const bySourceIno = new Map<bigint, BigIntStats>();
 	const liveSourcesByIno = new Map<bigint, BigIntStats>();
-	// Warm leases keep the exact armed subset of this same pass for the handoff check.
+	const tryLstatSync = (target: string): BigIntStats | undefined => {
+		try { return lstatSync(target, { bigint: true }); } catch { return undefined; }
+	};
 	const knownSourceStats = hasShield && armedSrc ? new Map<string, BigIntStats>() : undefined;
 	if (!hasShield || armedSrc) {
 		const policies = readOverlayAtimePolicies(sourceRoot);
@@ -6489,12 +6377,8 @@ async function collectPreseededOverlayStats(
 			if (isRelatimeDisarmed(cached, policy, nowSec)) continue;
 			const pending = slice();
 			if (pending) await pending;
-			let current: BigIntStats;
-			try {
-				current = lstatSync(prefix + rel, { bigint: true });
-			} catch {
-				continue;
-			}
+			const current = tryLstatSync(prefix + rel);
+			if (!current) continue;
 			knownSourceStats?.set(rel, current);
 			if (!isRelatimeDisarmed(current, policy, nowSec)) armedSrc?.set(rel, current.atimeNs);
 			if (sameFilesystemIdentity(cached, current) &&
@@ -6545,13 +6429,6 @@ async function collectPreseededOverlayStats(
 			const srcPrefix = sourceRoot.endsWith(path.sep) ? sourceRoot : `${sourceRoot}${path.sep}`;
 			const ovlPrefix = sandboxRoot.endsWith(path.sep) ? sandboxRoot : `${sandboxRoot}${path.sep}`;
 			const dirsToPrime: string[] = [];
-			const localLstat = (target: string): BigIntStats | undefined => {
-				try {
-					return lstatSync(target, { bigint: true });
-				} catch {
-					return undefined;
-				}
-			};
 			const policies = readOverlayAtimePolicies(sourceRoot, shield.roots[0]);
 			const nowSec = BigInt(Math.floor(Date.now() / 1000));
 			const synthSlice = createEventLoopSlice(signal);
@@ -6567,23 +6444,18 @@ async function collectPreseededOverlayStats(
 				}
 				const yieldPromise = synthSlice();
 				if (yieldPromise) await yieldPromise;
-				const curSrc = localLstat(srcPrefix + rel);
-				if (curSrc && !(curSrc.atimeNs > curSrc.mtimeNs && curSrc.atimeNs > curSrc.ctimeNs))
-					dirsToPrime.push(rel);
+				const curSrc = tryLstatSync(srcPrefix + rel);
+				if (curSrc && !(curSrc.atimeNs > curSrc.mtimeNs && curSrc.atimeNs > curSrc.ctimeNs)) dirsToPrime.push(rel);
 			}
 			let primedStats: Map<string, BigIntStats> | undefined;
 			if (dirsToPrime.length) {
 				primedStats = new Map();
-				await mapFilesystem(
-					dirsToPrime,
-					async (rel) => {
-						await readdir(ovlPrefix + rel).catch(() => undefined);
-						primedDirs?.add(rel);
-						const fresh = localLstat(srcPrefix + rel);
-						if (fresh) primedStats!.set(rel, fresh);
-					},
-					signal,
-				);
+				await mapFilesystem(dirsToPrime, async (rel) => {
+					await readdir(ovlPrefix + rel).catch(() => undefined);
+					primedDirs?.add(rel);
+					const fresh = tryLstatSync(srcPrefix + rel);
+					if (fresh) primedStats!.set(rel, fresh);
+				}, signal);
 			}
 			const entrySlice = createEventLoopSlice(signal);
 			let shieldEntries: LayeredMap<string, ShieldedOverlayEntry> | undefined;
@@ -6594,24 +6466,18 @@ async function collectPreseededOverlayStats(
 				const src = original.get(rel);
 				if (!src || bySourceIno.has(src.ino)) continue;
 				const srcDisarmed = cursorClean && isRelatimeDisarmed(src, entry.isDir ? policies.srcDir : policies.srcFile, nowSec);
-				const shieldDisarmed =
-					!entry.shieldPath ||
-					isRelatimeDisarmed(entry.shieldStat, entry.isDir ? policies.shieldDir : policies.shieldFile, nowSec);
+				const shieldDisarmed = !entry.shieldPath || isRelatimeDisarmed(entry.shieldStat, entry.isDir ? policies.shieldDir : policies.shieldFile, nowSec);
 				if (srcDisarmed && shieldDisarmed) continue;
 				const yieldPromise = entrySlice();
 				if (yieldPromise) await yieldPromise;
 				let curSrc: BigIntStats | undefined = src;
 				if (!srcDisarmed) {
-					curSrc = primedStats?.get(rel) ?? knownSourceStats?.get(rel) ?? localLstat(srcPrefix + rel);
+					curSrc = primedStats?.get(rel) ?? knownSourceStats?.get(rel) ?? tryLstatSync(srcPrefix + rel);
 					if (!curSrc || !sameFilesystemIdentity(src, curSrc)) continue;
-					if (curSrc.atimeNs !== src.atimeNs) {
-						liveSourcesByIno.set(src.ino, curSrc);
-						onLiveAtime?.(rel, curSrc);
-					}
+					if (curSrc.atimeNs !== src.atimeNs) { liveSourcesByIno.set(src.ino, curSrc); onLiveAtime?.(rel, curSrc); }
 				}
-				// Refresh shield atime via CoW fork so already-claimed branches keep their frozen physical projection.
 				if (!shieldDisarmed && entry.shieldPath) {
-					const curShield = localLstat(entry.shieldPath);
+					const curShield = tryLstatSync(entry.shieldPath);
 					if (curShield && curShield.ino === entry.shieldStat.ino && curShield.atimeNs !== entry.shieldStat.atimeNs) {
 						const refreshed = buildShieldedEntry(curShield, entry.isDir, entry.sourceIno, entry.expectedNlink, entry.shieldPath);
 						(shieldEntries ??= LayeredMap.fork(shield.entries)).set(rel, refreshed);
@@ -6622,24 +6488,13 @@ async function collectPreseededOverlayStats(
 				}
 				if (entry.isDir && curSrc.nlink !== entry.expectedNlink) {
 					liveSourcesByIno.set(src.ino, curSrc);
-					bySourceIno.set(
-						src.ino,
-						Object.assign(Object.create(Object.getPrototypeOf(entry.shieldStat)), entry.shieldStat, {
-							dev: overlayRootStat.dev,
-							blksize: overlayRootStat.blksize,
-							nlink: curSrc.nlink,
-						}) as BigIntStats,
-					);
+					bySourceIno.set(src.ino, Object.assign(Object.create(Object.getPrototypeOf(entry.shieldStat)), entry.shieldStat, {
+						dev: overlayRootStat.dev, blksize: overlayRootStat.blksize, nlink: curSrc.nlink,
+					}) as BigIntStats);
 				}
 			}
-			if (shieldEntries) {
-				synthesizedShield = {
-					...shield,
-					entries: shieldEntries,
-					bySourceIno: shieldBySourceIno!,
-					byShieldIno: shieldByShieldIno!,
-				};
-			}
+			if (shieldEntries)
+				synthesizedShield = { ...shield, entries: shieldEntries, bySourceIno: shieldBySourceIno!, byShieldIno: shieldByShieldIno! };
 		} else {
 			for (const shieldRoot of shield.roots) {
 				const topShield = await readdir(shieldRoot).catch(() => [] as string[]);
@@ -6981,7 +6836,7 @@ async function preserveLiveOverlayMetadata(
 				frozen = true;
 				return false;
 			} finally {
-				if (fd >= 0) try { closeSync(fd); } catch {}
+				if (fd >= 0) safeCloseFd(fd);
 			}
 		}
 		for (const [ino, stat] of updates) {
@@ -7040,6 +6895,12 @@ async function preserveLiveOverlayMetadata(
 	};
 	const journalBinding = extraPhysicalRows && { rootIno: effectiveOverlayRootStat.ino, rows: extraPhysicalRows };
 	return { image, mounts, mappings: extraMappings, lookupMapping, freeze, pinnedByResource: undefined, journalBinding, modes: cache.modes };
+}
+function safeCloseFd(fd: number): void {
+	try { closeSync(fd); } catch {}
+}
+function lstatIfPresentSync(target: string): BigIntStats | undefined {
+	try { return lstatSync(target, { bigint: true }); } catch (error) { if (isMissing(error)) return undefined; throw error; }
 }
 function projectOverlayEntry(baseEntry: WorkspaceStructureEntry, stat: BigIntStats): WorkspaceStructureEntry {
 	const change = { changeDigest: statChangeDigest(stat), changeTimeMs: statMilliseconds(stat, "ctime") };
@@ -7155,11 +7016,17 @@ async function preserveSnapshotMetadata(
 	const names = [...original.keys()].sort((a, b) => a.length - b.length);
 	const mounts = native ? readFileSync("/proc/self/mountinfo", "utf8") : undefined;
 	const atimePolicy = parseMountAtimePolicy(mounts);
-	const resourceDepth = (resource: string) => (resource ? slash(resource).split("/").length : 0);
-	const linux = process.platform === "linux";
-	const lstatIfPresentSync = (target: string): BigIntStats | undefined => {
-		try { return lstatSync(target, { bigint: true }); } catch (error) { if (isMissing(error)) return undefined; throw error; }
+	const depthOf = (resource: string) => (resource ? slash(resource).split("/").length : 0);
+	const groupByDepth = <T>(items: Iterable<readonly [number, T]>) => {
+		const levels = new Map<number, T[]>();
+		for (const [depth, item] of items) {
+			const group = levels.get(depth);
+			if (group) group.push(item);
+			else levels.set(depth, [item]);
+		}
+		return [...levels];
 	};
+	const linux = process.platform === "linux";
 	const runSliced = async <T>(items: readonly T[], fn: (item: T) => void) => {
 		const slice = createEventLoopSlice(signal);
 		for (const item of items) {
@@ -7170,15 +7037,10 @@ async function preserveSnapshotMetadata(
 	};
 	if (!(linux && directoriesPreCreated)) {
 		// Check each parent before populating its children: a stale checkout may contain a symlink in its place.
-		const directoryLevels = new Map<number, string[]>();
-		for (const resource of names)
-			if (original.get(resource)!.isDirectory()) {
-				const depth = resourceDepth(resource);
-				const group = directoryLevels.get(depth);
-				if (group) group.push(resource);
-				else directoryLevels.set(depth, [resource]);
-			}
-		for (const [, level] of [...directoryLevels].sort(([a], [b]) => a - b)) {
+		const levels = groupByDepth(
+			names.filter((r) => original.get(r)!.isDirectory()).map((r) => [depthOf(r), r] as const),
+		).sort(([a], [b]) => a - b);
+		for (const [, level] of levels) {
 			signal?.throwIfAborted();
 			await runSliced(level, (r) => {
 				const t = path.join(sandboxRoot, r), c = lstatIfPresentSync(t);
@@ -7189,46 +7051,40 @@ async function preserveSnapshotMetadata(
 	}
 	signal?.throwIfAborted();
 	const translated: [string, BigIntStats][] = [];
-	const seenObjects = new Map<string, BigIntStats>();
+	const seenObjects = new Set<string>();
 	const reversed = [...names].reverse();
 	const currentStats: (BigIntStats | undefined)[] = new Array(reversed.length);
 	await runSliced(reversed.map((r, i) => [r, i] as const), ([r, i]) => {
 		currentStats[i] = lstatIfPresentSync(path.join(sandboxRoot, r));
 	});
 	const nonDirectories: [string, BigIntStats, BigIntStats][] = [];
-	const directoryModes = new Map<number, [string, BigIntStats, BigIntStats][]>();
+	const dirItems: [number, [string, BigIntStats, BigIntStats]][] = [];
 	for (const [index, resource] of reversed.entries()) {
 		const current = currentStats[index];
-		if (!current) continue; // A warmup can predate this name; exact input validation still decides adoption.
+		if (!current) continue;
 		const objKey = `${current.dev}:${current.ino}`;
 		if (seenObjects.has(objKey)) continue;
 		const source = original.get(resource)!;
 		if ((source.mode & POSIX_FILE_TYPE_MASK) !== (current.mode & POSIX_FILE_TYPE_MASK)) throw new Error(`snapshot object type changed: ${resource}`);
 		if (source.uid !== current.uid || source.gid !== current.gid) throw new Error(`snapshot object ownership differs: ${resource}`);
-		seenObjects.set(objKey, source);
+		seenObjects.add(objKey);
 		const target = path.join(sandboxRoot, resource);
 		translated.push([target, source]);
-		if (source.isDirectory()) {
-			const depth = resourceDepth(resource);
-			const group = directoryModes.get(depth);
-			if (group) group.push([target, source, current]);
-			else directoryModes.set(depth, [[target, source, current]]);
-		} else nonDirectories.push([target, source, current]);
+		if (source.isDirectory()) dirItems.push([depthOf(resource), [target, source, current]]);
+		else nonDirectories.push([target, source, current]);
 	}
 	const dirtyTimes: [string, bigint][] = [];
 	const applyMeta = ([t, s, c]: [string, BigIntStats, BigIntStats]) => {
 		if (!s.isSymbolicLink() && (c.mode & POSIX_MODE_MASK) !== (s.mode & POSIX_MODE_MASK))
 			chmodSync(t, Number(s.mode & POSIX_MODE_MASK));
-		if (c.atimeNs !== s.atimeNs || c.mtimeNs !== s.mtimeNs) {
-			if (linux || !s.isSymbolicLink()) {
-				(s.isSymbolicLink() ? lutimesSync : utimesSync)(t, Number(s.atimeNs) / NS_PER_SECOND, Number(s.mtimeNs) / NS_PER_SECOND);
-				dirtyTimes.push([t, s.mtimeNs]);
-			}
+		if ((c.atimeNs !== s.atimeNs || c.mtimeNs !== s.mtimeNs) && (linux || !s.isSymbolicLink())) {
+			(s.isSymbolicLink() ? lutimesSync : utimesSync)(t, Number(s.atimeNs) / NS_PER_SECOND, Number(s.mtimeNs) / NS_PER_SECOND);
+			dirtyTimes.push([t, s.mtimeNs]);
 		}
 	};
 	await runSliced(nonDirectories, applyMeta);
 	// Set parent modes last so a read-only directory cannot prevent its own snapshot from being populated.
-	for (const [, level] of [...directoryModes].sort(([a], [b]) => b - a)) {
+	for (const [, level] of groupByDepth(dirItems).sort(([a], [b]) => b - a)) {
 		signal?.throwIfAborted();
 		await runSliced(level, applyMeta);
 	}
@@ -7261,11 +7117,7 @@ async function preserveSnapshotMetadata(
 			}
 		}
 	} else if (pin) {
-		await mapFilesystem(
-			translated.filter(([, source]) => source.isFile()),
-			async ([target]) => { await pin(target); },
-			signal,
-		);
+		await mapFilesystem(translated.filter(([, source]) => source.isFile()), async ([target]) => { await pin(target); }, signal);
 	}
 	const image = native ? path.join(processRoot, "metadata.json") : undefined;
 	if (image) {
@@ -7276,10 +7128,9 @@ async function preserveSnapshotMetadata(
 		]);
 		const buf = Buffer.allocUnsafe(METADATA_BINARY_HEADER_BYTES + rows.length * METADATA_BINARY_ROW_BYTES);
 		writeMetadataBinaryHeader(buf, rows.length, 0, 0, 0n, 0n);
-		let off = METADATA_BINARY_HEADER_BYTES;
-		for (const [physical, source, policy] of rows) {
-			writeMetadataRow(buf, off, physical, source, policy);
-			off += METADATA_BINARY_ROW_BYTES;
+		for (let i = 0; i < rows.length; i++) {
+			const [physical, source, policy] = rows[i]!;
+			writeMetadataRow(buf, METADATA_BINARY_HEADER_BYTES + i * METADATA_BINARY_ROW_BYTES, physical, source, policy);
 		}
 		await writeFile(image, buf, { flag: "wx", mode: 0o600 });
 	}
@@ -7378,19 +7229,21 @@ async function refreshSourceBaseline(
 	let usedContents = false;
 	const removeSubtree = (prefix: string) => {
 		const isDir = nextEntries.get(prefix)?.entry.kind === "directory";
-		nextEntries.delete(prefix);
-		nextFiles.delete(prefix);
+		nextEntries.delete(prefix); nextFiles.delete(prefix);
 		if (!isDir) return;
 		const childPrefix = prefix + path.sep;
 		for (const key of nextEntries.keys())
 			if (key.startsWith(childPrefix)) { nextEntries.delete(key); nextFiles.delete(key); removed.add(key); }
 	};
-	const readFile = async (relative: string, capturedEntry: Awaited<ReturnType<typeof captureFilesystemEntry>>) => {
+	const attachFile = async (rel: string, capturedEntry: Awaited<ReturnType<typeof captureFilesystemEntry>>, entry: WorkspaceStructureEntry): Promise<boolean> => {
+		if (!captureContent || entry.kind !== "file") return true;
 		const size = Number(capturedEntry.info.size);
-		if (size > maxTreeBytes) return undefined;
-		const res = await captureWorkspaceFile(path.join(sourceRoot, relative), capturedEntry, size, view, contents, settledCache, inputs, signal);
+		if (size > maxTreeBytes) return false;
+		const res = await captureWorkspaceFile(path.join(sourceRoot, rel), capturedEntry, size, view, contents, settledCache, inputs, signal);
 		if (res.usedPool) usedContents = true;
-		return res.file;
+		if (statChangeDigest(res.file.stat) !== entry.changeDigest) return false;
+		nextFiles.set(rel, res.file);
+		return true;
 	};
 	for (const dir of [...scan.dirtyDirs].sort((a, b) => a.length - b.length)) {
 		signal?.throwIfAborted();
@@ -7405,8 +7258,7 @@ async function refreshSourceBaseline(
 		for (const oldChild of priorDir.captured.entries ?? []) {
 			if (excludeSet.has(oldChild.name) || newChildren.has(oldChild.name)) continue;
 			const rel = dir ? path.join(dir, oldChild.name) : oldChild.name;
-			removed.add(rel);
-			removeSubtree(rel);
+			removed.add(rel); removeSubtree(rel);
 		}
 		for (const name of newChildren) {
 			const rel = dir ? path.join(dir, name) : name;
@@ -7421,16 +7273,10 @@ async function refreshSourceBaseline(
 		const entry = captureWorkspaceStructureEntry(capturedEntry, excludes);
 		if (entry.kind === "unsupported") return undefined;
 		nextEntries.set(rel, { captured: capturedEntry, entry });
-		removed.delete(rel);
-		changed.add(rel);
-		if (nextEntries.size - 1 > maxFiles) return undefined;
-		if (entry.kind === "file" && captureContent) {
-			const file = await readFile(rel, capturedEntry);
-			if (!file || statChangeDigest(file.stat) !== entry.changeDigest) return undefined;
-			nextFiles.set(rel, file);
-		} else if (entry.kind === "directory") {
+		removed.delete(rel); changed.add(rel);
+		if (nextEntries.size - 1 > maxFiles || !(await attachFile(rel, capturedEntry, entry))) return undefined;
+		if (entry.kind === "directory")
 			for (const child of capturedEntry.entries ?? []) if (!excludeSet.has(child.name)) bfsQueue.push(path.join(rel, child.name));
-		}
 	}
 	for (const rel of scan.dirtyFiles) {
 		signal?.throwIfAborted();
@@ -7438,11 +7284,7 @@ async function refreshSourceBaseline(
 		const capturedEntry = await captureFilesystemEntry(path.join(sourceRoot, rel), "directory", view).catch(() => undefined);
 		if (!capturedEntry?.info.isFile()) return undefined;
 		const entry = captureWorkspaceStructureEntry(capturedEntry, excludes);
-		if (captureContent) {
-			const file = await readFile(rel, capturedEntry);
-			if (!file || statChangeDigest(file.stat) !== entry.changeDigest) return undefined;
-			nextFiles.set(rel, file);
-		}
+		if (!(await attachFile(rel, capturedEntry, entry))) return undefined;
 		nextEntries.set(rel, { captured: capturedEntry, entry });
 		changed.add(rel);
 	}
@@ -7498,19 +7340,9 @@ function synthesizeInitialSandboxStructure(
 	const entries = new Map<string, WorkspaceStructureEntry>();
 	for (const [relative, baseEntry] of baseline.entries) {
 		const stat = pinnedStats.get(relative);
-		if (!stat) return undefined;
-		if (baseEntry.kind === "symlink") {
-			if (!stat.isSymbolicLink()) return undefined;
-			entries.set(relative, { ...baseEntry, changeDigest: statChangeDigest(stat), changeTimeMs: statMilliseconds(stat, "ctime") });
-		} else if (baseEntry.kind === "directory") {
-			if (!stat.isDirectory()) return undefined;
-			entries.set(relative, { ...baseEntry, ...buildDirectoryStructureEntry(stat, baseEntry.entriesDigest) });
-		} else if (baseEntry.kind === "file") {
-			if (!stat.isFile()) return undefined;
-			entries.set(relative, buildFileStructureEntry(stat));
-		} else {
+		if (!stat || (baseEntry.kind === "symlink" ? !stat.isSymbolicLink() : baseEntry.kind === "directory" ? !stat.isDirectory() : baseEntry.kind !== "file" || !stat.isFile()))
 			return undefined;
-		}
+		entries.set(relative, baseEntry.kind === "file" ? buildFileStructureEntry(stat) : baseEntry.kind === "directory" ? { ...baseEntry, ...buildDirectoryStructureEntry(stat, baseEntry.entriesDigest) } : projectOverlayEntry(baseEntry, stat));
 	}
 	return workspaceStructureSnapshot(sandboxRoot, entries, baseline.complete);
 }
@@ -9315,9 +9147,7 @@ function projectIncrementalOverlayStructure(
 			hasDeletions = pruneMissingDirectoryEntries(
 				entries, listings, baseline, preserveHardlinks, aliases.record,
 				fullPrune ? undefined : [...removedDirs].map((dir) => (dir ? `${dir}${path.sep}` : "")),
-				(name) => {
-					listings.delete(name);
-				},
+				(name) => { listings.delete(name); },
 			);
 		}
 		await refreshTouchedSiblingAliases(sandboxRoot, entries, refresh, aliases.touchedObjects);
@@ -9325,6 +9155,14 @@ function projectIncrementalOverlayStructure(
 		onComplete({ snapshot, listings: listings.compact(), hasDeletions });
 		return snapshot;
 	};
+}
+function createRefreshCollector(baseline: WorkspaceStructureSnapshot, preserveHardlinks: boolean) {
+	const refresh = new Set<string>();
+	const add = (rel: string, markDirty?: Set<string>) => {
+		assertLowerHardlinkPreserved(preserveHardlinks, rel, baseline.entries.get(rel));
+		for (const name of workspaceAncestors(rel)) { refresh.add(name); markDirty?.add(name); }
+	};
+	return { refresh, add };
 }
 function createOverlayStructureCapture(
 	sandboxRoot: string,
@@ -9371,15 +9209,10 @@ function createOverlayStructureCapture(
 			}
 		}
 		const base = getProjectedBase();
-		const refresh = new Set<string>();
+		const { refresh, add } = createRefreshCollector(baseline, preserveHardlinks);
 		const dirty = new Set<string>();
-		for (const [resource, entry] of upper.entries) {
-			assertLowerHardlinkPreserved(preserveHardlinks, resource, baseline.entries.get(resource));
-			for (const name of workspaceAncestors(resource)) {
-				refresh.add(name);
-				if (retained?.upper.entries.get(resource) !== entry) dirty.add(name);
-			}
-		}
+		for (const [resource, entry] of upper.entries)
+			add(resource, retained?.upper.entries.get(resource) !== entry ? dirty : undefined);
 		return {
 			kind: "project",
 			base,
@@ -9428,12 +9261,8 @@ function createThinkfsStructureCapture(
 			batch.commit();
 			return { kind: "reuse", snapshot };
 		}
-		const refresh = new Set<string>();
-		for (const item of filteredPaths) {
-			const rel = item ? path.normalize(item) : "";
-			assertLowerHardlinkPreserved(preserveHardlinks, rel, baseline.entries.get(rel));
-			for (const name of workspaceAncestors(rel)) refresh.add(name);
-		}
+		const { refresh, add } = createRefreshCollector(baseline, preserveHardlinks);
+		for (const item of filteredPaths) add(item ? path.normalize(item) : "");
 		return {
 			kind: "project",
 			base,
@@ -9872,19 +9701,16 @@ async function restoreChanges(
 ): Promise<void> {
 	const checkRoot = () => rootGuard?.assertBound();
 	const checkBroken = () => rootGuard?.checkBroken() ?? false;
+	const readCurrentState = (change: SandboxWorkspaceChange) =>
+		change.kind === "directory" ? readSandboxDirectoryState(change.target, undefined, view)
+		: change.kind === "symlink" ? readSandboxSymlinkState(change.target, view)
+		: readRegularState(change.target, undefined, view, contents);
 	const removeChangeTarget = async (change: SandboxWorkspaceChange, isDir: boolean, requireRegular: boolean) => {
 		checkRoot();
 		await removeAtBoundRoot(
 			rootGuard?.bindings ?? new Map(),
 			{ root: path.resolve(change.root), relative: change.resource, target: change.target },
-			{
-				isDir,
-				requireRegular,
-				allowMissing: false,
-				checkRootBroken: checkBroken,
-				fallbackRemove: () => (isDir ? rmdir(change.target) : unlink(change.target)),
-				label: `sandbox rollback ${isDir ? "rmdir" : "unlink"} failed`,
-			},
+			{ isDir, requireRegular, allowMissing: false, checkRootBroken: checkBroken, fallbackRemove: () => (isDir ? rmdir(change.target) : unlink(change.target)), label: `sandbox rollback ${isDir ? "rmdir" : "unlink"} failed` },
 		);
 		checkRoot();
 	};
@@ -9897,88 +9723,66 @@ async function restoreChanges(
 			const baseline = baselines.get(change);
 			if (change.kind === "directory") {
 				const directory = baseline as SandboxDirectoryState | undefined;
-				if (!directory) {
-					await removeChangeTarget(change, true, false);
-				} else if (!change.after) {
+				if (!directory) await removeChangeTarget(change, true, false);
+				else if (!change.after) {
 					await createParentDirectories(change.root, change.target, view);
 					checkRoot();
 					await mkdir(change.target, { mode: directory.mode });
 					if (process.platform !== "win32") await chmod(change.target, directory.mode);
-					checkRoot();
 				} else {
 					const current = await readSandboxDirectoryState(change.target, undefined, view);
 					checkRoot();
 					if (!current || (process.platform !== "win32" && current.mode !== change.after.mode))
 						throw new Error(`sandbox rollback target changed: ${change.resource}`);
 					if (process.platform !== "win32") await chmod(change.target, directory.mode);
-					checkRoot();
 				}
-				continue;
-			}
-			if (change.kind === "symlink") {
+			} else if (change.kind === "symlink") {
 				const linkState = baseline as SandboxSymlinkState | undefined;
-				if (!linkState) {
+				if (change.after) {
 					const current = await readSandboxSymlinkState(change.target, view);
 					checkRoot();
-					if (!current || current.target !== change.after?.target)
+					if (!current || current.target !== change.after.target)
 						throw new Error(`sandbox rollback target changed: ${change.resource}`);
-					await removeChangeTarget(change, false, false);
-				} else {
+				}
+				if (!linkState) await removeChangeTarget(change, false, false);
+				else {
 					await createParentDirectories(change.root, change.target, view);
 					checkRoot();
-					if (!change.after) {
-						await symlink(linkState.target, change.target);
-					} else {
-						const current = await readSandboxSymlinkState(change.target, view);
-						checkRoot();
-						if (!current || current.target !== change.after.target)
-							throw new Error(`sandbox rollback target changed: ${change.resource}`);
-						await replaceSymlink(linkState.target, change.target);
-					}
-					checkRoot();
+					if (!change.after) await symlink(linkState.target, change.target);
+					else await replaceSymlink(linkState.target, change.target);
 				}
-				continue;
-			}
-			const file = baseline as RegularFileState | undefined;
-			if (!file) {
-				const current = await readRegularState(change.target, undefined, view, contents);
-				checkRoot();
-				if (!current || !sameContent(current.content, change.after))
-					throw new Error(`sandbox rollback target changed: ${change.resource}`);
-				await removeChangeTarget(change, false, true);
 			} else {
-				const resolvedRoot = path.resolve(change.root);
-				let rollbackStaged: StagedFileEntry | undefined;
-				const { target: temporary } = await stageAtomicWrite(
-					file.content,
-					file.mode,
-					change.root,
-					undefined,
-					(createdPath, bound) => {
-						rollbackStaged = rootGuard?.staging.register(change.root, createdPath, bound);
-					},
-					{
-						rootBinding: rootGuard?.bindings.get(resolvedRoot),
-						root: resolvedRoot,
-						checkRootBroken: checkBroken,
-					},
-				);
-				checkRoot();
-				await createParentDirectories(change.root, change.target, view);
-				checkRoot();
-				if (change.after === undefined) {
-					await publishNewFile(temporary, change.target, () => {});
-				} else {
-					// Under the commit-lock boundary, verify immediately before sync rename without adding success-path cost.
+				const file = baseline as RegularFileState | undefined;
+				if (!file) {
 					const current = await readRegularState(change.target, undefined, view, contents);
 					checkRoot();
 					if (!current || !sameContent(current.content, change.after))
 						throw new Error(`sandbox rollback target changed: ${change.resource}`);
-					await replaceFile(temporary, change.target, file.mode);
+					await removeChangeTarget(change, false, true);
+				} else {
+					const resolvedRoot = path.resolve(change.root);
+					let rollbackStaged: StagedFileEntry | undefined;
+					const { target: temporary } = await stageAtomicWrite(
+						file.content, file.mode, change.root, undefined,
+						(createdPath, bound) => { rollbackStaged = rootGuard?.staging.register(change.root, createdPath, bound); },
+						{ rootBinding: rootGuard?.bindings.get(resolvedRoot), root: resolvedRoot, checkRootBroken: checkBroken },
+					);
+					checkRoot();
+					await createParentDirectories(change.root, change.target, view);
+					checkRoot();
+					if (change.after === undefined) {
+						await publishNewFile(temporary, change.target, () => {});
+					} else {
+						const current = await readRegularState(change.target, undefined, view, contents);
+						checkRoot();
+						if (!current || !sameContent(current.content, change.after))
+							throw new Error(`sandbox rollback target changed: ${change.resource}`);
+						await replaceFile(temporary, change.target, file.mode);
+					}
+					if (rollbackStaged) rootGuard?.staging.markPublished(rollbackStaged);
 				}
-				if (rollbackStaged) rootGuard?.staging.markPublished(rollbackStaged);
-				checkRoot();
 			}
+			checkRoot();
 		} catch (error) {
 			if (error instanceof RootBindingLostError || checkBroken()) throw error;
 			errors.push(error);
@@ -9987,15 +9791,9 @@ async function restoreChanges(
 	for (const change of changes) {
 		checkRoot();
 		try {
-			const baseline = baselines.get(change);
-			const current =
-				change.kind === "directory"
-					? await readSandboxDirectoryState(change.target, undefined, view)
-					: change.kind === "symlink"
-						? await readSandboxSymlinkState(change.target, view)
-						: await readRegularState(change.target, undefined, view, contents);
+			const current = await readCurrentState(change);
 			checkRoot();
-			if (!sameSandboxState(current, baseline))
+			if (!sameSandboxState(current, baselines.get(change)))
 				throw new Error(`sandbox rollback did not restore: ${change.resource}`);
 		} catch (error) {
 			if (error instanceof RootBindingLostError || checkBroken()) throw error;
@@ -10158,34 +9956,7 @@ function nativePublishAtRoot(
 	const flags = record.readUInt32LE(0);
 	return { rc, created: (flags & 1) !== 0, parentResolved: (flags & 2) !== 0 };
 }
-function nativeRenameNoReplace(source: string, target: string): number | undefined {
-	if (!nativeFilesystem) return undefined;
-	const srcBytes = Buffer.byteLength(source);
-	const dstBytes = Buffer.byteLength(target);
-	const total = 6 + srcBytes + dstBytes;
-	const record =
-		total <= nativeRenameBuffer.length ? nativeRenameBuffer.subarray(0, total) : Buffer.allocUnsafe(total);
-	record.writeUInt32LE(srcBytes, 0);
-	record.write(source, 4, srcBytes, "utf8");
-	record[4 + srcBytes] = 0;
-	record.write(target, 5 + srcBytes, dstBytes, "utf8");
-	record[5 + srcBytes + dstBytes] = 0;
-	return nativeFilesystem(-21, record);
-}
 async function publishNewFile(temporary: string, target: string, onPublished: () => void): Promise<void> {
-	if (process.platform === "linux" && nativeFilesystem) {
-		const rc = nativeRenameNoReplace(temporary, target);
-		if (rc === 0) {
-			onPublished();
-			return;
-		}
-		if (rc !== undefined && rc < 0) {
-			const code = getSystemErrorName(rc);
-			if (code !== "EBADF" && code !== "ENOSYS" && code !== "EINVAL") {
-				throw Object.assign(new Error(`sandbox commit target could not be created: ${target}: ${code}`), { code });
-			}
-		}
-	}
 	await link(temporary, target);
 	onPublished();
 	await unlink(temporary);

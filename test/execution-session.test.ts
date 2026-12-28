@@ -1608,6 +1608,48 @@ test("exited sealing frees execution slots while foreground handles failed work 
 		gates.sealing.release();
 		await session.flush();
 		expect(await session.execute({ tool: "bash", input: { command: "sealing" } })).toMatchObject({ served: true, output: "sealing" });
+
+		// Fallback native process launch reports authoritative process lifecycle on its unified lease without preempting spare capacity.
+		const fbIdle = gated(), fbNative = gated();
+		let fbIdleSig: AbortSignal | undefined;
+		let nativeLeaseSeen: { owner?: string; started?: number; exited?: number } | undefined;
+		const fbSession = new LocalExecutionSession<string>({
+			settings: () => ({ maxConcurrentActions: 4, resourceCacheMaxEntries: 16, resourceCacheMaxBytes: 1 << 20 }),
+			effect: () => "unbounded",
+			key: async (c) => PI_ACTION_SEMANTICS.buildKey(c.tool, c.input, process.cwd(), "memory", { fingerprint: exclusive.fingerprint }),
+			route: async () => exclusive,
+			authorize: async () => ({ ok: true }),
+			fork: async (c, _k, _r, _id, sig, res) => {
+				res.lease?.markProcess("started");
+				if (c.input.command === "fb-idle") { fbIdleSig = sig; await Promise.race([fbIdle.wait(), aborted(sig, fbIdle)]); sig.throwIfAborted(); }
+				res.lease?.markProcess("exited");
+				return capturedText(String(c.input.command), async () => String(c.input.command));
+			},
+			capture: async () => undefined,
+			native: async (c, _k, _s, ctx) => {
+				ctx.lease?.markProcess("started", 101, "authoritative");
+				await fbNative.wait();
+				ctx.lease?.markProcess("exited", 202, "authoritative");
+				nativeLeaseSeen = { owner: ctx.lease?.launchOwner, started: ctx.lease?.processStartedAt, exited: ctx.lease?.processExitedAt };
+				return `native:${String(c.input.command)}`;
+			},
+		});
+		try {
+			const h1 = fbSession.speculate({ tool: "bash", input: { command: "fb-idle" } });
+			await fbIdle.entered;
+			fbSession.release(h1.runID);
+			const runFb = fbSession.execute({ tool: "bash", input: { command: "fb-miss" } });
+			await fbNative.entered;
+			expect(fbIdleSig!.aborted).toBe(false);
+			fbNative.release();
+			expect(await runFb).toMatchObject({ served: false, output: "native:fb-miss" });
+			expect(nativeLeaseSeen).toEqual({ owner: "authoritative", started: 101, exited: 202 });
+			fbIdle.release();
+			await h1.completion;
+		} finally {
+			fbIdle.release(); fbNative.release();
+			await fbSession.close();
+		}
 	} finally {
 		pendingOut.release();
 		for (const gate of Object.values(gates)) gate.release();

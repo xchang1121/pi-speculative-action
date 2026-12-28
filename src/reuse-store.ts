@@ -693,7 +693,8 @@ export class ArtifactReadView implements VerifiedArtifactClosure {
 					}
 				}
 			}
-			const pin = this.canPinDescriptor();
+			const readSmall = reference.size <= artifactBlockBytes() || !this.canPinDescriptor();
+			const pin = !readSmall && this.canPinDescriptor();
 			if (pin) this.pendingDescriptors++;
 			let handle: FilesystemObjectHandle | undefined;
 			const maxCacheBytes = Math.min(Math.floor(this.limits.maxStoredBytes / 2), this.limits.maxReadBytes);
@@ -716,7 +717,6 @@ export class ArtifactReadView implements VerifiedArtifactClosure {
 				const artifactPath = !supplied ? this.cas.artifactPath(reference.digest) : undefined;
 				const takenAtMs = Date.now();
 				let diskStat: BigIntStats | undefined;
-				const readSmall = !pin || (process.platform === "linux" && reference.size <= artifactBlockBytes());
 				let image =
 					supplied
 						? Buffer.from(supplied.bytes)
@@ -737,20 +737,9 @@ export class ArtifactReadView implements VerifiedArtifactClosure {
 					throw new Error("artifact integrity check failed: length");
 				let inMemory = false;
 				let sealedStat: BigIntStats | undefined;
-				if (image && !pin) {
+				if (image) {
 					if ((await sha256DigestAsync(image)) !== reference.digest)
 						throw new Error(`artifact integrity check failed for ${reference.digest}`);
-				} else if (image && pin) {
-					const [digest, sealed] = await Promise.all([
-						sha256DigestAsync(image),
-						this.sealToImage(image, signal),
-					]);
-					handle = sealed.handle;
-					sealedStat = sealed.stat;
-					inMemory = true;
-					if (digest !== reference.digest)
-						throw new Error(`artifact integrity check failed for ${reference.digest}`);
-					image = undefined;
 				} else {
 					const sealed = await this.sealToImage({ handle: handle!, size: reference.size, digest: reference.digest }, signal);
 					await handle?.close();
@@ -869,6 +858,7 @@ export class ProvenanceCertificateStore {
 		statements: Map<string, ReturnType<DatabaseSync["prepare"]>>;
 		preparedUpdates: Array<{ readonly root: string; readonly composite: string; readonly id: Sha256Digest }>;
 		certificateAdditions: Array<{ readonly executable: string; readonly weakKey: string; readonly commandKey: string }>;
+		nodeAdditions: EvidenceNode[];
 		certificateDeleted: boolean;
 		failed: boolean;
 		active: boolean;
@@ -878,6 +868,7 @@ export class ProvenanceCertificateStore {
 		DECODED_NODE_CACHE_MAX_BYTES,
 	);
 	private readonly persistedNodeIds = new Set<Sha256Digest>();
+	private lastCommittedRevision?: number;
 	private certIndexLoading?: Promise<
 		| { readonly kind: "empty" }
 		| { readonly kind: "index"; readonly index: NonNullable<ProvenanceCertificateStore["certIndex"]> }
@@ -1087,18 +1078,20 @@ export class ProvenanceCertificateStore {
 		const encoded = serializedCertificateJson(owned);
 		const tree = owned.dependencyCertificate.tree;
 		const nodes = tree ? collectEvidenceNodes(tree) : [];
-		const newNodes = nodes.filter((node) => !this.persistedNodeIds.has(node.id));
-		const inserted = await this.publishRoot(
+		return this.publishRoot(
 			`certificate:${owned.id}`,
 			referencedArtifacts(owned),
 			(database) => {
+				const pub = this.publication.getStore();
+				const newNodes = nodes.filter((node) => !this.persistedNodeIds.has(node.id));
 				if (newNodes.length) {
 					const insertNode = this.statement(database, "INSERT OR IGNORE INTO dependency_sets VALUES (?, ?)");
 					for (const node of newNodes) insertNode.run(node.id, node.json);
+					if (pub) pub.nodeAdditions.push(...newNodes);
 				}
 				const written = writeCertificate(database, owned, encoded);
 				if (written.inserted) {
-					this.publication.getStore()?.certificateAdditions.push({
+					pub?.certificateAdditions.push({
 						executable: owned.prototype.executablePath,
 						weakKey: owned.weakKey,
 						commandKey: processCommandKey(owned.prototype.executablePath, owned.prototype.argvDigest),
@@ -1108,11 +1101,6 @@ export class ProvenanceCertificateStore {
 			},
 			tree ? ["dependency_sets"] : [],
 		);
-		for (const node of newNodes) {
-			this.persistedNodeIds.add(node.id);
-			this.decodedNodesById.set(node.id, node, node.ownBytes);
-		}
-		return inserted;
 	}
 	private async hydrateCertificateRows(
 		rows: readonly Record<string, SQLOutputValue>[],
@@ -1313,6 +1301,10 @@ export class ProvenanceCertificateStore {
 		await this.drainInputPublications(undefined, signal);
 		return load();
 	}
+	private assertDiscoveryLimit(limit: number): void {
+		if (!isSafeCount(limit, 1, this.configuration.current.filesystem.maxHistoryEntries))
+			throw new Error("invalid input discovery limit");
+	}
 	async findPreparedInputCandidates(query: {
 		root: string;
 		binding: string;
@@ -1321,8 +1313,7 @@ export class ProvenanceCertificateStore {
 	}, signal?: AbortSignal): Promise<readonly StoredInputVersion[]> {
 		await this.drainPendingInputsForPreparation(query.root, query.binding, query.prepKey, signal);
 		const limit = query.limit ?? this.configuration.current.filesystem.maxHistoryEntries;
-		if (!isSafeCount(limit, 1, this.configuration.current.filesystem.maxHistoryEntries))
-			throw new Error("invalid input discovery limit");
+		this.assertDiscoveryLimit(limit);
 		const candidates: StoredInputVersion[] = [];
 		for await (const record of this.records(
 			`SELECT i.id, i.value FROM input_preparations p JOIN input_versions i ON i.id = p.input_id
@@ -1335,12 +1326,8 @@ export class ProvenanceCertificateStore {
 	/** One revision-keyed index supplies preparation candidate hints for a whole resource query. */
 	async preparedInputIndex(root: string, limit: number, signal: AbortSignal, drain = true) {
 		if (drain)
-			await this.drainInputPublications(
-				(scope) => !scope || (scope.root === root && Boolean(scope.preparedKeys?.size)),
-				signal,
-			);
-		if (!isSafeCount(limit, 1, this.configuration.current.filesystem.maxHistoryEntries))
-			throw new Error("invalid input discovery limit");
+			await this.drainInputPublications((scope) => !scope || (scope.root === root && Boolean(scope.preparedKeys?.size)), signal);
+		this.assertDiscoveryLimit(limit);
 		const revisionRows = await this.query("SELECT revision FROM changes WHERE path = ''", [], signal);
 		const revision = revisionRows.length ? Number(revisionRows[0]?.revision ?? 0) : -1;
 		if (revision < 0) return (_binding: string, _prepKey: string): readonly Sha256Digest[] => [];
@@ -1351,28 +1338,18 @@ export class ProvenanceCertificateStore {
 			const seenPerKey = new Map<string, Set<Sha256Digest>>();
 			for (let offset = 0; ; offset += pageSize) {
 				const page = await this.query(
-					`SELECT binding, prep_key, input_id FROM input_preparations
-					 WHERE root = ?
-					 ORDER BY updated_at DESC, input_id DESC
-					 LIMIT ? OFFSET ?`,
-					[root, pageSize, offset],
-					signal,
+					"SELECT binding, prep_key, input_id FROM input_preparations WHERE root = ? ORDER BY updated_at DESC, input_id DESC LIMIT ? OFFSET ?",
+					[root, pageSize, offset], signal,
 				);
 				for (const row of page) {
-					if (
-						typeof row.binding !== "string" ||
-						typeof row.prep_key !== "string" ||
-						!isSha256Digest(row.input_id)
-					)
-						continue;
+					if (typeof row.binding !== "string" || typeof row.prep_key !== "string" || !isSha256Digest(row.input_id)) continue;
 					const composite = `${row.binding}\0${row.prep_key}`;
 					let seen = seenPerKey.get(composite);
 					if (!seen) seenPerKey.set(composite, (seen = new Set()));
 					if (seen.has(row.input_id)) continue;
 					seen.add(row.input_id);
-					let list = byKey.get(composite);
-					if (!list) byKey.set(composite, (list = []));
-					list.push(row.input_id);
+					const list = byKey.get(composite);
+					if (list) list.push(row.input_id); else byKey.set(composite, [row.input_id]);
 				}
 				if (page.length < pageSize) break;
 			}
@@ -1388,13 +1365,10 @@ export class ProvenanceCertificateStore {
 	/** Finite discovery hints, newest publication first; every row still needs current input and CAS validation. */
 	async *candidatesInputVersions(root: string, limit: number, signal?: AbortSignal): AsyncGenerator<StoredInputVersion> {
 		await this.drainInputPublications((scope) => !scope || scope.root === root, signal);
-		if (!isSafeCount(limit, 1, this.configuration.current.filesystem.maxHistoryEntries))
-			throw new Error("invalid input discovery limit");
+		this.assertDiscoveryLimit(limit);
 		yield* this.records(
 			"SELECT id, value FROM input_versions WHERE root = ? ORDER BY rowid DESC LIMIT ?",
-			[root, limit],
-			decodeInputVersion,
-			signal,
+			[root, limit], decodeInputVersion, signal,
 		);
 	}
 	private touchInputEntrySummary(
@@ -1515,8 +1489,7 @@ export class ProvenanceCertificateStore {
 	/** One read snapshot supplies path hints for a whole resource query, filtering by path before capping at limit. */
 	async inputPathIndex(root: string, limit: number, signal: AbortSignal, drain = true) {
 		if (drain) await this.drainInputPublications((scope) => !scope || scope.root === root, signal);
-		if (!isSafeCount(limit, 1, this.configuration.current.filesystem.maxHistoryEntries))
-			throw new Error("invalid input discovery limit");
+		this.assertDiscoveryLimit(limit);
 		const idPageSize = Math.max(1, Math.min(512, Math.floor(this.maxReadBytes / 160)));
 		const ids: Sha256Digest[] = [];
 		for (let cursor: number | bigint | undefined; ; ) {
@@ -1527,11 +1500,8 @@ export class ProvenanceCertificateStore {
 				cursor === undefined ? [root, idPageSize] : [root, cursor, idPageSize],
 				signal,
 			);
-			for (const { id } of page) {
-				if (isSha256Digest(id)) ids.push(id);
-			}
-			if (page.length < idPageSize) break;
-			const tail = page.at(-1)?.r;
+			for (const { id } of page) if (isSha256Digest(id)) ids.push(id);
+			const tail = page.length < idPageSize ? undefined : page.at(-1)?.r;
 			if (typeof tail !== "number" && typeof tail !== "bigint") break;
 			cursor = tail;
 		}
@@ -1542,34 +1512,20 @@ export class ProvenanceCertificateStore {
 			const missingIds: Sha256Digest[] = [];
 			for (const id of ids) {
 				const cachedSummary = this.inputEntrySummaries.get(id);
-				if (cachedSummary) {
-					this.touchInputEntrySummary(id, cachedSummary);
-					summaries.set(id, cachedSummary);
-				} else {
-					missingIds.push(id);
-				}
+				if (cachedSummary) { this.touchInputEntrySummary(id, cachedSummary); summaries.set(id, cachedSummary); }
+				else missingIds.push(id);
 			}
-			if (missingIds.length) {
-				for (const [id, summary] of await this.queryInputSummaries(missingIds, signal))
-					summaries.set(id, summary);
-			}
-			const paths = new Map<string, number[]>();
-			const contentPaths = new Map<string, number[]>();
+			if (missingIds.length)
+				for (const [id, summary] of await this.queryInputSummaries(missingIds, signal)) summaries.set(id, summary);
+			const paths = new Map<string, number[]>(), contentPaths = new Map<string, number[]>();
+			const pushRank = (map: Map<string, number[]>, key: string, rank: number) => {
+				const list = map.get(key);
+				if (list) { if (list.at(-1) !== rank) list.push(rank); } else map.set(key, [rank]);
+			};
 			for (let rank = 0; rank < ids.length; rank++) {
-				const summary = summaries.get(ids[rank]!);
-				if (!summary) continue;
-				for (const [name, kind, hasContent] of summary) {
-					const key = kind === "alias" ? `tree:${name}` : name;
-					const list = paths.get(key);
-					if (list) {
-						if (list.at(-1) !== rank) list.push(rank);
-					} else paths.set(key, [rank]);
-					if (kind !== "alias" && hasContent) {
-						const clist = contentPaths.get(name);
-						if (clist) {
-							if (clist.at(-1) !== rank) clist.push(rank);
-						} else contentPaths.set(name, [rank]);
-					}
+				for (const [name, kind, hasContent] of summaries.get(ids[rank]!) ?? []) {
+					pushRank(paths, kind === "alias" ? `tree:${name}` : name, rank);
+					if (kind !== "alias" && hasContent) pushRank(contentPaths, name, rank);
 				}
 			}
 			catalog = { idsKey, ids, paths, contentPaths };
@@ -1588,16 +1544,8 @@ export class ProvenanceCertificateStore {
 				current = parent;
 			}
 			const out = new Set<Sha256Digest>();
-			if (!lists.length) return out;
-			if (lists.length === 1) {
-				for (const rank of lists[0]!) {
-					out.add(catalogIds[rank]!);
-					if (out.size >= limit) break;
-				}
-				return out;
-			}
-			const merged = lists.flat().sort((a, b) => a - b);
-			for (const rank of merged) {
+			const ranks = lists.length <= 1 ? (lists[0] ?? []) : lists.flat().sort((a, b) => a - b);
+			for (const rank of ranks) {
 				out.add(catalogIds[rank]!);
 				if (out.size >= limit) break;
 			}
@@ -1894,6 +1842,7 @@ export class ProvenanceCertificateStore {
 		this.certIndex = undefined;
 		this.decodedNodesById.clear();
 		this.persistedNodeIds.clear();
+		this.lastCommittedRevision = undefined;
 		this.control?.close();
 		this.control = undefined;
 	}
@@ -2356,6 +2305,9 @@ export class ProvenanceCertificateStore {
 				database.exec("BEGIN IMMEDIATE");
 				admitted = true;
 			}, admission);
+			const prevVersion = changeRevision(database);
+			if (this.lastCommittedRevision !== undefined && prevVersion !== this.lastCommittedRevision)
+				this.persistedNodeIds.clear();
 			const publication = {
 				database,
 				touched: new Set(touched),
@@ -2363,6 +2315,7 @@ export class ProvenanceCertificateStore {
 				statements: new Map<string, ReturnType<DatabaseSync["prepare"]>>(),
 				preparedUpdates: [] as Array<{ readonly root: string; readonly composite: string; readonly id: Sha256Digest }>,
 				certificateAdditions: [] as Array<{ readonly executable: string; readonly weakKey: string; readonly commandKey: string }>,
+				nodeAdditions: [] as EvidenceNode[],
 				certificateDeleted: false,
 				failed: false,
 				active: true,
@@ -2371,7 +2324,6 @@ export class ProvenanceCertificateStore {
 			try {
 				const value = await this.publication.run(publication, () => operation(database));
 				if (publication.failed || !database.isTransaction) throw new Error("publication transaction failed");
-				const prevVersion = changeRevision(database);
 				const version = prevVersion + 1;
 				const update = this.statement(
 					database,
@@ -2379,6 +2331,11 @@ export class ProvenanceCertificateStore {
 				);
 				for (const key of ["", ...publication.touched]) update.run(key, version);
 				database.exec("COMMIT");
+				this.lastCommittedRevision = version;
+				for (const node of publication.nodeAdditions) {
+					this.persistedNodeIds.add(node.id);
+					this.decodedNodesById.set(node.id, node, node.ownBytes);
+				}
 				if (
 					this.certIndex &&
 					this.certIndex.revision === prevVersion &&

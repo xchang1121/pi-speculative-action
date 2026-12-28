@@ -8,7 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { ResourceInputSession } from "../src/resource-version.ts";
-import { settledFilesystemStat } from "../src/filesystem-evidence.ts";
+import { FilesystemReadView, settledFilesystemStat } from "../src/filesystem-evidence.ts";
 import { readContent } from "../src/content-chunks.ts";
 import { fileURLToPath } from "node:url";
 import { executionDomainCollector, executionDomainProof, resolveLinuxExecHelper } from "../src/linux-held-exec.ts";
@@ -22,7 +22,7 @@ import * as processContext from "../src/process-context.mjs";
 
 afterEach(() => vi.restoreAllMocks());
 import { resolveSpeculativeConfig, withSpeculativeConfig } from "../src/index.ts";
-import { LinuxProcessReuseBackend } from "../src/linux-process-backend.ts";
+import { createDomainFactBacking, HostFactCache, LinuxProcessReuseBackend } from "../src/linux-process-backend.ts";
 import { createLinuxProcessExecutionWorld } from "../src/linux-process-world.ts";
 import { resolvePiToolInvocation } from "../src/pi-tool-invocation.ts";
 import { SubcomputeService } from "../src/subcompute.ts";
@@ -1022,3 +1022,104 @@ linux("keeps raw statx truth on concurrent fork COW -EFAULT without unreadable_e
 		await rm(dir, { recursive: true, force: true });
 	}
 }, 60000);
+
+linux("keeps HostFactCache shared slots version-owned across in-flight entry, chain, and direct proof writebacks", async () => {
+	const root = await mkdtemp(path.join(os.tmpdir(), "pi-host-fact-ver-"));
+	const workspace = path.join(root, "ws");
+	const hostDir = path.join(root, "host");
+	const file = path.join(hostDir, "probe.txt");
+	await mkdir(workspace, { recursive: true });
+	await mkdir(hostDir, { recursive: true });
+	await writeFile(file, "v1");
+	try {
+		const backing = createDomainFactBacking(workspace);
+		backing.version = 1n;
+		const makeFakeStat = (blocks: bigint, ino = 1001n, isDir = false): fs.BigIntStats =>
+			({
+				dev: 42n, ino, mode: isDir ? 0o040755n : 0o100644n, nlink: 1n,
+				uid: BigInt(process.getuid?.() ?? 0), gid: BigInt(process.getgid?.() ?? 0), rdev: 0n,
+				size: blocks * 512n, blksize: 4096n, blocks,
+				atimeNs: 1n, mtimeNs: blocks, ctimeNs: blocks, birthtimeNs: 1n,
+				atimeMs: 0n, mtimeMs: 0n, ctimeMs: 0n, birthtimeMs: 0n,
+				atime: new Date(0), mtime: new Date(0), ctime: new Date(0), birthtime: new Date(0),
+				isFile: () => !isDir, isDirectory: () => isDir, isSymbolicLink: () => false,
+				isBlockDevice: () => false, isCharacterDevice: () => false, isFIFO: () => false, isSocket: () => false,
+			}) as fs.BigIntStats;
+		const gateV1 = Promise.withResolvers<void>();
+		const v1Stat = makeFakeStat(8n);
+		const v2Stat = makeFakeStat(16n);
+		const dirStat = makeFakeStat(8n, 2000n, true);
+		const rootStat = makeFakeStat(8n, 1n, true);
+		const makeView = (fileStat: fs.BigIntStats, delayFile?: Promise<void>) =>
+			({
+				stat: async (p: string) => {
+					if (p === file) { if (delayFile) await delayFile; return fileStat; }
+					return p === "/" ? rootStat : dirStat;
+				},
+				statWithPathSync: () => undefined,
+				statWithPath: async (p: string) => {
+					if (p === file) { if (delayFile) await delayFile; return { stat: fileStat, resolvedPath: p }; }
+					return { stat: p === "/" ? rootStat : dirStat, resolvedPath: p };
+				},
+				readlink: async () => { throw Object.assign(new Error("EINVAL"), { code: "EINVAL" }); },
+			}) as unknown as FilesystemReadView;
+
+		// 1. File changes while v1 entry/chain is in flight: v2 consumer must get blocks=16, not stale v1 promise.
+		const cacheV1 = new HostFactCache({ view: makeView(v1Stat, gateV1.promise), sourceRoot: workspace, deniedPaths: [], backing });
+		const pendingV1Entry = cacheV1.entry(file);
+		const pendingV1Chain = cacheV1.walkQualifiedChain(file);
+
+		backing.version = 2n;
+		const cacheV2 = new HostFactCache({ view: makeView(v2Stat), sourceRoot: workspace, deniedPaths: [], backing });
+		const entryV2 = await cacheV2.entry(file);
+		expect(entryV2.info.blocks).toBe(16n);
+		const chainV2 = await cacheV2.walkQualifiedChain(file);
+		expect(chainV2?.entry.info.blocks).toBe(16n);
+		expect(backing.paths.get(file)?.resolvedEntry?.info.blocks).toBe(16n);
+		expect(backing.paths.get(file)?.resolvedChain?.entry.info.blocks).toBe(16n);
+
+		// 2. Releasing stale v1 entry/chain must not pollute v2 slot.
+		gateV1.resolve();
+		const entryV1 = await pendingV1Entry;
+		const chainV1 = await pendingV1Chain;
+		expect(entryV1.info.blocks).toBe(8n);
+		expect(chainV1?.entry.info.blocks).toBe(8n);
+		expect(backing.paths.get(file)?.resolvedEntry?.info.blocks).toBe(16n);
+		expect(backing.paths.get(file)?.resolvedChain?.entry.info.blocks).toBe(16n);
+
+		// 3. Direct proof recorded by stale v1 consumer must not overwrite v2's capturedChain proof (blocks=16).
+		await cacheV1.initRootNode();
+		await cacheV2.initRootNode();
+		const parts = path.posix.dirname(file).split("/").filter(Boolean);
+		const stack = parts.map((_, idx) => ({
+			kind: "directory" as const,
+			path: `/${parts.slice(0, idx + 1).join("/")}`,
+			repository: `/${parts.slice(0, idx + 1).join("/")}`,
+			info: dirStat,
+		}));
+		const makeWalked = (leafInfo: fs.BigIntStats) => ({
+			path: file, hops: 0, links: [], leafInfo, stack, hostComplete: true,
+		});
+		const dep = {
+			kind: "file" as const, path: file, role: "input" as const,
+			contentDigest: "sha256:0000000000000000000000000000000000000000000000000000000000000000" as const,
+			metadataDigest: "sha256:0000000000000000000000000000000000000000000000000000000000000000" as const,
+		};
+		cacheV2.capturedChains.delete(file);
+		cacheV2.recordDirectProof(makeWalked(v2Stat), dep);
+		const v2Proof = backing.paths.get(file)?.capturedChain;
+		expect(v2Proof?.kind).toBe("object");
+		expect(v2Proof?.kind === "object" ? v2Proof.chain[0]?.blocks : undefined).toBe(16n);
+
+		cacheV1.capturedChains.delete(file);
+		cacheV1.recordDirectProof(makeWalked(v1Stat), dep);
+		const afterStaleDirect = backing.paths.get(file)?.capturedChain;
+		expect(afterStaleDirect?.kind).toBe("object");
+		expect(afterStaleDirect?.kind === "object" ? afterStaleDirect.chain[0]?.blocks : undefined).toBe(16n);
+		// Stale consumer still retains its own local proof without corrupting shared backing.
+		const localV1 = cacheV1.capturedChains.get(file);
+		expect(localV1?.kind === "object" ? localV1.chain[0]?.blocks : undefined).toBe(8n);
+	} finally {
+		await rm(root, { recursive: true, force: true });
+	}
+});

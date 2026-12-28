@@ -391,33 +391,13 @@ async function startLinuxOverlayfs(
 	const close = (): Promise<void> =>
 		(closing ??= (async () => {
 			const failures: string[] = [];
-			const isBusyError = (error: unknown) => /device or resource busy|ebusy/i.test(errorMessage(error));
 			const unmount = async (phase: string, retryBusy: boolean) => {
-				const deadline = retryBusy ? performance.now() + speculativeConfig().filesystem.overlayExitMs : 0;
-				let delay = speculativeConfig().filesystem.overlayPollMs;
-				for (;;) {
-					if (!(await mountedAsFuseOverlayfs(root))) return true;
-					try {
-						await execText(fusermountBinary, ["-u", root]);
-						return true;
-					} catch (error) {
-						if (retryBusy && isBusyError(error) && performance.now() < deadline) {
-							const remaining = deadline - performance.now();
-							await new Promise<void>((resolve) => setTimeout(resolve, Math.min(delay, remaining)));
-							delay *= 2;
-							continue;
-						}
-						if (retryBusy && isBusyError(error)) {
-							try {
-								await execText(fusermountBinary, ["-uz", root]);
-								return true;
-							} catch {
-								/* Fall through to report the original EBUSY failure. */
-							}
-						}
-						failures.push(`${phase}: ${errorMessage(error)}`);
-						return false;
-					}
+				try {
+					await unmountFuseOverlayfs(root, fusermountBinary, retryBusy);
+					return true;
+				} catch (error) {
+					failures.push(`${phase}: ${errorMessage(error)}`);
+					return false;
 				}
 			};
 			try {
@@ -475,7 +455,7 @@ async function startLinuxOverlayfs(
 		throw error;
 	}
 }
-const { mounted: mountedAsFuseOverlayfs, wait: waitForMountState } = mountState("fuse.fuse-overlayfs", "fuse-overlayfs");
+const { wait: waitForMountState, unmount: unmountFuseOverlayfs } = mountState("fuse.fuse-overlayfs", "fuse-overlayfs");
 async function resolveKernelOverlayfs(): Promise<ResolvedOverlayfs | undefined> {
 	const kernelControl = await kernelOverlayControl();
 	if (!kernelControl) return undefined;

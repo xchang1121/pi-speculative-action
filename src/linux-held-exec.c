@@ -481,6 +481,36 @@ static int openat2_retry(int dirfd, const char *pathname, const struct open_how 
 
 /* Open a gate (0), bind its observer PID (>0), or release the parent ends (-1).
  * Thread-local state cannot lend one worker's launch to another callback. */
+static const struct open_how ROOT_BOUND_DIR_HOW = {
+    .flags = O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC,
+    .resolve = RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS,
+};
+
+static int open_root_bound_parent(int32_t root_fd, const char *rel_parent, uint32_t rel_len,
+                                  const char *base, uint32_t base_len, int *parent_fd_out) {
+  if (!base_len || rel_parent[rel_len] != '\0' || base[base_len] != '\0' ||
+      strnlen(rel_parent, rel_len) != rel_len || strnlen(base, base_len) != base_len ||
+      memchr(base, '/', base_len) != NULL ||
+      (base_len == 1 && base[0] == '.') || (base_len == 2 && base[0] == '.' && base[1] == '.'))
+    return -2;
+  if (root_fd < 0) { errno = EBADF; return -1; }
+  int fd = rel_len > 0 ? openat2_retry(root_fd, rel_parent, &ROOT_BOUND_DIR_HOW) : root_fd;
+  if (fd < 0) return -1;
+  *parent_fd_out = fd;
+  return 0;
+}
+
+static ssize_t readlink_proc_fd(int fd, char *path_ptr, size_t max_len) {
+  char proc_fd[64];
+  snprintf(proc_fd, sizeof(proc_fd), "/proc/self/fd/%d", fd);
+  return readlink(proc_fd, path_ptr, max_len);
+}
+
+static int valid_in_root_path(const char *path_ptr, uint32_t path_len, size_t length) {
+  return path_len > 0 && 128 + (size_t)path_len + 1 <= length &&
+         path_ptr[path_len] == '\0' && memchr(path_ptr, '\0', path_len) == NULL;
+}
+
 enum { PI_CREATE_OUTPUT_PIPE = -25 };
 static napi_value startup_bridge(napi_env env, napi_callback_info info) {
   size_t count = 3;
@@ -588,8 +618,7 @@ static napi_value startup_bridge(napi_env env, napi_callback_info info) {
       uint32_t need_stat = le32toh(header[2]);
       uint32_t path_len = le32toh(header[3]);
       char *path_ptr = (char *)bytes + 128;
-      if (!path_len || 128 + (size_t)path_len + 1 > length || path_ptr[path_len] != '\0' ||
-          memchr(path_ptr, '\0', path_len))
+      if (!valid_in_root_path(path_ptr, path_len, length))
         return NULL;
       if (open_flags & ~(O_PATH | O_NOFOLLOW | O_CLOEXEC)) {
         errno = EINVAL;
@@ -601,9 +630,7 @@ static napi_value startup_bridge(napi_env env, napi_callback_info info) {
         if (fd < 0)
           value = -1;
         else {
-          char proc_fd[64];
-          snprintf(proc_fd, sizeof(proc_fd), "/proc/self/fd/%d", fd);
-          ssize_t rlen = readlink(proc_fd, path_ptr, length - 128);
+          ssize_t rlen = readlink_proc_fd(fd, path_ptr, length - 128);
           int err = 0;
           struct statx stx;
           if (rlen < 0)
@@ -666,8 +693,7 @@ static napi_value startup_bridge(napi_env env, napi_callback_info info) {
       int32_t root_fd = (int32_t)le32toh(header[0]);
       uint32_t path_len = le32toh(header[1]);
       char *path_ptr = (char *)bytes + 128;
-      if (!path_len || 128 + (size_t)path_len + 1 > length || path_ptr[path_len] != '\0' ||
-          memchr(path_ptr, '\0', path_len))
+      if (!valid_in_root_path(path_ptr, path_len, length))
         return NULL;
       struct open_how how = {.flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOATIME,
                              .resolve = RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS};
@@ -679,9 +705,7 @@ static napi_value startup_bridge(napi_env env, napi_callback_info info) {
       if (fd < 0)
         value = -1;
       else {
-        char proc_fd[64];
-        snprintf(proc_fd, sizeof(proc_fd), "/proc/self/fd/%d", fd);
-        ssize_t rlen = readlink(proc_fd, path_ptr, length - 128);
+        ssize_t rlen = readlink_proc_fd(fd, path_ptr, length - 128);
         if (rlen < 0 || (size_t)rlen >= length - 512) {
           int err = rlen < 0 ? (errno ? errno : EIO) : ENAMETOOLONG;
           close(fd);
@@ -763,26 +787,6 @@ static napi_value startup_bridge(napi_env env, napi_callback_info info) {
         value = -1;
       }
 op20_done:;
-    } else if (operation == -21) {
-      uint32_t src_len;
-      if (length < 8)
-        return NULL;
-      memcpy(&src_len, bytes, sizeof(src_len));
-      src_len = le32toh(src_len);
-      if (src_len == 0 || (size_t)src_len + 6 > length)
-        return NULL;
-      const char *src = (const char *)bytes + 4;
-      const char *dst = src + src_len + 1;
-      size_t dst_len = length - 4 - src_len - 2;
-      if (dst_len == 0 || src[src_len] != '\0' || dst[dst_len] != '\0' ||
-          strnlen(src, src_len) != src_len || strnlen(dst, dst_len) != dst_len)
-        return NULL;
-#ifdef RENAME_NOREPLACE
-      value = renameat2(AT_FDCWD, src, AT_FDCWD, dst, RENAME_NOREPLACE);
-#else
-      errno = ENOSYS;
-      value = -1;
-#endif
     } else if (operation == -22) {
       /* Root-bound atomic publish: verify both source (op=0,1) and destination ancestors beneath
        * root_fd with openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS) and bind renameat2 /
@@ -803,25 +807,15 @@ op20_done:;
       const char *rel_parent = (const char *)bytes + 24;
       const char *base = rel_parent + rel_len + 1;
       const char *src = base + base_len + 1;
-      if (rel_parent[rel_len] != '\0' || base[base_len] != '\0' || src[src_len] != '\0' ||
-          strnlen(rel_parent, rel_len) != rel_len || strnlen(base, base_len) != base_len ||
-          strnlen(src, src_len) != src_len || memchr(base, '/', base_len) != NULL ||
-          (base_len == 1 && base[0] == '.') ||
-          (base_len == 2 && base[0] == '.' && base[1] == '.'))
+      if (src[src_len] != '\0' || strnlen(src, src_len) != src_len)
         return NULL;
       uint32_t out_flags = 0;
       memcpy(bytes, &out_flags, sizeof(out_flags));
-      struct open_how dir_how = {
-          .flags = O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC,
-          .resolve = RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS,
-      };
       int parent_fd = -1;
-      if (root_fd < 0) {
-        errno = EBADF;
-      } else {
-        parent_fd = rel_len > 0 ? openat2_retry(root_fd, rel_parent, &dir_how) : root_fd;
-      }
-      if (parent_fd < 0) {
+      int p_rc = open_root_bound_parent(root_fd, rel_parent, rel_len, base, base_len, &parent_fd);
+      if (p_rc == -2)
+        return NULL;
+      if (p_rc < 0) {
         value = -1;
       } else {
         out_flags = htole32(2U);
@@ -847,7 +841,7 @@ op20_done:;
                 char src_dir[PATH_MAX];
                 memcpy(src_dir, src, src_dir_len);
                 src_dir[src_dir_len] = '\0';
-                src_parent_fd = openat2_retry(root_fd, src_dir, &dir_how);
+                src_parent_fd = openat2_retry(root_fd, src_dir, &ROOT_BOUND_DIR_HOW);
                 if (src_parent_fd < 0)
                   err = errno ? errno : EIO;
                 else
@@ -953,23 +947,11 @@ op20_done:;
         return NULL;
       const char *rel_parent = (const char *)bytes + 16;
       const char *base = rel_parent + rel_len + 1;
-      if (rel_parent[rel_len] != '\0' || base[base_len] != '\0' ||
-          strnlen(rel_parent, rel_len) != rel_len || strnlen(base, base_len) != base_len ||
-          memchr(base, '/', base_len) != NULL ||
-          (base_len == 1 && base[0] == '.') ||
-          (base_len == 2 && base[0] == '.' && base[1] == '.'))
-        return NULL;
-      struct open_how dir_how = {
-          .flags = O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC,
-          .resolve = RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS,
-      };
       int parent_fd = -1;
-      if (root_fd < 0) {
-        errno = EBADF;
-      } else {
-        parent_fd = rel_len > 0 ? openat2_retry(root_fd, rel_parent, &dir_how) : root_fd;
-      }
-      if (parent_fd < 0) {
+      int p_rc = open_root_bound_parent(root_fd, rel_parent, rel_len, base, base_len, &parent_fd);
+      if (p_rc == -2)
+        return NULL;
+      if (p_rc < 0) {
         value = -1;
       } else {
         int sfd = openat(parent_fd, base, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,

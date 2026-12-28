@@ -1280,6 +1280,25 @@ test.skipIf(process.platform !== "linux")(
 			} finally {
 				await b6.dispose();
 			}
+
+			// 6. Repeated direct-host subcomputation hits reuse CompiledSealPlan without re-reading inputs, and invalidate on mutation.
+			const textOf = (res: { readonly content: readonly { readonly type: string; readonly text?: string }[] }) =>
+				res.content.map((c) => c.text ?? "").join("");
+			await fixture.tool.execute("actor-cseal-warm", { command: "cat a.cc && echo warm" });
+			await fixture.backend.flushActorPublications();
+			const hits1 = fixture.backend.actorMetrics().hits;
+			const r1 = await fixture.tool.execute("actor-cseal-hit1", { command: "cat a.cc && echo hit1" });
+			expect(textOf(r1)).toContain("x * 4");
+			expect(fixture.backend.actorMetrics().hits).toBeGreaterThan(hits1);
+			const hits2 = fixture.backend.actorMetrics().hits;
+			const filesBefore2 = fixture.backend.actorMetrics().validationFilesRead;
+			const r2 = await fixture.tool.execute("actor-cseal-hit2", { command: "cat a.cc && echo hit2" });
+			expect(textOf(r2)).toContain("x * 4");
+			expect(fixture.backend.actorMetrics().hits).toBeGreaterThan(hits2);
+			expect(fixture.backend.actorMetrics().validationFilesRead).toBe(filesBefore2);
+			await writeFile(path.join(fixture.workspace, "a.cc"), "int foo(int x){ return x * 5; }\n");
+			const r3 = await fixture.tool.execute("actor-cseal-mutated", { command: "cat a.cc && echo hit3" });
+			expect(textOf(r3)).toContain("x * 5");
 		});
 	},
 );

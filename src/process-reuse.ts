@@ -8,6 +8,7 @@ import {
 	readOccupiedHostPortsSync,
 	type CapturedBindingNode as ValidatedBindingNode,
 	type CapturedPathProof as ValidatedPathProof,
+	type CompiledSealPlan,
 } from "./linux-held-exec.ts";
 import type { FilesystemObservationEvidence, FilesystemObservationField, FilesystemTypeEvidence } from "./filesystem-evidence.ts";
 import {
@@ -98,8 +99,8 @@ export interface ProvenanceValidationContext {
 				readonly unstable?: ReadonlySet<string>;
 		  }
 		| undefined;
-	/** When true, return per-certificate lookup, resolved-endpoint, and absence-prefix proofs on valid results. */
-	readonly collectProofs?: boolean;
+	/** When true, return per-certificate lookup, resolved-endpoint, and absence-prefix proofs; "compiled" allows cached seal plans. */
+	readonly collectProofs?: boolean | "compiled";
 }
 export type { ValidatedBindingNode, ValidatedPathProof };
 export interface CachedObservedDependency {
@@ -116,6 +117,7 @@ export interface CachedValidatedNode {
 	readonly ownProofs: ReadonlyMap<string, ValidatedPathProof>;
 	readonly inodeKeys: readonly string[];
 	readonly children: readonly Sha256Digest[];
+	compiledSeal?: CompiledSealPlan;
 }
 export interface SharedValidationCache {
 	version?: bigint;
@@ -343,6 +345,8 @@ export type DynamicDependencyValidation = (
 	| {
 			readonly status: "valid";
 			readonly proofs?: ReadonlyMap<string, ValidatedPathProof>;
+			readonly compiledSeal?: CompiledSealPlan;
+			readonly validatedNode?: CachedValidatedNode;
 	  }
 	| {
 			readonly status: "stale";
@@ -377,91 +381,139 @@ export async function withDependencyValidationScope<T>(
 	discard?: (result: T) => Promise<unknown>,
 ): Promise<T> {
 	const borrowed = typeof context.readView === "function" ? undefined : context.readView;
+	let sharedCache: SharedValidationCache | undefined;
+	let cacheVersion: bigint | undefined;
+	if (context.sharedCache && context.cacheVersion) {
+		const currentVersion = context.cacheVersion();
+		if (currentVersion !== undefined) {
+			const cache = context.sharedCache;
+			if (cache.version !== currentVersion) {
+				// A lookup can visit ancestors before it registers any inode. They belong to this epoch.
+				cache.ancestorCache = new Map();
+				if (cache.version !== undefined && context.cacheChanges && cache.inodes.size > 0) {
+					const delta = context.cacheChanges(cache.version, [...cache.inodes.values()]);
+					if (!delta) {
+						resetSharedValidationCache(cache, currentVersion);
+					} else {
+						for (const key of cache.ephemeralKeys) evictSharedKey(cache, key);
+						cache.ephemeralKeys.clear();
+						cache.listSource = undefined;
+						cache.list = undefined;
+						const dirty = delta.unstable?.size
+							? new Set([...delta.objects, ...delta.unstable])
+							: delta.objects;
+						for (const inodeKey of dirty) {
+							const deps = cache.depsByInode.get(inodeKey);
+							if (deps) {
+								for (const key of deps) evictSharedKey(cache, key);
+								cache.depsByInode.delete(inodeKey);
+							}
+							const affectedNodes = cache.nodesByInode.get(inodeKey);
+							if (affectedNodes) {
+								const queue = [...affectedNodes];
+								cache.nodesByInode.delete(inodeKey);
+								for (let qi = 0; qi < queue.length; qi++) {
+									const nodeId = queue[qi]!;
+									const removed = cache.validatedNodes.get(nodeId);
+									if (!removed) continue;
+									cache.validatedNodes.delete(nodeId);
+									for (const other of removed.inodeKeys)
+										if (other !== inodeKey) cache.nodesByInode.get(other)?.delete(nodeId);
+									for (const childId of removed.children) deleteSetMap(cache.parentNodesByChild, childId, nodeId);
+									const parents = cache.parentNodesByChild.get(nodeId);
+									if (parents) {
+										for (const parentId of parents) queue.push(parentId);
+										cache.parentNodesByChild.delete(nodeId);
+									}
+								}
+							}
+							cache.inodes.delete(inodeKey);
+						}
+						cache.version = delta.version;
+					}
+				} else {
+					resetSharedValidationCache(cache, currentVersion);
+				}
+			}
+			sharedCache = cache;
+			cacheVersion = cache.version;
+		}
+	}
+	const tryCachedTree = (
+		checked: DynamicDependencyCertificate,
+		merged: ProvenanceValidationContext,
+	): DynamicDependencyValidation | undefined => {
+		if (
+			!sharedCache ||
+			cacheVersion === undefined ||
+			sharedCache.version !== cacheVersion ||
+			Number.isFinite(merged.maxFileBytes ?? Infinity) ||
+			merged.resolvePath ||
+			merged.isDirectHostPath ||
+			merged.projectMetadata ||
+			merged.liveSourceIdentity ||
+			typeof merged.readView === "function"
+		)
+			return undefined;
+		const root = checked.tree;
+		if (!root) return { status: "valid", filesRead: 0, bytesRead: 0, ...(merged.collectProofs ? { proofs: new Map() } : {}) };
+		const rootEntry = (root.flags & EvidenceFlags.EPOCH_CACHEABLE) !== 0 ? sharedCache.validatedNodes.get(root.id) : undefined;
+		if (!rootEntry) return undefined;
+		if (!merged.collectProofs) return { status: "valid", filesRead: 0, bytesRead: 0 };
+		if (merged.collectProofs === "compiled" && rootEntry.compiledSeal)
+			return { status: "valid", compiledSeal: rootEntry.compiledSeal, filesRead: 0, bytesRead: 0 };
+		const proofs = new Map<string, ValidatedPathProof>();
+		let conflict = false;
+		const collect = (node: EvidenceNode) => {
+			if (conflict) return;
+			const entry = sharedCache!.validatedNodes.get(node.id);
+			if (!entry) { conflict = true; return; }
+			for (const [targetPath, proof] of entry.ownProofs) {
+				const mergedProof = mergePathProof(proofs.get(targetPath), proof);
+				if (!mergedProof) { conflict = true; return; }
+				proofs.set(targetPath, mergedProof);
+			}
+			for (const child of node.children) collect(child);
+		};
+		collect(root);
+		return conflict ? undefined : { status: "valid", proofs, validatedNode: rootEntry, filesRead: 0, bytesRead: 0 };
+	};
+	const makeScope = (source: FilesystemReadView): DependencyValidationScope => {
+		const readView = (target: string) =>
+			(typeof context.readView === "function" ? context.readView(target) : borrowed) ?? source;
+		const canCacheList = Boolean(sharedCache && typeof context.readView !== "function");
+		const list = canCacheList && sharedCache!.listSource === source && sharedCache!.list
+			? sharedCache!.list
+			: (() => {
+					const built = sharedWalk((target) => captureFilesystemEntry(target, "directory", readView(target)));
+					if (canCacheList) { sharedCache!.listSource = source; sharedCache!.list = built; }
+					return built;
+				})();
+		return {
+			source,
+			syncStats: sharedCache?.syncStats ?? new Map(),
+			list,
+			observed: sharedCache?.observed ?? new Map(),
+			sharedCache,
+			cacheVersion,
+		};
+	};
+	if (sharedCache && !borrowed && typeof context.readView !== "function") {
+		return run((rawCertificate, options) => {
+			const merged: ProvenanceValidationContext = { ...context, ...options };
+			const checked = checkCertificateEligibility(rawCertificate, merged.acceptedTaints);
+			if ("status" in checked) return Promise.resolve(checked);
+			const fastHit = tryCachedTree(checked, merged);
+			if (fastHit) return Promise.resolve(fastHit);
+			return withFilesystemReadView(undefined, (source) =>
+				validateDependenciesInView(checked, merged, source, makeScope(source)),
+			);
+		});
+	}
 	return withFilesystemReadView(
 		borrowed,
 		async (source) => {
-			const readView = (target: string) =>
-				(typeof context.readView === "function" ? context.readView(target) : borrowed) ?? source;
-			let syncStats: Map<string, CachedSyncStat | null> | undefined;
-			let observed: Map<string, CachedObservedDependency> | undefined;
-			let list: DependencyValidationScope["list"] | undefined;
-			let sharedCache: SharedValidationCache | undefined;
-			let cacheVersion: bigint | undefined;
-			if (context.sharedCache && context.cacheVersion) {
-				const currentVersion = context.cacheVersion();
-				if (currentVersion !== undefined) {
-					const cache = context.sharedCache;
-					if (cache.version !== currentVersion) {
-						// A lookup can visit ancestors before it registers any inode. They belong to this epoch.
-						cache.ancestorCache = new Map();
-						if (cache.version !== undefined && context.cacheChanges && cache.inodes.size > 0) {
-							const delta = context.cacheChanges(cache.version, [...cache.inodes.values()]);
-							if (!delta) {
-								resetSharedValidationCache(cache, currentVersion);
-							} else {
-								for (const key of cache.ephemeralKeys) evictSharedKey(cache, key);
-								cache.ephemeralKeys.clear();
-								cache.listSource = undefined;
-								cache.list = undefined;
-								const dirty = delta.unstable?.size
-									? new Set([...delta.objects, ...delta.unstable])
-									: delta.objects;
-								for (const inodeKey of dirty) {
-									const deps = cache.depsByInode.get(inodeKey);
-									if (deps) {
-										for (const key of deps) evictSharedKey(cache, key);
-										cache.depsByInode.delete(inodeKey);
-									}
-									const affectedNodes = cache.nodesByInode.get(inodeKey);
-									if (affectedNodes) {
-										const queue = [...affectedNodes];
-										cache.nodesByInode.delete(inodeKey);
-										for (let qi = 0; qi < queue.length; qi++) {
-											const nodeId = queue[qi]!;
-											const removed = cache.validatedNodes.get(nodeId);
-											if (!removed) continue;
-											cache.validatedNodes.delete(nodeId);
-											for (const other of removed.inodeKeys)
-												if (other !== inodeKey) cache.nodesByInode.get(other)?.delete(nodeId);
-											for (const childId of removed.children) deleteSetMap(cache.parentNodesByChild, childId, nodeId);
-											const parents = cache.parentNodesByChild.get(nodeId);
-											if (parents) {
-												for (const parentId of parents) queue.push(parentId);
-												cache.parentNodesByChild.delete(nodeId);
-											}
-										}
-									}
-									cache.inodes.delete(inodeKey);
-								}
-								cache.version = delta.version;
-							}
-						} else {
-							resetSharedValidationCache(cache, currentVersion);
-						}
-					}
-					sharedCache = cache;
-					cacheVersion = cache.version;
-					syncStats = cache.syncStats;
-					observed = cache.observed;
-					if (typeof context.readView !== "function") {
-						if (cache.listSource === source && cache.list) {
-							list = cache.list;
-						} else {
-							list = sharedWalk((target) => captureFilesystemEntry(target, "directory", readView(target)));
-							cache.listSource = source;
-							cache.list = list;
-						}
-					}
-				}
-			}
-			const scope: DependencyValidationScope = {
-				source,
-				syncStats: syncStats ?? new Map(),
-				list: list ?? sharedWalk((target) => captureFilesystemEntry(target, "directory", readView(target))),
-				observed: observed ?? new Map(),
-				sharedCache,
-				cacheVersion,
-			};
+			const scope = makeScope(source);
 			const result = await run((rawCertificate, options) => {
 				const merged: ProvenanceValidationContext = { ...context, ...options };
 				const checked = checkCertificateEligibility(rawCertificate, merged.acceptedTaints);
@@ -1160,6 +1212,13 @@ async function validateDependenciesInView(
 		};
 		populateNode(root);
 	}
+	const validatedNode =
+		!changed.length &&
+		canUseNodeCache &&
+		sharedCacheConsistent() &&
+		(root.flags & EvidenceFlags.EPOCH_CACHEABLE) !== 0
+			? scope!.sharedCache!.validatedNodes.get(root.id)
+			: undefined;
 	return {
 		...(changed.length
 			? {
@@ -1173,7 +1232,11 @@ async function validateDependenciesInView(
 							}
 						: {}),
 				}
-			: { status: "valid", ...(validatedProofs ? { proofs: validatedProofs } : {}) }),
+			: {
+					status: "valid",
+					...(validatedProofs ? { proofs: validatedProofs } : {}),
+					...(validatedNode ? { validatedNode } : {}),
+				}),
 		...metrics(),
 	};
 }
@@ -1542,114 +1605,63 @@ export class ProcessReusePlanner {
 			request.contract.orderedJournal &&
 			request.contract.transactionalEffects &&
 			request.contract.sink === "buffered";
+		const miss = (reason: ProcessReuseMissReason, indeterminate?: string): undefined => {
+			reasons.add(reason);
+			if (indeterminate) indeterminateReasons.add(indeterminate);
+			return undefined;
+		};
 		const validateAndLoad = async (
 			certificate: ProcessProvenanceCertificate,
-			validate: (
-				evidence: DynamicDependencyCertificate,
-				options?: ProvenanceValidationContext,
-			) => Promise<DynamicDependencyValidation>,
+			validate: (evidence: DynamicDependencyCertificate, options?: ProvenanceValidationContext) => Promise<DynamicDependencyValidation>,
 			fromLive: boolean,
 		): Promise<CompletedProcessPlan | undefined> => {
 			signal.throwIfAborted();
 			const acceptedTaints = fromLive ? liveAcceptedTaints : storeAcceptedTaints;
 			metrics.candidateCertificates++;
-			if (request.acceptProducer && !request.acceptProducer(certificate.producer)) {
-				reasons.add("producer_guarantee_incompatible");
-				return;
-			}
-			if (!certificateReplayable(certificate, acceptedTaints)) {
-				reasons.add("certificate_tainted");
-				return;
-			}
-			if (!contractOk || certificate.result.replayProfile !== "buffered_noninteractive") {
-				reasons.add("observation_contract_incompatible");
-				return;
-			}
+			if (request.acceptProducer && !request.acceptProducer(certificate.producer)) return miss("producer_guarantee_incompatible");
+			if (!certificateReplayable(certificate, acceptedTaints)) return miss("certificate_tainted");
+			if (!contractOk || certificate.result.replayProfile !== "buffered_noninteractive") return miss("observation_contract_incompatible");
 			metrics.eligibleCertificates++;
 			const evidence = certificate.dependencyCertificate;
-			if (!evidence.complete) {
-				reasons.add("validation_indeterminate");
-				indeterminateReasons.add("trace_incomplete");
-				return;
-			}
+			if (!evidence.complete) return miss("validation_indeterminate", "trace_incomplete");
 			let observation: DynamicDependencyValidation;
+			metrics.pathsetsValidated++;
 			if (!evidence.tree) {
-				metrics.pathsetsValidated++;
-				observation = {
-					status: "valid",
-					...(request.validation?.collectProofs ? { proofs: new Map<string, ValidatedPathProof>() } : {}),
-					filesRead: 0,
-					bytesRead: 0,
-				};
+				observation = { status: "valid", ...(request.validation?.collectProofs ? { proofs: new Map<string, ValidatedPathProof>() } : {}), filesRead: 0, bytesRead: 0 };
 			} else {
-				metrics.pathsetsValidated++;
 				if (await checkStaleWitness(certificate.id, acceptedTaints, validate, evidence.taints)) return;
 				observation = await validate(evidence, { ...request.validation, acceptedTaints, signal, failFast: true });
 				metrics.filesRead += observation.filesRead;
 				metrics.bytesRead += observation.bytesRead;
 			}
-			if (observation.status === "indeterminate") {
-				reasons.add("validation_indeterminate");
-				indeterminateReasons.add(observation.reason);
-				return;
-			}
+			if (observation.status === "indeterminate") return miss("validation_indeterminate", observation.reason);
 			if (observation.status === "stale") {
-				const failed = observation.staleDependency;
-				if (failed) {
-					this.staleWitnesses.set(certificate.id, {
-						complete: true,
-						tree: createEvidenceTree([failed]),
-						taints: evidence.taints,
-					});
-				}
+				if (observation.staleDependency)
+					this.staleWitnesses.set(certificate.id, { complete: true, tree: createEvidenceTree([observation.staleDependency]), taints: evidence.taints });
 				for (const changed of observation.changed) changedDependencies.add(changed);
-				reasons.add("dependency_changed");
-				return;
+				return miss("dependency_changed");
 			}
-			if (
-				!(isNormalizedCertificate(certificate) && isNormalizedDependencyCertificate(evidence)) &&
-				certificate.strongKey !== processStrongKey(certificate.weakKey, evidence)
-			) {
-				reasons.add("dependency_changed");
-				return;
-			}
+			if (!(isNormalizedCertificate(certificate) && isNormalizedDependencyCertificate(evidence)) &&
+				certificate.strongKey !== processStrongKey(certificate.weakKey, evidence))
+				return miss("dependency_changed");
 			const validation: ValidatedProcessInputs = {
 				status: "valid",
 				strongKey: certificate.strongKey,
 				...(observation.proofs ? { proofs: observation.proofs } : {}),
+				...(observation.compiledSeal ? { compiledSeal: observation.compiledSeal } : {}),
+				...(observation.validatedNode ? { validatedNode: observation.validatedNode } : {}),
 				filesRead: observation.filesRead,
 				bytesRead: observation.bytesRead,
 			};
 			let artifacts: VerifiedArtifactClosure | undefined;
 			try {
-				artifacts = await this.store.loadArtifacts(
-					certificate,
-					signal,
-					fromLive ? request.live?.artifacts?.get(certificate.id) : undefined,
-				);
-			} catch {
-				reasons.add("artifact_unreadable");
-				return;
-			}
-			if (signal.aborted) {
-				await artifacts?.dispose();
-				signal.throwIfAborted();
-			}
-			if (!artifacts) {
-				reasons.add("artifact_missing");
-				return;
-			}
+				artifacts = await this.store.loadArtifacts(certificate, signal, fromLive ? request.live?.artifacts?.get(certificate.id) : undefined);
+			} catch { return miss("artifact_unreadable"); }
+			if (signal.aborted) { await artifacts?.dispose(); signal.throwIfAborted(); }
+			if (!artifacts) return miss("artifact_missing");
 			metrics.artifactsLoaded += artifacts.artifacts;
 			metrics.artifactBytesRead += artifacts.bytes;
-			return {
-				kind: "completed_replay",
-				source: fromLive ? "live" : "l2",
-				weakKey: certificate.weakKey,
-				certificate,
-				validation,
-				artifacts,
-				lookup: lookup(),
-			};
+			return { kind: "completed_replay", source: fromLive ? "live" : "l2", weakKey: certificate.weakKey, certificate, validation, artifacts, lookup: lookup() };
 		};
 		const matched = await withDependencyValidationScope(
 			{
@@ -1825,6 +1837,7 @@ export class ProcessHandoffRegistry {
 	private readonly residents = new Map<ProcessHandoff, HandoffRecord>();
 	private readonly active = new WeakMap<ComputationLease, Set<HandoffRecord>>();
 	private readonly byKey = new Map<Sha256Digest, Set<HandoffRecord>>();
+	private readonly byExecutable = new Map<string, Set<HandoffRecord>>();
 	private readonly waiters = new Map<Sha256Digest, Set<(invalidateHistory?: boolean) => void>>();
 	private readonly retainedEvidenceNodes = new Map<Sha256Digest, { readonly bytes: number; refs: number }>();
 	private readonly store: ProvenanceCertificateStore;
@@ -1881,8 +1894,8 @@ export class ProcessHandoffRegistry {
 		return false;
 	}
 	mayHaveCommand(commandKey: string | undefined, executablePath: string, completedOnly = false): boolean {
-		for (const record of this.residents.values()) {
-			if (record.executablePath !== executablePath || (completedOnly && record.state.status !== "completed")) continue;
+		for (const record of this.byExecutable.get(executablePath) ?? []) {
+			if (completedOnly && record.state.status !== "completed") continue;
 			if (commandKey === undefined || !record.commandKey || record.commandKey === commandKey) return true;
 		}
 		return false;
@@ -2361,6 +2374,7 @@ export class ProcessHandoffRegistry {
 		};
 		active.add(record);
 		this.residents.set(record, record);
+		addSetMap(this.byExecutable, producer.executablePath, record);
 		this.index(record, request);
 		return record;
 	}
@@ -2424,6 +2438,7 @@ export class ProcessHandoffRegistry {
 			void this.lifetime.release(state.result.artifacts);
 		}
 		for (const key of record.keys) deleteSetMap(this.byKey, key, record);
+		deleteSetMap(this.byExecutable, record.executablePath, record);
 		this.wakeRecord(record);
 	}
 	private trim(): void {

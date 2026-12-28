@@ -60,6 +60,7 @@ import {
 	filesystemPathIndex,
 	filesystemPathKey,
 	hasErrorCode,
+	isMissing,
 	isSafeCount,
 	isSha256Digest,
 	relativeFilesystemPath,
@@ -2204,7 +2205,7 @@ async function watchReadonlyFilesystem(
 										for (const { name } of await readFilesystemDirectory(target, filesystem))
 											paths.push(path.join(target, name));
 								} catch (error) {
-									if (!missingResource(error)) throw error;
+									if (!isMissing(error) && !hasErrorCode(error, "ENOTDIR")) throw error;
 								} finally {
 									if (descriptor !== undefined) closeSync(descriptor);
 								}
@@ -3907,7 +3908,7 @@ async function fingerprintDependencies(
 		try {
 			captured = await capture(target);
 		} catch (error) {
-			if (!missingResource(error)) throw error;
+			if (!isMissing(error) && !hasErrorCode(error, "ENOTDIR")) throw error;
 			if (providedInputs && providedInputs.get(filesystemPathKey(target)) !== null) throw error;
 			const nearest = await nearestExisting(target);
 			view?.capture(target, {
@@ -4268,7 +4269,7 @@ function missingResourceResolver(realRoot: string, filesystem: FilesystemReadVie
 					fingerprint: needStamp ? digest([realKey, statStamp(stat)]) : "",
 				};
 			} catch (error) {
-				if (!missingResource(error)) throw error;
+				if (!isMissing(error) && !hasErrorCode(error, "ENOTDIR")) throw error;
 			}
 			const parent = path.dirname(current);
 			if (parent === current) throw new Error(`resource_path_unresolved:${target}`);
@@ -4284,24 +4285,11 @@ function missingResourceResolver(realRoot: string, filesystem: FilesystemReadVie
 	return resolve;
 }
 function statStamp(stat: BigIntStats): string {
-	return [
-		stat.dev,
-		stat.ino,
-		stat.mode,
-		stat.nlink,
-		stat.rdev,
-		stat.size,
-		stat.mtimeNs,
-		stat.ctimeNs,
-		stat.birthtimeNs,
-	].join(":");
+	return `${stat.dev}:${stat.ino}:${stat.mode}:${stat.nlink}:${stat.rdev}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}:${stat.birthtimeNs}`;
 }
-function digest(value: unknown): string {
-	return hash("sha256", JSON.stringify(value));
-}
+function digest(value: unknown): string { return hash("sha256", JSON.stringify(value)); }
 function assertInside(realRoot: string, target: string): void {
-	if (!containsFilesystemPath(realRoot, target))
-		throw new Error(`resource_symlink_escapes_workspace:${target}`);
+	if (!containsFilesystemPath(realRoot, target)) throw new Error(`resource_symlink_escapes_workspace:${target}`);
 }
 function validation(
 	reason?: string,
@@ -4331,10 +4319,6 @@ function parseVerifiedIfPrepared(
 }
 function errorCode(error: unknown) {
 	return error && typeof error === "object" && "code" in error ? String(error.code) : "unknown";
-}
-function missingResource(error: unknown): boolean {
-	const code = errorCode(error);
-	return code === "ENOENT" || code === "ENOTDIR";
 }
 const priorityIO = new AsyncLocalStorage<true>();
 export function withPriorityIO<Value>(task: () => Value): Value {

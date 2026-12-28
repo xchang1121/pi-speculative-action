@@ -32,10 +32,12 @@ import type {
 	ProvenanceTaint,
 } from "./provenance-certificate.ts";
 import type { ProvenanceCertificateStore, VerifiedArtifactClosure } from "./reuse-store.ts";
-import type { SandboxDirectoryState, SandboxWorkspaceChange, WorkspaceSandboxService } from "./workspace-sandbox.ts";
+import type { SandboxWorkspaceChange, WorkspaceSandboxService } from "./workspace-sandbox.ts";
 import {
 	ExecutionPathProjection,
+	projectDirectoryState,
 	projectFileMutation,
+	projectSymlinkState,
 } from "./workspace-sandbox.ts";
 
 export interface BufferedOutput {
@@ -43,9 +45,7 @@ export interface BufferedOutput {
 	readonly data: Buffer;
 }
 
-export function directoryState({ entriesDigest, mode, uid, gid }: SandboxDirectoryState) {
-	return { entriesDigest, mode, uid, gid };
-}
+export const directoryState = projectDirectoryState;
 
 /** Output events carry the target's own descriptor. */
 export function loadOutputEvents(
@@ -117,25 +117,19 @@ export async function replayChanges(
 			changes.push({
 				...address,
 				kind: "symlink",
-				...(event.before.kind === "symlink"
-					? { before: { target: event.before.target, targetDigest: event.before.targetDigest } }
-					: {}),
-				...(event.after.kind === "symlink"
-					? { after: { target: event.after.target, targetDigest: event.after.targetDigest } }
-					: {}),
+				...(event.before.kind === "symlink" ? { before: projectSymlinkState(event.before) } : {}),
+				...(event.after.kind === "symlink" ? { after: projectSymlinkState(event.after) } : {}),
 			});
 			continue;
 		}
 		if (event.before.kind === "directory" || event.after.kind === "directory") {
-			if (
-				[event.before, event.after].some((state) => state.kind !== "absent" && state.kind !== "directory")
-			)
+			if ([event.before, event.after].some((state) => state.kind !== "absent" && state.kind !== "directory"))
 				throw new Error(`unsupported replay type change: ${event.path}`);
 			changes.push({
 				...address,
 				kind: "directory",
-				...(event.before.kind === "directory" ? { before: directoryState(event.before) } : {}),
-				...(event.after.kind === "directory" ? { after: directoryState(event.after) } : {}),
+				...(event.before.kind === "directory" ? { before: projectDirectoryState(event.before) } : {}),
+				...(event.after.kind === "directory" ? { after: projectDirectoryState(event.after) } : {}),
 			});
 			continue;
 		}

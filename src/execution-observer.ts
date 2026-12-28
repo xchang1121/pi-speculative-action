@@ -1080,6 +1080,25 @@ function evaluateAdvisoryLockFailure(
 	const detail = `${record.name}:${res}:${target ?? "unknown"}`;
 	return target && !nonConflict ? { kind: "conflict", target, result: res, detail } : { kind: "fatal", detail };
 }
+function isRestartErrno(result: number | undefined): boolean {
+	return result !== undefined && (result === -512 || result === -513 || result === -514 || result === -516);
+}
+function evaluateUnsupportedTrigger(
+	record: BinaryRecord,
+	ok: boolean,
+	semanticEnabled: boolean,
+	matchesSemanticRoot: (target: string) => boolean,
+	live: boolean,
+): string | undefined {
+	if (record.unsupported) return record.unsupported.name ?? "unsupported";
+	if (isUnmodeledSyscall(record) && !(live && METADATA_MUTATORS.has(record.name)) && !(record.name === "io_uring_setup" && record.result === -1))
+		return record.name;
+	if (fileIoctl(record)) return live ? `ioctl:${record.args[1] ?? 0n}` : record.name;
+	if (live && ok && unsafeCalls.has(record.name) && !METADATA_MUTATORS.has(record.name)) return record.name;
+	if (isOverlaySemanticFailure(record, semanticEnabled, matchesSemanticRoot))
+		return live ? `fs_semantics:${record.name}:${record.result}` : record.name;
+	return undefined;
+}
 function isNetlinkOrHermeticCall(
 	record: BinaryRecord,
 	channel: string | undefined,
@@ -1872,24 +1891,12 @@ export function traceTail(
 			record.unsafeRecord = true;
 		}
 		if (record.name === "image") targetStarted = true;
-		if (targetStarted && !(record.result !== undefined && [-512, -513, -514, -516].includes(record.result))) {
+		if (targetStarted && !isRestartErrno(record.result)) {
 			if (record.incomplete) addBlockingTaint(record, "trace_incomplete", `trace_incomplete:probe:${record.incomplete}`);
-			const unsupportedTrigger =
-				record.unsupported
-					? (record.unsupported.name ?? "unsupported")
-					: isUnmodeledSyscall(record) &&
-							!METADATA_MUTATORS.has(record.name) &&
-							!(record.name === "io_uring_setup" && record.result === -1)
-						? record.name
-						: fileIoctl(record)
-							? `ioctl:${record.args[1] ?? 0n}`
-							: ok && unsafeCalls.has(record.name) && !METADATA_MUTATORS.has(record.name)
-								? record.name
-								: isOverlaySemanticFailure(record, semanticRoots.length > 0 && !TWO_FD_COPY_CALLS.has(record.name), (p) =>
-											semanticRoots.some((r) => containsLogicalPath(r, p)),
-										)
-									? `fs_semantics:${record.name}:${record.result}`
-									: undefined;
+			const unsupportedTrigger = evaluateUnsupportedTrigger(
+				record, ok, semanticRoots.length > 0 && !TWO_FD_COPY_CALLS.has(record.name),
+				(p) => semanticRoots.some((r) => containsLogicalPath(r, p)), true,
+			);
 			if (unsupportedTrigger)
 				addBlockingTaint(record, "unsupported_syscall", `unsupported_syscall:${unsupportedTrigger}`);
 			if (ipcCalls.has(record.name)) addBlockingTaint(record, "ipc", `ipc:${record.name}`);
@@ -2568,7 +2575,7 @@ export async function observeExecution(
 			incomplete.add(record.incomplete ?? "unfinished:" + name);
 			continue;
 		}
-		if (result !== undefined && [-512, -513, -514, -516].includes(result)) continue;
+		if (isRestartErrno(result)) continue;
 		if (record.exec || name === "forked" || name === "terminated") continue;
 		if (name === "image") {
 			if (record !== byPid.get(root.pid)?.[root.start] || !options.launchPath) {
@@ -2869,19 +2876,10 @@ export async function observeExecution(
 				((name === "prlimit64" || name === "getrlimit") && args[name === "prlimit64" ? 1 : 0] === 4n && ok))
 		)
 			taints.add("confinement_observation");
-		const ephemeralXattr =
-			METADATA_MUTATORS.has(name) &&
-			ok &&
-			Boolean(paths?.length && paths.every((target) => ephemeral?.has(target)));
+		const ephemeralXattr = METADATA_MUTATORS.has(name) && ok && Boolean(paths?.length && paths.every((target) => ephemeral?.has(target)));
 		if (
-			(isUnmodeledSyscall(record) && !ephemeralXattr) ||
-			(name === "fallocate" &&
-				ok &&
-				!(
-					paths?.length &&
-					(paths.every((target) => ephemeral?.has(target)) || opened.created.has(objectKey(file) ?? ""))
-				)) ||
-			fileIoctl(record)
+			(!ephemeralXattr && evaluateUnsupportedTrigger(record, ok, false, () => false, false)) ||
+			(name === "fallocate" && ok && !(paths?.length && (paths.every((target) => ephemeral?.has(target)) || opened.created.has(objectKey(file) ?? ""))))
 		)
 			unsupported(name);
 		if (isOverlaySemanticFailure(record, roots.length > 0, (x) => relative(x) !== undefined)) {

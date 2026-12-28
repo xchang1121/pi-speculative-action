@@ -56,8 +56,19 @@ export interface DomainChangeQuery {
 	readonly atime?: boolean;
 	readonly entryName?: string;
 }
+export interface CompiledSealPlan {
+	readonly inputs: readonly DomainChangeQuery[];
+	readonly objects: readonly {
+		readonly dev: bigint;
+		readonly ino: bigint;
+		readonly path: string;
+		readonly blocks?: bigint;
+		readonly blksize?: bigint;
+	}[];
+	readonly labels: ReadonlyMap<string, string>;
+	readonly objectPaths: ReadonlyMap<string, string>;
+}
 import {
-	captureProcessContext,
 	captureProcessContextSync,
 	processLaunchOptions,
 	type ProcessExecutionContext,
@@ -475,7 +486,7 @@ export async function executionDomainCollector(binary: string) {
 							}
 						}
 					}
-					if (!fresh.length) return true;
+					if (!fresh.length) return "cached" as const;
 					const preVersion = queryVersion();
 					try {
 						for (let index = 0; index < fresh.length; index += changeBatch) {
@@ -520,9 +531,9 @@ export async function executionDomainCollector(binary: string) {
 								});
 							}
 						}
-						return true;
+						return "admitted" as const;
 					} catch {
-						return false;
+						return false as const;
 					}
 				},
 				version: queryVersion,
@@ -690,9 +701,64 @@ export function bindExecutionDomainProof(
 		for (const missingDir of walkedMissing) missingResolved.set(missingDir, dir);
 		return { existingPrefix: dir, firstMissing };
 	};
+	const isMissingNow = (target: string): boolean => {
+		try {
+			return lstatSync(target, { throwIfNoEntry: false }) === undefined;
+		} catch {
+			return false;
+		}
+	};
 	const bind = (since: bigint | undefined, initialReason: string, owned: boolean) => {
 		let reason = initialReason;
 		if (since === undefined) reason ||= domain.failure || "observer_unavailable";
+		const buildSealValidator = (
+			compiled: CompiledSealPlan,
+			initialSupported: boolean,
+			ephemeralCheckedNames?: ReadonlySet<string>,
+			locks?: readonly { readonly path: string; readonly exclusive: boolean }[],
+			freePorts?: readonly number[],
+		): () => boolean => {
+			const unchanged = (stage: "seal_changes" | "seal_post_admit") => {
+				const changes = domain.changes(since!, compiled.inputs);
+				if (changes && !changes.objects.size) return true;
+				const firstKey = changes?.objects.values().next().value;
+				reason = firstKey
+					? `input_changed:${stage}:${compiled.labels.get(firstKey) ?? compiled.objectPaths.get(firstKey) ?? firstKey}`
+					: (domain.failure || "observer_discontinuity");
+				return false;
+			};
+			const failLive = (message: string): false => { reason = message; return false; };
+			let admitted = false;
+			return () => {
+				try {
+					if (!initialSupported || domain.closed || !unchanged("seal_changes")) return false;
+					if (compiled.objects.length && !admitted) {
+						const admitResult = domain.admit(compiled.objects);
+						if (!admitResult) return failLive(domain.failure || "seal_admit:input_census_unstable_or_unsupported");
+						if (admitResult !== "cached" && !unchanged("seal_post_admit")) return false;
+						admitted = true;
+					}
+					if (ephemeralCheckedNames?.size)
+						for (const missingName of ephemeralCheckedNames)
+							if (!isMissingNow(missingName)) return failLive(`input_changed:seal_chain:absence_present:${missingName}`);
+					if (locks?.length) {
+						const lines = readFileSync("/proc/locks", "utf8").split("\n");
+						for (const lock of locks) {
+							const info = lstatSync(lock.path, { bigint: true });
+							if (!info.isFile()) return failLive("lock_target_changed");
+							if (isFileLockHeldSync(info, lock.exclusive, lines)) return failLive("lock_held");
+						}
+					}
+					if (freePorts?.length) {
+						const occupied = readOccupiedHostPortsSync();
+						for (const port of freePorts) if (occupied.has(port)) return failLive(`port_occupied:${port}`);
+					}
+					return statSync("/proc/self/ns/mnt", { bigint: true }).ino === namespace.ino || failLive("mount_namespace_changed");
+				} catch (error) {
+					return failLive(`observer_error:${(error as Error).message}`);
+				}
+			};
+		};
 		return {
 			root,
 			get reason() {
@@ -839,13 +905,19 @@ export function bindExecutionDomainProof(
 					},
 				};
 			},
+			sealCompiled(compiled: CompiledSealPlan): () => boolean {
+				return buildSealValidator(compiled, since !== undefined);
+			},
 			seal(
 				dependencies: Iterable<DynamicDependency>,
 				resolve: (target: string) => string | undefined,
 				ephemeralAbsences?: ReadonlySet<string>,
 				capturedProofs?: Pick<ReadonlyMap<string, CapturedPathProof>, "get" | "size">,
 				requireAllCapturedProofs = false,
-				sealOptions?: { readonly trustCapturedChains?: boolean },
+				sealOptions?: {
+					readonly trustCapturedChains?: boolean;
+					readonly onCompiled?: (compiled: CompiledSealPlan) => void;
+				},
 			): () => boolean {
 				const objects = new Map<
 					string,
@@ -861,13 +933,6 @@ export function bindExecutionDomainProof(
 					if (supported) reason = message;
 					supported = false;
 					return false;
-				};
-				const isMissingNow = (target: string): boolean => {
-					try {
-						return lstatSync(target, { throwIfNoEntry: false }) === undefined;
-					} catch {
-						return false;
-					}
 				};
 				const canTrustDirectChain = (proof: CapturedPathProof): boolean =>
 					sealOptions?.trustCapturedChains === true &&
@@ -1185,45 +1250,21 @@ export function bindExecutionDomainProof(
 					reason = `input_lookup:${(error as Error).message}`;
 					supported = false;
 				}
-				const inputs = bindingSet.queries();
-				const unchanged = (stage: "seal_changes" | "seal_post_admit") => {
-					const changes = domain.changes(since!, inputs);
-					if (changes && !changes.objects.size) return true;
-					const firstKey = changes?.objects.values().next().value;
-					reason = firstKey
-						? `input_changed:${stage}:${bindingSet.labels.get(firstKey) ?? objects.get(firstKey)?.path ?? firstKey}`
-						: (domain.failure || "observer_discontinuity");
-					return false;
+				const compiled: CompiledSealPlan = {
+					inputs: bindingSet.queries(),
+					objects: [...objects.values()],
+					labels: bindingSet.labels,
+					objectPaths: new Map([...objects].map(([k, v]) => [k, v.path])),
 				};
-				const failLive = (message: string): false => { reason = message; return false; };
-				let admitted = false;
-				return () => {
-					try {
-						if (!supported || domain.closed || !unchanged("seal_changes")) return false;
-						if (objects.size && !admitted) {
-							if (!domain.admit([...objects.values()])) return failLive(domain.failure || "seal_admit:input_census_unstable_or_unsupported");
-							if (!unchanged("seal_post_admit")) return false;
-							admitted = true;
-						}
-						for (const missingName of ephemeralCheckedNames)
-							if (!isMissingNow(missingName)) return failLive(`input_changed:seal_chain:absence_present:${missingName}`);
-						if (locks.length) {
-							const lines = readFileSync("/proc/locks", "utf8").split("\n");
-							for (const lock of locks) {
-								const info = lstatSync(lock.path, { bigint: true });
-								if (!info.isFile()) return failLive("lock_target_changed");
-								if (isFileLockHeldSync(info, lock.exclusive, lines)) return failLive("lock_held");
-							}
-						}
-						if (freePorts.length) {
-							const occupied = readOccupiedHostPortsSync();
-							for (const port of freePorts) if (occupied.has(port)) return failLive(`port_occupied:${port}`);
-						}
-						return statSync("/proc/self/ns/mnt", { bigint: true }).ino === namespace.ino || failLive("mount_namespace_changed");
-					} catch (error) {
-						return failLive(`observer_error:${(error as Error).message}`);
-					}
-				};
+				if (
+					sealOptions?.onCompiled &&
+					supported &&
+					!locks.length &&
+					!freePorts.length &&
+					!ephemeralCheckedNames.size
+				)
+					sealOptions.onCompiled(compiled);
+				return buildSealValidator(compiled, supported, ephemeralCheckedNames, locks, freePorts);
 			},
 			close() {
 				if (!owned) return;
@@ -1877,6 +1918,7 @@ async function observeCompletion(
 	}
 	return clock;
 }
+let invocationPathBuf: Buffer | undefined;
 function finishInspectHeldExec(
 	pid: number,
 	executable: string,
@@ -1892,18 +1934,19 @@ function finishInspectHeldExec(
 	const auxiliary = readFileSync(`${root}/auxv`);
 	const memFd = openSync(`${root}/mem`, constants.O_RDONLY);
 	try {
+		const maxLen = speculativeConfig().processReuse.invocationPathBytes;
+		if (!invocationPathBuf || invocationPathBuf.length < maxLen) invocationPathBuf = Buffer.allocUnsafe(maxLen);
 		for (let at = 0; at + 16 <= auxiliary.length; at += 16)
 			if (auxiliary.readBigUInt64LE(at) === 31n) {
-				const bytes = Buffer.alloc(speculativeConfig().processReuse.invocationPathBytes);
 				const bytesRead = readSync(
 					memFd,
-					bytes,
+					invocationPathBuf,
 					0,
-					bytes.length,
+					maxLen,
 					Number(auxiliary.readBigUInt64LE(at + 8)),
 				);
-				const end = bytes.subarray(0, bytesRead).indexOf(0);
-				if (end >= 0) invokedPath = bytes.subarray(0, end).toString();
+				const end = invocationPathBuf.subarray(0, bytesRead).indexOf(0);
+				if (end >= 0) invokedPath = invocationPathBuf.subarray(0, end).toString();
 				break;
 			}
 	} finally {
@@ -1928,21 +1971,8 @@ export function inspectHeldExecProcessSync(
 	descriptorNames?: readonly string[],
 	prefetched?: { readonly cwd?: string; readonly argv?: readonly string[]; readonly statusText?: string },
 ) {
-	if (!nativeFilesystem) return undefined;
 	const descriptors = descriptorNames ?? readdirSync(`/proc/${pid}/fd`);
 	const context = captureProcessContextSync(pid, descriptors, requireReplayable && !descriptorNames, nativeFilesystem, prefetched?.statusText);
-	return finishInspectHeldExec(pid, executable, context, prefetched);
-}
-/** Inspect the installed, stopped image and its complete inherited descriptor table. */
-export async function inspectHeldExecProcess(
-	pid: number,
-	executable: string,
-	requireReplayable = false,
-	descriptorNames?: readonly string[],
-	prefetched?: { readonly cwd?: string; readonly argv?: readonly string[]; readonly statusText?: string },
-) {
-	const descriptors = descriptorNames ?? readdirSync(`/proc/${pid}/fd`);
-	const context = await captureProcessContext(pid, descriptors, requireReplayable && !descriptorNames, prefetched?.statusText);
 	return finishInspectHeldExec(pid, executable, context, prefetched);
 }
 export function readHeldExecArgv(pid: number): string[] | undefined {

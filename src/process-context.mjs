@@ -78,7 +78,7 @@ export function checkReplayableDescriptors(pid, inheritedDescriptors = fs.readdi
 	return Object.assign([...inheritedDescriptors], { _checked: checked });
 }
 /**
- * Synchronous implementation of {@link captureProcessContext} once native scheduling probing is initialized.
+ * Synchronous process execution context capture once native scheduling probing is initialized.
  * @param {number} pid
  * @param {CheckedDescriptors} inheritedDescriptors
  * @param {boolean} [requireReplayable]
@@ -179,20 +179,6 @@ export function captureProcessContextSync(
 		umask: Number.parseInt(statusField(status, "Umask"), 8),
 		outputEndpoints,
 	};
-}
-/**
- * Read the kernel context while the Actor image is stopped or its dispatcher waits for the owner.
- * The caller owns the inherited table: ptrace observes it after exec. Endpoint aliases below describe
- * buffered stdio routing, not general open-file-description identity.
- * @param {number} pid
- * @param {CheckedDescriptors} inheritedDescriptors
- * @param {boolean} [requireReplayable]
- * @param {string} [statusText]
- * @returns {Promise<ProcessExecutionContext>}
- */
-export async function captureProcessContext(pid, inheritedDescriptors, requireReplayable = false, statusText) {
-	const native = nativeFilesystem ?? (await ensureNativeFilesystem().catch(() => undefined));
-	return captureProcessContextSync(pid, inheritedDescriptors, requireReplayable, native, statusText);
 }
 /**
  * @param {number} pid

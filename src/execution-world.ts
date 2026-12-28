@@ -780,9 +780,9 @@ export class ComputationLease {
 			}
 		};
 	}
-	markProcess(event: "started" | "exited", at = performance.now()): void {
+	markProcess(event: "started" | "exited", at = performance.now(), owner: "speculative" | "authoritative" = "speculative"): void {
 		if (event === "started") {
-			if (!this.claimLaunch("speculative")) throw this.speculativeSignal.reason;
+			if (!this.claimLaunch(owner)) throw this.speculativeSignal.reason;
 			this.startedAt = at;
 			this.exitedAt = undefined;
 		} else this.exitedAt = at;
