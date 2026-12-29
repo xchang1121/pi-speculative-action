@@ -1955,6 +1955,7 @@ export class LinuxProcessReuseBackend {
 		scope: ExecutionScope | undefined,
 		lease: ComputationLease,
 		signal?: AbortSignal,
+		demand?: ComputationLease,
 	): ProcessReservation | undefined {
 		if (!scope || signal?.aborted) return undefined;
 		const commandKey = processCommandKey(prototype.executablePath, prototype.argvDigest);
@@ -1963,7 +1964,10 @@ export class LinuxProcessReuseBackend {
 		return {
 			weakKey,
 			commandKey,
-			work: this.handoffs.begin({ key: weakKey, scope }, { executablePath: prototype.executablePath, lease, commandKey }),
+			work: this.handoffs.begin(
+				{ key: weakKey, scope },
+				{ executablePath: prototype.executablePath, lease, ...(demand ? { demand } : {}), commandKey },
+			),
 		};
 	}
 	private async captureActorExecution(request: ProcessExecutionRequest, options: CompletedProcessReplayOptions) {
@@ -2200,6 +2204,16 @@ export class LinuxProcessReuseBackend {
 					...(invocation.commandTransport === "stdin" ? { stdin: Buffer.from(request.command) } : {}),
 				});
 			};
+			const childLeases: ComputationLease[] = [];
+			const pendingCleanChildren: Array<{
+				readonly child: Parameters<ActorImageRecorder>[0];
+				readonly childLease: ComputationLease;
+				readonly childDemand: ComputationLease;
+				readonly getReservation: () => ProcessReservation | undefined;
+				readonly setReservation: (r: ProcessReservation) => void;
+				readonly canReserve: () => boolean;
+			}> = [];
+			try {
 			if (mayIntercept) {
 				const boundary = await this.heldBoundary();
 				await this.primeHeldExecFilter(boundary, request.signal);
@@ -2214,28 +2228,38 @@ export class LinuxProcessReuseBackend {
 					)
 						return undefined;
 					const childLease = lease.derive({ attachOwner: true });
+					childLeases.push(childLease);
+					const childDemand = new ComputationLease();
 					const since = proof.version();
 					const startedAt = performance.now();
-					const reservation = child.prototype
-						? this.reserveHandoff(child.prototype, actorScope, childLease, publishSignal)
+					let reservation = child.prototype
+						? this.reserveHandoff(child.prototype, actorScope, childLease, publishSignal, childDemand)
 						: undefined;
+					let canReserve = true;
 					return (_durationMs, clock) => {
-						childLease.detachOwner();
 						if (!clock || publishSignal.aborted || replayed.has(pid)) {
+							canReserve = false;
 							this.handoffs.withdraw(reservation?.work);
 							return;
 						}
+						if (!hasNonAtimeWorkspaceMutation(rootWatch, since) && canPublishCompleted && actorScope) {
+							pendingCleanChildren.push({
+								child, childLease, childDemand,
+								getReservation: () => reservation,
+								setReservation: (r) => { reservation = r; },
+								canReserve: () => canReserve,
+							});
+						}
 						const releaseChannelRef = channel?.retain();
-						const childSignal = reservation
-							? AbortSignal.any([publishSignal, reservation.work.signal])
-							: publishSignal;
-						const childDemand = reservation?.work.demand ?? new ComputationLease();
+						const currentChildSignal = () =>
+							reservation ? AbortSignal.any([publishSignal, reservation.work.signal]) : publishSignal;
 						childStage2.push({
 							demand: childDemand,
 							promise: this.schedulePromotablePublication(childDemand, async () => {
 									let handedOff = false;
 									try {
-										await this.yieldPublication(childDemand, childSignal);
+										await this.yieldPublication(childDemand, currentChildSignal());
+										const childSignal = currentChildSignal();
 										if (childSignal.aborted || replayed.has(pid)) return;
 										const snap = await trace.read();
 										const events = snap.byPid.get(pid);
@@ -2276,7 +2300,9 @@ export class LinuxProcessReuseBackend {
 											startedAt,
 											Math.max(startedAt, events.at(-1)!.start + monoToPerf),
 										);
-										if (reservation) this.markDelivered(reservation.work);
+										canReserve = false;
+										const activeReservation = reservation;
+										if (activeReservation) this.markDelivered(activeReservation.work);
 										handedOff = true;
 										await withNativeFacts((_view, hostFacts) =>
 											sealNativeInterval({
@@ -2285,7 +2311,7 @@ export class LinuxProcessReuseBackend {
 												prototype: child.prototype ?? (() => child.resolve()),
 												observation: childObservation, computation: childComputation,
 												exit: { kind: "code", code: exitResult >> 8 },
-												effects, whole: false, lease: childLease, reservation, signal: childSignal,
+												effects, whole: false, lease: childLease, reservation: activeReservation, signal: childSignal,
 												onEvidenceSealed: (depCert, _evidence, transferable) => {
 													if (transferable && depCert.complete) {
 														const sealed = buildSealedChildSummary(
@@ -2297,8 +2323,9 @@ export class LinuxProcessReuseBackend {
 											}),
 										);
 									} catch (error) {
-										if (!childSignal.aborted) this.setError(undefined, `actor_child:${errorMessage(error)}`);
+										if (!currentChildSignal().aborted) this.setError(undefined, `actor_child:${errorMessage(error)}`);
 									} finally {
+										canReserve = false;
 										releaseChannelRef?.();
 										if (!handedOff) this.handoffs.withdraw(reservation?.work);
 									}
@@ -2338,6 +2365,9 @@ export class LinuxProcessReuseBackend {
 				);
 			} else {
 				output = await LinuxHeldExecBoundary.command(() => spawn(false));
+			}
+			} finally {
+				for (const cl of childLeases) cl.detachOwner();
 			}
 			ended = performance.now();
 			const rootInterval = output
@@ -2411,6 +2441,28 @@ export class LinuxProcessReuseBackend {
 				});
 			};
 			if (rootInterval && !request.signal?.aborted && !this.disposal) {
+				for (const item of pendingCleanChildren) {
+					if (!item.canReserve() || publishSignal.aborted) continue;
+					const existing = item.getReservation();
+					if (existing) {
+						this.markDelivered(existing.work);
+					} else {
+						void item.child.resolve().then((resolved) => {
+							if (!resolved || !item.canReserve() || publishSignal.aborted) return;
+							const res = this.reserveHandoff(resolved, actorScope, item.childLease, publishSignal, item.childDemand);
+							if (!res) return;
+							item.setReservation(res);
+							this.markDelivered(res.work);
+						}).catch(() => undefined);
+					}
+				}
+				if (
+					rootInterval.reservation && canAdopt && canPublishCompleted && rootInterval.prototype &&
+					rootInterval.output.captureComplete !== false && rootInterval.output.code !== null &&
+					!rootInterval.output.signal && !hasNonAtimeWorkspaceMutation(rootWatch, rootSince)
+				) {
+					this.markDelivered(rootInterval.reservation.work);
+				}
 				lifetime.defer(channel?.retain());
 				const publication = lifetime.move();
 				void this.schedulePromotablePublication(rootDemand, () =>
@@ -5123,10 +5175,12 @@ export class LinuxProcessReuseBackend {
 					if (available || !installedStat.nlink) return;
 					const after = await stat(executable, { bigint: true }).catch(() => undefined);
 					if (!after || !sameFilesystemIdentity(installedStat, after)) return;
+					const takenAt = Date.now();
 					const { output } = await TimelineInterval.collect(() =>
 						captureFileDigest(executable, Infinity, this.publicationController.signal, false, undefined, after));
 					const digest = `sha256:${output.hash}` as const;
 					if (!sameFilesystemIdentity(installedStat, output.stat)) return;
+					rememberCapture(output, takenAt);
 					return describe(digest);
 				};
 				let verified: ReturnType<typeof resolveImage> | undefined;
@@ -7720,6 +7774,20 @@ async function captureDependencies(
 	const sealedProof: SealedSessionProof | undefined = sealedSegments.length ? sealedSegments : undefined;
 	return finalizeCapturedDependencies(finalTree, taints, incompleteReasons, complete, sourceComplete, { sealedProof });
 	});
+}
+function hasNonAtimeWorkspaceMutation(watch: RootWatchState | undefined, since: bigint | undefined): boolean {
+	if (!watch || watch.domain.closed || watch.proof.reason || since === undefined) return true;
+	const cur = watch.domain.version();
+	if (cur === undefined) return true;
+	if (cur === since) return false;
+	const delta = watch.domain.delta(since);
+	if (!delta) return true;
+	if (!delta.objects.size) return false;
+	const checked = watch.domain.changes(
+		since,
+		[...delta.objects.values()].map(([dev, ino]) => ({ dev, ino, contents: true, atime: false })),
+	);
+	return !checked || checked.objects.size > 0 || checked.unstable.size > 0;
 }
 /** Bind the lookup and its continuity proof to one version of the same watch. */
 function rootValidation(watch: RootWatchState) {

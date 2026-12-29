@@ -2156,3 +2156,47 @@ test("delivered handoffs are visible cross-turn, joinable on boost, and ignored 
 	expect(promotedDuringPublish).toBe(true);
 	if (fgHit.kind === "hit") fgHit.settle?.(true);
 });
+
+test.skipIf(process.platform !== "linux")(
+	"foreground actor child immediately joins and promotes an exited Native sibling parked on background sealing",
+	async () => {
+		const fixture = await createLinuxProcessBenchmark("pi-fg-native-join-", "overlayfs", {}, os.homedir());
+		onTestFinished(async () => fixture.dispose());
+		await writeFile(path.join(fixture.workspace, "seed.txt"), "fg-native-seed\n");
+		const cfg = resolveSpeculativeConfig({
+			processReuse: {
+				replayAcceptedTaints: [
+					"clock",
+					"random",
+					"pid_observation",
+					"descriptor_observation",
+					"confinement_observation",
+				],
+			},
+		});
+		await withSpeculativeConfig(cfg, async () => {
+			await fixture.prepare();
+			const childCmd = `python3 -B -c 'import pathlib; print("FGJOIN:" + pathlib.Path("seed.txt").read_text().strip())'`;
+			await withForegroundPriority(async () => {
+				const out1 = await fixture.backend.observeBindings(
+					{ sessionID: "fg-native", turnID: "t1" },
+					() => fixture.tool.execute("fg-native-1", { command: `${childCmd} && echo ONE` }),
+					() => {},
+				);
+				expect(textOutput(out1)).toContain("FGJOIN:fg-native-seed");
+				// Stay in foreground priority so childStage2 remains parked at yieldPublication while cold resolve completes.
+				await new Promise((r) => setTimeout(r, 150));
+				expect(fixture.backend.metrics().published).toBe(0);
+				const out2 = await fixture.backend.observeBindings(
+					{ sessionID: "fg-native", turnID: "t2" },
+					() => fixture.tool.execute("fg-native-2", { command: `${childCmd} && echo TWO` }),
+					() => {},
+				);
+				expect(textOutput(out2)).toContain("FGJOIN:fg-native-seed");
+			});
+			const m = fixture.backend.actorMetrics();
+			expect(m.hits).toBeGreaterThanOrEqual(1);
+			expect(m.joinedHits).toBeGreaterThanOrEqual(1);
+		});
+	},
+);

@@ -1828,6 +1828,7 @@ function lookupKeys({ key, aliasKey, silentStderrKey }: HandoffKeys) {
 }
 interface ProcessProducer {
 	readonly lease: ComputationLease;
+	readonly demand?: ComputationLease;
 	readonly executablePath: string;
 	readonly commandKey?: string;
 	readonly projectOutputs?: boolean;
@@ -2379,7 +2380,7 @@ export class ProcessHandoffRegistry {
 			isolatedVersion: Boolean(producer.isolatedVersion),
 			scope: snapshotExecutionScope(request.scope),
 			lease: producer.lease,
-			demand: new ComputationLease(),
+			demand: producer.demand ?? new ComputationLease(),
 			settle: () => { active.delete(record); settle(); },
 			startedAt: performance.now(),
 			state: { status: "running" } as HandoffState,
