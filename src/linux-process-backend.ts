@@ -1317,7 +1317,6 @@ interface ProcessReservation {
 	readonly weakKey: Sha256Digest;
 	readonly work: ProcessHandoff;
 	readonly commandKey: string;
-	readonly onStage?: (stage: string) => void;
 }
 interface ReservedProcess extends ObservedProcessResult, ProcessReservation {
 	readonly output: readonly { readonly fd: 1 | 2; readonly data: Buffer }[];
@@ -1434,7 +1433,6 @@ export class LinuxProcessReuseBackend {
 		status: ProcessRouteSnapshot;
 	};
 	private heldExecBoundary?: LinuxHeldExecBoundary;
-	private interceptAllRefs = 0;
 	private nativeRetirement?: Promise<void>;
 	private readonly handoffs: ProcessHandoffRegistry;
 	private readonly publications = new RuntimeLifecycleLane();
@@ -1735,7 +1733,7 @@ export class LinuxProcessReuseBackend {
 			this.refreshingFilter = refresh;
 		}
 		if (storeFilter === undefined) {
-			boundary.updateFilter(true);
+			boundary.updateFilter();
 			return;
 		}
 		const handoffFilter = this.handoffs.completedFilter();
@@ -1744,7 +1742,6 @@ export class LinuxProcessReuseBackend {
 				? [...storeFilter.commands, ...handoffFilter.commands].filter((cmd) => !this.unstableCommands.has(cmd))
 				: undefined;
 		boundary.updateFilter(
-			this.interceptAllRefs > 0,
 			[...storeFilter.executables, ...handoffFilter.executables],
 			commands,
 		);
@@ -2126,18 +2123,6 @@ export class LinuxProcessReuseBackend {
 			};
 			const sealedNativeChildren: Array<{ readonly pid: number; readonly sealed: SealedChildSummary; readonly evidence: DynamicDependencyCertificate }> = [];
 			const fallbackObservations: ExecutionObservation[] = [];
-			let coldInspected = 0;
-			let interceptAllActive = false;
-			let activeBoundary: LinuxHeldExecBoundary | undefined;
-			const syncLocalIntercept = (force = false) => {
-				if (!activeBoundary) return;
-				const need = canAdopt && coldInspected < coldInspectBudget;
-				if (need !== interceptAllActive) {
-					interceptAllActive = need;
-					this.interceptAllRefs += need ? 1 : -1;
-					this.syncHeldExecFilter(activeBoundary);
-				} else if (force) this.syncHeldExecFilter(activeBoundary);
-			};
 			const withNativeFacts = <T>(run: (view: FilesystemReadView, hostFacts: HostFactCache) => Promise<T>) =>
 				withFilesystemReadView(undefined, async (view) => {
 					syncDomainFacts(rootWatch);
@@ -2211,7 +2196,6 @@ export class LinuxProcessReuseBackend {
 			};
 			if (mayIntercept) {
 				const boundary = await this.heldBoundary();
-				activeBoundary = boundary;
 				await this.primeHeldExecFilter(boundary, request.signal);
 				const root = launchImages(invocation.shell, [ready.dispatcher, command[0]!]);
 				const isPublishableOutputEndpoints = (endpoints: readonly string[]): boolean =>
@@ -2321,57 +2305,33 @@ export class LinuxProcessReuseBackend {
 				const runHeldDecision = async (held: HeldExecProcess, preBarrier: boolean): Promise<HeldExecDecision> => {
 					if (root.skip(held.pid)) return { kind: "continue" };
 					let replayedInfo: ReplayedActorChild | undefined;
-					const activeRecord = coldInspected < coldInspectBudget ? record : undefined;
-					if (activeRecord) {
-						coldInspected++;
-						syncLocalIntercept();
-					}
-					let continued = false;
-					try {
-						const decision = await this.decideHeldExec(
-							held, held.scope, activeRecord, channel?.identity, info => { replayedInfo = info; },
-							preBarrier, rootWatch, lease,
-						);
-						if (decision.kind === "continue") {
-							continued = Boolean(decision.observeCompletion);
-							return decision;
-						}
-						return {
-							...decision,
-							adopted: () => {
-								const out = decision.adopted?.();
-								if (replayedInfo) replayed.set(held.pid, replayedInfo);
-								return out;
-							},
-						};
-					} finally {
-						if (activeRecord && !continued) {
-							coldInspected--;
-							syncLocalIntercept();
-						}
-					}
-				};
-				syncLocalIntercept(true);
-				try {
-					output = await boundary.trace(
-						{
-							sourceRoot: options.sourceRoot,
-							scope: snapshotExecutionScope(actorScope),
-							signal: request.signal,
-							descriptors: true,
-							useFilter: true,
-							probe: (held) => runHeldDecision(held, true),
-							decide: (held) => runHeldDecision(held, false),
-						},
-						() => spawn(true),
+					const decision = await this.decideHeldExec(
+						held, held.scope, record, channel?.identity, info => { replayedInfo = info; },
+						preBarrier, rootWatch, lease,
 					);
-				} finally {
-					if (interceptAllActive) {
-						interceptAllActive = false;
-						this.interceptAllRefs--;
-						this.syncHeldExecFilter(boundary);
-					}
-				}
+					if (decision.kind === "continue") return decision;
+					return {
+						...decision,
+						adopted: () => {
+							const out = decision.adopted?.();
+							if (replayedInfo) replayed.set(held.pid, replayedInfo);
+							return out;
+						},
+					};
+				};
+				output = await boundary.trace(
+					{
+						sourceRoot: options.sourceRoot,
+						scope: snapshotExecutionScope(actorScope),
+						signal: request.signal,
+						descriptors: true,
+						useFilter: true,
+						coldLimit: canAdopt ? coldInspectBudget : 0,
+						probe: (held) => runHeldDecision(held, true),
+						decide: (held) => runHeldDecision(held, false),
+					},
+					() => spawn(true),
+				);
 			} else {
 				output = await LinuxHeldExecBoundary.command(() => spawn(false));
 			}
@@ -4640,7 +4600,6 @@ export class LinuxProcessReuseBackend {
 			const sealed = sealProcessCertificate({ ...input, prototype: replay, result });
 			const exact = replay === prototype ? sealed.weakKey : processWeakKey(prototype);
 			if (!this.recordObservedStability(commandKey, prototype, exact, sealed)) return decline();
-			reservation?.onStage?.("handoff_registration");
 			const metric = whole ? "wholeCommandPublished" : "published";
 			const persist = speculativeConfig().processReuse.persistCompletedCertificates;
 			const hasScope = Boolean(reservation ? reservation.work.scope : entry.scope);
@@ -5040,23 +4999,13 @@ export class LinuxProcessReuseBackend {
 			const fast = this.store.inspectAvailabilityFast(executablePath, getCommandKey, signal);
 			available = fast !== undefined
 				? (fast && !isUnstable()) || handoffAvailable()
-				: fastOnly ? true : this.store.inspectAvailability(executablePath, getCommandKey, signal)
-					.then((found) => (found === undefined ? !isUnstable() : (found && !isUnstable()) || handoffAvailable()));
+				: fastOnly ? true : this.store.refreshCertificateIndex(signal).then((loaded) => {
+					const refreshed = loaded ? this.store.inspectAvailabilityFast(executablePath, getCommandKey, signal) : undefined;
+					if (refreshed !== undefined) return (refreshed && !isUnstable()) || handoffAvailable();
+					return this.store.knownFilterFast(signal)?.executables.size === 0 ? handoffAvailable() : !isUnstable();
+				});
 		}
 		return { available, getArgv: () => cachedArgv };
-	}
-	private inspectHeldExecTarget(process: HeldExecProcess, reuseEnabled: boolean) {
-		const sourceRoot = path.resolve(process.sourceRoot);
-		const cwd = readlinkSync(`/proc/${process.pid}/cwd`);
-		if (!pathContains(sourceRoot, cwd)) return { kind: "bypass" as const };
-		const installed = `/proc/${process.pid}/exe`, name = readlinkSync(installed);
-		const { executable, installedStat } = installedImage(name, installed);
-		const projection = new ExecutionPathProjection({ sourceRoot, workspaceRoot: sourceRoot });
-		const executablePath = projection.toLogical(executable);
-		const probe = reuseEnabled
-			? this.probeHeldExecAvailability(process.pid, executablePath, true, false, process.signal)
-			: { available: false as boolean | Promise<boolean>, getArgv: () => undefined };
-		return { kind: "resolved" as const, sourceRoot, cwd, installed, executable, installedStat, projection, executablePath, ...probe };
 	}
 	private decideHeldExec(
 		process: HeldExecProcess,
@@ -5097,27 +5046,30 @@ export class LinuxProcessReuseBackend {
 				this.add(undefined, "misses");
 				return measured({ kind: "continue" });
 			}
-			const target = this.inspectHeldExecTarget(process, reuseEnabled);
-			if (target.kind === "bypass") {
+			const sourceRoot = path.resolve(process.sourceRoot);
+			const cwd = readlinkSync(`/proc/${process.pid}/cwd`);
+			if (!pathContains(sourceRoot, cwd)) {
 				this.setError(undefined, "actor_bypass:cwd_outside_workspace", "bypasses");
 				return measured({ kind: "continue" });
 			}
-			const { sourceRoot, cwd, installed, executable, projection } = target;
-			let { installedStat } = target;
-			const available = typeof target.available === "boolean" ? target.available : await target.available;
+			const installed = `/proc/${process.pid}/exe`;
+			const image = installedImage(readlinkSync(installed), installed);
+			const { executable } = image;
+			let { installedStat } = image;
+			const projection = new ExecutionPathProjection({ sourceRoot, workspaceRoot: sourceRoot });
+			const probe = reuseEnabled
+				? this.probeHeldExecAvailability(process.pid, projection.toLogical(executable), true, false, process.signal)
+				: { available: false as boolean | Promise<boolean>, getArgv: () => undefined };
+			const available = typeof probe.available === "boolean" ? probe.available : await probe.available;
 			if (!available && !record) {
 				this.add(undefined, "misses");
 				return measured({ kind: "continue" });
 			}
 			const descriptorNames = checkReplayableDescriptors(process.pid);
 			installedStat ??= statSync(installed, { bigint: true });
-			const prefetched = { cwd, argv: target.getArgv(), statusText: process.statusText };
+			const prefetched = { cwd, argv: probe.getArgv(), statusText: process.statusText };
 			const snapshot = inspectHeldExecProcessSync(process.pid, executable, true, descriptorNames, prefetched);
 			if (!validProcessContext(snapshot.context)) throw new Error("held process descriptors are not replayable");
-			if (!pathContains(sourceRoot, snapshot.cwd)) {
-				this.setError(undefined, "actor_bypass:cwd_outside_workspace", "bypasses");
-				return measured({ kind: "continue" });
-			}
 			const platformFingerprint = this.resolvedPlatformFingerprint ?? (await this.resolvePlatformFingerprint());
 			const stepContext = controlledSubcomputeChannel(snapshot.environment)?.identity ?? parentSteps;
 			const cachedExe = installedStat.nlink ? cachedCapture(installedStat, executable) : undefined;
@@ -5164,16 +5116,6 @@ export class LinuxProcessReuseBackend {
 					).output;
 			const prototype = describe(digest);
 			const keys = processLookupKeys(prototype);
-			const { weakKeys, commandKey } = keys;
-			if (
-				this.unstableCommands.has(commandKey) ||
-				(!this.handoffs.mayHaveAnyKey(weakKeys, true) &&
-					!this.handoffs.mayHaveCommand(commandKey, prototype.executablePath, true) &&
-					this.store.hasAnyWeakKeyFast(weakKeys, prototype.executablePath, process.signal) === false)
-			) {
-				this.add(undefined, "misses");
-				return continued();
-			}
 			const result = await this.acquireProcess(keys, {
 				projection, scope, signal: process.signal, watch, waiterLease, delivery: "delivered",
 			});

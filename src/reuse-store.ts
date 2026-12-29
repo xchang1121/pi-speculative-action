@@ -1664,42 +1664,12 @@ export class ProvenanceCertificateStore {
 		const index = this.peekCertificateIndexSync();
 		return index && match(index);
 	}
-	hasAnyWeakKeyFast(weakKeys: readonly Sha256Digest[], executablePath: string, signal?: AbortSignal): boolean | undefined {
-		if (!weakKeys.length) return false;
-		return this.available(index => weakKeys.some(k => index.keys.has(`${executablePath}\0${k}`)), signal);
-	}
 	inspectAvailabilityFast(
 		executablePath: string,
 		getCommandKey: () => string | undefined,
 		signal?: AbortSignal,
 	): boolean | undefined {
 		return this.available(index => index.matches(executablePath, getCommandKey), signal);
-	}
-	inspectAvailability(
-		executablePath: string,
-		getCommandKey: () => string | undefined,
-		signal?: AbortSignal,
-	): Promise<boolean | undefined> {
-		return this.queryCertificateIndex<boolean | undefined>(
-			signal,
-			undefined,
-			(db) => {
-				if (!db.prepare("SELECT 1 FROM certificates WHERE executable = ? LIMIT 1").all(executablePath).length) return false;
-				const commandKey = getCommandKey();
-				if (commandKey === undefined) return true;
-				return db
-					.prepare("SELECT json_extract(value, '$.prototype.argvDigest') AS argvDigest FROM certificates WHERE executable = ?")
-					.all(executablePath)
-					.some(
-						(r) =>
-							typeof r.argvDigest !== "string" ||
-							!isSha256Digest(r.argvDigest) ||
-							processCommandKey(executablePath, r.argvDigest) === commandKey,
-					);
-			},
-			(index) => index.matches(executablePath, getCommandKey),
-			false,
-		);
 	}
 	private async loadSharedCertificateIndex(signal?: AbortSignal) {
 		if (signal?.aborted) return undefined;

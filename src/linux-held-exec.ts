@@ -1369,6 +1369,7 @@ export interface HeldObservation {
 	readonly descriptors?: boolean;
 	readonly skipRoot?: boolean;
 	readonly useFilter?: boolean;
+	readonly coldLimit?: number;
 }
 export interface HeldExecAttachment {
 	readonly pid?: number;
@@ -1432,11 +1433,11 @@ export class LinuxHeldExecBoundary {
 		});
 	}
 	/** Publish exact candidate executables and sorted 64-bit command tags via seqlock-guarded shared memory. */
-	updateFilter(interceptAll: boolean, executables?: Iterable<string>, commands?: Iterable<string>): void {
+	updateFilter(executables?: Iterable<string>, commands?: Iterable<string>): void {
 		const fd = this.filterFd;
 		if (fd === undefined) return;
-		// 0 = skip non-matching; 1 = cold-record non-matching (known table complete); 2 = intercept all (table unavailable/overflow).
-		let mode = executables === undefined ? 2 : interceptAll ? 1 : 0;
+		// 0 = known table complete; 2 = intercept all (table unavailable/overflow).
+		let mode = executables === undefined ? 2 : 0;
 		let count = 0;
 		let usedBytes = 0;
 		let commandsComplete = 0;
@@ -1545,7 +1546,7 @@ export class LinuxHeldExecBoundary {
 			);
 			ftruncateSync(filterFd, HELD_FILTER_BYTES);
 			boundary.filterFd = filterFd;
-			boundary.updateFilter(true);
+			boundary.updateFilter();
 			options.signal?.throwIfAborted();
 			return boundary;
 		} catch (error) {
@@ -1648,6 +1649,9 @@ export class LinuxHeldExecBoundary {
 					...(canonicalSourceRoot ? { PI_SPEC_HELD_EXEC_SOURCE_ROOT: canonicalSourceRoot } : {}),
 					...(options.useFilter === true && this.filterFd !== undefined
 						? { PI_SPEC_HELD_EXEC_FILTER: this.filterPath }
+						: {}),
+					...(options.coldLimit && options.coldLimit > 0
+						? { PI_SPEC_HELD_EXEC_COLD_LIMIT: String(options.coldLimit) }
 						: {}),
 				},
 			}),

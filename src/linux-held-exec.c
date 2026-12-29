@@ -2083,7 +2083,7 @@ static const struct held_filter *open_held_filter(const char *path) {
   return mapped == MAP_FAILED ? NULL : (const struct held_filter *)mapped;
 }
 
-/* Classify exec against shared-memory filter: 1 = known hit candidate (or unknown table), 0 = cold-only, -1 = skip. */
+/* Classify exec against shared-memory filter: 1 = known hit candidate (or unknown table), 0 = cold-only. */
 static int filter_classify(const struct held_filter *filter, pid_t pid) {
   static uint8_t local[PI_HELD_FILTER_BYTES - PI_HELD_FILTER_HEADER];
   if (!filter)
@@ -2092,7 +2092,7 @@ static int filter_classify(const struct held_filter *filter, pid_t pid) {
   if ((seq1 & 1u) != 0)
     return 1;
   uint32_t mode = __atomic_load_n(&filter->intercept_all, __ATOMIC_RELAXED);
-  if (mode >= 2u)
+  if (mode != 0u)
     return 1;
   uint32_t count = __atomic_load_n(&filter->count, __ATOMIC_RELAXED);
   uint32_t used = __atomic_load_n(&filter->used_bytes, __ATOMIC_RELAXED);
@@ -2102,7 +2102,7 @@ static int filter_classify(const struct held_filter *filter, pid_t pid) {
     return 1;
   if (count == 0) {
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
-    return __atomic_load_n(&filter->seq, __ATOMIC_RELAXED) == seq1 ? (mode == 0u ? -1 : 0) : 1;
+    return __atomic_load_n(&filter->seq, __ATOMIC_RELAXED) == seq1 ? 0 : 1;
   }
   size_t tags_off = ((size_t)used + 7u) & ~(size_t)7u;
   size_t copy_len = used;
@@ -2139,11 +2139,11 @@ static int filter_classify(const struct held_filter *filter, pid_t pid) {
     seen++;
   }
   if (!exe_found)
-    return seen == count ? (mode == 0u ? -1 : 0) : 1;
+    return seen == count ? 0 : 1;
   if (!cmds_complete)
     return 1;
   if (cmd_count == 0)
-    return mode == 0u ? -1 : 0;
+    return 0;
   uint64_t tag = 0;
   if (!compute_cmdline_tag(pid, exe_buf, (size_t)n, &tag))
     return 1;
@@ -2159,12 +2159,12 @@ static int filter_classify(const struct held_filter *filter, pid_t pid) {
     else
       hi = mid;
   }
-  return mode == 0u ? -1 : 0;
+  return 0;
 }
 
 static int trace(const char *socket_path, const char *token, const char *execution_id, int skip,
                  unsigned skip_code, int descriptors, int skip_root, const char *source_root,
-                 const char *filter_path) {
+                 const char *filter_path, int cold_limit) {
   pid_t barrier = 0;
   sigset_t blocked;
   sigset_t original;
@@ -2183,6 +2183,7 @@ static int trace(const char *socket_path, const char *token, const char *executi
   if (attach_owned(root, flags) < 0)
     return 72;
   const struct held_filter *filter = open_held_filter(filter_path);
+  int cold_remaining = cold_limit > 0 ? cold_limit : 0;
   int status = 0;
   int root_status = -1;
   enum { OBSERVING, RETIRE_REQUESTED, DRAINING } phase = OBSERVING;
@@ -2459,7 +2460,7 @@ static int trace(const char *socket_path, const char *token, const char *executi
             item->stop = TRACE_STOPPED;
           }
           int cls = filter_classify(filter, pid);
-          if (cls < 0)
+          if (cls == 0 && cold_remaining <= 0)
             break;
           if (!process_owned(pid, &credentials)) {
             phase = DRAINING;
@@ -2472,12 +2473,17 @@ static int trace(const char *socket_path, const char *token, const char *executi
           if (cls == 0 && regular_stdio)
             break;
           if (descriptors && has_shared_context_sibling(processes, item)) {
+            if (cls == 0 && pid != root)
+              cold_remaining--;
             item->pending = 1;
             break;
           }
           int probe_mode = descriptors ? (!barrier && !regular_stdio ? 2 : 1) : 0;
-          if (start_decision(item, socket_path, token, execution_id, 0, probe_mode) == 0)
+          if (start_decision(item, socket_path, token, execution_id, 0, probe_mode) == 0) {
+            if (cls == 0 && pid != root)
+              cold_remaining--;
             goto held;
+          }
           break;
         }
       }
@@ -2934,10 +2940,19 @@ int main(int argc, char **argv) {
     char *skip = getenv("PI_SPEC_HELD_EXEC_ROOT");
     char *source_root = getenv("PI_SPEC_HELD_EXEC_SOURCE_ROOT");
     char *filter_path = getenv("PI_SPEC_HELD_EXEC_FILTER");
+    char *cold_limit_env = getenv("PI_SPEC_HELD_EXEC_COLD_LIMIT");
+    int cold_limit = 0;
+    if (cold_limit_env && *cold_limit_env) {
+      char *end = NULL;
+      long parsed = strtol(cold_limit_env, &end, 10);
+      if (end && !*end && parsed > 0)
+        cold_limit = parsed > INT_MAX ? INT_MAX : (int)parsed;
+    }
     if (!probe && (!socket || !token || !id))
       return 64;
     return trace(socket, token, id, probe, probe ? (unsigned)atoi(argv[2]) : 0,
-                 descriptors && !strcmp(descriptors, "1"), !!skip, source_root, filter_path);
+                 descriptors && !strcmp(descriptors, "1"), !!skip, source_root, filter_path,
+                 cold_limit);
   }
   if (argc >= 5 && (!strcmp(argv[1], "--exec") || !strcmp(argv[1], "--exec-closed-input")))
     return execute_stdio(argv[2], argv + 3, !strcmp(argv[1], "--exec-closed-input"));
