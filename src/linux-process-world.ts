@@ -399,7 +399,7 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 									inputs = backend.fileInputs(sourceRoot, context.signal, context.inputs);
 									const work = prepared;
 									return await workspaceSandbox.capture({
-										...workspaceOptions, adoptable, inputs, tracksChanges: true,
+										...workspaceOptions, inputs, tracksChanges: true,
 										cwd: sourceRoot, driver: selected.driver, signal: context.signal,
 										executionMetrics: () => ({ reuse: admission?.metrics() }),
 										validate: () => admission!.validate(),

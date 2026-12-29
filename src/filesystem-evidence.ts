@@ -12,7 +12,6 @@ import {
 	realpathSync,
 	statSync,
 	statfsSync,
-	writeSync,
 	type BigIntStats,
 	type Stats,
 } from "node:fs";
@@ -191,7 +190,7 @@ export class NativeBigIntStats implements BigIntStats {
 	isSocket(): boolean { return (this.mode & 0o170000n) === 0o140000n; }
 }
 /** Advance a component-by-component POSIX path walk across one symlink target without normalizing `..` first. */
-export function expandPosixSymlink(pending: string[], target: string, current: string): string {
+function expandPosixSymlink(pending: string[], target: string, current: string): string {
 	const segments = target.split("/").filter((segment) => segment.length > 0 && segment !== ".");
 	if (segments.length) pending.unshift(...segments);
 	return target.startsWith("/") ? "/" : current;
@@ -374,26 +373,6 @@ export function sealArtifactImage(fd: number, seal = false): boolean {
 	request.writeInt32LE(Number(seal), 4);
 	return nativeFilesystem?.(-14, request) === 1;
 }
-/** Fast-path creation of a kernel-sealed in-memory artifact image directly from an owned RAM buffer. */
-export async function createSealedArtifactImage(bytes: Buffer): Promise<{
-	readonly handle: FilesystemObjectHandle;
-	readonly stat: BigIntStats;
-}> {
-	const fd = await openRawArtifactImageFd();
-	try {
-		for (let offset = 0; offset < bytes.length;) {
-			const written = writeSync(fd, bytes, offset, bytes.length - offset);
-			if (!written) throw new Error("artifact image write made no progress");
-			offset += written;
-		}
-		if (!sealArtifactImage(fd, true)) throw new Error("artifact image sealing failed");
-		const stat = fstatSync(fd, { bigint: true });
-		return { handle: filesystemDescriptorHandle(fd, true), stat };
-	} catch (error) {
-		closeSync(fd);
-		throw error;
-	}
-}
 /** Resolve a proposed destination through its existing ancestors without creating any names. */
 export async function resolveFilesystemDestination(
 	target: string,
@@ -558,58 +537,57 @@ export class FilesystemReadView {
 		const absolute = path.isAbsolute(target) ? target : `${process.cwd()}/${target}`;
 		return this.inBaselineRoot(absolute) ? this.baseline.projectFallbackStat(stat, absolute) : stat;
 	}
-	private resolveBaseline(target: string, follow: boolean): BaselineWalkResult {
+	private assertOpen(): void {
 		if (this.descriptor === "closed") throw new Error("read-only filesystem view is closed");
+	}
+	private resolveBaseline(target: string, follow: boolean): BaselineWalkResult {
+		this.assertOpen();
 		const spec = this.baseline!;
 		if (!this.baselineCleanAtOpen) return { kind: "delegate" };
 		const raw = path.isAbsolute(target) ? target : `${process.cwd()}/${target}`;
 		if (raw.includes("\0")) throw new Error("invalid filesystem pathname");
 		const rootNorm = this.baselineRoot!;
 		if (!this.inBaselineRoot(raw)) return { kind: "delegate" };
-		const rawTail = raw.length === rootNorm.length ? "" : raw.slice(rootNorm.length + 1);
-		const cursor = new PosixPathCursor<undefined>(rawTail, rootNorm);
+		const cursor = new PosixPathCursor<undefined>(raw.length === rootNorm.length ? "" : raw.slice(rootNorm.length + 1), rootNorm);
 		if (raw.length > 1 && (raw.endsWith("/") || raw.endsWith("/.") || raw.endsWith("/.."))) cursor.requireDir = true;
 		const maxDepth = speculativeConfig().filesystem.maxSymlinkDepth;
+		const finish = (resolvedPath: string, rel: string, st: BigIntStats | undefined): BaselineWalkResult =>
+			!st ? { kind: "enoent" } : cursor.requireDir && !st.isDirectory() ? { kind: "enotdir" } : { kind: "entry", rel, resolvedPath, stat: st };
 		for (;;) {
 			const segment = cursor.next();
 			if (segment === undefined) break;
-			if (segment === "..") {
-				cursor.ascend();
+			if (segment === "..") { cursor.ascend(); if (!this.inBaselineRoot(cursor.current)) return { kind: "delegate" }; continue; }
+			if (isBaselineExcludedSegment(segment, spec.excludes)) return { kind: "delegate" };
+			const next = cursor.current === "/" ? `/${segment}` : `${cursor.current}/${segment}`, rel = next.slice(rootNorm.length + 1);
+			const st = spec.statRel(rel);
+			if (!st) return { kind: "enoent" };
+			if (st.isSymbolicLink() && cursor.shouldFollowLeaf(follow)) {
+				const link = spec.readlinkRel(rel);
+				if (link === undefined) return { kind: "delegate" };
+				if (!cursor.follow(link, maxDepth)) return { kind: "eloop" };
 				if (!this.inBaselineRoot(cursor.current)) return { kind: "delegate" };
 				continue;
 			}
-			if (isBaselineExcludedSegment(segment, spec.excludes)) return { kind: "delegate" };
-			const next = cursor.current === "/" ? `/${segment}` : `${cursor.current}/${segment}`;
-			const rel = next.slice(rootNorm.length + 1);
-			const st = spec.statRel(rel);
-			if (!st) return { kind: "enoent" };
-			if (st.isSymbolicLink()) {
-				if (cursor.shouldFollowLeaf(follow)) {
-					const link = spec.readlinkRel(rel);
-					if (link === undefined) return { kind: "delegate" };
-					if (!cursor.follow(link, maxDepth)) return { kind: "eloop" };
-					if (!this.inBaselineRoot(cursor.current)) return { kind: "delegate" };
-					continue;
-				}
-				return { kind: "entry", rel, resolvedPath: next, stat: st };
-			}
-			if (cursor.pending.length > 0) {
-				if (!st.isDirectory()) return { kind: "enotdir" };
-				cursor.enter(next, undefined);
-				continue;
-			}
-			if (cursor.requireDir && !st.isDirectory()) return { kind: "enotdir" };
-			return { kind: "entry", rel, resolvedPath: next, stat: st };
+			if (cursor.pending.length === 0) return finish(next, rel, st);
+			if (!st.isDirectory()) return { kind: "enotdir" };
+			cursor.enter(next, undefined);
 		}
 		if (!this.inBaselineRoot(cursor.current)) return { kind: "delegate" };
 		const rel = cursor.current === rootNorm ? "" : cursor.current.slice(rootNorm.length + 1);
-		const st = spec.statRel(rel);
-		if (!st) return { kind: "enoent" };
-		if (cursor.requireDir && !st.isDirectory()) return { kind: "enotdir" };
-		return { kind: "entry", rel, resolvedPath: cursor.current, stat: st };
+		return finish(cursor.current, rel, spec.statRel(rel));
 	}
-	private throwBaselineWalkError(target: string, kind: "enoent" | "enotdir" | "eloop"): never {
-		throw errnoCodeError(`filesystem lookup failed: ${target}`, kind === "enoent" ? "ENOENT" : kind === "enotdir" ? "ENOTDIR" : "ELOOP");
+	private walkBaseline<T>(
+		target: string,
+		follow: boolean,
+		onEntry: (entry: Extract<BaselineWalkResult, { kind: "entry" }>) => T,
+		onDelegate: () => T,
+		onMissing?: (kind: "enoent" | "enotdir") => T,
+	): T {
+		const walked = this.resolveBaseline(target, follow);
+		if (walked.kind === "entry") return onEntry(walked);
+		if (walked.kind === "delegate") return onDelegate();
+		if (onMissing && walked.kind !== "eloop") return onMissing(walked.kind);
+		throw errnoCodeError(`filesystem lookup failed: ${target}`, walked.kind === "enoent" ? "ENOENT" : walked.kind === "enotdir" ? "ENOTDIR" : "ELOOP");
 	}
 	private resolveNativeTarget(target: string): string {
 		if (typeof this.descriptor !== "number" || !this.reader)
@@ -696,98 +674,62 @@ export class FilesystemReadView {
 		return filesystemDescriptorHandle(descriptor);
 	}
 	async stat(target: string, follow = false): Promise<BigIntStats> {
-		if (this.baseline) {
-			const walked = this.resolveBaseline(target, follow);
-			if (walked.kind === "entry") return walked.stat;
-			if (walked.kind !== "delegate") this.throwBaselineWalkError(target, walked.kind);
-			return this.projectStat(await this.baseline.fallback.stat(target, follow), target);
-		}
-		if (this.ambient)
-			return process.platform === "linux"
-				? (follow ? statSync : lstatSync)(target, { bigint: true })
-				: (follow ? fs.stat : fs.lstat)(target, { bigint: true });
-		const fast = this.fastStatOrPath(target, follow, true);
-		if (fast) return fast.stat!;
-		return this.observe(target, follow, (fd) => fstatSync(fd, { bigint: true }));
+		return (await this.statWithPath(target, follow)).stat;
 	}
-	statWithPathSync(
-		target: string,
-		follow = false,
-	): { readonly stat: BigIntStats; readonly resolvedPath?: string } | undefined {
+	statWithPathSync(target: string, follow = false): { readonly stat: BigIntStats; readonly resolvedPath?: string } | undefined {
 		if (this.baseline) {
-			const walked = this.resolveBaseline(target, follow);
-			if (walked.kind === "entry") return { stat: walked.stat, resolvedPath: walked.resolvedPath };
-			if (walked.kind !== "delegate") this.throwBaselineWalkError(target, walked.kind);
-			const res = this.baseline.fallback.statWithPathSync(target, follow);
-			return res ? { stat: this.projectStat(res.stat, target), resolvedPath: res.resolvedPath } : undefined;
+			return this.walkBaseline(target, follow, ({ stat, resolvedPath }) => ({ stat, resolvedPath }), () => {
+				const res = this.baseline!.fallback.statWithPathSync(target, follow);
+				return res ? { stat: this.projectStat(res.stat, target), resolvedPath: res.resolvedPath } : undefined;
+			});
 		}
-		if (this.ambient) {
-			if (process.platform !== "linux") return undefined;
-			return { stat: (follow ? statSync : lstatSync)(target, { bigint: true }) };
-		}
+		if (this.ambient) return process.platform === "linux" ? { stat: (follow ? statSync : lstatSync)(target, { bigint: true }) } : undefined;
 		const fast = this.fastStatOrPath(target, follow, true);
-		if (!fast || !fast.resolved) return undefined;
-		return {
-			stat: fast.stat!,
-			resolvedPath: fast.resolved.endsWith(" (deleted)") ? undefined : fast.resolved,
-		};
+		return fast?.resolved ? { stat: fast.stat!, resolvedPath: fast.resolved.endsWith(" (deleted)") ? undefined : fast.resolved } : undefined;
 	}
 	statIfExistsSync(target: string, follow = false): { readonly stat?: BigIntStats } | undefined {
 		if (this.baseline) {
-			const walked = this.resolveBaseline(target, follow);
-			if (walked.kind === "entry") return { stat: walked.stat };
-			if (walked.kind === "enoent") return {};
-			if (walked.kind !== "delegate") this.throwBaselineWalkError(target, walked.kind);
-			const res = this.baseline.fallback.statIfExistsSync(target, follow);
-			return res ? (res.stat ? { stat: this.projectStat(res.stat, target) } : {}) : undefined;
+			return this.walkBaseline(
+				target, follow, ({ stat }) => ({ stat }),
+				() => {
+					const res = this.baseline!.fallback.statIfExistsSync(target, follow);
+					return res ? (res.stat ? { stat: this.projectStat(res.stat, target) } : {}) : undefined;
+				},
+				(kind) => { if (kind === "enoent") return {}; throw errnoCodeError(`filesystem lookup failed: ${target}`, "ENOTDIR"); },
+			);
 		}
 		if (this.ambient) {
 			if (process.platform !== "linux") return undefined;
-			try {
-				return { stat: (follow ? statSync : lstatSync)(target, { bigint: true }) };
-			} catch (error) {
-				if ((error as NodeJS.ErrnoException | undefined)?.code === "ENOENT") return {};
-				throw error;
-			}
+			try { return { stat: (follow ? statSync : lstatSync)(target, { bigint: true }) }; }
+			catch (error) { if ((error as NodeJS.ErrnoException | undefined)?.code === "ENOENT") return {}; throw error; }
 		}
 		const fast = this.fastStatOrPath(target, follow, true, "enoent");
-		if (!fast) return undefined;
-		return fast.missing ? {} : { stat: fast.stat! };
+		return fast ? (fast.missing ? {} : { stat: fast.stat! }) : undefined;
 	}
 	realpathOrSelfSync(target: string): string | undefined {
-		if (this.baseline) {
-			const walked = this.resolveBaseline(target, true);
-			if (walked.kind === "entry") return walked.resolvedPath;
-			if (walked.kind === "enoent" || walked.kind === "enotdir") return target;
-			if (walked.kind === "eloop") this.throwBaselineWalkError(target, walked.kind);
-			return this.baseline.fallback.realpathOrSelfSync(target);
-		}
+		if (this.baseline)
+			return this.walkBaseline(target, true, ({ resolvedPath }) => resolvedPath, () => this.baseline!.fallback.realpathOrSelfSync(target), () => target);
 		if (this.ambient) return undefined;
 		const fast = this.fastStatOrPath(target, true, false, "missing");
-		if (!fast) return undefined;
-		return fast.missing ? target : fast.resolved!;
+		return fast ? (fast.missing ? target : fast.resolved!) : undefined;
 	}
 	readlinkSync(target: string): string | undefined {
 		if (this.baseline) {
-			const walked = this.resolveBaseline(target, false);
-			if (walked.kind === "entry") {
-				if (!walked.stat.isSymbolicLink()) throw errnoCodeError(`readlink failed: ${target}`, "EINVAL");
-				return this.baseline.readlinkRel(walked.rel);
-			}
-			if (walked.kind !== "delegate") this.throwBaselineWalkError(target, walked.kind);
-			return this.baseline.fallback.readlinkSync(target);
+			return this.walkBaseline(
+				target, false,
+				({ rel, stat }) => { if (!stat.isSymbolicLink()) throw errnoCodeError(`readlink failed: ${target}`, "EINVAL"); return this.baseline!.readlinkRel(rel); },
+				() => this.baseline!.fallback.readlinkSync(target),
+			);
 		}
 		return this.ambient && process.platform === "linux" ? readlinkSync(target) : undefined;
 	}
 	directoryEntriesSync(target: string): readonly (FilesystemTypeEvidence & { readonly name: string })[] | undefined {
 		if (!this.baseline) return undefined;
-		const walked = this.resolveBaseline(target, true);
-		if (walked.kind === "entry") {
-			if (!walked.stat.isDirectory()) throw errnoCodeError(`readdir failed: ${target}`, "ENOTDIR");
-			return this.baseline.readdirRel(walked.rel);
-		}
-		if (walked.kind !== "delegate") this.throwBaselineWalkError(target, walked.kind);
-		return undefined;
+		return this.walkBaseline(
+			target, true,
+			({ rel, stat }) => { if (!stat.isDirectory()) throw errnoCodeError(`readdir failed: ${target}`, "ENOTDIR"); return this.baseline!.readdirRel(rel); },
+			() => undefined,
+		);
 	}
 	async readBaselineFile(
 		target: string,
@@ -798,9 +740,8 @@ export class FilesystemReadView {
 		signal?: AbortSignal,
 	): Promise<StableFilesystemCapture | undefined> {
 		if (!this.baseline?.readFileRel) return undefined;
-		const walked = this.resolveBaseline(target, !verifyPath);
-		if (walked.kind === "delegate") return undefined;
-		if (walked.kind !== "entry") this.throwBaselineWalkError(target, walked.kind);
+		const walked = this.walkBaseline(target, !verifyPath, (entry) => entry, () => undefined);
+		if (!walked) return undefined;
 		const st = walked.stat;
 		if (!st.isFile()) throw new Error("not_regular_file");
 		if (observedStat && !sameFilesystemIdentity(observedStat, st))
@@ -844,23 +785,16 @@ export class FilesystemReadView {
 		}));
 	}
 	async realpath(target: string): Promise<string> {
-		if (this.baseline) {
-			const walked = this.resolveBaseline(target, true);
-			if (walked.kind === "entry") return walked.resolvedPath;
-			if (walked.kind !== "delegate") this.throwBaselineWalkError(target, walked.kind);
-			return this.baseline.fallback.realpath(target);
-		}
+		if (this.baseline) return this.walkBaseline<string | Promise<string>>(target, true, ({ resolvedPath }) => resolvedPath, () => this.baseline!.fallback.realpath(target));
 		if (this.ambient) return process.platform === "linux" ? realpathSync(target) : fs.realpath(target);
 		const fast = this.fastStatOrPath(target, true, false);
-		if (fast?.resolved) return fast.resolved;
-		return this.observe(target, true, (_fd, resolved) => resolved);
+		return fast?.resolved ?? this.observe(target, true, (_fd, resolved) => resolved);
 	}
 	async readlink(target: string): Promise<string> {
-		if (this.baseline) {
-			const sync = this.readlinkSync(target);
-			return sync !== undefined ? sync : this.baseline.fallback.readlink(target);
-		}
-		if (this.ambient) return process.platform === "linux" ? readlinkSync(target) : fs.readlink(target);
+		const sync = this.readlinkSync(target);
+		if (sync !== undefined) return sync;
+		if (this.baseline) return this.baseline.fallback.readlink(target);
+		if (this.ambient) return fs.readlink(target);
 		return this.observe(target, false, (fd) => {
 			for (
 				let capacity = Math.min(

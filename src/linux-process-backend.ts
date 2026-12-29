@@ -65,6 +65,7 @@ import {
 	FilesystemReadView,
 	hashExecutableFile,
 	mapFilesystem,
+	PosixPathCursor,
 	rememberCapture,
 	settledFilesystemStat,
 	withFilesystemReadView,
@@ -259,7 +260,6 @@ import {
 	workspaceStructureSnapshot,
 	captureWorkspaceStructureEntry,
 	ExecutionPathProjection,
-	PosixPathCursor,
 	projectFileMutation,
 	removeOwnedTree,
 	sandboxWorkspaceChanges,
@@ -550,10 +550,8 @@ interface ProcessArguments extends Omit<ProcessLaunchOptions, "outputRoute"> {
 	readonly args: readonly string[];
 	readonly cwd: string;
 	readonly environment: Readonly<Record<string, string>>;
-	readonly invocation?: readonly [path: string, comm: string];
 	readonly imageSource?: string;
 	readonly executableDigest?: Sha256Digest;
-	readonly streams?: true; // inherited pipes the launcher holds and settles
 }
 interface DispatcherResponse {
 	readonly held?: HeldExecDecision;
@@ -635,7 +633,7 @@ function mergeObservedAccess(
 	target.set(name, access);
 }
 interface IndexedPathWrite { readonly at: number; endAt: number; readonly pid: number | undefined; }
-interface IndexedWsWrite extends IndexedPathWrite { readonly record: WorkspaceWriteRecord & { readonly at: number }; }
+interface IndexedWsWrite { endAt: number; readonly pid: number | undefined; readonly record: WorkspaceWriteRecord & { readonly at: number }; }
 interface IndexedWriterRecord {
 	readonly writer: SessionWriter;
 	ingested: number;
@@ -656,7 +654,7 @@ class SessionWriteIndex {
 	readonly writers = new Set<SessionWriter>();
 	private readonly records = new Map<SessionWriter, IndexedWriterRecord>();
 	private readonly closedAt = new WeakMap<TracedWrite, number>();
-	private readonly byRawOpen = new WeakMap<TracedWrite, IndexedPathWrite[]>();
+	private readonly byRawOpen = new WeakMap<TracedWrite, { endAt: number }[]>();
 	private readonly wsOperand: (name: string) => string | undefined;
 	constructor(workspace: SandboxWorkspaceContext) {
 		this.wsOperand = workspaceOperand([workspace.sandboxRoot, workspace.sourceRoot]);
@@ -712,8 +710,8 @@ class SessionWriteIndex {
 		for (let i = rec.ingested; i < writes.length; i++) {
 			const write = writes[i]!;
 			const endAt = write.opened ? (this.closedAt.get(write) ?? Infinity) : Math.max(write.at, write.endAt ?? write.at);
-			let openEntries: IndexedPathWrite[] | undefined;
-			const trackOpen = (e: IndexedPathWrite) => { if (write.opened) (openEntries ??= []).push(e); };
+			let openEntries: { endAt: number }[] | undefined;
+			const trackOpen = (e: { endAt: number }) => { if (write.opened) (openEntries ??= []).push(e); };
 			if (!write.paths) {
 				rec.hasUntracked = true;
 				const entry: IndexedPathWrite = { at: write.at, endAt, pid: write.pid };
@@ -737,7 +735,7 @@ class SessionWriteIndex {
 				}
 				if (operands.length) {
 					const wsEntry: IndexedWsWrite = {
-						at: write.at, endAt, pid: write.pid,
+						endAt, pid: write.pid,
 						record: { at: write.at, operands, ...(write.naming ? { naming: write.naming } : {}), ...(write.naming && sawExternal ? { externalPeer: true as const } : {}) },
 					};
 					rec.wsWrites.push(wsEntry); trackOpen(wsEntry);
@@ -799,7 +797,7 @@ class SessionWriteIndex {
 			const sameOwner = rec.writer.owner === owner;
 			for (let i = 0; i < rec.wsWrites.length; i++) {
 				const e = rec.wsWrites[i]!;
-				if (!(sameOwner && ownedPids.has(e.pid!)) && e.at <= untilBound && e.endAt >= fromBound) out.push(e.record);
+				if (!(sameOwner && ownedPids.has(e.pid!)) && e.record.at <= untilBound && e.endAt >= fromBound) out.push(e.record);
 			}
 		}
 		return out;
@@ -1122,11 +1120,6 @@ interface SealedSessionProof {
 	readonly segments: readonly SealedProofSegment[];
 	readonly residualTree?: EvidenceNode;
 }
-const makeSealedSegment = (
-	proof: ReturnType<typeof executionDomainProof>,
-	validate: () => boolean,
-	tree: EvidenceNode,
-): SealedProofSegment => ({ proof, validate, tree });
 type ProcessComputation = ReturnType<typeof processComputation>;
 function mountsChanged(session: ProcessComputation): boolean {
 	const changed = changedMountPoints(session.sourceMounts, readFileSync("/proc/self/mountinfo", "utf8"));
@@ -1167,7 +1160,6 @@ function processInputView(session: ActiveSession, trace: TraceTail) {
 }
 /** Session-level private overlay interval reference: replaces per-child directory-walk pre-snapshots. */
 interface PrivateInterval {
-	readonly startedAt: number;
 	readonly until?: number;
 	readonly owned: readonly SessionWriter[];
 }
@@ -1188,20 +1180,16 @@ interface PrivateExitSnapshot {
 	readonly hasForeignExternal: boolean;
 	readonly foreignPrivateWrites?: "unsafe" | ((target: string) => boolean);
 }
-function inspectUpperEntry(upperDir: string, relative: string): { readonly kind: PrivateUpperEntryKind; readonly children?: string[] } | undefined {
+function inspectUpperEntry(upperDir: string, relative: string): PrivateUpperEntryKind | undefined {
 	const full = path.join(upperDir, relative);
 	let st: BigIntStats;
 	try { st = lstatSync(full, { bigint: true }); }
-	catch (error) { return missing(error) || hasErrorCode(error, "ENOTDIR") ? undefined : { kind: "other" }; }
-	if (isWhiteoutStat(st)) return { kind: "whiteout" };
-	if (st.isFile()) return { kind: "file" };
-	if (!st.isDirectory()) return { kind: "other" };
-	try {
-		const children = readdirSync(full);
-		return { kind: children.length ? "dir_nonempty" : "dir_empty", children };
-	} catch {
-		return { kind: "dir_nonempty" };
-	}
+	catch (error) { return missing(error) || hasErrorCode(error, "ENOTDIR") ? undefined : "other"; }
+	if (isWhiteoutStat(st)) return "whiteout";
+	if (st.isFile()) return "file";
+	if (!st.isDirectory()) return "other";
+	try { return readdirSync(full).length ? "dir_nonempty" : "dir_empty"; }
+	catch { return "dir_nonempty"; }
 }
 function isPrivateShadowedInSnapshot(
 	session: Pick<ActiveSession, "mounts" | "privateUpper">,
@@ -1336,7 +1324,7 @@ async function snapshotPrivateExit(
 				const key = `${upperDir}\0${rel}`;
 				let hit = cache.get(key);
 				if (hit === undefined) {
-					hit = inspectUpperEntry(upperDir, rel)?.kind ?? null;
+					hit = inspectUpperEntry(upperDir, rel) ?? null;
 					cache.set(key, hit);
 				}
 				return hit ?? undefined;
@@ -1350,7 +1338,7 @@ async function snapshotPrivateExit(
 				for (let rel = loc.relative; rel && rel !== "."; rel = path.dirname(rel)) {
 					const key = `${loc.upperDir}\0${rel}`;
 					if (cache.has(key)) break;
-					cache.set(key, inspectUpperEntry(loc.upperDir, rel)?.kind ?? null);
+					cache.set(key, inspectUpperEntry(loc.upperDir, rel) ?? null);
 				}
 			};
 			for (const part of observations) {
@@ -2112,7 +2100,7 @@ export class LinuxProcessReuseBackend {
 			if (
 				!this.disposal &&
 				process.platform === "linux" &&
-				(this.hasReusableWork || (await this.store.mayHaveCertificates(undefined, signal)) || this.hasReusableWork)
+				(this.hasReusableWork || (await this.store.mayHaveCertificates(undefined, signal)))
 			) {
 				const ready = await waitForCompletion(this.heldBoundary(), signal);
 				if (ready.status === "completed") boundary = ready.value;
@@ -2422,7 +2410,10 @@ export class LinuxProcessReuseBackend {
 				const terminal = events?.at(-1);
 				return terminal?.name === "terminated" && terminal.result !== undefined ? terminal.result : undefined;
 			};
-			const resolvedPlatform = () => prototype?.platformFingerprint ?? this.resolvePlatformFingerprint();
+			const makeNativeObserveSpec = (
+				spec: Omit<Parameters<typeof observeExecutionInterval>[1], "platformFingerprint" | "controlledSocket">,
+				platformFingerprint: string,
+			) => ({ ...spec, platformFingerprint, controlledSocket: channel });
 			const spawn = (held: boolean) => {
 				started = true;
 				return runSpawn([ready.dispatcher, "--output-channel=3", ...command], {
@@ -2433,14 +2424,7 @@ export class LinuxProcessReuseBackend {
 				});
 			};
 			const childLeases: ComputationLease[] = [];
-			const pendingCleanChildren: Array<{
-				readonly child: Parameters<ActorImageRecorder>[0];
-				readonly childLease: ComputationLease;
-				readonly childDemand: ComputationLease;
-				readonly getReservation: () => ProcessReservation | undefined;
-				readonly setReservation: (r: ProcessReservation) => void;
-				readonly canReserve: () => boolean;
-			}> = [];
+			const promoteCleanChildren: (() => void)[] = [];
 			try {
 			if (mayIntercept) {
 				const boundary = await this.heldBoundary();
@@ -2471,11 +2455,16 @@ export class LinuxProcessReuseBackend {
 							return;
 						}
 						if (!hasNonAtimeWorkspaceMutation(rootWatch, since) && canPublishCompleted && actorScope) {
-							pendingCleanChildren.push({
-								child, childLease, childDemand,
-								getReservation: () => reservation,
-								setReservation: (r) => { reservation = r; },
-								canReserve: () => canReserve,
+							promoteCleanChildren.push(() => {
+								if (!canReserve || publishSignal.aborted) return;
+								if (reservation) { this.markDelivered(reservation.work); return; }
+								void child.resolve().then((resolved) => {
+									if (!resolved || !canReserve || publishSignal.aborted) return;
+									const res = this.reserveHandoff(resolved, actorScope, childLease, publishSignal, childDemand);
+									if (!res) return;
+									reservation = res;
+									this.markDelivered(res.work);
+								}).catch(() => undefined);
 							});
 						}
 						const releaseChannelRef = channel?.retain();
@@ -2497,16 +2486,14 @@ export class LinuxProcessReuseBackend {
 										if (start < 0 || (exitResult & 127) !== 0 || events.slice(0, start).some((e) => e.name === "terminated"))
 											return;
 										const endpoints = image.context.outputEndpoints;
-										const platformFingerprint = await resolvedPlatform();
+										const platformFingerprint = prototype?.platformFingerprint ?? (await this.resolvePlatformFingerprint());
 										await withNativeFacts(async (view, hostFacts) => {
 											const observed = await observeExecutionInterval(
 												snap,
-												{
-													image: image.executable, cwd: image.cwd, execution: { pid, start },
-													outputEndpoints: endpoints, outputFlags: image.outputFlags ?? [0, 0],
-													captureOutput: true, platformFingerprint, scheduling: image.context.scheduling,
-													controlledSocket: channel, signal: childSignal,
-												},
+												makeNativeObserveSpec(
+													{ image: image.executable, cwd: image.cwd, execution: { pid, start }, outputEndpoints: endpoints, outputFlags: image.outputFlags ?? [0, 0], captureOutput: true, scheduling: image.context.scheduling, signal: childSignal },
+													platformFingerprint,
+												),
 												{ ...makeObserveEnv(view), requireEphemeralWrites: true },
 											);
 											if (observed.unsealedWrites || !observed.observation) {
@@ -2613,7 +2600,7 @@ export class LinuxProcessReuseBackend {
 					try { await Promise.allSettled(childStage2.map((c) => c.promise)); }
 					finally { for (const stop of releaseChildWaits) stop(); }
 				}
-				const platformFingerprint = await resolvedPlatform();
+				const platformFingerprint = prototype?.platformFingerprint ?? (await this.resolvePlatformFingerprint());
 				const snapshotTrace = await trace.read();
 				await withNativeFacts(async (view, hostFacts) => {
 					try {
@@ -2622,12 +2609,10 @@ export class LinuxProcessReuseBackend {
 							const rootSealedChildren = buildSealedChildren(sealedNativeChildren, rootCaptureOutput, rootInterval.outputEndpoints);
 							const wholeObserved = await observeExecutionInterval(
 								snapshotTrace,
-								{
-									image: rootInterval.shell, cwd: rootInterval.cwd, outputEndpoints: rootInterval.outputEndpoints,
-									captureOutput: rootCaptureOutput,
-									hostOutput: { output: rootInterval.output.output }, platformFingerprint, scheduling: rootInterval.scheduling,
-									controlledSocket: channel, signal: publishSignal,
-								},
+								makeNativeObserveSpec(
+									{ image: rootInterval.shell, cwd: rootInterval.cwd, outputEndpoints: rootInterval.outputEndpoints, captureOutput: rootCaptureOutput, hostOutput: { output: rootInterval.output.output }, scheduling: rootInterval.scheduling, signal: publishSignal },
+									platformFingerprint,
+								),
 								rootSealedChildren ? { ...makeObserveEnv(view), observeOptions: { sealedChildren: rootSealedChildren } } : makeObserveEnv(view),
 							);
 							const observation = wholeObserved.observation!;
@@ -2667,21 +2652,7 @@ export class LinuxProcessReuseBackend {
 				});
 			};
 			if (rootInterval && !request.signal?.aborted && !this.disposal) {
-				for (const item of pendingCleanChildren) {
-					if (!item.canReserve() || publishSignal.aborted) continue;
-					const existing = item.getReservation();
-					if (existing) {
-						this.markDelivered(existing.work);
-					} else {
-						void item.child.resolve().then((resolved) => {
-							if (!resolved || !item.canReserve() || publishSignal.aborted) return;
-							const res = this.reserveHandoff(resolved, actorScope, item.childLease, publishSignal, item.childDemand);
-							if (!res) return;
-							item.setReservation(res);
-							this.markDelivered(res.work);
-						}).catch(() => undefined);
-					}
-				}
+				for (const promote of promoteCleanChildren) promote();
 				if (
 					rootInterval.reservation && canAdopt && canPublishCompleted && rootInterval.prototype &&
 					rootInterval.output.captureComplete !== false && rootInterval.output.code !== null &&
@@ -3860,7 +3831,6 @@ export class LinuxProcessReuseBackend {
 					let releaseRunning: (() => void) | undefined;
 					let activeProbe: Promise<boolean> | undefined;
 					let stage = "capture";
-					let dependencyCertificate: DynamicDependencyCertificate | undefined;
 					let writer: SessionWriter | undefined;
 					let exitTrace: TraceTail | undefined;
 					let observedSubtree: ExecutionSubtreeSelection | undefined;
@@ -3873,8 +3843,6 @@ export class LinuxProcessReuseBackend {
 							scope: session.task.scope,
 							workspace: session.workspace.sandboxRoot,
 							executable: observedPrototype.executablePath,
-							complete: dependencyCertificate?.complete,
-							taints: dependencyCertificate?.taints,
 						})}`;
 					try {
 						const runHostSince = domain ? session.rootWatch.proof.version() : session.sealing.hostSince;
@@ -4616,11 +4584,7 @@ export class LinuxProcessReuseBackend {
 									const { before, effects } = delta;
 									stage = "dependencies";
 									sealSignal.throwIfAborted();
-									const privateInterval: PrivateInterval = {
-										startedAt: own.startedAt,
-										until: own.endedAt,
-										owned: ownedWriters,
-									};
+									const privateInterval: PrivateInterval = { until: own.endedAt, owned: ownedWriters };
 									const external = await privateCommits(
 										session,
 										session.sealing.privateSince ?? own.startedAt,
@@ -4667,7 +4631,7 @@ export class LinuxProcessReuseBackend {
 														external,
 														privateExit,
 														resolvedTargets: delta.resolvedTargets,
-														continuity: { hostSince: runHostSince, privateUntil: own.endedAt },
+														continuity: { hostSince: runHostSince },
 													},
 													observations: observed,
 													runs: childRuns,
@@ -4975,7 +4939,7 @@ export class LinuxProcessReuseBackend {
 			try {
 				for (const channel of usedChannels) await channel.validate();
 				const privateExit = await snapshotPrivateExit(session, observations, effects, external, {
-					startedAt: session.sealing.privateSince ?? 0, until: Date.now(), owned: session.task.ownWriters,
+					until: Date.now(), owned: session.task.ownWriters,
 				}, true);
 				const evidence = await captureDependencies(
 					{
@@ -5381,6 +5345,21 @@ export class LinuxProcessReuseBackend {
 			let identity: ExecPrototype | undefined;
 			const describe = (digest: Sha256Digest) =>
 				identity ??= bufferedProcessPrototype(snapshot, projection, digest, platformFingerprint, stepContext);
+			const captureVerifiedExeDigest = async (
+				sourcePath: string,
+				expectedStat: BigIntStats,
+				signal: AbortSignal | undefined,
+				priority: boolean,
+			): Promise<Sha256Digest | undefined> => {
+				const takenAt = Date.now();
+				const { output } = await TimelineInterval.collect(() => {
+					const run = () => captureFileDigest(sourcePath, Infinity, signal, false, undefined, expectedStat);
+					return priority ? withPriorityIO(run) : run();
+				});
+				if (!sameFilesystemIdentity(installedStat, output.stat)) return priority ? `sha256:${output.hash}` : undefined;
+				if (installedStat.nlink) rememberCapture(output, takenAt);
+				return `sha256:${output.hash}`;
+			};
 			const continued = () => {
 				const configuration = currentSpeculativeConfiguration();
 				const resolveImage = async () => {
@@ -5390,13 +5369,8 @@ export class LinuxProcessReuseBackend {
 					if (available || !installedStat.nlink) return;
 					const after = await stat(executable, { bigint: true }).catch(() => undefined);
 					if (!after || !sameFilesystemIdentity(installedStat, after)) return;
-					const takenAt = Date.now();
-					const { output } = await TimelineInterval.collect(() =>
-						captureFileDigest(executable, Infinity, this.publicationController.signal, false, undefined, after));
-					const digest = `sha256:${output.hash}` as const;
-					if (!sameFilesystemIdentity(installedStat, output.stat)) return;
-					rememberCapture(output, takenAt);
-					return describe(digest);
+					const digest = await captureVerifiedExeDigest(executable, after, this.publicationController.signal, false);
+					return digest ? describe(digest) : undefined;
 				};
 				let verified: ReturnType<typeof resolveImage> | undefined;
 				const resolve = () => verified ??= resolveImage();
@@ -5408,19 +5382,9 @@ export class LinuxProcessReuseBackend {
 				this.add(undefined, "misses");
 				return continued();
 			}
-			const digest: `sha256:${string}` = cachedExe
+			const digest: Sha256Digest = cachedExe
 				? `sha256:${cachedExe.hash}`
-				: (
-						await TimelineInterval.collect(async () => {
-							const takenAt = Date.now();
-							const captured = await withPriorityIO(() =>
-								captureFileDigest(installed, Infinity, process.signal, false, undefined, installedStat),
-							);
-							if (installedStat.nlink && sameFilesystemIdentity(installedStat, captured.stat))
-								rememberCapture(captured, takenAt);
-							return `sha256:${captured.hash}` as const;
-						})
-					).output;
+				: (await captureVerifiedExeDigest(installed, installedStat, process.signal, true))!;
 			const prototype = describe(digest);
 			const keys = processLookupKeys(prototype);
 			const result = await this.acquireProcess(keys, {
@@ -6008,7 +5972,6 @@ type DependencyCaptureEnv =
 			readonly resolvedTargets?: ReadonlyMap<string, WorkspaceResolvedTarget>;
 			readonly continuity: {
 				readonly hostSince: bigint | undefined;
-				readonly privateUntil?: number;
 				readonly sessionSeal?: boolean;
 			};
 	  }
@@ -6237,83 +6200,75 @@ export class HostFactCache {
 		this.canShare = canShare;
 		this.fileFacts = backing?.fileFacts ?? new Map();
 		this.resolvedFileFacts = backing?.resolvedFileFacts ?? new Map();
-		this.entry = sharedWalk((target: string) => {
-			if (canShare(target)) {
-				const existing = backing!.paths.get(target);
-				if (existing?.resolvedEntry) return Promise.resolve(existing.resolvedEntry);
-				if (existing?.entry && existing.entryVersion === ver) return existing.entry;
-				const slot = this.canWriteShared(target) ? (existing ?? ensureDomainPathFacts(backing!, target)) : undefined;
-				const pending = captureFilesystemEntry(target, undefined, view).then(
-					(result) => {
-						if (slot && this.canWriteShared(target, slot) && slot.entry === pending) {
-							slot.resolvedEntry = result;
-							const key = fileObjectKey(result.info);
-							let rec = backing!.entryInodes.get(key);
-							if (!rec) backing!.entryInodes.set(key, (rec = { dev: result.info.dev, ino: result.info.ino, isDir: result.info.isDirectory(), paths: new Set() }));
-							rec.paths.add(target);
-						}
-						return result;
-					},
-					(error) => {
-						if (slot && backing!.paths.get(target) === slot && slot.entry === pending) { slot.entry = undefined; slot.entryVersion = undefined; }
-						throw error;
-					},
-				);
-				if (slot) { slot.entry = pending; slot.entryVersion = ver; }
-				return pending;
+		const shareDomainFact = <T>(
+			target: string,
+			pendingKey: "entry" | "chain",
+			versionKey: "entryVersion" | "chainVersion",
+			readResolved: (slot: DomainPathFacts) => T | undefined,
+			compute: () => Promise<T>,
+			onResolved: (slot: DomainPathFacts, value: T) => boolean,
+		): Promise<T> => {
+			if (!canShare(target)) return compute();
+			const existing = backing!.paths.get(target);
+			const ready = existing && readResolved(existing);
+			if (ready !== undefined) return Promise.resolve(ready);
+			if (existing?.[pendingKey] && existing[versionKey] === ver) return existing[pendingKey] as Promise<T>;
+			const slot = this.canWriteShared(target) ? (existing ?? ensureDomainPathFacts(backing!, target)) : undefined;
+			const clearPending = (wrapped: Promise<T>) => {
+				if (slot && backing!.paths.get(target) === slot && slot[pendingKey] === wrapped) {
+					slot[pendingKey] = undefined;
+					slot[versionKey] = undefined;
+				}
+			};
+			const wrapped = compute().then(
+				(res) => {
+					if (!slot || !this.canWriteShared(target, slot) || slot[pendingKey] !== wrapped || !onResolved(slot, res))
+						clearPending(wrapped);
+					return res;
+				},
+				(err) => { clearPending(wrapped); throw err; },
+			);
+			if (slot) {
+				(slot as Record<"entry" | "chain", Promise<unknown> | undefined>)[pendingKey] = wrapped;
+				slot[versionKey] = ver;
 			}
-			return captureFilesystemEntry(target, undefined, view);
-		});
+			return wrapped;
+		};
+		this.entry = sharedWalk((target: string) =>
+			shareDomainFact(
+				target, "entry", "entryVersion", (s) => s.resolvedEntry,
+				() => captureFilesystemEntry(target, undefined, view),
+				(slot, result) => {
+					slot.resolvedEntry = result;
+					const key = fileObjectKey(result.info);
+					let rec = backing!.entryInodes.get(key);
+					if (!rec) backing!.entryInodes.set(key, (rec = { dev: result.info.dev, ino: result.info.ino, isDir: result.info.isDirectory(), paths: new Set() }));
+					rec.paths.add(target);
+					return true;
+				},
+			),
+		);
 		const walkChain = sharedWalk(
 			async ([target, ancestor]: readonly [string, boolean]): Promise<QualifiedHostInput | undefined> => {
 				if (isVolatileObservedPath(target, volatilePaths, managedPaths, ancestor)) return;
-				const shareable = canShare(target);
-				let slot: DomainPathFacts | undefined;
-				if (shareable) {
-					const existing = backing!.paths.get(target);
-					if (existing?.resolvedChain) {
-						this.recordCapturedChain(path.resolve(target), { kind: "object", chain: existing.resolvedChain.chain });
-						return existing.resolvedChain;
-					}
-					if (existing?.chain && existing.chainVersion === ver) {
-						const qualified = await existing.chain;
-						if (qualified) this.recordCapturedChain(path.resolve(target), { kind: "object", chain: qualified.chain });
-						return qualified;
-					}
-					slot = this.canWriteShared(target) ? (existing ?? ensureDomainPathFacts(backing!, target)) : undefined;
-				}
-				const compute = async (): Promise<QualifiedHostInput | undefined> => {
-					// Resolve ancestors first so this.entry(target) only caches paths with symlink-free prefixes.
-					const parent = target === path.dirname(target) ? undefined : await walkChain([path.dirname(target), true]);
-					if (target !== path.dirname(target) && !parent) return;
-					const captured = await this.entry(target).catch(ignoreMissingOrDenied);
-					if (!captured || captured === "denied" || captured.link !== undefined || !isQualifiedHostInputStat(captured.info, this.selfUid)) return;
-					const node = directStatNode(captured.info);
-					return { entry: captured, chain: parent ? [node, ...parent.chain] : [node] };
-				};
-				const pending = compute();
-				if (slot) {
-					const targetSlot = slot;
-					const clearPending = () => {
-						if (backing!.paths.get(target) === targetSlot && targetSlot.chain === wrapped) {
-							targetSlot.chain = undefined;
-							targetSlot.chainVersion = undefined;
-						}
-					};
-					const wrapped = pending.then(
-						(res) => {
-							if (res && this.canWriteShared(target, targetSlot) && targetSlot.chain === wrapped) {
-								targetSlot.resolvedChain = res;
-								targetSlot.capturedChain = { kind: "object", chain: res.chain };
-							} else clearPending();
-							return res;
-						},
-						(err) => { clearPending(); throw err; },
-					);
-					targetSlot.chain = wrapped;
-					targetSlot.chainVersion = ver;
-				}
-				const qualified = await pending;
+				const qualified = await shareDomainFact(
+					target, "chain", "chainVersion", (s) => s.resolvedChain,
+					async (): Promise<QualifiedHostInput | undefined> => {
+						// Resolve ancestors first so this.entry(target) only caches paths with symlink-free prefixes.
+						const parent = target === path.dirname(target) ? undefined : await walkChain([path.dirname(target), true]);
+						if (target !== path.dirname(target) && !parent) return;
+						const captured = await this.entry(target).catch(ignoreMissingOrDenied);
+						if (!captured || captured === "denied" || captured.link !== undefined || !isQualifiedHostInputStat(captured.info, this.selfUid)) return;
+						const node = directStatNode(captured.info);
+						return { entry: captured, chain: parent ? [node, ...parent.chain] : [node] };
+					},
+					(slot, res) => {
+						if (!res) return false;
+						slot.resolvedChain = res;
+						slot.capturedChain = { kind: "object", chain: res.chain };
+						return true;
+					},
+				);
 				if (qualified) this.recordCapturedChain(path.resolve(target), { kind: "object", chain: qualified.chain });
 				return qualified;
 			},
@@ -6929,21 +6884,18 @@ async function captureDependencies(
 	const hostInput = (target: string) => hostFacts.hostInput(target);
 	const observed = observations.flatMap((part) => part.paths);
 	// Original versions belong to the transaction; a later pathname is never its input source.
-	const captureBefore = sharedWalk(
-		async ([relative, listed]: readonly [string, boolean]) => {
-			const structure = await beforeView.entry(relative, { listed });
-			if (!structure || structure.kind !== "file") return structure;
-			const digest = await beforeView.digest(relative);
-			if (!digest) throw new Error(`transaction input version is unavailable: ${relative}`);
-			return { ...structure, digest };
-		},
-		([relative, listed]) => `${listed ? 1 : 0}:${relative}`,
-	);
-	const before = (physicalPath: string, listed = false) => {
+	const captureBefore = sharedWalk(async (relative: string) => {
+		const structure = await beforeView.entry(relative);
+		if (!structure || structure.kind !== "file") return structure;
+		const digest = await beforeView.digest(relative);
+		if (!digest) throw new Error(`transaction input version is unavailable: ${relative}`);
+		return { ...structure, digest };
+	});
+	const before = (physicalPath: string) => {
 		const relative = relativeFilesystemPath(beforeView.root, physicalPath);
 		return relative === undefined
 			? Promise.reject(new Error(`workspace dependency escapes snapshot: ${physicalPath}`))
-			: captureBefore([relative, listed]);
+			: captureBefore(relative);
 	};
 	// A name it created itself depends only on having been free, not on everything else its directory held.
 	const created = new Set<string>();
@@ -6975,7 +6927,7 @@ async function captureDependencies(
 			if (dep) hostBacked.add(dynamicDependencyIdentity(dep));
 			return dep;
 		}
-		const entry = await before(physical, listed);
+		const entry = await before(physical);
 		return snapshotDependency(
 			logical,
 			entry?.kind === "file" && entry.aliases
@@ -7078,6 +7030,8 @@ async function captureDependencies(
 	};
 	let cachedPureAtime: ReturnType<typeof session.rootWatch.proof.pureAtime> | undefined;
 	const getPureAtime = () => (cachedPureAtime ??= session.rootWatch.proof.pureAtime(captureSince));
+	const cachedHostInfo = (target: string, follow: boolean) =>
+		!follow || hostFacts.resolvedChainSync(target) ? hostFacts.resolvedEntrySync(target)?.info : undefined;
 	const prefetchPureAtime = async (targets: Iterable<{ readonly path: string; readonly follow: boolean }>) => {
 		if (captureSince === undefined) return;
 		const pure = getPureAtime();
@@ -7089,18 +7043,13 @@ async function captureDependencies(
 			const key = `${item.follow ? 1 : 0}\0${item.path}`;
 			if (seen.has(key)) continue;
 			seen.add(key);
-			const cached =
-				!item.follow || hostFacts.resolvedChainSync(item.path)
-					? hostFacts.resolvedEntrySync(item.path)?.info
-					: undefined;
+			const cached = cachedHostInfo(item.path, item.follow);
 			if (cached) stats.push(cached);
 			else missingStats.push(item);
 		}
 		if (missingStats.length) {
-			const resolved = await mapFilesystem(missingStats, (item) =>
-				hostReads.stat(item.path, item.follow).catch(() => undefined),
-			);
-			for (const info of resolved) if (info) stats.push(info);
+			for (const info of await mapFilesystem(missingStats, (item) => hostReads.stat(item.path, item.follow).catch(() => undefined)))
+				if (info) stats.push(info);
 		}
 		if (stats.length) pure.prefetch(stats);
 	};
@@ -7115,30 +7064,19 @@ async function captureDependencies(
 		const self = selfAccess(dep.path);
 		const pure = captureSince !== undefined ? getPureAtime() : undefined;
 		if (!self && (!pure || pure.empty)) return dep;
-		const cachedInfo =
-			!dep.followSymlinks || hostFacts.resolvedChainSync(dep.path)
-				? hostFacts.resolvedEntrySync(dep.path)?.info
-				: undefined;
+		const cachedInfo = cachedHostInfo(dep.path, dep.followSymlinks);
 		if (!self && cachedInfo && !pure!.has(cachedInfo.dev, cachedInfo.ino)) return dep;
 		const resolvedObsDigest =
 			self && observedRelatimeArmed && observedNonAtimeDigest
 				? (typeof observedNonAtimeDigest === "function" ? observedNonAtimeDigest() : observedNonAtimeDigest)
 				: undefined;
-		const baseline =
-			resolvedObsDigest
-				? undefined
-				: cachedInfo ?? (await hostReads.stat(dep.path, dep.followSymlinks).catch(() => undefined));
+		const baseline = resolvedObsDigest ? undefined : cachedInfo ?? (await hostReads.stat(dep.path, dep.followSymlinks).catch(() => undefined));
 		if (!self && (!baseline || !pure!.has(baseline.dev, baseline.ino))) return dep;
 		const stripped = stripRelatimeMetadata(dep, dep, {
-			baseline,
-			sampleOrder: "post",
-			allowObserved: self,
-			observedAtimeNs,
+			baseline, sampleOrder: "post", allowObserved: self, observedAtimeNs,
 			observedNonAtimeDigest: resolvedObsDigest ?? observedNonAtimeDigest,
-			observedRelatimeArmed,
-			kernelBaseline: pure && !pure.empty ? baseline : undefined,
-			trustedIntervalSample,
-			isPureAtime: pure?.has,
+			observedRelatimeArmed, kernelBaseline: pure && !pure.empty ? baseline : undefined,
+			trustedIntervalSample, isPureAtime: pure?.has,
 		});
 		if (!stripped) return dep;
 		taints.add("clock");
@@ -7185,7 +7123,7 @@ async function captureDependencies(
 		const physical = session.projection.toPhysical(meta.path);
 		const relative = physical && relativeFilesystemPath(beforeView.root, physical);
 		if (!physical || relative === undefined) return undefined;
-		const entry = await beforeView.entry(relative, { listed: false });
+		const entry = await beforeView.entry(relative);
 		if (!entry) return workspaceDependency(physical, meta.path, "input", false);
 		const baseline = entry.kind === "file" || (entry.kind === "directory" && entry.observed)
 			? workspaceMetadataBaseline(entry, relative)
@@ -7249,9 +7187,7 @@ async function captureDependencies(
 					}
 				}
 			}
-			const entry = await beforeView.entry(relative, {
-				listed: dependency.kind === "directory" && dependency.entriesDigest !== undefined,
-			});
+			const entry = await beforeView.entry(relative);
 			if (
 				dependency.kind === "metadata" &&
 				parentWrites.has(physical) &&
@@ -7285,8 +7221,7 @@ async function captureDependencies(
 					if (!entry) {
 						if (dependency.parentEntriesDigest === undefined) return { dep: dependency, host: false };
 						const up = relativeFilesystemPath(beforeView.root, path.dirname(physical));
-						const parent =
-							up === undefined ? undefined : await beforeView.entry(up, { listed: true });
+						const parent = up === undefined ? undefined : await beforeView.entry(up);
 						if (parent?.kind === "directory" && parent.entriesDigest === dependency.parentEntriesDigest)
 							return { dep: dependency, host: false };
 					}
@@ -7404,7 +7339,7 @@ async function captureDependencies(
 			if (mountView?.kind === "host" || mountView?.kind === "excluded_absent") next = repository;
 			const physical = mountView?.kind === "workspace" ? mountView.path : undefined;
 			if (!physical) return hostFacts.probeSegment(next, { repository, ancestor: ancestor || hasPending });
-			return beforeView.entry(relativeFilesystemPath(beforeView.root, physical)!, { listed: false }).then((entry): ObservedWalkProbe =>
+			return beforeView.entry(relativeFilesystemPath(beforeView.root, physical)!).then((entry): ObservedWalkProbe =>
 				entry?.kind === "symlink"
 					? { kind: "symlink", path: next, physical, repository, target: entry.target!, logicalLink: repository, hostComplete: true }
 					: entry?.kind === "directory"
@@ -7468,14 +7403,6 @@ async function captureDependencies(
 		const toLogical = (rel: string) => (rel ? path.posix.join(session.sourceRoot, rel) : session.sourceRoot);
 		const seenLookups = new Set<string>();
 		const matchedRaw = new Set<string>();
-		for (const resolved of resolvedTargets.values()) {
-			for (const lookup of resolved.baselineLookups) {
-				if (seenLookups.has(lookup)) continue;
-				seenLookups.add(lookup);
-				const lookupPath = toLogical(lookup);
-				pending.push({ path: lookupPath, role: "input" as const, followSymlinks: false as const });
-			}
-		}
 		for (const item of observed) {
 			const follow = item.role === "metadata" ? item.followSymlinks : item.followSymlinks !== false;
 			const rawRel = rawRelOf(item.path);
@@ -7483,13 +7410,16 @@ async function captureDependencies(
 			const resolved = key !== undefined ? resolvedTargets.get(key) : undefined;
 			if (!resolved) continue;
 			matchedRaw.add(key!);
-			const targetPath = toLogical(resolved.target);
-			pending.push({ ...item, path: targetPath, followSymlinks: false as const });
+			pending.push({ ...item, path: toLogical(resolved.target), followSymlinks: false as const });
 		}
 		for (const [key, resolved] of resolvedTargets) {
-			if (matchedRaw.has(key)) continue;
-			const targetPath = toLogical(resolved.target);
-			pending.push({ path: targetPath, role: "input" as const, followSymlinks: false as const });
+			for (const lookup of resolved.baselineLookups) {
+				if (seenLookups.has(lookup)) continue;
+				seenLookups.add(lookup);
+				pending.push({ path: toLogical(lookup), role: "input" as const, followSymlinks: false as const });
+			}
+			if (!matchedRaw.has(key))
+				pending.push({ path: toLogical(resolved.target), role: "input" as const, followSymlinks: false as const });
 		}
 	}
 	const afterWriteMetadataTargets = new Map<string, Extract<DynamicDependency, { kind: "metadata" }>>();
@@ -7548,7 +7478,7 @@ async function captureDependencies(
 					const rel = depPhysical && relativeFilesystemPath(beforeView.root, depPhysical);
 					if (depPhysical && rel !== undefined && !hasExcludedSegment(rel, session.workspace.observationExcludes)) {
 						if (atimeNs !== undefined && selfAccess(input.path)) {
-							const relEntry = relatimeArmed ? undefined : await beforeView.entry(rel, { listed: false });
+							const relEntry = relatimeArmed ? undefined : await beforeView.entry(rel);
 							input = stripWorkspaceAtime(input, relEntry, rel, atimeNs, getNonAtimeDigest, relatimeArmed);
 						}
 					} else if (!afterWrite && (input.fields ?? FILESYSTEM_OBSERVATION_FIELDS).includes("atimeNs")) {
@@ -7846,7 +7776,7 @@ async function captureDependencies(
 			add(undefined, `mutable:host_discontinuity:${hostProofView.reason || "observer_discontinuity"}`);
 			sourceComplete = false;
 		} else if (continuity.sessionSeal) {
-			sealedSegments.push(makeSealedSegment(hostProofView, hostValidate, sealedHostTree));
+			sealedSegments.push({ proof: hostProofView, validate: hostValidate, tree: sealedHostTree });
 			hostSealed = true;
 		}
 	}
@@ -7883,16 +7813,6 @@ async function captureDependencies(
 		);
 		if (sourceRootChain) {
 			const checkpointIndex = checkpointWritten.size ? filesystemPathIndex([...checkpointWritten]) : undefined;
-			const checkpointAncestors = new Set<string>();
-			for (const cpPath of checkpointWritten) {
-				for (let cur = path.resolve(cpPath); pathContains(session.sourceRoot, cur); ) {
-					checkpointAncestors.add(cur);
-					if (cur === session.sourceRoot) break;
-					const parent = path.dirname(cur);
-					if (parent === cur) break;
-					cur = parent;
-				}
-			}
 			const liveStats = new Map<string, BigIntStats | null>();
 			const readLiveStat = (rel: string, absPath: string): BigIntStats | undefined => {
 				if (liveStats.has(rel)) return liveStats.get(rel) ?? undefined;
@@ -7947,7 +7867,7 @@ async function captureDependencies(
 					if (!firstMissingRel || hasExcludedSegment(firstMissingRel, excludedSegments)) return false;
 					const existingPrefix = existingRel ? path.resolve(session.sourceRoot, existingRel) : session.sourceRoot;
 					const firstMissing = path.resolve(session.sourceRoot, firstMissingRel);
-					if (checkpointAncestors.has(existingPrefix) || checkpointWritten.has(firstMissing)) return false;
+					if (checkpointIndex?.hasChildOrSelf(existingPrefix) || checkpointWritten.has(firstMissing)) return false;
 					const chain = getDirChain(existingRel);
 					if (!chain) return false;
 					workspaceProofs.set(normPath, { kind: "absence", existingPrefix, firstMissing, chain });
@@ -7967,7 +7887,7 @@ async function captureDependencies(
 					if (
 						!live.isDirectory() ||
 						(dep.entriesDigest !== undefined
-							? checkpointAncestors.has(normPath) || !sameFilesystemIdentity(st, live) || !hostBaseline.settled(st)
+							? Boolean(checkpointIndex?.hasChildOrSelf(normPath)) || !sameFilesystemIdentity(st, live) || !hostBaseline.settled(st)
 							: live.dev !== st.dev || live.ino !== st.ino) ||
 						(dep.metadataDigest !== undefined && filesystemMetadataDigest(live) !== dep.metadataDigest)
 					)
@@ -8029,7 +7949,7 @@ async function captureDependencies(
 						() => { residualConflict = true; },
 					);
 					if (!residualConflict) {
-						sealedSegments.push(makeSealedSegment(wsProofView, wsValidate, sealedWorkspaceTree));
+						sealedSegments.push({ proof: wsProofView, validate: wsValidate, tree: sealedWorkspaceTree });
 						wsSealed = true;
 					}
 				}
@@ -8039,28 +7959,23 @@ async function captureDependencies(
 	let residualTree: EvidenceNode | undefined;
 	let residualOk = true;
 	if (sealedSegments.length) {
-		if (!hostSealed && sealedHostTree) residualTree = sealedHostTree;
-		if (!wsSealed && (localWorkspaceDeps.length > 0 || inheritedWorkspaceTree)) {
-			const unsealedWs = mergeEvidenceInto(
-				createEvidenceTree(localWorkspaceDeps),
-				inheritedWorkspaceTree,
-				"dependency_changed_during_execution:ws_residual",
-				() => { residualOk = false; },
-			);
-			residualTree = mergeEvidenceInto(
-				residualTree,
-				unsealedWs,
-				"dependency_changed_during_execution:residual",
-				() => { residualOk = false; },
-			);
-		} else if (wsSealed && residualWsTree) {
-			residualTree = mergeEvidenceInto(
-				residualTree,
-				residualWsTree,
-				"dependency_changed_during_execution:residual",
-				() => { residualOk = false; },
-			);
-		}
+		const onResidualConflict = () => { residualOk = false; };
+		const unsealedWs = wsSealed
+			? residualWsTree
+			: localWorkspaceDeps.length > 0 || inheritedWorkspaceTree
+				? mergeEvidenceInto(
+						createEvidenceTree(localWorkspaceDeps),
+						inheritedWorkspaceTree,
+						"dependency_changed_during_execution:ws_residual",
+						onResidualConflict,
+					)
+				: undefined;
+		residualTree = mergeEvidenceInto(
+			!hostSealed ? sealedHostTree : undefined,
+			unsealedWs,
+			"dependency_changed_during_execution:residual",
+			onResidualConflict,
+		);
 	}
 	const sealedProof: SealedSessionProof | undefined =
 		sealedSegments.length && residualOk

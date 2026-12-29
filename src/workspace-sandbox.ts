@@ -92,7 +92,6 @@ import {
 	captureFileDigest,
 	captureFilesystemEntry,
 	decodeMountInfoPath,
-	expandPosixSymlink,
 	fileIdentity,
 	FILESYSTEM_OBSERVATION_FIELDS,
 	FilesystemCaptureChangedError,
@@ -162,7 +161,6 @@ import { nativeFilesystem } from "./process-startup.mjs";
 import type { DynamicDependency } from "./provenance-certificate.ts";
 import type { ResourceChangeSet, ResourceInput } from "./resource-version.ts";
 import {
-	computeStepInView,
 	ResourceInputSession,
 	ResourceVersionManager,
 	type ResourceVersionToken,
@@ -316,10 +314,7 @@ export interface WorkspaceResolvedTarget {
 /** Opaque read-only reference to a transaction's starting workspace version. */
 export interface WorkspaceVersionView {
 	readonly root: string;
-	readonly entry: (
-		relative: string,
-		options?: { readonly listed?: boolean },
-	) => Promise<WorkspaceStructureEntry | undefined>;
+	readonly entry: (relative: string) => Promise<WorkspaceStructureEntry | undefined>;
 	readonly digest: (relative: string) => Promise<Sha256Digest | undefined>;
 	/** Materialized before-images only. Never read a file to recover inputs for a rejected interval. */
 	readonly materialized?: (relative: string) => FileContentVersion | undefined;
@@ -469,17 +464,6 @@ export class ExecutionPathProjection {
 		return containsFilesystemPath(this.workspaceRoot, physicalPath);
 	}
 }
-export interface WorkspaceSettledFileCache {
-	readonly pool: ContentChunkPool;
-	readonly maxFileBytes: number;
-	get(
-		target: string,
-		stat: BigIntStats,
-		resolvedPath: string | undefined,
-		maxBytes: number,
-	): FileContentVersion | undefined;
-	set(target: string, file: FileContentVersion, takenAtMs: number): void;
-}
 export interface WorkspaceStructureCaptureOptions {
 	readonly maxFiles?: number;
 	readonly exclude?: readonly string[];
@@ -493,7 +477,6 @@ export interface WorkspaceStructureCaptureOptions {
 	readonly allowExternalLinks?: boolean;
 	readonly content?: {
 		readonly pool?: ContentChunkPool;
-		readonly settledCache?: WorkspaceSettledFileCache;
 		readonly memory?: true;
 		readonly maxFileBytes: number;
 		readonly maxBytes: number;
@@ -504,7 +487,6 @@ interface WorkspaceCapturedVersion {
 	readonly captured: Awaited<ReturnType<typeof captureFilesystemEntry>>;
 	readonly entry: WorkspaceStructureEntry;
 }
-export { expandPosixSymlink, PosixPathCursor };
 export interface WorkspaceContentSnapshot {
 	readonly snapshot: WorkspaceStructureSnapshot;
 	readonly files: ReadonlyMap<string, FileContentVersion | undefined>;
@@ -816,9 +798,7 @@ export class WorkspaceStructureCapture {
 		this.retained = undefined;
 		this.content = undefined;
 	}
-	async capture(
-		_observeStat?: WorkspaceStructureCaptureOptions["observeStat"],
-	): Promise<WorkspaceStructureSnapshot> {
+	async capture(): Promise<WorkspaceStructureSnapshot> {
 		return (await this.captureVersions()).snapshot;
 	}
 	/** Each boundary borrows the original entries and content versions; a later capture replaces only changed entries. */
@@ -1020,16 +1000,7 @@ export class WorkspaceStructureCapture {
 						const takenAtMs = Date.now();
 						const target = path.join(absoluteRoot, relative);
 						const file = (
-							await captureWorkspaceFile(
-								target,
-								capturedInfo,
-								entry.size,
-								view,
-								options.content!.pool,
-								options.content!.settledCache,
-								inputs,
-								options.signal,
-							)
+							await captureWorkspaceFile(target, capturedInfo, entry.size, view, options.content!.pool, inputs, options.signal)
 						).file;
 						if (!required && settledFilesystemStat(file.stat, takenAtMs, target)) this.settled.add(file);
 						return file;
@@ -1637,8 +1608,6 @@ export interface WorkspaceExecutionSnapshot extends SandboxExecutionDelta {
 export type WorkspaceSandboxDriver = "auto" | "thinkfs" | "overlayfs" | "in_memory";
 export interface WorkspaceSandboxOptions extends LinuxOverlayfsOptions, ThinkfsCapabilityOptions {
 	readonly inputs?: ResourceObjectInputs;
-	/** Whether the captured branch can pass Actor adoption under current policy. */
-	readonly adoptable?: boolean;
 	/** Auto uses an immutable CAS snapshot unless a trace-guarded runtime explicitly qualifies a COW driver. */
 	readonly driver?: WorkspaceSandboxDriver;
 	/** Root edits and writes run in memory over the workspace itself (default); false always allocates a private workspace. */
@@ -1686,7 +1655,6 @@ export interface SandboxWorkspaceContext {
 }
 /** Storage remains pinned by its allocator; only the observation owner reconstructs its journal. */
 export interface SandboxWorkspaceObservation {
-	readonly id: string;
 	readonly sourceRoot: string;
 	readonly sandboxRoot: string;
 	readonly processRoot: string;
@@ -1972,9 +1940,12 @@ function createWorkspaceObservation(
 	};
 	const metadataSourceByIno =
 		data.metadata && "sourceByIno" in data.metadata ? data.metadata.sourceByIno : undefined;
-	const projectFallbackStat = (stat: BigIntStats, physicalPath: string): BigIntStats => {
+	const projectObserved = (stat: FilesystemObservationEvidence, physicalPath?: string) => {
 		const row = workspaceMapping(data, stat) ?? resolveExcludedRow(stat, physicalPath);
-		const projected = projectedMetadata(data, stat, row);
+		return { row, projected: projectedMetadata(data, stat, row) };
+	};
+	const projectFallbackStat = (stat: BigIntStats, physicalPath: string): BigIntStats => {
+		const { row, projected } = projectObserved(stat, physicalPath);
 		if (row && stat.isFile() && hostBaseline) {
 			const [physical, source] = row;
 			if (
@@ -2052,9 +2023,7 @@ function createWorkspaceObservation(
 		observationExcludes: speculativeConfig().filesystem.excludes,
 		metadataImage: data.metadata?.image,
 		metadataMounts: data.metadata?.mounts,
-		projectMetadata: (stat, physicalPath) => projectedMetadata(
-			data, stat, workspaceMapping(data, stat) ?? resolveExcludedRow(stat, physicalPath),
-		),
+		projectMetadata: (stat, physicalPath) => projectObserved(stat, physicalPath).projected,
 		openReadView,
 		readBase: async (
 			resource: string,
@@ -2503,19 +2472,6 @@ export class WorkspaceSandboxService {
 	private readonly disposing = new AbortController();
 	private readonly stagingTasks = new PendingTasks();
 	private readonly liveOverlayOptions = new Map<string, LiveOverlayMountOptions>();
-	private baseline?: {
-		readonly pool: ContentChunkPool;
-		readonly release: () => Promise<void>;
-		readonly files: Map<
-			string,
-			{
-				readonly takenAtMs: number;
-				readonly file: FileContentVersion;
-				readonly target: string;
-			}
-		>;
-		bytes: number;
-	};
 	private oversize?: {
 		readonly root: string;
 		readonly witness?: WorkspaceSizeLimit;
@@ -2689,10 +2645,6 @@ export class WorkspaceSandboxService {
 			this.setOversize(undefined);
 			for (const watcher of this.watchers.values()) watcher.close();
 			this.watchers.clear();
-			const baseline = this.baseline;
-			this.baseline = undefined;
-			baseline?.files.clear();
-			await baseline?.release().catch(() => {});
 			await this.thinkfsManager.dispose().catch(() => {});
 			this.thinkfsCapabilities.dispose();
 			this.overlayfsCapabilities.dispose();
@@ -2737,70 +2689,6 @@ export class WorkspaceSandboxService {
 		const pool = new ContentChunkPool(store, limits);
 		this.contents.add(pool);
 		return pool;
-	}
-	private async retainSettledBaseline(maxBytes: number): Promise<
-		| {
-				readonly cache: WorkspaceSettledFileCache;
-				readonly release: () => Promise<void>;
-		  }
-		| undefined
-	> {
-		const fsCfg = speculativeConfig().filesystem;
-		const maxBaselineBytes = Math.min(maxBytes, sandboxMemoryBudgetBytes());
-		const maxFileBytes = Math.min(maxBaselineBytes, fsCfg.maxReadBytes);
-		const maxEntries = fsCfg.maxTreeEntries;
-		if (
-			!this.baseline ||
-			this.baseline.pool.closed ||
-			this.baseline.bytes > maxBaselineBytes ||
-			this.baseline.files.size > maxEntries
-		) {
-			const prior = this.baseline;
-			this.baseline = undefined;
-			prior?.files.clear();
-			void prior?.release().catch(() => {});
-			const pool = await this.createContentPool({ maxOpenChunks: 0 });
-			if (!pool) return undefined;
-			this.baseline = { pool, release: pool.retain(), files: new Map(), bytes: 0 };
-		}
-		const active = this.baseline;
-		const release = active.pool.retain();
-		const cache: WorkspaceSettledFileCache = {
-			pool: active.pool,
-			maxFileBytes,
-			get(target, stat, resolvedPath, limit) {
-				if (active.pool.closed || !stat.isFile() || Number(stat.size) > limit) return undefined;
-				const key = `${fileIdentity(stat)}\0${filesystemPathKey(target)}`;
-				const cached = active.files.get(key);
-				if (!cached) return undefined;
-				if (
-					cached.target !== target ||
-					cached.file.bytesRead !== Number(stat.size) ||
-					cached.file.content.byteLength !== Number(stat.size) ||
-					!sameFilesystemIdentity(stat, cached.file.stat) ||
-					(resolvedPath !== undefined && cached.file.realPath !== resolvedPath) ||
-					!settledFilesystemStat(stat, cached.takenAtMs, cached.file.realPath)
-				)
-					return undefined;
-				return { ...cached.file, stat };
-			},
-			set(target, file, takenAtMs) {
-				if (
-					active.pool.closed ||
-					!file.stat.isFile() ||
-					file.bytesRead > maxFileBytes ||
-					active.bytes + file.bytesRead > maxBaselineBytes ||
-					active.files.size >= maxEntries ||
-					!settledFilesystemStat(file.stat, takenAtMs, file.realPath)
-				)
-					return;
-				const key = `${fileIdentity(file.stat)}\0${filesystemPathKey(target)}`;
-				if (active.files.has(key)) return;
-				active.files.set(key, { takenAtMs, file, target });
-				active.bytes += file.bytesRead;
-			},
-		};
-		return { cache, release };
 	}
 	private async resolveDriver(options: WorkspaceSandboxOptions): Promise<QualifiedWorkspaceSandboxDriver> {
 		const requested = options.driver ?? speculativeConfig().filesystem.sandboxDriver;
@@ -3103,49 +2991,22 @@ export class WorkspaceSandboxService {
 					let nativeStarted = false;
 					let hadStaged = false;
 					let committed = false;
-					let rootBindingBroken = false;
 					let pendingFailure:
 						| { readonly cause: unknown; readonly disposition: "recoverable" | "poisoned"; readonly message?: string }
 						| undefined;
 					const hasTransactionSideEffects = () =>
 						nativeStarted || applied.length > 0 || createdDirectories.length > 0 || hadStaged;
-					const findBrokenRootBinding = (): string | undefined => {
-						for (const [resolvedRoot, binding] of rootBindings) {
-							try {
-								const live = lstatSync(resolvedRoot, { bigint: true });
-								if (!live.isDirectory() || live.dev !== binding.dev || live.ino !== binding.ino)
-									return resolvedRoot;
-							} catch {
-								return resolvedRoot;
-							}
-						}
-						return undefined;
-					};
-					const checkRootBroken = (): boolean => {
-						if (!rootBindingBroken && rootBindings.size > 0 && findBrokenRootBinding() !== undefined)
-							rootBindingBroken = true;
-						return rootBindingBroken;
-					};
-					const assertRootBindings = () => {
-						if (!rootBindings.size) return;
-						const moved = findBrokenRootBinding();
-						if (moved !== undefined) {
-							rootBindingBroken = true;
-							throw new RootBindingLostError(`sandbox commit root binding changed: ${moved}`);
-						}
-					};
-					const assertRollbackRootBound = () => {
-						if (checkRootBroken())
-							throw new RootBindingLostError("sandbox commit root binding changed during rollback");
-					};
-					const staging = new RootStagingLedger(rootBindings, checkRootBroken);
+					const staging = new RootStagingLedger(rootBindings);
+					const checkRootBroken = () => staging.checkBroken();
+					const assertRootBindings = () => staging.assertBound("sandbox commit root binding changed");
+					const assertRollbackRootBound = () => staging.assertBound("sandbox commit root binding changed during rollback");
 					let useRootPublish = process.platform === "linux" && Boolean(nativeFilesystem);
 					try {
 						// Bind each mutated root once under commit locks before observing any baseline preimage.
 						if (useRootPublish) {
 							const failRootBind = (resolvedRoot: string, cause?: unknown, rfd?: number): never => {
-								if (rfd !== undefined) try { closeSync(rfd); } catch {}
-								rootBindingBroken = true;
+								if (rfd !== undefined) safeCloseFd(rfd);
+								staging.markBroken();
 								throw effectCommitFailure(
 									new Error(`sandbox commit root binding changed: ${resolvedRoot}`, cause ? { cause } : undefined),
 									"recoverable",
@@ -3255,11 +3116,7 @@ export class WorkspaceSandboxService {
 										mode: process.platform === "win32" ? 0 : Number(unchanged.mode & 511n),
 										identity: unchanged,
 									};
-								} else if (change.kind === "directory") {
-									current = await readSandboxDirectoryState(change.target, undefined, view);
-								} else if (change.kind === "symlink") {
-									current = await readSandboxSymlinkState(change.target, view);
-								} else if (change.before !== undefined) {
+								} else if (change.kind === "file" && change.before !== undefined) {
 									// Verify locked host size, digest, and live stat without sealing a duplicate chunk copy;
 									const limit = contents?.limits.maxLogicalBytes ?? speculativeConfig().filesystem.maxTreeBytes;
 									const verified = await verifyLockedFileDigest(change.target, change.before, limit, view, true);
@@ -3270,7 +3127,7 @@ export class WorkspaceSandboxService {
 										identity: verified,
 									};
 								} else {
-									current = await readRegularState(change.target, undefined, view, contents);
+									current = await readWorkspaceChangeState(change, view, contents);
 								}
 								baselines.set(change, current);
 								if (!matchesSandboxBaseline(change, current))
@@ -3534,11 +3391,9 @@ export class WorkspaceSandboxService {
 							}
 							if (useRootPublish) {
 								const entry: BoundRelativeEntry = { root: path.resolve(change.root), relative: change.resource, target: change.target };
-								const removeBound = (isDir: boolean, requireRegular: boolean, allowMissing: boolean, fallbackRemove: () => Promise<void>, label: string) =>
-									removeAtBoundRoot(rootBindings, entry, { isDir, requireRegular, allowMissing, checkRootBroken, fallbackRemove, label });
 								if (change.kind === "directory") {
 									if (!change.after) {
-										await removeBound(true, false, false, () => rmdir(change.target), "sandbox commit rmdir failed");
+										await staging.removeTarget(entry, { isDir: true, requireRegular: false, allowMissing: false, fallbackRemove: () => rmdir(change.target), label: "sandbox commit rmdir failed" });
 										applied.push(change);
 										continue;
 									}
@@ -3548,7 +3403,7 @@ export class WorkspaceSandboxService {
 									}
 								} else if (change.kind === "symlink") {
 									if (!change.after) {
-										if ((await removeBound(false, false, true, () => unlink(change.target), "sandbox commit symlink unlink failed")) === "removed" && change.before !== undefined)
+										if ((await staging.removeTarget(entry, { isDir: false, requireRegular: false, allowMissing: true, fallbackRemove: () => unlink(change.target), label: "sandbox commit symlink unlink failed" })) === "removed" && change.before !== undefined)
 											applied.push(change);
 										continue;
 									}
@@ -3566,7 +3421,7 @@ export class WorkspaceSandboxService {
 											continue;
 										}
 									} else {
-										await removeBound(false, true, true, () => rm(change.target, { force: true }), "sandbox commit file delete failed");
+										await staging.removeTarget(entry, { isDir: false, requireRegular: true, allowMissing: true, fallbackRemove: () => rm(change.target, { force: true }), label: "sandbox commit file delete failed" });
 										if (change.before !== undefined) applied.push(change);
 										continue;
 									}
@@ -3708,14 +3563,14 @@ export class WorkspaceSandboxService {
 						checkRootBroken();
 						if (
 							nativeStarted ||
-							(rootBindingBroken && hasTransactionSideEffects()) ||
+							(staging.broken && hasTransactionSideEffects()) ||
 							isPoisonedEffectCommit(error) ||
 							applied.some((change) => isSandboxFileChange(change) && (change.operation || change.aliases))
 						) {
 							pendingFailure = {
 								cause: error,
 								disposition: "poisoned",
-								message: rootBindingBroken
+								message: staging.broken
 									? "sandbox commit root binding changed after writes began; effects cannot be safely rolled back"
 									: "native file write began; its effects cannot be safely replayed or rolled back",
 							};
@@ -3723,12 +3578,7 @@ export class WorkspaceSandboxService {
 							pendingFailure = { cause: error, disposition: "recoverable" };
 						} else {
 							try {
-								await restoreChanges(applied, baselines, view, contents, {
-									bindings: rootBindings,
-									staging,
-									assertBound: assertRollbackRootBound,
-									checkBroken: checkRootBroken,
-								});
+								await restoreChanges(applied, baselines, view, contents, staging);
 								const seenDirs = new Set<string>();
 								for (const entry of [...createdDirectories].sort(
 									(left, right) => right.target.length - left.target.length,
@@ -3736,13 +3586,9 @@ export class WorkspaceSandboxService {
 									if (seenDirs.has(entry.target)) continue;
 									seenDirs.add(entry.target);
 									assertRollbackRootBound();
-									await removeAtBoundRoot(rootBindings, entry, {
-										isDir: true,
-										requireRegular: false,
-										allowMissing: true,
-										checkRootBroken,
-										fallbackRemove: () => rmdir(entry.target),
-										label: "sandbox rollback rmdir failed",
+									await staging.removeTarget(entry, {
+										isDir: true, requireRegular: false, allowMissing: true,
+										fallbackRemove: () => rmdir(entry.target), label: "sandbox rollback rmdir failed",
 									});
 								}
 								assertRollbackRootBound();
@@ -3758,72 +3604,44 @@ export class WorkspaceSandboxService {
 							}
 						}
 					} finally {
-						for (const barrierFd of syncBarriers.values()) {
-							try { closeSync(barrierFd); } catch {}
-						}
+						for (const barrierFd of syncBarriers.values()) safeCloseFd(barrierFd);
 						syncBarriers.clear();
-						const closed = await Promise.allSettled(
-							[...descriptors.values()].map((descriptor) => descriptor.close()),
-						);
+						const closed = await Promise.allSettled([...descriptors.values()].map((d) => d.close()));
 						checkRootBroken();
 						let stagingCleanupError: unknown;
 						if (staging.size > 0) {
-							try {
-								await staging.cleanupAll("sandbox staging cleanup failed");
-							} catch (cleanupError) {
-								stagingCleanupError = cleanupError;
-							}
+							try { await staging.cleanupAll("sandbox staging cleanup failed"); }
+							catch (cleanupError) { stagingCleanupError = cleanupError; }
 						}
 						checkRootBroken();
-						for (const { fd } of rootBindings.values()) {
-							try {
-								closeSync(fd);
-							} catch {}
-						}
+						for (const { fd } of rootBindings.values()) safeCloseFd(fd);
 						rootBindings.clear();
+						const poisonWithCleanup = (message: string, aggregateMsg: string, cleanupError: unknown): never => {
+							throw new EffectCommitFailure(
+								"poisoned", message,
+								pendingFailure !== undefined
+									? new AggregateError([pendingFailure.cause, cleanupError], aggregateMsg, { cause: pendingFailure.cause })
+									: cleanupError,
+							);
+						};
 						const closeFailure = closed.find((result) => result.status === "rejected");
 						if (stagingCleanupError !== undefined)
-							throw new EffectCommitFailure(
-								"poisoned",
-								"sandbox staging cleanup failed; temporary workspace files may remain",
-								pendingFailure !== undefined
-									? new AggregateError(
-											[pendingFailure.cause, stagingCleanupError],
-											"sandbox commit and staging cleanup both failed",
-											{ cause: pendingFailure.cause },
-										)
-									: stagingCleanupError,
-							);
-						if (!committed && rootBindingBroken && hasTransactionSideEffects())
+							poisonWithCleanup("sandbox staging cleanup failed; temporary workspace files may remain", "sandbox commit and staging cleanup both failed", stagingCleanupError);
+						if (!committed && staging.broken && hasTransactionSideEffects())
 							throw new EffectCommitFailure(
 								"poisoned",
 								pendingFailure?.disposition === "poisoned" && pendingFailure.message
 									? pendingFailure.message
 									: "sandbox commit root binding changed during transaction teardown; effects cannot be safely retried",
-								pendingFailure?.cause ??
-									new Error("sandbox commit root binding changed before transaction finalization"),
+								pendingFailure?.cause ?? new Error("sandbox commit root binding changed before transaction finalization"),
 							);
 						if (closeFailure)
-							throw new EffectCommitFailure(
-								"poisoned",
-								"native file descriptor cleanup failed; completion is unknown",
-								pendingFailure !== undefined
-									? new AggregateError(
-											[pendingFailure.cause, closeFailure.reason],
-											"sandbox commit and descriptor cleanup both failed",
-											{ cause: pendingFailure.cause },
-										)
-									: closeFailure.reason,
-							);
+							poisonWithCleanup("native file descriptor cleanup failed; completion is unknown", "sandbox commit and descriptor cleanup both failed", closeFailure.reason);
 						if (pendingFailure !== undefined) {
 							if (pendingFailure.disposition === "poisoned")
 								throw isPoisonedEffectCommit(pendingFailure.cause)
 									? pendingFailure.cause
-									: new EffectCommitFailure(
-											"poisoned",
-											pendingFailure.message ?? errorMessage(pendingFailure.cause),
-											pendingFailure.cause,
-										);
+									: new EffectCommitFailure("poisoned", pendingFailure.message ?? errorMessage(pendingFailure.cause), pendingFailure.cause);
 							throw effectCommitFailure(pendingFailure.cause, "recoverable", pendingFailure.message);
 						}
 					}
@@ -4567,19 +4385,15 @@ export class WorkspaceSandboxService {
 			}
 			let captured: WorkspaceCapturedVersions | undefined, original: ReadonlyMap<string, BigIntStats> | undefined;
 			let liveOverlayCache: LiveOverlayBaselineCache | undefined, capturedAtMs = Date.now(), baselinePools: ContentChunkPool[] | undefined;
-			const ensureContentDeps = async () => {
-				const settled = captureContent ? await this.retainSettledBaseline(configured.maxTreeBytes) : undefined;
-				leases?.defer(settled?.release);
-				return { settled, view: captureContent && getSharedView ? await getSharedView() : undefined };
-			};
+			const getView = () => (captureContent && getSharedView ? getSharedView() : Promise.resolve(undefined));
 			if (canReuseHost && cached && scan === "unchanged") {
 				for (const pool of cached.pools) leases?.defer(pool.retain());
 				captured = cached.captured; capturedAtMs = cached.capturedAtMs; original = cached.original;
 				if (isLive && Boolean(cached.liveOverlayCache?.thinkfsPhysical) === (driver === "thinkfs")) liveOverlayCache = cached.liveOverlayCache;
 			} else if (canReuseHost && cached && typeof scan === "object" && (!captureContent || cached.pools.length < SANDBOX_MAX_CHAIN_DEPTH)) {
-				const { settled, view } = await ensureContentDeps();
+				const view = await getView();
 				const refreshed = await withFilesystemReadView(view, (v) =>
-					refreshSourceBaseline(sourceRoot, cached.captured, scan, configured.excludes, configured.maxTreeEntries, configured.maxTreeBytes, v, captureContent ? contents : undefined, settled?.cache, inputs, refreshSignal, captureContent),
+					refreshSourceBaseline(sourceRoot, cached.captured, scan, configured.excludes, configured.maxTreeEntries, configured.maxTreeBytes, v, captureContent ? contents : undefined, inputs, refreshSignal, captureContent),
 				).catch(() => undefined);
 				refreshSignal?.throwIfAborted();
 				if (refreshed) {
@@ -4588,7 +4402,7 @@ export class WorkspaceSandboxService {
 					original = patched.original;
 					if (isLive) liveOverlayCache = patched.cache;
 					if (captureContent) {
-						baselinePools = [...new Set([...cached.pools, ...(refreshed.usedContents && contents && !contents.closed ? [contents] : []), ...(settled && !settled.cache.pool.closed ? [settled.cache.pool] : [])])];
+						baselinePools = [...new Set([...cached.pools, ...(refreshed.usedContents && contents && !contents.closed ? [contents] : [])])];
 						for (const pool of cached.pools) leases?.defer(pool.retain());
 					}
 				}
@@ -4598,22 +4412,20 @@ export class WorkspaceSandboxService {
 					this.sourceBaselines.delete(watchKey);
 					void cached.release().catch(() => {});
 				}
-				const { settled, view } = await ensureContentDeps();
+				const view = await getView();
 				capturedAtMs = Date.now();
 				captured = await this.captureFullBaseline(
 					sourceRoot,
 					{
 						signal: refreshSignal, view, failOnIncomplete: true, allowExternalLinks,
-						...(captureContent ? { content: { pool: contents, settledCache: settled?.cache, maxBytes: configured.maxTreeBytes, maxFileBytes: configured.maxTreeBytes, required: true } } : {}),
+						...(captureContent ? { content: { pool: contents, maxBytes: configured.maxTreeBytes, maxFileBytes: configured.maxTreeBytes, required: true } } : {}),
 					},
 					inputs, refreshSignal,
 				);
 				await view?.verify();
 				refreshSignal?.throwIfAborted();
 				if (priorOversize !== undefined && this.oversize === priorOversize) this.setOversize(undefined);
-				baselinePools = captureContent
-					? [...new Set([...(contents && !contents.closed ? [contents] : []), ...(settled && !settled.cache.pool.closed ? [settled.cache.pool] : [])])]
-					: [];
+				baselinePools = captureContent && contents && !contents.closed ? [contents] : [];
 			}
 			const snapshotIncomplete = !captured.snapshot.complete;
 			if (snapshotIncomplete || (isLive && this.lifetime.sealed) || (captureContent && [...captured.files.values()].some((file) => !file))) {
@@ -5168,8 +4980,6 @@ export class WorkspaceSandboxService {
 									hint,
 									signal,
 								),
-							computeStep: (request, calculate, signal) =>
-								computeStepInView(overlay, request, calculate, signal),
 						};
 						return overlay;
 					};
@@ -5197,8 +5007,6 @@ export class WorkspaceSandboxService {
 					if (!query) throw new Error("workspace_preparation_budget_exceeded");
 					return consume(query.output);
 				},
-				computeStep: (request, calculate, signal) =>
-					computeStepInView(operations, request, calculate, signal ?? context.signal),
 			};
 			try {
 				output = await execute(operations, context);
@@ -5525,7 +5333,6 @@ export class WorkspaceSandboxService {
 			const frozenAtMs = thinkfsGeneration?.capturedAtMs;
 			const data: SandboxWorkspaceObservation = {
 				sandboxRoot, clock,
-				id: randomUUID(),
 				sourceRoot,
 				processRoot,
 				baseline: captured,
@@ -6579,9 +6386,7 @@ async function preserveLiveOverlayMetadata(
 		image && tempImage
 			? {
 					upperStat: pinSync ? pinSync(upperRoot) : await pin!(upperRoot),
-					parentPhysical: pinSync ? pinSync(path.dirname(overlayRoot)) : await pin!(path.dirname(overlayRoot)),
-					parentSource: await withFilesystemReadView(undefined, (view) => view.stat(path.dirname(sourceRoot))),
-					parentPolicy: atimePolicy(path.dirname(sourceRoot), true),
+					parentRow: await captureParentMetadataRow(overlayRoot, sourceRoot, atimePolicy, pinSync, pin),
 				}
 			: undefined;
 	// The base body is shared only within this generation. Project each exceptional
@@ -6658,12 +6463,9 @@ async function preserveLiveOverlayMetadata(
 				extraMappings.set(upperKey, [staticTrailer.upperStat, rootSource, dirAtimePolicy]);
 				appendRow(staticTrailer.upperStat, rootSource, dirAtimePolicy);
 			}
-			extraMappings.set(`${staticTrailer.parentPhysical.dev}:${staticTrailer.parentPhysical.ino}`, [
-				staticTrailer.parentPhysical,
-				staticTrailer.parentSource,
-				staticTrailer.parentPolicy,
-			]);
-			appendRow(staticTrailer.parentPhysical, staticTrailer.parentSource, staticTrailer.parentPolicy);
+			const [parentPhysical, parentSource, parentPolicy] = staticTrailer.parentRow;
+			extraMappings.set(`${parentPhysical.dev}:${parentPhysical.ino}`, staticTrailer.parentRow);
+			appendRow(parentPhysical, parentSource, parentPolicy);
 		};
 		const makeRowAppender = (buf: Buffer | undefined, startOffset: number, fileBaseOffset: number, offsets: Map<bigint, number[]>) => {
 			let offset = startOffset;
@@ -7094,11 +6896,7 @@ async function preserveSnapshotMetadata(
 	}
 	const image = native ? path.join(processRoot, "metadata.json") : undefined;
 	if (image) {
-		rows.push([
-			pinSync!(path.dirname(sandboxRoot)),
-			await withFilesystemReadView(undefined, (view) => view.stat(path.dirname(sourceRoot))),
-			atimePolicy(path.dirname(sourceRoot), true),
-		]);
+		rows.push(await captureParentMetadataRow(sandboxRoot, sourceRoot, atimePolicy, pinSync, pin));
 		const buf = Buffer.allocUnsafe(METADATA_BINARY_HEADER_BYTES + rows.length * METADATA_BINARY_ROW_BYTES);
 		writeMetadataBinaryHeader(buf, rows.length, 0, 0, 0n, 0n);
 		for (let i = 0; i < rows.length; i++) {
@@ -7111,6 +6909,21 @@ async function preserveSnapshotMetadata(
 		image, mounts, mappings: new Map(rows.map((row) => [`${row[0].dev}:${row[0].ino}`, row])), pinnedByResource,
 		modes: new Map([...original].map(([name, stat]) => [slash(name), process.platform === "win32" ? 0 : Number(stat.mode & POSIX_PERMISSION_MASK)])),
 	};
+}
+async function captureParentMetadataRow(
+	sandboxRoot: string,
+	sourceRoot: string,
+	atimePolicy: ReturnType<typeof parseMountAtimePolicy>,
+	pinSync?: (target: string) => BigIntStats,
+	pin?: (target: string) => Promise<BigIntStats>,
+): Promise<[BigIntStats, BigIntStats, number]> {
+	const parentDir = path.dirname(sandboxRoot);
+	const sourceParent = path.dirname(sourceRoot);
+	return [
+		pinSync ? pinSync(parentDir) : await pin!(parentDir),
+		await withFilesystemReadView(undefined, (view) => view.stat(sourceParent)),
+		atimePolicy(sourceParent, true),
+	];
 }
 type SourceBaselineScan = "unchanged" | "full" | { readonly dirtyDirs: readonly string[]; readonly dirtyFiles: readonly string[] };
 
@@ -7148,24 +6961,18 @@ async function captureWorkspaceFile(
 	size: number,
 	view: FilesystemReadView,
 	pool: ContentChunkPool | undefined,
-	settled: WorkspaceSettledFileCache | undefined,
 	inputs: ResourceObjectInputs | undefined,
 	signal?: AbortSignal,
 ): Promise<{ readonly file: FileContentVersion; readonly usedPool: boolean }> {
 	const stat = capturedEntry.info;
 	const borrowed = pool && (await inputs?.borrow(target, stat, pool, view));
 	if (borrowed) return { file: borrowed, usedPool: true };
-	const cached = settled?.get(target, stat, capturedEntry.resolvedPath, size);
-	if (cached) return { file: cached, usedPool: false };
-	const capturePool = settled && size <= settled.maxFileBytes ? settled.pool : pool;
-	const takenAtMs = Date.now();
 	const file = await captureFileContent(
-		target, size, capturePool,
+		target, size, pool,
 		{ stat, view, ...(capturedEntry.resolvedPath ? { realPath: capturedEntry.resolvedPath } : {}) },
 		signal,
 	);
-	if (settled && capturePool === settled.pool) settled.set(target, file, takenAtMs);
-	return { file, usedPool: !!pool && capturePool === pool };
+	return { file, usedPool: Boolean(pool) };
 }
 
 /** Incrementally refresh only changed directories/files from a settled baseline, failing closed to full capture. */
@@ -7178,7 +6985,6 @@ async function refreshSourceBaseline(
 	maxTreeBytes: number,
 	view: FilesystemReadView,
 	contents: ContentChunkPool | undefined,
-	settledCache: WorkspaceSettledFileCache | undefined,
 	inputs: ResourceObjectInputs | undefined,
 	signal?: AbortSignal,
 	captureContent = true,
@@ -7212,7 +7018,7 @@ async function refreshSourceBaseline(
 		if (!captureContent || entry.kind !== "file") return true;
 		const size = Number(capturedEntry.info.size);
 		if (size > maxTreeBytes) return false;
-		const res = await captureWorkspaceFile(path.join(sourceRoot, rel), capturedEntry, size, view, contents, settledCache, inputs, signal);
+		const res = await captureWorkspaceFile(path.join(sourceRoot, rel), capturedEntry, size, view, contents, inputs, signal);
 		if (res.usedPool) usedContents = true;
 		if (statChangeDigest(res.file.stat) !== entry.changeDigest) return false;
 		nextFiles.set(rel, res.file);
@@ -7803,7 +7609,7 @@ async function createWorkspaceTransactionDriver(
 		const handle: WorkspaceTransactionCheckpoint = {
 			startedAt,
 			before: {
-				entry: (resource, options) => lock.serialize(() => { assertActive(); return beforeView.entry(resource, options); }),
+				entry: (resource) => lock.serialize(() => { assertActive(); return beforeView.entry(resource); }),
 				digest: (resource) => lock.serialize(() => { assertActive(); return beforeView.digest(resource); }),
 			},
 		};
@@ -9561,32 +9367,40 @@ interface StagedFileEntry extends BoundRelativeEntry {
 class RootStagingLedger {
 	private readonly entries = new Set<StagedFileEntry>();
 	private readonly byChange = new Map<SandboxFileChange, StagedFileEntry>();
-	private readonly rootBindings: ReadonlyMap<string, CommitRootBinding>;
-	private readonly checkRootBroken: () => boolean;
-	constructor(
-		rootBindings: ReadonlyMap<string, CommitRootBinding>,
-		checkRootBroken: () => boolean,
-	) {
-		this.rootBindings = rootBindings;
-		this.checkRootBroken = checkRootBroken;
+	readonly bindings: ReadonlyMap<string, CommitRootBinding>;
+	private isBroken = false;
+	constructor(bindings: ReadonlyMap<string, CommitRootBinding>) {
+		this.bindings = bindings;
 	}
-	get size(): number {
-		return this.entries.size;
+	get size(): number { return this.entries.size; }
+	get broken(): boolean { return this.isBroken; }
+	markBroken(): void { this.isBroken = true; }
+	get(change: SandboxFileChange): StagedFileEntry | undefined { return this.byChange.get(change); }
+	has(change: SandboxFileChange): boolean { return this.byChange.has(change); }
+	private findBrokenRoot(): string | undefined {
+		for (const [resolvedRoot, binding] of this.bindings) {
+			try {
+				const live = lstatSync(resolvedRoot, { bigint: true });
+				if (!live.isDirectory() || live.dev !== binding.dev || live.ino !== binding.ino) return resolvedRoot;
+			} catch { return resolvedRoot; }
+		}
+		return undefined;
 	}
-	get(change: SandboxFileChange): StagedFileEntry | undefined {
-		return this.byChange.get(change);
+	checkBroken(): boolean {
+		if (!this.isBroken && this.bindings.size > 0 && this.findBrokenRoot() !== undefined) this.isBroken = true;
+		return this.isBroken;
 	}
-	has(change: SandboxFileChange): boolean {
-		return this.byChange.has(change);
+	assertBound(message: string): void {
+		if (!this.bindings.size) return;
+		const moved = this.findBrokenRoot();
+		if (moved !== undefined) {
+			this.isBroken = true;
+			throw new RootBindingLostError(`${message}: ${moved}`);
+		}
 	}
 	register(root: string, target: string, bound: boolean, change?: SandboxFileChange): StagedFileEntry {
 		const resolvedRoot = path.resolve(root);
-		const entry: StagedFileEntry = {
-			root: resolvedRoot,
-			relative: relativeFilesystemPath(resolvedRoot, target) ?? "",
-			target,
-			bound,
-		};
+		const entry: StagedFileEntry = { root: resolvedRoot, relative: relativeFilesystemPath(resolvedRoot, target) ?? "", target, bound };
 		this.entries.add(entry);
 		if (change) this.byChange.set(change, entry);
 		return entry;
@@ -9595,96 +9409,84 @@ class RootStagingLedger {
 		this.entries.delete(entry);
 		if (change) this.byChange.delete(change);
 	}
+	async removeTarget(
+		entry: BoundRelativeEntry,
+		options: {
+			readonly isDir: boolean;
+			readonly requireRegular: boolean;
+			readonly allowMissing: boolean;
+			readonly fallbackRemove: () => Promise<void>;
+			readonly label: string;
+			readonly useBindings?: boolean;
+		},
+	): Promise<"removed" | "missing"> {
+		const binding = options.useBindings === false ? undefined : this.bindings.get(entry.root);
+		const split = binding ? splitRelativePublishPath(entry.relative) : undefined;
+		if (binding && split) {
+			const res = nativePublishAtRoot(binding.fd, options.isDir ? 5 : 4, options.requireRegular ? 1 : 0, split.parent, split.base, "");
+			if (res && res.rc === 0) return "removed";
+			if (res) {
+				if (getSystemErrorName(res.rc) === "ENOENT" && options.allowMissing && !this.checkBroken()) return "missing";
+				throwRootBoundErrno(res.rc, entry.relative, entry.target, options.label);
+			}
+		}
+		if (this.checkBroken()) throw new RootBindingLostError(`${options.label}: root binding changed before path removal`);
+		try {
+			await options.fallbackRemove();
+		} catch (error) {
+			if (options.allowMissing && isMissing(error)) {
+				if (this.checkBroken()) throw new RootBindingLostError(`${options.label}: root binding changed during removal`);
+				return "missing";
+			}
+			throw error;
+		}
+		if (this.checkBroken()) throw new RootBindingLostError(`${options.label}: root binding changed during removal`);
+		return "removed";
+	}
 	async cleanupAll(label = "sandbox staging cleanup failed"): Promise<void> {
 		if (!this.entries.size) return;
 		await settleFilesystem([...this.entries], async (entry) => {
-			await removeAtBoundRoot(entry.bound ? this.rootBindings : new Map(), entry, {
-				isDir: false,
-				requireRegular: true,
-				allowMissing: true,
-				checkRootBroken: this.checkRootBroken,
-				fallbackRemove: () => rm(entry.target, { force: true }),
-				label,
+			await this.removeTarget(entry, {
+				isDir: false, requireRegular: true, allowMissing: true, useBindings: entry.bound,
+				fallbackRemove: () => rm(entry.target, { force: true }), label,
 			});
 			this.entries.delete(entry);
-			for (const [key, value] of this.byChange) {
-				if (value === entry) this.byChange.delete(key);
-			}
+			for (const [key, value] of this.byChange) if (value === entry) this.byChange.delete(key);
 		});
 	}
 }
-interface RollbackRootGuard {
-	readonly bindings: ReadonlyMap<string, CommitRootBinding>;
-	readonly staging: RootStagingLedger;
-	readonly assertBound: () => void;
-	readonly checkBroken: () => boolean;
-}
 class RootBindingLostError extends Error {}
-async function removeAtBoundRoot(
-	bindings: ReadonlyMap<string, CommitRootBinding>,
-	entry: BoundRelativeEntry,
-	options: {
-		readonly isDir: boolean;
-		readonly requireRegular: boolean;
-		readonly allowMissing: boolean;
-		readonly checkRootBroken: () => boolean;
-		readonly fallbackRemove: () => Promise<void>;
-		readonly label: string;
-	},
-): Promise<"removed" | "missing"> {
-	const binding = bindings.get(entry.root);
-	const split = binding ? splitRelativePublishPath(entry.relative) : undefined;
-	if (binding && split) {
-		const res = nativePublishAtRoot(
-			binding.fd,
-			options.isDir ? 5 : 4,
-			options.requireRegular ? 1 : 0,
-			split.parent,
-			split.base,
-			"",
-		);
-		if (res && res.rc === 0) return "removed";
-		if (res) {
-			if (getSystemErrorName(res.rc) === "ENOENT" && options.allowMissing && !options.checkRootBroken()) return "missing";
-			throwRootBoundErrno(res.rc, entry.relative, entry.target, options.label);
-		}
-	}
-	if (options.checkRootBroken())
-		throw new RootBindingLostError(`${options.label}: root binding changed before path removal`);
-	try {
-		await options.fallbackRemove();
-	} catch (error) {
-		if (options.allowMissing && isMissing(error)) {
-			if (options.checkRootBroken())
-				throw new RootBindingLostError(`${options.label}: root binding changed during removal`);
-			return "missing";
-		}
-		throw error;
-	}
-	if (options.checkRootBroken())
-		throw new RootBindingLostError(`${options.label}: root binding changed during removal`);
-	return "removed";
+function readWorkspaceChangeState(
+	change: SandboxWorkspaceChange,
+	view: FilesystemReadView,
+	contents?: ContentChunkPool,
+): Promise<RegularFileState | SandboxDirectoryState | SandboxSymlinkState | undefined> {
+	return change.kind === "directory"
+		? readSandboxDirectoryState(change.target, undefined, view)
+		: change.kind === "symlink"
+			? readSandboxSymlinkState(change.target, view)
+			: readRegularState(change.target, undefined, view, contents);
 }
 async function restoreChanges(
 	changes: readonly SandboxWorkspaceChange[],
 	baselines: ReadonlyMap<SandboxWorkspaceChange, RegularFileState | SandboxDirectoryState | SandboxSymlinkState | undefined>,
 	view: FilesystemReadView,
 	contents?: ContentChunkPool,
-	rootGuard?: RollbackRootGuard,
+	staging?: RootStagingLedger,
 ): Promise<void> {
-	const checkRoot = () => rootGuard?.assertBound();
-	const checkBroken = () => rootGuard?.checkBroken() ?? false;
-	const readCurrentState = (change: SandboxWorkspaceChange) =>
-		change.kind === "directory" ? readSandboxDirectoryState(change.target, undefined, view)
-		: change.kind === "symlink" ? readSandboxSymlinkState(change.target, view)
-		: readRegularState(change.target, undefined, view, contents);
+	const checkRoot = () => staging?.assertBound("sandbox commit root binding changed during rollback");
+	const checkBroken = () => staging?.checkBroken() ?? false;
 	const removeChangeTarget = async (change: SandboxWorkspaceChange, isDir: boolean, requireRegular: boolean) => {
 		checkRoot();
-		await removeAtBoundRoot(
-			rootGuard?.bindings ?? new Map(),
-			{ root: path.resolve(change.root), relative: change.resource, target: change.target },
-			{ isDir, requireRegular, allowMissing: false, checkRootBroken: checkBroken, fallbackRemove: () => (isDir ? rmdir(change.target) : unlink(change.target)), label: `sandbox rollback ${isDir ? "rmdir" : "unlink"} failed` },
-		);
+		const fallbackRemove = () => (isDir ? rmdir(change.target) : unlink(change.target));
+		if (staging) {
+			await staging.removeTarget(
+				{ root: path.resolve(change.root), relative: change.resource, target: change.target },
+				{ isDir, requireRegular, allowMissing: false, fallbackRemove, label: `sandbox rollback ${isDir ? "rmdir" : "unlink"} failed` },
+			);
+		} else {
+			await fallbackRemove();
+		}
 		checkRoot();
 	};
 	const errors: unknown[] = [];
@@ -9737,8 +9539,8 @@ async function restoreChanges(
 					let rollbackStaged: StagedFileEntry | undefined;
 					const { target: temporary } = await stageAtomicWrite(
 						file.content, file.mode, change.root, undefined,
-						(createdPath, bound) => { rollbackStaged = rootGuard?.staging.register(change.root, createdPath, bound); },
-						{ rootBinding: rootGuard?.bindings.get(resolvedRoot), root: resolvedRoot, checkRootBroken: checkBroken },
+						(createdPath, bound) => { rollbackStaged = staging?.register(change.root, createdPath, bound); },
+						{ rootBinding: staging?.bindings.get(resolvedRoot), root: resolvedRoot, checkRootBroken: checkBroken },
 					);
 					checkRoot();
 					await createParentDirectories(change.root, change.target, view);
@@ -9752,7 +9554,7 @@ async function restoreChanges(
 							throw new Error(`sandbox rollback target changed: ${change.resource}`);
 						await replaceFile(temporary, change.target, file.mode);
 					}
-					if (rollbackStaged) rootGuard?.staging.markPublished(rollbackStaged);
+					if (rollbackStaged) staging?.markPublished(rollbackStaged);
 				}
 			}
 			checkRoot();
@@ -9764,7 +9566,7 @@ async function restoreChanges(
 	for (const change of changes) {
 		checkRoot();
 		try {
-			const current = await readCurrentState(change);
+			const current = await readWorkspaceChangeState(change, view, contents);
 			checkRoot();
 			if (!sameSandboxState(current, baselines.get(change)))
 				throw new Error(`sandbox rollback did not restore: ${change.resource}`);

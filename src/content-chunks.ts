@@ -5,7 +5,7 @@ import type { StableFilesystemCapture } from "./filesystem-evidence.ts";
 import { captureStableFile, rememberCapture } from "./filesystem-evidence.ts";
 import type { Sha256Digest } from "./primitives.ts";
 import { isSafeCount, isSha256Digest, sha256Digest, sha256DigestAsync } from "./primitives.ts";
-import type { ArtifactSource, ProvenanceCertificateStore, VerifiedArtifactClosure } from "./reuse-store.ts";
+import type { ProvenanceCertificateStore, VerifiedArtifactClosure } from "./reuse-store.ts";
 import { ArtifactReadView } from "./reuse-store.ts";
 import { RuntimeLifecycleLane } from "./runtime-lifecycle.ts";
 export const CONTENT_CHUNK_BYTES = DEFAULT_SPECULATIVE_CONFIG.filesystem.chunkBytes;
@@ -106,7 +106,7 @@ export class ContentChunkPool {
 	/** Reopen and verify every block and the complete digest before granting a cold input lease. */
 	restore(
 		value: unknown,
-		transfers?: ArtifactSource | ContentChunkPool,
+		transfers?: VerifiedArtifactClosure | ContentChunkPool,
 		signal?: AbortSignal,
 	): Promise<ChunkedContent> {
 		return this.store.read(

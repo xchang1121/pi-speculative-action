@@ -71,6 +71,12 @@ interface Opening {
 	readonly submission?: { readonly capacity: AbortController; readonly canDeliver: boolean };
 }
 /** Exact calls, reusable inputs and already reconstructed results share one session-local index. */
+const resolveActionResources = <Output>(targetKey: ActionKey | undefined, targetBranch?: WorldBranch<Output>) =>
+	targetKey
+		? (targetBranch?.resources ?? targetKey.resources).flatMap((value) =>
+				targetKey.resourceRoot !== undefined || path.isAbsolute(value) ? [path.resolve(targetKey.resourceRoot ?? "", value)] : [],
+			)
+		: [];
 class CandidateStore<Output> {
 	readonly cached = new Set<Entry<Output>>();
 	private readonly partitions = new Map<string, Set<Entry<Output>>>();
@@ -177,13 +183,7 @@ class CandidateStore<Output> {
 			.map(([entry]) => entry);
 	}
 	lookup(action: ActionKey, includeInputs = true) {
-		const inputs = includeInputs ? this.inputRecords(
-			action.resources.flatMap((resource) =>
-				action.resourceRoot !== undefined || path.isAbsolute(resource)
-					? [path.resolve(action.resourceRoot ?? "", resource)]
-					: [],
-			),
-		) : undefined;
+		const inputs = includeInputs ? this.inputRecords(resolveActionResources(action)) : undefined;
 		const views = this.partitions.get(`view:${action.key}`);
 		const candidates = new Set([
 			...(this.partitions.get(`exact:${action.key}`) ?? []),
@@ -885,13 +885,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 		if (key || writtenPaths?.length || abortAll) {
 			this.workspaceGeneration++;
 			this.adoptedHandles.clear();
-			const resolveResources = (targetKey: ActionKey | undefined, targetBranch?: WorldBranch<Output>) =>
-				targetKey
-					? (targetBranch?.resources ?? targetKey.resources).flatMap((value) =>
-							targetKey.resourceRoot || path.isAbsolute(value) ? [path.resolve(targetKey.resourceRoot ?? "", value)] : [],
-						)
-					: [];
-			const paths = writtenPaths ?? resolveResources(key, branch);
+			const paths = writtenPaths ?? resolveActionResources(key, branch);
 			if (paths.length) {
 				this.hooks.writes?.(paths);
 				const written = filesystemPathIndex(paths);
@@ -899,7 +893,7 @@ export class LocalExecutionSession<Output> implements ExecutionSession<Output> {
 					if (protectedEntries?.has(entry)) continue;
 					const cached = candidateBranch(entry);
 					if (entry.route.reuse === "exclusive_branch") {
-						if (resolveResources(entry.key, cached).some((target) => written.overlaps(target)))
+						if (resolveActionResources(entry.key, cached).some((target) => written.overlaps(target)))
 							this.reconcile(entry, { drop: "always" });
 						continue;
 					}

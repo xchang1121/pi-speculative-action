@@ -93,7 +93,6 @@ function readSmallArtifactSync(
 	}
 }
 import {
-	createSealedArtifactImage,
 	FilesystemObjectLease,
 	type FilesystemReadView,
 	mapFilesystem,
@@ -338,7 +337,7 @@ export class ArtifactCAS {
 	async load(
 		references: readonly ArtifactReference[],
 		signal?: AbortSignal,
-		retained?: ArtifactSource,
+		retained?: VerifiedArtifactClosure,
 		limits?: ArtifactReadOptions,
 	): Promise<VerifiedArtifactClosure | undefined> {
 		if (retained && limits?.resident) limits = { ...limits, resident: undefined };
@@ -438,17 +437,8 @@ export interface VerifiedArtifactClosure {
 	readonly read: (reference: ArtifactReference) => Buffer;
 	readonly readRange: (reference: ArtifactReference, offset: number, length: number) => Promise<Buffer>;
 	readonly memoryBytes: number;
-	readonly lend: (retain?: boolean) => {
-		readonly transfer: readonly ArtifactTransfer[];
-		readonly release: () => void;
-	};
 	readonly dispose: () => Promise<void>;
 }
-export type ArtifactTransfer = {
-	readonly reference: ArtifactReference;
-	readonly bytes: Uint8Array;
-};
-export type ArtifactSource = VerifiedArtifactClosure | readonly ArtifactTransfer[];
 export type ResidentArtifactPool = ReturnType<typeof ArtifactReadView.residentPool>;
 type ArtifactReadOptions = Partial<ArtifactReadLimits> & { readonly resident?: ResidentArtifactPool };
 interface ArtifactReadLimits {
@@ -579,32 +569,13 @@ export class ArtifactReadView implements VerifiedArtifactClosure {
 	}
 	async restore(
 		references: readonly ArtifactReference[],
-		transfers?: ArtifactSource,
+		retained?: VerifiedArtifactClosure,
 		signal?: AbortSignal,
 	): Promise<boolean> {
-		if (transfers && !(transfers instanceof ArtifactReadView) && "lend" in transfers) {
-			const loan = transfers.lend();
-			try {
-				return await this.restore(references, loan.transfer, signal);
-			} finally {
-				loan.release();
-			}
-		}
 		const sizes = new Map<Sha256Digest, number>();
 		for (const reference of references) validateArtifact(reference, sizes);
-		const source = transfers instanceof ArtifactReadView ? transfers : undefined;
-		const supplied =
-			transfers && !source
-				? new Map((transfers as readonly ArtifactTransfer[]).map((value) => [value.reference.digest, value]))
-				: undefined;
-		if (supplied && supplied.size !== (transfers as readonly ArtifactTransfer[]).length)
-			throw new Error("duplicate artifact transfer");
-		if (supplied) {
-			for (const digest of sizes.keys()) {
-				if (!supplied.has(digest)) return false;
-			}
-		}
-		if (sizes.size && !supplied && this.resident) {
+		const source = retained instanceof ArtifactReadView ? retained : undefined;
+		if (sizes.size && this.resident) {
 			if (this.lifetime.sealed || source?.lifetime.sealed) throw new Error("artifact lease is closed");
 			signal?.throwIfAborted();
 			const explicit = source === this.cas.currentCapture() ? undefined : source;
@@ -618,9 +589,7 @@ export class ArtifactReadView implements VerifiedArtifactClosure {
 		await mapFilesystem(
 			[...sizes],
 			async ([digest, size]) => {
-				if (!complete) return;
-				const retained = supplied?.get(digest);
-				if (!(await this.add({ digest, size }, signal, source ?? retained))) complete = false;
+				if (complete && !(await this.add({ digest, size }, signal, source))) complete = false;
 			},
 			signal,
 		);
@@ -648,30 +617,23 @@ export class ArtifactReadView implements VerifiedArtifactClosure {
 		return committed;
 	}
 	private async sealToImage(
-		source: Buffer | { readonly handle: FilesystemObjectHandle; readonly size: number; readonly digest: Sha256Digest },
+		source: { readonly handle: FilesystemObjectHandle; readonly size: number; readonly digest: Sha256Digest },
 		signal?: AbortSignal,
 	): Promise<{ handle: FilesystemObjectHandle; stat: BigIntStats }> {
 		const blockBytes = artifactBlockBytes();
-		if (Buffer.isBuffer(source) && source.length <= blockBytes) return createSealedArtifactImage(source);
 		const snapshot = await openArtifactImage();
 		try {
-			const size = Buffer.isBuffer(source) ? source.length : source.size;
-			const hash = Buffer.isBuffer(source) ? undefined : createHash("sha256");
-			for (let offset = 0; offset < size; ) {
+			const hash = createHash("sha256");
+			for (let offset = 0; offset < source.size; ) {
 				signal?.throwIfAborted();
-				let block: Buffer;
-				if (Buffer.isBuffer(source)) {
-					block = source.subarray(offset, offset + blockBytes);
-				} else {
-					block = Buffer.allocUnsafe(Math.min(blockBytes, size - offset));
-					await readArtifactRange(source.handle, block, offset, signal);
-					hash!.update(block);
-				}
+				const block = Buffer.allocUnsafe(Math.min(blockBytes, source.size - offset));
+				await readArtifactRange(source.handle, block, offset, signal);
+				hash.update(block);
 				await snapshot.writeFile(block);
 				offset += block.length;
 			}
-			if (hash && `sha256:${hash.digest("hex")}` !== (source as { readonly digest: Sha256Digest }).digest)
-				throw new Error(`artifact integrity check failed for ${(source as { readonly digest: Sha256Digest }).digest}`);
+			if (`sha256:${hash.digest("hex")}` !== source.digest)
+				throw new Error(`artifact integrity check failed for ${source.digest}`);
 			if (!sealArtifactImage(snapshot.fd, true)) throw new Error("artifact image sealing failed");
 			return { handle: snapshot, stat: await snapshot.stat({ bigint: true }) };
 		} catch (error) {
@@ -701,50 +663,39 @@ export class ArtifactReadView implements VerifiedArtifactClosure {
 	async add(
 		reference: ArtifactReference,
 		signal?: AbortSignal,
-		supplied?: ArtifactTransfer | ArtifactReadView,
+		supplied?: ArtifactReadView,
 	): Promise<boolean> {
 		return this.lifetime.admit(async () => {
 			signal?.throwIfAborted();
 			validateArtifact(reference);
-			if (supplied instanceof ArtifactReadView && supplied.lifetime.sealed)
-				throw new Error("artifact lease is closed");
+			if (supplied?.lifetime.sealed) throw new Error("artifact lease is closed");
 			if (this.values.has(reference.digest)) {
 				if (!this.has(reference)) throw new Error("conflicting artifact size");
 				return true;
 			}
 			this.checkBudget(reference);
-			if (supplied instanceof ArtifactReadView) {
-				if (supplied.has(reference)) {
-					const value = supplied.value(reference);
-					if (this.retainValue(value)) return true;
-					const bytes = Buffer.allocUnsafe(reference.size);
-					await value.object!.borrow(async (handle) => {
-						if (value.inMemory) readExactSync(handle.fd, bytes, bytes.length, 0);
-						else await readArtifactRange(handle, bytes, 0, signal);
-					});
-					signal?.throwIfAborted();
-					this.commitValue(reference, { image: bytes });
-					return true;
-				}
-				supplied = undefined;
+			if (supplied?.has(reference)) {
+				const value = supplied.value(reference);
+				if (this.retainValue(value)) return true;
+				const bytes = Buffer.allocUnsafe(reference.size);
+				await value.object!.borrow(async (handle) => {
+					if (value.inMemory) readExactSync(handle.fd, bytes, bytes.length, 0);
+					else await readArtifactRange(handle, bytes, 0, signal);
+				});
+				signal?.throwIfAborted();
+				this.commitValue(reference, { image: bytes });
+				return true;
 			}
-			if (
-				supplied &&
-				(supplied.reference.digest !== reference.digest || supplied.reference.size !== reference.size)
-			)
-				throw new Error("artifact transfer identity mismatch");
-			if (!supplied) {
-				const cached = await this.cas.borrowCached(reference, signal);
-				if (cached) {
-					try {
-						if (this.values.has(reference.digest)) {
-							if (!this.has(reference)) throw new Error("conflicting artifact size");
-							return true;
-						}
-						if (this.retainValue(cached)) return true;
-					} finally {
-						void releaseArtifact(cached)?.catch(() => {});
+			const cached = await this.cas.borrowCached(reference, signal);
+			if (cached) {
+				try {
+					if (this.values.has(reference.digest)) {
+						if (!this.has(reference)) throw new Error("conflicting artifact size");
+						return true;
 					}
+					if (this.retainValue(cached)) return true;
+				} finally {
+					void releaseArtifact(cached)?.catch(() => {});
 				}
 			}
 			const readSmall = reference.size <= artifactBlockBytes() || !this.canPinDescriptor();
@@ -753,41 +704,25 @@ export class ArtifactReadView implements VerifiedArtifactClosure {
 			let handle: FilesystemObjectHandle | undefined;
 			const maxCacheBytes = Math.min(Math.floor(this.limits.maxStoredBytes / 2), this.limits.maxReadBytes);
 			const maxCacheDescriptors = Math.floor(this.limits.maxOpenChunks / 2);
-			const commitAndRemember = (
-				value: { readonly object?: FilesystemObjectLease; readonly image?: Buffer; readonly inMemory?: true },
-				stat: BigIntStats | undefined,
-				takenAtMs: number,
-				pathOnDisk: string | undefined,
-			) => {
-				const committed = this.commitValue(reference, value);
-				if (committed) {
-					handle = undefined;
-					if (stat && pathOnDisk)
-						this.cas.rememberCached(committed, stat, takenAtMs, pathOnDisk, maxCacheBytes, maxCacheDescriptors);
-				}
-				return true;
-			};
 			try {
-				const artifactPath = !supplied ? this.cas.artifactPath(reference.digest) : undefined;
+				const artifactPath = this.cas.artifactPath(reference.digest);
 				const takenAtMs = Date.now();
 				let diskStat: BigIntStats | undefined;
 				let image: Buffer | undefined;
 				let digestVerified = false;
-				if (supplied) {
-					image = Buffer.from(supplied.bytes);
-				} else if (readSmall && process.platform === "linux") {
-					const loaded = readSmallArtifactSync(artifactPath!, reference.size, reference.digest);
+				if (readSmall && process.platform === "linux") {
+					const loaded = readSmallArtifactSync(artifactPath, reference.size, reference.digest);
 					if (!loaded) return false;
 					diskStat = loaded.stat;
 					image = loaded.bytes;
 					digestVerified = true;
 				} else if (readSmall) {
 					image = await withFilesystemReadView(undefined, async (view) => {
-						diskStat = await view.stat(artifactPath!, true).catch(() => undefined);
-						return readOptional(artifactPath!, reference.size, signal, view);
+						diskStat = await view.stat(artifactPath, true).catch(() => undefined);
+						return readOptional(artifactPath, reference.size, signal, view);
 					});
 				}
-				if (!image && pin && !readSmall) handle = await openArtifactFile(artifactPath!);
+				if (!image && pin && !readSmall) handle = await openArtifactFile(artifactPath);
 				if (!image && !handle) return false;
 				const fileStat = handle && (await handle.stat({ bigint: true }));
 				if (fileStat) diskStat = fileStat;
@@ -811,10 +746,12 @@ export class ArtifactReadView implements VerifiedArtifactClosure {
 				const handleStat = sealedStat ?? (handle && (await handle.stat({ bigint: true })));
 				signal?.throwIfAborted();
 				const object = handle && new FilesystemObjectLease(handle, handleStat!, true);
-				return commitAndRemember(
-					{ object, image, ...(inMemory ? { inMemory: true } : {}) },
-					!supplied ? diskStat : undefined, takenAtMs, artifactPath,
-				);
+				const committed = this.commitValue(reference, { object, image, ...(inMemory ? { inMemory: true } : {}) });
+				if (committed) {
+					handle = undefined;
+					if (diskStat) this.cas.rememberCached(committed, diskStat, takenAtMs, artifactPath, maxCacheBytes, maxCacheDescriptors);
+				}
+				return true;
 			} finally {
 				if (pin) this.pendingDescriptors--;
 				await handle?.close().catch(() => {});
@@ -838,13 +775,6 @@ export class ArtifactReadView implements VerifiedArtifactClosure {
 			else await readArtifactRange(value.object!.handle, result, offset);
 			return result;
 		});
-	}
-	lend(_retain = true) {
-		const transfer: ArtifactTransfer[] = [...this.values.values()].map(({ reference }) => ({
-			reference,
-			bytes: this.read(reference),
-		}));
-		return { transfer, release: () => {} };
 	}
 	dispose(): Promise<void> {
 		return this.lifetime.dispose(async () => {
@@ -1105,7 +1035,7 @@ export class ProvenanceCertificateStore {
 	loadArtifacts(
 		input: readonly ArtifactReference[] | ProcessProvenanceCertificate,
 		signal?: AbortSignal,
-		retained?: ArtifactSource,
+		retained?: VerifiedArtifactClosure,
 		resident?: ResidentArtifactPool,
 	): Promise<VerifiedArtifactClosure | undefined> {
 		return this.read(async (signal) => {
@@ -1439,20 +1369,14 @@ export class ProvenanceCertificateStore {
 		this.inputEntrySummaries.set(id, summary);
 		return summary;
 	}
-	private rememberInputEntrySummary(
-		id: Sha256Digest,
-		payload: unknown,
-	): readonly (readonly [string, string, boolean])[] {
+	private rememberInputEntrySummary(id: Sha256Digest, payload: unknown): readonly (readonly [string, string, boolean])[] {
 		const rawEntries = (payload as { entries?: unknown } | null)?.entries;
 		const summary: (readonly [string, string, boolean])[] = [];
 		if (Array.isArray(rawEntries)) {
 			for (const item of rawEntries) {
 				if (!Array.isArray(item) || typeof item[0] !== "string") continue;
 				const meta = item[1] as { type?: unknown; content?: unknown } | null | undefined;
-				const kind = typeof meta?.type === "string" ? meta.type : "";
-				const hasContent =
-					meta !== null && typeof meta === "object" && meta.content !== undefined && meta.content !== null;
-				summary.push([item[0], kind, hasContent]);
+				summary.push([item[0], typeof meta?.type === "string" ? meta.type : "", meta !== null && typeof meta === "object" && meta.content != null]);
 			}
 		}
 		return this.touchInputEntrySummary(id, summary);
@@ -1461,90 +1385,62 @@ export class ProvenanceCertificateStore {
 		ids: readonly Sha256Digest[],
 		signal: AbortSignal,
 	): Promise<readonly (readonly [Sha256Digest, readonly (readonly [string, string, boolean])[]])[]> {
-		const buildSql = (validated: boolean) => `
-			SELECT
-				i.id AS id,
-				(
-					SELECT json_group_array(json_array(
-						e.value ->> 0,
-						e.value ->> '$[1].type',
-						IFNULL(json_type(e.value, '$[1].content'), 'null') <> 'null'
-					))
-					FROM json_each(${validated ? "CASE WHEN json_valid(i.value) THEN i.value END" : "i.value"}, '$.payload.entries') AS e
-					WHERE e.type = 'array'
-				) AS entries
-			FROM input_versions AS i
-			WHERE i.id IN (SELECT value FROM json_each(?))`;
-		const loadSingleSliced = async (
-			id: Sha256Digest,
-		): Promise<readonly [Sha256Digest, readonly (readonly [string, string, boolean])[]]> => {
+		const summarySql = `
+			SELECT i.id AS id, (
+				SELECT json_group_array(json_array(e.value ->> 0, e.value ->> '$[1].type', IFNULL(json_type(e.value, '$[1].content'), 'null') <> 'null'))
+				FROM json_each(CASE WHEN json_valid(i.value) THEN i.value END, '$.payload.entries') AS e WHERE e.type = 'array'
+			) AS entries
+			FROM input_versions AS i WHERE i.id IN (SELECT value FROM json_each(?))`;
+		const loadSingleSliced = async (id: Sha256Digest): Promise<readonly [Sha256Digest, readonly (readonly [string, string, boolean])[]]> => {
 			const summary: (readonly [string, string, boolean])[] = [];
 			const step = Math.max(1, Math.floor(this.maxReadBytes / 256));
 			for (let offset = 0; ; offset += step) {
 				const slice = await this.query(
-					`SELECT
-						e.value ->> 0 AS p,
-						e.value ->> '$[1].type' AS k,
-						IFNULL(json_type(e.value, '$[1].content'), 'null') <> 'null' AS c
-					FROM input_versions AS i,
-						json_each(CASE WHEN json_valid(i.value) THEN i.value END, '$.payload.entries') AS e
-					WHERE i.id = ? AND e.type = 'array'
-					LIMIT ? OFFSET ?`,
+					`SELECT e.value ->> 0 AS p, e.value ->> '$[1].type' AS k, IFNULL(json_type(e.value, '$[1].content'), 'null') <> 'null' AS c
+					FROM input_versions AS i, json_each(CASE WHEN json_valid(i.value) THEN i.value END, '$.payload.entries') AS e
+					WHERE i.id = ? AND e.type = 'array' LIMIT ? OFFSET ?`,
 					[id, step, offset],
 					signal,
 				);
-				for (const item of slice) {
-					if (typeof item.p === "string")
-						summary.push([item.p, typeof item.k === "string" ? item.k : "", item.c === 1]);
-				}
+				for (const item of slice)
+					if (typeof item.p === "string") summary.push([item.p, typeof item.k === "string" ? item.k : "", item.c === 1]);
 				if (slice.length < step) break;
 			}
 			return [id, this.touchInputEntrySummary(id, summary)] as const;
 		};
-		const loadChunk = async (
-			chunk: readonly Sha256Digest[],
-		): Promise<readonly (readonly [Sha256Digest, readonly (readonly [string, string, boolean])[]])[]> => {
+		const loadChunk = async (chunk: readonly Sha256Digest[]): Promise<readonly (readonly [Sha256Digest, readonly (readonly [string, string, boolean])[]])[]> => {
 			if (!chunk.length) return [];
-			const param = [JSON.stringify(chunk)];
 			let rows: Record<string, SQLOutputValue>[];
 			try {
-				rows = await this.query(buildSql(false), param, signal);
+				rows = await this.query(summarySql, [JSON.stringify(chunk)], signal);
 			} catch (error) {
 				if (error instanceof Error && error.message.includes("SQLite read result budget exceeded")) {
 					if (chunk.length === 1) return [await loadSingleSliced(chunk[0]!)];
 					const mid = Math.ceil(chunk.length / 2);
 					return [...(await loadChunk(chunk.slice(0, mid))), ...(await loadChunk(chunk.slice(mid)))];
 				}
-				if (!(error instanceof Error) || !/json/i.test(error.message)) throw error;
-				rows = await this.query(buildSql(true), param, signal);
+				throw error;
 			}
 			const results: [Sha256Digest, readonly (readonly [string, string, boolean])[]][] = [];
 			for (const row of rows) {
-				const id = row.id;
-				if (!isSha256Digest(id)) continue;
+				if (!isSha256Digest(row.id)) continue;
 				const summary: (readonly [string, string, boolean])[] = [];
 				if (typeof row.entries === "string" && row.entries !== "[]") {
 					try {
 						const parsed = JSON.parse(row.entries) as unknown;
-						if (Array.isArray(parsed)) {
-							for (const item of parsed) {
-								if (!Array.isArray(item) || typeof item[0] !== "string") continue;
-								summary.push([item[0], typeof item[1] === "string" ? item[1] : "", item[2] === 1]);
-							}
-						}
-					} catch {
-						// Keep an empty summary for malformed entry projections.
-					}
+						if (Array.isArray(parsed))
+							for (const item of parsed)
+								if (Array.isArray(item) && typeof item[0] === "string")
+									summary.push([item[0], typeof item[1] === "string" ? item[1] : "", item[2] === 1]);
+					} catch { /* Keep an empty summary for malformed entry projections. */ }
 				}
-				results.push([id, this.touchInputEntrySummary(id, summary)]);
+				results.push([row.id, this.touchInputEntrySummary(row.id, summary)]);
 			}
 			return results;
 		};
 		const batchSize = Math.max(1, Math.min(ids.length, Math.floor(this.maxReadBytes / 512)));
 		const all: (readonly [Sha256Digest, readonly (readonly [string, string, boolean])[]])[] = [];
-		for (let offset = 0; offset < ids.length; offset += batchSize) {
-			all.push(...(await loadChunk(ids.slice(offset, offset + batchSize))));
-		}
+		for (let offset = 0; offset < ids.length; offset += batchSize) all.push(...(await loadChunk(ids.slice(offset, offset + batchSize))));
 		return all;
 	}
 	/** One read snapshot supplies path hints for a whole resource query, filtering by path before capping at limit. */
@@ -2220,17 +2116,9 @@ export class ProvenanceCertificateStore {
 	}
 	private async openReadonly(signal: AbortSignal) {
 		const target = path.join(this.root, "metadata.sqlite");
-		let present: ReturnType<typeof statSync> | undefined;
-		if (process.platform === "linux") {
-			try {
-				present = statSync(target, { bigint: true });
-			} catch (error) {
-				if (!missing(error)) throw error;
-				present = undefined;
-			}
-		} else {
-			present = await stat(target, { bigint: true }).catch(ignoreMissing);
-		}
+		let present: BigIntStats | undefined;
+		try { present = statSync(target, { bigint: true }); }
+		catch (error) { if (!missing(error)) throw error; }
 		if (!present) {
 			this.readonlyDb?.db.close();
 			this.readonlyDb = undefined;
@@ -2250,6 +2138,11 @@ export class ProvenanceCertificateStore {
 		const handle = this.readonlyDb!;
 		return { handle, prepareCached: (query: string) => this.prepareReadonly(handle, query) };
 	}
+	private withReadonlyTransaction<T>(handle: { readonly db: DatabaseSync }, run: () => T): T {
+		handle.db.exec("BEGIN");
+		try { return run(); }
+		finally { if (handle.db.isTransaction) handle.db.exec("ROLLBACK"); }
+	}
 	private async certificateIndexFromOpened(
 		opened: NonNullable<Awaited<ReturnType<ProvenanceCertificateStore["openReadonly"]>>>,
 		signal: AbortSignal,
@@ -2261,20 +2154,15 @@ export class ProvenanceCertificateStore {
 		const readRev = () => Number((prepareCached("SELECT revision FROM changes WHERE path = ''").get() as { revision?: number | bigint } | undefined)?.revision ?? 0);
 		if (this.certIndex?.dev === handle.dev && this.certIndex.ino === handle.ino && this.certIndex.revision === readRev())
 			return this.certIndex;
-		handle.db.exec("BEGIN");
-		try {
-			const revision = readRev();
-			const index = new CertificateIndex();
+		return this.withReadonlyTransaction(handle, () => {
+			const revision = readRev(), index = new CertificateIndex();
 			for (const row of prepareCached("SELECT executable, weakKey, json_extract(value, '$.prototype.argvDigest') AS argvDigest FROM certificates").iterate()) {
 				signal.throwIfAborted();
 				const exe = String(row.executable ?? "");
-				index.add(exe, String(row.weakKey ?? ""), typeof row.argvDigest === "string" && isSha256Digest(row.argvDigest)
-					? processCommandKey(exe, row.argvDigest) : undefined);
+				index.add(exe, String(row.weakKey ?? ""), typeof row.argvDigest === "string" && isSha256Digest(row.argvDigest) ? processCommandKey(exe, row.argvDigest) : undefined);
 			}
 			return (this.certIndex = Object.assign(index, { dev: handle.dev, ino: handle.ino, revision }));
-		} finally {
-			if (handle.db.isTransaction) handle.db.exec("ROLLBACK");
-		}
+		});
 	}
 	private async queryReadonly(
 		sql: string,
@@ -2284,23 +2172,18 @@ export class ProvenanceCertificateStore {
 		const opened = await this.openReadonly(signal);
 		if (!opened) return;
 		const { handle, prepareCached } = opened;
-		const database = handle.db;
-		database.exec("BEGIN");
-		try {
-			if (!this.ensureReadonlySchemaSync(handle, true)) return;
+		return this.withReadonlyTransaction(handle, () => {
+			if (!this.ensureReadonlySchemaSync(handle, true)) return undefined;
 			const rows: Record<string, SQLOutputValue>[] = [];
 			let bytes = 0;
-			const maxReadBytes = this.maxReadBytes;
 			for (const row of prepareCached(sql).iterate(...parameters)) {
 				signal.throwIfAborted();
 				bytes += sqliteRowBytes(row);
-				if (bytes > maxReadBytes) throw new Error("SQLite read result budget exceeded");
+				if (bytes > this.maxReadBytes) throw new Error("SQLite read result budget exceeded");
 				rows.push(row);
 			}
 			return rows;
-		} finally {
-			if (database.isTransaction) database.exec("ROLLBACK");
-		}
+		});
 	}
 	private async exclusive<T>(
 		operation: (database: DatabaseSync) => Promise<T>,

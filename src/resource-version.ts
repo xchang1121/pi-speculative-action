@@ -91,13 +91,7 @@ export type ToolFilesystemStat = {
 };
 /** Filesystem capabilities supplied by an execution world, never ambient host defaults. */
 export interface ToolFilesystemOperations {
-	readonly computeStep?: <Value>(
-		request: ComputeStepRequest,
-		calculate: (view: ToolFilesystemOperations, signal: AbortSignal) => Value | Promise<Value>,
-		signal?: AbortSignal,
-	) => Promise<Value>;
 	readonly readFile: (target: string, maxBytes?: number) => Promise<Buffer>;
-	readonly readFileRange?: (target: string, offset: number, length: number) => Promise<Buffer>;
 	readonly access: (target: string, writable?: boolean) => Promise<void>;
 	readonly exists?: (target: string) => boolean | Promise<boolean>;
 	/** `entry` does not follow the final link; includeSize=false returns only type/path fields and their evidence. */
@@ -752,11 +746,6 @@ type ResourceViewOptions = Partial<
 const DISPOSED_SNAPSHOT = new Error("resource_snapshot_disposed");
 /** Token-owned input data, not a filesystem cache or authority to execute host functions. */
 export class ResourceReadView {
-	computeStep = <Value>(
-		request: ComputeStepRequest,
-		calculate: (view: ToolFilesystemOperations, signal: AbortSignal) => Value | Promise<Value>,
-		signal?: AbortSignal,
-	): Promise<Value> => computeStepInView(this, request, calculate, signal);
 	private readonly entries: Map<
 		string,
 		CapturedResource & {
@@ -941,6 +930,20 @@ export class ResourceReadView {
 		}
 		return this.byDependency;
 	}
+	private static entryBytes(key: string, entry: CapturedResource): number {
+		let bytes =
+			96 + Buffer.byteLength(key) + entry.type.length +
+			(entry.realPath ? Buffer.byteLength(entry.realPath) : 0) +
+			(entry.dependency ? Buffer.byteLength(entry.dependency) : 0) +
+			(entry.metadata?.dependency ? Buffer.byteLength(entry.metadata.dependency) : 0);
+		if (entry.type === "file") bytes += contentMemory(entry.content) + (entry.version ? 160 : 0);
+		else if (entry.type === "directory" && entry.entries) {
+			bytes += 32;
+			for (const name of entry.entries) bytes += Buffer.byteLength(name) + 16;
+		} else if (entry.type === "alias")
+			bytes += 48 + (entry.target ? Buffer.byteLength(entry.target) : 0) + (entry.link ? Buffer.byteLength(entry.link) : 0);
+		return bytes;
+	}
 	/** Revoke data only; old outputs keep their immutable observations for exact validation. */
 	invalidate(dependencies: ReadonlySet<string>): readonly string[] {
 		const removed: string[] = [];
@@ -962,14 +965,9 @@ export class ResourceReadView {
 			if (!entry) continue;
 			const dependency = entry.metadata?.dependency;
 			if (dependency && !dependencies.has(dependency) && entry.type !== "alias") {
-				const bytes =
-					Buffer.byteLength(target) +
-					Buffer.byteLength(entry.realPath ?? "") +
-					Buffer.byteLength(dependency) * 2 +
-					64 +
-					(entry.metadata?.computation ? 32 : 0);
-				const updated = { ...resourceMetadata(entry, dependency), bytes };
-				this.entries.set(target, updated);
+				const retained = resourceMetadata(entry, dependency);
+				const bytes = ResourceReadView.entryBytes(target, retained);
+				this.entries.set(target, { ...retained, bytes });
 				this.capturedBytes -= entry.bytes - bytes;
 			} else {
 				this.entries.delete(target);
@@ -1032,25 +1030,7 @@ export class ResourceReadView {
 			(entry.type === "directory" && previous?.type === "directory" && entry.entries === undefined);
 		const retained = redundant && !sameMetadata ? previous! : { ...(redundant ? previous! : entry), metadata };
 
-		let bytes =
-			96 +
-			Buffer.byteLength(key) +
-			retained.type.length +
-			(retained.realPath ? Buffer.byteLength(retained.realPath) : 0) +
-			(retained.dependency ? Buffer.byteLength(retained.dependency) : 0) +
-			(retained.metadata?.dependency ? Buffer.byteLength(retained.metadata.dependency) : 0);
-		if (retained.type === "file") {
-			bytes += contentMemory(retained.content) + (retained.version ? 160 : 0);
-		} else if (retained.type === "directory" && retained.entries) {
-			bytes += 32;
-			for (const name of retained.entries) bytes += Buffer.byteLength(name) + 16;
-		} else if (retained.type === "alias") {
-			bytes +=
-				48 +
-				(retained.target ? Buffer.byteLength(retained.target) : 0) +
-				(retained.link ? Buffer.byteLength(retained.link) : 0);
-		}
-
+		const bytes = ResourceReadView.entryBytes(key, retained);
 		const additional = bytes - (previous?.bytes ?? 0) - reservedBytes;
 		if (!this.reserve(Math.max(0, additional))) return;
 		this.capturedBytes += Math.min(0, additional);
@@ -1084,13 +1064,11 @@ export class ResourceReadView {
 		const entry = await this.get(target, "names");
 		return entry.type === "directory" && entry.entries ? [...entry.entries] : this.unproven(target);
 	};
-	readFile = (target: string, maxBytes?: number): Promise<Buffer> =>
-		this.readFileRange(target, 0, maxBytes ?? Number.MAX_SAFE_INTEGER);
-	readFileRange = async (target: string, offset: number, length: number): Promise<Buffer> => {
-		if (!isSafeCount(offset) || !isSafeCount(length)) throw new Error("invalid content read budget");
+	readFile = async (target: string, maxBytes = Number.MAX_SAFE_INTEGER): Promise<Buffer> => {
+		if (!isSafeCount(maxBytes)) throw new Error("invalid content read budget");
 		const entry = await this.get(target, "content");
 		if (entry.type !== "file" || entry.content === undefined) return this.unproven(target);
-		return readContent(entry.content, offset, length);
+		return readContent(entry.content, 0, maxBytes);
 	};
 	/** Borrow immutable bytes or directory names from a stat-verified local input token. */
 	snapshotInput(target: string, consumer?: ResourceReadView): ResourceInput | undefined {
@@ -1498,6 +1476,12 @@ export class ResourceReadView {
 						memory: this.memory,
 					})
 				: this;
+		const observedMetadata = (entry: CapturedResource) => {
+			if (!entry.metadata) return undefined;
+			const dependency = entry.metadata.dependency && observations.has(entry.metadata.dependency) ? entry.metadata.dependency : undefined;
+			if (dependency === undefined && entry.metadata.size === undefined) return undefined;
+			return { ...(dependency !== undefined ? { dependency } : {}), ...(entry.metadata.size !== undefined ? { size: entry.metadata.size } : {}) };
+		};
 		try {
 			if (aggregate !== this)
 				for (const source of sources) {
@@ -1510,21 +1494,10 @@ export class ResourceReadView {
 									? resourceMetadata(entry, entry.metadata.dependency)
 									: undefined;
 						if (!selected) continue;
-						const metaDep =
-							selected.metadata?.dependency && observations.has(selected.metadata.dependency)
-								? selected.metadata.dependency
-								: undefined;
 						aggregate.capture(target, {
 							...selected,
 							computation: selected.type === "file" && selected.content ? selected.computation : undefined,
-							metadata:
-								selected.metadata && (metaDep !== undefined || selected.metadata.size !== undefined)
-									? {
-											...selected.metadata,
-											dependency: metaDep,
-											computation: undefined,
-										}
-									: undefined,
+							metadata: observedMetadata(selected),
 						});
 					}
 				}
@@ -1534,17 +1507,7 @@ export class ResourceReadView {
 				[...aggregate.entries],
 				async ([target, entry]): Promise<PersistentResourceEntry> => {
 					const { type, realPath, dependency } = entry;
-					const metaDep =
-						entry.metadata?.dependency && observations.has(entry.metadata.dependency)
-							? entry.metadata.dependency
-							: undefined;
-					const metadata =
-						entry.metadata && (metaDep !== undefined || entry.metadata.size !== undefined)
-							? {
-									...(metaDep !== undefined ? { dependency: metaDep } : {}),
-									...(entry.metadata.size !== undefined ? { size: entry.metadata.size } : {}),
-								}
-							: undefined;
+					const metadata = observedMetadata(entry);
 					let content: ChunkedContentManifest | undefined;
 					if (type === "file" && entry.content) {
 						const bytes = entry.content;
@@ -3797,11 +3760,7 @@ async function fingerprintDependencies(
 			if (info.isSymbolicLink() || resolvedPath === undefined) return undefined;
 			assertInside(realRoot, resolvedPath);
 			const identity = filesystemPathKey(resolvedPath);
-			const memoizeSettled = (
-				memoKey: string,
-				payload: string | readonly string[],
-				build: () => { readonly value: unknown; readonly stamp: string },
-			) => {
+			const memoizeSettled = (memoKey: string, payload: string | readonly string[], build: () => { readonly value: unknown; readonly stamp: string }) => {
 				const hit = settledFingerprints.get(memoKey);
 				if (hit && hit.keyPath === keyPath && hit.resolved === identity && hit.payload === payload)
 					return { ...dependency, fingerprint: hit.fingerprint, stamp: needStamp ? hit.stamp : "", bytesRead: 0, filesRead: 0 };
@@ -3814,31 +3773,20 @@ async function fingerprintDependencies(
 				const meta = buildMetaResult(dependency.path, scope, info, resolvedPath, identity, dependencyKey(dependency), computation);
 				return { ...dependency, fingerprint: digest({ path: keyPath, scope, value: meta.value }), stamp: meta.stamp, bytesRead: 0, filesRead: 0 };
 			}
+			const depKey = dependencyKey(dependency);
 			if (scope === "content" && info.isFile()) {
 				const cached = cachedCapture(info, resolvedPath);
 				if (!cached) return undefined;
 				assertInside(realRoot, cached.realPath);
-				if (view?.verifyingInputs) {
-					view.capture(dependency.path, {
-						type: "file",
-						realPath: cached.realPath,
-						dependency: dependencyKey(dependency),
-						version: { hash: cached.hash, size: cached.bytesRead },
-					});
-				}
+				if (view?.verifyingInputs)
+					view.capture(dependency.path, { type: "file", realPath: cached.realPath, dependency: depKey, version: { hash: cached.hash, size: cached.bytesRead } });
 				return memoizeSettled(`c\0${statStamp(info)}`, cached.hash, () => fingerprintFile(cached, true));
 			}
 			if (scope === "names" && info.isDirectory()) {
 				const cached = cachedDirectoryNames(info, resolvedPath);
 				if (!cached) return undefined;
-				if (view?.verifyingInputs) {
-					view.capture(dependency.path, {
-						type: "directory",
-						realPath: resolvedPath,
-						dependency: dependencyKey(dependency),
-						entries: cached,
-					});
-				}
+				if (view?.verifyingInputs)
+					view.capture(dependency.path, { type: "directory", realPath: resolvedPath, dependency: depKey, entries: cached });
 				return memoizeSettled(`n\0${statStamp(info)}`, cached, () => fingerprintDirectory(info, resolvedPath, cached, [], true));
 			}
 			return undefined;

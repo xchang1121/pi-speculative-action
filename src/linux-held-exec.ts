@@ -826,10 +826,7 @@ export function bindExecutionDomainProof(
 					},
 				};
 			},
-			snapshot() {
-				if (domain.closed) return bind(undefined, "execution record owner is closed", false);
-				return bind(domain.version(), initReason, false);
-			},
+			snapshot() { return this.at(domain.version()); },
 			at(customSince: bigint | undefined) {
 				if (domain.closed) return bind(undefined, "execution record owner is closed", false);
 				return bind(customSince, initReason, false);
@@ -1305,11 +1302,7 @@ export function executionDomainProof(
 	return bindExecutionDomainProof(domain, root, initReason, { owned: true, namespace });
 }
 export interface HeldExecProcess {
-	/** Host-owned launch identity and ordered exec event; never a reusable bare PID. */
-	readonly id: string;
-	readonly sequence: number;
 	readonly pid: number;
-	readonly tracerPid: number;
 	readonly sourceRoot: string;
 	readonly scope?: ExecutionScope;
 	readonly signal?: AbortSignal;
@@ -1334,10 +1327,8 @@ export interface HeldExecClock {
 export interface HeldExecTiming {
 	readonly requestedAt: number;
 	readonly completedAt: number;
-	readonly committedAt?: number;
 	readonly barrier: "none" | "descriptors";
 	readonly outcome: "continued" | "adopted" | "declined" | "failed";
-	readonly native?: HeldExecClock;
 }
 export type HeldExecDecision = {
 	readonly observeTiming?: (timing: HeldExecTiming) => void;
@@ -1700,7 +1691,6 @@ export class LinuxHeldExecBoundary {
 			signal,
 			observer,
 			retire,
-			sequence: 0,
 			failure: undefined as Error | undefined,
 			probe: options.probe && startupScope.exit(() => AsyncResource.bind(options.probe!)),
 			decide: startupScope.exit(() => AsyncResource.bind(options.decide)),
@@ -1749,9 +1739,7 @@ export class LinuxHeldExecBoundary {
 		let prepared = false;
 		let active: ActiveExecution | undefined;
 		let decision: HeldExecDecision | undefined;
-		let native: HeldExecClock | undefined;
 		let completedAt: number | undefined;
-		let committedAt: number | undefined;
 		let barrierUsed: HeldExecTiming["barrier"] | undefined;
 		let outcome: HeldExecTiming["outcome"] = "declined";
 		const { promise: pending, resolve: release } = Promise.withResolvers<void>();
@@ -1766,10 +1754,7 @@ export class LinuxHeldExecBoundary {
 			}
 			active.signal.throwIfAborted();
 			const heldProcess: HeldExecProcess = {
-				id: `${request.execution}:${++active.sequence}`,
-				sequence: active.sequence,
 				pid: request.pid,
-				tracerPid: request.tracer,
 				sourceRoot: active.sourceRoot,
 				scope: active.scope,
 				signal: active.signal,
@@ -1800,7 +1785,7 @@ export class LinuxHeldExecBoundary {
 						completedAt = performance.now();
 						outcome = "continued";
 						if (!decision.observeCompletion) return void socket.end("C\n");
-						native = await observeCompletion(socket, decision.observeCompletion);
+						const native = await observeCompletion(socket, decision.observeCompletion);
 						if (native) completedAt = native.startedAt;
 						return;
 					}
@@ -1839,7 +1824,6 @@ export class LinuxHeldExecBoundary {
 				if (done === "N") return void socket.end();
 				prepared = true;
 				if (done !== "D") throw new Error("held-exec adoption completion is unknown");
-				committedAt = performance.now();
 			} else {
 				const acknowledgement = await readLine(socket);
 				if (deferredBarrier) barrierUsed = active.barrier;
@@ -1868,13 +1852,11 @@ export class LinuxHeldExecBoundary {
 						throw error;
 					}
 					prepared = true;
-					committedAt = performance.now();
 					await expectAck("G\n", "A", "held-exec adoption was not acknowledged");
 					await expectAck("R\n", "D", "held-exec adoption completion is unknown");
 				} else {
 					prepared = true;
 					await expectAck("X\n", "D", "held-exec adoption completion is unknown");
-					committedAt = performance.now();
 				}
 			}
 			completedAt = performance.now();
@@ -1912,8 +1894,6 @@ export class LinuxHeldExecBoundary {
 						completedAt: completedAt ?? performance.now(),
 						barrier: barrierUsed ?? active.barrier,
 						outcome,
-						...(committedAt !== undefined ? { committedAt } : {}),
-						...(native ? { native } : {}),
 					});
 				} catch {
 					/* Timing evidence cannot replace the process outcome. */
@@ -2042,10 +2022,8 @@ function parseRequest(line: string): WireRequest | undefined {
 	}
 }
 export async function inheritedTracer(): Promise<string> {
-	const tracer = /^TracerPid:\s*([1-9]\d*)$/m.exec(
-		await readFile("/proc/self/status", "utf8").catch(() => ""),
-	)?.[1];
-	return tracer ? `: processes here are already traced by pid ${tracer}` : "";
+	const tracer = TRACER_PID_RE.exec(await readFile("/proc/self/status", "utf8").catch(() => ""))?.[1];
+	return tracer && tracer !== "0" ? `: processes here are already traced by pid ${tracer}` : "";
 }
 function heldBy({ pid, tracer }: WireRequest, observer: ChildProcess): string | undefined {
 	const alive = () => observer.pid === tracer && observer.exitCode === null && observer.signalCode === null;

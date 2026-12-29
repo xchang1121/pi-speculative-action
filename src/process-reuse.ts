@@ -62,7 +62,7 @@ import {
 	sealProcessCertificate,
 	serializedCertificateJson,
 } from "./provenance-certificate.ts";
-import type { ArtifactSource, ResidentArtifactPool, VerifiedArtifactClosure } from "./reuse-store.ts";
+import type { ResidentArtifactPool, VerifiedArtifactClosure } from "./reuse-store.ts";
 import { ArtifactReadView, ProvenanceCertificateStore } from "./reuse-store.ts";
 import { LeaseScope, RuntimeLifecycleLane, waitForCompletion } from "./runtime-lifecycle.ts";
 import { TimelineInterval } from "./task-timing.ts";
@@ -475,58 +475,58 @@ export async function withDependencyValidationScope<T>(
 		collect(root);
 		return conflict ? undefined : { status: "valid", proofs, validatedNode: rootEntry, filesRead: 0, bytesRead: 0 };
 	};
-	const makeScope = (source: FilesystemReadView): DependencyValidationScope => {
-		const usedViews = new Set<FilesystemReadView>();
-		const readView = (target: string) => {
-			const view = (typeof context.readView === "function" ? context.readView(target) : borrowed) ?? source;
-			if (view !== source) usedViews.add(view);
-			return view;
-		};
-		const canCacheList = Boolean(sharedCache && typeof context.readView !== "function");
-		const list = canCacheList && sharedCache!.listSource === source && sharedCache!.list
-			? sharedCache!.list
-			: (() => {
-					const built = sharedWalk((target) => captureFilesystemEntry(target, "directory", readView(target)));
-					if (canCacheList) { sharedCache!.listSource = source; sharedCache!.list = built; }
-					return built;
-				})();
-		return {
-			source,
-			syncStats: sharedCache?.syncStats ?? new Map(),
-			list,
-			observed: sharedCache?.observed ?? new Map(),
-			usedViews,
-			sharedCache,
-			cacheVersion,
-		};
+	const validateOne = (
+		rawCertificate: DynamicDependencyCertificateInput,
+		options: Partial<ProvenanceValidationContext> | undefined,
+		runInView: (checked: DynamicDependencyCertificate, merged: ProvenanceValidationContext) => Promise<DynamicDependencyValidation>,
+	) => {
+		const merged: ProvenanceValidationContext = { ...context, ...options };
+		const checked = checkCertificateEligibility(rawCertificate, merged.acceptedTaints);
+		return "status" in checked ? Promise.resolve(checked) : runInView(checked, merged);
 	};
 	if (sharedCache && !borrowed && typeof context.readView !== "function") {
-		return run((rawCertificate, options) => {
-			const merged: ProvenanceValidationContext = { ...context, ...options };
-			const checked = checkCertificateEligibility(rawCertificate, merged.acceptedTaints);
-			if ("status" in checked) return Promise.resolve(checked);
+		return run((raw, options) => validateOne(raw, options, (checked, merged) => {
 			const fastHit = tryCachedTree(checked, merged);
-			if (fastHit) return Promise.resolve(fastHit);
-			return withFilesystemReadView(undefined, (source) =>
-				validateDependenciesInView(checked, merged, source, makeScope(source)),
-			);
-		});
+			return fastHit
+				? Promise.resolve(fastHit)
+				: withFilesystemReadView(undefined, (source) =>
+						validateDependenciesInView(checked, merged, source, createValidationScope(source, context, borrowed, sharedCache, cacheVersion)),
+					);
+		}));
 	}
-	return withFilesystemReadView(
-		borrowed,
-		async (source) => {
-			const scope = makeScope(source);
-			const result = await run((rawCertificate, options) => {
-				const merged: ProvenanceValidationContext = { ...context, ...options };
-				const checked = checkCertificateEligibility(rawCertificate, merged.acceptedTaints);
-				return "status" in checked ? Promise.resolve(checked) : validateDependenciesInView(checked, merged, source, scope);
-			});
-			await borrowed?.verify();
-			for (const view of scope.usedViews) if (view !== borrowed) await view.verify();
-			return result;
+	return withFilesystemReadView(borrowed, async (source) => {
+		const scope = createValidationScope(source, context, borrowed, sharedCache, cacheVersion);
+		const result = await run((raw, options) => validateOne(raw, options, (checked, merged) => validateDependenciesInView(checked, merged, source, scope)));
+		await scope.verify(borrowed);
+		return result;
+	}, discard);
+}
+function createValidationScope(
+	source: FilesystemReadView, context: ProvenanceValidationContext,
+	borrowed: FilesystemReadView | undefined, sharedCache?: SharedValidationCache, cacheVersion?: bigint,
+): DependencyValidationScope {
+	const usedViews = new Set<FilesystemReadView>();
+	const readView = (target: string) => {
+		const view = (typeof context.readView === "function" ? context.readView(target) : borrowed) ?? source;
+		if (view !== source) usedViews.add(view);
+		return view;
+	};
+	const canCacheList = Boolean(sharedCache && typeof context.readView !== "function");
+	const list = canCacheList && sharedCache!.listSource === source && sharedCache!.list
+		? sharedCache!.list
+		: (() => {
+				const built = sharedWalk((target) => captureFilesystemEntry(target, "directory", readView(target)));
+				if (canCacheList) { sharedCache!.listSource = source; sharedCache!.list = built; }
+				return built;
+			})();
+	return {
+		source, syncStats: sharedCache?.syncStats ?? new Map(), list, observed: sharedCache?.observed ?? new Map(),
+		readView, sharedCache, cacheVersion,
+		verify: async (ownBorrowed) => {
+			await ownBorrowed?.verify();
+			for (const view of usedViews) if (view !== ownBorrowed) await view.verify();
 		},
-		discard,
-	);
+	};
 }
 type DependencyField = {
 	[Kind in DynamicDependency["kind"]]: keyof DependencyOf<Kind>;
@@ -547,7 +547,8 @@ interface DependencyValidationScope {
 	readonly syncStats: Map<string, CachedSyncStat | null>;
 	readonly list: ReturnType<typeof sharedWalk<Promise<Awaited<ReturnType<typeof captureFilesystemEntry>>>, string>>;
 	readonly observed: Map<string, CachedObservedDependency>;
-	readonly usedViews: Set<FilesystemReadView>;
+	readonly readView: (target: string) => FilesystemReadView;
+	readonly verify: (ownBorrowed?: FilesystemReadView) => Promise<void>;
 	readonly sharedCache?: SharedValidationCache;
 	readonly cacheVersion?: bigint;
 }
@@ -620,19 +621,9 @@ async function validateDependenciesInView(
 	}
 	const borrowed = typeof context.readView === "function" ? undefined : context.readView;
 	const changed: string[] = [];
-	const usedViews = scope?.usedViews ?? new Set<FilesystemReadView>();
-	const verifyUsedViews = async () => {
-		if (scope) return;
-		await borrowed?.verify();
-		for (const view of usedViews) if (view !== borrowed) await view.verify();
-	};
-	// Names missing from one directory, or its own entries, share one listing of it within a validation.
-	const readView = (target: string) => {
-		const view = (typeof context.readView === "function" ? context.readView(target) : borrowed) ?? source;
-		if (view !== source) usedViews.add(view);
-		return view;
-	};
-	const list = scope?.list ?? sharedWalk((target) => captureFilesystemEntry(target, "directory", readView(target)));
+	const localScope = scope ?? createValidationScope(source, context, borrowed);
+	const verifyUsedViews = () => (scope ? Promise.resolve() : localScope.verify(borrowed));
+	const { readView, list } = localScope;
 	const pendingAsync: DynamicDependency[] = [];
 	const maxBytesLimit = context.maxFileBytes ?? Infinity;
 	const maxBytes = Number.isFinite(maxBytesLimit) ? Math.max(0, maxBytesLimit) : Infinity;
@@ -1489,7 +1480,6 @@ export type ProcessReuseMissReason =
 	| "observation_contract_incompatible";
 export interface ProcessReuseLookupMetrics {
 	readonly candidateCertificates: number;
-	readonly eligibleCertificates: number;
 	readonly pathsetsValidated: number;
 	readonly filesRead: number;
 	readonly bytesRead: number;
@@ -1532,7 +1522,6 @@ export class ProcessReusePlanner {
 	private async lookup(request: ProcessReuseRequest, signal: AbortSignal): Promise<ProcessReusePlan> {
 		const metrics = {
 			candidateCertificates: 0,
-			eligibleCertificates: 0,
 			pathsetsValidated: 0,
 			filesRead: 0,
 			bytesRead: 0,
@@ -1605,7 +1594,6 @@ export class ProcessReusePlanner {
 			if (request.acceptProducer && !request.acceptProducer(certificate.producer)) return miss("producer_guarantee_incompatible");
 			if (!certificateReplayable(certificate, acceptedTaints)) return miss("certificate_tainted");
 			if (!contractOk || certificate.result.replayProfile !== "buffered_noninteractive") return miss("observation_contract_incompatible");
-			metrics.eligibleCertificates++;
 			const evidence = certificate.dependencyCertificate;
 			if (!evidence.complete) return miss("validation_indeterminate", "trace_incomplete");
 			let observation: DynamicDependencyValidation;
@@ -1675,7 +1663,6 @@ export class ProcessReusePlanner {
 				const skipStaleId = async (id: Sha256Digest): Promise<boolean> => {
 					if (!(await checkStaleWitness(id, storeAcceptedTaints, validate))) return false;
 					metrics.candidateCertificates++;
-					metrics.eligibleCertificates++;
 					metrics.pathsetsValidated++;
 					return true;
 				};
@@ -1753,7 +1740,6 @@ export interface ProcessHandoff {
 	/** Consumer demand attached specifically to this joinable cache handoff (separate from branch adoption). */
 	readonly demand: ComputationLease;
 	readonly computation?: TimelineInterval;
-	readonly completion: Promise<void>;
 	readonly scope: ExecutionScope | undefined;
 	readonly startedAt: number;
 	/** Advance owned work toward a result. False declines this join; true still needs a sealed, validated result. */
@@ -2164,15 +2150,12 @@ export class ProcessHandoffRegistry {
 		readonly input: ProcessCertificateInput;
 		readonly computation: TimelineInterval;
 		readonly commandKey?: string;
-		readonly aliasKey?: Sha256Digest;
-		readonly silentStderrKey?: Sha256Digest;
-		readonly source?: ArtifactSource;
 		readonly signal?: AbortSignal;
 		readonly sealed?: ProcessProvenanceCertificate;
 		readonly persist?: boolean;
 		readonly onPersisted?: () => void;
 	}): Promise<boolean> {
-		const { key, handoff, input, computation, scope, source, persist } = options;
+		const { key, handoff, input, computation, scope, persist } = options;
 		if (handoff) {
 			if (this.record(key, handoff)?.state.status !== "running")
 				throw new Error("process handoff is no longer running");
@@ -2202,7 +2185,7 @@ export class ProcessHandoffRegistry {
 				)
 			: 0;
 		if (compactBytes + addedNodeBytes > maxAllowedBytes) return decline();
-		const artifacts = await this.store.loadArtifacts(referencedArtifacts(candidate), signal, source, this.residentArtifacts);
+		const artifacts = await this.store.loadArtifacts(referencedArtifacts(candidate), signal, undefined, this.residentArtifacts);
 		if (!artifacts) return decline();
 		const bytes = compactBytes + artifacts.memoryBytes;
 		if (bytes + addedNodeBytes > maxAllowedBytes || this.lifetime.sealed || signal?.aborted) {

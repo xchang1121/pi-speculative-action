@@ -180,7 +180,6 @@ export const containsFilesystemPath = (root: string, target: string): boolean =>
 	relativeFilesystemPath(root, target) !== undefined;
 export interface FilesystemPathIndex {
 	readonly visitOverlaps: (names: readonly string[], visit: (path: string, covered: boolean) => void) => void;
-	readonly hasExact: (target: string) => boolean;
 	readonly hasChildOrSelf: (target: string) => boolean;
 	readonly hasDirectChildOrSelf: (target: string) => boolean;
 	readonly hasAncestorOrSelf: (target: string) => boolean;
@@ -251,7 +250,6 @@ export function filesystemPathIndex(paths: readonly string[]): FilesystemPathInd
 				for (let i = pathLowerBound(names, prefix); i < names.length && names[i]!.startsWith(prefix); i++)
 					visit(names[i]!, true);
 		},
-		hasExact: (target) => exact.has(normalizeIndexKey(target)),
 		hasChildOrSelf: (target) => ancestors.has(normalizeIndexKey(target)),
 		hasDirectChildOrSelf: (target) => {
 			const key = normalizeIndexKey(target);
