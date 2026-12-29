@@ -1768,6 +1768,8 @@ export interface ProcessHandoff {
 	/** The registry owns production; disposal revokes work as well as its lookup capability. */
 	readonly signal: AbortSignal;
 	readonly lease: ComputationLease;
+	/** Consumer demand attached specifically to this joinable cache handoff (separate from branch adoption). */
+	readonly demand: ComputationLease;
 	readonly computation?: TimelineInterval;
 	readonly completion: Promise<void>;
 	readonly scope: ExecutionScope | undefined;
@@ -2124,6 +2126,9 @@ export class ProcessHandoffRegistry {
 						const releaseWait = waiterLease
 							? waiterLease.waitOn(record.lease, { boosted: foreground, signal: stop })
 							: record.lease.retain({ boosted: foreground, signal: stop });
+						const releaseDemand = waiterLease
+							? waiterLease.waitOn(record.demand, { boosted: foreground, signal: stop })
+							: record.demand.retain({ boosted: foreground, signal: stop });
 						try {
 							const startedAt = performance.now();
 							const decline = () => {
@@ -2142,6 +2147,7 @@ export class ProcessHandoffRegistry {
 							});
 							wake(true);
 						} finally {
+							releaseDemand();
 							releaseWait();
 						}
 					}),
@@ -2368,6 +2374,7 @@ export class ProcessHandoffRegistry {
 			isolatedVersion: Boolean(producer.isolatedVersion),
 			scope: snapshotExecutionScope(request.scope),
 			lease: producer.lease,
+			demand: new ComputationLease(),
 			settle: () => { active.delete(record); settle(); },
 			startedAt: performance.now(),
 			state: { status: "running" } as HandoffState,

@@ -584,14 +584,9 @@ export class ComputationLease {
 	};
 	private readonly waitingOn = new Map<ComputationLease, number>();
 	private readonly idleListeners = new Set<() => void>();
+	private readonly demandListeners = new Set<() => void>();
 	private readonly boostListeners = new Set<(boosted: boolean) => void>();
-	private readonly waitListeners = new Set<(signal: AbortSignal, boosted: boolean) => (() => void) | void>();
 	private readonly timingListeners = new Set<(event: "started" | "exited", at: number) => void>();
-	private readonly activeWaits = new Set<{
-		readonly signal: AbortSignal;
-		readonly boosted: boolean;
-		readonly stops: Map<object, () => void>;
-	}>();
 	constructor(acceptScope?: (scope: ExecutionScope, salvage?: boolean) => boolean) {
 		if (acceptScope) this.scopeOwner = new WeakRef(acceptScope);
 	}
@@ -722,30 +717,17 @@ export class ComputationLease {
 	}
 	retain(options?: { readonly boosted?: boolean; readonly signal?: AbortSignal }): () => void {
 		const boost = options?.boosted === true;
-		const signal = options?.signal;
+		const wasIdle = this.consumers === 0;
 		const wasBoosted = this.boosted > 0;
 		this.consumers++;
 		if (boost) this.boosted++;
 		this.syncOwner();
+		if (wasIdle) for (const fn of [...this.demandListeners]) fn();
 		if (!wasBoosted && this.boosted > 0) for (const fn of [...this.boostListeners]) fn(true);
-		let waitEntry: { readonly signal: AbortSignal; readonly boosted: boolean; readonly stops: Map<object, () => void> } | undefined;
-		if (signal && !signal.aborted) {
-			waitEntry = { signal, boosted: boost, stops: new Map() };
-			this.activeWaits.add(waitEntry);
-			for (const fn of [...this.waitListeners]) {
-				const stop = fn(signal, boost);
-				if (stop) waitEntry.stops.set(fn, stop);
-			}
-		}
 		let released = false;
 		return () => {
 			if (released) return;
 			released = true;
-			if (waitEntry) {
-				this.activeWaits.delete(waitEntry);
-				for (const stop of waitEntry.stops.values()) stop();
-				waitEntry.stops.clear();
-			}
 			const prevBoosted = this.boosted > 0;
 			this.consumers = Math.max(0, this.consumers - 1);
 			if (boost) this.boosted = Math.max(0, this.boosted - 1);
@@ -758,26 +740,16 @@ export class ComputationLease {
 		this.idleListeners.add(fn);
 		return () => this.idleListeners.delete(fn);
 	}
+	onDemand(fn: () => void): () => void {
+		this.demandListeners.add(fn);
+		if (this.consumers > 0) fn();
+		return () => this.demandListeners.delete(fn);
+	}
 	onBoost(fn: (boosted: boolean) => void): () => void {
 		this.boostListeners.add(fn);
 		if (this.boosted > 0) fn(true);
 		return () => {
 			if (this.boostListeners.delete(fn) && this.boosted > 0) fn(false);
-		};
-	}
-	onWait(fn: (signal: AbortSignal, boosted: boolean) => (() => void) | void): () => void {
-		this.waitListeners.add(fn);
-		for (const wait of this.activeWaits) {
-			if (wait.signal.aborted) continue;
-			const stop = fn(wait.signal, wait.boosted);
-			if (stop) wait.stops.set(fn, stop);
-		}
-		return () => {
-			if (!this.waitListeners.delete(fn)) return;
-			for (const wait of this.activeWaits) {
-				const stop = wait.stops.get(fn);
-				if (stop) { wait.stops.delete(fn); stop(); }
-			}
 		};
 	}
 	markProcess(event: "started" | "exited", at = performance.now(), owner: "speculative" | "authoritative" = "speculative"): void {

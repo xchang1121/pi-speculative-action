@@ -42,6 +42,7 @@ import {
 	type ProcessResultRecord,
 } from "../src/process-reuse.ts";
 import { forkedProcessScheduling } from "../src/process-context.mjs";
+import { isForegroundPriority, runDetachedBackground, waitForForegroundIdle, withForegroundPriority, withPromotablePriority } from "../src/primitives.ts";
 import { TimelineInterval } from "../src/task-timing.ts";
 import { PROCESS_CERTIFICATE } from "./process-fixture.ts";
 
@@ -2099,4 +2100,59 @@ test("delivered handoffs are visible cross-turn, joinable on boost, and ignored 
 	if (hit.kind === "hit") hit.settle?.(true);
 	releaseBoost();
 	stopBoostTrack();
+
+	// Circular-deadlock regression: foreground consumer joining a delivered handoff parked on waitForForegroundIdle
+	// must wake and promote work.demand immediately, while boosting producerLease directly (branch adoption) must not.
+	const key2 = sha256Digest("delivered-root-deadlock-key");
+	const branchLease = new ComputationLease();
+	const work2 = registry.begin(
+		{ key: key2, scope: turn1 },
+		{ executablePath: "/bin/tool", commandKey: "/bin/tool\0root", lease: branchLease },
+	);
+	registry.delivered(work2);
+	const releaseBranchBoost = branchLease.retain({ boosted: true });
+	expect(work2.demand.activeConsumers).toBe(0);
+	expect(work2.demand.isBoosted).toBe(false);
+	releaseBranchBoost();
+
+	let publisherWoke = false;
+	let promotedDuringPublish = false;
+	const fgHit = await withForegroundPriority(async () => {
+		const publisher = runDetachedBackground(() =>
+			withPromotablePriority(async (setBoosted) => {
+				const stop = work2.demand.onBoost(setBoosted);
+				try {
+					const wake = new AbortController();
+					const stopDemand = work2.demand.onDemand(() => wake.abort());
+					try {
+						await waitForForegroundIdle(undefined, wake.signal);
+					} finally {
+						stopDemand();
+					}
+					publisherWoke = true;
+					promotedDuringPublish = isForegroundPriority();
+					await registry.admitCompleted({
+						key: key2, handoff: work2, executablePath: "/bin/tool", commandKey: "/bin/tool\0root",
+						lease: branchLease, scope: turn1, input: cert, sealed: cert,
+						computation: new TimelineInterval(0, 50),
+					});
+				} finally {
+					stop();
+				}
+			}),
+		);
+		await new Promise((r) => setImmediate(r));
+		expect(publisherWoke).toBe(false);
+		const hit = await registry.acquire({
+			key: key2, scope: turn2, join: "delivered",
+			lookup: async (live) => live?.length ? { certificate: live[0]!, source: "live" as const } : undefined,
+		});
+		await publisher;
+		return hit;
+	});
+	expect(publisherWoke).toBe(true);
+	expect(fgHit.kind).toBe("hit");
+	expect(fgHit.joined).toBe(true);
+	expect(promotedDuringPublish).toBe(true);
+	if (fgHit.kind === "hit") fgHit.settle?.(true);
 });
