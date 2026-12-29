@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, lstatSync, type BigIntStats } from "node:fs";
 import { appendFile, mkdir, mkdtemp, readFile, rm, symlink, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { afterEach, expect, onTestFinished, test, vi } from "vitest";
@@ -9,6 +9,8 @@ import {
 	cachedCapture,
 	captureFileDigest,
 	captureStableFile,
+	FilesystemCaptureChangedError,
+	FilesystemReadView,
 	hashExecutableFile,
 	settledFilesystemStat,
 } from "../src/filesystem-evidence.ts";
@@ -35,6 +37,7 @@ import {
 	captureAbsenceDependency,
 	captureFileDependency,
 	validateDynamicDependencyCertificate,
+	withDependencyValidationScope,
 	ProvenanceCertificateStore,
 	digestObject,
 	processWeakKey,
@@ -2198,5 +2201,96 @@ test.skipIf(process.platform !== "linux")(
 			expect(m.hits).toBeGreaterThanOrEqual(1);
 			expect(m.joinedHits).toBeGreaterThanOrEqual(1);
 		});
+	},
+);
+
+test.skipIf(process.platform !== "linux")(
+	"FilesystemReadView.fromBaseline enforces Linux VFS ENOTDIR, trailing slash, symlink/ELOOP, excludes, and verify()",
+	async () => {
+		const root = await directories.create();
+		await mkdir(path.join(root, "sub"), { recursive: true });
+		await mkdir(path.join(root, ".git"), { recursive: true });
+		await writeFile(path.join(root, "file.txt"), "hello-baseline");
+		await writeFile(path.join(root, "sub", "nested.txt"), "nested");
+		await writeFile(path.join(root, ".git", "HEAD"), "ref: refs/heads/main\n");
+		await symlink("sub", path.join(root, "link-dir"));
+		await symlink("file.txt", path.join(root, "link-file"));
+		await symlink("no-such-target", path.join(root, "link-dangling"));
+		await symlink("loop-b", path.join(root, "loop-a"));
+		await symlink("loop-a", path.join(root, "loop-b"));
+
+		const stats = new Map<string, BigIntStats>();
+		const links = new Map<string, string>([
+			["link-dir", "sub"],
+			["link-file", "file.txt"],
+			["link-dangling", "no-such-target"],
+			["loop-a", "loop-b"],
+			["loop-b", "loop-a"],
+		]);
+		for (const rel of ["", "sub", "file.txt", "sub/nested.txt", "link-dir", "link-file", "link-dangling", "loop-a", "loop-b"]) {
+			stats.set(rel, lstatSync(rel ? path.join(root, rel) : root, { bigint: true }));
+		}
+		let clean = true;
+		await using fallback = FilesystemReadView.ambient();
+		await using view = FilesystemReadView.fromBaseline({
+			root,
+			excludes: [".git"],
+			statRel: (rel) => stats.get(rel),
+			readlinkRel: (rel) => links.get(rel),
+			readdirRel: () => undefined,
+			isClean: () => clean,
+			fallback,
+		});
+
+		// 1. Genuine ENOENT returns empty lookup and validates absence.
+		expect(view.statIfExistsSync(path.join(root, "absent.txt"))).toEqual({});
+		expect(view.statIfExistsSync(path.join(root, "absent-dir", "child"))).toEqual({});
+		const validAbs = await validateDynamicDependencyCertificate(
+			{ complete: true, dependencies: [{ kind: "absence", path: path.join(root, "absent.txt") }], taints: [] },
+			{ readView: () => view },
+		);
+		expect(validAbs.status).toBe("valid");
+
+		// 2. ENOTDIR under regular file, trailing slash, and trailing /. must throw ENOTDIR and NEVER validate absence.
+		for (const badPath of [
+			path.join(root, "file.txt", "child"),
+			`${path.join(root, "file.txt")}/`,
+			`${path.join(root, "file.txt")}/.`,
+			`${path.join(root, "file.txt")}/..`,
+		]) {
+			expect(() => view.statIfExistsSync(badPath, false)).toThrow(/ENOTDIR/);
+		}
+		const enotdirAbs = await validateDynamicDependencyCertificate(
+			{ complete: true, dependencies: [{ kind: "absence", path: path.join(root, "file.txt", "child") }], taints: [] },
+			{ readView: () => view },
+		);
+		expect(enotdirAbs.status).toBe("indeterminate");
+
+		// 3. Symlink follow, nofollow, trailing slash on symlink-to-dir, dangling, and ELOOP.
+		expect(view.statWithPathSync(path.join(root, "link-file"), false)?.stat.isSymbolicLink()).toBe(true);
+		expect(view.statWithPathSync(path.join(root, "link-file"), true)?.stat.isFile()).toBe(true);
+		expect(view.readlinkSync(path.join(root, "link-file"))).toBe("file.txt");
+		expect(view.statWithPathSync(`${path.join(root, "link-dir")}/`, false)?.stat.isDirectory()).toBe(true);
+		expect(view.statWithPathSync(path.join(root, "link-dangling"), false)?.stat.isSymbolicLink()).toBe(true);
+		expect(view.statIfExistsSync(path.join(root, "link-dangling"), true)).toEqual({});
+		expect(() => view.statIfExistsSync(path.join(root, "loop-a"), true)).toThrow(/ELOOP/);
+
+		// 4. Excluded segment (.git) delegates to fallback rather than returning false ENOENT.
+		const gitHead = view.statWithPathSync(path.join(root, ".git", "HEAD"), false);
+		expect(gitHead?.stat.isFile()).toBe(true);
+
+		// 5. Post-mutation verify() through function readView in withDependencyValidationScope throws FilesystemCaptureChangedError.
+		await expect(
+			withDependencyValidationScope({ readView: () => view }, async (validate) => {
+				const res = await validate({
+					complete: true,
+					tree: createEvidenceTree([{ kind: "absence", path: path.join(root, "absent.txt") }]),
+					taints: [],
+				});
+				expect(res.status).toBe("valid");
+				clean = false;
+				return res;
+			}),
+		).rejects.toThrow(FilesystemCaptureChangedError);
 	},
 );

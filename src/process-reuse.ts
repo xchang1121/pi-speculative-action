@@ -76,12 +76,6 @@ export interface ProvenanceValidationContext {
 	readonly readView?: FilesystemReadView | ((physicalPath: string) => FilesystemReadView | undefined);
 	/** Stop on the first stale dependency when the caller only needs validity, not full current evidence. */
 	readonly failFast?: boolean;
-	/** Project sandbox stat evidence to match what the execution domain metadata image presents inside the sandbox. */
-	readonly projectMetadata?: (physicalPath: string, stat: BigIntStats) => FilesystemObservationEvidence;
-	/** Map an unmodified live-overlay stat back to its host lower-inode stat for logical identity/alias projection. */
-	readonly liveSourceIdentity?: (physicalPath: string, stat: BigIntStats) => BigIntStats | undefined;
-	/** Return a proven SHA-256 content digest for an unmodified baseline file (symmetric across ThinkFS and OverlayFS). */
-	readonly baselineDigest?: (physicalPath: string, stat: BigIntStats, logicalPath: string) => Sha256Digest | undefined;
 	/** Return true when a logical path resolves directly to the unshadowed host filesystem with no sandbox projection. */
 	readonly isDirectHostPath?: (logicalPath: string) => boolean;
 	/** Taints whose semantics the consumer proves equivalent in its execution domain. */
@@ -455,8 +449,6 @@ export async function withDependencyValidationScope<T>(
 			Number.isFinite(merged.maxFileBytes ?? Infinity) ||
 			merged.resolvePath ||
 			merged.isDirectHostPath ||
-			merged.projectMetadata ||
-			merged.liveSourceIdentity ||
 			typeof merged.readView === "function"
 		)
 			return undefined;
@@ -484,8 +476,12 @@ export async function withDependencyValidationScope<T>(
 		return conflict ? undefined : { status: "valid", proofs, validatedNode: rootEntry, filesRead: 0, bytesRead: 0 };
 	};
 	const makeScope = (source: FilesystemReadView): DependencyValidationScope => {
-		const readView = (target: string) =>
-			(typeof context.readView === "function" ? context.readView(target) : borrowed) ?? source;
+		const usedViews = new Set<FilesystemReadView>();
+		const readView = (target: string) => {
+			const view = (typeof context.readView === "function" ? context.readView(target) : borrowed) ?? source;
+			if (view !== source) usedViews.add(view);
+			return view;
+		};
 		const canCacheList = Boolean(sharedCache && typeof context.readView !== "function");
 		const list = canCacheList && sharedCache!.listSource === source && sharedCache!.list
 			? sharedCache!.list
@@ -499,6 +495,7 @@ export async function withDependencyValidationScope<T>(
 			syncStats: sharedCache?.syncStats ?? new Map(),
 			list,
 			observed: sharedCache?.observed ?? new Map(),
+			usedViews,
 			sharedCache,
 			cacheVersion,
 		};
@@ -525,6 +522,7 @@ export async function withDependencyValidationScope<T>(
 				return "status" in checked ? Promise.resolve(checked) : validateDependenciesInView(checked, merged, source, scope);
 			});
 			await borrowed?.verify();
+			for (const view of scope.usedViews) if (view !== borrowed) await view.verify();
 			return result;
 		},
 		discard,
@@ -549,6 +547,7 @@ interface DependencyValidationScope {
 	readonly syncStats: Map<string, CachedSyncStat | null>;
 	readonly list: ReturnType<typeof sharedWalk<Promise<Awaited<ReturnType<typeof captureFilesystemEntry>>>, string>>;
 	readonly observed: Map<string, CachedObservedDependency>;
+	readonly usedViews: Set<FilesystemReadView>;
 	readonly sharedCache?: SharedValidationCache;
 	readonly cacheVersion?: bigint;
 }
@@ -621,9 +620,18 @@ async function validateDependenciesInView(
 	}
 	const borrowed = typeof context.readView === "function" ? undefined : context.readView;
 	const changed: string[] = [];
+	const usedViews = scope?.usedViews ?? new Set<FilesystemReadView>();
+	const verifyUsedViews = async () => {
+		if (scope) return;
+		await borrowed?.verify();
+		for (const view of usedViews) if (view !== borrowed) await view.verify();
+	};
 	// Names missing from one directory, or its own entries, share one listing of it within a validation.
-	const readView = (target: string) =>
-		(typeof context.readView === "function" ? context.readView(target) : borrowed) ?? source;
+	const readView = (target: string) => {
+		const view = (typeof context.readView === "function" ? context.readView(target) : borrowed) ?? source;
+		if (view !== source) usedViews.add(view);
+		return view;
+	};
 	const list = scope?.list ?? sharedWalk((target) => captureFilesystemEntry(target, "directory", readView(target)));
 	const pendingAsync: DynamicDependency[] = [];
 	const maxBytesLimit = context.maxFileBytes ?? Infinity;
@@ -640,12 +648,7 @@ async function validateDependenciesInView(
 		scope?.sharedCache &&
 		sharedCacheConsistent() &&
 		!Number.isFinite(maxBytes) &&
-		(directHost
-			? true
-			: !context.resolvePath &&
-				!context.projectMetadata &&
-				!context.liveSourceIdentity &&
-				typeof context.readView !== "function"),
+		(directHost ? true : !context.resolvePath && typeof context.readView !== "function"),
 	);
 	const nodeDirectHostMemo = new Map<Sha256Digest, boolean>();
 	const nodeAllDirectHost = (node: EvidenceNode): boolean => {
@@ -892,7 +895,6 @@ async function validateDependenciesInView(
 					: { kind: "free_port", path: expected.path, port: expected.port },
 			};
 		}
-		if (expected.kind === "symlink") return undefined;
 		const physicalPath = resolvePhysical(expected.path, expected);
 		if (!physicalPath) return { value: `path_unmapped:${expected.path}` };
 		const view = readView(physicalPath);
@@ -923,6 +925,15 @@ async function validateDependenciesInView(
 			recordValidatedProof(physicalPath, proof);
 			return proof;
 		};
+		if (expected.kind === "symlink") {
+			if (!st.stat.isSymbolicLink()) return { physicalPath, value: undefined };
+			let target: string | undefined;
+			try { target = view.readlinkSync(physicalPath); }
+			catch (error) { return { physicalPath, value: missing(error) ? undefined : `validation_error:${expected.path}:${errorMessage(error)}` }; }
+			if (target === undefined) return undefined;
+			const proof = withSyncProof(false);
+			return { physicalPath, proof, value: { kind: "symlink", path: expected.path, target, targetDigest: sha256Digest(target) } };
+		}
 		if (expected.kind === "lock") {
 			const proof = withSyncProof(false);
 			return {
@@ -935,28 +946,23 @@ async function validateDependenciesInView(
 		}
 		if (expected.kind === "metadata") {
 			const proof = withSyncProof(follow);
-			const projected = context.projectMetadata ? context.projectMetadata(physicalPath, st.stat) : st.stat;
-			return { physicalPath, proof, value: buildMetadataDependency(expected.path, expected.followSymlinks, projected, expected.fields) };
+			return { physicalPath, proof, value: buildMetadataDependency(expected.path, expected.followSymlinks, st.stat, expected.fields) };
 		}
 		if (expected.kind === "absence") return { physicalPath, value: undefined };
 		if (expected.kind === "file") {
 			if (!st.stat.isFile() || Number(st.stat.size) > maxBytes) return undefined;
-			const sourceIdentity = context.liveSourceIdentity?.(physicalPath, st.stat);
 			const cached = cachedCapture(st.stat, physicalPath);
-			const contentDigest = cached
-				? (`sha256:${cached.hash}` as Sha256Digest)
-				: context.baselineDigest?.(physicalPath, st.stat, expected.path);
-			if (!contentDigest) return undefined;
+			if (!cached) return undefined;
 			const proof = withSyncProof(false);
 			return {
 				physicalPath,
 				proof,
-				value: buildFileDependency(expected.path, expected.role, contentDigest, sourceIdentity ?? st.stat, expected.metadataDigest !== undefined),
+				value: buildFileDependency(expected.path, expected.role, `sha256:${cached.hash}`, st.stat, expected.metadataDigest !== undefined),
 			};
 		}
 		if (!st.stat.isDirectory()) return undefined;
 		const listed = expected.entriesDigest !== undefined;
-		const entries = listed ? cachedDirectoryEntries(st.stat, physicalPath) : undefined;
+		const entries = listed ? (cachedDirectoryEntries(st.stat, physicalPath) ?? view.directoryEntriesSync(physicalPath)) : undefined;
 		if (listed && !entries) return undefined;
 		const proof = withSyncProof(false);
 		return {
@@ -1060,7 +1066,7 @@ async function validateDependenciesInView(
 	};
 	const finishEarly = async (): Promise<DynamicDependencyValidation | undefined> => {
 		if (!earlyStale && !indeterminateReason) return undefined;
-		if (!scope) await borrowed?.verify();
+		await verifyUsedViews();
 		return earlyStale ?? { status: "indeterminate", reason: indeterminateReason!, ...metrics() };
 	};
 	walkTreeSync(root);
@@ -1100,8 +1106,6 @@ async function validateDependenciesInView(
 									maxFileBytes: context.maxFileBytes,
 									aliases: expected.aliases,
 									resolvePath: context.resolvePath,
-									liveSourceIdentity: context.liveSourceIdentity,
-									baselineDigest: context.baselineDigest,
 									signal: context.signal,
 									view,
 									onStat,
@@ -1137,11 +1141,7 @@ async function validateDependenciesInView(
 							case "metadata": {
 								const { stat, resolvedPath } = await view.statWithPath(physicalPath, expected.followSymlinks);
 								onStat?.(physicalPath, stat, expected.followSymlinks, resolvedPath);
-								result = buildMetadataDependency(
-									expected.path, expected.followSymlinks,
-									context.projectMetadata ? context.projectMetadata(physicalPath, stat) : stat,
-									expected.fields,
-								);
+								result = buildMetadataDependency(expected.path, expected.followSymlinks, stat, expected.fields);
 								break;
 							}
 							case "lock": {
@@ -1170,7 +1170,7 @@ async function validateDependenciesInView(
 	}
 	const asyncEarly = await finishEarly();
 	if (asyncEarly) return asyncEarly;
-	if (!scope) await borrowed?.verify();
+	await verifyUsedViews();
 	if (!changed.length && proofConflictReason) {
 		return { status: "indeterminate", reason: proofConflictReason, ...metrics() };
 	}
@@ -1339,8 +1339,6 @@ export async function captureFileDependency(
 		readonly aliases?: readonly string[];
 		readonly signal?: AbortSignal;
 		readonly resolvePath?: ProvenanceValidationContext["resolvePath"];
-		readonly liveSourceIdentity?: ProvenanceValidationContext["liveSourceIdentity"];
-		readonly baselineDigest?: ProvenanceValidationContext["baselineDigest"];
 		readonly view?: FilesystemReadView;
 		readonly knownStat?: BigIntStats;
 		readonly onStat?: (physicalPath: string, stat: BigIntStats, follow?: boolean, resolvedPath?: string) => void;
@@ -1354,33 +1352,12 @@ export async function captureFileDependency(
 		const limit = options.maxFileBytes ?? Infinity;
 		const maxBytes = Number.isFinite(limit) ? Math.max(0, limit) : Infinity;
 		const stat = options.knownStat ?? (await view.stat(physicalPath, false));
-		const borrowedDigest =
-			stat.isFile() && Number(stat.size) <= maxBytes
-				? options.baselineDigest?.(physicalPath, stat, logicalPath)
-				: undefined;
-		let contentStat: BigIntStats;
-		let contentDigest: Sha256Digest;
-		let bytesRead = 0;
-		let filesRead = 0;
-		if (borrowedDigest) {
-			contentStat = stat;
-			contentDigest = borrowedDigest;
-		} else {
-			const content = await captureFileDigest(
-				physicalPath,
-				maxBytes,
-				options.signal,
-				true,
-				view,
-				stat,
-			);
-			contentStat = content.stat;
-			contentDigest = `sha256:${content.hash}`;
-			bytesRead = content.shared ? 0 : content.bytesRead;
-			filesRead = content.shared ? 0 : 1;
-		}
+		const content = await captureFileDigest(physicalPath, maxBytes, options.signal, true, view, stat);
+		const contentStat = content.stat;
+		const contentDigest: Sha256Digest = `sha256:${content.hash}`;
+		const bytesRead = content.shared ? 0 : content.bytesRead;
+		const filesRead = content.shared ? 0 : 1;
 		options.onStat?.(physicalPath, contentStat, false);
-		const identityStat = options.liveSourceIdentity?.(physicalPath, contentStat) ?? contentStat;
 		let aliases = options.aliases;
 		if (aliases) {
 			const states = await mapFilesystem(
@@ -1390,18 +1367,18 @@ export async function captureFileDependency(
 					if (!physical) throw new Error(`alias_unmapped:${logical}`);
 					const raw = await view.stat(physical);
 					options.onStat?.(physical, raw, false);
-					return options.liveSourceIdentity?.(physical, raw) ?? raw;
+					return raw;
 				},
 				options.signal,
 			);
 			if (
-				identityStat.nlink !== BigInt(aliases.length) ||
-				states.some((state) => !state.isFile() || !sameFilesystemIdentity(identityStat, state))
+				contentStat.nlink !== BigInt(aliases.length) ||
+				states.some((state) => !state.isFile() || !sameFilesystemIdentity(contentStat, state))
 			)
 				aliases = undefined; // Changed topology: a plain file entry.
 		}
 		return {
-			dependency: buildFileDependency(logicalPath, role, contentDigest, identityStat, Boolean(options.includeMetadata), aliases),
+			dependency: buildFileDependency(logicalPath, role, contentDigest, contentStat, Boolean(options.includeMetadata), aliases),
 			bytesRead,
 			filesRead,
 		};

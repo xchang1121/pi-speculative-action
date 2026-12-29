@@ -133,7 +133,7 @@ export const composeUnixTimestampNs = (sec: bigint, nsec: number | bigint): bigi
 	sec * 1_000_000_000n + BigInt(nsec);
 const nsToMs = (ns: bigint): bigint => ns / 1_000_000n;
 const nsToDate = (ns: bigint): Date => new Date(Number(ns / 1_000_000n));
-class NativeBigIntStats implements BigIntStats {
+export class NativeBigIntStats implements BigIntStats {
 	readonly dev: bigint;
 	readonly ino: bigint;
 	readonly mode: bigint;
@@ -148,21 +148,31 @@ class NativeBigIntStats implements BigIntStats {
 	readonly mtimeNs: bigint;
 	readonly ctimeNs: bigint;
 	readonly birthtimeNs: bigint;
-	constructor(u64: BigUint64Array, secI64: BigInt64Array, nsecU32: Uint32Array) {
-		this.dev = u64[0]!;
-		this.ino = u64[1]!;
-		this.mode = u64[2]!;
-		this.nlink = u64[3]!;
-		this.uid = u64[4]!;
-		this.gid = u64[5]!;
-		this.rdev = u64[6]!;
-		this.size = u64[7]!;
-		this.blksize = u64[8]!;
-		this.blocks = u64[9]!;
-		this.atimeNs = composeUnixTimestampNs(secI64[0]!, nsecU32[0]!);
-		this.mtimeNs = composeUnixTimestampNs(secI64[1]!, nsecU32[1]!);
-		this.ctimeNs = composeUnixTimestampNs(secI64[2]!, nsecU32[2]!);
-		this.birthtimeNs = composeUnixTimestampNs(secI64[3]!, nsecU32[3]!);
+	readonly unsettledFrozen: boolean;
+	constructor(
+		dev: bigint, ino: bigint, mode: bigint, nlink: bigint, uid: bigint, gid: bigint,
+		rdev: bigint, size: bigint, blksize: bigint, blocks: bigint,
+		atimeNs: bigint, mtimeNs: bigint, ctimeNs: bigint, birthtimeNs: bigint,
+		unsettledFrozen = false,
+	) {
+		this.dev = dev; this.ino = ino; this.mode = mode; this.nlink = nlink;
+		this.uid = uid; this.gid = gid; this.rdev = rdev; this.size = size;
+		this.blksize = blksize; this.blocks = blocks;
+		this.atimeNs = atimeNs; this.mtimeNs = mtimeNs; this.ctimeNs = ctimeNs; this.birthtimeNs = birthtimeNs;
+		this.unsettledFrozen = unsettledFrozen;
+	}
+	static fromNativeBuffer(u64: BigUint64Array, secI64: BigInt64Array, nsecU32: Uint32Array): NativeBigIntStats {
+		return new NativeBigIntStats(
+			u64[0]!, u64[1]!, u64[2]!, u64[3]!, u64[4]!, u64[5]!, u64[6]!, u64[7]!, u64[8]!, u64[9]!,
+			composeUnixTimestampNs(secI64[0]!, nsecU32[0]!), composeUnixTimestampNs(secI64[1]!, nsecU32[1]!),
+			composeUnixTimestampNs(secI64[2]!, nsecU32[2]!), composeUnixTimestampNs(secI64[3]!, nsecU32[3]!), false,
+		);
+	}
+	static fromStat(src: FilesystemObservationEvidence, birthtimeNs = src.ctimeNs, unsettledFrozen = false): NativeBigIntStats {
+		return new NativeBigIntStats(
+			src.dev, src.ino, src.mode, src.nlink, src.uid, src.gid, src.rdev, src.size,
+			src.blksize, src.blocks, src.atimeNs, src.mtimeNs, src.ctimeNs, birthtimeNs, unsettledFrozen,
+		);
 	}
 	get atimeMs(): bigint { return nsToMs(this.atimeNs); }
 	get mtimeMs(): bigint { return nsToMs(this.mtimeNs); }
@@ -179,6 +189,62 @@ class NativeBigIntStats implements BigIntStats {
 	isCharacterDevice(): boolean { return (this.mode & 0o170000n) === 0o020000n; }
 	isFIFO(): boolean { return (this.mode & 0o170000n) === 0o010000n; }
 	isSocket(): boolean { return (this.mode & 0o170000n) === 0o140000n; }
+}
+/** Advance a component-by-component POSIX path walk across one symlink target without normalizing `..` first. */
+export function expandPosixSymlink(pending: string[], target: string, current: string): string {
+	const segments = target.split("/").filter((segment) => segment.length > 0 && segment !== ".");
+	if (segments.length) pending.unshift(...segments);
+	return target.startsWith("/") ? "/" : current;
+}
+/** Shared component-by-component POSIX path-resolution cursor tracking entered directory frames across symlink expansions and `..` ascents. */
+export class PosixPathCursor<Frame> {
+	readonly pending: string[];
+	readonly stack: Frame[];
+	current: string;
+	requireDir: boolean;
+	hops = 0;
+
+	constructor(rawPath: string, startCurrent = "/", initialStack: readonly Frame[] = [], initialHops = 0) {
+		this.pending = rawPath.split("/").filter((segment) => segment.length > 0 && segment !== ".");
+		this.current = startCurrent;
+		this.stack = initialStack.length ? [...initialStack] : [];
+		this.requireDir = rawPath.length > 1 && (rawPath.endsWith("/") || rawPath.endsWith("/.") || rawPath.endsWith("/.."));
+		this.hops = initialHops;
+	}
+
+	next(): string | undefined {
+		for (;;) {
+			const segment = this.pending.shift();
+			if (segment !== ".") return segment;
+		}
+	}
+
+	shouldFollowLeaf(followFinal: boolean): boolean {
+		return this.pending.length > 0 || followFinal || this.requireDir;
+	}
+
+	enter(nextPath: string, frame: Frame): void {
+		if (path.posix.dirname(nextPath) !== this.current) this.stack.length = 0;
+		this.current = nextPath;
+		this.stack.push(frame);
+	}
+
+	ascend(): { readonly popped?: Frame; readonly atRoot: boolean } {
+		if (this.current === "/") return { atRoot: true };
+		const popped = this.stack.pop();
+		this.current = path.posix.dirname(this.current);
+		return { popped, atRoot: false };
+	}
+
+	follow(target: string, maxDepth: number): boolean {
+		if (++this.hops > maxDepth) return false;
+		if (!this.pending.length && target.length > 1 && (target.endsWith("/") || target.endsWith("/.") || target.endsWith("/.."))) {
+			this.requireDir = true;
+		}
+		this.current = expandPosixSymlink(this.pending, target, this.current);
+		if (target.startsWith("/")) this.stack.length = 0;
+		return true;
+	}
 }
 const NATIVE_PATH_OFFSET = 128;
 const NATIVE_IO_BYTES = 65536;
@@ -392,28 +458,63 @@ export async function pinFilesystemObject(target: string): Promise<{
 		throw error;
 	}
 }
+export interface BaselineFilesystemSource {
+	readonly root: string;
+	readonly excludes: readonly string[];
+	readonly statRel: (relative: string) => BigIntStats | undefined;
+	readonly readlinkRel: (relative: string) => string | undefined;
+	readonly readdirRel: (relative: string) => readonly (FilesystemTypeEvidence & { readonly name: string })[] | undefined;
+	readonly readFileRel?: (
+		relative: string,
+		maxBytes: number,
+		retainContent: boolean,
+		signal?: AbortSignal,
+	) => Promise<{ readonly content?: Buffer; readonly hash: string; readonly bytesRead: number } | undefined>;
+	readonly isClean: () => boolean;
+	readonly fallback: FilesystemReadView;
+	readonly projectFallbackStat?: (stat: BigIntStats, physicalPath: string) => BigIntStats;
+}
+type BaselineWalkResult =
+	| { readonly kind: "entry"; readonly rel: string; readonly resolvedPath: string; readonly stat: BigIntStats }
+	| { readonly kind: "enoent" | "enotdir" | "eloop" | "delegate" };
+const errnoCodeError = (message: string, code: "ENOENT" | "ENOTDIR" | "ELOOP" | "EINVAL"): NodeJS.ErrnoException =>
+	Object.assign(new Error(`${message}: ${code}`), { code });
+const isBaselineExcludedSegment = (segment: string, excludes: readonly string[]): boolean =>
+	excludes.includes(segment) ||
+	(segment.startsWith(".pi-speculative-") && (segment.endsWith(".tmp") || segment.endsWith(".lnk")));
 /** One capture owns one detached read-only root. Cloning changes mount identity, never inode identity. */
 export class FilesystemReadView {
-	private descriptor: number | "ambient" | "closed";
+	private descriptor: number | "ambient" | "baseline" | "closed";
 	private readonly mounts: string;
 	private readonly observed = new Set<string>();
 	private readonly reader: typeof nativeFilesystem;
 	private readonly borrowed: boolean;
+	private readonly baseline?: BaselineFilesystemSource;
+	private readonly baselineRoot?: string;
+	private readonly baselineCleanAtOpen: boolean;
 	private constructor(
-		descriptor: number | "ambient",
+		descriptor: number | "ambient" | "baseline",
 		mounts: string,
 		reader = nativeFilesystem,
 		borrowed = false,
+		baseline?: BaselineFilesystemSource,
 	) {
 		this.descriptor = descriptor;
 		this.mounts = mounts;
 		this.reader = reader;
 		this.borrowed = borrowed;
+		this.baseline = baseline;
+		this.baselineRoot = baseline ? path.resolve(baseline.root) : undefined;
+		this.baselineCleanAtOpen = baseline ? baseline.isClean() : false;
+	}
+	/** Unified read view backed by a clean frozen/live workspace baseline with projected live fallback. */
+	static fromBaseline(source: BaselineFilesystemSource): FilesystemReadView {
+		return new FilesystemReadView("baseline", "", undefined, true, source);
 	}
 	/** Lightweight per-caller view sharing the detached mount tree fd with isolated observed-path tracking. */
 	forkScope(): FilesystemReadView {
 		if (this.descriptor === "closed") throw new Error("read-only filesystem view is closed");
-		return new FilesystemReadView(this.descriptor, this.mounts, this.reader, true);
+		return new FilesystemReadView(this.descriptor, this.mounts, this.reader, true, this.baseline);
 	}
 	get mountInfo(): string {
 		return this.mounts;
@@ -422,9 +523,12 @@ export class FilesystemReadView {
 		if (this.descriptor === "closed") throw new Error("read-only filesystem view is closed");
 		return this.descriptor === "ambient";
 	}
-	/** True when stat/realpath run synchronously in-kernel via the detached mount fd without holding fds or libuv workers. */
-	get isNativeFastStat(): boolean {
+	get hasNativeOpen(): boolean {
 		return typeof this.descriptor === "number" && !!this.reader;
+	}
+	/** True when stat/realpath run synchronously in-kernel or from an in-memory baseline without libuv workers. */
+	get isNativeFastStat(): boolean {
+		return this.hasNativeOpen || this.baseline !== undefined;
 	}
 	static ambient(): FilesystemReadView {
 		return new FilesystemReadView("ambient", "");
@@ -445,22 +549,88 @@ export class FilesystemReadView {
 			throw error;
 		}
 	}
+	private inBaselineRoot(target: string): boolean {
+		const root = this.baselineRoot;
+		return root !== undefined && (target === root || target.startsWith(`${root}/`));
+	}
+	projectStat(stat: BigIntStats, target: string): BigIntStats {
+		if (!this.baseline?.projectFallbackStat) return stat;
+		const absolute = path.isAbsolute(target) ? target : `${process.cwd()}/${target}`;
+		return this.inBaselineRoot(absolute) ? this.baseline.projectFallbackStat(stat, absolute) : stat;
+	}
+	private resolveBaseline(target: string, follow: boolean): BaselineWalkResult {
+		if (this.descriptor === "closed") throw new Error("read-only filesystem view is closed");
+		const spec = this.baseline!;
+		if (!this.baselineCleanAtOpen) return { kind: "delegate" };
+		const raw = path.isAbsolute(target) ? target : `${process.cwd()}/${target}`;
+		if (raw.includes("\0")) throw new Error("invalid filesystem pathname");
+		const rootNorm = this.baselineRoot!;
+		if (!this.inBaselineRoot(raw)) return { kind: "delegate" };
+		const rawTail = raw.length === rootNorm.length ? "" : raw.slice(rootNorm.length + 1);
+		const cursor = new PosixPathCursor<undefined>(rawTail, rootNorm);
+		if (raw.length > 1 && (raw.endsWith("/") || raw.endsWith("/.") || raw.endsWith("/.."))) cursor.requireDir = true;
+		const maxDepth = speculativeConfig().filesystem.maxSymlinkDepth;
+		for (;;) {
+			const segment = cursor.next();
+			if (segment === undefined) break;
+			if (segment === "..") {
+				cursor.ascend();
+				if (!this.inBaselineRoot(cursor.current)) return { kind: "delegate" };
+				continue;
+			}
+			if (isBaselineExcludedSegment(segment, spec.excludes)) return { kind: "delegate" };
+			const next = cursor.current === "/" ? `/${segment}` : `${cursor.current}/${segment}`;
+			const rel = next.slice(rootNorm.length + 1);
+			const st = spec.statRel(rel);
+			if (!st) return { kind: "enoent" };
+			if (st.isSymbolicLink()) {
+				if (cursor.shouldFollowLeaf(follow)) {
+					const link = spec.readlinkRel(rel);
+					if (link === undefined) return { kind: "delegate" };
+					if (!cursor.follow(link, maxDepth)) return { kind: "eloop" };
+					if (!this.inBaselineRoot(cursor.current)) return { kind: "delegate" };
+					continue;
+				}
+				return { kind: "entry", rel, resolvedPath: next, stat: st };
+			}
+			if (cursor.pending.length > 0) {
+				if (!st.isDirectory()) return { kind: "enotdir" };
+				cursor.enter(next, undefined);
+				continue;
+			}
+			if (cursor.requireDir && !st.isDirectory()) return { kind: "enotdir" };
+			return { kind: "entry", rel, resolvedPath: next, stat: st };
+		}
+		if (!this.inBaselineRoot(cursor.current)) return { kind: "delegate" };
+		const rel = cursor.current === rootNorm ? "" : cursor.current.slice(rootNorm.length + 1);
+		const st = spec.statRel(rel);
+		if (!st) return { kind: "enoent" };
+		if (cursor.requireDir && !st.isDirectory()) return { kind: "enotdir" };
+		return { kind: "entry", rel, resolvedPath: cursor.current, stat: st };
+	}
+	private throwBaselineWalkError(target: string, kind: "enoent" | "enotdir" | "eloop"): never {
+		throw errnoCodeError(`filesystem lookup failed: ${target}`, kind === "enoent" ? "ENOENT" : kind === "enotdir" ? "ENOTDIR" : "ELOOP");
+	}
+	private resolveNativeTarget(target: string): string {
+		if (typeof this.descriptor !== "number" || !this.reader)
+			throw new Error("read-only filesystem view is closed or unavailable");
+		const absolute = path.isAbsolute(target) ? target : `${process.cwd()}/${target}`;
+		if (absolute.includes("\0")) throw new Error("invalid filesystem pathname");
+		return absolute;
+	}
 	/** Without a synchronous observer, Node adopts and owns the returned descriptor. */
 	open(
 		target: string,
 		flags: number,
 		observe: (fd: number, resolved: string) => number = (fd) => adoptFilesystemDescriptor(fd, flags),
 	): number {
-		if (typeof this.descriptor !== "number" || !this.reader)
-			throw new Error("read-only filesystem view is closed or unavailable");
-		const absolute = path.isAbsolute(target) ? target : `${process.cwd()}/${target}`;
-		if (absolute.includes("\0")) throw new Error("invalid filesystem pathname");
+		const absolute = this.resolveNativeTarget(target);
 		this.observed.add(absolute);
 		const request = Buffer.alloc(9 + Buffer.byteLength(absolute));
-		request.writeInt32LE(this.descriptor);
+		request.writeInt32LE(this.descriptor as number);
 		request.writeUInt32LE(flags, 4);
 		request.write(absolute, 8);
-		const descriptor = this.reader(-6, request, (fd) => {
+		const descriptor = this.reader!(-6, request, (fd) => {
 			const resolved = readlinkSync(`/proc/self/fd/${fd}`);
 			this.observed.add(resolved);
 			return observe(fd, resolved);
@@ -484,21 +654,18 @@ export class FilesystemReadView {
 		needStat: boolean,
 		ignoreError?: "enoent" | "missing",
 	): { readonly stat?: BigIntStats; readonly resolved?: string; readonly missing?: true } | undefined {
-		if (typeof this.descriptor !== "number" || !this.reader)
-			throw new Error("read-only filesystem view is closed or unavailable");
-		const absolute = path.isAbsolute(target) ? target : `${process.cwd()}/${target}`;
-		if (absolute.includes("\0")) throw new Error("invalid filesystem pathname");
+		const absolute = this.resolveNativeTarget(target);
 		const pathBytes = Buffer.byteLength(absolute);
 		if (NATIVE_PATH_OFFSET + pathBytes + 1 > NATIVE_IO_BYTES - 512) return undefined;
 		this.observed.add(absolute);
 		const flags = 0x200000 | (follow ? 0 : constants.O_NOFOLLOW);
-		nativeIoBuffer.writeInt32LE(this.descriptor, 0);
+		nativeIoBuffer.writeInt32LE(this.descriptor as number, 0);
 		nativeIoBuffer.writeUInt32LE(flags, 4);
 		nativeIoBuffer.writeUInt32LE(needStat ? 1 : 0, 8);
 		nativeIoBuffer.writeUInt32LE(pathBytes, 12);
 		nativeIoBuffer.write(absolute, NATIVE_PATH_OFFSET, pathBytes, "utf8");
 		nativeIoBuffer[NATIVE_PATH_OFFSET + pathBytes] = 0;
-		const rlen = this.reader(-18, nativeIoBuffer);
+		const rlen = this.reader!(-18, nativeIoBuffer);
 		if (!Number.isInteger(rlen)) throw new Error("native filesystem stat unavailable");
 		if (rlen < 0) {
 			if (ignoreError) {
@@ -510,10 +677,16 @@ export class FilesystemReadView {
 		const resolved = nativeIoBuffer.toString("utf8", NATIVE_PATH_OFFSET, NATIVE_PATH_OFFSET + rlen);
 		this.observed.add(resolved);
 		return needStat
-			? { stat: new NativeBigIntStats(nativeStatU64, nativeStatSecI64, nativeStatNsecU32), resolved }
+			? { stat: NativeBigIntStats.fromNativeBuffer(nativeStatU64, nativeStatSecI64, nativeStatNsecU32), resolved }
 			: { resolved };
 	}
 	async pin(target: string, follow = false): Promise<FilesystemObjectHandle> {
+		if (this.baseline) {
+			const handle = await this.baseline.fallback.pin(target, follow);
+			return this.baseline.projectFallbackStat
+				? { ...handle, stat: async () => this.projectStat(await handle.stat({ bigint: true }), target) }
+				: handle;
+		}
 		if (this.ambient) {
 			if (process.platform === "linux")
 				return filesystemDescriptorHandle(openSync(target, 0x200000 | (follow ? 0 : constants.O_NOFOLLOW)));
@@ -523,6 +696,12 @@ export class FilesystemReadView {
 		return filesystemDescriptorHandle(descriptor);
 	}
 	async stat(target: string, follow = false): Promise<BigIntStats> {
+		if (this.baseline) {
+			const walked = this.resolveBaseline(target, follow);
+			if (walked.kind === "entry") return walked.stat;
+			if (walked.kind !== "delegate") this.throwBaselineWalkError(target, walked.kind);
+			return this.projectStat(await this.baseline.fallback.stat(target, follow), target);
+		}
 		if (this.ambient)
 			return process.platform === "linux"
 				? (follow ? statSync : lstatSync)(target, { bigint: true })
@@ -535,6 +714,13 @@ export class FilesystemReadView {
 		target: string,
 		follow = false,
 	): { readonly stat: BigIntStats; readonly resolvedPath?: string } | undefined {
+		if (this.baseline) {
+			const walked = this.resolveBaseline(target, follow);
+			if (walked.kind === "entry") return { stat: walked.stat, resolvedPath: walked.resolvedPath };
+			if (walked.kind !== "delegate") this.throwBaselineWalkError(target, walked.kind);
+			const res = this.baseline.fallback.statWithPathSync(target, follow);
+			return res ? { stat: this.projectStat(res.stat, target), resolvedPath: res.resolvedPath } : undefined;
+		}
 		if (this.ambient) {
 			if (process.platform !== "linux") return undefined;
 			return { stat: (follow ? statSync : lstatSync)(target, { bigint: true }) };
@@ -547,6 +733,14 @@ export class FilesystemReadView {
 		};
 	}
 	statIfExistsSync(target: string, follow = false): { readonly stat?: BigIntStats } | undefined {
+		if (this.baseline) {
+			const walked = this.resolveBaseline(target, follow);
+			if (walked.kind === "entry") return { stat: walked.stat };
+			if (walked.kind === "enoent") return {};
+			if (walked.kind !== "delegate") this.throwBaselineWalkError(target, walked.kind);
+			const res = this.baseline.fallback.statIfExistsSync(target, follow);
+			return res ? (res.stat ? { stat: this.projectStat(res.stat, target) } : {}) : undefined;
+		}
 		if (this.ambient) {
 			if (process.platform !== "linux") return undefined;
 			try {
@@ -561,10 +755,74 @@ export class FilesystemReadView {
 		return fast.missing ? {} : { stat: fast.stat! };
 	}
 	realpathOrSelfSync(target: string): string | undefined {
+		if (this.baseline) {
+			const walked = this.resolveBaseline(target, true);
+			if (walked.kind === "entry") return walked.resolvedPath;
+			if (walked.kind === "enoent" || walked.kind === "enotdir") return target;
+			if (walked.kind === "eloop") this.throwBaselineWalkError(target, walked.kind);
+			return this.baseline.fallback.realpathOrSelfSync(target);
+		}
 		if (this.ambient) return undefined;
 		const fast = this.fastStatOrPath(target, true, false, "missing");
 		if (!fast) return undefined;
 		return fast.missing ? target : fast.resolved!;
+	}
+	readlinkSync(target: string): string | undefined {
+		if (this.baseline) {
+			const walked = this.resolveBaseline(target, false);
+			if (walked.kind === "entry") {
+				if (!walked.stat.isSymbolicLink()) throw errnoCodeError(`readlink failed: ${target}`, "EINVAL");
+				return this.baseline.readlinkRel(walked.rel);
+			}
+			if (walked.kind !== "delegate") this.throwBaselineWalkError(target, walked.kind);
+			return this.baseline.fallback.readlinkSync(target);
+		}
+		return this.ambient && process.platform === "linux" ? readlinkSync(target) : undefined;
+	}
+	directoryEntriesSync(target: string): readonly (FilesystemTypeEvidence & { readonly name: string })[] | undefined {
+		if (!this.baseline) return undefined;
+		const walked = this.resolveBaseline(target, true);
+		if (walked.kind === "entry") {
+			if (!walked.stat.isDirectory()) throw errnoCodeError(`readdir failed: ${target}`, "ENOTDIR");
+			return this.baseline.readdirRel(walked.rel);
+		}
+		if (walked.kind !== "delegate") this.throwBaselineWalkError(target, walked.kind);
+		return undefined;
+	}
+	async readBaselineFile(
+		target: string,
+		maxBytes: number,
+		retainContent: boolean,
+		verifyPath: boolean,
+		observedStat?: BigIntStats,
+		signal?: AbortSignal,
+	): Promise<StableFilesystemCapture | undefined> {
+		if (!this.baseline?.readFileRel) return undefined;
+		const walked = this.resolveBaseline(target, !verifyPath);
+		if (walked.kind === "delegate") return undefined;
+		if (walked.kind !== "entry") this.throwBaselineWalkError(target, walked.kind);
+		const st = walked.stat;
+		if (!st.isFile()) throw new Error("not_regular_file");
+		if (observedStat && !sameFilesystemIdentity(observedStat, st))
+			throw new FilesystemCaptureChangedError("file_changed_during_capture");
+		if (Number.isFinite(maxBytes) && st.size > BigInt(Math.floor(maxBytes)))
+			throw new Error(`file_too_large:${st.size}`);
+		const takenAtMs = Date.now();
+		const startedAt = performance.now();
+		const read = await this.baseline.readFileRel(walked.rel, maxBytes, retainContent, signal);
+		if (!read) return undefined;
+		if (!this.baseline.isClean())
+			throw new FilesystemCaptureChangedError("workspace_baseline_changed_during_capture");
+		const result: StableFilesystemCapture = {
+			hash: read.hash,
+			bytesRead: read.bytesRead,
+			stat: st,
+			...(read.content ? { content: read.content } : {}),
+			realPath: walked.resolvedPath,
+			computation: new TimelineInterval(startedAt, performance.now()),
+		};
+		if (!(st instanceof NativeBigIntStats && st.unsettledFrozen)) rememberCapture(result, takenAtMs);
+		return result;
 	}
 	async statWithPath(
 		target: string,
@@ -575,6 +833,10 @@ export class FilesystemReadView {
 	}> {
 		const sync = this.statWithPathSync(target, follow);
 		if (sync) return sync;
+		if (this.baseline) {
+			const res = await this.baseline.fallback.statWithPath(target, follow);
+			return { stat: this.projectStat(res.stat, target), resolvedPath: res.resolvedPath };
+		}
 		if (this.ambient) return { stat: await (follow ? fs.stat : fs.lstat)(target, { bigint: true }) };
 		return this.observe(target, follow, (fd, resolved) => ({
 			stat: fstatSync(fd, { bigint: true }),
@@ -582,12 +844,22 @@ export class FilesystemReadView {
 		}));
 	}
 	async realpath(target: string): Promise<string> {
+		if (this.baseline) {
+			const walked = this.resolveBaseline(target, true);
+			if (walked.kind === "entry") return walked.resolvedPath;
+			if (walked.kind !== "delegate") this.throwBaselineWalkError(target, walked.kind);
+			return this.baseline.fallback.realpath(target);
+		}
 		if (this.ambient) return process.platform === "linux" ? realpathSync(target) : fs.realpath(target);
 		const fast = this.fastStatOrPath(target, true, false);
 		if (fast?.resolved) return fast.resolved;
 		return this.observe(target, true, (_fd, resolved) => resolved);
 	}
 	async readlink(target: string): Promise<string> {
+		if (this.baseline) {
+			const sync = this.readlinkSync(target);
+			return sync !== undefined ? sync : this.baseline.fallback.readlink(target);
+		}
 		if (this.ambient) return process.platform === "linux" ? readlinkSync(target) : fs.readlink(target);
 		return this.observe(target, false, (fd) => {
 			for (
@@ -615,6 +887,7 @@ export class FilesystemReadView {
 		});
 	}
 	scanDirectoryEntries(target: string): DirectoryTypeEntry[] {
+		if (this.baseline) return this.baseline.fallback.scanDirectoryEntries(target);
 		if (this.ambient) {
 			let fd: number;
 			try {
@@ -629,18 +902,15 @@ export class FilesystemReadView {
 				closeSync(fd);
 			}
 		}
-		if (typeof this.descriptor !== "number" || !this.reader)
-			throw new Error("read-only filesystem view is closed or unavailable");
-		const absolute = path.isAbsolute(target) ? target : `${process.cwd()}/${target}`;
-		if (absolute.includes("\0")) throw new Error("invalid filesystem pathname");
+		const absolute = this.resolveNativeTarget(target);
 		const pathBytes = Buffer.byteLength(absolute);
 		if (NATIVE_PATH_OFFSET + pathBytes + 1 <= NATIVE_IO_BYTES - 512) {
 			this.observed.add(absolute);
-			nativeIoBuffer.writeInt32LE(this.descriptor, 0);
+			nativeIoBuffer.writeInt32LE(this.descriptor as number, 0);
 			nativeIoBuffer.writeUInt32LE(pathBytes, 4);
 			nativeIoBuffer.write(absolute, NATIVE_PATH_OFFSET, pathBytes, "utf8");
 			nativeIoBuffer[NATIVE_PATH_OFFSET + pathBytes] = 0;
-			const status = this.reader(-19, nativeIoBuffer);
+			const status = this.reader!(-19, nativeIoBuffer);
 			if (!Number.isInteger(status)) throw new Error("native directory scan unavailable");
 			if (status < 0)
 				throw filesystemReadError(
@@ -672,6 +942,13 @@ export class FilesystemReadView {
 	}
 	/** Observe lookup ancestors by default; explicit roots also include mounts below them. */
 	async verify(targets?: Iterable<string>, includeDescendants = targets !== undefined): Promise<void> {
+		if (this.baseline) {
+			if (this.descriptor === "closed") throw new Error("read-only filesystem view is closed");
+			if (this.baselineCleanAtOpen && !this.baseline.isClean())
+				throw new FilesystemCaptureChangedError("workspace_baseline_changed_during_capture");
+			await this.baseline.fallback.verify(targets, includeDescendants);
+			return;
+		}
 		if (this.ambient || (!targets && !this.observed.size)) return;
 		// /proc/self/mountinfo is a small kernel procfs pseudo-file (~3KB in RAM); reading synchronously
 		// avoids saturating libuv's 4-thread pool under high concurrent verification load.
@@ -1094,6 +1371,7 @@ const directoryEntries = new Map<
 	}
 >();
 export function cachedDirectoryEntries(stat: BigIntStats, realPath: string) {
+	if (stat instanceof NativeBigIntStats && stat.unsettledFrozen) return undefined;
 	const cached = stat.isDirectory() ? directoryEntries.get(fileIdentity(stat)) : undefined;
 	return cached && settledFilesystemStat(stat, cached.takenAtMs, realPath) ? cached.entries : undefined;
 }
@@ -1115,6 +1393,7 @@ export const identifiesFileObject = (version: string | undefined, stat: BigIntSt
 const filesystemTypes = new Map<bigint, bigint>();
 /** A settled directory listing standing for re-reading this directory, by its kernel identity. */
 export function cachedDirectoryNames(stat: BigIntStats, realPath: string): readonly string[] | undefined {
+	if (stat instanceof NativeBigIntStats && stat.unsettledFrozen) return undefined;
 	const cached = stat.isDirectory() ? directoryNames.get(fileIdentity(stat)) : undefined;
 	return cached && settledFilesystemStat(stat, cached.takenAtMs, realPath) ? cached.names : undefined;
 }
@@ -1126,6 +1405,7 @@ export function rememberDirectoryNames(stat: BigIntStats, names: readonly string
 }
 /** A capture standing for re-reading this file, by its identity. */
 export function cachedCapture(stat: BigIntStats, realPath: string): StableFilesystemCapture | undefined {
+	if (stat instanceof NativeBigIntStats && stat.unsettledFrozen) return undefined;
 	const cached = stat.isFile() ? fileDigests.get(fileIdentity(stat)) : undefined;
 	if (!cached || !settledFilesystemStat(stat, cached.takenAtMs, realPath)) return undefined;
 	return {
@@ -1205,23 +1485,22 @@ export async function captureFileDigest(
 	verifyPath = true,
 	view?: FilesystemReadView,
 	knownStat?: BigIntStats,
-	identityStat?: { readonly stat: BigIntStats; readonly path: string },
 ): Promise<StableFilesystemCapture> {
 	view ??= FilesystemReadView.ambient();
 	signal?.throwIfAborted();
 	const stat = knownStat ?? (await view.stat(target, !verifyPath));
-	const cached =
-		Number(stat.size) <= maxBytes
-			? (cachedCapture(stat, target) ??
-				(identityStat && Number(identityStat.stat.size) === Number(stat.size)
-					? cachedCapture(identityStat.stat, identityStat.path)
-					: undefined))
-			: undefined;
+	const cached = Number(stat.size) <= maxBytes ? cachedCapture(stat, target) : undefined;
 	signal?.throwIfAborted();
 	if (cached) return cached.stat === stat ? cached : { ...cached, stat, realPath: target };
 	const takenAtMs = Date.now();
 	let captured: StableFilesystemCapture;
-	if (stat.isFile() && stat.nlink > 0n && Number(stat.size) <= maxBytes && settledFilesystemStat(stat, takenAtMs, target)) {
+	if (
+		stat.isFile() &&
+		stat.nlink > 0n &&
+		Number(stat.size) <= maxBytes &&
+		!(stat instanceof NativeBigIntStats && stat.unsettledFrozen) &&
+		settledFilesystemStat(stat, takenAtMs, target)
+	) {
 		const coalesceKey = `${verifyPath ? `${path.resolve(target)}\0` : ""}${fileIdentity(stat)}`;
 		let shared = inFlightDigests.get(coalesceKey);
 		if (!shared) {
@@ -1251,16 +1530,6 @@ export async function captureFileDigest(
 		if (captured.stat !== stat) captured = { ...captured, stat, realPath: target };
 	} else {
 		captured = await captureStableFile(target, maxBytes, false, { stat, verifyPath, view }, signal);
-	}
-	if (
-		identityStat &&
-		identityStat.stat.isFile() &&
-		identityStat.stat.size === captured.stat.size &&
-		identityStat.stat.mtimeNs === captured.stat.mtimeNs &&
-		identityStat.stat.ctimeNs === captured.stat.ctimeNs &&
-		settledFilesystemStat(identityStat.stat, takenAtMs, identityStat.path)
-	) {
-		rememberCapture({ identity: fileIdentity(identityStat.stat), hash: captured.hash }, takenAtMs);
 	}
 	return captured;
 }
@@ -1304,8 +1573,10 @@ export async function readFilesystemDirectory(
 		readonly name: string;
 	})[]
 > {
-	if (!nativeFilesystem) return fs.readdir(target, { withFileTypes: true });
 	view ??= FilesystemReadView.ambient();
+	const baselineEntries = view.directoryEntriesSync(target);
+	if (baselineEntries) return [...baselineEntries];
+	if (!nativeFilesystem) return fs.readdir(target, { withFileTypes: true });
 	const raw = view.scanDirectoryEntries(target);
 	let hasUnknown = false;
 	for (let i = 0; i < raw.length; i++) {
@@ -1351,7 +1622,7 @@ export async function openFilesystemFile(
 				(constants.O_NONBLOCK ?? 0) |
 				(binding && before.uid === BigInt(process.getuid!()) ? constants.O_NOATIME : 0),
 		);
-		if (!sameFilesystemIdentity(before, await handle.stat({ bigint: true })))
+		if (!sameFilesystemIdentity(before, view.projectStat(await handle.stat({ bigint: true }), target)))
 			throw new FilesystemCaptureChangedError("file_changed_during_capture");
 		return { handle, binding, stat: before };
 	} catch (error) {
@@ -1403,6 +1674,10 @@ export async function captureStableFile(
 	signal?.throwIfAborted();
 	const takenAtMs = Date.now();
 	const verifyPath = observed?.verifyPath !== false;
+	if (!observed?.onChunk && !observed?.recordTiming && observed?.digest !== false) {
+		const fromBase = await view.readBaselineFile(target, maxBytes, retainContent, verifyPath, observed?.stat, signal);
+		if (fromBase) return fromBase;
+	}
 	const syncMaxBytes = BigInt(speculativeConfig().filesystem.chunkBytes);
 	const prepareCapture = async (before: BigIntStats, binding: FilesystemObjectHandle | undefined) => {
 		if (observed?.stat && !sameFilesystemIdentity(observed.stat, before))
@@ -1445,11 +1720,12 @@ export async function captureStableFile(
 			realPath: beforePath,
 			computation: observed?.recordTiming ? TimelineInterval.own(computation) : computation,
 		};
-		if (observed?.digest !== false) rememberCapture(result, takenAtMs);
+		if (observed?.digest !== false && !(after instanceof NativeBigIntStats && after.unsettledFrozen))
+			rememberCapture(result, takenAtMs);
 		return result;
 	};
 	if (
-		view.isNativeFastStat &&
+		view.hasNativeOpen &&
 		process.platform === "linux" &&
 		(process.arch === "x64" || process.arch === "arm64") &&
 		(!observed?.stat || (observed.stat.isFile() && observed.stat.size <= syncMaxBytes))
@@ -1523,7 +1799,7 @@ export async function captureStableFile(
 		}
 		const hashHex = hash?.digest("hex") ?? "";
 		const readEndedAt = performance.now();
-		const after = await handle.stat({ bigint: true });
+		const after = view.projectStat(await handle.stat({ bigint: true }), target);
 		return await finalizeCapture(before, after, bytesRead, beforePath, hashHex, readStartedAt, readEndedAt, content);
 	} catch (error) {
 		signal?.throwIfAborted();

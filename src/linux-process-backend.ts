@@ -634,17 +634,8 @@ function mergeObservedAccess(
 	}
 	target.set(name, access);
 }
-interface IndexedPathWrite {
-	readonly at: number;
-	endAt: number;
-	readonly pid: number | undefined;
-}
-interface IndexedWsWrite {
-	readonly at: number;
-	endAt: number;
-	readonly pid: number | undefined;
-	readonly record: WorkspaceWriteRecord & { readonly at: number };
-}
+interface IndexedPathWrite { readonly at: number; endAt: number; readonly pid: number | undefined; }
+interface IndexedWsWrite extends IndexedPathWrite { readonly record: WorkspaceWriteRecord & { readonly at: number }; }
 interface IndexedWriterRecord {
 	readonly writer: SessionWriter;
 	ingested: number;
@@ -667,102 +658,66 @@ class SessionWriteIndex {
 	private readonly closedAt = new WeakMap<TracedWrite, number>();
 	private readonly byRawOpen = new WeakMap<TracedWrite, IndexedPathWrite[]>();
 	private readonly wsOperand: (name: string) => string | undefined;
-
 	constructor(workspace: SandboxWorkspaceContext) {
 		this.wsOperand = workspaceOperand([workspace.sandboxRoot, workspace.sourceRoot]);
 	}
-
 	register(writer: SessionWriter, initialWrites?: readonly TracedWrite[]): void {
 		this.writers.add(writer);
-		if (writer.tail || initialWrites !== undefined) {
-			const rec: IndexedWriterRecord = {
-				writer,
-				ingested: 0,
-				settled: !writer.tail,
-				settledUnsafe: false,
-				hasUntracked: false,
-				untracked: [],
-				wsWrites: [],
-				byPath: new Map(),
-				movedPaths: new Set(),
-			};
-			this.records.set(writer, rec);
-			if (initialWrites?.length) this.ingest(rec, initialWrites);
-		}
+		if (!writer.tail && initialWrites === undefined) return;
+		const rec: IndexedWriterRecord = {
+			writer, ingested: 0, settled: !writer.tail, settledUnsafe: false, hasUntracked: false,
+			untracked: [], wsWrites: [], byPath: new Map(), movedPaths: new Set(),
+		};
+		this.records.set(writer, rec);
+		if (initialWrites?.length) this.ingest(rec, initialWrites);
 	}
-
 	unregister(writer: SessionWriter, dropRecord = true): void {
 		this.writers.delete(writer);
 		if (dropRecord) this.records.delete(writer);
 	}
-
 	settleWrites(writer: SessionWriter, writes: readonly TracedWrite[]): void {
 		const rec = this.records.get(writer);
 		if (!rec) return;
-		rec.ingested = 0;
-		rec.settled = true;
-		rec.settledUnsafe = false;
-		rec.hasUntracked = false;
-		rec.untracked.length = 0;
-		rec.wsWrites.length = 0;
-		rec.byPath.clear();
-		rec.movedPaths.clear();
+		rec.ingested = 0; rec.settled = true; rec.settledUnsafe = false; rec.hasUntracked = false;
+		rec.untracked.length = 0; rec.wsWrites.length = 0; rec.byPath.clear(); rec.movedPaths.clear();
 		this.ingest(rec, writes);
 		writer.traceSettled = true;
 	}
-
 	async settleWriter(writer: SessionWriter, tail: TraceTail, aborted: boolean): Promise<void> {
 		const rec = this.records.get(writer);
-		if (!rec || rec.settled) {
-			writer.traceSettled = true;
-			return;
-		}
+		if (!rec || rec.settled) { writer.traceSettled = true; return; }
 		if (!aborted) {
 			try {
 				const snapshot = await tail.read();
 				this.ingest(rec, snapshot.writes);
 				rec.settledUnsafe = snapshot.unsafe;
-				rec.settled = true;
-				writer.traceSettled = true;
+				rec.settled = true; writer.traceSettled = true;
 				return;
-			} catch {
-				/* Fall through to fallback write. */
-			}
+			} catch { /* Fall through to fallback write. */ }
 		}
 		rec.hasUntracked = true;
 		rec.untracked.push({ at: writer.startedAt, endAt: Infinity, pid: undefined });
-		rec.settled = true;
-		writer.traceSettled = true;
+		rec.settled = true; writer.traceSettled = true;
 	}
-
 	closeOpenedWrites(writes: readonly TracedWrite[], startedAt: number, endedAt: number): void {
 		for (const write of writes) {
-			if (!write.opened || write.pid === undefined || write.at < startedAt - 1 || Math.max(write.at, write.endAt ?? write.at) > endedAt + 1)
-				continue;
+			if (!write.opened || write.pid === undefined || write.at < startedAt - 1 || Math.max(write.at, write.endAt ?? write.at) > endedAt + 1) continue;
 			const nextEnd = Math.min(endedAt, this.closedAt.get(write) ?? Infinity);
 			this.closedAt.set(write, nextEnd);
 			const entries = this.byRawOpen.get(write);
-			if (entries) {
-				for (let i = 0; i < entries.length; i++) {
-					if (nextEnd < entries[i]!.endAt) entries[i]!.endAt = nextEnd;
-				}
-			}
+			if (entries) for (let i = 0; i < entries.length; i++) if (nextEnd < entries[i]!.endAt) entries[i]!.endAt = nextEnd;
 		}
 	}
-
 	private ingest(rec: IndexedWriterRecord, writes: readonly TracedWrite[]): void {
 		for (let i = rec.ingested; i < writes.length; i++) {
 			const write = writes[i]!;
 			const endAt = write.opened ? (this.closedAt.get(write) ?? Infinity) : Math.max(write.at, write.endAt ?? write.at);
 			let openEntries: IndexedPathWrite[] | undefined;
-			const trackOpen = (entry: IndexedPathWrite) => {
-				if (write.opened) (openEntries ??= []).push(entry);
-			};
+			const trackOpen = (e: IndexedPathWrite) => { if (write.opened) (openEntries ??= []).push(e); };
 			if (!write.paths) {
 				rec.hasUntracked = true;
 				const entry: IndexedPathWrite = { at: write.at, endAt, pid: write.pid };
-				rec.untracked.push(entry);
-				trackOpen(entry);
+				rec.untracked.push(entry); trackOpen(entry);
 			} else {
 				const paths = write.paths;
 				const operands: { readonly path: string; readonly followFinal: boolean }[] = [];
@@ -774,139 +729,100 @@ class SessionWriteIndex {
 					const entry: IndexedPathWrite = { at: write.at, endAt, pid: write.pid };
 					let list = rec.byPath.get(key);
 					if (!list) rec.byPath.set(key, (list = []));
-					list.push(entry);
-					trackOpen(entry);
+					list.push(entry); trackOpen(entry);
 					if (paths.length > 1) rec.movedPaths.add(rawTarget);
-					const stripped = rawTarget.length > 1 && rawTarget.endsWith("/") ? rawTarget.slice(0, -1) : rawTarget;
-					const rawRel = this.wsOperand(stripped);
+					const rawRel = this.wsOperand(rawTarget.length > 1 && rawTarget.endsWith("/") ? rawTarget.slice(0, -1) : rawTarget);
 					if (rawRel === undefined) sawExternal = true;
 					else operands.push({ path: rawRel, followFinal: write.followFinal?.[slot] ?? true });
 				}
 				if (operands.length) {
 					const wsEntry: IndexedWsWrite = {
-						at: write.at,
-						endAt,
-						pid: write.pid,
-						record: {
-							at: write.at,
-							operands,
-							...(write.naming ? { naming: write.naming } : {}),
-							...(write.naming && sawExternal ? { externalPeer: true as const } : {}),
-						},
+						at: write.at, endAt, pid: write.pid,
+						record: { at: write.at, operands, ...(write.naming ? { naming: write.naming } : {}), ...(write.naming && sawExternal ? { externalPeer: true as const } : {}) },
 					};
-					rec.wsWrites.push(wsEntry);
-					trackOpen(wsEntry);
+					rec.wsWrites.push(wsEntry); trackOpen(wsEntry);
 				}
 			}
 			if (openEntries) this.byRawOpen.set(write, openEntries);
 		}
 		rec.ingested = writes.length;
 	}
-
-	private async syncRecord(rec: IndexedWriterRecord): Promise<{ readonly unsafe: boolean }> {
-		if (rec.settled || !rec.writer.tail) return { unsafe: rec.settledUnsafe };
+	private async syncRecord(rec: IndexedWriterRecord): Promise<boolean> {
+		if (rec.settled || !rec.writer.tail) return rec.settledUnsafe;
 		try {
 			const snapshot = await rec.writer.tail.read();
-			if (rec.settled) return { unsafe: rec.settledUnsafe };
+			if (rec.settled) return rec.settledUnsafe;
 			this.ingest(rec, snapshot.writes);
-			return { unsafe: snapshot.unsafe };
+			return snapshot.unsafe;
 		} catch (error) {
-			if (rec.settled) return { unsafe: rec.settledUnsafe };
+			if (rec.settled) return rec.settledUnsafe;
 			throw error;
 		}
 	}
-
-	hasForeignWriters(excludeSet: ReadonlySet<string>, from: number, until: number): boolean {
-		const fromBound = from - 1;
-		const untilBound = until + 1;
-		for (const other of this.writers) {
-			if (excludeSet.has(other.id)) continue;
-			if (
-				other.endedAt !== undefined &&
-				other.written !== undefined &&
-				other.written.length === 0 &&
-				!other.workspaceWrites?.length &&
-				(other.replayed || other.observation?.complete === true)
-			)
-				continue;
-			if (other.endedAt === undefined || (other.endedAt >= fromBound && other.startedAt <= untilBound))
-				return true;
-		}
-		return false;
-	}
-
-	async collectForeignWorkspaceWrites(
-		excludeSet: ReadonlySet<string>,
-		owner: string,
-		ownedPids: ReadonlySet<number>,
-		from: number,
-		until: number,
-	): Promise<(WorkspaceWriteRecord & { readonly at: number })[] | "conflict"> {
-		const fromBound = from - 1;
-		const untilBound = until + 1;
-		const out: (WorkspaceWriteRecord & { readonly at: number })[] = [];
-		for (const writer of this.writers) {
+	private async collectOverlappingRecords(
+		writers: Iterable<SessionWriter>, excludeSet: ReadonlySet<string>, owner: string, ownedPids: ReadonlySet<number>,
+		fromBound: number, untilBound: number,
+	): Promise<IndexedWriterRecord[] | "unsafe"> {
+		const matched: IndexedWriterRecord[] = [];
+		for (const writer of writers) {
 			const rec = this.records.get(writer);
-			if (!rec || writer.startedAt > untilBound || excludeSet.has(writer.id) || (writer.endedAt ?? Infinity) < fromBound)
-				continue;
-			const { unsafe } = await this.syncRecord(rec);
+			if (!rec || writer.startedAt > untilBound || excludeSet.has(writer.id) || (writer.endedAt ?? Infinity) < fromBound) continue;
+			const unsafe = await this.syncRecord(rec);
 			if ((writer.endedAt ?? Infinity) < fromBound) continue;
-			if (unsafe) return "conflict";
+			if (unsafe) return "unsafe";
 			const sameOwner = writer.owner === owner;
 			for (let i = 0; i < rec.untracked.length; i++) {
 				const e = rec.untracked[i]!;
-				if (sameOwner && ownedPids.has(e.pid!)) continue;
-				if (e.at <= untilBound && e.endAt >= fromBound) return "conflict";
+				if (!(sameOwner && ownedPids.has(e.pid!)) && e.at <= untilBound && e.endAt >= fromBound) return "unsafe";
 			}
+			matched.push(rec);
+		}
+		return matched;
+	}
+	hasForeignWriters(excludeSet: ReadonlySet<string>, from: number, until: number): boolean {
+		const fromBound = from - 1, untilBound = until + 1;
+		for (const other of this.writers) {
+			if (excludeSet.has(other.id)) continue;
+			if (other.endedAt !== undefined && other.written !== undefined && other.written.length === 0 && !other.workspaceWrites?.length && (other.replayed || other.observation?.complete === true)) continue;
+			if (other.endedAt === undefined || (other.endedAt >= fromBound && other.startedAt <= untilBound)) return true;
+		}
+		return false;
+	}
+	async collectForeignWorkspaceWrites(
+		excludeSet: ReadonlySet<string>, owner: string, ownedPids: ReadonlySet<number>, from: number, until: number,
+	): Promise<(WorkspaceWriteRecord & { readonly at: number })[] | "conflict"> {
+		const fromBound = from - 1, untilBound = until + 1;
+		const matched = await this.collectOverlappingRecords(this.writers, excludeSet, owner, ownedPids, fromBound, untilBound);
+		if (matched === "unsafe") return "conflict";
+		const out: (WorkspaceWriteRecord & { readonly at: number })[] = [];
+		for (const rec of matched) {
+			const sameOwner = rec.writer.owner === owner;
 			for (let i = 0; i < rec.wsWrites.length; i++) {
 				const e = rec.wsWrites[i]!;
-				if (sameOwner && ownedPids.has(e.pid!)) continue;
-				if (e.at <= untilBound && e.endAt >= fromBound) out.push(e.record);
+				if (!(sameOwner && ownedPids.has(e.pid!)) && e.at <= untilBound && e.endAt >= fromBound) out.push(e.record);
 			}
 		}
 		return out;
 	}
-
 	async snapshotForeignPrivate(
-		session: Pick<ActiveSession, "mounts" | "privateUpper" | "token">,
-		writers: readonly SessionWriter[],
-		since: number,
-		until: number,
-		owned: readonly SessionWriter[],
+		session: Pick<ActiveSession, "mounts" | "privateUpper" | "token">, writers: readonly SessionWriter[],
+		since: number, until: number, owned: readonly SessionWriter[],
 	): Promise<"unsafe" | ((target: string) => boolean) | undefined> {
-		const fromBound = since - 1;
-		const untilBound = until + 1;
-		const excludeSet = new Set(owned.map((w) => w.id));
+		const fromBound = since - 1, untilBound = until + 1;
 		const ownedPids = new Set(owned.flatMap((w) => w.pids ?? []));
-		const captured: IndexedWriterRecord[] = [];
-		for (const writer of writers) {
-			const rec = this.records.get(writer);
-			if (!rec || writer.startedAt > untilBound || excludeSet.has(writer.id) || (writer.endedAt ?? Infinity) < fromBound)
-				continue;
-			const { unsafe } = await this.syncRecord(rec);
-			if ((writer.endedAt ?? Infinity) < fromBound) continue;
-			if (unsafe) return "unsafe";
-			const sameOwner = writer.owner === session.token;
-			for (let i = 0; i < rec.untracked.length; i++) {
-				const e = rec.untracked[i]!;
-				if (sameOwner && ownedPids.has(e.pid!)) continue;
-				if (e.at <= untilBound && e.endAt >= fromBound) return "unsafe";
-			}
-			if (rec.byPath.size) captured.push(rec);
-		}
+		const matched = await this.collectOverlappingRecords(writers, new Set(owned.map((w) => w.id)), session.token, ownedPids, fromBound, untilBound);
+		if (matched === "unsafe") return "unsafe";
+		const captured = matched.filter((rec) => rec.byPath.size > 0);
 		if (!captured.length) return undefined;
 		const overlapsPath = (candidate: string): boolean => {
 			for (let cur: string | undefined = normalizeIndexKey(candidate); cur !== undefined; cur = parentPosixIndexKey(cur)) {
 				for (let r = 0; r < captured.length; r++) {
-					const rec = captured[r]!;
-					const list = rec.byPath.get(cur);
+					const rec = captured[r]!, list = rec.byPath.get(cur);
 					if (!list) continue;
 					const sameOwner = rec.writer.owner === session.token;
 					for (let i = 0; i < list.length; i++) {
 						const e = list[i]!;
-						if (e.at > untilBound || e.endAt < fromBound) continue;
-						if (sameOwner && ownedPids.has(e.pid!)) continue;
-						return true;
+						if (e.at <= untilBound && e.endAt >= fromBound && !(sameOwner && ownedPids.has(e.pid!))) return true;
 					}
 				}
 			}
@@ -914,21 +830,15 @@ class SessionWriteIndex {
 		};
 		return (target: string): boolean => {
 			const loc = privateLayerLocation(session, target);
-			return (
-				overlapsPath(target) ||
-				overlapsPath(path.join(session.privateUpper, target)) ||
-				Boolean(loc.live && overlapsPath(loc.backingPath))
-			);
+			return overlapsPath(target) || overlapsPath(path.join(session.privateUpper, target)) || Boolean(loc.live && overlapsPath(loc.backingPath));
 		};
 	}
-
 	async collectMovedPrivatePaths(writers: readonly SessionWriter[]): Promise<FilesystemPathIndex | undefined> {
 		const moved = new Set<string>();
 		for (const writer of writers) {
 			const rec = this.records.get(writer);
 			if (!rec) continue;
-			const { unsafe } = await this.syncRecord(rec);
-			if (unsafe || rec.hasUntracked) return undefined;
+			if ((await this.syncRecord(rec)) || rec.hasUntracked) return undefined;
 			for (const p of rec.movedPaths) moved.add(p);
 		}
 		return filesystemPathIndex([...moved]);
@@ -1219,31 +1129,25 @@ const makeSealedSegment = (
 ): SealedProofSegment => ({ proof, validate, tree });
 type ProcessComputation = ReturnType<typeof processComputation>;
 function mountsChanged(session: ProcessComputation): boolean {
-	const currentMounts = readFileSync("/proc/self/mountinfo", "utf8");
-	const changed = changedMountPoints(session.sourceMounts, currentMounts);
+	const changed = changedMountPoints(session.sourceMounts, readFileSync("/proc/self/mountinfo", "utf8"));
 	if (!changed.length) return false;
 	const root = path.resolve(session.sourceRoot);
-	for (const mount of changed) {
-		if (pathContains(mount, root) || pathContains(root, mount)) return true;
-	}
-	const tree = session.topLevelEvidence?.tree;
-	if (!tree) return false;
+	if (changed.some((mount) => pathContains(mount, root) || pathContains(root, mount))) return true;
 	const changedDirs = changed.map(pathToTreeDir);
-	const visit = (node: EvidenceNode): boolean => {
-		const overlapsMount = changedDirs.some((mDir) => dirOverlaps(node.dir, mDir));
-		if (!overlapsMount && (node.flags & (EvidenceFlags.HAS_ALIASES | EvidenceFlags.HAS_SYMLINK)) === 0) return false;
-		for (const dep of node.own) {
-			if (!("path" in dep)) continue;
-			for (const mount of changed) {
-				if (pathContains(mount, dep.path)) return true;
-				if (dep.kind === "file" && dep.aliases?.some((a) => pathContains(mount, a))) return true;
-				if (dep.kind === "symlink" && pathContains(mount, path.resolve(path.dirname(dep.path), dep.target))) return true;
-			}
-		}
-		for (const child of node.children) if (visit(child)) return true;
-		return false;
-	};
-	return visit(tree);
+	return anyEvidenceLeaf(
+		session.topLevelEvidence?.tree,
+		(dep) =>
+			"path" in dep &&
+			changed.some(
+				(mount) =>
+					pathContains(mount, dep.path) ||
+					(dep.kind === "file" && Boolean(dep.aliases?.some((a) => pathContains(mount, a)))) ||
+					(dep.kind === "symlink" && pathContains(mount, path.resolve(path.dirname(dep.path), dep.target))),
+			),
+		(node) =>
+			(node.flags & (EvidenceFlags.HAS_ALIASES | EvidenceFlags.HAS_SYMLINK)) === 0 &&
+			!changedDirs.some((mDir) => dirOverlaps(node.dir, mDir)),
+	);
 }
 type ActiveSession = Awaited<ReturnType<LinuxProcessReuseBackend["allocateSession"]>>["session"];
 /** Preimages and final effects use the same mount-relative versions, even after process exit. */
@@ -5215,6 +5119,7 @@ export class LinuxProcessReuseBackend {
 				? watch
 				: this.watchRoot((await this.resolveReady()).collector, projection.sourceRoot);
 		await using privateReads = session ? FilesystemReadView.ambient() : undefined;
+		await using wsReads = session && privateReads ? session.workspace.openReadView(privateReads) : undefined;
 		const host = session ? undefined : rootValidation(activeWatch);
 		let proof = host?.proof;
 		const privateUpperSnapshots = session
@@ -5311,15 +5216,7 @@ export class LinuxProcessReuseBackend {
 									}),
 							acceptedTaints: acceptedReplayTaints(),
 							...(session ? sharedCacheValidation(session.rootWatch.validationCache, session.rootWatch.proof) : host?.validation),
-							...(session ? (() => {
-								const ws = session.workspace, isWs = (p: string) => projection.isWorkspacePhysical(p);
-								return {
-									readView: (p: string) => (isWs(p) ? privateReads : undefined),
-									...(ws.projectMetadata && { projectMetadata: (p: string, s: BigIntStats) => (isWs(p) ? ws.projectMetadata!(s, p) : s) }),
-									...(ws.liveSourceIdentity && { liveSourceIdentity: (p: string, s: BigIntStats) => (isWs(p) ? ws.liveSourceIdentity!(s) : undefined) }),
-									...(ws.baselineDigest && { baselineDigest: (p: string, s: BigIntStats, l: string) => (isWs(p) ? ws.baselineDigest!(p, s, l) : undefined) }),
-								};
-							})() : {}),
+							...(wsReads ? { readView: (p: string) => (projection.isWorkspacePhysical(p) ? wsReads : undefined) } : {}),
 						},
 						...(live ? { live: { certificate: live, artifacts, acceptedTaints: acceptedReplayTaints() } } : {}),
 						...(includeStore !== undefined ? { includeStore } : {}),
@@ -5342,8 +5239,13 @@ export class LinuxProcessReuseBackend {
 			const used: Iterable<DynamicDependency> = privateInputs
 				? [...iterateEvidenceLeaves(evidenceTree)].filter((dep) => dep.kind === "file" && privateInputs!.has(dep.path))
 				: iterateEvidenceLeaves(evidenceTree);
-			if (!isStable() || !privateUpperStable() || (session && privateInputs && (used as DynamicDependency[]).length &&
-				await privateInterference(session, new Set(privateInputs.keys()), privateSince).catch(() => true))) {
+			if (
+				!isStable() ||
+				!privateUpperStable() ||
+				(wsReads && !(await wsReads.verify().then(() => true, () => false))) ||
+				(session && privateInputs && (used as DynamicDependency[]).length &&
+					await privateInterference(session, new Set(privateInputs.keys()), privateSince).catch(() => true))
+			) {
 				await plan.artifacts.dispose();
 				return;
 			}

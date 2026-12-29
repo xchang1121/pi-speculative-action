@@ -387,84 +387,50 @@ type StatObservation = {
 	readonly relatimeArmed?: boolean;
 };
 const RELATIME_DAY_NS = 86_400_000_000_000n;
-const ATIME_FIELD_INDEX = FILESYSTEM_OBSERVATION_FIELDS.indexOf("atimeNs");
-const ATIME_FIELD_BIT = 1 << ATIME_FIELD_INDEX;
+const ATIME_FIELD_BIT = 1 << FILESYSTEM_OBSERVATION_FIELDS.indexOf("atimeNs");
 const FULL_FIELDS_MASK = (1 << FILESYSTEM_OBSERVATION_FIELDS.length) - 1;
 const FULL_NON_ATIME_MASK = FULL_FIELDS_MASK & ~ATIME_FIELD_BIT;
-
 class LazyStatObservation implements StatObservation {
-	readonly dev: bigint;
-	readonly ino: bigint;
-	readonly mode: bigint;
-	readonly nlink: bigint;
-	readonly uid: bigint;
-	readonly gid: bigint;
-	readonly rdev: bigint;
-	readonly size: bigint;
-	readonly blksize: bigint;
-	readonly blocks: bigint;
-	readonly atimeNs: bigint;
-	readonly mtimeNs: bigint;
-	readonly ctimeNs: bigint;
+	readonly dev: bigint; readonly ino: bigint; readonly mode: bigint; readonly nlink: bigint;
+	readonly uid: bigint; readonly gid: bigint; readonly rdev: bigint; readonly size: bigint;
+	readonly blksize: bigint; readonly blocks: bigint; readonly atimeNs: bigint; readonly mtimeNs: bigint; readonly ctimeNs: bigint;
 	readonly fieldsMask: number;
 	readonly fullFields: readonly FilesystemObservationField[];
 	readonly nonAtimeFields: readonly FilesystemObservationField[] | undefined;
 	readonly fields: readonly FilesystemObservationField[] | undefined;
 	readonly relatimeArmed: boolean | undefined;
-	private cachedDigest: Sha256Digest | undefined;
-	private cachedNonAtimeDigest: Sha256Digest | undefined;
-
+	private cachedDigest: Sha256Digest | undefined = undefined;
+	private cachedNonAtimeDigest: Sha256Digest | undefined = undefined;
 	constructor(bytes: Buffer, extended: boolean) {
-		let sel: StatxFieldSelection;
+		const sel = extended ? statxFieldSelection(bytes.readUInt32LE(0)) : FULL_STAT_SELECTION;
 		if (extended) {
 			this.dev = linuxDevice(BigInt(bytes.readUInt32LE(136)), BigInt(bytes.readUInt32LE(140)));
-			this.ino = bytes.readBigUInt64LE(32);
-			this.mode = BigInt(bytes.readUInt16LE(28));
-			this.nlink = BigInt(bytes.readUInt32LE(16));
-			this.uid = BigInt(bytes.readUInt32LE(20));
+			this.ino = bytes.readBigUInt64LE(32); this.mode = BigInt(bytes.readUInt16LE(28));
+			this.nlink = BigInt(bytes.readUInt32LE(16)); this.uid = BigInt(bytes.readUInt32LE(20));
 			this.gid = BigInt(bytes.readUInt32LE(24));
 			this.rdev = linuxDevice(BigInt(bytes.readUInt32LE(128)), BigInt(bytes.readUInt32LE(132)));
-			this.size = bytes.readBigUInt64LE(40);
-			this.blksize = BigInt(bytes.readUInt32LE(4));
-			this.blocks = bytes.readBigUInt64LE(48);
+			this.size = bytes.readBigUInt64LE(40); this.blksize = BigInt(bytes.readUInt32LE(4)); this.blocks = bytes.readBigUInt64LE(48);
 			this.atimeNs = composeUnixTimestampNs(bytes.readBigInt64LE(64), bytes.readUInt32LE(72));
 			this.mtimeNs = composeUnixTimestampNs(bytes.readBigInt64LE(112), bytes.readUInt32LE(120));
 			this.ctimeNs = composeUnixTimestampNs(bytes.readBigInt64LE(96), bytes.readUInt32LE(104));
-			sel = statxFieldSelection(bytes.readUInt32LE(0));
 		} else {
-			this.dev = bytes.readBigUInt64LE(0);
-			this.ino = bytes.readBigUInt64LE(8);
-			this.mode = BigInt(bytes.readUInt32LE(24));
-			this.nlink = bytes.readBigUInt64LE(16);
-			this.uid = BigInt(bytes.readUInt32LE(28));
-			this.gid = BigInt(bytes.readUInt32LE(32));
-			this.rdev = bytes.readBigUInt64LE(40);
-			this.size = bytes.readBigInt64LE(48);
-			this.blksize = bytes.readBigInt64LE(56);
-			this.blocks = bytes.readBigInt64LE(64);
+			this.dev = bytes.readBigUInt64LE(0); this.ino = bytes.readBigUInt64LE(8);
+			this.mode = BigInt(bytes.readUInt32LE(24)); this.nlink = bytes.readBigUInt64LE(16);
+			this.uid = BigInt(bytes.readUInt32LE(28)); this.gid = BigInt(bytes.readUInt32LE(32));
+			this.rdev = bytes.readBigUInt64LE(40); this.size = bytes.readBigInt64LE(48);
+			this.blksize = bytes.readBigInt64LE(56); this.blocks = bytes.readBigInt64LE(64);
 			this.atimeNs = composeUnixTimestampNs(bytes.readBigInt64LE(72), bytes.readBigUInt64LE(80));
 			this.mtimeNs = composeUnixTimestampNs(bytes.readBigInt64LE(88), bytes.readBigUInt64LE(96));
 			this.ctimeNs = composeUnixTimestampNs(bytes.readBigInt64LE(104), bytes.readBigUInt64LE(112));
-			sel = FULL_STAT_SELECTION;
 		}
-		this.fieldsMask = sel.fieldsMask;
-		this.fullFields = sel.fields;
-		this.nonAtimeFields = sel.nonAtimeFields;
+		this.fieldsMask = sel.fieldsMask; this.fullFields = sel.fields; this.nonAtimeFields = sel.nonAtimeFields;
 		this.fields = sel.fields.length < FILESYSTEM_OBSERVATION_FIELDS.length ? sel.fields : undefined;
 		this.relatimeArmed = sel.nonAtimeFields ? this.atimeNs <= this.mtimeNs || this.atimeNs <= this.ctimeNs : undefined;
-		this.cachedDigest = undefined;
-		this.cachedNonAtimeDigest = undefined;
 	}
-
-	get digest(): Sha256Digest {
-		return (this.cachedDigest ??= filesystemObservationDigest(this, this.fullFields));
-	}
-
+	get digest(): Sha256Digest { return (this.cachedDigest ??= filesystemObservationDigest(this, this.fullFields)); }
 	get nonAtimeDigest(): Sha256Digest | undefined {
-		if (!this.nonAtimeFields) return undefined;
-		return (this.cachedNonAtimeDigest ??= filesystemObservationDigest(this, this.nonAtimeFields));
+		return this.nonAtimeFields ? (this.cachedNonAtimeDigest ??= filesystemObservationDigest(this, this.nonAtimeFields)) : undefined;
 	}
-
 	sameNonAtime(other: LazyStatObservation): boolean {
 		const mask = this.fieldsMask & ~ATIME_FIELD_BIT;
 		if (mask !== (other.fieldsMask & ~ATIME_FIELD_BIT)) return false;
@@ -477,127 +443,69 @@ class LazyStatObservation implements StatObservation {
 			);
 		}
 		for (let i = 0; i < this.fullFields.length; i++) {
-			const field = this.fullFields[i]!;
-			if (field === "atimeNs") continue;
-			if (this[field] !== other[field]) return false;
+			const f = this.fullFields[i]!;
+			if (f !== "atimeNs" && this[f] !== other[f]) return false;
 		}
 		return true;
 	}
-
 	equals(other: LazyStatObservation): boolean {
-		if (this.fieldsMask !== other.fieldsMask) return false;
-		if ((this.fieldsMask & ATIME_FIELD_BIT) !== 0 && this.atimeNs !== other.atimeNs) return false;
-		return this.sameNonAtime(other);
+		return this.fieldsMask === other.fieldsMask &&
+			((this.fieldsMask & ATIME_FIELD_BIT) === 0 || this.atimeNs === other.atimeNs) &&
+			this.sameNonAtime(other);
 	}
 }
-
-function statAtimeNs(stat: StatObservation): bigint | undefined {
-	return stat instanceof LazyStatObservation ? (stat.nonAtimeFields ? stat.atimeNs : undefined) : stat.atimeNs;
-}
-function statHasNonAtime(stat: StatObservation): boolean {
-	return stat instanceof LazyStatObservation ? stat.nonAtimeFields !== undefined : stat.nonAtimeDigest !== undefined;
-}
-function statEquals(left: StatObservation, right: StatObservation): boolean {
-	if (left === right) return true;
-	if (left instanceof LazyStatObservation && right instanceof LazyStatObservation) return left.equals(right);
-	return left.digest === right.digest;
-}
-function statSameNonAtime(left: StatObservation, right: StatObservation): boolean {
-	if (left instanceof LazyStatObservation && right instanceof LazyStatObservation)
-		return left.nonAtimeFields !== undefined && right.nonAtimeFields !== undefined && left.sameNonAtime(right);
-	return left.nonAtimeDigest !== undefined && left.nonAtimeDigest === right.nonAtimeDigest;
-}
-function statSelfRelatime(
-	before: StatObservation,
-	after: StatObservation,
-	selfOpened: boolean,
-	beforeAtimeOverride?: bigint,
-): boolean {
+const statAtimeNs = (stat: StatObservation): bigint | undefined =>
+	stat instanceof LazyStatObservation ? (stat.nonAtimeFields ? stat.atimeNs : undefined) : stat.atimeNs;
+const statHasNonAtime = (stat: StatObservation): boolean =>
+	stat instanceof LazyStatObservation ? stat.nonAtimeFields !== undefined : stat.nonAtimeDigest !== undefined;
+const statEquals = (left: StatObservation, right: StatObservation): boolean =>
+	left === right || (left instanceof LazyStatObservation && right instanceof LazyStatObservation ? left.equals(right) : left.digest === right.digest);
+const statSameNonAtime = (left: StatObservation, right: StatObservation): boolean =>
+	left instanceof LazyStatObservation && right instanceof LazyStatObservation
+		? left.nonAtimeFields !== undefined && right.nonAtimeFields !== undefined && left.sameNonAtime(right)
+		: left.nonAtimeDigest !== undefined && left.nonAtimeDigest === right.nonAtimeDigest;
+const statSelfRelatime = (before: StatObservation, after: StatObservation, selfOpened: boolean, beforeAtimeOverride?: bigint): boolean => {
 	if (before instanceof LazyStatObservation && after instanceof LazyStatObservation) {
 		if (!before.nonAtimeFields || !after.nonAtimeFields) return false;
-		const beforeAtime = beforeAtimeOverride ?? before.atimeNs;
-		const afterAtime = after.atimeNs;
-		return (
-			afterAtime > beforeAtime &&
-			(selfOpened || afterAtime - beforeAtime >= RELATIME_DAY_NS) &&
-			before.sameNonAtime(after)
-		);
+		const prev = beforeAtimeOverride ?? before.atimeNs;
+		return after.atimeNs > prev && (selfOpened || after.atimeNs - prev >= RELATIME_DAY_NS) && before.sameNonAtime(after);
 	}
 	return isSelfRelatimeAdvance(
 		beforeAtimeOverride !== undefined ? { atimeNs: beforeAtimeOverride, nonAtimeDigest: before.nonAtimeDigest } : before,
-		after,
-		selfOpened,
+		after, selfOpened,
 	);
-}
-
+};
 class LiveStatEntry implements LiveStatObservation {
-	readonly stat: StatObservation;
-	readonly target: string;
-	readonly follow: boolean;
-	readonly mutated: true | undefined;
-
+	readonly stat: StatObservation; readonly target: string; readonly follow: boolean; readonly mutated: true | undefined;
 	constructor(stat: StatObservation, target: string, follow: boolean, mutated: true | undefined) {
-		this.stat = stat;
-		this.target = target;
-		this.follow = follow;
-		this.mutated = mutated;
+		this.stat = stat; this.target = target; this.follow = follow; this.mutated = mutated;
 	}
-
 	get digest(): Sha256Digest { return this.stat.digest; }
 	get fields(): readonly FilesystemObservationField[] | undefined { return this.stat.fields; }
 	get atimeNs(): bigint | undefined { return statAtimeNs(this.stat); }
 	get nonAtimeDigest(): Sha256Digest | undefined { return this.stat.nonAtimeDigest; }
 	get relatimeArmed(): boolean | undefined { return this.stat.relatimeArmed; }
 }
-
 class ObservedMetadataEntry {
-	readonly path: string;
-	readonly role = "metadata" as const;
-	readonly followSymlinks: boolean;
-	readonly afterWrite: true | undefined;
-	readonly stat: StatObservation;
-	relatimeArmed: boolean | undefined;
-	stripped: boolean;
-	overrideAtimeNs: bigint | undefined;
-
+	readonly path: string; readonly role = "metadata" as const; readonly followSymlinks: boolean;
+	readonly afterWrite: true | undefined; readonly stat: StatObservation;
+	relatimeArmed: boolean | undefined; stripped: boolean; overrideAtimeNs: bigint | undefined;
 	constructor(
-		targetPath: string,
-		followSymlinks: boolean,
-		stat: StatObservation,
-		relatimeArmed: boolean | undefined,
-		afterWrite: true | undefined,
-		stripped: boolean,
-		overrideAtimeNs: bigint | undefined,
+		targetPath: string, followSymlinks: boolean, stat: StatObservation, relatimeArmed: boolean | undefined,
+		afterWrite: true | undefined, stripped: boolean, overrideAtimeNs: bigint | undefined,
 	) {
-		this.path = targetPath;
-		this.followSymlinks = followSymlinks;
-		this.afterWrite = afterWrite;
-		this.stat = stat;
-		this.relatimeArmed = relatimeArmed;
-		this.stripped = stripped;
-		this.overrideAtimeNs = overrideAtimeNs;
+		this.path = targetPath; this.followSymlinks = followSymlinks; this.afterWrite = afterWrite;
+		this.stat = stat; this.relatimeArmed = relatimeArmed; this.stripped = stripped; this.overrideAtimeNs = overrideAtimeNs;
 	}
-
 	get fields(): readonly FilesystemObservationField[] | undefined {
-		if (this.stripped) {
-			return this.stat instanceof LazyStatObservation
-				? this.stat.nonAtimeFields
-				: (this.stat.fields ?? FILESYSTEM_OBSERVATION_FIELDS).filter((f) => f !== "atimeNs");
-		}
-		return this.stat.fields;
+		if (!this.stripped) return this.stat.fields;
+		return this.stat instanceof LazyStatObservation
+			? this.stat.nonAtimeFields
+			: (this.stat.fields ?? FILESYSTEM_OBSERVATION_FIELDS).filter((f) => f !== "atimeNs");
 	}
-
-	get digest(): Sha256Digest {
-		return this.stripped ? this.stat.nonAtimeDigest! : this.stat.digest;
-	}
-
-	get atimeNs(): bigint | undefined {
-		return this.stripped ? this.overrideAtimeNs : statAtimeNs(this.stat);
-	}
-
-	get nonAtimeDigest(): Sha256Digest | undefined {
-		return this.stat.nonAtimeDigest;
-	}
+	get digest(): Sha256Digest { return this.stripped ? this.stat.nonAtimeDigest! : this.stat.digest; }
+	get atimeNs(): bigint | undefined { return this.stripped ? this.overrideAtimeNs : statAtimeNs(this.stat); }
+	get nonAtimeDigest(): Sha256Digest | undefined { return this.stat.nonAtimeDigest; }
 }
 
 export function isSelfRelatimeAdvance(
