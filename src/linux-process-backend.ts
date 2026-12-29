@@ -3,7 +3,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { on, once } from "node:events";
 import type { BigIntStats } from "node:fs";
-import { closeSync, constants as fsConstants, openSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync } from "node:fs";
+import { closeSync, constants as fsConstants, fstatSync, openSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync } from "node:fs";
 import {
 	chmod,
 	copyFile,
@@ -159,6 +159,7 @@ import {
 	describeStaleDependency,
 	ProcessHandoffRegistry,
 	ProcessReusePlanner,
+	resolveAncestorChain,
 	sameScope,
 	validateDynamicDependencyCertificate,
 } from "./process-reuse.ts";
@@ -548,6 +549,7 @@ interface ProcessArguments extends Omit<ProcessLaunchOptions, "outputRoute"> {
 	readonly environment: Readonly<Record<string, string>>;
 	readonly invocation?: readonly [path: string, comm: string];
 	readonly imageSource?: string;
+	readonly executableDigest?: Sha256Digest;
 	readonly streams?: true; // inherited pipes the launcher holds and settles
 }
 interface DispatcherResponse {
@@ -1585,6 +1587,9 @@ export class LinuxProcessReuseBackend {
 			}),
 		);
 	}
+	private schedulePromotablePublication(lease: ComputationLease | undefined, run: () => Promise<void>): Promise<void> {
+		return this.publications.track(this.runPromotablePublication(lease, run));
+	}
 	private yieldPublication(lease: ComputationLease | undefined, signal: AbortSignal): Promise<void> {
 		if (signal.aborted) return Promise.reject(signal.reason);
 		if ((lease && (lease.isBoosted || lease.activeConsumers > 0)) || this.publicationDemand.signal.aborted)
@@ -1680,8 +1685,9 @@ export class LinuxProcessReuseBackend {
 		environment = definedProcessEnvironment(request.environment), scheduling?: ProcessSchedulingContext,
 	) {
 		const resolved = scheduling ?? forkedProcessScheduling(await captureProcessScheduling(process.pid));
+		const platform = this.resolvedPlatformFingerprint ?? (await this.resolvePlatformFingerprint());
 		return {
-			prototype: await topLevelProcessPrototype(invocation, request, environment, projection, await this.resolvePlatformFingerprint(), resolved),
+			prototype: await topLevelProcessPrototype(invocation, request, environment, projection, platform, resolved),
 			scheduling: resolved,
 		};
 	}
@@ -2226,8 +2232,7 @@ export class LinuxProcessReuseBackend {
 						const childDemand = reservation?.work.demand ?? new ComputationLease();
 						childStage2.push({
 							demand: childDemand,
-							promise: this.publications.track(
-								this.runPromotablePublication(childDemand, async () => {
+							promise: this.schedulePromotablePublication(childDemand, async () => {
 									let handedOff = false;
 									try {
 										await this.yieldPublication(childDemand, childSignal);
@@ -2297,8 +2302,7 @@ export class LinuxProcessReuseBackend {
 										releaseChannelRef?.();
 										if (!handedOff) this.handoffs.withdraw(reservation?.work);
 									}
-								}),
-							),
+							}),
 						});
 					};
 				} : undefined;
@@ -2409,8 +2413,8 @@ export class LinuxProcessReuseBackend {
 			if (rootInterval && !request.signal?.aborted && !this.disposal) {
 				lifetime.defer(channel?.retain());
 				const publication = lifetime.move();
-				void this.publications.track(
-					this.runPromotablePublication(rootDemand, finishActorCommand)
+				void this.schedulePromotablePublication(rootDemand, () =>
+					finishActorCommand()
 						.finally(() => publication.dispose())
 						.catch((error) => this.setError(undefined, `actor_observation:${errorMessage(error)}`)),
 				);
@@ -2971,6 +2975,7 @@ export class LinuxProcessReuseBackend {
 			domain,
 			metadata,
 			mounts, privateWork, tmpStage,
+			upperSnapshots: new Map<Exclude<SessionMountLayer, { readonly kind: "workspace" }>, { readonly stat: BigIntStats; readonly entries: ReadonlySet<string> }>(),
 			workspaceDomain,
 			retainedChannels: new Set<NonNullable<ReturnType<typeof controlledSubcomputeChannel>>>(),
 			resources,
@@ -3164,9 +3169,12 @@ export class LinuxProcessReuseBackend {
 			const executable = session.projection.toPhysical(installedImage(target, imageSource).executable);
 			const cwd = session.projection.toPhysical(logicalCwd);
 			if (!executable || !cwd) return native;
+			let cachedExe: ReturnType<typeof cachedCapture>;
 			try {
 				lstatSync(executable);
 				if (!lstatSync(cwd).isDirectory()) return native;
+				const imageStat = fstatSync(image, { bigint: true });
+				cachedExe = imageStat.nlink ? cachedCapture(imageStat, executable) : undefined;
 			} catch {
 				return native;
 			}
@@ -3209,7 +3217,10 @@ export class LinuxProcessReuseBackend {
 			};
 			const completed = this.executeRequest(
 				session,
-				{ ...request, argv0: argv[0]!, args, cwd, imageSource },
+				{
+					...request, argv0: argv[0]!, args, cwd, imageSource,
+					...(cachedExe ? { executableDigest: `sha256:${cachedExe.hash}` as const } : {}),
+				},
 				executable,
 				requestID,
 				{ domain },
@@ -3263,8 +3274,8 @@ export class LinuxProcessReuseBackend {
 							TimelineInterval.measure(async () => bufferedProcessPrototype(
 								{ ...request, executable, argv: [request.argv0, ...request.args], context: options.domain.context },
 								session.projection,
-								await hashExecutableFile(request.imageSource ?? executable),
-								await this.resolvePlatformFingerprint(),
+								request.executableDigest ?? (await hashExecutableFile(request.imageSource ?? executable)),
+								this.resolvedPlatformFingerprint ?? (await this.resolvePlatformFingerprint()),
 								channel?.identity,
 							)),
 						);
@@ -3361,6 +3372,55 @@ export class LinuxProcessReuseBackend {
 							acquired,
 						});
 						const { output, computation } = replay;
+						const makeReplayedWriter = (
+							startedAt: number, endedAt: number | undefined, ownershipReady: Promise<void>,
+							external: string[], written: string[], workspaceWrites: WorkspaceWriteRecord[], writes: TracedWrite[],
+						): SessionWriter => {
+							let cachedObserved: Map<string, WorkspaceObservedAccess> | undefined;
+							const writer: SessionWriter = {
+								id: `${session.token}:${requestID}`,
+								owner: session.token,
+								order: ++sessionWriterSequence,
+								startedAt,
+								...(endedAt !== undefined ? { endedAt } : {}),
+								ownershipReady,
+								replayed: true,
+								outputEndpoints:
+									output.some((item) => item.data.length > 0) || Boolean(certificate.result.outputStatusFlags)
+										? domain?.context.outputEndpoints
+										: [],
+								pid: domain?.pid,
+								evidence: certificate.dependencyCertificate,
+								external, written, workspaceWrites, trace: { kind: "settled", writes },
+								get observed() {
+									if (!writer.evidence) return undefined;
+									if (cachedObserved) return cachedObserved;
+									const map = new Map<string, WorkspaceObservedAccess>();
+									if (writer.evidence.tree) {
+										const sourceRootDir = pathToTreeDir(session.sourceRoot);
+										const at = writer.endedAt ?? startedAt;
+										const visitWs = (node: EvidenceNode) => {
+											if (!dirOverlaps(node.dir, sourceRootDir)) return;
+											for (const dep of node.own) {
+												if (!("path" in dep) || !pathContains(session.sourceRoot, dep.path)) continue;
+												const noFollow = dep.kind === "symlink" || (dep.kind === "metadata" && !dep.followSymlinks);
+												const isDir = (dep.kind === "directory" && dep.entriesDigest !== undefined) || dep.kind === "metadata";
+												recordWorkspaceAccess(map, slash(path.relative(session.sourceRoot, dep.path)), !noFollow, isDir, at);
+											}
+											for (const child of node.children) visitWs(child);
+										};
+										visitWs(writer.evidence.tree);
+									}
+									return (cachedObserved = map);
+								},
+							};
+							return writer;
+						};
+						const recordAdoptedHit = () => {
+							this.trackReplayedCommandConsumer(commandKey, session.task);
+							this.recordHit(session.task, acquired, replay.observedMs, !!outlet);
+							recordProcessDependency(session.task, computation, domain?.pid);
+						};
 						const commit = async (destinations: ReadonlyMap<string, ExecutionPathProjection>) => {
 							const startedAt = Date.now();
 							const external: string[] = [], written: string[] = [], plain: string[] = [];
@@ -3384,21 +3444,7 @@ export class LinuxProcessReuseBackend {
 							}
 							if (plain.length) trace(plain);
 							const ownershipSettled = Promise.withResolvers<void>();
-							const writer: SessionWriter = {
-								id: `${session.token}:${requestID}`,
-								owner: session.token,
-								order: ++sessionWriterSequence,
-								startedAt,
-								ownershipReady: ownershipSettled.promise,
-								replayed: true,
-								outputEndpoints:
-									output.some((item) => item.data.length > 0) || Boolean(certificate.result.outputStatusFlags)
-										? domain?.context.outputEndpoints
-										: [],
-								pid: domain?.pid,
-								evidence: certificate.dependencyCertificate,
-								external, written, workspaceWrites, trace: { kind: "settled", writes },
-							};
+							const writer = makeReplayedWriter(startedAt, undefined, ownershipSettled.promise, external, written, workspaceWrites, writes);
 							registerSessionWriter(session, writer);
 							await replay
 								.commitEffects(destinations)
@@ -3416,39 +3462,29 @@ export class LinuxProcessReuseBackend {
 									const endedAt = Date.now();
 									writer.endedAt = endedAt;
 									writer.trace = { kind: "settled", writes: writes.map((write) => ({ ...write, endAt: endedAt })) };
-									if (writer.evidence) {
-										const replayedObserved = new Map<string, WorkspaceObservedAccess>();
-										if (writer.evidence.tree) {
-											const sourceRootDir = pathToTreeDir(session.sourceRoot);
-											const visitWs = (node: EvidenceNode) => {
-												if (!dirOverlaps(node.dir, sourceRootDir)) return;
-												for (const dependency of node.own) {
-													if (!("path" in dependency) || !pathContains(session.sourceRoot, dependency.path)) continue;
-													const rel = slash(path.relative(session.sourceRoot, dependency.path));
-													const noFollow =
-														dependency.kind === "symlink" ||
-														(dependency.kind === "metadata" && !dependency.followSymlinks);
-													const isDir =
-														(dependency.kind === "directory" && dependency.entriesDigest !== undefined) ||
-														dependency.kind === "metadata";
-													recordWorkspaceAccess(replayedObserved, rel, !noFollow, isDir, endedAt);
-												}
-												for (const child of node.children) visitWs(child);
-											};
-											visitWs(writer.evidence.tree);
-										}
-										writer.observed = replayedObserved;
-									}
 									ownershipSettled.resolve();
 								});
-							this.trackReplayedCommandConsumer(commandKey, session.task);
-							this.recordHit(session.task, acquired, replay.observedMs, !!outlet);
-							recordProcessDependency(session.task, computation, domain?.pid);
+							recordAdoptedHit();
 						};
 						const mounted = certificate.result.journal.some((event) =>
 							event.kind === "workspace" && resolveSessionMount(session.mounts, event.path)?.kind !== "workspace");
 						let committed = false;
 						const decision = (pid: number, code: number): HeldExecDecision => {
+							if (domain && !replay.hasEffects && !mounted) {
+								return {
+									kind: "replay",
+									validate: () => replay.validate(),
+									output,
+									exitCode: code,
+									...(replay.outputStatusFlags ? { outputStatusFlags: replay.outputStatusFlags } : {}),
+									adopted: () => {
+										const now = Date.now();
+										registerSessionWriter(session, makeReplayedWriter(now, now, Promise.resolve(), [], [], [], []));
+										recordAdoptedHit();
+									},
+									settle: (consumed) => acquired.settle?.(consumed),
+								};
+							}
 							const lease = new DisposableStack();
 							let destinations = new Map<string, ExecutionPathProjection>();
 							return {
@@ -4335,9 +4371,8 @@ export class LinuxProcessReuseBackend {
 										if (outcome!.code !== null && !outcome!.signal) this.markDelivered(work);
 										detachedToPublication = true;
 										stage2Scheduled = true;
-										void this.publications.track(
-											this.runPromotablePublication(work.demand, () =>
-												this.sealDetachedInterval({
+										void this.schedulePromotablePublication(work.demand, () =>
+											this.sealDetachedInterval({
 													tag: "child",
 													demand: work.demand,
 													env: {
@@ -4390,7 +4425,6 @@ export class LinuxProcessReuseBackend {
 														releaseChannel?.();
 													},
 												}),
-											),
 										);
 									}
 								} finally {
@@ -4704,7 +4738,7 @@ export class LinuxProcessReuseBackend {
 						this.markDelivered(pendingOutlet.work);
 						detachedRoot = true;
 						const rootDemand = pendingOutlet.work.demand;
-						void this.publications.track(this.runPromotablePublication(rootDemand, () =>
+						void this.schedulePromotablePublication(rootDemand, () =>
 							this.runTrackedIntervalPublication(async () => {
 								await this.yieldPublication(rootDemand, publishSignal);
 								return !publishSignal.aborted && this.publishIntervalCertificate({
@@ -4721,7 +4755,7 @@ export class LinuxProcessReuseBackend {
 								},
 								onError: (error) => { if (!publishSignal.aborted) this.setError(session.task, `detached_root:${errorMessage(error)}`); },
 							}),
-						));
+						);
 					}
 				}
 			} catch (error) {
@@ -4824,9 +4858,13 @@ export class LinuxProcessReuseBackend {
 						if (layer.kind === "workspace") return [];
 						try {
 							const stat = statSync(layer.upperDir, { bigint: true });
-							const entries = new Set(readdirSync(layer.upperDir));
-							return [[layer, { stat, entries }] as const];
+							const cached = session.upperSnapshots.get(layer);
+							if (cached && sameFilesystemIdentity(cached.stat, stat)) return [[layer, cached] as const];
+							const entry = { stat, entries: new Set(readdirSync(layer.upperDir)) };
+							session.upperSnapshots.set(layer, entry);
+							return [[layer, entry] as const];
 						} catch {
+							session.upperSnapshots.delete(layer);
 							return [];
 						}
 					}),
@@ -7521,9 +7559,24 @@ async function captureDependencies(
 		(localWorkspaceDeps.length > 0 || inheritedWorkspaceTree)
 	) {
 		const liveOriginal = hostBaseline.stats;
-		const sourceRootChain = buildDirectAncestorChain(
-			session.sourceRoot,
-			liveOriginal.get(""),
+		const expectedRoot = liveOriginal.get("");
+		const resolvedRoot = path.resolve(session.sourceRoot);
+		const sourceRootChain = resolveAncestorChain<CapturedBindingNode>(
+			resolvedRoot,
+			undefined,
+			(cur) => {
+				try {
+					const st = lstatSync(cur, { bigint: true });
+					if (st.isSymbolicLink()) return undefined;
+					if (cur === resolvedRoot && expectedRoot && (
+						st.dev !== expectedRoot.dev || st.ino !== expectedRoot.ino ||
+						st.mode !== expectedRoot.mode || st.uid !== expectedRoot.uid || st.gid !== expectedRoot.gid
+					)) return undefined;
+					return directStatNode(st);
+				} catch {
+					return undefined;
+				}
+			},
 			hostFacts.resolvedChainSync(path.dirname(session.sourceRoot))?.chain,
 		);
 		if (sourceRootChain) {
@@ -7667,34 +7720,6 @@ async function captureDependencies(
 	const sealedProof: SealedSessionProof | undefined = sealedSegments.length ? sealedSegments : undefined;
 	return finalizeCapturedDependencies(finalTree, taints, incompleteReasons, complete, sourceComplete, { sealedProof });
 	});
-}
-function buildDirectAncestorChain(
-	target: string,
-	expectedLeafStat?: BigIntStats,
-	cachedParentChain?: readonly CapturedBindingNode[],
-): readonly CapturedBindingNode[] | undefined {
-	const chain: CapturedBindingNode[] = [];
-	let cur = path.resolve(target);
-	for (;;) {
-		let st: BigIntStats;
-		try {
-			st = lstatSync(cur, { bigint: true });
-		} catch {
-			return undefined;
-		}
-		if (st.isSymbolicLink()) return undefined;
-		if (
-			chain.length === 0 &&
-			expectedLeafStat &&
-			(st.dev !== expectedLeafStat.dev || st.ino !== expectedLeafStat.ino || st.mode !== expectedLeafStat.mode || st.uid !== expectedLeafStat.uid || st.gid !== expectedLeafStat.gid)
-		)
-			return undefined;
-		chain.push(directStatNode(st));
-		const parent = path.dirname(cur);
-		if (parent === cur) return chain;
-		if (chain.length === 1 && cachedParentChain) return [...chain, ...cachedParentChain];
-		cur = parent;
-	}
 }
 /** Bind the lookup and its continuity proof to one version of the same watch. */
 function rootValidation(watch: RootWatchState) {

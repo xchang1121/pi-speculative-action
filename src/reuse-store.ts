@@ -49,6 +49,7 @@ function readExactSync(fd: number, target: Buffer, length: number, position: num
 function readSmallArtifactSync(
 	target: string,
 	expectedSize: number,
+	expectedDigest?: Sha256Digest,
 ): { readonly bytes: Buffer; readonly stat: BigIntStats } | undefined {
 	let fd: number;
 	const baseFlags = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
@@ -83,7 +84,10 @@ function readSmallArtifactSync(
 		if (offset !== expectedSize) throw new Error("artifact integrity check failed: length");
 		if (!sameFilesystemIdentity(before, fstatSync(fd, { bigint: true })))
 			throw new Error("artifact integrity check failed: changed");
-		return { bytes: buf.subarray(0, expectedSize), stat: before };
+		const bytes = buf.subarray(0, expectedSize);
+		if (expectedDigest && sha256Digest(bytes) !== expectedDigest)
+			throw new Error(`artifact integrity check failed for ${expectedDigest}`);
+		return { bytes, stat: before };
 	} finally {
 		closeSync(fd);
 	}
@@ -323,11 +327,7 @@ export class ArtifactCAS {
 		validateArtifact(reference);
 		signal?.throwIfAborted();
 		if (process.platform === "linux" && reference.size <= artifactBlockBytes()) {
-			const loaded = readSmallArtifactSync(this.artifactPath(reference.digest), reference.size);
-			if (!loaded) return undefined;
-			if (sha256Digest(loaded.bytes) !== reference.digest)
-				throw new Error(`artifact integrity check failed for ${reference.digest}`);
-			return loaded.bytes;
+			return readSmallArtifactSync(this.artifactPath(reference.digest), reference.size, reference.digest)?.bytes;
 		}
 		return verifyArtifact(
 			reference,
@@ -772,13 +772,15 @@ export class ArtifactReadView implements VerifiedArtifactClosure {
 				const takenAtMs = Date.now();
 				let diskStat: BigIntStats | undefined;
 				let image: Buffer | undefined;
+				let digestVerified = false;
 				if (supplied) {
 					image = Buffer.from(supplied.bytes);
 				} else if (readSmall && process.platform === "linux") {
-					const loaded = readSmallArtifactSync(artifactPath!, reference.size);
+					const loaded = readSmallArtifactSync(artifactPath!, reference.size, reference.digest);
 					if (!loaded) return false;
 					diskStat = loaded.stat;
 					image = loaded.bytes;
+					digestVerified = true;
 				} else if (readSmall) {
 					image = await withFilesystemReadView(undefined, async (view) => {
 						diskStat = await view.stat(artifactPath!, true).catch(() => undefined);
@@ -797,9 +799,7 @@ export class ArtifactReadView implements VerifiedArtifactClosure {
 				let inMemory = false;
 				let sealedStat: BigIntStats | undefined;
 				if (image) {
-					const actualDigest =
-						process.platform === "linux" && readSmall ? sha256Digest(image) : await sha256DigestAsync(image);
-					if (actualDigest !== reference.digest)
+					if (!digestVerified && (await sha256DigestAsync(image)) !== reference.digest)
 						throw new Error(`artifact integrity check failed for ${reference.digest}`);
 				} else {
 					const sealed = await this.sealToImage({ handle: handle!, size: reference.size, digest: reference.digest }, signal);
@@ -1673,7 +1673,12 @@ export class ProvenanceCertificateStore {
 	}
 	private async loadSharedCertificateIndex(signal?: AbortSignal) {
 		if (signal?.aborted) return undefined;
-		const task = (this.certIndexLoading ??= this.read((s) => this.certificateIndexState(s))
+		const task = (this.certIndexLoading ??= this.read(async (s) => {
+			const opened = await this.openReadonly(s);
+			if (!opened) return { kind: "empty" as const };
+			const index = await this.certificateIndexFromOpened(opened, s);
+			return index ? { kind: "index" as const, index } : undefined;
+		})
 			.catch((error) => {
 				if (hasErrorCode(error, "ERR_PROVENANCE_SCHEMA")) throw error;
 				return undefined;
@@ -1698,6 +1703,15 @@ export class ProvenanceCertificateStore {
 		);
 	}
 	private static readonly EMPTY_FILTER_SET: ReadonlySet<string> = Object.freeze(new Set<string>());
+	private isMetadataMissingSync(): boolean {
+		if (this.readonlyDb) return false;
+		try {
+			statSync(path.join(this.root, "metadata.sqlite"), { bigint: true });
+			return false;
+		} catch (error) {
+			return (error as NodeJS.ErrnoException).code === "ENOENT";
+		}
+	}
 	/** Synchronous fast filter snapshot when the read-only index matches the live database revision. */
 	knownFilterFast(signal?: AbortSignal): { readonly executables: ReadonlySet<string>; readonly commands?: ReadonlySet<string> } | undefined {
 		if (signal?.aborted || process.platform !== "linux" || this.lifecycle.sealed)
@@ -1706,15 +1720,7 @@ export class ProvenanceCertificateStore {
 		if (pub?.active) {
 			if (pub.certificateDeleted || pub.touched.has(".clear")) return undefined;
 			const cached = this.publication.exit(() => this.peekCertificateIndexSync());
-			if (!cached) {
-				if (this.readonlyDb) return undefined;
-				try {
-					statSync(path.join(this.root, "metadata.sqlite"), { bigint: true });
-					return undefined;
-				} catch (error) {
-					if ((error as NodeJS.ErrnoException).code !== "ENOENT") return undefined;
-				}
-			}
+			if (!cached && !this.isMetadataMissingSync()) return undefined;
 			const executables = new Set<string>(cached?.executables);
 			const commands = cached && !cached.commandsComplete ? undefined : new Set<string>(cached?.commands);
 			for (const item of pub.certificateAdditions) {
@@ -1725,16 +1731,9 @@ export class ProvenanceCertificateStore {
 		}
 		const cached = this.peekCertificateIndexSync();
 		if (cached) return { executables: cached.executables, commands: cached.commandsComplete ? cached.commands : undefined };
-		if (!this.readonlyDb) {
-			try {
-				statSync(path.join(this.root, "metadata.sqlite"), { bigint: true });
-			} catch (error) {
-				if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-					return { executables: ProvenanceCertificateStore.EMPTY_FILTER_SET, commands: ProvenanceCertificateStore.EMPTY_FILTER_SET };
-				}
-			}
-		}
-		return undefined;
+		return this.isMetadataMissingSync()
+			? { executables: ProvenanceCertificateStore.EMPTY_FILTER_SET, commands: ProvenanceCertificateStore.EMPTY_FILTER_SET }
+			: undefined;
 	}
 	/** Refresh the shared read-only certificate index after a revision bump. */
 	async refreshCertificateIndex(signal?: AbortSignal): Promise<boolean> {
@@ -2250,12 +2249,6 @@ export class ProvenanceCertificateStore {
 		}
 		const handle = this.readonlyDb!;
 		return { handle, prepareCached: (query: string) => this.prepareReadonly(handle, query) };
-	}
-	private async certificateIndexState(signal: AbortSignal) {
-		const opened = await this.openReadonly(signal);
-		if (!opened) return { kind: "empty" as const };
-		const index = await this.certificateIndexFromOpened(opened, signal);
-		return index ? { kind: "index" as const, index } : undefined;
 	}
 	private async certificateIndexFromOpened(
 		opened: NonNullable<Awaited<ReturnType<ProvenanceCertificateStore["openReadonly"]>>>,

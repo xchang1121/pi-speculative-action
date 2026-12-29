@@ -81,7 +81,6 @@ import {
 import type {
 	FilesystemObservationEvidence,
 	FilesystemTypeEvidence,
-	StableFilesystemCapture,
 } from "./filesystem-evidence.ts";
 import type { ObservedResolution, WorkspaceWriteRecord } from "./execution-observer.ts";
 import {
@@ -2626,15 +2625,10 @@ export class WorkspaceSandboxService {
 	async withWorkspace<T>(
 		cwd: string,
 		run: (workspace: SandboxWorkspaceContext) => Promise<T>,
-		options: Pick<WorkspaceSandboxOptions, "liveLower"> | string = {},
+		options: Pick<WorkspaceSandboxOptions, "liveLower"> = {},
 	): Promise<T> {
 		this.assertOpen();
-		return this.withPrivateWorkspace(
-			cwd,
-			"in_memory",
-			typeof options === "string" ? {} : { liveLower: options.liveLower },
-			run,
-		);
+		return this.withPrivateWorkspace(cwd, "in_memory", { liveLower: options.liveLower }, run);
 	}
 	async commitDelta(
 		delta: SandboxExecutionDelta,
@@ -3232,39 +3226,14 @@ export class WorkspaceSandboxService {
 									current = await readSandboxSymlinkState(change.target, view);
 								} else if (change.before !== undefined) {
 									// Verify locked host size, digest, and live stat without sealing a duplicate chunk copy;
-									// borrow the already-retained immutable `change.before` image for rollback upon exact match.
 									const limit = contents?.limits.maxLogicalBytes ?? speculativeConfig().filesystem.maxTreeBytes;
-									let verified: StableFilesystemCapture | undefined | null;
-									try {
-										const stat = await view.stat(change.target);
-										if (!stat.isFile()) {
-											verified = await captureFileDigest(change.target, limit, undefined, true, view, stat);
-										} else if (stat.size > BigInt(limit)) {
-											throw new Error(`file_too_large:${stat.size}`);
-										} else if (stat.size !== BigInt(change.before.byteLength)) {
-											verified = null;
-										} else {
-											verified = await captureFileDigest(change.target, limit, undefined, true, view, stat);
-										}
-									} catch (error) {
-										if (isMissing(error)) verified = undefined;
-										else throw error;
-									}
-									if (
-										verified === null ||
-										(verified &&
-											(verified.bytesRead !== change.before.byteLength ||
-												`sha256:${verified.hash}` !== contentDigest(change.before)))
-									) {
-										throw new Error(`resource changed before commit: ${change.resource}`);
-									}
-									current = verified
-										? {
-												content: change.before,
-												mode: process.platform === "win32" ? 0 : Number(verified.stat.mode & 511n),
-												identity: verified.stat,
-											}
-										: undefined;
+									const verified = await verifyLockedFileDigest(change.target, change.before, limit, view, true);
+									if (verified === null) throw new Error(`resource changed before commit: ${change.resource}`);
+									current = verified && {
+										content: change.before,
+										mode: process.platform === "win32" ? 0 : Number(verified.mode & 511n),
+										identity: verified,
+									};
 								} else {
 									current = await readRegularState(change.target, undefined, view, contents);
 								}
@@ -3383,6 +3352,10 @@ export class WorkspaceSandboxService {
 							}
 						}
 						const mtimePending: [string, bigint | string | undefined][] = [];
+						const stageOpts = (c: SandboxFileChange) => {
+							const root = path.resolve(c.root);
+							return { syncBarriers, modified: c.afterModified, rootBinding: useRootPublish ? rootBindings.get(root) : undefined, root, checkRootBroken };
+						};
 						await writeExclusiveFilesBatch(
 							toStage,
 							process.platform === "linux" && syncBarriers.size > 0,
@@ -3390,23 +3363,17 @@ export class WorkspaceSandboxService {
 							({ change, stagingDir, stageMode }, scratch) => {
 								hadStaged = true;
 								const temporary = path.join(stagingDir, `${SANDBOX_STAGING_FILE_PREFIX}${randomUUID()}.tmp`);
-								const resolvedRoot = path.resolve(change.root);
-								const mtimeApplied = writeExclusiveDirectSync(temporary, stageMode, change.after!, scratch, {
-									onCreated: (bound) => staging.register(change.root, temporary, bound, change),
-									chmod: true, syncBarriers, modified: change.afterModified,
-									rootBinding: useRootPublish ? rootBindings.get(resolvedRoot) : undefined, root: resolvedRoot, checkRootBroken,
-								});
-								if (!mtimeApplied && change.afterModified !== undefined) mtimePending.push([temporary, change.afterModified]);
+								if (!writeExclusiveDirectSync(temporary, stageMode, change.after!, scratch, {
+									...stageOpts(change), chmod: true, onCreated: (b) => staging.register(change.root, temporary, b, change),
+								}) && change.afterModified !== undefined) mtimePending.push([temporary, change.afterModified]);
 							},
 							async ({ change, stagingDir, stageMode }) => {
 								hadStaged = true;
-								const resolvedRoot = path.resolve(change.root);
-								const { target: temporary, mtimeApplied } = await stageAtomicWrite(
+								const { target, mtimeApplied } = await stageAtomicWrite(
 									change.after!, stageMode, stagingDir, syncBarriers,
-									(createdPath, bound) => staging.register(change.root, createdPath, bound, change),
-									{ modified: change.afterModified, rootBinding: useRootPublish ? rootBindings.get(resolvedRoot) : undefined, root: resolvedRoot, checkRootBroken },
+									(p, b) => staging.register(change.root, p, b, change), stageOpts(change),
 								);
-								if (!mtimeApplied && change.afterModified !== undefined) mtimePending.push([temporary, change.afterModified]);
+								if (!mtimeApplied && change.afterModified !== undefined) mtimePending.push([target, change.afterModified]);
 							},
 							undefined,
 							assertRootBindings,
@@ -5584,10 +5551,9 @@ export class WorkspaceSandboxService {
 		let through = Number.NEGATIVE_INFINITY;
 		const maxBytes = workspace.contents?.limits.maxLogicalBytes ?? speculativeConfig().filesystem.maxTreeBytes;
 		const verifyFile = async (change: SandboxFileChange, stat: BigIntStats) => {
-			if (change.after !== undefined && stat.isFile() && stat.size === BigInt(change.after.byteLength) && stat.size <= BigInt(maxBytes)) {
-				const verified = await captureFileDigest(change.target, maxBytes, undefined, true, view, stat);
-				if (verified.bytesRead === change.after.byteLength && "sha256:" + verified.hash === contentDigest(change.after))
-					return verified.stat;
+			if (change.after !== undefined && stat.isFile() && stat.size <= BigInt(maxBytes)) {
+				const verified = await verifyLockedFileDigest(change.target, change.after, maxBytes, view, false, stat);
+				if (verified) return verified;
 			}
 			throw new Error("materialized checkpoint file changed: " + change.resource);
 		};
@@ -10005,11 +9971,33 @@ async function writeExclusiveFilesBatch<Item>(
 	}
 	if (asyncItems.length) await mapFilesystem(asyncItems, onAsync, signal);
 }
+async function verifyLockedFileDigest(
+	target: string, expected: ContentVersion, maxBytes: number, view: FilesystemReadView, allowMissing: boolean, preStat?: BigIntStats,
+): Promise<BigIntStats | undefined | null> {
+	try {
+		const stat = preStat ?? (await view.stat(target));
+		if (stat.isFile()) {
+			if (stat.size > BigInt(maxBytes)) throw new Error(`file_too_large:${stat.size}`);
+			if (stat.size !== BigInt(expected.byteLength)) return null;
+		}
+		const verified = await captureFileDigest(target, maxBytes, undefined, true, view, stat);
+		return verified.bytesRead === expected.byteLength && `sha256:${verified.hash}` === contentDigest(expected) ? verified.stat : null;
+	} catch (error) {
+		if (allowMissing && isMissing(error)) return undefined;
+		throw error;
+	}
+}
+function finishStagedFd(
+	fd: number, target: string, mode: number | undefined, modified: bigint | string | undefined,
+	syncBarriers: ReadonlyMap<bigint, number> | undefined, syncNow: () => void,
+): boolean {
+	if (mode !== undefined) fchmodSync(fd, mode);
+	const mtimeApplied = nativeSetFdModifiedTime(fd, modified, target);
+	if (syncBarriers && needsIndividualFsync(fd, syncBarriers)) syncNow();
+	return mtimeApplied;
+}
 function writeExclusiveDirectSync(
-	target: string,
-	mode: number | undefined,
-	content: ContentVersion,
-	scratch: Buffer,
+	target: string, mode: number | undefined, content: ContentVersion, scratch: Buffer,
 	options?: {
 		readonly onCreated?: (bound: boolean) => void;
 		readonly chmod?: boolean;
@@ -10026,45 +10014,20 @@ function writeExclusiveDirectSync(
 			if (content instanceof Uint8Array) writeBufferAllSync(fd, content);
 			else content.pool.writeDirectSync(content.manifest, (chunk) => writeBufferAllSync(fd, chunk), scratch);
 		}
-		if (options?.chmod && mode !== undefined) fchmodSync(fd, mode);
-		const mtimeApplied = nativeSetFdModifiedTime(fd, options?.modified, target);
-		if (options?.syncBarriers && needsIndividualFsync(fd, options.syncBarriers)) fsyncSync(fd);
-		return mtimeApplied;
+		return finishStagedFd(fd, target, options?.chmod ? mode : undefined, options?.modified, options?.syncBarriers, () => fsyncSync(fd));
 	};
 	if (options?.rootBinding && options.root) {
 		const split = requireStagingSplit(options.root, target);
-		return nativeWithStagingFdAtRoot(
-			options.rootBinding.fd, mode ?? 0o600, split.parent, split.base, target, (fd) => writeToFd(fd, true),
-		);
+		return nativeWithStagingFdAtRoot(options.rootBinding.fd, mode ?? 0o600, split.parent, split.base, target, (fd) => writeToFd(fd, true));
 	}
-	if (options?.checkRootBroken?.())
-		throw new RootBindingLostError(`sandbox staging root binding changed: ${target}`);
+	if (options?.checkRootBroken?.()) throw new RootBindingLostError(`sandbox staging root binding changed: ${target}`);
 	const fd = openSync(target, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL, mode ?? 0o600);
-	let closed = false;
-	try {
-		const mtimeApplied = writeToFd(fd, false);
-		closed = true;
-		closeSync(fd);
-		return mtimeApplied;
-	} catch (error) {
-		if (!closed) {
-			try { closeSync(fd); } catch {}
-		}
-		throw error;
-	}
+	try { return writeToFd(fd, false); } finally { closeSync(fd); }
 }
 async function stageAtomicWrite(
-	content: ContentVersion,
-	mode: number | undefined,
-	stagingDirectory: string,
-	syncBarriers: ReadonlyMap<bigint, number> | undefined,
-	onCreated: (temporary: string, bound: boolean) => void,
-	options?: {
-		readonly modified?: bigint | string;
-		readonly rootBinding?: CommitRootBinding;
-		readonly root?: string;
-		readonly checkRootBroken?: () => boolean;
-	},
+	content: ContentVersion, mode: number | undefined, stagingDirectory: string,
+	syncBarriers: ReadonlyMap<bigint, number> | undefined, onCreated: (temporary: string, bound: boolean) => void,
+	options?: { readonly modified?: bigint | string; readonly rootBinding?: CommitRootBinding; readonly root?: string; readonly checkRootBroken?: () => boolean },
 ): Promise<{ readonly target: string; readonly mtimeApplied: boolean }> {
 	const temporary = path.join(stagingDirectory, `${SANDBOX_STAGING_FILE_PREFIX}${randomUUID()}.tmp`);
 	const fileMode = process.platform === "win32" ? undefined : mode;
@@ -10072,28 +10035,20 @@ async function stageAtomicWrite(
 	try {
 		if (options?.rootBinding && options.root && process.platform === "linux") {
 			const split = requireStagingSplit(options.root, temporary);
-			const adopted = nativeWithStagingFdAtRoot(
-				options.rootBinding.fd, 0o600, split.parent, split.base, temporary,
-				(fd) => {
-					onCreated(temporary, true);
-					return adoptFilesystemDescriptor(fd, fsConstants.O_WRONLY);
-				},
-			);
-			try {
-				handle = await open(`/proc/self/fd/${adopted}`, fsConstants.O_WRONLY);
-			} finally {
-				closeSync(adopted);
-			}
+			const adopted = nativeWithStagingFdAtRoot(options.rootBinding.fd, 0o600, split.parent, split.base, temporary, (fd) => {
+				onCreated(temporary, true);
+				return adoptFilesystemDescriptor(fd, fsConstants.O_WRONLY);
+			});
+			try { handle = await open(`/proc/self/fd/${adopted}`, fsConstants.O_WRONLY); } finally { closeSync(adopted); }
 		} else {
-			if (options?.checkRootBroken?.())
-				throw new RootBindingLostError(`sandbox staging root binding changed: ${temporary}`);
+			if (options?.checkRootBroken?.()) throw new RootBindingLostError(`sandbox staging root binding changed: ${temporary}`);
 			handle = await open(temporary, "wx", fileMode ?? 0o600);
 			onCreated(temporary, false);
 		}
 		await writeContent(handle, content);
-		if (fileMode !== undefined) await handle.chmod(fileMode);
-		const mtimeApplied = nativeSetFdModifiedTime(handle.fd, options?.modified, temporary);
-		if (needsIndividualFsync(handle.fd, syncBarriers)) await handle.sync();
+		let needsSync = false;
+		const mtimeApplied = finishStagedFd(handle.fd, temporary, fileMode, options?.modified, syncBarriers, () => { needsSync = true; });
+		if (needsSync) await handle.sync();
 		const closing = handle;
 		handle = undefined;
 		await closing.close();

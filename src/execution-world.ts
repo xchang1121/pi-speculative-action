@@ -1188,30 +1188,10 @@ export class ToolExecutionGateway<Context, Output, ObservationContext = Context>
 	/** Synchronous upper bound on whether any enabled speculation world can produce an Actor-adoptable branch. */
 	canAdoptSpeculation(request: ExecutionWorldRequest, cwd = ""): boolean {
 		if (this.lifecycle.sealed) return false;
-		const boundRequest = {
-			...request,
-			requirements: normalizeEffectRequirements(request.requirements),
-		};
-		for (const scope of ["runtime", "fallback"] as const) {
-			for (const world of this.worldsByID.values()) {
-				if (
-					this.admission?.(world, "speculation") ||
-					world.scope !== scope ||
-					(request.backend !== undefined && request.backend !== world.id) ||
-					!this.speculationEnabled(world.id)
-				)
-					continue;
-				const operation = world.speculation;
-				if (!operation || !supportsTool(operation, request.action?.tool ?? request.tool)) continue;
-				if (
-					request.parentCheckpoint &&
-					(!operation.acceptsCheckpoint || !operation.acceptsCheckpoint(request.parentCheckpoint, cwd))
-				)
-					continue;
-				if (!effectCapabilitiesCover(operation.capabilities, boundRequest.requirements)) continue;
-				if (boundRequest.effect === "observation" && !request.parentCheckpoint) return true;
-				if (operation.adoptable?.(boundRequest) !== false) return true;
-			}
+		const boundRequest = { ...request, requirements: normalizeEffectRequirements(request.requirements) };
+		for (const { operation } of this.eligibleWorlds("speculation", boundRequest, cwd)) {
+			if (boundRequest.effect === "observation" && !request.parentCheckpoint) return true;
+			if (operation.adoptable?.(boundRequest) !== false) return true;
 		}
 		return false;
 	}
@@ -1380,15 +1360,11 @@ export class ToolExecutionGateway<Context, Output, ObservationContext = Context>
 			),
 		);
 	}
-	private async select<Selected>(
-		kind: "speculation" | "observation",
+	private *eligibleWorlds<Kind extends "speculation" | "observation">(
+		kind: Kind,
 		request: ExecutionWorldRequest,
-		preparation: ExecutionWorldPreparation,
-		select: (
-			world: ExecutionWorld<Context, Output, ObservationContext>,
-			route: SpeculativeExecutionRoute,
-		) => Selected | undefined | Promise<Selected | undefined>,
-	): Promise<Selected | undefined> {
+		cwd: string,
+	) {
 		for (const scope of ["runtime", "fallback"] as const) {
 			for (const world of this.worldsByID.values()) {
 				if (
@@ -1399,21 +1375,31 @@ export class ToolExecutionGateway<Context, Output, ObservationContext = Context>
 				)
 					continue;
 				const operation = world[kind];
-				if (!operation) continue;
-				try {
-					if (!supportsTool(operation, request.action?.tool ?? request.tool)) continue;
-					const acceptsCheckpoint = kind === "speculation" && world.speculation?.acceptsCheckpoint;
-					if (
-						request.parentCheckpoint &&
-						(!acceptsCheckpoint || !acceptsCheckpoint(request.parentCheckpoint, preparation.cwd))
-					)
-						continue;
-					if (
-						!effectCapabilitiesCover(operation.capabilities, request.requirements) &&
-						!(kind === "observation" && world.observation?.inputsOnly?.(request))
-					)
-						continue;
-					const qualified = await qualifyExecutionWorld(world, kind, preparation);
+				if (!operation || !supportsTool(operation, request.action?.tool ?? request.tool)) continue;
+				const acceptsCheckpoint = kind === "speculation" && world.speculation?.acceptsCheckpoint;
+				if (request.parentCheckpoint && (!acceptsCheckpoint || !acceptsCheckpoint(request.parentCheckpoint, cwd)))
+					continue;
+				if (
+					!effectCapabilitiesCover(operation.capabilities, request.requirements) &&
+					!(kind === "observation" && world.observation?.inputsOnly?.(request))
+				)
+					continue;
+				yield { world, scope, operation: operation as NonNullable<ExecutionWorld<Context, Output, ObservationContext>[Kind]> };
+			}
+		}
+	}
+	private async select<Selected>(
+		kind: "speculation" | "observation",
+		request: ExecutionWorldRequest,
+		preparation: ExecutionWorldPreparation,
+		select: (
+			world: ExecutionWorld<Context, Output, ObservationContext>,
+			route: SpeculativeExecutionRoute,
+		) => Selected | undefined | Promise<Selected | undefined>,
+	): Promise<Selected | undefined> {
+		for (const { world, scope, operation } of this.eligibleWorlds(kind, request, preparation.cwd)) {
+			try {
+				const qualified = await qualifyExecutionWorld(world, kind, preparation);
 					const identity = (await operation.fingerprint?.(request)) ?? `${world.id}:${world.isolation}`;
 					const fingerprint = qualified === undefined ? identity : JSON.stringify([qualified, identity]);
 					await operation.prepare?.(preparation);
@@ -1451,11 +1437,10 @@ export class ToolExecutionGateway<Context, Output, ObservationContext = Context>
 						});
 					const selected = await select(world, route);
 					if (selected !== undefined) return selected;
-				} catch (error) {
-					if (preparation.signal?.aborted) throw error;
-					this.observeRoute(world.id, kind, preparation.cwd, "unavailable", errorMessage(error));
-					// Unavailable worlds are skipped in explicit capability order.
-				}
+			} catch (error) {
+				if (preparation.signal?.aborted) throw error;
+				this.observeRoute(world.id, kind, preparation.cwd, "unavailable", errorMessage(error));
+				// Unavailable worlds are skipped in explicit capability order.
 			}
 		}
 		return undefined;

@@ -174,29 +174,34 @@ function resetSharedValidationCache(cache: SharedValidationCache, version: bigin
 	cache.parentNodesByChild.clear();
 	cache.ephemeralKeys.clear();
 }
-function resolveAncestorChain(
+export function resolveAncestorChain<Node extends ValidatedBindingNode = ValidatedBindingNode>(
 	startPath: string,
-	cache: Map<string, { readonly dev: bigint; readonly ino: bigint; readonly isSymlink: boolean }>,
-	statNode: (targetPath: string) => { readonly dev: bigint; readonly ino: bigint; readonly isSymlink: boolean } | undefined,
-): readonly ValidatedBindingNode[] | undefined {
+	cache: Map<string, Node> | undefined,
+	statNode: (targetPath: string) => Node | undefined,
+	cachedParentChain?: readonly Node[],
+): readonly Node[] | undefined {
 	let cur = path.resolve(startPath);
-	const nodes: ValidatedBindingNode[] = [];
-	const visited: Array<{ path: string; node: { readonly dev: bigint; readonly ino: bigint; readonly isSymlink: boolean } }> = [];
+	const nodes: Node[] = [];
+	const visited: Array<{ path: string; node: Node }> = [];
 	for (;;) {
-		const cached = cache.get(cur);
+		const cached = cache?.get(cur);
 		if (cached) {
 			nodes.push(cached);
 		} else {
 			const node = statNode(cur);
 			if (!node) return undefined;
 			nodes.push(node);
-			visited.push({ path: cur, node });
+			if (cache) visited.push({ path: cur, node });
 		}
 		const parent = path.dirname(cur);
 		if (parent === cur) break;
+		if (nodes.length === 1 && cachedParentChain) {
+			nodes.push(...cachedParentChain);
+			break;
+		}
 		cur = parent;
 	}
-	for (const item of visited) cache.set(item.path, item.node);
+	if (cache) for (const item of visited) cache.set(item.path, item.node);
 	return nodes;
 }
 function statBindingNode(
