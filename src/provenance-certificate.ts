@@ -164,6 +164,7 @@ export const EvidenceFlags = Object.freeze({
 	HAS_ALIASES: 1 << 3,
 	HAS_FREE_PORT: 1 << 4,
 	HAS_UNSETTLED_META: 1 << 5,
+	HAS_SYMLINK: 1 << 6,
 });
 /** Canonical content-addressed, path-compressed directory radix Merkle node of dependencies. */
 export interface EvidenceNode {
@@ -542,7 +543,7 @@ function leafFlags(dep: DynamicDependency): number {
 		case "directory":
 			return EvidenceFlags.EPOCH_CACHEABLE | (dep.metadataDigest === undefined ? EvidenceFlags.HAS_UNSETTLED_META : 0);
 		case "symlink":
-			return EvidenceFlags.EPOCH_CACHEABLE;
+			return EvidenceFlags.EPOCH_CACHEABLE | EvidenceFlags.HAS_SYMLINK;
 		case "metadata":
 			return EvidenceFlags.EPOCH_CACHEABLE | (!dep.fields || dep.fields.includes("atimeNs") ? EvidenceFlags.HAS_ATIME_META : 0);
 		case "absence":

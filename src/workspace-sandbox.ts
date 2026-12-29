@@ -8194,8 +8194,8 @@ async function createWorkspaceTransactionDriver(
 		// Zero foreign writers proves output ownership; inputs traversing mutated symlinks require both intermediate & endpoint proof.
 		if (readOnly) {
 			if (
-				owned.observed.size === 0 ||
-				(cp.fenced && owned.hasForeignWriters && !owned.hasForeignWriters(readOnly.fromAt, Math.max(owned.endedAt, readOnly.minDeadline)))
+				(cp.fenced && owned.hasForeignWriters && !owned.hasForeignWriters(readOnly.fromAt, Math.max(owned.endedAt, readOnly.minDeadline))) ||
+				owned.observed.size === 0
 			)
 				return completeDelta([], before, []);
 		} else if (

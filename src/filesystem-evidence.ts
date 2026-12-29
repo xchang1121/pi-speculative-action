@@ -547,7 +547,15 @@ export class FilesystemReadView {
 		};
 	}
 	statIfExistsSync(target: string, follow = false): { readonly stat?: BigIntStats } | undefined {
-		if (this.ambient) return undefined;
+		if (this.ambient) {
+			if (process.platform !== "linux") return undefined;
+			try {
+				return { stat: (follow ? statSync : lstatSync)(target, { bigint: true }) };
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException | undefined)?.code === "ENOENT") return {};
+				throw error;
+			}
+		}
 		const fast = this.fastStatOrPath(target, follow, true, "enoent");
 		if (!fast) return undefined;
 		return fast.missing ? {} : { stat: fast.stat! };
@@ -762,14 +770,10 @@ function fastMountContains(parent: string, target: string, posix: boolean): bool
 		return target === parent || (target.startsWith(parent) && target.charCodeAt(parent.length) === 47);
 	return containsFilesystemPath(parent, target);
 }
-/** Fast exact equivalence check for whether any mount affecting `paths` changed between two mountinfo snapshots. */
-export function mountTopologyChanged(
-	before: string,
-	after: string,
-	paths: Iterable<string>,
-	descendants = false,
-): boolean {
-	if (before === after) return false;
+const EMPTY_CHANGED_MOUNTS: readonly string[] = Object.freeze([]);
+/** Returns mount points whose mountinfo lines were added or removed between two snapshots. */
+export function changedMountPoints(before: string, after: string): readonly string[] {
+	if (before === after) return EMPTY_CHANGED_MOUNTS;
 	const beforeLines = new Set(before.split("\n"));
 	const afterLines = new Set(after.split("\n"));
 	const changedMounts: string[] = [];
@@ -785,6 +789,16 @@ export function mountTopologyChanged(
 			if (mount) changedMounts.push(mount);
 		}
 	}
+	return changedMounts;
+}
+/** Fast exact equivalence check for whether any mount affecting `paths` changed between two mountinfo snapshots. */
+export function mountTopologyChanged(
+	before: string,
+	after: string,
+	paths: Iterable<string>,
+	descendants = false,
+): boolean {
+	const changedMounts = changedMountPoints(before, after);
 	if (!changedMounts.length) return false;
 	const posix = path.sep === "/";
 	for (const target of paths) {

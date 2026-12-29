@@ -387,6 +387,219 @@ type StatObservation = {
 	readonly relatimeArmed?: boolean;
 };
 const RELATIME_DAY_NS = 86_400_000_000_000n;
+const ATIME_FIELD_INDEX = FILESYSTEM_OBSERVATION_FIELDS.indexOf("atimeNs");
+const ATIME_FIELD_BIT = 1 << ATIME_FIELD_INDEX;
+const FULL_FIELDS_MASK = (1 << FILESYSTEM_OBSERVATION_FIELDS.length) - 1;
+const FULL_NON_ATIME_MASK = FULL_FIELDS_MASK & ~ATIME_FIELD_BIT;
+
+class LazyStatObservation implements StatObservation {
+	readonly dev: bigint;
+	readonly ino: bigint;
+	readonly mode: bigint;
+	readonly nlink: bigint;
+	readonly uid: bigint;
+	readonly gid: bigint;
+	readonly rdev: bigint;
+	readonly size: bigint;
+	readonly blksize: bigint;
+	readonly blocks: bigint;
+	readonly atimeNs: bigint;
+	readonly mtimeNs: bigint;
+	readonly ctimeNs: bigint;
+	readonly fieldsMask: number;
+	readonly fullFields: readonly FilesystemObservationField[];
+	readonly nonAtimeFields: readonly FilesystemObservationField[] | undefined;
+	readonly fields: readonly FilesystemObservationField[] | undefined;
+	readonly relatimeArmed: boolean | undefined;
+	private cachedDigest: Sha256Digest | undefined;
+	private cachedNonAtimeDigest: Sha256Digest | undefined;
+
+	constructor(bytes: Buffer, extended: boolean) {
+		let sel: StatxFieldSelection;
+		if (extended) {
+			this.dev = linuxDevice(BigInt(bytes.readUInt32LE(136)), BigInt(bytes.readUInt32LE(140)));
+			this.ino = bytes.readBigUInt64LE(32);
+			this.mode = BigInt(bytes.readUInt16LE(28));
+			this.nlink = BigInt(bytes.readUInt32LE(16));
+			this.uid = BigInt(bytes.readUInt32LE(20));
+			this.gid = BigInt(bytes.readUInt32LE(24));
+			this.rdev = linuxDevice(BigInt(bytes.readUInt32LE(128)), BigInt(bytes.readUInt32LE(132)));
+			this.size = bytes.readBigUInt64LE(40);
+			this.blksize = BigInt(bytes.readUInt32LE(4));
+			this.blocks = bytes.readBigUInt64LE(48);
+			this.atimeNs = composeUnixTimestampNs(bytes.readBigInt64LE(64), bytes.readUInt32LE(72));
+			this.mtimeNs = composeUnixTimestampNs(bytes.readBigInt64LE(112), bytes.readUInt32LE(120));
+			this.ctimeNs = composeUnixTimestampNs(bytes.readBigInt64LE(96), bytes.readUInt32LE(104));
+			sel = statxFieldSelection(bytes.readUInt32LE(0));
+		} else {
+			this.dev = bytes.readBigUInt64LE(0);
+			this.ino = bytes.readBigUInt64LE(8);
+			this.mode = BigInt(bytes.readUInt32LE(24));
+			this.nlink = bytes.readBigUInt64LE(16);
+			this.uid = BigInt(bytes.readUInt32LE(28));
+			this.gid = BigInt(bytes.readUInt32LE(32));
+			this.rdev = bytes.readBigUInt64LE(40);
+			this.size = bytes.readBigInt64LE(48);
+			this.blksize = bytes.readBigInt64LE(56);
+			this.blocks = bytes.readBigInt64LE(64);
+			this.atimeNs = composeUnixTimestampNs(bytes.readBigInt64LE(72), bytes.readBigUInt64LE(80));
+			this.mtimeNs = composeUnixTimestampNs(bytes.readBigInt64LE(88), bytes.readBigUInt64LE(96));
+			this.ctimeNs = composeUnixTimestampNs(bytes.readBigInt64LE(104), bytes.readBigUInt64LE(112));
+			sel = FULL_STAT_SELECTION;
+		}
+		this.fieldsMask = sel.fieldsMask;
+		this.fullFields = sel.fields;
+		this.nonAtimeFields = sel.nonAtimeFields;
+		this.fields = sel.fields.length < FILESYSTEM_OBSERVATION_FIELDS.length ? sel.fields : undefined;
+		this.relatimeArmed = sel.nonAtimeFields ? this.atimeNs <= this.mtimeNs || this.atimeNs <= this.ctimeNs : undefined;
+		this.cachedDigest = undefined;
+		this.cachedNonAtimeDigest = undefined;
+	}
+
+	get digest(): Sha256Digest {
+		return (this.cachedDigest ??= filesystemObservationDigest(this, this.fullFields));
+	}
+
+	get nonAtimeDigest(): Sha256Digest | undefined {
+		if (!this.nonAtimeFields) return undefined;
+		return (this.cachedNonAtimeDigest ??= filesystemObservationDigest(this, this.nonAtimeFields));
+	}
+
+	sameNonAtime(other: LazyStatObservation): boolean {
+		const mask = this.fieldsMask & ~ATIME_FIELD_BIT;
+		if (mask !== (other.fieldsMask & ~ATIME_FIELD_BIT)) return false;
+		if (mask === FULL_NON_ATIME_MASK) {
+			return (
+				this.dev === other.dev && this.ino === other.ino && this.mode === other.mode &&
+				this.nlink === other.nlink && this.uid === other.uid && this.gid === other.gid &&
+				this.rdev === other.rdev && this.size === other.size && this.blksize === other.blksize &&
+				this.blocks === other.blocks && this.mtimeNs === other.mtimeNs && this.ctimeNs === other.ctimeNs
+			);
+		}
+		for (let i = 0; i < this.fullFields.length; i++) {
+			const field = this.fullFields[i]!;
+			if (field === "atimeNs") continue;
+			if (this[field] !== other[field]) return false;
+		}
+		return true;
+	}
+
+	equals(other: LazyStatObservation): boolean {
+		if (this.fieldsMask !== other.fieldsMask) return false;
+		if ((this.fieldsMask & ATIME_FIELD_BIT) !== 0 && this.atimeNs !== other.atimeNs) return false;
+		return this.sameNonAtime(other);
+	}
+}
+
+function statAtimeNs(stat: StatObservation): bigint | undefined {
+	return stat instanceof LazyStatObservation ? (stat.nonAtimeFields ? stat.atimeNs : undefined) : stat.atimeNs;
+}
+function statHasNonAtime(stat: StatObservation): boolean {
+	return stat instanceof LazyStatObservation ? stat.nonAtimeFields !== undefined : stat.nonAtimeDigest !== undefined;
+}
+function statEquals(left: StatObservation, right: StatObservation): boolean {
+	if (left === right) return true;
+	if (left instanceof LazyStatObservation && right instanceof LazyStatObservation) return left.equals(right);
+	return left.digest === right.digest;
+}
+function statSameNonAtime(left: StatObservation, right: StatObservation): boolean {
+	if (left instanceof LazyStatObservation && right instanceof LazyStatObservation)
+		return left.nonAtimeFields !== undefined && right.nonAtimeFields !== undefined && left.sameNonAtime(right);
+	return left.nonAtimeDigest !== undefined && left.nonAtimeDigest === right.nonAtimeDigest;
+}
+function statSelfRelatime(
+	before: StatObservation,
+	after: StatObservation,
+	selfOpened: boolean,
+	beforeAtimeOverride?: bigint,
+): boolean {
+	if (before instanceof LazyStatObservation && after instanceof LazyStatObservation) {
+		if (!before.nonAtimeFields || !after.nonAtimeFields) return false;
+		const beforeAtime = beforeAtimeOverride ?? before.atimeNs;
+		const afterAtime = after.atimeNs;
+		return (
+			afterAtime > beforeAtime &&
+			(selfOpened || afterAtime - beforeAtime >= RELATIME_DAY_NS) &&
+			before.sameNonAtime(after)
+		);
+	}
+	return isSelfRelatimeAdvance(
+		beforeAtimeOverride !== undefined ? { atimeNs: beforeAtimeOverride, nonAtimeDigest: before.nonAtimeDigest } : before,
+		after,
+		selfOpened,
+	);
+}
+
+class LiveStatEntry implements LiveStatObservation {
+	readonly stat: StatObservation;
+	readonly target: string;
+	readonly follow: boolean;
+	readonly mutated: true | undefined;
+
+	constructor(stat: StatObservation, target: string, follow: boolean, mutated: true | undefined) {
+		this.stat = stat;
+		this.target = target;
+		this.follow = follow;
+		this.mutated = mutated;
+	}
+
+	get digest(): Sha256Digest { return this.stat.digest; }
+	get fields(): readonly FilesystemObservationField[] | undefined { return this.stat.fields; }
+	get atimeNs(): bigint | undefined { return statAtimeNs(this.stat); }
+	get nonAtimeDigest(): Sha256Digest | undefined { return this.stat.nonAtimeDigest; }
+	get relatimeArmed(): boolean | undefined { return this.stat.relatimeArmed; }
+}
+
+class ObservedMetadataEntry {
+	readonly path: string;
+	readonly role = "metadata" as const;
+	readonly followSymlinks: boolean;
+	readonly afterWrite: true | undefined;
+	readonly stat: StatObservation;
+	relatimeArmed: boolean | undefined;
+	stripped: boolean;
+	overrideAtimeNs: bigint | undefined;
+
+	constructor(
+		targetPath: string,
+		followSymlinks: boolean,
+		stat: StatObservation,
+		relatimeArmed: boolean | undefined,
+		afterWrite: true | undefined,
+		stripped: boolean,
+		overrideAtimeNs: bigint | undefined,
+	) {
+		this.path = targetPath;
+		this.followSymlinks = followSymlinks;
+		this.afterWrite = afterWrite;
+		this.stat = stat;
+		this.relatimeArmed = relatimeArmed;
+		this.stripped = stripped;
+		this.overrideAtimeNs = overrideAtimeNs;
+	}
+
+	get fields(): readonly FilesystemObservationField[] | undefined {
+		if (this.stripped) {
+			return this.stat instanceof LazyStatObservation
+				? this.stat.nonAtimeFields
+				: (this.stat.fields ?? FILESYSTEM_OBSERVATION_FIELDS).filter((f) => f !== "atimeNs");
+		}
+		return this.stat.fields;
+	}
+
+	get digest(): Sha256Digest {
+		return this.stripped ? this.stat.nonAtimeDigest! : this.stat.digest;
+	}
+
+	get atimeNs(): bigint | undefined {
+		return this.stripped ? this.overrideAtimeNs : statAtimeNs(this.stat);
+	}
+
+	get nonAtimeDigest(): Sha256Digest | undefined {
+		return this.stat.nonAtimeDigest;
+	}
+}
+
 export function isSelfRelatimeAdvance(
 	before: Pick<StatObservation, "atimeNs" | "nonAtimeDigest">,
 	after: Pick<StatObservation, "atimeNs" | "nonAtimeDigest">,
@@ -665,14 +878,17 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 			const resolvedKey = record.resolved.length
 				? record.resolved.map((item) => `${item.path ?? ""}\0${objectKey(item.file) ?? ""}`).join("\0")
 				: "";
+			const fieldsKey =
+				record.stat instanceof LazyStatObservation
+					? String(record.stat.fieldsMask)
+					: (record.stat?.fields?.join(",") ?? "");
 			const queryKey = [
 				record.name,
 				operandFollowsFinal(record, 0) ? "1" : "0",
 				dirArg,
 				record.operands.join("\0"),
 				String(record.result ?? ""),
-				record.stat?.fields?.join(",") ?? "",
-				record.stat?.digest ?? "",
+				fieldsKey,
 				resolvedKey,
 			].join("\x01");
 			const bucket = isStatCall
@@ -682,7 +898,11 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 					: seenLinksByPid;
 			let seen = bucket.get(record.pid);
 			const first = seen?.get(queryKey);
-			if (first) {
+			const sameStat =
+				first !== undefined &&
+				(first.stat === record.stat ||
+					(first.stat !== undefined && record.stat !== undefined && statEquals(first.stat, record.stat)));
+			if (first && sameStat) {
 				const endAt = Math.max(record.at, record.endAt ?? record.at);
 				if (endAt > (first.endAt ?? first.at)) first.endAt = endAt;
 				const previous = lastDedupIdByPid.get(record.pid);
@@ -753,6 +973,18 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 		accounting.count++;
 		liveTraceRecords++;
 		return record;
+	};
+	const finishReturn = (
+		id: bigint,
+		record: BinaryRecord,
+		stamp: number,
+		active: BinaryRecord | undefined,
+		processReuse: ReturnType<typeof speculativeConfig>["processReuse"],
+	) => {
+		record.returned = true;
+		record.order = stamp;
+		record.endAt = Math.max(record.endAt ?? record.at, epoch + stamp);
+		if (active) complete(id, record, processReuse);
 	};
 	const processFrame = (
 		view: DataView, start: number, body: Buffer,
@@ -878,12 +1110,7 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 				return;
 			}
 			record.incomplete = `unreadable_execution_record:${record.name}:${kind}:${error}`;
-			if (kind === 20 || kind === 6) {
-				record.returned = true;
-				record.order = stamp;
-				record.endAt = Math.max(record.endAt ?? record.at, epoch + stamp);
-				if (active) complete(id, record, processReuse);
-			}
+			if (kind === 20 || kind === 6) finishReturn(id, record, stamp, active, processReuse);
 			return;
 		}
 		if (kind === 17 || kind === 18) {
@@ -947,10 +1174,7 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 					record.statusFlags = body.readUInt32LE(60);
 				if (record.name === "bind" && record.result === 0)
 					record.boundPort = body.readUInt32LE(60);
-				record.returned = true;
-				record.order = stamp;
-				record.endAt = Math.max(record.endAt ?? record.at, epoch + stamp);
-				if (active) complete(id, record, processReuse);
+				finishReturn(id, record, stamp, active, processReuse);
 			}
 		} else if (
 			kind === 6 &&
@@ -968,17 +1192,14 @@ export function executionRecords(read: () => Iterable<Buffer>, privateUpper?: st
 					const stat = body.subarray(32);
 					const extended = record.name === "statx";
 					if (stat.length !== (extended ? 256 : 144)) throw new Error("invalid stat ABI");
-					record.stat = nativeStatObservation(stat, extended);
+					record.stat = new LazyStatObservation(stat, extended);
 					record.nullDevice =
 						((extended ? stat.readUInt16LE(28) : stat.readUInt32LE(24)) & 0xf000) === 0x2000 &&
 						(extended
 							? stat.readUInt32LE(128) === 1 && stat.readUInt32LE(132) === 3
 							: stat.readBigUInt64LE(40) === 259n);
 				}
-				record.returned = true;
-				record.order = stamp;
-				record.endAt = Math.max(record.endAt ?? record.at, epoch + stamp);
-				if (active) complete(id, record, processReuse);
+				finishReturn(id, record, stamp, active, processReuse);
 			}
 		} else throw new Error("unexpected execution frame " + kind);
 	};
@@ -1152,10 +1373,12 @@ const STATX_FIELD_MASKS: Partial<Record<FilesystemObservationField, number>> = {
 	blocks: 1024,
 };
 interface StatxFieldSelection {
+	readonly fieldsMask: number;
 	readonly fields: readonly FilesystemObservationField[];
 	readonly nonAtimeFields?: readonly FilesystemObservationField[];
 }
 const FULL_STAT_SELECTION: StatxFieldSelection = {
+	fieldsMask: FULL_FIELDS_MASK,
 	fields: FILESYSTEM_OBSERVATION_FIELDS,
 	nonAtimeFields: FILESYSTEM_NON_ATIME_OBSERVATION_FIELDS,
 };
@@ -1167,61 +1390,25 @@ function statxFieldSelection(mask: number): StatxFieldSelection {
 	const basic = mask & STATX_BASIC_STATS_MASK;
 	let selection = statxFieldSelectionCache.get(basic);
 	if (!selection) {
-		const fields = Object.freeze(FILESYSTEM_OBSERVATION_FIELDS.filter((name) => basic & (STATX_FIELD_MASKS[name] ?? 0)));
-		const nonAtime = fields.includes("atimeNs") ? fields.filter((name) => name !== "atimeNs") : undefined;
+		let fieldsMask = 0;
+		const fieldsList: FilesystemObservationField[] = [];
+		for (let i = 0; i < FILESYSTEM_OBSERVATION_FIELDS.length; i++) {
+			const name = FILESYSTEM_OBSERVATION_FIELDS[i]!;
+			if (basic & (STATX_FIELD_MASKS[name] ?? 0)) {
+				fieldsMask |= 1 << i;
+				fieldsList.push(name);
+			}
+		}
+		const fields = Object.freeze(fieldsList);
+		const nonAtime = (fieldsMask & ATIME_FIELD_BIT) !== 0 ? fields.filter((name) => name !== "atimeNs") : undefined;
 		selection = {
+			fieldsMask,
 			fields,
 			nonAtimeFields: nonAtime?.length ? Object.freeze(nonAtime) : undefined,
 		};
 		statxFieldSelectionCache.set(basic, selection);
 	}
 	return selection;
-}
-
-function nativeStatObservation(bytes: Buffer, extended: boolean): StatObservation {
-	const values = extended
-		? {
-				dev: linuxDevice(BigInt(bytes.readUInt32LE(136)), BigInt(bytes.readUInt32LE(140))),
-				ino: bytes.readBigUInt64LE(32),
-				mode: BigInt(bytes.readUInt16LE(28)),
-				nlink: BigInt(bytes.readUInt32LE(16)),
-				uid: BigInt(bytes.readUInt32LE(20)),
-				gid: BigInt(bytes.readUInt32LE(24)),
-				rdev: linuxDevice(BigInt(bytes.readUInt32LE(128)), BigInt(bytes.readUInt32LE(132))),
-				size: bytes.readBigUInt64LE(40),
-				blksize: BigInt(bytes.readUInt32LE(4)),
-				blocks: bytes.readBigUInt64LE(48),
-				atimeNs: composeUnixTimestampNs(bytes.readBigInt64LE(64), bytes.readUInt32LE(72)),
-				mtimeNs: composeUnixTimestampNs(bytes.readBigInt64LE(112), bytes.readUInt32LE(120)),
-				ctimeNs: composeUnixTimestampNs(bytes.readBigInt64LE(96), bytes.readUInt32LE(104)),
-			}
-		: {
-				dev: bytes.readBigUInt64LE(0),
-				ino: bytes.readBigUInt64LE(8),
-				nlink: bytes.readBigUInt64LE(16),
-				mode: BigInt(bytes.readUInt32LE(24)),
-				uid: BigInt(bytes.readUInt32LE(28)),
-				gid: BigInt(bytes.readUInt32LE(32)),
-				rdev: bytes.readBigUInt64LE(40),
-				size: bytes.readBigInt64LE(48),
-				blksize: bytes.readBigInt64LE(56),
-				blocks: bytes.readBigInt64LE(64),
-				atimeNs: composeUnixTimestampNs(bytes.readBigInt64LE(72), bytes.readBigUInt64LE(80)),
-				mtimeNs: composeUnixTimestampNs(bytes.readBigInt64LE(88), bytes.readBigUInt64LE(96)),
-				ctimeNs: composeUnixTimestampNs(bytes.readBigInt64LE(104), bytes.readBigUInt64LE(112)),
-			};
-	const { fields, nonAtimeFields } = extended ? statxFieldSelection(bytes.readUInt32LE(0)) : FULL_STAT_SELECTION;
-	return {
-		digest: filesystemObservationDigest(values, fields),
-		...(fields.length < FILESYSTEM_OBSERVATION_FIELDS.length ? { fields } : {}),
-		...(nonAtimeFields
-			? {
-					atimeNs: values.atimeNs,
-					nonAtimeDigest: filesystemObservationDigest(values, nonAtimeFields),
-					relatimeArmed: values.atimeNs <= values.mtimeNs || values.atimeNs <= values.ctimeNs,
-				}
-			: {}),
-	};
 }
 function linuxDevice(major: bigint, minor: bigint): bigint {
 	return ((major & 0xfffn) << 8n) | (minor & 0xffn) | ((minor & ~0xffn) << 12n) | ((major & ~0xfffn) << 32n);
@@ -1530,7 +1717,7 @@ function stepEphemeralState(
 function isUnsafePendingRecord(record: BinaryRecord): boolean {
 	return writesFile(record) || unsafeCalls.has(record.name) || record.name === "ioctl";
 }
-function createLiveProbeState(overlayAncestors = false) {
+function createLiveProbeState(overlayAncestors = false, trackLive = true) {
 	const writes: TracedWrite[] = [];
 	const blockingTaints = new Map<ProvenanceTaint, string>();
 	const lockConflicts = new Map<string, LiveLockConflict>();
@@ -1541,7 +1728,7 @@ function createLiveProbeState(overlayAncestors = false) {
 	const readPaths = new Set<string>();
 	const listedPaths = new Set<string>();
 	const missingPaths = new Set<string>();
-	const liveStats = new Map<string, LiveStatObservation>();
+	const liveStats = new Map<string, LiveStatEntry>();
 	const liveStatsByPath = new Map<string, Set<string>>();
 	const selfRelatimeKeys = new Set<string>();
 	const clearPathStats = (target: string) => {
@@ -1560,7 +1747,9 @@ function createLiveProbeState(overlayAncestors = false) {
 			writesFile(record) &&
 			(record.paths?.length || !endpoint(TWO_FD_COPY_CALLS.has(record.name) ? record.anchors[1] : record.anchors[0]))
 		) {
-			const ephemeralOk = stepEphemeralState(ephemeralStates, record, undefined, undefined, ephemeralObjects);
+			const ephemeralOk = trackLive
+				? stepEphemeralState(ephemeralStates, record, undefined, undefined, ephemeralObjects)
+				: true;
 			const writePaths = record.paths?.length ? record.paths : undefined;
 			const followFlags = writePaths?.map((_, slot) => operandFollowsFinal(record, slot));
 			const naming = namingKind(record.name);
@@ -1573,30 +1762,33 @@ function createLiveProbeState(overlayAncestors = false) {
 				...(naming ? { naming } : {}),
 				...(writePaths ? { paths: writePaths } : {}),
 				...(followFlags?.some((follow) => !follow) ? { followFinal: followFlags } : {}),
-				...(writePaths && !ephemeralOk ? { irrevocable: true as const } : {}),
+				...(trackLive && writePaths && !ephemeralOk ? { irrevocable: true as const } : {}),
 			};
 			writes.push(tracedWrite);
-			for (const target of record.paths ?? []) {
-				const dir = path.posix.dirname(target);
-				writtenPaths.add(target);
-				writtenPaths.add(dir);
-				readPaths.delete(target);
-				readPaths.delete(dir);
-				listedPaths.delete(target);
-				listedPaths.delete(dir);
-				missingPaths.delete(target);
-				missingPaths.delete(dir);
-				clearPathStats(target);
-				clearPathStats(dir);
-				if (overlayAncestors) {
-					for (let anc = path.posix.dirname(dir); anc && anc !== "/" && !copiedUpDirs.has(anc); anc = path.posix.dirname(anc)) {
-						copiedUpDirs.add(anc);
-						clearPathStats(anc);
+			if (trackLive) {
+				for (const target of record.paths ?? []) {
+					const dir = path.posix.dirname(target);
+					writtenPaths.add(target);
+					writtenPaths.add(dir);
+					readPaths.delete(target);
+					readPaths.delete(dir);
+					listedPaths.delete(target);
+					listedPaths.delete(dir);
+					missingPaths.delete(target);
+					missingPaths.delete(dir);
+					clearPathStats(target);
+					clearPathStats(dir);
+					if (overlayAncestors) {
+						for (let anc = path.posix.dirname(dir); anc && anc !== "/" && !copiedUpDirs.has(anc); anc = path.posix.dirname(anc)) {
+							copiedUpDirs.add(anc);
+							clearPathStats(anc);
+						}
 					}
 				}
 			}
 			return tracedWrite;
 		}
+		if (!trackLive) return undefined;
 		if (
 			ok &&
 			targetStarted &&
@@ -1616,24 +1808,26 @@ function createLiveProbeState(overlayAncestors = false) {
 		return undefined;
 	};
 	const stepStat = (record: BinaryRecord) => {
+		if (!trackLive) return;
 		const ok = record.result !== undefined && record.result >= 0;
 		if (!ok || !isStat(record.name) || !record.stat || record.paths?.length !== 1) return;
 		const target = record.paths[0]!;
 		if (writtenPaths.has(target) || copiedUpDirs.has(target)) return;
 		const follow = operandFollowsFinal(record, 0);
-		const statKey = `${target}\0${follow ? "1" : "0"}\0${record.stat.fields?.join(",") ?? ""}`;
+		const statKey = `${target}\0${follow ? "1" : "0"}\0${record.stat instanceof LazyStatObservation ? record.stat.fieldsMask : (record.stat.fields?.join(",") ?? "")}`;
 		const prev = liveStats.get(statKey);
-		const selfRelatime =
-			prev !== undefined &&
-			prev.digest !== record.stat.digest &&
-			isSelfRelatimeAdvance(prev, record.stat, readPaths.has(target) || listedPaths.has(target));
-		if (selfRelatime) {
-			selfRelatimeKeys.add(statKey);
-			liveStats.set(statKey, { ...record.stat, target, follow });
-		} else if (prev !== undefined && prev.digest !== record.stat.digest && !selfRelatimeKeys.has(statKey)) {
-			liveStats.set(statKey, { ...prev, mutated: true });
-		} else if (!prev?.mutated) {
-			liveStats.set(statKey, { ...record.stat, target, follow });
+		if (prev) {
+			if (prev.mutated || statEquals(prev.stat, record.stat)) return;
+			if (statSelfRelatime(prev.stat, record.stat, readPaths.has(target) || listedPaths.has(target))) {
+				selfRelatimeKeys.add(statKey);
+				liveStats.set(statKey, new LiveStatEntry(record.stat, target, follow, undefined));
+			} else if (!selfRelatimeKeys.has(statKey)) {
+				liveStats.set(statKey, new LiveStatEntry(prev.stat, target, follow, true));
+			} else {
+				liveStats.set(statKey, new LiveStatEntry(record.stat, target, follow, undefined));
+			}
+		} else {
+			liveStats.set(statKey, new LiveStatEntry(record.stat, target, follow, undefined));
 		}
 		if (!selfRelatimeKeys.has(statKey)) {
 			let keys = liveStatsByPath.get(target);
@@ -1745,16 +1939,18 @@ export function traceTail(
 		guardFilesystemSemanticsWithin?: readonly string[];
 		hermeticNetwork?: boolean;
 		overlayAncestors?: boolean;
+		liveProbe?: boolean;
 	} = {},
 ): TraceTail {
 	const native = source;
+	const liveProbeEnabled = options.liveProbe !== false;
 	const semanticRoots = (options.guardFilesystemSemanticsWithin ?? []).map((name) => path.posix.resolve(name));
 	const ownedPids = new Set<number>();
 	const files = new Map<number, BinaryRecord[]>();
 	const pathUses = new Map<string, number>();
 	const parents = new Map<number, number>();
 	const replaced = new Set<number>();
-	const live = createLiveProbeState(options.overlayAncestors);
+	const live = createLiveProbeState(options.overlayAncestors, liveProbeEnabled);
 	const cwds = new Map<number, { value: string }>();
 	const names = new FileBindings();
 	const members = new Set<number>();
@@ -1891,7 +2087,7 @@ export function traceTail(
 			record.unsafeRecord = true;
 		}
 		if (record.name === "image") targetStarted = true;
-		if (targetStarted && !isRestartErrno(record.result)) {
+		if (liveProbeEnabled && targetStarted && !isRestartErrno(record.result)) {
 			if (record.incomplete) addBlockingTaint(record, "trace_incomplete", `trace_incomplete:probe:${record.incomplete}`);
 			const unsupportedTrigger = evaluateUnsupportedTrigger(
 				record, ok, semanticRoots.length > 0 && !TWO_FD_COPY_CALLS.has(record.name),
@@ -2177,6 +2373,7 @@ export async function findEphemeralSubtreeWrites(
 	const { byPid } = snap;
 	const slice = createEventLoopSlice(signal);
 	let ordered: readonly BinaryRecord[] | undefined;
+	let sourceWrites: readonly TracedWrite[] = snap.writes;
 	if (execution) {
 		const view =
 			preselected?.snap === snap &&
@@ -2186,31 +2383,14 @@ export async function findEphemeralSubtreeWrites(
 				: await selectExecutionSubtree(snap, execution, signal);
 		if (!view) return undefined;
 		ordered = view.ordered;
+		sourceWrites = view.writes;
 	}
 	const writtenPaths = new Set<string>();
-	const recordWrite = (record: BinaryRecord): boolean => {
-		const ok = record.result !== undefined && record.result >= 0;
-		if (!ok || !writesFile(record)) return true;
-		if (!record.paths?.length) return Boolean(endpoint(record.anchors[0]));
-		for (const target of record.paths) {
+	for (const write of sourceWrites) {
+		if (!write.paths?.length) return undefined;
+		for (const target of write.paths) {
 			if (!isIgnoredDeviceTarget(target, stableDevices) && (!pathFilter || pathFilter(target)))
 				writtenPaths.add(target);
-		}
-		return true;
-	};
-	if (ordered) {
-		for (const record of ordered) {
-			const yieldPromise = slice();
-			if (yieldPromise) await yieldPromise;
-			if (!recordWrite(record)) return undefined;
-		}
-	} else {
-		for (const lines of byPid.values()) {
-			for (const record of lines) {
-				const yieldPromise = slice();
-				if (yieldPromise) await yieldPromise;
-				if (!recordWrite(record)) return undefined;
-			}
 		}
 	}
 	if (!writtenPaths.size) return writtenPaths;
@@ -2434,11 +2614,7 @@ export async function observeExecution(
 	const listed = new Set<string>();
 	const changed = new Set<string>();
 	const nonRelatimeChanged = new Set<string>();
-	const metadata = new Map<
-		string,
-		Extract<ObservedProcessPath, { role: "metadata" }> &
-			Pick<StatObservation, "atimeNs" | "nonAtimeDigest" | "relatimeArmed">
-	>();
+	const metadata = new Map<string, ObservedMetadataEntry>();
 	const locks = new Map<string, boolean>();
 	const privateChannels = new Set<string>();
 	const unconnectedSockets = new Set<string>();
@@ -2985,59 +3161,51 @@ export async function observeExecution(
 					copiedUpAncestors.has(path);
 				const before = metadata.get(key);
 				if (afterWrite && before) {
-					if (copiedUpAncestors.has(path) && before.digest !== record.stat.digest) {
+					if (copiedUpAncestors.has(path) && (before.stripped || !statEquals(before.stat, record.stat))) {
 						taints.add("clock");
 						taints.add("confinement_observation");
 					}
 					continue;
 				}
-				const alreadyNonAtime =
-					before !== undefined &&
-					before.nonAtimeDigest !== undefined &&
-					before.digest === before.nonAtimeDigest;
+				const alreadyNonAtime = before !== undefined && before.stripped;
+				const nextAtime = statAtimeNs(record.stat);
 				const sameMetadata =
 					before !== undefined &&
 					(alreadyNonAtime
-						? record.stat.nonAtimeDigest === before.nonAtimeDigest &&
-							(record.stat.atimeNs === undefined ||
-								before.atimeNs === undefined ||
-								record.stat.atimeNs >= before.atimeNs)
-						: before.digest === record.stat.digest);
+						? statSameNonAtime(before.stat, record.stat) &&
+							(nextAtime === undefined || before.atimeNs === undefined || nextAtime >= before.atimeNs)
+						: statEquals(before.stat, record.stat));
 				let relatimeAdvance = false;
 				if (before && !sameMetadata) {
-					if (isSelfRelatimeAdvance(before, record.stat, openedPaths.has(path) || listed.has(path))) {
+					if (statSelfRelatime(before.stat, record.stat, openedPaths.has(path) || listed.has(path), before.atimeNs)) {
 						taints.add("clock");
-						const nonAtimeFields = (before.fields ?? FILESYSTEM_OBSERVATION_FIELDS).filter((f) => f !== "atimeNs");
-						metadata.set(key, {
-							path,
-							role: "metadata",
-							followSymlinks,
-							digest: before.nonAtimeDigest!,
-							fields: nonAtimeFields,
-							atimeNs: record.stat.atimeNs,
-							nonAtimeDigest: before.nonAtimeDigest,
-							...(afterWrite ? { afterWrite: true } : {}),
-						});
+						metadata.set(
+							key,
+							new ObservedMetadataEntry(
+								path, followSymlinks, before.stat, undefined,
+								afterWrite ? true : undefined, true, nextAtime,
+							),
+						);
 						continue;
 					}
 					changed.add(path);
-					relatimeAdvance = isSelfRelatimeAdvance(before, record.stat, before.relatimeArmed === true);
+					relatimeAdvance = statSelfRelatime(before.stat, record.stat, before.relatimeArmed === true, before.atimeNs);
 					if (!relatimeAdvance) {
 						nonRelatimeChanged.add(path);
 					}
 				}
 				if (alreadyNonAtime && sameMetadata) {
-					metadata.set(key, { ...before, atimeNs: record.stat.atimeNs ?? before.atimeNs });
+					before.overrideAtimeNs = nextAtime ?? before.overrideAtimeNs;
 					continue;
 				}
-				metadata.set(key, {
-					path,
-					role: "metadata",
-					followSymlinks,
-					...record.stat,
-					...(relatimeAdvance ? { relatimeArmed: true } : {}),
-					...(afterWrite ? { afterWrite: true } : {}),
-				});
+				metadata.set(
+					key,
+					new ObservedMetadataEntry(
+						path, followSymlinks, record.stat,
+						relatimeAdvance ? true : record.stat.relatimeArmed,
+						afterWrite ? true : undefined, false, undefined,
+					),
+				);
 			}
 			continue;
 		}
@@ -3136,18 +3304,14 @@ export async function observeExecution(
 	const metadataChanges = [...changed].sort();
 	const relatimeMetadataChanges = metadataChanges.filter((name) => !nonRelatimeChanged.has(name));
 	const metadataPaths: Extract<ObservedProcessPath, { role: "metadata" }>[] = [];
-	for (const { relatimeArmed, ...entry } of metadata.values()) {
-		const { atimeNs: _a, nonAtimeDigest, ...baseEntry } = entry;
-		if (relatimeArmed && nonAtimeDigest && (openedPaths.has(entry.path) || listed.has(entry.path))) {
+	for (const entry of metadata.values()) {
+		if (entry.relatimeArmed && statHasNonAtime(entry.stat) && (openedPaths.has(entry.path) || listed.has(entry.path))) {
 			taints.add("clock");
-			metadataPaths.push({
-				...baseEntry,
-				digest: nonAtimeDigest,
-				fields: (entry.fields ?? FILESYSTEM_OBSERVATION_FIELDS).filter((field) => field !== "atimeNs"),
-			});
-		} else {
-			metadataPaths.push(relatimeArmed ? { ...entry, relatimeArmed } : entry);
+			entry.stripped = true;
+			entry.relatimeArmed = undefined;
+			entry.overrideAtimeNs = undefined;
 		}
+		metadataPaths.push(entry);
 	}
 	if (incomplete.size) taints.add("trace_incomplete");
 	return {

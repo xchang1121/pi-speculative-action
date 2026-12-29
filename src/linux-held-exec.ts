@@ -31,7 +31,7 @@ import {
 	snapshotExecutionScope,
 	type ExecutionScope,
 } from "./execution-world.ts";
-import { errorMessage, immutableSnapshot, isSafeCount, sha256Digest } from "./primitives.ts";
+import { errorMessage, isSafeCount, sha256Digest } from "./primitives.ts";
 const PI_CHANGE_QUERY_VERSION = 1;
 const PI_CHANGE_QUERY_BINDING = 2;
 const PI_CHANGE_QUERY_NON_ATIME = 4;
@@ -638,7 +638,7 @@ export function bindExecutionDomainProof(
 		const entryBindings = new Map<string, { dev: bigint; ino: bigint; entryName: string }>();
 		const labels = new Map<string, string>();
 		const addObject = (
-			dev: bigint, ino: bigint, leafContents: boolean, leafAtime: boolean, label?: string, isLeaf = false,
+			dev: bigint, ino: bigint, leafContents: boolean, leafAtime: boolean, label?: string, isLeaf = false, ancestorPath?: string,
 		): boolean => {
 			const key = `${dev}:${ino}`, prev = bindings.get(key);
 			const nextContents = Boolean(prev?.contents || leafContents), nextAtime = Boolean(prev?.atime || leafAtime);
@@ -647,7 +647,7 @@ export function bindExecutionDomainProof(
 			// A new observer of an existing binding still needs its full history.
 			invalidate?.(key, bindings.get(key)!);
 			if (label !== undefined && (isLeaf ? (!labels.has(key) || (leafAtime && !prev?.atime) || (leafContents && !nextAtime)) : !labels.has(key)))
-				labels.set(key, label);
+				labels.set(key, ancestorPath !== undefined ? `${ancestorPath}[ancestor_of:${label}]` : label);
 			return changed;
 		};
 		const addEntry = (dev: bigint, ino: bigint, entryName: string, label: string): boolean => {
@@ -663,7 +663,7 @@ export function bindExecutionDomainProof(
 		) =>
 			addObject(
 				dev, ino, isLeaf && strength !== "binding", isLeaf && strength === "version",
-				isLeaf ? leafLabel : `${ancestorPath}[ancestor_of:${leafLabel}]`, isLeaf,
+				leafLabel, isLeaf, isLeaf ? undefined : ancestorPath,
 			);
 		return {
 			labels,
@@ -717,9 +717,14 @@ export function bindExecutionDomainProof(
 			locks?: readonly { readonly path: string; readonly exclusive: boolean }[],
 			freePorts?: readonly number[],
 		): () => boolean => {
+			let verifiedAt: bigint | undefined;
 			const unchanged = (stage: "seal_changes" | "seal_post_admit") => {
 				const changes = domain.changes(since!, compiled.inputs);
-				if (changes && !changes.objects.size) return true;
+				if (changes && !changes.objects.size) {
+					verifiedAt = !changes.unstable.size ? changes.version : undefined;
+					return true;
+				}
+				verifiedAt = undefined;
 				const firstKey = changes?.objects.values().next().value;
 				reason = firstKey
 					? `input_changed:${stage}:${compiled.labels.get(firstKey) ?? compiled.objectPaths.get(firstKey) ?? firstKey}`
@@ -727,10 +732,17 @@ export function bindExecutionDomainProof(
 				return false;
 			};
 			const failLive = (message: string): false => { reason = message; return false; };
-			let admitted = false;
+			let admitted = compiled.objects.length === 0;
 			return () => {
 				try {
-					if (!initialSupported || domain.closed || !unchanged("seal_changes")) return false;
+					if (!initialSupported || domain.closed) return false;
+					if (admitted && verifiedAt !== undefined) {
+						const current = domain.version();
+						if (current === undefined) return failLive(domain.failure || "observer_discontinuity");
+						if (current !== verifiedAt && !unchanged("seal_changes")) return false;
+					} else if (!unchanged("seal_changes")) {
+						return false;
+					}
 					if (compiled.objects.length && !admitted) {
 						const admitResult = domain.admit(compiled.objects);
 						if (!admitResult) return failLive(domain.failure || "seal_admit:input_census_unstable_or_unsupported");
@@ -1071,6 +1083,7 @@ export function bindExecutionDomainProof(
 					observe(proof.resolvedPath, strength, admitLeaf, targetLabel);
 					verifyExactChain(proof.resolvedPath, proof.resolvedChain, failTarget);
 				};
+				const seenTrustedAncestors = new Set<string>();
 				const recordTrustedChain = (
 					chain: readonly CapturedBindingNode[],
 					leafPath: string,
@@ -1080,11 +1093,16 @@ export function bindExecutionDomainProof(
 					reqBlocks = false,
 					reqBlksize = false,
 				) => {
-					for (let i = 0; i < chain.length; i++) {
+					const leaf = chain[0]!;
+					bindingSet.addChainNode(leaf.dev, leaf.ino, true, strength, targetLabel, leafPath);
+					for (let i = 1; i < chain.length; i++) {
 						const node = chain[i]!;
-						bindingSet.addChainNode(node.dev, node.ino, i === 0, strength, targetLabel, leafPath);
+						const key = `${node.dev}:${node.ino}`;
+						if (seenTrustedAncestors.has(key)) continue;
+						seenTrustedAncestors.add(key);
+						bindingSet.addChainNode(node.dev, node.ino, false, strength, targetLabel, leafPath);
 					}
-					if (admitLeaf) admitObject(chain[0]!.dev, chain[0]!.ino, leafPath, reqBlocks, reqBlksize, chain[0]!);
+					if (admitLeaf) admitObject(leaf.dev, leaf.ino, leafPath, reqBlocks, reqBlksize, leaf);
 				};
 				const locks: Array<{ readonly path: string; readonly exclusive: boolean }> = [];
 				const freePorts: number[] = [];
@@ -2006,6 +2024,8 @@ export function parseCanonicalEnvironment(bytes: Buffer): Record<string, string>
 	}
 	return environment;
 }
+const TRACER_PID_RE = /^TracerPid:\s*(\d+)$/m;
+const STATE_TRACED_RE = /^State:\s+t\b/m;
 function parseRequest(line: string): WireRequest | undefined {
 	try {
 		const value = JSON.parse(line) as Partial<WireRequest>;
@@ -2015,7 +2035,7 @@ function parseRequest(line: string): WireRequest | undefined {
 			isSafeCount(value.pid, 1) &&
 			isSafeCount(value.tracer, 1) &&
 			(keys === 4 || (keys === 5 && (value.probe === 1 || value.probe === 2)))
-			? immutableSnapshot(value as WireRequest)
+			? Object.freeze(value as WireRequest)
 			: undefined;
 	} catch {
 		return undefined;
@@ -2032,7 +2052,7 @@ function heldBy({ pid, tracer }: WireRequest, observer: ChildProcess): string | 
 	if (!alive()) return undefined;
 	try {
 		const status = readFileSync(`/proc/${pid}/status`, "utf8");
-		return alive() && new RegExp(`^TracerPid:\\s*${tracer}$`, "m").test(status) && /^State:\s+t\b/m.test(status)
+		return alive() && Number(TRACER_PID_RE.exec(status)?.[1]) === tracer && STATE_TRACED_RE.test(status)
 			? status
 			: undefined;
 	} catch {

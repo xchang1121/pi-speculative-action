@@ -380,18 +380,16 @@ function contextKeys(semantic, outputEndpoints) {
 				valid = false;
 				return descriptor;
 			}
-			const copy = { ...descriptor, type: "byte-stream", flags: descriptor.flags & ~(3 | 0x8000 | 0o4000) };
-			delete copy.endpoint;
-			return copy;
+			const { endpoint: _endpoint, ...rest } = descriptor;
+			return { ...rest, type: "byte-stream", flags: descriptor.flags & ~(3 | 0x8000 | 0o4000) };
 		});
 		if (valid) {
 			semantic.descriptors = normalized;
 			byteStreamKey = JSON.stringify(semantic);
 			const bsStderr = normalized[2];
 			if (bsStderr && (bsStderr.type === "byte-stream" || (bsStderr.type === "device" && bsStderr.endpoint === "/dev/null"))) {
-				const silent = { ...bsStderr, type: "silent-stderr", flags: 0, alias: "silent-stderr" };
-				delete silent.endpoint;
-				normalized[2] = silent;
+				const { endpoint: _stderrEndpoint, ...stderrRest } = bsStderr;
+				normalized[2] = { ...stderrRest, type: "silent-stderr", flags: 0, alias: "silent-stderr" };
 				silentStderrKey = JSON.stringify(semantic);
 			}
 		}
