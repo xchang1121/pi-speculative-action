@@ -133,6 +133,23 @@ export async function replayChanges(
 			});
 			continue;
 		}
+		if (
+			(event.operation === "set_metadata" || event.operation === "replace_metadata") &&
+			event.before.kind === "file_metadata" &&
+			event.after.kind === "file_metadata"
+		) {
+			changes.push({
+				...address,
+				operation: event.operation,
+				contentDigest: event.before.contentDigest,
+				contentSize: event.before.size,
+				beforeMode: event.before.mode,
+				beforeModified: event.before.modified,
+				afterMode: event.after.mode,
+				afterModified: event.after.modified,
+			});
+			continue;
+		}
 		changes.push({
 			...address,
 			...projectFileMutation(event, (name) => route.toPhysical(name)!),

@@ -209,6 +209,13 @@ export type WorkspaceEffectState =
 			readonly mode: number;
 			readonly modified?: string;
 	  }
+	| {
+			readonly kind: "file_metadata";
+			readonly contentDigest: Sha256Digest;
+			readonly size: number;
+			readonly mode: number;
+			readonly modified?: string;
+	  }
 	| ({
 			readonly kind: "directory";
 	  } & WorkspaceDirectoryState)
@@ -1170,12 +1177,25 @@ function normalizeResult(result: ProcessResultRecord, prototype: ExecPrototype):
 			)
 				throw new Error("invalid file object anchor");
 			const predecessor = event.object?.before && anchor?.kind === "workspace" ? anchor.before : before;
-			if (
-				event.operation !== undefined &&
-				(event.operation !== "write_contents" ||
-					predecessor.kind !== "file" ||
-					after.kind !== "file" ||
-					(!event.object && predecessor.mode !== after.mode))
+			if (event.operation === "set_metadata" || event.operation === "replace_metadata") {
+				if (
+					event.object ||
+					event.aliases ||
+					event.afterAliases ||
+					before.kind !== "file_metadata" ||
+					after.kind !== "file_metadata" ||
+					before.contentDigest !== after.contentDigest ||
+					before.size !== after.size
+				)
+					throw new Error("invalid in-place file effect");
+			} else if (
+				before.kind === "file_metadata" ||
+				after.kind === "file_metadata" ||
+				(event.operation !== undefined &&
+					(event.operation !== "write_contents" ||
+						predecessor.kind !== "file" ||
+						after.kind !== "file" ||
+						(!event.object && predecessor.mode !== after.mode)))
 			)
 				throw new Error("invalid in-place file effect");
 			for (const [aliases, state] of [
@@ -1219,8 +1239,13 @@ function normalizeWorkspaceEffectState(
 		return { kind: "symlink", target: state.target, targetDigest: state.targetDigest };
 	}
 	if (!isSafeCount(state.mode, 0, 0o777)) throw new Error("invalid workspace effect mode");
-	if (state.kind === "file" && state.modified !== undefined && !/^(?:0|[1-9]\d{0,19})$/.test(state.modified))
+	if ((state.kind === "file" || state.kind === "file_metadata") && state.modified !== undefined && !/^(?:0|[1-9]\d{0,19})$/.test(state.modified))
 		throw new Error("invalid workspace effect time");
+	if (state.kind === "file_metadata") {
+		if (!isSha256Digest(state.contentDigest) || !isSafeCount(state.size))
+			throw new Error("invalid workspace metadata effect state");
+		return { ...state };
+	}
 	if (state.kind === "file") {
 		if (state.data && "chunks" in state.data) {
 			const data = parseContentManifest(state.data);

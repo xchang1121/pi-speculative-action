@@ -1,11 +1,11 @@
 import { createHash, randomUUID } from "node:crypto";
-import { closeSync, constants as fsConstants, fstatSync, lstatSync, openSync, type BigIntStats } from "node:fs";
+import { closeSync, constants as fsConstants, fstatSync, lstatSync, openSync, readFileSync, type BigIntStats } from "node:fs";
 import { access, lstat, mkdir, mkdtemp, open, readdir, readFile, realpath, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { speculativeConfig } from "./config-schema.ts";
-import { hashExecutableFile, invalidateSharedFilesystemReadView, mountState } from "./filesystem-evidence.ts";
+import { createCleanWorkspaceGate, hashExecutableFile, invalidateSharedFilesystemReadView, mountState } from "./filesystem-evidence.ts";
 import { CapabilityMemoizer, errorMessage, execHostFile, resolveHostExecutable, speculativeTempDir } from "./primitives.ts";
 import { LeaseScope, RuntimeLifecycleLane } from "./runtime-lifecycle.ts";
 
@@ -48,7 +48,7 @@ export interface ThinkfsObjectVersions {
 	changes(
 		since: bigint,
 		objects: readonly { readonly dev: bigint; readonly ino: bigint; readonly atime?: boolean }[],
-	): { readonly version: bigint; readonly objects: ReadonlySet<string>; readonly unstable: ReadonlySet<string> } | undefined;
+	): { readonly version: bigint; readonly objects: ReadonlySet<string>; readonly unstable?: ReadonlySet<string> } | undefined;
 }
 
 export type ThinkfsBranchDelta =
@@ -63,6 +63,7 @@ export interface ThinkfsDeltaBatch {
 
 export interface ThinkfsDeltaTracker {
 	poll(baselineIndex?: ThinkfsJournalBaselineIndex, versions?: ThinkfsObjectVersions): Promise<ThinkfsDeltaBatch>;
+	isClean(versions?: ThinkfsObjectVersions): boolean;
 }
 
 export interface ThinkfsMount {
@@ -287,6 +288,20 @@ export function createThinkfsBranchDeltaTracker(input: {
 	let lastVersion: bigint | undefined;
 	let fallbackOnly = false;
 	let lastFullStamp: string | undefined;
+	const cleanGate = createCleanWorkspaceGate(dataDir, {
+		path: journalPath,
+		verifyInitial: (jStat) => {
+			const jSize = Number(jStat.size);
+			if (!Number.isSafeInteger(jSize) || jSize <= 0 || jSize > 4096) return "dirty";
+			const buf = readFileSync(journalPath);
+			if (buf.length !== jSize) return "retry";
+			const nl1 = buf.indexOf(0x0a);
+			if (nl1 < 0 || buf.subarray(0, nl1).toString("ascii") !== THINKFS_JOURNAL_HEADER) return "dirty";
+			const nl2 = buf.indexOf(0x0a, nl1 + 1);
+			const nl3 = nl2 >= 0 ? buf.indexOf(0x0a, nl2 + 1) : -1;
+			return nl3 < 0 || nl3 + 1 !== buf.length ? "dirty" : "ok";
+		},
+	});
 	const inoToPaths = new Map<number, Set<string>>();
 	const knownDirs = new Set<number>();
 	const materialized = new Map<number, TrackedDataInode>();
@@ -337,6 +352,7 @@ export function createThinkfsBranchDeltaTracker(input: {
 		return {
 			delta: { kind: "full", changes },
 			commit: () => {
+				if (changes.length > 0) cleanGate.markDirty();
 				if (mode === "permanent") {
 					clearIncremental();
 					fallbackOnly = true;
@@ -664,6 +680,7 @@ export function createThinkfsBranchDeltaTracker(input: {
 			const verifyQuiescent = (inos: Iterable<number>): bigint | undefined => {
 				if (!versions || snapVersion === undefined) return undefined;
 				const query: { readonly dev: bigint; readonly ino: bigint; readonly atime: boolean }[] = [
+					{ dev: jStat.dev, ino: jStat.ino, atime: false },
 					{ dev: nextDataDirObj.dev, ino: nextDataDirObj.ino, atime: false },
 				];
 				for (const tfsIno of inos) {
@@ -671,7 +688,7 @@ export function createThinkfsBranchDeltaTracker(input: {
 					if (item) query.push({ dev: item.dev, ino: item.ino, atime: false });
 				}
 				const verified = versions.changes(snapVersion, query);
-				return verified && verified.objects.size === 0 && verified.unstable.size === 0 ? verified.version : undefined;
+				return verified && verified.objects.size === 0 && !verified.unstable?.size ? verified.version : undefined;
 			};
 			if (kernelChangedObjects !== undefined) {
 				if (kernelUnstableObjects!.size === 0 && newlyMaterialized.size === 0) {
@@ -712,6 +729,11 @@ export function createThinkfsBranchDeltaTracker(input: {
 				dataDirObj = nextDataDirObj;
 				lastVersion = nextLastVersion;
 				lastFullStamp = undefined;
+				if (deltaPaths.size > 0 || hasDeletions || materialized.size > 0) {
+					cleanGate.markDirty();
+				} else if (nextJournalIno !== undefined) {
+					cleanGate.seed(dStat, { dev: jStat.dev, ino: jStat.ino, size: BigInt(nextJournalOffset) }, nextLastVersion, Date.now());
+				}
 			};
 
 			if (deltaPaths.size === 0 && !hasDeletions) {
@@ -722,6 +744,7 @@ export function createThinkfsBranchDeltaTracker(input: {
 			}
 			return { delta: { kind: "delta", paths: [...deltaPaths], hasDeletions }, commit };
 		},
+		isClean: (versions?: ThinkfsObjectVersions): boolean => cleanGate.isClean(versions),
 	};
 }
 

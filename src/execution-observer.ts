@@ -1320,6 +1320,14 @@ export interface TracedWrite {
 	readonly followFinal?: readonly boolean[];
 	/** Directory-entry naming mutation kind (`symlink*`, `rename*`, `link*`). */
 	readonly naming?: "symlink" | "rename" | "link";
+	/** True when this syscall can unlink, rename, replace, or create a directory entry. */
+	readonly replacesEntry?: true;
+	/** True when this syscall only mutates inode metadata in place (`utime*`, `chmod*`, `chown*`). */
+	readonly metadataOnly?: true;
+	/** Kernel-resolved canonical paths (`PI_OPEN_FILE`) for writable opens. */
+	readonly resolvedPaths?: readonly string[];
+	/** True when a non-metadata write lacked a proven canonical path. */
+	readonly unprovenContentPath?: true;
 	readonly at: number;
 	/** Syscall return wall-clock ms (upper bound of when a non-open write could take effect). */
 	readonly endAt?: number;
@@ -1404,6 +1412,27 @@ const TRAILING_SLASH_FOLLOW_CALLS = new Set([
 	"fchmodat2",
 	"utimensat",
 ]);
+const ENTRY_REPLACING_CALLS = new Set([
+	"unlink", "unlinkat", "rmdir", "rename", "renameat", "renameat2",
+	"link", "linkat", "symlink", "symlinkat", "mknod", "mknodat", "mkdir", "mkdirat",
+]);
+const PURE_METADATA_CALLS = new Set([
+	"utime", "utimes", "futimesat", "utimensat",
+	"chmod", "fchmod", "fchmodat", "fchmodat2",
+	"chown", "lchown", "fchown", "fchownat",
+]);
+function isEmptyPathStat(record: BinaryRecord): boolean {
+	return (
+		(record.name === "statx" || record.name === "newfstatat") &&
+		record.result === 0 &&
+		record.pathErrors === 1 &&
+		!record.operands[0] &&
+		((record.args[record.name === "statx" ? 2 : 3] ?? 0n) & 0x1000n) !== 0n &&
+		Boolean(record.descriptorPath) &&
+		Boolean(record.anchors[0]) &&
+		record.resolved.length === 0
+	);
+}
 function namingKind(name: string): "symlink" | "rename" | "link" | undefined {
 	if (name === "symlink" || name === "symlinkat") return "symlink";
 	if (name === "rename" || name === "renameat" || name === "renameat2") return "rename";
@@ -1411,7 +1440,7 @@ function namingKind(name: string): "symlink" | "rename" | "link" | undefined {
 	return undefined;
 }
 function openFlagsOf({ name, args }: BinaryRecord) {
-	return name === "open" ? Number(args[1] ?? 0n) : name === "openat" ? Number(args[2] ?? 0n) : 0;
+	return name === "open" ? Number(args[1] ?? 0n) : name === "openat" || name === "openat2" ? Number(args[2] ?? 0n) : 0;
 }
 function temporaryFile(file?: FileIdentity) {
 	return file && (file.mode & fsFlags.S_IFMT) === fsFlags.S_IFREG && (file.flags & LINUX_O_TMPFILE) === LINUX_O_TMPFILE;
@@ -1632,12 +1661,24 @@ function createLiveProbeState(overlayAncestors = false, trackLive = true) {
 			const writePaths = record.paths?.length ? record.paths : undefined;
 			const followFlags = writePaths?.map((_, slot) => operandFollowsFinal(record, slot));
 			const naming = namingKind(record.name);
+			const replacesEntry = ENTRY_REPLACING_CALLS.has(record.name);
+			const metadataOnly = !replacesEntry && PURE_METADATA_CALLS.has(record.name);
+			const openWrite = isOpen(record.name);
+			const opensRegular = openWrite && (!record.file || (record.file.mode & 0xf000) === 0x8000);
+			const resolvedPaths = !metadataOnly && openWrite
+				? [...new Set(record.resolved.map((r) => r.path).filter((p): p is string => Boolean(p && filePath(p))))]
+				: undefined;
+			const unprovenContentPath = !metadataOnly && (!writePaths?.length || (opensRegular && !resolvedPaths?.length));
 			const tracedWrite: TracedWrite = {
 				at: record.at,
 				endAt: Math.max(record.at, record.endAt ?? record.at),
 				pid: record.pid,
-				opened: isOpen(record.name) || record.name === "mmap",
+				opened: openWrite || record.name === "mmap",
 				...(naming ? { naming } : {}),
+				...(replacesEntry ? { replacesEntry: true as const } : {}),
+				...(metadataOnly ? { metadataOnly: true as const } : {}),
+				...(resolvedPaths?.length ? { resolvedPaths } : {}),
+				...(unprovenContentPath ? { unprovenContentPath: true as const } : {}),
 				...(writePaths ? { paths: writePaths } : {}),
 				...(followFlags?.some((follow) => !follow) ? { followFinal: followFlags } : {}),
 				...(trackLive && writePaths && !ephemeralOk ? { irrevocable: true as const } : {}),
@@ -1960,7 +2001,12 @@ export function traceTail(
 		}
 		const tracedWrite = live.stepWriteOrAccess(record, targetStarted);
 		if (tracedWrite) record.tracedWrite = tracedWrite;
-		if (record.unsupported || record.incomplete || (ok && (fileIoctl(record) || unsafeCalls.has(record.name)))) {
+		if (
+			record.unsupported ||
+			record.incomplete ||
+			(record.pathErrors && !isEmptyPathStat(record)) ||
+			(ok && (fileIoctl(record) || unsafeCalls.has(record.name)))
+		) {
 			unsafe = true;
 			record.unsafeRecord = true;
 		}
@@ -2612,16 +2658,7 @@ export async function observeExecution(
 			unsupported(record.unsupported.name ?? "unresolved_syscall_reference");
 			continue;
 		}
-		const emptyPathStat =
-			(name === "statx" || name === "newfstatat") &&
-			result === 0 &&
-			record.pathErrors === 1 &&
-			!record.operands[0] &&
-			((args[name === "statx" ? 2 : 3] ?? 0n) & 0x1000n) !== 0n &&
-			Boolean(record.descriptorPath) &&
-			Boolean(record.anchors[0]) &&
-			record.resolved.length === 0;
-		if (record.pathErrors && !emptyPathStat)
+		if (record.pathErrors && !isEmptyPathStat(record))
 			incomplete.add("unreadable_path:" + name);
 		if (record.incomplete || (record.pending && !record.exec)) {
 			incomplete.add(record.incomplete ?? "unfinished:" + name);

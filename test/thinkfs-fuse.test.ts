@@ -411,4 +411,81 @@ describe("ThinkFS FUSE + identity-blocks fallback driver", () => {
 		expect(p5.delta).toEqual({ kind: "delta", paths: ["c.txt"], hasDeletions: false });
 		p5.commit();
 	});
+
+	it("consumes version tracking in isClean and fails closed on changed, unstable, or discontinuous versions", async () => {
+		const root = await mkdtemp(path.join(os.tmpdir(), "pi-thinkfs-clean-"));
+		const dataDir = path.join(root, "data");
+		const journalPath = path.join(root, "journal");
+		await mkdir(dataDir);
+		await using _rm = onExit(async () => rm(root, { recursive: true, force: true }));
+		const header = Buffer.from("thinkfs-shared-4\nmeta\nheader\n", "ascii");
+		await writeFile(journalPath, header);
+
+		let ver: bigint | undefined = 10n;
+		const changeCalls: bigint[] = [];
+		let mode: "clean" | "changed" | "unstable" | "discontinuity" = "clean";
+		const versions: ThinkfsObjectVersions = {
+			version: () => ver,
+			changes: (since, objects) => {
+				changeCalls.push(since);
+				if (mode === "discontinuity") return undefined;
+				ver = (ver ?? 0n) + 1n;
+				return {
+					version: ver,
+					objects: mode === "changed" ? new Set(objects.map((o) => `${o.dev}:${o.ino}`)) : new Set(),
+					unstable: mode === "unstable" ? new Set(objects.map((o) => `${o.dev}:${o.ino}`)) : new Set(),
+				};
+			},
+		};
+		const makeTracker = () =>
+			createThinkfsBranchDeltaTracker({
+				journalPath,
+				dataDir,
+				loadHostInodes: async () => new BigUint64Array([]),
+				cliDiff: async () => [],
+			});
+
+		// 1. Fallback path fails closed when versions report unstable, discontinuity, version()===undefined, or changed.
+		const probeTracker = makeTracker();
+		mode = "unstable";
+		expect(probeTracker.isClean(versions)).toBe(false);
+		mode = "discontinuity";
+		expect(probeTracker.isClean(versions)).toBe(false);
+		ver = undefined;
+		mode = "clean";
+		expect(probeTracker.isClean(versions)).toBe(false);
+		// Recovers cleanly once version tracking becomes stable again (unstable/discontinuity did not latch dirty).
+		ver = 10n;
+		expect(probeTracker.isClean(versions)).toBe(true);
+		// Fallback reporting changed on fresh tracker fails closed AND latches dirty permanently.
+		const dirtyFallbackTracker = makeTracker();
+		mode = "changed";
+		expect(dirtyFallbackTracker.isClean(versions)).toBe(false);
+		mode = "clean";
+		expect(dirtyFallbackTracker.isClean(versions)).toBe(false);
+
+		// 2. Fast path advances purely through eBPF versions after poll commit and latches dirty on mutation.
+		const tracker = makeTracker();
+		const init = await tracker.poll({ byHostIno: new Map() }, versions);
+		expect(init.delta).toEqual({ kind: "full", changes: [] });
+		init.commit();
+		changeCalls.length = 0;
+
+		expect(tracker.isClean(versions)).toBe(true);
+		expect(tracker.isClean(versions)).toBe(true);
+		expect(changeCalls.length).toBe(2);
+		expect(changeCalls[1]).toBe(changeCalls[0]! + 1n);
+
+		mode = "unstable";
+		expect(tracker.isClean(versions)).toBe(false);
+		mode = "clean";
+		expect(tracker.isClean(versions)).toBe(true);
+
+		mode = "changed";
+		expect(tracker.isClean(versions)).toBe(false);
+		const callsAfterDirty = changeCalls.length;
+		mode = "clean";
+		expect(tracker.isClean(versions)).toBe(false);
+		expect(changeCalls.length).toBe(callsAfterDirty);
+	});
 });

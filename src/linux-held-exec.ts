@@ -682,23 +682,35 @@ export function bindExecutionDomainProof(
 	const resolveMissingPrefix = (
 		target: string,
 		lookedUp: ReadonlyMap<string, unknown>,
-		missingResolved: Map<string, string>,
+		missingResolved: Map<string, { readonly existingPrefix: string; readonly firstMissing: string }>,
+		statLookup?: (target: string) => BigIntStats | undefined,
 	): { existingPrefix: string; firstMissing: string } => {
 		let firstMissing = target, dir = path.dirname(target);
 		const walkedMissing: string[] = [];
 		for (;;) {
 			if (lookedUp.has(dir)) break;
 			const cached = missingResolved.get(dir);
-			if (cached !== undefined) { dir = cached; break; }
-			try { lstatSync(dir); break; } catch (error) {
+			if (cached !== undefined) { dir = cached.existingPrefix; firstMissing = cached.firstMissing; break; }
+			try {
+				const st = statLookup ? statLookup(dir) : lstatSync(dir, { bigint: true, throwIfNoEntry: false });
+				if (st) {
+					if (!st.isDirectory()) firstMissing = target;
+					break;
+				}
+				if (dir === path.dirname(dir)) break;
+				walkedMissing.push(dir);
+				firstMissing = dir;
+				dir = path.dirname(dir);
+			} catch (error) {
 				const code = (error as NodeJS.ErrnoException).code ?? "";
 				if (!["ENOENT", "ENOTDIR"].includes(code) || dir === path.dirname(dir)) throw error;
 				if (code === "ENOENT") { walkedMissing.push(dir); firstMissing = dir; }
 				dir = path.dirname(dir);
 			}
 		}
-		for (const missingDir of walkedMissing) missingResolved.set(missingDir, dir);
-		return { existingPrefix: dir, firstMissing };
+		const resolved = { existingPrefix: dir, firstMissing };
+		for (const missingDir of walkedMissing) missingResolved.set(missingDir, resolved);
+		return resolved;
 	};
 	const isMissingNow = (target: string): boolean => {
 		try {
@@ -832,7 +844,7 @@ export function bindExecutionDomainProof(
 				return bind(customSince, initReason, false);
 			},
 			createTracker(trackSince: bigint | undefined = since) {
-				const missingResolved = new Map<string, string>();
+				const missingResolved = new Map<string, { readonly existingPrefix: string; readonly firstMissing: string }>();
 				const lookedUp = new Map<string, true>();
 				const tracked = new Map<string, { names?: Set<string>; bindingTarget?: string; entryTarget?: string; readTarget?: string; statKeys?: Set<string> }>();
 				const dirty = new Set<string>();
@@ -925,6 +937,7 @@ export function bindExecutionDomainProof(
 				sealOptions?: {
 					readonly trustCapturedChains?: boolean;
 					readonly onCompiled?: (compiled: CompiledSealPlan) => void;
+					readonly statLookup?: (target: string) => BigIntStats | undefined;
 				},
 			): () => boolean {
 				const objects = new Map<
@@ -934,7 +947,7 @@ export function bindExecutionDomainProof(
 				const bindingSet = createBindingSet();
 				const lookedUp = new Map<
 					string,
-					{ dev: bigint; ino: bigint; isSymlink: boolean; isDirectory: boolean; hasSymlink: boolean }
+					{ dev: bigint; ino: bigint; isSymlink: boolean; isDirectory: boolean; hasSymlink: boolean; blocks?: bigint; blksize?: bigint }
 				>();
 				let supported = since !== undefined;
 				const fail = (message: string): false => {
@@ -981,31 +994,39 @@ export function bindExecutionDomainProof(
 					strength: DependencyContinuityStrength,
 					admitLeaf: boolean,
 					label = target,
+					reqBlocks = false,
+					reqBlksize = false,
 				): boolean => {
 					let first = true;
-					const visited: Array<{ path: string; dev: bigint; ino: bigint; isSymlink: boolean; isDirectory: boolean }> = [];
+					const visited: Array<{ path: string; dev: bigint; ino: bigint; isSymlink: boolean; isDirectory: boolean; blocks?: bigint; blksize?: bigint }> = [];
 					let ancestorHasSymlink = false;
-					const recordTarget = (dev: bigint, ino: bigint) => {
+					const recordTarget = (dev: bigint, ino: bigint, node?: CapturedBindingNode) => {
 						bindingSet.addChainNode(dev, ino, first, strength, label, target);
-						if (first && admitLeaf) admitObject(dev, ino, target);
+						if (first && admitLeaf) admitObject(dev, ino, target, reqBlocks, reqBlksize, node);
 					};
 					for (;;) {
 						const previous = lookedUp.get(target);
 						if (previous) {
-							recordTarget(previous.dev, previous.ino);
+							recordTarget(previous.dev, previous.ino, previous);
 							ancestorHasSymlink = previous.hasSymlink;
 							break;
 						}
 						try {
-							const info = lstatSync(target, { bigint: true });
-							recordTarget(info.dev, info.ino);
-							visited.push({
-								path: target,
-								dev: info.dev,
-								ino: info.ino,
-								isSymlink: info.isSymbolicLink(),
-								isDirectory: info.isDirectory(),
-							});
+							const info = sealOptions?.statLookup ? sealOptions.statLookup(target) : lstatSync(target, { bigint: true });
+							if (!info) {
+								ancestorHasSymlink = true;
+							} else {
+								recordTarget(info.dev, info.ino, info);
+								visited.push({
+									path: target,
+									dev: info.dev,
+									ino: info.ino,
+									isSymlink: info.isSymbolicLink(),
+									isDirectory: info.isDirectory(),
+									blocks: info.blocks,
+									blksize: info.blksize,
+								});
+							}
 						} catch (error) {
 							if (!["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
 							ancestorHasSymlink = true;
@@ -1025,6 +1046,8 @@ export function bindExecutionDomainProof(
 							isSymlink: item.isSymlink,
 							isDirectory: item.isDirectory,
 							hasSymlink,
+							blocks: item.blocks,
+							blksize: item.blksize,
 						});
 					}
 					return hasSymlink;
@@ -1103,7 +1126,7 @@ export function bindExecutionDomainProof(
 				};
 				const locks: Array<{ readonly path: string; readonly exclusive: boolean }> = [];
 				const freePorts: number[] = [];
-				const missingResolved = new Map<string, string>();
+				const missingResolved = new Map<string, { readonly existingPrefix: string; readonly firstMissing: string }>();
 				const checkedNames = new Set<string>();
 				const ephemeralCheckedNames = new Set<string>();
 				const checkedPrefixes = new Map<string, { proof: CapturedPathProof; strength: DependencyContinuityStrength; admit: boolean }>();
@@ -1111,7 +1134,13 @@ export function bindExecutionDomainProof(
 				const ensureMissingChecked = (firstMissing: string, ephemeral: boolean): boolean => {
 					if (ephemeral) ephemeralCheckedNames.add(firstMissing);
 					if (checkedNames.has(firstMissing)) return true;
-					if (!isMissingNow(firstMissing)) return fail(`input_changed:seal_chain:absence_present:${firstMissing}`);
+					let missingNow = false;
+					if (sealOptions?.statLookup) {
+						try { missingNow = sealOptions.statLookup(firstMissing) === undefined; } catch { missingNow = false; }
+					} else {
+						missingNow = isMissingNow(firstMissing);
+					}
+					if (!missingNow) return fail(`input_changed:seal_chain:absence_present:${firstMissing}`);
 					checkedNames.add(firstMissing);
 					return true;
 				};
@@ -1168,15 +1197,15 @@ export function bindExecutionDomainProof(
 									fail(`missing_validation_proof:${target}`);
 									continue;
 								}
-								const { firstMissing, existingPrefix } = resolveMissingPrefix(target, lookedUp, missingResolved);
+								const { firstMissing, existingPrefix } = resolveMissingPrefix(target, lookedUp, missingResolved, sealOptions?.statLookup);
 								target = existingPrefix;
 								if (ephemeralAbsence) ephemeralCheckedNames.add(firstMissing);
 								const entryName = admitLeaf && strength !== "binding" ? directMissingEntryName(target, firstMissing) : undefined;
 								if (entryName) {
-									if (!ensureMissingChecked(firstMissing, false)) continue;
 									const mayHaveSymlink = observe(target, "binding", true, `absence(${logical})->${target}`);
 									const dirInfo = lookedUp.get(target);
 									if (dirInfo && !mayHaveSymlink && dirInfo.isDirectory) {
+										if (!ensureMissingChecked(firstMissing, false)) continue;
 										bindingSet.addEntry(dirInfo.dev, dirInfo.ino, entryName, `absence(${logical})->${firstMissing}`);
 										continue;
 									}
@@ -1221,10 +1250,10 @@ export function bindExecutionDomainProof(
 								observedMasks.set(target, prevMask | obsMask);
 								continue;
 							}
-							const mayHaveSymlink = observe(target, strength, admitLeaf, targetLabel);
+							const hasObjProof = objProof?.kind === "object";
+							const mayHaveSymlink = observe(target, strength, admitLeaf, targetLabel, !hasObjProof && reqBlocks, !hasObjProof && reqBlksize);
 							const needsResolve = noFollowLeaf ? Boolean(lookedUp.get(path.dirname(target))?.hasSymlink) : mayHaveSymlink;
 							let symlinkResolved = true;
-							const hasObjProof = objProof?.kind === "object";
 							if (hasObjProof) {
 								verifyCapturedProof(target, objProof, strength, admitLeaf, targetLabel, target);
 								if (admitLeaf && (reqBlocks || reqBlksize)) {
@@ -1245,7 +1274,7 @@ export function bindExecutionDomainProof(
 								try {
 									const resolved = resolveEndpointPath(target, noFollowLeaf);
 									if (resolved !== target) {
-										observe(resolved, strength, admitLeaf, targetLabel);
+										observe(resolved, strength, admitLeaf, targetLabel, !hasObjProof && reqBlocks, !hasObjProof && reqBlksize);
 										if (!hasObjProof) {
 											const resolvedProof = capturedProofs?.get(resolved);
 											if (resolvedProof?.kind === "object")

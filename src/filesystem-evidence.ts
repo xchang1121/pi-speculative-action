@@ -6,6 +6,7 @@ import {
 	lstatSync,
 	openSync,
 	read,
+	readdirSync,
 	readFileSync,
 	readSync,
 	readlinkSync,
@@ -470,7 +471,7 @@ export class FilesystemReadView {
 	private readonly borrowed: boolean;
 	private readonly baseline?: BaselineFilesystemSource;
 	private readonly baselineRoot?: string;
-	private readonly baselineCleanAtOpen: boolean;
+	private baselineState: "unused" | "clean" | "dirty" = "unused";
 	private constructor(
 		descriptor: number | "ambient" | "baseline",
 		mounts: string,
@@ -484,7 +485,6 @@ export class FilesystemReadView {
 		this.borrowed = borrowed;
 		this.baseline = baseline;
 		this.baselineRoot = baseline ? path.resolve(baseline.root) : undefined;
-		this.baselineCleanAtOpen = baseline ? baseline.isClean() : false;
 	}
 	/** Unified read view backed by a clean frozen/live workspace baseline with projected live fallback. */
 	static fromBaseline(source: BaselineFilesystemSource): FilesystemReadView {
@@ -543,11 +543,15 @@ export class FilesystemReadView {
 	private resolveBaseline(target: string, follow: boolean): BaselineWalkResult {
 		this.assertOpen();
 		const spec = this.baseline!;
-		if (!this.baselineCleanAtOpen) return { kind: "delegate" };
+		if (this.baselineState === "dirty") return { kind: "delegate" };
 		const raw = path.isAbsolute(target) ? target : `${process.cwd()}/${target}`;
 		if (raw.includes("\0")) throw new Error("invalid filesystem pathname");
 		const rootNorm = this.baselineRoot!;
 		if (!this.inBaselineRoot(raw)) return { kind: "delegate" };
+		const ensureClean = (): boolean => {
+			if (this.baselineState === "unused") this.baselineState = spec.isClean() ? "clean" : "dirty";
+			return this.baselineState === "clean";
+		};
 		const cursor = new PosixPathCursor<undefined>(raw.length === rootNorm.length ? "" : raw.slice(rootNorm.length + 1), rootNorm);
 		if (raw.length > 1 && (raw.endsWith("/") || raw.endsWith("/.") || raw.endsWith("/.."))) cursor.requireDir = true;
 		const maxDepth = speculativeConfig().filesystem.maxSymlinkDepth;
@@ -558,6 +562,7 @@ export class FilesystemReadView {
 			if (segment === undefined) break;
 			if (segment === "..") { cursor.ascend(); if (!this.inBaselineRoot(cursor.current)) return { kind: "delegate" }; continue; }
 			if (isBaselineExcludedSegment(segment, spec.excludes)) return { kind: "delegate" };
+			if (!ensureClean()) return { kind: "delegate" };
 			const next = cursor.current === "/" ? `/${segment}` : `${cursor.current}/${segment}`, rel = next.slice(rootNorm.length + 1);
 			const st = spec.statRel(rel);
 			if (!st) return { kind: "enoent" };
@@ -573,6 +578,7 @@ export class FilesystemReadView {
 			cursor.enter(next, undefined);
 		}
 		if (!this.inBaselineRoot(cursor.current)) return { kind: "delegate" };
+		if (!ensureClean()) return { kind: "delegate" };
 		const rel = cursor.current === rootNorm ? "" : cursor.current.slice(rootNorm.length + 1);
 		return finish(cursor.current, rel, spec.statRel(rel));
 	}
@@ -630,7 +636,7 @@ export class FilesystemReadView {
 		target: string,
 		follow: boolean,
 		needStat: boolean,
-		ignoreError?: "enoent" | "missing",
+		ignoreEnoent = false,
 	): { readonly stat?: BigIntStats; readonly resolved?: string; readonly missing?: true } | undefined {
 		const absolute = this.resolveNativeTarget(target);
 		const pathBytes = Buffer.byteLength(absolute);
@@ -646,10 +652,7 @@ export class FilesystemReadView {
 		const rlen = this.reader!(-18, nativeIoBuffer);
 		if (!Number.isInteger(rlen)) throw new Error("native filesystem stat unavailable");
 		if (rlen < 0) {
-			if (ignoreError) {
-				const code = getSystemErrorName(rlen);
-				if (code === "ENOENT" || (ignoreError === "missing" && code === "ENOTDIR")) return { missing: true };
-			}
+			if (ignoreEnoent && getSystemErrorName(rlen) === "ENOENT") return { missing: true };
 			throw filesystemReadError(`filesystem open failed: ${target} (flags=${flags})`, rlen);
 		}
 		const resolved = nativeIoBuffer.toString("utf8", NATIVE_PATH_OFFSET, NATIVE_PATH_OFFSET + rlen);
@@ -703,15 +706,8 @@ export class FilesystemReadView {
 			try { return { stat: (follow ? statSync : lstatSync)(target, { bigint: true }) }; }
 			catch (error) { if ((error as NodeJS.ErrnoException | undefined)?.code === "ENOENT") return {}; throw error; }
 		}
-		const fast = this.fastStatOrPath(target, follow, true, "enoent");
+		const fast = this.fastStatOrPath(target, follow, true, true);
 		return fast ? (fast.missing ? {} : { stat: fast.stat! }) : undefined;
-	}
-	realpathOrSelfSync(target: string): string | undefined {
-		if (this.baseline)
-			return this.walkBaseline(target, true, ({ resolvedPath }) => resolvedPath, () => this.baseline!.fallback.realpathOrSelfSync(target), () => target);
-		if (this.ambient) return undefined;
-		const fast = this.fastStatOrPath(target, true, false, "missing");
-		return fast ? (fast.missing ? target : fast.resolved!) : undefined;
 	}
 	readlinkSync(target: string): string | undefined {
 		if (this.baseline) {
@@ -878,7 +874,7 @@ export class FilesystemReadView {
 	async verify(targets?: Iterable<string>, includeDescendants = targets !== undefined): Promise<void> {
 		if (this.baseline) {
 			if (this.descriptor === "closed") throw new Error("read-only filesystem view is closed");
-			if (this.baselineCleanAtOpen && !this.baseline.isClean())
+			if (this.baselineState === "clean" && !this.baseline.isClean())
 				throw new FilesystemCaptureChangedError("workspace_baseline_changed_during_capture");
 			await this.baseline.fallback.verify(targets, includeDescendants);
 			return;
@@ -1290,13 +1286,6 @@ const fileDigests = new Map<
 		readonly takenAtMs: number;
 	}
 >();
-const directoryNames = new Map<
-	string,
-	{
-		readonly names: readonly string[];
-		readonly takenAtMs: number;
-	}
->();
 const directoryEntries = new Map<
 	string,
 	{
@@ -1325,18 +1314,6 @@ export const fileIdentity = (stat: BigIntStats) =>
 export const identifiesFileObject = (version: string | undefined, stat: BigIntStats) =>
 	version?.startsWith(fileObjectKey(stat) + ":") === true;
 const filesystemTypes = new Map<bigint, bigint>();
-/** A settled directory listing standing for re-reading this directory, by its kernel identity. */
-export function cachedDirectoryNames(stat: BigIntStats, realPath: string): readonly string[] | undefined {
-	if (stat instanceof NativeBigIntStats && stat.unsettledFrozen) return undefined;
-	const cached = stat.isDirectory() ? directoryNames.get(fileIdentity(stat)) : undefined;
-	return cached && settledFilesystemStat(stat, cached.takenAtMs, realPath) ? cached.names : undefined;
-}
-export function rememberDirectoryNames(stat: BigIntStats, names: readonly string[], takenAtMs: number): void {
-	if (!stat.isDirectory()) return;
-	directoryNames.set(fileIdentity(stat), { names, takenAtMs });
-	if (directoryNames.size > speculativeConfig().filesystem.maxDigestEntries)
-		directoryNames.delete(directoryNames.keys().next().value!);
-}
 /** A capture standing for re-reading this file, by its identity. */
 export function cachedCapture(stat: BigIntStats, realPath: string): StableFilesystemCapture | undefined {
 	if (stat instanceof NativeBigIntStats && stat.unsettledFrozen) return undefined;
@@ -1410,7 +1387,6 @@ export function rememberCapture(
 export async function hashExecutableFile(target: string, signal?: AbortSignal): Promise<`sha256:${string}`> {
 	return `sha256:${(await captureFileDigest(target, Infinity, signal, false)).hash}`;
 }
-const inFlightDigests = new Map<string, Promise<StableFilesystemCapture>>();
 /** A dependency's content digest: an unchanged file validates by its identity (a runtime's image and libraries on every reuse). */
 export async function captureFileDigest(
 	target: string,
@@ -1426,46 +1402,7 @@ export async function captureFileDigest(
 	const cached = Number(stat.size) <= maxBytes ? cachedCapture(stat, target) : undefined;
 	signal?.throwIfAborted();
 	if (cached) return cached.stat === stat ? cached : { ...cached, stat, realPath: target };
-	const takenAtMs = Date.now();
-	let captured: StableFilesystemCapture;
-	if (
-		stat.isFile() &&
-		stat.nlink > 0n &&
-		Number(stat.size) <= maxBytes &&
-		!(stat instanceof NativeBigIntStats && stat.unsettledFrozen) &&
-		settledFilesystemStat(stat, takenAtMs, target)
-	) {
-		const coalesceKey = `${verifyPath ? `${path.resolve(target)}\0` : ""}${fileIdentity(stat)}`;
-		let shared = inFlightDigests.get(coalesceKey);
-		if (!shared) {
-			shared = captureStableFile(target, maxBytes, false, { stat, verifyPath, view }).finally(() => {
-				if (inFlightDigests.get(coalesceKey) === shared) inFlightDigests.delete(coalesceKey);
-			});
-			inFlightDigests.set(coalesceKey, shared);
-		}
-		if (signal) {
-			shared.catch(() => undefined);
-			let onAbort: (() => void) | undefined;
-			try {
-				captured = await Promise.race([
-					shared,
-					new Promise<never>((_resolve, reject) => {
-						onAbort = () => reject(signal.reason ?? new Error("aborted"));
-						if (signal.aborted) onAbort();
-						else signal.addEventListener("abort", onAbort, { once: true });
-					}),
-				]);
-			} finally {
-				if (onAbort) signal.removeEventListener("abort", onAbort);
-			}
-		} else {
-			captured = await shared;
-		}
-		if (captured.stat !== stat) captured = { ...captured, stat, realPath: target };
-	} else {
-		captured = await captureStableFile(target, maxBytes, false, { stat, verifyPath, view }, signal);
-	}
-	return captured;
+	return captureStableFile(target, maxBytes, false, { stat, verifyPath, view }, signal);
 }
 function directoryImage(
 	content: Buffer,
@@ -1991,4 +1928,96 @@ export async function writeJsonFile(
 	} finally {
 		await fs.rm(temporary, { force: true }).catch(() => undefined);
 	}
+}
+export interface CleanWorkspaceVersionSource {
+	version(): bigint | undefined;
+	changes(
+		since: bigint,
+		objects: readonly { readonly dev: bigint; readonly ino: bigint; readonly atime?: boolean }[],
+	): { readonly version: bigint; readonly objects: ReadonlySet<string>; readonly unstable?: ReadonlySet<string> } | undefined;
+}
+/** Shared clean-state gate for ThinkFS (`data` + `journal`) and OverlayFS (`upper`) backed by eBPF versions and settled dir stats. */
+export function createCleanWorkspaceGate(
+	emptyDir: string,
+	extra?: { readonly path: string; readonly verifyInitial: (stat: BigIntStats) => "ok" | "dirty" | "retry" },
+) {
+	let dirty = false;
+	let dirState: { readonly dev: bigint; readonly ino: bigint; readonly mtimeNs: bigint; readonly ctimeNs: bigint; settled: boolean } | undefined;
+	let extraState: { readonly dev: bigint; readonly ino: bigint; readonly size: bigint } | undefined;
+	let cleanVersion: bigint | undefined;
+	const watched = (d: { readonly dev: bigint; readonly ino: bigint }, e?: { readonly dev: bigint; readonly ino: bigint }) => [
+		...(e ? [{ dev: e.dev, ino: e.ino, atime: false }] : []),
+		{ dev: d.dev, ino: d.ino, atime: false },
+	];
+	return {
+		markDirty(): void { dirty = true; cleanVersion = undefined; },
+		seed(
+			dStat: BigIntStats,
+			eStat: { readonly dev: bigint; readonly ino: bigint; readonly size: bigint } | undefined,
+			version: bigint | undefined,
+			checkedAtMs: number,
+		): void {
+			if (dirty) return;
+			dirState = { dev: dStat.dev, ino: dStat.ino, mtimeNs: dStat.mtimeNs, ctimeNs: dStat.ctimeNs, settled: settledFilesystemStat(dStat, checkedAtMs, emptyDir) };
+			if (eStat) extraState = eStat;
+			cleanVersion = version;
+		},
+		isClean(versions?: CleanWorkspaceVersionSource): boolean {
+			if (dirty) return false;
+			if (dirState && (!extra || extraState) && versions && cleanVersion !== undefined) {
+				const ch = versions.changes(cleanVersion, watched(dirState, extraState));
+				if (ch && ch.objects.size === 0 && !ch.unstable?.size) { cleanVersion = ch.version; return true; }
+				if (ch && ch.objects.size > 0) { dirty = true; cleanVersion = undefined; return false; }
+				cleanVersion = undefined;
+			}
+			try {
+				const verBefore = versions?.version(), checkedAtMs = Date.now();
+				if (versions && verBefore === undefined) { cleanVersion = undefined; return false; }
+				let eStat: BigIntStats | undefined;
+				if (extra) {
+					eStat = lstatSync(extra.path, { bigint: true });
+					if (!extraState) {
+						const check = extra.verifyInitial(eStat);
+						if (check === "dirty") { dirty = true; cleanVersion = undefined; return false; }
+						if (check === "retry") return false;
+					} else if (eStat.dev !== extraState.dev || eStat.ino !== extraState.ino || eStat.size !== extraState.size) {
+						dirty = true;
+						cleanVersion = undefined;
+						return false;
+					}
+				}
+				const dStat = lstatSync(emptyDir, { bigint: true });
+				let nextDirState = dirState;
+				let nextExtraState = extraState;
+				let becameSettled = false;
+				if (!nextDirState) {
+					if (readdirSync(emptyDir).length !== 0) { dirty = true; cleanVersion = undefined; return false; }
+					nextDirState = { dev: dStat.dev, ino: dStat.ino, mtimeNs: dStat.mtimeNs, ctimeNs: dStat.ctimeNs, settled: settledFilesystemStat(dStat, checkedAtMs, emptyDir) };
+					if (eStat) nextExtraState = { dev: eStat.dev, ino: eStat.ino, size: eStat.size };
+				} else {
+					if (dStat.dev !== nextDirState.dev || dStat.ino !== nextDirState.ino || dStat.mtimeNs !== nextDirState.mtimeNs || dStat.ctimeNs !== nextDirState.ctimeNs) {
+						dirty = true;
+						cleanVersion = undefined;
+						return false;
+					}
+					if (readdirSync(emptyDir).length !== 0) { dirty = true; cleanVersion = undefined; return false; }
+					if (!nextDirState.settled && settledFilesystemStat(dStat, checkedAtMs, emptyDir)) becameSettled = true;
+				}
+				let nextVersion: bigint | undefined;
+				if (versions) {
+					const verified = versions.changes(verBefore!, watched(nextDirState, nextExtraState));
+					if (!verified || verified.unstable?.size) { cleanVersion = undefined; return false; }
+					if (verified.objects.size > 0) { dirty = true; cleanVersion = undefined; return false; }
+					nextVersion = verified.version;
+				}
+				dirState = nextDirState;
+				extraState = nextExtraState;
+				if (becameSettled) dirState.settled = true;
+				cleanVersion = nextVersion;
+				return true;
+			} catch {
+				return false;
+			}
+		},
+	};
 }

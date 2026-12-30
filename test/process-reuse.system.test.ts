@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, lstatSync, type BigIntStats } from "node:fs";
-import { appendFile, mkdir, mkdtemp, readFile, rm, symlink, unlink, writeFile } from "node:fs/promises";
+import { appendFile, chmod, mkdir, mkdtemp, open, readFile, rm, symlink, unlink, utimes, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { afterEach, expect, onTestFinished, test, vi } from "vitest";
 import { resolveSpeculativeConfig, withSpeculativeConfig } from "../src/config-schema.ts";
@@ -17,7 +17,9 @@ import {
 import * as observer from "../src/execution-observer.ts";
 import os from "node:os";
 import { PI_ACTION_SEMANTICS } from "../src/action-semantics.ts";
-import { loadOutputEvents, mergeDynamicDependency, sensitivePaths } from "../src/linux-process-effects.ts";
+import { loadOutputEvents, mergeDynamicDependency, replayFilesystemEffects, sensitivePaths } from "../src/linux-process-effects.ts";
+import { diffWorkspaceStructures, ExecutionPathProjection, WorkspaceSandboxService } from "../src/workspace-sandbox.ts";
+import { SessionWriteIndex } from "../src/linux-process-backend.ts";
 import { systemHost } from "./agent-system-fixture.ts";
 import { createLinuxProcessBenchmark, textOutput } from "./linux-process-fixture.ts";
 import { executionRecords, observeExecution, selectExecutionSubtree, watchExecutionInputs, traceTail, writesWithin, type ExecutionObservation } from "../src/execution-observer.ts";
@@ -2292,5 +2294,535 @@ test.skipIf(process.platform !== "linux")(
 				return res;
 			}),
 		).rejects.toThrow(FilesystemCaptureChangedError);
+	},
+);
+
+test(
+	"host-only certificates survive dirty workspace baseline and post-load verify rejections leak zero artifact leases",
+	{ skip: process.platform !== "linux" },
+	async () => {
+		const wsRoot = await directories.create();
+		const hostDir = await directories.create();
+		const storeDir = await directories.create();
+		const wsFile = path.join(wsRoot, "ws.txt");
+		const hostFile = path.join(hostDir, "host.txt");
+		await writeFile(wsFile, "ws-v1");
+		await writeFile(hostFile, "host-v1");
+
+		await using store = disposable(new ProvenanceCertificateStore(storeDir));
+		const planner = new ProcessReusePlanner({ store });
+		const outPayload = await store.artifacts.put(Buffer.from("replayed-output\n"));
+		const wsDep = (await captureFileDependency(wsFile, wsFile, "input")).dependency;
+		const hostDep = (await captureFileDependency(hostFile, hostFile, "input")).dependency;
+
+		const hostCert = sealProcessCertificate({
+			...PROCESS_CERTIFICATE,
+			createdAt: 100,
+			dependencyCertificate: { complete: true, dependencies: [hostDep], taints: [] },
+			result: {
+				replayProfile: "buffered_noninteractive",
+				journal: [{ sequence: 0, kind: "output", fd: 1, data: outPayload }],
+				exit: { kind: "code", code: 0 },
+			},
+		});
+		const wsCert = sealProcessCertificate({
+			...PROCESS_CERTIFICATE,
+			createdAt: 200,
+			dependencyCertificate: { complete: true, dependencies: [wsDep], taints: [] },
+			result: {
+				replayProfile: "buffered_noninteractive",
+				journal: [{ sequence: 0, kind: "output", fd: 1, data: outPayload }],
+				exit: { kind: "code", code: 0 },
+			},
+		});
+		await planner.publishCompleted(hostCert);
+		await planner.publishCompleted(wsCert);
+
+		const wsStat = lstatSync(wsFile, { bigint: true });
+		const wsRootStat = lstatSync(wsRoot, { bigint: true });
+		const makeWsView = (isClean: () => boolean) =>
+			FilesystemReadView.fromBaseline({
+				root: wsRoot,
+				excludes: [],
+				statRel: (rel) => (rel === "" ? wsRootStat : rel === "ws.txt" ? wsStat : undefined),
+				readlinkRel: () => undefined,
+				readdirRel: () => undefined,
+				readFileRel: async (rel) => (rel === "ws.txt" ? { hash: wsDep.contentDigest.slice(7), bytesRead: 5 } : undefined),
+				isClean,
+				fallback: FilesystemReadView.ambient(),
+			});
+
+		// 1. Host-only certificate hits even when workspace turns dirty during lookup (and after wsCert misses).
+		let clean = true;
+		await using wsView1 = makeWsView(() => clean);
+		await writeFile(wsFile, "ws-v2");
+		clean = false;
+		const hit = await planner.plan({
+			weakKey: hostCert.weakKey,
+			executablePath: hostCert.prototype.executablePath,
+			contract,
+			validation: { readView: (p) => (p.startsWith(wsRoot) ? wsView1 : undefined) },
+		});
+		expect(hit.kind).toBe("completed_replay");
+		if (hit.kind === "completed_replay") {
+			expect(hit.certificate.id).toBe(hostCert.id);
+			await hit.artifacts.dispose();
+		}
+
+		// 2. Three consecutive post-load verify() rejections (both function readView and borrowed readView) leak 0 artifact leases.
+		await writeFile(wsFile, "ws-v1");
+		const origLoad = store.loadArtifacts.bind(store);
+		const readerSet = (store.artifacts as unknown as { readonly readers: ReadonlySet<unknown> }).readers;
+		expect(readerSet.size).toBe(0);
+		for (let round = 0; round < 3; round++) {
+			let roundClean = true;
+			await using roundView = makeWsView(() => roundClean);
+			vi.spyOn(store, "loadArtifacts").mockImplementationOnce(async (...args) => {
+				const loaded = await origLoad(...args);
+				roundClean = false;
+				return loaded;
+			});
+			const useBorrowed = round === 2;
+			const missed = await planner.plan({
+				weakKey: wsCert.weakKey,
+				executablePath: wsCert.prototype.executablePath,
+				excludedCertificates: new Set([hostCert.id]),
+				contract,
+				validation: {
+					readView: useBorrowed ? roundView : (p) => (p.startsWith(wsRoot) ? roundView : undefined),
+				},
+			});
+			expect(missed.kind).toBe("miss");
+			expect(readerSet.size).toBe(0);
+		}
+	},
+);
+
+test("SessionWriteIndex uses single-transition spans without O(N^2) parent re-settling or O(children * writes) scans", async () => {
+	const root = "/virtual-ws";
+	const mkFile = (name: string) => ({
+		kind: "file" as const, metadataDigest: sha256Digest(name), changeDigest: name, changeTimeMs: 1,
+		mode: 0o644, size: 4, links: 1, object: `1:${name}`, modified: "1", ownership: "0:0:0",
+	});
+	const mkDir = (name: string) => ({
+		kind: "directory" as const, entriesDigest: sha256Digest(name), metadataDigest: sha256Digest(name),
+		changeDigest: name, changeTimeMs: 1, mode: 0o755, uid: 0, gid: 0,
+	});
+	const mkSym = (target: string) => ({
+		kind: "symlink" as const, target, targetDigest: sha256Digest(target), changeDigest: target, changeTimeMs: 1,
+	});
+	const baseEntries = new Map<string, any>([
+		["", mkDir("")],
+		["dir", mkDir("dir")],
+		["dirA", mkDir("dirA")],
+		["other", mkDir("other")],
+		["regular.txt", mkFile("regular.txt")],
+		["dir/sym", mkSym("../other/target.txt")],
+		["other/target.txt", mkFile("other/target.txt")],
+	]);
+	const snap = { root, entries: baseEntries, complete: true };
+	const idx = new SessionWriteIndex({ sandboxRoot: root, sourceRoot: root, initialStructure: snap });
+
+	// 1. Register 10,000 open historical writes + plain-file .tmp -> .o renames; close by child then re-close by parent (Defect #3 probe).
+	const openHistWrites: Array<{ at: number; endAt: number; opened: boolean; pid: number; paths: string[]; followFinal?: boolean[]; naming?: "rename" | "symlink" | "link" }> = [];
+	for (let i = 0; i < 5000; i++) {
+		openHistWrites.push({ at: 100 + i, endAt: 100 + i, opened: false, pid: 1000 + (i % 16), paths: [`${root}/pkg_${i % 64}/f_${i}.tmp`, `${root}/pkg_${i % 64}/f_${i}.o`], followFinal: [false, false], naming: "rename" });
+		openHistWrites.push({ at: 100 + i, endAt: 100 + i, opened: true, pid: 1000 + (i % 16), paths: [`${root}/pkg_${i % 64}/out_${i}.bin`], followFinal: [true] });
+	}
+	const histWriter: any = { id: "hist-1", order: 1, owner: "sess-a", startedAt: 100, endedAt: 6000, pids: [1000], written: ["pkg_0/out_0.bin"], traceSettled: true };
+	idx.register(histWriter, openHistWrites);
+	// Child settles all 5,000 opened writes at 5500, then parent re-settles all 10,000 at 6000 (must skip in O(N), never O(N^2)!).
+	idx.closeOpenedWrites(openHistWrites, 100, 5500);
+	const tReclose = performance.now();
+	idx.closeOpenedWrites(openHistWrites, 100, 6000);
+	expect(performance.now() - tReclose).toBeLessThan(100);
+
+	// 2. 32 unrelated children query across full [100, 6000] window: 0 walkBothEndpoints & 0 collectIntervalNamingMutations calls.
+	let walkCalls = 0;
+	let namingCalls = 0;
+	const emptyNaming = { symlinkMutated: new Set<string>(), dirRenamed: new Set<string>() };
+	for (let c = 0; c < 32; c++) {
+		const hit = await idx.hasWorkspaceInterference(new Set([`child-${c}`]), "sess-a", new Set([9000 + c]), 100, {
+			from: 100,
+			maxDeadline: 6000,
+			pathDeadlines: new Map([[`unrelated/child_${c}.txt`, 6000]]),
+			directoryDeadlines: new Map([[`unrelated_dir_${c}`, 6000]]),
+			before: snap,
+			after: snap,
+			changedSymlinks: new Set(),
+			ownWrites: [],
+			ownNamingState: emptyNaming,
+			walkBothEndpoints: () => { walkCalls++; return { unprovable: false, resolved: [] }; },
+			collectIntervalNamingMutations: () => { namingCalls++; return emptyNaming; },
+		});
+		expect(hit).toBe(false);
+	}
+	expect(walkCalls).toBe(0);
+	expect(namingCalls).toBe(0);
+
+	// 3. Out-of-order narrowing: parent closes open write at 6000 first, child later narrows to 300 without re-sorting bucket.closed.
+	const openWrite = { at: 200, endAt: 200, opened: true, pid: 2001, paths: [`${root}/hot.txt`], followFinal: [true] };
+	const openWriter: any = { id: "open-1", order: 2, owner: "sess-a", startedAt: 200, endedAt: undefined, pids: [2001], traceSettled: true };
+	idx.register(openWriter, [openWrite]);
+	const checkHot = (from: number, until: number, byDir = false) => idx.hasWorkspaceInterference(new Set(["reader"]), "sess-a", new Set([9999]), from, {
+		from, maxDeadline: until,
+		pathDeadlines: byDir ? new Map() : new Map([["hot.txt", until]]),
+		directoryDeadlines: byDir ? new Map([["", until]]) : new Map(),
+		before: snap, after: snap, changedSymlinks: new Set(), ownWrites: [], ownNamingState: emptyNaming,
+		walkBothEndpoints: () => ({ unprovable: false, resolved: [] }),
+		collectIntervalNamingMutations: () => emptyNaming,
+	});
+	expect(await checkHot(500, 600, false)).toBe(true);
+	idx.closeOpenedWrites([openWrite], 190, 6000); // parent closes first at 6000
+	expect(await checkHot(500, 600, false)).toBe(true);
+	expect(await checkHot(6500, 6600, false)).toBe(false);
+	idx.closeOpenedWrites([openWrite], 190, 300); // child narrows later to 300
+	expect(await checkHot(500, 600, false)).toBe(false);
+	expect(await checkHot(500, 600, true)).toBe(false);
+	expect(await checkHot(250, 600, false)).toBe(true);
+	expect(await checkHot(250, 600, true)).toBe(true);
+
+	// 4. ENOTDIR file-prefix write (`regular.txt/sub`) conflicts with `regular.txt` and trailing slash routes through specialWs.
+	const enotdirWriter: any = { id: "enotdir-1", order: 3, owner: "sess-a", startedAt: 400, endedAt: 450, pids: [2002], written: ["regular.txt/sub"], traceSettled: true };
+	idx.register(enotdirWriter, [
+		{ at: 420, endAt: 420, opened: false, pid: 2002, paths: [`${root}/regular.txt/sub`], followFinal: [true] },
+		{ at: 430, endAt: 430, opened: false, pid: 2002, paths: [`${root}/slash-dir/`], followFinal: [true] },
+	]);
+	expect(await idx.hasWorkspaceInterference(new Set(["reader"]), "sess-a", new Set([9999]), 400, {
+		from: 400, maxDeadline: 500, pathDeadlines: new Map([["regular.txt", 500]]), directoryDeadlines: new Map(),
+		before: snap, after: snap, changedSymlinks: new Set(), ownWrites: [], ownNamingState: emptyNaming,
+		walkBothEndpoints: () => ({ unprovable: false, resolved: [] }),
+		collectIntervalNamingMutations: () => emptyNaming,
+	})).toBe(true);
+	let sawTrailingSlash = false;
+	expect(await idx.hasWorkspaceInterference(new Set(["reader"]), "sess-a", new Set([9999]), 400, {
+		from: 400, maxDeadline: 500, pathDeadlines: new Map([["slash-dir", 500]]), directoryDeadlines: new Map(),
+		before: snap, after: snap, changedSymlinks: new Set(), ownWrites: [], ownNamingState: emptyNaming,
+		walkBothEndpoints: (raw) => { if (raw === "slash-dir/") sawTrailingSlash = true; return { unprovable: false, resolved: [raw.replace(/\/$/, "")] }; },
+		collectIntervalNamingMutations: () => emptyNaming,
+	})).toBe(true);
+	expect(sawTrailingSlash).toBe(true);
+
+	// 5. Symlink followFinal precision: open("dir/sym", O_WRONLY) targets `other/target.txt`, NOT `dir` listing!
+	const symWriter: any = { id: "sym-1", order: 4, owner: "sess-a", startedAt: 700, endedAt: 750, pids: [2003], written: ["dir/sym"], traceSettled: true };
+	idx.register(symWriter, [{ at: 720, endAt: 720, opened: false, pid: 2003, paths: [`${root}/dir/sym`], followFinal: [true] }]);
+	expect(await idx.hasWorkspaceInterference(new Set(["reader"]), "sess-a", new Set([9999]), 700, {
+		from: 700, maxDeadline: 800, pathDeadlines: new Map(), directoryDeadlines: new Map([["dir", 800]]),
+		before: snap, after: snap, changedSymlinks: new Set(), ownWrites: [], ownNamingState: emptyNaming,
+		walkBothEndpoints: (raw, follow) => ({ unprovable: false, resolved: [raw === "dir/sym" && follow ? "other/target.txt" : raw] }),
+		collectIntervalNamingMutations: () => emptyNaming,
+	})).toBe(false);
+	expect(await idx.hasWorkspaceInterference(new Set(["reader"]), "sess-a", new Set([9999]), 700, {
+		from: 700, maxDeadline: 800, pathDeadlines: new Map(), directoryDeadlines: new Map([["other", 800]]),
+		before: snap, after: snap, changedSymlinks: new Set(), ownWrites: [], ownNamingState: emptyNaming,
+		walkBothEndpoints: (raw, follow) => ({ unprovable: false, resolved: [raw === "dir/sym" && follow ? "other/target.txt" : raw] }),
+		collectIntervalNamingMutations: () => emptyNaming,
+	})).toBe(true);
+
+	// 6. Existing directory rename (`dirA` -> `dirB`) and excluded `.git` mixed rename trigger naming fixed-point.
+	const dirRenameWriter: any = { id: "dirren-1", order: 5, owner: "sess-a", startedAt: 900, endedAt: 950, pids: [2004], written: ["dirA", "dirB"], traceSettled: true };
+	idx.register(dirRenameWriter, [
+		{ at: 920, endAt: 920, opened: false, pid: 2004, paths: [`${root}/dirA`, `${root}/dirB`], followFinal: [false, false], naming: "rename" },
+		{ at: 960, endAt: 960, opened: false, pid: 2004, paths: [`${root}/.git/tmp`, `${root}/tracked.txt`], followFinal: [false, false], naming: "rename" },
+	]);
+	let dirRenameSeen = false;
+	expect(await idx.hasWorkspaceInterference(new Set(["reader"]), "sess-a", new Set([9999]), 900, {
+		from: 900, maxDeadline: 940, pathDeadlines: new Map([["dirB/inside.txt", 940]]), directoryDeadlines: new Map(),
+		before: snap, after: snap, changedSymlinks: new Set(), ownWrites: [], ownNamingState: emptyNaming,
+		walkBothEndpoints: () => ({ unprovable: true, resolved: [] }),
+		collectIntervalNamingMutations: (writes) => {
+			if (writes.some((w) => w.naming === "rename" && w.operands[0]?.path === "dirA")) dirRenameSeen = true;
+			return { unprovable: true };
+		},
+	})).toBe(true);
+	expect(dirRenameSeen).toBe(true);
+	let mixedGitSeen = false;
+	expect(await idx.hasWorkspaceInterference(new Set(["reader"]), "sess-a", new Set([9999]), 955, {
+		from: 955, maxDeadline: 980, pathDeadlines: new Map([["tracked.txt", 980]]), directoryDeadlines: new Map(),
+		before: snap, after: snap, changedSymlinks: new Set(), ownWrites: [], ownNamingState: emptyNaming,
+		walkBothEndpoints: () => ({ unprovable: false, resolved: [] }),
+		collectIntervalNamingMutations: (writes) => {
+			if (writes.some((w) => w.externalPeer && w.operands.some((o) => o.path === "tracked.txt"))) mixedGitSeen = true;
+			return { unprovable: true };
+		},
+	})).toBe(true);
+	expect(mixedGitSeen).toBe(true);
+});
+
+test(
+	"set_metadata preserves inode while replace_metadata produces a new inode with 0 CAS blobs and clean 0o000 rollback",
+	{ skip: process.platform !== "linux" },
+	async () => {
+		const root = await directories.create();
+		const storeDir = await directories.create();
+		const roFile = path.join(root, "cache-ro.bin");
+		const zeroFile = path.join(root, "cache-zero.bin");
+		const repFile = path.join(root, "cache-replace.bin");
+		const payload = Buffer.alloc(64 * 1024, 0x5a);
+		await writeFile(roFile, payload);
+		await writeFile(zeroFile, payload);
+		await writeFile(repFile, payload);
+		await utimes(roFile, new Date(1_700_000_000_000), new Date(1_700_000_000_000));
+		await utimes(zeroFile, new Date(1_700_000_000_000), new Date(1_700_000_000_000));
+		await utimes(repFile, new Date(1_700_000_000_000), new Date(1_700_000_000_000));
+		await chmod(roFile, 0o444);
+		await chmod(zeroFile, 0o444);
+		await chmod(repFile, 0o444);
+		onTestFinished(async () => {
+			await chmod(roFile, 0o644).catch(() => {});
+			await chmod(zeroFile, 0o644).catch(() => {});
+			await chmod(repFile, 0o644).catch(() => {});
+		});
+
+		// 0. Defect #1 structural invariant: diffWorkspaceStructures rejects set_metadata when object identity changed, and accepts replace_metadata.
+		const digest = sha256Digest(payload);
+		const mkStructFile = (object: string, mode: number, modified: string) => ({
+			kind: "file" as const, metadataDigest: sha256Digest(`${object}:${mode}:${modified}`),
+			changeDigest: `${object}:${mode}:${modified}`, changeTimeMs: 1,
+			mode, size: payload.byteLength, links: 1, object, modified, ownership: "0:0:0",
+		});
+		const rootEntry = {
+			kind: "directory" as const, metadataDigest: sha256Digest("root"),
+			changeDigest: "root:1", changeTimeMs: 1, mode: 0o755, ownership: "0:0:0",
+		};
+		const proj = new ExecutionPathProjection({ sourceRoot: root, workspaceRoot: root });
+		const snapBefore = { root, entries: new Map<string, any>([["", rootEntry], ["a.bin", mkStructFile("1:100", 0o644, "1000")]]), complete: true };
+		const snapReplaced = { root, entries: new Map<string, any>([["", rootEntry], ["a.bin", mkStructFile("1:200", 0o644, "2000")]]), complete: true };
+		const snapInPlace = { root, entries: new Map<string, any>([["", rootEntry], ["a.bin", mkStructFile("1:100", 0o644, "2000")]]), complete: true };
+		const badDiff = diffWorkspaceStructures(snapBefore, snapReplaced, [{
+			relativePath: "a.bin", operation: "set_metadata", contentDigest: digest, contentSize: payload.byteLength,
+			beforeMode: 0o644, beforeModified: "1000", afterMode: 0o644, afterModified: "2000",
+		}], proj);
+		expect(badDiff.complete).toBe(false);
+		expect(badDiff.reason).toBe("delta_metadata_object:a.bin");
+		const badReplaceDiff = diffWorkspaceStructures(snapBefore, snapInPlace, [{
+			relativePath: "a.bin", operation: "replace_metadata", contentDigest: digest, contentSize: payload.byteLength,
+			beforeMode: 0o644, beforeModified: "1000", afterMode: 0o644, afterModified: "2000",
+		}], proj);
+		expect(badReplaceDiff.complete).toBe(false);
+		expect(badReplaceDiff.reason).toBe("delta_metadata_object:a.bin");
+		const goodDiff = diffWorkspaceStructures(snapBefore, snapReplaced, [{
+			relativePath: "a.bin", operation: "replace_metadata", contentDigest: digest, contentSize: payload.byteLength,
+			beforeMode: 0o644, beforeModified: "1000", afterMode: 0o644, afterModified: "2000",
+		}], proj);
+		expect(goodDiff.complete).toBe(true);
+		const goodInPlaceDiff = diffWorkspaceStructures(snapBefore, snapInPlace, [{
+			relativePath: "a.bin", operation: "set_metadata", contentDigest: digest, contentSize: payload.byteLength,
+			beforeMode: 0o644, beforeModified: "1000", afterMode: 0o644, afterModified: "2000",
+		}], proj);
+		expect(goodInPlaceDiff.complete).toBe(true);
+
+		const roBefore = lstatSync(roFile, { bigint: true });
+		const zeroBefore = lstatSync(zeroFile, { bigint: true });
+		const repBefore = lstatSync(repFile, { bigint: true });
+		const targetMtimeNs = "1700001234567890123";
+
+		await using store = disposable(new ProvenanceCertificateStore(storeDir));
+		await using sandbox = disposable(new WorkspaceSandboxService(store));
+
+		// Hold an open fd on repFile to prove replace_metadata preserves POSIX open-fd isolation (unlink+rename semantics).
+		const heldOldFd = await open(repFile, "r");
+		onTestFinished(async () => { await heldOldFd.close().catch(() => {}); });
+
+		// 1. Replay stores 0 CAS blobs; set_metadata preserves inode, replace_metadata creates a brand-new inode (even at 0o000!).
+		const cert = sealProcessCertificate({
+			...PROCESS_CERTIFICATE,
+			result: {
+				replayProfile: "buffered_noninteractive",
+				journal: [
+					{
+						sequence: 0, kind: "workspace", path: roFile, operation: "set_metadata",
+						before: { kind: "file_metadata", contentDigest: digest, size: payload.byteLength, mode: 0o444, modified: String(roBefore.mtimeNs) },
+						after: { kind: "file_metadata", contentDigest: digest, size: payload.byteLength, mode: 0o644, modified: targetMtimeNs },
+					},
+					{
+						sequence: 1, kind: "workspace", path: zeroFile, operation: "set_metadata",
+						before: { kind: "file_metadata", contentDigest: digest, size: payload.byteLength, mode: 0o444, modified: String(zeroBefore.mtimeNs) },
+						after: { kind: "file_metadata", contentDigest: digest, size: payload.byteLength, mode: 0o000, modified: targetMtimeNs },
+					},
+					{
+						sequence: 2, kind: "workspace", path: repFile, operation: "replace_metadata",
+						before: { kind: "file_metadata", contentDigest: digest, size: payload.byteLength, mode: 0o444, modified: String(repBefore.mtimeNs) },
+						after: { kind: "file_metadata", contentDigest: digest, size: payload.byteLength, mode: 0o640, modified: targetMtimeNs },
+					},
+				],
+				exit: { kind: "code", code: 0 },
+			},
+		});
+		expect(await store.put(cert)).toBe(true);
+		expect((await store.stats()).artifacts).toBe(0);
+		const artifacts = await store.loadArtifacts(cert);
+		expect(artifacts).toBeDefined();
+		try {
+			await replayFilesystemEffects(
+				sandbox, store, artifacts!, cert.result.journal,
+				new ExecutionPathProjection({ sourceRoot: root, workspaceRoot: root }),
+			);
+		} finally {
+			await artifacts!.dispose();
+		}
+		const roAfter = lstatSync(roFile, { bigint: true });
+		const zeroAfter = lstatSync(zeroFile, { bigint: true });
+		const repAfter = lstatSync(repFile, { bigint: true });
+		expect(roAfter.ino).toBe(roBefore.ino);
+		expect(zeroAfter.ino).toBe(zeroBefore.ino);
+		expect(repAfter.ino).not.toBe(repBefore.ino);
+		expect((await heldOldFd.stat({ bigint: true })).ino).toBe(repBefore.ino);
+		expect(Number(roAfter.mode & 0o777n)).toBe(0o644);
+		expect(Number(zeroAfter.mode & 0o777n)).toBe(0o000);
+		expect(Number(repAfter.mode & 0o777n)).toBe(0o640);
+		expect(String(roAfter.mtimeNs)).toBe(targetMtimeNs);
+		expect(String(zeroAfter.mtimeNs)).toBe(targetMtimeNs);
+		expect(String(repAfter.mtimeNs)).toBe(targetMtimeNs);
+		expect((await readFile(repFile)).equals(payload)).toBe(true);
+
+		// 2. Rollback recovers set_metadata (0o444 -> 0o000) in place AND replace_metadata (0o444 -> 0o000) atomically without poisoning!
+		await chmod(roFile, 0o444);
+		await chmod(zeroFile, 0o444);
+		await chmod(repFile, 0o444);
+		const roSnap = lstatSync(roFile, { bigint: true });
+		const zeroSnap = lstatSync(zeroFile, { bigint: true });
+		const repSnap = lstatSync(repFile, { bigint: true });
+		const nextMtimeNs = "1700009999111222333";
+		const nonEmpty = path.join(root, "nonempty");
+		await mkdir(nonEmpty);
+		await writeFile(path.join(nonEmpty, "keep"), "x");
+		const dirStat = lstatSync(nonEmpty, { bigint: true });
+		await expect(
+			sandbox.commitDelta({
+				output: { result: { content: [], details: {} }, isError: false },
+				changes: [
+					{
+						root, target: roFile, resource: "cache-ro.bin", operation: "set_metadata",
+						contentDigest: digest, contentSize: payload.byteLength,
+						beforeMode: 0o444, beforeModified: String(roSnap.mtimeNs), afterMode: 0o644, afterModified: nextMtimeNs,
+					},
+					{
+						root, target: zeroFile, resource: "cache-zero.bin", operation: "set_metadata",
+						contentDigest: digest, contentSize: payload.byteLength,
+						beforeMode: 0o444, beforeModified: String(zeroSnap.mtimeNs), afterMode: 0o000, afterModified: nextMtimeNs,
+					},
+					{
+						root, target: repFile, resource: "cache-replace.bin", operation: "replace_metadata",
+						contentDigest: digest, contentSize: payload.byteLength,
+						beforeMode: 0o444, beforeModified: String(repSnap.mtimeNs), afterMode: 0o000, afterModified: nextMtimeNs,
+					},
+					{
+						root, target: nonEmpty, resource: "nonempty", kind: "directory",
+						before: { entriesDigest: digestObject(["file\0keep"]), mode: Number(dirStat.mode & 0o777n), uid: Number(dirStat.uid), gid: Number(dirStat.gid) },
+					},
+				],
+			}),
+		).rejects.toMatchObject({ disposition: "recoverable" });
+		const roRestored = lstatSync(roFile, { bigint: true });
+		const zeroRestored = lstatSync(zeroFile, { bigint: true });
+		const repRestored = lstatSync(repFile, { bigint: true });
+		expect(roRestored.ino).toBe(roSnap.ino);
+		expect(zeroRestored.ino).toBe(zeroSnap.ino);
+		expect(Number(roRestored.mode & 0o777n)).toBe(0o444);
+		expect(Number(zeroRestored.mode & 0o777n)).toBe(0o444);
+		expect(Number(repRestored.mode & 0o777n)).toBe(0o444);
+		expect(String(roRestored.mtimeNs)).toBe(String(roSnap.mtimeNs));
+		expect(String(zeroRestored.mtimeNs)).toBe(String(zeroSnap.mtimeNs));
+		expect(String(repRestored.mtimeNs)).toBe(String(repSnap.mtimeNs));
+		expect((await readFile(repFile)).equals(payload)).toBe(true);
+
+		// 3. Unit proof of Hole 3 in collectPrivateInPlaceProof: indirect host-symlink rename resolves to canonical target, and createdSymlinks + rename fails closed.
+		const extCacheDir = await directories.create();
+		const aliasBase = await directories.create();
+		const aliasDir = path.join(aliasBase, "alias-cache");
+		await symlink(extCacheDir, aliasDir);
+		const extFile1 = path.join(extCacheDir, "cached-mtime.bin");
+		const extFile2 = path.join(extCacheDir, "cached-chmod.bin");
+		const extFile3 = path.join(extCacheDir, "cached-replace.bin");
+		const extFile4 = path.join(extCacheDir, "cached-alias-replace.bin");
+		for (const f of [extFile1, extFile2, extFile3, extFile4]) {
+			await writeFile(f, payload);
+			await utimes(f, new Date(1_700_000_000_000), new Date(1_700_000_000_000));
+		}
+		{
+			const idx = new SessionWriteIndex({ sandboxRoot: root, sourceRoot: root });
+			const w: any = { id: "w1", owner: "s", order: 0, startedAt: 1, endedAt: 10, pid: 1 };
+			idx.register(w, [
+				{ at: 2, endAt: 3, opened: false, naming: "rename", replacesEntry: true, paths: [path.join(aliasBase, "tmp"), path.join(aliasDir, "cached-alias-replace.bin")] },
+				{ at: 4, endAt: 5, opened: false, metadataOnly: true, paths: [extFile1] },
+			]);
+			const proof = await idx.collectPrivateInPlaceProof([w]);
+			expect(proof).toBeDefined();
+			expect(proof!.isCanonicalHostDir(extCacheDir)).toBe(true);
+			expect(proof!.isCanonicalHostDir(aliasDir)).toBe(false);
+			expect(proof!.replacedIndex.hasAncestorOrSelf(extFile4)).toBe(true);
+			expect(proof!.replacedIndex.hasAncestorOrSelf(extFile1)).toBe(false);
+			expect(proof!.contentMutatedIndex?.hasAncestorOrSelf(extFile1)).toBe(false);
+			// Sandbox-created symlink + rename fails closed (returns undefined).
+			const w2: any = { id: "w2", owner: "s", order: 1, startedAt: 11, endedAt: 20, pid: 2 };
+			idx.register(w2, [
+				{ at: 12, endAt: 13, opened: false, naming: "symlink", replacesEntry: true, paths: [path.join(aliasBase, "dyn-sym")] },
+			]);
+			expect(await idx.collectPrivateInPlaceProof([w, w2])).toBeUndefined();
+		}
+
+		// 4. End-to-end speculative bash: in-place touch/chmod prove set_metadata (preserving st_ino); direct mv proves replace_metadata (new st_ino); all store 0 CAS blobs.
+		await chmod(roFile, 0o644);
+		await using fixture = disposable(await createLinuxProcessBenchmark("pi-meta-e2e-", "overlayfs", {}, os.homedir()));
+		const extBefore1 = lstatSync(extFile1, { bigint: true });
+		const extBefore2 = lstatSync(extFile2, { bigint: true });
+		const extBefore3 = lstatSync(extFile3, { bigint: true });
+		const { executionFingerprint } = await fixture.prepare();
+		const cfg = resolveSpeculativeConfig({
+			processReuse: { replayAcceptedTaints: ["clock", "random", "pid_observation", "descriptor_observation", "confinement_observation"] },
+		});
+		await withSpeculativeConfig(cfg, async () => {
+			const tmp3 = path.join(extCacheDir, "cached-replace.tmp");
+			const args = {
+				command: [
+					`touch -d @1700005555 ${JSON.stringify(extFile1)}`,
+					`chmod 0640 ${JSON.stringify(extFile2)}`,
+					`cp ${JSON.stringify(extFile3)} ${JSON.stringify(tmp3)} && mv ${JSON.stringify(tmp3)} ${JSON.stringify(extFile3)}`,
+				].join(" && "),
+			};
+			const action = PI_ACTION_SEMANTICS.buildKey("bash", args, fixture.workspace, "meta-e2e", {
+				fingerprint: executionFingerprint,
+				context: fixture.invocation(args),
+			})!;
+			const branch = await fixture.world.speculation.execute({
+				cwd: fixture.workspace, tool: fixture.tool, toolName: "bash", args, action, callID: "meta-e2e-1",
+				signal: new AbortController().signal, executionScope: { sessionID: "meta-e2e", turnID: "1" },
+			});
+			try {
+				const v = await branch.validate!();
+				expect(v.status, JSON.stringify(v)).toBe("valid");
+				await branch.commit!();
+			} finally {
+				await branch.dispose();
+			}
+		});
+		const extAfter1 = lstatSync(extFile1, { bigint: true });
+		const extAfter2 = lstatSync(extFile2, { bigint: true });
+		const extAfter3 = lstatSync(extFile3, { bigint: true });
+		expect(extAfter1.ino).toBe(extBefore1.ino);
+		expect(extAfter2.ino).toBe(extBefore2.ino);
+		expect(extAfter3.ino).not.toBe(extBefore3.ino);
+		expect(extAfter1.mtimeNs).toBe(1700005555000000000n);
+		expect(Number(extAfter2.mode & 0o777n)).toBe(0o640);
+		for (const f of [extFile1, extFile2, extFile3]) {
+			expect((await readFile(f)).equals(payload)).toBe(true);
+		}
+		// Inspect the published bash certificate directly: all 3 files must be sealed as 0-blob file_metadata events with exact object-identity operations (unaffected by child `cp`'s detached tmp3 cert).
+		const { DatabaseSync } = await import("node:sqlite");
+		const db = new DatabaseSync(path.join(fixture.storeRoot, "metadata.sqlite"));
+		try {
+			const rows = db.prepare("SELECT value FROM certificates WHERE executable = '/bin/bash'").all() as { value: string }[];
+			const bashCert = rows.map((r) => JSON.parse(r.value)).find((c) =>
+				(c.result?.journal ?? []).some((e: any) => e.path === extFile1),
+			);
+			expect(bashCert).toBeDefined();
+			const byPath = new Map<string, any>((bashCert.result.journal as any[]).map((e) => [e.path, e]));
+			expect(byPath.get(extFile1)).toMatchObject({ operation: "set_metadata", before: { kind: "file_metadata", contentDigest: digest }, after: { kind: "file_metadata", contentDigest: digest } });
+			expect(byPath.get(extFile2)).toMatchObject({ operation: "set_metadata", before: { kind: "file_metadata", contentDigest: digest }, after: { kind: "file_metadata", contentDigest: digest } });
+			expect(byPath.get(extFile3)).toMatchObject({ operation: "replace_metadata", before: { kind: "file_metadata", contentDigest: digest }, after: { kind: "file_metadata", contentDigest: digest } });
+		} finally {
+			db.close();
+		}
 	},
 );

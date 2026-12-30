@@ -37,7 +37,7 @@ import {
 } from "./content-chunks.ts";
 import {
 	cachedCapture,
-	cachedDirectoryNames,
+	cachedDirectoryEntries,
 	captureFilesystemDirectory,
 	captureFilesystemEntry,
 	captureStableFile,
@@ -47,7 +47,6 @@ import {
 	mapFilesystem,
 	readFilesystemDirectory,
 	rememberCapture,
-	rememberDirectoryNames,
 	resolveFilesystemDestination,
 	sameFilesystemIdentity,
 	type StableFilesystemCapture,
@@ -3624,7 +3623,7 @@ function fingerprintDirectory(
 type SettledFingerprintMemo = {
 	readonly keyPath: string;
 	readonly resolved: string;
-	readonly payload: string | readonly string[];
+	readonly payload: unknown;
 	readonly fingerprint: string;
 	readonly stamp: string;
 };
@@ -3760,7 +3759,7 @@ async function fingerprintDependencies(
 			if (info.isSymbolicLink() || resolvedPath === undefined) return undefined;
 			assertInside(realRoot, resolvedPath);
 			const identity = filesystemPathKey(resolvedPath);
-			const memoizeSettled = (memoKey: string, payload: string | readonly string[], build: () => { readonly value: unknown; readonly stamp: string }) => {
+			const memoizeSettled = (memoKey: string, payload: unknown, build: () => { readonly value: unknown; readonly stamp: string }) => {
 				const hit = settledFingerprints.get(memoKey);
 				if (hit && hit.keyPath === keyPath && hit.resolved === identity && hit.payload === payload)
 					return { ...dependency, fingerprint: hit.fingerprint, stamp: needStamp ? hit.stamp : "", bytesRead: 0, filesRead: 0 };
@@ -3783,11 +3782,11 @@ async function fingerprintDependencies(
 				return memoizeSettled(`c\0${statStamp(info)}`, cached.hash, () => fingerprintFile(cached, true));
 			}
 			if (scope === "names" && info.isDirectory()) {
-				const cached = cachedDirectoryNames(info, resolvedPath);
+				const cached = cachedDirectoryEntries(info, resolvedPath);
 				if (!cached) return undefined;
 				if (view?.verifyingInputs)
-					view.capture(dependency.path, { type: "directory", realPath: resolvedPath, dependency: depKey, entries: cached });
-				return memoizeSettled(`n\0${statStamp(info)}`, cached, () => fingerprintDirectory(info, resolvedPath, cached, [], true));
+					view.capture(dependency.path, { type: "directory", realPath: resolvedPath, dependency: depKey, entries: cached.map((entry) => entry.name) });
+				return memoizeSettled(`n\0${statStamp(info)}`, cached, () => fingerprintDirectory(info, resolvedPath, cached.map((entry) => entry.name), [], true));
 			}
 			return undefined;
 		};
@@ -3895,7 +3894,7 @@ async function fingerprintDependencies(
 				: undefined;
 		const validationCachedDir =
 			!view && !providedInputs && scope === "names" && info.isDirectory()
-				? cachedDirectoryNames(info, realTarget)
+				? cachedDirectoryEntries(info, realTarget)?.map((entry) => entry.name)
 				: undefined;
 		const cacheable = (scope === "content" && info.isFile()) || (scope === "names" && info.isDirectory());
 		const token =
@@ -4132,7 +4131,6 @@ async function fingerprintDependencies(
 				filesRead: 0,
 			};
 		}
-		const dirTakenAtMs = Date.now();
 		const directory = await captureFilesystemDirectory(target, {
 			view: filesystem,
 			stat: info,
@@ -4165,7 +4163,6 @@ async function fingerprintDependencies(
 			},
 		});
 		const { names, children } = directory.value!;
-		if (!excludes.size || scope === "names") rememberDirectoryNames(directory.info, names, dirTakenAtMs);
 		retainEntry({
 			type: "directory",
 			entries: names,
