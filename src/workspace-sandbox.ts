@@ -4451,7 +4451,14 @@ export class WorkspaceSandboxService {
 				captured.snapshot.complete && !this.lifetime.sealed;
 			let activeBaseline = canReuseHost && cached && scan === "unchanged" ? cached : undefined;
 			if (isLive || canStoreContent) {
-				if (isLive) liveOverlayCache ??= buildLiveOverlayCache(original, false, driver === "thinkfs", thinkfsGeneration?.isInitialStoreBaseline ? new Set() : "all");
+				if (isLive) {
+					liveOverlayCache ??= buildLiveOverlayCache(
+						original,
+						false,
+						driver === "thinkfs",
+						narrowThinkfsBindingPaths(cached?.original, cached?.liveOverlayCache, original, thinkfsGeneration?.isInitialStoreBaseline),
+					);
+				}
 				activeBaseline = this.storeSourceBaseline(watchKey, {
 					capturedAtMs, maxTreeBytes: configured.maxTreeBytes, excludesKey, hasContent: !isLive,
 					captured, original, baselineCursor, pools: isLive ? [] : baselinePools!,
@@ -5169,7 +5176,7 @@ export class WorkspaceSandboxService {
 						candidateBaseline.original,
 						false,
 						liveDriver === "thinkfs",
-						candidateBaseline.thinkfsGeneration?.isInitialStoreBaseline ? new Set() : "all",
+						narrowThinkfsBindingPaths(undefined, undefined, candidateBaseline.original, candidateBaseline.thinkfsGeneration?.isInitialStoreBaseline),
 					));
 					const stillFresh = () => this.isLiveBaselineClean(watchKey, candidateBaseline, versions);
 					let handoffValid = false;
@@ -5948,6 +5955,45 @@ function buildLiveOverlayCache(
 		bindings: thinkfsPhysical ? { paths } : undefined,
 		atimeVersion: 0,
 	};
+}
+function narrowThinkfsBindingPaths(
+	priorOriginal: ReadonlyMap<string, BigIntStats> | undefined,
+	priorCache: LiveOverlayBaselineCache | undefined,
+	original: ReadonlyMap<string, BigIntStats>,
+	isInitialStoreBaseline?: boolean,
+): "all" | Set<string> {
+	if (isInitialStoreBaseline) return new Set();
+	if (!priorOriginal || !priorCache?.thinkfsPhysical) return "all";
+	const inherited = priorCache.bindings?.rows?.keys() ?? priorCache.bindings?.paths;
+	if (!inherited || inherited === "all") return "all";
+	const nextPaths = new Set<string>();
+	for (const rel of inherited) if (original.has(rel)) nextPaths.add(rel);
+	const replacedDirs: string[] = [];
+	const dirtyHardlinkInos = new Set<bigint>();
+	for (const [rel, prev] of priorOriginal) {
+		if (!rel) continue;
+		const next = original.get(rel);
+		if (prev.isDirectory()) {
+			if (!next?.isDirectory() || next.dev !== prev.dev || next.ino !== prev.ino) replacedDirs.push(rel);
+		} else if (prev.nlink > 1n && (!next || !sameObservedNonAtimeStat(prev, next))) {
+			dirtyHardlinkInos.add(prev.ino);
+		}
+	}
+	const preservesHardlinks = Boolean(priorCache.preservesHardlinks);
+	for (const [rel, st] of original) {
+		if (!rel) continue;
+		const prev = priorOriginal.get(rel);
+		if (
+			!prev ||
+			!sameObservedNonAtimeStat(prev, st) ||
+			(!st.isDirectory() && st.nlink > 1n && !preservesHardlinks) ||
+			dirtyHardlinkInos.has(st.ino) ||
+			replacedDirs.some((d) => rel.startsWith(`${d}/`))
+		) {
+			nextPaths.add(rel);
+		}
+	}
+	return nextPaths;
 }
 function patchLiveOverlayCache(
 	priorOriginal: ReadonlyMap<string, BigIntStats>,

@@ -450,7 +450,6 @@ export async function executionDomainCollector(binary: string) {
 					type AdmitItem = (typeof objects)[number];
 					const cached: Array<{ readonly key: string; readonly info: AdmitItem }> = [];
 					const fresh: AdmitItem[] = [];
-					let minVersion: bigint | undefined;
 					for (const info of objects) {
 						const key = `${info.dev}:${info.ino}`;
 						const rec = admittedObjects.get(key);
@@ -460,30 +459,52 @@ export async function executionDomainCollector(binary: string) {
 							(info.blksize === undefined || rec.blksize === info.blksize)
 						) {
 							cached.push({ key, info });
-							if (minVersion === undefined || rec.version < minVersion) minVersion = rec.version;
 						} else {
 							fresh.push(info);
 						}
 					}
 					if (cached.length) {
-						const checked = queryUnchanged(
-							minVersion!,
-							cached.map(({ info }) => ({ dev: info.dev, ino: info.ino, contents: true, atime: false })),
-						);
-						if (!checked) {
-							admittedObjects.clear();
-							for (const { info } of cached) fresh.push(info);
-						} else {
-							for (const { key, info } of cached) {
-								if (checked.objects.has(key) || checked.unstable.has(key)) {
-									admittedObjects.delete(key);
-									fresh.push(info);
-								} else {
-									const rec = admittedObjects.get(key);
-									if (rec && rec.version < checked.version) rec.version = checked.version;
-								}
+						const currentVer = queryVersion();
+						const recent: typeof cached = [];
+						const aged: typeof cached = [];
+						let recentMin: bigint | undefined;
+						let agedMin: bigint | undefined;
+						for (const item of cached) {
+							const v = admittedObjects.get(item.key)!.version;
+							const expired =
+								(deltaExpiredThrough !== undefined && v <= deltaExpiredThrough) ||
+								(currentVer !== undefined && currentVer > v && currentVer - v > 32000n);
+							if (expired) {
+								aged.push(item);
+								if (agedMin === undefined || v < agedMin) agedMin = v;
+							} else {
+								recent.push(item);
+								if (recentMin === undefined || v < recentMin) recentMin = v;
 							}
 						}
+						const checkBucket = (bucket: typeof cached, minV: bigint, forceFull: boolean) => {
+							if (!bucket.length) return;
+							const queries = bucket.map(({ info }) => ({ dev: info.dev, ino: info.ino, contents: true, atime: false }));
+							const checked = forceFull ? queryChanges(minV, queries) : queryUnchanged(minV, queries);
+							if (!checked) {
+								for (const { key, info } of bucket) {
+									admittedObjects.delete(key);
+									fresh.push(info);
+								}
+							} else {
+								for (const { key, info } of bucket) {
+									if (checked.objects.has(key) || checked.unstable.has(key)) {
+										admittedObjects.delete(key);
+										fresh.push(info);
+									} else {
+										const rec = admittedObjects.get(key);
+										if (rec && rec.version < checked.version) rec.version = checked.version;
+									}
+								}
+							}
+						};
+						if (aged.length) checkBucket(aged, agedMin!, true);
+						if (recent.length) checkBucket(recent, recentMin!, false);
 					}
 					if (!fresh.length) return "cached" as const;
 					const preVersion = queryVersion();
@@ -1914,7 +1935,6 @@ export class LinuxHeldExecBoundary {
 				} catch {
 					/* A failed durable settlement leaves the claim unavailable. */
 				}
-				completedAt = performance.now();
 			}
 			if (active && decision?.observeTiming)
 				try {

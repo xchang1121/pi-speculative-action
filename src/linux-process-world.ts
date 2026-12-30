@@ -252,10 +252,19 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 			actorMetrics: () => backend.actorMetrics(),
 			observeOperations: options.completedOnly
 				? undefined
-				: ({ scope, inputs, cwd, signal, enabled, reuseEnabled, lease }, execute, observe) =>
+				: ({ action, scope, inputs, cwd, signal, enabled, reuseEnabled, lease }, execute, observe) =>
 						backend.observeBindings(
 							scope,
-							() => (enabled && cwd ? backend.observeNative(cwd, scope, signal, execute) : execute()),
+							() =>
+								enabled &&
+								cwd &&
+								!(
+									action &&
+									options.tools.includes(action.tool) &&
+									speculativeConfig().processReuse.actorObservationMode === "provenance"
+								)
+									? backend.observeNative(cwd, scope, signal, execute)
+									: execute(),
 							observe,
 							inputs, reuseEnabled, lease,
 						),

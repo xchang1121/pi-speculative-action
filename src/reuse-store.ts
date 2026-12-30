@@ -536,6 +536,11 @@ export class ArtifactReadView implements VerifiedArtifactClosure {
 			(entry.image !== undefined || (entry.inMemory === true && entry.object !== undefined))
 		);
 	}
+	readImageSync(reference: ArtifactReference): Buffer | undefined {
+		if (this.lifetime.sealed) return undefined;
+		const entry = this.values.get(reference.digest);
+		return entry?.reference.size === reference.size ? entry.image : undefined;
+	}
 	readDirect(reference: ArtifactReference): Buffer | undefined;
 	readDirect(reference: ArtifactReference, scratch: Buffer): Uint8Array | undefined;
 	readDirect(reference: ArtifactReference, scratch?: Buffer): Uint8Array | undefined {
@@ -1018,6 +1023,54 @@ export class ProvenanceCertificateStore {
 		retained?: VerifiedArtifactClosure,
 		resident?: ResidentArtifactPool,
 	): Promise<VerifiedArtifactClosure | undefined> {
+		if (
+			retained instanceof ArtifactReadView &&
+			"weakKey" in input &&
+			input.result.journal.every((item) => item.kind === "output")
+		) {
+			signal?.throwIfAborted();
+			const references = referencedArtifacts(input);
+			const images = new Map<Sha256Digest, Buffer>();
+			let allHeap = true;
+			for (const ref of references) {
+				const existing = images.get(ref.digest);
+				if (existing) {
+					if (existing.length !== ref.size) { allHeap = false; break; }
+					continue;
+				}
+				const image = retained.readImageSync(ref);
+				if (!image) { allHeap = false; break; }
+				images.set(ref.digest, image);
+			}
+			if (allHeap) {
+				let bytes = 0;
+				for (const img of images.values()) bytes += img.length;
+				const maxRead = retained.maxReadBytes;
+				const lookup = (ref: ArtifactReference) => {
+					const img = images.get(ref.digest);
+					if (!img || img.length !== ref.size) throw new Error(`missing artifact ${ref.digest}`);
+					return img;
+				};
+				return Promise.resolve({
+					artifacts: images.size,
+					bytes,
+					memoryBytes: 0,
+					read: (ref) => {
+						const img = lookup(ref);
+						if (img.length > maxRead) throw new Error(`artifact ${ref.digest} exceeds read budget`);
+						return Buffer.from(img);
+					},
+					readRange: async (ref, offset, length) => {
+						const img = lookup(ref);
+						if (!Number.isSafeInteger(offset) || !Number.isSafeInteger(length) || offset < 0 || length < 0 || offset + length > img.length)
+							throw new Error(`invalid artifact range for ${ref.digest}`);
+						if (length > maxRead) throw new Error(`artifact ${ref.digest} range exceeds read budget`);
+						return Buffer.from(img.subarray(offset, offset + length));
+					},
+					dispose: async () => {},
+				});
+			}
+		}
 		return this.read(async (signal) => {
 			const references = "weakKey" in input ? referencedArtifacts(input) : input;
 			return this.artifacts.load(references, signal, retained, { maxStoredBytes: this.limits.maxBytes, resident });
