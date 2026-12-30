@@ -503,6 +503,7 @@ const canReplayObservedProcess = () => {
 export interface LinuxProcessBackendOptions {
 	readonly storeRoot: string;
 	readonly store?: ProvenanceStoreOptions;
+	readonly workspaceSandbox?: WorkspaceSandboxService;
 	readonly heldExecBinary?: string;
 	readonly heldExecObserverBinary?: string;
 	/** Additional host paths that speculative processes must never read. */
@@ -1456,9 +1457,6 @@ function buildSealedChildSummary(
 interface PreparedProcess {
 	readonly computation: ProcessComputation;
 	readonly request: ProcessExecutionRequest;
-	readonly prototype: ExecPrototype;
-	readonly scheduling: ProcessSchedulingContext;
-	readonly preparation: TimelineInterval;
 	readonly reservation: { kind: "work"; readonly key: Sha256Digest; readonly work: ProcessHandoff; readonly joined: boolean };
 	readonly takeReservation: () => PreparedProcess["reservation"];
 	readonly release: () => void;
@@ -1985,13 +1983,12 @@ interface ReplayedActorChild {
 export class LinuxProcessReuseBackend {
 	readonly configuration = currentSpeculativeConfiguration();
 	private readonly observations = new AsyncLocalStorage<NativeObservation>();
-	private readonly preparedByLease = new WeakMap<ComputationLease, {
-		readonly sourceRoot: string; readonly command: string; readonly cwd: string;
-		readonly shell: string; readonly timeout: number | undefined; readonly channel: string | undefined;
-		readonly prototype: ExecPrototype;
-		readonly scheduling: Awaited<ReturnType<LinuxProcessReuseBackend["topLevelPrototype"]>>["scheduling"];
-		readonly preparation: TimelineInterval;
-	}>();
+	useWorkspaceSandbox(workspace: WorkspaceSandboxService): void {
+		this.sharedWorkspace = workspace;
+	}
+	private get replayWorkspace(): WorkspaceSandboxService {
+		return this.sharedWorkspace ?? (this.ownedWorkspace ??= new WorkspaceSandboxService(this.store));
+	}
 	canAdoptProcess(): boolean {
 		return canReplayObservedProcess();
 	}
@@ -2053,7 +2050,8 @@ export class LinuxProcessReuseBackend {
 	private readonly actorCounters: MutableLinuxProcessReuseMetrics = emptyWorldReuseMetrics();
 	private readonly rootWatchers = new Map<string, RootWatchState>();
 	private readonly activeSessionProbes = new Set<{ readonly root: string; readonly probes: SessionProbes }>();
-	private readonly replayWorkspace: WorkspaceSandboxService;
+	private sharedWorkspace?: WorkspaceSandboxService;
+	private ownedWorkspace?: WorkspaceSandboxService;
 	private disposal?: Promise<void>;
 	private producers = 0;
 	constructor(options: LinuxProcessBackendOptions) {
@@ -2065,7 +2063,7 @@ export class LinuxProcessReuseBackend {
 		};
 		configureNativeFilesystem(this.options.heldExecBinary);
 		this.store = new ProvenanceCertificateStore(options.storeRoot, options.store);
-		this.replayWorkspace = new WorkspaceSandboxService(this.store);
+		this.sharedWorkspace = options.workspaceSandbox;
 		this.handoffs = new ProcessHandoffRegistry(
 			this.store,
 			Math.min(speculativeConfig().processReuse.maxCaptureBytes, this.store.limits.maxBytes),
@@ -2597,19 +2595,11 @@ export class LinuxProcessReuseBackend {
 			const sourceRoot = path.resolve(options.sourceRoot);
 			const projection = new ExecutionPathProjection({ sourceRoot, workspaceRoot: sourceRoot });
 			const channel = controlledSubcomputeChannel(request.environment);
-			const stashedLease = nativeObs?.lease;
-			const stashed = stashedLease ? this.preparedByLease.get(stashedLease) : undefined;
-			if (stashed && stashedLease) this.preparedByLease.delete(stashedLease);
-			const reusedPrep = stashed && stashed.sourceRoot === sourceRoot && stashed.command === request.command &&
-				stashed.cwd === path.resolve(request.cwd) && stashed.shell === invocation.shell &&
-				stashed.timeout === request.timeout && stashed.channel === channel?.identity ? stashed : undefined;
-			const cached = !reusedPrep && await TimelineInterval.outside(async () => this.handoffs.mayHaveExecutable(invocation.shell, true) ||
+			const cached = await TimelineInterval.outside(async () => this.handoffs.mayHaveExecutable(invocation.shell, true) ||
 				this.store.mayHaveCertificates(invocation.shell, request.signal));
 			const prepare = () => this.topLevelPrototype(invocation, request, projection);
 			// Only an existing lookup owns preparation time. The native cold path keeps its original clock.
-			const identity = reusedPrep
-				? { prototype: reusedPrep.prototype, scheduling: reusedPrep.scheduling }
-				: cached ? (await TimelineInterval.outside(() => TimelineInterval.collect(prepare))).output
+			const identity = cached ? (await TimelineInterval.outside(() => TimelineInterval.collect(prepare))).output
 				: canAdopt ? await prepare() : undefined;
 			const prototype = canAdopt ? identity?.prototype : undefined;
 			const scheduling = canAdopt ? identity?.scheduling : undefined;
@@ -2664,7 +2654,6 @@ export class LinuxProcessReuseBackend {
 				if (result) return result;
 			}
 			if (!observe) return;
-			if (reusedPrep && canAdopt) TimelineInterval.use(reusedPrep.preparation);
 			request.signal?.throwIfAborted();
 			const ready = await this.resolveReady();
 			const files = this.fileInputs(options.sourceRoot, publishSignal, nativeObs?.inputs);
@@ -3070,13 +3059,11 @@ export class LinuxProcessReuseBackend {
 		const projection = new ExecutionPathProjection({ sourceRoot, workspaceRoot: sourceRoot });
 		const { invocation } = input;
 		const ready = await this.resolveReady();
-		const { output: { prototype, scheduling }, computation: preparation } = await TimelineInterval.outside(() =>
-			TimelineInterval.measure(() => {
-				if (!request || !pathContains(sourceRoot, path.resolve(request.cwd))) throw new Error("process cwd is unmapped");
-				assertInvocationMatches(invocation, request);
-				return this.topLevelPrototype(invocation, request, projection);
-			}),
-		);
+		const { prototype } = await TimelineInterval.outside(() => {
+			if (!request || !pathContains(sourceRoot, path.resolve(request.cwd))) throw new Error("process cwd is unmapped");
+			assertInvocationMatches(invocation, request);
+			return this.topLevelPrototype(invocation, request, projection);
+		});
 		const keys = processLookupKeys(prototype);
 		const reserved = await TimelineInterval.outside(() => this.acquireProcess(keys, {
 			projection, scope, signal, computation: session, waiterLease: session.lease,
@@ -3086,17 +3073,11 @@ export class LinuxProcessReuseBackend {
 			},
 		}));
 		if (reserved.kind === "work") {
-			this.preparedByLease.set(session.lease, {
-				sourceRoot, command: request!.command, cwd: path.resolve(request!.cwd),
-				shell: invocation.shell, timeout: request!.timeout,
-				channel: controlledSubcomputeChannel(request!.environment)?.identity,
-				prototype, scheduling, preparation,
-			});
 			const reservation = { ...reserved, key: keys.weakKey };
 			let transferred = false;
 			return {
 				kind: "work" as const,
-				computation: session, request: request!, prototype, scheduling, preparation, reservation,
+				computation: session, request: request!, reservation,
 				takeReservation: () => { transferred = true; return reservation; },
 				release: () => { if (!transferred) this.handoffs.withdraw(reserved.work); },
 			};
@@ -3372,14 +3353,12 @@ export class LinuxProcessReuseBackend {
 							session.prepared = undefined;
 							const reused = prior?.request === request ? prior : undefined;
 							if (prior && !reused) prior.release();
-							const { output: prototype, computation: preparation } = reused
-								? { output: reused.prototype, computation: reused.preparation }
-								: await TimelineInterval.outside(() =>
-										TimelineInterval.measure(() =>
-											this.topLevelPrototype(invocation, request, session.projection, environment, session.scheduling)
-												.then((entry) => entry.prototype),
-										),
-									);
+							const { output: { prototype, scheduling }, computation: preparation } = await TimelineInterval.outside(() =>
+								TimelineInterval.measure(() =>
+									this.topLevelPrototype(invocation, request, session.projection, environment),
+								),
+							);
+							session.scheduling = scheduling;
 							this.add(session.task, "wholeCommandRequests");
 							const result = await this.executeRequest(
 								session,
@@ -3445,7 +3424,7 @@ export class LinuxProcessReuseBackend {
 		});
 		const invocation = input.invocation;
 		const token = randomBytes(32).toString("hex");
-		const scheduling = prepared?.scheduling ?? forkedProcessScheduling(await captureProcessScheduling(process.pid));
+		const scheduling = forkedProcessScheduling(await captureProcessScheduling(process.pid));
 		const processRoot = await mkdtemp(path.join(input.workspace.processRoot, "session-"));
 		await using allocation = new LeaseScope();
 		let committed = false;
@@ -3607,7 +3586,7 @@ export class LinuxProcessReuseBackend {
 			return this.resetNativeObservation()
 				.finally(() => this.publications.drain())
 				.finally(() =>
-					Promise.all([this.replayWorkspace.dispose(), this.store.dispose(), handoffs]),
+					Promise.all([this.ownedWorkspace?.dispose(), this.store.dispose(), handoffs]),
 				)
 				.finally(() => this.closeRootWatchers());
 		}));

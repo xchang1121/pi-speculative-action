@@ -130,7 +130,6 @@ export class LinuxOverlayfsCapabilityRegistry {
 /** Mount a private copy-on-write view in the caller's mount namespace. */
 export async function mountLinuxOverlayfs(input: {
 	readonly lowerRoot: string;
-	readonly extraLowerDirs?: readonly string[];
 	readonly privateRoot: string;
 	readonly preserveHardlinks?: boolean;
 	readonly options?: LinuxOverlayfsOptions;
@@ -139,7 +138,7 @@ export async function mountLinuxOverlayfs(input: {
 	const { capabilityRegistry } = input;
 	const capability = await capabilityRegistry.capability(input.options);
 	if (!capability.available) throw new Error(capability.detail);
-	if (capability.driver === "kernel" && !input.extraLowerDirs?.length) {
+	if (capability.driver === "kernel") {
 		const kernelControl = await kernelOverlayControl();
 		if (kernelControl) {
 			return startLinuxOverlayfs({
@@ -307,7 +306,6 @@ async function startLinuxOverlayfs(
 	input: ResolvedOverlayfs & {
 		readonly privateRoot: string;
 		readonly lowerRoot: string;
-		readonly extraLowerDirs?: readonly string[];
 		readonly preserveHardlinks?: boolean;
 		readonly onDegraded?: (detail: string) => void;
 	},
@@ -315,7 +313,6 @@ async function startLinuxOverlayfs(
 	const {
 		privateRoot,
 		lowerRoot,
-		extraLowerDirs = [],
 		preserveHardlinks = true,
 		binary,
 		fusermountBinary,
@@ -324,15 +321,13 @@ async function startLinuxOverlayfs(
 	const root = path.join(privateRoot, "workspace");
 	const upperRoot = path.join(privateRoot, "upper");
 	const workRoot = path.join(privateRoot, "work");
-	const lowerDirs = [...extraLowerDirs, lowerRoot];
-	for (const value of [...lowerDirs, upperRoot, workRoot]) assertOverlayOptionPath(value);
+	for (const value of [lowerRoot, upperRoot, workRoot]) assertOverlayOptionPath(value);
 	await mapFilesystem([root, upperRoot, workRoot], (directory) => mkdir(directory, { recursive: true }));
-	if (extraLowerDirs.length) await Promise.all(extraLowerDirs.map((directory) => lstat(directory)));
 	const backing = await Promise.all([lowerRoot, upperRoot, workRoot].map((directory) => lstat(directory)));
 	if (!backing.every((directory) => directory.isDirectory() && directory.dev === backing[0]!.dev))
 		throw new Error("OverlayFS lower, upper, and work roots must share one backing filesystem");
 	if ((backing[0]!.mode & 0o7777) !== (backing[1]!.mode & 0o7777)) await chmod(upperRoot, backing[0]!.mode & 0o7777);
-	if (input.driver === "kernel" && input.kernelControl && !extraLowerDirs.length) {
+	if (input.driver === "kernel" && input.kernelControl) {
 		const control = input.kernelControl;
 		const [cLower, cUpper, cWork, cRoot] = await Promise.all([
 			realpath(lowerRoot),
@@ -365,8 +360,8 @@ async function startLinuxOverlayfs(
 		};
 	}
 	const mountOpts = preserveHardlinks
-		? `clone_fd,preserve_hardlinks,lowerdir=${lowerDirs.join(":")},upperdir=${upperRoot},workdir=${workRoot}`
-		: `clone_fd,lowerdir=${lowerDirs.join(":")},upperdir=${upperRoot},workdir=${workRoot}`;
+		? `clone_fd,preserve_hardlinks,lowerdir=${lowerRoot},upperdir=${upperRoot},workdir=${workRoot}`
+		: `clone_fd,lowerdir=${lowerRoot},upperdir=${upperRoot},workdir=${workRoot}`;
 	const child = spawn(
 		binary,
 		["-f", "-o", mountOpts, root],

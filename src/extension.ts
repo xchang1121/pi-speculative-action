@@ -448,6 +448,7 @@ async function installController(
 			() => dependencies.createWorkspaceSandboxService?.() ?? new WorkspaceSandboxService(),
 		);
 		workspaceSandbox.useContentStore(processBackend.store);
+		processBackend.useWorkspaceSandbox(workspaceSandbox);
 		const processWorld = configuration.run(() =>
 			createRestorableProcessExecutionWorld({
 				backend: processBackend,

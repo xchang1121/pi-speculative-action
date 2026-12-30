@@ -31,7 +31,7 @@ import {
 	type Sha256Digest,
 } from "./primitives.ts";
 import { ensureNativeFilesystem, nativeFilesystem } from "./process-startup.mjs";
-import { RuntimeLifecycleLane } from "./runtime-lifecycle.ts";
+import { RuntimeLifecycleLane, SharedAbortScope, waitForCompletion } from "./runtime-lifecycle.ts";
 import { TimelineInterval } from "./task-timing.ts";
 /** An unaccepted observation crossed an object version and may be captured again as a whole. */
 export class FilesystemCaptureChangedError extends Error {}
@@ -1387,6 +1387,14 @@ export function rememberCapture(
 export async function hashExecutableFile(target: string, signal?: AbortSignal): Promise<`sha256:${string}`> {
 	return `sha256:${(await captureFileDigest(target, Infinity, signal, false)).hash}`;
 }
+interface InflightFileDigest {
+	readonly scope: SharedAbortScope;
+	promise: Promise<
+		| { readonly ok: true; readonly result: StableFilesystemCapture }
+		| { readonly ok: false; readonly error: unknown }
+	>;
+}
+const inflightFileDigests = new Map<string, InflightFileDigest>();
 /** A dependency's content digest: an unchanged file validates by its identity (a runtime's image and libraries on every reuse). */
 export async function captureFileDigest(
 	target: string,
@@ -1402,6 +1410,60 @@ export async function captureFileDigest(
 	const cached = Number(stat.size) <= maxBytes ? cachedCapture(stat, target) : undefined;
 	signal?.throwIfAborted();
 	if (cached) return cached.stat === stat ? cached : { ...cached, stat, realPath: target };
+	const eligible =
+		stat.isFile() &&
+		stat.nlink > 0n &&
+		!(stat instanceof NativeBigIntStats && stat.unsettledFrozen) &&
+		(!Number.isFinite(maxBytes) || stat.size <= BigInt(Math.floor(maxBytes))) &&
+		settledFilesystemStat(stat, Date.now(), target);
+	if (!eligible) return captureStableFile(target, maxBytes, false, { stat, verifyPath, view }, signal);
+	const id = fileIdentity(stat);
+	for (let attempt = 0; attempt < 2; attempt++) {
+		signal?.throwIfAborted();
+		const cachedNow = Number(stat.size) <= maxBytes ? cachedCapture(stat, target) : undefined;
+		if (cachedNow) return cachedNow.stat === stat ? cachedNow : { ...cachedNow, stat, realPath: target };
+		let entry = inflightFileDigests.get(id);
+		const isLeader = !entry || entry.scope.signal.aborted;
+		let release: (() => void) | undefined;
+		if (isLeader) {
+			const scope = new SharedAbortScope();
+			release = scope.acquire(signal);
+			const leaderLimit = Number.isSafeInteger(Number(stat.size)) ? Number(stat.size) : maxBytes;
+			const created: InflightFileDigest = { scope, promise: Promise.resolve({ ok: false as const, error: undefined }) };
+			created.promise = captureStableFile(target, leaderLimit, false, { stat, verifyPath, view }, scope.signal)
+				.then(
+					(result) => ({ ok: true as const, result }),
+					(error) => ({ ok: false as const, error }),
+				)
+				.finally(() => {
+					if (inflightFileDigests.get(id) === created) inflightFileDigests.delete(id);
+				});
+			inflightFileDigests.set(id, created);
+			entry = created;
+		} else {
+			release = entry!.scope.acquire(signal);
+		}
+		let settled;
+		try {
+			settled = await waitForCompletion(entry!.promise, signal);
+		} finally {
+			release();
+		}
+		signal?.throwIfAborted();
+		if (settled.status !== "completed") continue;
+		const outcome = settled.value;
+		if (outcome.ok) {
+			if (isLeader) return outcome.result;
+			return {
+				hash: outcome.result.hash,
+				bytesRead: Number(stat.size),
+				realPath: target,
+				stat,
+				shared: true,
+			};
+		}
+		if (isLeader) throw outcome.error;
+	}
 	return captureStableFile(target, maxBytes, false, { stat, verifyPath, view }, signal);
 }
 function directoryImage(

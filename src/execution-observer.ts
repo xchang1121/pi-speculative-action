@@ -1454,7 +1454,7 @@ function operandFollowsFinal(record: BinaryRecord, slot = 0): boolean {
 	if (name === "newfstatat" || name === "fstatat" || name === "faccessat2" || name === "fchmodat2" || name === "utimensat")
 		return (Number(args[3] ?? 0n) & 0x100) === 0;
 	if (name === "fchownat" || name === "execveat") return (Number(args[4] ?? 0n) & 0x100) === 0;
-	if (name === "open" || name === "openat") {
+	if (name === "open" || name === "openat" || name === "openat2") {
 		const flags = openFlagsOf(record);
 		return (flags & fsFlags.O_NOFOLLOW) === 0 && (flags & LINUX_O_CREAT_EXCL) !== LINUX_O_CREAT_EXCL;
 	}

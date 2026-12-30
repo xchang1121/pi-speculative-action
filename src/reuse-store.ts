@@ -230,13 +230,10 @@ export class ArtifactCAS {
 	private cachedDescriptors = 0;
 	constructor(
 		root: string,
-		publish: typeof publishImmutable | { [persistCaptured]: typeof publishImmutable } = { [persistCaptured]: publishImmutable },
+		publish: { [persistCaptured]: typeof publishImmutable } = { [persistCaptured]: publishImmutable },
 	) {
 		this.root = path.resolve(root);
-		// Only the store's immutable writer can borrow an image held by other live certificates.
-		this.publish = typeof publish === "function"
-			? (target, bytes, ...rest) => publish(target, Buffer.from(bytes), ...rest)
-			: publish[persistCaptured];
+		this.publish = publish[persistCaptured];
 	}
 	get capturing(): boolean {
 		return !!this.capture.getStore();
@@ -1768,7 +1765,7 @@ export class ProvenanceCertificateStore {
 		return this.exclusive(
 			async (database) => {
 				const before = await this.inventory(database);
-				await mapFilesystem(await this.payloadRoots(), (root) => rm(root, { recursive: true, force: true }));
+				await rm(this.artifacts.root, { recursive: true, force: true });
 				database.exec(
 					"DELETE FROM certificates; DELETE FROM dependency_sets; DELETE FROM input_versions; DELETE FROM changes WHERE path <> ''",
 				);
@@ -1902,7 +1899,6 @@ export class ProvenanceCertificateStore {
 				}
 			});
 		}
-		await mapFilesystem(inventory.retiredRoots, (root) => rm(root, { recursive: true, force: true }));
 		return result;
 	}
 	private async inventory(control?: DatabaseSync): Promise<StoreInventory> {
@@ -1956,8 +1952,7 @@ export class ProvenanceCertificateStore {
 			};
 		});
 		const keys = await read("SELECT path FROM changes WHERE path NOT IN ('', '.clear', 'dependency_sets')");
-		const roots = await this.payloadRoots();
-		const paths = (await mapFilesystem(roots, filesUnder)).flat();
+		const paths = await filesUnder(this.artifacts.root);
 		const artifacts = new Map<Sha256Digest, StoredFile>();
 		const objects: StoredFile[] = [
 			...records,
@@ -1984,15 +1979,7 @@ export class ProvenanceCertificateStore {
 		const present = new Set(objects.map((record) => record.key));
 		for (const { path: key } of keys)
 			if (typeof key === "string" && !present.has(key)) objects.push({ key, bytes: 0, modifiedAt: 0 });
-		return { roots: records, artifacts, nodes, nodeChildren, objects, retiredRoots: roots.slice(1) };
-	}
-	private async payloadRoots(): Promise<readonly string[]> {
-		return [
-			this.artifacts.root,
-			...((await readdir(this.root).catch(ignoreMissing)) ?? [])
-				.filter((name) => /^\.clear-[0-9a-f-]{36}$/.test(name))
-				.map((name) => path.join(this.root, name)),
-		];
+		return { roots: records, artifacts, nodes, nodeChildren, objects };
 	}
 	private objectKey(target: string): string {
 		return path.relative(this.root, target).split(path.sep).join("/");
@@ -2313,7 +2300,6 @@ interface StoreInventory {
 	readonly nodes: ReadonlyMap<string, StoredFile>;
 	readonly nodeChildren: ReadonlyMap<string, readonly string[]>;
 	readonly objects: readonly StoredFile[];
-	readonly retiredRoots: readonly string[];
 }
 async function filesUnder(root: string): Promise<readonly string[]> {
 	try {

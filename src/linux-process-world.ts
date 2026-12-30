@@ -188,6 +188,7 @@ export function createLinuxProcessExecutionWorld(options: LinuxProcessExecutionW
 	const workspaceSandbox = suppliedWorkspace ?? new WorkspaceSandboxService();
 	const ownsWorkspaceSandbox = suppliedWorkspace === undefined;
 	workspaceSandbox.useContentStore(backend.store);
+	backend.useWorkspaceSandbox(workspaceSandbox);
 	const { driver, overlayfsBinary, fusermountBinary, thinkfsBinary, thinkfsStoreDir } = options;
 	// Processes observe their inputs' times and inodes: an overlay over the workspace itself shows the Actor's own.
 	const workspaceOptions = {

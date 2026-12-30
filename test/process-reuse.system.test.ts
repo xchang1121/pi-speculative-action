@@ -3101,3 +3101,151 @@ test("monotonic trace, transaction boundary, and SessionWriteIndex reject post-e
 		nowSpy.mockRestore();
 	}
 });
+
+test.skipIf(process.platform !== "linux")(
+	"native takeover re-binds live umask instead of reusing speculative preparation identity",
+	async () => {
+		const fixture = await createLinuxProcessBenchmark("pi-reuse-takeover-umask-");
+		onTestFinished(async () => fixture.dispose());
+		const originalUmask = process.umask();
+		try {
+			await fixture.prepare();
+			const seed = path.join(fixture.workspace, "seed.txt");
+			await writeFile(seed, "v1\n");
+			const cfg = resolveSpeculativeConfig({
+				processReuse: {
+					replayAcceptedTaints: [
+						"clock",
+						"random",
+						"pid_observation",
+						"descriptor_observation",
+						"confinement_observation",
+					],
+				},
+			});
+			await withSpeculativeConfig(cfg, async () => {
+				const cmd = "cat seed.txt && umask";
+				// 1. Publish a valid certificate under umask 022 with seed.txt = "v1\n".
+				process.umask(0o22);
+				const warm = await fixture.backend.observeBindings(
+					{ sessionID: "umask-takeover", turnID: "t1" },
+					() => fixture.tool.execute("u-warm", { command: cmd }),
+					() => {},
+				);
+				expect(textOutput(warm)).toContain("0022");
+				await expect.poll(() => fixture.backend.actorMetrics().wholeCommandPublished, { timeout: 10_000 }).toBeGreaterThanOrEqual(1);
+
+				// 2. Temporarily dirty seed.txt so prepareProcess(umask=022) misses the cert and reserves work on lease.
+				await writeFile(seed, "v2\n");
+				const lease = new ComputationLease();
+				const prepared = await fixture.backend.prepareProcess(
+					{
+						sourceRoot: fixture.workspace,
+						invocation: fixture.invocation({ command: cmd }).process!,
+						scope: { sessionID: "umask-takeover", turnID: "t2" },
+						lease,
+					},
+					{ command: cmd, cwd: fixture.workspace, environment: fixture.environment, onData: () => {} },
+				);
+				expect(prepared?.kind).toBe("work");
+
+				// 3. Restore seed.txt so the 022 cert is valid again, change live umask to 077, and take over on the same lease.
+				await writeFile(seed, "v1\n");
+				process.umask(0o77);
+				expect(lease.claimLaunch("authoritative")).toBe(true);
+				if (prepared?.kind === "work") prepared.release();
+				const takeover = await fixture.backend.observeBindings(
+					{ sessionID: "umask-takeover", turnID: "t2" },
+					() => fixture.tool.execute("u-takeover", { command: cmd }),
+					() => {},
+					undefined,
+					true,
+					lease,
+				);
+				expect(textOutput(takeover)).toContain("0077");
+				expect(textOutput(takeover)).not.toContain("0022");
+
+				// 4. Verify the 077 takeover execution was NOT sealed under stale 022 identity (no cache poisoning).
+				await expect.poll(() => fixture.backend.actorMetrics().wholeCommandPublished, { timeout: 10_000 }).toBeGreaterThanOrEqual(2);
+				process.umask(0o22);
+				const verify022 = await fixture.backend.observeBindings(
+					{ sessionID: "umask-takeover", turnID: "t3" },
+					() => fixture.tool.execute("u-verify-022", { command: cmd }),
+					() => {},
+				);
+				expect(textOutput(verify022)).toContain("0022");
+				expect(textOutput(verify022)).not.toContain("0077");
+			});
+		} finally {
+			process.umask(originalUmask);
+		}
+	},
+);
+
+test.skipIf(process.platform !== "linux")(
+	"captureFileDigest coalesces concurrent settled reads with abort and error isolation",
+	async () => {
+		const root = await directories.create();
+		const big = path.join(root, "binary.bin");
+		// Larger than chunkBytes (256KB) so captureStableFile goes through async streaming read.
+		const payload = Buffer.alloc(1024 * 1024, 0x5a);
+		await writeFile(big, payload);
+		// Settle mtime/ctime well into the past so settledFilesystemStat returns true.
+		const past = new Date(Date.now() - 60_000);
+		await utimes(big, past, past);
+		const stat = lstatSync(big, { bigint: true });
+		// Wait past ctime quiet window (utimes updates ctime).
+		const quietMs = resolveSpeculativeConfig().filesystem.timestampQuietMs;
+		await new Promise((r) => setTimeout(r, quietMs + 50));
+
+		// 1. Concurrent callers share one in-flight read and isolate leader abort.
+		const link = path.join(root, "binary-alias");
+		await symlink(big, link);
+		const leaderAbort = new AbortController();
+		const calls = Array.from({ length: 12 }, (_, i) =>
+			captureFileDigest(
+				i % 2 === 0 ? big : link,
+				Infinity,
+				i === 0 ? leaderAbort.signal : undefined,
+				false,
+				undefined,
+				stat,
+			),
+		);
+		leaderAbort.abort(new Error("caller-0-cancelled"));
+		const settled = await Promise.allSettled(calls);
+		expect(settled[0]!.status).toBe("rejected");
+		const expectedHash = sha256Digest(payload).slice("sha256:".length);
+		for (let i = 1; i < settled.length; i++) {
+			const entry = settled[i]!;
+			expect(entry.status).toBe("fulfilled");
+			if (entry.status === "fulfilled") {
+				expect(entry.value.hash).toBe(expectedHash);
+				expect(entry.value.bytesRead).toBe(payload.length);
+				expect(entry.value.shared).toBe(true);
+			}
+		}
+
+		// 2. Leader failure on an invalid alias path must not fail followers on the valid path.
+		const big2 = path.join(root, "binary2.bin");
+		const payload2 = Buffer.alloc(512 * 1024, 0x3c);
+		await writeFile(big2, payload2);
+		await utimes(big2, past, past);
+		const stat2 = lstatSync(big2, { bigint: true });
+		await new Promise((r) => setTimeout(r, quietMs + 50));
+		const missingPath = path.join(root, "gone-alias");
+		const [badRes, goodRes1, goodRes2] = await Promise.allSettled([
+			captureFileDigest(missingPath, Infinity, undefined, false, undefined, stat2),
+			captureFileDigest(big2, Infinity, undefined, false, undefined, stat2),
+			captureFileDigest(big2, Infinity, undefined, false, undefined, stat2),
+		]);
+		expect(badRes.status).toBe("rejected");
+		expect(goodRes1.status).toBe("fulfilled");
+		expect(goodRes2.status).toBe("fulfilled");
+		if (goodRes1.status === "fulfilled" && goodRes2.status === "fulfilled") {
+			const h2 = sha256Digest(payload2).slice("sha256:".length);
+			expect(goodRes1.value.hash).toBe(h2);
+			expect(goodRes2.value.hash).toBe(h2);
+		}
+	},
+);
