@@ -258,6 +258,67 @@ linux("rebinds missing names when only their unregistered ancestors change", asy
 		await rm(root, { recursive: true, force: true });
 	}
 });
+
+linux("caches non-ephemeral absence in validatedNodes and compiledSeal and invalidates on creation or parent digest change", async () => {
+	const root = await mkdtemp(path.join(os.homedir(), "pi-abs-cache-")), dir = path.join(root, "dir");
+	const binary = await resolveLinuxExecHelper(process.env.PI_SPEC_HELD_EXEC);
+	nativeProcessLibrary(binary);
+	const proof = executionDomainProof(await executionDomainCollector(binary), root);
+	const sharedCache = createSharedValidationCache();
+	const file = { kind: "file", role: "input", path: path.join(root, "known"), contentDigest: sha256Digest("known") } as const;
+	const absent = { kind: "absence", path: path.join(dir, "missing") } as const;
+	const tree = createEvidenceTree([file, absent])!;
+	try {
+		await writeFile(file.path, "known");
+		await mkdir(dir);
+		// 1. First validation populates validatedNodes and compiles seal plan.
+		const snap1 = proof.snapshot();
+		const res1 = await withDependencyValidationScope({
+			sharedCache, cacheVersion: () => proof.version(), cacheChanges: (v, inputs) => proof.changes(v, inputs),
+		}, validate => validate({ complete: true, taints: [], tree }, { collectProofs: "compiled" }));
+		expect(res1.status).toBe("valid");
+		if (res1.status !== "valid") throw new Error("expected valid");
+		expect(res1.validatedNode).toBeDefined();
+		let compiledPlan: unknown;
+		const seal1 = snap1.seal([file, absent], p => p, undefined, res1.proofs, true, {
+			trustCapturedChains: true,
+			onCompiled: (compiled) => {
+				compiledPlan = compiled;
+				res1.validatedNode!.compiledSeal = compiled;
+			},
+		});
+		expect(seal1()).toBe(true);
+		expect(compiledPlan).toBeDefined();
+		// 2. Repeat validation hits O(1) compiledSeal without rebuilding proofs.
+		const res2 = await withDependencyValidationScope({
+			sharedCache, cacheVersion: () => proof.version(), cacheChanges: (v, inputs) => proof.changes(v, inputs),
+		}, validate => validate({ complete: true, taints: [], tree }, { collectProofs: "compiled" }));
+		expect(res2.status).toBe("valid");
+		if (res2.status !== "valid") throw new Error("expected valid");
+		expect(res2.compiledSeal).toBe(compiledPlan);
+		expect(proof.snapshot().sealCompiled(res2.compiledSeal!)()).toBe(true);
+		// 3. Creating the previously absent file evicts validatedNodes/compiledSeal and returns stale.
+		await writeFile(absent.path, "appeared");
+		const res3 = await withDependencyValidationScope({
+			sharedCache, cacheVersion: () => proof.version(), cacheChanges: (v, inputs) => proof.changes(v, inputs),
+		}, validate => validate({ complete: true, taints: [], tree }, { collectProofs: "compiled" }));
+		expect(res3.status).toBe("stale");
+		expect(sharedCache.validatedNodes.has(tree.id)).toBe(false);
+		// 4. Absence with parentEntriesDigest must fail seal when an unrelated sibling is added to dir.
+		await rm(absent.path);
+		const parentDigestDep = {
+			kind: "absence", path: absent.path, parentEntriesDigest: sha256Digest("[]"),
+		} as const;
+		const snap4 = proof.snapshot();
+		const sealParent = snap4.seal([parentDigestDep], p => p);
+		expect(sealParent()).toBe(true);
+		await writeFile(path.join(dir, "sibling"), "x");
+		expect(sealParent()).toBe(false);
+	} finally {
+		proof.close();
+		await rm(root, { recursive: true, force: true });
+	}
+});
 linux.each([1, 1366])("keeps continuous input proof across %s dependencies", { timeout: 30_000 }, async (count) => {
 	const root = await mkdtemp(path.join(os.homedir(), "pi-input-proof-")), directory = path.join(root, "inputs");
 	const binary = await resolveLinuxExecHelper(process.env.PI_SPEC_HELD_EXEC);

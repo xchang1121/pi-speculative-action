@@ -465,46 +465,30 @@ export async function executionDomainCollector(binary: string) {
 					}
 					if (cached.length) {
 						const currentVer = queryVersion();
-						const recent: typeof cached = [];
-						const aged: typeof cached = [];
-						let recentMin: bigint | undefined;
-						let agedMin: bigint | undefined;
+						const buckets: Array<{ items: typeof cached; min?: bigint; forceFull: boolean }> = [
+							{ items: [], forceFull: true },
+							{ items: [], forceFull: false },
+						];
 						for (const item of cached) {
 							const v = admittedObjects.get(item.key)!.version;
-							const expired =
-								(deltaExpiredThrough !== undefined && v <= deltaExpiredThrough) ||
-								(currentVer !== undefined && currentVer > v && currentVer - v > 32000n);
-							if (expired) {
-								aged.push(item);
-								if (agedMin === undefined || v < agedMin) agedMin = v;
-							} else {
-								recent.push(item);
-								if (recentMin === undefined || v < recentMin) recentMin = v;
-							}
+							const b = buckets[(deltaExpiredThrough !== undefined && v <= deltaExpiredThrough) || (currentVer !== undefined && currentVer > v && currentVer - v > 32000n) ? 0 : 1]!;
+							b.items.push(item);
+							if (b.min === undefined || v < b.min) b.min = v;
 						}
-						const checkBucket = (bucket: typeof cached, minV: bigint, forceFull: boolean) => {
-							if (!bucket.length) return;
-							const queries = bucket.map(({ info }) => ({ dev: info.dev, ino: info.ino, contents: true, atime: false }));
-							const checked = forceFull ? queryChanges(minV, queries) : queryUnchanged(minV, queries);
-							if (!checked) {
-								for (const { key, info } of bucket) {
+						for (const { items, min, forceFull } of buckets) {
+							if (!items.length) continue;
+							const queries = items.map(({ info }) => ({ dev: info.dev, ino: info.ino, contents: true, atime: false }));
+							const checked = forceFull ? queryChanges(min!, queries) : queryUnchanged(min!, queries);
+							for (const { key, info } of items) {
+								if (!checked || checked.objects.has(key) || checked.unstable.has(key)) {
 									admittedObjects.delete(key);
 									fresh.push(info);
-								}
-							} else {
-								for (const { key, info } of bucket) {
-									if (checked.objects.has(key) || checked.unstable.has(key)) {
-										admittedObjects.delete(key);
-										fresh.push(info);
-									} else {
-										const rec = admittedObjects.get(key);
-										if (rec && rec.version < checked.version) rec.version = checked.version;
-									}
+								} else {
+									const rec = admittedObjects.get(key);
+									if (rec && rec.version < checked.version) rec.version = checked.version;
 								}
 							}
-						};
-						if (aged.length) checkBucket(aged, agedMin!, true);
-						if (recent.length) checkBucket(recent, recentMin!, false);
+						}
 					}
 					if (!fresh.length) return "cached" as const;
 					const preVersion = queryVersion();
@@ -1190,44 +1174,40 @@ export function bindExecutionDomainProof(
 							const strength = dependencyContinuityStrength(input, ephemeralAbsence);
 							const admitLeaf = !ephemeralAbsence;
 							if (input.kind === "absence") {
+								const wantEntryProof = admitLeaf && strength !== "binding" && input.parentEntriesDigest === undefined;
+								const absenceLabel = (p: string) => `absence(${logical})->${p}`;
 								const absenceProof = capturedProofs?.get(target);
 								if (absenceProof?.kind === "absence") {
 									const { firstMissing, existingPrefix: prefix } = absenceProof;
 									if (!ensureMissingChecked(firstMissing, ephemeralAbsence)) continue;
-									const entryName = directMissingEntryName(prefix, firstMissing);
-									const dirNode = absenceProof.resolvedChain?.length ? absenceProof.resolvedChain[0] : absenceProof.chain[0];
-									const useEntryProof = admitLeaf && strength !== "binding" && Boolean(entryName && dirNode);
+									const entryName = wantEntryProof ? directMissingEntryName(prefix, firstMissing) : undefined;
+									const dirNode = absenceProof.resolvedChain?.[0] ?? absenceProof.chain[0];
+									const useEntryProof = Boolean(entryName && dirNode);
 									const prefixStrength: DependencyContinuityStrength = useEntryProof ? "binding" : strength;
-									if (useEntryProof)
-										bindingSet.addEntry(dirNode!.dev, dirNode!.ino, entryName!, `absence(${logical})->${firstMissing}`);
+									if (useEntryProof) bindingSet.addEntry(dirNode!.dev, dirNode!.ino, entryName!, absenceLabel(firstMissing));
 									const prior = checkedPrefixes.get(prefix);
-									if (prior && prior.strength === prefixStrength && prior.admit === admitLeaf &&
-										prior.proof.chain === absenceProof.chain && prior.proof.resolvedPath === absenceProof.resolvedPath &&
-										prior.proof.resolvedChain === absenceProof.resolvedChain && prior.proof.resolvedMode === absenceProof.resolvedMode) continue;
+									if (prior?.strength === prefixStrength && prior.admit === admitLeaf && prior.proof.chain === absenceProof.chain &&
+										prior.proof.resolvedPath === absenceProof.resolvedPath && prior.proof.resolvedChain === absenceProof.resolvedChain && prior.proof.resolvedMode === absenceProof.resolvedMode) continue;
 									checkedPrefixes.set(prefix, { proof: absenceProof, strength: prefixStrength, admit: admitLeaf });
-									const targetLabel = `absence(${logical})->${prefix}`;
+									const label = absenceLabel(prefix);
 									if (admitLeaf && strength !== "binding" && canTrustDirectChain(absenceProof)) {
-										recordTrustedChain(absenceProof.chain, prefix, prefixStrength, true, targetLabel);
+										recordTrustedChain(absenceProof.chain, prefix, prefixStrength, true, label);
 									} else {
-										observe(prefix, prefixStrength, admitLeaf, targetLabel);
-										verifyCapturedProof(prefix, absenceProof, prefixStrength, admitLeaf, targetLabel, target);
+										observe(prefix, prefixStrength, admitLeaf, label);
+										verifyCapturedProof(prefix, absenceProof, prefixStrength, admitLeaf, label, target);
 									}
 									continue;
 								}
-								if (requireAllCapturedProofs) {
-									fail(`missing_validation_proof:${target}`);
-									continue;
-								}
+								if (requireAllCapturedProofs) { fail(`missing_validation_proof:${target}`); continue; }
 								const { firstMissing, existingPrefix } = resolveMissingPrefix(target, lookedUp, missingResolved, sealOptions?.statLookup);
 								target = existingPrefix;
 								if (ephemeralAbsence) ephemeralCheckedNames.add(firstMissing);
-								const entryName = admitLeaf && strength !== "binding" ? directMissingEntryName(target, firstMissing) : undefined;
+								const entryName = wantEntryProof ? directMissingEntryName(target, firstMissing) : undefined;
 								if (entryName) {
-									const mayHaveSymlink = observe(target, "binding", true, `absence(${logical})->${target}`);
+									const mayHaveSymlink = observe(target, "binding", true, absenceLabel(target));
 									const dirInfo = lookedUp.get(target);
 									if (dirInfo && !mayHaveSymlink && dirInfo.isDirectory) {
-										if (!ensureMissingChecked(firstMissing, false)) continue;
-										bindingSet.addEntry(dirInfo.dev, dirInfo.ino, entryName, `absence(${logical})->${firstMissing}`);
+										if (ensureMissingChecked(firstMissing, false)) bindingSet.addEntry(dirInfo.dev, dirInfo.ino, entryName, absenceLabel(firstMissing));
 										continue;
 									}
 								}
@@ -1272,35 +1252,30 @@ export function bindExecutionDomainProof(
 								continue;
 							}
 							const hasObjProof = objProof?.kind === "object";
-							const mayHaveSymlink = observe(target, strength, admitLeaf, targetLabel, !hasObjProof && reqBlocks, !hasObjProof && reqBlksize);
+							const reqB = !hasObjProof && reqBlocks, reqS = !hasObjProof && reqBlksize;
+							const mayHaveSymlink = observe(target, strength, admitLeaf, targetLabel, reqB, reqS);
 							const needsResolve = noFollowLeaf ? Boolean(lookedUp.get(path.dirname(target))?.hasSymlink) : mayHaveSymlink;
 							let symlinkResolved = true;
 							if (hasObjProof) {
 								verifyCapturedProof(target, objProof, strength, admitLeaf, targetLabel, target);
 								if (admitLeaf && (reqBlocks || reqBlksize)) {
 									const followedTerminal = !noFollowLeaf && objProof.resolvedPath && objProof.resolvedChain && objProof.resolvedMode === "follow";
-									const terminalPath = followedTerminal ? objProof.resolvedPath! : target;
 									const terminalNode = followedTerminal ? objProof.resolvedChain![0] : objProof.chain[0];
 									if (terminalNode)
-										admitObject(terminalNode.dev, terminalNode.ino, terminalPath, reqBlocks, reqBlksize, terminalNode);
+										admitObject(terminalNode.dev, terminalNode.ino, followedTerminal ? objProof.resolvedPath! : target, reqBlocks, reqBlksize, terminalNode);
 								}
 							} else if (capturedProofs?.size && input.kind === "symlink") {
-								const parentPath = path.dirname(target);
-								const parentProof = capturedProofs.get(parentPath);
-								if (parentProof?.kind === "object")
-									verifyExactChain(parentPath, parentProof.chain, target);
+								const parentProof = capturedProofs.get(path.dirname(target));
+								if (parentProof?.kind === "object") verifyExactChain(path.dirname(target), parentProof.chain, target);
 							}
 							// Preserve symlink lookup ancestors as well as the resolved object's ancestors.
 							if (needsResolve && !(hasObjProof && objProof.resolvedPath && objProof.resolvedChain)) {
 								try {
 									const resolved = resolveEndpointPath(target, noFollowLeaf);
 									if (resolved !== target) {
-										observe(resolved, strength, admitLeaf, targetLabel, !hasObjProof && reqBlocks, !hasObjProof && reqBlksize);
-										if (!hasObjProof) {
-											const resolvedProof = capturedProofs?.get(resolved);
-											if (resolvedProof?.kind === "object")
-												verifyExactChain(resolved, resolvedProof.chain, target);
-										}
+										observe(resolved, strength, admitLeaf, targetLabel, reqB, reqS);
+										const resolvedProof = !hasObjProof ? capturedProofs?.get(resolved) : undefined;
+										if (resolvedProof?.kind === "object") verifyExactChain(resolved, resolvedProof.chain, target);
 									}
 								} catch (error) {
 									if (input.kind !== "symlink" || (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;

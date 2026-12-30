@@ -635,49 +635,56 @@ export class SelfSpeculationCoordinator {
 			streamingTurnBound,
 		);
 	}
+	private trackForkTask(state: TurnState, build: (isCurrent: () => boolean) => Promise<void>, onFinally?: () => void): void {
+		let currentTask: Promise<void> | undefined;
+		const isCurrent = () => state.forkTask === currentTask;
+		const task = build(isCurrent).finally(() => {
+			if (state.forkTask === task) {
+				state.forkTask = undefined;
+				onFinally?.();
+			}
+		});
+		this.background.track((currentTask = state.forkTask = task));
+	}
 	private startContinuousProbe(state: TurnState): boolean {
-		if (this.active !== state || state.forkTask || state.continuousFork || !state.requestID) return false;
 		const settings = state.settings;
-		if (!settings.forkEnabled || !settings.forkActionEnabled || settings.forkTransport === "provider") return false;
+		if (this.active !== state || state.forkTask || state.continuousFork || !state.requestID || !settings.forkEnabled || !settings.forkActionEnabled || settings.forkTransport === "provider")
+			return false;
 		const served = this.capabilities.get(controlPlaneKey(settings));
-		const sameOrigin = originOf(state.model.baseUrl) === originOf(settings.endpoint);
-		if (!sameOrigin || served?.forkContinuous !== true || served?.forkStream !== true || served?.prewarmedContext !== true)
+		if (originOf(state.model.baseUrl) !== originOf(settings.endpoint) || served?.forkContinuous !== true || served?.forkStream !== true || served?.prewarmedContext !== true)
 			return false;
 		const signal = this.actorForkPlanSource.beginContinuousProbe(state.turnID);
 		if (!signal) return false;
 		state.continuousFork = true;
 		this.counters.forkRequests++;
-		let currentTask: Promise<void> | undefined;
-		const onStreamCall = this.createStreamCallHandler(state, () => state.forkTask === currentTask);
-		const onAttemptReceipt: AttemptReceipt = (receipt, attempt, additive, branches) => {
-			if (this.active !== state || state.forkTask !== currentTask) return;
-			if (!additive && attempt > 1) {
-				this.counters.forkRequests++;
-				this.counters.forkRetries++;
-			}
-			state.forkContextCached = true;
-			const batches = this.recordReceipt(receipt, state, attempt, branches);
-			if (settings.forkActionEnabled && batches.length) this.actorForkPlanSource.emit(state.turnID, batches, { additive });
-			this.reconcileForkMatches(state);
-		};
-		const task = this.postFork(
-			state, {}, { attempt: 1 },
-			{ stream: true, continuous: true, prewarm_wait_ms: settings.timeoutMs },
-			signal, undefined, onStreamCall, onAttemptReceipt, true,
-		)
-			.then(() => {
-				if (this.active !== state || state.forkTask !== task) return;
-				this.actorForkPlanSource.publish(state.turnID, []);
+		this.trackForkTask(state, (isCurrent) => {
+			const onStreamCall = this.createStreamCallHandler(state, isCurrent);
+			const onAttemptReceipt: AttemptReceipt = (receipt, attempt, additive, branches) => {
+				if (this.active !== state || !isCurrent()) return;
+				if (!additive && attempt > 1) {
+					this.counters.forkRequests++;
+					this.counters.forkRetries++;
+				}
+				state.forkContextCached = true;
+				const batches = this.recordReceipt(receipt, state, attempt, branches);
+				if (batches.length) this.actorForkPlanSource.emit(state.turnID, batches, { additive });
 				this.reconcileForkMatches(state);
-			})
-			.catch(() => {
-				if (this.active === state && state.forkTask === task)
+			};
+			return this.postFork(
+				state, {}, { attempt: 1 },
+				{ stream: true, continuous: true, prewarm_wait_ms: settings.timeoutMs },
+				signal, undefined, onStreamCall, onAttemptReceipt, true,
+			).then(
+				() => {
+					if (this.active !== state || !isCurrent()) return;
 					this.actorForkPlanSource.publish(state.turnID, []);
-			})
-			.finally(() => {
-				if (state.forkTask === task) state.forkTask = undefined;
-			});
-		this.background.track((currentTask = state.forkTask = task));
+					this.reconcileForkMatches(state);
+				},
+				() => {
+					if (this.active === state && isCurrent()) this.actorForkPlanSource.publish(state.turnID, []);
+				},
+			);
+		});
 		return true;
 	}
 	/** Pi ends an Actor message with message_end, never a done update: a text-only answer leaves nothing to fork. */
@@ -697,90 +704,67 @@ export class SelfSpeculationCoordinator {
 		if (probe.attempt > 1) this.counters.forkRetries++;
 		this.counters.forkRequests++;
 		const signal = this.actorForkPlanSource.probeSignal(state.turnID);
-		const sameOrigin = originOf(state.model.baseUrl) === originOf(settings.endpoint);
-		const reusePrewarmed =
-			!state.forkContextPrewarmFallback && sameOrigin && served?.prewarmedContext === true;
-		const reuseCachedContext =
-			reusePrewarmed ||
-			(probe.attempt > 1 && state.forkContextCached === true && served?.cachedContext === true);
-		const fullContext = () =>
-			state.providerPayload !== undefined
-				? { provider_payload: state.providerPayload }
-				: (state.context ??= contextPayload(state.actorContext));
-		const isPrewarmMiss = (error: unknown) =>
-			error instanceof ControlPlaneHttpError &&
-			error.status === 422 &&
-			!/no complete tool call/i.test(error.detail ?? "");
+		const reusePrewarmed = !state.forkContextPrewarmFallback && originOf(state.model.baseUrl) === originOf(settings.endpoint) && served?.prewarmedContext === true;
+		const reuseCachedContext = reusePrewarmed || (probe.attempt > 1 && state.forkContextCached === true && served?.cachedContext === true);
+		const fullContext = () => (state.providerPayload !== undefined ? { provider_payload: state.providerPayload } : (state.context ??= contextPayload(state.actorContext)));
+		const isPrewarmMiss = (error: unknown) => error instanceof ControlPlaneHttpError && error.status === 422 && !/no complete tool call/i.test(error.detail ?? "");
 		const streamFork = served?.forkStream === true && settings.forkActionEnabled;
-		let currentTask: Promise<void> | undefined;
-		const onStreamCall = streamFork
-			? this.createStreamCallHandler(state, () => state.forkTask === currentTask, probe.attempt)
-			: undefined;
 		const probeSnapshot = {
-			attempt: probe.attempt,
-			generated_text: probe.generatedText,
-			content: probe.content,
-			reasoning: probe.reasoning,
-			chunk_count: probe.outputChunks,
-			output_chunk_count: probe.outputChunks,
+			attempt: probe.attempt, generated_text: probe.generatedText, content: probe.content,
+			reasoning: probe.reasoning, chunk_count: probe.outputChunks, output_chunk_count: probe.outputChunks,
 		};
-		const sendFork = (ctx: Record<string, unknown>, prewarmWait: boolean) =>
-			this.postFork(
-				state, ctx, probeSnapshot,
-				{ ...(streamFork ? { stream: true } : {}), ...(prewarmWait ? { prewarm_wait_ms: settings.timeoutMs } : {}) },
-				signal, prewarmWait ? isPrewarmMiss : undefined, onStreamCall,
-			);
 		const prewarmFirst = reusePrewarmed && !state.forkContextCached;
-		const task = sendFork(reuseCachedContext ? {} : fullContext(), prewarmFirst)
-			.catch((error: unknown) => {
-				if (!prewarmFirst || !isPrewarmMiss(error) || signal?.aborted) throw error;
-				state.forkContextPrewarmFallback = true;
-				return sendFork(fullContext(), false);
-			})
-			.then((receipt) => {
-				if (this.active !== state || state.forkTask !== task) return;
-				state.forkContextCached = true;
-				const batches = this.recordReceipt(receipt, state, probe.attempt);
-				const exhausted = this.actorForkPlanSource.finishProbe(state.turnID);
-				if (settings.forkActionEnabled && batches.length) {
-					if (exhausted) this.actorForkPlanSource.publish(state.turnID, batches);
-					else this.actorForkPlanSource.emit(state.turnID, batches);
-					this.reconcileForkMatches(state);
-					return;
-				}
-				if (exhausted || !settings.forkActionEnabled) {
-					this.actorForkPlanSource.publish(state.turnID, []);
-					this.reconcileForkMatches(state);
-				}
-			})
-			.catch((error: unknown) => {
-				if (state.forkTask !== task) return;
-				if (this.active === state) {
-					const status = error instanceof ControlPlaneHttpError ? error.status : undefined;
-					if (status === 409) return this.actorForkPlanSource.publish(state.turnID, []);
-					if (status === 422 || status === 408 || status === 429 || status === 503) {
-						if (status === 422) {
-							const noToolCall = /no complete tool call/i.test((error as ControlPlaneHttpError).detail ?? "");
-							if (reusePrewarmed && !state.forkContextCached && !noToolCall)
-								state.forkContextPrewarmFallback = true;
-							else state.forkContextCached = true;
-						}
-						if (this.actorForkPlanSource.finishProbe(state.turnID))
+		this.trackForkTask(
+			state,
+			(isCurrent) => {
+				const onStreamCall = streamFork ? this.createStreamCallHandler(state, isCurrent, probe.attempt) : undefined;
+				const sendFork = (ctx: Record<string, unknown>, prewarmWait: boolean) =>
+					this.postFork(
+						state, ctx, probeSnapshot,
+						{ ...(streamFork ? { stream: true } : {}), ...(prewarmWait ? { prewarm_wait_ms: settings.timeoutMs } : {}) },
+						signal, prewarmWait ? isPrewarmMiss : undefined, onStreamCall,
+					);
+				return sendFork(reuseCachedContext ? {} : fullContext(), prewarmFirst)
+					.catch((error: unknown) => {
+						if (!prewarmFirst || !isPrewarmMiss(error) || signal?.aborted) throw error;
+						state.forkContextPrewarmFallback = true;
+						return sendFork(fullContext(), false);
+					})
+					.then((receipt) => {
+						if (this.active !== state || !isCurrent()) return;
+						state.forkContextCached = true;
+						const batches = this.recordReceipt(receipt, state, probe.attempt);
+						const exhausted = this.actorForkPlanSource.finishProbe(state.turnID);
+						if (settings.forkActionEnabled && batches.length) {
+							if (exhausted) this.actorForkPlanSource.publish(state.turnID, batches);
+							else this.actorForkPlanSource.emit(state.turnID, batches);
+							this.reconcileForkMatches(state);
+						} else if (exhausted || !settings.forkActionEnabled) {
 							this.actorForkPlanSource.publish(state.turnID, []);
-						return;
-					}
-					this.actorForkPlanSource.publish(state.turnID, []);
-				}
-				if (signal?.aborted) return;
-				throw error;
-			})
-			.finally(() => {
-				if (state.forkTask === task) {
-					state.forkTask = undefined;
-					this.scheduleActorProbe(state);
-				}
-			});
-		this.background.track((currentTask = state.forkTask = task));
+							this.reconcileForkMatches(state);
+						}
+					})
+					.catch((error: unknown) => {
+						if (!isCurrent()) return;
+						if (this.active === state) {
+							const status = error instanceof ControlPlaneHttpError ? error.status : undefined;
+							if (status === 422 || status === 408 || status === 429 || status === 503) {
+								if (status === 422) {
+									const noToolCall = /no complete tool call/i.test((error as ControlPlaneHttpError).detail ?? "");
+									if (reusePrewarmed && !state.forkContextCached && !noToolCall) state.forkContextPrewarmFallback = true;
+									else state.forkContextCached = true;
+								}
+								if (this.actorForkPlanSource.finishProbe(state.turnID)) this.actorForkPlanSource.publish(state.turnID, []);
+								return;
+							}
+							this.actorForkPlanSource.publish(state.turnID, []);
+							if (status === 409) return;
+						}
+						if (!signal?.aborted) throw error;
+					});
+			},
+			() => this.scheduleActorProbe(state),
+		);
 	}
 	/** Observe the authoritative Actor action regardless of fork completion order. */
 	observeActorAction(action: ActionKey): void {

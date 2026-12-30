@@ -2678,20 +2678,20 @@ export async function observeExecution(
 		}
 		const fd = Number(BigInt.asIntN(32, args[0] ?? 0n));
 		const file = anchors[0];
+		const taintExternalEndpoint = (anchor: typeof file, ep: string | undefined, detail: string) => {
+			if (!ep || (!privateChannels.has(ep) && !(options.outputEndpoints?.includes(ep) ?? false))) {
+				if (anchor && (anchor.mode & 0xf000) === 0xc000) taints.add("network");
+				else addNonLockIpc(detail);
+			}
+		};
 		if (record.unnamed && !isOpen(name) && opened.get(objectKey(file)!) !== record.unnamed)
 			incomplete.add("unowned_anonymous_file");
 		if (TWO_FD_COPY_CALLS.has(name)) {
-			const src = anchors[0];
-			const dst = anchors[1];
+			const src = anchors[0], dst = anchors[1];
 			if (ok) {
 				const srcEp = endpoint(src);
-				if (srcEp) {
-					const srcDest = options.outputEndpoints?.indexOf(srcEp) ?? -1;
-					if (!privateChannels.has(srcEp) && srcDest < 0) {
-						if ((src!.mode & 0xf000) === 0xc000) taints.add("network");
-						else addNonLockIpc(`copy_src:${name}`);
-					}
-				} else if (src && (src.mode & 0xf000) === 0x8000) {
+				if (srcEp) taintExternalEndpoint(src, srcEp, `copy_src:${name}`);
+				else if (src && (src.mode & 0xf000) === 0x8000) {
 					const srcPath = opened.path(src);
 					if (!srcPath) taints.add("untracked_fd");
 					else if (!ephemeral?.has(srcPath)) {
@@ -2703,25 +2703,18 @@ export async function observeExecution(
 				}
 				const dstEp = endpoint(dst);
 				if (dstEp) {
-					const dstDest = options.outputEndpoints?.indexOf(dstEp) ?? -1;
-					if (dstDest >= 0) {
+					if ((options.outputEndpoints?.indexOf(dstEp) ?? -1) >= 0) {
 						if (options.captureOutput && result > 0) incomplete.add("output_bytes_unproven");
-					} else if (!privateChannels.has(dstEp)) {
-						if ((dst!.mode & 0xf000) === 0xc000) taints.add("network");
-						else addNonLockIpc(`copy_dst:${name}`);
-					}
+					} else taintExternalEndpoint(dst, dstEp, `copy_dst:${name}`);
 				} else if (result > 0) {
 					const dstPath = opened.path(dst) ?? record.paths?.[0];
 					if (!dstPath) {
 						taints.add("untracked_fd");
 						incomplete.add("unresolved_fd_write");
-					} else {
-						const isDiscard = await isVerifiedDiscardDevice(dst, dstPath, sinks);
-						if (!isDiscard) {
-							const targetObject = kernelObjectId(dst);
-							const op = mutation(dstPath, true, targetObject ? { targetObject } : undefined);
-							if (op && op !== "external") recordWorkspaceWrite([op]);
-						}
+					} else if (!(await isVerifiedDiscardDevice(dst, dstPath, sinks))) {
+						const targetObject = kernelObjectId(dst);
+						const op = mutation(dstPath, true, targetObject ? { targetObject } : undefined);
+						if (op && op !== "external") recordWorkspaceWrite([op]);
 					}
 				}
 			}
@@ -2758,11 +2751,7 @@ export async function observeExecution(
 				if (sink && /^\/(?:dev\/fd|proc\/(?:self|thread-self|\d+)\/fd)\/\d+$/.test(target)) {
 					const kind = sink.mode & 0xf000;
 					if (kind === 0x1000 || kind === 0xc000) {
-						const ep = endpoint(sink);
-						if (!ep || (!privateChannels.has(ep) && !(options.outputEndpoints?.includes(ep) ?? false))) {
-							if (kind === 0xc000) taints.add("network");
-							else addNonLockIpc(`proc_fd:${name}:${target}`);
-						}
+						taintExternalEndpoint(sink, endpoint(sink), `proc_fd:${name}:${target}`);
 						continue;
 					}
 					if (await isVerifiedDiscardDevice(sink, undefined, sinks)) continue;
@@ -2791,14 +2780,8 @@ export async function observeExecution(
 				taints.add("confinement_observation");
 				continue;
 			}
-			if (
-				channel &&
-				!privateChannels.has(channel) &&
-				destination < 0 &&
-				(options.outputEndpoints ? true : fd === 0 || fd > 2)
-			) {
-				if ((file!.mode & 0xf000) === 0xc000) taints.add("network");
-				else addNonLockIpc(`fd:${name}:fd=${fd}`);
+			if (channel && (options.outputEndpoints ? true : fd === 0 || fd > 2)) {
+				taintExternalEndpoint(file, channel, `fd:${name}:fd=${fd}`);
 			} else if (file && (file.mode & 0xf000) === 0x8000 && !opened.has(objectKey(file)!)) {
 				taints.add("untracked_fd");
 			}
@@ -2870,33 +2853,25 @@ export async function observeExecution(
 			}
 		}
 		if (ipcCalls.has(name)) addNonLockIpc(`syscall:${name}`);
+		const argInt32 = (i: number, def = 0n) => Number(BigInt.asIntN(32, args[i] ?? def));
+		const invalidPidfd = (pidfd: number) => !hasLocalPidfd || hasExternalPidfd || pidfd <= 2;
 		if (signalPidCalls.has(name)) {
 			taints.add("pid_observation");
-			if (name === "pidfd_send_signal") {
-				const pidfd = Number(BigInt.asIntN(32, args[0] ?? -1n));
-				if (!hasLocalPidfd || hasExternalPidfd || pidfd <= 2) addNonLockIpc(`signal:${name}`);
-			} else if (!selected.has(Number(BigInt.asIntN(32, args[0]!)))) {
-				addNonLockIpc(`signal:${name}:${Number(BigInt.asIntN(32, args[0]!))}`);
-			}
+			const target = argInt32(0, -1n);
+			if (name === "pidfd_send_signal" ? invalidPidfd(target) : !selected.has(target))
+				addNonLockIpc(name === "pidfd_send_signal" ? `signal:${name}` : `signal:${name}:${target}`);
 		}
 		if (name === "pidfd_open" && ok) {
-			const target = Number(BigInt.asIntN(32, args[0] ?? -1n));
+			const target = argInt32(0, -1n);
 			if (target > 0 && selected.has(target)) hasLocalPidfd = true;
-			else {
-				hasExternalPidfd = true;
-				addNonLockIpc(`pidfd_open:${target}`);
-			}
+			else { hasExternalPidfd = true; addNonLockIpc(`pidfd_open:${target}`); }
 		}
-		if (name === "pidfd_getfd" && ok) {
-			hasExternalPidfd = true;
-			addNonLockIpc("pidfd_getfd");
+		if (name === "pidfd_getfd" && ok) { hasExternalPidfd = true; addNonLockIpc("pidfd_getfd"); }
+		if (name === "clone" || name === "clone3") {
+			if (ok && ((args[0] ?? 0n) & LINUX_CLONE_PIDFD) !== 0n) hasLocalPidfd = true;
+			if ((args[0] ?? 0n) & 0x7e020080n) taints.add("confinement_observation");
 		}
-		if ((name === "clone" || name === "clone3") && ok && ((args[0] ?? 0n) & LINUX_CLONE_PIDFD) !== 0n)
-			hasLocalPidfd = true;
-		if ((name === "clone" || name === "clone3") && (args[0] ?? 0n) & 0x7e020080n)
-			taints.add("confinement_observation");
-		if (pidQueryCalls.has(name))
-			taints.add("pid_observation");
+		if (pidQueryCalls.has(name)) taints.add("pid_observation");
 		if (name === "wait4" && ok && result > 0) {
 			taints.add("pid_observation");
 			if (!selected.has(result)) addNonLockIpc(`wait4:${result}`);
@@ -2905,29 +2880,23 @@ export async function observeExecution(
 			taints.add("pid_observation");
 			if (args[4] && args[4] !== 0n) taints.add("clock");
 			if (args[0] === LINUX_P_PIDFD) {
-				const pidfd = Number(BigInt.asIntN(32, args[1] ?? -1n));
-				if (!hasLocalPidfd || hasExternalPidfd || pidfd <= 2) addNonLockIpc("waitid:pidfd");
+				if (invalidPidfd(argInt32(1, -1n))) addNonLockIpc("waitid:pidfd");
 			} else {
-				const target = args[0] === LINUX_P_PID ? Number(BigInt.asIntN(32, args[1]!)) : 0;
+				const target = args[0] === LINUX_P_PID ? argInt32(1) : 0;
 				if (target <= 0 || !selected.has(target)) addNonLockIpc(`waitid:${target}`);
 			}
 		}
-		if (
-			name === "uname" &&
-			ok &&
-			(!options.platformFingerprint || record.utsFingerprint !== options.platformFingerprint)
-		)
+		if (name === "uname" && ok && (!options.platformFingerprint || record.utsFingerprint !== options.platformFingerprint))
 			unsupported(name);
 		// The same live memory, load and CPU counters are exposed through procfs and sysfs.
-		const schedRead =
-			name === "sched_getaffinity" || name === "sched_getparam" || name === "sched_getscheduler";
+		const schedRead = name === "sched_getaffinity" || name === "sched_getparam" || name === "sched_getscheduler";
 		if (name === "sysinfo" || name === "getrusage" || schedRead) taints.add("clock");
 		if (schedRead && args[0] !== 0n) {
 			taints.add("pid_observation");
-			if (!selected.has(Number(BigInt.asIntN(32, args[0]!)))) addNonLockIpc(`sched:${name}`);
+			if (!selected.has(argInt32(0))) addNonLockIpc(`sched:${name}`);
 		}
 		if ((name === "sched_getscheduler" || name === "sched_getparam") && ok) {
-			const target = args[0] === 0n ? pid : Number(BigInt.asIntN(32, args[0]!));
+			const target = args[0] === 0n ? pid : argInt32(0);
 			const sched = options.scheduling;
 			const expected = sched ? (target === root.pid ? sched : forkedProcessScheduling(sched)) : undefined;
 			const schedProven =

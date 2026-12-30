@@ -50,7 +50,7 @@ function readSmallArtifactSync(
 	target: string,
 	expectedSize: number,
 	expectedDigest?: Sha256Digest,
-): { readonly bytes: Buffer; readonly stat: BigIntStats } | undefined {
+): Buffer | undefined {
 	let fd: number;
 	const baseFlags = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
 	try {
@@ -87,7 +87,7 @@ function readSmallArtifactSync(
 		const bytes = buf.subarray(0, expectedSize);
 		if (expectedDigest && sha256Digest(bytes) !== expectedDigest)
 			throw new Error(`artifact integrity check failed for ${expectedDigest}`);
-		return { bytes, stat: before };
+		return bytes;
 	} finally {
 		closeSync(fd);
 	}
@@ -100,7 +100,6 @@ import {
 	openFilesystemFile,
 	sameFilesystemIdentity,
 	sealArtifactImage,
-	settledFilesystemStat,
 	withFilesystemReadView,
 	type FilesystemObjectHandle,
 } from "./filesystem-evidence.ts";
@@ -211,12 +210,6 @@ interface CachedArtifactValue {
 function releaseArtifact(value: CachedArtifactValue) {
 	return --value.owners ? undefined : value.object?.dispose();
 }
-interface VerifiedCachedArtifact {
-	readonly value: CachedArtifactValue;
-	readonly stat: BigIntStats;
-	readonly takenAtMs: number;
-	readonly realPath: string;
-}
 const persistCaptured = Symbol("persistCaptured");
 /** Immutable effects; use store.artifacts to participate in a shared store's publication and retention lifecycle. */
 export class ArtifactCAS {
@@ -225,9 +218,6 @@ export class ArtifactCAS {
 	private readonly readers = new Set<ArtifactReadView>();
 	private readonly capture = new AsyncLocalStorage<ArtifactReadView>();
 	private readonly inflightPuts = new Map<string, Promise<ArtifactReference>>();
-	private readonly verifiedCache = new Map<Sha256Digest, VerifiedCachedArtifact>();
-	private cachedBytes = 0;
-	private cachedDescriptors = 0;
 	constructor(
 		root: string,
 		publish: { [persistCaptured]: typeof publishImmutable } = { [persistCaptured]: publishImmutable },
@@ -322,7 +312,7 @@ export class ArtifactCAS {
 	async get(reference: ArtifactReference, signal?: AbortSignal): Promise<Buffer | undefined> {
 		validateArtifact(reference);
 		signal?.throwIfAborted();
-		return (await loadVerifiedSmallArtifact(this.artifactPath(reference.digest), reference, signal, reference.size <= artifactBlockBytes()))?.bytes;
+		return loadVerifiedSmallArtifact(this.artifactPath(reference.digest), reference, signal, reference.size <= artifactBlockBytes());
 	}
 	/** Load and integrity-check a complete effect closure before any replay side effect begins. */
 	async load(
@@ -342,79 +332,8 @@ export class ArtifactCAS {
 			if (!complete) await view.dispose();
 		}
 	}
-	private evictVerified(digest: Sha256Digest): Promise<void> | undefined {
-		const item = this.verifiedCache.get(digest);
-		if (!item) return undefined;
-		this.verifiedCache.delete(digest);
-		this.cachedBytes = Math.max(0, this.cachedBytes - item.value.reference.size);
-		if (item.value.object) this.cachedDescriptors = Math.max(0, this.cachedDescriptors - 1);
-		return releaseArtifact(item.value);
-	}
-	async borrowCached(reference: ArtifactReference, signal?: AbortSignal): Promise<CachedArtifactValue | undefined> {
-		const hit = this.verifiedCache.get(reference.digest);
-		if (!hit) return undefined;
-		if (hit.value.reference.size !== reference.size) {
-			void this.evictVerified(reference.digest)?.catch(() => {});
-			return undefined;
-		}
-		const current =
-			process.platform === "linux"
-				? statSync(hit.realPath, { bigint: true, throwIfNoEntry: false })
-				: await withFilesystemReadView(undefined, (view) =>
-						view.stat(hit.realPath, true).catch(() => undefined),
-					);
-		signal?.throwIfAborted();
-		if (this.verifiedCache.get(reference.digest) !== hit) return undefined;
-		if (
-			!current ||
-			!current.isFile() ||
-			current.size !== BigInt(reference.size) ||
-			!sameFilesystemIdentity(current, hit.stat) ||
-			!settledFilesystemStat(current, hit.takenAtMs, hit.realPath)
-		) {
-			void this.evictVerified(reference.digest)?.catch(() => {});
-			return undefined;
-		}
-		// Refresh LRU recency before handing out a shared verified reference.
-		this.verifiedCache.delete(reference.digest);
-		this.verifiedCache.set(reference.digest, hit);
-		hit.value.owners++;
-		return hit.value;
-	}
-	rememberCached(
-		value: CachedArtifactValue,
-		fileStat: BigIntStats,
-		takenAtMs: number,
-		realPath: string,
-		maxBytes: number,
-		maxDescriptors: number,
-	): void {
-		const size = value.reference.size;
-		if (
-			size <= 0 ||
-			size > maxBytes ||
-			(value.object && maxDescriptors <= 0) ||
-			this.verifiedCache.has(value.reference.digest) ||
-			!settledFilesystemStat(fileStat, takenAtMs, realPath)
-		)
-			return;
-		while (
-			this.verifiedCache.size > 0 &&
-			(this.cachedBytes + size > maxBytes || (value.object && this.cachedDescriptors + 1 > maxDescriptors))
-		) {
-			const oldest = this.verifiedCache.keys().next().value;
-			if (!oldest) break;
-			void this.evictVerified(oldest)?.catch(() => {});
-		}
-		if (this.cachedBytes + size > maxBytes || (value.object && this.cachedDescriptors + 1 > maxDescriptors)) return;
-		value.owners++;
-		this.verifiedCache.set(value.reference.digest, { value, stat: fileStat, takenAtMs, realPath });
-		this.cachedBytes += size;
-		if (value.object) this.cachedDescriptors++;
-	}
 	async dispose(): Promise<void> {
-		const cachedDisposals = [...this.verifiedCache.keys()].map((digest) => this.evictVerified(digest));
-		await Promise.all([...cachedDisposals, ...[...this.readers].map((view) => view.dispose())]);
+		await Promise.all([...this.readers].map((view) => view.dispose()));
 	}
 	artifactPath(digest: Sha256Digest): string {
 		const hex = digestHex(digest);
@@ -536,10 +455,19 @@ export class ArtifactReadView implements VerifiedArtifactClosure {
 			(entry.image !== undefined || (entry.inMemory === true && entry.object !== undefined))
 		);
 	}
-	readImageSync(reference: ArtifactReference): Buffer | undefined {
+	snapshotHeap(references: readonly ArtifactReference[], maxStoredBytes: number): ArtifactReadView | undefined {
 		if (this.lifetime.sealed) return undefined;
-		const entry = this.values.get(reference.digest);
-		return entry?.reference.size === reference.size ? entry.image : undefined;
+		const view = new ArtifactReadView(this.cas, { ...this.limits, maxStoredBytes });
+		try {
+			for (const ref of references) {
+				const entry = this.values.get(ref.digest);
+				if (!entry?.image || entry.reference.size !== ref.size) return undefined;
+				view.commitValue(ref, { image: entry.image });
+			}
+			return view;
+		} catch {
+			return undefined;
+		}
 	}
 	readDirect(reference: ArtifactReference): Buffer | undefined;
 	readDirect(reference: ArtifactReference, scratch: Buffer): Uint8Array | undefined;
@@ -682,43 +610,22 @@ export class ArtifactReadView implements VerifiedArtifactClosure {
 				this.commitValue(reference, { image: bytes });
 				return true;
 			}
-			const cached = await this.cas.borrowCached(reference, signal);
-			if (cached) {
-				try {
-					if (this.values.has(reference.digest)) {
-						if (!this.has(reference)) throw new Error("conflicting artifact size");
-						return true;
-					}
-					if (this.retainValue(cached)) return true;
-				} finally {
-					void releaseArtifact(cached)?.catch(() => {});
-				}
-			}
 			const readSmall = reference.size <= artifactBlockBytes() || !this.canPinDescriptor();
 			const pin = !readSmall && this.canPinDescriptor();
 			if (pin) this.pendingDescriptors++;
 			let handle: FilesystemObjectHandle | undefined;
-			const maxCacheBytes = Math.min(Math.floor(this.limits.maxStoredBytes / 2), this.limits.maxReadBytes);
-			const maxCacheDescriptors = Math.floor(this.limits.maxOpenChunks / 2);
 			try {
 				const artifactPath = this.cas.artifactPath(reference.digest);
-				const takenAtMs = Date.now();
-				let diskStat: BigIntStats | undefined;
 				let image: Buffer | undefined;
 				if (readSmall) {
-					const loaded = await loadVerifiedSmallArtifact(artifactPath, reference, signal, true, true);
-					if (!loaded) return false;
-					diskStat = loaded.stat;
-					image = loaded.bytes;
+					image = await loadVerifiedSmallArtifact(artifactPath, reference, signal, true);
+					if (!image) return false;
 				}
 				if (!image && pin && !readSmall) handle = await openArtifactFile(artifactPath);
 				if (!image && !handle) return false;
 				const fileStat = handle && (await handle.stat({ bigint: true }));
-				if (fileStat) {
-					diskStat = fileStat;
-					if (!fileStat.isFile() || fileStat.size !== BigInt(reference.size))
-						throw new Error("artifact integrity check failed: length");
-				}
+				if (fileStat && (!fileStat.isFile() || fileStat.size !== BigInt(reference.size)))
+					throw new Error("artifact integrity check failed: length");
 				let inMemory = false;
 				let sealedStat: BigIntStats | undefined;
 				if (!image) {
@@ -731,11 +638,8 @@ export class ArtifactReadView implements VerifiedArtifactClosure {
 				const handleStat = sealedStat ?? (handle && (await handle.stat({ bigint: true })));
 				signal?.throwIfAborted();
 				const object = handle && new FilesystemObjectLease(handle, handleStat!, true);
-				const committed = this.commitValue(reference, { object, image, ...(inMemory ? { inMemory: true } : {}) });
-				if (committed) {
+				if (this.commitValue(reference, { object, image, ...(inMemory ? { inMemory: true } : {}) }))
 					handle = undefined;
-					if (diskStat) this.cas.rememberCached(committed, diskStat, takenAtMs, artifactPath, maxCacheBytes, maxCacheDescriptors);
-				}
 				return true;
 			} finally {
 				if (pin) this.pendingDescriptors--;
@@ -832,17 +736,13 @@ export class ProvenanceCertificateStore {
 		touched: Set<string>;
 		verifiedSizes: Map<string, number>;
 		statements: Map<string, ReturnType<DatabaseSync["prepare"]>>;
-		preparedUpdates: Array<{ readonly root: string; readonly composite: string; readonly id: Sha256Digest }>;
 		certificateAdditions: Array<{ readonly executable: string; readonly weakKey: string; readonly commandKey: string }>;
 		nodeAdditions: EvidenceNode[];
 		certificateDeleted: boolean;
 		failed: boolean;
 		active: boolean;
 	}>();
-	private readonly decodedNodesById = new LruByteCache<EvidenceNode>(
-		8192,
-		DECODED_NODE_CACHE_MAX_BYTES,
-	);
+	private readonly decodedNodesById = new BoundedRecencyMap<Sha256Digest, EvidenceNode>(8192);
 	private readonly persistedNodeIds = new Set<Sha256Digest>();
 	private lastCommittedRevision?: number;
 	private certIndexLoading?: Promise<
@@ -869,13 +769,6 @@ export class ProvenanceCertificateStore {
 			readonly ids: readonly Sha256Digest[];
 			readonly paths: ReadonlyMap<string, readonly number[]>;
 			readonly contentPaths: ReadonlyMap<string, readonly number[]>;
-		}
-	>(32);
-	private readonly lastPreparedCatalogs = new BoundedRecencyMap<
-		string,
-		{
-			revision: number;
-			readonly byKey: Map<string, Sha256Digest[]>;
 		}
 	>(32);
 	private certIndex?: CertificateIndex & { readonly dev: bigint; readonly ino: bigint; revision: number };
@@ -1024,52 +917,13 @@ export class ProvenanceCertificateStore {
 		resident?: ResidentArtifactPool,
 	): Promise<VerifiedArtifactClosure | undefined> {
 		if (
-			retained instanceof ArtifactReadView &&
-			"weakKey" in input &&
+			!this.lifecycle.sealed && !this.signal.aborted &&
+			retained instanceof ArtifactReadView && "weakKey" in input &&
 			input.result.journal.every((item) => item.kind === "output")
 		) {
-			signal?.throwIfAborted();
-			const references = referencedArtifacts(input);
-			const images = new Map<Sha256Digest, Buffer>();
-			let allHeap = true;
-			for (const ref of references) {
-				const existing = images.get(ref.digest);
-				if (existing) {
-					if (existing.length !== ref.size) { allHeap = false; break; }
-					continue;
-				}
-				const image = retained.readImageSync(ref);
-				if (!image) { allHeap = false; break; }
-				images.set(ref.digest, image);
-			}
-			if (allHeap) {
-				let bytes = 0;
-				for (const img of images.values()) bytes += img.length;
-				const maxRead = retained.maxReadBytes;
-				const lookup = (ref: ArtifactReference) => {
-					const img = images.get(ref.digest);
-					if (!img || img.length !== ref.size) throw new Error(`missing artifact ${ref.digest}`);
-					return img;
-				};
-				return Promise.resolve({
-					artifacts: images.size,
-					bytes,
-					memoryBytes: 0,
-					read: (ref) => {
-						const img = lookup(ref);
-						if (img.length > maxRead) throw new Error(`artifact ${ref.digest} exceeds read budget`);
-						return Buffer.from(img);
-					},
-					readRange: async (ref, offset, length) => {
-						const img = lookup(ref);
-						if (!Number.isSafeInteger(offset) || !Number.isSafeInteger(length) || offset < 0 || length < 0 || offset + length > img.length)
-							throw new Error(`invalid artifact range for ${ref.digest}`);
-						if (length > maxRead) throw new Error(`artifact ${ref.digest} range exceeds read budget`);
-						return Buffer.from(img.subarray(offset, offset + length));
-					},
-					dispose: async () => {},
-				});
-			}
+			if (signal?.aborted) return Promise.reject(signal.reason);
+			const heap = retained.snapshotHeap(referencedArtifacts(input), this.limits.maxBytes);
+			if (heap) return Promise.resolve(heap);
 		}
 		return this.read(async (signal) => {
 			const references = "weakKey" in input ? referencedArtifacts(input) : input;
@@ -1208,7 +1062,7 @@ export class ProvenanceCertificateStore {
 			}
 		}
 		hydrateRawEvidenceNodes(rawRows, out, (node) => {
-			this.decodedNodesById.set(node.id, node, node.ownBytes);
+			this.decodedNodesById.set(node.id, node);
 			this.persistedNodeIds.add(node.id);
 		});
 		return out;
@@ -1306,11 +1160,7 @@ export class ProvenanceCertificateStore {
 			this.statement(database, "INSERT OR REPLACE INTO input_versions(id, root, value) VALUES (?, ?, ?)")
 				.run(id, input.root, encoded);
 			const index = this.statement(database, "INSERT OR IGNORE INTO input_preparations VALUES (?, ?, ?, ?, ?)");
-			const activePub = this.publication.getStore();
-			for (const { binding, prepKey } of preparations) {
-				index.run(input.root, binding, prepKey, id, record.createdAt);
-				activePub?.preparedUpdates.push({ root: input.root, composite: `${binding}\0${prepKey}`, id });
-			}
+			for (const { binding, prepKey } of preparations) index.run(input.root, binding, prepKey, id, record.createdAt);
 			this.rememberInputEntrySummary(id, record.payload);
 			return record;
 		});
@@ -1349,45 +1199,6 @@ export class ProvenanceCertificateStore {
 			[query.root, query.binding, query.prepKey, limit], decodeInputVersion, signal,
 		)) candidates.push(record);
 		return candidates;
-	}
-	/** One revision-keyed index supplies preparation candidate hints for a whole resource query. */
-	async preparedInputIndex(root: string, limit: number, signal: AbortSignal, drain = true) {
-		if (drain)
-			await this.drainInputPublications((scope) => !scope || (scope.root === root && Boolean(scope.preparedKeys?.size)), signal);
-		this.assertDiscoveryLimit(limit);
-		const revisionRows = await this.query("SELECT revision FROM changes WHERE path = ''", [], signal);
-		const revision = revisionRows.length ? Number(revisionRows[0]?.revision ?? 0) : -1;
-		if (revision < 0) return (_binding: string, _prepKey: string): readonly Sha256Digest[] => [];
-		let catalog = this.lastPreparedCatalogs.get(root);
-		if (!catalog || catalog.revision !== revision) {
-			const pageSize = Math.max(1, Math.min(2048, Math.floor(this.maxReadBytes / 512)));
-			const byKey = new Map<string, Sha256Digest[]>();
-			const seenPerKey = new Map<string, Set<Sha256Digest>>();
-			for (let offset = 0; ; offset += pageSize) {
-				const page = await this.query(
-					"SELECT binding, prep_key, input_id FROM input_preparations WHERE root = ? ORDER BY updated_at DESC, input_id DESC LIMIT ? OFFSET ?",
-					[root, pageSize, offset], signal,
-				);
-				for (const row of page) {
-					if (typeof row.binding !== "string" || typeof row.prep_key !== "string" || !isSha256Digest(row.input_id)) continue;
-					const composite = `${row.binding}\0${row.prep_key}`;
-					let seen = seenPerKey.get(composite);
-					if (!seen) seenPerKey.set(composite, (seen = new Set()));
-					if (seen.has(row.input_id)) continue;
-					seen.add(row.input_id);
-					const list = byKey.get(composite);
-					if (list) list.push(row.input_id); else byKey.set(composite, [row.input_id]);
-				}
-				if (page.length < pageSize) break;
-			}
-			catalog = { revision, byKey };
-			this.lastPreparedCatalogs.set(root, catalog);
-		}
-		const { byKey } = catalog;
-		return (binding: string, prepKey: string): readonly Sha256Digest[] => {
-			const list = byKey.get(`${binding}\0${prepKey}`);
-			return list ? (list.length <= limit ? list : list.slice(0, limit)) : [];
-		};
 	}
 	/** Finite discovery hints, newest publication first; every row still needs current input and CAS validation. */
 	async *candidatesInputVersions(root: string, limit: number, signal?: AbortSignal): AsyncGenerator<StoredInputVersion> {
@@ -1824,11 +1635,9 @@ export class ProvenanceCertificateStore {
 				);
 				this.inputEntrySummaries.clear();
 				this.lastInputCatalogs.clear();
-				this.lastPreparedCatalogs.clear();
 				this.certIndex = undefined;
 				this.decodedNodesById.clear();
 				this.persistedNodeIds.clear();
-				decodedInputVersionCache.clear();
 				return {
 					removedCertificates: before.roots.filter((record) => record.kind !== "input").length,
 					removedInputVersions: before.roots.filter((record) => record.kind === "input").length,
@@ -2146,7 +1955,6 @@ export class ProvenanceCertificateStore {
 		if (this.readonlyDb?.dev !== present.dev || this.readonlyDb?.ino !== present.ino) {
 			this.readonlyDb?.db.close();
 			this.readonlyDb = undefined;
-			this.lastPreparedCatalogs.clear();
 			this.certIndex = undefined;
 			const opened = new DatabaseSync(target, { readOnly: true });
 			opened.exec("PRAGMA query_only=ON");
@@ -2237,7 +2045,6 @@ export class ProvenanceCertificateStore {
 				touched: new Set(touched),
 				verifiedSizes: new Map<string, number>(),
 				statements: new Map<string, ReturnType<DatabaseSync["prepare"]>>(),
-				preparedUpdates: [] as Array<{ readonly root: string; readonly composite: string; readonly id: Sha256Digest }>,
 				certificateAdditions: [] as Array<{ readonly executable: string; readonly weakKey: string; readonly commandKey: string }>,
 				nodeAdditions: [] as EvidenceNode[],
 				certificateDeleted: false,
@@ -2258,7 +2065,7 @@ export class ProvenanceCertificateStore {
 				this.lastCommittedRevision = version;
 				for (const node of publication.nodeAdditions) {
 					this.persistedNodeIds.add(node.id);
-					this.decodedNodesById.set(node.id, node, node.ownBytes);
+					this.decodedNodesById.set(node.id, node);
 				}
 				if (
 					this.certIndex &&
@@ -2284,21 +2091,6 @@ export class ProvenanceCertificateStore {
 						this.certIndex = Object.assign(index, { dev: present.dev, ino: present.ino, revision: version });
 					} catch {
 						/* Next read loads the shared index from disk. */
-					}
-				}
-				if (!publication.touched.has(".clear") && this.lastPreparedCatalogs.size) {
-					const deletedInput = [...publication.touched].some((key) => key.startsWith("input:")) && !publication.preparedUpdates.length;
-					if (!deletedInput) {
-						for (const [root, catalog] of this.lastPreparedCatalogs) {
-							if (catalog.revision !== prevVersion) continue;
-							for (const item of publication.preparedUpdates) {
-								if (item.root !== root) continue;
-								let list = catalog.byKey.get(item.composite);
-								if (!list) catalog.byKey.set(item.composite, [item.id]);
-								else if (!list.includes(item.id)) list.unshift(item.id);
-							}
-							catalog.revision = version;
-						}
 					}
 				}
 				return value;
@@ -2494,50 +2286,7 @@ async function publishImmutable(
 		}
 	}
 }
-class LruByteCache<V> {
-	private readonly map = new Map<string, { readonly value: V; readonly bytes: number }>();
-	private bytes = 0;
-	private readonly maxEntries: number;
-	private readonly maxBytes: number;
-	constructor(maxEntries: number, maxBytes: number) {
-		this.maxEntries = maxEntries;
-		this.maxBytes = maxBytes;
-	}
-	get(key: string): V | undefined {
-		const entry = this.map.get(key);
-		if (!entry) return undefined;
-		this.map.delete(key);
-		this.map.set(key, entry);
-		return entry.value;
-	}
-	set(key: string, value: V, bytes: number): void {
-		if (bytes > this.maxBytes / 2 || this.map.has(key)) return;
-		while (this.map.size >= this.maxEntries || this.bytes + bytes > this.maxBytes) {
-			const oldest = this.map.entries().next().value;
-			if (!oldest) break;
-			this.map.delete(oldest[0]);
-			this.bytes -= oldest[1].bytes;
-		}
-		this.map.set(key, { value, bytes });
-		this.bytes += bytes;
-	}
-	delete(key: string): void {
-		const entry = this.map.get(key);
-		if (!entry) return;
-		this.map.delete(key);
-		this.bytes -= entry.bytes;
-	}
-	clear(): void {
-		this.map.clear();
-		this.bytes = 0;
-	}
-}
 const CERTIFICATE_VALUE_FETCH_BATCH_SIZE = 8;
-const DECODED_NODE_CACHE_MAX_BYTES = 16 * 1024 * 1024;
-const decodedInputVersionCache = new LruByteCache<{
-	readonly record: StoredInputVersion;
-	readonly byteLength: number;
-}>(256, 8 * 1024 * 1024);
 function certificateMaxManifestChunks(cert: ProcessProvenanceCertificate): number {
 	let max = 0;
 	for (const event of cert.result.journal) {
@@ -2624,19 +2373,8 @@ function decodeInputVersion(value: unknown, writtenID?: Sha256Digest): StoredInp
 	if (typeof value !== "string") return undefined;
 	const maxRecordBytes = speculativeConfig().storage.maxRecordBytes;
 	const maxManifestChunks = speculativeConfig().filesystem.maxManifestChunks;
-	const cached = decodedInputVersionCache.get(value);
-	if (cached) {
-		if (
-			cached.byteLength > maxRecordBytes ||
-			cached.record.artifacts.length > maxManifestChunks ||
-			(writtenID !== undefined && cached.record.id !== writtenID)
-		)
-			return undefined;
-		return cached.record;
-	}
 	try {
-		const byteLength = Buffer.byteLength(value);
-		if (byteLength > maxRecordBytes) return;
+		if (Buffer.byteLength(value) > maxRecordBytes) return;
 		const record = JSON.parse(value) as StoredInputVersion;
 		const { id, ...body } = record;
 		if (
@@ -2651,7 +2389,6 @@ function decodeInputVersion(value: unknown, writtenID?: Sha256Digest): StoredInp
 		const sizes = new Map<Sha256Digest, number>();
 		for (const reference of record.artifacts) validateArtifact(reference, sizes);
 		if (sizes.size !== record.artifacts.length) return;
-		decodedInputVersionCache.set(value, { record, byteLength }, byteLength);
 		return record;
 	} catch {
 		return undefined;
@@ -2713,24 +2450,15 @@ async function loadVerifiedSmallArtifact(
 	reference: ArtifactReference,
 	signal?: AbortSignal,
 	syncFast = false,
-	withStat = false,
-): Promise<{ readonly bytes: Buffer; readonly stat?: BigIntStats } | undefined> {
-	if (syncFast && process.platform === "linux") {
-		const loaded = readSmallArtifactSync(target, reference.size, reference.digest);
-		return loaded ? { bytes: loaded.bytes, stat: loaded.stat } : undefined;
-	}
-	let stat: BigIntStats | undefined;
-	const bytes = withStat
-		? await withFilesystemReadView(undefined, async (view) => {
-				stat = await view.stat(target, true).catch(() => undefined);
-				return readOptional(target, reference.size, signal, view);
-			})
-		: await readOptional(target, reference.size, signal);
+): Promise<Buffer | undefined> {
+	if (syncFast && process.platform === "linux")
+		return readSmallArtifactSync(target, reference.size, reference.digest);
+	const bytes = await readOptional(target, reference.size, signal);
 	if (!bytes) return undefined;
 	if (bytes.byteLength !== reference.size) throw new Error("artifact integrity check failed: length");
 	if ((await sha256DigestAsync(bytes)) !== reference.digest)
 		throw new Error(`artifact integrity check failed for ${reference.digest}`);
-	return { bytes, stat };
+	return bytes;
 }
 const SQLITE_ROW_OVERHEAD_BYTES = 32;
 const SQLITE_SCALAR_BYTES = 8;

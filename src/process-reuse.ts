@@ -378,12 +378,15 @@ function bindSharedCachePath(
 			addSetMap(cache.depsByInode, key, entryKey);
 		}
 	};
-	const recordProof = (built: Extract<ValidatedPathProof, { readonly kind: "object" }> | undefined): boolean => {
+	const recordProof = (built: ValidatedPathProof | undefined): boolean => {
 		if (!built) return false;
 		recordChain(built.chain);
 		if (built.resolvedChain) recordChain(built.resolvedChain);
 		return true;
 	};
+	if (proof?.kind === "absence") {
+		return logicalPath === physicalPath && recordProof(proof) ? true : markEphemeral();
+	}
 	if (!recordProof(proof?.kind === "object" ? proof : buildCanonicalObjectProof(physicalPath, follow, cache.ancestorCache, statBindingNode)))
 		return markEphemeral();
 	// Live-overlay workspace paths project over host lower files; bind both so host writes also invalidate.
@@ -849,7 +852,7 @@ async function validateDependenciesInView(
 			!physicalPath ||
 			typeof value === "string" ||
 			value === undefined ||
-			expected.kind === "absence" ||
+			(expected.kind === "absence" && (Boolean(expected.ephemeral) || proof?.kind !== "absence")) ||
 			expected.kind === "lock" ||
 			expected.kind === "free_port" ||
 			(expected.kind === "file" && Boolean(expected.aliases?.length))
@@ -1084,16 +1087,11 @@ async function validateDependenciesInView(
 	};
 	const finishEarly = async (): Promise<DynamicDependencyValidation | undefined> => {
 		if (!earlyStale && !indeterminateReason) return undefined;
-		if (earlyStale) {
-			const viewError = await verifyCertViews();
-			if (viewError) return { status: "indeterminate", reason: viewError, ...metrics() };
-			return earlyStale;
-		}
-		if (!scope) {
+		if (earlyStale || !scope) {
 			const viewError = await verifyCertViews();
 			if (viewError) return { status: "indeterminate", reason: viewError, ...metrics() };
 		}
-		return { status: "indeterminate", reason: indeterminateReason!, ...metrics() };
+		return earlyStale ?? { status: "indeterminate", reason: indeterminateReason!, ...metrics() };
 	};
 	walkTreeSync(root);
 	const syncEarly = await finishEarly();
@@ -1111,30 +1109,23 @@ async function validateDependenciesInView(
 					else {
 						const view = readView(physicalPath);
 						const normalizedPhysical = path.resolve(physicalPath);
-						const shareable = isDirectHostTarget(expected.path, physicalPath);
-						const needProof = needProofFor(shareable);
+						const needProof = needProofFor(isDirectHostTarget(expected.path, physicalPath));
 						const onStat = needProof
 							? (target: string, stat: BigIntStats, follow = false, resolvedPath?: string) => {
 									const built = buildObjectProof(target, stat, follow, resolvedPath);
 									if (!built) return;
 									recordValidatedProof(target, built);
 									if (path.resolve(target) === normalizedPhysical) {
-										const merged = mergePathProof(capturedProof, built);
-										capturedProof = merged;
-										if (!merged) proofConflictReason ??= `validation_proof_conflict:${normalizedPhysical}`;
+										capturedProof = mergePathProof(capturedProof, built);
+										if (!capturedProof) proofConflictReason ??= `validation_proof_conflict:${normalizedPhysical}`;
 									}
 								}
 							: undefined;
 						switch (expected.kind) {
 							case "file": {
 								const captured = await captureFileDependency(physicalPath, expected.path, expected.role, {
-									includeMetadata: expected.metadataDigest !== undefined,
-									maxFileBytes: context.maxFileBytes,
-									aliases: expected.aliases,
-									resolvePath: context.resolvePath,
-									signal: context.signal,
-									view,
-									onStat,
+									includeMetadata: expected.metadataDigest !== undefined, maxFileBytes: context.maxFileBytes,
+									aliases: expected.aliases, resolvePath: context.resolvePath, signal: context.signal, view, onStat,
 								});
 								filesRead += captured.filesRead;
 								bytesRead += captured.bytesRead;
@@ -1152,10 +1143,7 @@ async function validateDependenciesInView(
 									physicalPath, expected.path, expected.parentEntriesDigest !== undefined,
 									expected.parentExcludedEntries, list, view,
 								);
-								if (result && needProof) {
-									capturedProof = buildAbsenceProof(physicalPath);
-									recordValidatedProof(physicalPath, capturedProof);
-								}
+								if (result && needProof) recordValidatedProof(physicalPath, (capturedProof = buildAbsenceProof(physicalPath)));
 								break;
 							case "symlink": {
 								const { info, link: target } = await captureFilesystemEntry(physicalPath, undefined, view);
@@ -1218,7 +1206,8 @@ async function validateDependenciesInView(
 				const obsKey = dependencyObservationKey(dep);
 				if (cache.ephemeralKeys.has(obsKey)) return false;
 				const entry = scope!.observed.get(obsKey);
-				if (!entry?.physicalPath || entry.proof?.kind !== "object") return false;
+				const wantProofKind = dep.kind === "absence" ? "absence" : "object";
+				if (!entry?.physicalPath || entry.proof?.kind !== wantProofKind) return false;
 				const norm = path.resolve(entry.physicalPath);
 				const merged = mergePathProof(ownProofs.get(norm), entry.proof);
 				if (!merged) return false;
@@ -1339,7 +1328,7 @@ function buildFileDependency(
 		...(aliases ? { aliases } : {}),
 	};
 }
-function buildDirectoryDependency(
+export function buildDirectoryDependency(
 	logicalPath: string,
 	stat: BigIntStats,
 	entries: readonly (FilesystemTypeEvidence & { readonly name: string })[] | undefined,

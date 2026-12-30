@@ -554,7 +554,7 @@ function leafFlags(dep: DynamicDependency): number {
 		case "metadata":
 			return EvidenceFlags.EPOCH_CACHEABLE | (!dep.fields || dep.fields.includes("atimeNs") ? EvidenceFlags.HAS_ATIME_META : 0);
 		case "absence":
-			return dep.ephemeral === true ? EvidenceFlags.HAS_EPHEMERAL_ABS : EvidenceFlags.NONE;
+			return dep.ephemeral === true ? EvidenceFlags.HAS_EPHEMERAL_ABS : EvidenceFlags.EPOCH_CACHEABLE;
 		case "free_port":
 			return EvidenceFlags.HAS_FREE_PORT;
 		case "lock":
